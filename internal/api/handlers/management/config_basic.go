@@ -21,6 +21,7 @@ import (
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/config"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/util"
 	"github.com/Pyrokine/CLIProxyAPI/v6/sdk/api/handlers"
+	sdkAuth "github.com/Pyrokine/CLIProxyAPI/v6/sdk/auth"
 	sdkconfig "github.com/Pyrokine/CLIProxyAPI/v6/sdk/config"
 	"github.com/Pyrokine/CLIProxyAPI/v6/sdk/proxyutil"
 	"github.com/gin-gonic/gin"
@@ -246,23 +247,36 @@ func (h *Handler) GetLatestVersion(c *gin.Context) {
 // plus the minimum panel version required for compatibility. The management
 // panel calls this on mount to decide whether to render a version mismatch banner.
 func (h *Handler) GetVersion(c *gin.Context) {
-	c.JSON(
-		http.StatusOK, gin.H{
-			"version":           buildinfo.Version,
-			"build_time":        buildinfo.BuildDate,
-			"commit":            buildinfo.Commit,
-			"min_panel_version": minPanelVersion,
-			"features": gin.H{
-				"plugins":                            true,
-				"management_session_ttl":             true,
-				"payload_replace":                    true,
-				"deployment_config_settings":         true,
-				"tls_handshake_timeout":              true,
-				"claude_native_tool_search_override": true,
-				"vertex_openapi":                     true,
-			},
+	cfg := h.configSnapshot()
+	localRouting := cfg != nil && !cfg.Home.Enabled
+	localOAuth := localRouting && strings.TrimSpace(cfg.AuthDir) != ""
+	targetedOAuth := localOAuth && h.authManager != nil
+	copilotAvailable := localOAuth && sdkAuth.CopilotOAuthAvailable()
+	response := gin.H{
+		"version":           buildinfo.Version,
+		"build_time":        buildinfo.BuildDate,
+		"commit":            buildinfo.Commit,
+		"min_panel_version": minPanelVersion,
+		"features": gin.H{
+			"plugins":                            true,
+			"payload_replace":                    true,
+			"deployment_config_settings":         true,
+			"tls_handshake_timeout":              true,
+			"management_session_ttl":             true,
+			"antigravity_tos_pause":              localRouting,
+			"claude_native_tool_search_override": true,
+			"vertex_openapi":                     true,
+			"vertex_oauth_openapi":               localOAuth,
+			"oauth_targeted_relogin":             targetedOAuth,
+			"oauth_session_proxy":                localOAuth,
+			"copilot_oauth":                      copilotAvailable,
+			"codex_siwc":                         h.supportsCodexSIWC(),
 		},
-	)
+	}
+	if targetedOAuth {
+		response["oauth_targeted_relogin_providers"] = oauthTargetedProviderNames(copilotAvailable)
+	}
+	c.JSON(http.StatusOK, response)
 }
 
 func managementBodyErrorStatus(c *gin.Context, err error) int {

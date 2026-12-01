@@ -9,7 +9,6 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
-	"time"
 
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/misc"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/util"
@@ -34,6 +33,8 @@ type TokenStorage struct {
 	AuthKind      string `json:"auth_kind,omitempty"`
 
 	Metadata map[string]any `json:"-"`
+
+	deviceExchange bool
 }
 
 func (ts *TokenStorage) CloneForPersistence() coreauth.TokenStorage {
@@ -207,19 +208,6 @@ func syncTokenRoot(root *os.Root) error {
 		return err
 	}
 	return directory.Close()
-}
-
-// CredentialFileName returns the filename used for xAI credentials.
-func CredentialFileName(email, subject string) string {
-	email = sanitizeFileSegment(email)
-	if email != "" {
-		return fmt.Sprintf("xai-%s.json", email)
-	}
-	subject = sanitizeFileSegment(subject)
-	if subject != "" {
-		return fmt.Sprintf("xai-%s.json", subject)
-	}
-	return fmt.Sprintf("xai-%d.json", time.Now().UnixMilli())
 }
 
 func sanitizeFileSegment(value string) string {

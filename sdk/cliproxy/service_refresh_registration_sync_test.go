@@ -75,7 +75,7 @@ func TestExternalModelRefreshRetainsQuotaUntilCredentialChanges(t *testing.T) {
 				if test.source == modelDiscoverySourceAntigravity {
 					applied = service.registerAntigravityModels(auth, service.cfg, entry.models, staleEpoch)
 				} else {
-					applied = service.registerPluginDiscoveredModels(
+					applied = service.registerDiscoveredModels(
 						auth, service.cfg, test.provider, entry.models, staleEpoch,
 					)
 				}

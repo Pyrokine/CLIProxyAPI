@@ -433,10 +433,10 @@ func (h *Handler) postAccountInspectionRun(c *gin.Context, target *accountInspec
 	run, err := h.inspectionService().runAsync(context.Background(), "manual", target)
 	if err != nil {
 		status := http.StatusConflict
-		switch err {
-		case errInspectionAccountNotFound:
+		switch {
+		case errors.Is(err, errInspectionAccountNotFound):
 			status = http.StatusNotFound
-		case errInspectionProviderExcluded:
+		case errors.Is(err, errInspectionProviderExcluded):
 			status = http.StatusUnprocessableEntity
 		}
 		c.JSON(status, gin.H{"error": err.Error()})

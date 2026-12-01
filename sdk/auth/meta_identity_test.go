@@ -80,9 +80,8 @@ func TestMetaReauthenticationPreservesStoredSettings(t *testing.T) {
 		record.Attributes[coreauth.AttributeWeight] != "4" || record.Attributes["header:X-Team"] != "blue" {
 		t.Fatal("Meta reauthentication lost runtime credential settings")
 	}
-	entries, err := os.ReadDir(dir)
-	if err != nil || len(entries) != 1 {
-		t.Fatalf("credential count = %d, error = %v", len(entries), err)
+	if entries := readLoginResultEntries(t, dir); len(entries) != 1 {
+		t.Fatalf("credential count = %d", len(entries))
 	}
 	info, err := os.Stat(path)
 	if err != nil || info.Mode().Perm() != 0o600 {

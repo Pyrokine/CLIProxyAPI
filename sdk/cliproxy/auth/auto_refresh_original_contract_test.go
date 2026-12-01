@@ -237,8 +237,9 @@ func TestAutoRefreshOriginalQueueCapacityAndRecovery(t *testing.T) {
 						}
 						manager.checkRefreshes(t.Context())
 						manager.refreshWorkers.Wait()
-						current, _ := manager.GetByID(overflow.ID)
-						if executor.calls.Load() != 1 || current.Metadata["access_token"] != "refreshed" {
+						current, found := manager.GetByID(overflow.ID)
+						if !found || current == nil || executor.calls.Load() != 1 ||
+							current.Metadata["access_token"] != "refreshed" {
 							t.Fatalf(
 								"overflow credential was not retried after capacity returned: calls=%d auth=%+v",
 								executor.calls.Load(), current,

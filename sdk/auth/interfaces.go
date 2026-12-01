@@ -20,6 +20,8 @@ type LoginOptions struct {
 	CallbackPort int
 	Metadata     map[string]string
 	Prompt       func(prompt string) (string, error)
+	// ProxyURL overrides the configured proxy for this login and its saved credential.
+	ProxyURL string
 }
 
 // Authenticator manages login and optional refresh flows for a provider.

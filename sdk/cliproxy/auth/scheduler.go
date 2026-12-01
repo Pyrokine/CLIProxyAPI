@@ -480,7 +480,7 @@ func (s *authScheduler) pickSingleWithPredicate(
 		return nil, &Error{Code: "auth_not_found", Message: "no auth available"}
 	}
 	providerKey := strings.ToLower(strings.TrimSpace(provider))
-	modelKey := canonicalModelKey(model)
+	modelKey := routingModelKey(providerKey, model)
 	pinnedAuthID := pinnedAuthIDFromMetadata(opts.Metadata)
 	clientIdentity := coreusage.APIKeyIdentityFromContext(ctx)
 	preferWebsocket := cliproxyexecutor.DownstreamWebsocket(ctx) &&
@@ -719,7 +719,7 @@ func (s *authScheduler) pickMixedWithPredicate(
 			)
 			return nil, "", &Error{Code: "auth_not_found", Message: "no auth available"}
 		}
-		shard := providerState.ensureModelLocked(canonicalModelKey(model), time.Now())
+		shard := providerState.ensureModelLocked(routingModelKey(providerKey, model), time.Now())
 		shard.promoteExpiredLocked(time.Now())
 		decision.mergeShard(shard, model, clientIdentity)
 		appendScheduledStateExclusions(&traceEvents, opts, shard, providerKey, model, clientIdentity)
@@ -890,7 +890,7 @@ func (s *authScheduler) pickMixedWithPredicate(
 			)
 			continue
 		}
-		shard := providerState.ensureModelLocked(canonicalModelKey(model), now)
+		shard := providerState.ensureModelLocked(routingModelKey(providerKey, model), now)
 		candidateShards[providerIndex] = shard
 		preferWebsocket := cliproxyexecutor.DownstreamWebsocket(ctx) &&
 			providerPrefersWebsocketTransport(providerKey)
@@ -1095,7 +1095,7 @@ func (s *authScheduler) mixedUnavailableErrorLocked(
 		if providerState == nil {
 			continue
 		}
-		shard := providerState.ensureModelLocked(canonicalModelKey(model), now)
+		shard := providerState.ensureModelLocked(routingModelKey(providerKey, model), now)
 		if shard == nil {
 			continue
 		}
@@ -1179,6 +1179,9 @@ func providerKeyIndex(providers []string, provider string) int {
 
 func mixedSchedulerCursorKey(providers []string, model string) string {
 	modelKey := canonicalModelKey(model)
+	if containsProvider(providers, "copilot") {
+		modelKey = routingModelKey("copilot", model)
+	}
 	providerSet := append([]string(nil), providers...)
 	sort.Strings(providerSet)
 	return strings.Join(providerSet, ",") + ":" + modelKey
@@ -1465,6 +1468,7 @@ func registeredModelSetForAuth(auth *Auth) (map[string]struct{}, uint64) {
 	if auth == nil || strings.TrimSpace(auth.ID) == "" {
 		return nil, 0
 	}
+	provider := executorKeyFromAuth(auth)
 	models, registryEpoch := registry.GetGlobalRegistry().GetModelsAndEpochForClient(strings.TrimSpace(auth.ID))
 	if len(models) == 0 {
 		return nil, registryEpoch
@@ -1474,7 +1478,7 @@ func registeredModelSetForAuth(auth *Auth) (map[string]struct{}, uint64) {
 		if model == nil {
 			continue
 		}
-		modelKey := canonicalModelKey(model.ID)
+		modelKey := storedModelKey(provider, model.ID)
 		if modelKey == "" {
 			continue
 		}
@@ -1528,7 +1532,7 @@ func (p *providerScheduler) updateTargetShardsLocked(
 	}
 	seen := make(map[string]struct{}, len(targetModels))
 	for _, model := range targetModels {
-		modelKey := canonicalModelKey(model)
+		modelKey := storedModelKey(meta.providerKey, model)
 		if modelKey == "" {
 			continue
 		}
@@ -1551,7 +1555,7 @@ func (p *providerScheduler) updateTargetShardsLocked(
 			if shard == nil || modelKey == "" {
 				continue
 			}
-			target := canonicalModelKey(meta.modelResolver(meta.auth, modelKey))
+			target := authModelRoutingKey(meta.auth, meta.modelResolver(meta.auth, modelKey))
 			if target == modelKey {
 				continue
 			}
@@ -1621,7 +1625,7 @@ func (m *scheduledAuthMeta) supportsModel(modelKey string) bool {
 	}
 	target := modelKey
 	if m.modelResolver != nil && modelKey == canonicalModelKey(modelKey) {
-		target = canonicalModelKey(rewriteModelForAuth(m.modelResolver(m.auth, modelKey), m.auth))
+		target = authModelRoutingKey(m.auth, rewriteModelForAuth(m.modelResolver(m.auth, modelKey), m.auth))
 		if _, ok := m.supportedModelSet[target]; target != "" && ok {
 			return true
 		}

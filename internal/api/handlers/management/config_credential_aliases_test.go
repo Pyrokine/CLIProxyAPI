@@ -63,7 +63,9 @@ func TestProviderKeyAliasesPersistAgainstStableConfiguredReferences(t *testing.T
 			} `json:"openai-compatibility"`
 		}
 		if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil || rec.Code != http.StatusOK ||
-			len(body.Codex) != 1 || len(body.OpenAI) != 1 || len(body.OpenAI[0].Entries) != 2 || !body.OpenAI[0].Disabled {
+			len(
+				body.Codex,
+			) != 1 || len(body.OpenAI) != 1 || len(body.OpenAI[0].Entries) != 2 || !body.OpenAI[0].Disabled {
 			t.Fatalf("invalid credential list: status=%d body=%s err=%v", rec.Code, rec.Body.String(), err)
 		}
 		first, second := body.OpenAI[0].Entries[0], body.OpenAI[0].Entries[1]

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/quota"
 	coreauth "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/auth"
+	"github.com/tidwall/gjson"
 )
 
 func TestAntigravityQuotaProjectIDUsesReadOnlyProviderScopedAuth(t *testing.T) {
@@ -107,7 +109,18 @@ func TestAntigravitySummaryHTTPPreservesGroupedWindowsAndPartialTier(t *testing.
 		},
 		{name: "secondary after invalid schema", firstBody: `{"groups":{}}`, quotaBody: grouped, wantCalls: 3},
 		{name: "secondary after invalid JSON", firstBody: `{invalid`, quotaBody: grouped, wantCalls: 3},
+		{name: "secondary after empty grouped response", firstBody: `{"groups":[]}`, quotaBody: grouped, wantCalls: 3},
+		{
+			name: "secondary after unusable buckets",
+			firstBody: (`{"groups":[{"buckets":[{}, {"remainingFraction":"unknown"}, {"remainingFraction":-1}, {` +
+				`"remainingFraction":1.01}]}]}`),
+			quotaBody: grouped, wantCalls: 3,
+		},
 		{name: "legacy flat response", quotaBody: flat, wantCalls: 2},
+		{
+			name: "legacy zero quota", quotaBody: `{"buckets":[{"modelId":"model","remaining_fraction":"0"}]}`,
+			wantCalls: 2,
+		},
 		{name: "invalid optional tier", quotaBody: grouped, badTier: true, wantCalls: 2},
 	} {
 		t.Run(
@@ -230,5 +243,239 @@ func TestAntigravitySummaryMissingProjectCancellationAndPriorityStatus(t *testin
 		t.Context(), apiCall, "fixture-auth", "project",
 	); err == nil || !strings.Contains(err.Error(), "403") || calls != 3 {
 		t.Fatalf("priority failure/candidate count changed: calls=%d, error=%v", calls, err)
+	}
+}
+
+func antigravityVerificationFixture(url string) string {
+	return fmt.Sprintf(
+		`{"error":{"code":403,"status":"PERMISSION_DENIED","message":"synthetic-private-message",`+
+			`"details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"VALIDATION_REQUIRED",`+
+			`"metadata":{"validation_url":%q,"validation_url_link_text":"synthetic-private-label"}}]}}`, url,
+	)
+}
+
+func TestAntigravityQuotaVerificationRequiresTypedDetailsAndExactLink(t *testing.T) {
+	const officialURL = "https://accounts.google.com/signin/continue"
+	valid := antigravityVerificationFixture(officialURL)
+	for _, test := range []struct {
+		name   string
+		status int
+		body   string
+		want   quota.AntigravityVerification
+	}{
+		{"official", http.StatusForbidden, valid, quota.AntigravityVerificationWithLink},
+		{
+			"camel case", http.StatusForbidden, strings.Replace(valid, `"validation_url":`, `"validationUrl":`, 1),
+			quota.AntigravityVerificationWithLink,
+		},
+		{
+			"without link", http.StatusForbidden, antigravityVerificationFixture(""),
+			quota.AntigravityVerificationRequired,
+		},
+		{
+			"query", http.StatusForbidden,
+			antigravityVerificationFixture(officialURL + "?continue=https://example.invalid"),
+			quota.AntigravityVerificationRequired,
+		},
+		{
+			"fragment", http.StatusForbidden, antigravityVerificationFixture(officialURL + "#private"),
+			quota.AntigravityVerificationRequired,
+		},
+		{
+			"authority", http.StatusForbidden,
+			antigravityVerificationFixture("https://user@accounts.google.com/signin/continue"),
+			quota.AntigravityVerificationRequired,
+		},
+		{
+			"other path", http.StatusForbidden,
+			antigravityVerificationFixture("https://accounts.google.com/o/oauth2/v2/auth"),
+			quota.AntigravityVerificationRequired,
+		},
+		{
+			"unrelated detail link", http.StatusForbidden, `{"error":{"details":[` +
+				`{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"VALIDATION_REQUIRED"},` +
+				`{"metadata":{"validation_url":"` + officialURL + `"}}]}}`, quota.AntigravityVerificationRequired,
+		},
+		{"url alone", http.StatusForbidden, strings.Replace(valid, "VALIDATION_REQUIRED", "TOS_VIOLATION", 1), 0},
+		{"message alone", http.StatusForbidden, `{"error":{"message":"VALIDATION_REQUIRED"}}`, 0},
+		{"untyped reason", http.StatusForbidden, `{"error":{"details":[{"reason":"VALIDATION_REQUIRED"}]}}`, 0},
+		{
+			"details object", http.StatusForbidden,
+			`{"error":{"details":{"@type":"type.googleapis.com/google.rpc.ErrorInfo",` +
+				`"reason":"VALIDATION_REQUIRED"}}}`, 0,
+		},
+		{"invalid JSON", http.StatusForbidden, valid + " trailing", 0},
+		{"other HTTP status", http.StatusNotFound, valid, 0},
+	} {
+		t.Run(
+			test.name, func(t *testing.T) {
+				got := antigravityQuotaVerification(
+					&quota.APICallResponse{
+						StatusCode: test.status, Body: []byte(test.body),
+					},
+				)
+				if got != test.want {
+					t.Fatalf("verification = %v, want %v", got, test.want)
+				}
+			},
+		)
+	}
+}
+
+func TestAntigravityQuotaVerificationThroughManagementStatus(t *testing.T) {
+	t.Setenv("MANAGEMENT_PASSWORD", "test-management-password")
+	const quotaData = ((`{"groups":[{"displayName":"retained-usage","buckets":[{` +
+		`"window":"weekly","remainingFraction":0}]}],`) +
+		`"opaque_integer":9007199254740993}`)
+	const otherAuth = "other-synthetic-account"
+	phase, calls := "success", 0
+	var accountIndex string
+	previous := http.DefaultTransport
+	http.DefaultTransport = managementPanelRoundTripper(
+		func(req *http.Request) (*http.Response, error) {
+			if req.URL.Hostname() != "127.0.0.1" || req.URL.Path != "/v0/management/api-call" {
+				return nil, errors.New("unexpected synthetic transport target")
+			}
+			var call quota.APICallRequest
+			if err := json.NewDecoder(req.Body).Decode(&call); err != nil {
+				return nil, err
+			}
+			if accountIndex == "" || call.AuthIndex != accountIndex ||
+				call.Header["Authorization"] != "Bearer $TOKEN$" || call.Method != http.MethodPost {
+				return nil, errors.New("quota request lost its credential binding")
+			}
+			calls++
+			status, body := http.StatusOK, quotaData
+			switch call.URL {
+			case antigravityLoadCodeAssistURL:
+				if phase == "empty" {
+					t.Error("requested auxiliary tier without a usable quota summary")
+				}
+				body = `{"paidTier":{"id":"fixture-tier"}}`
+				if phase == "partial" {
+					status, body = http.StatusForbidden, antigravityVerificationFixture(
+						quota.AntigravityVerificationURL+"?private=1",
+					)
+				}
+			case antigravityQuotaURLs[0], antigravityQuotaURLs[1], antigravityQuotaURLs[2]:
+				switch {
+				case phase == "empty":
+					body = `{"groups":[]}`
+				case phase == "challenge" || phase == "alternate" && call.URL == antigravityQuotaURLs[0]:
+					status, body = http.StatusForbidden, antigravityVerificationFixture(
+						quota.AntigravityVerificationURL,
+					)
+				case phase == "ordinary":
+					status, body = http.StatusForbidden,
+						`{"error":{"message":"VALIDATION_REQUIRED synthetic-private-message"}}`
+				}
+			default:
+				return nil, errors.New("unexpected synthetic provider path")
+			}
+			wire := fmt.Sprintf(`{"status_code":%d,"body":%q}`, status, body)
+			return &http.Response{
+				StatusCode: http.StatusOK, Header: make(http.Header),
+				Body: io.NopCloser(strings.NewReader(wire)), Request: req,
+			}, nil
+		},
+	)
+	t.Cleanup(func() { http.DefaultTransport = previous })
+	server := newTestServer(t)
+	manager := server.handlers.AuthManager
+	register := func(id string) *coreauth.Auth {
+		t.Helper()
+		auth, err := manager.Register(
+			t.Context(), &coreauth.Auth{
+				ID: id, FileName: id + ".json", Provider: "antigravity", Status: coreauth.StatusActive,
+				Metadata: map[string]any{"project_id": "synthetic-project"},
+			},
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return auth
+	}
+	account := register("synthetic-account")
+	other := register(otherAuth)
+	if got := registerAuthManagerForQuota(server.quotaScheduler, manager); got != 2 {
+		t.Fatalf("registered %d synthetic accounts, want 2", got)
+	}
+	accountIndex = account.EnsureIndex()
+	otherIndex := other.EnsureIndex()
+	otherKey := quota.BindingEntryKey(quota.TypeAntigravity, other.FileName, otherIndex)
+	targets, missing := server.quotaScheduler.ResolveRefreshTargets([]string{account.FileName})
+	if len(targets) != 1 || len(missing) != 0 || targets[0].AuthIndex != accountIndex {
+		t.Fatalf("unexpected quota target: %v, missing = %v", targets, missing)
+	}
+	read := func(authorized bool) *httptest.ResponseRecorder {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, "/v0/management/quota/status", nil)
+		req.RemoteAddr = "127.0.0.1:12345"
+		if authorized {
+			req.Header.Set("Authorization", "Bearer test-management-password")
+		}
+		response := httptest.NewRecorder()
+		server.engine.ServeHTTP(response, req)
+		return response
+	}
+	for _, test := range []struct {
+		phase, status, freshness, code, url string
+		calls                               int
+	}{
+		{"success", "success", "fresh", "", "", 2},
+		{"empty", "error", "stale", "", "", 3},
+		{"challenge", "banned", "stale", "VALIDATION_REQUIRED", "https://accounts.google.com/signin/continue", 3},
+		{"ordinary", "banned", "stale", "", "", 3},
+		{"alternate", "success", "fresh", "", "", 3},
+		{"partial", "success", "partial", "VALIDATION_REQUIRED", "", 2},
+	} {
+		phase, calls = test.phase, 0
+		result := server.quotaScheduler.RefreshTarget(t.Context(), targets[0])
+		if phase == "empty" && result.Outcome != quota.RefreshOutcomeFailed {
+			t.Fatalf("empty summaries returned %v, want a failed refresh", result)
+		}
+		response := read(true)
+		body := response.Body.Bytes()
+		if calls != test.calls || response.Code != http.StatusOK ||
+			!strings.Contains(response.Header().Get("Cache-Control"), "no-store") {
+			t.Fatalf("%s: refresh %v, calls %d, management HTTP status %d", phase, result, calls, response.Code)
+		}
+		entries := gjson.GetBytes(body, "credentials").Map()
+		entry, otherEntry := entries[targets[0].EntryKey], entries[otherKey]
+		if entry.Get("auth_index").String() != accountIndex || otherEntry.Get("auth_index").String() != otherIndex ||
+			entry.Get("status").String() != test.status || entry.Get("freshness").String() != test.freshness ||
+			entry.Get("antigravity_verification.code").String() != test.code ||
+			entry.Get("antigravity_verification.url").String() != test.url ||
+			otherEntry.Get("antigravity_verification").Exists() ||
+			entry.Get("data.quota").Raw != quotaData || strings.Contains(string(body), "synthetic-private") ||
+			strings.Contains(string(body), "private=1") {
+			t.Fatalf("%s: unexpected redacted status: %s", phase, body)
+		}
+		if phase == "challenge" {
+			denied := read(false)
+			if denied.Code != http.StatusUnauthorized || strings.Contains(
+				denied.Body.String(), "antigravity_verification",
+			) {
+				t.Fatalf("unauthenticated response: %d %s", denied.Code, denied.Body.String())
+			}
+		}
+	}
+
+	// Update the credential before the scheduler sees the replacement.
+	account.Metadata = map[string]any{"project_id": "different-synthetic-project"}
+	updated, err := manager.Update(t.Context(), account)
+	if err != nil || updated == nil || updated.EnsureIndex() != accountIndex {
+		t.Fatalf("failed to replace the same synthetic credential index: %v", err)
+	}
+	response := read(true)
+	body := response.Body.String()
+	if response.Code != http.StatusOK || strings.Contains(body, "antigravity_verification") ||
+		!strings.Contains(body, "retained-usage") {
+		t.Fatalf("the replaced credential exposed old verification or lost quota: %d %s", response.Code, body)
+	}
+	registerAuthManagerForQuota(server.quotaScheduler, manager)
+	stale := server.quotaScheduler.RefreshTarget(t.Context(), targets[0])
+	if stale.Outcome != quota.RefreshOutcomeInconclusive {
+		t.Fatalf("the old target was not rejected after replacement: %v", stale)
 	}
 }

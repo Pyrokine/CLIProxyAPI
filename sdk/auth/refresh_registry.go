@@ -18,6 +18,7 @@ func init() {
 	registerRefreshLead("kimi-ai", func() Authenticator { return NewKimiAIAuthenticator() })
 	registerRefreshLead("xai", func() Authenticator { return NewXAIAuthenticator() })
 	registerRefreshLead("devin", func() Authenticator { return NewDevinAuthenticator() })
+	registerRefreshLead("copilot", func() Authenticator { return &CopilotAuthenticator{} })
 }
 
 func registerRefreshLead(provider string, factory func() Authenticator) {

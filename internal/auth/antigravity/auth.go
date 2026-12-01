@@ -4,10 +4,13 @@ package antigravity
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -50,10 +53,21 @@ type userInfo struct {
 	Email string `json:"email"`
 }
 
+const (
+	antigravityAuthResponseLimit = 1 << 20
+	antigravityAuthErrorLimit    = 64 << 10
+	antigravityProjectTimeout    = 30 * time.Second
+)
+
+// errProjectIDNotFound identifies a completed discovery with no project ID.
+var errProjectIDNotFound = errors.New("antigravity: project id not found")
+
 // HTTPStatusError preserves the upstream HTTP response status.
 type HTTPStatusError struct {
 	StatusCodeValue int
 	Message         string
+	retryAfter      *time.Duration
+	accountAction   string
 }
 
 func (e *HTTPStatusError) Error() string {
@@ -68,6 +82,123 @@ func (e *HTTPStatusError) StatusCode() int {
 		return 0
 	}
 	return e.StatusCodeValue
+}
+
+func (e *HTTPStatusError) RetryAfter() *time.Duration {
+	if e == nil || e.retryAfter == nil {
+		return nil
+	}
+	delay := *e.retryAfter
+	return &delay
+}
+
+// AccountActionReason returns a recognized account-level reason supplied by the issuer.
+func (e *HTTPStatusError) AccountActionReason() string {
+	if e == nil {
+		return ""
+	}
+	return e.accountAction
+}
+
+func (e *HTTPStatusError) setAccountAction(details any) {
+	if e.StatusCodeValue != http.StatusForbidden {
+		return
+	}
+	entries, _ := details.([]any)
+	for _, entry := range entries {
+		fields, ok := entry.(map[string]any)
+		if !ok || fields["@type"] != "type.googleapis.com/google.rpc.ErrorInfo" {
+			continue
+		}
+		if reason, _ := fields["reason"].(string); reason == "VALIDATION_REQUIRED" || reason == "TOS_VIOLATION" {
+			e.accountAction = reason
+			e.Message += ": " + reason
+			return
+		}
+	}
+}
+
+func antigravityProjectHTTPError(operation string, resp *http.Response) *HTTPStatusError {
+	failure := antigravityAuthHTTPError(operation, resp.StatusCode, resp.Header)
+	if resp.StatusCode == http.StatusForbidden {
+		body, err := io.ReadAll(io.LimitReader(resp.Body, antigravityAuthErrorLimit+1))
+		if err != nil || len(body) > antigravityAuthErrorLimit {
+			failure.Message += " (error details unavailable)"
+			return failure
+		}
+		var response struct {
+			Error struct{ Details []any } `json:"error"`
+		}
+		if json.Unmarshal(body, &response) == nil {
+			failure.setAccountAction(response.Error.Details)
+		}
+	}
+	return failure
+}
+
+func antigravityAuthHTTPError(operation string, code int, headers http.Header) *HTTPStatusError {
+	err := &HTTPStatusError{
+		StatusCodeValue: code,
+		Message:         fmt.Sprintf("antigravity %s: request failed: status %d", operation, code),
+	}
+	raw := strings.TrimSpace(headers.Get("Retry-After"))
+	if seconds, parseErr := strconv.ParseInt(raw, 10, 64); parseErr == nil {
+		if seconds >= 0 && seconds <= math.MaxInt64/int64(time.Second) {
+			delay := time.Duration(seconds) * time.Second
+			err.retryAfter = &delay
+		}
+	} else if deadline, timeErr := http.ParseTime(raw); timeErr == nil {
+		if delay := time.Until(deadline); delay > 0 {
+			err.retryAfter = &delay
+		}
+	}
+	return err
+}
+
+func readAntigravityAuthResponse(body io.Reader) ([]byte, error) {
+	data, err := io.ReadAll(io.LimitReader(body, antigravityAuthResponseLimit+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > antigravityAuthResponseLimit {
+		return nil, fmt.Errorf("antigravity authentication response exceeds %d bytes", antigravityAuthResponseLimit)
+	}
+	return data, nil
+}
+
+func antigravityProjectOperationError(value any, headers http.Header) error {
+	if value == nil {
+		return nil
+	}
+	if object, ok := value.(map[string]any); ok {
+		if len(object) == 0 {
+			return nil
+		}
+		code, _ := object["code"].(float64)
+		status, _ := object["status"].(string)
+		var httpCode int
+		switch {
+		case code == 7 || code == http.StatusForbidden || status == "PERMISSION_DENIED":
+			httpCode = http.StatusForbidden
+		case code == 8 || code == http.StatusTooManyRequests || status == "RESOURCE_EXHAUSTED":
+			httpCode = http.StatusTooManyRequests
+		case code == 16 || code == http.StatusUnauthorized || status == "UNAUTHENTICATED":
+			httpCode = http.StatusUnauthorized
+		case code == 1 || status == "CANCELLED":
+			return context.Canceled
+		case code == 4 || status == "DEADLINE_EXCEEDED":
+			return context.DeadlineExceeded
+		}
+		if httpCode != 0 {
+			failure := antigravityAuthHTTPError("project discovery", httpCode, headers)
+			failure.setAccountAction(object["details"])
+			return failure
+		}
+	}
+	if value == "" {
+		return nil
+	}
+	return fmt.Errorf("antigravity project discovery: upstream operation returned an error")
 }
 
 // Auth handles Antigravity OAuth authentication
@@ -186,20 +317,15 @@ func (o *Auth) ExchangeCodeForTokens(ctx context.Context, code, redirectURI stri
 	}()
 
 	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
-		bodyBytes, errRead := io.ReadAll(io.LimitReader(resp.Body, 8<<10))
-		if errRead != nil {
-			return nil, fmt.Errorf("antigravity token exchange: read response: %w", errRead)
-		}
-		body := strings.TrimSpace(string(bodyBytes))
-		message := fmt.Sprintf("antigravity token exchange: request failed: status %d", resp.StatusCode)
-		if body != "" {
-			message = fmt.Sprintf("%s: %s", message, body)
-		}
-		return nil, &HTTPStatusError{StatusCodeValue: resp.StatusCode, Message: message}
+		return nil, antigravityAuthHTTPError("token exchange", resp.StatusCode, resp.Header)
 	}
 
+	dataBytes, errRead := readAntigravityAuthResponse(resp.Body)
+	if errRead != nil {
+		return nil, fmt.Errorf("antigravity token exchange: read response: %w", errRead)
+	}
 	var token TokenResponse
-	if errDecode := json.NewDecoder(resp.Body).Decode(&token); errDecode != nil {
+	if errDecode := json.Unmarshal(dataBytes, &token); errDecode != nil {
 		return nil, fmt.Errorf("antigravity token exchange: decode response: %w", errDecode)
 	}
 	return &token, nil
@@ -229,19 +355,14 @@ func (o *Auth) FetchUserInfo(ctx context.Context, accessToken string) (string, e
 	}()
 
 	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
-		bodyBytes, errRead := io.ReadAll(io.LimitReader(resp.Body, 8<<10))
-		if errRead != nil {
-			return "", fmt.Errorf("antigravity userinfo: read response: %w", errRead)
-		}
-		body := strings.TrimSpace(string(bodyBytes))
-		message := fmt.Sprintf("antigravity userinfo: request failed: status %d", resp.StatusCode)
-		if body != "" {
-			message = fmt.Sprintf("%s: %s", message, body)
-		}
-		return "", &HTTPStatusError{StatusCodeValue: resp.StatusCode, Message: message}
+		return "", antigravityAuthHTTPError("userinfo", resp.StatusCode, resp.Header)
+	}
+	dataBytes, errRead := readAntigravityAuthResponse(resp.Body)
+	if errRead != nil {
+		return "", fmt.Errorf("antigravity userinfo: read response: %w", errRead)
 	}
 	var info userInfo
-	if errDecode := json.NewDecoder(resp.Body).Decode(&info); errDecode != nil {
+	if errDecode := json.Unmarshal(dataBytes, &info); errDecode != nil {
 		return "", fmt.Errorf("antigravity userinfo: decode response: %w", errDecode)
 	}
 	email := strings.TrimSpace(info.Email)
@@ -253,6 +374,9 @@ func (o *Auth) FetchUserInfo(ctx context.Context, accessToken string) (string, e
 
 // FetchProjectID retrieves the project ID for the authenticated user via loadCodeAssist
 func (o *Auth) FetchProjectID(ctx context.Context, accessToken string) (string, error) {
+	if ctx == nil {
+		return "", errors.New("create project discovery request: nil context")
+	}
 	userAgent := o.shortUserAgent()
 	loadReqBody := map[string]any{
 		"metadata": map[string]string{
@@ -266,7 +390,9 @@ func (o *Auth) FetchProjectID(ctx context.Context, accessToken string) (string, 
 	}
 
 	endpointURL := fmt.Sprintf("%s/%s:loadCodeAssist", aPIEndpoint, aPIVersion)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpointURL, strings.NewReader(string(rawBody)))
+	requestCtx, cancel := context.WithTimeout(ctx, antigravityProjectTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(requestCtx, http.MethodPost, endpointURL, strings.NewReader(string(rawBody)))
 	if err != nil {
 		return "", fmt.Errorf("create request: %w", err)
 	}
@@ -285,23 +411,19 @@ func (o *Auth) FetchProjectID(ctx context.Context, accessToken string) (string, 
 		}
 	}()
 
-	bodyBytes, errRead := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
+		return "", antigravityProjectHTTPError("project discovery", resp)
+	}
+	bodyBytes, errRead := readAntigravityAuthResponse(resp.Body)
 	if errRead != nil {
 		return "", fmt.Errorf("read response: %w", errRead)
 	}
-
-	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
-		return "", &HTTPStatusError{
-			StatusCodeValue: resp.StatusCode,
-			Message: fmt.Sprintf(
-				"request failed with status %d: %s", resp.StatusCode, strings.TrimSpace(string(bodyBytes)),
-			),
-		}
-	}
-
 	var loadResp map[string]any
 	if errDecode := json.Unmarshal(bodyBytes, &loadResp); errDecode != nil {
 		return "", fmt.Errorf("decode response: %w", errDecode)
+	}
+	if errOperation := antigravityProjectOperationError(loadResp["error"], resp.Header); errOperation != nil {
+		return "", errOperation
 	}
 
 	projectID := extractCloudaicompanionProject(loadResp)
@@ -311,7 +433,7 @@ func (o *Auth) FetchProjectID(ctx context.Context, accessToken string) (string, 
 			return "", err
 		}
 		if projectID == "" {
-			return "", fmt.Errorf("project id not found in loadCodeAssist or onboardUser response")
+			return "", errProjectIDNotFound
 		}
 		return projectID, nil
 	}
@@ -344,12 +466,7 @@ func (o *Auth) onboardUser(ctx context.Context, accessToken, tierID string) (str
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
 		log.Debugf("Polling attempt %d/%d", attempt, maxAttempts)
 
-		reqCtx := ctx
-		var cancel context.CancelFunc
-		if reqCtx == nil {
-			reqCtx = context.Background()
-		}
-		reqCtx, cancel = context.WithTimeout(reqCtx, 30*time.Second)
+		reqCtx, cancel := context.WithTimeout(ctx, antigravityProjectTimeout)
 
 		endpointURL := fmt.Sprintf("%s/%s:onboardUser", dailyAPIEndpoint, aPIVersion)
 		req, errRequest := http.NewRequestWithContext(
@@ -371,60 +488,49 @@ func (o *Auth) onboardUser(ctx context.Context, accessToken, tierID string) (str
 			return "", fmt.Errorf("execute request: %w", errDo)
 		}
 
-		bodyBytes, errRead := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		var bodyBytes []byte
+		var errRead error
+		var failure *HTTPStatusError
+		if resp.StatusCode == http.StatusOK {
+			bodyBytes, errRead = readAntigravityAuthResponse(resp.Body)
+		} else {
+			failure = antigravityProjectHTTPError("onboarding", resp)
+		}
 		if errClose := resp.Body.Close(); errClose != nil {
 			log.Errorf("close body error: %v", errClose)
 		}
 		cancel()
 
+		if failure != nil {
+			return "", failure
+		}
 		if errRead != nil {
 			return "", fmt.Errorf("read response: %w", errRead)
 		}
 
-		if resp.StatusCode == http.StatusOK {
-			var data map[string]any
-			if errDecode := json.Unmarshal(bodyBytes, &data); errDecode != nil {
-				return "", fmt.Errorf("decode response: %w", errDecode)
-			}
-
-			if done, okDone := data["done"].(bool); okDone && done {
-				projectID := ""
-				if responseData, okResp := data["response"].(map[string]any); okResp {
-					projectID = extractCloudaicompanionProject(responseData)
-				}
-
-				if projectID != "" {
-					log.Infof("Successfully fetched project_id: %s", util.HideAPIKey(projectID))
-					return projectID, nil
-				}
-
-				return "", fmt.Errorf("no project_id in response")
-			}
-
-			if attempt < maxAttempts {
-				timer := time.NewTimer(2 * time.Second)
-				select {
-				case <-ctx.Done():
-					timer.Stop()
-					return "", ctx.Err()
-				case <-timer.C:
-				}
-			}
-			continue
+		var data map[string]any
+		if errDecode := json.Unmarshal(bodyBytes, &data); errDecode != nil {
+			return "", fmt.Errorf("decode response: %w", errDecode)
 		}
-
-		responsePreview := strings.TrimSpace(string(bodyBytes))
-		if len(responsePreview) > 500 {
-			responsePreview = responsePreview[:500]
+		if errOperation := antigravityProjectOperationError(data["error"], resp.Header); errOperation != nil {
+			return "", errOperation
 		}
-
-		responseErr := responsePreview
-		if len(responseErr) > 200 {
-			responseErr = responseErr[:200]
+		if done, _ := data["done"].(bool); done {
+			responseData, _ := data["response"].(map[string]any)
+			if projectID := extractCloudaicompanionProject(responseData); projectID != "" {
+				log.Infof("Successfully fetched project_id: %s", util.HideAPIKey(projectID))
+				return projectID, nil
+			}
+			return "", errProjectIDNotFound
 		}
-		return "", &HTTPStatusError{
-			StatusCodeValue: resp.StatusCode,
-			Message:         fmt.Sprintf("http %d: %s", resp.StatusCode, responseErr),
+		if attempt < maxAttempts {
+			timer := time.NewTimer(2 * time.Second)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return "", ctx.Err()
+			case <-timer.C:
+			}
 		}
 	}
 

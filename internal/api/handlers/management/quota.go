@@ -67,7 +67,7 @@ func (h *Handler) resetQuota(c *gin.Context, consumeCodexCredit bool) {
 		AuthIndex string `json:"auth_index"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid request body"})
+		c.JSON(managementBodyErrorStatus(c, err), gin.H{"error": "invalid request body"})
 		return
 	}
 

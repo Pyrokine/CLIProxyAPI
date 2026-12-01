@@ -9,7 +9,9 @@ import (
 	"runtime"
 	"slices"
 	"testing"
+	"time"
 
+	internalauth "github.com/Pyrokine/CLIProxyAPI/v6/internal/auth"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/util"
 	cliproxyauth "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/auth"
 	"github.com/Pyrokine/CLIProxyAPI/v6/sdk/pluginapi"
@@ -105,6 +107,38 @@ func TestFileTokenStoreDeleteIfVersionPreservesNewerCredential(t *testing.T) {
 	if errVersion != nil {
 		t.Fatalf("ReadPersistedVersion() error = %v", errVersion)
 	}
+	t.Run(
+		"transient-absence", func(t *testing.T) {
+			_, unlock, err := internalauth.LockTokenFile(t.Context(), path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer unlock()
+			captured, matched, err := cliproxyauth.CaptureFileIfVersion(path, oldVersion)
+			if err != nil || !matched || captured == nil {
+				t.Fatalf("capture fixture version = %t, %v", matched, err)
+			}
+			defer func() {
+				if err := captured.Rollback(); err != nil {
+					t.Error(err)
+				}
+			}()
+			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Millisecond)
+			deleted, err := store.DeleteIfVersion(ctx, auth.ID, oldVersion)
+			cancel()
+			if deleted || !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("transient absence bypassed the deletion lock: (%t, %v)", deleted, err)
+			}
+			disabled := auth.Clone()
+			disabled.Disabled = true
+			ctx, cancel = context.WithTimeout(t.Context(), 30*time.Millisecond)
+			saved, err := store.Save(ctx, disabled)
+			cancel()
+			if saved != "" || !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("transient absence bypassed the disabled update lock: (%q, %v)", saved, err)
+			}
+		},
+	)
 	newRaw := []byte(`{"type":"codex","token":"new"}`)
 	if errWrite := os.WriteFile(path, newRaw, 0o600); errWrite != nil {
 		t.Fatalf("write newer credential: %v", errWrite)

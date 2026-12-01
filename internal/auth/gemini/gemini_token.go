@@ -1,8 +1,3 @@
-// Package gemini provides authentication and token management functionality
-// for Google's Gemini AI services. It handles OAuth2 token storage, serialization,
-// and retrieval for maintaining authenticated sessions with the Gemini API.
-//
-//goland:noinspection GrazieInspection
 package gemini
 
 import (

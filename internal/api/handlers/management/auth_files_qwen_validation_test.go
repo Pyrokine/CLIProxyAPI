@@ -5,7 +5,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
-	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -93,7 +93,7 @@ func TestQwenManagementRejectsInvalidSuccessfulTokenBeforePersistence(t *testing
 					case <-time.After(time.Millisecond):
 					}
 				}
-				files, err := os.ReadDir(dir)
+				files, err := filepath.Glob(filepath.Join(dir, "*.json"))
 				if err != nil {
 					t.Fatal(err)
 				}

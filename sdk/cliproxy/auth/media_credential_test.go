@@ -32,7 +32,8 @@ func TestMediaAPIKeyEligibilityIntersectsExistingConstraints(t *testing.T) {
 		t.Run(
 			test.name, func(t *testing.T) {
 				eligibility := authSelectionEligibilityForRequest(test.ctx, opts)
-				if eligibility.unrestricted() || eligibility.allows(apiKey) != test.key || eligibility.allows(oauth) != test.oauth {
+				if eligibility.unrestricted() || eligibility.allows(apiKey) != test.key ||
+					eligibility.allows(oauth) != test.oauth {
 					t.Fatalf("media eligibility key=%t oauth=%t", eligibility.allows(apiKey), eligibility.allows(oauth))
 				}
 			},
@@ -80,34 +81,45 @@ func TestMediaAPIKeySelectionPreservesPinnedCredentials(t *testing.T) {
 
 func TestMediaAPIKeyHomeSelectionSkipsOAuthWithoutSending(t *testing.T) {
 	for _, pinned := range []string{"", "media-oauth"} {
-		dispatcher := &authKindHomeDispatcher{
-			auths: []Auth{
-				{ID: "media-oauth", Provider: "test", Metadata: map[string]any{"access_token": "synthetic-oauth"}},
-				{ID: "media-key", Provider: "test", Attributes: map[string]string{AttributeAPIKey: "synthetic-key"}},
+		t.Run(
+			"pinned="+pinned, func(t *testing.T) {
+				dispatcher := &authKindHomeDispatcher{
+					auths: []Auth{
+						{
+							ID: "media-oauth", Provider: "test",
+							Metadata: map[string]any{"access_token": "synthetic-oauth"},
+						},
+						{
+							ID: "media-key", Provider: "test",
+							Attributes: map[string]string{AttributeAPIKey: "synthetic-key"},
+						},
+					},
+				}
+				manager := NewManager(nil, nil, nil)
+				manager.SetConfig(&config.Config{Home: config.HomeConfig{Enabled: true}})
+				manager.PublishHomeDispatch(dispatcher, executionregistry.New(), 1)
+				manager.RegisterExecutor(schedulerTestExecutor{})
+				opts := cliproxyexecutor.Options{
+					Metadata: map[string]any{
+						cliproxyexecutor.RequireAPIKeyAuthMetadataKey: true,
+						cliproxyexecutor.PinnedAuthMetadataKey:        pinned,
+					},
+				}
+				selection, err := manager.selectHomeAuthForExecution(t.Context(), "synthetic-model", opts)
+				if pinned != "" {
+					if err == nil || selection != nil {
+						t.Fatalf("pinned Home OAuth escaped media eligibility: selection=%v error=%v", selection, err)
+					}
+					return
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer selection.End("test_complete")
+				if selection.CloneAuth().ID != "media-key" || len(dispatcher.counts) != 2 {
+					t.Fatalf("Home media selection=%v counts=%v", selection.CloneAuth(), dispatcher.counts)
+				}
 			},
-		}
-		manager := NewManager(nil, nil, nil)
-		manager.SetConfig(&config.Config{Home: config.HomeConfig{Enabled: true}})
-		manager.PublishHomeDispatch(dispatcher, executionregistry.New(), 1)
-		manager.RegisterExecutor(schedulerTestExecutor{})
-		opts := cliproxyexecutor.Options{
-			Metadata: map[string]any{
-				cliproxyexecutor.RequireAPIKeyAuthMetadataKey: true, cliproxyexecutor.PinnedAuthMetadataKey: pinned,
-			},
-		}
-		selection, err := manager.selectHomeAuthForExecution(t.Context(), "synthetic-model", opts)
-		if pinned != "" {
-			if err == nil || selection != nil {
-				t.Fatalf("pinned Home OAuth escaped media eligibility: selection=%v error=%v", selection, err)
-			}
-			continue
-		}
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer selection.End("test_complete")
-		if selection.CloneAuth().ID != "media-key" || len(dispatcher.counts) != 2 {
-			t.Fatalf("Home media selection=%v counts=%v", selection.CloneAuth(), dispatcher.counts)
-		}
+		)
 	}
 }

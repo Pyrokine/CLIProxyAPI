@@ -8680,7 +8680,7 @@ func schedulerTargetsForResult(auth *Auth, result Result) ([]string, bool) {
 	case cliproxyexecutor.StateEffectScopeExactModel:
 		_, model := findModelState(auth, result.Model)
 		if model == "" {
-			model = canonicalModelKey(result.Model)
+			model = routingModelKey(result.Provider, result.Model)
 		}
 		if model == "" {
 			return nil, true
@@ -8694,12 +8694,12 @@ func schedulerTargetsForResult(auth *Auth, result Result) ([]string, bool) {
 		states := quotaFamilyModelStates(auth, result.Model, family, false)
 		models := make([]string, 0, len(states))
 		for model := range states {
-			if model = canonicalModelKey(model); model != "" {
+			if model = storedModelKey(result.Provider, model); model != "" {
 				models = append(models, model)
 			}
 		}
 		if len(models) == 0 {
-			if model := canonicalModelKey(result.Model); model != "" {
+			if model := routingModelKey(result.Provider, result.Model); model != "" {
 				models = append(models, model)
 			}
 		}
@@ -8770,9 +8770,9 @@ func applyExactModelFailure(
 	if state == nil {
 		return
 	}
-	model = canonicalModelKey(model)
+	model = storedModelKey(result.Provider, model)
 	if model == "" {
-		model = canonicalModelKey(result.Model)
+		model = routingModelKey(result.Provider, result.Model)
 	}
 	previousRetryAfter := state.NextRetryAfter
 	state.Status = StatusError
@@ -9266,13 +9266,13 @@ func normalizeAuthModelStates(auth *Auth) {
 		if state == nil {
 			continue
 		}
-		key := canonicalModelKey(model)
+		key := storedModelKey(auth.Provider, model)
 		if key == "" {
 			key = model
 		}
 		candidate := state.Clone()
 		if candidate.EffectScope == cliproxyexecutor.StateEffectScopeExactModel &&
-			canonicalModelKey(candidate.EffectKey) == key {
+			storedModelKey(auth.Provider, candidate.EffectKey) == key {
 			candidate.EffectKey = key
 		}
 		folded[key] = mergeModelStates(folded[key], candidate, model == key)
@@ -9322,7 +9322,7 @@ func findModelState(auth *Auth, model string) (*ModelState, string) {
 	if state := auth.ModelStates[model]; state != nil {
 		return state, model
 	}
-	modelKey := canonicalModelKey(model)
+	modelKey := authModelRoutingKey(auth, model)
 	if modelKey != "" && modelKey != model {
 		if state := auth.ModelStates[modelKey]; state != nil {
 			return state, modelKey

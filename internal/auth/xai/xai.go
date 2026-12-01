@@ -235,10 +235,11 @@ func (a *Auth) WaitForAuthorization(ctx context.Context, deviceCode *DeviceCodeR
 		tokenEndpoint = strings.TrimSpace(deviceCode.TokenEndpoint)
 	}
 	return &AuthBundle{
-		TokenData:     *tokenData,
-		LastRefresh:   time.Now().UTC().Format(time.RFC3339),
-		BaseURL:       DefaultAPIBaseURL,
-		TokenEndpoint: tokenEndpoint,
+		TokenData:      *tokenData,
+		LastRefresh:    time.Now().UTC().Format(time.RFC3339),
+		BaseURL:        DefaultAPIBaseURL,
+		TokenEndpoint:  tokenEndpoint,
+		deviceExchange: true,
 	}, nil
 }
 
@@ -544,26 +545,27 @@ func (a *Auth) postTokenForm(ctx context.Context, tokenEndpoint string, form url
 	), nil
 }
 
-// CreateTokenStorage converts an auth bundle into persistable storage.
-func (a *Auth) CreateTokenStorage(bundle *AuthBundle) *TokenStorage {
+// createTokenStorage converts an auth bundle into persistable storage.
+func (a *Auth) createTokenStorage(bundle *AuthBundle) *TokenStorage {
 	if bundle == nil {
 		return nil
 	}
 	return &TokenStorage{
-		Type:          "xai",
-		AccessToken:   bundle.TokenData.AccessToken,
-		RefreshToken:  bundle.TokenData.RefreshToken,
-		IDToken:       bundle.TokenData.IDToken,
-		TokenType:     bundle.TokenData.TokenType,
-		ExpiresIn:     bundle.TokenData.ExpiresIn,
-		Expire:        bundle.TokenData.Expire,
-		LastRefresh:   bundle.LastRefresh,
-		Email:         strings.TrimSpace(bundle.TokenData.Email),
-		Subject:       bundle.TokenData.Subject,
-		BaseURL:       firstNonEmpty(bundle.BaseURL, DefaultAPIBaseURL),
-		RedirectURI:   bundle.RedirectURI,
-		TokenEndpoint: bundle.TokenEndpoint,
-		AuthKind:      "oauth",
+		Type:           "xai",
+		AccessToken:    bundle.TokenData.AccessToken,
+		RefreshToken:   bundle.TokenData.RefreshToken,
+		IDToken:        bundle.TokenData.IDToken,
+		TokenType:      bundle.TokenData.TokenType,
+		ExpiresIn:      bundle.TokenData.ExpiresIn,
+		Expire:         bundle.TokenData.Expire,
+		LastRefresh:    bundle.LastRefresh,
+		Email:          strings.TrimSpace(bundle.TokenData.Email),
+		Subject:        bundle.TokenData.Subject,
+		BaseURL:        firstNonEmpty(bundle.BaseURL, DefaultAPIBaseURL),
+		RedirectURI:    bundle.RedirectURI,
+		TokenEndpoint:  bundle.TokenEndpoint,
+		AuthKind:       "oauth",
+		deviceExchange: bundle.deviceExchange,
 	}
 }
 

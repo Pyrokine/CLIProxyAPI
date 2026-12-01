@@ -43,7 +43,7 @@ func captureResultGenerationSnapshot(auth *Auth, model string) resultGenerationS
 	if auth == nil || strings.TrimSpace(auth.ID) == "" {
 		return resultGenerationSnapshot{}
 	}
-	model = canonicalModelKey(model)
+	model = authModelRoutingKey(auth, model)
 	family, familyGeneration := observedQuotaFamilyGeneration(auth, model)
 	return resultGenerationSnapshot{
 		valid:                     true,
@@ -199,7 +199,7 @@ func resultPolicyEffectTarget(
 	switch disposition.EffectScope {
 	case cliproxyexecutor.StateEffectScopeExactModel,
 		cliproxyexecutor.StateEffectScopeQuotaFamily:
-		return canonicalModelKey(result.Model)
+		return routingModelKey(result.Provider, result.Model)
 	case cliproxyexecutor.StateEffectScopeCredential:
 		return result.AuthID
 	default:

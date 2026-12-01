@@ -112,7 +112,8 @@ func TestCredentialRepairVertexClearAndNameOnlyModelsRoundTrip(t *testing.T) {
 		t.Fatalf("reset changed credential fields: %+v", entry)
 	}
 	if len(entry.Models) != 3 || entry.Models[0].Name != "Name Only" || entry.Models[0].Alias != "Name Only" ||
-		entry.Models[0].DisplayName != "Display" || !entry.Models[0].ForceMapping || entry.Models[1].Alias != "Same Name" ||
+		entry.Models[0].DisplayName != "Display" || !entry.Models[0].ForceMapping ||
+		entry.Models[1].Alias != "Same Name" ||
 		entry.Models[2].Alias != "Client" {
 		t.Fatalf("stored model mappings = %+v", entry.Models)
 	}
@@ -152,8 +153,12 @@ func TestCredentialRepairRejectsDuplicateEditWithoutDroppingSibling(t *testing.T
 				post := func(c *gin.Context) { resource.post(h, c) }
 				patch := func(c *gin.Context) { resource.patch(h, c) }
 				credentialRepairRequest(
-					t, post, http.MethodPost, path,
-					`{"api-key":"synthetic-shared-key","base-url":"https://first.example.invalid","prefix":"one","priority":10}`,
+					t,
+					post,
+					http.MethodPost,
+					path,
+					(`{"api-key":"synthetic-shared-key","base-url":"https://first.example.invalid",` +
+						`"prefix":"one","priority":10}`),
 					http.StatusCreated,
 				)
 				second := resource.second
@@ -236,7 +241,8 @@ func TestCredentialRepairSelectedDeletePreservesSiblingAndLegacyContract(t *test
 				for _, prefix := range []string{"first", "second"} {
 					credentialRepairRequest(
 						t, post, http.MethodPost, path, fmt.Sprintf(
-							`{"api-key":"synthetic-shared-key","base-url":"https://shared.example.invalid","prefix":%q}`,
+							(`{"api-key":"synthetic-shared-key","base-url":"https://shared.example.invalid",`+
+								`"prefix":%q}`),
 							prefix,
 						), http.StatusCreated,
 					)
@@ -262,7 +268,8 @@ func TestCredentialRepairSelectedDeletePreservesSiblingAndLegacyContract(t *test
 				legacy := `{"api-key":"synthetic-shared-key","base-url":"https://shared.example.invalid"}`
 				credentialRepairRequest(t, remove, http.MethodDelete, path, legacy, http.StatusBadRequest)
 				rows := credentialConfigRows(t, h, resourceKey)
-				if len(rows) != 2 || rows[0].EntryRef == "" || rows[1].EntryRef == "" || rows[0].EntryRef == rows[1].EntryRef {
+				if len(rows) != 2 || rows[0].EntryRef == "" || rows[1].EntryRef == "" ||
+					rows[0].EntryRef == rows[1].EntryRef {
 					t.Fatalf("distinct routes lack distinct references: %+v", rows)
 				}
 				staleRef := fmt.Sprintf(`{"entry-ref":%q}`, rows[1].EntryRef)

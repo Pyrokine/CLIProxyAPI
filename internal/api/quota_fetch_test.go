@@ -28,6 +28,38 @@ func TestQuotaCredentialTypeForProviderAcceptsGeminiFileType(t *testing.T) {
 	}
 }
 
+func TestFetchGeminiQuotaPreservesUsageWhenCodeAssistIsInvalid(t *testing.T) {
+	const usage = `{"buckets":[{"remainingFraction":0.5}]}`
+	result, err := fetchGeminiQuotaResultContext(
+		context.Background(),
+		func(_ context.Context, req quota.APICallRequest) (*quota.APICallResponse, error) {
+			switch req.URL {
+			case geminiQuotaURL:
+				return &quota.APICallResponse{StatusCode: http.StatusOK, Body: json.RawMessage(usage)}, nil
+			case geminiCodeAssistURL:
+				return &quota.APICallResponse{StatusCode: http.StatusOK, Body: json.RawMessage(`{`)}, nil
+			default:
+				t.Fatalf("unexpected Gemini quota request: %q", req.URL)
+				return nil, nil
+			}
+		},
+		"gemini-fixture",
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Completeness != quota.FetchPartial || result.PartialError != "gemini code assist returned invalid JSON" {
+		t.Fatalf("quota observation = %#v", result)
+	}
+	var payload map[string]json.RawMessage
+	if err := json.Unmarshal(result.Data, &payload); err != nil {
+		t.Fatal(err)
+	}
+	if string(payload["quota"]) != usage || payload["codeAssist"] != nil {
+		t.Fatalf("quota payload = %s", result.Data)
+	}
+}
+
 func TestResponseServerTimeOffsetMilliseconds(t *testing.T) {
 	observedAt := time.Date(2026, 8, 16, 12, 0, 0, 0, time.UTC)
 	serverTime := observedAt.Add(2 * time.Minute)

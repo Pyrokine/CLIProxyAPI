@@ -86,7 +86,8 @@ func TestQuotaRefreshTaskFinalStatusFollowsCommit(t *testing.T) {
 					}
 					time.Sleep(time.Millisecond)
 				}
-				if got := get(); got.Status != quotaRefreshTaskStatusRunning || got.CompletedAt != nil || got.Summary.Succeeded != 1 {
+				if got := get(); got.Status != quotaRefreshTaskStatusRunning || got.CompletedAt != nil ||
+					got.Summary.Succeeded != 1 {
 					t.Fatalf("blocked write exposed a terminal task: %+v", got)
 				}
 				if err := conn.Close(); err != nil {

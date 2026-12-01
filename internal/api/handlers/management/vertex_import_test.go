@@ -35,8 +35,12 @@ func TestImportVertexCredentialValidatesLocationAndTokenURL(t *testing.T) {
 	for _, tc := range []struct {
 		name, form, query, wantLocation, wantError string
 		tokenURL                                   any
+		formPresent, queryPresent, wantDefaulted   bool
 	}{
-		{name: "default region and token URL", wantLocation: "us-central1"},
+		{name: "omitted location defaults", wantLocation: "us-central1", wantDefaulted: true},
+		{name: "explicit empty form remains explicit", formPresent: true, wantLocation: "us-central1"},
+		{name: "explicit empty query remains explicit", queryPresent: true, wantLocation: "us-central1"},
+		{name: "explicit default region remains explicit", form: "us-central1", wantLocation: "us-central1"},
 		{
 			name: "query region", query: " europe-west12 ", wantLocation: "europe-west12",
 			tokenURL: "https://oauth2.googleapis.com/token",
@@ -65,16 +69,21 @@ func TestImportVertexCredentialValidatesLocationAndTokenURL(t *testing.T) {
 				if err := json.NewEncoder(part).Encode(sa); err != nil {
 					t.Fatal(err)
 				}
-				if err := writer.WriteField("location", tc.form); err != nil {
-					t.Fatal(err)
+				if tc.form != "" || tc.formPresent {
+					if err := writer.WriteField("location", tc.form); err != nil {
+						t.Fatal(err)
+					}
 				}
 				if err := writer.Close(); err != nil {
 					t.Fatal(err)
 				}
 				response := httptest.NewRecorder()
 				ctx, _ := gin.CreateTestContext(response)
-				query := url.Values{"location": {tc.query}}.Encode()
-				ctx.Request = httptest.NewRequest(http.MethodPost, "/v0/management/vertex/import?"+query, &body)
+				requestPath := "/v0/management/vertex/import"
+				if tc.query != "" || tc.queryPresent {
+					requestPath += "?" + url.Values{"location": {tc.query}}.Encode()
+				}
+				ctx.Request = httptest.NewRequest(http.MethodPost, requestPath, &body)
 				ctx.Request.Header.Set("Content-Type", writer.FormDataContentType())
 				h.ImportVertexCredential(ctx)
 
@@ -99,8 +108,13 @@ func TestImportVertexCredentialValidatesLocationAndTokenURL(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				var saved struct{ Location string }
-				if err := json.Unmarshal(raw, &saved); err != nil || saved.Location != tc.wantLocation {
+				var saved struct {
+					Location          string
+					LocationDefaulted bool `json:"location_defaulted"`
+				}
+				if err := json.Unmarshal(
+					raw, &saved,
+				); err != nil || saved.Location != tc.wantLocation || saved.LocationDefaulted != tc.wantDefaulted {
 					t.Fatalf("stored location = %q, error = %v; want %q", saved.Location, err, tc.wantLocation)
 				}
 			},

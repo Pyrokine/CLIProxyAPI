@@ -839,6 +839,8 @@ func NewServer(
 				return fetchXAIQuotaResultContext(ctx, localAPICall, entry.AuthIndex)
 			case quota.TypeDevin:
 				return fetchDevinQuotaResultContext(ctx, s.configSnapshot(), authManager, entry.AuthIndex)
+			case quota.TypeCopilot:
+				return s.mgmt.FetchCopilotQuota(ctx, entry)
 			default:
 				return quota.FetchResult{}, fmt.Errorf("quota fetch not implemented for type %s", entry.Type)
 			}
@@ -1743,6 +1745,7 @@ func (s *Server) registerManagementRoutes() {
 
 		mgmt.GET("/anthropic-auth-url", s.mgmt.RequestAnthropicToken)
 		mgmt.GET("/codex-auth-url", s.mgmt.RequestCodexToken)
+		mgmt.GET("/copilot-auth-url", s.mgmt.RequestCopilotToken)
 		mgmt.GET("/gemini-cli-auth-url", s.mgmt.RequestGeminiCLIToken)
 		mgmt.GET("/antigravity-auth-url", s.mgmt.RequestAntigravityToken)
 		mgmt.GET("/qwen-auth-url", s.mgmt.RequestQwenToken)
@@ -1753,6 +1756,10 @@ func (s *Server) registerManagementRoutes() {
 		mgmt.GET("/devin-auth-url", s.mgmt.RequestDevinToken)
 		mgmt.GET("/iflow-auth-url", s.mgmt.RequestIFlowToken)
 		mgmt.POST("/iflow-auth-url", s.mgmt.RequestIFlowCookieToken)
+		mgmt.POST("/oauth/start", s.mgmt.StartOAuth)
+		mgmt.POST("/oauth/siwc/bind", s.mgmt.StartSIWCBind)
+		mgmt.GET("/oauth/siwc/status", s.mgmt.GetSIWCStatus)
+		mgmt.POST("/oauth/siwc/callback", s.mgmt.PostSIWCCallback)
 		mgmt.POST("/oauth-callback", s.mgmt.PostOAuthCallback)
 		mgmt.GET("/get-auth-status", s.mgmt.GetAuthStatus)
 		mgmt.DELETE("/oauth-session", s.mgmt.CancelAuthSession)

@@ -133,6 +133,10 @@ func main() {
 	flag.BoolVar(&lf.iflowLogin, "iflow-login", false, "Login to iFlow using OAuth")
 	flag.BoolVar(&lf.iflowCookie, "iflow-cookie", false, "Login to iFlow using Cookie")
 	flag.BoolVar(&lf.noBrowser, "no-browser", false, "Don't open browser automatically for OAuth")
+	flag.StringVar(
+		&lf.proxyURL, "login-proxy", "",
+		"Proxy URL for supported OAuth logins; saved with the credential (http, https, socks5, socks5h)",
+	)
 	flag.IntVar(
 		&lf.oauthCallbackPort, "oauth-callback-port", 0,
 		"Override OAuth callback port (defaults to provider-specific port)",
@@ -143,6 +147,7 @@ func main() {
 	flag.BoolVar(&lf.metaLogin, "meta-login", false, "Login to Meta using OAuth device code flow")
 	flag.BoolVar(&lf.xaiLogin, "xai-login", false, "Login to xAI using OAuth device code flow")
 	flag.BoolVar(&lf.devinLogin, "devin-login", false, "Login to Devin using OAuth")
+	flag.BoolVar(&lf.copilotLogin, "copilot-login", false, "Login to GitHub Copilot using device authorization")
 	flag.StringVar(&lf.projectID, "project_id", "", "Project ID (Gemini only, not required)")
 	flag.StringVar(&configPath, "config", defaultConfigPath, "Configure File Path")
 	flag.StringVar(&lf.vertexImport, "vertex-import", "", "Import Vertex service account key JSON file")
@@ -201,6 +206,10 @@ func main() {
 	}
 
 	flag.Parse()
+	if err := lf.validateProxy(testConfig || pluginHost.HasTriggeredCommandLineFlags()); err != nil {
+		log.Error(err)
+		os.Exit(2)
+	}
 
 	// -t validates the requested file without startup fallback or configuration writes.
 	if testConfig {

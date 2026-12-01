@@ -297,6 +297,13 @@ func attachResolvedAPIKeyModelInfo(
 		}
 		if auth.AuthKind() == AuthKindOAuth {
 			switch strings.ToLower(strings.TrimSpace(auth.Provider)) {
+			case "copilot":
+				if localCopilotModelAuth(auth) {
+					if info := authModelInfo(auth, upstreamModel); info != nil {
+						info.ID = info.CopilotRoute.ModelID
+						return attachResolvedModelInfo(req, resolvedOAuthModelInfoMetadataKey, info), nil
+					}
+				}
 			case "vertex", "gemini-cli", "aistudio":
 				info := authModelInfo(auth, routeModel)
 				if info == nil {
@@ -423,11 +430,14 @@ func authModelInfo(auth *Auth, model string) *registry.ModelInfo {
 	if auth == nil {
 		return nil
 	}
-	modelKey := canonicalModelKey(model)
+	modelKey := authModelRoutingKey(auth, model)
 	if modelKey == "" {
 		return nil
 	}
 	reg := registry.GetGlobalRegistry()
+	if localCopilotModelAuth(auth) {
+		return reg.GetCopilotModelForClient(auth.ID, modelKey)
+	}
 	if info := reg.GetModelInfoForClient(auth.ID, modelKey); info != nil {
 		return info
 	}

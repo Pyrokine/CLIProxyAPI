@@ -3,7 +3,9 @@ package management
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -56,6 +58,7 @@ var (
 		"last_refreshed_at",
 		"lastRefreshedAt",
 	}
+	errInvalidAuthUpload             = errors.New("invalid auth file")
 	errAuthFileChangedDuringDeletion = errors.New("auth file changed during deletion")
 	errPluginVirtualAuth             = errors.New(
 		"plugin virtual auth cannot be modified directly; edit or delete the source auth file",
@@ -66,6 +69,7 @@ const (
 	anthropicCallbackPort = 54545
 	geminiCallbackPort    = 8085
 	codexCallbackPort     = 1455
+	authUploadByteLimit   = 10 << 20
 )
 
 type callbackForwarder struct {
@@ -274,6 +278,28 @@ func (h *Handler) authFlowConfig(c *gin.Context) (*config.Config, bool) {
 	if strings.TrimSpace(flowCfg.AuthDir) == "" {
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "auth directory not configured"})
 		return nil, false
+	}
+	if options := oauthStartFromContext(c.Request.Context()); options != nil {
+		if flowCfg.Home.Enabled {
+			rejectMutation(c.Request.Context())
+			c.JSON(http.StatusServiceUnavailable, gin.H{"error": "local OAuth is unavailable in Home mode"})
+			return nil, false
+		}
+		flowCfg.ProxyURL = options.effectiveProxy(flowCfg.ProxyURL)
+		if !validOAuthProxy(flowCfg.ProxyURL) {
+			rejectMutation(c.Request.Context())
+			c.JSON(http.StatusBadRequest, gin.H{"error": "effective login proxy is invalid"})
+			return nil, false
+		}
+		if target := options.target; target != nil {
+			if resolved, ok := oauthReloginPath(
+				flowCfg.AuthDir, target.path, target.id,
+			); !ok || resolved != target.realPath {
+				rejectMutation(c.Request.Context())
+				c.JSON(http.StatusConflict, gin.H{"error": "selected credential changed; start login again"})
+				return nil, false
+			}
+		}
 	}
 	return flowCfg, true
 }
@@ -824,7 +850,7 @@ func (h *Handler) buildAuthFileEntry(auth *coreauth.Auth) gin.H {
 		"label":           auth.Label,
 		"status":          status,
 		"status_message":  strings.TrimSpace(string(util.MaskSensitivePayload([]byte(statusMessage)))),
-		"disabled":        auth.Disabled,
+		"disabled":        auth.Disabled || coreauth.HasAntigravityTOSViolation(auth),
 		"unavailable":     unavailable,
 		"runtime_only":    runtimeOnly,
 		"source":          "memory",
@@ -832,6 +858,20 @@ func (h *Handler) buildAuthFileEntry(auth *coreauth.Auth) gin.H {
 		"success":         auth.Success,
 		"failed":          auth.Failed,
 		"recent_requests": auth.RecentRequestsSnapshot(time.Now()),
+	}
+	if portal, ok := auth.Metadata["plugin_oauth_portal"].(string); ok {
+		if canonical, err := normalizePluginOAuthProvider(portal); err == nil && canonical != "" {
+			entry["oauth_provider"] = canonical
+		}
+	}
+	if !runtimeOnly && auth.AuthKind() == coreauth.AuthKindOAuth && auth.LastError != nil &&
+		(auth.LastError.Code == "refresh_token_expired" || coreauth.HasDisabledInvalidGrantFailure(auth) ||
+			coreauth.HasUnauthorizedAuthFailure(auth) && auth.LastError.Message == "invalid_grant") {
+		entry["requires_sign_in"] = true
+		entry["renewal_state"] = "sign_in_required"
+		if statusMessage == "" {
+			entry["status_message"] = "Sign in again to renew this credential"
+		}
 	}
 	entry["quota"] = quotaObservationPayloadForProvider(auth.Provider, auth.Quota)
 	entry["model_quotas"] = modelQuotaObservationPayload(auth.Provider, auth.ModelStates)
@@ -882,6 +922,29 @@ func (h *Handler) buildAuthFileEntry(auth *coreauth.Auth) gin.H {
 	}
 	if claims := extractCodexIDTokenClaims(auth); claims != nil {
 		entry["id_token"] = claims
+	}
+	if !runtimeOnly && strings.EqualFold(strings.TrimSpace(auth.Provider), "codex") &&
+		auth.AuthKind() == coreauth.AuthKindOAuth && auth.AuthSourceKind() == coreauth.AuthSourceFile {
+		cfg := h.configSnapshot()
+		if h.siwcConfigured(cfg) {
+			now := time.Now()
+			state, expiresAt := siwcStateForAuth(auth, cfg.CodexSIWCClientID, now)
+			if auth.Disabled || auth.Status == coreauth.StatusDisabled {
+				state, expiresAt = "off", time.Time{}
+			} else if revision := authAttribute(
+				auth, coreauth.PersistedSHA256Attribute,
+			); entry["source"] == "file" && revision != "" {
+				enabled := codex.SIWCEnabled(auth.Metadata)
+				canEnable := canEnableSIWC(auth.Metadata, cfg.CodexSIWCClientID, now)
+				if enabled || canEnable {
+					entry["siwc_preference"] = gin.H{"enabled": enabled, "can_enable": canEnable, "revision": revision}
+				}
+			}
+			entry["siwc_status"] = state
+			if !expiresAt.IsZero() {
+				entry["siwc_expires_at"] = expiresAt.UTC().Format(time.RFC3339Nano)
+			}
+		}
 	}
 	if priority, ok := authPriorityValue(auth); ok {
 		entry["priority"] = priority
@@ -1083,6 +1146,25 @@ func authFileExcludedModels(auth *coreauth.Auth) []string {
 		}
 	}
 	return normalizeAuthFileExcludedModels(values)
+}
+
+func parseAuthFileExcludedModels(raw any) ([]string, error) {
+	if raw == nil {
+		return nil, nil
+	}
+	entries, ok := raw.([]any)
+	if !ok {
+		return nil, errors.New("excluded_models must be an array of strings")
+	}
+	models := make([]string, 0, len(entries))
+	for _, item := range entries {
+		value, ok := item.(string)
+		if !ok {
+			return nil, errors.New("each excluded_models item must be a string")
+		}
+		models = append(models, value)
+	}
+	return normalizeAuthFileExcludedModels(models), nil
 }
 
 func normalizeAuthFileExcludedModels(values []string) []string {
@@ -1309,15 +1391,27 @@ func authsFromUploadedFile(
 	path string,
 	data []byte,
 ) ([]*coreauth.Auth, bool, bool, error) {
-	if parser != nil {
-		metadata, errUnmarshal := coreauth.DecodeCredentialMetadata(data)
-		if errUnmarshal != nil {
-			return nil, false, false, fmt.Errorf("invalid auth file: %w", errUnmarshal)
+	metadata, err := coreauth.DecodeCredentialMetadata(data)
+	if err != nil {
+		return nil, false, false, fmt.Errorf("%w: invalid JSON object", errInvalidAuthUpload)
+	}
+	if value, set := metadata["type"]; set {
+		if _, ok := value.(string); !ok {
+			return nil, false, false, fmt.Errorf("%w: type must be a string", errInvalidAuthUpload)
 		}
+	}
+	rawExclusions, present := metadata["excluded_models"]
+	if !present {
+		rawExclusions = metadata["excluded-models"]
+	}
+	if _, err = parseAuthFileExcludedModels(rawExclusions); err != nil {
+		return nil, false, false, fmt.Errorf("%w: %w", errInvalidAuthUpload, err)
+	}
+	if parser != nil {
 		coreauth.NormalizeCredentialMetadata(metadata)
 		if _, _, errProfile := coreauth.ClaudeFingerprintProfile(&coreauth.Auth{Metadata: metadata}); errProfile !=
 			nil {
-			return nil, false, false, errProfile
+			return nil, false, false, fmt.Errorf("%w: %w", errInvalidAuthUpload, errProfile)
 		}
 		provider, _ := metadata["type"].(string)
 		parseCtx := sdkAuth.WithPluginAuthParser(ctx, parser)
@@ -1340,9 +1434,9 @@ func authsFromUploadedFile(
 			return auths, false, true, nil
 		}
 	}
-	auth, hasLastRefresh, errAuth := authFromFile(authDir, path, data)
-	if errAuth != nil || auth == nil {
-		return nil, hasLastRefresh, false, errAuth
+	auth, hasLastRefresh, errAuth := authFromFileMetadata(authDir, path, data, metadata)
+	if errAuth != nil {
+		return nil, hasLastRefresh, false, fmt.Errorf("%w: %w", errInvalidAuthUpload, errAuth)
 	}
 	return []*coreauth.Auth{auth}, hasLastRefresh, false, nil
 }
@@ -1367,12 +1461,24 @@ func persistUploadedAuthFile(
 	path string,
 	data []byte,
 ) error {
-	unlockFile := authfile.LockFileMutation(path)
+	var unlockFile func()
+	var err error
+	if _, local := store.(*sdkAuth.FileTokenStore); local || store == nil {
+		_, unlockFile, err = authfile.LockTokenFileMutation(ctx, path)
+	} else {
+		unlockFile, err = authfile.LockFileMutationContext(ctx, path)
+	}
+	if err != nil {
+		return err
+	}
 	defer unlockFile()
-	previous, errRead := os.ReadFile(path)
+	previous, errRead := authfile.ReadTokenFile(path)
 	existed := errRead == nil
 	if errRead != nil && !errors.Is(errRead, os.ErrNotExist) {
 		return fmt.Errorf("read existing auth file: %w", errRead)
+	}
+	if err = ctx.Err(); err != nil {
+		return err
 	}
 	if errWrite := authfile.WriteTokenFileAtomic(path, data); errWrite != nil {
 		return fmt.Errorf("failed to write auth file: %w", errWrite)
@@ -1533,7 +1639,7 @@ func (h *Handler) saveUploadedAuth(ctx context.Context, authDir, path string, da
 	if candidate, ok := h.pluginHost.(uploadedAuthParser); ok {
 		parser = candidate
 	}
-	auths, _, pluginHandled, errValidate := authsFromUploadedFile(ctx, parser, authDir, path, data)
+	auths, hasLastRefresh, pluginHandled, errValidate := authsFromUploadedFile(ctx, parser, authDir, path, data)
 	if errValidate != nil {
 		rejectMutation(ctx)
 		return errValidate
@@ -1550,6 +1656,12 @@ func (h *Handler) saveUploadedAuth(ctx context.Context, authDir, path string, da
 		mutationCtx,
 		auth.ID,
 		func(persistCtx context.Context) (*coreauth.Auth, error) {
+			if current, ok := h.authManager.GetByID(auth.ID); ok && refreshOwnerMatches(current, auth) {
+				if !hasLastRefresh {
+					auth.LastRefreshedAt = current.LastRefreshedAt
+				}
+				auth.NextRefreshAfter = current.NextRefreshAfter
+			}
 			if errPersist := persistUploadedAuthFile(persistCtx, h.tokenStore, path, data); errPersist != nil {
 				return nil, errPersist
 			}
@@ -1589,6 +1701,10 @@ func (h *Handler) UploadAuthFile(c *gin.Context) {
 	}
 	ctx := c.Request.Context()
 	form, err := c.MultipartForm()
+	if managementBodyErrorStatus(c, err) == http.StatusRequestEntityTooLarge {
+		c.JSON(http.StatusRequestEntityTooLarge, gin.H{"error": "failed to read body"})
+		return
+	}
 	if err == nil && form != nil && len(form.File) > 0 {
 		files := form.File["file"]
 		fields := make([]string, 0, len(form.File))
@@ -1603,6 +1719,7 @@ func (h *Handler) UploadAuthFile(c *gin.Context) {
 		}
 		uploadedFiles := make([]string, 0, len(files))
 		failed := make([]gin.H, 0)
+		invalid := 0
 		for _, file := range files {
 			dst, errV := validateAuthFileName(authDir, filepath.Base(file.Filename))
 			if errV != nil {
@@ -1617,13 +1734,20 @@ func (h *Handler) UploadAuthFile(c *gin.Context) {
 				)
 				continue
 			}
-			data, errRead := io.ReadAll(io.LimitReader(source, 10<<20))
+			data, errRead := io.ReadAll(io.LimitReader(source, authUploadByteLimit+1))
 			errClose := source.Close()
+			if len(data) > authUploadByteLimit {
+				failed = append(failed, gin.H{"name": file.Filename, "error": "auth file exceeds 10 MiB"})
+				continue
+			}
 			if errRead != nil || errClose != nil {
 				failed = append(failed, gin.H{"name": file.Filename, "error": "failed to read upload"})
 				continue
 			}
 			if errSave := h.saveUploadedAuth(ctx, authDir, dst, data); errSave != nil {
+				if errors.Is(errSave, errInvalidAuthUpload) {
+					invalid++
+				}
 				failed = append(failed, gin.H{"name": file.Filename, "error": errSave.Error()})
 				continue
 			}
@@ -1634,8 +1758,9 @@ func (h *Handler) UploadAuthFile(c *gin.Context) {
 		if len(failed) > 0 {
 			status = "partial"
 			statusCode = http.StatusMultiStatus
-		}
-		if len(failed) > 0 {
+			if invalid == len(files) {
+				statusCode = http.StatusBadRequest
+			}
 			failMutation(ctx)
 		} else {
 			CompleteMutation(ctx)
@@ -1651,13 +1776,22 @@ func (h *Handler) UploadAuthFile(c *gin.Context) {
 		c.JSON(400, gin.H{"error": errV.Error()})
 		return
 	}
-	data, err := io.ReadAll(io.LimitReader(c.Request.Body, 10<<20))
+	data, err := io.ReadAll(io.LimitReader(c.Request.Body, authUploadByteLimit+1))
 	if err != nil {
-		c.JSON(400, gin.H{"error": "failed to read body"})
+		c.JSON(managementBodyErrorStatus(c, err), gin.H{"error": "failed to read body"})
+		return
+	}
+	if len(data) > authUploadByteLimit {
+		rejectMutation(ctx)
+		c.JSON(http.StatusRequestEntityTooLarge, gin.H{"error": "auth file exceeds 10 MiB"})
 		return
 	}
 	if err = h.saveUploadedAuth(ctx, authDir, dst, data); err != nil {
-		c.JSON(500, gin.H{"error": err.Error()})
+		status := http.StatusInternalServerError
+		if errors.Is(err, errInvalidAuthUpload) {
+			status = http.StatusBadRequest
+		}
+		c.JSON(status, gin.H{"error": err.Error()})
 		return
 	}
 	CompleteMutation(ctx)
@@ -1724,9 +1858,12 @@ func (h *Handler) DeleteAuthFile(c *gin.Context) {
 	names := c.QueryArray("name")
 	batch := false
 	data, errRead := io.ReadAll(c.Request.Body)
-	if errRead != nil && len(names) == 0 {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "failed to read body"})
-		return
+	if errRead != nil {
+		status := managementBodyErrorStatus(c, errRead)
+		if status == http.StatusRequestEntityTooLarge || len(names) == 0 {
+			c.JSON(status, gin.H{"error": "failed to read body"})
+			return
+		}
 	}
 	if data = bytes.TrimSpace(data); errRead == nil && len(data) > 0 {
 		var errParse error
@@ -1880,6 +2017,8 @@ func quotaCredentialTypeForProvider(provider string) (quota.CredentialType, bool
 		return quota.TypeClaude, true
 	case string(quota.TypeCodex):
 		return quota.TypeCodex, true
+	case string(quota.TypeCopilot):
+		return quota.TypeCopilot, true
 	case string(quota.TypeGeminiCli):
 		return quota.TypeGeminiCli, true
 	case string(quota.TypeAntigravity):
@@ -2220,7 +2359,9 @@ func (h *Handler) syncQuotaSchedulerForAuth(auth *coreauth.Auth) {
 		return
 	}
 	h.quotaScheduler.RegisterBinding(fileName, credType, auth.Index, credentialRevision, equivalent...)
-	h.quotaScheduler.SetBindingDisabled(fileName, credType, auth.Index, auth.Disabled)
+	h.quotaScheduler.SetBindingDisabled(
+		fileName, credType, auth.Index, auth.Disabled || coreauth.HasAntigravityTOSViolation(auth),
+	)
 }
 
 func (h *Handler) syncQuotaSchedulerRemoval(path string) {
@@ -2250,6 +2391,10 @@ func authFromFile(authDir, path string, data []byte) (*coreauth.Auth, bool, erro
 	if errUnmarshal != nil {
 		return nil, false, fmt.Errorf("invalid auth file: %w", errUnmarshal)
 	}
+	return authFromFileMetadata(authDir, path, data, metadata)
+}
+
+func authFromFileMetadata(authDir, path string, data []byte, metadata map[string]any) (*coreauth.Auth, bool, error) {
 	coreauth.NormalizeCredentialMetadata(metadata)
 	if errWeight := coreauth.ValidateAuthWeight(&coreauth.Auth{Metadata: metadata}); errWeight != nil {
 		return nil, false, errWeight
@@ -2436,7 +2581,7 @@ func (h *Handler) PatchAuthFileStatus(c *gin.Context) {
 		ExpectedProbe json.RawMessage `json:"expected_probe"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid request body"})
+		c.JSON(managementBodyErrorStatus(c, err), gin.H{"error": "invalid request body"})
 		return
 	}
 
@@ -2538,12 +2683,23 @@ func (h *Handler) PatchAuthFileStatus(c *gin.Context) {
 
 	var updatedAuth *coreauth.Auth
 	var errUpdate error
+	publicationCtx := coreauth.WithDurableAuthPublication(ctx)
+	if !*req.Disabled {
+		publicationCtx = coreauth.WithAntigravityTOSReenable(publicationCtx)
+	}
 	if expectedProbe == nil {
-		updatedAuth, errUpdate = h.authManager.Update(coreauth.WithDurableAuthPublication(ctx), targetAuth)
+		updatedAuth, errUpdate = h.authManager.Update(
+			coreauth.WithExpectedAuthGeneration(publicationCtx, expectedAuth.Generation), targetAuth,
+		)
+		if errors.Is(errUpdate, coreauth.ErrAuthGenerationConflict) {
+			rejectMutation(ctx)
+			c.JSON(http.StatusConflict, gin.H{"error": "auth update was superseded"})
+			return
+		}
 	} else {
 		service := h.inspectionService()
 		updatedAuth, errUpdate = h.authManager.MergePersistentUpdateConditional(
-			coreauth.WithDurableAuthPublication(ctx), expectedAuth, targetAuth,
+			publicationCtx, expectedAuth, targetAuth,
 			func(reserve func() bool) bool {
 				service.mu.Lock()
 				defer service.mu.Unlock()
@@ -2680,8 +2836,10 @@ func (h *Handler) PatchAuthFileFields(c *gin.Context) {
 		RequestRetryLegacy   json.RawMessage   `json:"request-retry"`
 		Websockets           *bool             `json:"websockets"`
 		UsingAPI             *bool             `json:"using_api"`
-		ExcludedModels       *[]string         `json:"excluded_models"`
-		ExcludedModelsLegacy *[]string         `json:"excluded-models"`
+		UseSIWC              *bool             `json:"use_siwc"`
+		SIWCRevision         string            `json:"siwc_revision"`
+		ExcludedModels       json.RawMessage   `json:"excluded_models"`
+		ExcludedModelsLegacy json.RawMessage   `json:"excluded-models"`
 		ModelAliases         json.RawMessage   `json:"model_aliases"`
 		ModelAliasesLegacy   json.RawMessage   `json:"model-aliases"`
 		RequestScopedErrors  json.RawMessage   `json:"request_scoped_errors"`
@@ -2692,7 +2850,7 @@ func (h *Handler) PatchAuthFileFields(c *gin.Context) {
 	decoder := json.NewDecoder(c.Request.Body)
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(&req); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid request body"})
+		c.JSON(managementBodyErrorStatus(c, err), gin.H{"error": "invalid request body"})
 		return
 	}
 
@@ -2747,6 +2905,11 @@ func (h *Handler) PatchAuthFileFields(c *gin.Context) {
 		c.JSON(http.StatusConflict, gin.H{"error": errPluginVirtualAuth.Error()})
 		return
 	}
+	if targetAuth.AuthSourceKind() == coreauth.AuthSourceConfig {
+		c.JSON(http.StatusNotFound, gin.H{"error": "auth file not found"})
+		return
+	}
+	original := targetAuth.Clone()
 
 	changed := false
 	profileRaw := req.FingerprintProfile
@@ -2950,10 +3113,19 @@ func (h *Handler) PatchAuthFileFields(c *gin.Context) {
 		excludedModels = req.ExcludedModelsLegacy
 	}
 	if excludedModels != nil {
+		var value any
+		if err := json.Unmarshal(excludedModels, &value); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid excluded_models"})
+			return
+		}
+		normalized, err := parseAuthFileExcludedModels(value)
+		if err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			return
+		}
 		if targetAuth.Metadata == nil {
 			targetAuth.Metadata = make(map[string]any)
 		}
-		normalized := normalizeAuthFileExcludedModels(*excludedModels)
 		targetAuth.Metadata["excluded_models"] = normalized
 		delete(targetAuth.Metadata, "excluded-models")
 		syncAuthFileExcludedModelsAttribute(targetAuth, h.configSnapshot())
@@ -3027,14 +3199,35 @@ func (h *Handler) PatchAuthFileFields(c *gin.Context) {
 		changed = true
 	}
 
-	if !changed {
+	if !changed && req.UseSIWC == nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "no fields to update"})
 		return
 	}
 
 	targetAuth.UpdatedAt = time.Now()
 
-	updatedAuth, errUpdate := h.authManager.Update(coreauth.WithDurableAuthPublication(ctx), targetAuth)
+	var updatedAuth *coreauth.Auth
+	var errUpdate error
+	if req.UseSIWC == nil {
+		updatedAuth, errUpdate = h.authManager.MergePersistentUpdate(ctx, original, targetAuth)
+	} else {
+		if authIndex == "" || req.SIWCRevision == "" {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "auth-index and siwc_revision are required"})
+			return
+		}
+		updatedAuth, errUpdate = h.persistSIWCPreference(ctx, targetAuth, req.SIWCRevision, *req.UseSIWC)
+		if errors.Is(errUpdate, coreauth.ErrAuthGenerationConflict) {
+			c.JSON(
+				http.StatusPreconditionFailed,
+				gin.H{"error": "credential changed; refresh the credential before saving"},
+			)
+			return
+		}
+		if errors.Is(errUpdate, errSIWCPreferenceUnavailable) {
+			c.JSON(http.StatusConflict, gin.H{"error": errSIWCPreferenceUnavailable.Error()})
+			return
+		}
+	}
 	if errUpdate != nil {
 		c.JSON(
 			http.StatusInternalServerError,
@@ -3043,7 +3236,8 @@ func (h *Handler) PatchAuthFileFields(c *gin.Context) {
 		return
 	}
 	if updatedAuth == nil {
-		c.JSON(http.StatusConflict, gin.H{"error": "auth update was superseded"})
+		rejectMutation(ctx)
+		c.JSON(http.StatusConflict, gin.H{"error": "credential changed; refresh the credential before saving"})
 		return
 	}
 	RecordMutationEffect(ctx, "credential.published", "credential")
@@ -3140,8 +3334,25 @@ func (h *Handler) deleteAuthFile(ctx context.Context, authDir, path string) erro
 		return fmt.Errorf("token store unavailable")
 	}
 	versionedStore, versioned := store.(coreauth.VersionedStore)
+	_, local := store.(*sdkAuth.FileTokenStore)
 	var version coreauth.PersistedVersion
-	if versioned {
+	if local {
+		raw, err := authfile.ReadTokenFile(path)
+		if err != nil {
+			return fmt.Errorf("read auth version before deletion: %w", err)
+		}
+		digest, err := coreauth.DigestPersistedJSON(raw)
+		if err != nil {
+			return fmt.Errorf("read auth version before deletion: %w", err)
+		}
+		version = coreauth.PersistedVersion{Path: path, SHA256: digest}
+		for _, auth := range matched {
+			if observed := auth.Attributes[coreauth.PersistedSHA256Attribute]; observed != "" &&
+				observed != hex.EncodeToString(digest[:]) {
+				return errAuthFileChangedDuringDeletion
+			}
+		}
+	} else if versioned {
 		var err error
 		version, err = coreauth.ReadPersistedVersion(path)
 		if err != nil {
@@ -3159,6 +3370,13 @@ func (h *Handler) deleteAuthFile(ctx context.Context, authDir, path string) erro
 				if generation, ok := generations[auth.ID]; !ok || auth.Generation != generation {
 					return false, errAuthFileChangedDuringDeletion
 				}
+			}
+			if local {
+				unlock, err := authfile.LockFileMutationContext(deleteCtx, path)
+				if err != nil {
+					return false, err
+				}
+				defer unlock()
 			}
 			deleted := true
 			var errDelete error
@@ -3272,6 +3490,31 @@ func (h *Handler) saveTokenRecord(
 	if store == nil {
 		return "", fmt.Errorf("token store unavailable")
 	}
+	var reloginTarget *oauthReloginTarget
+	if options := oauthStartFromContext(ctx); options != nil {
+		reloginTarget = options.target
+	}
+	relogin := reloginTarget != nil
+	_, local := store.(*sdkAuth.FileTokenStore)
+	xaiLogin := record.Provider == "xai" && coreauth.HasAuthCreationIntent(ctx)
+	localXAI := local && xaiLogin
+	var xaiSubject string
+	var xaiPredecessor bool
+	if xaiLogin {
+		var trusted bool
+		xaiSubject, trusted = xaiauth.LoginSubject(record)
+		if !trusted {
+			return "", errOAuthAccountMismatch
+		}
+		if localXAI && !relogin {
+			name, err := xaiauth.ResolveLocalLoginName(ctx, authDir, record)
+			if err != nil {
+				return "", err
+			}
+			xaiPredecessor = name != record.FileName
+			record.ID, record.FileName = name, name
+		}
+	}
 	if record.Attributes == nil {
 		record.Attributes = make(map[string]string)
 	}
@@ -3294,9 +3537,25 @@ func (h *Handler) saveTokenRecord(
 		return "", fmt.Errorf("token record auth id is empty")
 	}
 
+	if xaiLogin && !relogin && !authFilePathsEqual(targetPath, filepath.Join(authDir, record.FileName)) {
+		return "", coreauth.ErrAuthGenerationConflict
+	}
 	if h.postAuthHook != nil {
+		id, name := record.ID, record.FileName
 		if errHook := h.postAuthHook(ctx, record); errHook != nil {
 			return "", fmt.Errorf("post-auth hook failed: %w", errHook)
+		}
+		if reloginTarget != nil && (!authFilePathsEqual(
+			targetPath, record.Attributes[coreauth.AttributePath],
+		) || record.ID != reloginTarget.id) {
+			return "", coreauth.ErrAuthGenerationConflict
+		}
+		if xaiLogin {
+			subject, trusted := xaiauth.LoginSubject(record)
+			if !trusted || subject != xaiSubject || record.ID != id || record.FileName != name ||
+				!authFilePathsEqual(targetPath, record.Attributes[coreauth.AttributePath]) {
+				return "", coreauth.ErrAuthGenerationConflict
+			}
 		}
 	}
 	var legacyClaude *coreauth.Auth
@@ -3360,15 +3619,71 @@ func (h *Handler) saveTokenRecord(
 		RecordMutationEffect(ctx, "credential.deleted", "credential")
 		return nil
 	}
+	var lockedSnapshot *coreauth.Auth
 	save := func(saveCtx context.Context) (string, error) {
 		setOAuthSessionPhaseFromContext(saveCtx, "publishing_file")
-		if coreauth.HasAuthCreationIntent(saveCtx) {
-			existing, _, errLoad := authFromFile(authDir, targetPath, nil)
-			if errLoad != nil && !errors.Is(errLoad, os.ErrNotExist) {
+		if (relogin || localXAI) && h.authManager != nil {
+			unlock, err := authfile.LockFileMutationContext(saveCtx, targetPath)
+			if err != nil {
+				return "", err
+			}
+			defer unlock()
+		}
+		localCodex := local && strings.EqualFold(record.Provider, "codex")
+		if localCodex || localXAI {
+			locked, unlock, err := authfile.LockTokenFile(saveCtx, targetPath)
+			if err != nil {
+				return "", err
+			}
+			defer unlock()
+			saveCtx = locked
+		}
+		readExisting := func() (*coreauth.Auth, error) {
+			var raw []byte
+			if localCodex || xaiLogin {
+				var err error
+				raw, err = authfile.ReadTokenFile(targetPath)
+				if err != nil {
+					return nil, err
+				}
+			}
+			existing, _, err := authFromFile(authDir, targetPath, raw)
+			return existing, err
+		}
+		mergeExisting := coreauth.MergeExistingAuthMetadata
+		if xaiLogin {
+			mergeExisting = xaiauth.MergeLoginCredential
+			if h.authManager != nil {
+				if current, ok := h.authManager.GetByID(authID); ok &&
+					(!authFilePathsEqual(current.Attributes[coreauth.AttributePath], targetPath) ||
+						localXAI && current.AuthSourceKind() != coreauth.AuthSourceFile ||
+						current.Provider != "xai" ||
+						xaiSubject == "" || xaiauth.StoredSubject(current.Metadata) != xaiSubject) {
+					return "", coreauth.ErrAuthGenerationConflict
+				}
+			}
+		}
+		if target := reloginTarget; target != nil {
+			if resolved, ok := oauthReloginPath(
+				h.authDirSnapshot(), targetPath, authID,
+			); !ok || resolved != target.realPath {
+				return "", coreauth.ErrAuthGenerationConflict
+			}
+			existing, errLoad := readExisting()
+			if errLoad != nil || existing == nil ||
+				existing.Attributes[coreauth.PersistedSHA256Attribute] != target.digest {
+				return "", coreauth.ErrAuthGenerationConflict
+			}
+			if errMerge := mergeExisting(record, existing.Metadata); errMerge != nil {
+				return "", fmt.Errorf("preserve existing credential settings: %w", errMerge)
+			}
+		} else if coreauth.HasAuthCreationIntent(saveCtx) {
+			existing, errLoad := readExisting()
+			if errLoad != nil && (xaiPredecessor || !errors.Is(errLoad, os.ErrNotExist)) {
 				return "", fmt.Errorf("read existing credential settings: %w", errLoad)
 			}
 			if existing != nil {
-				if errMerge := coreauth.MergeExistingAuthMetadata(record, existing.Metadata); errMerge != nil {
+				if errMerge := mergeExisting(record, existing.Metadata); errMerge != nil {
 					return "", fmt.Errorf("preserve existing credential settings: %w", errMerge)
 				}
 			}
@@ -3414,8 +3729,23 @@ func (h *Handler) saveTokenRecord(
 			path, err = store.Save(saveCtx, record)
 		}
 		if err == nil {
+			if xaiLogin && strings.TrimSpace(path) == "" {
+				return "", fmt.Errorf("xAI credential was not persisted")
+			}
 			if strings.TrimSpace(path) != "" {
 				RecordMutationEffect(saveCtx, "credential.persisted", "credential")
+				if localCodex || localXAI {
+					if !authFilePathsEqual(path, targetPath) {
+						if localXAI {
+							return path, fmt.Errorf("saved xAI credential no longer matches the selected file")
+						}
+						return path, fmt.Errorf("saved Codex credential no longer matches the selected file")
+					}
+					lockedSnapshot, err = readExisting()
+					if err != nil {
+						return path, err
+					}
+				}
 			}
 			setOAuthSessionPhaseFromContext(saveCtx, "publishing_auth")
 		}
@@ -3434,19 +3764,23 @@ func (h *Handler) saveTokenRecord(
 		if errSave != nil {
 			return savedPath, errSave
 		}
-		parsePath := strings.TrimSpace(savedPath)
-		if parsePath == "" || !filepath.IsAbs(parsePath) {
-			parsePath = targetPath
-		}
-		persisted, _, errLoad := authFromFile(authDir, parsePath, nil)
-		if errLoad != nil {
-			raw, errMarshal := json.Marshal(record.Metadata)
-			if errMarshal != nil {
-				return savedPath, errors.Join(errLoad, errMarshal)
+		persisted := lockedSnapshot
+		if persisted == nil {
+			parsePath := strings.TrimSpace(savedPath)
+			if parsePath == "" || !filepath.IsAbs(parsePath) {
+				parsePath = targetPath
 			}
-			persisted, _, errLoad = authFromFile(authDir, targetPath, raw)
+			var errLoad error
+			persisted, _, errLoad = authFromFile(authDir, parsePath, nil)
 			if errLoad != nil {
-				return savedPath, errLoad
+				raw, errMarshal := json.Marshal(record.Metadata)
+				if errMarshal != nil {
+					return savedPath, errors.Join(errLoad, errMarshal)
+				}
+				persisted, _, errLoad = authFromFile(authDir, targetPath, raw)
+				if errLoad != nil {
+					return savedPath, errLoad
+				}
 			}
 		}
 		if len(saved) > 0 && saved[0] != nil {
@@ -3478,6 +3812,9 @@ func (h *Handler) saveTokenRecord(
 			savedPath, errSave = save(saveCtx)
 			if errSave != nil {
 				return nil, errSave
+			}
+			if lockedSnapshot != nil {
+				return lockedSnapshot, nil
 			}
 			parsePath := strings.TrimSpace(savedPath)
 			if parsePath == "" || !filepath.IsAbs(parsePath) {
@@ -3536,13 +3873,39 @@ func (h *Handler) saveOAuthTokenRecord(
 	}
 	saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
 	defer cancel()
+	var committed *coreauth.Auth
+	options := oauthStartFromContext(ctx)
+	if options != nil && record != nil {
+		if target := options.target; target != nil {
+			if h.authManager == nil || !target.identity.matches(oauthIdentityForAuth(provider, record)) {
+				return "", errOAuthAccountMismatch
+			}
+			saveCtx = coreauth.WithExpectedAuthGeneration(saveCtx, target.generation)
+			record.ID, record.FileName = target.id, target.name
+			if record.Attributes == nil {
+				record.Attributes = make(map[string]string)
+			}
+			record.Attributes[coreauth.AttributePath] = target.path
+		}
+		if options.proxyURL != nil {
+			applyLoginProxy(record, *options.proxyURL)
+		}
+	}
 	savedPath, errSave := h.saveTokenRecord(
 		withOAuthSessionContext(
 			coreauth.WithAuthCreationIntent(saveCtx), state, provider,
-		), authDir, record,
+		), authDir, record, &committed,
 	)
 	if errSave != nil {
 		return savedPath, errSave
+	}
+	if options != nil && options.target != nil && committed != nil && committed.Generation != 0 && savedPath != "" {
+		oauthSessions.recordSaveReceipt(
+			state, provider, oauthSaveReceipt{
+				AuthID: committed.ID, AuthIndex: committed.EnsureIndex(), Name: filepath.Base(savedPath),
+				Generation: committed.Generation,
+			},
+		)
 	}
 	fields := log.Fields{
 		"provider": provider,
@@ -3557,14 +3920,14 @@ func (h *Handler) saveOAuthTokenRecord(
 
 // generatePKCEAndState generates PKCE codes and a random state parameter for OAuth flows.
 // Returns false on failure after writing the error response to c.
-func generatePKCEAndState(c *gin.Context) (*misc.PKCECodes, string, bool) {
+func generatePKCEAndState(c *gin.Context, newState func() (string, error)) (*misc.PKCECodes, string, bool) {
 	pkceCodes, err := misc.GeneratePKCECodes()
 	if err != nil {
 		log.Errorf("Failed to generate PKCE codes: %v", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to generate PKCE codes"})
 		return nil, "", false
 	}
-	state, err := misc.GenerateRandomState()
+	state, err := newState()
 	if err != nil {
 		log.Errorf("Failed to generate state parameter: %v", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to generate state parameter"})
@@ -3583,7 +3946,15 @@ func (h *Handler) RequestAnthropicToken(c *gin.Context) {
 
 	log.Info("Initializing Claude authentication...")
 
-	pkceCodes, state, ok := generatePKCEAndState(c)
+	pkceCodes, state, ok := generatePKCEAndState(
+		c, func() (string, error) {
+			var random [32]byte
+			if _, err := rand.Read(random[:]); err != nil {
+				return "", err
+			}
+			return base64.RawURLEncoding.EncodeToString(random[:]), nil
+		},
+	)
 	if !ok {
 		return
 	}
@@ -3594,7 +3965,7 @@ func (h *Handler) RequestAnthropicToken(c *gin.Context) {
 	// Generate authorization URL (then override redirect_uri to reuse server port)
 	authURL, state, err := anthropicAuth.GenerateAuthURL(state, pkceCodes)
 	if err != nil {
-		log.Errorf("Failed to generate authorization URL: %v", err)
+		log.Errorf("Failed to generate authorization URL: %v", oauthErrorForDiagnostics(ctx, err))
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to generate authorization url"})
 		return
 	}
@@ -3655,7 +4026,7 @@ func (h *Handler) RequestAnthropicToken(c *gin.Context) {
 		bundle, errExchange := anthropicAuth.ExchangeCodeForTokens(ctx, code, state, pkceCodes)
 		if errExchange != nil {
 			authErr := oauthcommon.NewAuthenticationError(oauthcommon.ErrCodeExchangeFailed, errExchange)
-			log.Errorf("Failed to exchange authorization code for tokens: %v", authErr)
+			log.Errorf("Failed to exchange authorization code for tokens: %v", oauthErrorForDiagnostics(ctx, authErr))
 			setOAuthSessionError(state, "Failed to exchange authorization code for tokens")
 			return
 		}
@@ -3687,12 +4058,12 @@ func (h *Handler) RequestAnthropicToken(c *gin.Context) {
 		}
 		savedPath, errSave := h.saveOAuthTokenRecord(ctx, flowCfg.AuthDir, state, "anthropic", record)
 		if errSave != nil {
-			log.Errorf("Failed to save authentication tokens: %v", errSave)
+			log.Errorf("Failed to save authentication tokens: %v", oauthErrorForDiagnostics(ctx, errSave))
 			message := "Failed to save authentication tokens"
 			if savedPath != "" {
 				message = "Credential saved; authentication synchronization did not complete"
 			}
-			setOAuthSessionError(state, message)
+			setOAuthSaveError(state, errSave, message)
 			return
 		}
 
@@ -3777,7 +4148,7 @@ func (h *Handler) RequestGeminiCLIToken(c *gin.Context) {
 			return
 		}
 		if errStr := resultMap["error"]; errStr != "" {
-			log.Errorf("Authentication failed: %s", errStr)
+			log.Errorf("Authentication failed: %v", oauthErrorForDiagnostics(ctx, errors.New(errStr)))
 			setOAuthSessionError(state, "Authentication failed")
 			return
 		}
@@ -3794,7 +4165,7 @@ func (h *Handler) RequestGeminiCLIToken(c *gin.Context) {
 		}
 		token, err := conf.Exchange(ctx, authCode)
 		if err != nil {
-			log.Errorf("Failed to exchange token: %v", err)
+			log.Errorf("Failed to exchange token: %v", oauthErrorForDiagnostics(ctx, err))
 			setOAuthSessionError(state, "Failed to exchange token")
 			return
 		}
@@ -3817,7 +4188,7 @@ func (h *Handler) RequestGeminiCLIToken(c *gin.Context) {
 
 		resp, errDo := authHTTPClient.Do(req)
 		if errDo != nil {
-			log.Errorf("Failed to execute request: %v", errDo)
+			log.Errorf("Failed to execute request: %v", oauthErrorForDiagnostics(ctx, errDo))
 			setOAuthSessionError(state, "Failed to execute request")
 			return
 		}
@@ -3829,7 +4200,10 @@ func (h *Handler) RequestGeminiCLIToken(c *gin.Context) {
 
 		bodyBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-			log.Errorf("Get user info request failed with status %d: %s", resp.StatusCode, string(bodyBytes))
+			log.Errorf(
+				"Get user info request failed with status %d: %v", resp.StatusCode,
+				oauthErrorForDiagnostics(ctx, errors.New(string(bodyBytes))),
+			)
 			setOAuthSessionError(
 				state,
 				fmt.Sprintf("Get user info request failed with status %d", resp.StatusCode),
@@ -3866,94 +4240,123 @@ func (h *Handler) RequestGeminiCLIToken(c *gin.Context) {
 			Auto:      requestedProjectID == "",
 		}
 
-		// Initialize authenticated HTTP client via Auth to honor proxy settings
-		gemAuth := geminiAuth.NewAuth()
-		gemClient, errGetClient := gemAuth.GetAuthenticatedClient(
-			ctx, &ts, flowCfg, &geminiAuth.WebLoginOptions{
-				NoBrowser: true,
-			},
-		)
-		if errGetClient != nil {
-			log.Errorf("failed to get authenticated client: %v", errGetClient)
-			setOAuthSessionError(state, "Failed to get authenticated client")
-			return
+		var target *oauthReloginTarget
+		if options := oauthStartFromContext(ctx); options != nil {
+			target = options.target
 		}
-		log.Info("Authentication successful.")
-
-		if strings.EqualFold(requestedProjectID, "ALL") {
-			ts.Auto = false
-			projects, errAll := onboardAllGeminiProjects(ctx, gemClient, &ts)
-			if errAll != nil {
-				log.Errorf("Failed to complete Gemini CLI onboarding: %v", errAll)
-				setOAuthSessionError(
-					state, oauthSessionErrorWithCause("Failed to complete Gemini CLI onboarding", errAll),
-				)
+		if target != nil {
+			if !target.identity.matches(oauthAccountIdentity{email: email}) {
+				setOAuthSaveError(state, errOAuthAccountMismatch, "Authentication failed")
 				return
 			}
-			if errVerify := ensureGeminiProjectsEnabled(ctx, gemClient, projects); errVerify != nil {
-				log.Errorf("Failed to verify Cloud AI API status: %v", errVerify)
-				setOAuthSessionError(
-					state, oauthSessionErrorWithCause("Failed to verify Cloud AI API status", errVerify),
-				)
+			if target.projectID == "" {
+				setOAuthSessionError(state, "Selected credential has no saved project")
 				return
 			}
-			ts.ProjectID = strings.Join(projects, ",")
-			ts.Checked = true
-		} else if strings.EqualFold(requestedProjectID, "GOOGLE_ONE") {
-			ts.Auto = false
-			if errSetup := geminiAuth.PerformCLISetup(ctx, gemClient, &ts, "", nil); errSetup != nil {
-				log.Errorf("Google One auto-discovery failed: %v", errSetup)
-				setOAuthSessionError(state, oauthSessionErrorWithCause("Google One auto-discovery failed", errSetup))
-				return
-			}
-			if strings.TrimSpace(ts.ProjectID) == "" {
-				log.Error("Google One auto-discovery returned empty project ID")
-				setOAuthSessionError(state, "Google One auto-discovery returned empty project ID")
-				return
-			}
-			isChecked, errCheck := geminiAuth.CheckCloudAPIIsEnabled(ctx, gemClient, ts.ProjectID)
-			if errCheck != nil {
-				log.Errorf("Failed to verify Cloud AI API status: %v", errCheck)
-				setOAuthSessionError(
-					state, oauthSessionErrorWithCause("Failed to verify Cloud AI API status", errCheck),
-				)
-				return
-			}
-			ts.Checked = isChecked
-			if !isChecked {
-				log.Error("Cloud AI API is not enabled for the auto-discovered project")
-				setOAuthSessionError(state, "Cloud AI API not enabled")
-				return
-			}
+			ts.ProjectID, ts.Auto, ts.Checked = target.projectID, target.autoProject, target.checkedProject
 		} else {
-			if errEnsure := ensureGeminiProjectAndOnboard(ctx, gemClient, &ts, requestedProjectID); errEnsure != nil {
-				log.Errorf("Failed to complete Gemini CLI onboarding: %v", errEnsure)
-				setOAuthSessionError(
-					state, oauthSessionErrorWithCause("Failed to complete Gemini CLI onboarding", errEnsure),
-				)
+			// Initialize authenticated HTTP client via Auth to honor proxy settings
+			gemAuth := geminiAuth.NewAuth()
+			gemClient, errGetClient := gemAuth.GetAuthenticatedClient(
+				ctx, &ts, flowCfg, &geminiAuth.WebLoginOptions{
+					NoBrowser: true,
+				},
+			)
+			if errGetClient != nil {
+				log.Errorf("failed to get authenticated client: %v", oauthErrorForDiagnostics(ctx, errGetClient))
+				setOAuthSessionError(state, "Failed to get authenticated client")
 				return
+			}
+			log.Info("Authentication successful.")
+
+			if strings.EqualFold(requestedProjectID, "ALL") {
+				ts.Auto = false
+				projects, errAll := onboardAllGeminiProjects(ctx, gemClient, &ts)
+				if errAll != nil {
+					log.Errorf("Failed to complete Gemini CLI onboarding: %v", oauthErrorForDiagnostics(ctx, errAll))
+					setOAuthSessionError(
+						state, oauthSessionErrorWithCause(
+							"Failed to complete Gemini CLI onboarding", oauthErrorForDiagnostics(ctx, errAll),
+						),
+					)
+					return
+				}
+				if errVerify := ensureGeminiProjectsEnabled(ctx, gemClient, projects); errVerify != nil {
+					log.Errorf("Failed to verify Cloud AI API status: %v", oauthErrorForDiagnostics(ctx, errVerify))
+					setOAuthSessionError(
+						state, oauthSessionErrorWithCause(
+							"Failed to verify Cloud AI API status", oauthErrorForDiagnostics(ctx, errVerify),
+						),
+					)
+					return
+				}
+				ts.ProjectID = strings.Join(projects, ",")
+				ts.Checked = true
+			} else if strings.EqualFold(requestedProjectID, "GOOGLE_ONE") {
+				ts.Auto = false
+				if errSetup := geminiAuth.PerformCLISetup(ctx, gemClient, &ts, "", nil); errSetup != nil {
+					log.Errorf("Google One auto-discovery failed: %v", oauthErrorForDiagnostics(ctx, errSetup))
+					setOAuthSessionError(
+						state, oauthSessionErrorWithCause(
+							"Google One auto-discovery failed", oauthErrorForDiagnostics(ctx, errSetup),
+						),
+					)
+					return
+				}
+				if strings.TrimSpace(ts.ProjectID) == "" {
+					log.Error("Google One auto-discovery returned empty project ID")
+					setOAuthSessionError(state, "Google One auto-discovery returned empty project ID")
+					return
+				}
+				isChecked, errCheck := geminiAuth.CheckCloudAPIIsEnabled(ctx, gemClient, ts.ProjectID)
+				if errCheck != nil {
+					log.Errorf("Failed to verify Cloud AI API status: %v", errCheck)
+					setOAuthSessionError(
+						state, oauthSessionErrorWithCause("Failed to verify Cloud AI API status", errCheck),
+					)
+					return
+				}
+				ts.Checked = isChecked
+				if !isChecked {
+					log.Error("Cloud AI API is not enabled for the auto-discovered project")
+					setOAuthSessionError(state, "Cloud AI API not enabled")
+					return
+				}
+			} else {
+				if errEnsure := ensureGeminiProjectAndOnboard(
+					ctx, gemClient, &ts, requestedProjectID,
+				); errEnsure != nil {
+					log.Errorf("Failed to complete Gemini CLI onboarding: %v", oauthErrorForDiagnostics(ctx, errEnsure))
+					setOAuthSessionError(
+						state, oauthSessionErrorWithCause(
+							"Failed to complete Gemini CLI onboarding", oauthErrorForDiagnostics(ctx, errEnsure),
+						),
+					)
+					return
+				}
+
+				if strings.TrimSpace(ts.ProjectID) == "" {
+					log.Error("Onboarding did not return a project ID")
+					setOAuthSessionError(state, "Failed to resolve project ID")
+					return
+				}
+
+				isChecked, errCheck := geminiAuth.CheckCloudAPIIsEnabled(ctx, gemClient, ts.ProjectID)
+				if errCheck != nil {
+					log.Errorf("Failed to verify Cloud AI API status: %v", errCheck)
+					setOAuthSessionError(
+						state, oauthSessionErrorWithCause("Failed to verify Cloud AI API status", errCheck),
+					)
+					return
+				}
+				ts.Checked = isChecked
+				if !isChecked {
+					log.Error("Cloud AI API is not enabled for the selected project")
+					setOAuthSessionError(state, "Cloud AI API not enabled")
+					return
+				}
 			}
 
-			if strings.TrimSpace(ts.ProjectID) == "" {
-				log.Error("Onboarding did not return a project ID")
-				setOAuthSessionError(state, "Failed to resolve project ID")
-				return
-			}
-
-			isChecked, errCheck := geminiAuth.CheckCloudAPIIsEnabled(ctx, gemClient, ts.ProjectID)
-			if errCheck != nil {
-				log.Errorf("Failed to verify Cloud AI API status: %v", errCheck)
-				setOAuthSessionError(
-					state, oauthSessionErrorWithCause("Failed to verify Cloud AI API status", errCheck),
-				)
-				return
-			}
-			ts.Checked = isChecked
-			if !isChecked {
-				log.Error("Cloud AI API is not enabled for the selected project")
-				setOAuthSessionError(state, "Cloud AI API not enabled")
-				return
-			}
 		}
 
 		recordMetadata := map[string]any{
@@ -3973,8 +4376,8 @@ func (h *Handler) RequestGeminiCLIToken(c *gin.Context) {
 		}
 		savedPath, errSave := h.saveOAuthTokenRecord(ctx, flowCfg.AuthDir, state, "gemini", record)
 		if errSave != nil {
-			log.Errorf("Failed to save token to file: %v", errSave)
-			setOAuthSessionError(state, "Failed to save token to file")
+			log.Errorf("Failed to save token to file: %v", oauthErrorForDiagnostics(ctx, errSave))
+			setOAuthSaveError(state, errSave, "Failed to save token to file")
 			return
 		}
 
@@ -3996,7 +4399,7 @@ func (h *Handler) RequestCodexToken(c *gin.Context) {
 
 	log.Info("Initializing Codex authentication...")
 
-	pkceCodes, state, ok := generatePKCEAndState(c)
+	pkceCodes, state, ok := generatePKCEAndState(c, misc.GenerateRandomState)
 	if !ok {
 		return
 	}
@@ -4007,7 +4410,7 @@ func (h *Handler) RequestCodexToken(c *gin.Context) {
 	// Generate authorization URL
 	authURL, err := openaiAuth.GenerateAuthURL(state, pkceCodes)
 	if err != nil {
-		log.Errorf("Failed to generate authorization URL: %v", err)
+		log.Errorf("Failed to generate authorization URL: %v", oauthErrorForDiagnostics(ctx, err))
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to generate authorization url"})
 		return
 	}
@@ -4061,7 +4464,7 @@ func (h *Handler) RequestCodexToken(c *gin.Context) {
 		if errExchange != nil {
 			authErr := oauthcommon.NewAuthenticationError(oauthcommon.ErrCodeExchangeFailed, errExchange)
 			setOAuthSessionError(state, "Failed to exchange authorization code for tokens")
-			log.Errorf("Failed to exchange authorization code for tokens: %v", authErr)
+			log.Errorf("Failed to exchange authorization code for tokens: %v", oauthErrorForDiagnostics(ctx, authErr))
 			return
 		}
 
@@ -4100,8 +4503,8 @@ func (h *Handler) RequestCodexToken(c *gin.Context) {
 		}
 		savedPath, errSave := h.saveOAuthTokenRecord(ctx, flowCfg.AuthDir, state, "codex", record)
 		if errSave != nil {
-			setOAuthSessionError(state, "Failed to save authentication tokens")
-			log.Errorf("Failed to save authentication tokens: %v", errSave)
+			setOAuthSaveError(state, errSave, "Failed to save authentication tokens")
+			log.Errorf("Failed to save authentication tokens: %v", oauthErrorForDiagnostics(ctx, errSave))
 			return
 		}
 		log.Infof("Authentication successful! Token saved to %s", savedPath)
@@ -4167,7 +4570,7 @@ func (h *Handler) RequestAntigravityToken(c *gin.Context) {
 			return
 		}
 		if errStr := strings.TrimSpace(resultMap["error"]); errStr != "" {
-			log.Errorf("Authentication failed: %s", errStr)
+			log.Errorf("Authentication failed: %v", oauthErrorForDiagnostics(ctx, errors.New(errStr)))
 			setOAuthSessionError(state, "Authentication failed")
 			return
 		}
@@ -4188,7 +4591,7 @@ func (h *Handler) RequestAntigravityToken(c *gin.Context) {
 		}
 		tokenResp, errToken := authSvc.ExchangeCodeForTokens(ctx, authCode, redirectURI)
 		if errToken != nil {
-			log.Errorf("Failed to exchange token: %v", errToken)
+			log.Errorf("Failed to exchange token: %v", oauthErrorForDiagnostics(ctx, errToken))
 			setOAuthSessionError(state, "Failed to exchange token")
 			return
 		}
@@ -4202,7 +4605,7 @@ func (h *Handler) RequestAntigravityToken(c *gin.Context) {
 
 		email, errInfo := authSvc.FetchUserInfo(ctx, accessToken)
 		if errInfo != nil {
-			log.Errorf("Failed to fetch user info: %v", errInfo)
+			log.Errorf("Failed to fetch user info: %v", oauthErrorForDiagnostics(ctx, errInfo))
 			setOAuthSessionError(state, "Failed to fetch user info")
 			return
 		}
@@ -4214,14 +4617,21 @@ func (h *Handler) RequestAntigravityToken(c *gin.Context) {
 		}
 
 		projectID := ""
-		if accessToken != "" {
+		if options := oauthStartFromContext(ctx); options != nil && options.target != nil {
+			if !options.target.identity.matches(oauthAccountIdentity{email: email}) {
+				setOAuthSaveError(state, errOAuthAccountMismatch, "Authentication failed")
+				return
+			}
+			projectID = strings.TrimSpace(options.target.projectID)
+		}
+		if projectID == "" {
 			fetchedProjectID, errProject := authSvc.FetchProjectID(ctx, accessToken)
 			if errProject != nil {
-				log.Errorf("antigravity: failed to fetch project ID: %v", errProject)
+				log.Errorf("antigravity: failed to fetch project ID: %v", oauthErrorForDiagnostics(ctx, errProject))
 				setOAuthSessionError(state, "Failed to fetch project ID")
 				return
 			}
-			projectID = fetchedProjectID
+			projectID = strings.TrimSpace(fetchedProjectID)
 			log.Infof("antigravity: obtained project ID %s", util.HideAPIKey(projectID))
 		}
 		if strings.TrimSpace(projectID) == "" {
@@ -4247,8 +4657,8 @@ func (h *Handler) RequestAntigravityToken(c *gin.Context) {
 		}
 		savedPath, errSave := h.saveOAuthTokenRecord(ctx, flowCfg.AuthDir, state, "antigravity", record)
 		if errSave != nil {
-			log.Errorf("Failed to save token to file: %v", errSave)
-			setOAuthSessionError(state, "Failed to save token to file")
+			log.Errorf("Failed to save token to file: %v", oauthErrorForDiagnostics(ctx, errSave))
+			setOAuthSaveError(state, errSave, "Failed to save token to file")
 			return
 		}
 
@@ -4274,14 +4684,19 @@ func (h *Handler) RequestQwenToken(c *gin.Context) {
 
 	log.Info("Initializing Qwen authentication...")
 
-	state := fmt.Sprintf("gem-%d", time.Now().UnixNano())
+	randomState, errState := misc.GenerateRandomState()
+	if errState != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to create authentication session"})
+		return
+	}
+	state := "qwe-" + randomState
 	// Initialize Qwen auth service
 	qwenAuth := qwen.NewAuth(flowCfg)
 
 	// Generate authorization URL
 	deviceFlow, err := qwenAuth.InitiateDeviceFlow(ctx)
 	if err != nil {
-		log.Errorf("Failed to generate authorization URL: %v", err)
+		log.Errorf("Failed to generate authorization URL: %v", oauthErrorForDiagnostics(ctx, err))
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to generate authorization url"})
 		return
 	}
@@ -4305,7 +4720,7 @@ func (h *Handler) RequestQwenToken(c *gin.Context) {
 		tokenData, errPollForToken := qwenAuth.PollForToken(
 			pollCtx, deviceFlow.DeviceCode, deviceFlow.CodeVerifier,
 		)
-		if handleQwenPollError(state, errPollForToken) {
+		if handleQwenPollError(state, oauthErrorForDiagnostics(pollCtx, errPollForToken)) {
 			return
 		}
 
@@ -4356,7 +4771,7 @@ func handleQwenSaveError(state string, err error) bool {
 		return true
 	}
 	log.Errorf("Failed to save authentication tokens: %v", err)
-	setOAuthSessionError(state, "Failed to save authentication tokens")
+	setOAuthSaveError(state, err, "Failed to save authentication tokens")
 	return true
 }
 
@@ -4365,16 +4780,22 @@ func (h *Handler) RequestKimiToken(c *gin.Context) {
 	if domain == "" {
 		domain = strings.TrimSpace(c.Query("channel"))
 	}
+	domain = normalizeKimiOAuthDomain(domain)
 	if domain == "" {
-		domain = kimi.DefaultDomain
-	}
-	switch strings.ToLower(domain) {
-	case kimi.DefaultDomain, "kimi", "com":
-		h.requestKimiTokenWithDomain(c, kimi.DefaultDomain)
-	case kimi.AIDomain, "kimi-ai", "ai":
-		h.requestKimiTokenWithDomain(c, kimi.AIDomain)
-	default:
 		c.JSON(http.StatusBadRequest, gin.H{"error": "unsupported Kimi domain"})
+		return
+	}
+	h.requestKimiTokenWithDomain(c, domain)
+}
+
+func normalizeKimiOAuthDomain(domain string) string {
+	switch strings.ToLower(strings.TrimSpace(domain)) {
+	case "", kimi.DefaultDomain, "kimi", "com":
+		return kimi.DefaultDomain
+	case kimi.AIDomain, "kimi-ai", "ai":
+		return kimi.AIDomain
+	default:
+		return ""
 	}
 }
 
@@ -4404,7 +4825,7 @@ func (h *Handler) requestKimiTokenWithDomain(c *gin.Context, domain string) {
 	kimiAuth := kimi.NewAuthWithDomain(flowCfg, domain)
 	deviceFlow, err := kimiAuth.StartDeviceFlow(ctx)
 	if err != nil {
-		log.WithError(err).Warnf("%s device authorization could not start", provider)
+		log.WithError(oauthErrorForDiagnostics(ctx, err)).Warnf("%s device authorization could not start", provider)
 		c.JSON(http.StatusBadGateway, gin.H{"error": "device authorization could not start"})
 		return
 	}
@@ -4428,11 +4849,13 @@ func (h *Handler) requestKimiTokenWithDomain(c *gin.Context, domain string) {
 		authBundle, err := kimiAuth.WaitForAuthorization(pollCtx, deviceFlow)
 		if err != nil {
 			if isOAuthSessionPending(state, provider) {
-				log.WithError(err).Warnf("%s device authorization did not complete", provider)
+				log.WithError(oauthErrorForDiagnostics(pollCtx, err)).Warnf(
+					"%s device authorization did not complete", provider,
+				)
 				setPendingOAuthSessionError(
 					state,
 					provider,
-					oauthSessionErrorWithCause("Authentication failed", err),
+					oauthSessionErrorWithCause("Authentication failed", oauthErrorForDiagnostics(pollCtx, err)),
 				)
 			}
 			return
@@ -4445,8 +4868,10 @@ func (h *Handler) requestKimiTokenWithDomain(c *gin.Context, domain string) {
 		}
 		if _, err = h.saveOAuthTokenRecord(pollCtx, flowCfg.AuthDir, state, provider, record); err != nil {
 			if !errors.Is(err, errOAuthSessionNotPending) {
-				log.WithError(err).Warnf("%s credential could not be saved", provider)
-				setOAuthSessionError(state, "Failed to save authentication tokens")
+				log.WithError(oauthErrorForDiagnostics(pollCtx, err)).Warnf(
+					"%s credential could not be saved", provider,
+				)
+				setOAuthSaveError(state, err, "Failed to save authentication tokens")
 			}
 			return
 		}
@@ -4515,7 +4940,7 @@ func (h *Handler) RequestIFlowToken(c *gin.Context) {
 
 		if errStr := strings.TrimSpace(resultMap["error"]); errStr != "" {
 			setOAuthSessionError(state, "Authentication failed")
-			log.Errorf("Authentication failed: %s", errStr)
+			log.Errorf("Authentication failed: %v", oauthErrorForDiagnostics(ctx, errors.New(errStr)))
 			return
 		}
 		if resultState := strings.TrimSpace(resultMap["state"]); resultState != state {
@@ -4537,7 +4962,7 @@ func (h *Handler) RequestIFlowToken(c *gin.Context) {
 		tokenData, errExchange := authSvc.ExchangeCodeForTokens(ctx, code, redirectURI)
 		if errExchange != nil {
 			setOAuthSessionError(state, "Authentication failed")
-			log.Errorf("Authentication failed: %v", errExchange)
+			log.Errorf("Authentication failed: %v", oauthErrorForDiagnostics(ctx, errExchange))
 			return
 		}
 
@@ -4558,8 +4983,8 @@ func (h *Handler) RequestIFlowToken(c *gin.Context) {
 
 		savedPath, errSave := h.saveOAuthTokenRecord(ctx, flowCfg.AuthDir, state, "iflow", record)
 		if errSave != nil {
-			setOAuthSessionError(state, "Failed to save authentication tokens")
-			log.Errorf("Failed to save authentication tokens: %v", errSave)
+			setOAuthSaveError(state, errSave, "Failed to save authentication tokens")
+			log.Errorf("Failed to save authentication tokens: %v", oauthErrorForDiagnostics(ctx, errSave))
 			return
 		}
 
@@ -4804,7 +5229,13 @@ func (h *Handler) GetAuthStatus(c *gin.Context) {
 		return
 	}
 	if session.Completed {
-		c.JSON(http.StatusOK, gin.H{"status": "ok", "phase": "success"})
+		payload := gin.H{"status": "ok", "phase": "success"}
+		if session.Receipt.AuthID != "" {
+			payload["saved"] = true
+			payload["adopted"] = true
+			payload["credential"] = session.Receipt
+		}
+		c.JSON(http.StatusOK, payload)
 		return
 	}
 	if session.Status != "" {
@@ -4867,7 +5298,7 @@ func (h *Handler) RequestXAIToken(c *gin.Context) {
 	authSvc := xaiauth.NewXAIAuth(flowCfg)
 	deviceFlow, errStartDeviceFlow := authSvc.StartDeviceFlow(ctx)
 	if errStartDeviceFlow != nil {
-		log.Errorf("Failed to start xAI device flow: %v", errStartDeviceFlow)
+		log.Errorf("Failed to start xAI device flow: %v", oauthErrorForDiagnostics(ctx, errStartDeviceFlow))
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to start device authorization flow"})
 		return
 	}
@@ -4896,66 +5327,29 @@ func (h *Handler) RequestXAIToken(c *gin.Context) {
 			if !isOAuthSessionPending(state, "xai") {
 				return
 			}
-			log.Errorf("xAI authentication failed: %v", errWaitForAuthorization)
+			log.Errorf("xAI authentication failed: %v", oauthErrorForDiagnostics(ctx, errWaitForAuthorization))
 			setOAuthSessionError(
 				state,
-				oauthSessionErrorWithCause("Authentication failed", errWaitForAuthorization),
+				oauthSessionErrorWithCause(
+					"Authentication failed", oauthErrorForDiagnostics(pollCtx, errWaitForAuthorization),
+				),
 			)
 			return
 		}
 
-		tokenStorage := authSvc.CreateTokenStorage(bundle)
-		if tokenStorage == nil || strings.TrimSpace(tokenStorage.AccessToken) == "" {
-			log.Error("xAI token exchange returned empty access token")
+		record, errRecord := authSvc.CreateLoginRecord(bundle)
+		if errRecord != nil {
+			log.Error(errRecord)
 			setOAuthSessionError(state, "Failed to exchange token")
 			return
-		}
-
-		fileName := xaiauth.CredentialFileName(tokenStorage.Email, tokenStorage.Subject)
-		label := strings.TrimSpace(tokenStorage.Email)
-		if label == "" {
-			label = "xAI"
-		}
-
-		metadata := map[string]any{
-			"type":           "xai",
-			"access_token":   tokenStorage.AccessToken,
-			"refresh_token":  tokenStorage.RefreshToken,
-			"id_token":       tokenStorage.IDToken,
-			"token_type":     tokenStorage.TokenType,
-			"expires_in":     tokenStorage.ExpiresIn,
-			"expired":        tokenStorage.Expire,
-			"last_refresh":   tokenStorage.LastRefresh,
-			"base_url":       tokenStorage.BaseURL,
-			"token_endpoint": tokenStorage.TokenEndpoint,
-			"auth_kind":      "oauth",
-		}
-		if tokenStorage.Email != "" {
-			metadata["email"] = tokenStorage.Email
-		}
-		if tokenStorage.Subject != "" {
-			metadata["sub"] = tokenStorage.Subject
-		}
-
-		record := &coreauth.Auth{
-			ID:       fileName,
-			Provider: "xai",
-			FileName: fileName,
-			Label:    label,
-			Storage:  tokenStorage,
-			Metadata: metadata,
-			Attributes: map[string]string{
-				"auth_kind": "oauth",
-				"base_url":  tokenStorage.BaseURL,
-			},
 		}
 		savedPath, errSave := h.saveOAuthTokenRecord(ctx, flowCfg.AuthDir, state, "xai", record)
 		if errSave != nil {
 			if errors.Is(errSave, errOAuthSessionNotPending) {
 				return
 			}
-			log.Errorf("Failed to save xAI token to file: %v", errSave)
-			setOAuthSessionError(state, "Failed to save token to file")
+			log.Errorf("Failed to save xAI token to file: %v", oauthErrorForDiagnostics(ctx, errSave))
+			setOAuthSaveError(state, errSave, "Failed to save token to file")
 			return
 		}
 
@@ -4986,6 +5380,9 @@ func (h *Handler) RequestXAIToken(c *gin.Context) {
 
 // populateAuthContext extracts request info and adds it to the context
 func populateAuthContext(ctx context.Context, c *gin.Context) context.Context {
+	if options := oauthStartFromContext(c.Request.Context()); options != nil {
+		ctx = context.WithValue(ctx, oauthStartContextKey{}, options)
+	}
 	query := c.Request.URL.Query()
 	query.Del("nonce")
 	headers := c.Request.Header.Clone()

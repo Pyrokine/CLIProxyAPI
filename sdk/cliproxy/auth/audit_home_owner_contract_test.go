@@ -267,8 +267,12 @@ func TestAuditUnavailableWithoutDeadlineRequiresAuthorizedRecovery(t *testing.T)
 						selected, err := selector.Pick(
 							t.Context(), "test", "owner-model", executor.Options{}, []*Auth{auth},
 						)
-						if cleared != want || (err == nil) != want || want && selected.ID != auth.ID {
-							t.Fatalf("cleared=%t allowed=%t want=%t", cleared, err == nil, want)
+						if cleared != want || (err == nil) != want ||
+							want && (selected == nil || selected.ID != auth.ID) {
+							t.Fatalf(
+								"cleared=%t allowed=%t auth selected=%t want=%t",
+								cleared, err == nil, selected != nil, want,
+							)
 						}
 					},
 				)

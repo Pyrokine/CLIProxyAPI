@@ -1863,13 +1863,19 @@ func TestMergePersistentUpdateDoesNotOverwriteConcurrentCredentialRefresh(t *tes
 	}
 
 	current, ok := manager.GetByID(original.ID)
-	if !ok || current.Metadata["token"] != "refreshed" {
+	if !ok || current == nil {
+		t.Fatal("refreshed credential missing from the manager")
+	}
+	if current.Metadata["token"] != "refreshed" {
 		t.Fatalf("current token = %v, want refreshed", current.Metadata["token"])
 	}
 	store.mu.Lock()
 	persisted := store.last.Clone()
 	store.mu.Unlock()
-	if persisted == nil || persisted.Metadata["token"] != "refreshed" {
+	if persisted == nil {
+		t.Fatal("refreshed credential was not persisted")
+	}
+	if persisted.Metadata["token"] != "refreshed" {
 		t.Fatalf("persisted token = %v, want refreshed", persisted.Metadata["token"])
 	}
 }

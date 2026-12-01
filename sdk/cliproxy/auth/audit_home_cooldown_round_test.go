@@ -184,6 +184,9 @@ func TestAuditHomeCooldownDoesNotConsumeUnexecutedRound(t *testing.T) {
 					for _, c := range dispatcher.constraints {
 						rounds = append(rounds, c.RetryRound)
 					}
+					if len(rounds) == 0 {
+						t.Fatal("no dispatch rounds recorded")
+					}
 					if mode == "ready" && !reflect.DeepEqual(rounds, []int{0, 1}) {
 						t.Fatalf("ready rounds=%v", rounds)
 					}

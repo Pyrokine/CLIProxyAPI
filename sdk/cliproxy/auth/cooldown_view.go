@@ -70,7 +70,7 @@ func CooldownSnapshotForAuth(auth *Auth, now time.Time) []CooldownView {
 	byModel := make(map[string]modelCooldown)
 	for _, key := range keys {
 		state := auth.ModelStates[key]
-		model := canonicalModelKey(key)
+		model := storedModelKey(auth.Provider, key)
 		if state == nil || model == "" {
 			continue
 		}

@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Pyrokine/CLIProxyAPI/v6/internal/auth/copilot"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/registry"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/thinking"
 	cliproxyexecutor "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/executor"
@@ -150,8 +151,16 @@ func (m *Manager) executionModelAliases(auth *Auth, requestedModel string) []OAu
 		}
 	}
 	result := m.resolveExecutionAliasResultForRequested(auth, requestedModel)
-	if auth != nil && strings.TrimSpace(auth.Attributes[homeUpstreamModelAttributeKey]) != "" {
-		result.UpstreamModel = strings.TrimSpace(auth.Attributes[homeUpstreamModelAttributeKey])
+	if auth != nil {
+		if upstream := strings.TrimSpace(auth.Attributes[homeUpstreamModelAttributeKey]); upstream != "" {
+			result.UpstreamModel = upstream
+		} else if !m.HomeEnabled() && localCopilotModelAuth(auth) &&
+			requestedModel != canonicalModelKey(requestedModel) {
+			reg := registry.GetGlobalRegistry()
+			if info := reg.GetCopilotModelForClient(auth.ID, strings.TrimSpace(requestedModel)); info != nil {
+				result.UpstreamModel = info.CopilotRoute.ModelID
+			}
+		}
 	}
 	if result.UpstreamModel == "" {
 		result.UpstreamModel = requestedModel
@@ -187,6 +196,40 @@ func (m *Manager) rotateExecutionModelAliases(
 	return append(append(make([]OAuthModelAliasResult, 0, len(aliases)), aliases[offset:]...), aliases[:offset]...)
 }
 
+func localCopilotModelAuth(auth *Auth) bool {
+	return auth != nil && strings.EqualFold(strings.TrimSpace(auth.Provider), copilot.Provider) &&
+		strings.TrimSpace(auth.Attributes[homeUpstreamModelAttributeKey]) == ""
+}
+
+func storedModelKey(provider, model string) string {
+	if strings.EqualFold(strings.TrimSpace(provider), copilot.Provider) {
+		return strings.TrimSpace(model)
+	}
+	return canonicalModelKey(model)
+}
+
+func routingModelKey(provider, model string) string {
+	base := canonicalModelKey(model)
+	key := storedModelKey(provider, model)
+	if key != base && registry.GetGlobalRegistry().HasCopilotModel(key) {
+		return key
+	}
+	return base
+}
+
+func authModelRoutingKey(auth *Auth, model string) string {
+	if localCopilotModelAuth(auth) {
+		key := routingModelKey(auth.Provider, model)
+		if full := strings.TrimSpace(model); key != full && registry.GetGlobalRegistry().GetCopilotModelForClient(
+			auth.ID, full,
+		) != nil {
+			return full
+		}
+		return key
+	}
+	return canonicalModelKey(model)
+}
+
 func (m *Manager) selectionModelForAuth(auth *Auth, routeModel string) string {
 	// 别名改变实际模型时使用目标状态，显式前缀键沿用原作用域
 	return stateModelForExecution(auth, routeModel, m.ResolveExecutionModel(auth, routeModel))
@@ -194,14 +237,14 @@ func (m *Manager) selectionModelForAuth(auth *Auth, routeModel string) string {
 
 func stateModelForExecution(auth *Auth, routeModel, upstreamModel string) string {
 	if strings.TrimSpace(upstreamModel) == "" ||
-		canonicalModelKey(upstreamModel) == canonicalModelKey(rewriteModelForAuth(routeModel, auth)) {
+		authModelRoutingKey(auth, upstreamModel) == authModelRoutingKey(auth, rewriteModelForAuth(routeModel, auth)) {
 		return routeModel
 	}
 	return upstreamModel
 }
 
 func (m *Manager) authSupportsRouteModel(auth *Auth, routeModel string) bool {
-	routeKey := canonicalModelKey(routeModel)
+	routeKey := authModelRoutingKey(auth, routeModel)
 	if routeKey == "" {
 		return true
 	}
@@ -212,7 +255,7 @@ func (m *Manager) authSupportsRouteModel(auth *Auth, routeModel string) bool {
 	if routeKey != canonicalModelKey(routeModel) {
 		return false
 	}
-	target := canonicalModelKey(m.ResolveExecutionModel(auth, routeModel))
+	target := authModelRoutingKey(auth, m.ResolveExecutionModel(auth, routeModel))
 	return target != "" && target != routeKey && reg.ClientSupportsModel(auth.ID, target)
 }
 

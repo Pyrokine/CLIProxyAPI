@@ -311,3 +311,57 @@ func TestPublicResponsesAndCompactDeduplicateExactToolInputs(t *testing.T) {
 		)
 	}
 }
+
+type copilotPublicRouteFixture struct {
+	compactCaptureExecutor
+	selectedModel string
+}
+
+func (*copilotPublicRouteFixture) Identifier() string { return "copilot" }
+
+func (e *copilotPublicRouteFixture) Execute(
+	ctx context.Context,
+	auth *coreauth.Auth,
+	req coreexecutor.Request,
+	opts coreexecutor.Options,
+) (coreexecutor.Response, error) {
+	e.selectedModel = req.Model
+	return e.compactCaptureExecutor.Execute(ctx, auth, req, opts)
+}
+
+func TestPublicOpenAIExactCopilotAliasReachesSelectedExecutor(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	const base = "synthetic-shared-public-model"
+	const exact = base + "(high)"
+	manager := coreauth.NewManager(nil, nil, nil)
+	executor := &copilotPublicRouteFixture{}
+	manager.RegisterExecutor(executor)
+	models := registry.GetGlobalRegistry()
+	for provider, model := range map[string]string{"gemini": base, "copilot": exact} {
+		auth := &coreauth.Auth{ID: t.Name() + "/" + provider, Provider: provider, Status: coreauth.StatusActive}
+		if _, err := manager.Register(t.Context(), auth); err != nil {
+			t.Fatal(err)
+		}
+		info := &registry.ModelInfo{ID: model}
+		if provider == "copilot" {
+			info.CopilotRoute = &registry.CopilotRoute{ModelID: model}
+		}
+		models.RegisterClient(auth.ID, provider, []*registry.ModelInfo{info})
+		t.Cleanup(func() { models.UnregisterClient(auth.ID) })
+	}
+	h := NewResponsesAPIHandler(handlers.NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, manager))
+	router := gin.New()
+	router.POST("/v1/responses", h.Responses)
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(
+		rec, httptest.NewRequestWithContext(
+			t.Context(), http.MethodPost, "/v1/responses",
+			strings.NewReader(`{"model":"`+exact+`","input":"synthetic"}`),
+		),
+	)
+	if rec.Code != http.StatusOK || executor.calls != 1 || executor.selectedModel != exact {
+		t.Fatalf(
+			"status=%d, calls=%d, model=%q, response=%s", rec.Code, executor.calls, executor.selectedModel, rec.Body,
+		)
+	}
+}

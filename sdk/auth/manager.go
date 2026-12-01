@@ -9,11 +9,14 @@ import (
 	"path/filepath"
 	"strings"
 
+	internalauth "github.com/Pyrokine/CLIProxyAPI/v6/internal/auth"
 	claudeauth "github.com/Pyrokine/CLIProxyAPI/v6/internal/auth/claude"
 	devinauth "github.com/Pyrokine/CLIProxyAPI/v6/internal/auth/devin"
+	xaiauth "github.com/Pyrokine/CLIProxyAPI/v6/internal/auth/xai"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/util"
 	coreauth "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/auth"
 	"github.com/Pyrokine/CLIProxyAPI/v6/sdk/config"
+	"github.com/Pyrokine/CLIProxyAPI/v6/sdk/proxyutil"
 	log "github.com/sirupsen/logrus"
 )
 
@@ -70,12 +73,36 @@ func (m *Manager) Login(ctx context.Context, provider string, cfg *config.Config
 		return nil, "", fmt.Errorf("cliproxy auth: authenticator %s not registered", provider)
 	}
 
-	record, err := auth.Login(ctx, cfg, opts)
+	loginCfg := cfg
+	var loginProxy string
+	if opts != nil {
+		loginProxy = strings.TrimSpace(opts.ProxyURL)
+	}
+	if loginProxy != "" {
+		if !proxyutil.ValidRequestProxy(loginProxy) {
+			return nil, "", errors.New("cliproxy auth: login proxy must be a valid HTTP, HTTPS, SOCKS5, or SOCKS5H URL")
+		}
+		var snapshot config.Config
+		if cfg != nil {
+			snapshot = *cfg
+		}
+		snapshot.ProxyURL = loginProxy
+		loginCfg = &snapshot
+	}
+
+	record, err := auth.Login(ctx, loginCfg, opts)
 	if err != nil {
 		return nil, "", err
 	}
 	if record == nil {
 		return nil, "", fmt.Errorf("cliproxy auth: authenticator %s returned nil record", provider)
+	}
+	if loginProxy != "" {
+		if record.Metadata == nil {
+			record.Metadata = make(map[string]any)
+		}
+		record.ProxyURL = loginProxy
+		record.Metadata["proxy_url"] = loginProxy
 	}
 	if m.store == nil {
 		return record, "", nil
@@ -104,7 +131,42 @@ func (m *Manager) Login(ctx context.Context, provider string, cfg *config.Config
 			record.FileName = fileName
 		}
 	}
-	if authDir != "" {
+	xaiLogin := false
+	switch auth.(type) {
+	case XAIAuthenticator, *XAIAuthenticator:
+		xaiLogin = true
+	}
+	if xaiLogin {
+		localStore, local := m.store.(*FileTokenStore)
+		if authDir == "" && local {
+			authDir = localStore.baseDirSnapshot()
+		}
+		if authDir == "" {
+			return record, "", fmt.Errorf("xAI login requires an auth directory")
+		}
+		originalName := record.FileName
+		if local {
+			name, errFind := xaiauth.ResolveLocalLoginName(ctx, authDir, record)
+			if errFind != nil {
+				return record, "", errFind
+			}
+			record.ID, record.FileName = name, name
+			lockedCtx, unlock, errLock := internalauth.LockTokenFile(ctx, filepath.Join(authDir, name))
+			if errLock != nil {
+				return record, "", errLock
+			}
+			defer unlock()
+			ctx = lockedCtx
+		}
+		existing, errRead := xaiauth.ReadCredentialMetadata(filepath.Join(authDir, record.FileName))
+		if errRead == nil {
+			if err = xaiauth.MergeLoginCredential(record, existing); err != nil {
+				return record, "", fmt.Errorf("preserve xAI credential settings: %w", err)
+			}
+		} else if !errors.Is(errRead, os.ErrNotExist) || record.FileName != originalName {
+			return record, "", fmt.Errorf("read existing xAI credential: %w", errRead)
+		}
+	} else if authDir != "" {
 		existingMetadata, errRead := readExistingCredentialMetadata(authDir, record)
 		if errRead != nil {
 			return record, "", errRead
@@ -164,6 +226,9 @@ func (m *Manager) Login(ctx context.Context, provider string, cfg *config.Config
 	}
 	if err != nil {
 		return record, "", err
+	}
+	if xaiLogin && strings.TrimSpace(savedPath) == "" {
+		return record, "", fmt.Errorf("xAI credential was not persisted")
 	}
 
 	if legacyClaudeCredential != nil {

@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"math/rand/v2"
+	"net/http"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -24,11 +25,13 @@ import (
 	internalapi "github.com/Pyrokine/CLIProxyAPI/v6/internal/api"
 	managementHandlers "github.com/Pyrokine/CLIProxyAPI/v6/internal/api/handlers/management"
 	internalauth "github.com/Pyrokine/CLIProxyAPI/v6/internal/auth"
+	"github.com/Pyrokine/CLIProxyAPI/v6/internal/auth/copilot"
 	kimiauth "github.com/Pyrokine/CLIProxyAPI/v6/internal/auth/kimi"
 	internalconfig "github.com/Pyrokine/CLIProxyAPI/v6/internal/config"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/home"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/homeplugins"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/logging"
+	"github.com/Pyrokine/CLIProxyAPI/v6/internal/misc"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/modelcatalog"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/pluginhost"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/redisqueue"
@@ -79,6 +82,7 @@ type modelDiscoveryOutcome string
 const (
 	modelDiscoverySourcePlugin      modelDiscoverySource = "plugin"
 	modelDiscoverySourceAntigravity modelDiscoverySource = "antigravity"
+	modelDiscoverySourceCopilot     modelDiscoverySource = "copilot"
 
 	modelDiscoveryAuthoritativePositive modelDiscoveryOutcome = "authoritative_positive"
 	modelDiscoveryAuthoritativeNegative modelDiscoveryOutcome = "authoritative_negative"
@@ -95,6 +99,7 @@ type modelRefreshIdentity struct {
 	authGeneration  uint64
 	endpoint        string
 	mappingRevision string
+	catalogVersion  string
 	pluginSnapshot  *pluginhost.Snapshot
 	tryPlugin       bool
 }
@@ -130,12 +135,47 @@ type modelRefreshCacheEntry struct {
 	pluginResult  pluginhost.AuthModelResult
 }
 
+func (entry modelRefreshCacheEntry) matches(identity modelRefreshIdentity) bool {
+	return entry.identity == identity ||
+		entry.source == modelDiscoverySourceAntigravity &&
+			entry.identity.catalogVersion != identity.catalogVersion &&
+			entry.identity.authGeneration == identity.authGeneration &&
+			entry.identity.sameSubject(identity) &&
+			time.Now().Before(entry.observedAt.Add(modelRefreshCacheTTL))
+}
+
 type modelRefreshFailureState struct {
 	identityKey string
+	status      int
 	jobVersion  uint64
 	failures    uint8
 	lastFailure time.Time
 	nextRetry   time.Time
+}
+
+func modelRefreshFailureKey(identity modelRefreshIdentity, auth *coreauth.Auth, status int) string {
+	if identity.provider == "antigravity" && !identity.tryPlugin {
+		switch status {
+		case http.StatusForbidden:
+			if scope := antigravityCatalogGrantScope(identity, auth); scope != "" {
+				return scope
+			}
+		case http.StatusUnauthorized:
+			if digest := coreauth.AccessTokenSHA256(auth); digest != "" {
+				return digest + "\x00" + identity.endpoint
+			}
+		}
+	}
+	return identity.key
+}
+
+func antigravityCatalogGrantScope(identity modelRefreshIdentity, auth *coreauth.Auth) string {
+	grant, _ := auth.Metadata["refresh_token"].(string)
+	if grant = strings.TrimSpace(grant); grant == "" {
+		return ""
+	}
+	digest := sha256.Sum256(fmt.Appendf(nil, "%q/%q/%q", identity.authID, identity.endpoint, grant))
+	return hex.EncodeToString(digest[:])
 }
 
 func nextModelRefreshFailure(
@@ -146,16 +186,19 @@ func nextModelRefreshFailure(
 	if now.Sub(previous.lastFailure) > 2*modelRefreshCacheTTL {
 		previous.failures = 0
 	}
-	failures := min(previous.failures, 4) + 1
-	window := min(2*modelRefreshRetryBase<<(failures-1), modelRefreshRetryMax)
-	half := window / 2
-	delay := half + time.Duration(randomInt64N(int64(half)+1))
-	return modelRefreshFailureState{
-		identityKey: previous.identityKey,
-		failures:    failures,
-		lastFailure: now,
-		nextRetry:   now.Add(delay),
+	base, limit := modelRefreshRetryBase, modelRefreshRetryMax
+	switch previous.status {
+	case http.StatusUnauthorized:
+		base = 5 * time.Minute
+	case http.StatusForbidden:
+		base, limit = 5*time.Minute, time.Hour
 	}
+	previous.failures = min(previous.failures, 4) + 1
+	window := min(2*base<<(previous.failures-1), limit)
+	half := window / 2
+	previous.lastFailure = now
+	previous.nextRetry = now.Add(half + time.Duration(randomInt64N(int64(half)+1)))
+	return previous
 }
 
 type modelRefreshJob struct {
@@ -572,6 +615,7 @@ func newDefaultAuthManager() *sdkAuth.Manager {
 		sdkAuth.GetTokenStore(),
 		sdkAuth.NewGeminiAuthenticator(),
 		sdkAuth.NewCodexAuthenticator(),
+		&sdkAuth.CopilotAuthenticator{},
 		sdkAuth.NewClaudeAuthenticator(),
 		sdkAuth.NewQwenAuthenticator(),
 		sdkAuth.NewXAIAuthenticator(),
@@ -1374,6 +1418,8 @@ func (s *Service) ensureExecutorsForAuthWithConfigContext(
 		return publish(executor.NewAntigravityExecutor(cfg))
 	case "devin":
 		return publish(executor.NewDevinExecutor(cfg))
+	case copilot.Provider:
+		return publish(executor.NewCopilotExecutor(cfg))
 	case "claude":
 		return publish(executor.NewClaudeExecutor(cfg))
 	case "qwen":
@@ -3040,6 +3086,17 @@ func modelRefreshEndpointIdentity(auth *coreauth.Auth, cfg *config.Config, provi
 	return strings.Join(values, "\x00")
 }
 
+func modelDiscoveryCatalogVersion(auth *coreauth.Auth, provider string, tryPlugin bool) string {
+	if provider != "antigravity" || tryPlugin {
+		return ""
+	}
+	userAgent := strings.TrimSpace(auth.Attributes["user_agent"])
+	if userAgent == "" {
+		userAgent, _ = auth.Metadata["user_agent"].(string)
+	}
+	return misc.AntigravityVersionFromUserAgent(userAgent)
+}
+
 func (s *Service) buildModelRefreshIdentity(
 	auth *coreauth.Auth,
 	cfg *config.Config,
@@ -3074,6 +3131,7 @@ func (s *Service) buildModelRefreshIdentity(
 		authGeneration:  auth.Generation,
 		endpoint:        modelRefreshEndpointIdentity(auth, cfg, provider),
 		mappingRevision: mappingRevision,
+		catalogVersion:  modelDiscoveryCatalogVersion(auth, provider, tryPlugin),
 		pluginSnapshot:  pluginSnapshot,
 		tryPlugin:       tryPlugin,
 	}
@@ -3085,6 +3143,7 @@ func (s *Service) buildModelRefreshIdentity(
 			strconv.FormatUint(identity.authGeneration, 10),
 			identity.endpoint,
 			identity.mappingRevision,
+			identity.catalogVersion,
 			fmt.Sprintf("%p", identity.pluginSnapshot),
 			strconv.FormatBool(identity.tryPlugin),
 		},
@@ -3134,7 +3193,7 @@ func (s *Service) applyModelDiscoveryAuthUpdate(
 	return updated.Clone(), true
 }
 
-func (s *Service) registerPluginDiscoveredModels(
+func (s *Service) registerDiscoveredModels(
 	a *coreauth.Auth,
 	cfg *config.Config,
 	providerKey string,
@@ -3344,8 +3403,8 @@ func (s *Service) nextModelRefreshDelay() time.Duration {
 	s.modelRefreshMu.Lock()
 	defer s.modelRefreshMu.Unlock()
 	for _, entry := range s.modelRefreshCache {
-		if entry.source == modelDiscoverySourceAntigravity {
-			if expiry := entry.observedAt.Add(modelRefreshCacheTTL); expiry.After(now) && expiry.Before(next) {
+		if ttl := builtinModelDiscoveryTTL(entry.source); ttl > 0 {
+			if expiry := entry.observedAt.Add(ttl); expiry.After(now) && expiry.Before(next) {
 				next = expiry
 			}
 		}
@@ -3366,11 +3425,11 @@ func (s *Service) refreshExternalModelClients(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
-		if !isAntigravityAuth(auth) || auth.Disabled {
+		if auth.Disabled || (!isAntigravityAuth(auth) && !isLocalCopilotAuth(auth)) {
 			continue
 		}
-		if _, tryPlugin := s.externalModelRefreshMode(auth, true); !tryPlugin {
-			s.scheduleExternalModelRefresh(auth, false)
+		if _, tryPlugin := s.externalModelRefreshMode(auth, true); !tryPlugin || isLocalCopilotAuth(auth) {
+			s.scheduleExternalModelRefresh(auth, tryPlugin)
 		}
 	}
 	s.modelRefreshMu.Lock()
@@ -3412,16 +3471,32 @@ func (s *Service) runModelRefreshSchedule(ctx context.Context) {
 	}
 }
 
-func (s *Service) recordModelRefreshFailureLocked(identity modelRefreshIdentity, version uint64) {
-	if identity.provider != "antigravity" || identity.tryPlugin {
+func (s *Service) recordModelRefreshFailureLocked(
+	identity modelRefreshIdentity,
+	auth *coreauth.Auth,
+	version uint64,
+	err error,
+) {
+	if (identity.provider != "antigravity" || identity.tryPlugin) && identity.provider != copilot.Provider {
 		return
+	}
+	status := 0
+	var upstream interface{ StatusCode() int }
+	if identity.provider == "antigravity" && errors.As(err, &upstream) {
+		switch upstream.StatusCode() {
+		case http.StatusUnauthorized:
+			status = http.StatusUnauthorized
+		case http.StatusForbidden:
+			status = http.StatusForbidden
+		}
 	}
 	if s.modelRefreshFailures == nil {
 		s.modelRefreshFailures = make(map[string]modelRefreshFailureState)
 	}
+	key := modelRefreshFailureKey(identity, auth, status)
 	previous := s.modelRefreshFailures[identity.authID]
-	if previous.identityKey != identity.key {
-		previous = modelRefreshFailureState{identityKey: identity.key}
+	if previous.identityKey != key || previous.status != status {
+		previous = modelRefreshFailureState{identityKey: key, status: status}
 	} else if previous.jobVersion == version {
 		return
 	}
@@ -3510,7 +3585,7 @@ func (s *Service) executeModelRefreshJob(ctx context.Context, job modelRefreshJo
 		s.modelRefreshMu.Lock()
 		defer s.modelRefreshMu.Unlock()
 		if _, current := s.modelRefreshJobCurrentLocked(job, job.auth); current {
-			s.recordModelRefreshFailureLocked(job.identity, job.version)
+			s.recordModelRefreshFailureLocked(job.identity, job.auth, job.version, ctx.Err())
 		}
 	}()
 
@@ -3620,6 +3695,10 @@ func (s *Service) discoverModelsForRefresh(ctx context.Context, job modelRefresh
 	if pluginResult.Handled {
 		return modelDiscoveryResultFromPlugin(pluginResult)
 	}
+	if isLocalCopilotAuth(job.auth) && (job.cfg == nil || !job.cfg.Home.Enabled) {
+		models, err := executor.DiscoverCopilotModels(ctx, job.cfg, job.auth)
+		return copilotDiscoveryResult(models, err, pluginResult)
+	}
 	if strings.EqualFold(strings.TrimSpace(job.auth.Provider), "antigravity") &&
 		(job.cfg == nil || !job.cfg.Home.Enabled) {
 		fetched := fetchAntigravityModels(ctx, job.auth, job.cfg)
@@ -3652,6 +3731,48 @@ func (s *Service) discoverModelsForRefresh(ctx context.Context, job modelRefresh
 		pluginResult: pluginResult,
 		err:          fmt.Errorf("no external model provider handled auth %s", job.auth.ID),
 	}
+}
+
+func isLocalCopilotAuth(auth *coreauth.Auth) bool {
+	return auth != nil && strings.EqualFold(strings.TrimSpace(auth.Provider), copilot.Provider) &&
+		auth.AuthKind() == coreauth.AuthKindOAuth && !coreauth.IsPluginVirtualAuth(auth)
+}
+
+func builtinModelDiscoveryTTL(source modelDiscoverySource) time.Duration {
+	switch source {
+	case modelDiscoverySourceAntigravity:
+		return modelRefreshCacheTTL
+	case modelDiscoverySourceCopilot:
+		return executor.CopilotCatalogMaxAge - modelRefreshScanInterval
+	default:
+		return 0
+	}
+}
+
+func copilotDiscoveryResult(
+	models []*registry.ModelInfo,
+	err error,
+	pluginResult pluginhost.AuthModelResult,
+) modelDiscoveryResult {
+	result := modelDiscoveryResult{
+		source: modelDiscoverySourceCopilot, provider: copilot.Provider, pluginResult: pluginResult,
+	}
+	if err != nil {
+		var status interface{ StatusCode() int }
+		if errors.As(err, &status) && (status.StatusCode() == 401 || status.StatusCode() == 403) {
+			result.outcome = modelDiscoveryAuthoritativeNegative
+		} else {
+			result.outcome, result.err = modelDiscoveryFailure, err
+		}
+		return result
+	}
+	if len(models) == 0 {
+		result.outcome = modelDiscoveryAuthoritativeNegative
+	} else {
+		result.outcome = modelDiscoveryAuthoritativePositive
+		result.models = fromRegistryModelInfos(models)
+	}
+	return result
 }
 
 func modelDiscoveryResultFromPlugin(pluginResult pluginhost.AuthModelResult) modelDiscoveryResult {
@@ -3745,6 +3866,10 @@ func (s *Service) modelRefreshJobCurrentLocked(
 	if !ok || currentAuth.Disabled || !modelRefreshAuthMatches(expectedAuth, currentAuth) {
 		return nil, false
 	}
+	if catalogVersion := job.identity.catalogVersion; catalogVersion != "" &&
+		modelDiscoveryCatalogVersion(currentAuth, job.identity.provider, job.tryPlugin) != catalogVersion {
+		return nil, false
+	}
 	if job.tryPlugin && (s.pluginHost == nil || s.pluginHost.Snapshot() != job.identity.pluginSnapshot) {
 		return nil, false
 	}
@@ -3795,9 +3920,7 @@ func (s *Service) publishModelRefreshResult(
 		s.modelRefreshCache = make(map[string]modelRefreshCacheEntry)
 	}
 	cached, hasCached := s.modelRefreshCache[id]
-	if !hasCached || cached.identity != job.identity {
-		hasCached = false
-	}
+	hasCached = hasCached && cached.matches(job.identity)
 	s.modelRefreshMu.Unlock()
 
 	activeAuth := currentAuth
@@ -3813,13 +3936,24 @@ func (s *Service) publishModelRefreshResult(
 	}
 
 	s.modelRefreshMu.Lock()
-	defer s.modelRefreshMu.Unlock()
+	var toSave *modelRefreshCacheEntry
+	defer func() {
+		s.modelRefreshMu.Unlock()
+		if toSave != nil {
+			if err := saveAntigravityCatalogEntry(job.cfg, activeAuth, *toSave); err != nil {
+				log.WithError(err).WithField("auth_id", id).Warn("could not save Antigravity model catalog")
+			}
+		}
+	}()
 	if _, current = s.modelRefreshCurrentAuthLocked(job, result, activeAuth); !current {
 		return
 	}
 	activeIdentity, errIdentity := s.buildModelRefreshIdentity(activeAuth, job.cfg, job.tryPlugin)
 	if errIdentity != nil {
 		log.WithError(errIdentity).WithField("auth_id", id).Error("build model discovery identity")
+		return
+	}
+	if activeIdentity.catalogVersion != job.identity.catalogVersion {
 		return
 	}
 	if !job.identity.sameSubject(activeIdentity) {
@@ -3848,15 +3982,20 @@ func (s *Service) publishModelRefreshResult(
 		}
 		if s.projectModelDiscoveryLocked(activeAuth, job.cfg, entry, job.registryEpoch) {
 			s.modelRefreshCache[id] = entry
+			if entry.source == modelDiscoverySourceAntigravity {
+				toSave = &entry
+			}
 			delete(s.modelRefreshFailures, id)
 			s.wakeModelRefreshWorkerLocked()
 		}
 	case modelDiscoveryPartial, modelDiscoveryInconclusive, modelDiscoveryFailure:
-		if result.source == modelDiscoverySourceAntigravity && !errors.Is(result.err, context.Canceled) {
-			s.recordModelRefreshFailureLocked(activeIdentity, job.version)
+		if builtinModelDiscoveryTTL(result.source) > 0 && !errors.Is(result.err, context.Canceled) {
+			s.recordModelRefreshFailureLocked(activeIdentity, activeAuth, job.version, result.err)
 		}
-		if hasCached {
+		if hasCached && cached.identity.catalogVersion == activeIdentity.catalogVersion {
 			cached.identity = activeIdentity
+		}
+		if hasCached && cached.matches(activeIdentity) {
 			cached.registryEpoch = job.registryEpoch + 1
 			if s.projectModelDiscoveryLocked(activeAuth, job.cfg, cached, job.registryEpoch) {
 				s.modelRefreshCache[id] = cached
@@ -3910,9 +4049,16 @@ func (s *Service) projectModelDiscoveryLocked(
 		case modelDiscoverySourceAntigravity:
 			return s.registerAntigravityModels(auth, cfg, cloneModelInfos(entry.models), expectedEpoch)
 		case modelDiscoverySourcePlugin:
-			return s.registerPluginDiscoveredModels(
-				auth, cfg, entry.provider, cloneModelInfos(entry.models), expectedEpoch,
+			return s.registerDiscoveredModels(auth, cfg, entry.provider, cloneModelInfos(entry.models), expectedEpoch)
+		case modelDiscoverySourceCopilot:
+			models := cloneModelInfos(entry.models)
+			now := time.Now()
+			models = slices.DeleteFunc(
+				models, func(model *ModelInfo) bool {
+					return model.copilotRoute == nil || !now.Before(model.copilotRoute.ExpiresAt)
+				},
 			)
+			return s.registerDiscoveredModels(auth, cfg, copilot.Provider, models, expectedEpoch)
 		}
 		return false
 	}
@@ -4027,18 +4173,29 @@ func (s *Service) scheduleExternalModelRefresh(a *coreauth.Auth, tryPlugin bool)
 	s.modelRefreshVersion[id] = version
 	now := time.Now()
 	if failure, ok := s.modelRefreshFailures[id]; ok {
-		if failure.identityKey != identity.key {
+		if failure.identityKey != modelRefreshFailureKey(identity, auth, failure.status) {
 			delete(s.modelRefreshFailures, id)
 		} else if now.Before(failure.nextRetry) {
-			if entry, cached := s.modelRefreshCache[id]; cached && entry.identity == identity {
+			if _, cached := s.modelRefreshCache[id]; cached {
 				s.projectCachedModelRefreshLocked(auth, cfg, identity)
 			}
 			s.modelRefreshMu.Unlock()
 			return
 		}
 	}
+	if _, cached := s.modelRefreshCache[id]; !cached {
+		if saved, ok := loadAntigravityCatalogEntry(cfg, auth, identity, now); ok {
+			epoch := GlobalModelRegistry().ClientRegistrationEpoch(id)
+			if s.projectModelDiscoveryLocked(auth, cfg, saved, epoch) {
+				saved.registryEpoch = epoch + 1
+				s.modelRefreshCache[id] = saved
+			}
+		}
+	}
 	if entry, cached := s.modelRefreshCache[id]; cached && entry.identity == identity &&
-		entry.source == modelDiscoverySourceAntigravity && now.Before(entry.observedAt.Add(modelRefreshCacheTTL)) {
+		builtinModelDiscoveryTTL(
+			entry.source,
+		) > 0 && now.Before(entry.observedAt.Add(builtinModelDiscoveryTTL(entry.source))) {
 		s.projectCachedModelRefreshLocked(auth, cfg, identity)
 		s.modelRefreshMu.Unlock()
 		return
@@ -4066,7 +4223,7 @@ func (s *Service) projectCachedModelRefreshLocked(
 		return
 	}
 	entry, ok := s.modelRefreshCache[auth.ID]
-	if ok && entry.identity == identity {
+	if ok && entry.matches(identity) {
 		epoch := GlobalModelRegistry().ClientRegistrationEpoch(auth.ID)
 		if entry.registryEpoch == epoch {
 			if s.coreManager != nil {
@@ -4183,7 +4340,7 @@ func (s *Service) externalModelRefreshMode(a *coreauth.Auth, allowExternal bool)
 		provider = "openai-compatibility"
 	}
 	tryPlugin := s.pluginHost != nil && s.pluginHost.HasOAuthModelProvider(provider)
-	return tryPlugin || provider == "antigravity", tryPlugin
+	return tryPlugin || provider == "antigravity" || isLocalCopilotAuth(a), tryPlugin
 }
 
 func (s *Service) registerModelsForAuthWithMode(a *coreauth.Auth, allowExternal bool) {
@@ -4340,6 +4497,11 @@ func (s *Service) registerModelsForAuthWithConfig(a *coreauth.Auth, cfg *config.
 		models = applyExcludedModels(models, excluded)
 	case "devin":
 		models = fromRegistryModelInfos(registry.GetDevinModels())
+		models = applyExcludedModels(models, excluded)
+	case copilot.Provider:
+		if cfg == nil || !cfg.Home.Enabled {
+			models = fromRegistryModelInfos(executor.CopilotPresetModels(a))
+		}
 		models = applyExcludedModels(models, excluded)
 	case "xai":
 		models = fromRegistryModelInfos(registry.GetXAIModels())

@@ -19,6 +19,7 @@ import (
 	geminiauth "github.com/Pyrokine/CLIProxyAPI/v6/internal/auth/gemini"
 	metaauth "github.com/Pyrokine/CLIProxyAPI/v6/internal/auth/meta"
 	xaiauth "github.com/Pyrokine/CLIProxyAPI/v6/internal/auth/xai"
+	"github.com/Pyrokine/CLIProxyAPI/v6/internal/clienterror"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/config"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/runtime/executor"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/runtime/geminicli"
@@ -123,7 +124,7 @@ func (h *Handler) APICall(c *gin.Context) {
 	cfg := h.configSnapshot()
 	var body apiCallRequest
 	if errBindJSON := c.ShouldBindJSON(&body); errBindJSON != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid body"})
+		c.JSON(managementBodyErrorStatus(c, errBindJSON), gin.H{"error": "invalid body"})
 		return
 	}
 
@@ -212,6 +213,21 @@ func (h *Handler) APICall(c *gin.Context) {
 		}
 	}
 
+	var observedAuth *coreauth.Auth
+	var previousAccess string
+	if draftToken == "" && coreauth.IsNativeAntigravityOAuth(auth) {
+		for name, value := range reqHeaders {
+			if strings.EqualFold(name, "Authorization") && strings.TrimSpace(value) == "Bearer $TOKEN$" {
+				if _, proceed := h.checkAntigravityAPICall(c, auth, &http.Request{URL: parsedURL}); !proceed {
+					return
+				}
+				observedAuth = auth
+				previousAccess = tokenValueForAuth(auth)
+				break
+			}
+		}
+	}
+
 	token, replacedData, errToken := substituteAPICallToken(
 		reqHeaders,
 		body.Data,
@@ -240,6 +256,21 @@ func (h *Handler) APICall(c *gin.Context) {
 
 	for key, value := range reqHeaders {
 		req.Header.Set(key, value)
+	}
+	var pauseGeneration uint64
+	if observedAuth != nil && token != "" && req.Header.Get("Authorization") == "Bearer "+token {
+		if token != previousAccess && h.authManager != nil {
+			if current, ok := h.authManager.GetByID(observedAuth.ID); ok && refreshOwnerMatches(current, observedAuth) {
+				observedAuth = current
+			}
+		}
+		var proceed bool
+		pauseGeneration, proceed = h.checkAntigravityAPICall(c, observedAuth, req)
+		if !proceed {
+			return
+		}
+	} else {
+		observedAuth = nil
 	}
 
 	httpClient := &http.Client{
@@ -293,6 +324,18 @@ func (h *Handler) APICall(c *gin.Context) {
 		c.JSON(http.StatusBadGateway, gin.H{"error": "failed to read response"})
 		return
 	}
+	if observedAuth != nil {
+		var denied bool
+		respBody, denied = executor.ObserveAntigravityTOSResponse(
+			req.Context(), observedAuth, req, resp, respBody, pauseGeneration,
+		)
+		if denied && h.authManager != nil {
+			if current, ok := h.authManager.GetByID(observedAuth.ID); ok &&
+				coreauth.HasAntigravityTOSViolation(current) {
+				h.syncQuotaSchedulerForAuth(current)
+			}
+		}
+	}
 
 	c.JSON(
 		http.StatusOK, apiCallResponse{
@@ -301,6 +344,20 @@ func (h *Handler) APICall(c *gin.Context) {
 			Body:       string(respBody),
 		},
 	)
+}
+
+func (h *Handler) checkAntigravityAPICall(c *gin.Context, auth *coreauth.Auth, req *http.Request) (uint64, bool) {
+	generation, err := executor.CheckAntigravityTOSForRequest(c.Request.Context(), auth, req)
+	if err == nil {
+		return generation, true
+	}
+	if h.authManager != nil {
+		if current, ok := h.authManager.GetByID(auth.ID); ok && coreauth.HasAntigravityTOSViolation(current) {
+			h.syncQuotaSchedulerForAuth(current)
+		}
+	}
+	c.JSON(http.StatusOK, apiCallResponse{StatusCode: clienterror.HTTPStatusFromError(err), Body: err.Error()})
+	return 0, false
 }
 
 func validateTokenTransportURL(target *url.URL) error {
@@ -446,6 +503,9 @@ func (h *Handler) resolveAPICallTokenWithProxy(
 ) (string, error) {
 	if draftToken != "" {
 		return draftToken, nil
+	}
+	if auth != nil && strings.EqualFold(strings.TrimSpace(auth.Provider), "copilot") {
+		return "", errors.New("use the Copilot quota or model endpoint with a stored Copilot credential")
 	}
 	return h.resolveTokenForAuthWithProxy(ctx, cfg, auth, requestProxyURL)
 }

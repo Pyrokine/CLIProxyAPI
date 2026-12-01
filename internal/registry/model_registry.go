@@ -101,6 +101,9 @@ type ModelInfo struct {
 	// Unlike SupportsWebSearch, nil preserves the absence of capability evidence.
 	NativeCapabilities *NativeCapabilities `json:"-"`
 
+	// CopilotRoute is scoped to the credential that discovered this model.
+	CopilotRoute *CopilotRoute `json:"-"`
+
 	// Thinking holds provider-specific reasoning/thinking capabilities.
 	Thinking *ThinkingSupport `json:"thinking,omitempty"`
 
@@ -841,11 +844,21 @@ func (r *ModelRegistry) removeModelRegistration(clientID, modelID, provider stri
 	}
 }
 
+// Clone copies the account-specific route so consumers cannot mutate a registry snapshot.
+func (route *CopilotRoute) Clone() *CopilotRoute {
+	if route == nil {
+		return nil
+	}
+	cloned := *route
+	return &cloned
+}
+
 func cloneModelInfo(model *ModelInfo) *ModelInfo {
 	if model == nil {
 		return nil
 	}
 	copyModel := *model
+	copyModel.CopilotRoute = model.CopilotRoute.Clone()
 	if model.NativeCapabilities != nil {
 		copyCapabilities := *model.NativeCapabilities
 		if model.NativeCapabilities.WebSearch != nil {

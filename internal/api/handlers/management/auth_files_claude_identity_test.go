@@ -68,7 +68,7 @@ func TestClaudeManagementSavePreservesDifferentOrganizationsForSameEmail(t *test
 					}
 					completeOAuthSession(state)
 				}
-				files, err := os.ReadDir(dir)
+				files, err := filepath.Glob(filepath.Join(dir, "*.json"))
 				if err != nil || len(files) != 2 || publications != 3 {
 					t.Fatalf("credential files=%d publications=%d err=%v", len(files), publications, err)
 				}

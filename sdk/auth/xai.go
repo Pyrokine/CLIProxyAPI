@@ -86,49 +86,10 @@ func (a XAIAuthenticator) Login(ctx context.Context, cfg *config.Config, opts *L
 		return nil, fmt.Errorf("xai: %w", errWait)
 	}
 
-	tokenStorage := authSvc.CreateTokenStorage(bundle)
-	if tokenStorage == nil || strings.TrimSpace(tokenStorage.AccessToken) == "" {
-		return nil, fmt.Errorf("xai token storage missing access token")
+	record, err := authSvc.CreateLoginRecord(bundle)
+	if err != nil {
+		return nil, err
 	}
-
-	fileName := xaiauth.CredentialFileName(tokenStorage.Email, tokenStorage.Subject)
-	label := strings.TrimSpace(tokenStorage.Email)
-	if label == "" {
-		label = "xAI"
-	}
-
-	metadata := map[string]any{
-		"type":           "xai",
-		"access_token":   tokenStorage.AccessToken,
-		"refresh_token":  tokenStorage.RefreshToken,
-		"id_token":       tokenStorage.IDToken,
-		"token_type":     tokenStorage.TokenType,
-		"expires_in":     tokenStorage.ExpiresIn,
-		"expired":        tokenStorage.Expire,
-		"last_refresh":   tokenStorage.LastRefresh,
-		"base_url":       tokenStorage.BaseURL,
-		"token_endpoint": tokenStorage.TokenEndpoint,
-		"auth_kind":      "oauth",
-	}
-	if tokenStorage.Email != "" {
-		metadata["email"] = tokenStorage.Email
-	}
-	if tokenStorage.Subject != "" {
-		metadata["sub"] = tokenStorage.Subject
-	}
-
 	fmt.Println("xAI authentication successful")
-
-	return &coreauth.Auth{
-		ID:       fileName,
-		Provider: a.Provider(),
-		FileName: fileName,
-		Label:    label,
-		Storage:  tokenStorage,
-		Metadata: metadata,
-		Attributes: map[string]string{
-			"auth_kind": "oauth",
-			"base_url":  tokenStorage.BaseURL,
-		},
-	}, nil
+	return record, nil
 }

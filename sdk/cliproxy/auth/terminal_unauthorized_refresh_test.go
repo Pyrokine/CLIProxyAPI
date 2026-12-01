@@ -484,7 +484,10 @@ func TestRefreshKeepsRejectedUnchangedAccessToken(t *testing.T) {
 						t.Fatal("rejected-token precondition missing")
 					}
 					result, errRefresh := manager.ForceRefreshAuth(context.Background(), registered.ID)
-					current, _ := manager.GetByID(registered.ID)
+					current, ok := manager.GetByID(registered.ID)
+					if !ok || current == nil {
+						t.Fatal("credential missing after refresh")
+					}
 					if !test.renew {
 						if errRefresh == nil || !current.hasRejectedAccessToken() {
 							t.Fatalf(

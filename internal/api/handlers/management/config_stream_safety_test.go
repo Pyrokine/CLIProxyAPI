@@ -13,8 +13,6 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-const managementFixturePassword = "fixture-management-password"
-
 func TestFusionConfigYAMLConditionalWritePreservesEncodingAndRejectedBytes(t *testing.T) {
 	const bom = "\xef\xbb\xbf"
 	original := []byte(bom + "# example\nlabel: &label 127.0.0.1\nhost: *label\nport: 8317\n")

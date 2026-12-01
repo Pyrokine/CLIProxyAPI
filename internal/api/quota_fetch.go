@@ -27,6 +27,7 @@ import (
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/runtime/executor"
 	coreauth "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/auth"
 	log "github.com/sirupsen/logrus"
+	"github.com/tidwall/gjson"
 )
 
 const (
@@ -410,6 +411,8 @@ func fetchGeminiQuotaResultContext(
 		partialError = "gemini code assist returned empty response"
 	} else if codeAssistResp.StatusCode < 200 || codeAssistResp.StatusCode >= 300 {
 		partialError = fmt.Sprintf("gemini code assist returned status %d", codeAssistResp.StatusCode)
+	} else if !json.Valid(codeAssistResp.Body) {
+		partialError = "gemini code assist returned invalid JSON"
 	} else {
 		payload["codeAssist"] = codeAssistResp.Body
 	}
@@ -453,6 +456,65 @@ func fetchAntigravityQuotaContext(
 	return result.Data, nil
 }
 
+func antigravityQuotaVerification(response *quota.APICallResponse) quota.AntigravityVerification {
+	if response.StatusCode != http.StatusForbidden || !gjson.ValidBytes(response.Body) {
+		return 0
+	}
+	details := gjson.GetBytes(response.Body, "error.details")
+	if !details.IsArray() {
+		return 0
+	}
+	var verification quota.AntigravityVerification
+	for _, detail := range details.Array() {
+		if detail.Get("@type").String() != "type.googleapis.com/google.rpc.ErrorInfo" ||
+			detail.Get("reason").String() != "VALIDATION_REQUIRED" {
+			continue
+		}
+		verification = quota.AntigravityVerificationRequired
+		if detail.Get("metadata.validation_url").String() == quota.AntigravityVerificationURL ||
+			detail.Get("metadata.validationUrl").String() == quota.AntigravityVerificationURL {
+			return quota.AntigravityVerificationWithLink
+		}
+	}
+	return verification
+}
+
+func antigravitySummaryHasQuota(body []byte) bool {
+	if !gjson.ValidBytes(body) {
+		return false
+	}
+	hasQuota := func(buckets gjson.Result) bool {
+		if !buckets.IsArray() {
+			return false
+		}
+		for _, bucket := range buckets.Array() {
+			fraction := bucket.Get("remainingFraction")
+			if fraction.Type == gjson.Null {
+				fraction = bucket.Get("remaining_fraction")
+			}
+			if fraction.Type != gjson.Number && fraction.Type != gjson.String {
+				continue
+			}
+			if value, err := strconv.ParseFloat(
+				strings.TrimSpace(fraction.String()), 64,
+			); err == nil && value >= 0 && value <= 1 {
+				return true
+			}
+		}
+		return false
+	}
+	groups := gjson.GetBytes(body, "groups")
+	if !groups.IsArray() {
+		return hasQuota(gjson.GetBytes(body, "buckets"))
+	}
+	for _, group := range groups.Array() {
+		if hasQuota(group.Get("buckets")) {
+			return true
+		}
+	}
+	return false
+}
+
 func fetchAntigravityQuotaResultContext(
 	ctx context.Context,
 	apiCall quota.InternalAPICallContextFunc,
@@ -476,6 +538,7 @@ func fetchAntigravityQuotaResultContext(
 	var quotaResp *quota.APICallResponse
 	var lastError error
 	var observedAt time.Time
+	var verification quota.AntigravityVerification
 	priorityStatus := 0
 	for index, endpoint := range antigravityQuotaURLs {
 		if err := ctx.Err(); err != nil {
@@ -498,19 +561,12 @@ func fetchAntigravityQuotaResultContext(
 				(response.StatusCode == http.StatusForbidden || response.StatusCode == http.StatusNotFound) {
 				priorityStatus = response.StatusCode
 			}
+			verification = max(verification, antigravityQuotaVerification(response))
 			lastError = fmt.Errorf("antigravity quota returned status %d", response.StatusCode)
+		case !antigravitySummaryHasQuota(response.Body):
+			lastError = errors.New("antigravity quota summary contains no usable quota buckets")
 		default:
-			var summary struct {
-				Groups  []json.RawMessage `json:"groups"`
-				Buckets []json.RawMessage `json:"buckets"`
-			}
-			if err := json.Unmarshal(
-				response.Body, &summary,
-			); err != nil || (summary.Groups == nil && summary.Buckets == nil) {
-				lastError = errors.New("antigravity quota returned invalid summary payload")
-			} else {
-				quotaResp = response
-			}
+			quotaResp = response
 		}
 		if quotaResp != nil {
 			break
@@ -526,9 +582,9 @@ func fetchAntigravityQuotaResultContext(
 			return quota.FetchResult{}, err
 		}
 		if priorityStatus != 0 {
-			return quota.FetchResult{}, fmt.Errorf("antigravity quota returned status %d", priorityStatus)
+			lastError = fmt.Errorf("antigravity quota returned status %d", priorityStatus)
 		}
-		return quota.FetchResult{}, lastError
+		return quota.FetchResult{AntigravityVerification: verification}, lastError
 	}
 	serverTimeOffsetMillis, hasServerTimeOffset := responseServerTimeOffsetMilliseconds(quotaResp.Header, observedAt)
 	codeAssistResp, codeAssistErr := apiCall(
@@ -542,6 +598,7 @@ func fetchAntigravityQuotaResultContext(
 		payload["server_time_offset_ms"] = serverTimeOffsetMillis
 	}
 	partialError := ""
+	var partialVerification quota.AntigravityVerification
 	switch {
 	case codeAssistErr != nil:
 		partialError = "antigravity code assist request failed"
@@ -549,6 +606,7 @@ func fetchAntigravityQuotaResultContext(
 		partialError = "antigravity code assist returned empty response"
 	case codeAssistResp.StatusCode < http.StatusOK || codeAssistResp.StatusCode >= http.StatusMultipleChoices:
 		partialError = fmt.Sprintf("antigravity code assist returned status %d", codeAssistResp.StatusCode)
+		partialVerification = antigravityQuotaVerification(codeAssistResp)
 	case !json.Valid(codeAssistResp.Body):
 		partialError = "antigravity code assist returned invalid JSON"
 	default:
@@ -558,7 +616,9 @@ func fetchAntigravityQuotaResultContext(
 	if err != nil {
 		return quota.FetchResult{}, err
 	}
-	return newQuotaFetchResult(data, "antigravity_quota", observedAt, partialError), nil
+	result := newQuotaFetchResult(data, "antigravity_quota", observedAt, partialError)
+	result.AntigravityVerification = partialVerification
+	return result, nil
 }
 
 func fetchKimiQuotaResultContext(
@@ -970,7 +1030,9 @@ func registerAuthManagerForQuota(scheduler *quota.Scheduler, authManager *coreau
 			continue
 		}
 		scheduler.RegisterBinding(fileName, credType, auth.Index, revision, equivalent...)
-		scheduler.SetBindingDisabled(fileName, credType, auth.Index, auth.Disabled)
+		scheduler.SetBindingDisabled(
+			fileName, credType, auth.Index, auth.Disabled || coreauth.HasAntigravityTOSViolation(auth),
+		)
 		registered++
 	}
 	return registered
@@ -1036,7 +1098,7 @@ func registerAuthFilesForQuota(scheduler *quota.Scheduler, authDir string) {
 		digest := sha256.Sum256(data)
 		equivalent = append(equivalent, hex.EncodeToString(digest[:]))
 		scheduler.RegisterBinding(name, credType, authIndex, revision, equivalent...)
-		scheduler.SetBindingDisabled(name, credType, authIndex, disabled)
+		scheduler.SetBindingDisabled(name, credType, authIndex, disabled || coreauth.HasAntigravityTOSViolation(auth))
 		registered++
 	}
 
@@ -1061,6 +1123,8 @@ func quotaCredentialTypeForProvider(provider string) (quota.CredentialType, bool
 		return quota.TypeXAI, true
 	case "devin", "cognition":
 		return quota.TypeDevin, true
+	case "copilot":
+		return quota.TypeCopilot, true
 	default:
 		return "", false
 	}

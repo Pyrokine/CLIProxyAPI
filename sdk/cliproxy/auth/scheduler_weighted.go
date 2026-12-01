@@ -156,7 +156,7 @@ func (s *authScheduler) pickWeightedLocked(
 		if providerState == nil {
 			continue
 		}
-		modelKey := canonicalModelKey(model)
+		modelKey := routingModelKey(provider, model)
 		shard := providerState.modelShards[modelKey]
 		if bound != nil {
 			shard = providerState.ensureModelLocked(modelKey, now)
@@ -256,7 +256,7 @@ func (s *authScheduler) pickWeightedLocked(
 		state.adjustPending(round, false)
 	}
 	provider := executorKeyFromAuth(picked)
-	modelKey := canonicalModelKey(model)
+	modelKey := routingModelKey(provider, model)
 	finished, accepted := false, false
 	request.settle = func(current *Auth) bool {
 		s.mu.Lock()

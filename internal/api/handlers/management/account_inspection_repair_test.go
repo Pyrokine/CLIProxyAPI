@@ -46,7 +46,9 @@ func TestAccountInspectionScheduleKeepsTimerAndLogsWhenWriteFails(t *testing.T) 
 	put := func(body string) int {
 		return inspectionPreconditionRequest(router, http.MethodPut, "schedule", body).Code
 	}
-	if status := put(`{"enabled":true,"interval_seconds":120,"providers":[" Codex ","codex"]}`); status != http.StatusOK {
+	if status := put(
+		`{"enabled":true,"interval_seconds":120,"providers":[" Codex ","codex"]}`,
+	); status != http.StatusOK {
 		t.Fatalf("save original plan: %d", status)
 	}
 	var timerCancelled atomic.Bool
@@ -113,7 +115,8 @@ func TestAccountInspectionScheduleValidatesIntegerAndDurationBounds(t *testing.T
 	}
 	persisted, err := store.loadAccountInspection(t.Context())
 	if err != nil || persisted == nil || int64(persisted.Schedule.IntervalSeconds) != quota.MaxRefreshIntervalSeconds ||
-		int64(persisted.Schedule.TimeoutSeconds) != quota.MaxRefreshIntervalSeconds || persisted.Schedule.MaxConcurrency != before.Schedule.MaxConcurrency {
+		int64(persisted.Schedule.TimeoutSeconds) != quota.MaxRefreshIntervalSeconds ||
+		persisted.Schedule.MaxConcurrency != before.Schedule.MaxConcurrency {
 		t.Fatalf("maximum and omitted-field contract: %+v (%v)", persisted, err)
 	}
 
@@ -124,7 +127,8 @@ func TestAccountInspectionScheduleValidatesIntegerAndDurationBounds(t *testing.T
 	}
 	recovered := newAccountInspectionService(h)
 	defer recovered.close()
-	if got := recovered.scheduleSnapshot(); got.IntervalSeconds != before.Schedule.IntervalSeconds || got.TimeoutSeconds != before.Schedule.TimeoutSeconds {
+	if got := recovered.scheduleSnapshot(); got.IntervalSeconds != before.Schedule.IntervalSeconds ||
+		got.TimeoutSeconds != before.Schedule.TimeoutSeconds {
 		t.Fatalf("reloaded unrepresentable duration: %+v", got)
 	}
 }
@@ -203,7 +207,8 @@ func TestAccountInspectionPreservesUnfinishedResults(t *testing.T) {
 					t.Fatalf("incomplete run changed the saved result set: %+v", state)
 				}
 				for _, row := range state.Results {
-					if row.CheckedAt.Equal(oldTime) != (row.FileName == untouchedFile) || row.ProbeStatus != accountProbePassed {
+					if row.CheckedAt.Equal(oldTime) != (row.FileName == untouchedFile) ||
+						row.ProbeStatus != accountProbePassed {
 						t.Fatalf(
 							"result did not reflect whether the check completed: %+v (unfinished %s)", row,
 							untouchedFile,

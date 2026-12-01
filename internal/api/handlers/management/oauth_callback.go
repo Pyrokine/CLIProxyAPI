@@ -25,15 +25,21 @@ type oauthCallbackInitiator struct {
 }
 
 func oauthRequestNonce(c *gin.Context) string {
-	if header := c.GetHeader(oauthNonceHeader); header != "" || SessionID(c.Request.Context()) != ([sha256.Size]byte{}) {
+	if options := oauthStartFromContext(c.Request.Context()); options != nil {
+		return options.nonce
+	}
+	if header := c.GetHeader(oauthNonceHeader); header != "" ||
+		SessionID(c.Request.Context()) != ([sha256.Size]byte{}) {
 		return header
 	}
 	return c.Query("nonce")
 }
 
 func (session oauthSession) acceptsManualCallback(initiator oauthCallbackInitiator) bool {
-	return session.Initiator == ([sha256.Size]byte{}) ||
-		(session.Initiator == initiator.sessionID && session.verifyNonce(initiator.nonce))
+	if session.Initiator == ([sha256.Size]byte{}) && !session.requireNonce {
+		return true
+	}
+	return session.Initiator == initiator.sessionID && session.verifyNonce(initiator.nonce)
 }
 
 func (session oauthSession) authorizeManagementRequest(c *gin.Context) (bool, int) {
@@ -72,7 +78,7 @@ func (h *Handler) PostOAuthCallback(c *gin.Context) {
 	var req oauthCallbackRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
 		rejectMutation(c.Request.Context())
-		c.JSON(http.StatusBadRequest, gin.H{"status": "error", "error": "invalid body"})
+		c.JSON(managementBodyErrorStatus(c, err), gin.H{"status": "error", "error": "invalid body"})
 		return
 	}
 	initiator := oauthCallbackInitiator{

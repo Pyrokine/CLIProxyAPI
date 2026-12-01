@@ -356,12 +356,12 @@ func (m *Manager) restoreCooldownRecordLocked(record CooldownStateRecord, now ti
 			effectKey = strings.TrimSpace(quota.Family)
 		}
 		if effectKey == "" {
-			effectKey = canonicalModelKey(model)
+			effectKey = storedModelKey(auth.Provider, model)
 		}
 	}
 	if effectScope == cliproxyexecutor.StateEffectScopeExactModel &&
-		canonicalModelKey(effectKey) == canonicalModelKey(model) {
-		effectKey = canonicalModelKey(model)
+		storedModelKey(auth.Provider, effectKey) == storedModelKey(auth.Provider, model) {
+		effectKey = storedModelKey(auth.Provider, model)
 	}
 	if quota.Exceeded {
 		if quota.Generation == 0 {
@@ -371,7 +371,7 @@ func (m *Manager) restoreCooldownRecordLocked(record CooldownStateRecord, now ti
 			quota.ResetAuthority = resetAuthority
 		}
 	}
-	modelKey := canonicalModelKey(model)
+	modelKey := storedModelKey(auth.Provider, model)
 	if current := auth.ModelStates[modelKey]; current != nil {
 		newerQuota := quota.Exceeded && (quota.Generation > current.Quota.Generation ||
 			(quota.Generation == current.Quota.Generation && quota.ObservedAt.After(current.Quota.ObservedAt)))

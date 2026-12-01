@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
@@ -14,6 +15,7 @@ import (
 	"time"
 
 	internalauth "github.com/Pyrokine/CLIProxyAPI/v6/internal/auth"
+	"github.com/Pyrokine/CLIProxyAPI/v6/internal/auth/codex"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/util"
 	cliproxyauth "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/auth"
 	"github.com/Pyrokine/CLIProxyAPI/v6/sdk/pluginapi"
@@ -291,11 +293,23 @@ func (s *FileTokenStore) saveWithBaseDir(
 		return path, nil
 	}
 
+	disabledUpdate := auth.Disabled && !cliproxyauth.HasAuthCreationIntent(ctx)
+	if disabledUpdate {
+		if _, errStat := os.Lstat(filepath.Dir(path)); errors.Is(errStat, os.ErrNotExist) {
+			return "", nil
+		} else if errStat != nil {
+			return "", fmt.Errorf("auth filestore: stat disabled credential: %w", errStat)
+		}
+	}
+	_, unlockFile, errLock := internalauth.LockTokenFile(ctx, path)
+	if errLock != nil {
+		return "", errLock
+	}
+	defer unlockFile()
 	s.mu.Lock()
 	defer s.mu.Unlock()
-
-	if auth.Disabled && !cliproxyauth.HasAuthCreationIntent(ctx) {
-		if _, errStat := os.Stat(path); errors.Is(errStat, os.ErrNotExist) {
+	if disabledUpdate {
+		if _, errStat := os.Lstat(path); errors.Is(errStat, os.ErrNotExist) {
 			return "", nil
 		} else if errStat != nil {
 			return "", fmt.Errorf("auth filestore: stat disabled credential: %w", errStat)
@@ -335,7 +349,7 @@ func (s *FileTokenStore) saveWithBaseDir(
 		if err = ctx.Err(); err != nil {
 			return "", err
 		}
-		if existing, errRead := os.ReadFile(path); errRead == nil {
+		if existing, errRead := internalauth.ReadTokenFile(path); errRead == nil {
 			if err = ctx.Err(); err != nil {
 				return "", err
 			}
@@ -375,6 +389,128 @@ func (s *FileTokenStore) saveWithBaseDir(
 	cliproxyauth.RecordPersistedAuthVersion(ctx, path)
 
 	return path, nil
+}
+
+// ValidateCodexFileRenewalPath restricts local renewal to the store's credential directory.
+func (s *FileTokenStore) ValidateCodexFileRenewalPath(path string) error {
+	path, err := filepath.Abs(path)
+	if err != nil {
+		return err
+	}
+	base := s.baseDirSnapshot()
+	if base == "" {
+		base = filepath.Dir(path)
+	}
+	absolute, err := filepath.Abs(base)
+	if err != nil {
+		return err
+	}
+	rel, err := filepath.Rel(absolute, path)
+	if err != nil || !filepath.IsLocal(rel) || !strings.EqualFold(filepath.Ext(path), ".json") {
+		return fmt.Errorf("the Codex renewal requires a file in the credential directory")
+	}
+	canonical, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return err
+	}
+	if same, errRel := filepath.Rel(path, canonical); errRel != nil || same != "." {
+		return fmt.Errorf("the Codex renewal credential path is redirected")
+	}
+	return nil
+}
+
+// PrepareCodexFileRenewal builds a candidate from the locked file, retaining disk-owned fields.
+func (s *FileTokenStore) PrepareCodexFileRenewal(raw []byte, before, after *cliproxyauth.Auth) (
+	[]byte,
+	*cliproxyauth.Auth,
+	error,
+) {
+	disk, err := cliproxyauth.DecodeCredentialMetadata(raw)
+	if err != nil {
+		return nil, nil, err
+	}
+	if (&cliproxyauth.Auth{Metadata: disk}).AuthKind() != cliproxyauth.AuthKindOAuth ||
+		!codex.ApplyFileRenewal(disk, before.Metadata, after.Metadata) {
+		return nil, nil, cliproxyauth.ErrAuthGenerationConflict
+	}
+	candidate, err := json.Marshal(disk)
+	if err != nil {
+		return nil, nil, err
+	}
+	next := after.Clone()
+	next.Metadata = disk
+	cliproxyauth.NormalizeCredentialMetadata(next.Metadata)
+	// Loaded Codex credentials use the file metadata, including fields removed by a concurrent writer.
+	next.Storage = nil
+	oldDisabled, _ := before.Metadata["disabled"].(bool)
+	if disabled, _ := disk["disabled"].(bool); disabled != oldDisabled {
+		next.Disabled = disabled
+		if disabled {
+			next.Status = cliproxyauth.StatusDisabled
+		} else if next.Status == cliproxyauth.StatusDisabled {
+			next.Status = cliproxyauth.StatusActive
+		}
+	}
+	oldProxy, _ := before.Metadata["proxy_url"].(string)
+	if proxy, _ := disk["proxy_url"].(string); proxy != oldProxy {
+		next.ProxyURL = strings.TrimSpace(proxy)
+	}
+	oldPrefix, _ := before.Metadata["prefix"].(string)
+	if prefix, _ := disk["prefix"].(string); prefix != oldPrefix {
+		next.Prefix = strings.Trim(strings.TrimSpace(prefix), "/")
+		if strings.Contains(next.Prefix, "/") {
+			next.Prefix = ""
+		}
+	}
+	if next.Attributes == nil {
+		next.Attributes = make(map[string]string)
+	}
+	if !maps.Equal(
+		cliproxyauth.ExtractCustomHeadersFromMetadata(before.Metadata),
+		cliproxyauth.ExtractCustomHeadersFromMetadata(disk),
+	) {
+		for key := range next.Attributes {
+			if strings.HasPrefix(key, "header:") {
+				delete(next.Attributes, key)
+			}
+		}
+		if err = cliproxyauth.ApplyCustomHeadersFromMetadata(next); err != nil {
+			return nil, nil, err
+		}
+	}
+	if _, configured := before.Metadata[cliproxyauth.AttributeWeight]; configured {
+		delete(next.Attributes, cliproxyauth.AttributeWeight)
+	}
+	if err = cliproxyauth.ApplyAuthWeightMetadata(next, disk); err != nil {
+		return nil, nil, err
+	}
+	if next.Attributes[cliproxyauth.AttributeFilePriority] != "" {
+		delete(next.Attributes, "priority")
+	}
+	cliproxyauth.ApplyAuthPriorityMetadata(next, disk)
+	if _, added := disk["model_aliases"]; added || before.Metadata["model_aliases"] != nil {
+		aliases, err := cliproxyauth.OAuthModelAliasesFromMetadata(disk)
+		if err != nil {
+			return nil, nil, err
+		}
+		if err = cliproxyauth.SetOAuthModelAliasesAttribute(next, aliases); err != nil {
+			return nil, nil, err
+		}
+	}
+	if email, _ := disk["email"].(string); email != "" {
+		next.Attributes["email"] = email
+	} else if before.Metadata["email"] != nil {
+		delete(next.Attributes, "email")
+	}
+	if plan, _ := disk["plan_type"].(string); plan != "" {
+		next.Attributes["plan_type"] = plan
+	} else if id, _ := disk["id_token"].(string); id != "" && id != before.Metadata["id_token"] {
+		next.Attributes["plan_type"] = codex.DefaultPlanType
+		if claims, err := codex.ParseJWTToken(id); err == nil {
+			next.Attributes["plan_type"] = claims.GetPlanType()
+		}
+	}
+	return candidate, next, nil
 }
 
 // List enumerates all auth JSON files under the configured directory.
@@ -421,39 +557,73 @@ func (s *FileTokenStore) List(ctx context.Context) ([]*cliproxyauth.Auth, error)
 
 // DeleteIfVersion removes the auth file only while its exact persisted content matches.
 func (s *FileTokenStore) DeleteIfVersion(
-	_ context.Context,
+	ctx context.Context,
 	id string,
 	version cliproxyauth.PersistedVersion,
 ) (bool, error) {
+	return s.deleteFile(ctx, id, &version)
+}
+
+// Delete removes the auth file.
+func (s *FileTokenStore) Delete(ctx context.Context, id string) error {
+	_, err := s.deleteFile(ctx, id, nil)
+	return err
+}
+
+func (s *FileTokenStore) deleteFile(ctx context.Context, id string, version *cliproxyauth.PersistedVersion) (
+	bool,
+	error,
+) {
 	id = strings.TrimSpace(id)
 	if id == "" {
 		return false, fmt.Errorf("auth filestore: id is empty")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return false, err
 	}
 	path, err := s.resolveDeletePath(id)
 	if err != nil {
 		return false, err
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return cliproxyauth.RemoveFileIfVersion(path, version)
-}
-
-// Delete removes the auth file.
-func (s *FileTokenStore) Delete(_ context.Context, id string) error {
-	id = strings.TrimSpace(id)
-	if id == "" {
-		return fmt.Errorf("auth filestore: id is empty")
+	if version != nil && filepath.Clean(path) != filepath.Clean(version.Path) {
+		return false, nil
 	}
-	path, err := s.resolveDeletePath(id)
+	if _, err = os.Lstat(filepath.Dir(path)); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return true, nil
+		}
+		return false, err
+	}
+	_, unlockFile, err := internalauth.LockTokenFile(ctx, path)
 	if err != nil {
-		return err
+		return false, err
 	}
+	defer unlockFile()
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if err = os.Remove(path); err != nil && !os.IsNotExist(err) {
-		return fmt.Errorf("auth filestore: delete failed: %w", err)
+	if err = ctx.Err(); err != nil {
+		return false, err
 	}
-	return nil
+	if version != nil {
+		info, errStat := os.Lstat(path)
+		if errors.Is(errStat, os.ErrNotExist) {
+			return true, nil
+		}
+		if errStat != nil {
+			return false, errStat
+		}
+		if !info.Mode().IsRegular() {
+			return false, fmt.Errorf("auth filestore: credential is not a regular file")
+		}
+		return cliproxyauth.RemoveFileIfVersion(path, *version)
+	}
+	if err = os.Remove(path); err != nil && !os.IsNotExist(err) {
+		return false, fmt.Errorf("auth filestore: delete failed: %w", err)
+	}
+	return true, nil
 }
 
 func (s *FileTokenStore) resolveDeletePath(id string) (string, error) {

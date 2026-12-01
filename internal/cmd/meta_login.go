@@ -19,6 +19,7 @@ func DoMetaLogin(cfg *config.Config, options *LoginOptions) {
 	record, savedPath, err := manager.Login(
 		context.Background(), "meta", cfg, &sdkAuth.LoginOptions{
 			NoBrowser: options.NoBrowser,
+			ProxyURL:  options.ProxyURL,
 			Metadata:  map[string]string{},
 			Prompt:    options.Prompt,
 		},

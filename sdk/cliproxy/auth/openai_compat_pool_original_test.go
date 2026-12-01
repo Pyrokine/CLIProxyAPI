@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"slices"
 	"testing"
 
 	internalconfig "github.com/Pyrokine/CLIProxyAPI/v6/internal/config"
@@ -99,16 +100,12 @@ func TestOriginalManagerExecute_OpenAICompatAliasPoolForceMappingRotatesAndRewri
 
 	got := executor.ExecuteModels()
 	wantModels := []string{"deepseek-v3.1", "glm-5"}
-	for i := range wantModels {
-		if got[i] != wantModels[i] {
-			t.Fatalf("execute call %d model = %q, want %q", i, got[i], wantModels[i])
-		}
+	if !slices.Equal(got, wantModels) {
+		t.Fatalf("execute calls = %v, want %v", got, wantModels)
 	}
 	wantPayloads := []string{`{"model":"claude-opus-4.66"}`, `{"model":"claude-opus-4.66"}`}
-	for i := range wantPayloads {
-		if payloads[i] != wantPayloads[i] {
-			t.Fatalf("payload %d = %s, want %s", i, payloads[i], wantPayloads[i])
-		}
+	if !slices.Equal(payloads, wantPayloads) {
+		t.Fatalf("payloads = %q, want %q", payloads, wantPayloads)
 	}
 }
 
@@ -254,10 +251,8 @@ func TestOriginalManagerExecute_OpenAICompatAliasPoolFallsBackWithinSameAuth(t *
 	}
 	got := executor.ExecuteModels()
 	want := []string{"deepseek-v3.1", "glm-5"}
-	for i := range want {
-		if got[i] != want[i] {
-			t.Fatalf("execute call %d model = %q, want %q", i, got[i], want[i])
-		}
+	if !slices.Equal(got, want) {
+		t.Fatalf("execute calls = %v, want %v", got, want)
 	}
 }
 
@@ -325,10 +320,8 @@ func TestOriginalManagerExecuteStream_OpenAICompatAliasPoolFallsBackBeforeFirstB
 	}
 	got := executor.StreamModels()
 	want := []string{"deepseek-v3.1", "glm-5"}
-	for i := range want {
-		if got[i] != want[i] {
-			t.Fatalf("stream call %d model = %q, want %q", i, got[i], want[i])
-		}
+	if !slices.Equal(got, want) {
+		t.Fatalf("stream calls = %v, want %v", got, want)
 	}
 	if gotHeader := streamResult.Headers.Get("X-Model"); gotHeader != "glm-5" {
 		t.Fatalf("header X-Model = %q, want %q", gotHeader, "glm-5")
@@ -480,10 +473,8 @@ func TestOriginalManagerExecuteCount_OpenAICompatAliasPoolRotatesWithinAuth(t *t
 
 	got := executor.CountModels()
 	want := []string{"deepseek-v3.1", "glm-5"}
-	for i := range want {
-		if got[i] != want[i] {
-			t.Fatalf("count call %d model = %q, want %q", i, got[i], want[i])
-		}
+	if !slices.Equal(got, want) {
+		t.Fatalf("count calls = %v, want %v", got, want)
 	}
 }
 

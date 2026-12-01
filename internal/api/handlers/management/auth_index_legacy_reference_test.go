@@ -135,6 +135,8 @@ func TestManagementLegacyIndexCollisionsRequireExactIdentity(t *testing.T) {
 					}
 					auths = append(auths, auth)
 				}
+				// The loop appends both entries or stops the test.
+				//goland:noinspection GoNilness
 				if auths[0].Index == auths[1].Index {
 					t.Fatal("current indexes must preserve source and tuple boundaries")
 				}

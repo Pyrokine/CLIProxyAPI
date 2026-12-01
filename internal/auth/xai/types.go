@@ -75,4 +75,6 @@ type AuthBundle struct {
 	BaseURL       string
 	RedirectURI   string
 	TokenEndpoint string
+
+	deviceExchange bool
 }

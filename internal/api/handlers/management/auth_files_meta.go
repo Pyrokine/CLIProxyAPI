@@ -27,7 +27,7 @@ func (h *Handler) RequestMetaToken(c *gin.Context) {
 	authSvc := metaauth.NewMetaAuth(flowCfg)
 	device, err := authSvc.StartDeviceFlow(ctx)
 	if err != nil {
-		log.WithError(err).Warn("Meta device authorization could not start")
+		log.WithError(oauthErrorForDiagnostics(ctx, err)).Warn("Meta device authorization could not start")
 		c.JSON(http.StatusBadGateway, gin.H{"error": "Meta device authorization could not start"})
 		return
 	}
@@ -51,8 +51,11 @@ func (h *Handler) RequestMetaToken(c *gin.Context) {
 		bundle, err := authSvc.WaitForAuthorization(pollCtx, device)
 		if err != nil {
 			if isOAuthSessionPending(state, "meta") {
-				log.WithError(err).Warn("Meta device authorization did not complete")
-				setOAuthSessionError(state, oauthSessionErrorWithCause("Meta authentication failed", err))
+				log.WithError(oauthErrorForDiagnostics(pollCtx, err)).Warn("Meta device authorization did not complete")
+				setOAuthSessionError(
+					state,
+					oauthSessionErrorWithCause("Meta authentication failed", oauthErrorForDiagnostics(pollCtx, err)),
+				)
 			}
 			return
 		}
@@ -63,8 +66,8 @@ func (h *Handler) RequestMetaToken(c *gin.Context) {
 			return
 		}
 		if _, err := h.saveOAuthTokenRecord(pollCtx, flowCfg.AuthDir, state, "meta", record); err != nil {
-			log.WithError(err).Warn("Meta credential could not be saved")
-			setOAuthSessionError(state, "Meta credential could not be saved")
+			log.WithError(oauthErrorForDiagnostics(pollCtx, err)).Warn("Meta credential could not be saved")
+			setOAuthSaveError(state, err, "Meta credential could not be saved")
 			return
 		}
 		completeOAuthSession(state)

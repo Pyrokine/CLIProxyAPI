@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"reflect"
 	"sync"
 	"sync/atomic"
@@ -1124,6 +1125,84 @@ func TestAntigravityModelRefreshBackoffLifecycle(t *testing.T) {
 	)
 }
 
+func TestAntigravityModelRefreshAuthorizationBackoff(t *testing.T) {
+	for _, status := range []int{http.StatusUnauthorized, http.StatusForbidden} {
+		t.Run(
+			http.StatusText(status), func(t *testing.T) {
+				synctest.Test(
+					t, func(t *testing.T) {
+						var calls atomic.Int32
+						previousFetch := fetchAntigravityModels
+						fetchAntigravityModels = func(
+							context.Context,
+							*coreauth.Auth,
+							*config.Config,
+						) runtimeexecutor.ModelDiscoveryResult {
+							calls.Add(1)
+							return runtimeexecutor.ModelDiscoveryResult{
+								Outcome: runtimeexecutor.ModelDiscoveryFailed,
+								Err:     fmt.Errorf("catalog request: %w", &coreauth.Error{HTTPStatus: status}),
+							}
+						}
+						t.Cleanup(func() { fetchAntigravityModels = previousFetch })
+						auth := &coreauth.Auth{
+							ID: "catalog-denial", Provider: "antigravity", Status: coreauth.StatusActive,
+							Metadata: map[string]any{
+								"access_token": "synthetic-a", "refresh_token": "synthetic-grant-a",
+							},
+						}
+						service := newModelRefreshTestService(t, &config.Config{}, auth)
+						service.registerModelsForAuth(auth)
+						synctest.Wait()
+						state := func() modelRefreshFailureState {
+							service.modelRefreshMu.Lock()
+							defer service.modelRefreshMu.Unlock()
+							return service.modelRefreshFailures[auth.ID]
+						}
+						initial := state()
+						delay := initial.nextRetry.Sub(initial.lastFailure)
+						if calls.Load() != 1 || initial.status != status || delay < 5*time.Minute ||
+							delay > 10*time.Minute {
+							t.Fatalf("initial calls=%d, status=%d, delay=%s", calls.Load(), initial.status, delay)
+						}
+						change := func(field, value string) {
+							t.Helper()
+							current, _ := service.coreManager.GetByID(auth.ID)
+							current.Metadata[field] = value
+							updated, err := service.coreManager.Update(t.Context(), current)
+							if err != nil || updated == nil {
+								t.Fatalf("update catalog credential: %v", err)
+							}
+							service.registerModelsForAuth(updated)
+							synctest.Wait()
+						}
+						change("access_token", "synthetic-b")
+						if status == http.StatusUnauthorized {
+							if calls.Load() != 2 || state().identityKey == initial.identityKey ||
+								state().failures != 1 {
+								t.Fatal("401 retry was not reset for the new access token")
+							}
+							return
+						}
+						if calls.Load() != 1 || state() != initial {
+							t.Fatal("access-token rotation retried a denied grant")
+						}
+						time.Sleep(time.Until(initial.nextRetry))
+						synctest.Wait()
+						if calls.Load() != 2 || state().identityKey != initial.identityKey || state().failures != 2 {
+							t.Fatal("403 retry deadline did not preserve the same grant history")
+						}
+						change("refresh_token", "synthetic-grant-b")
+						if calls.Load() != 3 || state().identityKey == initial.identityKey || state().failures != 1 {
+							t.Fatal("different grant inherited the previous 403 denial")
+						}
+					},
+				)
+			},
+		)
+	}
+}
+
 func TestAntigravityModelRefreshPreservesRetryDeadlines(t *testing.T) {
 	synctest.Test(
 		t, func(t *testing.T) {
@@ -1402,6 +1481,82 @@ func TestAntigravityModelRefreshHonorsCacheLifetime(t *testing.T) {
 			},
 		)
 	}
+}
+
+func TestAntigravityModelRefreshReprobesPreviousVersion(t *testing.T) {
+	synctest.Test(
+		t, func(t *testing.T) {
+			const previousVersion = "0.0.1"
+			var calls atomic.Int32
+			previousFetch := fetchAntigravityModels
+			fetchAntigravityModels = func(
+				context.Context,
+				*coreauth.Auth,
+				*config.Config,
+			) runtimeexecutor.ModelDiscoveryResult {
+				switch calls.Add(1) {
+				case 1:
+					return runtimeexecutor.ModelDiscoveryResult{
+						Outcome: runtimeexecutor.ModelDiscoveryComplete,
+						Models:  []*registry.ModelInfo{{ID: "fixture-previous-version-model"}},
+					}
+				case 2:
+					return runtimeexecutor.ModelDiscoveryResult{
+						Outcome: runtimeexecutor.ModelDiscoveryFailed,
+						Err:     errors.New("synthetic model discovery failure"),
+					}
+				default:
+					return runtimeexecutor.ModelDiscoveryResult{
+						Outcome: runtimeexecutor.ModelDiscoveryComplete,
+						Models:  []*registry.ModelInfo{{ID: "fixture-current-version-model"}},
+					}
+				}
+			}
+			t.Cleanup(func() { fetchAntigravityModels = previousFetch })
+			auth := &coreauth.Auth{
+				ID: "fixture-catalog-version", Provider: "antigravity", Status: coreauth.StatusActive,
+			}
+			service := newModelRefreshTestService(t, &config.Config{}, auth)
+			service.registerModelsForAuth(auth)
+			synctest.Wait()
+			service.modelRefreshMu.Lock()
+			cached := service.modelRefreshCache[auth.ID]
+			currentVersion := cached.identity.catalogVersion
+			cached.identity.catalogVersion = previousVersion
+			service.modelRefreshCache[auth.ID] = cached
+			service.modelRefreshMu.Unlock()
+			if calls.Load() != 1 || currentVersion == "" || currentVersion == previousVersion {
+				t.Fatalf("initial discovery calls = %d, catalog version = %q", calls.Load(), currentVersion)
+			}
+
+			service.refreshExternalModelClients(t.Context())
+			synctest.Wait()
+			service.modelRefreshMu.Lock()
+			retained := service.modelRefreshCache[auth.ID]
+			nextRetry := service.modelRefreshFailures[auth.ID].nextRetry
+			service.modelRefreshMu.Unlock()
+			if calls.Load() != 2 || retained.identity.catalogVersion != previousVersion || nextRetry.IsZero() ||
+				!GlobalModelRegistry().ClientSupportsModel(auth.ID, "fixture-previous-version-model") {
+				t.Fatalf(
+					"failed reprobe: calls=%d, retained version=%q, retry=%s", calls.Load(),
+					retained.identity.catalogVersion, nextRetry,
+				)
+			}
+
+			time.Sleep(time.Until(nextRetry))
+			synctest.Wait()
+			service.modelRefreshMu.Lock()
+			refreshed := service.modelRefreshCache[auth.ID]
+			service.modelRefreshMu.Unlock()
+			if calls.Load() != 3 || refreshed.identity.catalogVersion != currentVersion ||
+				!GlobalModelRegistry().ClientSupportsModel(auth.ID, "fixture-current-version-model") ||
+				GlobalModelRegistry().ClientSupportsModel(auth.ID, "fixture-previous-version-model") {
+				t.Fatalf(
+					"successful reprobe: calls=%d, catalog version=%q", calls.Load(), refreshed.identity.catalogVersion,
+				)
+			}
+		},
+	)
 }
 
 func TestAntigravityModelRefreshThrottlesFailedRegistrations(t *testing.T) {

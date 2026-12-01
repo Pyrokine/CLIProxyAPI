@@ -13,29 +13,67 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/Pyrokine/CLIProxyAPI/v6/internal/auth/copilot"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/config"
+	sdkAuth "github.com/Pyrokine/CLIProxyAPI/v6/sdk/auth"
+	coreauth "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/auth"
 	"github.com/gin-gonic/gin"
 )
 
 func TestGetVersionIncludesFeatureCapabilities(t *testing.T) {
-	h := NewHandler(&config.Config{}, "", nil)
-	rec := httptest.NewRecorder()
-	c, _ := gin.CreateTestContext(rec)
-	c.Request = httptest.NewRequest(http.MethodGet, "/version", nil)
-
-	h.GetVersion(c)
-
-	if rec.Code != http.StatusOK {
-		t.Fatalf("GetVersion status = %d", rec.Code)
-	}
-	var body struct {
-		Features map[string]bool `json:"features"`
-	}
-	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
-		t.Fatalf("unmarshal version response: %v", err)
-	}
-	if !body.Features["plugins"] || !body.Features["management_session_ttl"] {
-		t.Fatalf("missing management capabilities")
+	for _, tc := range []struct {
+		name, copilotID, siwcID string
+		home, wantLocal         bool
+	}{
+		{name: "unconfigured", wantLocal: true},
+		{name: "configured", copilotID: "fixture-copilot", siwcID: "oaiapp_fixture", wantLocal: true},
+		{name: "home", copilotID: "fixture-copilot", siwcID: "oaiapp_fixture", home: true},
+	} {
+		t.Run(
+			tc.name, func(t *testing.T) {
+				t.Setenv(copilot.OAuthClientIDEnv, tc.copilotID)
+				store := sdkAuth.NewFileTokenStore()
+				h := &Handler{
+					cfg: &config.Config{
+						AuthDir:           t.TempDir(),
+						Home:              config.HomeConfig{Enabled: tc.home},
+						CodexSIWCClientID: tc.siwcID,
+					},
+					authManager: coreauth.NewManager(store, nil, nil),
+					tokenStore:  store,
+				}
+				rec := httptest.NewRecorder()
+				c, _ := gin.CreateTestContext(rec)
+				c.Request = httptest.NewRequest(http.MethodGet, "/v0/management/version", nil)
+				h.GetVersion(c)
+				if rec.Code != http.StatusOK {
+					t.Fatalf("GetVersion status = %d", rec.Code)
+				}
+				var body struct {
+					Features  map[string]bool `json:"features"`
+					Providers []string        `json:"oauth_targeted_relogin_providers"`
+				}
+				if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+					t.Fatalf("unmarshal version response: %v", err)
+				}
+				wantCopilot := tc.wantLocal && tc.copilotID != ""
+				wantSIWC := tc.wantLocal && tc.siwcID != ""
+				if !body.Features["plugins"] || !body.Features["payload_replace"] || !body.Features["vertex_openapi"] ||
+					!body.Features["deployment_config_settings"] ||
+					!body.Features["management_session_ttl"] || !body.Features["tls_handshake_timeout"] ||
+					body.Features["antigravity_tos_pause"] != !tc.home ||
+					!body.Features["claude_native_tool_search_override"] ||
+					body.Features["vertex_oauth_openapi"] != tc.wantLocal ||
+					body.Features["oauth_session_proxy"] != tc.wantLocal ||
+					body.Features["oauth_targeted_relogin"] != tc.wantLocal ||
+					body.Features["copilot_oauth"] != wantCopilot ||
+					body.Features["codex_siwc"] != wantSIWC ||
+					slices.Contains(body.Providers, "copilot") != wantCopilot ||
+					slices.Contains(body.Providers, "devin") != tc.wantLocal {
+					t.Fatalf("unexpected capabilities: %s", rec.Body.String())
+				}
+			},
+		)
 	}
 }
 

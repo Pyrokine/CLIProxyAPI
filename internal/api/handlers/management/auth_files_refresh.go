@@ -51,7 +51,7 @@ func (h *Handler) RefreshAuthFile(c *gin.Context) {
 		All       bool   `json:"all"`
 	}
 	if errBind := c.ShouldBindJSON(&req); errBind != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid_request_body"})
+		c.JSON(managementBodyErrorStatus(c, errBind), gin.H{"error": "invalid_request_body"})
 		return
 	}
 	if req.All {

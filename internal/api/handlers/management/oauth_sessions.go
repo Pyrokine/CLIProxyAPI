@@ -34,6 +34,13 @@ var (
 	errOAuthSessionExists     = errors.New("oauth session already exists")
 )
 
+type oauthSaveReceipt struct {
+	AuthID     string `json:"auth_id"`
+	AuthIndex  string `json:"auth_index"`
+	Name       string `json:"name"`
+	Generation uint64 `json:"generation"`
+}
+
 type oauthSession struct {
 	Provider         string
 	AuthDir          string
@@ -42,12 +49,14 @@ type oauthSession struct {
 	Metadata         map[string]any
 	Message          string
 	NonceHash        string
+	requireNonce     bool
 	Initiator        [sha256.Size]byte
 	CallbackAccepted bool
 	Phase            string
 	Polling          bool
 	Saving           bool
 	Completed        bool
+	Receipt          oauthSaveReceipt
 	CreatedAt        time.Time
 	ExpiresAt        time.Time
 	cancel           context.CancelFunc
@@ -83,7 +92,11 @@ func (s *oauthSessionStore) purgeExpiredLocked(now time.Time) {
 	}
 }
 
-func (s *oauthSessionStore) register(state, provider, nonce, authDir string, initiator [sha256.Size]byte) {
+func (s *oauthSessionStore) register(
+	state, provider, nonce, authDir string,
+	initiator [sha256.Size]byte,
+	requireNonce ...bool,
+) {
 	state = strings.TrimSpace(state)
 	provider = strings.ToLower(strings.TrimSpace(provider))
 	if state == "" || provider == "" {
@@ -99,13 +112,14 @@ func (s *oauthSessionStore) register(state, provider, nonce, authDir string, ini
 		previous.cancel()
 	}
 	s.sessions[state] = oauthSession{
-		Provider:  provider,
-		AuthDir:   strings.TrimSpace(authDir),
-		Source:    oauthSessionSourceBuiltin,
-		NonceHash: hashOAuthNonce(nonce),
-		Initiator: initiator,
-		CreatedAt: now,
-		ExpiresAt: now.Add(s.ttl),
+		Provider:     provider,
+		AuthDir:      strings.TrimSpace(authDir),
+		Source:       oauthSessionSourceBuiltin,
+		NonceHash:    hashOAuthNonce(nonce),
+		requireNonce: len(requireNonce) != 0 && requireNonce[0],
+		Initiator:    initiator,
+		CreatedAt:    now,
+		ExpiresAt:    now.Add(s.ttl),
 	}
 }
 
@@ -219,6 +233,17 @@ func (s *oauthSessionStore) setError(state, message string, createdAt ...time.Ti
 	if cancel != nil {
 		cancel()
 	}
+}
+
+func (s *oauthSessionStore) recordSaveReceipt(state, provider string, receipt oauthSaveReceipt) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	session, ok := s.sessions[state]
+	if !ok || !session.Saving || session.Status != "" || !strings.EqualFold(session.Provider, provider) {
+		return
+	}
+	session.Receipt = receipt
+	s.sessions[state] = session
 }
 
 func (s *oauthSessionStore) complete(state string, createdAt ...time.Time) {
@@ -525,10 +550,12 @@ func registerOAuthSession(state, provider, nonce string) {
 
 func registerOAuthSessionForAuthDir(state, provider, nonce, authDir string, mutationContext ...context.Context) {
 	var initiator [sha256.Size]byte
+	var requireNonce bool
 	if len(mutationContext) > 0 {
 		initiator = SessionID(mutationContext[0])
+		requireNonce = oauthStartFromContext(mutationContext[0]) != nil
 	}
-	oauthSessions.register(state, provider, nonce, authDir, initiator)
+	oauthSessions.register(state, provider, nonce, authDir, initiator, requireNonce)
 	if len(mutationContext) > 0 && isOAuthSessionPending(state, provider) {
 		RecordMutationEffect(mutationContext[0], "task.created", "task")
 	}
@@ -666,6 +693,8 @@ func normalizeOAuthProvider(provider string) (string, error) {
 		return "anthropic", nil
 	case "codex", "openai":
 		return "codex", nil
+	case "copilot", "github-copilot":
+		return "copilot", nil
 	case "gemini", "google":
 		return "gemini", nil
 	case "iflow", "i-flow":

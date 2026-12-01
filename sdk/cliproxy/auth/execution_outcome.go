@@ -18,7 +18,10 @@ func executionDispositionForAttempt(
 	model string,
 ) cliproxyexecutor.ExecutionDisposition {
 	disposition := executionDispositionForError(err, fallbackPhase)
-	modelKey := canonicalModelKey(model)
+	modelKey := routingModelKey(provider, model)
+	if auth != nil {
+		modelKey = authModelRoutingKey(auth, model)
+	}
 	if isCloudflareOriginStatus(statusCodeFromError(err)) &&
 		disposition.EffectScope == cliproxyexecutor.StateEffectScopeExactModel &&
 		modelKey == "" {
@@ -298,7 +301,7 @@ func successDispositionForAttempt(
 		Outcome:        cliproxyexecutor.ExecutionOutcomeSucceeded,
 		RetryDirective: cliproxyexecutor.RetryDirectiveNoRetry,
 		EffectScope:    cliproxyexecutor.StateEffectScopeExactModel,
-		EffectKey:      canonicalModelKey(model),
+		EffectKey:      authModelRoutingKey(auth, model),
 	}
 	if auth != nil && auth.StateEffectScope == cliproxyexecutor.StateEffectScopeCredential {
 		disposition.EffectScope = cliproxyexecutor.StateEffectScopeCredential
@@ -374,6 +377,13 @@ func modelStateForDisposition(
 		}
 	}
 	key := strings.TrimSpace(disposition.EffectKey)
+	if key != "" && disposition.EffectScope == cliproxyexecutor.StateEffectScopeExactModel &&
+		localCopilotModelAuth(auth) {
+		if state := auth.ModelStates[key]; state != nil || !create {
+			return state, key
+		}
+		return ensureModelStateForKey(auth, key), key
+	}
 	if key == "" {
 		key = model
 	}
@@ -381,7 +391,7 @@ func modelStateForDisposition(
 		return state, stateModel
 	}
 	if !create {
-		return nil, canonicalModelKey(key)
+		return nil, authModelRoutingKey(auth, key)
 	}
 	state := ensureModelState(auth, key)
 	_, stateModel := findModelState(auth, key)
@@ -702,7 +712,7 @@ func normalizeResultDisposition(result Result) cliproxyexecutor.ExecutionDisposi
 				Outcome:        cliproxyexecutor.ExecutionOutcomeSucceeded,
 				RetryDirective: cliproxyexecutor.RetryDirectiveNoRetry,
 				EffectScope:    cliproxyexecutor.StateEffectScopeExactModel,
-				EffectKey:      canonicalModelKey(result.Model),
+				EffectKey:      routingModelKey(result.Provider, result.Model),
 			}
 		} else {
 			disposition = executionDispositionForAttempt(

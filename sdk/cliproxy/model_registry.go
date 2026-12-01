@@ -42,6 +42,8 @@ type ModelInfo struct {
 	Thinking                   *ThinkingSupport    `json:"thinking,omitempty"`
 	IsCompat                   bool                `json:"-"`
 	UserDefined                bool                `json:"-"`
+
+	copilotRoute *registry.CopilotRoute
 }
 
 // ThinkingSupport describes supported reasoning budget settings for a model.
@@ -291,6 +293,7 @@ func toRegistryModelInfo(model *ModelInfo) *registry.ModelInfo {
 		SupportsWebSearch:          model.SupportsWebSearch,
 		SupportConfigurationUpdate: model.SupportConfigurationUpdate,
 		NativeCapabilities:         toRegistryNativeCapabilities(model.NativeCapabilities),
+		CopilotRoute:               model.copilotRoute.Clone(),
 		Thinking:                   toRegistryThinkingSupport(model.Thinking),
 		IsCompat:                   model.IsCompat,
 		UserDefined:                model.UserDefined,
@@ -365,6 +368,7 @@ func fromRegistryModelInfo(model *registry.ModelInfo) *ModelInfo {
 		SupportsWebSearch:          model.SupportsWebSearch,
 		SupportConfigurationUpdate: model.SupportConfigurationUpdate,
 		NativeCapabilities:         fromRegistryNativeCapabilities(model.NativeCapabilities),
+		copilotRoute:               model.CopilotRoute.Clone(),
 		Thinking:                   fromRegistryThinkingSupport(model.Thinking),
 		IsCompat:                   model.IsCompat,
 		UserDefined:                model.UserDefined,

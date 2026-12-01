@@ -410,7 +410,7 @@ func forceCooldownDisposition(
 	switch disposition.EffectScope {
 	case cliproxyexecutor.StateEffectScopeExactModel:
 		if strings.TrimSpace(disposition.EffectKey) == "" {
-			disposition.EffectKey = canonicalModelKey(model)
+			disposition.EffectKey = authModelRoutingKey(auth, model)
 		}
 	case cliproxyexecutor.StateEffectScopeQuotaFamily:
 		if strings.TrimSpace(disposition.EffectKey) == "" {

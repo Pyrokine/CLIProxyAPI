@@ -752,7 +752,9 @@ func (s *quotaRefreshTaskService) recordPersistenceErrorLocked(err error) {
 	}
 }
 
-func (s *quotaRefreshTaskService) persistenceSnapshotLocked(completed *quotaRefreshTask) quotaRefreshTasksPersistedState {
+func (s *quotaRefreshTaskService) persistenceSnapshotLocked(
+	completed *quotaRefreshTask,
+) quotaRefreshTasksPersistedState {
 	state := quotaRefreshTasksPersistedState{
 		Tasks:     make([]quotaRefreshTask, 0, len(s.order)),
 		UpdatedAt: time.Now().UTC(),

@@ -9,10 +9,13 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/config"
+	sdkauth "github.com/Pyrokine/CLIProxyAPI/v6/sdk/auth"
 	coreauth "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/auth"
 	"github.com/gin-gonic/gin"
 )
@@ -164,6 +167,192 @@ func TestRemoveAuthDeletesFallbackAuthIDForPath(t *testing.T) {
 	}
 	if _, ok := manager.GetByID("nested/codex.json"); ok {
 		t.Fatal("expected fallback auth ID to be removed")
+	}
+}
+
+type authPatchRefreshStore struct {
+	coreauth.Store
+	beforeRefreshSave func()
+}
+
+func (s authPatchRefreshStore) Save(ctx context.Context, auth *coreauth.Auth) (string, error) {
+	if !auth.LastRefreshedAt.IsZero() {
+		s.beforeRefreshSave()
+	}
+	return s.Store.Save(ctx, auth)
+}
+
+func TestAuthFilePatchesRejectSnapshotBeforeRenewal(t *testing.T) {
+	const base = "/v0/management/auth-files"
+	const name = "synthetic-renewal.json"
+	const refreshedAccess, refreshedGrant = "rotated-access-" + name, "rotated-refresh-" + name
+	for _, endpoint := range []string{"fields", "status"} {
+		t.Run(
+			endpoint, func(t *testing.T) {
+				dir := t.TempDir()
+				files := sdkauth.NewFileTokenStore()
+				files.SetBaseDir(dir)
+				saving, release := make(chan struct{}), make(chan struct{})
+				allowSave := sync.OnceFunc(func() { close(release) })
+				var requests sync.WaitGroup
+				defer requests.Wait()
+				defer allowSave()
+				store := authPatchRefreshStore{
+					Store: files, beforeRefreshSave: sync.OnceFunc(
+						func() {
+							close(saving)
+							<-release
+						},
+					),
+				}
+				manager := coreauth.NewManager(store, nil, nil)
+				manager.SetHomeClientProvider(func() coreauth.HomeClient { return nil })
+				executor := &originalBatchRefreshExecutor{}
+				manager.RegisterExecutor(executor)
+				cooldowns := coreauth.NewFileCooldownStateStore(t.TempDir())
+				manager.SetCooldownStateStore(cooldowns)
+				initial, err := manager.Register(
+					t.Context(), &coreauth.Auth{
+						ID: name, FileName: name, Provider: executor.Identifier(), Status: coreauth.StatusActive,
+						Metadata: map[string]any{
+							"type": executor.Identifier(), "note": "original",
+							"access_token": "fixture-access", "refresh_token": "fixture-refresh",
+						},
+					},
+				)
+				if err != nil {
+					t.Fatal(err)
+				}
+				manager.MarkResult(
+					t.Context(), coreauth.Result{
+						AuthID: name, AuthGeneration: initial.Generation, Provider: initial.Provider,
+						Model: "fixture-model",
+						Error: &coreauth.Error{
+							HTTPStatus: http.StatusTooManyRequests, Message: "fixture quota cooldown",
+						},
+					},
+				)
+				h := &Handler{cfg: &config.Config{AuthDir: dir}, authManager: manager, tokenStore: files}
+				var hooked *coreauth.Auth
+				h.SetPostAuthPersistHook(
+					func(_ context.Context, auth *coreauth.Auth) error {
+						hooked = auth
+						return nil
+					},
+				)
+				router := resourceMutationEngine(t, h)
+				router.GET(base, h.ListAuthFiles)
+				router.POST(base+"/refresh", h.RefreshAuthFile)
+				router.PATCH(base+"/fields", h.PatchAuthFileFields)
+				router.PATCH(base+"/status", h.PatchAuthFileStatus)
+				request := func(ctx context.Context, method, path, body string) *httptest.ResponseRecorder {
+					req := httptest.NewRequestWithContext(ctx, method, path, strings.NewReader(body))
+					req.RemoteAddr = "127.0.0.1:12345"
+					req.Header.Set("Content-Type", "application/json")
+					response := httptest.NewRecorder()
+					router.ServeHTTP(response, req)
+					return response
+				}
+				wait := func(entered <-chan struct{}, stage string) {
+					t.Helper()
+					select {
+					case <-entered:
+					case <-time.After(3 * time.Second):
+						t.Fatalf("did not reach %s", stage)
+					}
+				}
+				identity := fmt.Sprintf(`{"name":%q,"auth_index":%q}`, name, initial.Index)
+				var renewed *httptest.ResponseRecorder
+				requests.Go(func() { renewed = request(t.Context(), http.MethodPost, base+"/refresh", identity) })
+				wait(saving, "renewal persistence")
+
+				body := fmt.Sprintf(`{"name":%q,"auth-index":%q,"note":"edited"}`, name, initial.Index)
+				if endpoint == "status" {
+					body = fmt.Sprintf(`{"name":%q,"auth_index":%q,"disabled":true}`, name, initial.Index)
+				}
+				patchPath := base + "/" + endpoint
+				queued := &inspectionQueueContext{Context: t.Context(), entered: make(chan struct{})}
+				var stale *httptest.ResponseRecorder
+				requests.Go(func() { stale = request(queued, http.MethodPatch, patchPath, body) })
+				// The PATCH has selected its snapshot when it starts waiting for the manager mutation.
+				wait(queued.entered, "PATCH mutation queue")
+				allowSave()
+				requests.Wait()
+
+				var receipt coreauth.ForceRefreshResult
+				if renewed.Code != http.StatusOK || json.Unmarshal(renewed.Body.Bytes(), &receipt) != nil ||
+					receipt.RefreshedAt.IsZero() {
+					t.Fatalf("renewal status=%d body=%s", renewed.Code, renewed.Body)
+				}
+				result := decodeMutationHeader(t, stale)
+				if stale.Code != http.StatusConflict || result.Outcome != "rejected" ||
+					result.ConfirmedEffect ||
+					hooked != nil {
+					t.Fatalf(
+						"stale PATCH status=%d body=%s outcome=%s confirmed=%t hook=%t",
+						stale.Code, stale.Body, result.Outcome, result.ConfirmedEffect, hooked != nil,
+					)
+				}
+				readBack := func(note string, disabled, cooled bool) {
+					t.Helper()
+					disk := readLocalCodexFixture(t, filepath.Join(dir, name))
+					current, found := manager.GetByID(name)
+					if !found || current.Disabled != disabled || current.Metadata["note"] != note ||
+						disk["disabled"] != disabled || disk["note"] != note {
+						t.Fatal("disk and manager did not retain the expected note and disabled flag")
+					}
+					for key, want := range map[string]string{
+						"access_token": refreshedAccess, "refresh_token": refreshedGrant,
+					} {
+						if disk[key] != want || current.Metadata[key] != want {
+							t.Fatalf("disk or manager lost the renewed %s", key)
+						}
+					}
+					listed := request(t.Context(), http.MethodGet, base+"?auth_index="+initial.Index, "")
+					var result struct {
+						Files []struct {
+							Name        string                  `json:"name"`
+							Index       string                  `json:"auth_index"`
+							Note        string                  `json:"note"`
+							Disabled    bool                    `json:"disabled"`
+							LastRefresh time.Time               `json:"last_refresh"`
+							Cooldowns   []coreauth.CooldownView `json:"cooldowns"`
+						}
+					}
+					if listed.Code != http.StatusOK || json.Unmarshal(listed.Body.Bytes(), &result) != nil ||
+						len(result.Files) != 1 {
+						t.Fatalf("list status=%d, want one credential by index", listed.Code)
+					}
+					entry := result.Files[0]
+					if entry.Name != name || entry.Index != initial.Index || entry.Note != note ||
+						entry.Disabled != disabled ||
+						!entry.LastRefresh.Equal(receipt.RefreshedAt) ||
+						(len(entry.Cooldowns) > 0) != cooled {
+						t.Fatalf("list returned the wrong credential state: %+v", entry)
+					}
+					if strings.Contains(listed.Body.String(), "rotated-") {
+						t.Fatal("list exposed renewed token data")
+					}
+					if records, err := cooldowns.Load(t.Context()); err != nil || (len(records) > 0) != cooled {
+						t.Fatalf("persisted cooldown present=%t, want %t: %v", len(records) > 0, cooled, err)
+					}
+				}
+				readBack("original", false, true)
+				callResourceMutation(
+					t, router, http.MethodPatch, patchPath, body, http.StatusOK, "succeeded", "credential.published",
+				)
+				if hooked == nil || hooked.Disabled != (endpoint == "status") ||
+					hooked.Metadata["refresh_token"] != refreshedGrant {
+					t.Fatal("persist hook did not receive the committed update")
+				}
+				if endpoint == "status" {
+					readBack("original", true, false)
+				} else {
+					readBack("edited", false, true)
+				}
+				t.Log("renewal 200, stale PATCH 409, retry 200; disk and indexed list agree")
+			},
+		)
 	}
 }
 

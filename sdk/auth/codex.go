@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -30,7 +31,33 @@ func (a *CodexAuthenticator) Provider() string {
 }
 
 func (a *CodexAuthenticator) RefreshLead() *time.Duration {
-	return new(24 * time.Hour)
+	return new(96 * time.Hour)
+}
+
+// WithCodexRefreshJournal binds rotation receipts to this local credential store.
+func (s *FileTokenStore) WithCodexRefreshJournal(ctx context.Context, auth *coreauth.Auth) context.Context {
+	if s == nil || auth == nil || !strings.EqualFold(
+		auth.Provider, "codex",
+	) || auth.AuthSourceKind() != coreauth.AuthSourceFile {
+		return ctx
+	}
+	path := strings.TrimSpace(auth.Attributes[coreauth.AttributePath])
+	if !filepath.IsAbs(path) {
+		return ctx
+	}
+	dir := s.baseDirSnapshot()
+	if dir == "" {
+		dir = filepath.Dir(path)
+	}
+	absolute, err := filepath.Abs(dir)
+	if err != nil {
+		return ctx
+	}
+	relative, err := filepath.Rel(absolute, path)
+	if err != nil || !filepath.IsLocal(relative) {
+		return ctx
+	}
+	return codex.WithFileRefreshJournal(ctx, absolute)
 }
 
 func (a *CodexAuthenticator) Login(ctx context.Context, cfg *config.Config, opts *LoginOptions) (

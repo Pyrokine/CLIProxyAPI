@@ -156,8 +156,8 @@ func (h *Handler) completeDevinOAuth(
 	savedPath, err := h.saveOAuthTokenRecord(flowContext, authDir, state, "devin", record)
 	if err != nil {
 		if !errors.Is(err, errOAuthSessionNotPending) {
-			log.WithError(err).Error("failed to save Devin credential")
-			setOAuthSessionError(state, "Failed to save credential")
+			log.WithError(oauthErrorForDiagnostics(pollContext, err)).Error("failed to save Devin credential")
+			setOAuthSaveError(state, err, "Failed to save credential")
 		}
 		return
 	}

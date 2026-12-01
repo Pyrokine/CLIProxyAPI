@@ -1,8 +1,12 @@
 package main
 
 import (
+	"errors"
+	"strings"
+
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/cmd"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/config"
+	"github.com/Pyrokine/CLIProxyAPI/v6/sdk/proxyutil"
 )
 
 // loginFlags groups all login-related command-line flags.
@@ -23,8 +27,37 @@ type loginFlags struct {
 	metaLogin          bool
 	xaiLogin           bool
 	devinLogin         bool
+	copilotLogin       bool
 	noBrowser          bool
 	oauthCallbackPort  int
+	proxyURL           string
+}
+
+func (f *loginFlags) validateProxy(otherCommand bool) error {
+	if strings.TrimSpace(f.proxyURL) == "" {
+		return nil
+	}
+	if !otherCommand && f.supportsLoginProxy() {
+		if proxyutil.ValidRequestProxy(f.proxyURL) {
+			return nil
+		}
+		return errors.New("-login-proxy requires a valid http, https, socks5 or socks5h proxy URL")
+	}
+	return errors.New("-login-proxy requires a compatible OAuth login command")
+}
+
+func (f *loginFlags) supportsLoginProxy() bool {
+	// 以实际派发顺序判断多个登录参数同时出现时选中的入口
+	switch {
+	case f.vertexImport != "", f.login:
+		return false
+	case f.antigravityLogin, f.codexLogin, f.codexDeviceLogin, f.claudeLogin:
+		return true
+	case f.qwenLogin, f.iflowLogin, f.iflowCookie:
+		return false
+	default:
+		return f.kimiLogin || f.kimiAILogin || f.metaLogin || f.xaiLogin || f.devinLogin || f.copilotLogin
+	}
 }
 
 // isLoginMode returns true when any login-related flag is set.
@@ -32,7 +65,7 @@ func (f *loginFlags) isLoginMode() bool {
 	return f.vertexImport != "" ||
 		f.login || f.codexLogin || f.codexDeviceLogin || f.claudeLogin ||
 		f.qwenLogin || f.iflowLogin || f.iflowCookie || f.antigravityLogin || f.kimiLogin || f.kimiAILogin ||
-		f.metaLogin || f.xaiLogin || f.devinLogin
+		f.metaLogin || f.xaiLogin || f.devinLogin || f.copilotLogin
 }
 
 // runLoginMode dispatches to the appropriate login command.
@@ -45,6 +78,7 @@ func runLoginMode(cfg *config.Config, flags *loginFlags) bool {
 	options := &cmd.LoginOptions{
 		NoBrowser:    flags.noBrowser,
 		CallbackPort: flags.oauthCallbackPort,
+		ProxyURL:     flags.proxyURL,
 	}
 
 	switch {
@@ -76,6 +110,8 @@ func runLoginMode(cfg *config.Config, flags *loginFlags) bool {
 		cmd.DoXAILogin(cfg, options)
 	case flags.devinLogin:
 		cmd.DoDevinLogin(cfg, options)
+	case flags.copilotLogin:
+		cmd.DoCopilotLogin(cfg, options)
 	}
 
 	return true

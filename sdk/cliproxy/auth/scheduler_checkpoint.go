@@ -559,7 +559,7 @@ func decodeSchedulerCheckpoint(data []byte) (schedulerState, error) {
 	for _, view := range file.Views {
 		key := schedulerViewKey{
 			provider: strings.TrimSpace(view.Provider),
-			model:    canonicalModelKey(view.Model),
+			model:    storedModelKey(view.Provider, view.Model),
 			priority: view.Priority,
 		}
 		if key.provider == "" {

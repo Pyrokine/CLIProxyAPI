@@ -1,9 +1,12 @@
 package management
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -310,19 +313,40 @@ func TestResetQuotaFailurePreservesCodexCooldown(t *testing.T) {
 		t.Run(
 			test.name, func(t *testing.T) {
 				var consumeCalls atomic.Int32
-				server := httptest.NewServer(
-					http.HandlerFunc(
-						func(w http.ResponseWriter, _ *http.Request) {
-							consumeCalls.Add(1)
-							w.Header().Set("Content-Type", "application/json")
-							_, _ = w.Write([]byte(`{"code":"reset"}`))
-						},
-					),
-				)
-				defer server.Close()
+				previousTransport := http.DefaultTransport
 				previousURL := codexRateLimitResetCreditsConsumeURL
-				codexRateLimitResetCreditsConsumeURL = server.URL
-				t.Cleanup(func() { codexRateLimitResetCreditsConsumeURL = previousURL })
+				codexRateLimitResetCreditsConsumeURL = "http://quota.example.invalid/fixture"
+				http.DefaultTransport = &http.Transport{
+					DialContext: func(context.Context, string, string) (net.Conn, error) {
+						client, peer := net.Pipe()
+						go func() {
+							defer func() { _ = peer.Close() }()
+							request, err := http.ReadRequest(bufio.NewReader(peer))
+							if err != nil {
+								return
+							}
+							_, err = io.Copy(io.Discard, request.Body)
+							_ = request.Body.Close()
+							if err != nil || request.Method != http.MethodPost || request.URL.Path != "/fixture" {
+								return
+							}
+							consumeCalls.Add(1)
+							const payload = `{"code":"reset"}`
+							response := &http.Response{
+								StatusCode: http.StatusOK, ProtoMajor: 1, ProtoMinor: 1, Close: true,
+								ContentLength: int64(len(payload)), Body: io.NopCloser(strings.NewReader(payload)),
+							}
+							_ = response.Write(peer)
+						}()
+						return client, nil
+					},
+				}
+				t.Cleanup(
+					func() {
+						http.DefaultTransport = previousTransport
+						codexRateLimitResetCreditsConsumeURL = previousURL
+					},
+				)
 				manager := coreauth.NewManager(nil, nil, nil)
 				next := time.Now().Add(time.Hour)
 				auth := &coreauth.Auth{

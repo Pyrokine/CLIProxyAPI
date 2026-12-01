@@ -29,6 +29,11 @@ func (h *Handler) GetQuotaStatus(c *gin.Context) {
 	if h.quotaScheduler != nil {
 		status = h.quotaScheduler.GetStatus()
 	}
+	for _, entry := range status.Credentials {
+		if entry.AntigravityVerification != 0 && !h.quotaVerificationBindingIsCurrent(entry) {
+			entry.AntigravityVerification = 0
+		}
+	}
 	if h.authManager != nil {
 		observedAt := time.Now().UTC()
 		generation := uint64(observedAt.UnixMicro())
@@ -111,6 +116,19 @@ func (h *Handler) GetQuotaStatus(c *gin.Context) {
 		}
 	}
 	c.JSON(http.StatusOK, status)
+}
+
+func (h *Handler) quotaVerificationBindingIsCurrent(entry *quota.Entry) bool {
+	if entry.Type != quota.TypeAntigravity || entry.AuthIndex == "" {
+		return false
+	}
+	auth, found := h.lookupAuthFile(entry.FileName, entry.AuthIndex)
+	if !found || auth.Index != entry.AuthIndex || !strings.EqualFold(strings.TrimSpace(auth.Provider), "antigravity") {
+		return false
+	}
+	// The auth manager can publish a replacement before the scheduler rebinds its snapshot.
+	revision, _, err := coreauth.QuotaCredentialRevisions(auth)
+	return err == nil && entry.MatchesCredentialRevision(revision)
 }
 
 func safeMetaPlanName(value string) bool {

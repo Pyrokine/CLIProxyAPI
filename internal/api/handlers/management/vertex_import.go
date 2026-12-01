@@ -27,7 +27,7 @@ func (h *Handler) ImportVertexCredential(c *gin.Context) {
 
 	fileHeader, err := c.FormFile("file")
 	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "file required"})
+		c.JSON(managementBodyErrorStatus(c, err), gin.H{"error": "file required"})
 		return
 	}
 
@@ -64,8 +64,9 @@ func (h *Handler) ImportVertexCredential(c *gin.Context) {
 	}
 	email := strings.TrimSpace(valueAsString(serviceAccount["client_email"]))
 
-	location := strings.TrimSpace(c.PostForm("location"))
-	if location == "" {
+	location, formLocationSet := c.GetPostForm("location")
+	_, queryLocationSet := c.Request.URL.Query()["location"]
+	if strings.TrimSpace(location) == "" {
 		location = c.Query("location")
 	}
 	location, err = vertex.NormalizeLocation(location)
@@ -90,6 +91,9 @@ func (h *Handler) ImportVertexCredential(c *gin.Context) {
 		"location":        location,
 		"type":            "vertex",
 		"label":           label,
+	}
+	if !formLocationSet && !queryLocationSet {
+		metadata["location_defaulted"] = true
 	}
 	record := &coreauth.Auth{
 		ID:       fileName,

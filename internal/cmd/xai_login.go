@@ -18,6 +18,7 @@ func DoXAILogin(cfg *config.Config, options *LoginOptions) {
 	manager := newAuthManager()
 	authOpts := &sdkAuth.LoginOptions{
 		NoBrowser: options.NoBrowser,
+		ProxyURL:  options.ProxyURL,
 		Metadata:  map[string]string{},
 		Prompt:    options.Prompt,
 	}
