@@ -211,21 +211,7 @@ func backfillEmptyFunctionResponseNames(data []byte) []byte {
 			role := content.Get("role").String()
 			contentRaw := []byte(content.Raw)
 			if role == "model" {
-				var names []string
-				namesByID := make(map[string]string)
-				content.Get("parts").ForEach(
-					func(_, part gjson.Result) bool {
-						if part.Get("functionCall").Exists() {
-							names = append(names, part.Get("functionCall.name").String())
-							if id := part.Get("functionCall.id").String(); id != "" {
-								namesByID[id] = part.Get("functionCall.name").String()
-							}
-						}
-						return true
-					},
-				)
-				pendingCallNames = names
-				pendingCallNamesByID = namesByID
+				pendingCallNames, pendingCallNamesByID = geminiFunctionCallNames(content.Get("parts"))
 				contentItems = append(contentItems, contentRaw)
 				return true
 			}
@@ -347,21 +333,7 @@ func backfillEmptyFunctionResponseNamesLegacy(data []byte, contents gjson.Result
 	contents.ForEach(
 		func(contentIdx, content gjson.Result) bool {
 			if content.Get("role").String() == "model" {
-				var names []string
-				namesByID := make(map[string]string)
-				content.Get("parts").ForEach(
-					func(_, part gjson.Result) bool {
-						if part.Get("functionCall").Exists() {
-							names = append(names, part.Get("functionCall.name").String())
-							if id := part.Get("functionCall.id").String(); id != "" {
-								namesByID[id] = part.Get("functionCall.name").String()
-							}
-						}
-						return true
-					},
-				)
-				pendingCallNames = names
-				pendingCallNamesByID = namesByID
+				pendingCallNames, pendingCallNamesByID = geminiFunctionCallNames(content.Get("parts"))
 				return true
 			}
 			if len(pendingCallNames) > 0 {
@@ -408,4 +380,22 @@ func nextGeminiRole(previousRole string) string {
 		return "user"
 	}
 	return "model"
+}
+
+func geminiFunctionCallNames(parts gjson.Result) ([]string, map[string]string) {
+	var names []string
+	byID := make(map[string]string)
+	parts.ForEach(
+		func(_, part gjson.Result) bool {
+			if call := part.Get("functionCall"); call.Exists() {
+				name := part.Get("functionCall.name").String()
+				names = append(names, name)
+				if id := part.Get("functionCall.id").String(); id != "" {
+					byID[id] = name
+				}
+			}
+			return true
+		},
+	)
+	return names, byID
 }

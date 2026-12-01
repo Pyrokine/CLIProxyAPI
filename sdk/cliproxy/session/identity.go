@@ -230,24 +230,15 @@ func Enrich(req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (
 		return req, opts
 	}
 
-	if canonicalID := firstNormalizedMetadataID(
+	sessionID := firstNormalizedMetadataID(
 		cliproxyexecutor.CanonicalSessionIDMetadataKey, opts.Metadata, req.Metadata,
-	); canonicalID != "" {
-		req.Metadata = metadataWithoutKey(req.Metadata, cliproxyexecutor.DerivedSessionIDMetadataKey)
-		opts.Metadata = metadataWithoutKey(opts.Metadata, cliproxyexecutor.DerivedSessionIDMetadataKey)
-		req.Metadata, opts.Metadata = retainExecutionMetadata(req.Metadata, opts.Metadata, executionID)
-		parentID := firstNormalizedMetadataID(
-			cliproxyexecutor.ParentSessionIDMetadataKey, opts.Metadata, req.Metadata,
+	)
+	if sessionID == "" {
+		sessionID = firstNormalizedMetadataID(
+			cliproxyexecutor.LCPAffinitySessionIDMetadataKey, opts.Metadata, req.Metadata,
 		)
-		req.Metadata, opts.Metadata = setSessionHierarchyMetadata(
-			req.Metadata, opts.Metadata, canonicalID, parentID,
-		)
-		return req, opts
 	}
-
-	if lcpID := firstNormalizedMetadataID(
-		cliproxyexecutor.LCPAffinitySessionIDMetadataKey, opts.Metadata, req.Metadata,
-	); lcpID != "" {
+	if sessionID != "" {
 		req.Metadata = metadataWithoutKey(req.Metadata, cliproxyexecutor.DerivedSessionIDMetadataKey)
 		opts.Metadata = metadataWithoutKey(opts.Metadata, cliproxyexecutor.DerivedSessionIDMetadataKey)
 		req.Metadata, opts.Metadata = retainExecutionMetadata(req.Metadata, opts.Metadata, executionID)
@@ -255,7 +246,7 @@ func Enrich(req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (
 			cliproxyexecutor.ParentSessionIDMetadataKey, opts.Metadata, req.Metadata,
 		)
 		req.Metadata, opts.Metadata = setSessionHierarchyMetadata(
-			req.Metadata, opts.Metadata, lcpID, parentID,
+			req.Metadata, opts.Metadata, sessionID, parentID,
 		)
 		return req, opts
 	}

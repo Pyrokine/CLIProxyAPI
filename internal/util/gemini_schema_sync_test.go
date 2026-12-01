@@ -222,8 +222,8 @@ func TestGeminiSchemaModeSelectsLegacyTupleAndPlaceholderProjection(t *testing.T
 }
 
 func TestGeminiSchemaConvertsOnlyProtoNumbersInSchemaPositions(t *testing.T) {
-	const literal = (`{"$ref":"#/value","type":6,"minItems":"3","const":9007199254740993,` +
-		`"x-meta":{"type":5,"items":false}}`)
+	const literal = `{"$ref":"#/value","type":6,"minItems":"3","const":9007199254740993,` +
+		`"x-meta":{"type":5,"items":false}}`
 	input := `{"type":6,"minProperties":"3","maxProperties":"9223372036854775807","example":` +
 		literal + `,"properties":{
 		"type":{"type":1,"minLength":"2","maxLength":"5.5"},

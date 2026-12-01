@@ -839,29 +839,18 @@ func (matcher *MerklePrefixMatcher) MatchFingerprints(
 func (matcher *MerklePrefixMatcher) MatchFingerprintsWithContext(
 	namespace string, fingerprints, tails []string, envDigest string, minimum int,
 ) (MerklePrefixMatch, bool) {
-	if matcher == nil || strings.TrimSpace(namespace) == "" {
-		return MerklePrefixMatch{}, false
-	}
-	if len(tails) == 0 {
-		tails = extractTailFingerprints(fingerprints)
-	}
-	if envDigest == "" {
-		envDigest = fallbackEnvironmentDigest(fingerprints, minimum)
-	}
-	var ok bool
-	fingerprints, minimum, ok = matcher.sanitizeFingerprints(fingerprints, minimum)
-	if !ok {
-		return MerklePrefixMatch{}, false
-	}
-	matcher.mu.Lock()
-	defer matcher.mu.Unlock()
-	matcher.prepareLocked()
-	return matcher.matchLocked(namespace, fingerprints, tails, envDigest, minimum, matcher.now())
+	return matcher.matchFingerprintsWithContext(namespace, fingerprints, tails, envDigest, minimum, false)
 }
 
 // ResolveFingerprintsWithContext selects an existing trajectory or derives a new session without binding an auth.
 func (matcher *MerklePrefixMatcher) ResolveFingerprintsWithContext(
 	namespace string, fingerprints, tails []string, envDigest string, minimum int,
+) (MerklePrefixMatch, bool) {
+	return matcher.matchFingerprintsWithContext(namespace, fingerprints, tails, envDigest, minimum, true)
+}
+
+func (matcher *MerklePrefixMatcher) matchFingerprintsWithContext(
+	namespace string, fingerprints, tails []string, envDigest string, minimum int, deriveOnMiss bool,
 ) (MerklePrefixMatch, bool) {
 	if matcher == nil || strings.TrimSpace(namespace) == "" {
 		return MerklePrefixMatch{}, false
@@ -880,8 +869,9 @@ func (matcher *MerklePrefixMatcher) ResolveFingerprintsWithContext(
 	matcher.mu.Lock()
 	defer matcher.mu.Unlock()
 	matcher.prepareLocked()
-	if match, found := matcher.matchLocked(namespace, fingerprints, tails, envDigest, minimum, matcher.now()); found {
-		return match, true
+	match, found := matcher.matchLocked(namespace, fingerprints, tails, envDigest, minimum, matcher.now())
+	if found || !deriveOnMiss {
+		return match, found
 	}
 	return MerklePrefixMatch{
 		SessionID: newLCPSessionID(namespace, rollingPrefixKeys(fingerprints)[minimum-1]),

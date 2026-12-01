@@ -139,9 +139,9 @@ func (p *Persister) checkEventFieldsUpgradeCapacity() error {
 	reserve := min(maximum/100, int64(64<<20))
 	if size >= maximum-reserve {
 		return fmt.Errorf(
-			("structured storage upgrade paused to reserve capacity for live usage: database and sidecars use %d " +
-				"bytes of %d bytes, reserve %d bytes; increase the size limit or free capacity, then restart to " +
-				"resume"),
+			"structured storage upgrade paused to reserve capacity for live usage: database and sidecars use %d "+
+				"bytes of %d bytes, reserve %d bytes; increase the size limit or free capacity, then restart to "+
+				"resume",
 			size, maximum, reserve,
 		)
 	}
@@ -346,8 +346,8 @@ func ensureEventFields(ctx context.Context, db *sql.DB) error {
 	}
 	if _, err := tx.ExecContext(
 		ctx,
-		("INSERT OR IGNORE INTO meta(key,value) SELECT ?,CASE WHEN EXISTS(SELECT 1 FROM events LIMIT 1) THEN '' " +
-			"ELSE 'complete' END"),
+		"INSERT OR IGNORE INTO meta(key,value) SELECT ?,CASE WHEN EXISTS(SELECT 1 FROM events LIMIT 1) THEN '' "+
+			"ELSE 'complete' END",
 		eventFieldsCursorKey,
 	); err != nil {
 		return err

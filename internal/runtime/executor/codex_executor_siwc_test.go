@@ -190,13 +190,13 @@ func TestCodexResponsesIncludesFollowActualEndpoint(t *testing.T) {
 		},
 		{
 			name: "platform API", baseURL: codexauth.SIWCResource,
-			want: (`["reasoning.encrypted_content","file_search_call.results","web_search_call.action.sources",` +
-				`"web_search_call.results","message.output_text.logprobs"]`),
+			want: `["reasoning.encrypted_content","file_search_call.results","web_search_call.action.sources",` +
+				`"web_search_call.results","message.output_text.logprobs"]`,
 		},
 		{
 			name: "SIWC", siwc: true,
-			want: (`["reasoning.encrypted_content","file_search_call.results","web_search_call.action.sources",` +
-				`"web_search_call.results","message.output_text.logprobs"]`),
+			want: `["reasoning.encrypted_content","file_search_call.results","web_search_call.action.sources",` +
+				`"web_search_call.results","message.output_text.logprobs"]`,
 		},
 		{
 			name: "custom endpoint", baseURL: "https://synthetic.invalid/v1",
@@ -282,6 +282,9 @@ func TestCodexSIWCWebsocketUsesIndependentGrantIdentity(t *testing.T) {
 		t.Fatal("optional socket used outer identity or retained HTTP-only fields")
 	}
 	original := codexWebsocketCredentialHash(ctx, auth)
+	if missing := codexWebsocketCredentialHash(ctx, nil); missing != "" {
+		t.Fatal("missing credential received a websocket identity")
+	}
 	changed := auth.Clone()
 	changedGrant := codexauth.SIWCFromMetadata(changed.Metadata)
 	changedGrant.AccessToken = "new-grant"

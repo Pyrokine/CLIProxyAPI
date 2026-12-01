@@ -8,27 +8,18 @@ package geminiCLI
 import (
 	"fmt"
 
-	"github.com/Pyrokine/CLIProxyAPI/v6/internal/signature"
+	translatorcommon "github.com/Pyrokine/CLIProxyAPI/v6/internal/translator/common"
+
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/translator/gemini/common"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/util"
 	"github.com/tidwall/gjson"
-	"github.com/tidwall/sjson"
 )
 
 // convertGeminiCLIRequestToGemini transforms a Gemini CLI request into Gemini API format.
 // It extracts the model name, system instruction, message contents, and tool declarations
 // from the raw JSON request and returns them in the format expected by the Gemini API.
 func convertGeminiCLIRequestToGemini(_ string, inputRawJSON []byte, _ bool) []byte {
-	rawJSON := inputRawJSON
-	modelResult := gjson.GetBytes(rawJSON, "model")
-	rawJSON = []byte(gjson.GetBytes(rawJSON, "request").Raw)
-	rawJSON, _ = sjson.SetBytes(rawJSON, "model", modelResult.String())
-	if gjson.GetBytes(rawJSON, "systemInstruction").Exists() {
-		rawJSON, _ = sjson.SetRawBytes(
-			rawJSON, "system_instruction", []byte(gjson.GetBytes(rawJSON, "systemInstruction").Raw),
-		)
-		rawJSON, _ = sjson.DeleteBytes(rawJSON, "systemInstruction")
-	}
+	rawJSON := translatorcommon.UnwrapGeminiCLIRequest(inputRawJSON, gjson.GetBytes(inputRawJSON, "model").String())
 
 	toolsResult := gjson.GetBytes(rawJSON, "tools")
 	if toolsResult.Exists() && toolsResult.IsArray() {
@@ -53,38 +44,7 @@ func convertGeminiCLIRequestToGemini(_ string, inputRawJSON []byte, _ bool) []by
 		}
 	}
 
-	gjson.GetBytes(rawJSON, "contents").ForEach(
-		func(key, content gjson.Result) bool {
-			if content.Get("role").String() == "model" {
-				content.Get("parts").ForEach(
-					func(partKey, part gjson.Result) bool {
-						partPath := fmt.Sprintf("contents.%d.parts.%d", key.Int(), partKey.Int())
-						if part.Get("functionCall").Exists() {
-							rawJSON, _ = sjson.SetBytes(
-								rawJSON,
-								partPath+".thoughtSignature",
-								signature.GeminiReplaySignatureOrBypass(
-									part.Get("thoughtSignature").String(),
-									signature.BlockKindGeminiFunctionCall,
-								),
-							)
-						} else if part.Get("thoughtSignature").Exists() {
-							rawJSON, _ = sjson.SetBytes(
-								rawJSON,
-								partPath+".thoughtSignature",
-								signature.GeminiReplaySignatureOrBypass(
-									part.Get("thoughtSignature").String(),
-									signature.BlockKindGeminiModelPart,
-								),
-							)
-						}
-						return true
-					},
-				)
-			}
-			return true
-		},
-	)
+	rawJSON = translatorcommon.ReplayGeminiCLIModelSignatures(rawJSON, "contents")
 
 	rawJSON = common.CleanToolSchemas(rawJSON)
 	return common.AttachDefaultSafetySettings(rawJSON, "safetySettings")

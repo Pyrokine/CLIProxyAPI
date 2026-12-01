@@ -357,9 +357,9 @@ func TestCodexErrorEnvelopeConsumers(t *testing.T) {
 	immediate := time.Duration(0)
 	const turnCapacity = `{"type":"error","status":429,"headers":{"X-Request-Id":"synthetic-envelope"},` +
 		`"error":{"code":"turn_rate_limit_exceeded","type":"rate_limit_error","headers":{"retry-after":"7"}}}`
-	const outputDelta = ((`{"type":"response.output_text.delta","item_id":"msg_synthetic",` +
+	const outputDelta = (`{"type":"response.output_text.delta","item_id":"msg_synthetic",` +
 		`"output_index":0,"content_index":0,`) +
-		`"delta":"partial"}`)
+		`"delta":"partial"}`
 	for _, fixture := range []struct {
 		name    string
 		payload string
@@ -975,14 +975,15 @@ func TestCodexCapacityManagerConsumer(t *testing.T) {
 						if capacity {
 							previous := registered.ModelStates[req.Model]
 							if model.NextRetryAfter.Sub(
-								model.UpdatedAt) != 2*time.Second || model.QuotaEpoch != previous.QuotaEpoch ||
+								model.UpdatedAt,
+							) != 2*time.Second || model.QuotaEpoch != previous.QuotaEpoch ||
 								!reflect.DeepEqual(
 									model.Quota, previous.Quota,
 								) || !state.Quota.ObservedAt.Equal(registered.Quota.ObservedAt) ||
 								state.Quota.Signals["X-Codex-Primary-Used-Percent"] != "11" {
 								t.Fatalf(
-									("capacity ignored its short retry hint or changed the previous quota " +
-										"observation: %+v"),
+									"capacity ignored its short retry hint or changed the previous quota "+
+										"observation: %+v",
 									model,
 								)
 							}

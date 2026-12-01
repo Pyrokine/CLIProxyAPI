@@ -336,8 +336,8 @@ func TestConfigYAMLSchemaValidatesChangedRulesWithoutBlockingLegacyRows(t *testi
 	}{
 		{
 			"default-raw", "payload.default-raw[0].params.sample",
-			("payload:\n  default-raw:\n    - models: [{name: fixture}]\n      params: {sample: 'not JSON', " +
-				"temperature: 0.8}\n"),
+			"payload:\n  default-raw:\n    - models: [{name: fixture}]\n      params: {sample: 'not JSON', " +
+				"temperature: 0.8}\n",
 			"not JSON", "'false'",
 			func(cfg *config.Config) bool {
 				return len(cfg.Payload.DefaultRaw) == 1 && cfg.Payload.DefaultRaw[0].Params["sample"] == "false"
@@ -345,8 +345,8 @@ func TestConfigYAMLSchemaValidatesChangedRulesWithoutBlockingLegacyRows(t *testi
 		},
 		{
 			"override-raw", "payload.override-raw[0].params.sample",
-			("payload:\n  override-raw:\n    - models: [{name: fixture}]\n      params: {sample: 'not JSON', " +
-				"temperature: 0.8}\n"),
+			"payload:\n  override-raw:\n    - models: [{name: fixture}]\n      params: {sample: 'not JSON', " +
+				"temperature: 0.8}\n",
 			"not JSON", "'0'",
 			func(cfg *config.Config) bool {
 				return len(cfg.Payload.OverrideRaw) == 1 && cfg.Payload.OverrideRaw[0].Params["sample"] == "0"
@@ -354,8 +354,8 @@ func TestConfigYAMLSchemaValidatesChangedRulesWithoutBlockingLegacyRows(t *testi
 		},
 		{
 			"oauth-regex", "oauth-request-scoped-errors.codex[0].match-regexr[0]",
-			("oauth-request-scoped-errors:\n  codex:\n    - status: 429\n      match-regexr: ['[']\n      " +
-				"action: continue\n"),
+			"oauth-request-scoped-errors:\n  codex:\n    - status: 429\n      match-regexr: ['[']\n      " +
+				"action: continue\n",
 			"status: 429", "[rate]",
 			func(cfg *config.Config) bool {
 				return len(cfg.OAuthRequestScopedErrors["codex"]) == 1 &&
@@ -364,12 +364,13 @@ func TestConfigYAMLSchemaValidatesChangedRulesWithoutBlockingLegacyRows(t *testi
 		},
 		{
 			"plugin-match", "plugins.store-auth[0].match",
-			("plugins:\n  store-auth:\n    - match: ''\n      type: bearer\n      token-env: FIXTURE_TOKEN_ENV\n " +
-				"   - match: https://other.fixture.invalid\n      type: none\n"),
+			"plugins:\n  store-auth:\n    - match: ''\n      type: bearer\n      token-env: FIXTURE_TOKEN_ENV\n " +
+				"   - match: https://other.fixture.invalid\n      type: none\n",
 			"FIXTURE_TOKEN_ENV", "https://store.fixture.invalid",
 			func(cfg *config.Config) bool {
 				return len(
-					cfg.Plugins.StoreAuth) == 2 && cfg.Plugins.StoreAuth[0].Match == "https://store.fixture.invalid" &&
+					cfg.Plugins.StoreAuth,
+				) == 2 && cfg.Plugins.StoreAuth[0].Match == "https://store.fixture.invalid" &&
 					cfg.Plugins.StoreAuth[1].Match == "https://other.fixture.invalid"
 			},
 		},

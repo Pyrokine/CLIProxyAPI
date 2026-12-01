@@ -88,32 +88,9 @@ func convertClaudeRequestToGeminiChecked(
 	out, _ = sjson.SetBytes(out, "model", modelName)
 
 	// system instruction
-	if systemResult := gjson.GetBytes(rawJSON, "system"); systemResult.IsArray() {
-		systemInstruction := []byte(`{"role":"user","parts":[]}`)
-		hasSystemParts := false
-		systemResult.ForEach(
-			func(_, systemPromptResult gjson.Result) bool {
-				if systemPromptResult.Get("type").String() == "text" {
-					textResult := systemPromptResult.Get("text")
-					if textResult.Type == gjson.String {
-						if util.IsClaudeCodeAttributionSystemText(textResult.String()) {
-							return true
-						}
-						part := []byte(`{"text":""}`)
-						part, _ = sjson.SetBytes(part, "text", textResult.String())
-						systemInstruction, _ = sjson.SetRawBytes(systemInstruction, "parts.-1", part)
-						hasSystemParts = true
-					}
-				}
-				return true
-			},
-		)
-		if hasSystemParts {
-			out, _ = sjson.SetRawBytes(out, "systemInstruction", systemInstruction)
-		}
-	} else if systemResult.Type == gjson.String && !util.IsClaudeCodeAttributionSystemText(systemResult.String()) {
-		out, _ = sjson.SetBytes(out, "systemInstruction.parts.-1.text", systemResult.String())
-	}
+	out = translatorcommon.CopyGeminiClaudeSystemInstruction(
+		out, "systemInstruction", gjson.GetBytes(rawJSON, "system"),
+	)
 
 	// contents
 	if messagesResult := gjson.GetBytes(rawJSON, "messages"); messagesResult.IsArray() {
@@ -122,14 +99,7 @@ func convertClaudeRequestToGeminiChecked(
 		var pendingToolUseIDs []string
 		userRunStart := 0
 		flushUserRun := func() {
-			merged := translatorcommon.MergeAdjacentGeminiContents(contentItems[userRunStart:])
-			if len(merged) > 0 {
-				parts := translatorcommon.AlignGeminiFunctionResponses(
-					gjson.GetBytes(merged[0], "parts"), pendingToolUseIDs,
-				)
-				merged[0], _ = sjson.SetRawBytes(merged[0], "parts", []byte(parts.Raw))
-			}
-			contentItems = append(contentItems[:userRunStart], merged...)
+			contentItems = translatorcommon.AlignClaudeGeminiUserRun(contentItems, userRunStart, pendingToolUseIDs)
 			userRunStart = len(contentItems)
 		}
 		messagesResult.ForEach(
@@ -139,12 +109,7 @@ func convertClaudeRequestToGeminiChecked(
 					return true
 				}
 				originalRole := roleResult.String()
-				role := originalRole
-				if role == "assistant" {
-					role = "model"
-				} else if role == "system" || role == "developer" {
-					role = "user"
-				}
+				role := translatorcommon.ClaudeGeminiMessageRole(originalRole)
 				if role != "user" {
 					flushUserRun()
 					clear(toolNameByID)
@@ -212,21 +177,16 @@ func convertClaudeRequestToGeminiChecked(
 								}
 								argsResult := gjson.Parse(functionArgs)
 								if argsResult.IsObject() && gjson.Valid(functionArgs) {
-									part := []byte(`{"thoughtSignature":"","functionCall":{"name":"","args":{}}}`)
-									part, _ = sjson.SetBytes(
-										part,
-										"thoughtSignature",
-										resolveGeminiFunctionCallSignature(contentResult, preserveEmptyThinkingBlocks),
+									signature := resolveGeminiFunctionCallSignature(
+										contentResult, preserveEmptyThinkingBlocks,
 									)
-									part, _ = sjson.SetBytes(part, "functionCall.name", functionName)
-									if toolUseID != "" {
-										part, _ = sjson.SetBytes(part, "functionCall.id", toolUseID)
-										if originalRole == "assistant" {
-											toolNameByID[toolUseID] = functionName
-											pendingToolUseIDs = append(pendingToolUseIDs, toolUseID)
-										}
+									part := translatorcommon.ClaudeGeminiFunctionCall(
+										functionName, toolUseID, functionArgs, signature,
+									)
+									if toolUseID != "" && originalRole == "assistant" {
+										toolNameByID[toolUseID] = functionName
+										pendingToolUseIDs = append(pendingToolUseIDs, toolUseID)
 									}
-									part, _ = sjson.SetRawBytes(part, "functionCall.args", []byte(functionArgs))
 									contentJSON, _ = sjson.SetRawBytes(contentJSON, "parts.-1", part)
 								}
 
@@ -479,15 +439,7 @@ func convertClaudeRequestToGeminiChecked(
 			}
 		}
 	}
-	if v := gjson.GetBytes(rawJSON, "temperature"); v.Exists() && v.Type == gjson.Number {
-		out, _ = sjson.SetBytes(out, "generationConfig.temperature", v.Num)
-	}
-	if v := gjson.GetBytes(rawJSON, "top_p"); v.Exists() && v.Type == gjson.Number {
-		out, _ = sjson.SetBytes(out, "generationConfig.topP", v.Num)
-	}
-	if v := gjson.GetBytes(rawJSON, "top_k"); v.Exists() && v.Type == gjson.Number {
-		out, _ = sjson.SetBytes(out, "generationConfig.topK", v.Num)
-	}
+	out = translatorcommon.CopyGeminiSampling(out, rawJSON, "generationConfig")
 
 	if value := translatorcommon.ClaudeMaxTokensRaw(gjson.GetBytes(rawJSON, "max_tokens")); value != "" {
 		out, _ = sjson.SetRawBytes(out, "generationConfig.maxOutputTokens", []byte(value))

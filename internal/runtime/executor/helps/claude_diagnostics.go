@@ -520,18 +520,26 @@ func ClaudeSubagentRequests1h(headers http.Header, body []byte) bool {
 	return strings.Contains(betas, "extended-cache-ttl-2025-04-11")
 }
 
+func claudeBillingTextWithoutRequestTags(body []byte) (original, cleaned string) {
+	system := gjson.GetBytes(body, "system")
+	if !system.IsArray() {
+		return "", ""
+	}
+	blocks := system.Array()
+	if len(blocks) == 0 {
+		return "", ""
+	}
+	billingText := blocks[0].Get("text").String()
+	if !strings.HasPrefix(billingText, "x-anthropic-billing-header:") {
+		return "", ""
+	}
+	cleaned = claudePrevReqBillingPattern.ReplaceAllString(billingText, "")
+	return billingText, claudePromptIDBillingPattern.ReplaceAllString(cleaned, "")
+}
+
 // StripClaudeBillingTags removes cc_prev_req and cc_prompt_id from the billing header in body.
 func StripClaudeBillingTags(body []byte) []byte {
-	system := gjson.GetBytes(body, "system")
-	if !system.IsArray() || len(system.Array()) == 0 {
-		return body
-	}
-	billingText := system.Array()[0].Get("text").String()
-	if !strings.HasPrefix(billingText, "x-anthropic-billing-header:") {
-		return body
-	}
-	cleaned := claudePrevReqBillingPattern.ReplaceAllString(billingText, "")
-	cleaned = claudePromptIDBillingPattern.ReplaceAllString(cleaned, "")
+	billingText, cleaned := claudeBillingTextWithoutRequestTags(body)
 	if cleaned != billingText {
 		updated, err := sjson.SetBytes(body, "system.0.text", cleaned)
 		if err == nil {
@@ -543,16 +551,10 @@ func StripClaudeBillingTags(body []byte) []byte {
 
 // InjectClaudeBillingTags 向已有 billing header 写入连续请求和主会话来源标签
 func InjectClaudeBillingTags(body []byte, prevReq, promptID string) []byte {
-	system := gjson.GetBytes(body, "system")
-	if !system.IsArray() || len(system.Array()) == 0 {
+	billingText, cleaned := claudeBillingTextWithoutRequestTags(body)
+	if billingText == "" {
 		return body
 	}
-	billingText := system.Array()[0].Get("text").String()
-	if !strings.HasPrefix(billingText, "x-anthropic-billing-header:") {
-		return body
-	}
-	cleaned := claudePrevReqBillingPattern.ReplaceAllString(billingText, "")
-	cleaned = claudePromptIDBillingPattern.ReplaceAllString(cleaned, "")
 	cleaned = strings.TrimSpace(cleaned)
 	if !strings.HasSuffix(cleaned, ";") {
 		cleaned += ";"

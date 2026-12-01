@@ -1762,8 +1762,8 @@ func TestClaudeDocumentAndGenerationRegisteredRequests(t *testing.T) {
 					t.Fatal(err)
 				}
 				for path, want := range map[string]string{
-					"contents.0.parts.0.text": ("Title: note\nplain " +
-						"document"),
+					"contents.0.parts.0.text": "Title: note\nplain " +
+						"document",
 					"contents.1.parts.0.functionCall.args":                                  "{}",
 					"contents.2.parts.0.functionResponse.id":                                "call_doc",
 					"contents.2.parts.0.functionResponse.response.error" + target.errorPath: "failed lookup",
@@ -1845,8 +1845,8 @@ func TestGoogleInteractionsFinalUsageAtRegisteredEntry(t *testing.T) {
 							&state,
 						)
 					}
-					const text = (`data: {"candidates":[{"content":{"parts":[{"text":"hello"}]},"finishReason":""}],` +
-						`"usageMetadata":{"promptTokenCount":5,"totalTokenCount":5}}`)
+					const text = `data: {"candidates":[{"content":{"parts":[{"text":"hello"}]},"finishReason":""}],` +
+						`"usageMetadata":{"promptTokenCount":5,"totalTokenCount":5}}`
 					if streams := translate(text); !strings.Contains(
 						streamsAsText(streams), "hello",
 					) || strings.Contains(streamsAsText(streams), "interaction.completed") {
@@ -1864,8 +1864,8 @@ func TestGoogleInteractionsFinalUsageAtRegisteredEntry(t *testing.T) {
 						all = append(
 							all,
 							translate(
-								(`data: {"usageMetadata":{"promptTokenCount":5,"candidatesTokenCount":3,` +
-									`"totalTokenCount":8}}`),
+								`data: {"usageMetadata":{"promptTokenCount":5,"candidatesTokenCount":3,`+
+									`"totalTokenCount":8}}`,
 							)...,
 						)
 					}
@@ -2265,9 +2265,9 @@ func TestCodexInteractionsGenerationAndSystem(t *testing.T) {
 }
 
 func TestRegisteredCodexInteractionsSystemInstructionPrecedesHistory(t *testing.T) {
-	const history = ((`"input":[{"type":"user_input","content":"request"},{` +
+	const history = (`"input":[{"type":"user_input","content":"request"},{` +
 		`"type":"function_call","name":"lookup","call_id":"c",`) +
-		`"arguments":{"n":2}},{"type":"function_result","name":"lookup","call_id":"c","result":{"n":2}}]`)
+		`"arguments":{"n":2}},{"type":"function_result","name":"lookup","call_id":"c","result":{"n":2}}]`
 	for _, tc := range []struct{ name, fields, text string }{
 		{"snake case precedence", `"system_instruction":"  short\n","systemInstruction":"ignored",`, "  short\n"},
 		{
@@ -2318,10 +2318,10 @@ func TestRegisteredCodexInteractionsSystemInstructionPrecedesHistory(t *testing.
 func TestCodexChatKeepsLongCallAndResultPairs(t *testing.T) {
 	longA, longB := strings.Repeat("a", 90)+"1", strings.Repeat("a", 90)+"2"
 	input := []byte(fmt.Sprintf(
-		(`{"parallel_tool_calls":false,"messages":[{"role":"assistant","tool_calls":[{"id":%q,"type":"function",` +
-			`"function":{"name":"a","arguments":"{}"}},{"id":%q,"type":"function","function":{"name":"b",` +
-			`"arguments":"{}"}}]},{"role":"tool","tool_call_id":%q,"content":"second"},{"role":"tool",` +
-			`"tool_call_id":%q,"content":"first"}]}`),
+		`{"parallel_tool_calls":false,"messages":[{"role":"assistant","tool_calls":[{"id":%q,"type":"function",`+
+			`"function":{"name":"a","arguments":"{}"}},{"id":%q,"type":"function","function":{"name":"b",`+
+			`"arguments":"{}"}}]},{"role":"tool","tool_call_id":%q,"content":"second"},{"role":"tool",`+
+			`"tool_call_id":%q,"content":"first"}]}`,
 		longA,
 		longB,
 		longB,
@@ -2390,9 +2390,9 @@ func TestRegisteredClaudeInteractionsUsesActualStopReason(t *testing.T) {
 }
 
 func TestChatTypedReasoningRemainsBetweenTextParts(t *testing.T) {
-	const content = ((`[{"type":"text","text":"before"},{"type":"thinking",` +
+	const content = (`[{"type":"text","text":"before"},{"type":"thinking",` +
 		`"thinking":"analysis"},{"type":"output_text",`) +
-		`"text":"after"}]`)
+		`"text":"after"}]`
 	var state any
 	stream := sdktranslator.TranslateStream(
 		t.Context(), sdktranslator.FormatOpenAI, sdktranslator.FormatClaude, "synthetic", []byte(`{"stream":true}`),
@@ -2562,9 +2562,9 @@ func TestResponsesToClaudePreservesSerialToolChoice(t *testing.T) {
 func TestClaudeChatAuthoritativeStopReasons(t *testing.T) {
 	const start = `data: {"type":"message_start","message":{"id":"msg_synthetic","usage":{"input_tokens":10}}}`
 	const text = `data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"partial"}}`
-	const tool = ((`data: {"type":"content_block_start","index":1,"content_block":{` +
+	const tool = (`data: {"type":"content_block_start","index":1,"content_block":{` +
 		`"type":"tool_use","id":"tool_synthetic",`) +
-		`"name":"lookup","input":{}}}`)
+		`"name":"lookup","input":{}}}`
 	const toolStop = `data: {"type":"content_block_stop","index":1}`
 	for _, tc := range []struct{ source, target string }{
 		{"model_context_window_exceeded", "length"}, {"max_tokens", "length"}, {"refusal", "content_filter"},
@@ -2772,8 +2772,10 @@ func TestGoogleClaudeResponseIDFollowsUpstreamOrIsUnique(t *testing.T) {
 					if !strings.HasPrefix(first, "msg_") || !strings.HasPrefix(second, "msg_") || first == second {
 						t.Fatalf("missing or repeated response ID: %q %q", first, second)
 					}
-					if got := translate((`{"responseId":"upstream_id","candidates":[{"content":{"parts":[{` +
-						`"text":"ok"}]},"finishReason":"STOP"}]}`)); got != "upstream_id" {
+					if got := translate(
+						`{"responseId":"upstream_id","candidates":[{"content":{"parts":[{` +
+							`"text":"ok"}]},"finishReason":"STOP"}]}`,
+					); got != "upstream_id" {
 						t.Fatalf("changed upstream ID: %q", got)
 					}
 				}

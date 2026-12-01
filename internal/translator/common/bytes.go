@@ -252,3 +252,25 @@ func SetStringWithoutHTMLEscape(data []byte, path, value string) ([]byte, error)
 	}
 	return sjson.SetRawBytes(data, path, bytes.TrimSuffix(buf.Bytes(), []byte{'\n'}))
 }
+
+// SSEFramePayload reads a raw payload, a data line, or an event with multiple data lines.
+func SSEFramePayload(rawJSON []byte) []byte {
+	trimmed := bytes.TrimSpace(rawJSON)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("[DONE]")) {
+		return trimmed
+	}
+	if bytes.HasPrefix(trimmed, []byte("data:")) {
+		return bytes.TrimSpace(trimmed[len("data:"):])
+	}
+	var dataLines [][]byte
+	for line := range bytes.SplitSeq(trimmed, []byte("\n")) {
+		line = bytes.TrimSpace(line)
+		if bytes.HasPrefix(line, []byte("data:")) {
+			dataLines = append(dataLines, bytes.TrimSpace(line[len("data:"):]))
+		}
+	}
+	if len(dataLines) > 0 {
+		return bytes.Join(dataLines, []byte("\n"))
+	}
+	return trimmed
+}

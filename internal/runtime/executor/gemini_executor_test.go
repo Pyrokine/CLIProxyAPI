@@ -26,6 +26,35 @@ import (
 	"github.com/tidwall/gjson"
 )
 
+func TestFixGeminiImageAspectRatioPreservesEnvelope(t *testing.T) {
+	const model = "gemini-2.5-flash-image-preview"
+	const request = `{"contents":[{"parts":[{"text":"garden"}]}],` +
+		`"generationConfig":{"imageConfig":{"aspectRatio":"1:1"}}}`
+	for _, tc := range []struct{ name, prefix, input string }{
+		{"direct", "", request},
+		{"code-assist", "request.", `{"project":"example","request":` + request + `}`},
+	} {
+		t.Run(
+			tc.name, func(t *testing.T) {
+				out := fixGeminiImageAspectRatio(model, []byte(tc.input), tc.prefix)
+				if parts := gjson.GetBytes(out, tc.prefix+"contents.0.parts").Array(); len(parts) != 3 ||
+					parts[1].Get("inlineData.mime_type").String() != "image/png" ||
+					parts[1].Get("inlineData.data").String() == "" || parts[2].Get("text").String() != "garden" {
+					t.Fatal("expected the aspect-ratio image followed by the original content")
+				}
+				if gjson.GetBytes(out, tc.prefix+"generationConfig.imageConfig").Exists() ||
+					gjson.GetBytes(out, tc.prefix+"generationConfig.responseModalities.0").String() != "IMAGE" {
+					t.Fatal("expected the aspect-ratio setting to be replaced by image output modalities")
+				}
+				if tc.prefix != "" && (gjson.GetBytes(out, "project").String() != "example" ||
+					gjson.GetBytes(out, "contents").Exists()) {
+					t.Fatal("expected Code Assist changes to stay inside the request envelope")
+				}
+			},
+		)
+	}
+}
+
 func TestExecutorsRejectUnsupportedUserAttachmentBeforeUpstream(t *testing.T) {
 	var upstreamCalls int
 	server := httptest.NewServer(
@@ -363,12 +392,13 @@ func TestGeminiInteractionsUsesRequestShapeForSelectedRevision(t *testing.T) {
 									t.Fatalf("incorrect current revision body: %s", body)
 								}
 							} else if root.Get(
-								"response_format").Exists() || !root.Get("generation_config.image_config").Exists() ||
+								"response_format",
+							).Exists() || !root.Get("generation_config.image_config").Exists() ||
 								!root.Get("tools.0.google_search").Exists() {
 								t.Fatalf("older revision body changed: %s", body)
 							}
-							payload, contentType := (`{"status":"completed","steps":[{"type":"model_output",` +
-								`"content":[{"type":"text","text":"ok"}]}]}`), "application/json"
+							payload, contentType := `{"status":"completed","steps":[{"type":"model_output",`+
+								`"content":[{"type":"text","text":"ok"}]}]}`, "application/json"
 							if tc.stream {
 								payload,
 									contentType = "data: {\"delta\":\"ok\"}\n\nevent: done\n\n", "text/event-stream"
@@ -447,8 +477,8 @@ func TestGeminiInteractionsNativeSchemaAndSearchOptions(t *testing.T) {
 					StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"application/json"}}, Request: req,
 					Body: io.NopCloser(
 						strings.NewReader(
-							(`{"status":"completed","steps":[{"type":"model_output","content":[{"type":"text",` +
-								`"text":"ok"}]}]}`),
+							`{"status":"completed","steps":[{"type":"model_output","content":[{"type":"text",` +
+								`"text":"ok"}]}]}`,
 						),
 					),
 				}, nil

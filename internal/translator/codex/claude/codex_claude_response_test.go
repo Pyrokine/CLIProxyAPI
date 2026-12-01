@@ -10,9 +10,9 @@ import (
 )
 
 func TestRegisteredCodexClaudeFailureKeepsProviderError(t *testing.T) {
-	const failure = ((`{"type":"response.failed","response":{"status":"failed","error":{` +
+	const failure = (`{"type":"response.failed","response":{"status":"failed","error":{` +
 		`"type":"overloaded_error","code":"busy",`) +
-		`"message":"capacity exceeded"}}}`)
+		`"message":"capacity exceeded"}}}`
 	valid := func(node gjson.Result) bool {
 		return node.Get("type").String() == "error" && node.Get("error.type").String() == "overloaded_error" &&
 			node.Get("error.code").String() == "busy" && node.Get("error.message").String() == "capacity exceeded"

@@ -191,29 +191,45 @@ func (e *imageCaptureExecutor) HttpRequest(
 	return nil, errors.New("not implemented")
 }
 
-func TestImagesGenerationsRoutesConfiguredOpenAICompatImageModel(t *testing.T) {
+func newImageCaptureTestHandler(t *testing.T, authID, model string) (*APIHandler, *imageCaptureExecutor) {
+	t.Helper()
 	gin.SetMode(gin.TestMode)
 	executor := &imageCaptureExecutor{}
 	manager := coreauth.NewManager(nil, nil, nil)
 	manager.RegisterExecutor(executor)
-	auth := &coreauth.Auth{
-		ID: "auth-openai-compat-image", Provider: executor.Identifier(), Status: coreauth.StatusActive,
-	}
+	auth := &coreauth.Auth{ID: authID, Provider: executor.Identifier(), Status: coreauth.StatusActive}
 	if _, err := manager.Register(context.Background(), auth); err != nil {
 		t.Fatalf("Register auth: %v", err)
 	}
 	registry.GetGlobalRegistry().RegisterClient(
-		auth.ID, auth.Provider, []*registry.ModelInfo{{ID: "alias-image", Type: registry.OpenAIImageModelType}},
+		auth.ID, auth.Provider, []*registry.ModelInfo{{ID: model, Type: registry.OpenAIImageModelType}},
 	)
-	t.Cleanup(
-		func() {
-			registry.GetGlobalRegistry().UnregisterClient(auth.ID)
-		},
-	)
-
+	t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(auth.ID) })
 	base := handlers.NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, manager)
 	setTestImageArtifactDeps(t, base)
-	h := NewAPIHandler(base)
+	return NewAPIHandler(base), executor
+}
+
+func assertImageRequestRoutesToCapture(
+	t *testing.T, router *gin.Engine, req *http.Request, executor *imageCaptureExecutor,
+) {
+	t.Helper()
+	wantPath := req.URL.Path
+	resp := httptest.NewRecorder()
+	router.ServeHTTP(resp, req)
+	if resp.Code != http.StatusOK {
+		t.Fatalf("status = %d, want %d: %s", resp.Code, http.StatusOK, resp.Body.String())
+	}
+	if executor.sourceFormat != "openai-image" {
+		t.Fatalf("source format = %q, want openai-image", executor.sourceFormat)
+	}
+	if executor.requestPath != wantPath {
+		t.Fatalf("request path = %q, want %q", executor.requestPath, wantPath)
+	}
+}
+
+func TestImagesGenerationsRoutesConfiguredOpenAICompatImageModel(t *testing.T) {
+	h, executor := newImageCaptureTestHandler(t, "auth-openai-compat-image", "alias-image")
 	router := gin.New()
 	router.POST("/v1/images/generations", h.ImagesGenerations)
 
@@ -221,18 +237,7 @@ func TestImagesGenerationsRoutesConfiguredOpenAICompatImageModel(t *testing.T) {
 		http.MethodPost, "/v1/images/generations", strings.NewReader(`{"model":"alias-image","prompt":"draw"}`),
 	)
 	req.Header.Set("Content-Type", "application/json")
-	resp := httptest.NewRecorder()
-	router.ServeHTTP(resp, req)
-
-	if resp.Code != http.StatusOK {
-		t.Fatalf("status = %d, want %d: %s", resp.Code, http.StatusOK, resp.Body.String())
-	}
-	if executor.sourceFormat != "openai-image" {
-		t.Fatalf("source format = %q, want openai-image", executor.sourceFormat)
-	}
-	if executor.requestPath != "/v1/images/generations" {
-		t.Fatalf("request path = %q, want /v1/images/generations", executor.requestPath)
-	}
+	assertImageRequestRoutesToCapture(t, router, req, executor)
 	if executor.model != "alias-image" {
 		t.Fatalf("model = %q, want alias-image", executor.model)
 	}
@@ -423,37 +428,14 @@ func TestImagesEndpointsNormalizeBuiltinModelRouting(t *testing.T) {
 			wantAspectRatio: "9:20",
 			request: func(t *testing.T) *http.Request {
 				t.Helper()
-				body := &bytes.Buffer{}
-				writer := multipart.NewWriter(body)
-				if err := writer.WriteField("quality", "medium"); err != nil {
-					t.Fatalf("WriteField quality: %v", err)
-				}
-				if err := writer.WriteField("aspect_ratio", "9:20"); err != nil {
-					t.Fatalf("WriteField aspect_ratio: %v", err)
-				}
-				if err := writer.WriteField("model", "grok-imagine-image-2.0"); err != nil {
-					t.Fatalf("WriteField model: %v", err)
-				}
-				if err := writer.WriteField("prompt", "edit"); err != nil {
-					t.Fatalf("WriteField prompt: %v", err)
-				}
-				part, err := writer.CreateFormFile("image", "input.png")
-				if err != nil {
-					t.Fatalf("CreateFormFile: %v", err)
-				}
-				image, err := base64.StdEncoding.DecodeString(testPNGBase64)
-				if err != nil {
-					t.Fatalf("DecodeString: %v", err)
-				}
-				if _, err = part.Write(image); err != nil {
-					t.Fatalf("write multipart image: %v", err)
-				}
-				if err = writer.Close(); err != nil {
-					t.Fatalf("Close multipart writer: %v", err)
-				}
-				req := httptest.NewRequest(http.MethodPost, "/v1/images/edits", bytes.NewReader(body.Bytes()))
-				req.Header.Set("Content-Type", writer.FormDataContentType())
-				return req
+				return newMultipartImageEditTestRequest(
+					t, [][2]string{
+						{"quality", "medium"},
+						{"aspect_ratio", "9:20"},
+						{"model", "grok-imagine-image-2.0"},
+						{"prompt", "edit"},
+					},
+				)
 			},
 		},
 		{
@@ -500,34 +482,13 @@ func TestImagesEndpointsNormalizeBuiltinModelRouting(t *testing.T) {
 			wantQuality: "low",
 			request: func(t *testing.T) *http.Request {
 				t.Helper()
-				body := &bytes.Buffer{}
-				writer := multipart.NewWriter(body)
-				if err := writer.WriteField("model", "Codex/GPT-IMAGE-2.5-FLARE-2026-09-08"); err != nil {
-					t.Fatalf("WriteField model: %v", err)
-				}
-				if err := writer.WriteField("prompt", "edit"); err != nil {
-					t.Fatalf("WriteField prompt: %v", err)
-				}
-				if err := writer.WriteField("quality", "low"); err != nil {
-					t.Fatalf("WriteField quality: %v", err)
-				}
-				part, err := writer.CreateFormFile("image", "input.png")
-				if err != nil {
-					t.Fatalf("CreateFormFile: %v", err)
-				}
-				image, err := base64.StdEncoding.DecodeString(testPNGBase64)
-				if err != nil {
-					t.Fatalf("DecodeString: %v", err)
-				}
-				if _, err = part.Write(image); err != nil {
-					t.Fatalf("write multipart image: %v", err)
-				}
-				if err = writer.Close(); err != nil {
-					t.Fatalf("Close multipart writer: %v", err)
-				}
-				req := httptest.NewRequest(http.MethodPost, "/v1/images/edits", bytes.NewReader(body.Bytes()))
-				req.Header.Set("Content-Type", writer.FormDataContentType())
-				return req
+				return newMultipartImageEditTestRequest(
+					t, [][2]string{
+						{"model", "Codex/GPT-IMAGE-2.5-FLARE-2026-09-08"},
+						{"prompt", "edit"},
+						{"quality", "low"},
+					},
+				)
 			},
 		},
 	}
@@ -1431,28 +1392,7 @@ func TestImagesEditsRejectsOversizedMultipartBody(t *testing.T) {
 }
 
 func TestImagesEditsRoutesConfiguredOpenAICompatImageModel(t *testing.T) {
-	gin.SetMode(gin.TestMode)
-	executor := &imageCaptureExecutor{}
-	manager := coreauth.NewManager(nil, nil, nil)
-	manager.RegisterExecutor(executor)
-	auth := &coreauth.Auth{
-		ID: "auth-openai-compat-image-edit", Provider: executor.Identifier(), Status: coreauth.StatusActive,
-	}
-	if _, err := manager.Register(context.Background(), auth); err != nil {
-		t.Fatalf("Register auth: %v", err)
-	}
-	registry.GetGlobalRegistry().RegisterClient(
-		auth.ID, auth.Provider, []*registry.ModelInfo{{ID: "alias-image-edit", Type: registry.OpenAIImageModelType}},
-	)
-	t.Cleanup(
-		func() {
-			registry.GetGlobalRegistry().UnregisterClient(auth.ID)
-		},
-	)
-
-	base := handlers.NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, manager)
-	setTestImageArtifactDeps(t, base)
-	h := NewAPIHandler(base)
+	h, executor := newImageCaptureTestHandler(t, "auth-openai-compat-image-edit", "alias-image-edit")
 	router := gin.New()
 	router.POST("/v1/images/edits", h.ImagesEdits)
 
@@ -1462,53 +1402,20 @@ func TestImagesEditsRoutesConfiguredOpenAICompatImageModel(t *testing.T) {
 		strings.NewReader(`{"model":"alias-image-edit","prompt":"edit","image":"data:image/png;base64,abc"}`),
 	)
 	req.Header.Set("Content-Type", "application/json")
-	resp := httptest.NewRecorder()
-	router.ServeHTTP(resp, req)
-
-	if resp.Code != http.StatusOK {
-		t.Fatalf("status = %d, want %d: %s", resp.Code, http.StatusOK, resp.Body.String())
-	}
-	if executor.sourceFormat != "openai-image" {
-		t.Fatalf("source format = %q, want openai-image", executor.sourceFormat)
-	}
-	if executor.requestPath != "/v1/images/edits" {
-		t.Fatalf("request path = %q, want /v1/images/edits", executor.requestPath)
-	}
+	assertImageRequestRoutesToCapture(t, router, req, executor)
 	if got := gjson.GetBytes(executor.payload, "model").String(); got != "alias-image-edit" {
 		t.Fatalf("payload model = %q, want alias-image-edit; body=%s", got, executor.payload)
 	}
 }
 
-func TestImagesEditsPropagatesMultipartServiceTier(t *testing.T) {
-	gin.SetMode(gin.TestMode)
-	executor := &imageCaptureExecutor{}
-	manager := coreauth.NewManager(nil, nil, nil)
-	manager.RegisterExecutor(executor)
-	auth := &coreauth.Auth{
-		ID: "auth-image-edit-service-tier", Provider: executor.Identifier(), Status: coreauth.StatusActive,
-	}
-	if _, err := manager.Register(context.Background(), auth); err != nil {
-		t.Fatalf("Register auth: %v", err)
-	}
-	registry.GetGlobalRegistry().RegisterClient(
-		auth.ID, auth.Provider, []*registry.ModelInfo{{ID: "gpt-image-2", Type: registry.OpenAIImageModelType}},
-	)
-	t.Cleanup(
-		func() {
-			registry.GetGlobalRegistry().UnregisterClient(auth.ID)
-		},
-	)
-
+func newMultipartImageEditTestRequest(t *testing.T, fields [][2]string) *http.Request {
+	t.Helper()
 	body := &bytes.Buffer{}
 	writer := multipart.NewWriter(body)
-	if err := writer.WriteField("model", "gpt-image-2"); err != nil {
-		t.Fatalf("WriteField model: %v", err)
-	}
-	if err := writer.WriteField("prompt", "edit"); err != nil {
-		t.Fatalf("WriteField prompt: %v", err)
-	}
-	if err := writer.WriteField("service_tier", "flex"); err != nil {
-		t.Fatalf("WriteField service_tier: %v", err)
+	for _, field := range fields {
+		if err := writer.WriteField(field[0], field[1]); err != nil {
+			t.Fatalf("WriteField %s: %v", field[0], err)
+		}
 	}
 	part, err := writer.CreateFormFile("image", "input.png")
 	if err != nil {
@@ -1524,15 +1431,21 @@ func TestImagesEditsPropagatesMultipartServiceTier(t *testing.T) {
 	if err = writer.Close(); err != nil {
 		t.Fatalf("Close multipart writer: %v", err)
 	}
+	req := httptest.NewRequest(http.MethodPost, "/v1/images/edits", bytes.NewReader(body.Bytes()))
+	req.Header.Set("Content-Type", writer.FormDataContentType())
+	return req
+}
 
-	base := handlers.NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, manager)
-	setTestImageArtifactDeps(t, base)
-	h := NewAPIHandler(base)
+func TestImagesEditsPropagatesMultipartServiceTier(t *testing.T) {
+	h, executor := newImageCaptureTestHandler(t, "auth-image-edit-service-tier", "gpt-image-2")
 	router := gin.New()
 	router.POST("/v1/images/edits", h.ImagesEdits)
 
-	req := httptest.NewRequest(http.MethodPost, "/v1/images/edits", bytes.NewReader(body.Bytes()))
-	req.Header.Set("Content-Type", writer.FormDataContentType())
+	req := newMultipartImageEditTestRequest(
+		t, [][2]string{
+			{"model", "gpt-image-2"}, {"prompt", "edit"}, {"service_tier", "flex"},
+		},
+	)
 	resp := httptest.NewRecorder()
 	router.ServeHTTP(resp, req)
 
@@ -1545,28 +1458,7 @@ func TestImagesEditsPropagatesMultipartServiceTier(t *testing.T) {
 }
 
 func TestImagesGenerationsRoutesGPTImage15ToOpenAIImageExecutor(t *testing.T) {
-	gin.SetMode(gin.TestMode)
-	executor := &imageCaptureExecutor{}
-	manager := coreauth.NewManager(nil, nil, nil)
-	manager.RegisterExecutor(executor)
-	auth := &coreauth.Auth{
-		ID: "auth-gpt-image-15", Provider: executor.Identifier(), Status: coreauth.StatusActive,
-	}
-	if _, err := manager.Register(context.Background(), auth); err != nil {
-		t.Fatalf("Register auth: %v", err)
-	}
-	registry.GetGlobalRegistry().RegisterClient(
-		auth.ID, auth.Provider, []*registry.ModelInfo{{ID: "gpt-image-1.5", Type: registry.OpenAIImageModelType}},
-	)
-	t.Cleanup(
-		func() {
-			registry.GetGlobalRegistry().UnregisterClient(auth.ID)
-		},
-	)
-
-	base := handlers.NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, manager)
-	setTestImageArtifactDeps(t, base)
-	h := NewAPIHandler(base)
+	h, executor := newImageCaptureTestHandler(t, "auth-gpt-image-15", "gpt-image-1.5")
 	router := gin.New()
 	router.POST("/v1/images/generations", h.ImagesGenerations)
 
@@ -1576,18 +1468,7 @@ func TestImagesGenerationsRoutesGPTImage15ToOpenAIImageExecutor(t *testing.T) {
 		strings.NewReader(`{"model":"gpt-image-1.5","prompt":"draw"}`),
 	)
 	req.Header.Set("Content-Type", "application/json")
-	resp := httptest.NewRecorder()
-	router.ServeHTTP(resp, req)
-
-	if resp.Code != http.StatusOK {
-		t.Fatalf("status = %d, want %d: %s", resp.Code, http.StatusOK, resp.Body.String())
-	}
-	if executor.sourceFormat != "openai-image" {
-		t.Fatalf("source format = %q, want openai-image", executor.sourceFormat)
-	}
-	if executor.requestPath != "/v1/images/generations" {
-		t.Fatalf("request path = %q, want /v1/images/generations", executor.requestPath)
-	}
+	assertImageRequestRoutesToCapture(t, router, req, executor)
 	if executor.model != "gpt-image-1.5" {
 		t.Fatalf("model = %q, want gpt-image-1.5", executor.model)
 	}
@@ -1641,28 +1522,7 @@ func TestImageErrorMessageMapsContextStatuses(t *testing.T) {
 }
 
 func TestImagesEditsRoutesCodexImageModelToOpenAIImageExecutor(t *testing.T) {
-	gin.SetMode(gin.TestMode)
-	executor := &imageCaptureExecutor{}
-	manager := coreauth.NewManager(nil, nil, nil)
-	manager.RegisterExecutor(executor)
-	auth := &coreauth.Auth{
-		ID: "auth-codex-image-edit", Provider: executor.Identifier(), Status: coreauth.StatusActive,
-	}
-	if _, err := manager.Register(context.Background(), auth); err != nil {
-		t.Fatalf("Register auth: %v", err)
-	}
-	registry.GetGlobalRegistry().RegisterClient(
-		auth.ID, auth.Provider, []*registry.ModelInfo{{ID: "gpt-image-2", Type: registry.OpenAIImageModelType}},
-	)
-	t.Cleanup(
-		func() {
-			registry.GetGlobalRegistry().UnregisterClient(auth.ID)
-		},
-	)
-
-	base := handlers.NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, manager)
-	setTestImageArtifactDeps(t, base)
-	h := NewAPIHandler(base)
+	h, executor := newImageCaptureTestHandler(t, "auth-codex-image-edit", "gpt-image-2")
 	router := gin.New()
 	router.POST("/v1/images/edits", h.ImagesEdits)
 
@@ -1672,18 +1532,7 @@ func TestImagesEditsRoutesCodexImageModelToOpenAIImageExecutor(t *testing.T) {
 		strings.NewReader(`{"model":"gpt-image-2","prompt":"edit","images":[{"file_id":"file-abc"}]}`),
 	)
 	req.Header.Set("Content-Type", "application/json")
-	resp := httptest.NewRecorder()
-	router.ServeHTTP(resp, req)
-
-	if resp.Code != http.StatusOK {
-		t.Fatalf("status = %d, want %d: %s", resp.Code, http.StatusOK, resp.Body.String())
-	}
-	if executor.sourceFormat != "openai-image" {
-		t.Fatalf("source format = %q, want openai-image", executor.sourceFormat)
-	}
-	if executor.requestPath != "/v1/images/edits" {
-		t.Fatalf("request path = %q, want /v1/images/edits", executor.requestPath)
-	}
+	assertImageRequestRoutesToCapture(t, router, req, executor)
 	if got := gjson.GetBytes(executor.payload, "model").String(); got != "gpt-image-2" {
 		t.Fatalf("payload model = %q, want gpt-image-2; body=%s", got, executor.payload)
 	}

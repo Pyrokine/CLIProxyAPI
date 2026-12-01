@@ -280,7 +280,7 @@ func (h *Handler) PutPluginConfig(c *gin.Context) {
 			_, current, _ := pluginConfigByID(next.Plugins.Configs, id)
 			if storeNode := pluginStoreConfigNode(current); storeNode != nil {
 				node := pluginConfigNode(candidate)
-				setYAMLMappingValue(node, "store", cloneYAMLNode(storeNode))
+				setYAMLMappingValue(node, "store", config.CloneYAMLNode(storeNode))
 				preserved, errPreserve := pluginInstanceConfigFromNode(node)
 				if errPreserve != nil {
 					return newConfigMutationError(
@@ -445,7 +445,7 @@ func pluginRuntimeConfigSnapshot(cfg *config.Config) *config.Config {
 			enabled := *item.Enabled
 			copied.Enabled = &enabled
 		}
-		copied.Raw = *cloneYAMLNode(&item.Raw)
+		copied.Raw = *config.CloneYAMLNode(&item.Raw)
 		out.Plugins.Configs[id] = copied
 	}
 	return &out
@@ -605,7 +605,7 @@ func ensurePluginConfigMap(cfg *config.Config) {
 
 func pluginConfigNode(item config.PluginInstanceConfig) *yaml.Node {
 	if item.Raw.Kind == yaml.MappingNode {
-		return cloneYAMLNode(&item.Raw)
+		return config.CloneYAMLNode(&item.Raw)
 	}
 	node := emptyYAMLMappingNode()
 	if item.Enabled != nil {
@@ -727,28 +727,4 @@ func yamlMappingValue(mapping *yaml.Node, key string) *yaml.Node {
 		}
 	}
 	return nil
-}
-
-func cloneYAMLNode(node *yaml.Node) *yaml.Node {
-	copies := make(map[*yaml.Node]*yaml.Node)
-	var clone func(*yaml.Node) *yaml.Node
-	clone = func(source *yaml.Node) *yaml.Node {
-		if source == nil {
-			return nil
-		}
-		if copied := copies[source]; copied != nil {
-			return copied
-		}
-		copied := *source
-		copies[source] = &copied
-		if source.Content != nil {
-			copied.Content = make([]*yaml.Node, len(source.Content))
-			for index, child := range source.Content {
-				copied.Content[index] = clone(child)
-			}
-		}
-		copied.Alias = clone(source.Alias)
-		return &copied
-	}
-	return clone(node)
 }

@@ -637,25 +637,33 @@ func (s *FileTokenStore) resolveDeletePath(id string) (string, error) {
 	return filepath.Join(dir, id), nil
 }
 
+func readAuthFileData(ctx context.Context, path string) ([]byte, map[string]any, error) {
+	if errCtx := ctx.Err(); errCtx != nil {
+		return nil, nil, errCtx
+	}
+	data, errRead := os.ReadFile(path)
+	if errRead != nil {
+		return nil, nil, fmt.Errorf("read file: %w", errRead)
+	}
+	if len(data) == 0 {
+		return nil, nil, nil
+	}
+	metadata, errJSON := cliproxyauth.DecodeCredentialMetadata(data)
+	if errJSON != nil {
+		return nil, nil, fmt.Errorf("unmarshal auth json: %w", errJSON)
+	}
+	cliproxyauth.NormalizeCredentialMetadata(metadata)
+	return data, metadata, nil
+}
+
 func (s *FileTokenStore) readAuthFiles(ctx context.Context, path, baseDir string) ([]*cliproxyauth.Auth, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if errCtx := ctx.Err(); errCtx != nil {
-		return nil, errCtx
+	data, metadata, err := readAuthFileData(ctx, path)
+	if err != nil || len(data) == 0 {
+		return nil, err
 	}
-	data, errRead := os.ReadFile(path)
-	if errRead != nil {
-		return nil, fmt.Errorf("read file: %w", errRead)
-	}
-	if len(data) == 0 {
-		return nil, nil
-	}
-	metadata, errJSON := cliproxyauth.DecodeCredentialMetadata(data)
-	if errJSON != nil {
-		return nil, fmt.Errorf("unmarshal auth json: %w", errJSON)
-	}
-	cliproxyauth.NormalizeCredentialMetadata(metadata)
 	provider, _ := metadata["type"].(string)
 	info, errStat := os.Stat(path)
 	if errStat != nil {
@@ -683,21 +691,10 @@ func (s *FileTokenStore) readAuthFile(ctx context.Context, path, baseDir string)
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if errCtx := ctx.Err(); errCtx != nil {
-		return nil, errCtx
+	data, metadata, err := readAuthFileData(ctx, path)
+	if err != nil || len(data) == 0 {
+		return nil, err
 	}
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return nil, fmt.Errorf("read file: %w", err)
-	}
-	if len(data) == 0 {
-		return nil, nil
-	}
-	metadata, err := cliproxyauth.DecodeCredentialMetadata(data)
-	if err != nil {
-		return nil, fmt.Errorf("unmarshal auth json: %w", err)
-	}
-	cliproxyauth.NormalizeCredentialMetadata(metadata)
 	if errWeight := cliproxyauth.ValidateAuthWeight(&cliproxyauth.Auth{Metadata: metadata}); errWeight != nil {
 		return nil, errWeight
 	}

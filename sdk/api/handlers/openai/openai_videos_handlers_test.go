@@ -33,26 +33,7 @@ func performVideosEndpointRequest(
 	handler gin.HandlerFunc,
 ) *httptest.ResponseRecorder {
 	t.Helper()
-
-	gin.SetMode(gin.TestMode)
-	router := gin.New()
-	switch method {
-	case http.MethodGet:
-		router.GET(endpointPath, handler)
-	default:
-		router.POST(endpointPath, handler)
-	}
-
-	req := httptest.NewRequest(method, endpointPath, body)
-	if contentType != "" {
-		req.Header.Set("Content-Type", contentType)
-	}
-	req = req.WithContext(
-		coreusage.WithAPIKeyIdentity(req.Context(), coreusage.HashAPIKeyIdentity("video-test-key")),
-	)
-	resp := httptest.NewRecorder()
-	router.ServeHTTP(resp, req)
-	return resp
+	return performVideosRouteRequest(t, method, endpointPath, endpointPath, contentType, body, handler)
 }
 
 func performVideosRouteRequest(

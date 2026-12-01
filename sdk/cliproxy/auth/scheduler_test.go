@@ -549,66 +549,6 @@ func TestSchedulerPick_MixedProvidersPrefersHighestPriorityTier(t *testing.T) {
 	}
 }
 
-func TestManager_PickNextMixed_UsesProviderRotationBeforeCredentialRotation(t *testing.T) {
-	t.Parallel()
-
-	manager := NewManager(nil, &RoundRobinSelector{}, nil)
-	manager.executors["gemini"] = schedulerTestExecutor{}
-	manager.executors["claude"] = schedulerTestExecutor{}
-	if _, errRegister := manager.Register(
-		context.Background(), &Auth{ID: "gemini-a", Provider: "gemini"},
-	); errRegister != nil {
-		t.Fatalf("Register(gemini-a) error = %v", errRegister)
-	}
-	if _, errRegister := manager.Register(
-		context.Background(), &Auth{ID: "gemini-b", Provider: "gemini"},
-	); errRegister != nil {
-		t.Fatalf("Register(gemini-b) error = %v", errRegister)
-	}
-	if _, errRegister := manager.Register(
-		context.Background(), &Auth{ID: "claude-a", Provider: "claude"},
-	); errRegister != nil {
-		t.Fatalf("Register(claude-a) error = %v", errRegister)
-	}
-
-	// pickNextMixed builds candidates from m.auths (map, non-deterministic order),
-	// then passes them to the selector (RoundRobinSelector). Verify that all registered
-	// auth entries are visited and each pick returns a valid provider.
-	validIDs := map[string]bool{"gemini-a": true, "gemini-b": true, "claude-a": true}
-	validProviders := map[string]bool{"gemini": true, "claude": true}
-	seenIDs := make(map[string]int)
-	for index := range 4 {
-		got, _, provider, errPick := manager.pickNextMixed(
-			context.Background(), []string{"gemini", "claude"}, "", cliproxyexecutor.Options{}, map[string]struct{}{},
-		)
-		if errPick != nil {
-			t.Fatalf("pickNextMixed() #%d error = %v", index, errPick)
-		}
-		if got == nil {
-			t.Fatalf("pickNextMixed() #%d auth = nil", index)
-		}
-		if !validIDs[got.ID] {
-			t.Fatalf("pickNextMixed() #%d unexpected auth.ID = %q", index, got.ID)
-		}
-		if !validProviders[provider] {
-			t.Fatalf("pickNextMixed() #%d unexpected provider = %q", index, provider)
-		}
-		if provider != got.Provider {
-			t.Fatalf(
-				"pickNextMixed() #%d provider mismatch: returned %q but auth.Provider = %q", index, provider,
-				got.Provider,
-			)
-		}
-		seenIDs[got.ID]++
-	}
-	// Over 4 picks with 3 candidates, all should be visited at least once
-	for id := range validIDs {
-		if seenIDs[id] == 0 {
-			t.Fatalf("expected auth %q to be picked at least once, seen: %v", id, seenIDs)
-		}
-	}
-}
-
 func TestManagerCustomSelector_FallsBackToLegacyPath(t *testing.T) {
 	t.Parallel()
 
@@ -652,59 +592,78 @@ func TestManagerCustomSelector_FallsBackToLegacyPath(t *testing.T) {
 	}
 }
 
+func newMixedRotationTestManager(t *testing.T, selector Selector) *Manager {
+	t.Helper()
+	manager := NewManager(nil, selector, nil)
+	manager.executors["gemini"] = schedulerTestExecutor{}
+	manager.executors["claude"] = schedulerTestExecutor{}
+	for _, credential := range []*Auth{
+		{ID: "gemini-a", Provider: "gemini"},
+		{ID: "gemini-b", Provider: "gemini"},
+		{ID: "claude-a", Provider: "claude"},
+	} {
+		if _, err := manager.Register(context.Background(), credential); err != nil {
+			t.Fatalf("Register(%s) error = %v", credential.ID, err)
+		}
+	}
+	return manager
+}
+
 func TestManager_PickNextMixed_UsesSchedulerRotation(t *testing.T) {
 	t.Parallel()
 
-	manager := NewManager(nil, &RoundRobinSelector{}, nil)
-	manager.executors["gemini"] = schedulerTestExecutor{}
-	manager.executors["claude"] = schedulerTestExecutor{}
-	if _, errRegister := manager.Register(
-		context.Background(), &Auth{ID: "gemini-a", Provider: "gemini"},
-	); errRegister != nil {
-		t.Fatalf("Register(gemini-a) error = %v", errRegister)
-	}
-	if _, errRegister := manager.Register(
-		context.Background(), &Auth{ID: "gemini-b", Provider: "gemini"},
-	); errRegister != nil {
-		t.Fatalf("Register(gemini-b) error = %v", errRegister)
-	}
-	if _, errRegister := manager.Register(
-		context.Background(), &Auth{ID: "claude-a", Provider: "claude"},
-	); errRegister != nil {
-		t.Fatalf("Register(claude-a) error = %v", errRegister)
-	}
+	for _, tc := range []struct {
+		name      string
+		allocated bool
+	}{
+		{"nil tried map", false},
+		{"allocated empty tried map", true},
+	} {
+		t.Run(
+			tc.name, func(t *testing.T) {
+				manager := newMixedRotationTestManager(t, &RoundRobinSelector{})
 
-	// pickNextMixed builds candidates from m.auths map (non-deterministic order)
-	// and uses the selector for round-robin. Verify all auth entries are visited
-	// and rotation occurs (not always same auth).
-	validIDs := map[string]bool{"gemini-a": true, "gemini-b": true, "claude-a": true}
-	seenIDs := make(map[string]int)
-	for index := range 4 {
-		got, _, provider, errPick := manager.pickNextMixed(
-			context.Background(), []string{"gemini", "claude"}, "", cliproxyexecutor.Options{}, nil,
+				// Registration order does not determine the first pick.
+				validIDs := map[string]bool{"gemini-a": true, "gemini-b": true, "claude-a": true}
+				validProviders := map[string]bool{"gemini": true, "claude": true}
+				seenIDs := make(map[string]int)
+				for index := range 4 {
+					var tried map[string]struct{}
+					if tc.allocated {
+						tried = map[string]struct{}{}
+					}
+					got, _, provider, errPick := manager.pickNextMixed(
+						context.Background(), []string{"gemini", "claude"}, "", cliproxyexecutor.Options{}, tried,
+					)
+					if errPick != nil {
+						t.Fatalf("pickNextMixed() #%d error = %v", index, errPick)
+					}
+					if got == nil {
+						t.Fatalf("pickNextMixed() #%d auth = nil", index)
+					}
+					if !validIDs[got.ID] {
+						t.Fatalf("pickNextMixed() #%d unexpected auth.ID = %q", index, got.ID)
+					}
+					if !validProviders[provider] {
+						t.Fatalf("pickNextMixed() #%d unexpected provider = %q", index, provider)
+					}
+					if provider != got.Provider {
+						t.Fatalf(
+							"pickNextMixed() #%d provider mismatch: returned %q but auth.Provider = %q", index,
+							provider,
+							got.Provider,
+						)
+					}
+					seenIDs[got.ID]++
+				}
+				// Over 4 picks with 3 candidates, all should be visited at least once
+				for id := range validIDs {
+					if seenIDs[id] == 0 {
+						t.Fatalf("expected auth %q to be picked at least once, seen: %v", id, seenIDs)
+					}
+				}
+			},
 		)
-		if errPick != nil {
-			t.Fatalf("pickNextMixed() #%d error = %v", index, errPick)
-		}
-		if got == nil {
-			t.Fatalf("pickNextMixed() #%d auth = nil", index)
-		}
-		if !validIDs[got.ID] {
-			t.Fatalf("pickNextMixed() #%d unexpected auth.ID = %q", index, got.ID)
-		}
-		if provider != got.Provider {
-			t.Fatalf(
-				"pickNextMixed() #%d provider mismatch: returned %q but auth.Provider = %q", index, provider,
-				got.Provider,
-			)
-		}
-		seenIDs[got.ID]++
-	}
-	// All 3 candidates should be visited at least once across 4 picks
-	for id := range validIDs {
-		if seenIDs[id] == 0 {
-			t.Fatalf("expected auth %q to be picked at least once, seen: %v", id, seenIDs)
-		}
 	}
 }
 

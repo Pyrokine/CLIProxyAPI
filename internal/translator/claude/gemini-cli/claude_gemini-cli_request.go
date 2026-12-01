@@ -7,9 +7,9 @@ package geminiCLI
 
 import (
 	claudegemini "github.com/Pyrokine/CLIProxyAPI/v6/internal/translator/claude/gemini"
+	translatorcommon "github.com/Pyrokine/CLIProxyAPI/v6/internal/translator/common"
 	log "github.com/sirupsen/logrus"
 	"github.com/tidwall/gjson"
-	"github.com/tidwall/sjson"
 )
 
 // convertGeminiCLIRequestToClaude parses and transforms a Gemini CLI API request into Claude Code API format.
@@ -38,20 +38,7 @@ func convertGeminiCLIRequestToClaude(modelName string, inputRawJSON []byte, stre
 }
 
 func convertGeminiCLIRequestToClaudeChecked(modelName string, inputRawJSON []byte, stream bool) ([]byte, error) {
-	rawJSON := inputRawJSON
-
-	modelResult := gjson.GetBytes(rawJSON, "model")
-	// Extract the inner request object and promote it to the top level
-	rawJSON = []byte(gjson.GetBytes(rawJSON, "request").Raw)
-	// Restore the model information at the top level
-	rawJSON, _ = sjson.SetBytes(rawJSON, "model", modelResult.String())
-	// Convert systemInstruction field to system_instruction for Claude Code compatibility
-	if gjson.GetBytes(rawJSON, "systemInstruction").Exists() {
-		rawJSON, _ = sjson.SetRawBytes(
-			rawJSON, "system_instruction", []byte(gjson.GetBytes(rawJSON, "systemInstruction").Raw),
-		)
-		rawJSON, _ = sjson.DeleteBytes(rawJSON, "systemInstruction")
-	}
+	rawJSON := translatorcommon.UnwrapGeminiCLIRequest(inputRawJSON, gjson.GetBytes(inputRawJSON, "model").String())
 	// Delegate to the Gemini-to-Claude conversion function for further processing
 	return claudegemini.ConvertGeminiRequestToClaudeChecked(modelName, rawJSON, stream)
 }

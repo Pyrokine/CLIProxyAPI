@@ -13,7 +13,6 @@ import (
 	"errors"
 	"flag"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
 	"os"
@@ -22,8 +21,10 @@ import (
 	"strings"
 	"time"
 
+	authfile "github.com/Pyrokine/CLIProxyAPI/v6/internal/auth"
 	devinauth "github.com/Pyrokine/CLIProxyAPI/v6/internal/auth/devin"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/config"
+	"github.com/Pyrokine/CLIProxyAPI/v6/internal/httpwire"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/logging"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/registry"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/runtime/executor"
@@ -216,7 +217,8 @@ func enabledDevinCredentials(auths []*coreauth.Auth) ([]devinCredential, error) 
 			!strings.EqualFold(strings.TrimSpace(auth.Provider), "devin") {
 			continue
 		}
-		authIndex, identity := safeAuthIdentity(auth)
+		identity := authfile.FileAuthDisplayName(auth.FileName, auth.ID, auth.Provider)
+		authIndex := auth.EnsureIndex()
 		token, baseURL, deviceSeed := devinauth.CredentialsFromAuth(auth)
 		if token == "" {
 			credentialErrors = append(
@@ -248,23 +250,6 @@ func enabledDevinCredentials(auths []*coreauth.Auth) ([]devinCredential, error) 
 		},
 	)
 	return credentials, nil
-}
-
-func safeAuthIdentity(auth *coreauth.Auth) (string, string) {
-	if auth == nil {
-		return "", ""
-	}
-	identity := strings.TrimSpace(auth.FileName)
-	if identity == "" {
-		identity = strings.TrimSpace(auth.ID)
-	}
-	if identity != "" {
-		identity = filepath.Base(filepath.Clean(identity))
-	}
-	if identity == "" || identity == "." || identity == string(filepath.Separator) {
-		identity = strings.ToLower(strings.TrimSpace(auth.Provider))
-	}
-	return auth.EnsureIndex(), identity
 }
 
 func fetchAllRawDevinModels(
@@ -342,9 +327,9 @@ func fetchRawDevinModels(
 	secrets := devinCredentialSecrets(credential)
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, safeRequestError(err, secrets...)
+		return nil, util.RedactRequestError(err, secrets...)
 	}
-	body, err := readAndClose(resp.Body)
+	body, err := httpwire.ReadResponseBodyAndClose(resp.Body)
 	if err != nil {
 		return nil, err
 	}
@@ -783,40 +768,4 @@ func containsAnySecret(raw []byte, secrets []string) bool {
 		}
 	}
 	return false
-}
-
-func readAndClose(body io.ReadCloser) ([]byte, error) {
-	if body == nil {
-		return nil, errors.New("response body is nil")
-	}
-	raw, errRead := io.ReadAll(body)
-	errClose := body.Close()
-	var responseErrors []error
-	if errRead != nil {
-		responseErrors = append(responseErrors, fmt.Errorf("read response body: %w", errRead))
-	}
-	if errClose != nil {
-		responseErrors = append(responseErrors, fmt.Errorf("close response body: %w", errClose))
-	}
-	if len(responseErrors) > 0 {
-		return nil, errors.Join(responseErrors...)
-	}
-	return raw, nil
-}
-
-func safeRequestError(err error, secrets ...string) error {
-	if err == nil {
-		return nil
-	}
-	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-		return err
-	}
-	message := err.Error()
-	for _, secret := range secrets {
-		secret = strings.TrimSpace(secret)
-		if secret != "" {
-			message = strings.ReplaceAll(message, secret, "[REDACTED]")
-		}
-	}
-	return errors.New(message)
 }

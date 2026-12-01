@@ -22,9 +22,9 @@ import (
 
 const vertexToolFixtureModel = "gemini-3.7-flash"
 
-const vertexToolFixtureUsage = ((`"usageMetadata":{"promptTokenCount":0,` +
+const vertexToolFixtureUsage = (`"usageMetadata":{"promptTokenCount":0,` +
 	`"candidatesTokenCount":0,"thoughtsTokenCount":0,`) +
-	`"cachedContentTokenCount":0,"totalTokenCount":0}`)
+	`"cachedContentTokenCount":0,"totalTokenCount":0}`
 
 func vertexToolFixtureWire(frames ...string) string {
 	return "data: " + strings.Join(frames, "\n\ndata: ") + "\n\n"
@@ -98,19 +98,19 @@ func TestVertexPartialToolArgumentsThroughRegisteredFormats(t *testing.T) {
 	}{
 		{
 			sdk.FormatClaude,
-			(`{"model":"gemini-3.7-flash","max_tokens":128,"messages":[{"role":"user","content":"example"}],` +
+			`{"model":"gemini-3.7-flash","max_tokens":128,"messages":[{"role":"user","content":"example"}],` +
 				`"tools":[{"name":"lookup","input_schema":{"type":"object","additionalProperties":false,` +
-				`"properties":{"city":{"type":"string"}}}}]}`),
+				`"properties":{"city":{"type":"string"}}}}]}`,
 		},
 		{
 			sdk.FormatOpenAI,
-			(`{"model":"gemini-3.7-flash","messages":[{"role":"user","content":"example"}],"tools":[{` +
-				`"type":"function","function":{"name":"lookup","parameters":{"type":"object"}}}],"stream":true}`),
+			`{"model":"gemini-3.7-flash","messages":[{"role":"user","content":"example"}],"tools":[{` +
+				`"type":"function","function":{"name":"lookup","parameters":{"type":"object"}}}],"stream":true}`,
 		},
 		{
 			sdk.FormatOpenAIResponse,
-			(`{"model":"gemini-3.7-flash","input":"example","tools":[{"type":"function","name":"lookup",` +
-				`"parameters":{"type":"object"}}],"stream":true}`),
+			`{"model":"gemini-3.7-flash","input":"example","tools":[{"type":"function","name":"lookup",` +
+				`"parameters":{"type":"object"}}],"stream":true}`,
 		},
 	} {
 		t.Run(
@@ -138,9 +138,9 @@ func TestVertexPartialToolArgumentsThroughRegisteredFormats(t *testing.T) {
 						`","willContinue":true}],"willContinue":true}}]}},{"index":4,"content":{"parts":[{` +
 						`"functionCall":{"id":"native-other","name":"lookup","partialArgs":[{"jsonPath":"$.city",` +
 						`"stringValue":"Lis","willContinue":true}],"willContinue":true}}]}}]}`)
-				const other = (`{"candidates":[{"index":4,"content":{"parts":[{"functionCall":{"id":"native-other",` +
+				const other = `{"candidates":[{"index":4,"content":{"parts":[{"functionCall":{"id":"native-other",` +
 					`"partialArgs":[{"jsonPath":"$.city","stringValue":"bon"}],"willContinue":false}}]},` +
-					`"finishReason":"STOP"}]}`)
+					`"finishReason":"STOP"}]}`
 				const finish = (`{"candidates":[{"index":0,"content":{"parts":[{"functionCall":{` +
 					`"partialArgs":[{"jsonPath":"$.region","stringValue":"Bay"}]}},{` +
 					`"functionCall":{"id":"native-a","partialArgs":[{` +
@@ -276,9 +276,9 @@ func TestVertexPartialToolArgumentsThroughRegisteredFormats(t *testing.T) {
 }
 
 func TestVertexPartialToolArgumentsFailureAndCancellation(t *testing.T) {
-	const part = ((`{"candidates":[{"index":0,"content":{"parts":[{"functionCall":{` +
+	const part = (`{"candidates":[{"index":0,"content":{"parts":[{"functionCall":{` +
 		`"id":"native-pending","name":"lookup",`) +
-		`"partialArgs":[{"jsonPath":"$.city","stringValue":"New ","willContinue":true}],"willContinue":true}}]}}]}`)
+		`"partialArgs":[{"jsonPath":"$.city","stringValue":"New ","willContinue":true}],"willContinue":true}}]}}]}`
 	for _, f := range []sdk.Format{sdk.FormatClaude, sdk.FormatOpenAI, sdk.FormatOpenAIResponse} {
 		for _, tc := range []struct{ name, finish string }{
 			{"incomplete", `{"candidates":[{"index":0,"finishReason":"STOP"}],` + vertexToolFixtureUsage + `}`},
@@ -295,9 +295,9 @@ func TestVertexPartialToolArgumentsFailureAndCancellation(t *testing.T) {
 						usage.WithRequestedModelAlias(t.Context(), t.Name()), 5*time.Second,
 					)
 					defer cancel()
-					const request = ((`{"model":"gemini-3.7-flash","max_tokens":64,` +
+					const request = (`{"model":"gemini-3.7-flash","max_tokens":64,` +
 						`"input":"example","messages":[{"role":"user",`) +
-						`"content":"example"}],"stream":true}`)
+						`"content":"example"}],"stream":true}`
 					stream := runVertexToolFixture(
 						t, ctx, &config.Config{}, f, request, func(_ []byte, reqCtx context.Context) io.ReadCloser {
 							if tc.name != "cancel" {
@@ -370,10 +370,10 @@ func TestVertexPartialToolArgumentsFailureAndCancellation(t *testing.T) {
 }
 
 func TestVertexPartialToolArgumentsResponsesRepeatedCandidateID(t *testing.T) {
-	const first = (`{"candidates":[{"index":0,"content":{"parts":[{"functionCall":{"id":"native-id","name":"lookup",` +
+	const first = `{"candidates":[{"index":0,"content":{"parts":[{"functionCall":{"id":"native-id","name":"lookup",` +
 		`"partialArgs":[{"jsonPath":"$.name","stringValue":"north ","willContinue":true}],"willContinue":true}}]}},{` +
 		`"index":1,"content":{"parts":[{"functionCall":{"id":"native-id","name":"lookup","partialArgs":[{` +
-		`"jsonPath":"$.name","stringValue":"south ","willContinue":true}],"willContinue":true}}]}}]}`)
+		`"jsonPath":"$.name","stringValue":"south ","willContinue":true}],"willContinue":true}}]}}]}`
 	const last = (`{"candidates":[{"index":1,"content":{"parts":[{"functionCall":{` +
 		`"id":"native-id","partialArgs":[{"jsonPath":"$.name","stringValue":"pier"}]}}]` +
 		`},"finishReason":"STOP"},{"index":0,"content":{"parts":[{"functionCall":{` +
@@ -407,13 +407,13 @@ func TestVertexPartialToolArgumentsResponsesRepeatedCandidateID(t *testing.T) {
 func TestVertexPartialToolArgumentsResponsesSearchAndApplyPatch(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	const req = ((`{"model":"gemini-3.7-flash","input":"example","tools":[{` +
+	const req = (`{"model":"gemini-3.7-flash","input":"example","tools":[{` +
 		`"type":"tool_search","execution":"client"},{`) +
-		`"type":"custom","name":"apply_patch"}],"stream":true}`)
-	const first = (`{"candidates":[{"content":{"parts":[{"functionCall":{"name":"tool_search","id":"native-search",` +
+		`"type":"custom","name":"apply_patch"}],"stream":true}`
+	const first = `{"candidates":[{"content":{"parts":[{"functionCall":{"name":"tool_search","id":"native-search",` +
 		`"partialArgs":[{"jsonPath":"$.query","stringValue":"side ","willContinue":true}],"willContinue":true}},{` +
 		`"functionCall":{"name":"apply_patch","id":"native-patch","partialArgs":[{"jsonPath":"$.input",` +
-		`"stringValue":"*** Begin Patch\n","willContinue":true}],"willContinue":true}}]}}]}`)
+		`"stringValue":"*** Begin Patch\n","willContinue":true}],"willContinue":true}}]}}]}`
 	const last = (`{"candidates":[{"content":{"parts":[{"functionCall":{"id":"native-patch",` +
 		`"partialArgs":[{"jsonPath":"$.input","stringValue":"*** End Patch"}]}},{` +
 		`"functionCall":{"id":"native-search","partialArgs":[{"jsonPath":"$.query",` +

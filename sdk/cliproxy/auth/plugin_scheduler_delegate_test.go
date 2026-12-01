@@ -142,24 +142,7 @@ func TestManagerPluginSchedulerDelegatesBuiltin(t *testing.T) {
 }
 
 func TestManagerPluginSchedulerDelegateRoundRobinUsesNativeMixedRotation(t *testing.T) {
-	manager := NewManager(nil, &FillFirstSelector{}, nil)
-	manager.executors["gemini"] = schedulerTestExecutor{}
-	manager.executors["claude"] = schedulerTestExecutor{}
-	if _, errRegister := manager.Register(
-		context.Background(), &Auth{ID: "gemini-a", Provider: "gemini"},
-	); errRegister != nil {
-		t.Fatalf("Register(gemini-a) error = %v", errRegister)
-	}
-	if _, errRegister := manager.Register(
-		context.Background(), &Auth{ID: "gemini-b", Provider: "gemini"},
-	); errRegister != nil {
-		t.Fatalf("Register(gemini-b) error = %v", errRegister)
-	}
-	if _, errRegister := manager.Register(
-		context.Background(), &Auth{ID: "claude-a", Provider: "claude"},
-	); errRegister != nil {
-		t.Fatalf("Register(claude-a) error = %v", errRegister)
-	}
+	manager := newMixedRotationTestManager(t, &FillFirstSelector{})
 	manager.SetPluginScheduler(
 		&priorityPluginScheduler{
 			response: pluginapi.SchedulerPickResponse{

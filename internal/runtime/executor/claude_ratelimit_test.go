@@ -133,9 +133,9 @@ func TestClassifyClaudeUpstreamRateLimitScope(t *testing.T) {
 }
 
 func TestClaudeHTTPBalanceRejectionRequiresNativeEndpoint(t *testing.T) {
-	const balance = ((`{"type":"error","error":{"type":"invalid_request_error",` +
+	const balance = (`{"type":"error","error":{"type":"invalid_request_error",` +
 		`"message":"Your credit balance is too low to `) +
-		`access the Anthropic API."}}`)
+		`access the Anthropic API."}}`
 	for _, tc := range []struct {
 		name, endpoint, reply string
 		status, wantStatus    int
@@ -199,7 +199,8 @@ func TestClaudeHTTPBalanceRejectionRequiresNativeEndpoint(t *testing.T) {
 func TestClaudeLateStreamPolicyErrorRetainsFailedRequestOutcome(t *testing.T) {
 	var state claudeStreamingValidator
 	if err := state.observe(
-		[]byte(`data: {"type":"message_start","message":{"id":"msg_synthetic","model":"claude-test"}}`)); err != nil {
+		[]byte(`data: {"type":"message_start","message":{"id":"msg_synthetic","model":"claude-test"}}`),
+	); err != nil {
 		t.Fatal(err)
 	}
 	failure := state.observe(

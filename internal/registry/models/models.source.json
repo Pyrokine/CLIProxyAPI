@@ -14,13 +14,8 @@
                 "max": 128000,
                 "zero_allowed": true
             },
-            "supportedInputModalities": [
-                "text",
-                "image"
-            ],
-            "supportedOutputModalities": [
-                "text"
-            ]
+            "supportedInputModalities": ["text", "image"],
+            "supportedOutputModalities": ["text"]
         },
         {
             "id": "claude-sonnet-4-5-20250929",
@@ -36,13 +31,8 @@
                 "max": 128000,
                 "zero_allowed": true
             },
-            "supportedInputModalities": [
-                "text",
-                "image"
-            ],
-            "supportedOutputModalities": [
-                "text"
-            ]
+            "supportedInputModalities": ["text", "image"],
+            "supportedOutputModalities": ["text"]
         },
         {
             "id": "claude-sonnet-4-6",
@@ -57,21 +47,11 @@
                 "min": 1024,
                 "max": 128000,
                 "zero_allowed": true,
-                "levels": [
-                    "low",
-                    "medium",
-                    "high",
-                    "max"
-                ],
+                "levels": ["low", "medium", "high", "max"],
                 "dynamic_allowed": true
             },
-            "supportedInputModalities": [
-                "text",
-                "image"
-            ],
-            "supportedOutputModalities": [
-                "text"
-            ]
+            "supportedInputModalities": ["text", "image"],
+            "supportedOutputModalities": ["text"]
         },
         {
             "id": "claude-opus-4-6",
@@ -87,21 +67,11 @@
                 "min": 1024,
                 "max": 128000,
                 "zero_allowed": true,
-                "levels": [
-                    "low",
-                    "medium",
-                    "high",
-                    "max"
-                ],
+                "levels": ["low", "medium", "high", "max"],
                 "dynamic_allowed": true
             },
-            "supportedInputModalities": [
-                "text",
-                "image"
-            ],
-            "supportedOutputModalities": [
-                "text"
-            ]
+            "supportedInputModalities": ["text", "image"],
+            "supportedOutputModalities": ["text"]
         },
         {
             "id": "claude-opus-4-7",
@@ -115,22 +85,11 @@
             "max_completion_tokens": 128000,
             "thinking": {
                 "zero_allowed": true,
-                "levels": [
-                    "low",
-                    "medium",
-                    "high",
-                    "xhigh",
-                    "max"
-                ],
+                "levels": ["low", "medium", "high", "xhigh", "max"],
                 "dynamic_allowed": true
             },
-            "supportedInputModalities": [
-                "text",
-                "image"
-            ],
-            "supportedOutputModalities": [
-                "text"
-            ]
+            "supportedInputModalities": ["text", "image"],
+            "supportedOutputModalities": ["text"]
         },
         {
             "id": "claude-opus-4-5-20251101",
@@ -146,19 +105,10 @@
                 "min": 1024,
                 "max": 128000,
                 "zero_allowed": true,
-                "levels": [
-                    "low",
-                    "medium",
-                    "high"
-                ]
+                "levels": ["low", "medium", "high"]
             },
-            "supportedInputModalities": [
-                "text",
-                "image"
-            ],
-            "supportedOutputModalities": [
-                "text"
-            ]
+            "supportedInputModalities": ["text", "image"],
+            "supportedOutputModalities": ["text"]
         },
         {
             "id": "claude-opus-4-8",
@@ -172,22 +122,11 @@
             "max_completion_tokens": 128000,
             "thinking": {
                 "zero_allowed": true,
-                "levels": [
-                    "low",
-                    "medium",
-                    "high",
-                    "xhigh",
-                    "max"
-                ],
+                "levels": ["low", "medium", "high", "xhigh", "max"],
                 "dynamic_allowed": true
             },
-            "supportedInputModalities": [
-                "text",
-                "image"
-            ],
-            "supportedOutputModalities": [
-                "text"
-            ]
+            "supportedInputModalities": ["text", "image"],
+            "supportedOutputModalities": ["text"]
         },
         {
             "id": "claude-sonnet-5",
@@ -202,21 +141,10 @@
             "thinking": {
                 "zero_allowed": true,
                 "dynamic_allowed": true,
-                "levels": [
-                    "low",
-                    "medium",
-                    "high",
-                    "xhigh",
-                    "max"
-                ]
+                "levels": ["low", "medium", "high", "xhigh", "max"]
             },
-            "supportedInputModalities": [
-                "text",
-                "image"
-            ],
-            "supportedOutputModalities": [
-                "text"
-            ]
+            "supportedInputModalities": ["text", "image"],
+            "supportedOutputModalities": ["text"]
         },
         {
             "id": "claude-sonnet-5-5",
@@ -234,22 +162,11 @@
             "thinking": {
                 "zero_allowed": true,
                 "dynamic_allowed": true,
-                "levels": [
-                    "low",
-                    "medium",
-                    "high",
-                    "xhigh",
-                    "max"
-                ],
+                "levels": ["low", "medium", "high", "xhigh", "max"],
                 "disable_type": "between_tools"
             },
-            "supportedInputModalities": [
-                "text",
-                "image"
-            ],
-            "supportedOutputModalities": [
-                "text"
-            ]
+            "supportedInputModalities": ["text", "image"],
+            "supportedOutputModalities": ["text"]
         },
         {
             "id": "claude-fable-5",
@@ -258,28 +175,21 @@
             "owned_by": "anthropic",
             "type": "claude",
             "display_name": "Claude Fable 5",
-            "description":
-"Anthropic's most capable widely released model, for the most demanding reasoning and long-horizon agentic work",
+            "description": {
+                "$text": [
+                    "Anthropic's most capable widely released model, for the most demanding reasoning and ",
+                    "long-horizon agentic work"
+                ]
+            },
             "context_length": 1000000,
             "max_completion_tokens": 128000,
             "thinking": {
                 "zero_allowed": false,
-                "levels": [
-                    "low",
-                    "medium",
-                    "high",
-                    "xhigh",
-                    "max"
-                ],
+                "levels": ["low", "medium", "high", "xhigh", "max"],
                 "dynamic_allowed": true
             },
-            "supportedInputModalities": [
-                "text",
-                "image"
-            ],
-            "supportedOutputModalities": [
-                "text"
-            ]
+            "supportedInputModalities": ["text", "image"],
+            "supportedOutputModalities": ["text"]
         },
         {
             "id": "claude-opus-5",
@@ -294,21 +204,10 @@
             "thinking": {
                 "zero_allowed": true,
                 "dynamic_allowed": true,
-                "levels": [
-                    "low",
-                    "medium",
-                    "high",
-                    "xhigh",
-                    "max"
-                ]
+                "levels": ["low", "medium", "high", "xhigh", "max"]
             },
-            "supportedInputModalities": [
-                "text",
-                "image"
-            ],
-            "supportedOutputModalities": [
-                "text"
-            ],
+            "supportedInputModalities": ["text", "image"],
+            "supportedOutputModalities": ["text"],
             "native_capabilities": {
                 "web_search": true
             }
@@ -320,27 +219,22 @@
             "owned_by": "anthropic",
             "type": "claude",
             "display_name": "Claude Fable 5.1",
-            "description": "Claude Fable 5.1 extends Claude Fable 5 at the same input and output prices, with cache reads at a quarter of the cost, and brings stronger long-running agentic coding, multistep research, and document, spreadsheet, and slide work.",
+            "description": {
+                "$text": [
+                    "Claude Fable 5.1 extends Claude Fable 5 at the same input and output prices, with cache ",
+                    "reads at a quarter of the cost, and brings stronger long-running agentic coding, ",
+                    "multistep research, and document, spreadsheet, and slide work."
+                ]
+            },
             "context_length": 1000000,
             "max_completion_tokens": 128000,
             "thinking": {
                 "zero_allowed": false,
-                "levels": [
-                    "low",
-                    "medium",
-                    "high",
-                    "xhigh",
-                    "max"
-                ],
+                "levels": ["low", "medium", "high", "xhigh", "max"],
                 "dynamic_allowed": true
             },
-            "supportedInputModalities": [
-                "text",
-                "image"
-            ],
-            "supportedOutputModalities": [
-                "text"
-            ]
+            "supportedInputModalities": ["text", "image"],
+            "supportedOutputModalities": ["text"]
         },
         {
             "id": "claude-opus-5-5",
@@ -358,21 +252,10 @@
             "thinking": {
                 "zero_allowed": false,
                 "dynamic_allowed": true,
-                "levels": [
-                    "low",
-                    "medium",
-                    "high",
-                    "xhigh",
-                    "max"
-                ]
+                "levels": ["low", "medium", "high", "xhigh", "max"]
             },
-            "supportedInputModalities": [
-                "text",
-                "image"
-            ],
-            "supportedOutputModalities": [
-                "text"
-            ]
+            "supportedInputModalities": ["text", "image"],
+            "supportedOutputModalities": ["text"]
         },
         {
             "id": "claude-fable-5-2",
@@ -383,23 +266,12 @@
             "name": "claude-fable-5-2",
             "context_length": 1000000,
             "max_completion_tokens": 128000,
-            "supportedInputModalities": [
-                "text",
-                "image"
-            ],
-            "supportedOutputModalities": [
-                "text"
-            ],
+            "supportedInputModalities": ["text", "image"],
+            "supportedOutputModalities": ["text"],
             "thinking": {
                 "zero_allowed": false,
                 "dynamic_allowed": true,
-                "levels": [
-                    "low",
-                    "medium",
-                    "high",
-                    "xhigh",
-                    "max"
-                ]
+                "levels": ["low", "medium", "high", "xhigh", "max"]
             }
         },
         {
@@ -411,23 +283,12 @@
             "name": "claude-haiku-5-5",
             "context_length": 1000000,
             "max_completion_tokens": 128000,
-            "supportedInputModalities": [
-                "text",
-                "image"
-            ],
-            "supportedOutputModalities": [
-                "text"
-            ],
+            "supportedInputModalities": ["text", "image"],
+            "supportedOutputModalities": ["text"],
             "thinking": {
                 "zero_allowed": true,
                 "dynamic_allowed": true,
-                "levels": [
-                    "low",
-                    "medium",
-                    "high",
-                    "xhigh",
-                    "max"
-                ]
+                "levels": ["low", "medium", "high", "xhigh", "max"]
             }
         }
     ],
@@ -459,16 +320,8 @@
                 "zero_allowed": false,
                 "dynamic_allowed": true
             },
-            "supportedInputModalities": [
-                "text",
-                "image",
-                "audio",
-                "video",
-                "pdf"
-            ],
-            "supportedOutputModalities": [
-                "text"
-            ],
+            "supportedInputModalities": ["text", "image", "audio", "video", "pdf"],
+            "supportedOutputModalities": ["text"],
             "context_length": 1048576,
             "max_completion_tokens": 65536
         },
@@ -484,7 +337,12 @@
             "display_name": "Gemini 2.5 Flash",
             "name": "models/gemini-2.5-flash",
             "version": "001",
-            "description": "Stable version of Gemini 2.5 Flash, our mid-size multimodal model that supports up to 1 million tokens, released in June of 2025.",
+            "description": {
+                "$text": [
+                    "Stable version of Gemini 2.5 Flash, our mid-size multimodal model that supports up to 1 ",
+                    "million tokens, released in June of 2025."
+                ]
+            },
             "inputTokenLimit": 1048576,
             "outputTokenLimit": 65536,
             "supportedGenerationMethods": [
@@ -499,15 +357,8 @@
                 "zero_allowed": true,
                 "dynamic_allowed": true
             },
-            "supportedInputModalities": [
-                "text",
-                "image",
-                "audio",
-                "video"
-            ],
-            "supportedOutputModalities": [
-                "text"
-            ],
+            "supportedInputModalities": ["text", "image", "audio", "video"],
+            "supportedOutputModalities": ["text"],
             "context_length": 1048576,
             "max_completion_tokens": 65536
         },
@@ -538,16 +389,8 @@
                 "zero_allowed": true,
                 "dynamic_allowed": true
             },
-            "supportedInputModalities": [
-                "text",
-                "image",
-                "audio",
-                "video",
-                "pdf"
-            ],
-            "supportedOutputModalities": [
-                "text"
-            ],
+            "supportedInputModalities": ["text", "image", "audio", "video", "pdf"],
+            "supportedOutputModalities": ["text"],
             "context_length": 1048576,
             "max_completion_tokens": 65536
         },
@@ -577,22 +420,10 @@
                 "max": 0,
                 "zero_allowed": false,
                 "dynamic_allowed": false,
-                "levels": [
-                    "low",
-                    "medium",
-                    "high"
-                ]
+                "levels": ["low", "medium", "high"]
             },
-            "supportedInputModalities": [
-                "text",
-                "image",
-                "audio",
-                "video",
-                "pdf"
-            ],
-            "supportedOutputModalities": [
-                "text"
-            ],
+            "supportedInputModalities": ["text", "image", "audio", "video", "pdf"],
+            "supportedOutputModalities": ["text"],
             "context_length": 1048576,
             "max_completion_tokens": 65536
         },
@@ -608,8 +439,12 @@
             "display_name": "Gemini 3 Flash Preview",
             "name": "models/gemini-3-flash-preview",
             "version": "3.0",
-            "description":
-"Our most intelligent model built for speed, combining frontier intelligence with superior search and grounding.",
+            "description": {
+                "$text": [
+                    "Our most intelligent model built for speed, combining frontier intelligence with ",
+                    "superior search and grounding."
+                ]
+            },
             "inputTokenLimit": 1048576,
             "outputTokenLimit": 65536,
             "supportedGenerationMethods": [
@@ -623,23 +458,10 @@
                 "max": 0,
                 "zero_allowed": false,
                 "dynamic_allowed": false,
-                "levels": [
-                    "minimal",
-                    "low",
-                    "medium",
-                    "high"
-                ]
+                "levels": ["minimal", "low", "medium", "high"]
             },
-            "supportedInputModalities": [
-                "text",
-                "image",
-                "audio",
-                "video",
-                "pdf"
-            ],
-            "supportedOutputModalities": [
-                "text"
-            ],
+            "supportedInputModalities": ["text", "image", "audio", "video", "pdf"],
+            "supportedOutputModalities": ["text"],
             "context_length": 1048576,
             "max_completion_tokens": 65536
         },
@@ -655,8 +477,12 @@
             "display_name": "Gemini 3.5 Flash",
             "name": "models/gemini-3.5-flash",
             "version": "3.5",
-            "description":
-"Our most intelligent model built for speed, combining frontier intelligence with superior search and grounding.",
+            "description": {
+                "$text": [
+                    "Our most intelligent model built for speed, combining frontier intelligence with ",
+                    "superior search and grounding."
+                ]
+            },
             "inputTokenLimit": 1048576,
             "outputTokenLimit": 65536,
             "supportedGenerationMethods": [
@@ -670,23 +496,10 @@
                 "max": 0,
                 "zero_allowed": false,
                 "dynamic_allowed": false,
-                "levels": [
-                    "minimal",
-                    "low",
-                    "medium",
-                    "high"
-                ]
+                "levels": ["minimal", "low", "medium", "high"]
             },
-            "supportedInputModalities": [
-                "text",
-                "image",
-                "audio",
-                "video",
-                "pdf"
-            ],
-            "supportedOutputModalities": [
-                "text"
-            ],
+            "supportedInputModalities": ["text", "image", "audio", "video", "pdf"],
+            "supportedOutputModalities": ["text"],
             "context_length": 1048576,
             "max_completion_tokens": 65536
         },
@@ -716,23 +529,10 @@
                 "max": 0,
                 "zero_allowed": false,
                 "dynamic_allowed": false,
-                "levels": [
-                    "minimal",
-                    "low",
-                    "medium",
-                    "high"
-                ]
+                "levels": ["minimal", "low", "medium", "high"]
             },
-            "supportedInputModalities": [
-                "text",
-                "image",
-                "audio",
-                "video",
-                "pdf"
-            ],
-            "supportedOutputModalities": [
-                "text"
-            ],
+            "supportedInputModalities": ["text", "image", "audio", "video", "pdf"],
+            "supportedOutputModalities": ["text"],
             "context_length": 1048576,
             "max_completion_tokens": 65536
         },
@@ -762,23 +562,10 @@
                 "max": 0,
                 "zero_allowed": false,
                 "dynamic_allowed": false,
-                "levels": [
-                    "minimal",
-                    "low",
-                    "medium",
-                    "high"
-                ]
+                "levels": ["minimal", "low", "medium", "high"]
             },
-            "supportedInputModalities": [
-                "text",
-                "image",
-                "audio",
-                "video",
-                "pdf"
-            ],
-            "supportedOutputModalities": [
-                "text"
-            ],
+            "supportedInputModalities": ["text", "image", "audio", "video", "pdf"],
+            "supportedOutputModalities": ["text"],
             "context_length": 1048576,
             "max_completion_tokens": 65536
         },
@@ -801,22 +588,10 @@
                 "max": 0,
                 "zero_allowed": false,
                 "dynamic_allowed": false,
-                "levels": [
-                    "low",
-                    "medium",
-                    "high"
-                ]
+                "levels": ["low", "medium", "high"]
             },
-            "supportedInputModalities": [
-                "text",
-                "image",
-                "audio",
-                "video",
-                "pdf"
-            ],
-            "supportedOutputModalities": [
-                "text"
-            ],
+            "supportedInputModalities": ["text", "image", "audio", "video", "pdf"],
+            "supportedOutputModalities": ["text"],
             "inputTokenLimit": 1048576,
             "outputTokenLimit": 65536
         },
@@ -839,22 +614,10 @@
                 "max": 0,
                 "zero_allowed": false,
                 "dynamic_allowed": false,
-                "levels": [
-                    "low",
-                    "medium",
-                    "high"
-                ]
+                "levels": ["low", "medium", "high"]
             },
-            "supportedInputModalities": [
-                "text",
-                "image",
-                "audio",
-                "video",
-                "pdf"
-            ],
-            "supportedOutputModalities": [
-                "text"
-            ],
+            "supportedInputModalities": ["text", "image", "audio", "video", "pdf"],
+            "supportedOutputModalities": ["text"],
             "inputTokenLimit": 1048576,
             "outputTokenLimit": 65536
         },
@@ -881,21 +644,10 @@
                 "max": 0,
                 "zero_allowed": false,
                 "dynamic_allowed": false,
-                "levels": [
-                    "minimal",
-                    "high"
-                ]
+                "levels": ["minimal", "high"]
             },
-            "supportedInputModalities": [
-                "text",
-                "image",
-                "video",
-                "pdf"
-            ],
-            "supportedOutputModalities": [
-                "text",
-                "image"
-            ],
+            "supportedInputModalities": ["text", "image", "video", "pdf"],
+            "supportedOutputModalities": ["text", "image"],
             "native_capabilities": {
                 "web_search": true
             },
@@ -925,21 +677,10 @@
                 "max": 0,
                 "zero_allowed": false,
                 "dynamic_allowed": false,
-                "levels": [
-                    "minimal",
-                    "high"
-                ]
+                "levels": ["minimal", "high"]
             },
-            "supportedInputModalities": [
-                "text",
-                "image",
-                "video",
-                "pdf"
-            ],
-            "supportedOutputModalities": [
-                "text",
-                "image"
-            ],
+            "supportedInputModalities": ["text", "image", "video", "pdf"],
+            "supportedOutputModalities": ["text", "image"],
             "context_length": 65536,
             "max_completion_tokens": 4096
         },
@@ -950,16 +691,8 @@
             "type": "gemini",
             "display_name": "Gemini 4 Carbon",
             "name": "models/gemini-4-carbon",
-            "supportedInputModalities": [
-                "text",
-                "image",
-                "audio",
-                "video",
-                "pdf"
-            ],
-            "supportedOutputModalities": [
-                "text"
-            ],
+            "supportedInputModalities": ["text", "image", "audio", "video", "pdf"],
+            "supportedOutputModalities": ["text"],
             "context_length": 1048576,
             "max_completion_tokens": 32768,
             "thinking": {
@@ -967,15 +700,9 @@
                 "max": 0,
                 "zero_allowed": false,
                 "dynamic_allowed": false,
-                "levels": [
-                    "low",
-                    "medium",
-                    "high"
-                ]
+                "levels": ["low", "medium", "high"]
             },
-            "supportedGenerationMethods": [
-                "generateContent"
-            ]
+            "supportedGenerationMethods": ["generateContent"]
         },
         {
             "id": "gemini-4-argon",
@@ -984,16 +711,8 @@
             "type": "gemini",
             "display_name": "Gemini 4 Argon",
             "name": "models/gemini-4-argon",
-            "supportedInputModalities": [
-                "text",
-                "image",
-                "audio",
-                "video",
-                "pdf"
-            ],
-            "supportedOutputModalities": [
-                "text"
-            ],
+            "supportedInputModalities": ["text", "image", "audio", "video", "pdf"],
+            "supportedOutputModalities": ["text"],
             "context_length": 1048576,
             "max_completion_tokens": 32768,
             "thinking": {
@@ -1001,15 +720,9 @@
                 "max": 0,
                 "zero_allowed": false,
                 "dynamic_allowed": false,
-                "levels": [
-                    "low",
-                    "medium",
-                    "high"
-                ]
+                "levels": ["low", "medium", "high"]
             },
-            "supportedGenerationMethods": [
-                "generateContent"
-            ]
+            "supportedGenerationMethods": ["generateContent"]
         },
         {
             "id": "gemini-4-hydrogen",
@@ -1018,16 +731,8 @@
             "type": "gemini",
             "display_name": "Gemini 4 Hydrogen",
             "name": "models/gemini-4-hydrogen",
-            "supportedInputModalities": [
-                "text",
-                "image",
-                "audio",
-                "video",
-                "pdf"
-            ],
-            "supportedOutputModalities": [
-                "text"
-            ],
+            "supportedInputModalities": ["text", "image", "audio", "video", "pdf"],
+            "supportedOutputModalities": ["text"],
             "context_length": 1048576,
             "max_completion_tokens": 65536,
             "thinking": {
@@ -1035,16 +740,9 @@
                 "max": 0,
                 "zero_allowed": false,
                 "dynamic_allowed": false,
-                "levels": [
-                    "low",
-                    "medium",
-                    "high",
-                    "xhigh"
-                ]
+                "levels": ["low", "medium", "high", "xhigh"]
             },
-            "supportedGenerationMethods": [
-                "generateContent"
-            ]
+            "supportedGenerationMethods": ["generateContent"]
         },
         {
             "id": "gemini-nano-banana-2.1",
@@ -1055,30 +753,16 @@
             "name": "models/gemini-nano-banana-2.1",
             "context_length": 131072,
             "max_completion_tokens": 32768,
-            "supportedInputModalities": [
-                "text",
-                "image",
-                "video",
-                "pdf"
-            ],
-            "supportedOutputModalities": [
-                "text",
-                "image"
-            ],
+            "supportedInputModalities": ["text", "image", "video", "pdf"],
+            "supportedOutputModalities": ["text", "image"],
             "thinking": {
                 "min": 0,
                 "max": 0,
                 "zero_allowed": false,
                 "dynamic_allowed": false,
-                "levels": [
-                    "minimal",
-                    "medium",
-                    "high"
-                ]
+                "levels": ["minimal", "medium", "high"]
             },
-            "supportedGenerationMethods": [
-                "generateContent"
-            ],
+            "supportedGenerationMethods": ["generateContent"],
             "inputTokenLimit": 131072,
             "outputTokenLimit": 32768
         },
@@ -1091,27 +775,14 @@
             "name": "models/gemini-3.1-flash-lite",
             "context_length": 1048576,
             "max_completion_tokens": 65536,
-            "supportedInputModalities": [
-                "text",
-                "image",
-                "audio",
-                "video",
-                "pdf"
-            ],
-            "supportedOutputModalities": [
-                "text"
-            ],
+            "supportedInputModalities": ["text", "image", "audio", "video", "pdf"],
+            "supportedOutputModalities": ["text"],
             "thinking": {
                 "min": 0,
                 "max": 0,
                 "zero_allowed": false,
                 "dynamic_allowed": false,
-                "levels": [
-                    "minimal",
-                    "low",
-                    "medium",
-                    "high"
-                ]
+                "levels": ["minimal", "low", "medium", "high"]
             },
             "inputTokenLimit": 1048576,
             "outputTokenLimit": 65536
@@ -1125,14 +796,8 @@
             "name": "models/gemini-3-pro-image",
             "context_length": 65536,
             "max_completion_tokens": 32768,
-            "supportedInputModalities": [
-                "text",
-                "image"
-            ],
-            "supportedOutputModalities": [
-                "text",
-                "image"
-            ],
+            "supportedInputModalities": ["text", "image"],
+            "supportedOutputModalities": ["text", "image"],
             "inputTokenLimit": 65536,
             "outputTokenLimit": 32768
         },
@@ -1145,26 +810,14 @@
             "name": "models/gemini-3.1-pro-preview-customtools",
             "context_length": 1048576,
             "max_completion_tokens": 65536,
-            "supportedInputModalities": [
-                "text",
-                "image",
-                "audio",
-                "video",
-                "pdf"
-            ],
-            "supportedOutputModalities": [
-                "text"
-            ],
+            "supportedInputModalities": ["text", "image", "audio", "video", "pdf"],
+            "supportedOutputModalities": ["text"],
             "thinking": {
                 "min": 0,
                 "max": 0,
                 "zero_allowed": false,
                 "dynamic_allowed": false,
-                "levels": [
-                    "low",
-                    "medium",
-                    "high"
-                ]
+                "levels": ["low", "medium", "high"]
             },
             "inputTokenLimit": 1048576,
             "outputTokenLimit": 65536
@@ -1197,15 +850,8 @@
                 "zero_allowed": true,
                 "dynamic_allowed": true
             },
-            "supportedInputModalities": [
-                "text",
-                "image",
-                "pdf"
-            ],
-            "supportedOutputModalities": [
-                "text",
-                "image"
-            ],
+            "supportedInputModalities": ["text", "image", "pdf"],
+            "supportedOutputModalities": ["text", "image"],
             "context_length": 32768,
             "max_completion_tokens": 32768
         },
@@ -1234,20 +880,10 @@
                 "min": 128,
                 "max": 32768,
                 "dynamic_allowed": true,
-                "levels": [
-                    "low",
-                    "high"
-                ]
+                "levels": ["low", "high"]
             },
-            "supportedInputModalities": [
-                "text",
-                "image",
-                "audio",
-                "video"
-            ],
-            "supportedOutputModalities": [
-                "text"
-            ]
+            "supportedInputModalities": ["text", "image", "audio", "video"],
+            "supportedOutputModalities": ["text"]
         },
         {
             "id": "gemini-3-flash",
@@ -1261,8 +897,12 @@
             "display_name": "Gemini 3 Flash",
             "name": "models/gemini-3-flash",
             "version": "3.0",
-            "description":
-"Our most intelligent model built for speed, combining frontier intelligence with superior search and grounding.",
+            "description": {
+                "$text": [
+                    "Our most intelligent model built for speed, combining frontier intelligence with ",
+                    "superior search and grounding."
+                ]
+            },
             "inputTokenLimit": 1048576,
             "outputTokenLimit": 65536,
             "supportedGenerationMethods": [
@@ -1275,22 +915,10 @@
                 "min": 128,
                 "max": 32768,
                 "dynamic_allowed": true,
-                "levels": [
-                    "minimal",
-                    "low",
-                    "medium",
-                    "high"
-                ]
+                "levels": ["minimal", "low", "medium", "high"]
             },
-            "supportedInputModalities": [
-                "text",
-                "image",
-                "audio",
-                "video"
-            ],
-            "supportedOutputModalities": [
-                "text"
-            ]
+            "supportedInputModalities": ["text", "image", "audio", "video"],
+            "supportedOutputModalities": ["text"]
         },
         {
             "id": "gemini-3.1-pro-preview",
@@ -1318,22 +946,10 @@
                 "max": 0,
                 "zero_allowed": false,
                 "dynamic_allowed": false,
-                "levels": [
-                    "low",
-                    "medium",
-                    "high"
-                ]
+                "levels": ["low", "medium", "high"]
             },
-            "supportedInputModalities": [
-                "text",
-                "image",
-                "audio",
-                "video",
-                "pdf"
-            ],
-            "supportedOutputModalities": [
-                "text"
-            ],
+            "supportedInputModalities": ["text", "image", "audio", "video", "pdf"],
+            "supportedOutputModalities": ["text"],
             "context_length": 1048576,
             "max_completion_tokens": 65536
         },
@@ -1363,23 +979,10 @@
                 "max": 0,
                 "zero_allowed": false,
                 "dynamic_allowed": false,
-                "levels": [
-                    "minimal",
-                    "low",
-                    "medium",
-                    "high"
-                ]
+                "levels": ["minimal", "low", "medium", "high"]
             },
-            "supportedInputModalities": [
-                "text",
-                "image",
-                "audio",
-                "video",
-                "pdf"
-            ],
-            "supportedOutputModalities": [
-                "text"
-            ],
+            "supportedInputModalities": ["text", "image", "audio", "video", "pdf"],
+            "supportedOutputModalities": ["text"],
             "context_length": 1048576,
             "max_completion_tokens": 65536
         },
@@ -1409,19 +1012,10 @@
                 "max": 0,
                 "zero_allowed": false,
                 "dynamic_allowed": false,
-                "levels": [
-                    "high"
-                ]
+                "levels": ["high"]
             },
-            "supportedInputModalities": [
-                "text",
-                "image",
-                "pdf"
-            ],
-            "supportedOutputModalities": [
-                "text",
-                "image"
-            ],
+            "supportedInputModalities": ["text", "image", "pdf"],
+            "supportedOutputModalities": ["text", "image"],
             "context_length": 65536,
             "max_completion_tokens": 32768
         },
@@ -1437,8 +1031,12 @@
             "display_name": "Gemini 3.5 Flash",
             "name": "models/gemini-3.5-flash",
             "version": "3.5",
-            "description":
-"Our most intelligent model built for speed, combining frontier intelligence with superior search and grounding.",
+            "description": {
+                "$text": [
+                    "Our most intelligent model built for speed, combining frontier intelligence with ",
+                    "superior search and grounding."
+                ]
+            },
             "inputTokenLimit": 1048576,
             "outputTokenLimit": 65536,
             "supportedGenerationMethods": [
@@ -1452,23 +1050,10 @@
                 "max": 0,
                 "zero_allowed": false,
                 "dynamic_allowed": false,
-                "levels": [
-                    "minimal",
-                    "low",
-                    "medium",
-                    "high"
-                ]
+                "levels": ["minimal", "low", "medium", "high"]
             },
-            "supportedInputModalities": [
-                "text",
-                "image",
-                "audio",
-                "video",
-                "pdf"
-            ],
-            "supportedOutputModalities": [
-                "text"
-            ],
+            "supportedInputModalities": ["text", "image", "audio", "video", "pdf"],
+            "supportedOutputModalities": ["text"],
             "context_length": 1048576,
             "max_completion_tokens": 65536
         },
@@ -1497,21 +1082,10 @@
                 "min": 128,
                 "max": 32768,
                 "dynamic_allowed": true,
-                "levels": [
-                    "low",
-                    "medium",
-                    "high"
-                ]
+                "levels": ["low", "medium", "high"]
             },
-            "supportedInputModalities": [
-                "text",
-                "image",
-                "audio",
-                "video"
-            ],
-            "supportedOutputModalities": [
-                "text"
-            ]
+            "supportedInputModalities": ["text", "image", "audio", "video"],
+            "supportedOutputModalities": ["text"]
         },
         {
             "id": "gemini-3.5-flash-lite",
@@ -1539,23 +1113,10 @@
                 "max": 0,
                 "zero_allowed": false,
                 "dynamic_allowed": false,
-                "levels": [
-                    "minimal",
-                    "low",
-                    "medium",
-                    "high"
-                ]
+                "levels": ["minimal", "low", "medium", "high"]
             },
-            "supportedInputModalities": [
-                "text",
-                "image",
-                "audio",
-                "video",
-                "pdf"
-            ],
-            "supportedOutputModalities": [
-                "text"
-            ],
+            "supportedInputModalities": ["text", "image", "audio", "video", "pdf"],
+            "supportedOutputModalities": ["text"],
             "context_length": 1048576,
             "max_completion_tokens": 65536
         },
@@ -1585,23 +1146,10 @@
                 "max": 0,
                 "zero_allowed": false,
                 "dynamic_allowed": false,
-                "levels": [
-                    "minimal",
-                    "low",
-                    "medium",
-                    "high"
-                ]
+                "levels": ["minimal", "low", "medium", "high"]
             },
-            "supportedInputModalities": [
-                "text",
-                "image",
-                "audio",
-                "video",
-                "pdf"
-            ],
-            "supportedOutputModalities": [
-                "text"
-            ],
+            "supportedInputModalities": ["text", "image", "audio", "video", "pdf"],
+            "supportedOutputModalities": ["text"],
             "context_length": 1048576,
             "max_completion_tokens": 65536
         },
@@ -1623,22 +1171,10 @@
                 "max": 0,
                 "zero_allowed": false,
                 "dynamic_allowed": false,
-                "levels": [
-                    "low",
-                    "medium",
-                    "high"
-                ]
+                "levels": ["low", "medium", "high"]
             },
-            "supportedInputModalities": [
-                "text",
-                "image",
-                "audio",
-                "video",
-                "pdf"
-            ],
-            "supportedOutputModalities": [
-                "text"
-            ],
+            "supportedInputModalities": ["text", "image", "audio", "video", "pdf"],
+            "supportedOutputModalities": ["text"],
             "inputTokenLimit": 1048576,
             "outputTokenLimit": 65536
         },
@@ -1660,22 +1196,10 @@
                 "max": 0,
                 "zero_allowed": false,
                 "dynamic_allowed": false,
-                "levels": [
-                    "low",
-                    "medium",
-                    "high"
-                ]
+                "levels": ["low", "medium", "high"]
             },
-            "supportedInputModalities": [
-                "text",
-                "image",
-                "audio",
-                "video",
-                "pdf"
-            ],
-            "supportedOutputModalities": [
-                "text"
-            ],
+            "supportedInputModalities": ["text", "image", "audio", "video", "pdf"],
+            "supportedOutputModalities": ["text"],
             "inputTokenLimit": 1048576,
             "outputTokenLimit": 65536
         },
@@ -1702,21 +1226,10 @@
                 "max": 0,
                 "zero_allowed": false,
                 "dynamic_allowed": false,
-                "levels": [
-                    "minimal",
-                    "high"
-                ]
+                "levels": ["minimal", "high"]
             },
-            "supportedInputModalities": [
-                "text",
-                "image",
-                "video",
-                "pdf"
-            ],
-            "supportedOutputModalities": [
-                "text",
-                "image"
-            ],
+            "supportedInputModalities": ["text", "image", "video", "pdf"],
+            "supportedOutputModalities": ["text", "image"],
             "native_capabilities": {
                 "web_search": true
             },
@@ -1746,21 +1259,10 @@
                 "max": 0,
                 "zero_allowed": false,
                 "dynamic_allowed": false,
-                "levels": [
-                    "minimal",
-                    "high"
-                ]
+                "levels": ["minimal", "high"]
             },
-            "supportedInputModalities": [
-                "text",
-                "image",
-                "video",
-                "pdf"
-            ],
-            "supportedOutputModalities": [
-                "text",
-                "image"
-            ],
+            "supportedInputModalities": ["text", "image", "video", "pdf"],
+            "supportedOutputModalities": ["text", "image"],
             "context_length": 65536,
             "max_completion_tokens": 4096
         },
@@ -1771,26 +1273,14 @@
             "type": "gemini",
             "display_name": "Gemini 4 Carbon",
             "name": "gemini-4-carbon",
-            "supportedInputModalities": [
-                "text",
-                "image",
-                "audio",
-                "video",
-                "pdf"
-            ],
-            "supportedOutputModalities": [
-                "text"
-            ],
+            "supportedInputModalities": ["text", "image", "audio", "video", "pdf"],
+            "supportedOutputModalities": ["text"],
             "thinking": {
                 "min": 0,
                 "max": 0,
                 "zero_allowed": false,
                 "dynamic_allowed": false,
-                "levels": [
-                    "low",
-                    "medium",
-                    "high"
-                ]
+                "levels": ["low", "medium", "high"]
             },
             "context_length": 1048576,
             "max_completion_tokens": 32768
@@ -1802,26 +1292,14 @@
             "type": "gemini",
             "display_name": "Gemini 4 Argon",
             "name": "gemini-4-argon",
-            "supportedInputModalities": [
-                "text",
-                "image",
-                "audio",
-                "video",
-                "pdf"
-            ],
-            "supportedOutputModalities": [
-                "text"
-            ],
+            "supportedInputModalities": ["text", "image", "audio", "video", "pdf"],
+            "supportedOutputModalities": ["text"],
             "thinking": {
                 "min": 0,
                 "max": 0,
                 "zero_allowed": false,
                 "dynamic_allowed": false,
-                "levels": [
-                    "low",
-                    "medium",
-                    "high"
-                ]
+                "levels": ["low", "medium", "high"]
             },
             "context_length": 1048576,
             "max_completion_tokens": 32768
@@ -1833,27 +1311,14 @@
             "type": "gemini",
             "display_name": "Gemini 4 Hydrogen",
             "name": "gemini-4-hydrogen",
-            "supportedInputModalities": [
-                "text",
-                "image",
-                "audio",
-                "video",
-                "pdf"
-            ],
-            "supportedOutputModalities": [
-                "text"
-            ],
+            "supportedInputModalities": ["text", "image", "audio", "video", "pdf"],
+            "supportedOutputModalities": ["text"],
             "thinking": {
                 "min": 0,
                 "max": 0,
                 "zero_allowed": false,
                 "dynamic_allowed": false,
-                "levels": [
-                    "low",
-                    "medium",
-                    "high",
-                    "xhigh"
-                ]
+                "levels": ["low", "medium", "high", "xhigh"]
             },
             "context_length": 1048576,
             "max_completion_tokens": 65536
@@ -1867,26 +1332,14 @@
             "name": "gemini-nano-banana-2.1",
             "context_length": 131072,
             "max_completion_tokens": 32768,
-            "supportedInputModalities": [
-                "text",
-                "image",
-                "video",
-                "pdf"
-            ],
-            "supportedOutputModalities": [
-                "text",
-                "image"
-            ],
+            "supportedInputModalities": ["text", "image", "video", "pdf"],
+            "supportedOutputModalities": ["text", "image"],
             "thinking": {
                 "min": 0,
                 "max": 0,
                 "zero_allowed": false,
                 "dynamic_allowed": false,
-                "levels": [
-                    "minimal",
-                    "medium",
-                    "high"
-                ]
+                "levels": ["minimal", "medium", "high"]
             },
             "inputTokenLimit": 131072,
             "outputTokenLimit": 32768
@@ -1900,26 +1353,14 @@
             "name": "gemini-3.1-pro-preview-customtools",
             "context_length": 1048576,
             "max_completion_tokens": 65536,
-            "supportedInputModalities": [
-                "text",
-                "image",
-                "audio",
-                "video",
-                "pdf"
-            ],
-            "supportedOutputModalities": [
-                "text"
-            ],
+            "supportedInputModalities": ["text", "image", "audio", "video", "pdf"],
+            "supportedOutputModalities": ["text"],
             "thinking": {
                 "min": 0,
                 "max": 0,
                 "zero_allowed": false,
                 "dynamic_allowed": false,
-                "levels": [
-                    "low",
-                    "medium",
-                    "high"
-                ]
+                "levels": ["low", "medium", "high"]
             },
             "inputTokenLimit": 1048576,
             "outputTokenLimit": 65536
@@ -1933,27 +1374,14 @@
             "name": "gemini-3-flash-preview",
             "context_length": 1048576,
             "max_completion_tokens": 65536,
-            "supportedInputModalities": [
-                "text",
-                "image",
-                "audio",
-                "video",
-                "pdf"
-            ],
-            "supportedOutputModalities": [
-                "text"
-            ],
+            "supportedInputModalities": ["text", "image", "audio", "video", "pdf"],
+            "supportedOutputModalities": ["text"],
             "thinking": {
                 "min": 0,
                 "max": 0,
                 "zero_allowed": false,
                 "dynamic_allowed": false,
-                "levels": [
-                    "minimal",
-                    "low",
-                    "medium",
-                    "high"
-                ]
+                "levels": ["minimal", "low", "medium", "high"]
             },
             "inputTokenLimit": 1048576,
             "outputTokenLimit": 65536
@@ -1982,22 +1410,10 @@
                 "min": 128,
                 "max": 32768,
                 "dynamic_allowed": true,
-                "levels": [
-                    "minimal",
-                    "low",
-                    "medium",
-                    "high"
-                ]
+                "levels": ["minimal", "low", "medium", "high"]
             },
-            "supportedInputModalities": [
-                "text",
-                "image",
-                "audio",
-                "video"
-            ],
-            "supportedOutputModalities": [
-                "text"
-            ],
+            "supportedInputModalities": ["text", "image", "audio", "video"],
+            "supportedOutputModalities": ["text"],
             "native_capabilities": {
                 "web_search": true
             }
@@ -2028,15 +1444,8 @@
                 "max": 32768,
                 "dynamic_allowed": true
             },
-            "supportedInputModalities": [
-                "text",
-                "image",
-                "audio",
-                "video"
-            ],
-            "supportedOutputModalities": [
-                "text"
-            ]
+            "supportedInputModalities": ["text", "image", "audio", "video"],
+            "supportedOutputModalities": ["text"]
         },
         {
             "id": "gemini-2.5-flash",
@@ -2050,7 +1459,12 @@
             "display_name": "Gemini 2.5 Flash",
             "name": "models/gemini-2.5-flash",
             "version": "001",
-            "description": "Stable version of Gemini 2.5 Flash, our mid-size multimodal model that supports up to 1 million tokens, released in June of 2025.",
+            "description": {
+                "$text": [
+                    "Stable version of Gemini 2.5 Flash, our mid-size multimodal model that supports up to 1 ",
+                    "million tokens, released in June of 2025."
+                ]
+            },
             "inputTokenLimit": 1048576,
             "outputTokenLimit": 65536,
             "supportedGenerationMethods": [
@@ -2064,15 +1478,8 @@
                 "zero_allowed": true,
                 "dynamic_allowed": true
             },
-            "supportedInputModalities": [
-                "text",
-                "image",
-                "audio",
-                "video"
-            ],
-            "supportedOutputModalities": [
-                "text"
-            ]
+            "supportedInputModalities": ["text", "image", "audio", "video"],
+            "supportedOutputModalities": ["text"]
         },
         {
             "id": "gemini-2.5-flash-lite",
@@ -2100,15 +1507,8 @@
                 "zero_allowed": true,
                 "dynamic_allowed": true
             },
-            "supportedInputModalities": [
-                "text",
-                "image",
-                "audio",
-                "video"
-            ],
-            "supportedOutputModalities": [
-                "text"
-            ]
+            "supportedInputModalities": ["text", "image", "audio", "video"],
+            "supportedOutputModalities": ["text"]
         },
         {
             "id": "gemini-3.1-pro-preview",
@@ -2135,21 +1535,10 @@
                 "min": 128,
                 "max": 32768,
                 "dynamic_allowed": true,
-                "levels": [
-                    "low",
-                    "medium",
-                    "high"
-                ]
+                "levels": ["low", "medium", "high"]
             },
-            "supportedInputModalities": [
-                "text",
-                "image",
-                "audio",
-                "video"
-            ],
-            "supportedOutputModalities": [
-                "text"
-            ]
+            "supportedInputModalities": ["text", "image", "audio", "video"],
+            "supportedOutputModalities": ["text"]
         },
         {
             "id": "gemini-3-flash-preview",
@@ -2163,8 +1552,12 @@
             "display_name": "Gemini 3 Flash Preview",
             "name": "models/gemini-3-flash-preview",
             "version": "3.0",
-            "description":
-"Our most intelligent model built for speed, combining frontier intelligence with superior search and grounding.",
+            "description": {
+                "$text": [
+                    "Our most intelligent model built for speed, combining frontier intelligence with ",
+                    "superior search and grounding."
+                ]
+            },
             "inputTokenLimit": 1048576,
             "outputTokenLimit": 65536,
             "supportedGenerationMethods": [
@@ -2177,22 +1570,10 @@
                 "min": 128,
                 "max": 32768,
                 "dynamic_allowed": true,
-                "levels": [
-                    "minimal",
-                    "low",
-                    "medium",
-                    "high"
-                ]
+                "levels": ["minimal", "low", "medium", "high"]
             },
-            "supportedInputModalities": [
-                "text",
-                "image",
-                "audio",
-                "video"
-            ],
-            "supportedOutputModalities": [
-                "text"
-            ]
+            "supportedInputModalities": ["text", "image", "audio", "video"],
+            "supportedOutputModalities": ["text"]
         }
     ],
     "aistudio": [
@@ -2223,16 +1604,8 @@
                 "zero_allowed": false,
                 "dynamic_allowed": true
             },
-            "supportedInputModalities": [
-                "text",
-                "image",
-                "audio",
-                "video",
-                "pdf"
-            ],
-            "supportedOutputModalities": [
-                "text"
-            ],
+            "supportedInputModalities": ["text", "image", "audio", "video", "pdf"],
+            "supportedOutputModalities": ["text"],
             "context_length": 1048576,
             "max_completion_tokens": 65536
         },
@@ -2248,7 +1621,12 @@
             "display_name": "Gemini 2.5 Flash",
             "name": "models/gemini-2.5-flash",
             "version": "001",
-            "description": "Stable version of Gemini 2.5 Flash, our mid-size multimodal model that supports up to 1 million tokens, released in June of 2025.",
+            "description": {
+                "$text": [
+                    "Stable version of Gemini 2.5 Flash, our mid-size multimodal model that supports up to 1 ",
+                    "million tokens, released in June of 2025."
+                ]
+            },
             "inputTokenLimit": 1048576,
             "outputTokenLimit": 65536,
             "supportedGenerationMethods": [
@@ -2263,15 +1641,8 @@
                 "zero_allowed": true,
                 "dynamic_allowed": true
             },
-            "supportedInputModalities": [
-                "text",
-                "image",
-                "audio",
-                "video"
-            ],
-            "supportedOutputModalities": [
-                "text"
-            ],
+            "supportedInputModalities": ["text", "image", "audio", "video"],
+            "supportedOutputModalities": ["text"],
             "context_length": 1048576,
             "max_completion_tokens": 65536
         },
@@ -2302,16 +1673,8 @@
                 "zero_allowed": true,
                 "dynamic_allowed": true
             },
-            "supportedInputModalities": [
-                "text",
-                "image",
-                "audio",
-                "video",
-                "pdf"
-            ],
-            "supportedOutputModalities": [
-                "text"
-            ],
+            "supportedInputModalities": ["text", "image", "audio", "video", "pdf"],
+            "supportedOutputModalities": ["text"],
             "context_length": 1048576,
             "max_completion_tokens": 65536
         },
@@ -2341,22 +1704,10 @@
                 "max": 0,
                 "zero_allowed": false,
                 "dynamic_allowed": false,
-                "levels": [
-                    "low",
-                    "medium",
-                    "high"
-                ]
+                "levels": ["low", "medium", "high"]
             },
-            "supportedInputModalities": [
-                "text",
-                "image",
-                "audio",
-                "video",
-                "pdf"
-            ],
-            "supportedOutputModalities": [
-                "text"
-            ],
+            "supportedInputModalities": ["text", "image", "audio", "video", "pdf"],
+            "supportedOutputModalities": ["text"],
             "context_length": 1048576,
             "max_completion_tokens": 65536
         },
@@ -2372,8 +1723,12 @@
             "display_name": "Gemini 3 Flash Preview",
             "name": "models/gemini-3-flash-preview",
             "version": "3.0",
-            "description":
-"Our most intelligent model built for speed, combining frontier intelligence with superior search and grounding.",
+            "description": {
+                "$text": [
+                    "Our most intelligent model built for speed, combining frontier intelligence with ",
+                    "superior search and grounding."
+                ]
+            },
             "inputTokenLimit": 1048576,
             "outputTokenLimit": 65536,
             "supportedGenerationMethods": [
@@ -2387,23 +1742,10 @@
                 "max": 0,
                 "zero_allowed": false,
                 "dynamic_allowed": false,
-                "levels": [
-                    "minimal",
-                    "low",
-                    "medium",
-                    "high"
-                ]
+                "levels": ["minimal", "low", "medium", "high"]
             },
-            "supportedInputModalities": [
-                "text",
-                "image",
-                "audio",
-                "video",
-                "pdf"
-            ],
-            "supportedOutputModalities": [
-                "text"
-            ],
+            "supportedInputModalities": ["text", "image", "audio", "video", "pdf"],
+            "supportedOutputModalities": ["text"],
             "context_length": 1048576,
             "max_completion_tokens": 65536
         },
@@ -2433,15 +1775,8 @@
                 "max": 32768,
                 "dynamic_allowed": true
             },
-            "supportedInputModalities": [
-                "text",
-                "image",
-                "audio",
-                "video"
-            ],
-            "supportedOutputModalities": [
-                "text"
-            ]
+            "supportedInputModalities": ["text", "image", "audio", "video"],
+            "supportedOutputModalities": ["text"]
         },
         {
             "id": "gemini-flash-latest",
@@ -2469,15 +1804,8 @@
                 "zero_allowed": true,
                 "dynamic_allowed": true
             },
-            "supportedInputModalities": [
-                "text",
-                "image",
-                "audio",
-                "video"
-            ],
-            "supportedOutputModalities": [
-                "text"
-            ]
+            "supportedInputModalities": ["text", "image", "audio", "video"],
+            "supportedOutputModalities": ["text"]
         },
         {
             "id": "gemini-flash-lite-latest",
@@ -2506,15 +1834,8 @@
                 "zero_allowed": true,
                 "dynamic_allowed": true
             },
-            "supportedInputModalities": [
-                "text",
-                "image",
-                "audio",
-                "video"
-            ],
-            "supportedOutputModalities": [
-                "text"
-            ]
+            "supportedInputModalities": ["text", "image", "audio", "video"],
+            "supportedOutputModalities": ["text"]
         },
         {
             "id": "gemini-2.5-flash-image",
@@ -2537,14 +1858,8 @@
                 "createCachedContent",
                 "batchGenerateContent"
             ],
-            "supportedInputModalities": [
-                "text",
-                "image"
-            ],
-            "supportedOutputModalities": [
-                "text",
-                "image"
-            ],
+            "supportedInputModalities": ["text", "image"],
+            "supportedOutputModalities": ["text", "image"],
             "context_length": 65536,
             "max_completion_tokens": 32768
         },
@@ -2560,8 +1875,12 @@
             "display_name": "Gemini 3.5 Flash",
             "name": "models/gemini-3.5-flash",
             "version": "3.5",
-            "description":
-"Our most intelligent model built for speed, combining frontier intelligence with superior search and grounding.",
+            "description": {
+                "$text": [
+                    "Our most intelligent model built for speed, combining frontier intelligence with ",
+                    "superior search and grounding."
+                ]
+            },
             "inputTokenLimit": 1048576,
             "outputTokenLimit": 65536,
             "supportedGenerationMethods": [
@@ -2574,22 +1893,10 @@
                 "min": 128,
                 "max": 32768,
                 "dynamic_allowed": true,
-                "levels": [
-                    "minimal",
-                    "low",
-                    "medium",
-                    "high"
-                ]
+                "levels": ["minimal", "low", "medium", "high"]
             },
-            "supportedInputModalities": [
-                "text",
-                "image",
-                "audio",
-                "video"
-            ],
-            "supportedOutputModalities": [
-                "text"
-            ]
+            "supportedInputModalities": ["text", "image", "audio", "video"],
+            "supportedOutputModalities": ["text"]
         },
         {
             "id": "gemini-3.5-flash-lite",
@@ -2617,23 +1924,10 @@
                 "max": 0,
                 "zero_allowed": false,
                 "dynamic_allowed": false,
-                "levels": [
-                    "minimal",
-                    "low",
-                    "medium",
-                    "high"
-                ]
+                "levels": ["minimal", "low", "medium", "high"]
             },
-            "supportedInputModalities": [
-                "text",
-                "image",
-                "audio",
-                "video",
-                "pdf"
-            ],
-            "supportedOutputModalities": [
-                "text"
-            ],
+            "supportedInputModalities": ["text", "image", "audio", "video", "pdf"],
+            "supportedOutputModalities": ["text"],
             "context_length": 1048576,
             "max_completion_tokens": 65536
         },
@@ -2663,23 +1957,10 @@
                 "max": 0,
                 "zero_allowed": false,
                 "dynamic_allowed": false,
-                "levels": [
-                    "minimal",
-                    "low",
-                    "medium",
-                    "high"
-                ]
+                "levels": ["minimal", "low", "medium", "high"]
             },
-            "supportedInputModalities": [
-                "text",
-                "image",
-                "audio",
-                "video",
-                "pdf"
-            ],
-            "supportedOutputModalities": [
-                "text"
-            ],
+            "supportedInputModalities": ["text", "image", "audio", "video", "pdf"],
+            "supportedOutputModalities": ["text"],
             "context_length": 1048576,
             "max_completion_tokens": 65536
         },
@@ -2701,21 +1982,10 @@
                 "min": 128,
                 "max": 65535,
                 "dynamic_allowed": true,
-                "levels": [
-                    "low",
-                    "medium",
-                    "high"
-                ]
+                "levels": ["low", "medium", "high"]
             },
-            "supportedInputModalities": [
-                "text",
-                "image",
-                "audio",
-                "video"
-            ],
-            "supportedOutputModalities": [
-                "text"
-            ]
+            "supportedInputModalities": ["text", "image", "audio", "video"],
+            "supportedOutputModalities": ["text"]
         },
         {
             "id": "gemini-3.8-flash",
@@ -2736,22 +2006,10 @@
                 "max": 0,
                 "zero_allowed": false,
                 "dynamic_allowed": false,
-                "levels": [
-                    "low",
-                    "medium",
-                    "high"
-                ]
+                "levels": ["low", "medium", "high"]
             },
-            "supportedInputModalities": [
-                "text",
-                "image",
-                "audio",
-                "video",
-                "pdf"
-            ],
-            "supportedOutputModalities": [
-                "text"
-            ],
+            "supportedInputModalities": ["text", "image", "audio", "video", "pdf"],
+            "supportedOutputModalities": ["text"],
             "inputTokenLimit": 1048576,
             "outputTokenLimit": 65536
         },
@@ -2778,21 +2036,10 @@
                 "max": 0,
                 "zero_allowed": false,
                 "dynamic_allowed": false,
-                "levels": [
-                    "minimal",
-                    "high"
-                ]
+                "levels": ["minimal", "high"]
             },
-            "supportedInputModalities": [
-                "text",
-                "image",
-                "video",
-                "pdf"
-            ],
-            "supportedOutputModalities": [
-                "text",
-                "image"
-            ],
+            "supportedInputModalities": ["text", "image", "video", "pdf"],
+            "supportedOutputModalities": ["text", "image"],
             "native_capabilities": {
                 "web_search": true
             },
@@ -2822,21 +2069,10 @@
                 "max": 0,
                 "zero_allowed": false,
                 "dynamic_allowed": false,
-                "levels": [
-                    "minimal",
-                    "high"
-                ]
+                "levels": ["minimal", "high"]
             },
-            "supportedInputModalities": [
-                "text",
-                "image",
-                "video",
-                "pdf"
-            ],
-            "supportedOutputModalities": [
-                "text",
-                "image"
-            ],
+            "supportedInputModalities": ["text", "image", "video", "pdf"],
+            "supportedOutputModalities": ["text", "image"],
             "context_length": 65536,
             "max_completion_tokens": 4096
         },
@@ -2847,16 +2083,8 @@
             "type": "gemini",
             "display_name": "Gemini 4 Carbon",
             "name": "models/gemini-4-carbon",
-            "supportedInputModalities": [
-                "text",
-                "image",
-                "audio",
-                "video",
-                "pdf"
-            ],
-            "supportedOutputModalities": [
-                "text"
-            ],
+            "supportedInputModalities": ["text", "image", "audio", "video", "pdf"],
+            "supportedOutputModalities": ["text"],
             "context_length": 1048576,
             "max_completion_tokens": 32768,
             "thinking": {
@@ -2864,15 +2092,9 @@
                 "max": 0,
                 "zero_allowed": false,
                 "dynamic_allowed": false,
-                "levels": [
-                    "low",
-                    "medium",
-                    "high"
-                ]
+                "levels": ["low", "medium", "high"]
             },
-            "supportedGenerationMethods": [
-                "generateContent"
-            ]
+            "supportedGenerationMethods": ["generateContent"]
         },
         {
             "id": "gemini-4-argon",
@@ -2881,16 +2103,8 @@
             "type": "gemini",
             "display_name": "Gemini 4 Argon",
             "name": "models/gemini-4-argon",
-            "supportedInputModalities": [
-                "text",
-                "image",
-                "audio",
-                "video",
-                "pdf"
-            ],
-            "supportedOutputModalities": [
-                "text"
-            ],
+            "supportedInputModalities": ["text", "image", "audio", "video", "pdf"],
+            "supportedOutputModalities": ["text"],
             "context_length": 1048576,
             "max_completion_tokens": 32768,
             "thinking": {
@@ -2898,15 +2112,9 @@
                 "max": 0,
                 "zero_allowed": false,
                 "dynamic_allowed": false,
-                "levels": [
-                    "low",
-                    "medium",
-                    "high"
-                ]
+                "levels": ["low", "medium", "high"]
             },
-            "supportedGenerationMethods": [
-                "generateContent"
-            ]
+            "supportedGenerationMethods": ["generateContent"]
         },
         {
             "id": "gemini-4-hydrogen",
@@ -2915,16 +2123,8 @@
             "type": "gemini",
             "display_name": "Gemini 4 Hydrogen",
             "name": "models/gemini-4-hydrogen",
-            "supportedInputModalities": [
-                "text",
-                "image",
-                "audio",
-                "video",
-                "pdf"
-            ],
-            "supportedOutputModalities": [
-                "text"
-            ],
+            "supportedInputModalities": ["text", "image", "audio", "video", "pdf"],
+            "supportedOutputModalities": ["text"],
             "context_length": 1048576,
             "max_completion_tokens": 65536,
             "thinking": {
@@ -2932,16 +2132,9 @@
                 "max": 0,
                 "zero_allowed": false,
                 "dynamic_allowed": false,
-                "levels": [
-                    "low",
-                    "medium",
-                    "high",
-                    "xhigh"
-                ]
+                "levels": ["low", "medium", "high", "xhigh"]
             },
-            "supportedGenerationMethods": [
-                "generateContent"
-            ]
+            "supportedGenerationMethods": ["generateContent"]
         },
         {
             "id": "gemini-nano-banana-2.1",
@@ -2952,30 +2145,16 @@
             "name": "models/gemini-nano-banana-2.1",
             "context_length": 131072,
             "max_completion_tokens": 32768,
-            "supportedInputModalities": [
-                "text",
-                "image",
-                "video",
-                "pdf"
-            ],
-            "supportedOutputModalities": [
-                "text",
-                "image"
-            ],
+            "supportedInputModalities": ["text", "image", "video", "pdf"],
+            "supportedOutputModalities": ["text", "image"],
             "thinking": {
                 "min": 0,
                 "max": 0,
                 "zero_allowed": false,
                 "dynamic_allowed": false,
-                "levels": [
-                    "minimal",
-                    "medium",
-                    "high"
-                ]
+                "levels": ["minimal", "medium", "high"]
             },
-            "supportedGenerationMethods": [
-                "generateContent"
-            ],
+            "supportedGenerationMethods": ["generateContent"],
             "inputTokenLimit": 131072,
             "outputTokenLimit": 32768
         },
@@ -2988,27 +2167,14 @@
             "name": "models/gemini-3.1-flash-lite",
             "context_length": 1048576,
             "max_completion_tokens": 65536,
-            "supportedInputModalities": [
-                "text",
-                "image",
-                "audio",
-                "video",
-                "pdf"
-            ],
-            "supportedOutputModalities": [
-                "text"
-            ],
+            "supportedInputModalities": ["text", "image", "audio", "video", "pdf"],
+            "supportedOutputModalities": ["text"],
             "thinking": {
                 "min": 0,
                 "max": 0,
                 "zero_allowed": false,
                 "dynamic_allowed": false,
-                "levels": [
-                    "minimal",
-                    "low",
-                    "medium",
-                    "high"
-                ]
+                "levels": ["minimal", "low", "medium", "high"]
             },
             "inputTokenLimit": 1048576,
             "outputTokenLimit": 65536
@@ -3022,14 +2188,8 @@
             "name": "models/gemini-3-pro-image",
             "context_length": 65536,
             "max_completion_tokens": 32768,
-            "supportedInputModalities": [
-                "text",
-                "image"
-            ],
-            "supportedOutputModalities": [
-                "text",
-                "image"
-            ],
+            "supportedInputModalities": ["text", "image"],
+            "supportedOutputModalities": ["text", "image"],
             "inputTokenLimit": 65536,
             "outputTokenLimit": 32768
         }
@@ -3047,25 +2207,12 @@
             "description": "GPT-6 Luna Codex model.",
             "context_length": 272000,
             "max_completion_tokens": 128000,
-            "supported_parameters": [
-                "tools"
-            ],
+            "supported_parameters": ["tools"],
             "thinking": {
-                "levels": [
-                    "low",
-                    "medium",
-                    "high",
-                    "xhigh",
-                    "max"
-                ]
+                "levels": ["low", "medium", "high", "xhigh", "max"]
             },
-            "supportedInputModalities": [
-                "text",
-                "image"
-            ],
-            "supportedOutputModalities": [
-                "text"
-            ],
+            "supportedInputModalities": ["text", "image"],
+            "supportedOutputModalities": ["text"],
             "native_capabilities": {
                 "web_search": true
             }
@@ -3081,25 +2228,12 @@
             "description": "Balanced agentic coding model for everyday work.",
             "context_length": 272000,
             "max_completion_tokens": 128000,
-            "supported_parameters": [
-                "tools"
-            ],
+            "supported_parameters": ["tools"],
             "thinking": {
-                "levels": [
-                    "low",
-                    "medium",
-                    "high",
-                    "xhigh",
-                    "max"
-                ]
+                "levels": ["low", "medium", "high", "xhigh", "max"]
             },
-            "supportedInputModalities": [
-                "text",
-                "image"
-            ],
-            "supportedOutputModalities": [
-                "text"
-            ],
+            "supportedInputModalities": ["text", "image"],
+            "supportedOutputModalities": ["text"],
             "native_capabilities": {
                 "web_search": true
             }
@@ -3115,17 +2249,9 @@
             "description": "Fast and affordable agentic coding model.",
             "context_length": 272000,
             "max_completion_tokens": 128000,
-            "supported_parameters": [
-                "tools"
-            ],
+            "supported_parameters": ["tools"],
             "thinking": {
-                "levels": [
-                    "low",
-                    "medium",
-                    "high",
-                    "xhigh",
-                    "max"
-                ]
+                "levels": ["low", "medium", "high", "xhigh", "max"]
             },
             "config": {
                 "override_header": {
@@ -3133,13 +2259,8 @@
                     "originator": "codex-tui"
                 }
             },
-            "supportedInputModalities": [
-                "text",
-                "image"
-            ],
-            "supportedOutputModalities": [
-                "text"
-            ],
+            "supportedInputModalities": ["text", "image"],
+            "supportedOutputModalities": ["text"],
             "native_capabilities": {
                 "web_search": true
             }
@@ -3155,25 +2276,12 @@
             "description": "Automatic approval review model for Codex.",
             "context_length": 272000,
             "max_completion_tokens": 128000,
-            "supported_parameters": [
-                "tools"
-            ],
+            "supported_parameters": ["tools"],
             "thinking": {
-                "levels": [
-                    "low",
-                    "medium",
-                    "high",
-                    "xhigh",
-                    "max"
-                ]
+                "levels": ["low", "medium", "high", "xhigh", "max"]
             },
-            "supportedInputModalities": [
-                "text",
-                "image"
-            ],
-            "supportedOutputModalities": [
-                "text"
-            ],
+            "supportedInputModalities": ["text", "image"],
+            "supportedOutputModalities": ["text"],
             "native_capabilities": {
                 "web_search": true
             }
@@ -3189,25 +2297,12 @@
             "description": "GPT-6 Chat Thinking experiment",
             "context_length": 272000,
             "max_completion_tokens": 128000,
-            "supported_parameters": [
-                "tools"
-            ],
+            "supported_parameters": ["tools"],
             "thinking": {
-                "levels": [
-                    "low",
-                    "medium",
-                    "high",
-                    "xhigh",
-                    "max"
-                ]
+                "levels": ["low", "medium", "high", "xhigh", "max"]
             },
-            "supportedInputModalities": [
-                "text",
-                "image"
-            ],
-            "supportedOutputModalities": [
-                "text"
-            ],
+            "supportedInputModalities": ["text", "image"],
+            "supportedOutputModalities": ["text"],
             "native_capabilities": {
                 "web_search": true
             },
@@ -3226,25 +2321,12 @@
             "description": "Latest workhorse model for coding and everyday work.",
             "context_length": 500000,
             "max_completion_tokens": 128000,
-            "supported_parameters": [
-                "tools"
-            ],
+            "supported_parameters": ["tools"],
             "thinking": {
-                "levels": [
-                    "low",
-                    "medium",
-                    "high",
-                    "xhigh",
-                    "max"
-                ]
+                "levels": ["low", "medium", "high", "xhigh", "max"]
             },
-            "supportedInputModalities": [
-                "text",
-                "image"
-            ],
-            "supportedOutputModalities": [
-                "text"
-            ],
+            "supportedInputModalities": ["text", "image"],
+            "supportedOutputModalities": ["text"],
             "native_capabilities": {
                 "web_search": true
             },
@@ -3259,28 +2341,20 @@
             "type": "openai",
             "display_name": "GPT 6.0 Astra",
             "version": "gpt-6.0",
-            "description": "GPT-6 Astra is our most intelligent model yet, with state-of-the-art performance in computer use, browsing, software engineering, science, and professional work.",
-            "context_length": 272000,
-            "max_completion_tokens": 128000,
-            "supported_parameters": [
-                "tools"
-            ],
-            "thinking": {
-                "levels": [
-                    "low",
-                    "medium",
-                    "high",
-                    "xhigh",
-                    "max"
+            "description": {
+                "$text": [
+                    "GPT-6 Astra is our most intelligent model yet, with state-of-the-art performance in ",
+                    "computer use, browsing, software engineering, science, and professional work."
                 ]
             },
-            "supportedInputModalities": [
-                "text",
-                "image"
-            ],
-            "supportedOutputModalities": [
-                "text"
-            ],
+            "context_length": 272000,
+            "max_completion_tokens": 128000,
+            "supported_parameters": ["tools"],
+            "thinking": {
+                "levels": ["low", "medium", "high", "xhigh", "max"]
+            },
+            "supportedInputModalities": ["text", "image"],
+            "supportedOutputModalities": ["text"],
             "native_capabilities": {
                 "web_search": true
             }
@@ -3297,25 +2371,12 @@
             "description": "GPT-6 Sol Codex model.",
             "context_length": 272000,
             "max_completion_tokens": 128000,
-            "supported_parameters": [
-                "tools"
-            ],
+            "supported_parameters": ["tools"],
             "thinking": {
-                "levels": [
-                    "low",
-                    "medium",
-                    "high",
-                    "xhigh",
-                    "max"
-                ]
+                "levels": ["low", "medium", "high", "xhigh", "max"]
             },
-            "supportedInputModalities": [
-                "text",
-                "image"
-            ],
-            "supportedOutputModalities": [
-                "text"
-            ],
+            "supportedInputModalities": ["text", "image"],
+            "supportedOutputModalities": ["text"],
             "native_capabilities": {
                 "web_search": true
             }
@@ -3332,25 +2393,12 @@
             "description": "GPT-6 Luna Codex model.",
             "context_length": 272000,
             "max_completion_tokens": 128000,
-            "supported_parameters": [
-                "tools"
-            ],
+            "supported_parameters": ["tools"],
             "thinking": {
-                "levels": [
-                    "low",
-                    "medium",
-                    "high",
-                    "xhigh",
-                    "max"
-                ]
+                "levels": ["low", "medium", "high", "xhigh", "max"]
             },
-            "supportedInputModalities": [
-                "text",
-                "image"
-            ],
-            "supportedOutputModalities": [
-                "text"
-            ],
+            "supportedInputModalities": ["text", "image"],
+            "supportedOutputModalities": ["text"],
             "native_capabilities": {
                 "web_search": true
             }
@@ -3363,28 +2411,22 @@
             "type": "openai",
             "display_name": "GPT 5.6 Sol",
             "version": "gpt-5.6",
-            "description": "Our most capable model yet. GPT-5.6 Sol can tackle complex code changes, dig into research, produce polished documents, and take on your most ambitious work. Sol is highly capable at lower reasoning efforts—try starting lower, then turn it up for harder jobs.",
-            "context_length": 272000,
-            "max_completion_tokens": 128000,
-            "supported_parameters": [
-                "tools"
-            ],
-            "thinking": {
-                "levels": [
-                    "low",
-                    "medium",
-                    "high",
-                    "xhigh",
-                    "max"
+            "description": {
+                "$text": [
+                    "Our most capable model yet. GPT-5.6 Sol can tackle complex code changes, dig into ",
+                    "research, produce polished documents, and take on your most ambitious work. ",
+                    "Sol is highly capable at lower reasoning efforts—try starting lower, then turn it up ",
+                    "for harder jobs."
                 ]
             },
-            "supportedInputModalities": [
-                "text",
-                "image"
-            ],
-            "supportedOutputModalities": [
-                "text"
-            ],
+            "context_length": 272000,
+            "max_completion_tokens": 128000,
+            "supported_parameters": ["tools"],
+            "thinking": {
+                "levels": ["low", "medium", "high", "xhigh", "max"]
+            },
+            "supportedInputModalities": ["text", "image"],
+            "supportedOutputModalities": ["text"],
             "native_capabilities": {
                 "web_search": true
             }
@@ -3400,25 +2442,12 @@
             "description": "Balanced agentic coding model for everyday work.",
             "context_length": 272000,
             "max_completion_tokens": 128000,
-            "supported_parameters": [
-                "tools"
-            ],
+            "supported_parameters": ["tools"],
             "thinking": {
-                "levels": [
-                    "low",
-                    "medium",
-                    "high",
-                    "xhigh",
-                    "max"
-                ]
+                "levels": ["low", "medium", "high", "xhigh", "max"]
             },
-            "supportedInputModalities": [
-                "text",
-                "image"
-            ],
-            "supportedOutputModalities": [
-                "text"
-            ],
+            "supportedInputModalities": ["text", "image"],
+            "supportedOutputModalities": ["text"],
             "native_capabilities": {
                 "web_search": true
             }
@@ -3434,17 +2463,9 @@
             "description": "Fast and affordable agentic coding model.",
             "context_length": 272000,
             "max_completion_tokens": 128000,
-            "supported_parameters": [
-                "tools"
-            ],
+            "supported_parameters": ["tools"],
             "thinking": {
-                "levels": [
-                    "low",
-                    "medium",
-                    "high",
-                    "xhigh",
-                    "max"
-                ]
+                "levels": ["low", "medium", "high", "xhigh", "max"]
             },
             "config": {
                 "override_header": {
@@ -3452,13 +2473,8 @@
                     "originator": "codex-tui"
                 }
             },
-            "supportedInputModalities": [
-                "text",
-                "image"
-            ],
-            "supportedOutputModalities": [
-                "text"
-            ],
+            "supportedInputModalities": ["text", "image"],
+            "supportedOutputModalities": ["text"],
             "native_capabilities": {
                 "web_search": true
             }
@@ -3474,25 +2490,12 @@
             "description": "Automatic approval review model for Codex.",
             "context_length": 272000,
             "max_completion_tokens": 128000,
-            "supported_parameters": [
-                "tools"
-            ],
+            "supported_parameters": ["tools"],
             "thinking": {
-                "levels": [
-                    "low",
-                    "medium",
-                    "high",
-                    "xhigh",
-                    "max"
-                ]
+                "levels": ["low", "medium", "high", "xhigh", "max"]
             },
-            "supportedInputModalities": [
-                "text",
-                "image"
-            ],
-            "supportedOutputModalities": [
-                "text"
-            ],
+            "supportedInputModalities": ["text", "image"],
+            "supportedOutputModalities": ["text"],
             "native_capabilities": {
                 "web_search": true
             }
@@ -3507,25 +2510,12 @@
             "context_length": 272000,
             "max_completion_tokens": 128000,
             "thinking": {
-                "levels": [
-                    "low",
-                    "medium",
-                    "high",
-                    "xhigh",
-                    "max"
-                ]
+                "levels": ["low", "medium", "high", "xhigh", "max"]
             },
-            "supportedInputModalities": [
-                "text",
-                "image"
-            ],
-            "supportedOutputModalities": [
-                "text"
-            ],
+            "supportedInputModalities": ["text", "image"],
+            "supportedOutputModalities": ["text"],
             "support_configuration_update": true,
-            "supported_parameters": [
-                "tools"
-            ]
+            "supported_parameters": ["tools"]
         },
         {
             "id": "gpt-6.2-sol",
@@ -3537,25 +2527,12 @@
             "context_length": 500000,
             "max_completion_tokens": 128000,
             "thinking": {
-                "levels": [
-                    "low",
-                    "medium",
-                    "high",
-                    "xhigh",
-                    "max"
-                ]
+                "levels": ["low", "medium", "high", "xhigh", "max"]
             },
-            "supportedInputModalities": [
-                "text",
-                "image"
-            ],
-            "supportedOutputModalities": [
-                "text"
-            ],
+            "supportedInputModalities": ["text", "image"],
+            "supportedOutputModalities": ["text"],
             "support_configuration_update": true,
-            "supported_parameters": [
-                "tools"
-            ]
+            "supported_parameters": ["tools"]
         },
         {
             "id": "gpt-6.1-terra",
@@ -3567,25 +2544,12 @@
             "context_length": 500000,
             "max_completion_tokens": 128000,
             "thinking": {
-                "levels": [
-                    "low",
-                    "medium",
-                    "high",
-                    "xhigh",
-                    "max"
-                ]
+                "levels": ["low", "medium", "high", "xhigh", "max"]
             },
-            "supportedInputModalities": [
-                "text",
-                "image"
-            ],
-            "supportedOutputModalities": [
-                "text"
-            ],
+            "supportedInputModalities": ["text", "image"],
+            "supportedOutputModalities": ["text"],
             "support_configuration_update": true,
-            "supported_parameters": [
-                "tools"
-            ]
+            "supported_parameters": ["tools"]
         },
         {
             "id": "gpt-6-chat-thinking",
@@ -3598,25 +2562,12 @@
             "description": "GPT-6 Chat Thinking experiment",
             "context_length": 272000,
             "max_completion_tokens": 128000,
-            "supported_parameters": [
-                "tools"
-            ],
+            "supported_parameters": ["tools"],
             "thinking": {
-                "levels": [
-                    "low",
-                    "medium",
-                    "high",
-                    "xhigh",
-                    "max"
-                ]
+                "levels": ["low", "medium", "high", "xhigh", "max"]
             },
-            "supportedInputModalities": [
-                "text",
-                "image"
-            ],
-            "supportedOutputModalities": [
-                "text"
-            ],
+            "supportedInputModalities": ["text", "image"],
+            "supportedOutputModalities": ["text"],
             "native_capabilities": {
                 "web_search": true
             },
@@ -3635,25 +2586,12 @@
             "description": "Latest workhorse model for coding and everyday work.",
             "context_length": 500000,
             "max_completion_tokens": 128000,
-            "supported_parameters": [
-                "tools"
-            ],
+            "supported_parameters": ["tools"],
             "thinking": {
-                "levels": [
-                    "low",
-                    "medium",
-                    "high",
-                    "xhigh",
-                    "max"
-                ]
+                "levels": ["low", "medium", "high", "xhigh", "max"]
             },
-            "supportedInputModalities": [
-                "text",
-                "image"
-            ],
-            "supportedOutputModalities": [
-                "text"
-            ],
+            "supportedInputModalities": ["text", "image"],
+            "supportedOutputModalities": ["text"],
             "native_capabilities": {
                 "web_search": true
             },
@@ -3668,28 +2606,20 @@
             "type": "openai",
             "display_name": "GPT 6.0 Astra",
             "version": "gpt-6.0",
-            "description": "GPT-6 Astra is our most intelligent model yet, with state-of-the-art performance in computer use, browsing, software engineering, science, and professional work.",
-            "context_length": 272000,
-            "max_completion_tokens": 128000,
-            "supported_parameters": [
-                "tools"
-            ],
-            "thinking": {
-                "levels": [
-                    "low",
-                    "medium",
-                    "high",
-                    "xhigh",
-                    "max"
+            "description": {
+                "$text": [
+                    "GPT-6 Astra is our most intelligent model yet, with state-of-the-art performance in ",
+                    "computer use, browsing, software engineering, science, and professional work."
                 ]
             },
-            "supportedInputModalities": [
-                "text",
-                "image"
-            ],
-            "supportedOutputModalities": [
-                "text"
-            ],
+            "context_length": 272000,
+            "max_completion_tokens": 128000,
+            "supported_parameters": ["tools"],
+            "thinking": {
+                "levels": ["low", "medium", "high", "xhigh", "max"]
+            },
+            "supportedInputModalities": ["text", "image"],
+            "supportedOutputModalities": ["text"],
             "native_capabilities": {
                 "web_search": true
             }
@@ -3706,25 +2636,12 @@
             "description": "GPT-6 Sol Codex model.",
             "context_length": 272000,
             "max_completion_tokens": 128000,
-            "supported_parameters": [
-                "tools"
-            ],
+            "supported_parameters": ["tools"],
             "thinking": {
-                "levels": [
-                    "low",
-                    "medium",
-                    "high",
-                    "xhigh",
-                    "max"
-                ]
+                "levels": ["low", "medium", "high", "xhigh", "max"]
             },
-            "supportedInputModalities": [
-                "text",
-                "image"
-            ],
-            "supportedOutputModalities": [
-                "text"
-            ],
+            "supportedInputModalities": ["text", "image"],
+            "supportedOutputModalities": ["text"],
             "native_capabilities": {
                 "web_search": true
             }
@@ -3741,25 +2658,12 @@
             "description": "GPT-6 Luna Codex model.",
             "context_length": 272000,
             "max_completion_tokens": 128000,
-            "supported_parameters": [
-                "tools"
-            ],
+            "supported_parameters": ["tools"],
             "thinking": {
-                "levels": [
-                    "low",
-                    "medium",
-                    "high",
-                    "xhigh",
-                    "max"
-                ]
+                "levels": ["low", "medium", "high", "xhigh", "max"]
             },
-            "supportedInputModalities": [
-                "text",
-                "image"
-            ],
-            "supportedOutputModalities": [
-                "text"
-            ],
+            "supportedInputModalities": ["text", "image"],
+            "supportedOutputModalities": ["text"],
             "native_capabilities": {
                 "web_search": true
             }
@@ -3772,28 +2676,22 @@
             "type": "openai",
             "display_name": "GPT 5.6 Sol",
             "version": "gpt-5.6",
-            "description": "Our most capable model yet. GPT-5.6 Sol can tackle complex code changes, dig into research, produce polished documents, and take on your most ambitious work. Sol is highly capable at lower reasoning efforts—try starting lower, then turn it up for harder jobs.",
-            "context_length": 272000,
-            "max_completion_tokens": 128000,
-            "supported_parameters": [
-                "tools"
-            ],
-            "thinking": {
-                "levels": [
-                    "low",
-                    "medium",
-                    "high",
-                    "xhigh",
-                    "max"
+            "description": {
+                "$text": [
+                    "Our most capable model yet. GPT-5.6 Sol can tackle complex code changes, dig into ",
+                    "research, produce polished documents, and take on your most ambitious work. ",
+                    "Sol is highly capable at lower reasoning efforts—try starting lower, then turn it up ",
+                    "for harder jobs."
                 ]
             },
-            "supportedInputModalities": [
-                "text",
-                "image"
-            ],
-            "supportedOutputModalities": [
-                "text"
-            ],
+            "context_length": 272000,
+            "max_completion_tokens": 128000,
+            "supported_parameters": ["tools"],
+            "thinking": {
+                "levels": ["low", "medium", "high", "xhigh", "max"]
+            },
+            "supportedInputModalities": ["text", "image"],
+            "supportedOutputModalities": ["text"],
             "native_capabilities": {
                 "web_search": true
             }
@@ -3809,25 +2707,12 @@
             "description": "Balanced agentic coding model for everyday work.",
             "context_length": 272000,
             "max_completion_tokens": 128000,
-            "supported_parameters": [
-                "tools"
-            ],
+            "supported_parameters": ["tools"],
             "thinking": {
-                "levels": [
-                    "low",
-                    "medium",
-                    "high",
-                    "xhigh",
-                    "max"
-                ]
+                "levels": ["low", "medium", "high", "xhigh", "max"]
             },
-            "supportedInputModalities": [
-                "text",
-                "image"
-            ],
-            "supportedOutputModalities": [
-                "text"
-            ],
+            "supportedInputModalities": ["text", "image"],
+            "supportedOutputModalities": ["text"],
             "native_capabilities": {
                 "web_search": true
             }
@@ -3843,17 +2728,9 @@
             "description": "Fast and affordable agentic coding model.",
             "context_length": 272000,
             "max_completion_tokens": 128000,
-            "supported_parameters": [
-                "tools"
-            ],
+            "supported_parameters": ["tools"],
             "thinking": {
-                "levels": [
-                    "low",
-                    "medium",
-                    "high",
-                    "xhigh",
-                    "max"
-                ]
+                "levels": ["low", "medium", "high", "xhigh", "max"]
             },
             "config": {
                 "override_header": {
@@ -3861,13 +2738,8 @@
                     "originator": "codex-tui"
                 }
             },
-            "supportedInputModalities": [
-                "text",
-                "image"
-            ],
-            "supportedOutputModalities": [
-                "text"
-            ],
+            "supportedInputModalities": ["text", "image"],
+            "supportedOutputModalities": ["text"],
             "native_capabilities": {
                 "web_search": true
             }
@@ -3883,25 +2755,12 @@
             "description": "Automatic approval review model for Codex.",
             "context_length": 272000,
             "max_completion_tokens": 128000,
-            "supported_parameters": [
-                "tools"
-            ],
+            "supported_parameters": ["tools"],
             "thinking": {
-                "levels": [
-                    "low",
-                    "medium",
-                    "high",
-                    "xhigh",
-                    "max"
-                ]
+                "levels": ["low", "medium", "high", "xhigh", "max"]
             },
-            "supportedInputModalities": [
-                "text",
-                "image"
-            ],
-            "supportedOutputModalities": [
-                "text"
-            ],
+            "supportedInputModalities": ["text", "image"],
+            "supportedOutputModalities": ["text"],
             "native_capabilities": {
                 "web_search": true
             }
@@ -3916,25 +2775,12 @@
             "context_length": 272000,
             "max_completion_tokens": 128000,
             "thinking": {
-                "levels": [
-                    "low",
-                    "medium",
-                    "high",
-                    "xhigh",
-                    "max"
-                ]
+                "levels": ["low", "medium", "high", "xhigh", "max"]
             },
-            "supportedInputModalities": [
-                "text",
-                "image"
-            ],
-            "supportedOutputModalities": [
-                "text"
-            ],
+            "supportedInputModalities": ["text", "image"],
+            "supportedOutputModalities": ["text"],
             "support_configuration_update": true,
-            "supported_parameters": [
-                "tools"
-            ]
+            "supported_parameters": ["tools"]
         },
         {
             "id": "gpt-6.2-sol",
@@ -3946,25 +2792,12 @@
             "context_length": 500000,
             "max_completion_tokens": 128000,
             "thinking": {
-                "levels": [
-                    "low",
-                    "medium",
-                    "high",
-                    "xhigh",
-                    "max"
-                ]
+                "levels": ["low", "medium", "high", "xhigh", "max"]
             },
-            "supportedInputModalities": [
-                "text",
-                "image"
-            ],
-            "supportedOutputModalities": [
-                "text"
-            ],
+            "supportedInputModalities": ["text", "image"],
+            "supportedOutputModalities": ["text"],
             "support_configuration_update": true,
-            "supported_parameters": [
-                "tools"
-            ]
+            "supported_parameters": ["tools"]
         },
         {
             "id": "gpt-6.1-terra",
@@ -3976,25 +2809,12 @@
             "context_length": 500000,
             "max_completion_tokens": 128000,
             "thinking": {
-                "levels": [
-                    "low",
-                    "medium",
-                    "high",
-                    "xhigh",
-                    "max"
-                ]
+                "levels": ["low", "medium", "high", "xhigh", "max"]
             },
-            "supportedInputModalities": [
-                "text",
-                "image"
-            ],
-            "supportedOutputModalities": [
-                "text"
-            ],
+            "supportedInputModalities": ["text", "image"],
+            "supportedOutputModalities": ["text"],
             "support_configuration_update": true,
-            "supported_parameters": [
-                "tools"
-            ]
+            "supported_parameters": ["tools"]
         },
         {
             "id": "gpt-6-chat-thinking",
@@ -4007,25 +2827,12 @@
             "description": "GPT-6 Chat Thinking experiment",
             "context_length": 272000,
             "max_completion_tokens": 128000,
-            "supported_parameters": [
-                "tools"
-            ],
+            "supported_parameters": ["tools"],
             "thinking": {
-                "levels": [
-                    "low",
-                    "medium",
-                    "high",
-                    "xhigh",
-                    "max"
-                ]
+                "levels": ["low", "medium", "high", "xhigh", "max"]
             },
-            "supportedInputModalities": [
-                "text",
-                "image"
-            ],
-            "supportedOutputModalities": [
-                "text"
-            ],
+            "supportedInputModalities": ["text", "image"],
+            "supportedOutputModalities": ["text"],
             "native_capabilities": {
                 "web_search": true
             },
@@ -4044,25 +2851,12 @@
             "description": "Latest workhorse model for coding and everyday work.",
             "context_length": 500000,
             "max_completion_tokens": 128000,
-            "supported_parameters": [
-                "tools"
-            ],
+            "supported_parameters": ["tools"],
             "thinking": {
-                "levels": [
-                    "low",
-                    "medium",
-                    "high",
-                    "xhigh",
-                    "max"
-                ]
+                "levels": ["low", "medium", "high", "xhigh", "max"]
             },
-            "supportedInputModalities": [
-                "text",
-                "image"
-            ],
-            "supportedOutputModalities": [
-                "text"
-            ],
+            "supportedInputModalities": ["text", "image"],
+            "supportedOutputModalities": ["text"],
             "native_capabilities": {
                 "web_search": true
             },
@@ -4077,28 +2871,20 @@
             "type": "openai",
             "display_name": "GPT 6.0 Astra",
             "version": "gpt-6.0",
-            "description": "GPT-6 Astra is our most intelligent model yet, with state-of-the-art performance in computer use, browsing, software engineering, science, and professional work.",
-            "context_length": 272000,
-            "max_completion_tokens": 128000,
-            "supported_parameters": [
-                "tools"
-            ],
-            "thinking": {
-                "levels": [
-                    "low",
-                    "medium",
-                    "high",
-                    "xhigh",
-                    "max"
+            "description": {
+                "$text": [
+                    "GPT-6 Astra is our most intelligent model yet, with state-of-the-art performance in ",
+                    "computer use, browsing, software engineering, science, and professional work."
                 ]
             },
-            "supportedInputModalities": [
-                "text",
-                "image"
-            ],
-            "supportedOutputModalities": [
-                "text"
-            ],
+            "context_length": 272000,
+            "max_completion_tokens": 128000,
+            "supported_parameters": ["tools"],
+            "thinking": {
+                "levels": ["low", "medium", "high", "xhigh", "max"]
+            },
+            "supportedInputModalities": ["text", "image"],
+            "supportedOutputModalities": ["text"],
             "native_capabilities": {
                 "web_search": true
             }
@@ -4115,25 +2901,12 @@
             "description": "GPT-6 Sol Codex model.",
             "context_length": 272000,
             "max_completion_tokens": 128000,
-            "supported_parameters": [
-                "tools"
-            ],
+            "supported_parameters": ["tools"],
             "thinking": {
-                "levels": [
-                    "low",
-                    "medium",
-                    "high",
-                    "xhigh",
-                    "max"
-                ]
+                "levels": ["low", "medium", "high", "xhigh", "max"]
             },
-            "supportedInputModalities": [
-                "text",
-                "image"
-            ],
-            "supportedOutputModalities": [
-                "text"
-            ],
+            "supportedInputModalities": ["text", "image"],
+            "supportedOutputModalities": ["text"],
             "native_capabilities": {
                 "web_search": true
             }
@@ -4150,25 +2923,12 @@
             "description": "GPT-6 Luna Codex model.",
             "context_length": 272000,
             "max_completion_tokens": 128000,
-            "supported_parameters": [
-                "tools"
-            ],
+            "supported_parameters": ["tools"],
             "thinking": {
-                "levels": [
-                    "low",
-                    "medium",
-                    "high",
-                    "xhigh",
-                    "max"
-                ]
+                "levels": ["low", "medium", "high", "xhigh", "max"]
             },
-            "supportedInputModalities": [
-                "text",
-                "image"
-            ],
-            "supportedOutputModalities": [
-                "text"
-            ],
+            "supportedInputModalities": ["text", "image"],
+            "supportedOutputModalities": ["text"],
             "native_capabilities": {
                 "web_search": true
             }
@@ -4181,28 +2941,22 @@
             "type": "openai",
             "display_name": "GPT 5.6 Sol",
             "version": "gpt-5.6",
-            "description": "Our most capable model yet. GPT-5.6 Sol can tackle complex code changes, dig into research, produce polished documents, and take on your most ambitious work. Sol is highly capable at lower reasoning efforts—try starting lower, then turn it up for harder jobs.",
-            "context_length": 272000,
-            "max_completion_tokens": 128000,
-            "supported_parameters": [
-                "tools"
-            ],
-            "thinking": {
-                "levels": [
-                    "low",
-                    "medium",
-                    "high",
-                    "xhigh",
-                    "max"
+            "description": {
+                "$text": [
+                    "Our most capable model yet. GPT-5.6 Sol can tackle complex code changes, dig into ",
+                    "research, produce polished documents, and take on your most ambitious work. ",
+                    "Sol is highly capable at lower reasoning efforts—try starting lower, then turn it up ",
+                    "for harder jobs."
                 ]
             },
-            "supportedInputModalities": [
-                "text",
-                "image"
-            ],
-            "supportedOutputModalities": [
-                "text"
-            ],
+            "context_length": 272000,
+            "max_completion_tokens": 128000,
+            "supported_parameters": ["tools"],
+            "thinking": {
+                "levels": ["low", "medium", "high", "xhigh", "max"]
+            },
+            "supportedInputModalities": ["text", "image"],
+            "supportedOutputModalities": ["text"],
             "native_capabilities": {
                 "web_search": true
             }
@@ -4218,25 +2972,12 @@
             "description": "Balanced agentic coding model for everyday work.",
             "context_length": 272000,
             "max_completion_tokens": 128000,
-            "supported_parameters": [
-                "tools"
-            ],
+            "supported_parameters": ["tools"],
             "thinking": {
-                "levels": [
-                    "low",
-                    "medium",
-                    "high",
-                    "xhigh",
-                    "max"
-                ]
+                "levels": ["low", "medium", "high", "xhigh", "max"]
             },
-            "supportedInputModalities": [
-                "text",
-                "image"
-            ],
-            "supportedOutputModalities": [
-                "text"
-            ],
+            "supportedInputModalities": ["text", "image"],
+            "supportedOutputModalities": ["text"],
             "native_capabilities": {
                 "web_search": true
             }
@@ -4252,17 +2993,9 @@
             "description": "Fast and affordable agentic coding model.",
             "context_length": 272000,
             "max_completion_tokens": 128000,
-            "supported_parameters": [
-                "tools"
-            ],
+            "supported_parameters": ["tools"],
             "thinking": {
-                "levels": [
-                    "low",
-                    "medium",
-                    "high",
-                    "xhigh",
-                    "max"
-                ]
+                "levels": ["low", "medium", "high", "xhigh", "max"]
             },
             "config": {
                 "override_header": {
@@ -4270,13 +3003,8 @@
                     "originator": "codex-tui"
                 }
             },
-            "supportedInputModalities": [
-                "text",
-                "image"
-            ],
-            "supportedOutputModalities": [
-                "text"
-            ],
+            "supportedInputModalities": ["text", "image"],
+            "supportedOutputModalities": ["text"],
             "native_capabilities": {
                 "web_search": true
             }
@@ -4292,25 +3020,12 @@
             "description": "Automatic approval review model for Codex.",
             "context_length": 272000,
             "max_completion_tokens": 128000,
-            "supported_parameters": [
-                "tools"
-            ],
+            "supported_parameters": ["tools"],
             "thinking": {
-                "levels": [
-                    "low",
-                    "medium",
-                    "high",
-                    "xhigh",
-                    "max"
-                ]
+                "levels": ["low", "medium", "high", "xhigh", "max"]
             },
-            "supportedInputModalities": [
-                "text",
-                "image"
-            ],
-            "supportedOutputModalities": [
-                "text"
-            ],
+            "supportedInputModalities": ["text", "image"],
+            "supportedOutputModalities": ["text"],
             "native_capabilities": {
                 "web_search": true
             }
@@ -4325,25 +3040,12 @@
             "context_length": 272000,
             "max_completion_tokens": 128000,
             "thinking": {
-                "levels": [
-                    "low",
-                    "medium",
-                    "high",
-                    "xhigh",
-                    "max"
-                ]
+                "levels": ["low", "medium", "high", "xhigh", "max"]
             },
-            "supportedInputModalities": [
-                "text",
-                "image"
-            ],
-            "supportedOutputModalities": [
-                "text"
-            ],
+            "supportedInputModalities": ["text", "image"],
+            "supportedOutputModalities": ["text"],
             "support_configuration_update": true,
-            "supported_parameters": [
-                "tools"
-            ]
+            "supported_parameters": ["tools"]
         },
         {
             "id": "gpt-6.2-sol",
@@ -4355,25 +3057,12 @@
             "context_length": 500000,
             "max_completion_tokens": 128000,
             "thinking": {
-                "levels": [
-                    "low",
-                    "medium",
-                    "high",
-                    "xhigh",
-                    "max"
-                ]
+                "levels": ["low", "medium", "high", "xhigh", "max"]
             },
-            "supportedInputModalities": [
-                "text",
-                "image"
-            ],
-            "supportedOutputModalities": [
-                "text"
-            ],
+            "supportedInputModalities": ["text", "image"],
+            "supportedOutputModalities": ["text"],
             "support_configuration_update": true,
-            "supported_parameters": [
-                "tools"
-            ]
+            "supported_parameters": ["tools"]
         },
         {
             "id": "gpt-6.1-terra",
@@ -4385,25 +3074,12 @@
             "context_length": 500000,
             "max_completion_tokens": 128000,
             "thinking": {
-                "levels": [
-                    "low",
-                    "medium",
-                    "high",
-                    "xhigh",
-                    "max"
-                ]
+                "levels": ["low", "medium", "high", "xhigh", "max"]
             },
-            "supportedInputModalities": [
-                "text",
-                "image"
-            ],
-            "supportedOutputModalities": [
-                "text"
-            ],
+            "supportedInputModalities": ["text", "image"],
+            "supportedOutputModalities": ["text"],
             "support_configuration_update": true,
-            "supported_parameters": [
-                "tools"
-            ]
+            "supported_parameters": ["tools"]
         },
         {
             "id": "gpt-6-chat-thinking",
@@ -4416,25 +3092,12 @@
             "description": "GPT-6 Chat Thinking experiment",
             "context_length": 272000,
             "max_completion_tokens": 128000,
-            "supported_parameters": [
-                "tools"
-            ],
+            "supported_parameters": ["tools"],
             "thinking": {
-                "levels": [
-                    "low",
-                    "medium",
-                    "high",
-                    "xhigh",
-                    "max"
-                ]
+                "levels": ["low", "medium", "high", "xhigh", "max"]
             },
-            "supportedInputModalities": [
-                "text",
-                "image"
-            ],
-            "supportedOutputModalities": [
-                "text"
-            ],
+            "supportedInputModalities": ["text", "image"],
+            "supportedOutputModalities": ["text"],
             "native_capabilities": {
                 "web_search": true
             },
@@ -4451,20 +3114,9 @@
             "display_name": "Qwen 3.7 Max",
             "version": "3.7",
             "description": "Qwen Code OAuth model alias for Qwen 3.7 Max with vision input.",
-            "supported_parameters": [
-                "temperature",
-                "top_p",
-                "max_tokens",
-                "stream",
-                "stop"
-            ],
-            "supportedInputModalities": [
-                "text",
-                "image"
-            ],
-            "supportedOutputModalities": [
-                "text"
-            ]
+            "supported_parameters": ["temperature", "top_p", "max_tokens", "stream", "stop"],
+            "supportedInputModalities": ["text", "image"],
+            "supportedOutputModalities": ["text"]
         }
     ],
     "iflow": [],
@@ -4479,12 +3131,8 @@
             "description": "Kimi K2 - Moonshot AI's flagship coding model",
             "context_length": 131072,
             "max_completion_tokens": 32768,
-            "supportedInputModalities": [
-                "text"
-            ],
-            "supportedOutputModalities": [
-                "text"
-            ]
+            "supportedInputModalities": ["text"],
+            "supportedOutputModalities": ["text"]
         },
         {
             "id": "kimi-k2-thinking",
@@ -4498,17 +3146,10 @@
             "max_completion_tokens": 32768,
             "thinking": {
                 "zero_allowed": true,
-                "levels": [
-                    "low",
-                    "high"
-                ]
+                "levels": ["low", "high"]
             },
-            "supportedInputModalities": [
-                "text"
-            ],
-            "supportedOutputModalities": [
-                "text"
-            ]
+            "supportedInputModalities": ["text"],
+            "supportedOutputModalities": ["text"]
         },
         {
             "id": "kimi-k2.5",
@@ -4517,24 +3158,20 @@
             "owned_by": "moonshot",
             "type": "kimi",
             "display_name": "Kimi K2.5",
-            "description": "Kimi K2.5 - Native multimodal agentic model with text, image, and video input; supports thinking and non-thinking modes",
+            "description": {
+                "$text": [
+                    "Kimi K2.5 - Native multimodal agentic model with text, image, and video input; supports ",
+                    "thinking and non-thinking modes"
+                ]
+            },
             "context_length": 262144,
             "max_completion_tokens": 32768,
             "thinking": {
                 "zero_allowed": true,
-                "levels": [
-                    "low",
-                    "high"
-                ]
+                "levels": ["low", "high"]
             },
-            "supportedInputModalities": [
-                "text",
-                "image",
-                "video"
-            ],
-            "supportedOutputModalities": [
-                "text"
-            ]
+            "supportedInputModalities": ["text", "image", "video"],
+            "supportedOutputModalities": ["text"]
         },
         {
             "id": "kimi-k2.6",
@@ -4543,24 +3180,20 @@
             "owned_by": "moonshot",
             "type": "kimi",
             "display_name": "Kimi K2.6",
-            "description": "Kimi K2.6 - Native multimodal agentic model with stronger long-horizon agentic coding, long-context reasoning, and preserved thinking support",
+            "description": {
+                "$text": [
+                    "Kimi K2.6 - Native multimodal agentic model with stronger long-horizon agentic coding, ",
+                    "long-context reasoning, and preserved thinking support"
+                ]
+            },
             "context_length": 262144,
             "max_completion_tokens": 65536,
             "thinking": {
                 "zero_allowed": true,
-                "levels": [
-                    "low",
-                    "high"
-                ]
+                "levels": ["low", "high"]
             },
-            "supportedInputModalities": [
-                "text",
-                "image",
-                "video"
-            ],
-            "supportedOutputModalities": [
-                "text"
-            ]
+            "supportedInputModalities": ["text", "image", "video"],
+            "supportedOutputModalities": ["text"]
         },
         {
             "id": "kimi-k2.7-code",
@@ -4574,20 +3207,10 @@
             "max_completion_tokens": 65536,
             "thinking": {
                 "zero_allowed": true,
-                "levels": [
-                    "low",
-                    "high",
-                    "max"
-                ]
+                "levels": ["low", "high", "max"]
             },
-            "supportedInputModalities": [
-                "text",
-                "image",
-                "video"
-            ],
-            "supportedOutputModalities": [
-                "text"
-            ]
+            "supportedInputModalities": ["text", "image", "video"],
+            "supportedOutputModalities": ["text"]
         },
         {
             "id": "kimi-k2.7-code-highspeed",
@@ -4596,21 +3219,19 @@
             "owned_by": "moonshot",
             "type": "kimi",
             "display_name": "Kimi K2.7 Code HighSpeed",
-            "description":
-            "Kimi K2.7 Code HighSpeed - Same capabilities as Kimi K2.7 Code with higher output speed (~180 tokens/s)",
+            "description": {
+                "$text": [
+                    "Kimi K2.7 Code HighSpeed - Same capabilities as Kimi K2.7 Code with higher output speed ",
+                    "(~180 tokens/s)"
+                ]
+            },
             "context_length": 262144,
             "max_completion_tokens": 65536,
             "thinking": {
                 "zero_allowed": true
             },
-            "supportedInputModalities": [
-                "text",
-                "image",
-                "video"
-            ],
-            "supportedOutputModalities": [
-                "text"
-            ]
+            "supportedInputModalities": ["text", "image", "video"],
+            "supportedOutputModalities": ["text"]
         },
         {
             "id": "kimi-k2.8",
@@ -4619,26 +3240,20 @@
             "owned_by": "moonshot",
             "type": "kimi",
             "display_name": "Kimi K2.8 Preview",
-            "description":
-                "Kimi K2.8 Preview - Lightweight coding and agent model with near-K3 performance and 1M context window",
+            "description": {
+                "$text": [
+                    "Kimi K2.8 Preview - Lightweight coding and agent model with near-K3 performance and 1M ",
+                    "context window"
+                ]
+            },
             "context_length": 1048576,
             "max_completion_tokens": 65536,
             "thinking": {
                 "zero_allowed": true,
-                "levels": [
-                    "low",
-                    "high",
-                    "max"
-                ]
+                "levels": ["low", "high", "max"]
             },
-            "supportedInputModalities": [
-                "text",
-                "image",
-                "video"
-            ],
-            "supportedOutputModalities": [
-                "text"
-            ]
+            "supportedInputModalities": ["text", "image", "video"],
+            "supportedOutputModalities": ["text"]
         },
         {
             "id": "kimi-k2.8-code",
@@ -4647,26 +3262,20 @@
             "owned_by": "moonshot",
             "type": "kimi",
             "display_name": "Kimi K2.8 Code Preview",
-            "description":
-"Kimi K2.8 Code Preview - Lightweight coding and agent model with near-K3 performance and 1M context window",
+            "description": {
+                "$text": [
+                    "Kimi K2.8 Code Preview - Lightweight coding and agent model with near-K3 performance ",
+                    "and 1M context window"
+                ]
+            },
             "context_length": 1048576,
             "max_completion_tokens": 65536,
             "thinking": {
                 "zero_allowed": true,
-                "levels": [
-                    "low",
-                    "high",
-                    "max"
-                ]
+                "levels": ["low", "high", "max"]
             },
-            "supportedInputModalities": [
-                "text",
-                "image",
-                "video"
-            ],
-            "supportedOutputModalities": [
-                "text"
-            ]
+            "supportedInputModalities": ["text", "image", "video"],
+            "supportedOutputModalities": ["text"]
         },
         {
             "id": "kimi-k3-256k",
@@ -4675,24 +3284,20 @@
             "owned_by": "moonshot",
             "type": "kimi",
             "display_name": "Kimi K3 256K",
-            "description": "Kimi K3 256K - 256K context version of Kimi K3 delivering the same results within 256K context at reduced quota consumption; supports image input only (no video)",
+            "description": {
+                "$text": [
+                    "Kimi K3 256K - 256K context version of Kimi K3 delivering the same results within 256K ",
+                    "context at reduced quota consumption; supports image input only (no video)"
+                ]
+            },
             "context_length": 262144,
             "max_completion_tokens": 65536,
             "thinking": {
                 "zero_allowed": true,
-                "levels": [
-                    "low",
-                    "high",
-                    "max"
-                ]
+                "levels": ["low", "high", "max"]
             },
-            "supportedInputModalities": [
-                "text",
-                "image"
-            ],
-            "supportedOutputModalities": [
-                "text"
-            ]
+            "supportedInputModalities": ["text", "image"],
+            "supportedOutputModalities": ["text"]
         },
         {
             "id": "kimi-k3",
@@ -4706,20 +3311,10 @@
             "max_completion_tokens": 65536,
             "thinking": {
                 "zero_allowed": true,
-                "levels": [
-                    "low",
-                    "high",
-                    "max"
-                ]
+                "levels": ["low", "high", "max"]
             },
-            "supportedInputModalities": [
-                "text",
-                "image",
-                "video"
-            ],
-            "supportedOutputModalities": [
-                "text"
-            ]
+            "supportedInputModalities": ["text", "image", "video"],
+            "supportedOutputModalities": ["text"]
         },
         {
             "id": "kimi-k3.1-pro",
@@ -4729,21 +3324,11 @@
             "display_name": "Kimi K3.1 Pro",
             "name": "kimi-k3.1-pro",
             "context_length": 1048576,
-            "supportedInputModalities": [
-                "text",
-                "image",
-                "video"
-            ],
-            "supportedOutputModalities": [
-                "text"
-            ],
+            "supportedInputModalities": ["text", "image", "video"],
+            "supportedOutputModalities": ["text"],
             "thinking": {
                 "zero_allowed": false,
-                "levels": [
-                    "low",
-                    "high",
-                    "max"
-                ]
+                "levels": ["low", "high", "max"]
             }
         },
         {
@@ -4754,21 +3339,11 @@
             "display_name": "Kimi K3.1 Pro Highspeed",
             "name": "kimi-k3.1-pro-highspeed",
             "context_length": 1048576,
-            "supportedInputModalities": [
-                "text",
-                "image",
-                "video"
-            ],
-            "supportedOutputModalities": [
-                "text"
-            ],
+            "supportedInputModalities": ["text", "image", "video"],
+            "supportedOutputModalities": ["text"],
             "thinking": {
                 "zero_allowed": false,
-                "levels": [
-                    "low",
-                    "high",
-                    "max"
-                ]
+                "levels": ["low", "high", "max"]
             }
         }
     ],
@@ -4788,19 +3363,10 @@
                 "max": 64000,
                 "zero_allowed": true,
                 "dynamic_allowed": true,
-                "levels": [
-                    "low",
-                    "medium",
-                    "high"
-                ]
+                "levels": ["low", "medium", "high"]
             },
-            "supportedInputModalities": [
-                "text",
-                "image"
-            ],
-            "supportedOutputModalities": [
-                "text"
-            ],
+            "supportedInputModalities": ["text", "image"],
+            "supportedOutputModalities": ["text"],
             "inputTokenLimit": 1000000,
             "outputTokenLimit": 128000
         },
@@ -4819,19 +3385,10 @@
                 "max": 64000,
                 "zero_allowed": true,
                 "dynamic_allowed": true,
-                "levels": [
-                    "low",
-                    "medium",
-                    "high"
-                ]
+                "levels": ["low", "medium", "high"]
             },
-            "supportedInputModalities": [
-                "text",
-                "image"
-            ],
-            "supportedOutputModalities": [
-                "text"
-            ],
+            "supportedInputModalities": ["text", "image"],
+            "supportedOutputModalities": ["text"],
             "inputTokenLimit": 1000000,
             "outputTokenLimit": 128000
         },
@@ -4851,13 +3408,8 @@
                 "zero_allowed": true,
                 "dynamic_allowed": true
             },
-            "supportedInputModalities": [
-                "text",
-                "image"
-            ],
-            "supportedOutputModalities": [
-                "text"
-            ]
+            "supportedInputModalities": ["text", "image"],
+            "supportedOutputModalities": ["text"]
         },
         {
             "id": "claude-sonnet-4-6",
@@ -4875,13 +3427,8 @@
                 "zero_allowed": true,
                 "dynamic_allowed": true
             },
-            "supportedInputModalities": [
-                "text",
-                "image"
-            ],
-            "supportedOutputModalities": [
-                "text"
-            ]
+            "supportedInputModalities": ["text", "image"],
+            "supportedOutputModalities": ["text"]
         },
         {
             "id": "gemini-3-flash",
@@ -4897,22 +3444,10 @@
                 "min": 128,
                 "max": 32768,
                 "dynamic_allowed": true,
-                "levels": [
-                    "minimal",
-                    "low",
-                    "medium",
-                    "high"
-                ]
+                "levels": ["minimal", "low", "medium", "high"]
             },
-            "supportedInputModalities": [
-                "text",
-                "image",
-                "audio",
-                "video"
-            ],
-            "supportedOutputModalities": [
-                "text"
-            ]
+            "supportedInputModalities": ["text", "image", "audio", "video"],
+            "supportedOutputModalities": ["text"]
         },
         {
             "id": "gemini-3.1-flash-image",
@@ -4926,19 +3461,10 @@
                 "min": 128,
                 "max": 32768,
                 "dynamic_allowed": true,
-                "levels": [
-                    "minimal",
-                    "high"
-                ]
+                "levels": ["minimal", "high"]
             },
-            "supportedInputModalities": [
-                "text",
-                "image"
-            ],
-            "supportedOutputModalities": [
-                "text",
-                "image"
-            ]
+            "supportedInputModalities": ["text", "image"],
+            "supportedOutputModalities": ["text", "image"]
         },
         {
             "id": "gemini-pro-agent",
@@ -4954,21 +3480,10 @@
                 "min": 1,
                 "max": 65535,
                 "dynamic_allowed": true,
-                "levels": [
-                    "low",
-                    "medium",
-                    "high"
-                ]
+                "levels": ["low", "medium", "high"]
             },
-            "supportedInputModalities": [
-                "text",
-                "image",
-                "audio",
-                "video"
-            ],
-            "supportedOutputModalities": [
-                "text"
-            ]
+            "supportedInputModalities": ["text", "image", "audio", "video"],
+            "supportedOutputModalities": ["text"]
         },
         {
             "id": "gemini-3.1-pro-low",
@@ -4984,21 +3499,10 @@
                 "min": 1,
                 "max": 65535,
                 "dynamic_allowed": true,
-                "levels": [
-                    "low",
-                    "medium",
-                    "high"
-                ]
+                "levels": ["low", "medium", "high"]
             },
-            "supportedInputModalities": [
-                "text",
-                "image",
-                "audio",
-                "video"
-            ],
-            "supportedOutputModalities": [
-                "text"
-            ]
+            "supportedInputModalities": ["text", "image", "audio", "video"],
+            "supportedOutputModalities": ["text"]
         },
         {
             "id": "gpt-oss-120b-medium",
@@ -5010,12 +3514,8 @@
             "description": "GPT-OSS 120B (Medium)",
             "context_length": 114000,
             "max_completion_tokens": 32768,
-            "supportedInputModalities": [
-                "text"
-            ],
-            "supportedOutputModalities": [
-                "text"
-            ]
+            "supportedInputModalities": ["text"],
+            "supportedOutputModalities": ["text"]
         },
         {
             "id": "gemini-3.1-flash-lite",
@@ -5032,22 +3532,10 @@
                 "max": 65535,
                 "zero_allowed": true,
                 "dynamic_allowed": true,
-                "levels": [
-                    "minimal",
-                    "low",
-                    "medium",
-                    "high"
-                ]
+                "levels": ["minimal", "low", "medium", "high"]
             },
-            "supportedInputModalities": [
-                "text",
-                "image",
-                "audio",
-                "video"
-            ],
-            "supportedOutputModalities": [
-                "text"
-            ]
+            "supportedInputModalities": ["text", "image", "audio", "video"],
+            "supportedOutputModalities": ["text"]
         },
         {
             "id": "gemini-3.6-flash-high",
@@ -5063,22 +3551,10 @@
                 "min": 1,
                 "max": 65535,
                 "dynamic_allowed": true,
-                "levels": [
-                    "minimal",
-                    "low",
-                    "medium",
-                    "high"
-                ]
+                "levels": ["minimal", "low", "medium", "high"]
             },
-            "supportedInputModalities": [
-                "text",
-                "image",
-                "audio",
-                "video"
-            ],
-            "supportedOutputModalities": [
-                "text"
-            ]
+            "supportedInputModalities": ["text", "image", "audio", "video"],
+            "supportedOutputModalities": ["text"]
         },
         {
             "id": "gemini-3.7-flash-high",
@@ -5094,21 +3570,10 @@
                 "min": 1,
                 "max": 65535,
                 "dynamic_allowed": true,
-                "levels": [
-                    "low",
-                    "medium",
-                    "high"
-                ]
+                "levels": ["low", "medium", "high"]
             },
-            "supportedInputModalities": [
-                "text",
-                "image",
-                "audio",
-                "video"
-            ],
-            "supportedOutputModalities": [
-                "text"
-            ]
+            "supportedInputModalities": ["text", "image", "audio", "video"],
+            "supportedOutputModalities": ["text"]
         },
         {
             "id": "gemini-3.8-flash-high",
@@ -5124,21 +3589,10 @@
                 "min": 1,
                 "max": 65535,
                 "dynamic_allowed": true,
-                "levels": [
-                    "low",
-                    "medium",
-                    "high"
-                ]
+                "levels": ["low", "medium", "high"]
             },
-            "supportedInputModalities": [
-                "text",
-                "image",
-                "audio",
-                "video"
-            ],
-            "supportedOutputModalities": [
-                "text"
-            ]
+            "supportedInputModalities": ["text", "image", "audio", "video"],
+            "supportedOutputModalities": ["text"]
         }
     ],
     "xai": [
@@ -5155,20 +3609,10 @@
             "max_completion_tokens": 65536,
             "thinking": {
                 "zero_allowed": false,
-                "levels": [
-                    "low",
-                    "medium",
-                    "high",
-                    "xhigh"
-                ]
+                "levels": ["low", "medium", "high", "xhigh"]
             },
-            "supportedInputModalities": [
-                "text",
-                "image"
-            ],
-            "supportedOutputModalities": [
-                "text"
-            ],
+            "supportedInputModalities": ["text", "image"],
+            "supportedOutputModalities": ["text"],
             "native_capabilities": {
                 "web_search": true
             }
@@ -5186,20 +3630,10 @@
             "max_completion_tokens": 65536,
             "thinking": {
                 "zero_allowed": false,
-                "levels": [
-                    "low",
-                    "medium",
-                    "high",
-                    "xhigh"
-                ]
+                "levels": ["low", "medium", "high", "xhigh"]
             },
-            "supportedInputModalities": [
-                "text",
-                "image"
-            ],
-            "supportedOutputModalities": [
-                "text"
-            ]
+            "supportedInputModalities": ["text", "image"],
+            "supportedOutputModalities": ["text"]
         },
         {
             "id": "grok-4.3",
@@ -5214,21 +3648,10 @@
             "max_completion_tokens": 65536,
             "thinking": {
                 "zero_allowed": true,
-                "levels": [
-                    "none",
-                    "low",
-                    "medium",
-                    "high",
-                    "xhigh"
-                ]
+                "levels": ["none", "low", "medium", "high", "xhigh"]
             },
-            "supportedInputModalities": [
-                "text",
-                "image"
-            ],
-            "supportedOutputModalities": [
-                "text"
-            ]
+            "supportedInputModalities": ["text", "image"],
+            "supportedOutputModalities": ["text"]
         },
         {
             "id": "grok-4.20-0309-reasoning",
@@ -5241,13 +3664,8 @@
             "description": "xAI Grok 4.20 0309 reasoning model for the Responses API.",
             "context_length": 1000000,
             "max_completion_tokens": 65536,
-            "supportedInputModalities": [
-                "text",
-                "image"
-            ],
-            "supportedOutputModalities": [
-                "text"
-            ]
+            "supportedInputModalities": ["text", "image"],
+            "supportedOutputModalities": ["text"]
         },
         {
             "id": "grok-4.20-0309-non-reasoning",
@@ -5260,13 +3678,8 @@
             "description": "xAI Grok 4.20 0309 non-reasoning model for the Responses API.",
             "context_length": 1000000,
             "max_completion_tokens": 65536,
-            "supportedInputModalities": [
-                "text",
-                "image"
-            ],
-            "supportedOutputModalities": [
-                "text"
-            ]
+            "supportedInputModalities": ["text", "image"],
+            "supportedOutputModalities": ["text"]
         },
         {
             "id": "grok-4.20-multi-agent-0309",
@@ -5280,20 +3693,10 @@
             "context_length": 1000000,
             "max_completion_tokens": 65536,
             "thinking": {
-                "levels": [
-                    "low",
-                    "medium",
-                    "high",
-                    "xhigh"
-                ]
+                "levels": ["low", "medium", "high", "xhigh"]
             },
-            "supportedInputModalities": [
-                "text",
-                "image"
-            ],
-            "supportedOutputModalities": [
-                "text"
-            ]
+            "supportedInputModalities": ["text", "image"],
+            "supportedOutputModalities": ["text"]
         },
         {
             "id": "grok-3-mini",
@@ -5307,18 +3710,10 @@
             "context_length": 131072,
             "max_completion_tokens": 32768,
             "thinking": {
-                "levels": [
-                    "low",
-                    "medium",
-                    "high"
-                ]
+                "levels": ["low", "medium", "high"]
             },
-            "supportedInputModalities": [
-                "text"
-            ],
-            "supportedOutputModalities": [
-                "text"
-            ]
+            "supportedInputModalities": ["text"],
+            "supportedOutputModalities": ["text"]
         },
         {
             "id": "grok-3-mini-fast",
@@ -5332,18 +3727,10 @@
             "context_length": 131072,
             "max_completion_tokens": 32768,
             "thinking": {
-                "levels": [
-                    "low",
-                    "medium",
-                    "high"
-                ]
+                "levels": ["low", "medium", "high"]
             },
-            "supportedInputModalities": [
-                "text"
-            ],
-            "supportedOutputModalities": [
-                "text"
-            ]
+            "supportedInputModalities": ["text"],
+            "supportedOutputModalities": ["text"]
         },
         {
             "id": "grok-build-0.1",
@@ -5353,17 +3740,16 @@
             "type": "xai",
             "display_name": "Grok Build 0.1",
             "name": "grok-build-0.1",
-            "description":
-"Grok Build 0.1 is xAI’s fast coding model trained specifically for agentic software engineering workflows.",
+            "description": {
+                "$text": [
+                    "Grok Build 0.1 is xAI’s fast coding model trained specifically for agentic software ",
+                    "engineering workflows."
+                ]
+            },
             "context_length": 256000,
             "max_completion_tokens": 256000,
-            "supportedInputModalities": [
-                "text",
-                "image"
-            ],
-            "supportedOutputModalities": [
-                "text"
-            ]
+            "supportedInputModalities": ["text", "image"],
+            "supportedOutputModalities": ["text"]
         },
         {
             "id": "grok-composer-2.5-fast",
@@ -5393,20 +3779,10 @@
             "max_completion_tokens": 500000,
             "thinking": {
                 "zero_allowed": false,
-                "levels": [
-                    "low",
-                    "medium",
-                    "high",
-                    "xhigh"
-                ]
+                "levels": ["low", "medium", "high", "xhigh"]
             },
-            "supportedInputModalities": [
-                "text",
-                "image"
-            ],
-            "supportedOutputModalities": [
-                "text"
-            ]
+            "supportedInputModalities": ["text", "image"],
+            "supportedOutputModalities": ["text"]
         },
         {
             "id": "grok-imagine-video-1.5-lite",
@@ -5414,13 +3790,8 @@
             "owned_by": "xai",
             "type": "xai",
             "display_name": "Grok Imagine Video 1.5 Lite",
-            "supportedInputModalities": [
-                "text",
-                "image"
-            ],
-            "supportedOutputModalities": [
-                "video"
-            ]
+            "supportedInputModalities": ["text", "image"],
+            "supportedOutputModalities": ["video"]
         }
     ],
     "meta": [
@@ -5437,23 +3808,10 @@
             "max_completion_tokens": 65536,
             "thinking": {
                 "zero_allowed": false,
-                "levels": [
-                    "minimal",
-                    "low",
-                    "medium",
-                    "high",
-                    "xhigh",
-                    "max"
-                ]
+                "levels": ["minimal", "low", "medium", "high", "xhigh", "max"]
             },
-            "supportedInputModalities": [
-                "text",
-                "image",
-                "video"
-            ],
-            "supportedOutputModalities": [
-                "text"
-            ]
+            "supportedInputModalities": ["text", "image", "video"],
+            "supportedOutputModalities": ["text"]
         },
         {
             "id": "muse-spark-1.3-contributor",
@@ -5468,22 +3826,10 @@
             "max_completion_tokens": 65536,
             "thinking": {
                 "zero_allowed": false,
-                "levels": [
-                    "minimal",
-                    "low",
-                    "medium",
-                    "high",
-                    "xhigh"
-                ]
+                "levels": ["minimal", "low", "medium", "high", "xhigh"]
             },
-            "supportedInputModalities": [
-                "text",
-                "image",
-                "video"
-            ],
-            "supportedOutputModalities": [
-                "text"
-            ]
+            "supportedInputModalities": ["text", "image", "video"],
+            "supportedOutputModalities": ["text"]
         },
         {
             "id": "muse-spark-1.2",
@@ -5497,23 +3843,10 @@
             "context_length": 1048576,
             "max_completion_tokens": 65536,
             "thinking": {
-                "levels": [
-                    "minimal",
-                    "low",
-                    "medium",
-                    "high",
-                    "xhigh"
-                ]
+                "levels": ["minimal", "low", "medium", "high", "xhigh"]
             },
-            "supportedInputModalities": [
-                "text",
-                "image",
-                "video",
-                "audio"
-            ],
-            "supportedOutputModalities": [
-                "text"
-            ]
+            "supportedInputModalities": ["text", "image", "video", "audio"],
+            "supportedOutputModalities": ["text"]
         },
         {
             "id": "muse-spark-1.2-contributor",
@@ -5527,23 +3860,10 @@
             "context_length": 1048576,
             "max_completion_tokens": 65536,
             "thinking": {
-                "levels": [
-                    "minimal",
-                    "low",
-                    "medium",
-                    "high",
-                    "xhigh"
-                ]
+                "levels": ["minimal", "low", "medium", "high", "xhigh"]
             },
-            "supportedInputModalities": [
-                "text",
-                "image",
-                "video",
-                "audio"
-            ],
-            "supportedOutputModalities": [
-                "text"
-            ]
+            "supportedInputModalities": ["text", "image", "video", "audio"],
+            "supportedOutputModalities": ["text"]
         },
         {
             "id": "muse-spark-1.1",
@@ -5558,23 +3878,10 @@
             "max_completion_tokens": 65536,
             "thinking": {
                 "zero_allowed": false,
-                "levels": [
-                    "minimal",
-                    "low",
-                    "medium",
-                    "high",
-                    "xhigh"
-                ]
+                "levels": ["minimal", "low", "medium", "high", "xhigh"]
             },
-            "supportedInputModalities": [
-                "text",
-                "image",
-                "video",
-                "audio"
-            ],
-            "supportedOutputModalities": [
-                "text"
-            ]
+            "supportedInputModalities": ["text", "image", "video", "audio"],
+            "supportedOutputModalities": ["text"]
         },
         {
             "id": "muse-wonder-1.0",
@@ -5585,24 +3892,10 @@
             "context_length": 1048576,
             "thinking": {
                 "zero_allowed": false,
-                "levels": [
-                    "minimal",
-                    "low",
-                    "medium",
-                    "high",
-                    "xhigh",
-                    "max"
-                ]
+                "levels": ["minimal", "low", "medium", "high", "xhigh", "max"]
             },
-            "supportedInputModalities": [
-                "text",
-                "image",
-                "video",
-                "audio"
-            ],
-            "supportedOutputModalities": [
-                "text"
-            ]
+            "supportedInputModalities": ["text", "image", "video", "audio"],
+            "supportedOutputModalities": ["text"]
         },
         {
             "id": "muse-ember-1.0",
@@ -5614,24 +3907,10 @@
             "max_completion_tokens": 524288,
             "thinking": {
                 "zero_allowed": false,
-                "levels": [
-                    "minimal",
-                    "low",
-                    "medium",
-                    "high",
-                    "xhigh",
-                    "max"
-                ]
+                "levels": ["minimal", "low", "medium", "high", "xhigh", "max"]
             },
-            "supportedInputModalities": [
-                "text",
-                "image",
-                "video",
-                "audio"
-            ],
-            "supportedOutputModalities": [
-                "text"
-            ]
+            "supportedInputModalities": ["text", "image", "video", "audio"],
+            "supportedOutputModalities": ["text"]
         }
     ],
     "legacy": {
@@ -5649,13 +3928,8 @@
                     "min": 1024,
                     "max": 128000
                 },
-                "supportedInputModalities": [
-                    "text",
-                    "image"
-                ],
-                "supportedOutputModalities": [
-                    "text"
-                ]
+                "supportedInputModalities": ["text", "image"],
+                "supportedOutputModalities": ["text"]
             },
             {
                 "id": "claude-opus-4-20250514",
@@ -5670,13 +3944,8 @@
                     "min": 1024,
                     "max": 128000
                 },
-                "supportedInputModalities": [
-                    "text",
-                    "image"
-                ],
-                "supportedOutputModalities": [
-                    "text"
-                ]
+                "supportedInputModalities": ["text", "image"],
+                "supportedOutputModalities": ["text"]
             },
             {
                 "id": "claude-sonnet-4-20250514",
@@ -5691,13 +3960,8 @@
                     "min": 1024,
                     "max": 128000
                 },
-                "supportedInputModalities": [
-                    "text",
-                    "image"
-                ],
-                "supportedOutputModalities": [
-                    "text"
-                ]
+                "supportedInputModalities": ["text", "image"],
+                "supportedOutputModalities": ["text"]
             },
             {
                 "id": "claude-3-7-sonnet-20250219",
@@ -5712,13 +3976,8 @@
                     "min": 1024,
                     "max": 128000
                 },
-                "supportedInputModalities": [
-                    "text",
-                    "image"
-                ],
-                "supportedOutputModalities": [
-                    "text"
-                ]
+                "supportedInputModalities": ["text", "image"],
+                "supportedOutputModalities": ["text"]
             },
             {
                 "id": "claude-3-5-haiku-20241022",
@@ -5743,13 +4002,7 @@
                 "description": "Advanced code generation and understanding model",
                 "context_length": 32768,
                 "max_completion_tokens": 8192,
-                "supported_parameters": [
-                    "temperature",
-                    "top_p",
-                    "max_tokens",
-                    "stream",
-                    "stop"
-                ]
+                "supported_parameters": ["temperature", "top_p", "max_tokens", "stream", "stop"]
             },
             {
                 "id": "qwen3-coder-flash",
@@ -5762,13 +4015,7 @@
                 "description": "Fast code generation model",
                 "context_length": 8192,
                 "max_completion_tokens": 2048,
-                "supported_parameters": [
-                    "temperature",
-                    "top_p",
-                    "max_tokens",
-                    "stream",
-                    "stop"
-                ]
+                "supported_parameters": ["temperature", "top_p", "max_tokens", "stream", "stop"]
             },
             {
                 "id": "vision-model",
@@ -5781,13 +4028,7 @@
                 "description": "Vision model model",
                 "context_length": 32768,
                 "max_completion_tokens": 2048,
-                "supported_parameters": [
-                    "temperature",
-                    "top_p",
-                    "max_tokens",
-                    "stream",
-                    "stop"
-                ]
+                "supported_parameters": ["temperature", "top_p", "max_tokens", "stream", "stop"]
             }
         ],
         "iflow": [
@@ -5827,15 +4068,7 @@
                 "display_name": "Qwen3-Max-Preview",
                 "description": "Qwen3 Max preview build",
                 "thinking": {
-                    "levels": [
-                        "none",
-                        "auto",
-                        "minimal",
-                        "low",
-                        "medium",
-                        "high",
-                        "xhigh"
-                    ]
+                    "levels": ["none", "auto", "minimal", "low", "medium", "high", "xhigh"]
                 }
             },
             {
@@ -5847,15 +4080,7 @@
                 "display_name": "GLM-4.6",
                 "description": "Zhipu GLM 4.6 general model",
                 "thinking": {
-                    "levels": [
-                        "none",
-                        "auto",
-                        "minimal",
-                        "low",
-                        "medium",
-                        "high",
-                        "xhigh"
-                    ]
+                    "levels": ["none", "auto", "minimal", "low", "medium", "high", "xhigh"]
                 }
             },
             {
@@ -5876,15 +4101,7 @@
                 "display_name": "DeepSeek-V3.2-Exp",
                 "description": "DeepSeek V3.2 experimental",
                 "thinking": {
-                    "levels": [
-                        "none",
-                        "auto",
-                        "minimal",
-                        "low",
-                        "medium",
-                        "high",
-                        "xhigh"
-                    ]
+                    "levels": ["none", "auto", "minimal", "low", "medium", "high", "xhigh"]
                 }
             },
             {
@@ -5896,15 +4113,7 @@
                 "display_name": "DeepSeek-V3.1-Terminus",
                 "description": "DeepSeek V3.1 Terminus",
                 "thinking": {
-                    "levels": [
-                        "none",
-                        "auto",
-                        "minimal",
-                        "low",
-                        "medium",
-                        "high",
-                        "xhigh"
-                    ]
+                    "levels": ["none", "auto", "minimal", "low", "medium", "high", "xhigh"]
                 }
             },
             {
@@ -5981,15 +4190,7 @@
                 "context_length": 170000,
                 "max_completion_tokens": 128000,
                 "thinking": {
-                    "levels": [
-                        "none",
-                        "auto",
-                        "minimal",
-                        "low",
-                        "medium",
-                        "high",
-                        "xhigh"
-                    ]
+                    "levels": ["none", "auto", "minimal", "low", "medium", "high", "xhigh"]
                 }
             },
             {
@@ -6003,15 +4204,7 @@
                 "context_length": 262144,
                 "max_completion_tokens": 32768,
                 "thinking": {
-                    "levels": [
-                        "none",
-                        "auto",
-                        "minimal",
-                        "low",
-                        "medium",
-                        "high",
-                        "xhigh"
-                    ]
+                    "levels": ["none", "auto", "minimal", "low", "medium", "high", "xhigh"]
                 }
             },
             {
@@ -6024,15 +4217,7 @@
                 "description": "MiniMax M2.5 general model",
                 "context_length": 204800,
                 "thinking": {
-                    "levels": [
-                        "none",
-                        "auto",
-                        "minimal",
-                        "low",
-                        "medium",
-                        "high",
-                        "xhigh"
-                    ]
+                    "levels": ["none", "auto", "minimal", "low", "medium", "high", "xhigh"]
                 }
             }
         ],
@@ -6059,20 +4244,10 @@
                     "min": 128,
                     "max": 32768,
                     "dynamic_allowed": true,
-                    "levels": [
-                        "minimal",
-                        "high"
-                    ]
+                    "levels": ["minimal", "high"]
                 },
-                "supportedInputModalities": [
-                    "text",
-                    "image",
-                    "audio",
-                    "video"
-                ],
-                "supportedOutputModalities": [
-                    "text"
-                ],
+                "supportedInputModalities": ["text", "image", "audio", "video"],
+                "supportedOutputModalities": ["text"],
                 "native_capabilities": {
                     "web_search": true
                 }
@@ -6102,19 +4277,10 @@
                     "min": 128,
                     "max": 32768,
                     "dynamic_allowed": true,
-                    "levels": [
-                        "low",
-                        "high"
-                    ]
+                    "levels": ["low", "high"]
                 },
-                "supportedInputModalities": [
-                    "text",
-                    "image"
-                ],
-                "supportedOutputModalities": [
-                    "text",
-                    "image"
-                ]
+                "supportedInputModalities": ["text", "image"],
+                "supportedOutputModalities": ["text", "image"]
             }
         ],
         "vertex": [
@@ -6144,15 +4310,8 @@
                     "max": 32768,
                     "dynamic_allowed": true
                 },
-                "supportedInputModalities": [
-                    "text",
-                    "image",
-                    "audio",
-                    "video"
-                ],
-                "supportedOutputModalities": [
-                    "text"
-                ]
+                "supportedInputModalities": ["text", "image", "audio", "video"],
+                "supportedOutputModalities": ["text"]
             },
             {
                 "id": "gemini-2.5-flash",
@@ -6166,7 +4325,12 @@
                 "display_name": "Gemini 2.5 Flash",
                 "name": "models/gemini-2.5-flash",
                 "version": "001",
-                "description": "Stable version of Gemini 2.5 Flash, our mid-size multimodal model that supports up to 1 million tokens, released in June of 2025.",
+                "description": {
+                    "$text": [
+                        "Stable version of Gemini 2.5 Flash, our mid-size multimodal model that supports up to 1 ",
+                        "million tokens, released in June of 2025."
+                    ]
+                },
                 "inputTokenLimit": 1048576,
                 "outputTokenLimit": 65536,
                 "supportedGenerationMethods": [
@@ -6180,15 +4344,8 @@
                     "zero_allowed": true,
                     "dynamic_allowed": true
                 },
-                "supportedInputModalities": [
-                    "text",
-                    "image",
-                    "audio",
-                    "video"
-                ],
-                "supportedOutputModalities": [
-                    "text"
-                ]
+                "supportedInputModalities": ["text", "image", "audio", "video"],
+                "supportedOutputModalities": ["text"]
             },
             {
                 "id": "gemini-2.5-flash-lite",
@@ -6216,15 +4373,8 @@
                     "zero_allowed": true,
                     "dynamic_allowed": true
                 },
-                "supportedInputModalities": [
-                    "text",
-                    "image",
-                    "audio",
-                    "video"
-                ],
-                "supportedOutputModalities": [
-                    "text"
-                ]
+                "supportedInputModalities": ["text", "image", "audio", "video"],
+                "supportedOutputModalities": ["text"]
             },
             {
                 "id": "imagen-4.0-generate-001",
@@ -6236,15 +4386,9 @@
                 "name": "models/imagen-4.0-generate-001",
                 "version": "4.0",
                 "description": "Imagen 4.0 image generation model",
-                "supportedGenerationMethods": [
-                    "predict"
-                ],
-                "supportedInputModalities": [
-                    "text"
-                ],
-                "supportedOutputModalities": [
-                    "image"
-                ]
+                "supportedGenerationMethods": ["predict"],
+                "supportedInputModalities": ["text"],
+                "supportedOutputModalities": ["image"]
             },
             {
                 "id": "imagen-4.0-ultra-generate-001",
@@ -6256,15 +4400,9 @@
                 "name": "models/imagen-4.0-ultra-generate-001",
                 "version": "4.0",
                 "description": "Imagen 4.0 Ultra high-quality image generation model",
-                "supportedGenerationMethods": [
-                    "predict"
-                ],
-                "supportedInputModalities": [
-                    "text"
-                ],
-                "supportedOutputModalities": [
-                    "image"
-                ]
+                "supportedGenerationMethods": ["predict"],
+                "supportedInputModalities": ["text"],
+                "supportedOutputModalities": ["image"]
             },
             {
                 "id": "imagen-3.0-generate-002",
@@ -6276,15 +4414,9 @@
                 "name": "models/imagen-3.0-generate-002",
                 "version": "3.0",
                 "description": "Imagen 3.0 image generation model",
-                "supportedGenerationMethods": [
-                    "predict"
-                ],
-                "supportedInputModalities": [
-                    "text"
-                ],
-                "supportedOutputModalities": [
-                    "image"
-                ]
+                "supportedGenerationMethods": ["predict"],
+                "supportedInputModalities": ["text"],
+                "supportedOutputModalities": ["image"]
             },
             {
                 "id": "imagen-3.0-fast-generate-001",
@@ -6296,15 +4428,9 @@
                 "name": "models/imagen-3.0-fast-generate-001",
                 "version": "3.0",
                 "description": "Imagen 3.0 fast image generation model",
-                "supportedGenerationMethods": [
-                    "predict"
-                ],
-                "supportedInputModalities": [
-                    "text"
-                ],
-                "supportedOutputModalities": [
-                    "image"
-                ]
+                "supportedGenerationMethods": ["predict"],
+                "supportedInputModalities": ["text"],
+                "supportedOutputModalities": ["image"]
             },
             {
                 "id": "imagen-4.0-fast-generate-001",
@@ -6316,15 +4442,9 @@
                 "name": "models/imagen-4.0-fast-generate-001",
                 "version": "4.0",
                 "description": "Imagen 4.0 fast image generation model",
-                "supportedGenerationMethods": [
-                    "predict"
-                ],
-                "supportedInputModalities": [
-                    "text"
-                ],
-                "supportedOutputModalities": [
-                    "image"
-                ]
+                "supportedGenerationMethods": ["predict"],
+                "supportedInputModalities": ["text"],
+                "supportedOutputModalities": ["image"]
             }
         ],
         "aistudio": [
@@ -6350,22 +4470,10 @@
                     "min": 128,
                     "max": 32768,
                     "dynamic_allowed": true,
-                    "levels": [
-                        "minimal",
-                        "low",
-                        "medium",
-                        "high"
-                    ]
+                    "levels": ["minimal", "low", "medium", "high"]
                 },
-                "supportedInputModalities": [
-                    "text",
-                    "image",
-                    "audio",
-                    "video"
-                ],
-                "supportedOutputModalities": [
-                    "text"
-                ],
+                "supportedInputModalities": ["text", "image", "audio", "video"],
+                "supportedOutputModalities": ["text"],
                 "native_capabilities": {
                     "web_search": true
                 }
@@ -6383,24 +4491,12 @@
                 "description": "Frontier model for complex coding, research, and real-world work.",
                 "context_length": 272000,
                 "max_completion_tokens": 128000,
-                "supported_parameters": [
-                    "tools"
-                ],
+                "supported_parameters": ["tools"],
                 "thinking": {
-                    "levels": [
-                        "low",
-                        "medium",
-                        "high",
-                        "xhigh"
-                    ]
+                    "levels": ["low", "medium", "high", "xhigh"]
                 },
-                "supportedInputModalities": [
-                    "text",
-                    "image"
-                ],
-                "supportedOutputModalities": [
-                    "text"
-                ],
+                "supportedInputModalities": ["text", "image"],
+                "supportedOutputModalities": ["text"],
                 "native_capabilities": {
                     "web_search": true
                 }

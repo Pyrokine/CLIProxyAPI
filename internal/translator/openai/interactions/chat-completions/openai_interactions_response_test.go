@@ -4,6 +4,8 @@ import (
 	"context"
 	"testing"
 
+	translatorcommon "github.com/Pyrokine/CLIProxyAPI/v6/internal/translator/common"
+
 	"github.com/tidwall/gjson"
 )
 
@@ -223,7 +225,7 @@ func TestChatStreamRestoresAntigravityToolIdentityAndEnvironment(t *testing.T) {
 	)
 	var functionStart gjson.Result
 	for _, event := range interactionEvents {
-		payload := gjson.ParseBytes(openAIChatInteractionsPayload(event))
+		payload := gjson.ParseBytes(translatorcommon.SSEFramePayload(event))
 		if payload.Get("event_type").String() == "step.start" {
 			functionStart = payload
 		}

@@ -126,21 +126,7 @@ func convertOpenAIResponsesRequestToClaudeChecked(
 					out, _ = sjson.SetBytes(out, "output_config.effort", effort)
 				}
 			} else {
-				// Legacy/manual thinking (budget_tokens).
-				budget, ok := thinking.ConvertLevelToBudget(effort)
-				if ok {
-					switch budget {
-					case 0:
-						out, _ = sjson.SetBytes(out, "thinking.type", "disabled")
-					case -1:
-						out, _ = sjson.SetBytes(out, "thinking.type", "enabled")
-					default:
-						if budget > 0 {
-							out, _ = sjson.SetBytes(out, "thinking.type", "enabled")
-							out, _ = sjson.SetBytes(out, "thinking.budget_tokens", budget)
-						}
-					}
-				}
+				out = translatorcommon.SetClaudeLegacyThinking(out, effort)
 			}
 		}
 	}

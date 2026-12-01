@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"maps"
 	"net/http"
 	"sort"
 	"strings"
@@ -40,11 +39,11 @@ type devinToolAccumulator struct {
 	id           string
 	name         string
 	arguments    strings.Builder
+	patchBytes   int
+	patchValid   bool
 	custom       bool
 	patch        bool
 	pendingPatch bool
-	patchBytes   int
-	patchValid   bool
 }
 
 func (tool *devinToolAccumulator) patchArguments() bool {
@@ -60,10 +59,8 @@ type devinResponseStep struct {
 type devinResponseAccumulator struct {
 	contentBuffer    helps.UTF8SplitBuffer
 	thinkingBuffer   helps.UTF8SplitBuffer
-	captureLogBody   bool
 	logBodyLimit     int
 	logBodyBytes     int
-	logBodyTruncated bool
 	content          strings.Builder
 	preToolContent   strings.Builder
 	postToolContent  strings.Builder
@@ -83,6 +80,8 @@ type devinResponseAccumulator struct {
 	orderedSteps     []*devinResponseStep
 	latestThought    *devinThoughtSignature
 	nextThought      devinThoughtSignature
+	captureLogBody   bool
+	logBodyTruncated bool
 }
 
 type devinUsageLog struct {
@@ -354,38 +353,7 @@ func mergeDevinUsage(dst **helps.DevinUsage, src *helps.DevinUsage) {
 	if *dst == nil {
 		*dst = &helps.DevinUsage{}
 	}
-	target := *dst
-	if src.PromptTokensPresent {
-		target.PromptTokens = src.PromptTokens
-		target.PromptTokensPresent = true
-	}
-	if src.CompletionTokensPresent {
-		target.CompletionTokens = src.CompletionTokens
-		target.CompletionTokensPresent = true
-	}
-	if src.CachedTokensPresent {
-		target.CachedTokens = src.CachedTokens
-		target.CachedTokensPresent = true
-	}
-	if src.CacheWriteTokensPresent {
-		target.CacheWriteTokens = src.CacheWriteTokens
-		target.CacheWriteTokensPresent = true
-	}
-	if src.StatusCode != 0 {
-		target.StatusCode = src.StatusCode
-	}
-	if src.RequestID != "" {
-		target.RequestID = src.RequestID
-	}
-	if src.ModelName != "" {
-		target.ModelName = src.ModelName
-	}
-	if len(src.Headers) > 0 {
-		if target.Headers == nil {
-			target.Headers = make(map[string]string, len(src.Headers))
-		}
-		maps.Copy(target.Headers, src.Headers)
-	}
+	(*dst).MergeFrom(src)
 }
 
 func validateDevinUsage(value *helps.DevinUsage) error {
@@ -1018,7 +986,8 @@ func (e *DevinExecutor) streamDevinFrames(
 					),
 					auth, time.Now(), true,
 				)
-				if _, scoped := errors.AsType[devinQuotaError](failure); !scoped && (state.createdSent || state.receivedToolFrame) {
+				if _, scoped := errors.AsType[devinQuotaError](failure); !scoped &&
+					(state.createdSent || state.receivedToolFrame) {
 					failure = acceptedRequestError{responseStartedError{cause: failure}}
 				}
 				state.fail(failure, "trailer_error")

@@ -41,8 +41,8 @@ func TestVertexImagenPredictShapeAndOutputAcrossModes(t *testing.T) {
 							}
 							response := xaiOutcomeHTTPResponse(
 								r,
-								("{\n  \"predictions\": [{\"bytesBase64Encoded\":\"aW1hZ2U=\"," +
-									"\"mimeType\":\"image/png\"}]\n}"),
+								"{\n  \"predictions\": [{\"bytesBase64Encoded\":\"aW1hZ2U=\","+
+									"\"mimeType\":\"image/png\"}]\n}",
 							)
 							response.Header.Set("Content-Type", "application/json")
 							return response, nil

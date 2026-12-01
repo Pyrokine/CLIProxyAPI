@@ -700,15 +700,11 @@ func (h *APIHandler) handleStreamResult(
 		if errMsg == nil {
 			return nil
 		}
-		status := http.StatusInternalServerError
-		if errMsg.StatusCode > 0 {
-			status = errMsg.StatusCode
-		}
-		errText := http.StatusText(status)
-		if errMsg.Error != nil && errMsg.Error.Error() != "" {
+		var errText string
+		if errMsg.Error != nil {
 			errText = errMsg.Error.Error()
 		}
-		body := handlers.BuildErrorResponseBodyWithError(status, errText, errMsg.Error)
+		body := handlers.BuildErrorResponseBodyWithError(errMsg.StatusCode, errText, errMsg.Error)
 		return handlers.WriteStreamBytes(
 			c.Writer, []byte("data: "), body, []byte("\n\n"),
 		)

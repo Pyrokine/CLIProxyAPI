@@ -15,6 +15,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/Pyrokine/CLIProxyAPI/v6/internal/config"
 	coreusage "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/usage"
 )
 
@@ -201,7 +202,7 @@ func normalizeAPIKeyReservationRequest(
 	if request.LogicalRequestID == "" || len(request.LogicalRequestID) > 512 {
 		return request, nil, errors.New("usage: invalid logical request identity")
 	}
-	if !validPolicyProfile(request.PolicyProfile) {
+	if !config.ValidAPIKeyPolicyProfile(request.PolicyProfile) {
 		return request, nil, errors.New("usage: invalid API key policy profile")
 	}
 	if request.CanonicalModel == "" {
@@ -709,20 +710,6 @@ func validAPIKeyIdentity(value string) bool {
 	}
 	_, err := hex.DecodeString(value[len(coreusage.APIKeyIdentityPrefix):])
 	return err == nil
-}
-
-func validPolicyProfile(value string) bool {
-	if len(value) == 0 || len(value) > 128 {
-		return false
-	}
-	for index := range len(value) {
-		ch := value[index]
-		if (ch < 'a' || ch > 'z') && (ch < 'A' || ch > 'Z') &&
-			(ch < '0' || ch > '9') && ch != '.' && ch != '_' && ch != '-' {
-			return false
-		}
-	}
-	return true
 }
 
 func sanitizeReservationReason(reason string) string {

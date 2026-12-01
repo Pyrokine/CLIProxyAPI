@@ -85,9 +85,9 @@ func TestSessionAffinityRebindConfigRejectsMalformedPolicy(t *testing.T) {
 }
 
 func TestSessionAffinityRebindSaveResetsInheritedPolicy(t *testing.T) {
-	const source = (("defaults: &defaults\n  session-affinity-rebind-on: quota\n\nrouting:\n  " +
+	const source = ("defaults: &defaults\n  session-affinity-rebind-on: quota\n\nrouting:\n  " +
 		"<<: *defaults\n  session-affinity: ") +
-		"true\n")
+		"true\n"
 	file := filepath.Join(t.TempDir(), "config.yaml")
 	if err := os.WriteFile(file, []byte(source), 0o600); err != nil {
 		t.Fatal(err)

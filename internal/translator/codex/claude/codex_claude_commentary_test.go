@@ -129,13 +129,13 @@ func TestRegisteredClaudeCodexCommentaryStreamTerminal(t *testing.T) {
 		`{"type":"response.reasoning_summary_text.delta","delta":"existing reasoning"}`,
 		(`{"type":"response.output_item.done","output_index":0,"item":{` +
 			`"type":"reasoning","id":"r","encrypted_content":"`) + commentaryTestReasoning + `"}}`,
-		(`{"type":"response.output_item.added","output_index":1,"item":{"type":"message","id":"m",` +
-			`"role":"assistant","phase":"commentary"}}`),
+		`{"type":"response.output_item.added","output_index":1,"item":{"type":"message","id":"m",` +
+			`"role":"assistant","phase":"commentary"}}`,
 		`{"type":"response.output_text.delta","item_id":"m","content_index":0,"delta":"part 1 "}`,
 		`{"type":"response.output_text.done","item_id":"m","content_index":1,"text":"part 2"}`,
 		`{"type":"response.output_item.done","item":{"type":"message","id":"m"}}`,
-		(`{"type":"response.output_item.done","output_index":2,"item":{"type":"message","id":"d",` +
-			`"phase":"commentary","content":[{"type":"output_text","text":"done only"}]}}`),
+		`{"type":"response.output_item.done","output_index":2,"item":{"type":"message","id":"d",` +
+			`"phase":"commentary","content":[{"type":"output_text","text":"done only"}]}}`,
 		`{"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{` +
 			`"reason":"max_output_tokens"},
 			"output":[{"type":"reasoning","id":"r"},{"type":"message","id":"m","phase":"commentary"},
@@ -185,19 +185,19 @@ func TestRegisteredClaudeCodexCommentaryStreamTerminal(t *testing.T) {
 
 func TestRegisteredClaudeCodexCommentaryLatePhaseAndInterleaving(t *testing.T) {
 	chunks := []string{
-		(`{"type":"response.output_item.added","output_index":0,"item":{"type":"message","id":"progress",` +
-			`"role":"assistant"}}`),
+		`{"type":"response.output_item.added","output_index":0,"item":{"type":"message","id":"progress",` +
+			`"role":"assistant"}}`,
 		`{"type":"response.output_text.delta","item_id":"progress","delta":"check "}`,
-		(`{"type":"response.output_item.added","output_index":1,"item":{"type":"message","id":"final",` +
-			`"phase":"final_answer"}}`),
+		`{"type":"response.output_item.added","output_index":1,"item":{"type":"message","id":"final",` +
+			`"phase":"final_answer"}}`,
 		`{"type":"response.output_text.delta","item_id":"final","delta":"finish"}`,
 		`{"type":"response.output_text.delta","item_id":"progress","delta":"fixtures"}`,
-		(`{"type":"response.output_item.done","output_index":0,"item":{"type":"message","id":"progress",` +
-			`"phase":"commentary"}}`),
-		(`{"type":"response.output_item.done","output_index":1,"item":{"type":"message","id":"final",` +
-			`"phase":"final_answer","content":[{"type":"output_text","text":"finish"}]}}`),
-		(`{"type":"response.output_item.added","output_index":2,"item":{"type":"message","id":"no-phase",` +
-			`"role":"assistant"}}`),
+		`{"type":"response.output_item.done","output_index":0,"item":{"type":"message","id":"progress",` +
+			`"phase":"commentary"}}`,
+		`{"type":"response.output_item.done","output_index":1,"item":{"type":"message","id":"final",` +
+			`"phase":"final_answer","content":[{"type":"output_text","text":"finish"}]}}`,
+		`{"type":"response.output_item.added","output_index":2,"item":{"type":"message","id":"no-phase",` +
+			`"role":"assistant"}}`,
 		`{"type":"response.output_text.delta","item_id":"no-phase","delta":"ordinary"}`,
 		`{"type":"response.output_item.done","output_index":2,"item":{"type":"message","id":"no-phase"}}`,
 		`{"type":"response.completed","response":{"status":"completed","usage":{"output_tokens":5}}}`,

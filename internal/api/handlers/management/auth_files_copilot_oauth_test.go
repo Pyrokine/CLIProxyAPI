@@ -66,8 +66,8 @@ func TestCopilotManagementDeviceLoginIsBoundToInitiatorAndPersistsOnlyAfterAppro
 				}
 				return copilotManagementResponse(
 					r,
-					(`{"device_code":"server-only-device-fixture","user_code":"USER-FIX",` +
-						`"verification_uri":"https://github.com/login/device","expires_in":15,"interval":1}`),
+					`{"device_code":"server-only-device-fixture","user_code":"USER-FIX",`+
+						`"verification_uri":"https://github.com/login/device","expires_in":15,"interval":1}`,
 				), nil
 			case "https://github.com/login/oauth/access_token":
 				if err := r.ParseForm(); err != nil || r.Form.Get("device_code") != "server-only-device-fixture" ||
@@ -97,8 +97,8 @@ func TestCopilotManagementDeviceLoginIsBoundToInitiatorAndPersistsOnlyAfterAppro
 				}
 				return copilotManagementResponse(
 					r, fmt.Sprintf(
-						(`{"token":"inference-secret-fixture","expires_at":%d,"endpoints":{"api":"https://`+
-							`api.individual.githubcopilot.com"}}`),
+						`{"token":"inference-secret-fixture","expires_at":%d,"endpoints":{"api":"https://`+
+							`api.individual.githubcopilot.com"}}`,
 						time.Now().Add(time.Hour).Unix(),
 					),
 				), nil
@@ -254,8 +254,8 @@ func TestCopilotManagementQuotaUsesExactScheduledAuthIndex(t *testing.T) {
 			}
 			return copilotManagementResponse(
 				req,
-				(`{"private":"never-display","quota_snapshots":{"premium_interactions":{"percent_remaining":27.5,` +
-					`"quota_remaining":null}}}`),
+				`{"private":"never-display","quota_snapshots":{"premium_interactions":{"percent_remaining":27.5,`+
+					`"quota_remaining":null}}}`,
 			), nil
 		},
 	)

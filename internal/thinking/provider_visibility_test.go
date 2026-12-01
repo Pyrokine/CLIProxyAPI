@@ -214,8 +214,8 @@ func TestAntigravityNormalizesThinkingAliasAndHonorsOutputLimit(t *testing.T) {
 		{"snake only", `"thinking_config":{"thinking_level":"HIGH","includeThoughts":false}`, "high", flash, false},
 		{
 			"canonical effort",
-			(`"thinkingConfig":{"thinkingLevel":"low"},"thinking_config":{"thinking_level":"HIGH",` +
-				`"include_thoughts":true}`),
+			`"thinkingConfig":{"thinkingLevel":"low"},"thinking_config":{"thinking_level":"HIGH",` +
+				`"include_thoughts":true}`,
 			"low", flash, true,
 		},
 		{

@@ -602,7 +602,8 @@ func TestSpeedPricingReviewLegacyCacheWriteBase(t *testing.T) {
 						var reason string
 						var receipt sql.NullString
 						if err := store.db.QueryRow(
-							"SELECT cost_micro, cost_status, cost_reason, pricing_receipt FROM events").Scan(
+							"SELECT cost_micro, cost_status, cost_reason, pricing_receipt FROM events",
+						).Scan(
 							&amount, &status, &reason, &receipt,
 						); err != nil {
 							t.Fatal(err)
@@ -616,8 +617,8 @@ func TestSpeedPricingReviewLegacyCacheWriteBase(t *testing.T) {
 							)
 						}
 						t.Logf(
-							("entry=%s input_tokens=1000000 cache_write_tokens=%d speed=%s cost_micro=%d " +
-								"status=%s cache_write_base=prompt=3"),
+							"entry=%s input_tokens=1000000 cache_write_tokens=%d speed=%s cost_micro=%d "+
+								"status=%s cache_write_base=prompt=3",
 							entry,
 							detail.Tokens.CacheWriteTokens,
 							detail.ResponseSpeed,
@@ -707,7 +708,8 @@ func TestSpeedPricingReviewUnknownWithoutRulesRetainsReservation(t *testing.T) {
 				var status CostStatus
 				var reason, originalReceipt string
 				if err := store.db.QueryRow(
-					"SELECT cost_micro, cost_status, cost_reason, pricing_receipt FROM events").Scan(
+					"SELECT cost_micro, cost_status, cost_reason, pricing_receipt FROM events",
+				).Scan(
 					&amount, &status, &reason, &originalReceipt,
 				); err != nil {
 					t.Fatal(err)
@@ -752,8 +754,8 @@ func TestSpeedPricingReviewUnknownWithoutRulesRetainsReservation(t *testing.T) {
 					)
 				}
 				t.Logf(
-					("request_speed=%q response_speed=%q original_cost_micro=180 recalculated_cost_micro=360 " +
-						"status=%s tokens=20 reservation_cost_micro=%d"),
+					"request_speed=%q response_speed=%q original_cost_micro=180 recalculated_cost_micro=360 "+
+						"status=%s tokens=20 reservation_cost_micro=%d",
 					test.requested,
 					test.returned,
 					status,
@@ -1368,7 +1370,8 @@ func TestSpeedPricingReservationConsumesReceiptOnceAndSurvivesRecalculation(t *t
 					t, store, reservation.ID,
 				)
 				if err := store.db.QueryRow(
-					"SELECT cost_micro FROM api_key_reservation_event").Scan(&reservationCost); err != nil {
+					"SELECT cost_micro FROM api_key_reservation_event",
+				).Scan(&reservationCost); err != nil {
 					t.Fatal(err)
 				}
 				if afterCost != wantAfter || rawReceipt != afterReceipt || requests != afterRequests ||

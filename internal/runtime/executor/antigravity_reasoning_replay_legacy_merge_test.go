@@ -176,7 +176,7 @@ func legacyMergeAntigravityFunctionCallPartReplayWithSchemas(
 					payload, parallelModelIndex, name, callID, sig, args,
 				); appended {
 					return restoreAntigravityFunctionResponseReplayIdentity(
-						updated, currentResponseID, callID, name,
+						updated, currentResponseID, callID, name, 0, -1,
 					), true
 				}
 			}
@@ -185,7 +185,7 @@ func legacyMergeAntigravityFunctionCallPartReplayWithSchemas(
 					payload, frIndex, name, callID, sig, args,
 				); inserted {
 					return restoreAntigravityFunctionResponseReplayIdentity(
-						updated, currentResponseID, callID, name,
+						updated, currentResponseID, callID, name, 0, -1,
 					), true
 				}
 			}

@@ -45,14 +45,16 @@ func runConfigListRequest(
 	return recorder
 }
 
+type providerBaseURLCase struct {
+	name       string
+	cfg        *config.Config
+	handler    func(*Handler, *gin.Context)
+	body       string
+	wantStatus int
+}
+
 func TestPatchProviderBaseURLAllowsLocalTargetsAndRejectsInvalidScheme(t *testing.T) {
-	tests := []struct {
-		name       string
-		cfg        *config.Config
-		handler    func(*Handler, *gin.Context)
-		body       string
-		wantStatus int
-	}{
+	tests := []providerBaseURLCase{
 		{
 			name: "gemini loopback",
 			cfg: &config.Config{
@@ -120,34 +122,11 @@ func TestPatchProviderBaseURLAllowsLocalTargetsAndRejectsInvalidScheme(t *testin
 		},
 	}
 
-	for _, tt := range tests {
-		t.Run(
-			tt.name, func(t *testing.T) {
-				h := newConfigListTestHandler(t, tt.cfg)
-				recorder := runConfigListRequest(
-					func(c *gin.Context) { tt.handler(h, c) }, http.MethodPatch, "/provider", tt.body,
-				)
-				if recorder.Code != tt.wantStatus {
-					t.Fatalf("status = %d, body = %s", recorder.Code, recorder.Body.String())
-				}
-				if tt.wantStatus == http.StatusBadRequest && !strings.Contains(
-					recorder.Body.String(), "invalid base-url",
-				) {
-					t.Fatalf("body = %s, want invalid base-url", recorder.Body.String())
-				}
-			},
-		)
-	}
+	checkProviderBaseURLCases(t, http.MethodPatch, tests)
 }
 
 func TestPutProviderBaseURLAllowsLocalTargetsAndRejectsInvalidScheme(t *testing.T) {
-	tests := []struct {
-		name       string
-		cfg        *config.Config
-		handler    func(*Handler, *gin.Context)
-		body       string
-		wantStatus int
-	}{
+	tests := []providerBaseURLCase{
 		{
 			name:       "gemini loopback",
 			cfg:        &config.Config{},
@@ -185,12 +164,17 @@ func TestPutProviderBaseURLAllowsLocalTargetsAndRejectsInvalidScheme(t *testing.
 		},
 	}
 
+	checkProviderBaseURLCases(t, http.MethodPut, tests)
+}
+
+func checkProviderBaseURLCases(t *testing.T, method string, tests []providerBaseURLCase) {
+	t.Helper()
 	for _, tt := range tests {
 		t.Run(
 			tt.name, func(t *testing.T) {
 				h := newConfigListTestHandler(t, tt.cfg)
 				recorder := runConfigListRequest(
-					func(c *gin.Context) { tt.handler(h, c) }, http.MethodPut, "/provider", tt.body,
+					func(c *gin.Context) { tt.handler(h, c) }, method, "/provider", tt.body,
 				)
 				if recorder.Code != tt.wantStatus {
 					t.Fatalf("status = %d, body = %s", recorder.Code, recorder.Body.String())

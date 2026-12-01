@@ -12,8 +12,8 @@ import (
 )
 
 func TestRegisteredResponsesClaudeStructuredOutput(t *testing.T) {
-	const schema = (`{"type":"object","properties":{"refs":{"type":"array","items":{"type":"string"}}},` +
-		`"additionalProperties":false}`)
+	const schema = `{"type":"object","properties":{"refs":{"type":"array","items":{"type":"string"}}},` +
+		`"additionalProperties":false}`
 	for _, test := range []struct {
 		name, fields, wantPrompt string
 		wantNative               bool

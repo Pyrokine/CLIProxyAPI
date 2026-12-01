@@ -24,16 +24,16 @@ Get 10% OFF GLM CODING PLAN：https://z.ai/subscribe?ic=8JVLJQFSKB
 <table>
 <tbody>
 <tr>
-<td style="width:180px"><a href="https://www.packyapi.com/register?aff=cliproxyapi">
-<img src="./assets/packycode.png" alt="PackyCode" style="width:150px"></a></td>
+<td style="width:180px;"><a href="https://www.packyapi.com/register?aff=cliproxyapi">
+<img src="./assets/packycode.png" alt="PackyCode" style="width:150px;"></a></td>
 <td>Thanks to PackyCode for sponsoring this project! PackyCode is a reliable and efficient API relay service provider,
 offering relay services for Claude Code, Codex, Gemini, and more. PackyCode provides special discounts for our software
 users: register using <a href="https://www.packyapi.com/register?aff=cliproxyapi">this link</a> and enter the
 "cliproxyapi" promo code during recharge to get 10% off.</td>
 </tr>
 <tr>
-<td style="width:180px"><a href="https://www.aicodemirror.com/register?invitecode=TJNAIF">
-<img src="./assets/aicodemirror.png" alt="AICodeMirror" style="width:150px"></a></td>
+<td style="width:180px;"><a href="https://www.aicodemirror.com/register?invitecode=TJNAIF">
+<img src="./assets/aicodemirror.png" alt="AICodeMirror" style="width:150px;"></a></td>
 <td>Thanks to AICodeMirror for sponsoring this project! AICodeMirror provides official high-stability relay services for
 Claude Code / Codex / Gemini CLI, with enterprise-grade concurrency, fast invoicing, and 24/7 dedicated technical
 support.
@@ -201,6 +201,21 @@ go build ./cmd/server
 
 Release-candidate validation also runs the race detector, Staticcheck v0.8.2, govulncheck v1.9.0, and `CGO_ENABLED=0`
 builds for Linux AMD64 and ARM64
+
+### Format changed files
+
+Use `gofmt` from the Go SDK for Go files. For JSON, YAML, Markdown, and other files handled by Prettier, install the
+locked development tool with `npm ci`:
+
+```bash
+gofmt -w cmd/server/main.go
+npm ci
+npm run format -- config.example.yaml
+npm run format:check -- config.example.yaml
+```
+
+Point your editor at the project's `node_modules/prettier` to use the same version and rules as the CLI. Go builds and
+tests still use the Go toolchain alone.
 
 ## Version and release behavior
 

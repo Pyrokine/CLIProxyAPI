@@ -12,7 +12,6 @@ import (
 	"errors"
 	"flag"
 	"fmt"
-	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -20,7 +19,9 @@ import (
 	"strings"
 	"time"
 
+	authfile "github.com/Pyrokine/CLIProxyAPI/v6/internal/auth"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/config"
+	"github.com/Pyrokine/CLIProxyAPI/v6/internal/httpwire"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/logging"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/misc"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/util"
@@ -149,23 +150,6 @@ func main() {
 	fmt.Printf("Model list saved to: %s\n", outputPath)
 }
 
-func safeAuthIdentity(auth *coreauth.Auth) (string, string) {
-	if auth == nil {
-		return "", ""
-	}
-	identity := strings.TrimSpace(auth.FileName)
-	if identity == "" {
-		identity = strings.TrimSpace(auth.ID)
-	}
-	if identity != "" {
-		identity = filepath.Base(filepath.Clean(identity))
-	}
-	if identity == "" || identity == "." || identity == string(filepath.Separator) {
-		identity = strings.ToLower(strings.TrimSpace(auth.Provider))
-	}
-	return auth.EnsureIndex(), identity
-}
-
 func defaultAntigravityFetchBaseURLs() []string {
 	return []string{antigravityBaseURLDaily, antigravityBaseURLProd, antigravitySandboxBaseURLDaily}
 }
@@ -197,7 +181,8 @@ func fetchModels(ctx context.Context, auths []*coreauth.Auth, baseURLs []string,
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		authIndex, identity := safeAuthIdentity(auth)
+		identity := authfile.FileAuthDisplayName(auth.FileName, auth.ID, auth.Provider)
+		authIndex := auth.EnsureIndex()
 		fmt.Printf("Using auth: auth_index=%s identity=%s\n", authIndex, identity)
 		fetchCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 		models, err := fetchModelsFromBaseURLs(fetchCtx, auth, baseURLs, client)
@@ -208,7 +193,7 @@ func fetchModels(ctx context.Context, auths []*coreauth.Auth, baseURLs []string,
 		if err == nil {
 			err = errors.New("no models returned")
 		}
-		err = safeRequestError(err, authStringValues(auth)...)
+		err = util.RedactRequestError(err, authStringValues(auth)...)
 		_, _ = fmt.Fprintf(os.Stderr, "warning: auth_index=%s model fetch failed: %v\n", authIndex, err)
 		failures = append(failures, fmt.Errorf("auth_index=%s: %w", authIndex, err))
 	}
@@ -300,9 +285,9 @@ func fetchAntigravityModelsAttempt(
 
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, safeRequestError(err, secrets...)
+		return nil, util.RedactRequestError(err, secrets...)
 	}
-	body, err := readAndClose(resp.Body)
+	body, err := httpwire.ReadResponseBodyAndClose(resp.Body)
 	if err != nil {
 		return nil, err
 	}
@@ -358,25 +343,6 @@ func parseAntigravityModels(body []byte) ([]modelEntry, error) {
 	return models, nil
 }
 
-func readAndClose(body io.ReadCloser) ([]byte, error) {
-	if body == nil {
-		return nil, errors.New("response body is nil")
-	}
-	raw, errRead := io.ReadAll(body)
-	errClose := body.Close()
-	var responseErrors []error
-	if errRead != nil {
-		responseErrors = append(responseErrors, fmt.Errorf("read response body: %w", errRead))
-	}
-	if errClose != nil {
-		responseErrors = append(responseErrors, fmt.Errorf("close response body: %w", errClose))
-	}
-	if len(responseErrors) > 0 {
-		return nil, errors.Join(responseErrors...)
-	}
-	return raw, nil
-}
-
 func authStringValues(auth *coreauth.Auth, additional ...string) []string {
 	values := append([]string(nil), additional...)
 	if auth == nil {
@@ -401,23 +367,6 @@ func containsAnySecret(raw []byte, secrets []string) bool {
 		}
 	}
 	return false
-}
-
-func safeRequestError(err error, secrets ...string) error {
-	if err == nil {
-		return nil
-	}
-	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-		return err
-	}
-	message := err.Error()
-	for _, secret := range secrets {
-		secret = strings.TrimSpace(secret)
-		if secret != "" {
-			message = strings.ReplaceAll(message, secret, "[REDACTED]")
-		}
-	}
-	return errors.New(message)
 }
 
 func metaStringValue(metadata map[string]any, key string) string {

@@ -16,7 +16,7 @@ func UpdateAvailable(installed, latest string) bool {
 	if installed == "" || latest == "" || installed == latest {
 		return false
 	}
-	comparison, comparableVersion := compareVersions(installed, latest)
+	comparison, comparableVersion := CompareVersions(installed, latest)
 	if !comparableVersion {
 		return true
 	}
@@ -31,10 +31,10 @@ func normalizeVersion(version string) string {
 	return version
 }
 
-// compareVersions compares dotted numeric versions segment by segment, with
+// CompareVersions compares dotted numeric versions segment by segment, with
 // missing segments treated as zero. It reports false when either version
 // contains a non-numeric segment.
-func compareVersions(a, b string) (int, bool) {
+func CompareVersions(a, b string) (int, bool) {
 	segmentsA := strings.Split(a, ".")
 	segmentsB := strings.Split(b, ".")
 	length := max(len(segmentsB), len(segmentsA))

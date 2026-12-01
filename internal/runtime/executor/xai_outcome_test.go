@@ -168,8 +168,8 @@ func TestXAIMediaRecordsOnlyObservedTokens(t *testing.T) {
 					ctx, records := xaiOutcomeContext(t)
 					const read = 3
 					wire := fmt.Sprintf(
-						(`{"model":%q,%s,"usage":{"input_tokens":7,"output_tokens":5,"total_tokens":12,` +
-							`"input_tokens_details":{"cached_tokens":%d}}}`),
+						`{"model":%q,%s,"usage":{"input_tokens":7,"output_tokens":5,"total_tokens":12,`+
+							`"input_tokens_details":{"cached_tokens":%d}}}`,
 						media.model,
 						media.result,
 						read,

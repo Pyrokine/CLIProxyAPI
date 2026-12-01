@@ -2419,12 +2419,12 @@ type xaiPreparedResponseNormalizer struct {
 	identity            *xaiToolIdentityResponseNormalizer
 	dispatcher          *xaiNamespaceDispatcherResponseNormalizer
 	patch               *translatorcommon.ResponsesPatchBridge
-	restorePatchTools   bool
 	patchNamespaces     map[string]bool
 	patchDispatcherCall map[string]*xaiPatchDispatcherCall
 	sourceClosed        bool
 	sentinelSeen        bool
 	failed              bool
+	restorePatchTools   bool
 }
 
 type xaiNamespaceDispatcherResponseNormalizer struct {

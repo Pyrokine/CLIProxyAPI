@@ -17,11 +17,11 @@ import (
 	"github.com/tidwall/gjson"
 )
 
-const googleMediaImageResponse = ((`{"responseId":"nano-output","modelVersion":"gemini-nano-banana-2.1",` +
+const googleMediaImageResponse = (`{"responseId":"nano-output","modelVersion":"gemini-nano-banana-2.1",` +
 	`"candidates":[{"content":{"role":"model",`) +
 	`"parts":[{"text":"synthetic image"},{"inlineData":{"mimeType":"image/webp","data":"QUFB"},` +
 	`"thoughtSignature":"synthetic-signature"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":3,` +
-	`"candidatesTokenCount":5,"totalTokenCount":8}}`)
+	`"candidatesTokenCount":5,"totalTokenCount":8}}`
 
 func TestNanoBanana21ExistingGoogleExecutorChannels(t *testing.T) {
 	for _, channel := range []string{"gemini", "vertex", "gemini-cli", "antigravity"} {

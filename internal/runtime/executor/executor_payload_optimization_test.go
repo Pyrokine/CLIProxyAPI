@@ -119,11 +119,11 @@ func TestCodexImageBuildersPreservePayloads(t *testing.T) {
 		t.Fatalf("tool model = %q", got)
 	}
 
-	result := codexImageCallResult{
+	result := util.ResponsesImageResult{
 		Result: "AA==", OutputFormat: "png", RevisedPrompt: `revised "prompt"`, Quality: "high", Size: "1024x1024",
 	}
 	response, errBuild := codexBuildImagesAPIResponse(
-		[]codexImageCallResult{result}, 123, []byte(`{"images":1}`), result, "b64_json",
+		[]util.ResponsesImageResult{result}, 123, []byte(`{"images":1}`), result, "b64_json",
 	)
 	if errBuild != nil {
 		t.Fatalf("codexBuildImagesAPIResponse returned error: %v", errBuild)
@@ -147,7 +147,7 @@ var benchmarkExecutorPayloadOutput []byte
 
 func BenchmarkCodexBuildImagesAPIResponseLargePayload(b *testing.B) {
 	image := strings.Repeat("A", 2<<20)
-	results := []codexImageCallResult{
+	results := []util.ResponsesImageResult{
 		{Result: image, OutputFormat: "png"},
 		{Result: image, OutputFormat: "png"},
 		{Result: image, OutputFormat: "png"},
@@ -157,7 +157,7 @@ func BenchmarkCodexBuildImagesAPIResponseLargePayload(b *testing.B) {
 		results,
 		1,
 		[]byte(`{"images":4}`),
-		codexImageCallResult{},
+		util.ResponsesImageResult{},
 		"b64_json",
 	)
 	if err != nil || !gjson.ValidBytes(output) || gjson.GetBytes(output, "data.#").Int() != 4 {
@@ -173,7 +173,7 @@ func BenchmarkCodexBuildImagesAPIResponseLargePayload(b *testing.B) {
 	b.ResetTimer()
 	for b.Loop() {
 		benchmarkExecutorPayloadOutput, _ = codexBuildImagesAPIResponse(
-			results, 1, []byte(`{"images":4}`), codexImageCallResult{}, "b64_json",
+			results, 1, []byte(`{"images":4}`), util.ResponsesImageResult{}, "b64_json",
 		)
 	}
 }

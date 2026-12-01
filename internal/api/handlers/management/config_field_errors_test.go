@@ -60,9 +60,9 @@ func TestInvalidPayloadReplacementRegexRejectedByValidateAndSave(t *testing.T) {
 	const regexField = "payload.replace[0].replacements[1].pattern"
 	const pattern = "[fixture-private-pattern"
 	const replacement = "fixture-private-replacement"
-	const validRule = (("payload:\n  replace:\n    - target: {role: user, all: true}\n      " +
+	const validRule = ("payload:\n  replace:\n    - target: {role: user, all: true}\n      " +
 		"replacements:\n        - fixture-text: ") +
-		"\"\"\n")
+		"\"\"\n"
 	body := original + validRule + "        - {pattern: '" + pattern + "', replacement: '" + replacement + "'}\n"
 	h := newConfigBasicTestHandler(t, &config.Config{Port: 8317})
 	if err := os.WriteFile(h.configFilePath, []byte(original), 0o600); err != nil {

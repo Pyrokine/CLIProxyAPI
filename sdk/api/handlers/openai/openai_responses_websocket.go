@@ -1323,19 +1323,7 @@ func normalizeResponseSubsequentRequest(
 				normalized = bytes.Clone(rawJSON)
 			}
 			normalized, _ = sjson.SetBytes(normalized, "previous_response_id", prev)
-			if !gjson.GetBytes(normalized, "model").Exists() {
-				modelName := strings.TrimSpace(gjson.GetBytes(lastRequest, "model").String())
-				if modelName != "" {
-					normalized, _ = sjson.SetBytes(normalized, "model", modelName)
-				}
-			}
-			if !gjson.GetBytes(normalized, "instructions").Exists() {
-				instructions := gjson.GetBytes(lastRequest, "instructions")
-				if instructions.Exists() {
-					normalized, _ = sjson.SetRawBytes(normalized, "instructions", []byte(instructions.Raw))
-				}
-			}
-			normalized, _ = sjson.SetBytes(normalized, "stream", true)
+			normalized = applyResponsesWebsocketContinuationDefaults(normalized, lastRequest)
 			return normalized, bytes.Clone(normalized), nil
 		}
 	}
@@ -1361,36 +1349,19 @@ func normalizeResponseSubsequentRequest(
 			Error:      fmt.Errorf("failed to merge websocket input: %w", errSet),
 		}
 	}
-	if !gjson.GetBytes(normalized, "model").Exists() {
-		modelName := strings.TrimSpace(gjson.GetBytes(lastRequest, "model").String())
-		if modelName != "" {
-			normalized, _ = sjson.SetBytes(normalized, "model", modelName)
-		}
-	}
-	if !gjson.GetBytes(normalized, "instructions").Exists() {
-		instructions := gjson.GetBytes(lastRequest, "instructions")
-		if instructions.Exists() {
-			normalized, _ = sjson.SetRawBytes(normalized, "instructions", []byte(instructions.Raw))
-		}
-	}
-	normalized, _ = sjson.SetBytes(normalized, "stream", true)
+	normalized = applyResponsesWebsocketContinuationDefaults(normalized, lastRequest)
 	return normalized, bytes.Clone(normalized), nil
 }
 
-type responsesWebsocketInputItem struct {
-	raw      json.RawMessage
+type responsesWebsocketItem[Raw json.RawMessage | string] struct {
+	raw      Raw
 	itemType string
 	id       string
 	callID   string
 }
 
-type responsesWebsocketMergeInputItem struct {
-	// raw may reference caller-owned request buffers and must not escape the merge.
-	raw      string
-	itemType string
-	id       string
-	callID   string
-}
+type responsesWebsocketInputItem = responsesWebsocketItem[json.RawMessage]
+type responsesWebsocketMergeInputItem = responsesWebsocketItem[string]
 
 func mergeResponsesWebsocketInput(
 	lastRequest []byte,
@@ -1433,7 +1404,7 @@ func mergeResponsesWebsocketInput(
 	}
 
 	items = dedupeResponsesWebsocketMergeFunctionCalls(items)
-	items = dedupeResponsesWebsocketMergeInputItems(items)
+	items = dedupeResponsesWebsocketInputItems(items)
 	return marshalResponsesWebsocketMergeInputItems(items), nil
 }
 
@@ -1560,46 +1531,6 @@ func dedupeResponsesWebsocketMergeFunctionCalls(
 	return filtered
 }
 
-func dedupeResponsesWebsocketMergeInputItems(
-	items []responsesWebsocketMergeInputItem,
-) []responsesWebsocketMergeInputItem {
-	referencedCallIDs := make(map[string]struct{}, len(items))
-	for _, item := range items {
-		if isResponsesToolCallOutputType(item.itemType) && item.callID != "" {
-			referencedCallIDs[item.callID] = struct{}{}
-		}
-	}
-
-	keepIndexByID := make(map[string]int, len(items))
-	keepReferencedByID := make(map[string]bool, len(items))
-	for index, item := range items {
-		if item.id == "" {
-			continue
-		}
-		_, referenced := referencedCallIDs[item.callID]
-		referenced = referenced && item.callID != ""
-		if _, seen := keepIndexByID[item.id]; !seen {
-			keepIndexByID[item.id] = index
-			keepReferencedByID[item.id] = referenced
-			continue
-		}
-		if referenced || !keepReferencedByID[item.id] {
-			keepIndexByID[item.id] = index
-			keepReferencedByID[item.id] = referenced
-		}
-	}
-
-	filtered := items[:0]
-	for index, item := range items {
-		if item.id != "" && keepIndexByID[item.id] != index {
-			continue
-		}
-		filtered = append(filtered, item)
-	}
-	clear(items[len(filtered):])
-	return filtered
-}
-
 func marshalResponsesWebsocketMergeInputItems(items []responsesWebsocketMergeInputItem) []byte {
 	outputLength := 2
 	if len(items) > 1 {
@@ -1680,7 +1611,9 @@ func marshalResponsesWebsocketInputItems(items []responsesWebsocketInputItem) (s
 	return string(out), nil
 }
 
-func dedupeResponsesWebsocketInputItems(items []responsesWebsocketInputItem) []responsesWebsocketInputItem {
+func dedupeResponsesWebsocketInputItems[Raw json.RawMessage | string](
+	items []responsesWebsocketItem[Raw],
+) []responsesWebsocketItem[Raw] {
 	referencedCallIDs := make(map[string]struct{}, len(items))
 	for _, item := range items {
 		if isResponsesToolCallOutputType(item.itemType) && item.callID != "" {
@@ -1782,6 +1715,10 @@ func normalizeResponseTranscriptReplacement(rawJSON []byte, lastRequest []byte) 
 		normalized = bytes.Clone(rawJSON)
 	}
 	normalized, _ = sjson.DeleteBytes(normalized, "previous_response_id")
+	return bytes.Clone(applyResponsesWebsocketContinuationDefaults(normalized, lastRequest))
+}
+
+func applyResponsesWebsocketContinuationDefaults(normalized, lastRequest []byte) []byte {
 	if !gjson.GetBytes(normalized, "model").Exists() {
 		modelName := strings.TrimSpace(gjson.GetBytes(lastRequest, "model").String())
 		if modelName != "" {
@@ -1795,7 +1732,7 @@ func normalizeResponseTranscriptReplacement(rawJSON []byte, lastRequest []byte) 
 		}
 	}
 	normalized, _ = sjson.SetBytes(normalized, "stream", true)
-	return bytes.Clone(normalized)
+	return normalized
 }
 
 // sendWebsocketError logs, writes, and records an error event on the WebSocket connection.
@@ -2576,11 +2513,11 @@ type websocketTimelineRecorder struct {
 	mu           sync.Mutex
 	context      *gin.Context
 	source       websocketTimelineSource
-	sourceFailed bool
 	cleanupQueue *internallogging.FileBodySourceCleanupQueue
 	fallback     *internallogging.BoundedLogBuffer
 	size         int
 	truncated    bool
+	sourceFailed bool
 }
 
 func newWebsocketTimelineRecorder(c *gin.Context) *websocketTimelineRecorder {

@@ -4,9 +4,11 @@ Checked on 2026-11-18
 
 ## Catalog boundaries
 
-The embedded inventory supplies default model names and capabilities. Remote catalogs, the Codex client manifest,
-user `models.json`, and runtime credential discovery have separate lifecycles. A requestable route requires a
-registered credential with the appropriate account entitlement, enabled model, exclusions, quota, and API key policy.
+The embedded inventory supplies default model names and capabilities. The built-in `models.source.json` and
+`codex_client_models.source.json` use the [same text fragments as built-in prices](PRICE_SOURCES.md).
+Remote catalogs, the Codex client manifest, user `models.json`, and runtime credential discovery update independently.
+A route requires a registered credential and an enabled model. Account entitlements, model exclusions, quota,
+and API key policy determine whether a request can use the route.
 
 Default changes use the existing preview and per-model confirmation flow. User aliases, disabled models, custom
 prices, and deletion decisions keep their existing meaning. Price-only records do not create inventory entries.
@@ -43,8 +45,7 @@ access requirements continue to apply to each account; restricted models are not
 - [Codex plan pricing](https://learn.chatgpt.com/docs/pricing)
 - [Official client manifest](https://raw.githubusercontent.com/openai/codex/main/codex-rs/models-manager/models.json)
 - [Runtime provider catalog](https://raw.githubusercontent.com/router-for-me/models/refs/heads/main/models.json)
-- [Runtime client mirror](
-  https://raw.githubusercontent.com/router-for-me/models/refs/heads/main/codex_client_models.json)
+- [Runtime client mirror][codex-mirror]
 
 Paid Codex sections add `gpt-6.2-astra`, `gpt-6.2-sol`, and `gpt-6.1-terra`. Their default client context limits are
 272,000, 500,000, and 500,000 tokens. GPT-6.1 Sol also uses 500,000. GPT-5.6 client routes retain their current
@@ -227,8 +228,7 @@ supported. Realtime voice WebSocket support remains unimplemented, and real Meta
 ## iFlow, Devin, Home, and plugins
 
 - [iFlow shutdown announcement](https://vibex.iflow.cn/t/topic/4819)
-- [Devin public catalog mirror](
-  https://raw.githubusercontent.com/router-for-me/models/refs/heads/main/devin_models.json)
+- [Devin public catalog mirror][devin-mirror]
 
 iFlow API, model library, and CLI service closed on 2026-04-17. Its default inventory is empty and its exact historical
 metadata remains queryable. First-party model fees are not assigned to the retired subscription channel.
@@ -240,3 +240,6 @@ vendor price list; Devin subscription token rates remain unknown.
 Home keeps provider-bound same-ID routes and aggregates capabilities across requestable sources. Plugin and generic
 compatibility routes use their configured or discovered inventory. Actual account access and provider billing were not
 measured in this local update.
+
+[codex-mirror]: https://raw.githubusercontent.com/router-for-me/models/refs/heads/main/codex_client_models.json
+[devin-mirror]: https://raw.githubusercontent.com/router-for-me/models/refs/heads/main/devin_models.json

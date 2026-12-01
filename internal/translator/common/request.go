@@ -229,3 +229,22 @@ func ClaudeOutputJSONSchema(format gjson.Result) gjson.Result {
 	}
 	return gjson.Result{}
 }
+
+// ShortenCodexToolName trims the legacy Codex tool name without rewriting its characters.
+func ShortenCodexToolName(name string) string {
+	const limit = 64
+	if len(name) <= limit {
+		return name
+	}
+	if strings.HasPrefix(name, "mcp__") {
+		idx := strings.LastIndex(name, "__")
+		if idx > 0 {
+			candidate := "mcp__" + name[idx+2:]
+			if len(candidate) > limit {
+				return candidate[:limit]
+			}
+			return candidate
+		}
+	}
+	return name[:limit]
+}

@@ -5,16 +5,15 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"mime"
 	"mime/multipart"
 	"net/http"
-	"net/textproto"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/config"
+	"github.com/Pyrokine/CLIProxyAPI/v6/internal/httpwire"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/runtime/executor/helps"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/thinking"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/util"
@@ -126,76 +125,18 @@ func (e *OpenAICompatExecutor) Execute(
 		return resp, err
 	}
 
-	from := opts.SourceFormat
-	to := sdktranslator.FromString("openai")
-	isCompat := helps.APIKeyModelIsCompat(req)
+	to := sdktranslator.FormatOpenAI
 	endpoint := "/chat/completions"
 	if opts.Alt == "responses/compact" {
 		to = sdktranslator.FromString("openai-response")
 		endpoint = "/responses/compact"
 	}
 	clineNonstream := endpoint == "/chat/completions" && isClineCompatEndpoint(baseURL)
-	originalPayloadSource := req.Payload
-	if len(opts.OriginalRequest) > 0 {
-		originalPayloadSource = opts.OriginalRequest
-	}
-	requestedModel := payloadRequestedModel(opts, req.Model)
-	normalizeToolResults := helps.ShouldNormalizeOpenAIToolResultsForModel(
-		e.resolveCompatConfig(auth, req), baseModel, requestedModel,
-	)
-	originalPayload := originalPayloadSource
-	translatedPayload := req.Payload
-	if normalizeToolResults && from == sdktranslator.FormatClaude {
-		originalPayload = helps.NormalizeClaudeToolResultsTextOnly(originalPayload)
-		translatedPayload = helps.NormalizeClaudeToolResultsTextOnly(translatedPayload)
-	}
-	originalTranslated, translated, err := helps.TranslateRequestPairWithAPIKeyModelCompatibilityChecked(
-		ctx, opts.Headers, e.cfg, from, to, baseModel, originalPayload, translatedPayload, opts.Stream, isCompat, &req,
+	translated, finalModel, err := e.prepareOpenAICompatPayload(
+		ctx, auth, &req, opts, to, baseModel, compaction, false, clineNonstream,
 	)
 	if err != nil {
 		return resp, err
-	}
-	if normalizeToolResults {
-		translated = helps.NormalizeOpenAIToolResultsTextOnly(translated)
-	}
-	if opts.Alt != "responses/compact" {
-		translated, err = helps.NormalizeOpenAIMaxTokens(
-			translated,
-			helps.ShouldUseMaxCompletionTokensForModel(e.resolveCompatConfig(auth, req), baseModel, requestedModel),
-		)
-		if err != nil {
-			return resp, err
-		}
-	}
-
-	translated, err = helps.ApplyThinkingWithSourcePayload(
-		translated, req.Payload, originalPayloadSource, req.Model, from.String(), to.String(), e.Identifier(), req,
-	)
-	if err != nil {
-		return resp, err
-	}
-	if clineNonstream {
-		translated = helps.SetBoolIfDifferent(translated, "stream", true)
-		translated = helps.SetBoolIfDifferent(translated, "stream_options.include_usage", true)
-	}
-	claudeToolReasoning := openAICompatClaudeToolReasoningPaths(translated, from, to, isCompat)
-	trackedPaths := append([]string{"prompt_cache_key"}, claudeToolReasoning...)
-	translated, touched := applyPayloadConfigWithRequestTracked(
-		e.cfg, baseModel, to.String(), from.String(), "", translated, originalTranslated,
-		requestedModel, payloadRequestPath(opts), opts.Headers, e.Identifier(), trackedPaths...,
-	)
-
-	finalModel := gjson.GetBytes(translated, "model").String()
-	translated = fillOpenAICompatClaudeToolReasoning(translated, claudeToolReasoning, touched, baseModel, finalModel)
-	if err := bindFinalModelContext(&req, auth, opts, finalModel); err != nil {
-		return resp, err
-	}
-	translated, err = compaction.finalizeRequest(translated, clineNonstream)
-	if err != nil {
-		return resp, err
-	}
-	if opts.Alt != "responses/compact" && !touched["prompt_cache_key"] {
-		translated = e.applyPromptCacheKey(auth, from, finalModel, req, opts, translated, ctx)
 	}
 	if opts.Alt == "responses/compact" {
 		if updated, errDelete := sjson.DeleteBytes(translated, "stream"); errDelete == nil {
@@ -315,6 +256,45 @@ func (e *OpenAICompatExecutor) Execute(
 	return resp, nil
 }
 
+func (e *OpenAICompatExecutor) sendOpenAICompatImageRequest(
+	ctx context.Context,
+	auth *cliproxyauth.Auth,
+	clientHeaders http.Header,
+	url, apiKey, contentType string,
+	payload []byte,
+	stream bool,
+) (*http.Response, error) {
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(payload))
+	if err != nil {
+		return nil, err
+	}
+	httpReq.Header.Set("Content-Type", contentType)
+	if stream {
+		httpReq.Header.Set("Accept", "text/event-stream")
+		httpReq.Header.Set("Cache-Control", "no-cache")
+	}
+	credential := ""
+	if apiKey != "" {
+		credential = "Bearer " + apiKey
+	}
+	util.ApplyCredentialHeader(httpReq, "Authorization", credential)
+	httpReq.Header.Set("User-Agent", "cli-proxy-openai-compat")
+	var attrs map[string]string
+	if auth != nil {
+		attrs = auth.Attributes
+	}
+	util.ApplyCustomHeadersFromAttrs(httpReq, attrs, clientHeaders)
+	recordUpstreamRequest(ctx, e.cfg, url, httpReq.Header.Clone(), payload, e.Identifier(), auth)
+
+	httpClient := newOriginBoundHTTPClient(ctx, e.cfg, auth)
+	httpResp, err := httpClient.Do(httpReq)
+	if err != nil {
+		recordAPIResponseError(ctx, e.cfg, err, httpResp)
+		return nil, err
+	}
+	return httpResp, nil
+}
+
 func (e *OpenAICompatExecutor) executeImages(
 	ctx context.Context,
 	auth *cliproxyauth.Auth,
@@ -362,28 +342,8 @@ func (e *OpenAICompatExecutor) executeImages(
 	reporter.setTranslatedReasoningEffort(payload, "openai")
 
 	url := strings.TrimSuffix(baseURL, "/") + endpointPath
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(payload))
+	httpResp, err := e.sendOpenAICompatImageRequest(ctx, auth, opts.Headers, url, apiKey, contentType, payload, false)
 	if err != nil {
-		return resp, err
-	}
-	httpReq.Header.Set("Content-Type", contentType)
-	credential := ""
-	if apiKey != "" {
-		credential = "Bearer " + apiKey
-	}
-	util.ApplyCredentialHeader(httpReq, "Authorization", credential)
-	httpReq.Header.Set("User-Agent", "cli-proxy-openai-compat")
-	var attrs map[string]string
-	if auth != nil {
-		attrs = auth.Attributes
-	}
-	util.ApplyCustomHeadersFromAttrs(httpReq, attrs, opts.Headers)
-	recordUpstreamRequest(ctx, e.cfg, url, httpReq.Header.Clone(), payload, e.Identifier(), auth)
-
-	httpClient := newOriginBoundHTTPClient(ctx, e.cfg, auth)
-	httpResp, err := httpClient.Do(httpReq)
-	if err != nil {
-		recordAPIResponseError(ctx, e.cfg, err, httpResp)
 		return resp, err
 	}
 	defer closeOpenAICompatBody(httpResp.Body)
@@ -448,66 +408,10 @@ func (e *OpenAICompatExecutor) ExecuteStream(
 		return nil, err
 	}
 
-	from := opts.SourceFormat
-	to := sdktranslator.FromString("openai")
-	isCompat := helps.APIKeyModelIsCompat(req)
-	originalPayloadSource := req.Payload
-	if len(opts.OriginalRequest) > 0 {
-		originalPayloadSource = opts.OriginalRequest
-	}
-	requestedModel := payloadRequestedModel(opts, req.Model)
-	normalizeToolResults := helps.ShouldNormalizeOpenAIToolResultsForModel(
-		e.resolveCompatConfig(auth, req), baseModel, requestedModel,
-	)
-	originalPayload := originalPayloadSource
-	translatedPayload := req.Payload
-	if normalizeToolResults && from == sdktranslator.FormatClaude {
-		originalPayload = helps.NormalizeClaudeToolResultsTextOnly(originalPayload)
-		translatedPayload = helps.NormalizeClaudeToolResultsTextOnly(translatedPayload)
-	}
-	originalTranslated, translated, err := helps.TranslateRequestPairWithAPIKeyModelCompatibilityChecked(
-		ctx, opts.Headers, e.cfg, from, to, baseModel, originalPayload, translatedPayload, true, isCompat, &req,
-	)
+	to := sdktranslator.FormatOpenAI
+	translated, _, err := e.prepareOpenAICompatPayload(ctx, auth, &req, opts, to, baseModel, compaction, true, false)
 	if err != nil {
 		return nil, err
-	}
-	// Request usage by default; explicit payload rules retain final control.
-	translated = helps.SetBoolIfDifferent(translated, "stream_options.include_usage", true)
-	if normalizeToolResults {
-		translated = helps.NormalizeOpenAIToolResultsTextOnly(translated)
-	}
-	translated, err = helps.NormalizeOpenAIMaxTokens(
-		translated,
-		helps.ShouldUseMaxCompletionTokensForModel(e.resolveCompatConfig(auth, req), baseModel, requestedModel),
-	)
-	if err != nil {
-		return nil, err
-	}
-
-	translated, err = helps.ApplyThinkingWithSourcePayload(
-		translated, req.Payload, originalPayloadSource, req.Model, from.String(), to.String(), e.Identifier(), req,
-	)
-	if err != nil {
-		return nil, err
-	}
-	claudeToolReasoning := openAICompatClaudeToolReasoningPaths(translated, from, to, isCompat)
-	trackedPaths := append([]string{"prompt_cache_key"}, claudeToolReasoning...)
-	translated, touched := applyPayloadConfigWithRequestTracked(
-		e.cfg, baseModel, to.String(), from.String(), "", translated, originalTranslated,
-		requestedModel, payloadRequestPath(opts), opts.Headers, e.Identifier(), trackedPaths...,
-	)
-
-	finalModel := gjson.GetBytes(translated, "model").String()
-	translated = fillOpenAICompatClaudeToolReasoning(translated, claudeToolReasoning, touched, baseModel, finalModel)
-	if err := bindFinalModelContext(&req, auth, opts, finalModel); err != nil {
-		return nil, err
-	}
-	translated, err = compaction.finalizeRequest(translated, false)
-	if err != nil {
-		return nil, err
-	}
-	if opts.Alt != "responses/compact" && !touched["prompt_cache_key"] {
-		translated = e.applyPromptCacheKey(auth, from, finalModel, req, opts, translated, ctx)
 	}
 
 	reporter.setTranslatedReasoningEffort(translated, to.String())
@@ -547,6 +451,85 @@ func (e *OpenAICompatExecutor) ExecuteStream(
 	out := make(chan cliproxyexecutor.StreamChunk)
 	go e.forwardChatStream(ctx, httpResp, out, req, opts, translated, reporter)
 	return &cliproxyexecutor.StreamResult{Headers: httpResp.Header.Clone(), Chunks: out}, nil
+}
+
+func (e *OpenAICompatExecutor) prepareOpenAICompatPayload(
+	ctx context.Context,
+	auth *cliproxyauth.Auth,
+	req *cliproxyexecutor.Request,
+	opts cliproxyexecutor.Options,
+	to sdktranslator.Format,
+	baseModel string,
+	compaction *openAICompatCompaction,
+	stream, clineNonstream bool,
+) ([]byte, string, error) {
+	from := opts.SourceFormat
+	isCompat := helps.APIKeyModelIsCompat(*req)
+	originalPayloadSource := originalRequestPayload(*req, opts)
+	requestedModel := payloadRequestedModel(opts, req.Model)
+	normalizeToolResults := helps.ShouldNormalizeOpenAIToolResultsForModel(
+		e.resolveCompatConfig(auth, *req), baseModel, requestedModel,
+	)
+	originalPayload := originalPayloadSource
+	translatedPayload := req.Payload
+	if normalizeToolResults && from == sdktranslator.FormatClaude {
+		originalPayload = helps.NormalizeClaudeToolResultsTextOnly(originalPayload)
+		translatedPayload = helps.NormalizeClaudeToolResultsTextOnly(translatedPayload)
+	}
+	originalTranslated, translated, err := helps.TranslateRequestPairWithAPIKeyModelCompatibilityChecked(
+		ctx, opts.Headers, e.cfg, from, to, baseModel, originalPayload, translatedPayload,
+		stream || opts.Stream, isCompat, req,
+	)
+	if err != nil {
+		return nil, "", err
+	}
+	if stream {
+		// Request usage by default; explicit payload rules retain final control.
+		translated = helps.SetBoolIfDifferent(translated, "stream_options.include_usage", true)
+	}
+	if normalizeToolResults {
+		translated = helps.NormalizeOpenAIToolResultsTextOnly(translated)
+	}
+	if stream || opts.Alt != "responses/compact" {
+		translated, err = helps.NormalizeOpenAIMaxTokens(
+			translated,
+			helps.ShouldUseMaxCompletionTokensForModel(e.resolveCompatConfig(auth, *req), baseModel, requestedModel),
+		)
+		if err != nil {
+			return nil, "", err
+		}
+	}
+
+	translated, err = helps.ApplyThinkingWithSourcePayload(
+		translated, req.Payload, originalPayloadSource, req.Model, from.String(), to.String(), e.Identifier(), *req,
+	)
+	if err != nil {
+		return nil, "", err
+	}
+	if clineNonstream {
+		translated = helps.SetBoolIfDifferent(translated, "stream", true)
+		translated = helps.SetBoolIfDifferent(translated, "stream_options.include_usage", true)
+	}
+	claudeToolReasoning := openAICompatClaudeToolReasoningPaths(translated, from, to, isCompat)
+	trackedPaths := append([]string{"prompt_cache_key"}, claudeToolReasoning...)
+	translated, touched := applyPayloadConfigWithRequestTracked(
+		e.cfg, baseModel, to.String(), from.String(), "", translated, originalTranslated,
+		requestedModel, payloadRequestPath(opts), opts.Headers, e.Identifier(), trackedPaths...,
+	)
+
+	finalModel := gjson.GetBytes(translated, "model").String()
+	translated = fillOpenAICompatClaudeToolReasoning(translated, claudeToolReasoning, touched, baseModel, finalModel)
+	if err := bindFinalModelContext(req, auth, opts, finalModel); err != nil {
+		return nil, "", err
+	}
+	translated, err = compaction.finalizeRequest(translated, clineNonstream)
+	if err != nil {
+		return nil, "", err
+	}
+	if opts.Alt != "responses/compact" && !touched["prompt_cache_key"] {
+		translated = e.applyPromptCacheKey(auth, from, finalModel, *req, opts, translated, ctx)
+	}
+	return translated, finalModel, nil
 }
 
 func openAICompatClaudeToolReasoningPaths(payload []byte, from, to sdktranslator.Format, compatible bool) []string {
@@ -666,30 +649,8 @@ func (e *OpenAICompatExecutor) executeImagesStream(
 	reporter.setTranslatedReasoningEffort(payload, "openai")
 
 	url := strings.TrimSuffix(baseURL, "/") + endpointPath
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(payload))
+	httpResp, err := e.sendOpenAICompatImageRequest(ctx, auth, opts.Headers, url, apiKey, contentType, payload, true)
 	if err != nil {
-		return nil, err
-	}
-	httpReq.Header.Set("Content-Type", contentType)
-	httpReq.Header.Set("Accept", "text/event-stream")
-	httpReq.Header.Set("Cache-Control", "no-cache")
-	credential := ""
-	if apiKey != "" {
-		credential = "Bearer " + apiKey
-	}
-	util.ApplyCredentialHeader(httpReq, "Authorization", credential)
-	httpReq.Header.Set("User-Agent", "cli-proxy-openai-compat")
-	var attrs map[string]string
-	if auth != nil {
-		attrs = auth.Attributes
-	}
-	util.ApplyCustomHeadersFromAttrs(httpReq, attrs, opts.Headers)
-	recordUpstreamRequest(ctx, e.cfg, url, httpReq.Header.Clone(), payload, e.Identifier(), auth)
-
-	httpClient := newOriginBoundHTTPClient(ctx, e.cfg, auth)
-	httpResp, err := httpClient.Do(httpReq)
-	if err != nil {
-		recordAPIResponseError(ctx, e.cfg, err, httpResp)
 		return nil, err
 	}
 	recordAPIResponseMetadata(ctx, e.cfg, httpResp.StatusCode, httpResp.Header.Clone(), httpResp)
@@ -853,14 +814,6 @@ func prepareOpenAICompatImagesPayload(
 	return rewriteOpenAICompatImagesMultipartPayload(payload, model, boundary, stream, configure...)
 }
 
-func cloneOpenAICompatMIMEHeader(src textproto.MIMEHeader) textproto.MIMEHeader {
-	dst := make(textproto.MIMEHeader, len(src))
-	for key, values := range src {
-		dst[key] = append([]string(nil), values...)
-	}
-	return dst
-}
-
 func rewriteOpenAICompatImagesMultipartPayload(
 	payload []byte,
 	model string,
@@ -936,35 +889,12 @@ func rewriteOpenAICompatImagesMultipartPayload(
 			}
 		}
 	}
-	for key, files := range form.File {
-		for _, fileHeader := range files {
-			if fileHeader == nil {
-				continue
-			}
-			header := cloneOpenAICompatMIMEHeader(fileHeader.Header)
-			header.Set("Content-Disposition", multipart.FileContentDisposition(key, fileHeader.Filename))
-			if header.Get("Content-Type") == "" {
-				header.Set("Content-Type", "application/octet-stream")
-			}
-			part, errCreate := writer.CreatePart(header)
-			if errCreate != nil {
-				return nil, "", fmt.Errorf("create file field %s failed: %w", key, errCreate)
-			}
-			src, errOpen := fileHeader.Open()
-			if errOpen != nil {
-				return nil, "", fmt.Errorf("open upload file failed: %w", errOpen)
-			}
-			_, errCopy := io.Copy(part, src)
-			if errClose := src.Close(); errClose != nil {
-				log.Errorf("openai compat executor: close upload file error: %v", errClose)
-				if errCopy == nil {
-					errCopy = errClose
-				}
-			}
-			if errCopy != nil {
-				return nil, "", fmt.Errorf("copy upload file failed: %w", errCopy)
-			}
-		}
+	if err := httpwire.CopyMultipartFiles(
+		writer, form.File, func(err error) {
+			log.Errorf("openai compat executor: close upload file error: %v", err)
+		},
+	); err != nil {
+		return nil, "", err
 	}
 	if errClose := writer.Close(); errClose != nil {
 		return nil, "", fmt.Errorf("close multipart writer failed: %w", errClose)

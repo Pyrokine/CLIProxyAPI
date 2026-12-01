@@ -189,30 +189,10 @@ func codexClientUserAgent(ctx context.Context, headers http.Header) string {
 	if ctx != nil {
 		if ginCtx, ok := util.GinContextValue(ctx).(*gin.Context); ok && ginCtx != nil &&
 			ginCtx.Request != nil {
-			return headerValueCaseInsensitive(ginCtx.Request.Header, "User-Agent")
+			return util.HeaderValueCaseInsensitive(ginCtx.Request.Header, "User-Agent")
 		}
 	}
-	return headerValueCaseInsensitive(headers, "User-Agent")
-}
-
-func headerValueCaseInsensitive(headers http.Header, name string) string {
-	if headers == nil {
-		return ""
-	}
-	if value := strings.TrimSpace(headers.Get(name)); value != "" {
-		return value
-	}
-	for key, values := range headers {
-		if !strings.EqualFold(key, name) {
-			continue
-		}
-		for _, value := range values {
-			if value = strings.TrimSpace(value); value != "" {
-				return value
-			}
-		}
-	}
-	return ""
+	return util.HeaderValueCaseInsensitive(headers, "User-Agent")
 }
 
 // IsCodexClientUserAgent reports whether a request uses an official Codex client identity.
@@ -803,15 +783,7 @@ func rewriteCodexAgentMessageContent(payload []byte) []byte {
 			}
 			partPath := fmt.Sprintf("input.%d.content.%d", itemIndex, partIndex)
 			var errSet error
-			updated, errSet = sjson.SetBytes(updated, partPath+".type", "input_text")
-			if errSet != nil {
-				return payload
-			}
-			updated, errSet = sjson.SetBytes(updated, partPath+".text", encryptedContent.String())
-			if errSet != nil {
-				return payload
-			}
-			updated, errSet = sjson.DeleteBytes(updated, partPath+".encrypted_content")
+			updated, errSet = util.NormalizeCodexAgentTextPart(updated, partPath, encryptedContent.String())
 			if errSet != nil {
 				return payload
 			}

@@ -221,8 +221,10 @@ func TestContentPolicyRequiresStructuredError(t *testing.T) {
 	}
 	for _, err := range []error{
 		errors.New("content_policy_violation"),
-		errors.New((`{"type":"response.output_text.delta","delta":"content_policy_violation",` +
-			`"code":"content_policy_violation"}`)),
+		errors.New(
+			`{"type":"response.output_text.delta","delta":"content_policy_violation",` +
+				`"code":"content_policy_violation"}`,
+		),
 		errors.New(`{"error":{"code":"permission_denied","message":"Reference: content_policy_violation"}}`),
 		errors.New(`diagnostic: {"error":{"code":"content_policy_violation"}}`),
 		upstreamBodyError{

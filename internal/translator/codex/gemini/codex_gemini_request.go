@@ -179,7 +179,7 @@ func convertGeminiRequestToCodexChecked(modelName string, inputRawJSON []byte, _
 					if short, ok := shortMap[providerName]; ok {
 						providerName = short
 					} else {
-						providerName = shortenNameIfNeeded(providerName)
+						providerName = translatorcommon.ShortenCodexToolName(providerName)
 					}
 					fn, _ = sjson.SetBytes(fn, "name", providerName)
 					if args := fc.Get("args"); args.Exists() {
@@ -244,7 +244,7 @@ func convertGeminiRequestToCodexChecked(modelName string, inputRawJSON []byte, _
 					if short, ok := shortMap[name]; ok {
 						name = short
 					} else {
-						name = shortenNameIfNeeded(name)
+						name = translatorcommon.ShortenCodexToolName(name)
 					}
 					tool, _ = sjson.SetBytes(tool, "name", name)
 				}
@@ -435,7 +435,8 @@ func setCodexToolChoiceFromGeminiToolConfig(out []byte, functionCallingConfig gj
 		allowedNameItems := allowedNames.Array()
 		if allowedNames.IsArray() && len(allowedNameItems) == 1 {
 			choice := []byte(`{"type":"function","name":""}`)
-			choice, _ = sjson.SetBytes(choice, "name", shortenNameIfNeeded(allowedNameItems[0].String()))
+			name := translatorcommon.ShortenCodexToolName(allowedNameItems[0].String())
+			choice, _ = sjson.SetBytes(choice, "name", name)
 			out, _ = sjson.SetRawBytes(out, "tool_choice", choice)
 		} else {
 			out, _ = sjson.SetBytes(out, "tool_choice", "required")
@@ -455,47 +456,11 @@ func cleanGeminiCodexToolParameters(parameters gjson.Result, proto bool) []byte 
 	return cleaned
 }
 
-// shortenNameIfNeeded applies the simple shortening rule for a single name.
-func shortenNameIfNeeded(name string) string {
-	const limit = 64
-	if len(name) <= limit {
-		return name
-	}
-	if strings.HasPrefix(name, "mcp__") {
-		idx := strings.LastIndex(name, "__")
-		if idx > 0 {
-			candidate := "mcp__" + name[idx+2:]
-			if len(candidate) > limit {
-				return candidate[:limit]
-			}
-			return candidate
-		}
-	}
-	return name[:limit]
-}
-
 // buildShortNameMap ensures uniqueness of shortened names within a request.
 func buildShortNameMap(names []string) map[string]string {
 	const limit = 64
 	used := map[string]struct{}{}
 	m := map[string]string{}
-
-	baseCandidate := func(n string) string {
-		if len(n) <= limit {
-			return n
-		}
-		if strings.HasPrefix(n, "mcp__") {
-			idx := strings.LastIndex(n, "__")
-			if idx > 0 {
-				candidate := "mcp__" + n[idx+2:]
-				if len(candidate) > limit {
-					candidate = candidate[:limit]
-				}
-				return candidate
-			}
-		}
-		return n[:limit]
-	}
 
 	makeUnique := func(candidate string) string {
 		if _, ok := used[candidate]; !ok {
@@ -517,7 +482,7 @@ func buildShortNameMap(names []string) map[string]string {
 	}
 
 	for _, n := range names {
-		candidate := baseCandidate(n)
+		candidate := translatorcommon.ShortenCodexToolName(n)
 		uniq := makeUnique(candidate)
 		used[uniq] = struct{}{}
 		m[n] = uniq

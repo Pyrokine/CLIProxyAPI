@@ -20,8 +20,8 @@ func TestUsageBackupPasswordInBrowserSession(t *testing.T) {
 	p := usage.NewPersister(t.TempDir(), config.UsageRetention{Days: -1})
 	p.Start(t.Context())
 	t.Cleanup(p.Stop)
-	const seed = (`[{"timestamp":"2026-10-15T15:14:00Z","model":"fixture","request_id":"req-backup","tokens":{` +
-		`"input_tokens":1,"total_tokens":1},"failed":false}]`)
+	const seed = `[{"timestamp":"2026-10-15T15:14:00Z","model":"fixture","request_id":"req-backup","tokens":{` +
+		`"input_tokens":1,"total_tokens":1},"failed":false}]`
 	if _, err := p.ImportContext(t.Context(), []byte(seed)); err != nil {
 		t.Fatal(err)
 	}

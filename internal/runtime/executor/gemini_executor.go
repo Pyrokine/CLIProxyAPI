@@ -181,26 +181,14 @@ func (e *GeminiExecutor) prepareGeminiRequest(
 	from := opts.SourceFormat
 	to := sdktranslator.FromString("gemini")
 	isCompat := helps.APIKeyModelIsCompat(req)
-	originalPayloadSource := req.Payload
-	if len(opts.OriginalRequest) > 0 {
-		originalPayloadSource = opts.OriginalRequest
-	}
-	originalPayload := originalPayloadSource
-	originalTranslated, body, err := helps.TranslateRequestPairWithAPIKeyModelCompatibilityChecked(
-		ctx, opts.Headers, e.cfg, from, to, baseModel, originalPayload, req.Payload, isStream, isCompat, &req,
+	originalTranslated, body, err := translateRequestPairWithThinking(
+		ctx, e.cfg, &req, opts, to, baseModel, e.Identifier(), isStream, isCompat,
 	)
 	if err != nil {
 		return nil, err
 	}
 
-	body, err = helps.ApplyThinkingWithSourcePayload(
-		body, req.Payload, originalPayloadSource, req.Model, from.String(), to.String(), e.Identifier(), req,
-	)
-	if err != nil {
-		return nil, err
-	}
-
-	body = fixGeminiImageAspectRatio(baseModel, body)
+	body = fixGeminiImageAspectRatio(baseModel, body, "")
 	requestedModel := payloadRequestedModel(opts, req.Model)
 	body = helps.SetStringIfDifferent(body, "model", baseModel)
 	body = signature.SanitizeGeminiRequestThoughtSignatures(
@@ -269,9 +257,8 @@ func (e *GeminiExecutor) Execute(
 	req cliproxyexecutor.Request,
 	opts cliproxyexecutor.Options,
 ) (resp cliproxyexecutor.Response, err error) {
-	opts.OriginalRequest = originalRequestPayload(req, opts)
-	if opts.Alt == "responses/compact" {
-		return resp, statusErr{code: http.StatusNotImplemented, msg: "/responses/compact not supported"}
+	if err := prepareNonCompactRequest(req, &opts); err != nil {
+		return resp, err
 	}
 	if shouldExecuteNativeInteractions(auth, opts) {
 		return e.executeInteractions(ctx, auth, req, opts)
@@ -334,9 +321,8 @@ func (e *GeminiExecutor) ExecuteStream(
 	req cliproxyexecutor.Request,
 	opts cliproxyexecutor.Options,
 ) (_ *cliproxyexecutor.StreamResult, err error) {
-	opts.OriginalRequest = originalRequestPayload(req, opts)
-	if opts.Alt == "responses/compact" {
-		return nil, statusErr{code: http.StatusNotImplemented, msg: "/responses/compact not supported"}
+	if err := prepareNonCompactRequest(req, &opts); err != nil {
+		return nil, err
 	}
 	if shouldExecuteNativeInteractions(auth, opts) {
 		return e.executeInteractionsStream(ctx, auth, req, opts)
@@ -797,30 +783,29 @@ func (e *GeminiExecutor) prepareInteractionsRequest(
 	return httpReq, body, nil
 }
 
-func (e *GeminiExecutor) executeInteractions(
+func (e *GeminiExecutor) sendGeminiInteractionsRequest(
 	ctx context.Context,
 	auth *cliproxyauth.Auth,
-	req cliproxyexecutor.Request,
+	req *cliproxyexecutor.Request,
 	opts cliproxyexecutor.Options,
-) (resp cliproxyexecutor.Response, err error) {
-	targetName := thinking.ParseSuffix(req.Model).ModelName
-	reporter := newUsageReporter(ctx, e, targetName, auth)
-	ctx = reporter.withContext(ctx)
-	defer reporter.trackFailure(ctx, &err)
-	isCompat := helps.APIKeyModelIsCompat(req)
+	targetName string,
+	reporter *usageReporter,
+	stream bool,
+) (*http.Response, []byte, *antigravityInteractionsTurn, error) {
+	isCompat := helps.APIKeyModelIsCompat(*req)
 
 	originalTranslated, body, err := translateGeminiInteractionsRequestPair(
-		ctx, e.cfg, targetName, req.Payload, opts, false, isCompat,
+		ctx, e.cfg, targetName, req.Payload, opts, stream, isCompat,
 	)
 	if err != nil {
-		return resp, err
+		return nil, nil, nil, err
 	}
 	if gjson.GetBytes(body, "model").Exists() && targetName != "" {
 		body = helps.SetStringIfDifferent(body, "model", targetName)
 	}
-	body, err = applyGeminiInteractionsThinking(body, req)
+	body, err = applyGeminiInteractionsThinking(body, *req)
 	if err != nil {
-		return resp, err
+		return nil, nil, nil, err
 	}
 	requestedModel := payloadRequestedModel(opts, req.Model)
 	requestPath := payloadRequestPath(opts)
@@ -840,19 +825,22 @@ func (e *GeminiExecutor) executeInteractions(
 		"model", "input", "previous_interaction_id", "environment_id",
 	)
 
-	if err := bindFinalModelContext(&req, auth, opts, gjson.GetBytes(body, "model").String()); err != nil {
-		return resp, err
+	if err := bindFinalModelContext(req, auth, opts, gjson.GetBytes(body, "model").String()); err != nil {
+		return nil, nil, nil, err
 	}
 	body = sanitizeGeminiInteractionsUnsupportedInputIDs(body)
-	continuation, body, err := e.prepareAntigravityInteractionsContinuation(ctx, auth, req, opts, body, rules)
+	continuation, body, err := e.prepareAntigravityInteractionsContinuation(ctx, auth, *req, opts, body, rules)
 	if err != nil {
-		return resp, err
+		return nil, nil, nil, err
+	}
+	if stream {
+		body = helps.SetBoolIfDifferent(body, "stream", true)
 	}
 	reporter.setTranslatedReasoningEffort(body, sdktranslator.FormatInteractions.String())
 
-	httpReq, body, errRequest := e.prepareInteractionsRequest(ctx, auth, body, opts.Headers, false)
+	httpReq, body, errRequest := e.prepareInteractionsRequest(ctx, auth, body, opts.Headers, stream)
 	if errRequest != nil {
-		return resp, errRequest
+		return nil, nil, nil, errRequest
 	}
 	recordUpstreamRequest(ctx, e.cfg, httpReq.URL.String(), httpReq.Header.Clone(), body, e.Identifier(), auth)
 
@@ -860,7 +848,26 @@ func (e *GeminiExecutor) executeInteractions(
 	httpResp, errDo := httpClient.Do(httpReq)
 	if errDo != nil {
 		recordAPIResponseError(ctx, e.cfg, errDo, httpResp)
-		return resp, errDo
+		return nil, nil, nil, errDo
+	}
+	return httpResp, body, continuation, nil
+}
+
+func (e *GeminiExecutor) executeInteractions(
+	ctx context.Context,
+	auth *cliproxyauth.Auth,
+	req cliproxyexecutor.Request,
+	opts cliproxyexecutor.Options,
+) (resp cliproxyexecutor.Response, err error) {
+	targetName := thinking.ParseSuffix(req.Model).ModelName
+	reporter := newUsageReporter(ctx, e, targetName, auth)
+	ctx = reporter.withContext(ctx)
+	defer reporter.trackFailure(ctx, &err)
+	httpResp, body, continuation, err := e.sendGeminiInteractionsRequest(
+		ctx, auth, &req, opts, targetName, reporter, false,
+	)
+	if err != nil {
+		return resp, err
 	}
 	defer func() {
 		if errClose := httpResp.Body.Close(); errClose != nil {
@@ -916,61 +923,11 @@ func (e *GeminiExecutor) executeInteractionsStream(
 	reporter := newUsageReporter(ctx, e, targetName, auth)
 	ctx = reporter.withContext(ctx)
 	defer reporter.trackFailure(ctx, &err)
-	isCompat := helps.APIKeyModelIsCompat(req)
-
-	originalTranslated, body, err := translateGeminiInteractionsRequestPair(
-		ctx, e.cfg, targetName, req.Payload, opts, true, isCompat,
+	httpResp, body, continuation, err := e.sendGeminiInteractionsRequest(
+		ctx, auth, &req, opts, targetName, reporter, true,
 	)
 	if err != nil {
 		return nil, err
-	}
-	if gjson.GetBytes(body, "model").Exists() && targetName != "" {
-		body = helps.SetStringIfDifferent(body, "model", targetName)
-	}
-	body, err = applyGeminiInteractionsThinking(body, req)
-	if err != nil {
-		return nil, err
-	}
-	requestedModel := payloadRequestedModel(opts, req.Model)
-	requestPath := payloadRequestPath(opts)
-	fromProtocol := opts.SourceFormat.String()
-	body, rules := applyPayloadConfigWithRequestTracked(
-		e.cfg,
-		targetName,
-		sdktranslator.FormatInteractions.String(),
-		fromProtocol,
-		"",
-		body,
-		originalTranslated,
-		requestedModel,
-		requestPath,
-		opts.Headers,
-		e.Identifier(),
-		"model", "input", "previous_interaction_id", "environment_id",
-	)
-
-	if err := bindFinalModelContext(&req, auth, opts, gjson.GetBytes(body, "model").String()); err != nil {
-		return nil, err
-	}
-	body = sanitizeGeminiInteractionsUnsupportedInputIDs(body)
-	continuation, body, err := e.prepareAntigravityInteractionsContinuation(ctx, auth, req, opts, body, rules)
-	if err != nil {
-		return nil, err
-	}
-	body = helps.SetBoolIfDifferent(body, "stream", true)
-	reporter.setTranslatedReasoningEffort(body, sdktranslator.FormatInteractions.String())
-
-	httpReq, body, errRequest := e.prepareInteractionsRequest(ctx, auth, body, opts.Headers, true)
-	if errRequest != nil {
-		return nil, errRequest
-	}
-	recordUpstreamRequest(ctx, e.cfg, httpReq.URL.String(), httpReq.Header.Clone(), body, e.Identifier(), auth)
-
-	httpClient := newProxyAwareHTTPClient(ctx, e.cfg, auth, 0)
-	httpResp, errDo := httpClient.Do(httpReq)
-	if errDo != nil {
-		recordAPIResponseError(ctx, e.cfg, errDo, httpResp)
-		return nil, errDo
 	}
 	recordAPIResponseMetadata(ctx, e.cfg, httpResp.StatusCode, httpResp.Header.Clone(), httpResp)
 	if httpResp.StatusCode < 200 || httpResp.StatusCode >= 300 {
@@ -1197,7 +1154,7 @@ func (e *GeminiExecutor) CountTokens(
 		return cliproxyexecutor.Response{}, err
 	}
 
-	translatedReq = fixGeminiImageAspectRatio(baseModel, translatedReq)
+	translatedReq = fixGeminiImageAspectRatio(baseModel, translatedReq, "")
 	translatedReq = signature.SanitizeGeminiRequestThoughtSignatures(
 		translatedReq,
 		"contents",
@@ -1530,11 +1487,11 @@ func applyGeminiHeaders(req *http.Request, auth *cliproxyauth.Auth, clientHeader
 	}
 }
 
-func fixGeminiImageAspectRatio(modelName string, rawJSON []byte) []byte {
+func fixGeminiImageAspectRatio(modelName string, rawJSON []byte, prefix string) []byte {
 	if modelName == "gemini-2.5-flash-image-preview" {
-		aspectRatioResult := gjson.GetBytes(rawJSON, "generationConfig.imageConfig.aspectRatio")
+		aspectRatioResult := gjson.GetBytes(rawJSON, prefix+"generationConfig.imageConfig.aspectRatio")
 		if aspectRatioResult.Exists() {
-			contents := gjson.GetBytes(rawJSON, "contents")
+			contents := gjson.GetBytes(rawJSON, prefix+"contents")
 			contentArray := contents.Array()
 			if len(contentArray) > 0 {
 				hasInlineData := false
@@ -1569,13 +1526,13 @@ func fixGeminiImageAspectRatio(modelName string, rawJSON []byte) []byte {
 						newPartsJson, _ = sjson.SetRaw(newPartsJson, "-1", parts[j].Raw)
 					}
 
-					rawJSON, _ = sjson.SetRawBytes(rawJSON, "contents.0.parts", []byte(newPartsJson))
+					rawJSON, _ = sjson.SetRawBytes(rawJSON, prefix+"contents.0.parts", []byte(newPartsJson))
 					rawJSON, _ = sjson.SetRawBytes(
-						rawJSON, "generationConfig.responseModalities", []byte(`["IMAGE", "TEXT"]`),
+						rawJSON, prefix+"generationConfig.responseModalities", []byte(`["IMAGE", "TEXT"]`),
 					)
 				}
 			}
-			rawJSON, _ = sjson.DeleteBytes(rawJSON, "generationConfig.imageConfig")
+			rawJSON, _ = sjson.DeleteBytes(rawJSON, prefix+"generationConfig.imageConfig")
 		}
 	}
 	return rawJSON

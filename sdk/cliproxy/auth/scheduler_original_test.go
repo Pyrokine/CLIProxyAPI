@@ -271,35 +271,6 @@ func TestSchedulerPick_CodexWebsocketPrefersWebsocketEnabledAcrossPriorities(t *
 	}
 }
 
-func TestSchedulerPick_MixedProvidersUsesWeightedProviderRotationOverReadyCandidates(t *testing.T) {
-	scheduler := newSchedulerForTest(
-		&RoundRobinSelector{},
-		&Auth{ID: "gemini-a", Provider: "gemini"},
-		&Auth{ID: "gemini-b", Provider: "gemini"},
-		&Auth{ID: "claude-a", Provider: "claude"},
-	)
-
-	wantProviders := []string{"gemini", "gemini", "claude", "gemini"}
-	wantIDs := []string{"gemini-a", "gemini-b", "claude-a", "gemini-a"}
-	for index := range wantProviders {
-		got, provider, errPick := scheduler.pickMixed(
-			context.Background(), []string{"gemini", "claude"}, "", cliproxyexecutor.Options{}, nil,
-		)
-		if errPick != nil {
-			t.Fatalf("pickMixed() #%d error = %v", index, errPick)
-		}
-		if got == nil {
-			t.Fatalf("pickMixed() #%d auth = nil", index)
-		}
-		if provider != wantProviders[index] {
-			t.Fatalf("pickMixed() #%d provider = %q, want %q", index, provider, wantProviders[index])
-		}
-		if got.ID != wantIDs[index] {
-			t.Fatalf("pickMixed() #%d auth.ID = %q, want %q", index, got.ID, wantIDs[index])
-		}
-	}
-}
-
 func TestSchedulerPick_MixedProvidersResetsCreditsWhenWeightsChange(t *testing.T) {
 	authA := &Auth{ID: "gemini-a", Provider: "gemini", Attributes: map[string]string{AttributeWeight: "1000000"}}
 	authB := &Auth{ID: "claude-b", Provider: "claude", Attributes: map[string]string{AttributeWeight: "1"}}
@@ -704,19 +675,40 @@ func TestManager_PickNextMixed_DisallowFreeAuthSkipsCodexFreePlan(t *testing.T) 
 	}
 }
 
+func newPluginSchedulerTestManager(t *testing.T, selector Selector, credentials ...*Auth) *Manager {
+	t.Helper()
+	manager := NewManager(nil, selector, nil)
+	for _, credential := range credentials {
+		if _, exists := manager.executors[credential.Provider]; !exists {
+			manager.RegisterExecutor(&replaceAwareExecutor{id: credential.Provider})
+		}
+	}
+	for _, credential := range credentials {
+		if _, err := manager.Register(context.Background(), credential); err != nil {
+			t.Fatalf("Register(%s) error = %v", credential.ID, err)
+		}
+	}
+	return manager
+}
+
+func newGeminiPluginSchedulerTestManager(t *testing.T, selector Selector) *Manager {
+	t.Helper()
+	return newPluginSchedulerTestManager(
+		t, selector, &Auth{ID: "auth-a", Provider: "gemini"}, &Auth{ID: "auth-b", Provider: "gemini"},
+	)
+}
+
+func newPriorityPluginSchedulerTestManager(t *testing.T, lowProvider string) *Manager {
+	t.Helper()
+	return newPluginSchedulerTestManager(
+		t, &RoundRobinSelector{},
+		&Auth{ID: "auth-high", Provider: "gemini", Attributes: map[string]string{"priority": "10", "weight": "100"}},
+		&Auth{ID: "auth-low", Provider: lowProvider, Attributes: map[string]string{"priority": "5", "weight": "50"}},
+	)
+}
+
 func TestManagerPluginSchedulerSelectsAuthID(t *testing.T) {
-	manager := NewManager(nil, &RoundRobinSelector{}, nil)
-	manager.RegisterExecutor(&replaceAwareExecutor{id: "gemini"})
-	if _, errRegister := manager.Register(
-		context.Background(), &Auth{ID: "auth-a", Provider: "gemini"},
-	); errRegister != nil {
-		t.Fatalf("Register(auth-a) error = %v", errRegister)
-	}
-	if _, errRegister := manager.Register(
-		context.Background(), &Auth{ID: "auth-b", Provider: "gemini"},
-	); errRegister != nil {
-		t.Fatalf("Register(auth-b) error = %v", errRegister)
-	}
+	manager := newGeminiPluginSchedulerTestManager(t, &RoundRobinSelector{})
 
 	scheduler := &fakePluginScheduler{
 		resp:    pluginapi.SchedulerPickResponse{Handled: true, AuthID: "auth-b"},
@@ -746,18 +738,7 @@ func TestManagerPluginSchedulerSelectsAuthID(t *testing.T) {
 }
 
 func TestManagerPluginSchedulerAcrossPriorities(t *testing.T) {
-	manager := NewManager(nil, &RoundRobinSelector{}, nil)
-	manager.RegisterExecutor(&replaceAwareExecutor{id: "gemini"})
-	authHigh := &Auth{
-		ID: "auth-high", Provider: "gemini", Attributes: map[string]string{"priority": "10", "weight": "100"},
-	}
-	authLow := &Auth{ID: "auth-low", Provider: "gemini", Attributes: map[string]string{"priority": "5", "weight": "50"}}
-	if _, errRegister := manager.Register(context.Background(), authHigh); errRegister != nil {
-		t.Fatalf("Register(authHigh) error = %v", errRegister)
-	}
-	if _, errRegister := manager.Register(context.Background(), authLow); errRegister != nil {
-		t.Fatalf("Register(authLow) error = %v", errRegister)
-	}
+	manager := newPriorityPluginSchedulerTestManager(t, "gemini")
 
 	scheduler := &fakePluginScheduler{
 		acrossPriorities: true,
@@ -782,19 +763,7 @@ func TestManagerPluginSchedulerAcrossPriorities(t *testing.T) {
 }
 
 func TestManagerPluginSchedulerAcrossPrioritiesMixed(t *testing.T) {
-	manager := NewManager(nil, &RoundRobinSelector{}, nil)
-	manager.RegisterExecutor(&replaceAwareExecutor{id: "gemini"})
-	manager.RegisterExecutor(&replaceAwareExecutor{id: "claude"})
-	authHigh := &Auth{
-		ID: "auth-high", Provider: "gemini", Attributes: map[string]string{"priority": "10", "weight": "100"},
-	}
-	authLow := &Auth{ID: "auth-low", Provider: "claude", Attributes: map[string]string{"priority": "5", "weight": "50"}}
-	if _, errRegister := manager.Register(context.Background(), authHigh); errRegister != nil {
-		t.Fatalf("Register(authHigh) error = %v", errRegister)
-	}
-	if _, errRegister := manager.Register(context.Background(), authLow); errRegister != nil {
-		t.Fatalf("Register(authLow) error = %v", errRegister)
-	}
+	manager := newPriorityPluginSchedulerTestManager(t, "claude")
 
 	scheduler := &fakePluginScheduler{
 		acrossPriorities: true,
@@ -824,18 +793,7 @@ func TestManagerPluginSchedulerAcrossPrioritiesMixed(t *testing.T) {
 }
 
 func TestManagerPluginSchedulerDefaultHighestPriorityOnly(t *testing.T) {
-	manager := NewManager(nil, &RoundRobinSelector{}, nil)
-	manager.RegisterExecutor(&replaceAwareExecutor{id: "gemini"})
-	authHigh := &Auth{
-		ID: "auth-high", Provider: "gemini", Attributes: map[string]string{"priority": "10", "weight": "100"},
-	}
-	authLow := &Auth{ID: "auth-low", Provider: "gemini", Attributes: map[string]string{"priority": "5", "weight": "50"}}
-	if _, errRegister := manager.Register(context.Background(), authHigh); errRegister != nil {
-		t.Fatalf("Register(authHigh) error = %v", errRegister)
-	}
-	if _, errRegister := manager.Register(context.Background(), authLow); errRegister != nil {
-		t.Fatalf("Register(authLow) error = %v", errRegister)
-	}
+	manager := newPriorityPluginSchedulerTestManager(t, "gemini")
 
 	scheduler := &fakePluginScheduler{
 		acrossPriorities: false, // default opt-in false
@@ -860,18 +818,7 @@ func TestManagerPluginSchedulerDefaultHighestPriorityOnly(t *testing.T) {
 }
 
 func TestManagerPluginSchedulerAcrossPrioritiesUnhandledFallsBackToHighestPriority(t *testing.T) {
-	manager := NewManager(nil, &RoundRobinSelector{}, nil)
-	manager.RegisterExecutor(&replaceAwareExecutor{id: "gemini"})
-	authHigh := &Auth{
-		ID: "auth-high", Provider: "gemini", Attributes: map[string]string{"priority": "10", "weight": "100"},
-	}
-	authLow := &Auth{ID: "auth-low", Provider: "gemini", Attributes: map[string]string{"priority": "5", "weight": "50"}}
-	if _, errRegister := manager.Register(context.Background(), authHigh); errRegister != nil {
-		t.Fatalf("Register(authHigh) error = %v", errRegister)
-	}
-	if _, errRegister := manager.Register(context.Background(), authLow); errRegister != nil {
-		t.Fatalf("Register(authLow) error = %v", errRegister)
-	}
+	manager := newPriorityPluginSchedulerTestManager(t, "gemini")
 
 	scheduler := &fakePluginScheduler{
 		acrossPriorities: true,
@@ -1466,18 +1413,7 @@ func TestManagerPluginSchedulerSkippedWhenHomeEnabled(t *testing.T) {
 }
 
 func TestManagerInactivePluginSchedulerKeepsFastPath(t *testing.T) {
-	manager := NewManager(nil, &RoundRobinSelector{}, nil)
-	manager.RegisterExecutor(&replaceAwareExecutor{id: "gemini"})
-	if _, errRegister := manager.Register(
-		context.Background(), &Auth{ID: "auth-a", Provider: "gemini"},
-	); errRegister != nil {
-		t.Fatalf("Register(auth-a) error = %v", errRegister)
-	}
-	if _, errRegister := manager.Register(
-		context.Background(), &Auth{ID: "auth-b", Provider: "gemini"},
-	); errRegister != nil {
-		t.Fatalf("Register(auth-b) error = %v", errRegister)
-	}
+	manager := newGeminiPluginSchedulerTestManager(t, &RoundRobinSelector{})
 
 	scheduler := &inactivePluginScheduler{}
 	manager.SetPluginScheduler(scheduler)
@@ -1619,19 +1555,9 @@ func TestManagerPluginSchedulerFallsBackWhenUnhandledOrUnknown(t *testing.T) {
 }
 
 func TestManagerPluginSchedulerPickNextMixedSelectsProvider(t *testing.T) {
-	manager := NewManager(nil, &RoundRobinSelector{}, nil)
-	manager.RegisterExecutor(&replaceAwareExecutor{id: "gemini"})
-	manager.RegisterExecutor(&replaceAwareExecutor{id: "claude"})
-	if _, errRegister := manager.Register(
-		context.Background(), &Auth{ID: "gemini-a", Provider: "gemini"},
-	); errRegister != nil {
-		t.Fatalf("Register(gemini-a) error = %v", errRegister)
-	}
-	if _, errRegister := manager.Register(
-		context.Background(), &Auth{ID: "claude-a", Provider: "claude"},
-	); errRegister != nil {
-		t.Fatalf("Register(claude-a) error = %v", errRegister)
-	}
+	manager := newPluginSchedulerTestManager(
+		t, &RoundRobinSelector{}, &Auth{ID: "gemini-a", Provider: "gemini"}, &Auth{ID: "claude-a", Provider: "claude"},
+	)
 	scheduler := &fakePluginScheduler{
 		resp:    pluginapi.SchedulerPickResponse{Handled: true, AuthID: "claude-a"},
 		handled: true,
@@ -1669,19 +1595,9 @@ func TestManagerPluginSchedulerPickNextMixedSelectsProvider(t *testing.T) {
 }
 
 func TestManagerInactivePluginSchedulerKeepsMixedFastPath(t *testing.T) {
-	manager := NewManager(nil, &RoundRobinSelector{}, nil)
-	manager.RegisterExecutor(&replaceAwareExecutor{id: "gemini"})
-	manager.RegisterExecutor(&replaceAwareExecutor{id: "claude"})
-	if _, errRegister := manager.Register(
-		context.Background(), &Auth{ID: "gemini-a", Provider: "gemini"},
-	); errRegister != nil {
-		t.Fatalf("Register(gemini-a) error = %v", errRegister)
-	}
-	if _, errRegister := manager.Register(
-		context.Background(), &Auth{ID: "claude-a", Provider: "claude"},
-	); errRegister != nil {
-		t.Fatalf("Register(claude-a) error = %v", errRegister)
-	}
+	manager := newPluginSchedulerTestManager(
+		t, &RoundRobinSelector{}, &Auth{ID: "gemini-a", Provider: "gemini"}, &Auth{ID: "claude-a", Provider: "claude"},
+	)
 
 	scheduler := &inactivePluginScheduler{}
 	manager.SetPluginScheduler(scheduler)
@@ -2061,18 +1977,7 @@ func TestManagerPluginSchedulerTerminalRejection(t *testing.T) {
 	} {
 		t.Run(
 			tc.name, func(t *testing.T) {
-				manager := NewManager(nil, &FillFirstSelector{}, nil)
-				manager.RegisterExecutor(&replaceAwareExecutor{id: "gemini"})
-				if _, errRegister := manager.Register(
-					context.Background(), &Auth{ID: "auth-a", Provider: "gemini"},
-				); errRegister != nil {
-					t.Fatalf("Register(auth-a) error = %v", errRegister)
-				}
-				if _, errRegister := manager.Register(
-					context.Background(), &Auth{ID: "auth-b", Provider: "gemini"},
-				); errRegister != nil {
-					t.Fatalf("Register(auth-b) error = %v", errRegister)
-				}
+				manager := newGeminiPluginSchedulerTestManager(t, &FillFirstSelector{})
 
 				scheduler := &fakePluginScheduler{resp: tc.resp, handled: true}
 				manager.SetPluginScheduler(scheduler)

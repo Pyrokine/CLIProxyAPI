@@ -16,16 +16,16 @@ func TestRegisteredOpenAIGeminiPreservesSameFrameTextToolsAndFinish(t *testing.T
 			"test-model", nil, nil, []byte(input), &state,
 		)
 	}
-	start := (`{"choices":[{"index":4,"delta":{"tool_calls":[{"index":0,"id":"call-a","function":{"name":"lookup",` +
+	start := `{"choices":[{"index":4,"delta":{"tool_calls":[{"index":0,"id":"call-a","function":{"name":"lookup",` +
 		`"arguments":"{\"key\":"}}]}},{"index":2,"delta":{"tool_calls":[{"index":0,"id":"call-b","function":{` +
-		`"name":"fetch","arguments":"{}"}}]}}]}`)
+		`"name":"fetch","arguments":"{}"}}]}}]}`
 	if out := chunk(start); len(out) != 0 {
 		t.Fatalf("unfinished tool deltas emitted: %q", out)
 	}
-	finish := (`{"choices":[{"index":4,"delta":{"reasoning_content":[{"text":"plan"}],"content":[{"type":"text",` +
+	finish := `{"choices":[{"index":4,"delta":{"reasoning_content":[{"text":"plan"}],"content":[{"type":"text",` +
 		`"text":"one"},{"type":"output_text","text":"two"}],"tool_calls":[{"index":0,"function":{"arguments":"7}"}}]` +
 		`},"finish_reason":"tool_calls"},{"index":2,"delta":{},"finish_reason":"tool_calls"}],"usage":{` +
-		`"prompt_tokens":1,"completion_tokens":2,"total_tokens":3}}`)
+		`"prompt_tokens":1,"completion_tokens":2,"total_tokens":3}}`
 	out := chunk(finish)
 	if len(out) != 5 {
 		t.Fatalf("expected thought, two text parts, and two terminals: %q", out)

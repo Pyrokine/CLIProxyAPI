@@ -1503,46 +1503,35 @@ func TestPluginResourceSessionCookieTrustsForwardedProtoOnlyFromTrustedProxy(t *
 }
 
 func TestPluginResourceExpiredSessionCookieRequiresManagementKey(t *testing.T) {
-	gin.SetMode(gin.TestMode)
-	server := newTestServer(t)
-	server.pluginHost = pluginhost.New()
-	server.mgmt.SetLocalPassword("test-management-password")
-	cookie := issueAuditResourceCookie(t, server, "test-management-password")
-	server.pluginResourceSessionMu.Lock()
-	session := server.pluginResourceSessionTokens[cookie.Value]
-	session.IdleExpiresAt = time.Now().Add(-time.Minute)
-	server.pluginResourceSessionTokens[cookie.Value] = session
-	server.pluginResourceSessionMu.Unlock()
+	for _, expiry := range []string{"idle", "absolute"} {
+		t.Run(
+			expiry, func(t *testing.T) {
+				gin.SetMode(gin.TestMode)
+				server := newTestServer(t)
+				server.pluginHost = pluginhost.New()
+				server.mgmt.SetLocalPassword("test-management-password")
+				cookie := issueAuditResourceCookie(t, server, "test-management-password")
+				server.pluginResourceSessionMu.Lock()
+				session := server.pluginResourceSessionTokens[cookie.Value]
+				expiredAt := time.Now().Add(-time.Minute)
+				if expiry == "absolute" {
+					session.AbsoluteExpiresAt = expiredAt
+				} else {
+					session.IdleExpiresAt = expiredAt
+				}
+				server.pluginResourceSessionTokens[cookie.Value] = session
+				server.pluginResourceSessionMu.Unlock()
 
-	req := httptest.NewRequest(http.MethodGet, "/v0/resource/plugins/resource/status", nil)
-	req.RemoteAddr = "127.0.0.1:12345"
-	req.AddCookie(cookie)
-	rr := httptest.NewRecorder()
-	server.engine.ServeHTTP(rr, req)
-	if rr.Code != http.StatusUnauthorized {
-		t.Fatalf("expired cookie status = %d, want 401; body=%s", rr.Code, rr.Body.String())
-	}
-}
-
-func TestPluginResourceAbsoluteExpiredSessionCookieRequiresManagementKey(t *testing.T) {
-	gin.SetMode(gin.TestMode)
-	server := newTestServer(t)
-	server.pluginHost = pluginhost.New()
-	server.mgmt.SetLocalPassword("test-management-password")
-	cookie := issueAuditResourceCookie(t, server, "test-management-password")
-	server.pluginResourceSessionMu.Lock()
-	session := server.pluginResourceSessionTokens[cookie.Value]
-	session.AbsoluteExpiresAt = time.Now().Add(-time.Minute)
-	server.pluginResourceSessionTokens[cookie.Value] = session
-	server.pluginResourceSessionMu.Unlock()
-
-	req := httptest.NewRequest(http.MethodGet, "/v0/resource/plugins/resource/status", nil)
-	req.RemoteAddr = "127.0.0.1:12345"
-	req.AddCookie(cookie)
-	rr := httptest.NewRecorder()
-	server.engine.ServeHTTP(rr, req)
-	if rr.Code != http.StatusUnauthorized {
-		t.Fatalf("absolute expired cookie status = %d, want 401; body=%s", rr.Code, rr.Body.String())
+				req := httptest.NewRequest(http.MethodGet, "/v0/resource/plugins/resource/status", nil)
+				req.RemoteAddr = "127.0.0.1:12345"
+				req.AddCookie(cookie)
+				rr := httptest.NewRecorder()
+				server.engine.ServeHTTP(rr, req)
+				if rr.Code != http.StatusUnauthorized {
+					t.Fatalf("expired cookie status = %d, want 401; body=%s", rr.Code, rr.Body.String())
+				}
+			},
+		)
 	}
 }
 
@@ -2635,38 +2624,35 @@ func TestAuthMiddlewareTrustedProxyRateLimitIsolatesClients(t *testing.T) {
 	}
 }
 
-func TestAuthMiddlewareTrustedLoopbackWithoutForwardingHeadersIsNotDirect(t *testing.T) {
-	cfg := &proxyconfig.Config{}
-	cfg.RemoteManagement.TrustedProxies = []string{"127.0.0.1/32"}
-	engine := gin.New()
-	gin.SetMode(gin.TestMode)
-	engine.Use(authMiddleware(nil, nil, func() *proxyconfig.Config { return cfg }))
-	engine.GET("/test", func(c *gin.Context) { c.Status(http.StatusNoContent) })
+func TestAuthMiddlewareTrustedLoopbackProxyIsNotDirect(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		forwarded bool
+	}{
+		{"without forwarding headers", false},
+		{"with forwarded loopback", true},
+	} {
+		t.Run(
+			tc.name, func(t *testing.T) {
+				cfg := &proxyconfig.Config{}
+				cfg.RemoteManagement.TrustedProxies = []string{"127.0.0.1/32"}
+				engine := gin.New()
+				gin.SetMode(gin.TestMode)
+				engine.Use(authMiddleware(nil, nil, func() *proxyconfig.Config { return cfg }))
+				engine.GET("/test", func(c *gin.Context) { c.Status(http.StatusNoContent) })
 
-	req := httptest.NewRequest(http.MethodGet, "/test", nil)
-	req.RemoteAddr = "127.0.0.1:9999"
-	recorder := httptest.NewRecorder()
-	engine.ServeHTTP(recorder, req)
-	if recorder.Code != http.StatusUnauthorized {
-		t.Fatalf("trusted loopback peer status = %d, want 401", recorder.Code)
-	}
-}
-
-func TestAuthMiddlewareForwardedLoopbackIsNotDirect(t *testing.T) {
-	cfg := &proxyconfig.Config{}
-	cfg.RemoteManagement.TrustedProxies = []string{"127.0.0.1/32"}
-	engine := gin.New()
-	gin.SetMode(gin.TestMode)
-	engine.Use(authMiddleware(nil, nil, func() *proxyconfig.Config { return cfg }))
-	engine.GET("/test", func(c *gin.Context) { c.Status(http.StatusNoContent) })
-
-	req := httptest.NewRequest(http.MethodGet, "/test", nil)
-	req.RemoteAddr = "127.0.0.1:9999"
-	req.Header.Set("X-Forwarded-For", "127.0.0.1")
-	recorder := httptest.NewRecorder()
-	engine.ServeHTTP(recorder, req)
-	if recorder.Code != http.StatusUnauthorized {
-		t.Fatalf("forwarded loopback status = %d, want 401", recorder.Code)
+				req := httptest.NewRequest(http.MethodGet, "/test", nil)
+				req.RemoteAddr = "127.0.0.1:9999"
+				if tc.forwarded {
+					req.Header.Set("X-Forwarded-For", "127.0.0.1")
+				}
+				recorder := httptest.NewRecorder()
+				engine.ServeHTTP(recorder, req)
+				if recorder.Code != http.StatusUnauthorized {
+					t.Fatalf("trusted loopback peer status = %d, want 401", recorder.Code)
+				}
+			},
+		)
 	}
 }
 

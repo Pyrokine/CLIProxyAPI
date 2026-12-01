@@ -27,8 +27,10 @@ func removeEventFields(t *testing.T, db *sql.DB) {
 			t.Fatal(err)
 		}
 	}
-	if _, err := db.Exec(("DROP TABLE event_fields; DELETE FROM meta WHERE key IN ('event_fields_version'," +
-		"'event_fields_cursor','event_fields_task_v1')")); err != nil {
+	if _, err := db.Exec(
+		"DROP TABLE event_fields; DELETE FROM meta WHERE key IN ('event_fields_version'," +
+			"'event_fields_cursor','event_fields_task_v1')",
+	); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -192,8 +194,9 @@ CREATE TRIGGER reject_event_backfill_delete BEFORE DELETE ON events BEGIN SELECT
 		t.Fatalf("canceled page error=%v", err)
 	}
 	if _, err := store.db.Exec(
-		("CREATE TRIGGER reject_event_fields_page BEFORE INSERT ON event_fields WHEN NEW.id>128 BEGIN " +
-			"SELECT RAISE(ABORT,'injected upgrade failure'); END")); err != nil {
+		"CREATE TRIGGER reject_event_fields_page BEFORE INSERT ON event_fields WHEN NEW.id>128 BEGIN " +
+			"SELECT RAISE(ABORT,'injected upgrade failure'); END",
+	); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := store.backfillEventFieldsPage(t.Context()); err == nil {
@@ -328,8 +331,9 @@ func TestEventFieldsUpdatesAndFailuresRemainAtomic(t *testing.T) {
 	}
 	before := eventStorageDigests(t, store.db)
 	if _, err := store.db.Exec(
-		("CREATE TRIGGER fail_field_cost BEFORE UPDATE OF cost_micro ON event_fields BEGIN SELECT " +
-			"RAISE(ABORT,'field cost failure'); END")); err != nil {
+		"CREATE TRIGGER fail_field_cost BEFORE UPDATE OF cost_micro ON event_fields BEGIN SELECT " +
+			"RAISE(ABORT,'field cost failure'); END",
+	); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := store.db.Exec("UPDATE events SET cost_micro=cost_micro+1"); err == nil {
@@ -339,10 +343,11 @@ func TestEventFieldsUpdatesAndFailuresRemainAtomic(t *testing.T) {
 		t.Fatal("failed projection changed canonical data")
 	}
 	if _, err := store.db.Exec(
-		("DROP TRIGGER fail_field_cost; CREATE TRIGGER reject_field_metadata_reprice BEFORE UPDATE OF " +
+		"DROP TRIGGER fail_field_cost; CREATE TRIGGER reject_field_metadata_reprice BEFORE UPDATE OF " +
 			"metadata_state,observed_speed,pricing_metadata,request_speed,response_speed,ts_ns,model_id," +
 			"api_key_id,source_id,auth_index_id,credential_id,provider_id,failed,total_tokens ON " +
-			"event_fields BEGIN SELECT RAISE(ABORT,'reparsed metadata'); END")); err != nil {
+			"event_fields BEGIN SELECT RAISE(ABORT,'reparsed metadata'); END",
+	); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := store.db.Exec("UPDATE events SET cost_micro=cost_micro+1"); err != nil {
@@ -350,14 +355,16 @@ func TestEventFieldsUpdatesAndFailuresRemainAtomic(t *testing.T) {
 	}
 	var actual, projected int64
 	if err := store.db.QueryRow(
-		"SELECT events.cost_micro,event_fields.cost_micro FROM events JOIN event_fields USING(id)").Scan(
+		"SELECT events.cost_micro,event_fields.cost_micro FROM events JOIN event_fields USING(id)",
+	).Scan(
 		&actual, &projected,
 	); err != nil || actual != projected {
 		t.Fatalf("cost=%d projected=%d error=%v", actual, projected, err)
 	}
 	if _, err := store.db.Exec(
-		("DROP TRIGGER reject_field_metadata_reprice; UPDATE events SET metadata=json_set(metadata," +
-			"'$.response_service_tier','priority')")); err != nil {
+		"DROP TRIGGER reject_field_metadata_reprice; UPDATE events SET metadata=json_set(metadata," +
+			"'$.response_service_tier','priority')",
+	); err != nil {
 		t.Fatal(err)
 	}
 	var speed, effort string
@@ -445,9 +452,11 @@ repriced:
 	if err := store.db.QueryRow("SELECT COUNT(*) FROM events").Scan(&count); err != nil || count != history+200 {
 		t.Fatalf("events=%d error=%v", count, err)
 	}
-	if err := store.db.QueryRow(("SELECT COUNT(*) FROM events e LEFT JOIN event_fields f ON f.id=e.id WHERE " +
-		"f.id IS NULL OR f.ts_ns<>e.ts_ns OR f.total_tokens<>e.total_tokens OR " +
-		"f.cost_micro<>e.cost_micro OR f.cost_status<>e.cost_status")).Scan(&mismatched); err != nil ||
+	if err := store.db.QueryRow(
+		"SELECT COUNT(*) FROM events e LEFT JOIN event_fields f ON f.id=e.id WHERE " +
+			"f.id IS NULL OR f.ts_ns<>e.ts_ns OR f.total_tokens<>e.total_tokens OR " +
+			"f.cost_micro<>e.cost_micro OR f.cost_status<>e.cost_status",
+	).Scan(&mismatched); err != nil ||
 		mismatched != 0 {
 		t.Fatalf("mismatched=%d error=%v", mismatched, err)
 	}
@@ -663,8 +672,9 @@ func TestStorageUpgradeStatusPublishesFailureCancellationAndResume(t *testing.T)
 		t.Fatal(err)
 	}
 	if _, err := store.db.Exec(
-		("CREATE TRIGGER fail_upgrade BEFORE INSERT ON event_fields WHEN NEW.id>128 BEGIN SELECT " +
-			"RAISE(ABORT,'injected page failure'); END")); err != nil {
+		"CREATE TRIGGER fail_upgrade BEFORE INSERT ON event_fields WHEN NEW.id>128 BEGIN SELECT " +
+			"RAISE(ABORT,'injected page failure'); END",
+	); err != nil {
 		t.Fatal(err)
 	}
 	stop := store.startEventFieldsUpgrade(t.Context())

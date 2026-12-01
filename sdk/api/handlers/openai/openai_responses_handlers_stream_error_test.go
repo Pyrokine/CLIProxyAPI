@@ -124,11 +124,11 @@ func (r *responsesHeartbeatRecorder) Flush() {
 	r.ResponseRecorder.Flush()
 }
 
-func newResponsesStreamTestRouter(
+func newStreamTestBaseHandler(
 	t *testing.T,
 	model string,
 	executor *responsesStreamTestExecutor,
-) *gin.Engine {
+) *handlers.BaseAPIHandler {
 	t.Helper()
 	manager := coreauth.NewManager(nil, nil, nil)
 	manager.RegisterExecutor(executor)
@@ -147,8 +147,16 @@ func newResponsesStreamTestRouter(
 		[]*registry.ModelInfo{{ID: model}},
 	)
 	t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(auth.ID) })
+	return handlers.NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, manager)
+}
 
-	h := NewResponsesAPIHandler(handlers.NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, manager))
+func newResponsesStreamTestRouter(
+	t *testing.T,
+	model string,
+	executor *responsesStreamTestExecutor,
+) *gin.Engine {
+	t.Helper()
+	h := NewResponsesAPIHandler(newStreamTestBaseHandler(t, model, executor))
 	router := gin.New()
 	router.POST("/v1/responses", h.Responses)
 	return router
@@ -160,25 +168,7 @@ func newOpenAIChatStreamTestRouter(
 	executor *responsesStreamTestExecutor,
 ) *gin.Engine {
 	t.Helper()
-	manager := coreauth.NewManager(nil, nil, nil)
-	manager.RegisterExecutor(executor)
-	auth := &coreauth.Auth{
-		ID:       model + "-auth",
-		Provider: executor.Identifier(),
-		Status:   coreauth.StatusActive,
-		Metadata: map[string]any{"type": "test"},
-	}
-	if _, err := manager.Register(context.Background(), auth); err != nil {
-		t.Fatalf("register auth: %v", err)
-	}
-	registry.GetGlobalRegistry().RegisterClient(
-		auth.ID,
-		auth.Provider,
-		[]*registry.ModelInfo{{ID: model}},
-	)
-	t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(auth.ID) })
-
-	h := NewAPIHandler(handlers.NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, manager))
+	h := NewAPIHandler(newStreamTestBaseHandler(t, model, executor))
 	router := gin.New()
 	router.POST("/v1/chat/completions", h.ChatCompletions)
 	return router
@@ -833,27 +823,8 @@ func TestResponsesHandlerHidesMalformedCleanCloseErrors(t *testing.T) {
 					payload:             []byte(tt.payload),
 					closeWithoutPayload: tt.closeWithoutPayload,
 				}
-				manager := coreauth.NewManager(nil, nil, nil)
-				manager.RegisterExecutor(executor)
 				model := "responses-stream-" + strings.ReplaceAll(tt.name, " ", "-")
-				auth := &coreauth.Auth{
-					ID:       model + "-auth",
-					Provider: executor.Identifier(),
-					Status:   coreauth.StatusActive,
-					Metadata: map[string]any{"type": "test"},
-				}
-				if _, err := manager.Register(context.Background(), auth); err != nil {
-					t.Fatalf("register auth: %v", err)
-				}
-				registry.GetGlobalRegistry().RegisterClient(
-					auth.ID,
-					auth.Provider,
-					[]*registry.ModelInfo{{ID: model}},
-				)
-				t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(auth.ID) })
-
-				base := handlers.NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, manager)
-				h := NewResponsesAPIHandler(base)
+				h := NewResponsesAPIHandler(newStreamTestBaseHandler(t, model, executor))
 				var outcomeState *internallogging.RequestOutcomeState
 				router := gin.New()
 				router.Use(internallogging.GinLogrusLogger())

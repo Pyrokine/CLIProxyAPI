@@ -148,13 +148,13 @@ func TestRequestObservationsLoggerToCompactAPI(t *testing.T) {
 		record.Model = "routed-model"
 		record.ClientModel = "client-alias"
 		if record.RequestID != "legacy-unknown" {
-			record.UpstreamURL = ("https://name:synthetic-url-secret@upstream.example.test/v1/" +
-				"responses?api_key=synthetic-query-secret&region=test")
+			record.UpstreamURL = "https://name:synthetic-url-secret@upstream.example.test/v1/" +
+				"responses?api_key=synthetic-query-secret&region=test"
 			record.UpstreamNextHopStatus = "not_reported"
 			record.ResponseURLStatus = "no_response"
 			if !record.Failed {
-				record.ResponseURL = ("https://name:synthetic-url-secret@final.example.test/" +
-					"result?api_key=synthetic-query-secret&region=test")
+				record.ResponseURL = "https://name:synthetic-url-secret@final.example.test/" +
+					"result?api_key=synthetic-query-secret&region=test"
 				record.ResponseURLStatus, record.ResponseURLSource = "observed", "http_response_request_url"
 			}
 		}

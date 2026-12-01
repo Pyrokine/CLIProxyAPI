@@ -41,7 +41,7 @@ func TestAuditDurableRecoveryVerifiesVersionActuallyCaptured(t *testing.T) {
 	}()
 	var writer *os.File
 	deadline := time.After(5 * time.Second)
-	for writer == nil {
+	for {
 		fd, errOpen := syscall.Open(path, syscall.O_WRONLY|syscall.O_NONBLOCK, 0)
 		if errOpen == nil {
 			writer = os.NewFile(uintptr(fd), path)

@@ -141,7 +141,8 @@ func TestClaudeDeferredToolsFollowActualRequest(t *testing.T) {
 					result := gjson.GetBytes(request, "messages.2")
 					if call.Get("function.name").String() != "Gone" || result.Get("name").String() != "Gone" ||
 						call.Get(
-							"id").String() != "call-history" || result.Get("tool_call_id").String() != "call-history" {
+							"id",
+						).String() != "call-history" || result.Get("tool_call_id").String() != "call-history" {
 						t.Fatalf("removed tool lost its historical pairing: %s", request)
 					}
 				}
@@ -177,22 +178,22 @@ func TestClaudeDeferredToolsFollowActualRequest(t *testing.T) {
 					var body, frame string
 					if format == sdktranslator.FormatGemini {
 						body = fmt.Sprintf(
-							(`{"candidates":[{"content":{"parts":[{"functionCall":{"id":"new-call","name":%q,` +
-								`"args":{}}}]},"finishReason":"STOP"}]}`),
+							`{"candidates":[{"content":{"parts":[{"functionCall":{"id":"new-call","name":%q,`+
+								`"args":{}}}]},"finishReason":"STOP"}]}`,
 							tc.wire,
 						)
 						frame = body
 					} else {
 						body = fmt.Sprintf(
-							(`{"id":"new-message","choices":[{"message":{"tool_calls":[{"id":"new-call",` +
-								`"type":"function","function":{"name":%q,"arguments":"{}"}}]},` +
-								`"finish_reason":"tool_calls"}]}`),
+							`{"id":"new-message","choices":[{"message":{"tool_calls":[{"id":"new-call",`+
+								`"type":"function","function":{"name":%q,"arguments":"{}"}}]},`+
+								`"finish_reason":"tool_calls"}]}`,
 							tc.wire,
 						)
 						frame = fmt.Sprintf(
-							(`data: {"id":"new-message","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,` +
-								`"id":"new-call","type":"function","function":{"name":%q,"arguments":"{}"}}]},` +
-								`"finish_reason":"tool_calls"}]}`),
+							`data: {"id":"new-message","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,`+
+								`"id":"new-call","type":"function","function":{"name":%q,"arguments":"{}"}}]},`+
+								`"finish_reason":"tool_calls"}]}`,
 							tc.wire,
 						)
 					}

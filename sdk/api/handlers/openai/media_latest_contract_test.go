@@ -106,8 +106,8 @@ func TestLatestMediaImageHandlersPreserveNativeParameters(t *testing.T) {
 				body := `{"model":"` +
 					test.model + `","prompt":"synthetic","complexity":"low","safety_identifier":"opaque-end-user"}`
 				if test.provider == "meta" {
-					body = (`{"model":"muse-image-1.0","prompt":"synthetic","reasoning_strength":"high",` +
-						`"tool_enablement":{"enable_image_search":false},"user":"opaque-end-user"}`)
+					body = `{"model":"muse-image-1.0","prompt":"synthetic","reasoning_strength":"high",` +
+						`"tool_enablement":{"enable_image_search":false},"user":"opaque-end-user"}`
 				}
 				response := audit68OriginalPerformImagesEndpointRequest(
 					t, imagesGenerationsPath, "application/json", strings.NewReader(body), h.ImagesGenerations,
@@ -317,8 +317,8 @@ func TestImage26ResponsesSelectsAPIKeyAmongMixedCodexCredentials(t *testing.T) {
 				router := gin.New()
 				router.POST("/v1/responses", h.Responses)
 				payload := fmt.Sprintf(
-					(`{"model":"gpt-6.1-sol","input":"synthetic","stream":%t,"tools":[{"type":"image_generation",` +
-						`"model":"gpt-image-2.6-flare"}]}`),
+					`{"model":"gpt-6.1-sol","input":"synthetic","stream":%t,"tools":[{"type":"image_generation",`+
+						`"model":"gpt-image-2.6-flare"}]}`,
 					stream,
 				)
 				request := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(payload))
@@ -332,9 +332,9 @@ func TestImage26ResponsesSelectsAPIKeyAmongMixedCodexCredentials(t *testing.T) {
 							r.URL.Path != "/v1/responses" {
 							return nil, fmt.Errorf("unexpected media credential or endpoint: %s", r.URL)
 						}
-						wire := (`{"id":"resp_mixed","object":"response","status":"completed","model":"gpt-6.1-sol",` +
+						wire := `{"id":"resp_mixed","object":"response","status":"completed","model":"gpt-6.1-sol",` +
 							`"output":[{"type":"image_generation_call","id":"ig_mixed","status":"completed",` +
-							`"result":"QUFB"}]}`)
+							`"result":"QUFB"}]}`
 						mime := "application/json"
 						if stream {
 							wire = "data: " + `{"type":"response.completed","response":` + wire + "}\n\n"
@@ -383,8 +383,8 @@ func TestGrokVideo15LiteCreatesAndRetrievesWithExactModel(t *testing.T) {
 		openAIVideosPath,
 		"application/json",
 		strings.NewReader(
-			(`{"model":"grok-imagine-video-1.5-lite","prompt":"synthetic","seconds":"15","resolution":"1080p",` +
-				`"image":{"url":"data:image/png;base64,AA=="}}`),
+			`{"model":"grok-imagine-video-1.5-lite","prompt":"synthetic","seconds":"15","resolution":"1080p",`+
+				`"image":{"url":"data:image/png;base64,AA=="}}`,
 		),
 		handler.VideosCreate,
 	)

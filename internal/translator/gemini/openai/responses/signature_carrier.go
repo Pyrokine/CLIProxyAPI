@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	sigcompat "github.com/Pyrokine/CLIProxyAPI/v6/internal/signature"
+	translatorcommon "github.com/Pyrokine/CLIProxyAPI/v6/internal/translator/common"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
 )
@@ -38,35 +39,9 @@ func encodeGeminiResponsesCarrier(rawSignature, direction, targetKind string) st
 func decodeGeminiResponsesCarrier(
 	rawSignature string,
 ) (signatureValue, direction, targetKind string, marked, ok bool) {
-	rawSignature = strings.TrimSpace(rawSignature)
-	if !strings.HasPrefix(rawSignature, geminiResponsesCarrierPrefix) {
-		return rawSignature, "", "", false, true
-	}
-	marked = true
-	if len(rawSignature) > (sigcompat.MaxGeminiThoughtSignatureLen*4/3)+1024 {
-		return "", "", "", true, false
-	}
-	fields := strings.SplitN(strings.TrimPrefix(rawSignature, geminiResponsesCarrierPrefix), ":", 3)
-	if len(fields) != 3 {
-		return "", "", "", true, false
-	}
-	direction, targetKind = fields[0], fields[1]
-	switch direction {
-	case geminiResponsesCarrierNext, geminiResponsesCarrierPrevious, geminiResponsesCarrierStandalone:
-	default:
-		return "", "", "", true, false
-	}
-	switch targetKind {
-	case geminiResponsesCarrierText, geminiResponsesCarrierFunction, geminiResponsesCarrierAny:
-	default:
-		return "", "", "", true, false
-	}
-	decoded, errDecode := base64.RawStdEncoding.DecodeString(fields[2])
-	if errDecode != nil || len(decoded) == 0 ||
-		strings.HasPrefix(string(decoded), geminiResponsesCarrierPrefix) {
-		return "", "", "", true, false
-	}
-	return string(decoded), direction, targetKind, true, true
+	return translatorcommon.DecodeGeminiCarrier(
+		rawSignature, geminiResponsesCarrierPrefix, sigcompat.MaxGeminiThoughtSignatureLen,
+	)
 }
 
 func compatibleGeminiResponsesCarrierSignature(rawSignature, targetKind string) (string, bool) {

@@ -15,7 +15,8 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-func TestUploadAuthFile_PreservesPriorityAttributes(t *testing.T) {
+func newUploadAuthTestHandler(t *testing.T) (*Handler, *coreauth.Manager) {
+	t.Helper()
 	t.Setenv("MANAGEMENT_PASSWORD", "")
 	dir := t.TempDir()
 	store := sdkAuth.NewFileTokenStore()
@@ -23,8 +24,11 @@ func TestUploadAuthFile_PreservesPriorityAttributes(t *testing.T) {
 	manager := coreauth.NewManager(nil, nil, nil)
 	h := NewHandlerWithoutConfigFilePath(&config.Config{AuthDir: dir}, manager, withTokenStore(store))
 	t.Cleanup(func() { _ = h.Close() })
-	const name = "codex-user@example.com-plus.json"
-	const content = `{"type":"codex","email":"user@example.com","priority":98}`
+	return h, manager
+}
+
+func uploadAuthFixture(t *testing.T, h *Handler, name, content string) *httptest.ResponseRecorder {
+	t.Helper()
 	var body bytes.Buffer
 	writer := multipart.NewWriter(&body)
 	part, err := writer.CreateFormFile("file", name)
@@ -45,6 +49,14 @@ func TestUploadAuthFile_PreservesPriorityAttributes(t *testing.T) {
 	if response.Code != http.StatusOK {
 		t.Fatalf("upload status=%d body=%s", response.Code, response.Body.String())
 	}
+	return response
+}
+
+func TestUploadAuthFile_PreservesPriorityAttributes(t *testing.T) {
+	h, manager := newUploadAuthTestHandler(t)
+	const name = "codex-user@example.com-plus.json"
+	const content = `{"type":"codex","email":"user@example.com","priority":98}`
+	response := uploadAuthFixture(t, h, name, content)
 	var payload map[string]any
 	if err := json.Unmarshal(response.Body.Bytes(), &payload); err != nil {
 		t.Fatal(err)
@@ -63,13 +75,7 @@ func TestUploadAuthFile_PreservesPriorityAttributes(t *testing.T) {
 }
 
 func TestUploadAuthFile_InvokesPostAuthPersistHook(t *testing.T) {
-	t.Setenv("MANAGEMENT_PASSWORD", "")
-	dir := t.TempDir()
-	store := sdkAuth.NewFileTokenStore()
-	store.SetBaseDir(dir)
-	manager := coreauth.NewManager(nil, nil, nil)
-	h := NewHandlerWithoutConfigFilePath(&config.Config{AuthDir: dir}, manager, withTokenStore(store))
-	t.Cleanup(func() { _ = h.Close() })
+	h, _ := newUploadAuthTestHandler(t)
 	var hooked *coreauth.Auth
 	h.SetPostAuthPersistHook(
 		func(_ context.Context, auth *coreauth.Auth) error {
@@ -81,26 +87,7 @@ func TestUploadAuthFile_InvokesPostAuthPersistHook(t *testing.T) {
 	)
 	const name = "codex-user@example.com.json"
 	const content = `{"type":"codex","email":"user@example.com","access_token":"token-123"}`
-	var body bytes.Buffer
-	writer := multipart.NewWriter(&body)
-	part, err := writer.CreateFormFile("file", name)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := part.Write([]byte(content)); err != nil {
-		t.Fatal(err)
-	}
-	if err := writer.Close(); err != nil {
-		t.Fatal(err)
-	}
-	response := httptest.NewRecorder()
-	ctx, _ := gin.CreateTestContext(response)
-	ctx.Request = httptest.NewRequest(http.MethodPost, "/v0/management/auth-files", &body)
-	ctx.Request.Header.Set("Content-Type", writer.FormDataContentType())
-	h.UploadAuthFile(ctx)
-	if response.Code != http.StatusOK {
-		t.Fatalf("upload status=%d body=%s", response.Code, response.Body.String())
-	}
+	uploadAuthFixture(t, h, name, content)
 	if hooked == nil || hooked.ID != name || hooked.FileName != name || hooked.Metadata["access_token"] != "token-123" {
 		t.Fatalf("post-persist uploaded target=%+v", hooked)
 	}

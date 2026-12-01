@@ -28,25 +28,12 @@ type convertOpenAIResponseToAnthropicParams struct {
 	Model       string
 	CreatedAt   int64
 	ToolNameMap util.ClaudeChatToolNames
-	SawToolCall bool
 	// Content accumulator for streaming
 	ContentAccumulator strings.Builder
 	// Tool calls accumulator for streaming
 	ToolCallsAccumulator map[int]*toolCallAccumulator
-	// Track if text content block has been started
-	TextContentBlockStarted bool
-	// Track if thinking content block has been started
-	ThinkingContentBlockStarted bool
 	// Track finish reason for later use
 	FinishReason string
-	// Track if content blocks have been stopped
-	ContentBlocksStopped bool
-	// Track if message_delta has been sent
-	MessageDeltaSent bool
-	// Track if message_start has been sent
-	MessageStarted bool
-	// Track if message_stop has been sent
-	MessageStopSent bool
 	// Tool call content block index mapping
 	ToolCallBlockIndexes map[int]int
 	// Index assigned to text content block
@@ -64,6 +51,19 @@ type convertOpenAIResponseToAnthropicParams struct {
 	UsageOutputTokens     int64
 	UsageCachedTokens     int64
 	UsageCacheWriteTokens int64
+	SawToolCall           bool
+	// Track if text content block has been started
+	TextContentBlockStarted bool
+	// Track if thinking content block has been started
+	ThinkingContentBlockStarted bool
+	// Track if content blocks have been stopped
+	ContentBlocksStopped bool
+	// Track if message_delta has been sent
+	MessageDeltaSent bool
+	// Track if message_start has been sent
+	MessageStarted bool
+	// Track if message_stop has been sent
+	MessageStopSent bool
 }
 
 type interleavedContentChunk struct {
@@ -417,28 +417,7 @@ func convertOpenAINonStreamingToAnthropic(rawJSON []byte) [][]byte {
 		if toolCalls := choice.Get("message.tool_calls"); toolCalls.Exists() && toolCalls.IsArray() {
 			toolCalls.ForEach(
 				func(_, toolCall gjson.Result) bool {
-					toolUseBlock := []byte(`{"type":"tool_use","id":"","name":"","input":{}}`)
-					toolUseBlock, _ = sjson.SetBytes(
-						toolUseBlock, "id", util.SanitizeClaudeToolID(toolCall.Get("id").String()),
-					)
-					toolUseBlock, _ = sjson.SetBytes(
-						toolUseBlock,
-						"name",
-						toolCall.Get("function.name").String(),
-					)
-
-					argsStr := util.FixJSON(toolCall.Get("function.arguments").String())
-					if argsStr != "" && gjson.Valid(argsStr) {
-						argsJSON := gjson.Parse(argsStr)
-						if argsJSON.IsObject() {
-							toolUseBlock, _ = sjson.SetRawBytes(toolUseBlock, "input", []byte(argsJSON.Raw))
-						} else {
-							toolUseBlock, _ = sjson.SetRawBytes(toolUseBlock, "input", []byte(`{}`))
-						}
-					} else {
-						toolUseBlock, _ = sjson.SetRawBytes(toolUseBlock, "input", []byte(`{}`))
-					}
-
+					toolUseBlock := claudeToolUseFromOpenAI(toolCall, toolCall.Get("function.name").String())
 					out, _ = sjson.SetRawBytes(out, "content.-1", toolUseBlock)
 					return true
 				},
@@ -452,17 +431,7 @@ func convertOpenAINonStreamingToAnthropic(rawJSON []byte) [][]byte {
 	}
 
 	// Set usage information
-	if usage := root.Get("usage"); usage.Exists() {
-		inputTokens, outputTokens, cachedTokens, cacheWriteTokens := extractOpenAIUsage(usage)
-		out, _ = sjson.SetBytes(out, "usage.input_tokens", inputTokens)
-		out, _ = sjson.SetBytes(out, "usage.output_tokens", outputTokens)
-		if cachedTokens > 0 {
-			out, _ = sjson.SetBytes(out, "usage.cache_read_input_tokens", cachedTokens)
-		}
-		if cacheWriteTokens > 0 {
-			out, _ = sjson.SetBytes(out, "usage.cache_creation_input_tokens", cacheWriteTokens)
-		}
-	}
+	out = setClaudeUsageFromOpenAI(out, root.Get("usage"))
 
 	return [][]byte{out}
 }
@@ -871,31 +840,8 @@ func convertOpenAIResponseToClaudeNonStream(
 								toolCalls.ForEach(
 									func(_, tc gjson.Result) bool {
 										hasToolCall = true
-										toolUse := []byte(`{"type":"tool_use","id":"","name":"","input":{}}`)
-										toolUse, _ = sjson.SetBytes(
-											toolUse, "id", util.SanitizeClaudeToolID(tc.Get("id").String()),
-										)
-										toolUse, _ = sjson.SetBytes(
-											toolUse, "name",
-											toolNameMap.Resolve(tc.Get("function.name").String()),
-										)
-
-										argsStr := util.FixJSON(tc.Get("function.arguments").String())
-										if argsStr != "" && gjson.Valid(argsStr) {
-											argsJSON := gjson.Parse(argsStr)
-											if argsJSON.IsObject() {
-												toolUse, _ = sjson.SetRawBytes(
-													toolUse,
-													"input",
-													[]byte(argsJSON.Raw),
-												)
-											} else {
-												toolUse, _ = sjson.SetRawBytes(toolUse, "input", []byte(`{}`))
-											}
-										} else {
-											toolUse, _ = sjson.SetRawBytes(toolUse, "input", []byte(`{}`))
-										}
-
+										name := toolNameMap.Resolve(tc.Get("function.name").String())
+										toolUse := claudeToolUseFromOpenAI(tc, name)
 										out, _ = sjson.SetRawBytes(out, "content.-1", toolUse)
 										return true
 									},
@@ -935,28 +881,8 @@ func convertOpenAIResponseToClaudeNonStream(
 				toolCalls.ForEach(
 					func(_, toolCall gjson.Result) bool {
 						hasToolCall = true
-						toolUseBlock := []byte(`{"type":"tool_use","id":"","name":"","input":{}}`)
-						toolUseBlock, _ = sjson.SetBytes(
-							toolUseBlock, "id", util.SanitizeClaudeToolID(toolCall.Get("id").String()),
-						)
-						toolUseBlock, _ = sjson.SetBytes(
-							toolUseBlock,
-							"name",
-							toolNameMap.Resolve(toolCall.Get("function.name").String()),
-						)
-
-						argsStr := util.FixJSON(toolCall.Get("function.arguments").String())
-						if argsStr != "" && gjson.Valid(argsStr) {
-							argsJSON := gjson.Parse(argsStr)
-							if argsJSON.IsObject() {
-								toolUseBlock, _ = sjson.SetRawBytes(toolUseBlock, "input", []byte(argsJSON.Raw))
-							} else {
-								toolUseBlock, _ = sjson.SetRawBytes(toolUseBlock, "input", []byte(`{}`))
-							}
-						} else {
-							toolUseBlock, _ = sjson.SetRawBytes(toolUseBlock, "input", []byte(`{}`))
-						}
-
+						name := toolNameMap.Resolve(toolCall.Get("function.name").String())
+						toolUseBlock := claudeToolUseFromOpenAI(toolCall, name)
 						out, _ = sjson.SetRawBytes(out, "content.-1", toolUseBlock)
 						return true
 					},
@@ -965,17 +891,7 @@ func convertOpenAIResponseToClaudeNonStream(
 		}
 	}
 
-	if respUsage := root.Get("usage"); respUsage.Exists() {
-		inputTokens, outputTokens, cachedTokens, cacheWriteTokens := extractOpenAIUsage(respUsage)
-		out, _ = sjson.SetBytes(out, "usage.input_tokens", inputTokens)
-		out, _ = sjson.SetBytes(out, "usage.output_tokens", outputTokens)
-		if cachedTokens > 0 {
-			out, _ = sjson.SetBytes(out, "usage.cache_read_input_tokens", cachedTokens)
-		}
-		if cacheWriteTokens > 0 {
-			out, _ = sjson.SetBytes(out, "usage.cache_creation_input_tokens", cacheWriteTokens)
-		}
-	}
+	out = setClaudeUsageFromOpenAI(out, root.Get("usage"))
 
 	if !stopReasonSet {
 		if hasToolCall {
@@ -1013,4 +929,32 @@ func extractOpenAIUsage(usage gjson.Result) (int64, int64, int64, int64) {
 	}
 
 	return inputTokens, outputTokens, cachedTokens, cacheWriteTokens
+}
+
+func setClaudeUsageFromOpenAI(out []byte, usage gjson.Result) []byte {
+	if !usage.Exists() {
+		return out
+	}
+	inputTokens, outputTokens, cachedTokens, cacheWriteTokens := extractOpenAIUsage(usage)
+	out, _ = sjson.SetBytes(out, "usage.input_tokens", inputTokens)
+	out, _ = sjson.SetBytes(out, "usage.output_tokens", outputTokens)
+	if cachedTokens > 0 {
+		out, _ = sjson.SetBytes(out, "usage.cache_read_input_tokens", cachedTokens)
+	}
+	if cacheWriteTokens > 0 {
+		out, _ = sjson.SetBytes(out, "usage.cache_creation_input_tokens", cacheWriteTokens)
+	}
+	return out
+}
+
+func claudeToolUseFromOpenAI(call gjson.Result, name string) []byte {
+	out := []byte(`{"type":"tool_use","id":"","name":"","input":{}}`)
+	out, _ = sjson.SetBytes(out, "id", util.SanitizeClaudeToolID(call.Get("id").String()))
+	out, _ = sjson.SetBytes(out, "name", name)
+	if arguments := util.FixJSON(call.Get("function.arguments").String()); gjson.Valid(arguments) {
+		if value := gjson.Parse(arguments); value.IsObject() {
+			out, _ = sjson.SetRawBytes(out, "input", []byte(value.Raw))
+		}
+	}
+	return out
 }

@@ -528,17 +528,14 @@ func (b *antigravityReplayBatch) apply(item []byte, toolSchemas map[string]any) 
 }
 
 func (b *antigravityReplayBatch) part(key antigravityReplayPartKey) (gjson.Result, bool) {
-	if b == nil || b.index == nil || key.contentIndex < 0 || key.contentIndex >= len(b.index.contents) {
-		return gjson.Result{}, false
+	original, ok := b.indexedPart(key)
+	if !ok {
+		return original, false
 	}
-	parts := b.index.contents[key.contentIndex].parts
-	if key.partIndex < 0 || key.partIndex >= len(parts) {
-		return gjson.Result{}, false
-	}
-	if replacement, ok := b.replacements[key]; ok {
+	if replacement, found := b.replacements[key]; found {
 		return gjson.ParseBytes(replacement), true
 	}
-	return parts[key.partIndex], true
+	return original, true
 }
 
 func (b *antigravityReplayBatch) setPart(key antigravityReplayPartKey, part []byte) bool {
@@ -937,18 +934,22 @@ func antigravityRequestHasMatchingFunctionResponse(payload []byte, itemResult gj
 	return ok
 }
 
+func antigravityFunctionResponseReplayIDs(item gjson.Result) []string {
+	callID := strings.TrimSpace(item.Get("call_id").String())
+	name := strings.TrimSpace(item.Get("name").String())
+	ids := []string{callID}
+	stableID := util.GeminiClaudeToolUseID(callID, name, item.Get("args").Raw)
+	if stableID != "" && stableID != callID {
+		ids = append(ids, stableID)
+	}
+	return ids
+}
+
 func antigravityFunctionResponseContentIndexForReplay(
 	payload []byte,
 	itemResult gjson.Result,
 ) (int, string, bool) {
-	callID := strings.TrimSpace(itemResult.Get("call_id").String())
-	name := strings.TrimSpace(itemResult.Get("name").String())
-	args := itemResult.Get("args")
-	candidateIDs := []string{callID}
-	if stableID := util.GeminiClaudeToolUseID(callID, name, args.Raw); stableID != "" && stableID != callID {
-		candidateIDs = append(candidateIDs, stableID)
-	}
-	for _, candidateID := range candidateIDs {
+	for _, candidateID := range antigravityFunctionResponseReplayIDs(itemResult) {
 		if contentIndex, ok := antigravityFunctionResponseContentIndex(payload, candidateID); ok {
 			return contentIndex, candidateID, true
 		}
@@ -983,6 +984,7 @@ func antigravityFunctionResponseContentIndex(payload []byte, callID string) (int
 func restoreAntigravityFunctionResponseReplayIdentity(
 	payload []byte,
 	currentID, nativeID, nativeName string,
+	start, end int,
 ) []byte {
 	currentID = strings.TrimSpace(currentID)
 	nativeID = strings.TrimSpace(nativeID)
@@ -994,6 +996,13 @@ func restoreAntigravityFunctionResponseReplayIdentity(
 	contents := util.GetGJSONBytesNoCopy(out, "request.contents")
 	contents.ForEach(
 		func(contentKey, content gjson.Result) bool {
+			ci := int(contentKey.Int())
+			if ci < start {
+				return true
+			}
+			if end >= 0 && ci >= end {
+				return false
+			}
 			content.Get("parts").ForEach(
 				func(partKey, part gjson.Result) bool {
 					response := part.Get("functionResponse")
@@ -1341,14 +1350,7 @@ func (i *antigravityReplayRequestIndex) functionResponseContentIndex(callID stri
 func (i *antigravityReplayRequestIndex) functionResponseContentIndexForReplay(
 	itemResult gjson.Result,
 ) (int, string, bool) {
-	callID := strings.TrimSpace(itemResult.Get("call_id").String())
-	name := strings.TrimSpace(itemResult.Get("name").String())
-	args := itemResult.Get("args")
-	candidateIDs := []string{callID}
-	if stableID := util.GeminiClaudeToolUseID(callID, name, args.Raw); stableID != "" && stableID != callID {
-		candidateIDs = append(candidateIDs, stableID)
-	}
-	for _, candidateID := range candidateIDs {
+	for _, candidateID := range antigravityFunctionResponseReplayIDs(itemResult) {
 		if contentIndex, ok := i.functionResponseContentIndex(candidateID); ok {
 			return contentIndex, candidateID, true
 		}
@@ -1606,12 +1608,12 @@ func (i *antigravityReplayRequestIndex) functionCallProvenanceLocation(
 }
 
 type antigravityReplayContextFingerprints struct {
-	valid        bool
 	contents     []antigravityReplayIndexedContent
 	replacements map[antigravityReplayPartKey][]byte
 	hasher       hash.Hash
 	sums         []string
 	wroteBytes   bool
+	valid        bool
 }
 
 func newAntigravityReplayContextFingerprints(
@@ -2340,33 +2342,9 @@ func restoreAntigravityNativeFunctionCallReplay(
 		out = antigravityRemoveThoughtSignatureFromOtherParts(out, contentIndex, signature, partPath)
 		out, _ = sjson.SetBytes(out, partPath+".thoughtSignature", signature)
 	}
-	if currentID != "" && nativeID != "" && currentID != nativeID {
-		contents := util.GetGJSONBytesNoCopy(out, "request.contents")
-		contents.ForEach(
-			func(contentKey, content gjson.Result) bool {
-				if ci := int(contentKey.Int()); ci < responseStart {
-					return true
-				} else if responseEnd >= 0 && ci >= responseEnd {
-					return false
-				}
-				content.Get("parts").ForEach(
-					func(partKey, part gjson.Result) bool {
-						response := part.Get("functionResponse")
-						if !response.Exists() || strings.TrimSpace(response.Get("id").String()) != currentID {
-							return true
-						}
-						responsePath := fmt.Sprintf(
-							"request.contents.%d.parts.%d.functionResponse", contentKey.Int(), partKey.Int(),
-						)
-						out, _ = sjson.SetBytes(out, responsePath+".id", nativeID)
-						out, _ = sjson.SetBytes(out, responsePath+".name", nativeName)
-						return true
-					},
-				)
-				return true
-			},
-		)
-	}
+	out = restoreAntigravityFunctionResponseReplayIdentity(
+		out, currentID, nativeID, nativeName, responseStart, responseEnd,
+	)
 	return out, !bytes.Equal(out, payload)
 }
 
@@ -2422,7 +2400,7 @@ func mergeAntigravityFunctionCallPartReplayWithSchemas(
 					payload, parallelModelIndex, name, callID, sig, args,
 				); appended {
 					return restoreAntigravityFunctionResponseReplayIdentity(
-						updated, currentResponseID, callID, name,
+						updated, currentResponseID, callID, name, 0, -1,
 					), true
 				}
 			}
@@ -2431,7 +2409,7 @@ func mergeAntigravityFunctionCallPartReplayWithSchemas(
 					payload, frIndex, name, callID, sig, args,
 				); inserted {
 					return restoreAntigravityFunctionResponseReplayIdentity(
-						updated, currentResponseID, callID, name,
+						updated, currentResponseID, callID, name, 0, -1,
 					), true
 				}
 			}

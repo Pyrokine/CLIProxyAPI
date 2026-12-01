@@ -7,25 +7,29 @@ import (
 	"testing"
 )
 
-func TestMigrateDataDirIncludesPreviousCustomDirectory(t *testing.T) {
-	root := t.TempDir()
-	previous, next := filepath.Join(root, "custom-a"), filepath.Join(root, "custom-b")
-	if err := os.MkdirAll(previous, 0700); err != nil {
+func seedUsageMigrationTestDB(t *testing.T, dir string) {
+	t.Helper()
+	if err := os.MkdirAll(dir, 0700); err != nil {
 		t.Fatal(err)
 	}
-	store, err := openStore(filepath.Join(previous, "events.db"))
+	store, err := openStore(filepath.Join(dir, "events.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := importBytes(
+	_, errImport := importBytes(
 		context.Background(), store, nil,
 		[]byte(`[{"timestamp":"2026-04-27T10:00:00Z","model":"retained","tokens":{"total_tokens":1}}]`),
-	); err != nil {
-		t.Fatal(err)
+	)
+	errClose := store.Close()
+	if errImport != nil || errClose != nil {
+		t.Fatalf("seed usage database: import=%v close=%v", errImport, errClose)
 	}
-	if err := store.Close(); err != nil {
-		t.Fatal(err)
-	}
+}
+
+func TestMigrateDataDirIncludesPreviousCustomDirectory(t *testing.T) {
+	root := t.TempDir()
+	previous, next := filepath.Join(root, "custom-a"), filepath.Join(root, "custom-b")
+	seedUsageMigrationTestDB(t, previous)
 	if err := MigrateDataDirIfNeeded(filepath.Join(root, "config.yaml"), next, previous); err != nil {
 		t.Fatal(err)
 	}
@@ -47,22 +51,7 @@ func TestMigrateDataDirRejectsExistingDestinationWithoutChangingEitherDatabase(t
 	root := t.TempDir()
 	a, b := filepath.Join(root, "a"), filepath.Join(root, "b")
 	for _, dir := range []string{a, b} {
-		if err := os.MkdirAll(dir, 0700); err != nil {
-			t.Fatal(err)
-		}
-		store, err := openStore(filepath.Join(dir, "events.db"))
-		if err != nil {
-			t.Fatal(err)
-		}
-		if _, err := importBytes(
-			context.Background(), store, nil,
-			[]byte(`[{"timestamp":"2026-04-27T10:00:00Z","model":"retained","tokens":{"total_tokens":1}}]`),
-		); err != nil {
-			t.Fatal(err)
-		}
-		if err := store.Close(); err != nil {
-			t.Fatal(err)
-		}
+		seedUsageMigrationTestDB(t, dir)
 	}
 	if err := MigrateDataDirIfNeeded(filepath.Join(root, "config.yaml"), b, a); err == nil {
 		t.Fatal("existing source and destination were silently accepted")
@@ -80,6 +69,7 @@ func TestMigrateDataDirRejectsExistingDestinationWithoutChangingEitherDatabase(t
 		}
 	}
 }
+
 func TestMigrateDataDirCanCompleteAfterRenameBeforeStateAcknowledgement(t *testing.T) {
 	root := t.TempDir()
 	a, b := filepath.Join(root, "a"), filepath.Join(root, "b")

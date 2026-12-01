@@ -97,12 +97,14 @@ func RewriteCodexOrphanDelegationInputForConfig(
 func isCodexCollabSpawnSubagent(ctx context.Context, headers http.Header) bool {
 	if ctx != nil {
 		if ginCtx, ok := util.GinContextValue(ctx).(*gin.Context); ok && ginCtx != nil && ginCtx.Request != nil {
-			if value := headerValueCaseInsensitive(ginCtx.Request.Header, codexOpenAISubagentHeader); value != "" {
+			if value := util.HeaderValueCaseInsensitive(ginCtx.Request.Header, codexOpenAISubagentHeader); value != "" {
 				return strings.EqualFold(value, codexCollabSpawnSubagent)
 			}
 		}
 	}
-	return strings.EqualFold(headerValueCaseInsensitive(headers, codexOpenAISubagentHeader), codexCollabSpawnSubagent)
+	return strings.EqualFold(
+		util.HeaderValueCaseInsensitive(headers, codexOpenAISubagentHeader), codexCollabSpawnSubagent,
+	)
 }
 
 func codexDelegationToolLabel(item gjson.Result) (string, bool) {

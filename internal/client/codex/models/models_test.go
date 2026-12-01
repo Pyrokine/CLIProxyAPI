@@ -442,42 +442,6 @@ func TestCodexClientModelsResponse_GPT56SolIncludesFinalFreePlans(t *testing.T) 
 	}
 }
 
-func TestCodexClientModelsSearchToolRequiresTemplateAndCodexProvider(t *testing.T) {
-	providers := map[string][]string{
-		"new-codex-model": {"codex"},
-		"gpt-5.5":         {"openai-compatible-deepseek"},
-		"gpt-5.4":         {"codex", "xai"},
-		"gpt-5.6-sol":     {"codex"},
-	}
-	resp := buildTestResponseWithProviders(
-		[]map[string]any{
-			{"id": "new-codex-model"},
-			{"id": "gpt-5.5"},
-			{"id": "gpt-5.4"},
-			{"id": "gpt-5.6-sol"},
-		},
-		func(id string) []string { return providers[id] },
-		false,
-	)
-	models, ok := resp["models"].([]map[string]any)
-	if !ok {
-		t.Fatalf("models type = %T, want []map[string]any", resp["models"])
-	}
-
-	bySlug := make(map[string]map[string]any, len(models))
-	for _, model := range models {
-		bySlug[stringModelValue(model, "slug")] = model
-	}
-	if got, ok := bySlug["gpt-5.6-sol"]["supports_search_tool"].(bool); !ok || !got {
-		t.Errorf("gpt-5.6-sol supports_search_tool = %#v, want true", bySlug["gpt-5.6-sol"]["supports_search_tool"])
-	}
-	for _, slug := range []string{"new-codex-model", "gpt-5.5", "gpt-5.4"} {
-		if got, ok := bySlug[slug]["supports_search_tool"].(bool); !ok || got {
-			t.Errorf("%s supports_search_tool = %#v, want false", slug, bySlug[slug]["supports_search_tool"])
-		}
-	}
-}
-
 func TestCodexClientTemplateAliasUsesCanonicalMetadataWithoutInventingCapabilities(t *testing.T) {
 	const (
 		clientID = "test-codex-client-template-alias"

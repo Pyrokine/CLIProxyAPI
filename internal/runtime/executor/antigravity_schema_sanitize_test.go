@@ -16,9 +16,9 @@ import (
 )
 
 func TestAntigravitySchemaWireNormalizesProtoTypeEnums(t *testing.T) {
-	const schema = ((`{"type":6,"properties":{"query":{"type":1},"list":{"type":5,` +
+	const schema = (`{"type":6,"properties":{"query":{"type":1},"list":{"type":5,` +
 		`"items":{"type":3}},"flag":{"type":4}},`) +
-		`"default":{"type":1}}`)
+		`"default":{"type":1}}`
 	input := `{"request":{"tools":[{"function_declarations":[{"name":"lookup","parameters_json_schema":` +
 		schema + `}]}],"generation_config":{"response_schema":` + schema + `}}}`
 	wire := sanitizeAntigravityRequestSchemas(input, true, false)

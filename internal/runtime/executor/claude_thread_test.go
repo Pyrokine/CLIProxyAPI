@@ -98,8 +98,8 @@ func threadFixtureResponse(req *http.Request, status int, contentType string, bo
 
 func threadFixtureMessage(id, reason string) string {
 	return fmt.Sprintf(
-		(`{"id":%q,"type":"message","role":"assistant","model":%q,"content":[{"type":"text","text":"ok"}],` +
-			`"stop_reason":%q,"usage":{"input_tokens":1,"output_tokens":1}}`),
+		`{"id":%q,"type":"message","role":"assistant","model":%q,"content":[{"type":"text","text":"ok"}],`+
+			`"stop_reason":%q,"usage":{"input_tokens":1,"output_tokens":1}}`,
 		id,
 		threadFixtureModel,
 		reason,
@@ -157,8 +157,8 @@ func TestNativeClaudeThreadRoutesAndFreezesWire(t *testing.T) {
 						req,
 						404,
 						"application/json",
-						(`{"type":"error","error":{"type":"not_found_error","message":"expired","details":{` +
-							`"error_code":"thread_not_found"}}}`),
+						`{"type":"error","error":{"type":"not_found_error","message":"expired","details":{`+
+							`"error_code":"thread_not_found"}}}`,
 					), nil
 				}
 			case "":
@@ -356,12 +356,12 @@ func TestNativeClaudeThreadPublicErrorsAndCount(t *testing.T) {
 	}
 }
 
-const threadStreamStart = (("event: message_start\ndata: {\"type\":\"message_start\"," +
+const threadStreamStart = ("event: message_start\ndata: {\"type\":\"message_start\"," +
 	"\"message\":{\"id\":\"msg_stream\",") +
-	"\"model\":\"claude-opus-4-7\"}}\n\n")
+	"\"model\":\"claude-opus-4-7\"}}\n\n"
 
-const threadStreamDelta = ("event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{" +
-	"\"stop_reason\":\"end_turn\"}}\n\n")
+const threadStreamDelta = "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{" +
+	"\"stop_reason\":\"end_turn\"}}\n\n"
 const threadStreamStop = "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
 
 func TestNativeClaudeThreadStreamCommitsOnlyOnRealStop(t *testing.T) {
@@ -377,8 +377,8 @@ func TestNativeClaudeThreadStreamCommitsOnlyOnRealStop(t *testing.T) {
 		{name: "malformed", tail: "data: {\n\n"},
 		{
 			name: "upstream refusal event",
-			tail: ("event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"permission_error\"," +
-				"\"message\":\"synthetic policy refusal\"}}\n\n"),
+			tail: "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"permission_error\"," +
+				"\"message\":\"synthetic policy refusal\"}}\n\n",
 		},
 		{name: "canceled", cancel: true},
 	} {

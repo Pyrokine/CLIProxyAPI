@@ -1,6 +1,7 @@
 package executor
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"slices"
@@ -14,6 +15,7 @@ import (
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/util"
 	cliproxyauth "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/executor"
+	sdktranslator "github.com/Pyrokine/CLIProxyAPI/v6/sdk/translator"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
 )
@@ -962,6 +964,84 @@ func payloadRawValue(value any) ([]byte, bool) {
 		}
 		return raw, true
 	}
+}
+
+func translateRequestPairWithThinking(
+	ctx context.Context,
+	cfg *config.Config,
+	req *cliproxyexecutor.Request,
+	opts cliproxyexecutor.Options,
+	to sdktranslator.Format,
+	baseModel, provider string,
+	stream, isCompat bool,
+) (original, body []byte, err error) {
+	from := opts.SourceFormat
+	originalPayload := originalRequestPayload(*req, opts)
+	original, body, err = executorhelps.TranslateRequestPairWithAPIKeyModelCompatibilityChecked(
+		ctx, opts.Headers, cfg, from, to, baseModel, originalPayload, req.Payload, stream, isCompat, req,
+	)
+	if err != nil {
+		return nil, nil, err
+	}
+	body, err = executorhelps.ApplyThinkingWithSourcePayload(
+		body, req.Payload, originalPayload, req.Model, from.String(), to.String(), provider, *req,
+	)
+	return original, body, err
+}
+
+func translateOpenAIChatRequestPair(
+	ctx context.Context,
+	cfg *config.Config,
+	req cliproxyexecutor.Request,
+	opts cliproxyexecutor.Options,
+	model string,
+	stream bool,
+) ([]byte, []byte, error) {
+	return executorhelps.TranslateRequestPairWithAPIKeyModelCompatibilityChecked(
+		ctx, opts.Headers, cfg, opts.SourceFormat, sdktranslator.FormatOpenAI, model,
+		originalRequestPayload(req, opts), req.Payload, stream, executorhelps.APIKeyModelIsCompat(req),
+	)
+}
+
+func applyOpenAIChatPayloadConfig(
+	cfg *config.Config,
+	auth *cliproxyauth.Auth,
+	req *cliproxyexecutor.Request,
+	opts cliproxyexecutor.Options,
+	baseModel, provider string,
+	body, originalTranslated []byte,
+) ([]byte, error) {
+	body = applyPayloadConfigWithRequest(
+		cfg, baseModel, sdktranslator.FormatOpenAI.String(), opts.SourceFormat.String(), "", body, originalTranslated,
+		payloadRequestedModel(opts, req.Model), payloadRequestPath(opts), opts.Headers, provider,
+	)
+	if err := bindFinalModelContext(req, auth, opts, gjson.GetBytes(body, "model").String()); err != nil {
+		return nil, err
+	}
+	return body, nil
+}
+
+func prepareOpenAIChatCountPayload(
+	ctx context.Context,
+	cfg *config.Config,
+	auth *cliproxyauth.Auth,
+	req *cliproxyexecutor.Request,
+	opts cliproxyexecutor.Options,
+	baseModel, provider string,
+) ([]byte, error) {
+	original, body, err := translateOpenAIChatRequestPair(ctx, cfg, *req, opts, baseModel, false)
+	if err != nil {
+		return nil, err
+	}
+	return applyOpenAIChatPayloadConfig(cfg, auth, req, opts, baseModel, provider, body, original)
+}
+
+func prepareNonCompactRequest(req cliproxyexecutor.Request, opts *cliproxyexecutor.Options) error {
+	opts.OriginalRequest = originalRequestPayload(req, *opts)
+	if opts.Alt == "responses/compact" {
+		return statusErr{code: http.StatusNotImplemented, msg: "/responses/compact not supported"}
+	}
+	return nil
 }
 
 func originalRequestPayload(req cliproxyexecutor.Request, opts cliproxyexecutor.Options) []byte {

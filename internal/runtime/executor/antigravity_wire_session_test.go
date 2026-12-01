@@ -22,8 +22,8 @@ import (
 const antigravityWireFixturePrompt = `{"request":{"contents":[{"role":"user","parts":[{"text":"offline prompt"}]}]}}`
 
 func antigravityWireFixtureResponse(req *http.Request) *http.Response {
-	body := (`{"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]},"finishReason":"STOP"}],` +
-		`"usageMetadata":{"promptTokenCount":1,"candidatesTokenCount":1,"totalTokenCount":2}}}`)
+	body := `{"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]},"finishReason":"STOP"}],` +
+		`"usageMetadata":{"promptTokenCount":1,"candidatesTokenCount":1,"totalTokenCount":2}}}`
 	if req.URL.Path == antigravityStreamPath {
 		body = "data: " + body + "\n\n"
 	}
@@ -325,9 +325,9 @@ func TestAntigravityWireSessionCreditsFallback(t *testing.T) {
 								free = body
 								resp := googlePayloadResponse(
 									httpReq,
-									(`{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Quota ` +
-										`exhausted","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo",` +
-										`"reason":"QUOTA_EXHAUSTED"}]}}`),
+									`{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Quota `+
+										`exhausted","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo",`+
+										`"reason":"QUOTA_EXHAUSTED"}]}}`,
 								)
 								resp.StatusCode = http.StatusTooManyRequests
 								return resp, nil

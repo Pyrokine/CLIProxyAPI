@@ -252,8 +252,8 @@ func TestRegisteredInteractionsGeminiArgumentStream(t *testing.T) {
 			t.Errorf("invalid or repeated step emitted a call: %s -> %q", event, chunks)
 		}
 	}
-	const terminal = (`{"event_type":"interaction.completed","interaction":{"status":"requires_action","usage":{` +
-		`"total_output_tokens":3}}}`)
+	const terminal = `{"event_type":"interaction.completed","interaction":{"status":"requires_action","usage":{` +
+		`"total_output_tokens":3}}}`
 	if chunks := send(terminal); len(chunks) != 1 || gjson.GetBytes(
 		chunks[0], "candidates.0.finishReason",
 	).String() != "STOP" ||
@@ -325,12 +325,12 @@ func TestRegisteredInteractionsClaudeArgumentStream(t *testing.T) {
 	var state any
 	const sig = registeredInteractionsFixtureSignature
 	events := []string{
-		(`{"event_type":"step.start","index":7,"step":{"type":"function_call","call_id":"inline","id":"item",` +
-			`"name":"one","args":"{ \"n\":9007199254740993 }"}}`),
-		(`{"event_type":"step.start","index":9,"step":{"type":"function_call","id":"parts","name":"two",` +
-			`"arguments":{ }}}`),
-		(`{"event_type":"step.delta","index":7,"delta":{"type":"arguments_delta","arguments":"{` +
-			`\"n\":9007199254740993}"}}`),
+		`{"event_type":"step.start","index":7,"step":{"type":"function_call","call_id":"inline","id":"item",` +
+			`"name":"one","args":"{ \"n\":9007199254740993 }"}}`,
+		`{"event_type":"step.start","index":9,"step":{"type":"function_call","id":"parts","name":"two",` +
+			`"arguments":{ }}}`,
+		`{"event_type":"step.delta","index":7,"delta":{"type":"arguments_delta","arguments":"{` +
+			`\"n\":9007199254740993}"}}`,
 		`{"event_type":"step.delta","index":9,"delta":{"type":"arguments_delta","arguments":"{\"place\":\"New "}}`,
 		`{"event_type":"step.stop","index":7}`,
 		`{"event_type":"step.stop","index":7}`,
@@ -342,8 +342,8 @@ func TestRegisteredInteractionsClaudeArgumentStream(t *testing.T) {
 		(`{"event_type":"step.start","index":13,"step":{"type":"function_call","id":"signed",` +
 			`"name":"three","signature":"`) + sig + `"}}`,
 		`{"event_type":"step.stop","index":13}`,
-		(`{"event_type":"interaction.completed","interaction":{"status":"requires_action","usage":{` +
-			`"total_output_tokens":3}}}`),
+		`{"event_type":"interaction.completed","interaction":{"status":"requires_action","usage":{` +
+			`"total_output_tokens":3}}}`,
 		`{"event_type":"step.start","index":15,"step":{"type":"function_call","id":"post-terminal","name":"ignored"}}`,
 		`[DONE]`, `[DONE]`,
 	}
@@ -454,13 +454,13 @@ func TestRegisteredInteractionsArgumentTerminal(t *testing.T) {
 					)
 				}
 				send(
-					(`{"event_type":"step.start","index":0,"step":{"type":"function_call","call_id":"pending",` +
-						`"name":"lookup"}}`),
+					`{"event_type":"step.start","index":0,"step":{"type":"function_call","call_id":"pending",` +
+						`"name":"lookup"}}`,
 				)
 				frames := bytes.Join(
 					send(
-						(`{"event_type":"interaction.failed","error":{"code":"unavailable","message":"synthetic ` +
-							`failure"}}`),
+						`{"event_type":"interaction.failed","error":{"code":"unavailable","message":"synthetic `+
+							`failure"}}`,
 					),
 					nil,
 				)

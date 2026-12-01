@@ -304,7 +304,7 @@ func TestServiceHeartbeatLossCancelsBlockedConfigFinalizationWithoutDrainingRegi
 	ticker := time.NewTicker(time.Millisecond)
 	defer ticker.Stop()
 	var registry *executionregistry.Registry
-	for registry == nil {
+	for {
 		service.homeClientMu.RLock()
 		registry = service.homeRegistry
 		service.homeClientMu.RUnlock()

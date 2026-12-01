@@ -621,25 +621,6 @@ func shortenCodexCallIDIfNeeded(id string) string {
 	return id[:prefixLen] + suffix
 }
 
-// shortenNameIfNeeded applies a simple shortening rule for a single name.
-func shortenNameIfNeeded(name string) string {
-	const limit = 64
-	if len(name) <= limit {
-		return name
-	}
-	if strings.HasPrefix(name, "mcp__") {
-		idx := strings.LastIndex(name, "__")
-		if idx > 0 {
-			candidate := "mcp__" + name[idx+2:]
-			if len(candidate) > limit {
-				return candidate[:limit]
-			}
-			return candidate
-		}
-	}
-	return name[:limit]
-}
-
 type codexClaudeTools struct {
 	definitions       map[string]gjson.Result
 	exposed           map[string]gjson.Result
@@ -702,7 +683,7 @@ func (tools *codexClaudeTools) wireName(name string) string {
 	if alias, ok := tools.aliases[name]; ok {
 		return alias
 	}
-	base := shortenNameIfNeeded(name)
+	base := translatorcommon.ShortenCodexToolName(name)
 	alias := base
 	for i := 1; ; i++ {
 		if _, exists := tools.used[alias]; !exists {

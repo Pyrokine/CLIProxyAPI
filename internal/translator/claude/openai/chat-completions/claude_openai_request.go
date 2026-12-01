@@ -8,8 +8,6 @@ package chat_completions
 import (
 	"context"
 	"crypto/rand"
-	"crypto/sha256"
-	"encoding/hex"
 	"math/big"
 	"strings"
 
@@ -130,21 +128,7 @@ func convertOpenAIRequestToClaudeChecked(
 					out, _ = sjson.SetBytes(out, "output_config.effort", effort)
 				}
 			} else {
-				// Legacy/manual thinking (budget_tokens).
-				budget, ok := thinking.ConvertLevelToBudget(effort)
-				if ok {
-					switch budget {
-					case 0:
-						out, _ = sjson.SetBytes(out, "thinking.type", "disabled")
-					case -1:
-						out, _ = sjson.SetBytes(out, "thinking.type", "enabled")
-					default:
-						if budget > 0 {
-							out, _ = sjson.SetBytes(out, "thinking.type", "enabled")
-							out, _ = sjson.SetBytes(out, "thinking.budget_tokens", budget)
-						}
-					}
-				}
+				out = translatorcommon.SetClaudeLegacyThinking(out, effort)
 			}
 		}
 	}
@@ -722,46 +706,12 @@ func deriveClaudeUserID(root gjson.Result, modelName, messagePath string) string
 	if seed == "" {
 		for _, message := range root.Get(messagePath).Array() {
 			if strings.EqualFold(strings.TrimSpace(message.Get("role").String()), "user") {
-				if text := stableMessageText(message.Get("content")); text != "" {
+				if text := translatorcommon.ClaudeIdentityText(message.Get("content")); text != "" {
 					seed = "content\x00" + text
 					break
 				}
 			}
 		}
 	}
-	if seed == "" {
-		seed = "model\x00" + strings.TrimSpace(modelName)
-		for _, path := range []string{"instructions", "system"} {
-			if value := root.Get(path); value.Exists() {
-				seed += "\x00" + path + "\x00" + value.Raw
-			}
-		}
-	}
-	if strings.Trim(seed, "\x00") == "model" {
-		return "unknown"
-	}
-	sum := sha256.Sum256([]byte(seed))
-	return hex.EncodeToString(sum[:])
-}
-
-func stableMessageText(content gjson.Result) string {
-	if content.Type == gjson.String {
-		return strings.TrimSpace(content.String())
-	}
-	if !content.IsArray() {
-		return ""
-	}
-	var texts []string
-	content.ForEach(
-		func(_, part gjson.Result) bool {
-			switch part.Get("type").String() {
-			case "text", "input_text", "output_text":
-				if text := strings.TrimSpace(part.Get("text").String()); text != "" {
-					texts = append(texts, text)
-				}
-			}
-			return true
-		},
-	)
-	return strings.Join(texts, "\n")
+	return translatorcommon.ClaudeFallbackUserID(root, modelName, seed)
 }

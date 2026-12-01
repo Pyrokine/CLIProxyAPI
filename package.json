@@ -1,0 +1,11 @@
+{
+    "name": "cli-proxy-api-formatting",
+    "private": true,
+    "scripts": {
+        "format": "prettier --ignore-path .prettierignore --write",
+        "format:check": "prettier --ignore-path .prettierignore --check"
+    },
+    "devDependencies": {
+        "prettier": "3.9.5"
+    }
+}

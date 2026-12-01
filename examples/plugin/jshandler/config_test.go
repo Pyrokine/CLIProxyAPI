@@ -37,20 +37,19 @@ opaque_int: 9223372036854775807
 	}
 }
 
+func writeLinkedTestHandlerScript(t *testing.T, pluginDir, target string) {
+	t.Helper()
+	if err := os.WriteFile(target, []byte("function on_before_request(ctx) { return ctx; }\n"), 0600); err != nil {
+		t.Fatalf("write handler script: %v", err)
+	}
+	if err := os.Symlink(target, filepath.Join(pluginDir, "handler.js")); err != nil {
+		t.Skipf("os.Symlink() is not available: %v", err)
+	}
+}
+
 func TestResolvedScriptPathsRejectsRelativeSymlinkEscapingPluginDir(t *testing.T) {
 	pluginDir := t.TempDir()
-	outsideDir := t.TempDir()
-	outsideScript := filepath.Join(outsideDir, "handler.js")
-	if errWrite := os.WriteFile(
-		outsideScript, []byte("function on_before_request(ctx) { return ctx; }\n"), 0600,
-	); errWrite != nil {
-		t.Fatalf("os.WriteFile() error = %v", errWrite)
-	}
-
-	linkPath := filepath.Join(pluginDir, "handler.js")
-	if errSymlink := os.Symlink(outsideScript, linkPath); errSymlink != nil {
-		t.Skipf("os.Symlink() is not available: %v", errSymlink)
-	}
+	writeLinkedTestHandlerScript(t, pluginDir, filepath.Join(t.TempDir(), "handler.js"))
 
 	cfg := jsHandlerConfig{ScriptPaths: []string{"handler.js"}}
 	_, errResolve := cfg.resolvedScriptPaths(pluginDir)
@@ -69,16 +68,7 @@ func TestResolvedScriptPathsAllowsRelativeSymlinkInsidePluginDir(t *testing.T) {
 		t.Fatalf("os.Mkdir() error = %v", errMkdir)
 	}
 	realScript := filepath.Join(scriptsDir, "handler.js")
-	if errWrite := os.WriteFile(
-		realScript, []byte("function on_before_request(ctx) { return ctx; }\n"), 0600,
-	); errWrite != nil {
-		t.Fatalf("os.WriteFile() error = %v", errWrite)
-	}
-
-	linkPath := filepath.Join(pluginDir, "handler.js")
-	if errSymlink := os.Symlink(realScript, linkPath); errSymlink != nil {
-		t.Skipf("os.Symlink() is not available: %v", errSymlink)
-	}
+	writeLinkedTestHandlerScript(t, pluginDir, realScript)
 
 	cfg := jsHandlerConfig{ScriptPaths: []string{"handler.js"}}
 	paths, errResolve := cfg.resolvedScriptPaths(pluginDir)

@@ -200,3 +200,21 @@ func TestSSEEventDataConcatenatedFrames(t *testing.T) {
 		t.Fatalf("unexpected frames: %q", frames)
 	}
 }
+
+func TestSSEFramePayloadPreservesTransportVariants(t *testing.T) {
+	for _, tc := range []struct{ name, in, want string }{
+		{"raw JSON", "  {\"a\":1}\r\n", `{"a":1}`},
+		{"sentinel", " \t[DONE] \n", "[DONE]"},
+		{"single data line", "data:  [DONE]\n", "[DONE]"},
+		{"event frame", "event: delta\r\n data: {\r\n data: \"a\":1}\r\n", "{\n\"a\":1}"},
+		{"preserve trailing lines after data prefix", "data: first\ndata: second\n", "first\ndata: second"},
+	} {
+		t.Run(
+			tc.name, func(t *testing.T) {
+				if got := string(SSEFramePayload([]byte(tc.in))); got != tc.want {
+					t.Fatalf("payload = %q, want %q", got, tc.want)
+				}
+			},
+		)
+	}
+}

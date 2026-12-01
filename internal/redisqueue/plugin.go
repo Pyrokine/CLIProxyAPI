@@ -49,29 +49,6 @@ func cloneThinking(src *coreusage.Thinking) *coreusage.Thinking {
 	return &dst
 }
 
-func sanitizeResponseHeaders(src http.Header) http.Header {
-	if len(src) == 0 {
-		return nil
-	}
-	dst := make(http.Header, len(src))
-	for key, values := range src {
-		if strings.EqualFold(key, "Set-Cookie") {
-			continue
-		}
-		clean := make([]string, 0, len(values))
-		for _, value := range values {
-			clean = append(clean, util.MaskSensitiveHeaderValue(key, value))
-		}
-		if len(clean) > 0 {
-			dst[key] = clean
-		}
-	}
-	if len(dst) == 0 {
-		return nil
-	}
-	return dst
-}
-
 func (p *usageQueuePlugin) HandleUsage(ctx context.Context, record coreusage.Record) {
 	if p == nil {
 		return
@@ -193,7 +170,7 @@ func (p *usageQueuePlugin) HandleUsage(ctx context.Context, record coreusage.Rec
 		Failed:           failed,
 		Generate:         coreusage.GenerateEnabled(record.Generate),
 		Fail:             fail,
-		ResponseHeaders:  sanitizeResponseHeaders(record.ResponseHeaders),
+		ResponseHeaders:  util.SanitizeResponseHeaders(record.ResponseHeaders),
 	}
 
 	payload, err := json.Marshal(

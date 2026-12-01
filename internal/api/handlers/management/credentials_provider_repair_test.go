@@ -157,8 +157,8 @@ func TestCredentialRepairRejectsDuplicateEditWithoutDroppingSibling(t *testing.T
 					post,
 					http.MethodPost,
 					path,
-					(`{"api-key":"synthetic-shared-key","base-url":"https://first.example.invalid",` +
-						`"prefix":"one","priority":10}`),
+					`{"api-key":"synthetic-shared-key","base-url":"https://first.example.invalid",`+
+						`"prefix":"one","priority":10}`,
 					http.StatusCreated,
 				)
 				second := resource.second
@@ -241,8 +241,8 @@ func TestCredentialRepairSelectedDeletePreservesSiblingAndLegacyContract(t *test
 				for _, prefix := range []string{"first", "second"} {
 					credentialRepairRequest(
 						t, post, http.MethodPost, path, fmt.Sprintf(
-							(`{"api-key":"synthetic-shared-key","base-url":"https://shared.example.invalid",`+
-								`"prefix":%q}`),
+							`{"api-key":"synthetic-shared-key","base-url":"https://shared.example.invalid",`+
+								`"prefix":%q}`,
 							prefix,
 						), http.StatusCreated,
 					)

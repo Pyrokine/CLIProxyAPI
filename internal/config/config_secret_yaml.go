@@ -196,6 +196,11 @@ func validateManagementSecretYAML(data []byte) error {
 	return nil
 }
 
+// YAMLEffectiveMappingValue resolves a key and reports whether it came through an alias or merge.
+func YAMLEffectiveMappingValue(mapping *yaml.Node, key string) (*yaml.Node, bool, error) {
+	return configYAMLEffectiveMappingValue(mapping, key, nil)
+}
+
 func configYAMLEffectiveMappingValue(
 	mapping *yaml.Node,
 	key string,

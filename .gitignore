@@ -11,6 +11,7 @@ config.yaml.last-good
 .env
 
 # Generated content
+node_modules/
 bin/*
 dist/*
 release-notes.md

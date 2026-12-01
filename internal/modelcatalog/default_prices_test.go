@@ -259,11 +259,11 @@ func TestDefaultPricesMatchCurrentPublishedRates(t *testing.T) {
 				"仅 Gemini Developer API Standard 付费档参考，Batch/Flex/Priority、工具和缓存存储按 published_tables 的原始单位单列",
 				"当前缓存存储 USD 0.50 / 1,000,000 token / hour；2027-01-01 为 USD 1.00 / 1,000,000 token / hour",
 				"Input price: $0.75 through December 31, 2026.; $1.50 starting January 1, 2027.",
-				("Output price (including thinking tokens): $3.75 through December 31, 2026.; $7.50 starting " +
-					"January 1, 2027."),
-				("Context caching price: $0.075 through December 31, 2026.; $0.15 starting January 1, 2027.; " +
+				"Output price (including thinking tokens): $3.75 through December 31, 2026.; $7.50 starting " +
+					"January 1, 2027.",
+				"Context caching price: $0.075 through December 31, 2026.; $0.15 starting January 1, 2027.; " +
 					"$0.50 / 1,000,000 tokens per hour (storage price) through December 31, 2026.; $1.00 / 1,000," +
-					"000 tokens per hour (storage price) starting January 1, 2027."),
+					"000 tokens per hour (storage price) starting January 1, 2027.",
 			},
 		},
 		"gemini-3.8-flash-high": {
@@ -282,8 +282,8 @@ func TestDefaultPricesMatchCurrentPublishedRates(t *testing.T) {
 				"国际站价格不含适用税费，税额按司法辖区在结算时计算",
 				"K2 系列只向已有合资格账户提供；价格页称自 2026-10-31 停止新用户，模型/API 参数页称 2026-11-01 之前注册用户可继续，计划 2026-12 底下线",
 				"当前标准价目未发布 K2 独立缓存写入费，不从 K3 或其他型号推算",
-				("CPA 内置 Kimi 渠道同名兼容 ID 当前转为 kimi-for-coding，即 K2.8 Preview；该渠道的实际按 token 价格保持未知，不能使用 API K2.7 " +
-					"费率描述该订阅调用"),
+				"CPA 内置 Kimi 渠道同名兼容 ID 当前转为 kimi-for-coding，即 K2.8 Preview；该渠道的实际按 token 价格保持未知，不能使用 API K2.7 " +
+					"费率描述该订阅调用",
 			},
 		},
 		"kimi-k2.7-code-highspeed": {
@@ -306,11 +306,11 @@ func TestDefaultPricesMatchCurrentPublishedRates(t *testing.T) {
 				"US endpoint 的输入、缓存输入、输出费率乘以 1.1；第三方渠道和消费订阅费用独立",
 				"长上下文按公开的整次请求档位计价，未知计量保留具体未计价原因",
 				"Batch 表列出的七个 4.x ID 享 20% token 折扣；Build 不在折扣表中",
-				("Long-context reference (USD per million tokens): {\"trigger\":\"prompt_tokens >= 200000, " +
+				"Long-context reference (USD per million tokens): {\"trigger\":\"prompt_tokens >= 200000, " +
 					"including cached prompt tokens\",\"rates\":{\"prompt\":4.0,\"cache_read\":1.0," +
-					"\"completion\":12.0},\"applies_to\":\"all request input, cached input and output tokens\"}"),
-				("Checked against official-site search-index excerpts on 2026-11-18; the full official page was " +
-					"unavailable during this review."),
+					"\"completion\":12.0},\"applies_to\":\"all request input, cached input and output tokens\"}",
+				"Checked against official-site search-index excerpts on 2026-11-18; the full official page was " +
+					"unavailable during this review.",
 			},
 		},
 		"gpt-6.2-astra": {
@@ -354,8 +354,8 @@ func TestDefaultPricesMatchCurrentPublishedRates(t *testing.T) {
 			checkedAt: "2026-11-18",
 			limitations: []string{
 				"USD / 1M tokens，第一方 global Standard API 参考价；Batch、Fast、US-only inference 1.1x、合作云平台与工具费另计",
-				("以上是总 prompt 长度不超过 100000 tokens 的短档；计数包含 cache read/write，超过阈值整次请求改为输入 0.50、输出 2.50、读 0.05、5m " +
-					"写 0.625、1h 写 1"),
+				"以上是总 prompt 长度不超过 100000 tokens 的短档；计数包含 cache read/write，超过阈值整次请求改为输入 0.50、输出 2.50、读 0.05、5m " +
+					"写 0.625、1h 写 1",
 			},
 		},
 	}

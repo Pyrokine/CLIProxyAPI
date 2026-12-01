@@ -204,8 +204,8 @@ func TestSIWCBindingRequiresConfiguredAppAndSession(t *testing.T) {
 				dir := t.TempDir()
 				path := filepath.Join(dir, name)
 				outer := []byte(fmt.Sprintf(
-					(`{"type":"codex","id_token":%q,"access_token":"outer","refresh_token":"outer-renew",` +
-						`"plan_type":"plus"}`),
+					`{"type":"codex","id_token":%q,"access_token":"outer","refresh_token":"outer-renew",`+
+						`"plan_type":"plus"}`,
 					jwt(""),
 				))
 				if err := os.WriteFile(path, outer, 0o600); err != nil {

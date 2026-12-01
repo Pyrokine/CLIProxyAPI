@@ -314,9 +314,9 @@ func TestAntigravitySignatureScopeUsesGrantedIdentity(t *testing.T) {
 func TestAntigravitySignatureScopeFollowsHomeRefreshSnapshot(t *testing.T) {
 	const model = "claude-opus-5-5-high"
 	const text = "known reasoning"
-	const incoming = ((`{"messages":[{"role":"user","content":"hello"},{` +
+	const incoming = (`{"messages":[{"role":"user","content":"hello"},{` +
 		`"role":"assistant","content":[{"type":"thinking",`) +
-		`"thinking":"known reasoning"},{"type":"text","text":"previous answer"}]},{"role":"user","content":"next"}]}`)
+		`"thinking":"known reasoning"},{"type":"text","text":"previous answer"}]},{"role":"user","content":"next"}]}`
 	sig := syntheticAntigravityCAQS()
 	for _, change := range []string{"same-grant", "changed-grant", "changed-project", "changed-endpoint"} {
 		t.Run(

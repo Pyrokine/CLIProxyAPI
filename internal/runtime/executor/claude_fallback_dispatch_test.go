@@ -100,8 +100,8 @@ func TestClaudeFallbackThroughForceMappedDispatch(t *testing.T) {
 											`{"type":"content_block_delta","index":`+
 												index+`,"delta":{"type":"text_delta","text":"fixture text"}}`,
 											`{"type":"content_block_stop","index":`+index+`}`,
-											(`{"type":"message_delta","delta":{"stop_reason":"end_turn"},` +
-												`"usage":{"output_tokens":2}}`),
+											`{"type":"message_delta","delta":{"stop_reason":"end_turn"},`+
+												`"usage":{"output_tokens":2}}`,
 											`{"type":"message_stop"}`,
 										)
 										wire = "data: " + strings.Join(events, "\n\ndata: ") + "\n\n"

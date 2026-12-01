@@ -110,7 +110,7 @@ func convertOpenAIChatStreamToInteractions(
 	if st.Done {
 		return nil
 	}
-	payload := openAIChatSSEPayload(rawJSON)
+	payload := translatorcommon.SSEFramePayload(rawJSON)
 	if len(payload) == 0 {
 		return nil
 	}
@@ -407,27 +407,6 @@ func appendInteractionsDone(out [][]byte, st *openAIToInteractionsStreamState) [
 	out = append(out, translatorcommon.SSEEventData("done", []byte("[DONE]")))
 	st.Done = true
 	return out
-}
-
-func openAIChatSSEPayload(rawJSON []byte) []byte {
-	trimmed := bytes.TrimSpace(rawJSON)
-	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("[DONE]")) {
-		return trimmed
-	}
-	if bytes.HasPrefix(trimmed, []byte("data:")) {
-		return bytes.TrimSpace(trimmed[len("data:"):])
-	}
-	var dataLines [][]byte
-	for line := range bytes.SplitSeq(trimmed, []byte("\n")) {
-		line = bytes.TrimSpace(line)
-		if bytes.HasPrefix(line, []byte("data:")) {
-			dataLines = append(dataLines, bytes.TrimSpace(line[len("data:"):]))
-		}
-	}
-	if len(dataLines) > 0 {
-		return bytes.Join(dataLines, []byte("\n"))
-	}
-	return trimmed
 }
 
 func interactionsTextStep(stepType, text string) []byte {

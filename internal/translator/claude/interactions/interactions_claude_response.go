@@ -20,22 +20,22 @@ var claudeInteractionsDataTag = []byte("data:")
 type claudeToInteractionsStreamState struct {
 	ID                 string
 	Model              string
-	Created            bool
-	StatusUpdated      bool
-	Completed          bool
-	Done               bool
 	StopReason         string
 	UsageRaw           []byte
 	StepIndex          int
 	ActiveStepIndex    int
 	ActiveStepType     string
-	ActiveStepOpen     bool
 	CurrentStepByIndex map[int]string
 	ToolNames          map[int]string
 	ToolNamesReverse   map[string]string
 	ToolIDs            map[int]string
 	ToolArgs           map[int]*strings.Builder
 	Signatures         map[int]string
+	Created            bool
+	StatusUpdated      bool
+	Completed          bool
+	Done               bool
+	ActiveStepOpen     bool
 }
 
 func convertClaudeResponseToInteractions(

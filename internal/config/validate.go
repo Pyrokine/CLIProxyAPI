@@ -383,7 +383,7 @@ func validateAPIKeyRules(cfg *Config) []string {
 			mappingKeys[normalizedSource] = source
 		}
 		profile := strings.TrimSpace(rule.PolicyProfile)
-		if profile != "" && !validAPIKeyPolicyProfile(profile) {
+		if profile != "" && !ValidAPIKeyPolicyProfile(profile) {
 			warnings = append(
 				warnings, fmt.Sprintf("api-key-rules.policy-profile %q is invalid", rule.PolicyProfile),
 			)
@@ -431,7 +431,8 @@ func validateAPIKeyRules(cfg *Config) []string {
 	return warnings
 }
 
-func validAPIKeyPolicyProfile(profile string) bool {
+// ValidAPIKeyPolicyProfile reports whether the name can be used by API key policy and usage accounting.
+func ValidAPIKeyPolicyProfile(profile string) bool {
 	if len(profile) == 0 || len(profile) > 128 {
 		return false
 	}

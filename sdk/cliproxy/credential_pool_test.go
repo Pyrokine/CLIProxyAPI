@@ -110,7 +110,9 @@ func TestCredentialConnectionPoolServiceLifecycle(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	if applied, err := a.applyConfigUpdateRuntimeGeneration(ctx, next, 0); applied || !errors.Is(err, context.Canceled) {
+	if applied, err := a.applyConfigUpdateRuntimeGeneration(ctx, next, 0); applied || !errors.Is(
+		err, context.Canceled,
+	) {
 		t.Fatalf("canceled pool publication = %t, %v", applied, err)
 	}
 	exerciseCredentialPool(t, a.coreManager, oldAuth, "", true, false)
@@ -384,7 +386,7 @@ func installCredentialPoolPipe(t *testing.T, release <-chan struct{}) {
 		pipes = append(pipes, client)
 		mu.Unlock()
 		go func() {
-			defer server.Close()
+			defer func() { _ = server.Close() }()
 			reader := bufio.NewReader(server)
 			for {
 				req, err := http.ReadRequest(reader)

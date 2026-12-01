@@ -24,7 +24,9 @@ func TestGetVersionIncludesFeatureCapabilities(t *testing.T) {
 	for _, tc := range []struct {
 		name, copilotID, siwcID string
 		home, wantLocal         bool
+		missingConfig           bool
 	}{
+		{name: "no configuration", missingConfig: true},
 		{name: "unconfigured", wantLocal: true},
 		{name: "configured", copilotID: "fixture-copilot", siwcID: "oaiapp_fixture", wantLocal: true},
 		{name: "home", copilotID: "fixture-copilot", siwcID: "oaiapp_fixture", home: true},
@@ -42,6 +44,9 @@ func TestGetVersionIncludesFeatureCapabilities(t *testing.T) {
 					authManager: coreauth.NewManager(store, nil, nil),
 					tokenStore:  store,
 				}
+				if tc.missingConfig {
+					h.cfg = nil
+				}
 				rec := httptest.NewRecorder()
 				c, _ := gin.CreateTestContext(rec)
 				c.Request = httptest.NewRequest(http.MethodGet, "/v0/management/version", nil)
@@ -58,11 +63,12 @@ func TestGetVersionIncludesFeatureCapabilities(t *testing.T) {
 				}
 				wantCopilot := tc.wantLocal && tc.copilotID != ""
 				wantSIWC := tc.wantLocal && tc.siwcID != ""
+				wantRouting := !tc.home && !tc.missingConfig
 				if !body.Features["plugins"] || !body.Features["payload_replace"] || !body.Features["vertex_openapi"] ||
 					!body.Features["credential_connection_pool"] || !body.Features["deployment_config_settings"] ||
 					!body.Features["management_session_ttl"] || !body.Features["tls_handshake_timeout"] ||
-					body.Features["session_affinity_rebind"] != !tc.home ||
-					body.Features["antigravity_tos_pause"] != !tc.home ||
+					body.Features["session_affinity_rebind"] != wantRouting ||
+					body.Features["antigravity_tos_pause"] != wantRouting ||
 					!body.Features["claude_native_tool_search_override"] ||
 					body.Features["vertex_oauth_openapi"] != tc.wantLocal ||
 					body.Features["oauth_session_proxy"] != tc.wantLocal ||
@@ -137,15 +143,21 @@ func newConfigBasicTestHandler(t *testing.T, cfg *config.Config) *Handler {
 	return handler
 }
 
-func TestConfigYAMLConditionalWriteRejectsStaleETag(t *testing.T) {
+func newConditionalConfigYAMLHandler(t *testing.T) (*Handler, []byte) {
+	t.Helper()
 	configPath := filepath.Join(t.TempDir(), "config.yaml")
 	original := []byte("port: 8317\ndebug: false\n")
 	if err := os.WriteFile(configPath, original, 0o600); err != nil {
 		t.Fatalf("write config: %v", err)
 	}
 	handler := NewHandler(&config.Config{Port: 8317}, configPath, nil, withEnvSecret(""))
-	defer func() { _ = handler.Close() }()
+	t.Cleanup(func() { _ = handler.Close() })
+	return handler, original
+}
 
+func TestConfigYAMLConditionalWriteRejectsStaleETag(t *testing.T) {
+	handler, original := newConditionalConfigYAMLHandler(t)
+	configPath := handler.configFilePath
 	getRecorder := httptest.NewRecorder()
 	getContext, _ := gin.CreateTestContext(getRecorder)
 	getContext.Request = httptest.NewRequest(http.MethodGet, "/config.yaml", nil)
@@ -192,14 +204,7 @@ func TestConfigYAMLConditionalWriteRejectsStaleETag(t *testing.T) {
 }
 
 func TestConfigYAMLConditionalWriteAcceptsCurrentETag(t *testing.T) {
-	configPath := filepath.Join(t.TempDir(), "config.yaml")
-	original := []byte("port: 8317\ndebug: false\n")
-	if err := os.WriteFile(configPath, original, 0o600); err != nil {
-		t.Fatalf("write config: %v", err)
-	}
-	handler := NewHandler(&config.Config{Port: 8317}, configPath, nil, withEnvSecret(""))
-	defer func() { _ = handler.Close() }()
-
+	handler, original := newConditionalConfigYAMLHandler(t)
 	putRecorder := httptest.NewRecorder()
 	putContext, _ := gin.CreateTestContext(putRecorder)
 	putContext.Request = httptest.NewRequest(
@@ -651,9 +656,10 @@ func TestConfigYAMLChangeUsesConditionalConflictStatus(t *testing.T) {
 	}
 }
 
-func TestPutConfigYAMLWithoutPlaceholdersOrIfMatchDoesNotNeedRedactionKey(t *testing.T) {
+func prepareConfigYAMLRedactionKeyTestPaths(t *testing.T) (configPath, keyPath string) {
+	t.Helper()
 	t.Setenv("WRITABLE_PATH", "")
-	configPath := filepath.Join(t.TempDir(), "config.yaml")
+	configPath = filepath.Join(t.TempDir(), "config.yaml")
 	if err := os.WriteFile(configPath, []byte("port: 8317\n"), 0o600); err != nil {
 		t.Fatalf("write config: %v", err)
 	}
@@ -661,10 +667,15 @@ func TestPutConfigYAMLWithoutPlaceholdersOrIfMatchDoesNotNeedRedactionKey(t *tes
 	if err != nil {
 		t.Fatalf("configYAMLRedactionKeyPath: %v", err)
 	}
-	if err = os.MkdirAll(filepath.Dir(keyPath), 0o700); err != nil {
+	if err := os.MkdirAll(filepath.Dir(keyPath), 0o700); err != nil {
 		t.Fatalf("mkdir redaction state: %v", err)
 	}
-	if err = os.WriteFile(keyPath, []byte("invalid"), 0o600); err != nil {
+	return configPath, keyPath
+}
+
+func TestPutConfigYAMLWithoutPlaceholdersOrIfMatchDoesNotNeedRedactionKey(t *testing.T) {
+	configPath, keyPath := prepareConfigYAMLRedactionKeyTestPaths(t)
+	if err := os.WriteFile(keyPath, []byte("invalid"), 0o600); err != nil {
 		t.Fatalf("write invalid redaction key: %v", err)
 	}
 
@@ -772,27 +783,16 @@ func TestLoadOrCreateConfigYAMLRedactionKeyConcurrent(t *testing.T) {
 }
 
 func TestLoadOrCreateConfigYAMLRedactionKeyRejectsSymlinkLock(t *testing.T) {
-	t.Setenv("WRITABLE_PATH", "")
-	configPath := filepath.Join(t.TempDir(), "config.yaml")
-	if err := os.WriteFile(configPath, []byte("port: 8317\n"), 0o600); err != nil {
-		t.Fatalf("write config: %v", err)
-	}
-	keyPath, err := configYAMLRedactionKeyPath(configPath)
-	if err != nil {
-		t.Fatalf("configYAMLRedactionKeyPath: %v", err)
-	}
-	if err = os.MkdirAll(filepath.Dir(keyPath), 0o700); err != nil {
-		t.Fatalf("mkdir redaction state: %v", err)
-	}
+	configPath, keyPath := prepareConfigYAMLRedactionKeyTestPaths(t)
 	lockTarget := filepath.Join(filepath.Dir(keyPath), "missing-lock-target")
-	if err = os.Symlink(lockTarget, keyPath+".lock"); err != nil {
+	if err := os.Symlink(lockTarget, keyPath+".lock"); err != nil {
 		t.Fatalf("symlink lock: %v", err)
 	}
 
-	if _, err = loadOrCreateConfigYAMLRedactionKey(configPath); err == nil {
+	if _, err := loadOrCreateConfigYAMLRedactionKey(configPath); err == nil {
 		t.Fatal("loadOrCreateConfigYAMLRedactionKey accepted symlink lock")
 	}
-	if _, err = os.Stat(lockTarget); !os.IsNotExist(err) {
+	if _, err := os.Stat(lockTarget); !os.IsNotExist(err) {
 		t.Fatalf("lock target was created: %v", err)
 	}
 }

@@ -35,11 +35,11 @@ func TestRegisteredClaudeSearchDisabledMatchesOrdinaryBytes(t *testing.T) {
 	const call = `{"type":"function_call","name":"tool_search","call_id":"call-ordinary","arguments":"{}"},`
 	const result = `{"type":"function_call_output","call_id":"call-ordinary","output":"ordinary result"}`
 	const tools = `],"tools":[{"type":"function","name":"tool_search","parameters":{"type":"object"}}`
-	const nativeCall = (`{"type":"tool_search_call","execution":"client",` +
-		`"call_id":"call-native","arguments":{"query":"orders"}},`)
-	const nativeOutput = ((`{"type":"tool_search_output","execution":"client",` +
+	const nativeCall = `{"type":"tool_search_call","execution":"client",` +
+		`"call_id":"call-native","arguments":{"query":"orders"}},`
+	const nativeOutput = (`{"type":"tool_search_output","execution":"client",` +
 		`"call_id":"call-native","tools":[{"type":"function",`) +
-		`"name":"lookup"}]}`)
+		`"name":"lookup"}]}`
 	const nativeTool = `,{"type":"tool_search","execution":"client","parameters":{"type":"object"}}`
 	ordinary := translateNativeSearchRequest(t, t.Context(), start+call+result+tools+`]}`)
 	withNativeFields := translateNativeSearchRequest(
@@ -163,8 +163,8 @@ func TestClaudeNativeToolSearchRegisteredStreamWaitsForTerminal(t *testing.T) {
 				var done, terminal gjson.Result
 				for i, frame := range []string{
 					`{"type":"message_start","message":{"id":"msg_search"}}`,
-					(`{"type":"content_block_start","index":0,"content_block":{"type":"tool_use",` +
-						`"id":"toolu_search","name":"tool_search_2","input":{}}}`),
+					`{"type":"content_block_start","index":0,"content_block":{"type":"tool_use",` +
+						`"id":"toolu_search","name":"tool_search_2","input":{}}}`,
 					`{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":` +
 						strconv.Quote(tc.arguments) + `}}`,
 					`{"type":"content_block_stop","index":0}`,

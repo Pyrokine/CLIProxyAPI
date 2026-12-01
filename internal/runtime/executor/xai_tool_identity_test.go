@@ -222,8 +222,8 @@ func TestXAIHistoricalToolsKeepCurrentSchemaAndMergeNamespaceMembers(t *testing.
 
 func TestXAIQualifiedToolCollisionsUseFirstWireDeclaration(t *testing.T) {
 	const flat = `{"type":"function","name":"ops__run","description":"flat"}`
-	const namespace = (`{"type":"namespace","name":"ops","tools":[{"type":"function",` +
-		`"name":"run","description":"nested"}]}`)
+	const namespace = `{"type":"namespace","name":"ops","tools":[{"type":"function",` +
+		`"name":"run","description":"nested"}]}`
 	for _, tc := range []struct{ current, history, winner, responseNamespace string }{
 		{flat, namespace, "flat", ""},
 		{namespace, flat, "nested", "ops"},
@@ -252,9 +252,11 @@ func TestXAIQualifiedToolCollisionsUseFirstWireDeclaration(t *testing.T) {
 					t.Fatalf("tool_choice targeted the wrong declaration: %s", wire.Raw)
 				}
 				result := prepared.newResponseNormalizer().
-					normalize([]byte(
-						(`{"type":"response.output_item.done","item":{"type":"function_call","name":"ops__run",` +
-							`"arguments":"{}"}}`)))
+					normalize(
+						[]byte(
+							(`{"type":"response.output_item.done","item":{"type":"function_call","name":"ops__run",` +
+								`"arguments":"{}"}}`)),
+					)
 				if len(result) != 1 || gjson.GetBytes(result[0], "item.namespace").Str != tc.responseNamespace {
 					t.Fatalf("response restored the wrong declaration: %s", result)
 				}

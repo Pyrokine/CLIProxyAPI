@@ -2,7 +2,6 @@ package executor
 
 import (
 	"context"
-	"encoding/json"
 	"io"
 	"regexp"
 	"testing"
@@ -205,8 +204,6 @@ func TestValidateAntigravityRequestSignatures_DropsInvalidClaudeThinkingSignatur
 func buildRequestBodyFromPayload(t *testing.T, modelName string) map[string]any {
 	t.Helper()
 
-	executor := &AntigravityExecutor{}
-	auth := &cliproxyauth.Auth{Metadata: map[string]any{"project_id": "test-project"}}
 	payload := []byte(`{
 		"request": {
 			"tools": [
@@ -243,30 +240,7 @@ func buildRequestBodyFromPayload(t *testing.T, modelName string) map[string]any 
 		}
 	}`)
 
-	payload, wireSession, err := executor.prepareAntigravityRequestPayload(
-		context.Background(), auth,
-		cliproxyexecutor.Request{Model: modelName}, cliproxyexecutor.Options{}, payload, payload,
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	req, err := executor.buildRequest(
-		context.Background(), auth, "token", payload, wireSession, false, "", "https://example.com",
-	)
-	if err != nil {
-		t.Fatalf("buildRequest error: %v", err)
-	}
-
-	raw, err := io.ReadAll(req.Body)
-	if err != nil {
-		t.Fatalf("read request body error: %v", err)
-	}
-
-	var body map[string]any
-	if err := json.Unmarshal(raw, &body); err != nil {
-		t.Fatalf("unmarshal request body error: %v, body=%s", err, string(raw))
-	}
-	return body
+	return buildRequestBodyFromRawPayload(t, modelName, payload)
 }
 
 func extractFirstFunctionDeclaration(t *testing.T, body map[string]any) map[string]any {

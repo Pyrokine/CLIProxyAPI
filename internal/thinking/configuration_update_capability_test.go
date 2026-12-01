@@ -633,8 +633,8 @@ func TestResponsesUnsupportedConfigurationUpdatesKeepEmptyInputsAndOtherFields(t
 		},
 		{`{"input":[`, `{"input":[`},
 		{
-			(`{"input":[{"type":"configuration_update","reasoning":{"effort":"low"}},{` +
-				`"type":"configuration_update","reasoning":{"effort":"high"}}],"reasoning":{"summary":"auto"}}`),
+			`{"input":[{"type":"configuration_update","reasoning":{"effort":"low"}},{` +
+				`"type":"configuration_update","reasoning":{"effort":"high"}}],"reasoning":{"summary":"auto"}}`,
 			`{"input":[],"reasoning":{"summary":"auto","effort":"high"}}`,
 		},
 	} {

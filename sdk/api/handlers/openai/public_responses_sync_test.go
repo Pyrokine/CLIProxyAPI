@@ -79,7 +79,8 @@ func TestPublicResponsesFragmentRecoveryPreservesSSEBoundaries(t *testing.T) {
 	}
 	malformed := newResponsesSSEFrameAccumulator()
 	if frames := malformed.AddChunk(
-		[]byte("event: response.completed\ndata: 42\n\n")); malformed.sawResponsesTerminal ||
+		[]byte("event: response.completed\ndata: 42\n\n"),
+	); malformed.sawResponsesTerminal ||
 		malformed.Err() == nil ||
 		len(frames) != 0 {
 		t.Fatalf("scalar data marked completion: %q, error=%v", frames, malformed.Err())
@@ -93,11 +94,11 @@ func TestPublicResponsesFragmentRecoveryPreservesSSEBoundaries(t *testing.T) {
 }
 
 func TestPublicResponsesDuplicateToolsAndReplayPreserveReferences(t *testing.T) {
-	const current = ((`{"model":"fixture","previous_response_id":"resp_parent",` +
+	const current = (`{"model":"fixture","previous_response_id":"resp_parent",` +
 		`"input":[{"type":"function_call_output",`) +
 		`"call_id":"call_2","output":"ok"},{"type":"function_call_output","call_id":"call_2","output":"ok"},{` +
 		`"type":"function_call_output","call_id":"call_2","output":"other"},{"type":"message","id":"m",` +
-		`"content":"same"},{"type":"message","id":"m","content":"same"}]}`)
+		`"content":"same"},{"type":"message","id":"m","content":"same"}]}`
 	out := dedupeResponsesRequestToolItems([]byte(current))
 	if got := gjson.GetBytes(out, "input").Array(); len(got) != 4 || got[0].Get("output").String() != "ok" ||
 		got[1].Get("output").String() != "other" || gjson.GetBytes(
@@ -105,12 +106,12 @@ func TestPublicResponsesDuplicateToolsAndReplayPreserveReferences(t *testing.T) 
 	).String() != "resp_parent" {
 		t.Fatalf("duplicate request changed legitimate input: %s", out)
 	}
-	const clientHistory = (`{"input":[{"type":"message","id":"client","internal_chat_message_metadata_passthrough":{` +
-		`"content_token_count":5}}]}`)
-	const upstreamOutput = ((`[{"type":"function_call","id":"generated","call_id":"call_1",` +
+	const clientHistory = `{"input":[{"type":"message","id":"client","internal_chat_message_metadata_passthrough":{` +
+		`"content_token_count":5}}]}`
+	const upstreamOutput = (`[{"type":"function_call","id":"generated","call_id":"call_1",` +
 		`"name":"fixture","arguments":"{}",`) +
 		`"internal_chat_message_metadata_passthrough":{"content_token_count":5,"content_token_count":6,` +
-		`"keep":9007199254740993},"internal_chat_message_metadata_passthrough":{"content_token_count":7}}]`)
+		`"keep":9007199254740993},"internal_chat_message_metadata_passthrough":{"content_token_count":7}}]`
 	const appended = `[{"type":"function_call_output","call_id":"call_1","output":"ok"}]`
 	merged, err := mergeResponsesWebsocketInput([]byte(clientHistory), []byte(upstreamOutput), appended)
 	if err != nil {
@@ -398,8 +399,8 @@ func TestPublicWebsocketLateFailureDoesNotSendSecondTerminal(t *testing.T) {
 
 func TestPublicWebsocketRejectsUntrustedErrorMetadata(t *testing.T) {
 	upstream := errors.New(
-		(`{"error":{"code":"invalid_value","message":"synthetic error","headers":{"X-Body":"body-private"},` +
-			`"account_id":"account-private"}}`),
+		`{"error":{"code":"invalid_value","message":"synthetic error","headers":{"X-Body":"body-private"},` +
+			`"account_id":"account-private"}}`,
 	)
 	frames, result, _ := runResponsesWebsocketForwardError(
 		t, nil, &handlers.ErrorMessage{

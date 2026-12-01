@@ -20,8 +20,8 @@ func TestForceMappedClaudeFallbackModelInJSON(t *testing.T) {
 		{"chat", "claude", chat, model, sdktranslator.FormatOpenAI},
 		{
 			"responses", "anthropic",
-			(`{"model":"claude-opus-4-8","fallbacks":[{"to":{"model":"claude-opus-5"}},{"to":{` +
-				`"model":"claude-opus-4-8"}}]}`),
+			`{"model":"claude-opus-4-8","fallbacks":[{"to":{"model":"claude-opus-5"}},{"to":{` +
+				`"model":"claude-opus-4-8"}}]}`,
 			model, sdktranslator.FormatOpenAIResponse,
 		},
 		{"same model with no confirmation", "claude", `{"model":"claude-opus-4-8"}`, alias, sdktranslator.FormatOpenAI},
@@ -32,8 +32,8 @@ func TestForceMappedClaudeFallbackModelInJSON(t *testing.T) {
 		},
 		{
 			"only an earlier hop matches", "claude",
-			(`{"model":"claude-opus-4-8","fallbacks":[{"to":{"model":"claude-opus-4-8"}},{"to":{` +
-				`"model":"claude-opus-5"}}]}`),
+			`{"model":"claude-opus-4-8","fallbacks":[{"to":{"model":"claude-opus-4-8"}},{"to":{` +
+				`"model":"claude-opus-5"}}]}`,
 			alias, sdktranslator.FormatOpenAIResponse,
 		},
 		{"other provider", "codex", chat, alias, sdktranslator.FormatOpenAI},
@@ -59,8 +59,8 @@ func TestForceMappedManagerKeepsConfirmedClaudeFallbackThroughTerminal(t *testin
 	const confirmed = "claude-opus-4-8"
 	frames := []string{
 		`{"type":"response.created","response":{"model":"claude-opus-5-5"}}`,
-		(`{"type":"response.in_progress","response":{"model":"claude-opus-4-8","fallback":{"to":{` +
-			`"model":"claude-opus-4-8"}}}}`),
+		`{"type":"response.in_progress","response":{"model":"claude-opus-4-8","fallback":{"to":{` +
+			`"model":"claude-opus-4-8"}}}}`,
 		`{"type":"response.in_progress","response":{"model":"claude-opus-4-8"}}`,
 		`{"type":"response.completed","response":{"model":"claude-opus-4-8","output":[]}}`,
 	}

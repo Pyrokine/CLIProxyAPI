@@ -146,17 +146,17 @@ func TestEnsureGeminiTrailingUserContent(t *testing.T) {
 		},
 		{
 			name: "model tool result carrying media gets a user boundary",
-			inputJSON: ((`{"contents":[{"role":"model","parts":[{"functionResponse":{` +
+			inputJSON: (`{"contents":[{"role":"model","parts":[{"functionResponse":{` +
 				`"id":"call-1","parts":[{"inlineData":{`) +
-				`"mimeType":"image/png","data":"c2FtcGxl"}}]}}]}]}`),
+				`"mimeType":"image/png","data":"c2FtcGxl"}}]}}]}]}`,
 			path:      "contents",
 			wantRoles: "model,user",
 		},
 		{
 			name: "user tool result carrying media stays in its turn",
-			inputJSON: ((`{"contents":[{"role":"user","parts":[{"functionResponse":{` +
+			inputJSON: (`{"contents":[{"role":"user","parts":[{"functionResponse":{` +
 				`"id":"call-1","parts":[{"fileData":{`) +
-				`"fileUri":"gs://example.invalid/sample"}}]}}]}]}`),
+				`"fileUri":"gs://example.invalid/sample"}}]}}]}]}`,
 			path:      "contents",
 			wantRoles: "user",
 		},

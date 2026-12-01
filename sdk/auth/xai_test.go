@@ -46,8 +46,8 @@ func useXAILoginTransport(t *testing.T) {
 			var payload string
 			switch req.URL.Path {
 			case "/.well-known/openid-configuration":
-				payload = (`{"device_authorization_endpoint":"https://auth.x.ai/device","token_endpoint":"https://` +
-					`auth.x.ai/token"}`)
+				payload = `{"device_authorization_endpoint":"https://auth.x.ai/device","token_endpoint":"https://` +
+					`auth.x.ai/token"}`
 			case "/device":
 				payload =
 					`{"device_code":"fixture","user_code":"fixture","verification_uri":"https://auth.x.ai/verify"}`
@@ -58,8 +58,8 @@ func useXAILoginTransport(t *testing.T) {
 				}
 				id := "e30." + base64.RawURLEncoding.EncodeToString(claims) + ".fixture"
 				payload = fmt.Sprintf(
-					(`{"access_token":%q,"refresh_token":"fixture-refresh","id_token":%q,` +
-						`"sub":"untrusted-response-field"}`),
+					`{"access_token":%q,"refresh_token":"fixture-refresh","id_token":%q,`+
+						`"sub":"untrusted-response-field"}`,
 					fixture.token,
 					id,
 				)

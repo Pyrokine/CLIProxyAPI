@@ -524,8 +524,8 @@ func TestPluginExecutorStreamUsageKeepsTopLevelResponsesTokens(t *testing.T) {
 }
 
 func TestPluginExecutorStreamUsageInteractionsMergesPartialReports(t *testing.T) {
-	initial := (`data: {"interaction":{"service_tier":"flex","usage":{"input_tokens":100,"cache_read_tokens":20,` +
-		`"total_tokens":100}}}`)
+	initial := `data: {"interaction":{"service_tier":"flex","usage":{"input_tokens":100,"cache_read_tokens":20,` +
+		`"total_tokens":100}}}`
 	output := `{"usage":{"output_tokens":30,"reasoning_tokens":10}}`
 	for _, protocol := range []string{"interactions", "interactions-response"} {
 		t.Run(
@@ -577,8 +577,8 @@ func TestPluginExecutorStreamUsageInteractionsMergesPartialReports(t *testing.T)
 								`"cachedContentTokenCount":20,`) +
 								(`"promptTokensDetails":[{"modality":"TEXT","tokenCount":100}],` +
 									`"cacheTokensDetails":[{"modality":"TEXT","tokenCount":20}]}}`),
-							(`{"usageMetadata":{"toolUsePromptTokenCount":3,"toolUsePromptTokensDetails":[{` +
-								`"modality":"TEXT","tokenCount":3}]}}`),
+							`{"usageMetadata":{"toolUsePromptTokenCount":3,"toolUsePromptTokensDetails":[{` +
+								`"modality":"TEXT","tokenCount":3}]}}`,
 							`{"usageMetadata":{"candidatesTokenCount":30,"thoughtsTokenCount":10,` +
 								`"candidatesTokensDetails":[{"modality":"TEXT","tokenCount":30}]}}`,
 						},

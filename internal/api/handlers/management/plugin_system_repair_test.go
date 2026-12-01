@@ -129,7 +129,8 @@ func TestPluginRepairStoreReceiptsAndSavedEnabledState(t *testing.T) {
 				h.configCommitted = func(_ context.Context, commit ConfigCommit) error {
 					applied++
 					if enabled := pluginInstanceEnabled(
-						commit.Config.Plugins.Configs["fixture"]); enabled == test.update {
+						commit.Config.Plugins.Configs["fixture"],
+					); enabled == test.update {
 						t.Errorf("runtime received enabled=%v, update=%v", enabled, test.update)
 					}
 					if test.failure {
@@ -331,8 +332,8 @@ func TestPluginRepairConfigReadbackRetainsSelectedVersionPrecisionAndRedaction(t
 	engine.GET("/plugins/:id/config", h.GetPluginConfig)
 	engine.GET("/plugins", h.ListPlugins)
 	engine.GET("/mutations/:mutation_id", h.GetMutationResult)
-	patch := (`{"priority":0,"api-key":"synthetic-private-value","options":{"nested":[9007199254740993,` +
-		`0.1234567890123456789],"label":"changed"},"mode":null}`)
+	patch := `{"priority":0,"api-key":"synthetic-private-value","options":{"nested":[9007199254740993,` +
+		`0.1234567890123456789],"label":"changed"},"mode":null}`
 	res := pluginRepairRequest(engine, http.MethodPatch, "/plugins/fixture/config", patch)
 	checkPluginRepairReceipt(
 		t, engine, res, http.StatusOK, "succeeded", "configuration.persisted", "configuration.published",

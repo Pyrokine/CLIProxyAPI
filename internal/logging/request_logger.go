@@ -316,10 +316,10 @@ type FileBodySource struct {
 	paths               []string
 	validSizes          []int64
 	capturedBytes       int64
-	truncated           bool
 	ownerLease          *requestLogFileLease
 	cleanupSlotReserved bool
 	cleaned             bool
+	truncated           bool
 }
 
 func NewFileBodySourceInDir(baseDir string, prefix string) (_ *FileBodySource, err error) {

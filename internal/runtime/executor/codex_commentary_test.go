@@ -30,17 +30,17 @@ const fixtureCodexFinal = "Done."
 
 var fixtureCodexCommentaryEvents = []string{
 	`{"type":"response.created","response":{"id":"resp_commentary","model":"gpt-5.4"}}`,
-	(`{"type":"response.output_item.added","output_index":0,"item":{"type":"message","role":"assistant",` +
-		`"id":"m1","phase":"commentary"}}`),
-	(`{"type":"response.output_text.delta","item_id":"m1","content_index":0,"delta":"  Checking generated ` +
-		`fixture files.\n"}`),
-	(`{"type":"response.output_item.done","output_index":0,"item":{"type":"message","role":"assistant","id":"m1",` +
-		`"content":[{"type":"output_text","text":"  Checking generated fixture files.\n"}]}}`),
-	(`{"type":"response.output_item.done","output_index":1,"item":{"type":"message","role":"assistant","id":"m2",` +
-		`"phase":"final_answer","content":[{"type":"output_text","text":"Done."}]}}`),
-	(`{"type":"response.completed","response":{"id":"resp_commentary","status":"completed","model":"gpt-5.4",` +
+	`{"type":"response.output_item.added","output_index":0,"item":{"type":"message","role":"assistant",` +
+		`"id":"m1","phase":"commentary"}}`,
+	`{"type":"response.output_text.delta","item_id":"m1","content_index":0,"delta":"  Checking generated ` +
+		`fixture files.\n"}`,
+	`{"type":"response.output_item.done","output_index":0,"item":{"type":"message","role":"assistant","id":"m1",` +
+		`"content":[{"type":"output_text","text":"  Checking generated fixture files.\n"}]}}`,
+	`{"type":"response.output_item.done","output_index":1,"item":{"type":"message","role":"assistant","id":"m2",` +
+		`"phase":"final_answer","content":[{"type":"output_text","text":"Done."}]}}`,
+	`{"type":"response.completed","response":{"id":"resp_commentary","status":"completed","model":"gpt-5.4",` +
 		`"output":[],"usage":{"input_tokens":20,"input_tokens_details":{"cached_tokens":4},"output_tokens":3,` +
-		`"total_tokens":23}}}`),
+		`"total_tokens":23}}}`,
 }
 
 func closeWebsocketFixture(conn *websocket.Conn) {
@@ -194,7 +194,9 @@ func TestCodexCommentaryExecutors(t *testing.T) {
 								t.Fatal(err)
 							}
 							wantCount, err := countCodexInputTokens(enc, replayed)
-							if err != nil || gjson.GetBytes(result.Payload, "input_tokens").Int() != wantCount || len(captured) != 0 {
+							if err != nil || gjson.GetBytes(
+								result.Payload, "input_tokens",
+							).Int() != wantCount || len(captured) != 0 {
 								t.Fatalf(
 									"local count is not based on the same history: %s want %d (%v)", result.Payload,
 									wantCount, err,

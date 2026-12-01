@@ -32,14 +32,14 @@ func TestOpenAICompatExecutorUsesConfigSnapshot(t *testing.T) {
 }
 
 func TestOpenAICompatExecutorAcceptedStreamTerminal(t *testing.T) {
-	const delta = ((`{"id":"chat_fixture","model":"compat-model",` +
+	const delta = (`{"id":"chat_fixture","model":"compat-model",` +
 		`"object":"chat.completion.chunk","choices":[{"index":0,`) +
-		`"delta":{"role":"assistant","content":"partial answer"},"finish_reason":null}]}`)
-	const finish = (`{"id":"chat_fixture","object":"chat.completion.chunk","choices":[{"index":0,"delta":{},` +
-		`"finish_reason":"stop"}]}`)
-	const usageFrame = (("data: {\"choices\":[],\r\ndata: \"usage\":{\"prompt_tokens\":7," +
+		`"delta":{"role":"assistant","content":"partial answer"},"finish_reason":null}]}`
+	const finish = `{"id":"chat_fixture","object":"chat.completion.chunk","choices":[{"index":0,"delta":{},` +
+		`"finish_reason":"stop"}]}`
+	const usageFrame = ("data: {\"choices\":[],\r\ndata: \"usage\":{\"prompt_tokens\":7," +
 		"\"completion_tokens\":3,\"total_tokens\":10}") +
-		"}\r\n\r\n")
+		"}\r\n\r\n"
 	readFailure := errors.New("synthetic response interrupted")
 	for _, tc := range []struct {
 		name, after, marker string
@@ -66,9 +66,9 @@ func TestOpenAICompatExecutorAcceptedStreamTerminal(t *testing.T) {
 		},
 		{
 			"Responses failed with usage",
-			("event: response.failed\n\ndata: {\"response\":{\"error\":{\"status\":429,\"message\":\"synthetic " +
+			"event: response.failed\n\ndata: {\"response\":{\"error\":{\"status\":429,\"message\":\"synthetic " +
 				"generation failed\"},\"usage\":{\"input_tokens\":7,\"output_tokens\":3,\"total_tokens\":10}}}" +
-				"\n\ndata: [DONE]\n\n"),
+				"\n\ndata: [DONE]\n\n",
 			"", sdktranslator.FormatOpenAIResponse, nil, cliproxyexecutor.ExecutionOutcomeFailed,
 		},
 		{
@@ -476,14 +476,14 @@ func TestOpenAICompatExecutorFinalServiceTierAndModel(t *testing.T) {
 								if err != nil {
 									return nil, err
 								}
-								wire := ((`{"object":"chat.completion","model":"served-model",` +
+								wire := (`{"object":"chat.completion","model":"served-model",` +
 									`"service_tier":"default",`) +
 									`"choices":[{"message":{"role":"assistant","content":"ok"},` +
-									`"finish_reason":"stop"}]}`)
+									`"finish_reason":"stop"}]}`
 								if stream {
-									wire = ("data: {\"model\":\"served-model\",\"service_tier\":\"default\"," +
+									wire = "data: {\"model\":\"served-model\",\"service_tier\":\"default\"," +
 										"\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}" +
-										"\n\ndata: [DONE]\n\n")
+										"\n\ndata: [DONE]\n\n"
 								}
 								return &http.Response{
 									StatusCode: 200, Body: io.NopCloser(strings.NewReader(wire)), Request: req,
@@ -558,8 +558,8 @@ func TestOpenAICompatExecutorCompactSignatureUsesFinalTarget(t *testing.T) {
 				},
 			),
 		)
-		const payload = (`{"model":"fixture","input":[{"type":"reasoning","id":"rs_fixture",` +
-			`"encrypted_content":"opaque-fixture"}]}`)
+		const payload = `{"model":"fixture","input":[{"type":"reasoning","id":"rs_fixture",` +
+			`"encrypted_content":"opaque-fixture"}]}`
 		request := cliproxyexecutor.Request{
 			Model: "fixture", Payload: []byte(payload), Metadata: map[string]any{
 				"cliproxy.resolved_api_key_model_info": &registry.ModelInfo{ID: "fixture", IsCompat: true},
@@ -607,9 +607,9 @@ func TestOpenAICompatExecutorPromptCacheValidSourcePrecedence(t *testing.T) {
 
 func TestOpenAICompatExecutorFinalClaudeToolReasoning(t *testing.T) {
 	const open = `{"max_tokens":65536,"messages":[{"role":"user","content":"hello"},{"role":"assistant","content":[`
-	const closeRequest = ((`{"type":"tool_use","id":"fixture-call","name":"read_example",` +
+	const closeRequest = (`{"type":"tool_use","id":"fixture-call","name":"read_example",` +
 		`"input":{}}]},{"role":"user","content":[{`) +
-		`"type":"tool_result","tool_use_id":"fixture-call","content":"found"}]}]}`)
+		`"type":"tool_result","tool_use_id":"fixture-call","content":"found"}]}]}`
 	const plain = open + closeRequest
 	const realReasoning = open + `{"type":"thinking","thinking":"fixture reasoning","signature":""},` + closeRequest
 	const reasonPath = "messages.1.reasoning_content"
@@ -663,11 +663,11 @@ func TestOpenAICompatExecutorFinalClaudeToolReasoning(t *testing.T) {
 								if err != nil {
 									return nil, err
 								}
-								wire := (`{"choices":[{"message":{"role":"assistant","content":"ok"},` +
-									`"finish_reason":"stop"}]}`)
+								wire := `{"choices":[{"message":{"role":"assistant","content":"ok"},` +
+									`"finish_reason":"stop"}]}`
 								if stream {
-									wire = ("data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}," +
-										"\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+									wire = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}," +
+										"\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
 								}
 								return &http.Response{
 									StatusCode: 200, Request: req, Body: io.NopCloser(strings.NewReader(wire)),
@@ -722,14 +722,14 @@ func TestOpenAICompatExecutorFinalClaudeToolReasoning(t *testing.T) {
 
 func TestOpenAICompatExecutorScopedCompactionTriggerAndReplay(t *testing.T) {
 	const model = "gpt-4o"
-	const trigger = ((`{"model":"gpt-4o","stream":true,"input":[{"type":"message",` +
+	const trigger = (`{"model":"gpt-4o","stream":true,"input":[{"type":"message",` +
 		`"role":"user","content":"fixture context"},{`) +
-		`"type":"compaction_trigger"}]}`)
+		`"type":"compaction_trigger"}]}`
 	const normal = `{"model":"gpt-4o","input":[{"type":"message","role":"user","content":"fixture context"}]}`
-	const summary = (`{"id":"summary","object":"chat.completion","model":"gpt-4o","choices":[{"index":0,"message":{` +
+	const summary = `{"id":"summary","object":"chat.completion","model":"gpt-4o","choices":[{"index":0,"message":{` +
 		`"role":"assistant","reasoning_content":"not part of the summary","content":"Retain marker 417"},` +
 		`"finish_reason":"stop"}],"usage":{"prompt_tokens":8,"completion_tokens":4,"total_tokens":12,` +
-		`"prompt_tokens_details":{"cached_tokens":3},"completion_tokens_details":{"reasoning_tokens":2}}}`)
+		`"prompt_tokens_details":{"cached_tokens":3},"completion_tokens_details":{"reasoning_tokens":2}}}`
 	cfg := &config.Config{
 		Payload: config.PayloadConfig{
 			Override: []config.PayloadRule{
@@ -774,12 +774,12 @@ func TestOpenAICompatExecutorScopedCompactionTriggerAndReplay(t *testing.T) {
 				}
 				headers := http.Header{"Content-Type": {"application/json"}}
 				if lastPath == "/v1/responses/compact" {
-					wire = (`{"object":"response.compaction","status":"completed","output":[{"type":"compaction",` +
-						`"encrypted_content":"native-opaque"}]}`)
+					wire = `{"object":"response.compaction","status":"completed","output":[{"type":"compaction",` +
+						`"encrypted_content":"native-opaque"}]}`
 				} else if gjson.GetBytes(lastBody, "stream").Bool() {
 					headers.Set("Content-Type", "text/event-stream")
-					wire = ("data: {\"choices\":[{\"delta\":{\"content\":\"continued\"},\"finish_reason\":\"stop\"}]}" +
-						"\n\ndata: [DONE]\n\n")
+					wire = "data: {\"choices\":[{\"delta\":{\"content\":\"continued\"},\"finish_reason\":\"stop\"}]}" +
+						"\n\ndata: [DONE]\n\n"
 				}
 				return &http.Response{
 					StatusCode: 200, Header: headers, Body: io.NopCloser(strings.NewReader(wire)), Request: req,
@@ -926,11 +926,11 @@ func TestOpenAICompatExecutorResponsesRolesAndAttachments(t *testing.T) {
 					if err != nil {
 						return nil, err
 					}
-					wire := (`{"choices":[{"index":0,"message":{"role":"assistant","content":"ok"},` +
-						`"finish_reason":"stop"}]}`)
+					wire := `{"choices":[{"index":0,"message":{"role":"assistant","content":"ok"},` +
+						`"finish_reason":"stop"}]}`
 					if stream {
-						wire = ("data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"}," +
-							"\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+						wire = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"}," +
+							"\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
 					}
 					return &http.Response{
 						StatusCode: 200, Body: io.NopCloser(strings.NewReader(wire)), Request: req,

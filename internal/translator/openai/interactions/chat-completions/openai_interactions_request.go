@@ -22,19 +22,7 @@ func convertOpenAIRequestToInteractionsChecked(modelName string, inputRawJSON []
 	if streamValue, ok := openAIRequestStreamValue(root, stream); ok {
 		out, _ = sjson.SetBytes(out, "stream", streamValue)
 	}
-	if previousResponseID := firstNonEmpty(
-		root.Get("previous_response_id").String(), root.Get("previous_interaction_id").String(),
-	); previousResponseID != "" {
-		out, _ = sjson.SetBytes(out, "previous_interaction_id", previousResponseID)
-	}
-	if environmentID := firstNonEmpty(
-		root.Get("environment_id").String(), root.Get("environment.id").String(),
-	); environmentID != "" {
-		out, _ = sjson.SetBytes(out, "environment_id", environmentID)
-	}
-	if agentConfig := root.Get("agent_config"); agentConfig.Exists() {
-		out, _ = sjson.SetRawBytes(out, "agent_config", []byte(agentConfig.Raw))
-	}
+	out = translatorcommon.CopyInteractionsContext(out, root, "previous_interaction_id", "previous_response_id")
 	forAntigravity := isAntigravityModel(model)
 	out = appendOpenAIMessagesToInteractions(out, root.Get("messages"), forAntigravity, &drops)
 	out = copyOpenAIChatGenerationConfigToInteractions(out, root, forAntigravity)
@@ -327,16 +315,8 @@ func copyOpenAIChatGenerationConfigToInteractions(out []byte, root gjson.Result,
 	}
 	if toolChoice := root.Get("tool_choice"); toolChoice.Exists() {
 		toolChoiceRaw := []byte(toolChoice.Raw)
-		if forAntigravity && toolChoice.IsObject() {
-			if name := toolChoice.Get("function.name").String(); name != "" {
-				toolChoiceRaw, _ = sjson.SetBytes(
-					toolChoiceRaw, "function.name", translatorcommon.AntigravityToolNameToUpstream(name),
-				)
-			} else if name := toolChoice.Get("name").String(); name != "" {
-				toolChoiceRaw, _ = sjson.SetBytes(
-					toolChoiceRaw, "name", translatorcommon.AntigravityToolNameToUpstream(name),
-				)
-			}
+		if forAntigravity {
+			toolChoiceRaw = mapAntigravityToolChoice(toolChoice, translatorcommon.AntigravityToolNameToUpstream)
 		}
 		out, _ = sjson.SetRawBytes(out, "generation_config.tool_choice", toolChoiceRaw)
 	}
@@ -445,4 +425,17 @@ func openAIChatParseDataURL(value string) (string, string, bool) {
 		return "", "", false
 	}
 	return mimeType, data, true
+}
+
+func mapAntigravityToolChoice(choice gjson.Result, mapName func(string) string) []byte {
+	out := []byte(choice.Raw)
+	if choice.IsObject() {
+		for _, path := range []string{"function.name", "name"} {
+			if name := choice.Get(path).String(); name != "" {
+				out, _ = sjson.SetBytes(out, path, mapName(name))
+				break
+			}
+		}
+	}
+	return out
 }

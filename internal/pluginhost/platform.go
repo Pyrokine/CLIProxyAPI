@@ -8,7 +8,6 @@ import (
 	"regexp"
 	"runtime"
 	"sort"
-	"strconv"
 	"strings"
 
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/pluginstore"
@@ -274,42 +273,11 @@ func pluginFilePreferred(candidate pluginFile, current pluginFile) bool {
 	if current.Version == "" {
 		return true
 	}
-	comparison, comparableVersion := comparePluginVersions(candidate.Version, current.Version)
+	comparison, comparableVersion := pluginstore.CompareVersions(candidate.Version, current.Version)
 	if !comparableVersion {
 		return candidate.Version > current.Version
 	}
 	return comparison > 0
-}
-
-func comparePluginVersions(a, b string) (int, bool) {
-	segmentsA := strings.Split(a, ".")
-	segmentsB := strings.Split(b, ".")
-	length := max(len(segmentsB), len(segmentsA))
-	for index := range length {
-		numberA, okA := pluginVersionSegment(segmentsA, index)
-		numberB, okB := pluginVersionSegment(segmentsB, index)
-		if !okA || !okB {
-			return 0, false
-		}
-		if numberA != numberB {
-			if numberA < numberB {
-				return -1, true
-			}
-			return 1, true
-		}
-	}
-	return 0, true
-}
-
-func pluginVersionSegment(segments []string, index int) (int64, bool) {
-	if index >= len(segments) {
-		return 0, true
-	}
-	number, errParse := strconv.ParseInt(segments[index], 10, 64)
-	if errParse != nil || number < 0 {
-		return 0, false
-	}
-	return number, true
 }
 
 func cleanupUnselectedPluginFiles(candidates []pluginFile, loaded []pluginFile) error {

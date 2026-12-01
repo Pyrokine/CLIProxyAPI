@@ -6,6 +6,8 @@ import (
 	"encoding/base64"
 	"testing"
 
+	translatorcommon "github.com/Pyrokine/CLIProxyAPI/v6/internal/translator/common"
+
 	"github.com/tidwall/gjson"
 	"google.golang.org/protobuf/encoding/protowire"
 )
@@ -51,7 +53,7 @@ func TestInteractionsClaudeUsageAndStopReasons(t *testing.T) {
 				events := appendClaudeMessageDelta(nil, gjson.Parse(body), state)
 				var delta gjson.Result
 				for _, event := range events {
-					payload := gjson.ParseBytes(interactionsSSEPayload(event))
+					payload := gjson.ParseBytes(translatorcommon.SSEFramePayload(event))
 					if payload.Get("type").String() == "message_delta" {
 						delta = payload
 					}
@@ -204,7 +206,8 @@ func TestInteractionsToClaudeStreamValidatesThoughtSignature(t *testing.T) {
 				)
 				var got string
 				for _, event := range out {
-					if value := gjson.GetBytes(interactionsSSEPayload(event), "delta.signature"); value.Exists() {
+					payload := translatorcommon.SSEFramePayload(event)
+					if value := gjson.GetBytes(payload, "delta.signature"); value.Exists() {
 						got = value.String()
 					}
 				}

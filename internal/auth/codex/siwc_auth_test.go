@@ -67,8 +67,8 @@ func TestSIWCRegisteredClientAndIdentity(t *testing.T) {
 								Body: io.NopCloser(
 									strings.NewReader(
 										fmt.Sprintf(
-											(`{"access_token":"grant-access","refresh_token":"grant-refresh",` +
-												`"id_token":%q,"scope":"%s","expires_in":3600}`),
+											`{"access_token":"grant-access","refresh_token":"grant-refresh",`+
+												`"id_token":%q,"scope":"%s","expires_in":3600}`,
 											id,
 											siwcDirectScope,
 										),
@@ -157,8 +157,8 @@ func TestSIWCRenewalWindowAndReceiptRemainIndependent(t *testing.T) {
 						Body: io.NopCloser(
 							strings.NewReader(
 								fmt.Sprintf(
-									(`{"access_token":"new","refresh_token":"new-independent-grant",` +
-										`"expires_in":3600,"earliest_refresh_at":%d}`),
+									`{"access_token":"new","refresh_token":"new-independent-grant",`+
+										`"expires_in":3600,"earliest_refresh_at":%d}`,
 									now.Add(time.Hour).Unix(),
 								),
 							),

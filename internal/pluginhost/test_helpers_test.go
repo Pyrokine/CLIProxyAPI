@@ -76,28 +76,20 @@ func (l *testSymbolLookup) Call(ctx context.Context, method string, request []by
 			return nil, errApply
 		}
 		return marshalRPCResult(resp)
-	case pluginabi.MethodRequestInterceptBefore:
-		if l.active.Capabilities.RequestInterceptor == nil {
+	case pluginabi.MethodRequestInterceptBefore, pluginabi.MethodRequestInterceptAfter:
+		interceptor := l.active.Capabilities.RequestInterceptor
+		if interceptor == nil {
 			return nil, fmt.Errorf("missing request interceptor")
 		}
 		var req pluginapi.RequestInterceptRequest
 		if errUnmarshal := json.Unmarshal(request, &req); errUnmarshal != nil {
 			return nil, errUnmarshal
 		}
-		resp, errIntercept := l.active.Capabilities.RequestInterceptor.InterceptRequestBeforeAuth(ctx, req)
-		if errIntercept != nil {
-			return nil, errIntercept
+		intercept := interceptor.InterceptRequestBeforeAuth
+		if method == pluginabi.MethodRequestInterceptAfter {
+			intercept = interceptor.InterceptRequestAfterAuth
 		}
-		return marshalRPCResult(resp)
-	case pluginabi.MethodRequestInterceptAfter:
-		if l.active.Capabilities.RequestInterceptor == nil {
-			return nil, fmt.Errorf("missing request interceptor")
-		}
-		var req pluginapi.RequestInterceptRequest
-		if errUnmarshal := json.Unmarshal(request, &req); errUnmarshal != nil {
-			return nil, errUnmarshal
-		}
-		resp, errIntercept := l.active.Capabilities.RequestInterceptor.InterceptRequestAfterAuth(ctx, req)
+		resp, errIntercept := intercept(ctx, req)
 		if errIntercept != nil {
 			return nil, errIntercept
 		}

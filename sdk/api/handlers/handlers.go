@@ -1119,6 +1119,8 @@ func (h *BaseAPIHandler) WriteModelListResponseBody(c *gin.Context, sourceFormat
 		}
 		body = selected
 	}
+	// complete accepts a nil tracker when observation is disabled.
+	//goland:noinspection GoNilness
 	lifecycle.complete(pluginapi.RequestCompletionSucceeded, http.StatusOK, nil)
 	c.Data(http.StatusOK, "application/json; charset=utf-8", body)
 }
@@ -1562,6 +1564,58 @@ func (h *BaseAPIHandler) ExecuteCountWithAuthManager(
 	)
 }
 
+func prepareExecutorRequest(
+	ctx context.Context,
+	handlerType, normalizedModel string,
+	payload []byte,
+	internalExecution bool,
+	opts *coreexecutor.Options,
+) coreexecutor.Request {
+	metadata := requestExecutionMetadata(ctx)
+	if internalExecution {
+		metadata[modelExecutionMetadataSourceKey] = modelExecutionInternalSource
+	}
+	metadata[coreexecutor.RequestedModelMetadataKey] = normalizedModel
+	setReasoningEffortMetadata(metadata, handlerType, normalizedModel, payload)
+	setServiceTierMetadata(metadata, payload)
+	setGenerateMetadata(metadata, payload)
+	headers, query := requestHeadersAndQuery(ctx)
+	if len(opts.Headers) > 0 {
+		headers = cloneHeader(opts.Headers)
+	}
+	if len(opts.Query) > 0 {
+		query = cloneURLValues(opts.Query)
+	}
+	opts.Headers, opts.Query, opts.Metadata = headers, query, metadata
+	if len(payload) == 0 {
+		payload = nil
+	}
+	return coreexecutor.Request{Model: normalizedModel, Payload: payload}
+}
+
+func (h *BaseAPIHandler) prepareExecutionDispatch(
+	ctx context.Context,
+	handlerType, modelName string,
+	req coreexecutor.Request,
+	opts coreexecutor.Options,
+	lifecycle *requestLifecycleTracker,
+	afterAuthCapture *requestAfterAuthCapture,
+	skipPluginID string,
+) (context.Context, coreexecutor.Request, coreexecutor.Options, *ErrorMessage) {
+	opts.RequestAfterAuthInterceptor = h.requestAfterAuthInterceptor(afterAuthCapture, lifecycle, skipPluginID)
+	opts.WebSocketResponseObserver = h.webSocketResponseObserver(lifecycle, skipPluginID)
+	opts.ProxyURL = coreexecutor.RequestProxyURL(ctx)
+	ctx = enrichContextWithSessionHierarchy(ctx, opts.Headers, req.Payload, opts.Metadata)
+	req, opts, termination := h.applyRequestInterceptorsBeforeAuth(
+		ctx, handlerType, modelName, req, opts, lifecycle, skipPluginID,
+	)
+	if termination == nil {
+		setImageCredentialRequirement(req, &opts)
+		ctx = enrichContextWithSessionHierarchy(ctx, opts.Headers, req.Payload, opts.Metadata)
+	}
+	return ctx, req, opts, termination
+}
+
 func (h *BaseAPIHandler) executeNonStream(
 	ctx context.Context,
 	handlerType, responseType, modelName string,
@@ -1586,68 +1640,31 @@ func (h *BaseAPIHandler) executeNonStream(
 	if errMsg != nil {
 		return nil, nil, errMsg
 	}
-	reqMeta := requestExecutionMetadata(ctx)
-	if internalExecution {
-		reqMeta[modelExecutionMetadataSourceKey] = modelExecutionInternalSource
+	opts := coreexecutor.Options{
+		Alt: alt, Headers: requestHeaders, Query: requestQuery, OriginalRequest: rawJSON,
+		SourceFormat: sdktranslator.FromString(handlerType), ResponseFormat: sdktranslator.FromString(responseType),
 	}
-	reqMeta[coreexecutor.RequestedModelMetadataKey] = normalizedModel
-	setReasoningEffortMetadata(reqMeta, handlerType, normalizedModel, rawJSON)
-	setServiceTierMetadata(reqMeta, rawJSON)
-	setGenerateMetadata(reqMeta, rawJSON)
-	payload := rawJSON
-	if len(payload) == 0 {
-		payload = nil
-	}
-	req := coreexecutor.Request{
-		Model:   normalizedModel,
-		Payload: payload,
-	}
-	headers, query := requestHeadersAndQuery(ctx)
-	if len(requestHeaders) > 0 {
-		headers = cloneHeader(requestHeaders)
-	}
-	if len(requestQuery) > 0 {
-		query = cloneURLValues(requestQuery)
-	}
+	req := prepareExecutorRequest(ctx, handlerType, normalizedModel, rawJSON, internalExecution, &opts)
 	lifecycle := h.newRequestLifecycleTracker(
-		ctx, executionID, handlerType, normalizedModel, modelName, false, reqMeta, skipPluginID,
+		ctx, executionID, handlerType, normalizedModel, modelName, opts.Stream, opts.Metadata, skipPluginID,
 	)
 	defer lifecycle.stopObservation()
-	afterAuthCapture := &requestAfterAuthCapture{}
-	originalRequest := rawJSON
 	var imageRequest *util.XAIImageRequest
 	if allowImageModel && !internalExecution {
 		imageRequest = util.XAIImageRequestFromContext(ctx)
 		if imageRequest != nil {
-			originalRequest = imageRequest.OriginalRequest
+			opts.OriginalRequest = imageRequest.OriginalRequest
 		}
 	}
-	opts := coreexecutor.Options{
-		Stream:                      false,
-		Alt:                         alt,
-		Headers:                     headers,
-		Query:                       query,
-		OriginalRequest:             originalRequest,
-		SourceFormat:                sdktranslator.FromString(handlerType),
-		ResponseFormat:              sdktranslator.FromString(responseType),
-		RequestAfterAuthInterceptor: h.requestAfterAuthInterceptor(afterAuthCapture, lifecycle, skipPluginID),
-		WebSocketResponseObserver:   h.webSocketResponseObserver(lifecycle, skipPluginID),
-		ProxyURL:                    coreexecutor.RequestProxyURL(ctx),
-
-		Metadata: reqMeta,
-	}
-	ctx = enrichContextWithSessionHierarchy(ctx, opts.Headers, req.Payload, opts.Metadata)
-	var termination *ErrorMessage
-	req, opts, termination = h.applyRequestInterceptorsBeforeAuth(
-		ctx, handlerType, modelName, req, opts, lifecycle, skipPluginID,
+	afterAuthCapture := &requestAfterAuthCapture{}
+	ctx, req, opts, termination := h.prepareExecutionDispatch(
+		ctx, handlerType, modelName, req, opts, lifecycle, afterAuthCapture, skipPluginID,
 	)
 	if termination != nil {
 		reservation.release(ctx, "request terminated before dispatch")
 		lifecycle.completeError(ctx, termination)
 		return nil, nil, termination
 	}
-	setImageCredentialRequirement(req, &opts)
-	ctx = enrichContextWithSessionHierarchy(ctx, opts.Headers, req.Payload, opts.Metadata)
 	resp, err := execFn(ctx, providers, req, opts)
 	if err != nil {
 		err = imageCredentialSelectionError(err, opts)
@@ -1821,31 +1838,13 @@ func (h *BaseAPIHandler) executeStreamChunksWithAuthManager(
 		close(errChan)
 		return nil, nil, errChan
 	}
-	reqMeta := requestExecutionMetadata(ctx)
-	if internalExecution {
-		reqMeta[modelExecutionMetadataSourceKey] = modelExecutionInternalSource
+	opts := coreexecutor.Options{
+		Stream: true, Alt: alt, Headers: requestHeaders, Query: requestQuery, OriginalRequest: rawJSON,
+		SourceFormat: sdktranslator.FromString(handlerType), ResponseFormat: sdktranslator.FromString(responseType),
 	}
-	reqMeta[coreexecutor.RequestedModelMetadataKey] = normalizedModel
-	setReasoningEffortMetadata(reqMeta, handlerType, normalizedModel, rawJSON)
-	setServiceTierMetadata(reqMeta, rawJSON)
-	setGenerateMetadata(reqMeta, rawJSON)
-	payload := rawJSON
-	if len(payload) == 0 {
-		payload = nil
-	}
-	req := coreexecutor.Request{
-		Model:   normalizedModel,
-		Payload: payload,
-	}
-	headers, query := requestHeadersAndQuery(ctx)
-	if len(requestHeaders) > 0 {
-		headers = cloneHeader(requestHeaders)
-	}
-	if len(requestQuery) > 0 {
-		query = cloneURLValues(requestQuery)
-	}
+	req := prepareExecutorRequest(ctx, handlerType, normalizedModel, rawJSON, internalExecution, &opts)
 	lifecycle := h.newRequestLifecycleTracker(
-		ctx, executionID, handlerType, normalizedModel, modelName, true, reqMeta, skipPluginID,
+		ctx, executionID, handlerType, normalizedModel, modelName, opts.Stream, opts.Metadata, skipPluginID,
 	)
 	defer func() {
 		if !handedOff {
@@ -1853,24 +1852,8 @@ func (h *BaseAPIHandler) executeStreamChunksWithAuthManager(
 		}
 	}()
 	afterAuthCapture := &requestAfterAuthCapture{}
-	opts := coreexecutor.Options{
-		Stream:                      true,
-		Alt:                         alt,
-		Headers:                     headers,
-		Query:                       query,
-		OriginalRequest:             rawJSON,
-		SourceFormat:                sdktranslator.FromString(handlerType),
-		ResponseFormat:              sdktranslator.FromString(responseType),
-		RequestAfterAuthInterceptor: h.requestAfterAuthInterceptor(afterAuthCapture, lifecycle, skipPluginID),
-		WebSocketResponseObserver:   h.webSocketResponseObserver(lifecycle, skipPluginID),
-		ProxyURL:                    coreexecutor.RequestProxyURL(ctx),
-
-		Metadata: reqMeta,
-	}
-	ctx = enrichContextWithSessionHierarchy(ctx, opts.Headers, req.Payload, opts.Metadata)
-	var termination *ErrorMessage
-	req, opts, termination = h.applyRequestInterceptorsBeforeAuth(
-		ctx, handlerType, modelName, req, opts, lifecycle, skipPluginID,
+	ctx, req, opts, termination := h.prepareExecutionDispatch(
+		ctx, handlerType, modelName, req, opts, lifecycle, afterAuthCapture, skipPluginID,
 	)
 	if termination != nil {
 		errChan := make(chan *ErrorMessage, 1)
@@ -1880,8 +1863,6 @@ func (h *BaseAPIHandler) executeStreamChunksWithAuthManager(
 		close(errChan)
 		return nil, nil, errChan
 	}
-	setImageCredentialRequirement(req, &opts)
-	ctx = enrichContextWithSessionHierarchy(ctx, opts.Headers, req.Payload, opts.Metadata)
 	streamResult, err := h.AuthManager.ExecuteStream(ctx, providers, req, opts)
 	if err != nil {
 		err = imageCredentialSelectionError(err, opts)
@@ -2154,6 +2135,30 @@ func (h *BaseAPIHandler) executeStreamChunksWithAuthManager(
 			}
 		}
 
+		finishStreamError := func(errMsg *ErrorMessage, streamErr error) {
+			completionStatus = errMsg.StatusCode
+			completionErr = streamErr
+			if !sendErr(errMsg) && ctx != nil && ctx.Err() != nil {
+				completeCancellation()
+				return
+			}
+			for {
+				_, ok, canceled := nextStreamChunk(ctx, nil, nil, chunks)
+				if canceled {
+					completeCancellation()
+					return
+				}
+				if !ok {
+					if errDelivery := currentDeliveryFailure(); errDelivery != nil {
+						completionOutcome = pluginapi.RequestCompletionFailed
+						completionStatus = http.StatusInternalServerError
+						completionErr = errDelivery
+					}
+					return
+				}
+			}
+		}
+
 	outer:
 		for {
 			for {
@@ -2224,27 +2229,8 @@ func (h *BaseAPIHandler) executeStreamChunksWithAuthManager(
 					if isRequestTerminatedExecutionError(streamErr) {
 						completionOutcome = pluginapi.RequestCompletionRejected
 					}
-					completionStatus = errMsg.StatusCode
-					completionErr = streamErr
-					if !sendErr(errMsg) && ctx != nil && ctx.Err() != nil {
-						completeCancellation()
-						return
-					}
-					for {
-						_, ok, canceled := nextStreamChunk(ctx, nil, nil, chunks)
-						if canceled {
-							completeCancellation()
-							return
-						}
-						if !ok {
-							if errDelivery := currentDeliveryFailure(); errDelivery != nil {
-								completionOutcome = pluginapi.RequestCompletionFailed
-								completionStatus = http.StatusInternalServerError
-								completionErr = errDelivery
-							}
-							return
-						}
-					}
+					finishStreamError(errMsg, streamErr)
+					return
 				}
 				if chunk.Terminal {
 					terminalObserved = true
@@ -2296,27 +2282,8 @@ func (h *BaseAPIHandler) executeStreamChunksWithAuthManager(
 							reservation.markUnknown(ctx)
 							errMsg.Acknowledge = reservation.wrapAcknowledgement(ctx, errMsg.Acknowledge)
 							completionOutcome = pluginapi.RequestCompletionFailed
-							completionStatus = errMsg.StatusCode
-							completionErr = streamErr
-							if !sendErr(errMsg) && ctx != nil && ctx.Err() != nil {
-								completeCancellation()
-								return
-							}
-							for {
-								_, ok, canceled := nextStreamChunk(ctx, nil, nil, chunks)
-								if canceled {
-									completeCancellation()
-									return
-								}
-								if !ok {
-									if errDelivery := currentDeliveryFailure(); errDelivery != nil {
-										completionOutcome = pluginapi.RequestCompletionFailed
-										completionStatus = http.StatusInternalServerError
-										completionErr = errDelivery
-									}
-									return
-								}
-							}
+							finishStreamError(errMsg, streamErr)
+							return
 						}
 					} else {
 						chunkIndex++

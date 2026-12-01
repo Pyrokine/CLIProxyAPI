@@ -123,14 +123,14 @@ func TestVertexOAuthOpenAPIExecutesSelectedRoute(t *testing.T) {
 		},
 	}
 	exec := NewGeminiVertexExecutor(cfg)
-	const reply = ((`{"id":"fixture","model":"partner/exact-version-001","choices":[{` +
+	const reply = (`{"id":"fixture","model":"partner/exact-version-001","choices":[{` +
 		`"index":0,"message":{"role":"assistant",`) +
-		`"content":"openapi reply"},"finish_reason":"stop"}]}`)
-	const chunk = ((`{"id":"fixture","object":"chat.completion.chunk","model":"partner/` +
+		`"content":"openapi reply"},"finish_reason":"stop"}]}`
+	const chunk = (`{"id":"fixture","object":"chat.completion.chunk","model":"partner/` +
 		`exact-version-001","choices":[{"index":0,`) +
-		`"delta":{"role":"assistant","content":"openapi stream"},"finish_reason":"stop"}]}`)
-	const nativeReply = (`{"candidates":[{"content":{"role":"model","parts":[{"text":"native ` +
-		`reply"}]},"finishReason":"STOP"}]}`)
+		`"delta":{"role":"assistant","content":"openapi stream"},"finish_reason":"stop"}]}`
+	const nativeReply = `{"candidates":[{"content":{"role":"model","parts":[{"text":"native ` +
+		`reply"}]},"finishReason":"STOP"}]}`
 	for _, kind := range []string{"execute", "stream", "count", "native"} {
 		t.Run(
 			kind, func(t *testing.T) {
@@ -149,17 +149,17 @@ func TestVertexOAuthOpenAPIExecutesSelectedRoute(t *testing.T) {
 								t.Errorf("Vertex request did not keep service account authentication")
 							}
 							if kind == "native" {
-								want := ("https://europe-west1-aiplatform.googleapis.com/v1/projects/fixture-project/" +
+								want := "https://europe-west1-aiplatform.googleapis.com/v1/projects/fixture-project/" +
 									"locations/europe-west1/publishers/google/models/" +
-									"gemini-2.5-flash:generateContent")
+									"gemini-2.5-flash:generateContent"
 								if req.URL.String() != want {
 									t.Errorf("native destination = %s, want %s", req.URL, want)
 								}
 								return googlePayloadResponse(req, nativeReply), nil
 							}
-							want := (("https://aiplatform.eu.rep.googleapis.com/v1/projects/" +
+							want := ("https://aiplatform.eu.rep.googleapis.com/v1/projects/" +
 								"fixture-project/locations/eu/") +
-								"endpoints/openapi/chat/completions")
+								"endpoints/openapi/chat/completions"
 							if req.URL.String() != want {
 								t.Errorf("OpenAPI destination = %s, want %s", req.URL, want)
 							}

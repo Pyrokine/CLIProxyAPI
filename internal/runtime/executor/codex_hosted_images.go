@@ -109,8 +109,8 @@ func validateCodexHostedImages(body []byte, finalHeaders http.Header, model stri
 	}
 	return statusErr{
 		code: http.StatusBadRequest, requestScoped: true, dispatchPhase: cliproxyexecutor.DispatchPhaseNotSent,
-		msg: ("Hosted image_generation cannot be forced on this Codex Responses Lite route; use /v1/images/" +
-			"generations or /v1/images/edits"),
+		msg: "Hosted image_generation cannot be forced on this Codex Responses Lite route; use /v1/images/" +
+			"generations or /v1/images/edits",
 	}
 }
 

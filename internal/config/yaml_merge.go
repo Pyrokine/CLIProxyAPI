@@ -468,6 +468,11 @@ func isZeroValueNode(node *yaml.Node) bool {
 	return false
 }
 
+// CloneYAMLNode copies a YAML graph, preserving shared anchor targets within the copy.
+func CloneYAMLNode(node *yaml.Node) *yaml.Node {
+	return deepCopyNode(node)
+}
+
 // deepCopyNode creates a deep copy of a yaml.Node graph.
 func deepCopyNode(n *yaml.Node) *yaml.Node {
 	copies := make(map[*yaml.Node]*yaml.Node)

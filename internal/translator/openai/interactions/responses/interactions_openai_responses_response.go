@@ -45,16 +45,16 @@ type interactionsFunctionCallState struct {
 	CallID                  string
 	Name                    string
 	Arguments               strings.Builder
+	Input                   string
+	Snapshot                string
+	Pending                 [][]byte
+	PendingError            error
 	InitialArgumentsEmitted bool
 	ArgumentsDoneEmitted    bool
 	ItemDoneEmitted         bool
 	Custom                  bool
-	Input                   string
-	Snapshot                string
 	SourceStopped           bool
 	Added                   bool
-	Pending                 [][]byte
-	PendingError            error
 }
 
 type responsesToInteractionsStreamState struct {
@@ -62,19 +62,19 @@ type responsesToInteractionsStreamState struct {
 	EnvironmentID          string
 	Model                  string
 	ActiveThoughtSignature string
+	StepIndex              int
+	ActiveStepIndex        int
+	ActiveStepType         string
+	SentText               map[string]bool
+	FunctionCallIndexes    map[string]int
+	FunctionStepsOpen      map[int]bool
+	FunctionArgsSent       map[string]bool
 	Created                bool
 	StatusUpdated          bool
 	Completed              bool
 	Done                   bool
-	StepIndex              int
-	ActiveStepIndex        int
-	ActiveStepType         string
 	ActiveStepOpen         bool
-	SentText               map[string]bool
 	UnkeyedTextDelta       bool
-	FunctionCallIndexes    map[string]int
-	FunctionStepsOpen      map[int]bool
-	FunctionArgsSent       map[string]bool
 }
 
 func convertInteractionsResponseToOpenAIResponses(
@@ -429,7 +429,7 @@ func updateInteractionsFunctionCall(
 	call.Added = true
 	events := [][]byte{emitResponsesEvent("response.output_item.added", added)}
 	for _, pending := range call.Pending {
-		payload := interactionsSSEPayload(pending)
+		payload := translatorcommon.SSEFramePayload(pending)
 		kind := gjson.GetBytes(payload, "type").String()
 		if kind == "response.output_item.added" {
 			payload, _ = sjson.SetBytes(payload, "item.id", call.ID)
@@ -474,7 +474,7 @@ func convertInteractionsEventToResponses(
 	originalRequestRawJSON, requestRawJSON, rawJSON []byte,
 	st *interactionsToResponsesStreamState,
 ) [][]byte {
-	payload := interactionsSSEPayload(rawJSON)
+	payload := translatorcommon.SSEFramePayload(rawJSON)
 	if len(payload) == 0 {
 		return nil
 	}
@@ -1441,7 +1441,7 @@ func convertOpenAIResponsesEventToInteractions(
 	if st.Completed || st.Done {
 		return nil
 	}
-	payload := interactionsSSEPayload(rawJSON)
+	payload := translatorcommon.SSEFramePayload(rawJSON)
 	if len(payload) == 0 {
 		return nil
 	}
@@ -1993,27 +1993,6 @@ func setInteractionsUsageFromResponses(out []byte, path string, usage gjson.Resu
 		out, _ = sjson.SetBytes(out, path+".total_thought_tokens", v.Int())
 	}
 	return out
-}
-
-func interactionsSSEPayload(rawJSON []byte) []byte {
-	trimmed := bytes.TrimSpace(rawJSON)
-	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("[DONE]")) {
-		return trimmed
-	}
-	if bytes.HasPrefix(trimmed, []byte("data:")) {
-		return bytes.TrimSpace(trimmed[len("data:"):])
-	}
-	var dataLines [][]byte
-	for line := range bytes.SplitSeq(trimmed, []byte("\n")) {
-		line = bytes.TrimSpace(line)
-		if bytes.HasPrefix(line, []byte("data:")) {
-			dataLines = append(dataLines, bytes.TrimSpace(line[len("data:"):]))
-		}
-	}
-	if len(dataLines) > 0 {
-		return bytes.Join(dataLines, []byte("\n"))
-	}
-	return trimmed
 }
 
 func responseModel(modelName string, root gjson.Result) string {

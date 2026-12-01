@@ -148,15 +148,7 @@ func appendInteractionsContentToOpenAIMessage(msg []byte, content gjson.Result, 
 
 func appendInteractionsFunctionCallToOpenAI(out []byte, step gjson.Result, forAntigravity bool) []byte {
 	msg := []byte(`{"role":"assistant","content":"","tool_calls":[]}`)
-	toolCall := []byte(`{"id":"","type":"function","function":{"name":"","arguments":"{}"}}`)
-	callID := firstNonEmpty(step.Get("call_id").String(), step.Get("id").String(), "call_0")
-	toolCall, _ = sjson.SetBytes(toolCall, "id", callID)
-	name := step.Get("name").String()
-	if forAntigravity {
-		name = translatorcommon.AntigravityUpstreamToolNameToClient(name)
-	}
-	toolCall, _ = sjson.SetBytes(toolCall, "function.name", name)
-	toolCall, _ = sjson.SetBytes(toolCall, "function.arguments", jsonStringValue(step.Get("arguments"), "{}"))
+	toolCall := openAIChatToolCallFromInteractions(step, gjson.Result{}, forAntigravity)
 	msg, _ = sjson.SetRawBytes(msg, "tool_calls.-1", toolCall)
 	out, _ = sjson.SetRawBytes(out, "messages.-1", msg)
 	return out
@@ -224,16 +216,8 @@ func copyInteractionsGenerationConfigToOpenAI(out []byte, root gjson.Result, for
 	}
 	if toolChoice := firstExisting(gen.Get("tool_choice"), root.Get("tool_choice")); toolChoice.Exists() {
 		toolChoiceRaw := []byte(toolChoice.Raw)
-		if forAntigravity && toolChoice.IsObject() {
-			if name := toolChoice.Get("function.name").String(); name != "" {
-				toolChoiceRaw, _ = sjson.SetBytes(
-					toolChoiceRaw, "function.name", translatorcommon.AntigravityUpstreamToolNameToClient(name),
-				)
-			} else if name := toolChoice.Get("name").String(); name != "" {
-				toolChoiceRaw, _ = sjson.SetBytes(
-					toolChoiceRaw, "name", translatorcommon.AntigravityUpstreamToolNameToClient(name),
-				)
-			}
+		if forAntigravity {
+			toolChoiceRaw = mapAntigravityToolChoice(toolChoice, translatorcommon.AntigravityUpstreamToolNameToClient)
 		}
 		out, _ = sjson.SetRawBytes(out, "tool_choice", toolChoiceRaw)
 	}
@@ -253,19 +237,7 @@ func copyInteractionsOpenAITopLevel(out []byte, root gjson.Result) []byte {
 	if serviceTier := root.Get("service_tier"); serviceTier.Exists() && serviceTier.Type == gjson.String {
 		out, _ = sjson.SetBytes(out, "service_tier", serviceTier.String())
 	}
-	if previousInteractionID := firstNonEmpty(
-		root.Get("previous_interaction_id").String(), root.Get("previous_response_id").String(),
-	); previousInteractionID != "" {
-		out, _ = sjson.SetBytes(out, "previous_response_id", previousInteractionID)
-	}
-	if environmentID := firstNonEmpty(
-		root.Get("environment_id").String(), root.Get("environment.id").String(),
-	); environmentID != "" {
-		out, _ = sjson.SetBytes(out, "environment_id", environmentID)
-	}
-	if agentConfig := root.Get("agent_config"); agentConfig.Exists() {
-		out, _ = sjson.SetRawBytes(out, "agent_config", []byte(agentConfig.Raw))
-	}
+	out = translatorcommon.CopyInteractionsContext(out, root, "previous_response_id", "previous_interaction_id")
 	for _, key := range []string{"parallel_tool_calls", "seed", "user"} {
 		if value := root.Get(key); value.Exists() {
 			out, _ = sjson.SetRawBytes(out, key, []byte(value.Raw))

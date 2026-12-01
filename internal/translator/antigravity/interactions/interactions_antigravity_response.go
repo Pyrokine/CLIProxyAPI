@@ -7,7 +7,6 @@ import (
 	"strings"
 	"time"
 
-	sigcompat "github.com/Pyrokine/CLIProxyAPI/v6/internal/signature"
 	translatorcommon "github.com/Pyrokine/CLIProxyAPI/v6/internal/translator/common"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/util"
 	"github.com/tidwall/gjson"
@@ -115,21 +114,7 @@ func convertAntigravityResponseToInteractionsNonStream(
 
 	root := unwrapAntigravityResponse(gjson.ParseBytes(rawJSON))
 	root = restoreInteractionsFunctionNames(root, util.DisambiguatedToolNameMap(originalRequestRawJSON))
-	out := []byte(`{"id":"","object":"interaction","status":"completed","model":"","steps":[]}`)
-	id := root.Get("responseId").String()
-	if id == "" {
-		id = fmt.Sprintf("interaction_%d", time.Now().UnixNano())
-	}
-	out, _ = sjson.SetBytes(out, "id", id)
-	out, _ = sjson.SetBytes(out, "model", modelName)
-	root.Get("candidates.0.content.parts").ForEach(
-		func(_, part gjson.Result) bool {
-			if step := antigravityPartToInteractionsStep(part); len(step) > 0 {
-				out, _ = sjson.SetRawBytes(out, "steps.-1", step)
-			}
-			return true
-		},
-	)
+	out := translatorcommon.GeminiInteractionsResponse(root, modelName, antigravityPartToInteractionsStep)
 	out = setInteractionsUsageFromAntigravity(out, "usage", root)
 	return out
 }
@@ -243,14 +228,7 @@ func appendAntigravityInteractionsCompleted(
 	modelName string,
 	root gjson.Result,
 ) [][]byte {
-	now := time.Now().UTC().Format(time.RFC3339)
-	completed := []byte((`{"interaction":{"id":"","status":"completed","usage":{},"created":"","` +
-		`updated":"","service_tier":"standard","object":"interaction","model":"` +
-		`"},"event_type":"interaction.completed"}`))
-	completed, _ = sjson.SetBytes(completed, "interaction.id", st.ID)
-	completed, _ = sjson.SetBytes(completed, "interaction.created", now)
-	completed, _ = sjson.SetBytes(completed, "interaction.updated", now)
-	completed, _ = sjson.SetBytes(completed, "interaction.model", modelName)
+	completed := translatorcommon.NewInteractionsCompletion(st.ID, modelName)
 	if root.Exists() {
 		completed = setInteractionsStreamUsageFromAntigravity(completed, "interaction.usage", root)
 	}
@@ -382,7 +360,7 @@ func appendAntigravityThoughtSignature(
 	st *antigravityToInteractionsStreamState,
 	part gjson.Result,
 ) [][]byte {
-	if signature := antigravityThoughtSignature(part); signature != "" {
+	if signature := translatorcommon.GeminiInteractionsThoughtSignature(part); signature != "" {
 		out = ensureAntigravityInteractionsStep(out, st, "thought", gjson.Result{})
 		signatureDelta := []byte(
 			`{"index":0,"delta":{"signature":"","type":"thought_signature"},"event_type":"step.delta"}`,
@@ -395,33 +373,7 @@ func appendAntigravityThoughtSignature(
 }
 
 func antigravityPartToInteractionsStep(part gjson.Result) []byte {
-	if fc := part.Get("functionCall"); fc.Exists() {
-		step := []byte(`{"type":"function_call","name":"","arguments":{}}`)
-		step, _ = sjson.SetBytes(step, "name", fc.Get("name").String())
-		if id := fc.Get("id"); id.Exists() {
-			step, _ = sjson.SetBytes(step, "call_id", id.String())
-		} else if callID := fc.Get("call_id"); callID.Exists() {
-			step, _ = sjson.SetBytes(step, "call_id", callID.String())
-		}
-		if args := fc.Get("args"); args.Exists() {
-			step, _ = sjson.SetRawBytes(step, "arguments", []byte(args.Raw))
-		}
-		if signature := antigravityThoughtSignature(part); signature != "" {
-			step, _ = sjson.SetBytes(step, "signature", signature)
-		}
-		return step
-	}
-	if fr := part.Get("functionResponse"); fr.Exists() {
-		step := []byte(`{"type":"function_result","name":"","result":{}}`)
-		step, _ = sjson.SetBytes(step, "name", fr.Get("name").String())
-		if id := fr.Get("id"); id.Exists() {
-			step, _ = sjson.SetBytes(step, "call_id", id.String())
-		} else if callID := fr.Get("call_id"); callID.Exists() {
-			step, _ = sjson.SetBytes(step, "call_id", callID.String())
-		}
-		if response := fr.Get("response"); response.Exists() {
-			step, _ = sjson.SetRawBytes(step, "result", []byte(response.Raw))
-		}
+	if step := translatorcommon.GeminiInteractionsToolStep(part); len(step) > 0 {
 		return step
 	}
 	if text := part.Get("text"); text.Exists() {
@@ -432,7 +384,7 @@ func antigravityPartToInteractionsStep(part gjson.Result) []byte {
 		item := []byte(`{"type":"text","text":""}`)
 		item, _ = sjson.SetBytes(item, "text", text.String())
 		step, _ = sjson.SetRawBytes(step, "content.-1", item)
-		if signature := antigravityThoughtSignature(part); signature != "" {
+		if signature := translatorcommon.GeminiInteractionsThoughtSignature(part); signature != "" {
 			step, _ = sjson.SetBytes(step, "signature", signature)
 		}
 		return step
@@ -443,7 +395,7 @@ func antigravityPartToInteractionsStep(part gjson.Result) []byte {
 	} else if inline := part.Get("inline_data"); inline.Exists() {
 		step = antigravityInlineDataToInteractionsStep(inline)
 	}
-	if signature := antigravityThoughtSignature(part); signature != "" {
+	if signature := translatorcommon.GeminiInteractionsThoughtSignature(part); signature != "" {
 		if len(step) == 0 {
 			step = []byte(`{"type":"thought","content":[]}`)
 		}
@@ -545,18 +497,9 @@ func setInteractionsStreamUsageFromAntigravity(out []byte, path string, root gjs
 	totalTokens := firstAntigravityUsageInt(usage, "totalTokenCount", "total_token_count")
 	thoughtTokens := firstAntigravityUsageInt(usage, "thoughtsTokenCount", "thoughts_token_count")
 	cachedTokens := firstAntigravityUsageInt(usage, "cachedContentTokenCount", "cached_content_token_count")
-	out, _ = sjson.SetBytes(out, path+".total_tokens", totalTokens)
-	out, _ = sjson.SetBytes(out, path+".total_input_tokens", inputTokens)
-	out, _ = sjson.SetRawBytes(
-		out,
-		path+".input_tokens_by_modality",
-		[]byte(fmt.Sprintf(`[{"modality":"text","tokens":%d}]`, inputTokens)),
+	return translatorcommon.SetInteractionsStreamUsage(
+		out, path, inputTokens, outputTokens, totalTokens, cachedTokens, thoughtTokens,
 	)
-	out, _ = sjson.SetBytes(out, path+".total_cached_tokens", cachedTokens)
-	out, _ = sjson.SetBytes(out, path+".total_output_tokens", outputTokens)
-	out, _ = sjson.SetBytes(out, path+".total_tool_use_tokens", 0)
-	out, _ = sjson.SetBytes(out, path+".total_thought_tokens", thoughtTokens)
-	return out
 }
 
 func antigravityUsageNode(root gjson.Result) gjson.Result {
@@ -596,29 +539,6 @@ func antigravityFunctionPartID(part gjson.Result) string {
 	}
 	if callID := part.Get("call_id"); callID.Exists() {
 		return callID.String()
-	}
-	return ""
-}
-
-func antigravityThoughtSignature(part gjson.Result) string {
-	blockKind := sigcompat.BlockKindGeminiModelPart
-	if part.Get("functionCall").Exists() {
-		blockKind = sigcompat.BlockKindGeminiFunctionCall
-	}
-	for _, path := range []string{
-		"thoughtSignature", "thought_signature", "extra_content.google.thought_signature", "signature",
-	} {
-		rawSignature := strings.TrimSpace(part.Get(path).String())
-		if rawSignature == "" {
-			continue
-		}
-		if signature, compatible := sigcompat.CompatibleSignatureForProvider(
-			sigcompat.ProviderGemini,
-			rawSignature,
-			blockKind,
-		); compatible {
-			return signature
-		}
 	}
 	return ""
 }

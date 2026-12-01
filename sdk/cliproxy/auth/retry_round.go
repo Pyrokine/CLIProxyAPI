@@ -88,11 +88,11 @@ type retryRoundState struct {
 	attempted                           map[string]struct{}
 	refused                             map[string]struct{}
 	homeLimit                           int
-	homeAuthority                       bool
 	homeWait                            time.Duration
+	upstreamErr                         error
+	homeAuthority                       bool
 	hasHomeWait                         bool
 	homeStopped                         bool
-	upstreamErr                         error
 }
 
 func retryRoundFromContext(ctx context.Context) *retryRoundState {

@@ -43,9 +43,9 @@ func TestRegisteredChatResponsesTypedReasoningPreservesItemOrder(t *testing.T) {
 			t.Fatalf("ordered typed output not preserved: %s", root.Raw)
 		}
 	}
-	const suffix = ((`,"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":1,` +
+	const suffix = (`,"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":1,` +
 		`"completion_tokens":4,"total_tokens":5,`) +
-		`"completion_tokens_details":{"reasoning_tokens":2}}}`)
+		`"completion_tokens_details":{"reasoning_tokens":2}}}`
 	const start = `{"id":"test-chat","choices":[{"index":0,`
 	out := sdktranslator.TranslateNonStream(
 		t.Context(), sdktranslator.FormatOpenAI, sdktranslator.FormatOpenAIResponse,
@@ -75,7 +75,11 @@ func TestRegisteredChatResponsesTypedReasoningPreservesItemOrder(t *testing.T) {
 	if got := strings.Join(itemTypes, ","); got != "message,reasoning,message,function_call" {
 		t.Fatalf("item completion order = %q", got)
 	}
-	for i, item := range terminal.Get("output").Array() {
+	items := terminal.Get("output").Array()
+	if len(itemIDs) != len(items) {
+		t.Fatalf("completed item IDs = %v, terminal items = %s", itemIDs, terminal.Raw)
+	}
+	for i, item := range items {
 		if item.Get("id").String() != itemIDs[i] {
 			t.Fatalf("terminal item identity differs: %s", terminal.Raw)
 		}

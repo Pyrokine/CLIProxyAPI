@@ -34,6 +34,35 @@ func SetBoolIfDifferent(payload []byte, path string, value bool) []byte {
 	return updated
 }
 
+// RewriteRawJSONArray replaces selected elements while preserving all untouched bytes.
+func RewriteRawJSONArray(array gjson.Result, rewrite func(gjson.Result) ([]byte, bool)) ([]byte, bool) {
+	if !array.IsArray() {
+		return nil, false
+	}
+	var updated []byte
+	offset := 0
+	array.ForEach(
+		func(_, item gjson.Result) bool {
+			replacement, changed := rewrite(item)
+			if !changed {
+				return true
+			}
+			if updated == nil {
+				updated = make([]byte, 0, len(array.Raw))
+			}
+			start := item.Index - array.Index
+			updated = append(updated, array.Raw[offset:start]...)
+			updated = append(updated, replacement...)
+			offset = start + len(item.Raw)
+			return true
+		},
+	)
+	if updated == nil {
+		return nil, false
+	}
+	return append(updated, array.Raw[offset:]...), true
+}
+
 // JoinRawJSONArray joins validated raw JSON array items without re-encoding them.
 func JoinRawJSONArray(items [][]byte) []byte {
 	size := len(items) + 1

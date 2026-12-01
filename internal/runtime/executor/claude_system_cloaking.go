@@ -1124,9 +1124,9 @@ type claudeWirePolicy struct {
 }
 
 type claudeCloakSettings struct {
-	strictMode     bool
 	sensitiveWords []string
 	cacheUserID    bool
+	strictMode     bool
 }
 
 func resolveClaudeWirePolicy(

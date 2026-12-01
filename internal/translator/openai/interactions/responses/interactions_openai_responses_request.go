@@ -26,19 +26,7 @@ func convertOpenAIResponsesRequestToInteractionsChecked(
 	if instructions := root.Get("instructions"); instructions.Exists() {
 		out, _ = sjson.SetBytes(out, "system_instruction", responsesInstructionsText(instructions))
 	}
-	if previousResponseID := firstNonEmpty(
-		root.Get("previous_response_id").String(), root.Get("previous_interaction_id").String(),
-	); previousResponseID != "" {
-		out, _ = sjson.SetBytes(out, "previous_interaction_id", previousResponseID)
-	}
-	if environmentID := firstNonEmpty(
-		root.Get("environment_id").String(), root.Get("environment.id").String(),
-	); environmentID != "" {
-		out, _ = sjson.SetBytes(out, "environment_id", environmentID)
-	}
-	if agentConfig := root.Get("agent_config"); agentConfig.Exists() {
-		out, _ = sjson.SetRawBytes(out, "agent_config", []byte(agentConfig.Raw))
-	}
+	out = translatorcommon.CopyInteractionsContext(out, root, "previous_interaction_id", "previous_response_id")
 	forAntigravity := isAntigravityModel(model)
 	forDevin := strings.Contains(strings.ToLower(model), "devin")
 	identity := translatorcommon.NewResponsesToolIdentity(inputRawJSON)
@@ -136,19 +124,7 @@ func convertInteractionsRequestToOpenAIResponses(modelName string, inputRawJSON 
 	if instructions := interactionsSystemInstructionText(root); instructions != "" {
 		out, _ = sjson.SetBytes(out, "instructions", instructions)
 	}
-	if previousInteractionID := firstNonEmpty(
-		root.Get("previous_interaction_id").String(), root.Get("previous_response_id").String(),
-	); previousInteractionID != "" {
-		out, _ = sjson.SetBytes(out, "previous_response_id", previousInteractionID)
-	}
-	if environmentID := firstNonEmpty(
-		root.Get("environment_id").String(), root.Get("environment.id").String(),
-	); environmentID != "" {
-		out, _ = sjson.SetBytes(out, "environment_id", environmentID)
-	}
-	if agentConfig := root.Get("agent_config"); agentConfig.Exists() {
-		out, _ = sjson.SetRawBytes(out, "agent_config", []byte(agentConfig.Raw))
-	}
+	out = translatorcommon.CopyInteractionsContext(out, root, "previous_response_id", "previous_interaction_id")
 	forAntigravity := isAntigravityModel(model)
 	if input := root.Get("input"); input.Exists() {
 		out = setInteractionsInputOnResponses(out, input, forAntigravity)
@@ -632,12 +608,7 @@ func responsesFunctionCallToInteractions(item gjson.Result, forAntigravity bool)
 		name = translatorcommon.AntigravityToolNameToUpstream(name)
 	}
 	out, _ = sjson.SetBytes(out, "name", name)
-	if itemID := firstNonEmpty(item.Get("id").String(), item.Get("call_id").String()); itemID != "" {
-		out, _ = sjson.SetBytes(out, "id", itemID)
-	}
-	if callID := firstNonEmpty(item.Get("call_id").String(), item.Get("id").String()); callID != "" {
-		out, _ = sjson.SetBytes(out, "call_id", callID)
-	}
+	out = setInteractionFunctionCallIDs(out, item)
 	if item.Get("type").String() == "custom_tool_call" {
 		if input := item.Get("input"); input.Exists() {
 			out, _ = sjson.SetBytes(out, "arguments.input", input.String())
@@ -868,12 +839,7 @@ func interactionsContentPartToResponses(part gjson.Result, role string) ([]byte,
 
 func interactionsFunctionCallToResponses(item gjson.Result, forAntigravity bool) []byte {
 	out := []byte(`{"type":"function_call","call_id":"","name":"","arguments":"{}"}`)
-	if itemID := firstNonEmpty(item.Get("id").String(), item.Get("call_id").String()); itemID != "" {
-		out, _ = sjson.SetBytes(out, "id", itemID)
-	}
-	if callID := firstNonEmpty(item.Get("call_id").String(), item.Get("id").String()); callID != "" {
-		out, _ = sjson.SetBytes(out, "call_id", callID)
-	}
+	out = setInteractionFunctionCallIDs(out, item)
 	name := item.Get("name").String()
 	if forAntigravity {
 		name = translatorcommon.AntigravityUpstreamToolNameToClient(name)
@@ -1076,4 +1042,14 @@ func firstNonEmpty(values ...string) string {
 		}
 	}
 	return ""
+}
+
+func setInteractionFunctionCallIDs(out []byte, item gjson.Result) []byte {
+	if itemID := firstNonEmpty(item.Get("id").String(), item.Get("call_id").String()); itemID != "" {
+		out, _ = sjson.SetBytes(out, "id", itemID)
+	}
+	if callID := firstNonEmpty(item.Get("call_id").String(), item.Get("id").String()); callID != "" {
+		out, _ = sjson.SetBytes(out, "call_id", callID)
+	}
+	return out
 }

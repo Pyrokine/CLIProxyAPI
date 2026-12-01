@@ -94,20 +94,8 @@ func (s *FileCooldownStateStore) Load(ctx context.Context) ([]CooldownStateRecor
 	defer s.mu.Unlock()
 
 	records := make([]CooldownStateRecord, 0)
-	errWalk := filepath.WalkDir(
-		s.dir, func(path string, entry fs.DirEntry, err error) error {
-			if err != nil {
-				if errors.Is(err, os.ErrNotExist) {
-					return nil
-				}
-				return err
-			}
-			if errCtx := ctx.Err(); errCtx != nil {
-				return errCtx
-			}
-			if entry == nil || entry.IsDir() || !strings.EqualFold(filepath.Ext(entry.Name()), ".cds") {
-				return nil
-			}
+	errWalk := s.walkStateFiles(
+		ctx, func(path string) error {
 			fileRecords, errRead := readCooldownStateFile(ctx, path)
 			if errRead != nil {
 				return errRead
@@ -282,8 +270,8 @@ func (s *FileCooldownStateStore) removeAllStateFiles(ctx context.Context) error 
 	return s.removeStaleStateFiles(ctx, nil)
 }
 
-func (s *FileCooldownStateStore) removeStaleStateFiles(ctx context.Context, desired map[string]struct{}) error {
-	errWalk := filepath.WalkDir(
+func (s *FileCooldownStateStore) walkStateFiles(ctx context.Context, visit func(string) error) error {
+	return filepath.WalkDir(
 		s.dir, func(path string, entry fs.DirEntry, err error) error {
 			if err != nil {
 				if errors.Is(err, os.ErrNotExist) {
@@ -297,10 +285,16 @@ func (s *FileCooldownStateStore) removeStaleStateFiles(ctx context.Context, desi
 			if entry == nil || entry.IsDir() || !strings.EqualFold(filepath.Ext(entry.Name()), ".cds") {
 				return nil
 			}
-			if desired != nil {
-				if _, ok := desired[filepath.Clean(path)]; ok {
-					return nil
-				}
+			return visit(path)
+		},
+	)
+}
+
+func (s *FileCooldownStateStore) removeStaleStateFiles(ctx context.Context, desired map[string]struct{}) error {
+	errWalk := s.walkStateFiles(
+		ctx, func(path string) error {
+			if _, ok := desired[filepath.Clean(path)]; ok {
+				return nil
 			}
 			if errRemove := os.Remove(path); errRemove != nil {
 				if errors.Is(errRemove, os.ErrNotExist) {

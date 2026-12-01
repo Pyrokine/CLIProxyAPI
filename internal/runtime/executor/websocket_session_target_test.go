@@ -136,102 +136,64 @@ func TestClearRetryActiveStateClearsOriginalConnection(t *testing.T) {
 }
 
 func TestWebsocketRetryBindFailureClearsActiveSessionState(t *testing.T) {
+	codexCase := func(
+		stream bool,
+	) func(*testing.T, string) (func(cliproxyexecutor.Options) error, *codexWebsocketSession) {
+		return func(_ *testing.T, baseURL string) (func(cliproxyexecutor.Options) error, *codexWebsocketSession) {
+			executor := newCodexWebsocketsExecutor(
+				&config.Config{DisableImageGeneration: config.DisableImageGenerationAll},
+			)
+			executor.sessions = make(map[string]*codexWebsocketSession)
+			auth := &cliproxyauth.Auth{
+				ID: "retry-bind-codex", Provider: "codex",
+				Attributes: map[string]string{"api_key": "test-key", "base_url": baseURL},
+			}
+			req := cliproxyexecutor.Request{
+				Model: "gpt-5-codex",
+				Payload: []byte(
+					`{"model":"gpt-5-codex","input":[{"type":"message","role":"user","content":"hello"}]}`,
+				),
+			}
+			primed := false
+			return func(runOpts cliproxyexecutor.Options) error {
+				if !primed {
+					wsURL := "ws" + strings.TrimPrefix(baseURL, "http") + "/responses"
+					conn, _, _, errEnsure := executor.ensureUpstreamConn(
+						context.Background(), auth, executor.getOrCreateSession("retry-bind"),
+						auth.ID, wsURL, http.Header{},
+					)
+					if errEnsure != nil {
+						return errEnsure
+					}
+					if errDeadline := conn.SetWriteDeadline(time.Now().Add(-time.Second)); errDeadline != nil {
+						return errDeadline
+					}
+					primed = true
+				}
+				if !stream {
+					_, errExecute := executor.Execute(context.Background(), auth, req, runOpts)
+					return errExecute
+				}
+				result, errExecute := executor.ExecuteStream(context.Background(), auth, req, runOpts)
+				if errExecute != nil {
+					return errExecute
+				}
+				for chunk := range result.Chunks {
+					if chunk.Err != nil {
+						return chunk.Err
+					}
+				}
+				return nil
+			}, executor.getOrCreateSession("retry-bind")
+		}
+	}
+
 	tests := []struct {
 		name string
 		run  func(t *testing.T, baseURL string) (func(cliproxyexecutor.Options) error, *codexWebsocketSession)
 	}{
-		{
-			name: "Codex nonstream",
-			run: func(t *testing.T, baseURL string) (func(cliproxyexecutor.Options) error, *codexWebsocketSession) {
-				executor := newCodexWebsocketsExecutor(
-					&config.Config{DisableImageGeneration: config.DisableImageGenerationAll},
-				)
-				executor.sessions = make(map[string]*codexWebsocketSession)
-				auth := &cliproxyauth.Auth{
-					ID: "retry-bind-codex", Provider: "codex",
-					Attributes: map[string]string{"api_key": "test-key", "base_url": baseURL},
-				}
-				req := cliproxyexecutor.Request{
-					Model: "gpt-5-codex",
-					Payload: []byte(
-						`{"model":"gpt-5-codex","input":[{"type":"message","role":"user","content":"hello"}]}`,
-					),
-				}
-				primed := false
-				return func(runOpts cliproxyexecutor.Options) error {
-					if !primed {
-						wsURL := "ws" + strings.TrimPrefix(baseURL, "http") + "/responses"
-						conn, _, _, errEnsure := executor.ensureUpstreamConn(
-							context.Background(),
-							auth,
-							executor.getOrCreateSession("retry-bind"),
-							auth.ID,
-							wsURL,
-							http.Header{},
-						)
-						if errEnsure != nil {
-							return errEnsure
-						}
-						if errDeadline := conn.SetWriteDeadline(time.Now().Add(-time.Second)); errDeadline != nil {
-							return errDeadline
-						}
-						primed = true
-					}
-					_, errExecute := executor.Execute(context.Background(), auth, req, runOpts)
-					return errExecute
-				}, executor.getOrCreateSession("retry-bind")
-			},
-		},
-		{
-			name: "Codex stream",
-			run: func(t *testing.T, baseURL string) (func(cliproxyexecutor.Options) error, *codexWebsocketSession) {
-				executor := newCodexWebsocketsExecutor(
-					&config.Config{DisableImageGeneration: config.DisableImageGenerationAll},
-				)
-				executor.sessions = make(map[string]*codexWebsocketSession)
-				auth := &cliproxyauth.Auth{
-					ID: "retry-bind-codex", Provider: "codex",
-					Attributes: map[string]string{"api_key": "test-key", "base_url": baseURL},
-				}
-				req := cliproxyexecutor.Request{
-					Model: "gpt-5-codex",
-					Payload: []byte(
-						`{"model":"gpt-5-codex","input":[{"type":"message","role":"user","content":"hello"}]}`,
-					),
-				}
-				primed := false
-				return func(runOpts cliproxyexecutor.Options) error {
-					if !primed {
-						wsURL := "ws" + strings.TrimPrefix(baseURL, "http") + "/responses"
-						conn, _, _, errEnsure := executor.ensureUpstreamConn(
-							context.Background(),
-							auth,
-							executor.getOrCreateSession("retry-bind"),
-							auth.ID,
-							wsURL,
-							http.Header{},
-						)
-						if errEnsure != nil {
-							return errEnsure
-						}
-						if errDeadline := conn.SetWriteDeadline(time.Now().Add(-time.Second)); errDeadline != nil {
-							return errDeadline
-						}
-						primed = true
-					}
-					result, errExecute := executor.ExecuteStream(context.Background(), auth, req, runOpts)
-					if errExecute != nil {
-						return errExecute
-					}
-					for chunk := range result.Chunks {
-						if chunk.Err != nil {
-							return chunk.Err
-						}
-					}
-					return nil
-				}, executor.getOrCreateSession("retry-bind")
-			},
-		},
+		{name: "Codex nonstream", run: codexCase(false)},
+		{name: "Codex stream", run: codexCase(true)},
 		{
 			name: "xAI stream",
 			run: func(t *testing.T, baseURL string) (func(cliproxyexecutor.Options) error, *codexWebsocketSession) {

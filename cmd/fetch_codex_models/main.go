@@ -15,7 +15,6 @@ import (
 	"errors"
 	"flag"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
 	"os"
@@ -26,6 +25,7 @@ import (
 	authfile "github.com/Pyrokine/CLIProxyAPI/v6/internal/auth"
 	codexauth "github.com/Pyrokine/CLIProxyAPI/v6/internal/auth/codex"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/config"
+	"github.com/Pyrokine/CLIProxyAPI/v6/internal/httpwire"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/logging"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/util"
 	sdkauth "github.com/Pyrokine/CLIProxyAPI/v6/sdk/auth"
@@ -120,14 +120,15 @@ func main() {
 		os.Exit(1)
 	}
 
-	authIndex, identity := safeAuthIdentity(chosen)
+	identity := authfile.FileAuthDisplayName(chosen.FileName, chosen.ID, chosen.Provider)
+	authIndex := chosen.EnsureIndex()
 	fmt.Printf("Using auth: auth_index=%s identity=%s\n", authIndex, identity)
 	accessToken, refreshed, err := ensureAccessToken(ctx, fileStore, chosen)
 	if err != nil {
 		_, _ = fmt.Fprintf(
 			os.Stderr,
 			"error: failed to prepare codex access token: %v\n",
-			safeRequestError(err, credentialSecrets(chosen, accessToken)...),
+			util.RedactRequestError(err, credentialSecrets(chosen, accessToken)...),
 		)
 		os.Exit(1)
 	}
@@ -173,23 +174,6 @@ func findCodexAuth(auths []*coreauth.Auth) *coreauth.Auth {
 		return auth
 	}
 	return nil
-}
-
-func safeAuthIdentity(auth *coreauth.Auth) (string, string) {
-	if auth == nil {
-		return "", ""
-	}
-	identity := strings.TrimSpace(auth.FileName)
-	if identity == "" {
-		identity = strings.TrimSpace(auth.ID)
-	}
-	if identity != "" {
-		identity = filepath.Base(filepath.Clean(identity))
-	}
-	if identity == "" || identity == "." || identity == string(filepath.Separator) {
-		identity = strings.ToLower(strings.TrimSpace(auth.Provider))
-	}
-	return auth.EnsureIndex(), identity
 }
 
 func ensureAccessToken(
@@ -366,9 +350,9 @@ func fetchModelsWithClient(
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, 0, safeRequestError(err, credentialSecrets(auth, accessToken)...)
+		return nil, 0, util.RedactRequestError(err, credentialSecrets(auth, accessToken)...)
 	}
-	body, err := readAndClose(resp.Body)
+	body, err := httpwire.ReadResponseBodyAndClose(resp.Body)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -447,42 +431,6 @@ func containsCredentialMaterial(raw []byte, secrets []string) bool {
 		}
 	}
 	return false
-}
-
-func readAndClose(body io.ReadCloser) ([]byte, error) {
-	if body == nil {
-		return nil, errors.New("response body is nil")
-	}
-	raw, errRead := io.ReadAll(body)
-	errClose := body.Close()
-	var responseErrors []error
-	if errRead != nil {
-		responseErrors = append(responseErrors, fmt.Errorf("read response body: %w", errRead))
-	}
-	if errClose != nil {
-		responseErrors = append(responseErrors, fmt.Errorf("close response body: %w", errClose))
-	}
-	if len(responseErrors) > 0 {
-		return nil, errors.Join(responseErrors...)
-	}
-	return raw, nil
-}
-
-func safeRequestError(err error, secrets ...string) error {
-	if err == nil {
-		return nil
-	}
-	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-		return err
-	}
-	message := err.Error()
-	for _, secret := range secrets {
-		secret = strings.TrimSpace(secret)
-		if secret != "" {
-			message = strings.ReplaceAll(message, secret, "[REDACTED]")
-		}
-	}
-	return errors.New(message)
 }
 
 func metaStringValue(metadata map[string]any, key string) string {

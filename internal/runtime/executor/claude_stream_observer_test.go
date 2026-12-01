@@ -172,8 +172,8 @@ func TestConsumeClaudeStreamObserverReportsOneCompleteOutcome(t *testing.T) {
 func TestConsumeClaudeStreamAssemblesMultilineEvents(t *testing.T) {
 	const start = "event: message_start\r\ndata: {\"type\":\"message_start\",\r\n" +
 		"data: \"message\":{\"id\":\"msg_synthetic\",\"model\":\"claude-test\",\"usage\":{\"input_tokens\":4}}}\r\n\r\n"
-	const delta = ("event: message_delta\ndata: {\"type\":\"message_delta\",\ndata: " +
-		"\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n")
+	const delta = "event: message_delta\ndata: {\"type\":\"message_delta\",\ndata: " +
+		"\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n"
 	for _, test := range []struct {
 		stop string
 		want claudeStreamOutcome

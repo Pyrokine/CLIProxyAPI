@@ -24,13 +24,13 @@ func TestGeminiClaudeToolEnvelopeAtExecutors(t *testing.T) {
 				fmt.Sprintf("%s/stream=%t", provider, streaming), func(t *testing.T) {
 					fixtureSignature := validGeminiExecutorThoughtSignature()
 					issued := fmt.Sprintf(
-						(`{"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":"lookup",` +
-							`"id":%q,"args":{"key":"status"}},"thoughtSignature":%q}]},"finishReason":"STOP"}]}`),
+						`{"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":"lookup",`+
+							`"id":%q,"args":{"key":"status"}},"thoughtSignature":%q}]},"finishReason":"STOP"}]}`,
 						callID,
 						fixtureSignature,
 					)
-					const done = (`{"candidates":[{"content":{"role":"model","parts":[{` +
-						`"text":"done"}]},"finishReason":"STOP"}]}`)
+					const done = `{"candidates":[{"content":{"role":"model","parts":[{` +
+						`"text":"done"}]},"finishReason":"STOP"}]}`
 					var executor auth.ProviderExecutor = NewGeminiExecutor(&config.Config{})
 					if provider == "vertex" {
 						executor = NewGeminiVertexExecutor(&config.Config{})

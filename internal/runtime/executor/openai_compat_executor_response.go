@@ -10,13 +10,91 @@ import (
 	"net/http"
 	"strconv"
 
+	"github.com/Pyrokine/CLIProxyAPI/v6/internal/config"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/logging"
+	cliproxyauth "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/executor"
 	"github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/usage"
 	sdktranslator "github.com/Pyrokine/CLIProxyAPI/v6/sdk/translator"
 	log "github.com/sirupsen/logrus"
 	"github.com/tidwall/gjson"
 )
+
+type openAIChatRequest struct {
+	responseFormat, to sdktranslator.Format
+	body               []byte
+	httpReq            *http.Request
+	reporter           *usageReporter
+}
+
+func doOpenAIChatRequest(
+	ctx context.Context, cfg *config.Config, auth *cliproxyauth.Auth, httpReq *http.Request,
+) (*http.Response, error) {
+	httpResp, err := newProxyAwareHTTPClient(ctx, cfg, auth, 0).Do(httpReq)
+	if err != nil {
+		recordAPIResponseError(ctx, cfg, err, httpResp)
+	}
+	return httpResp, err
+}
+
+func (prepared *openAIChatRequest) readResponse(
+	ctx context.Context,
+	cfg *config.Config,
+	req cliproxyexecutor.Request,
+	opts cliproxyexecutor.Options,
+	httpResp *http.Response,
+) (cliproxyexecutor.Response, error) {
+	data, err := io.ReadAll(io.LimitReader(httpResp.Body, 50<<20))
+	if err != nil {
+		err = markResponseStarted(err)
+		recordAPIResponseError(ctx, cfg, err)
+		return cliproxyexecutor.Response{}, err
+	}
+	appendAPIResponseChunk(ctx, cfg, data)
+	observeResponseTokenEvent(ctx, data)
+	prepared.reporter.observeResponseModel(data)
+
+	var param any
+	// Note: TranslateNonStream uses req.Model (original with suffix) to preserve
+	// the original model name in the response for client compatibility.
+	out := sdktranslator.TranslateNonStream(
+		ctx, prepared.to, prepared.responseFormat, req.Model, opts.OriginalRequest, prepared.body, data, &param,
+	)
+	if errTranslate := sdktranslator.ResponseTranslationError(&param); errTranslate != nil || len(out) == 0 {
+		if errTranslate == nil {
+			errTranslate = markResponseStarted(
+				statusErr{
+					code: http.StatusBadGateway, msg: "upstream response translation returned an empty payload",
+				},
+			)
+		}
+		recordAPIResponseError(ctx, cfg, errTranslate)
+		prepared.reporter.publishFailureWithDetail(ctx, parseOpenAIUsage(data), errTranslate)
+		return cliproxyexecutor.Response{}, errTranslate
+	}
+	prepared.reporter.publish(ctx, parseOpenAIUsage(data))
+	return cliproxyexecutor.Response{Payload: out, Headers: httpResp.Header.Clone()}, nil
+}
+
+func (prepared *openAIChatRequest) translateStreamLine(
+	ctx context.Context,
+	cfg *config.Config,
+	req cliproxyexecutor.Request,
+	opts cliproxyexecutor.Options,
+	streamUsage *streamUsageBuffer,
+	line []byte,
+	param *any,
+) ([][]byte, error) {
+	appendAPIResponseChunk(ctx, cfg, line)
+	observeResponseTokenEvent(ctx, line)
+	prepared.reporter.observeResponseModel(line)
+	streamUsage.observeOpenAIStream(line)
+	chunks := sdktranslator.TranslateStream(
+		ctx, prepared.to, prepared.responseFormat, req.Model, opts.OriginalRequest, prepared.body,
+		bytes.Clone(line), param,
+	)
+	return chunks, sdktranslator.ResponseTranslationError(param)
+}
 
 // A response body failure is not an admission rejection, even if it contains a retry hint.
 type openAICompatResponseError struct {

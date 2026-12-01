@@ -682,9 +682,9 @@ func TestRegisteredAntigravityClaudeUsageDistinguishesMissingCandidateCount(t *t
 		t.Run(
 			tc.name, func(t *testing.T) {
 				const contents = `"content":{"parts":[{"text":"answer"}]}`
-				const usage = ((`"usageMetadata":{"promptTokenCount":13,` +
+				const usage = (`"usageMetadata":{"promptTokenCount":13,` +
 					`"cachedContentTokenCount":5,"thoughtsTokenCount":3,`) +
-					`"totalTokenCount":20`)
+					`"totalTokenCount":20`
 				complete := []byte(
 					`{"response":{"candidates":[{` + contents + `,"finishReason":"STOP"}],` + usage + tc.count + `}}}`,
 				)

@@ -24,9 +24,9 @@ type xaiClientToolKey struct {
 type xaiToolIdentityNormalizer struct {
 	namespaceTools          map[string]xaiNamespaceToolRef
 	clientDeclaredTools     map[xaiClientToolKey]struct{}
-	clientWebSearchDeclared bool
 	clientWebSearchAlias    string
 	dispatcherWebSearch     bool
+	clientWebSearchDeclared bool
 }
 
 func newXAIToolIdentityNormalizer(body []byte) *xaiToolIdentityNormalizer {
@@ -715,11 +715,11 @@ type xaiToolIdentityResponseNormalizer struct {
 	namespaceTools        map[string]xaiNamespaceToolRef
 	clientDeclaredTools   map[xaiClientToolKey]struct{}
 	clientWebSearchAlias  string
-	filterInternalXSearch bool
-	allowDeferredNames    bool
 	droppedOutputIndexes  map[int64]struct{}
 	droppedItemIDs        map[string]struct{}
 	terminal              bool
+	filterInternalXSearch bool
+	allowDeferredNames    bool
 }
 
 func (n *xaiToolIdentityResponseNormalizer) normalize(event []byte) []byte {

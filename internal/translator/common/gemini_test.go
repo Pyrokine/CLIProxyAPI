@@ -143,3 +143,16 @@ func TestMergeAdjacentGeminiUserContentsDropsOnlyEmptyContents(t *testing.T) {
 		t.Fatalf("merged contents = %s, want one kept turn", JoinRawArray(merged))
 	}
 }
+
+func TestGeminiChatBuiltinToolsPreserveOrderAndRawConfig(t *testing.T) {
+	var tools GeminiChatBuiltinTools
+	tools.Add(gjson.Parse(`{"url_context":null,"google_search":{"limit":9007199254740993}}`))
+	tools.Add(gjson.Parse(`{"code_execution":{},"google_search":{"limit":2}}`))
+	function := []byte(`{"functionDeclarations":[{"name":"lookup"}]}`)
+	got := tools.WithFunctionDeclarations(function)
+	want := `[{"functionDeclarations":[{"name":"lookup"}]},{"googleSearch":{"limit":9007199254740993}},` +
+		`{"googleSearch":{"limit":2}},{"codeExecution":{}},{"urlContext":null}]`
+	if string(got) != want {
+		t.Fatalf("tools = %s, want %s", got, want)
+	}
+}

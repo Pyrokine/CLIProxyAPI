@@ -118,8 +118,8 @@ func ClaudeThreadRequestError(status int, message string) error {
 func ClaudeThreadNotFound() error {
 	return ClaudeThreadRequestError(
 		http.StatusNotFound,
-		("No thread state was found for the requested previous_message_id. Replay the full conversation with " +
-			"thread create."),
+		"No thread state was found for the requested previous_message_id. Replay the full conversation with "+
+			"thread create.",
 	)
 }
 

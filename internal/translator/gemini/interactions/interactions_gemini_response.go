@@ -8,7 +8,6 @@ import (
 	"strings"
 	"time"
 
-	sigcompat "github.com/Pyrokine/CLIProxyAPI/v6/internal/signature"
 	translatorcommon "github.com/Pyrokine/CLIProxyAPI/v6/internal/translator/common"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
@@ -254,7 +253,7 @@ func rememberInteractionsGeminiStep(index int, step gjson.Result, st *interactio
 	}
 	if call.Signature == "" {
 		call.Signature = strings.Clone(
-			compatibleGeminiInteractionSignature(
+			translatorcommon.CompatibleInteractionsSignature(
 				st.Model,
 				firstNonEmptyInteractionString(
 					step.Get("signature").String(), step.Get("thoughtSignature").String(),
@@ -313,7 +312,7 @@ func interactionsStepDeltaToGeminiChunk(
 			st, modelName, [][]byte{geminiTextPartJSON(text, true)}, "", gjson.Result{}, false,
 		)
 	case "thought_signature":
-		signature := compatibleGeminiInteractionSignature(
+		signature := translatorcommon.CompatibleInteractionsSignature(
 			st.Model,
 			firstNonEmptyInteractionString(
 				delta.Get("signature").String(), delta.Get("thought_signature").String(),
@@ -369,7 +368,7 @@ func interactionsStepToGeminiParts(step gjson.Result, modelName string) [][]byte
 		return [][]byte{interactionsFunctionResponseStepToGeminiPart(step)}
 	case "thought":
 		parts := interactionsContentToGeminiParts(step.Get("content"), true)
-		signature := compatibleGeminiInteractionSignature(
+		signature := translatorcommon.CompatibleInteractionsSignature(
 			modelName,
 			firstNonEmptyInteractionString(
 				step.Get("signature").String(), step.Get("thoughtSignature").String(),
@@ -423,7 +422,7 @@ func interactionsFunctionCallStepToGeminiPart(step gjson.Result, modelName strin
 	if id := firstNonEmptyInteractionString(step.Get("call_id").String(), step.Get("id").String()); id != "" {
 		part, _ = sjson.SetBytes(part, "functionCall.id", id)
 	}
-	if signature := compatibleGeminiInteractionSignature(
+	if signature := translatorcommon.CompatibleInteractionsSignature(
 		modelName,
 		firstNonEmptyInteractionString(
 			step.Get("signature").String(), step.Get("thoughtSignature").String(),
@@ -437,34 +436,6 @@ func interactionsFunctionCallStepToGeminiPart(step gjson.Result, modelName strin
 		part, "functionCall.args", firstExistingInteractionResult(step, "arguments", "args"),
 	)
 	return part
-}
-
-func compatibleGeminiInteractionSignature(modelName, rawSignature string, functionCall bool) string {
-	rawSignature = strings.TrimSpace(rawSignature)
-	if rawSignature == "" {
-		return ""
-	}
-	provider := sigcompat.ProviderFromModelName(modelName)
-	switch provider {
-	case sigcompat.ProviderClaude, sigcompat.ProviderGemini, sigcompat.ProviderGPT:
-	default:
-		provider = sigcompat.DetectProvider(rawSignature)
-	}
-	blockKind := sigcompat.BlockKindGPTReasoning
-	switch provider {
-	case sigcompat.ProviderClaude:
-		blockKind = sigcompat.BlockKindClaudeThinking
-	case sigcompat.ProviderGemini:
-		blockKind = sigcompat.BlockKindGeminiModelPart
-		if functionCall {
-			blockKind = sigcompat.BlockKindGeminiFunctionCall
-		}
-	}
-	normalized, compatible := sigcompat.CompatibleSignatureForProvider(provider, rawSignature, blockKind)
-	if !compatible {
-		return ""
-	}
-	return normalized
 }
 
 func interactionsFunctionResponseStepToGeminiPart(step gjson.Result) []byte {

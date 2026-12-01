@@ -18,13 +18,13 @@ import (
 func TestAntigravityInteractionsContinuationFollowsDeliveredSelectedTurn(t *testing.T) {
 	const model = "antigravity-preview-05-2026"
 	const history = `{"type":"user_input","content":[{"type":"text","text":"question"}]}`
-	const results = ((`{"type":"function_result","name":"lookup","call_id":"call-2",` +
+	const results = (`{"type":"function_result","name":"lookup","call_id":"call-2",` +
 		`"result":{}},{"type":"function_result",`) +
-		`"name":"lookup","call_id":"call-1","result":{}}`)
-	const action = ((`{"id":"interaction-fixture","environment_id":"environment-fixture",` +
+		`"name":"lookup","call_id":"call-1","result":{}}`
+	const action = (`{"id":"interaction-fixture","environment_id":"environment-fixture",` +
 		`"status":"requires_action","steps":[{`) +
 		`"type":"function_call","name":"lookup","id":"call-1"},{"type":"function_call","name":"lookup",` +
-		`"id":"call-2"}]}`)
+		`"id":"call-2"}]}`
 	const completed = `{"id":"another-fixture","status":"completed","steps":[]}`
 	for _, mode := range []string{"ordinary", "SSE", "SSE truncated"} {
 		t.Run(

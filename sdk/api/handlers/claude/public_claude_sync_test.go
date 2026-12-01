@@ -31,7 +31,8 @@ func TestPublicClaudeCooldownResetUsesTrustedTiming(t *testing.T) {
 		{
 			name: "plain upstream 429",
 			cause: errors.New(
-				`{"error":{"type":"rate_limit_error","message":"test 429","provider_detail":"synthetic"}}`),
+				`{"error":{"type":"rate_limit_error","message":"test 429","provider_detail":"synthetic"}}`,
+			),
 			wantRetry: "999",
 		},
 		{
@@ -97,8 +98,8 @@ func TestPublicClaudeUsageOnlyDeltaAndWireErrorNeverSucceed(t *testing.T) {
 	for _, tc := range []struct{ name, frame, wantError string }{
 		{
 			"usage delta",
-			("event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":null}," +
-				"\"usage\":{\"output_tokens\":3}}\n\n"),
+			"event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":null}," +
+				"\"usage\":{\"output_tokens\":3}}\n\n",
 			"before message_stop",
 		},
 		{

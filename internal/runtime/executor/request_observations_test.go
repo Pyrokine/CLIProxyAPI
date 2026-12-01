@@ -183,8 +183,8 @@ func TestRequestObservationsClaudeContextNeedsReportedCacheTotals(t *testing.T) 
 		{`,"cache_read_input_tokens":0,"cache_creation_input_tokens":0`, new(int64(10))},
 		{`,"cache_read_input_tokens":0,"cache_creation":{"ephemeral_5m_input_tokens":3}`, nil},
 		{
-			(`,"cache_read_input_tokens":0,"cache_creation":{"ephemeral_5m_input_tokens":3,` +
-				`"ephemeral_1h_input_tokens":0}`),
+			`,"cache_read_input_tokens":0,"cache_creation":{"ephemeral_5m_input_tokens":3,` +
+				`"ephemeral_1h_input_tokens":0}`,
 			new(int64(13)),
 		},
 	} {
@@ -747,34 +747,34 @@ func TestRequestObservationsActualExecutors(t *testing.T) {
 								}
 								sentModel = gjson.GetBytes(body, "model").String()
 								sentSpeed = gjson.GetBytes(body, "speed").String()
-								payload := (`{"id":"synthetic","object":"chat.completion","model":"returned-model",` +
+								payload := `{"id":"synthetic","object":"chat.completion","model":"returned-model",` +
 									`"provider":"reported-channel","service_tier":"default","choices":[{"index":0,` +
 									`"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],` +
-									`"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}`)
+									`"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}`
 								contentType := "application/json"
 								if provider == "claude" {
-									payload = (`{"id":"synthetic","type":"message","role":"assistant",` +
+									payload = `{"id":"synthetic","type":"message","role":"assistant",` +
 										`"model":"returned-model","provider":"reported-channel","content":[{` +
 										`"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{` +
 										`"input_tokens":1,"output_tokens":1,"service_tier":"standard",` +
-										`"speed":"standard"}}`)
+										`"speed":"standard"}}`
 								}
 								if stream {
 									contentType = "text/event-stream"
-									payload = ("data: {\"id\":\"synthetic\",\"object\":\"chat.completion.chunk\"," +
+									payload = "data: {\"id\":\"synthetic\",\"object\":\"chat.completion.chunk\"," +
 										"\"model\":\"returned-model\",\"provider\":\"reported-channel\"," +
 										"\"service_tier\":\"default\",\"choices\":[{\"index\":0,\"delta\":{" +
 										"\"content\":\"ok\"},\"finish_reason\":\"stop\"}],\"usage\":{" +
 										"\"prompt_tokens\":1,\"completion_tokens\":1,\"total_tokens\":2}}\n\ndata: " +
-										"[DONE]\n\n")
+										"[DONE]\n\n"
 									if provider == "claude" {
-										payload = (("data: {\"type\":\"message_start\"," +
+										payload = ("data: {\"type\":\"message_start\"," +
 											"\"message\":{\"id\":\"synthetic\",") +
 											"\"model\":\"returned-model\",\"provider\":\"reported-channel\"," +
 											"\"usage\":{\"input_tokens\":1,\"service_tier\":\"standard\"," +
 											"\"speed\":\"standard\"}}}\n\ndata: {\"type\":\"message_delta\"," +
 											"\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{" +
-											"\"output_tokens\":1}}\n\ndata: {\"type\":\"message_stop\"}\n\n")
+											"\"output_tokens\":1}}\n\ndata: {\"type\":\"message_stop\"}\n\n"
 									}
 								}
 								payload = strings.ReplaceAll(payload, `"provider":"reported-channel",`, "")
@@ -912,9 +912,9 @@ func TestRequestObservationsHTTPResponseAddress(t *testing.T) {
 								StatusCode: http.StatusOK, Header: make(http.Header), Request: req,
 								Body: io.NopCloser(
 									strings.NewReader(
-										(`{"model":"returned-model","choices":[{"message":{"role":"assistant",` +
+										`{"model":"returned-model","choices":[{"message":{"role":"assistant",` +
 											`"content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,` +
-											`"completion_tokens":1,"total_tokens":2}}`),
+											`"completion_tokens":1,"total_tokens":2}}`,
 									),
 								),
 							}
@@ -1135,9 +1135,9 @@ func TestRequestObservationsAIStudioBridgeFinalURL(t *testing.T) {
 						}
 						payload := map[string]any{
 							"status": http.StatusOK,
-							"body": (`{"candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]},` +
+							"body": `{"candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]},` +
 								`"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":1,` +
-								`"candidatesTokenCount":1,"totalTokenCount":2}}`),
+								`"candidatesTokenCount":1,"totalTokenCount":2}}`,
 						}
 						if finalURL != "" {
 							payload["final_url"] = finalURL
@@ -1408,12 +1408,12 @@ func TestRequestObservationsBillingRawQuantities(t *testing.T) {
 		t.Fatalf("Gemini modality groups=%+v", gemini.BillingMetadata.Modalities)
 	}
 	for _, node := range []string{
-		(`{"input_tokens":100,"output_tokens":2,"input_tokens_details":{"cached_tokens":3,` +
+		`{"input_tokens":100,"output_tokens":2,"input_tokens_details":{"cached_tokens":3,` +
 			`"cache_write_tokens":20,"cache_write_tokens_details":{"ttl_5m_tokens":3,"ttl_1h_tokens":4,` +
-			`"ttl_30m_tokens":5,"ttl_12h_tokens":8}}}`),
-		(`{"prompt_tokens":100,"completion_tokens":2,"prompt_tokens_details":{"cached_tokens":3,` +
+			`"ttl_30m_tokens":5,"ttl_12h_tokens":8}}}`,
+		`{"prompt_tokens":100,"completion_tokens":2,"prompt_tokens_details":{"cached_tokens":3,` +
 			`"cache_write_tokens":20,"cache_creation":{"ephemeral_5m_input_tokens":3,"ephemeral_1h_input_tokens":4}}` +
-			`,"input_tokens_details":{"cache_write_tokens_details":{"ttl_30m_tokens":5,"ttl_12h_tokens":8}}}`),
+			`,"input_tokens_details":{"cache_write_tokens_details":{"ttl_30m_tokens":5,"ttl_12h_tokens":8}}}`,
 	} {
 		detail := parseOpenAIStyleUsageNode(gjson.Parse(node))
 		if detail.CacheCreationTokens != 20 || detail.CacheCreation5mInputTokens != 3 ||
@@ -1507,16 +1507,16 @@ func TestRequestObservationsChargesNeedCompleteReportedSources(t *testing.T) {
 		},
 		{
 			name: "reported-search", provider: "claude", request: `{"tools":[{"type":"web_search_20250305"}]}`,
-			response: (`{"type":"message","stop_reason":"end_turn","usage":{` +
-				`"server_tool_use":{"web_search_requests":2}}}`),
+			response: `{"type":"message","stop_reason":"end_turn","usage":{` +
+				`"server_tool_use":{"web_search_requests":2}}}`,
 			reported: true, quantity: 2,
 		},
 		{
 			name: "free-code-with-reported-search", provider: "claude",
 			request: `{"tools":[{"type":"web_search_20260209"},{"type":"code_execution_20250825"}]}`,
-			response: ((`{"type":"message","stop_reason":"end_turn","usage":{` +
+			response: (`{"type":"message","stop_reason":"end_turn","usage":{` +
 				`"server_tool_use":{"web_search_requests":2,`) +
-				`"code_execution_requests":1}}}`),
+				`"code_execution_requests":1}}}`,
 			reported: true, quantity: 2,
 		},
 		{
@@ -1526,8 +1526,8 @@ func TestRequestObservationsChargesNeedCompleteReportedSources(t *testing.T) {
 		{
 			name: "code-without-duration", provider: "claude",
 			request: `{"tools":[{"type":"code_execution_20250825"}]}`,
-			response: (`{"type":"message","stop_reason":"end_turn","usage":{` +
-				`"server_tool_use":{"code_execution_requests":1}}}`),
+			response: `{"type":"message","stop_reason":"end_turn","usage":{` +
+				`"server_tool_use":{"code_execution_requests":1}}}`,
 		},
 		{
 			name: "incomplete", provider: "claude", request: `{}`,
@@ -1543,13 +1543,13 @@ func TestRequestObservationsChargesNeedCompleteReportedSources(t *testing.T) {
 		},
 		{
 			name: "undeclared-hosted-search", provider: "openai", request: `{}`,
-			response: (`{"type":"response.completed","response":{"output":[{` +
-				`"type":"web_search_call","status":"completed"}]}}`),
+			response: `{"type":"response.completed","response":{"output":[{` +
+				`"type":"web_search_call","status":"completed"}]}}`,
 		},
 		{
 			name: "undeclared-code", provider: "claude", request: `{}`,
-			response: (`{"type":"message","stop_reason":"end_turn","usage":{` +
-				`"server_tool_use":{"code_execution_requests":1}}}`),
+			response: `{"type":"message","stop_reason":"end_turn","usage":{` +
+				`"server_tool_use":{"code_execution_requests":1}}}`,
 		},
 		{
 			name: "meta-produced-images", provider: "meta",
@@ -1580,7 +1580,8 @@ func TestRequestObservationsChargesNeedCompleteReportedSources(t *testing.T) {
 				}
 				if test.quantity > 0 &&
 					(len(
-						got.BillingMetadata.Charges) != 1 || got.BillingMetadata.Charges[0].Quantity != test.quantity) {
+						got.BillingMetadata.Charges,
+					) != 1 || got.BillingMetadata.Charges[0].Quantity != test.quantity) {
 					t.Fatalf("charge quantities=%+v", got.BillingMetadata.Charges)
 				}
 			},
@@ -1769,20 +1770,20 @@ func TestRequestObservationsBillingRegionsRequireOfficialEndpoint(t *testing.T) 
 		{"xai", "https://api.x.ai/v1/responses", "global"}, {"xai", "https://us.api.x.ai/v1/responses", "us"},
 		{"xai", "https://proxy.example.test/us/responses", ""}, {
 			"vertex",
-			("https://us-central1-aiplatform.googleapis.com/v1/projects/example/locations/us-central1/publishers/" +
-				"google/models/example:generateContent"),
+			"https://us-central1-aiplatform.googleapis.com/v1/projects/example/locations/us-central1/publishers/" +
+				"google/models/example:generateContent",
 			"us-central1",
 		},
 		{
 			"vertex",
-			("https://aiplatform.googleapis.com/v1/projects/example/locations/us-central1/publishers/google/" +
-				"models/example:generateContent"),
+			"https://aiplatform.googleapis.com/v1/projects/example/locations/us-central1/publishers/google/" +
+				"models/example:generateContent",
 			"us-central1",
 		},
 		{
 			"vertex",
-			("https://us-central1.aiplatform.googleapis.com/v1/projects/example/locations/us-central1/publishers/" +
-				"google/models/example:generateContent"),
+			"https://us-central1.aiplatform.googleapis.com/v1/projects/example/locations/us-central1/publishers/" +
+				"google/models/example:generateContent",
 			"",
 		},
 		{

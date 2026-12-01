@@ -28,8 +28,8 @@ func TestConfigYAMLCatalogReplacementUsesPreparedTransaction(t *testing.T) {
 				root := t.TempDir()
 				path := filepath.Join(root, "config.yaml")
 				original := []byte("# retain original formatting\nport: 8317\ndebug: false\n")
-				aliasBlock := ("oauth-model-alias: {claude: [{name: catalog-model, alias: " +
-					"fresh-alias, force-mapping: true}]}\n")
+				aliasBlock := "oauth-model-alias: {claude: [{name: catalog-model, alias: " +
+					"fresh-alias, force-mapping: true}]}\n"
 				switch mode {
 				case "replace":
 					original = append(original, strings.Replace(aliasBlock, "fresh-alias", "legacy-yaml-alias", 1)...)

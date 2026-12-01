@@ -13,14 +13,14 @@ func TestVertexPartialArgumentsReassembleByPath(t *testing.T) {
 	var state VertexToolArguments
 	var deltas strings.Builder
 	for i, raw := range []string{
-		(`{"functionCall":{"id":"upstream","name":"lookup","partialArgs":[{"jsonPath":"$.query",` +
-			`"stringValue":"north \"","willContinue":true}],"willContinue":true}}`),
-		(`{"functionCall":{"partial_args":[{"json_path":"$.query","string_value":"gate\"","will_continue":true},{` +
+		`{"functionCall":{"id":"upstream","name":"lookup","partialArgs":[{"jsonPath":"$.query",` +
+			`"stringValue":"north \"","willContinue":true}],"willContinue":true}}`,
+		`{"functionCall":{"partial_args":[{"json_path":"$.query","string_value":"gate\"","will_continue":true},{` +
 			`"jsonPath":"$.items[2]","numberValue":"9007199254740993"},{"jsonPath":"$['\uD83D\uDE00']",` +
-			`"boolValue":false}],"will_continue":true}}`),
-		(`{"functionCall":{"name":"lookup","partialArgs":[{"jsonPath":"$.query"},{"jsonPath":"$.items[0]",` +
+			`"boolValue":false}],"will_continue":true}}`,
+		`{"functionCall":{"name":"lookup","partialArgs":[{"jsonPath":"$.query"},{"jsonPath":"$.items[0]",` +
 			`"nullValue":null},{"jsonPath":"$.items[1]","numberValue":0},{"jsonPath":"$['a.b']","stringValue":"ok"}]` +
-			`,"willContinue":true}}`),
+			`,"willContinue":true}}`,
 		`{"functionCall":{}}`,
 	} {
 		state.NextFrame()
@@ -59,14 +59,14 @@ func TestVertexPartialArgumentsIdentityAndBounds(t *testing.T) {
 		{"partial-shape", `{"functionCall":{"name":"lookup","partialArgs":{}}}`, errVertexArguments},
 		{
 			"unfinished-value",
-			(`{"functionCall":{"name":"lookup","partialArgs":[{"jsonPath":"$.q","stringValue":"value",` +
-				`"willContinue":true}]}}`),
+			`{"functionCall":{"name":"lookup","partialArgs":[{"jsonPath":"$.q","stringValue":"value",` +
+				`"willContinue":true}]}}`,
 			errVertexUnclosed,
 		},
 		{
 			"duplicate-value",
-			(`{"functionCall":{"name":"lookup","partialArgs":[{"jsonPath":"$.n","numberValue":0},{` +
-				`"jsonPath":"$.n","numberValue":1}]}}`),
+			`{"functionCall":{"name":"lookup","partialArgs":[{"jsonPath":"$.n","numberValue":0},{` +
+				`"jsonPath":"$.n","numberValue":1}]}}`,
 			errVertexArguments,
 		},
 		{
@@ -97,8 +97,8 @@ func TestVertexPartialArgumentsIdentityAndBounds(t *testing.T) {
 			}{{0, "first", "a"}, {0, "second", "b"}, {1, "first", "a"}} {
 				part := gjson.Parse(
 					fmt.Sprintf(
-						(`{"functionCall":{"id":%q,"name":"lookup","partialArgs":[{"jsonPath":"$.%s",` +
-							`"stringValue":"start-","willContinue":true}],"willContinue":true}}`),
+						`{"functionCall":{"id":%q,"name":"lookup","partialArgs":[{"jsonPath":"$.%s",`+
+							`"stringValue":"start-","willContinue":true}],"willContinue":true}}`,
 						tc.id, tc.key,
 					),
 				)
@@ -107,7 +107,9 @@ func TestVertexPartialArgumentsIdentityAndBounds(t *testing.T) {
 				}
 			}
 			state.NextFrame()
-			if _, _, _, _, err := state.Push(0, gjson.Parse(`{"functionCall":{}}`)); !errors.Is(err, errVertexIdentity) {
+			if _, _, _, _, err := state.Push(0, gjson.Parse(`{"functionCall":{}}`)); !errors.Is(
+				err, errVertexIdentity,
+			) {
 				t.Fatalf("ambiguous empty continuation error = %v", err)
 			}
 			for _, tc := range []struct {

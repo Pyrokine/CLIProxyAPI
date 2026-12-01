@@ -43,8 +43,8 @@ func TestCodexCatalogRefreshRespectsPersistedVersion(t *testing.T) {
 	const original = (`{"type":"codex","access_token":"synthetic-expired-access",` +
 		`"refresh_token":"synthetic-outgoing-grant",`) +
 		`"id_token":"synthetic-existing-id","expired":"2000-01-01T00:00:00Z","extension":{"number":9007199254740993}}`
-	const replacement = (`{"type":"codex","access_token":"synthetic-newer-access",` +
-		`"refresh_token":"synthetic-newer-grant"}`)
+	const replacement = `{"type":"codex","access_token":"synthetic-newer-access",` +
+		`"refresh_token":"synthetic-newer-grant"}`
 	const refreshed = `{"access_token":"synthetic-renewed-access",` +
 		`"refresh_token":"synthetic-rotated-grant","expires_in":3600}`
 	for _, stage := range []string{"none", "before send", "in flight", "removed in flight"} {

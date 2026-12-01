@@ -72,9 +72,9 @@ func TestGeminiNativeSchemaKeepsReferencesAndConjunctions(t *testing.T) {
 func TestGeminiLegacyReferenceLimits(t *testing.T) {
 	t.Run(
 		"recursive", func(t *testing.T) {
-			const input = ((`{"$ref":"#/$defs/node","$defs":{"node":{"type":"object",` +
+			const input = (`{"$ref":"#/$defs/node","$defs":{"node":{"type":"object",` +
 				`"properties":{"kind":{"type":"string"},`) +
-				`"next":{"$ref":"#/$defs/node"}}}}}`)
+				`"next":{"$ref":"#/$defs/node"}}}}}`
 			result := gjson.Parse(CleanJSONSchemaForGeminiResponse(input))
 			if result.Get("properties.kind.type").String() != "string" ||
 				result.Get("properties.next.type").String() != "object" ||
@@ -105,9 +105,9 @@ func TestGeminiLegacyReferenceLimits(t *testing.T) {
 	)
 	t.Run(
 		"byte budget", func(t *testing.T) {
-			const prefix = ((`{"type":"object","properties":{"value":{"$ref":"#/$defs/large"}},` +
+			const prefix = (`{"type":"object","properties":{"value":{"$ref":"#/$defs/large"}},` +
 				`"$defs":{"large":{"type":"string",`) +
-				`"description":"`)
+				`"description":"`
 			input := prefix + strings.Repeat("x", maxLegacyRefBytes) + `"}}}`
 			result := gjson.Parse(CleanJSONSchemaForGeminiResponse(input)).Get("properties.value")
 			if result.Get("type").String() != "string" || result.Get("description").String() != "See: large" {

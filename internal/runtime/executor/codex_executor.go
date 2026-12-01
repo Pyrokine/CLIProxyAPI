@@ -503,6 +503,26 @@ func codexInputHasValidReasoningEncryptedContent(body []byte) bool {
 	return false
 }
 
+func replayToolCallIndex(input []gjson.Result) (calls, outputs map[string]bool) {
+	calls = make(map[string]bool)
+	outputs = make(map[string]bool)
+	for _, inputItem := range input {
+		itemType := strings.TrimSpace(inputItem.Get("type").String())
+		if itemType == "function_call_output" || itemType == "custom_tool_call_output" {
+			callID := strings.TrimSpace(inputItem.Get("call_id").String())
+			if callID != "" {
+				for _, candidate := range codexReplayComparableCallIDs(callID) {
+					outputs[candidate] = true
+				}
+			}
+		}
+		for _, key := range codexReplayToolCallKeys(inputItem) {
+			calls[key] = true
+		}
+	}
+	return calls, outputs
+}
+
 func filterCodexReasoningReplayItemsForInput(body []byte, items [][]byte) [][]byte {
 	input := gjson.GetBytes(body, "input")
 	if !input.IsArray() {
@@ -510,22 +530,7 @@ func filterCodexReasoningReplayItemsForInput(body []byte, items [][]byte) [][]by
 	}
 
 	hasInputReasoning := codexInputHasValidReasoningEncryptedContent(body)
-	existingCalls := make(map[string]bool)
-	existingOutputs := make(map[string]bool)
-	for _, inputItem := range input.Array() {
-		itemType := strings.TrimSpace(inputItem.Get("type").String())
-		if itemType == "function_call_output" || itemType == "custom_tool_call_output" {
-			callID := strings.TrimSpace(inputItem.Get("call_id").String())
-			if callID != "" {
-				for _, candidate := range codexReplayComparableCallIDs(callID) {
-					existingOutputs[candidate] = true
-				}
-			}
-		}
-		for _, key := range codexReplayToolCallKeys(inputItem) {
-			existingCalls[key] = true
-		}
-	}
+	existingCalls, existingOutputs := replayToolCallIndex(input.Array())
 
 	filtered := make([][]byte, 0, len(items))
 	for _, item := range items {
@@ -959,15 +964,54 @@ func (e *codexExecutor) Execute(
 	if codexPublicImageResponsesRequest(req, opts) {
 		return e.executeDirectOpenAIImage(ctx, auth, req, opts, "/responses")
 	}
-	ctx, baseModel, apiKey, baseURL, err := e.codexResponsesRoute(ctx, auth, req, opts)
-	if err != nil {
-		return resp, err
-	}
-	ctx, err = prepareCodexCompaction(ctx, auth, &req, &opts, baseModel, baseURL, apiKey)
+	ctx, baseModel, apiKey, baseURL, err := e.prepareCodexResponsesRoute(ctx, auth, &req, &opts)
 	if err != nil {
 		return resp, err
 	}
 	return e.executeResponse(ctx, auth, req, opts, baseModel, apiKey, baseURL)
+}
+
+func (e *codexExecutor) prepareCodexResponsesRoute(
+	ctx context.Context, auth *cliproxyauth.Auth, req *cliproxyexecutor.Request, opts *cliproxyexecutor.Options,
+) (context.Context, string, string, string, error) {
+	ctx, baseModel, apiKey, baseURL, err := e.codexResponsesRoute(ctx, auth, *req, *opts)
+	if err != nil {
+		return ctx, "", "", "", err
+	}
+	ctx, err = prepareCodexCompaction(ctx, auth, req, opts, baseModel, baseURL, apiKey)
+	return ctx, baseModel, apiKey, baseURL, err
+}
+
+func (e *codexExecutor) prepareCodexResponsesHTTPRequest(
+	ctx context.Context,
+	auth *cliproxyauth.Auth,
+	req cliproxyexecutor.Request,
+	opts cliproxyexecutor.Options,
+	baseURL, apiKey string,
+	originalPayload, body []byte,
+	reporter *usageReporter,
+) (*http.Request, []byte, codexIdentityConfuseState, error) {
+	url := strings.TrimSuffix(baseURL, "/") + "/responses"
+	httpReq, body, identityState, err := e.cacheHelper(
+		ctx, opts.SourceFormat, url, auth, req, originalPayload, body, nil, opts.Headers,
+	)
+	if err != nil {
+		return nil, nil, codexIdentityConfuseState{}, err
+	}
+	reporter.setTranslatedReasoningEffort(body, sdktranslator.FormatCodex.String())
+	e.applyResponseHeaders(httpReq, auth, apiKey, true, body, &identityState, opts)
+	if codexNativeResponsesRoute(ctx, auth, baseURL) {
+		if err := validateCodexHostedImages(
+			body, httpReq.Header, gjson.GetBytes(body, "model").Str, e.cfg,
+		); err != nil {
+			return nil, nil, codexIdentityConfuseState{}, err
+		}
+	}
+	if err := e.compressCodexHTTPRequest(httpReq, body); err != nil {
+		return nil, nil, codexIdentityConfuseState{}, err
+	}
+	recordUpstreamRequest(ctx, e.cfg, url, httpReq.Header.Clone(), body, e.Identifier(), auth)
+	return httpReq, body, identityState, nil
 }
 
 func (e *codexExecutor) executeResponse(
@@ -1001,28 +1045,14 @@ func (e *codexExecutor) executeResponse(
 		return resp, errReplay
 	}
 
-	url := strings.TrimSuffix(baseURL, "/") + "/responses"
 	httpClient := e.codexResponseHTTPClient(ctx, auth)
-	httpReq, upstreamBody, identityState, errReq := e.cacheHelper(
-		ctx, from, url, auth, req, originalPayload, body, nil, opts.Headers,
+	httpReq, upstreamBody, identityState, err := e.prepareCodexResponsesHTTPRequest(
+		ctx, auth, req, opts, baseURL, apiKey, originalPayload, body, reporter,
 	)
-	if errReq != nil {
-		return resp, errReq
-	}
-	body = upstreamBody
-	reporter.setTranslatedReasoningEffort(body, to.String())
-	e.applyResponseHeaders(httpReq, auth, apiKey, true, body, &identityState, opts)
-	if codexNativeResponsesRoute(ctx, auth, baseURL) {
-		if err := validateCodexHostedImages(
-			body, httpReq.Header, gjson.GetBytes(body, "model").Str, e.cfg,
-		); err != nil {
-			return resp, err
-		}
-	}
-	if err := e.compressCodexHTTPRequest(httpReq, body); err != nil {
+	if err != nil {
 		return resp, err
 	}
-	recordUpstreamRequest(ctx, e.cfg, url, httpReq.Header.Clone(), upstreamBody, e.Identifier(), auth)
+	body = upstreamBody
 	httpResp, errDo := doCodexResponsesRequest(httpClient, httpReq)
 	if errDo != nil {
 		recordAPIResponseError(ctx, e.cfg, errDo, httpResp)
@@ -1203,12 +1233,7 @@ func (e *codexExecutor) executeCompact(
 	req cliproxyexecutor.Request,
 	opts cliproxyexecutor.Options,
 ) (resp cliproxyexecutor.Response, err error) {
-	ctx, baseModel, apiKey, baseURL, err := e.codexResponsesRoute(ctx, auth, req, opts)
-	if err != nil {
-		return resp, err
-	}
-
-	ctx, err = prepareCodexCompaction(ctx, auth, &req, &opts, baseModel, baseURL, apiKey)
+	ctx, baseModel, apiKey, baseURL, err := e.prepareCodexResponsesRoute(ctx, auth, &req, &opts)
 	if err != nil {
 		return resp, err
 	}
@@ -1220,21 +1245,9 @@ func (e *codexExecutor) executeCompact(
 
 	from := opts.SourceFormat
 	to := sdktranslator.FromString("openai-response")
-	isCompat := helps.APIKeyModelIsCompat(req)
-	originalPayloadSource := req.Payload
-	if len(opts.OriginalRequest) > 0 {
-		originalPayloadSource = opts.OriginalRequest
-	}
-	originalPayload := originalPayloadSource
-	originalTranslated, body, err := helps.TranslateRequestPairWithAPIKeyModelCompatibilityChecked(
-		ctx, opts.Headers, e.cfg, from, to, baseModel, originalPayload, req.Payload, false, isCompat, &req,
-	)
-	if err != nil {
-		return resp, err
-	}
-
-	body, err = helps.ApplyThinkingWithSourcePayload(
-		body, req.Payload, originalPayloadSource, req.Model, from.String(), to.String(), e.Identifier(), req,
+	originalPayload := originalRequestPayload(req, opts)
+	originalTranslated, body, err := translateRequestPairWithThinking(
+		ctx, e.cfg, &req, opts, to, baseModel, e.Identifier(), false, helps.APIKeyModelIsCompat(req),
 	)
 	if err != nil {
 		return resp, err
@@ -1267,15 +1280,8 @@ func (e *codexExecutor) executeCompact(
 		return resp, err
 	}
 	recordUpstreamRequest(ctx, e.cfg, url, httpReq.Header.Clone(), upstreamBody, e.Identifier(), auth)
-	httpClient := e.codexResponseHTTPClient(ctx, auth)
-	httpResp, err := doCodexResponsesRequest(httpClient, httpReq)
+	httpResp, err := e.sendCodexResponsesRequest(ctx, auth, httpReq)
 	if err != nil {
-		recordAPIResponseError(ctx, e.cfg, err, httpResp)
-		return resp, err
-	}
-	recordAPIResponseMetadata(ctx, e.cfg, httpResp.StatusCode, httpResp.Header.Clone(), httpResp)
-	if err = decodeCodexHTTPResponse(httpResp); err != nil {
-		recordAPIResponseError(ctx, e.cfg, err, httpResp)
 		return resp, err
 	}
 	defer func() {
@@ -1340,12 +1346,7 @@ func (e *codexExecutor) ExecuteStream(
 	if codexPublicImageResponsesRequest(req, opts) {
 		return e.executeDirectOpenAIImageStream(ctx, auth, req, opts, "/responses")
 	}
-	ctx, baseModel, apiKey, baseURL, err := e.codexResponsesRoute(ctx, auth, req, opts)
-	if err != nil {
-		return resp, err
-	}
-
-	ctx, err = prepareCodexCompaction(ctx, auth, &req, &opts, baseModel, baseURL, apiKey)
+	ctx, baseModel, apiKey, baseURL, err := e.prepareCodexResponsesRoute(ctx, auth, &req, &opts)
 	if err != nil {
 		return resp, err
 	}
@@ -1380,37 +1381,16 @@ func (e *codexExecutor) ExecuteStream(
 	}
 	isGrokClient := grokbuild.IsGrokClientContext(ctx, opts.Headers)
 
-	url := strings.TrimSuffix(baseURL, "/") + "/responses"
-	httpReq, upstreamBody, identityState, err := e.cacheHelper(
-		ctx, from, url, auth, req, originalPayload, body, nil, opts.Headers,
+	httpReq, upstreamBody, identityState, err := e.prepareCodexResponsesHTTPRequest(
+		ctx, auth, req, opts, baseURL, apiKey, originalPayload, body, reporter,
 	)
 	if err != nil {
 		return nil, err
 	}
 	body = upstreamBody
-	reporter.setTranslatedReasoningEffort(body, to.String())
-	e.applyResponseHeaders(httpReq, auth, apiKey, true, body, &identityState, opts)
-	if codexNativeResponsesRoute(ctx, auth, baseURL) {
-		if err := validateCodexHostedImages(
-			body, httpReq.Header, gjson.GetBytes(body, "model").Str, e.cfg,
-		); err != nil {
-			return nil, err
-		}
-	}
-	if err := e.compressCodexHTTPRequest(httpReq, body); err != nil {
-		return resp, err
-	}
-	recordUpstreamRequest(ctx, e.cfg, url, httpReq.Header.Clone(), upstreamBody, e.Identifier(), auth)
 
-	httpClient := e.codexResponseHTTPClient(ctx, auth)
-	httpResp, err := doCodexResponsesRequest(httpClient, httpReq)
+	httpResp, err := e.sendCodexResponsesRequest(ctx, auth, httpReq)
 	if err != nil {
-		recordAPIResponseError(ctx, e.cfg, err, httpResp)
-		return nil, err
-	}
-	recordAPIResponseMetadata(ctx, e.cfg, httpResp.StatusCode, httpResp.Header.Clone(), httpResp)
-	if err = decodeCodexHTTPResponse(httpResp); err != nil {
-		recordAPIResponseError(ctx, e.cfg, err, httpResp)
 		return nil, err
 	}
 	if httpResp.StatusCode < 200 || httpResp.StatusCode >= 300 {

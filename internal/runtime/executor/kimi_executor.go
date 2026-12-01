@@ -170,13 +170,10 @@ func (e *KimiExecutor) prepareKimiRequest(
 			return nil, fmt.Errorf("kimi executor: failed to set stream_options in payload: %w", err)
 		}
 	}
-	requestedModel := payloadRequestedModel(opts, req.Model)
-	body = applyPayloadConfigWithRequest(
-		e.cfg, baseModel, to.String(), from.String(), "", body, originalTranslated, requestedModel,
-		payloadRequestPath(opts), opts.Headers, e.Identifier(),
+	body, err = applyOpenAIChatPayloadConfig(
+		e.cfg, auth, &req, opts, baseModel, e.Identifier(), body, originalTranslated,
 	)
-
-	if err := bindFinalModelContext(&req, auth, opts, gjson.GetBytes(body, "model").String()); err != nil {
+	if err != nil {
 		return nil, err
 	}
 	body, err = normalizeKimiMessages(body)
@@ -249,21 +246,10 @@ func (e *KimiExecutor) Execute(
 		recordAPIResponseError(ctx, e.cfg, err, httpResp)
 		return resp, err
 	}
-	defer func() {
-		if errClose := httpResp.Body.Close(); errClose != nil {
-			log.Errorf("kimi executor: close response body error: %v", errClose)
-		}
-	}()
+	defer closeKimiResponseBody(httpResp.Body)
 	recordAPIResponseMetadata(ctx, e.cfg, httpResp.StatusCode, httpResp.Header.Clone(), httpResp)
 	if httpResp.StatusCode < 200 || httpResp.StatusCode >= 300 {
-		b, _ := io.ReadAll(io.LimitReader(httpResp.Body, 50<<20))
-		appendAPIResponseChunk(ctx, e.cfg, b)
-		logWithRequestID(ctx).Debugf(
-			"request error, error status: %d, error message: %s", httpResp.StatusCode,
-			summarizeErrorBody(httpResp.Header.Get("Content-Type"), b),
-		)
-		err = newUpstreamStatusErr(httpResp.StatusCode, b, httpResp.Header)
-		return resp, err
+		return resp, e.readKimiHTTPError(ctx, httpResp)
 	}
 	data, err := io.ReadAll(io.LimitReader(httpResp.Body, 50<<20))
 	if err != nil {
@@ -354,18 +340,7 @@ func (e *KimiExecutor) ExecuteStream(
 	go func() {
 		defer close(out)
 		var streamUsage streamUsageBuffer
-		defer func() {
-			if errStream := scannerOrContextError(ctx, nil); errStream != nil {
-				recordAPIResponseError(ctx, e.cfg, errStream)
-				reporter.publishFailureWithDetail(ctx, streamUsage.detail, errStream)
-			} else {
-				streamUsage.publish(ctx, reporter)
-				reporter.ensurePublished(ctx)
-			}
-			if errClose := httpResp.Body.Close(); errClose != nil {
-				log.Errorf("kimi executor: close response body error: %v", errClose)
-			}
-		}()
+		defer e.finishKimiStream(ctx, reporter, &streamUsage, httpResp.Body)
 		scanner := bufio.NewScanner(httpResp.Body)
 		scanner.Buffer(nil, 1_048_576) // 1MB
 		var param any
@@ -403,9 +378,7 @@ func (e *KimiExecutor) ExecuteStream(
 			}
 		}
 		if errScan := markResponseStarted(scanner.Err()); errScan != nil {
-			recordAPIResponseError(ctx, e.cfg, errScan)
-			reporter.publishFailureWithDetail(ctx, streamUsage.detail, errScan)
-			_ = sendStreamChunk(ctx, out, cliproxyexecutor.StreamChunk{Err: errScan})
+			sendOpenAIChatStreamError(ctx, e.cfg, out, reporter, &streamUsage, errScan)
 			return
 		}
 		doneChunks := sdktranslator.TranslateStream(
@@ -709,6 +682,50 @@ func (e *KimiExecutor) prepareKimiResponsesRequest(
 	return body, httpReq, nil
 }
 
+func (e *KimiExecutor) readKimiHTTPError(ctx context.Context, resp *http.Response) error {
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 50<<20))
+	appendAPIResponseChunk(ctx, e.cfg, body)
+	logWithRequestID(ctx).Debugf(
+		"request error, error status: %d, error message: %s", resp.StatusCode,
+		summarizeErrorBody(resp.Header.Get("Content-Type"), body),
+	)
+	return newUpstreamStatusErr(resp.StatusCode, body, resp.Header)
+}
+
+func closeKimiResponseBody(body io.Closer) {
+	if err := body.Close(); err != nil {
+		log.Errorf("kimi executor: close response body error: %v", err)
+	}
+}
+
+func (e *KimiExecutor) finishKimiStream(
+	ctx context.Context, reporter *usageReporter, streamUsage *streamUsageBuffer, body io.Closer,
+) {
+	if err := scannerOrContextError(ctx, nil); err != nil {
+		recordAPIResponseError(ctx, e.cfg, err)
+		reporter.publishFailureWithDetail(ctx, streamUsage.detail, err)
+	} else {
+		streamUsage.publish(ctx, reporter)
+		reporter.ensurePublished(ctx)
+	}
+	closeKimiResponseBody(body)
+}
+
+func (e *KimiExecutor) sendKimiResponsesRequest(
+	ctx context.Context, auth *cliproxyauth.Auth, httpReq *http.Request, reporter *usageReporter, compaction bool,
+) (*http.Response, error) {
+	httpClient := reporter.trackHTTPClient(newProxyAwareHTTPClient(ctx, e.cfg, auth, 0))
+	if compaction {
+		httpClient.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	}
+	httpResp, err := httpClient.Do(httpReq)
+	if err != nil {
+		recordAPIResponseError(ctx, e.cfg, err, httpResp)
+		return nil, err
+	}
+	return httpResp, nil
+}
+
 func (e *KimiExecutor) executeResponses(
 	ctx context.Context,
 	auth *cliproxyauth.Auth,
@@ -738,31 +755,14 @@ func (e *KimiExecutor) executeResponses(
 		return resp, err
 	}
 
-	httpClient := reporter.trackHTTPClient(newProxyAwareHTTPClient(ctx, e.cfg, auth, 0))
-	if compaction != nil {
-		httpClient.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-	}
-	httpResp, err := httpClient.Do(httpReq)
+	httpResp, err := e.sendKimiResponsesRequest(ctx, auth, httpReq, reporter, compaction != nil)
 	if err != nil {
-		recordAPIResponseError(ctx, e.cfg, err, httpResp)
 		return resp, err
 	}
-	defer func() {
-		if errClose := httpResp.Body.Close(); errClose != nil {
-			log.Errorf("kimi executor: close response body error: %v", errClose)
-		}
-	}()
+	defer closeKimiResponseBody(httpResp.Body)
 	recordAPIResponseMetadata(ctx, e.cfg, httpResp.StatusCode, httpResp.Header.Clone(), httpResp)
 	if httpResp.StatusCode < 200 || httpResp.StatusCode >= 300 {
-		data, _ := io.ReadAll(io.LimitReader(httpResp.Body, 50<<20))
-		appendAPIResponseChunk(ctx, e.cfg, data)
-		logWithRequestID(ctx).Debugf(
-			"request error, error status: %d, error message: %s",
-			httpResp.StatusCode,
-			summarizeErrorBody(httpResp.Header.Get("Content-Type"), data),
-		)
-		err = newUpstreamStatusErr(httpResp.StatusCode, data, httpResp.Header)
-		return resp, err
+		return resp, e.readKimiHTTPError(ctx, httpResp)
 	}
 
 	const responseLimit = 50 << 20
@@ -877,13 +877,8 @@ func (e *KimiExecutor) executeResponsesStream(
 		return nil, err
 	}
 
-	httpClient := reporter.trackHTTPClient(newProxyAwareHTTPClient(ctx, e.cfg, auth, 0))
-	if compaction != nil {
-		httpClient.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-	}
-	httpResp, err := httpClient.Do(httpReq)
+	httpResp, err := e.sendKimiResponsesRequest(ctx, auth, httpReq, reporter, compaction != nil)
 	if err != nil {
-		recordAPIResponseError(ctx, e.cfg, err, httpResp)
 		return nil, err
 	}
 	recordAPIResponseMetadata(ctx, e.cfg, httpResp.StatusCode, httpResp.Header.Clone(), httpResp)
@@ -906,18 +901,7 @@ func (e *KimiExecutor) executeResponsesStream(
 	go func() {
 		defer close(out)
 		var streamUsage streamUsageBuffer
-		defer func() {
-			if errStream := scannerOrContextError(ctx, nil); errStream != nil {
-				recordAPIResponseError(ctx, e.cfg, errStream)
-				reporter.publishFailureWithDetail(ctx, streamUsage.detail, errStream)
-			} else {
-				streamUsage.publish(ctx, reporter)
-				reporter.ensurePublished(ctx)
-			}
-			if errClose := httpResp.Body.Close(); errClose != nil {
-				log.Errorf("kimi executor: close response body error: %v", errClose)
-			}
-		}()
+		defer e.finishKimiStream(ctx, reporter, &streamUsage, httpResp.Body)
 
 		scanner := bufio.NewScanner(httpResp.Body)
 		scanner.Buffer(nil, 50<<20)

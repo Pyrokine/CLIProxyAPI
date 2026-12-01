@@ -117,8 +117,8 @@ func TestTranslatedClaudeInputEstimateReachesHTTPConsumers(t *testing.T) {
 						implementation, model = NewAntigravityExecutor(cfg), "gemini-2.5-flash"
 					}
 					request, opts := claudeInputEstimateRequest(model, explicitOriginal)
-					const finalFormat = (`{"type":"json_schema","schema":{"type":"object","properties":{` +
-						`"answer":{"type":"string"}}}}`)
+					const finalFormat = `{"type":"json_schema","schema":{"type":"object","properties":{` +
+						`"answer":{"type":"string"}}}}`
 					wantInitial := int64(13)
 					if provider == "codex" && explicitOriginal {
 						cfg.Payload.OverrideRaw = []config.PayloadRule{

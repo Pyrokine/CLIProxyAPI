@@ -293,12 +293,21 @@ func (state *claudeAdvisorRequestState) recordResponse(ctx context.Context, data
 			state.ObserveClaudeSSELine(line)
 		}
 	} else {
-		message := gjson.ParseBytes(data)
-		if message.Get("type").String() != "message" || message.Get("id").String() == "" ||
-			message.Get("stop_reason").String() == "" || !message.Get("content").IsArray() || !gjson.ValidBytes(data) {
+		content := completeClaudeResponseContent(data)
+		if !content.Exists() {
 			return
 		}
-		state.observeContent(message.Get("content"))
+		state.observeContent(content)
 	}
 	state.FinishClaudeStream(claudeStreamOutcomeComplete)
+}
+
+func completeClaudeResponseContent(data []byte) gjson.Result {
+	message := gjson.ParseBytes(data)
+	content := message.Get("content")
+	if message.Get("type").String() != "message" || message.Get("id").String() == "" ||
+		message.Get("stop_reason").String() == "" || !content.IsArray() || !gjson.ValidBytes(data) {
+		return gjson.Result{}
+	}
+	return content
 }

@@ -55,10 +55,12 @@ func TestModernizedSQLBuildersPreserveExactStatements(t *testing.T) {
 			)
 		}
 		where := strings.Join(clauses, " AND ")
-		want.WriteString(fmt.Sprintf(
-			"UPDATE summary_bucket SET %s WHERE %s; DELETE FROM summary_bucket WHERE requests=0 AND %s;",
-			strings.Join(updates, ","), where, where,
-		))
+		want.WriteString(
+			fmt.Sprintf(
+				"UPDATE summary_bucket SET %s WHERE %s; DELETE FROM summary_bucket WHERE requests=0 AND %s;",
+				strings.Join(updates, ","), where, where,
+			),
+		)
 	}
 	if got := summaryDeleteSQL(); got != want.String() {
 		t.Fatalf("summary delete statement changed:\n%s\nwant:\n%s", got, want.String())
@@ -68,18 +70,22 @@ func TestModernizedSQLBuildersPreserveExactStatements(t *testing.T) {
 func TestEventFieldsCostUpdateAvoidsIdentityIndexWrites(t *testing.T) {
 	store := openTestStore(t)
 	var triggerSQL string
-	if err := store.db.QueryRow(("SELECT sql FROM sqlite_master WHERE type='trigger' AND " +
-		"name='event_fields_cost_update'")).Scan(&triggerSQL); err != nil {
+	if err := store.db.QueryRow(
+		"SELECT sql FROM sqlite_master WHERE type='trigger' AND " +
+			"name='event_fields_cost_update'",
+	).Scan(&triggerSQL); err != nil {
 		t.Fatal(err)
 	}
-	want := (("UPDATE event_fields SET cost_micro=NEW.cost_micro," +
+	want := ("UPDATE event_fields SET cost_micro=NEW.cost_micro," +
 		"cost_status=NEW.cost_status,cost_reason=NEW.cost_reason ") +
-		"WHERE id=NEW.id;")
+		"WHERE id=NEW.id;"
 	if !strings.Contains(triggerSQL, want) {
 		t.Fatalf("cost trigger updates more than derived costs: %s", triggerSQL)
 	}
-	if err := store.db.QueryRow(("SELECT sql FROM sqlite_master WHERE type='trigger' AND " +
-		"name='event_fields_core_update'")).Scan(&triggerSQL); err != nil {
+	if err := store.db.QueryRow(
+		"SELECT sql FROM sqlite_master WHERE type='trigger' AND " +
+			"name='event_fields_core_update'",
+	).Scan(&triggerSQL); err != nil {
 		t.Fatal(err)
 	}
 	if header, _, _ := strings.Cut(triggerSQL, " BEGIN "); strings.Contains(

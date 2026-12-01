@@ -15,10 +15,10 @@ func TestResponsesTerminalMessagesPreservesDeliveredParts(t *testing.T) {
 		`{"type":"message","id":"b","content":[{"type":"output_text","text":"terminal text"}]}]}}`
 	var tracker ResponsesTerminalMessages
 	for _, frame := range []string{
-		(`{"type":"response.output_text.delta","item_id":"a","content_index":0,"delta":"partially",` +
-			`"sequence_number":10}`),
-		(`{"type":"response.content_part.added","item_id":"a","content_index":1,"part":{"type":"refusal"},` +
-			`"sequence_number":11}`),
+		`{"type":"response.output_text.delta","item_id":"a","content_index":0,"delta":"partially",` +
+			`"sequence_number":10}`,
+		`{"type":"response.content_part.added","item_id":"a","content_index":1,"part":{"type":"refusal"},` +
+			`"sequence_number":11}`,
 		`{"type":"response.refusal.delta","item_id":"a","content_index":1,"delta":""}`,
 		`{"type":"response.output_item.done","output_index":2,"item":{"type":"message","id":"old"}}`,
 	} {
@@ -73,8 +73,8 @@ func TestResponsesTerminalMessagesUsesExplicitAddresses(t *testing.T) {
 		},
 		{
 			"explicit position zero",
-			(`{"type":"response.content_part.done","output_index":0,"content_index":0,"part":{` +
-				`"type":"output_text","text":"received"}}`),
+			`{"type":"response.content_part.done","output_index":0,"content_index":0,"part":{` +
+				`"type":"output_text","text":"received"}}`,
 			`,"id":"a"`, false,
 		},
 		{
@@ -121,8 +121,8 @@ func TestResponsesTerminalMessagesRejectsUnsupportedEventsAndOutput(t *testing.T
 		`{"type":"response.failed","response":{"output":[` + message + `]}}`,
 		`{"type":"response.completed","response":{"status":"in_progress","output":[` + message + `]}}`,
 		`{"type":"response.completed","response":{"output":` + message + `}}`,
-		(`{"type":"response.completed","response":{"output":[{"type":"message","content":{"type":"refusal",` +
-			`"refusal":"not a part array"}}]}}`),
+		`{"type":"response.completed","response":{"output":[{"type":"message","content":{"type":"refusal",` +
+			`"refusal":"not a part array"}}]}}`,
 		`{"type":"response.completed","response":{"output":[{"type":"custom_tool_call","name":"tool"}]}}`,
 		`{"type":"response.incomplete","response":{"status":"incomplete","output":[]}}`,
 	} {

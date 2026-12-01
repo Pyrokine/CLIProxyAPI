@@ -109,8 +109,8 @@ func AlignClaudeToolResults(content gjson.Result, toolUseIDs []string) gjson.Res
 	return alignToolResults(content, toolUseIDs, "type", "tool_result", "tool_use_id")
 }
 
-// AlignGeminiFunctionResponses 按调用 ID 排列结果，保留文本、图片和未匹配结果的位置
-func AlignGeminiFunctionResponses(parts gjson.Result, toolUseIDs []string) gjson.Result {
+// alignGeminiFunctionResponses 按调用 ID 排列结果，保留文本、图片和未匹配结果的位置
+func alignGeminiFunctionResponses(parts gjson.Result, toolUseIDs []string) gjson.Result {
 	return alignToolResults(parts, toolUseIDs, "functionResponse", "", "functionResponse.id")
 }
 
@@ -277,4 +277,38 @@ func claudeMessageContentParts(content gjson.Result) [][]byte {
 		},
 	)
 	return parts
+}
+
+// AlignClaudeGeminiUserRun merges adjacent content and pairs tool results to the preceding model turn.
+func AlignClaudeGeminiUserRun(contents [][]byte, start int, pendingToolUseIDs []string) [][]byte {
+	merged := MergeAdjacentGeminiContents(contents[start:])
+	if len(merged) > 0 {
+		parts := alignGeminiFunctionResponses(gjson.GetBytes(merged[0], "parts"), pendingToolUseIDs)
+		merged[0], _ = sjson.SetRawBytes(merged[0], "parts", []byte(parts.Raw))
+	}
+	return append(contents[:start], merged...)
+}
+
+// ClaudeGeminiMessageRole maps Claude message roles to the Gemini conversation roles.
+func ClaudeGeminiMessageRole(role string) string {
+	switch role {
+	case "assistant":
+		return "model"
+	case "system", "developer":
+		return "user"
+	default:
+		return role
+	}
+}
+
+// ClaudeGeminiFunctionCall builds a Gemini tool call from validated object arguments.
+func ClaudeGeminiFunctionCall(name, id, args, signature string) []byte {
+	part := []byte(`{"thoughtSignature":"","functionCall":{"name":"","args":{}}}`)
+	part, _ = sjson.SetBytes(part, "thoughtSignature", signature)
+	part, _ = sjson.SetBytes(part, "functionCall.name", name)
+	if id != "" {
+		part, _ = sjson.SetBytes(part, "functionCall.id", id)
+	}
+	part, _ = sjson.SetRawBytes(part, "functionCall.args", []byte(args))
+	return part
 }

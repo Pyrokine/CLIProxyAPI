@@ -45,12 +45,12 @@ func useXAIManagementTransport(t *testing.T, fixtures map[string]xaiManagementFi
 			var payload string
 			switch req.URL.Path {
 			case "/.well-known/openid-configuration":
-				payload = (`{"device_authorization_endpoint":"https://auth.x.ai/device","token_endpoint":"https://` +
-					`auth.x.ai/token"}`)
+				payload = `{"device_authorization_endpoint":"https://auth.x.ai/device","token_endpoint":"https://` +
+					`auth.x.ai/token"}`
 			case "/device":
-				payload = ((`{"device_code":"fixture","user_code":"fixture",` +
+				payload = (`{"device_code":"fixture","user_code":"fixture",` +
 					`"verification_uri":"https://auth.x.ai/verify",`) +
-					`"expires_in":15}`)
+					`"expires_in":15}`
 			case "/token":
 				if fixture.release != nil {
 					select {
@@ -241,8 +241,8 @@ func TestXAIManagementTargetedReloginChecksOwnerAndVersion(t *testing.T) {
 				dir := t.TempDir()
 				path := filepath.Join(dir, name)
 				original := []byte(fmt.Sprintf(
-					(`{"type":"xai","auth_kind":"oauth","sub":%q,"email":%q,"access_token":"synthetic-before",` +
-						`"disabled":true,"prefix":"old"}`),
+					`{"type":"xai","auth_kind":"oauth","sub":%q,"email":%q,"access_token":"synthetic-before",`+
+						`"disabled":true,"prefix":"old"}`,
 					test.oldSubject,
 					email,
 				))

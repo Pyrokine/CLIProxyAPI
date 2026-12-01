@@ -23,15 +23,15 @@ GLM CODING PLAN 是专为AI编码打造的订阅套餐，每月最低仅需20元
 <table>
 <tbody>
 <tr>
-<td style="width:180px"><a href="https://www.packyapi.com/register?aff=cliproxyapi">
-<img src="./assets/packycode.png" alt="PackyCode" style="width:150px"></a></td>
+<td style="width:180px;"><a href="https://www.packyapi.com/register?aff=cliproxyapi">
+<img src="./assets/packycode.png" alt="PackyCode" style="width:150px;"></a></td>
 <td>感谢 PackyCode 对本项目的赞助！PackyCode 是一家可靠高效的 API 中转服务商，提供 Claude Code、Codex、Gemini 等多种服务的中转；PackyCode
 为本软件用户提供了特别优惠：使用
 <a href="https://www.packyapi.com/register?aff=cliproxyapi">此链接</a>注册，并在充值时输入 "cliproxyapi" 优惠码即可享受九折优惠</td>
 </tr>
 <tr>
-<td style="width:180px"><a href="https://www.aicodemirror.com/register?invitecode=TJNAIF">
-<img src="./assets/aicodemirror.png" alt="AICodeMirror" style="width:150px"></a></td>
+<td style="width:180px;"><a href="https://www.aicodemirror.com/register?invitecode=TJNAIF">
+<img src="./assets/aicodemirror.png" alt="AICodeMirror" style="width:150px;"></a></td>
 <td>感谢 AICodeMirror 赞助了本项目！AICodeMirror 提供 Claude Code / Codex / Gemini CLI 官方高稳定中转服务，支持企业级高并发、极速开票、7×24 专属技术支持；
 Claude Code / Codex / Gemini 官方渠道低至 3.8 / 0.2 / 0.9 折，充值更有折上折！AICodeMirror 为 CLIProxyAPI 的用户提供了特别福利，通过
 <a href="https://www.aicodemirror.com/register?invitecode=TJNAIF">此链接</a>注册的用户，可享受首充 8 折，企业客户最高可享 7.5 折！</td>
@@ -90,7 +90,7 @@ systemd 自更新在替换程序前暂停新推理，HTTP 上传和 SSE 响应�
 等待最长两分钟，超时后恢复接收并报告更新失败，现有流继续执行；暂停期间管理与健康查询保持可用，新推理收到 503 和
 `Retry-After`
 
-更新固定目标版本、完整 commit SHA、程序 SHA-256、OS/architecture 与更新协议标识，候选程序必须支持当前暂停恢复协议，旧协议发布物在安装前拒绝，上一版本仍可作为受控回滚备份
+更新固定目标版本、完整 commit SHA、程序 SHA-256、OS/architecture 与更新协议标识，候选程序必须支持当前暂停恢复协议，旧协议发布物在安装前拒绝，上一个版本仍可作为受控回滚备份
 安装前再次确认当前进程已完成等待，确认后持续暂停接收直到安装、验活或恢复结束，新进程在开始监听前恢复安装阶段的暂停
 Guard 最长运行五分钟，服务核实 guard 已退出且重启任务已结束后恢复接收，查询 systemd 状态失败时保留暂停；状态数据库不可用时同样暂停接收，修复持久化后重启服务
 
@@ -164,6 +164,19 @@ go build ./cmd/server
 ```
 
 发布候选验证还会执行 race detector、Staticcheck v0.8.2、govulncheck v1.9.0，以及 Linux AMD64 和 ARM64 的 `CGO_ENABLED=0` 构建
+
+### 格式化改动文件
+
+Go 文件使用 SDK 自带的 `gofmt`。JSON、YAML、Markdown 等文件使用仓库固定版本的 Prettier，通过 `npm ci` 安装：
+
+```bash
+gofmt -w cmd/server/main.go
+npm ci
+npm run format -- config.example.yaml
+npm run format:check -- config.example.yaml
+```
+
+编辑器使用项目的 `node_modules/prettier`，与命令行共用版本和规则。Go 的构建和测试继续使用 Go 工具链
 
 ## 版本与发布行为
 

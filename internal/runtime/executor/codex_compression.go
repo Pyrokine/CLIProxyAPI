@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strings"
 
+	cliproxyauth "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/executor"
 	"github.com/klauspost/compress/zstd"
 )
@@ -45,6 +46,22 @@ func doCodexResponsesRequest(client *http.Client, req *http.Request) (*http.Resp
 		return resp, codexRequestOutcomeUnknown{err}
 	}
 	return resp, err
+}
+
+func (e *codexExecutor) sendCodexResponsesRequest(
+	ctx context.Context, auth *cliproxyauth.Auth, req *http.Request,
+) (*http.Response, error) {
+	resp, err := doCodexResponsesRequest(e.codexResponseHTTPClient(ctx, auth), req)
+	if err != nil {
+		recordAPIResponseError(ctx, e.cfg, err, resp)
+		return nil, err
+	}
+	recordAPIResponseMetadata(ctx, e.cfg, resp.StatusCode, resp.Header.Clone(), resp)
+	if err := decodeCodexHTTPResponse(resp); err != nil {
+		recordAPIResponseError(ctx, e.cfg, err, resp)
+		return nil, err
+	}
+	return resp, nil
 }
 
 type codexRequestOutcomeUnknown struct{ error }

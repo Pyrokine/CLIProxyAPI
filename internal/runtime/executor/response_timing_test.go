@@ -94,8 +94,8 @@ func TestResponseTokenEvents(t *testing.T) {
 		},
 		{
 			"responses empty reasoning item",
-			(`{"type":"response.output_item.done","item":{"type":"reasoning","summary":[{"text":7},{"text":" \n"}` +
-				`],"encrypted_content":"metadata"}}`),
+			`{"type":"response.output_item.done","item":{"type":"reasoning","summary":[{"text":7},{"text":" \n"}` +
+				`],"encrypted_content":"metadata"}}`,
 			false,
 		},
 		{

@@ -171,12 +171,11 @@ func (state *claudeWebSearchReplay) recordResponse(ctx context.Context, data []b
 			state.ObserveClaudeSSELine(line)
 		}
 	} else {
-		message := gjson.ParseBytes(data)
-		if message.Get("type").String() != "message" || message.Get("id").String() == "" ||
-			message.Get("stop_reason").String() == "" || !message.Get("content").IsArray() || !gjson.ValidBytes(data) {
+		content := completeClaudeResponseContent(data)
+		if !content.Exists() {
 			return
 		}
-		for _, block := range message.Get("content").Array() {
+		for _, block := range content.Array() {
 			state.observe(block)
 		}
 	}

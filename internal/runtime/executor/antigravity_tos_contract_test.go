@@ -22,10 +22,10 @@ import (
 	"github.com/Pyrokine/CLIProxyAPI/v6/sdk/translator"
 )
 
-const fixtureAntigravityTOSDenied = ((`{"error":{"code":403,"status":"PERMISSION_DENIED",` +
+const fixtureAntigravityTOSDenied = (`{"error":{"code":403,"status":"PERMISSION_DENIED",` +
 	`"message":"synthetic private message","details":[{`) +
 	`"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"TOS_VIOLATION","metadata":{"appeal_url":"https://` +
-	`synthetic.invalid/appeal?proof=private"}}]}}`)
+	`synthetic.invalid/appeal?proof=private"}}]}}`
 
 func registerAntigravityTOSFixture(t *testing.T, base string, cfg *config.Config) (
 	*coreauth.Manager,
@@ -294,9 +294,9 @@ func TestAntigravityTOSHomeOwnsCredential(t *testing.T) {
 func TestAntigravityTOSDoesNotOverwriteFileReplacedBeforeWatcher(t *testing.T) {
 	cfg := &config.Config{Antigravity: config.AntigravityConfig{TOSPauseWindow: "1m"}}
 	manager, _, credential := registerAntigravityTOSFixture(t, "", cfg)
-	const replacement = ((`{"type":"antigravity","access_token":"replacement-access",` +
+	const replacement = (`{"type":"antigravity","access_token":"replacement-access",` +
 		`"refresh_token":"replacement-grant",`) +
-		`"project_id":"synthetic"}`)
+		`"project_id":"synthetic"}`
 	path := credential.Attributes[coreauth.AttributePath]
 	transport := antigravityCountTokensRoundTripFunc(
 		func(req *http.Request) (*http.Response, error) {

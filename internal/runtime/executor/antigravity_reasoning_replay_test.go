@@ -84,11 +84,11 @@ func TestClearAntigravityReasoningReplayOnInvalidSignatureKeepsNewGeneration(t *
 func TestAntigravityReasoningReplayAssemblesToolArgumentsBeforeCaching(t *testing.T) {
 	internalcache.ClearAntigravityReasoningReplayCache()
 	t.Cleanup(internalcache.ClearAntigravityReasoningReplayCache)
-	const first = (`{"response":{"candidates":[{"content":{"parts":[{"functionCall":{"name":"lookup","id":"one",` +
-		`"partialArgs":[{"jsonPath":"$.q","stringValue":"north ","willContinue":true}],"willContinue":true}}]}}]}}`)
-	const last = (`{"response":{"candidates":[{"content":{"parts":[{"functionCall":{"id":"one","partialArgs":[{` +
+	const first = `{"response":{"candidates":[{"content":{"parts":[{"functionCall":{"name":"lookup","id":"one",` +
+		`"partialArgs":[{"jsonPath":"$.q","stringValue":"north ","willContinue":true}],"willContinue":true}}]}}]}}`
+	const last = `{"response":{"candidates":[{"content":{"parts":[{"functionCall":{"id":"one","partialArgs":[{` +
 		`"jsonPath":"$.q","stringValue":"gate"}],"willContinue":false}},{"functionCall":{"name":"lookup","id":"two",` +
-		`"args":{"q":"south gate"}}}]},"finishReason":"STOP"}]}}`)
+		`"args":{"q":"south gate"}}}]},"finishReason":"STOP"}]}}`
 	const premature = `{"response":{"candidates":[{"finishReason":"STOP"}]}}`
 	for i, terminal := range []string{last, premature} {
 		scope := antigravityReasoningReplayScope{
@@ -2206,6 +2206,26 @@ func TestAntigravityReplayToolCallKeysUsesNativeFunctionCallID(t *testing.T) {
 	}
 }
 
+func TestRestoreAntigravityFunctionResponseReplayIdentityHonorsWindow(t *testing.T) {
+	const content = `{"parts":[{"functionResponse":{"id":"stable","name":"unknown"}}]}`
+	payload := []byte(`{"request":{"contents":[` + content + "," + content + "," + content + `]}}`)
+	out := restoreAntigravityFunctionResponseReplayIdentity(payload, "stable", "native", "Read", 1, 2)
+	turns := gjson.GetBytes(out, "request.contents").Array()
+	if len(turns) != 3 {
+		t.Fatalf("got %d contents, want 3", len(turns))
+	}
+	for i, turn := range turns {
+		id, name := "stable", "unknown"
+		if i == 1 {
+			id, name = "native", "Read"
+		}
+		response := turn.Get("parts.0.functionResponse")
+		if response.Get("id").String() != id || response.Get("name").String() != name {
+			t.Fatalf("content %d response = %s, want id %q and name %q", i, response.Raw, id, name)
+		}
+	}
+}
+
 func TestAntigravityRequestHasMatchingFunctionResponseWhitespaceCallID(t *testing.T) {
 	item := gjson.Parse(`{"call_id":" "}`)
 	if !antigravityRequestHasMatchingFunctionResponse(nil, item) {
@@ -3265,8 +3285,8 @@ func TestPrepareAntigravityGeminiReasoningReplayDegradesAndDeletesReplayThatBrea
 					t.Fatal("pairing-breaking replay generation was not conditionally deleted")
 				}
 
-				fragment := (`{"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"next",` +
-					`"thoughtSignature":"completed-test-signature"}]}`)
+				fragment := `{"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"next",` +
+					`"thoughtSignature":"completed-test-signature"}]}`
 				cacheAntigravityReasoningReplayFromResponse(ctx, scope, out, []byte(fragment+`}]}}`))
 				if _, found := internalcache.GetAntigravityReasoningReplayItems(model, sessionKey); found {
 					t.Fatal("incomplete response published replay history")

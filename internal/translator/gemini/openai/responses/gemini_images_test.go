@@ -10,12 +10,12 @@ import (
 	"github.com/tidwall/gjson"
 )
 
-const nanoBananaImageResponse = ((`{"responseId":"banana","modelVersion":"gemini-nano-banana-2.1",` +
+const nanoBananaImageResponse = (`{"responseId":"banana","modelVersion":"gemini-nano-banana-2.1",` +
 	`"candidates":[{"index":0,"content":{`) +
 	`"role":"model","parts":[{"text":"before"},{"inlineData":{"mimeType":"image/webp","data":"QUFB"},` +
 	`"thoughtSignature":"EgYKBAECAwQ="},{"text":"after"},{"inline_data":{"mime_type":"image/png","data":"QkJC"},` +
 	`"thought_signature":"EgYKBAEGBwg="}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":3,` +
-	`"candidatesTokenCount":5,"totalTokenCount":8}}`)
+	`"candidatesTokenCount":5,"totalTokenCount":8}}`
 
 func TestNanoBanana21ResponsesImagesAndReplay(t *testing.T) {
 	request := []byte(`{"model":"gemini-nano-banana-2.1","input":"draw"}`)
@@ -37,8 +37,8 @@ func TestNanoBanana21ResponsesImagesAndReplay(t *testing.T) {
 		t.Fatalf("image output lost: %s", response)
 	}
 	replay := []byte(fmt.Sprintf(
-		(`{"model":"gemini-nano-banana-2.1","input":[%s,%s,{"role":"user","content":[{"type":"input_text",` +
-			`"text":"edit"}]}]}`),
+		`{"model":"gemini-nano-banana-2.1","input":[%s,%s,{"role":"user","content":[{"type":"input_text",`+
+			`"text":"edit"}]}]}`,
 		images[0].Raw,
 		images[1].Raw,
 	))

@@ -126,9 +126,9 @@ func TestCopilotDirectoryExactVariantRoute(t *testing.T) {
 				}
 				token := strings.TrimPrefix(req.Header.Get("Authorization"), "Bearer ")
 				if req.Method == http.MethodGet && req.URL.Path == "/models" {
-					const baseEntry = ((`{"id":"gpt-6.2-sol","supported_endpoints":["/chat/` +
+					const baseEntry = (`{"id":"gpt-6.2-sol","supported_endpoints":["/chat/` +
 						`completions"],"capabilities":{`) +
-						`"supports":{"reasoning_effort":["low","medium","high"]}}}`)
+						`"supports":{"reasoning_effort":["low","medium","high"]}}}`
 					if token == "fixture-base-only" {
 						return copilotTestResponse(req, `{"data":[`+baseEntry+`]}`), nil
 					}
@@ -166,8 +166,8 @@ func TestCopilotDirectoryExactVariantRoute(t *testing.T) {
 					}
 					return copilotTestResponse(
 						req,
-						(`{"id":"resp_exact","status":"completed","output":[{"type":"message","role":"assistant",` +
-							`"content":[{"type":"output_text","text":"exact"}]}]}`),
+						`{"id":"resp_exact","status":"completed","output":[{"type":"message","role":"assistant",`+
+							`"content":[{"type":"output_text","text":"exact"}]}]}`,
 					), nil
 				case copilot.ChatEndpoint:
 					baseCalls++
@@ -277,8 +277,8 @@ func TestCopilotRefreshVerifiesAccountAndLeavesOldRouteUnusable(t *testing.T) {
 				case "/copilot_internal/v2/token":
 					return copilotTestResponse(
 						req, fmt.Sprintf(
-							(`{"token":"new-inference","expires_at":%d,"endpoints":{"api":"https://`+
-								`api.enterprise.githubcopilot.com"}}`),
+							`{"token":"new-inference","expires_at":%d,"endpoints":{"api":"https://`+
+								`api.enterprise.githubcopilot.com"}}`,
 							time.Now().Add(time.Hour).Unix(),
 						),
 					), nil
@@ -315,23 +315,23 @@ func TestCopilotExecutesOnlySelectedProviderRoutes(t *testing.T) {
 		{
 			"chat", "gemini-4-argon", copilot.ChatEndpoint, translator.FormatOpenAI,
 			`{"messages":[{"role":"user","content":"hello"}]}`,
-			(`{"choices":[{"message":{"role":"assistant","content":"hello-chat"}}],"usage":{"prompt_tokens":3,` +
-				`"completion_tokens":4}}`),
+			`{"choices":[{"message":{"role":"assistant","content":"hello-chat"}}],"usage":{"prompt_tokens":3,` +
+				`"completion_tokens":4}}`,
 			"hello-chat",
 		},
 		{
 			"messages", "claude-sonnet-5.5", copilot.MessagesEndpoint, translator.FormatClaude,
 			`{"messages":[{"role":"user","content":"hello"}],"max_tokens":500}`,
-			(`{"type":"message","content":[{"type":"text","text":"hello-messages"}],"usage":{"input_tokens":3,` +
-				`"output_tokens":4}}`),
+			`{"type":"message","content":[{"type":"text","text":"hello-messages"}],"usage":{"input_tokens":3,` +
+				`"output_tokens":4}}`,
 			"hello-messages",
 		},
 		{
 			"responses-to-chat", "gpt-6.2-sol", copilot.ResponsesEndpoint, translator.FormatOpenAI,
 			`{"messages":[{"role":"user","content":"hello"}]}`,
-			(`{"id":"resp_1","status":"completed","object":"response","output":[{"type":"message",` +
+			`{"id":"resp_1","status":"completed","object":"response","output":[{"type":"message",` +
 				`"role":"assistant","content":[{"type":"output_text","text":"hello-responses"}]}],"usage":{` +
-				`"input_tokens":3,"output_tokens":4}}`),
+				`"input_tokens":3,"output_tokens":4}}`,
 			"hello-responses",
 		},
 	} {
@@ -442,9 +442,9 @@ func TestCopilotStreamCommitsContinuationOnlyAfterDelivery(t *testing.T) {
 			func(req *http.Request) (*http.Response, error) {
 				return copilotTestResponse(
 					req,
-					("data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_fixture\"," +
-						"\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":3,\"output_tokens\":4}}}" +
-						"\n\n"),
+					"data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_fixture\","+
+						"\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":3,\"output_tokens\":4}}}"+
+						"\n\n",
 				), nil
 			},
 		),
@@ -629,20 +629,20 @@ func TestCopilotStreamRetainsObservedUsageOnFailure(t *testing.T) {
 	}{
 		{
 			"truncated",
-			(`{"type":"response.in_progress","response":{"model":"gpt-6.2-sol","usage":{"input_tokens":7,` +
-				`"output_tokens":5,"total_tokens":12}}}`),
+			`{"type":"response.in_progress","response":{"model":"gpt-6.2-sol","usage":{"input_tokens":7,` +
+				`"output_tokens":5,"total_tokens":12}}}`,
 			true,
 		},
 		{
 			"failed",
-			(`{"type":"response.failed","response":{"model":"gpt-6.2-sol","error":{"code":"rate_limit_exceeded"},` +
-				`"usage":{"input_tokens":7,"output_tokens":5,"total_tokens":12}}}`),
+			`{"type":"response.failed","response":{"model":"gpt-6.2-sol","error":{"code":"rate_limit_exceeded"},` +
+				`"usage":{"input_tokens":7,"output_tokens":5,"total_tokens":12}}}`,
 			true,
 		},
 		{
 			"incomplete",
-			(`{"type":"response.incomplete","response":{"model":"gpt-6.2-sol","status":"incomplete","output":[],` +
-				`"usage":{"input_tokens":7,"output_tokens":5,"total_tokens":12}}}`),
+			`{"type":"response.incomplete","response":{"model":"gpt-6.2-sol","status":"incomplete","output":[],` +
+				`"usage":{"input_tokens":7,"output_tokens":5,"total_tokens":12}}}`,
 			false,
 		},
 	} {

@@ -102,8 +102,8 @@ func TestVertexOAuthOpenAPICatalogAndRuntimeConfigReload(t *testing.T) {
 				switch req.URL.String() {
 				case "https://oauth2.googleapis.com/token":
 					body = `{"access_token":"fixture-service-token","expires_in":3600}`
-				case ("https://us-central1-aiplatform.googleapis.com/v1/projects/fixture-project/locations/" +
-					"us-central1/endpoints/openapi/chat/completions"):
+				case "https://us-central1-aiplatform.googleapis.com/v1/projects/fixture-project/locations/" +
+					"us-central1/endpoints/openapi/chat/completions":
 					payload, err := io.ReadAll(req.Body)
 					if err != nil || gjson.GetBytes(payload, "model").String() != "fixture/exact-001" ||
 						req.Header.Get(

@@ -124,21 +124,15 @@ func (e *DevinExecutor) Execute(
 	opts cliproxyexecutor.Options,
 ) (resp cliproxyexecutor.Response, err error) {
 	opts.OriginalRequest = originalRequestPayload(req, opts)
-	compaction, err := prepareDevinCompaction(ctx, auth, &req, &opts)
-	if err != nil {
-		return resp, err
-	}
-	prepared, err := e.prepareDevinRequest(ctx, auth, req, opts, false, compaction)
+	prepared, compaction, err := e.prepareDevinExecution(ctx, auth, &req, &opts, false)
 	if err != nil {
 		return resp, err
 	}
 	ctx = prepared.reporter.withContext(ctx)
 	defer prepared.reporter.trackFailure(ctx, &err)
 
-	httpClient := prepared.reporter.trackHTTPClient(newDevinHTTPClient(ctx, e.cfg, auth, 0))
-	httpResp, err := httpClient.Do(prepared.httpReq)
+	httpResp, err := e.sendDevinRequest(ctx, auth, prepared)
 	if err != nil {
-		recordAPIResponseError(ctx, e.cfg, err, httpResp)
 		return resp, err
 	}
 	defer func() {
@@ -260,21 +254,15 @@ func (e *DevinExecutor) ExecuteStream(
 		}
 		return streamResponsesCompaction(result)
 	}
-	compaction, err := prepareDevinCompaction(ctx, auth, &req, &opts)
-	if err != nil {
-		return nil, err
-	}
-	prepared, err := e.prepareDevinRequest(ctx, auth, req, opts, true, compaction)
+	prepared, _, err := e.prepareDevinExecution(ctx, auth, &req, &opts, true)
 	if err != nil {
 		return nil, err
 	}
 	ctx = prepared.reporter.withContext(ctx)
 	defer prepared.reporter.trackFailure(ctx, &err)
 
-	httpClient := prepared.reporter.trackHTTPClient(newDevinHTTPClient(ctx, e.cfg, auth, 0))
-	httpResp, err := httpClient.Do(prepared.httpReq)
+	httpResp, err := e.sendDevinRequest(ctx, auth, prepared)
 	if err != nil {
-		recordAPIResponseError(ctx, e.cfg, err, httpResp)
 		return nil, err
 	}
 	recordAPIResponseMetadata(ctx, e.cfg, httpResp.StatusCode, httpResp.Header.Clone(), httpResp)
@@ -325,6 +313,32 @@ func (e *DevinExecutor) ExecuteStream(
 		Headers: httpResp.Header.Clone(),
 		Chunks:  out,
 	}, nil
+}
+
+func (e *DevinExecutor) prepareDevinExecution(
+	ctx context.Context,
+	auth *cliproxyauth.Auth,
+	req *cliproxyexecutor.Request,
+	opts *cliproxyexecutor.Options,
+	stream bool,
+) (*devinPreparedRequest, *devinCompaction, error) {
+	compaction, err := prepareDevinCompaction(ctx, auth, req, opts)
+	if err != nil {
+		return nil, nil, err
+	}
+	prepared, err := e.prepareDevinRequest(ctx, auth, *req, *opts, stream, compaction)
+	return prepared, compaction, err
+}
+
+func (e *DevinExecutor) sendDevinRequest(
+	ctx context.Context, auth *cliproxyauth.Auth, prepared *devinPreparedRequest,
+) (*http.Response, error) {
+	httpClient := prepared.reporter.trackHTTPClient(newDevinHTTPClient(ctx, e.cfg, auth, 0))
+	httpResp, err := httpClient.Do(prepared.httpReq)
+	if err != nil {
+		recordAPIResponseError(ctx, e.cfg, err, httpResp)
+	}
+	return httpResp, err
 }
 
 func (e *DevinExecutor) prepareDevinRequest(

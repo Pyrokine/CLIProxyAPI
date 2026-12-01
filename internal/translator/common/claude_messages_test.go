@@ -179,7 +179,7 @@ func TestAlignGeminiFunctionResponsesPreservesOtherSlots(t *testing.T) {
 		{"functionResponse":{"id":"call.a","name":"first","response":{"result":"dot"}}}
 	]`,
 	)
-	aligned := AlignGeminiFunctionResponses(parts, []string{"call.a", "missing", "call_a"})
+	aligned := alignGeminiFunctionResponses(parts, []string{"call.a", "missing", "call_a"})
 	for path, want := range map[string]string{
 		"0.functionResponse.id":                   "call.a",
 		"0.functionResponse.response.result":      "dot",

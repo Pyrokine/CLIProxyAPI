@@ -1,9 +1,7 @@
 package responses
 
 import (
-	"crypto/sha256"
 	"encoding/base64"
-	"encoding/hex"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -43,7 +41,7 @@ func deriveClaudeResponsesUserID(root gjson.Result, modelName string) string {
 	}
 	if seed == "" {
 		if input := root.Get("input"); input.Type == gjson.String {
-			if text := stableResponsesMessageText(input); text != "" {
+			if text := translatorcommon.ClaudeIdentityText(input); text != "" {
 				seed = "content\x00" + text
 			}
 		}
@@ -55,47 +53,13 @@ func deriveClaudeResponsesUserID(root gjson.Result, modelName string) string {
 			if role != "user" {
 				continue
 			}
-			if text := stableResponsesMessageText(item.Get("content")); text != "" {
+			if text := translatorcommon.ClaudeIdentityText(item.Get("content")); text != "" {
 				seed = "content\x00" + text
 				break
 			}
 		}
 	}
-	if seed == "" {
-		seed = "model\x00" + strings.TrimSpace(modelName)
-		for _, path := range []string{"instructions", "system"} {
-			if value := root.Get(path); value.Exists() {
-				seed += "\x00" + path + "\x00" + value.Raw
-			}
-		}
-	}
-	if strings.Trim(seed, "\x00") == "model" {
-		return "unknown"
-	}
-	sum := sha256.Sum256([]byte(seed))
-	return hex.EncodeToString(sum[:])
-}
-
-func stableResponsesMessageText(content gjson.Result) string {
-	if content.Type == gjson.String {
-		return strings.TrimSpace(content.String())
-	}
-	if !content.IsArray() {
-		return ""
-	}
-	var texts []string
-	content.ForEach(
-		func(_, part gjson.Result) bool {
-			switch part.Get("type").String() {
-			case "text", "input_text", "output_text":
-				if text := strings.TrimSpace(part.Get("text").String()); text != "" {
-					texts = append(texts, text)
-				}
-			}
-			return true
-		},
-	)
-	return strings.Join(texts, "\n")
+	return translatorcommon.ClaudeFallbackUserID(root, modelName, seed)
 }
 
 func dropUnsupportedClaudeAssistantPrefill(modelName string, messages [][]byte) [][]byte {
@@ -430,15 +394,7 @@ func normalizeCodexAgentMessages(payload []byte) []byte {
 				}
 				partPath := itemPath + ".content." + strconv.Itoa(partIndex)
 				var err error
-				updated, err = sjson.SetBytes(updated, partPath+".type", "input_text")
-				if err != nil {
-					return payload
-				}
-				updated, err = sjson.SetBytes(updated, partPath+".text", encrypted.String())
-				if err != nil {
-					return payload
-				}
-				updated, err = sjson.DeleteBytes(updated, partPath+".encrypted_content")
+				updated, err = util.NormalizeCodexAgentTextPart(updated, partPath, encrypted.String())
 				if err != nil {
 					return payload
 				}

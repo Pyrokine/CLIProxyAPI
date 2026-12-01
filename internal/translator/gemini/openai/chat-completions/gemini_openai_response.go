@@ -261,7 +261,8 @@ func convertGeminiResponseToOpenAI(
 								p.FunctionIndex[candidateIndex]++
 							}
 							wireName, callID := functionCallResult.Get(
-								"name").String(), translatorcommon.GeminiToolCallID(functionCallResult)
+								"name",
+							).String(), translatorcommon.GeminiToolCallID(functionCallResult)
 							args := functionCallResult.Get("args").Raw
 							if native {
 								if started {
@@ -296,36 +297,17 @@ func convertGeminiResponseToOpenAI(
 								template, "choices.0.delta.tool_calls.-1", functionCallTemplate,
 							)
 						} else if inlineDataResult.Exists() && !partResult.Get("thought").Bool() {
-							data := inlineDataResult.Get("data").String()
-							if data == "" {
+							imageURL := translatorcommon.GeminiInlineImageURL(inlineDataResult)
+							if imageURL == "" {
 								continue
 							}
-							mimeType := inlineDataResult.Get("mimeType").String()
-							if mimeType == "" {
-								mimeType = inlineDataResult.Get("mime_type").String()
-							}
-							if mimeType == "" {
-								mimeType = "image/png"
-							}
-							imageURL := fmt.Sprintf("data:%s;base64,%s", mimeType, data)
 							imagesResult := gjson.GetBytes(template, "choices.0.delta.images")
 							if !imagesResult.Exists() || !imagesResult.IsArray() {
 								template, _ = sjson.SetRawBytes(template, "choices.0.delta.images", []byte(`[]`))
 							}
 							imageIndex := p.ImageIndex[candidateIndex]
 							p.ImageIndex[candidateIndex]++
-							imagePayload := []byte(`{"type":"image_url","image_url":{"url":""}}`)
-							imagePayload, _ = sjson.SetBytes(imagePayload, "index", imageIndex)
-							imagePayload, _ = sjson.SetBytes(imagePayload, "image_url.url", imageURL)
-							signature := partResult.Get("thoughtSignature").String()
-							if signature == "" {
-								signature = partResult.Get("thought_signature").String()
-							}
-							if signature != "" {
-								imagePayload, _ = sjson.SetBytes(
-									imagePayload, "extra_content.google.thought_signature", signature,
-								)
-							}
+							imagePayload := translatorcommon.GeminiChatImage(partResult, imageURL, imageIndex)
 							setAssistantRole()
 							template, _ = sjson.SetRawBytes(template, "choices.0.delta.images.-1", imagePayload)
 						}
@@ -535,16 +517,7 @@ func ConvertGeminiResponseToOpenAINonStream(
 								choiceTemplate, "message.tool_calls.-1", functionCallItemTemplate,
 							)
 						} else if inlineDataResult.Exists() && !partResult.Get("thought").Bool() {
-							data := inlineDataResult.Get("data").String()
-							if data != "" {
-								mimeType := inlineDataResult.Get("mimeType").String()
-								if mimeType == "" {
-									mimeType = inlineDataResult.Get("mime_type").String()
-								}
-								if mimeType == "" {
-									mimeType = "image/png"
-								}
-								imageURL := fmt.Sprintf("data:%s;base64,%s", mimeType, data)
+							if imageURL := translatorcommon.GeminiInlineImageURL(inlineDataResult); imageURL != "" {
 								imagesResult := gjson.GetBytes(choiceTemplate, "message.images")
 								if !imagesResult.Exists() || !imagesResult.IsArray() {
 									choiceTemplate, _ = sjson.SetRawBytes(
@@ -552,18 +525,7 @@ func ConvertGeminiResponseToOpenAINonStream(
 									)
 								}
 								imageIndex := len(gjson.GetBytes(choiceTemplate, "message.images").Array())
-								imagePayload := []byte(`{"type":"image_url","image_url":{"url":""}}`)
-								imagePayload, _ = sjson.SetBytes(imagePayload, "index", imageIndex)
-								imagePayload, _ = sjson.SetBytes(imagePayload, "image_url.url", imageURL)
-								signature := partResult.Get("thoughtSignature").String()
-								if signature == "" {
-									signature = partResult.Get("thought_signature").String()
-								}
-								if signature != "" {
-									imagePayload, _ = sjson.SetBytes(
-										imagePayload, "extra_content.google.thought_signature", signature,
-									)
-								}
+								imagePayload := translatorcommon.GeminiChatImage(partResult, imageURL, imageIndex)
 								choiceTemplate, _ = sjson.SetRawBytes(choiceTemplate, "message.images.-1", imagePayload)
 							}
 						}

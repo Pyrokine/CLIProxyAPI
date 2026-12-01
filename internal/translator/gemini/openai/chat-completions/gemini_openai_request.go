@@ -67,15 +67,7 @@ func convertOpenAIRequestToGeminiChecked(modelName string, inputRawJSON []byte, 
 	out = thinking.ApplyGoogleChatThinkingFallback(out, rawJSON, thinking.GeminiDirectPrefix)
 
 	// Temperature/top_p/top_k
-	if tr := gjson.GetBytes(rawJSON, "temperature"); tr.Exists() && tr.Type == gjson.Number {
-		out, _ = sjson.SetBytes(out, "generationConfig.temperature", tr.Num)
-	}
-	if tpr := gjson.GetBytes(rawJSON, "top_p"); tpr.Exists() && tpr.Type == gjson.Number {
-		out, _ = sjson.SetBytes(out, "generationConfig.topP", tpr.Num)
-	}
-	if tkr := gjson.GetBytes(rawJSON, "top_k"); tkr.Exists() && tkr.Type == gjson.Number {
-		out, _ = sjson.SetBytes(out, "generationConfig.topK", tkr.Num)
-	}
+	out = translatorcommon.CopyGeminiSampling(out, rawJSON, "generationConfig")
 
 	// OpenAI max_tokens / max_completion_tokens -> Gemini generationConfig.maxOutputTokens
 	if mt := gjson.GetBytes(rawJSON, "max_tokens"); mt.Exists() && mt.Type == gjson.Number {
@@ -163,32 +155,9 @@ func convertOpenAIRequestToGeminiChecked(modelName string, inputRawJSON []byte, 
 
 			if (role == "system" || role == "developer") && len(arr) > 1 && !isDemotedSystem {
 				// system -> systemInstruction as a user message style
-				if content.Type == gjson.String {
-					out, _ = sjson.SetBytes(out, "systemInstruction.role", "user")
-					out, _ = sjson.SetBytes(
-						out, fmt.Sprintf("systemInstruction.parts.%d.text", systemPartIndex), content.String(),
-					)
-					systemPartIndex++
-				} else if content.IsObject() && content.Get("type").String() == "text" {
-					out, _ = sjson.SetBytes(out, "systemInstruction.role", "user")
-					out, _ = sjson.SetBytes(
-						out, fmt.Sprintf("systemInstruction.parts.%d.text", systemPartIndex),
-						content.Get("text").String(),
-					)
-					systemPartIndex++
-				} else if content.IsArray() {
-					contents := content.Array()
-					if len(contents) > 0 {
-						out, _ = sjson.SetBytes(out, "systemInstruction.role", "user")
-						for j := range contents {
-							out, _ = sjson.SetBytes(
-								out, fmt.Sprintf("systemInstruction.parts.%d.text", systemPartIndex),
-								contents[j].Get("text").String(),
-							)
-							systemPartIndex++
-						}
-					}
-				}
+				out, systemPartIndex = translatorcommon.AppendGeminiChatSystemInstruction(
+					out, "systemInstruction", content, systemPartIndex,
+				)
 			} else if role == "user" || role == "system" || role == "developer" {
 				// Build single user content node to avoid splitting into multiple contents
 				node := []byte(`{"role":"user","parts":[]}`)
@@ -295,19 +264,7 @@ func convertOpenAIRequestToGeminiChecked(modelName string, inputRawJSON []byte, 
 				}
 				out, _ = sjson.SetRawBytes(out, "contents.-1", node)
 			} else if role == "assistant" {
-				node := []byte(`{"role":"model","parts":[]}`)
-				p := 0
-				if reasoningContent := m.Get("reasoning_content"); reasoningContent.Type ==
-					gjson.String &&
-					reasoningContent.String() !=
-						"" {
-					node, _ = sjson.SetBytes(node, "parts."+itoa(p)+".text", reasoningContent.String())
-					node, _ = sjson.SetBytes(node, "parts."+itoa(p)+".thought", true)
-					node, _ = sjson.SetBytes(
-						node, "parts."+itoa(p)+".thoughtSignature", geminiFunctionThoughtSignature,
-					)
-					p++
-				}
+				node, p := translatorcommon.GeminiChatModelContent(m.Get("reasoning_content"))
 				if content.Type == gjson.String && content.String() != "" {
 					// Assistant text -> single model content
 					node, _ = sjson.SetBytes(node, "parts.-1.text", content.String())
@@ -332,7 +289,8 @@ func convertOpenAIRequestToGeminiChecked(modelName string, inputRawJSON []byte, 
 							node, _ = sjson.SetBytes(node, "parts."+itoa(p)+".inlineData.mime_type", mediaType)
 							node, _ = sjson.SetBytes(node, "parts."+itoa(p)+".inlineData.data", data)
 							if thoughtSignature := item.Get(
-								"extra_content.google.thought_signature").String(); thoughtSignature != "" {
+								"extra_content.google.thought_signature",
+							).String(); thoughtSignature != "" {
 								node, _ = sjson.SetBytes(node, "parts."+itoa(p)+".thoughtSignature", thoughtSignature)
 							}
 							p++
@@ -467,9 +425,7 @@ func convertOpenAIRequestToGeminiChecked(modelName string, inputRawJSON []byte, 
 	toolResults := tools.Array()
 	if tools.IsArray() && len(toolResults) > 0 {
 		functionDeclarations = make([][]byte, 0, len(toolResults))
-		googleSearchNodes := make([][]byte, 0)
-		codeExecutionNodes := make([][]byte, 0)
-		urlContextNodes := make([][]byte, 0)
+		var builtinTools translatorcommon.GeminiChatBuiltinTools
 		for _, t := range toolResults {
 			if t.Get("type").String() == "function" {
 				fn := t.Get("function")
@@ -478,67 +434,10 @@ func convertOpenAIRequestToGeminiChecked(modelName string, inputRawJSON []byte, 
 					if isAllowedTools && !allowedToolNames[originalName] {
 						continue
 					}
-					fnRaw := fn.Raw
-					if fn.Get("parameters").Exists() {
-						renamed, errRename := util.RenameKey(fnRaw, "parameters", "parametersJsonSchema")
-						if errRename != nil {
-							log.Warnf(
-								"Failed to rename parameters for tool '%s': %v",
-								fn.Get("name").String(),
-								errRename,
-							)
-							var errSet error
-							fnRawBytes := []byte(fnRaw)
-							fnRawBytes, errSet = sjson.SetBytes(
-								fnRawBytes,
-								"parametersJsonSchema.type",
-								"object",
-							)
-							if errSet != nil {
-								log.Warnf(
-									"Failed to set default schema type for tool '%s': %v",
-									fn.Get("name").String(),
-									errSet,
-								)
-								continue
-							}
-							fnRawBytes, errSet = sjson.SetRawBytes(
-								fnRawBytes, "parametersJsonSchema.properties", []byte(`{}`),
-							)
-							if errSet != nil {
-								log.Warnf(
-									"Failed to set default schema properties for tool '%s': %v",
-									fn.Get("name").String(), errSet,
-								)
-								continue
-							}
-							fnRaw = string(fnRawBytes)
-						} else {
-							fnRaw = renamed
-						}
-					} else {
-						var errSet error
-						fnRawBytes := []byte(fnRaw)
-						fnRawBytes, errSet = sjson.SetBytes(fnRawBytes, "parametersJsonSchema.type", "object")
-						if errSet != nil {
-							log.Warnf(
-								"Failed to set default schema type for tool '%s': %v", fn.Get("name").String(), errSet,
-							)
-							continue
-						}
-						fnRawBytes, errSet = sjson.SetRawBytes(
-							fnRawBytes, "parametersJsonSchema.properties", []byte(`{}`),
-						)
-						if errSet != nil {
-							log.Warnf(
-								"Failed to set default schema properties for tool '%s': %v", fn.Get("name").String(),
-								errSet,
-							)
-							continue
-						}
-						fnRaw = string(fnRawBytes)
+					fnRawBytes := translatorcommon.GeminiChatFunctionSchema(fn)
+					if fnRawBytes == nil {
+						continue
 					}
-					fnRawBytes := []byte(fnRaw)
 					nameResult := fn.Get("name")
 					sanitizedName := util.SanitizeFunctionName(originalName)
 					if nameResult.Type != gjson.String || sanitizedName != originalName {
@@ -569,59 +468,17 @@ func convertOpenAIRequestToGeminiChecked(modelName string, inputRawJSON []byte, 
 					functionDeclarations = append(functionDeclarations, fnRawBytes)
 				}
 			}
-			if gs := t.Get("google_search"); gs.Exists() {
-				googleToolNode := []byte(`{}`)
-				var errSet error
-				googleToolNode, errSet = sjson.SetRawBytes(googleToolNode, "googleSearch", []byte(gs.Raw))
-				if errSet != nil {
-					log.Warnf("Failed to set googleSearch tool: %v", errSet)
-					continue
-				}
-				googleSearchNodes = append(googleSearchNodes, googleToolNode)
-			}
-			if ce := t.Get("code_execution"); ce.Exists() {
-				codeToolNode := []byte(`{}`)
-				var errSet error
-				codeToolNode, errSet = sjson.SetRawBytes(codeToolNode, "codeExecution", []byte(ce.Raw))
-				if errSet != nil {
-					log.Warnf("Failed to set codeExecution tool: %v", errSet)
-					continue
-				}
-				codeExecutionNodes = append(codeExecutionNodes, codeToolNode)
-			}
-			if uc := t.Get("url_context"); uc.Exists() {
-				urlToolNode := []byte(`{}`)
-				var errSet error
-				urlToolNode, errSet = sjson.SetRawBytes(urlToolNode, "urlContext", []byte(uc.Raw))
-				if errSet != nil {
-					log.Warnf("Failed to set urlContext tool: %v", errSet)
-					continue
-				}
-				urlContextNodes = append(urlContextNodes, urlToolNode)
-			}
+			builtinTools.Add(t)
 		}
-		if len(functionDeclarations) > 0 ||
-			len(googleSearchNodes) > 0 ||
-			len(codeExecutionNodes) > 0 ||
-			len(urlContextNodes) > 0 {
-			toolItems := make(
-				[][]byte,
-				0,
-				1+len(googleSearchNodes)+len(codeExecutionNodes)+len(urlContextNodes),
+		var functionToolNode []byte
+		if len(functionDeclarations) > 0 {
+			functionToolNode, _ = sjson.SetRawBytes(
+				[]byte(`{"functionDeclarations":[]}`), "functionDeclarations",
+				translatorcommon.JoinRawArray(functionDeclarations),
 			)
-			if len(functionDeclarations) > 0 {
-				functionToolNode := []byte(`{"functionDeclarations":[]}`)
-				functionToolNode, _ = sjson.SetRawBytes(
-					functionToolNode,
-					"functionDeclarations",
-					translatorcommon.JoinRawArray(functionDeclarations),
-				)
-				toolItems = append(toolItems, functionToolNode)
-			}
-			toolItems = append(toolItems, googleSearchNodes...)
-			toolItems = append(toolItems, codeExecutionNodes...)
-			toolItems = append(toolItems, urlContextNodes...)
-			out, _ = sjson.SetRawBytes(out, "tools", translatorcommon.JoinRawArray(toolItems))
+		}
+		if tools := builtinTools.WithFunctionDeclarations(functionToolNode); len(tools) > 0 {
+			out, _ = sjson.SetRawBytes(out, "tools", tools)
 		}
 	}
 

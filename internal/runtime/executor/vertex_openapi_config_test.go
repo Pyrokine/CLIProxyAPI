@@ -84,8 +84,8 @@ vertex-api-key:
 								}
 								return googlePayloadResponse(
 									req,
-									(`{"id":"fixture","model":"google/gemini-2.5-flash","choices":[{"index":0,` +
-										`"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}`),
+									`{"id":"fixture","model":"google/gemini-2.5-flash","choices":[{"index":0,`+
+										`"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}`,
 								), nil
 							}
 							if req.Header.Get("X-Goog-Api-Key") == "" || req.Header.Get("Authorization") != "" {
@@ -93,8 +93,8 @@ vertex-api-key:
 							}
 							return googlePayloadResponse(
 								req,
-								(`{"candidates":[{"index":0,"content":{"role":"model","parts":[{"text":"ok"}]},` +
-									`"finishReason":"STOP"}]}`),
+								`{"candidates":[{"index":0,"content":{"role":"model","parts":[{"text":"ok"}]},`+
+									`"finishReason":"STOP"}]}`,
 							), nil
 						},
 					),

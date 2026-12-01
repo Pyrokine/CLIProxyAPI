@@ -142,12 +142,29 @@ func syntheticAntigravityReplayIndexPayload(inlineBytes, turns int, signatures b
 }
 
 func TestAntigravityReplayContextFingerprintsMatchLegacy(t *testing.T) {
+	type input struct {
+		name    string
+		payload []byte
+	}
+	checkInputs := func(t *testing.T, tests []input) {
+		t.Helper()
+		for _, test := range tests {
+			t.Run(
+				test.name, func(t *testing.T) {
+					index := newAntigravityReplayRequestIndex(test.payload)
+					for beforeContentIndex := -1; beforeContentIndex <= len(index.contents)+1; beforeContentIndex++ {
+						want := legacyAntigravityReplayContextFingerprint(test.payload, beforeContentIndex)
+						if got := index.contextFingerprint(beforeContentIndex); got != want {
+							t.Fatalf("contextFingerprint(%d) = %q, want %q", beforeContentIndex, got, want)
+						}
+					}
+				},
+			)
+		}
+	}
 	t.Run(
 		"original inputs", func(t *testing.T) {
-			tests := []struct {
-				name    string
-				payload []byte
-			}{
+			tests := []input{
 				{name: "empty", payload: []byte(`{}`)},
 				{
 					name:    "system without contents",
@@ -182,32 +199,13 @@ func TestAntigravityReplayContextFingerprintsMatchLegacy(t *testing.T) {
 				},
 			}
 
-			for _, test := range tests {
-				t.Run(
-					test.name, func(t *testing.T) {
-						index := newAntigravityReplayRequestIndex(test.payload)
-						for beforeContentIndex := -1; beforeContentIndex <=
-							len(index.contents)+
-								1; beforeContentIndex++ {
-							want := legacyAntigravityReplayContextFingerprint(test.payload, beforeContentIndex)
-							if got := index.contextFingerprint(beforeContentIndex); got != want {
-								t.Fatalf("contextFingerprint(%d) = %q, want %q", beforeContentIndex, got, want)
-							}
-						}
-					},
-				)
-			}
+			checkInputs(t, tests)
 
 		},
 	)
 
-	tests := []struct {
-		name    string
-		payload []byte
-	}{
-		{name: "empty", payload: []byte(`{}`)},
+	tests := []input{
 		{name: "malformed contents", payload: []byte(`{"request":{"contents":`)},
-		{name: "empty contents", payload: []byte(`{"request":{"contents":[]}}`)},
 		{
 			name: "system tools and signatures",
 			payload: []byte(`{
@@ -231,22 +229,23 @@ func TestAntigravityReplayContextFingerprintsMatchLegacy(t *testing.T) {
 			}`),
 		},
 	}
-	for _, test := range tests {
-		t.Run(
-			test.name, func(t *testing.T) {
-				index := newAntigravityReplayRequestIndex(test.payload)
-				for beforeContentIndex := -1; beforeContentIndex <= len(index.contents)+1; beforeContentIndex++ {
-					want := legacyAntigravityReplayContextFingerprint(test.payload, beforeContentIndex)
-					if got := index.contextFingerprint(beforeContentIndex); got != want {
-						t.Fatalf("contextFingerprint(%d) = %q, want %q", beforeContentIndex, got, want)
-					}
-				}
-			},
-		)
-	}
+	checkInputs(t, tests)
 }
 
 func TestAntigravityReasoningReplayItemsFromIndexMatchLegacy(t *testing.T) {
+	checkItems := func(t *testing.T, payload []byte) {
+		t.Helper()
+		want := legacyAntigravityReasoningReplayItemsFromRequestForTest(payload)
+		got := antigravityReasoningReplayItemsFromRequest(payload)
+		if len(got) != len(want) {
+			t.Fatalf("items = %d, want %d", len(got), len(want))
+		}
+		for itemIndex := range want {
+			if !bytes.Equal(got[itemIndex], want[itemIndex]) {
+				t.Fatalf("item %d differs\n got: %s\nwant: %s", itemIndex, got[itemIndex], want[itemIndex])
+			}
+		}
+	}
 	t.Run(
 		"original inputs", func(t *testing.T) {
 			payload := []byte(`{
@@ -273,16 +272,7 @@ func TestAntigravityReasoningReplayItemsFromIndexMatchLegacy(t *testing.T) {
 		}
 	}`)
 
-			want := legacyAntigravityReasoningReplayItemsFromRequestForTest(payload)
-			got := antigravityReasoningReplayItemsFromRequest(payload)
-			if len(got) != len(want) {
-				t.Fatalf("items = %d, want %d", len(got), len(want))
-			}
-			for itemIndex := range want {
-				if !bytes.Equal(got[itemIndex], want[itemIndex]) {
-					t.Fatalf("item %d differs\n got: %s\nwant: %s", itemIndex, got[itemIndex], want[itemIndex])
-				}
-			}
+			checkItems(t, payload)
 
 		},
 	)
@@ -306,16 +296,7 @@ func TestAntigravityReasoningReplayItemsFromIndexMatchLegacy(t *testing.T) {
 		`"thoughtSignature":"signature-text-2"}]}
 		]}
 	}`)
-	want := legacyAntigravityReasoningReplayItemsFromRequestForTest(payload)
-	got := antigravityReasoningReplayItemsFromRequest(payload)
-	if len(got) != len(want) {
-		t.Fatalf("items = %d, want %d", len(got), len(want))
-	}
-	for itemIndex := range want {
-		if !bytes.Equal(got[itemIndex], want[itemIndex]) {
-			t.Fatalf("item %d differs\n got: %s\nwant: %s", itemIndex, got[itemIndex], want[itemIndex])
-		}
-	}
+	checkItems(t, payload)
 }
 
 func TestAntigravityReplayRequestIndexRandomizedDifferential(t *testing.T) {

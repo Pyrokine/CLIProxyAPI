@@ -48,9 +48,9 @@ func ObservedRequestSpeed(detail *FlatDetail) (speed string, source string) {
 
 func observedRequestSpeedSQL() string {
 	// SQLite trim needs the same whitespace characters as strings.TrimSpace.
-	const whitespace = ((" \t\n\v\f\r\u0085\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006" +
+	const whitespace = (" \t\n\v\f\r\u0085\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006" +
 		"\u2007\u2008\u2009\u200a\u2028\u2029") +
-		"\u202f\u205f\u3000")
+		"\u202f\u205f\u3000"
 	normalize := func(expression string) string {
 		return "lower(trim(COALESCE(" + expression + ", ''), '" + whitespace + "'))"
 	}

@@ -289,29 +289,7 @@ func ConvertCodexResponseToOpenAI(
 	template, _ = sjson.SetBytes(template, "id", (*param).(*convertCliToOpenAIParams).ResponseID)
 
 	// Extract and set usage metadata (token counts).
-	if usageResult := gjson.GetBytes(rawJSON, "response.usage"); usageResult.Exists() {
-		if outputTokensResult := usageResult.Get("output_tokens"); outputTokensResult.Exists() {
-			template, _ = sjson.SetBytes(template, "usage.completion_tokens", outputTokensResult.Int())
-		}
-		if totalTokensResult := usageResult.Get("total_tokens"); totalTokensResult.Exists() {
-			template, _ = sjson.SetBytes(template, "usage.total_tokens", totalTokensResult.Int())
-		}
-		if inputTokensResult := usageResult.Get("input_tokens"); inputTokensResult.Exists() {
-			template, _ = sjson.SetBytes(template, "usage.prompt_tokens", inputTokensResult.Int())
-		}
-		if cachedTokensResult := usageResult.Get("input_tokens_details.cached_tokens"); cachedTokensResult.Exists() {
-			template, _ = sjson.SetBytes(
-				template, "usage.prompt_tokens_details.cached_tokens", cachedTokensResult.Int(),
-			)
-		}
-		template = setCodexCacheWriteTokens(template, usageResult)
-		if reasoningTokensResult :=
-			usageResult.Get("output_tokens_details.reasoning_tokens"); reasoningTokensResult.Exists() {
-			template, _ = sjson.SetBytes(
-				template, "usage.completion_tokens_details.reasoning_tokens", reasoningTokensResult.Int(),
-			)
-		}
-	}
+	template = setCodexChatUsage(template, gjson.GetBytes(rawJSON, "response.usage"))
 
 	if dataType == "response.reasoning_summary_text.delta" || dataType == "response.reasoning_text.delta" {
 		if deltaResult := rootResult.Get("delta"); deltaResult.Exists() {
@@ -538,29 +516,7 @@ func ConvertCodexResponseToOpenAINonStream(
 	}
 
 	// Extract and set usage metadata (token counts).
-	if usageResult := responseResult.Get("usage"); usageResult.Exists() {
-		if outputTokensResult := usageResult.Get("output_tokens"); outputTokensResult.Exists() {
-			template, _ = sjson.SetBytes(template, "usage.completion_tokens", outputTokensResult.Int())
-		}
-		if totalTokensResult := usageResult.Get("total_tokens"); totalTokensResult.Exists() {
-			template, _ = sjson.SetBytes(template, "usage.total_tokens", totalTokensResult.Int())
-		}
-		if inputTokensResult := usageResult.Get("input_tokens"); inputTokensResult.Exists() {
-			template, _ = sjson.SetBytes(template, "usage.prompt_tokens", inputTokensResult.Int())
-		}
-		if cachedTokensResult := usageResult.Get("input_tokens_details.cached_tokens"); cachedTokensResult.Exists() {
-			template, _ = sjson.SetBytes(
-				template, "usage.prompt_tokens_details.cached_tokens", cachedTokensResult.Int(),
-			)
-		}
-		template = setCodexCacheWriteTokens(template, usageResult)
-		if reasoningTokensResult :=
-			usageResult.Get("output_tokens_details.reasoning_tokens"); reasoningTokensResult.Exists() {
-			template, _ = sjson.SetBytes(
-				template, "usage.completion_tokens_details.reasoning_tokens", reasoningTokensResult.Int(),
-			)
-		}
-	}
+	template = setCodexChatUsage(template, responseResult.Get("usage"))
 
 	// Process the output array for content and function calls
 	var toolCalls [][]byte
@@ -821,26 +777,15 @@ func buildReverseMapFromOriginalOpenAI(original []byte) map[string]string {
 }
 
 func codexChatImage(item gjson.Result, field string) []byte {
-	data := item.Get(field)
-	if data.Type != gjson.String || strings.TrimSpace(data.String()) == "" {
-		return nil
-	}
-	format := strings.ToLower(strings.TrimSpace(item.Get("output_format").String()))
-	switch format {
-	case "":
-		format = "png"
-	case "jpg":
-		format = "jpeg"
-	case "png", "jpeg", "webp":
-	default:
-		log.WithField("output_format", format).Warn("Ignoring unsupported Codex image format")
+	mimeType, data := translatorcommon.CodexImageData(item.Get(field), item.Get("output_format").String())
+	if data == "" {
 		return nil
 	}
 	image := []byte(`{"type":"image_url","image_url":{"url":""}}`)
 	image, _ = sjson.SetBytes(
 		image,
 		"image_url.url",
-		"data:image/"+format+";base64,"+strings.TrimSpace(data.String()),
+		"data:"+mimeType+";base64,"+data,
 	)
 	return image
 }
@@ -884,5 +829,33 @@ func setCodexCacheWriteTokens(template []byte, usage gjson.Result) []byte {
 		"usage.prompt_tokens_details.cached_creation_tokens",
 		[]byte(value.Raw),
 	)
+	return template
+}
+
+func setCodexChatUsage(template []byte, usageResult gjson.Result) []byte {
+	if !usageResult.Exists() {
+		return template
+	}
+	if outputTokensResult := usageResult.Get("output_tokens"); outputTokensResult.Exists() {
+		template, _ = sjson.SetBytes(template, "usage.completion_tokens", outputTokensResult.Int())
+	}
+	if totalTokensResult := usageResult.Get("total_tokens"); totalTokensResult.Exists() {
+		template, _ = sjson.SetBytes(template, "usage.total_tokens", totalTokensResult.Int())
+	}
+	if inputTokensResult := usageResult.Get("input_tokens"); inputTokensResult.Exists() {
+		template, _ = sjson.SetBytes(template, "usage.prompt_tokens", inputTokensResult.Int())
+	}
+	if cachedTokensResult := usageResult.Get("input_tokens_details.cached_tokens"); cachedTokensResult.Exists() {
+		template, _ = sjson.SetBytes(
+			template, "usage.prompt_tokens_details.cached_tokens", cachedTokensResult.Int(),
+		)
+	}
+	template = setCodexCacheWriteTokens(template, usageResult)
+	if reasoningTokensResult :=
+		usageResult.Get("output_tokens_details.reasoning_tokens"); reasoningTokensResult.Exists() {
+		template, _ = sjson.SetBytes(
+			template, "usage.completion_tokens_details.reasoning_tokens", reasoningTokensResult.Int(),
+		)
+	}
 	return template
 }

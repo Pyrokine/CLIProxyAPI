@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 
+	"github.com/Pyrokine/CLIProxyAPI/v6/internal/config"
 	cliproxyexecutor "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/executor"
 )
 
@@ -29,6 +30,19 @@ func sendStreamPayloads(ctx context.Context, out chan<- cliproxyexecutor.StreamC
 		}
 	}
 	return true
+}
+
+func sendOpenAIChatStreamError(
+	ctx context.Context,
+	cfg *config.Config,
+	out chan<- cliproxyexecutor.StreamChunk,
+	reporter *usageReporter,
+	streamUsage *streamUsageBuffer,
+	err error,
+) {
+	recordAPIResponseError(ctx, cfg, err)
+	reporter.publishFailureWithDetail(ctx, streamUsage.detail, err)
+	_ = sendStreamChunk(ctx, out, cliproxyexecutor.StreamChunk{Err: err})
 }
 
 func scannerOrContextError(ctx context.Context, scanner *bufio.Scanner) error {

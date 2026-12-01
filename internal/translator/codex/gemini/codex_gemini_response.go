@@ -10,11 +10,9 @@ import (
 	"bytes"
 	"context"
 	"fmt"
-	"strings"
 	"time"
 
 	translatorcommon "github.com/Pyrokine/CLIProxyAPI/v6/internal/translator/common"
-	log "github.com/sirupsen/logrus"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
 )
@@ -470,23 +468,12 @@ func tokenCount(_ context.Context, count int64) []byte {
 }
 
 func codexGeminiImage(item gjson.Result, field string) []byte {
-	data := item.Get(field)
-	if data.Type != gjson.String || strings.TrimSpace(data.String()) == "" {
-		return nil
-	}
-	format := strings.ToLower(strings.TrimSpace(item.Get("output_format").String()))
-	switch format {
-	case "":
-		format = "png"
-	case "jpg":
-		format = "jpeg"
-	case "png", "jpeg", "webp":
-	default:
-		log.WithField("output_format", format).Warn("Ignoring unsupported Codex image format")
+	mimeType, data := translatorcommon.CodexImageData(item.Get(field), item.Get("output_format").String())
+	if data == "" {
 		return nil
 	}
 	part := []byte(`{"inlineData":{"mimeType":"","data":""}}`)
-	part, _ = sjson.SetBytes(part, "inlineData.mimeType", "image/"+format)
-	part, _ = sjson.SetBytes(part, "inlineData.data", strings.TrimSpace(data.String()))
+	part, _ = sjson.SetBytes(part, "inlineData.mimeType", mimeType)
+	part, _ = sjson.SetBytes(part, "inlineData.data", data)
 	return part
 }

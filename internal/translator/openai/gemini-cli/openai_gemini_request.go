@@ -6,24 +6,15 @@
 package geminiCLI
 
 import (
+	translatorcommon "github.com/Pyrokine/CLIProxyAPI/v6/internal/translator/common"
 	oagemini "github.com/Pyrokine/CLIProxyAPI/v6/internal/translator/openai/gemini"
-	"github.com/tidwall/gjson"
-	"github.com/tidwall/sjson"
 )
 
 // convertGeminiCLIRequestToOpenAI parses and transforms a Gemini API request into OpenAI Chat Completions API format.
 // It extracts the model name, generation config, message contents, and tool declarations
 // from the raw JSON request and returns them in the format expected by the OpenAI API.
 func convertGeminiCLIRequestToOpenAI(modelName string, inputRawJSON []byte, stream bool) []byte {
-	rawJSON := inputRawJSON
-	rawJSON = []byte(gjson.GetBytes(rawJSON, "request").Raw)
-	rawJSON, _ = sjson.SetBytes(rawJSON, "model", modelName)
-	if gjson.GetBytes(rawJSON, "systemInstruction").Exists() {
-		rawJSON, _ = sjson.SetRawBytes(
-			rawJSON, "system_instruction", []byte(gjson.GetBytes(rawJSON, "systemInstruction").Raw),
-		)
-		rawJSON, _ = sjson.DeleteBytes(rawJSON, "systemInstruction")
-	}
+	rawJSON := translatorcommon.UnwrapGeminiCLIRequest(inputRawJSON, modelName)
 
 	return oagemini.ConvertGeminiRequestToOpenAI(modelName, rawJSON, stream)
 }

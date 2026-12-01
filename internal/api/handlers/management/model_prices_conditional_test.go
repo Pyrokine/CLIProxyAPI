@@ -51,11 +51,11 @@ func TestConditionalPriceOnlyPatchPreservesCatalogAndAbsentRates(t *testing.T) {
 	for _, raw := range []string{
 		`{"prompt":1,"request_scoped":true}`,
 		`{"prompt":0,"completion":0,"cache_read":0,"request_scoped":true}`,
-		(`{"prompt":1,"completion":2,"cache_write_30m":2.5,"cache_write_12h":5,"request_scoped":true,` +
+		`{"prompt":1,"completion":2,"cache_write_30m":2.5,"cache_write_12h":5,"request_scoped":true,` +
 			`"conditional_rates":[{"id":"long","min_input_tokens":272001,"prompt":4,"completion":15}],` +
 			`"modality_rates":[{"modality":"text","prompt":1,"completion":2}],"charge_rates":[{"kind":"web_fetch",` +
 			`"unit":"request","price":0,"per_units":1,"speed":"batch"}],"coverage_gaps":[{"dimension":"tools",` +
-			`"reason":"missing tool usage"}]}`),
+			`"reason":"missing tool usage"}]}`,
 	} {
 		response := httptest.NewRecorder()
 		ctx, _ := gin.CreateTestContext(response)
@@ -126,8 +126,8 @@ func TestConditionalPricePatchCanSkipHistoricalRecalculation(t *testing.T) {
 		http.MethodPatch,
 		"/model-catalog",
 		bytes.NewBufferString(
-			(`{"name":"price-only","price":{"prompt":1,"completion":2,"cache_read":0.5,"request_scoped":true},` +
-				`"recalculate_costs":false}`),
+			`{"name":"price-only","price":{"prompt":1,"completion":2,"cache_read":0.5,"request_scoped":true},`+
+				`"recalculate_costs":false}`,
 		),
 	)
 	requestCtx.Request.Header.Set("Content-Type", "application/json")

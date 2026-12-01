@@ -9,7 +9,6 @@ import (
 	"strings"
 	"time"
 
-	sigcompat "github.com/Pyrokine/CLIProxyAPI/v6/internal/signature"
 	translatorcommon "github.com/Pyrokine/CLIProxyAPI/v6/internal/translator/common"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
@@ -18,16 +17,16 @@ import (
 type interactionsToClaudeStreamState struct {
 	ID               string
 	Model            string
-	Started          bool
 	ActiveBlockType  string
 	ActiveBlockIndex int
 	ActiveStepIndex  int
 	NextBlockIndex   int
+	ToolBlocks       map[int]interactionsClaudeToolBlock
+	Started          bool
 	SawToolCall      bool
 	Completed        bool
 	Stopped          bool
 	Done             bool
-	ToolBlocks       map[int]interactionsClaudeToolBlock
 }
 
 type interactionsClaudeToolBlock struct {
@@ -92,8 +91,10 @@ func convertInteractionsResponseToClaudeNonStream(
 		func(_, step gjson.Result) bool {
 			switch step.Get("type").String() {
 			case "thought":
-				signature := compatibleInteractionSignature(signatureModel, interactionsSignature(step), false)
-				texts := interactionsContentTexts(step.Get("content"))
+				signature := translatorcommon.CompatibleInteractionsSignature(
+					signatureModel, interactionsSignature(step), false,
+				)
+				texts := translatorcommon.InteractionsContentTexts(step.Get("content"))
 				if len(texts) == 0 && signature != "" {
 					texts = []string{""}
 				}
@@ -110,7 +111,7 @@ func convertInteractionsResponseToClaudeNonStream(
 				block := []byte(`{"type":"tool_use","id":"","name":"","input":{}}`)
 				block, _ = sjson.SetBytes(block, "id", interactionsToolID(step))
 				block, _ = sjson.SetBytes(block, "name", step.Get("name").String())
-				if signature := compatibleInteractionSignature(
+				if signature := translatorcommon.CompatibleInteractionsSignature(
 					signatureModel, interactionsSignature(step), true,
 				); signature != "" {
 					block, _ = sjson.SetBytes(block, "signature", signature)
@@ -120,7 +121,7 @@ func convertInteractionsResponseToClaudeNonStream(
 				}
 				out, _ = sjson.SetRawBytes(out, "content.-1", block)
 			default:
-				for _, text := range interactionsContentTexts(step.Get("content")) {
+				for _, text := range translatorcommon.InteractionsContentTexts(step.Get("content")) {
 					block := []byte(`{"type":"text","text":""}`)
 					block, _ = sjson.SetBytes(block, "text", text)
 					out, _ = sjson.SetRawBytes(out, "content.-1", block)
@@ -135,7 +136,7 @@ func convertInteractionsResponseToClaudeNonStream(
 }
 
 func convertInteractionsEventToClaude(modelName string, rawJSON []byte, st *interactionsToClaudeStreamState) [][]byte {
-	payload := interactionsSSEPayload(rawJSON)
+	payload := translatorcommon.SSEFramePayload(rawJSON)
 	if len(payload) == 0 {
 		return nil
 	}
@@ -199,7 +200,9 @@ func interactionsStepStartToClaude(index int, step gjson.Result, st *interaction
 		return appendClaudeToolBlockStart(out, index, interactionsToolID(step), step, st)
 	case "thought":
 		out = appendClaudeContentBlockStart(out, "thinking", index, st)
-		if signature := compatibleInteractionSignature(st.Model, interactionsSignature(step), false); signature != "" {
+		if signature := translatorcommon.CompatibleInteractionsSignature(
+			st.Model, interactionsSignature(step), false,
+		); signature != "" {
 			out = appendClaudeContentDelta(out, "signature_delta", "signature", signature, st.ActiveBlockIndex)
 		}
 		return out
@@ -223,7 +226,7 @@ func interactionsStepDeltaToClaude(index int, root gjson.Result, st *interaction
 		return appendClaudeContentDelta(out, "thinking_delta", "thinking", text, st.ActiveBlockIndex)
 	case "thought_signature":
 		if st.ActiveBlockType == "thinking" && st.ActiveStepIndex == index {
-			signature := compatibleInteractionSignature(st.Model, interactionsSignature(delta), false)
+			signature := translatorcommon.CompatibleInteractionsSignature(st.Model, interactionsSignature(delta), false)
 			return appendClaudeContentDelta(nil, "signature_delta", "signature", signature, st.ActiveBlockIndex)
 		}
 	case "arguments_delta":
@@ -303,7 +306,9 @@ func appendClaudeToolBlockStart(
 	block, _ = sjson.SetBytes(block, "index", st.NextBlockIndex)
 	block, _ = sjson.SetBytes(block, "content_block.id", id)
 	block, _ = sjson.SetBytes(block, "content_block.name", step.Get("name").String())
-	if signature := compatibleInteractionSignature(st.Model, interactionsSignature(step), true); signature != "" {
+	if signature := translatorcommon.CompatibleInteractionsSignature(
+		st.Model, interactionsSignature(step), true,
+	); signature != "" {
 		block, _ = sjson.SetBytes(block, "content_block.signature", signature)
 	}
 	out = append(out, translatorcommon.AppendSSEEventBytes(nil, "content_block_start", block, 3))
@@ -404,17 +409,7 @@ func appendClaudeError(out [][]byte, root gjson.Result, st *interactionsToClaude
 	out = appendClaudePendingBlockStops(out, st)
 	st.Completed = true
 	st.Done = true
-	errNode := root.Get("error")
-	if !errNode.Exists() {
-		errNode = root.Get("interaction.error")
-	}
-	if !errNode.Exists() {
-		errNode = root.Get("response.error")
-	}
-	message := errNode.Get("message").String()
-	if message == "" {
-		message = "upstream execution failed"
-	}
+	errNode, message := translatorcommon.InteractionsErrorDetails(root)
 	errType := errNode.Get("type").String()
 	if errType == "" {
 		errType = "api_error"
@@ -468,46 +463,6 @@ func setClaudeUsageFromInteractions(out []byte, path string, usage gjson.Result)
 	return out
 }
 
-func interactionsSSEPayload(rawJSON []byte) []byte {
-	trimmed := bytes.TrimSpace(rawJSON)
-	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("[DONE]")) {
-		return trimmed
-	}
-	if bytes.HasPrefix(trimmed, []byte("data:")) {
-		return bytes.TrimSpace(trimmed[len("data:"):])
-	}
-	var dataLines [][]byte
-	for line := range bytes.SplitSeq(trimmed, []byte("\n")) {
-		line = bytes.TrimSpace(line)
-		if bytes.HasPrefix(line, []byte("data:")) {
-			dataLines = append(dataLines, bytes.TrimSpace(line[len("data:"):]))
-		}
-	}
-	if len(dataLines) > 0 {
-		return bytes.Join(dataLines, []byte("\n"))
-	}
-	return trimmed
-}
-
-func interactionsContentTexts(content gjson.Result) []string {
-	if !content.Exists() {
-		return nil
-	}
-	if content.Type == gjson.String {
-		return []string{content.String()}
-	}
-	var out []string
-	content.ForEach(
-		func(_, part gjson.Result) bool {
-			if text := firstNonEmpty(part.Get("text").String(), part.Get("content.text").String()); text != "" {
-				out = append(out, text)
-			}
-			return true
-		},
-	)
-	return out
-}
-
 func interactionsToolID(root gjson.Result) string {
 	return firstNonEmpty(
 		root.Get("call_id").String(), root.Get("id").String(), root.Get("tool_use_id").String(), "toolu_interactions",
@@ -521,34 +476,6 @@ func interactionsSignature(root gjson.Result) string {
 		root.Get("thoughtSignature").String(),
 		root.Get("extra_content.google.thought_signature").String(),
 	)
-}
-
-func compatibleInteractionSignature(modelName, rawSignature string, functionCall bool) string {
-	rawSignature = strings.TrimSpace(rawSignature)
-	if rawSignature == "" {
-		return ""
-	}
-	provider := sigcompat.ProviderFromModelName(modelName)
-	switch provider {
-	case sigcompat.ProviderClaude, sigcompat.ProviderGemini, sigcompat.ProviderGPT:
-	default:
-		provider = sigcompat.DetectProvider(rawSignature)
-	}
-	blockKind := sigcompat.BlockKindGPTReasoning
-	switch provider {
-	case sigcompat.ProviderClaude:
-		blockKind = sigcompat.BlockKindClaudeThinking
-	case sigcompat.ProviderGemini:
-		blockKind = sigcompat.BlockKindGeminiModelPart
-		if functionCall {
-			blockKind = sigcompat.BlockKindGeminiFunctionCall
-		}
-	}
-	normalized, compatible := sigcompat.CompatibleSignatureForProvider(provider, rawSignature, blockKind)
-	if !compatible {
-		return ""
-	}
-	return normalized
 }
 
 func firstExisting(root gjson.Result, paths ...string) gjson.Result {

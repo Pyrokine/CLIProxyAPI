@@ -6,10 +6,19 @@ import (
 	"strings"
 
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/registry"
+	log "github.com/sirupsen/logrus"
 )
 
-//go:embed default_prices.json
-var defaultPricesJSON []byte
+//go:embed default_prices.source.json
+var defaultPricesSource []byte
+
+var defaultPricesJSON, defaultPricesErr = registry.DecodeCatalogSource(defaultPricesSource)
+
+func init() {
+	if defaultPricesErr != nil {
+		log.Errorf("decode built-in model price source: %v", defaultPricesErr)
+	}
+}
 
 type defaultChannel struct {
 	Channel  string
@@ -136,8 +145,15 @@ func defaultModelsByChannel(channel string) []*registry.ModelInfo {
 }
 
 func DefaultPrices() map[string]Price {
+	if defaultPricesErr != nil {
+		return nil
+	}
 	var prices map[string]Price
-	if err := json.Unmarshal(defaultPricesJSON, &prices); err != nil || len(prices) == 0 {
+	if err := json.Unmarshal(defaultPricesJSON, &prices); err != nil {
+		log.Errorf("decode built-in model prices: %v", err)
+		return nil
+	}
+	if len(prices) == 0 {
 		return nil
 	}
 	out := make(map[string]Price, len(prices))

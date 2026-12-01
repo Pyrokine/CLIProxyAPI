@@ -287,22 +287,7 @@ func filterXAIReasoningReplayItemsForInput(body []byte, items [][]byte) [][]byte
 		return nil
 	}
 
-	existingCalls := make(map[string]bool)
-	existingOutputs := make(map[string]bool)
-	for _, inputItem := range inputItems {
-		itemType := strings.TrimSpace(inputItem.Get("type").String())
-		if itemType == "function_call_output" || itemType == "custom_tool_call_output" {
-			callID := strings.TrimSpace(inputItem.Get("call_id").String())
-			if callID != "" {
-				for _, candidate := range codexReplayComparableCallIDs(callID) {
-					existingOutputs[candidate] = true
-				}
-			}
-		}
-		for _, key := range codexReplayToolCallKeys(inputItem) {
-			existingCalls[key] = true
-		}
-	}
+	existingCalls, existingOutputs := replayToolCallIndex(inputItems)
 
 	filtered := make([][]byte, 0, len(items))
 	hasReplayAnchor := false

@@ -744,8 +744,8 @@ func buildGeminiResponsesFunctionDeclarations(registry *geminiResponsesToolRegis
 			if parameters.IsObject() {
 				schema = util.CleanJSONSchemaForGeminiJSONSchema(parameters.Raw)
 			} else {
-				schema = (`{"type":"object","properties":{"query":{"type":"string"},"limit":{"type":"number"}},` +
-					`"required":["query"],"additionalProperties":false}`)
+				schema = `{"type":"object","properties":{"query":{"type":"string"},"limit":{"type":"number"}},` +
+					`"required":["query"],"additionalProperties":false}`
 			}
 		case translatorcommon.ResponsesCustomTool:
 			schema = `{"type":"object","properties":{"input":{"type":"string"}},"required":["input"]}`

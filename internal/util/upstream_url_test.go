@@ -7,9 +7,9 @@ import (
 )
 
 func TestSanitizeUpstreamURL(t *testing.T) {
-	raw := ("https://name:synthetic-password@upstream.example.test/v1/" +
+	raw := "https://name:synthetic-password@upstream.example.test/v1/" +
 		"responses?model=forwarded&api_key=synthetic-key&access_token=synthetic-token&X-Amz-Signature=synthetic-sign" +
-		"ature&code=synthetic-code&state=synthetic-state#synthetic-fragment")
+		"ature&code=synthetic-code&state=synthetic-state#synthetic-fragment"
 	got := SanitizeUpstreamURL(raw)
 	parsed, err := url.Parse(got)
 	if err != nil || parsed.Host != "upstream.example.test" || parsed.Path != "/v1/responses" || parsed.User != nil ||

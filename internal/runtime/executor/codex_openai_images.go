@@ -20,6 +20,7 @@ import (
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/registry"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/runtime/executor/helps"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/thinking"
+	"github.com/Pyrokine/CLIProxyAPI/v6/internal/util"
 	cliproxyauth "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/executor"
 	"github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/usage"
@@ -45,15 +46,6 @@ type codexOpenAIImagePreparedRequest struct {
 	Body           []byte
 	ResponseFormat string
 	StreamPrefix   string
-}
-
-type codexImageCallResult struct {
-	Result        string
-	RevisedPrompt string
-	OutputFormat  string
-	Size          string
-	Background    string
-	Quality       string
 }
 
 type codexImageOutputCollector struct {
@@ -199,6 +191,41 @@ func codexOpenAIImageServiceTier(req cliproxyexecutor.Request, opts cliproxyexec
 	return tier
 }
 
+func closeCodexImageResponseBody(body io.Closer) {
+	if err := body.Close(); err != nil {
+		log.Errorf("codex executor: close response body error: %v", err)
+	}
+}
+
+func (e *codexExecutor) readCodexOpenAIImageHTTPResponse(
+	ctx context.Context,
+	httpResp *http.Response,
+	identityState codexIdentityConfuseState,
+	closeAfterRead bool,
+) ([]byte, error) {
+	data, errRead := readCodexOpenAIImageResponseBody(httpResp.Body)
+	if closeAfterRead {
+		closeCodexImageResponseBody(httpResp.Body)
+	}
+	data = applyCodexIdentityConfuseResponsePayload(data, identityState)
+	if len(data) > 0 {
+		appendAPIResponseChunk(ctx, e.cfg, data)
+	}
+	if errRead != nil {
+		recordAPIResponseError(ctx, e.cfg, errRead)
+		return nil, codexImageReadFailure(httpResp, errRead)
+	}
+	if httpResp.StatusCode < 200 || httpResp.StatusCode >= 300 {
+		logWithRequestID(ctx).Debugf(
+			"request error, error status: %d, error message: %s", httpResp.StatusCode,
+			summarizeErrorBody(httpResp.Header.Get("Content-Type"), data),
+		)
+		err := newCodexStatusErr(httpResp.StatusCode, data, httpResp.Header)
+		return nil, codexStatusWithEvidence(err, httpResp.Header)
+	}
+	return data, nil
+}
+
 func (e *codexExecutor) executeOpenAIImage(
 	ctx context.Context,
 	auth *cliproxyauth.Auth,
@@ -218,32 +245,16 @@ func (e *codexExecutor) executeOpenAIImage(
 	reporter := newUsageReporter(ctx, e, mainModel, auth)
 	ctx = reporter.withContext(ctx)
 	defer reporter.trackFailure(ctx, &err)
-	httpResp, body, identityState, err := e.requestWrappedOpenAIImage(ctx, auth, req, opts, prepared.Body, mainModel, reporter)
+	httpResp, body, identityState, err := e.requestWrappedOpenAIImage(
+		ctx, auth, req, opts, prepared.Body, mainModel, reporter,
+	)
 	if err != nil {
 		return resp, err
 	}
-	defer func() {
-		if errClose := httpResp.Body.Close(); errClose != nil {
-			log.Errorf("codex executor: close response body error: %v", errClose)
-		}
-	}()
-
+	defer closeCodexImageResponseBody(httpResp.Body)
 	recordAPIResponseMetadata(ctx, e.cfg, httpResp.StatusCode, httpResp.Header.Clone(), httpResp)
-	data, errRead := readCodexOpenAIImageResponseBody(httpResp.Body)
-	data = applyCodexIdentityConfuseResponsePayload(data, identityState)
-	if len(data) > 0 {
-		appendAPIResponseChunk(ctx, e.cfg, data)
-	}
-	if errRead != nil {
-		recordAPIResponseError(ctx, e.cfg, errRead)
-		return resp, codexImageReadFailure(httpResp, errRead)
-	}
-	if httpResp.StatusCode < 200 || httpResp.StatusCode >= 300 {
-		logWithRequestID(ctx).Debugf(
-			"request error, error status: %d, error message: %s", httpResp.StatusCode,
-			summarizeErrorBody(httpResp.Header.Get("Content-Type"), data),
-		)
-		err = codexStatusWithEvidence(newCodexStatusErr(httpResp.StatusCode, data, httpResp.Header), httpResp.Header)
+	data, err := e.readCodexOpenAIImageHTTPResponse(ctx, httpResp, identityState, false)
+	if err != nil {
 		return resp, err
 	}
 
@@ -346,40 +357,22 @@ func (e *codexExecutor) executeOpenAIImageStream(
 	reporter := newUsageReporter(ctx, e, mainModel, auth)
 	ctx = reporter.withContext(ctx)
 	defer reporter.trackFailure(ctx, &err)
-	httpResp, body, identityState, err := e.requestWrappedOpenAIImage(ctx, auth, req, opts, prepared.Body, mainModel, reporter)
+	httpResp, body, identityState, err := e.requestWrappedOpenAIImage(
+		ctx, auth, req, opts, prepared.Body, mainModel, reporter,
+	)
 	if err != nil {
 		return nil, err
 	}
 	recordAPIResponseMetadata(ctx, e.cfg, httpResp.StatusCode, httpResp.Header.Clone(), httpResp)
 	if httpResp.StatusCode < 200 || httpResp.StatusCode >= 300 {
-		data, errRead := readCodexOpenAIImageResponseBody(httpResp.Body)
-		if errClose := httpResp.Body.Close(); errClose != nil {
-			log.Errorf("codex executor: close response body error: %v", errClose)
-		}
-		data = applyCodexIdentityConfuseResponsePayload(data, identityState)
-		if len(data) > 0 {
-			appendAPIResponseChunk(ctx, e.cfg, data)
-		}
-		if errRead != nil {
-			recordAPIResponseError(ctx, e.cfg, errRead)
-			return nil, codexImageReadFailure(httpResp, errRead)
-		}
-		logWithRequestID(ctx).Debugf(
-			"request error, error status: %d, error message: %s", httpResp.StatusCode,
-			summarizeErrorBody(httpResp.Header.Get("Content-Type"), data),
-		)
-		err = codexStatusWithEvidence(newCodexStatusErr(httpResp.StatusCode, data, httpResp.Header), httpResp.Header)
+		_, err = e.readCodexOpenAIImageHTTPResponse(ctx, httpResp, identityState, true)
 		return nil, err
 	}
 
 	out := make(chan cliproxyexecutor.StreamChunk)
 	go func() {
 		defer close(out)
-		defer func() {
-			if errClose := httpResp.Body.Close(); errClose != nil {
-				log.Errorf("codex executor: close response body error: %v", errClose)
-			}
-		}()
+		defer closeCodexImageResponseBody(httpResp.Body)
 
 		scanner := bufio.NewScanner(httpResp.Body)
 		scanner.Buffer(nil, maxCodexOpenAIImageResponseBytes)
@@ -518,28 +511,10 @@ func (e *codexExecutor) executeDirectOpenAIImage(
 	if err != nil {
 		return resp, err
 	}
-	defer func() {
-		if errClose := httpResp.Body.Close(); errClose != nil {
-			log.Errorf("codex executor: close response body error: %v", errClose)
-		}
-	}()
-
+	defer closeCodexImageResponseBody(httpResp.Body)
 	recordAPIResponseMetadata(ctx, e.cfg, httpResp.StatusCode, httpResp.Header.Clone(), httpResp)
-	data, errRead := readCodexOpenAIImageResponseBody(httpResp.Body)
-	data = applyCodexIdentityConfuseResponsePayload(data, identityState)
-	if len(data) > 0 {
-		appendAPIResponseChunk(ctx, e.cfg, data)
-	}
-	if errRead != nil {
-		recordAPIResponseError(ctx, e.cfg, errRead)
-		return resp, codexImageReadFailure(httpResp, errRead)
-	}
-	if httpResp.StatusCode < 200 || httpResp.StatusCode >= 300 {
-		logWithRequestID(ctx).Debugf(
-			"request error, error status: %d, error message: %s", httpResp.StatusCode,
-			summarizeErrorBody(httpResp.Header.Get("Content-Type"), data),
-		)
-		err = codexStatusWithEvidence(newCodexStatusErr(httpResp.StatusCode, data, httpResp.Header), httpResp.Header)
+	data, err := e.readCodexOpenAIImageHTTPResponse(ctx, httpResp, identityState, false)
+	if err != nil {
 		return resp, err
 	}
 
@@ -564,23 +539,7 @@ func (e *codexExecutor) executeDirectOpenAIImageStream(
 	}
 	recordAPIResponseMetadata(ctx, e.cfg, httpResp.StatusCode, httpResp.Header.Clone(), httpResp)
 	if httpResp.StatusCode < 200 || httpResp.StatusCode >= 300 {
-		data, errRead := readCodexOpenAIImageResponseBody(httpResp.Body)
-		if errClose := httpResp.Body.Close(); errClose != nil {
-			log.Errorf("codex executor: close response body error: %v", errClose)
-		}
-		data = applyCodexIdentityConfuseResponsePayload(data, identityState)
-		if len(data) > 0 {
-			appendAPIResponseChunk(ctx, e.cfg, data)
-		}
-		if errRead != nil {
-			recordAPIResponseError(ctx, e.cfg, errRead)
-			return nil, codexImageReadFailure(httpResp, errRead)
-		}
-		logWithRequestID(ctx).Debugf(
-			"request error, error status: %d, error message: %s", httpResp.StatusCode,
-			summarizeErrorBody(httpResp.Header.Get("Content-Type"), data),
-		)
-		err = codexStatusWithEvidence(newCodexStatusErr(httpResp.StatusCode, data, httpResp.Header), httpResp.Header)
+		_, err = e.readCodexOpenAIImageHTTPResponse(ctx, httpResp, identityState, true)
 		return nil, err
 	}
 
@@ -598,9 +557,7 @@ func (e *codexExecutor) executeDirectOpenAIImageStream(
 				streamUsage.publish(ctx, reporter)
 				reporter.ensurePublished(ctx)
 			}
-			if errClose := httpResp.Body.Close(); errClose != nil {
-				log.Errorf("codex executor: close response body error: %v", errClose)
-			}
+			closeCodexImageResponseBody(httpResp.Body)
 		}()
 
 		buffer := make([]byte, 32*1024)
@@ -1431,9 +1388,15 @@ func codexExtractImageResults(
 	completed []byte,
 	itemsByIndex map[int64][]byte,
 	fallback [][]byte,
-) (results []codexImageCallResult, createdAt int64, usageRaw []byte, firstMeta codexImageCallResult, err error) {
+) (
+	results []util.ResponsesImageResult,
+	createdAt int64,
+	usageRaw []byte,
+	firstMeta util.ResponsesImageResult,
+	err error,
+) {
 	if gjson.GetBytes(completed, "type").String() != "response.completed" {
-		return nil, 0, nil, codexImageCallResult{}, fmt.Errorf("unexpected event type")
+		return nil, 0, nil, util.ResponsesImageResult{}, fmt.Errorf("unexpected event type")
 	}
 	createdAt = gjson.GetBytes(completed, "response.created_at").Int()
 	if createdAt <= 0 {
@@ -1441,20 +1404,9 @@ func codexExtractImageResults(
 	}
 
 	appendItem := func(item gjson.Result) {
-		if item.Get("type").String() != "image_generation_call" {
+		entry, ok := util.ParseResponsesImageResult(item)
+		if !ok {
 			return
-		}
-		res := strings.TrimSpace(item.Get("result").String())
-		if res == "" {
-			return
-		}
-		entry := codexImageCallResult{
-			Result:        res,
-			RevisedPrompt: strings.TrimSpace(item.Get("revised_prompt").String()),
-			OutputFormat:  strings.TrimSpace(item.Get("output_format").String()),
-			Size:          strings.TrimSpace(item.Get("size").String()),
-			Background:    strings.TrimSpace(item.Get("background").String()),
-			Quality:       strings.TrimSpace(item.Get("quality").String()),
 		}
 		if len(results) == 0 {
 			firstMeta = entry
@@ -1467,12 +1419,12 @@ func codexExtractImageResults(
 		outputItems = output.Array()
 	}
 	if len(outputItems) > 0 {
-		results = make([]codexImageCallResult, 0, len(outputItems))
+		results = make([]util.ResponsesImageResult, 0, len(outputItems))
 		for _, item := range outputItems {
 			appendItem(item)
 		}
 	} else if len(itemsByIndex) > 0 || len(fallback) > 0 {
-		results = make([]codexImageCallResult, 0, len(itemsByIndex)+len(fallback))
+		results = make([]util.ResponsesImageResult, 0, len(itemsByIndex)+len(fallback))
 		if len(itemsByIndex) > 0 {
 			indexes := make([]int64, 0, len(itemsByIndex))
 			for idx := range itemsByIndex {
@@ -1497,29 +1449,15 @@ func codexExtractImageResults(
 }
 
 func codexBuildImagesAPIResponse(
-	results []codexImageCallResult,
+	results []util.ResponsesImageResult,
 	createdAt int64,
 	usageRaw []byte,
-	firstMeta codexImageCallResult,
+	firstMeta util.ResponsesImageResult,
 	responseFormat string,
 ) ([]byte, error) {
 	out := []byte(`{"created":0,"data":[]}`)
 	out, _ = sjson.SetBytes(out, "created", createdAt)
-	if firstMeta.Background != "" {
-		out, _ = sjson.SetBytes(out, "background", firstMeta.Background)
-	}
-	if firstMeta.OutputFormat != "" {
-		out, _ = sjson.SetBytes(out, "output_format", firstMeta.OutputFormat)
-	}
-	if firstMeta.Quality != "" {
-		out, _ = sjson.SetBytes(out, "quality", firstMeta.Quality)
-	}
-	if firstMeta.Size != "" {
-		out, _ = sjson.SetBytes(out, "size", firstMeta.Size)
-	}
-	if len(usageRaw) > 0 && json.Valid(usageRaw) {
-		out, _ = sjson.SetRawBytes(out, "usage", usageRaw)
-	}
+	out = util.AppendResponsesImageMetadata(out, firstMeta, usageRaw)
 
 	responseFormat = codexNormalizeImageResponseFormat(responseFormat)
 	items := make([][]byte, 0, len(results))
@@ -1560,7 +1498,7 @@ func codexBuildImagePartialFrame(payload []byte, responseFormat string, streamPr
 }
 
 func codexBuildImageCompletedFrame(
-	img codexImageCallResult,
+	img util.ResponsesImageResult,
 	usageRaw []byte,
 	responseFormat string,
 	streamPrefix string,

@@ -20,6 +20,26 @@ const claudeAdvisorTestTools = `[{"type":"advisor_20260301","name":"advisor","mo
 	{"type":"custom","name":"advisor","description":"ordinary tool","model":"custom(high)","input_schema":{` +
 	`"type":"object"}}]`
 
+func TestCompleteClaudeResponseContentRequiresTerminalMessage(t *testing.T) {
+	for _, tc := range []struct {
+		name, data string
+		complete   bool
+	}{
+		{"complete", `{"type":"message","id":"msg_1","stop_reason":"end_turn","content":[]}`, true},
+		{"missing stop", `{"type":"message","id":"msg_1","content":[]}`, false},
+		{"wrong content type", `{"type":"message","id":"msg_1","stop_reason":"end_turn","content":{}}`, false},
+		{"truncated", `{"type":"message","id":"msg_1","stop_reason":"end_turn","content":[]`, false},
+	} {
+		t.Run(
+			tc.name, func(t *testing.T) {
+				if content := completeClaudeResponseContent([]byte(tc.data)); content.IsArray() != tc.complete {
+					t.Fatalf("content = %q, want completed message: %t", content.Raw, tc.complete)
+				}
+			},
+		)
+	}
+}
+
 func TestClaudeAdvisorHistoryUsesSuccessfulNativeTurn(t *testing.T) {
 	for _, scenario := range []struct {
 		name      string

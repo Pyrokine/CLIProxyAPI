@@ -83,11 +83,11 @@ func convertInteractionsResponseToOpenAINonStream(
 		func(_, step gjson.Result) bool {
 			switch step.Get("type").String() {
 			case "model_output":
-				for _, text := range interactionsContentTextsForOpenAIChat(step.Get("content")) {
+				for _, text := range translatorcommon.InteractionsContentTexts(step.Get("content")) {
 					textBuilder.WriteString(text)
 				}
 			case "thought":
-				for _, text := range interactionsContentTextsForOpenAIChat(step.Get("content")) {
+				for _, text := range translatorcommon.InteractionsContentTexts(step.Get("content")) {
 					reasoningBuilder.WriteString(text)
 				}
 			case "function_call":
@@ -124,7 +124,7 @@ func convertInteractionsEventToOpenAIChat(
 	rawJSON []byte,
 	st *interactionsToOpenAIChatStreamState,
 ) [][]byte {
-	payload := openAIChatInteractionsPayload(rawJSON)
+	payload := translatorcommon.SSEFramePayload(rawJSON)
 	if len(payload) == 0 || bytes.Equal(bytes.TrimSpace(payload), []byte("[DONE]")) {
 		return nil
 	}
@@ -266,17 +266,7 @@ func interactionsChatFinishReason(root gjson.Result, sawToolCall bool) string {
 }
 
 func interactionsFailedToOpenAIChat(root gjson.Result) [][]byte {
-	errNode := root.Get("error")
-	if !errNode.Exists() {
-		errNode = root.Get("interaction.error")
-	}
-	if !errNode.Exists() {
-		errNode = root.Get("response.error")
-	}
-	message := errNode.Get("message").String()
-	if message == "" {
-		message = "upstream execution failed"
-	}
+	errNode, message := translatorcommon.InteractionsErrorDetails(root)
 	errType := errNode.Get("type").String()
 	if errType == "" {
 		errType = "server_error"
@@ -387,46 +377,6 @@ func interactionsUsageInt(root gjson.Result, paths ...string) (int64, bool) {
 		}
 	}
 	return 0, false
-}
-
-func interactionsContentTextsForOpenAIChat(content gjson.Result) []string {
-	if !content.Exists() {
-		return nil
-	}
-	if content.Type == gjson.String {
-		return []string{content.String()}
-	}
-	var out []string
-	content.ForEach(
-		func(_, part gjson.Result) bool {
-			if text := firstNonEmpty(part.Get("text").String(), part.Get("content.text").String()); text != "" {
-				out = append(out, text)
-			}
-			return true
-		},
-	)
-	return out
-}
-
-func openAIChatInteractionsPayload(rawJSON []byte) []byte {
-	trimmed := bytes.TrimSpace(rawJSON)
-	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("[DONE]")) {
-		return trimmed
-	}
-	if bytes.HasPrefix(trimmed, []byte("data:")) {
-		return bytes.TrimSpace(trimmed[len("data:"):])
-	}
-	var dataLines [][]byte
-	for line := range bytes.SplitSeq(trimmed, []byte("\n")) {
-		line = bytes.TrimSpace(line)
-		if bytes.HasPrefix(line, []byte("data:")) {
-			dataLines = append(dataLines, bytes.TrimSpace(line[len("data:"):]))
-		}
-	}
-	if len(dataLines) > 0 {
-		return bytes.Join(dataLines, []byte("\n"))
-	}
-	return trimmed
 }
 
 func openAIChatCreated(st *interactionsToOpenAIChatStreamState) int64 {

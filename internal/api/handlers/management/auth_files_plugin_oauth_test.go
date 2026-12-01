@@ -296,8 +296,8 @@ int cliproxy_plugin_init(const void *host, abi *out) {
 			id+"-data",
 		)
 		parse := fmt.Sprintf(
-			(`{"ok":true,"result":{"Handled":true,"Auth":{"Provider":%q,"Metadata":{` +
-				`"plugin_oauth_portal":"plugin-reported"}}}}`),
+			`{"ok":true,"result":{"Handled":true,"Auth":{"Provider":%q,"Metadata":{`+
+				`"plugin_oauth_portal":"plugin-reported"}}}}`,
 			id+"-data",
 		)
 		start := fmt.Sprintf(
@@ -713,17 +713,10 @@ func TestPluginOAuthSaveFailureRestoresAllTargets(t *testing.T) {
 	}
 }
 
-func TestPluginOAuthSaveFailureRestoresRuntimeAndDurableStore(t *testing.T) {
-	authDir := t.TempDir()
-	firstPath := filepath.Join(authDir, "first.json")
-	oldPayload := []byte(`{"type":"custom-sso","value":"old"}`)
-	if errWrite := os.WriteFile(firstPath, oldPayload, 0o600); errWrite != nil {
-		t.Fatal(errWrite)
-	}
-	store := &pluginOAuthFileStore{
-		failAt:    2,
-		persisted: map[string][]byte{firstPath: bytes.Clone(oldPayload)},
-	}
+func newPluginOAuthRollbackHandler(
+	t *testing.T, store *pluginOAuthFileStore, authDir, firstPath string, oldPayload []byte,
+) (*Handler, string) {
+	t.Helper()
 	manager := coreauth.NewManager(store, nil, nil)
 	previous, _, errLoad := authFromFile(authDir, firstPath, oldPayload)
 	if errLoad != nil {
@@ -736,6 +729,21 @@ func TestPluginOAuthSaveFailureRestoresRuntimeAndDurableStore(t *testing.T) {
 	}
 	handler := NewHandler(&config.Config{AuthDir: authDir}, "", manager, withTokenStore(store))
 	t.Cleanup(func() { _ = handler.Close() })
+	return handler, previous.ID
+}
+
+func TestPluginOAuthSaveFailureRestoresRuntimeAndDurableStore(t *testing.T) {
+	authDir := t.TempDir()
+	firstPath := filepath.Join(authDir, "first.json")
+	oldPayload := []byte(`{"type":"custom-sso","value":"old"}`)
+	if errWrite := os.WriteFile(firstPath, oldPayload, 0o600); errWrite != nil {
+		t.Fatal(errWrite)
+	}
+	store := &pluginOAuthFileStore{
+		failAt:    2,
+		persisted: map[string][]byte{firstPath: bytes.Clone(oldPayload)},
+	}
+	handler, previousID := newPluginOAuthRollbackHandler(t, store, authDir, firstPath, oldPayload)
 	records := []*coreauth.Auth{
 		{
 			Provider: "custom-sso", FileName: "first.json",
@@ -754,7 +762,7 @@ func TestPluginOAuthSaveFailureRestoresRuntimeAndDurableStore(t *testing.T) {
 		strings.Contains(errSave.Error(), "ignored watcher mutation") {
 		t.Fatalf("saveClaimedPluginLoginRecords() error = %v", errSave)
 	}
-	current, exists := manager.GetByID(previous.ID)
+	current, exists := handler.authManager.GetByID(previousID)
 	if !exists || current == nil || current.Metadata["value"] != "old" {
 		t.Fatalf("runtime credential was not restored: exists=%t", exists)
 	}
@@ -784,18 +792,7 @@ func TestPluginOAuthRuntimeFailureRemovesNewCredential(t *testing.T) {
 		t.Fatal(errWrite)
 	}
 	store := &pluginOAuthFileStore{persisted: map[string][]byte{firstPath: bytes.Clone(oldPayload)}}
-	manager := coreauth.NewManager(store, nil, nil)
-	previous, _, errLoad := authFromFile(authDir, firstPath, oldPayload)
-	if errLoad != nil {
-		t.Fatal(errLoad)
-	}
-	if _, errRegister := manager.Register(
-		coreauth.WithSkipPersist(context.Background()), previous,
-	); errRegister != nil {
-		t.Fatal(errRegister)
-	}
-	handler := NewHandler(&config.Config{AuthDir: authDir}, "", manager, withTokenStore(store))
-	t.Cleanup(func() { _ = handler.Close() })
+	handler, previousID := newPluginOAuthRollbackHandler(t, store, authDir, firstPath, oldPayload)
 	handler.SetPostAuthPersistHook(
 		func(_ context.Context, auth *coreauth.Auth) error {
 			if auth.FileName == "second.json" {
@@ -821,11 +818,11 @@ func TestPluginOAuthRuntimeFailureRemovesNewCredential(t *testing.T) {
 		) {
 		t.Fatalf("saveClaimedPluginLoginRecords() error = %v", errSave)
 	}
-	current, exists := manager.GetByID(previous.ID)
+	current, exists := handler.authManager.GetByID(previousID)
 	if !exists || current == nil || current.Metadata["value"] != "old" {
 		t.Fatalf("previous runtime auth was not restored: exists=%t", exists)
 	}
-	if current, exists := manager.GetByID("second.json"); exists || current != nil {
+	if current, exists := handler.authManager.GetByID("second.json"); exists || current != nil {
 		t.Fatalf("new runtime auth remains: %#v", current)
 	}
 	first, errRead := os.ReadFile(firstPath)

@@ -20,47 +20,46 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-func TestRegisterAuthFromFileParsesWebsockets(t *testing.T) {
-	authDir := t.TempDir()
-	manager := coreauth.NewManager(nil, nil, nil)
-	h := &Handler{cfg: &config.Config{AuthDir: authDir}, authManager: manager}
-	path := filepath.Join(authDir, "codex.json")
-	data := []byte(`{"type":"codex","email":"user@example.com","websockets":true}`)
-	if err := os.WriteFile(path, data, 0o600); err != nil {
-		t.Fatalf("write auth file: %v", err)
-	}
-
-	if err := h.registerAuthFromFile(context.Background(), authDir, path, data); err != nil {
-		t.Fatalf("register auth file: %v", err)
-	}
-	registered, ok := manager.GetByID("codex.json")
-	if !ok {
-		t.Fatal("registered auth not found")
-	}
-	if registered.Attributes["websockets"] != "true" {
-		t.Fatalf("websockets attribute = %q, want true", registered.Attributes["websockets"])
-	}
-}
-
-func TestRegisterAuthFromFileAllowsPrivateProxyURL(t *testing.T) {
-	authDir := t.TempDir()
-	manager := coreauth.NewManager(nil, nil, nil)
-	h := &Handler{cfg: &config.Config{AuthDir: authDir}, authManager: manager}
-	path := filepath.Join(authDir, "codex.json")
-	data := []byte(`{"type":"codex","email":"user@example.com","proxy_url":"http://127.0.0.1:8080"}`)
-	if err := os.WriteFile(path, data, 0o600); err != nil {
-		t.Fatalf("write auth file: %v", err)
-	}
-
-	if err := h.registerAuthFromFile(context.Background(), authDir, path, data); err != nil {
-		t.Fatalf("register auth file: %v", err)
-	}
-	registered, ok := manager.GetByID("codex.json")
-	if !ok {
-		t.Fatal("registered auth not found")
-	}
-	if registered.ProxyURL != "http://127.0.0.1:8080" {
-		t.Fatalf("proxy URL = %q", registered.ProxyURL)
+func TestRegisterAuthFromFileParsesCredentialOptions(t *testing.T) {
+	for _, tc := range []struct {
+		name, payload, want string
+		get                 func(*coreauth.Auth) string
+	}{
+		{
+			name:    "websockets",
+			payload: `{"type":"codex","email":"user@example.com","websockets":true}`,
+			want:    "true",
+			get:     func(auth *coreauth.Auth) string { return auth.Attributes["websockets"] },
+		},
+		{
+			name:    "private proxy URL",
+			payload: `{"type":"codex","email":"user@example.com","proxy_url":"http://127.0.0.1:8080"}`,
+			want:    "http://127.0.0.1:8080",
+			get:     func(auth *coreauth.Auth) string { return auth.ProxyURL },
+		},
+	} {
+		t.Run(
+			tc.name, func(t *testing.T) {
+				authDir := t.TempDir()
+				manager := coreauth.NewManager(nil, nil, nil)
+				h := &Handler{cfg: &config.Config{AuthDir: authDir}, authManager: manager}
+				path := filepath.Join(authDir, "codex.json")
+				data := []byte(tc.payload)
+				if err := os.WriteFile(path, data, 0o600); err != nil {
+					t.Fatalf("write auth file: %v", err)
+				}
+				if err := h.registerAuthFromFile(t.Context(), authDir, path, data); err != nil {
+					t.Fatalf("register auth file: %v", err)
+				}
+				registered, ok := manager.GetByID("codex.json")
+				if !ok || registered == nil {
+					t.Fatal("registered auth not found")
+				}
+				if got := tc.get(registered); got != tc.want {
+					t.Fatalf("%s = %q, want %q", tc.name, got, tc.want)
+				}
+			},
+		)
 	}
 }
 

@@ -185,7 +185,7 @@ func compileAPIKeyPolicy(rule internalconfig.APIKeyRule) (compiledAPIKeyPolicy, 
 	if compiled.profile == "" {
 		compiled.profile = "default"
 	}
-	if !validAPIKeyPolicyProfile(compiled.profile) {
+	if !internalconfig.ValidAPIKeyPolicyProfile(compiled.profile) {
 		return compiledAPIKeyPolicy{}, errors.New("invalid API key policy profile")
 	}
 	if rawTTL := strings.TrimSpace(rule.ReservationTTL); rawTTL != "" {
@@ -245,20 +245,6 @@ func compileAPIKeyPolicy(rule internalconfig.APIKeyRule) (compiledAPIKeyPolicy, 
 		},
 	)
 	return compiled, nil
-}
-
-func validAPIKeyPolicyProfile(profile string) bool {
-	if len(profile) == 0 || len(profile) > 128 {
-		return false
-	}
-	for index := range len(profile) {
-		ch := profile[index]
-		if (ch < 'a' || ch > 'z') && (ch < 'A' || ch > 'Z') &&
-			(ch < '0' || ch > '9') && ch != '.' && ch != '_' && ch != '-' {
-			return false
-		}
-	}
-	return true
 }
 
 func apiKeyPolicyError(handlerType string, status int, retryAt time.Time) *ErrorMessage {

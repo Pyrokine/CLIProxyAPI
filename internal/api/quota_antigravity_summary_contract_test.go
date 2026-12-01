@@ -112,8 +112,8 @@ func TestAntigravitySummaryHTTPPreservesGroupedWindowsAndPartialTier(t *testing.
 		{name: "secondary after empty grouped response", firstBody: `{"groups":[]}`, quotaBody: grouped, wantCalls: 3},
 		{
 			name: "secondary after unusable buckets",
-			firstBody: (`{"groups":[{"buckets":[{}, {"remainingFraction":"unknown"}, {"remainingFraction":-1}, {` +
-				`"remainingFraction":1.01}]}]}`),
+			firstBody: `{"groups":[{"buckets":[{}, {"remainingFraction":"unknown"}, {"remainingFraction":-1}, {` +
+				`"remainingFraction":1.01}]}]}`,
 			quotaBody: grouped, wantCalls: 3,
 		},
 		{name: "legacy flat response", quotaBody: flat, wantCalls: 2},
@@ -324,9 +324,9 @@ func TestAntigravityQuotaVerificationRequiresTypedDetailsAndExactLink(t *testing
 
 func TestAntigravityQuotaVerificationThroughManagementStatus(t *testing.T) {
 	t.Setenv("MANAGEMENT_PASSWORD", "test-management-password")
-	const quotaData = ((`{"groups":[{"displayName":"retained-usage","buckets":[{` +
+	const quotaData = (`{"groups":[{"displayName":"retained-usage","buckets":[{` +
 		`"window":"weekly","remainingFraction":0}]}],`) +
-		`"opaque_integer":9007199254740993}`)
+		`"opaque_integer":9007199254740993}`
 	const otherAuth = "other-synthetic-account"
 	phase, calls := "success", 0
 	var accountIndex string

@@ -29,8 +29,8 @@ func (t *PayloadReplaceTarget) UnmarshalYAML(node *yaml.Node) error {
 	var value wireTarget
 	if err := node.Decode(&value); err != nil || node.Kind != yaml.MappingNode {
 		return fmt.Errorf(
-			("payload replacement target must be a mapping with a string role, boolean all, integer positions, " +
-				"or string paths"),
+			"payload replacement target must be a mapping with a string role, boolean all, integer positions, " +
+				"or string paths",
 		)
 	}
 	for i := 0; i < len(node.Content); i += 2 {

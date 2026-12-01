@@ -133,23 +133,10 @@ func (h *BaseAPIHandler) ExecuteModel(ctx context.Context, req ModelExecutionReq
 	if req.Stream {
 		return ModelExecutionResponse{}, modelExecutionModeError("ExecuteModel requires Stream=false")
 	}
-	if errProxy := validateModelExecutionProxy(req.ProxyURL); errProxy != nil {
-		return ModelExecutionResponse{}, errProxy
+	ctx, errMsg := modelExecutionContext(ctx, req)
+	if errMsg != nil {
+		return ModelExecutionResponse{}, errMsg
 	}
-	path := strings.TrimSpace(req.Path)
-	if path != "" && !validModelExecutionPath(path) {
-		return ModelExecutionResponse{}, modelExecutionModeError("invalid request path")
-	}
-	ctx = coreexecutor.WithoutStreamDeliveryAcknowledgement(ctx)
-	ctx = coreusage.WithoutStreamDelivery(ctx)
-	if scope := strings.TrimSpace(req.CallerScope); scope != "" {
-		ctx = context.WithValue(ctx, pluginCallerScopeContextKey{}, scope)
-	}
-	ctx = withModelExecutionPath(ctx, path)
-	ctx = withForcedModelProvider(ctx, req.ForcedProvider)
-	ctx = WithPinnedAuthID(ctx, req.AuthID)
-	ctx = coreexecutor.WithRequestProxyURL(ctx, req.ProxyURL)
-	ctx = context.WithValue(ctx, protocolAuthSelectionModelContextKey{}, "")
 	responseProtocol := modelExecutionResponseProtocol(req.EntryProtocol, req.ExitProtocol)
 	body, headers, errMsg := h.executeNonStream(
 		ctx, req.EntryProtocol, responseProtocol, req.Model, cloneBytes(req.Body), req.Alt,
@@ -178,23 +165,10 @@ func (h *BaseAPIHandler) ExecuteModelStream(ctx context.Context, req ModelExecut
 	if !req.Stream {
 		return ModelExecutionStream{}, modelExecutionModeError("ExecuteModelStream requires Stream=true")
 	}
-	if errProxy := validateModelExecutionProxy(req.ProxyURL); errProxy != nil {
-		return ModelExecutionStream{}, errProxy
+	ctx, errMsg := modelExecutionContext(ctx, req)
+	if errMsg != nil {
+		return ModelExecutionStream{}, errMsg
 	}
-	path := strings.TrimSpace(req.Path)
-	if path != "" && !validModelExecutionPath(path) {
-		return ModelExecutionStream{}, modelExecutionModeError("invalid request path")
-	}
-	ctx = coreexecutor.WithoutStreamDeliveryAcknowledgement(ctx)
-	ctx = coreusage.WithoutStreamDelivery(ctx)
-	if scope := strings.TrimSpace(req.CallerScope); scope != "" {
-		ctx = context.WithValue(ctx, pluginCallerScopeContextKey{}, scope)
-	}
-	ctx = withModelExecutionPath(ctx, path)
-	ctx = withForcedModelProvider(ctx, req.ForcedProvider)
-	ctx = WithPinnedAuthID(ctx, req.AuthID)
-	ctx = coreexecutor.WithRequestProxyURL(ctx, req.ProxyURL)
-	ctx = context.WithValue(ctx, protocolAuthSelectionModelContextKey{}, "")
 	responseProtocol := modelExecutionResponseProtocol(req.EntryProtocol, req.ExitProtocol)
 	dataChan, headers, errChan := h.executeStreamWithAuthManager(
 		ctx, req.EntryProtocol, responseProtocol, req.Model, cloneBytes(req.Body), req.Alt,
@@ -261,6 +235,26 @@ func (h *BaseAPIHandler) ExecuteProtocolStreamWithAuthManager(
 		return ModelExecutionStream{}, errMsg
 	}
 	return ModelExecutionStream{StatusCode: http.StatusOK, Headers: cloneHeader(headers), Chunks: chunks}, nil
+}
+
+func modelExecutionContext(ctx context.Context, req ModelExecutionRequest) (context.Context, *ErrorMessage) {
+	if errProxy := validateModelExecutionProxy(req.ProxyURL); errProxy != nil {
+		return nil, errProxy
+	}
+	path := strings.TrimSpace(req.Path)
+	if path != "" && !validModelExecutionPath(path) {
+		return nil, modelExecutionModeError("invalid request path")
+	}
+	ctx = coreexecutor.WithoutStreamDeliveryAcknowledgement(ctx)
+	ctx = coreusage.WithoutStreamDelivery(ctx)
+	if scope := strings.TrimSpace(req.CallerScope); scope != "" {
+		ctx = context.WithValue(ctx, pluginCallerScopeContextKey{}, scope)
+	}
+	ctx = withModelExecutionPath(ctx, path)
+	ctx = withForcedModelProvider(ctx, req.ForcedProvider)
+	ctx = WithPinnedAuthID(ctx, req.AuthID)
+	ctx = coreexecutor.WithRequestProxyURL(ctx, req.ProxyURL)
+	return context.WithValue(ctx, protocolAuthSelectionModelContextKey{}, ""), nil
 }
 
 func protocolExecutionContext(ctx context.Context, req ProtocolExecutionRequest) (context.Context, *ErrorMessage) {

@@ -16,10 +16,10 @@ type configYAMLCatalogTransaction struct {
 	transaction    *modelcatalog.UpdateTransaction
 	previousConfig *config.Config
 	previousYAML   []byte
-	previousExists bool
 	written        config.FileSnapshot
-	writesCatalog  bool
 	rollbackUsage  func() error
+	previousExists bool
+	writesCatalog  bool
 }
 
 func (h *Handler) prepareConfigYAMLCatalog(
@@ -36,7 +36,7 @@ func (h *Handler) prepareConfigYAMLCatalog(
 	if len(document.Content) == 0 {
 		return nil, nil
 	}
-	aliases, _, err := yamlEffectiveMappingValue(document.Content[0], "oauth-model-alias", nil)
+	aliases, _, err := config.YAMLEffectiveMappingValue(document.Content[0], "oauth-model-alias")
 	if err != nil || aliases == nil {
 		return nil, err
 	}
@@ -79,7 +79,7 @@ func unchangedYAMLOAuthAliases(previous []byte, aliases *yaml.Node) (bool, error
 	if err != nil || len(document.Content) == 0 {
 		return false, err
 	}
-	before, _, err := yamlEffectiveMappingValue(document.Content[0], "oauth-model-alias", nil)
+	before, _, err := config.YAMLEffectiveMappingValue(document.Content[0], "oauth-model-alias")
 	if err != nil || before == nil {
 		return false, err
 	}

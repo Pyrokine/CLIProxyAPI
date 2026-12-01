@@ -677,13 +677,13 @@ func TestKimiExecutorResponsesCompactErrors(t *testing.T) {
 	}
 }
 
-const kimiCompactionTestOutput = ((`[{"type":"message","role":"assistant","status":"completed","content":[{` +
+const kimiCompactionTestOutput = (`[{"type":"message","role":"assistant","status":"completed","content":[{` +
 	`"type":"output_text","text":"summary `) +
-	`from the selected Kimi model"}]}]`)
+	`from the selected Kimi model"}]}]`
 
-const kimiCompactionTestUsage = ((`{"input_tokens":12,"output_tokens":6,"total_tokens":18,` +
+const kimiCompactionTestUsage = (`{"input_tokens":12,"output_tokens":6,"total_tokens":18,` +
 	`"input_tokens_details":{"cached_tokens":4},`) +
-	`"output_tokens_details":{"reasoning_tokens":2}}`)
+	`"output_tokens_details":{"reasoning_tokens":2}}`
 
 const kimiCompactionTestResponse = `{"object":"response","status":"completed","model":"kimi-for-coding","output":` +
 	kimiCompactionTestOutput + `,"usage":` + kimiCompactionTestUsage + `}`
@@ -1039,8 +1039,8 @@ func TestKimiResponsesCompactionRejectsInvalidSummary(t *testing.T) {
 		},
 		{
 			"refusal with text",
-			(`{"status":"completed","output":[{"type":"message","role":"assistant","content":[{` +
-				`"type":"output_text","text":"partial"},{"type":"refusal","refusal":"fixture"}]}]`),
+			`{"status":"completed","output":[{"type":"message","role":"assistant","content":[{` +
+				`"type":"output_text","text":"partial"},{"type":"refusal","refusal":"fixture"}]}]`,
 			"refused",
 		},
 		{

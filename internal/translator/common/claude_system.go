@@ -2,8 +2,11 @@ package common
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"strings"
 
+	"github.com/Pyrokine/CLIProxyAPI/v6/internal/thinking"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/util"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
@@ -145,4 +148,85 @@ func claudeJSONSchemaPrompt(schema, label string) string {
 		label + "JSON Schema:\n" + schema +
 		("\nDo not include any explanations, markdown code blocks (such as ```json), or any text outside of the " +
 			"JSON object.")
+}
+
+// ClaudeFallbackUserID hashes a request seed or derives one from the model and instructions.
+func ClaudeFallbackUserID(root gjson.Result, modelName, seed string) string {
+	if seed == "" {
+		seed = "model\x00" + strings.TrimSpace(modelName)
+		for _, path := range []string{"instructions", "system"} {
+			if value := root.Get(path); value.Exists() {
+				seed += "\x00" + path + "\x00" + value.Raw
+			}
+		}
+	}
+	if strings.Trim(seed, "\x00") == "model" {
+		return "unknown"
+	}
+	sum := sha256.Sum256([]byte(seed))
+	return hex.EncodeToString(sum[:])
+}
+
+// ClaudeIdentityText collects the text fields used to seed a stable user ID.
+func ClaudeIdentityText(content gjson.Result) string {
+	if content.Type == gjson.String {
+		return strings.TrimSpace(content.String())
+	}
+	if !content.IsArray() {
+		return ""
+	}
+	var texts []string
+	content.ForEach(
+		func(_, part gjson.Result) bool {
+			switch part.Get("type").String() {
+			case "text", "input_text", "output_text":
+				if text := strings.TrimSpace(part.Get("text").String()); text != "" {
+					texts = append(texts, text)
+				}
+			}
+			return true
+		},
+	)
+	return strings.Join(texts, "\n")
+}
+
+// SetClaudeLegacyThinking translates an effort level for budget-based Claude models.
+func SetClaudeLegacyThinking(out []byte, effort string) []byte {
+	if budget, ok := thinking.ConvertLevelToBudget(effort); ok {
+		switch {
+		case budget == 0:
+			out, _ = sjson.SetBytes(out, "thinking.type", "disabled")
+		case budget == -1 || budget > 0:
+			out, _ = sjson.SetBytes(out, "thinking.type", "enabled")
+			if budget > 0 {
+				out, _ = sjson.SetBytes(out, "thinking.budget_tokens", budget)
+			}
+		}
+	}
+	return out
+}
+
+// CopyGeminiClaudeSystemInstruction converts the top-level Claude system value.
+func CopyGeminiClaudeSystemInstruction(out []byte, path string, system gjson.Result) []byte {
+	switch {
+	case system.Type == gjson.String:
+		if !util.IsClaudeCodeAttributionSystemText(system.String()) {
+			out, _ = sjson.SetBytes(out, path+".parts.-1.text", system.String())
+		}
+	case system.IsArray():
+		var parts [][]byte
+		for _, part := range system.Array() {
+			text := part.Get("text")
+			if part.Get("type").String() == "text" && text.Type == gjson.String &&
+				!util.IsClaudeCodeAttributionSystemText(text.String()) {
+				data, _ := sjson.SetBytes([]byte(`{"text":""}`), "text", text.String())
+				parts = append(parts, data)
+			}
+		}
+		if len(parts) > 0 {
+			instruction, _ := sjson.SetRawBytes([]byte(`{"role":"user","parts":[]}`), "parts", JoinRawArray(parts))
+			out, _ = sjson.SetRawBytes(out, path, instruction)
+		}
+	}
+	return out
 }

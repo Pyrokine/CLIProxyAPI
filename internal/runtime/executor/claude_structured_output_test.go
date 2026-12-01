@@ -18,9 +18,9 @@ import (
 	"github.com/tidwall/sjson"
 )
 
-const claudeOutputSchemaFixture = ((`{"type":"object","properties":{"fixture_schema_key":{"type":"string"}},` +
+const claudeOutputSchemaFixture = (`{"type":"object","properties":{"fixture_schema_key":{"type":"string"}},` +
 	`"required":["fixture_schema_key"],`) +
-	`"additionalProperties":false}`)
+	`"additionalProperties":false}`
 
 func claudeStructuredOutputRequest(from sdktranslator.Format, model string) cliproxyexecutor.Request {
 	const title = `"name":"fixture_result","description":"Use the fixture label.","strict":true,"schema":` +

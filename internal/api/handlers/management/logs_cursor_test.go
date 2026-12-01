@@ -385,24 +385,30 @@ func TestGetLogsCursorResetAfterTruncateTailsLimit(t *testing.T) {
 	}
 }
 
-func TestGetLogsCursorReadsAcrossRotation(t *testing.T) {
-	dir := t.TempDir()
-	line1 := "[2026-06-15 10:00:00] first"
-	line2 := "[2026-06-15 10:00:01] second"
-	line3 := "[2026-06-15 10:00:02] third"
-	writeMainLog(t, dir, line1+"\n")
+func prepareRotatedMainLog(t *testing.T, dir, firstLine, unreadLine, nextLine string) string {
+	t.Helper()
+	writeMainLog(t, dir, firstLine+"\n")
 	initial := performGetLogs(t, newLogsTestHandler(dir, true), "/v0/management/logs?limit=1")
 
-	appendMainLog(t, dir, line2+"\n")
+	appendMainLog(t, dir, unreadLine+"\n")
 	if err := os.Rename(
 		filepath.Join(dir, defaultLogFileName), filepath.Join(dir, defaultLogFileName+".1"),
 	); err != nil {
 		t.Fatalf("rotate main log: %v", err)
 	}
-	writeMainLog(t, dir, line3+"\n")
+	writeMainLog(t, dir, nextLine+"\n")
+	return initial.NextCursor
+}
+
+func TestGetLogsCursorReadsAcrossRotation(t *testing.T) {
+	dir := t.TempDir()
+	line1 := "[2026-06-15 10:00:00] first"
+	line2 := "[2026-06-15 10:00:01] second"
+	line3 := "[2026-06-15 10:00:02] third"
+	cursor := prepareRotatedMainLog(t, dir, line1, line2, line3)
 
 	resp := performGetLogs(
-		t, newLogsTestHandler(dir, true), "/v0/management/logs?cursor="+url.QueryEscape(initial.NextCursor)+"&limit=10",
+		t, newLogsTestHandler(dir, true), "/v0/management/logs?cursor="+url.QueryEscape(cursor)+"&limit=10",
 	)
 	wantLines := []string{line2, line3}
 	if !reflect.DeepEqual(resp.Lines, utcLogLines(wantLines)) {
@@ -418,19 +424,10 @@ func TestGetLogsCursorReadsRotatedFileWhenNewMainIsSmaller(t *testing.T) {
 	line1 := "[2026-06-15 10:00:00] first line with enough bytes"
 	line2 := "[2026-06-15 10:00:01] second"
 	line3 := "new"
-	writeMainLog(t, dir, line1+"\n")
-	initial := performGetLogs(t, newLogsTestHandler(dir, true), "/v0/management/logs?limit=1")
-
-	appendMainLog(t, dir, line2+"\n")
-	if err := os.Rename(
-		filepath.Join(dir, defaultLogFileName), filepath.Join(dir, defaultLogFileName+".1"),
-	); err != nil {
-		t.Fatalf("rotate main log: %v", err)
-	}
-	writeMainLog(t, dir, line3+"\n")
+	cursor := prepareRotatedMainLog(t, dir, line1, line2, line3)
 
 	resp := performGetLogs(
-		t, newLogsTestHandler(dir, true), "/v0/management/logs?cursor="+url.QueryEscape(initial.NextCursor)+"&limit=1",
+		t, newLogsTestHandler(dir, true), "/v0/management/logs?cursor="+url.QueryEscape(cursor)+"&limit=1",
 	)
 	if !reflect.DeepEqual(resp.Lines, utcLogLines([]string{line2})) {
 		t.Fatalf("lines = %#v, want rotated unread line", resp.Lines)
@@ -485,8 +482,8 @@ func TestGetLogsZeroOffsetCursorWithPartialLineReadsAcrossRotation(t *testing.T)
 	}
 }
 
-func TestGetLogsZeroOffsetCursorWithEmptyFileReadsAcrossRotation(t *testing.T) {
-	dir := t.TempDir()
+func getEmptyMainLogCursor(t *testing.T, dir string) (string, logCursor) {
+	t.Helper()
 	writeMainLog(t, dir, "")
 	initial := performGetLogs(t, newLogsTestHandler(dir, true), "/v0/management/logs?limit=1")
 	if initial.NextCursor == "" {
@@ -499,6 +496,12 @@ func TestGetLogsZeroOffsetCursorWithEmptyFileReadsAcrossRotation(t *testing.T) {
 	if cursor.Offset != 0 || cursor.Size != 0 {
 		t.Fatalf("cursor offset/size = %d/%d, want empty zero offset", cursor.Offset, cursor.Size)
 	}
+	return initial.NextCursor, cursor
+}
+
+func TestGetLogsZeroOffsetCursorWithEmptyFileReadsAcrossRotation(t *testing.T) {
+	dir := t.TempDir()
+	token, cursor := getEmptyMainLogCursor(t, dir)
 
 	appendMainLog(t, dir, "first\n")
 	mainPath := filepath.Join(dir, defaultLogFileName)
@@ -512,7 +515,7 @@ func TestGetLogsZeroOffsetCursorWithEmptyFileReadsAcrossRotation(t *testing.T) {
 	writeMainLog(t, dir, "second\n")
 
 	resp := performGetLogs(
-		t, newLogsTestHandler(dir, true), "/v0/management/logs?cursor="+url.QueryEscape(initial.NextCursor)+"&limit=1",
+		t, newLogsTestHandler(dir, true), "/v0/management/logs?cursor="+url.QueryEscape(token)+"&limit=1",
 	)
 	if !reflect.DeepEqual(resp.Lines, []string{"first"}) {
 		t.Fatalf("lines = %#v, want first rotated line", resp.Lines)
@@ -534,18 +537,7 @@ func TestGetLogsZeroOffsetCursorWithEmptyFileReadsAcrossRotation(t *testing.T) {
 
 func TestGetLogsZeroOffsetCursorWithEmptyFileReadsAcrossTwoRotations(t *testing.T) {
 	dir := t.TempDir()
-	writeMainLog(t, dir, "")
-	initial := performGetLogs(t, newLogsTestHandler(dir, true), "/v0/management/logs?limit=1")
-	if initial.NextCursor == "" {
-		t.Fatal("initial next-cursor is empty")
-	}
-	cursor, errCursor := decodeLogCursor(initial.NextCursor)
-	if errCursor != nil {
-		t.Fatalf("decode initial cursor: %v", errCursor)
-	}
-	if cursor.Offset != 0 || cursor.Size != 0 {
-		t.Fatalf("cursor offset/size = %d/%d, want empty zero offset", cursor.Offset, cursor.Size)
-	}
+	token, cursor := getEmptyMainLogCursor(t, dir)
 
 	mainPath := filepath.Join(dir, defaultLogFileName)
 	firstRotatedPath := filepath.Join(dir, defaultLogFileName+".1")
@@ -573,7 +565,7 @@ func TestGetLogsZeroOffsetCursorWithEmptyFileReadsAcrossTwoRotations(t *testing.
 	writeMainLog(t, dir, "third\n")
 
 	resp := performGetLogs(
-		t, newLogsTestHandler(dir, true), "/v0/management/logs?cursor="+url.QueryEscape(initial.NextCursor)+"&limit=1",
+		t, newLogsTestHandler(dir, true), "/v0/management/logs?cursor="+url.QueryEscape(token)+"&limit=1",
 	)
 	if !reflect.DeepEqual(resp.Lines, []string{"first"}) {
 		t.Fatalf("lines = %#v, want oldest rotated line", resp.Lines)

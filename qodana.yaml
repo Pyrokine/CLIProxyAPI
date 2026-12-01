@@ -1,10 +1,25 @@
-#-------------------------------------------------------------------------------#
-#               Qodana analysis is configured by qodana.yaml file               #
-#             https://www.jetbrains.com/help/qodana/qodana-yaml.html            #
-#-------------------------------------------------------------------------------#
-version: "1.0"
-
+version: '1.0'
+linter: jetbrains/qodana-go:2026.3
 profile:
-    name: qodana.recommended
-
-linter: jetbrains/qodana-go:2025.3
+    base:
+        name: empty
+    inspections:
+        - group: ALL
+          enabled: true
+        # 常量统一放右侧，保留 ConstantOnLHSOfComparisonJS
+        - inspection: ConstantOnRHSOfComparisonJS
+          enabled: false
+        - inspection: ChainedFunctionCallJS
+          enabled: false
+        - inspection: NestedFunctionCallJS
+          enabled: false
+        - inspection: AnonymousFunctionJS
+          enabled: false
+        - inspection: ConditionalExpressionJS
+          enabled: false
+        - inspection: FunctionWithMultipleReturnPointsJS
+          enabled: false
+        # The JS plugin looks up these four callbacks by their registered names.
+        - inspection: FunctionNamingConventionJS
+          options:
+              m_regex: '[a-z][A-Za-z]*|on_before_request|on_after_(?:auth_request|(?:non)?stream_response)'

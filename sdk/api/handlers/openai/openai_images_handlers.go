@@ -10,7 +10,6 @@ import (
 	"io"
 	"mime/multipart"
 	"net/http"
-	"net/textproto"
 	"sort"
 	"strconv"
 	"strings"
@@ -19,6 +18,7 @@ import (
 
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/clienterror"
 	internalconfig "github.com/Pyrokine/CLIProxyAPI/v6/internal/config"
+	"github.com/Pyrokine/CLIProxyAPI/v6/internal/httpwire"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/registry"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/thinking"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/util"
@@ -47,15 +47,6 @@ const (
 	maxResponsesSSEFrameBytes         = 50 << 20
 	maxSSEFragmentInsertions          = 64
 )
-
-type imageCallResult struct {
-	Result        string
-	RevisedPrompt string
-	OutputFormat  string
-	Size          string
-	Background    string
-	Quality       string
-}
 
 type xaiImageResult struct {
 	B64JSON       string
@@ -621,14 +612,6 @@ func buildOpenAICompatImagesJSONRequest(rawJSON []byte, imageModel string, strea
 	return payload
 }
 
-func cloneMIMEHeader(src textproto.MIMEHeader) textproto.MIMEHeader {
-	dst := make(textproto.MIMEHeader, len(src))
-	for key, values := range src {
-		dst[key] = append([]string(nil), values...)
-	}
-	return dst
-}
-
 func buildOpenAICompatImagesMultipartRequest(form *multipart.Form, imageModel string, stream bool) (
 	out []byte,
 	contentType string,
@@ -662,35 +645,12 @@ func buildOpenAICompatImagesMultipartRequest(form *multipart.Form, imageModel st
 			}
 		}
 	}
-	for key, files := range form.File {
-		for _, fileHeader := range files {
-			if fileHeader == nil {
-				continue
-			}
-			header := cloneMIMEHeader(fileHeader.Header)
-			header.Set("Content-Disposition", multipart.FileContentDisposition(key, fileHeader.Filename))
-			if header.Get("Content-Type") == "" {
-				header.Set("Content-Type", "application/octet-stream")
-			}
-			part, errCreate := writer.CreatePart(header)
-			if errCreate != nil {
-				return nil, "", fmt.Errorf("create file field %s failed: %w", key, errCreate)
-			}
-			src, errOpen := fileHeader.Open()
-			if errOpen != nil {
-				return nil, "", fmt.Errorf("open upload file failed: %w", errOpen)
-			}
-			_, errCopy := io.Copy(part, src)
-			if errClose := src.Close(); errClose != nil {
-				log.Errorf("openai images: close upload file error: %v", errClose)
-				if errCopy == nil {
-					errCopy = errClose
-				}
-			}
-			if errCopy != nil {
-				return nil, "", fmt.Errorf("copy upload file failed: %w", errCopy)
-			}
-		}
+	if errCopy := httpwire.CopyMultipartFiles(
+		writer, form.File, func(err error) {
+			log.Errorf("openai images: close upload file error: %v", err)
+		},
+	); errCopy != nil {
+		return nil, "", errCopy
 	}
 	if errClose := writer.Close(); errClose != nil {
 		return nil, "", fmt.Errorf("close multipart writer failed: %w", errClose)
@@ -885,6 +845,25 @@ func setImageArtifactFields(item []byte, artifact materializedImageArtifact) []b
 		item, _ = sjson.SetBytes(item, "sha256", artifact.record.SHA256)
 	}
 	return item
+}
+
+func imageStreamCompletionPayload(
+	eventName, responseFormat, b64 string,
+	artifact materializedImageArtifact,
+	usageRaw []byte,
+) []byte {
+	data, _ := sjson.SetBytes([]byte(`{"type":""}`), "type", eventName)
+	if responseFormat == "url" {
+		data, _ = sjson.SetBytes(data, "url", artifact.contentURL)
+	} else {
+		data, _ = sjson.SetBytes(data, "b64_json", b64)
+		data, _ = sjson.SetBytes(data, "content_url", artifact.contentURL)
+	}
+	data = setImageArtifactFields(data, artifact)
+	if len(usageRaw) > 0 && json.Valid(usageRaw) {
+		data, _ = sjson.SetRawBytes(data, "usage", usageRaw)
+	}
+	return data
 }
 
 func isMaterializableImageURL(raw string) bool {
@@ -1439,18 +1418,19 @@ func (h *APIHandler) collectOpenAICompatImages(c *gin.Context, compatReq []byte,
 	}
 
 	out, err := h.rewriteOpenAICompatImagesPayload(cliCtx, c, resp, true)
+	finalErr = h.deliverImageResponse(c, upstreamHeaders, out, err)
+	cliCancel(finalErr)
+}
+
+func (h *APIHandler) deliverImageResponse(c *gin.Context, upstreamHeaders http.Header, out []byte, err error) error {
 	if err != nil {
 		errMsg := imageErrorMessage(err, http.StatusBadGateway)
-		finalErr = imageHandlerError(errMsg)
 		h.WriteErrorResponse(c, sanitizeOpenAIUpstreamError(errMsg))
-		cliCancel(finalErr)
-		return
+		return imageHandlerError(errMsg)
 	}
-
 	handlers.WriteUpstreamHeaders(c.Writer.Header(), upstreamHeaders)
 	flusher, _ := c.Writer.(http.Flusher)
-	finalErr = deliverCollectedImagesResponse(c.Writer, flusher, out, nil)
-	cliCancel(finalErr)
+	return deliverCollectedImagesResponse(c.Writer, flusher, out, nil)
 }
 
 func (h *APIHandler) startStreamWaitKeepAlive(
@@ -1552,25 +1532,9 @@ func (h *APIHandler) streamOpenAICompatImages(c *gin.Context, compatReq []byte, 
 	dataChan, upstreamHeaders, errChan := h.ExecuteImageStreamChunksWithAuthManager(
 		cliCtx, xaiImagesHandlerType, model, compatReq, "",
 	)
-	chunk, errMsg, errInitial := receiveInitialResponsesStreamChunk(cliCtx, dataChan, errChan, nil, nil)
-	if finalErr = stopKeepAlive(); finalErr != nil {
-		cliCancel(finalErr)
-		return
-	}
+	chunk, errInitial := h.waitForImagesStream(cliCtx, c, flusher, dataChan, errChan, stopKeepAlive)
 	if errInitial != nil {
-		if cliCtx.Err() != nil {
-			finalErr = context.Cause(cliCtx)
-			handlers.MarkStreamRequestFailure(c, finalErr)
-			cliCancel(finalErr)
-			return
-		}
-		errMsg = imageErrorMessage(fmt.Errorf("upstream returned empty image stream"), http.StatusBadGateway)
-	}
-	if errMsg != nil {
-		finalErr = imageHandlerError(errMsg)
-		if errWrite := h.writeInitialStreamError(c, flusher, errMsg); errWrite != nil {
-			finalErr = errors.Join(finalErr, errWrite)
-		}
+		finalErr = errInitial
 		cliCancel(finalErr)
 		return
 	}
@@ -1580,6 +1544,32 @@ func (h *APIHandler) streamOpenAICompatImages(c *gin.Context, compatReq []byte, 
 	handlers.WriteUpstreamHeaders(c.Writer.Header(), upstreamHeaders)
 	finalErr = h.forwardRawImageStreamChunks(cliCtx, c, dataChan, errChan, chunk)
 	cliCancel(finalErr)
+}
+
+func (h *APIHandler) waitForImagesStream(
+	ctx context.Context, c *gin.Context, flusher http.Flusher, data <-chan coreexecutor.StreamChunk,
+	errs <-chan *handlers.ErrorMessage, stopKeepAlive func() error,
+) (coreexecutor.StreamChunk, error) {
+	chunk, errMsg, errInitial := receiveInitialResponsesStreamChunk(ctx, data, errs, nil, nil)
+	if err := stopKeepAlive(); err != nil {
+		return coreexecutor.StreamChunk{}, err
+	}
+	if errInitial != nil {
+		if ctx.Err() != nil {
+			cause := context.Cause(ctx)
+			handlers.MarkStreamRequestFailure(c, cause)
+			return coreexecutor.StreamChunk{}, cause
+		}
+		errMsg = imageErrorMessage(fmt.Errorf("upstream returned empty image stream"), http.StatusBadGateway)
+	}
+	if errMsg != nil {
+		err := imageHandlerError(errMsg)
+		if errWrite := h.writeInitialStreamError(c, flusher, errMsg); errWrite != nil {
+			err = errors.Join(err, errWrite)
+		}
+		return coreexecutor.StreamChunk{}, err
+	}
+	return chunk, nil
 }
 
 func (h *APIHandler) forwardRawImageStream(
@@ -1628,6 +1618,46 @@ func (h *APIHandler) forwardRawImageStreamChunks(
 	return h.forwardRawImageStreamChunksWithMode(ctx, c, data, errs, false, initial...)
 }
 
+func imageStreamErrorPayload(errMsg *handlers.ErrorMessage) []byte {
+	status := http.StatusInternalServerError
+	if errMsg.StatusCode > 0 {
+		status = errMsg.StatusCode
+	}
+	errText := http.StatusText(status)
+	if errMsg.Error != nil && strings.TrimSpace(errMsg.Error.Error()) != "" {
+		errText = errMsg.Error.Error()
+	}
+	return handlers.BuildErrorResponseBody(status, safeOpenAIUpstreamErrorText(errText))
+}
+
+func imageStreamCompletionError(sawPayload, completed bool) error {
+	if !sawPayload {
+		return fmt.Errorf("upstream returned empty image stream")
+	}
+	if !completed {
+		return fmt.Errorf("image stream disconnected before completion")
+	}
+	return nil
+}
+
+func imageStreamFrameWriters(
+	acc *sseFrameAccumulator,
+	processFrames func([][]byte) error,
+	writeProcessingError func(error, bool) error,
+) (func([]byte) error, func() error) {
+	writeFrames := func(frames [][]byte, flushOnError bool) error {
+		if err := processFrames(frames); err != nil {
+			return writeProcessingError(err, flushOnError)
+		}
+		if err := acc.Err(); err != nil {
+			return writeProcessingError(err, flushOnError)
+		}
+		return nil
+	}
+	return func(chunk []byte) error { return writeFrames(acc.AddChunk(chunk), true) },
+		func() error { return writeFrames(acc.Flush(), false) }
+}
+
 func (h *APIHandler) forwardRawImageStreamChunksWithMode(
 	ctx context.Context,
 	c *gin.Context,
@@ -1648,15 +1678,7 @@ func (h *APIHandler) forwardRawImageStreamChunksWithMode(
 		if errMsg == nil {
 			return nil
 		}
-		status := http.StatusInternalServerError
-		if errMsg.StatusCode > 0 {
-			status = errMsg.StatusCode
-		}
-		errText := http.StatusText(status)
-		if errMsg.Error != nil && strings.TrimSpace(errMsg.Error.Error()) != "" {
-			errText = errMsg.Error.Error()
-		}
-		body := handlers.BuildErrorResponseBody(status, safeOpenAIUpstreamErrorText(errText))
+		body := imageStreamErrorPayload(errMsg)
 		return handlers.WriteStreamBytes(
 			c.Writer, []byte("event: error\ndata: "), body, []byte("\n\n"),
 		)
@@ -1713,27 +1735,13 @@ func (h *APIHandler) forwardRawImageStreamChunksWithMode(
 		}
 		return nil
 	}
-	writeChunk := func(chunk []byte) error {
-		if errProcess := processFrames(acc.AddChunk(chunk)); errProcess != nil {
-			return writeProcessingError(errProcess, true)
-		}
-		if errAcc := acc.Err(); errAcc != nil {
-			return writeProcessingError(errAcc, true)
-		}
-		return nil
-	}
+	writeChunk, flushFrames := imageStreamFrameWriters(acc, processFrames, writeProcessingError)
 	writeDone := func() error {
-		if errProcess := processFrames(acc.Flush()); errProcess != nil {
-			return writeProcessingError(errProcess, false)
+		if err := flushFrames(); err != nil {
+			return err
 		}
-		if errAcc := acc.Err(); errAcc != nil {
-			return writeProcessingError(errAcc, false)
-		}
-		if !sawPayload {
-			return writeProcessingError(fmt.Errorf("upstream returned empty image stream"), false)
-		}
-		if !sawTerminal {
-			return writeProcessingError(fmt.Errorf("image stream disconnected before completion"), false)
+		if err := imageStreamCompletionError(sawPayload, sawTerminal); err != nil {
+			return writeProcessingError(err, false)
 		}
 		for _, frame := range terminalFrames {
 			if errWrite := handlers.WriteStreamBytes(c.Writer, frame); errWrite != nil {
@@ -1791,17 +1799,7 @@ func (h *APIHandler) collectXAIImages(c *gin.Context, xaiReq []byte, routeModel 
 	}
 
 	out, err := h.buildImagesAPIResponseFromXAI(cliCtx, c, resp, request.ResponseFormat)
-	if err != nil {
-		errMsg := imageErrorMessage(err, http.StatusBadGateway)
-		finalErr = imageHandlerError(errMsg)
-		h.WriteErrorResponse(c, sanitizeOpenAIUpstreamError(errMsg))
-		cliCancel(finalErr)
-		return
-	}
-
-	handlers.WriteUpstreamHeaders(c.Writer.Header(), upstreamHeaders)
-	flusher, _ := c.Writer.(http.Flusher)
-	finalErr = deliverCollectedImagesResponse(c.Writer, flusher, out, nil)
+	finalErr = h.deliverImageResponse(c, upstreamHeaders, out, err)
 	cliCancel(finalErr)
 }
 
@@ -1896,18 +1894,7 @@ func (h *APIHandler) streamXAIImages(
 			cliCancel(finalErr)
 			return
 		}
-		data := []byte(`{"type":""}`)
-		data, _ = sjson.SetBytes(data, "type", eventName)
-		if responseFormat == "url" {
-			data, _ = sjson.SetBytes(data, "url", artifact.contentURL)
-		} else {
-			data, _ = sjson.SetBytes(data, "b64_json", artifact.b64JSON)
-			data, _ = sjson.SetBytes(data, "content_url", artifact.contentURL)
-		}
-		data = setImageArtifactFields(data, artifact)
-		if len(usageRaw) > 0 && json.Valid(usageRaw) {
-			data, _ = sjson.SetRawBytes(data, "usage", usageRaw)
-		}
+		data := imageStreamCompletionPayload(eventName, responseFormat, artifact.b64JSON, artifact, usageRaw)
 		finalErr = handlers.DeliverStreamResponse(
 			c.Writer, flusher, func() error {
 				return handlers.WriteStreamBytes(
@@ -1927,15 +1914,7 @@ func (h *APIHandler) streamXAIImages(
 	cliCancel(nil)
 }
 
-func (h *APIHandler) ImagesGenerations(c *gin.Context) {
-	if h != nil {
-		if cfg := h.ConfigSnapshot(); cfg != nil &&
-			cfg.DisableImageGeneration == internalconfig.DisableImageGenerationAll {
-			c.AbortWithStatus(http.StatusNotFound)
-			return
-		}
-	}
-
+func readImagesJSON(c *gin.Context) []byte {
 	rawJSON, err := handlers.ReadRequestBody(c)
 	if err != nil {
 		c.JSON(
@@ -1946,7 +1925,7 @@ func (h *APIHandler) ImagesGenerations(c *gin.Context) {
 				},
 			},
 		)
-		return
+		return nil
 	}
 	if !json.Valid(rawJSON) {
 		c.JSON(
@@ -1957,6 +1936,22 @@ func (h *APIHandler) ImagesGenerations(c *gin.Context) {
 				},
 			},
 		)
+		return nil
+	}
+	return rawJSON
+}
+
+func (h *APIHandler) ImagesGenerations(c *gin.Context) {
+	if h != nil {
+		if cfg := h.ConfigSnapshot(); cfg != nil &&
+			cfg.DisableImageGeneration == internalconfig.DisableImageGenerationAll {
+			c.AbortWithStatus(http.StatusNotFound)
+			return
+		}
+	}
+
+	rawJSON := readImagesJSON(c)
+	if rawJSON == nil {
 		return
 	}
 
@@ -2260,40 +2255,12 @@ func (h *APIHandler) imagesEditsFromMultipart(c *gin.Context) {
 		tool, _ = sjson.SetBytes(tool, "partial_images", parseIntField(v, 0))
 	}
 
-	if maskDataURL != nil && strings.TrimSpace(*maskDataURL) != "" {
-		tool, _ = sjson.SetBytes(tool, "input_image_mask.image_url", strings.TrimSpace(*maskDataURL))
-	}
-
-	responsesReq := buildImagesResponsesRequest(prompt, images, tool)
-	if stream {
-		h.streamImagesFromResponses(c, responsesReq, responseFormat, "image_edit")
-		return
-	}
-	h.collectImagesFromResponses(c, responsesReq, responseFormat)
+	h.dispatchResponsesImageEdit(c, tool, prompt, images, maskDataURL, responseFormat, stream)
 }
 
 func (h *APIHandler) imagesEditsFromJSON(c *gin.Context) {
-	rawJSON, err := handlers.ReadRequestBody(c)
-	if err != nil {
-		c.JSON(
-			handlers.RequestBodyErrorStatus(err), handlers.ErrorResponse{
-				Error: handlers.ErrorDetail{
-					Message: fmt.Sprintf("Invalid request: %v", err),
-					Type:    "invalid_request_error",
-				},
-			},
-		)
-		return
-	}
-	if !json.Valid(rawJSON) {
-		c.JSON(
-			http.StatusBadRequest, handlers.ErrorResponse{
-				Error: handlers.ErrorDetail{
-					Message: "Invalid request: body must be valid JSON",
-					Type:    "invalid_request_error",
-				},
-			},
-		)
+	rawJSON := readImagesJSON(c)
+	if rawJSON == nil {
 		return
 	}
 
@@ -2407,6 +2374,18 @@ func (h *APIHandler) imagesEditsFromJSON(c *gin.Context) {
 		}
 	}
 
+	h.dispatchResponsesImageEdit(c, tool, prompt, images, maskDataURL, responseFormat, stream)
+}
+
+func (h *APIHandler) dispatchResponsesImageEdit(
+	c *gin.Context,
+	tool []byte,
+	prompt string,
+	images []string,
+	maskDataURL *string,
+	responseFormat string,
+	stream bool,
+) {
 	if maskDataURL != nil && strings.TrimSpace(*maskDataURL) != "" {
 		tool, _ = sjson.SetBytes(tool, "input_image_mask.image_url", strings.TrimSpace(*maskDataURL))
 	}
@@ -2507,8 +2486,8 @@ type imagesFromResponsesCollector struct {
 	ginContext     *gin.Context
 	responseFormat string
 	accumulator    *sseFrameAccumulator
-	fallback       []imageCallResult
-	fallbackMeta   imageCallResult
+	fallback       []util.ResponsesImageResult
+	fallbackMeta   util.ResponsesImageResult
 	completedOut   []byte
 }
 
@@ -2590,14 +2569,14 @@ func (collector *imagesFromResponsesCollector) processFrame(frame []byte) (
 	if eventType == "response.image_generation_call.partial_image" {
 		res := strings.TrimSpace(gjson.GetBytes(payload, "partial_image_b64").String())
 		if res != "" {
-			entry := imageCallResult{
+			entry := util.ResponsesImageResult{
 				Result:       res,
 				OutputFormat: strings.TrimSpace(gjson.GetBytes(payload, "output_format").String()),
 				Size:         strings.TrimSpace(gjson.GetBytes(payload, "size").String()),
 				Background:   strings.TrimSpace(gjson.GetBytes(payload, "background").String()),
 				Quality:      strings.TrimSpace(gjson.GetBytes(payload, "quality").String()),
 			}
-			collector.fallback = []imageCallResult{entry}
+			collector.fallback = []util.ResponsesImageResult{entry}
 			collector.fallbackMeta = entry
 		}
 		return nil, false, nil
@@ -2760,15 +2739,15 @@ func (h *APIHandler) collectImagesFromResponsesStream(
 }
 
 func extractImagesFromResponsesCompleted(payload []byte) (
-	results []imageCallResult,
+	results []util.ResponsesImageResult,
 	createdAt int64,
 	usageRaw []byte,
-	firstMeta imageCallResult,
+	firstMeta util.ResponsesImageResult,
 	err error,
 ) {
 	eventType := gjson.GetBytes(payload, "type").String()
 	if eventType != "response.completed" && eventType != "response.done" && eventType != "response.incomplete" {
-		return nil, 0, nil, imageCallResult{}, fmt.Errorf("unexpected event type")
+		return nil, 0, nil, util.ResponsesImageResult{}, fmt.Errorf("unexpected event type")
 	}
 
 	createdAt = gjson.GetBytes(payload, "response.created_at").Int()
@@ -2779,20 +2758,9 @@ func extractImagesFromResponsesCompleted(payload []byte) (
 	output := gjson.GetBytes(payload, "response.output")
 	if output.IsArray() {
 		for _, item := range output.Array() {
-			if item.Get("type").String() != "image_generation_call" {
+			entry, ok := util.ParseResponsesImageResult(item)
+			if !ok {
 				continue
-			}
-			res := strings.TrimSpace(item.Get("result").String())
-			if res == "" {
-				continue
-			}
-			entry := imageCallResult{
-				Result:        res,
-				RevisedPrompt: strings.TrimSpace(item.Get("revised_prompt").String()),
-				OutputFormat:  strings.TrimSpace(item.Get("output_format").String()),
-				Size:          strings.TrimSpace(item.Get("size").String()),
-				Background:    strings.TrimSpace(item.Get("background").String()),
-				Quality:       strings.TrimSpace(item.Get("quality").String()),
 			}
 			if len(results) == 0 {
 				firstMeta = entry
@@ -2811,10 +2779,10 @@ func extractImagesFromResponsesCompleted(payload []byte) (
 func (h *APIHandler) buildImagesAPIResponse(
 	ctx context.Context,
 	c *gin.Context,
-	results []imageCallResult,
+	results []util.ResponsesImageResult,
 	createdAt int64,
 	usageRaw []byte,
-	firstMeta imageCallResult,
+	firstMeta util.ResponsesImageResult,
 	responseFormat string,
 ) ([]byte, error) {
 	out := []byte(`{"created":0,"data":[]}`)
@@ -2844,24 +2812,7 @@ func (h *APIHandler) buildImagesAPIResponse(
 		out, _ = sjson.SetRawBytes(out, "data.-1", item)
 	}
 
-	if firstMeta.Background != "" {
-		out, _ = sjson.SetBytes(out, "background", firstMeta.Background)
-	}
-	if firstMeta.OutputFormat != "" {
-		out, _ = sjson.SetBytes(out, "output_format", firstMeta.OutputFormat)
-	}
-	if firstMeta.Quality != "" {
-		out, _ = sjson.SetBytes(out, "quality", firstMeta.Quality)
-	}
-	if firstMeta.Size != "" {
-		out, _ = sjson.SetBytes(out, "size", firstMeta.Size)
-	}
-
-	if len(usageRaw) > 0 && json.Valid(usageRaw) {
-		out, _ = sjson.SetRawBytes(out, "usage", usageRaw)
-	}
-
-	return out, nil
+	return util.AppendResponsesImageMetadata(out, firstMeta, usageRaw), nil
 }
 
 func (h *APIHandler) streamImagesFromResponses(
@@ -2899,25 +2850,9 @@ func (h *APIHandler) streamImagesFromResponses(
 	dataChan, upstreamHeaders, errChan := h.ExecuteStreamChunksWithAuthManager(
 		cliCtx, "openai-response", mainModel, responsesReq, "",
 	)
-	chunk, errMsg, errInitial := receiveInitialResponsesStreamChunk(cliCtx, dataChan, errChan, nil, nil)
-	if finalErr = stopKeepAlive(); finalErr != nil {
-		cliCancel(finalErr)
-		return
-	}
+	chunk, errInitial := h.waitForImagesStream(cliCtx, c, flusher, dataChan, errChan, stopKeepAlive)
 	if errInitial != nil {
-		if cliCtx.Err() != nil {
-			finalErr = context.Cause(cliCtx)
-			handlers.MarkStreamRequestFailure(c, finalErr)
-			cliCancel(finalErr)
-			return
-		}
-		errMsg = imageErrorMessage(fmt.Errorf("upstream returned empty image stream"), http.StatusBadGateway)
-	}
-	if errMsg != nil {
-		finalErr = imageHandlerError(errMsg)
-		if errWrite := h.writeInitialStreamError(c, flusher, errMsg); errWrite != nil {
-			finalErr = errors.Join(finalErr, errWrite)
-		}
+		finalErr = errInitial
 		cliCancel(finalErr)
 		return
 	}
@@ -3030,15 +2965,7 @@ func (h *APIHandler) forwardImagesStreamChunksWithMode(
 		if errMsg == nil {
 			return nil
 		}
-		status := http.StatusInternalServerError
-		if errMsg.StatusCode > 0 {
-			status = errMsg.StatusCode
-		}
-		errText := http.StatusText(status)
-		if errMsg.Error != nil && strings.TrimSpace(errMsg.Error.Error()) != "" {
-			errText = errMsg.Error.Error()
-		}
-		body := handlers.BuildErrorResponseBody(status, safeOpenAIUpstreamErrorText(errText))
+		body := imageStreamErrorPayload(errMsg)
 		return writeEvent("error", body)
 	}
 	writeProcessingError := func(err error, flush bool) error {
@@ -3116,18 +3043,7 @@ func (h *APIHandler) forwardImagesStreamChunksWithMode(
 				if errMaterialize != nil {
 					return errMaterialize
 				}
-				evtData := []byte(`{"type":""}`)
-				evtData, _ = sjson.SetBytes(evtData, "type", eventName)
-				if responseFormat == "url" {
-					evtData, _ = sjson.SetBytes(evtData, "url", artifact.contentURL)
-				} else {
-					evtData, _ = sjson.SetBytes(evtData, "b64_json", img.Result)
-					evtData, _ = sjson.SetBytes(evtData, "content_url", artifact.contentURL)
-				}
-				evtData = setImageArtifactFields(evtData, artifact)
-				if len(usageRaw) > 0 && json.Valid(usageRaw) {
-					evtData, _ = sjson.SetRawBytes(evtData, "usage", usageRaw)
-				}
+				evtData := imageStreamCompletionPayload(eventName, responseFormat, img.Result, artifact, usageRaw)
 				if deferCompleted {
 					if errAppend := appendPendingEvent(eventName, evtData); errAppend != nil {
 						return errAppend
@@ -3150,27 +3066,13 @@ func (h *APIHandler) forwardImagesStreamChunksWithMode(
 		}
 		return nil
 	}
-	writeChunk := func(chunk []byte) error {
-		if errProcess := processFrames(acc.AddChunk(chunk)); errProcess != nil {
-			return writeProcessingError(errProcess, true)
-		}
-		if errAcc := acc.Err(); errAcc != nil {
-			return writeProcessingError(errAcc, true)
-		}
-		return nil
-	}
+	writeChunk, flushFrames := imageStreamFrameWriters(acc, processFrames, writeProcessingError)
 	writeDone := func() error {
-		if errProcess := processFrames(acc.Flush()); errProcess != nil {
-			return writeProcessingError(errProcess, false)
+		if err := flushFrames(); err != nil {
+			return err
 		}
-		if errAcc := acc.Err(); errAcc != nil {
-			return writeProcessingError(errAcc, false)
-		}
-		if !sawPayload {
-			return writeProcessingError(fmt.Errorf("upstream returned empty image stream"), false)
-		}
-		if !completed {
-			return writeProcessingError(fmt.Errorf("image stream disconnected before completion"), false)
+		if err := imageStreamCompletionError(sawPayload, completed); err != nil {
+			return writeProcessingError(err, false)
 		}
 		for _, event := range pendingEvents {
 			if errWrite := writeEvent(event.name, event.data); errWrite != nil {

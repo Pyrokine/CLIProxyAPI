@@ -27,12 +27,12 @@ type convertCliResponseToOpenAIChatParams struct {
 	UnixTimestamp        int64
 	FunctionIndex        int
 	ImageIndex           int
-	SawToolCall          bool   // Tracks if any tool call was seen in the entire stream
 	UpstreamFinishReason string // Caches the upstream finish reason for final chunk
 	SanitizedNameMap     map[string]string
 	LastChunk            []byte
 	Usage                []byte
 	TerminalSent         bool
+	SawToolCall          bool // Tracks if any tool call was seen in the entire stream
 }
 
 // functionCallIDCounter provides a process-wide unique counter for function call identifiers.
@@ -99,30 +99,7 @@ func convertAntigravityResponseToOpenAI(
 		}
 	}
 
-	// Extract and set the model version.
-	if modelVersionResult := gjson.GetBytes(rawJSON, "response.modelVersion"); modelVersionResult.Exists() {
-		template, _ = sjson.SetBytes(template, "model", modelVersionResult.String())
-	}
-
-	// Extract and set the creation timestamp.
-	if createTimeResult := gjson.GetBytes(rawJSON, "response.createTime"); createTimeResult.Exists() {
-		t, err := time.Parse(time.RFC3339Nano, createTimeResult.String())
-		if err == nil {
-			(*param).(*convertCliResponseToOpenAIChatParams).UnixTimestamp = t.Unix()
-		}
-		template, _ = sjson.SetBytes(
-			template, "created", (*param).(*convertCliResponseToOpenAIChatParams).UnixTimestamp,
-		)
-	} else {
-		template, _ = sjson.SetBytes(
-			template, "created", (*param).(*convertCliResponseToOpenAIChatParams).UnixTimestamp,
-		)
-	}
-
-	// Extract and set the response ID.
-	if responseIDResult := gjson.GetBytes(rawJSON, "response.responseId"); responseIDResult.Exists() {
-		template, _ = sjson.SetBytes(template, "id", responseIDResult.String())
-	}
+	template = translatorcommon.SetWrappedGeminiChatIdentity(template, rawJSON, &params.UnixTimestamp)
 
 	// Cache the finish reason - do NOT set it in output yet (will be set on final chunk)
 	if finishReasonResult := gjson.GetBytes(
@@ -145,17 +122,7 @@ func convertAntigravityResponseToOpenAI(
 			template, "usage.completion_tokens",
 			usageResult.Get("candidatesTokenCount").Int()+usageResult.Get("thoughtsTokenCount").Int(),
 		)
-		if totalTokenCountResult := usageResult.Get("totalTokenCount"); totalTokenCountResult.Exists() {
-			template, _ = sjson.SetBytes(template, "usage.total_tokens", totalTokenCountResult.Int())
-		}
-		promptTokenCount := usageResult.Get("promptTokenCount").Int()
-		thoughtsTokenCount := usageResult.Get("thoughtsTokenCount").Int()
-		template, _ = sjson.SetBytes(template, "usage.prompt_tokens", promptTokenCount)
-		if thoughtsTokenCount > 0 {
-			template, _ = sjson.SetBytes(
-				template, "usage.completion_tokens_details.reasoning_tokens", thoughtsTokenCount,
-			)
-		}
+		template = translatorcommon.SetGeminiChatUsageDetails(template, usageResult)
 		// Include cached token count if present (indicates prompt caching is working)
 		if usageResult.Get("cachedContentTokenCount").Exists() {
 			var err error
@@ -231,8 +198,6 @@ func convertAntigravityResponseToOpenAI(
 					template, _ = sjson.SetRawBytes(template, "choices.0.delta.tool_calls", []byte(`[]`))
 				}
 
-				functionCallTemplate := []byte(
-					`{"id":"","index":0,"type":"function","function":{"name":"","arguments":""}}`)
 				fcName := restoreOpenAIFunctionNameFromAntigravity(
 					params.SanitizedNameMap, functionCallResult.Get("name").String(),
 				)
@@ -240,47 +205,20 @@ func convertAntigravityResponseToOpenAI(
 				if callID == "" {
 					callID = fmt.Sprintf("%s-%d-%d", fcName, time.Now().UnixNano(), functionCallIDCounter.Add(1))
 				}
-				functionCallTemplate, _ = sjson.SetBytes(functionCallTemplate, "id", callID)
-				functionCallTemplate, _ = sjson.SetBytes(functionCallTemplate, "index", functionCallIndex)
-				functionCallTemplate, _ = sjson.SetBytes(functionCallTemplate, "function.name", fcName)
-				if fcArgsResult := functionCallResult.Get("args"); fcArgsResult.Exists() {
-					functionCallTemplate, _ = sjson.SetBytes(
-						functionCallTemplate, "function.arguments", fcArgsResult.Raw,
-					)
-				}
+				functionCallTemplate := translatorcommon.GeminiChatStreamToolCall(
+					callID, fcName, functionCallIndex, functionCallResult.Get("args"),
+				)
 				template, _ = sjson.SetBytes(template, "choices.0.delta.role", "assistant")
 				template, _ = sjson.SetRawBytes(template, "choices.0.delta.tool_calls.-1", functionCallTemplate)
 			} else if inlineDataResult.Exists() && !partResult.Get("thought").Bool() {
-				data := inlineDataResult.Get("data").String()
-				if data == "" {
+				imageURL := translatorcommon.GeminiInlineImageURL(inlineDataResult)
+				if imageURL == "" {
 					continue
 				}
-				mimeType := inlineDataResult.Get("mimeType").String()
-				if mimeType == "" {
-					mimeType = inlineDataResult.Get("mime_type").String()
-				}
-				if mimeType == "" {
-					mimeType = "image/png"
-				}
-				imageURL := fmt.Sprintf("data:%s;base64,%s", mimeType, data)
-				imagesResult := gjson.GetBytes(template, "choices.0.delta.images")
-				if !imagesResult.Exists() || !imagesResult.IsArray() {
-					template, _ = sjson.SetRawBytes(template, "choices.0.delta.images", []byte(`[]`))
-				}
-				imageIndex := params.ImageIndex
+				template = translatorcommon.AppendGeminiChatStreamImage(
+					template, partResult, imageURL, params.ImageIndex,
+				)
 				params.ImageIndex++
-				imagePayload := []byte(`{"type":"image_url","image_url":{"url":""}}`)
-				imagePayload, _ = sjson.SetBytes(imagePayload, "index", imageIndex)
-				imagePayload, _ = sjson.SetBytes(imagePayload, "image_url.url", imageURL)
-				signature := partResult.Get("thoughtSignature").String()
-				if signature == "" {
-					signature = partResult.Get("thought_signature").String()
-				}
-				if signature != "" {
-					imagePayload, _ = sjson.SetBytes(imagePayload, "extra_content.google.thought_signature", signature)
-				}
-				template, _ = sjson.SetBytes(template, "choices.0.delta.role", "assistant")
-				template, _ = sjson.SetRawBytes(template, "choices.0.delta.images.-1", imagePayload)
 			}
 		}
 	}

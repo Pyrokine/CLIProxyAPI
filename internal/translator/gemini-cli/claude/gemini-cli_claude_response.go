@@ -91,13 +91,10 @@ func convertGeminiCLIResponseToClaude(
 			template, _ = sjson.SetBytes(template, "delta.stop_reason", stopReason)
 			template, _ = sjson.SetBytes(template, "delta.stop_sequence", nil)
 		}
-		template, _ = sjson.SetBytes(
-			template, "usage.input_tokens", max(state.Usage.PromptTokens-state.Usage.CachedTokens, 0),
+		usage := state.Usage
+		template = translatorcommon.SetGeminiClaudeUsage(
+			template, usage.PromptTokens, usage.OutputTokens(), usage.CachedTokens, usage.HasCachedTokens,
 		)
-		template, _ = sjson.SetBytes(template, "usage.output_tokens", state.Usage.OutputTokens())
-		if state.Usage.HasCachedTokens {
-			template, _ = sjson.SetBytes(template, "usage.cache_read_input_tokens", state.Usage.CachedTokens)
-		}
 		appendEvent("message_delta", string(template))
 	}
 	finishMessage := func() {

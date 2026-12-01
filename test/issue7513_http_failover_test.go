@@ -133,8 +133,8 @@ func TestIssue7513GoogleHTTPFailoverPreservesDeliveryBoundary(t *testing.T) {
 						t, t.Context(), "gemini", endpoint, stream, func(r *http.Request) (*http.Response, error) {
 							return fixtureHTTPResponse(
 								r, http.StatusForbidden, "application/json",
-								(`{"error":{"code":403,"status":"PERMISSION_DENIED","message":"fixture ` +
-									`credential rejected"}}`),
+								`{"error":{"code":403,"status":"PERMISSION_DENIED","message":"fixture `+
+									`credential rejected"}}`,
 							), nil
 						},
 					)

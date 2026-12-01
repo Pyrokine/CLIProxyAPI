@@ -30,9 +30,9 @@ func TestAttachToolMessageCacheControlFindsToolResultAndValidSource(t *testing.T
 
 func TestAttachMessageCacheControlTargetsLastUsableBlock(t *testing.T) {
 	const head = `{"role":"assistant","content":[{"type":"text","text":"first"},{"type":"text","text":"last"`
-	const tail = ((`},{"type":"text","text":" \t"},{"type":"thinking",` +
+	const tail = (`},{"type":"text","text":" \t"},{"type":"thinking",` +
 		`"thinking":"internal"},{"type":"redacted_thinking",`) +
-		`"data":"fixture"}]}`)
+		`"data":"fixture"}]}`
 	source := gjson.Parse(`{"cache_control":{"type":"ephemeral","ttl":"5m"}}`)
 	for _, tc := range []struct{ existing, wantTTL string }{
 		{"", "5m"}, {`,"cache_control":{"type":"ephemeral","ttl":"1h"}`, "1h"},

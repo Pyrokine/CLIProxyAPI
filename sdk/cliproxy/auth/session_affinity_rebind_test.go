@@ -320,8 +320,8 @@ func TestSessionAffinityRebindKeepsLCPCompactionIdentity(t *testing.T) {
 					}
 				}
 				base := request(
-					(`{"role":"user","content":"one"},{"role":"user","content":"two"},{"role":"user",` +
-						`"content":"three"},{"role":"user","content":"four"},{"role":"user","content":"five"}`),
+					`{"role":"user","content":"one"},{"role":"user","content":"two"},{"role":"user",` +
+						`"content":"three"},{"role":"user","content":"four"},{"role":"user","content":"five"}`,
 				)
 				if selected, err := manager.SelectAuth(
 					t.Context(), provider, affinityTestModel, base,
@@ -346,8 +346,8 @@ func TestSessionAffinityRebindKeepsLCPCompactionIdentity(t *testing.T) {
 				)
 				compact := func() core.Options {
 					return request(
-						(`{"role":"user","content":"summary of one to three"},{"role":"user","content":"four"},{` +
-							`"role":"user","content":"five"},{"role":"user","content":"six"}`),
+						`{"role":"user","content":"summary of one to three"},{"role":"user","content":"four"},{` +
+							`"role":"user","content":"five"},{"role":"user","content":"six"}`,
 					)
 				}
 				compacted := compact()

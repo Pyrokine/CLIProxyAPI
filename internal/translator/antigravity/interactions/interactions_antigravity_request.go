@@ -3,7 +3,6 @@ package interactions
 import (
 	"encoding/json"
 	"fmt"
-	"slices"
 	"strings"
 
 	translatorcommon "github.com/Pyrokine/CLIProxyAPI/v6/internal/translator/common"
@@ -29,11 +28,11 @@ func convertInteractionsRequestToAntigravityChecked(modelName string, inputRawJS
 	root := gjson.ParseBytes(inputRawJSON)
 	convertPart := func(part gjson.Result, native bool) []byte {
 		if native {
-			return interactionsNativeAntigravityPart(part)
+			return translatorcommon.GeminiInteractionsNativePart(part)
 		}
 		return appendInteractionsContentToAntigravityPart(nil, part, false)
 	}
-	input, err := groupBareInteractionsContent(root.Get("input"), convertPart)
+	input, err := translatorcommon.PrepareGeminiInteractionsInput(root.Get("input"), convertPart)
 	if err != nil {
 		return nil, err
 	}
@@ -45,7 +44,9 @@ func convertInteractionsRequestToAntigravityChecked(modelName string, inputRawJS
 	}
 	out = copyInteractionsSystemToAntigravity(out, root)
 	out = copyInteractionsGenerationConfigToAntigravity(out, root)
-	out = appendInteractionsInputToAntigravity(out, input)
+	if input.Exists() {
+		out = appendInteractionsStepToAntigravity(out, input, "user")
+	}
 	out, err = copyInteractionsToolsToAntigravity(out, root, functionNameMap)
 	if err != nil {
 		return nil, err
@@ -144,7 +145,7 @@ func copyInteractionsGenerationConfigToAntigravity(out []byte, root gjson.Result
 	}
 	out = normalizeInteractionsGenerationConfigForAntigravity(out)
 	out = copyInteractionsReasoningToAntigravity(out, root)
-	out = copyInteractionsResponseModalitiesToAntigravity(out, root)
+	out = translatorcommon.CopyInteractionsResponseModalities(out, root, "request.generationConfig.responseModalities")
 	out = copyInteractionsToolChoiceToAntigravity(out, root)
 	return out
 }
@@ -239,34 +240,6 @@ func copyInteractionsReasoningToAntigravity(out []byte, root gjson.Result) []byt
 	return out
 }
 
-func copyInteractionsResponseModalitiesToAntigravity(out []byte, root gjson.Result) []byte {
-	mods := root.Get("response_modalities")
-	if !mods.Exists() {
-		mods = root.Get("responseModalities")
-	}
-	if !mods.Exists() || !mods.IsArray() {
-		return out
-	}
-	var responseMods []string
-	mods.ForEach(
-		func(_, mod gjson.Result) bool {
-			switch strings.ToLower(strings.TrimSpace(mod.String())) {
-			case "text":
-				responseMods = append(responseMods, "TEXT")
-			case "image":
-				responseMods = append(responseMods, "IMAGE")
-			case "audio":
-				responseMods = append(responseMods, "AUDIO")
-			}
-			return true
-		},
-	)
-	if len(responseMods) > 0 {
-		out, _ = sjson.SetBytes(out, "request.generationConfig.responseModalities", responseMods)
-	}
-	return out
-}
-
 func copyInteractionsToolChoiceToAntigravity(out []byte, root gjson.Result) []byte {
 	toolChoice := root.Get("tool_choice")
 	if !toolChoice.Exists() {
@@ -323,66 +296,6 @@ func copyInteractionsToolChoiceToAntigravity(out []byte, root gjson.Result) []by
 	return out
 }
 
-func groupBareInteractionsContent(input gjson.Result, convertPart func(gjson.Result, bool) []byte) (
-	gjson.Result,
-	error,
-) {
-	validate := func(input gjson.Result) error {
-		return translatorcommon.RejectDroppedInteractionsUserAttachments(input, true, convertPart)
-	}
-	isBare := func(item gjson.Result) bool {
-		switch strings.ToLower(strings.TrimSpace(item.Get("type").String())) {
-		case "text", "image", "audio", "video", "document", "image_url", "input_audio", "file":
-			return !item.Get("role").Exists() && !item.Get("content").Exists() && !item.Get("steps").Exists() &&
-				!item.Get("parts").Exists()
-		}
-		return false
-	}
-	if !input.IsArray() {
-		return input, validate(input)
-	}
-	items := input.Array()
-	if !slices.ContainsFunc(items, isBare) {
-		return input, validate(input)
-	}
-	steps := make([][]byte, 0, len(items))
-	for i := 0; i < len(items); {
-		bare := isBare(items[i])
-		parts := [][]byte{[]byte(items[i].Raw)}
-		for i++; i < len(items) && isBare(items[i]) == bare; i++ {
-			parts = append(parts, []byte(items[i].Raw))
-		}
-		segment := translatorcommon.JoinRawArray(parts)
-		if bare {
-			segment, _ = sjson.SetRawBytes([]byte(`{"type":"user_input"}`), "content", segment)
-			parts = [][]byte{segment}
-		}
-		// Validate bare turns apart from surrounding history so attachments cannot be silently dropped.
-		if err := validate(gjson.ParseBytes(segment)); err != nil {
-			return gjson.Result{}, err
-		}
-		steps = append(steps, parts...)
-	}
-	return gjson.ParseBytes(translatorcommon.JoinRawArray(steps)), nil
-}
-
-func appendInteractionsInputToAntigravity(out []byte, input gjson.Result) []byte {
-	if !input.Exists() {
-		return out
-	}
-	if input.Type == gjson.String {
-		return appendAntigravityTextContent(out, "user", input.String())
-	}
-	if input.IsArray() {
-		steps, _ := sjson.SetRawBytes([]byte(`{"steps":[]}`), "steps", []byte(input.Raw))
-		return appendInteractionsStepToAntigravity(out, gjson.ParseBytes(steps), "user")
-	}
-	if steps := input.Get("steps"); steps.Exists() && steps.IsArray() {
-		return appendInteractionsStepToAntigravity(out, input, "user")
-	}
-	return appendInteractionsStepToAntigravity(out, input, "user")
-}
-
 func appendInteractionsStepToAntigravity(out []byte, step gjson.Result, defaultRole string) []byte {
 	if step.Type == gjson.String {
 		return appendAntigravityTextContent(out, defaultRole, step.String())
@@ -393,29 +306,8 @@ func appendInteractionsStepToAntigravity(out []byte, step gjson.Result, defaultR
 		mergePrevious, previousToolResult := false, false
 		children := steps.Array()
 		for index, child := range children {
-			if child.Get("type").String() == "thought" {
-				if signature := antigravityThoughtSignature(child); signature != "" {
-					next := index + 1
-					for next <
-						len(children) &&
-						children[next].Get("type").String() ==
-							"thought" &&
-						antigravityThoughtSignature(children[next]) ==
-							"" {
-						next++
-					}
-					if next < len(children) && children[next].Get("type").String() == "function_call" {
-						ownSignature := antigravityThoughtSignature(children[next])
-						if ownSignature == "" || ownSignature == signature {
-							call, _ := sjson.SetBytes([]byte(children[next].Raw), "signature", signature)
-							children[next] = gjson.ParseBytes(call)
-							if !child.Get("content").Exists() && !child.Get("summary").Exists() &&
-								!child.Get("text").Exists() {
-								continue
-							}
-						}
-					}
-				}
+			if translatorcommon.AttachInteractionsThoughtToGeminiCall(children, index) {
+				continue
 			}
 			toolResult := child.Get("type").String() == "function_result"
 			standaloneTurn := child.Get("steps").IsArray() || child.Get("parts").Exists() ||
@@ -431,22 +323,9 @@ func appendInteractionsStepToAntigravity(out []byte, step gjson.Result, defaultR
 				defaultRole,
 			)
 			for _, content := range gjson.GetBytes(converted, "request.contents").Array() {
-				last := len(contentItems) - 1
-				if mergePrevious && !standaloneTurn && last >= 0 && previousToolResult == toolResult &&
-					gjson.GetBytes(contentItems[last], "role").String() == content.Get("role").String() {
-					var parts [][]byte
-					for _, part := range gjson.GetBytes(contentItems[last], "parts").Array() {
-						parts = append(parts, []byte(part.Raw))
-					}
-					for _, part := range content.Get("parts").Array() {
-						parts = append(parts, []byte(part.Raw))
-					}
-					contentItems[last], _ = sjson.SetRawBytes(
-						contentItems[last], "parts", translatorcommon.JoinRawArray(parts),
-					)
-				} else {
-					contentItems = append(contentItems, []byte(content.Raw))
-				}
+				contentItems = translatorcommon.AppendInteractionsGeminiContent(
+					contentItems, content, mergePrevious && !standaloneTurn && previousToolResult == toolResult,
+				)
 				mergePrevious = !standaloneTurn
 				previousToolResult = toolResult
 			}
@@ -462,9 +341,12 @@ func appendInteractionsStepToAntigravity(out []byte, step gjson.Result, defaultR
 	case "thought":
 		return appendInteractionsStepContentToAntigravity(out, "model", step, true)
 	case "function_call":
-		return appendInteractionsFunctionCallToAntigravity(out, step)
+		out, _ = sjson.SetRawBytes(out, "request.contents.-1", translatorcommon.GeminiContentFromInteractionsCall(step))
+		return out
 	case "function_result":
-		return appendInteractionsFunctionResultToAntigravity(out, step)
+		content := translatorcommon.GeminiContentFromInteractionsResult(step)
+		out, _ = sjson.SetRawBytes(out, "request.contents.-1", content)
+		return out
 	case "user_input", "":
 		if step.Get("parts").Exists() {
 			return appendInteractionsNativeContentToAntigravity(out, step, defaultRole)
@@ -497,7 +379,7 @@ func appendInteractionsNativeContentToAntigravity(out []byte, step gjson.Result,
 	)
 	parts.ForEach(
 		func(_, part gjson.Result) bool {
-			if partJSON := interactionsNativeAntigravityPart(part); len(partJSON) > 0 {
+			if partJSON := translatorcommon.GeminiInteractionsNativePart(part); len(partJSON) > 0 {
 				contentObj, _ = sjson.SetRawBytes(contentObj, "parts.-1", partJSON)
 			}
 			return true
@@ -523,7 +405,7 @@ func appendInteractionsStepContentToAntigravity(
 	if !content.Exists() {
 		content = step.Get("text")
 	}
-	if !content.Exists() && (!thought || antigravityThoughtSignature(step) == "") {
+	if !content.Exists() && (!thought || translatorcommon.GeminiInteractionsThoughtSignature(step) == "") {
 		return out
 	}
 	contentObj := []byte(`{"role":"","parts":[]}`)
@@ -550,7 +432,7 @@ func appendInteractionsStepContentToAntigravity(
 	if rawSignature := step.Get("signature"); rawSignature.Exists() {
 		stepJSON, _ = sjson.SetBytes(stepJSON, "thoughtSignature", rawSignature.String())
 	}
-	if signature := antigravityThoughtSignature(gjson.ParseBytes(stepJSON)); signature != "" {
+	if signature := translatorcommon.GeminiInteractionsThoughtSignature(gjson.ParseBytes(stepJSON)); signature != "" {
 		partCount := gjson.GetBytes(contentObj, "parts.#").Int()
 		if partCount == 0 && thought {
 			part, _ := sjson.SetBytes([]byte(`{"thought":true}`), "thoughtSignature", signature)
@@ -588,16 +470,18 @@ func appendInteractionsContentToAntigravityPart(_ []byte, content gjson.Result, 
 		if rawSignature := content.Get("signature"); rawSignature.Exists() {
 			contentJSON, _ = sjson.SetBytes(contentJSON, "thoughtSignature", rawSignature.String())
 		}
-		if signature := antigravityThoughtSignature(gjson.ParseBytes(contentJSON)); signature != "" {
+		if signature := translatorcommon.GeminiInteractionsThoughtSignature(
+			gjson.ParseBytes(contentJSON),
+		); signature != "" {
 			part, _ = sjson.SetBytes(part, "thoughtSignature", signature)
 		}
 		return part
 	}
 	if inline := content.Get("inline_data"); inline.Exists() {
-		return antigravityInlineDataPartJSON(inline)
+		return translatorcommon.GeminiInteractionsInlineDataPart(inline)
 	}
 	if inline := content.Get("inlineData"); inline.Exists() {
-		return antigravityInlineDataPartJSON(inline)
+		return translatorcommon.GeminiInteractionsInlineDataPart(inline)
 	}
 	switch strings.ToLower(strings.TrimSpace(content.Get("type").String())) {
 	case "text":
@@ -611,7 +495,7 @@ func appendInteractionsContentToAntigravityPart(_ []byte, content gjson.Result, 
 				mimeType = content.Get("mimeType").String()
 			}
 			if data := content.Get("data").String(); data != "" {
-				return antigravityInlineDataPartJSON(
+				return translatorcommon.GeminiInteractionsInlineDataPart(
 					gjson.Parse(
 						fmt.Sprintf(
 							`{"mime_type":%q,"data":%q}`, mimeType, data,
@@ -629,7 +513,7 @@ func appendInteractionsContentToAntigravityPart(_ []byte, content gjson.Result, 
 			if strings.TrimSpace(mimeType) == "" {
 				mimeType = content.Get("mimeType").String()
 			}
-			return antigravityFileDataPartJSON(
+			return translatorcommon.GeminiInteractionsFileDataPart(
 				gjson.Parse(
 					fmt.Sprintf(`{"mimeType":%q,"fileUri":%q}`, mimeType, strings.TrimSpace(uri.String())),
 				),
@@ -642,7 +526,7 @@ func appendInteractionsContentToAntigravityPart(_ []byte, content gjson.Result, 
 		return antigravityInlineDataPartFromDataURL(content.Get("image_url.url").String())
 	case "input_audio":
 		mimeType := antigravityInputAudioMimeType(content.Get("input_audio.format").String())
-		return antigravityInlineDataPartJSON(
+		return translatorcommon.GeminiInteractionsInlineDataPart(
 			gjson.Parse(
 				fmt.Sprintf(
 					`{"mime_type":%q,"data":%q}`, mimeType, content.Get("input_audio.data").String(),
@@ -653,49 +537,12 @@ func appendInteractionsContentToAntigravityPart(_ []byte, content gjson.Result, 
 		filename := content.Get("file.filename").String()
 		fileData := content.Get("file.file_data").String()
 		if mimeType, data, ok := translatorcommon.NormalizeOpenAIFileData(filename, "", fileData); ok {
-			return antigravityInlineDataPartJSON(
+			return translatorcommon.GeminiInteractionsInlineDataPart(
 				gjson.Parse(fmt.Sprintf(`{"mime_type":%q,"data":%q}`, mimeType, data)),
 			)
 		}
 	}
 	return nil
-}
-
-func appendInteractionsFunctionCallToAntigravity(out []byte, step gjson.Result) []byte {
-	part := []byte(`{"functionCall":{"name":"","args":{}}}`)
-	part, _ = sjson.SetBytes(part, "functionCall.name", step.Get("name").String())
-	if callID := step.Get("call_id"); callID.Exists() {
-		part, _ = sjson.SetBytes(part, "functionCall.id", callID.String())
-	} else if id := step.Get("id"); id.Exists() {
-		part, _ = sjson.SetBytes(part, "functionCall.id", id.String())
-	}
-	if args := step.Get("arguments"); args.Exists() {
-		part, _ = sjson.SetRawBytes(part, "functionCall.args", []byte(args.Raw))
-	}
-	if signature := antigravityThoughtSignature(step); signature != "" {
-		part, _ = sjson.SetBytes(part, "thoughtSignature", signature)
-	}
-	contentObj := []byte(`{"role":"model","parts":[]}`)
-	contentObj, _ = sjson.SetRawBytes(contentObj, "parts.-1", part)
-	out, _ = sjson.SetRawBytes(out, "request.contents.-1", contentObj)
-	return out
-}
-
-func appendInteractionsFunctionResultToAntigravity(out []byte, step gjson.Result) []byte {
-	part := []byte(`{"functionResponse":{"name":"","response":{}}}`)
-	part, _ = sjson.SetBytes(part, "functionResponse.name", step.Get("name").String())
-	if callID := step.Get("call_id"); callID.Exists() {
-		part, _ = sjson.SetBytes(part, "functionResponse.id", callID.String())
-	} else if id := step.Get("id"); id.Exists() {
-		part, _ = sjson.SetBytes(part, "functionResponse.id", id.String())
-	}
-	if result := step.Get("result"); result.Exists() {
-		part = translatorcommon.SetGeminiFunctionResponseResult(part, "functionResponse.response", result)
-	}
-	contentObj := []byte(`{"role":"user","parts":[]}`)
-	contentObj, _ = sjson.SetRawBytes(contentObj, "parts.-1", part)
-	out, _ = sjson.SetRawBytes(out, "request.contents.-1", contentObj)
-	return out
 }
 
 func copyInteractionsToolsToAntigravity(
@@ -815,61 +662,12 @@ func antigravityFunctionDeclarationJSON(
 	return out
 }
 
-func interactionsNativeAntigravityPart(part gjson.Result) []byte {
-	switch {
-	case part.Get("text").Exists(), part.Get("functionCall").Exists(), part.Get("functionResponse").Exists():
-		return []byte(part.Raw)
-	case part.Get("inlineData").Exists():
-		return antigravityInlineDataPartJSON(part.Get("inlineData"))
-	case part.Get("fileData").Exists():
-		return antigravityFileDataPartJSON(part.Get("fileData"))
-	case part.Get("inline_data").Exists():
-		return antigravityInlineDataPartJSON(part.Get("inline_data"))
-	case part.Get("file_data").Exists():
-		return antigravityFileDataPartJSON(part.Get("file_data"))
-	}
-	return nil
-}
-
 func antigravityTextPartJSON(text string, thought bool) []byte {
 	partJSON := []byte(`{"text":""}`)
 	partJSON, _ = sjson.SetBytes(partJSON, "text", text)
 	if thought {
 		partJSON, _ = sjson.SetBytes(partJSON, "thought", true)
 	}
-	return partJSON
-}
-
-func antigravityInlineDataPartJSON(inline gjson.Result) []byte {
-	mimeType := inline.Get("mimeType").String()
-	if mimeType == "" {
-		mimeType = inline.Get("mime_type").String()
-	}
-	data := inline.Get("data").String()
-	if mimeType == "" || data == "" {
-		return nil
-	}
-	partJSON := []byte(`{"inlineData":{"mimeType":"","data":""}}`)
-	partJSON, _ = sjson.SetBytes(partJSON, "inlineData.mimeType", mimeType)
-	partJSON, _ = sjson.SetBytes(partJSON, "inlineData.data", data)
-	return partJSON
-}
-
-func antigravityFileDataPartJSON(fileData gjson.Result) []byte {
-	mimeType := fileData.Get("mimeType").String()
-	if mimeType == "" {
-		mimeType = fileData.Get("mime_type").String()
-	}
-	fileURI := fileData.Get("fileUri").String()
-	if fileURI == "" {
-		fileURI = fileData.Get("file_uri").String()
-	}
-	if mimeType == "" || fileURI == "" {
-		return nil
-	}
-	partJSON := []byte(`{"fileData":{"mimeType":"","fileUri":""}}`)
-	partJSON, _ = sjson.SetBytes(partJSON, "fileData.mimeType", mimeType)
-	partJSON, _ = sjson.SetBytes(partJSON, "fileData.fileUri", fileURI)
 	return partJSON
 }
 
@@ -882,7 +680,7 @@ func antigravityInlineDataPartFromDataURL(dataURL string) []byte {
 	if len(pieces) != 2 || !strings.HasPrefix(pieces[1], "base64,") {
 		return nil
 	}
-	return antigravityInlineDataPartJSON(
+	return translatorcommon.GeminiInteractionsInlineDataPart(
 		gjson.Parse(
 			fmt.Sprintf(
 				`{"mime_type":%q,"data":%q}`, pieces[0], pieces[1][7:],
@@ -957,7 +755,7 @@ func copySnakeCaseValueToCamelCaseForAntigravity(out []byte, path string, node g
 	if node.IsObject() {
 		node.ForEach(
 			func(key, value gjson.Result) bool {
-				childPath := joinAntigravityJSONPath(path, toAntigravityCamelCase(key.String()))
+				childPath := joinAntigravityJSONPath(path, translatorcommon.InteractionsCamelCaseKey(key.String()))
 				out = copySnakeCaseValueToCamelCaseForAntigravity(out, childPath, value)
 				return true
 			},
@@ -982,22 +780,6 @@ func joinAntigravityJSONPath(path, key string) string {
 		return key
 	}
 	return path + "." + key
-}
-
-func toAntigravityCamelCase(s string) string {
-	parts := strings.Split(s, "_")
-	if len(parts) == 0 {
-		return s
-	}
-	var out strings.Builder
-	out.WriteString(parts[0])
-	for _, part := range parts[1:] {
-		if part == "" {
-			continue
-		}
-		out.WriteString(strings.ToUpper(part[:1]) + part[1:])
-	}
-	return out.String()
 }
 
 func attachDefaultAntigravitySafetySettings(out []byte) []byte {

@@ -166,7 +166,7 @@ func (e *GeminiCLIExecutor) prepareGeminiCLIRequest(
 		return nil, err
 	}
 
-	basePayload = fixGeminiCLIImageAspectRatio(baseModel, basePayload)
+	basePayload = fixGeminiImageAspectRatio(baseModel, basePayload, "request.")
 	requestedModel := payloadRequestedModel(opts, req.Model)
 	basePayload = applyPayloadConfigWithRequest(
 		e.cfg, baseModel, "gemini", from.String(), "request", basePayload, originalTranslated, requestedModel,
@@ -202,9 +202,8 @@ func (e *GeminiCLIExecutor) Execute(
 	req cliproxyexecutor.Request,
 	opts cliproxyexecutor.Options,
 ) (resp cliproxyexecutor.Response, err error) {
-	opts.OriginalRequest = originalRequestPayload(req, opts)
-	if opts.Alt == "responses/compact" {
-		return resp, statusErr{code: http.StatusNotImplemented, msg: "/responses/compact not supported"}
+	if err := prepareNonCompactRequest(req, &opts); err != nil {
+		return resp, err
 	}
 
 	prepared, err := e.prepareGeminiCLIRequest(ctx, auth, req, opts, false)
@@ -339,9 +338,8 @@ func (e *GeminiCLIExecutor) ExecuteStream(
 	req cliproxyexecutor.Request,
 	opts cliproxyexecutor.Options,
 ) (_ *cliproxyexecutor.StreamResult, err error) {
-	opts.OriginalRequest = originalRequestPayload(req, opts)
-	if opts.Alt == "responses/compact" {
-		return nil, statusErr{code: http.StatusNotImplemented, msg: "/responses/compact not supported"}
+	if err := prepareNonCompactRequest(req, &opts); err != nil {
+		return nil, err
 	}
 
 	prepared, err := e.prepareGeminiCLIRequest(ctx, auth, req, opts, true)
@@ -586,7 +584,7 @@ func (e *GeminiCLIExecutor) CountTokens(
 			return cliproxyexecutor.Response{}, err
 		}
 
-		payload = fixGeminiCLIImageAspectRatio(baseModel, payload)
+		payload = fixGeminiImageAspectRatio(baseModel, payload, "request.")
 		payload = applyPayloadConfigWithRequest(
 			e.cfg, baseModel, "gemini", from.String(), "request", payload, originalTranslated,
 			payloadRequestedModel(opts, req.Model), payloadRequestPath(opts), opts.Headers, e.Identifier(),
@@ -1013,57 +1011,6 @@ func cleanGeminiCLIRequestSchemas(body []byte) []byte {
 	}
 
 	return body
-}
-
-func fixGeminiCLIImageAspectRatio(modelName string, rawJSON []byte) []byte {
-	if modelName == "gemini-2.5-flash-image-preview" {
-		aspectRatioResult := gjson.GetBytes(rawJSON, "request.generationConfig.imageConfig.aspectRatio")
-		if aspectRatioResult.Exists() {
-			contents := gjson.GetBytes(rawJSON, "request.contents")
-			contentArray := contents.Array()
-			if len(contentArray) > 0 {
-				hasInlineData := false
-			loopContent:
-				for i := range contentArray {
-					parts := contentArray[i].Get("parts").Array()
-					for j := range parts {
-						if parts[j].Get("inlineData").Exists() {
-							hasInlineData = true
-							break loopContent
-						}
-					}
-				}
-
-				if !hasInlineData {
-					emptyImageBase64ed, _ := util.CreateWhiteImageBase64(aspectRatioResult.String())
-					emptyImagePart := `{"inlineData":{"mime_type":"image/png","data":""}}`
-					emptyImagePart, _ = sjson.Set(emptyImagePart, "inlineData.data", emptyImageBase64ed)
-					newPartsJson := `[]`
-					newPartsJson, _ = sjson.SetRaw(
-						newPartsJson,
-						"-1",
-						`{"text": "Based on the following requirements, create an image within the uploaded `+
-							`picture. The new content *MUST* completely cover the entire area of the `+
-							`original picture, maintaining its exact proportions, and *NO* blank areas `+
-							`should appear."}`,
-					)
-					newPartsJson, _ = sjson.SetRaw(newPartsJson, "-1", emptyImagePart)
-
-					parts := contentArray[0].Get("parts").Array()
-					for j := range parts {
-						newPartsJson, _ = sjson.SetRaw(newPartsJson, "-1", parts[j].Raw)
-					}
-
-					rawJSON, _ = sjson.SetRawBytes(rawJSON, "request.contents.0.parts", []byte(newPartsJson))
-					rawJSON, _ = sjson.SetRawBytes(
-						rawJSON, "request.generationConfig.responseModalities", []byte(`["IMAGE", "TEXT"]`),
-					)
-				}
-			}
-			rawJSON, _ = sjson.DeleteBytes(rawJSON, "request.generationConfig.imageConfig")
-		}
-	}
-	return rawJSON
 }
 
 func newGeminiStatusErr(statusCode int, body []byte, headers ...http.Header) statusErr {

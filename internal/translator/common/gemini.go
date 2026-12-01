@@ -1,12 +1,15 @@
 package common
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
+	"github.com/Pyrokine/CLIProxyAPI/v6/internal/signature"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/util"
 	log "github.com/sirupsen/logrus"
 	"github.com/tidwall/gjson"
@@ -89,8 +92,8 @@ func normalizeGeminiSchemaNode(node any, proto bool) (changed bool) {
 	return changed
 }
 
-const GeminiClaudeMalformedCallError = (`{"type":"error","error":{"type":"api_error","message":"Upstream Gemini ` +
-	`returned a malformed function call"}}`)
+const GeminiClaudeMalformedCallError = `{"type":"error","error":{"type":"api_error","message":"Upstream Gemini ` +
+	`returned a malformed function call"}}`
 
 // GeminiClaudeTerminalError projects a provider error or malformed call without a success terminal.
 func GeminiClaudeTerminalError(root gjson.Result, emitted bool) []byte {
@@ -282,6 +285,24 @@ func ReorderGeminiUserParts(parts [][]byte) [][]byte {
 		ordered[slot] = reordered[index]
 	}
 	return ordered
+}
+
+// AppendInteractionsGeminiContent joins converted steps with the same role within a turn.
+func AppendInteractionsGeminiContent(contents [][]byte, content gjson.Result, merge bool) [][]byte {
+	if !merge || len(contents) == 0 {
+		return append(contents, []byte(content.Raw))
+	}
+	last := len(contents) - 1
+	previous := contents[last]
+	if gjson.GetBytes(previous, "role").String() != content.Get("role").String() {
+		return append(contents, []byte(content.Raw))
+	}
+	parts := geminiContentParts(previous)
+	for _, part := range content.Get("parts").Array() {
+		parts = append(parts, []byte(part.Raw))
+	}
+	contents[last], _ = sjson.SetRawBytes(previous, "parts", JoinRawArray(parts))
+	return contents
 }
 
 // MergeAdjacentGeminiContents merges consecutive user turns at their existing
@@ -529,4 +550,273 @@ func SetGeminiFunctionResponseRaw(part []byte, path string, rawJSON string) []by
 		return part
 	}
 	return SetGeminiFunctionResponseResult(part, path, gjson.Parse(rawJSON))
+}
+
+// CopyGeminiSampling maps the numeric sampling controls to Gemini fields.
+func CopyGeminiSampling(out, request []byte, path string) []byte {
+	for _, field := range [...]struct{ source, target string }{
+		{"temperature", "temperature"}, {"top_p", "topP"}, {"top_k", "topK"},
+	} {
+		if value := gjson.GetBytes(request, field.source); value.Type == gjson.Number {
+			out, _ = sjson.SetBytes(out, path+"."+field.target, value.Num)
+		}
+	}
+	return out
+}
+
+// CopyWrappedClaudeThinking writes thinking controls for a Gemini CLI-style request.
+// ApplyThinking validates model support; an unspecified adaptive effort maps to high.
+func CopyWrappedClaudeThinking(out, request []byte) []byte {
+	thinking := gjson.GetBytes(request, "thinking")
+	if !thinking.IsObject() {
+		return out
+	}
+	const path = "request.generationConfig.thinkingConfig"
+	switch thinking.Get("type").String() {
+	case "enabled":
+		if budget := thinking.Get("budget_tokens"); budget.Type == gjson.Number {
+			out, _ = sjson.SetBytes(out, path+".thinkingBudget", int(budget.Int()))
+		}
+	case "adaptive", "auto":
+		effort := "high"
+		if value := gjson.GetBytes(request, "output_config.effort"); value.Type == gjson.String {
+			if level := strings.ToLower(strings.TrimSpace(value.String())); level != "" {
+				effort = level
+			}
+		}
+		out, _ = sjson.SetBytes(out, path+".thinkingLevel", effort)
+	}
+	return out
+}
+
+// CopyWrappedOpenAIThinking maps Chat reasoning effort for a Gemini CLI-style request.
+func CopyWrappedOpenAIThinking(out, request []byte) []byte {
+	const path = "request.generationConfig.thinkingConfig"
+	switch effort := strings.ToLower(strings.TrimSpace(gjson.GetBytes(request, "reasoning_effort").String())); effort {
+	case "":
+	case "auto":
+		out, _ = sjson.SetBytes(out, path+".thinkingBudget", -1)
+	default:
+		out, _ = sjson.SetBytes(out, path+".thinkingLevel", effort)
+	}
+	return out
+}
+
+// AppendGeminiChatSystemInstruction appends Chat system text without changing part indexes.
+func AppendGeminiChatSystemInstruction(
+	out []byte, path string, content gjson.Result, index int,
+) ([]byte, int) {
+	appendText := func(text string) {
+		out, _ = sjson.SetBytes(out, fmt.Sprintf("%s.parts.%d.text", path, index), text)
+		index++
+	}
+	switch {
+	case content.Type == gjson.String:
+		out, _ = sjson.SetBytes(out, path+".role", "user")
+		appendText(content.String())
+	case content.IsObject() && content.Get("type").String() == "text":
+		out, _ = sjson.SetBytes(out, path+".role", "user")
+		appendText(content.Get("text").String())
+	case content.IsArray():
+		if parts := content.Array(); len(parts) > 0 {
+			out, _ = sjson.SetBytes(out, path+".role", "user")
+			for _, part := range parts {
+				appendText(part.Get("text").String())
+			}
+		}
+	}
+	return out, index
+}
+
+// GeminiChatModelContent starts a model turn with optional Chat reasoning history.
+func GeminiChatModelContent(reasoning gjson.Result) ([]byte, int) {
+	out := []byte(`{"role":"model","parts":[]}`)
+	if reasoning.Type != gjson.String || reasoning.String() == "" {
+		return out, 0
+	}
+	out, _ = sjson.SetBytes(out, "parts.0.text", reasoning.String())
+	out, _ = sjson.SetBytes(out, "parts.0.thought", true)
+	out, _ = sjson.SetBytes(out, "parts.0.thoughtSignature", signature.GeminiSkipThoughtSignatureValidator)
+	return out, 1
+}
+
+// GeminiChatFunctionSchema renames Chat parameters or supplies an empty object schema.
+func GeminiChatFunctionSchema(function gjson.Result) []byte {
+	name := function.Get("name").String()
+	if function.Get("parameters").Exists() {
+		renamed, err := util.RenameKey(function.Raw, "parameters", "parametersJsonSchema")
+		if err == nil {
+			return []byte(renamed)
+		}
+		log.Warnf("Failed to rename parameters for tool '%s': %v", name, err)
+	}
+	out, err := sjson.SetBytes([]byte(function.Raw), "parametersJsonSchema.type", "object")
+	if err != nil {
+		log.Warnf("Failed to set default schema type for tool '%s': %v", name, err)
+		return nil
+	}
+	out, err = sjson.SetRawBytes(out, "parametersJsonSchema.properties", []byte(`{}`))
+	if err != nil {
+		log.Warnf("Failed to set default schema properties for tool '%s': %v", name, err)
+		return nil
+	}
+	return out
+}
+
+// GeminiChatBuiltinTools groups Chat tools in the order used by Gemini requests.
+type GeminiChatBuiltinTools [3][][]byte
+
+// Add retains the input order within each group and skips remaining fields on a write error.
+func (tools *GeminiChatBuiltinTools) Add(tool gjson.Result) {
+	for i, field := range [...]struct{ source, target string }{
+		{"google_search", "googleSearch"}, {"code_execution", "codeExecution"}, {"url_context", "urlContext"},
+	} {
+		if value := tool.Get(field.source); value.Exists() {
+			node, err := sjson.SetRawBytes([]byte(`{}`), field.target, []byte(value.Raw))
+			if err != nil {
+				log.Warnf("Failed to set %s tool: %v", field.target, err)
+				return
+			}
+			tools[i] = append(tools[i], node)
+		}
+	}
+}
+
+// WithFunctionDeclarations places the optional function declaration group first.
+func (tools *GeminiChatBuiltinTools) WithFunctionDeclarations(declarations []byte) []byte {
+	var items [][]byte
+	if len(declarations) > 0 {
+		items = append(items, declarations)
+	}
+	for _, group := range tools {
+		items = append(items, group...)
+	}
+	if len(items) == 0 {
+		return nil
+	}
+	return JoinRawArray(items)
+}
+
+// UnwrapGeminiCLIRequest promotes the request body and normalizes systemInstruction.
+func UnwrapGeminiCLIRequest(input []byte, model string) []byte {
+	out := []byte(gjson.GetBytes(input, "request").Raw)
+	out, _ = sjson.SetBytes(out, "model", model)
+	if system := gjson.GetBytes(out, "systemInstruction"); system.Exists() {
+		out, _ = sjson.SetRawBytes(out, "system_instruction", []byte(system.Raw))
+		out, _ = sjson.DeleteBytes(out, "systemInstruction")
+	}
+	return out
+}
+
+// ReplayGeminiCLIModelSignatures normalizes the camel-case signature field in model turns.
+func ReplayGeminiCLIModelSignatures(out []byte, contentsPath string) []byte {
+	gjson.GetBytes(out, contentsPath).ForEach(
+		func(key, content gjson.Result) bool {
+			if content.Get("role").String() != "model" {
+				return true
+			}
+			content.Get("parts").ForEach(
+				func(partKey, part gjson.Result) bool {
+					rawSignature := part.Get("thoughtSignature")
+					kind := signature.BlockKindGeminiModelPart
+					if part.Get("functionCall").Exists() {
+						kind = signature.BlockKindGeminiFunctionCall
+					} else if !rawSignature.Exists() {
+						return true
+					}
+					path := fmt.Sprintf("%s.%d.parts.%d.thoughtSignature", contentsPath, key.Int(), partKey.Int())
+					out, _ = sjson.SetBytes(
+						out, path, signature.GeminiReplaySignatureOrBypass(rawSignature.String(), kind),
+					)
+					return true
+				},
+			)
+			return true
+		},
+	)
+	return out
+}
+
+// SetGeminiClaudeUsage writes a usage delta, excluding cached input from Claude input tokens.
+func SetGeminiClaudeUsage(out []byte, prompt, output, cached int64, hasCached bool) []byte {
+	out, _ = sjson.SetBytes(out, "usage.input_tokens", max(prompt-cached, 0))
+	out, _ = sjson.SetBytes(out, "usage.output_tokens", output)
+	if hasCached {
+		out, _ = sjson.SetBytes(out, "usage.cache_read_input_tokens", cached)
+	}
+	return out
+}
+
+// SetWrappedGeminiChatIdentity copies response identity and remembers the last valid timestamp.
+func SetWrappedGeminiChatIdentity(out, response []byte, created *int64) []byte {
+	if model := gjson.GetBytes(response, "response.modelVersion"); model.Exists() {
+		out, _ = sjson.SetBytes(out, "model", model.String())
+	}
+	if value := gjson.GetBytes(response, "response.createTime"); value.Exists() {
+		if stamp, err := time.Parse(time.RFC3339Nano, value.String()); err == nil {
+			*created = stamp.Unix()
+		}
+	}
+	out, _ = sjson.SetBytes(out, "created", *created)
+	if id := gjson.GetBytes(response, "response.responseId"); id.Exists() {
+		out, _ = sjson.SetBytes(out, "id", id.String())
+	}
+	return out
+}
+
+// SetGeminiChatUsageDetails copies the common counters for wrapped Gemini responses.
+func SetGeminiChatUsageDetails(out []byte, usage gjson.Result) []byte {
+	if total := usage.Get("totalTokenCount"); total.Exists() {
+		out, _ = sjson.SetBytes(out, "usage.total_tokens", total.Int())
+	}
+	out, _ = sjson.SetBytes(out, "usage.prompt_tokens", usage.Get("promptTokenCount").Int())
+	if thoughts := usage.Get("thoughtsTokenCount").Int(); thoughts > 0 {
+		out, _ = sjson.SetBytes(out, "usage.completion_tokens_details.reasoning_tokens", thoughts)
+	}
+	return out
+}
+
+// GeminiChatStreamToolCall builds a complete Chat tool-call delta for a wrapped Gemini response.
+func GeminiChatStreamToolCall(id, name string, index int, arguments gjson.Result) []byte {
+	out := []byte(`{"id":"","index":0,"type":"function","function":{"name":"","arguments":""}}`)
+	out, _ = sjson.SetBytes(out, "id", id)
+	out, _ = sjson.SetBytes(out, "index", index)
+	out, _ = sjson.SetBytes(out, "function.name", name)
+	if arguments.Exists() {
+		out, _ = sjson.SetBytes(out, "function.arguments", arguments.Raw)
+	}
+	return out
+}
+
+// DecodeGeminiCarrier reads a marked reasoning envelope for the supplied wire format.
+// The caller must still validate the decoded signature for its target block kind.
+func DecodeGeminiCarrier(raw, prefix string, signatureLimit int) (value, direction, target string, marked, ok bool) {
+	raw = strings.TrimSpace(raw)
+	encoded, marked := strings.CutPrefix(raw, prefix)
+	if !marked {
+		return raw, "", "", false, true
+	}
+	if len(raw) > signatureLimit*4/3+1024 {
+		return "", "", "", true, false
+	}
+	fields := strings.SplitN(encoded, ":", 3)
+	if len(fields) != 3 {
+		return "", "", "", true, false
+	}
+	direction, target = fields[0], fields[1]
+	switch direction {
+	case "next", "previous", "standalone":
+	default:
+		return "", "", "", true, false
+	}
+	switch target {
+	case "text", "function", "any":
+	default:
+		return "", "", "", true, false
+	}
+	decoded, err := base64.RawStdEncoding.DecodeString(fields[2])
+	if err != nil || len(decoded) == 0 || strings.HasPrefix(string(decoded), prefix) {
+		return "", "", "", true, false
+	}
+	return string(decoded), direction, target, true, true
 }

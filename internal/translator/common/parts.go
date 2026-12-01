@@ -2,9 +2,11 @@ package common
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/tidwall/gjson"
+	"github.com/tidwall/sjson"
 )
 
 // UnsupportedPartError rejects a user turn whose attachment cannot reach the provider.
@@ -211,4 +213,55 @@ func interactionsAttachmentType(part gjson.Result) string {
 		return "file_data"
 	}
 	return ""
+}
+
+// PrepareGeminiInteractionsInput groups adjacent bare parts and validates each resulting user turn.
+func PrepareGeminiInteractionsInput(input gjson.Result, convertPart func(gjson.Result, bool) []byte) (
+	gjson.Result,
+	error,
+) {
+	validate := func(input gjson.Result) error {
+		return RejectDroppedInteractionsUserAttachments(input, true, convertPart)
+	}
+	isBare := func(item gjson.Result) bool {
+		switch strings.ToLower(strings.TrimSpace(item.Get("type").String())) {
+		case "text", "image", "audio", "video", "document", "image_url", "input_audio", "file":
+			return !item.Get("role").Exists() && !item.Get("content").Exists() && !item.Get("steps").Exists() &&
+				!item.Get("parts").Exists()
+		}
+		return false
+	}
+	wrapSteps := func(raw []byte) gjson.Result {
+		steps, _ := sjson.SetRawBytes([]byte(`{"steps":[]}`), "steps", raw)
+		return gjson.ParseBytes(steps)
+	}
+	if !input.IsArray() {
+		return input, validate(input)
+	}
+	items := input.Array()
+	if !slices.ContainsFunc(items, isBare) {
+		if err := validate(input); err != nil {
+			return gjson.Result{}, err
+		}
+		return wrapSteps([]byte(input.Raw)), nil
+	}
+	steps := make([][]byte, 0, len(items))
+	for i := 0; i < len(items); {
+		bare := isBare(items[i])
+		parts := [][]byte{[]byte(items[i].Raw)}
+		for i++; i < len(items) && isBare(items[i]) == bare; i++ {
+			parts = append(parts, []byte(items[i].Raw))
+		}
+		segment := JoinRawArray(parts)
+		if bare {
+			segment, _ = sjson.SetRawBytes([]byte(`{"type":"user_input"}`), "content", segment)
+			parts = [][]byte{segment}
+		}
+		// Validate bare turns apart from surrounding history so attachments cannot be silently dropped.
+		if err := validate(gjson.ParseBytes(segment)); err != nil {
+			return gjson.Result{}, err
+		}
+		steps = append(steps, parts...)
+	}
+	return wrapSteps(JoinRawArray(steps)), nil
 }

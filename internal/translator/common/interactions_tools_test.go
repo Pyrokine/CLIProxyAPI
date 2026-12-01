@@ -86,3 +86,18 @@ func TestGeminiToolFromInteractionsPreservesConfigurations(t *testing.T) {
 		}
 	}
 }
+
+func TestGeminiInteractionsStubPreservesExplicitEmptyToolFields(t *testing.T) {
+	const call = `{"name":"lookup","call_id":"","id":"fallback","arguments":null}`
+	out := GeminiContentFromInteractionsCall(gjson.Parse(call))
+	const wantCall = `{"role":"model","parts":[{"functionCall":{"name":"lookup","args":null,"id":""}}]}`
+	if string(out) != wantCall {
+		t.Fatalf("call = %s, want %s", out, wantCall)
+	}
+	const result = `{"name":"lookup","call_id":null,"id":"fallback","result":null}`
+	out = GeminiContentFromInteractionsResult(gjson.Parse(result))
+	const wantResult = `{"role":"user","parts":[{"functionResponse":{"name":"lookup","response":null,"id":""}}]}`
+	if string(out) != wantResult {
+		t.Fatalf("result = %s, want %s", out, wantResult)
+	}
+}

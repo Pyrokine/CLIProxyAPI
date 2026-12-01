@@ -37,14 +37,6 @@ type IFlowExecutor struct {
 	cfg *config.Config
 }
 
-// iflowRequest holds the prepared artifacts shared by Execute and ExecuteStream.
-type iflowRequest struct {
-	responseFormat, to sdktranslator.Format
-	body               []byte
-	httpReq            *http.Request
-	reporter           *usageReporter
-}
-
 // NewIFlowExecutor constructs a new executor instance.
 func NewIFlowExecutor(cfg *config.Config) *IFlowExecutor { return &IFlowExecutor{cfg: cfg} }
 
@@ -89,9 +81,12 @@ func (e *IFlowExecutor) prepareIFlowRequest(
 	ctx context.Context,
 	auth *cliproxyauth.Auth,
 	req cliproxyexecutor.Request,
-	opts cliproxyexecutor.Options,
+	opts *cliproxyexecutor.Options,
 	isStream bool,
-) (*iflowRequest, error) {
+) (*openAIChatRequest, error) {
+	if err := prepareNonCompactRequest(req, opts); err != nil {
+		return nil, err
+	}
 	baseModel := thinking.ParseSuffix(req.Model).ModelName
 
 	apiKey, baseURL := iflowCreds(auth)
@@ -107,15 +102,8 @@ func (e *IFlowExecutor) prepareIFlowRequest(
 
 	from := opts.SourceFormat
 	to := sdktranslator.FromString("openai")
-	originalPayloadSource := req.Payload
-	if len(opts.OriginalRequest) > 0 {
-		originalPayloadSource = opts.OriginalRequest
-	}
-	originalPayload := originalPayloadSource
-	originalTranslated, body, err := helps.TranslateRequestPairWithAPIKeyModelCompatibilityChecked(
-		ctx, opts.Headers, e.cfg, from, to, baseModel, originalPayload, req.Payload, isStream,
-		helps.APIKeyModelIsCompat(req),
-	)
+	originalPayloadSource := originalRequestPayload(req, *opts)
+	originalTranslated, body, err := translateOpenAIChatRequestPair(ctx, e.cfg, req, *opts, baseModel, isStream)
 	if err != nil {
 		return nil, err
 	}
@@ -136,13 +124,10 @@ func (e *IFlowExecutor) prepareIFlowRequest(
 			body = ensureToolsArray(body)
 		}
 	}
-	requestedModel := payloadRequestedModel(opts, req.Model)
-	body = applyPayloadConfigWithRequest(
-		e.cfg, baseModel, to.String(), from.String(), "", body, originalTranslated, requestedModel,
-		payloadRequestPath(opts), opts.Headers, e.Identifier(),
+	body, err = applyOpenAIChatPayloadConfig(
+		e.cfg, auth, &req, *opts, baseModel, e.Identifier(), body, originalTranslated,
 	)
-
-	if err := bindFinalModelContext(&req, auth, opts, gjson.GetBytes(body, "model").String()); err != nil {
+	if err != nil {
 		return nil, err
 	}
 	reporter.setTranslatedReasoningEffort(body, e.Identifier())
@@ -156,8 +141,8 @@ func (e *IFlowExecutor) prepareIFlowRequest(
 	applyIFlowHeaders(httpReq, apiKey, isStream)
 	recordUpstreamRequest(ctx, e.cfg, endpoint, httpReq.Header.Clone(), body, e.Identifier(), auth)
 
-	return &iflowRequest{
-		responseFormat: cliproxyexecutor.ResponseFormatOrSource(opts),
+	return &openAIChatRequest{
+		responseFormat: cliproxyexecutor.ResponseFormatOrSource(*opts),
 		to:             to,
 		body:           body,
 		httpReq:        httpReq,
@@ -172,22 +157,15 @@ func (e *IFlowExecutor) Execute(
 	req cliproxyexecutor.Request,
 	opts cliproxyexecutor.Options,
 ) (resp cliproxyexecutor.Response, err error) {
-	opts.OriginalRequest = originalRequestPayload(req, opts)
-	if opts.Alt == "responses/compact" {
-		return resp, statusErr{code: http.StatusNotImplemented, msg: "/responses/compact not supported"}
-	}
-
-	prepared, err := e.prepareIFlowRequest(ctx, auth, req, opts, false)
+	prepared, err := e.prepareIFlowRequest(ctx, auth, req, &opts, false)
 	if err != nil {
 		return resp, err
 	}
 	ctx = prepared.reporter.withContext(ctx)
 	defer prepared.reporter.trackFailure(ctx, &err)
 
-	httpClient := newProxyAwareHTTPClient(ctx, e.cfg, auth, 0)
-	httpResp, err := httpClient.Do(prepared.httpReq)
+	httpResp, err := doOpenAIChatRequest(ctx, e.cfg, auth, prepared.httpReq)
 	if err != nil {
-		recordAPIResponseError(ctx, e.cfg, err, httpResp)
 		return resp, err
 	}
 	defer func() {
@@ -208,38 +186,12 @@ func (e *IFlowExecutor) Execute(
 		return resp, err
 	}
 
-	data, err := io.ReadAll(io.LimitReader(httpResp.Body, 50<<20))
+	resp, err = prepared.readResponse(ctx, e.cfg, req, opts, httpResp)
 	if err != nil {
-		err = markResponseStarted(err)
-		recordAPIResponseError(ctx, e.cfg, err)
 		return resp, err
 	}
-	appendAPIResponseChunk(ctx, e.cfg, data)
-	observeResponseTokenEvent(ctx, data)
-	prepared.reporter.observeResponseModel(data)
-
-	var param any
-	// Note: TranslateNonStream uses req.Model (original with suffix) to preserve
-	// the original model name in the response for client compatibility.
-	out := sdktranslator.TranslateNonStream(
-		ctx, prepared.to, prepared.responseFormat, req.Model, opts.OriginalRequest, prepared.body, data, &param,
-	)
-	if errTranslate := sdktranslator.ResponseTranslationError(&param); errTranslate != nil || len(out) == 0 {
-		if errTranslate == nil {
-			errTranslate = markResponseStarted(
-				statusErr{
-					code: http.StatusBadGateway, msg: "upstream response translation returned an empty payload",
-				},
-			)
-		}
-		recordAPIResponseError(ctx, e.cfg, errTranslate)
-		prepared.reporter.publishFailureWithDetail(ctx, parseOpenAIUsage(data), errTranslate)
-		return resp, errTranslate
-	}
-	prepared.reporter.publish(ctx, parseOpenAIUsage(data))
 	// Ensure usage is recorded even if upstream omits usage metadata.
 	prepared.reporter.ensurePublished(ctx)
-	resp = cliproxyexecutor.Response{Payload: out, Headers: httpResp.Header.Clone()}
 	return resp, nil
 }
 
@@ -250,22 +202,15 @@ func (e *IFlowExecutor) ExecuteStream(
 	req cliproxyexecutor.Request,
 	opts cliproxyexecutor.Options,
 ) (_ *cliproxyexecutor.StreamResult, err error) {
-	opts.OriginalRequest = originalRequestPayload(req, opts)
-	if opts.Alt == "responses/compact" {
-		return nil, statusErr{code: http.StatusNotImplemented, msg: "/responses/compact not supported"}
-	}
-
-	prepared, err := e.prepareIFlowRequest(ctx, auth, req, opts, true)
+	prepared, err := e.prepareIFlowRequest(ctx, auth, req, &opts, true)
 	if err != nil {
 		return nil, err
 	}
 	ctx = prepared.reporter.withContext(ctx)
 	defer prepared.reporter.trackFailure(ctx, &err)
 
-	httpClient := newProxyAwareHTTPClient(ctx, e.cfg, auth, 0)
-	httpResp, err := httpClient.Do(prepared.httpReq)
+	httpResp, err := doOpenAIChatRequest(ctx, e.cfg, auth, prepared.httpReq)
 	if err != nil {
-		recordAPIResponseError(ctx, e.cfg, err, httpResp)
 		return nil, err
 	}
 
@@ -304,18 +249,11 @@ func (e *IFlowExecutor) ExecuteStream(
 		scanner.Buffer(nil, 52_428_800) // 50MB
 		var param any
 		for scanner.Scan() {
-			line := scanner.Bytes()
-			appendAPIResponseChunk(ctx, e.cfg, line)
-			observeResponseTokenEvent(ctx, line)
-			reporter.observeResponseModel(line)
-			streamUsage.observeOpenAIStream(line)
-			chunks := sdktranslator.TranslateStream(
-				ctx, to, from, req.Model, opts.OriginalRequest, body, bytes.Clone(line), &param,
+			chunks, errTranslate := prepared.translateStreamLine(
+				ctx, e.cfg, req, opts, &streamUsage, scanner.Bytes(), &param,
 			)
-			if errTranslate := sdktranslator.ResponseTranslationError(&param); errTranslate != nil {
-				recordAPIResponseError(ctx, e.cfg, errTranslate)
-				reporter.publishFailureWithDetail(ctx, streamUsage.detail, errTranslate)
-				_ = sendStreamChunk(ctx, out, cliproxyexecutor.StreamChunk{Err: errTranslate})
+			if errTranslate != nil {
+				sendOpenAIChatStreamError(ctx, e.cfg, out, reporter, &streamUsage, errTranslate)
 				return
 			}
 			for i := range chunks {
@@ -329,9 +267,7 @@ func (e *IFlowExecutor) ExecuteStream(
 			}
 		}
 		if errScan := markResponseStarted(scanner.Err()); errScan != nil {
-			recordAPIResponseError(ctx, e.cfg, errScan)
-			reporter.publishFailureWithDetail(ctx, streamUsage.detail, errScan)
-			_ = sendStreamChunk(ctx, out, cliproxyexecutor.StreamChunk{Err: errScan})
+			sendOpenAIChatStreamError(ctx, e.cfg, out, reporter, &streamUsage, errScan)
 			return
 		}
 		if errContext := ctx.Err(); errContext != nil {
@@ -368,22 +304,8 @@ func (e *IFlowExecutor) CountTokens(
 ) (cliproxyexecutor.Response, error) {
 	baseModel := thinking.ParseSuffix(req.Model).ModelName
 
-	from := opts.SourceFormat
-	to := sdktranslator.FromString("openai")
-	originalPayload := originalRequestPayload(req, opts)
-	originalTranslated, body, err := helps.TranslateRequestPairWithAPIKeyModelCompatibilityChecked(
-		ctx, opts.Headers, e.cfg, from, to, baseModel, originalPayload, req.Payload, false,
-		helps.APIKeyModelIsCompat(req),
-	)
+	body, err := prepareOpenAIChatCountPayload(ctx, e.cfg, auth, &req, opts, baseModel, e.Identifier())
 	if err != nil {
-		return cliproxyexecutor.Response{}, err
-	}
-	body = applyPayloadConfigWithRequest(
-		e.cfg, baseModel, to.String(), from.String(), "", body, originalTranslated,
-		payloadRequestedModel(opts, req.Model), payloadRequestPath(opts), opts.Headers, e.Identifier(),
-	)
-
-	if err := bindFinalModelContext(&req, auth, opts, gjson.GetBytes(body, "model").String()); err != nil {
 		return cliproxyexecutor.Response{}, err
 	}
 	enc, err := tokenizerForModel(baseModel)
@@ -398,7 +320,7 @@ func (e *IFlowExecutor) CountTokens(
 
 	usageJSON := buildOpenAIUsageJSON(count)
 	translated := sdktranslator.TranslateTokenCount(
-		ctx, to, cliproxyexecutor.ResponseFormatOrSource(opts), count, usageJSON,
+		ctx, sdktranslator.FormatOpenAI, cliproxyexecutor.ResponseFormatOrSource(opts), count, usageJSON,
 	)
 	return cliproxyexecutor.Response{Payload: translated}, nil
 }

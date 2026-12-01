@@ -35,3 +35,18 @@ func FileAuthID(path, authDir string) string {
 	}
 	return id
 }
+
+// FileAuthDisplayName uses a basename so command output does not expose credential directories.
+func FileAuthDisplayName(fileName, id, provider string) string {
+	identity := strings.TrimSpace(fileName)
+	if identity == "" {
+		identity = strings.TrimSpace(id)
+	}
+	if identity != "" {
+		identity = filepath.Base(filepath.Clean(identity))
+	}
+	if identity == "" || identity == "." || identity == string(filepath.Separator) {
+		identity = strings.ToLower(strings.TrimSpace(provider))
+	}
+	return identity
+}

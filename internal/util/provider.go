@@ -5,7 +5,9 @@ package util
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/url"
@@ -292,6 +294,23 @@ func IsSensitiveFieldName(key string) bool {
 	return strings.Contains(compact, "api_key") || strings.Contains(compact, "apikey") || strings.Contains(
 		compact, "management_key",
 	)
+}
+
+// RedactRequestError removes supplied secrets from a diagnostic while preserving context cancellation.
+func RedactRequestError(err error, secrets ...string) error {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return err
+	}
+	message := err.Error()
+	for _, secret := range secrets {
+		if secret = strings.TrimSpace(secret); secret != "" {
+			message = strings.ReplaceAll(message, secret, "[REDACTED]")
+		}
+	}
+	return errors.New(message)
 }
 
 func MaskSensitivePayload(payload []byte) []byte {
@@ -1034,4 +1053,28 @@ func isPlainTextFieldKey(key string) bool {
 		}
 	}
 	return true
+}
+
+// SanitizeResponseHeaders copies headers for usage output, omitting Set-Cookie and masking credentials.
+func SanitizeResponseHeaders(src http.Header) http.Header {
+	if len(src) == 0 {
+		return nil
+	}
+	dst := make(http.Header, len(src))
+	for key, values := range src {
+		if strings.EqualFold(key, "Set-Cookie") {
+			continue
+		}
+		clean := make([]string, 0, len(values))
+		for _, value := range values {
+			clean = append(clean, MaskSensitiveHeaderValue(key, value))
+		}
+		if len(clean) > 0 {
+			dst[key] = clean
+		}
+	}
+	if len(dst) == 0 {
+		return nil
+	}
+	return dst
 }

@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	multiagentv2 "github.com/Pyrokine/CLIProxyAPI/v6/internal/client/codex/optimize-multi-agent-v2"
+	"github.com/Pyrokine/CLIProxyAPI/v6/internal/runtime/executor/helps"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
 )
@@ -71,31 +72,11 @@ func normalizeCodexToolIntegerTypes(body []byte, headers http.Header) []byte {
 }
 
 func normalizeCodexIntegerToolList(tools gjson.Result, namespace string) ([]byte, bool) {
-	if !tools.IsArray() {
-		return nil, false
-	}
-	var updated []byte
-	offset := 0
-	tools.ForEach(
-		func(_, tool gjson.Result) bool {
-			updatedTool, changed := normalizeCodexIntegerTool(tool, namespace)
-			if !changed {
-				return true
-			}
-			if updated == nil {
-				updated = make([]byte, 0, len(tools.Raw))
-			}
-			start := tool.Index - tools.Index
-			updated = append(updated, tools.Raw[offset:start]...)
-			updated = append(updated, updatedTool...)
-			offset = start + len(tool.Raw)
-			return true
+	return helps.RewriteRawJSONArray(
+		tools, func(tool gjson.Result) ([]byte, bool) {
+			return normalizeCodexIntegerTool(tool, namespace)
 		},
 	)
-	if updated == nil {
-		return nil, false
-	}
-	return append(updated, tools.Raw[offset:]...), true
 }
 
 func normalizeCodexIntegerTool(tool gjson.Result, namespace string) ([]byte, bool) {

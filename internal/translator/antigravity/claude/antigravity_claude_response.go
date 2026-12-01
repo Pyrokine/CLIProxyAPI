@@ -256,8 +256,8 @@ func convertAntigravityResponseToClaude(
 			if input := util.JoinClaudeToolArgumentChunks(params.ToolInput); input != "" {
 				data, _ := sjson.SetBytes(
 					[]byte(fmt.Sprintf(
-						(`{"type":"content_block_delta","index":%d,"delta":{"type":"input_json_delta",`+
-							`"partial_json":""}}`),
+						`{"type":"content_block_delta","index":%d,"delta":{"type":"input_json_delta",`+
+							`"partial_json":""}}`,
 						params.ResponseIndex,
 					)),
 					"delta.partial_json", input,
@@ -547,8 +547,8 @@ func convertAntigravityResponseToClaude(
 					params.ToolProjection = params.Tools.Exact(wireName)
 					fcName := restoreClaudeFunctionNameFromAntigravity(params.ToolNameMap, wireName)
 					data := []byte(fmt.Sprintf(
-						(`{"type":"content_block_start","index":%d,"content_block":{"type":"tool_use","id":"",` +
-							`"name":"","input":{}}}`),
+						`{"type":"content_block_start","index":%d,"content_block":{"type":"tool_use","id":"",`+
+							`"name":"","input":{}}}`,
 						params.ResponseIndex,
 					))
 					fallbackID := fmt.Sprintf("%s-%d-%d", fcName, time.Now().UnixNano(), toolUseIDCounter.Add(1))

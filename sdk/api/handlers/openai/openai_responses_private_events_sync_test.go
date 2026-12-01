@@ -67,11 +67,11 @@ func TestResponsesSSEPreservesCodexMetadataButNotRateLimits(t *testing.T) {
 }
 
 func TestPublicResponsesMetadataKeepsBusinessUsagePrivateTelemetrySeparate(t *testing.T) {
-	const metadata = ("event: response.metadata\ndata: {\"type\":\"response.metadata\"," +
-		"\"marker\":\"fixture-metadata\"}\n\n")
+	const metadata = "event: response.metadata\ndata: {\"type\":\"response.metadata\"," +
+		"\"marker\":\"fixture-metadata\"}\n\n"
 	const subscription = "data: {\"type\":\"response.subscription_usage\",\"consumed\":17}\n\n"
-	const finished = ("event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"usage\":{" +
-		"\"output_tokens\":3}}}\n\n")
+	const finished = "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"usage\":{" +
+		"\"output_tokens\":3}}}\n\n"
 	for _, codex := range []bool{false, true} {
 		a := newResponsesSSEFrameAccumulator()
 		a.isCodexClient = codex

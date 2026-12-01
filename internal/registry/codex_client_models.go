@@ -12,13 +12,18 @@ import (
 	log "github.com/sirupsen/logrus"
 )
 
-//go:embed models/codex_client_models.json
-var embeddedCodexClientModelsJSON []byte
+//go:embed models/codex_client_models.source.json
+var embeddedCodexClientModelsSource []byte
+
+var embeddedCodexClientModelsJSON, embeddedCodexClientModelsErr = DecodeCatalogSource(embeddedCodexClientModelsSource)
 
 const CodexClientDefaultTemplateSlug = "gpt-5.5"
 
 // EmbeddedCodexClientDefaultTemplate returns a private template for custom client entries.
 func EmbeddedCodexClientDefaultTemplate() map[string]any {
+	if embeddedCodexClientModelsErr != nil {
+		return nil
+	}
 	var payload codexClientModelsPayload
 	if err := json.Unmarshal(embeddedCodexClientModelsJSON, &payload); err != nil {
 		log.Errorf("read the built-in Codex client template: %v", err)
@@ -46,10 +51,13 @@ type codexClientModelsStore struct {
 var codexClientCatalogStore = &codexClientModelsStore{}
 
 func init() {
-	if _, err := loadCodexClientModelsFromBytes(embeddedCodexClientModelsJSON, "embed"); err != nil {
+	err := embeddedCodexClientModelsErr
+	if err == nil {
+		_, err = loadCodexClientModelsFromBytes(embeddedCodexClientModelsJSON, "embed")
+	}
+	if err != nil {
 		log.Warnf(
-			"registry: failed to parse embedded codex_client_models.json (Codex cli"+
-				"ent catalog will remain unavailable until a valid remote refresh): %v",
+			"registry: built-in Codex client catalog is unavailable until a valid refresh: %v",
 			err,
 		)
 	}

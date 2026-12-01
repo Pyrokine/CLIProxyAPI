@@ -51,33 +51,13 @@ func ClaudeCodeExecutionScope(ctx context.Context, payload []byte, headers http.
 }
 
 func claudeCodeHeader(ctx context.Context, headers http.Header, name string) string {
-	if value := headerValueCaseInsensitive(headers, name); value != "" {
+	if value := HeaderValueCaseInsensitive(headers, name); value != "" {
 		return value
 	}
 	if ctx != nil {
 		if ginCtx, ok := util.GinContextValue(ctx).(*gin.Context); ok && ginCtx != nil &&
 			ginCtx.Request != nil {
-			return headerValueCaseInsensitive(ginCtx.Request.Header, name)
-		}
-	}
-	return ""
-}
-
-func headerValueCaseInsensitive(headers http.Header, name string) string {
-	if headers == nil {
-		return ""
-	}
-	if value := strings.TrimSpace(headers.Get(name)); value != "" {
-		return value
-	}
-	for key, values := range headers {
-		if !strings.EqualFold(key, name) {
-			continue
-		}
-		for _, value := range values {
-			if value = strings.TrimSpace(value); value != "" {
-				return value
-			}
+			return HeaderValueCaseInsensitive(ginCtx.Request.Header, name)
 		}
 	}
 	return ""
@@ -85,7 +65,7 @@ func headerValueCaseInsensitive(headers http.Header, name string) string {
 
 // HeaderValueCaseInsensitive returns the first non-empty value for name.
 func HeaderValueCaseInsensitive(headers http.Header, name string) string {
-	return headerValueCaseInsensitive(headers, name)
+	return util.HeaderValueCaseInsensitive(headers, name)
 }
 
 // HeaderValuesCaseInsensitive returns all non-empty values for name in wire order.

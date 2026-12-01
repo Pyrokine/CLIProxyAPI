@@ -999,69 +999,11 @@ func TestCodexImageDefaultsUseOriginalClientFields(t *testing.T) {
 
 func TestCodexImageOriginalPayloadErrorsBeforeDispatch(t *testing.T) {
 	for _, tc := range []struct{ name, original, contentType string }{
-		{"missing-boundary", "not json", "application/json"},
+		{"malformed-json", "not json", "application/json"},
 		{
 			"malformed-multipart", "--fixture\r\nContent-Disposition: form-data; name=quality\r\n",
 			"multipart/form-data; boundary=fixture",
 		},
-	} {
-		for _, stream := range []bool{false, true} {
-			t.Run(
-				fmt.Sprintf("%s/stream=%t", tc.name, stream), func(t *testing.T) {
-					calls := 0
-					ctx := util.WithRoundTripper(
-						context.Background(), protectedUtlsRoundTripFunc(
-							func(*http.Request) (*http.Response, error) {
-								calls++
-								return nil, errors.New("unexpected dispatch")
-							},
-						),
-					)
-					executor := &codexExecutor{cfg: &config.Config{}}
-					opts := codexOpenAIImageTestOptions(codexImagesEditsPath, stream)
-					opts.OriginalRequest = []byte(tc.original)
-					opts.Headers = http.Header{"Content-Type": {tc.contentType}}
-					req := cliproxyexecutor.Request{
-						Model: "gpt-image-2.5-flare", Payload: []byte(`{"model":"gpt-image-2.5-flare",` +
-							`"prompt":` +
-							`"edit"}`),
-					}
-					var err error
-					if stream {
-						_, err = executor.ExecuteStream(
-							ctx, newCodexOpenAIImageTestAuth("https://fixture.invalid"), req, opts,
-						)
-					} else {
-						_, err = executor.Execute(
-							ctx, newCodexOpenAIImageTestAuth("https://fixture.invalid"), req, opts,
-						)
-					}
-					var status statusErr
-					if !errors.As(
-						err, &status,
-					) ||
-						status.code !=
-							http.StatusBadRequest ||
-						!status.requestScoped ||
-						status.dispatchPhase !=
-							cliproxyexecutor.DispatchPhaseNotSent ||
-						calls !=
-							0 {
-						t.Errorf(
-							"error=%v dispatches=%d, want request-scoped 400/NotSent without dispatch",
-							err,
-							calls,
-						)
-					}
-				},
-			)
-		}
-	}
-}
-
-func TestCodexImageClosingMarkerMustBeRealBoundary(t *testing.T) {
-	for _, tc := range []struct{ name, original, contentType string }{
-		{"missing-boundary-control", "not json", "application/json"},
 		{
 			"marker-in-incomplete-header", "--fixture\r\n--fixture--: synthetic-header\r\n",
 			"multipart/form-data; boundary=fixture",

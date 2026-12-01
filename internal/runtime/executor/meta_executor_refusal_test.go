@@ -90,15 +90,15 @@ func TestMetaTerminalOutputAcrossRegisteredFormats(t *testing.T) {
 	const completed = (`{"type":"response.completed","sequence_number":3,"response":{` +
 		`"id":"resp-meta","status":"completed",`) +
 		`"output":[` + message + `],` + metaTerminalUsageFixture + `}}`
-	const alreadyDelivered = ((`{"type":"response.refusal.delta","sequence_number":3,"item_id":"msg",` +
+	const alreadyDelivered = (`{"type":"response.refusal.delta","sequence_number":3,"item_id":"msg",` +
 		`"content_index":0,"delta":"sample `) +
-		`refusal"}`)
+		`refusal"}`
 	const deliveredAtSecondIndex = (`{"type":"response.completed","sequence_number":4,"response":{` +
 		`"status":"completed","output":[`) +
 		(`{"type":"reasoning"},{"type":"message","id":"msg","content":[{` +
 			`"type":"refusal","refusal":"sample refusal"}]}],`) + metaTerminalUsageFixture + `}}`
-	const partial = (`{"type":"response.output_text.delta","sequence_number":3,"output_index":0,"content_index":0,` +
-		`"delta":"answer"}`)
+	const partial = `{"type":"response.output_text.delta","sequence_number":3,"output_index":0,"content_index":0,` +
+		`"delta":"answer"}`
 	const incomplete = `{"type":"response.incomplete","sequence_number":4,"response":{"status":"incomplete",` +
 		`"incomplete_details":{"reason":"max_output_tokens"},"output":[` +
 		message + `],` + metaTerminalUsageFixture + `}}`
@@ -312,11 +312,11 @@ func TestMetaTerminalOutputRequiresAnUpstreamTerminal(t *testing.T) {
 }
 
 func TestMetaTerminalOutputPreservesCustomPatchFrames(t *testing.T) {
-	const tool = ((`{"id":"patch-item","type":"custom_tool_call","call_id":"patch-call",` +
+	const tool = (`{"id":"patch-item","type":"custom_tool_call","call_id":"patch-call",` +
 		`"name":"apply_patch","input":"fixture `) +
-		`patch"}`)
-	const message = (`{"id":"msg","type":"message","role":"assistant","content":[{` +
-		`"type":"output_text","text":"reported patch"}]}`)
+		`patch"}`
+	const message = `{"id":"msg","type":"message","role":"assistant","content":[{` +
+		`"type":"output_text","text":"reported patch"}]}`
 	wire := metaTerminalFixtureWire(
 		`{"type":"response.output_item.done","output_index":0,"item":`+tool+`}`,
 		`{"type":"response.completed","response":{"status":"completed","output":[`+tool+`,`+message+`]}}`,

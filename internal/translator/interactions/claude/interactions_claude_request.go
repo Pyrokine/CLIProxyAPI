@@ -288,7 +288,7 @@ func appendClaudeMessageToInteractions(
 			case "thinking":
 				flushContent()
 				text := part.Get("thinking").String()
-				signature := compatibleInteractionSignature(
+				signature := translatorcommon.CompatibleInteractionsSignature(
 					gjson.GetBytes(out, "model").String(), interactionsSignature(part), false,
 				)
 				if text != "" || preserveEmptyThinkingBlocks || signature != "" {

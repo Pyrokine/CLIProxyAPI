@@ -32,15 +32,13 @@ func (key chatResponsesMessageKey) id(responseID string) string {
 }
 
 type oaiToResponsesState struct {
-	Seq              int
-	ResponseID       string
-	Created          int64
-	Started          bool
-	CompletedEmitted bool
-	ReasoningID      string
-	ReasoningIndex   int
-	ReasoningChoice  int
-	MsgSegment       map[int]int
+	Seq             int
+	ResponseID      string
+	Created         int64
+	ReasoningID     string
+	ReasoningIndex  int
+	ReasoningChoice int
+	MsgSegment      map[int]int
 	// aggregation buffers for response.output
 	// Per-output message text buffers by index
 	MsgTextBuf   map[chatResponsesMessageKey]*strings.Builder
@@ -76,6 +74,8 @@ type oaiToResponsesState struct {
 	TotalTokens      int64
 	ReasoningTokens  int64
 	UsageSeen        bool
+	Started          bool
+	CompletedEmitted bool
 }
 
 // responseIDCounter provides a process-wide unique counter for synthesized response identifiers.

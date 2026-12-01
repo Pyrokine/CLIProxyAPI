@@ -85,8 +85,8 @@ func TestLocalCodexFileWriters(t *testing.T) {
 								return nil, err
 							}
 							body := fmt.Sprintf(
-								(`{"access_token":"issuer-next","refresh_token":"issuer-grant-next",` +
-									`"expires_in":3600,"earliest_refresh_at":%q}`),
+								`{"access_token":"issuer-next","refresh_token":"issuer-grant-next",`+
+									`"expires_in":3600,"earliest_refresh_at":%q}`,
 								time.Now().Add(time.Minute).Format(time.RFC3339Nano),
 							)
 							return &http.Response{
@@ -337,8 +337,8 @@ func newLocalCodexFixtureHandler(t *testing.T, dir string) (*Handler, *sdkauth.F
 func localCodexFixtureUpload(t *testing.T, h *Handler, ctx context.Context, name string, wantStatus int) {
 	t.Helper()
 	body := fmt.Sprintf(
-		(`{"type":"codex","id_token":%q,"access_token":"replacement-next","refresh_token":"replacement-grant",` +
-			`"custom_setting":"replacement-setting"}`),
+		`{"type":"codex","id_token":%q,"access_token":"replacement-next","refresh_token":"replacement-grant",`+
+			`"custom_setting":"replacement-setting"}`,
 		localCodexFixtureJWT("replacement-owner", "login"),
 	)
 	response := httptest.NewRecorder()

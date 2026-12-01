@@ -560,9 +560,9 @@ func TestOAuthModelAliasScopedPatchReadsAndWritesOnlyCurrentCatalog(t *testing.T
 	if etag == "" || !strings.Contains(original.Body.String(), `"alias":"shared"`) {
 		t.Fatalf("alias readback returned %q with ETag %q", original.Body.String(), etag)
 	}
-	patch := ((`{"channels":{"codex":[{"name":"codex-model","alias":"updated",` +
+	patch := (`{"channels":{"codex":[{"name":"codex-model","alias":"updated",` +
 		`"display-name":"Display label","fork":true,`) +
-		`"force-mapping":true}],"claude":[]}}`)
+		`"force-mapping":true}],"claude":[]}}`
 	before := readFile(modelcatalog.Path(path))
 	request(http.MethodPatch, patch, "", http.StatusPreconditionRequired)
 	for _, body := range []string{

@@ -10,6 +10,23 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
+func TestHeaderValueCaseInsensitivePrefersCanonicalValue(t *testing.T) {
+	headers := http.Header{
+		"X-Trace-Id": {" canonical "},
+		"x-trace-id": {" ", " alternate "},
+	}
+	if got := HeaderValueCaseInsensitive(headers, "X-Trace-ID"); got != "canonical" {
+		t.Fatalf("canonical header = %q", got)
+	}
+	headers.Set("X-Trace-ID", " ")
+	if got := HeaderValueCaseInsensitive(headers, "X-Trace-ID"); got != "alternate" {
+		t.Fatalf("non-canonical header = %q", got)
+	}
+	if got := HeaderValueCaseInsensitive(nil, "X-Trace-ID"); got != "" {
+		t.Fatalf("nil headers = %q", got)
+	}
+}
+
 func TestDynamicCustomHeadersPreserveRequestBoundary(t *testing.T) {
 	ctx := WithSessionID(context.Background(), "canonical-session")
 	req := httptest.NewRequest(http.MethodPost, "https://example.test/v1/messages", nil).WithContext(ctx)

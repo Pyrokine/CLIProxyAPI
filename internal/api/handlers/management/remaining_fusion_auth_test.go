@@ -192,8 +192,8 @@ func TestFusionAuthUploadPreservesRefreshTimingOnlyForSameGrant(t *testing.T) {
 	dir := t.TempDir()
 	h, router := newFusionAuthRouter(t, &config.Config{AuthDir: dir})
 	const path = "/auth-files?name=fixture-renewal.json"
-	const original = (`{"type":"codex","auth_kind":"oauth","access_token":"fixture-access",` +
-		`"refresh_token":"fixture-grant"}`)
+	const original = `{"type":"codex","auth_kind":"oauth","access_token":"fixture-access",` +
+		`"refresh_token":"fixture-grant"}`
 	if rec := requestFusionManagement(router, http.MethodPost, path, original, true); rec.Code != http.StatusOK {
 		t.Fatalf("initial upload status=%d: %s", rec.Code, rec.Body)
 	}

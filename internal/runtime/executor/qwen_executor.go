@@ -287,14 +287,6 @@ type QwenExecutor struct {
 	cfg *config.Config
 }
 
-// qwenRequest holds the prepared artifacts shared by Execute and ExecuteStream.
-type qwenRequest struct {
-	responseFormat, to sdktranslator.Format
-	body               []byte
-	httpReq            *http.Request
-	reporter           *usageReporter
-}
-
 func NewQwenExecutor(cfg *config.Config) *QwenExecutor { return &QwenExecutor{cfg: cfg} }
 
 func (e *QwenExecutor) Identifier() string { return "qwen" }
@@ -339,7 +331,17 @@ func (e *QwenExecutor) prepareQwenRequest(
 	req cliproxyexecutor.Request,
 	opts cliproxyexecutor.Options,
 	isStream bool,
-) (*qwenRequest, error) {
+) (*openAIChatRequest, error) {
+	// Check rate limit before proceeding
+	var authID string
+	if auth != nil {
+		authID = auth.ID
+	}
+	if err := checkQwenRateLimit(authID); err != nil {
+		logWithRequestID(ctx).Warnf("qwen rate limit exceeded for credential %s", redactAuthID(authID))
+		return nil, err
+	}
+
 	baseModel := thinking.ParseSuffix(req.Model).ModelName
 
 	token, baseURL := qwenCreds(auth)
@@ -352,15 +354,8 @@ func (e *QwenExecutor) prepareQwenRequest(
 
 	from := opts.SourceFormat
 	to := sdktranslator.FromString("openai")
-	originalPayloadSource := req.Payload
-	if len(opts.OriginalRequest) > 0 {
-		originalPayloadSource = opts.OriginalRequest
-	}
-	originalPayload := originalPayloadSource
-	originalTranslated, body, err := helps.TranslateRequestPairWithAPIKeyModelCompatibilityChecked(
-		ctx, opts.Headers, e.cfg, from, to, baseModel, originalPayload, req.Payload, isStream,
-		helps.APIKeyModelIsCompat(req),
-	)
+	originalPayloadSource := originalRequestPayload(req, opts)
+	originalTranslated, body, err := translateOpenAIChatRequestPair(ctx, e.cfg, req, opts, baseModel, isStream)
 	if err != nil {
 		return nil, err
 	}
@@ -376,13 +371,10 @@ func (e *QwenExecutor) prepareQwenRequest(
 	if isStream {
 		body, _ = sjson.SetBytes(body, "stream_options.include_usage", true)
 	}
-	requestedModel := payloadRequestedModel(opts, req.Model)
-	body = applyPayloadConfigWithRequest(
-		e.cfg, baseModel, to.String(), from.String(), "", body, originalTranslated, requestedModel,
-		payloadRequestPath(opts), opts.Headers, e.Identifier(),
+	body, err = applyOpenAIChatPayloadConfig(
+		e.cfg, auth, &req, opts, baseModel, e.Identifier(), body, originalTranslated,
 	)
-
-	if err := bindFinalModelContext(&req, auth, opts, gjson.GetBytes(body, "model").String()); err != nil {
+	if err != nil {
 		return nil, err
 	}
 	body, err = ensureQwenSystemMessage(body)
@@ -399,7 +391,7 @@ func (e *QwenExecutor) prepareQwenRequest(
 	applyQwenHeaders(httpReq, token, isStream)
 	recordUpstreamRequest(ctx, e.cfg, url, httpReq.Header.Clone(), body, e.Identifier(), auth)
 
-	return &qwenRequest{
+	return &openAIChatRequest{
 		responseFormat: cliproxyexecutor.ResponseFormatOrSource(opts),
 		to:             to,
 		body:           body,
@@ -408,24 +400,36 @@ func (e *QwenExecutor) prepareQwenRequest(
 	}, nil
 }
 
+func (e *QwenExecutor) sendQwenChatRequest(
+	ctx context.Context, auth *cliproxyauth.Auth, req *http.Request,
+) (*http.Response, error) {
+	httpResp, err := doOpenAIChatRequest(ctx, e.cfg, auth, req)
+	if err != nil {
+		return nil, err
+	}
+	recordAPIResponseMetadata(ctx, e.cfg, httpResp.StatusCode, httpResp.Header.Clone(), httpResp)
+	if encoding := strings.Join(httpResp.Header.Values("Content-Encoding"), ","); strings.TrimSpace(encoding) != "" {
+		decodedBody, errDecode := decodeResponseBody(httpResp.Body, encoding)
+		if errDecode != nil {
+			err = markResponseStarted(fmt.Errorf("qwen executor: decode response body: %w", errDecode))
+			recordAPIResponseError(ctx, e.cfg, err)
+			return nil, err
+		}
+		httpResp.Body = decodedBody
+		httpResp.Header.Del("Content-Encoding")
+		httpResp.Header.Del("Content-Length")
+		httpResp.ContentLength = -1
+	}
+	return httpResp, nil
+}
+
 func (e *QwenExecutor) Execute(
 	ctx context.Context,
 	auth *cliproxyauth.Auth,
 	req cliproxyexecutor.Request,
 	opts cliproxyexecutor.Options,
 ) (resp cliproxyexecutor.Response, err error) {
-	opts.OriginalRequest = originalRequestPayload(req, opts)
-	if opts.Alt == "responses/compact" {
-		return resp, statusErr{code: http.StatusNotImplemented, msg: "/responses/compact not supported"}
-	}
-
-	// Check rate limit before proceeding
-	var authID string
-	if auth != nil {
-		authID = auth.ID
-	}
-	if err := checkQwenRateLimit(authID); err != nil {
-		logWithRequestID(ctx).Warnf("qwen rate limit exceeded for credential %s", redactAuthID(authID))
+	if err := prepareNonCompactRequest(req, &opts); err != nil {
 		return resp, err
 	}
 
@@ -436,24 +440,9 @@ func (e *QwenExecutor) Execute(
 	ctx = prepared.reporter.withContext(ctx)
 	defer prepared.reporter.trackFailure(ctx, &err)
 
-	httpClient := newProxyAwareHTTPClient(ctx, e.cfg, auth, 0)
-	httpResp, err := httpClient.Do(prepared.httpReq)
+	httpResp, err := e.sendQwenChatRequest(ctx, auth, prepared.httpReq)
 	if err != nil {
-		recordAPIResponseError(ctx, e.cfg, err, httpResp)
 		return resp, err
-	}
-	recordAPIResponseMetadata(ctx, e.cfg, httpResp.StatusCode, httpResp.Header.Clone(), httpResp)
-	if encoding := strings.Join(httpResp.Header.Values("Content-Encoding"), ","); strings.TrimSpace(encoding) != "" {
-		decodedBody, errDecode := decodeResponseBody(httpResp.Body, encoding)
-		if errDecode != nil {
-			err = markResponseStarted(fmt.Errorf("qwen executor: decode response body: %w", errDecode))
-			recordAPIResponseError(ctx, e.cfg, err)
-			return resp, err
-		}
-		httpResp.Body = decodedBody
-		httpResp.Header.Del("Content-Encoding")
-		httpResp.Header.Del("Content-Length")
-		httpResp.ContentLength = -1
 	}
 	defer func() {
 		if errClose := httpResp.Body.Close(); errClose != nil {
@@ -480,36 +469,7 @@ func (e *QwenExecutor) Execute(
 		}
 		return resp, err
 	}
-	data, err := io.ReadAll(io.LimitReader(httpResp.Body, 50<<20))
-	if err != nil {
-		err = markResponseStarted(err)
-		recordAPIResponseError(ctx, e.cfg, err)
-		return resp, err
-	}
-	appendAPIResponseChunk(ctx, e.cfg, data)
-	observeResponseTokenEvent(ctx, data)
-	prepared.reporter.observeResponseModel(data)
-	var param any
-	// Note: TranslateNonStream uses req.Model (original with suffix) to preserve
-	// the original model name in the response for client compatibility.
-	out := sdktranslator.TranslateNonStream(
-		ctx, prepared.to, prepared.responseFormat, req.Model, opts.OriginalRequest, prepared.body, data, &param,
-	)
-	if errTranslate := sdktranslator.ResponseTranslationError(&param); errTranslate != nil || len(out) == 0 {
-		if errTranslate == nil {
-			errTranslate = markResponseStarted(
-				statusErr{
-					code: http.StatusBadGateway, msg: "upstream response translation returned an empty payload",
-				},
-			)
-		}
-		recordAPIResponseError(ctx, e.cfg, errTranslate)
-		prepared.reporter.publishFailureWithDetail(ctx, parseOpenAIUsage(data), errTranslate)
-		return resp, errTranslate
-	}
-	prepared.reporter.publish(ctx, parseOpenAIUsage(data))
-	resp = cliproxyexecutor.Response{Payload: out, Headers: httpResp.Header.Clone()}
-	return resp, nil
+	return prepared.readResponse(ctx, e.cfg, req, opts, httpResp)
 }
 
 func (e *QwenExecutor) ExecuteStream(
@@ -518,18 +478,7 @@ func (e *QwenExecutor) ExecuteStream(
 	req cliproxyexecutor.Request,
 	opts cliproxyexecutor.Options,
 ) (_ *cliproxyexecutor.StreamResult, err error) {
-	opts.OriginalRequest = originalRequestPayload(req, opts)
-	if opts.Alt == "responses/compact" {
-		return nil, statusErr{code: http.StatusNotImplemented, msg: "/responses/compact not supported"}
-	}
-
-	// Check rate limit before proceeding
-	var authID string
-	if auth != nil {
-		authID = auth.ID
-	}
-	if err := checkQwenRateLimit(authID); err != nil {
-		logWithRequestID(ctx).Warnf("qwen rate limit exceeded for credential %s", redactAuthID(authID))
+	if err := prepareNonCompactRequest(req, &opts); err != nil {
 		return nil, err
 	}
 
@@ -540,24 +489,9 @@ func (e *QwenExecutor) ExecuteStream(
 	ctx = prepared.reporter.withContext(ctx)
 	defer prepared.reporter.trackFailure(ctx, &err)
 
-	httpClient := newProxyAwareHTTPClient(ctx, e.cfg, auth, 0)
-	httpResp, err := httpClient.Do(prepared.httpReq)
+	httpResp, err := e.sendQwenChatRequest(ctx, auth, prepared.httpReq)
 	if err != nil {
-		recordAPIResponseError(ctx, e.cfg, err, httpResp)
 		return nil, err
-	}
-	recordAPIResponseMetadata(ctx, e.cfg, httpResp.StatusCode, httpResp.Header.Clone(), httpResp)
-	if encoding := strings.Join(httpResp.Header.Values("Content-Encoding"), ","); strings.TrimSpace(encoding) != "" {
-		decodedBody, errDecode := decodeResponseBody(httpResp.Body, encoding)
-		if errDecode != nil {
-			err = markResponseStarted(fmt.Errorf("qwen executor: decode response body: %w", errDecode))
-			recordAPIResponseError(ctx, e.cfg, err)
-			return nil, err
-		}
-		httpResp.Body = decodedBody
-		httpResp.Header.Del("Content-Encoding")
-		httpResp.Header.Del("Content-Length")
-		httpResp.ContentLength = -1
 	}
 	if httpResp.StatusCode < 200 || httpResp.StatusCode >= 300 {
 		b, errRead := io.ReadAll(io.LimitReader(httpResp.Body, 50<<20))
@@ -601,18 +535,11 @@ func (e *QwenExecutor) ExecuteStream(
 		scanner.Buffer(nil, 52_428_800) // 50MB
 		var param any
 		for scanner.Scan() {
-			line := scanner.Bytes()
-			appendAPIResponseChunk(ctx, e.cfg, line)
-			observeResponseTokenEvent(ctx, line)
-			reporter.observeResponseModel(line)
-			streamUsage.observeOpenAIStream(line)
-			chunks := sdktranslator.TranslateStream(
-				ctx, to, from, req.Model, opts.OriginalRequest, body, bytes.Clone(line), &param,
+			chunks, errTranslate := prepared.translateStreamLine(
+				ctx, e.cfg, req, opts, &streamUsage, scanner.Bytes(), &param,
 			)
-			if errTranslate := sdktranslator.ResponseTranslationError(&param); errTranslate != nil {
-				recordAPIResponseError(ctx, e.cfg, errTranslate)
-				reporter.publishFailureWithDetail(ctx, streamUsage.detail, errTranslate)
-				_ = sendStreamChunk(ctx, out, cliproxyexecutor.StreamChunk{Err: errTranslate})
+			if errTranslate != nil {
+				sendOpenAIChatStreamError(ctx, e.cfg, out, reporter, &streamUsage, errTranslate)
 				return
 			}
 			if !sendStreamPayloads(ctx, out, chunks) {
@@ -624,9 +551,7 @@ func (e *QwenExecutor) ExecuteStream(
 			}
 		}
 		if errScan := markResponseStarted(scanner.Err()); errScan != nil {
-			recordAPIResponseError(ctx, e.cfg, errScan)
-			reporter.publishFailureWithDetail(ctx, streamUsage.detail, errScan)
-			_ = sendStreamChunk(ctx, out, cliproxyexecutor.StreamChunk{Err: errScan})
+			sendOpenAIChatStreamError(ctx, e.cfg, out, reporter, &streamUsage, errScan)
 			return
 		}
 		doneChunks := sdktranslator.TranslateStream(
@@ -659,22 +584,8 @@ func (e *QwenExecutor) CountTokens(
 ) (cliproxyexecutor.Response, error) {
 	baseModel := thinking.ParseSuffix(req.Model).ModelName
 
-	from := opts.SourceFormat
-	to := sdktranslator.FromString("openai")
-	originalPayload := originalRequestPayload(req, opts)
-	originalTranslated, body, err := helps.TranslateRequestPairWithAPIKeyModelCompatibilityChecked(
-		ctx, opts.Headers, e.cfg, from, to, baseModel, originalPayload, req.Payload, false,
-		helps.APIKeyModelIsCompat(req),
-	)
+	body, err := prepareOpenAIChatCountPayload(ctx, e.cfg, auth, &req, opts, baseModel, e.Identifier())
 	if err != nil {
-		return cliproxyexecutor.Response{}, err
-	}
-	body = applyPayloadConfigWithRequest(
-		e.cfg, baseModel, to.String(), from.String(), "", body, originalTranslated,
-		payloadRequestedModel(opts, req.Model), payloadRequestPath(opts), opts.Headers, e.Identifier(),
-	)
-
-	if err := bindFinalModelContext(&req, auth, opts, gjson.GetBytes(body, "model").String()); err != nil {
 		return cliproxyexecutor.Response{}, err
 	}
 	modelName := gjson.GetBytes(body, "model").String()
@@ -694,7 +605,7 @@ func (e *QwenExecutor) CountTokens(
 
 	usageJSON := buildOpenAIUsageJSON(count)
 	translated := sdktranslator.TranslateTokenCount(
-		ctx, to, cliproxyexecutor.ResponseFormatOrSource(opts), count, usageJSON,
+		ctx, sdktranslator.FormatOpenAI, cliproxyexecutor.ResponseFormatOrSource(opts), count, usageJSON,
 	)
 	return cliproxyexecutor.Response{Payload: translated}, nil
 }

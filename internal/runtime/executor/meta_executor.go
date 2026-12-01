@@ -521,6 +521,26 @@ func (e *MetaExecutor) request(
 	return httpClient.Do(httpReq)
 }
 
+func (e *MetaExecutor) prepareMetaResponsesExecution(
+	ctx context.Context, auth *cliproxyauth.Auth, req *cliproxyexecutor.Request, opts *cliproxyexecutor.Options,
+) (*metaPreparedRequest, *openAICompatCompaction, error) {
+	compaction, err := prepareMetaCompaction(ctx, auth, req, opts)
+	if err != nil {
+		return nil, nil, err
+	}
+	prepared, err := e.prepareResponsesRequest(ctx, *req, *opts, true)
+	if err != nil {
+		return nil, nil, err
+	}
+	if prepared.body, err = compaction.finalizeRequest(prepared.body, true); err != nil {
+		return nil, nil, err
+	}
+	if err = bindFinalModelContext(req, auth, *opts, prepared.baseModel); err != nil {
+		return nil, nil, err
+	}
+	return prepared, compaction, nil
+}
+
 func (e *MetaExecutor) Execute(
 	ctx context.Context,
 	auth *cliproxyauth.Auth,
@@ -542,18 +562,8 @@ func (e *MetaExecutor) Execute(
 	if opts.SourceFormat.String() == metaAudioFormat {
 		return e.executeAudio(ctx, auth, req, opts)
 	}
-	compaction, err := prepareMetaCompaction(ctx, auth, &req, &opts)
+	prepared, compaction, err := e.prepareMetaResponsesExecution(ctx, auth, &req, &opts)
 	if err != nil {
-		return resp, err
-	}
-	prepared, err := e.prepareResponsesRequest(ctx, req, opts, true)
-	if err != nil {
-		return resp, err
-	}
-	if prepared.body, err = compaction.finalizeRequest(prepared.body, true); err != nil {
-		return resp, err
-	}
-	if err = bindFinalModelContext(&req, auth, opts, prepared.baseModel); err != nil {
 		return resp, err
 	}
 	if compaction != nil && compaction.summary {
@@ -808,18 +818,8 @@ func (e *MetaExecutor) ExecuteStream(
 	if opts.SourceFormat.String() == metaAudioFormat {
 		return e.executeAudioStream(ctx, auth, req, opts)
 	}
-	compaction, err := prepareMetaCompaction(ctx, auth, &req, &opts)
+	prepared, _, err := e.prepareMetaResponsesExecution(ctx, auth, &req, &opts)
 	if err != nil {
-		return nil, err
-	}
-	prepared, err := e.prepareResponsesRequest(ctx, req, opts, true)
-	if err != nil {
-		return nil, err
-	}
-	if prepared.body, err = compaction.finalizeRequest(prepared.body, true); err != nil {
-		return nil, err
-	}
-	if err = bindFinalModelContext(&req, auth, opts, prepared.baseModel); err != nil {
 		return nil, err
 	}
 	reporter := newUsageReporter(ctx, e, prepared.baseModel, auth)

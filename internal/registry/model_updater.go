@@ -36,8 +36,10 @@ var modelsURLs = []string{
 	"https://models.router-for.me/models.json",
 }
 
-//go:embed models/models.json
-var embeddedModelsJSON []byte
+//go:embed models/models.source.json
+var embeddedModelsSource []byte
+
+var embeddedModelsJSON, embeddedModelsErr = DecodeCatalogSource(embeddedModelsSource)
 
 // staticModelsJSON mirrors the top-level structure of models.json.
 type staticModelsJSON struct {
@@ -121,6 +123,9 @@ func SetModelRefreshCallback(cb ModelRefreshCallback) {
 // embeddedModelsCatalog returns shared read-only metadata; callers clone before modifying it.
 var embeddedModelsCatalog = sync.OnceValue(
 	func() *staticModelsJSON {
+		if embeddedModelsErr != nil {
+			return nil
+		}
 		var parsed staticModelsJSON
 		if err := json.Unmarshal(embeddedModelsJSON, &parsed); err != nil {
 			log.Warnf("registry: failed to parse embedded model catalog: %v", err)
@@ -132,13 +137,12 @@ var embeddedModelsCatalog = sync.OnceValue(
 
 func init() {
 	// Load embedded data as fallback on startup.
-	if err := loadModelsFromBytes(embeddedModelsJSON, "embed"); err != nil {
-		log.Warnf(
-			"registry: failed to parse embedded models.json (embedded catalog may b"+
-				"e incomplete or invalid; continuing startup and will rely on remote mo"+
-				"del refresh): %v",
-			err,
-		)
+	err := embeddedModelsErr
+	if err == nil {
+		err = loadModelsFromBytes(embeddedModelsJSON, "embed")
+	}
+	if err != nil {
+		log.Warnf("registry: built-in models are unavailable until a valid refresh: %v", err)
 	}
 	modelsCatalogMetaStore.mu.Lock()
 	modelsCatalogMetaStore.meta.Sources = append([]string(nil), modelsURLs...)

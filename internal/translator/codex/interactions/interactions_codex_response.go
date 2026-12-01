@@ -14,22 +14,22 @@ import (
 )
 
 type codexToInteractionsStreamState struct {
-	Started                bool
-	Completed              bool
-	Done                   bool
-	ActiveStepOpen         bool
 	ActiveStepType         string
 	ActiveStepIndex        int
 	StepIndex              int
 	ID                     string
 	Model                  string
 	CreatedAt              int64
-	HasOutputText          bool
-	HasRefusalText         bool
 	FunctionCallName       string
 	FunctionCallItemID     string
 	FunctionCallID         string
 	ReasoningSignatureSent bool
+	Started                bool
+	Completed              bool
+	Done                   bool
+	ActiveStepOpen         bool
+	HasOutputText          bool
+	HasRefusalText         bool
 }
 
 func convertCodexResponseToInteractions(
@@ -647,17 +647,9 @@ func setCodexInteractionsUsage(out []byte, path string, usage gjson.Result, stre
 		cachedTokens = usage.Get("cached_tokens").Int()
 	}
 	if stream {
-		out, _ = sjson.SetBytes(out, path+".total_tokens", totalTokens)
-		out, _ = sjson.SetBytes(out, path+".total_input_tokens", inputTokens)
-		out, _ = sjson.SetRawBytes(
-			out, path+".input_tokens_by_modality",
-			[]byte(fmt.Sprintf(`[{"modality":"text","tokens":%d}]`, inputTokens)),
+		return translatorcommon.SetInteractionsStreamUsage(
+			out, path, inputTokens, outputTokens, totalTokens, cachedTokens, reasoningTokens,
 		)
-		out, _ = sjson.SetBytes(out, path+".total_cached_tokens", cachedTokens)
-		out, _ = sjson.SetBytes(out, path+".total_output_tokens", outputTokens)
-		out, _ = sjson.SetBytes(out, path+".total_tool_use_tokens", 0)
-		out, _ = sjson.SetBytes(out, path+".total_thought_tokens", reasoningTokens)
-		return out
 	}
 	out, _ = sjson.SetBytes(out, path+".input_tokens", inputTokens)
 	out, _ = sjson.SetBytes(out, path+".output_tokens", outputTokens)

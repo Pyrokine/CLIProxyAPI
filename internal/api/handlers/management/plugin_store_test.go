@@ -520,11 +520,8 @@ func TestInstallPluginFromStoreRejectsConfigChangeAfterArtifactPreparation(t *te
 	}
 }
 
-func TestDeletePluginRemovesFileAndConfig(t *testing.T) {
-	gin.SetMode(gin.TestMode)
-
-	root := t.TempDir()
-	pluginsDir := filepath.Join(root, "plugins")
+func writeSamplePluginArtifact(t *testing.T, pluginsDir string) string {
+	t.Helper()
 	archDir := filepath.Join(pluginsDir, runtime.GOOS, runtime.GOARCH)
 	if err := os.MkdirAll(archDir, 0o755); err != nil {
 		t.Fatalf("MkdirAll() error = %v", err)
@@ -533,6 +530,24 @@ func TestDeletePluginRemovesFileAndConfig(t *testing.T) {
 	if err := os.WriteFile(pluginPath, []byte("plugin"), 0o755); err != nil {
 		t.Fatalf("WriteFile() error = %v", err)
 	}
+	return pluginPath
+}
+
+func performSamplePluginDelete(h *Handler) *httptest.ResponseRecorder {
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Params = []gin.Param{{Key: "id", Value: "sample-provider"}}
+	c.Request = httptest.NewRequest(http.MethodDelete, "/v0/management/plugins/sample-provider", nil)
+	h.DeletePlugin(c)
+	return rec
+}
+
+func TestDeletePluginRemovesFileAndConfig(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	root := t.TempDir()
+	pluginsDir := filepath.Join(root, "plugins")
+	pluginPath := writeSamplePluginArtifact(t, pluginsDir)
 	configPath := filepath.Join(root, "config.yaml")
 	if err := os.WriteFile(
 		configPath, []byte("plugins:\n  enabled: true\n  dir: "+pluginsDir+"\n"), 0o600,
@@ -553,12 +568,7 @@ func TestDeletePluginRemovesFileAndConfig(t *testing.T) {
 	}
 	h := &Handler{cfg: cfg, configFilePath: configPath}
 
-	rec := httptest.NewRecorder()
-	c, _ := gin.CreateTestContext(rec)
-	c.Params = []gin.Param{{Key: "id", Value: "sample-provider"}}
-	c.Request = httptest.NewRequest(http.MethodDelete, "/v0/management/plugins/sample-provider", nil)
-
-	h.DeletePlugin(c)
+	rec := performSamplePluginDelete(h)
 
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
@@ -612,11 +622,7 @@ func TestDeletePluginRemovesAllArtifactVersions(t *testing.T) {
 	}
 	h := &Handler{cfg: cfg, configFilePath: configPath}
 
-	rec := httptest.NewRecorder()
-	c, _ := gin.CreateTestContext(rec)
-	c.Params = []gin.Param{{Key: "id", Value: "sample-provider"}}
-	c.Request = httptest.NewRequest(http.MethodDelete, "/v0/management/plugins/sample-provider", nil)
-	h.DeletePlugin(c)
+	rec := performSamplePluginDelete(h)
 
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
@@ -670,11 +676,7 @@ func TestDeletePluginRejectsSymlinkPlatformDirectory(t *testing.T) {
 		configFilePath: configPath,
 	}
 
-	rec := httptest.NewRecorder()
-	c, _ := gin.CreateTestContext(rec)
-	c.Params = []gin.Param{{Key: "id", Value: "sample-provider"}}
-	c.Request = httptest.NewRequest(http.MethodDelete, "/v0/management/plugins/sample-provider", nil)
-	h.DeletePlugin(c)
+	rec := performSamplePluginDelete(h)
 
 	if rec.Code != http.StatusInternalServerError ||
 		!strings.Contains(rec.Body.String(), "plugin_discovery_failed") {
@@ -693,14 +695,7 @@ func TestDeleteUnconfiguredPluginDoesNotWaitForRuntimeSync(t *testing.T) {
 
 	root := t.TempDir()
 	pluginsDir := filepath.Join(root, "plugins")
-	archDir := filepath.Join(pluginsDir, runtime.GOOS, runtime.GOARCH)
-	if err := os.MkdirAll(archDir, 0o755); err != nil {
-		t.Fatalf("MkdirAll() error = %v", err)
-	}
-	pluginPath := filepath.Join(archDir, "sample-provider-v0.2.0"+testPluginExtension())
-	if err := os.WriteFile(pluginPath, []byte("plugin"), 0o755); err != nil {
-		t.Fatalf("WriteFile() error = %v", err)
-	}
+	pluginPath := writeSamplePluginArtifact(t, pluginsDir)
 	syncCalls := 0
 	h := &Handler{
 		cfg: &config.Config{
@@ -716,11 +711,7 @@ func TestDeleteUnconfiguredPluginDoesNotWaitForRuntimeSync(t *testing.T) {
 		},
 	}
 
-	rec := httptest.NewRecorder()
-	c, _ := gin.CreateTestContext(rec)
-	c.Params = []gin.Param{{Key: "id", Value: "sample-provider"}}
-	c.Request = httptest.NewRequest(http.MethodDelete, "/v0/management/plugins/sample-provider", nil)
-	h.DeletePlugin(c)
+	rec := performSamplePluginDelete(h)
 
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
@@ -741,14 +732,7 @@ func TestDeletePluginReportsArtifactCommitFailure(t *testing.T) {
 
 	root := t.TempDir()
 	pluginsDir := filepath.Join(root, "plugins")
-	archDir := filepath.Join(pluginsDir, runtime.GOOS, runtime.GOARCH)
-	if err := os.MkdirAll(archDir, 0o755); err != nil {
-		t.Fatalf("MkdirAll() error = %v", err)
-	}
-	pluginPath := filepath.Join(archDir, "sample-provider-v0.2.0"+testPluginExtension())
-	if err := os.WriteFile(pluginPath, []byte("plugin"), 0o755); err != nil {
-		t.Fatalf("WriteFile() error = %v", err)
-	}
+	writeSamplePluginArtifact(t, pluginsDir)
 	configPath := filepath.Join(root, "config.yaml")
 	if errWrite := os.WriteFile(configPath, []byte("plugins:\n  enabled: true\n"), 0o600); errWrite != nil {
 		t.Fatalf("WriteFile(config) error = %v", errWrite)
@@ -778,11 +762,7 @@ func TestDeletePluginReportsArtifactCommitFailure(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = os.Chmod(pluginsDir, 0o755) })
 
-	rec := httptest.NewRecorder()
-	c, _ := gin.CreateTestContext(rec)
-	c.Params = []gin.Param{{Key: "id", Value: "sample-provider"}}
-	c.Request = httptest.NewRequest(http.MethodDelete, "/v0/management/plugins/sample-provider", nil)
-	h.DeletePlugin(c)
+	rec := performSamplePluginDelete(h)
 
 	if errChmod := os.Chmod(pluginsDir, 0o755); errChmod != nil {
 		t.Fatalf("restore plugin directory permissions: %v", errChmod)
@@ -795,19 +775,44 @@ func TestDeletePluginReportsArtifactCommitFailure(t *testing.T) {
 	}
 }
 
+func newPluginDeleteRuntimeFixture(t *testing.T, root string) (*Handler, *fakePluginRuntimeHost, string) {
+	t.Helper()
+	gin.SetMode(gin.TestMode)
+	pluginsDir := filepath.Join(root, "plugins")
+	pluginPath := writeSamplePluginArtifact(t, pluginsDir)
+	configPath := filepath.Join(root, "config.yaml")
+	if errWrite := os.WriteFile(
+		configPath, []byte("plugins:\n  enabled: true\n  dir: "+pluginsDir+"\n"), 0o600,
+	); errWrite != nil {
+		t.Fatalf("WriteFile(config) error = %v", errWrite)
+	}
+	cfg := &config.Config{
+		Plugins: config.PluginsConfig{
+			Enabled: true,
+			Dir:     pluginsDir,
+			Configs: map[string]config.PluginInstanceConfig{
+				"sample-provider": pluginConfigFromYAML(
+					t, "enabled: true\nstore:\n  id: sample-provider\n  version: v0.2.0\n",
+				),
+			},
+		},
+	}
+	host := &fakePluginRuntimeHost{
+		busy:         true,
+		unloadResult: true,
+		identity: pluginhost.PluginRuntimeIdentity{
+			ID: "sample-provider", Path: pluginPath, Version: "0.2.0", OperationEpoch: 1,
+		},
+	}
+	return &Handler{cfg: cfg, configFilePath: configPath, pluginHost: host}, host, pluginPath
+}
+
 func TestDeletePluginUnloadsRuntimeAfterDeletingFileAndConfig(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
 	root := t.TempDir()
 	pluginsDir := filepath.Join(root, "plugins")
-	archDir := filepath.Join(pluginsDir, runtime.GOOS, runtime.GOARCH)
-	if err := os.MkdirAll(archDir, 0o755); err != nil {
-		t.Fatalf("MkdirAll() error = %v", err)
-	}
-	pluginPath := filepath.Join(archDir, "sample-provider-v0.2.0"+testPluginExtension())
-	if err := os.WriteFile(pluginPath, []byte("plugin"), 0o755); err != nil {
-		t.Fatalf("WriteFile() error = %v", err)
-	}
+	pluginPath := writeSamplePluginArtifact(t, pluginsDir)
 	configPath := filepath.Join(root, "config.yaml")
 	if err := os.WriteFile(
 		configPath, []byte("plugins:\n  enabled: true\n  dir: "+pluginsDir+"\n"), 0o600,
@@ -837,12 +842,7 @@ func TestDeletePluginUnloadsRuntimeAfterDeletingFileAndConfig(t *testing.T) {
 		}
 	}
 
-	rec := httptest.NewRecorder()
-	c, _ := gin.CreateTestContext(rec)
-	c.Params = []gin.Param{{Key: "id", Value: "sample-provider"}}
-	c.Request = httptest.NewRequest(http.MethodDelete, "/v0/management/plugins/sample-provider", nil)
-
-	h.DeletePlugin(c)
+	rec := performSamplePluginDelete(h)
 
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
@@ -865,42 +865,7 @@ func TestDeletePluginUnloadsRuntimeAfterDeletingFileAndConfig(t *testing.T) {
 }
 
 func TestDeletePluginIgnoresUnrelatedConfigGenerationChange(t *testing.T) {
-	gin.SetMode(gin.TestMode)
-	root := t.TempDir()
-	pluginsDir := filepath.Join(root, "plugins")
-	archDir := filepath.Join(pluginsDir, runtime.GOOS, runtime.GOARCH)
-	if errMkdir := os.MkdirAll(archDir, 0o755); errMkdir != nil {
-		t.Fatalf("MkdirAll() error = %v", errMkdir)
-	}
-	pluginPath := filepath.Join(archDir, "sample-provider-v0.2.0"+testPluginExtension())
-	if errWrite := os.WriteFile(pluginPath, []byte("plugin"), 0o755); errWrite != nil {
-		t.Fatalf("WriteFile() error = %v", errWrite)
-	}
-	configPath := filepath.Join(root, "config.yaml")
-	if errWrite := os.WriteFile(
-		configPath, []byte("plugins:\n  enabled: true\n  dir: "+pluginsDir+"\n"), 0o600,
-	); errWrite != nil {
-		t.Fatalf("WriteFile(config) error = %v", errWrite)
-	}
-	cfg := &config.Config{
-		Plugins: config.PluginsConfig{
-			Enabled: true,
-			Dir:     pluginsDir,
-			Configs: map[string]config.PluginInstanceConfig{
-				"sample-provider": pluginConfigFromYAML(
-					t, "enabled: true\nstore:\n  id: sample-provider\n  version: v0.2.0\n",
-				),
-			},
-		},
-	}
-	host := &fakePluginRuntimeHost{
-		busy:         true,
-		unloadResult: true,
-		identity: pluginhost.PluginRuntimeIdentity{
-			ID: "sample-provider", Path: pluginPath, Version: "0.2.0", OperationEpoch: 1,
-		},
-	}
-	h := &Handler{cfg: cfg, configFilePath: configPath, pluginHost: host}
+	h, host, pluginPath := newPluginDeleteRuntimeFixture(t, t.TempDir())
 	h.configCommitted = func(context.Context, ConfigCommit) error {
 		return h.ApplyExternalConfigUpdate(
 			func() error {
@@ -913,11 +878,7 @@ func TestDeletePluginIgnoresUnrelatedConfigGenerationChange(t *testing.T) {
 		)
 	}
 
-	rec := httptest.NewRecorder()
-	c, _ := gin.CreateTestContext(rec)
-	c.Params = []gin.Param{{Key: "id", Value: "sample-provider"}}
-	c.Request = httptest.NewRequest(http.MethodDelete, "/v0/management/plugins/sample-provider", nil)
-	h.DeletePlugin(c)
+	rec := performSamplePluginDelete(h)
 
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
@@ -1006,11 +967,7 @@ func TestDeletePluginDoesNotUnloadRuntimeFromSupersedingRoot(t *testing.T) {
 		)
 	}
 
-	rec := httptest.NewRecorder()
-	c, _ := gin.CreateTestContext(rec)
-	c.Params = []gin.Param{{Key: "id", Value: "sample-provider"}}
-	c.Request = httptest.NewRequest(http.MethodDelete, "/v0/management/plugins/sample-provider", nil)
-	h.DeletePlugin(c)
+	rec := performSamplePluginDelete(h)
 
 	if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), "plugin_delete_superseded") {
 		t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
@@ -1027,57 +984,17 @@ func TestDeletePluginDoesNotUnloadRuntimeFromSupersedingRoot(t *testing.T) {
 }
 
 func TestDeletePluginDoesNotUnloadSupersedingRuntimeIdentity(t *testing.T) {
-	gin.SetMode(gin.TestMode)
 	root := t.TempDir()
-	pluginsDir := filepath.Join(root, "plugins")
-	archDir := filepath.Join(pluginsDir, runtime.GOOS, runtime.GOARCH)
-	if errMkdir := os.MkdirAll(archDir, 0o755); errMkdir != nil {
-		t.Fatalf("MkdirAll() error = %v", errMkdir)
-	}
-	pluginPath := filepath.Join(archDir, "sample-provider-v0.2.0"+testPluginExtension())
-	if errWrite := os.WriteFile(pluginPath, []byte("plugin"), 0o755); errWrite != nil {
-		t.Fatalf("WriteFile() error = %v", errWrite)
-	}
-	configPath := filepath.Join(root, "config.yaml")
-	if errWrite := os.WriteFile(
-		configPath, []byte("plugins:\n  enabled: true\n  dir: "+pluginsDir+"\n"), 0o600,
-	); errWrite != nil {
-		t.Fatalf("WriteFile(config) error = %v", errWrite)
-	}
-	cfg := &config.Config{
-		Plugins: config.PluginsConfig{
-			Enabled: true,
-			Dir:     pluginsDir,
-			Configs: map[string]config.PluginInstanceConfig{
-				"sample-provider": pluginConfigFromYAML(
-					t, "enabled: true\nstore:\n  id: sample-provider\n  version: v0.2.0\n",
-				),
-			},
-		},
-	}
-	host := &fakePluginRuntimeHost{
-		busy:         true,
-		unloadResult: true,
-		identity: pluginhost.PluginRuntimeIdentity{
-			ID: "sample-provider", Path: pluginPath, Version: "0.2.0", OperationEpoch: 1,
-		},
-	}
-	h := &Handler{
-		cfg: cfg, configFilePath: configPath, pluginHost: host,
-		configCommitted: func(context.Context, ConfigCommit) error {
-			host.identity = pluginhost.PluginRuntimeIdentity{
-				ID: "sample-provider", Path: filepath.Join(root, "replacement.so"),
-				Version: "0.2.0", OperationEpoch: 2,
-			}
-			return nil
-		},
+	h, host, pluginPath := newPluginDeleteRuntimeFixture(t, root)
+	h.configCommitted = func(context.Context, ConfigCommit) error {
+		host.identity = pluginhost.PluginRuntimeIdentity{
+			ID: "sample-provider", Path: filepath.Join(root, "replacement.so"),
+			Version: "0.2.0", OperationEpoch: 2,
+		}
+		return nil
 	}
 
-	rec := httptest.NewRecorder()
-	c, _ := gin.CreateTestContext(rec)
-	c.Params = []gin.Param{{Key: "id", Value: "sample-provider"}}
-	c.Request = httptest.NewRequest(http.MethodDelete, "/v0/management/plugins/sample-provider", nil)
-	h.DeletePlugin(c)
+	rec := performSamplePluginDelete(h)
 
 	if rec.Code != http.StatusConflict ||
 		!strings.Contains(rec.Body.String(), "plugin_delete_requires_restart") {
@@ -1095,14 +1012,7 @@ func TestDeletePluginDetachesRuntimeAfterCommittedSyncFailure(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	root := t.TempDir()
 	pluginsDir := filepath.Join(root, "plugins")
-	archDir := filepath.Join(pluginsDir, runtime.GOOS, runtime.GOARCH)
-	if errMkdir := os.MkdirAll(archDir, 0o755); errMkdir != nil {
-		t.Fatalf("MkdirAll() error = %v", errMkdir)
-	}
-	pluginPath := filepath.Join(archDir, "sample-provider-v0.2.0"+testPluginExtension())
-	if errWrite := os.WriteFile(pluginPath, []byte("plugin"), 0o755); errWrite != nil {
-		t.Fatalf("WriteFile() error = %v", errWrite)
-	}
+	pluginPath := writeSamplePluginArtifact(t, pluginsDir)
 	configPath := filepath.Join(root, "config.yaml")
 	if errWrite := os.WriteFile(
 		configPath, []byte("plugins:\n  enabled: true\n  dir: "+pluginsDir+"\n"), 0o600,
@@ -1171,14 +1081,7 @@ func TestDeletePluginFinalizesBeforeRuntimeUnloadMutatesRoot(t *testing.T) {
 
 	root := t.TempDir()
 	pluginsDir := filepath.Join(root, "plugins")
-	archDir := filepath.Join(pluginsDir, runtime.GOOS, runtime.GOARCH)
-	if errMkdir := os.MkdirAll(archDir, 0o755); errMkdir != nil {
-		t.Fatalf("MkdirAll() error = %v", errMkdir)
-	}
-	pluginPath := filepath.Join(archDir, "sample-provider-v0.2.0"+testPluginExtension())
-	if errWrite := os.WriteFile(pluginPath, []byte("plugin"), 0o755); errWrite != nil {
-		t.Fatalf("WriteFile() error = %v", errWrite)
-	}
+	writeSamplePluginArtifact(t, pluginsDir)
 	configPath := filepath.Join(root, "config.yaml")
 	if errWrite := os.WriteFile(
 		configPath, []byte("plugins:\n  enabled: true\n  dir: "+pluginsDir+"\n"), 0o600,
@@ -1220,11 +1123,7 @@ func TestDeletePluginFinalizesBeforeRuntimeUnloadMutatesRoot(t *testing.T) {
 		},
 	}
 
-	rec := httptest.NewRecorder()
-	c, _ := gin.CreateTestContext(rec)
-	c.Params = []gin.Param{{Key: "id", Value: "sample-provider"}}
-	c.Request = httptest.NewRequest(http.MethodDelete, "/v0/management/plugins/sample-provider", nil)
-	h.DeletePlugin(c)
+	rec := performSamplePluginDelete(h)
 
 	if hookErr != nil {
 		t.Fatalf("unload hook error = %v", hookErr)
@@ -1245,14 +1144,7 @@ func TestDeletePluginRequiresRestartWhenCommittedRuntimeUnloadFails(t *testing.T
 
 	root := t.TempDir()
 	pluginsDir := filepath.Join(root, "plugins")
-	archDir := filepath.Join(pluginsDir, runtime.GOOS, runtime.GOARCH)
-	if err := os.MkdirAll(archDir, 0o755); err != nil {
-		t.Fatalf("MkdirAll() error = %v", err)
-	}
-	pluginPath := filepath.Join(archDir, "sample-provider-v0.2.0"+testPluginExtension())
-	if err := os.WriteFile(pluginPath, []byte("plugin"), 0o755); err != nil {
-		t.Fatalf("WriteFile() error = %v", err)
-	}
+	pluginPath := writeSamplePluginArtifact(t, pluginsDir)
 	configPath := filepath.Join(root, "config.yaml")
 	if err := os.WriteFile(
 		configPath, []byte("plugins:\n  enabled: true\n  dir: "+pluginsDir+"\n"), 0o600,
@@ -1278,12 +1170,7 @@ func TestDeletePluginRequiresRestartWhenCommittedRuntimeUnloadFails(t *testing.T
 	}
 	h := &Handler{cfg: cfg, configFilePath: configPath, pluginHost: host}
 
-	rec := httptest.NewRecorder()
-	c, _ := gin.CreateTestContext(rec)
-	c.Params = []gin.Param{{Key: "id", Value: "sample-provider"}}
-	c.Request = httptest.NewRequest(http.MethodDelete, "/v0/management/plugins/sample-provider", nil)
-
-	h.DeletePlugin(c)
+	rec := performSamplePluginDelete(h)
 
 	if rec.Code != http.StatusConflict {
 		t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
@@ -1453,12 +1340,7 @@ func TestDeletePluginRestoresArtifactWhenConfigPersistenceFails(t *testing.T) {
 	}
 	h := &Handler{cfg: cfg, configFilePath: filepath.Join(blockedParent, "config.yaml")}
 
-	rec := httptest.NewRecorder()
-	c, _ := gin.CreateTestContext(rec)
-	c.Params = []gin.Param{{Key: "id", Value: "sample-provider"}}
-	c.Request = httptest.NewRequest(http.MethodDelete, "/v0/management/plugins/sample-provider", nil)
-
-	h.DeletePlugin(c)
+	rec := performSamplePluginDelete(h)
 
 	if rec.Code != http.StatusInternalServerError {
 		t.Fatalf("status = %d, want 500; body=%s", rec.Code, rec.Body.String())

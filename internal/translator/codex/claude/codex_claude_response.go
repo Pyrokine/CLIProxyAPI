@@ -76,11 +76,11 @@ type codexClaudeFunctionBlock struct {
 	CallID                 string
 	Name                   string
 	Arguments              string
-	ArgumentsDone          bool
 	EmittedArgumentsLength int
 	Started                bool
 	Done                   bool
 	Stopped                bool
+	ArgumentsDone          bool
 }
 
 // ConvertCodexResponseToClaude performs sophisticated streaming response format conversion.

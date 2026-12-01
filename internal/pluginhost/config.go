@@ -163,7 +163,7 @@ func normalizedConfigNode(item config.PluginInstanceConfig, enabled bool) *yaml.
 	if item.Raw.Kind == 0 {
 		return defaultRuntimeConfigNode(enabled, item.Priority)
 	}
-	node := deepCopyYAMLNode(&item.Raw)
+	node := config.CloneYAMLNode(&item.Raw)
 	if node.Kind != yaml.MappingNode {
 		return node
 	}
@@ -210,30 +210,6 @@ func boolYAMLValue(v bool) string {
 
 func intYAMLValue(v int) string {
 	return strconv.Itoa(v)
-}
-
-func deepCopyYAMLNode(node *yaml.Node) *yaml.Node {
-	copies := make(map[*yaml.Node]*yaml.Node)
-	var clone func(*yaml.Node) *yaml.Node
-	clone = func(source *yaml.Node) *yaml.Node {
-		if source == nil {
-			return nil
-		}
-		if copied := copies[source]; copied != nil {
-			return copied
-		}
-		copied := *source
-		copies[source] = &copied
-		if source.Content != nil {
-			copied.Content = make([]*yaml.Node, len(source.Content))
-			for index, child := range source.Content {
-				copied.Content[index] = clone(child)
-			}
-		}
-		copied.Alias = clone(source.Alias)
-		return &copied
-	}
-	return clone(node)
 }
 
 func mustMarshalYAML(v any) []byte {

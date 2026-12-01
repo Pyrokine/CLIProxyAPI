@@ -25,25 +25,38 @@ func validGPTReasoningSignatureForTest() string {
 	return base64.RawURLEncoding.EncodeToString(payload)
 }
 
-func TestCodexExecutorCompactDropsInvalidReasoningEncryptedContent(t *testing.T) {
+func captureCodexCompactRequest(t *testing.T, executor *codexExecutor, req cliproxyexecutor.Request) []byte {
+	t.Helper()
 	var captured []byte
-	server := httptest.NewServer(
-		http.HandlerFunc(
-			func(w http.ResponseWriter, r *http.Request) {
-				body, err := io.ReadAll(r.Body)
-				if err != nil {
-					t.Fatalf("read request body: %v", err)
-				}
-				captured = append([]byte(nil), body...)
-				w.Header().Set("Content-Type", "application/json")
-				_, _ = w.Write([]byte(`{"id":"resp_1","output":[]}`))
-			},
-		),
-	)
-	defer server.Close()
-
-	executor := &codexExecutor{}
+	server := httptest.NewServer(http.HandlerFunc(
+		func(w http.ResponseWriter, r *http.Request) {
+			body, err := io.ReadAll(r.Body)
+			if err != nil {
+				t.Errorf("read request body: %v", err)
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			captured = body
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"id":"resp_1","output":[]}`))
+		},
+	))
 	auth := &cliproxyauth.Auth{Attributes: map[string]string{"api_key": "test-key", "base_url": server.URL}}
+	opts := cliproxyexecutor.Options{
+		Alt: "responses/compact", SourceFormat: sdktranslator.FromString("openai-response"),
+	}
+	_, err := executor.Execute(context.Background(), auth, req, opts)
+	server.Close()
+	if err != nil {
+		t.Fatalf("Execute compact error: %v", err)
+	}
+	if len(captured) == 0 {
+		t.Fatal("compact request body was not captured")
+	}
+	return captured
+}
+
+func TestCodexExecutorCompactDropsInvalidReasoningEncryptedContent(t *testing.T) {
 	req := cliproxyexecutor.Request{
 		Model: "gpt-5.3-codex", Payload: []byte(`{
 		"model":"gpt-5.3-codex",
@@ -53,14 +66,7 @@ func TestCodexExecutorCompactDropsInvalidReasoningEncryptedContent(t *testing.T)
 		]
 	}`),
 	}
-	opts := cliproxyexecutor.Options{
-		Alt: "responses/compact", SourceFormat: sdktranslator.FromString("openai-response"),
-	}
-
-	_, err := executor.Execute(context.Background(), auth, req, opts)
-	if err != nil {
-		t.Fatalf("Execute compact error: %v", err)
-	}
+	captured := captureCodexCompactRequest(t, &codexExecutor{}, req)
 	if gjson.GetBytes(captured, "input.0.encrypted_content").Exists() {
 		t.Fatalf("compact upstream body kept invalid encrypted_content: %s", captured)
 	}
@@ -91,35 +97,8 @@ func TestCodexExecutorCompactNormalizesInstructions(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(
 			tt.name, func(t *testing.T) {
-				var captured []byte
-				server := httptest.NewServer(
-					http.HandlerFunc(
-						func(w http.ResponseWriter, r *http.Request) {
-							body, err := io.ReadAll(r.Body)
-							if err != nil {
-								t.Fatalf("read request body: %v", err)
-							}
-							captured = append([]byte(nil), body...)
-							w.Header().Set("Content-Type", "application/json")
-							_, _ = w.Write([]byte(`{"id":"resp_1","output":[]}`))
-						},
-					),
-				)
-				defer server.Close()
-
-				executor := &codexExecutor{}
-				auth := &cliproxyauth.Auth{
-					Attributes: map[string]string{"api_key": "test-key", "base_url": server.URL},
-				}
 				req := cliproxyexecutor.Request{Model: "gpt-5.3-codex", Payload: []byte(tt.payload)}
-				opts := cliproxyexecutor.Options{
-					Alt: "responses/compact", SourceFormat: sdktranslator.FromString("openai-response"),
-				}
-
-				_, err := executor.Execute(context.Background(), auth, req, opts)
-				if err != nil {
-					t.Fatalf("Execute compact error: %v", err)
-				}
+				captured := captureCodexCompactRequest(t, &codexExecutor{}, req)
 				instructions := gjson.GetBytes(captured, "instructions")
 				if !instructions.Exists() || instructions.Type != gjson.String || instructions.String() != "" {
 					t.Fatalf("instructions = %s, want empty string in %s", instructions.Raw, string(captured))
@@ -130,24 +109,6 @@ func TestCodexExecutorCompactNormalizesInstructions(t *testing.T) {
 }
 
 func TestCodexExecutorCompactDoesNotInjectImageToolOrReorderInput(t *testing.T) {
-	var captured []byte
-	server := httptest.NewServer(
-		http.HandlerFunc(
-			func(w http.ResponseWriter, r *http.Request) {
-				body, err := io.ReadAll(r.Body)
-				if err != nil {
-					t.Fatalf("read request body: %v", err)
-				}
-				captured = append([]byte(nil), body...)
-				w.Header().Set("Content-Type", "application/json")
-				_, _ = w.Write([]byte(`{"id":"resp_1","output":[]}`))
-			},
-		),
-	)
-	defer server.Close()
-
-	executor := &codexExecutor{cfg: &config.Config{}}
-	auth := &cliproxyauth.Auth{Attributes: map[string]string{"api_key": "test-key", "base_url": server.URL}}
 	req := cliproxyexecutor.Request{
 		Model: "gpt-5.4",
 		Payload: []byte(`{
@@ -158,13 +119,7 @@ func TestCodexExecutorCompactDoesNotInjectImageToolOrReorderInput(t *testing.T) 
 			]
 		}`),
 	}
-	opts := cliproxyexecutor.Options{
-		Alt: "responses/compact", SourceFormat: sdktranslator.FromString("openai-response"),
-	}
-
-	if _, err := executor.Execute(context.Background(), auth, req, opts); err != nil {
-		t.Fatalf("Execute compact error: %v", err)
-	}
+	captured := captureCodexCompactRequest(t, &codexExecutor{cfg: &config.Config{}}, req)
 	if gjson.GetBytes(captured, "tools").Exists() {
 		t.Fatalf("compact request injected tools: %s", captured)
 	}

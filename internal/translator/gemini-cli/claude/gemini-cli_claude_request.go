@@ -34,32 +34,9 @@ func convertClaudeRequestToCLIChecked(modelName string, inputRawJSON []byte, _ b
 	out, _ = sjson.SetBytes(out, "model", modelName)
 
 	// system instruction
-	if systemResult := gjson.GetBytes(rawJSON, "system"); systemResult.IsArray() {
-		systemInstruction := []byte(`{"role":"user","parts":[]}`)
-		hasSystemParts := false
-		systemResult.ForEach(
-			func(_, systemPromptResult gjson.Result) bool {
-				if systemPromptResult.Get("type").String() == "text" {
-					textResult := systemPromptResult.Get("text")
-					if textResult.Type == gjson.String {
-						if util.IsClaudeCodeAttributionSystemText(textResult.String()) {
-							return true
-						}
-						part := []byte(`{"text":""}`)
-						part, _ = sjson.SetBytes(part, "text", textResult.String())
-						systemInstruction, _ = sjson.SetRawBytes(systemInstruction, "parts.-1", part)
-						hasSystemParts = true
-					}
-				}
-				return true
-			},
-		)
-		if hasSystemParts {
-			out, _ = sjson.SetRawBytes(out, "request.systemInstruction", systemInstruction)
-		}
-	} else if systemResult.Type == gjson.String && !util.IsClaudeCodeAttributionSystemText(systemResult.String()) {
-		out, _ = sjson.SetBytes(out, "request.systemInstruction.parts.-1.text", systemResult.String())
-	}
+	out = translatorcommon.CopyGeminiClaudeSystemInstruction(
+		out, "request.systemInstruction", gjson.GetBytes(rawJSON, "system"),
+	)
 
 	// contents
 	if messagesResult := gjson.GetBytes(rawJSON, "messages"); messagesResult.IsArray() {
@@ -68,14 +45,7 @@ func convertClaudeRequestToCLIChecked(modelName string, inputRawJSON []byte, _ b
 		var pendingToolUseIDs []string
 		userRunStart := 0
 		flushUserRun := func() {
-			merged := translatorcommon.MergeAdjacentGeminiContents(contentItems[userRunStart:])
-			if len(merged) > 0 {
-				parts := translatorcommon.AlignGeminiFunctionResponses(
-					gjson.GetBytes(merged[0], "parts"), pendingToolUseIDs,
-				)
-				merged[0], _ = sjson.SetRawBytes(merged[0], "parts", []byte(parts.Raw))
-			}
-			contentItems = append(contentItems[:userRunStart], merged...)
+			contentItems = translatorcommon.AlignClaudeGeminiUserRun(contentItems, userRunStart, pendingToolUseIDs)
 			userRunStart = len(contentItems)
 		}
 		messagesResult.ForEach(
@@ -85,12 +55,7 @@ func convertClaudeRequestToCLIChecked(modelName string, inputRawJSON []byte, _ b
 					return true
 				}
 				originalRole := roleResult.String()
-				role := originalRole
-				if role == "assistant" {
-					role = "model"
-				} else if role == "system" || role == "developer" {
-					role = "user"
-				}
+				role := translatorcommon.ClaudeGeminiMessageRole(originalRole)
 				if role != "user" {
 					flushUserRun()
 					clear(toolNameByID)
@@ -118,17 +83,13 @@ func convertClaudeRequestToCLIChecked(modelName string, inputRawJSON []byte, _ b
 								functionArgs := contentResult.Get("input").String()
 								argsResult := gjson.Parse(functionArgs)
 								if argsResult.IsObject() && gjson.Valid(functionArgs) {
-									part := []byte(`{"thoughtSignature":"","functionCall":{"name":"","args":{}}}`)
-									part, _ = sjson.SetBytes(part, "thoughtSignature", geminiCLIClaudeThoughtSignature)
-									part, _ = sjson.SetBytes(part, "functionCall.name", functionName)
-									if toolUseID != "" {
-										part, _ = sjson.SetBytes(part, "functionCall.id", toolUseID)
-										if originalRole == "assistant" {
-											toolNameByID[toolUseID] = functionName
-											pendingToolUseIDs = append(pendingToolUseIDs, toolUseID)
-										}
+									part := translatorcommon.ClaudeGeminiFunctionCall(
+										functionName, toolUseID, functionArgs, geminiCLIClaudeThoughtSignature,
+									)
+									if toolUseID != "" && originalRole == "assistant" {
+										toolNameByID[toolUseID] = functionName
+										pendingToolUseIDs = append(pendingToolUseIDs, toolUseID)
 									}
-									part, _ = sjson.SetRawBytes(part, "functionCall.args", []byte(functionArgs))
 									contentJSON, _ = sjson.SetRawBytes(contentJSON, "parts.-1", part)
 								}
 
@@ -282,38 +243,8 @@ func convertClaudeRequestToCLIChecked(modelName string, inputRawJSON []byte, _ b
 
 	// Map Anthropic thinking -> Gemini CLI thinkingConfig when enabled
 	// Translator only does format conversion, ApplyThinking handles model capability validation.
-	if t := gjson.GetBytes(rawJSON, "thinking"); t.Exists() && t.IsObject() {
-		switch t.Get("type").String() {
-		case "enabled":
-			if b := t.Get("budget_tokens"); b.Exists() && b.Type == gjson.Number {
-				budget := int(b.Int())
-				out, _ = sjson.SetBytes(out, "request.generationConfig.thinkingConfig.thinkingBudget", budget)
-			}
-		case "adaptive", "auto":
-			// For adaptive thinking:
-			// - If output_config.effort is explicitly present, pass through as thinkingLevel.
-			// - Otherwise, treat it as "enabled with target-model maximum" and emit high.
-			// ApplyThinking handles clamping to target model's supported levels.
-			effort := ""
-			if v := gjson.GetBytes(rawJSON, "output_config.effort"); v.Exists() && v.Type == gjson.String {
-				effort = strings.ToLower(strings.TrimSpace(v.String()))
-			}
-			if effort != "" {
-				out, _ = sjson.SetBytes(out, "request.generationConfig.thinkingConfig.thinkingLevel", effort)
-			} else {
-				out, _ = sjson.SetBytes(out, "request.generationConfig.thinkingConfig.thinkingLevel", "high")
-			}
-		}
-	}
-	if v := gjson.GetBytes(rawJSON, "temperature"); v.Exists() && v.Type == gjson.Number {
-		out, _ = sjson.SetBytes(out, "request.generationConfig.temperature", v.Num)
-	}
-	if v := gjson.GetBytes(rawJSON, "top_p"); v.Exists() && v.Type == gjson.Number {
-		out, _ = sjson.SetBytes(out, "request.generationConfig.topP", v.Num)
-	}
-	if v := gjson.GetBytes(rawJSON, "top_k"); v.Exists() && v.Type == gjson.Number {
-		out, _ = sjson.SetBytes(out, "request.generationConfig.topK", v.Num)
-	}
+	out = translatorcommon.CopyWrappedClaudeThinking(out, rawJSON)
+	out = translatorcommon.CopyGeminiSampling(out, rawJSON, "request.generationConfig")
 
 	out = common.AttachDefaultSafetySettings(out, "request.safetySettings")
 	if err := drops.Err(); err != nil {

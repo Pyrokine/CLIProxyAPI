@@ -358,8 +358,8 @@ func TestRegisteredClaudeCodexDeferredToolResponses(t *testing.T) {
 			"tools.0.name": "mcp__lookup", "input.1.tools.0.name": "mcp__lookup_1",
 		},
 	)
-	web := (`{"type":"web_search_call","id":"ws_fixture","status":"completed","action":{"type":"search",` +
-		`"query":"fixture"}}`)
+	web := `{"type":"web_search_call","id":"ws_fixture","status":"completed","action":{"type":"search",` +
+		`"query":"fixture"}}`
 	calls := []struct{ alias, original, id string }{
 		{"mcp__lookup", eager, "call-a"}, {"mcp__lookup_1", inline, "call_a"},
 		{"apply_patch", "apply_patch", "call_patch"}, {"mcp__unknown", "mcp__unknown", "call_other"},

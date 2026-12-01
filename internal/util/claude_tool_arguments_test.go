@@ -97,10 +97,10 @@ func TestClaudeToolProjectionUsesActualWireSchema(t *testing.T) {
 			"ambiguous":{"type":"object","anyOf":[{"type":"object","additionalProperties":false},{"type":"object"}]}
 		},"$defs":{"quiet":{"type":"object","allOf":[{"type":"object","additionalProperties":false}]}}
 	}`
-	const first = (`{"batch.groups":[{"count":9007199254740993,"_":true,` +
-		`"unknown":"preserve"}],"open":{"label":"x","_":false}}`)
-	const second = (`{"quiet":{"reason":"generated"},"literal":{"reason":"caller value","_":true},"ambiguous":{` +
-		`"reason":"preserve"},"extra":{"reason":"preserve"}}`)
+	const first = `{"batch.groups":[{"count":9007199254740993,"_":true,` +
+		`"unknown":"preserve"}],"open":{"label":"x","_":false}}`
+	const second = `{"quiet":{"reason":"generated"},"literal":{"reason":"caller value","_":true},"ambiguous":{` +
+		`"reason":"preserve"},"extra":{"reason":"preserve"}}`
 	const schemaPath = "tools.0.functionDeclarations.0.parametersJsonSchema"
 	for _, route := range []struct {
 		name, model, prefix string
@@ -144,8 +144,8 @@ func TestClaudeToolProjectionUsesActualWireSchema(t *testing.T) {
 							}
 						}
 						input := []byte(fmt.Sprintf(
-							(`{"model":%q,"max_tokens":128,"stream":%t,"messages":[{"role":"user",` +
-								`"content":"example"}],"tools":[{"name":"read_file","input_schema":%s}]}`),
+							`{"model":%q,"max_tokens":128,"stream":%t,"messages":[{"role":"user",`+
+								`"content":"example"}],"tools":[{"name":"read_file","input_schema":%s}]}`,
 							route.model,
 							stream,
 							schema,
@@ -184,8 +184,10 @@ func TestClaudeToolProjectionUsesActualWireSchema(t *testing.T) {
 									if stream {
 										signature := `,"thoughtSignature":"EgYKBAECAwQ="`
 										body = "data: " + wrap(frame+start+`]}}]}`) + "\n\n" +
-											"data: " + wrap(frame+
-											`{"functionCall":{"args":`+second+`}`+signature+`}`+frameEnd) + "\n\n"
+											"data: " + wrap(
+											frame+
+												`{"functionCall":{"args":`+second+`}`+signature+`}`+frameEnd,
+										) + "\n\n"
 										contentType = "text/event-stream"
 									} else {
 										args := first[:len(first)-1] + "," + second[1:]
@@ -296,7 +298,8 @@ func TestClaudeToolProjectionUsesActualWireSchema(t *testing.T) {
 							t.Fatalf("fixture projection missing or unexpectedly sent: %s", wire.Raw)
 						}
 						if args.Get(
-							batchPath+"._").Exists() == projected || args.Get("quiet.reason").Exists() == projected ||
+							batchPath+"._",
+						).Exists() == projected || args.Get("quiet.reason").Exists() == projected ||
 							args.Get(batchPath+".count").Raw != "9007199254740993" ||
 							args.Get(batchPath+".unknown").String() != "preserve" ||
 							args.Get("open._").Type != gjson.False ||
@@ -349,8 +352,8 @@ func TestAntigravityClaudeSignedToolContinuationReplays(t *testing.T) {
 	var state any
 	var output strings.Builder
 	for _, raw := range []string{
-		(`{"response":{"candidates":[{"content":{"parts":[{"functionCall":{"name":"lookup","id":"fixture-call",` +
-			`"args":{}}}]}}]}}`),
+		`{"response":{"candidates":[{"content":{"parts":[{"functionCall":{"name":"lookup","id":"fixture-call",` +
+			`"args":{}}}]}}]}}`,
 		(`{"response":{"candidates":[{"content":{"parts":[{` +
 			`"functionCall":{"args":{"label":"example"}},` +
 			`"thought_signature":"`) + signature + `"}]},"finishReason":"STOP"}]}}`,

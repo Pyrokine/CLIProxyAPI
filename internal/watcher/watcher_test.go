@@ -1019,8 +1019,8 @@ func TestProcessEventsReturnsWhenErrorsChannelClosed(t *testing.T) {
 	}
 }
 
-func TestHandleEventIgnoresUnrelatedFiles(t *testing.T) {
-	tmpDir := t.TempDir()
+func writeWatcherEventFixture(t *testing.T, tmpDir string) (string, string) {
+	t.Helper()
 	authDir := filepath.Join(tmpDir, "auth")
 	if err := os.MkdirAll(authDir, 0o755); err != nil {
 		t.Fatalf("failed to create auth dir: %v", err)
@@ -1029,6 +1029,12 @@ func TestHandleEventIgnoresUnrelatedFiles(t *testing.T) {
 	if err := os.WriteFile(configPath, []byte("auth_dir: "+authDir+"\n"), 0o644); err != nil {
 		t.Fatalf("failed to write config file: %v", err)
 	}
+	return authDir, configPath
+}
+
+func TestHandleEventIgnoresUnrelatedFiles(t *testing.T) {
+	tmpDir := t.TempDir()
+	authDir, configPath := writeWatcherEventFixture(t, tmpDir)
 
 	var reloads int32
 	w := &Watcher{
@@ -1046,15 +1052,7 @@ func TestHandleEventIgnoresUnrelatedFiles(t *testing.T) {
 }
 
 func TestHandleEventConfigChangeSchedulesReload(t *testing.T) {
-	tmpDir := t.TempDir()
-	authDir := filepath.Join(tmpDir, "auth")
-	if err := os.MkdirAll(authDir, 0o755); err != nil {
-		t.Fatalf("failed to create auth dir: %v", err)
-	}
-	configPath := filepath.Join(tmpDir, "config.yaml")
-	if err := os.WriteFile(configPath, []byte("auth_dir: "+authDir+"\n"), 0o644); err != nil {
-		t.Fatalf("failed to write config file: %v", err)
-	}
+	authDir, configPath := writeWatcherEventFixture(t, t.TempDir())
 
 	var reloads int32
 	reloadDone := make(chan struct{}, 1)
@@ -1094,15 +1092,7 @@ func TestHandleEventConfigChangeSchedulesReload(t *testing.T) {
 }
 
 func TestHandleEventAuthWriteTriggersUpdate(t *testing.T) {
-	tmpDir := t.TempDir()
-	authDir := filepath.Join(tmpDir, "auth")
-	if err := os.MkdirAll(authDir, 0o755); err != nil {
-		t.Fatalf("failed to create auth dir: %v", err)
-	}
-	configPath := filepath.Join(tmpDir, "config.yaml")
-	if err := os.WriteFile(configPath, []byte("auth_dir: "+authDir+"\n"), 0o644); err != nil {
-		t.Fatalf("failed to write config file: %v", err)
-	}
+	authDir, configPath := writeWatcherEventFixture(t, t.TempDir())
 	authFile := filepath.Join(authDir, "a.json")
 	if err := os.WriteFile(authFile, []byte(`{"type":"demo"}`), 0o644); err != nil {
 		t.Fatalf("failed to write auth file: %v", err)
@@ -1124,15 +1114,7 @@ func TestHandleEventAuthWriteTriggersUpdate(t *testing.T) {
 }
 
 func TestHandleEventRemoveDebounceSkips(t *testing.T) {
-	tmpDir := t.TempDir()
-	authDir := filepath.Join(tmpDir, "auth")
-	if err := os.MkdirAll(authDir, 0o755); err != nil {
-		t.Fatalf("failed to create auth dir: %v", err)
-	}
-	configPath := filepath.Join(tmpDir, "config.yaml")
-	if err := os.WriteFile(configPath, []byte("auth_dir: "+authDir+"\n"), 0o644); err != nil {
-		t.Fatalf("failed to write config file: %v", err)
-	}
+	authDir, configPath := writeWatcherEventFixture(t, t.TempDir())
 	authFile := filepath.Join(authDir, "remove.json")
 
 	var reloads int32
@@ -1194,15 +1176,7 @@ func TestHandleEventAtomicReplaceDelayedStatPreservesClient(t *testing.T) {
 }
 
 func TestHandleEventAtomicReplaceUnchangedSkips(t *testing.T) {
-	tmpDir := t.TempDir()
-	authDir := filepath.Join(tmpDir, "auth")
-	if err := os.MkdirAll(authDir, 0o755); err != nil {
-		t.Fatalf("failed to create auth dir: %v", err)
-	}
-	configPath := filepath.Join(tmpDir, "config.yaml")
-	if err := os.WriteFile(configPath, []byte("auth_dir: "+authDir+"\n"), 0o644); err != nil {
-		t.Fatalf("failed to write config file: %v", err)
-	}
+	authDir, configPath := writeWatcherEventFixture(t, t.TempDir())
 	authFile := filepath.Join(authDir, "same.json")
 	content := []byte(`{"type":"demo"}`)
 	if err := os.WriteFile(authFile, content, 0o644); err != nil {
@@ -1227,15 +1201,7 @@ func TestHandleEventAtomicReplaceUnchangedSkips(t *testing.T) {
 }
 
 func TestHandleEventAtomicReplaceChangedTriggersUpdate(t *testing.T) {
-	tmpDir := t.TempDir()
-	authDir := filepath.Join(tmpDir, "auth")
-	if err := os.MkdirAll(authDir, 0o755); err != nil {
-		t.Fatalf("failed to create auth dir: %v", err)
-	}
-	configPath := filepath.Join(tmpDir, "config.yaml")
-	if err := os.WriteFile(configPath, []byte("auth_dir: "+authDir+"\n"), 0o644); err != nil {
-		t.Fatalf("failed to write config file: %v", err)
-	}
+	authDir, configPath := writeWatcherEventFixture(t, t.TempDir())
 	authFile := filepath.Join(authDir, "change.json")
 	oldContent := []byte(`{"type":"demo","v":1}`)
 	newContent := []byte(`{"type":"demo","v":2}`)
@@ -1381,15 +1347,7 @@ func TestHandleEventIgnoresSiblingDirectoryWithAuthPrefix(t *testing.T) {
 }
 
 func TestHandleEventRemoveUnknownFileIgnored(t *testing.T) {
-	tmpDir := t.TempDir()
-	authDir := filepath.Join(tmpDir, "auth")
-	if err := os.MkdirAll(authDir, 0o755); err != nil {
-		t.Fatalf("failed to create auth dir: %v", err)
-	}
-	configPath := filepath.Join(tmpDir, "config.yaml")
-	if err := os.WriteFile(configPath, []byte("auth_dir: "+authDir+"\n"), 0o644); err != nil {
-		t.Fatalf("failed to write config file: %v", err)
-	}
+	authDir, configPath := writeWatcherEventFixture(t, t.TempDir())
 	authFile := filepath.Join(authDir, "unknown.json")
 
 	var reloads int32
@@ -1408,15 +1366,7 @@ func TestHandleEventRemoveUnknownFileIgnored(t *testing.T) {
 }
 
 func TestHandleEventRemoveKnownFileDeletes(t *testing.T) {
-	tmpDir := t.TempDir()
-	authDir := filepath.Join(tmpDir, "auth")
-	if err := os.MkdirAll(authDir, 0o755); err != nil {
-		t.Fatalf("failed to create auth dir: %v", err)
-	}
-	configPath := filepath.Join(tmpDir, "config.yaml")
-	if err := os.WriteFile(configPath, []byte("auth_dir: "+authDir+"\n"), 0o644); err != nil {
-		t.Fatalf("failed to write config file: %v", err)
-	}
+	authDir, configPath := writeWatcherEventFixture(t, t.TempDir())
 	authFile := filepath.Join(authDir, "known.json")
 
 	var reloads int32

@@ -16,9 +16,9 @@ import (
 
 func TestAPICallAntigravityTOSUsesSelectedOAuthAndPreservesQuotaTransport(t *testing.T) {
 	const target = "https://cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary"
-	const denial = (`{"error":{"code":403,"status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/` +
+	const denial = `{"error":{"code":403,"status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/` +
 		`google.rpc.ErrorInfo","reason":"TOS_VIOLATION","metadata":{"appeal_url":"https://fixture.invalid?private"}}` +
-		`]}}`)
+		`]}}`
 	var calls atomic.Int32
 	server := httptest.NewTLSServer(
 		http.HandlerFunc(

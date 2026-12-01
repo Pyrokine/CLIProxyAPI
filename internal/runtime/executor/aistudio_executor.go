@@ -637,7 +637,7 @@ func (e *AIStudioExecutor) translateRequest(
 	if err != nil {
 		return nil, translatedPayload{}, err
 	}
-	payload = fixGeminiImageAspectRatio(baseModel, payload)
+	payload = fixGeminiImageAspectRatio(baseModel, payload, "")
 	requestedModel := payloadRequestedModel(opts, req.Model)
 	payload, _ = sjson.DeleteBytes(payload, "generationConfig.maxOutputTokens")
 	payload, _ = sjson.DeleteBytes(payload, "generationConfig.responseMimeType")

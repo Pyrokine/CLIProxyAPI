@@ -383,7 +383,7 @@ func (e *GeminiVertexExecutor) prepareVertexGeminiBody(
 		return nil, err
 	}
 
-	body = fixGeminiImageAspectRatio(baseModel, body)
+	body = fixGeminiImageAspectRatio(baseModel, body, "")
 	requestedModel := payloadRequestedModel(opts, req.Model)
 	body = helps.SetStringIfDifferent(body, "model", baseModel)
 	body = signature.SanitizeGeminiRequestThoughtSignatures(body, "contents")
@@ -456,6 +456,23 @@ func (e *GeminiVertexExecutor) HttpRequest(
 	return httpClient.Do(httpReq)
 }
 
+func (e *GeminiVertexExecutor) routeVertexRequest(
+	ctx context.Context, auth *cliproxyauth.Auth, req *cliproxyexecutor.Request, opts cliproxyexecutor.Options,
+) (*cliproxyauth.Auth, bool, error) {
+	model, openAPI, err := VertexModelRoute(e.cfg, auth, *req, opts)
+	selected := auth
+	if err == nil && openAPI {
+		selected, err = e.vertexOpenAPIAuth(ctx, auth)
+	}
+	if err != nil {
+		reporter := newUsageReporter(ctx, e, thinking.ParseSuffix(req.Model).ModelName, auth)
+		reporter.trackFailure(ctx, &err)
+		return nil, false, err
+	}
+	req.Model = model
+	return selected, openAPI, nil
+}
+
 // Execute performs a non-streaming request to the Vertex AI API.
 func (e *GeminiVertexExecutor) Execute(
 	ctx context.Context,
@@ -463,30 +480,19 @@ func (e *GeminiVertexExecutor) Execute(
 	req cliproxyexecutor.Request,
 	opts cliproxyexecutor.Options,
 ) (resp cliproxyexecutor.Response, err error) {
-	opts.OriginalRequest = originalRequestPayload(req, opts)
-	if opts.Alt == "responses/compact" {
-		return resp, statusErr{code: http.StatusNotImplemented, msg: "/responses/compact not supported"}
+	if err := prepareNonCompactRequest(req, &opts); err != nil {
+		return resp, err
 	}
 	if opts.SourceFormat == sdktranslator.FormatInteractions && isNativeVertexInteractionsAuth(auth) {
 		return (&GeminiExecutor{cfg: e.cfg, identifier: e.Identifier()}).executeInteractions(ctx, auth, req, opts)
 	}
-	model, openAPI, errRoute := VertexModelRoute(e.cfg, auth, req, opts)
-	if errRoute != nil {
-		reporter := newUsageReporter(ctx, e, thinking.ParseSuffix(req.Model).ModelName, auth)
-		reporter.trackFailure(ctx, &errRoute)
-		return resp, errRoute
+	selected, openAPI, err := e.routeVertexRequest(ctx, auth, &req, opts)
+	if err != nil {
+		return resp, err
 	}
 	if openAPI {
-		selected, errAuth := e.vertexOpenAPIAuth(ctx, auth)
-		if errAuth != nil {
-			reporter := newUsageReporter(ctx, e, thinking.ParseSuffix(req.Model).ModelName, auth)
-			reporter.trackFailure(ctx, &errAuth)
-			return resp, errAuth
-		}
-		req.Model = model
 		return NewOpenAICompatExecutor(e.Identifier(), e.cfg).Execute(ctx, selected, req, opts)
 	}
-	req.Model = model
 	return e.executeGemini(ctx, auth, req, opts)
 }
 
@@ -497,30 +503,19 @@ func (e *GeminiVertexExecutor) ExecuteStream(
 	req cliproxyexecutor.Request,
 	opts cliproxyexecutor.Options,
 ) (*cliproxyexecutor.StreamResult, error) {
-	opts.OriginalRequest = originalRequestPayload(req, opts)
-	if opts.Alt == "responses/compact" {
-		return nil, statusErr{code: http.StatusNotImplemented, msg: "/responses/compact not supported"}
+	if err := prepareNonCompactRequest(req, &opts); err != nil {
+		return nil, err
 	}
 	if opts.SourceFormat == sdktranslator.FormatInteractions && isNativeVertexInteractionsAuth(auth) {
 		return (&GeminiExecutor{cfg: e.cfg, identifier: e.Identifier()}).executeInteractionsStream(ctx, auth, req, opts)
 	}
-	model, openAPI, errRoute := VertexModelRoute(e.cfg, auth, req, opts)
-	if errRoute != nil {
-		reporter := newUsageReporter(ctx, e, thinking.ParseSuffix(req.Model).ModelName, auth)
-		reporter.trackFailure(ctx, &errRoute)
-		return nil, errRoute
+	selected, openAPI, err := e.routeVertexRequest(ctx, auth, &req, opts)
+	if err != nil {
+		return nil, err
 	}
 	if openAPI {
-		selected, errAuth := e.vertexOpenAPIAuth(ctx, auth)
-		if errAuth != nil {
-			reporter := newUsageReporter(ctx, e, thinking.ParseSuffix(req.Model).ModelName, auth)
-			reporter.trackFailure(ctx, &errAuth)
-			return nil, errAuth
-		}
-		req.Model = model
 		return NewOpenAICompatExecutor(e.Identifier(), e.cfg).ExecuteStream(ctx, selected, req, opts)
 	}
-	req.Model = model
 	// Try API key authentication first
 	apiKey, baseURL := vertexAPICreds(auth)
 

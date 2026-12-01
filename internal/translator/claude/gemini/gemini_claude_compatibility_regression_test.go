@@ -218,8 +218,8 @@ func TestGeminiClaudeNativeAndSSEResponses(t *testing.T) {
 					`data: {"type":"content_block_delta","index":1,"delta":{"type":"input_j` +
 						`son_delta","partial_json":"{\"value\":9007199254740993}"}}`,
 					`data: {"type":"content_block_stop","index":1}`,
-					(`data: {"type":"message_delta","delta":{"stop_reason":"max_tokens"},"usage":{` +
-						`"output_tokens":7,"output_tokens_details":{"thinking_tokens":2}}}`),
+					`data: {"type":"message_delta","delta":{"stop_reason":"max_tokens"},"usage":{` +
+						`"output_tokens":7,"output_tokens_details":{"thinking_tokens":2}}}`,
 				}
 				for name, body := range map[string]string{"native": native, "sse": strings.Join(events, "\n\n")} {
 					t.Run(

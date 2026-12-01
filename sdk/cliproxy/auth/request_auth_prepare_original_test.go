@@ -340,11 +340,13 @@ func TestHomeModelErrorOutranksLaterRefreshPreparationError(t *testing.T) {
 	}
 }
 
-func TestHomePrepareUsesEphemeralDispatchAuthAcrossExecutionPaths(t *testing.T) {
-	for _, path := range []struct {
-		name string
-		run  func(*Manager, context.Context) error
-	}{
+type homeRequestPreparePath struct {
+	name string
+	run  func(*Manager, context.Context) error
+}
+
+func homeRequestPreparePaths() []homeRequestPreparePath {
+	return []homeRequestPreparePath{
 		{
 			name: "Execute",
 			run: func(manager *Manager, ctx context.Context) error {
@@ -375,12 +377,19 @@ func TestHomePrepareUsesEphemeralDispatchAuthAcrossExecutionPaths(t *testing.T) 
 				if errStream != nil {
 					return errStream
 				}
-				for range result.Chunks {
+				for chunk := range result.Chunks {
+					if errStream == nil {
+						errStream = chunk.Err
+					}
 				}
-				return nil
+				return errStream
 			},
 		},
-	} {
+	}
+}
+
+func TestHomePrepareUsesEphemeralDispatchAuthAcrossExecutionPaths(t *testing.T) {
+	for _, path := range homeRequestPreparePaths() {
 		t.Run(
 			path.name, func(t *testing.T) {
 				store := &requestPrepareStore{}
@@ -427,46 +436,7 @@ func TestHomePrepareUsesEphemeralDispatchAuthAcrossExecutionPaths(t *testing.T) 
 }
 
 func TestHomeExecutionResultsDoNotMutateSameIDLocalAuth(t *testing.T) {
-	paths := []struct {
-		name string
-		run  func(*Manager, context.Context) error
-	}{
-		{
-			name: "Execute",
-			run: func(manager *Manager, ctx context.Context) error {
-				_, errExecute := manager.Execute(
-					ctx, []string{"antigravity"}, cliproxyexecutor.Request{Model: "test-model"},
-					cliproxyexecutor.Options{},
-				)
-				return errExecute
-			},
-		},
-		{
-			name: "Count",
-			run: func(manager *Manager, ctx context.Context) error {
-				_, errCount := manager.ExecuteCount(
-					ctx, []string{"antigravity"}, cliproxyexecutor.Request{Model: "test-model"},
-					cliproxyexecutor.Options{},
-				)
-				return errCount
-			},
-		},
-		{
-			name: "Stream",
-			run: func(manager *Manager, ctx context.Context) error {
-				result, errStream := manager.ExecuteStream(
-					ctx, []string{"antigravity"}, cliproxyexecutor.Request{Model: "test-model"},
-					cliproxyexecutor.Options{Stream: true},
-				)
-				if errStream != nil {
-					return errStream
-				}
-				for range result.Chunks {
-				}
-				return nil
-			},
-		},
-	}
+	paths := homeRequestPreparePaths()
 	outcomes := []struct {
 		name       string
 		prepareErr error
@@ -594,23 +564,31 @@ func assertHomeExecutionResultStateUnchanged(
 	}
 }
 
-func TestManagerExecute_PreparesAndPersistsMissingRequestAuthMetadata(t *testing.T) {
-	const model = "gemini-3.1-pro"
+func newRequestAuthPrepareFixture(
+	t *testing.T, model, authID string, executor *requestPrepareExecutor,
+) (*Manager, *requestPrepareStore) {
+	t.Helper()
 	store := &requestPrepareStore{}
-	executor := &requestPrepareExecutor{}
 	manager := NewManager(store, nil, nil)
 	manager.RegisterExecutor(executor)
-
-	auth := &Auth{
-		ID:       "auth-request-prepare",
+	credential := &Auth{
+		ID:       authID,
 		Provider: "antigravity",
 		Metadata: map[string]any{"access_token": "token"},
 	}
-	if _, errRegister := manager.Register(WithSkipPersist(context.Background()), auth); errRegister != nil {
-		t.Fatalf("register auth: %v", errRegister)
+	if _, err := manager.Register(WithSkipPersist(context.Background()), credential); err != nil {
+		t.Fatalf("register auth: %v", err)
 	}
-	registry.GetGlobalRegistry().RegisterClient(auth.ID, "antigravity", []*registry.ModelInfo{{ID: model}})
-	t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(auth.ID) })
+	registry.GetGlobalRegistry().RegisterClient(authID, credential.Provider, []*registry.ModelInfo{{ID: model}})
+	t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(authID) })
+	return manager, store
+}
+
+func TestManagerExecute_PreparesAndPersistsMissingRequestAuthMetadata(t *testing.T) {
+	const model = "gemini-3.1-pro"
+	const authID = "auth-request-prepare"
+	executor := &requestPrepareExecutor{}
+	manager, store := newRequestAuthPrepareFixture(t, model, authID, executor)
 
 	resp, errExecute := manager.Execute(
 		context.Background(), []string{"antigravity"}, cliproxyexecutor.Request{Model: model},
@@ -631,7 +609,7 @@ func TestManagerExecute_PreparesAndPersistsMissingRequestAuthMetadata(t *testing
 	if got := testStringValue(store.lastAuth().Metadata["project_id"]); got != "prepared-project" {
 		t.Fatalf("persisted project_id = %q, want prepared-project", got)
 	}
-	current, ok := manager.GetByID(auth.ID)
+	current, ok := manager.GetByID(authID)
 	if !ok {
 		t.Fatal("expected auth in manager")
 	}
@@ -656,23 +634,11 @@ func TestManagerExecute_PrepareAuth403TriggersCooldown(t *testing.T) {
 	t.Cleanup(func() { quotaCooldownDisabled.Store(previous) })
 
 	const model = "gemini-3.1-pro"
-	store := &requestPrepareStore{}
+	const authID = "auth-prepare-403"
 	executor := &requestPrepareExecutor{
 		prepareErr: testStatusError{status: http.StatusForbidden, message: "forbidden"},
 	}
-	manager := NewManager(store, nil, nil)
-	manager.RegisterExecutor(executor)
-
-	auth := &Auth{
-		ID:       "auth-prepare-403",
-		Provider: "antigravity",
-		Metadata: map[string]any{"access_token": "token"},
-	}
-	if _, errRegister := manager.Register(WithSkipPersist(context.Background()), auth); errRegister != nil {
-		t.Fatalf("register auth: %v", errRegister)
-	}
-	registry.GetGlobalRegistry().RegisterClient(auth.ID, "antigravity", []*registry.ModelInfo{{ID: model}})
-	t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(auth.ID) })
+	manager, _ := newRequestAuthPrepareFixture(t, model, authID, executor)
 
 	_, errExecute := manager.Execute(
 		context.Background(), []string{"antigravity"}, cliproxyexecutor.Request{Model: model},
@@ -682,7 +648,7 @@ func TestManagerExecute_PrepareAuth403TriggersCooldown(t *testing.T) {
 		t.Fatal("expected Execute error on 403 prepare failure")
 	}
 
-	current, ok := manager.GetByID(auth.ID)
+	current, ok := manager.GetByID(authID)
 	if !ok {
 		t.Fatal("expected auth in manager")
 	}

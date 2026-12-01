@@ -94,9 +94,9 @@ func TestClaudeFallbackUsageModelPrecedence(t *testing.T) {
 		{`{"type":"message_start","message":{"model":"` + primary + `"}}`, primary},
 		{`{"type":"content_block_start","content_block":{"type":"fallback","to":{"model":"` + first + `"}}}`, first},
 		{
-			(`{"type":"message_delta","delta":{"stop_reason":"refusal","stop_details":{` +
+			`{"type":"message_delta","delta":{"stop_reason":"refusal","stop_details":{` +
 				`"recommended_model":"unconfirmed"}},"usage":{"iterations":[{"type":"message","model":"unconfirmed"}` +
-				`]}}`),
+				`]}}`,
 			first,
 		},
 		{`{"type":"message_delta","usage":{"iterations":{"type":"fallback_message","model":"unconfirmed"}}}`, first},

@@ -25,8 +25,8 @@ func TestMetaFusionWire(t *testing.T) {
 	}{
 		{
 			"retention and includes", "muse-spark-1.3",
-			(`{"input":"hi","prompt_cache_retention":"24h","include":["output.encrypted_content",` +
-				`"reasoning.encrypted_content","web_search_call.results"]}`),
+			`{"input":"hi","prompt_cache_retention":"24h","include":["output.encrypted_content",` +
+				`"reasoning.encrypted_content","web_search_call.results"]}`,
 			"24h", sdktranslator.FormatOpenAIResponse, nil,
 			func(t *testing.T, body gjson.Result) {
 				if body.Get("include.#").Int() != 1 || body.Get("include.0").Str != "reasoning.encrypted_content" {
@@ -40,20 +40,21 @@ func TestMetaFusionWire(t *testing.T) {
 		},
 		{
 			"explicit Muse tool", "muse-wonder-1.0",
-			(`{"input":"hi","tools":[{"type":"function","namespace":"muse","name":"submit_reminder_decision",` +
-				`"parameters":{"type":"object"}},{"type":"function","name":"lookup"}]}`),
+			`{"input":"hi","tools":[{"type":"function","namespace":"muse","name":"submit_reminder_decision",` +
+				`"parameters":{"type":"object"}},{"type":"function","name":"lookup"}]}`,
 			"", sdktranslator.FormatOpenAIResponse, nil,
 			func(t *testing.T, body gjson.Result) {
 				if body.Get("tools.0.name").Str != "muse" || body.Get(
-					"tools.0.tools.0.parameters.type").Str != "object" || body.Get("tools.1.name").Str != "lookup" {
+					"tools.0.tools.0.parameters.type",
+				).Str != "object" || body.Get("tools.1.name").Str != "lookup" {
 					t.Fatal(body.Raw)
 				}
 			},
 		},
 		{
 			"rules stay final", "muse-wonder-1.0",
-			(`{"input":"hi","prompt_cache_retention":"24h","tools":[{"type":"function","namespace":"muse",` +
-				`"name":"submit_reminder_decision"}]}`),
+			`{"input":"hi","prompt_cache_retention":"24h","tools":[{"type":"function","namespace":"muse",` +
+				`"name":"submit_reminder_decision"}]}`,
 			"5m", sdktranslator.FormatOpenAIResponse,
 			&config.Config{
 				Payload: config.PayloadConfig{
@@ -77,8 +78,8 @@ func TestMetaFusionWire(t *testing.T) {
 		},
 		{
 			"Chat inline audio", "muse-ember-1.0",
-			(`{"messages":[{"role":"user","content":[{"type":"text","text":"hi"},{"type":"input_audio",` +
-				`"input_audio":{"data":"UklGRg==","format":"wav"}}]}]}`),
+			`{"messages":[{"role":"user","content":[{"type":"text","text":"hi"},{"type":"input_audio",` +
+				`"input_audio":{"data":"UklGRg==","format":"wav"}}]}]}`,
 			"", sdktranslator.FormatOpenAI, nil,
 			func(t *testing.T, body gjson.Result) {
 				part := body.Get("input.0.content.1")
@@ -216,11 +217,11 @@ func TestMetaFusionCompaction(t *testing.T) {
 								t.Errorf("capsule not expanded on the wire: %s", body.Raw)
 							}
 							terminal := fmt.Sprintf(
-								(`{"type":"response.%s","response":{"model":"muse-spark-1.3","status":"%s",` +
-									`"output":[{"type":"message","role":"assistant","content":[{` +
-									`"type":"output_text","text":"synthetic summary"}]}],"usage":{"input_tokens":7,` +
-									`"output_tokens":4,"input_tokens_details":{"cached_tokens":2},` +
-									`"output_tokens_details":{"reasoning_tokens":1}}}}`),
+								`{"type":"response.%s","response":{"model":"muse-spark-1.3","status":"%s",`+
+									`"output":[{"type":"message","role":"assistant","content":[{`+
+									`"type":"output_text","text":"synthetic summary"}]}],"usage":{"input_tokens":7,`+
+									`"output_tokens":4,"input_tokens_details":{"cached_tokens":2},`+
+									`"output_tokens_details":{"reasoning_tokens":1}}}}`,
 								status,
 								status,
 							)

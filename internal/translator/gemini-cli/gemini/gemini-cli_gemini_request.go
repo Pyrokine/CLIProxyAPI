@@ -11,7 +11,8 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/Pyrokine/CLIProxyAPI/v6/internal/signature"
+	translatorcommon "github.com/Pyrokine/CLIProxyAPI/v6/internal/translator/common"
+
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/translator/gemini/common"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/util"
 	log "github.com/sirupsen/logrus"
@@ -109,38 +110,7 @@ func ConvertGeminiRequestToGeminiCLI(_ string, inputRawJSON []byte, _ bool) []by
 		}
 	}
 
-	gjson.GetBytes(rawJSON, "request.contents").ForEach(
-		func(key, content gjson.Result) bool {
-			if content.Get("role").String() == "model" {
-				content.Get("parts").ForEach(
-					func(partKey, part gjson.Result) bool {
-						partPath := fmt.Sprintf("request.contents.%d.parts.%d", key.Int(), partKey.Int())
-						if part.Get("functionCall").Exists() {
-							rawJSON, _ = sjson.SetBytes(
-								rawJSON,
-								partPath+".thoughtSignature",
-								signature.GeminiReplaySignatureOrBypass(
-									part.Get("thoughtSignature").String(),
-									signature.BlockKindGeminiFunctionCall,
-								),
-							)
-						} else if part.Get("thoughtSignature").Exists() {
-							rawJSON, _ = sjson.SetBytes(
-								rawJSON,
-								partPath+".thoughtSignature",
-								signature.GeminiReplaySignatureOrBypass(
-									part.Get("thoughtSignature").String(),
-									signature.BlockKindGeminiModelPart,
-								),
-							)
-						}
-						return true
-					},
-				)
-			}
-			return true
-		},
-	)
+	rawJSON = translatorcommon.ReplayGeminiCLIModelSignatures(rawJSON, "request.contents")
 
 	// Filter out contents with empty parts to avoid Gemini API error:
 	// "required oneof field 'data' must have one initialized field"
@@ -208,6 +178,24 @@ func fixCLIToolResponse(input string) (string, error) {
 	contentsWrapper := []byte(`{"contents":[]}`)
 	var pendingGroups []*functionCallGroup // Groups awaiting completion with responses
 	var collectedResponses []gjson.Result  // Standalone responses to be matched
+	appendResponseGroup := func(group *functionCallGroup) {
+		groupResponses := collectedResponses[:group.ResponsesNeeded]
+		collectedResponses = collectedResponses[group.ResponsesNeeded:]
+
+		functionResponseContent := []byte(`{"parts":[],"role":"function"}`)
+		for ri, response := range groupResponses {
+			if !response.IsObject() {
+				log.Warnf("failed to parse function response")
+				continue
+			}
+			raw := backfillFunctionResponseName(response.Raw, group.CallNames[ri])
+			functionResponseContent, _ = sjson.SetRawBytes(functionResponseContent, "parts.-1", []byte(raw))
+		}
+
+		if gjson.GetBytes(functionResponseContent, "parts.#").Int() > 0 {
+			contentsWrapper, _ = sjson.SetRawBytes(contentsWrapper, "contents.-1", functionResponseContent)
+		}
+	}
 
 	// Process each content object in the conversation
 	// This iterates through messages and groups function calls with their responses
@@ -237,23 +225,7 @@ func fixCLIToolResponse(input string) (string, error) {
 					pendingGroups = pendingGroups[1:]
 
 					// Take the needed responses for this group
-					groupResponses := collectedResponses[:group.ResponsesNeeded]
-					collectedResponses = collectedResponses[group.ResponsesNeeded:]
-
-					// Create merged function response content
-					functionResponseContent := []byte(`{"parts":[],"role":"function"}`)
-					for ri, response := range groupResponses {
-						if !response.IsObject() {
-							log.Warnf("failed to parse function response")
-							continue
-						}
-						raw := backfillFunctionResponseName(response.Raw, group.CallNames[ri])
-						functionResponseContent, _ = sjson.SetRawBytes(functionResponseContent, "parts.-1", []byte(raw))
-					}
-
-					if gjson.GetBytes(functionResponseContent, "parts.#").Int() > 0 {
-						contentsWrapper, _ = sjson.SetRawBytes(contentsWrapper, "contents.-1", functionResponseContent)
-					}
+					appendResponseGroup(group)
 				}
 
 				remaining := []byte(`[]`)
@@ -322,22 +294,7 @@ func fixCLIToolResponse(input string) (string, error) {
 	// Handle any remaining pending groups with remaining responses
 	for _, group := range pendingGroups {
 		if len(collectedResponses) >= group.ResponsesNeeded {
-			groupResponses := collectedResponses[:group.ResponsesNeeded]
-			collectedResponses = collectedResponses[group.ResponsesNeeded:]
-
-			functionResponseContent := []byte(`{"parts":[],"role":"function"}`)
-			for ri, response := range groupResponses {
-				if !response.IsObject() {
-					log.Warnf("failed to parse function response")
-					continue
-				}
-				raw := backfillFunctionResponseName(response.Raw, group.CallNames[ri])
-				functionResponseContent, _ = sjson.SetRawBytes(functionResponseContent, "parts.-1", []byte(raw))
-			}
-
-			if gjson.GetBytes(functionResponseContent, "parts.#").Int() > 0 {
-				contentsWrapper, _ = sjson.SetRawBytes(contentsWrapper, "contents.-1", functionResponseContent)
-			}
+			appendResponseGroup(group)
 		}
 	}
 

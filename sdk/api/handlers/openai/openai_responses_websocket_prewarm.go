@@ -107,42 +107,30 @@ func syntheticResponsesWebsocketPrewarmPayloads(requestJSON []byte) ([][]byte, e
 	createdAt := time.Now().Unix()
 	modelName := strings.TrimSpace(gjson.GetBytes(requestJSON, "model").String())
 
-	createdPayload := []byte((`{"type":"response.created","sequence_number":0,"response":{"id":"","object":"` +
-		`response","created_at":0,"status":"in_progress","background":false,"error":null,"output":[]}}`))
-	var errSet error
-	createdPayload, errSet = sjson.SetBytes(createdPayload, "response.id", responseID)
-	if errSet != nil {
-		return nil, errSet
+	payloads := [][]byte{
+		[]byte(`{"type":"response.created","sequence_number":0,"response":{"id":"","object":"response",` +
+			`"created_at":0,"status":"in_progress","background":false,"error":null,"output":[]}}`),
+		[]byte(`{"type":"response.done","sequence_number":1,"response":{"id":"","object":"response",` +
+			`"created_at":0,"status":"completed","background":false,"error":null,"output":[],"usage":{` +
+			`"input_tokens":0,"input_tokens_details":{"cached_tokens":0},"output_tokens":0,` +
+			`"output_tokens_details":{"reasoning_tokens":0},"total_tokens":0}}}`),
 	}
-	createdPayload, errSet = sjson.SetBytes(createdPayload, "response.created_at", createdAt)
-	if errSet != nil {
-		return nil, errSet
-	}
-	if modelName != "" {
-		createdPayload, errSet = sjson.SetBytes(createdPayload, "response.model", modelName)
+	for i, payload := range payloads {
+		payload, errSet := sjson.SetBytes(payload, "response.id", responseID)
 		if errSet != nil {
 			return nil, errSet
 		}
-	}
-
-	donePayload := []byte((`{"type":"response.done","sequence_number":1,"response":{"id":"","object":"` +
-		`response","created_at":0,"status":"completed","background":false,"error":null,"output":[],"usage":{"` +
-		`input_tokens":0,"input_tokens_details":{"cached_tokens":0},"output_tokens":0,"output_tokens_details"` +
-		`:{"reasoning_tokens":0},"total_tokens":0}}}`))
-	donePayload, errSet = sjson.SetBytes(donePayload, "response.id", responseID)
-	if errSet != nil {
-		return nil, errSet
-	}
-	donePayload, errSet = sjson.SetBytes(donePayload, "response.created_at", createdAt)
-	if errSet != nil {
-		return nil, errSet
-	}
-	if modelName != "" {
-		donePayload, errSet = sjson.SetBytes(donePayload, "response.model", modelName)
+		payload, errSet = sjson.SetBytes(payload, "response.created_at", createdAt)
 		if errSet != nil {
 			return nil, errSet
 		}
+		if modelName != "" {
+			payload, errSet = sjson.SetBytes(payload, "response.model", modelName)
+			if errSet != nil {
+				return nil, errSet
+			}
+		}
+		payloads[i] = payload
 	}
-
-	return [][]byte{createdPayload, donePayload}, nil
+	return payloads, nil
 }

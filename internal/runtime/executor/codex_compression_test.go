@@ -32,9 +32,9 @@ func TestCodexHTTPCompressionPreservesTerminalAndNeverReplays(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer decoder.Close()
-	const terminal = ((`{"type":"response.completed","response":{"id":"synthetic",` +
+	const terminal = (`{"type":"response.completed","response":{"id":"synthetic",` +
 		`"object":"response","status":"completed",`) +
-		`"model":"gpt-5.5","output":[],"usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}}`)
+		`"model":"gpt-5.5","output":[],"usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}}`
 	for _, tc := range []struct {
 		name                    string
 		comp, stream, replyComp bool

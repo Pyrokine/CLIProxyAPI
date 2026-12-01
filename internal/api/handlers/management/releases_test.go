@@ -50,8 +50,8 @@ func TestPanelReleasesAndInstallationUseSameSource(t *testing.T) {
 							body, auth = `[{"tag_name":"`+tag+`"}]`, tc.auth
 						case tc.source + "/tags/" + tag:
 							body = fmt.Sprintf(
-								(`{"tag_name":%q,"assets":[{"name":"management.html","browser_download_url":%q,` +
-									`"digest":"sha256:%x"}]}`),
+								`{"tag_name":%q,"assets":[{"name":"management.html","browser_download_url":%q,`+
+									`"digest":"sha256:%x"}]}`,
 								tag, tc.asset, sha256.Sum256([]byte(content)),
 							)
 							auth = tc.auth

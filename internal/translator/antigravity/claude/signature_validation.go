@@ -94,32 +94,11 @@ func encodeGeminiClaudeCarrierSignature(rawSignature, direction, targetKind stri
 func decodeGeminiClaudeCarrierSignature(
 	rawSignature string,
 ) (signatureValue, direction, targetKind string, marked, ok bool) {
-	rawSignature = strings.TrimSpace(rawSignature)
-	if !strings.HasPrefix(rawSignature, geminiClaudeCarrierPrefix) {
-		return rawSignature, "", "", false, true
-	}
-	marked = true
-	if len(rawSignature) > (maxBypassSignatureLen*4/3)+1024 {
-		return "", "", "", true, false
-	}
-	fields := strings.SplitN(strings.TrimPrefix(rawSignature, geminiClaudeCarrierPrefix), ":", 3)
-	if len(fields) != 3 {
-		return "", "", "", true, false
-	}
-	direction, targetKind = fields[0], fields[1]
-	switch direction {
-	case geminiClaudeCarrierNext, geminiClaudeCarrierPrevious, geminiClaudeCarrierStandalone:
-	default:
-		return "", "", "", true, false
-	}
-	switch targetKind {
-	case geminiClaudeCarrierText, geminiClaudeCarrierFunction, geminiClaudeCarrierAny:
-	default:
-		return "", "", "", true, false
-	}
-	decoded, err := base64.RawStdEncoding.DecodeString(fields[2])
-	if err != nil || len(decoded) == 0 || strings.HasPrefix(string(decoded), geminiClaudeCarrierPrefix) {
-		return "", "", "", true, false
+	decoded, direction, targetKind, marked, ok := translatorcommon.DecodeGeminiCarrier(
+		rawSignature, geminiClaudeCarrierPrefix, maxBypassSignatureLen,
+	)
+	if !marked || !ok {
+		return decoded, direction, targetKind, marked, ok
 	}
 	blockKind := sigcompat.BlockKindGeminiModelPart
 	if targetKind == geminiClaudeCarrierFunction {
@@ -127,7 +106,7 @@ func decodeGeminiClaudeCarrierSignature(
 	}
 	normalized, compatible := sigcompat.CompatibleSignatureForProvider(
 		sigcompat.ProviderGemini,
-		string(decoded),
+		decoded,
 		blockKind,
 	)
 	if !compatible || sigcompat.IsGeminiBypass(sigcompat.PayloadWithoutProviderPrefix(normalized)) {

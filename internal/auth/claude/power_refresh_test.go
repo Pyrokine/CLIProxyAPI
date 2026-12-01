@@ -148,13 +148,14 @@ func macOSRefreshTestClient(t *testing.T, grant string, grants, requests *atomic
 						grants.Add(1)
 						var sent map[string]any
 						if err := json.NewDecoder(
-							req.Body).Decode(&sent); err != nil || req.Method != http.MethodPost ||
+							req.Body,
+						).Decode(&sent); err != nil || req.Method != http.MethodPost ||
 							sent["grant_type"] != "refresh_token" || sent["refresh_token"] != grant ||
 							sent["scope"] != oauthScope {
 							return nil, errors.New("unexpected synthetic OAuth grant request")
 						}
-						body = (`{"access_token":"synthetic-new-access","refresh_token":"synthetic-new-refresh",` +
-							`"expires_in":28800}`)
+						body = `{"access_token":"synthetic-new-access","refresh_token":"synthetic-new-refresh",` +
+							`"expires_in":28800}`
 					case profileURL:
 						body = `{"account":{"uuid":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"}}`
 					default:

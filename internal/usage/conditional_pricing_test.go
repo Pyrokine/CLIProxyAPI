@@ -445,8 +445,8 @@ func TestConditionalLengthEvidenceOnlyForApplicableRules(t *testing.T) {
 func TestConditionalPublishedZeroSurvivesCatalogWriter(t *testing.T) {
 	for _, raw := range []string{
 		`{"prompt":0,"completion":0,"request_scoped":true}`,
-		(`{"prompt":1,"completion":2,"request_scoped":true,"utc_rate_bands":[{"weekdays":["friday"],` +
-			`"start":"00:00","end":"23:59","prompt":0,"completion":0}]}`),
+		`{"prompt":1,"completion":2,"request_scoped":true,"utc_rate_bands":[{"weekdays":["friday"],` +
+			`"start":"00:00","end":"23:59","prompt":0,"completion":0}]}`,
 	} {
 		t.Run(
 			raw, func(t *testing.T) {
@@ -608,7 +608,8 @@ func TestConditionalPagedRecalculationRetainsExtendedEvidence(t *testing.T) {
 					var oldColumn sql.NullString
 					var currentMetadata string
 					if err = store.db.QueryRow(
-						"SELECT cost_micro,cost_status,pricing_receipt,metadata FROM events").Scan(
+						"SELECT cost_micro,cost_status,pricing_receipt,metadata FROM events",
+					).Scan(
 						&amount, &status, &oldColumn, &currentMetadata,
 					); err != nil || amount != 22700 ||
 						status != costStatusComplete ||

@@ -17,6 +17,24 @@ var SessionIDResolver func(context.Context, http.Header) string
 
 var credentialHeaderNames = [...]string{"Authorization", "X-Api-Key", "X-Goog-Api-Key"}
 
+// HeaderValueCaseInsensitive returns the first non-empty trimmed value, preferring the canonical key.
+func HeaderValueCaseInsensitive(headers http.Header, name string) string {
+	if value := strings.TrimSpace(headers.Get(name)); value != "" {
+		return value
+	}
+	for key, values := range headers {
+		if !strings.EqualFold(key, name) {
+			continue
+		}
+		for _, value := range values {
+			if value = strings.TrimSpace(value); value != "" {
+				return value
+			}
+		}
+	}
+	return ""
+}
+
 // ApplyCredentialHeader replaces the credential header set for one selected auth.
 // An empty value removes stale credentials without installing a replacement.
 func ApplyCredentialHeader(r *http.Request, name, value string) {

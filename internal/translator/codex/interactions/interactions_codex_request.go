@@ -301,7 +301,7 @@ func appendInteractionsContentToCodexItem(out []byte, content gjson.Result, role
 func appendInteractionsFunctionCallToCodex(out []byte, step gjson.Result) []byte {
 	item := []byte(`{"type":"function_call"}`)
 	if name := step.Get("name"); name.Exists() {
-		item, _ = sjson.SetBytes(item, "name", shortenCodexToolNameIfNeeded(name.String()))
+		item, _ = sjson.SetBytes(item, "name", translatorcommon.ShortenCodexToolName(name.String()))
 	}
 	if callID := interactionsCodexCallID(step); callID != "" {
 		item, _ = sjson.SetBytes(item, "call_id", callID)
@@ -603,7 +603,7 @@ func appendCodexToolDeclarations(normalized *[]map[string]any, declarations gjso
 func codexToolFromDeclaration(declaration gjson.Result) map[string]any {
 	tool := map[string]any{
 		"type":   "function",
-		"name":   shortenCodexToolNameIfNeeded(declaration.Get("name").String()),
+		"name":   translatorcommon.ShortenCodexToolName(declaration.Get("name").String()),
 		"strict": false,
 	}
 	if desc := declaration.Get("description"); desc.Exists() {
@@ -750,24 +750,6 @@ func codexFileNameFromMIME(mimeType string) string {
 		}
 		return "document"
 	}
-}
-
-func shortenCodexToolNameIfNeeded(name string) string {
-	const limit = 64
-	if len(name) <= limit {
-		return name
-	}
-	if strings.HasPrefix(name, "mcp__") {
-		idx := strings.LastIndex(name, "__")
-		if idx > 0 {
-			candidate := "mcp__" + name[idx+2:]
-			if len(candidate) > limit {
-				return candidate[:limit]
-			}
-			return candidate
-		}
-	}
-	return name[:limit]
 }
 
 func firstString(root gjson.Result, paths ...string) string {
