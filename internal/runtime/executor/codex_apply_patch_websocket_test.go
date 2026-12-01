@@ -362,75 +362,57 @@ func TestCodexChatToolSnapshotsAcrossTransports(t *testing.T) {
 							)
 							switch completion {
 							case "arguments done":
-								events = append(
-									events, fmt.Sprintf(
-										`{"type":%q,"item_id":"item-fixture","output_index":0,%q:%q}`,
-										event+".done",
-										field,
-										snapshot,
-									),
-								)
-								events = append(
-									events,
-									`{"type":"response.output_item.done","output_index":0,"item":`+item+`}`,
-								)
+								events = append(events, fmt.Sprintf(
+									`{"type":%q,"item_id":"item-fixture","output_index":0,%q:%q}`,
+									event+".done", field, snapshot,
+								))
+								if conflict {
+									break
+								}
+								fallthrough
 							case "item done":
-								events = append(
-									events,
-									`{"type":"response.output_item.done","output_index":0,"item":`+item+`}`,
+								events = append(events, `{"type":"response.output_item.done","output_index":0,"item":`+item+`}`)
+							}
+							// 冲突用例只发送到预期触发断开的事件
+							if !conflict || completion == "terminal" {
+								events = append(events,
+									`{"type":"response.completed","response":{"id":"response-fixture",`+
+										`"status":"completed","output":[`+item+`]}}`,
 								)
 							}
-							events = append(
-								events,
-								`{"type":"response.completed","response":{"id":"response-fixture",`+
-									`"status":"completed","output":`+
-									`[`+
-									item+
-									`]}}`,
-							)
-							server := httptest.NewServer(
-								http.HandlerFunc(
-									func(w http.ResponseWriter, r *http.Request) {
-										if transport == "WebSocket" {
-											conn,
-												err :=
-												(&websocket.Upgrader{
-													CheckOrigin: func(*http.Request) bool { return true },
-												}).Upgrade(
-													w,
-													r,
-													nil,
-												)
-											if err != nil {
-												t.Errorf("upgrade: %v", err)
-												return
-											}
-											defer func() { _ = conn.Close() }()
-											_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
-											if _, _, err = conn.ReadMessage(); err != nil {
-												t.Errorf("read request: %v", err)
-												return
-											}
-											for _, value := range events {
-												if err = conn.WriteMessage(
-													websocket.TextMessage, []byte(value),
-												); err != nil {
-													t.Errorf("write event: %v", err)
-													return
-												}
-											}
-											return
+							serve := func(w http.ResponseWriter, r *http.Request) error {
+								if transport == "WebSocket" {
+									upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+									conn, err := upgrader.Upgrade(w, r, nil)
+									if err != nil {
+										return fmt.Errorf("upgrade: %w", err)
+									}
+									defer func() { _ = conn.Close() }()
+									if err := conn.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+										return fmt.Errorf("set read deadline: %w", err)
+									}
+									if _, _, err := conn.ReadMessage(); err != nil {
+										return fmt.Errorf("read request: %w", err)
+									}
+									for _, value := range events {
+										if err := conn.WriteMessage(websocket.TextMessage, []byte(value)); err != nil {
+											return fmt.Errorf("write event: %w", err)
 										}
-										w.Header().Set("Content-Type", "text/event-stream")
-										for _, value := range events {
-											if _, err := io.WriteString(w, "data: "+value+"\n\n"); err != nil {
-												t.Errorf("write event: %v", err)
-												return
-											}
-										}
-									},
-								),
-							)
+									}
+									return nil
+								}
+								w.Header().Set("Content-Type", "text/event-stream")
+								for _, value := range events {
+									if _, err := io.WriteString(w, "data: "+value+"\n\n"); err != nil {
+										return fmt.Errorf("write event: %w", err)
+									}
+								}
+								return nil
+							}
+							fixtureDone := make(chan error, 1)
+							server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+								fixtureDone <- serve(w, r)
+							}))
 							defer server.Close()
 							cfg := &config.Config{DisableImageGeneration: config.DisableImageGenerationAll}
 							execute := newCodexExecutor(cfg).ExecuteStream
@@ -479,9 +461,17 @@ func TestCodexChatToolSnapshotsAcrossTransports(t *testing.T) {
 									chunk.Acknowledge(nil)
 								}
 							}
+							select {
+							case err := <-fixtureDone:
+								if err != nil {
+									t.Fatal(err)
+								}
+							case <-ctx.Done():
+								t.Fatalf("fixture did not finish: %v", ctx.Err())
+							}
 							if conflict {
 								if streamError == nil || statusErrCode(streamError) != http.StatusBadGateway ||
-									finish != "" {
+									!strings.Contains(streamError.Error(), "conflicts with delivered input") || finish != "" {
 									t.Fatalf("冲突快照未终止交付：error=%v finish=%q", streamError, finish)
 								}
 							} else {
