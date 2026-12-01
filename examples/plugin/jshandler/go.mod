@@ -11,7 +11,7 @@ require (
 )
 
 require (
-	github.com/dlclark/regexp2/v2 v2.13.2 // indirect
+	github.com/dlclark/regexp2/v2 v2.14.0 // indirect
 	github.com/go-sourcemap/sourcemap v2.1.4+incompatible // indirect
 	github.com/google/pprof v0.0.0-20261118010117-084b33a85f63 // indirect
 	golang.org/x/sys v0.50.0 // indirect
