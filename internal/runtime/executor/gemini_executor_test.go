@@ -749,30 +749,58 @@ waitForReadErrorUsage:
 	}
 }
 
+func cancelGeminiStreamAfterUsage(
+	t *testing.T, body *cancelThenEOFBody, cancel context.CancelFunc, chunks <-chan cliproxyexecutor.StreamChunk,
+) {
+	t.Helper()
+	select {
+	case <-body.started:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for the stream to read past the usage frame")
+	}
+	cancel()
+
+	deadline := time.After(time.Second)
+	for {
+		select {
+		case _, open := <-chunks:
+			if !open {
+				return
+			}
+		case <-deadline:
+			t.Fatal("timed out waiting for the canceled stream to close")
+		}
+	}
+}
+
 func TestGeminiExecuteStreamCancellationWinsOverBufferedUsage(t *testing.T) {
 	plugin := &captureUsagePlugin{records: make(chan usage.Record, 4)}
 	registerTestUsagePlugin(t, plugin)
 
-	baseCtx := util.WithRoundTripper(
-		context.Background(),
+	baseCtx := usage.WithRequestedModelAlias(context.Background(), "gemini-cancel-test")
+	ctx, cancel := context.WithCancel(baseCtx)
+	defer cancel()
+	body := &cancelThenEOFBody{
+		reader: strings.NewReader(
+			"data: {\"candidates\":[],\"usageMetadata\":{\"promptTokenCount\":3,\"" +
+				"candidatesTokenCount\":4,\"totalTokenCount\":7}}\n",
+		),
+		ctx:     ctx,
+		started: make(chan struct{}),
+	}
+	ctx = util.WithRoundTripper(
+		ctx,
 		geminiInteractionsRoundTripper(
 			func(req *http.Request) (*http.Response, error) {
 				return &http.Response{
 					StatusCode: http.StatusOK,
 					Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
-					Body: io.NopCloser(
-						strings.NewReader(
-							"data: {\"candidates\":[],\"usageMetadata\":{\"promptTokenCount\":3,\"" +
-								"candidatesTokenCount\":4,\"totalTokenCount\":7}}\n",
-						),
-					),
-					Request: req,
+					Body:       body,
+					Request:    req,
 				}, nil
 			},
 		),
 	)
-	baseCtx = usage.WithRequestedModelAlias(baseCtx, "gemini-cancel-test")
-	ctx, cancel := context.WithCancel(baseCtx)
 
 	exec := NewGeminiExecutor(&config.Config{})
 	stream, err := exec.ExecuteStream(
@@ -788,9 +816,7 @@ func TestGeminiExecuteStreamCancellationWinsOverBufferedUsage(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ExecuteStream error = %v", err)
 	}
-	cancel()
-	for range stream.Chunks {
-	}
+	cancelGeminiStreamAfterUsage(t, body, cancel, stream.Chunks)
 
 	deadline := time.After(time.Second)
 waitForCanceledUsage:

@@ -155,19 +155,23 @@ func TestVertexStreamCancellationWinsOverBufferedUsage(t *testing.T) {
 	registerTestUsagePlugin(t, plugin)
 	baseCtx := usage.WithRequestedModelAlias(context.Background(), "vertex-cancel-finalizer")
 	ctx, cancel := context.WithCancel(baseCtx)
+	defer cancel()
 	reporter := newUsageReporter(ctx, "vertex", "gemini-test", nil)
+	body := &cancelThenEOFBody{
+		reader: strings.NewReader(
+			"data: {\"candidates\":[],\"usageMetadata\":{\"promptTokenCount\":3,\"" +
+				"candidatesTokenCount\":4,\"totalTokenCount\":7}}\n",
+		),
+		ctx:     ctx,
+		started: make(chan struct{}),
+	}
 	client := &http.Client{
 		Transport: vertexUsageRoundTripFunc(
 			func(*http.Request) (*http.Response, error) {
 				return &http.Response{
 					StatusCode: http.StatusOK,
 					Header:     make(http.Header),
-					Body: io.NopCloser(
-						strings.NewReader(
-							"data: {\"candidates\":[],\"usageMetadata\":{\"promptTokenCount\":3,\"" +
-								"candidatesTokenCount\":4,\"totalTokenCount\":7}}\n",
-						),
-					),
+					Body:       body,
 				}, nil
 			},
 		),
@@ -191,9 +195,7 @@ func TestVertexStreamCancellationWinsOverBufferedUsage(t *testing.T) {
 	if errStream != nil {
 		t.Fatal(errStream)
 	}
-	cancel()
-	for range stream.Chunks {
-	}
+	cancelGeminiStreamAfterUsage(t, body, cancel, stream.Chunks)
 
 	select {
 	case record := <-plugin.records:
