@@ -11,10 +11,12 @@ import (
 	"net/http"
 	"sort"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/runtime/executor/helps"
 	translatorcommon "github.com/Pyrokine/CLIProxyAPI/v6/internal/translator/common"
+	cliproxyauth "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/executor"
 	"github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/usage"
 	sdktranslator "github.com/Pyrokine/CLIProxyAPI/v6/sdk/translator"
@@ -27,14 +29,32 @@ const (
 	maxDevinToolCalls        = 128
 	maxDevinLoggedFields     = 256
 	maxDevinDecodedLogSource = 1 << 20
+	maxDevinPatchBytes       = 1 << 20
+	devinStopContentFilter   = 11
 )
 
+var errDevinPatch = errors.New("invalid or incomplete Devin apply_patch arguments")
+
 type devinToolAccumulator struct {
-	index     int
-	id        string
-	name      string
-	arguments strings.Builder
-	custom    bool
+	index        int
+	id           string
+	name         string
+	arguments    strings.Builder
+	custom       bool
+	patch        bool
+	pendingPatch bool
+	patchBytes   int
+	patchValid   bool
+}
+
+func (tool *devinToolAccumulator) patchArguments() bool {
+	return tool.patch || tool.pendingPatch || tool.custom && tool.name == "apply_patch"
+}
+
+type devinResponseStep struct {
+	text    strings.Builder
+	thought *devinThoughtSignature
+	tool    *devinToolAccumulator
 }
 
 type devinResponseAccumulator struct {
@@ -51,6 +71,7 @@ type devinResponseAccumulator struct {
 	signature        []byte
 	signatureType    string
 	usage            *helps.DevinUsage
+	patchIdentity    *translatorcommon.ResponsesToolIdentity
 	tools            map[int]*devinToolAccumulator
 	toolsByID        map[string]*devinToolAccumulator
 	toolOrder        []*devinToolAccumulator
@@ -58,6 +79,10 @@ type devinResponseAccumulator struct {
 	unknownFields    map[int]struct{}
 	frames           int
 	stopReason       uint64
+	validateThought  func(string, string) string
+	orderedSteps     []*devinResponseStep
+	latestThought    *devinThoughtSignature
+	nextThought      devinThoughtSignature
 }
 
 type devinUsageLog struct {
@@ -68,6 +93,11 @@ type devinUsageLog struct {
 	StatusCode       uint64 `json:"status_code,omitempty"`
 	RequestID        string `json:"request_id,omitempty"`
 	ModelName        string `json:"model_name,omitempty"`
+}
+
+type devinPatchLog struct {
+	Bytes int    `json:"argument_bytes"`
+	State string `json:"state"`
 }
 
 type devinResponseLog struct {
@@ -81,13 +111,18 @@ type devinResponseLog struct {
 	ToolCalls     []helps.DevinToolCall `json:"tool_calls,omitempty"`
 	Usage         *devinUsageLog        `json:"usage,omitempty"`
 	UnknownFields []int                 `json:"unknown_fields,omitempty"`
+	PatchCalls    []devinPatchLog       `json:"apply_patch_calls,omitempty"`
 }
 
 func consumeDevinFrames(
 	body io.Reader,
 	model string,
+	original []byte,
+	validateThought func(string, string) string,
 ) ([]byte, []byte, *helps.DevinUsage, error) {
 	state := newDevinResponseAccumulator()
+	state.validateThought = validateThought
+	state.patchIdentity = devinPatchIdentity(original)
 	for {
 		flag, payload, err := helps.ReadConnectFrame(body)
 		if err != nil {
@@ -105,11 +140,19 @@ func consumeDevinFrames(
 				if statusCode == 0 {
 					statusCode = http.StatusBadGateway
 				}
-				return nil, state.logBytes("trailer_error"), state.usage, newUpstreamStatusErrMessage(
-					statusCode,
-					trailerErr.Error(),
-					nil,
+				failure := classifyDevinRequestRejection(
+					newUpstreamStatusErrMessage(
+						statusCode, trailerErr.Error(), nil,
+					), payload,
 				)
+				if failure.IsRequestScoped() && state.frames > 1 {
+					return nil, state.logBytes(
+						"trailer_error",
+					), state.usage, acceptedRequestError{
+						responseStartedError{cause: failure},
+					}
+				}
+				return nil, state.logBytes("trailer_error"), state.usage, failure
 			}
 			break
 		}
@@ -130,6 +173,13 @@ func consumeDevinFrames(
 	}
 	if err := state.validateTools(); err != nil {
 		return nil, state.logBytes("tool_error"), state.usage, devinProtocolError(err.Error())
+	}
+	hasOutput := state.content.Len() > 0 || state.thinking.Len() > 0 || len(state.signature) > 0
+	if !hasOutput && state.validateThought != nil && state.latestThought != nil {
+		hasOutput = state.validateThought(string(state.latestThought.raw), state.latestThought.kind) != ""
+	}
+	if err := state.checkCompletion(hasOutput); err != nil {
+		return nil, state.logBytes("empty_completion"), state.usage, err
 	}
 	interaction, err := state.interactionJSON(model)
 	if err != nil {
@@ -232,29 +282,69 @@ func (state *devinResponseAccumulator) applyFrame(frame helps.DevinFrameResult) 
 	}
 	state.recordUnknownFields(frame.UnknownFieldNumbers)
 	if frame.ThinkingText != "" {
-		state.thinking.WriteString(state.thinkingBuffer.Feed([]byte(frame.ThinkingText)))
+		text := state.thinkingBuffer.Feed([]byte(frame.ThinkingText))
+		state.thinking.WriteString(text)
+		if state.validateThought != nil && text != "" {
+			state.orderedText(text, true)
+		}
 	}
-	if len(frame.DeltaSignature) > 0 {
+	if state.validateThought != nil {
+		if len(frame.DeltaSignature) > 0 && state.latestThought == nil {
+			state.orderedText("", true)
+		}
+		if state.latestThought != nil {
+			state.latestThought.add(frame.DeltaSignature, frame.DeltaSignatureType)
+		} else {
+			state.nextThought.add(nil, frame.DeltaSignatureType)
+		}
+	} else {
 		state.signature = append(state.signature, frame.DeltaSignature...)
 	}
 	if frame.DeltaSignatureType != "" {
 		state.signatureType = frame.DeltaSignatureType
 	}
 	for _, delta := range frame.ToolCallDeltas {
+		previousCount := len(state.toolOrder)
 		if err := state.applyToolDelta(delta); err != nil {
 			return err
+		}
+		if state.validateThought != nil && len(state.toolOrder) > previousCount {
+			state.orderedSteps = append(state.orderedSteps, &devinResponseStep{tool: state.lastTool})
 		}
 	}
 	if frame.ContentText != "" {
 		text := state.contentBuffer.Feed([]byte(frame.ContentText))
 		state.content.WriteString(text)
-		if len(state.toolOrder) > 0 {
+		if state.validateThought != nil {
+			if text != "" {
+				state.orderedText(text, false)
+			}
+		} else if len(state.toolOrder) > 0 {
 			state.postToolContent.WriteString(text)
 		} else {
 			state.preToolContent.WriteString(text)
 		}
 	}
 	return validateDevinUsage(state.usage)
+}
+
+func (state *devinResponseAccumulator) orderedText(text string, thought bool) {
+	if len(state.orderedSteps) > 0 {
+		step := state.orderedSteps[len(state.orderedSteps)-1]
+		if step.tool == nil && (step.thought != nil) == thought {
+			step.text.WriteString(text)
+			return
+		}
+	}
+	step := &devinResponseStep{}
+	if thought {
+		step.thought = &devinThoughtSignature{}
+		*step.thought = state.nextThought
+		state.nextThought = devinThoughtSignature{}
+		state.latestThought = step.thought
+	}
+	step.text.WriteString(text)
+	state.orderedSteps = append(state.orderedSteps, step)
 }
 
 func mergeDevinUsage(dst **helps.DevinUsage, src *helps.DevinUsage) {
@@ -354,14 +444,34 @@ func (state *devinResponseAccumulator) applyToolDelta(delta helps.DevinToolCallD
 		tool.name = delta.Name
 	}
 	tool.custom = tool.custom || delta.IsCustomToolCall
-	if !tool.custom && (delta.InvalidJSONStr != "" || delta.InvalidJSONErr != "") {
+	if tool.name != "" {
+		declaration, err := state.patchIdentity.ResolveDeclaration(tool.name, "")
+		tool.patch = err == nil && declaration.Kind == translatorcommon.ResponsesCustomTool &&
+			declaration.Name == "apply_patch"
+		if tool.patch {
+			tool.custom = true
+		} else if tool.pendingPatch {
+			return errors.New("devin custom tool call has no matching apply_patch declaration")
+		}
+	}
+	invalidJSON := delta.InvalidJSONStr != "" || delta.InvalidJSONErr != ""
+	if invalidJSON && tool.name == "" && state.patchIdentity != nil {
+		tool.pendingPatch = true
+	}
+	if !tool.custom && !tool.pendingPatch && invalidJSON {
 		return fmt.Errorf("devin tool call %q has invalid JSON arguments", tool.name)
 	}
 	arguments := delta.Arguments
-	if tool.custom && delta.InvalidJSONStr != "" {
+	if (tool.custom || tool.pendingPatch) && delta.InvalidJSONStr != "" {
 		arguments = delta.InvalidJSONStr
 	}
-	if !utf8.ValidString(arguments) {
+	if tool.patchArguments() {
+		tool.patchBytes = tool.arguments.Len() + len(arguments)
+		if tool.patchBytes > maxDevinPatchBytes {
+			return errDevinPatch
+		}
+	}
+	if !tool.patch && !tool.pendingPatch && !utf8.ValidString(arguments) {
 		return fmt.Errorf("devin tool call %q has invalid UTF-8 arguments", tool.name)
 	}
 	tool.arguments.WriteString(arguments)
@@ -383,11 +493,118 @@ func (state *devinResponseAccumulator) validateTools() error {
 			return fmt.Errorf("devin tool call %d is missing a name", tool.index)
 		}
 		arguments := strings.TrimSpace(tool.arguments.String())
+		if tool.patch {
+			patch, ok := validateDevinPatch(arguments)
+			if !ok {
+				return errDevinPatch
+			}
+			tool.arguments.Reset()
+			tool.arguments.WriteString(patch)
+			tool.patchValid = true
+		}
 		if !tool.custom && arguments != "" && !json.Valid([]byte(arguments)) {
 			return fmt.Errorf("devin tool call %d has invalid JSON arguments", tool.index)
 		}
 	}
 	return nil
+}
+
+func devinPatchIdentity(original []byte) *translatorcommon.ResponsesToolIdentity {
+	identity := translatorcommon.NewResponsesToolIdentity(original)
+	for _, declaration := range identity.Declarations() {
+		if declaration.Kind == translatorcommon.ResponsesCustomTool && declaration.Name == "apply_patch" {
+			return identity
+		}
+	}
+	return nil
+}
+
+func validateDevinPatch(arguments string) (string, bool) {
+	if len(arguments) == 0 || len(arguments) > maxDevinPatchBytes || !utf8.ValidString(arguments) {
+		return "", false
+	}
+	patch := arguments
+	wrapped := strings.HasPrefix(arguments, "{")
+	if wrapped {
+		var input translatorcommon.ResponsesPatchInput
+		if _, err := input.Finish(arguments); err != nil {
+			return "", false
+		}
+		patch = input.Input()
+	}
+	first, rest, found := strings.Cut(strings.TrimSpace(patch), "\n")
+	if !found || strings.TrimSuffix(first, "\r") != "*** Begin Patch" {
+		return "", false
+	}
+	if wrapped && rest == "*** End Patch" {
+		return patch, true
+	}
+	body, found := strings.CutSuffix(rest, "\n*** End Patch")
+	if !found {
+		return "", false
+	}
+	var mode byte
+	var bodyStarted, hunkStarted, moved, eof, environment bool
+	sectionComplete := func() bool { return mode == 0 || mode == 'd' || bodyStarted }
+	for raw := range strings.SplitSeq(body, "\n") {
+		line := strings.TrimSuffix(raw, "\r")
+		if label, value, ok := strings.Cut(line, ": "); ok && strings.HasPrefix(label, "*** ") {
+			if strings.TrimSpace(value) == "" {
+				return "", false
+			}
+			switch label {
+			case "*** Environment ID":
+				if mode != 0 || environment {
+					return "", false
+				}
+				environment = true
+				continue
+			case "*** Move to":
+				if mode != 'u' || moved || hunkStarted || eof {
+					return "", false
+				}
+				moved = true
+				continue
+			default:
+				if !sectionComplete() {
+					return "", false
+				}
+			}
+			switch label {
+			case "*** Add File":
+				mode = 'a'
+			case "*** Delete File":
+				mode = 'd'
+			case "*** Update File":
+				mode = 'u'
+			default:
+				return "", false
+			}
+			bodyStarted, hunkStarted, moved, eof = false, false, false, false
+			continue
+		}
+		if mode == 'u' && !eof {
+			switch {
+			case line == "*** End of File" && bodyStarted:
+				eof = true
+				continue
+			case line == "@@" || strings.HasPrefix(line, "@@ "):
+				if hunkStarted && !bodyStarted {
+					return "", false
+				}
+				hunkStarted, bodyStarted = true, false
+				continue
+			case len(line) > 0 && strings.ContainsRune(" +-", rune(line[0])):
+				hunkStarted, bodyStarted = true, true
+				continue
+			}
+		}
+		if mode != 'a' || !strings.HasPrefix(line, "+") {
+			return "", false
+		}
+		bodyStarted = true
+	}
+	return patch, mode != 0 && sectionComplete()
 }
 
 func devinCustomToolArguments(name, arguments string, opts cliproxyexecutor.Options) (string, error) {
@@ -424,45 +641,41 @@ func (state *devinResponseAccumulator) interactionJSON(model string) ([]byte, er
 	out, _ = sjson.SetBytes(out, "model", model)
 	out = setDevinTerminationJSON(out, "", state.stopReason)
 
-	if state.thinking.Len() > 0 || len(state.signature) > 0 {
-		step := []byte(`{"type":"thought","content":[]}`)
-		if state.thinking.Len() > 0 {
-			content := []byte(`{"type":"text","text":""}`)
-			content, _ = sjson.SetBytes(content, "text", state.thinking.String())
-			step, _ = sjson.SetRawBytes(step, "content.-1", content)
+	appendStep := func(step []byte) { out, _ = sjson.SetRawBytes(out, "steps.-1", step) }
+	if state.validateThought != nil {
+		for _, step := range state.orderedSteps {
+			switch {
+			case step.tool != nil:
+				appendStep(devinInteractionToolStep(step.tool))
+			case step.thought != nil:
+				raw := string(step.thought.raw)
+				if state.validateThought(raw, step.thought.kind) == "" {
+					raw = ""
+				}
+				if raw != "" || step.text.Len() > 0 {
+					appendStep(devinInteractionThoughtStep(step.text.String(), raw, step.thought.kind))
+				}
+			default:
+				appendStep(devinInteractionTextStep(step.text.String()))
+			}
 		}
-		if len(state.signature) > 0 {
-			step, _ = sjson.SetBytes(step, "signature", string(state.signature))
-			step, _ = sjson.SetBytes(step, "thought_signature", string(state.signature))
+	} else {
+		if state.thinking.Len() > 0 || len(state.signature) > 0 {
+			appendStep(
+				devinInteractionThoughtStep(
+					state.thinking.String(), string(state.signature), state.signatureType,
+				),
+			)
 		}
-		if state.signatureType != "" {
-			step, _ = sjson.SetBytes(step, "signature_type", state.signatureType)
+		if state.preToolContent.Len() > 0 {
+			appendStep(devinInteractionTextStep(state.preToolContent.String()))
 		}
-		out, _ = sjson.SetRawBytes(out, "steps.-1", step)
-	}
-	if state.preToolContent.Len() > 0 {
-		step := []byte(`{"type":"model_output","content":[{"type":"text","text":""}]}`)
-		step, _ = sjson.SetBytes(step, "content.0.text", state.preToolContent.String())
-		out, _ = sjson.SetRawBytes(out, "steps.-1", step)
-	}
-	for index, call := range state.toolCalls() {
-		id := helps.EncodeDevinToolCallID(call.ID)
-		step := []byte(`{"type":"function_call","id":"","call_id":"","name":"","arguments":{}}`)
-		step, _ = sjson.SetBytes(step, "id", id)
-		step, _ = sjson.SetBytes(step, "call_id", id)
-		step, _ = sjson.SetBytes(step, "name", call.Name)
-		if state.toolOrder[index].custom {
-			step, _ = sjson.SetBytes(step, "is_custom_tool_call", true)
-			step, _ = translatorcommon.SetStringWithoutHTMLEscape(step, "arguments", call.Arguments)
-		} else if strings.TrimSpace(call.Arguments) != "" {
-			step, _ = sjson.SetRawBytes(step, "arguments", []byte(call.Arguments))
+		for _, tool := range state.toolOrder {
+			appendStep(devinInteractionToolStep(tool))
 		}
-		out, _ = sjson.SetRawBytes(out, "steps.-1", step)
-	}
-	if state.postToolContent.Len() > 0 {
-		step := []byte(`{"type":"model_output","content":[{"type":"text","text":""}]}`)
-		step, _ = sjson.SetBytes(step, "content.0.text", state.postToolContent.String())
-		out, _ = sjson.SetRawBytes(out, "steps.-1", step)
+		if state.postToolContent.Len() > 0 {
+			appendStep(devinInteractionTextStep(state.postToolContent.String()))
+		}
 	}
 	out, err := setDevinUsageJSON(out, "usage", state.usage)
 	if err != nil {
@@ -471,12 +684,63 @@ func (state *devinResponseAccumulator) interactionJSON(model string) ([]byte, er
 	return out, nil
 }
 
+func devinInteractionThoughtStep(text, signature, kind string) []byte {
+	step := []byte(`{"type":"thought","content":[]}`)
+	if text != "" {
+		content := []byte(`{"type":"text","text":""}`)
+		content, _ = sjson.SetBytes(content, "text", text)
+		step, _ = sjson.SetRawBytes(step, "content.-1", content)
+	}
+	if signature != "" {
+		step, _ = sjson.SetBytes(step, "signature", signature)
+		step, _ = sjson.SetBytes(step, "thought_signature", signature)
+	}
+	if kind != "" {
+		step, _ = sjson.SetBytes(step, "signature_type", kind)
+	}
+	return step
+}
+
+func devinInteractionTextStep(text string) []byte {
+	step, _ := sjson.SetBytes(
+		[]byte(`{"type":"model_output","content":[{"type":"text","text":""}]}`), "content.0.text", text,
+	)
+	return step
+}
+
+func devinInteractionToolStep(tool *devinToolAccumulator) []byte {
+	id := tool.id
+	if id == "" {
+		id = fmt.Sprintf("call_%d", tool.index)
+	}
+	id = helps.EncodeDevinToolCallID(id)
+	step := []byte(`{"type":"function_call","id":"","call_id":"","name":"","arguments":{}}`)
+	step, _ = sjson.SetBytes(step, "id", id)
+	step, _ = sjson.SetBytes(step, "call_id", id)
+	step, _ = sjson.SetBytes(step, "name", tool.name)
+	if arguments := tool.arguments.String(); tool.custom {
+		step, _ = sjson.SetBytes(step, "is_custom_tool_call", true)
+		step, _ = translatorcommon.SetStringWithoutHTMLEscape(step, "arguments", arguments)
+	} else if strings.TrimSpace(arguments) != "" {
+		step, _ = sjson.SetRawBytes(step, "arguments", []byte(arguments))
+	}
+	return step
+}
+
+func (state *devinResponseAccumulator) checkCompletion(hasOutput bool) error {
+	if hasOutput || len(state.toolOrder) > 0 || state.stopReason == devinStopContentFilter ||
+		state.usage != nil && state.usage.CompletionTokens > 0 {
+		return nil
+	}
+	return devinProtocolError("Devin returned an empty completion")
+}
+
 func setDevinTerminationJSON(out []byte, path string, stopReason uint64) []byte {
 	var reason, detail string
 	switch stopReason {
 	case 1, 3:
 		reason, detail = "length", "max_output_tokens"
-	case 11:
+	case devinStopContentFilter:
 		reason, detail = "content_filter", "content_filter"
 	default:
 		return out
@@ -523,6 +787,24 @@ func setDevinUsageJSON(out []byte, path string, value *helps.DevinUsage) ([]byte
 
 func (state *devinResponseAccumulator) logBytes(status string) []byte {
 	if state == nil {
+		return nil
+	}
+	var patchCalls []devinPatchLog
+	for _, tool := range state.toolOrder {
+		if !tool.patchArguments() {
+			continue
+		}
+		result := "unvalidated"
+		if tool.patchValid {
+			result = "valid"
+		}
+		patchCalls = append(patchCalls, devinPatchLog{Bytes: tool.patchBytes, State: result})
+	}
+	if len(patchCalls) != 0 {
+		logValue := devinResponseLog{Status: status, Frames: state.frames, PatchCalls: patchCalls}
+		if data, err := json.Marshal(logValue); err == nil {
+			return append([]byte("DEVIN CONNECT RESPONSE\n"), data...)
+		}
 		return nil
 	}
 	unknownFields := make([]int, 0, len(state.unknownFields))
@@ -619,12 +901,17 @@ func devinUsageForLog(value *helps.DevinUsage) *devinUsageLog {
 }
 
 func devinProtocolError(message string) error {
-	return newUpstreamStatusErrMessage(http.StatusBadGateway, message, nil)
+	return markResponseStarted(statusErr{code: http.StatusBadGateway, msg: message, requestScoped: true})
 }
 
 type devinPendingAction struct {
 	text      string
 	toolDelta *helps.DevinToolCallDelta
+}
+
+type devinPostToolText struct {
+	index int
+	parts []string
 }
 
 type devinStreamState struct {
@@ -648,14 +935,20 @@ type devinStreamState struct {
 	activeTextIndex      int
 	thoughtStepIndex     int
 	pendingActions       []devinPendingAction
-	postToolContent      []string
+	postToolContent      []devinPostToolText
 	deferredThoughtStops []int
-	thoughtSignatures    map[int]string
+	thoughtSignatures    map[int]*devinThoughtSignature
+	nextThoughtSignature devinThoughtSignature
+	validateThought      func(string, string) string
+	sawText              bool
+	signedThought        bool
+	receivedToolFrame    bool
 	upstreamDone         bool
 	failed               bool
 }
 
 func (e *DevinExecutor) streamDevinFrames(
+	auth *cliproxyauth.Auth,
 	ctx context.Context,
 	body io.Reader,
 	req cliproxyexecutor.Request,
@@ -679,10 +972,16 @@ func (e *DevinExecutor) streamDevinFrames(
 		toolStepStarted:  make(map[*devinToolAccumulator]bool),
 		activeTextIndex:  -1,
 		thoughtStepIndex: -1,
+		validateThought:  translatorcommon.DevinResponsesReasoningFromContext(ctx).Validate,
 	}
+	state.response.patchIdentity = devinPatchIdentity(opts.OriginalRequest)
 	defer func() {
 		if !state.upstreamDone && !state.failed && ctx.Err() != nil {
-			reporter.publishFailure(ctx, markResponseStarted(ctx.Err()))
+			reporter.publishFailureWithDetail(
+				ctx,
+				devinUsageDetail(state.response.usage),
+				markResponseStarted(ctx.Err()),
+			)
 		}
 		reporter.ensurePublished(ctx)
 	}()
@@ -713,10 +1012,16 @@ func (e *DevinExecutor) streamDevinFrames(
 				if statusCode == 0 {
 					statusCode = http.StatusBadGateway
 				}
-				state.fail(
-					newUpstreamStatusErrMessage(statusCode, trailerErr.Error(), nil),
-					"trailer_error",
+				failure := devinQuotaScopedError(
+					classifyDevinRequestRejection(
+						newUpstreamStatusErrMessage(statusCode, trailerErr.Error(), nil), payload,
+					),
+					auth, time.Now(), true,
 				)
+				if _, scoped := errors.AsType[devinQuotaError](failure); !scoped && (state.createdSent || state.receivedToolFrame) {
+					failure = acceptedRequestError{responseStartedError{cause: failure}}
+				}
+				state.fail(failure, "trailer_error")
 				return
 			}
 			state.upstreamDone = true
@@ -754,22 +1059,18 @@ func (e *DevinExecutor) streamDevinFrames(
 		state.fail(devinProtocolError(err.Error()), "tool_error")
 		return
 	}
-	if !state.closeDeferredThoughts() || !state.stopText() || !state.flushTools() {
+	if err := state.response.checkCompletion(state.hasStreamOutput()); err != nil {
+		state.fail(err, "empty_completion")
 		return
 	}
-	for _, text := range state.postToolContent {
-		if !state.emitText("model_output", text) {
-			return
-		}
-	}
-	state.postToolContent = nil
-	if !state.stopText() {
+	if !state.closeDeferredThoughts() || !state.stopText() || !state.flushTools() || !state.flushPostToolText() {
 		return
 	}
 	state.complete()
 }
 
 func (state *devinStreamState) processFrame(frame helps.DevinFrameResult) error {
+	state.receivedToolFrame = state.receivedToolFrame || len(frame.ToolCallDeltas) > 0
 	if frame.StopReason != 0 {
 		state.response.stopReason = frame.StopReason
 	}
@@ -793,6 +1094,9 @@ func (state *devinStreamState) processFrame(frame helps.DevinFrameResult) error 
 	state.response.recordUnknownFields(frame.UnknownFieldNumbers)
 
 	if frame.ThinkingText != "" {
+		if !state.closeDeferredThoughts() {
+			return context.Canceled
+		}
 		if err := state.flushPendingActions(); err != nil {
 			return err
 		}
@@ -802,8 +1106,11 @@ func (state *devinStreamState) processFrame(frame helps.DevinFrameResult) error 
 			return context.Canceled
 		}
 	}
-	if len(frame.DeltaSignature) > 0 {
-		state.response.captureLogSignature(frame.DeltaSignature)
+	if len(frame.DeltaSignature) > 0 ||
+		(state.responseFormat == sdktranslator.FormatOpenAIResponse && frame.DeltaSignatureType != "") {
+		if state.validateThought == nil {
+			state.response.captureLogSignature(frame.DeltaSignature)
+		}
 		if !state.emitSignature(frame.DeltaSignature, frame.DeltaSignatureType) {
 			return context.Canceled
 		}
@@ -812,7 +1119,7 @@ func (state *devinStreamState) processFrame(frame helps.DevinFrameResult) error 
 		state.response.signatureType = frame.DeltaSignatureType
 	}
 	for _, delta := range frame.ToolCallDeltas {
-		if state.activeTextType == "thought" {
+		if state.activeTextType == "thought" || len(state.deferredThoughtStops) > 0 {
 			copyDelta := delta
 			state.pendingActions = append(state.pendingActions, devinPendingAction{toolDelta: &copyDelta})
 			continue
@@ -827,7 +1134,7 @@ func (state *devinStreamState) processFrame(frame helps.DevinFrameResult) error 
 		if text != "" {
 			streamContentEarly := state.responseFormat == sdktranslator.FormatOpenAI ||
 				state.responseFormat == sdktranslator.FormatOpenAIResponse
-			if state.activeTextType == "thought" && (!streamContentEarly || len(state.pendingActions) > 0) {
+			if len(state.pendingActions) > 0 || (state.activeTextType == "thought" && !streamContentEarly) {
 				state.pendingActions = append(state.pendingActions, devinPendingAction{text: text})
 			} else if !state.emitText("model_output", text) {
 				return context.Canceled
@@ -841,7 +1148,7 @@ func (state *devinStreamState) flushPendingActions() error {
 	if len(state.pendingActions) == 0 {
 		return nil
 	}
-	if !state.stopText() {
+	if !state.closeDeferredThoughts() || !state.stopText() {
 		return context.Canceled
 	}
 	actions := state.pendingActions
@@ -873,6 +1180,7 @@ func (state *devinStreamState) processToolDelta(delta helps.DevinToolCallDelta) 
 			previous = nil
 		}
 	}
+	wasWaitingForName := previous != nil && previous.name == "" && state.response.patchIdentity != nil
 	metadataChanged := previous != nil && ((previous.id == "" && delta.ID != "") ||
 		(previous.name == "" && delta.Name != ""))
 	if err := state.response.applyToolDelta(delta); err != nil {
@@ -895,6 +1203,9 @@ func (state *devinStreamState) processToolDelta(delta helps.DevinToolCallDelta) 
 		state.nextStepIndex++
 		state.toolStepIndices[tool] = stepIndex
 	}
+	if tool.patch || tool.pendingPatch || tool.name == "" && state.response.patchIdentity != nil {
+		return nil
+	}
 	if tool.custom && state.responseFormat != sdktranslator.FormatInteractions {
 		if tool.id == "" || strings.TrimSpace(tool.name) == "" {
 			return nil
@@ -911,12 +1222,15 @@ func (state *devinStreamState) processToolDelta(delta helps.DevinToolCallDelta) 
 		return nil
 	}
 	if state.responseFormat == sdktranslator.FormatInteractions {
+		if wasWaitingForName {
+			arguments = tool.arguments.String()
+		}
 		if !exists || metadataChanged {
 			if !state.emitToolStart(stepIndex, tool) {
 				return context.Canceled
 			}
 		}
-		if arguments != "" && !state.emitToolArguments(stepIndex, arguments) {
+		if arguments != "" && !state.emitToolArguments(stepIndex, tool, arguments) {
 			return context.Canceled
 		}
 		return nil
@@ -932,22 +1246,22 @@ func (state *devinStreamState) processToolDelta(delta helps.DevinToolCallDelta) 
 			state.toolStepStarted = make(map[*devinToolAccumulator]bool)
 		}
 		state.toolStepStarted[tool] = true
-		if tool.arguments.Len() > 0 && !state.emitToolArguments(stepIndex, tool.arguments.String()) {
+		if tool.arguments.Len() > 0 && !state.emitToolArguments(stepIndex, tool, tool.arguments.String()) {
 			return context.Canceled
 		}
 		return nil
 	}
-	if arguments != "" && !state.emitToolArguments(stepIndex, arguments) {
+	if arguments != "" && !state.emitToolArguments(stepIndex, tool, arguments) {
 		return context.Canceled
 	}
 	return nil
 }
 
-func (state *devinStreamState) emitToolArguments(stepIndex int, arguments string) bool {
+func (state *devinStreamState) emitToolArguments(stepIndex int, tool *devinToolAccumulator, arguments string) bool {
 	event := []byte(`{"event_type":"step.delta","index":0,"delta":{"type":"arguments_delta","arguments":""}}`)
 	event, _ = sjson.SetBytes(event, "index", stepIndex)
 	event, _ = translatorcommon.SetStringWithoutHTMLEscape(event, "delta.arguments", arguments)
-	return state.emit(event)
+	return state.emitEvent(event, !tool.patchArguments())
 }
 
 func (state *devinStreamState) emitToolStart(stepIndex int, tool *devinToolAccumulator) bool {
@@ -971,8 +1285,21 @@ func (state *devinStreamState) emitToolStart(stepIndex int, tool *devinToolAccum
 }
 
 func (state *devinStreamState) emitText(stepType, text string) bool {
+	state.sawText = true
 	if stepType == "model_output" && len(state.toolStepIndices) > 0 {
-		state.postToolContent = append(state.postToolContent, text)
+		last := len(state.postToolContent) - 1
+		ordered := state.validateThought != nil
+		if last < 0 || (ordered && state.postToolContent[last].index+1 != state.nextStepIndex) {
+			index := -1
+			if ordered {
+				index = state.nextStepIndex
+				state.nextStepIndex++
+			}
+			last++
+			state.postToolContent = append(state.postToolContent, devinPostToolText{index: index})
+		}
+		entry := &state.postToolContent[last]
+		entry.parts = append(entry.parts, text)
 		return true
 	}
 	if state.activeTextType != stepType {
@@ -986,19 +1313,37 @@ func (state *devinStreamState) emitText(stepType, text string) bool {
 		}
 		index := state.nextStepIndex
 		state.nextStepIndex++
-		start := []byte(`{"event_type":"step.start","index":0,"step":{"type":""}}`)
-		start, _ = sjson.SetBytes(start, "index", index)
-		start, _ = sjson.SetBytes(start, "step.type", stepType)
-		if !state.emit(start) {
+		if !state.startText(stepType, index) {
 			return false
 		}
-		state.activeTextType = stepType
-		state.activeTextIndex = index
-		if stepType == "thought" {
-			state.thoughtStepIndex = index
+	}
+	return state.emitTextDelta(stepType, text)
+}
+
+func (state *devinStreamState) startText(stepType string, index int) bool {
+	start := []byte(`{"event_type":"step.start","index":0,"step":{"type":""}}`)
+	start, _ = sjson.SetBytes(start, "index", index)
+	start, _ = sjson.SetBytes(start, "step.type", stepType)
+	if !state.emit(start) {
+		return false
+	}
+	state.activeTextType = stepType
+	state.activeTextIndex = index
+	if stepType == "thought" {
+		state.thoughtStepIndex = index
+		if state.responseFormat == sdktranslator.FormatOpenAIResponse {
+			if state.thoughtSignatures == nil {
+				state.thoughtSignatures = make(map[int]*devinThoughtSignature)
+			}
+			thought := state.nextThoughtSignature
+			state.thoughtSignatures[index] = &thought
+			state.nextThoughtSignature = devinThoughtSignature{}
 		}
 	}
+	return true
+}
 
+func (state *devinStreamState) emitTextDelta(stepType, text string) bool {
 	var delta []byte
 	if stepType == "thought" {
 		delta = []byte(
@@ -1017,48 +1362,56 @@ func (state *devinStreamState) emitText(stepType, text string) bool {
 }
 
 func (state *devinStreamState) emitSignature(signature []byte, signatureType string) bool {
-	if len(signature) == 0 {
+	responses := state.responseFormat == sdktranslator.FormatOpenAIResponse
+	if state.thoughtStepIndex < 0 {
+		if len(signature) == 0 {
+			state.nextThoughtSignature.add(nil, signatureType)
+			return true
+		}
+		if !state.stopText() {
+			return false
+		}
+		index := state.nextStepIndex
+		state.nextStepIndex++
+		if !state.startText("thought", index) {
+			return false
+		}
+	}
+	if responses {
+		state.thoughtSignatures[state.thoughtStepIndex].add(signature, signatureType)
 		return true
 	}
-	if state.thoughtStepIndex < 0 {
-		if state.activeTextType != "thought" {
-			if !state.stopText() {
-				return false
-			}
-			index := state.nextStepIndex
-			state.nextStepIndex++
-			start := []byte(`{"event_type":"step.start","index":0,"step":{"type":"thought"}}`)
-			start, _ = sjson.SetBytes(start, "index", index)
-			if !state.emit(start) {
-				return false
-			}
-			state.activeTextType = "thought"
-			state.activeTextIndex = index
-		}
-		state.thoughtStepIndex = state.activeTextIndex
-	}
+	return state.emitSignatureDelta(state.thoughtStepIndex, string(signature), signatureType)
+}
+
+func (state *devinStreamState) emitSignatureDelta(index int, raw, kind string) bool {
 	delta := []byte(`{"event_type":"step.delta","index":0,"delta":{"type":"thought_signature","signature":""}}`)
-	delta, _ = sjson.SetBytes(delta, "index", state.thoughtStepIndex)
-	value := string(signature)
-	if state.responseFormat == sdktranslator.FormatOpenAIResponse {
-		if state.thoughtSignatures == nil {
-			state.thoughtSignatures = make(map[int]string)
+	delta, _ = sjson.SetBytes(delta, "index", index)
+	delta, _ = sjson.SetBytes(delta, "delta.signature", raw)
+	if kind != "" {
+		delta, _ = sjson.SetBytes(delta, "delta.signature_type", kind)
+	}
+	return state.emitEvent(delta, state.validateThought == nil)
+}
+
+func (state *devinStreamState) hasStreamOutput() bool {
+	if state.validateThought == nil {
+		return state.createdSent || len(state.postToolContent) > 0
+	}
+	if state.sawText || state.signedThought {
+		return true
+	}
+	for _, thought := range state.thoughtSignatures {
+		if state.validateThought(string(thought.raw), thought.kind) != "" {
+			return true
 		}
-		state.thoughtSignatures[state.thoughtStepIndex] += value
-		value = state.thoughtSignatures[state.thoughtStepIndex]
 	}
-	delta, _ = sjson.SetBytes(delta, "delta.signature", value)
-	if signatureType != "" {
-		delta, _ = sjson.SetBytes(delta, "delta.signature_type", signatureType)
-	}
-	return state.emit(delta)
+	return false
 }
 
 func (state *devinStreamState) closeDeferredThoughts() bool {
 	for _, index := range state.deferredThoughtStops {
-		stop := []byte(`{"event_type":"step.stop","index":0}`)
-		stop, _ = sjson.SetBytes(stop, "index", index)
-		if !state.emit(stop) {
+		if !state.stopStep(index) {
 			return false
 		}
 	}
@@ -1070,13 +1423,55 @@ func (state *devinStreamState) stopText() bool {
 	if state.activeTextType == "" {
 		return true
 	}
-	stop := []byte(`{"event_type":"step.stop","index":0}`)
-	stop, _ = sjson.SetBytes(stop, "index", state.activeTextIndex)
-	if !state.emit(stop) {
+	if !state.stopStep(state.activeTextIndex) {
 		return false
 	}
 	state.activeTextType = ""
 	state.activeTextIndex = -1
+	return true
+}
+
+func (state *devinStreamState) stopStep(index int) bool {
+	if thought, ok := state.thoughtSignatures[index]; ok {
+		delete(state.thoughtSignatures, index)
+		if index == state.thoughtStepIndex {
+			state.thoughtStepIndex = -1
+		}
+		raw := string(thought.raw)
+		if !state.failed && raw != "" {
+			if state.validateThought != nil {
+				state.signedThought = state.signedThought || state.validateThought(raw, thought.kind) != ""
+			}
+			if !state.emitSignatureDelta(index, raw, thought.kind) {
+				return false
+			}
+		}
+	}
+	stop, _ := sjson.SetBytes([]byte(`{"event_type":"step.stop","index":0}`), "index", index)
+	return state.emit(stop)
+}
+
+func (state *devinStreamState) flushPostToolText() bool {
+	entries := state.postToolContent
+	state.postToolContent = nil
+	for _, entry := range entries {
+		index := entry.index
+		if index < 0 {
+			index = state.nextStepIndex
+			state.nextStepIndex++
+		}
+		if !state.startText("model_output", index) {
+			return false
+		}
+		for _, text := range entry.parts {
+			if !state.emitTextDelta("model_output", text) {
+				return false
+			}
+		}
+		if !state.stopText() {
+			return false
+		}
+	}
 	return true
 }
 
@@ -1095,6 +1490,24 @@ func (state *devinStreamState) flushTools() bool {
 		},
 	)
 	for _, step := range steps {
+		if step.tool.patch || step.tool.pendingPatch {
+			if state.failed || !step.tool.patchValid {
+				delete(state.toolStepIndices, step.tool)
+				delete(state.toolStepStarted, step.tool)
+				continue
+			}
+			if step.tool.id == "" {
+				step.tool.id = fmt.Sprintf("call_%d", step.tool.index)
+			}
+			if !state.emitToolStart(step.stepIndex, step.tool) {
+				return false
+			}
+			state.toolStepStarted[step.tool] = true
+			if state.responseFormat == sdktranslator.FormatInteractions &&
+				!state.emitToolArguments(step.stepIndex, step.tool, step.tool.arguments.String()) {
+				return false
+			}
+		}
 		arguments := strings.TrimSpace(step.tool.arguments.String())
 		if state.failed && (strings.TrimSpace(step.tool.name) == "" ||
 			(!step.tool.custom && arguments != "" && !json.Valid([]byte(arguments)))) {
@@ -1114,7 +1527,7 @@ func (state *devinStreamState) flushTools() bool {
 				return false
 			}
 			if !step.tool.custom && step.tool.arguments.Len() > 0 && !state.emitToolArguments(
-				step.stepIndex, step.tool.arguments.String(),
+				step.stepIndex, step.tool, step.tool.arguments.String(),
 			) {
 				return false
 			}
@@ -1127,7 +1540,7 @@ func (state *devinStreamState) flushTools() bool {
 				state.fail(devinProtocolError(err.Error()), "protocol_error")
 				return false
 			}
-			if !state.emitToolArguments(step.stepIndex, wrapped) {
+			if !state.emitToolArguments(step.stepIndex, step.tool, wrapped) {
 				return false
 			}
 		}
@@ -1159,7 +1572,8 @@ func (state *devinStreamState) complete() {
 	}
 	detail := devinUsageWithCacheWrites(parseInteractionsUsage(completed))
 	detail.CacheReadReported = state.response.usage != nil && state.response.usage.CachedTokensPresent
-	detail.CacheWriteReported = new(state.response.usage != nil && state.response.usage.CacheWriteTokensPresent)
+	cacheWriteReported := state.response.usage != nil && state.response.usage.CacheWriteTokensPresent
+	detail.CacheWriteReported = &cacheWriteReported
 	state.reporter.publish(state.ctx, detail)
 	state.appendResponseLog("completed")
 }
@@ -1169,21 +1583,15 @@ func (state *devinStreamState) fail(err error, code string) {
 		return
 	}
 	state.failed = true
-	if flushErr := state.flushPendingActions(); flushErr != nil && !errors.Is(flushErr, context.Canceled) {
+	if flushErr := state.flushPendingActions(); flushErr != nil && !errors.Is(flushErr, context.Canceled) &&
+		code != "trailer_error" && code != "missing_eos" && code != "stream_read_error" {
 		err = devinProtocolError(flushErr.Error())
 		code = "protocol_error"
 	}
 	_ = state.closeDeferredThoughts()
 	_ = state.stopText()
 	_ = state.flushTools()
-	texts := state.postToolContent
-	state.postToolContent = nil
-	for _, text := range texts {
-		if !state.emitText("model_output", text) {
-			break
-		}
-	}
-	_ = state.stopText()
+	_ = state.flushPostToolText()
 	state.appendResponseLog(code)
 	recordAPIResponseError(state.ctx, state.executor.cfg, err)
 	state.reporter.publishFailureWithDetail(state.ctx, devinUsageDetail(state.response.usage), err)
@@ -1250,12 +1658,16 @@ func devinUsageWithCacheWrites(detail usage.Detail) usage.Detail {
 }
 
 func (state *devinStreamState) emit(payload []byte) bool {
+	return state.emitEvent(payload, true)
+}
+
+func (state *devinStreamState) emitEvent(payload []byte, logPayload bool) bool {
 	if len(payload) == 0 {
 		return true
 	}
 	if !state.createdSent {
 		eventType := gjson.GetBytes(payload, "event_type").String()
-		if eventType == "response.failed" || eventType == "interaction.failed" {
+		if !state.receivedToolFrame && (eventType == "response.failed" || eventType == "interaction.failed") {
 			appendAPIResponseChunk(state.ctx, state.executor.cfg, append(bytes.Clone(payload), '\n'))
 			return true
 		}
@@ -1273,7 +1685,9 @@ func (state *devinStreamState) emit(payload []byte) bool {
 			}
 		}
 	}
-	appendAPIResponseChunk(state.ctx, state.executor.cfg, append(bytes.Clone(payload), '\n'))
+	if logPayload {
+		appendAPIResponseChunk(state.ctx, state.executor.cfg, append(bytes.Clone(payload), '\n'))
+	}
 	if state.responseFormat == sdktranslator.FormatInteractions {
 		return sendStreamChunk(
 			state.ctx,

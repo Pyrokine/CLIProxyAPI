@@ -103,16 +103,20 @@ func TestLatestMediaImageHandlersPreserveNativeParameters(t *testing.T) {
 					t, test.provider, test.model,
 					[]byte(`{"created":1,"data":[{"b64_json":"`+testPNGBase64+`"}],"output_format":"png"}`),
 				)
-				body := `{"model":"` + test.model + `","prompt":"synthetic","complexity":"low","safety_identifier":"opaque-end-user"}`
+				body := `{"model":"` +
+					test.model + `","prompt":"synthetic","complexity":"low","safety_identifier":"opaque-end-user"}`
 				if test.provider == "meta" {
-					body = `{"model":"muse-image-1.0","prompt":"synthetic","reasoning_strength":"high","tool_enablement":{"enable_image_search":false},"user":"opaque-end-user"}`
+					body = (`{"model":"muse-image-1.0","prompt":"synthetic","reasoning_strength":"high",` +
+						`"tool_enablement":{"enable_image_search":false},"user":"opaque-end-user"}`)
 				}
 				response := audit68OriginalPerformImagesEndpointRequest(
 					t, imagesGenerationsPath, "application/json", strings.NewReader(body), h.ImagesGenerations,
 				)
-				if response.Code != 200 || executor.sourceFormat != "openai-image" || executor.requestPath != imagesGenerationsPath || !gjson.GetBytes(
-					response.Body.Bytes(), "data.0.artifact_id",
-				).Exists() {
+				if response.Code != 200 || executor.sourceFormat != "openai-image" ||
+					executor.requestPath != imagesGenerationsPath ||
+					!gjson.GetBytes(
+						response.Body.Bytes(), "data.0.artifact_id",
+					).Exists() {
 					t.Fatalf(
 						"route status=%d response=%s captured=%+v", response.Code, response.Body.String(), executor,
 					)
@@ -140,8 +144,12 @@ func TestLatestMediaImageHandlersPreserveNativeParameters(t *testing.T) {
 func TestImage26SVGHandlerInheritsTopLevelOutputFormat(t *testing.T) {
 	data := []byte(`<svg xmlns="http://www.w3.org/2000/svg"><rect width="1" height="1"/></svg>`)
 	h, _ := latestMediaHandler(
-		t, "codex", "gpt-image-2.6-flare",
-		[]byte(`{"created":1,"output_format":"svg","data":[{"b64_json":"`+base64.StdEncoding.EncodeToString(data)+`"}]}`),
+		t,
+		"codex",
+		"gpt-image-2.6-flare",
+		[]byte(
+			`{"created":1,"output_format":"svg","data":[{"b64_json":"`+base64.StdEncoding.EncodeToString(data)+`"}]}`,
+		),
 	)
 	store := &svgMediaTestStore{}
 	h.SetImageArtifactStore(store)
@@ -150,9 +158,10 @@ func TestImage26SVGHandlerInheritsTopLevelOutputFormat(t *testing.T) {
 		strings.NewReader(`{"model":"gpt-image-2.6-flare","prompt":"synthetic","output_format":"svg"}`),
 		h.ImagesGenerations,
 	)
-	if response.Code != 200 || len(store.records) != 1 || store.records[0].MIMEType != "image/svg+xml" || gjson.GetBytes(
-		response.Body.Bytes(), "data.0.b64_json",
-	).String() != base64.StdEncoding.EncodeToString(data) {
+	if response.Code != 200 || len(store.records) != 1 || store.records[0].MIMEType != "image/svg+xml" ||
+		gjson.GetBytes(
+			response.Body.Bytes(), "data.0.b64_json",
+		).String() != base64.StdEncoding.EncodeToString(data) {
 		t.Fatalf("SVG response=%s records=%+v", response.Body.String(), store.records)
 	}
 }
@@ -232,9 +241,12 @@ func TestMetaTranscriptionHandlerUsesNativePolicyExecution(t *testing.T) {
 				request.Header.Set("Accept", accept)
 				response := httptest.NewRecorder()
 				router.ServeHTTP(response, request)
-				if response.Code != 200 || response.Body.String() != string(wire) || executor.sourceFormat != "meta-audio" || executor.options.Query.Get("sessionId") != "synthetic" || !bytes.Equal(
-					executor.payload, body.Bytes(),
-				) {
+				if response.Code != 200 || response.Body.String() != string(wire) ||
+					executor.sourceFormat != "meta-audio" ||
+					executor.options.Query.Get("sessionId") != "synthetic" ||
+					!bytes.Equal(
+						executor.payload, body.Bytes(),
+					) {
 					t.Fatalf(
 						"transcription status=%d response=%s format=%s opts=%+v", response.Code, response.Body.String(),
 						executor.sourceFormat, executor.options,
@@ -274,7 +286,9 @@ func TestImage26ResponsesSelectsAPIKeyAmongMixedCodexCredentials(t *testing.T) {
 		t.Run(
 			fmt.Sprintf("stream=%t/api-key=%t", stream, test.apiKey), func(t *testing.T) {
 				manager := coreauth.NewManager(nil, nil, nil)
-				executor := &mediaTransportExecutor{ProviderExecutor: runtimeexecutor.NewCodexAutoExecutor(&config.Config{})}
+				executor := &mediaTransportExecutor{
+					ProviderExecutor: runtimeexecutor.NewCodexAutoExecutor(&config.Config{}),
+				}
 				manager.RegisterExecutor(executor)
 				for _, auth := range []*coreauth.Auth{
 					{
@@ -303,7 +317,8 @@ func TestImage26ResponsesSelectsAPIKeyAmongMixedCodexCredentials(t *testing.T) {
 				router := gin.New()
 				router.POST("/v1/responses", h.Responses)
 				payload := fmt.Sprintf(
-					`{"model":"gpt-6.1-sol","input":"synthetic","stream":%t,"tools":[{"type":"image_generation","model":"gpt-image-2.6-flare"}]}`,
+					(`{"model":"gpt-6.1-sol","input":"synthetic","stream":%t,"tools":[{"type":"image_generation",` +
+						`"model":"gpt-image-2.6-flare"}]}`),
 					stream,
 				)
 				request := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(payload))
@@ -312,10 +327,14 @@ func TestImage26ResponsesSelectsAPIKeyAmongMixedCodexCredentials(t *testing.T) {
 				executor.transport = mediaRegressionTransport(
 					func(r *http.Request) (*http.Response, error) {
 						calls++
-						if r.Header.Get("Authorization") != "Bearer synthetic-image-key" || r.URL.Host != "api.openai.com" || r.URL.Path != "/v1/responses" {
+						if r.Header.Get("Authorization") != "Bearer synthetic-image-key" ||
+							r.URL.Host != "api.openai.com" ||
+							r.URL.Path != "/v1/responses" {
 							return nil, fmt.Errorf("unexpected media credential or endpoint: %s", r.URL)
 						}
-						wire := `{"id":"resp_mixed","object":"response","status":"completed","model":"gpt-6.1-sol","output":[{"type":"image_generation_call","id":"ig_mixed","status":"completed","result":"QUFB"}]}`
+						wire := (`{"id":"resp_mixed","object":"response","status":"completed","model":"gpt-6.1-sol",` +
+							`"output":[{"type":"image_generation_call","id":"ig_mixed","status":"completed",` +
+							`"result":"QUFB"}]}`)
 						mime := "application/json"
 						if stream {
 							wire = "data: " + `{"type":"response.completed","response":` + wire + "}\n\n"
@@ -359,8 +378,14 @@ func TestGrokVideo15LiteCreatesAndRetrievesWithExactModel(t *testing.T) {
 		handler.AuthManager.RefreshSchedulerEntry(id)
 	}
 	created := performVideosEndpointRequest(
-		t, http.MethodPost, openAIVideosPath, "application/json",
-		strings.NewReader(`{"model":"grok-imagine-video-1.5-lite","prompt":"synthetic","seconds":"15","resolution":"1080p","image":{"url":"data:image/png;base64,AA=="}}`),
+		t,
+		http.MethodPost,
+		openAIVideosPath,
+		"application/json",
+		strings.NewReader(
+			(`{"model":"grok-imagine-video-1.5-lite","prompt":"synthetic","seconds":"15","resolution":"1080p",` +
+				`"image":{"url":"data:image/png;base64,AA=="}}`),
+		),
 		handler.VideosCreate,
 	)
 	if created.Code != 200 || gjson.GetBytes(created.Body.Bytes(), "model").String() != xaiVideos15LiteModel {

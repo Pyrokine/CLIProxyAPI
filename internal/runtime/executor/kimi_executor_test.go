@@ -228,14 +228,31 @@ func TestKimiExecutorResponsesNormalizesCompleteToolBatch(t *testing.T) {
 							},
 						),
 					)
-					payload := []byte(
-						(`{"input":[{"type":"function_call","call_id":"a","name":"one","arguments":"{}"},{"` +
-							`type":"function_call","call_id":"b","name":"two","arguments":"{}"},{"role":"` +
-							`developer","content":"keep"},{"type":"function_call_output","call_id":"a","` +
-							`output":"first"},{"type":"function_call_output","call_id":"b","output":"second"}` +
-							`]}`),
-					)
+					payload := []byte(`{
+						"tools":[{"type":"namespace","name":"files","tools":[
+							{"type":"function","name":"find","parameters":{"$defs":{"value":{"type":"string"}},
+							"properties":{"term":{"$ref":"#/$defs/value"}}}}
+						]}],
+						"input":[
+							{"type":"function_call","call_id":"a","name":"one","arguments":"{}"},
+							{"type":"function_call","call_id":"b","name":"two","arguments":"{}"},
+							{"role":"developer","content":"keep"},
+							{"type":"function_call_output","call_id":"a","output":"first"},
+							{"type":"function_call_output","call_id":"b","output":"second"},
+							{"type":"additional_tools","tools":[{"type":"function","name":"read",
+								"parameters":{"properties":{"term":{"type":"string"}}}}]},
+							{"type":"tool_search_call","call_id":"search"},
+							{"type":"tool_search_output","call_id":"search","tools":[
+								{"type":"namespace","name":"results","children":[{"type":"function","name":"list",
+									"parameters":{"definitions":{"value":{"type":"string"}},
+									"properties":{"term":{"$ref":"#/definitions/value"}}}}]}
+							]}
+						]
+					}`)
 					exec := NewKimiExecutor(&config.Config{})
+					if provider == "kimi-ai" {
+						exec = NewKimiAIExecutor(&config.Config{})
+					}
 					auth := &cliproxyauth.Auth{
 						Provider: provider, Metadata: map[string]any{"access_token": "fixture-key"},
 					}
@@ -258,10 +275,24 @@ func TestKimiExecutorResponsesNormalizesCompleteToolBatch(t *testing.T) {
 						t.Fatal(err)
 					}
 					items := gjson.GetBytes(upstreamBody, "input").Array()
-					if len(items) != 5 || items[2].Get("call_id").String() != "a" ||
+					if len(items) != 8 || items[2].Get("call_id").String() != "a" ||
 						items[3].Get("call_id").String() != "b" ||
-						items[4].Get("role").String() != "developer" {
+						items[4].Get("role").String() != "developer" ||
+						items[5].Get("type").String() != "additional_tools" ||
+						items[6].Get("type").String() != "tool_search_call" ||
+						items[7].Get("call_id").String() != "search" {
 						t.Fatalf("outbound batch order = %s", upstreamBody)
+					}
+					for _, path := range []string{
+						"tools.0.tools.0.parameters", "input.5.tools.0.parameters",
+						"input.7.tools.0.children.0.parameters",
+					} {
+						schema := gjson.GetBytes(upstreamBody, path)
+						if schema.Get("type").Str != "object" || schema.Get("properties.term.type").Str != "string" ||
+							schema.Get("$defs").Exists() || schema.Get("definitions").Exists() ||
+							schema.Get("properties.term.$ref").Exists() {
+							t.Errorf("outbound schema at %s = %s", path, schema.Raw)
+						}
 					}
 				},
 			)
@@ -643,6 +674,514 @@ func TestKimiExecutorResponsesCompactErrors(t *testing.T) {
 	_, errStream := executor.ExecuteStream(context.Background(), auth, req, opts)
 	if !errors.As(errStream, &statusCoder) || statusCoder.StatusCode() != http.StatusBadRequest {
 		t.Fatalf("ExecuteStream(compact) error = %v, want status 400", errStream)
+	}
+}
+
+const kimiCompactionTestOutput = ((`[{"type":"message","role":"assistant","status":"completed","content":[{` +
+	`"type":"output_text","text":"summary `) +
+	`from the selected Kimi model"}]}]`)
+
+const kimiCompactionTestUsage = ((`{"input_tokens":12,"output_tokens":6,"total_tokens":18,` +
+	`"input_tokens_details":{"cached_tokens":4},`) +
+	`"output_tokens_details":{"reasoning_tokens":2}}`)
+
+const kimiCompactionTestResponse = `{"object":"response","status":"completed","model":"kimi-for-coding","output":` +
+	kimiCompactionTestOutput + `,"usage":` + kimiCompactionTestUsage + `}`
+
+func kimiCompactionFixture() (*cliproxyauth.Auth, cliproxyexecutor.Request, cliproxyexecutor.Options) {
+	auth := &cliproxyauth.Auth{
+		ID: "fixture-kimi", Provider: "kimi", Generation: 3,
+		Attributes: map[string]string{"base_url": "https://kimi.test/coding/v1"},
+		Metadata:   map[string]any{"access_token": "synthetic-kimi-token"},
+	}
+	req := cliproxyexecutor.Request{
+		Model: "kimi-k2.8", Payload: []byte(`{"stream":true,"input":[
+		{"type":"message","role":"user","content":"Keep the example marker"},
+		{"type":"function_call","call_id":"call_1","name":"example","arguments":"{}"},
+		{"type":"function_call_output","call_id":"call_1","output":"old result"},
+		{"type":"additional_tools","tools":[]},
+		{"type":"configuration_update"},
+		{"type":"compaction_trigger"}]}`),
+	}
+	opts := cliproxyexecutor.Options{
+		SourceFormat: sdktranslator.FormatOpenAIResponse, Metadata: map[string]any{
+			cliproxyexecutor.CallerScopeMetadataKey:        "caller-a",
+			cliproxyexecutor.CanonicalSessionIDMetadataKey: "session-a",
+		},
+	}
+	return auth, req, opts
+}
+
+func TestKimiResponsesCompactionTriggerAndReplay(t *testing.T) {
+	for _, provider := range []string{"kimi", "kimi-ai"} {
+		t.Run(
+			provider, func(t *testing.T) {
+				ctx, finish := xaiOutcomeContext(t)
+				auth, trigger, opts := kimiCompactionFixture()
+				auth.Provider = provider
+				ctx = usage.WithAPIKeyIdentity(ctx, "caller-a")
+				var sent [][]byte
+				ctx = util.WithRoundTripper(
+					ctx, kimiTokenRoundTripper(
+						func(r *http.Request) (*http.Response, error) {
+							if r.Method != http.MethodPost ||
+								r.URL.String() != "https://kimi.test/coding/v1/responses" ||
+								r.Header.Get("Authorization") != "Bearer synthetic-kimi-token" {
+								t.Fatal("request went outside the selected Responses endpoint or credential")
+							}
+							body, err := io.ReadAll(r.Body)
+							if err != nil {
+								return nil, err
+							}
+							sent = append(sent, body)
+							resp := xaiOutcomeHTTPResponse(r, kimiCompactionTestResponse)
+							if gjson.GetBytes(body, "stream").Bool() {
+								resp.Body = io.NopCloser(
+									strings.NewReader(
+										("event: response.completed\ndata: " +
+											"{\"type\":\"response.completed\"," +
+											"\"response\":") + kimiCompactionTestResponse + "}\n\n",
+									),
+								)
+							}
+							resp.Header.Set("X-Request-Id", "fixture-upstream")
+							return resp, nil
+						},
+					),
+				)
+				cfg := &config.Config{
+					Payload: config.PayloadConfig{
+						Override: []config.PayloadRule{
+							{
+								Models: []config.PayloadModelRule{
+									{
+										Name: "kimi-k2.8", Headers: map[string]string{"X-Fixture-Summary": "yes"},
+									},
+								},
+								Params: map[string]any{
+									"max_output_tokens": 2048, "stream": true, "background": true,
+									"text.format.type": "json_object",
+									"tools.0.type":     "function", "tools.0.name": "configured_tool",
+									"tool_choice": "required",
+								},
+							},
+						},
+					},
+				}
+				executor := NewKimiExecutor(cfg)
+				other := NewKimiAIExecutor(cfg)
+				if provider == "kimi-ai" {
+					executor, other = other, executor
+				}
+				summaryOpts := opts
+				summaryOpts.Headers = http.Header{"X-Fixture-Summary": {"yes"}}
+				stream, err := executor.ExecuteStream(ctx, auth, trigger, summaryOpts)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var compacted gjson.Result
+				var events []string
+				for chunk := range stream.Chunks {
+					if chunk.Err != nil {
+						t.Fatal(chunk.Err)
+					}
+					data, _, _ := sseDataPayload(chunk.Payload)
+					event := gjson.ParseBytes(data)
+					events = append(events, event.Get("type").Str)
+					if event.Get("type").Str == "response.completed" {
+						compacted = event.Get("response")
+					}
+				}
+				if stream.Headers.Get("Content-Type") != "text/event-stream" ||
+					stream.Headers.Get("X-Request-Id") != "fixture-upstream" ||
+					strings.Join(
+						events, ",",
+					) != ("response.created,response.in_progress,response.output_item.added,"+
+						"response.output_item.done,response.completed") ||
+					compacted.Get("model").Str != trigger.Model ||
+					compacted.Get("usage").Raw != kimiCompactionTestUsage ||
+					len(sent) != 1 {
+					t.Fatalf(
+						"unexpected compact stream: events=%v, terminal=%s, dispatches=%d", events, compacted.Raw,
+						len(sent),
+					)
+				}
+				wire := gjson.ParseBytes(sent[0])
+				input := wire.Get("input").Array()
+				if wire.Get("model").Str != "kimi-for-coding" ||
+					wire.Get("stream").Bool() || wire.Get("max_output_tokens").Int() != 2048 ||
+					wire.Get("tools").Exists() || wire.Get("text").Exists() ||
+					wire.Get("background").Exists() ||
+					wire.Get("tool_choice").Str != "none" ||
+					len(input) != 4 ||
+					input[2].Get("output").Str != "old result" ||
+					!strings.Contains(
+						input[3].Raw, "summary of the preceding conversation",
+					) {
+					t.Fatalf("unexpected compact wire request: %s", sent[0])
+				}
+
+				replay := trigger
+				item := compacted.Get("output.0")
+				if item.Get("type").Str != "compaction" || !strings.HasPrefix(
+					item.Get("encrypted_content").Str, responsesCompactionCapsulePrefix,
+				) ||
+					strings.Contains(item.Raw, "summary from the selected Kimi model") {
+					t.Fatal("stream returned plaintext or did not produce a capsule")
+				}
+				plainHistory := `{"input":[{"type":"compaction","encrypted_content":"foreign-envelope"},` +
+					item.Raw + `,{"type":"message","role":"user","content":"continue"}`
+				replay.Payload = []byte(plainHistory + `]}`)
+				result, err := executor.Execute(ctx, auth, replay, opts)
+				if err != nil || gjson.GetBytes(
+					result.Payload, "output.0.content.0.text",
+				).Str != "summary from the selected Kimi model" || len(sent) != 2 {
+					t.Fatalf("ordinary continuation returned %s, dispatches=%d, err=%v", result.Payload, len(sent), err)
+				}
+				stream, err = executor.ExecuteStream(ctx, auth, replay, opts)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var normalStream bytes.Buffer
+				for chunk := range stream.Chunks {
+					if chunk.Err != nil {
+						t.Fatal(chunk.Err)
+					}
+					normalStream.Write(chunk.Payload)
+				}
+				if len(sent) != 3 || !gjson.GetBytes(
+					sent[2], "stream",
+				).Bool() || !strings.Contains(normalStream.String(), `"type":"message"`) {
+					t.Fatal("ordinary continuation did not preserve the upstream stream")
+				}
+				for _, body := range sent[1:3] {
+					input := gjson.GetBytes(body, "input").Array()
+					if len(input) != 2 || input[0].Get("role").Str != "developer" ||
+						!strings.Contains(
+							input[0].Raw, "summary from the selected Kimi model",
+						) || input[1].Get("content").Str != "continue" {
+						t.Fatalf("continuation did not restore only its own summary and next input: %s", body)
+					}
+				}
+				originalOpts := opts
+				originalOpts.OriginalRequest = []byte(plainHistory + `,{"type":"compaction_trigger"}]}`)
+				result, err = executor.Execute(ctx, auth, replay, originalOpts)
+				if err != nil || gjson.GetBytes(result.Payload, "object").Str != "response.compaction" ||
+					gjson.GetBytes(result.Payload, "usage").Raw != kimiCompactionTestUsage || len(sent) != 4 ||
+					!bytes.Contains(sent[3], []byte("summary from the selected Kimi model")) || gjson.GetBytes(
+					sent[3], "stream",
+				).Bool() {
+					t.Fatalf(
+						"original-only trigger did not compact restored history: output=%s, err=%v", result.Payload,
+						err,
+					)
+				}
+				for _, scope := range []string{
+					"caller", "session", "credential", "generation", "token", "endpoint", "provider", "wire model",
+					"logical model",
+				} {
+					t.Run(
+						scope, func(t *testing.T) {
+							selected,
+								attemptCtx, selectedAuth, req, selectedOpts := executor, ctx, auth.Clone(), replay, opts
+							switch scope {
+							case "caller":
+								attemptCtx = usage.WithAPIKeyIdentity(ctx, "caller-b")
+							case "session":
+								selectedOpts.Metadata = map[string]any{
+									cliproxyexecutor.CanonicalSessionIDMetadataKey: "session-b",
+								}
+							case "credential":
+								selectedAuth.ID = "another-credential"
+							case "generation":
+								selectedAuth.Generation++
+							case "token":
+								selectedAuth.Metadata["access_token"] = "another-token"
+							case "endpoint":
+								selectedAuth.Attributes["base_url"] = "https://kimi.test/other"
+							case "provider":
+								selected = other
+							case "wire model":
+								req.Model = "kimi-k3"
+							case "logical model":
+								req.Model = "kimi-k2.7-code"
+							}
+							_, err := selected.Execute(attemptCtx, selectedAuth, req, selectedOpts)
+							if statusErrCode(err) != http.StatusBadRequest || len(sent) != 4 {
+								t.Fatalf(
+									"changed scope was not rejected before dispatch: err=%v, dispatches=%d", err,
+									len(sent),
+								)
+							}
+						},
+					)
+				}
+				records := finish()
+				if len(records) != 4 || records[0].Failed || !records[0].Stream ||
+					records[0].Provider != provider ||
+					records[0].ResponseModel != "kimi-for-coding" ||
+					records[0].Detail.InputTokens != 12 ||
+					records[0].Detail.CachedTokens != 4 ||
+					records[0].Detail.ReasoningTokens != 2 ||
+					records[0].Detail.TotalTokens != 18 {
+					t.Fatalf("summary did not report actual usage once: %+v", records)
+				}
+			},
+		)
+	}
+}
+
+func TestKimiResponsesCompactionRequestBoundaries(t *testing.T) {
+	for _, name := range []string{
+		"legacy compact", "no trigger", "foreign history", "missing caller", "derived session",
+		"previous response", "stored item", "duplicate model", "different final model", "invalid capsule", "redirect",
+	} {
+		t.Run(
+			name, func(t *testing.T) {
+				auth, req, opts := kimiCompactionFixture()
+				code, wantCalls := http.StatusBadRequest, 0
+				cfg := &config.Config{}
+				switch name {
+				case "legacy compact":
+					opts.Alt, code = "responses/compact", http.StatusNotImplemented
+				case "no trigger":
+					req.Payload = []byte(
+						`{"context_management":[{"type":"compaction","compact_threshold":5000}],"input":"continue"}`,
+					)
+					code, wantCalls = http.StatusOK, 1
+				case "foreign history":
+					req.Payload = []byte(`{"input":[{"type":"compaction","encrypted_content":"foreign-envelope"}]}`)
+					code, wantCalls = http.StatusOK, 1
+				case "missing caller":
+					delete(opts.Metadata, cliproxyexecutor.CallerScopeMetadataKey)
+				case "derived session":
+					delete(opts.Metadata, cliproxyexecutor.CanonicalSessionIDMetadataKey)
+					opts.Metadata[cliproxyexecutor.DerivedSessionIDMetadataKey] = "first-turn-hash"
+				case "previous response":
+					req.Payload = append([]byte(`{"previous_response_id":"external-response",`), req.Payload[1:]...)
+				case "stored item":
+					req.Payload = []byte(
+						`{"input":[{"type":"item_reference","id":"external-item"},{"type":"compaction_trigger"}]}`,
+					)
+				case "duplicate model":
+					req.Payload = append([]byte(`{"model":"kimi-k2.8","model":"wrong-model",`), req.Payload[1:]...)
+				case "different final model":
+					cfg.Payload.Override = []config.PayloadRule{
+						{
+							Models: []config.PayloadModelRule{{Name: "kimi-k2.8"}},
+							Params: map[string]any{"model": "different-wire-model"},
+						},
+					}
+				case "invalid capsule":
+					req.Payload = []byte(
+						`{"input":[{"type":"compaction","encrypted_content":"cpa-ag-compact-v1:invalid"}]}`,
+					)
+				case "redirect":
+					code, wantCalls = http.StatusTemporaryRedirect, 1
+				}
+				calls := 0
+				ctx := util.WithRoundTripper(
+					t.Context(), kimiTokenRoundTripper(
+						func(r *http.Request) (*http.Response, error) {
+							calls++
+							if r.URL.Path != "/coding/v1/responses" {
+								t.Fatal("request followed redirect outside the selected endpoint")
+							}
+							body, err := io.ReadAll(r.Body)
+							if err != nil {
+								return nil, err
+							}
+							if name == "foreign history" && gjson.GetBytes(
+								body, "input.0.encrypted_content",
+							).Str != "foreign-envelope" {
+								t.Fatal("ordinary provider history was modified")
+							}
+							resp := xaiOutcomeHTTPResponse(r, kimiCompactionTestResponse)
+							if name == "redirect" {
+								resp.StatusCode = code
+								resp.Header.Set("Location", "/outside-scope")
+							}
+							return resp, nil
+						},
+					),
+				)
+				executor := NewKimiExecutor(cfg)
+				result, err := executor.Execute(ctx, auth, req, opts)
+				if code == http.StatusOK {
+					if err != nil || gjson.GetBytes(result.Payload, "output.0.type").Str != "message" {
+						t.Fatalf("ordinary request activated local compaction: output=%s, err=%v", result.Payload, err)
+					}
+				} else if statusErrCode(err) != code || len(result.Payload) != 0 {
+					t.Fatalf("unexpected request disposition: response=%s, err=%v", result.Payload, err)
+				}
+				if name == "legacy compact" {
+					if stream, err := executor.ExecuteStream(
+						ctx, auth, req, opts,
+					); stream != nil || statusErrCode(err) != http.StatusBadRequest {
+						t.Fatalf("legacy endpoint accepted streaming compaction: stream=%v, err=%v", stream, err)
+					}
+				}
+				if calls != wantCalls {
+					t.Fatalf("upstream dispatches=%d, want %d", calls, wantCalls)
+				}
+			},
+		)
+	}
+}
+
+func TestKimiResponsesCompactionRejectsInvalidSummary(t *testing.T) {
+	for _, tc := range []struct{ name, body, message string }{
+		{
+			"incomplete",
+			`{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"output":` +
+				kimiCompactionTestOutput,
+			"max_output_tokens",
+		},
+		{
+			"refusal with text",
+			(`{"status":"completed","output":[{"type":"message","role":"assistant","content":[{` +
+				`"type":"output_text","text":"partial"},{"type":"refusal","refusal":"fixture"}]}]`),
+			"refused",
+		},
+		{
+			"error with text",
+			`{"status":"completed","error":{"message":"failed"},"output":` + kimiCompactionTestOutput,
+			"did not complete",
+		},
+		{"missing status", `{"output":` + kimiCompactionTestOutput, "did not complete"},
+		{
+			"other protocol",
+			`{"status":"completed","output":[],"choices":[{"message":{"content":"not Responses output"}}]`,
+			"no output text",
+		},
+		{
+			"tool and text", `{"status":"completed","output":[{"type":"function_call"},` + strings.TrimPrefix(
+				kimiCompactionTestOutput, "[",
+			), "non-text",
+		},
+	} {
+		t.Run(
+			tc.name, func(t *testing.T) {
+				ctx, finish := xaiOutcomeContext(t)
+				calls := 0
+				ctx = util.WithRoundTripper(
+					ctx, kimiTokenRoundTripper(
+						func(r *http.Request) (*http.Response, error) {
+							calls++
+							return xaiOutcomeHTTPResponse(r, tc.body+`,"usage":`+kimiCompactionTestUsage+`}`), nil
+						},
+					),
+				)
+				executor := NewKimiExecutor(&config.Config{})
+				auth, req, opts := kimiCompactionFixture()
+				resp, err := executor.ExecuteStream(ctx, auth, req, opts)
+				var disposition cliproxyexecutor.ExecutionDispositionError
+				if resp != nil || statusErrCode(err) != http.StatusBadGateway || !strings.Contains(
+					err.Error(), tc.message,
+				) ||
+					!errors.As(
+						err, &disposition,
+					) || disposition.ExecutionDisposition().RetryDirective != cliproxyexecutor.RetryDirectiveNoRetry ||
+					calls != 1 {
+					t.Fatalf(
+						"invalid result was not rejected as a completed attempt: response=%v, err=%v, dispatches=%d",
+						resp, err, calls,
+					)
+				}
+				records := finish()
+				if len(records) != 1 || !records[0].Failed || records[0].Detail.TotalTokens != 18 ||
+					records[0].Detail.CachedTokens != 4 {
+					t.Fatalf("summary failure lost observed usage: %+v", records)
+				}
+			},
+		)
+	}
+}
+
+func TestKimiResponsesCompactionCountTokensKeepsWireScope(t *testing.T) {
+	auth, req, opts := kimiCompactionFixture()
+	executor := NewKimiExecutor(&config.Config{})
+	var calls int
+	var redirect bool
+	ctx := util.WithRoundTripper(
+		t.Context(), kimiTokenRoundTripper(
+			func(r *http.Request) (*http.Response, error) {
+				calls++
+				if calls == 1 {
+					return xaiOutcomeHTTPResponse(
+						r, `{"status":"completed","output":`+kimiCompactionTestOutput+`}`,
+					), nil
+				}
+				if r.URL.String() != "https://kimi.test/coding/v1/messages/count_tokens?beta=true" ||
+					r.Header.Get("Authorization") != "Bearer synthetic-kimi-token" {
+					t.Fatal("count used an unexpected target or credential")
+				}
+				body, err := io.ReadAll(r.Body)
+				if err != nil {
+					return nil, err
+				}
+				if gjson.GetBytes(body, "model").Str != "kimi-for-coding" || !bytes.Contains(
+					body, []byte("summary from the selected Kimi model"),
+				) ||
+					!bytes.Contains(body, []byte("continue")) || bytes.Contains(
+					body, []byte(responsesCompactionCapsulePrefix),
+				) {
+					t.Fatalf("count did not use the same restored history: %s", body)
+				}
+				resp := xaiOutcomeHTTPResponse(r, `{"input_tokens":42}`)
+				if redirect {
+					resp.StatusCode = http.StatusTemporaryRedirect
+					resp.Header.Set("Location", "/another-count-endpoint")
+				}
+				return resp, nil
+			},
+		),
+	)
+	compacted, err := executor.Execute(ctx, auth, req, opts)
+	if err != nil {
+		t.Fatalf("execute compaction without provider usage: %v", err)
+	}
+	if gjson.GetBytes(compacted.Payload, "usage").Exists() {
+		t.Fatalf("summary without provider usage invented a count: %s", compacted.Payload)
+	}
+	req.Payload = []byte(`{"input":[` + gjson.GetBytes(
+		compacted.Payload, "output.0",
+	).Raw + `,{"type":"message","role":"user","content":"continue"}]}`)
+	count, err := executor.CountTokens(ctx, auth, req, opts)
+	if err != nil {
+		t.Fatalf("CountTokens failed after %d dispatches: %v", calls, err)
+	}
+	if gjson.GetBytes(count.Payload, "input_tokens").Int() != 42 || calls != 2 {
+		t.Fatalf("CountTokens returned %s with %d dispatches", count.Payload, calls)
+	}
+	otherCredential := auth.Clone()
+	otherCredential.Attributes["api_key"] = "another-key-preferred-by-the-Claude-adapter"
+	_, err = executor.CountTokens(ctx, otherCredential, req, opts)
+	if statusErrCode(err) != http.StatusBadRequest || !strings.Contains(
+		err.Error(), "credential changed",
+	) || calls != 2 {
+		t.Fatalf("CountTokens accepted a changed wire credential: err=%v, dispatches=%d", err, calls)
+	}
+	modelOverride := NewKimiExecutor(
+		&config.Config{
+			Payload: config.PayloadConfig{
+				Override: []config.PayloadRule{
+					{
+						Models: []config.PayloadModelRule{{Name: "kimi-for-coding", Protocol: "claude"}},
+						Params: map[string]any{"model": "different-wire-model"},
+					},
+				},
+			},
+		},
+	)
+	_, err = modelOverride.CountTokens(ctx, auth, req, opts)
+	if statusErrCode(err) != http.StatusBadRequest || !strings.Contains(err.Error(), "model changed") || calls != 2 {
+		t.Fatalf("CountTokens accepted a changed wire model: err=%v, dispatches=%d", err, calls)
+	}
+	redirect = true
+	_, err = executor.CountTokens(ctx, auth, req, opts)
+	if statusErrCode(err) != http.StatusTemporaryRedirect || calls != 3 {
+		t.Fatalf("CountTokens followed a different endpoint: err=%v, dispatches=%d", err, calls)
 	}
 }
 
@@ -1031,7 +1570,10 @@ func TestNormalizeKimiToolsInlinesLocalRefs(t *testing.T) {
 		"\"entry\":{\"type\":\"string\"}},\"properties\":{\"value\":{\"$ref\":\"#/$defs/entry\"}}}}],\n\t\t\"" +
 		"functions\":[{\"name\":\"legacy\",\"parameters\":{\"definitions\":{\"entry\":{\"type\":\"integer\"}}" +
 		",\"properties\":{\"value\":{\"$ref\":\"#/definitions/entry\"}}}}]\n\t}"))
-	out := normalizeKimiTools(body)
+	out, err := normalizeKimiTools(body)
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, path := range []string{"tools.0.parameters", "functions.0.parameters"} {
 		schema := gjson.GetBytes(out, path)
 		if got := schema.Get("type").String(); got != "object" {

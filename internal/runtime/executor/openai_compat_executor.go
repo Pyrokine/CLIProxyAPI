@@ -1,11 +1,9 @@
 package executor
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"mime"
@@ -17,7 +15,6 @@ import (
 	"time"
 
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/config"
-	"github.com/Pyrokine/CLIProxyAPI/v6/internal/logging"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/runtime/executor/helps"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/thinking"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/util"
@@ -53,6 +50,11 @@ func NewOpenAICompatExecutor(provider string, cfg *config.Config) *OpenAICompatE
 
 // Identifier implements cliproxyauth.ProviderExecutor.
 func (e *OpenAICompatExecutor) Identifier() string { return e.provider }
+
+// UsesConfig reports whether the executor holds the supplied configuration snapshot.
+func (e *OpenAICompatExecutor) UsesConfig(cfg *config.Config) bool {
+	return e != nil && e.cfg == cfg
+}
 
 // PrepareRequest injects OpenAI-compatible credentials into the outgoing HTTP request.
 func (e *OpenAICompatExecutor) PrepareRequest(req *http.Request, auth *cliproxyauth.Auth) error {
@@ -116,6 +118,13 @@ func (e *OpenAICompatExecutor) Execute(
 		err = statusErr{code: http.StatusUnauthorized, msg: "missing provider baseURL"}
 		return
 	}
+	if opts.Stream {
+		reporter.markStream()
+	}
+	compaction, err := e.prepareCompaction(ctx, auth, &req, &opts, baseModel)
+	if err != nil {
+		return resp, err
+	}
 
 	from := opts.SourceFormat
 	to := sdktranslator.FromString("openai")
@@ -169,28 +178,32 @@ func (e *OpenAICompatExecutor) Execute(
 		translated = helps.SetBoolIfDifferent(translated, "stream", true)
 		translated = helps.SetBoolIfDifferent(translated, "stream_options.include_usage", true)
 	}
-	translated, cacheFields := applyPayloadConfigWithRequestTracked(
+	claudeToolReasoning := openAICompatClaudeToolReasoningPaths(translated, from, to, isCompat)
+	trackedPaths := append([]string{"prompt_cache_key"}, claudeToolReasoning...)
+	translated, touched := applyPayloadConfigWithRequestTracked(
 		e.cfg, baseModel, to.String(), from.String(), "", translated, originalTranslated,
-		requestedModel, payloadRequestPath(opts), opts.Headers, e.Identifier(), "prompt_cache_key",
+		requestedModel, payloadRequestPath(opts), opts.Headers, e.Identifier(), trackedPaths...,
 	)
 
-	if err := bindFinalModelContext(&req, auth, opts, gjson.GetBytes(translated, "model").String()); err != nil {
+	finalModel := gjson.GetBytes(translated, "model").String()
+	translated = fillOpenAICompatClaudeToolReasoning(translated, claudeToolReasoning, touched, baseModel, finalModel)
+	if err := bindFinalModelContext(&req, auth, opts, finalModel); err != nil {
 		return resp, err
 	}
-	if opts.Alt != "responses/compact" && !cacheFields["prompt_cache_key"] {
-		translated = e.applyPromptCacheKey(
-			auth, from, gjson.GetBytes(translated, "model").String(), req, opts, translated, ctx,
-		)
+	translated, err = compaction.finalizeRequest(translated, clineNonstream)
+	if err != nil {
+		return resp, err
+	}
+	if opts.Alt != "responses/compact" && !touched["prompt_cache_key"] {
+		translated = e.applyPromptCacheKey(auth, from, finalModel, req, opts, translated, ctx)
 	}
 	if opts.Alt == "responses/compact" {
 		if updated, errDelete := sjson.DeleteBytes(translated, "stream"); errDelete == nil {
 			translated = updated
 		}
 		translated = sanitizeOpenAIResponsesReasoningEncryptedContent(
-			ctx,
-			"openai-compatible compact",
-			translated,
-			isCompat,
+			ctx, "openai-compatible compact", translated,
+			helps.APIKeyModelIsCompat(req) && strings.EqualFold(finalModel, baseModel),
 		)
 	}
 	reporter.setTranslatedReasoningEffort(translated, to.String())
@@ -227,21 +240,10 @@ func (e *OpenAICompatExecutor) Execute(
 		recordAPIResponseError(ctx, e.cfg, err, httpResp)
 		return resp, err
 	}
-	defer func() {
-		if errClose := httpResp.Body.Close(); errClose != nil {
-			log.Errorf("openai compat executor: close response body error: %v", errClose)
-		}
-	}()
+	defer closeOpenAICompatBody(httpResp.Body)
 	recordAPIResponseMetadata(ctx, e.cfg, httpResp.StatusCode, httpResp.Header.Clone(), httpResp)
 	if httpResp.StatusCode < 200 || httpResp.StatusCode >= 300 {
-		b, _ := io.ReadAll(io.LimitReader(httpResp.Body, 50<<20))
-		appendAPIResponseChunk(ctx, e.cfg, b)
-		logWithRequestID(ctx).Debugf(
-			"request error, error status: %d, error message: %s", httpResp.StatusCode,
-			summarizeErrorBody(httpResp.Header.Get("Content-Type"), b),
-		)
-		err = openAICompatStatusError(httpResp.StatusCode, b, httpResp.Header)
-		return resp, err
+		return resp, e.readHTTPError(ctx, httpResp)
 	}
 	var body []byte
 	if clineNonstream {
@@ -253,13 +255,19 @@ func (e *OpenAICompatExecutor) Execute(
 			return resp, err
 		}
 	} else {
-		body, err = io.ReadAll(io.LimitReader(httpResp.Body, 50<<20))
+		body, err = e.readResponseBody(ctx, httpResp)
+		if err == nil {
+			err = openAICompatJSONError(body, httpResp.Header)
+			if err != nil {
+				recordAPIResponseError(ctx, e.cfg, err)
+			}
+		}
 		if err != nil {
-			err = markResponseStarted(err)
-			recordAPIResponseError(ctx, e.cfg, err)
+			var observed streamUsageBuffer
+			observeOpenAICompatUsage(&observed, reporter, body)
+			reporter.publishFailureWithDetail(ctx, observed.detail, err)
 			return resp, err
 		}
-		appendAPIResponseChunk(ctx, e.cfg, body)
 	}
 	observeResponseTokenEvent(ctx, body)
 	reporter.observeResponseModel(body)
@@ -281,11 +289,21 @@ func (e *OpenAICompatExecutor) Execute(
 		reporter.publishFailureWithDetail(ctx, parseOpenAIUsage(body), errTranslate)
 		return resp, errTranslate
 	}
+	localSummary := compaction != nil && compaction.summary
+	if localSummary {
+		out, err = compaction.buildResponse(out, body)
+		if err != nil {
+			err = openAICompatResponseFailure(
+				statusErr{code: http.StatusBadGateway, msg: err.Error()}, cliproxyexecutor.ExecutionOutcomeFailed,
+			)
+			recordAPIResponseError(ctx, e.cfg, err)
+			reporter.publishFailureWithDetail(ctx, parseOpenAIUsage(body), err)
+			return resp, err
+		}
+	}
 	reporter.publish(ctx, parseOpenAIUsage(body))
-	// Ensure we at least record the request even if upstream doesn't return usage
-	reporter.ensurePublished(ctx)
 	responseHeaders := httpResp.Header.Clone()
-	if clineNonstream {
+	if clineNonstream || localSummary {
 		if responseHeaders == nil {
 			responseHeaders = make(http.Header)
 		}
@@ -368,27 +386,25 @@ func (e *OpenAICompatExecutor) executeImages(
 		recordAPIResponseError(ctx, e.cfg, err, httpResp)
 		return resp, err
 	}
-	defer func() {
-		if errClose := httpResp.Body.Close(); errClose != nil {
-			log.Errorf("openai compat executor: close response body error: %v", errClose)
-		}
-	}()
+	defer closeOpenAICompatBody(httpResp.Body)
 	recordAPIResponseMetadata(ctx, e.cfg, httpResp.StatusCode, httpResp.Header.Clone(), httpResp)
 
-	body, errRead := io.ReadAll(io.LimitReader(httpResp.Body, 50<<20))
-	if errRead != nil {
-		err = markResponseStarted(errRead)
-		recordAPIResponseError(ctx, e.cfg, err)
-		return resp, err
-	}
-	appendAPIResponseChunk(ctx, e.cfg, body)
-
 	if httpResp.StatusCode < 200 || httpResp.StatusCode >= 300 {
-		logWithRequestID(ctx).Debugf(
-			"request error, error status: %d, error message: %s", httpResp.StatusCode,
-			summarizeErrorBody(httpResp.Header.Get("Content-Type"), body),
-		)
-		err = openAICompatStatusError(httpResp.StatusCode, body, httpResp.Header)
+		return resp, e.readHTTPError(ctx, httpResp)
+	}
+	body, err := e.readResponseBody(ctx, httpResp)
+	if err == nil {
+		err = openAICompatJSONError(body, httpResp.Header)
+		if err != nil {
+			recordAPIResponseError(ctx, e.cfg, err)
+		}
+	}
+	if err != nil {
+		if json.Valid(body) {
+			var observed streamUsageBuffer
+			observeOpenAICompatUsage(&observed, reporter, body)
+			reporter.publishFailureWithDetail(ctx, observed.detail, err)
+		}
 		return resp, err
 	}
 
@@ -410,10 +426,15 @@ func (e *OpenAICompatExecutor) ExecuteStream(
 	if endpointPath := openAICompatImageEndpointPath(opts); endpointPath != "" {
 		return e.executeImagesStream(ctx, auth, req, opts, endpointPath)
 	}
+	if openAICompatCompactionTrigger(req, opts) {
+		opts.Stream = true
+		return e.executeCompactionStream(ctx, auth, req, opts)
+	}
 
 	baseModel := thinking.ParseSuffix(req.Model).ModelName
 
 	reporter := newUsageReporter(ctx, e, baseModel, auth)
+	reporter.markStream()
 	ctx = reporter.withContext(ctx)
 	defer reporter.trackFailure(ctx, &err)
 
@@ -422,9 +443,12 @@ func (e *OpenAICompatExecutor) ExecuteStream(
 		err = statusErr{code: http.StatusUnauthorized, msg: "missing provider baseURL"}
 		return nil, err
 	}
+	compaction, err := e.prepareCompaction(ctx, auth, &req, &opts, baseModel)
+	if err != nil {
+		return nil, err
+	}
 
 	from := opts.SourceFormat
-	responseFormat := cliproxyexecutor.ResponseFormatOrSource(opts)
 	to := sdktranslator.FromString("openai")
 	isCompat := helps.APIKeyModelIsCompat(req)
 	originalPayloadSource := req.Payload
@@ -466,18 +490,24 @@ func (e *OpenAICompatExecutor) ExecuteStream(
 	if err != nil {
 		return nil, err
 	}
-	translated, cacheFields := applyPayloadConfigWithRequestTracked(
+	claudeToolReasoning := openAICompatClaudeToolReasoningPaths(translated, from, to, isCompat)
+	trackedPaths := append([]string{"prompt_cache_key"}, claudeToolReasoning...)
+	translated, touched := applyPayloadConfigWithRequestTracked(
 		e.cfg, baseModel, to.String(), from.String(), "", translated, originalTranslated,
-		requestedModel, payloadRequestPath(opts), opts.Headers, e.Identifier(), "prompt_cache_key",
+		requestedModel, payloadRequestPath(opts), opts.Headers, e.Identifier(), trackedPaths...,
 	)
 
-	if err := bindFinalModelContext(&req, auth, opts, gjson.GetBytes(translated, "model").String()); err != nil {
+	finalModel := gjson.GetBytes(translated, "model").String()
+	translated = fillOpenAICompatClaudeToolReasoning(translated, claudeToolReasoning, touched, baseModel, finalModel)
+	if err := bindFinalModelContext(&req, auth, opts, finalModel); err != nil {
 		return nil, err
 	}
-	if opts.Alt != "responses/compact" && !cacheFields["prompt_cache_key"] {
-		translated = e.applyPromptCacheKey(
-			auth, from, gjson.GetBytes(translated, "model").String(), req, opts, translated, ctx,
-		)
+	translated, err = compaction.finalizeRequest(translated, false)
+	if err != nil {
+		return nil, err
+	}
+	if opts.Alt != "responses/compact" && !touched["prompt_cache_key"] {
+		translated = e.applyPromptCacheKey(auth, from, finalModel, req, opts, translated, ctx)
 	}
 
 	reporter.setTranslatedReasoningEffort(translated, to.String())
@@ -511,179 +541,47 @@ func (e *OpenAICompatExecutor) ExecuteStream(
 	}
 	recordAPIResponseMetadata(ctx, e.cfg, httpResp.StatusCode, httpResp.Header.Clone(), httpResp)
 	if httpResp.StatusCode < 200 || httpResp.StatusCode >= 300 {
-		b, _ := io.ReadAll(io.LimitReader(httpResp.Body, 50<<20))
-		appendAPIResponseChunk(ctx, e.cfg, b)
-		logWithRequestID(ctx).Debugf(
-			"request error, error status: %d, error message: %s", httpResp.StatusCode,
-			summarizeErrorBody(httpResp.Header.Get("Content-Type"), b),
-		)
-		if errClose := httpResp.Body.Close(); errClose != nil {
-			log.Errorf("openai compat executor: close response body error: %v", errClose)
-		}
-		err = openAICompatStatusError(httpResp.StatusCode, b, httpResp.Header)
-		return nil, err
+		defer closeOpenAICompatBody(httpResp.Body)
+		return nil, e.readHTTPError(ctx, httpResp)
 	}
 	out := make(chan cliproxyexecutor.StreamChunk)
-	go func() {
-		defer close(out)
-		var streamUsage streamUsageBuffer
-		terminalDelivered := false
-		defer func() {
-			publishCtx := ctx
-			if terminalDelivered && errors.Is(ctx.Err(), context.Canceled) {
-				publishCtx = context.WithoutCancel(ctx)
-			}
-			streamUsage.publish(publishCtx, reporter)
-			reporter.ensurePublished(publishCtx)
-			if errClose := httpResp.Body.Close(); errClose != nil {
-				log.Errorf("openai compat executor: close response body error: %v", errClose)
-			}
-		}()
-		scanner := bufio.NewScanner(httpResp.Body)
-		scanner.Split(scanSSEFrame)
-		scanner.Buffer(nil, 52_428_800) // 50MB
-		var param any
-		inputTokensHandled := from != sdktranslator.FormatClaude || responseFormat != sdktranslator.FormatClaude
-		sourceDone := false
-		publishStreamError := func(streamErr error) {
-			recordAPIResponseError(ctx, e.cfg, streamErr)
-			reporter.publishFailureWithDetail(ctx, streamUsage.detail, streamErr)
-			_ = sendStreamChunk(ctx, out, cliproxyexecutor.StreamChunk{Err: streamErr})
-		}
-		sendTranslated := func(data []byte) bool {
-			if isOpenAICompatTokenEvent(data) {
-				logging.MarkFirstResponseToken(ctx)
-			}
-			chunks := sdktranslator.TranslateStream(
-				ctx, to, responseFormat, req.Model, opts.OriginalRequest, translated, data, &param,
-			)
-			chunks = estimateClaudeStreamInputTokens(ctx, chunks, opts.OriginalRequest, &inputTokensHandled)
-			if errTranslate := sdktranslator.ResponseTranslationError(&param); errTranslate != nil {
-				publishStreamError(errTranslate)
-				return false
-			}
-			for _, chunk := range chunks {
-				if !sendStreamChunk(ctx, out, cliproxyexecutor.StreamChunk{Payload: chunk}) {
-					if errStream := scannerOrContextError(ctx, scanner); errStream != nil &&
-						!(terminalDelivered && errors.Is(errStream, context.Canceled)) {
-						recordAPIResponseError(ctx, e.cfg, errStream)
-						reporter.publishFailure(ctx, errStream)
-					}
-					return false
-				}
-				if responseFormat == sdktranslator.FormatOpenAIResponse {
-					for line := range bytes.SplitSeq(chunk, []byte("\n")) {
-						switch gjson.GetBytes(jsonPayload(line), "type").String() {
-						case "response.completed", "response.incomplete":
-							terminalDelivered = true
-						}
-					}
-				}
-			}
-			return true
-		}
-		for scanner.Scan() {
-			frame := scanner.Bytes()
-			appendAPIResponseChunk(ctx, e.cfg, frame)
-			data, hasData, valid := sseDataPayload(frame)
-			if !hasData {
-				for line := range bytes.SplitSeq(frame, []byte("\n")) {
-					trimmed := bytes.TrimSpace(line)
-					if bytes.HasPrefix(trimmed, []byte("{")) || bytes.HasPrefix(trimmed, []byte("[")) {
-						publishStreamError(statusErr{code: http.StatusBadGateway, msg: string(trimmed)})
-						return
-					}
-				}
-				continue
-			}
-			if len(data) == 0 {
-				continue
-			}
-			if !valid {
-				message := "invalid upstream SSE JSON payload"
-				if bytes.HasSuffix(bytes.TrimSpace(data), []byte("[DONE]")) {
-					message = "incomplete data before [DONE]"
-				} else {
-					var incomplete json.RawMessage
-					if decodeErr := json.NewDecoder(bytes.NewReader(data)).Decode(&incomplete); errors.Is(
-						decodeErr, io.ErrUnexpectedEOF,
-					) {
-						message = "incomplete SSE data frame"
-					}
-				}
-				publishStreamError(statusErr{code: http.StatusBadGateway, msg: message})
-				return
-			}
-			errorEvent := false
-			for line := range bytes.SplitSeq(frame, []byte("\n")) {
-				line = bytes.TrimSpace(line)
-				if bytes.HasPrefix(line, []byte("event:")) && bytes.Equal(
-					bytes.TrimSpace(line[len("event:"):]), []byte("error"),
-				) {
-					errorEvent = true
-				}
-			}
-			root := gjson.ParseBytes(data)
-			switch root.Get("type").String() {
-			case "error", "response.error", "response.failed":
-				errorEvent = true
-			}
-			if errorEvent && bytes.Equal(data, []byte("[DONE]")) {
-				publishStreamError(
-					statusErr{
-						code: http.StatusBadGateway, msg: "upstream error event ended before [DONE]",
-					},
-				)
-				return
-			}
-			if node := root.Get("error"); errorEvent || (node.Exists() && node.Type != gjson.Null) {
-				publishStreamError(openAICompatStatusError(http.StatusBadGateway, data, httpResp.Header))
-				return
-			}
-			observeResponseTokenEvent(ctx, data)
-			reporter.observeResponseModel(data)
-			streamUsage.observeOpenAIStream(data)
-			if bytes.Equal(data, []byte("[DONE]")) {
-				sourceDone = true
-			}
-			if !sendTranslated(encodeSSEDataFrame(data)) {
-				return
-			}
-			if sourceDone {
-				if responseFormat != sdktranslator.FormatOpenAIResponse {
-					terminalDelivered = true
-				}
-				break
-			}
-		}
-		if errScan := markResponseStarted(scanner.Err()); errScan != nil && !terminalDelivered {
-			publishStreamError(errScan)
-			return
-		}
-		if errContext := ctx.Err(); errContext != nil && !terminalDelivered {
-			publishStreamError(markResponseStarted(errContext))
-			return
-		}
-		if responseFormat != sdktranslator.FormatOpenAIResponse || terminalDelivered {
-			return
-		}
-		if !sourceDone && ctx.Err() == nil {
-			if state, ok := param.(interface{ CanFinalizeResponseStream() bool }); ok &&
-				state.CanFinalizeResponseStream() {
-				if !sendTranslated([]byte("data: [DONE]")) {
-					return
-				}
-			}
-		}
-		if !terminalDelivered {
-			publishStreamError(
-				statusErr{
-					code: http.StatusBadGateway, msg: "upstream stream closed before a completed response",
-				},
-			)
-		}
-	}()
+	go e.forwardChatStream(ctx, httpResp, out, req, opts, translated, reporter)
 	return &cliproxyexecutor.StreamResult{Headers: httpResp.Header.Clone(), Chunks: out}, nil
+}
+
+func openAICompatClaudeToolReasoningPaths(payload []byte, from, to sdktranslator.Format, compatible bool) []string {
+	if !compatible || from != sdktranslator.FormatClaude || to != sdktranslator.FormatOpenAI {
+		return nil
+	}
+	var paths []string
+	for index, message := range gjson.GetBytes(payload, "messages").Array() {
+		if message.Get("role").String() == "assistant" && message.Get("tool_calls.#").Int() > 0 &&
+			!message.Get("reasoning_content").Exists() {
+			paths = append(paths, fmt.Sprintf("messages.%d.reasoning_content", index))
+		}
+	}
+	return paths
+}
+
+func fillOpenAICompatClaudeToolReasoning(
+	payload []byte,
+	paths []string,
+	touched map[string]bool,
+	selectedModel, finalModel string,
+) []byte {
+	if len(paths) == 0 || !strings.EqualFold(selectedModel, finalModel) {
+		return payload
+	}
+	effort := thinking.ExtractTranslatedReasoningEffort(payload, "openai")
+	if effort == "" || effort == "none" {
+		return payload
+	}
+	for _, path := range paths {
+		if !touched[path] {
+			payload = helps.SetStringIfDifferent(payload, path, " ")
+		}
+	}
+	return payload
 }
 
 func isOpenAICompatTokenEvent(payload []byte) bool {
@@ -730,6 +628,7 @@ func (e *OpenAICompatExecutor) executeImagesStream(
 	baseModel := thinking.ParseSuffix(req.Model).ModelName
 
 	reporter := newUsageReporter(ctx, e, baseModel, auth)
+	reporter.markStream()
 	ctx = reporter.withContext(ctx)
 	defer reporter.trackFailure(ctx, &err)
 
@@ -796,58 +695,12 @@ func (e *OpenAICompatExecutor) executeImagesStream(
 	recordAPIResponseMetadata(ctx, e.cfg, httpResp.StatusCode, httpResp.Header.Clone(), httpResp)
 
 	if httpResp.StatusCode < 200 || httpResp.StatusCode >= 300 {
-		body, errRead := io.ReadAll(io.LimitReader(httpResp.Body, 50<<20))
-		if errClose := httpResp.Body.Close(); errClose != nil {
-			log.Errorf("openai compat executor: close response body error: %v", errClose)
-		}
-		if errRead != nil {
-			errRead = markResponseStarted(errRead)
-			recordAPIResponseError(ctx, e.cfg, errRead)
-			return nil, errRead
-		}
-		appendAPIResponseChunk(ctx, e.cfg, body)
-		logWithRequestID(ctx).Debugf(
-			"request error, error status: %d, error message: %s", httpResp.StatusCode,
-			summarizeErrorBody(httpResp.Header.Get("Content-Type"), body),
-		)
-		return nil, openAICompatStatusError(httpResp.StatusCode, body, httpResp.Header)
+		defer closeOpenAICompatBody(httpResp.Body)
+		return nil, e.readHTTPError(ctx, httpResp)
 	}
 
 	out := make(chan cliproxyexecutor.StreamChunk)
-	go func() {
-		defer close(out)
-		streamUsage := streamUsageBuffer{modelReporter: reporter}
-		defer func() {
-			streamUsage.flushOpenAIStream()
-			streamUsage.publish(ctx, reporter)
-			reporter.ensurePublished(ctx)
-			if errClose := httpResp.Body.Close(); errClose != nil {
-				log.Errorf("openai compat executor: close response body error: %v", errClose)
-			}
-		}()
-		buffer := make([]byte, 32*1024)
-		for {
-			n, errRead := httpResp.Body.Read(buffer)
-			if n > 0 {
-				chunk := bytes.Clone(buffer[:n])
-				appendAPIResponseChunk(ctx, e.cfg, chunk)
-				streamUsage.observeOpenAIStreamChunk(chunk)
-				if !sendStreamChunk(ctx, out, cliproxyexecutor.StreamChunk{Payload: chunk}) {
-					return
-				}
-			}
-			if errRead != nil {
-				if errRead != io.EOF {
-					errRead = markResponseStarted(errRead)
-					streamUsage.flushOpenAIStream()
-					recordAPIResponseError(ctx, e.cfg, errRead)
-					reporter.publishFailureWithDetail(ctx, streamUsage.detail, errRead)
-					_ = sendStreamChunk(ctx, out, cliproxyexecutor.StreamChunk{Err: errRead})
-				}
-				return
-			}
-		}
-	}()
+	go e.forwardImageStream(ctx, httpResp, out, reporter)
 	return &cliproxyexecutor.StreamResult{Headers: httpResp.Header.Clone(), Chunks: out}, nil
 }
 
@@ -858,10 +711,15 @@ func (e *OpenAICompatExecutor) CountTokens(
 	opts cliproxyexecutor.Options,
 ) (cliproxyexecutor.Response, error) {
 	baseModel := thinking.ParseSuffix(req.Model).ModelName
+	opts.OriginalRequest = originalRequestPayload(req, opts)
+	compaction, err := e.prepareCompaction(ctx, auth, &req, &opts, baseModel)
+	if err != nil {
+		return cliproxyexecutor.Response{}, err
+	}
 
 	from := opts.SourceFormat
-	to := sdktranslator.FromString("openai")
-	originalPayloadSource := originalRequestPayload(req, opts)
+	to := sdktranslator.FormatOpenAI
+	originalPayloadSource := opts.OriginalRequest
 	originalTranslated, translated, err := helps.TranslateRequestPairWithAPIKeyModelCompatibilityChecked(
 		ctx, opts.Headers, e.cfg, from, to, baseModel, originalPayloadSource, req.Payload, false,
 		helps.APIKeyModelIsCompat(req), &req,
@@ -870,8 +728,6 @@ func (e *OpenAICompatExecutor) CountTokens(
 		return cliproxyexecutor.Response{}, err
 	}
 
-	modelForCounting := baseModel
-
 	translated, err = helps.ApplyThinkingWithSourcePayload(
 		translated, req.Payload, originalPayloadSource, req.Model, from.String(), to.String(), e.Identifier(), req,
 	)
@@ -879,15 +735,24 @@ func (e *OpenAICompatExecutor) CountTokens(
 		return cliproxyexecutor.Response{}, err
 	}
 
-	translated = applyPayloadConfigWithRequest(
+	claudeToolReasoning := openAICompatClaudeToolReasoningPaths(translated, from, to, helps.APIKeyModelIsCompat(req))
+	translated, touched := applyPayloadConfigWithRequestTracked(
 		e.cfg, baseModel, to.String(), from.String(), "", translated, originalTranslated,
 		payloadRequestedModel(opts, req.Model), payloadRequestPath(opts), opts.Headers, e.Identifier(),
+		claudeToolReasoning...,
 	)
 
-	if err := bindFinalModelContext(&req, auth, opts, gjson.GetBytes(translated, "model").String()); err != nil {
+	modelForCounting := gjson.GetBytes(translated, "model").String()
+	translated = fillOpenAICompatClaudeToolReasoning(
+		translated, claudeToolReasoning, touched, baseModel, modelForCounting,
+	)
+	if err := bindFinalModelContext(&req, auth, opts, modelForCounting); err != nil {
 		return cliproxyexecutor.Response{}, err
 	}
-
+	translated, err = compaction.finalizeRequest(translated, false)
+	if err != nil {
+		return cliproxyexecutor.Response{}, err
+	}
 	enc, err := tokenizerForModel(modelForCounting)
 	if err != nil {
 		return cliproxyexecutor.Response{}, fmt.Errorf("openai compat executor: tokenizer init failed: %w", err)
@@ -1125,16 +990,10 @@ func (e *OpenAICompatExecutor) applyPromptCacheKey(
 	}
 
 	for _, payload := range [][]byte{req.Payload, opts.OriginalRequest, translated} {
-		if promptCacheKey := strings.TrimSpace(
-			gjson.GetBytes(
-				payload, "prompt_cache_key",
-			).String(),
-		); promptCacheKey != "" {
-			updated, errSet := sjson.SetBytes(translated, "prompt_cache_key", promptCacheKey)
-			if errSet == nil {
-				return updated
+		if key := gjson.GetBytes(payload, "prompt_cache_key"); key.Type == gjson.String {
+			if value := strings.TrimSpace(key.String()); value != "" {
+				return helps.SetStringIfDifferent(translated, "prompt_cache_key", value)
 			}
-			return translated
 		}
 	}
 

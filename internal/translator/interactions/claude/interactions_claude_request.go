@@ -87,10 +87,20 @@ func copyClaudeSystemToInteractions(out []byte, root gjson.Result) []byte {
 }
 
 func copyClaudeGenerationConfigToInteractions(out []byte, root gjson.Result) []byte {
-	out = copyClaudeJSONField(out, root, "max_tokens", "generation_config.max_output_tokens")
+	if value := translatorcommon.ClaudeMaxTokensRaw(root.Get("max_tokens")); value != "" {
+		out, _ = sjson.SetRawBytes(out, "generation_config.max_output_tokens", []byte(value))
+	}
 	out = copyClaudeJSONField(out, root, "temperature", "generation_config.temperature")
 	out = copyClaudeJSONField(out, root, "top_p", "generation_config.top_p")
-	out = copyClaudeJSONField(out, root, "stop_sequences", "generation_config.stop_sequences")
+	if values := translatorcommon.ClaudeStopSequences(root.Get("stop_sequences")); len(values) > 0 {
+		out, _ = sjson.SetBytes(out, "generation_config.stop_sequences", values)
+	}
+	if schema := translatorcommon.ClaudeOutputJSONSchema(root.Get("output_config.format")); schema.Exists() {
+		format, _ := sjson.SetRawBytes(
+			[]byte(`{"type":"text","mime_type":"application/json"}`), "schema", []byte(schema.Raw),
+		)
+		out, _ = sjson.SetRawBytes(out, "response_format", format)
+	}
 	out = copyClaudeThinkingToInteractions(out, root)
 	return copyClaudeToolChoiceToInteractions(out, root.Get("tool_choice"))
 }
@@ -329,6 +339,10 @@ func appendClaudeMessageToInteractions(
 }
 
 func claudeMediaPartToInteractions(part gjson.Result, partType string) ([]byte, bool) {
+	if text, ok := translatorcommon.ClaudeDocumentText(part); ok {
+		out, _ := sjson.SetBytes([]byte(`{"type":"text"}`), "text", text)
+		return out, true
+	}
 	source := part.Get("source")
 	if sourceType := source.Get("type").String(); sourceType != "" && sourceType != "base64" {
 		return nil, false

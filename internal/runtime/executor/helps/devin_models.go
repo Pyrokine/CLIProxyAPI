@@ -57,7 +57,7 @@ func normalizeThinkingLevel(level string, budgetTokens int) string {
 	case "none", "off", "disabled", "0":
 		return "none"
 	case "auto", "adaptive", "-1":
-		return "high"
+		return "auto"
 	}
 	if parsed, err := strconv.Atoi(normalized); err == nil && parsed > 0 {
 		budgetTokens = parsed
@@ -124,7 +124,18 @@ func ResolveDevinChatModel(rawModel string, thinkingLevel string, budgetTokens i
 		canonicalBase = "gemini-3-8-flash"
 	}
 
-	effort := normalizeThinkingLevel(thinkingLevel, budgetTokens)
+	rawEffort := strings.ToLower(strings.TrimSpace(thinkingLevel))
+	fast := rawEffort == "fast"
+	if canonicalBase == "claude-opus-5-5" || canonicalBase == "swe-2-lightning" {
+		if level, ok := strings.CutSuffix(rawEffort, "-fast"); ok && devinLevelIndex(level) >= 0 {
+			rawEffort, fast = level, true
+		}
+	}
+	effort := normalizeThinkingLevel(rawEffort, budgetTokens)
+	automatic := effort == "auto"
+	if automatic {
+		effort = "medium"
+	}
 	legacyID := strings.ReplaceAll(canonicalBase, "-", "_")
 	switch legacyID {
 	case "model_gpt_5_2":
@@ -186,7 +197,26 @@ func ResolveDevinChatModel(rawModel string, thinkingLevel string, budgetTokens i
 		return "MODEL_PRIVATE_2", modelInfo, nil
 	}
 
+	var allowedLevels []string
+	if modelInfo.Thinking != nil {
+		allowedLevels = modelInfo.Thinking.Levels
+	}
+	if automatic && len(allowedLevels) != 0 {
+		effort = clampDevinEffort(effort, allowedLevels, selectDefaultDevinEffort(canonicalBase, allowedLevels))
+	}
+
 	switch canonicalBase {
+	case "swe-2-lightning":
+		if uidEffort != "" && strings.HasSuffix(strings.ToLower(manualUID), "-lightning") {
+			if !containsDevinLevel(allowedLevels, uidEffort) {
+				return "", nil, fmt.Errorf("unknown Devin model %q", rawModel)
+			}
+			effort = uidEffort
+		}
+		if len(allowedLevels) != 0 {
+			level := clampDevinEffort(effort, allowedLevels, selectDefaultDevinEffort(canonicalBase, allowedLevels))
+			return "swe-2-" + level + "-lightning", modelInfo, nil
+		}
 	case "swe-1-6":
 		if effort == "fast" {
 			return canonicalBase + "-fast", modelInfo, nil
@@ -212,10 +242,6 @@ func ResolveDevinChatModel(rawModel string, thinkingLevel string, budgetTokens i
 		return uid, modelInfo, nil
 	}
 
-	allowedLevels := []string(nil)
-	if modelInfo.Thinking != nil {
-		allowedLevels = modelInfo.Thinking.Levels
-	}
 	if len(allowedLevels) == 0 {
 		return canonicalBase, modelInfo, nil
 	}
@@ -229,12 +255,26 @@ func ResolveDevinChatModel(rawModel string, thinkingLevel string, budgetTokens i
 	if priority {
 		uid += "-priority"
 	}
+	if canonicalBase == "claude-opus-5-5" && fast {
+		uid += "-fast"
+	}
 	return uid, modelInfo, nil
 }
 
 func splitDevinModelSuffix(model string) (string, string, bool, bool) {
 	trimmed := strings.TrimSpace(model)
 	lower := strings.ToLower(trimmed)
+	if middle, ok := strings.CutPrefix(lower, "swe-2-"); ok {
+		if level, ok := strings.CutSuffix(middle, "-lightning"); ok &&
+			(devinLevelIndex(level) >= 0 || level == "none") {
+			return "swe-2-lightning", level, false, true
+		}
+	}
+	if suffix, ok := strings.CutPrefix(lower, "claude-opus-5-5-"); ok {
+		if level, ok := strings.CutSuffix(suffix, "-fast"); ok && devinLevelIndex(level) >= 0 {
+			return "claude-opus-5-5", suffix, false, true
+		}
+	}
 	switch lower {
 	case "glm-5-2-none-1m":
 		return "glm-5-2-1m", "none", false, true

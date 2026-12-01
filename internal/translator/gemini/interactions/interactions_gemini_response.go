@@ -14,16 +14,24 @@ import (
 	"github.com/tidwall/sjson"
 )
 
+// Match the native Interactions stream frame limit across all open calls.
+const maxInteractionsGeminiBufferedArguments = 50 << 20
+
 type interactionsToGeminiStreamState struct {
+	ID                    string
+	Model                 string
+	ServiceTier           string
+	Completed             bool
+	FunctionSteps         map[int]*interactionsGeminiFunctionStep // nil marks a stopped or rejected index.
+	BufferedArgumentBytes int
+}
+
+type interactionsGeminiFunctionStep struct {
+	Name           string
 	ID             string
-	Model          string
-	ServiceTier    string
-	Completed      bool
-	StepNames      map[int]string
-	StepIDs        map[int]string
-	StepTypes      map[int]string
-	StepSignatures map[int]string
-	StepArguments  map[int]*strings.Builder
+	Signature      string
+	Arguments      strings.Builder
+	InlineSnapshot bool
 }
 
 func convertGeminiResponseToInteractions(
@@ -62,7 +70,6 @@ func convertInteractionsResponseToGemini(
 		*param = &interactionsToGeminiStreamState{Model: modelName}
 	}
 	st := (*param).(*interactionsToGeminiStreamState)
-	st.ensureMaps()
 	return convertInteractionsEventToGemini(modelName, rawJSON, st)
 }
 
@@ -131,19 +138,27 @@ func convertInteractionsEventToGemini(modelName string, rawJSON []byte, st *inte
 	if !root.Exists() || st.Completed {
 		return nil
 	}
-	switch root.Get("event_type").String() {
+	eventType := root.Get("event_type").String()
+	switch eventType {
 	case "interaction.created":
 		interaction := root.Get("interaction")
 		st.ID = firstNonEmptyInteractionString(st.ID, interaction.Get("id").String())
 		st.Model = firstNonEmptyInteractionString(st.Model, interaction.Get("model").String(), modelName)
-	case "step.start":
-		rememberInteractionsGeminiStep(root, st)
-	case "step.delta":
-		if chunk := interactionsStepDeltaToGeminiChunk(modelName, root, st); len(chunk) > 0 {
-			return [][]byte{chunk}
+	case "step.start", "step.delta", "step.stop":
+		index, err := strconv.Atoi(root.Get("index").Raw)
+		if err != nil || index < 0 {
+			return nil
 		}
-	case "step.stop":
-		if chunk := interactionsStepStopToGeminiChunk(modelName, root, st); len(chunk) > 0 {
+		var chunk []byte
+		switch eventType {
+		case "step.start":
+			rememberInteractionsGeminiStep(index, root.Get("step"), st)
+		case "step.delta":
+			chunk = interactionsStepDeltaToGeminiChunk(modelName, index, root.Get("delta"), st)
+		default: // step.stop
+			chunk = interactionsStepStopToGeminiChunk(modelName, index, st)
+		}
+		if len(chunk) > 0 {
 			return [][]byte{chunk}
 		}
 	case "interaction.completed", "finish":
@@ -154,10 +169,10 @@ func convertInteractionsEventToGemini(modelName string, rawJSON []byte, st *inte
 		chunk := buildInteractionsGeminiChunk(
 			st, modelName, nil, "STOP", translatorcommon.InteractionsUsage(root), true,
 		)
-		st.Completed = true
+		st.finish()
 		return [][]byte{chunk}
 	case "response.failed", "interaction.failed":
-		st.Completed = true
+		st.finish()
 		errNode := root.Get("error")
 		if !errNode.Exists() {
 			errNode = root.Get("interaction.error")
@@ -213,42 +228,73 @@ func interactionsGeminiErrorStatus(code string) (int, string) {
 	}
 }
 
-func rememberInteractionsGeminiStep(root gjson.Result, st *interactionsToGeminiStreamState) {
-	index := int(root.Get("index").Int())
-	step := root.Get("step")
-	st.StepTypes[index] = step.Get("type").String()
-	st.StepNames[index] = step.Get("name").String()
-	st.StepIDs[index] = firstNonEmptyInteractionString(step.Get("call_id").String(), step.Get("id").String())
-	st.StepSignatures[index] = compatibleGeminiInteractionSignature(
-		st.Model,
-		firstNonEmptyInteractionString(
-			step.Get("signature").String(), step.Get("thoughtSignature").String(),
-			step.Get("thought_signature").String(),
-		),
-		st.StepTypes[index] == "function_call",
-	)
-	if st.StepTypes[index] == "function_call" {
-		st.StepArguments[index] = &strings.Builder{}
-		arguments := strings.TrimSpace(step.Get("arguments").String())
-		if arguments != "" && arguments != "{}" {
-			st.StepArguments[index].WriteString(arguments)
+func rememberInteractionsGeminiStep(index int, step gjson.Result, st *interactionsToGeminiStreamState) {
+	if step.Get("type").String() != "function_call" {
+		return
+	}
+	call, tracked := st.FunctionSteps[index]
+	if tracked && call == nil {
+		return
+	}
+	id := firstNonEmptyInteractionString(step.Get("call_id").String(), step.Get("id").String())
+	if !tracked {
+		if st.FunctionSteps == nil {
+			st.FunctionSteps = make(map[int]*interactionsGeminiFunctionStep)
+		}
+		call = &interactionsGeminiFunctionStep{}
+		st.FunctionSteps[index] = call
+	} else if id != "" && call.ID != "" && id != call.ID {
+		return
+	}
+	if call.ID == "" {
+		call.ID = strings.Clone(id)
+	}
+	if call.Name == "" {
+		call.Name = strings.Clone(step.Get("name").String())
+	}
+	if call.Signature == "" {
+		call.Signature = strings.Clone(
+			compatibleGeminiInteractionSignature(
+				st.Model,
+				firstNonEmptyInteractionString(
+					step.Get("signature").String(), step.Get("thoughtSignature").String(),
+					step.Get("thought_signature").String(),
+				),
+				true,
+			),
+		)
+	}
+	if call.Arguments.Len() == 0 {
+		arguments := firstExistingInteractionResult(step, "arguments", "args").String()
+		if strings.TrimSpace(arguments) != "" && st.appendArguments(index, call, arguments) {
+			call.InlineSnapshot = gjson.Valid(arguments) && gjson.Parse(arguments).IsObject()
 		}
 	}
 }
 
 func interactionsStepDeltaToGeminiChunk(
 	modelName string,
-	root gjson.Result,
+	index int,
+	delta gjson.Result,
 	st *interactionsToGeminiStreamState,
 ) []byte {
-	index := int(root.Get("index").Int())
-	delta := root.Get("delta")
 	switch delta.Get("type").String() {
 	case "arguments_delta":
-		if st.StepArguments[index] == nil {
-			st.StepArguments[index] = &strings.Builder{}
+		call := st.FunctionSteps[index]
+		fragment := firstExistingInteractionResult(delta, "arguments", "args").String()
+		if call == nil || fragment == "" {
+			return nil
 		}
-		st.StepArguments[index].WriteString(delta.Get("arguments").String())
+		if call.InlineSnapshot {
+			if strings.TrimSpace(fragment) == "" {
+				return nil
+			}
+			// A delta sequence supplies a new document, not a suffix to an inline snapshot.
+			st.BufferedArgumentBytes -= call.Arguments.Len()
+			call.Arguments.Reset()
+			call.InlineSnapshot = false
+		}
+		st.appendArguments(index, call, fragment)
 		return nil
 	case "text":
 		text := firstNonEmptyInteractionString(delta.Get("text").String(), delta.Get("content.text").String())
@@ -278,7 +324,9 @@ func interactionsStepDeltaToGeminiChunk(
 		if signature == "" {
 			return nil
 		}
-		st.StepSignatures[index] = signature
+		if call := st.FunctionSteps[index]; call != nil && call.Signature == "" {
+			call.Signature = strings.Clone(signature)
+		}
 		part := geminiTextPartJSON("", true)
 		part, _ = sjson.SetBytes(part, "thoughtSignature", signature)
 		return buildInteractionsGeminiChunk(st, modelName, [][]byte{part}, "", gjson.Result{}, false)
@@ -286,33 +334,30 @@ func interactionsStepDeltaToGeminiChunk(
 	return nil
 }
 
-func interactionsStepStopToGeminiChunk(
-	modelName string,
-	root gjson.Result,
-	st *interactionsToGeminiStreamState,
-) []byte {
-	index := int(root.Get("index").Int())
-	defer st.clearStep(index)
-	if st.StepTypes[index] != "function_call" {
+func interactionsStepStopToGeminiChunk(modelName string, index int, st *interactionsToGeminiStreamState) []byte {
+	call := st.FunctionSteps[index]
+	if call == nil {
 		return nil
 	}
-	arguments := "{}"
-	if builder := st.StepArguments[index]; builder != nil && strings.TrimSpace(builder.String()) != "" {
-		arguments = strings.TrimSpace(builder.String())
+	st.closeFunctionStep(index, call)
+	if strings.TrimSpace(call.Name) == "" {
+		return nil
 	}
-	parsedArguments := gjson.Parse(arguments)
-	if !parsedArguments.Exists() || !parsedArguments.IsObject() {
+	arguments := strings.TrimSpace(call.Arguments.String())
+	if arguments != "" && (!gjson.Valid(arguments) || !gjson.Parse(arguments).IsObject()) {
 		return nil
 	}
 	part := []byte(`{"functionCall":{"name":"","args":{}}}`)
-	part, _ = sjson.SetBytes(part, "functionCall.name", st.StepNames[index])
-	if id := st.StepIDs[index]; id != "" {
-		part, _ = sjson.SetBytes(part, "functionCall.id", id)
+	part, _ = sjson.SetBytes(part, "functionCall.name", call.Name)
+	if call.ID != "" {
+		part, _ = sjson.SetBytes(part, "functionCall.id", call.ID)
 	}
-	if signature := st.StepSignatures[index]; signature != "" {
-		part, _ = sjson.SetBytes(part, "thoughtSignature", signature)
+	if call.Signature != "" {
+		part, _ = sjson.SetBytes(part, "thoughtSignature", call.Signature)
 	}
-	part, _ = sjson.SetRawBytes(part, "functionCall.args", []byte(arguments))
+	if arguments != "" {
+		part, _ = sjson.SetRawBytes(part, "functionCall.args", []byte(arguments))
+	}
 	return buildInteractionsGeminiChunk(st, modelName, [][]byte{part}, "", gjson.Result{}, false)
 }
 
@@ -582,28 +627,27 @@ func firstNonEmptyInteractionString(values ...string) string {
 	return ""
 }
 
-func (st *interactionsToGeminiStreamState) clearStep(index int) {
-	delete(st.StepNames, index)
-	delete(st.StepIDs, index)
-	delete(st.StepTypes, index)
-	delete(st.StepSignatures, index)
-	delete(st.StepArguments, index)
+func (st *interactionsToGeminiStreamState) appendArguments(
+	index int,
+	call *interactionsGeminiFunctionStep,
+	fragment string,
+) bool {
+	if len(fragment) > maxInteractionsGeminiBufferedArguments-st.BufferedArgumentBytes {
+		st.closeFunctionStep(index, call)
+		return false
+	}
+	st.BufferedArgumentBytes += len(fragment)
+	call.Arguments.WriteString(fragment)
+	return true
 }
 
-func (st *interactionsToGeminiStreamState) ensureMaps() {
-	if st.StepNames == nil {
-		st.StepNames = make(map[int]string)
-	}
-	if st.StepIDs == nil {
-		st.StepIDs = make(map[int]string)
-	}
-	if st.StepTypes == nil {
-		st.StepTypes = make(map[int]string)
-	}
-	if st.StepSignatures == nil {
-		st.StepSignatures = make(map[int]string)
-	}
-	if st.StepArguments == nil {
-		st.StepArguments = make(map[int]*strings.Builder)
-	}
+func (st *interactionsToGeminiStreamState) closeFunctionStep(index int, call *interactionsGeminiFunctionStep) {
+	st.BufferedArgumentBytes -= call.Arguments.Len()
+	st.FunctionSteps[index] = nil
+}
+
+func (st *interactionsToGeminiStreamState) finish() {
+	st.Completed = true
+	st.FunctionSteps = nil
+	st.BufferedArgumentBytes = 0
 }

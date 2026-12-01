@@ -20,6 +20,7 @@ import (
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/util"
 	cliproxyauth "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/executor"
+	"github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/usage"
 	sdktranslator "github.com/Pyrokine/CLIProxyAPI/v6/sdk/translator"
 	"github.com/tidwall/gjson"
 )
@@ -82,6 +83,10 @@ func devinContractExecute(
 	return chunks, requests, nil
 }
 
+func devinContractTextResponse() []byte {
+	return testDevinConnectStream(testDevinBytesField(nil, 3, []byte("fixture answer")))
+}
+
 func devinContractEvents(t *testing.T, chunks []cliproxyexecutor.StreamChunk) []gjson.Result {
 	t.Helper()
 	var events []gjson.Result
@@ -131,6 +136,84 @@ func devinContractPNG(t *testing.T, red uint8) string {
 		t.Fatal(err)
 	}
 	return base64.StdEncoding.EncodeToString(encoded.Bytes())
+}
+
+func TestDevinEmptyCompletionAndTruncationAreRequestScoped(t *testing.T) {
+	payload := []byte(`{"input":[{"type":"user_input","content":"question"}]}`)
+	usageFrame := testDevinVarintField(nil, 2, 42)
+	usageFrame = testDevinVarintField(usageFrame, 3, 0)
+	usageFrame = testDevinBytesField(nil, 7, usageFrame)
+	content := testDevinBytesField(nil, 3, []byte("partial answer"))
+	tool := testDevinBytesField(nil, 1, []byte("call_1"))
+	tool = testDevinBytesField(tool, 2, []byte("lookup"))
+	tool = testDevinBytesField(tool, 3, []byte(`{}`))
+	for _, test := range []struct {
+		name          string
+		wire          []byte
+		wantInput     int64
+		wantFail      bool
+		wantNoPayload bool
+	}{
+		{name: "bare EOS", wire: testDevinConnectStream(), wantFail: true, wantNoPayload: true},
+		{
+			name: "usage-only EOS", wire: testDevinConnectStream(usageFrame), wantInput: 42,
+			wantFail: true, wantNoPayload: true,
+		},
+		{
+			name: "partial output without EOS", wantFail: true, wantInput: 42,
+			wire: append(helps.WrapConnectEnvelope(content), helps.WrapConnectEnvelope(usageFrame)...),
+		},
+		{
+			name: "content filter", wantInput: 42,
+			wire: testDevinConnectStream(usageFrame, testDevinVarintField(nil, 5, devinStopContentFilter)),
+		},
+		{name: "tool only", wire: testDevinConnectStream(usageFrame, testDevinBytesField(nil, 6, tool)), wantInput: 42},
+	} {
+		for _, stream := range []bool{false, true} {
+			t.Run(
+				fmt.Sprintf("%s/stream_%t", test.name, stream), func(t *testing.T) {
+					plugin := &captureUsagePlugin{records: make(chan usage.Record, 2)}
+					registerTestUsagePlugin(t, plugin)
+					chunks, requests, err := devinContractExecute(
+						t, payload, cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatInteractions}, stream,
+						test.wire,
+					)
+					if len(requests) != 1 {
+						t.Fatalf("unexpected dispatch count: %d", len(requests))
+					}
+					for _, chunk := range chunks {
+						if chunk.Err != nil {
+							err = chunk.Err
+						}
+						if test.wantNoPayload && len(chunk.Payload) > 0 {
+							t.Fatal("empty completion established a client stream")
+						}
+						if test.wantFail && bytes.Contains(chunk.Payload, []byte(`"interaction.completed"`)) {
+							t.Fatal("failed request emitted a success terminal")
+						}
+					}
+					if test.wantFail {
+						var classified cliproxyexecutor.ExecutionDispositionError
+						if !errors.As(err, &classified) || testExecutorStatusCode(err) != http.StatusBadGateway {
+							t.Fatalf("unclassified upstream failure: %v", err)
+						}
+						outcome := classified.ExecutionDisposition()
+						if outcome.RetryDirective != cliproxyexecutor.RetryDirectiveNoRetry ||
+							outcome.DispatchPhase != cliproxyexecutor.DispatchPhaseResponseStarted ||
+							outcome.EffectScope != cliproxyexecutor.StateEffectScopeRequest {
+							t.Fatalf("classified upstream failure as %+v", outcome)
+						}
+					} else if err != nil {
+						t.Fatalf("valid zero-output terminal rejected: %v", err)
+					}
+					if record := testWaitForDevinUsageRecord(t, plugin.records); record.Failed != test.wantFail ||
+						record.Detail.InputTokens != test.wantInput || record.Detail.OutputTokens != 0 {
+						t.Fatalf("incorrect usage for terminal: failed=%t, detail=%+v", record.Failed, record.Detail)
+					}
+				},
+			)
+		}
+	}
 }
 
 func TestDevinStopReasonsReachResponseConsumers(t *testing.T) {
@@ -289,7 +372,7 @@ func TestDevinUnsupportedUserTurnsFailBeforeDispatch(t *testing.T) {
 					_, requests, err := devinContractExecute(
 						t, []byte(tc.payload), cliproxyexecutor.Options{
 							SourceFormat: tc.source, ResponseFormat: sdktranslator.FormatInteractions,
-						}, stream, testDevinConnectStream(),
+						}, stream, devinContractTextResponse(),
 					)
 					var status statusErr
 					if !errors.As(
@@ -321,7 +404,7 @@ func TestDevinUnsupportedUserTurnsFailBeforeDispatch(t *testing.T) {
 			),
 			cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatInteractions},
 			stream,
-			testDevinConnectStream(),
+			devinContractTextResponse(),
 		)
 		if err != nil || len(chunks) == 0 {
 			t.Fatalf("sendable text error=%v", err)
@@ -339,7 +422,7 @@ func TestDevinUserTextMayBeEmpty(t *testing.T) {
 			payload := []byte(fmt.Sprintf(`{"input":[{"type":"user_input","content":%q}]}`, text))
 			_, requests, err := devinContractExecute(
 				t, payload, cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatInteractions}, stream,
-				testDevinConnectStream(),
+				devinContractTextResponse(),
 			)
 			if err != nil {
 				t.Fatalf("empty text request rejected: %v", err)
@@ -395,7 +478,7 @@ func TestDevinInlineImagesReachWireAttachments(t *testing.T) {
 						payload,
 						cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatInteractions},
 						stream,
-						testDevinConnectStream(),
+						devinContractTextResponse(),
 					)
 					if err != nil {
 						t.Fatal(err)
@@ -473,7 +556,7 @@ func TestDevinStructuredToolImagesReachWireAttachments(t *testing.T) {
 					_, requests, err := devinContractExecute(
 						t, []byte(tc.payload), cliproxyexecutor.Options{
 							SourceFormat: tc.source, ResponseFormat: sdktranslator.FormatInteractions,
-						}, stream, testDevinConnectStream(),
+						}, stream, devinContractTextResponse(),
 					)
 					if err != nil {
 						t.Fatal(err)
@@ -513,7 +596,7 @@ func TestDevinStructuredToolImagesReachWireAttachments(t *testing.T) {
 					`s":{}},{"type":"function_result","call_id":"call_1","result":` + result + `}]}`)
 				_, requests, err := devinContractExecute(
 					t, payload, cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatInteractions}, false,
-					testDevinConnectStream(),
+					devinContractTextResponse(),
 				)
 				if err != nil {
 					t.Fatal(err)
@@ -562,7 +645,7 @@ func TestDevinToolResultsMatchPendingWireCalls(t *testing.T) {
 					OriginalRequest: original,
 				},
 				stream,
-				testDevinConnectStream(),
+				devinContractTextResponse(),
 			)
 			if err != nil {
 				t.Fatal(err)
@@ -665,12 +748,8 @@ func TestDevinTrailerFailureDeliversQueuedOutput(t *testing.T) {
 							if index != len(chunks)-1 {
 								t.Fatal("data followed stream error")
 							}
-							want := http.StatusServiceUnavailable
-							if scenario == "custom_tool" && format != sdktranslator.FormatInteractions {
-								want = http.StatusBadGateway
-							}
-							if testExecutorStatusCode(chunk.Err) != want {
-								t.Fatalf("stream error=%v want HTTP %d", chunk.Err, want)
+							if testExecutorStatusCode(chunk.Err) != http.StatusServiceUnavailable {
+								t.Fatalf("stream error=%v, want the upstream HTTP 503", chunk.Err)
 							}
 						}
 					}
@@ -800,7 +879,7 @@ func TestDevinAdjacentUserPartsRetainSendableText(t *testing.T) {
 	for _, stream := range []bool{false, true} {
 		chunks, requests, err := devinContractExecute(
 			t, payload, cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatInteractions}, stream,
-			testDevinConnectStream(),
+			devinContractTextResponse(),
 		)
 		if err != nil {
 			t.Fatalf("sendable adjacent user content was rejected: %v", err)
@@ -848,7 +927,7 @@ func TestDevinUserRunPreservesContentAndOmitsDroppedMedia(t *testing.T) {
 					[]byte(tc.payload),
 					cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatInteractions},
 					false,
-					testDevinConnectStream(),
+					devinContractTextResponse(),
 				)
 				if tc.wantError {
 					if testExecutorStatusCode(err) != 400 || len(requests) != 0 {

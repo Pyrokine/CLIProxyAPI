@@ -38,12 +38,13 @@ func googleImagenServiceAccount(t *testing.T) map[string]any {
 }
 
 func TestVertexImagenPayloadRules(t *testing.T) {
+	const model = "imagen-4.0-generate-001"
 	for _, kind := range []string{"override", "default", "filter", "none"} {
 		t.Run(
 			kind, func(t *testing.T) {
 				models := []config.PayloadModelRule{
 					{
-						Name: "imagen-contract", Protocol: "gemini", FromProtocol: "gemini",
+						Name: model, Protocol: "gemini", FromProtocol: "gemini",
 						Headers: map[string]string{"X-Payload-Test": "match"},
 					},
 				}
@@ -119,7 +120,7 @@ func TestVertexImagenPayloadRules(t *testing.T) {
 				}
 				response, err := NewGeminiVertexExecutor(cfg).Execute(
 					ctx, auth, cliproxyexecutor.Request{
-						Model:   "imagen-contract",
+						Model:   model,
 						Payload: []byte(`{"prompt":"original","aspectRatio":"4:3","negativePrompt":"avoid"}`),
 					}, cliproxyexecutor.Options{
 						SourceFormat: sdktranslator.FormatGemini, ResponseFormat: sdktranslator.FormatGemini,

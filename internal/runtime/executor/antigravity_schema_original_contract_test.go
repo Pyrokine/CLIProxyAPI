@@ -22,7 +22,7 @@ func TestSanitizeAntigravityRequestSchemasProjectsUnionsAndPreservesEnumTypes(t 
 		}}}
 	}}`
 
-	got := sanitizeAntigravityRequestSchemas(payload, true)
+	got := sanitizeAntigravityRequestSchemas(payload, true, true)
 	responseSchema := gjson.Get(got, "request.generationConfig.responseSchema")
 	action := responseSchema.Get("properties.action")
 	if action.Get("anyOf").Exists() || action.Get("type").String() != "object" || !action.Get("nullable").Bool() {
@@ -58,7 +58,7 @@ func TestSanitizeAntigravityToolSchemasKeepNativeTypeAndNullableOnBothPaths(t *t
 	}}]}]}}`
 
 	for _, requirePlaceholder := range []bool{false, true} {
-		got := sanitizeAntigravityRequestSchemas(payload, requirePlaceholder)
+		got := sanitizeAntigravityRequestSchemas(payload, requirePlaceholder, requirePlaceholder)
 		schema := gjson.Get(got, "request.tools.0.functionDeclarations.0.parameters")
 		if schema.Get("properties.level.type").String() != "number" {
 			t.Fatalf("placeholder=%v changed numeric tool argument type: %s", requirePlaceholder, schema.Raw)
@@ -86,7 +86,7 @@ func TestSanitizeAntigravityRequestSchemasStripsEncryptedMetadata(t *testing.T) 
 			`":[{"name":"test_tool","parameters":` + encryptedSchema + `}]}]}}`
 
 		for _, useAntigravitySchema := range []bool{false, true} {
-			got := sanitizeAntigravityRequestSchemas(payload, useAntigravitySchema)
+			got := sanitizeAntigravityRequestSchemas(payload, useAntigravitySchema, useAntigravitySchema)
 			if strings.Contains(got, `"encrypted"`) {
 				t.Errorf(
 					"declContainer=%s antigravity=%v: encrypted marker survived: %s",

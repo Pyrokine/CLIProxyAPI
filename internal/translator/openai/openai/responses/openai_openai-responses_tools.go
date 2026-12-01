@@ -13,7 +13,9 @@ func responsesChatToolNameMap(identity *translatorcommon.ResponsesToolIdentity, 
 	declarations := identity.Declarations()
 	names := make([]string, 0, len(declarations))
 	for _, declaration := range declarations {
-		names = append(names, declaration.QualifiedName)
+		if declaration.QualifiedName != "" {
+			names = append(names, declaration.QualifiedName)
+		}
 	}
 	root := gjson.ParseBytes(request)
 	var historyNames []string

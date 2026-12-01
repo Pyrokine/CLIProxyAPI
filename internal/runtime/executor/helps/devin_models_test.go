@@ -15,8 +15,40 @@ func TestResolveDevinChatModelUsesCatalogCapabilities(t *testing.T) {
 		{name: "namespace", model: "devin/swe-2", wantUID: "swe-2", wantBase: "devin/swe-2"},
 		{name: "SWE 1.7 bare default", model: "devin/swe-1-7", wantUID: "swe-1-7", wantBase: "devin/swe-1-7"},
 		{
-			name: "SWE lightning bare default", model: "devin/swe-2-lightning", wantUID: "swe-2-lightning",
+			name: "SWE lightning default", model: "devin/swe-2-lightning", wantUID: "swe-2-high-lightning",
 			wantBase: "devin/swe-2-lightning",
+		},
+		{
+			name: "Lightning explicit effort", model: "devin/swe-2-lightning:max", level: "medium",
+			wantUID: "swe-2-max-lightning", wantBase: "devin/swe-2-lightning",
+		},
+		{
+			name: "Lightning body effort clamps", model: "devin/swe-2-lightning", level: "low",
+			wantUID: "swe-2-medium-lightning", wantBase: "devin/swe-2-lightning",
+		},
+		{
+			name: "Lightning auto effort", model: "devin/swe-2-lightning(-1)", level: "max", budget: 64000,
+			wantUID: "swe-2-medium-lightning", wantBase: "devin/swe-2-lightning",
+		},
+		{
+			name: "Lightning explicit wire UID", model: "DEVIN/SWE-2-MEDIUM-LIGHTNING(max)",
+			wantUID: "swe-2-medium-lightning", wantBase: "devin/swe-2-lightning",
+		},
+		{
+			name: "Lightning ignores fast tier", model: "devin/swe-2-lightning(medium-fast)",
+			wantUID: "swe-2-medium-lightning", wantBase: "devin/swe-2-lightning",
+		},
+		{
+			name: "Opus compound fast", model: "devin/claude-opus-5-5", level: "high-fast",
+			wantUID: "claude-opus-5-5-high-fast", wantBase: "devin/claude-opus-5-5",
+		},
+		{
+			name: "Opus fast default", model: "devin/claude-opus-5-5(fast)",
+			wantUID: "claude-opus-5-5-medium-fast", wantBase: "devin/claude-opus-5-5",
+		},
+		{
+			name: "Opus fast wire UID", model: "devin/claude-opus-5-5-high-fast",
+			wantUID: "claude-opus-5-5-high-fast", wantBase: "devin/claude-opus-5-5",
 		},
 		{
 			name: "priority without effort", model: "devin/swe-2-priority", wantUID: "swe-2-priority",
@@ -130,8 +162,12 @@ func TestResolveDevinChatModelUsesCatalogCapabilities(t *testing.T) {
 }
 
 func TestResolveDevinChatModelRejectsUnknownModel(t *testing.T) {
-	if _, _, err := ResolveDevinChatModel("devin/not-a-model-high", "", 0); err == nil {
-		t.Fatal("ResolveDevinChatModel(unknown) error = nil")
+	for _, model := range []string{
+		"devin/not-a-model-high", "devin/not-swe-2-high-lightning", "devin/swe-2-none-lightning",
+	} {
+		if _, _, err := ResolveDevinChatModel(model, "", 0); err == nil {
+			t.Errorf("ResolveDevinChatModel(%q) error = nil", model)
+		}
 	}
 }
 
@@ -142,7 +178,7 @@ func TestNormalizeThinkingLevel(t *testing.T) {
 		want   string
 	}{
 		{level: "off", want: "none"},
-		{level: "adaptive", want: "high"},
+		{level: "adaptive", want: "auto"},
 		{level: "8192", want: "medium"},
 		{budget: 4096, want: "low"},
 		{budget: 16384, want: "medium"},

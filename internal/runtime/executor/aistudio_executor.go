@@ -236,6 +236,11 @@ func (e *AIStudioExecutor) Execute(
 	}
 	observeResponseTokenEvent(ctx, wsResp.Body)
 	p.reporter.observeResponseModel(wsResp.Body)
+	if errOutput := checkGeminiAbnormalOutput(wsResp.Body); errOutput != nil {
+		recordAPIResponseError(ctx, e.cfg, errOutput)
+		p.reporter.publishFailureWithDetail(ctx, parseGeminiUsage(wsResp.Body), errOutput)
+		return resp, errOutput
+	}
 	var param any
 	out := sdktranslator.TranslateNonStream(
 		ctx, p.body.toFormat, cliproxyexecutor.ResponseFormatOrSource(opts), req.Model, opts.OriginalRequest,
@@ -278,8 +283,15 @@ func (e *AIStudioExecutor) ExecuteStream(
 		return nil, err
 	}
 	firstEvent, ok := <-wsStream
-	if !ok {
-		err = fmt.Errorf("wsrelay: stream closed before start")
+	if !ok ||
+		firstEvent.Type == wsrelay.MessageTypeStreamEnd && firstEvent.Status == 0 && len(firstEvent.Payload) == 0 {
+		err = ctx.Err()
+		if err == nil {
+			err = statusErr{
+				code: http.StatusBadGateway, msg: "aistudio executor: relay stream closed before confirming start",
+				requestScoped: true,
+			}
+		}
 		recordAPIResponseError(ctx, e.cfg, err)
 		return nil, err
 	}
@@ -291,10 +303,14 @@ func (e *AIStudioExecutor) ExecuteStream(
 			)
 			metadataLogged = true
 		}
+		const maxErrorBody = 64 << 10
 		var body bytes.Buffer
+		appendErrorBody := func(data []byte) {
+			appendAPIResponseChunk(ctx, e.cfg, data)
+			body.Write(data[:min(len(data), maxErrorBody-body.Len())])
+		}
 		if len(firstEvent.Payload) > 0 {
-			appendAPIResponseChunk(ctx, e.cfg, firstEvent.Payload)
-			body.Write(firstEvent.Payload)
+			appendErrorBody(firstEvent.Payload)
 		}
 		if firstEvent.Type == wsrelay.MessageTypeStreamEnd {
 			return nil, newUpstreamStatusErrMessage(firstEvent.Status, body.String(), firstEvent.Headers)
@@ -303,7 +319,7 @@ func (e *AIStudioExecutor) ExecuteStream(
 			if event.Err != nil {
 				recordAPIResponseError(ctx, e.cfg, event.Err)
 				if body.Len() == 0 {
-					body.WriteString(event.Err.Error())
+					appendErrorBody([]byte(event.Err.Error()))
 				}
 				break
 			}
@@ -312,8 +328,7 @@ func (e *AIStudioExecutor) ExecuteStream(
 				metadataLogged = true
 			}
 			if len(event.Payload) > 0 {
-				appendAPIResponseChunk(ctx, e.cfg, event.Payload)
-				body.Write(event.Payload)
+				appendErrorBody(event.Payload)
 			}
 			if event.Type == wsrelay.MessageTypeStreamEnd {
 				break
@@ -336,136 +351,123 @@ func (e *AIStudioExecutor) ExecuteStream(
 			p.reporter.ensurePublished(ctx)
 		}()
 		var param any
+		var frames aiStudioRelayFrames
 		inputTokensHandled := opts.SourceFormat != sdktranslator.FormatClaude ||
 			cliproxyexecutor.ResponseFormatOrSource(opts) != sdktranslator.FormatClaude
-		metadataLogged := false
-		finishStream := func() {
+		metadataLogged, done, visibleOutput := false, false, false
+		abnormalFinish := ""
+		failStream := func(errStream error) bool {
+			recordAPIResponseError(ctx, e.cfg, errStream)
 			if ctx.Err() != nil {
-				return
+				p.reporter.publishFailure(ctx, errStream)
+			} else {
+				p.reporter.publishFailureWithDetail(ctx, streamUsage.detail, errStream)
 			}
+			_ = sendStreamChunk(ctx, out, cliproxyexecutor.StreamChunk{Err: errStream})
+			return false
+		}
+		emitFrame := func(payload []byte) bool {
 			lines := sdktranslator.TranslateStream(
 				ctx, p.body.toFormat, cliproxyexecutor.ResponseFormatOrSource(opts), req.Model, opts.OriginalRequest,
-				p.translatedReq,
-				[]byte("[DONE]"), &param,
+				p.translatedReq, payload, &param,
 			)
 			lines = estimateClaudeStreamInputTokens(ctx, lines, opts.OriginalRequest, &inputTokensHandled)
 			if errTranslate := geminiResponseError(&param, lines...); errTranslate != nil {
-				recordAPIResponseError(ctx, e.cfg, errTranslate)
-				p.reporter.publishFailureWithDetail(ctx, streamUsage.detail, errTranslate)
-				_ = sendStreamChunk(ctx, out, cliproxyexecutor.StreamChunk{Err: errTranslate})
-				return
+				return failStream(errTranslate)
 			}
 			for _, line := range lines {
 				if !sendStreamChunk(ctx, out, cliproxyexecutor.StreamChunk{Payload: ensureColonSpacedJSON(line)}) {
-					return
+					return false
 				}
 			}
+			return true
+		}
+		processFrame := func(frame []byte) bool {
+			payload := bytes.TrimSpace(frame)
+			if !bytes.Equal(payload, []byte("[DONE]")) && !json.Valid(payload) {
+				data, present, valid := sseDataPayload(frame)
+				if !present && isAIStudioRelaySSE(payload) {
+					return true
+				}
+				if !present || !valid {
+					return failStream(aiStudioRelayError("invalid upstream frame"))
+				}
+				payload = data
+			}
+			if bytes.Equal(payload, []byte("[DONE]")) {
+				done = true
+				return true
+			}
+			frames.seenData = true
+			observeResponseTokenEvent(ctx, payload)
+			p.reporter.observeResponseModel(payload)
+			streamUsage.observeGeminiStream(payload)
+			if gjson.GetBytes(payload, "error").IsObject() {
+				return failStream(aiStudioRelayError("upstream provider returned an error in the stream"))
+			}
+			visible, reason := inspectGeminiOutput(payload)
+			visibleOutput = visibleOutput || visible
+			if reason != "" && !visibleOutput {
+				abnormalFinish = reason
+				return true
+			}
+			if done {
+				return true
+			}
+			return emitFrame(payload)
+		}
+		finishStream := func() bool {
+			if len(bytes.TrimSpace(frames.pending)) > 0 && !processFrame(frames.pending) {
+				return false
+			}
+			if abnormalFinish != "" && !visibleOutput {
+				return failStream(geminiAbnormalOutputError(abnormalFinish))
+			}
+			if ctx.Err() == nil {
+				_ = emitFrame([]byte("[DONE]"))
+			}
+			return false
 		}
 		processEvent := func(event wsrelay.StreamEvent) bool {
+			accepted := metadataLogged || frames.seenData
 			if event.Err != nil {
-				recordAPIResponseError(ctx, e.cfg, event.Err)
-				p.reporter.publishFailure(ctx, event.Err)
-				if !sendStreamChunk(ctx, out, cliproxyexecutor.StreamChunk{Err: fmt.Errorf("wsrelay: %v", event.Err)}) {
-					return false
+				wrapped := fmt.Errorf("wsrelay: %w", event.Err)
+				if accepted {
+					wrapped = markResponseStarted(wrapped)
 				}
-				return false
+				return failStream(wrapped)
+			}
+			if event.FinalURL != "" {
+				p.reporter.observeResponseURL(event.FinalURL, "bridge_final_url", "not_provided")
+			}
+			if event.Status > 0 &&
+				(!metadataLogged || event.Status < http.StatusOK || event.Status >= http.StatusMultipleChoices) {
+				recordAIStudioResponseMetadata(ctx, e.cfg, event.Status, event.Headers.Clone(), event.FinalURL)
+				metadataLogged = true
+			}
+			if len(event.Payload) > 0 {
+				appendAPIResponseChunk(ctx, e.cfg, event.Payload)
+			}
+			if event.Status > 0 && (event.Status < http.StatusOK || event.Status >= http.StatusMultipleChoices) {
+				upstreamErr := newGeminiStatusErr(event.Status, event.Payload, event.Headers)
+				upstreamErr.requestScoped = upstreamErr.requestScoped || accepted
+				return failStream(upstreamErr)
 			}
 			switch event.Type {
-			case wsrelay.MessageTypeStreamStart:
-				if !metadataLogged && event.Status > 0 {
-					recordAIStudioResponseMetadata(ctx, e.cfg, event.Status, event.Headers.Clone(), event.FinalURL)
-					metadataLogged = true
-				}
-			case wsrelay.MessageTypeStreamChunk:
-				if len(event.Payload) > 0 {
-					appendAPIResponseChunk(ctx, e.cfg, event.Payload)
-					observeResponseTokenEvent(ctx, event.Payload)
-					p.reporter.observeResponseModel(event.Payload)
-					streamUsage.observeGeminiStream(event.Payload)
-					filtered := filterSSEUsageMetadata(event.Payload)
-					lines := sdktranslator.TranslateStream(
-						ctx, p.body.toFormat, cliproxyexecutor.ResponseFormatOrSource(opts), req.Model,
-						opts.OriginalRequest, p.translatedReq,
-						filtered,
-						&param,
-					)
-					lines = estimateClaudeStreamInputTokens(ctx, lines, opts.OriginalRequest, &inputTokensHandled)
-					if errTranslate := geminiResponseError(&param, lines...); errTranslate != nil {
-						recordAPIResponseError(ctx, e.cfg, errTranslate)
-						p.reporter.publishFailureWithDetail(ctx, streamUsage.detail, errTranslate)
-						_ = sendStreamChunk(ctx, out, cliproxyexecutor.StreamChunk{Err: errTranslate})
-						return false
-					}
-					for i := range lines {
-						if !sendStreamChunk(
-							ctx, out, cliproxyexecutor.StreamChunk{Payload: ensureColonSpacedJSON(lines[i])},
-						) {
-							if errStream := scannerOrContextError(ctx, nil); errStream != nil {
-								recordAPIResponseError(ctx, e.cfg, errStream)
-								p.reporter.publishFailure(ctx, errStream)
-							}
-							return false
-						}
-					}
-					break
-				}
-			case wsrelay.MessageTypeStreamEnd:
-				finishStream()
-				return false
-			case wsrelay.MessageTypeHTTPResp:
-				if event.FinalURL != "" {
-					p.reporter.observeResponseURL(event.FinalURL, "bridge_final_url", "not_provided")
-				}
-				if event.Status > 0 &&
-					(!metadataLogged || event.Status < http.StatusOK || event.Status >= http.StatusMultipleChoices) {
-					recordAIStudioResponseMetadata(ctx, e.cfg, event.Status, event.Headers.Clone(), event.FinalURL)
-					metadataLogged = true
-				}
-				if len(event.Payload) > 0 {
-					appendAPIResponseChunk(ctx, e.cfg, event.Payload)
-				}
-				if event.Status < http.StatusOK || event.Status >= http.StatusMultipleChoices {
-					errResponse := newUpstreamStatusErr(event.Status, event.Payload, event.Headers)
-					recordAPIResponseError(ctx, e.cfg, errResponse)
-					p.reporter.publishFailure(ctx, errResponse)
-					_ = sendStreamChunk(ctx, out, cliproxyexecutor.StreamChunk{Err: errResponse})
+			case wsrelay.MessageTypeStreamStart, wsrelay.MessageTypeStreamChunk:
+				if !frames.feed(event.Payload, processFrame, failStream) {
 					return false
 				}
-				observeResponseTokenEvent(ctx, event.Payload)
-				p.reporter.observeResponseModel(event.Payload)
-				streamUsage.observeGeminiStream(event.Payload)
-				lines := sdktranslator.TranslateStream(
-					ctx, p.body.toFormat, cliproxyexecutor.ResponseFormatOrSource(opts), req.Model,
-					opts.OriginalRequest, p.translatedReq,
-					event.Payload, &param,
-				)
-				lines = estimateClaudeStreamInputTokens(ctx, lines, opts.OriginalRequest, &inputTokensHandled)
-				if errTranslate := geminiResponseError(&param, lines...); errTranslate != nil {
-					recordAPIResponseError(ctx, e.cfg, errTranslate)
-					p.reporter.publishFailureWithDetail(ctx, streamUsage.detail, errTranslate)
-					_ = sendStreamChunk(ctx, out, cliproxyexecutor.StreamChunk{Err: errTranslate})
+				if done {
+					return finishStream()
+				}
+			case wsrelay.MessageTypeStreamEnd, wsrelay.MessageTypeHTTPResp:
+				if !frames.feed(event.Payload, processFrame, failStream) {
 					return false
 				}
-				for i := range lines {
-					if !sendStreamChunk(
-						ctx, out, cliproxyexecutor.StreamChunk{Payload: ensureColonSpacedJSON(lines[i])},
-					) {
-						if errStream := scannerOrContextError(ctx, nil); errStream != nil {
-							recordAPIResponseError(ctx, e.cfg, errStream)
-							p.reporter.publishFailure(ctx, errStream)
-						}
-						return false
-					}
-				}
-				finishStream()
-				return false
+				return finishStream()
 			case wsrelay.MessageTypeError:
-				recordAPIResponseError(ctx, e.cfg, event.Err)
-				p.reporter.publishFailure(ctx, event.Err)
-				if !sendStreamChunk(ctx, out, cliproxyexecutor.StreamChunk{Err: fmt.Errorf("wsrelay: %v", event.Err)}) {
-					return false
-				}
-				return false
+				return failStream(aiStudioRelayError("relay reported an error without a cause"))
 			}
 			return true
 		}
@@ -478,11 +480,67 @@ func (e *AIStudioExecutor) ExecuteStream(
 			}
 		}
 		if errStream := scannerOrContextError(ctx, nil); errStream != nil {
-			recordAPIResponseError(ctx, e.cfg, errStream)
-			p.reporter.publishFailure(ctx, errStream)
+			failStream(errStream)
+			return
 		}
+		if done {
+			finishStream()
+			return
+		}
+		failStream(aiStudioRelayError("stream closed before a terminal event"))
 	}(firstEvent)
 	return &cliproxyexecutor.StreamResult{Headers: firstEvent.Headers.Clone(), Chunks: out}, nil
+}
+
+type aiStudioRelayFrames struct {
+	pending  []byte
+	seenData bool
+}
+
+func isAIStudioRelaySSE(data []byte) bool {
+	for _, prefix := range []string{"data:", "event:", "id:", "retry:", ":"} {
+		if bytes.HasPrefix(data, []byte(prefix)) {
+			return true
+		}
+	}
+	return false
+}
+
+func (b *aiStudioRelayFrames) feed(chunk []byte, emit func([]byte) bool, fail func(error) bool) bool {
+	if len(chunk) == 0 {
+		return true
+	}
+	if len(chunk) > streamScannerBuffer-len(b.pending) {
+		return fail(aiStudioRelayError("upstream frame exceeds the size limit"))
+	}
+	offset := max(0, len(b.pending)-3)
+	b.pending = append(b.pending, chunk...)
+	if bytes.Equal(bytes.TrimSpace(b.pending), []byte("[DONE]")) || json.Valid(b.pending) {
+		value := b.pending
+		b.pending = nil
+		return emit(value)
+	}
+	if !isAIStudioRelaySSE(bytes.TrimSpace(b.pending)) {
+		return true
+	}
+	for length := sseFrameLen(b.pending[offset:]); length > 0; length = sseFrameLen(b.pending) {
+		length += offset
+		if !emit(b.pending[:length]) {
+			return false
+		}
+		b.pending = b.pending[length:]
+		offset = 0
+	}
+	if len(b.pending) == 0 {
+		b.pending = nil
+	}
+	return true
+}
+
+func aiStudioRelayError(message string) error {
+	return markResponseStarted(
+		statusErr{code: http.StatusBadGateway, msg: "aistudio executor: " + message, requestScoped: true},
+	)
 }
 
 // CountTokens counts tokens for the given request using the AI Studio API.

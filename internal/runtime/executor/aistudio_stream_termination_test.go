@@ -2,6 +2,7 @@ package executor
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -18,11 +19,18 @@ func TestAIStudioStreamTerminatesOrReportsLateHTTPError(t *testing.T) {
 	for _, tc := range []struct {
 		name, terminalType string
 		status             int
+		missingStart       bool
+		noContent          bool
 	}{
 		{name: "clean end without finish reason", terminalType: wsrelay.MessageTypeStreamEnd},
+		{name: "end before start acknowledgement", terminalType: wsrelay.MessageTypeStreamEnd, missingStart: true},
 		{
 			name: "http error after start", terminalType: wsrelay.MessageTypeHTTPResp,
 			status: http.StatusServiceUnavailable,
+		},
+		{
+			name: "quota error after start before output", terminalType: wsrelay.MessageTypeHTTPResp,
+			status: http.StatusTooManyRequests, noContent: true,
 		},
 	} {
 		t.Run(
@@ -66,6 +74,10 @@ func TestAIStudioStreamTerminatesOrReportsLateHTTPError(t *testing.T) {
 						clientDone <- errRead
 						return
 					}
+					if tc.missingStart {
+						clientDone <- conn.WriteJSON(map[string]any{"id": request.ID, "type": tc.terminalType})
+						return
+					}
 					if errWrite := conn.WriteJSON(
 						map[string]any{
 							"id": request.ID, "type": wsrelay.MessageTypeStreamStart,
@@ -75,18 +87,23 @@ func TestAIStudioStreamTerminatesOrReportsLateHTTPError(t *testing.T) {
 						clientDone <- errWrite
 						return
 					}
-					if errWrite := conn.WriteJSON(
-						map[string]any{
-							"id": request.ID, "type": wsrelay.MessageTypeStreamChunk,
-							"payload": map[string]any{
-								"data": (`data: {"candidates":[{"content":{"parts":` +
-									`[{"text":"answer"}]}}]}`) +
-									"\n\n",
+					fragments := []string{
+						"da", `ta: {"candidates":[{"content":{"parts":[{"text":"ans`,
+						`wer"}]}}]}` + "\r\n\r", "\n: heartbeat\n\n",
+					}
+					if tc.noContent {
+						fragments = nil
+					}
+					for _, fragment := range fragments {
+						if errWrite := conn.WriteJSON(
+							map[string]any{
+								"id": request.ID, "type": wsrelay.MessageTypeStreamChunk,
+								"payload": map[string]any{"data": fragment},
 							},
-						},
-					); errWrite != nil {
-						clientDone <- errWrite
-						return
+						); errWrite != nil {
+							clientDone <- errWrite
+							return
+						}
 					}
 					terminal := map[string]any{"id": request.ID, "type": tc.terminalType}
 					if tc.status != 0 {
@@ -108,6 +125,20 @@ func TestAIStudioStreamTerminatesOrReportsLateHTTPError(t *testing.T) {
 					},
 					cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatClaude},
 				)
+				if tc.missingStart {
+					if errClient := <-clientDone; errClient != nil {
+						t.Fatal(errClient)
+					}
+					if stream != nil || testExecutorStatusCode(err) != http.StatusBadGateway {
+						t.Fatalf("unconfirmed startup returned stream=%v, error=%v", stream, err)
+					}
+					disposition := err.(cliproxyexecutor.ExecutionDispositionError).ExecutionDisposition()
+					if disposition.RetryDirective != cliproxyexecutor.RetryDirectiveNoRetry ||
+						disposition.EffectScope != cliproxyexecutor.StateEffectScopeRequest {
+						t.Fatalf("unconfirmed startup classified as %+v", disposition)
+					}
+					return
+				}
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -136,6 +167,15 @@ func TestAIStudioStreamTerminatesOrReportsLateHTTPError(t *testing.T) {
 							streamErr,
 							output.String(),
 						)
+					}
+					classified, ok := errors.AsType[cliproxyexecutor.ExecutionDispositionError](streamErr)
+					if !ok {
+						t.Fatalf("upstream error has no dispatch classification: %v", streamErr)
+					}
+					disposition := classified.ExecutionDisposition()
+					if disposition.RetryDirective != cliproxyexecutor.RetryDirectiveNoRetry ||
+						disposition.EffectScope != cliproxyexecutor.StateEffectScopeRequest {
+						t.Fatalf("accepted stream error classified as %+v", disposition)
 					}
 					return
 				}

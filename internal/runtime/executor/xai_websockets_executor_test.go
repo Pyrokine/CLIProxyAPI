@@ -182,6 +182,63 @@ func TestXAIWebsocketReaderMarksUnexpectedBinaryBeforeSessionReuse(t *testing.T)
 	}
 }
 
+func TestXAIWebsocketHandshakeHonorsExplicitCompression(t *testing.T) {
+	for _, tc := range []struct{ enable, offered, negotiated bool }{
+		{false, true, false}, {true, true, true}, {true, false, false},
+	} {
+		srv := httptest.NewServer(
+			http.HandlerFunc(
+				func(w http.ResponseWriter, r *http.Request) {
+					if got := strings.Contains(
+						r.Header.Get("Sec-WebSocket-Extensions"), "permessage-deflate",
+					); got != tc.enable {
+						t.Errorf("compression offer = %t, want %t", got, tc.enable)
+					}
+					upgrader := websocket.Upgrader{EnableCompression: tc.offered}
+					conn, err := upgrader.Upgrade(w, r, nil)
+					if err != nil {
+						t.Errorf("synthetic handshake: %v", err)
+						return
+					}
+					defer closeWebsocketFixture(conn)
+					_ = conn.SetReadDeadline(time.Now().Add(time.Second))
+					if _, data, err := conn.ReadMessage(); err != nil || string(data) != "fixture" {
+						t.Errorf("negotiated payload: %q %v", data, err)
+					}
+					_ = conn.WriteMessage(websocket.TextMessage, []byte("ack"))
+				},
+			),
+		)
+		func() {
+			defer srv.Close()
+			exec := newXAIWebsocketsExecutor(
+				&config.Config{Codex: config.CodexConfig{WebsocketCompression: new(tc.enable)}},
+			)
+			conn, response, err := exec.dialUpstream(t.Context(), nil, "ws"+strings.TrimPrefix(srv.URL, "http"), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() {
+				if err := conn.Close(); err != nil {
+					t.Errorf("close WebSocket client: %v", err)
+				}
+			}()
+			if got := strings.Contains(
+				response.Header.Get("Sec-WebSocket-Extensions"), "permessage-deflate",
+			); got != tc.negotiated {
+				t.Fatalf("negotiated = %t, want %t", got, tc.negotiated)
+			}
+			if err = conn.WriteMessage(websocket.TextMessage, []byte("fixture")); err != nil {
+				t.Fatal(err)
+			}
+			_ = conn.SetReadDeadline(time.Now().Add(time.Second))
+			if _, data, err := conn.ReadMessage(); err != nil || string(data) != "ack" {
+				t.Fatalf("handshake did not deliver a message: %q %v", data, err)
+			}
+		}()
+	}
+}
+
 func TestXAIWebsocketsCloseExecutionSessionsForAuth(t *testing.T) {
 	store := &xaiWebsocketSessionStore{
 		sessions: map[string]*codexWebsocketSession{
@@ -191,8 +248,8 @@ func TestXAIWebsocketsCloseExecutionSessionsForAuth(t *testing.T) {
 	}
 	idStore := &xaiWebsocketIDStateStore{
 		sessions: map[string]*xaiWebsocketIDState{
-			"session-a": {},
-			"session-b": {},
+			"session-a": {owner: xaiWebsocketStateOwner{authID: "auth-a"}},
+			"session-b": {owner: xaiWebsocketStateOwner{authID: "auth-b"}},
 		},
 	}
 	exec := &XAIWebsocketsExecutor{store: store, idStore: idStore}
@@ -828,6 +885,7 @@ func TestXAIWebsocketIDStateConcurrentMappings(t *testing.T) {
 					errs <- fmt.Errorf("downstream ID = %q, want %q", downstreamID, upstreamID)
 					return
 				}
+				state.mapDownstreamToUpstream(downstreamID, upstreamID)
 				if got := state.upstreamIDForDownstream(downstreamID); got != upstreamID {
 					errs <- fmt.Errorf("upstream ID = %q, want %q", got, upstreamID)
 				}
@@ -1487,33 +1545,95 @@ func TestPayloadBarrierXAIWebsocketRetry(t *testing.T) {
 			},
 		},
 	}
-	body := []byte(`{"previous_response_id":"previous","input":[{"content":"first"},{"content":"second"}]}`)
-	req := cliproxyexecutor.Request{Model: "grok-4.3", Payload: body}
-	opts := cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatCodex}
-	executor := newXAIWebsocketsExecutor(cfg)
-	prepared, err := executor.prepareResponsesWebsocketRequest(
-		context.Background(), &cliproxyauth.Auth{
-			Attributes: map[string]string{
-				"api_key": "synthetic-key", "base_url": "https://fixture.invalid",
+	frames := make(chan []byte, 2)
+	var connections atomic.Int32
+	server := httptest.NewServer(
+		http.HandlerFunc(
+			func(w http.ResponseWriter, r *http.Request) {
+				attempt := connections.Add(1)
+				conn, err := (&websocket.Upgrader{}).Upgrade(w, r, nil)
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				defer func() { _ = conn.Close() }()
+				_, frame, err := conn.ReadMessage()
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				select {
+				case frames <- frame:
+				default:
+					t.Error("unexpected extra xAI request frame")
+					return
+				}
+				if attempt == 2 {
+					if err := conn.WriteMessage(
+						websocket.TextMessage, []byte(
+							(`{"type":"response.completed","response":{"id":"retry-response",` +
+								`"status":"completed","output":[]}}`),
+						),
+					); err != nil {
+						t.Error(err)
+					}
+				}
 			},
-		}, req, opts,
+		),
 	)
-	if err != nil {
-		t.Fatal(err)
+	defer server.Close()
+
+	req := cliproxyexecutor.Request{
+		Model: "grok-4.3", Payload: []byte(
+			`{"previous_response_id":"previous","input":[{"content":"first"},{"content":"second"}]}`,
+		),
 	}
-	first := buildCodexWebsocketRequestBody(prepared.body)
-	retry := buildCodexWebsocketRequestBody(prepared.body)
-	if !bytes.Equal(first, retry) {
-		t.Fatalf("retry changed configured body: %s != %s", first, retry)
+	opts := cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatCodex}
+	auth := &cliproxyauth.Auth{Attributes: map[string]string{"api_key": "synthetic-key", "base_url": server.URL}}
+	executor := newXAIWebsocketsExecutor(cfg)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	var first []byte
+	for attempt := range 2 {
+		stream, err := executor.ExecuteStream(ctx, auth, req, opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for chunk := range stream.Chunks {
+			if chunk.Err != nil {
+				err = chunk.Err
+			}
+		}
+		var frame []byte
+		select {
+		case frame = <-frames:
+		default:
+			t.Fatal("upstream did not receive the xAI request frame")
+		}
+		if attempt == 0 {
+			var classified cliproxyexecutor.ExecutionDispositionError
+			if !errors.As(err, &classified) {
+				t.Fatalf("first request outcome = %v, want classified connection loss", err)
+			}
+			disposition := classified.ExecutionDisposition()
+			if disposition.Outcome != cliproxyexecutor.ExecutionOutcomeUnknown ||
+				disposition.RetryDirective != cliproxyexecutor.RetryDirectiveNoRetry || connections.Load() != 1 {
+				t.Fatalf("first request outcome = %+v, connections = %d", disposition, connections.Load())
+			}
+			first = frame
+		} else {
+			if err != nil || connections.Load() != 2 {
+				t.Fatalf("explicit request error = %v, connections = %d, want 2", err, connections.Load())
+			}
+			if !bytes.Equal(first, frame) {
+				t.Fatalf("explicit request changed configured body: %s != %s", first, frame)
+			}
+		}
 	}
-	if gjson.GetBytes(first, "store").Bool() || gjson.GetBytes(
-		first, "instructions",
-	).String() != "configured" || gjson.GetBytes(first, "previous_response_id").Exists() || gjson.GetBytes(
-		first, "input.#",
-	).Int() != 1 {
-		t.Fatalf("invalid final payload: %s", first)
-	}
-	if gjson.GetBytes(first, "type").String() != "response.create" {
-		t.Fatalf("missing frame type: %s", first)
+	frame := gjson.ParseBytes(first)
+	if frame.Get("type").String() != "response.create" || !frame.Get("store").Bool() ||
+		frame.Get("instructions").String() != "configured" || frame.Get("previous_response_id").Exists() ||
+		frame.Get("input.#").Int() != 1 || frame.Get("input.0.content").String() != "second" {
+		t.Fatalf("invalid xAI websocket frame: %s", first)
 	}
 }

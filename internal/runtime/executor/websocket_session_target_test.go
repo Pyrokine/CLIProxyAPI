@@ -2,7 +2,9 @@ package executor
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -248,25 +250,36 @@ func TestWebsocketRetryBindFailureClearsActiveSessionState(t *testing.T) {
 				}
 				primed := false
 				return func(runOpts cliproxyexecutor.Options) error {
-					if !primed {
+					first := !primed
+					if first {
 						wsURL := "ws" + strings.TrimPrefix(baseURL, "http") + "/responses"
+						token, _ := xaiCreds(auth)
+						owner := xaiWebsocketStateOwner{
+							authID: auth.ID, endpoint: baseURL, generation: auth.Generation, model: req.Model,
+							credential: sha256.Sum256([]byte(token)),
+						}
+						dialCtx := context.WithValue(
+							t.Context(), xaiWebsocketCredentialIdentityKey{}, owner.connectionIdentity(),
+						)
 						conn, _, _, errEnsure := executor.ensureUpstreamConn(
-							context.Background(),
-							auth,
-							executor.store.getOrCreate("retry-bind"),
-							auth.ID,
-							wsURL,
-							http.Header{},
+							dialCtx, auth, executor.store.getOrCreate("retry-bind"), auth.ID, wsURL, http.Header{},
 						)
 						if errEnsure != nil {
-							return errEnsure
+							t.Fatalf("prime xAI session: %v", errEnsure)
 						}
 						if errDeadline := conn.SetWriteDeadline(time.Now().Add(-time.Second)); errDeadline != nil {
-							return errDeadline
+							t.Fatalf("set xAI write deadline: %v", errDeadline)
 						}
 						primed = true
 					}
-					result, errExecute := executor.ExecuteStream(context.Background(), auth, req, runOpts)
+					result, errExecute := executor.ExecuteStream(t.Context(), auth, req, runOpts)
+					if first {
+						var timeout net.Error
+						var outcome codexRequestOutcomeUnknown
+						if !errors.As(errExecute, &timeout) || !timeout.Timeout() || !errors.As(errExecute, &outcome) {
+							t.Errorf("xAI initial write error = %v, want timeout with unknown outcome", errExecute)
+						}
+					}
 					if errExecute != nil {
 						return errExecute
 					}

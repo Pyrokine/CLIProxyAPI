@@ -93,13 +93,15 @@ func TestVertexStreamPreservesNonZeroUsageAfterZeroPlaceholder(t *testing.T) {
 			func(*http.Request) (*http.Response, error) {
 				return &http.Response{
 					StatusCode: http.StatusOK,
-					Header:     make(http.Header),
+					Header:     http.Header{"Content-Type": {"text/event-stream"}},
 					Body: io.NopCloser(
 						strings.NewReader(
-							"data: {\"candidates\":[],\"usageMetadata\":{\"promptTokenCount\":5,\"" +
-								"candidatesTokenCount\":7,\"thoughtsTokenCount\":3,\"totalTokenCount\":15}}\n" +
-								"data: {\"candidates\":[],\"usageMetadata\":{\"promptTokenCount\":0,\"" +
-								"candidatesTokenCount\":0,\"thoughtsTokenCount\":0,\"totalTokenCount\":0}}\n",
+							`data: {"candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]}}],` +
+								(`"usageMetadata":{"promptTokenCount":5,"candidatesTokenCount":7,` +
+									`"thoughtsTokenCount":3,"totalTokenCount":15}}`) + "\n\n" +
+								`data: {"candidates":[{"finishReason":"STOP"}],` +
+								(`"usageMetadata":{"promptTokenCount":0,"candidatesTokenCount":0,` +
+									`"thoughtsTokenCount":0,"totalTokenCount":0}}`) + "\n\n",
 						),
 					),
 				}, nil
@@ -111,9 +113,8 @@ func TestVertexStreamPreservesNonZeroUsageAfterZeroPlaceholder(t *testing.T) {
 		t.Fatal(errRequest)
 	}
 
-	exec := &GeminiVertexExecutor{}
-	stream, errStream := exec.handleVertexStreamResponse(
-		ctx,
+	stream, errStream := handleGeminiStreamResponse(
+		ctx, nil, "vertex",
 		client,
 		httpReq,
 		sdktranslator.FormatGemini,
@@ -176,9 +177,8 @@ func TestVertexStreamCancellationWinsOverBufferedUsage(t *testing.T) {
 		t.Fatal(errRequest)
 	}
 
-	exec := &GeminiVertexExecutor{}
-	stream, errStream := exec.handleVertexStreamResponse(
-		ctx,
+	stream, errStream := handleGeminiStreamResponse(
+		ctx, nil, "vertex",
 		client,
 		httpReq,
 		sdktranslator.FormatGemini,
@@ -270,8 +270,8 @@ func TestVertexStreamCanceledReadAfterTerminalPreservesUsage(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				stream, err := (&GeminiVertexExecutor{}).handleVertexStreamResponse(
-					ctx, client, httpReq,
+				stream, err := handleGeminiStreamResponse(
+					ctx, nil, "vertex", client, httpReq,
 					sdktranslator.FormatGemini, sdktranslator.FormatGemini,
 					cliproxyexecutor.Request{Model: "gemini-test"}, cliproxyexecutor.Options{}, nil, reporter,
 				)
@@ -334,9 +334,8 @@ func TestVertexStreamReadErrorWinsOverBufferedUsage(t *testing.T) {
 		t.Fatal(errRequest)
 	}
 
-	exec := &GeminiVertexExecutor{}
-	stream, errStream := exec.handleVertexStreamResponse(
-		ctx,
+	stream, errStream := handleGeminiStreamResponse(
+		ctx, nil, "vertex",
 		client,
 		httpReq,
 		sdktranslator.FormatGemini,
@@ -385,6 +384,71 @@ func TestVertexStreamReadErrorWinsOverBufferedUsage(t *testing.T) {
 	}
 }
 
+func TestGeminiFamilyStreamRejectsMalformedCompletionWithoutOutput(t *testing.T) {
+	for _, provider := range []string{"gemini", "vertex"} {
+		t.Run(
+			provider, func(t *testing.T) {
+				capture := &captureUsagePlugin{records: make(chan usage.Record, 2)}
+				registerTestUsagePlugin(t, capture)
+				ctx := usage.WithRequestedModelAlias(t.Context(), t.Name())
+				fixture := `data: {"candidates":[{"finishReason":"MALFORMED_FUNCTION_CALL"}]}` + "\n" +
+					`data: {"usageMetadata":{"promptTokenCount":9,"candidatesTokenCount":0,"totalTokenCount":9}}` + "\n"
+				client := &http.Client{
+					Transport: vertexUsageRoundTripFunc(
+						func(req *http.Request) (*http.Response, error) {
+							return &http.Response{
+								StatusCode: http.StatusOK,
+								Header:     http.Header{"Content-Type": {"text/event-stream"}},
+								Body:       io.NopCloser(strings.NewReader(fixture)),
+								Request:    req,
+							}, nil
+						},
+					),
+				}
+				request, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://fixture.test/stream", nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				stream, err := handleGeminiStreamResponse(
+					ctx, nil, provider, client, request, sdktranslator.FormatGemini, sdktranslator.FormatOpenAI,
+					cliproxyexecutor.Request{Model: "gemini-test"}, cliproxyexecutor.Options{}, nil,
+					newUsageReporter(ctx, provider, "gemini-test", nil),
+				)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var failure error
+				for chunk := range stream.Chunks {
+					if isGeminiStreamTerminalChunk(chunk.Payload) {
+						t.Fatalf("false terminal event: %q", chunk.Payload)
+					}
+					if chunk.Err != nil {
+						failure = chunk.Err
+					}
+				}
+				var disposition cliproxyexecutor.ExecutionDispositionError
+				if testExecutorStatusCode(failure) != http.StatusBadGateway || !errors.As(failure, &disposition) ||
+					!strings.Contains(failure.Error(), "MALFORMED_FUNCTION_CALL") {
+					t.Fatalf("malformed completion returned %v", failure)
+				}
+				result := disposition.ExecutionDisposition()
+				if result.EffectScope != cliproxyexecutor.StateEffectScopeRequest ||
+					result.RetryDirective != cliproxyexecutor.RetryDirectiveNoRetry {
+					t.Fatalf("malformed completion assigned credential state: %+v", result)
+				}
+				select {
+				case record := <-capture.records:
+					if !record.Failed || record.Detail.InputTokens != 9 || record.Detail.TotalTokens != 9 {
+						t.Fatalf("failed response usage = %+v", record)
+					}
+				case <-time.After(time.Second):
+					t.Fatal("failed response usage missing")
+				}
+			},
+		)
+	}
+}
+
 func TestVertexStreamPublishesSuccessfulZeroUsageOnce(t *testing.T) {
 	plugin := &captureUsagePlugin{records: make(chan usage.Record, 2)}
 	registerTestUsagePlugin(t, plugin)
@@ -395,8 +459,13 @@ func TestVertexStreamPublishesSuccessfulZeroUsageOnce(t *testing.T) {
 			func(*http.Request) (*http.Response, error) {
 				return &http.Response{
 					StatusCode: http.StatusOK,
-					Header:     make(http.Header),
-					Body:       io.NopCloser(strings.NewReader("data: {\"candidates\":[]}\n")),
+					Header:     http.Header{"Content-Type": {"text/event-stream"}},
+					Body: io.NopCloser(
+						strings.NewReader(
+							(`data: {"candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]},` +
+								`"finishReason":"STOP"}]}`) + "\n\n",
+						),
+					),
 				}, nil
 			},
 		),
@@ -406,9 +475,8 @@ func TestVertexStreamPublishesSuccessfulZeroUsageOnce(t *testing.T) {
 		t.Fatal(errRequest)
 	}
 
-	exec := &GeminiVertexExecutor{}
-	stream, errStream := exec.handleVertexStreamResponse(
-		ctx,
+	stream, errStream := handleGeminiStreamResponse(
+		ctx, nil, "vertex",
 		client,
 		httpReq,
 		sdktranslator.FromString("gemini"),

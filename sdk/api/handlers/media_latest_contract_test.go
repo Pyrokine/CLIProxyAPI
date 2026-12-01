@@ -33,7 +33,8 @@ func TestMediaAPIKeyRequirementOnlyAppliesToExplicitPublicImageTools(t *testing.
 					Metadata:     map[string]any{coreexecutor.PinnedAuthMetadataKey: "selected-credential"},
 				}
 				setImageCredentialRequirement(req, &opts)
-				if required, _ := opts.Metadata[coreexecutor.RequireAPIKeyAuthMetadataKey].(bool); required != test.want {
+				if required,
+					_ := opts.Metadata[coreexecutor.RequireAPIKeyAuthMetadataKey].(bool); required != test.want {
 					t.Fatalf("media API-key requirement=%t want=%t", required, test.want)
 				}
 				if opts.Metadata[coreexecutor.PinnedAuthMetadataKey] != "selected-credential" {

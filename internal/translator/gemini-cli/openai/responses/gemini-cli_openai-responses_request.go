@@ -1,6 +1,7 @@
 package responses
 
 import (
+	translatorcommon "github.com/Pyrokine/CLIProxyAPI/v6/internal/translator/common"
 	geminiclgemini "github.com/Pyrokine/CLIProxyAPI/v6/internal/translator/gemini-cli/gemini"
 	geminiresp "github.com/Pyrokine/CLIProxyAPI/v6/internal/translator/gemini/openai/responses"
 )
@@ -18,5 +19,7 @@ func convertOpenAIResponsesRequestToGeminiCLIChecked(modelName string, inputRawJ
 	if err != nil {
 		return nil, err
 	}
-	return geminiclgemini.ConvertGeminiRequestToGeminiCLI(modelName, geminiRequest, stream), nil
+	return geminiclgemini.ConvertGeminiRequestToGeminiCLI(
+		modelName, translatorcommon.StripGeminiServerToolInvocations(geminiRequest), stream,
+	), nil
 }

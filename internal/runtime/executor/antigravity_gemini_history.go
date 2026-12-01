@@ -6,8 +6,8 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/Pyrokine/CLIProxyAPI/v6/internal/runtime/executor/helps"
 	internalsignature "github.com/Pyrokine/CLIProxyAPI/v6/internal/signature"
-	translatorcommon "github.com/Pyrokine/CLIProxyAPI/v6/internal/translator/common"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/util"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
@@ -21,80 +21,24 @@ func sanitizeAntigravityGeminiRequestSignatures(modelName string, payload []byte
 	return normalizeAntigravityGeminiFunctionResponseRoles(payload)
 }
 
-var antigravityEmptyGeminiUserTurnJSON = []byte(`{"role":"user","parts":[{"text":""}]}`)
-
 func ensureAntigravityGeminiLeadingUserContent(modelName string, payload []byte) []byte {
 	if strings.Contains(strings.ToLower(modelName), "claude") {
 		return payload
 	}
-	if gjson.GetBytes(payload, "request.contents.0.role").String() != "model" {
-		return payload
-	}
-	return insertAntigravityGeminiBoundaryTurn(payload, true)
+	return helps.EnsureGeminiLeadingUserContent(payload, "request.contents")
 }
 
 func ensureAntigravityGeminiTrailingUserContent(modelName string, payload []byte) []byte {
 	if strings.Contains(strings.ToLower(modelName), "claude") {
 		return payload
 	}
-	contents := util.GetGJSONBytesNoCopy(payload, "request.contents")
-	if !contents.IsArray() {
-		return payload
-	}
-	contentArray := contents.Array()
-	if len(contentArray) == 0 {
-		return payload
-	}
-	last := contentArray[len(contentArray)-1]
-	role := strings.ToLower(strings.TrimSpace(last.Get("role").String()))
-	if (role != "model" && role != "assistant") || antigravityContentHasFunctionResponse(last) {
-		return payload
-	}
-	return insertAntigravityGeminiBoundaryTurn(payload, false)
+	payload = helps.DropGeminiTrailingThoughtOnlyContent(payload, "request.contents")
+	return helps.EnsureGeminiTrailingUserContent(payload, "request.contents")
 }
 
 func ensureAntigravityGeminiBoundaryUserContent(modelName string, payload []byte) []byte {
 	payload = ensureAntigravityGeminiLeadingUserContent(modelName, payload)
 	return ensureAntigravityGeminiTrailingUserContent(modelName, payload)
-}
-
-func insertAntigravityGeminiBoundaryTurn(payload []byte, leading bool) []byte {
-	contents := util.GetGJSONBytesNoCopy(payload, "request.contents")
-	if !contents.IsArray() {
-		return payload
-	}
-	contentArray := contents.Array()
-	if len(contentArray) == 0 {
-		return payload
-	}
-	items := make([][]byte, 0, len(contentArray)+1)
-	if leading {
-		items = append(items, antigravityEmptyGeminiUserTurnJSON)
-	}
-	for _, content := range contentArray {
-		items = append(items, []byte(content.Raw))
-	}
-	if !leading {
-		items = append(items, antigravityEmptyGeminiUserTurnJSON)
-	}
-	updated, errSet := sjson.SetRawBytes(payload, "request.contents", translatorcommon.JoinRawArray(items))
-	if errSet != nil {
-		return payload
-	}
-	return updated
-}
-
-func antigravityContentHasFunctionResponse(content gjson.Result) bool {
-	parts := content.Get("parts")
-	if !parts.IsArray() {
-		return false
-	}
-	for _, part := range parts.Array() {
-		if part.Get("functionResponse").Exists() {
-			return true
-		}
-	}
-	return false
 }
 
 type antigravityContentEdit struct {

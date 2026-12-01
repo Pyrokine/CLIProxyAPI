@@ -70,7 +70,7 @@ func TestAntigravitySignatureLengthStopsEveryExecutionEntry(t *testing.T) {
 func TestAntigravitySignatureLengthChecksRestoredCacheValue(t *testing.T) {
 	const model = "gemini-2.5-flash"
 	text := t.Name()
-	ctx := t.Context()
+	ctx := cache.WithSignatureCacheScope(t.Context(), t.Name(), false)
 	if !cache.CacheSignatureBestEffort(ctx, model, text, strings.Repeat("R", 32*1024*1024+1)) {
 		t.Fatal("failed to seed synthetic signature cache")
 	}

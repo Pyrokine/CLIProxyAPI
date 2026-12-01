@@ -3,6 +3,8 @@ package chat_completions
 import (
 	"testing"
 
+	"github.com/Pyrokine/CLIProxyAPI/v6/internal/signature"
+	sdktranslator "github.com/Pyrokine/CLIProxyAPI/v6/sdk/translator"
 	"github.com/tidwall/gjson"
 )
 
@@ -121,7 +123,13 @@ func TestConvertOpenAIRequestToAntigravityScopesRepeatedToolIDs(t *testing.T) {
 		"content\":\"continue\"},\n\t\t{\"role\":\"assistant\",\"tool_calls\":[{\"id\":\"call_reused\",\"" +
 		"type\":\"function\",\"function\":{\"name\":\"calculate\",\"arguments\":\"{}\"}}]},\n\t\t{\"role\":\"" +
 		"tool\",\"tool_call_id\":\"call_reused\",\"content\":\"second result\"}\n\t]}"
-	out := ConvertOpenAIRequestToAntigravity("gemini-3-flash", []byte(inputJSON), false)
+	out, err := sdktranslator.TranslateRequestChecked(
+		t.Context(), sdktranslator.FormatOpenAI,
+		sdktranslator.FormatAntigravity, "gemini-3-flash", []byte(inputJSON), false,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
 	var calls, results []gjson.Result
 	for _, turn := range gjson.GetBytes(out, "request.contents").Array() {
 		for _, part := range turn.Get("parts").Array() {
@@ -151,6 +159,117 @@ func TestConvertOpenAIRequestToAntigravityScopesRepeatedToolIDs(t *testing.T) {
 				want.result,
 			)
 		}
+	}
+}
+
+func TestRegisteredAntigravityChatToolResultTurns(t *testing.T) {
+	input := []byte(`{"messages":[
+		{"role":"user","content":"start"},
+		{"role":"assistant","content":[
+			{"type":"text","text":"history"},
+			{"type":"image_url","image_url":{"url":"data:image/png;base64,SA=="}},
+			{"type":"image_url","image_url":{"url":"https://example.invalid/remote.png"}}
+		],"tool_calls":[
+			{"id":"call_a","type":"function","function":{"name":"lookup","arguments":"{}"}},
+			{"id":"call_b","type":"function","function":{"name":"calculate","arguments":"{}"}}
+		]},
+		{"role":"tool","tool_call_id":"call_b","content":{"value":"B"}},
+		{"role":"user","content":[
+			{"type":"image_url","image_url":{"url":"data:image/png;base64,YQ=="}},
+			{"type":"text","text":"first note"},
+			{"type":"input_audio","input_audio":{"format":"mp3","data":"Yg=="}},
+			{"type":"text","text":"second note"}
+		]},
+		{"role":"tool","tool_call_id":"call_a","content":"A"},
+		{"role":"user","content":"third note"},
+		{"role":"developer","content":"separate reminder"},
+		{"role":"user","content":"separate user turn"}
+	]}`)
+	out := sdktranslator.TranslateRequestEnvelope(
+		t.Context(), sdktranslator.FormatOpenAI,
+		sdktranslator.FormatAntigravity, sdktranslator.RequestEnvelope{
+			Format: sdktranslator.FormatOpenAI, Model: "gemini-3-flash", Stream: true, Body: input,
+		},
+	)
+	if out.Err != nil {
+		t.Fatal(out.Err)
+	}
+	turns := gjson.GetBytes(out.Body, "request.contents").Array()
+	if out.Format != sdktranslator.FormatAntigravity || len(turns) != 5 {
+		t.Fatalf("expected merged tool follow-up with separate developer and user turns: %s", out.Body)
+	}
+	if err := signature.ValidateGeminiFunctionCallPairing(out.Body); err != nil {
+		t.Fatalf("invalid tool result pairing: %v; output=%s", err, out.Body)
+	}
+	for path, want := range map[string]string{
+		"1.parts.#": "4", "1.parts.0.text": `"history"`,
+		"1.parts.1.inlineData":      `{"mimeType":"image/png","data":"SA=="}`,
+		"1.parts.2.functionCall.id": `"call_a"`, "1.parts.3.functionCall.id": `"call_b"`,
+		"2.role": `"user"`, "2.parts.#": "7",
+		"2.parts.0.functionResponse.id": `"call_a"`, "2.parts.0.functionResponse.response": `{"result":"A"}`,
+		"2.parts.1.functionResponse.id": `"call_b"`, "2.parts.1.functionResponse.response": `{"result":{"value":"B"}}`,
+		"2.parts.2.inlineData.data": `"YQ=="`, "2.parts.3.text": `"first note"`,
+		"2.parts.4.inlineData": `{"mimeType":"audio/mpeg","data":"Yg=="}`, "2.parts.5.text": `"second note"`,
+		"2.parts.6.text": `"third note"`,
+		"4.parts.0.text": `"separate user turn"`,
+	} {
+		if got := gjson.GetBytes(out.Body, "request.contents."+path).Raw; got != want {
+			t.Errorf("contents.%s = %s, want %s; output=%s", path, got, want, out.Body)
+		}
+	}
+	if got := turns[3].Get("parts.0.text").String(); got != "<system-reminder>\nseparate reminder\n</system-reminder>" {
+		t.Fatalf("expected separate developer reminder, got %q; output=%s", got, out.Body)
+	}
+}
+
+func TestRegisteredAntigravityChatIsolatesUnpairedToolResults(t *testing.T) {
+	input := []byte(`{"messages":[
+		{"role":"assistant","tool_calls":[{"id":"past","type":"function","function":{"name":"lookup",` +
+		`"arguments":"{}"}}]},
+		{"role":"assistant","tool_calls":[{"id":"current","type":"function","function":{` +
+		`"name":"calculate","arguments":"{}"}}]},
+		{"role":"tool","tool_call_id":"current","content":"keep first"},
+		{"role":"tool","tool_call_id":"past","content":"too late"},
+		{"role":"tool","tool_call_id":"current","content":"duplicate"},
+		{"role":"user","content":"keep separate"}
+	]}`)
+	out, err := sdktranslator.TranslateRequestChecked(
+		t.Context(), sdktranslator.FormatOpenAI,
+		sdktranslator.FormatAntigravity, "gemini-3-flash", input, false,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	turns := gjson.GetBytes(out, "request.contents").Array()
+	if len(turns) != 7 {
+		t.Fatalf("expected separate turns for unpaired tool messages and the user: %s", out)
+	}
+	for path, want := range map[string]string{
+		"1.parts.0.functionResponse.response.result": `{}`,
+		"3.parts.#": "1", "3.parts.0.functionResponse.response.result": `"keep first"`,
+		"4.parts.0.text": `"Tool result (call_id=past): too late"`,
+		"5.parts.0.text": `"Tool result (call_id=current): duplicate"`,
+		"6.parts.0.text": `"keep separate"`,
+	} {
+		if got := gjson.GetBytes(out, "request.contents."+path).Raw; got != want {
+			t.Errorf("contents.%s = %s, want %s; output=%s", path, got, want, out)
+		}
+	}
+}
+
+func TestRegisteredAntigravityChatRefusesEmptyToolFollowUp(t *testing.T) {
+	input := []byte(`{"messages":[
+		{"role":"assistant","tool_calls":[{"id":"call_a","type":"function","function":{"name":"lookup",` +
+		`"arguments":"{}"}}]},
+		{"role":"tool","tool_call_id":"call_a","content":"done"},
+		{"role":"user","content":[{"type":"video_url","video_url":{"url":"https://example.invalid/video.mp4"}}]}
+	]}`)
+	out, err := sdktranslator.TranslateRequestChecked(
+		t.Context(), sdktranslator.FormatOpenAI,
+		sdktranslator.FormatAntigravity, "gemini-3-flash", input, false,
+	)
+	if err == nil || out != nil {
+		t.Fatalf("checked translation of unsupported-only follow-up = %s, %v; want refusal", out, err)
 	}
 }
 
@@ -206,8 +325,11 @@ func TestConvertOpenAIRequestToAntigravityPreservesReasoningBeforeVisibleContent
 
 	result := ConvertOpenAIRequestToAntigravity("gemini-3-flash", []byte(inputJSON), true)
 	contents := gjson.GetBytes(result, "request.contents").Array()
-	if len(contents) != 4 {
-		t.Fatalf("contents length = %d, want 4. Output: %s", len(contents), result)
+	if len(contents) != 3 {
+		t.Fatalf("contents length = %d, want 3. Output: %s", len(contents), result)
+	}
+	if contents[2].Get("parts.1.text").String() != "say ok" {
+		t.Fatalf("follow-up text does not follow the tool result: %s", result)
 	}
 	parts := contents[1].Get("parts").Array()
 	if len(parts) != 3 {
@@ -381,7 +503,7 @@ func assertNoAntigravityResponseSchemaAliases(t *testing.T, out []byte) {
 	}
 }
 
-func TestConvertOpenAIRequestToAntigravityTokenFallbackAndToolChoiceNone(t *testing.T) {
+func TestConvertOpenAIRequestToAntigravityTokenFallback(t *testing.T) {
 	for _, test := range []struct {
 		name string
 		body string
@@ -402,17 +524,42 @@ func TestConvertOpenAIRequestToAntigravityTokenFallbackAndToolChoiceNone(t *test
 			},
 		)
 	}
+}
 
-	for _, choice := range []string{`"none"`, `{"type":"none"}`} {
-		body := []byte((`{"messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{` +
-			`"name":"lookup","parameters":{"type":"object"}}}],"tool_choice":`) + choice + `}`)
-		out := ConvertOpenAIRequestToAntigravity("gemini-test", body, false)
-		if got := gjson.GetBytes(out, "request.toolConfig.functionCallingConfig.mode").String(); got != "NONE" {
-			t.Fatalf("tool mode = %q, want NONE; output=%s", got, out)
-		}
-		if gjson.GetBytes(out, "request.tools").Exists() {
-			t.Fatalf("request.tools must be omitted; output=%s", out)
-		}
+func TestRegisteredAntigravityChatToolChoiceNone(t *testing.T) {
+	for _, model := range []string{"gemini-3-flash", "claude-sonnet-4-6"} {
+		t.Run(
+			model, func(t *testing.T) {
+				for _, choice := range []string{`"none"`, `{"type":"none"}`} {
+					body := []byte(`{"messages":[{"role":"user","content":"hi"}],"tools":[
+					{"type":"function","function":{"name":"lookup","parameters":{"type":"object"}}},
+					{"google_search":{}},{"code_execution":{}},{"url_context":{}}
+				],"tool_choice":` + choice + `}`)
+					out, err := sdktranslator.TranslateRequestChecked(
+						t.Context(), sdktranslator.FormatOpenAI,
+						sdktranslator.FormatAntigravity, model, body, false,
+					)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if got := gjson.GetBytes(
+						out, "request.toolConfig.functionCallingConfig.mode",
+					).String(); got != "NONE" {
+						t.Fatalf("tool mode = %q, want NONE; output=%s", got, out)
+					}
+					tools := gjson.GetBytes(out, "request.tools")
+					if model == "claude-sonnet-4-6" {
+						if tools.Exists() {
+							t.Fatalf("Claude must omit disabled tools; output=%s", out)
+						}
+					} else if tools.Get(
+						"#",
+					).Int() != 1 || tools.Get("0.functionDeclarations.0.name").String() != "lookup" {
+						t.Fatalf("Gemini must keep only the function declarations; output=%s", out)
+					}
+				}
+			},
+		)
 	}
 }
 

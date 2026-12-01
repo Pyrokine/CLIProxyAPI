@@ -622,7 +622,10 @@ func TestNormalizeKimiToolsDirect(t *testing.T) {
 		]
 	}`)
 
-	normalized := normalizeKimiTools(input)
+	normalized, err := normalizeKimiTools(input)
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	toolParams := gjson.GetBytes(normalized, "tools.0.function.parameters")
 	if toolParams.Get("definitions").Exists() {

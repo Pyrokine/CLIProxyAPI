@@ -11,12 +11,43 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"strings"
 
 	translatorcommon "github.com/Pyrokine/CLIProxyAPI/v6/internal/translator/common"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/util"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
 )
+
+type antigravityGeminiStream struct {
+	sawOutput, terminal bool
+	modelVersion        string
+	responseID          string
+	usage               string
+}
+
+func (st *antigravityGeminiStream) observe(response []byte) {
+	root := gjson.ParseBytes(response)
+	if root.Get("error").IsObject() || root.Get("promptFeedback.blockReason").Str != "" {
+		st.terminal = true
+	}
+	for _, candidate := range root.Get("candidates").Array() {
+		if candidate.Get("finishReason").Str != "" {
+			st.terminal = true
+			break
+		}
+	}
+	st.sawOutput = st.sawOutput || translatorcommon.HasAntigravityResponsePayload(root)
+	if model := root.Get("modelVersion").Str; model != "" {
+		st.modelVersion = model
+	}
+	if id := root.Get("responseId").Str; id != "" {
+		st.responseID = id
+	}
+	if usage := root.Get("usageMetadata"); usage.IsObject() {
+		st.usage = usage.Raw
+	}
+}
 
 // convertAntigravityResponseToGemini parses and transforms an Antigravity API request into Gemini API format.
 // It extracts the model name, system instruction, message contents, and tool declarations
@@ -38,39 +69,68 @@ func convertAntigravityResponseToGemini(
 	ctx context.Context,
 	_ string,
 	originalRequestRawJSON, _, rawJSON []byte,
-	_ *any,
+	param *any,
 ) [][]byte {
+	rawJSON = bytes.TrimSpace(rawJSON)
 	if bytes.HasPrefix(rawJSON, []byte("data:")) {
 		rawJSON = bytes.TrimSpace(rawJSON[5:])
 	}
+	var state *antigravityGeminiStream
+	if param != nil {
+		if *param == nil {
+			*param = &antigravityGeminiStream{}
+		}
+		state, _ = (*param).(*antigravityGeminiStream)
+	}
 
 	alt := util.AltValue(ctx)
-	var chunk []byte
-	if alt == "" {
-		responseResult := gjson.GetBytes(rawJSON, "response")
-		if responseResult.Exists() {
-			chunk = []byte(responseResult.Raw)
-			chunk = restoreUsageMetadata(chunk)
-			chunk = restoreGeminiFunctionNames(chunk, originalRequestRawJSON)
+	if bytes.Equal(rawJSON, []byte("[DONE]")) {
+		if state == nil || state.terminal || !state.sawOutput {
+			return nil
 		}
-	} else {
-		chunkTemplate := []byte("[]")
-		responseResult := gjson.ParseBytes(rawJSON)
-		if responseResult.IsArray() {
-			responseResultItems := responseResult.Array()
-			for i := range responseResultItems {
-				responseResultItem := responseResultItems[i]
-				if responseResultItem.Get("response").Exists() {
-					response := convertAntigravityResponseToGeminiNonStream(
-						ctx, "", originalRequestRawJSON, nil, []byte(responseResultItem.Raw), nil,
-					)
-					chunkTemplate, _ = sjson.SetRawBytes(chunkTemplate, "-1", response)
-				}
-			}
+		state.terminal = true
+		chunk := []byte(`{"candidates":[{"content":{"role":"model","parts":[{"text":""}]},"finishReason":"STOP"}]}`)
+		if state.usage != "" {
+			chunk, _ = sjson.SetRawBytes(chunk, "usageMetadata", []byte(state.usage))
 		}
-		chunk = chunkTemplate
+		if state.modelVersion != "" {
+			chunk, _ = sjson.SetBytes(chunk, "modelVersion", state.modelVersion)
+		}
+		if state.responseID != "" {
+			chunk, _ = sjson.SetBytes(chunk, "responseId", state.responseID)
+		}
+		if alt != "" {
+			chunk = translatorcommon.JoinRawArray([][]byte{chunk})
+		}
+		return [][]byte{chunk}
 	}
-	return [][]byte{chunk}
+	transform := func(root gjson.Result) []byte {
+		response := root.Get("response")
+		if root.Get("error").IsObject() {
+			response = root
+		} else if !response.IsObject() {
+			return nil
+		}
+		chunk := restoreGeminiFunctionNames(restoreUsageMetadata([]byte(response.Raw)), originalRequestRawJSON)
+		if state != nil {
+			state.observe(chunk)
+		}
+		return chunk
+	}
+	root := gjson.ParseBytes(rawJSON)
+	if alt == "" {
+		if chunk := transform(root); len(chunk) > 0 {
+			return [][]byte{chunk}
+		}
+		return nil
+	}
+	var chunks [][]byte
+	for _, item := range root.Array() {
+		if chunk := transform(item); len(chunk) > 0 {
+			chunks = append(chunks, chunk)
+		}
+	}
+	return [][]byte{translatorcommon.JoinRawArray(chunks)}
 }
 
 // convertAntigravityResponseToGeminiNonStream converts a non-streaming Antigravity request to a non-streaming
@@ -92,12 +152,24 @@ func convertAntigravityResponseToGeminiNonStream(
 	originalRequestRawJSON, _, rawJSON []byte,
 	_ *any,
 ) []byte {
-	responseResult := gjson.GetBytes(rawJSON, "response")
-	if responseResult.Exists() {
-		chunk := restoreUsageMetadata([]byte(responseResult.Raw))
-		return restoreGeminiFunctionNames(chunk, originalRequestRawJSON)
+	if gjson.GetBytes(rawJSON, "error").IsObject() {
+		return rawJSON
 	}
-	return restoreGeminiFunctionNames(rawJSON, originalRequestRawJSON)
+	if response := gjson.GetBytes(rawJSON, "response"); response.IsObject() {
+		rawJSON = restoreUsageMetadata([]byte(response.Raw))
+	}
+	out := restoreGeminiFunctionNames(rawJSON, originalRequestRawJSON)
+	root := gjson.ParseBytes(out)
+	if root.Get("error").IsObject() || root.Get("promptFeedback.blockReason").Str != "" {
+		return out
+	}
+	for i, candidate := range root.Get("candidates").Array() {
+		if strings.TrimSpace(candidate.Get("finishReason").Str) == "" &&
+			translatorcommon.AntigravityCandidateHasOutput(candidate) {
+			out, _ = sjson.SetBytes(out, fmt.Sprintf("candidates.%d.finishReason", i), "STOP")
+		}
+	}
+	return out
 }
 
 func restoreGeminiFunctionNames(chunk, originalRequestRawJSON []byte) []byte {

@@ -15,13 +15,7 @@ import (
 	"github.com/tidwall/sjson"
 )
 
-const antigravityWebSearchSystemInstruction = ("You are a search engine bot. You will be given a query from " +
-	"a user. " +
-	"Yo") +
-	"ur task is to search the web for relevant information that will help t" +
-	"he user. You MUST perform a web search. Do not respond or interact wit" +
-	"h the user, please respond as if they typed the query into a search ba" +
-	"r."
+const antigravityWebSearchSystemInstruction = translatorcommon.AntigravityWebSearchSystemInstruction
 
 func antigravitySupportsNativeResponsesWebSearch(model string, modelInfo *registry.ModelInfo) bool {
 	if modelInfo != nil && modelInfo.NativeCapabilities != nil &&
@@ -70,11 +64,17 @@ func convertOpenAIResponsesRequestToAntigravityChecked(
 	if err != nil {
 		return nil, err
 	}
+	geminiRequest = translatorcommon.StripGeminiServerToolInvocations(geminiRequest)
+	if nativeWebSearch && gjson.GetBytes(geminiRequest, "tools.1.functionDeclarations").IsArray() {
+		// Native search requires a standalone envelope; the other tools may come from history.
+		geminiRequest, _ = sjson.DeleteBytes(geminiRequest, "tools.0")
+		nativeWebSearch = false
+	}
 	geminiRequest = restoreOpenAIResponsesToolOutputs(geminiRequest, outputsByCallID)
 	geminiRequest = restoreOpenAIResponsesClaudeReasoning(geminiRequest, rawJSON, modelName)
 	out := antigravgemini.ConvertGeminiRequestToAntigravity(modelName, geminiRequest, stream)
 	if search := gjson.GetBytes(geminiRequest, "tools.0.googleSearch"); nativeWebSearch && search.Exists() {
-		out, err = applyAntigravityResponsesWebSearch(out, search)
+		out, err = translatorcommon.ApplyAntigravityWebSearch(out, search)
 		if err != nil {
 			return nil, err
 		}
@@ -134,42 +134,6 @@ func restoreOpenAIResponsesClaudeReasoning(geminiRequest, request []byte, model 
 		}
 	}
 	return geminiRequest
-}
-
-func applyAntigravityResponsesWebSearch(payload []byte, search gjson.Result) ([]byte, error) {
-	tool, err := sjson.SetRawBytes([]byte(`{"googleSearch":{}}`), "googleSearch", []byte(search.Raw))
-	if err != nil {
-		return nil, err
-	}
-	tool, err = sjson.SetBytes(tool, "googleSearch.enhancedContent.imageSearch.maxResultCount", 5)
-	if err != nil {
-		return nil, err
-	}
-	payload, err = sjson.SetBytes(payload, "requestType", "web_search")
-	if err != nil {
-		return nil, err
-	}
-	payload, err = sjson.SetRawBytes(payload, "request.tools", translatorcommon.JoinRawArray([][]byte{tool}))
-	if err != nil {
-		return nil, err
-	}
-	instruction := gjson.GetBytes(payload, "request.systemInstruction")
-	for _, part := range instruction.Get("parts").Array() {
-		if part.Get("text").String() == antigravityWebSearchSystemInstruction {
-			return payload, nil
-		}
-	}
-	if !instruction.Exists() {
-		payload, err = sjson.SetBytes(payload, "request.systemInstruction.role", "user")
-		if err != nil {
-			return nil, err
-		}
-	}
-	return sjson.SetBytes(
-		payload,
-		"request.systemInstruction.parts.-1",
-		map[string]string{"text": antigravityWebSearchSystemInstruction},
-	)
 }
 
 func normalizeOpenAIResponsesBridgeRequest(inputRawJSON []byte) ([]byte, map[string]gjson.Result) {
@@ -310,7 +274,7 @@ func restoreOpenAIResponsesToolOutputs(
 					functionResponse = part.Get("function_response")
 					functionResponsePath = "function_response"
 				}
-				if functionResponse.Exists() {
+				if functionResponse.Exists() && functionResponse.Get("response.result").String() == "" {
 					callID := translatorcommon.GeminiToolCallID(functionResponse)
 					if output, ok := outputsByCallID[callID]; ok {
 						partJSON = setOpenAIResponsesFunctionOutput(partJSON, functionResponsePath, output)

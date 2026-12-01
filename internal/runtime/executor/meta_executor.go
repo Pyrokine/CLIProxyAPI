@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -343,15 +344,26 @@ func (e *MetaExecutor) prepareResponsesRequest(
 	if err != nil {
 		return nil, err
 	}
-	body = applyPayloadConfigWithRequest(
-		e.cfg, baseModel, e.Identifier(), from.String(), "", body, originalTranslated,
-		payloadRequestedModel(opts, req.Model), payloadRequestPath(opts), opts.Headers, e.Identifier(),
-	)
+	originalTranslated, err = metaPromptCacheRetention(originalTranslated, originalPayload)
+	if err != nil {
+		return nil, err
+	}
+	body, err = metaPromptCacheRetention(body, req.Payload)
+	if err != nil {
+		return nil, err
+	}
 	body = helps.SetStringIfDifferent(body, "model", baseModel)
 	body = helps.SetBoolIfDifferent(body, "stream", stream)
-	for _, field := range []string{
-		"generate", "prompt_cache_retention", "stream_options", "client_metadata",
-	} {
+	body, toolRules := applyPayloadConfigWithRequestTracked(
+		e.cfg, baseModel, e.Identifier(), from.String(), "", body, originalTranslated,
+		payloadRequestedModel(opts, req.Model), payloadRequestPath(opts), opts.Headers, e.Identifier(), "tools",
+	)
+	if effectiveModel := strings.TrimSpace(gjson.GetBytes(body, "model").String()); effectiveModel != "" {
+		baseModel = effectiveModel
+	}
+	body = helps.SetStringIfDifferent(body, "model", baseModel)
+	body = helps.SetBoolIfDifferent(body, "stream", stream)
+	for _, field := range []string{"generate", "stream_options", "client_metadata"} {
 		body, err = sjson.DeleteBytes(body, field)
 		if err != nil {
 			return nil, fmt.Errorf("meta executor: remove unsupported field %s: %w", field, err)
@@ -366,6 +378,27 @@ func (e *MetaExecutor) prepareResponsesRequest(
 	if err != nil {
 		return nil, err
 	}
+	if from == sdktranslator.FormatOpenAIResponse {
+		body, err = metaFilterResponseIncludes(body)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if !toolRules["tools"] {
+		switch baseModel {
+		case "muse-wonder-1.0", "muse-wonder-full-1.0", "muse-wonder-full-1.0-contributor":
+			body, err = metaNormalizeMuseTool(body)
+			if err != nil {
+				return nil, err
+			}
+		}
+	}
+	if baseModel == "muse-ember-1.0" {
+		body, err = metaNormalizeInlineAudio(body)
+		if err != nil {
+			return nil, err
+		}
+	}
 	return &metaPreparedRequest{
 		baseModel:       baseModel,
 		from:            from,
@@ -374,6 +407,59 @@ func (e *MetaExecutor) prepareResponsesRequest(
 		originalPayload: originalPayload,
 		body:            body,
 	}, nil
+}
+
+func metaPromptCacheRetention(body, source []byte) ([]byte, error) {
+	if retention := gjson.GetBytes(source, "prompt_cache_retention"); retention.Type == gjson.String {
+		if value := strings.TrimSpace(retention.String()); value != "" {
+			return sjson.SetBytes(body, "prompt_cache_retention", value)
+		}
+	}
+	return sjson.DeleteBytes(body, "prompt_cache_retention")
+}
+
+func metaFilterResponseIncludes(body []byte) ([]byte, error) {
+	includes := gjson.GetBytes(body, "include")
+	if !includes.IsArray() {
+		return body, nil
+	}
+	items := includes.Array()
+	kept := make([]string, 0, len(items))
+	for _, item := range items {
+		switch item.String() {
+		case "output.encrypted_content", "web_search_call.results":
+		default:
+			kept = append(kept, item.Raw)
+		}
+	}
+	if len(kept) == len(items) {
+		return body, nil
+	}
+	return sjson.SetRawBytes(body, "include", []byte("["+strings.Join(kept, ",")+"]"))
+}
+
+func metaNormalizeMuseTool(body []byte) ([]byte, error) {
+	tools := gjson.GetBytes(body, "tools").Array()
+	for _, tool := range tools {
+		if tool.Get("type").String() == "namespace" && tool.Get("name").String() == "muse" {
+			return body, nil
+		}
+	}
+	for i, tool := range tools {
+		if tool.Get("type").String() != "function" || tool.Get("namespace").String() != "muse" ||
+			tool.Get("name").String() != "submit_reminder_decision" {
+			continue
+		}
+		function, err := sjson.Delete(tool.Raw, "namespace")
+		if err != nil {
+			return nil, err
+		}
+		return sjson.SetRawBytes(
+			body, fmt.Sprintf("tools.%d", i),
+			[]byte(`{"type":"namespace","name":"muse","tools":[`+function+`]}`),
+		)
+	}
+	return body, nil
 }
 
 func sanitizeMetaWebSearchTools(body []byte) ([]byte, error) {
@@ -456,9 +542,26 @@ func (e *MetaExecutor) Execute(
 	if opts.SourceFormat.String() == metaAudioFormat {
 		return e.executeAudio(ctx, auth, req, opts)
 	}
+	compaction, err := prepareMetaCompaction(ctx, auth, &req, &opts)
+	if err != nil {
+		return resp, err
+	}
 	prepared, err := e.prepareResponsesRequest(ctx, req, opts, true)
 	if err != nil {
 		return resp, err
+	}
+	if prepared.body, err = compaction.finalizeRequest(prepared.body, true); err != nil {
+		return resp, err
+	}
+	if err = bindFinalModelContext(&req, auth, opts, prepared.baseModel); err != nil {
+		return resp, err
+	}
+	if compaction != nil && compaction.summary {
+		for _, field := range []string{"response_format", "text.format"} {
+			if prepared.body, err = sjson.DeleteBytes(prepared.body, field); err != nil {
+				return resp, err
+			}
+		}
 	}
 	reporter := newUsageReporter(ctx, e, prepared.baseModel, auth)
 	ctx = reporter.withContext(ctx)
@@ -481,13 +584,7 @@ func (e *MetaExecutor) Execute(
 	}()
 	recordAPIResponseMetadata(ctx, e.cfg, httpResp.StatusCode, httpResp.Header.Clone(), httpResp)
 	if httpResp.StatusCode < 200 || httpResp.StatusCode >= 300 {
-		data, errRead := readXAIResponseBody(httpResp.Body, maxXAIResponseBodyBytes)
-		if errRead != nil {
-			recordAPIResponseError(ctx, e.cfg, errRead)
-			return resp, errRead
-		}
-		appendAPIResponseChunk(ctx, e.cfg, data)
-		return resp, metaResponseError(httpResp.StatusCode, data, httpResp.Header)
+		return resp, e.readHTTPError(ctx, httpResp)
 	}
 	scanner := bufio.NewScanner(io.LimitReader(httpResp.Body, maxXAIResponseBodyBytes+1))
 	scanner.Split(scanSSEFrame)
@@ -495,6 +592,14 @@ func (e *MetaExecutor) Execute(
 	var data []byte
 	for scanner.Scan() {
 		frame := scanner.Bytes()
+		payload, hasData, valid := sseDataPayload(frame)
+		if !hasData && gjson.ValidBytes(frame) {
+			payload = bytes.TrimSpace(frame)
+			valid = true
+		}
+		if metaSubscriptionEvent(frame, payload) {
+			continue
+		}
 		data = append(data, frame...)
 		if len(data) > maxXAIResponseBodyBytes {
 			return resp, markResponseStarted(
@@ -503,29 +608,46 @@ func (e *MetaExecutor) Execute(
 				),
 			)
 		}
-		payload, hasData, valid := sseDataPayload(frame)
-		if !hasData && gjson.ValidBytes(frame) {
-			payload = bytes.TrimSpace(frame)
-			valid = true
-		}
 		if !valid {
 			break
 		}
 		root := gjson.ParseBytes(payload)
 		if root.Get("type").String() == "response.completed" || root.Get("type").String() == "response.incomplete" ||
 			root.Get("object").String() == "response" || root.Get("output").Exists() ||
-			metaEventError(payload) != nil {
+			metaEventError(payload, httpResp.Header) != nil {
 			break
 		}
 	}
 	appendAPIResponseChunk(ctx, e.cfg, data)
-	completed, errCompleted := metaCompletedEvent(data, reporter, &observedUsage)
+	completed, errCompleted := metaCompletedEvent(data, httpResp.Header, reporter, &observedUsage)
 	if errCompleted != nil {
 		if errRead := markResponseStarted(scanner.Err()); errRead != nil {
 			recordAPIResponseError(ctx, e.cfg, errRead)
 			return resp, errRead
 		}
+		recordAPIResponseError(ctx, e.cfg, errCompleted)
 		return resp, errCompleted
+	}
+	if compaction != nil && compaction.summary {
+		response := gjson.GetBytes(completed, "response")
+		if gjson.GetBytes(completed, "type").String() != "response.completed" {
+			return resp, acceptedRequestError{
+				responseStartedError{
+					cause: statusErr{
+						code: http.StatusBadGateway, msg: "meta compaction summary did not complete",
+					},
+				},
+			}
+		}
+		payload, errBuild := compaction.buildResponsesSummary([]byte(response.Raw))
+		if errBuild != nil {
+			return resp, openAICompatResponseFailure(errBuild, cliproxyexecutor.ExecutionOutcomeFailed)
+		}
+		if errContext := scannerOrContextError(ctx, nil); errContext != nil {
+			return resp, errContext
+		}
+		reporter.publish(ctx, observedUsage.detail)
+		return cliproxyexecutor.Response{Payload: payload, Headers: httpResp.Header.Clone()}, nil
 	}
 	var param any
 	payload := sdktranslator.TranslateNonStream(
@@ -553,6 +675,7 @@ func (e *MetaExecutor) Execute(
 
 func metaCompletedEvent(
 	data []byte,
+	headers http.Header,
 	reporter *usageReporter,
 	observedUsage *streamUsageBuffer,
 ) ([]byte, error) {
@@ -585,7 +708,7 @@ func metaCompletedEvent(
 				detail.ResponseServiceTier != "",
 			)
 		}
-		if err := metaEventError(payload); err != nil {
+		if err := metaEventError(payload, headers); err != nil {
 			return nil, err
 		}
 		switch gjson.GetBytes(payload, "type").String() {
@@ -608,7 +731,7 @@ func metaCompletedEvent(
 					detail.ResponseServiceTier != "",
 				)
 			}
-			if err := metaEventError(payload); err != nil {
+			if err := metaEventError(payload, headers); err != nil {
 				return nil, err
 			}
 			switch gjson.GetBytes(payload, "type").String() {
@@ -617,7 +740,16 @@ func metaCompletedEvent(
 			}
 			if gjson.GetBytes(payload, "object").String() == "response" ||
 				gjson.GetBytes(payload, "output").Exists() {
-				wrapped, err := sjson.SetRawBytes([]byte(`{"type":"response.completed"}`), "response", payload)
+				var event []byte
+				switch gjson.GetBytes(payload, "status").String() {
+				case "", "completed":
+					event = []byte(`{"type":"response.completed"}`)
+				case "incomplete":
+					event = []byte(`{"type":"response.incomplete"}`)
+				default:
+					return nil, metaIncompleteStream()
+				}
+				wrapped, err := sjson.SetRawBytes(event, "response", payload)
 				if err != nil {
 					return nil, fmt.Errorf("meta executor: wrap response: %w", err)
 				}
@@ -625,7 +757,26 @@ func metaCompletedEvent(
 			}
 		}
 	}
-	return nil, markResponseStarted(fmt.Errorf("meta executor: stream ended without a completed response"))
+	return nil, metaIncompleteStream()
+}
+
+func metaSubscriptionEvent(frame, payload []byte) bool {
+	const private = "response.subscription_usage"
+	for line := range bytes.SplitSeq(frame, []byte("\n")) {
+		if value, found := bytes.CutPrefix(
+			bytes.TrimSpace(line), []byte("event:"),
+		); found && string(bytes.TrimSpace(value)) == private {
+			return true
+		}
+	}
+	event := gjson.GetBytes(payload, "type").String()
+	return event == private || event == "" && gjson.GetBytes(payload, "subscription").IsObject()
+}
+
+func metaIncompleteStream() error {
+	return codexIncompleteStreamError{
+		code: http.StatusBadGateway, msg: "meta executor: stream ended without a completed response",
+	}
 }
 
 func (e *MetaExecutor) ExecuteStream(
@@ -640,6 +791,13 @@ func (e *MetaExecutor) ExecuteStream(
 			msg:  "meta executor: response compaction is unsupported",
 		}
 	}
+	if openAICompatCompactionTrigger(req, opts) {
+		result, err := e.Execute(ctx, auth, req, opts)
+		if err != nil {
+			return nil, err
+		}
+		return streamResponsesCompaction(result)
+	}
 	auth, err = e.ensureAuth(ctx, auth)
 	if err != nil {
 		return nil, err
@@ -650,8 +808,18 @@ func (e *MetaExecutor) ExecuteStream(
 	if opts.SourceFormat.String() == metaAudioFormat {
 		return e.executeAudioStream(ctx, auth, req, opts)
 	}
+	compaction, err := prepareMetaCompaction(ctx, auth, &req, &opts)
+	if err != nil {
+		return nil, err
+	}
 	prepared, err := e.prepareResponsesRequest(ctx, req, opts, true)
 	if err != nil {
+		return nil, err
+	}
+	if prepared.body, err = compaction.finalizeRequest(prepared.body, true); err != nil {
+		return nil, err
+	}
+	if err = bindFinalModelContext(&req, auth, opts, prepared.baseModel); err != nil {
 		return nil, err
 	}
 	reporter := newUsageReporter(ctx, e, prepared.baseModel, auth)
@@ -666,16 +834,11 @@ func (e *MetaExecutor) ExecuteStream(
 	}
 	recordAPIResponseMetadata(ctx, e.cfg, httpResp.StatusCode, httpResp.Header.Clone(), httpResp)
 	if httpResp.StatusCode < 200 || httpResp.StatusCode >= 300 {
-		data, readErr := readXAIResponseBody(httpResp.Body, maxXAIResponseBodyBytes)
+		upstreamErr := e.readHTTPError(ctx, httpResp)
 		if closeErr := httpResp.Body.Close(); closeErr != nil {
 			log.Errorf("meta executor: close response body: %v", closeErr)
 		}
-		if readErr != nil {
-			recordAPIResponseError(ctx, e.cfg, readErr)
-			return nil, readErr
-		}
-		appendAPIResponseChunk(ctx, e.cfg, data)
-		return nil, metaResponseError(httpResp.StatusCode, data, httpResp.Header)
+		return nil, upstreamErr
 	}
 	chunks := make(chan cliproxyexecutor.StreamChunk)
 	go func() {
@@ -692,21 +855,53 @@ func (e *MetaExecutor) ExecuteStream(
 		var observedUsage streamUsageBuffer
 		outputItems := make(map[int64][]byte)
 		var fallback [][]byte
+		var messages *helps.ResponsesTerminalMessages
+		translatedMessages := prepared.responseFormat == sdktranslator.FormatOpenAI
+		// Chat already reads terminal message parts in output order.
+		switch prepared.responseFormat {
+		case sdktranslator.FormatClaude, sdktranslator.FormatGemini, sdktranslator.FormatInteractions:
+			translatedMessages = true
+			fallthrough
+		case sdktranslator.FormatOpenAIResponse, sdktranslator.FormatCodex:
+			messages = &helps.ResponsesTerminalMessages{}
+		}
+		emitFrame := func(frame []byte) bool {
+			if ctx.Err() != nil {
+				reporter.publishFailureWithDetail(ctx, observedUsage.detail, ctx.Err())
+				return false
+			}
+			translated := sdktranslator.TranslateStream(
+				ctx, prepared.to, prepared.responseFormat, req.Model, prepared.originalPayload, prepared.body, frame,
+				&param,
+			)
+			if errTranslate := sdktranslator.ResponseTranslationError(&param); errTranslate != nil {
+				sendMetaStreamError(
+					ctx, chunks, reporter, e.cfg, &observedUsage,
+					statusErr{code: http.StatusBadGateway, msg: errTranslate.Error()},
+				)
+				return false
+			}
+			if !sendStreamPayloads(ctx, chunks, translated) {
+				reporter.publishFailureWithDetail(ctx, observedUsage.detail, ctx.Err())
+				return false
+			}
+			return true
+		}
 		for scanner.Scan() {
 			frame := bytes.Clone(scanner.Bytes())
+			payload, hasData, valid := sseDataPayload(frame)
+			if metaSubscriptionEvent(frame, payload) {
+				continue
+			}
 			appendAPIResponseChunk(ctx, e.cfg, frame)
 			if !isCompleteSSEFrame(frame) {
-				sendMetaStreamError(
-					ctx,
-					chunks,
-					reporter,
-					e.cfg,
-					&observedUsage,
-					fmt.Errorf("meta executor: incomplete stream event"),
-				)
+				streamErr := scannerOrContextError(ctx, scanner)
+				if streamErr == nil {
+					streamErr = metaIncompleteStream()
+				}
+				sendMetaStreamError(ctx, chunks, reporter, e.cfg, &observedUsage, streamErr)
 				return
 			}
-			payload, hasData, valid := sseDataPayload(frame)
 			terminal := false
 			if hasData {
 				if !valid {
@@ -725,53 +920,52 @@ func (e *MetaExecutor) ExecuteStream(
 							detail.ResponseServiceTier != "",
 						)
 					}
-					if eventErr := metaEventError(payload); eventErr != nil {
+					if eventErr := metaEventError(payload, httpResp.Header); eventErr != nil {
 						sendMetaStreamError(ctx, chunks, reporter, e.cfg, &observedUsage, eventErr)
 						return
 					}
-					switch gjson.GetBytes(payload, "type").String() {
+					event := gjson.ParseBytes(payload)
+					switch event.Get("type").String() {
 					case "response.output_item.done":
 						xaiCollectOutputItemDone(payload, outputItems, &fallback)
 					case "response.completed", "response.incomplete":
 						terminal = true
+						if messages != nil {
+							extra, terminalPayload, errSynthesize := messages.MissingFrames(event, payload)
+							if errSynthesize != nil {
+								sendMetaStreamError(ctx, chunks, reporter, e.cfg, &observedUsage, errSynthesize)
+								return
+							}
+							for _, data := range extra {
+								if !emitFrame(encodeSSEDataFrame(data)) {
+									return
+								}
+							}
+							payload = terminalPayload
+						}
 						payload = patchCodexCompletedOutput(payload, outputItems, fallback)
+					}
+					if !terminal && messages != nil {
+						messages.Observe(event)
+					}
+					if terminal || translatedMessages && (!bytes.HasPrefix(
+						frame, dataTag,
+					) || bytes.IndexByte(bytes.TrimSpace(frame), '\n') >= 0) {
 						frame = encodeSSEDataFrame(payload)
 					}
 				}
 			}
-			translated := sdktranslator.TranslateStream(
-				ctx,
-				prepared.to,
-				prepared.responseFormat,
-				req.Model,
-				prepared.originalPayload,
-				prepared.body,
-				frame,
-				&param,
-			)
-			if errTranslate := sdktranslator.ResponseTranslationError(&param); errTranslate != nil {
-				sendMetaStreamError(
-					ctx, chunks, reporter, e.cfg, &observedUsage,
-					statusErr{code: http.StatusBadGateway, msg: errTranslate.Error()},
-				)
-				return
-			}
-			if !sendStreamPayloads(ctx, chunks, translated) {
-				reporter.publishFailureWithDetail(ctx, observedUsage.detail, ctx.Err())
+			if !emitFrame(frame) {
 				return
 			}
 			if terminal {
-				if errContext := scannerOrContextError(ctx, nil); errContext != nil {
-					sendMetaStreamError(ctx, chunks, reporter, e.cfg, &observedUsage, errContext)
-					return
-				}
-				reporter.publish(ctx, observedUsage.detail)
+				reporter.publish(context.WithoutCancel(ctx), observedUsage.detail)
 				return
 			}
 		}
 		streamErr := scannerOrContextError(ctx, scanner)
 		if streamErr == nil {
-			streamErr = fmt.Errorf("meta executor: stream ended without a completed response")
+			streamErr = metaIncompleteStream()
 		}
 		sendMetaStreamError(ctx, chunks, reporter, e.cfg, &observedUsage, streamErr)
 	}()
@@ -798,11 +992,22 @@ func (e *MetaExecutor) CountTokens(
 	req cliproxyexecutor.Request,
 	opts cliproxyexecutor.Options,
 ) (cliproxyexecutor.Response, error) {
-	if _, err := e.ensureAuth(ctx, auth); err != nil {
+	auth, err := e.ensureAuth(ctx, auth)
+	if err != nil {
+		return cliproxyexecutor.Response{}, err
+	}
+	compaction, err := prepareMetaCompaction(ctx, auth, &req, &opts)
+	if err != nil {
 		return cliproxyexecutor.Response{}, err
 	}
 	prepared, err := e.prepareResponsesRequest(ctx, req, opts, false)
 	if err != nil {
+		return cliproxyexecutor.Response{}, err
+	}
+	if prepared.body, err = compaction.finalizeRequest(prepared.body, false); err != nil {
+		return cliproxyexecutor.Response{}, err
+	}
+	if err = bindFinalModelContext(&req, auth, opts, prepared.baseModel); err != nil {
 		return cliproxyexecutor.Response{}, err
 	}
 	enc, err := tokenizer.Get(tokenizer.O200kBase)
@@ -826,9 +1031,21 @@ func (e *MetaExecutor) CountTokens(
 	return cliproxyexecutor.Response{Payload: out}, nil
 }
 
+func (e *MetaExecutor) readHTTPError(ctx context.Context, response *http.Response) error {
+	body, errRead := readXAIResponseBody(response.Body, maxXAIResponseBodyBytes)
+	appendAPIResponseChunk(ctx, e.cfg, body)
+	upstreamErr := metaResponseError(response.StatusCode, body, response.Header)
+	if errRead != nil {
+		recordAPIResponseError(ctx, e.cfg, errRead)
+		message := upstreamErr.Error()
+		return responseStartedError{cause: errors.Join(upstreamErr, errRead), body: &message}
+	}
+	return upstreamErr
+}
+
 func metaResponseError(status int, body []byte, headers http.Header) error {
 	err := newUpstreamStatusErrMessage(status, fmt.Sprintf("meta upstream returned HTTP %d", status), headers)
-	if status == http.StatusTooManyRequests || status == http.StatusNotFound {
+	if err.retryAfter == nil && (status == http.StatusTooManyRequests || status == http.StatusNotFound) {
 		if reset := gjson.GetBytes(body, "error.resets_at").Int(); reset > 0 {
 			if delay := time.Until(time.Unix(reset, 0)); delay > 0 {
 				err.retryAfter = &delay
@@ -871,7 +1088,7 @@ func (e metaQuotaError) Unwrap() error {
 	return e.statusErr
 }
 
-func metaEventError(payload []byte) error {
+func metaEventError(payload []byte, headers http.Header) error {
 	root := gjson.ParseBytes(payload)
 	eventType := root.Get("type").String()
 	if eventType != "error" && eventType != "response.error" && eventType != "response.failed" &&
@@ -886,5 +1103,5 @@ func metaEventError(payload []byte) error {
 		}
 	}
 	status := codexEventFailureStatus(root, errNode)
-	return markResponseStarted(metaResponseError(status, payload, nil))
+	return markResponseStarted(metaResponseError(status, payload, headers))
 }

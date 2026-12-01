@@ -41,7 +41,7 @@ func TestConsumeDevinFramesMergesUsagePresence(t *testing.T) {
 	)
 	stream := testDevinConnectStream(frame)
 
-	response, logBody, _, err := consumeDevinFrames(bytes.NewReader(stream), "devin/swe-2")
+	response, logBody, _, err := consumeDevinFrames(bytes.NewReader(stream), "devin/swe-2", nil, nil)
 	if err != nil {
 		t.Fatalf("consumeDevinFrames() error = %v", err)
 	}
@@ -70,7 +70,7 @@ func TestDevinResponseSeparatesCacheWritesFromInputUsage(t *testing.T) {
 	usageField = testDevinVarintField(usageField, 5, 2)
 	stream := testDevinConnectStream(testDevinBytesField(nil, 7, usageField))
 
-	response, logBody, _, err := consumeDevinFrames(bytes.NewReader(stream), "devin/swe-2")
+	response, logBody, _, err := consumeDevinFrames(bytes.NewReader(stream), "devin/swe-2", nil, nil)
 	if err != nil {
 		t.Fatalf("consume Devin cache write usage: %v", err)
 	}
@@ -91,7 +91,7 @@ func TestDevinResponseSeparatesCacheWritesFromInputUsage(t *testing.T) {
 	go func() {
 		defer close(out)
 		executor.streamDevinFrames(
-			ctx, bytes.NewReader(stream),
+			nil, ctx, bytes.NewReader(stream),
 			cliproxyexecutor.Request{Model: "devin/swe-2"},
 			cliproxyexecutor.Options{ResponseFormat: sdktranslator.FormatInteractions}, nil,
 			newUsageReporter(ctx, executor, "devin/swe-2", nil), out,
@@ -130,8 +130,9 @@ func TestDevinCacheWriteExplicitZeroAndFailureDetail(t *testing.T) {
 		bytes.NewReader(
 			testDevinConnectStream(
 				testDevinBytesField(nil, 7, zeroUsage),
+				testDevinVarintField(nil, 5, devinStopContentFilter),
 			),
-		), "devin/swe-2",
+		), "devin/swe-2", nil, nil,
 	)
 	if err != nil {
 		t.Fatalf("consume explicit zero cache writes: %v", err)
@@ -201,7 +202,7 @@ func TestConsumeDevinFramesHandlesCompressedUTF8AndTools(t *testing.T) {
 		)...,
 	)
 
-	response, _, _, err := consumeDevinFrames(bytes.NewReader(stream), "devin/swe-2")
+	response, _, _, err := consumeDevinFrames(bytes.NewReader(stream), "devin/swe-2", nil, nil)
 	if err != nil {
 		t.Fatalf("consumeDevinFrames() error = %v", err)
 	}
@@ -239,7 +240,7 @@ func TestDevinSequentialAndInterleavedToolCallsPreserveIdentity(t *testing.T) {
 		"bash_1":  `{"command":"2>&1"}`,
 	}
 
-	response, _, _, err := consumeDevinFrames(bytes.NewReader(stream), "devin/swe-2")
+	response, _, _, err := consumeDevinFrames(bytes.NewReader(stream), "devin/swe-2", nil, nil)
 	if err != nil {
 		t.Fatalf("non-stream consumeDevinFrames: %v", err)
 	}
@@ -259,7 +260,7 @@ func TestDevinSequentialAndInterleavedToolCallsPreserveIdentity(t *testing.T) {
 	go func() {
 		defer close(out)
 		executor.streamDevinFrames(
-			ctx, bytes.NewReader(stream),
+			nil, ctx, bytes.NewReader(stream),
 			cliproxyexecutor.Request{Model: "devin/swe-2"},
 			cliproxyexecutor.Options{ResponseFormat: sdktranslator.FormatInteractions}, nil,
 			newUsageReporter(ctx, executor, "devin/swe-2", nil), out,
@@ -336,7 +337,7 @@ func TestDevinResponsesStreamSeparatesSequentialToolCalls(t *testing.T) {
 	go func() {
 		defer close(out)
 		executor.streamDevinFrames(
-			ctx, bytes.NewReader(stream),
+			nil, ctx, bytes.NewReader(stream),
 			cliproxyexecutor.Request{Model: "devin/swe-2"},
 			cliproxyexecutor.Options{ResponseFormat: sdktranslator.FormatOpenAIResponse}, nil,
 			newUsageReporter(ctx, executor, "devin/swe-2", nil), out,
@@ -389,7 +390,7 @@ func TestDevinPostToolTextFollowsCompletedToolCall(t *testing.T) {
 		testDevinBytesField(nil, 3, []byte("before")),
 		append(testDevinBytesField(nil, 6, tool), testDevinBytesField(nil, 3, []byte("after"))...),
 	)
-	response, _, _, err := consumeDevinFrames(bytes.NewReader(stream), "devin/swe-2")
+	response, _, _, err := consumeDevinFrames(bytes.NewReader(stream), "devin/swe-2", nil, nil)
 	if err != nil {
 		t.Fatalf("non-stream post-tool content: %v", err)
 	}
@@ -411,7 +412,7 @@ func TestDevinPostToolTextFollowsCompletedToolCall(t *testing.T) {
 				go func() {
 					defer close(out)
 					executor.streamDevinFrames(
-						ctx, bytes.NewReader(stream),
+						nil, ctx, bytes.NewReader(stream),
 						cliproxyexecutor.Request{Model: "devin/swe-2"},
 						cliproxyexecutor.Options{ResponseFormat: format}, nil,
 						newUsageReporter(ctx, executor, "devin/swe-2", nil), out,
@@ -518,7 +519,7 @@ func TestDevinCustomToolOutputFailsWithoutToolBridge(t *testing.T) {
 	go func() {
 		defer close(out)
 		executor.streamDevinFrames(
-			ctx, bytes.NewReader(stream),
+			nil, ctx, bytes.NewReader(stream),
 			cliproxyexecutor.Request{Model: "devin/swe-2"},
 			cliproxyexecutor.Options{ResponseFormat: sdktranslator.FormatOpenAIResponse}, nil,
 			newUsageReporter(ctx, executor, "devin/swe-2", nil), out,
@@ -591,7 +592,7 @@ func TestDevinRepeatedToolIndexEnforcesDistinctCallLimit(t *testing.T) {
 					frames = append(frames, testDevinBytesField(nil, 6, tool))
 				}
 				response, _, _, err := consumeDevinFrames(
-					bytes.NewReader(testDevinConnectStream(frames...)), "devin/swe-2",
+					bytes.NewReader(testDevinConnectStream(frames...)), "devin/swe-2", nil, nil,
 				)
 				if count == 129 {
 					if err == nil ||
@@ -777,7 +778,7 @@ func TestConsumeDevinFramesRejectsProtocolFailures(t *testing.T) {
 	for _, test := range tests {
 		t.Run(
 			test.name, func(t *testing.T) {
-				_, _, _, err := consumeDevinFrames(bytes.NewReader(test.stream), "devin/swe-2")
+				_, _, _, err := consumeDevinFrames(bytes.NewReader(test.stream), "devin/swe-2", nil, nil)
 				if err == nil {
 					t.Fatal("consumeDevinFrames() error = nil")
 				}
@@ -824,7 +825,7 @@ func TestDevinStreamLifecycleAndUsageExactlyOnce(t *testing.T) {
 	go func() {
 		defer close(out)
 		executor.streamDevinFrames(
-			ctx,
+			nil, ctx,
 			bytes.NewReader(stream),
 			cliproxyexecutor.Request{Model: "devin/swe-2"},
 			cliproxyexecutor.Options{ResponseFormat: sdktranslator.FormatInteractions},
@@ -1027,7 +1028,7 @@ func TestDevinResponsesStreamWaitsForToolIdentity(t *testing.T) {
 				go func() {
 					defer close(out)
 					executor.streamDevinFrames(
-						ctx, bytes.NewReader(stream),
+						nil, ctx, bytes.NewReader(stream),
 						cliproxyexecutor.Request{Model: "devin/swe-2"},
 						cliproxyexecutor.Options{ResponseFormat: sdktranslator.FormatOpenAIResponse}, nil,
 						newUsageReporter(ctx, executor, "devin/swe-2", nil), out,
@@ -1091,7 +1092,7 @@ func TestDevinStreamLateSignatureTargetsOriginalThoughtStep(t *testing.T) {
 	go func() {
 		defer close(out)
 		executor.streamDevinFrames(
-			ctx,
+			nil, ctx,
 			bytes.NewReader(stream),
 			cliproxyexecutor.Request{Model: "devin/swe-2"},
 			cliproxyexecutor.Options{ResponseFormat: sdktranslator.FormatInteractions},
@@ -1181,7 +1182,7 @@ func TestDevinStreamDefersToolStartUntilLateSignature(t *testing.T) {
 	go func() {
 		defer close(out)
 		executor.streamDevinFrames(
-			ctx, bytes.NewReader(stream),
+			nil, ctx, bytes.NewReader(stream),
 			cliproxyexecutor.Request{Model: "devin/swe-2"},
 			cliproxyexecutor.Options{ResponseFormat: sdktranslator.FormatInteractions}, nil,
 			newUsageReporter(ctx, executor, "devin/swe-2", nil), out,
@@ -1234,7 +1235,7 @@ func TestDevinResponsesStreamPreservesSplitLateSignature(t *testing.T) {
 	go func() {
 		defer close(out)
 		executor.streamDevinFrames(
-			ctx, bytes.NewReader(stream),
+			nil, ctx, bytes.NewReader(stream),
 			cliproxyexecutor.Request{Model: "devin/swe-2"},
 			cliproxyexecutor.Options{ResponseFormat: sdktranslator.FormatOpenAIResponse}, nil,
 			newUsageReporter(ctx, executor, "devin/swe-2", nil), out,
@@ -1295,7 +1296,7 @@ func TestDevinImmediateTrailerErrorPrecedesResponseBody(t *testing.T) {
 	go func() {
 		defer close(out)
 		executor.streamDevinFrames(
-			ctx, bytes.NewReader(stream), cliproxyexecutor.Request{Model: "devin/swe-2"},
+			nil, ctx, bytes.NewReader(stream), cliproxyexecutor.Request{Model: "devin/swe-2"},
 			cliproxyexecutor.Options{ResponseFormat: sdktranslator.FormatOpenAIResponse}, nil,
 			newUsageReporter(ctx, executor, "devin/swe-2", nil), out,
 		)
@@ -1307,6 +1308,10 @@ func TestDevinImmediateTrailerErrorPrecedesResponseBody(t *testing.T) {
 	if len(chunks) != 1 || chunks[0].Err == nil || len(chunks[0].Payload) > 0 ||
 		testExecutorStatusCode(chunks[0].Err) != http.StatusTooManyRequests {
 		t.Fatalf("immediate upstream failure chunks = %#v, want HTTP 429 error before response body", chunks)
+	}
+	classified, ok := errors.AsType[cliproxyexecutor.ExecutionDispositionError](chunks[0].Err)
+	if !ok || classified.ExecutionDisposition().RetryDirective != cliproxyexecutor.RetryDirectiveRetryAfter {
+		t.Fatalf("initial rate limit lost its retry directive: %v", chunks[0].Err)
 	}
 }
 
@@ -1322,7 +1327,7 @@ func TestDevinStreamFailureIsTerminalExactlyOnce(t *testing.T) {
 	go func() {
 		defer close(out)
 		executor.streamDevinFrames(
-			ctx,
+			nil, ctx,
 			bytes.NewReader(stream),
 			cliproxyexecutor.Request{Model: "devin/swe-2"},
 			cliproxyexecutor.Options{ResponseFormat: sdktranslator.FormatInteractions},

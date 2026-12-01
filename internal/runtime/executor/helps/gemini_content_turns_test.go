@@ -1,6 +1,7 @@
 package helps
 
 import (
+	"bytes"
 	"strings"
 	"testing"
 
@@ -143,6 +144,22 @@ func TestEnsureGeminiTrailingUserContent(t *testing.T) {
 			path:      "contents",
 			wantRoles: "model",
 		},
+		{
+			name: "model tool result carrying media gets a user boundary",
+			inputJSON: ((`{"contents":[{"role":"model","parts":[{"functionResponse":{` +
+				`"id":"call-1","parts":[{"inlineData":{`) +
+				`"mimeType":"image/png","data":"c2FtcGxl"}}]}}]}]}`),
+			path:      "contents",
+			wantRoles: "model,user",
+		},
+		{
+			name: "user tool result carrying media stays in its turn",
+			inputJSON: ((`{"contents":[{"role":"user","parts":[{"functionResponse":{` +
+				`"id":"call-1","parts":[{"fileData":{`) +
+				`"fileUri":"gs://example.invalid/sample"}}]}}]}]}`),
+			path:      "contents",
+			wantRoles: "user",
+		},
 		{name: "empty contents unchanged", inputJSON: `{"contents":[]}`, path: "contents"},
 		{name: "missing contents unchanged", inputJSON: `{"model":"test"}`, path: "contents"},
 	}
@@ -168,6 +185,31 @@ func TestEnsureGeminiTrailingUserContent(t *testing.T) {
 				}
 			},
 		)
+	}
+}
+
+func TestDropGeminiTrailingThoughtOnlyContent(t *testing.T) {
+	for _, tc := range []struct {
+		part string
+		kept int64
+	}{
+		{`{"thought":true,"text":"reasoning","thoughtSignature":"fixture"}`, 1},
+		{`{"thought":true,"functionResponse":{"id":"result"}}`, 2},
+		{`{"thought":true,"inlineData":{"data":"Zml4dHVyZQ=="}}`, 2},
+		{`{"text":"visible"}`, 2},
+	} {
+		input := []byte(
+			`{"contents":[{"role":"user","parts":[{"text":"hello"}]},{"role":"model","parts":[` + tc.part + `]}]}`,
+		)
+		output := DropGeminiTrailingThoughtOnlyContent(input, "contents")
+		if gjson.GetBytes(output, "contents.#").Int() != tc.kept || gjson.GetBytes(
+			output, "contents.0.parts.0.text",
+		).Str != "hello" {
+			t.Fatalf("unexpected history for %s: %s", tc.part, output)
+		}
+		if tc.kept == 2 && !bytes.Equal(output, input) {
+			t.Fatalf("non-reasoning content changed: %s", output)
+		}
 	}
 }
 

@@ -81,6 +81,46 @@ func TestClearAntigravityReasoningReplayOnInvalidSignatureKeepsNewGeneration(t *
 	}
 }
 
+func TestAntigravityReasoningReplayAssemblesToolArgumentsBeforeCaching(t *testing.T) {
+	internalcache.ClearAntigravityReasoningReplayCache()
+	t.Cleanup(internalcache.ClearAntigravityReasoningReplayCache)
+	const first = (`{"response":{"candidates":[{"content":{"parts":[{"functionCall":{"name":"lookup","id":"one",` +
+		`"partialArgs":[{"jsonPath":"$.q","stringValue":"north ","willContinue":true}],"willContinue":true}}]}}]}}`)
+	const last = (`{"response":{"candidates":[{"content":{"parts":[{"functionCall":{"id":"one","partialArgs":[{` +
+		`"jsonPath":"$.q","stringValue":"gate"}],"willContinue":false}},{"functionCall":{"name":"lookup","id":"two",` +
+		`"args":{"q":"south gate"}}}]},"finishReason":"STOP"}]}}`)
+	const premature = `{"response":{"candidates":[{"finishReason":"STOP"}]}}`
+	for i, terminal := range []string{last, premature} {
+		scope := antigravityReasoningReplayScope{
+			modelName: "gemini-3-flash-agent", sessionKey: fmt.Sprintf("%s:%d", t.Name(), i),
+		}
+		acc := newAntigravityReasoningReplayAccumulator(
+			scope, []byte(`{"request":{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}}`),
+		)
+		if acc == nil {
+			t.Fatalf("missing replay accumulator for fixture scope %q", scope.sessionKey)
+		}
+		acc.observeResponsePayload([]byte(first))
+		if len(acc.items) != 0 {
+			t.Fatal("incomplete arguments created replay state")
+		}
+		acc.observeResponsePayload([]byte(terminal))
+		acc.commit(t.Context())
+		items, found := internalcache.GetAntigravityReasoningReplayItems(scope.modelName, scope.sessionKey)
+		if terminal == premature {
+			if found || len(acc.items) != 0 || !acc.invalidToolArguments {
+				t.Fatalf("incomplete terminal admitted a tool: %q", acc.items)
+			}
+			continue
+		}
+		if !found || len(items) != 2 || gjson.GetBytes(
+			items[0], "args.q",
+		).Str != "north gate" || gjson.GetBytes(items[1], "partIndex").Int() != 1 {
+			t.Fatalf("replay lost logical tool positions or complete arguments: %q", items)
+		}
+	}
+}
+
 func TestAntigravityReasoningReplayAccumulatorMultiToolSSEChunks(t *testing.T) {
 	internalcache.ClearAntigravityReasoningReplayCache()
 	t.Cleanup(internalcache.ClearAntigravityReasoningReplayCache)
@@ -1528,21 +1568,10 @@ func TestAntigravityReasoningReplayPreservesRepeatedIDLessCalls(t *testing.T) {
 	acc := newAntigravityReasoningReplayAccumulator(scope, request1)
 	acc.observeSSELine(
 		[]byte(
-			(`data: {"response":{"candidates":[{"content":{"parts":` +
-				`[{"thoughtSignature":` +
-				`"`) +
-				sig1 +
-				(`","functionCal` +
-					`l":{"name":` +
-					`"run_command",` +
-					`"args":{"comma` +
-					`nd":"same"}}},` +
-					`{"thoughtSigna` +
-					`ture":` +
-					`"`) +
-				sig2 +
-				(`","functionCall":{"name":"run_command","args":{"command":"same"}}}]},"finishReason":"STOP"}]` +
-					`}}`),
+			`data: {"response":{"candidates":[{"content":{"parts":[{"thoughtSignature":"` + sig1 +
+				`","functionCall":{"name":"run_command","args":{"command":"same"}}},` +
+				`{"thoughtSignature":"` + sig2 +
+				`","functionCall":{"name":"run_command","args":{"command":"same"}}}]},"finishReason":"STOP"}]}}`,
 		),
 	)
 	acc.commit(context.Background())
@@ -2406,9 +2435,7 @@ func TestPrepareAntigravityGeminiReasoningReplayRestoresClaudeToolProvenanceWith
 			nativeID +
 			`","args":` +
 			nativeArgs +
-			(`,"thoughtSigna` +
-				`ture":` +
-				`"`) +
+			`,"thoughtSignature":"` +
 			signature +
 			`"}`,
 	)
@@ -2519,9 +2546,7 @@ func TestApplyAntigravityReasoningReplayRebuildsIndexAfterIdentityMutation(t *te
 				nativeID +
 				`","args":` +
 				args +
-				(`,"thoughtSigna` +
-					`ture":` +
-					`"`) +
+				`,"thoughtSignature":"` +
 				signature +
 				`"}`,
 		),
@@ -2567,9 +2592,7 @@ func TestApplyAntigravityReasoningReplayCompletesFinalIdentityMutation(t *testin
 			nativeID +
 			`","args":` +
 			args +
-			(`,"thoughtSigna` +
-				`ture":` +
-				`"`) +
+			`,"thoughtSignature":"` +
 			signature +
 			`"}`,
 	)
@@ -3200,25 +3223,79 @@ func TestPrepareAntigravityGeminiReasoningReplayDegradesAndDeletesReplayThatBrea
 			`,"thoughtSignature":"pairing-failure-signature-123456789"}`,
 	)
 	sessionKey := antigravityReasoningReplayScopeFromPayload(model, payload).sessionKey
-	if !internalcache.AntigravityReasoningReplayItems(model, sessionKey, [][]byte{item}) {
-		t.Fatal("failed to cache pairing-failure replay item")
-	}
+	for _, tc := range []struct {
+		name       string
+		readOnly   bool
+		concurrent bool
+	}{
+		{name: "count preserves existing history", readOnly: true},
+		{name: "finished response replaces invalidated history"},
+		{name: "finished response preserves a concurrent replacement", concurrent: true},
+	} {
+		t.Run(
+			tc.name, func(t *testing.T) {
+				if !internalcache.AntigravityReasoningReplayItems(model, sessionKey, [][]byte{item}) {
+					t.Fatal("failed to cache pairing-failure replay item")
+				}
+				var stored []byte
+				if tc.readOnly {
+					items, found := internalcache.GetAntigravityReasoningReplayItems(model, sessionKey)
+					if !found || len(items) != 1 {
+						t.Fatal("count fixture not present in the cache")
+					}
+					stored = items[0]
+				}
+				ctx := t.Context()
+				out, scope, err := prepareAntigravityGeminiReasoningReplayPayload(
+					ctx, model, cliproxyexecutor.Request{Model: model, Payload: payload},
+					cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatClaude, CountTokens: tc.readOnly},
+					payload,
+				)
+				if err != nil || !bytes.Equal(out, payload) {
+					t.Fatalf("pairing failure did not retain the original request: %v", err)
+				}
+				items, found := internalcache.GetAntigravityReasoningReplayItems(model, sessionKey)
+				if tc.readOnly {
+					if !found || len(items) != 1 || !bytes.Equal(items[0], stored) {
+						t.Fatal("counting changed the cached history")
+					}
+					return
+				}
+				if found {
+					t.Fatal("pairing-breaking replay generation was not conditionally deleted")
+				}
 
-	out, _, errPrepare := prepareAntigravityGeminiReasoningReplayPayload(
-		context.Background(),
-		model,
-		cliproxyexecutor.Request{Model: model, Payload: payload},
-		cliproxyexecutor.Options{SourceFormat: sdktranslator.FromString("claude")},
-		payload,
-	)
-	if errPrepare != nil {
-		t.Fatalf("prepare failed instead of degrading: %v", errPrepare)
-	}
-	if !bytes.Equal(out, payload) {
-		t.Fatalf("pairing failure did not degrade to original payload: %s", out)
-	}
-	if _, found := internalcache.GetAntigravityReasoningReplayItems(model, sessionKey); found {
-		t.Fatal("pairing-breaking replay generation was not conditionally deleted")
+				fragment := (`{"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"next",` +
+					`"thoughtSignature":"completed-test-signature"}]}`)
+				cacheAntigravityReasoningReplayFromResponse(ctx, scope, out, []byte(fragment+`}]}}`))
+				if _, found := internalcache.GetAntigravityReasoningReplayItems(model, sessionKey); found {
+					t.Fatal("incomplete response published replay history")
+				}
+				want := "completed-test-signature"
+				if tc.concurrent {
+					want = "concurrent-test-signature"
+					replacement := []byte(
+						`{"type":"thought_signature","contentIndex":0,"partIndex":0,"thoughtSignature":"` + want + `"}`,
+					)
+					if !internalcache.AntigravityReasoningReplayItems(model, sessionKey, [][]byte{replacement}) {
+						t.Fatal("failed to publish concurrent history")
+					}
+				}
+				cacheAntigravityReasoningReplayFromResponse(
+					ctx, scope, out, []byte(fragment+`,"finishReason":"STOP"}]}}`),
+				)
+				items, found = internalcache.GetAntigravityReasoningReplayItems(model, sessionKey)
+				if tc.concurrent && len(items) != 1 {
+					t.Fatalf("concurrent history contains %d items, want exactly one", len(items))
+				}
+				for _, cached := range items {
+					if gjson.GetBytes(cached, "thoughtSignature").String() == want {
+						return
+					}
+				}
+				t.Fatalf("expected committed signature %q; cache hit=%t", want, found)
+			},
+		)
 	}
 }
 

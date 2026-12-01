@@ -19,6 +19,7 @@ import (
 	homekv "github.com/Pyrokine/CLIProxyAPI/v6/internal/home"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/runtime/executor/helps"
 	internalsignature "github.com/Pyrokine/CLIProxyAPI/v6/internal/signature"
+	translatorcommon "github.com/Pyrokine/CLIProxyAPI/v6/internal/translator/common"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/util"
 	cliproxyexecutor "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/executor"
 	cliproxysession "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/session"
@@ -278,10 +279,17 @@ func prepareAntigravityGeminiReasoningReplayPayload(
 	if errPairing := internalsignature.ValidateGeminiFunctionCallPairing(updated); errPairing != nil {
 		originalPairingValid := internalsignature.ValidateGeminiFunctionCallPairing(payload) == nil
 		if replayApplied && originalPairingValid && scope.valid() {
-			if _, errDelete := internalcache.DeleteAntigravityReasoningReplayItemsIfUnchanged(
-				ctx, scope.modelName, scope.sessionKey, scope.cacheSnapshot,
-			); errDelete != nil {
-				logAntigravityReasoningReplayDegraded(scope, "invalidate", errDelete)
+			if !opts.CountTokens {
+				snapshot,
+					deleted, errDelete := internalcache.DeleteAntigravityReasoningReplayItemsIfUnchangedWithSnapshot(
+					ctx, scope.modelName, scope.sessionKey, scope.cacheSnapshot,
+				)
+				if errDelete != nil || !deleted {
+					logAntigravityReasoningReplayDegraded(scope, "invalidate", errDelete)
+					scope = antigravityReasoningReplayScope{}
+				} else {
+					scope.cacheSnapshot = snapshot
+				}
 			}
 			log.Warnf(
 				"antigravity executor: reasoning replay broke Gemini function call "+
@@ -354,10 +362,18 @@ func applyAntigravityReasoningReplayCache(
 	if !scope.valid() {
 		return payload, scope, false, nil
 	}
-	items, snapshot, ok, err := internalcache.GetAntigravityReasoningReplayItemsWithSnapshotRequired(
-		ctx, scope.modelName, scope.sessionKey,
-	)
-	scope.cacheSnapshot = snapshot
+	var items [][]byte
+	var ok bool
+	var err error
+	if opts.CountTokens {
+		items, ok, err = internalcache.GetAntigravityReasoningReplayItemsRequired(
+			ctx, scope.modelName, scope.sessionKey,
+		)
+	} else {
+		items, scope.cacheSnapshot, ok, err = internalcache.GetAntigravityReasoningReplayItemsWithSnapshotRequired(
+			ctx, scope.modelName, scope.sessionKey,
+		)
+	}
 	reservedBefore := antigravityCountClaudeToolProvenanceIDs(payload)
 	if err != nil || !ok || len(items) == 0 {
 		if reservedBefore > 0 {
@@ -2487,7 +2503,15 @@ type antigravityPendingThoughtSignature struct {
 	targetKind string
 }
 
+type antigravityPendingFunctionCall struct {
+	partIndex int
+	signature string
+}
+
 type antigravityReasoningReplayAccumulator struct {
+	toolArguments           translatorcommon.VertexToolArguments
+	pendingCalls            map[*translatorcommon.VertexToolCall]antigravityPendingFunctionCall
+	invalidToolArguments    bool
 	scope                   antigravityReasoningReplayScope
 	responseContextHash     string
 	items                   [][]byte
@@ -2686,6 +2710,12 @@ func (a *antigravityReasoningReplayAccumulator) observeSSELine(line []byte) {
 }
 
 func (a *antigravityReasoningReplayAccumulator) observeResponsePayload(payload []byte) {
+	a.toolArguments.NextFrame()
+	defer func() {
+		if a.terminal && a.toolArguments.CheckEnd() != nil {
+			a.invalidToolArguments = true
+		}
+	}()
 	if finishReason := strings.TrimSpace(
 		gjson.GetBytes(
 			payload, "response.candidates.0.finishReason",
@@ -2709,6 +2739,10 @@ func (a *antigravityReasoningReplayAccumulator) observeResponsePayload(payload [
 				if a.lastResponseKind == "text" || a.lastResponseKind == "thought" {
 					a.flushPendingThoughtSignaturesForKind(a.lastResponseKind)
 				}
+				if a.observeStreamingFunctionCall(part, pi, signature) {
+					a.lastResponseKind = "function_call"
+					return true
+				}
 				if signature != "" {
 					remainingPending := a.pendingSignatures[:0]
 					for _, pending := range a.pendingSignatures {
@@ -2729,30 +2763,7 @@ func (a *antigravityReasoningReplayAccumulator) observeResponsePayload(payload [
 						}
 					}
 				}
-				keys := antigravityReplayToolCallKeysFromPart(fc)
-				for _, key := range keys {
-					dedupeKey := key + "\x00" + signature
-					if signature == "" {
-						dedupeKey = fmt.Sprintf("%s\x00part:%d", key, pi)
-					}
-					if a.seenFC[dedupeKey] {
-						return true
-					}
-					a.seenFC[dedupeKey] = true
-				}
-				occurrenceKey := antigravityFunctionCallKey(fc.Get("name").String(), fc.Get("args").Raw, "")
-				occurrence := a.functionCallOccurrences[occurrenceKey]
-				if occurrenceKey != "" {
-					a.functionCallOccurrences[occurrenceKey] = occurrence + 1
-				}
-				item := buildAntigravityFunctionCallPartItem(a.contentIndex, pi, occurrence, fc, signature)
-				if len(item) > 0 {
-					a.appendItem(antigravitySetReplayItemContextHashValue(item, a.responseContextHash))
-					if signature != "" {
-						a.seenSignatures[signature] = true
-					}
-				}
-				a.lastResponseKind = "function_call"
+				a.recordReplayFunctionCall(fc, pi, signature)
 				return true
 			}
 
@@ -2764,6 +2775,17 @@ func (a *antigravityReasoningReplayAccumulator) observeResponsePayload(payload [
 			hasSemanticText := text.Exists() && text.String() != ""
 			signatureOnly := signature != "" && !hasSemanticText
 			if signatureOnly && a.lastResponseKind == "function_call" {
+				if len(a.pendingCalls) != 0 {
+					if len(a.pendingCalls) == 1 {
+						for call, pending := range a.pendingCalls {
+							if pending.signature == "" {
+								pending.signature = signature
+								a.pendingCalls[call] = pending
+							}
+						}
+					}
+					return true
+				}
 				if !a.seenSignatures[signature] {
 					a.attachDetachedSignatureToLastFunctionCall(signature)
 					a.seenSignatures[signature] = true
@@ -2980,8 +3002,87 @@ func (a *antigravityReasoningReplayAccumulator) appendPendingThoughtSignatures()
 	a.pendingSignatures = nil
 }
 
+func (a *antigravityReasoningReplayAccumulator) observeStreamingFunctionCall(
+	part gjson.Result,
+	index int,
+	signature string,
+) bool {
+	call, started, _, handled, err := a.toolArguments.Push(0, part)
+	if !handled {
+		return false
+	}
+	if err != nil {
+		a.invalidToolArguments = true
+		return true
+	}
+	if !started {
+		a.nextPartIndex--
+	}
+	if call == nil {
+		return true
+	}
+	pending := a.pendingCalls[call]
+	if started {
+		pending = antigravityPendingFunctionCall{partIndex: index}
+	}
+	if signature != "" {
+		if pending.signature != "" && pending.signature != signature {
+			a.invalidToolArguments = true
+			return true
+		}
+		pending.signature = signature
+	}
+	if !call.Complete {
+		if a.pendingCalls == nil {
+			a.pendingCalls = make(map[*translatorcommon.VertexToolCall]antigravityPendingFunctionCall)
+		}
+		a.pendingCalls[call] = pending
+		return true
+	}
+	delete(a.pendingCalls, call)
+	raw, err := json.Marshal(
+		struct {
+			Name string          `json:"name"`
+			ID   string          `json:"id,omitempty"`
+			Args json.RawMessage `json:"args"`
+		}{call.Name, call.ID, json.RawMessage(call.Arguments())},
+	)
+	if err != nil {
+		a.invalidToolArguments = true
+		return true
+	}
+	a.recordReplayFunctionCall(gjson.ParseBytes(raw), pending.partIndex, pending.signature)
+	return true
+}
+
+func (a *antigravityReasoningReplayAccumulator) recordReplayFunctionCall(fc gjson.Result, index int, signature string) {
+	keys := antigravityReplayToolCallKeysFromPart(fc)
+	for _, key := range keys {
+		dedupeKey := key + "\x00" + signature
+		if signature == "" {
+			dedupeKey = fmt.Sprintf("%s\x00part:%d", key, index)
+		}
+		if a.seenFC[dedupeKey] {
+			return
+		}
+		a.seenFC[dedupeKey] = true
+	}
+	occurrenceKey := antigravityFunctionCallKey(fc.Get("name").String(), fc.Get("args").Raw, "")
+	occurrence := a.functionCallOccurrences[occurrenceKey]
+	if occurrenceKey != "" {
+		a.functionCallOccurrences[occurrenceKey] = occurrence + 1
+	}
+	if item := buildAntigravityFunctionCallPartItem(a.contentIndex, index, occurrence, fc, signature); len(item) > 0 {
+		a.appendItem(antigravitySetReplayItemContextHashValue(item, a.responseContextHash))
+		if signature != "" {
+			a.seenSignatures[signature] = true
+		}
+	}
+	a.lastResponseKind = "function_call"
+}
+
 func (a *antigravityReasoningReplayAccumulator) commit(ctx context.Context) {
-	if a == nil || !a.scope.valid() || !a.terminal {
+	if a == nil || !a.scope.valid() || !a.terminal || a.invalidToolArguments || a.toolArguments.CheckEnd() != nil {
 		return
 	}
 	if !a.overflow {

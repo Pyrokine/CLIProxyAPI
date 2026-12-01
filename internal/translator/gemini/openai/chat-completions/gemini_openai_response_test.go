@@ -155,6 +155,44 @@ func TestConvertGeminiResponseToOpenAIAccumulatesWrappedStreamMetadata(t *testin
 	}
 }
 
+func TestGeminiStreamWritesAllCandidatePayloadsBeforeTerminalChunks(t *testing.T) {
+	var state any
+	input := []byte(`{"responseId":"reply-1","modelVersion":"gemini-test","candidates":[` +
+		`{"index":0,"content":{"parts":[{"text":"first"}]},"finishReason":"STOP"},` +
+		(`{"index":2,"content":{"parts":[{"thought":true,"text":"plan"},{"text":"second"}]},` +
+			`"finishReason":"MAX_TOKENS"}],`) +
+		`"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":2,"totalTokenCount":12}}`)
+	frames := convertGeminiResponseToOpenAI(t.Context(), "fallback", nil, nil, input, &state)
+	if len(frames) != 4 {
+		t.Fatalf("want two payload chunks followed by two terminal chunks: %q", frames)
+	}
+	for i, example := range []struct {
+		index        int64
+		text, reason string
+	}{{0, "first", "stop"}, {2, "second", "length"}} {
+		payload := gjson.ParseBytes(frames[i])
+		terminal := gjson.ParseBytes(frames[i+2])
+		if payload.Get("choices.0.index").Int() != example.index ||
+			payload.Get("choices.0.delta.content").String() != example.text ||
+			payload.Get("choices.0.finish_reason").Type != gjson.Null || payload.Get("usage").Exists() {
+			t.Fatalf("payload %d contains terminal data or lost content: %s", i, frames[i])
+		}
+		if terminal.Get("choices.0.index").Int() != example.index || terminal.Get("choices.0.delta").Raw != "{}" ||
+			terminal.Get("choices.0.finish_reason").String() != example.reason ||
+			terminal.Get("usage.total_tokens").Int() != 12 ||
+			terminal.Get("id").String() != "reply-1" || terminal.Get("model").String() != "gemini-test" {
+			t.Fatalf("terminal %d lost identity, finish reason, or usage: %s", i, frames[i+2])
+		}
+	}
+	if gjson.GetBytes(frames[1], "choices.0.delta.reasoning_content").String() != "plan" {
+		t.Fatalf("reasoning was not delivered before finish: %s", frames[1])
+	}
+	later := convertGeminiResponseToOpenAI(t.Context(), "fallback", nil, nil, input, &state)
+	if len(later) != 1 || gjson.GetBytes(later[0], "choices").Raw != "[]" {
+		t.Fatalf("finished candidates emitted another payload or terminal: %q", later)
+	}
+}
+
 func TestGeminiFinishReasonOnlyOnFinalChunk(t *testing.T) {
 	var param any
 	first := convertGeminiResponseToOpenAI(

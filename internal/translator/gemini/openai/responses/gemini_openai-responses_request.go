@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/url"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/misc"
@@ -93,6 +94,10 @@ func convertOpenAIResponsesRequestToGemini(
 		}
 	}
 
+	if len(toolBlocks) > 1 && gjson.GetBytes(out, "toolConfig.functionCallingConfig.mode").String() != "NONE" {
+		out, _ = sjson.SetBytes(out, "toolConfig.includeServerSideToolInvocations", true)
+	}
+
 	// Extract system instruction from OpenAI "instructions" field.
 	systemParts := make([][]byte, 0, 2)
 	if instructions := root.Get("instructions"); instructions.Exists() {
@@ -124,8 +129,11 @@ func convertOpenAIResponsesRequestToGemini(
 						if !isOpenAIResponsesToolOutput(item) {
 							return "", false
 						}
-						callID := translatorcommon.ExtractResponsesCallID(item)
-						return callID, callID != ""
+						ref := geminiResponsesHistoryRef(item)
+						if ref.clientSearch {
+							return "search:" + ref.id, ref.id != ""
+						}
+						return "function:" + ref.id, ref.id != ""
 					},
 				)...,
 			)
@@ -140,8 +148,8 @@ func convertOpenAIResponsesRequestToGemini(
 		}
 		items := pairOpenAIResponsesReasoningWithFunctionCalls(inputItems)
 		contentItems := make([][]byte, 0, len(items))
-		functionNamesByCallID := make(map[string]string)
-		pendingFunctionCallIDs := make([]string, 0)
+		functionNamesByCallID := make(map[geminiResponsesToolRef]string)
+		var pendingFunctionCallIDs []geminiResponsesToolRef
 
 		normalized := items
 		if useGeminiNativeReasoningLayout {
@@ -353,7 +361,10 @@ func convertOpenAIResponsesRequestToGemini(
 					}
 				}
 
-			case "function_call", "custom_tool_call":
+			case "function_call", "custom_tool_call", "tool_search_call":
+				if !isOpenAIResponsesToolCall(item) {
+					continue
+				}
 				hasEncounteredConversation = true
 				signature := geminiResponsesThoughtSignature
 				if rawSignature := strings.TrimSpace(item.Get("_cpa_reasoning_signature").String()); rawSignature !=
@@ -374,21 +385,20 @@ func convertOpenAIResponsesRequestToGemini(
 				} else {
 					contentItems = append(contentItems, buildOpenAIResponsesFunctionCallModelContent(item, signature))
 				}
-				if callID := translatorcommon.ExtractResponsesCallID(item); callID != "" {
-					functionNamesByCallID[callID] = openAIResponsesGeminiToolName(item)
-					pendingFunctionCallIDs = append(pendingFunctionCallIDs, callID)
+				if ref := geminiResponsesHistoryRef(item); ref.id != "" {
+					functionNamesByCallID[ref] = openAIResponsesGeminiToolName(item)
+					pendingFunctionCallIDs = append(pendingFunctionCallIDs, ref)
 				}
 
-			case "function_call_output", "custom_tool_call_output":
-				hasEncounteredConversation = true
-				orderedOutputs, consumedIndexes, _ := collectOpenAIResponsesFunctionCallOutputs(
-					normalized, i, pendingFunctionCallIDs,
-				)
-				for consumedIndex := range consumedIndexes {
-					consumedFunctionOutputIndexes[consumedIndex] = true
+			case "function_call_output", "custom_tool_call_output", "tool_search_output":
+				if !isOpenAIResponsesToolOutput(item) {
+					continue
 				}
-				end := i + len(consumedIndexes)
-				outputByCallID := make(map[string]gjson.Result)
+				hasEncounteredConversation = true
+				outputs, end := collectOpenAIResponsesFunctionCallOutputs(
+					normalized, i, pendingFunctionCallIDs, consumedFunctionOutputIndexes,
+				)
+				outputByCallID := make(map[geminiResponsesToolRef]gjson.Result)
 				var extraOutputs []gjson.Result
 				var standaloneOutputContents [][]byte
 				appendStandaloneOutput := func(output gjson.Result) {
@@ -399,17 +409,16 @@ func convertOpenAIResponsesRequestToGemini(
 						)
 					}
 				}
-				for _, output := range orderedOutputs {
-					callID := translatorcommon.ExtractResponsesCallID(output)
-					if callID != "" {
-						outputByCallID[callID] = output
+				for _, output := range outputs {
+					if ref := geminiResponsesHistoryRef(output); ref.id != "" {
+						outputByCallID[ref] = output
 					} else {
 						extraOutputs = append(extraOutputs, output)
 					}
 				}
 
 				responseParts := make([][]byte, 0, len(pendingFunctionCallIDs)+len(extraOutputs))
-				stillPending := make([]string, 0, len(pendingFunctionCallIDs))
+				stillPending := make([]geminiResponsesToolRef, 0, len(pendingFunctionCallIDs))
 				for _, pendingID := range pendingFunctionCallIDs {
 					if output, ok := outputByCallID[pendingID]; ok {
 						parts, errOutput := buildOpenAIResponsesFunctionResponseParts(
@@ -430,11 +439,11 @@ func convertOpenAIResponsesRequestToGemini(
 						stillPending = append(stillPending, pendingID)
 					}
 				}
-				for _, output := range orderedOutputs {
-					callID := translatorcommon.ExtractResponsesCallID(output)
-					if _, remaining := outputByCallID[callID]; remaining {
+				for _, output := range outputs {
+					ref := geminiResponsesHistoryRef(output)
+					if _, remaining := outputByCallID[ref]; remaining {
 						appendStandaloneOutput(output)
-						delete(outputByCallID, callID)
+						delete(outputByCallID, ref)
 					}
 				}
 				for _, output := range extraOutputs {
@@ -522,9 +531,9 @@ func convertOpenAIResponsesRequestToGemini(
 							contentItems,
 							buildOpenAIResponsesReasoningFunctionCallModelContent(thoughtText, next, signature),
 						)
-						if callID := translatorcommon.ExtractResponsesCallID(next); callID != "" {
-							functionNamesByCallID[callID] = openAIResponsesGeminiToolName(next)
-							pendingFunctionCallIDs = append(pendingFunctionCallIDs, callID)
+						if ref := geminiResponsesHistoryRef(next); ref.id != "" {
+							functionNamesByCallID[ref] = openAIResponsesGeminiToolName(next)
+							pendingFunctionCallIDs = append(pendingFunctionCallIDs, ref)
 						}
 						i++
 						continue
@@ -624,30 +633,57 @@ func convertOpenAIResponsesRequestToGemini(
 }
 
 type geminiResponsesToolRegistry struct {
-	identity *translatorcommon.ResponsesToolIdentity
-	forward  map[string]string
-	reverse  map[string]string
+	identity       *translatorcommon.ResponsesToolIdentity
+	forward        map[string]string
+	reverse        map[string]string
+	searchName     string
+	searchDeclared bool
 }
 
 func newGeminiResponsesToolRegistry(rawJSON []byte) *geminiResponsesToolRegistry {
 	requestJSON := rawJSON
-	if root := gjson.ParseBytes(rawJSON); root.Get("request").IsObject() {
-		requestJSON = []byte(root.Get("request").Raw)
+	root := gjson.ParseBytes(rawJSON)
+	if request := root.Get("request"); request.IsObject() {
+		root, requestJSON = request, []byte(request.Raw)
 	}
-	identity := translatorcommon.NewResponsesToolIdentity(requestJSON)
-	declarations := identity.Declarations()
+	identity := translatorcommon.NewResponsesToolIdentityWithClientSearch(requestJSON)
+	registry := &geminiResponsesToolRegistry{identity: identity}
 	syntheticRequest := []byte(`{"tools":[]}`)
-	for _, declaration := range declarations {
+	for _, declaration := range identity.Declarations() {
+		if declaration.Kind == translatorcommon.ResponsesClientToolSearch {
+			registry.searchDeclared = true
+			continue
+		}
 		tool := []byte(`{"name":""}`)
 		tool, _ = sjson.SetBytes(tool, "name", declaration.QualifiedName)
 		syntheticRequest, _ = sjson.SetRawBytes(syntheticRequest, "tools.-1", tool)
 	}
-	forward := util.SanitizedFunctionNameMap(syntheticRequest)
-	reverse := make(map[string]string, len(forward))
-	for qualifiedName, geminiName := range forward {
-		reverse[geminiName] = qualifiedName
+	registry.forward = util.SanitizedFunctionNameMap(syntheticRequest)
+	registry.reverse = make(map[string]string, len(registry.forward))
+	for qualifiedName, geminiName := range registry.forward {
+		registry.reverse[geminiName] = qualifiedName
 	}
-	return &geminiResponsesToolRegistry{identity: identity, forward: forward, reverse: reverse}
+
+	input := root.Get("input").Array()
+	if registry.searchDeclared || slices.ContainsFunc(input, translatorcommon.IsResponsesClientToolSearchHistory) {
+		// Keep existing wire names for both declared tools and replayed calls.
+		historicalNames := make(map[string]bool)
+		for _, item := range input {
+			switch item.Get("type").String() {
+			case "function_call", "custom_tool_call":
+				if name, err := registry.resolveInputName(
+					item.Get("name").String(), item.Get("namespace").String(),
+				); err == nil {
+					historicalNames[name] = true
+				}
+			}
+		}
+		registry.searchName = string(translatorcommon.ResponsesClientToolSearch)
+		for n := 1; registry.reverse[registry.searchName] != "" || historicalNames[registry.searchName]; n++ {
+			registry.searchName = fmt.Sprintf("tool_search_%d", n)
+		}
+	}
+	return registry
 }
 
 func (registry *geminiResponsesToolRegistry) geminiName(qualifiedName string) string {
@@ -699,24 +735,31 @@ func buildGeminiResponsesFunctionDeclarations(registry *geminiResponsesToolRegis
 	for _, declaration := range declarations {
 		tool := gjson.Parse(declaration.Raw)
 		functionDeclaration := []byte(`{"name":"","description":"","parametersJsonSchema":{}}`)
-		functionDeclaration, _ = sjson.SetBytes(
-			functionDeclaration, "name", registry.geminiName(declaration.QualifiedName),
-		)
+		name := registry.geminiName(declaration.QualifiedName)
+		parameters := responsesToolParameters(tool)
+		schema := ""
+		switch declaration.Kind {
+		case translatorcommon.ResponsesClientToolSearch:
+			name = registry.searchName
+			if parameters.IsObject() {
+				schema = util.CleanJSONSchemaForGeminiJSONSchema(parameters.Raw)
+			} else {
+				schema = (`{"type":"object","properties":{"query":{"type":"string"},"limit":{"type":"number"}},` +
+					`"required":["query"],"additionalProperties":false}`)
+			}
+		case translatorcommon.ResponsesCustomTool:
+			schema = `{"type":"object","properties":{"input":{"type":"string"}},"required":["input"]}`
+		default:
+			if parameters.Exists() {
+				schema = util.CleanJSONSchemaForGeminiJSONSchema(parameters.Raw)
+			}
+		}
+		functionDeclaration, _ = sjson.SetBytes(functionDeclaration, "name", name)
 		if description := responsesToolDescription(tool); description != "" {
 			functionDeclaration, _ = sjson.SetBytes(functionDeclaration, "description", description)
 		}
-		if declaration.Kind == translatorcommon.ResponsesCustomTool {
-			functionDeclaration, _ = sjson.SetRawBytes(
-				functionDeclaration,
-				"parametersJsonSchema",
-				[]byte(`{"type":"object","properties":{"input":{"type":"string"}},"required":["input"]}`),
-			)
-		} else if parameters := responsesToolParameters(tool); parameters.Exists() {
-			functionDeclaration, _ = sjson.SetRawBytes(
-				functionDeclaration,
-				"parametersJsonSchema",
-				[]byte(util.CleanJSONSchemaForGeminiJSONSchema(parameters.Raw)),
-			)
+		if schema != "" {
+			functionDeclaration, _ = sjson.SetRawBytes(functionDeclaration, "parametersJsonSchema", []byte(schema))
 		}
 		functionDeclarations = append(functionDeclarations, functionDeclaration)
 	}
@@ -750,33 +793,42 @@ func normalizeOpenAIResponsesToolNames(
 	registry *geminiResponsesToolRegistry,
 ) ([]gjson.Result, error) {
 	normalized := append([]gjson.Result(nil), items...)
-	toolNamesByCallID := make(map[string]string)
+	toolNamesByCallID := make(map[geminiResponsesToolRef]string)
 	for index, item := range normalized {
 		if !isOpenAIResponsesToolCall(item) {
 			continue
 		}
-		geminiName, errResolve := registry.resolveInputName(
-			item.Get("name").String(), item.Get("namespace").String(),
-		)
-		if errResolve != nil {
-			return nil, fmt.Errorf("tool call %q: %w", item.Get("name").String(), errResolve)
+		ref := geminiResponsesHistoryRef(item)
+		geminiName := registry.searchName
+		if !ref.clientSearch {
+			var errResolve error
+			geminiName, errResolve = registry.resolveInputName(
+				item.Get("name").String(), item.Get("namespace").String(),
+			)
+			if errResolve != nil {
+				return nil, fmt.Errorf("tool call %q: %w", item.Get("name").String(), errResolve)
+			}
 		}
 		if geminiName == "" {
 			continue
 		}
 		raw, _ := sjson.SetBytes([]byte(item.Raw), "_cpa_gemini_tool_name", geminiName)
 		normalized[index] = gjson.ParseBytes(raw)
-		if callID := translatorcommon.ExtractResponsesCallID(item); callID != "" {
-			toolNamesByCallID[callID] = geminiName
+		if ref.id != "" {
+			toolNamesByCallID[ref] = geminiName
 		}
 	}
 	for index, item := range normalized {
 		if !isOpenAIResponsesToolOutput(item) {
 			continue
 		}
-		callID := translatorcommon.ExtractResponsesCallID(item)
-		geminiName := toolNamesByCallID[callID]
-		if geminiName == "" && strings.TrimSpace(item.Get("name").String()) != "" {
+		ref := geminiResponsesHistoryRef(item)
+		raw := []byte(item.Raw)
+		geminiName := toolNamesByCallID[ref]
+		if ref.clientSearch {
+			geminiName = registry.searchName
+			raw, _ = sjson.SetBytes(raw, "output", registry.searchResult(item))
+		} else if geminiName == "" && strings.TrimSpace(item.Get("name").String()) != "" {
 			var errResolve error
 			geminiName, errResolve = registry.resolveInputName(
 				item.Get("name").String(), item.Get("namespace").String(),
@@ -786,11 +838,27 @@ func normalizeOpenAIResponsesToolNames(
 			}
 		}
 		if geminiName != "" {
-			raw, _ := sjson.SetBytes([]byte(item.Raw), "_cpa_gemini_tool_name", geminiName)
+			raw, _ = sjson.SetBytes(raw, "_cpa_gemini_tool_name", geminiName)
 			normalized[index] = gjson.ParseBytes(raw)
 		}
 	}
 	return normalized, nil
+}
+
+func (registry *geminiResponsesToolRegistry) searchResult(item gjson.Result) string {
+	result := []byte(`{"status":"completed","tools":[]}`)
+	if status := item.Get("status").String(); strings.TrimSpace(status) != "" {
+		result, _ = sjson.SetBytes(result, "status", status)
+	}
+	if searchError := item.Get("error"); searchError.Exists() && searchError.Type != gjson.Null {
+		result, _ = sjson.SetRawBytes(result, "error", []byte(searchError.Raw))
+	}
+	names := registry.identity.DiscoveredToolNames(item.Get("tools"))
+	for index, name := range names {
+		names[index] = registry.geminiName(name)
+	}
+	result, _ = sjson.SetBytes(result, "tools", names)
+	return string(result)
 }
 
 func openAIResponsesGeminiToolName(item gjson.Result) string {
@@ -824,6 +892,12 @@ func convertResponsesToolChoiceToGemini(
 			mode = "AUTO"
 		case "required", "any":
 			mode = "ANY"
+		case string(translatorcommon.ResponsesClientToolSearch):
+			execution := strings.TrimSpace(toolChoice.Get("execution").String())
+			if registry.searchDeclared && (execution == "" || execution == "client") {
+				mode = "ANY"
+				allowedNames = append(allowedNames, registry.searchName)
+			}
 		case "", "function", "custom", "tool":
 			mode = "ANY"
 			name := strings.TrimSpace(toolChoice.Get("name").String())
@@ -848,7 +922,13 @@ func convertResponsesToolChoiceToGemini(
 				if errResolve != nil {
 					return nil, false, fmt.Errorf("tool_choice %q: %w", name, errResolve)
 				}
-				allowedNames = append(allowedNames, registry.geminiName(declaration.QualifiedName))
+				geminiName := registry.forward[declaration.QualifiedName]
+				if geminiName == "" {
+					return nil, false, fmt.Errorf(
+						"tool_choice %q: %w", name, translatorcommon.ErrResponsesToolNameUnknown,
+					)
+				}
+				allowedNames = append(allowedNames, geminiName)
 			}
 		}
 	}
@@ -1068,14 +1148,29 @@ func openAIResponsesAssistantVisibleText(item gjson.Result) (string, bool) {
 	return strings.Join(textParts, "\n"), true
 }
 
+// Keep search and ordinary tool results in their own call-ID spaces during replay.
+type geminiResponsesToolRef struct {
+	id           string
+	clientSearch bool
+}
+
+func geminiResponsesHistoryRef(item gjson.Result) geminiResponsesToolRef {
+	return geminiResponsesToolRef{
+		id:           translatorcommon.ExtractResponsesCallID(item),
+		clientSearch: translatorcommon.IsResponsesClientToolSearchHistory(item),
+	}
+}
+
 func isOpenAIResponsesToolCall(item gjson.Result) bool {
 	itemType := item.Get("type").String()
-	return itemType == "function_call" || itemType == "custom_tool_call"
+	return itemType == "function_call" || itemType == "custom_tool_call" ||
+		(itemType == "tool_search_call" && translatorcommon.IsResponsesClientToolSearchHistory(item))
 }
 
 func isOpenAIResponsesToolOutput(item gjson.Result) bool {
 	itemType := item.Get("type").String()
-	return itemType == "function_call_output" || itemType == "custom_tool_call_output"
+	return itemType == "function_call_output" || itemType == "custom_tool_call_output" ||
+		(itemType == "tool_search_output" && translatorcommon.IsResponsesClientToolSearchHistory(item))
 }
 
 func pairOpenAIResponsesReasoningWithFunctionCalls(items []gjson.Result) []gjson.Result {
@@ -1133,12 +1228,12 @@ func pairOpenAIResponsesReasoningWithFunctionCalls(items []gjson.Result) []gjson
 					postCallCarrier[carrierEnd] = true
 					carrierEnd++
 				}
-				callID := translatorcommon.ExtractResponsesCallID(item)
-				if callID == "" {
+				ref := geminiResponsesHistoryRef(item)
+				if ref.id == "" {
 					continue
 				}
 				for outputIndex := groupEnd; outputIndex < outputEnd; outputIndex++ {
-					if translatorcommon.ExtractResponsesCallID(items[outputIndex]) == callID {
+					if geminiResponsesHistoryRef(items[outputIndex]) == ref {
 						postCallSignature[callIndex] = strings.TrimSpace(
 							items[callIndex+1].Get("encrypted_content").String(),
 						)
@@ -1607,11 +1702,11 @@ func buildOpenAIResponsesStandaloneOutputTextParts(item gjson.Result) [][]byte {
 
 func buildOpenAIResponsesFunctionResponseParts(
 	item gjson.Result,
-	functionNamesByCallID map[string]string,
+	functionNamesByCallID map[geminiResponsesToolRef]string,
 ) ([][]byte, error) {
-	callID := translatorcommon.ExtractResponsesCallID(item)
+	ref := geminiResponsesHistoryRef(item)
 	functionName := openAIResponsesGeminiToolName(item)
-	if matchedName, ok := functionNamesByCallID[callID]; ok {
+	if matchedName, ok := functionNamesByCallID[ref]; ok {
 		functionName = matchedName
 	}
 	if functionName == "" {
@@ -1619,7 +1714,7 @@ func buildOpenAIResponsesFunctionResponseParts(
 	}
 	functionResponse := []byte(`{"functionResponse":{"name":"","response":{}}}`)
 	functionResponse, _ = sjson.SetBytes(functionResponse, "functionResponse.name", functionName)
-	functionResponse, _ = sjson.SetBytes(functionResponse, "functionResponse.id", callID)
+	functionResponse, _ = sjson.SetBytes(functionResponse, "functionResponse.id", ref.id)
 
 	output := item.Get("output")
 	if output.Type == gjson.String {
@@ -1696,32 +1791,32 @@ func buildOpenAIResponsesFunctionResponseParts(
 }
 
 func buildOpenAIResponsesSynthesizedFunctionResponsePart(
-	callID string,
-	functionNamesByCallID map[string]string,
+	ref geminiResponsesToolRef,
+	functionNamesByCallID map[geminiResponsesToolRef]string,
 ) []byte {
 	functionName := "unknown"
-	if matchedName := functionNamesByCallID[callID]; matchedName != "" {
+	if matchedName := functionNamesByCallID[ref]; matchedName != "" {
 		functionName = matchedName
 	}
 	functionResponse := []byte(
 		`{"functionResponse":{"name":"","response":{"result":"call interrupted, no output"}}}`,
 	)
 	functionResponse, _ = sjson.SetBytes(functionResponse, "functionResponse.name", functionName)
-	if callID != "" {
-		functionResponse, _ = sjson.SetBytes(functionResponse, "functionResponse.id", callID)
+	if ref.id != "" {
+		functionResponse, _ = sjson.SetBytes(functionResponse, "functionResponse.id", ref.id)
 	}
 	return functionResponse
 }
 
-func responsesHasMatchingOutput(items []gjson.Result, callID string) bool {
-	if callID == "" {
+func responsesHasMatchingOutput(items []gjson.Result, ref geminiResponsesToolRef) bool {
+	if ref.id == "" {
 		return false
 	}
 	for _, item := range items {
-		if isOpenAIResponsesToolCall(item) && translatorcommon.ExtractResponsesCallID(item) == callID {
+		if isOpenAIResponsesToolCall(item) && geminiResponsesHistoryRef(item) == ref {
 			return false
 		}
-		if isOpenAIResponsesToolOutput(item) && translatorcommon.ExtractResponsesCallID(item) == callID {
+		if isOpenAIResponsesToolOutput(item) && geminiResponsesHistoryRef(item) == ref {
 			return true
 		}
 	}
@@ -1731,49 +1826,31 @@ func responsesHasMatchingOutput(items []gjson.Result, callID string) bool {
 func collectOpenAIResponsesFunctionCallOutputs(
 	items []gjson.Result,
 	start int,
-	pendingCallIDs []string,
-) ([]gjson.Result, map[int]bool, []string) {
-	end := start + 1
-	for end < len(items) && isOpenAIResponsesToolOutput(items[end]) {
-		end++
+	pendingCallIDs []geminiResponsesToolRef,
+	consumed map[int]bool,
+) ([]gjson.Result, int) {
+	pending := make(map[geminiResponsesToolRef]struct{}, len(pendingCallIDs))
+	for _, id := range pendingCallIDs {
+		pending[id] = struct{}{}
 	}
-	outputs := items[start:end]
-	ordered, remainingPending := orderOpenAIResponsesFunctionCallOutputs(outputs, pendingCallIDs)
-	consumed := make(map[int]bool, len(outputs))
-	for itemIndex := start; itemIndex < end; itemIndex++ {
-		consumed[itemIndex] = true
-	}
-	return ordered, consumed, remainingPending
-}
-
-func orderOpenAIResponsesFunctionCallOutputs(outputs []gjson.Result, pendingCallIDs []string) (
-	[]gjson.Result,
-	[]string,
-) {
-	ordered := make([]gjson.Result, 0, len(outputs))
-	used := make([]bool, len(outputs))
-	remainingPending := make([]string, 0, len(pendingCallIDs))
-	for _, pendingID := range pendingCallIDs {
-		match := -1
-		for outputIndex, output := range outputs {
-			if !used[outputIndex] && translatorcommon.ExtractResponsesCallID(output) == pendingID {
-				match = outputIndex
-				break
-			}
-		}
-		if match < 0 {
-			remainingPending = append(remainingPending, pendingID)
+	var outputs []gjson.Result
+	end := start
+	for ; end < len(items); end++ {
+		item := items[end]
+		if isOpenAIResponsesToolOutput(item) {
+			outputs = append(outputs, item)
+			consumed[end] = true
+			delete(pending, geminiResponsesHistoryRef(item))
 			continue
 		}
-		used[match] = true
-		ordered = append(ordered, outputs[match])
-	}
-	for outputIndex, output := range outputs {
-		if !used[outputIndex] {
-			ordered = append(ordered, output)
+		kind, role := item.Get("type").String(), item.Get("role").String()
+		if len(pending) == 0 || (kind != "" && kind != "message") ||
+			(!strings.EqualFold(role, "developer") && !strings.EqualFold(role, "system")) {
+			break
 		}
+		// Notices still run through the message path after the paired result batch.
 	}
-	return ordered, remainingPending
+	return outputs, end
 }
 
 func buildOpenAIResponsesFunctionCallModelContent(item gjson.Result, signature string) []byte {

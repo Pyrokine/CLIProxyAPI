@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -50,6 +51,172 @@ func xaiOutcomeContext(t *testing.T) (context.Context, func() []usage.Record) {
 func xaiOutcomeHTTPResponse(req *http.Request, body string) *http.Response {
 	return &http.Response{
 		StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body)), Request: req,
+	}
+}
+
+func TestXAIHTTPCompletionSeparatesEmptyAndTruncatedResponses(t *testing.T) {
+	const observed = `data: {"type":"response.in_progress","response":` +
+		`{"usage":{"input_tokens":7,"output_tokens":2,"total_tokens":9}}}` + "\n\n"
+	const denied = `data: {"type":"response.error","status":403,"error":{"message":"fixture forbidden"}}` + "\n\n"
+	const truncated = `data: {"type":"response.in_progress","response":{"usage":{"total_tokens":9999}}`
+	readFailure := errors.New("fixture read failure")
+	for _, tt := range []struct {
+		name, body, message string
+		status              int
+		wantUsage           bool
+		readErr             error
+	}{
+		{name: "empty", message: "empty stream", status: http.StatusBadGateway},
+		{
+			name: "truncated", body: observed, message: "before response.completed",
+			status: http.StatusBadGateway, wantUsage: true,
+		},
+		{
+			name: "read failure", body: observed + truncated, message: "fixture read failure",
+			wantUsage: true, readErr: readFailure,
+		},
+		{
+			name: "upstream denial", body: observed + denied, message: "fixture forbidden",
+			status: http.StatusForbidden, wantUsage: true,
+		},
+	} {
+		for _, stream := range []bool{false, true} {
+			t.Run(
+				fmt.Sprintf("%s/stream_%t", tt.name, stream), func(t *testing.T) {
+					ctx, records := xaiOutcomeContext(t)
+					ctx = util.WithRoundTripper(
+						ctx, xaiOutcomeTransport(
+							func(req *http.Request) (*http.Response, error) {
+								resp := xaiOutcomeHTTPResponse(req, tt.body)
+								if tt.readErr != nil {
+									resp.Body = &errorAfterFirstLineBody{
+										reader: bytes.NewReader([]byte(tt.body)), err: tt.readErr,
+									}
+								}
+								return resp, nil
+							},
+						),
+					)
+					exec := newXAIExecutor(&config.Config{})
+					auth := &cliproxyauth.Auth{
+						ID: "fixture-xai-response", Attributes: map[string]string{"api_key": "fixture-key"},
+					}
+					req := cliproxyexecutor.Request{
+						Model: "grok-4", Payload: []byte(`{"model":"grok-4","input":"question"}`),
+					}
+					opts := cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatOpenAIResponse}
+					var err error
+					if stream {
+						result, streamErr := exec.ExecuteStream(ctx, auth, req, opts)
+						err = streamErr
+						if result != nil {
+							for chunk := range result.Chunks {
+								if chunk.Err != nil {
+									err = chunk.Err
+								}
+								if chunk.Terminal || bytes.Contains(chunk.Payload, []byte(`response.completed`)) {
+									t.Fatal("failed stream emitted a success terminal")
+								}
+							}
+						}
+					} else {
+						_, err = exec.Execute(ctx, auth, req, opts)
+					}
+					if err == nil || testExecutorStatusCode(err) != tt.status || !strings.Contains(
+						err.Error(), tt.message,
+					) {
+						t.Fatalf("error = %v, want status %d and %q", err, tt.status, tt.message)
+					}
+					if tt.readErr != nil && !errors.Is(err, tt.readErr) {
+						t.Fatalf("actual read error was replaced: %v", err)
+					}
+					var truncated interface{ IsStreamTruncated() bool }
+					if got := errors.As(
+						err, &truncated,
+					) && truncated.IsStreamTruncated(); got != (tt.name == "truncated") {
+						t.Fatalf("truncation classification for %s: %v", tt.name, err)
+					}
+					if tt.status == http.StatusBadGateway || tt.status == http.StatusForbidden {
+						d := err.(cliproxyexecutor.ExecutionDispositionError).ExecutionDisposition()
+						if d.DispatchPhase != cliproxyexecutor.DispatchPhaseResponseStarted ||
+							d.EffectScope != cliproxyexecutor.StateEffectScopeRequest ||
+							d.RetryDirective != cliproxyexecutor.RetryDirectiveNoRetry {
+							t.Fatalf("terminal error classification = %+v", d)
+						}
+					}
+					got := records()
+					if len(got) != 1 || !got[0].Failed || (tt.wantUsage && got[0].Detail.TotalTokens != 9) {
+						t.Fatalf("failure usage = %+v", got)
+					}
+				},
+			)
+		}
+	}
+}
+
+func TestXAIMediaRecordsOnlyObservedTokens(t *testing.T) {
+	for _, media := range []struct{ format, model, path, result string }{
+		{
+			xaiImageHandlerType, "grok-imagine-image", "/v1/images/generations",
+			`"data":[{"url":"https://media.synthetic.invalid/image"}]`,
+		},
+		{xaiVideoHandlerType, "grok-imagine-video", "/v1/videos/generations", `"request_id":"video-1"`},
+	} {
+		for _, failure := range []bool{false, true} {
+			t.Run(
+				fmt.Sprintf("%s/failure=%t", media.format, failure), func(t *testing.T) {
+					ctx, records := xaiOutcomeContext(t)
+					const read = 3
+					wire := fmt.Sprintf(
+						(`{"model":%q,%s,"usage":{"input_tokens":7,"output_tokens":5,"total_tokens":12,` +
+							`"input_tokens_details":{"cached_tokens":%d}}}`),
+						media.model,
+						media.result,
+						read,
+					)
+					readErr := errors.New("media fixture read error")
+					ctx = util.WithRoundTripper(
+						ctx, xaiOutcomeTransport(
+							func(httpReq *http.Request) (*http.Response, error) {
+								upstream := xaiOutcomeHTTPResponse(httpReq, wire)
+								if failure {
+									upstream.Body = &errorAfterFirstLineBody{
+										reader: bytes.NewReader([]byte(wire)), err: readErr,
+									}
+								}
+								return upstream, nil
+							},
+						),
+					)
+					response, err := newXAIExecutor(&config.Config{}).Execute(
+						ctx, &cliproxyauth.Auth{
+							ID: t.Name(), Attributes: map[string]string{
+								"base_url": "https://xai.synthetic.invalid", "api_key": "fixture",
+							},
+						}, cliproxyexecutor.Request{
+							Model:   media.model,
+							Payload: fmt.Appendf(nil, `{"model":%q,"prompt":"sample"}`, media.model),
+						},
+						cliproxyexecutor.Options{
+							SourceFormat: sdktranslator.FromString(media.format), Metadata: map[string]any{
+								cliproxyexecutor.RequestPathMetadataKey: media.path,
+							},
+						},
+					)
+					if (failure && !errors.Is(
+						err, readErr,
+					)) || (!failure && (err != nil || string(response.Payload) != wire)) {
+						t.Fatalf("media response: %s, %v", response.Payload, err)
+					}
+					got := records()
+					if len(got) != 1 || got[0].Detail.TotalTokens != 12 || got[0].Detail.CacheReadTokens != read ||
+						got[0].Failed != failure ||
+						got[0].UpstreamModel != media.model {
+						t.Fatalf("actual media observations: %+v", got)
+					}
+				},
+			)
+		}
 	}
 }
 
@@ -152,11 +319,13 @@ func TestXAIMediaPayloadRulesReachRequest(t *testing.T) {
 							if req.Header.Get("Authorization") != "Bearer synthetic-fixture" {
 								return nil, fmt.Errorf("synthetic authorization changed")
 							}
-							if tc.format == xaiVideoHandlerType &&
-								req.Header.Get("x-idempotency-key") != "synthetic-idempotency" {
+							if tc.format == xaiImageHandlerType {
+								return xaiOutcomeHTTPResponse(req, `{"data":[{"b64_json":"AA=="}]}`), nil
+							}
+							if req.Header.Get("x-idempotency-key") != "synthetic-idempotency" {
 								return nil, fmt.Errorf("video idempotency header changed")
 							}
-							return xaiOutcomeHTTPResponse(req, `{"data":[],"request_id":"v1"}`), nil
+							return xaiOutcomeHTTPResponse(req, `{"request_id":"v1"}`), nil
 						},
 					)
 					ctx, finish := xaiOutcomeContext(t)

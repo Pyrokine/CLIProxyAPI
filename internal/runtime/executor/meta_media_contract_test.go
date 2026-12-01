@@ -18,7 +18,11 @@ import (
 
 func TestMetaImageResponsesKeepsNativeToolContract(t *testing.T) {
 	for _, stream := range []bool{false, true} {
-		request := []byte(`{"model":"muse-image-1.0","input":"synthetic","safety_identifier":"opaque-id","store":false,"tools":[{"type":"image_generation","enable_image_search":false,"enable_web_search":false,"enable_shell":false,"reasoning_strength":"low","size":"1792x1024","output_format":"webp"}]}`)
+		request := []byte(
+			(`{"model":"muse-image-1.0","input":"synthetic","safety_identifier":"opaque-id","store":false,` +
+				`"tools":[{"type":"image_generation","enable_image_search":false,"enable_web_search":false,` +
+				`"enable_shell":false,"reasoning_strength":"low","size":"1792x1024","output_format":"webp"}]}`),
+		)
 		ctx := util.WithRoundTripper(
 			t.Context(), devinTestRoundTripper(
 				func(r *http.Request) (*http.Response, error) {
@@ -37,7 +41,11 @@ func TestMetaImageResponsesKeepsNativeToolContract(t *testing.T) {
 					).Exists() || gjson.GetBytes(body, "tools.0.enable_image_search").Bool() {
 						t.Fatalf("Meta Responses contract changed: %s", body)
 					}
-					wire := "data: " + `{"type":"response.completed","response":{"id":"resp_image","object":"response","status":"completed","model":"muse-image-1.0","output":[{"type":"image_generation_call","id":"ig_synthetic","status":"completed","result":"QUFB"}]}}` + "\n\n"
+					wire := "data: " +
+						(`{"type":"response.completed","response":{"id":"resp_image","object":"response",` +
+							`"status":"completed","model":"muse-image-1.0","output":[{` +
+							`"type":"image_generation_call","id":"ig_synthetic","status":"completed",` +
+							`"result":"QUFB"}]}}`) + "\n\n"
 					return &http.Response{
 						StatusCode: 200, Request: r, Header: http.Header{"Content-Type": {"text/event-stream"}},
 						Body: io.NopCloser(strings.NewReader(wire)),

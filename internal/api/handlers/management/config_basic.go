@@ -259,6 +259,7 @@ func (h *Handler) GetVersion(c *gin.Context) {
 				"deployment_config_settings":         true,
 				"tls_handshake_timeout":              true,
 				"claude_native_tool_search_override": true,
+				"vertex_openapi":                     true,
 			},
 		},
 	)

@@ -195,7 +195,10 @@ func TestAuditXAIWebsocketFourTurnStructuredIdentity(t *testing.T) {
 			)
 		}
 		seen[current] = true
-		if got := executor.idStore.get(t.Name()).upstreamIDForDownstream(current); got != "resp-up" {
+		executor.idStore.mu.Lock()
+		state := executor.idStore.sessions[t.Name()]
+		executor.idStore.mu.Unlock()
+		if got := state.upstreamIDForDownstream(current); got != "resp-up" {
 			t.Fatalf("turn %d stored mapping=%q", turn, got)
 		}
 		previous = current

@@ -24,7 +24,8 @@ import (
 
 const antigravityCompactionSummaryResponse = `{"response":{"candidates":[{"content":{"role":"model","parts":[` +
 	`{"text":"compact summary"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":11,"` +
-	`candidatesTokenCount":7,"totalTokenCount":18},"modelVersion":"gemini-3.7-flash","responseId":"summary-` +
+	(`candidatesTokenCount":5,"thoughtsTokenCount":2,"cachedContentTokenCount":3,"totalTokenCount":18},` +
+		`"modelVersion":"gemini-3.7-flash","responseId":"summary-`) +
 	`response"}}`
 
 func antigravityCompactionTestOptions(
@@ -197,9 +198,11 @@ func TestAntigravityExecuteCompactionDispatchesOnce(t *testing.T) {
 					t.Fatalf("unseal compaction = %q, %v", summary, errUnseal)
 				}
 				for field, want := range map[string]int64{
-					"usage.input_tokens":  11,
-					"usage.output_tokens": 7,
-					"usage.total_tokens":  18,
+					"usage.input_tokens":                           11,
+					"usage.output_tokens":                          7,
+					"usage.total_tokens":                           18,
+					"usage.input_tokens_details.cached_tokens":     3,
+					"usage.output_tokens_details.reasoning_tokens": 2,
 				} {
 					if got := gjson.GetBytes(response.Payload, field).Int(); got != want {
 						t.Fatalf("compaction %s = %d, want %d; payload=%s", field, got, want, response.Payload)
@@ -207,6 +210,55 @@ func TestAntigravityExecuteCompactionDispatchesOnce(t *testing.T) {
 				}
 			},
 		)
+	}
+}
+
+func TestAntigravityCompactionIncompleteKeepsFailureUsage(t *testing.T) {
+	ctx, usageRecords := xaiOutcomeContext(t)
+	ctx = util.WithRoundTripper(
+		ctx, xaiOutcomeTransport(
+			func(r *http.Request) (*http.Response, error) {
+				body, err := io.ReadAll(r.Body)
+				if err != nil {
+					return nil, err
+				}
+				for _, field := range []string{
+					"responseMimeType", "responseSchema", "responseJsonSchema", "compaction_trigger",
+				} {
+					if strings.Contains(string(body), field) {
+						t.Errorf("summary retained %s: %s", field, body)
+					}
+				}
+				return xaiOutcomeHTTPResponse(
+					r, strings.Replace(antigravityCompactionSummaryResponse, `"STOP"`, `"MAX_TOKENS"`, 1),
+				), nil
+			},
+		),
+	)
+	exec := NewAntigravityExecutor(&config.Config{})
+	auth := antigravityCountTokensAuth("https://antigravity.test", "summary-partial")
+	req := cliproxyexecutor.Request{
+		Model: "gemini-3.7-flash",
+		Payload: []byte(
+			(`{"input":[{"role":"user","content":"history"},{"type":"compaction_trigger"}],"text":{"format":{` +
+				`"type":"json_object"}}}`),
+		),
+	}
+	stream, err := exec.ExecuteStream(
+		ctx, auth, req, antigravityCompactionTestOptions(
+			cliproxyexecutor.Options{
+				SourceFormat: sdktranslator.FormatOpenAIResponse,
+			}, "session:partial",
+		),
+	)
+	if err == nil || stream != nil {
+		t.Fatalf("incomplete summary returned a capsule: %v, %v", stream, err)
+	}
+	records := usageRecords()
+	if len(records) != 1 || !records[0].Failed || records[0].Detail.TotalTokens != 18 ||
+		records[0].Detail.CachedTokens != 3 ||
+		records[0].Detail.ReasoningTokens != 2 {
+		t.Fatalf("unexpected incomplete summary accounting: %+v", records)
 	}
 }
 

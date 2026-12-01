@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/util"
+	sdktranslator "github.com/Pyrokine/CLIProxyAPI/v6/sdk/translator"
 	"github.com/tidwall/gjson"
 )
 
@@ -147,10 +148,12 @@ func TestFinishReasonMaxTokens(t *testing.T) {
 		`promptTokenCount":10,"candidatesTokenCount":100,"totalTokenCount":110}}}`))
 	result2 := convertAntigravityResponseToOpenAI(ctx, "model", nil, nil, chunk2, &param)
 
-	// Verify finish_reason is "max_tokens"
-	fr := gjson.GetBytes(result2[0], "choices.0.finish_reason").String()
-	if fr != "max_tokens" {
-		t.Errorf("Expected finish_reason 'max_tokens', got: %s", fr)
+	if len(result2) != 1 {
+		t.Fatalf("want one terminal chunk: %q", result2)
+	}
+	if terminal := gjson.ParseBytes(result2[0]); terminal.Get("choices.0.finish_reason").String() != "length" ||
+		terminal.Get("choices.0.native_finish_reason").String() != "max_tokens" {
+		t.Fatalf("want Chat length with native MAX_TOKENS: %s", result2[0])
 	}
 }
 
@@ -239,19 +242,17 @@ func TestConvertAntigravityResponseToOpenAINonStreamRestoresDisambiguatedName(t 
 	]}`)
 	mapped := util.SanitizedFunctionNameMap(original)[second]
 	responseJSON := []byte(
-		`{"response":{"candidates":[{"content":{"parts":[{"functionCall":{"name":"` + mapped + `","args":{}}}]}}]}}`,
+		`{"response":{"candidates":[{"content":{"parts":[{"functionCall":{"name":"` +
+			mapped + `","id":"wire-id","args":{}}}]}}]}}`,
 	)
-
-	output := convertAntigravityResponseToOpenAINonStream(
-		context.Background(),
-		"gemini-3-flash",
-		original,
-		nil,
-		responseJSON,
-		nil,
+	output := sdktranslator.TranslateNonStream(
+		t.Context(), sdktranslator.FormatAntigravity, sdktranslator.FormatOpenAI, "gemini-3-flash", original, nil,
+		responseJSON, nil,
 	)
-	if got := gjson.GetBytes(output, "choices.0.message.tool_calls.0.function.name").String(); got != second {
-		t.Fatalf("function.name = %q, want %q. Output: %s", got, second, output)
+	call := gjson.GetBytes(output, "choices.0.message.tool_calls.0")
+	if call.Get("id").String() != "wire-id" || call.Get("function.name").String() != second ||
+		call.Get("function.arguments").String() != `{}` {
+		t.Fatalf("tool identity changed during name restoration: %s", output)
 	}
 }
 

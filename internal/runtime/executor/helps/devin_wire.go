@@ -490,7 +490,7 @@ func ParseDevinFrame(payload []byte) (DevinFrameResult, error) {
 				if result.Usage == nil {
 					result.Usage = usage
 				} else {
-					mergeDevinUsage(result.Usage, usage)
+					result.Usage.MergeFrom(usage)
 				}
 			case 9:
 				thinkingParts = append(thinkingParts, string(value))

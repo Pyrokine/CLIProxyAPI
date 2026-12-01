@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -24,6 +25,8 @@ import (
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/util"
 	cliproxyauth "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/executor"
+	cliproxysession "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/session"
+	"github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/usage"
 	sdktranslator "github.com/Pyrokine/CLIProxyAPI/v6/sdk/translator"
 	log "github.com/sirupsen/logrus"
 	"github.com/tidwall/gjson"
@@ -180,7 +183,10 @@ func (e *KimiExecutor) prepareKimiRequest(
 	if err != nil {
 		return nil, err
 	}
-	body = normalizeKimiTools(body)
+	body, err = normalizeKimiTools(body)
+	if err != nil {
+		return nil, fmt.Errorf("normalize Kimi tools: %w", err)
+	}
 	body = normalizeKimiTemperature(body)
 	reporter.setTranslatedReasoningEffort(body, e.Identifier())
 
@@ -421,6 +427,206 @@ func (e *KimiExecutor) ExecuteStream(
 	return &cliproxyexecutor.StreamResult{Headers: httpResp.Header.Clone(), Chunks: out}, nil
 }
 
+func (e *KimiExecutor) prepareResponsesCompaction(
+	ctx context.Context,
+	auth *cliproxyauth.Auth,
+	req *cliproxyexecutor.Request,
+	opts *cliproxyexecutor.Options,
+	summary bool,
+) (*openAICompatCompaction, error) {
+	if opts.SourceFormat != sdktranslator.FormatOpenAIResponse ||
+		(!summary && !hasDevinLocalCompaction(req.Payload) && !hasDevinLocalCompaction(opts.OriginalRequest)) {
+		return nil, nil
+	}
+	if summary && cliproxyexecutor.ResponseFormatOrSource(*opts) != sdktranslator.FormatOpenAIResponse {
+		return nil, openAICompatCompactionRequestError("Kimi compaction requires a Responses result")
+	}
+	for _, payload := range [][]byte{req.Payload, opts.OriginalRequest} {
+		if len(payload) == 0 {
+			continue
+		}
+		root, ok := kimiCompactionObject(payload)
+		if !ok || kimiCompactionHasExternalHistory(root) {
+			return nil, openAICompatCompactionRequestError("Kimi compaction requires complete inline Responses history")
+		}
+	}
+
+	caller := usage.APIKeyIdentityFromContext(ctx)
+	session := antigravityCompactionSessionID(*req, *opts)
+	for _, metadata := range []map[string]any{opts.Metadata, req.Metadata} {
+		if caller == "" {
+			caller = metadataString(metadata, cliproxyexecutor.CallerScopeMetadataKey)
+		}
+		if derived := metadataString(metadata, cliproxyexecutor.DerivedSessionIDMetadataKey); derived != "" &&
+			session == cliproxysession.BoundSessionIdentity("derived:"+derived) {
+			session = ""
+		}
+	}
+	logicalModel := thinking.ParseSuffix(req.Model).ModelName
+	wireModel := normalizeKimiUpstreamModel(logicalModel)
+	token := kimiCreds(auth)
+	if auth == nil || strings.TrimSpace(auth.ID) == "" || strings.TrimSpace(token) == "" ||
+		caller == "" || session == "" || wireModel == "" {
+		return nil, openAICompatCompactionRequestError(
+			"Kimi compaction requires a selected credential, model, caller and stable session",
+		)
+	}
+	owner := sha256.Sum256(
+		fmt.Appendf(
+			nil, "%q:%d:%q:%q:%q:%q", auth.ID, auth.Generation,
+			helps.ResolveKimiResponsesURL(auth), caller, token, logicalModel,
+		),
+	)
+	state := &openAICompatCompaction{
+		scope: helps.AntigravityCompactionScope{
+			Provider: e.Identifier(), Owner: fmt.Sprintf("%x", owner), Session: session, Model: wireModel,
+		},
+		summary: summary,
+	}
+
+	samePayload := bytes.Equal(req.Payload, opts.OriginalRequest)
+	var err error
+	if req.Payload, err = state.expand(req.Payload, false); err != nil {
+		return nil, err
+	}
+	if samePayload {
+		opts.OriginalRequest = req.Payload
+	} else if opts.OriginalRequest, err = state.expand(opts.OriginalRequest, false); err != nil {
+		return nil, err
+	}
+	if summary {
+		if !helps.HasResponsesCompactionTrigger(req.Payload) {
+			req.Payload = opts.OriginalRequest
+		}
+		opts.OriginalRequest = req.Payload
+	}
+	return state, nil
+}
+
+func finalizeKimiCompactionRequest(state *openAICompatCompaction, body []byte) ([]byte, error) {
+	root, valid := kimiCompactionObject(body)
+	if !valid || root.Get("model").Str != state.scope.Model {
+		return nil, openAICompatCompactionRequestError("Kimi compaction model changed after payload rules")
+	}
+	if kimiCompactionHasExternalHistory(root) || helps.HasResponsesCompactionItem(body) ||
+		(!state.summary && helps.HasResponsesCompactionTrigger(body)) {
+		return nil, openAICompatCompactionRequestError("Kimi compaction requires complete inline Responses history")
+	}
+	if !state.summary {
+		return body, nil
+	}
+	input := root.Get("input")
+	if !input.IsArray() {
+		return nil, openAICompatCompactionRequestError("Kimi compaction requires non-empty conversation history")
+	}
+	items := input.Array()
+	history := make([]string, 0, len(items))
+	for _, item := range items {
+		if !item.IsObject() {
+			return nil, openAICompatCompactionRequestError("Kimi compaction requires valid Responses history items")
+		}
+		switch item.Get("type").Str {
+		case "compaction_trigger", "additional_tools", "configuration_update":
+		default:
+			history = append(history, item.Raw)
+		}
+	}
+	if len(history) == 0 {
+		return nil, openAICompatCompactionRequestError("Kimi compaction requires non-empty conversation history")
+	}
+	body, err := sjson.SetRawBytes(body, "input", helps.JoinRawJSONStrings(history))
+	if err != nil {
+		return nil, err
+	}
+	body = helps.PrepareAntigravityCompactionSummaryPayload(body, state.scope.Model)
+	for _, field := range []string{
+		"type", "event_id", "additional_tools", "functions", "function_call", "n", "background", "text",
+	} {
+		if body, err = sjson.DeleteBytes(body, field); err != nil {
+			return nil, err
+		}
+	}
+	return body, nil
+}
+
+// Require one value per top-level field so the local scope and upstream read the same model and history.
+func kimiCompactionObject(payload []byte) (gjson.Result, bool) {
+	root := gjson.ParseBytes(payload)
+	if !root.IsObject() || !gjson.ValidBytes(payload) {
+		return root, false
+	}
+	seen := make(map[string]struct{})
+	unique := true
+	root.ForEach(
+		func(key, _ gjson.Result) bool {
+			_, duplicate := seen[key.Str]
+			seen[key.Str] = struct{}{}
+			unique = !duplicate
+			return unique
+		},
+	)
+	return root, unique
+}
+
+func kimiCompactionHasExternalHistory(root gjson.Result) bool {
+	return strings.TrimSpace(root.Get("previous_response_id").String()) != "" ||
+		strings.TrimSpace(root.Get("conversation").String()) != "" ||
+		root.Get(`input.#(type=="item_reference")`).Exists()
+}
+
+func buildKimiCompactionResponse(state *openAICompatCompaction, payload []byte, logicalModel string) ([]byte, error) {
+	root, valid := kimiCompactionObject(payload)
+	eventType := root.Get("type").Str
+	if !valid || root.Get("status").Str != "completed" || root.Get("error").Type != gjson.Null ||
+		root.Get("incomplete_details").Type != gjson.Null ||
+		(eventType != "" && eventType != "response" && eventType != "response.completed") {
+		if reason := root.Get("incomplete_details.reason").Str; reason == "max_output_tokens" ||
+			reason == "content_filter" {
+			return nil, fmt.Errorf("the Kimi compaction summary did not complete: %s", reason)
+		}
+		return nil, fmt.Errorf("the Kimi compaction summary did not complete")
+	}
+	output := root.Get("output")
+	if !output.IsArray() {
+		return nil, fmt.Errorf("the Kimi compaction summary contains no Responses output")
+	}
+	hasText := false
+	for _, item := range output.Array() {
+		if status := item.Get("status"); status.Type != gjson.Null && status.Str != "completed" {
+			return nil, fmt.Errorf("the Kimi compaction summary contains an unfinished item")
+		}
+		if item.Get("type").Str != "message" {
+			continue
+		}
+		content := item.Get("content")
+		if item.Get("role").Str != "assistant" || !content.IsArray() {
+			return nil, fmt.Errorf("the Kimi compaction summary contains an invalid assistant message")
+		}
+		for _, part := range content.Array() {
+			switch part.Get("type").Str {
+			case "refusal":
+				return nil, fmt.Errorf("compaction summary refused by Kimi")
+			case "output_text":
+				text := part.Get("text")
+				if text.Type != gjson.String {
+					return nil, fmt.Errorf("the Kimi compaction summary contains invalid output text")
+				}
+				hasText = hasText || strings.TrimSpace(text.Str) != ""
+			default:
+				return nil, fmt.Errorf("the Kimi compaction summary contains a non-text message part")
+			}
+		}
+	}
+	if !hasText {
+		return nil, fmt.Errorf("the Kimi compaction summary contains no output text")
+	}
+	result, err := state.buildResponsesSummary(payload)
+	if err != nil {
+		return nil, err
+	}
+	return sjson.SetBytes(result, "model", logicalModel)
+}
+
 func (e *KimiExecutor) prepareKimiResponsesRequest(
 	ctx context.Context,
 	auth *cliproxyauth.Auth,
@@ -428,6 +634,7 @@ func (e *KimiExecutor) prepareKimiResponsesRequest(
 	opts cliproxyexecutor.Options,
 	reporter *usageReporter,
 	stream bool,
+	compaction *openAICompatCompaction,
 ) ([]byte, *http.Request, error) {
 	baseModel := thinking.ParseSuffix(req.Model).ModelName
 	body := bytes.Clone(req.Payload)
@@ -470,7 +677,16 @@ func (e *KimiExecutor) prepareKimiResponsesRequest(
 	if err := bindFinalModelContext(req, auth, opts, gjson.GetBytes(body, "model").String()); err != nil {
 		return nil, nil, err
 	}
-	body = normalizeKimiTools(body)
+	if compaction != nil {
+		body, err = finalizeKimiCompactionRequest(compaction, body)
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+	body, err = normalizeKimiTools(body)
+	if err != nil {
+		return nil, nil, fmt.Errorf("normalize Kimi tools: %w", err)
+	}
 	body = normalizeKimiTemperature(body)
 	body, err = helps.NormalizeKimiResponsesInput(body)
 	if err != nil {
@@ -502,20 +718,30 @@ func (e *KimiExecutor) executeResponses(
 	if opts.Alt == "responses/compact" {
 		return resp, statusErr{code: http.StatusNotImplemented, msg: "/responses/compact not supported"}
 	}
+	compaction, err := e.prepareResponsesCompaction(ctx, auth, &req, &opts, openAICompatCompactionTrigger(req, opts))
+	if err != nil {
+		return resp, err
+	}
 
 	responseFormat := cliproxyexecutor.ResponseFormatOrSource(opts)
 	baseModel := thinking.ParseSuffix(req.Model).ModelName
 	reporter := newUsageReporter(ctx, e, baseModel, auth)
 	ctx = reporter.withContext(ctx)
+	if compaction != nil && compaction.summary && opts.Stream {
+		reporter.markStream()
+	}
 	defer reporter.ensurePublished(ctx)
 	defer reporter.trackFailure(ctx, &err)
 
-	body, httpReq, err := e.prepareKimiResponsesRequest(ctx, auth, &req, opts, reporter, false)
+	body, httpReq, err := e.prepareKimiResponsesRequest(ctx, auth, &req, opts, reporter, false, compaction)
 	if err != nil {
 		return resp, err
 	}
 
 	httpClient := reporter.trackHTTPClient(newProxyAwareHTTPClient(ctx, e.cfg, auth, 0))
+	if compaction != nil {
+		httpClient.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	}
 	httpResp, err := httpClient.Do(httpReq)
 	if err != nil {
 		recordAPIResponseError(ctx, e.cfg, err, httpResp)
@@ -539,7 +765,15 @@ func (e *KimiExecutor) executeResponses(
 		return resp, err
 	}
 
-	data, err := io.ReadAll(io.LimitReader(httpResp.Body, 50<<20))
+	const responseLimit = 50 << 20
+	readLimit := int64(responseLimit)
+	if compaction != nil && compaction.summary {
+		readLimit++
+	}
+	data, err := io.ReadAll(io.LimitReader(httpResp.Body, readLimit))
+	if err == nil && len(data) > responseLimit {
+		err = statusErr{code: http.StatusBadGateway, msg: "Kimi compaction summary exceeds the response size limit"}
+	}
 	if err != nil {
 		err = markResponseStarted(err)
 		recordAPIResponseError(ctx, e.cfg, err)
@@ -551,6 +785,32 @@ func (e *KimiExecutor) executeResponses(
 	detail := parseOpenAIUsage(data)
 	if nativeDetail, ok := parseCodexUsage(data); ok {
 		detail = nativeDetail
+	}
+
+	if compaction != nil && compaction.summary {
+		out, errSummary := buildKimiCompactionResponse(compaction, data, baseModel)
+		if err = ctx.Err(); err != nil {
+			err = markResponseStarted(err)
+		} else if errSummary != nil {
+			err = openAICompatResponseFailure(
+				statusErr{code: http.StatusBadGateway, msg: errSummary.Error()},
+				cliproxyexecutor.ExecutionOutcomeFailed,
+			)
+		}
+		if err != nil {
+			recordAPIResponseError(ctx, e.cfg, err)
+			reporter.publishFailureWithDetail(ctx, detail, err)
+			return resp, err
+		}
+		headers := httpResp.Header.Clone()
+		if headers == nil {
+			headers = make(http.Header)
+		}
+		headers.Set("Content-Type", "application/json")
+		headers.Del("Content-Length")
+		headers.Del("Content-Encoding")
+		reporter.publish(ctx, detail)
+		return cliproxyexecutor.Response{Payload: out, Headers: headers}, nil
 	}
 
 	out := data
@@ -593,6 +853,18 @@ func (e *KimiExecutor) executeResponsesStream(
 	if opts.Alt == "responses/compact" {
 		return nil, statusErr{code: http.StatusBadRequest, msg: "streaming not supported for /responses/compact"}
 	}
+	if openAICompatCompactionTrigger(req, opts) {
+		opts.Stream = true
+		result, err := e.executeResponses(ctx, auth, req, opts)
+		if err != nil {
+			return nil, err
+		}
+		return streamResponsesCompaction(result)
+	}
+	compaction, err := e.prepareResponsesCompaction(ctx, auth, &req, &opts, false)
+	if err != nil {
+		return nil, err
+	}
 
 	responseFormat := cliproxyexecutor.ResponseFormatOrSource(opts)
 	baseModel := thinking.ParseSuffix(req.Model).ModelName
@@ -600,12 +872,15 @@ func (e *KimiExecutor) executeResponsesStream(
 	ctx = reporter.withContext(ctx)
 	defer reporter.trackFailure(ctx, &err)
 
-	body, httpReq, err := e.prepareKimiResponsesRequest(ctx, auth, &req, opts, reporter, true)
+	body, httpReq, err := e.prepareKimiResponsesRequest(ctx, auth, &req, opts, reporter, true, compaction)
 	if err != nil {
 		return nil, err
 	}
 
 	httpClient := reporter.trackHTTPClient(newProxyAwareHTTPClient(ctx, e.cfg, auth, 0))
+	if compaction != nil {
+		httpClient.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	}
 	httpResp, err := httpClient.Do(httpReq)
 	if err != nil {
 		recordAPIResponseError(ctx, e.cfg, err, httpResp)
@@ -740,13 +1015,37 @@ func (e *KimiExecutor) CountTokens(
 	if auth == nil {
 		return cliproxyexecutor.Response{}, fmt.Errorf("kimi executor: auth is nil")
 	}
+	compaction, err := e.prepareResponsesCompaction(ctx, auth, &req, &opts, false)
+	if err != nil {
+		return cliproxyexecutor.Response{}, err
+	}
+	baseURL := helps.ResolveKimiClaudeBaseURL(auth)
 	auth = auth.Clone()
 	if auth.Attributes == nil {
 		auth.Attributes = make(map[string]string)
 	}
-	auth.Attributes["base_url"] = helps.ResolveKimiClaudeBaseURL(auth)
+	auth.Attributes["base_url"] = baseURL
 	req.Model = normalizeKimiUpstreamModel(req.Model)
-	return e.ClaudeExecutor.countTokensUpstream(ctx, auth, req, opts)
+	if compaction == nil {
+		return e.ClaudeExecutor.countTokensUpstream(ctx, auth, req, opts)
+	}
+	token := kimiCreds(auth)
+	return e.ClaudeExecutor.countTokensUpstream(
+		ctx, auth, req, opts, func(body []byte, wire *http.Request) error {
+			root, valid := kimiCompactionObject(body)
+			if !valid || root.Get("model").Str != compaction.scope.Model {
+				return openAICompatCompactionRequestError("Kimi compaction count model changed after payload rules")
+			}
+			if wire.URL.String() != baseURL+"/v1/messages/count_tokens?beta=true" {
+				return openAICompatCompactionRequestError("Kimi compaction count endpoint changed")
+			}
+			bearer, key := wire.Header.Get("Authorization"), wire.Header.Get("X-Api-Key")
+			if !((bearer == "Bearer "+token && key == "") || (bearer == "" && key == token)) {
+				return openAICompatCompactionRequestError("Kimi compaction count credential changed")
+			}
+			return nil
+		},
+	)
 }
 
 func normalizeKimiToolMessageLinks(body []byte) ([]byte, error) {
@@ -1281,61 +1580,82 @@ func normalizeKimiUpstreamModel(model string) string {
 	return normalized
 }
 
-func normalizeKimiTools(body []byte) []byte {
-	if len(body) == 0 {
-		return body
+func normalizeKimiTools(body []byte) ([]byte, error) {
+	body, err := normalizeKimiToolList(body, "tools", true)
+	if err != nil {
+		return nil, err
 	}
-	body = normalizeKimiToolList(body, "tools", true)
-	body = normalizeKimiToolList(body, "functions", false)
-	return body
+	body, err = normalizeKimiToolList(body, "functions", false)
+	if err != nil {
+		return nil, err
+	}
+	input := gjson.GetBytes(body, "input")
+	if !input.IsArray() {
+		return body, nil
+	}
+	items := input.Array()
+	updated := make([]string, len(items))
+	changed := false
+	for i, item := range items {
+		updated[i] = item.Raw
+		switch strings.TrimSpace(item.Get("type").Str) {
+		case "additional_tools", "tool_search_output":
+			normalized, err := normalizeKimiToolList([]byte(item.Raw), "tools", true)
+			if err != nil {
+				return nil, err
+			}
+			updated[i] = string(normalized)
+			changed = changed || updated[i] != item.Raw
+		}
+	}
+	if !changed {
+		return body, nil
+	}
+	return sjson.SetRawBytes(body, "input", helps.JoinRawJSONStrings(updated))
 }
 
-func normalizeKimiToolList(body []byte, arrayKey string, isTools bool) []byte {
+func normalizeKimiToolList(body []byte, arrayKey string, isTools bool) ([]byte, error) {
 	items := gjson.GetBytes(body, arrayKey)
-	if !items.Exists() || !items.IsArray() {
-		return body
+	if !items.IsArray() {
+		return body, nil
 	}
 	arr := items.Array()
-	if len(arr) == 0 {
-		return body
-	}
-
 	changed := false
-	updatedItems := make([]string, 0, len(arr))
-	for _, item := range arr {
-		itemRaw := item.Raw
-		var paramPath string
-		if isTools && item.Get("function.parameters").Exists() {
-			paramPath = "function.parameters"
-		} else if item.Get("parameters").Exists() {
-			paramPath = "parameters"
-		}
-
-		if paramPath != "" {
-			rawParams := item.Get(paramPath)
-			if rawParams.IsObject() {
-				normalizedParams := normalizeKimiParametersSchema(rawParams.Raw)
-				if normalizedParams != rawParams.Raw {
-					if updated, errSet := sjson.SetRawBytes(
-						[]byte(itemRaw), paramPath, []byte(normalizedParams),
-					); errSet == nil {
-						itemRaw = string(updated)
-						changed = true
-					}
+	updated := make([]string, len(arr))
+	for i, item := range arr {
+		raw := item.Raw
+		if isTools && strings.TrimSpace(item.Get("type").Str) == "namespace" {
+			children := []byte(raw)
+			for _, key := range []string{"tools", "children"} {
+				var err error
+				children, err = normalizeKimiToolList(children, key, true)
+				if err != nil {
+					return nil, err
 				}
 			}
+			raw = string(children)
 		}
-		updatedItems = append(updatedItems, itemRaw)
-	}
 
+		paramPath := "parameters"
+		if isTools && item.Get("function.parameters").Exists() {
+			paramPath = "function.parameters"
+		}
+		if params := item.Get(paramPath); params.IsObject() {
+			if schema := normalizeKimiParametersSchema(params.Raw); schema != params.Raw {
+				normalized, err := sjson.SetRawBytes([]byte(raw), paramPath, []byte(schema))
+				if err != nil {
+					return nil, err
+				}
+				raw = string(normalized)
+			}
+		}
+		updated[i] = raw
+		changed = changed || raw != item.Raw
+	}
 	if !changed {
-		return body
+		return body, nil
 	}
-	out, errSet := sjson.SetRawBytes(body, arrayKey, helps.JoinRawJSONStrings(updatedItems))
-	if errSet != nil {
-		return body
-	}
-	return out
+	return sjson.SetRawBytes(body, arrayKey, helps.JoinRawJSONStrings(updated))
 }
 
 func normalizeKimiParametersSchema(paramsRaw string) string {

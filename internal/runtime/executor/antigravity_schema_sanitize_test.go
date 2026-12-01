@@ -15,6 +15,29 @@ import (
 	"github.com/tidwall/gjson"
 )
 
+func TestAntigravitySchemaWireNormalizesProtoTypeEnums(t *testing.T) {
+	const schema = ((`{"type":6,"properties":{"query":{"type":1},"list":{"type":5,` +
+		`"items":{"type":3}},"flag":{"type":4}},`) +
+		`"default":{"type":1}}`)
+	input := `{"request":{"tools":[{"function_declarations":[{"name":"lookup","parameters_json_schema":` +
+		schema + `}]}],"generation_config":{"response_schema":` + schema + `}}}`
+	wire := sanitizeAntigravityRequestSchemas(input, true, false)
+	for _, path := range []string{
+		"request.tools.0.function_declarations.0.parameters_json_schema", "request.generation_config.response_schema",
+	} {
+		got := gjson.Get(wire, path)
+		if got.Get("type").Str != "object" || got.Get("properties.query.type").Str != "string" ||
+			got.Get("properties.list.items.type").Str != "integer" || got.Get("properties.flag.type").Str != "boolean" {
+			t.Fatalf("numeric declarations survived at %s: %s", path, got.Raw)
+		}
+	}
+	if got := gjson.Get(
+		normalizeAntigravityProtoSchemaTypes(schema), "default.type",
+	); got.Type != gjson.Number || got.Int() != 1 {
+		t.Fatalf("literal default was normalized as a schema: %s", got.Raw)
+	}
+}
+
 //goland:noinspection SpellCheckingInspection
 const sanitizeTestPayload = `{
   "request": {
@@ -52,7 +75,7 @@ func buildRequestBodyFromRawPayload(t *testing.T, modelName string, payload []by
 
 	executor := &AntigravityExecutor{}
 	auth := &cliproxyauth.Auth{Metadata: map[string]any{"project_id": "test-project"}}
-	payload, err := executor.prepareAntigravityRequestPayload(
+	payload, wireSession, err := executor.prepareAntigravityRequestPayload(
 		context.Background(), auth,
 		cliproxyexecutor.Request{Model: modelName}, cliproxyexecutor.Options{}, payload, payload,
 	)
@@ -60,7 +83,7 @@ func buildRequestBodyFromRawPayload(t *testing.T, modelName string, payload []by
 		t.Fatal(err)
 	}
 	req, err := executor.buildRequest(
-		context.Background(), auth, "token", payload, false, "", "https://example.com",
+		context.Background(), auth, "token", payload, wireSession, false, "", "https://example.com",
 	)
 	if err != nil {
 		t.Fatalf("buildRequest error: %v", err)
@@ -89,7 +112,9 @@ func TestSanitizeAntigravityRequestSchemasPreservesHistory(t *testing.T) {
 	} {
 		t.Run(
 			tc.name, func(t *testing.T) {
-				got := sanitizeAntigravityRequestSchemas(sanitizeTestPayload, tc.useAntigravitySchema)
+				got := sanitizeAntigravityRequestSchemas(
+					sanitizeTestPayload, tc.useAntigravitySchema, tc.useAntigravitySchema,
+				)
 
 				before := gjson.Get(sanitizeTestPayload, "request.contents")
 				after := gjson.Get(got, "request.contents")
@@ -123,7 +148,7 @@ func TestSanitizeAntigravityRequestSchemasPreservesHistory(t *testing.T) {
 
 // TestSanitizeAntigravityRequestSchemasStillCleansSchemas 验证原生字段保留约束并清理不支持的元数据
 func TestSanitizeAntigravityRequestSchemasStillCleansSchemas(t *testing.T) {
-	got := sanitizeAntigravityRequestSchemas(sanitizeTestPayload, false)
+	got := sanitizeAntigravityRequestSchemas(sanitizeTestPayload, false, false)
 
 	decl := "request.tools.0.functionDeclarations.0"
 	if gjson.Get(got, decl+".parameters").Exists() {
@@ -159,7 +184,7 @@ func TestSanitizeAntigravityRequestSchemasCleansResultSchemas(t *testing.T) {
 	  "responseJsonSchema": {"type": "object", "$id": "drop-c", "properties": {"c": {"type": "string"}}}
 	}]}]}}`
 
-	got := sanitizeAntigravityRequestSchemas(payload, false)
+	got := sanitizeAntigravityRequestSchemas(payload, false, false)
 	decl := gjson.Get(got, "request.tools.0.functionDeclarations.0")
 
 	for _, unsupported := range []string{`parameters.\$id`, `response.\$comment`, `responseJsonSchema.\$id`} {
@@ -206,7 +231,7 @@ func TestAntigravitySchemaPathsCoverEverySchemaLocation(t *testing.T) {
 					if !antigravityRequestNeedsSchemaSanitization([]byte(payload)) {
 						t.Fatal("sanitization must trigger for a payload carrying schemas")
 					}
-					got := sanitizeAntigravityRequestSchemas(payload, false)
+					got := sanitizeAntigravityRequestSchemas(payload, false, false)
 
 					check := func(path string) {
 						t.Helper()
@@ -232,11 +257,7 @@ func TestAntigravitySchemaPathsCoverEverySchemaLocation(t *testing.T) {
 	}
 }
 
-// TestSanitizeAntigravityRequestSchemasMatchesWholePayloadCleaning pins the emitted schema to what
-// whole-payload cleaning produced. Narrowing the scope must change which nodes are cleaned, never
-// the result for a schema node — in particular the Claude VALIDATED placeholder, which the cleaner
-// only adds when the schema is not top-level.
-func TestSanitizeAntigravityRequestSchemasMatchesWholePayloadCleaning(t *testing.T) {
+func TestSanitizeAntigravityRequestSchemasMatchesToolSchemaCleaning(t *testing.T) {
 	shapes := map[string]string{
 		"optionalOnly": `{"type":"object","properties":{"flag":{"type":"string"}}}`,
 		"emptyProps":   `{"type":"object","properties":{}}`,
@@ -253,15 +274,18 @@ func TestSanitizeAntigravityRequestSchemasMatchesWholePayloadCleaning(t *testing
 	for _, useAntigravitySchema := range []bool{false, true} {
 		for name, schema := range shapes {
 			doc := `{"request":{"tools":[{"functionDeclarations":[{"name":"t","parameters":` + schema + `}]}]}}`
-			whole := util.CleanJSONSchemaForGemini(doc)
+			wrapped := `{"schema":` + schema + `}`
+			cleaned := util.CleanJSONSchemaForGemini(wrapped)
 			if useAntigravitySchema {
-				whole = util.CleanJSONSchemaForAntigravity(doc)
+				cleaned = util.CleanJSONSchemaForAntigravity(wrapped)
 			}
-			want := gjson.Get(whole, schemaPath).Raw
-			got := gjson.Get(sanitizeAntigravityRequestSchemas(doc, useAntigravitySchema), schemaPath).Raw
+			want := gjson.Get(cleaned, "schema").Raw
+			got := gjson.Get(
+				sanitizeAntigravityRequestSchemas(doc, useAntigravitySchema, useAntigravitySchema), schemaPath,
+			).Raw
 			if want != got {
 				t.Errorf(
-					"%s (antigravity=%v) diverged from whole-payload cleaning.\nwant: %s\ngot:  %s",
+					"%s (antigravity=%v) diverged from tool schema cleaning.\nwant: %s\ngot:  %s",
 					name, useAntigravitySchema, want, got,
 				)
 			}
@@ -270,7 +294,7 @@ func TestSanitizeAntigravityRequestSchemasMatchesWholePayloadCleaning(t *testing
 
 	// Explicitly pin the placeholder, so the equivalence above cannot pass by both sides dropping it.
 	doc := `{"request":{"tools":[{"functionDeclarations":[{"name":"t","parameters":` + shapes["optionalOnly"] + `}]}]}}`
-	got := gjson.Get(sanitizeAntigravityRequestSchemas(doc, true), schemaPath)
+	got := gjson.Get(sanitizeAntigravityRequestSchemas(doc, true, true), schemaPath)
 	if req := got.Get("required").Array(); len(req) != 1 || req[0].String() != "_" {
 		t.Errorf("Claude VALIDATED placeholder missing for an optional-only schema: %s", got.Raw)
 	}
@@ -284,7 +308,7 @@ func TestSanitizeAntigravityRequestSchemasKeepsResponseSchemasPlaceholderFree(t 
 		`			"optional":{"type":"object","properties":{"value":{"type":"string"}` +
 		"}}\n\t\t}}}\n\t}}"
 
-	got := sanitizeAntigravityRequestSchemas(payload, true)
+	got := sanitizeAntigravityRequestSchemas(payload, true, true)
 	toolSchema := gjson.Get(got, "request.tools.0.functionDeclarations.0.parameters")
 	if required := toolSchema.Get("required.0").String(); required != "_" {
 		t.Fatalf("tool schema lost VALIDATED placeholder, required[0] = %q: %s", required, got)
@@ -429,7 +453,7 @@ func TestSanitizeAntigravityRequestSchemasCleansBothSpellingsInPlace(t *testing.
 		`"responseSchema":{"type":"object","$id":"drop-a","properties":{"canonical":{"type":"string"}}},` +
 		`"response_schema":{"type":"object","$id":"drop-b","properties":{"alias":{"type":"string"}}}}}}`
 
-	got := sanitizeAntigravityRequestSchemas(payload, false)
+	got := sanitizeAntigravityRequestSchemas(payload, false, false)
 
 	for path, prop := range map[string]string{
 		"request.generationConfig.responseSchema":  "canonical",
@@ -464,8 +488,8 @@ func TestSanitizeAntigravityRequestSchemasIsIdempotent(t *testing.T) {
 	    "compound": {"type": "string", "enum": ["a", "b"], "minLength": 1}}}
 	}]}]}}`
 
-	once := sanitizeAntigravityRequestSchemas(payload, false)
-	twice := sanitizeAntigravityRequestSchemas(once, false)
+	once := sanitizeAntigravityRequestSchemas(payload, false, false)
+	twice := sanitizeAntigravityRequestSchemas(once, false, false)
 
 	base := "request.tools.0.functionDeclarations.0.parameters.properties."
 	for _, prop := range []string{"withDesc", "bare", "compound"} {
@@ -519,7 +543,9 @@ func TestSanitizeAntigravityRequestSchemasStripsPropertyNamesEverywhere(t *testi
 							) + `":{` + generation.String() + `}}}`
 
 						for _, useAntigravitySchema := range []bool{false, true} {
-							got := sanitizeAntigravityRequestSchemas(payload, useAntigravitySchema)
+							got := sanitizeAntigravityRequestSchemas(
+								payload, useAntigravitySchema, useAntigravitySchema,
+							)
 							if strings.Contains(got, `"propertyNames"`) {
 								t.Errorf(
 									"antigravity=%v: propertyNames reaches upstream: %s",
@@ -548,7 +574,7 @@ func TestSanitizeAntigravityRequestSchemasKeepsPropertyNamesInHistory(t *testing
 	}}`
 
 	for _, useAntigravitySchema := range []bool{false, true} {
-		got := sanitizeAntigravityRequestSchemas(payload, useAntigravitySchema)
+		got := sanitizeAntigravityRequestSchemas(payload, useAntigravitySchema, useAntigravitySchema)
 		before := gjson.Get(payload, "request.contents")
 		after := gjson.Get(got, "request.contents")
 		if before.Raw != after.Raw {
@@ -646,7 +672,7 @@ func TestSanitizeAntigravityRequestSchemasNormalizesTrueBooleanSubschemas(t *tes
 		}]}]
 	}}`
 	for _, useAntigravitySchema := range []bool{false, true} {
-		output := sanitizeAntigravityRequestSchemas(payload, useAntigravitySchema)
+		output := sanitizeAntigravityRequestSchemas(payload, useAntigravitySchema, useAntigravitySchema)
 		params := gjson.Get(output, "request.tools.0.functionDeclarations.0.parametersJsonSchema")
 		for _, path := range []string{
 			"properties.screenshot_id", "properties.filename", "properties.file_size",

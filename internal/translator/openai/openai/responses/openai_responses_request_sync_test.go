@@ -425,9 +425,9 @@ func TestResponsesChatDeveloperContentDoesNotMaskUserAttachmentDrops(t *testing.
 					}
 					if err != nil || !gjson.ValidBytes(body) || gjson.GetBytes(
 						body, "messages.1.role",
-					).String() != "user" {
+					).String() != "developer" {
 						t.Fatalf(
-							"developer content was refused or lost its mapped role: body=%s error=%v",
+							"developer content was refused or lost its role: body=%s error=%v",
 							body,
 							err,
 						)

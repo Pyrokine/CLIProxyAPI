@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/signature"
+	"github.com/Pyrokine/CLIProxyAPI/v6/internal/thinking"
 	translatorcommon "github.com/Pyrokine/CLIProxyAPI/v6/internal/translator/common"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/translator/gemini/common"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/util"
@@ -51,7 +52,7 @@ func convertOpenAIRequestToGeminiChecked(modelName string, inputRawJSON []byte, 
 	// Apply thinking configuration: convert OpenAI reasoning_effort to Gemini thinkingConfig.
 	// Inline translation-only mapping; capability checks happen later in ApplyThinking.
 	re := gjson.GetBytes(rawJSON, "reasoning_effort")
-	if re.Exists() {
+	if re.Type == gjson.String {
 		effort := strings.ToLower(strings.TrimSpace(re.String()))
 		if effort != "" {
 			thinkingPath := "generationConfig.thinkingConfig"
@@ -62,6 +63,8 @@ func convertOpenAIRequestToGeminiChecked(modelName string, inputRawJSON []byte, 
 			}
 		}
 	}
+
+	out = thinking.ApplyGoogleChatThinkingFallback(out, rawJSON, thinking.GeminiDirectPrefix)
 
 	// Temperature/top_p/top_k
 	if tr := gjson.GetBytes(rawJSON, "temperature"); tr.Exists() && tr.Type == gjson.Number {
@@ -123,18 +126,35 @@ func convertOpenAIRequestToGeminiChecked(modelName string, inputRawJSON []byte, 
 	if messages.IsArray() {
 		arr := messages.Array()
 		rawMessages := make([][]byte, 0, len(arr))
-		for _, message := range arr {
-			rawMessages = append(rawMessages, []byte(message.Raw))
+		// Alignment reorders the existing byte slices; retain their source turn boundaries.
+		originalPositions := make(map[*byte]int, len(arr))
+		for index, message := range arr {
+			raw := []byte(message.Raw)
+			if len(raw) > 0 {
+				originalPositions[&raw[0]] = index
+			}
+			rawMessages = append(rawMessages, raw)
 		}
+		positions := make([]int, len(arr))
 		for index, message := range translatorcommon.AlignOpenAIToolCallMessages(rawMessages) {
 			arr[index] = gjson.ParseBytes(message)
+			if len(message) > 0 {
+				positions[index] = originalPositions[&message[0]]
+			}
 		}
 		consumedToolMessages := make(map[int]bool)
+		toolResultTurn, nextToolFollowUp := -1, -1
 		hasEncounteredConversation := false
 		systemPartIndex := 0
 		for i := range arr {
+			if consumedToolMessages[i] {
+				continue
+			}
 			m := arr[i]
 			role := m.Get("role").String()
+			if role != "user" {
+				toolResultTurn = -1
+			}
 			content := translatorcommon.OpenAIMessageContentWithImages(m)
 			isDemotedSystem := (role == "system" || role == "developer") && hasEncounteredConversation
 			if role != "system" && role != "developer" {
@@ -203,36 +223,17 @@ func convertOpenAIRequestToGeminiChecked(modelName string, inputRawJSON []byte, 
 								node, _ = sjson.SetBytes(node, "parts."+itoa(p)+".text", text)
 								p++
 							}
-						case "image_url":
-							before := p
-							imageURL := item.Get("image_url.url").String()
-							if strings.HasPrefix(imageURL, "data:") {
-								pieces := strings.SplitN(imageURL[5:], ";", 2)
-								if len(pieces) == 2 && len(pieces[1]) > 7 {
-									inlineMIMEType := pieces[0]
-									data := pieces[1][7:]
-									node, _ = sjson.SetBytes(
-										node, "parts."+itoa(p)+".inlineData.mime_type",
-										inlineMIMEType,
-									)
-									node, _ = sjson.SetBytes(node, "parts."+itoa(p)+".inlineData.data", data)
-									p++
-								}
-							}
-							if role == "user" && p == before {
-								drops.Drop("image_url")
-							}
-						case "video_url":
-							videoURL := item.Get("video_url.url").String()
-							videoMIME, videoData, ok := parseOpenAIVideoDataURL(videoURL)
+						case "image_url", "video_url":
+							kind := item.Get("type").String()
+							mediaType, data, ok := parseOpenAIInlineDataURL(
+								item.Get(kind+".url").String(), strings.TrimSuffix(kind, "_url")+"/",
+							)
 							if ok {
-								node, _ = sjson.SetBytes(
-									node, "parts."+itoa(p)+".inlineData.mime_type", videoMIME,
-								)
-								node, _ = sjson.SetBytes(node, "parts."+itoa(p)+".inlineData.data", videoData)
+								node, _ = sjson.SetBytes(node, "parts."+itoa(p)+".inlineData.mime_type", mediaType)
+								node, _ = sjson.SetBytes(node, "parts."+itoa(p)+".inlineData.data", data)
 								p++
 							} else if role == "user" {
-								drops.Drop("video_url")
+								drops.Drop(kind)
 							}
 						case "file":
 							filename := item.Get("file.filename").String()
@@ -274,13 +275,23 @@ func convertOpenAIRequestToGeminiChecked(modelName string, inputRawJSON []byte, 
 					}
 				}
 				if role == "user" {
+					parts := gjson.GetBytes(node, "parts").Array()
 					sendable := 0
-					for _, part := range gjson.GetBytes(node, "parts").Array() {
+					for _, part := range parts {
 						if translatorcommon.GeminiPartIsSendable([]byte(part.Raw)) {
 							sendable++
 						}
 					}
 					drops.EndTurn(sendable)
+					if sendable > 0 && toolResultTurn >= 0 && positions[i] == nextToolFollowUp {
+						path := "contents." + itoa(toolResultTurn) + ".parts.-1"
+						for _, part := range parts {
+							out, _ = sjson.SetRawBytes(out, path, []byte(part.Raw))
+						}
+						nextToolFollowUp++
+						continue
+					}
+					toolResultTurn = -1
 				}
 				out, _ = sjson.SetRawBytes(out, "contents.-1", node)
 			} else if role == "assistant" {
@@ -314,20 +325,17 @@ func convertOpenAIRequestToGeminiChecked(modelName string, inputRawJSON []byte, 
 						case "image_url":
 							// If the assistant returned an inline data URL, preserve it for history fidelity.
 							imageURL := item.Get("image_url.url").String()
-							if !strings.HasPrefix(imageURL, "data:") {
+							mediaType, data, ok := parseOpenAIInlineDataURL(imageURL, "image/")
+							if !ok {
 								return nil, &translatorcommon.UnsupportedPartError{Type: "image_url"}
 							}
-							pieces := strings.SplitN(imageURL[5:], ";", 2)
-							if len(pieces) == 2 && len(pieces[1]) > 7 {
-								inlineMIMEType := pieces[0]
-								data := pieces[1][7:]
-								node, _ = sjson.SetBytes(node, "parts."+itoa(p)+".inlineData.mime_type", inlineMIMEType)
-								node, _ = sjson.SetBytes(node, "parts."+itoa(p)+".inlineData.data", data)
-								if signature := item.Get("extra_content.google.thought_signature").String(); signature != "" {
-									node, _ = sjson.SetBytes(node, "parts."+itoa(p)+".thoughtSignature", signature)
-								}
-								p++
+							node, _ = sjson.SetBytes(node, "parts."+itoa(p)+".inlineData.mime_type", mediaType)
+							node, _ = sjson.SetBytes(node, "parts."+itoa(p)+".inlineData.data", data)
+							if thoughtSignature := item.Get(
+								"extra_content.google.thought_signature").String(); thoughtSignature != "" {
+								node, _ = sjson.SetBytes(node, "parts."+itoa(p)+".thoughtSignature", thoughtSignature)
 							}
+							p++
 						}
 					}
 				}
@@ -397,6 +405,8 @@ func convertOpenAIRequestToGeminiChecked(modelName string, inputRawJSON []byte, 
 							toolNode, _ = sjson.SetRawBytes(toolNode, "parts."+itoa(index), part)
 						}
 						if validResponses {
+							toolResultTurn = int(gjson.GetBytes(out, "contents.#").Int())
+							nextToolFollowUp = positions[responseIndices[len(responseIndices)-1]] + 1
 							out, _ = sjson.SetRawBytes(out, "contents.-1", toolNode)
 							for _, index := range responseIndices {
 								consumedToolMessages[index] = true
@@ -406,7 +416,7 @@ func convertOpenAIRequestToGeminiChecked(modelName string, inputRawJSON []byte, 
 				} else if p > 0 {
 					out, _ = sjson.SetRawBytes(out, "contents.-1", node)
 				}
-			} else if role == "tool" && !consumedToolMessages[i] {
+			} else if role == "tool" {
 				result := content.Raw
 				if content.Type == gjson.String {
 					result = content.String()
@@ -693,6 +703,17 @@ func convertOpenAIRequestToGeminiChecked(modelName string, inputRawJSON []byte, 
 		return nil, geminiToolChoiceError("Gemini does not support parallel_tool_calls=false")
 	}
 
+	if len(functionDeclarations) > 0 && gjson.GetBytes(
+		out, "toolConfig.functionCallingConfig.mode",
+	).String() != "NONE" {
+		for _, tool := range gjson.GetBytes(out, "tools").Array() {
+			if tool.Get("googleSearch").IsObject() || tool.Get("codeExecution").IsObject() ||
+				tool.Get("urlContext").IsObject() {
+				out, _ = sjson.SetBytes(out, "toolConfig.includeServerSideToolInvocations", true)
+				break
+			}
+		}
+	}
 	return common.AttachDefaultSafetySettings(out, "safetySettings"), drops.Err()
 }
 
@@ -729,7 +750,7 @@ func applyOpenAIResponseFormatToGemini(out []byte, rawJSON []byte) []byte {
 	return out
 }
 
-func parseOpenAIVideoDataURL(rawURL string) (string, string, bool) {
+func parseOpenAIInlineDataURL(rawURL, mediaPrefix string) (string, string, bool) {
 	dataURL, ok := strings.CutPrefix(strings.TrimSpace(rawURL), "data:")
 	if !ok {
 		return "", "", false
@@ -747,7 +768,7 @@ func parseOpenAIVideoDataURL(rawURL string) (string, string, bool) {
 		strings.Join(metadataParts[:len(metadataParts)-1], ";"),
 	)
 	mediaType = strings.ToLower(strings.TrimSpace(mediaType))
-	if errParseMediaType != nil || !strings.HasPrefix(mediaType, "video/") || len(mediaType) == len("video/") {
+	if errParseMediaType != nil || !strings.HasPrefix(mediaType, mediaPrefix) || len(mediaType) == len(mediaPrefix) {
 		return "", "", false
 	}
 	decoded, errDecode := base64.StdEncoding.DecodeString(payload)

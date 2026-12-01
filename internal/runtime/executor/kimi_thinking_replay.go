@@ -3,6 +3,7 @@ package executor
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,9 +12,11 @@ import (
 	"strconv"
 	"strings"
 
+	kimiauth "github.com/Pyrokine/CLIProxyAPI/v6/internal/auth/kimi"
 	internalcache "github.com/Pyrokine/CLIProxyAPI/v6/internal/cache"
 	helpers "github.com/Pyrokine/CLIProxyAPI/v6/internal/runtime/executor/helps"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/thinking"
+	cliproxyauth "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/executor"
 	sdktranslator "github.com/Pyrokine/CLIProxyAPI/v6/sdk/translator"
 	log "github.com/sirupsen/logrus"
@@ -68,12 +71,28 @@ func kimiThinkingReplayScopeFromRequest(
 
 func prepareKimiThinkingReplayRequest(
 	ctx context.Context,
+	auth *cliproxyauth.Auth,
 	req cliproxyexecutor.Request,
 	opts cliproxyexecutor.Options,
 ) (cliproxyexecutor.Request, kimiThinkingReplayScope, error) {
 	scope := kimiThinkingReplayScopeFromRequest(ctx, req, opts)
 	if !scope.valid() {
 		return req, scope, nil
+	}
+	if scope.modelFamily == "k3.1-pro" || scope.modelFamily == "k3.1-pro-highspeed" {
+		apiKey, baseURL := claudeCreds(auth)
+		if auth == nil || strings.TrimSpace(apiKey) == "" || strings.TrimSpace(baseURL) == "" {
+			return req, kimiThinkingReplayScope{}, nil
+		}
+		if !kimiauth.IsKimiAIAuth(auth) {
+			scope.modelFamily = "k3.1-pro"
+		}
+		owner := sha256.Sum256(
+			fmt.Appendf(
+				nil, "%q:%d:%q:%q:%q", auth.ID, auth.Generation, auth.Provider, baseURL, apiKey,
+			),
+		)
+		scope.sessionKey = fmt.Sprintf("%s:credential:%x", scope.sessionKey, owner)
 	}
 	content, snapshot, found, errGet := internalcache.GetKimiThinkingReplayWithSnapshotRequired(
 		ctx,

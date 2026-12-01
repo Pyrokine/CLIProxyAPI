@@ -14,6 +14,19 @@ import (
 	"github.com/tidwall/sjson"
 )
 
+func TestXAIReasoningReplayMatchesOnlyValidatedReasoningItems(t *testing.T) {
+	proof := validGrokEncryptedContentForExecutorTest()
+	body := gjson.Parse(
+		fmt.Sprintf(
+			`[{"type":"reasoning","encrypted_content":%q},{"type":"compaction","encrypted_content":%q}]`, proof, proof,
+		),
+	).Array()
+	if !xaiInputHasReasoningEncryptedContent(body, proof) || xaiInputHasReasoningEncryptedContent(body[1:], proof) ||
+		xaiInputHasReasoningEncryptedContent(body, "") || len(xaiReasoningSignatureKey(proof)) == 0 {
+		t.Fatal("proof equality did not preserve the reasoning item boundary")
+	}
+}
+
 func TestXAIReasoningProofPrecedesMultipleToolCallsAcrossClientFormats(t *testing.T) {
 	internalcache.ClearXAIReasoningReplayCache()
 	t.Cleanup(internalcache.ClearXAIReasoningReplayCache)

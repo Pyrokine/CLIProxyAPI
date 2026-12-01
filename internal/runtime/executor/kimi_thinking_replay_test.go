@@ -95,6 +95,70 @@ func TestKimiThinkingReplayModelFamily(t *testing.T) {
 	}
 }
 
+func TestKimiThinkingReplaySharesSelectedK31Credential(t *testing.T) {
+	for _, models := range [][2]string{
+		{"kimi-k3.1-pro", "kimi-k3.1-pro-highspeed"}, {"kimi-k3.1-pro-highspeed", "kimi-k3.1-pro"},
+	} {
+		t.Run(
+			models[0], func(t *testing.T) {
+				ctx := kimiThinkingReplayLocalContext(t.Context(), t.Name())
+				auth := &cliproxyauth.Auth{
+					ID: "selected", Provider: "kimi", Generation: 1,
+					Attributes: map[string]string{"base_url": "https://kimi.invalid", "api_key": "test-fixture"},
+				}
+				payload := []byte(
+					`{"messages":[{"role":"assistant","content":` + kimiThinkingReplayTestRequestContent(
+						"turn",
+					) + `}]}`,
+				)
+				opts := cliproxyexecutor.Options{
+					SourceFormat: sdktranslator.FormatClaude,
+					Metadata:     map[string]any{cliproxyexecutor.ExecutionSessionMetadataKey: "same-session"},
+				}
+				prepare := func(
+					selected *cliproxyauth.Auth,
+					model string,
+					options cliproxyexecutor.Options,
+				) kimiThinkingReplayScope {
+					t.Helper()
+					_, scope, err := prepareKimiThinkingReplayRequest(
+						ctx, selected,
+						cliproxyexecutor.Request{Model: model, Payload: payload}, options,
+					)
+					if err != nil {
+						t.Fatal(err)
+					}
+					return scope
+				}
+				seed := prepare(auth, models[0], opts)
+				cacheKimiThinkingReplayContent(ctx, seed, kimiThinkingReplayTestContent("turn"))
+				if got := prepare(auth, models[1], opts); !got.replayApplied || got.modelFamily != "k3.1-pro" {
+					t.Fatal("same credential and session did not replay the other K3.1 Pro variant")
+				}
+				otherCredential := auth.Clone()
+				otherCredential.ID = "different"
+				replacedCredential := auth.Clone()
+				replacedCredential.Generation++
+				otherProvider := auth.Clone()
+				otherProvider.Provider = "kimi-ai"
+				otherSession := opts
+				otherSession.Metadata = map[string]any{
+					cliproxyexecutor.ExecutionSessionMetadataKey: "different-session",
+				}
+				for _, scope := range []kimiThinkingReplayScope{
+					prepare(otherCredential, models[1], opts), prepare(replacedCredential, models[1], opts),
+					prepare(otherProvider, models[1], opts), prepare(auth, models[1], otherSession),
+					prepare(auth, "kimi-k3", opts),
+				} {
+					if scope.replayApplied {
+						t.Fatal("a different credential, channel, session or model family received replay")
+					}
+				}
+			},
+		)
+	}
+}
+
 func TestKimiThinkingReplayScopePreservesAgentAndCallerIsolation(t *testing.T) {
 	payload := []byte(`{"model":"kimi-k3","metadata":{"user_id":"{\"session_id\":\"session-a\` +
 		`"}"},"messages":[{"role":"user","content":"hello"}]}`)

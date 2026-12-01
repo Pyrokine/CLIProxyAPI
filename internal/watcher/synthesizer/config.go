@@ -598,6 +598,30 @@ func (s *ConfigSynthesizer) synthesizeVertexCompat(ctx *SynthesisContext) ([]*co
 		if hash := diff.ComputeVertexCompatModelsHash(compat.Models); hash != "" {
 			attrs["models_hash"] = hash
 		}
+		if compat.OpenAPI != nil {
+			attrs["openapi"] = strconv.FormatBool(*compat.OpenAPI)
+		}
+		if location := strings.TrimSpace(compat.OpenAPILocation); location != "" {
+			attrs["openapi_location"] = location
+		}
+		type modelOpenAPIRule struct {
+			Name    string `json:"name"`
+			Alias   string `json:"alias,omitempty"`
+			OpenAPI bool   `json:"openapi"`
+		}
+		var openAPIRules []modelOpenAPIRule
+		for _, model := range compat.Models {
+			if model.OpenAPI != nil {
+				openAPIRules = append(openAPIRules, modelOpenAPIRule{model.Name, model.Alias, *model.OpenAPI})
+			}
+		}
+		if len(openAPIRules) != 0 {
+			encoded, err := json.Marshal(openAPIRules)
+			if err != nil {
+				return nil, fmt.Errorf("encode Vertex model OpenAPI rules: %w", err)
+			}
+			attrs["vertex_model_openapi"] = string(encoded)
+		}
 		if compat.Interactions != nil && *compat.Interactions {
 			attrs["interactions"] = "true"
 		}

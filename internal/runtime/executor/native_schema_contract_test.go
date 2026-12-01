@@ -44,7 +44,7 @@ func TestAntigravityNativeSchemaCarrierReachesFinalRequestUnchanged(t *testing.T
 					}
 					provider := &AntigravityExecutor{}
 					auth := &cliproxyauth.Auth{Metadata: map[string]any{"project_id": "test-project"}}
-					prepared, err := provider.prepareAntigravityRequestPayload(
+					prepared, wireSession, err := provider.prepareAntigravityRequestPayload(
 						t.Context(), auth,
 						cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{}, []byte(payload),
 						[]byte(payload),
@@ -54,7 +54,7 @@ func TestAntigravityNativeSchemaCarrierReachesFinalRequestUnchanged(t *testing.T
 					}
 					request, err := provider.buildRequest(
 						context.Background(), auth, "synthetic-token",
-						prepared, false, "", "https://example.invalid",
+						prepared, wireSession, false, "", "https://example.invalid",
 					)
 					if err != nil {
 						t.Fatal(err)

@@ -426,7 +426,7 @@ func TestSanitizeAntigravityRequestSchemasMatchesLegacy(t *testing.T) {
 	for fixtureIndex, fixture := range fixtures {
 		for _, useAntigravitySchema := range []bool{false, true} {
 			want := perFieldAntigravityRequestSchemas(fixture, useAntigravitySchema)
-			got := sanitizeAntigravityRequestSchemas(fixture, useAntigravitySchema)
+			got := sanitizeAntigravityRequestSchemas(fixture, useAntigravitySchema, useAntigravitySchema)
 			if got != want {
 				t.Fatalf(
 					"case %d antigravity=%t differs: got=%s want=%s",
@@ -473,7 +473,7 @@ func TestAntigravitySchemaOracleSeparatesNativeCarrierFromLegacyRename(t *testin
 			t.Fatalf("legacy rename changed: %s", legacy)
 		}
 		want := perFieldAntigravityRequestSchemas(payload, useAntigravitySchema)
-		got := sanitizeAntigravityRequestSchemas(payload, useAntigravitySchema)
+		got := sanitizeAntigravityRequestSchemas(payload, useAntigravitySchema, useAntigravitySchema)
 		if got != want {
 			t.Fatalf("native carrier differs from per-field oracle: got=%s want=%s", got, want)
 		}

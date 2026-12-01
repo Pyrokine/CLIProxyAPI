@@ -59,7 +59,7 @@ func convertGeminiRequestToGemini(_ string, inputRawJSON []byte, _ bool) []byte 
 								declaration, _ = sjson.SetRawBytes(
 									declaration,
 									"parametersJsonSchema",
-									[]byte(parameters.Raw),
+									translatorcommon.NormalizeGeminiSchema(parameters, true),
 								)
 								declaration, _ = sjson.DeleteBytes(declaration, "parameters")
 								declarationsChanged = true
@@ -151,11 +151,13 @@ func convertGeminiRequestToGemini(_ string, inputRawJSON []byte, _ bool) []byte 
 
 	out = signature.SanitizeGeminiRequestThoughtSignatures(out, "contents")
 
-	if util.GetGJSONBytesNoCopy(rawJSON, "generationConfig.responseSchema").Exists() {
-		strJson, _ := util.RenameKey(
-			string(out), "generationConfig.responseSchema", "generationConfig.responseJsonSchema",
-		)
-		out = []byte(strJson)
+	if schema := gjson.GetBytes(out, "generationConfig.responseSchema"); schema.Exists() {
+		if !gjson.GetBytes(out, "generationConfig.responseJsonSchema").Exists() {
+			out, _ = sjson.SetRawBytes(
+				out, "generationConfig.responseJsonSchema", translatorcommon.NormalizeGeminiSchema(schema, true),
+			)
+		}
+		out, _ = sjson.DeleteBytes(out, "generationConfig.responseSchema")
 	}
 
 	// Backfill empty functionResponse.name from the preceding functionCall.name.

@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -14,20 +16,24 @@ import (
 )
 
 type interactionsToClaudeStreamState struct {
-	ID              string
-	Model           string
-	Started         bool
-	ActiveBlock     bool
-	ActiveBlockType string
-	BlockIndex      int
-	SawToolCall     bool
-	Completed       bool
-	Stopped         bool
-	Done            bool
-	StepTypes       map[int]string
-	ToolNames       map[int]string
-	ToolIDs         map[int]string
-	ToolSignatures  map[int]string
+	ID               string
+	Model            string
+	Started          bool
+	ActiveBlockType  string
+	ActiveBlockIndex int
+	ActiveStepIndex  int
+	NextBlockIndex   int
+	SawToolCall      bool
+	Completed        bool
+	Stopped          bool
+	Done             bool
+	ToolBlocks       map[int]interactionsClaudeToolBlock
+}
+
+type interactionsClaudeToolBlock struct {
+	Index  int
+	Inline bool
+	Closed bool
 }
 
 func convertInteractionsResponseToClaude(
@@ -45,7 +51,6 @@ func convertInteractionsResponseToClaude(
 	}
 	st := (*param).(*interactionsToClaudeStreamState)
 	st.Model = firstNonEmpty(st.Model, modelName)
-	st.ensureMaps()
 	return convertInteractionsEventToClaude(modelName, rawJSON, st)
 }
 
@@ -110,9 +115,8 @@ func convertInteractionsResponseToClaudeNonStream(
 				); signature != "" {
 					block, _ = sjson.SetBytes(block, "signature", signature)
 				}
-				args := firstExisting(step, "arguments", "args")
-				if args.Exists() && args.IsObject() {
-					block, _ = sjson.SetRawBytes(block, "input", []byte(args.Raw))
+				if arguments := interactionsClaudeInlineArguments(step); arguments != "" {
+					block, _ = sjson.SetRawBytes(block, "input", []byte(arguments))
 				}
 				out, _ = sjson.SetRawBytes(out, "content.-1", block)
 			default:
@@ -142,18 +146,39 @@ func convertInteractionsEventToClaude(modelName string, rawJSON []byte, st *inte
 	if !root.Exists() || st.Done {
 		return nil
 	}
-	switch root.Get("event_type").String() {
+	eventType := root.Get("event_type").String()
+	if st.Completed && eventType != "done" {
+		return nil
+	}
+	switch eventType {
 	case "interaction.created":
 		interaction := root.Get("interaction")
 		st.ID = firstNonEmpty(interaction.Get("id").String(), st.ID)
 		st.Model = firstNonEmpty(interaction.Get("model").String(), st.Model, modelName)
 		return appendClaudeMessageStart(nil, st)
-	case "step.start":
-		return interactionsStepStartToClaude(modelName, root, st)
-	case "step.delta":
-		return interactionsStepDeltaToClaude(modelName, root, st)
-	case "step.stop":
-		return appendClaudeContentBlockStop(nil, st)
+	case "step.start", "step.delta", "step.stop":
+		index, err := strconv.Atoi(root.Get("index").Raw)
+		if err != nil || index < 0 {
+			return nil
+		}
+		switch eventType {
+		case "step.start":
+			return interactionsStepStartToClaude(index, root.Get("step"), st)
+		case "step.delta":
+			return interactionsStepDeltaToClaude(index, root, st)
+		default: // step.stop
+			if block, known := st.ToolBlocks[index]; known {
+				if block.Closed {
+					return nil
+				}
+				block.Closed = true
+				st.ToolBlocks[index] = block
+				return appendClaudeIndexedBlockStop(nil, block.Index)
+			}
+			if st.ActiveStepIndex == index {
+				return appendClaudeContentBlockStop(nil, st)
+			}
+		}
 	case "interaction.completed", "finish":
 		return appendClaudeMessageDelta(nil, root, st)
 	case "response.failed", "interaction.failed":
@@ -164,62 +189,66 @@ func convertInteractionsEventToClaude(modelName string, rawJSON []byte, st *inte
 	return nil
 }
 
-func interactionsStepStartToClaude(_ string, root gjson.Result, st *interactionsToClaudeStreamState) [][]byte {
+func interactionsStepStartToClaude(index int, step gjson.Result, st *interactionsToClaudeStreamState) [][]byte {
+	if _, known := st.ToolBlocks[index]; known {
+		return nil
+	}
 	out := appendClaudeMessageStart(nil, st)
-	out = appendClaudeContentBlockStop(out, st)
-	index := int(root.Get("index").Int())
-	step := root.Get("step")
-	stepType := step.Get("type").String()
-	st.StepTypes[index] = stepType
-	switch stepType {
+	switch step.Get("type").String() {
 	case "function_call":
-		st.SawToolCall = true
-		st.ToolNames[index] = step.Get("name").String()
-		st.ToolIDs[index] = interactionsToolID(step)
-		st.ToolSignatures[index] = compatibleInteractionSignature(st.Model, interactionsSignature(step), true)
-		return appendClaudeToolBlockStart(out, index, st)
+		return appendClaudeToolBlockStart(out, index, interactionsToolID(step), step, st)
 	case "thought":
-		out = appendClaudeContentBlockStart(out, "thinking", st)
+		out = appendClaudeContentBlockStart(out, "thinking", index, st)
 		if signature := compatibleInteractionSignature(st.Model, interactionsSignature(step), false); signature != "" {
-			out = appendClaudeContentDelta(out, "signature_delta", "signature", signature, st)
+			out = appendClaudeContentDelta(out, "signature_delta", "signature", signature, st.ActiveBlockIndex)
 		}
 		return out
 	default:
-		return appendClaudeContentBlockStart(out, "text", st)
+		return appendClaudeContentBlockStart(out, "text", index, st)
 	}
 }
 
-func interactionsStepDeltaToClaude(_ string, root gjson.Result, st *interactionsToClaudeStreamState) [][]byte {
-	index := int(root.Get("index").Int())
+func interactionsStepDeltaToClaude(index int, root gjson.Result, st *interactionsToClaudeStreamState) [][]byte {
 	delta := root.Get("delta")
-	switch delta.Get("type").String() {
+	tool, knownTool := st.ToolBlocks[index]
+	deltaType := delta.Get("type").String()
+	if knownTool && (tool.Closed || deltaType != "arguments_delta") {
+		return nil
+	}
+	switch deltaType {
 	case "thought_summary":
 		out := appendClaudeMessageStart(nil, st)
-		out = ensureClaudeContentBlock(out, "thinking", st)
+		out = appendClaudeContentBlockStart(out, "thinking", index, st)
 		text := firstNonEmpty(delta.Get("content.text").String(), delta.Get("text").String())
-		return appendClaudeContentDelta(out, "thinking_delta", "thinking", text, st)
+		return appendClaudeContentDelta(out, "thinking_delta", "thinking", text, st.ActiveBlockIndex)
 	case "thought_signature":
-		if st.ActiveBlock && st.ActiveBlockType == "thinking" {
+		if st.ActiveBlockType == "thinking" && st.ActiveStepIndex == index {
 			signature := compatibleInteractionSignature(st.Model, interactionsSignature(delta), false)
-			return appendClaudeContentDelta(nil, "signature_delta", "signature", signature, st)
+			return appendClaudeContentDelta(nil, "signature_delta", "signature", signature, st.ActiveBlockIndex)
 		}
 	case "arguments_delta":
-		out := appendClaudeMessageStart(nil, st)
-		if !st.ActiveBlock || st.ActiveBlockType != "tool_use" {
-			out = appendClaudeContentBlockStop(out, st)
-			if st.ToolNames[index] == "" {
-				st.ToolNames[index] = root.Get("step.name").String()
+		var out [][]byte
+		if !knownTool {
+			step := root.Get("step")
+			if strings.TrimSpace(step.Get("name").String()) == "" {
+				return nil
 			}
-			if st.ToolIDs[index] == "" {
-				st.ToolIDs[index] = fmt.Sprintf("toolu_%d", index)
-			}
-			out = appendClaudeToolBlockStart(out, index, st)
+			id := firstNonEmpty(
+				step.Get("call_id").String(), step.Get("id").String(), step.Get("tool_use_id").String(),
+				fmt.Sprintf("toolu_%d", index),
+			)
+			out = appendClaudeToolBlockStart(appendClaudeMessageStart(nil, st), index, id, step, st)
+			tool = st.ToolBlocks[index]
 		}
-		return appendClaudeContentDelta(out, "input_json_delta", "partial_json", delta.Get("arguments").String(), st)
+		if tool.Inline {
+			return out
+		}
+		fragment := firstExisting(delta, "arguments", "args").String()
+		return appendClaudeContentDelta(out, "input_json_delta", "partial_json", fragment, tool.Index)
 	default:
 		out := appendClaudeMessageStart(nil, st)
-		out = ensureClaudeContentBlock(out, "text", st)
-		return appendClaudeContentDelta(out, "text_delta", "text", delta.Get("text").String(), st)
+		out = appendClaudeContentBlockStart(out, "text", index, st)
+		return appendClaudeContentDelta(out, "text_delta", "text", delta.Get("text").String(), st.ActiveBlockIndex)
 	}
 	return nil
 }
@@ -236,8 +265,13 @@ func appendClaudeMessageStart(out [][]byte, st *interactionsToClaudeStreamState)
 	return append(out, translatorcommon.AppendSSEEventBytes(nil, "message_start", msg, 3))
 }
 
-func appendClaudeContentBlockStart(out [][]byte, blockType string, st *interactionsToClaudeStreamState) [][]byte {
-	if st.ActiveBlock && st.ActiveBlockType == blockType {
+func appendClaudeContentBlockStart(
+	out [][]byte,
+	blockType string,
+	stepIndex int,
+	st *interactionsToClaudeStreamState,
+) [][]byte {
+	if st.ActiveBlockType == blockType && st.ActiveStepIndex == stepIndex {
 		return out
 	}
 	out = appendClaudeContentBlockStop(out, st)
@@ -247,63 +281,93 @@ func appendClaudeContentBlockStart(out [][]byte, blockType string, st *interacti
 	} else {
 		block = []byte(`{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`)
 	}
-	block, _ = sjson.SetBytes(block, "index", st.BlockIndex)
-	st.ActiveBlock = true
+	st.ActiveBlockIndex = st.NextBlockIndex
+	st.NextBlockIndex++
+	st.ActiveStepIndex = stepIndex
 	st.ActiveBlockType = blockType
+	block, _ = sjson.SetBytes(block, "index", st.ActiveBlockIndex)
 	return append(out, translatorcommon.AppendSSEEventBytes(nil, "content_block_start", block, 3))
 }
 
-func appendClaudeToolBlockStart(out [][]byte, stepIndex int, st *interactionsToClaudeStreamState) [][]byte {
+func appendClaudeToolBlockStart(
+	out [][]byte,
+	stepIndex int,
+	id string,
+	step gjson.Result,
+	st *interactionsToClaudeStreamState,
+) [][]byte {
 	out = appendClaudeContentBlockStop(out, st)
 	block := []byte(
 		`{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"","name":"","input":{}}}`,
 	)
-	block, _ = sjson.SetBytes(block, "index", st.BlockIndex)
-	block, _ = sjson.SetBytes(
-		block, "content_block.id", firstNonEmpty(st.ToolIDs[stepIndex], fmt.Sprintf("toolu_%d", stepIndex)),
-	)
-	block, _ = sjson.SetBytes(block, "content_block.name", st.ToolNames[stepIndex])
-	if signature := st.ToolSignatures[stepIndex]; signature != "" {
+	block, _ = sjson.SetBytes(block, "index", st.NextBlockIndex)
+	block, _ = sjson.SetBytes(block, "content_block.id", id)
+	block, _ = sjson.SetBytes(block, "content_block.name", step.Get("name").String())
+	if signature := compatibleInteractionSignature(st.Model, interactionsSignature(step), true); signature != "" {
 		block, _ = sjson.SetBytes(block, "content_block.signature", signature)
 	}
-	st.ActiveBlock = true
-	st.ActiveBlockType = "tool_use"
-	return append(out, translatorcommon.AppendSSEEventBytes(nil, "content_block_start", block, 3))
-}
-
-func ensureClaudeContentBlock(out [][]byte, blockType string, st *interactionsToClaudeStreamState) [][]byte {
-	if st.ActiveBlock && st.ActiveBlockType == blockType {
-		return out
+	out = append(out, translatorcommon.AppendSSEEventBytes(nil, "content_block_start", block, 3))
+	arguments := interactionsClaudeInlineArguments(step)
+	tool := interactionsClaudeToolBlock{Index: st.NextBlockIndex}
+	// An empty object is often a placeholder for the argument deltas that follow.
+	if arguments != "" && strings.TrimSpace(arguments[1:len(arguments)-1]) != "" {
+		tool.Inline = true
+		out = appendClaudeContentDelta(out, "input_json_delta", "partial_json", arguments, tool.Index)
 	}
-	return appendClaudeContentBlockStart(out, blockType, st)
+	if st.ToolBlocks == nil {
+		st.ToolBlocks = make(map[int]interactionsClaudeToolBlock)
+	}
+	st.ToolBlocks[stepIndex] = tool
+	st.SawToolCall = true
+	st.NextBlockIndex++
+	return out
 }
 
-func appendClaudeContentDelta(
-	out [][]byte,
-	deltaType, field, value string,
-	st *interactionsToClaudeStreamState,
-) [][]byte {
+func interactionsClaudeInlineArguments(step gjson.Result) string {
+	arguments := strings.TrimSpace(firstExisting(step, "arguments", "args").String())
+	if gjson.Valid(arguments) && gjson.Parse(arguments).IsObject() {
+		return arguments
+	}
+	return ""
+}
+
+func appendClaudeContentDelta(out [][]byte, deltaType, field, value string, index int) [][]byte {
 	if value == "" && deltaType != "input_json_delta" {
 		return out
 	}
 	delta := []byte(`{"type":"content_block_delta","index":0,"delta":{"type":""}}`)
-	delta, _ = sjson.SetBytes(delta, "index", st.BlockIndex)
+	delta, _ = sjson.SetBytes(delta, "index", index)
 	delta, _ = sjson.SetBytes(delta, "delta.type", deltaType)
 	delta, _ = sjson.SetBytes(delta, "delta."+field, value)
 	return append(out, translatorcommon.AppendSSEEventBytes(nil, "content_block_delta", delta, 3))
 }
 
 func appendClaudeContentBlockStop(out [][]byte, st *interactionsToClaudeStreamState) [][]byte {
-	if !st.ActiveBlock {
+	if st.ActiveBlockType == "" {
 		return out
 	}
-	stop := []byte(`{"type":"content_block_stop","index":0}`)
-	stop, _ = sjson.SetBytes(stop, "index", st.BlockIndex)
-	out = append(out, translatorcommon.AppendSSEEventBytes(nil, "content_block_stop", stop, 3))
-	st.ActiveBlock = false
 	st.ActiveBlockType = ""
-	st.BlockIndex++
-	return out
+	return appendClaudeIndexedBlockStop(out, st.ActiveBlockIndex)
+}
+
+func appendClaudeIndexedBlockStop(out [][]byte, index int) [][]byte {
+	stop, _ := sjson.SetBytes([]byte(`{"type":"content_block_stop","index":0}`), "index", index)
+	return append(out, translatorcommon.AppendSSEEventBytes(nil, "content_block_stop", stop, 3))
+}
+
+func appendClaudePendingBlockStops(out [][]byte, st *interactionsToClaudeStreamState) [][]byte {
+	var tools []int
+	for _, tool := range st.ToolBlocks {
+		if !tool.Closed {
+			tools = append(tools, tool.Index)
+		}
+	}
+	slices.Sort(tools)
+	for _, index := range tools {
+		out = appendClaudeIndexedBlockStop(out, index)
+	}
+	st.ToolBlocks = nil
+	return appendClaudeContentBlockStop(out, st)
 }
 
 func appendClaudeMessageDelta(out [][]byte, root gjson.Result, st *interactionsToClaudeStreamState) [][]byte {
@@ -311,7 +375,7 @@ func appendClaudeMessageDelta(out [][]byte, root gjson.Result, st *interactionsT
 		return out
 	}
 	out = appendClaudeMessageStart(out, st)
-	out = appendClaudeContentBlockStop(out, st)
+	out = appendClaudePendingBlockStops(out, st)
 	payload := []byte((`{"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"` +
 		`usage":{"input_tokens":0,"output_tokens":0}}`))
 	payload, _ = sjson.SetBytes(payload, "delta.stop_reason", interactionsClaudeStopReason(root, st.SawToolCall))
@@ -325,7 +389,6 @@ func appendClaudeMessageStop(out [][]byte, st *interactionsToClaudeStreamState) 
 	if st.Done {
 		return out
 	}
-	out = appendClaudeContentBlockStop(out, st)
 	if !st.Completed {
 		out = appendClaudeMessageDelta(out, gjson.Result{}, st)
 	}
@@ -338,7 +401,7 @@ func appendClaudeMessageStop(out [][]byte, st *interactionsToClaudeStreamState) 
 }
 
 func appendClaudeError(out [][]byte, root gjson.Result, st *interactionsToClaudeStreamState) [][]byte {
-	out = appendClaudeContentBlockStop(out, st)
+	out = appendClaudePendingBlockStops(out, st)
 	st.Completed = true
 	st.Done = true
 	errNode := root.Get("error")
@@ -513,19 +576,4 @@ func firstNonEmpty(values ...string) string {
 		}
 	}
 	return ""
-}
-
-func (st *interactionsToClaudeStreamState) ensureMaps() {
-	if st.StepTypes == nil {
-		st.StepTypes = make(map[int]string)
-	}
-	if st.ToolNames == nil {
-		st.ToolNames = make(map[int]string)
-	}
-	if st.ToolIDs == nil {
-		st.ToolIDs = make(map[int]string)
-	}
-	if st.ToolSignatures == nil {
-		st.ToolSignatures = make(map[int]string)
-	}
 }

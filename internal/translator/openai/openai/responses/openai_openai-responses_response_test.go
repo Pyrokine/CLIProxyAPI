@@ -25,6 +25,63 @@ func openAIResponsesSSEData(t *testing.T, chunk []byte) (string, gjson.Result) {
 	return event, gjson.Parse(dataLine)
 }
 
+func TestRegisteredChatResponsesTypedReasoningPreservesItemOrder(t *testing.T) {
+	const fields = `"content":[{"type":"text","text":"before"},{"type":"thinking","thinking":"analysis"},
+		{"type":"output_text","text":"after"}],"tool_calls":[{"id":"call-one","index":0,` +
+		`"type":"function","function":{"name":"lookup","arguments":"{}"}}]`
+	assertOutput := func(root gjson.Result) {
+		t.Helper()
+		items := root.Get("output").Array()
+		if len(items) != 4 || items[0].Get("content.0.text").String() != "before" ||
+			items[1].Get("summary.0.text").
+				String() !=
+				"analysis" || items[2].Get("content.0.text").String() != "after" ||
+			items[3].Get("call_id").
+				String() !=
+				"call-one" || items[0].Get("id").String() == items[2].Get("id").String() ||
+			root.Get("usage.output_tokens_details.reasoning_tokens").Int() != 2 {
+			t.Fatalf("ordered typed output not preserved: %s", root.Raw)
+		}
+	}
+	const suffix = ((`,"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":1,` +
+		`"completion_tokens":4,"total_tokens":5,`) +
+		`"completion_tokens_details":{"reasoning_tokens":2}}}`)
+	const start = `{"id":"test-chat","choices":[{"index":0,`
+	out := sdktranslator.TranslateNonStream(
+		t.Context(), sdktranslator.FormatOpenAI, sdktranslator.FormatOpenAIResponse,
+		"test-model", nil, nil, []byte(start+`"message":{`+fields+`}`+suffix), nil,
+	)
+	assertOutput(gjson.ParseBytes(out))
+
+	var state any
+	var itemTypes, itemIDs []string
+	var terminal gjson.Result
+	for _, frame := range []string{"data: " + start + `"delta":{` + fields + `}` + suffix, "data: [DONE]"} {
+		for _, event := range sdktranslator.TranslateStream(
+			t.Context(), sdktranslator.FormatOpenAI, sdktranslator.FormatOpenAIResponse,
+			"test-model", nil, nil, []byte(frame), &state,
+		) {
+			kind, data := openAIResponsesSSEData(t, event)
+			if kind == "response.output_item.done" {
+				itemTypes = append(itemTypes, data.Get("item.type").String())
+				itemIDs = append(itemIDs, data.Get("item.id").String())
+			}
+			if kind == "response.completed" {
+				terminal = data.Get("response")
+			}
+		}
+	}
+	assertOutput(terminal)
+	if got := strings.Join(itemTypes, ","); got != "message,reasoning,message,function_call" {
+		t.Fatalf("item completion order = %q", got)
+	}
+	for i, item := range terminal.Get("output").Array() {
+		if item.Get("id").String() != itemIDs[i] {
+			t.Fatalf("terminal item identity differs: %s", terminal.Raw)
+		}
+	}
+}
+
 func TestOpenAIChatToolArgumentsKeepHTMLCharactersInResponses(t *testing.T) {
 	arguments := `{"command":"2>&1 <work>"}`
 	chatResponse := []byte(`{"id":"chatcmpl_1","created":1,"choices":[{"index":0,"message":{"role"` +

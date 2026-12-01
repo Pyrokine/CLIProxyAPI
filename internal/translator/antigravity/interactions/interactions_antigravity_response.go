@@ -20,6 +20,7 @@ type antigravityToInteractionsStreamState struct {
 	Completed       bool
 	Done            bool
 	ActiveStepOpen  bool
+	Usage           gjson.Result
 	ID              string
 	StepID          string
 	ActiveStepType  string
@@ -35,8 +36,6 @@ func convertAntigravityResponseToInteractions(
 	param *any,
 ) [][]byte {
 
-	_ = originalRequestRawJSON
-
 	if param == nil {
 		var local any
 		param = &local
@@ -51,17 +50,25 @@ func convertAntigravityResponseToInteractions(
 	payloads := antigravityStreamPayloads(rawJSON)
 	out := make([][]byte, 0)
 	for _, payload := range payloads {
+		if st.Done {
+			break
+		}
 		if bytes.Equal(bytes.TrimSpace(payload), []byte("[DONE]")) {
 			if !st.Completed {
 				out = appendAntigravityInteractionsStepStop(out, st)
-				out = appendAntigravityInteractionsCompleted(out, st, modelName, gjson.Result{})
+				if st.Finished {
+					out = appendAntigravityInteractionsCompleted(out, st, modelName, st.Usage)
+				}
 			}
 			out = appendAntigravityInteractionsDone(out, st)
 			continue
 		}
+		if st.Completed {
+			continue
+		}
 		root := unwrapAntigravityResponse(gjson.ParseBytes(payload))
 		root = restoreInteractionsFunctionNames(root, st.ToolNameMap)
-		if !root.Exists() {
+		if !root.IsObject() {
 			continue
 		}
 		if !st.Started {
@@ -69,20 +76,31 @@ func convertAntigravityResponseToInteractions(
 			out = appendAntigravityInteractionsStatusUpdate(out, st)
 			st.Started = true
 		}
+		if errNode := root.Get("error"); errNode.IsObject() {
+			out = appendAntigravityInteractionsStepStop(out, st)
+			out = append(out, translatorcommon.GeminiInteractionsError(errNode, st.ID))
+			st.Completed = true
+			continue
+		}
 		root.Get("candidates.0.content.parts").ForEach(
 			func(_, part gjson.Result) bool {
 				out = appendAntigravityPartToInteractionsStream(out, st, part)
 				return true
 			},
 		)
-		hasFinish := root.Get("candidates.0.finishReason").Exists()
+		finish := root.Get("candidates.0.finishReason")
+		hasFinish := finish.Type == gjson.String && strings.TrimSpace(finish.String()) != ""
 		hasUsage := hasAntigravityStreamUsage(root)
+		if hasUsage {
+			wire, _ := sjson.SetRawBytes([]byte(`{}`), "usageMetadata", []byte(antigravityUsageNode(root).Raw))
+			st.Usage = gjson.ParseBytes(wire)
+		}
 		if hasFinish && !st.Finished {
 			out = appendAntigravityInteractionsStepStop(out, st)
 			st.Finished = true
 		}
 		if hasUsage && st.Finished && !st.Completed {
-			out = appendAntigravityInteractionsCompleted(out, st, modelName, root)
+			out = appendAntigravityInteractionsCompleted(out, st, modelName, st.Usage)
 		}
 	}
 	return out
@@ -118,6 +136,9 @@ func convertAntigravityResponseToInteractionsNonStream(
 
 func antigravityStreamPayloads(rawJSON []byte) [][]byte {
 	trimmed := bytes.TrimSpace(rawJSON)
+	if bytes.Equal(trimmed, []byte("[DONE]")) {
+		return [][]byte{trimmed}
+	}
 	if bytes.HasPrefix(trimmed, []byte("data:")) {
 		return [][]byte{bytes.TrimSpace(trimmed[5:])}
 	}

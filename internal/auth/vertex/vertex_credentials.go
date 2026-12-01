@@ -16,19 +16,19 @@ const DefaultLocation = "us-central1"
 
 var regionPattern = regexp.MustCompile(`^[a-z]+(-[a-z]+)+[0-9]+$`)
 
-// NormalizeLocation accepts global or a region identifier for the Vertex endpoint.
+// NormalizeLocation accepts global, regional, and supported multi-region Vertex locations.
 func NormalizeLocation(location string) (string, error) {
 	location = strings.TrimSpace(location)
-	switch {
-	case location == "":
+	switch normalized := strings.ToLower(location); normalized {
+	case "":
 		return DefaultLocation, nil
-	case location == "global":
-		return location, nil
-	case len(location)+len("-aiplatform") <= 63 && regionPattern.MatchString(location):
-		return location, nil
-	default:
-		return "", fmt.Errorf("location must be a Vertex region identifier or global")
+	case "global", "us", "eu":
+		return normalized, nil
 	}
+	if len(location)+len("-aiplatform") <= 63 && regionPattern.MatchString(location) {
+		return location, nil
+	}
+	return "", fmt.Errorf("location must be a Vertex region identifier, us, eu, or global")
 }
 
 // CredentialStorage stores the service account JSON for Vertex AI access.

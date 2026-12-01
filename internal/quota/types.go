@@ -62,6 +62,27 @@ const (
 	FreshnessOutdated Freshness = "outdated"
 )
 
+// AntigravityVerification is a redacted classification, independent of cached quota data.
+type AntigravityVerification uint8
+
+const (
+	AntigravityVerificationRequired AntigravityVerification = iota + 1
+	AntigravityVerificationWithLink
+)
+
+const AntigravityVerificationURL = "https://accounts.google.com/signin/continue"
+
+func (v AntigravityVerification) MarshalJSON() ([]byte, error) {
+	switch v {
+	case AntigravityVerificationRequired:
+		return []byte(`{"code":"VALIDATION_REQUIRED"}`), nil
+	case AntigravityVerificationWithLink:
+		return []byte(`{"code":"VALIDATION_REQUIRED","url":"` + AntigravityVerificationURL + `"}`), nil
+	default:
+		return []byte("null"), nil
+	}
+}
+
 // FetchResult carries one provider quota observation before scheduler publication.
 type FetchResult struct {
 	Data               []byte
@@ -71,6 +92,8 @@ type FetchResult struct {
 	Completeness       FetchCompleteness
 	AuthoritativeEmpty bool
 	PartialError       string
+	// AntigravityVerification can accompany a failed or partial observation without replacing cached data.
+	AntigravityVerification AntigravityVerification
 	// Enrich 在用量发布后查询可选详情，沿用同一次刷新及其取消范围
 	Enrich func(context.Context) (FetchResult, error)
 }
@@ -171,6 +194,15 @@ type Entry struct {
 	FailureCount       int             `json:"failure_count"`
 	Data               json.RawMessage `json:"data,omitempty"`
 	Disabled           bool            `json:"disabled,omitempty"`
+
+	AntigravityVerification AntigravityVerification `json:"antigravity_verification,omitempty"`
+}
+
+// MatchesCredentialRevision checks the binding of a quota status snapshot without exposing its revision.
+func (e *Entry) MatchesCredentialRevision(revision string) bool {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return revision != "" && e.credentialRevision == revision
 }
 
 type EntryState struct {
@@ -197,6 +229,8 @@ type EntryState struct {
 	FailureCount       int             `json:"failure_count"`
 	Data               json.RawMessage `json:"data,omitempty"`
 	Disabled           bool            `json:"disabled,omitempty"`
+	// Verification is transient and stays out of the persisted quota state.
+	antigravityVerification AntigravityVerification
 }
 
 func (e *Entry) snapshot() EntryState {
@@ -221,6 +255,8 @@ func (e *Entry) snapshotLocked() EntryState {
 		Error:              e.Error,
 		FailureCount:       e.FailureCount,
 		Disabled:           e.Disabled,
+
+		antigravityVerification: e.AntigravityVerification,
 
 		ObservedAt:    cloneEntryTime(e.ObservedAt),
 		FetchedAt:     cloneEntryTime(e.FetchedAt),

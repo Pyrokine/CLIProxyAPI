@@ -9,6 +9,7 @@ import (
 
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/cache"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/util"
+	sdktranslator "github.com/Pyrokine/CLIProxyAPI/v6/sdk/translator"
 	"github.com/tidwall/gjson"
 )
 
@@ -135,7 +136,7 @@ func TestConvertAntigravityResponseToClaude_SignatureCached(t *testing.T) {
 	}`)
 
 	// Signature chunk
-	validSignature := "abc123validSignature1234567890123456789012345678901234567890"
+	validSignature := validClaudeThinkingSignatureForAntigravityTest()
 	signatureChunk := []byte(`{
 		"response": {
 			"candidates": [{
@@ -147,7 +148,7 @@ func TestConvertAntigravityResponseToClaude_SignatureCached(t *testing.T) {
 	}`)
 
 	var param any
-	ctx := context.Background()
+	ctx := cache.WithSignatureCacheScope(t.Context(), t.Name(), false)
 
 	// Process thinking chunk
 	convertAntigravityResponseToClaude(
@@ -166,9 +167,9 @@ func TestConvertAntigravityResponseToClaude_SignatureCached(t *testing.T) {
 	)
 
 	// Verify signature was cached
-	cachedSig := cache.GetCachedSignature("claude-sonnet-4-5-thinking", thinkingText)
-	if cachedSig != validSignature {
-		t.Errorf("Expected cached signature '%s', got '%s'", validSignature, cachedSig)
+	cachedSig, err := cache.GetCachedSignatureRequired(ctx, "claude-sonnet-4-5-thinking", thinkingText)
+	if err != nil || cachedSig != validSignature {
+		t.Errorf("scoped signature = %q, error = %v; want %q", cachedSig, err, validSignature)
 	}
 
 	// Verify thinking text was reset after caching
@@ -185,8 +186,8 @@ func TestConvertAntigravityResponseToClaude_MultipleThinkingBlocks(t *testing.T)
 		"messages": [{"role": "user", "content": [{"type": "text", "text": "Multi block test"}]}]
 	}`)
 
-	validSig1 := "signature1_12345678901234567890123456789012345678901234567"
-	validSig2 := "signature2_12345678901234567890123456789012345678901234567"
+	validSig1 := validClaudeThinkingSignatureForAntigravityTest()
+	validSig2 := claudeThinkingSignatureForAntigravityTest(11)
 
 	// First thinking block with signature
 	block1Thinking := []byte(`{
@@ -240,7 +241,7 @@ func TestConvertAntigravityResponseToClaude_MultipleThinkingBlocks(t *testing.T)
 	}`)
 
 	var param any
-	ctx := context.Background()
+	ctx := cache.WithSignatureCacheScope(t.Context(), t.Name(), false)
 
 	// Process first thinking block
 	convertAntigravityResponseToClaude(
@@ -259,7 +260,9 @@ func TestConvertAntigravityResponseToClaude_MultipleThinkingBlocks(t *testing.T)
 	)
 
 	// Verify first signature cached
-	if cache.GetCachedSignature("claude-sonnet-4-5-thinking", firstThinkingText) != validSig1 {
+	if got, err := cache.GetCachedSignatureRequired(
+		ctx, "claude-sonnet-4-5-thinking", firstThinkingText,
+	); err != nil || got != validSig1 {
 		t.Error("First thinking block signature should be cached")
 	}
 
@@ -289,7 +292,9 @@ func TestConvertAntigravityResponseToClaude_MultipleThinkingBlocks(t *testing.T)
 	)
 
 	// Verify second signature cached
-	if cache.GetCachedSignature("claude-sonnet-4-5-thinking", secondThinkingText) != validSig2 {
+	if got, err := cache.GetCachedSignatureRequired(
+		ctx, "claude-sonnet-4-5-thinking", secondThinkingText,
+	); err != nil || got != validSig2 {
 		t.Error("Second thinking block signature should be cached")
 	}
 }
@@ -667,6 +672,89 @@ func TestConvertAntigravityResponseToClaudeUsageSeparatesCachedInput(t *testing.
 	}
 }
 
+func TestRegisteredAntigravityClaudeUsageDistinguishesMissingCandidateCount(t *testing.T) {
+	const model = "claude-sonnet-4-6"
+	for _, tc := range []struct{ name, count, output string }{
+		{"missing", "", "7"},
+		{"explicit zero", `,"candidatesTokenCount":0`, "3"},
+		{"explicit count", `,"candidatesTokenCount":4`, "7"},
+	} {
+		t.Run(
+			tc.name, func(t *testing.T) {
+				const contents = `"content":{"parts":[{"text":"answer"}]}`
+				const usage = ((`"usageMetadata":{"promptTokenCount":13,` +
+					`"cachedContentTokenCount":5,"thoughtsTokenCount":3,`) +
+					`"totalTokenCount":20`)
+				complete := []byte(
+					`{"response":{"candidates":[{` + contents + `,"finishReason":"STOP"}],` + usage + tc.count + `}}}`,
+				)
+				ctx := t.Context()
+				plain := sdktranslator.TranslateNonStream(
+					ctx, sdktranslator.FormatAntigravity, sdktranslator.FormatClaude, model, nil, nil, complete, nil,
+				)
+				var state any
+				for _, frame := range []string{
+					`{"response":{"candidates":[{` + contents + `}]}}`,
+					`{"response":{"candidates":[{"finishReason":"STOP"}],` + usage + tc.count + `}}}`,
+				} {
+					chunks := sdktranslator.TranslateStream(
+						ctx, sdktranslator.FormatAntigravity, sdktranslator.FormatClaude, model, nil, nil,
+						[]byte(frame), &state,
+					)
+					wire := string(bytes.Join(chunks, nil))
+					if !strings.Contains(wire, "event: message_delta\n") {
+						continue
+					}
+					delta := gjson.Get(sseDataForEvent(t, wire, "message_delta"), "usage")
+					for _, value := range []gjson.Result{delta, gjson.GetBytes(plain, "usage")} {
+						if value.Get("input_tokens").Raw != "8" || value.Get("cache_read_input_tokens").Raw != "5" ||
+							value.Get("output_tokens").Raw != tc.output {
+							t.Fatalf(
+								"expected 8 uncached input, 5 cached input and %s output: %s", tc.output, value.Raw,
+							)
+						}
+					}
+					return
+				}
+				t.Fatal("final usage delta was not emitted")
+			},
+		)
+	}
+}
+
+func TestRegisteredAntigravityClaudeUncitedSearchKeepsText(t *testing.T) {
+	const model = "gemini-3-flash-agent"
+	const answer = "result without a source URL"
+	original := []byte(`{"tools":[{"type":"web_search_20250305","name":"web_search"}]}`)
+	sent := []byte(`{"request":{"tools":[{"googleSearch":{}}]}}`)
+	frame := []byte(
+		`{"response":{"candidates":[{"content":{"parts":[{"text":"` + answer + `"}]},"finishReason":"STOP",` +
+			`"groundingMetadata":{"groundingChunks":[{"web":{"title":"no URL"}}],"groundingSupports":[` +
+			`{"segment":{"startIndex":0,"endIndex":27,"text":"` +
+			answer + `"},"groundingChunkIndices":[0]}]}}],"usageMetadata":{"candidatesTokenCount":2}}}`,
+	)
+	ctx := t.Context()
+	plain := sdktranslator.TranslateNonStream(
+		ctx, sdktranslator.FormatAntigravity, sdktranslator.FormatClaude, model, original, sent, frame, nil,
+	)
+	blocks := gjson.GetBytes(plain, "content")
+	if blocks.Get(`#(type=="text").text`).String() != answer || blocks.Get(`#(type=="text").citations.#`).Int() != 0 {
+		t.Fatalf("missing or falsely cited answer: %s", plain)
+	}
+	var state any
+	wire := bytes.Join(
+		sdktranslator.TranslateStream(
+			ctx, sdktranslator.FormatAntigravity, sdktranslator.FormatClaude, model, original, sent, frame, &state,
+		), nil,
+	)
+	if !bytes.Contains(wire, []byte(`"text":"`+answer+`"`)) || bytes.Contains(
+		wire, []byte(`"type":"citations_delta"`),
+	) ||
+		bytes.Contains(wire, []byte(`"url":`)) {
+		t.Fatalf("missing or falsely cited streaming answer: %s", wire)
+	}
+}
+
 func TestConvertAntigravityResponseToClaudeStreamEmptyCandidateClosesMessage(t *testing.T) {
 	requestJSON := []byte(`{"model":"gemini-3-flash-agent"}`)
 	responseJSON := testEmptyAntigravityResponse()
@@ -1016,6 +1104,83 @@ func TestConvertAntigravityResponseToClaudeStreamEmptyTextKeepsThinkingBlockOpen
 	}
 	if !strings.Contains(stream, `"delta":{"type":"text_delta","text":"visible"}`) {
 		t.Fatalf("visible text delta missing:\n%s", stream)
+	}
+}
+
+func TestRegisteredAntigravityClaudeEmptyCallDoesNotStartTool(t *testing.T) {
+	const model = "gemini-3-flash-agent"
+	sig := testGeminiEPrefixSignature(t)
+	const before = `{"text":"before"},`
+	for _, tc := range []struct {
+		name, parts string
+		signed      bool
+	}{
+		{"empty", before + `{"functionCall":{}},`, false},
+		{"invalid", before + `{"functionCall":false},`, false},
+		{"orphan arguments", before + `{"functionCall":{"args":{"n":7}}},`, false},
+		{"leading signature", `{"functionCall":{},"thoughtSignature":"` + sig + `"},`, true},
+		{"signature after visible text", before + `{"functionCall":{},"thoughtSignature":"` + sig + `"},`, true},
+	} {
+		t.Run(
+			tc.name, func(t *testing.T) {
+				raw := []byte(`{"response":{"candidates":[{"content":{"parts":[` + tc.parts +
+					`{"text":"after"}]},"finishReason":"STOP"}],"usageMetadata":{"candidatesTokenCount":1}}}`)
+				ctx := t.Context()
+				plain := sdktranslator.TranslateNonStream(
+					ctx, sdktranslator.FormatAntigravity, sdktranslator.FormatClaude, model, nil, nil, raw, nil,
+				)
+				blocks := gjson.GetBytes(plain, "content")
+				if blocks.Get(`#(type=="tool_use")`).Exists() || gjson.GetBytes(
+					plain, "stop_reason",
+				).String() != "end_turn" {
+					t.Fatalf("placeholder became a tool: %s", plain)
+				}
+				var state any
+				var sse strings.Builder
+				for _, frame := range [][]byte{raw, []byte("[DONE]"), []byte("[DONE]")} {
+					for _, event := range sdktranslator.TranslateStream(
+						ctx, sdktranslator.FormatAntigravity, sdktranslator.FormatClaude, model, nil, nil, frame,
+						&state,
+					) {
+						sse.Write(event)
+					}
+				}
+				wire := sse.String()
+				if strings.Contains(wire, `"type":"tool_use"`) || !strings.Contains(wire, `"text":"after"`) ||
+					strings.Count(wire, "event: message_stop\n") != 1 || strings.Count(
+					wire, "event: message_delta\n",
+				) != 1 {
+					t.Fatalf("placeholder changed stream content or terminal: %s", wire)
+				}
+				carrier := blocks.Get(`#(type=="thinking").signature`).String()
+				if !tc.signed {
+					if carrier != "" || strings.Contains(wire, `"type":"signature_delta"`) {
+						t.Fatalf("unsigned placeholder obtained a signature: %s\n%s", plain, wire)
+					}
+					return
+				}
+				if inner,
+					direction, kind, marked, valid := decodeGeminiClaudeCarrierSignature(carrier); !marked || !valid ||
+					inner != sig ||
+					direction != geminiClaudeCarrierNext ||
+					kind != geminiClaudeCarrierAny ||
+					!strings.Contains(wire, `"signature":"`+carrier+`"`) {
+					t.Fatalf("signed placeholder lost the adjacent carrier: %s\n%s", plain, wire)
+				}
+				history := []byte(
+					`{"messages":[{"role":"user","content":"probe"},{"role":"assistant","content":` +
+						blocks.Raw + `}]}`,
+				)
+				replay, err := sdktranslator.TranslateRequestChecked(
+					ctx, sdktranslator.FormatClaude, sdktranslator.FormatAntigravity, model, history, false,
+				)
+				if err != nil || gjson.GetBytes(
+					replay, `request.contents.1.parts.#(text=="after").thoughtSignature`,
+				).String() != sig {
+					t.Fatalf("signature did not replay on the following semantic part: %s, %v", replay, err)
+				}
+			},
+		)
 	}
 }
 

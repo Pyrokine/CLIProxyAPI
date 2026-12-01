@@ -122,6 +122,8 @@ func PrepareAntigravityCompactionSummaryPayload(payload []byte, _ string) []byte
 		"parallel_tool_calls",
 		"truncation",
 		"metadata",
+		"text.format",
+		"response_format",
 	} {
 		out, _ = sjson.DeleteBytes(out, field)
 	}

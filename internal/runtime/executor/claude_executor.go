@@ -899,7 +899,7 @@ func (e *ClaudeExecutor) prepareClaudeRequest(
 		replayReq.Payload = body
 		if provider == "kimi" || provider == "kimi-ai" ||
 			auth != nil && strings.EqualFold(strings.TrimSpace(auth.Provider), "kimi") {
-			replayReq, thinkingReplayScope, err = prepareKimiThinkingReplayRequest(ctx, replayReq, opts)
+			replayReq, thinkingReplayScope, err = prepareKimiThinkingReplayRequest(ctx, auth, replayReq, opts)
 			if err != nil {
 				return nil, err
 			}

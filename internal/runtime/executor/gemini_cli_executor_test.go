@@ -181,6 +181,7 @@ func TestCleanGeminiCLIRequestSchemas(t *testing.T) {
 			"generationConfig": {
 				"responseSchema": {
 					"type": "object",
+					"additionalProperties": false,
 					"properties": {
 						"payload": {
 							"type": "object",
@@ -204,10 +205,40 @@ func TestCleanGeminiCLIRequestSchemas(t *testing.T) {
 	if gjson.GetBytes(output, "request.generationConfig.responseSchema.properties.payload.prefill").Exists() {
 		t.Fatalf("response schema still contains prefill: %s", output)
 	}
+	if gjson.GetBytes(output, "request.generationConfig.responseSchema.additionalProperties").Type != gjson.False {
+		t.Fatalf("legacy response schema lost its closed object: %s", output)
+	}
 	if !gjson.GetBytes(
 		output, "request.tools.0.functionDeclarations.0.parameters.properties.mode.description",
 	).Exists() {
 		t.Fatalf("enum description was not preserved after cleanup: %s", output)
+	}
+}
+
+func TestCleanGeminiCLINativeRequestSchemas(t *testing.T) {
+	output := cleanGeminiCLIRequestSchemas(
+		[]byte(`{
+		"request": {
+			"tools": [{"function_declarations": [{"name":"lookup", "parametersJsonSchema": {
+				"type":"object", "additionalProperties":false,
+				"properties":{"id":{"const":9007199254740993}}
+			}}]}],
+			"generationConfig": {"responseJsonSchema": {
+				"type":"object", "$defs":{"payload":{"type":"string","pattern":"^[a-z]+$"}},
+				"properties":{"value":{"$ref":"#/$defs/payload"}}
+			}}
+		}
+	}`),
+	)
+	toolSchema := gjson.GetBytes(output, "request.tools.0.function_declarations.0.parametersJsonSchema")
+	if toolSchema.Get("properties.id.const").Raw != "9007199254740993" ||
+		toolSchema.Get("additionalProperties").Type != gjson.False {
+		t.Fatalf("native tool schema lost constraints: %s", toolSchema.Raw)
+	}
+	responseSchema := gjson.GetBytes(output, "request.generationConfig.responseJsonSchema")
+	if responseSchema.Get("properties.value.$ref").String() != "#/$defs/payload" ||
+		responseSchema.Get("$defs.payload.pattern").String() != "^[a-z]+$" {
+		t.Fatalf("native response schema lost references: %s", responseSchema.Raw)
 	}
 }
 

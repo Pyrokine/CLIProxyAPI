@@ -3,6 +3,7 @@ package interactions
 import (
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 
 	translatorcommon "github.com/Pyrokine/CLIProxyAPI/v6/internal/translator/common"
@@ -26,14 +27,14 @@ func convertInteractionsRequestToAntigravityChecked(modelName string, inputRawJS
 	error,
 ) {
 	root := gjson.ParseBytes(inputRawJSON)
-	if err := translatorcommon.RejectDroppedInteractionsUserAttachments(
-		root.Get("input"), true, func(part gjson.Result, native bool) []byte {
-			if native {
-				return interactionsNativeAntigravityPart(part)
-			}
-			return appendInteractionsContentToAntigravityPart(nil, part, false)
-		},
-	); err != nil {
+	convertPart := func(part gjson.Result, native bool) []byte {
+		if native {
+			return interactionsNativeAntigravityPart(part)
+		}
+		return appendInteractionsContentToAntigravityPart(nil, part, false)
+	}
+	input, err := groupBareInteractionsContent(root.Get("input"), convertPart)
+	if err != nil {
 		return nil, err
 	}
 	functionNameMap := util.SanitizedFunctionNameMap(inputRawJSON)
@@ -44,13 +45,13 @@ func convertInteractionsRequestToAntigravityChecked(modelName string, inputRawJS
 	}
 	out = copyInteractionsSystemToAntigravity(out, root)
 	out = copyInteractionsGenerationConfigToAntigravity(out, root)
-	out = appendInteractionsInputToAntigravity(out, root.Get("input"))
-	var err error
+	out = appendInteractionsInputToAntigravity(out, input)
 	out, err = copyInteractionsToolsToAntigravity(out, root, functionNameMap)
 	if err != nil {
 		return nil, err
 	}
 	out = rewriteInteractionsFunctionNames(out, functionNameMap)
+	out = translatorcommon.NormalizeAntigravityMedia(out)
 	out = attachDefaultAntigravitySafetySettings(out)
 	return out, nil
 }
@@ -322,6 +323,49 @@ func copyInteractionsToolChoiceToAntigravity(out []byte, root gjson.Result) []by
 	return out
 }
 
+func groupBareInteractionsContent(input gjson.Result, convertPart func(gjson.Result, bool) []byte) (
+	gjson.Result,
+	error,
+) {
+	validate := func(input gjson.Result) error {
+		return translatorcommon.RejectDroppedInteractionsUserAttachments(input, true, convertPart)
+	}
+	isBare := func(item gjson.Result) bool {
+		switch strings.ToLower(strings.TrimSpace(item.Get("type").String())) {
+		case "text", "image", "audio", "video", "document", "image_url", "input_audio", "file":
+			return !item.Get("role").Exists() && !item.Get("content").Exists() && !item.Get("steps").Exists() &&
+				!item.Get("parts").Exists()
+		}
+		return false
+	}
+	if !input.IsArray() {
+		return input, validate(input)
+	}
+	items := input.Array()
+	if !slices.ContainsFunc(items, isBare) {
+		return input, validate(input)
+	}
+	steps := make([][]byte, 0, len(items))
+	for i := 0; i < len(items); {
+		bare := isBare(items[i])
+		parts := [][]byte{[]byte(items[i].Raw)}
+		for i++; i < len(items) && isBare(items[i]) == bare; i++ {
+			parts = append(parts, []byte(items[i].Raw))
+		}
+		segment := translatorcommon.JoinRawArray(parts)
+		if bare {
+			segment, _ = sjson.SetRawBytes([]byte(`{"type":"user_input"}`), "content", segment)
+			parts = [][]byte{segment}
+		}
+		// Validate bare turns apart from surrounding history so attachments cannot be silently dropped.
+		if err := validate(gjson.ParseBytes(segment)); err != nil {
+			return gjson.Result{}, err
+		}
+		steps = append(steps, parts...)
+	}
+	return gjson.ParseBytes(translatorcommon.JoinRawArray(steps)), nil
+}
+
 func appendInteractionsInputToAntigravity(out []byte, input gjson.Result) []byte {
 	if !input.Exists() {
 		return out
@@ -346,7 +390,7 @@ func appendInteractionsStepToAntigravity(out []byte, step gjson.Result, defaultR
 	defaultRole = antigravityContentRole(step.Get("role").String(), defaultRole)
 	if steps := step.Get("steps"); steps.Exists() && steps.IsArray() {
 		var contentItems [][]byte
-		mergePrevious := false
+		mergePrevious, previousToolResult := false, false
 		children := steps.Array()
 		for index, child := range children {
 			if child.Get("type").String() == "thought" {
@@ -373,6 +417,7 @@ func appendInteractionsStepToAntigravity(out []byte, step gjson.Result, defaultR
 					}
 				}
 			}
+			toolResult := child.Get("type").String() == "function_result"
 			standaloneTurn := child.Get("steps").IsArray() || child.Get("parts").Exists() ||
 				child.Get("type").
 					String() ==
@@ -387,7 +432,7 @@ func appendInteractionsStepToAntigravity(out []byte, step gjson.Result, defaultR
 			)
 			for _, content := range gjson.GetBytes(converted, "request.contents").Array() {
 				last := len(contentItems) - 1
-				if mergePrevious && !standaloneTurn && last >= 0 &&
+				if mergePrevious && !standaloneTurn && last >= 0 && previousToolResult == toolResult &&
 					gjson.GetBytes(contentItems[last], "role").String() == content.Get("role").String() {
 					var parts [][]byte
 					for _, part := range gjson.GetBytes(contentItems[last], "parts").Array() {
@@ -403,6 +448,7 @@ func appendInteractionsStepToAntigravity(out []byte, step gjson.Result, defaultR
 					contentItems = append(contentItems, []byte(content.Raw))
 				}
 				mergePrevious = !standaloneTurn
+				previousToolResult = toolResult
 			}
 		}
 		for _, content := range contentItems {

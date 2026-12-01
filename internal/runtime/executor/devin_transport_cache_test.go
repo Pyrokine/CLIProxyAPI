@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/config"
+	"github.com/Pyrokine/CLIProxyAPI/v6/internal/runtime/executor/helps"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/util"
 	cliproxyauth "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/auth"
 )
@@ -17,7 +18,7 @@ func TestNewDevinHTTPClientReusesProxyTransport(t *testing.T) {
 	if first.Transport != second.Transport {
 		t.Fatalf("transports differ: %p != %p", first.Transport, second.Transport)
 	}
-	transport, ok := first.Transport.(*http.Transport)
+	transport, ok := first.Transport.(*helps.CachedTransport)
 	if !ok || !transport.DisableCompression {
 		t.Fatalf("transport = %#v, want cached *http.Transport with compression disabled", first.Transport)
 	}
@@ -31,8 +32,8 @@ func TestNewDevinHTTPClientReusesClonedContextTransport(t *testing.T) {
 	if first.Transport != second.Transport {
 		t.Fatalf("context transports differ: %p != %p", first.Transport, second.Transport)
 	}
-	transport, ok := first.Transport.(*http.Transport)
-	if !ok || transport == base || !transport.DisableCompression {
+	transport, ok := first.Transport.(*helps.CachedTransport)
+	if !ok || transport.Transport == base || !transport.DisableCompression {
 		t.Fatalf("transport = %#v, want reused compression-disabled clone", first.Transport)
 	}
 }

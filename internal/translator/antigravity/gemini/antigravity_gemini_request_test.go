@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/signature"
+	sdktranslator "github.com/Pyrokine/CLIProxyAPI/v6/sdk/translator"
 	"github.com/tidwall/gjson"
 	"google.golang.org/protobuf/encoding/protowire"
 )
@@ -42,13 +43,174 @@ func TestConvertGeminiRequestToAntigravityDefaultsFunctionResponseRoleToUser(t *
 					testCase.partKey +
 					`":{"name":"lookup","response":{"result":"ok"}}}]}]}`)
 
-				output := ConvertGeminiRequestToAntigravity("gemini-3-pro-preview", input, false)
-
-				if got := gjson.GetBytes(output, "request.contents.2.role").String(); got != "user" {
-					t.Fatalf("function response role = %q, want user; output: %s", got, output)
+				output, err := sdktranslator.TranslateRequestChecked(
+					t.Context(), sdktranslator.FormatGemini,
+					sdktranslator.FormatAntigravity, "gemini-3-pro-preview", input, false,
+				)
+				if err != nil {
+					t.Fatal(err)
+				}
+				turns := gjson.GetBytes(output, "request.contents").Array()
+				if len(turns) != 3 || turns[1].Get("role").String() != "user" ||
+					turns[1].Get("parts.0."+testCase.partKey+".response.result").String() != "ok" ||
+					turns[2].Get("role").String() != "user" || turns[2].Get("parts.0.text").String() != "before" {
+					t.Fatalf("expected the response as a user turn before deferred text: %s", output)
 				}
 			},
 		)
+	}
+}
+
+func TestRegisteredAntigravityGeminiToolResultTurns(t *testing.T) {
+	input := []byte(`{"contents":[
+		{"role":"user","parts":[{"text":"start"}]},
+		{"role":"model","parts":[
+			{"functionCall":{"id":"call_a","name":"lookup"}},
+			{"functionCall":{"id":"call_b","name":"lookup"}}
+		]},
+		{"parts":[
+			{"text":"first note"},
+			{"functionResponse":{"id":"call_b","response":{"result":"B"}}},
+			{"inline_data":{"mime_type":"image/png","data":"Qg=="}}
+		]},
+		{"role":"user","parts":[{"inlineData":{"mimeType":"image/png","data":"VQ=="}},{"text":"second note"}]},
+		{"role":"function","parts":[
+			{"functionResponse":{"id":"call_b","response":{"result":"duplicate"}}},
+			{"functionResponse":{"id":"call_future","name":"lookup","response":{"result":"too early"}}},
+			{"functionResponse":{"id":"call_a","response":{"output":{"value":"A"}}}},
+			{"text":"third note"}
+		]},
+		{"role":"model","parts":[
+			{"functionCall":{"id":"call_future","name":"lookup"}},
+			{"functionCall":{"id":"call_a","name":"calculate"}}
+		]},
+		{"role":"user","parts":[
+			{"functionResponse":{"id":"call_a","response":{"result":"reused A"}}},
+			{"functionResponse":{"id":"call_future","response":{"result":"now"}}}
+		]}
+	]}`)
+	out, err := sdktranslator.TranslateRequestChecked(
+		t.Context(), sdktranslator.FormatGemini,
+		sdktranslator.FormatAntigravity, "gemini-3-pro-preview", input, false,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	turns := gjson.GetBytes(out, "request.contents").Array()
+	if len(turns) != 8 {
+		t.Fatalf("expected two model/result pairs and four ordinary user turns: %s", out)
+	}
+	if err := signature.ValidateGeminiFunctionCallPairing(out); err != nil {
+		t.Fatalf("invalid tool result pairing: %v; output=%s", err, out)
+	}
+	for path, want := range map[string]string{
+		"2.parts.#": "2", "2.parts.0.functionResponse.id": `"call_a"`,
+		"2.parts.0.functionResponse.response": `{"output":{"value":"A"}}`,
+		"2.parts.1.functionResponse.id":       `"call_b"`, "2.parts.1.functionResponse.response.result": `"B"`,
+		"2.parts.1.functionResponse.parts.0.inlineData.data": `"Qg=="`,
+		"3.role": `"user"`, "3.parts.0.text": `"first note"`,
+		"4.parts.0.inlineData.data": `"VQ=="`, "4.parts.1.text": `"second note"`,
+		"5.role": `"user"`, "5.parts.0.text": `"third note"`,
+		"7.parts.#": "2", "7.parts.0.functionResponse.response.result": `"now"`,
+		"7.parts.1.functionResponse.name": `"calculate"`, "7.parts.1.functionResponse.response.result": `"reused A"`,
+	} {
+		if got := gjson.GetBytes(out, "request.contents."+path).Raw; got != want {
+			t.Errorf("contents.%s = %s, want %s; output=%s", path, got, want, out)
+		}
+	}
+}
+
+func TestRegisteredAntigravityGeminiKeepsUserPartsWithoutMatchedBatch(t *testing.T) {
+	input := []byte(`{"contents":[
+		{"role":"function","parts":[{"functionResponse":{"id":"future","name":"lookup","response":{` +
+		`"result":"orphan"}}},{"text":"start"}]},
+		{"role":"model","parts":[{"functionCall":{"id":"call_a","name":"lookup"}},{"functionCall":{` +
+		`"id":"future","name":"lookup"}}]},
+		{"role":"function","parts":[
+			{"functionResponse":{"id":"call_a","name":"lookup","response":{"result":"partial"}}},
+			{"functionResponse":{"id":"other","name":"lookup","response":{"result":"not future"}}},
+			{"text":"keep partial turn text"}
+		]}
+	]}`)
+	out, err := sdktranslator.TranslateRequestChecked(
+		t.Context(), sdktranslator.FormatGemini,
+		sdktranslator.FormatAntigravity, "gemini-3-pro-preview", input, false,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	turns := gjson.GetBytes(out, "request.contents").Array()
+	if len(turns) != 3 || turns[0].Get("parts.#").Int() != 1 || turns[0].Get("parts.0.text").String() != "start" ||
+		turns[2].Get("role").String() != "user" || turns[2].Get("parts.#").Int() != 1 ||
+		turns[2].Get("parts.0.text").String() != "keep partial turn text" {
+		t.Fatalf("expected ordinary user parts without orphan or partial results: %s", out)
+	}
+}
+
+func TestRegisteredAntigravityGeminiKeepsRealSystemParts(t *testing.T) {
+	for _, key := range []string{"systemInstruction", "system_instruction"} {
+		t.Run(
+			key, func(t *testing.T) {
+				input := []byte(
+					`{"` +
+						key + (`":{"role":"user","parts":[{}, {"text":"keep"}, {}, {"inlineData":{` +
+						`"mimeType":"image/png","data":"YQ=="}}]},
+				"contents":[{"role":"user","parts":[{"text":"start"}]}]}`),
+				)
+				out, err := sdktranslator.TranslateRequestChecked(
+					t.Context(), sdktranslator.FormatGemini,
+					sdktranslator.FormatAntigravity, "gemini-3-pro-preview", input, false,
+				)
+				if err != nil {
+					t.Fatal(err)
+				}
+				instruction := gjson.GetBytes(out, "request.systemInstruction")
+				if instruction.Get("role").String() != "user" || instruction.Get("parts.#").Int() != 2 ||
+					instruction.Get("parts.0.text").
+						String() !=
+						"keep" || instruction.Get("parts.1.inlineData.data").String() != "YQ==" ||
+					gjson.GetBytes(out, "request.system_instruction").Exists() {
+					t.Fatalf("system parts were not cleaned and preserved in order: %s", out)
+				}
+			},
+		)
+	}
+}
+
+func TestRegisteredAntigravityGeminiCanonicalizesOnlyMediaParts(t *testing.T) {
+	input := []byte(
+		`{"system_instruction":{"parts":[{"file_data":{"mime_type":"application/pdf","file_uri":"gs://fixture/` +
+			`system.pdf"}}]},
+		"contents":[{"role":"model","parts":[{"functionCall":{"name":"lookup","id":"fixture","args":{` +
+			`"inline_data":{"mime_type":"business-value"}}}}]},
+		{"role":"user","parts":[{"functionResponse":{"name":"lookup","id":"fixture","response":{` +
+			`"result":{"mime_type":"result-value"}},"parts":[{"inline_data":{"mime_type":"image/png","data":"YQ=="}}` +
+			`]}}]},
+		{"role":"user","parts":[{"inlineData":{"mimeType":"image/webp","mime_type":"image/png","data":"Yg=="}}]}]}`,
+	)
+	out, err := sdktranslator.TranslateRequestChecked(
+		t.Context(), sdktranslator.FormatGemini,
+		sdktranslator.FormatAntigravity, "gemini-3-pro-preview", input, false,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for path, want := range map[string]string{
+		"request.systemInstruction.parts.0.fileData.fileUri":                      "gs://fixture/system.pdf",
+		"request.systemInstruction.parts.0.fileData.mimeType":                     "application/pdf",
+		"request.contents.0.parts.0.functionCall.args.inline_data.mime_type":      "business-value",
+		"request.contents.1.parts.0.functionResponse.response.result.mime_type":   "result-value",
+		"request.contents.1.parts.0.functionResponse.parts.0.inlineData.mimeType": "image/png",
+		"request.contents.1.parts.0.functionResponse.parts.0.inlineData.data":     "YQ==",
+		"request.contents.2.parts.0.inlineData.mimeType":                          "image/webp",
+	} {
+		if got := gjson.GetBytes(out, path).String(); got != want {
+			t.Fatalf("%s = %q, want %q: %s", path, got, want, out)
+		}
+	}
+	if gjson.GetBytes(out, "request.contents.1.parts.0.functionResponse.parts.0.inline_data").Exists() ||
+		gjson.GetBytes(out, "request.contents.2.parts.0.inlineData.mime_type").Exists() {
+		t.Fatalf("obsolete media aliases remain: %s", out)
 	}
 }
 
@@ -622,10 +784,10 @@ func TestFixCLIToolResponse_MoreResponsesThanCalls(t *testing.T) {
 		t.Fatal("function role content should exist in output")
 	}
 
-	// First response should be backfilled from the call
-	name0 := funcContent.Get("parts.0.functionResponse.name").String()
-	if name0 != "Bash" {
-		t.Errorf("Expected first response name 'Bash', got '%s'", name0)
+	if len(contents) != 2 || funcContent.Get("parts.#").Int() != 1 ||
+		funcContent.Get("parts.0.functionResponse.name").String() != "Bash" ||
+		funcContent.Get("parts.0.functionResponse.response.result").String() != "ok" {
+		t.Fatalf("expected only the first result with the call name backfilled: %s", result)
 	}
 }
 
@@ -1096,14 +1258,11 @@ func TestFixCLIToolResponseAttachesSiblingImagesToNearestResponse(t *testing.T) 
 		t.Fatalf("fixCLIToolResponse failed: %v", err)
 	}
 	parts := gjson.GetBytes(output, "request.contents.1.parts").Array()
-	if len(parts) != 4 {
-		t.Fatalf("parts count = %d, want 4; output=%s", len(parts), output)
+	if len(parts) != 2 {
+		t.Fatalf("function response count = %d, want 2; output=%s", len(parts), output)
 	}
-	if got := parts[0].Get("text").String(); got != "keep text" {
-		t.Fatalf("text part = %q, want keep text; output=%s", got, output)
-	}
-	first := parts[1].Get("functionResponse")
-	second := parts[2].Get("functionResponse")
+	first := parts[0].Get("functionResponse")
+	second := parts[1].Get("functionResponse")
 	if first.Get("id").String() != "call_a" || second.Get("id").String() != "call_b" {
 		t.Fatalf("function response order changed: %s", output)
 	}
@@ -1127,8 +1286,11 @@ func TestFixCLIToolResponseAttachesSiblingImagesToNearestResponse(t *testing.T) 
 	if len(secondImages) != 1 || secondImages[0].Get("inlineData.data").String() != "AFTER_B" {
 		t.Fatalf("call_b image attribution failed: %s", output)
 	}
-	if got := parts[3].Get("custom.value").String(); got != "keep other slot" {
-		t.Fatalf("unrelated part moved or changed: %q; output=%s", got, output)
+	other := gjson.GetBytes(output, "request.contents.2")
+	if other.Get("role").String() != "user" || other.Get("parts.#").Int() != 2 ||
+		other.Get("parts.0.text").String() != "keep text" ||
+		other.Get("parts.1.custom.value").String() != "keep other slot" {
+		t.Fatalf("ordinary parts were not preserved in order: %s", output)
 	}
 }
 

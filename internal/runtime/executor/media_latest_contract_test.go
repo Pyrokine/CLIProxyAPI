@@ -29,13 +29,16 @@ func TestImage26PublicAPIContracts(t *testing.T) {
 						upstreamPath := "/v1/images/generations"
 						requestModel := model
 						payload := fmt.Sprintf(
-							`{"model":%q,"prompt":"synthetic","complexity":"medium","safety_identifier":"test-subject","output_format":"png"}`,
+							(`{"model":%q,"prompt":"synthetic","complexity":"medium",` +
+								`"safety_identifier":"test-subject","output_format":"png"}`),
 							model,
 						)
 						if operation == "edit" {
 							path, upstreamPath = "/v1/images/edits", "/v1/images/edits"
 							payload = fmt.Sprintf(
-								`{"model":%q,"prompt":"edit","images":[{"file_id":"source"}],"markup":{"file_id":"markup"},"complexity":"medium","safety_identifier":"test-subject","output_format":"png"}`,
+								(`{"model":%q,"prompt":"edit","images":[{"file_id":"source"}],"markup":{` +
+									`"file_id":"markup"},"complexity":"medium","safety_identifier":"test-subject",` +
+									`"output_format":"png"}`),
 								model,
 							)
 						}
@@ -44,7 +47,10 @@ func TestImage26PublicAPIContracts(t *testing.T) {
 							upstreamPath, requestModel = "/v1/responses", "gpt-6.1-sol"
 							opts.SourceFormat = translator.FormatOpenAIResponse
 							payload = fmt.Sprintf(
-								`{"model":"gpt-6.1-sol","input":"synthetic","previous_response_id":"resp_previous","safety_identifier":"test-subject","tools":[{"type":"image_generation","model":%q,"complexity":"medium","output_format":"png"}]}`,
+								(`{"model":"gpt-6.1-sol","input":"synthetic",` +
+									`"previous_response_id":"resp_previous","safety_identifier":"test-subject",` +
+									`"tools":[{"type":"image_generation","model":%q,"complexity":"medium",` +
+									`"output_format":"png"}]}`),
 								model,
 							)
 						}
@@ -57,7 +63,8 @@ func TestImage26PublicAPIContracts(t *testing.T) {
 									if err != nil {
 										return nil, err
 									}
-									if r.URL.Host != "api.openai.com" || r.URL.Path != upstreamPath || r.Header.Get("Authorization") != "Bearer synthetic-key" {
+									if r.URL.Host != "api.openai.com" || r.URL.Path != upstreamPath ||
+										r.Header.Get("Authorization") != "Bearer synthetic-key" {
 										t.Fatalf("wrong public channel: %s headers=%v", r.URL, r.Header)
 									}
 									if gjson.GetBytes(body, "model").String() != requestModel || gjson.GetBytes(
@@ -78,17 +85,24 @@ func TestImage26PublicAPIContracts(t *testing.T) {
 									} else if gjson.GetBytes(body, "complexity").String() != "medium" {
 										t.Fatalf("complexity lost: %s", body)
 									}
-									wire := `{"created":1,"data":[{"b64_json":"AA=="}],"output_format":"png","usage":{"input_tokens":2,"output_tokens":3,"total_tokens":5}}`
+									wire := ((`{"created":1,"data":[{"b64_json":"AA=="}],` +
+										`"output_format":"png","usage":{`) +
+										`"input_tokens":2,"output_tokens":3,"total_tokens":5}}`)
 									if operation == "responses" {
-										wire = `{"id":"resp_image","object":"response","status":"completed","output":[{"type":"image_generation_call","result":"AA==","output_format":"png"}],"usage":{"input_tokens":2,"output_tokens":3,"total_tokens":5}}`
+										wire = ((`{"id":"resp_image","object":"response",` +
+											`"status":"completed","output":[{`) +
+											`"type":"image_generation_call","result":"AA==","output_format":"png"}],` +
+											`"usage":{"input_tokens":2,"output_tokens":3,"total_tokens":5}}`)
 									}
 									mime := "application/json"
 									if stream {
 										mime = "text/event-stream"
 										if operation == "responses" {
-											wire = "data: " + `{"type":"response.completed","response":` + wire + "}\n\n"
+											wire =
+												"data: " + `{"type":"response.completed","response":` + wire + "}\n\n"
 										} else {
-											wire = "data: " + `{"type":"image_generation.completed","b64_json":"AA=="}` + "\n\n"
+											wire = "data: " +
+												`{"type":"image_generation.completed","b64_json":"AA=="}` + "\n\n"
 										}
 									}
 									return &http.Response{
@@ -157,7 +171,10 @@ func TestImage26RejectsCodexOAuthBeforeTransport(t *testing.T) {
 			opts := codexOpenAIImageTestOptions(codexImagesGenerationsPath, stream)
 			if responses {
 				req.Model = "gpt-6.1-sol"
-				req.Payload = []byte(`{"model":"gpt-6.1-sol","input":"synthetic","tools":[{"type":"image_generation","model":"gpt-image-2.6-flare"}]}`)
+				req.Payload = []byte(
+					(`{"model":"gpt-6.1-sol","input":"synthetic","tools":[{"type":"image_generation",` +
+						`"model":"gpt-image-2.6-flare"}]}`),
+				)
 				opts.SourceFormat = translator.FormatOpenAIResponse
 			}
 			executor := NewCodexAutoExecutor(&config.Config{})
@@ -209,7 +226,10 @@ func TestMetaDedicatedImageAndTranscriptionContracts(t *testing.T) {
 		t.Run(
 			mode, func(t *testing.T) {
 				model := "muse-image-1.0"
-				payload := []byte(`{"model":"muse-image-1.0","prompt":"synthetic","reasoning_strength":"low","tool_enablement":{"enable_web_search":false},"output_format":"webp"}`)
+				payload := []byte(
+					(`{"model":"muse-image-1.0","prompt":"synthetic","reasoning_strength":"low",` +
+						`"tool_enablement":{"enable_web_search":false},"output_format":"webp"}`),
+				)
 				opts := codexOpenAIImageTestOptions(codexImagesGenerationsPath, false)
 				path := "/v1/images/generations"
 				mime := "application/json"
@@ -217,7 +237,10 @@ func TestMetaDedicatedImageAndTranscriptionContracts(t *testing.T) {
 				if mode == "edit" {
 					path = "/v1/images/edits"
 					opts = codexOpenAIImageTestOptions(codexImagesEditsPath, false)
-					payload = []byte(`{"model":"muse-image-1.0","prompt":"synthetic","images":[{"image_url":"data:image/png;base64,AA=="}],"reasoning_strength":"low"}`)
+					payload = []byte(
+						(`{"model":"muse-image-1.0","prompt":"synthetic","images":[{"image_url":"data:image/png;` +
+							`base64,AA=="}],"reasoning_strength":"low"}`),
+					)
 				}
 				if strings.HasPrefix(mode, "audio") {
 					model = "muse-voice-transcribe-1.0"
@@ -228,7 +251,8 @@ func TestMetaDedicatedImageAndTranscriptionContracts(t *testing.T) {
 						Headers:      http.Header{"Content-Type": {mime}, "Accept": {"application/json"}},
 						Query:        url.Values{"sessionId": {"correlation"}},
 					}
-					response = `{"sessionId":"correlation","transcript":"synthetic speech","audioDurationMs":8240,"turns":[{"startMs":1,"endMs":8240,"speaker":"A","transcript":"synthetic speech"}]}`
+					response = (`{"sessionId":"correlation","transcript":"synthetic speech","audioDurationMs":8240,` +
+						`"turns":[{"startMs":1,"endMs":8240,"speaker":"A","transcript":"synthetic speech"}]}`)
 					if mode == "audio-text" {
 						opts.Headers.Set("Accept", "text/plain")
 						response = "synthetic speech"

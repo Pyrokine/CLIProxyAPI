@@ -34,6 +34,7 @@ import (
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/redisqueue"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/registry"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/runtime/executor"
+	"github.com/Pyrokine/CLIProxyAPI/v6/internal/thinking"
 	internalUsage "github.com/Pyrokine/CLIProxyAPI/v6/internal/usage"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/util"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/watcher/diff"
@@ -42,6 +43,7 @@ import (
 	sdkaccess "github.com/Pyrokine/CLIProxyAPI/v6/sdk/access"
 	sdkapi "github.com/Pyrokine/CLIProxyAPI/v6/sdk/api"
 	sdkAuth "github.com/Pyrokine/CLIProxyAPI/v6/sdk/auth"
+	cliproxyexecutor "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/executor"
 	coreauth "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/auth"
 	"github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/executionregistry"
 	"github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/usage"
@@ -4268,15 +4270,16 @@ func (s *Service) registerModelsForAuthWithConfig(a *coreauth.Auth, cfg *config.
 		}
 		models = applyExcludedModels(models, excluded)
 	case "vertex":
-		// Vertex AI Gemini supports the same model identifiers as Gemini.
 		models = fromRegistryModelInfos(registry.GetGeminiVertexModels())
 		if authKind == "apikey" {
 			if entry := resolveConfigVertexCompatKey(cfg, a); entry != nil {
 				if len(entry.Models) > 0 {
-					models = buildVertexCompatConfigModels(entry)
+					models = applyVertexOpenAPICatalog(nil, a, buildVertexCompatConfigModels(entry))
 				}
 				excluded = entry.ExcludedModels
 			}
+		} else if cfg != nil && !cfg.Home.Enabled {
+			models = appendVertexOAuthOpenAPIModels(cfg, a, models)
 		}
 		models = applyExcludedModels(models, excluded)
 	case "gemini-cli":
@@ -4436,6 +4439,9 @@ func (s *Service) registerModelsForAuthWithConfig(a *coreauth.Auth, cfg *config.
 		}
 	}
 	models = applyOAuthModelAlias(cfg, provider, authKind, a.Attributes, models)
+	if provider == "vertex" && authKind != "apikey" && cfg != nil && !cfg.Home.Enabled {
+		models = applyVertexOpenAPICatalog(cfg, a, models)
+	}
 	key := provider
 	if key == "" {
 		key = strings.ToLower(strings.TrimSpace(a.Provider))
@@ -4762,6 +4768,10 @@ func applyModelPrefixes(models []*ModelInfo, prefix string, forceModelPrefix boo
 		}
 		clone := *model
 		clone.ID = trimmedPrefix + "/" + baseID
+		clone.Name = rewriteModelInfoName(model.Name, baseID, clone.ID)
+		if strings.TrimSpace(clone.CatalogName) == "" {
+			clone.CatalogName = baseID
+		}
 		addModel(&clone)
 	}
 	return out
@@ -5027,6 +5037,90 @@ func buildVertexCompatConfigModels(entry *config.VertexCompatKey) []*ModelInfo {
 		return nil
 	}
 	return buildConfigModels(entry.Models, "google", "vertex")
+}
+
+func appendVertexOAuthOpenAPIModels(cfg *config.Config, auth *coreauth.Auth, models []*ModelInfo) []*ModelInfo {
+	serviceAccount, _ := auth.Metadata["service_account"].(map[string]any)
+	if len(serviceAccount) == 0 {
+		return models
+	}
+	aliases := cfg.OAuthModelAlias["vertex"]
+	settings := cfg.OAuthSettings["vertex"]
+	seen := make(map[string]bool, len(models))
+	for _, model := range models {
+		seen[strings.ToLower(model.ID)] = true
+	}
+	add := func(name, publicID string) {
+		key := strings.ToLower(name)
+		if seen[key] || name == "" {
+			return
+		}
+		_, openAPI, err := executor.VertexModelRoute(
+			cfg, auth, cliproxyexecutor.Request{Model: name},
+			cliproxyexecutor.Options{Metadata: map[string]any{cliproxyexecutor.RequestedModelMetadataKey: publicID}},
+		)
+		if err == nil && openAPI {
+			seen[key] = true
+			models = append(
+				models, &ModelInfo{
+					ID: name, Object: "model", Created: time.Now().Unix(), OwnedBy: "google", Type: "vertex",
+					DisplayName: name, CatalogName: name, UserDefined: true,
+				},
+			)
+		}
+	}
+	for _, group := range [][]config.OAuthModelAlias{
+		coreauth.OAuthModelAliasesFromAttributes(auth.Attributes), aliases,
+	} {
+		for _, rule := range group {
+			if rule.OpenAPI != nil && *rule.OpenAPI {
+				selected := coreauth.ConfiguredOAuthModelAlias(auth, aliases, rule.Alias)
+				if selected != nil && selected.OpenAPI != nil && *selected.OpenAPI {
+					add(selected.Name, rule.Alias)
+				}
+			}
+		}
+	}
+	for _, rule := range settings {
+		if rule.OpenAPI == nil || !*rule.OpenAPI {
+			continue
+		}
+		if rule.Alias == "" || strings.EqualFold(rule.Alias, rule.Name) {
+			add(rule.Name, rule.Name)
+		} else if selected := coreauth.ConfiguredOAuthModelAlias(auth, aliases, rule.Alias); selected != nil {
+			add(selected.Name, rule.Alias)
+		}
+	}
+	return models
+}
+
+func applyVertexOpenAPICatalog(cfg *config.Config, auth *coreauth.Auth, models []*ModelInfo) []*ModelInfo {
+	out := models[:0]
+	for _, info := range models {
+		upstream := info.CatalogName
+		if cfg != nil {
+			if upstream == "" {
+				upstream = info.ID
+			}
+			upstream = thinking.PreserveRequestModelDecorations(upstream, info.ID)
+		}
+		name, openAPI, err := executor.VertexModelRoute(
+			cfg, auth, cliproxyexecutor.Request{Model: upstream},
+			cliproxyexecutor.Options{Metadata: map[string]any{cliproxyexecutor.RequestedModelMetadataKey: info.ID}},
+		)
+		if err != nil {
+			continue
+		}
+		if openAPI {
+			publisher, _, _ := strings.Cut(name, "/")
+			info.OwnedBy = publisher
+			if info.Thinking == nil {
+				info.Thinking = &ThinkingSupport{Levels: []string{"low", "medium", "high"}}
+			}
+		}
+		out = append(out, info)
+	}
+	return out
 }
 
 func buildGeminiConfigModels(entry *config.GeminiKey) []*ModelInfo {

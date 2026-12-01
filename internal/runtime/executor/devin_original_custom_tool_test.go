@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -16,6 +17,7 @@ import (
 	cliproxyauth "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/executor"
 	sdktranslator "github.com/Pyrokine/CLIProxyAPI/v6/sdk/translator"
+	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
 	"google.golang.org/protobuf/encoding/protowire"
 )
@@ -46,7 +48,7 @@ func TestRegressionIssue5910_CustomToolCallInvalidJSONStr(t *testing.T) {
 	buf.Write(helps.WrapConnectEnvelope(f1))
 	buf.Write(helps.WrapConnectEnvelopeWithFlag(helps.ConnectFlagEndStream, []byte(`{}`)))
 
-	interactionsJSON, responseLogJSON, _, err := consumeDevinFrames(&buf, "devin/swe-2")
+	interactionsJSON, responseLogJSON, _, err := consumeDevinFrames(&buf, "devin/swe-2", nil, nil)
 	if err != nil {
 		t.Fatalf("consumeDevinFramesToInteractions failed: %v", err)
 	}
@@ -94,7 +96,7 @@ func TestRegressionIssue5910_CustomToolCallInvalidJSONStr(t *testing.T) {
 	go func() {
 		defer close(out)
 		exec.streamDevinFrames(
-			context.Background(),
+			nil, context.Background(),
 			&streamBuf,
 			cliproxyexecutor.Request{Model: "devin/swe-2"},
 			opts,
@@ -124,6 +126,145 @@ func TestRegressionIssue5910_CustomToolCallInvalidJSONStr(t *testing.T) {
 
 	if streamArgs.String() != "ls -la" {
 		t.Errorf("expected stream delta arguments %q, got %q", "ls -la", streamArgs.String())
+	}
+}
+
+func TestDevinDeclaredPatchCompletionPreservesAuthorityAndDiagnostics(t *testing.T) {
+	const distinctive = "fixture-private-line"
+	const patch = "*** Begin Patch\n*** Add File: fixture.txt\n+" + distinctive + "\n*** End Patch"
+	const model = "devin/swe-2"
+	declared := []byte(`{"input":"fixture","tools":[{"type":"custom","name":"apply_patch"}]}`)
+	ordinary := []byte(
+		`{"input":"fixture","tools":[{"type":"function","name":"apply_patch","parameters":{"type":"object"}}]}`,
+	)
+	for _, tc := range []struct {
+		name, arguments, trailer string
+		declaration              []byte
+		jsonArguments            bool
+		wantStatus               int
+	}{
+		{"valid bare fragments", patch, `{}`, declared, false, 0},
+		{
+			"truncated bare fragments", strings.TrimSuffix(patch, "*** End Patch"),
+			`{}`, declared, false, http.StatusBadGateway,
+		},
+		{"ordinary same-named function", `{"fixture":true}`, `{}`, ordinary, true, 0},
+		{"undeclared bare patch", patch, `{}`, ordinary, false, http.StatusBadGateway},
+		{
+			"provider status wins", strings.TrimSuffix(patch, "*** End Patch"),
+			`{"error":{"code":"permission_denied","message":"fixture restricted"}}`, declared, false,
+			http.StatusForbidden,
+		},
+	} {
+		t.Run(
+			tc.name, func(t *testing.T) {
+				argumentField := protowire.Number(4)
+				if tc.jsonArguments {
+					argumentField = 3
+				}
+				mid := len(tc.arguments) / 2
+				var first, second []byte
+				first = testDevinBytesField(first, 1, []byte("call-fixture"))
+				first = testDevinBytesField(first, argumentField, []byte(tc.arguments[:mid]))
+				second = testDevinBytesField(second, 1, []byte("call-fixture"))
+				second = testDevinBytesField(second, 2, []byte("apply_patch"))
+				second = testDevinBytesField(second, argumentField, []byte(tc.arguments[mid:]))
+				var wire bytes.Buffer
+				wire.Write(helps.WrapConnectEnvelope(testDevinBytesField(nil, 6, first)))
+				wire.Write(helps.WrapConnectEnvelope(testDevinBytesField(nil, 6, second)))
+				wire.Write(helps.WrapConnectEnvelopeWithFlag(helps.ConnectFlagEndStream, []byte(tc.trailer)))
+				response, diagnostics, _, err := consumeDevinFrames(
+					bytes.NewReader(wire.Bytes()), model, tc.declaration, nil,
+				)
+				if testExecutorStatusCode(err) != tc.wantStatus || tc.wantStatus == 0 && err != nil {
+					t.Fatalf("ordinary response status = %v, want %d", err, tc.wantStatus)
+				}
+				if strings.Contains(string(diagnostics), distinctive) ||
+					err != nil && strings.Contains(err.Error(), distinctive) {
+					t.Fatal("patch text leaked in diagnostics")
+				}
+				if tc.wantStatus == 0 && !tc.jsonArguments &&
+					gjson.GetBytes(response, "steps.0.arguments").String() != patch {
+					t.Fatalf("declared patch was not recovered: %s", response)
+				}
+				if tc.jsonArguments && gjson.GetBytes(response, "steps.0.arguments.fixture").Bool() != true {
+					t.Fatalf("ordinary same-name arguments were modified: %s", response)
+				}
+				opts := cliproxyexecutor.Options{
+					SourceFormat:    sdktranslator.FormatOpenAIResponse,
+					OriginalRequest: tc.declaration,
+				}
+				ginCtx := &gin.Context{}
+				ctx := util.WithGinContext(t.Context(), ginCtx)
+				cfg := &config.Config{}
+				cfg.RequestLog = true
+				exec := NewDevinExecutor(cfg)
+				out := make(chan cliproxyexecutor.StreamChunk, 64)
+				exec.streamDevinFrames(
+					nil, ctx, bytes.NewReader(wire.Bytes()), cliproxyexecutor.Request{Model: model},
+					opts, nil, newUsageReporter(ctx, exec, model, nil), out,
+				)
+				close(out)
+				captured := requestLogFallbackBuffer(ginCtx, apiResponseKey).String()
+				if strings.Contains(captured, distinctive) {
+					t.Fatal("patch text leaked in the streamed response log")
+				}
+				if !tc.jsonArguments && tc.wantStatus == 0 && !strings.Contains(captured, `"argument_bytes"`) {
+					t.Fatal("streamed response log omitted the patch byte count")
+				}
+				var streamError error
+				var streamOutput strings.Builder
+				for chunk := range out {
+					streamOutput.Write(chunk.Payload)
+					if chunk.Err != nil {
+						streamError = chunk.Err
+					}
+				}
+				if testExecutorStatusCode(streamError) != tc.wantStatus || tc.wantStatus == 0 && streamError != nil {
+					t.Fatalf("stream status = %v, want %d", streamError, tc.wantStatus)
+				}
+				if tc.wantStatus != 0 {
+					if strings.Contains(streamOutput.String(), distinctive) || strings.Contains(
+						streamOutput.String(), "[DONE]",
+					) {
+						t.Fatal("failed patch emitted arguments or a success terminal")
+					}
+					var createdID, failureID string
+					var failures int
+					for line := range strings.SplitSeq(streamOutput.String(), "\n") {
+						if data, ok := strings.CutPrefix(line, "data:"); ok {
+							event := gjson.Parse(strings.TrimSpace(data))
+							switch event.Get("type").String() {
+							case "response.created":
+								createdID = event.Get("response.id").String()
+							case "response.failed":
+								failures++
+								failureID = event.Get("response.id").String()
+							case "response.completed", "response.incomplete":
+								t.Fatal("failed patch emitted a success terminal")
+							}
+						}
+					}
+					if failures != 1 || createdID == "" || failureID != createdID {
+						t.Fatalf(
+							"failure lineage: created ID=%q, failed ID=%q, failures=%d", createdID, failureID, failures,
+						)
+					}
+					classified, ok := errors.AsType[cliproxyexecutor.ExecutionDispositionError](streamError)
+					if !ok {
+						t.Fatalf("failed patch has no disposition: %v", streamError)
+					}
+					disposition := classified.ExecutionDisposition()
+					if disposition.RetryDirective != cliproxyexecutor.RetryDirectiveNoRetry ||
+						disposition.EffectScope != cliproxyexecutor.StateEffectScopeRequest {
+						t.Fatalf("failed patch has unsafe disposition: %+v", disposition)
+					}
+				}
+				if tc.wantStatus == 0 && !tc.jsonArguments && !strings.Contains(streamOutput.String(), distinctive) {
+					t.Fatalf("validated patch was not delivered: %s", streamOutput.String())
+				}
+			},
+		)
 	}
 }
 

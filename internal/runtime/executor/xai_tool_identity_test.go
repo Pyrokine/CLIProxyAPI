@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"strings"
 	"sync"
 	"testing"
 
@@ -142,6 +143,123 @@ func TestXAIToolIdentityPromotesAdditionalToolsAndNormalizesChoices(t *testing.T
 	}
 	if got := gjson.GetBytes(forced, "tool_choice").String(); got != "required" {
 		t.Fatalf("forced web_search choice = %q, want required; body=%s", got, forced)
+	}
+}
+
+func TestXAIHistoricalToolsKeepCurrentSchemaAndMergeNamespaceMembers(t *testing.T) {
+	body := []byte(`{"tools":[
+		{"type":"function","name":"lookup","description":"current lookup","parameters":{"type":"object"}},
+		{"type":"namespace","name":"ops","tools":[{"type":"function","name":"run","description":"current run"}]}
+	],"input":[
+		{"type":"additional_tools","tools":[
+			{"type":"function","name":"lookup","description":"obsolete lookup"},
+			{"type":"namespace","name":"ops","tools":[
+				{"type":"function","name":"run","description":"obsolete run"},
+				{"type":"function","name":"inspect","description":"historical inspect"}
+			]}
+		]},
+		{"type":"additional_tools","tools":[{"type":"namespace","name":"ops","tools":[{` +
+		`"type":"function","name":"inspect"}]}]},
+		{"type":"message","role":"user","content":"fixture"}
+	]}`)
+	promoted, err := promoteXAIAdditionalTools(body)
+	if err != nil || gjson.GetBytes(promoted, "input.#").Int() != 1 || gjson.GetBytes(promoted, "tools.#").Int() != 2 {
+		t.Fatalf("promotion did not keep one declaration per tool or namespace: %s, %v", promoted, err)
+	}
+	out, err := newXAIToolIdentityNormalizer(body).normalizeDeclarations(body)
+	if err != nil || gjson.GetBytes(out, "tools.#").Int() != 3 ||
+		gjson.GetBytes(out, "tools.0.description").String() != "current lookup" ||
+		gjson.GetBytes(out, "tools.1.name").String() != "ops__run" ||
+		gjson.GetBytes(out, "tools.1.description").String() != "current run" ||
+		gjson.GetBytes(out, "tools.2.name").String() != "ops__inspect" {
+		t.Fatalf("normalized declarations did not keep the current definitions: %s, %v", out, err)
+	}
+	fillers := make([]string, 0, xaiMaxTools-2)
+	for index := range xaiMaxTools - 2 {
+		fillers = append(fillers, fmt.Sprintf(`{"type":"function","name":"fixture_%d"}`, index))
+	}
+	exec := newXAIExecutor(&config.Config{})
+	for _, fold := range []bool{false, true} {
+		count := len(fillers) - 1
+		if fold {
+			count++
+		}
+		payload := strings.Replace(string(body), `],"input":[`, `,`+strings.Join(fillers[:count], ",")+`],"input":[`, 1)
+		prepared, err := exec.prepareResponsesRequest(
+			cliproxyexecutor.Request{Model: "grok-4.6", Payload: []byte(payload)},
+			cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatOpenAIResponse}, false,
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if (prepared.dispatcherState != nil) != fold || gjson.GetBytes(prepared.body, "tools.#").Int() != xaiMaxTools {
+			t.Fatalf(
+				"deduplicated tool limit did not select the right route: fold=%t, tools=%d",
+				prepared.dispatcherState != nil, gjson.GetBytes(prepared.body, "tools.#").Int(),
+			)
+		}
+		if !fold {
+			continue
+		}
+		if gjson.GetBytes(prepared.body, "tools.1.parameters.properties.name.enum").Raw != `["run","inspect"]` ||
+			strings.Contains(string(prepared.body), "obsolete run") {
+			t.Fatal("the dispatcher did not keep each winning declaration once")
+		}
+		for _, name := range []string{"inspect", "undeclared"} {
+			args := fmt.Sprintf(`{"name":%q,"arguments":{}}`, name)
+			event := fmt.Appendf(
+				nil, `{"type":"response.output_item.done","item":{"type":"function_call",`+
+					`"id":"item-fixture","name":"ops","arguments":%q}}`, args,
+			)
+			result := prepared.newResponseNormalizer().normalize(event)
+			if len(result) != 1 || (name == "inspect" && gjson.GetBytes(result[0], "item.name").String() != name) ||
+				(name != "inspect" && gjson.GetBytes(result[0], "type").String() != "response.failed") {
+				t.Fatalf("folded tool %q restored incorrectly: %q", name, result)
+			}
+		}
+	}
+}
+
+func TestXAIQualifiedToolCollisionsUseFirstWireDeclaration(t *testing.T) {
+	const flat = `{"type":"function","name":"ops__run","description":"flat"}`
+	const namespace = (`{"type":"namespace","name":"ops","tools":[{"type":"function",` +
+		`"name":"run","description":"nested"}]}`)
+	for _, tc := range []struct{ current, history, winner, responseNamespace string }{
+		{flat, namespace, "flat", ""},
+		{namespace, flat, "nested", "ops"},
+	} {
+		t.Run(
+			tc.winner, func(t *testing.T) {
+				payload := fmt.Appendf(
+					nil, `{"tools":[%s,{"type":"x_search"},{"type":"function","name":"x_search"}],`+
+						(`"input":[{"type":"additional_tools","tools":[%s,{"type":"x_search"}]},{`+
+							`"type":"message","role":"user","content":"fixture"}],`)+
+						`"tool_choice":{"type":"function","namespace":"ops","name":"run"}}`, tc.current, tc.history,
+				)
+				prepared, err := newXAIExecutor(&config.Config{}).prepareResponsesRequest(
+					cliproxyexecutor.Request{Model: "grok-4.6", Payload: payload},
+					cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatOpenAIResponse}, false,
+				)
+				if err != nil {
+					t.Fatal(err)
+				}
+				wire := gjson.ParseBytes(prepared.body)
+				if wire.Get("tools.#").Int() != 3 || wire.Get("tools.0.description").Str != tc.winner ||
+					wire.Get("tools.1.type").Str != "x_search" || wire.Get("tools.2.name").Str != "x_search" {
+					t.Fatal(wire.Raw)
+				}
+				if got := wire.Get("tool_choice.name").Str; (got == "ops__run") != (tc.winner == "nested") {
+					t.Fatalf("tool_choice targeted the wrong declaration: %s", wire.Raw)
+				}
+				result := prepared.newResponseNormalizer().
+					normalize([]byte(
+						(`{"type":"response.output_item.done","item":{"type":"function_call","name":"ops__run",` +
+							`"arguments":"{}"}}`)))
+				if len(result) != 1 || gjson.GetBytes(result[0], "item.namespace").Str != tc.responseNamespace {
+					t.Fatalf("response restored the wrong declaration: %s", result)
+				}
+			},
+		)
 	}
 }
 

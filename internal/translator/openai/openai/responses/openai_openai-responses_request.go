@@ -52,9 +52,10 @@ func convertOpenAIResponsesRequestToOpenAIChatCompletions(modelName string, inpu
 	out := []byte(`{"model":"","messages":[],"stream":false}`)
 
 	root := gjson.ParseBytes(rawJSON)
-	toolIdentity := translatorcommon.NewResponsesToolIdentity(rawJSON)
+	toolIdentity := translatorcommon.NewResponsesToolIdentityWithClientSearch(rawJSON)
 	toolNames := responsesChatToolNameMap(toolIdentity, rawJSON)
 	localShell := newResponsesLocalShell(root, toolIdentity, toolNames)
+	toolSearch := newResponsesChatToolSearch(toolIdentity, toolNames, root.Get("input").Array())
 	mapToolName := func(name, namespace string) string {
 		qualified := toolIdentity.ResolveName(name, namespace)
 		if mapped := toolNames[qualified]; mapped != "" {
@@ -204,7 +205,7 @@ func convertOpenAIResponsesRequestToOpenAIChatCompletions(modelName string, inpu
 			appendRegularMessage(message)
 		}
 
-		rawInput := localShell.history(input.Array())
+		rawInput := toolSearch.history(localShell.history(input.Array()), toolIdentity, toolNames)
 		explicitOutputCounts := make(map[string]int)
 		missingOutputIDs := 0
 		for _, item := range rawInput {
@@ -285,9 +286,6 @@ func convertOpenAIResponsesRequestToOpenAIChatCompletions(modelName string, inpu
 			case "message", "":
 				role := item.Get("role").String()
 				isUserTurn := role == "user"
-				if role == "developer" {
-					role = "user"
-				}
 				mergeableAssistantIndex = -1
 				if role != "assistant" {
 					appendPendingReasoningMessage()
@@ -469,8 +467,12 @@ func convertOpenAIResponsesRequestToOpenAIChatCompletions(modelName string, inpu
 						toolCall, "function.arguments",
 						translatorcommon.WrapResponsesCustomToolInput(item.Get("input")),
 					)
-				} else if arguments := item.Get("arguments"); arguments.Exists() {
-					toolCall, _ = sjson.SetBytes(toolCall, "function.arguments", arguments.String())
+				} else {
+					arguments := item.Get("arguments").String()
+					if strings.TrimSpace(arguments) == "" {
+						arguments = `{}`
+					}
+					toolCall, _ = sjson.SetBytes(toolCall, "function.arguments", arguments)
 				}
 				pendingToolCalls = append(pendingToolCalls, toolCall)
 
@@ -529,20 +531,22 @@ func convertOpenAIResponsesRequestToOpenAIChatCompletions(modelName string, inpu
 	}
 
 	// Convert the winning top-level and Responses Lite additional_tools declarations.
-	var chatCompletionsTools []any
+	var chatCompletionsTools [][]byte
 	if localShell.Available {
-		chatCompletionsTools = append(chatCompletionsTools, gjson.ParseBytes(localShell.declaration()).Value())
+		chatCompletionsTools = append(chatCompletionsTools, localShell.declaration())
 	}
 	for _, declaration := range toolIdentity.Declarations() {
-		declaration.QualifiedName = toolNames[declaration.QualifiedName]
-		chatTool, ok := convertResponsesDeclarationToOpenAIChat(declaration)
-		if !ok {
+		if declaration.Kind == translatorcommon.ResponsesClientToolSearch {
+			chatCompletionsTools = append(chatCompletionsTools, toolSearch.declaration)
 			continue
 		}
-		chatCompletionsTools = append(chatCompletionsTools, gjson.ParseBytes(chatTool).Value())
+		declaration.QualifiedName = toolNames[declaration.QualifiedName]
+		if chatTool, ok := convertResponsesDeclarationToOpenAIChat(declaration); ok {
+			chatCompletionsTools = append(chatCompletionsTools, chatTool)
+		}
 	}
 	if len(chatCompletionsTools) > 0 {
-		out, _ = sjson.SetBytes(out, "tools", chatCompletionsTools)
+		out = translatorcommon.SetRawArrayItems(out, "tools", chatCompletionsTools)
 		if parallelToolCalls := root.Get("parallel_tool_calls"); parallelToolCalls.Exists() {
 			out, _ = sjson.SetBytes(out, "parallel_tool_calls", parallelToolCalls.Bool())
 		}
@@ -561,9 +565,15 @@ func convertOpenAIResponsesRequestToOpenAIChatCompletions(modelName string, inpu
 			out, _ = sjson.SetBytes(out, "tool_choice", toolChoice.String())
 		} else if toolChoice.IsObject() {
 			choiceType := strings.TrimSpace(toolChoice.Get("type").String())
+			bridgeName := ""
 			if choiceType == "shell" && localShell.Available {
+				bridgeName = localShell.Name
+			} else if choiceType == "tool_search" && len(toolSearch.declaration) > 0 {
+				bridgeName = toolSearch.name
+			}
+			if bridgeName != "" {
 				choice := []byte(`{"type":"function","function":{"name":""}}`)
-				choice, _ = sjson.SetBytes(choice, "function.name", localShell.Name)
+				choice, _ = sjson.SetBytes(choice, "function.name", bridgeName)
 				out, _ = sjson.SetRawBytes(out, "tool_choice", choice)
 			} else if choiceType == "function" || choiceType == "custom" {
 				name, namespace := responsesToolChoiceName(toolChoice)

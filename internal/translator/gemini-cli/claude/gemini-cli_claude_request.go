@@ -145,25 +145,27 @@ func convertClaudeRequestToCLIChecked(modelName string, inputRawJSON []byte, _ b
 										funcName = strings.Join(toolCallIDs[:len(toolCallIDs)-1], "-")
 									}
 								}
-								result, images := translatorcommon.ClaudeToolResultContent(contentResult.Get("content"))
-								part := []byte(`{"functionResponse":{"name":"","response":{"result":""}}}`)
+								result, media := translatorcommon.ClaudeToolResultContent(contentResult.Get("content"))
+								part := []byte(`{"functionResponse":{"name":"","response":{}}}`)
 								part, _ = sjson.SetBytes(part, "functionResponse.id", toolCallID)
 								part, _ = sjson.SetBytes(
 									part, "functionResponse.name", util.MapSanitizedFunctionName(nameMap, funcName),
 								)
-								part = translatorcommon.SetGeminiFunctionResponseRaw(
-									part, "functionResponse.response.result", result.Raw,
-								)
+								resultPath := "functionResponse.response.result"
+								if contentResult.Get("is_error").Type == gjson.True {
+									resultPath = "functionResponse.response.error"
+								}
+								part = translatorcommon.SetGeminiFunctionResponseRaw(part, resultPath, result.Raw)
 								contentJSON, _ = sjson.SetRawBytes(contentJSON, "parts.-1", part)
-								for _, source := range images {
-									imagePart := []byte(`{"inlineData":{"mime_type":"","data":""}}`)
-									imagePart, _ = sjson.SetBytes(
-										imagePart, "inlineData.mime_type", source.Get("media_type").String(),
+								for _, source := range media {
+									mediaPart := []byte(`{"inlineData":{"mime_type":"","data":""}}`)
+									mediaPart, _ = sjson.SetRawBytes(
+										mediaPart, "inlineData.mime_type", []byte(source.Get("media_type").Raw),
 									)
-									imagePart, _ = sjson.SetBytes(
-										imagePart, "inlineData.data", source.Get("data").String(),
+									mediaPart, _ = sjson.SetRawBytes(
+										mediaPart, "inlineData.data", []byte(source.Get("data").Raw),
 									)
-									contentJSON, _ = sjson.SetRawBytes(contentJSON, "parts.-1", imagePart)
+									contentJSON, _ = sjson.SetRawBytes(contentJSON, "parts.-1", mediaPart)
 								}
 
 							case "image", "document", "container_upload":

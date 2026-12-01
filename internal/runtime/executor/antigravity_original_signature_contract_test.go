@@ -2,6 +2,7 @@ package executor
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -9,12 +10,14 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/cache"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/config"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/logging"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/signature"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/util"
+	cliproxyauth "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/auth"
 	core "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/executor"
 	"github.com/Pyrokine/CLIProxyAPI/v6/sdk/translator"
 	log "github.com/sirupsen/logrus"
@@ -40,7 +43,8 @@ func TestAntigravityOriginalCachedThinkingReachesEveryEntry(t *testing.T) {
 		t.Run(
 			mode, func(t *testing.T) {
 				thinkingText := "original cached thinking for " + t.Name()
-				if !cache.CacheSignatureBestEffort(t.Context(), model, thinkingText, cached) {
+				ctx := antigravityCachedThinkingTestScope(t)
+				if !cache.CacheSignatureBestEffort(ctx, model, thinkingText, cached) {
 					t.Fatal("original fixed cache entry was not stored")
 				}
 				payload := []byte(
@@ -66,6 +70,25 @@ func TestAntigravityOriginalCachedThinkingReachesEveryEntry(t *testing.T) {
 			},
 		)
 	}
+}
+
+func antigravityCachedThinkingCredential(t *testing.T) *cliproxyauth.Auth {
+	return antigravityCountTokensAuth("http://127.0.0.1:1", t.Name())
+}
+
+func antigravityCachedThinkingOptions(stream bool) core.Options {
+	return core.Options{
+		SourceFormat: translator.FormatClaude, ResponseFormat: translator.FormatClaude, Stream: stream,
+		Metadata: map[string]any{core.CallerScopeMetadataKey: "synthetic-downstream-caller"},
+	}
+}
+
+func antigravityCachedThinkingTestScope(t *testing.T) context.Context {
+	execute := NewAntigravityExecutor(&config.Config{})
+	scope := execute.antigravitySignatureScope(
+		t.Context(), antigravityCachedThinkingCredential(t), core.Request{}, antigravityCachedThinkingOptions(false),
+	)
+	return cache.WithSignatureCacheScope(t.Context(), scope, false)
 }
 
 func antigravityCachedThinkingWire(t *testing.T, model string, payload []byte, mode string) []byte {
@@ -101,13 +124,9 @@ func antigravityCachedThinkingWire(t *testing.T, model string, payload []byte, m
 		),
 	)
 	request := core.Request{Model: model, Payload: payload}
-	opts := core.Options{
-		SourceFormat:   translator.FormatClaude,
-		ResponseFormat: translator.FormatClaude,
-		Stream:         mode == "stream",
-	}
+	opts := antigravityCachedThinkingOptions(mode == "stream")
 	execute := NewAntigravityExecutor(&config.Config{})
-	credential := antigravityCountTokensAuth("http://127.0.0.1:1", t.Name())
+	credential := antigravityCachedThinkingCredential(t)
 	var err error
 	switch mode {
 	case "execute":
@@ -147,7 +166,9 @@ func TestAntigravityCAQSCacheFinalConsumer(t *testing.T) {
 					cache.ClearSignatureCache(model)
 					t.Cleanup(func() { cache.ClearSignatureCache(model) })
 					text := "continuation164-cache-" + t.Name()
-					cache.StoreSignature(model, text, prefix+sig)
+					if !cache.CacheSignatureBestEffort(antigravityCachedThinkingTestScope(t), model, text, prefix+sig) {
+						t.Fatal("failed to seed scoped CAQS signature")
+					}
 					body := []byte(`{"max_tokens":4096,"thinking":{"type":"enabled","budget_tokens":1024},` +
 						`"messages":[{"role":"assistant","content":[{"type":"thinking","thinking":""},` +
 						`{"type":"text","text":"previous answer"}]},{"role":"user",` +
@@ -185,15 +206,15 @@ func TestAntigravityCAQSCachePrevalidation(t *testing.T) {
 	sig := syntheticAntigravityCAQS()
 	cache.ClearSignatureCache(model)
 	t.Cleanup(func() { cache.ClearSignatureCache(model) })
-	cache.StoreSignature(model, text, "claude#"+sig)
-	if got := cache.GetCachedSignature(model, text); got != "claude#"+sig {
-		t.Fatalf("stored signature=%q", got)
+	ctx := antigravityCachedThinkingTestScope(t)
+	if !cache.CacheSignatureBestEffort(ctx, model, text, "claude#"+sig) {
+		t.Fatal("failed to seed scoped CAQS signature")
 	}
 	body := []byte(`{"messages":[{"role":"assistant","content":[{"type":"thinking",` +
 		`"thinking":"continuation164-stage-cache-text"},{"type":"text",` +
 		`"text":"visible"}]},{"role":"user","content":"continue"}]}`)
 	before, err := translator.TranslateRequestChecked(
-		t.Context(),
+		ctx,
 		translator.FormatClaude,
 		translator.FormatAntigravity,
 		model,
@@ -206,12 +227,12 @@ func TestAntigravityCAQSCachePrevalidation(t *testing.T) {
 	if !bytes.Contains(before, []byte(sig)) {
 		t.Fatalf("direct registered converter did not recover cached signature: %s", before)
 	}
-	validated, err := validateAntigravityRequestSignatures(t.Context(), model, translator.FormatClaude, body)
+	validated, err := validateAntigravityRequestSignatures(ctx, model, translator.FormatClaude, body)
 	if err != nil {
 		t.Fatal(err)
 	}
 	after, err := translator.TranslateRequestChecked(
-		t.Context(),
+		ctx,
 		translator.FormatClaude,
 		translator.FormatAntigravity,
 		model,
@@ -223,6 +244,133 @@ func TestAntigravityCAQSCachePrevalidation(t *testing.T) {
 	}
 	if !bytes.Contains(after, []byte(sig)) {
 		t.Fatalf("executor prevalidation removed supported cache recovery: %s", validated)
+	}
+}
+
+func TestAntigravitySignatureScopeUsesGrantedIdentity(t *testing.T) {
+	executor := NewAntigravityExecutor(&config.Config{})
+	credential := antigravityCachedThinkingCredential(t)
+	credential.CreatedAt = time.Unix(101, 0)
+	credential.Metadata["refresh_token"] = "fixture-initial-grant"
+	options := antigravityCachedThinkingOptions(false)
+	req := core.Request{}
+	initial := executor.antigravitySignatureScope(t.Context(), credential, req, options)
+	if initial == "" {
+		t.Fatal("selected credential did not bind a cache scope")
+	}
+	rotated := credential.Clone()
+	rotated.Generation++
+	rotated.Metadata["access_token"] = "fixture-new-access"
+	if got := executor.antigravitySignatureScope(t.Context(), rotated, req, options); got != initial {
+		t.Fatal("ordinary access token rotation changed scope")
+	}
+	for _, tc := range []struct {
+		name     string
+		mutate   func(*cliproxyauth.Auth, *core.Options)
+		disabled bool
+	}{
+		{
+			"grant", func(a *cliproxyauth.Auth, _ *core.Options) { a.Metadata["refresh_token"] = "fixture-new-grant" },
+			false,
+		},
+		{"credential", func(a *cliproxyauth.Auth, _ *core.Options) { a.ID = "other-account" }, false},
+		{
+			"recreated", func(a *cliproxyauth.Auth, _ *core.Options) { a.CreatedAt = a.CreatedAt.Add(time.Second) },
+			false,
+		},
+		{"project", func(a *cliproxyauth.Auth, _ *core.Options) { a.Metadata["project_id"] = "other-project" }, false},
+		{
+			"endpoint", func(a *cliproxyauth.Auth, _ *core.Options) {
+				a.Attributes["base_url"] = "https://offline-endpoint.invalid"
+			}, false,
+		},
+		{
+			"proxy", func(a *cliproxyauth.Auth, _ *core.Options) { a.ProxyURL = "http://offline-proxy.invalid:8080" },
+			false,
+		},
+		{
+			"caller",
+			func(_ *cliproxyauth.Auth, o *core.Options) { o.Metadata[core.CallerScopeMetadataKey] = "other-caller" },
+			false,
+		},
+		{"unknown-provider", func(a *cliproxyauth.Auth, _ *core.Options) { a.Provider = "unknown" }, true},
+		{"missing-caller", func(_ *cliproxyauth.Auth, o *core.Options) { o.Metadata = nil }, true},
+		{"disabled", func(a *cliproxyauth.Auth, _ *core.Options) { a.Disabled = true }, true},
+	} {
+		t.Run(
+			tc.name, func(t *testing.T) {
+				auth, opts := credential.Clone(), antigravityCachedThinkingOptions(false)
+				tc.mutate(auth, &opts)
+				if got := executor.antigravitySignatureScope(
+					t.Context(), auth, req, opts,
+				); got == initial || (got == "") != tc.disabled {
+					t.Fatal("changed credential boundary produced an unexpected scope")
+				}
+			},
+		)
+	}
+}
+
+func TestAntigravitySignatureScopeFollowsHomeRefreshSnapshot(t *testing.T) {
+	const model = "claude-opus-5-5-high"
+	const text = "known reasoning"
+	const incoming = ((`{"messages":[{"role":"user","content":"hello"},{` +
+		`"role":"assistant","content":[{"type":"thinking",`) +
+		`"thinking":"known reasoning"},{"type":"text","text":"previous answer"}]},{"role":"user","content":"next"}]}`)
+	sig := syntheticAntigravityCAQS()
+	for _, change := range []string{"same-grant", "changed-grant", "changed-project", "changed-endpoint"} {
+		t.Run(
+			change, func(t *testing.T) {
+				executor := NewAntigravityExecutor(&config.Config{Home: config.HomeConfig{Enabled: true}})
+				auth := antigravityCachedThinkingCredential(t)
+				auth.AssignIndex("fixture-index")
+				auth.Metadata["expired"] = time.Now().Add(-time.Hour).Format(time.RFC3339)
+				auth.Metadata["refresh_token"] = "fixture-initial-grant"
+				refreshed := auth.Clone()
+				refreshed.Metadata["access_token"] = "fixture-new-access"
+				switch change {
+				case "changed-grant":
+					refreshed.Metadata["refresh_token"] = "fixture-new-grant"
+				case "changed-project":
+					refreshed.Metadata["project_id"] = "fixture-new-project"
+				case "changed-endpoint":
+					refreshed.Attributes["base_url"] = "https://offline-endpoint.invalid"
+				}
+				payload, err := json.Marshal(homeRefreshAuthEnvelope{Auth: *refreshed})
+				if err != nil {
+					t.Fatal(err)
+				}
+				home := &testHomeRefreshClient{heartbeat: true, payload: payload}
+				originalHome := currentHomeRefreshClient
+				currentHomeRefreshClient = func() homeRefreshClient { return home }
+				t.Cleanup(func() { currentHomeRefreshClient = originalHome })
+				request := core.Request{Model: model, Payload: []byte(incoming)}
+				opts := antigravityCachedThinkingOptions(false)
+				ctx := t.Context()
+				initialScope := executor.antigravitySignatureScope(ctx, auth, request, opts)
+				if !cache.CacheSignatureBestEffort(
+					cache.WithSignatureCacheScope(ctx, initialScope, false), model, text, sig,
+				) {
+					t.Fatal("failed to seed pre-refresh credential cache")
+				}
+				prepared, err := executor.prepareAntigravitySignedRequest(ctx, auth, &request, opts, model, false)
+				if err != nil || prepared.token != "fixture-new-access" || home.index != "fixture-index" {
+					t.Fatalf("credential refresh did not prepare the translated request: %v", err)
+				}
+				want := ""
+				if change == "same-grant" {
+					want = sig
+				}
+				if got := gjson.GetBytes(
+					prepared.translated, "request.contents.1.parts.0.thoughtSignature",
+				).String(); got != want {
+					t.Fatal("wire request read the wrong credential's cache")
+				}
+				if got, err := cache.GetCachedSignatureRequired(prepared.ctx, model, text); err != nil || got != want {
+					t.Fatalf("response context read the wrong credential's cache: %v", err)
+				}
+			},
+		)
 	}
 }
 

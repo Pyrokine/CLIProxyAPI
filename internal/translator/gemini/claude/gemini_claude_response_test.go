@@ -1035,7 +1035,7 @@ func TestConvertGeminiResponseToClaudeStream_PartlessSafetyClosesMessageWithRefu
 	}
 }
 
-func TestConvertGeminiResponseToClaudeStream_PartlessMalformedFunctionCallClosesMessage(t *testing.T) {
+func TestConvertGeminiResponseToClaudeStream_PartlessMalformedFunctionCallReportsError(t *testing.T) {
 	requestJSON := []byte(`{"model":"claude-opus-5-5","messages":[{"role":"user","content":"hi"}]}`)
 	chunk := []byte(`{
 		"candidates": [{
@@ -1065,25 +1065,8 @@ func TestConvertGeminiResponseToClaudeStream_PartlessMalformedFunctionCallCloses
 	)
 	outputText := string(output)
 
-	if !strings.Contains(outputText, `"type":"message_delta"`) {
-		t.Fatalf("expected message_delta in output:\n%s", outputText)
-	}
-	if !strings.Contains(outputText, `"type":"message_stop"`) {
-		t.Fatalf("expected message_stop in output:\n%s", outputText)
-	}
-
-	var foundDelta bool
-	for line := range strings.SplitSeq(outputText, "\n") {
-		if strings.HasPrefix(line, "data: ") && strings.Contains(line, `"type":"message_delta"`) {
-			foundDelta = true
-			deltaJSON := gjson.Parse(strings.TrimPrefix(line, "data: "))
-			if got := deltaJSON.Get("delta.stop_reason").String(); got != "refusal" {
-				t.Fatalf("stop_reason = %q, want refusal. Payload: %s", got, line)
-			}
-		}
-	}
-	if !foundDelta {
-		t.Fatalf("failed to find message_delta in output:\n%s", outputText)
+	if !strings.Contains(outputText, `"type":"api_error"`) || strings.Contains(outputText, `"type":"message_stop"`) {
+		t.Fatalf("malformed function call completed as a normal message: %s", outputText)
 	}
 }
 
@@ -1146,14 +1129,13 @@ func TestConvertGeminiResponseToClaudeStream_PartlessStopClosesMessageWithEndTur
 	}
 }
 
-func TestConvertGeminiResponseToClaudeNonStream_SafetyAndMalformedFunctionCallRefusal(t *testing.T) {
+func TestConvertGeminiResponseToClaudeNonStream_SafetyRefusal(t *testing.T) {
 	requestJSON := []byte(`{"model":"claude-opus-5-5","messages":[{"role":"user","content":"hi"}]}`)
 	testCases := []struct {
 		finishReason string
 		wantReason   string
 	}{
 		{finishReason: "SAFETY", wantReason: "refusal"},
-		{finishReason: "MALFORMED_FUNCTION_CALL", wantReason: "refusal"},
 		{finishReason: "RECITATION", wantReason: "refusal"},
 		{finishReason: "PROHIBITED_CONTENT", wantReason: "refusal"},
 		{finishReason: "SPII", wantReason: "refusal"},

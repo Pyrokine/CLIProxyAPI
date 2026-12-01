@@ -10,13 +10,14 @@ import (
 
 // GeminiUsage stores validated Gemini token counters across response chunks.
 type GeminiUsage struct {
-	PromptTokens    int64
-	CandidateTokens int64
-	ThoughtTokens   int64
-	TotalTokens     int64
-	CachedTokens    int64
-	HasCachedTokens bool
-	Seen            bool
+	PromptTokens       int64
+	CandidateTokens    int64
+	ThoughtTokens      int64
+	TotalTokens        int64
+	CachedTokens       int64
+	HasCachedTokens    bool
+	HasCandidateTokens bool
+	Seen               bool
 }
 
 // Update 保留各项有效计数，返回本帧的输入、输出和总量是否完整且一致
@@ -27,6 +28,7 @@ func (usage *GeminiUsage) Update(metadata gjson.Result) bool {
 	usage.Seen = true
 	hasPrompt := updateGeminiTokenCount(metadata.Get("promptTokenCount"), &usage.PromptTokens)
 	hasCandidates := updateGeminiTokenCount(metadata.Get("candidatesTokenCount"), &usage.CandidateTokens)
+	usage.HasCandidateTokens = usage.HasCandidateTokens || hasCandidates
 	updateGeminiTokenCount(metadata.Get("thoughtsTokenCount"), &usage.ThoughtTokens)
 	hasTotal := updateGeminiTokenCount(metadata.Get("totalTokenCount"), &usage.TotalTokens)
 	if updateGeminiTokenCount(metadata.Get("cachedContentTokenCount"), &usage.CachedTokens) {

@@ -3,8 +3,61 @@ package chat_completions
 import (
 	"testing"
 
+	sdktranslator "github.com/Pyrokine/CLIProxyAPI/v6/sdk/translator"
 	"github.com/tidwall/gjson"
 )
+
+func TestRegisteredGeminiChatToolResultFollowUp(t *testing.T) {
+	const history = `{"messages":[{"role":"user","content":"start"},
+		{"role":"assistant","tool_calls":[{"type":"function","id":"call_a","function":{"name":"first",` +
+		`"arguments":"{}"}},
+		{"type":"function","id":"call_b","function":{"name":"second","arguments":"{}"}}]},
+		{"role":"tool","tool_call_id":"call_b","content":"B"},
+		{"role":"tool","tool_call_id":"call_a","content":"A"},`
+	const notice = `{"role":"developer","content":"notice"},`
+	const followUp = `{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/png;` +
+		`charset=utf-8;base64,YQ=="}},
+		{"type":"text","text":"follow-up"}]}]}`
+	for _, tt := range []struct {
+		name, between, resultPath string
+		wantParts                 int
+	}{
+		{"same turn", "", "contents.2.parts.2", 4},
+		{"developer boundary", notice, "contents.4.parts.0", 2},
+	} {
+		t.Run(
+			tt.name, func(t *testing.T) {
+				body, err := sdktranslator.TranslateRequestChecked(
+					t.Context(), sdktranslator.FormatOpenAI, sdktranslator.FormatGemini,
+					"gemini-3-flash", []byte(history+tt.between+followUp), true,
+				)
+				toolParts := gjson.GetBytes(body, "contents.2.parts").Array()
+				if err != nil || len(toolParts) != tt.wantParts ||
+					toolParts[0].Get("functionResponse.response.result").String() != "A" ||
+					toolParts[1].Get("functionResponse.response.result").String() != "B" {
+					t.Fatalf("changed tool result turn: %s, err=%v", body, err)
+				}
+				if got := gjson.GetBytes(
+					body, tt.resultPath+".inlineData",
+				); got.Get("mime_type").String() != "image/png" || got.Get("data").String() != "YQ==" {
+					t.Fatalf("lost user media: %s", body)
+				}
+			},
+		)
+	}
+	body, err := sdktranslator.TranslateRequestChecked(
+		t.Context(), sdktranslator.FormatOpenAI, sdktranslator.FormatGemini,
+		"gemini-3-flash",
+		[]byte(
+			history+
+				`{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/png,not-base64"}}]}]}`,
+		),
+		true,
+	)
+	if err == nil || len(body) != 0 {
+		t.Fatalf("media-only invalid user turn was accepted: %s, err=%v", body, err)
+	}
+}
 
 func TestConvertOpenAIRequestToGeminiMapsMaxTokens(t *testing.T) {
 	input := []byte(`{"model":"gemini-3-flash","max_tokens":321,"messages":[{"role":"user","content":"hi"}]}`)
@@ -197,8 +250,8 @@ func TestConvertOpenAIRequestToGeminiPreservesReasoningBeforeVisibleContentAndTo
 
 	result := convertOpenAIRequestToGemini("gemini-3-flash", []byte(inputJSON), true)
 	contents := gjson.GetBytes(result, "contents").Array()
-	if len(contents) != 4 {
-		t.Fatalf("contents length = %d, want 4. Output: %s", len(contents), result)
+	if len(contents) != 3 || contents[2].Get("parts.1.text").String() != "say ok" {
+		t.Fatalf("tool results and their adjacent user text should share a turn: %s", result)
 	}
 	parts := contents[1].Get("parts").Array()
 	if len(parts) != 3 {

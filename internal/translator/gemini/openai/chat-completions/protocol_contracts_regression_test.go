@@ -78,10 +78,16 @@ func TestGeminiChatSDKToolNamesAndCurrentFrameTerminal(t *testing.T) {
 		context.Background(),
 		sdk.FormatGemini, sdk.FormatOpenAI, "gemini-test", original, nil, response, &state,
 	)
-	if len(frames) != 1 || gjson.GetBytes(
+	if len(frames) != 2 || gjson.GetBytes(
 		frames[0], "choices.0.delta.tool_calls.0.function.name",
-	).String() != "send/message" {
-		t.Fatalf("stream original name lost: %s", frames)
+	).String() != "send/message" || gjson.GetBytes(frames[0], "choices.0.finish_reason").Type != gjson.Null {
+		t.Fatalf("tool call must precede its terminal chunk: %s", frames)
+	}
+	if terminal := gjson.ParseBytes(frames[1]); terminal.Get("choices.0.delta").Raw != "{}" ||
+		terminal.Get("choices.0.finish_reason").
+			String() !=
+			"tool_calls" || terminal.Get("usage.total_tokens").Int() != 3 {
+		t.Fatalf("unexpected terminal chunk: %s", frames[1])
 	}
 	state = nil
 	for i, frame := range []string{

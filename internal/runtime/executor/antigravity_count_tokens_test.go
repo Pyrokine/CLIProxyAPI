@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/config"
+	homekv "github.com/Pyrokine/CLIProxyAPI/v6/internal/home"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/util"
 	cliproxyauth "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/executor"
@@ -182,6 +183,86 @@ func TestAntigravityCountTokensResponseFormats(t *testing.T) {
 					t.Fatalf("CountTokens() error = %v", err)
 				}
 				test.assert(t, response.Payload)
+			},
+		)
+	}
+}
+
+type antigravityMissingReplayHome struct{ primaryErrorHome }
+
+func (h *antigravityMissingReplayHome) KVGet(ctx context.Context, key string) ([]byte, bool, error) {
+	value, _, err := h.primaryErrorHome.KVGet(ctx, key)
+	return value, false, err
+}
+
+func TestAntigravityCountTokensDoesNotReserveReplayOnMiss(t *testing.T) {
+	backend := &antigravityMissingReplayHome{primaryErrorHome{t: t}}
+	ctx := homekv.WithClientScope(t.Context(), homekv.ClientScope{Client: backend, ID: t.Name(), Enabled: true})
+	ctx = util.WithRoundTripper(
+		ctx, antigravityCountTokensRoundTripFunc(
+			func(req *http.Request) (*http.Response, error) {
+				if req.URL.Path != antigravityCountTokensPath {
+					t.Errorf("request path = %q", req.URL.Path)
+				}
+				return googlePayloadResponse(req, `{"totalTokens":3}`), nil
+			},
+		),
+	)
+	request := cliproxyexecutor.Request{
+		Model:    "gemini-2.5-flash",
+		Payload:  []byte(`{"request":{"contents":[{"role":"user","parts":[{"text":"fixture"}]}]}}`),
+		Metadata: map[string]any{cliproxyexecutor.ExecutionSessionMetadataKey: t.Name()},
+	}
+	response, err := NewAntigravityExecutor(&config.Config{}).CountTokens(
+		ctx, antigravityCountTokensAuth("https://antigravity.test", t.Name()), request,
+		cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatAntigravity},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gjson.GetBytes(response.Payload, "totalTokens").Int() != 3 {
+		t.Fatalf("count response = %s, want totalTokens=3", response.Payload)
+	}
+	if backend.readKey == "" || backend.casCalls != 0 {
+		t.Fatalf("count did not use the unreserved read: read=%t, writes=%d", backend.readKey != "", backend.casCalls)
+	}
+}
+
+func TestAntigravityCountTokensRequiresBoundedExplicitResult(t *testing.T) {
+	for _, tc := range []struct {
+		name, body string
+		status     int
+	}{
+		{"explicit zero", `{"totalTokens":0}`, http.StatusOK},
+		{"absent count", `{}`, http.StatusBadGateway},
+		{"fractional count", `{"totalTokens":0.5}`, http.StatusBadGateway},
+		{"over limit", `{"totalTokens":0}` + strings.Repeat(" ", 1<<20), http.StatusBadGateway},
+		{"embedded quota", `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED"}}`, http.StatusTooManyRequests},
+	} {
+		t.Run(
+			tc.name, func(t *testing.T) {
+				ctx := util.WithRoundTripper(
+					t.Context(),
+					antigravityCountTokensRoundTripFunc(
+						func(req *http.Request) (*http.Response, error) {
+							return googlePayloadResponse(req, tc.body), nil
+						},
+					),
+				)
+				req := cliproxyexecutor.Request{
+					Model:   "gemini-2.5-flash",
+					Payload: []byte(`{"request":{"contents":[{"role":"user","parts":[{"text":"fixture"}]}]}}`),
+				}
+				opts := cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatAntigravity}
+				auth := antigravityCountTokensAuth("https://antigravity.test", t.Name())
+				response, err := NewAntigravityExecutor(&config.Config{}).CountTokens(ctx, auth, req, opts)
+				if tc.status == http.StatusOK {
+					if err != nil || !gjson.GetBytes(response.Payload, "totalTokens").Exists() {
+						t.Fatalf("explicit zero was not returned: %s, %v", response.Payload, err)
+					}
+				} else if testExecutorStatusCode(err) != tc.status || len(response.Payload) != 0 {
+					t.Fatalf("invalid count returned %s, %v; want status %d", response.Payload, err, tc.status)
+				}
 			},
 		)
 	}

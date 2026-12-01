@@ -4,20 +4,21 @@
 package executor
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"maps"
 	"net/http"
+	"net/url"
+	"slices"
 	"strings"
 	"time"
 
 	vertexauth "github.com/Pyrokine/CLIProxyAPI/v6/internal/auth/vertex"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/config"
+	"github.com/Pyrokine/CLIProxyAPI/v6/internal/registry"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/runtime/executor/helps"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/signature"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/thinking"
@@ -40,8 +41,14 @@ const (
 // isImagenModel checks if the model name is an Imagen image generation model.
 // Imagen models use the :predict action instead of :generateContent.
 func isImagenModel(model string) bool {
-	lowerModel := strings.ToLower(model)
-	return strings.Contains(lowerModel, "imagen")
+	for _, prefix := range []string{"publishers/google/models/", "models/", "google/"} {
+		if id, ok := strings.CutPrefix(model, prefix); ok {
+			model = id
+			break
+		}
+	}
+	info := registry.LookupStaticModelInfoByChannel(model, "vertex")
+	return info != nil && slices.Contains(info.SupportedGenerationMethods, "predict")
 }
 
 // getVertexAction returns the appropriate action for the given model.
@@ -54,6 +61,46 @@ func getVertexAction(model string, isStream bool) string {
 		return "streamGenerateContent"
 	}
 	return "generateContent"
+}
+
+func vertexAPIKeyModelsURL(baseURL, model, action string) (string, error) {
+	base := strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	if base == "" {
+		base = "https://aiplatform.googleapis.com"
+	}
+	endpoint, err := url.Parse(base)
+	if err != nil || endpoint.Host == "" || (endpoint.Scheme != "https" && endpoint.Scheme != "http") ||
+		endpoint.User != nil || endpoint.RawQuery != "" || endpoint.Fragment != "" {
+		return "", fmt.Errorf("vertex executor: invalid API base URL")
+	}
+	publisher := "google"
+	if resources := strings.Split(
+		model, "/",
+	); len(resources) == 4 && resources[0] == "publishers" && resources[2] == "models" {
+		publisher, model = resources[1], resources[3]
+	}
+	if model == "" || publisher == "" || strings.ContainsAny(
+		model+publisher, "/%?#:",
+	) || model == "." || model == ".." || publisher == "." || publisher == ".." {
+		return "", fmt.Errorf("vertex executor: invalid model resource")
+	}
+	path := strings.TrimRight(endpoint.Path, "/")
+	parts := strings.Split(path, "/")
+	if len(parts) >= 3 && parts[len(parts)-3] == "publishers" && parts[len(parts)-1] == "models" {
+		if publisher != "google" && parts[len(parts)-2] != publisher {
+			return "", fmt.Errorf("vertex executor: model resource publisher does not match base URL")
+		}
+	} else {
+		switch parts[len(parts)-1] {
+		case "v1", "v1beta", "v1beta1", "v1alpha1":
+		default:
+			path += "/" + vertexAPIVersion
+		}
+		path += "/publishers/" + publisher + "/models"
+	}
+	endpoint.Path = path + "/" + model + ":" + action
+	endpoint.RawPath = ""
+	return endpoint.String(), nil
 }
 
 func isGeminiStreamTerminalChunk(chunk []byte) bool {
@@ -191,17 +238,44 @@ func convertToImagenRequest(payload []byte) ([]byte, error) {
 	}
 
 	// Extract optional parameters
-	if aspectRatio := gjson.GetBytes(payload, "aspectRatio"); aspectRatio.Exists() {
-		imagenReq["parameters"].(map[string]any)["aspectRatio"] = aspectRatio.String()
+	for _, field := range []string{
+		"aspectRatio", "aspect_ratio", "generationConfig.imageConfig.aspectRatio",
+		"generation_config.image_config.aspect_ratio",
+	} {
+		if ratio := gjson.GetBytes(payload, field); ratio.Type == gjson.String && ratio.Str != "" {
+			imagenReq["parameters"].(map[string]any)["aspectRatio"] = ratio.Str
+			break
+		}
 	}
-	if sampleCount := gjson.GetBytes(payload, "sampleCount"); sampleCount.Exists() {
-		imagenReq["parameters"].(map[string]any)["sampleCount"] = int(sampleCount.Int())
+	for _, field := range []string{
+		"sampleCount", "sample_count", "n", "generationConfig.candidateCount", "generation_config.candidate_count",
+	} {
+		if count := gjson.GetBytes(
+			payload, field,
+		); count.Type == gjson.Number && count.Int() > 0 && count.Float() == float64(count.Int()) {
+			imagenReq["parameters"].(map[string]any)["sampleCount"] = count.Int()
+			break
+		}
 	}
 	if negativePrompt := gjson.GetBytes(payload, "negativePrompt"); negativePrompt.Exists() {
 		imagenReq["instances"].([]map[string]any)[0]["negativePrompt"] = negativePrompt.String()
 	}
 
 	return json.Marshal(imagenReq)
+}
+
+func convertVertexImagenOutput(data []byte, model string) ([]byte, error) {
+	if !json.Valid(data) || !gjson.GetBytes(data, "predictions").IsArray() {
+		return nil, geminiAbnormalOutputError("invalid Imagen prediction response")
+	}
+	converted := convertImagenToGeminiResponse(data, model)
+	if visible, _ := inspectGeminiOutput(converted); !visible {
+		return nil, geminiAbnormalOutputError("no Imagen prediction")
+	}
+	if observed := gjson.GetBytes(data, "usageMetadata"); observed.IsObject() {
+		return sjson.SetRawBytes(converted, "usageMetadata", []byte(observed.Raw))
+	}
+	return converted, nil
 }
 
 // GeminiVertexExecutor sends requests to Vertex AI Gemini endpoints using service account credentials.
@@ -265,6 +339,28 @@ func (e *GeminiVertexExecutor) prepareVertexGeminiBody(
 	baseModel string,
 	isStream bool,
 ) (*vertexGeminiBody, error) {
+	action, _ := req.Metadata["action"].(string)
+	if isImagenModel(baseModel) && action != "countTokens" {
+		body, err := convertToImagenRequest(req.Payload)
+		if err != nil {
+			return nil, err
+		}
+		original := body
+		if len(opts.OriginalRequest) > 0 && !bytes.Equal(req.Payload, opts.OriginalRequest) {
+			original, err = convertToImagenRequest(opts.OriginalRequest)
+			if err != nil {
+				return nil, err
+			}
+		}
+		body = applyPayloadConfigWithRequest(
+			e.cfg, baseModel, sdktranslator.FormatGemini.String(), opts.SourceFormat.String(),
+			"", body, original, payloadRequestedModel(opts, req.Model), payloadRequestPath(opts), opts.Headers,
+			e.Identifier(),
+		)
+		return &vertexGeminiBody{
+			responseFormat: cliproxyexecutor.ResponseFormatOrSource(opts), to: sdktranslator.FormatGemini, body: body,
+		}, nil
+	}
 	from := opts.SourceFormat
 	to := sdktranslator.FromString("gemini")
 
@@ -302,6 +398,7 @@ func (e *GeminiVertexExecutor) prepareVertexGeminiBody(
 		body, _ = sjson.DeleteBytes(body, "generationConfig")
 		body, _ = sjson.DeleteBytes(body, "safetySettings")
 	} else {
+		body = helps.DropGeminiTrailingThoughtOnlyContent(body, "contents")
 		body = helps.EnsureGeminiTrailingUserContent(body, "contents")
 	}
 	body, _ = sjson.DeleteBytes(body, "session_id")
@@ -373,20 +470,24 @@ func (e *GeminiVertexExecutor) Execute(
 	if opts.SourceFormat == sdktranslator.FormatInteractions && isNativeVertexInteractionsAuth(auth) {
 		return (&GeminiExecutor{cfg: e.cfg, identifier: e.Identifier()}).executeInteractions(ctx, auth, req, opts)
 	}
-	// Try API key authentication first
-	apiKey, baseURL := vertexAPICreds(auth)
-
-	// If no API key found, fall back to service account authentication
-	if apiKey == "" {
-		projectID, location, saJSON, errCreds := vertexCreds(auth)
-		if errCreds != nil {
-			return resp, errCreds
-		}
-		return e.executeWithServiceAccount(ctx, auth, req, opts, projectID, location, saJSON)
+	model, openAPI, errRoute := VertexModelRoute(e.cfg, auth, req, opts)
+	if errRoute != nil {
+		reporter := newUsageReporter(ctx, e, thinking.ParseSuffix(req.Model).ModelName, auth)
+		reporter.trackFailure(ctx, &errRoute)
+		return resp, errRoute
 	}
-
-	// Use API key authentication
-	return e.executeWithAPIKey(ctx, auth, req, opts, apiKey, baseURL)
+	if openAPI {
+		selected, errAuth := e.vertexOpenAPIAuth(ctx, auth)
+		if errAuth != nil {
+			reporter := newUsageReporter(ctx, e, thinking.ParseSuffix(req.Model).ModelName, auth)
+			reporter.trackFailure(ctx, &errAuth)
+			return resp, errAuth
+		}
+		req.Model = model
+		return NewOpenAICompatExecutor(e.Identifier(), e.cfg).Execute(ctx, selected, req, opts)
+	}
+	req.Model = model
+	return e.executeGemini(ctx, auth, req, opts)
 }
 
 // ExecuteStream performs a streaming request to the Vertex AI API.
@@ -403,6 +504,23 @@ func (e *GeminiVertexExecutor) ExecuteStream(
 	if opts.SourceFormat == sdktranslator.FormatInteractions && isNativeVertexInteractionsAuth(auth) {
 		return (&GeminiExecutor{cfg: e.cfg, identifier: e.Identifier()}).executeInteractionsStream(ctx, auth, req, opts)
 	}
+	model, openAPI, errRoute := VertexModelRoute(e.cfg, auth, req, opts)
+	if errRoute != nil {
+		reporter := newUsageReporter(ctx, e, thinking.ParseSuffix(req.Model).ModelName, auth)
+		reporter.trackFailure(ctx, &errRoute)
+		return nil, errRoute
+	}
+	if openAPI {
+		selected, errAuth := e.vertexOpenAPIAuth(ctx, auth)
+		if errAuth != nil {
+			reporter := newUsageReporter(ctx, e, thinking.ParseSuffix(req.Model).ModelName, auth)
+			reporter.trackFailure(ctx, &errAuth)
+			return nil, errAuth
+		}
+		req.Model = model
+		return NewOpenAICompatExecutor(e.Identifier(), e.cfg).ExecuteStream(ctx, selected, req, opts)
+	}
+	req.Model = model
 	// Try API key authentication first
 	apiKey, baseURL := vertexAPICreds(auth)
 
@@ -426,6 +544,14 @@ func (e *GeminiVertexExecutor) CountTokens(
 	req cliproxyexecutor.Request,
 	opts cliproxyexecutor.Options,
 ) (cliproxyexecutor.Response, error) {
+	model, openAPI, errRoute := VertexModelRoute(e.cfg, auth, req, opts)
+	if errRoute != nil {
+		return cliproxyexecutor.Response{}, errRoute
+	}
+	req.Model = model
+	if openAPI {
+		return NewOpenAICompatExecutor(e.Identifier(), e.cfg).CountTokens(ctx, auth, req, opts)
+	}
 	countMetadata := make(map[string]any, len(req.Metadata)+1)
 	maps.Copy(countMetadata, req.Metadata)
 	countMetadata["action"] = "countTokens"
@@ -455,145 +581,22 @@ func (e *GeminiVertexExecutor) Refresh(ctx context.Context, auth *cliproxyauth.A
 	return auth, nil
 }
 
-// executeWithServiceAccount handles authentication using service account credentials.
-// This method contains the original service account authentication logic.
-func (e *GeminiVertexExecutor) executeWithServiceAccount(
+func (e *GeminiVertexExecutor) executeGemini(
 	ctx context.Context,
 	auth *cliproxyauth.Auth,
 	req cliproxyexecutor.Request,
 	opts cliproxyexecutor.Options,
-	projectID, location string,
-	saJSON []byte,
 ) (resp cliproxyexecutor.Response, err error) {
-	baseModel := thinking.ParseSuffix(req.Model).ModelName
-
-	reporter := newUsageReporter(ctx, e, baseModel, auth)
-	ctx = reporter.withContext(ctx)
-	defer reporter.trackFailure(ctx, &err)
-
-	var body []byte
-	var from sdktranslator.Format
-	var to sdktranslator.Format
-
-	// Handle Imagen models with special request format
-	if isImagenModel(baseModel) {
-		imagenBody, errImagen := convertToImagenRequest(req.Payload)
-		if errImagen != nil {
-			return resp, errImagen
-		}
-		originalImagen := bytes.Clone(imagenBody)
-		if len(opts.OriginalRequest) > 0 && !bytes.Equal(opts.OriginalRequest, req.Payload) {
-			originalImagen, _ = convertToImagenRequest(opts.OriginalRequest)
-		}
-		body, _ = sjson.DeleteBytes(imagenBody, "session_id")
-		body = applyPayloadConfigWithRequest(
-			e.cfg, baseModel, sdktranslator.FormatGemini.String(),
-			opts.SourceFormat.String(), "", body, originalImagen, payloadRequestedModel(opts, req.Model),
-			payloadRequestPath(opts), opts.Headers, e.Identifier(),
-		)
-		from = cliproxyexecutor.ResponseFormatOrSource(opts)
-		to = sdktranslator.FromString("gemini")
-	} else {
-		// Standard Gemini translation flow
-		prepared, errPrep := e.prepareVertexGeminiBody(ctx, req, opts, baseModel, false)
-		if errPrep != nil {
-			return resp, errPrep
-		}
-		body = prepared.body
-		from = prepared.responseFormat
-		to = prepared.to
-	}
-
-	action := getVertexAction(baseModel, false)
-	if req.Metadata != nil {
-		if a, _ := req.Metadata["action"].(string); a == "countTokens" {
-			action = "countTokens"
+	apiKey, baseURL := vertexAPICreds(auth)
+	var projectID, location string
+	var saJSON []byte
+	if apiKey == "" {
+		projectID, location, saJSON, err = vertexCreds(auth)
+		if err != nil {
+			return resp, err
 		}
 	}
-	baseURL := vertexBaseURL(location)
-	url := fmt.Sprintf(
-		"%s/%s/projects/%s/locations/%s/publishers/google/models/%s:%s", baseURL, vertexAPIVersion, projectID, location,
-		baseModel, action,
-	)
-	if action != "countTokens" {
-		url += geminiAltQuery(opts.Alt, false)
-	}
-	reporter.setTranslatedReasoningEffort(body, to.String())
 
-	httpReq, errNewReq := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
-	if errNewReq != nil {
-		return resp, errNewReq
-	}
-	httpReq.Header.Set("Content-Type", "application/json")
-	if token, errTok := vertexAccessToken(ctx, e.cfg, auth, saJSON); errTok == nil && token != "" {
-		util.ApplyCredentialHeader(httpReq, "Authorization", "Bearer "+token)
-	} else if errTok != nil {
-		log.Errorf("vertex executor: access token error: %v", errTok)
-		return resp, statusErr{code: 500, msg: "internal server error"}
-	}
-	applyGeminiHeaders(httpReq, auth, opts.Headers)
-
-	recordUpstreamRequest(ctx, e.cfg, url, httpReq.Header.Clone(), body, e.Identifier(), auth)
-
-	httpClient := newProxyAwareHTTPClient(ctx, e.cfg, auth, 0)
-	httpResp, errDo := httpClient.Do(httpReq)
-	if errDo != nil {
-		recordAPIResponseError(ctx, e.cfg, errDo, httpResp)
-		return resp, errDo
-	}
-	defer func() {
-		if errClose := httpResp.Body.Close(); errClose != nil {
-			log.Errorf("vertex executor: close response body error: %v", errClose)
-		}
-	}()
-	recordAPIResponseMetadata(ctx, e.cfg, httpResp.StatusCode, httpResp.Header.Clone(), httpResp)
-	if httpResp.StatusCode < 200 || httpResp.StatusCode >= 300 {
-		b, _ := io.ReadAll(io.LimitReader(httpResp.Body, 50<<20))
-		appendAPIResponseChunk(ctx, e.cfg, b)
-		logWithRequestID(ctx).Debugf(
-			"request error, error status: %d, error message: %s", httpResp.StatusCode,
-			summarizeErrorBody(httpResp.Header.Get("Content-Type"), b),
-		)
-		err = newUpstreamStatusErr(httpResp.StatusCode, b, httpResp.Header)
-		return resp, err
-	}
-	data, errRead := io.ReadAll(io.LimitReader(httpResp.Body, 50<<20))
-	if errRead != nil {
-		errRead = markResponseStarted(errRead)
-		recordAPIResponseError(ctx, e.cfg, errRead)
-		return resp, errRead
-	}
-	appendAPIResponseChunk(ctx, e.cfg, data)
-	observeResponseTokenEvent(ctx, data)
-	reporter.observeResponseModel(data)
-
-	// For Imagen models, convert response to Gemini format before translation
-	// This ensures Imagen responses use the same format as gemini-3-pro-image-preview
-	if isImagenModel(baseModel) {
-		data = convertImagenToGeminiResponse(data, baseModel)
-	}
-
-	// Standard Gemini translation (works for both Gemini and converted Imagen responses)
-	var param any
-	out := sdktranslator.TranslateNonStream(ctx, to, from, req.Model, opts.OriginalRequest, body, data, &param)
-	if errTranslate := geminiResponseError(&param, out); errTranslate != nil {
-		recordAPIResponseError(ctx, e.cfg, errTranslate)
-		reporter.publishFailureWithDetail(ctx, parseGeminiUsage(data), errTranslate)
-		return resp, errTranslate
-	}
-	reporter.publish(ctx, parseGeminiUsage(data))
-	resp = cliproxyexecutor.Response{Payload: out, Headers: httpResp.Header.Clone()}
-	return resp, nil
-}
-
-// executeWithAPIKey handles authentication using API key credentials.
-func (e *GeminiVertexExecutor) executeWithAPIKey(
-	ctx context.Context,
-	auth *cliproxyauth.Auth,
-	req cliproxyexecutor.Request,
-	opts cliproxyexecutor.Options,
-	apiKey, baseURL string,
-) (resp cliproxyexecutor.Response, err error) {
 	baseModel := thinking.ParseSuffix(req.Model).ModelName
 
 	reporter := newUsageReporter(ctx, e, baseModel, auth)
@@ -604,38 +607,45 @@ func (e *GeminiVertexExecutor) executeWithAPIKey(
 	if errPrep != nil {
 		return resp, errPrep
 	}
-	from := prepared.responseFormat
-	to := prepared.to
-	body := prepared.body
+	body, from, to := prepared.body, prepared.responseFormat, prepared.to
 
 	action := getVertexAction(baseModel, false)
-	if req.Metadata != nil {
-		if a, _ := req.Metadata["action"].(string); a == "countTokens" {
-			action = "countTokens"
+	if override, _ := req.Metadata["action"].(string); override == "countTokens" {
+		action = "countTokens"
+	}
+	var endpoint string
+	if apiKey != "" {
+		endpoint, err = vertexAPIKeyModelsURL(baseURL, baseModel, action)
+		if err != nil {
+			return resp, statusErr{code: http.StatusBadRequest, msg: err.Error(), requestScoped: true}
 		}
+	} else {
+		endpoint = fmt.Sprintf(
+			"%s/%s/projects/%s/locations/%s/publishers/google/models/%s:%s",
+			vertexBaseURL(location), vertexAPIVersion, projectID, location, baseModel, action,
+		)
 	}
-
-	// For API key auth, use simpler URL format without project/location
-	if baseURL == "" {
-		baseURL = "https://aiplatform.googleapis.com"
-	}
-	url := fmt.Sprintf("%s/%s/publishers/google/models/%s:%s", baseURL, vertexAPIVersion, baseModel, action)
 	if action != "countTokens" {
-		url += geminiAltQuery(opts.Alt, false)
+		endpoint += geminiAltQuery(opts.Alt, false)
 	}
 	reporter.setTranslatedReasoningEffort(body, to.String())
 
-	httpReq, errNewReq := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
+	httpReq, errNewReq := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
 	if errNewReq != nil {
 		return resp, errNewReq
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
 	if apiKey != "" {
 		util.ApplyCredentialHeader(httpReq, "X-Goog-Api-Key", apiKey)
+	} else if token, errTok := vertexAccessToken(ctx, e.cfg, auth, saJSON); errTok == nil && token != "" {
+		util.ApplyCredentialHeader(httpReq, "Authorization", "Bearer "+token)
+	} else if errTok != nil {
+		log.Errorf("vertex executor: access token error: %v", errTok)
+		return resp, statusErr{code: http.StatusInternalServerError, msg: "internal server error"}
 	}
 	applyGeminiHeaders(httpReq, auth, opts.Headers)
 
-	recordUpstreamRequest(ctx, e.cfg, url, httpReq.Header.Clone(), body, e.Identifier(), auth)
+	recordUpstreamRequest(ctx, e.cfg, endpoint, httpReq.Header.Clone(), body, e.Identifier(), auth)
 
 	httpClient := newProxyAwareHTTPClient(ctx, e.cfg, auth, 0)
 	httpResp, errDo := httpClient.Do(httpReq)
@@ -650,14 +660,7 @@ func (e *GeminiVertexExecutor) executeWithAPIKey(
 	}()
 	recordAPIResponseMetadata(ctx, e.cfg, httpResp.StatusCode, httpResp.Header.Clone(), httpResp)
 	if httpResp.StatusCode < 200 || httpResp.StatusCode >= 300 {
-		b, _ := io.ReadAll(io.LimitReader(httpResp.Body, 50<<20))
-		appendAPIResponseChunk(ctx, e.cfg, b)
-		logWithRequestID(ctx).Debugf(
-			"request error, error status: %d, error message: %s", httpResp.StatusCode,
-			summarizeErrorBody(httpResp.Header.Get("Content-Type"), b),
-		)
-		err = newUpstreamStatusErr(httpResp.StatusCode, b, httpResp.Header)
-		return resp, err
+		return resp, readGeminiHTTPError(ctx, e.cfg, httpResp)
 	}
 	data, errRead := io.ReadAll(io.LimitReader(httpResp.Body, 50<<20))
 	if errRead != nil {
@@ -668,6 +671,26 @@ func (e *GeminiVertexExecutor) executeWithAPIKey(
 	appendAPIResponseChunk(ctx, e.cfg, data)
 	observeResponseTokenEvent(ctx, data)
 	reporter.observeResponseModel(data)
+
+	if action == "predict" {
+		if err = geminiAcceptedResponseError(data, httpResp.Header); err != nil {
+			recordAPIResponseError(ctx, e.cfg, err)
+			reporter.publishFailureWithDetail(ctx, parseGeminiUsage(data), err)
+			return resp, err
+		}
+		data, err = convertVertexImagenOutput(data, baseModel)
+		if err != nil {
+			recordAPIResponseError(ctx, e.cfg, err)
+			return resp, err
+		}
+	}
+
+	// Standard Gemini translation (works for both Gemini and converted Imagen responses)
+	if errOutput := checkGeminiAbnormalOutput(data); errOutput != nil {
+		recordAPIResponseError(ctx, e.cfg, errOutput)
+		reporter.publishFailureWithDetail(ctx, parseGeminiUsage(data), errOutput)
+		return resp, errOutput
+	}
 	var param any
 	out := sdktranslator.TranslateNonStream(ctx, to, from, req.Model, opts.OriginalRequest, body, data, &param)
 	if errTranslate := geminiResponseError(&param, out); errTranslate != nil {
@@ -705,17 +728,17 @@ func (e *GeminiVertexExecutor) executeStreamWithServiceAccount(
 
 	action := getVertexAction(baseModel, true)
 	baseURL := vertexBaseURL(location)
-	url := fmt.Sprintf(
+	endpoint := fmt.Sprintf(
 		"%s/%s/projects/%s/locations/%s/publishers/google/models/%s:%s", baseURL, vertexAPIVersion, projectID, location,
 		baseModel, action,
 	)
 	// Imagen models don't support streaming, skip SSE params
 	if !isImagenModel(baseModel) {
-		url += geminiAltQuery(opts.Alt, true)
+		endpoint += geminiAltQuery(opts.Alt, true)
 	}
 	reporter.setTranslatedReasoningEffort(body, to.String())
 
-	httpReq, errNewReq := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
+	httpReq, errNewReq := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
 	if errNewReq != nil {
 		return nil, errNewReq
 	}
@@ -728,10 +751,20 @@ func (e *GeminiVertexExecutor) executeStreamWithServiceAccount(
 	}
 	applyGeminiHeaders(httpReq, auth, opts.Headers)
 
-	recordUpstreamRequest(ctx, e.cfg, url, httpReq.Header.Clone(), body, e.Identifier(), auth)
+	recordUpstreamRequest(ctx, e.cfg, endpoint, httpReq.Header.Clone(), body, e.Identifier(), auth)
 
-	return e.handleVertexStreamResponse(
-		ctx, newProxyAwareHTTPClient(ctx, e.cfg, auth, 0), httpReq, to, from, req, opts, body, reporter,
+	return handleGeminiStreamResponse(
+		ctx,
+		e.cfg,
+		e.Identifier(),
+		newProxyAwareHTTPClient(ctx, e.cfg, auth, 0),
+		httpReq,
+		to,
+		from,
+		req,
+		opts,
+		body,
+		reporter,
 	)
 }
 func (e *GeminiVertexExecutor) executeStreamWithAPIKey(
@@ -756,18 +789,17 @@ func (e *GeminiVertexExecutor) executeStreamWithAPIKey(
 	body := prepared.body
 
 	action := getVertexAction(baseModel, true)
-	// For API key auth, use simpler URL format without project/location
-	if baseURL == "" {
-		baseURL = "https://aiplatform.googleapis.com"
+	endpoint, errRoute := vertexAPIKeyModelsURL(baseURL, baseModel, action)
+	if errRoute != nil {
+		return nil, statusErr{code: http.StatusBadRequest, msg: errRoute.Error(), requestScoped: true}
 	}
-	url := fmt.Sprintf("%s/%s/publishers/google/models/%s:%s", baseURL, vertexAPIVersion, baseModel, action)
 	// Imagen models don't support streaming, skip SSE params
 	if !isImagenModel(baseModel) {
-		url += geminiAltQuery(opts.Alt, true)
+		endpoint += geminiAltQuery(opts.Alt, true)
 	}
 	reporter.setTranslatedReasoningEffort(body, to.String())
 
-	httpReq, errNewReq := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
+	httpReq, errNewReq := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
 	if errNewReq != nil {
 		return nil, errNewReq
 	}
@@ -777,156 +809,21 @@ func (e *GeminiVertexExecutor) executeStreamWithAPIKey(
 	}
 	applyGeminiHeaders(httpReq, auth, opts.Headers)
 
-	recordUpstreamRequest(ctx, e.cfg, url, httpReq.Header.Clone(), body, e.Identifier(), auth)
+	recordUpstreamRequest(ctx, e.cfg, endpoint, httpReq.Header.Clone(), body, e.Identifier(), auth)
 
-	return e.handleVertexStreamResponse(
-		ctx, newProxyAwareHTTPClient(ctx, e.cfg, auth, 0), httpReq, to, from, req, opts, body, reporter,
+	return handleGeminiStreamResponse(
+		ctx,
+		e.cfg,
+		e.Identifier(),
+		newProxyAwareHTTPClient(ctx, e.cfg, auth, 0),
+		httpReq,
+		to,
+		from,
+		req,
+		opts,
+		body,
+		reporter,
 	)
-}
-
-// handleVertexStreamResponse sends the HTTP request and processes the streaming response.
-func (e *GeminiVertexExecutor) handleVertexStreamResponse(
-	ctx context.Context,
-	httpClient *http.Client,
-	httpReq *http.Request,
-	to, from sdktranslator.Format,
-	req cliproxyexecutor.Request,
-	opts cliproxyexecutor.Options,
-	body []byte,
-	reporter *usageReporter,
-) (*cliproxyexecutor.StreamResult, error) {
-	httpResp, errDo := httpClient.Do(httpReq)
-	if errDo != nil {
-		recordAPIResponseError(ctx, e.cfg, errDo, httpResp)
-		return nil, errDo
-	}
-	recordAPIResponseMetadata(ctx, e.cfg, httpResp.StatusCode, httpResp.Header.Clone(), httpResp)
-	if httpResp.StatusCode < 200 || httpResp.StatusCode >= 300 {
-		b, _ := io.ReadAll(io.LimitReader(httpResp.Body, 50<<20))
-		appendAPIResponseChunk(ctx, e.cfg, b)
-		logWithRequestID(ctx).Debugf(
-			"request error, error status: %d, error message: %s", httpResp.StatusCode,
-			summarizeErrorBody(httpResp.Header.Get("Content-Type"), b),
-		)
-		if errClose := httpResp.Body.Close(); errClose != nil {
-			log.Errorf("vertex executor: close response body error: %v", errClose)
-		}
-		return nil, newUpstreamStatusErr(httpResp.StatusCode, b, httpResp.Header)
-	}
-
-	out := make(chan cliproxyexecutor.StreamChunk)
-	go func() {
-		defer close(out)
-		var streamUsage streamUsageBuffer
-		terminalDelivered := false
-		streamError := func(scanner *bufio.Scanner) error {
-			err := scannerOrContextError(ctx, scanner)
-			if terminalDelivered && errors.Is(err, context.Canceled) {
-				return nil
-			}
-			return err
-		}
-		defer func() {
-			if errStream := streamError(nil); errStream != nil {
-				recordAPIResponseError(ctx, e.cfg, errStream)
-				reporter.publishFailureWithDetail(ctx, streamUsage.detail, errStream)
-				return
-			}
-			publishCtx := ctx
-			if terminalDelivered {
-				publishCtx = context.WithoutCancel(ctx)
-			}
-			streamUsage.publish(publishCtx, reporter)
-			reporter.ensurePublished(publishCtx)
-		}()
-		defer func() {
-			if errClose := httpResp.Body.Close(); errClose != nil {
-				log.Errorf("vertex executor: close response body error: %v", errClose)
-			}
-		}()
-		scanner := bufio.NewScanner(httpResp.Body)
-		scanner.Buffer(nil, streamScannerBuffer)
-		var param any
-		inputTokensHandled := opts.SourceFormat != sdktranslator.FormatClaude || from != sdktranslator.FormatClaude
-		receivedResponse := false
-		for scanner.Scan() {
-			line := scanner.Bytes()
-			appendAPIResponseChunk(ctx, e.cfg, line)
-			observeResponseTokenEvent(ctx, line)
-			reporter.observeResponseModel(line)
-			streamUsage.observeGeminiStream(line)
-			payload := jsonPayload(line)
-			if len(payload) == 0 {
-				continue
-			}
-			if bytes.Equal(bytes.TrimSpace(payload), []byte("[DONE]")) {
-				break
-			}
-			receivedResponse = true
-			lines := sdktranslator.TranslateStream(
-				ctx, to, from, req.Model, opts.OriginalRequest, body, bytes.Clone(line), &param,
-			)
-			lines = estimateClaudeStreamInputTokens(ctx, lines, opts.OriginalRequest, &inputTokensHandled)
-			for i := range lines {
-				if !sendStreamChunk(ctx, out, cliproxyexecutor.StreamChunk{Payload: lines[i]}) {
-					if errStream := streamError(scanner); errStream != nil {
-						recordAPIResponseError(ctx, e.cfg, errStream)
-						reporter.publishFailureWithDetail(ctx, streamUsage.detail, errStream)
-					}
-					return
-				}
-				if isGeminiStreamTerminalChunk(lines[i]) {
-					terminalDelivered = true
-				}
-			}
-			if errTranslate := geminiResponseError(&param, lines...); errTranslate != nil {
-				recordAPIResponseError(ctx, e.cfg, errTranslate)
-				reporter.publishFailureWithDetail(ctx, streamUsage.detail, errTranslate)
-				_ = sendStreamChunk(ctx, out, cliproxyexecutor.StreamChunk{Err: errTranslate})
-				return
-			}
-		}
-		if errScan := streamError(scanner); errScan != nil {
-			recordAPIResponseError(ctx, e.cfg, errScan)
-			reporter.publishFailureWithDetail(ctx, streamUsage.detail, errScan)
-			_ = sendStreamChunk(ctx, out, cliproxyexecutor.StreamChunk{Err: errScan})
-			return
-		}
-		if !receivedResponse {
-			errEmpty := markResponseStarted(
-				statusErr{
-					code: http.StatusBadGateway, msg: "gemini executor: empty upstream stream",
-				},
-			)
-			recordAPIResponseError(ctx, e.cfg, errEmpty)
-			reporter.publishFailureWithDetail(ctx, streamUsage.detail, errEmpty)
-			_ = sendStreamChunk(ctx, out, cliproxyexecutor.StreamChunk{Err: errEmpty})
-			return
-		}
-		lines := sdktranslator.TranslateStream(
-			ctx, to, from, req.Model, opts.OriginalRequest, body, []byte("[DONE]"), &param,
-		)
-		lines = estimateClaudeStreamInputTokens(ctx, lines, opts.OriginalRequest, &inputTokensHandled)
-		for i := range lines {
-			if !sendStreamChunk(ctx, out, cliproxyexecutor.StreamChunk{Payload: lines[i]}) {
-				if errStream := streamError(scanner); errStream != nil {
-					recordAPIResponseError(ctx, e.cfg, errStream)
-					reporter.publishFailureWithDetail(ctx, streamUsage.detail, errStream)
-				}
-				return
-			}
-			if isGeminiStreamTerminalChunk(lines[i]) {
-				terminalDelivered = true
-			}
-		}
-		if errTranslate := geminiResponseError(&param, lines...); errTranslate != nil {
-			recordAPIResponseError(ctx, e.cfg, errTranslate)
-			reporter.publishFailureWithDetail(ctx, streamUsage.detail, errTranslate)
-			_ = sendStreamChunk(ctx, out, cliproxyexecutor.StreamChunk{Err: errTranslate})
-			return
-		}
-	}()
-	return &cliproxyexecutor.StreamResult{Headers: httpResp.Header.Clone(), Chunks: out}, nil
 }
 
 // countTokensWithServiceAccount counts tokens using service account credentials.
@@ -949,12 +846,12 @@ func (e *GeminiVertexExecutor) countTokensWithServiceAccount(
 	respCtx := util.WithAlt(ctx, opts.Alt)
 
 	baseURL := vertexBaseURL(location)
-	url := fmt.Sprintf(
+	endpoint := fmt.Sprintf(
 		"%s/%s/projects/%s/locations/%s/publishers/google/models/%s:%s", baseURL, vertexAPIVersion, projectID, location,
 		baseModel, "countTokens",
 	)
 
-	httpReq, errNewReq := http.NewRequestWithContext(respCtx, http.MethodPost, url, bytes.NewReader(translatedReq))
+	httpReq, errNewReq := http.NewRequestWithContext(respCtx, http.MethodPost, endpoint, bytes.NewReader(translatedReq))
 	if errNewReq != nil {
 		return cliproxyexecutor.Response{}, errNewReq
 	}
@@ -967,7 +864,7 @@ func (e *GeminiVertexExecutor) countTokensWithServiceAccount(
 	}
 	applyGeminiHeaders(httpReq, auth, opts.Headers)
 
-	recordUpstreamRequest(ctx, e.cfg, url, httpReq.Header.Clone(), translatedReq, e.Identifier(), auth)
+	recordUpstreamRequest(ctx, e.cfg, endpoint, httpReq.Header.Clone(), translatedReq, e.Identifier(), auth)
 
 	httpClient := newProxyAwareHTTPClient(ctx, e.cfg, auth, 0)
 	httpResp, errDo := httpClient.Do(httpReq)
@@ -982,13 +879,7 @@ func (e *GeminiVertexExecutor) countTokensWithServiceAccount(
 	}()
 	recordAPIResponseMetadata(ctx, e.cfg, httpResp.StatusCode, httpResp.Header.Clone(), httpResp)
 	if httpResp.StatusCode < 200 || httpResp.StatusCode >= 300 {
-		b, _ := io.ReadAll(io.LimitReader(httpResp.Body, 50<<20))
-		appendAPIResponseChunk(ctx, e.cfg, b)
-		logWithRequestID(ctx).Debugf(
-			"request error, error status: %d, error message: %s", httpResp.StatusCode,
-			summarizeErrorBody(httpResp.Header.Get("Content-Type"), b),
-		)
-		return cliproxyexecutor.Response{}, newUpstreamStatusErr(httpResp.StatusCode, b, httpResp.Header)
+		return cliproxyexecutor.Response{}, readGeminiHTTPError(ctx, e.cfg, httpResp)
 	}
 	data, errRead := io.ReadAll(io.LimitReader(httpResp.Body, 50<<20))
 	if errRead != nil {
@@ -997,7 +888,10 @@ func (e *GeminiVertexExecutor) countTokensWithServiceAccount(
 		return cliproxyexecutor.Response{}, errRead
 	}
 	appendAPIResponseChunk(ctx, e.cfg, data)
-	count := gjson.GetBytes(data, "totalTokens").Int()
+	count, errCount := checkedGeminiTokenCount(ctx, e.cfg, data, httpResp.Header)
+	if errCount != nil {
+		return cliproxyexecutor.Response{}, errCount
+	}
 	out := sdktranslator.TranslateTokenCount(ctx, to, from, count, data)
 	return cliproxyexecutor.Response{Payload: out, Headers: httpResp.Header.Clone()}, nil
 }
@@ -1020,13 +914,14 @@ func (e *GeminiVertexExecutor) countTokensWithAPIKey(
 	translatedReq := prepared.body
 	respCtx := util.WithAlt(ctx, opts.Alt)
 
-	// For API key auth, use simpler URL format without project/location
-	if baseURL == "" {
-		baseURL = "https://aiplatform.googleapis.com"
+	endpoint, errRoute := vertexAPIKeyModelsURL(baseURL, baseModel, "countTokens")
+	if errRoute != nil {
+		return cliproxyexecutor.Response{}, statusErr{
+			code: http.StatusBadRequest, msg: errRoute.Error(), requestScoped: true,
+		}
 	}
-	url := fmt.Sprintf("%s/%s/publishers/google/models/%s:%s", baseURL, vertexAPIVersion, baseModel, "countTokens")
 
-	httpReq, errNewReq := http.NewRequestWithContext(respCtx, http.MethodPost, url, bytes.NewReader(translatedReq))
+	httpReq, errNewReq := http.NewRequestWithContext(respCtx, http.MethodPost, endpoint, bytes.NewReader(translatedReq))
 	if errNewReq != nil {
 		return cliproxyexecutor.Response{}, errNewReq
 	}
@@ -1036,7 +931,7 @@ func (e *GeminiVertexExecutor) countTokensWithAPIKey(
 	}
 	applyGeminiHeaders(httpReq, auth, opts.Headers)
 
-	recordUpstreamRequest(ctx, e.cfg, url, httpReq.Header.Clone(), translatedReq, e.Identifier(), auth)
+	recordUpstreamRequest(ctx, e.cfg, endpoint, httpReq.Header.Clone(), translatedReq, e.Identifier(), auth)
 
 	httpClient := newProxyAwareHTTPClient(ctx, e.cfg, auth, 0)
 	httpResp, errDo := httpClient.Do(httpReq)
@@ -1051,13 +946,7 @@ func (e *GeminiVertexExecutor) countTokensWithAPIKey(
 	}()
 	recordAPIResponseMetadata(ctx, e.cfg, httpResp.StatusCode, httpResp.Header.Clone(), httpResp)
 	if httpResp.StatusCode < 200 || httpResp.StatusCode >= 300 {
-		b, _ := io.ReadAll(io.LimitReader(httpResp.Body, 50<<20))
-		appendAPIResponseChunk(ctx, e.cfg, b)
-		logWithRequestID(ctx).Debugf(
-			"request error, error status: %d, error message: %s", httpResp.StatusCode,
-			summarizeErrorBody(httpResp.Header.Get("Content-Type"), b),
-		)
-		return cliproxyexecutor.Response{}, newUpstreamStatusErr(httpResp.StatusCode, b, httpResp.Header)
+		return cliproxyexecutor.Response{}, readGeminiHTTPError(ctx, e.cfg, httpResp)
 	}
 	data, errRead := io.ReadAll(io.LimitReader(httpResp.Body, 50<<20))
 	if errRead != nil {
@@ -1066,7 +955,10 @@ func (e *GeminiVertexExecutor) countTokensWithAPIKey(
 		return cliproxyexecutor.Response{}, errRead
 	}
 	appendAPIResponseChunk(ctx, e.cfg, data)
-	count := gjson.GetBytes(data, "totalTokens").Int()
+	count, errCount := checkedGeminiTokenCount(ctx, e.cfg, data, httpResp.Header)
+	if errCount != nil {
+		return cliproxyexecutor.Response{}, errCount
+	}
 	out := sdktranslator.TranslateTokenCount(ctx, to, from, count, data)
 	return cliproxyexecutor.Response{Payload: out, Headers: httpResp.Header.Clone()}, nil
 }
@@ -1132,10 +1024,14 @@ func vertexAPICreds(a *cliproxyauth.Auth) (apiKey, baseURL string) {
 }
 
 func vertexBaseURL(location string) string {
-	if location == "global" {
+	switch location {
+	case "global":
 		return "https://aiplatform.googleapis.com"
+	case "us", "eu":
+		return "https://aiplatform." + location + ".rep.googleapis.com"
+	default:
+		return "https://" + location + "-aiplatform.googleapis.com"
 	}
-	return "https://" + location + "-aiplatform.googleapis.com"
 }
 
 func vertexAccessToken(ctx context.Context, cfg *config.Config, auth *cliproxyauth.Auth, saJSON []byte) (

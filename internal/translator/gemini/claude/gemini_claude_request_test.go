@@ -14,7 +14,12 @@ import (
 func TestConvertClaudeRequestToGeminiCleansToolSchema(t *testing.T) {
 	inputJSON := []byte(`{
 		"model": "claude-3-5-sonnet",
-		"messages": [{"role": "user", "content": "hi"}],
+		"messages": [
+			{"role": "system", "content": [
+				{"type": "tool_addition", "tool": {"type": "tool_reference", "name": "1 search/tool"}}
+			]},
+			{"role": "user", "content": "hi"}
+		],
 		"tools": [
 			{
 				"name": "1 search/tool",
@@ -912,9 +917,9 @@ func TestConvertClaudeRequestToGemini_StructuredToolResult(t *testing.T) {
 	if got := fr.Get("response.result.text").String(); got != "alpha" {
 		t.Fatalf("expected structured result text 'alpha', got result=%s", fr.Get("response.result").Raw)
 	}
-	// 图片通过独立 inline_data part 传递
-	img := gjson.GetBytes(output, "contents.1.parts.1.inline_data")
-	if got := img.Get("mime_type").String(); got != "image/png" {
+	// 工具结果中的图片沿原调用返回
+	img := fr.Get("parts.0.inlineData")
+	if got := img.Get("mimeType").String(); got != "image/png" {
 		t.Fatalf("expected image mime type 'image/png', got '%s'", got)
 	}
 	if got := img.Get("data").String(); got != "aGVsbG8=" {

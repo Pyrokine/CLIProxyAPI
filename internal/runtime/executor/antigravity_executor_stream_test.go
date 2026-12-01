@@ -90,7 +90,7 @@ func executeAntigravityTestStream(
 	t.Helper()
 
 	payload := []byte(`{"request":{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}}`)
-	if format == sdktranslator.FormatOpenAI {
+	if format == sdktranslator.FormatOpenAI || format == sdktranslator.FormatClaude {
 		payload = []byte(
 			`{"model":"claude-sonnet-4-6","messages":[{"role":"user","content":"hi"}],"stream":true}`,
 		)
@@ -354,6 +354,37 @@ func TestAntigravityExecuteStreamPreservesTerminalMetadataAndEmitsDone(t *testin
 	}
 	if chunks[1].Err != nil || !bytes.Equal(chunks[1].Payload, []byte("[DONE]")) {
 		t.Fatalf("done chunk = %#v, want [DONE]", chunks[1])
+	}
+}
+
+func TestAntigravityFilterFinishIsNotOverwrittenByUsageTail(t *testing.T) {
+	const filter = `{"response":{"candidates":[{"finishReason":"SAFETY"}]}}`
+	const usageTail = `{"response":{"usageMetadata":{"promptTokenCount":7,"totalTokenCount":7}}}`
+	const stop = `{"response":{"candidates":[{"finishReason":"STOP"}]}}`
+	ctx, records := xaiOutcomeContext(t)
+	body := io.NopCloser(strings.NewReader("data: " + filter + "\n\ndata: " + usageTail + "\n\ndata: " + stop + "\n\n"))
+	result := executeAntigravityTestStream(t, ctx, body, sdktranslator.FormatAntigravity)
+	var visible strings.Builder
+	for chunk := range result.Chunks {
+		if chunk.Err != nil {
+			t.Fatal(chunk.Err)
+		}
+		visible.Write(chunk.Payload)
+	}
+	if strings.Count(visible.String(), `"finishReason":"SAFETY"`) != 1 || strings.Contains(
+		visible.String(), `"finishReason":"STOP"`,
+	) {
+		t.Fatalf("unexpected filter result: %s", visible.String())
+	}
+	if observed := records(); len(observed) != 1 || observed[0].Failed || observed[0].Detail.TotalTokens != 7 {
+		t.Fatalf("lost observed usage: %+v", observed)
+	}
+	aggregate, err := NewAntigravityExecutor(
+		nil,
+	).convertStreamToNonStream([]byte(filter + "\n" + usageTail + "\n" + stop + "\n"))
+	if err != nil || gjson.GetBytes(aggregate, "response.candidates.0.finishReason").Str != "SAFETY" ||
+		gjson.GetBytes(aggregate, "response.usageMetadata.totalTokenCount").Int() != 7 {
+		t.Fatalf("unexpected aggregate: %s %v", aggregate, err)
 	}
 }
 
@@ -812,6 +843,49 @@ func TestAntigravityExecuteStreamReadErrorAfterTerminalStillFails(t *testing.T) 
 	}
 }
 
+func TestAntigravityClaudeMalformedCallKeepsDeliveredTextAndFailureUsage(t *testing.T) {
+	plugin := &captureUsagePlugin{records: make(chan usage.Record, 2)}
+	registerTestUsagePlugin(t, plugin)
+	body := io.NopCloser(
+		strings.NewReader(
+			`data: {"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"partial"}]}}]}}` + "\n\n" +
+				`data: {"response":{"candidates":[{"finishReason":"MALFORMED_FUNCTION_CALL"}],"usageMetadata":` +
+				`{"promptTokenCount":3,"candidatesTokenCount":2,"totalTokenCount":5}}}` + "\n\n",
+		),
+	)
+	chunks := collectAntigravityTestStream(
+		t, executeAntigravityTestStream(t, t.Context(), body, sdktranslator.FormatClaude),
+	)
+	var payload strings.Builder
+	var failure error
+	for _, chunk := range chunks {
+		payload.Write(chunk.Payload)
+		if chunk.Err != nil {
+			failure = chunk.Err
+		}
+	}
+	output := payload.String()
+	if !strings.Contains(output, "partial") || strings.Count(output, "event: error\n") != 1 ||
+		strings.Contains(output, "event: message_stop") || strings.Contains(output, `"stop_reason":"end_turn"`) {
+		t.Fatalf("stream lost its partial text or reported a successful terminal: %s", output)
+	}
+	var dispositionErr cliproxyexecutor.ExecutionDispositionError
+	if !errors.As(
+		failure, &dispositionErr,
+	) || dispositionErr.ExecutionDisposition().RetryDirective != cliproxyexecutor.RetryDirectiveNoRetry {
+		t.Fatalf("failure should stop redispatch: %v", failure)
+	}
+	select {
+	case record := <-plugin.records:
+		if !record.Failed || record.Detail.InputTokens != 3 || record.Detail.OutputTokens != 2 ||
+			record.Detail.TotalTokens != 5 {
+			t.Fatalf("malformed call should retain its failed usage: %+v", record)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for failed usage record")
+	}
+}
+
 func TestAntigravityExecuteStreamRejectsEOFWithoutTerminalEvent(t *testing.T) {
 	body := io.NopCloser(
 		strings.NewReader(
@@ -825,9 +899,14 @@ func TestAntigravityExecuteStreamRejectsEOFWithoutTerminalEvent(t *testing.T) {
 	if len(chunks) != 2 {
 		t.Fatalf("stream chunk count = %d, want payload plus incomplete error", len(chunks))
 	}
-	var status statusErr
-	if !errors.As(chunks[1].Err, &status) || status.code != http.StatusBadGateway {
-		t.Fatalf("terminal error = %#v, want status 502", chunks[1].Err)
+	var truncated interface {
+		StatusCode() int
+		IsStreamTruncated() bool
+	}
+	if !errors.As(
+		chunks[1].Err, &truncated,
+	) || truncated.StatusCode() != http.StatusBadGateway || !truncated.IsStreamTruncated() {
+		t.Fatalf("terminal error = %#v, want status 502 and truncation", chunks[1].Err)
 	}
 	for _, chunk := range chunks {
 		if bytes.Contains(chunk.Payload, []byte("[DONE]")) {

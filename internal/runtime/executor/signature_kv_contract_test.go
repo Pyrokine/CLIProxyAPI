@@ -3,7 +3,9 @@ package executor
 import (
 	"context"
 	"errors"
+	"io"
 	"net/http"
+	"strings"
 	"testing"
 
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/cache"
@@ -15,6 +17,7 @@ import (
 	cliproxyauth "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/auth"
 	core "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/executor"
 	"github.com/Pyrokine/CLIProxyAPI/v6/sdk/translator"
+	"github.com/tidwall/gjson"
 )
 
 type signatureKVFailure struct {
@@ -35,6 +38,67 @@ func (c *signatureKVFailure) RPopAuth(context.Context, string, string, http.Head
 }
 func (c *signatureKVFailure) GetRefreshAuth(context.Context, string, string) ([]byte, error) {
 	return nil, c.err
+}
+
+type antigravitySignatureReadProbe struct {
+	home.KVClient
+	key, signature string
+	reads          int
+}
+
+func (*antigravitySignatureReadProbe) Enabled() bool     { return true }
+func (*antigravitySignatureReadProbe) HeartbeatOK() bool { return true }
+func (c *antigravitySignatureReadProbe) KVGet(_ context.Context, key string) ([]byte, bool, error) {
+	c.reads++
+	return []byte(c.signature), key == c.key, nil
+}
+
+func TestAntigravitySignatureCountUsesReadOnlyHomeScope(t *testing.T) {
+	const model = "claude-opus-5-5-high"
+	const text = "cached reasoning"
+	payload := []byte(
+		(`{"messages":[{"role":"user","content":"test"},{"role":"assistant","content":[{"type":"thinking",` +
+			`"thinking":"cached reasoning"},{"type":"text","text":"answer"}]},{"role":"user","content":"next"}]}`),
+	)
+	executor := NewAntigravityExecutor(&config.Config{})
+	auth := antigravityCachedThinkingCredential(t)
+	opts := antigravityCachedThinkingOptions(false)
+	req := core.Request{Model: model, Payload: payload}
+	probe := &antigravitySignatureReadProbe{signature: syntheticAntigravityCAQS()}
+	ctx := home.WithClientScope(t.Context(), home.ClientScope{Client: probe, ID: t.Name(), Enabled: true})
+	ctx = util.WithRoundTripper(
+		ctx, claudeContractTransport(
+			func(req *http.Request) (*http.Response, error) {
+				data, err := io.ReadAll(req.Body)
+				if err != nil {
+					return nil, err
+				}
+				if req.URL.Path != antigravityCountTokensPath || gjson.GetBytes(
+					data, "request.contents.1.parts.0.thoughtSignature",
+				).String() != probe.signature {
+					return nil, errors.New("tracked signature did not reach the token-count request")
+				}
+				return &http.Response{
+					StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{"totalTokens":3}`)), Request: req,
+				}, nil
+			},
+		),
+	)
+	scope := executor.antigravitySignatureScope(ctx, auth, req, opts)
+	probe.key = "cpa:signature-scope:" + home.HashKeyPart(
+		t.Name(),
+	) + ":" + home.HashKeyPart(
+		scope,
+	) + ":claude:" + home.HashKeyPart(
+		text,
+	)
+	resp, err := executor.CountTokens(ctx, auth, req, opts)
+	if err != nil {
+		t.Fatalf("CountTokens failed after %d reads: %v", probe.reads, err)
+	}
+	if probe.reads != 1 || gjson.GetBytes(resp.Payload, "input_tokens").Int() != 3 {
+		t.Fatalf("count = %s, reads = %d", resp.Payload, probe.reads)
+	}
 }
 
 func TestSignatureHomePreparationFailurePreservesManagerCredentialState(t *testing.T) {

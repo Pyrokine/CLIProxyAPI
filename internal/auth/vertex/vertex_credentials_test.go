@@ -12,6 +12,8 @@ func TestNormalizeLocation(t *testing.T) {
 	for _, tc := range []struct{ input, want string }{
 		{"", DefaultLocation},
 		{" global ", "global"},
+		{" us ", "us"},
+		{"EU", "eu"},
 		{"asia-southeast1", "asia-southeast1"},
 		{"europe-west12", "europe-west12"},
 		{"northamerica-northeast2", "northamerica-northeast2"},

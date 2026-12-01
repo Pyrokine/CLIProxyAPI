@@ -280,44 +280,55 @@ func TestC09RequiredXAIWebsocketRejectsMissingActiveConnection(t *testing.T) {
 }
 
 func TestC09XAICompactedTranscriptReplaysOnceAcrossReset(t *testing.T) {
-	store := &xaiWebsocketIDStateStore{sessions: make(map[string]*xaiWebsocketIDState)}
-	state := store.get("c09-xai-compact-reset")
+	state := &xaiWebsocketIDState{}
 	if err := state.replaceTranscriptWithItems(
 		[]byte(`{"type":"compaction","encrypted_content":"compact-state"}`),
 	); err != nil {
 		t.Fatalf("replaceTranscriptWithItems() error = %v", err)
 	}
-	state.mapDownstreamToUpstream("resp-compact", "")
 
 	appendPayload := []byte(
 		`{"type":"response.append","model":"grok-4.3","input":[{"type":"message","id":"msg-2"}]}`,
 	)
-	mapper := newXAIWebsocketRequestIDMapper(store, "c09-xai-compact-reset", appendPayload)
-	upstream, err := mapper.upstreamRequestPayload(appendPayload)
+	mapper := newXAIWebsocketRequestIDMapper(state, appendPayload)
+	upstream, err := mapper.upstreamRequestPayload(appendPayload, "response.append")
 	if err != nil {
 		t.Fatalf("upstreamRequestPayload() error = %v", err)
 	}
 	input := gjson.GetBytes(upstream, "input").Array()
 	if len(input) != 2 || input[0].Get("type").String() != "compaction" ||
-		input[1].Get("id").String() != "msg-2" {
+		input[1].Get("id").String() != "msg-2" || !mapper.prependedTranscript {
 		t.Fatalf("post-compact append input = %s", gjson.GetBytes(upstream, "input").Raw)
 	}
-	if !mapper.replayedCompactedTranscript {
-		t.Fatal("post-compact append did not mark replayed compact transcript")
+	terminal := []byte(
+		`{"type":"response.completed","response":{"id":"resp-2","output":[{"type":"message","id":"out-2"}]}}`,
+	)
+	mapper.downstreamResponsePayload(terminal)
+	commit, err := mapper.prepareTranscriptTurn(upstream, terminal, true)
+	if err != nil || commit == nil {
+		t.Fatalf("prepareTranscriptTurn() produced commit = %t, error = %v", commit != nil, err)
 	}
-	if err := mapper.recordTranscriptTurn(
-		upstream,
-		[]byte(`{"type":"response.completed","response":{"id":"resp-2","output":[{"type":"message","id":"out-2"}]}}`),
-		true,
-	); err != nil {
-		t.Fatalf("recordTranscriptTurn() error = %v", err)
+	unconfirmed := newXAIWebsocketRequestIDMapper(state, appendPayload)
+	if _, err := unconfirmed.upstreamRequestPayload(
+		appendPayload, "response.append",
+	); err != nil || !unconfirmed.prependedTranscript {
+		t.Fatalf(
+			"unconfirmed turn consumed the replay: prepended = %t, error = %v", unconfirmed.prependedTranscript, err,
+		)
+	}
+	commit()
+	confirmed := newXAIWebsocketRequestIDMapper(state, appendPayload)
+	if next, err := confirmed.upstreamRequestPayload(
+		appendPayload, "response.append",
+	); err != nil || confirmed.prependedTranscript {
+		t.Fatalf("confirmed turn replayed stale compact transcript: %s, error = %v", next, err)
 	}
 
 	resetPayload := []byte(
 		`{"type":"response.create","model":"grok-4.3","input":[{"type":"message","id":"msg-3"}]}`,
 	)
-	resetMapper := newXAIWebsocketRequestIDMapper(store, "c09-xai-compact-reset", resetPayload)
-	reset, err := resetMapper.upstreamRequestPayload(resetPayload)
+	resetMapper := newXAIWebsocketRequestIDMapper(state, resetPayload)
+	reset, err := resetMapper.upstreamRequestPayload(resetPayload, "response.create")
 	if err != nil {
 		t.Fatalf("reset upstreamRequestPayload() error = %v", err)
 	}

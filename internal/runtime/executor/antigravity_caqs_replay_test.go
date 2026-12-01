@@ -83,16 +83,19 @@ func TestAntigravityCAQSTwoTurnReplayWithLocalTransport(t *testing.T) {
 					),
 				)
 				auth := &cliproxyauth.Auth{
-					ID: "caqs-two-turn-test", Attributes: map[string]string{"base_url": "https://antigravity.test"},
+					ID: t.Name(), Provider: "antigravity",
+					Attributes: map[string]string{"base_url": "https://antigravity.test"},
 					Metadata: map[string]any{
-						"access_token": "local-test-token", "project_id": "local-project",
-						"expired": time.Now().Add(time.Hour).Format(time.RFC3339),
+						"access_token": "local-test-token", "refresh_token": "fixture-refresh-grant",
+						"project_id": "local-project",
+						"expired":    time.Now().Add(time.Hour).Format(time.RFC3339),
 					},
 				}
 				executor := NewAntigravityExecutor(&config.Config{})
 				opts := cliproxyexecutor.Options{
 					SourceFormat: sdktranslator.FormatClaude, ResponseFormat: sdktranslator.FormatClaude,
-					Stream: streaming,
+					Stream:   streaming,
+					Metadata: map[string]any{cliproxyexecutor.CallerScopeMetadataKey: "fixture-caller"},
 				}
 				call := func(payload []byte) []byte {
 					t.Helper()
@@ -162,6 +165,27 @@ func TestAntigravityCAQSTwoTurnReplayWithLocalTransport(t *testing.T) {
 					parts[0].Get("text").String() != "checked calculation" ||
 					parts[0].Get("thoughtSignature").String() != sig {
 					t.Fatalf("second turn lost Q reasoning or changed signature: %s", upstream)
+				}
+				unsigned, err := sjson.DeleteBytes(second, "messages.1.content.0.signature")
+				if err != nil {
+					t.Fatal(err)
+				}
+				auth = auth.Clone()
+				auth.Generation++
+				auth.Metadata["access_token"] = "fixture-rotated-access"
+				call(unsigned)
+				if got := gjson.GetBytes(
+					<-requests, "request.contents.1.parts.0.thoughtSignature",
+				).String(); got != sig {
+					t.Fatal("response signature was not recovered after same-grant access token rotation")
+				}
+				auth = auth.Clone()
+				auth.Metadata["refresh_token"] = "fixture-different-grant"
+				call(unsigned)
+				if part := gjson.GetBytes(
+					<-requests, "request.contents.1.parts.0",
+				); part.Get("thoughtSignature").Exists() || part.Get("text").String() != "34113" {
+					t.Fatalf("different grant should carry the visible answer only: %s", part.Raw)
 				}
 			},
 		)

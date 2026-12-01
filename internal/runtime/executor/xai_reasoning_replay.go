@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"fmt"
 	"slices"
@@ -47,7 +48,7 @@ func applyXAIReasoningReplayCache(
 	items, ok, err := internalcache.GetXAIReasoningReplayItemsRequired(ctx, scope.modelName, scope.sessionKey)
 	if err != nil {
 		log.WithContext(ctx).Warnf("xai reasoning replay cache read failed: %v", err)
-		return body, scope
+		return body, xaiReasoningReplayScope{}
 	}
 	if !ok {
 		return body, scope
@@ -244,19 +245,31 @@ func xaiReasoningReplayEnabledForSource(from sdktranslator.Format) bool {
 }
 
 func xaiInputHasReasoningEncryptedContent(inputItems []gjson.Result, encryptedContent string) bool {
-	if encryptedContent == "" {
+	key := xaiReasoningSignatureKey(encryptedContent)
+	if len(key) == 0 {
 		return false
 	}
 	for _, item := range inputItems {
 		if strings.TrimSpace(item.Get("type").String()) != "reasoning" {
 			continue
 		}
-		inputEncryptedContent := item.Get("encrypted_content")
-		if inputEncryptedContent.Type == gjson.String && inputEncryptedContent.String() == encryptedContent {
+		if proof := item.Get("encrypted_content"); proof.Type == gjson.String &&
+			(proof.Str == encryptedContent || bytes.Equal(xaiReasoningSignatureKey(proof.Str), key)) {
 			return true
 		}
 	}
 	return false
+}
+
+func xaiReasoningSignatureKey(proof string) []byte {
+	if _, err := signature.InspectGrokEncryptedContent(proof); err != nil {
+		return nil
+	}
+	key, err := base64.RawStdEncoding.DecodeString(proof)
+	if err != nil {
+		return nil
+	}
+	return key
 }
 
 func filterXAIReasoningReplayItemsForInput(body []byte, items [][]byte) [][]byte {

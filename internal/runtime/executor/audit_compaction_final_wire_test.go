@@ -169,7 +169,7 @@ func TestAuditCompactionBindsAfterNativePayloadPreparation(t *testing.T) {
 			t.Context(), antigravityCompactionContextKey{},
 			antigravityCompactionRequestContext{scope: &scope, summary: summary},
 		)
-		wire, err := executor.prepareAntigravityRequestPayload(
+		wire, _, err := executor.prepareAntigravityRequestPayload(
 			ctx,
 			auth,
 			req,
@@ -202,7 +202,7 @@ func TestAuditSequentialCompactionRetainsReplayModelAuthority(t *testing.T) {
 			replayModel: "previous-capsule-model",
 		},
 	)
-	if _, err := executor.prepareAntigravityRequestPayload(
+	if _, _, err := executor.prepareAntigravityRequestPayload(
 		ctx, auth, req, opts,
 		[]byte(`{"request":{"contents":[{"role":"user","parts":[{"text":"previous summary"}]}]}}`), nil,
 	); err == nil {

@@ -31,6 +31,7 @@ type interactionsToResponsesStreamState struct {
 	ToolIdentity       *translatorcommon.ResponsesToolIdentity
 	PatchTools         map[string]bool
 	ReasoningDone      map[int]bool
+	DevinReasoning     translatorcommon.DevinResponsesReasoning
 	Err                error
 }
 
@@ -77,7 +78,7 @@ type responsesToInteractionsStreamState struct {
 }
 
 func convertInteractionsResponseToOpenAIResponses(
-	_ context.Context,
+	ctx context.Context,
 	modelName string,
 	originalRequestRawJSON, requestRawJSON, rawJSON []byte,
 	param *any,
@@ -87,7 +88,9 @@ func convertInteractionsResponseToOpenAIResponses(
 		param = &local
 	}
 	if *param == nil {
-		*param = &interactionsToResponsesStreamState{}
+		*param = &interactionsToResponsesStreamState{
+			DevinReasoning: translatorcommon.DevinResponsesReasoningFromContext(ctx),
+		}
 	}
 	st := (*param).(*interactionsToResponsesStreamState)
 	if st.Err != nil {
@@ -143,7 +146,7 @@ func convertInteractionsResponseToOpenAIResponses(
 }
 
 func convertInteractionsResponseToOpenAIResponsesNonStream(
-	_ context.Context,
+	ctx context.Context,
 	modelName string,
 	originalRequestRawJSON, _, rawJSON []byte,
 	param *any,
@@ -163,7 +166,9 @@ func convertInteractionsResponseToOpenAIResponsesNonStream(
 	out, _ = sjson.SetBytes(
 		out,
 		"id",
-		firstNonEmpty(root.Get("id").String(), root.Get("interaction.id").String()),
+		translatorcommon.ResponseID(
+			firstNonEmpty(root.Get("id").String(), root.Get("interaction.id").String()), "resp_",
+		),
 	)
 	model := responseModel(modelName, root)
 	signatureModel := firstNonEmpty(root.Get("interaction.model").String(), root.Get("model").String(), model)
@@ -177,10 +182,18 @@ func convertInteractionsResponseToOpenAIResponsesNonStream(
 		steps = root.Get("interaction.steps")
 	}
 	forAntigravity := isAntigravityModel(model)
+	devinReasoning := translatorcommon.DevinResponsesReasoningFromContext(ctx)
 	steps.ForEach(
 		func(_, step gjson.Result) bool {
-			if item, ok := interactionsStepToResponsesOutput(step, signatureModel, forAntigravity); ok {
+			if item, ok := interactionsStepToResponsesOutput(
+				step, signatureModel, forAntigravity, devinReasoning.Validate,
+			); ok {
 				item = restoreInteractionsResponseTool(item, identity, "")
+				if devinReasoning.Remember != nil && interactionTerminalStatus(root) == "completed" {
+					if raw := gjson.GetBytes(item, "encrypted_content").String(); raw != "" {
+						devinReasoning.Remember(raw)
+					}
+				}
 				out, _ = sjson.SetRawBytes(out, "output.-1", item)
 			}
 			return true
@@ -566,6 +579,7 @@ func interactionsStepToResponsesOutput(
 	step gjson.Result,
 	modelName string,
 	forAntigravity bool,
+	validateDevin func(string, string) string,
 ) ([]byte, bool) {
 	switch step.Get("type").String() {
 	case "model_output":
@@ -591,7 +605,7 @@ func interactionsStepToResponsesOutput(
 		return item, true
 	case "thought":
 		item := []byte(`{"type":"reasoning","status":"completed","summary":[]}`)
-		if signature := interactionsThoughtSignature(step, modelName); signature != "" {
+		if signature := interactionsThoughtSignature(step, modelName, validateDevin); signature != "" {
 			item, _ = sjson.SetBytes(item, "encrypted_content", signature)
 		}
 		for _, text := range interactionsContentTexts(step.Get("content")) {
@@ -620,7 +634,11 @@ func responsesCreatedEvent(
 			`[]}}`),
 	)
 	payload, _ = sjson.SetBytes(payload, "sequence_number", nextResponsesSeq(st))
-	st.ID = firstNonEmpty(root.Get("interaction.id").String(), root.Get("id").String(), st.ID)
+	st.ID = translatorcommon.ResponseID(
+		firstNonEmpty(
+			st.ID, root.Get("interaction.id").String(), root.Get("id").String(),
+		), "resp_",
+	)
 	payload, _ = sjson.SetBytes(payload, "response.id", st.ID)
 	if environmentID := interactionEnvironmentID(root); environmentID != "" {
 		st.EnvironmentID = environmentID
@@ -704,7 +722,9 @@ func interactionsStepStartToResponses(
 			emitResponsesEvent("response.content_part.added", part),
 		}
 	case "thought":
-		if signature := interactionsThoughtSignature(step, firstNonEmpty(st.Model, modelName)); signature != "" {
+		if signature := interactionsThoughtSignature(
+			step, firstNonEmpty(st.Model, modelName), st.DevinReasoning.Validate,
+		); signature != "" {
 			st.ReasoningEncrypted[index] = signature
 		}
 		added := []byte((`{"type":"response.output_item.added","output_index":0,"item":{"id":"","type":"` +
@@ -792,7 +812,7 @@ func interactionsStepDeltaToResponses(root gjson.Result, st *interactionsToRespo
 			responsesReasoningSummaryEvent("response.reasoning_summary_text.delta", index, text, st),
 		}
 	case "thought_signature":
-		if signature := interactionsThoughtSignature(delta, st.Model); signature != "" {
+		if signature := interactionsThoughtSignature(delta, st.Model, st.DevinReasoning.Validate); signature != "" {
 			st.ReasoningEncrypted[index] = signature
 		}
 		return nil
@@ -1042,9 +1062,10 @@ func responsesCompletedEvent(
 	payload, _ = sjson.SetBytes(payload, "type", eventType)
 	payload, _ = sjson.SetBytes(payload, "sequence_number", nextResponsesSeq(st))
 	interaction := root.Get("interaction")
-	payload, _ = sjson.SetBytes(
-		payload, "response.id", firstNonEmpty(interaction.Get("id").String(), root.Get("id").String()),
+	st.ID = translatorcommon.ResponseID(
+		firstNonEmpty(st.ID, interaction.Get("id").String(), root.Get("id").String()), "resp_",
 	)
+	payload, _ = sjson.SetBytes(payload, "response.id", st.ID)
 	payload, _ = sjson.SetBytes(payload, "response.status", status)
 	st.Model = firstNonEmpty(interaction.Get("model").String(), root.Get("model").String(), st.Model, modelName)
 	payload, _ = sjson.SetBytes(
@@ -1058,6 +1079,11 @@ func responsesCompletedEvent(
 		payload, _ = sjson.SetBytes(payload, "response.environment_id", environmentID)
 	}
 	payload = setResponsesCompletedOutput(payload, st)
+	if st.DevinReasoning.Remember != nil && status == "completed" {
+		for _, raw := range st.ReasoningEncrypted {
+			st.DevinReasoning.Remember(raw)
+		}
+	}
 	payload = setResponsesUsageFromInteractions(
 		payload,
 		"response.usage",
@@ -1071,13 +1097,11 @@ func responsesFailedEvent(modelName string, root gjson.Result, st *interactionsT
 	payload := []byte((`{"type":"response.failed","response":{"id":"","object":"response","status":"failed","` +
 		`model":"","output":[],"error":{"type":"server_error","message":""}}}`))
 	payload, _ = sjson.SetBytes(payload, "sequence_number", nextResponsesSeq(st))
-	st.ID = firstNonEmpty(
-		root.Get("interaction.id").
-			String(),
-		root.Get("response.id").String(),
-		root.Get("interaction_id").String(),
-		root.Get("id").String(),
-		st.ID,
+	st.ID = translatorcommon.ResponseID(
+		firstNonEmpty(
+			st.ID, root.Get("interaction.id").String(), root.Get("response.id").String(),
+			root.Get("interaction_id").String(), root.Get("id").String(),
+		), "resp_",
 	)
 	payload, _ = sjson.SetBytes(payload, "response.id", st.ID)
 	st.Model = firstNonEmpty(
@@ -1108,7 +1132,18 @@ func responsesFailedEvent(modelName string, root gjson.Result, st *interactionsT
 	return emitResponsesEvent("response.failed", payload)
 }
 
-func interactionsThoughtSignature(step gjson.Result, modelName string) string {
+func interactionsThoughtSignature(
+	step gjson.Result,
+	modelName string,
+	validateDevin func(string, string) string,
+) string {
+	if validateDevin != nil {
+		raw := step.Get("signature")
+		if raw.Type != gjson.String {
+			return ""
+		}
+		return validateDevin(raw.Str, step.Get("signature_type").String())
+	}
 	for _, path := range []string{
 		"encrypted_content",
 		"signature",

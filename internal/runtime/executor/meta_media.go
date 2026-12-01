@@ -13,7 +13,9 @@ import (
 
 	cliproxyauth "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/executor"
+	log "github.com/sirupsen/logrus"
 	"github.com/tidwall/gjson"
+	"github.com/tidwall/sjson"
 )
 
 const (
@@ -28,6 +30,34 @@ func metaImageExecutorAuth(auth *cliproxyauth.Auth) *cliproxyauth.Auth {
 	}
 	prepared.Attributes["base_url"], prepared.Attributes["api_key"] = metaCredentials(auth)
 	return prepared
+}
+
+func metaNormalizeInlineAudio(body []byte) ([]byte, error) {
+	for i, item := range gjson.GetBytes(body, "input").Array() {
+		for j, part := range item.Get("content").Array() {
+			if part.Get("type").String() != "input_audio" || part.Get("input_audio").Exists() {
+				continue
+			}
+			data, format := part.Get("data"), part.Get("format")
+			if data.Type != gjson.String || data.Str == "" || format.Type != gjson.String || format.Str == "" {
+				continue
+			}
+			normalized, err := sjson.SetRaw(part.Raw, "input_audio", `{"data":`+data.Raw+`,"format":`+format.Raw+`}`)
+			if err != nil {
+				return nil, err
+			}
+			for _, key := range []string{"data", "format"} {
+				if normalized, err = sjson.Delete(normalized, key); err != nil {
+					return nil, err
+				}
+			}
+			body, err = sjson.SetRawBytes(body, fmt.Sprintf("input.%d.content.%d", i, j), []byte(normalized))
+			if err != nil {
+				return nil, err
+			}
+		}
+	}
+	return body, nil
 }
 
 // MetaAudioRequestModel reads the native multipart envelope without altering the WAV bytes.
@@ -80,6 +110,12 @@ func MetaAudioRequestModel(payload []byte, contentType string) (string, error) {
 	return model, nil
 }
 
+func closeMetaAudioResponseBody(body io.Closer) {
+	if err := body.Close(); err != nil {
+		log.Errorf("meta executor: close audio response body: %v", err)
+	}
+}
+
 func (e *MetaExecutor) audioRequest(
 	ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request,
 	opts cliproxyexecutor.Options, reporter *usageReporter,
@@ -120,7 +156,7 @@ func (e *MetaExecutor) audioRequest(
 	}
 	recordAPIResponseMetadata(ctx, e.cfg, response.StatusCode, response.Header.Clone(), response)
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		defer response.Body.Close()
+		defer closeMetaAudioResponseBody(response.Body)
 		body, errRead := readXAIResponseBody(response.Body, maxXAIResponseBodyBytes)
 		if errRead != nil {
 			return nil, errRead
@@ -141,7 +177,7 @@ func (e *MetaExecutor) executeAudio(
 	if err != nil {
 		return response, err
 	}
-	defer upstream.Body.Close()
+	defer closeMetaAudioResponseBody(upstream.Body)
 	body, err := readXAIResponseBody(upstream.Body, maxXAIResponseBodyBytes)
 	if err != nil {
 		recordAPIResponseError(ctx, e.cfg, err)
@@ -173,7 +209,7 @@ func (e *MetaExecutor) executeAudioStream(
 	chunks := make(chan cliproxyexecutor.StreamChunk)
 	go func() {
 		defer close(chunks)
-		defer upstream.Body.Close()
+		defer closeMetaAudioResponseBody(upstream.Body)
 		var streamErr error
 		defer func() {
 			if streamErr != nil {

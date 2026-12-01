@@ -37,6 +37,10 @@ type geminiCompletedReasoningItem struct {
 	Text      string
 }
 
+type geminiResponsesToolIDs struct {
+	call, item string
+}
+
 type geminiToResponsesState struct {
 	Seq                    int
 	ResponseID             string
@@ -69,22 +73,21 @@ type geminiToResponsesState struct {
 	DetachedReasoning         map[int]geminiDetachedReasoningItem
 	CompletedMessages         map[int]geminiCompletedMessageItem
 	CompletedReasoning        map[int]geminiCompletedReasoningItem
-	CompletedImages           map[int][]byte
+	CompletedStandaloneItems  map[int][]byte
+	Images                    geminiResponseImageSnapshots
 	SeenReasoningSignatures   map[string]bool
 	LastSemanticKind          string
 
 	// function call aggregation (keyed by output_index)
 	NextIndex        int
-	FuncArgsBuf      map[int]*strings.Builder
-	FuncInputBuf     map[int]string
-	FuncCustom       map[int]bool
-	FuncNames        map[int]string
-	FuncCallIDs      map[int]string
+	VertexToolIDs    map[int]geminiResponsesToolIDs
+	ToolItemIDs      map[string]bool
 	FuncDone         map[int]bool
 	FuncSnapshots    map[string]string
 	ResponseError    error
 	SanitizedNameMap map[string]string
 	ToolRegistry     *geminiResponsesToolRegistry
+	VertexArguments  translatorcommon.VertexToolArguments
 
 	WebSearchStreamMode bool
 	WebSearchOpened     bool
@@ -311,6 +314,27 @@ func geminiResponsesToolItemID(isCustom bool, callID string) string {
 	return fmt.Sprintf("fc_%s", callID)
 }
 
+func (registry *geminiResponsesToolRegistry) isClientSearch(providerName string) bool {
+	return registry.searchDeclared && providerName == registry.searchName
+}
+
+func geminiResponsesCompletedSearchCall(callID string, call gjson.Result, incomplete bool) []byte {
+	item := []byte(
+		`{"id":"","type":"tool_search_call","execution":"client","call_id":"","status":"completed","arguments":{}}`,
+	)
+	item, _ = sjson.SetBytes(item, "id", "tsc_"+callID)
+	item, _ = sjson.SetBytes(item, "call_id", callID)
+	if args := call.Get("args"); !call.Get("willContinue").Bool() && args.IsObject() && gjson.Valid(args.Raw) {
+		item, _ = sjson.SetRawBytes(item, "arguments", []byte(args.Raw))
+	} else {
+		incomplete = true
+	}
+	if incomplete {
+		item, _ = sjson.SetBytes(item, "status", "incomplete")
+	}
+	return item
+}
+
 func applyGeminiResponsesUsage(
 	payload []byte,
 	path string,
@@ -445,11 +469,6 @@ func ConvertGeminiResponseToOpenAIResponses(
 	reqJSON := pickRequestJSON(originalRequestRawJSON, requestRawJSON)
 	if *param == nil {
 		*param = &geminiToResponsesState{
-			FuncArgsBuf:             make(map[int]*strings.Builder),
-			FuncInputBuf:            make(map[int]string),
-			FuncCustom:              make(map[int]bool),
-			FuncNames:               make(map[int]string),
-			FuncCallIDs:             make(map[int]string),
 			FuncDone:                make(map[int]bool),
 			DetachedReasoning:       make(map[int]geminiDetachedReasoningItem),
 			CompletedMessages:       make(map[int]geminiCompletedMessageItem),
@@ -461,21 +480,6 @@ func ConvertGeminiResponseToOpenAIResponses(
 		}
 	}
 	st := (*param).(*geminiToResponsesState)
-	if st.FuncArgsBuf == nil {
-		st.FuncArgsBuf = make(map[int]*strings.Builder)
-	}
-	if st.FuncInputBuf == nil {
-		st.FuncInputBuf = make(map[int]string)
-	}
-	if st.FuncCustom == nil {
-		st.FuncCustom = make(map[int]bool)
-	}
-	if st.FuncNames == nil {
-		st.FuncNames = make(map[int]string)
-	}
-	if st.FuncCallIDs == nil {
-		st.FuncCallIDs = make(map[int]string)
-	}
 	if st.FuncDone == nil {
 		st.FuncDone = make(map[int]bool)
 	}
@@ -987,14 +991,152 @@ func ConvertGeminiResponseToOpenAIResponses(
 		emitLateCitations()
 	}
 
+	// Native calls stream arguments by output index. Only completed items populate the terminal output.
+	emitTool := func(
+		fc gjson.Result,
+		call *translatorcommon.VertexToolCall,
+		started bool,
+		delta string,
+		incomplete bool,
+	) {
+		first, finished := true, true
+		idx := st.NextIndex
+		callID, providerName := translatorcommon.GeminiToolCallID(fc), fc.Get("name").String()
+		argsJSON := "{}"
+		if args := fc.Get("args"); args.Exists() {
+			argsJSON = args.Raw
+		}
+		if call != nil {
+			first, finished = started, call.Complete
+			callID, providerName, argsJSON = call.ID, call.Name, call.Arguments()
+			if first {
+				call.Index = idx
+			} else {
+				idx = call.Index
+			}
+		} else {
+			delta = argsJSON
+		}
+		qualifiedName, isCustom := resolveGeminiResponsesResponseTool(
+			st.ToolRegistry, st.SanitizedNameMap, providerName,
+		)
+		isSearch := st.ToolRegistry.isClientSearch(providerName)
+		var itemID string
+		if first {
+			st.NextIndex++
+			if callID == "" {
+				callID = fmt.Sprintf("call_%d_%d", time.Now().UnixNano(), funcCallIDCounter.Add(1))
+			}
+			itemID = geminiResponsesToolItemID(isCustom, callID)
+			if isSearch {
+				itemID = "tsc_" + callID
+			}
+			if st.ToolItemIDs == nil {
+				st.ToolItemIDs = make(map[string]bool)
+			}
+			// Vertex IDs can repeat across candidates. Keep call_id, but give each Responses item its own identifier.
+			baseID := itemID
+			for suffix := idx; st.ToolItemIDs[itemID]; suffix++ {
+				itemID = fmt.Sprintf("%s_%d", baseID, suffix)
+			}
+			st.ToolItemIDs[itemID] = true
+			if !finished {
+				if st.VertexToolIDs == nil {
+					st.VertexToolIDs = make(map[int]geminiResponsesToolIDs)
+				}
+				st.VertexToolIDs[idx] = geminiResponsesToolIDs{callID, itemID}
+			}
+		} else {
+			ids := st.VertexToolIDs[idx]
+			callID, itemID = ids.call, ids.item
+			if finished {
+				delete(st.VertexToolIDs, idx)
+			}
+		}
+		emitIndexed := func(kind string, payload []byte) {
+			payload, _ = sjson.SetBytes(payload, "type", kind)
+			payload, _ = sjson.SetBytes(payload, "sequence_number", nextSeq())
+			payload, _ = sjson.SetBytes(payload, "output_index", idx)
+			out = append(out, emitEvent(kind, payload))
+		}
+		emitItem := func(kind string, item []byte) {
+			payload, _ := sjson.SetRawBytes([]byte(`{}`), "item", item)
+			emitIndexed(kind, payload)
+		}
+		if isSearch {
+			if first {
+				searchCall := fc
+				if call != nil {
+					searchCall = gjson.Parse(`{"args":{}}`)
+				}
+				item, _ := sjson.SetBytes(
+					geminiResponsesCompletedSearchCall(callID, searchCall, incomplete), "status", "in_progress",
+				)
+				item, _ = sjson.SetBytes(item, "id", itemID)
+				emitItem("response.output_item.added", item)
+			}
+			if finished {
+				if call != nil {
+					fc = gjson.Parse(`{"args":` + argsJSON + `}`)
+				}
+				item, _ := sjson.SetBytes(geminiResponsesCompletedSearchCall(callID, fc, incomplete), "id", itemID)
+				emitItem("response.output_item.done", item)
+				if st.CompletedStandaloneItems == nil {
+					st.CompletedStandaloneItems = make(map[int][]byte)
+				}
+				st.CompletedStandaloneItems[idx] = item
+			}
+			return
+		}
+
+		item := []byte(`{"id":"","type":"function_call","status":"in_progress","arguments":"","call_id":"","name":""}`)
+		if isCustom {
+			item = []byte(
+				`{"id":"","type":"custom_tool_call","status":"in_progress","input":"","call_id":"","name":""}`,
+			)
+		}
+		item, _ = sjson.SetBytes(item, "id", itemID)
+		item, _ = sjson.SetBytes(item, "call_id", callID)
+		item = setGeminiResponsesToolIdentity(st.ToolRegistry, item, qualifiedName, "")
+		if first {
+			emitItem("response.output_item.added", item)
+		}
+		inputField, eventPrefix := "arguments", "response.function_call_arguments."
+		if isCustom {
+			inputField, eventPrefix = "input", "response.custom_tool_call_input."
+			delta = ""
+			if finished {
+				delta = translatorcommon.UnwrapResponsesCustomToolInput(argsJSON)
+				argsJSON = delta
+			}
+		}
+		payload, _ := sjson.SetBytes([]byte(`{}`), "item_id", itemID)
+		if delta != "" {
+			deltaPayload, _ := translatorcommon.SetStringWithoutHTMLEscape(payload, "delta", delta)
+			emitIndexed(eventPrefix+"delta", deltaPayload)
+		}
+		if !finished {
+			return
+		}
+		done, _ := translatorcommon.SetStringWithoutHTMLEscape(payload, inputField, argsJSON)
+		emitIndexed(eventPrefix+"done", done)
+		item, _ = sjson.SetBytes(item, "status", "completed")
+		item, _ = translatorcommon.SetStringWithoutHTMLEscape(item, inputField, argsJSON)
+		emitItem("response.output_item.done", item)
+		if st.CompletedStandaloneItems == nil {
+			st.CompletedStandaloneItems = make(map[int][]byte)
+		}
+		st.CompletedStandaloneItems[idx] = item
+		st.FuncDone[idx] = true
+	}
+
+	var vertexArgsErr error
+	st.VertexArguments.NextFrame()
 	// Handle parts (text/thought/functionCall)
 	if st.PendingTerminal == nil {
 		candidates := root.Get("candidates").Array()
 		for candidatePosition, candidate := range candidates {
 			parts := candidate.Get("content.parts")
-			if !parts.IsArray() {
-				continue
-			}
 			candidateIndex := candidatePosition
 			if index := candidate.Get("index"); index.Exists() {
 				candidateIndex = int(index.Int())
@@ -1004,21 +1146,60 @@ func ConvertGeminiResponseToOpenAIResponses(
 					functionCall := part.Get("functionCall")
 					text := geminiResponsesPartText(part)
 					isThought := part.Get("thought").Bool()
+					var vertexCall *translatorcommon.VertexToolCall
+					var vertexStarted bool
+					var vertexDelta string
 					if functionCall.Exists() && !isThought && (!text.Exists() || text.String() == "") {
-						if !gjson.ValidBytes(rawJSON) {
+						var native bool
+						vertexCall, vertexStarted, vertexDelta, native, vertexArgsErr = st.VertexArguments.Push(
+							candidateIndex, part,
+						)
+						if vertexArgsErr != nil {
+							return false
+						}
+						if native && vertexCall == nil {
+							return true
+						}
+						if native && !gjson.ValidBytes(rawJSON) {
+							vertexArgsErr = fmt.Errorf("invalid Vertex tool argument frame")
+							return false
+						}
+						if native && !vertexStarted {
+							reason := candidate.Get("finishReason").String()
+							emitTool(
+								functionCall, vertexCall, false, vertexDelta,
+								reason != "" && !strings.EqualFold(reason, "STOP"),
+							)
+							signature := strings.TrimSpace(part.Get("thoughtSignature").String())
+							if signature == "" {
+								signature = strings.TrimSpace(part.Get("thought_signature").String())
+							}
+							if signature != "" {
+								direction := geminiResponsesCarrierStandalone
+								if st.NextIndex == vertexCall.Index+1 &&
+									st.LastSemanticKind == geminiResponsesCarrierFunction {
+									direction = geminiResponsesCarrierPrevious
+								}
+								emitDetachedReasoning(signature, direction, geminiResponsesCarrierFunction)
+							}
+							return true
+						}
+						if !native && !gjson.ValidBytes(rawJSON) {
 							st.ResponseError = fmt.Errorf("invalid Gemini function-call snapshot")
 							return false
 						}
-						if st.FuncSnapshots == nil {
-							st.FuncSnapshots = make(map[string]string)
-						}
-						repeated, err := geminiResponsesFunctionSnapshot(part, st.FuncSnapshots, candidateIndex)
-						if err != nil {
-							st.ResponseError = err
-							return false
-						}
-						if repeated {
-							return true
+						if !native {
+							if st.FuncSnapshots == nil {
+								st.FuncSnapshots = make(map[string]string)
+							}
+							repeated, err := geminiResponsesFunctionSnapshot(part, st.FuncSnapshots, candidateIndex)
+							if err != nil {
+								st.ResponseError = err
+								return false
+							}
+							if repeated {
+								return true
+							}
 						}
 					}
 					partKind := "other"
@@ -1048,19 +1229,22 @@ func ConvertGeminiResponseToOpenAIResponses(
 					if signature == "" {
 						signature = strings.TrimSpace(part.Get("thought_signature").String())
 					}
-					if image := geminiResponsesImageItem(
-						part, fmt.Sprintf("ig_%s_%d", st.ResponseID, st.NextIndex),
-					); image != nil {
+					if image, handled := st.Images.item(
+						part, fmt.Sprintf("ig_%s_%d", st.ResponseID, st.NextIndex), candidateIndex, currentPartIndex,
+					); handled {
+						if image == nil {
+							return true
+						}
 						finalizeReasoning()
 						flushBufferedText()
 						finalizeWebSearch()
 						finalizeMessage()
 						index := st.NextIndex
 						st.NextIndex++
-						if st.CompletedImages == nil {
-							st.CompletedImages = make(map[int][]byte)
+						if st.CompletedStandaloneItems == nil {
+							st.CompletedStandaloneItems = make(map[int][]byte)
 						}
-						st.CompletedImages[index] = image
+						st.CompletedStandaloneItems[index] = image
 						added := []byte(`{"type":"response.output_item.added","sequence_number":0,"output_index":0}`)
 						added, _ = sjson.SetBytes(added, "sequence_number", nextSeq())
 						added, _ = sjson.SetBytes(added, "output_index", index)
@@ -1250,166 +1434,11 @@ func ConvertGeminiResponseToOpenAIResponses(
 						finalizeReasoning()
 						finalizeMessage()
 						st.LastSemanticKind = geminiResponsesCarrierFunction
-						qualifiedName, isCustom := resolveGeminiResponsesResponseTool(
-							st.ToolRegistry, st.SanitizedNameMap, fc.Get("name").String(),
+						reason := strings.TrimSpace(candidate.Get("finishReason").String())
+						emitTool(
+							fc, vertexCall, vertexStarted, vertexDelta,
+							reason != "" && !strings.EqualFold(reason, "STOP"),
 						)
-						idx := st.NextIndex
-						st.NextIndex++
-						// Ensure buffers
-						if st.FuncArgsBuf[idx] == nil {
-							st.FuncArgsBuf[idx] = &strings.Builder{}
-						}
-						callID := translatorcommon.GeminiToolCallID(fc)
-						if callID == "" {
-							callID = fmt.Sprintf("call_%d_%d", time.Now().UnixNano(), funcCallIDCounter.Add(1))
-						}
-						st.FuncCallIDs[idx] = callID
-						st.FuncNames[idx] = qualifiedName
-						st.FuncCustom[idx] = isCustom
-
-						argsJSON := "{}"
-						if args := fc.Get("args"); args.Exists() {
-							argsJSON = args.Raw
-						}
-						if st.FuncArgsBuf[idx].Len() == 0 && argsJSON != "" {
-							st.FuncArgsBuf[idx].WriteString(argsJSON)
-						}
-						itemID := geminiResponsesToolItemID(isCustom, callID)
-
-						if isCustom {
-							input := translatorcommon.UnwrapResponsesCustomToolInput(argsJSON)
-							st.FuncInputBuf[idx] = input
-
-							item := []byte(
-								(`{"type":"response.output_item.added","sequence_number":0,"output_index` +
-									`":0,"item":{"id":"","type":"custom_tool_call","status":"in_progress","` +
-									`input":"","call_id":"","name":""}}`),
-							)
-							item, _ = sjson.SetBytes(item, "sequence_number", nextSeq())
-							item, _ = sjson.SetBytes(item, "output_index", idx)
-							item, _ = sjson.SetBytes(item, "item.id", itemID)
-							item, _ = sjson.SetBytes(item, "item.call_id", callID)
-							item = setGeminiResponsesToolIdentity(st.ToolRegistry, item, qualifiedName, "item")
-							out = append(out, emitEvent("response.output_item.added", item))
-
-							if input != "" {
-								delta := []byte(
-									(`{"type":"response.custom_tool_call_input.delta","item_id":"",` +
-										`"output_index":0,"delta":` +
-										`""}`),
-								)
-								delta, _ = sjson.SetBytes(delta, "sequence_number", nextSeq())
-								delta, _ = sjson.SetBytes(delta, "item_id", itemID)
-								delta, _ = sjson.SetBytes(delta, "output_index", idx)
-								delta, _ = translatorcommon.SetStringWithoutHTMLEscape(delta, "delta", input)
-								out = append(out, emitEvent("response.custom_tool_call_input.delta", delta))
-							}
-
-							inputDone := []byte(
-								(`{"type":"response.custom_tool_call_input.done","sequence_number":0,` +
-									`"item_id":"","output_index":0,"input":` +
-									`""}`),
-							)
-							inputDone, _ = sjson.SetBytes(inputDone, "sequence_number", nextSeq())
-							inputDone, _ = sjson.SetBytes(inputDone, "item_id", itemID)
-							inputDone, _ = sjson.SetBytes(inputDone, "output_index", idx)
-							inputDone, _ = sjson.SetBytes(inputDone, "input", input)
-							out = append(out, emitEvent("response.custom_tool_call_input.done", inputDone))
-
-							itemDone := []byte(
-								(`{"type":"response.output_item.done","sequence_number":0,"output_index"` +
-									`:0,"item":{"id":"","type":"custom_tool_call","status":"completed","inp` +
-									`ut":"","call_id":"","name":""}}`),
-							)
-							itemDone, _ = sjson.SetBytes(itemDone, "sequence_number", nextSeq())
-							itemDone, _ = sjson.SetBytes(itemDone, "output_index", idx)
-							itemDone, _ = sjson.SetBytes(itemDone, "item.id", itemID)
-							itemDone, _ = sjson.SetBytes(itemDone, "item.input", input)
-							itemDone, _ = sjson.SetBytes(itemDone, "item.call_id", callID)
-							itemDone = setGeminiResponsesToolIdentity(
-								st.ToolRegistry,
-								itemDone,
-								qualifiedName,
-								"item",
-							)
-							out = append(out, emitEvent("response.output_item.done", itemDone))
-
-							st.FuncDone[idx] = true
-							return true
-						}
-
-						// Emit item.added for function call
-						item := []byte(
-							(`{"type":"response.output_item.added","sequence_number":0,"output_index":0,"item"` +
-								`:{"id":"","type":"function_call","status":"in_progress","arguments":"","` +
-								`call_id":"","name":""}}`),
-						)
-						item, _ = sjson.SetBytes(item, "sequence_number", nextSeq())
-						item, _ = sjson.SetBytes(item, "output_index", idx)
-						item, _ = sjson.SetBytes(item, "item.id", itemID)
-						item, _ = sjson.SetBytes(item, "item.call_id", callID)
-						item = setGeminiResponsesToolIdentity(st.ToolRegistry, item, qualifiedName, "item")
-						out = append(out, emitEvent("response.output_item.added", item))
-
-						// Emit arguments delta (full args in one chunk).
-						// When Gemini omits args, emit "{}" to keep Responses streaming event order consistent.
-						if argsJSON != "" {
-							ad := []byte(
-								(`{"type":"response.function_call_arguments.delta","sequence_number":0,` +
-									`"item_id":"","output_index":0,"delta":` +
-									`""}`),
-							)
-							ad, _ = sjson.SetBytes(ad, "sequence_number", nextSeq())
-							ad, _ = sjson.SetBytes(ad, "item_id", fmt.Sprintf("fc_%s", st.FuncCallIDs[idx]))
-							ad, _ = sjson.SetBytes(ad, "output_index", idx)
-							ad, _ = translatorcommon.SetStringWithoutHTMLEscape(ad, "delta", argsJSON)
-							out = append(out, emitEvent("response.function_call_arguments.delta", ad))
-						}
-
-						// Gemini emits the full function call payload at once, so we can finalize it immediately.
-						if !st.FuncDone[idx] {
-							fcDone := []byte(
-								(`{"type":"response.function_call_arguments.done","sequence_number":0,` +
-									`"item_id":"","output_index":0,"arguments":` +
-									`""}`),
-							)
-							fcDone, _ = sjson.SetBytes(fcDone, "sequence_number", nextSeq())
-							fcDone, _ = sjson.SetBytes(
-								fcDone,
-								"item_id",
-								fmt.Sprintf("fc_%s", st.FuncCallIDs[idx]),
-							)
-							fcDone, _ = sjson.SetBytes(fcDone, "output_index", idx)
-							fcDone, _ = translatorcommon.SetStringWithoutHTMLEscape(
-								fcDone,
-								"arguments",
-								argsJSON,
-							)
-							out = append(out, emitEvent("response.function_call_arguments.done", fcDone))
-
-							itemDone := []byte(
-								(`{"type":"response.output_item.done","sequence_number":0,"output_index":0,"` +
-									`item":{"id":"","type":"function_call","status":"completed","arguments":"` +
-									`","call_id":"","name":""}}`),
-							)
-							itemDone, _ = sjson.SetBytes(itemDone, "sequence_number", nextSeq())
-							itemDone, _ = sjson.SetBytes(itemDone, "output_index", idx)
-							itemDone, _ = sjson.SetBytes(
-								itemDone,
-								"item.id",
-								fmt.Sprintf("fc_%s", st.FuncCallIDs[idx]),
-							)
-							itemDone, _ = translatorcommon.SetStringWithoutHTMLEscape(
-								itemDone, "item.arguments", argsJSON,
-							)
-							itemDone, _ = sjson.SetBytes(itemDone, "item.call_id", st.FuncCallIDs[idx])
-							itemDone = setGeminiResponsesToolIdentity(
-								st.ToolRegistry, itemDone, st.FuncNames[idx], "item",
-							)
-							out = append(out, emitEvent("response.output_item.done", itemDone))
-
-							st.FuncDone[idx] = true
-						}
 
 						return true
 					}
@@ -1417,6 +1446,12 @@ func ConvertGeminiResponseToOpenAIResponses(
 					return true
 				},
 			)
+			if vertexArgsErr == nil && candidate.Get("finishReason").String() != "" {
+				vertexArgsErr = st.VertexArguments.CheckEnd(candidateIndex)
+			}
+			if vertexArgsErr != nil || st.ResponseError != nil {
+				break
+			}
 			if len(st.CandidateFinishReasons) > 1 {
 				if st.PendingReasoningSignature != "" {
 					emitTrailingDetachedReasoning(st.PendingReasoningSignature)
@@ -1465,6 +1500,15 @@ func ConvertGeminiResponseToOpenAIResponses(
 			terminalReady = true
 		}
 	}
+	if streamDone && vertexArgsErr == nil {
+		vertexArgsErr = st.VertexArguments.CheckEnd()
+	}
+	if vertexArgsErr != nil {
+		if _, failed := geminiResponsesProviderError(root); !failed {
+			terminal = geminiResponsesFailure("invalid_tool_arguments", vertexArgsErr.Error())
+			terminalReady = true
+		}
+	}
 	if terminalReady && !streamDone && terminal.status != "failed" && !completeUsage {
 		if st.PendingTerminal == nil {
 			st.PendingTerminal = &terminal
@@ -1473,7 +1517,9 @@ func ConvertGeminiResponseToOpenAIResponses(
 	}
 	if terminalReady {
 		st.PendingTerminal = nil
-		st.FuncSnapshots = nil
+		st.FuncSnapshots, st.Images = nil, nil
+		st.VertexArguments = translatorcommon.VertexToolArguments{}
+		st.VertexToolIDs, st.ToolItemIDs = nil, nil
 		if terminal.status == "incomplete" {
 			messageStatus = "incomplete"
 		}
@@ -1490,87 +1536,6 @@ func ConvertGeminiResponseToOpenAIResponses(
 				"provider_empty_response",
 				"Gemini provider returned an empty response",
 			)
-		}
-
-		// Close function calls
-		if len(st.FuncArgsBuf) > 0 {
-			// sort indices (small N); avoid extra imports
-			indices := make([]int, 0, len(st.FuncArgsBuf))
-			for idx := range st.FuncArgsBuf {
-				indices = append(indices, idx)
-			}
-			for i := 0; i < len(indices); i++ {
-				for j := i + 1; j < len(indices); j++ {
-					if indices[j] < indices[i] {
-						indices[i], indices[j] = indices[j], indices[i]
-					}
-				}
-			}
-			for _, idx := range indices {
-				if st.FuncDone[idx] {
-					continue
-				}
-				if st.FuncCustom[idx] {
-					itemID := geminiResponsesToolItemID(true, st.FuncCallIDs[idx])
-					input := st.FuncInputBuf[idx]
-					inputDone := []byte(
-						(`{"type":"response.custom_tool_call_input.done","sequence_number":0,` +
-							`"item_id":"","output_index":0,"input":` +
-							`""}`),
-					)
-					inputDone, _ = sjson.SetBytes(inputDone, "sequence_number", nextSeq())
-					inputDone, _ = sjson.SetBytes(inputDone, "item_id", itemID)
-					inputDone, _ = sjson.SetBytes(inputDone, "output_index", idx)
-					inputDone, _ = sjson.SetBytes(inputDone, "input", input)
-					out = append(out, emitEvent("response.custom_tool_call_input.done", inputDone))
-
-					itemDone := []byte(
-						(`{"type":"response.output_item.done","sequence_number":0,"output_index"` +
-							`:0,"item":{"id":"","type":"custom_tool_call","status":"completed","inp` +
-							`ut":"","call_id":"","name":""}}`),
-					)
-					itemDone, _ = sjson.SetBytes(itemDone, "sequence_number", nextSeq())
-					itemDone, _ = sjson.SetBytes(itemDone, "output_index", idx)
-					itemDone, _ = sjson.SetBytes(itemDone, "item.id", itemID)
-					itemDone, _ = sjson.SetBytes(itemDone, "item.input", input)
-					itemDone, _ = sjson.SetBytes(itemDone, "item.call_id", st.FuncCallIDs[idx])
-					itemDone = setGeminiResponsesToolIdentity(
-						st.ToolRegistry, itemDone, st.FuncNames[idx], "item",
-					)
-					out = append(out, emitEvent("response.output_item.done", itemDone))
-					st.FuncDone[idx] = true
-					continue
-				}
-				args := "{}"
-				if b := st.FuncArgsBuf[idx]; b != nil && b.Len() > 0 {
-					args = b.String()
-				}
-				fcDone := []byte(
-					(`{"type":"response.function_call_arguments.done","sequence_number":0,` +
-						`"item_id":"","output_index":0,"arguments":` +
-						`""}`),
-				)
-				fcDone, _ = sjson.SetBytes(fcDone, "sequence_number", nextSeq())
-				fcDone, _ = sjson.SetBytes(fcDone, "item_id", fmt.Sprintf("fc_%s", st.FuncCallIDs[idx]))
-				fcDone, _ = sjson.SetBytes(fcDone, "output_index", idx)
-				fcDone, _ = translatorcommon.SetStringWithoutHTMLEscape(fcDone, "arguments", args)
-				out = append(out, emitEvent("response.function_call_arguments.done", fcDone))
-
-				itemDone := []byte((`{"type":"response.output_item.done","sequence_number":0,"output_index":0,` +
-					`"item":{"id":"","type":"function_call","status":"completed","arguments":"","call_id":"",` +
-					`"name":""}}`))
-				itemDone, _ = sjson.SetBytes(itemDone, "sequence_number", nextSeq())
-				itemDone, _ = sjson.SetBytes(itemDone, "output_index", idx)
-				itemDone, _ = sjson.SetBytes(itemDone, "item.id", fmt.Sprintf("fc_%s", st.FuncCallIDs[idx]))
-				itemDone, _ = translatorcommon.SetStringWithoutHTMLEscape(itemDone, "item.arguments", args)
-				itemDone, _ = sjson.SetBytes(itemDone, "item.call_id", st.FuncCallIDs[idx])
-				itemDone = setGeminiResponsesToolIdentity(
-					st.ToolRegistry, itemDone, st.FuncNames[idx], "item",
-				)
-				out = append(out, emitEvent("response.output_item.done", itemDone))
-
-				st.FuncDone[idx] = true
-			}
 		}
 
 		// Build the terminal event with the accumulated response metadata.
@@ -1602,8 +1567,8 @@ func ConvertGeminiResponseToOpenAIResponses(
 		// Compose outputs in output_index order.
 		outputsWrapper := []byte(`{"arr":[]}`)
 		for idx := 0; idx < st.NextIndex; idx++ {
-			if image := st.CompletedImages[idx]; image != nil {
-				outputsWrapper, _ = sjson.SetRawBytes(outputsWrapper, "arr.-1", image)
+			if item := st.CompletedStandaloneItems[idx]; item != nil {
+				outputsWrapper, _ = sjson.SetRawBytes(outputsWrapper, "arr.-1", item)
 				continue
 			}
 			if st.WebSearchOpened && st.WebSearchIndex == idx {
@@ -1649,31 +1614,6 @@ func ConvertGeminiResponseToOpenAIResponses(
 				continue
 			}
 
-			if callID, ok := st.FuncCallIDs[idx]; ok && callID != "" {
-				if st.FuncCustom[idx] {
-					item := []byte(
-						`{"id":"","type":"custom_tool_call","status":"completed","input":"","call_id":"","name":""}`,
-					)
-					item, _ = sjson.SetBytes(item, "id", geminiResponsesToolItemID(true, callID))
-					item, _ = sjson.SetBytes(item, "input", st.FuncInputBuf[idx])
-					item, _ = sjson.SetBytes(item, "call_id", callID)
-					item = setGeminiResponsesToolIdentity(st.ToolRegistry, item, st.FuncNames[idx], "")
-					outputsWrapper, _ = sjson.SetRawBytes(outputsWrapper, "arr.-1", item)
-					continue
-				}
-				args := "{}"
-				if b := st.FuncArgsBuf[idx]; b != nil && b.Len() > 0 {
-					args = b.String()
-				}
-				item := []byte(
-					`{"id":"","type":"function_call","status":"completed","arguments":"","call_id":"","name":""}`,
-				)
-				item, _ = sjson.SetBytes(item, "id", geminiResponsesToolItemID(false, callID))
-				item, _ = translatorcommon.SetStringWithoutHTMLEscape(item, "arguments", args)
-				item, _ = sjson.SetBytes(item, "call_id", callID)
-				item = setGeminiResponsesToolIdentity(st.ToolRegistry, item, st.FuncNames[idx], "")
-				outputsWrapper, _ = sjson.SetRawBytes(outputsWrapper, "arr.-1", item)
-			}
 		}
 		if gjson.GetBytes(outputsWrapper, "arr.#").Int() > 0 {
 			completed, _ = sjson.SetRawBytes(
@@ -1704,6 +1644,7 @@ func ConvertGeminiResponseToOpenAIResponsesNonStream(
 	reqJSON := pickRequestJSON(originalRequestRawJSON, requestRawJSON)
 	toolRegistry := newGeminiResponsesToolRegistry(reqJSON)
 	sanitizedNameMap := util.DisambiguatedToolNameMap(reqJSON)
+	terminal, terminalReady := geminiResponsesTerminalFromRoot(root, true)
 
 	// Base response scaffold
 	resp := []byte((`{"id":"","object":"response","created_at":0,"status":"","background":false,"error":null,"` +
@@ -1863,6 +1804,7 @@ func ConvertGeminiResponseToOpenAIResponsesNonStream(
 	}
 
 	snapshots := make(map[string]string)
+	var images geminiResponseImageSnapshots
 	var snapshotError error
 	for candidateIndex, parts := range geminiResponsesCandidatePartArrays(root) {
 		if candidateIndex > 0 {
@@ -1881,7 +1823,12 @@ func ConvertGeminiResponseToOpenAIResponsesNonStream(
 				if signature == "" {
 					signature = strings.TrimSpace(p.Get("thought_signature").String())
 				}
-				if image := geminiResponsesImageItem(p, fmt.Sprintf("ig_%s_%d", id, len(imageOutputs))); image != nil {
+				if image, handled := images.item(
+					p, fmt.Sprintf("ig_%s_%d", id, len(imageOutputs)), candidateIndex, partIndex,
+				); handled {
+					if image == nil {
+						return true
+					}
 					flushReasoningOutput()
 					flushMessageOutput()
 					outputOrder = append(outputOrder, nonStreamOutputOrder{kind: "image", index: len(imageOutputs)})
@@ -1965,36 +1912,39 @@ func ConvertGeminiResponseToOpenAIResponsesNonStream(
 					}
 					flushReasoningOutput()
 					flushMessageOutput()
-					qualifiedName, isCustom := resolveGeminiResponsesResponseTool(
-						toolRegistry, sanitizedNameMap, fc.Get("name").String(),
-					)
 					callID := translatorcommon.GeminiToolCallID(fc)
 					if callID == "" {
 						callID = fmt.Sprintf("call_%x_%d", time.Now().UnixNano(), funcCallIDCounter.Add(1))
 					}
-					argsJSON := "{}"
-					if args := fc.Get("args"); args.Exists() && args.Raw != "" {
-						argsJSON = args.Raw
-					}
+					providerName := fc.Get("name").String()
 					var itemJSON []byte
-					if isCustom {
-						itemJSON = []byte(
-							(`{"id":"","type":"custom_tool_call","status":"completed","input":"",` +
-								`"call_id":"","name":` +
-								`""}`),
-						)
-						itemJSON, _ = sjson.SetBytes(
-							itemJSON, "input", translatorcommon.UnwrapResponsesCustomToolInput(argsJSON),
-						)
+					if toolRegistry.isClientSearch(providerName) {
+						itemJSON = geminiResponsesCompletedSearchCall(callID, fc, terminal.status != "completed")
 					} else {
-						itemJSON = []byte((`{"id":"","type":"function_call","status":"completed","arguments":` +
-							`"","call_id":"","name":` +
-							`""}`))
-						itemJSON, _ = translatorcommon.SetStringWithoutHTMLEscape(itemJSON, "arguments", argsJSON)
+						qualifiedName, isCustom := resolveGeminiResponsesResponseTool(
+							toolRegistry, sanitizedNameMap, providerName,
+						)
+						argsJSON := "{}"
+						if args := fc.Get("args"); args.Exists() && args.Raw != "" {
+							argsJSON = args.Raw
+						}
+						if isCustom {
+							itemJSON = []byte(
+								(`{"id":"","type":"custom_tool_call","status":"completed","input":"","call_id":"",` +
+									`"name":""}`))
+							itemJSON, _ = sjson.SetBytes(
+								itemJSON, "input", translatorcommon.UnwrapResponsesCustomToolInput(argsJSON),
+							)
+						} else {
+							itemJSON = []byte(
+								(`{"id":"","type":"function_call","status":"completed","arguments":"","call_id":"",` +
+									`"name":""}`))
+							itemJSON, _ = translatorcommon.SetStringWithoutHTMLEscape(itemJSON, "arguments", argsJSON)
+						}
+						itemJSON, _ = sjson.SetBytes(itemJSON, "id", geminiResponsesToolItemID(isCustom, callID))
+						itemJSON, _ = sjson.SetBytes(itemJSON, "call_id", callID)
+						itemJSON = setGeminiResponsesToolIdentity(toolRegistry, itemJSON, qualifiedName, "")
 					}
-					itemJSON, _ = sjson.SetBytes(itemJSON, "id", geminiResponsesToolItemID(isCustom, callID))
-					itemJSON, _ = sjson.SetBytes(itemJSON, "call_id", callID)
-					itemJSON = setGeminiResponsesToolIdentity(toolRegistry, itemJSON, qualifiedName, "")
 					functionIndex := len(functionOutputs)
 					functionOutputs = append(
 						functionOutputs, nonStreamFunctionOutput{item: itemJSON, signature: signature},
@@ -2076,7 +2026,6 @@ func ConvertGeminiResponseToOpenAIResponsesNonStream(
 	flushReasoningOutput()
 	flushMessageOutput()
 
-	terminal, terminalReady := geminiResponsesTerminalFromRoot(root, true)
 	if snapshotError != nil {
 		if _, failed := geminiResponsesProviderError(root); !failed {
 			terminal = geminiResponsesFailure("invalid_tool_arguments", snapshotError.Error())

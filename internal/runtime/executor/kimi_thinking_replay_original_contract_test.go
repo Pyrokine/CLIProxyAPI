@@ -88,7 +88,7 @@ func TestPrepareKimiThinkingReplayRequestSharesOnlyK3Variants(t *testing.T) {
 		},
 	}
 	prepared, scope, err := prepareKimiThinkingReplayRequest(
-		ctx, cliproxyexecutor.Request{Model: "kimi-k3-256k", Payload: payload}, opts,
+		ctx, nil, cliproxyexecutor.Request{Model: "kimi-k3-256k", Payload: payload}, opts,
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -103,7 +103,7 @@ func TestPrepareKimiThinkingReplayRequestSharesOnlyK3Variants(t *testing.T) {
 	k27Payload := []byte((`{"model":"kimi-k2.7-code-highspeed","messages":[{"role":"assistant","content":[{"` +
 		`type":"tool_use","id":"toolu_1","name":"Read","input":{"path":"README.md"}}]}]}`))
 	preparedK27, scopeK27, err := prepareKimiThinkingReplayRequest(
-		ctx, cliproxyexecutor.Request{Model: "kimi-k2.7-code-highspeed", Payload: k27Payload}, opts,
+		ctx, nil, cliproxyexecutor.Request{Model: "kimi-k2.7-code-highspeed", Payload: k27Payload}, opts,
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -136,7 +136,7 @@ func TestKimiThinkingReplayScopeIsolatesClaudeCodeCallers(t *testing.T) {
 		`ADME.md"}}]`
 	seedKimiThinkingReplay(t, callerAContext, callerAScope, []byte(cached))
 
-	preparedA, _, err := prepareKimiThinkingReplayRequest(callerAContext, req, opts)
+	preparedA, _, err := prepareKimiThinkingReplayRequest(callerAContext, nil, req, opts)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -146,7 +146,7 @@ func TestKimiThinkingReplayScopeIsolatesClaudeCodeCallers(t *testing.T) {
 	preparedB, callerBScope, err := prepareKimiThinkingReplayRequest(
 		kimiThinkingReplayLocalContext(
 			xaiC03ContextWithAPIKey("caller-b"), t.Name(),
-		), req, opts,
+		), nil, req, opts,
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -157,7 +157,7 @@ func TestKimiThinkingReplayScopeIsolatesClaudeCodeCallers(t *testing.T) {
 	if gjson.GetBytes(preparedB.Payload, "messages.0.content.0.signature").Exists() {
 		t.Fatalf("caller B received caller A replay: %s", preparedB.Payload)
 	}
-	_, unauthenticatedScope, err := prepareKimiThinkingReplayRequest(context.Background(), req, opts)
+	_, unauthenticatedScope, err := prepareKimiThinkingReplayRequest(context.Background(), nil, req, opts)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -530,7 +530,7 @@ func TestKimiThinkingReplayUnknownStreamDeltaPreservesPreviousCache(t *testing.T
 		},
 	}
 	_, scope, err := prepareKimiThinkingReplayRequest(
-		ctx, cliproxyexecutor.Request{Model: "kimi-k3-256k", Payload: payload}, opts,
+		ctx, nil, cliproxyexecutor.Request{Model: "kimi-k3-256k", Payload: payload}, opts,
 	)
 	if err != nil {
 		t.Fatal(err)

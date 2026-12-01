@@ -973,7 +973,11 @@ func cleanGeminiCLIRequestSchemas(body []byte) []byte {
 						if !params.Exists() || !params.IsObject() {
 							continue
 						}
-						cleaned := util.CleanJSONSchemaForGemini(params.Raw)
+						clean := util.CleanJSONSchemaForGemini
+						if schemaKey == "parametersJsonSchema" {
+							clean = util.CleanJSONSchemaForGeminiJSONSchema
+						}
+						cleaned := clean(params.Raw)
 						path := fmt.Sprintf("request.tools.%d.%s.%d.%s", i, declarationsKey, j, schemaKey)
 						updated, errSet := sjson.SetRawBytes(body, path, []byte(cleaned))
 						if errSet != nil {
@@ -995,7 +999,11 @@ func cleanGeminiCLIRequestSchemas(body []byte) []byte {
 		if !responseSchema.IsObject() {
 			continue
 		}
-		cleaned := util.CleanJSONSchemaForGemini(responseSchema.Raw)
+		clean := util.CleanJSONSchemaForGeminiResponse
+		if schemaPath == "request.generationConfig.responseJsonSchema" {
+			clean = util.CleanJSONSchemaForGeminiJSONSchema
+		}
+		cleaned := clean(responseSchema.Raw)
 		updated, errSet := sjson.SetRawBytes(body, schemaPath, []byte(cleaned))
 		if errSet != nil {
 			log.Errorf("gemini cli executor: failed to set cleaned response schema at %s: %v", schemaPath, errSet)
@@ -1064,62 +1072,61 @@ func newGeminiStatusErr(statusCode int, body []byte, headers ...http.Header) sta
 		err = err.withUpstreamResponse(headers[0])
 	}
 	if statusCode == http.StatusTooManyRequests {
-		if retryAfter, parseErr := parseRetryDelay(body); parseErr == nil && retryAfter != nil {
+		if retryAfter := parseGeminiStructuredRetryDelay(body); retryAfter != nil {
 			err.retryAfter = retryAfter
+		} else if err.retryAfter == nil {
+			err.retryAfter = parseGeminiMessageRetryDelay(body)
+		}
+		for _, detail := range gjson.GetBytes(body, "error.details").Array() {
+			if detail.Get("@type").String() == "type.googleapis.com/google.rpc.ErrorInfo" &&
+				detail.Get("reason").String() == "MODEL_CAPACITY_EXHAUSTED" {
+				err.requestScoped = true
+				break
+			}
 		}
 	}
 	return err
 }
 
+var geminiRetryDelayPattern = regexp.MustCompile(`(?i)\b(?:after|retry\s+in)\s+([0-9.]\S*)`)
+
 // parseRetryDelay extracts the retry delay from a Google API 429 error response.
 // The error response contains a RetryInfo.retryDelay field in the format "0.847655010s".
 // Returns the parsed duration or an error if it cannot be determined.
 func parseRetryDelay(errorBody []byte) (*time.Duration, error) {
-	// Try to parse the retryDelay from the error response
-	// Format: error.details[].retryDelay where @type == "type.googleapis.com/google.rpc.RetryInfo"
-	details := gjson.GetBytes(errorBody, "error.details")
-	if details.Exists() && details.IsArray() {
-		for _, detail := range details.Array() {
-			typeVal := detail.Get("@type").String()
-			if typeVal == "type.googleapis.com/google.rpc.RetryInfo" {
-				retryDelay := detail.Get("retryDelay").String()
-				if retryDelay != "" {
-					// Parse duration string like "0.847655010s"
-					duration, err := time.ParseDuration(retryDelay)
-					if err != nil {
-						return nil, fmt.Errorf("failed to parse duration")
-					}
-					return &duration, nil
-				}
-			}
-		}
-
-		// Fallback: try ErrorInfo.metadata.quotaResetDelay (e.g., "373.801628ms")
-		for _, detail := range details.Array() {
-			typeVal := detail.Get("@type").String()
-			if typeVal == "type.googleapis.com/google.rpc.ErrorInfo" {
-				quotaResetDelay := detail.Get("metadata.quotaResetDelay").String()
-				if quotaResetDelay != "" {
-					duration, err := time.ParseDuration(quotaResetDelay)
-					if err == nil {
-						return &duration, nil
-					}
-				}
-			}
-		}
+	if delay := parseGeminiStructuredRetryDelay(errorBody); delay != nil {
+		return delay, nil
 	}
-
-	// 从 error.message 解析额度恢复时长
-	message := gjson.GetBytes(errorBody, "error.message").String()
-	if message != "" {
-		re := regexp.MustCompile(`after\s+([0-9.]\S*)`)
-		if matches := re.FindStringSubmatch(message); len(matches) > 1 {
-			duration, err := time.ParseDuration(strings.TrimRight(matches[1], ".,;"))
-			if err == nil && duration >= 0 {
-				return &duration, nil
-			}
-		}
+	if delay := parseGeminiMessageRetryDelay(errorBody); delay != nil {
+		return delay, nil
 	}
-
 	return nil, fmt.Errorf("no RetryInfo found")
+}
+
+func parseGeminiStructuredRetryDelay(errorBody []byte) *time.Duration {
+	details := gjson.GetBytes(errorBody, "error.details").Array()
+	for _, key := range []struct{ kind, field string }{
+		{"type.googleapis.com/google.rpc.RetryInfo", "retryDelay"},
+		{"type.googleapis.com/google.rpc.ErrorInfo", "metadata.quotaResetDelay"},
+	} {
+		for _, detail := range details {
+			if detail.Get("@type").String() != key.kind {
+				continue
+			}
+			if delay, err := time.ParseDuration(detail.Get(key.field).String()); err == nil && delay >= 0 {
+				return &delay
+			}
+		}
+	}
+	return nil
+}
+
+func parseGeminiMessageRetryDelay(errorBody []byte) *time.Duration {
+	message := gjson.GetBytes(errorBody, "error.message").String()
+	for _, matches := range geminiRetryDelayPattern.FindAllStringSubmatch(message, -1) {
+		if delay, err := time.ParseDuration(strings.TrimRight(matches[1], ".,;")); err == nil && delay >= 0 {
+			return &delay
+		}
+	}
+	return nil
 }

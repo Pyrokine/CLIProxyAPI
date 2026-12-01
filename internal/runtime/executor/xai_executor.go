@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"maps"
@@ -78,15 +79,12 @@ const (
 
 func readXAIResponseBody(body io.Reader, maxBytes int64) ([]byte, error) {
 	data, errRead := io.ReadAll(io.LimitReader(body, maxBytes+1))
-	if errRead != nil {
-		return nil, markResponseStarted(errRead)
-	}
 	if int64(len(data)) > maxBytes {
 		return nil, markResponseStarted(
 			fmt.Errorf("xai response exceeds maximum allowed size of %d bytes", maxBytes),
 		)
 	}
-	return data, nil
+	return data, markResponseStarted(errRead)
 }
 
 // XAIExecutor is a stateless executor for xAI Grok's Responses API.
@@ -217,32 +215,34 @@ func (e *XAIExecutor) Execute(
 		return resp, xaiStatusErr(httpResp.StatusCode, data, httpResp.Header)
 	}
 
-	data, err := readXAIResponseBody(httpResp.Body, maxXAIResponseBodyBytes)
-	if err != nil {
-		recordAPIResponseError(ctx, e.cfg, err)
-		return resp, err
-	}
+	data, readErr := readXAIResponseBody(httpResp.Body, maxXAIResponseBodyBytes)
 	appendAPIResponseChunk(ctx, e.cfg, data)
 
 	var observedUsage streamUsageBuffer
 	defer func() {
 		if err != nil {
+			recordAPIResponseError(ctx, e.cfg, err)
 			reporter.publishFailureWithDetail(ctx, observedUsage.detail, err)
 		}
 	}()
 	outputItemsByIndex := make(map[int64][]byte)
 	var outputItemsFallback [][]byte
 	responseNormalizer := prepared.newResponseNormalizer()
+	sawEvent := false
 	for line := range bytes.SplitSeq(data, []byte("\n")) {
 		if !bytes.HasPrefix(line, xaiDataTag) {
 			continue
 		}
 		for _, eventRaw := range xaiNormalizeReasoningSummaryDataEvents(bytes.TrimSpace(line[len(xaiDataTag):])) {
-			if detail, ok := parseCodexUsage(eventRaw); ok {
-				observedUsage.observe(
-					detail, openAIStyleUsageTokenFieldsExist(gjson.GetBytes(eventRaw, "response.usage")),
-					detail.ResponseServiceTier != "",
-				)
+			accepted := sawEvent
+			reporter.observeResponseModel(eventRaw)
+			sawData := observeXAIResponseEvent(&observedUsage, eventRaw)
+			sawEvent = sawEvent || sawData
+			if readErr != nil {
+				if sawData {
+					reporter.observeResponseModel(eventRaw)
+				}
+				continue
 			}
 			for _, eventData := range responseNormalizer.normalize(eventRaw) {
 				if len(eventData) == 0 {
@@ -254,14 +254,7 @@ func (e *XAIExecutor) Execute(
 				case "response.output_item.done":
 					xaiCollectOutputItemDone(eventData, outputItemsByIndex, &outputItemsFallback)
 				case "error", "response.error", "response.failed":
-					if eventErr, ok := parseCodexEventError(eventData); ok {
-						recordAPIResponseError(ctx, e.cfg, eventErr)
-						reporter.publishFailureWithDetail(ctx, observedUsage.detail, eventErr)
-						return resp, eventErr
-					}
-					return resp, markResponseStarted(
-						statusErr{code: http.StatusBadGateway, msg: "xai executor: invalid upstream tool call"},
-					)
+					return resp, xaiStreamResponseError(eventData, httpResp.Header, accepted)
 				case "response.completed", "response.incomplete":
 					eventType := gjson.GetBytes(eventData, "type").String()
 					terminalData := xaiPatchCompletedOutput(eventData, outputItemsByIndex, outputItemsFallback)
@@ -284,11 +277,9 @@ func (e *XAIExecutor) Execute(
 						)
 					}
 					if translationErr != nil {
-						err = markResponseStarted(
-							statusErr{code: http.StatusBadGateway, msg: translationErr.Error()},
+						return resp, markResponseStarted(
+							statusErr{code: http.StatusBadGateway, msg: translationErr.Error(), requestScoped: true},
 						)
-						recordAPIResponseError(ctx, e.cfg, err)
-						return resp, err
 					}
 					if err = ctx.Err(); err != nil {
 						return resp, err
@@ -303,10 +294,70 @@ func (e *XAIExecutor) Execute(
 		}
 	}
 
-	return resp, markResponseStarted(
+	if readErr != nil {
+		return resp, readErr
+	}
+	if errContext := ctx.Err(); errContext != nil {
+		return resp, markResponseStarted(errContext)
+	}
+	if !sawEvent && gjson.ValidBytes(data) && gjson.GetBytes(data, "error").IsObject() {
+		return resp, xaiStreamResponseError(data, httpResp.Header, false)
+	}
+	return resp, xaiMissingStreamTerminal(sawEvent)
+}
+
+func observeXAIResponseEvent(observed *streamUsageBuffer, frame []byte) bool {
+	if !gjson.ValidBytes(frame) {
+		return false
+	}
+	if detail, ok := parseCodexUsage(frame); ok {
+		observed.observe(
+			detail, openAIStyleUsageTokenFieldsExist(gjson.GetBytes(frame, "response.usage")),
+			detail.ResponseServiceTier != "",
+		)
+	}
+	return gjson.GetBytes(frame, "type").String() != ""
+}
+
+func xaiMissingStreamTerminal(sawEvent bool) error {
+	if sawEvent {
+		return codexIncompleteStreamError{
+			code: http.StatusBadGateway,
+			msg:  "xai executor: upstream stream ended before response.completed or response.incomplete",
+		}
+	}
+	return openAICompatResponseFailure(
+		statusErr{code: http.StatusBadGateway, msg: "xai executor: upstream returned an empty stream"},
+		cliproxyexecutor.ExecutionOutcomeUnknown,
+	)
+}
+
+type xaiAcceptedStreamError struct{ responseStartedError }
+
+func (e xaiAcceptedStreamError) ExecutionDisposition() cliproxyexecutor.ExecutionDisposition {
+	disposition := e.responseStartedError.ExecutionDisposition()
+	disposition.Outcome = cliproxyexecutor.ExecutionOutcomeFailed
+	disposition.EffectScope = cliproxyexecutor.StateEffectScopeRequest
+	disposition.EffectKey = ""
+	disposition.RetryDirective = cliproxyexecutor.RetryDirectiveNoRetry
+	return disposition
+}
+
+func xaiStreamResponseError(data []byte, headers http.Header, accepted bool) error {
+	if event := gjson.GetBytes(data, "type").String(); event == "" || event == "response.error" {
+		data, _ = sjson.SetBytes(data, "type", "error")
+	}
+	if err, ok := parseCodexEventError(data, headers); ok {
+		if accepted {
+			return xaiAcceptedStreamError{responseStartedError{cause: err}}
+		}
+		return err
+	}
+	return markResponseStarted(
 		statusErr{
-			code: http.StatusRequestTimeout,
-			msg:  "xai stream error: stream disconnected before response.completed or response.incomplete",
+			code:          http.StatusBadGateway,
+			msg:           "xai executor: upstream returned an unrecognized error",
+			requestScoped: true,
 		},
 	)
 }
@@ -720,26 +771,74 @@ func (e *XAIExecutor) executeImages(
 	}()
 	recordAPIResponseMetadata(ctx, e.cfg, httpResp.StatusCode, httpResp.Header.Clone(), httpResp)
 
-	data, err := readXAIResponseBody(httpResp.Body, maxXAIResponseBodyBytes)
+	data, err := e.readMediaResponse(ctx, httpResp, reporter, true)
+	if err != nil {
+		return resp, err
+	}
+	return cliproxyexecutor.Response{
+		Payload: data,
+		Metadata: map[string]any{
+			util.XAIImageResponseFormatMetadataKey: gjson.GetBytes(payload, "response_format").String(),
+		},
+		Headers: httpResp.Header.Clone(),
+	}, nil
+}
+
+func (e *XAIExecutor) readMediaResponse(
+	ctx context.Context, response *http.Response, reporter *usageReporter, requireImage bool,
+) ([]byte, error) {
+	data, err := readXAIResponseBody(response.Body, maxXAIResponseBodyBytes)
+	appendAPIResponseChunk(ctx, e.cfg, data)
+	if response.StatusCode < 200 || response.StatusCode >= 300 {
+		upstream := xaiStatusErr(response.StatusCode, data, response.Header)
+		if err != nil {
+			recordAPIResponseError(ctx, e.cfg, err)
+			message := upstream.Error()
+			return nil, responseStartedError{cause: errors.Join(upstream, err), body: &message}
+		}
+		return nil, upstream
+	}
+	if err == nil {
+		root := gjson.ParseBytes(data)
+		switch {
+		case !json.Valid(data) || !root.IsObject():
+			err = openAICompatResponseFailure(
+				statusErr{code: http.StatusBadGateway, msg: "xai media returned an invalid JSON response"},
+				cliproxyexecutor.ExecutionOutcomeUnknown,
+			)
+		case root.Get("error").IsObject():
+			err = xaiStreamResponseError(data, response.Header, true)
+		case requireImage && !xaiImageOutputPresent(root.Get("data")):
+			err = openAICompatResponseFailure(
+				statusErr{code: http.StatusBadGateway, msg: "upstream did not return image output"},
+				cliproxyexecutor.ExecutionOutcomeUnknown,
+			)
+		}
+	}
+	detail := parseOpenAIUsage(data)
 	if err != nil {
 		recordAPIResponseError(ctx, e.cfg, err)
-		return resp, err
+		reporter.publishFailureWithDetail(ctx, detail, err)
+		return nil, err
 	}
-	appendAPIResponseChunk(ctx, e.cfg, data)
-
-	if httpResp.StatusCode < 200 || httpResp.StatusCode >= 300 {
-		logWithRequestID(ctx).Debugf(
-			"request error, error status: %d, error message: %s", httpResp.StatusCode,
-			summarizeErrorBody(httpResp.Header.Get("Content-Type"), data),
-		)
-		err = xaiStatusErr(httpResp.StatusCode, data, httpResp.Header)
-		return resp, err
-	}
-
 	observeResponseTokenEvent(ctx, data)
 	reporter.observeResponseModel(data)
-	reporter.ensurePublished(ctx)
-	return cliproxyexecutor.Response{Payload: data, Headers: httpResp.Header.Clone()}, nil
+	reporter.publish(ctx, detail)
+	return data, nil
+}
+
+func xaiImageOutputPresent(data gjson.Result) bool {
+	if !data.IsArray() {
+		return false
+	}
+	present := false
+	data.ForEach(
+		func(_, item gjson.Result) bool {
+			present = strings.TrimSpace(item.Get("b64_json").Str) != "" || strings.TrimSpace(item.Get("url").Str) != ""
+			return !present
+		},
+	)
+	return present
 }
 
 type xaiVideoMutationReferenceKey struct{}
@@ -884,25 +983,10 @@ func (e *XAIExecutor) executeVideos(
 	}()
 	recordAPIResponseMetadata(ctx, e.cfg, httpResp.StatusCode, httpResp.Header.Clone(), httpResp)
 
-	data, err := readXAIResponseBody(httpResp.Body, maxXAIResponseBodyBytes)
+	data, err := e.readMediaResponse(ctx, httpResp, reporter, false)
 	if err != nil {
-		recordAPIResponseError(ctx, e.cfg, err)
 		return resp, err
 	}
-	appendAPIResponseChunk(ctx, e.cfg, data)
-
-	if httpResp.StatusCode < 200 || httpResp.StatusCode >= 300 {
-		logWithRequestID(ctx).Debugf(
-			"request error, error status: %d, error message: %s", httpResp.StatusCode,
-			summarizeErrorBody(httpResp.Header.Get("Content-Type"), data),
-		)
-		err = xaiStatusErr(httpResp.StatusCode, data, httpResp.Header)
-		return resp, err
-	}
-
-	observeResponseTokenEvent(ctx, data)
-	reporter.observeResponseModel(data)
-	reporter.ensurePublished(ctx)
 	return cliproxyexecutor.Response{Payload: data, Headers: httpResp.Header.Clone()}, nil
 }
 
@@ -996,7 +1080,7 @@ func (e *XAIExecutor) ExecuteStream(
 		var outputItemsFallback [][]byte
 		var pendingEventLine []byte
 		responseNormalizer := prepared.newResponseNormalizer()
-		sawTerminal := false
+		sawEvent, sawTerminal := false, false
 		var completedReplay []byte
 		emitTranslatedLine := func(translatedLine []byte) bool {
 			chunks := sdktranslator.TranslateStream(
@@ -1006,9 +1090,7 @@ func (e *XAIExecutor) ExecuteStream(
 			chunks = estimateClaudeStreamInputTokens(ctx, chunks, prepared.originalPayload, &inputTokensHandled)
 			if translationErr := sdktranslator.ResponseTranslationError(&param); translationErr != nil {
 				translationErr = markResponseStarted(
-					statusErr{
-						code: http.StatusBadGateway, msg: translationErr.Error(),
-					},
+					statusErr{code: http.StatusBadGateway, msg: translationErr.Error(), requestScoped: true},
 				)
 				recordAPIResponseError(ctx, e.cfg, translationErr)
 				reporter.publishFailureWithDetail(ctx, observedUsage.detail, translationErr)
@@ -1041,13 +1123,9 @@ func (e *XAIExecutor) ExecuteStream(
 			if bytes.HasPrefix(line, xaiDataTag) {
 				eventDataList := xaiNormalizeReasoningSummaryDataEvents(bytes.TrimSpace(line[len(xaiDataTag):]))
 				for _, eventRaw := range eventDataList {
-					if detail, ok := parseCodexUsage(eventRaw); ok {
-						observedUsage.observe(
-							detail,
-							openAIStyleUsageTokenFieldsExist(gjson.GetBytes(eventRaw, "response.usage")),
-							detail.ResponseServiceTier != "",
-						)
-					}
+					accepted := sawEvent
+					reporter.observeResponseModel(eventRaw)
+					sawEvent = observeXAIResponseEvent(&observedUsage, eventRaw) || sawEvent
 					for _, eventData := range responseNormalizer.normalize(eventRaw) {
 						if len(eventData) == 0 {
 							pendingEventLine = nil
@@ -1060,15 +1138,7 @@ func (e *XAIExecutor) ExecuteStream(
 						case "response.output_item.done":
 							xaiCollectOutputItemDone(eventData, outputItemsByIndex, &outputItemsFallback)
 						case "error", "response.error", "response.failed":
-							eventErr, ok := parseCodexEventError(eventData)
-							if !ok {
-								eventErr = markResponseStarted(
-									statusErr{
-										code: http.StatusBadGateway,
-										msg:  "xai executor: upstream returned an unrecognized error event",
-									},
-								)
-							}
+							eventErr := xaiStreamResponseError(eventData, httpResp.Header, accepted)
 							recordAPIResponseError(ctx, e.cfg, eventErr)
 							reporter.publishFailureWithDetail(ctx, observedUsage.detail, eventErr)
 							select {
@@ -1132,9 +1202,7 @@ func (e *XAIExecutor) ExecuteStream(
 			return
 		}
 		if !sawTerminal && ctx.Err() == nil {
-			errIncomplete := markResponseStarted(
-				fmt.Errorf("xai stream ended before response.completed or response.incomplete"),
-			)
+			errIncomplete := xaiMissingStreamTerminal(sawEvent)
 			recordAPIResponseError(ctx, e.cfg, errIncomplete)
 			reporter.publishFailureWithDetail(ctx, observedUsage.detail, errIncomplete)
 			select {
@@ -1539,7 +1607,6 @@ func (e *XAIExecutor) prepareResponsesRequestWithContext(
 		); previousID != "" {
 			body, _ = sjson.SetBytes(body, "previous_response_id", previousID)
 		}
-		body = buildXAIWebsocketRequestBody(body)
 	}
 	body = sanitizeXAIResponsesBody(body)
 	if opts.Alt == "responses/compact" {
@@ -1569,12 +1636,15 @@ func (e *XAIExecutor) prepareResponsesRequestWithContext(
 		return nil, err
 	}
 	patchDeclarations := bytes.Clone(body)
-	toolIdentity := newXAIToolIdentityNormalizer(body)
 	body, err = translatorcommon.NormalizeResponsesPatchTools(body)
 	if err != nil {
 		return nil, statusErr{code: http.StatusBadRequest, msg: err.Error()}
 	}
-	body = promoteXAIAdditionalTools(body)
+	body, err = promoteXAIAdditionalTools(body)
+	if err != nil {
+		return nil, statusErr{code: http.StatusBadRequest, msg: err.Error()}
+	}
+	toolIdentity := newXAIToolIdentityNormalizer(body)
 	willInjectXSearch := e.cfg != nil && e.cfg.XAI.InjectXSearch && opts.Alt != "responses/compact"
 	var dispatcherState *xaiNamespaceDispatcherState
 	if xaiShouldFoldNamespaceTools(body, willInjectXSearch) {
@@ -2712,6 +2782,9 @@ func buildXAINamespaceDispatcher(tool gjson.Result) ([]byte, xaiNamespaceDispatc
 		}
 		toolDescriptions = append(toolDescriptions, entry)
 	}
+	if len(toolNames) == 0 {
+		return nil, ref, nil
+	}
 	if len(toolDescriptions) > 0 {
 		catalog := "Available tools in this namespace:\n" + strings.Join(toolDescriptions, "\n")
 		if description == "" {
@@ -2775,7 +2848,7 @@ func (s *xaiNamespaceDispatcherState) normalizeToolChoice(body []byte) []byte {
 			return
 		}
 		namespace := strings.TrimSpace(choice.Get("namespace").String())
-		if _, ok := s.dispatchers[namespace]; !ok {
+		if _, declared := s.dispatchers[namespace].children[strings.TrimSpace(choice.Get("name").String())]; !declared {
 			return
 		}
 		updated, err := sjson.SetBytes(body, path+".name", namespace)

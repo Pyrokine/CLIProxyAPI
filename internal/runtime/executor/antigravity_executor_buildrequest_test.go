@@ -7,6 +7,7 @@ import (
 	"regexp"
 	"testing"
 
+	"github.com/Pyrokine/CLIProxyAPI/v6/internal/config"
 	cliproxyauth "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/executor"
 	sdktranslator "github.com/Pyrokine/CLIProxyAPI/v6/sdk/translator"
@@ -37,6 +38,69 @@ func TestAntigravityBuildRequest_SanitizesAntigravityToolSchema(t *testing.T) {
 		t.Fatalf("parameters missing or invalid type")
 	}
 	assertSchemaSanitizedAndPropertyPreserved(t, params)
+}
+
+func TestAntigravityBuildRequestSelectsLegacyToolSchemaForModel(t *testing.T) {
+	payload := []byte(`{"request":{"contents":[{"role":"user","parts":[{"text":"hi"}]}],
+		"tools":[{"functionDeclarations":[{"name":"lookup","parameters":{"type":"object","required":["value"],
+		"properties":{"value":{"anyOf":[{"type":"string"},{"type":"integer"}]}}}}]}]}}`)
+	for _, tc := range []struct {
+		model  string
+		strict bool
+	}{
+		{model: "gemini-3-pro-preview"},
+		{model: "claude-opus-4-6", strict: true},
+	} {
+		t.Run(
+			tc.model, func(t *testing.T) {
+				auth := &cliproxyauth.Auth{Metadata: map[string]any{"project_id": "fixture-project"}}
+				body, _, err := (&AntigravityExecutor{}).prepareAntigravityRequestPayload(
+					t.Context(), auth, cliproxyexecutor.Request{Model: tc.model}, cliproxyexecutor.Options{}, payload,
+					payload,
+				)
+				if err != nil {
+					t.Fatal(err)
+				}
+				union := gjson.GetBytes(
+					body, "request.tools.0.functionDeclarations.0.parameters.properties.value.anyOf",
+				)
+				validated := gjson.GetBytes(
+					body, "request.toolConfig.functionCallingConfig.mode",
+				).String() == "VALIDATED"
+				if validated != tc.strict || (len(union.Array()) == 2) == tc.strict {
+					t.Fatalf("unexpected outbound schema for %s: %s", tc.model, body)
+				}
+			},
+		)
+	}
+}
+
+func TestAntigravityClaudeToolNoneSurvivesUntilFinalRules(t *testing.T) {
+	const model = "claude-opus-4-6"
+	const path = "request.toolConfig.functionCallingConfig.mode"
+	payload := []byte(
+		(`{"request":{"contents":[{"role":"user","parts":[{"text":"hi"}]}],"toolConfig":{` +
+			`"functionCallingConfig":{"mode":"NONE"}}}}`),
+	)
+	for _, want := range []string{"NONE", "AUTO"} {
+		cfg := &config.Config{}
+		if want == "AUTO" {
+			cfg.Payload.Override = []config.PayloadRule{
+				{
+					Models: []config.PayloadModelRule{{Name: model}},
+					Params: map[string]any{"toolConfig.functionCallingConfig.mode": want},
+				},
+			}
+		}
+		executor := NewAntigravityExecutor(cfg)
+		body, _, err := executor.prepareAntigravityRequestPayload(
+			t.Context(), &cliproxyauth.Auth{Metadata: map[string]any{"project_id": "fixture-project"}},
+			cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{}, payload, payload,
+		)
+		if err != nil || gjson.GetBytes(body, path).Str != want {
+			t.Fatalf("expected %s on the wire: %s %v", want, body, err)
+		}
+	}
 }
 
 func TestAntigravityBuildRequestRoutesImageGeneration(t *testing.T) {
@@ -71,7 +135,7 @@ func TestAntigravityBuildRequestRoutesImageGeneration(t *testing.T) {
 			test.name, func(t *testing.T) {
 				executor := &AntigravityExecutor{}
 				auth := &cliproxyauth.Auth{Metadata: map[string]any{"project_id": "test-project"}}
-				payload, err := executor.prepareAntigravityRequestPayload(
+				payload, wireSession, err := executor.prepareAntigravityRequestPayload(
 					context.Background(), auth,
 					cliproxyexecutor.Request{Model: "gemini-3.1-flash-image"},
 					cliproxyexecutor.Options{Metadata: map[string]any{"session_id": "derived-session-id"}},
@@ -85,6 +149,7 @@ func TestAntigravityBuildRequestRoutesImageGeneration(t *testing.T) {
 					auth,
 					"token",
 					payload,
+					wireSession,
 					false,
 					"",
 					"https://example.com",
@@ -178,7 +243,7 @@ func buildRequestBodyFromPayload(t *testing.T, modelName string) map[string]any 
 		}
 	}`)
 
-	payload, err := executor.prepareAntigravityRequestPayload(
+	payload, wireSession, err := executor.prepareAntigravityRequestPayload(
 		context.Background(), auth,
 		cliproxyexecutor.Request{Model: modelName}, cliproxyexecutor.Options{}, payload, payload,
 	)
@@ -186,7 +251,7 @@ func buildRequestBodyFromPayload(t *testing.T, modelName string) map[string]any 
 		t.Fatal(err)
 	}
 	req, err := executor.buildRequest(
-		context.Background(), auth, "token", payload, false, "", "https://example.com",
+		context.Background(), auth, "token", payload, wireSession, false, "", "https://example.com",
 	)
 	if err != nil {
 		t.Fatalf("buildRequest error: %v", err)

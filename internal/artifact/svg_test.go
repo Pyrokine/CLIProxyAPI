@@ -53,7 +53,11 @@ func TestSVGArtifactRequiresAnActualSVGDocument(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				defer file.Close()
+				defer func() {
+					if err := file.Close(); err != nil {
+						t.Errorf("close SVG file: %v", err)
+					}
+				}()
 				result, err := io.ReadAll(file)
 				if err != nil {
 					t.Fatal(err)

@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"crypto/sha1"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/binary"
 	"errors"
@@ -139,7 +140,11 @@ func TestXAIManagerRegistryOwnsWebsocketOriginalContract(t *testing.T) {
 				session := executor.wsExec.store.getOrCreate(sessionID)
 				session.conn, session.readerConn = conn, conn
 				session.connCloser = newWebsocketConnectionCloser(conn)
-				session.authID, session.credentialSHA256 = auth.ID, cliproxyauth.AccessTokenSHA256(auth)
+				session.authID = auth.ID
+				token, _ := xaiCreds(auth)
+				session.credentialSHA256 = (xaiWebsocketStateOwner{
+					model: "grok-4.3", credential: sha256.Sum256([]byte(token)),
+				}).connectionIdentity()
 				session.wsURL = "ws://continuation125.invalid/responses"
 				configureXAIWebsocketConn(session, conn)
 				go executor.wsExec.readSessionLoop(session, conn)
@@ -237,12 +242,12 @@ func TestXAIResponseIDRewritePreservesOriginalData(t *testing.T) {
 }
 
 func TestXAIEmittedResponseIDOriginalFourTurnRoundTrip(t *testing.T) {
-	store := &xaiWebsocketIDStateStore{sessions: make(map[string]*xaiWebsocketIDState)}
+	state := &xaiWebsocketIDState{}
 	previous := ""
 	for turn := range 4 {
 		payload := []byte(fmt.Sprintf(`{"previous_response_id":%q,"input":[]}`, previous))
-		mapper := newXAIWebsocketRequestIDMapper(store, "synthetic-id-roundtrip", payload)
-		upstream, err := mapper.upstreamRequestPayload(payload)
+		mapper := newXAIWebsocketRequestIDMapper(state, payload)
+		upstream, err := mapper.upstreamRequestPayload(payload, "response.create")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -256,9 +261,13 @@ func TestXAIEmittedResponseIDOriginalFourTurnRoundTrip(t *testing.T) {
 				wantPrevious,
 			)
 		}
-		response := mapper.downstreamResponsePayload(
-			[]byte(`{"type":"response.completed","response":{"id":"resp-up","output":[]}}`),
-		)
+		terminal := []byte(`{"type":"response.completed","response":{"id":"resp-up","output":[]}}`)
+		commit, err := mapper.prepareTranscriptTurn(upstream, terminal, mapper.prependedTranscript)
+		if err != nil || commit == nil {
+			t.Fatalf("could not stage terminal: %v", err)
+		}
+		response := mapper.downstreamResponsePayload(terminal)
+		commit()
 		previous = gjson.GetBytes(response, "response.id").String()
 		t.Logf("turn=%d emitted ID=%s", turn+1, previous)
 	}

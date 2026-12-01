@@ -37,7 +37,7 @@ func TestDevinToolCallIDRoundTripThroughClaude(t *testing.T) {
 
 					var clientID string
 					if !stream {
-						interaction, _, _, err := consumeDevinFrames(bytes.NewReader(frames), model)
+						interaction, _, _, err := consumeDevinFrames(bytes.NewReader(frames), model, nil, nil)
 						if err != nil {
 							t.Fatalf("consumeDevinFrames: %v", err)
 						}
@@ -51,7 +51,7 @@ func TestDevinToolCallIDRoundTripThroughClaude(t *testing.T) {
 						go func() {
 							defer close(out)
 							executor.streamDevinFrames(
-								ctx, bytes.NewReader(frames),
+								nil, ctx, bytes.NewReader(frames),
 								cliproxyexecutor.Request{Model: model},
 								cliproxyexecutor.Options{ResponseFormat: sdktranslator.FormatClaude}, nil,
 								newUsageReporter(ctx, executor, model, nil), out,
@@ -92,7 +92,7 @@ func TestDevinToolCallIDRoundTripThroughClaude(t *testing.T) {
 							},
 						},
 						cliproxyexecutor.Request{Model: model, Payload: request},
-						cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatClaude}, false,
+						cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatClaude}, false, nil,
 					)
 					if err != nil {
 						t.Fatalf("prepareDevinRequest: %v", err)

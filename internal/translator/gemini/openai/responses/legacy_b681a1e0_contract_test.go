@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	internalsignature "github.com/Pyrokine/CLIProxyAPI/v6/internal/signature"
+	sdktranslator "github.com/Pyrokine/CLIProxyAPI/v6/sdk/translator"
 	"github.com/tidwall/gjson"
 )
 
@@ -213,6 +214,40 @@ func TestConvertOpenAIResponsesRequestToGemini_MultipleMidSessionDeveloperMessag
 	}
 	if turn2Parts[2].Get("text").String() != "Proceed" {
 		t.Fatalf("part 2 mismatch; output=%s", output)
+	}
+}
+
+func TestRegisteredGeminiResponsesParallelOutputsAcrossDeveloperNotice(t *testing.T) {
+	body := []byte(`{"input":[
+		{"type":"message","role":"user","content":"start"},
+		{"type":"function_call","call_id":"call_a","name":"first","arguments":"{}"},
+		{"type":"function_call","call_id":"call_b","name":"second","arguments":"{}"},
+		{"type":"function_call_output","call_id":"call_b","output":"B"},
+		{"type":"message","role":"developer","content":"notice one"},
+		{"type":"message","role":"system","content":[{"type":"input_text","text":"notice two"}]},
+		{"type":"function_call_output","call_id":"call_a","output":"A"},
+		{"type":"message","role":"user","content":"follow-up"}]}`)
+	out, err := sdktranslator.TranslateRequestChecked(
+		t.Context(), sdktranslator.FormatOpenAIResponse,
+		sdktranslator.FormatGemini, "gemini-3-flash", body, true,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := internalsignature.ValidateGeminiFunctionCallPairing(out); err != nil {
+		t.Fatalf("invalid result pairing: %v; payload=%s", err, out)
+	}
+	parts := gjson.GetBytes(out, "contents.2.parts").Array()
+	if len(parts) != 2 || parts[0].Get("functionResponse.id").String() != "call_a" ||
+		parts[0].Get("functionResponse.response.result").String() != "A" ||
+		parts[1].Get("functionResponse.id").String() != "call_b" ||
+		parts[1].Get("functionResponse.response.result").String() != "B" {
+		t.Fatalf("parallel result turn differs: %s", out)
+	}
+	parts = gjson.GetBytes(out, "contents.3.parts").Array()
+	if len(parts) != 3 || !strings.Contains(parts[0].Get("text").String(), "notice one") ||
+		!strings.Contains(parts[1].Get("text").String(), "notice two") || parts[2].Get("text").String() != "follow-up" {
+		t.Fatalf("intervening notices lost or reordered: %s", out)
 	}
 }
 

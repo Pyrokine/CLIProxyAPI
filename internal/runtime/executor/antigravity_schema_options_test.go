@@ -22,7 +22,7 @@ func TestSanitizeAntigravityRequestSchemasPreservesResponseUnionAndEnumType(t *t
 	}}`
 
 	for _, requirePlaceholder := range []bool{false, true} {
-		got := sanitizeAntigravityRequestSchemas(payload, requirePlaceholder)
+		got := sanitizeAntigravityRequestSchemas(payload, requirePlaceholder, requirePlaceholder)
 		responseSchema := gjson.Get(got, "request.generationConfig.responseSchema")
 		action := responseSchema.Get("properties.action")
 		if action.Get("anyOf").Exists() || action.Get("type").String() != "object" || !action.Get("nullable").Bool() {

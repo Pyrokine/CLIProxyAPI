@@ -20,8 +20,10 @@ func TestNanoBanana21ChatImagesKeepIndicesAndReplaySignatures(t *testing.T) {
 				var images []json.RawMessage
 				for index, signature := range []string{"EgYKBAECAwQ=", "EgYKBAEGBwg="} {
 					wire := fmt.Sprintf(
-						`{"responseId":"synthetic","candidates":[{"content":{"role":"model","parts":[{"inlineData":{"mimeType":"image/webp","data":"QUFB"},"thoughtSignature":%q}]}%s}]}`,
-						signature, []string{"", `,"finishReason":"STOP"`}[index],
+						(`{"responseId":"synthetic","candidates":[{"content":{"role":"model","parts":[{` +
+							`"inlineData":{"mimeType":"image/webp","data":"QUFB"},"thoughtSignature":%q}]}%s}]}`),
+						signature,
+						[]string{"", `,"finishReason":"STOP"`}[index],
 					)
 					if channel != translator.FormatGemini {
 						wire = `{"response":` + wire + `}`
@@ -33,7 +35,8 @@ func TestNanoBanana21ChatImagesKeepIndicesAndReplaySignatures(t *testing.T) {
 					for _, chunk := range chunks {
 						root := gjson.ParseBytes(bytes.TrimSpace(bytes.TrimPrefix(chunk, []byte("data:"))))
 						for _, image := range root.Get("choices.0.delta.images").Array() {
-							if image.Get("index").Int() != int64(index) || image.Get("extra_content.google.thought_signature").String() != signature {
+							if image.Get("index").Int() != int64(index) ||
+								image.Get("extra_content.google.thought_signature").String() != signature {
 								t.Fatalf("image index/signature lost: %s", chunk)
 							}
 							images = append(images, json.RawMessage(image.Raw))
@@ -48,7 +51,8 @@ func TestNanoBanana21ChatImagesKeepIndicesAndReplaySignatures(t *testing.T) {
 					t.Fatal(err)
 				}
 				replay := []byte(fmt.Sprintf(
-					`{"model":"gemini-nano-banana-2.1","messages":[{"role":"user","content":"draw"},{"role":"assistant","content":"result","images":%s},{"role":"user","content":"edit"}]}`,
+					(`{"model":"gemini-nano-banana-2.1","messages":[{"role":"user","content":"draw"},{` +
+						`"role":"assistant","content":"result","images":%s},{"role":"user","content":"edit"}]}`),
 					encoded,
 				))
 				body, err := translator.TranslateRequestChecked(

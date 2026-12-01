@@ -581,7 +581,9 @@ func TestXAIVideosMutationsDispatchNormalizedSource(t *testing.T) {
 }
 
 func TestNormalizeXAIVideoMutationRejectsAmbiguousSource(t *testing.T) {
-	payload, videoID, err := runtimeexecutor.NormalizeXAIVideoMutation([]byte(`{"id":"draft label A","id":"draft label B"}`))
+	payload, videoID, err := runtimeexecutor.NormalizeXAIVideoMutation(
+		[]byte(`{"id":"draft label A","id":"draft label B"}`),
+	)
 	if err == nil || payload != nil || videoID != "" {
 		t.Fatal("ambiguous source must return an error without a payload or an ID")
 	}

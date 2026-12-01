@@ -10,6 +10,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/signature"
@@ -27,33 +28,35 @@ type params struct {
 	ResponseType     int
 	ResponseIndex    int
 	HasContent       bool // Tracks whether any content (text, thinking, or tool use) has been output
-	ToolNameMap      map[string]string
+	Tools            util.ClaudeGoogleToolProjections
+	ToolProjection   util.ClaudeToolProjection
+	ToolWireID       string
+	ToolInput        []string
+	ToolSignatures   []string
 	ToolCallCounter  int
 	SawToolCall      bool
 	HasFinalEvents   bool
 	Done             bool
 	FinishReason     string
 	Usage            geminiopenai.GeminiUsage
+
+	CandidateIndex  int64
+	HasCandidate    bool
+	VertexSeen      bool
+	VertexArguments translatorcommon.VertexToolArguments
+	VertexParts     []vertexClaudePart
+	VertexPartBytes int
 }
 
-func geminiClaudeStopReason(finishReason string, sawToolCall bool) string {
-	if sawToolCall {
-		return "tool_use"
-	}
-	switch finishReason {
-	case "MAX_TOKENS":
-		return "max_tokens"
-	case "SAFETY",
-		"RECITATION",
-		"PROHIBITED_CONTENT",
-		"SPII",
-		"BLOCKLIST",
-		"MALFORMED_FUNCTION_CALL",
-		"IMAGE_SAFETY":
-		return "refusal"
-	default:
-		return "end_turn"
-	}
+type vertexClaudePart struct {
+	call          *translatorcommon.VertexToolCall
+	raw           string
+	signature     string
+	attachments   []string
+	bytes         int
+	sent          int
+	started       bool
+	holdArguments bool
 }
 
 func compatibleGeminiPartSignature(part gjson.Result, blockKind signature.BlockKind) (string, bool) {
@@ -71,8 +74,18 @@ func compatibleGeminiPartSignature(part gjson.Result, blockKind signature.BlockK
 	return "", false
 }
 
-func nextClaudeToolUseID(state *params, functionCall gjson.Result) string {
-	if nativeID := translatorcommon.GeminiToolCallID(functionCall); nativeID != "" {
+func geminiClaudeToolProjections(original, sent []byte) util.ClaudeGoogleToolProjections {
+	tools := gjson.GetBytes(sent, "tools")
+	if !tools.IsArray() {
+		return util.ClaudeGoogleToolProjections{}
+	}
+	active, known := util.ClaudeToolDeclarations(original)
+	active = slices.DeleteFunc(active, func(tool gjson.Result) bool { return !tool.Get("input_schema").IsObject() })
+	return util.NewClaudeGoogleToolProjections(active, known, tools, util.SanitizeFunctionName)
+}
+
+func nextClaudeToolUseID(state *params, nativeID string) string {
+	if nativeID != "" {
 		return util.SanitizeClaudeToolID(nativeID)
 	}
 	state.ToolCallCounter++
@@ -107,7 +120,7 @@ func claudeUsageFromGemini(usage gjson.Result) (inputTokens, outputTokens, cache
 func convertGeminiResponseToClaude(
 	_ context.Context,
 	_ string,
-	originalRequestRawJSON, _, rawJSON []byte,
+	originalRequestRawJSON, requestRawJSON, rawJSON []byte,
 	param *any,
 ) [][]byte {
 	if *param == nil {
@@ -116,7 +129,7 @@ func convertGeminiResponseToClaude(
 			HasFirstResponse: false,
 			ResponseType:     0,
 			ResponseIndex:    0,
-			ToolNameMap:      util.ToolNameMapFromClaudeRequest(originalRequestRawJSON),
+			Tools:            geminiClaudeToolProjections(originalRequestRawJSON, requestRawJSON),
 			SawToolCall:      false,
 		}
 	}
@@ -133,7 +146,8 @@ func convertGeminiResponseToClaude(
 		template := []byte(`{"type":"message_delta","delta":{},"usage":{"input_tokens":0,"output_tokens":0}}`)
 		if final {
 			template, _ = sjson.SetBytes(
-				template, "delta.stop_reason", geminiClaudeStopReason(state.FinishReason, state.SawToolCall),
+				template, "delta.stop_reason",
+				translatorcommon.GeminiClaudeStopReason(state.FinishReason, state.SawToolCall),
 			)
 			template, _ = sjson.SetBytes(template, "delta.stop_sequence", nil)
 		}
@@ -145,6 +159,73 @@ func convertGeminiResponseToClaude(
 			template, _ = sjson.SetBytes(template, "usage.cache_read_input_tokens", state.Usage.CachedTokens)
 		}
 		appendEvent("message_delta", string(template))
+	}
+	appendSignatureDelta := func(signature string) {
+		if signature == "" {
+			return
+		}
+		data, _ := sjson.SetBytes(
+			[]byte(fmt.Sprintf(
+				`{"type":"content_block_delta","index":%d,"delta":{"type":"signature_delta","signature":""}}`,
+				state.ResponseIndex,
+			)),
+			"delta.signature", signature,
+		)
+		appendEvent("content_block_delta", string(data))
+		state.HasContent = true
+	}
+	stopBlock := func() {
+		appendEvent("content_block_stop", fmt.Sprintf(`{"type":"content_block_stop","index":%d}`, state.ResponseIndex))
+		state.ResponseIndex++
+		state.ResponseType = 0
+	}
+	startThinkingBlock := func() {
+		appendEvent(
+			"content_block_start", fmt.Sprintf(
+				`{"type":"content_block_start","index":%d,"content_block":{"type":"thinking","thinking":""}}`,
+				state.ResponseIndex,
+			),
+		)
+		state.ResponseType = 2
+	}
+	emitToolInput := func(input string) {
+		if input != "" {
+			data, _ := sjson.SetBytes(
+				[]byte(fmt.Sprintf(
+					`{"type":"content_block_delta","index":%d,"delta":{"type":"input_json_delta","partial_json":""}}`,
+					state.ResponseIndex,
+				)),
+				"delta.partial_json", input,
+			)
+			appendEvent("content_block_delta", string(data))
+		}
+	}
+	closeCurrentBlock := func() {
+		if state.ResponseType == 0 {
+			return
+		}
+		if state.ResponseType == 3 {
+			emitToolInput(util.JoinClaudeToolArgumentChunks(state.ToolInput))
+			state.ToolInput = nil
+			state.ToolProjection = util.ClaudeToolProjection{}
+			state.ToolWireID = ""
+		}
+		stopBlock()
+		for _, toolSignature := range state.ToolSignatures {
+			startThinkingBlock()
+			appendSignatureDelta(toolSignature)
+			stopBlock()
+		}
+		state.ToolSignatures = nil
+	}
+	appendSignatureCarrier := func(signature string) {
+		if signature == "" {
+			return
+		}
+		closeCurrentBlock()
+		startThinkingBlock()
+		appendSignatureDelta(signature)
+		stopBlock()
 	}
 	finishMessage := func() {
 		if !state.HasFirstResponse {
@@ -160,19 +241,65 @@ func convertGeminiResponseToClaude(
 			state.ResponseType = 1
 			state.HasContent = true
 		}
-		if state.ResponseType != 0 {
-			appendEvent(
-				"content_block_stop",
-				fmt.Sprintf(`{"type":"content_block_stop","index":%d}`, state.ResponseIndex),
-			)
-			state.ResponseType = 0
-		}
+		closeCurrentBlock()
 		if !state.HasFinalEvents {
 			appendUsageDelta(true)
 			state.HasFinalEvents = true
 		}
 	}
+	if bytes.HasPrefix(rawJSON, []byte("data:")) {
+		rawJSON = bytes.TrimSpace(rawJSON[5:])
+	}
+	fail := func(payload []byte) [][]byte {
+		if state.ResponseType == 3 && len(state.VertexParts) == 0 {
+			closeCurrentBlock()
+		}
+		state.VertexArguments = translatorcommon.VertexToolArguments{}
+		state.VertexParts, state.VertexPartBytes = nil, 0
+		state.Done = true
+		return [][]byte{append(output, translatorcommon.SSEEventData("error", payload)...)}
+	}
+	failArgs := func(err error) [][]byte {
+		payload, _ := sjson.SetBytes(
+			[]byte(`{"type":"error","error":{"type":"api_error"}}`), "error.message", err.Error(),
+		)
+		return fail(payload)
+	}
+	root := gjson.ParseBytes(rawJSON)
+	if response := root.Get("response"); response.Get("candidates").IsArray() ||
+		response.Get("usageMetadata").Exists() ||
+		response.Get("error").IsObject() {
+		root = response
+	}
+	// Claude represents one choice, even when Vertex delivers other candidates in separate frames.
+	var candidate gjson.Result
+	candidates := root.Get("candidates")
+	candidates.ForEach(
+		func(position, choice gjson.Result) bool {
+			index := position.Int()
+			if native := choice.Get("index"); native.Type == gjson.Number {
+				index = native.Int()
+			}
+			if !state.HasCandidate || index == state.CandidateIndex {
+				state.HasCandidate, state.CandidateIndex = true, index
+				candidate = choice
+				return false
+			}
+			return true
+		},
+	)
+	if root.Get("error").IsObject() || candidate.Raw == candidates.Get("0").Raw {
+		if failure := translatorcommon.GeminiClaudeTerminalError(root, state.HasContent); failure != nil {
+			return fail(failure)
+		}
+	}
 	if bytes.Equal(rawJSON, []byte("[DONE]")) {
+		if err := state.VertexArguments.CheckEnd(); err != nil {
+			return failArgs(err)
+		}
+		if state.VertexSeen && state.FinishReason == "" {
+			return failArgs(fmt.Errorf("the Vertex tool stream ended without a finish reason"))
+		}
 		if !state.HasFirstResponse {
 			return [][]byte{}
 		}
@@ -182,267 +309,262 @@ func convertGeminiResponseToClaude(
 		return [][]byte{output}
 	}
 
-	appendSignatureDelta := func(signature string) {
-		state := (*param).(*params)
-		if signature == "" {
-			return
-		}
-		if state.ResponseType != 2 {
-			if state.ResponseType != 0 {
-				appendEvent(
-					"content_block_stop",
-					fmt.Sprintf(`{"type":"content_block_stop","index":%d}`, state.ResponseIndex),
-				)
-				state.ResponseIndex++
-			}
-			appendEvent(
-				"content_block_start",
-				fmt.Sprintf(
-					`{"type":"content_block_start","index":%d,"content_block":{"type":"thinking","thinking":""}}`,
-					state.ResponseIndex,
-				),
-			)
-			state.ResponseType = 2
-		}
-		data, _ := sjson.SetBytes(
-			[]byte(fmt.Sprintf(
-				`{"type":"content_block_delta","index":%d,"delta":{"type":"signature_delta","signature":""}}`,
-				state.ResponseIndex,
-			)), "delta.signature", signature,
-		)
-		appendEvent("content_block_delta", string(data))
-		state.HasContent = true
-	}
-	appendSignatureCarrier := func(signature string) {
-		if signature == "" {
-			return
-		}
-		if state.ResponseType != 0 {
-			appendEvent(
-				"content_block_stop",
-				fmt.Sprintf(`{"type":"content_block_stop","index":%d}`, state.ResponseIndex),
-			)
-			state.ResponseIndex++
-		}
-		appendEvent(
-			"content_block_start", fmt.Sprintf(
-				`{"type":"content_block_start","index":%d,"content_block":{"type":"thinking","thinking":""}}`,
-				state.ResponseIndex,
-			),
-		)
-		data, _ := sjson.SetBytes(
-			[]byte(fmt.Sprintf(
-				`{"type":"content_block_delta","index":%d,"delta":{"type":"signature_delta","signature":""}}`,
-				state.ResponseIndex,
-			)),
-			"delta.signature", signature,
-		)
-		appendEvent("content_block_delta", string(data))
-		appendEvent(
-			"content_block_stop",
-			fmt.Sprintf(`{"type":"content_block_stop","index":%d}`, state.ResponseIndex),
-		)
-		state.ResponseIndex++
-		state.ResponseType = 0
-		state.HasContent = true
-	}
-
 	// Initialize the streaming session with a message_start event
 	// This is only sent for the very first response chunk
 	if !(*param).(*params).HasFirstResponse {
 		// Create the initial message structure with default values
 		// This follows the Claude API specification for streaming message initialization
 		messageStartTemplate := []byte(
-			(`{"type":"message_start","message":{"id":"msg_1nZdL29xx5MUA1yADyHTEsnR8uuvGzszyY","type":"` +
+			(`{"type":"message_start","message":{"id":"","type":"` +
 				`message","role":"assistant","content":[],"model":"claude-3-5-sonnet-20241022","stop_reason":` +
 				`null,"stop_sequence":null,"usage":{"input_tokens":0,"output_tokens":0}}}`),
 		)
 
 		// Override default values with actual response metadata if available
-		if modelVersionResult := gjson.GetBytes(rawJSON, "modelVersion"); modelVersionResult.Exists() {
+		if modelVersionResult := root.Get("modelVersion"); modelVersionResult.Exists() {
 			messageStartTemplate, _ = sjson.SetBytes(
 				messageStartTemplate,
 				"message.model",
 				modelVersionResult.String(),
 			)
 		}
-		if responseIDResult := gjson.GetBytes(rawJSON, "responseId"); responseIDResult.Exists() {
-			messageStartTemplate, _ = sjson.SetBytes(
-				messageStartTemplate,
-				"message.id",
-				responseIDResult.String(),
-			)
-		}
+		messageStartTemplate, _ = sjson.SetBytes(
+			messageStartTemplate, "message.id", translatorcommon.ResponseID(root.Get("responseId").String(), "msg_"),
+		)
 		appendEvent("message_start", string(messageStartTemplate))
 
 		(*param).(*params).HasFirstResponse = true
 	}
 
-	// Process the response parts array from the backend client
-	// Each part can contain text content, thinking content, or function calls
-	partsResult := gjson.GetBytes(rawJSON, "candidates.0.content.parts")
-	if partsResult.IsArray() {
-		partResults := partsResult.Array()
-		for i := range partResults {
-			partResult := partResults[i]
+	startTool := func(wireName, wireID, thoughtSignature string) {
+		closeCurrentBlock()
+		state.ToolWireID = strings.Clone(wireID)
+		state.ToolProjection = state.Tools.Resolve(wireName)
+		clientToolName := state.ToolProjection.Name
+		if clientToolName == "" {
+			clientToolName = wireName
+		}
+		data := []byte(fmt.Sprintf(
+			(`{"type":"content_block_start","index":%d,"content_block":{"type":"tool_use","id":"","name":"",` +
+				`"input":{}}}`),
+			state.ResponseIndex,
+		))
+		data, _ = sjson.SetBytes(data, "content_block.id", nextClaudeToolUseID(state, wireID))
+		data, _ = sjson.SetBytes(data, "content_block.name", clientToolName)
+		if thoughtSignature != "" {
+			data, _ = sjson.SetBytes(data, "content_block.signature", thoughtSignature)
+		}
+		appendEvent("content_block_start", string(data))
+		state.ResponseType = 3
+		state.HasContent = true
+	}
+	emitPart := func(partResult gjson.Result) {
+		// Extract the different types of content from each part
+		partTextResult := partResult.Get("text")
+		functionCallResult := partResult.Get("functionCall")
+		blockKind := signature.BlockKindGeminiModelPart
+		if functionCallResult.Exists() {
+			blockKind = signature.BlockKindGeminiFunctionCall
+		}
+		thoughtSignature, hasThoughtSignature := compatibleGeminiPartSignature(partResult, blockKind)
 
-			// Extract the different types of content from each part
-			partTextResult := partResult.Get("text")
-			functionCallResult := partResult.Get("functionCall")
-			blockKind := signature.BlockKindGeminiModelPart
-			if functionCallResult.Exists() {
-				blockKind = signature.BlockKindGeminiFunctionCall
+		if hasThoughtSignature && !partTextResult.Exists() && !functionCallResult.Exists() {
+			if state.ResponseType == 2 {
+				appendSignatureDelta(thoughtSignature)
+			} else {
+				appendSignatureCarrier(thoughtSignature)
 			}
-			thoughtSignature, hasThoughtSignature := compatibleGeminiPartSignature(partResult, blockKind)
+			return
+		}
 
-			if hasThoughtSignature && !partTextResult.Exists() && !functionCallResult.Exists() {
+		// Handle text content (both regular content and thinking)
+		if partTextResult.Exists() {
+			isThinking := partResult.Get("thought").Bool()
+			if hasThoughtSignature && partTextResult.String() == "" {
 				if state.ResponseType == 2 {
 					appendSignatureDelta(thoughtSignature)
 				} else {
 					appendSignatureCarrier(thoughtSignature)
 				}
-				continue
+				return
 			}
-
-			// Handle text content (both regular content and thinking)
-			if partTextResult.Exists() {
-				isThinking := partResult.Get("thought").Bool()
-				if hasThoughtSignature && partTextResult.String() == "" {
-					if state.ResponseType == 2 {
-						appendSignatureDelta(thoughtSignature)
-					} else {
-						appendSignatureCarrier(thoughtSignature)
-					}
-					continue
-				}
-				if hasThoughtSignature && !isThinking {
-					appendSignatureCarrier(thoughtSignature)
-				}
-				blockState := &translatorcommon.ClaudeBlockState{
-					ResponseType:  (*param).(*params).ResponseType,
-					ResponseIndex: (*param).(*params).ResponseIndex,
-					HasContent:    (*param).(*params).HasContent,
-				}
-				for _, ev := range translatorcommon.EmitTextOrThinkingBlock(
-					blockState, partTextResult.String(), isThinking,
-				) {
-					appendEvent(ev.Event, ev.Data)
-				}
-				(*param).(*params).ResponseType = blockState.ResponseType
-				(*param).(*params).ResponseIndex = blockState.ResponseIndex
-				(*param).(*params).HasContent = blockState.HasContent
-				if isThinking {
-					appendSignatureDelta(thoughtSignature)
-				}
-			} else if functionCallResult.Exists() {
-				// Handle function/tool calls from the AI model
-				// This processes tool usage requests and formats them for Claude API compatibility
-				(*param).(*params).SawToolCall = true
-				upstreamToolName := functionCallResult.Get("name").String()
-				clientToolName := util.MapToolName((*param).(*params).ToolNameMap, upstreamToolName)
-
-				// FIX: Handle streaming split/delta where name might be empty in subsequent chunks.
-				// If we are already in tool use mode and name is empty, treat as continuation (delta).
-				if (*param).(*params).ResponseType == 3 && upstreamToolName == "" {
-					if fcArgsResult := functionCallResult.Get("args"); fcArgsResult.Exists() {
-						data, _ := sjson.SetBytes(
-							[]byte(fmt.Sprintf(
-								`{"type":"content_block_delta","index":%d,"delta":{"type":`+
-									`"input_json_delta","partial_json":`+
-									`""}}`,
-								(*param).(*params).ResponseIndex,
-							)), "delta.partial_json", fcArgsResult.Raw,
-						)
-						appendEvent("content_block_delta", string(data))
-					}
-					if hasThoughtSignature {
-						appendSignatureCarrier(thoughtSignature)
-					}
-					continue
-				}
-
-				// Handle state transitions when switching to function calls
-				// Close any existing function call block first
-				if (*param).(*params).ResponseType == 3 {
-					appendEvent(
-						"content_block_stop",
-						fmt.Sprintf(`{"type":"content_block_stop","index":%d}`, (*param).(*params).ResponseIndex),
-					)
-					(*param).(*params).ResponseIndex++
-					(*param).(*params).ResponseType = 0
-				}
-
-				// Special handling for thinking state transition
-				if (*param).(*params).ResponseType == 2 {
-					// output = output + "event: content_block_delta\n"
-					// output = output + fmt.Sprintf(
-					//     `data: {"type":"content_block_delta","index":%d,`+
-					//         `"delta":{"type":"signature_delta","signature":null}}`,
-					//     (*param).(*Params).ResponseIndex,
-					// )
-					// output = output + "\n\n\n"
-				}
-
-				// Close any other existing content block
-				if (*param).(*params).ResponseType != 0 {
-					appendEvent(
-						"content_block_stop",
-						fmt.Sprintf(`{"type":"content_block_stop","index":%d}`, (*param).(*params).ResponseIndex),
-					)
-					(*param).(*params).ResponseIndex++
-				}
-
-				// Start a new tool use content block
-				// This creates the structure for a function call in Claude format
-				// Create the tool use block with unique ID and function details
-				data := []byte(fmt.Sprintf(
-					`{"type":"content_block_start","index":%d,"content_block":{"type":`+
-						`"tool_use","id":"","name":"","input":`+
-						`{}}}`,
-					(*param).(*params).ResponseIndex,
-				))
-				data, _ = sjson.SetBytes(
-					data,
-					"content_block.id",
-					nextClaudeToolUseID((*param).(*params), functionCallResult),
-				)
-				data, _ = sjson.SetBytes(data, "content_block.name", clientToolName)
+			if hasThoughtSignature && !isThinking {
+				appendSignatureCarrier(thoughtSignature)
+			}
+			if state.ResponseType == 3 {
+				closeCurrentBlock()
+			}
+			blockState := &translatorcommon.ClaudeBlockState{
+				ResponseType:  (*param).(*params).ResponseType,
+				ResponseIndex: (*param).(*params).ResponseIndex,
+				HasContent:    (*param).(*params).HasContent,
+			}
+			for _, ev := range translatorcommon.EmitTextOrThinkingBlock(
+				blockState, partTextResult.String(), isThinking,
+			) {
+				appendEvent(ev.Event, ev.Data)
+			}
+			(*param).(*params).ResponseType = blockState.ResponseType
+			(*param).(*params).ResponseIndex = blockState.ResponseIndex
+			(*param).(*params).HasContent = blockState.HasContent
+			if isThinking {
+				appendSignatureDelta(thoughtSignature)
+			}
+		} else if functionCallResult.Exists() {
+			state.SawToolCall = true
+			wireName := functionCallResult.Get("name").String()
+			wireID := translatorcommon.GeminiToolCallID(functionCallResult)
+			continuation := state.ResponseType == 3 && wireName == "" && (wireID == "" || wireID == state.ToolWireID)
+			if continuation {
 				if hasThoughtSignature {
-					data, _ = sjson.SetBytes(data, "content_block.signature", thoughtSignature)
+					state.ToolSignatures = append(state.ToolSignatures, strings.Clone(thoughtSignature))
 				}
-				appendEvent("content_block_start", string(data))
-
-				if fcArgsResult := functionCallResult.Get("args"); fcArgsResult.Exists() {
-					data, _ = sjson.SetBytes(
-						[]byte(fmt.Sprintf(
-							`{"type":"content_block_delta","index":%d,"delta":{"type":`+
-								`"input_json_delta","partial_json":`+
-								`""}}`,
-							(*param).(*params).ResponseIndex,
-						)), "delta.partial_json", fcArgsResult.Raw,
-					)
-					appendEvent("content_block_delta", string(data))
-				}
-				(*param).(*params).ResponseType = 3
-				(*param).(*params).HasContent = true
+			} else {
+				startTool(wireName, wireID, thoughtSignature)
+			}
+			if args := functionCallResult.Get("args"); args.Exists() {
+				state.ToolInput = append(state.ToolInput, strings.Clone(state.ToolProjection.Clean(args.Raw)))
 			}
 		}
 	}
 
-	if finish := gjson.GetBytes(rawJSON, "candidates.0.finishReason"); finish.Exists() {
-		state.FinishReason = finish.String()
+	drainParts := func() error {
+		for len(state.VertexParts) != 0 {
+			pending := &state.VertexParts[0]
+			call := pending.call
+			if call == nil {
+				emitPart(gjson.Parse(pending.raw))
+			} else {
+				if !pending.started {
+					startTool(call.Name, call.ID, pending.signature)
+					pending.started = true
+				}
+				args := call.Arguments()
+				if state.ToolProjection.Name != "" {
+					if call.Complete {
+						clean := state.ToolProjection.Clean(args)
+						if !strings.HasPrefix(clean, args[:pending.sent]) {
+							return fmt.Errorf("the Vertex Claude tool projection changed streamed arguments")
+						}
+						args = clean
+					} else if !pending.holdArguments {
+						// The comma and a generated field name are emitted together. Keep that suffix for schema
+						// cleanup.
+						delta := args[pending.sent:]
+						pending.holdArguments = strings.Contains(delta, `"reason"`) || strings.Contains(delta, `"_"`)
+					}
+				}
+				if pending.holdArguments && !call.Complete {
+					return nil
+				}
+				emitToolInput(args[pending.sent:])
+				pending.sent = len(args)
+				if !call.Complete {
+					return nil
+				}
+				state.ToolSignatures = pending.attachments
+				closeCurrentBlock()
+				state.SawToolCall = true
+			}
+			state.VertexPartBytes -= pending.bytes
+			state.VertexParts[0] = vertexClaudePart{}
+			state.VertexParts = state.VertexParts[1:]
+		}
+		return nil
 	}
-	usageResult := gjson.GetBytes(rawJSON, "usageMetadata")
+
+	state.VertexArguments.NextFrame()
+	for _, part := range candidate.Get("content.parts").Array() {
+		var call *translatorcommon.VertexToolCall
+		var started, native bool
+		var delta string
+		var err error
+		if !part.Get("text").Exists() {
+			call, started, delta, native, err = state.VertexArguments.Push(int(state.CandidateIndex), part)
+		}
+		if err != nil {
+			return failArgs(err)
+		}
+		if native && call == nil {
+			continue
+		}
+		if !native && len(state.VertexParts) == 0 {
+			emitPart(part)
+			continue
+		}
+		var pending *vertexClaudePart
+		for i := range state.VertexParts {
+			if native && state.VertexParts[i].call == call {
+				pending = &state.VertexParts[i]
+				break
+			}
+		}
+		if pending == nil {
+			state.VertexParts = append(state.VertexParts, vertexClaudePart{call: call})
+			pending = &state.VertexParts[len(state.VertexParts)-1]
+		}
+		used := 0
+		if call != nil {
+			state.VertexSeen = true
+			sig, _ := compatibleGeminiPartSignature(part, signature.BlockKindGeminiFunctionCall)
+			used = len(delta) + len(sig)
+			if started {
+				used += 128 + len(call.Name) + len(call.ID)
+				pending.signature = strings.Clone(sig)
+			} else if sig != "" {
+				pending.attachments = append(pending.attachments, strings.Clone(sig))
+			}
+		} else {
+			used = 128 + len(part.Raw)
+			pending.raw = strings.Clone(part.Raw)
+		}
+		pending.bytes += used
+		state.VertexPartBytes += used
+		if state.VertexPartBytes > 8<<20 {
+			return failArgs(fmt.Errorf("the Vertex Claude tool stream exceeded the pending content budget"))
+		}
+		if err := drainParts(); err != nil {
+			return failArgs(err)
+		}
+	}
+
+	if finish := candidate.Get("finishReason"); finish.Exists() {
+		state.FinishReason = finish.String()
+		if state.FinishReason != "" {
+			if err := state.VertexArguments.CheckEnd(); err != nil {
+				return failArgs(err)
+			}
+		}
+		if state.VertexSeen {
+			switch strings.ToUpper(state.FinishReason) {
+			case "MALFORMED_RESPONSE", "UNEXPECTED_TOOL_CALL":
+				return failArgs(fmt.Errorf("the Vertex tool stream failed with %s", state.FinishReason))
+			}
+		}
+	}
+	usageResult := root.Get("usageMetadata")
 	previousUsage := state.Usage
-	state.Usage.Update(gjson.GetBytes(rawJSON, "cpaUsageMetadata"))
+	state.Usage.Update(root.Get("cpaUsageMetadata"))
 	state.Usage.Update(usageResult)
+	if strings.EqualFold(state.FinishReason, "MALFORMED_FUNCTION_CALL") {
+		closeCurrentBlock()
+		if state.Usage.Seen {
+			appendUsageDelta(false)
+		}
+		appendEvent("error", translatorcommon.GeminiClaudeMalformedCallError)
+		state.Done = true
+		return [][]byte{output}
+	}
 	if state.HasFinalEvents && state.Usage != previousUsage {
 		appendUsageDelta(false)
 	}
-	if usageResult.Exists() && bytes.Contains(rawJSON, []byte(`"finishReason"`)) && !state.HasFinalEvents {
+	if usageResult.Exists() && candidate.Get("finishReason").Exists() && !state.HasFinalEvents &&
+		(!state.VertexSeen || state.FinishReason != "") {
 		finishMessage()
 	}
-
+	if state.VertexSeen && len(output) == 0 {
+		return nil
+	}
 	return [][]byte{output}
 }
 
@@ -459,16 +581,19 @@ func convertGeminiResponseToClaude(
 func convertGeminiResponseToClaudeNonStream(
 	_ context.Context,
 	_ string,
-	originalRequestRawJSON, _, rawJSON []byte,
+	originalRequestRawJSON, requestRawJSON, rawJSON []byte,
 	_ *any,
 ) []byte {
 
 	root := gjson.ParseBytes(rawJSON)
-	toolNameMap := util.ToolNameMapFromClaudeRequest(originalRequestRawJSON)
+	if failure := translatorcommon.GeminiClaudeTerminalError(root, false); failure != nil {
+		return failure
+	}
+	tools := geminiClaudeToolProjections(originalRequestRawJSON, requestRawJSON)
 
 	out := []byte((`{"id":"","type":"message","role":"assistant","model":"","content":[],"stop_reason":null,"` +
 		`stop_sequence":null,"usage":{"input_tokens":0,"output_tokens":0}}`))
-	out, _ = sjson.SetBytes(out, "id", root.Get("responseId").String())
+	out, _ = sjson.SetBytes(out, "id", translatorcommon.ResponseID(root.Get("responseId").String(), "msg_"))
 	out, _ = sjson.SetBytes(out, "model", root.Get("modelVersion").String())
 
 	usageMetadata := root.Get("usageMetadata")
@@ -517,10 +642,16 @@ func convertGeminiResponseToClaudeNonStream(
 				flushText()
 				hasToolCall = true
 
-				upstreamToolName := functionCall.Get("name").String()
-				clientToolName := util.MapToolName(toolNameMap, upstreamToolName)
+				wireName := functionCall.Get("name").String()
+				tool := tools.Resolve(wireName)
+				clientToolName := tool.Name
+				if clientToolName == "" {
+					clientToolName = wireName
+				}
 				toolBlock := []byte(`{"type":"tool_use","id":"","name":"","input":{}}`)
-				toolBlock, _ = sjson.SetBytes(toolBlock, "id", nextClaudeToolUseID(toolState, functionCall))
+				toolBlock, _ = sjson.SetBytes(
+					toolBlock, "id", nextClaudeToolUseID(toolState, translatorcommon.GeminiToolCallID(functionCall)),
+				)
 				toolBlock, _ = sjson.SetBytes(toolBlock, "name", clientToolName)
 				if thoughtSignature, ok := compatibleGeminiPartSignature(
 					part,
@@ -529,8 +660,8 @@ func convertGeminiResponseToClaudeNonStream(
 					toolBlock, _ = sjson.SetBytes(toolBlock, "signature", thoughtSignature)
 				}
 				inputRaw := "{}"
-				if args := functionCall.Get("args"); args.Exists() && gjson.Valid(args.Raw) && args.IsObject() {
-					inputRaw = args.Raw
+				if args := functionCall.Get("args"); args.Exists() && gjson.Valid(args.Raw) {
+					inputRaw = tool.Clean(args.Raw)
 				}
 				toolBlock, _ = sjson.SetRawBytes(toolBlock, "input", []byte(inputRaw))
 				out, _ = sjson.SetRawBytes(out, "content.-1", toolBlock)
@@ -579,7 +710,8 @@ func convertGeminiResponseToClaudeNonStream(
 	flushText()
 
 	out, _ = sjson.SetBytes(
-		out, "stop_reason", geminiClaudeStopReason(root.Get("candidates.0.finishReason").String(), hasToolCall),
+		out, "stop_reason",
+		translatorcommon.GeminiClaudeStopReason(root.Get("candidates.0.finishReason").String(), hasToolCall),
 	)
 
 	if inputTokens == int64(0) && outputTokens == int64(0) && !root.Get("usageMetadata").Exists() {

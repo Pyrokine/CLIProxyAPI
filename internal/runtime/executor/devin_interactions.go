@@ -23,7 +23,10 @@ type devinRequestPayload struct {
 	budgetTokens  int
 }
 
-func parseDevinInteractionsPayload(payload, originalRequest []byte) devinRequestPayload {
+func parseDevinInteractionsPayload(
+	payload, originalRequest []byte,
+	replayType func(string) string,
+) devinRequestPayload {
 	root := gjson.ParseBytes(payload)
 	parsed := devinRequestPayload{
 		systemPrompt: strings.TrimSpace(
@@ -93,12 +96,14 @@ func parseDevinInteractionsPayload(payload, originalRequest []byte) devinRequest
 
 	input := root.Get("input")
 	if input.IsArray() {
-		parsed.prompts = parseDevinInteractionSteps(input.Array())
+		parsed.prompts = parseDevinInteractionSteps(input.Array(), replayType)
 	} else if messages := root.Get("messages"); messages.IsArray() {
 		parsed.prompts, parsed.systemPrompt = parseDevinMessages(messages.Array(), parsed.systemPrompt)
 	}
 	if len(originalRequest) > 0 {
-		supplementDevinSignatures(originalRequest, parsed.prompts)
+		if replayType == nil {
+			supplementDevinSignatures(originalRequest, parsed.prompts)
+		}
 		supplementDevinImages(originalRequest, parsed.prompts)
 	}
 	parsed.tools = parseDevinTools(root.Get("tools"))
@@ -118,7 +123,7 @@ func devinSessionIDFromJSON(root gjson.Result) string {
 	)
 }
 
-func parseDevinInteractionSteps(steps []gjson.Result) []helps.DevinPrompt {
+func parseDevinInteractionSteps(steps []gjson.Result, replayType func(string) string) []helps.DevinPrompt {
 	prompts := make([]helps.DevinPrompt, 0, len(steps))
 	for _, step := range steps {
 		switch strings.ToLower(strings.TrimSpace(step.Get("type").String())) {
@@ -133,6 +138,20 @@ func parseDevinInteractionSteps(steps []gjson.Result) []helps.DevinPrompt {
 				},
 			)
 		case "thought":
+			if replayType != nil {
+				signature := step.Get("signature")
+				if signature.Type == gjson.String {
+					if kind := replayType(signature.Str); kind != "" && kind == step.Get("signature_type").String() {
+						prompts = append(
+							prompts, helps.DevinPrompt{
+								MessageID: uuid.NewString(), Source: 2,
+								Thinking: extractDevinText(step), Signature: []byte(signature.Str), SignatureType: kind,
+							},
+						)
+					}
+				}
+				continue
+			}
 			text := extractDevinText(step)
 			signature, signatureType := parseDevinSignature(
 				firstNonEmptyDevinValue(
@@ -149,19 +168,23 @@ func parseDevinInteractionSteps(steps []gjson.Result) []helps.DevinPrompt {
 			mergeDevinSignature(assistant, signature, signatureType)
 		case "model_output":
 			text := extractDevinText(step)
-			signature, signatureType := parseDevinSignature(
-				firstNonEmptyDevinValue(
-					step.Get("signature").String(),
-					step.Get("thought_signature").String(),
-				),
-			)
+			if replayType != nil && len(prompts) > 0 && len(prompts[len(prompts)-1].ToolCalls) > 0 {
+				prompts = append(prompts, helps.DevinPrompt{MessageID: uuid.NewString(), Source: 2})
+			}
 			assistant := ensureDevinAssistantPrompt(&prompts)
 			if assistant.Content == "" {
 				assistant.Content = text
 			} else if text != "" {
 				assistant.Content += "\n" + text
 			}
-			mergeDevinSignature(assistant, signature, signatureType)
+			if replayType == nil {
+				signature, signatureType := parseDevinSignature(
+					firstNonEmptyDevinValue(
+						step.Get("signature").String(), step.Get("thought_signature").String(),
+					),
+				)
+				mergeDevinSignature(assistant, signature, signatureType)
+			}
 		case "function_call":
 			call := helps.DevinToolCall{
 				ID: firstNonEmptyDevinValue(
@@ -702,7 +725,7 @@ func supplementDevinImages(original []byte, prompts []helps.DevinPrompt) {
 
 func parseDevinSignature(raw string) ([]byte, string) {
 	signature := strings.TrimSpace(raw)
-	if signature == "" {
+	if signature == "" || strings.HasPrefix(signature, "[") {
 		return nil, ""
 	}
 	for prefix, provider := range map[string]string{
@@ -711,6 +734,9 @@ func parseDevinSignature(raw string) ([]byte, string) {
 		"gemini#": "gemini",
 	} {
 		if after, ok := strings.CutPrefix(signature, prefix); ok {
+			if strings.HasPrefix(strings.TrimSpace(after), "[") {
+				return nil, ""
+			}
 			return []byte(after), provider
 		}
 	}
@@ -722,6 +748,9 @@ func parseDevinSignature(raw string) ([]byte, string) {
 	}
 	if decoded, err := base64.StdEncoding.DecodeString(signature); err == nil && len(decoded) > 0 {
 		decodedString := string(decoded)
+		if strings.HasPrefix(strings.TrimSpace(decodedString), "[") {
+			return nil, ""
+		}
 		if strings.HasPrefix(decodedString, "sealed.v1.") {
 			return decoded, "sealed"
 		}

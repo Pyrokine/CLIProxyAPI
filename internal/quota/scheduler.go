@@ -828,6 +828,10 @@ func (s *Scheduler) GetStatus() StatusResponse {
 			Data:            append(json.RawMessage(nil), e.Data...),
 			Disabled:        e.Disabled,
 		}
+		if e.AntigravityVerification != 0 {
+			cp.AntigravityVerification = e.AntigravityVerification
+			cp.credentialRevision = e.credentialRevision
+		}
 		e.mu.RUnlock()
 		credentials[name] = &cp
 	}
@@ -1147,6 +1151,11 @@ func (s *Scheduler) executeRefresh(
 	entry.LastRefresh = cloneTime(&completedAt)
 	s.updatedAt = completedAt
 	if err != nil {
+		if entry.Type == TypeAntigravity {
+			// A failed fetch can still return the verification state.
+			//goland:noinspection GoDfaErrorMayBeNotNil
+			entry.AntigravityVerification = fetchResult.AntigravityVerification
+		}
 		applyRefreshFailureLocked(entry, err, completedAt, s.cfg)
 		log.Warnf(
 			"quota: refresh failed for %s [%s]: %v (next retry at %v)",
@@ -1305,6 +1314,9 @@ func applyRefreshFailureLocked(entry *Entry, err error, now time.Time, cfg Confi
 func applyRefreshSuccessLocked(entry *Entry, fetched FetchResult, now time.Time, cfg Config) {
 	entry.Status = StatusSuccess
 	entry.Error = ""
+	if entry.Type == TypeAntigravity {
+		entry.AntigravityVerification = fetched.AntigravityVerification
+	}
 	entry.FailureCount = 0
 	entry.Source = fetched.Source
 	entry.ObservedAt = cloneTime(&fetched.ObservedAt)
@@ -1418,6 +1430,7 @@ func resetEntryForBindingLocked(entry *Entry, generation uint64) {
 	now := time.Now().UTC()
 	entry.NextRefresh = cloneTime(&now)
 	entry.Error = ""
+	entry.AntigravityVerification = 0
 	entry.FailureCount = 0
 	entry.Data = nil
 }
@@ -1439,6 +1452,7 @@ func restoreEntryStateLocked(entry *Entry, state EntryState) {
 	entry.LastRefresh = cloneTime(state.LastRefresh)
 	entry.NextRefresh = cloneTime(state.NextRefresh)
 	entry.Error = state.Error
+	entry.AntigravityVerification = state.antigravityVerification
 	entry.FailureCount = state.FailureCount
 	entry.Data = append(entry.Data[:0], state.Data...)
 	entry.Disabled = state.Disabled

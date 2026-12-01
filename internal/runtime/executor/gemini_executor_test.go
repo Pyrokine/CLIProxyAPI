@@ -306,6 +306,166 @@ func TestGeminiInteractionsExecuteUsesNativeEndpointAndRevision(t *testing.T) {
 	}
 }
 
+func TestGeminiInteractionsUsesRequestShapeForSelectedRevision(t *testing.T) {
+	for _, tc := range []struct {
+		name, revision string
+		stream, modern bool
+	}{
+		{"default nonstream", "", false, true},
+		{"current stream", geminiInteractionsAPIRevision, true, true},
+		{"older stream", "2025-12-11", true, false},
+	} {
+		t.Run(
+			tc.name, func(t *testing.T) {
+				const input = `{"contents":[{"role":"user","parts":[{"text":"sample icon"}]}],
+				"generationConfig":{"responseModalities":["IMAGE"],"imageConfig":{"aspectRatio":"4:3","imageSize":"2K"},
+				"thinkingConfig":{"thinkingLevel":"high"}},
+				"tools":[{"googleSearch":{"searchTypes":{"webSearch":{},"imageSearch":{}}}},
+					{"urlContext":{"maxUrls":3}},{"codeExecution":{"sandbox":true}}]}`
+				calls := 0
+				ctx := util.WithRoundTripper(
+					t.Context(), geminiInteractionsRoundTripper(
+						func(req *http.Request) (*http.Response, error) {
+							calls++
+							body, err := io.ReadAll(req.Body)
+							if err != nil || req.ContentLength != int64(len(body)) ||
+								req.URL.Path != "/v1beta/interactions" {
+								t.Fatalf(
+									"outbound request: %s body size %d/%d: %v", req.URL.Path, len(body),
+									req.ContentLength, err,
+								)
+							}
+							wantRevision := tc.revision
+							if wantRevision == "" {
+								wantRevision = geminiInteractionsAPIRevision
+							}
+							if req.Header.Get("Api-Revision") != wantRevision {
+								t.Fatalf("Api-Revision = %q, want %q", req.Header.Get("Api-Revision"), wantRevision)
+							}
+							root := gjson.ParseBytes(body)
+							if tc.modern {
+								if root.Get("response_format.type").Str != "image" ||
+									root.Get("response_format.aspect_ratio").Str != "4:3" ||
+									root.Get("response_format.image_size").Str != "2K" ||
+									root.Get("generation_config.thinking_level").Str != "high" ||
+									root.Get("generation_config.image_config").Exists() ||
+									root.Get("generation_config.response_modalities").Exists() ||
+									root.Get("generation_config.thinking_config").Exists() ||
+									root.Get("tools.0.google_search").Exists() ||
+									root.Get("tools.0.type").Str != "google_search" ||
+									root.Get("tools.0.search_types").Raw != `["web_search","image_search"]` ||
+									root.Get("tools.1.type").Str != "url_context" ||
+									root.Get("tools.1.max_urls").Int() != 3 ||
+									root.Get("tools.1.url_context").Exists() ||
+									root.Get("tools.2.type").Str != "code_execution" ||
+									!root.Get("tools.2.sandbox").Bool() ||
+									root.Get("tools.2.code_execution").Exists() {
+									t.Fatalf("incorrect current revision body: %s", body)
+								}
+							} else if root.Get(
+								"response_format").Exists() || !root.Get("generation_config.image_config").Exists() ||
+								!root.Get("tools.0.google_search").Exists() {
+								t.Fatalf("older revision body changed: %s", body)
+							}
+							payload, contentType := (`{"status":"completed","steps":[{"type":"model_output",` +
+								`"content":[{"type":"text","text":"ok"}]}]}`), "application/json"
+							if tc.stream {
+								payload,
+									contentType = "data: {\"delta\":\"ok\"}\n\nevent: done\n\n", "text/event-stream"
+							}
+							return &http.Response{
+								StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {contentType}},
+								Body: io.NopCloser(strings.NewReader(payload)), Request: req,
+							}, nil
+						},
+					),
+				)
+				executor := NewGeminiInteractionsExecutor(&config.Config{})
+				auth := &cliproxyauth.Auth{
+					Provider: "gemini-interactions", Attributes: map[string]string{"api_key": "fixture-key"},
+				}
+				req := cliproxyexecutor.Request{Model: "gemini-nano-banana-2.1", Payload: []byte(input)}
+				opts := cliproxyexecutor.Options{
+					SourceFormat: sdktranslator.FormatGemini, ResponseFormat: sdktranslator.FormatInteractions,
+					Stream: tc.stream,
+				}
+				if tc.revision != "" {
+					opts.Headers = http.Header{"Api-Revision": {tc.revision}}
+				}
+				if tc.stream {
+					res, err := executor.ExecuteStream(ctx, auth, req, opts)
+					if err != nil {
+						t.Fatal(err)
+					}
+					for chunk := range res.Chunks {
+						if chunk.Err != nil {
+							t.Fatal(chunk.Err)
+						}
+					}
+				} else if _, err := executor.Execute(ctx, auth, req, opts); err != nil {
+					t.Fatal(err)
+				}
+				if calls != 1 {
+					t.Fatalf("requests = %d, want 1", calls)
+				}
+			},
+		)
+	}
+}
+
+func TestGeminiInteractionsNativeSchemaAndSearchOptions(t *testing.T) {
+	const input = `{"contents":[{"role":"user","parts":[{"text":"describe a drawing"}]}],
+		"generation_config":{"response_modalities":["TEXT","IMAGE","TEXT"],"response_mime_type":"application/json",
+			"response_json_schema":{"type":"object","additionalProperties":false,"properties":{` +
+		`"sampleCount":{"type":"integer","maximum":9007199254740993}}},
+			"image_config":{"aspect_ratio":"4:3"},"temperature":0.3},
+		"tools":[{"google_search":{"searchTypes":["webSearch","image_search"],"timeRangeFilter":{` +
+		`"startTime":"2026-01-01T00:00:00Z"}}}]}`
+	calls := 0
+	ctx := util.WithRoundTripper(
+		t.Context(), geminiInteractionsRoundTripper(
+			func(req *http.Request) (*http.Response, error) {
+				calls++
+				body, err := io.ReadAll(req.Body)
+				if err != nil {
+					return nil, err
+				}
+				root := gjson.ParseBytes(body)
+				if root.Get("response_format.#").Int() != 2 || root.Get("response_format.0.type").Str != "text" ||
+					root.Get("response_format.0.mime_type").Str != "application/json" ||
+					root.Get("response_format.0.schema.additionalProperties").Raw != "false" ||
+					root.Get("response_format.0.schema.properties.sampleCount.maximum").Raw != "9007199254740993" ||
+					root.Get("response_format.1.type").Str != "image" ||
+					root.Get("response_format.1.aspect_ratio").Str != "4:3" ||
+					root.Get("generation_config.temperature").Raw != "0.3" ||
+					root.Get("generation_config.response_json_schema").Exists() ||
+					root.Get("tools.0.search_types").Raw != `["web_search","image_search"]` ||
+					root.Get("tools.0.time_range_filter.start_time").Str != "2026-01-01T00:00:00Z" {
+					t.Fatalf("unexpected native request: %s", body)
+				}
+				return &http.Response{
+					StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"application/json"}}, Request: req,
+					Body: io.NopCloser(
+						strings.NewReader(
+							(`{"status":"completed","steps":[{"type":"model_output","content":[{"type":"text",` +
+								`"text":"ok"}]}]}`),
+						),
+					),
+				}, nil
+			},
+		),
+	)
+	executor := NewGeminiInteractionsExecutor(&config.Config{})
+	auth := &cliproxyauth.Auth{Provider: "gemini-interactions", Attributes: map[string]string{"api_key": "fixture-key"}}
+	req := cliproxyexecutor.Request{Model: "gemini-nano-banana-2.1", Payload: []byte(input)}
+	opts := cliproxyexecutor.Options{
+		SourceFormat: sdktranslator.FormatGemini, ResponseFormat: sdktranslator.FormatInteractions,
+	}
+	if _, err := executor.Execute(ctx, auth, req, opts); err != nil || calls != 1 {
+		t.Fatalf("native request: dispatches=%d, error=%v", calls, err)
+	}
+}
+
 func TestGeminiInteractionsExecuteUsesClientRevisionHeader(t *testing.T) {
 	var gotRevision string
 	ctx := util.WithRoundTripper(

@@ -1,6 +1,7 @@
 package cache
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -197,21 +198,44 @@ func TestXAIC03ReplayCacheHomeKVCrossInstanceReadWrite(t *testing.T) {
 		t.Fatalf("StoreXAIReasoningReplayItems() status = %v, want stored", status)
 	}
 
+	const model, session = "grok-4.3", "shared-session"
+	key := xaiReasoningReplayKVKey(model, session)
+	var legacy [][]byte
+	if err := json.Unmarshal(backend.values[key], &legacy); err != nil || len(legacy) != len(items) {
+		t.Fatalf("legacy reader got %d items, err=%v", len(legacy), err)
+	}
 	ClearXAIReasoningReplayCache()
 	active = reader
-	cached, ok, err := GetXAIReasoningReplayItemsRequired(context.Background(), "grok-4.3", "shared-session")
-	if err != nil || !ok || len(cached) != 2 {
-		t.Fatalf("cross-instance get = items %q ok %v err %v", cached, ok, err)
-	}
-	if got := gjson.GetBytes(cached[0], "namespace").String(); got != "ops" {
-		t.Fatalf("cross-instance namespace = %q, want ops; item=%s", got, cached[0])
-	}
-	if backend.lastSetTTL != xaiReasoningReplayCacheTTL || backend.lastExpireTTL != xaiReasoningReplayCacheTTL {
-		t.Fatalf(
-			"Home KV set/expire TTL = %v/%v, want %v",
-			backend.lastSetTTL,
-			backend.lastExpireTTL,
-			xaiReasoningReplayCacheTTL,
+	for _, fixture := range []struct {
+		name string
+		raw  []byte
+	}{
+		{"legacy", backend.values[key]},
+		{"direct", rawReasoningReplayHomeFixture(items...)},
+	} {
+		t.Run(
+			fixture.name, func(t *testing.T) {
+				backend.values[key] = bytes.Clone(fixture.raw)
+				expireBefore := backend.expireCalls
+				cached, ok, err := GetXAIReasoningReplayItemsRequired(t.Context(), model, session)
+				if err != nil || !ok || len(cached) != len(legacy) {
+					t.Fatalf("cross-instance get = items %q ok %v err %v", cached, ok, err)
+				}
+				for i := range cached {
+					if !bytes.Equal(cached[i], legacy[i]) {
+						t.Fatalf("item %d changed: %s", i, cached[i])
+					}
+				}
+				if got := gjson.GetBytes(cached[0], "namespace").String(); got != "ops" {
+					t.Fatalf("cross-instance namespace = %q, want ops", got)
+				}
+				if backend.expireCalls != expireBefore+1 || backend.lastSetTTL != xaiReasoningReplayCacheTTL ||
+					backend.lastExpireTTL != xaiReasoningReplayCacheTTL || !bytes.Equal(
+					backend.values[key], fixture.raw,
+				) {
+					t.Fatal("read changed the stored value or sliding TTL contract")
+				}
+			},
 		)
 	}
 }
@@ -351,6 +375,8 @@ func TestXAIC03ReplayCacheHomeKVReadValidatesStoredValue(t *testing.T) {
 		raw  []byte
 	}{
 		{name: "malformed JSON", raw: []byte(`{"broken"`)},
+		{name: "unknown Home format", raw: []byte(`{"version":2,"items":[]}`)},
+		{name: "unknown direct signature", raw: []byte(`[{"type":"reasoning","encrypted_content":"invalid"}]`)},
 		{name: "oversized item", raw: oversized},
 		{name: "oversized entry", raw: oversizedEntry},
 		{
@@ -370,8 +396,8 @@ func TestXAIC03ReplayCacheHomeKVReadValidatesStoredValue(t *testing.T) {
 				if err == nil || ok || cached != nil {
 					t.Fatalf("invalid Home value replay = %q ok %v err %v", cached, ok, err)
 				}
-				if backend.expireCalls != 0 {
-					t.Fatalf("invalid Home value expire calls = %d, want 0", backend.expireCalls)
+				if backend.expireCalls != 0 || !bytes.Equal(backend.values[remoteKey], test.raw) {
+					t.Fatal("invalid Home read changed the stored value or refreshed its TTL")
 				}
 			},
 		)

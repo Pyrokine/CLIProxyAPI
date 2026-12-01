@@ -11,6 +11,8 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"maps"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -21,12 +23,7 @@ import (
 
 // convertOpenAIResponseToGeminiParams holds parameters for response conversion
 type convertOpenAIResponseToGeminiParams struct {
-	// Tool calls accumulator for streaming
-	ToolCallsAccumulator map[int]*toolCallAccumulator
-	// Content accumulator for streaming
-	ContentAccumulator strings.Builder
-	// Track if this is the first chunk
-	IsFirstChunk bool
+	toolCalls map[int]map[int]*toolCallAccumulator
 }
 
 // toolCallAccumulator holds the state for accumulating tool call data
@@ -50,11 +47,7 @@ type toolCallAccumulator struct {
 //   - [][]byte: A slice of Gemini-compatible JSON responses.
 func ConvertOpenAIResponseToGemini(_ context.Context, _ string, _, _, rawJSON []byte, param *any) [][]byte {
 	if *param == nil {
-		*param = &convertOpenAIResponseToGeminiParams{
-			ToolCallsAccumulator: nil,
-			ContentAccumulator:   strings.Builder{},
-			IsFirstChunk:         false,
-		}
+		*param = &convertOpenAIResponseToGeminiParams{toolCalls: make(map[int]map[int]*toolCallAccumulator)}
 	}
 
 	// Handle [DONE] marker
@@ -69,11 +62,6 @@ func ConvertOpenAIResponseToGemini(_ context.Context, _ string, _, _, rawJSON []
 	root := gjson.ParseBytes(rawJSON)
 
 	state := (*param).(*convertOpenAIResponseToGeminiParams)
-
-	// Initialize accumulators if needed
-	if state.ToolCallsAccumulator == nil {
-		state.ToolCallsAccumulator = make(map[int]*toolCallAccumulator)
-	}
 
 	// Process choices
 	if choices := root.Get("choices"); choices.Exists() && choices.IsArray() {
@@ -119,23 +107,10 @@ func ConvertOpenAIResponseToGemini(_ context.Context, _ string, _, _, rawJSON []
 					template, _ = sjson.SetBytes(template, "model", model.String())
 				}
 
-				_ = int(choice.Get("index").Int()) // choiceIdx not used in streaming
+				candidateIndex := openAIChoiceIndex(choice, int(choiceIndex.Int()))
+				template, _ = sjson.SetBytes(template, "candidates.0.index", candidateIndex)
 				delta := choice.Get("delta")
-				baseTemplate := append([]byte(nil), template...)
-
-				// Handle role (only in first chunk)
-				if role := delta.Get("role"); role.Exists() &&
-					state.IsFirstChunk {
-					// OpenAI assistant -> Gemini model
-					if role.String() == "assistant" {
-						template, _ = sjson.SetBytes(template, "candidates.0.content.role", "model")
-					}
-					state.IsFirstChunk = false
-					results = append(results, template)
-					return true
-				}
-
-				var chunkOutputs [][]byte
+				toolCallsForChoice := state.toolCalls[candidateIndex]
 
 				// Handle reasoning/thinking delta
 				if reasoning := delta.Get("reasoning_content"); reasoning.Exists() {
@@ -143,33 +118,20 @@ func ConvertOpenAIResponseToGemini(_ context.Context, _ string, _, _, rawJSON []
 						if reasoningText == "" {
 							continue
 						}
-						reasoningTemplate := append([]byte(nil), baseTemplate...)
+						reasoningTemplate := append([]byte(nil), template...)
 						reasoningTemplate, _ = sjson.SetBytes(
 							reasoningTemplate, "candidates.0.content.parts.0.thought", true,
 						)
 						reasoningTemplate, _ = sjson.SetBytes(
 							reasoningTemplate, "candidates.0.content.parts.0.text", reasoningText,
 						)
-						chunkOutputs = append(chunkOutputs, reasoningTemplate)
+						results = append(results, reasoningTemplate)
 					}
 				}
 
-				// Handle content delta
-				if content := delta.Get("content"); content.Exists() && content.String() != "" {
-					contentText := content.String()
-					state.ContentAccumulator.WriteString(contentText)
-
-					// Create text part for this delta
-					contentTemplate := append([]byte(nil), baseTemplate...)
-					contentTemplate, _ = sjson.SetBytes(
-						contentTemplate, "candidates.0.content.parts.0.text", contentText,
-					)
-					chunkOutputs = append(chunkOutputs, contentTemplate)
-				}
-
-				if len(chunkOutputs) > 0 {
-					results = append(results, chunkOutputs...)
-					return true
+				for _, text := range openAIContentTexts(delta.Get("content")) {
+					contentTemplate, _ := sjson.SetBytes(template, "candidates.0.content.parts.0.text", text)
+					results = append(results, contentTemplate)
 				}
 
 				// Handle tool calls delta
@@ -195,15 +157,15 @@ func ConvertOpenAIResponseToGemini(_ context.Context, _ string, _, _, rawJSON []
 							functionName := function.Get("name").String()
 							functionArgs := function.Get("arguments").String()
 
-							// Initialize accumulator if needed so later deltas without type can append arguments.
-							if _, exists := state.ToolCallsAccumulator[toolIndex]; !exists {
-								state.ToolCallsAccumulator[toolIndex] = &toolCallAccumulator{
-									ID:   toolID,
-									Name: functionName,
-								}
+							if toolCallsForChoice == nil {
+								toolCallsForChoice = make(map[int]*toolCallAccumulator)
+								state.toolCalls[candidateIndex] = toolCallsForChoice
 							}
-
-							acc := state.ToolCallsAccumulator[toolIndex]
+							acc := toolCallsForChoice[toolIndex]
+							if acc == nil || (acc.ID != "" && toolID != "" && toolID != acc.ID) {
+								acc = &toolCallAccumulator{}
+								toolCallsForChoice[toolIndex] = acc
+							}
 
 							// Update ID if provided
 							if toolID != "" {
@@ -223,9 +185,6 @@ func ConvertOpenAIResponseToGemini(_ context.Context, _ string, _, _, rawJSON []
 							return true
 						},
 					)
-
-					// Don't output anything for tool call deltas - wait for completion
-					return true
 				}
 
 				// Handle finish reason
@@ -235,9 +194,9 @@ func ConvertOpenAIResponseToGemini(_ context.Context, _ string, _, _, rawJSON []
 					template, _ = sjson.SetBytes(template, "candidates.0.finishReason", geminiFinishReason)
 
 					// If we have accumulated tool calls, output them now
-					if len(state.ToolCallsAccumulator) > 0 {
-						partIndex := 0
-						for _, accumulator := range state.ToolCallsAccumulator {
+					if len(toolCallsForChoice) > 0 {
+						for partIndex, toolIndex := range slices.Sorted(maps.Keys(toolCallsForChoice)) {
+							accumulator := toolCallsForChoice[toolIndex]
 							namePath := fmt.Sprintf(
 								"candidates.0.content.parts.%d.functionCall.name",
 								partIndex,
@@ -259,15 +218,9 @@ func ConvertOpenAIResponseToGemini(_ context.Context, _ string, _, _, rawJSON []
 								argsPath,
 								[]byte(parseArgsToObjectRaw(accumulator.Arguments.String())),
 							)
-							partIndex++
 						}
-
-						// Clear accumulators
-						state.ToolCallsAccumulator = make(map[int]*toolCallAccumulator)
+						delete(state.toolCalls, candidateIndex)
 					}
-
-					results = append(results, template)
-					return true
 				}
 
 				// Handle usage information
@@ -291,7 +244,9 @@ func ConvertOpenAIResponseToGemini(_ context.Context, _ string, _, _, rawJSON []
 					results = append(results, template)
 					return true
 				}
-
+				if gjson.GetBytes(template, "candidates.0.finishReason").Exists() {
+					results = append(results, template)
+				}
 				return true
 			},
 		)
@@ -596,96 +551,50 @@ func ConvertOpenAIResponseToGeminiNonStream(_ context.Context, _ string, _, _, r
 		out, _ = sjson.SetBytes(out, "model", model.String())
 	}
 
-	// Process choices
-	if choices := root.Get("choices"); choices.Exists() && choices.IsArray() {
-		choices.ForEach(
-			func(choiceIndex, choice gjson.Result) bool {
-				choiceIdx := int(choice.Get("index").Int())
-				message := choice.Get("message")
+	// Each choice has its own parts, index, and finish reason.
+	if choices := root.Get("choices"); choices.IsArray() {
+		for position, choice := range choices.Array() {
+			candidate := []byte(`{"content":{"parts":[],"role":"model"},"index":0}`)
+			candidate, _ = sjson.SetBytes(candidate, "index", openAIChoiceIndex(choice, position))
+			message := choice.Get("message")
+			partIndex := 0
 
-				// Set role
-				if role := message.Get("role"); role.Exists() {
-					if role.String() == "assistant" {
-						out, _ = sjson.SetBytes(out, "candidates.0.content.role", "model")
-					}
+			// Handle reasoning content before visible text.
+			for _, reasoning := range extractReasoningTexts(message.Get("reasoning_content")) {
+				if reasoning == "" {
+					continue
 				}
-
-				partIndex := 0
-
-				// Handle reasoning content before visible text
-				if reasoning := message.Get("reasoning_content"); reasoning.Exists() {
-					for _, reasoningText := range extractReasoningTexts(reasoning) {
-						if reasoningText == "" {
-							continue
-						}
-						out, _ = sjson.SetBytes(
-							out, fmt.Sprintf("candidates.0.content.parts.%d.thought", partIndex), true,
-						)
-						out, _ = sjson.SetBytes(
-							out, fmt.Sprintf("candidates.0.content.parts.%d.text", partIndex), reasoningText,
-						)
-						partIndex++
+				path := fmt.Sprintf("content.parts.%d", partIndex)
+				candidate, _ = sjson.SetBytes(candidate, path+".thought", true)
+				candidate, _ = sjson.SetBytes(candidate, path+".text", reasoning)
+				partIndex++
+			}
+			for _, text := range openAIContentTexts(message.Get("content")) {
+				candidate, _ = sjson.SetBytes(candidate, fmt.Sprintf("content.parts.%d.text", partIndex), text)
+				partIndex++
+			}
+			if toolCalls := message.Get("tool_calls"); toolCalls.IsArray() {
+				for _, toolCall := range toolCalls.Array() {
+					if toolCall.Get("type").String() != "function" {
+						continue
 					}
-				}
-
-				// Handle content first
-				if content := message.Get("content"); content.Exists() && content.String() != "" {
-					out, _ = sjson.SetBytes(
-						out, fmt.Sprintf("candidates.0.content.parts.%d.text", partIndex), content.String(),
+					function := toolCall.Get("function")
+					path := fmt.Sprintf("content.parts.%d.functionCall.", partIndex)
+					candidate, _ = sjson.SetBytes(candidate, path+"name", function.Get("name").String())
+					if id := toolCall.Get("id").String(); id != "" {
+						candidate, _ = sjson.SetBytes(candidate, path+"id", id)
+					}
+					candidate, _ = sjson.SetRawBytes(
+						candidate, path+"args", []byte(parseArgsToObjectRaw(function.Get("arguments").String())),
 					)
 					partIndex++
 				}
-
-				// Handle tool calls
-				if toolCalls := message.Get("tool_calls"); toolCalls.Exists() && toolCalls.IsArray() {
-					toolCalls.ForEach(
-						func(_, toolCall gjson.Result) bool {
-							if toolCall.Get("type").String() == "function" {
-								function := toolCall.Get("function")
-								functionName := function.Get("name").String()
-								functionArgs := function.Get("arguments").String()
-
-								namePath := fmt.Sprintf(
-									"candidates.0.content.parts.%d.functionCall.name",
-									partIndex,
-								)
-								argsPath := fmt.Sprintf(
-									"candidates.0.content.parts.%d.functionCall.args",
-									partIndex,
-								)
-								out, _ = sjson.SetBytes(out, namePath, functionName)
-								if id := toolCall.Get("id").String(); id != "" {
-									out, _ = sjson.SetBytes(
-										out,
-										fmt.Sprintf("candidates.0.content.parts.%d.functionCall.id", partIndex),
-										id,
-									)
-								}
-								out, _ = sjson.SetRawBytes(
-									out,
-									argsPath,
-									[]byte(parseArgsToObjectRaw(functionArgs)),
-								)
-								partIndex++
-							}
-							return true
-						},
-					)
-				}
-
-				// Handle finish reason
-				if finishReason := choice.Get("finish_reason"); finishReason.Type == gjson.String &&
-					finishReason.String() != "" {
-					geminiFinishReason := mapOpenAIFinishReasonToGemini(finishReason.String())
-					out, _ = sjson.SetBytes(out, "candidates.0.finishReason", geminiFinishReason)
-				}
-
-				// Set index
-				out, _ = sjson.SetBytes(out, "candidates.0.index", choiceIdx)
-
-				return true
-			},
-		)
+			}
+			if reason := choice.Get("finish_reason"); reason.Type == gjson.String && reason.String() != "" {
+				candidate, _ = sjson.SetBytes(candidate, "finishReason", mapOpenAIFinishReasonToGemini(reason.String()))
+			}
+			out, _ = sjson.SetRawBytes(out, fmt.Sprintf("candidates.%d", position), candidate)
+		}
 	}
 
 	// Handle usage information
@@ -703,6 +612,29 @@ func ConvertOpenAIResponseToGeminiNonStream(_ context.Context, _ string, _, _, r
 
 func tokenCount(_ context.Context, count int64) []byte {
 	return translatorcommon.GeminiTokenCountJSON(count)
+}
+
+func openAIChoiceIndex(choice gjson.Result, position int) int {
+	if index := choice.Get("index"); index.Type == gjson.Number {
+		return int(index.Int())
+	}
+	return position
+}
+
+func openAIContentTexts(content gjson.Result) []string {
+	if content.Type == gjson.String && content.Str != "" {
+		return []string{content.Str}
+	}
+	var texts []string
+	for _, part := range content.Array() {
+		kind := part.Get("type").String()
+		if kind == "text" || kind == "output_text" {
+			if text := part.Get("text"); text.Type == gjson.String && text.Str != "" {
+				texts = append(texts, text.Str)
+			}
+		}
+	}
+	return texts
 }
 
 func reasoningTokensFromUsage(usage gjson.Result) int64 {

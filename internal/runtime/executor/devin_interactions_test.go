@@ -35,7 +35,7 @@ func TestParseDevinInteractionsPayloadPreservesHistoryAndTools(t *testing.T) {
 		}]
 	}`)
 
-	parsed := parseDevinInteractionsPayload(payload, nil)
+	parsed := parseDevinInteractionsPayload(payload, nil, nil)
 	if parsed.systemPrompt != "You are a coding assistant." {
 		t.Fatalf("system prompt = %q", parsed.systemPrompt)
 	}
@@ -81,7 +81,7 @@ func TestDevinInteractionResultPrefersCallIDOverUnrelatedStepID(t *testing.T) {
 	payload := []byte(`{"input":[{"type":"function_call","id":"item-1","call_id":"call-1","na` +
 		`me":"read_file","arguments":{}},{"type":"function_result","id":"step-i` +
 		`d","call_id":"call-1","result":"found"}]}`)
-	parsed := parseDevinInteractionsPayload(payload, nil)
+	parsed := parseDevinInteractionsPayload(payload, nil, nil)
 	if len(parsed.prompts) != 2 || len(parsed.prompts[0].ToolCalls) != 1 {
 		t.Fatalf("tool prompts = %#v", parsed.prompts)
 	}
@@ -121,7 +121,7 @@ func TestDevinToolResultPairingFromTranslatedRequests(t *testing.T) {
 				if err != nil {
 					t.Fatalf("translate tool history: %v", err)
 				}
-				prompts := parseDevinInteractionsPayload(translated, nil).prompts
+				prompts := parseDevinInteractionsPayload(translated, nil, nil).prompts
 				if len(prompts) != 2 || len(prompts[0].ToolCalls) != 1 || prompts[0].ToolCalls[0].ID != tc.id ||
 					prompts[1].ToolCallID != tc.id ||
 					prompts[1].Content != tc.result {
@@ -142,7 +142,7 @@ func TestParseDevinInteractionsPayloadKeepsNonSystemTextUntouched(t *testing.T) 
 		"tools":[{"name":"tool","description":"SECRET description","parameters":{"const":"SECRET"}}]
 	}`)
 
-	parsed := parseDevinInteractionsPayload(payload, nil)
+	parsed := parseDevinInteractionsPayload(payload, nil, nil)
 	if parsed.systemPrompt != "remove SECRET line" {
 		t.Fatalf("system prompt changed before system-only sanitizer: %q", parsed.systemPrompt)
 	}
@@ -178,7 +178,7 @@ func TestParseDevinInteractionsPayloadImagesAndOriginalSignature(t *testing.T) {
 		]
 	}`)
 
-	parsed := parseDevinInteractionsPayload(payload, original)
+	parsed := parseDevinInteractionsPayload(payload, original, nil)
 	if len(parsed.prompts) != 2 || len(parsed.prompts[0].Images) != 1 {
 		t.Fatalf("prompts = %#v", parsed.prompts)
 	}
@@ -212,7 +212,7 @@ func TestParseDevinMessagesFallbackPreservesToolCallIdentity(t *testing.T) {
 		"tools":[{"type":"function","function":{"name":"lookup","description":"Lookup","parameters":{"type":"object"}}}]
 	}`)
 
-	parsed := parseDevinInteractionsPayload(payload, nil)
+	parsed := parseDevinInteractionsPayload(payload, nil, nil)
 	if parsed.systemPrompt != "system one\n\nsystem two" {
 		t.Fatalf("system prompt = %q", parsed.systemPrompt)
 	}
@@ -277,7 +277,7 @@ func TestDevinOriginalToolResultImagesFollowCallIdentity(t *testing.T) {
 		`all_image","name":"screenshot","input":{}}]},{"role":"user","content":` +
 		`[{"type":"tool_result","tool_use_id":"call_image","content":[{"type":"` +
 		`image","source":{"type":"base64","media_type":"image/png","data":"` + encoded + `"}}]}]}]}`)
-	parsed := parseDevinInteractionsPayload(payload, original)
+	parsed := parseDevinInteractionsPayload(payload, original, nil)
 	if len(parsed.prompts) != 2 || parsed.prompts[1].ToolCallID != "call_image" || len(parsed.prompts[1].Images) != 1 ||
 		parsed.prompts[1].Images[0].Base64Data != encoded {
 		t.Fatalf("original tool image association changed: %+v", parsed.prompts)

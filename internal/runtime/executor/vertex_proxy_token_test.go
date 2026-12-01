@@ -7,6 +7,7 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"encoding/pem"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -18,6 +19,8 @@ import (
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/util"
 	cliproxyauth "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/executor"
+	sdktranslator "github.com/Pyrokine/CLIProxyAPI/v6/sdk/translator"
+	"github.com/tidwall/gjson"
 )
 
 const testVertexTokenURL = "https://oauth2.googleapis.com/token"
@@ -183,4 +186,148 @@ func testVertexServiceAccountJSON(t *testing.T, tokenURI string) []byte {
 		t.Fatalf("marshal service account: %v", errJSON)
 	}
 	return raw
+}
+
+func TestVertexOpenAPILocationAndCredential(t *testing.T) {
+	serviceAccount := googleImagenServiceAccount(t)
+	for _, tc := range []struct {
+		name, credential, override, location, host string
+		defaulted                                  bool
+	}{
+		{"explicit regional", "europe-west12", "", "europe-west12", "europe-west12-aiplatform.googleapis.com", false},
+		{"explicit legacy default", "us-central1", "", "us-central1", "us-central1-aiplatform.googleapis.com", false},
+		{"explicit global", "global", "", "global", "aiplatform.googleapis.com", false},
+		{"inferred import", "us-central1", "", "global", "aiplatform.googleapis.com", true},
+		{"EU override", "us-central1", "EU", "eu", "aiplatform.eu.rep.googleapis.com", true},
+		{"US multi-region", "us", "", "us", "aiplatform.us.rep.googleapis.com", false},
+	} {
+		t.Run(
+			tc.name, func(t *testing.T) {
+				calls := 0
+				ctx := util.WithRoundTripper(
+					t.Context(),
+					googlePayloadTransport(
+						func(req *http.Request) (*http.Response, error) {
+							calls++
+							if calls == 1 {
+								if req.URL.String() != testVertexTokenURL || req.Header.Get("Authorization") != "" {
+									t.Fatalf("wrong token exchange destination: %s", req.URL)
+								}
+								return googlePayloadResponse(
+									req, `{"access_token":"fixture-token","expires_in":3600}`,
+								), nil
+							}
+							wantPath := "/v1/projects/fixture-project/locations/" +
+								tc.location + "/endpoints/openapi/chat/completions"
+							if req.URL.Hostname() != tc.host || req.URL.Path != wantPath {
+								t.Fatalf("destination = %s, want %s%s", req.URL, tc.host, wantPath)
+							}
+							if req.Header.Get("Authorization") != "Bearer fixture-token" ||
+								req.Header.Get("X-Goog-Api-Key") != "" {
+								t.Fatal("request did not use the service account token exclusively")
+							}
+							body, err := io.ReadAll(req.Body)
+							if err != nil || gjson.GetBytes(body, "model").String() != "partner/example-1" {
+								t.Fatalf("partner wire model = %q, %v", gjson.GetBytes(body, "model").String(), err)
+							}
+							return googlePayloadResponse(
+								req,
+								`{"id":"fixture","model":"partner/example-1","choices":[{"index":0,`+
+									`"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}`,
+							), nil
+						},
+					),
+				)
+				auth := &cliproxyauth.Auth{
+					ID: "fixture", Provider: "vertex", Metadata: map[string]any{
+						"project_id": "fixture-project", "location": tc.credential, "service_account": serviceAccount,
+						"openapi_location": tc.override, "location_defaulted": tc.defaulted,
+					},
+				}
+				req := cliproxyexecutor.Request{
+					Model:   "publishers/partner/models/example-1",
+					Payload: []byte(`{"messages":[{"role":"user","content":"fixture"}]}`),
+				}
+				opts := cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatOpenAI}
+				_, err := NewGeminiVertexExecutor(&config.Config{}).Execute(ctx, auth, req, opts)
+				if err != nil || calls != 2 || auth.Attributes["api_key"] != "" {
+					t.Fatalf("execution error = %v, upstream calls = %d", err, calls)
+				}
+			},
+		)
+	}
+}
+
+func TestVertexOpenAPIRejectsInvalidCredentialDestination(t *testing.T) {
+	serviceAccount := googleImagenServiceAccount(t)
+	for _, tc := range []struct {
+		name, base, key string
+		serviceAccount  bool
+	}{
+		{"service account to relay", "https://relay.test/v1", "", true},
+		{"API key to Google", "https://aiplatform.us.rep.googleapis.com", "fixture-key", false},
+		{"mixed credentials", "https://relay.test/v1", "fixture-key", true},
+		{"URL user info", "https://fixture@relay.test/v1", "fixture-key", false},
+		{"base query", "https://relay.test/v1?fixture=1", "fixture-key", false},
+	} {
+		t.Run(
+			tc.name, func(t *testing.T) {
+				auth := &cliproxyauth.Auth{
+					Provider:   "vertex",
+					Attributes: map[string]string{"base_url": tc.base, "api_key": tc.key},
+					Metadata:   map[string]any{"project_id": "fixture-project"},
+				}
+				if tc.serviceAccount {
+					auth.Metadata["service_account"] = serviceAccount
+				}
+				ctx := util.WithRoundTripper(
+					t.Context(),
+					googlePayloadTransport(
+						func(req *http.Request) (*http.Response, error) {
+							t.Fatalf("dispatched to %s", req.URL)
+							return nil, nil
+						},
+					),
+				)
+				req := cliproxyexecutor.Request{Model: "partner/example", Payload: []byte(`{"messages":[]}`)}
+				opts := cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatOpenAI}
+				if _, err := NewGeminiVertexExecutor(&config.Config{}).Execute(ctx, auth, req, opts); err == nil {
+					t.Fatal("invalid destination accepted")
+				}
+			},
+		)
+	}
+}
+
+func TestVertexOpenAPIModelRoutePrecedence(t *testing.T) {
+	auth := &cliproxyauth.Auth{
+		Prefix: "team", Attributes: map[string]string{
+			"openapi": "false",
+			"vertex_model_openapi": `[{"name":"gemini-2.5-flash","alias":"open","openapi":true},` +
+				`{"name":"partner/example","openapi":true}]`,
+		},
+	}
+	for _, tc := range []struct{ model, requested, want string }{
+		{"gemini-2.5-flash(high)", "team/open(high)", "google/gemini-2.5-flash(high)"},
+		{"gemini-2.5-flash", "team/other", ""},
+		{"partner/example", "team/example", "partner/example"},
+		{"partner/other", "team/other", ""},
+		{"imagen-4.0-generate-001", "imagen-4.0-generate-001", ""},
+		{"publishers/partner/models/../example", "other", ""},
+	} {
+		opts := cliproxyexecutor.Options{
+			Metadata: map[string]any{cliproxyexecutor.RequestedModelMetadataKey: tc.requested},
+		}
+		got, openAPI, err := VertexModelRoute(nil, auth, cliproxyexecutor.Request{Model: tc.model}, opts)
+		if err != nil || openAPI != (tc.want != "") || openAPI && got != tc.want || !openAPI && got != tc.model {
+			t.Errorf(
+				"model %q, requested %q: %q (OpenAPI %t, error %v), want OpenAPI model %q",
+				tc.model, tc.requested, got, openAPI, err, tc.want,
+			)
+		}
+	}
+	if getVertexAction("imagen-4.0-generate-001", false) != "predict" ||
+		getVertexAction("example-imagen-like", false) != "generateContent" {
+		t.Fatal("Imagen action did not follow the exact Vertex model capability")
+	}
 }

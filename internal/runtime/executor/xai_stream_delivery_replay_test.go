@@ -12,6 +12,7 @@ import (
 
 	internalcache "github.com/Pyrokine/CLIProxyAPI/v6/internal/cache"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/config"
+	homekv "github.com/Pyrokine/CLIProxyAPI/v6/internal/home"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/registry"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/util"
 	cliproxyauth "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/auth"
@@ -41,6 +42,88 @@ func (e *managedXAIReplayTestExecutor) ExecuteStream(
 		return nil, fmt.Errorf("seed replay cache: status=%v", status)
 	}
 	return e.XAIExecutor.ExecuteStream(ctx, auth, req, opts)
+}
+
+type xaiReplayReadBackend struct {
+	primaryErrorHome
+	unreadable bool
+	reads      int
+	writes     int
+	deletions  int
+}
+
+func (h *xaiReplayReadBackend) KVGet(context.Context, string) ([]byte, bool, error) {
+	h.reads++
+	if h.unreadable {
+		return []byte(`{"unknown_format":true}`), true, nil
+	}
+	return nil, false, nil
+}
+
+func (h *xaiReplayReadBackend) KVSet(context.Context, string, []byte, homekv.KVSetOptions) (bool, error) {
+	h.writes++
+	return true, nil
+}
+
+func (h *xaiReplayReadBackend) KVDel(context.Context, ...string) (int64, error) {
+	h.deletions++
+	return 1, nil
+}
+
+func TestXAIExecutePreservesUnreadableReplay(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		unreadable bool
+		wantWrites int
+	}{
+		{name: "confirmed miss can publish", wantWrites: 1},
+		{name: "unreadable history remains", unreadable: true},
+	} {
+		t.Run(
+			tc.name, func(t *testing.T) {
+				backend := &xaiReplayReadBackend{t: t, unreadable: tc.unreadable}
+				ctx := homekv.WithClientScope(
+					t.Context(), homekv.ClientScope{Client: backend, ID: t.Name(), Enabled: true},
+				)
+				ctx = util.WithRoundTripper(
+					ctx, xaiMediaRoundTripper(
+						func(req *http.Request) (*http.Response, error) {
+							const event = (`{"type":"response.completed","response":{` +
+								`"id":"resp_fixture","status":"completed",`) +
+								(`"output":[{"type":"function_call","call_id":"fixture-call","name":"lookup",` +
+									`"arguments":"{}"}]}}`)
+							return &http.Response{
+								StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"text/event-stream"}},
+								Body: io.NopCloser(strings.NewReader("data: " + event + "\n\n")), Request: req,
+							}, nil
+						},
+					),
+				)
+				auth := &cliproxyauth.Auth{
+					ID: t.Name(), Provider: "xai",
+					Attributes: map[string]string{"api_key": "test-only", "base_url": "https://xai.test"},
+				}
+				request := cliproxyexecutor.Request{
+					Model: "grok-4.6",
+					Payload: []byte(`{"model":"grok-4.6","input":[{"role":"user","content":"fixture"}],` +
+						`"tools":[{"type":"function","name":"lookup","parameters":{"type":"object"}}]}`),
+					Metadata: map[string]any{cliproxyexecutor.ExecutionSessionMetadataKey: t.Name()},
+				}
+				response, err := newXAIExecutor(&config.Config{}).Execute(
+					ctx, auth, request, cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatOpenAIResponse},
+				)
+				if err != nil || gjson.GetBytes(response.Payload, "output.0.call_id").String() != "fixture-call" {
+					t.Fatalf("completed xAI response was not delivered: %s, %v", response.Payload, err)
+				}
+				if backend.reads != 1 || backend.writes != tc.wantWrites || backend.deletions != 0 {
+					t.Fatalf(
+						"unexpected replay operations: reads=%d, writes=%d, deletions=%d", backend.reads,
+						backend.writes, backend.deletions,
+					)
+				}
+			},
+		)
+	}
 }
 
 func TestXAIManagedStreamReplayRequiresTerminalAcknowledgement(t *testing.T) {

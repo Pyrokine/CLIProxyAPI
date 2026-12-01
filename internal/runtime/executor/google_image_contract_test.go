@@ -17,7 +17,11 @@ import (
 	"github.com/tidwall/gjson"
 )
 
-const googleMediaImageResponse = `{"responseId":"nano-output","modelVersion":"gemini-nano-banana-2.1","candidates":[{"content":{"role":"model","parts":[{"text":"synthetic image"},{"inlineData":{"mimeType":"image/webp","data":"QUFB"},"thoughtSignature":"synthetic-signature"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":3,"candidatesTokenCount":5,"totalTokenCount":8}}`
+const googleMediaImageResponse = ((`{"responseId":"nano-output","modelVersion":"gemini-nano-banana-2.1",` +
+	`"candidates":[{"content":{"role":"model",`) +
+	`"parts":[{"text":"synthetic image"},{"inlineData":{"mimeType":"image/webp","data":"QUFB"},` +
+	`"thoughtSignature":"synthetic-signature"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":3,` +
+	`"candidatesTokenCount":5,"totalTokenCount":8}}`)
 
 func TestNanoBanana21ExistingGoogleExecutorChannels(t *testing.T) {
 	for _, channel := range []string{"gemini", "vertex", "gemini-cli", "antigravity"} {
@@ -45,7 +49,13 @@ func TestNanoBanana21ExistingGoogleExecutorChannels(t *testing.T) {
 							"expired": time.Now().Add(time.Hour).Format(time.RFC3339),
 						},
 					}
-					request := []byte(`{"model":"gemini-nano-banana-2.1","input":[{"role":"user","content":[{"type":"input_text","text":"edit synthetic"},{"type":"input_image","image_url":"data:image/png;base64,QkJC"}]}],"generationConfig":{"imageConfig":{"imageSize":"4K","aspectRatio":"16:9"},"responseModalities":["TEXT","IMAGE"]},"reasoning":{"effort":"medium"},"max_output_tokens":4096}`)
+					request := []byte(
+						(`{"model":"gemini-nano-banana-2.1","input":[{"role":"user","content":[{` +
+							`"type":"input_text","text":"edit synthetic"},{"type":"input_image",` +
+							`"image_url":"data:image/png;base64,QkJC"}]}],"generationConfig":{"imageConfig":{` +
+							`"imageSize":"4K","aspectRatio":"16:9"},"responseModalities":["TEXT","IMAGE"]},` +
+							`"reasoning":{"effort":"medium"},"max_output_tokens":4096}`),
+					)
 					calls := 0
 					ctx := util.WithRoundTripper(
 						t.Context(), devinTestRoundTripper(
@@ -59,9 +69,12 @@ func TestNanoBanana21ExistingGoogleExecutorChannels(t *testing.T) {
 								if root.Get("request").Exists() {
 									root = root.Get("request")
 								}
-								if root.Get("generationConfig.imageConfig.imageSize").String() != "4K" || root.Get("generationConfig.imageConfig.aspectRatio").String() != "16:9" || root.Get("generationConfig.responseModalities.1").String() != "IMAGE" || !bytes.Contains(
-									body, []byte("QkJC"),
-								) {
+								if root.Get("generationConfig.imageConfig.imageSize").String() != "4K" ||
+									root.Get("generationConfig.imageConfig.aspectRatio").String() != "16:9" ||
+									root.Get("generationConfig.responseModalities.1").String() != "IMAGE" ||
+									!bytes.Contains(
+										body, []byte("QkJC"),
+									) {
 									t.Fatalf("%s lost request media: %s", channel, body)
 								}
 								if channel == "antigravity" && gjson.GetBytes(
@@ -122,7 +135,10 @@ func TestNanoBanana21ExistingGoogleExecutorChannels(t *testing.T) {
 }
 
 func TestNanoBanana21AIStudioRelayPayloadAndOutput(t *testing.T) {
-	request := []byte(`{"model":"gemini-nano-banana-2.1","input":"draw synthetic","generationConfig":{"imageConfig":{"imageSize":"4K","aspectRatio":"16:9"},"responseModalities":["TEXT","IMAGE"]},"max_output_tokens":4096}`)
+	request := []byte(
+		(`{"model":"gemini-nano-banana-2.1","input":"draw synthetic","generationConfig":{"imageConfig":{` +
+			`"imageSize":"4K","aspectRatio":"16:9"},"responseModalities":["TEXT","IMAGE"]},"max_output_tokens":4096}`),
+	)
 	executor := NewAIStudioExecutor(&config.Config{}, "aistudio", nil)
 	for _, stream := range []bool{false, true} {
 		prepared, err := executor.prepareRequest(

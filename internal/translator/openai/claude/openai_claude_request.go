@@ -218,7 +218,7 @@ func convertClaudeRequestToOpenAIChecked(
 					var reasoningParts []string
 					var toolCalls []any
 					toolResults := make([][]byte, 0)
-					relayedToolImages := make([][]byte, 0)
+					relayedToolMedia := make([][]byte, 0)
 
 					contentResult.ForEach(
 						func(_, part gjson.Result) bool {
@@ -270,10 +270,10 @@ func convertClaudeRequestToOpenAIChecked(
 								if toolName := toolNameByID[toolUseID]; toolName != "" {
 									toolResult, _ = sjson.SetBytes(toolResult, "name", toolName)
 								}
-								text, images := convertClaudeToolResultContent(part.Get("content"))
+								text, media := convertClaudeToolResultContent(part.Get("content"))
 								toolResult, _ = sjson.SetBytes(toolResult, "content", text)
 								toolResults = append(toolResults, toolResult)
-								relayedToolImages = append(relayedToolImages, images...)
+								relayedToolMedia = append(relayedToolMedia, media...)
 							}
 							return true
 						},
@@ -284,7 +284,7 @@ func convertClaudeRequestToOpenAIChecked(
 					hasToolCalls := len(toolCalls) > 0
 					hasToolResults := len(toolResults) > 0
 					if role == "user" {
-						drops.EndTurn(len(contentItems) + len(toolResults) + len(relayedToolImages))
+						drops.EndTurn(len(contentItems) + len(toolResults) + len(relayedToolMedia))
 					}
 					if precedingToolCallsPending && !hasToolResults && len(pendingSystemReminders) > 0 {
 						messageItems = append(messageItems, pendingSystemReminders...)
@@ -292,12 +292,16 @@ func convertClaudeRequestToOpenAIChecked(
 					}
 					messageItems = append(messageItems, toolResults...)
 
-					if len(relayedToolImages) > 0 {
-						relayItems := make([][]byte, 0, len(relayedToolImages)+1)
+					if len(relayedToolMedia) > 0 {
+						relayItems := make([][]byte, 0, len(relayedToolMedia)+1)
 						notice := []byte(`{"type":"text","text":""}`)
-						notice, _ = sjson.SetBytes(notice, "text", toolResultImageRelayNotice)
+						label := toolResultImageRelayNotice
+						if toolResultHasFile(relayedToolMedia) {
+							label = "Attachments returned by the preceding tool call(s):"
+						}
+						notice, _ = sjson.SetBytes(notice, "text", label)
 						relayItems = append(relayItems, notice)
-						relayItems = append(relayItems, relayedToolImages...)
+						relayItems = append(relayItems, relayedToolMedia...)
 						if role == "user" && hasContent {
 							contentItems = append(relayItems, contentItems...)
 						} else {
@@ -361,43 +365,24 @@ func convertClaudeRequestToOpenAIChecked(
 		out = translatorcommon.SetRawArrayItems(out, "messages", messageItems)
 	}
 
-	// Process tools - convert Anthropic tools to OpenAI functions
-	if tools := root.Get("tools"); tools.Exists() && tools.IsArray() {
-		toolsJSON := []byte(`[]`)
+	// Chat has one declaration list for the entire request.
+	var toolItems [][]byte
+	activeTools, _ := util.ClaudeToolDeclarations(rawJSON)
+	for _, tool := range activeTools {
+		openAIToolJSON := []byte(`{"type":"function","function":{"name":"","description":""}}`)
+		openAIToolJSON, _ = sjson.SetBytes(openAIToolJSON, "function.name", tool.Get("name").String())
+		openAIToolJSON, _ = sjson.SetBytes(openAIToolJSON, "function.description", tool.Get("description").String())
 
-		tools.ForEach(
-			func(_, tool gjson.Result) bool {
-				openAIToolJSON := []byte(`{"type":"function","function":{"name":"","description":""}}`)
-				openAIToolJSON, _ = sjson.SetBytes(openAIToolJSON, "function.name", tool.Get("name").String())
-				openAIToolJSON, _ = sjson.SetBytes(
-					openAIToolJSON, "function.description", tool.Get("description").String(),
-				)
-
-				// Convert Anthropic input_schema to an OpenAI object schema.
-				inputSchema := tool.Get("input_schema")
-				if !inputSchema.Exists() || inputSchema.Type == gjson.Null {
-					openAIToolJSON, _ = sjson.SetRawBytes(
-						openAIToolJSON,
-						"function.parameters",
-						[]byte(`{"type":"object","properties":{}}`),
-					)
-				} else {
-					schema := gjson.ParseBytes(util.NormalizeClaudeToolInputSchema([]byte(inputSchema.Raw)))
-					openAIToolJSON, _ = sjson.SetRawBytes(
-						openAIToolJSON,
-						"function.parameters",
-						[]byte(normalizeOpenAIBooleanSubschemas(schema)),
-					)
-				}
-
-				toolsJSON, _ = sjson.SetRawBytes(toolsJSON, "-1", openAIToolJSON)
-				return true
-			},
-		)
-
-		if parsed := gjson.ParseBytes(toolsJSON); parsed.IsArray() && len(parsed.Array()) > 0 {
-			out, _ = sjson.SetRawBytes(out, "tools", toolsJSON)
+		params := `{"type":"object","properties":{}}`
+		if inputSchema := tool.Get("input_schema"); inputSchema.Exists() && inputSchema.Type != gjson.Null {
+			schema := gjson.ParseBytes(util.NormalizeClaudeToolInputSchema([]byte(inputSchema.Raw)))
+			params = normalizeOpenAIBooleanSubschemas(schema)
 		}
+		openAIToolJSON, _ = sjson.SetRawBytes(openAIToolJSON, "function.parameters", []byte(params))
+		toolItems = append(toolItems, openAIToolJSON)
+	}
+	if len(toolItems) != 0 {
+		out = translatorcommon.SetRawArrayItems(out, "tools", toolItems)
 	}
 
 	// Tool choice mapping - convert Anthropic tool_choice to OpenAI format
@@ -541,6 +526,10 @@ func convertClaudeContentPart(part gjson.Result) (string, bool) {
 		return string(imageContent), true
 
 	case "document", "container_upload":
+		if text, ok := translatorcommon.ClaudeDocumentText(part); ok {
+			block, _ := sjson.SetBytes([]byte(`{"type":"text"}`), "text", text)
+			return string(block), true
+		}
 		source := part.Get("source")
 		if source.Get("type").String() != "base64" {
 			return "", false
@@ -569,6 +558,22 @@ const toolResultImagePlaceholder = "[Tool returned image content; the images fol
 
 const toolResultImageRelayNotice = "Images returned by the preceding tool call(s):"
 
+func toolResultHasFile(parts [][]byte) bool {
+	for _, part := range parts {
+		if gjson.GetBytes(part, "type").String() == "file" {
+			return true
+		}
+	}
+	return false
+}
+
+func toolResultRelayPlaceholder(parts [][]byte) string {
+	if toolResultHasFile(parts) {
+		return "[Tool returned attachments; they follow in the next user message.]"
+	}
+	return toolResultImagePlaceholder
+}
+
 func convertClaudeToolResultContent(content gjson.Result) (string, [][]byte) {
 	if !content.Exists() {
 		return "", nil
@@ -586,8 +591,11 @@ func convertClaudeToolResultContent(content gjson.Result) (string, [][]byte) {
 					parts = append(parts, item.String())
 				case item.IsObject() && item.Get("type").String() == "text":
 					parts = append(parts, item.Get("text").String())
-				case item.IsObject() && item.Get("type").String() == "image":
-					if image, ok := convertClaudeContentPart(item); ok {
+				case item.IsObject() &&
+					(item.Get("type").String() == "image" || item.Get("type").String() == "document"):
+					if text, ok := translatorcommon.ClaudeDocumentText(item); ok {
+						parts = append(parts, text)
+					} else if image, ok := convertClaudeContentPart(item); ok {
 						images = append(images, []byte(image))
 					} else {
 						parts = append(parts, item.Raw)
@@ -603,16 +611,20 @@ func convertClaudeToolResultContent(content gjson.Result) (string, [][]byte) {
 		text := strings.Join(parts, "\n\n")
 		if strings.TrimSpace(text) == "" {
 			if len(images) > 0 {
-				return toolResultImagePlaceholder, images
+				return toolResultRelayPlaceholder(images), images
 			}
 			return content.Raw, nil
 		}
 		return text, images
 	}
 	if content.IsObject() {
-		if content.Get("type").String() == "image" {
+		if text, ok := translatorcommon.ClaudeDocumentText(content); ok {
+			return text, nil
+		}
+		if typ := content.Get("type").String(); typ == "image" || typ == "document" {
 			if image, ok := convertClaudeContentPart(content); ok {
-				return toolResultImagePlaceholder, [][]byte{[]byte(image)}
+				media := [][]byte{[]byte(image)}
+				return toolResultRelayPlaceholder(media), media
 			}
 		}
 		if text := content.Get("text"); text.Type == gjson.String {

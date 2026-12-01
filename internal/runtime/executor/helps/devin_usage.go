@@ -69,40 +69,41 @@ func (usage *DevinUsage) FillMissingTokenMetrics(fallback *DevinUsage) {
 	}
 }
 
-func mergeDevinUsage(dst, src *DevinUsage) {
-	if dst == nil || src == nil {
+// MergeFrom updates present metrics and response metadata from src.
+func (usage *DevinUsage) MergeFrom(src *DevinUsage) {
+	if usage == nil || src == nil {
 		return
 	}
 	if src.PromptTokensPresent {
-		dst.PromptTokens = src.PromptTokens
-		dst.PromptTokensPresent = true
+		usage.PromptTokens = src.PromptTokens
+		usage.PromptTokensPresent = true
 	}
 	if src.CompletionTokensPresent {
-		dst.CompletionTokens = src.CompletionTokens
-		dst.CompletionTokensPresent = true
+		usage.CompletionTokens = src.CompletionTokens
+		usage.CompletionTokensPresent = true
 	}
 	if src.CachedTokensPresent {
-		dst.CachedTokens = src.CachedTokens
-		dst.CachedTokensPresent = true
+		usage.CachedTokens = src.CachedTokens
+		usage.CachedTokensPresent = true
 	}
 	if src.CacheWriteTokensPresent {
-		dst.CacheWriteTokens = src.CacheWriteTokens
-		dst.CacheWriteTokensPresent = true
+		usage.CacheWriteTokens = src.CacheWriteTokens
+		usage.CacheWriteTokensPresent = true
 	}
 	if src.StatusCode != 0 {
-		dst.StatusCode = src.StatusCode
+		usage.StatusCode = src.StatusCode
 	}
 	if src.RequestID != "" {
-		dst.RequestID = src.RequestID
+		usage.RequestID = src.RequestID
 	}
 	if src.ModelName != "" {
-		dst.ModelName = src.ModelName
+		usage.ModelName = src.ModelName
 	}
 	if len(src.Headers) > 0 {
-		if dst.Headers == nil {
-			dst.Headers = make(map[string]string, len(src.Headers))
+		if usage.Headers == nil {
+			usage.Headers = make(map[string]string, len(src.Headers))
 		}
-		maps.Copy(dst.Headers, src.Headers)
+		maps.Copy(usage.Headers, src.Headers)
 	}
 }
 

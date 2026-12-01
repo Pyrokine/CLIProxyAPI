@@ -189,7 +189,12 @@ func TestResponsesRequestFlattensDevinNamespaceChildrenAndFiltersAutomation(t *t
 		"[\n\t\t\t{\"type\":\"function_call\",\"call_id\":\"call-1\",\"namespace\":\"mcp__terminal\",\"name\"" +
 		":\"exec_command\",\"arguments\":\"{}\"},\n\t\t\t{\"type\":\"function_call_output\",\"call_id\":\"" +
 		"call-1\",\"output\":\"done\"}\n\t\t]\n\t}"))
-	out := convertOpenAIResponsesRequestToInteractions("", body, false)
+	out, err := sdktranslator.TranslateRequestChecked(
+		t.Context(), sdktranslator.FormatOpenAIResponse, sdktranslator.FormatInteractions, "devin/swe-2", body, false,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
 	tools := gjson.GetBytes(out, "tools").Array()
 	if len(tools) != 2 || tools[0].Get("name").String() != "mcp__terminal__exec_command" ||
 		tools[1].Get("name").String() != "write_stdin" {

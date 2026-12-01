@@ -9,14 +9,13 @@ import (
 )
 
 func convertOpenAIResponsesRequestToInteractions(modelName string, inputRawJSON []byte, stream bool) []byte {
-	out, _ := convertOpenAIResponsesRequestToInteractionsChecked(modelName, inputRawJSON, stream)
+	out, _ := convertOpenAIResponsesRequestToInteractionsChecked(modelName, inputRawJSON, stream, nil)
 	return out
 }
 
-func convertOpenAIResponsesRequestToInteractionsChecked(modelName string, inputRawJSON []byte, stream bool) (
-	[]byte,
-	error,
-) {
+func convertOpenAIResponsesRequestToInteractionsChecked(
+	modelName string, inputRawJSON []byte, stream bool, replayType func(string) string,
+) ([]byte, error) {
 	root := gjson.ParseBytes(inputRawJSON)
 	out := []byte(`{"model":"","input":[]}`)
 	model := requestModel(modelName, root)
@@ -45,7 +44,7 @@ func convertOpenAIResponsesRequestToInteractionsChecked(modelName string, inputR
 	identity := translatorcommon.NewResponsesToolIdentity(inputRawJSON)
 	if input := root.Get("input"); input.Exists() {
 		var err error
-		out, err = setResponsesInputOnInteractions(out, input, forAntigravity)
+		out, err = setResponsesInputOnInteractions(out, input, forAntigravity, replayType)
 		if err != nil {
 			return nil, err
 		}
@@ -300,12 +299,17 @@ func interactionsThinkingEffort(root gjson.Result) string {
 	return ""
 }
 
-func setResponsesInputOnInteractions(out []byte, input gjson.Result, forAntigravity bool) ([]byte, error) {
+func setResponsesInputOnInteractions(
+	out []byte,
+	input gjson.Result,
+	forAntigravity bool,
+	replayType func(string) string,
+) ([]byte, error) {
 	functionNamesByCallID := make(map[string]string)
 	items := translatorcommon.NewRawArrayItems(input.Get("#").Int())
 	var drops translatorcommon.UserTurnDrops
 	appendItem := func(item gjson.Result) {
-		converted := responsesInputItemToInteractions(item, functionNamesByCallID, forAntigravity)
+		converted := responsesInputItemToInteractions(item, functionNamesByCallID, forAntigravity, replayType)
 		if partType := unsupportedResponsesUserPart(item); partType != "" {
 			drops.Drop(partType)
 			drops.EndTurn(sendableInteractionsParts(converted))
@@ -410,8 +414,29 @@ func responsesInputItemToInteractions(
 	item gjson.Result,
 	functionNamesByCallID map[string]string,
 	forAntigravity bool,
+	replayType func(string) string,
 ) []byte {
 	switch item.Get("type").String() {
+	case "reasoning":
+		content := item.Get("encrypted_content")
+		if replayType == nil || content.Type != gjson.String {
+			return nil
+		}
+		kind := replayType(content.String())
+		if kind == "" {
+			return nil
+		}
+		var texts []string
+		for _, part := range item.Get("summary").Array() {
+			if text := part.Get("text"); part.Get("type").String() == "summary_text" && text.Type == gjson.String &&
+				text.Str != "" {
+				texts = append(texts, text.Str)
+			}
+		}
+		step := interactionsTextStep("thought", strings.Join(texts, "\n\n"))
+		step, _ = sjson.SetBytes(step, "signature_type", kind)
+		step, _ = sjson.SetBytes(step, "signature", content.String())
+		return step
 	case "message":
 		stepType := "user_input"
 		if role := item.Get("role").String(); role == "assistant" || role == "model" {

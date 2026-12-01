@@ -420,7 +420,11 @@ func TestXAIMediaPathsShareImageNormalization(t *testing.T) {
 				}
 				bodies = append(bodies, body)
 				w.Header().Set("Content-Type", "application/json")
-				_, _ = w.Write([]byte(`{"data":[]}`))
+				if r.URL.Path == xaiImagesEditsPath {
+					_, _ = w.Write([]byte(`{"data":[{"b64_json":"AA=="}]}`))
+				} else {
+					_, _ = w.Write([]byte(`{"request_id":"synthetic-video"}`))
+				}
 			},
 		),
 	)

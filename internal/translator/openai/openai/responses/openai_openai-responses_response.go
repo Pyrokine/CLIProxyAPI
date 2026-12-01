@@ -20,6 +20,17 @@ type oaiToResponsesStateReasoning struct {
 	ReasoningData string
 	OutputIndex   int
 }
+type chatResponsesMessageKey struct {
+	choice, segment int
+}
+
+func (key chatResponsesMessageKey) id(responseID string) string {
+	if key.segment == 0 {
+		return fmt.Sprintf("msg_%s_%d", responseID, key.choice)
+	}
+	return fmt.Sprintf("msg_%s_%d_%d", responseID, key.choice, key.segment)
+}
+
 type oaiToResponsesState struct {
 	Seq              int
 	ResponseID       string
@@ -28,9 +39,11 @@ type oaiToResponsesState struct {
 	CompletedEmitted bool
 	ReasoningID      string
 	ReasoningIndex   int
+	ReasoningChoice  int
+	MsgSegment       map[int]int
 	// aggregation buffers for response.output
 	// Per-output message text buffers by index
-	MsgTextBuf   map[int]*strings.Builder
+	MsgTextBuf   map[chatResponsesMessageKey]*strings.Builder
 	ReasoningBuf strings.Builder
 	Reasonings   []oaiToResponsesStateReasoning
 	FuncArgsBuf  map[string]*strings.Builder
@@ -38,12 +51,12 @@ type oaiToResponsesState struct {
 	FuncCallIDs  map[string]string
 	FuncOutputIx map[string]int
 	FuncArgsSent map[string]int
-	MsgOutputIx  map[int]int
+	MsgOutputIx  map[chatResponsesMessageKey]int
 	NextOutputIx int
 	// message item state per output index
-	MsgItemAdded    map[int]bool // whether response.output_item.added emitted for message
-	MsgContentAdded map[int]bool // whether response.content_part.added emitted for message
-	MsgItemDone     map[int]bool // whether message done events were emitted
+	MsgItemAdded    map[chatResponsesMessageKey]bool // whether response.output_item.added emitted for message
+	MsgContentAdded map[chatResponsesMessageKey]bool // whether response.content_part.added emitted for message
+	MsgItemDone     map[chatResponsesMessageKey]bool // whether message done events were emitted
 	// function item state
 	FuncItemAdded         map[string]bool
 	FuncItemCustom        map[string]bool
@@ -53,6 +66,8 @@ type oaiToResponsesState struct {
 	ToolIdentity          *translatorcommon.ResponsesToolIdentity
 	ToolNames             map[string]string
 	LocalShell            responsesLocalShell
+	ToolSearchName        string
+	ToolSearchItems       map[string][]byte
 	FinishReason          string
 	// usage aggregation
 	PromptTokens     int64
@@ -144,7 +159,7 @@ func buildResponsesCompletedEvent(st *oaiToResponsesState, requestRawJSON []byte
 			item := []byte((`{"id":"","type":"message","status":"completed","content":[{"type":"out` +
 				`put_text","annotations":[],"logprobs":[],"text":""}],"role":"assistant` +
 				`"}`))
-			item, _ = sjson.SetBytes(item, "id", fmt.Sprintf("msg_%s_%d", st.ResponseID, i))
+			item, _ = sjson.SetBytes(item, "id", i.id(st.ResponseID))
 			item, _ = sjson.SetBytes(item, "status", msgStatus)
 			item, _ = sjson.SetBytes(item, "content.0.text", txt)
 			outputItems = append(outputItems, completedOutputItem{index: st.MsgOutputIx[i], raw: item})
@@ -164,6 +179,10 @@ func buildResponsesCompletedEvent(st *oaiToResponsesState, requestRawJSON []byte
 			toolStatus := "completed"
 			if isIncomplete {
 				toolStatus = "incomplete"
+			}
+			if search := st.ToolSearchItems[key]; search != nil {
+				outputItems = append(outputItems, completedOutputItem{index: st.FuncOutputIx[key], raw: search})
+				continue
 			}
 			if st.LocalShell.matches(name) {
 				item, err := shellCallItem(callID, args, toolStatus)
@@ -240,11 +259,11 @@ func convertOpenAIChatCompletionsResponseToOpenAIResponses(
 			FuncCallIDs:     make(map[string]string),
 			FuncOutputIx:    make(map[string]int),
 			FuncArgsSent:    make(map[string]int),
-			MsgOutputIx:     make(map[int]int),
-			MsgTextBuf:      make(map[int]*strings.Builder),
-			MsgItemAdded:    make(map[int]bool),
-			MsgContentAdded: make(map[int]bool),
-			MsgItemDone:     make(map[int]bool),
+			MsgOutputIx:     make(map[chatResponsesMessageKey]int),
+			MsgTextBuf:      make(map[chatResponsesMessageKey]*strings.Builder),
+			MsgItemAdded:    make(map[chatResponsesMessageKey]bool),
+			MsgContentAdded: make(map[chatResponsesMessageKey]bool),
+			MsgItemDone:     make(map[chatResponsesMessageKey]bool),
 			FuncItemAdded:   make(map[string]bool),
 			FuncItemCustom:  make(map[string]bool),
 			FuncArgsDone:    make(map[string]bool),
@@ -255,14 +274,14 @@ func convertOpenAIChatCompletionsResponseToOpenAIResponses(
 	st := (*param).(*oaiToResponsesState)
 	requestForNamespace := pickRequestJSON(originalRequestRawJSON, requestRawJSON)
 	if st.ToolIdentity == nil {
-		st.ToolIdentity = translatorcommon.NewResponsesToolIdentity(requestForNamespace)
+		st.ToolIdentity = translatorcommon.NewResponsesToolIdentityWithClientSearch(requestForNamespace)
 		toolNames := responsesChatToolNameMap(st.ToolIdentity, requestForNamespace)
 		st.ToolNames = util.ReverseToolNameMap(toolNames)
-		st.LocalShell = newResponsesLocalShell(
-			gjson.ParseBytes(requestForNamespace),
-			st.ToolIdentity,
-			toolNames,
-		)
+		root := gjson.ParseBytes(requestForNamespace)
+		st.LocalShell = newResponsesLocalShell(root, st.ToolIdentity, toolNames)
+		st.ToolSearchName = newResponsesChatToolSearch(
+			st.ToolIdentity, toolNames, root.Get("input").Array(),
+		).wireName(requestRawJSON)
 	}
 	if st.CompletedEmitted {
 		return [][]byte{}
@@ -323,11 +342,17 @@ func convertOpenAIChatCompletionsResponseToOpenAIResponses(
 		outputIndex := st.FuncOutputIx[key]
 		isCustomTool := st.ToolIdentity.IsCustom(name)
 		st.FuncItemCustom[key] = isCustomTool
-		if st.LocalShell.matches(name) {
+		if st.LocalShell.matches(name) || st.isToolSearch(key) {
+			var item []byte
+			if st.isToolSearch(key) {
+				item = responsesToolSearchCall(callID, "", "in_progress")
+			} else {
+				item = shellCallPlaceholder(callID)
+			}
 			o := []byte(`{"type":"response.output_item.added","sequence_number":0,"output_index":0,"item":{}}`)
 			o, _ = sjson.SetBytes(o, "sequence_number", nextSeq())
 			o, _ = sjson.SetBytes(o, "output_index", outputIndex)
-			o, _ = sjson.SetRawBytes(o, "item", shellCallPlaceholder(callID))
+			o, _ = sjson.SetRawBytes(o, "item", item)
 			out = append(out, emitRespEvent("response.output_item.added", o))
 		} else if isCustomTool {
 			o := []byte((`{"type":"response.output_item.added","sequence_number":0,"output_index` +
@@ -352,7 +377,7 @@ func convertOpenAIChatCompletionsResponseToOpenAIResponses(
 		st.FuncItemAdded[key] = true
 	}
 	emitPendingFunctionArgs := func(key string, final bool) {
-		if !st.FuncItemAdded[key] || st.LocalShell.matches(st.FuncNames[key]) {
+		if !st.FuncItemAdded[key] || st.LocalShell.matches(st.FuncNames[key]) || st.isToolSearch(key) {
 			return
 		}
 		argsBuf := st.FuncArgsBuf[key]
@@ -409,7 +434,7 @@ func convertOpenAIChatCompletionsResponseToOpenAIResponses(
 		st.ResponseID = root.Get("id").String()
 		st.Created = root.Get("created").Int()
 		// reset aggregation state for a new streaming response
-		st.MsgTextBuf = make(map[int]*strings.Builder)
+		st.MsgTextBuf = make(map[chatResponsesMessageKey]*strings.Builder)
 		st.ReasoningBuf.Reset()
 		st.ReasoningID = ""
 		st.ReasoningIndex = 0
@@ -418,11 +443,12 @@ func convertOpenAIChatCompletionsResponseToOpenAIResponses(
 		st.FuncCallIDs = make(map[string]string)
 		st.FuncOutputIx = make(map[string]int)
 		st.FuncArgsSent = make(map[string]int)
-		st.MsgOutputIx = make(map[int]int)
+		st.MsgOutputIx = make(map[chatResponsesMessageKey]int)
 		st.NextOutputIx = 0
-		st.MsgItemAdded = make(map[int]bool)
-		st.MsgContentAdded = make(map[int]bool)
-		st.MsgItemDone = make(map[int]bool)
+		st.MsgItemAdded = make(map[chatResponsesMessageKey]bool)
+		st.MsgContentAdded = make(map[chatResponsesMessageKey]bool)
+		st.MsgItemDone = make(map[chatResponsesMessageKey]bool)
+		st.MsgSegment = make(map[int]int)
 		st.FuncItemAdded = make(map[string]bool)
 		st.FuncItemCustom = make(map[string]bool)
 		st.FuncArgsDone = make(map[string]bool)
@@ -527,7 +553,7 @@ func convertOpenAIChatCompletionsResponseToOpenAIResponses(
 		st.ReasoningID = ""
 	}
 
-	emitMessageItemDone := func(idx int) {
+	emitMessageItemDone := func(idx chatResponsesMessageKey) {
 		if !st.MsgItemAdded[idx] || st.MsgItemDone[idx] {
 			return
 		}
@@ -539,7 +565,7 @@ func convertOpenAIChatCompletionsResponseToOpenAIResponses(
 		done := []byte((`{"type":"response.output_text.done","sequence_number":0,"item_id":"","` +
 			`output_index":0,"content_index":0,"text":"","logprobs":[]}`))
 		done, _ = sjson.SetBytes(done, "sequence_number", nextSeq())
-		done, _ = sjson.SetBytes(done, "item_id", fmt.Sprintf("msg_%s_%d", st.ResponseID, idx))
+		done, _ = sjson.SetBytes(done, "item_id", idx.id(st.ResponseID))
 		done, _ = sjson.SetBytes(done, "output_index", msgOutputIndex)
 		done, _ = sjson.SetBytes(done, "content_index", 0)
 		done, _ = sjson.SetBytes(done, "text", fullText)
@@ -549,7 +575,7 @@ func convertOpenAIChatCompletionsResponseToOpenAIResponses(
 			`output_index":0,"content_index":0,"part":{"type":"output_text","annotations":[],"logprobs":[],"` +
 			`text":""}}`))
 		partDone, _ = sjson.SetBytes(partDone, "sequence_number", nextSeq())
-		partDone, _ = sjson.SetBytes(partDone, "item_id", fmt.Sprintf("msg_%s_%d", st.ResponseID, idx))
+		partDone, _ = sjson.SetBytes(partDone, "item_id", idx.id(st.ResponseID))
 		partDone, _ = sjson.SetBytes(partDone, "output_index", msgOutputIndex)
 		partDone, _ = sjson.SetBytes(partDone, "content_index", 0)
 		partDone, _ = sjson.SetBytes(partDone, "part.text", fullText)
@@ -565,7 +591,7 @@ func convertOpenAIChatCompletionsResponseToOpenAIResponses(
 			`"assistant"}}`))
 		itemDone, _ = sjson.SetBytes(itemDone, "sequence_number", nextSeq())
 		itemDone, _ = sjson.SetBytes(itemDone, "output_index", msgOutputIndex)
-		itemDone, _ = sjson.SetBytes(itemDone, "item.id", fmt.Sprintf("msg_%s_%d", st.ResponseID, idx))
+		itemDone, _ = sjson.SetBytes(itemDone, "item.id", idx.id(st.ResponseID))
 		itemDone, _ = sjson.SetBytes(itemDone, "item.status", msgStatus)
 		itemDone, _ = sjson.SetBytes(itemDone, "item.content.0.text", fullText)
 		out = append(out, emitRespEvent("response.output_item.done", itemDone))
@@ -574,7 +600,7 @@ func convertOpenAIChatCompletionsResponseToOpenAIResponses(
 
 	finalizeOpenItems := func() {
 		if len(st.MsgItemAdded) > 0 {
-			indices := make([]int, 0, len(st.MsgItemAdded))
+			indices := make([]chatResponsesMessageKey, 0, len(st.MsgItemAdded))
 			for idx := range st.MsgItemAdded {
 				indices = append(indices, idx)
 			}
@@ -638,12 +664,29 @@ func convertOpenAIChatCompletionsResponseToOpenAIResponses(
 			if isIncomplete {
 				toolStatus = "incomplete"
 			}
-			if st.LocalShell.matches(st.FuncNames[key]) {
-				item, err := shellCallItem(callID, args, toolStatus)
-				if err != nil {
-					st.CompletedEmitted = true
-					out = append(out, responsesShellFailureEvent(st.ResponseID, nextSeq(), err))
-					return
+			if st.LocalShell.matches(st.FuncNames[key]) || st.isToolSearch(key) {
+				var item []byte
+				if st.isToolSearch(key) {
+					var searchArgs string
+					if hasArgs {
+						searchArgs = argsBuf.String()
+					}
+					if _, conflict := st.FuncIdentityConflicts[key]; conflict {
+						toolStatus = "incomplete"
+					}
+					item = responsesToolSearchCall(callID, searchArgs, toolStatus)
+					if st.ToolSearchItems == nil {
+						st.ToolSearchItems = make(map[string][]byte)
+					}
+					st.ToolSearchItems[key] = item
+				} else {
+					var err error
+					item, err = shellCallItem(callID, args, toolStatus)
+					if err != nil {
+						st.CompletedEmitted = true
+						out = append(out, responsesShellFailureEvent(st.ResponseID, nextSeq(), err))
+						return
+					}
 				}
 				event := []byte(
 					`{"type":"response.output_item.done","sequence_number":0,"output_index":0,"item":{}}`,
@@ -743,59 +786,66 @@ func convertOpenAIChatCompletionsResponseToOpenAIResponses(
 				idx := int(choice.Get("index").Int())
 				delta := choice.Get("delta")
 				if delta.Exists() {
-					// reasoning_content (OpenAI reasoning incremental text)
-					rc := delta.Get("reasoning_content")
-					if !rc.Exists() || rc.String() == "" {
-						rc = delta.Get("reasoning")
-					}
-					if rc.Exists() && rc.String() != "" {
-						// On first appearance, add reasoning item and part
-						if st.ReasoningID == "" {
-							st.ReasoningIndex = allocOutputIndex()
-							st.ReasoningID = fmt.Sprintf("rs_%s_%d", st.ResponseID, st.ReasoningIndex)
-							item := []byte(
-								(`{"type":"response.output_item.added","sequence_number":0,"output_index` +
-									`":0,"item":{"id":"","type":"reasoning","status":"in_progress","summary` +
-									`":[]}}`),
+					for _, segment := range chatResponseSegments(delta) {
+						key := chatResponsesMessageKey{idx, st.MsgSegment[idx]}
+						text := segment.text
+						if segment.reasoning {
+							emitMessageItemDone(key)
+							if st.ReasoningID != "" && st.ReasoningChoice != idx {
+								stopReasoning(st.ReasoningBuf.String())
+								st.ReasoningBuf.Reset()
+							}
+							st.ReasoningChoice = idx
+							// On first appearance, add reasoning item and part
+							if st.ReasoningID == "" {
+								st.ReasoningIndex = allocOutputIndex()
+								st.ReasoningID = fmt.Sprintf("rs_%s_%d", st.ResponseID, st.ReasoningIndex)
+								item := []byte(
+									(`{"type":"response.output_item.added","sequence_number":0,"output_index` +
+										`":0,"item":{"id":"","type":"reasoning","status":"in_progress","summary` +
+										`":[]}}`),
+								)
+								item, _ = sjson.SetBytes(item, "sequence_number", nextSeq())
+								item, _ = sjson.SetBytes(item, "output_index", st.ReasoningIndex)
+								item, _ = sjson.SetBytes(item, "item.id", st.ReasoningID)
+								out = append(out, emitRespEvent("response.output_item.added", item))
+								part := []byte(
+									(`{"type":"response.reasoning_summary_part.added","sequence_number":0,"i` +
+										`tem_id":"","output_index":0,"summary_index":0,"part":{"type":"summary_` +
+										`text","text":""}}`),
+								)
+								part, _ = sjson.SetBytes(part, "sequence_number", nextSeq())
+								part, _ = sjson.SetBytes(part, "item_id", st.ReasoningID)
+								part, _ = sjson.SetBytes(part, "output_index", st.ReasoningIndex)
+								out = append(out, emitRespEvent("response.reasoning_summary_part.added", part))
+							}
+							// Append incremental text to reasoning buffer
+							st.ReasoningBuf.WriteString(text)
+							msg := []byte(
+								(`{"type":"response.reasoning_summary_text.delta","sequence_number":0,"i` +
+									`tem_id":"","output_index":0,"summary_index":0,"delta":""}`),
 							)
-							item, _ = sjson.SetBytes(item, "sequence_number", nextSeq())
-							item, _ = sjson.SetBytes(item, "output_index", st.ReasoningIndex)
-							item, _ = sjson.SetBytes(item, "item.id", st.ReasoningID)
-							out = append(out, emitRespEvent("response.output_item.added", item))
-							part := []byte(
-								(`{"type":"response.reasoning_summary_part.added","sequence_number":0,"i` +
-									`tem_id":"","output_index":0,"summary_index":0,"part":{"type":"summary_` +
-									`text","text":""}}`),
-							)
-							part, _ = sjson.SetBytes(part, "sequence_number", nextSeq())
-							part, _ = sjson.SetBytes(part, "item_id", st.ReasoningID)
-							part, _ = sjson.SetBytes(part, "output_index", st.ReasoningIndex)
-							out = append(out, emitRespEvent("response.reasoning_summary_part.added", part))
+							msg, _ = sjson.SetBytes(msg, "sequence_number", nextSeq())
+							msg, _ = sjson.SetBytes(msg, "item_id", st.ReasoningID)
+							msg, _ = sjson.SetBytes(msg, "output_index", st.ReasoningIndex)
+							msg, _ = sjson.SetBytes(msg, "delta", text)
+							out = append(out, emitRespEvent("response.reasoning_summary_text.delta", msg))
+							continue
 						}
-						// Append incremental text to reasoning buffer
-						st.ReasoningBuf.WriteString(rc.String())
-						msg := []byte(
-							(`{"type":"response.reasoning_summary_text.delta","sequence_number":0,"i` +
-								`tem_id":"","output_index":0,"summary_index":0,"delta":""}`),
-						)
-						msg, _ = sjson.SetBytes(msg, "sequence_number", nextSeq())
-						msg, _ = sjson.SetBytes(msg, "item_id", st.ReasoningID)
-						msg, _ = sjson.SetBytes(msg, "output_index", st.ReasoningIndex)
-						msg, _ = sjson.SetBytes(msg, "delta", rc.String())
-						out = append(out, emitRespEvent("response.reasoning_summary_text.delta", msg))
-					}
-
-					if c := delta.Get("content"); c.Exists() && c.String() != "" {
+						if st.MsgItemDone[key] {
+							st.MsgSegment[idx]++
+							key.segment = st.MsgSegment[idx]
+						}
 						// Ensure the message item and its first content part are announced before any text deltas
 						if st.ReasoningID != "" {
 							stopReasoning(st.ReasoningBuf.String())
 							st.ReasoningBuf.Reset()
 						}
-						if _, exists := st.MsgOutputIx[idx]; !exists {
-							st.MsgOutputIx[idx] = allocOutputIndex()
+						if _, exists := st.MsgOutputIx[key]; !exists {
+							st.MsgOutputIx[key] = allocOutputIndex()
 						}
-						msgOutputIndex := st.MsgOutputIx[idx]
-						if !st.MsgItemAdded[idx] {
+						msgOutputIndex := st.MsgOutputIx[key]
+						if !st.MsgItemAdded[key] {
 							item := []byte(
 								(`{"type":"response.output_item.added","sequence_number":0,"output_index` +
 									`":0,"item":{"id":"","type":"message","status":"in_progress","content":` +
@@ -806,12 +856,12 @@ func convertOpenAIChatCompletionsResponseToOpenAIResponses(
 							item, _ = sjson.SetBytes(
 								item,
 								"item.id",
-								fmt.Sprintf("msg_%s_%d", st.ResponseID, idx),
+								key.id(st.ResponseID),
 							)
 							out = append(out, emitRespEvent("response.output_item.added", item))
-							st.MsgItemAdded[idx] = true
+							st.MsgItemAdded[key] = true
 						}
-						if !st.MsgContentAdded[idx] {
+						if !st.MsgContentAdded[key] {
 							part := []byte(
 								(`{"type":"response.content_part.added","sequence_number":0,"item_id":"","` +
 									`output_index":0,"content_index":0,"part":{"type":"output_text","` +
@@ -821,12 +871,12 @@ func convertOpenAIChatCompletionsResponseToOpenAIResponses(
 							part, _ = sjson.SetBytes(
 								part,
 								"item_id",
-								fmt.Sprintf("msg_%s_%d", st.ResponseID, idx),
+								key.id(st.ResponseID),
 							)
 							part, _ = sjson.SetBytes(part, "output_index", msgOutputIndex)
 							part, _ = sjson.SetBytes(part, "content_index", 0)
 							out = append(out, emitRespEvent("response.content_part.added", part))
-							st.MsgContentAdded[idx] = true
+							st.MsgContentAdded[key] = true
 						}
 
 						msg := []byte(
@@ -834,16 +884,16 @@ func convertOpenAIChatCompletionsResponseToOpenAIResponses(
 								`"output_index":0,"content_index":0,"delta":"","logprobs":[]}`),
 						)
 						msg, _ = sjson.SetBytes(msg, "sequence_number", nextSeq())
-						msg, _ = sjson.SetBytes(msg, "item_id", fmt.Sprintf("msg_%s_%d", st.ResponseID, idx))
+						msg, _ = sjson.SetBytes(msg, "item_id", key.id(st.ResponseID))
 						msg, _ = sjson.SetBytes(msg, "output_index", msgOutputIndex)
 						msg, _ = sjson.SetBytes(msg, "content_index", 0)
-						msg, _ = sjson.SetBytes(msg, "delta", c.String())
+						msg, _ = sjson.SetBytes(msg, "delta", text)
 						out = append(out, emitRespEvent("response.output_text.delta", msg))
 						// aggregate for response.output
-						if st.MsgTextBuf[idx] == nil {
-							st.MsgTextBuf[idx] = &strings.Builder{}
+						if st.MsgTextBuf[key] == nil {
+							st.MsgTextBuf[key] = &strings.Builder{}
 						}
-						st.MsgTextBuf[idx].WriteString(c.String())
+						st.MsgTextBuf[key].WriteString(text)
 					}
 
 					// tool calls
@@ -854,12 +904,15 @@ func convertOpenAIChatCompletionsResponseToOpenAIResponses(
 						}
 						// Before emitting any function events, if a message is open for this index,
 						// close its text/content to match Codex expected ordering.
-						emitMessageItemDone(idx)
+						emitMessageItemDone(chatResponsesMessageKey{idx, st.MsgSegment[idx]})
 
 						tcs.ForEach(
 							func(_, tc gjson.Result) bool {
 								toolIndex := int(tc.Get("index").Int())
 								key := toolStateKey(idx, toolIndex)
+								if st.FuncItemDone[key] && st.isToolSearch(key) {
+									return true
+								}
 								if st.FuncArgsBuf[key] == nil {
 									st.FuncArgsBuf[key] = &strings.Builder{}
 									st.FuncOutputIx[key] = allocOutputIndex()
@@ -961,6 +1014,64 @@ func (st *oaiToResponsesState) CanFinalizeResponseStream() bool {
 	return true
 }
 
+type chatResponseSegment struct {
+	text      string
+	reasoning bool
+}
+
+func chatResponseSegments(message gjson.Result) []chatResponseSegment {
+	var segments []chatResponseSegment
+	appendSegment := func(text string, reasoning bool) {
+		if text != "" {
+			segments = append(segments, chatResponseSegment{text, reasoning})
+		}
+	}
+	for _, key := range []string{"reasoning_content", "reasoning"} {
+		appendSegment(chatReasoningText(message.Get(key)), true)
+		if len(segments) > 0 {
+			break
+		}
+	}
+	content := message.Get("content")
+	appendSegment(content.Str, false)
+	for _, part := range content.Array() {
+		switch part.Get("type").Str {
+		case "thinking", "reasoning", "thought", "reasoning.text", "reasoning_text":
+			appendSegment(chatReasoningText(part), true)
+		case "text", "output_text":
+			appendSegment(part.Get("text").Str, false)
+		case "refusal":
+			value := part.Get("refusal").Str
+			if value == "" {
+				value = part.Get("text").Str
+			}
+			appendSegment(value, false)
+		}
+	}
+	return segments
+}
+
+func chatReasoningText(node gjson.Result) string {
+	if node.IsArray() {
+		var text strings.Builder
+		for _, part := range node.Array() {
+			if !part.IsArray() {
+				text.WriteString(chatReasoningText(part))
+			}
+		}
+		return text.String()
+	}
+	if node.Type == gjson.String {
+		return node.Str
+	}
+	for _, key := range []string{"thinking", "reasoning", "reasoning_content", "text"} {
+		if text := node.Get(key).Str; text != "" {
+			return text
+		}
+	}
+	return ""
+}
+
 // convertOpenAIChatCompletionsResponseToOpenAIResponsesNonStream builds a single Responses JSON
 // from a non-streaming OpenAI Chat Completions response.
 func convertOpenAIChatCompletionsResponseToOpenAIResponsesNonStream(
@@ -971,10 +1082,14 @@ func convertOpenAIChatCompletionsResponseToOpenAIResponsesNonStream(
 ) []byte {
 	root := gjson.ParseBytes(rawJSON)
 	requestForNamespace := pickRequestJSON(originalRequestRawJSON, requestRawJSON)
-	toolIdentity := translatorcommon.NewResponsesToolIdentity(requestForNamespace)
+	toolIdentity := translatorcommon.NewResponsesToolIdentityWithClientSearch(requestForNamespace)
 	forwardNames := responsesChatToolNameMap(toolIdentity, requestForNamespace)
 	toolNames := util.ReverseToolNameMap(forwardNames)
-	localShell := newResponsesLocalShell(gjson.ParseBytes(requestForNamespace), toolIdentity, forwardNames)
+	original := gjson.ParseBytes(requestForNamespace)
+	localShell := newResponsesLocalShell(original, toolIdentity, forwardNames)
+	searchName := newResponsesChatToolSearch(
+		toolIdentity, forwardNames, original.Get("input").Array(),
+	).wireName(requestRawJSON)
 	var shellError error
 	finishReason := root.Get("choices.0.finish_reason").String()
 	incompleteDetails, isIncomplete := incompleteByFinishReason(finishReason)
@@ -1025,46 +1140,61 @@ func convertOpenAIChatCompletionsResponseToOpenAIResponsesNonStream(
 
 	// Build output list from choices[...]
 	outputsWrapper := []byte(`{"arr":[]}`)
-	// Detect and capture reasoning content if present.
-	rc := gjson.GetBytes(rawJSON, "choices.0.message.reasoning_content")
-	if !rc.Exists() || rc.String() == "" {
-		rc = gjson.GetBytes(rawJSON, "choices.0.message.reasoning")
-	}
-	rcText := rc.String()
-	includeReasoning := rcText != ""
-	if !includeReasoning && len(requestRawJSON) > 0 {
-		includeReasoning = gjson.GetBytes(requestRawJSON, "reasoning").Exists()
-	}
-	if includeReasoning {
-		rid := strings.TrimPrefix(id, "resp_")
-		// Prefer summary_text from reasoning_content; encrypted_content is optional
-		reasoningItem := []byte(`{"id":"","type":"reasoning","encrypted_content":"","summary":[]}`)
-		reasoningItem, _ = sjson.SetBytes(reasoningItem, "id", fmt.Sprintf("rs_%s", rid))
-		if rcText != "" {
-			reasoningItem, _ = sjson.SetBytes(reasoningItem, "summary.0.type", "summary_text")
-			reasoningItem, _ = sjson.SetBytes(reasoningItem, "summary.0.text", rcText)
+	reasoningItems := 0
+	rid := strings.TrimPrefix(id, "resp_")
+	appendReasoning := func(text string) {
+		item := []byte(`{"id":"","type":"reasoning","encrypted_content":"","summary":[]}`)
+		itemID := "rs_" + rid
+		if reasoningItems > 0 {
+			itemID = fmt.Sprintf("%s_%d", itemID, reasoningItems)
 		}
-		outputsWrapper, _ = sjson.SetRawBytes(outputsWrapper, "arr.-1", reasoningItem)
+		reasoningItems++
+		item, _ = sjson.SetBytes(item, "id", itemID)
+		if text != "" {
+			item, _ = sjson.SetBytes(item, "summary.0.type", "summary_text")
+			item, _ = sjson.SetBytes(item, "summary.0.text", text)
+		}
+		outputsWrapper, _ = sjson.SetRawBytes(outputsWrapper, "arr.-1", item)
 	}
 
 	if choices := root.Get("choices"); choices.Exists() && choices.IsArray() {
 		choices.ForEach(
-			func(_, choice gjson.Result) bool {
+			func(choicePosition, choice gjson.Result) bool {
 				msg := choice.Get("message")
 				if msg.Exists() {
-					// Text message part
-					if c := msg.Get("content"); c.Exists() && c.String() != "" {
+					segments := chatResponseSegments(msg)
+					if choicePosition.Int() == 0 && gjson.GetBytes(requestRawJSON, "reasoning").Exists() {
+						hasReasoning := false
+						for _, segment := range segments {
+							hasReasoning = hasReasoning || segment.reasoning
+						}
+						if !hasReasoning {
+							appendReasoning("")
+						}
+					}
+					key := chatResponsesMessageKey{choice: int(choicePosition.Int())}
+					if supplied := choice.Get("index"); supplied.Type == gjson.Number {
+						key.choice = int(supplied.Int())
+					}
+					for i := 0; i < len(segments); {
+						reasoning := segments[i].reasoning
+						var text strings.Builder
+						for ; i < len(segments) && segments[i].reasoning == reasoning; i++ {
+							text.WriteString(segments[i].text)
+						}
+						if reasoning {
+							appendReasoning(text.String())
+							continue
+						}
 						item := []byte(
-							(`{"id":"","type":"message","status":"completed","content":[{"type":"out` +
-								`put_text","annotations":[],"logprobs":[],"text":""}],"role":"assistant` +
-								`"}`),
+							(`{"id":"","type":"message","status":"completed","content":[{"type":"output_text",` +
+								`"annotations":[],"logprobs":[],"text":""}],"role":"assistant"}`),
 						)
-						item, _ = sjson.SetBytes(
-							item, "id", fmt.Sprintf("msg_%s_%d", id, int(choice.Get("index").Int())),
-						)
+						item, _ = sjson.SetBytes(item, "id", key.id(id))
 						item, _ = sjson.SetBytes(item, "status", responseStatus)
-						item, _ = sjson.SetBytes(item, "content.0.text", c.String())
+						item, _ = sjson.SetBytes(item, "content.0.text", text.String())
 						outputsWrapper, _ = sjson.SetRawBytes(outputsWrapper, "arr.-1", item)
+						key.segment++
 					}
 
 					// Function/tool calls
@@ -1087,6 +1217,12 @@ func convertOpenAIChatCompletionsResponseToOpenAIResponsesNonStream(
 									tc.Get("function.name").String(),
 								)
 								args := tc.Get("function.arguments").String()
+								if searchName != "" && tc.Get("function.name").String() == searchName {
+									outputsWrapper, _ = sjson.SetRawBytes(
+										outputsWrapper, "arr.-1", responsesToolSearchCall(callID, args, responseStatus),
+									)
+									return true
+								}
 								if localShell.matches(name) {
 									item, err := shellCallItem(callID, args, responseStatus)
 									if err != nil {

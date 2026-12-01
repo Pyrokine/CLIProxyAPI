@@ -422,6 +422,65 @@ func TestAntigravitySmallExplicitPoolLimitsDoNotReuseImplicitPool(t *testing.T) 
 	}
 }
 
+func TestAntigravityHTTPRequestRestrictsRedirectsWithoutMutatingCaller(t *testing.T) {
+	const destination = "https://upstream-fixture.test/v1/operation"
+	for _, test := range []struct {
+		name, location string
+		allowed        bool
+	}{
+		{name: "same origin", location: "https://upstream-fixture.test:443/final", allowed: true},
+		{name: "other host", location: "https://other-fixture.test/final"},
+		{name: "other port", location: "https://upstream-fixture.test:8443/final"},
+		{name: "other scheme", location: "http://upstream-fixture.test/final"},
+	} {
+		t.Run(
+			test.name, func(t *testing.T) {
+				calls := 0
+				ctx := util.WithRoundTripper(
+					t.Context(), antigravityRoundTripFunc(
+						func(req *http.Request) (*http.Response, error) {
+							calls++
+							if req.Header.Get("Authorization") != "Bearer test-token" ||
+								req.Header.Get("X-Caller-Only") != "" ||
+								req.Header.Get("Content-Type") != "application/json" {
+								t.Fatal("unexpected upstream headers")
+							}
+							resp := &http.Response{StatusCode: http.StatusNoContent, Body: http.NoBody, Request: req}
+							if calls == 1 {
+								resp.StatusCode = http.StatusTemporaryRedirect
+								resp.Header = http.Header{"Location": {test.location}}
+							} else if req.URL.String() != test.location {
+								t.Fatalf("unexpected redirect location: %s", req.URL)
+							}
+							return resp, nil
+						},
+					),
+				)
+				req, err := http.NewRequestWithContext(ctx, http.MethodGet, destination, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				req.Header.Set("X-Caller-Only", "fixture-header")
+				req.Header.Set("Content-Type", "application/json")
+				response, err := NewAntigravityExecutor(&config.Config{}).HttpRequest(
+					ctx, antigravityCountTokensAuth(destination, t.Name()), req,
+				)
+				if test.allowed {
+					if err != nil || response == nil || calls != 2 || response.StatusCode != http.StatusNoContent {
+						t.Fatalf("same-origin redirect: response=%v, error=%v, calls=%d", response, err, calls)
+					}
+					_ = response.Body.Close()
+				} else if err == nil || response != nil || calls != 1 {
+					t.Fatalf("cross-origin redirect: response=%v, error=%v, calls=%d", response, err, calls)
+				}
+				if req.Header.Get("Authorization") != "" || req.Header.Get("X-Caller-Only") != "fixture-header" {
+					t.Fatal("caller request headers changed")
+				}
+			},
+		)
+	}
+}
+
 func TestNewAntigravityHTTPClientHandlesTypedNilAndPreservesForeignTransport(t *testing.T) {
 	resetAntigravityTransportTestCache(t)
 

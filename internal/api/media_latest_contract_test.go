@@ -23,7 +23,10 @@ func TestSVGMediaDownloadIsAuthenticatedAttachment(t *testing.T) {
 			},
 		},
 	)
-	data := []byte(`<svg xmlns="http://www.w3.org/2000/svg"><script>alert(document.domain)</script><rect width="10" height="10"/></svg>`)
+	data := []byte(
+		(`<svg xmlns="http://www.w3.org/2000/svg"><script>alert(document.domain)</script><rect width="10" ` +
+			`height="10"/></svg>`),
+	)
 	record, err := server.imageArtifacts.PutBytes(t.Context(), data, "image/svg+xml")
 	if err != nil {
 		t.Fatal(err)
@@ -61,11 +64,14 @@ func TestSVGMediaDownloadIsAuthenticatedAttachment(t *testing.T) {
 				if test.status != 200 {
 					return
 				}
-				if response.Header().Get("Content-Type") != "image/svg+xml" || response.Header().Get("X-Content-Type-Options") != "nosniff" || !strings.HasPrefix(
-					response.Header().Get("Content-Disposition"), "attachment;",
-				) || !strings.Contains(
-					response.Header().Get("Content-Security-Policy"), "sandbox; default-src 'none'",
-				) {
+				if response.Header().Get("Content-Type") != "image/svg+xml" ||
+					response.Header().Get("X-Content-Type-Options") != "nosniff" ||
+					!strings.HasPrefix(
+						response.Header().Get("Content-Disposition"), "attachment;",
+					) ||
+					!strings.Contains(
+						response.Header().Get("Content-Security-Policy"), "sandbox; default-src 'none'",
+					) {
 					t.Fatalf("unsafe SVG headers: %v", response.Header())
 				}
 				if test.method == http.MethodGet && !bytes.Equal(response.Body.Bytes(), data) {
@@ -78,7 +84,9 @@ func TestSVGMediaDownloadIsAuthenticatedAttachment(t *testing.T) {
 
 func TestMetaTranscriptionRouteUsesPublicAuthentication(t *testing.T) {
 	server := newTestServer(t)
-	server.accessManager.SetProviders([]sdkaccess.Provider{&stubProvider{keys: map[string]struct{}{"voice-client": {}}}})
+	server.accessManager.SetProviders(
+		[]sdkaccess.Provider{&stubProvider{keys: map[string]struct{}{"voice-client": {}}}},
+	)
 	for _, test := range []struct {
 		key    string
 		status int

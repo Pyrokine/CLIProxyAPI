@@ -69,7 +69,7 @@ func TestXAIImageUsagePublishesExactlyOnce(t *testing.T) {
 			transport: func(*http.Request) (*http.Response, error) {
 				return &http.Response{
 					StatusCode: http.StatusOK, Header: make(http.Header),
-					Body: io.NopCloser(strings.NewReader(`{"data":[]}`)),
+					Body: io.NopCloser(strings.NewReader(`{"data":[{"b64_json":"AA=="}]}`)),
 				}, nil
 			},
 		},
@@ -154,6 +154,63 @@ func TestXAIImageUsagePublishesExactlyOnce(t *testing.T) {
 	}
 }
 
+func TestXAIImageMissingOutputPublishesFailureWithoutRetry(t *testing.T) {
+	for _, tc := range []struct {
+		name, body string
+		tokens     int64
+	}{
+		{name: "absent data", body: `{"created":123}`},
+		{name: "empty data", body: `{"data":[]}`},
+		{
+			name: "blank output with observed usage", tokens: 5,
+			body: `{"data":[{"url":" ","b64_json":null}],"usage":{"total_tokens":5}}`,
+		},
+	} {
+		t.Run(
+			tc.name, func(t *testing.T) {
+				ctx, finish := xaiOutcomeContext(t)
+				ctx = util.WithRoundTripper(
+					ctx, xaiOutcomeTransport(
+						func(req *http.Request) (*http.Response, error) {
+							return xaiOutcomeHTTPResponse(req, tc.body), nil
+						},
+					),
+				)
+				const model = "grok-imagine-image"
+				auth := &cliproxyauth.Auth{
+					Attributes: map[string]string{
+						"api_key": "synthetic-key", "base_url": "https://xai.synthetic.invalid",
+					},
+				}
+				resp, err := newXAIExecutor(&config.Config{}).Execute(
+					ctx, auth, cliproxyexecutor.Request{
+						Model: model, Payload: []byte(`{"model":"grok-imagine-image","prompt":"draw"}`),
+					}, cliproxyexecutor.Options{SourceFormat: sdktranslator.FromString(xaiImageHandlerType)},
+				)
+				var classified cliproxyexecutor.ExecutionDispositionError
+				if !errors.As(
+					err, &classified,
+				) || testExecutorStatusCode(err) != http.StatusBadGateway || len(resp.Payload) != 0 {
+					t.Fatalf("missing image response = %s, error = %v", resp.Payload, err)
+				}
+				if got := classified.ExecutionDisposition(); got != (cliproxyexecutor.ExecutionDisposition{
+					DispatchPhase:  cliproxyexecutor.DispatchPhaseResponseStarted,
+					Outcome:        cliproxyexecutor.ExecutionOutcomeUnknown,
+					RetryDirective: cliproxyexecutor.RetryDirectiveNoRetry,
+					EffectScope:    cliproxyexecutor.StateEffectScopeRequest,
+				}) {
+					t.Fatalf("missing image disposition = %+v", got)
+				}
+				records := finish()
+				if len(records) != 1 || !records[0].Failed || records[0].Completed || records[0].Model != model ||
+					records[0].Fail.StatusCode != http.StatusBadGateway || records[0].Detail.TotalTokens != tc.tokens {
+					t.Fatalf("missing image usage = %+v", records)
+				}
+			},
+		)
+	}
+}
+
 func TestXAIImageEndpointsPreserveOriginalUsageInputs(t *testing.T) {
 	const model = "grok-imagine-image-quality"
 	const payload = `{"model":"grok-imagine-image-quality","prompt":"draw"}`
@@ -224,13 +281,14 @@ func TestXAIImageEndpointsPreserveOriginalUsageInputs(t *testing.T) {
 					t.Fatalf("image response = %s", response.Payload)
 				}
 				record := waitForXAIUsageRecord(t, plugin.records)
-				if record.Provider != "xai" || record.Model != model || record.Failed != failed {
+				if record.Provider != "xai" || record.Model != model || record.Failed != failed ||
+					record.Completed == failed {
 					t.Fatalf("image usage = %+v", record)
 				}
-				tokenUsage := record.Detail
-				tokenUsage.BillingMetadata = nil
-				if !failed && tokenUsage != (usage.Detail{}) {
-					t.Fatalf("successful image token usage = %+v, want zero", tokenUsage)
+				if !failed {
+					tokenUsage := record.Detail
+					tokenUsage.BillingMetadata = nil
+					assertUsageDetailWithBreakdown(t, tokenUsage, usage.Detail{})
 				}
 				if !failed && (record.BillingMetadata == nil || record.BillingMetadata.ChargesReported) {
 					t.Fatalf("unreported image fees acquired evidence: %+v", record.BillingMetadata)
@@ -2290,7 +2348,7 @@ func TestXAIExecutorMediaUsesOAuthChatBaseURL(t *testing.T) {
 				requests = append(requests, req.URL.String())
 				body := `{"request_id":"video_1"}`
 				if strings.Contains(req.URL.Path, "/images/") {
-					body = `{"data":[]}`
+					body = `{"data":[{"b64_json":"AA=="}]}`
 				}
 				return &http.Response{
 					StatusCode: http.StatusOK,

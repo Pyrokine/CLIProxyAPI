@@ -3,6 +3,7 @@ package executor
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -28,6 +29,129 @@ type devinTestRoundTripper func(*http.Request) (*http.Response, error)
 
 func (roundTripper devinTestRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
 	return roundTripper(req)
+}
+
+func TestDevinQuotaUsesSelectedAccountAndDoesNotReplayAcceptedRequest(t *testing.T) {
+	now := time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC)
+	auth := &cliproxyauth.Auth{}
+	auth.Quota.Signals = map[string]string{
+		"daily_quota_reset_at":  now.Add(2 * time.Hour).Format(time.RFC3339),
+		"weekly_quota_reset_at": now.Add(3 * 24 * time.Hour).Format(time.RFC3339),
+	}
+	for _, tc := range []struct {
+		message, retryHeader string
+		accepted             bool
+		wantDelay            time.Duration
+		wantScope            cliproxyexecutor.StateEffectScope
+	}{
+		{"daily usage quota has been exhausted", "", false, 2 * time.Hour, cliproxyexecutor.StateEffectScopeCredential},
+		{
+			"weekly usage quota has been exhausted", "", true, 3 * 24 * time.Hour,
+			cliproxyexecutor.StateEffectScopeCredential,
+		},
+		{
+			"weekly usage quota has been exhausted", "31", false, 31 * time.Second,
+			cliproxyexecutor.StateEffectScopeCredential,
+		},
+		{"monthly ACU quota exhausted", "", false, 0, cliproxyexecutor.StateEffectScopeQuotaFamily},
+		{"model capacity exhausted", "", false, 0, cliproxyexecutor.StateEffectScopeQuotaFamily},
+	} {
+		t.Run(
+			tc.message+tc.retryHeader, func(t *testing.T) {
+				err := devinQuotaScopedError(
+					newUpstreamStatusErrMessage(
+						http.StatusTooManyRequests,
+						tc.message,
+						http.Header{"Retry-After": []string{tc.retryHeader}},
+					),
+					auth,
+					now,
+					tc.accepted,
+				)
+				classified := err.(cliproxyexecutor.ExecutionDispositionError).ExecutionDisposition()
+				if classified.EffectScope != tc.wantScope ||
+					tc.accepted && classified.RetryDirective != cliproxyexecutor.RetryDirectiveNoRetry {
+					t.Fatalf("quota classification = %+v", classified)
+				}
+				delay := err.(interface{ RetryAfter() *time.Duration }).RetryAfter()
+				if tc.wantDelay == 0 && delay != nil || tc.wantDelay != 0 && (delay == nil || *delay != tc.wantDelay) {
+					t.Fatalf("quota reset delay = %v, want %v", delay, tc.wantDelay)
+				}
+			},
+		)
+	}
+	for _, invalid := range []time.Time{now.Add(-time.Minute), now.Add(9 * 24 * time.Hour)} {
+		auth.Quota.Signals["weekly_quota_reset_at"] = invalid.Format(time.RFC3339)
+		err := devinQuotaScopedError(
+			newUpstreamStatusErrMessage(http.StatusTooManyRequests, "weekly usage quota has been exhausted", nil),
+			auth,
+			now,
+			true,
+		)
+		if err.(interface{ RetryAfter() *time.Duration }).RetryAfter() != nil {
+			t.Fatalf("invalid quota reset %v was accepted", invalid)
+		}
+	}
+}
+
+func TestDevinPermissionErrorsUseRequestScopeOnlyForKnownRefusals(t *testing.T) {
+	for _, tc := range []struct {
+		message       string
+		requestScoped bool
+	}{
+		{"Unable to process request due to an MCP configuration issue.", true},
+		{"Your request was blocked by our content policy.", true},
+		{"This account does not have permission.", false},
+	} {
+		for _, connect := range []bool{false, true} {
+			t.Run(
+				fmt.Sprintf("%s/connect=%t", tc.message, connect), func(t *testing.T) {
+					payload := []byte(fmt.Sprintf(`{"error":{"code":"permission_denied","message":%q}}`, tc.message))
+					ctx := util.WithRoundTripper(
+						t.Context(), devinTestRoundTripper(
+							func(req *http.Request) (*http.Response, error) {
+								status, body := http.StatusForbidden, payload
+								if connect {
+									status, body = http.StatusOK, helps.WrapConnectEnvelopeWithFlag(
+										helps.ConnectFlagEndStream, payload,
+									)
+								}
+								return &http.Response{
+									StatusCode: status, Body: io.NopCloser(bytes.NewReader(body)), Request: req,
+								}, nil
+							},
+						),
+					)
+					executor := NewDevinExecutor(&config.Config{})
+					auth := &cliproxyauth.Auth{Attributes: map[string]string{"api_key": "synthetic"}}
+					req := cliproxyexecutor.Request{Model: "devin/swe-2", Payload: []byte(`{"input":"synthetic"}`)}
+					opts := cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatInteractions}
+					_, ordinary := executor.Execute(ctx, auth, req, opts)
+					stream, streamErr := executor.ExecuteStream(ctx, auth, req, opts)
+					if stream != nil {
+						for frame := range stream.Chunks {
+							if frame.Err != nil {
+								streamErr = frame.Err
+							}
+						}
+					}
+					for _, failure := range []error{ordinary, streamErr} {
+						classified, ok := errors.AsType[cliproxyexecutor.ExecutionDispositionError](failure)
+						if !ok || testExecutorStatusCode(failure) != http.StatusForbidden {
+							t.Fatalf("failure=%v, want typed HTTP 403", failure)
+						}
+						disposition := classified.ExecutionDisposition()
+						if tc.requestScoped && (disposition.EffectScope != cliproxyexecutor.StateEffectScopeRequest ||
+							disposition.RetryDirective != cliproxyexecutor.RetryDirectiveNoRetry) ||
+							!tc.requestScoped &&
+								disposition.EffectScope != cliproxyexecutor.StateEffectScopeCredential {
+							t.Fatalf("unmatched permission disposition: %+v", disposition)
+						}
+					}
+				},
+			)
+		}
+	}
 }
 
 func TestDevinExecutorIdentityAndWireHeaders(t *testing.T) {
@@ -117,7 +241,7 @@ func TestPrepareDevinRequestConsumesSensitiveWordsOnlyInSystemPrompt(t *testing.
 		auth,
 		cliproxyexecutor.Request{Model: "devin/swe-2", Payload: payload},
 		cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatInteractions},
-		false,
+		false, nil,
 	)
 	if err != nil {
 		t.Fatalf("prepareDevinRequest() error = %v", err)
@@ -211,7 +335,7 @@ func TestPrepareDevinRequestFiltersResponsesToolsThroughWireAndLog(t *testing.T)
 				prepared, err := exec.prepareDevinRequest(
 					context.Background(), auth,
 					cliproxyexecutor.Request{Model: model, Payload: payload},
-					cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatOpenAIResponse}, false,
+					cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatOpenAIResponse}, false, nil,
 				)
 				if err != nil {
 					t.Fatalf("prepareDevinRequest: %v", err)
@@ -764,7 +888,7 @@ func TestPrepareDevinNativeRulesPreserveCallerAliasesAndWire(t *testing.T) {
 				prepared, err := executor.prepareDevinRequest(
 					context.Background(), auth,
 					cliproxyexecutor.Request{Model: "devin/swe-2", Payload: []byte(test.payload)},
-					cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatInteractions}, false,
+					cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatInteractions}, false, nil,
 				)
 				if test.invalid {
 					if err == nil {
@@ -830,7 +954,7 @@ func TestDevinMillionContextModelUIDAtRequestBuilder(t *testing.T) {
 					prepared, err := executor.prepareDevinRequest(
 						context.Background(), auth,
 						cliproxyexecutor.Request{Model: "devin/glm-5-2-1m", Payload: payload},
-						cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatInteractions}, stream,
+						cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatInteractions}, stream, nil,
 					)
 					if err != nil {
 						t.Fatalf("prepareDevinRequest: %v", err)

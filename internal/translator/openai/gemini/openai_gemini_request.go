@@ -154,12 +154,13 @@ func ConvertGeminiRequestToOpenAI(modelName string, inputRawJSON []byte, stream 
 	if contents := root.Get("contents"); contents.Exists() && contents.IsArray() {
 		contents.ForEach(
 			func(_, content gjson.Result) bool {
-				role := content.Get("role").String()
+				role := translatorcommon.GeminiContentRole(content)
 				parts := content.Get("parts")
-
-				// Convert role: model -> assistant
-				if role == "model" {
+				switch role {
+				case "model":
 					role = "assistant"
+				case "function", "tool":
+					role = "user"
 				}
 
 				msg := []byte(`{"role":"","content":""}`)
@@ -199,7 +200,8 @@ func ConvertGeminiRequestToOpenAI(modelName string, inputRawJSON []byte, stream 
 							}
 
 							// Handle function calls (Gemini) -> tool calls (OpenAI)
-							if functionCall := part.Get("functionCall"); functionCall.Exists() {
+							if functionCall := translatorcommon.GeminiFunctionCall(part); functionCall.IsObject() &&
+								role == "assistant" {
 								functionName := functionCall.Get("name").String()
 								argumentsRaw := ""
 								if args := functionCall.Get("args"); args.Exists() {
@@ -225,7 +227,9 @@ func ConvertGeminiRequestToOpenAI(modelName string, inputRawJSON []byte, stream 
 							}
 
 							// Handle function responses (Gemini) -> tool role messages (OpenAI)
-							if functionResponse := part.Get("functionResponse"); functionResponse.Exists() {
+							if functionResponse := translatorcommon.GeminiFunctionResponse(
+								part,
+							); functionResponse.IsObject() {
 								functionName := functionResponse.Get("name").String()
 								toolMsg := []byte(`{"role":"tool","tool_call_id":"","content":""}`)
 
@@ -295,11 +299,13 @@ func ConvertGeminiRequestToOpenAI(modelName string, inputRawJSON []byte, stream 
 							// Convert parameters schema
 							if parameters := funcDecl.Get("parameters"); parameters.Exists() {
 								openAITool, _ = sjson.SetRawBytes(
-									openAITool, "function.parameters", []byte(parameters.Raw),
+									openAITool, "function.parameters",
+									translatorcommon.NormalizeGeminiSchema(parameters, true),
 								)
 							} else if parameters := funcDecl.Get("parametersJsonSchema"); parameters.Exists() {
 								openAITool, _ = sjson.SetRawBytes(
-									openAITool, "function.parameters", []byte(parameters.Raw),
+									openAITool, "function.parameters",
+									translatorcommon.NormalizeGeminiSchema(parameters, false),
 								)
 							}
 

@@ -1,6 +1,7 @@
 package claude
 
 import (
+	"context"
 	"encoding/base64"
 	"fmt"
 	"strings"
@@ -9,6 +10,7 @@ import (
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/cache"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/registry"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/signature"
+	sdktranslator "github.com/Pyrokine/CLIProxyAPI/v6/sdk/translator"
 	"github.com/tidwall/gjson"
 	"google.golang.org/protobuf/encoding/protowire"
 )
@@ -27,6 +29,42 @@ func claudeThinkingSignatureForAntigravityTest(channelID uint64) string {
 	payload := protowire.AppendTag(nil, 2, protowire.BytesType)
 	payload = protowire.AppendBytes(payload, container)
 	return base64.StdEncoding.EncodeToString(payload)
+}
+
+func TestRegisteredAntigravityClaudeNativeSearchUsesSelectedCapability(t *testing.T) {
+	const search = `{"type":"web_search_20250305","name":"web_search"}`
+	for _, tt := range []struct {
+		name, extra  string
+		enabled, use bool
+	}{
+		{"selected", "", true, true},
+		{"disabled capability", "", false, false},
+		{"disabled choice", `,"tool_choice":{"type":"none"}`, true, false},
+		{"ordinary named choice", `,"tool_choice":{"type":"tool","name":"lookup"}`, true, false},
+	} {
+		t.Run(
+			tt.name, func(t *testing.T) {
+				model := &registry.ModelInfo{
+					ID: "selected-route", NativeCapabilities: &registry.NativeCapabilities{WebSearch: &tt.enabled},
+				}
+				body := []byte(
+					`{"model":"client-model","messages":[{"role":"user","content":"lookup"}],"tools":[` +
+						search + `]` + tt.extra + `}`,
+				)
+				out := sdktranslator.TranslateRequestEnvelope(
+					t.Context(), sdktranslator.FormatClaude, sdktranslator.FormatAntigravity,
+					sdktranslator.RequestEnvelope{Model: model.ID, ModelInfo: model, Body: body},
+				)
+				if got := gjson.GetBytes(
+					out.Body, "requestType",
+				).String() == "web_search"; got != tt.use || tt.use && out.Err != nil {
+					t.Fatalf(
+						"selected search capability = %t, want %t, body=%s, err=%v", got, tt.use, out.Body, out.Err,
+					)
+				}
+			},
+		)
+	}
 }
 
 func TestConvertClaudeRequestToAntigravity_BasicStructure(t *testing.T) {
@@ -414,17 +452,16 @@ func TestConvertClaudeRequestToAntigravity_ToolUse(t *testing.T) {
 
 func TestConvertClaudeRequestToAntigravity_ToolUsePreservesPresentNonObjectInput(t *testing.T) {
 	tests := []struct {
-		name             string
-		inputJSON        string
-		wantArgs         string
-		wantFunctionCall bool
+		name      string
+		inputJSON string
+		wantArgs  string
 	}{
-		{name: "plain string", inputJSON: `"plain"`, wantArgs: `"plain"`, wantFunctionCall: true},
-		{name: "array", inputJSON: `[1,"two"]`, wantArgs: `[1,"two"]`, wantFunctionCall: true},
-		{name: "number", inputJSON: `42`, wantArgs: `42`, wantFunctionCall: true},
-		{name: "boolean", inputJSON: `true`, wantArgs: `true`, wantFunctionCall: true},
-		{name: "null", inputJSON: `null`, wantArgs: `{}`, wantFunctionCall: true},
-		{name: "missing"},
+		{name: "plain string", inputJSON: `"plain"`, wantArgs: `"plain"`},
+		{name: "array", inputJSON: `[1,"two"]`, wantArgs: `[1,"two"]`},
+		{name: "number", inputJSON: `42`, wantArgs: `42`},
+		{name: "boolean", inputJSON: `true`, wantArgs: `true`},
+		{name: "null", inputJSON: `null`, wantArgs: `{}`},
+		{name: "missing", wantArgs: `{}`},
 	}
 
 	for _, test := range tests {
@@ -450,17 +487,8 @@ func TestConvertClaudeRequestToAntigravity_ToolUsePreservesPresentNonObjectInput
 
 				output := convertClaudeRequestToAntigravity("claude-sonnet-4-5", inputJSON, false)
 				functionCall := gjson.GetBytes(output, "request.contents.0.parts.0.functionCall")
-				if test.wantFunctionCall {
-					if !functionCall.Exists() {
-						t.Fatalf("functionCall should exist, output: %s", output)
-					}
-					if got := functionCall.Get("args").Raw; got != test.wantArgs {
-						t.Fatalf("functionCall.args = %q, want %q; output: %s", got, test.wantArgs, output)
-					}
-					return
-				}
-				if functionCall.Exists() {
-					t.Fatalf("missing input should not create functionCall, output: %s", output)
+				if !functionCall.Exists() || functionCall.Get("args").Raw != test.wantArgs {
+					t.Fatalf("functionCall = %s, want args %s; output: %s", functionCall.Raw, test.wantArgs, output)
 				}
 			},
 		)
@@ -1887,32 +1915,50 @@ func TestConvertClaudeRequestToAntigravityToolChoiceNoneOmitsToolsAndHint(t *tes
 }
 
 func TestResolveThinkingSignaturePrefersExplicitClientValue(t *testing.T) {
-	cache.ClearSignatureCache("")
-	t.Cleanup(func() { cache.ClearSignatureCache("") })
-
-	modelName := "claude-sonnet-4-5-thinking"
-	thinkingText := "client/cache precedence"
+	const modelName = "claude-sonnet-4-5-thinking"
+	text := t.Name()
 	clientSignature := claudeThinkingSignatureForAntigravityTest(12)
 	cachedSignature := claudeThinkingSignatureForAntigravityTest(11)
-	cache.StoreSignature(modelName, thinkingText, cachedSignature)
-
-	wantClient, compatible := signature.CompatibleAntigravityClaudeThinkingSignature(clientSignature)
-	if !compatible {
-		t.Fatal("client test signature should be compatible")
+	scoped := cache.WithSignatureCacheScope(t.Context(), t.Name(), false)
+	if !cache.CacheSignatureBestEffort(scoped, modelName, text, cachedSignature) {
+		t.Fatal("failed to seed scoped signature")
 	}
-	if got := resolveThinkingSignature(modelName, thinkingText, clientSignature); got != wantClient {
-		t.Fatalf("explicit client signature = %q, want %q", got, wantClient)
+	cache.StoreSignature(modelName, text, cachedSignature)
+	t.Cleanup(func() { cache.ClearSignatureCache(modelName) })
+	wantClient, clientOK := signature.CompatibleAntigravityClaudeThinkingSignature(clientSignature)
+	wantCached, cachedOK := signature.CompatibleAntigravityClaudeThinkingSignature(cachedSignature)
+	if !clientOK || !cachedOK {
+		t.Fatal("expected native Claude signature fixtures")
 	}
-	if got := resolveThinkingSignature(modelName, thinkingText, "invalid-explicit-signature"); got != "" {
-		t.Fatalf("invalid explicit signature was replaced from cache: %q", got)
-	}
-
-	wantCached, compatible := signature.CompatibleAntigravityClaudeThinkingSignature(cachedSignature)
-	if !compatible {
-		t.Fatal("cached test signature should be compatible")
-	}
-	if got := resolveThinkingSignature(modelName, thinkingText, "  "); got != wantCached {
-		t.Fatalf("blank client signature resolved to %q, want cached %q", got, wantCached)
+	for _, tc := range []struct {
+		name        string
+		ctx         context.Context
+		input, want string
+	}{
+		{"explicit", scoped, clientSignature, wantClient},
+		{"incompatible explicit", scoped, "invalid-explicit-signature", ""},
+		{"same scope", scoped, "  ", wantCached},
+		{"other scope", cache.WithSignatureCacheScope(t.Context(), "other grant", false), "", ""},
+		{"no scope", t.Context(), "", ""},
+		{"explicit without scope", t.Context(), clientSignature, wantClient},
+	} {
+		t.Run(
+			tc.name, func(t *testing.T) {
+				input := fmt.Appendf(
+					nil, `{"messages":[{"role":"assistant","content":[`+
+						`{"type":"thinking","thinking":%q,"signature":%q},{"type":"text","text":"visible"}]}]}`, text,
+					tc.input,
+				)
+				out, err := sdktranslator.TranslateRequestChecked(
+					tc.ctx, sdktranslator.FormatClaude, sdktranslator.FormatAntigravity, modelName, input, false,
+				)
+				if got := gjson.GetBytes(
+					out, "request.contents.0.parts.0.thoughtSignature",
+				).String(); err != nil || got != tc.want {
+					t.Fatalf("scoped signature = %q, error = %v, want %q", got, err, tc.want)
+				}
+			},
+		)
 	}
 }
 

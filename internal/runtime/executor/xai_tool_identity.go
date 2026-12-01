@@ -127,12 +127,26 @@ func joinXAINamespace(parentNamespace, namespace string) string {
 
 func (n *xaiToolIdentityNormalizer) normalizeDeclarations(body []byte) ([]byte, error) {
 	n.clientWebSearchAlias = ""
-	body = promoteXAIAdditionalTools(body)
-	var err error
+	body, err := promoteXAIAdditionalTools(body)
+	if err != nil {
+		return nil, err
+	}
 	body, err = normalizeXAITools(body)
 	if err != nil {
 		return nil, err
 	}
+	body = filterXAIToolChoice(
+		body, func(tool gjson.Result) bool {
+			namespace := joinXAINamespace("", tool.Get("namespace").String())
+			if namespace == "" || tool.Get("type").String() != xaiFunctionToolType {
+				return true
+			}
+			_, declared := n.clientDeclaredTools[xaiClientToolKey{
+				namespace: namespace, name: strings.TrimSpace(tool.Get("name").String()), toolType: xaiFunctionToolType,
+			}]
+			return declared
+		},
+	)
 	body = normalizeXAINamespaceToolChoice(body)
 	body, err = n.aliasClientWebSearch(body)
 	if err != nil {
@@ -413,53 +427,106 @@ func normalizeXAIToolArray(tools gjson.Result, parentNamespace string) ([]byte, 
 	return raw, true, nil
 }
 
-func promoteXAIAdditionalTools(body []byte) []byte {
+func promoteXAIAdditionalTools(body []byte) ([]byte, error) {
 	if !gjson.ValidBytes(body) {
-		return body
+		return body, nil
 	}
 	input := gjson.GetBytes(body, "input")
-	if !input.IsArray() {
-		return body
+	tools := gjson.GetBytes(body, "tools")
+	var declarations []gjson.Result
+	if tools.IsArray() {
+		declarations = tools.Array()
 	}
-	remaining := make([]json.RawMessage, 0, len(input.Array()))
-	promoted := make([]json.RawMessage, 0)
-	for _, item := range input.Array() {
-		if item.Get("type").String() != "additional_tools" {
-			remaining = append(remaining, json.RawMessage(item.Raw))
-			continue
+	currentCount := len(declarations)
+	if input.IsArray() {
+		items := input.Array()
+		remaining := make([]json.RawMessage, 0, len(items))
+		for _, item := range items {
+			if item.Get("type").String() != "additional_tools" {
+				remaining = append(remaining, json.RawMessage(item.Raw))
+				continue
+			}
+			if extra := item.Get("tools"); extra.IsArray() {
+				declarations = append(declarations, extra.Array()...)
+			}
 		}
-		for _, tool := range item.Get("tools").Array() {
-			promoted = append(promoted, json.RawMessage(tool.Raw))
+		if len(remaining) != len(items) {
+			rawInput, err := json.Marshal(remaining)
+			if err != nil {
+				return nil, err
+			}
+			if body, err = sjson.SetRawBytes(body, "input", rawInput); err != nil {
+				return nil, err
+			}
 		}
 	}
-	if len(remaining) == len(input.Array()) {
-		return body
+	merged, changed, err := mergeXAIHistoricalToolDeclarations(declarations, "", make(map[xaiToolChoiceKey]struct{}))
+	if err != nil || !changed && len(declarations) == currentCount {
+		return body, err
 	}
-	rawInput, err := json.Marshal(remaining)
+	raw, err := json.Marshal(merged)
 	if err != nil {
-		return body
+		return nil, err
 	}
-	updated, err := sjson.SetRawBytes(body, "input", rawInput)
-	if err != nil {
-		return body
+	return sjson.SetRawBytes(body, "tools", raw)
+}
+
+// Count and restore the same declarations that win in upstream wire order.
+func mergeXAIHistoricalToolDeclarations(
+	tools []gjson.Result, parent string, seen map[xaiToolChoiceKey]struct{},
+) ([]json.RawMessage, bool, error) {
+	merged := make([]json.RawMessage, 0, len(tools))
+	namespaces := make(map[string]int)
+	children := make(map[int][]json.RawMessage)
+	changed := false
+	for _, tool := range tools {
+		name := strings.TrimSpace(tool.Get("name").String())
+		switch tool.Get("type").String() {
+		case xaiFunctionToolType, xaiCustomToolType, xaiXSearchToolType:
+			key := xaiToolChoiceKey{toolType: xaiFunctionToolType, name: qualifyXAINamespaceToolName(parent, name)}
+			if tool.Get("type").String() == xaiXSearchToolType {
+				key = xaiToolChoiceKey{toolType: xaiXSearchToolType}
+			}
+			if _, exists := seen[key]; exists {
+				changed = true
+				continue
+			}
+			if key.name != "" || key.toolType == xaiXSearchToolType {
+				seen[key] = struct{}{}
+			}
+		case xaiNamespaceToolType:
+			members := tool.Get("tools")
+			if name == "" || !members.IsArray() {
+				break
+			}
+			namespace := joinXAINamespace(parent, name)
+			kept, memberChanged, err := mergeXAIHistoricalToolDeclarations(members.Array(), namespace, seen)
+			if err != nil {
+				return nil, false, err
+			}
+			if index, exists := namespaces[namespace]; exists {
+				children[index] = append(children[index], kept...)
+				changed = true
+				continue
+			}
+			changed = changed || memberChanged
+			index := len(merged)
+			namespaces[namespace] = index
+			children[index] = kept
+		}
+		merged = append(merged, json.RawMessage(tool.Raw))
 	}
-	if len(promoted) == 0 {
-		return updated
+	for index, group := range children {
+		raw, err := json.Marshal(group)
+		if err != nil {
+			return nil, false, err
+		}
+		merged[index], err = sjson.SetRawBytes(merged[index], "tools", raw)
+		if err != nil {
+			return nil, false, err
+		}
 	}
-	tools := make([]json.RawMessage, 0, len(gjson.GetBytes(updated, "tools").Array())+len(promoted))
-	for _, tool := range gjson.GetBytes(updated, "tools").Array() {
-		tools = append(tools, json.RawMessage(tool.Raw))
-	}
-	tools = append(tools, promoted...)
-	rawTools, err := json.Marshal(tools)
-	if err != nil {
-		return body
-	}
-	updated, err = sjson.SetRawBytes(updated, "tools", rawTools)
-	if err != nil {
-		return body
-	}
-	return updated
+	return merged, changed, nil
 }
 
 func normalizeXAINamespaceToolChoice(body []byte) []byte {
@@ -516,10 +583,6 @@ func pruneXAIOrphanedToolChoice(body []byte) []byte {
 	if !gjson.ValidBytes(body) {
 		return body
 	}
-	choice := gjson.GetBytes(body, "tool_choice")
-	if !choice.Exists() || choice.Type == gjson.String || !choice.IsObject() {
-		return body
-	}
 	available := make(map[xaiToolChoiceKey]struct{})
 	for _, tool := range gjson.GetBytes(body, "tools").Array() {
 		toolType := strings.TrimSpace(tool.Get("type").String())
@@ -535,14 +598,23 @@ func pruneXAIOrphanedToolChoice(body []byte) []byte {
 		}
 		available[key] = struct{}{}
 	}
-	matches := func(tool gjson.Result) bool {
-		toolType := strings.TrimSpace(tool.Get("type").String())
-		key := xaiToolChoiceKey{toolType: toolType}
-		if toolType == xaiFunctionToolType || toolType == xaiCustomToolType {
-			key.name = strings.TrimSpace(tool.Get("name").String())
-		}
-		_, ok := available[key]
-		return ok
+	return filterXAIToolChoice(
+		body, func(tool gjson.Result) bool {
+			toolType := strings.TrimSpace(tool.Get("type").String())
+			key := xaiToolChoiceKey{toolType: toolType}
+			if toolType == xaiFunctionToolType || toolType == xaiCustomToolType {
+				key.name = strings.TrimSpace(tool.Get("name").String())
+			}
+			_, ok := available[key]
+			return ok
+		},
+	)
+}
+
+func filterXAIToolChoice(body []byte, matches func(gjson.Result) bool) []byte {
+	choice := gjson.GetBytes(body, "tool_choice")
+	if !choice.IsObject() {
+		return body
 	}
 	if choice.Get("type").String() != "allowed_tools" {
 		if matches(choice) {

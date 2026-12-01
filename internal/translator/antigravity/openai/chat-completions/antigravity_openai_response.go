@@ -90,7 +90,7 @@ func convertAntigravityResponseToOpenAI(
 
 	// Initialize the OpenAI SSE template.
 	template := []byte((`{"id":"","object":"chat.completion.chunk","created":12345,"model":"model","choices":[` +
-		`{"index":0,"delta":{"role":null,"content":null,"reasoning_content":null,"tool_calls":null},"` +
+		`{"index":0,"delta":{"role":null,"content":null,"reasoning_content":null},"` +
 		`finish_reason":null,"native_finish_reason":null}]}`))
 
 	if len(params.LastChunk) > 0 {
@@ -224,28 +224,23 @@ func convertAntigravityResponseToOpenAI(
 				}
 				template, _ = sjson.SetBytes(template, "choices.0.delta.role", "assistant")
 			} else if functionCallResult.Exists() {
-				// Handle function call content.
-				(*param).(*convertCliResponseToOpenAIChatParams).SawToolCall = true // Persist across chunks
-				toolCallsResult := gjson.GetBytes(template, "choices.0.delta.tool_calls")
-				functionCallIndex := (*param).(*convertCliResponseToOpenAIChatParams).FunctionIndex
-				(*param).(*convertCliResponseToOpenAIChatParams).FunctionIndex++
-				if toolCallsResult.Exists() && toolCallsResult.IsArray() {
-					functionCallIndex = len(toolCallsResult.Array())
-				} else {
+				params.SawToolCall = true
+				functionCallIndex := params.FunctionIndex
+				params.FunctionIndex++
+				if !gjson.GetBytes(template, "choices.0.delta.tool_calls").IsArray() {
 					template, _ = sjson.SetRawBytes(template, "choices.0.delta.tool_calls", []byte(`[]`))
 				}
 
-				functionCallTemplate := []byte((`{"id": "","index": 0,"type": "function","function": {"name": ` +
-					`"","arguments": ` +
-					`""}}`))
+				functionCallTemplate := []byte(
+					`{"id":"","index":0,"type":"function","function":{"name":"","arguments":""}}`)
 				fcName := restoreOpenAIFunctionNameFromAntigravity(
-					(*param).(*convertCliResponseToOpenAIChatParams).SanitizedNameMap,
-					functionCallResult.Get("name").String(),
+					params.SanitizedNameMap, functionCallResult.Get("name").String(),
 				)
-				functionCallTemplate, _ = sjson.SetBytes(
-					functionCallTemplate, "id",
-					fmt.Sprintf("%s-%d-%d", fcName, time.Now().UnixNano(), functionCallIDCounter.Add(1)),
-				)
+				callID := translatorcommon.GeminiToolCallID(functionCallResult)
+				if callID == "" {
+					callID = fmt.Sprintf("%s-%d-%d", fcName, time.Now().UnixNano(), functionCallIDCounter.Add(1))
+				}
+				functionCallTemplate, _ = sjson.SetBytes(functionCallTemplate, "id", callID)
 				functionCallTemplate, _ = sjson.SetBytes(functionCallTemplate, "index", functionCallIndex)
 				functionCallTemplate, _ = sjson.SetBytes(functionCallTemplate, "function.name", fcName)
 				if fcArgsResult := functionCallResult.Get("args"); fcArgsResult.Exists() {
@@ -255,7 +250,7 @@ func convertAntigravityResponseToOpenAI(
 				}
 				template, _ = sjson.SetBytes(template, "choices.0.delta.role", "assistant")
 				template, _ = sjson.SetRawBytes(template, "choices.0.delta.tool_calls.-1", functionCallTemplate)
-			} else if inlineDataResult.Exists() {
+			} else if inlineDataResult.Exists() && !partResult.Get("thought").Bool() {
 				data := inlineDataResult.Get("data").String()
 				if data == "" {
 					continue
@@ -290,21 +285,24 @@ func convertAntigravityResponseToOpenAI(
 		}
 	}
 
-	// Determine finish_reason only on the final chunk (has both finishReason and usage metadata)
-	if params.UpstreamFinishReason != "" && !filteredUsage && usageResult.Exists() {
-		template = finishAntigravityOpenAIChunk(template, params)
+	if params.UpstreamFinishReason != "" && !filteredUsage {
+		terminal := finishAntigravityOpenAIChunk(params.LastChunk, params)
+		if gjson.GetBytes(template, "choices.0.delta.role").String() == "assistant" {
+			template, _ = sjson.DeleteBytes(template, "usage")
+			return [][]byte{template, terminal}
+		}
+		return [][]byte{terminal}
 	}
 
 	return [][]byte{template}
 }
 
 func finishAntigravityOpenAIChunk(template []byte, params *convertCliResponseToOpenAIChatParams) []byte {
-	finishReason := "stop"
-	if params.SawToolCall {
+	finishReason := geminichat.GeminiChatFinishReason(params.UpstreamFinishReason, params.SawToolCall)
+	if params.SawToolCall && finishReason == "length" {
 		finishReason = "tool_calls"
-	} else if params.UpstreamFinishReason == "MAX_TOKENS" {
-		finishReason = "max_tokens"
 	}
+	template, _ = sjson.SetRawBytes(template, "choices.0.delta", []byte(`{}`))
 	template, _ = sjson.SetBytes(template, "choices.0.finish_reason", finishReason)
 	if params.UpstreamFinishReason != "" {
 		template, _ = sjson.SetBytes(
@@ -349,7 +347,7 @@ func convertAntigravityResponseToOpenAINonStream(
 		return geminichat.ConvertGeminiResponseToOpenAINonStream(
 			ctx,
 			modelName,
-			originalRequestRawJSON,
+			nil,
 			requestRawJSON,
 			responseJSON,
 			param,

@@ -239,6 +239,80 @@ func TestConvertAntigravityResponseToGeminiRestoresExternalToolNameChain(t *test
 	}
 }
 
+func TestRegisteredAntigravityGeminiOnlyCompletesSubstantiveResponses(t *testing.T) {
+	for _, tt := range []struct {
+		name, frames string
+		wantTerminal bool
+	}{
+		{"empty", `{"response":{}}`, false},
+		{
+			"input usage only", `{"response":{"cpaUsageMetadata":{"promptTokenCount":3,"candidatesTokenCount":0}}}`,
+			false,
+		},
+		{
+			"output usage",
+			`{"response":{"cpaUsageMetadata":{"promptTokenCount":3,"candidatesTokenCount":2},"responseId":"resp-a"}}`,
+			true,
+		},
+		{
+			"visible text",
+			`{"response":{"candidates":[{"content":{"parts":[{"text":"hello"}]}}],"responseId":"resp-a"}}`, true,
+		},
+		{"real filter", `{"response":{"candidates":[{"finishReason":"SAFETY"}],"responseId":"resp-a"}}`, false},
+		{
+			"real error",
+			`{"error":{"message":"not available"},"response":{"usageMetadata":{"candidatesTokenCount":2}}}`, false,
+		},
+	} {
+		t.Run(
+			tt.name, func(t *testing.T) {
+				var state any
+				translate := func(frame string) [][]byte {
+					return sdktranslator.Default().TranslateStream(
+						t.Context(), sdktranslator.FormatAntigravity, sdktranslator.FormatGemini,
+						"fixture", nil, nil, []byte(frame), &state,
+					)
+				}
+				initial := translate(tt.frames)
+				if tt.name == "real error" && (len(initial) != 1 || gjson.GetBytes(
+					initial[0], "error.message",
+				).String() != "not available") {
+					t.Fatalf("provider error was not delivered: %q", initial)
+				}
+				got := translate("[DONE]")
+				if (len(got) == 1) != tt.wantTerminal {
+					t.Fatalf("unexpected terminal: %q", got)
+				}
+				if tt.wantTerminal && (gjson.GetBytes(got[0], "candidates.0.finishReason").String() != "STOP" ||
+					gjson.GetBytes(got[0], "responseId").String() != "resp-a") {
+					t.Fatalf("terminal identity or reason changed: %s", got)
+				}
+				if again := translate("[DONE]"); len(again) != 0 {
+					t.Fatalf("terminal repeated: %q", again)
+				}
+			},
+		)
+	}
+	nonStream := sdktranslator.TranslateNonStream(
+		t.Context(),
+		sdktranslator.FormatAntigravity,
+		sdktranslator.FormatGemini,
+		"fixture",
+		nil,
+		nil,
+		[]byte(
+			(`{"response":{"candidates":[{"content":{"parts":[{"text":"a"}]}},{"finishReason":"MAX_TOKENS"},{` +
+				`"content":{"parts":[{"text":"b"}]}},{"content":{"parts":[{}]}}]}}`),
+		),
+		nil,
+	)
+	for path, want := range map[string]string{"0": "STOP", "1": "MAX_TOKENS", "2": "STOP", "3": ""} {
+		if got := gjson.GetBytes(nonStream, "candidates."+path+".finishReason").String(); got != want {
+			t.Fatalf("candidate %s terminal = %q, want %q: %s", path, got, want, nonStream)
+		}
+	}
+}
+
 func TestAntigravityAltArraySDKPreservesResponses(t *testing.T) {
 	request := []byte(`{"tools":[{"functionDeclarations":[{"name":"1lookup"}]}]}`)
 	alias := util.SanitizedFunctionNameMap(request)["1lookup"]

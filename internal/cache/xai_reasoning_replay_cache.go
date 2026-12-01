@@ -197,9 +197,9 @@ func GetXAIReasoningReplayItemsRequired(
 		if len(raw) > xaiReasoningReplayCacheMaxEntryBytes*2 {
 			return nil, false, fmt.Errorf("home kv xai reasoning replay value exceeds serialized size limit")
 		}
-		var items [][]byte
-		if errUnmarshal := json.Unmarshal(raw, &items); errUnmarshal != nil {
-			return nil, false, errUnmarshal
+		items, errDecode := decodeReasoningReplayHomeItems(raw)
+		if errDecode != nil {
+			return nil, false, errDecode
 		}
 		normalized, ok := normalizeXAIReasoningReplayItems(items)
 		if !ok {

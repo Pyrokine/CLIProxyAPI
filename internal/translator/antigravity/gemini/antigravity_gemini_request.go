@@ -140,7 +140,7 @@ func ConvertGeminiRequestToAntigravity(modelName string, inputRawJSON []byte, _ 
 								declarationJSON, _ = sjson.SetRawBytes(
 									declarationJSON,
 									"parametersJsonSchema",
-									[]byte(parameters.Raw),
+									translatorcommon.NormalizeGeminiSchema(parameters, true),
 								)
 								declarationJSON, _ = sjson.DeleteBytes(declarationJSON, "parameters")
 								declarationsChanged = true
@@ -180,7 +180,7 @@ func ConvertGeminiRequestToAntigravity(modelName string, inputRawJSON []byte, _ 
 		rawJSON = removeEmptyGeminiFunctionTools(rawJSON)
 	}
 	rawJSON = rewriteGeminiFunctionNames(rawJSON, functionNameMap)
-
+	rawJSON = translatorcommon.NormalizeAntigravityMedia(rawJSON)
 	rawJSON = sanitizeAntigravityGeminiSignaturesForModel(rawJSON, modelName)
 
 	return common.AttachDefaultSafetySettings(rawJSON, "request.safetySettings")
@@ -192,6 +192,7 @@ func normalizeGeminiGenerationConfigResponseSchema(rawJSON []byte) []byte {
 
 	selectedContainer := ""
 	selectedSchema := gjson.Result{}
+	var protoSchema bool
 	for _, container := range containers {
 		if !util.GetGJSONBytesNoCopy(rawJSON, container).Exists() {
 			continue
@@ -200,6 +201,7 @@ func normalizeGeminiGenerationConfigResponseSchema(rawJSON []byte) []byte {
 			if schema := util.GetGJSONBytesNoCopy(rawJSON, container+"."+schemaKey); schema.Exists() {
 				selectedContainer = container
 				selectedSchema = schema
+				protoSchema = schemaKey == "responseSchema" || schemaKey == "response_schema"
 				break
 			}
 		}
@@ -215,7 +217,13 @@ func normalizeGeminiGenerationConfigResponseSchema(rawJSON []byte) []byte {
 	if util.GetGJSONBytesNoCopy(rawJSON, containers[0]).Exists() {
 		targetContainer = containers[0]
 	}
-	cleanedSchema := util.CleanJSONSchemaForAntigravityResponse(selectedSchema.Raw)
+	cleanedSchema := util.CleanJSONSchemaForAntigravityResponse(
+		string(
+			translatorcommon.NormalizeGeminiSchema(
+				selectedSchema, protoSchema,
+			),
+		),
+	)
 	rawJSON, _ = sjson.SetRawBytes(rawJSON, targetContainer+".responseSchema", []byte(cleanedSchema))
 	for _, container := range containers {
 		for _, schemaKey := range schemaKeys {
@@ -630,10 +638,9 @@ func deleteAntigravityGeminiSignatureFields(part []byte) []byte {
 	return strip(gjson.ParseBytes(part), antigravityGeminiSignaturePaths)
 }
 
-// functionCallGroup represents a group of function calls and their responses
-type functionCallGroup struct {
-	ResponsesNeeded int
-	CallNames       []string // ordered function call names for backfilling empty response names
+type functionCallRef struct {
+	id   string
+	name string
 }
 
 func normalizeAntigravityInlineDataPart(part gjson.Result) ([]byte, bool) {
@@ -665,106 +672,105 @@ func attachInlineDataToFunctionResponse(response gjson.Result, images [][]byte) 
 	if len(images) == 0 {
 		return response
 	}
+	path := "functionResponse.parts.-1"
+	if !response.Get("functionResponse").Exists() {
+		path = "function_response.parts.-1"
+	}
 	target := []byte(response.Raw)
 	for _, image := range images {
-		target, _ = sjson.SetRawBytes(target, "functionResponse.parts.-1", image)
+		target, _ = sjson.SetRawBytes(target, path, image)
 	}
 	return gjson.ParseBytes(target)
 }
 
-func collectFunctionResponsesWithSiblingInlineData(parts gjson.Result) []gjson.Result {
-	responses := make([]gjson.Result, 0)
-	leadingImages := make([][]byte, 0)
-	currentResponse := -1
+func collectFunctionResponsesWithSiblingInlineData(parts gjson.Result) ([]gjson.Result, [][]byte) {
+	var responses []gjson.Result
+	var otherParts, leadingImages [][]byte
 	parts.ForEach(
 		func(_, part gjson.Result) bool {
-			if part.Get("functionResponse").Exists() {
-				responses = append(responses, part)
-				currentResponse = len(responses) - 1
-				if len(leadingImages) > 0 {
-					responses[currentResponse] = attachInlineDataToFunctionResponse(
-						responses[currentResponse], leadingImages,
-					)
-					leadingImages = nil
+			if translatorcommon.GeminiFunctionResponse(part).Exists() {
+				responses = append(responses, attachInlineDataToFunctionResponse(part, leadingImages))
+				leadingImages = nil
+				return true
+			}
+			if image, ok := normalizeAntigravityInlineDataPart(part); ok {
+				if last := len(responses) - 1; last >= 0 {
+					responses[last] = attachInlineDataToFunctionResponse(responses[last], [][]byte{image})
+				} else {
+					leadingImages = append(leadingImages, image)
 				}
-				return true
+			} else {
+				otherParts = append(otherParts, []byte(part.Raw))
 			}
-			image, ok := normalizeAntigravityInlineDataPart(part)
-			if !ok {
-				return true
-			}
-			if currentResponse >= 0 {
-				responses[currentResponse] = attachInlineDataToFunctionResponse(
-					responses[currentResponse], [][]byte{image},
-				)
-				return true
-			}
-			leadingImages = append(leadingImages, image)
 			return true
 		},
 	)
-	return responses
+	return responses, otherParts
 }
 
-func normalizeFunctionResponseContentParts(parts gjson.Result) ([][]byte, int) {
-	responses := collectFunctionResponsesWithSiblingInlineData(parts)
-	if len(responses) == 0 {
-		return nil, 0
+func selectFunctionResponses(calls []functionCallRef, responses []gjson.Result) []gjson.Result {
+	if len(calls) == 0 || len(responses) < len(calls) {
+		return nil
 	}
-
-	partItems := make([][]byte, 0, len(parts.Array()))
-	responseIndex := 0
-	parts.ForEach(
-		func(_, part gjson.Result) bool {
-			if part.Get("functionResponse").Exists() {
-				partItems = append(partItems, []byte(responses[responseIndex].Raw))
-				responseIndex++
-				return true
-			}
-			if _, consumed := normalizeAntigravityInlineDataPart(part); consumed {
-				return true
-			}
-			partItems = append(partItems, []byte(part.Raw))
-			return true
-		},
-	)
-	return translatorcommon.ReorderGeminiUserParts(partItems), len(responses)
-}
-
-func takeFunctionResponseGroup(parts [][]byte, responseCount int) (group, remaining [][]byte, ok bool) {
-	seenResponses := 0
-	cut := 0
-	for cut < len(parts) {
-		if gjson.GetBytes(parts[cut], "functionResponse").Exists() {
-			seenResponses++
-		}
-		cut++
-		if seenResponses == responseCount {
-			for cut < len(parts) && !gjson.GetBytes(parts[cut], "functionResponse").Exists() {
-				cut++
-			}
-			return parts[:cut], parts[cut:], true
+	byID := make(map[string][]gjson.Result)
+	byName := make(map[string][]gjson.Result)
+	for _, call := range calls {
+		if call.id != "" {
+			byID[call.id] = nil
 		}
 	}
-	return nil, parts, false
+	for _, response := range responses {
+		ref := translatorcommon.GeminiFunctionResponse(response)
+		if id := ref.Get("id").String(); id != "" {
+			if queue, exists := byID[id]; exists {
+				byID[id] = append(queue, response)
+				continue
+			}
+		}
+		name := strings.TrimSpace(ref.Get("name").String())
+		byName[name] = append(byName[name], response)
+	}
+
+	// ID-bearing calls only accept their own results. Legacy ID-less calls use names and then unnamed results.
+	ordered := make([]gjson.Result, 0, len(calls))
+	for _, call := range calls {
+		queue, key := byID, call.id
+		if key == "" {
+			queue, key = byName, strings.TrimSpace(call.name)
+			if len(queue[key]) == 0 {
+				key = ""
+			}
+		}
+		items := queue[key]
+		if len(items) == 0 {
+			return nil
+		}
+		ordered = append(ordered, items[0])
+		queue[key] = items[1:]
+	}
+	return ordered
 }
 
 // parseFunctionResponseRaw attempts to normalize a function response part into a JSON object string.
 // Falls back to a minimal "functionResponse" object when parsing fails.
 // fallbackName is used when the response's own name is empty.
 func parseFunctionResponseRaw(response gjson.Result, fallbackName string) string {
+	field := "functionResponse"
+	funcResp := response.Get(field)
+	if !funcResp.Exists() {
+		field = "function_response"
+		funcResp = response.Get(field)
+	}
 	if response.IsObject() && gjson.Valid(response.Raw) {
 		raw := response.Raw
-		name := response.Get("functionResponse.name").String()
-		if strings.TrimSpace(name) == "" && fallbackName != "" {
-			updated, _ := sjson.SetBytes([]byte(raw), "functionResponse.name", fallbackName)
+		if strings.TrimSpace(funcResp.Get("name").String()) == "" && fallbackName != "" {
+			updated, _ := sjson.SetBytes([]byte(raw), field+".name", fallbackName)
 			raw = string(updated)
 		}
 		return raw
 	}
 
 	log.Debugf("parse function response failed, using fallback")
-	funcResp := response.Get("functionResponse")
 	if funcResp.Exists() {
 		fr := []byte(`{"functionResponse":{"name":"","response":{"result":""}}}`)
 		name := funcResp.Get("name").String()
@@ -789,160 +795,104 @@ func parseFunctionResponseRaw(response gjson.Result, fallbackName string) string
 	return string(fr)
 }
 
-// fixCLIToolResponse performs sophisticated tool response format conversion and grouping.
-// This function transforms the CLI tool response format by intelligently grouping function calls
-// with their corresponding responses, ensuring proper conversation flow and API compatibility.
-// It converts from a linear format (1.json) to a grouped format (2.json) where function calls
-// and their responses are properly associated and structured.
-//
-// Parameters:
-//   - input: The input JSON to be processed
-//
-// Returns:
-//   - []byte: The processed JSON with grouped function calls and responses
-//   - error: An error if the processing fails
+func hasFunctionResponseParts(parts gjson.Result) bool {
+	return parts.Get("#(functionResponse)").Exists() || parts.Get("#(function_response)").Exists()
+}
+
+// fixCLIToolResponse groups each model turn's results before its ordinary user parts.
 func fixCLIToolResponse(input []byte) ([]byte, error) {
-	// The parsed result references input directly. Do not mutate input while the
-	// result and its raw slices are in use.
-	parsed := util.ParseGJSONBytesNoCopy(input)
-	contents := parsed.Get("request.contents")
+	contents := util.GetGJSONBytesNoCopy(input, "request.contents")
 	if !contents.Exists() {
 		return input, fmt.Errorf("contents not found in input")
 	}
 
 	needsGrouping := false
-	allContentsAreObjects := true
 	contents.ForEach(
 		func(_, content gjson.Result) bool {
-			if !content.IsObject() {
-				allContentsAreObjects = false
-				return true
-			}
-			content.Get("parts").ForEach(
-				func(_, part gjson.Result) bool {
-					if part.Get("functionResponse").Exists() {
-						needsGrouping = true
-						return false
-					}
-					return true
-				},
-			)
+			needsGrouping = !content.IsObject() || hasFunctionResponseParts(content.Get("parts"))
 			return !needsGrouping
 		},
 	)
-	if contents.IsArray() && allContentsAreObjects && !needsGrouping {
+	if contents.IsArray() && !needsGrouping {
 		return input, nil
 	}
 
 	contentItems := translatorcommon.NewRawArrayItems(contents.Get("#").Int())
-	var pendingGroups []*functionCallGroup
-	var collectedParts [][]byte
-	collectedResponseCount := 0
-	appendFunctionResponses := func(parts [][]byte, callNames []string) {
-		partItems := make([][]byte, 0, len(parts))
-		responseIndex := 0
-		for _, part := range parts {
-			response := gjson.ParseBytes(part)
-			if !response.Get("functionResponse").Exists() {
-				partItems = append(partItems, part)
-				continue
+	var pendingCalls []functionCallRef
+	var collectedResponses []gjson.Result
+	var deferredUserContents [][]byte
+	flush := func() {
+		ordered := selectFunctionResponses(pendingCalls, collectedResponses)
+		if len(ordered) > 0 {
+			parts := make([][]byte, 0, len(ordered))
+			for i, response := range ordered {
+				parts = append(parts, []byte(parseFunctionResponseRaw(response, pendingCalls[i].name)))
 			}
-			fallbackName := ""
-			if responseIndex < len(callNames) {
-				fallbackName = callNames[responseIndex]
-			}
-			partRaw := parseFunctionResponseRaw(response, fallbackName)
-			if partRaw != "" {
-				partItems = append(partItems, []byte(partRaw))
-			}
-			responseIndex++
-		}
-		partItems = translatorcommon.ReorderGeminiUserParts(partItems)
-		if len(partItems) > 0 {
-			functionResponseContent := []byte(`{"parts":[],"role":"function"}`)
-			functionResponseContent, _ = sjson.SetRawBytes(
-				functionResponseContent,
-				"parts",
-				translatorcommon.JoinRawArray(partItems),
+			turn, _ := sjson.SetRawBytes(
+				[]byte(`{"parts":[],"role":"function"}`), "parts", translatorcommon.JoinRawArray(parts),
 			)
-			contentItems = append(contentItems, functionResponseContent)
+			contentItems = append(contentItems, turn)
 		}
-	}
-	flushReadyGroups := func() {
-		for len(pendingGroups) > 0 && collectedResponseCount >= pendingGroups[0].ResponsesNeeded {
-			group := pendingGroups[0]
-			groupParts, remaining, ok := takeFunctionResponseGroup(collectedParts, group.ResponsesNeeded)
-			if !ok {
-				return
-			}
-			pendingGroups = pendingGroups[1:]
-			collectedParts = remaining
-			collectedResponseCount -= group.ResponsesNeeded
-			appendFunctionResponses(groupParts, group.CallNames)
-		}
+		contentItems = append(contentItems, deferredUserContents...)
+		pendingCalls = nil
+		collectedResponses = nil
+		deferredUserContents = nil
 	}
 
 	contents.ForEach(
 		func(_, value gjson.Result) bool {
-			role := value.Get("role").String()
-			parts := value.Get("parts")
-
-			responsePartsInThisContent, responseCount := normalizeFunctionResponseContentParts(parts)
-			if responseCount > 0 {
-				collectedParts = append(collectedParts, responsePartsInThisContent...)
-				collectedResponseCount += responseCount
-				flushReadyGroups()
-				if len(pendingGroups) == 0 && collectedResponseCount > 0 {
-					appendFunctionResponses(collectedParts, nil)
-					collectedParts = nil
-					collectedResponseCount = 0
-				}
-				return true
-			}
-
-			if role == "model" {
-				var callNames []string
-				parts.ForEach(
-					func(_, part gjson.Result) bool {
-						if part.Get("functionCall").Exists() {
-							callNames = append(callNames, part.Get("functionCall.name").String())
-						}
-						return true
-					},
-				)
-				if len(callNames) > 0 {
-					if !value.IsObject() {
-						log.Warn("failed to parse model content")
-						return true
-					}
-					contentItems = append(contentItems, []byte(value.Raw))
-					pendingGroups = append(
-						pendingGroups, &functionCallGroup{
-							ResponsesNeeded: len(callNames),
-							CallNames:       callNames,
-						},
-					)
-					return true
-				}
-			}
 			if !value.IsObject() {
+				flush()
 				log.Warn("failed to parse content")
 				return true
 			}
-			contentItems = append(contentItems, []byte(value.Raw))
+			role := value.Get("role").String()
+			parts := value.Get("parts")
+			content := []byte(value.Raw)
+			if hasFunctionResponseParts(parts) {
+				responses, otherParts := collectFunctionResponsesWithSiblingInlineData(parts)
+				if len(pendingCalls) > 0 {
+					collectedResponses = append(collectedResponses, responses...)
+				}
+				if len(otherParts) == 0 {
+					return true
+				}
+				var err error
+				content, err = sjson.SetBytes(content, "role", "user")
+				if err == nil {
+					content, err = sjson.SetRawBytes(content, "parts", translatorcommon.JoinRawArray(otherParts))
+				}
+				if err != nil {
+					log.WithError(err).Warn("failed to preserve ordinary parts beside function responses")
+					return true
+				}
+			} else if role == "model" || (role != "user" && role != "") || parts.Get("#").Int() == 0 {
+				flush()
+				contentItems = append(contentItems, content)
+				if role == "model" {
+					parts.ForEach(
+						func(_, part gjson.Result) bool {
+							if call := translatorcommon.GeminiFunctionCall(part); call.Exists() {
+								pendingCalls = append(
+									pendingCalls,
+									functionCallRef{id: call.Get("id").String(), name: call.Get("name").String()},
+								)
+							}
+							return true
+						},
+					)
+				}
+				return true
+			}
+			if len(pendingCalls) > 0 {
+				deferredUserContents = append(deferredUserContents, content)
+			} else {
+				contentItems = append(contentItems, content)
+			}
 			return true
 		},
 	)
+	flush()
 
-	flushReadyGroups()
-	if len(collectedParts) > 0 {
-		appendFunctionResponses(collectedParts, nil)
-	}
-
-	result, _ := sjson.SetRawBytes(
-		input,
-		"request.contents",
-		translatorcommon.JoinRawArray(contentItems),
-	)
-	return result, nil
+	return sjson.SetRawBytes(input, "request.contents", translatorcommon.JoinRawArray(contentItems))
 }

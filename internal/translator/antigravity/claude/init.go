@@ -23,7 +23,9 @@ func init() {
 	sdktranslator.RegisterRequestEnvelope(
 		sdktranslator.FormatClaude, sdktranslator.FormatAntigravity,
 		func(ctx context.Context, req sdktranslator.RequestEnvelope) sdktranslator.RequestEnvelope {
-			req.Body, req.Err = convertClaudeRequestToAntigravityChecked(ctx, req.Model, req.Body, req.Stream)
+			req.Body, req.Err = convertClaudeRequestToAntigravityChecked(
+				ctx, req.Model, req.Body, req.Stream, req.ModelInfo,
+			)
 			return req
 		},
 	)

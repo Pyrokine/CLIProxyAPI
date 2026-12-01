@@ -165,14 +165,14 @@ func TestAuditAntigravityGenerationPayloadDropsStreamFlag(t *testing.T) {
 		credential := antigravityCountTokensAuth("https://synthetic.invalid", t.Name())
 		raw := []byte(`{"request":{"stream":true,"contents":[{"role":"user","parts":[{"text":"keep"}]}]}}`)
 		req := executor.Request{Model: "gemini-2.5-flash", Payload: raw}
-		payload, err := antigravityExecutor.prepareAntigravityRequestPayload(
+		payload, wireSession, err := antigravityExecutor.prepareAntigravityRequestPayload(
 			t.Context(), credential, req, executor.Options{SourceFormat: translator.FormatAntigravity}, raw, raw,
 		)
 		if err != nil {
 			t.Fatal(err)
 		}
 		request, err := antigravityExecutor.buildRequest(
-			t.Context(), credential, "synthetic", payload, stream, "", "https://synthetic.invalid",
+			t.Context(), credential, "synthetic", payload, wireSession, stream, "", "https://synthetic.invalid",
 		)
 		if err != nil {
 			t.Fatal(err)

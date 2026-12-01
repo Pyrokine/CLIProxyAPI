@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/registry"
+	translatorcommon "github.com/Pyrokine/CLIProxyAPI/v6/internal/translator/common"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
 )
@@ -32,10 +33,6 @@ const antigravityWebSearchSystemInstruction = ("You are a search engine bot. You
 	"he user. You MUST perform a web search. Do not respond or interact wit" +
 	"h the user, please respond as if they typed the query into a search ba" +
 	"r."
-
-func antigravitySupportsNativeGoogleSearch(model string) bool {
-	return registry.AntigravityWebSearchModelFor(model) != ""
-}
 
 func isClaudeTypedWebSearchToolType(toolType string) bool {
 	return toolType == "web_search_20250305" || toolType == "web_search_20260209"
@@ -98,8 +95,8 @@ func allowsClaudeWebSearchToolChoice(payload []byte) bool {
 	}
 }
 
-func shouldBuildAntigravityWebSearchRequest(model string, payload []byte) bool {
-	return antigravitySupportsNativeGoogleSearch(model) &&
+func shouldBuildAntigravityWebSearchRequest(model string, payload []byte, selected *registry.ModelInfo) bool {
+	return translatorcommon.AntigravityNativeSearch(model, selected) &&
 		hasOnlyClaudeTypedWebSearchTools(payload) &&
 		allowsClaudeWebSearchToolChoice(payload)
 }
@@ -331,7 +328,8 @@ func parseWebSearchGroundingSupports(groundingMetadata gjson.Result) []webSearch
 		if chunkIndices := support.Get("groundingChunkIndices"); chunkIndices.IsArray() {
 			for _, idx := range chunkIndices.Array() {
 				chunkIndex := int(idx.Int())
-				if chunkIndex < 0 || chunkIndex >= len(chunkData) {
+				if idx.Type != gjson.Number || strings.ContainsAny(idx.Raw, ".eE") || chunkIndex < 0 ||
+					chunkIndex >= len(chunkData) || strings.TrimSpace(chunkData[chunkIndex].URL) == "" {
 					continue
 				}
 				parsed.ChunkURLs = append(parsed.ChunkURLs, chunkData[chunkIndex].URL)
@@ -380,7 +378,9 @@ func buildWebSearchCitedTextBlocks(
 				citedText = string(textBytes[start:end])
 			}
 		}
-		if citedText != "" && len(support.ChunkURLs) > 0 {
+		if citedText != "" && len(support.ChunkURLs) == 0 {
+			blocks = append(blocks, webSearchCitedTextBlock{Text: citedText})
+		} else if citedText != "" {
 			citation := map[string]any{
 				"type":       "web_search_result_location",
 				"cited_text": citedText,

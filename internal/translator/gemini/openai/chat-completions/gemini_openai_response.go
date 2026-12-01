@@ -14,6 +14,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	translatorcommon "github.com/Pyrokine/CLIProxyAPI/v6/internal/translator/common"
 	geminiopenai "github.com/Pyrokine/CLIProxyAPI/v6/internal/translator/gemini/openai"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/util"
 	"github.com/tidwall/gjson"
@@ -33,6 +34,9 @@ type convertGeminiResponseToOpenAIChatParams struct {
 	ImageIndex           map[int]int
 	SawToolCall          map[int]bool
 	UpstreamFinishReason map[int]string
+	VertexArguments      translatorcommon.VertexToolArguments
+	VertexCandidates     map[int]bool
+	Failed               bool
 }
 
 // functionCallIDCounter provides a process-wide unique counter for function call identifiers.
@@ -89,13 +93,42 @@ func convertGeminiResponseToOpenAI(
 		rawJSON = bytes.TrimSpace(rawJSON[5:])
 	}
 
-	if bytes.Equal(rawJSON, []byte("[DONE]")) {
-		return [][]byte{}
+	if p.Failed {
+		return nil
 	}
+	failToolArguments := func(err error) [][]byte {
+		p.Failed = true
+		p.VertexArguments = translatorcommon.VertexToolArguments{}
+		payload, _ := sjson.SetBytes(
+			[]byte(`{"error":{"type":"api_error","code":"invalid_tool_arguments"}}`), "error.message", err.Error(),
+		)
+		return [][]byte{payload}
+	}
+	streamDone := bytes.Equal(rawJSON, []byte("[DONE]"))
+	if streamDone {
+		if len(p.VertexCandidates) == 0 {
+			return nil
+		}
+		if err := p.VertexArguments.CheckEnd(); err != nil {
+			return failToolArguments(err)
+		}
+		for index := range p.VertexCandidates {
+			if p.UpstreamFinishReason[index] == "" {
+				return failToolArguments(fmt.Errorf("the Vertex tool stream ended without a finish reason"))
+			}
+		}
+		rawJSON = []byte(`{}`)
+	}
+	p.VertexArguments.NextFrame()
 
 	root := unwrapGeminiChatResponseRoot(gjson.ParseBytes(rawJSON))
 	if !root.Exists() {
 		return [][]byte{}
+	}
+	if len(p.VertexCandidates) != 0 && root.Get("error").IsObject() {
+		p.Failed = true
+		p.VertexArguments = translatorcommon.VertexToolArguments{}
+		return [][]byte{[]byte(root.Raw)}
 	}
 	if modelVersionResult := root.Get("modelVersion"); modelVersionResult.Type == gjson.String &&
 		modelVersionResult.String() != "" {
@@ -112,8 +145,9 @@ func convertGeminiResponseToOpenAI(
 			p.UnixTimestamp = parsedTime.Unix()
 		}
 	}
+	usageMetadata := root.Get("usageMetadata")
 	p.Usage.Update(root.Get("cpaUsageMetadata"))
-	p.Usage.Update(root.Get("usageMetadata"))
+	p.Usage.Update(usageMetadata)
 
 	// Initialize the OpenAI SSE base template.
 	// We use a base template and clone it for each candidate to support multiple candidates.
@@ -136,18 +170,21 @@ func convertGeminiResponseToOpenAI(
 	}
 
 	var responseStrings [][]byte
+	var toolErr error
 	candidates := root.Get("candidates")
 
 	// Iterate over all candidates to support candidate_count > 1.
 	if candidates.IsArray() {
 		candidates.ForEach(
-			func(_, candidate gjson.Result) bool {
-				// Clone the template for the current candidate.
-				template := append([]byte(nil), baseTemplate...)
-
-				// Set the specific index for this candidate.
-				candidateIndex := int(candidate.Get("index").Int())
-				template, _ = sjson.SetBytes(template, "choices.0.index", candidateIndex)
+			func(position, candidate gjson.Result) bool {
+				candidateIndex := int(position.Int())
+				if upstream := candidate.Get("index"); upstream.Type == gjson.Number {
+					candidateIndex = int(upstream.Int())
+				}
+				if p.FinishEmitted[candidateIndex] {
+					return true
+				}
+				template, _ := sjson.SetBytes(baseTemplate, "choices.0.index", candidateIndex)
 
 				if finishReasonResult := candidate.Get("finishReason"); finishReasonResult.Exists() {
 					p.UpstreamFinishReason[candidateIndex] = strings.ToUpper(finishReasonResult.String())
@@ -210,44 +247,55 @@ func convertGeminiResponseToOpenAI(
 								template, _ = sjson.SetBytes(template, "choices.0.delta.content", oldValue+text)
 							}
 						} else if functionCallResult.Exists() {
-							// Handle function call content.
-							p.SawToolCall[candidateIndex] = true
-							toolCallsResult := gjson.GetBytes(template, "choices.0.delta.tool_calls")
-
-							// Retrieve the function index for this specific candidate.
+							call, started, delta, native, err := p.VertexArguments.Push(candidateIndex, partResult)
+							if err != nil {
+								toolErr = err
+								return false
+							}
+							if native && (call == nil || !started && delta == "") {
+								continue
+							}
+							newCall := !native || started
 							functionCallIndex := p.FunctionIndex[candidateIndex]
-							p.FunctionIndex[candidateIndex]++
-
-							if toolCallsResult.Exists() && toolCallsResult.IsArray() {
-								functionCallIndex = len(toolCallsResult.Array())
-							} else {
+							if newCall {
+								p.FunctionIndex[candidateIndex]++
+							}
+							wireName, callID := functionCallResult.Get(
+								"name").String(), translatorcommon.GeminiToolCallID(functionCallResult)
+							args := functionCallResult.Get("args").Raw
+							if native {
+								if started {
+									call.Index = functionCallIndex
+									if p.VertexCandidates == nil {
+										p.VertexCandidates = make(map[int]bool)
+									}
+									p.VertexCandidates[candidateIndex] = true
+								}
+								functionCallIndex, wireName, callID, args = call.Index, call.Name, call.ID, delta
+							}
+							p.SawToolCall[candidateIndex] = true
+							if !gjson.GetBytes(template, "choices.0.delta.tool_calls").IsArray() {
 								template, _ = sjson.SetRawBytes(template, "choices.0.delta.tool_calls", []byte(`[]`))
 							}
-
-							functionCallTemplate := []byte((`{"id":"","index":0,"type":"function","function":` +
-								`{"name":"","arguments":` +
-								`""}}`))
-							fcName := util.RestoreSanitizedToolName(
-								p.ToolNames, functionCallResult.Get("name").String(),
-							)
-							functionCallTemplate, _ = sjson.SetBytes(
-								functionCallTemplate, "id", fmt.Sprintf(
-									"%s-%d-%d", fcName, time.Now().UnixNano(),
-									functionCallIDCounter.Add(1),
-								),
-							)
-							functionCallTemplate, _ = sjson.SetBytes(functionCallTemplate, "index", functionCallIndex)
-							functionCallTemplate, _ = sjson.SetBytes(functionCallTemplate, "function.name", fcName)
-							if fcArgsResult := functionCallResult.Get("args"); fcArgsResult.Exists() {
-								functionCallTemplate, _ = sjson.SetBytes(
-									functionCallTemplate, "function.arguments", fcArgsResult.Raw,
-								)
+							functionCallTemplate := []byte(`{"index":0,"function":{"arguments":""}}`)
+							if newCall {
+								fcName := util.RestoreSanitizedToolName(p.ToolNames, wireName)
+								if callID == "" {
+									callID = fmt.Sprintf(
+										"%s-%d-%d", fcName, time.Now().UnixNano(), functionCallIDCounter.Add(1),
+									)
+								}
+								functionCallTemplate, _ = sjson.SetBytes(functionCallTemplate, "id", callID)
+								functionCallTemplate, _ = sjson.SetBytes(functionCallTemplate, "type", "function")
+								functionCallTemplate, _ = sjson.SetBytes(functionCallTemplate, "function.name", fcName)
 							}
+							functionCallTemplate, _ = sjson.SetBytes(functionCallTemplate, "index", functionCallIndex)
+							functionCallTemplate, _ = sjson.SetBytes(functionCallTemplate, "function.arguments", args)
 							setAssistantRole()
 							template, _ = sjson.SetRawBytes(
 								template, "choices.0.delta.tool_calls.-1", functionCallTemplate,
 							)
-						} else if inlineDataResult.Exists() {
+						} else if inlineDataResult.Exists() && !partResult.Get("thought").Bool() {
 							data := inlineDataResult.Get("data").String()
 							if data == "" {
 								continue
@@ -284,43 +332,53 @@ func convertGeminiResponseToOpenAI(
 					}
 				}
 
-				upstreamFinishReason := p.UpstreamFinishReason[candidateIndex]
-				sawToolCall := p.SawToolCall[candidateIndex]
-				isFinalChunk := upstreamFinishReason != "" && root.Get("usageMetadata").Exists() &&
-					!p.FinishEmitted[candidateIndex]
-
-				if isFinalChunk {
-					if p.FinishEmitted == nil {
-						p.FinishEmitted = make(map[int]bool)
+				if reason := p.UpstreamFinishReason[candidateIndex]; reason != "" {
+					if toolErr = p.VertexArguments.CheckEnd(candidateIndex); toolErr != nil {
+						return false
 					}
-					p.FinishEmitted[candidateIndex] = true
-					finishReason := geminiChatFinishReason(upstreamFinishReason, sawToolCall)
-					template, _ = sjson.SetBytes(template, "choices.0.finish_reason", finishReason)
-					template, _ = sjson.SetBytes(
-						template, "choices.0.native_finish_reason", strings.ToLower(upstreamFinishReason),
-					)
+					if p.VertexCandidates[candidateIndex] {
+						switch reason {
+						case "MALFORMED_FUNCTION_CALL", "MALFORMED_RESPONSE", "UNEXPECTED_TOOL_CALL":
+							toolErr = fmt.Errorf("the Vertex tool stream failed with %s", reason)
+							return false
+						}
+					}
+					if usageMetadata.Exists() {
+						if !assistantRoleSet {
+							return true
+						}
+						template, _ = sjson.DeleteBytes(template, "usage")
+					}
 				}
-
 				responseStrings = append(responseStrings, template)
 				return true // continue loop
 			},
 		)
 	}
-	if len(responseStrings) == 0 && root.Get("usageMetadata").Exists() {
+	if toolErr != nil {
+		return failToolArguments(toolErr)
+	}
+	if usageMetadata.Exists() || streamDone {
+		// A candidate finish must not signal stream success while another Vertex call expects fragments.
 		indices := make([]int, 0, len(p.UpstreamFinishReason))
-		for index := range p.UpstreamFinishReason {
-			indices = append(indices, index)
+		terminalReady := p.VertexArguments.CheckEnd() == nil
+		for index := range p.VertexCandidates {
+			terminalReady = terminalReady && p.UpstreamFinishReason[index] != ""
+		}
+		if terminalReady {
+			for index, reason := range p.UpstreamFinishReason {
+				if reason != "" && !p.FinishEmitted[index] {
+					indices = append(indices, index)
+				}
+			}
 		}
 		slices.Sort(indices)
 		for _, index := range indices {
-			if p.UpstreamFinishReason[index] == "" || p.FinishEmitted[index] {
-				continue
-			}
-			chunk := append([]byte(nil), baseTemplate...)
+			chunk, _ := sjson.SetRawBytes(baseTemplate, "choices.0.delta", []byte(`{}`))
 			chunk, _ = sjson.SetBytes(chunk, "choices.0.index", index)
 			chunk, _ = sjson.SetBytes(
 				chunk, "choices.0.finish_reason",
-				geminiChatFinishReason(p.UpstreamFinishReason[index], p.SawToolCall[index]),
+				GeminiChatFinishReason(p.UpstreamFinishReason[index], p.SawToolCall[index]),
 			)
 			chunk, _ = sjson.SetBytes(
 				chunk, "choices.0.native_finish_reason", strings.ToLower(p.UpstreamFinishReason[index]),
@@ -331,7 +389,7 @@ func convertGeminiResponseToOpenAI(
 			}
 			p.FinishEmitted[index] = true
 		}
-		if len(responseStrings) == 0 {
+		if usageMetadata.Exists() && len(responseStrings) == 0 {
 			chunk, _ := sjson.SetRawBytes(baseTemplate, "choices", []byte(`[]`))
 			responseStrings = append(responseStrings, chunk)
 		}
@@ -399,7 +457,7 @@ func ConvertGeminiResponseToOpenAINonStream(
 	candidates := root.Get("candidates")
 	if candidates.IsArray() {
 		candidates.ForEach(
-			func(_, candidate gjson.Result) bool {
+			func(arrayIndex, candidate gjson.Result) bool {
 				// Construct a single Choice object.
 				choiceTemplate := []byte(
 					(`{"index":0,"message":{"role":"assistant","content":null,"reasoning_con` +
@@ -408,18 +466,11 @@ func ConvertGeminiResponseToOpenAINonStream(
 				)
 
 				// Set the index for this choice.
-				choiceTemplate, _ = sjson.SetBytes(choiceTemplate, "index", candidate.Get("index").Int())
-
-				// Set finish reason.
-				if finishReasonResult := candidate.Get("finishReason"); finishReasonResult.Exists() {
-					choiceTemplate, _ = sjson.SetBytes(
-						choiceTemplate, "finish_reason",
-						geminiChatFinishReason(strings.ToUpper(finishReasonResult.String()), false),
-					)
-					choiceTemplate, _ = sjson.SetBytes(
-						choiceTemplate, "native_finish_reason", strings.ToLower(finishReasonResult.String()),
-					)
+				index := arrayIndex.Int()
+				if upstream := candidate.Get("index"); upstream.Type == gjson.Number {
+					index = upstream.Int()
 				}
+				choiceTemplate, _ = sjson.SetBytes(choiceTemplate, "index", index)
 
 				partsResult := candidate.Get("content.parts")
 				hasFunctionCall := false
@@ -463,24 +514,27 @@ func ConvertGeminiResponseToOpenAINonStream(
 								`{"name":"","arguments":` +
 								`""}}`))
 							fcName := util.RestoreSanitizedToolName(toolNames, functionCallResult.Get("name").String())
-							functionCallItemTemplate, _ = sjson.SetBytes(
-								functionCallItemTemplate, "id", fmt.Sprintf(
-									"%s-%d-%d", fcName, time.Now().UnixNano(),
-									functionCallIDCounter.Add(1),
-								),
-							)
+							callID := translatorcommon.GeminiToolCallID(functionCallResult)
+							if callID == "" {
+								callID = fmt.Sprintf(
+									"%s-%d-%d", fcName, time.Now().UnixNano(), functionCallIDCounter.Add(1),
+								)
+							}
+							functionCallItemTemplate, _ = sjson.SetBytes(functionCallItemTemplate, "id", callID)
 							functionCallItemTemplate, _ = sjson.SetBytes(
 								functionCallItemTemplate, "function.name", fcName,
 							)
-							if fcArgsResult := functionCallResult.Get("args"); fcArgsResult.Exists() {
-								functionCallItemTemplate, _ = sjson.SetBytes(
-									functionCallItemTemplate, "function.arguments", fcArgsResult.Raw,
-								)
+							args := functionCallResult.Get("args").Raw
+							if args == "" {
+								args = `{}`
 							}
+							functionCallItemTemplate, _ = sjson.SetBytes(
+								functionCallItemTemplate, "function.arguments", args,
+							)
 							choiceTemplate, _ = sjson.SetRawBytes(
 								choiceTemplate, "message.tool_calls.-1", functionCallItemTemplate,
 							)
-						} else if inlineDataResult.Exists() {
+						} else if inlineDataResult.Exists() && !partResult.Get("thought").Bool() {
 							data := inlineDataResult.Get("data").String()
 							if data != "" {
 								mimeType := inlineDataResult.Get("mimeType").String()
@@ -516,7 +570,14 @@ func ConvertGeminiResponseToOpenAINonStream(
 					}
 				}
 
-				if hasFunctionCall {
+				if reason := candidate.Get("finishReason").String(); reason != "" {
+					finishReason := GeminiChatFinishReason(reason, hasFunctionCall)
+					if hasFunctionCall && finishReason == "length" {
+						finishReason = "tool_calls"
+					}
+					choiceTemplate, _ = sjson.SetBytes(choiceTemplate, "finish_reason", finishReason)
+					choiceTemplate, _ = sjson.SetBytes(choiceTemplate, "native_finish_reason", strings.ToLower(reason))
+				} else if hasFunctionCall {
 					choiceTemplate, _ = sjson.SetBytes(choiceTemplate, "finish_reason", "tool_calls")
 					choiceTemplate, _ = sjson.SetBytes(choiceTemplate, "native_finish_reason", "tool_calls")
 				}
@@ -531,11 +592,13 @@ func ConvertGeminiResponseToOpenAINonStream(
 	return template
 }
 
-func geminiChatFinishReason(reason string, sawTool bool) string {
-	switch reason {
+// GeminiChatFinishReason preserves limit and filter reasons even after tool output.
+func GeminiChatFinishReason(reason string, sawTool bool) string {
+	switch strings.ToUpper(strings.TrimSpace(reason)) {
 	case "MAX_TOKENS":
 		return "length"
-	case "SAFETY", "RECITATION", "PROHIBITED_CONTENT", "SPII", "BLOCKLIST":
+	case "SAFETY", "RECITATION", "PROHIBITED_CONTENT", "SPII", "BLOCKLIST", "IMAGE_SAFETY",
+		"MALFORMED_RESPONSE", "MALFORMED_FUNCTION_CALL":
 		return "content_filter"
 	}
 	if sawTool {

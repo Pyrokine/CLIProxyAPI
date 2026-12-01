@@ -13,8 +13,10 @@ import (
 	"time"
 
 	devinauth "github.com/Pyrokine/CLIProxyAPI/v6/internal/auth/devin"
+	"github.com/Pyrokine/CLIProxyAPI/v6/internal/clienterror"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/config"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/runtime/executor/helps"
+	"github.com/Pyrokine/CLIProxyAPI/v6/internal/signature"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/thinking"
 	translatorcommon "github.com/Pyrokine/CLIProxyAPI/v6/internal/translator/common"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/util"
@@ -39,9 +41,10 @@ type DevinExecutor struct {
 }
 
 type devinPreparedRequest struct {
-	body     []byte
-	httpReq  *http.Request
-	reporter *usageReporter
+	body      []byte
+	httpReq   *http.Request
+	reporter  *usageReporter
+	reasoning translatorcommon.DevinResponsesReasoning
 }
 
 // NewDevinExecutor creates a Devin executor.
@@ -121,7 +124,11 @@ func (e *DevinExecutor) Execute(
 	opts cliproxyexecutor.Options,
 ) (resp cliproxyexecutor.Response, err error) {
 	opts.OriginalRequest = originalRequestPayload(req, opts)
-	prepared, err := e.prepareDevinRequest(ctx, auth, req, opts, false)
+	compaction, err := prepareDevinCompaction(ctx, auth, &req, &opts)
+	if err != nil {
+		return resp, err
+	}
+	prepared, err := e.prepareDevinRequest(ctx, auth, req, opts, false, compaction)
 	if err != nil {
 		return resp, err
 	}
@@ -144,12 +151,22 @@ func (e *DevinExecutor) Execute(
 	if httpResp.StatusCode < http.StatusOK || httpResp.StatusCode >= http.StatusMultipleChoices {
 		body, _ := io.ReadAll(io.LimitReader(httpResp.Body, maxDevinErrorBodySize))
 		appendAPIResponseChunk(ctx, e.cfg, body)
-		err = newUpstreamStatusErr(httpResp.StatusCode, body, httpResp.Header)
+		err = devinQuotaScopedError(
+			classifyDevinRequestRejection(newUpstreamStatusErr(httpResp.StatusCode, body, httpResp.Header), body),
+			auth,
+			time.Now(),
+			false,
+		)
 		return resp, err
 	}
 
 	responseFormat := devinResponseFormat(opts)
-	interaction, summary, observedUsage, consumeErr := consumeDevinFrames(httpResp.Body, req.Model)
+	interaction, summary, observedUsage, consumeErr := consumeDevinFrames(
+		httpResp.Body,
+		req.Model,
+		opts.OriginalRequest,
+		prepared.reasoning.Validate,
+	)
 	if len(summary) > 0 {
 		appendAPIResponseChunk(ctx, e.cfg, summary)
 	}
@@ -177,6 +194,7 @@ func (e *DevinExecutor) Execute(
 		}
 	}
 	if consumeErr != nil {
+		consumeErr = devinQuotaScopedError(consumeErr, auth, time.Now(), true)
 		recordAPIResponseError(ctx, e.cfg, consumeErr)
 		prepared.reporter.publishFailureWithDetail(ctx, devinUsageDetail(observedUsage), consumeErr)
 		return resp, consumeErr
@@ -184,10 +202,11 @@ func (e *DevinExecutor) Execute(
 
 	observedDetail := devinUsageWithCacheWrites(parseInteractionsUsage(interaction))
 	observedDetail.CacheReadReported = observedUsage != nil && observedUsage.CachedTokensPresent
-	observedDetail.CacheWriteReported = new(observedUsage != nil && observedUsage.CacheWriteTokensPresent)
+	cacheWriteReported := observedUsage != nil && observedUsage.CacheWriteTokensPresent
+	observedDetail.CacheWriteReported = &cacheWriteReported
 	var parameter any
 	translated := sdktranslator.TranslateNonStream(
-		ctx,
+		translatorcommon.WithDevinResponsesReasoning(ctx, prepared.reasoning),
 		sdktranslator.FormatInteractions,
 		responseFormat,
 		req.Model,
@@ -196,8 +215,13 @@ func (e *DevinExecutor) Execute(
 		interaction,
 		&parameter,
 	)
-	if errTranslate := sdktranslator.ResponseTranslationError(&parameter); errTranslate != nil ||
-		len(translated) == 0 {
+	errTranslate := sdktranslator.ResponseTranslationError(&parameter)
+	if errTranslate == nil && compaction != nil && compaction.summary {
+		if errTranslate = ctx.Err(); errTranslate == nil {
+			translated, errTranslate = buildDevinCompactionResponse(translated, compaction.scope)
+		}
+	}
+	if errTranslate != nil || len(translated) == 0 {
 		if errTranslate == nil {
 			errTranslate = markResponseStarted(
 				statusErr{
@@ -226,7 +250,21 @@ func (e *DevinExecutor) ExecuteStream(
 	opts cliproxyexecutor.Options,
 ) (_ *cliproxyexecutor.StreamResult, err error) {
 	opts.OriginalRequest = originalRequestPayload(req, opts)
-	prepared, err := e.prepareDevinRequest(ctx, auth, req, opts, true)
+	if devinCompactionRequested(req, opts) {
+		result, err := e.Execute(ctx, auth, req, opts)
+		if err != nil {
+			return nil, err
+		}
+		if err = ctx.Err(); err != nil {
+			return nil, err
+		}
+		return streamResponsesCompaction(result)
+	}
+	compaction, err := prepareDevinCompaction(ctx, auth, &req, &opts)
+	if err != nil {
+		return nil, err
+	}
+	prepared, err := e.prepareDevinRequest(ctx, auth, req, opts, true, compaction)
 	if err != nil {
 		return nil, err
 	}
@@ -246,11 +284,16 @@ func (e *DevinExecutor) ExecuteStream(
 			log.Errorf("devin executor: close error response body error: %v", closeErr)
 		}
 		appendAPIResponseChunk(ctx, e.cfg, body)
-		return nil, newUpstreamStatusErr(httpResp.StatusCode, body, httpResp.Header)
+		return nil, devinQuotaScopedError(
+			classifyDevinRequestRejection(newUpstreamStatusErr(httpResp.StatusCode, body, httpResp.Header), body),
+			auth,
+			time.Now(),
+			false,
+		)
 	}
 
 	out := make(chan cliproxyexecutor.StreamChunk)
-	streamCtx, cancelStream := context.WithCancel(ctx)
+	streamCtx, cancelStream := context.WithCancel(translatorcommon.WithDevinResponsesReasoning(ctx, prepared.reasoning))
 	go func() {
 		select {
 		case <-streamCtx.Done():
@@ -268,7 +311,7 @@ func (e *DevinExecutor) ExecuteStream(
 			}
 		}()
 		e.streamDevinFrames(
-			streamCtx,
+			auth, streamCtx,
 			httpResp.Body,
 			req,
 			opts,
@@ -290,6 +333,7 @@ func (e *DevinExecutor) prepareDevinRequest(
 	req cliproxyexecutor.Request,
 	opts cliproxyexecutor.Options,
 	stream bool,
+	compaction *devinCompaction,
 ) (*devinPreparedRequest, error) {
 	token, baseURL, deviceSeed := devinAuthCredentials(auth)
 	if token == "" {
@@ -308,11 +352,20 @@ func (e *DevinExecutor) prepareDevinRequest(
 	if len(originalSource) == 0 {
 		originalSource = req.Payload
 	}
-	body, err := translateDevinRequest(ctx, from, req.Model, req.Payload, stream)
+	var replayType func(string) string
+	scope := devinResponsesReasoningScope(ctx, auth, req, opts, token, baseURL)
+	translateCtx := ctx
+	if from == sdktranslator.FormatOpenAIResponse {
+		replayType = scope.replayType
+		translateCtx = translatorcommon.WithDevinResponsesReasoning(
+			ctx, translatorcommon.DevinResponsesReasoning{ReplayType: replayType},
+		)
+	}
+	body, err := translateDevinRequest(translateCtx, from, req.Model, req.Payload, stream)
 	if err != nil {
 		return nil, err
 	}
-	originalTranslated, _ := translateDevinRequest(ctx, from, req.Model, originalSource, stream)
+	originalTranslated, _ := translateDevinRequest(translateCtx, from, req.Model, originalSource, stream)
 	body = applyPayloadConfigWithRequest(
 		e.cfg,
 		thinking.ParseSuffix(req.Model).ModelName,
@@ -347,7 +400,7 @@ func (e *DevinExecutor) prepareDevinRequest(
 		)
 	}
 
-	parsed := parseDevinInteractionsPayload(body, opts.OriginalRequest)
+	parsed := parseDevinInteractionsPayload(body, opts.OriginalRequest, replayType)
 	turns := gjson.GetBytes(body, "input")
 	roleField, userRole := "type", "user_input"
 	if !turns.IsArray() {
@@ -440,6 +493,9 @@ func (e *DevinExecutor) prepareDevinRequest(
 		}
 	}
 
+	if replayType != nil {
+		parsed.prompts = scope.filterPrompts(parsed.prompts, chatModelUID)
+	}
 	helps.RestoreDevinToolCallIDs(parsed.prompts)
 	var pendingToolIDs []string
 	for index := range parsed.prompts {
@@ -479,6 +535,7 @@ func (e *DevinExecutor) prepareDevinRequest(
 		parsed.cascadeID,
 		matcher,
 	)
+	sameReasoningTarget := false
 	protoBody, nativeLog, err := helps.FinalizeDevinPayload(
 		protoBody, func(native []byte) ([]byte, error) {
 			if topP.Exists() {
@@ -501,6 +558,24 @@ func (e *DevinExecutor) prepareDevinRequest(
 				payloadRequestedModel(opts, req.Model), payloadRequestPath(opts), opts.Headers, e.Identifier(),
 			)
 			finalUID := gjson.GetBytes(configured, "model").String()
+			sameReasoningTarget = finalUID == chatModelUID && gjson.GetBytes(
+				configured, "cascade_id",
+			).String() == parsed.cascadeID
+			if replayType != nil {
+				var err error
+				configured, err = filterFinalDevinResponsesReasoning(native, configured, sameReasoningTarget)
+				if err != nil {
+					return nil, err
+				}
+			}
+			if compaction != nil {
+				if finalUID != chatModelUID {
+					return nil, errors.New("compaction model changed after payload rules")
+				}
+				if compaction.summary {
+					return sjson.DeleteBytes(configured, "tools")
+				}
+			}
 			if thinking.HasContext1MTag(payloadRequestedModel(opts, req.Model)) && finalUID != chatModelUID {
 				finalModel := ""
 				if finalUID != "" {
@@ -542,6 +617,13 @@ func (e *DevinExecutor) prepareDevinRequest(
 	)
 	if len(nativeLog) > 0 {
 		logBody = nativeLog
+		if replayType != nil {
+			for index, prompt := range gjson.GetBytes(nativeLog, "prompts").Array() {
+				if prompt.Get("signature").Exists() {
+					logBody, _ = sjson.DeleteBytes(logBody, fmt.Sprintf("prompts.%d.signature", index))
+				}
+			}
+		}
 	}
 	reporter := newUsageReporter(ctx, e, thinking.ParseSuffix(req.Model).ModelName, auth)
 	if stream {
@@ -561,10 +643,19 @@ func (e *DevinExecutor) prepareDevinRequest(
 		auth,
 	)
 
+	var reasoning translatorcommon.DevinResponsesReasoning
+	if devinResponseFormat(opts) == sdktranslator.FormatOpenAIResponse {
+		var provider signature.Provider
+		if modelInfo != nil && sameReasoningTarget && strings.EqualFold(auth.Provider, e.Identifier()) {
+			provider = signature.ProviderFromModelName(modelInfo.ID)
+		}
+		reasoning = scope.responsePolicy(ctx, chatModelUID, provider, compaction == nil || !compaction.summary)
+	}
 	return &devinPreparedRequest{
-		body:     body,
-		httpReq:  httpReq,
-		reporter: reporter,
+		body:      body,
+		httpReq:   httpReq,
+		reporter:  reporter,
+		reasoning: reasoning,
 	}, nil
 }
 
@@ -787,6 +878,71 @@ func applyDevinQuotaStatus(
 		delete(auth.Metadata, key)
 	}
 	devinauth.ApplyQuotaStatus(&auth.Quota, status, observedAt)
+}
+
+type devinQuotaError struct {
+	statusErr
+	accepted bool
+}
+
+func (e devinQuotaError) Unwrap() error { return e.statusErr }
+
+func (e devinQuotaError) ExecutionDisposition() cliproxyexecutor.ExecutionDisposition {
+	disposition := e.statusErr.ExecutionDisposition()
+	disposition.EffectScope = cliproxyexecutor.StateEffectScopeCredential
+	if e.accepted {
+		disposition.Outcome = cliproxyexecutor.ExecutionOutcomeUnknown
+		disposition.RetryDirective = cliproxyexecutor.RetryDirectiveNoRetry
+	}
+	return disposition
+}
+
+func classifyDevinRequestRejection(err statusErr, body []byte) statusErr {
+	if clienterror.IsDevinRequestPermissionDenied(err.StatusCode(), body) ||
+		clienterror.IsContentPolicyError(statusErr{msg: string(body)}) {
+		return err.asRequestRejection()
+	}
+	return err
+}
+
+func devinQuotaScopedError(cause error, auth *cliproxyauth.Auth, now time.Time, accepted bool) error {
+	var upstream statusErr
+	if !errors.As(cause, &upstream) || upstream.IsRequestScoped() || upstream.code != http.StatusTooManyRequests {
+		return cause
+	}
+	message := upstream.msg
+	if gjson.Valid(message) {
+		message = firstNonEmptyDevinValue(
+			gjson.Get(message, "error.message").String(),
+			gjson.Get(message, "message").String(),
+			gjson.Get(message, "error").String(),
+		)
+	}
+	message = strings.ToLower(message)
+	if !strings.Contains(message, "exhausted") {
+		return cause
+	}
+	var field string
+	switch {
+	case strings.Contains(message, "weekly usage quota"):
+		field = "weekly_quota_reset_at"
+	case strings.Contains(message, "daily usage quota"):
+		field = "daily_quota_reset_at"
+	default:
+		return cause
+	}
+	const maxDevinQuotaDelay = 8 * 24 * time.Hour
+	if upstream.retryAfter != nil && *upstream.retryAfter > maxDevinQuotaDelay {
+		upstream.retryAfter = nil
+	}
+	if upstream.retryAfter == nil && auth != nil {
+		if reset, err := time.Parse(time.RFC3339, strings.TrimSpace(auth.Quota.Signals[field])); err == nil {
+			if delay := reset.Sub(now); delay > 0 && delay <= maxDevinQuotaDelay {
+				upstream.retryAfter = &delay
+			}
+		}
+	}
+	return devinQuotaError{statusErr: upstream, accepted: accepted}
 }
 
 func (e *DevinExecutor) sensitiveWordMatcher() *helps.SensitiveWordMatcher {

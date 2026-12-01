@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/cache"
+	"github.com/Pyrokine/CLIProxyAPI/v6/internal/registry"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/signature"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/thinking"
 	translatorcommon "github.com/Pyrokine/CLIProxyAPI/v6/internal/translator/common"
@@ -20,15 +21,12 @@ import (
 	"github.com/tidwall/sjson"
 )
 
-func resolveThinkingSignature(modelName, thinkingText, rawSignature string) string {
-	targetProvider := signature.ProviderFromModelName(modelName)
-	if strings.TrimSpace(rawSignature) == "" && thinkingText != "" {
-		rawSignature = cache.GetCachedSignature(modelName, thinkingText)
-	}
+func resolveThinkingSignature(modelName, rawSignature string) string {
 	if strings.TrimSpace(rawSignature) == "" {
 		return ""
 	}
 
+	targetProvider := signature.ProviderFromModelName(modelName)
 	switch targetProvider {
 	case signature.ProviderGemini:
 		innerSignature, _, targetKind, marked, ok := decodeGeminiClaudeCarrierSignature(rawSignature)
@@ -117,15 +115,20 @@ func convertClaudeRequestToAntigravity(modelName string, inputRawJSON []byte, st
 }
 
 func convertClaudeRequestToAntigravityChecked(
-	ctx context.Context, modelName string, inputRawJSON []byte, _ bool,
+	ctx context.Context, modelName string, inputRawJSON []byte, _ bool, models ...*registry.ModelInfo,
 ) ([]byte, error) {
 	if err := ValidateSignatureLengths(inputRawJSON); err != nil {
 		return nil, err
 	}
+	ctx = cache.RequireSignatureCacheScope(ctx)
 	enableThoughtTranslate := true
 	var drops translatorcommon.UserTurnDrops
 	rawJSON := inputRawJSON
-	if shouldBuildAntigravityWebSearchRequest(modelName, rawJSON) {
+	var selected *registry.ModelInfo
+	if len(models) != 0 {
+		selected = models[0]
+	}
+	if shouldBuildAntigravityWebSearchRequest(modelName, rawJSON, selected) {
 		for _, message := range gjson.GetBytes(rawJSON, "messages").Array() {
 			if message.Get("role").String() != "user" {
 				continue
@@ -288,7 +291,7 @@ func convertClaudeRequestToAntigravityChecked(
 								return nil, err
 							}
 						}
-						resolvedSignature := resolveThinkingSignature(modelName, "", rawSignature)
+						resolvedSignature := resolveThinkingSignature(modelName, rawSignature)
 						if thinkingText != "" && pendingDetachedSignature != "" &&
 							strings.TrimSpace(
 								signatureResult.String(),
@@ -470,7 +473,7 @@ func convertClaudeRequestToAntigravityChecked(
 						}
 
 						// Preserve every present input as valid JSON for the function call.
-						var argsRaw string
+						argsRaw := `{}`
 						if argsResult.IsObject() {
 							argsRaw = argsResult.Raw
 						} else if argsResult.Exists() {
@@ -560,104 +563,47 @@ func convertClaudeRequestToAntigravityChecked(
 								mapClaudeFunctionNameToAntigravity(functionNameMap, funcName),
 							)
 
-							responseData := ""
-							if functionResponseResult.Type == gjson.String {
-								responseData = functionResponseResult.String()
-								functionResponseJSON, _ = sjson.SetBytes(
-									functionResponseJSON, "response.result", responseData,
+							resultPath := "response.result"
+							if contentResult.Get("is_error").Type == gjson.True {
+								resultPath = "response.error"
+							}
+							resultRaw := functionResponseResult.Raw
+							var media [][]byte
+							if functionResponseResult.IsArray() {
+								var other [][]byte
+								for _, item := range functionResponseResult.Array() {
+									if converted := translatorcommon.ClaudeGeminiResultMedia(
+										item, true,
+									); converted != nil {
+										media = append(media, converted)
+									} else {
+										other = append(other, []byte(item.Raw))
+									}
+								}
+								switch len(other) {
+								case 0:
+									resultRaw = `""`
+								case 1:
+									resultRaw = string(other[0])
+								default:
+									resultRaw = string(translatorcommon.JoinRawArray(other))
+								}
+							} else if converted := translatorcommon.ClaudeGeminiResultMedia(
+								functionResponseResult, true,
+							); converted != nil {
+								media = append(media, converted)
+								resultRaw = `""`
+							}
+							if resultRaw == "" {
+								resultRaw = `""`
+							}
+							functionResponseJSON = translatorcommon.SetGeminiFunctionResponseRaw(
+								functionResponseJSON, resultPath, resultRaw,
+							)
+							if len(media) != 0 {
+								functionResponseJSON = translatorcommon.SetRawArrayItems(
+									functionResponseJSON, "parts", media,
 								)
-							} else if functionResponseResult.IsArray() {
-								frResults := functionResponseResult.Array()
-								nonImageCount := 0
-								lastNonImageRaw := ""
-								filteredJSON := []byte(`[]`)
-								imagePartsJSON := []byte(`[]`)
-								for _, fr := range frResults {
-									if fr.Get("type").String() ==
-										"image" &&
-										fr.Get("source.type").String() ==
-											"base64" {
-										inlineDataJSON := []byte(`{}`)
-										if mimeType := fr.Get("source.media_type").String(); mimeType != "" {
-											inlineDataJSON, _ = sjson.SetBytes(inlineDataJSON, "mimeType", mimeType)
-										}
-										if data := fr.Get("source.data").String(); data != "" {
-											inlineDataJSON, _ = sjson.SetBytes(inlineDataJSON, "data", data)
-										}
-
-										imagePartJSON := []byte(`{}`)
-										imagePartJSON, _ = sjson.SetRawBytes(
-											imagePartJSON, "inlineData", inlineDataJSON,
-										)
-										imagePartsJSON, _ = sjson.SetRawBytes(imagePartsJSON, "-1", imagePartJSON)
-										continue
-									}
-
-									nonImageCount++
-									lastNonImageRaw = fr.Raw
-									filteredJSON, _ = sjson.SetRawBytes(filteredJSON, "-1", []byte(fr.Raw))
-								}
-
-								if nonImageCount == 1 {
-									functionResponseJSON = translatorcommon.SetGeminiFunctionResponseRaw(
-										functionResponseJSON, "response.result", lastNonImageRaw,
-									)
-								} else if nonImageCount > 1 {
-									functionResponseJSON = translatorcommon.SetGeminiFunctionResponseRaw(
-										functionResponseJSON, "response.result", string(filteredJSON),
-									)
-								} else {
-									functionResponseJSON, _ = sjson.SetBytes(
-										functionResponseJSON, "response.result", "",
-									)
-								}
-
-								// Place image data inside functionResponse.parts as inlineData
-								// instead of as sibling parts in the outer content, to avoid
-								// base64 data bloating the text context.
-								if gjson.GetBytes(imagePartsJSON, "#").Int() > 0 {
-									functionResponseJSON, _ = sjson.SetRawBytes(
-										functionResponseJSON, "parts", imagePartsJSON,
-									)
-								}
-
-							} else if functionResponseResult.IsObject() {
-								if functionResponseResult.Get("type").String() ==
-									"image" &&
-									functionResponseResult.Get("source.type").String() ==
-										"base64" {
-									inlineDataJSON := []byte(`{}`)
-									if mimeType := functionResponseResult.Get("source.media_type").String(); mimeType !=
-										"" {
-										inlineDataJSON, _ = sjson.SetBytes(inlineDataJSON, "mimeType", mimeType)
-									}
-									if data := functionResponseResult.Get("source.data").String(); data != "" {
-										inlineDataJSON, _ = sjson.SetBytes(inlineDataJSON, "data", data)
-									}
-
-									imagePartJSON := []byte(`{}`)
-									imagePartJSON, _ = sjson.SetRawBytes(imagePartJSON, "inlineData", inlineDataJSON)
-									imagePartsJSON := []byte(`[]`)
-									imagePartsJSON, _ = sjson.SetRawBytes(imagePartsJSON, "-1", imagePartJSON)
-									functionResponseJSON, _ = sjson.SetRawBytes(
-										functionResponseJSON, "parts", imagePartsJSON,
-									)
-									functionResponseJSON, _ = sjson.SetBytes(
-										functionResponseJSON, "response.result", "",
-									)
-								} else {
-									functionResponseJSON = translatorcommon.SetGeminiFunctionResponseResult(
-										functionResponseJSON, "response.result", functionResponseResult,
-									)
-								}
-							} else if functionResponseResult.Raw != "" {
-								functionResponseJSON = translatorcommon.SetGeminiFunctionResponseResult(
-									functionResponseJSON, "response.result", functionResponseResult,
-								)
-							} else {
-								// A missing content field leaves Raw empty, which causes
-								// sjson.SetRaw to assign an invalid JSON value to result.
-								functionResponseJSON, _ = sjson.SetBytes(functionResponseJSON, "response.result", "")
 							}
 
 							partJSON := []byte(`{}`)
@@ -667,6 +613,11 @@ func convertClaudeRequestToAntigravityChecked(
 					} else if contentTypeResult.Type == gjson.String &&
 						(contentTypeResult.String() == "image" || contentTypeResult.String() == "document" ||
 							contentTypeResult.String() == "container_upload") {
+						if text, ok := translatorcommon.ClaudeDocumentText(contentResult); ok {
+							part, _ := sjson.SetBytes([]byte(`{}`), "text", text)
+							partItems = append(partItems, part)
+							continue
+						}
 						sourceResult := contentResult.Get("source")
 						mimeType := sourceResult.Get("media_type").String()
 						data := sourceResult.Get("data").String()
@@ -922,8 +873,19 @@ func convertClaudeRequestToAntigravityChecked(
 	if v := gjson.GetBytes(rawJSON, "top_k"); v.Exists() && v.Type == gjson.Number {
 		out, _ = sjson.SetBytes(out, "request.generationConfig.topK", v.Num)
 	}
-	if v := gjson.GetBytes(rawJSON, "max_tokens"); v.Exists() && v.Type == gjson.Number {
-		out, _ = sjson.SetBytes(out, "request.generationConfig.maxOutputTokens", v.Num)
+	if value := translatorcommon.ClaudeMaxTokensRaw(gjson.GetBytes(rawJSON, "max_tokens")); value != "" {
+		out, _ = sjson.SetRawBytes(out, "request.generationConfig.maxOutputTokens", []byte(value))
+	}
+	if values := translatorcommon.ClaudeStopSequences(gjson.GetBytes(rawJSON, "stop_sequences")); len(values) > 0 {
+		out, _ = sjson.SetBytes(out, "request.generationConfig.stopSequences", values)
+	}
+	if schema := translatorcommon.ClaudeOutputJSONSchema(
+		gjson.GetBytes(
+			rawJSON, "output_config.format",
+		),
+	); schema.Exists() {
+		out, _ = sjson.SetBytes(out, "request.generationConfig.responseMimeType", "application/json")
+		out, _ = sjson.SetRawBytes(out, "request.generationConfig.responseSchema", []byte(schema.Raw))
 	}
 
 	out = common.AttachDefaultSafetySettings(out, "request.safetySettings")

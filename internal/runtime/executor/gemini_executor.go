@@ -7,6 +7,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -18,6 +19,7 @@ import (
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/runtime/executor/helps"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/signature"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/thinking"
+	"github.com/Pyrokine/CLIProxyAPI/v6/internal/translator/gemini/interactions"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/util"
 	cliproxyauth "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/executor"
@@ -108,7 +110,7 @@ func capGeminiMaxOutputTokens(body []byte, modelName string) []byte {
 	if limit <= 0 {
 		limit = modelInfo.MaxCompletionTokens
 	}
-	if limit <= 0 || maxOut.Int() <= int64(limit) {
+	if limit <= 0 || maxOut.Float() <= float64(limit) {
 		return body
 	}
 	body, _ = sjson.SetBytes(body, "generationConfig.maxOutputTokens", limit)
@@ -218,6 +220,7 @@ func (e *GeminiExecutor) prepareGeminiRequest(
 	}
 	body = helps.EnsureGeminiLeadingUserContent(body, "contents")
 	if action != "countTokens" {
+		body = helps.DropGeminiTrailingThoughtOnlyContent(body, "contents")
 		body = helps.EnsureGeminiTrailingUserContent(body, "contents")
 	}
 	baseURL := resolveGeminiBaseURL(auth)
@@ -294,14 +297,7 @@ func (e *GeminiExecutor) Execute(
 	}()
 	recordAPIResponseMetadata(ctx, e.cfg, httpResp.StatusCode, httpResp.Header.Clone(), httpResp)
 	if httpResp.StatusCode < 200 || httpResp.StatusCode >= 300 {
-		b, _ := io.ReadAll(io.LimitReader(httpResp.Body, 50<<20))
-		appendAPIResponseChunk(ctx, e.cfg, b)
-		logWithRequestID(ctx).Debugf(
-			"request error, error status: %d, error message: %s", httpResp.StatusCode,
-			summarizeErrorBody(httpResp.Header.Get("Content-Type"), b),
-		)
-		err = newUpstreamStatusErr(httpResp.StatusCode, b, httpResp.Header)
-		return resp, err
+		return resp, readGeminiHTTPError(ctx, e.cfg, httpResp)
 	}
 	data, err := io.ReadAll(io.LimitReader(httpResp.Body, 50<<20))
 	if err != nil {
@@ -312,6 +308,11 @@ func (e *GeminiExecutor) Execute(
 	appendAPIResponseChunk(ctx, e.cfg, data)
 	observeResponseTokenEvent(ctx, data)
 	prepared.reporter.observeResponseModel(data)
+	if errOutput := checkGeminiAbnormalOutput(data); errOutput != nil {
+		recordAPIResponseError(ctx, e.cfg, errOutput)
+		prepared.reporter.publishFailureWithDetail(ctx, parseGeminiUsage(data), errOutput)
+		return resp, errOutput
+	}
 	var param any
 	out := sdktranslator.TranslateNonStream(
 		ctx, prepared.to, prepared.responseFormat, req.Model, opts.OriginalRequest, prepared.body, data, &param,
@@ -348,124 +349,377 @@ func (e *GeminiExecutor) ExecuteStream(
 	ctx = prepared.reporter.withContext(ctx)
 	defer prepared.reporter.trackFailure(ctx, &err)
 
-	httpClient := newProxyAwareHTTPClient(ctx, e.cfg, auth, 0)
-	httpResp, err := httpClient.Do(prepared.httpReq)
-	if err != nil {
-		recordAPIResponseError(ctx, e.cfg, err, httpResp)
-		return nil, err
+	return handleGeminiStreamResponse(
+		ctx, e.cfg, e.Identifier(), newProxyAwareHTTPClient(ctx, e.cfg, auth, 0), prepared.httpReq,
+		prepared.to, prepared.responseFormat, req, opts, prepared.body, prepared.reporter,
+	)
+}
+
+func handleGeminiStreamResponse(
+	ctx context.Context,
+	cfg *config.Config,
+	provider string,
+	httpClient *http.Client,
+	httpReq *http.Request,
+	to, from sdktranslator.Format,
+	req cliproxyexecutor.Request,
+	opts cliproxyexecutor.Options,
+	body []byte,
+	reporter *usageReporter,
+) (*cliproxyexecutor.StreamResult, error) {
+	httpResp, errDo := httpClient.Do(httpReq)
+	if errDo != nil {
+		recordAPIResponseError(ctx, cfg, errDo, httpResp)
+		return nil, errDo
 	}
-	recordAPIResponseMetadata(ctx, e.cfg, httpResp.StatusCode, httpResp.Header.Clone(), httpResp)
+	recordAPIResponseMetadata(ctx, cfg, httpResp.StatusCode, httpResp.Header.Clone(), httpResp)
 	if httpResp.StatusCode < 200 || httpResp.StatusCode >= 300 {
-		b, _ := io.ReadAll(io.LimitReader(httpResp.Body, 50<<20))
-		appendAPIResponseChunk(ctx, e.cfg, b)
-		logWithRequestID(ctx).Debugf(
-			"request error, error status: %d, error message: %s", httpResp.StatusCode,
-			summarizeErrorBody(httpResp.Header.Get("Content-Type"), b),
-		)
+		err := readGeminiHTTPError(ctx, cfg, httpResp)
 		if errClose := httpResp.Body.Close(); errClose != nil {
-			log.Errorf("gemini executor: close response body error: %v", errClose)
+			log.Errorf("%s executor: close response body error: %v", provider, errClose)
 		}
-		err = newUpstreamStatusErr(httpResp.StatusCode, b, httpResp.Header)
 		return nil, err
 	}
+
 	out := make(chan cliproxyexecutor.StreamChunk)
-	reporter := prepared.reporter
-	body := prepared.body
-	from := prepared.responseFormat
-	to := prepared.to
 	go func() {
 		defer close(out)
 		var streamUsage streamUsageBuffer
-		defer func() {
-			if errStream := scannerOrContextError(ctx, nil); errStream != nil {
-				recordAPIResponseError(ctx, e.cfg, errStream)
-				reporter.publishFailureWithDetail(ctx, streamUsage.detail, errStream)
-			} else {
-				streamUsage.publish(ctx, reporter)
-				reporter.ensurePublished(ctx)
+		terminalDelivered := false
+		streamError := func(scanner *bufio.Scanner) error {
+			err := scannerOrContextError(ctx, scanner)
+			if terminalDelivered && errors.Is(err, context.Canceled) {
+				return nil
 			}
+			return err
+		}
+		defer func() {
+			if errStream := streamError(nil); errStream != nil {
+				recordAPIResponseError(ctx, cfg, errStream)
+				reporter.publishFailureWithDetail(ctx, streamUsage.detail, errStream)
+				return
+			}
+			publishCtx := ctx
+			if terminalDelivered {
+				publishCtx = context.WithoutCancel(ctx)
+			}
+			streamUsage.publish(publishCtx, reporter)
+			reporter.ensurePublished(publishCtx)
+		}()
+		defer func() {
 			if errClose := httpResp.Body.Close(); errClose != nil {
-				log.Errorf("gemini executor: close response body error: %v", errClose)
+				log.Errorf("%s executor: close response body error: %v", provider, errClose)
 			}
 		}()
-		scanner := bufio.NewScanner(httpResp.Body)
+		reader := io.Reader(httpResp.Body)
+		imagen := provider == "vertex" && isImagenModel(thinking.ParseSuffix(req.Model).ModelName)
+		if imagen {
+			raw, errRead := io.ReadAll(io.LimitReader(reader, streamScannerBuffer+1))
+			if len(raw) > streamScannerBuffer {
+				raw = raw[:streamScannerBuffer]
+				errRead = errors.Join(errRead, errors.New("the Imagen response exceeds the size limit"))
+			}
+			appendAPIResponseChunk(ctx, cfg, raw)
+			converted := []byte(nil)
+			if errRead == nil {
+				errRead = geminiAcceptedResponseError(raw, httpResp.Header)
+			}
+			if errRead == nil {
+				converted, errRead = convertVertexImagenOutput(raw, thinking.ParseSuffix(req.Model).ModelName)
+			}
+			if errRead != nil {
+				errRead = markResponseStarted(errRead)
+				recordAPIResponseError(ctx, cfg, errRead)
+				reporter.publishFailureWithDetail(ctx, parseGeminiUsage(raw), errRead)
+				_ = sendStreamChunk(ctx, out, cliproxyexecutor.StreamChunk{Err: errRead})
+				return
+			}
+			reader = bytes.NewReader(converted)
+		}
+		scanner := bufio.NewScanner(reader)
 		scanner.Buffer(nil, streamScannerBuffer)
 		var param any
 		inputTokensHandled := opts.SourceFormat != sdktranslator.FormatClaude || from != sdktranslator.FormatClaude
-		receivedResponse := false
+		receivedResponse, receivedTerminal, visibleOutput, thoughtOutput := false, false, false, false
+		abnormalFinish := ""
+		var filterFrame []byte
+		var promptBlocked bool
+		emit := func(frame []byte) bool {
+			lines := sdktranslator.TranslateStream(
+				ctx, to, from, req.Model, opts.OriginalRequest, body, bytes.Clone(frame), &param,
+			)
+			lines = estimateClaudeStreamInputTokens(ctx, lines, opts.OriginalRequest, &inputTokensHandled)
+			deliveredTerminal := false
+			for _, line := range lines {
+				if !sendStreamChunk(ctx, out, cliproxyexecutor.StreamChunk{Payload: line}) {
+					if errStream := streamError(scanner); errStream != nil {
+						recordAPIResponseError(ctx, cfg, errStream)
+						reporter.publishFailureWithDetail(ctx, streamUsage.detail, errStream)
+					}
+					return false
+				}
+				deliveredTerminal = deliveredTerminal || isGeminiStreamTerminalChunk(line)
+			}
+			if errTranslate := geminiResponseError(&param, lines...); errTranslate != nil {
+				recordAPIResponseError(ctx, cfg, errTranslate)
+				reporter.publishFailureWithDetail(ctx, streamUsage.detail, errTranslate)
+				_ = sendStreamChunk(ctx, out, cliproxyexecutor.StreamChunk{Err: errTranslate})
+				return false
+			}
+			terminalDelivered = terminalDelivered || deliveredTerminal
+			return true
+		}
 		for scanner.Scan() {
 			line := scanner.Bytes()
-			appendAPIResponseChunk(ctx, e.cfg, line)
+			if !imagen {
+				appendAPIResponseChunk(ctx, cfg, line)
+			}
 			observeResponseTokenEvent(ctx, line)
 			reporter.observeResponseModel(line)
 			streamUsage.observeGeminiStream(line)
-			filtered := filterSSEUsageMetadata(line)
-			payload := jsonPayload(filtered)
+			payload := jsonPayload(line)
 			if len(payload) == 0 {
 				continue
 			}
 			if bytes.Equal(bytes.TrimSpace(payload), []byte("[DONE]")) {
+				receivedTerminal = true
 				break
 			}
-			receivedResponse = true
-			lines := sdktranslator.TranslateStream(
-				ctx, to, from, req.Model, opts.OriginalRequest, body, bytes.Clone(payload), &param,
-			)
-			lines = estimateClaudeStreamInputTokens(ctx, lines, opts.OriginalRequest, &inputTokensHandled)
-			for i := range lines {
-				if !sendStreamChunk(ctx, out, cliproxyexecutor.StreamChunk{Payload: lines[i]}) {
-					if errStream := scannerOrContextError(ctx, scanner); errStream != nil {
-						recordAPIResponseError(ctx, e.cfg, errStream)
-						reporter.publishFailureWithDetail(ctx, streamUsage.detail, errStream)
-					}
-					return
-				}
+			if errUpstream := geminiAcceptedResponseError(payload, httpResp.Header); errUpstream != nil {
+				recordAPIResponseError(ctx, cfg, errUpstream)
+				reporter.publishFailureWithDetail(ctx, streamUsage.detail, errUpstream)
+				_ = sendStreamChunk(ctx, out, cliproxyexecutor.StreamChunk{Err: errUpstream})
+				return
 			}
-			if errTranslate := geminiResponseError(&param, lines...); errTranslate != nil {
-				recordAPIResponseError(ctx, e.cfg, errTranslate)
-				reporter.publishFailureWithDetail(ctx, streamUsage.detail, errTranslate)
-				_ = sendStreamChunk(ctx, out, cliproxyexecutor.StreamChunk{Err: errTranslate})
+			receivedResponse = true
+			terminal := isGeminiStreamTerminalChunk(payload)
+			receivedTerminal = receivedTerminal || terminal
+			if filter := geminiFilterReason(payload); filter == "prompt_blocked" {
+				promptBlocked = true
+			} else if filter != "" && filterFrame == nil && !terminalDelivered {
+				filterFrame = bytes.Clone(line)
+			}
+			if promptBlocked || filterFrame != nil || abnormalFinish != "" {
+				continue
+			}
+			visible, reason := inspectGeminiOutput(payload)
+			visibleOutput = visibleOutput || visible
+			if reason != "" && !visibleOutput {
+				abnormalFinish = reason
+				continue
+			}
+			thoughtOutput = thoughtOutput || geminiHasThoughtText(payload)
+			if !visibleOutput && !thoughtOutput && gjson.ValidBytes(payload) {
+				continue
+			}
+			frame := line
+			if provider == "gemini" {
+				frame = jsonPayload(filterSSEUsageMetadata(line))
+			}
+			if !emit(frame) {
 				return
 			}
 		}
-		if errScan := markResponseStarted(scanner.Err()); errScan != nil {
-			recordAPIResponseError(ctx, e.cfg, errScan)
+		if errScan := streamError(scanner); errScan != nil {
+			recordAPIResponseError(ctx, cfg, errScan)
 			reporter.publishFailureWithDetail(ctx, streamUsage.detail, errScan)
 			_ = sendStreamChunk(ctx, out, cliproxyexecutor.StreamChunk{Err: errScan})
 			return
 		}
-		if !receivedResponse {
-			errEmpty := markResponseStarted(
-				statusErr{
-					code: http.StatusBadGateway, msg: "gemini executor: empty upstream stream",
-				},
-			)
-			recordAPIResponseError(ctx, e.cfg, errEmpty)
-			reporter.publishFailureWithDetail(ctx, streamUsage.detail, errEmpty)
-			_ = sendStreamChunk(ctx, out, cliproxyexecutor.StreamChunk{Err: errEmpty})
+		var failure error
+		requiresTerminal := provider == "gemini" || strings.HasPrefix(
+			httpResp.Header.Get("Content-Type"), "text/event-stream",
+		)
+		switch {
+		case promptBlocked:
+			failure = geminiPromptBlocked()
+		case abnormalFinish != "" && filterFrame == nil:
+			failure = geminiAbnormalOutputError(abnormalFinish)
+		case requiresTerminal && !receivedTerminal && receivedResponse:
+			failure = codexIncompleteStreamError{
+				code: http.StatusBadGateway, msg: "gemini executor: upstream stream ended before a terminal frame",
+			}
+		case !receivedResponse || !visibleOutput && !thoughtOutput && filterFrame == nil:
+			failure = geminiAbnormalOutputError("empty upstream stream")
+		}
+		if failure != nil {
+			recordAPIResponseError(ctx, cfg, failure)
+			reporter.publishFailureWithDetail(ctx, streamUsage.detail, failure)
+			_ = sendStreamChunk(ctx, out, cliproxyexecutor.StreamChunk{Err: failure})
 			return
 		}
-		lines := sdktranslator.TranslateStream(
-			ctx, to, from, req.Model, opts.OriginalRequest, body, []byte("[DONE]"), &param,
-		)
-		lines = estimateClaudeStreamInputTokens(ctx, lines, opts.OriginalRequest, &inputTokensHandled)
-		for i := range lines {
-			if !sendStreamChunk(ctx, out, cliproxyexecutor.StreamChunk{Payload: lines[i]}) {
-				if errStream := scannerOrContextError(ctx, scanner); errStream != nil {
-					recordAPIResponseError(ctx, e.cfg, errStream)
-					reporter.publishFailureWithDetail(ctx, streamUsage.detail, errStream)
-				}
+		if filterFrame != nil {
+			if provider == "gemini" {
+				filterFrame = jsonPayload(filterSSEUsageMetadata(filterFrame))
+			}
+			if !emit(filterFrame) {
 				return
 			}
 		}
-		if errTranslate := geminiResponseError(&param, lines...); errTranslate != nil {
-			recordAPIResponseError(ctx, e.cfg, errTranslate)
-			reporter.publishFailureWithDetail(ctx, streamUsage.detail, errTranslate)
-			_ = sendStreamChunk(ctx, out, cliproxyexecutor.StreamChunk{Err: errTranslate})
-			return
+		if !(terminalDelivered && ctx.Err() != nil) {
+			emit([]byte("[DONE]"))
 		}
 	}()
 	return &cliproxyexecutor.StreamResult{Headers: httpResp.Header.Clone(), Chunks: out}, nil
+}
+
+func readGeminiHTTPError(ctx context.Context, cfg *config.Config, response *http.Response) error {
+	const limit = 50 << 20
+	body, err := io.ReadAll(io.LimitReader(response.Body, limit+1))
+	if len(body) > limit {
+		body = body[:limit]
+		err = errors.Join(err, errors.New("the Gemini HTTP error body exceeds the size limit"))
+	}
+	appendAPIResponseChunk(ctx, cfg, body)
+	upstream := newGeminiStatusErr(response.StatusCode, body, response.Header)
+	if err != nil {
+		recordAPIResponseError(ctx, cfg, err)
+		message := upstream.Error()
+		return responseStartedError{cause: errors.Join(upstream, err), body: &message}
+	}
+	return upstream
+}
+
+func checkedGeminiTokenCount(ctx context.Context, cfg *config.Config, body []byte, headers http.Header) (int64, error) {
+	if err := geminiAcceptedResponseError(body, headers); err != nil {
+		recordAPIResponseError(ctx, cfg, err)
+		return 0, err
+	}
+	count, err := parseUpstreamTokenCount(body, "totalTokens")
+	if err != nil {
+		err = openAICompatResponseFailure(err, cliproxyexecutor.ExecutionOutcomeUnknown)
+		recordAPIResponseError(ctx, cfg, err)
+	}
+	return count, err
+}
+
+func geminiFilterReason(payload []byte) string {
+	for _, prefix := range []string{"", "response."} {
+		if reason := strings.TrimSpace(
+			gjson.GetBytes(
+				payload, prefix+"promptFeedback.blockReason",
+			).Str,
+		); reason != "" && reason != "BLOCK_REASON_UNSPECIFIED" {
+			// The enum, not the provider's free-form explanation, is safe for public errors.
+			return "prompt_blocked"
+		}
+		for _, candidate := range gjson.GetBytes(payload, prefix+"candidates").Array() {
+			switch reason := candidate.Get("finishReason").Str; reason {
+			case "SAFETY",
+				"RECITATION",
+				"BLOCKLIST",
+				"PROHIBITED_CONTENT",
+				"SPII",
+				"IMAGE_SAFETY",
+				"IMAGE_PROHIBITED_CONTENT":
+				return reason
+			}
+		}
+	}
+	return ""
+}
+
+func geminiHasThoughtText(payload []byte) bool {
+	for _, path := range []string{"candidates", "response.candidates"} {
+		for _, candidate := range gjson.GetBytes(payload, path).Array() {
+			for _, part := range candidate.Get("content.parts").Array() {
+				if part.Get("thought").Bool() && strings.TrimSpace(part.Get("text").Str) != "" {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func geminiPromptBlocked() error {
+	return markResponseStarted(
+		statusErr{
+			code: http.StatusBadRequest, msg: "Gemini upstream blocked the prompt", requestScoped: true,
+		},
+	)
+}
+
+func inspectGeminiOutput(payload []byte) (visible bool, abnormalFinish string) {
+	root := gjson.ParseBytes(payload)
+	for _, path := range []string{"candidates", "response.candidates"} {
+		for _, candidate := range root.Get(path).Array() {
+			switch reason := candidate.Get("finishReason").String(); reason {
+			case "MALFORMED_FUNCTION_CALL", "UNEXPECTED_TOOL_CALL", "MALFORMED_RESPONSE":
+				abnormalFinish = reason
+			}
+			if len(candidate.Get("groundingMetadata.groundingChunks").Array()) > 0 {
+				visible = true
+			}
+			for _, part := range candidate.Get("content.parts").Array() {
+				if part.Get("thought").Bool() {
+					continue
+				}
+				for _, field := range []string{
+					"text", "functionCall.name", "function_call.name", "inlineData.data", "inline_data.data",
+					"fileData.fileUri", "file_data.file_uri", "executableCode.code", "executable_code.code",
+					"codeExecutionResult.outcome", "codeExecutionResult.output", "code_execution_result.outcome",
+					"code_execution_result.output",
+				} {
+					if value := part.Get(field); value.Type == gjson.String && strings.TrimSpace(value.String()) != "" {
+						visible = true
+						break
+					}
+				}
+			}
+		}
+	}
+	return visible, abnormalFinish
+}
+
+func checkGeminiAbnormalOutput(payload []byte) error {
+	if geminiFilterReason(payload) == "prompt_blocked" {
+		return geminiPromptBlocked()
+	}
+	if visible, reason := inspectGeminiOutput(payload); reason != "" && !visible {
+		return geminiAbnormalOutputError(reason)
+	}
+	return nil
+}
+
+func geminiAbnormalOutputError(reason string) error {
+	return markResponseStarted(
+		statusErr{
+			code: http.StatusBadGateway, msg: "Gemini upstream ended without output: " + reason, requestScoped: true,
+		},
+	)
+}
+
+func geminiAcceptedResponseError(payload []byte, headers http.Header) error {
+	upstream := gjson.GetBytes(payload, "error")
+	if !upstream.IsObject() {
+		return nil
+	}
+	status := int(upstream.Get("code").Int())
+	if status < 400 || status > 599 {
+		switch upstream.Get("status").String() {
+		case "UNAUTHENTICATED":
+			status = http.StatusUnauthorized
+		case "PERMISSION_DENIED":
+			status = http.StatusForbidden
+		case "RESOURCE_EXHAUSTED":
+			status = http.StatusTooManyRequests
+		case "UNAVAILABLE":
+			status = http.StatusServiceUnavailable
+		default:
+			return markResponseStarted(
+				statusErr{
+					code:          http.StatusBadGateway,
+					msg:           "gemini executor: accepted upstream response reported an error",
+					requestScoped: true,
+				},
+			)
+		}
+	}
+	err := newGeminiStatusErr(status, payload, headers)
+	// An in-band error follows HTTP acceptance and never authorizes replay across credentials.
+	err.requestScoped = true
+	return markResponseStarted(err)
 }
 
 func (e *GeminiExecutor) prepareInteractionsRequest(
@@ -474,7 +728,7 @@ func (e *GeminiExecutor) prepareInteractionsRequest(
 	body []byte,
 	headers http.Header,
 	stream bool,
-) (*http.Request, error) {
+) (*http.Request, []byte, error) {
 	apiKey, bearer := geminiCreds(auth)
 	baseURL := resolveGeminiBaseURL(auth)
 	requestURL := fmt.Sprintf("%s/%s/interactions", baseURL, glAPIVersion)
@@ -486,15 +740,15 @@ func (e *GeminiExecutor) prepareInteractionsRequest(
 			var err error
 			projectID, _, saJSON, err = vertexCreds(auth)
 			if err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 			bearer, err = vertexAccessToken(ctx, e.cfg, auth, saJSON)
 			if err != nil {
 				log.Errorf("vertex executor: interactions access token error: %v", err)
-				return nil, statusErr{code: http.StatusInternalServerError, msg: "internal server error"}
+				return nil, nil, statusErr{code: http.StatusInternalServerError, msg: "internal server error"}
 			}
 			if strings.TrimSpace(bearer) == "" {
-				return nil, statusErr{code: http.StatusUnauthorized, msg: "missing access token"}
+				return nil, nil, statusErr{code: http.StatusUnauthorized, msg: "missing access token"}
 			}
 		} else if auth != nil {
 			projectID, _ = auth.Metadata["project_id"].(string)
@@ -515,7 +769,7 @@ func (e *GeminiExecutor) prepareInteractionsRequest(
 	}
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, requestURL, bytes.NewReader(body))
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
 	credentialName, credentialValue := "Authorization", ""
@@ -528,7 +782,19 @@ func (e *GeminiExecutor) prepareInteractionsRequest(
 	applyGeminiHeaders(httpReq, auth, headers)
 	applyGeminiInteractionsRequestHeaders(httpReq, headers)
 	applyGeminiInteractionsRevisionHeader(httpReq)
-	return httpReq, nil
+	if e.Identifier() == "gemini-interactions" && httpReq.Header.Get("Api-Revision") == geminiInteractionsAPIRevision {
+		native, errFormat := interactions.ApplyNativeRequestFormat(body)
+		if errFormat != nil {
+			return nil, nil, errFormat
+		}
+		if !bytes.Equal(native, body) {
+			body = native
+			httpReq.Body = io.NopCloser(bytes.NewReader(body))
+			httpReq.ContentLength = int64(len(body))
+			httpReq.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(body)), nil }
+		}
+	}
+	return httpReq, body, nil
 }
 
 func (e *GeminiExecutor) executeInteractions(
@@ -559,7 +825,7 @@ func (e *GeminiExecutor) executeInteractions(
 	requestedModel := payloadRequestedModel(opts, req.Model)
 	requestPath := payloadRequestPath(opts)
 	fromProtocol := opts.SourceFormat.String()
-	body = applyPayloadConfigWithRequest(
+	body, rules := applyPayloadConfigWithRequestTracked(
 		e.cfg,
 		targetName,
 		sdktranslator.FormatInteractions.String(),
@@ -571,15 +837,20 @@ func (e *GeminiExecutor) executeInteractions(
 		requestPath,
 		opts.Headers,
 		e.Identifier(),
+		"model", "input", "previous_interaction_id", "environment_id",
 	)
 
 	if err := bindFinalModelContext(&req, auth, opts, gjson.GetBytes(body, "model").String()); err != nil {
 		return resp, err
 	}
 	body = sanitizeGeminiInteractionsUnsupportedInputIDs(body)
+	continuation, body, err := e.prepareAntigravityInteractionsContinuation(ctx, auth, req, opts, body, rules)
+	if err != nil {
+		return resp, err
+	}
 	reporter.setTranslatedReasoningEffort(body, sdktranslator.FormatInteractions.String())
 
-	httpReq, errRequest := e.prepareInteractionsRequest(ctx, auth, body, opts.Headers, false)
+	httpReq, body, errRequest := e.prepareInteractionsRequest(ctx, auth, body, opts.Headers, false)
 	if errRequest != nil {
 		return resp, errRequest
 	}
@@ -597,20 +868,15 @@ func (e *GeminiExecutor) executeInteractions(
 		}
 	}()
 	recordAPIResponseMetadata(ctx, e.cfg, httpResp.StatusCode, httpResp.Header.Clone(), httpResp)
+	if httpResp.StatusCode < 200 || httpResp.StatusCode >= 300 {
+		return resp, readGeminiHTTPError(ctx, e.cfg, httpResp)
+	}
 	data, errRead := io.ReadAll(io.LimitReader(httpResp.Body, 50<<20))
+	appendAPIResponseChunk(ctx, e.cfg, data)
 	if errRead != nil {
 		errRead = markResponseStarted(errRead)
 		recordAPIResponseError(ctx, e.cfg, errRead)
 		return resp, errRead
-	}
-	appendAPIResponseChunk(ctx, e.cfg, data)
-	if httpResp.StatusCode < 200 || httpResp.StatusCode >= 300 {
-		logWithRequestID(ctx).Debugf(
-			"request error, error status: %d, error message: %s", httpResp.StatusCode,
-			summarizeErrorBody(httpResp.Header.Get("Content-Type"), data),
-		)
-		err = newUpstreamStatusErr(httpResp.StatusCode, data, httpResp.Header)
-		return resp, err
 	}
 	observeResponseTokenEvent(ctx, data)
 	reporter.observeResponseModel(data)
@@ -630,6 +896,12 @@ func (e *GeminiExecutor) executeInteractions(
 		reporter.publishFailureWithDetail(ctx, parseInteractionsUsage(data), errTranslate)
 		return resp, errTranslate
 	}
+	if err := ctx.Err(); err != nil {
+		reporter.publishFailureWithDetail(ctx, parseInteractionsUsage(data), err)
+		return resp, err
+	}
+	continuation.observe(data)
+	continuation.commit()
 	reporter.publish(ctx, parseInteractionsUsage(data))
 	return cliproxyexecutor.Response{Payload: out, Headers: httpResp.Header.Clone()}, nil
 }
@@ -662,7 +934,7 @@ func (e *GeminiExecutor) executeInteractionsStream(
 	requestedModel := payloadRequestedModel(opts, req.Model)
 	requestPath := payloadRequestPath(opts)
 	fromProtocol := opts.SourceFormat.String()
-	body = applyPayloadConfigWithRequest(
+	body, rules := applyPayloadConfigWithRequestTracked(
 		e.cfg,
 		targetName,
 		sdktranslator.FormatInteractions.String(),
@@ -674,16 +946,21 @@ func (e *GeminiExecutor) executeInteractionsStream(
 		requestPath,
 		opts.Headers,
 		e.Identifier(),
+		"model", "input", "previous_interaction_id", "environment_id",
 	)
 
 	if err := bindFinalModelContext(&req, auth, opts, gjson.GetBytes(body, "model").String()); err != nil {
 		return nil, err
 	}
 	body = sanitizeGeminiInteractionsUnsupportedInputIDs(body)
+	continuation, body, err := e.prepareAntigravityInteractionsContinuation(ctx, auth, req, opts, body, rules)
+	if err != nil {
+		return nil, err
+	}
 	body = helps.SetBoolIfDifferent(body, "stream", true)
 	reporter.setTranslatedReasoningEffort(body, sdktranslator.FormatInteractions.String())
 
-	httpReq, errRequest := e.prepareInteractionsRequest(ctx, auth, body, opts.Headers, true)
+	httpReq, body, errRequest := e.prepareInteractionsRequest(ctx, auth, body, opts.Headers, true)
 	if errRequest != nil {
 		return nil, errRequest
 	}
@@ -697,12 +974,11 @@ func (e *GeminiExecutor) executeInteractionsStream(
 	}
 	recordAPIResponseMetadata(ctx, e.cfg, httpResp.StatusCode, httpResp.Header.Clone(), httpResp)
 	if httpResp.StatusCode < 200 || httpResp.StatusCode >= 300 {
-		data, _ := io.ReadAll(io.LimitReader(httpResp.Body, 50<<20))
+		err := readGeminiHTTPError(ctx, e.cfg, httpResp)
 		if errClose := httpResp.Body.Close(); errClose != nil {
 			log.Errorf("gemini executor: close interactions error response body error: %v", errClose)
 		}
-		appendAPIResponseChunk(ctx, e.cfg, data)
-		return nil, newUpstreamStatusErr(httpResp.StatusCode, data, httpResp.Header)
+		return nil, err
 	}
 
 	out := make(chan cliproxyexecutor.StreamChunk)
@@ -728,7 +1004,7 @@ func (e *GeminiExecutor) executeInteractionsStream(
 		inputTokensHandled := opts.SourceFormat != sdktranslator.FormatClaude ||
 			responseFormat != sdktranslator.FormatClaude
 		var frame []byte
-		sawTerminalEvent := false
+		sawTerminalEvent, terminalDelivered := false, false
 		sendChunk := func(chunk cliproxyexecutor.StreamChunk) bool {
 			if sendStreamChunk(ctx, out, chunk) {
 				return true
@@ -758,6 +1034,7 @@ func (e *GeminiExecutor) executeInteractionsStream(
 				payload = trimmed
 			}
 			if len(payload) > 0 {
+				continuation.observe(payload)
 				observeResponseTokenEvent(ctx, payload)
 				reporter.observeResponseModel(payload)
 				detail, hasUsage, hasTier := parseInteractionsStreamUsageState(payload)
@@ -788,6 +1065,10 @@ func (e *GeminiExecutor) executeInteractionsStream(
 					_ = sendStreamChunk(ctx, out, cliproxyexecutor.StreamChunk{Err: errUpstream})
 					return false
 				}
+				terminalDelivered = terminalDelivered || terminal
+				if done && terminalDelivered {
+					continuation.commit()
+				}
 				return !done
 			}
 			if len(payload) == 0 {
@@ -814,6 +1095,10 @@ func (e *GeminiExecutor) executeInteractionsStream(
 				reporter.publishFailureWithDetail(ctx, streamUsage.detail, errTranslate)
 				_ = sendChunk(cliproxyexecutor.StreamChunk{Err: errTranslate})
 				return false
+			}
+			terminalDelivered = terminalDelivered || terminal && len(lines) != 0
+			if done && terminalDelivered {
+				continuation.commit()
 			}
 			return !done
 		}
@@ -858,13 +1143,16 @@ func (e *GeminiExecutor) executeInteractionsStream(
 			return
 		}
 		if !sawTerminalEvent {
-			errTerminal := statusErr{
-				code: http.StatusBadGateway,
-				msg:  "gemini interactions stream ended before terminal event",
+			errTerminal := codexIncompleteStreamError{
+				code: http.StatusBadGateway, msg: "gemini interactions stream ended before terminal event",
 			}
 			recordAPIResponseError(ctx, e.cfg, errTerminal)
 			reporter.publishFailureWithDetail(ctx, streamUsage.detail, errTerminal)
 			_ = sendStreamChunk(ctx, out, cliproxyexecutor.StreamChunk{Err: errTerminal})
+			return
+		}
+		if terminalDelivered && ctx.Err() == nil {
+			continuation.commit()
 		}
 	}()
 	return &cliproxyexecutor.StreamResult{Headers: httpResp.Header.Clone(), Chunks: out}, nil
@@ -957,22 +1245,20 @@ func (e *GeminiExecutor) CountTokens(
 	defer func() { _ = resp.Body.Close() }()
 	recordAPIResponseMetadata(ctx, e.cfg, resp.StatusCode, resp.Header.Clone(), resp)
 
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return cliproxyexecutor.Response{}, readGeminiHTTPError(ctx, e.cfg, resp)
+	}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, 50<<20))
+	appendAPIResponseChunk(ctx, e.cfg, data)
 	if err != nil {
 		err = markResponseStarted(err)
 		recordAPIResponseError(ctx, e.cfg, err)
 		return cliproxyexecutor.Response{}, err
 	}
-	appendAPIResponseChunk(ctx, e.cfg, data)
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		logWithRequestID(ctx).Debugf(
-			"request error, error status: %d, error message: %s", resp.StatusCode,
-			summarizeErrorBody(resp.Header.Get("Content-Type"), data),
-		)
-		return cliproxyexecutor.Response{}, newUpstreamStatusErr(resp.StatusCode, data, resp.Header)
+	count, err := checkedGeminiTokenCount(ctx, e.cfg, data, resp.Header)
+	if err != nil {
+		return cliproxyexecutor.Response{}, err
 	}
-
-	count := gjson.GetBytes(data, "totalTokens").Int()
 	translated := sdktranslator.TranslateTokenCount(
 		respCtx, to, cliproxyexecutor.ResponseFormatOrSource(opts), count, data,
 	)

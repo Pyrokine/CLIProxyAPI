@@ -29,7 +29,12 @@ func TestAuditDevinDefaultEffortAtExecutionEntry(t *testing.T) {
 		{name: "SWE 2 bare", model: "devin/swe-2", wantUID: "swe-2"},
 		{name: "SWE 2 unqualified", model: "swe-2", wantUID: "swe-2"},
 		{name: "SWE 1.7 bare", model: "devin/swe-1-7", wantUID: "swe-1-7"},
-		{name: "SWE lightning bare", model: "devin/swe-2-lightning", wantUID: "swe-2-lightning"},
+		{name: "SWE lightning default", model: "devin/swe-2-lightning", wantUID: "swe-2-high-lightning"},
+		{name: "SWE lightning explicit UID", model: "devin/swe-2-max-lightning", wantUID: "swe-2-max-lightning"},
+		{
+			name: "SWE lightning body effort", model: "devin/swe-2-lightning",
+			generation: `,"generation_config":{"thinking_level":"medium"}`, wantUID: "swe-2-medium-lightning",
+		},
 		{name: "SWE priority without effort", model: "devin/swe-2-priority", wantUID: "swe-2-priority"},
 		{
 			name: "SWE body effort", model: "devin/swe-2", generation: `,"generation_config":{"thinking_level":"low"}`,

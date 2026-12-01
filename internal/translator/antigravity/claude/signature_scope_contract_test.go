@@ -5,8 +5,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Pyrokine/CLIProxyAPI/v6/internal/cache"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/home"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/signature"
+	sdktranslator "github.com/Pyrokine/CLIProxyAPI/v6/sdk/translator"
 	"github.com/tidwall/gjson"
 )
 
@@ -39,6 +41,36 @@ func (c *scopedSignatureKV) KVExpire(_ context.Context, key string, ttl time.Dur
 	return key == c.key && ttl == 3*time.Hour, nil
 }
 
+func TestRegisteredAntigravityNonStreamCachesOnlyAdjacentThought(t *testing.T) {
+	const model, earlier, later = "claude-sonnet-4-6", "first thought", "later thought"
+	const grant = "synthetic-selected-grant"
+	sig := validClaudeThinkingSignatureForAntigravityTest()
+	client := &scopedSignatureKV{}
+	base := home.WithClientScope(t.Context(), home.ClientScope{Client: client, ID: "fixture-scope", Enabled: true})
+	ctx := cache.WithSignatureCacheScope(base, grant, false)
+	frame := []byte(`{"response":{"candidates":[{"finishReason":"STOP","content":{"parts":[` +
+		`{"thought":true,"text":"` + earlier + `"},{"thought":true,"thoughtSignature":"` + sig + `"},` +
+		`{"thought":true,"text":"` + later + `"},{"text":"answer"}]}}]}}`)
+	out := sdktranslator.TranslateNonStream(
+		ctx, sdktranslator.FormatAntigravity, sdktranslator.FormatClaude, model, nil, nil, frame, nil,
+	)
+	if client.writes != 1 || string(client.raw) != sig || gjson.GetBytes(
+		out, `content.#(type=="text").text`,
+	).String() != "answer" {
+		t.Fatalf("signed adjacent thought did not reach the selected cache: %s", out)
+	}
+	for _, tc := range []struct{ scope, text, want string }{
+		{grant, earlier, sig}, {grant, later, ""}, {"different-grant", earlier, ""},
+	} {
+		got, err := cache.GetCachedSignatureRequired(
+			cache.WithSignatureCacheScope(base, tc.scope, false), model, tc.text,
+		)
+		if err != nil || got != tc.want {
+			t.Fatalf("cache lookup for %s/%s had match=%t, err=%v", tc.scope, tc.text, got != "", err)
+		}
+	}
+}
+
 func TestHomeSignatureResponseToCheckedRequestKeepsOriginalValue(t *testing.T) {
 	const model = "claude-sonnet-4-5-thinking"
 	const thinkingText = "My thinking process here"
@@ -51,9 +83,9 @@ func TestHomeSignatureResponseToCheckedRequestKeepsOriginalValue(t *testing.T) {
 		t.Run(
 			requestBody, func(t *testing.T) {
 				client := &scopedSignatureKV{}
-				ctx := home.WithClientScope(
-					t.Context(), home.ClientScope{Client: client, ID: "signature-service", Enabled: true},
-				)
+				const service, credential = "signature-service", "synthetic-grant"
+				ctx := home.WithClientScope(t.Context(), home.ClientScope{Client: client, ID: service, Enabled: true})
+				ctx = cache.WithSignatureCacheScope(ctx, credential, false)
 				var state any
 				for _, chunk := range []string{
 					(`{"response":{"candidates":[{"content":{"parts":[{"text":` +
@@ -76,8 +108,14 @@ func TestHomeSignatureResponseToCheckedRequestKeepsOriginalValue(t *testing.T) {
 						&state,
 					)
 				}
-				if client.writes != 1 || string(client.raw) != rawSignature ||
-					client.key != "cpa:signature:claude:"+home.HashKeyPart(thinkingText) {
+				key := "cpa:signature-scope:" + home.HashKeyPart(
+					service,
+				) + ":" + home.HashKeyPart(
+					credential,
+				) + ":claude:" + home.HashKeyPart(
+					thinkingText,
+				)
+				if client.writes != 1 || string(client.raw) != rawSignature || client.key != key {
 					t.Fatalf("writes=%d key=%q cached=%q", client.writes, client.key, client.raw)
 				}
 				request := []byte(

@@ -7,6 +7,45 @@ import (
 	"github.com/tidwall/gjson"
 )
 
+func TestRegisteredAntigravityWritesContentBeforeTerminal(t *testing.T) {
+	var state any
+	translate := func(raw string) [][]byte {
+		return sdktranslator.TranslateStream(
+			t.Context(), sdktranslator.FormatAntigravity, sdktranslator.FormatOpenAI,
+			"synthetic-model", nil, nil, []byte(raw), &state,
+		)
+	}
+	frames := translate(
+		`{"response":{"responseId":"reply-1","modelVersion":"synthetic-model","candidates":[` +
+			`{"content":{"parts":[{"text":"answer"},{"functionCall":{"name":"lookup","args":{"page":2}}}]},` +
+			`"finishReason":"STOP"}],` +
+			(`"usageMetadata":{"promptTokenCount":3,"candidatesTokenCount":2,"totalTokenCount":5,` +
+				`"cachedContentTokenCount":0}}}`),
+	)
+	if len(frames) != 2 {
+		t.Fatalf("want a content chunk followed by a terminal: %q", frames)
+	}
+	payload, terminal := gjson.ParseBytes(frames[0]), gjson.ParseBytes(frames[1])
+	if payload.Get("choices.0.delta.content").String() != "answer" ||
+		payload.Get("choices.0.delta.tool_calls.0.function.name").String() != "lookup" ||
+		payload.Get("choices.0.finish_reason").Type != gjson.Null || payload.Get("usage").Exists() {
+		t.Fatalf("unexpected payload chunk: %s", frames[0])
+	}
+	if terminal.Get(
+		"choices.0.delta",
+	).Raw != "{}" || terminal.Get("choices.0.finish_reason").String() != "tool_calls" ||
+		terminal.Get("id").String() != "reply-1" || terminal.Get("model").String() != "synthetic-model" ||
+		terminal.Get("usage.total_tokens").Int() != 5 {
+		t.Fatalf("unexpected terminal chunk: %s", frames[1])
+	}
+	if cache := terminal.Get("usage.prompt_tokens_details.cached_tokens"); !cache.Exists() || cache.Int() != 0 {
+		t.Fatalf("terminal lost explicit zero cached tokens: %s", frames[1])
+	}
+	if repeated := translate("[DONE]"); len(repeated) != 0 {
+		t.Fatalf("terminal emitted twice: %q", repeated)
+	}
+}
+
 func TestRegisteredAntigravityTerminalPreservesUsageAndIdentity(t *testing.T) {
 	for _, tc := range []struct {
 		name, usage string
