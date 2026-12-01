@@ -7,7 +7,7 @@ import (
 
 func TestCatalogRestoresExactSolAndAntigravityModels(t *testing.T) {
 	for tier, models := range map[string][]*ModelInfo{
-		"codex-team": GetCodexTeamModels(), "codex-plus": GetCodexPlusModels(), "codex-pro": GetCodexProModels(),
+		"codex-team": getCodexTeamModels(), "codex-plus": getCodexPlusModels(), "codex-pro": GetCodexProModels(),
 	} {
 		model := findModelByID(models, "gpt-6.1-sol")
 		if model == nil || model.ContextLength != 500000 || model.MaxCompletionTokens != 128000 {

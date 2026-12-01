@@ -58,12 +58,12 @@ func TestCatalogRefreshReportsItsOwnPublication(t *testing.T) {
 	SetModelRefreshCallback(
 		func([]string) {
 			callbacks++
-			_, nestedError = TriggerCatalogRefresh(
+			_, nestedError = triggerCatalogRefresh(
 				context.WithValue(context.Background(), failureContextKey{}, true),
 			)
 		},
 	)
-	meta, err := TriggerCatalogRefresh(context.Background())
+	meta, err := triggerCatalogRefresh(context.Background())
 	if err != nil {
 		t.Errorf("published refresh inherited another attempt's error: %v", err)
 	}
@@ -77,13 +77,13 @@ func TestCatalogRefreshReportsItsOwnPublication(t *testing.T) {
 	}
 
 	SetModelRefreshCallback(nil)
-	meta, err = TriggerCatalogRefresh(context.Background())
+	meta, err = triggerCatalogRefresh(context.Background())
 	unchanged := getModels()
 	if err != nil || meta.LastError != "" || unchanged == published || len(unchanged.Gemini) != 1 ||
 		unchanged.Gemini[0].ID != "fixture-refresh-model" {
 		t.Fatalf("valid unchanged catalog did not publish successfully: error=%v meta=%+v", err, meta)
 	}
-	_, err = TriggerCatalogRefresh(context.WithValue(context.Background(), failureContextKey{}, true))
+	_, err = triggerCatalogRefresh(context.WithValue(context.Background(), failureContextKey{}, true))
 	if err == nil || getModels() != unchanged || calls != 4 {
 		t.Fatalf("failed refresh changed catalog or hid failure: error=%v calls=%d", err, calls)
 	}

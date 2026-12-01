@@ -27,7 +27,14 @@ func TestCurrentClaudeModelsPrepareValidRequests(t *testing.T) {
 		{"claude-haiku-5-5", `"thinking":{"type":"adaptive"},"tool_choice":{"type":"any"}`, "", ""},
 	} {
 		for _, stream := range []bool{false, true} {
-			body := []byte(`{"model":"` + test.model + `","max_tokens":64,"tools":[{"name":"lookup","description":"Lookup fixture","input_schema":{"type":"object","properties":{}}}],"messages":[{"role":"user","content":"hello"}],` + test.options + `,"temperature":1,"top_p":1,"top_k":20}`)
+			body := []byte(
+				`{"model":"` + test.model + (`","max_tokens":64,"tools":[{` +
+					`"name":"lookup","description":"Lookup ` +
+					`fixture","input_schema":{` +
+					`"type":"object","properties":{}}}],` +
+					`"messages":[{"role":"user",` +
+					`"content":"hello"}],`) + test.options + `,"temperature":1,"top_p":1,"top_k":20}`,
+			)
 			request, err := executor.prepareClaudeRequest(
 				context.Background(), auth,
 				cliproxyexecutor.Request{Model: test.model, Payload: body},

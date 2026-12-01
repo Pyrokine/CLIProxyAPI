@@ -67,7 +67,9 @@ func TestCatalogRepairKeepsReferencePricesAndAliasRules(t *testing.T) {
 		)
 	}
 	state := patch(gin.H{"name": name, "display_name": "Renamed", "enabled": false})
-	if row := state.Models[0]; row.Enabled || row.DisplayName != "Renamed" || row.Price == nil || row.Price.Automatic() || state.RecalculationPending {
+	if row := state.Models[0]; row.Enabled || row.DisplayName != "Renamed" || row.Price == nil ||
+		row.Price.Automatic() ||
+		state.RecalculationPending {
 		t.Fatalf("metadata-only edit changed catalog semantics: %#v", state)
 	}
 	// Legacy flat and explicit channel callers both retain the original rule metadata.
@@ -80,7 +82,8 @@ func TestCatalogRepairKeepsReferencePricesAndAliasRules(t *testing.T) {
 	if !reflect.DeepEqual(aliasResponse["oauth-model-alias"], rules) {
 		t.Fatalf("rules = %#v, want %#v", aliasResponse["oauth-model-alias"], rules)
 	}
-	if status := persister.RecalculateCostsStatus(); status.Status != "idle" || status.Running || status.TotalCost != 0 {
+	if status := persister.RecalculateCostsStatus(); status.Status != "idle" || status.Running ||
+		status.TotalCost != 0 {
 		t.Fatalf("non-price edits started repricing: %+v", status)
 	}
 	catalog := repairCatalogJSON[struct {
@@ -244,7 +247,9 @@ func TestCatalogRepairDefaultsPreviewSkipAndConditionalApply(t *testing.T) {
 						if restore {
 							wantType = "restore_removed_default"
 						}
-						if wantType != change.Type || change.Default == nil || change.Fields["price"].Current.Prompt != custom.Prompt || change.Fields["price"].Default.Prompt != price.Prompt {
+						if wantType != change.Type || change.Default == nil ||
+							change.Fields["price"].Current.Prompt != custom.Prompt ||
+							change.Fields["price"].Default.Prompt != price.Prompt {
 							t.Fatalf("preview does not show the model and both prices: %#v", change)
 						}
 						return result.Revision
@@ -273,9 +278,13 @@ func TestCatalogRepairDefaultsPreviewSkipAndConditionalApply(t *testing.T) {
 				h.usagePersister = persister
 				for _, action := range []string{"keep_current", "skip"} {
 					skipped := repairCatalogJSON[result](t, apply(action, revision))
-					if skipped.Result.Applied != 0 || skipped.Result.BackupPath != "" || skipped.Catalog.RecalculationPending || !bytes.Equal(
-						before, snapshot(),
-					) || persister.RecalculateCostsStatus().Status != "idle" || h.configGeneration != 0 {
+					if skipped.Result.Applied != 0 || skipped.Result.BackupPath != "" ||
+						skipped.Catalog.RecalculationPending ||
+						!bytes.Equal(
+							before, snapshot(),
+						) ||
+						persister.RecalculateCostsStatus().Status != "idle" ||
+						h.configGeneration != 0 {
 						t.Fatalf("skip changed catalog or usage: %#v", skipped)
 					}
 				}
@@ -294,7 +303,9 @@ func TestCatalogRepairDefaultsPreviewSkipAndConditionalApply(t *testing.T) {
 				}
 				applied := repairCatalogJSON[result](t, apply(label, preview()))
 				row, ok := findModelCatalogResponseRow(applied.Catalog.Models, target.Name)
-				if applied.Result.Applied != 1 || applied.Result.BackupPath == "" || !ok || row.Price == nil || row.Price.Prompt != price.Prompt || !applied.Catalog.RecalculationPending {
+				if applied.Result.Applied != 1 || applied.Result.BackupPath == "" || !ok || row.Price == nil ||
+					row.Price.Prompt != price.Prompt ||
+					!applied.Catalog.RecalculationPending {
 					t.Fatalf("conditional apply = %#v", applied)
 				}
 				if data, err := os.ReadFile(applied.Result.BackupPath); err != nil || !bytes.Equal(before, data) {
@@ -312,7 +323,8 @@ func TestCatalogRepairDefaultsPreviewSkipAndConditionalApply(t *testing.T) {
 				metadata := repairCatalogJSON[result](t, apply("use_default", ""))
 				if row, ok = findModelCatalogResponseRow(
 					metadata.Catalog.Models, target.Name,
-				); !ok || row.DisplayName != target.DisplayName || row.Enabled || metadata.Catalog.RecalculationPending {
+				); !ok ||
+					row.DisplayName != target.DisplayName || row.Enabled || metadata.Catalog.RecalculationPending {
 					t.Fatalf("metadata-only default apply changed pricing or enablement: %#v", metadata)
 				}
 			},
@@ -362,9 +374,12 @@ func TestCatalogRepairRuntimeAliasesUseRegistrationOwnership(t *testing.T) {
 	response := get()
 	rows = repairCatalogJSON[modelCatalogResponse](t, response).Models
 	claude, _ = findModelCatalogResponseRow(rows, second)
-	if claude.RuntimeConfiguredClients != 2 || claude.RuntimeSuspended != 1 || claude.NotRequestableReason != "ambiguous_alias" || !strings.Contains(
-		response.Body.String(), `"runtime_ambiguous_aliases":["`+public+`"]`,
-	) || strings.Contains(response.Body.String(), "fixture-ambiguous-client") {
+	if claude.RuntimeConfiguredClients != 2 || claude.RuntimeSuspended != 1 ||
+		claude.NotRequestableReason != "ambiguous_alias" ||
+		!strings.Contains(
+			response.Body.String(), `"runtime_ambiguous_aliases":["`+public+`"]`,
+		) ||
+		strings.Contains(response.Body.String(), "fixture-ambiguous-client") {
 		t.Fatalf("ambiguous or known registration incorrectly projected: %s", response.Body.String())
 	}
 }

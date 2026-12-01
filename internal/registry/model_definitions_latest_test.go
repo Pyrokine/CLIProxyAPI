@@ -387,8 +387,8 @@ func TestCodexModelsIncludeOfficialGPTImage25Variants(t *testing.T) {
 		if model.OwnedBy != "openai" || model.Type != "openai" || model.Version != modelID {
 			t.Fatalf("%s identity = %+v", modelID, model)
 		}
-		if canonical := CanonicalCodexImageModel(strings.ToUpper(modelID)); canonical != modelID {
-			t.Fatalf("CanonicalCodexImageModel(%q) = %q, want %q", strings.ToUpper(modelID), canonical, modelID)
+		if canonical := canonicalCodexImageModel(strings.ToUpper(modelID)); canonical != modelID {
+			t.Fatalf("canonicalCodexImageModel(%q) = %q, want %q", strings.ToUpper(modelID), canonical, modelID)
 		}
 	}
 
@@ -461,8 +461,8 @@ func TestCodexStaticTiersIncludeGPT6AstraByPlan(t *testing.T) {
 		want   bool
 	}{
 		{name: "free", models: GetCodexFreeModels(), want: false},
-		{name: "plus", models: GetCodexPlusModels(), want: true},
-		{name: "team", models: GetCodexTeamModels(), want: true},
+		{name: "plus", models: getCodexPlusModels(), want: true},
+		{name: "team", models: getCodexTeamModels(), want: true},
 		{name: "pro", models: GetCodexProModels(), want: true},
 	}
 	for _, tier := range tiers {
@@ -504,8 +504,8 @@ func TestCodexStaticTiersPlaceGPT6AndExcludeSpark(t *testing.T) {
 		wantSol bool
 	}{
 		{name: "free", models: GetCodexFreeModels()},
-		{name: "team", models: GetCodexTeamModels(), wantSol: true},
-		{name: "plus", models: GetCodexPlusModels(), wantSol: true},
+		{name: "team", models: getCodexTeamModels(), wantSol: true},
+		{name: "plus", models: getCodexPlusModels(), wantSol: true},
 		{name: "pro", models: GetCodexProModels(), wantSol: true},
 	}
 	for _, tier := range tiers {

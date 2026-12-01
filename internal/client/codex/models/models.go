@@ -4,6 +4,7 @@ package models
 import (
 	"bytes"
 	"encoding/json"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -138,7 +139,7 @@ func buildCodexClientModels(
 	applyPatchCapabilityForModel ApplyPatchCapabilityForModelFunc,
 ) []map[string]any {
 	templates, defaultTemplate, err := loadCodexClientModelTemplates()
-	if err != nil || defaultTemplate == nil {
+	if err != nil {
 		return nil
 	}
 
@@ -183,6 +184,13 @@ func buildCodexClientModels(
 		if template, ok := templates[metadataID]; ok {
 			entry := cloneCodexClientModelMap(template)
 			entry["slug"] = id
+			if modalities, explicit := codexClientInputModalities(entry); explicit {
+				filtered := filterCodexClientInputModalities(modalities)
+				entry["input_modalities"] = filtered
+				if !slices.Contains(filtered, "image") {
+					delete(entry, "supports_image_detail_original")
+				}
+			}
 			info := registry.LookupModelInfo(id)
 			applyCodexClientModelCapabilities(entry, id, metadataID, info, providersForModel, clientVersion)
 			applyCodexClientDisplayName(entry, model)
@@ -209,6 +217,9 @@ func buildCodexClientModels(
 			continue
 		}
 
+		if defaultTemplate == nil {
+			continue
+		}
 		entry := cloneCodexClientModelMap(defaultTemplate)
 		applyCodexClientModelMetadata(entry, id, model, optimizeMultiAgentV2, clientVersion)
 		applyCodexClientMaxTokens(entry, model)
@@ -317,9 +328,12 @@ func loadCodexClientModelTemplatesSnapshot(
 				continue
 			}
 			templates[slug] = cloneCodexClientModelMap(model)
-			if slug == "gpt-5.5" {
+			if slug == registry.CodexClientDefaultTemplateSlug {
 				defaultTemplate = cloneCodexClientModelMap(model)
 			}
+		}
+		if defaultTemplate == nil {
+			defaultTemplate = registry.EmbeddedCodexClientDefaultTemplate()
 		}
 	}
 
@@ -617,7 +631,10 @@ func applyCodexClientProviderCapabilities(
 		entry["supports_search_tool"] = false
 		entry["prefer_websockets"] = false
 		entry["service_tiers"] = []any{}
-		nullCodexClientRequiredOptions(entry)
+		if _, exists := entry["supports_image_detail_original"]; exists {
+			entry["supports_image_detail_original"] = false
+		}
+		resetCodexClientTemplateOptions(entry)
 		return
 	}
 	applyCodexClientSearchToolSupport(entry, id, true, providersForModel)
@@ -651,8 +668,10 @@ func applyCodexClientApplyPatchCapability(
 	}
 }
 
-func nullCodexClientRequiredOptions(entry map[string]any) {
+func resetCodexClientTemplateOptions(entry map[string]any) {
 	entry["apply_patch_tool_type"] = nil
+	entry["tool_mode"] = "direct"
+	entry["use_responses_lite"] = false
 	entry["upgrade"] = nil
 	entry["availability_nux"] = nil
 }
@@ -716,6 +735,8 @@ func applyCodexClientModelMetadata(
 	thinkingSupport := codexClientThinkingSupport(model)
 	inputModalities, explicitInputModalities := codexClientInputModalities(model)
 
+	entry["visibility"] = "list"
+	entry["supported_in_api"] = true
 	if info != nil {
 		if displayName == "" && info.DisplayName != "" {
 			displayName = info.DisplayName
@@ -765,7 +786,7 @@ func applyCodexClientModelMetadata(
 		entry["multi_agent_version"] = "v2"
 	}
 	entry["service_tiers"] = []any{}
-	nullCodexClientRequiredOptions(entry)
+	resetCodexClientTemplateOptions(entry)
 
 	if contextWindow > 0 {
 		entry["context_window"] = contextWindow

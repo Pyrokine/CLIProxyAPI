@@ -737,10 +737,14 @@ func writeBytesAtomic(filePath string, data []byte) error {
 }
 
 func writeTempFileUnlocked(filePath string, data []byte) (string, error) {
-	if err := os.MkdirAll(filepath.Dir(filePath), 0o700); err != nil {
+	return writeCatalogFile(filepath.Dir(filePath), "."+filepath.Base(filePath)+".tmp-*", data)
+}
+
+func writeCatalogFile(dir, pattern string, data []byte) (string, error) {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return "", err
 	}
-	file, err := os.CreateTemp(filepath.Dir(filePath), "."+filepath.Base(filePath)+".tmp-*")
+	file, err := os.CreateTemp(dir, pattern)
 	if err != nil {
 		return "", err
 	}
@@ -854,46 +858,20 @@ func restoreSnapshotUnlocked(filePath string, snapshot fileSnapshot) error {
 }
 
 func writeBackupUnlocked(filePath string, data []byte) (string, error) {
-	if err := os.MkdirAll(filepath.Dir(filePath), 0o700); err != nil {
-		return "", err
-	}
+	dir := filepath.Dir(filePath)
 	pattern := fmt.Sprintf(
 		"%s.%s-*.bak",
 		filepath.Base(filePath),
 		time.Now().Format("20060102-150405"),
 	)
-	file, err := os.CreateTemp(filepath.Dir(filePath), pattern)
+	backupPath, err := writeCatalogFile(dir, pattern, data)
 	if err != nil {
 		return "", err
 	}
-	backupPath := file.Name()
-	removeBackup := true
-	defer func() {
-		_ = file.Close()
-		if removeBackup {
-			_ = os.Remove(backupPath)
-		}
-	}()
-	if err = file.Chmod(0o600); err != nil {
+	if err := syncDirectory(dir); err != nil {
+		_ = os.Remove(backupPath)
 		return "", err
 	}
-	written, err := file.Write(data)
-	if err != nil {
-		return "", err
-	}
-	if written != len(data) {
-		return "", io.ErrShortWrite
-	}
-	if err = file.Sync(); err != nil {
-		return "", err
-	}
-	if err = file.Close(); err != nil {
-		return "", err
-	}
-	if err = syncDirectory(filepath.Dir(filePath)); err != nil {
-		return "", err
-	}
-	removeBackup = false
 	return backupPath, nil
 }
 
@@ -965,14 +943,14 @@ func ReplaceModelAliases(doc *File, name string, aliases []string, channel *stri
 	if model.Channel != "" {
 		channels = oauthAliasChannelsForModel(model.Provider, model.Channel)
 	}
+	explicitChannel := ""
 	if channel != nil {
-		value := strings.ToLower(strings.TrimSpace(*channel))
-		if value == "" || value == "other" || value == "gemini" || value == "openai-compatibility" || strings.IndexFunc(
-			value, unicode.IsSpace,
-		) >= 0 {
+		explicitChannel = strings.ToLower(strings.TrimSpace(*channel))
+		if explicitChannel == "" || explicitChannel == "other" || explicitChannel == "gemini" ||
+			explicitChannel == "openai-compatibility" || strings.IndexFunc(explicitChannel, unicode.IsSpace) >= 0 {
 			return fmt.Errorf("select an OAuth channel for model aliases")
 		}
-		channels = []string{value}
+		channels = []string{explicitChannel}
 	}
 
 	wanted := make(map[string]string, len(aliases))
@@ -992,7 +970,7 @@ func ReplaceModelAliases(doc *File, name string, aliases []string, channel *stri
 	retained := make(map[string]bool, len(wanted))
 	changed := make(map[string][]config.OAuthModelAlias)
 	for scope, entries := range updated {
-		if channel != nil && scope != channels[0] {
+		if explicitChannel != "" && scope != explicitChannel {
 			continue
 		}
 		kept := make([]config.OAuthModelAlias, 0, len(entries))

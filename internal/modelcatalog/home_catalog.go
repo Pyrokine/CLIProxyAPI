@@ -134,6 +134,26 @@ func (c *HomeCatalog) ResponsesWebSearchCapability(modelID string) *bool {
 	return registry.ResolveResponsesWebSearchCapability(routes)
 }
 
+// CodexToolSearchCapability leaves pure Codex entries alone and enables Claude
+// tool search only when every exact Home route has declared its support.
+func (c *HomeCatalog) CodexToolSearchCapability(modelID string, claudeEnabled bool) *bool {
+	pureCodex, pureSupportedClaude, seen := true, claudeEnabled, false
+	for _, route := range c.routes {
+		if homeStringValue(route.Model, "id") != modelID {
+			continue
+		}
+		seen = true
+		pureCodex = pureCodex && route.Provider == "codex"
+		caps := route.NativeCapabilities
+		pureSupportedClaude = pureSupportedClaude && route.Provider == "claude" &&
+			caps != nil && caps.ToolSearch != nil && *caps.ToolSearch
+	}
+	if seen && pureCodex {
+		return nil
+	}
+	return new(seen && pureSupportedClaude)
+}
+
 func buildHomeModelRoute(section, provider string, rawModel map[string]any) (HomeModelRoute, bool, error) {
 	model := cloneHomeModelMap(rawModel)
 	id := homeStringValue(model, "id")
@@ -199,6 +219,12 @@ func buildHomeModelRoute(section, provider string, rawModel map[string]any) (Hom
 	}
 	if !explicit && staticInfo != nil {
 		nativeCapabilities = cloneHomeNativeCapabilities(staticInfo.NativeCapabilities)
+		if nativeCapabilities != nil {
+			nativeCapabilities.ToolSearch = nil
+		}
+	} else if nativeCapabilities != nil && nativeCapabilities.ToolSearch != nil && *nativeCapabilities.ToolSearch &&
+		!registry.ClaudeSupportsNativeToolSearch(catalogID) {
+		nativeCapabilities.ToolSearch = nil
 	}
 	delete(model, "native_capabilities")
 	delete(model, "catalog_name")
@@ -363,6 +389,9 @@ func cloneHomeNativeCapabilities(capabilities *registry.NativeCapabilities) *reg
 	if capabilities.WebSearch != nil {
 		webSearch := *capabilities.WebSearch
 		cloned.WebSearch = &webSearch
+	}
+	if capabilities.ToolSearch != nil {
+		cloned.ToolSearch = new(*capabilities.ToolSearch)
 	}
 	return &cloned
 }

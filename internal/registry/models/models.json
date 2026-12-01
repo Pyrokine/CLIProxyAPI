@@ -258,7 +258,8 @@
             "owned_by": "anthropic",
             "type": "claude",
             "display_name": "Claude Fable 5",
-            "description": "Anthropic's most capable widely released model, for the most demanding reasoning and long-horizon agentic work",
+            "description":
+"Anthropic's most capable widely released model, for the most demanding reasoning and long-horizon agentic work",
             "context_length": 1000000,
             "max_completion_tokens": 128000,
             "thinking": {
@@ -607,7 +608,8 @@
             "display_name": "Gemini 3 Flash Preview",
             "name": "models/gemini-3-flash-preview",
             "version": "3.0",
-            "description": "Our most intelligent model built for speed, combining frontier intelligence with superior search and grounding.",
+            "description":
+"Our most intelligent model built for speed, combining frontier intelligence with superior search and grounding.",
             "inputTokenLimit": 1048576,
             "outputTokenLimit": 65536,
             "supportedGenerationMethods": [
@@ -653,7 +655,8 @@
             "display_name": "Gemini 3.5 Flash",
             "name": "models/gemini-3.5-flash",
             "version": "3.5",
-            "description": "Our most intelligent model built for speed, combining frontier intelligence with superior search and grounding.",
+            "description":
+"Our most intelligent model built for speed, combining frontier intelligence with superior search and grounding.",
             "inputTokenLimit": 1048576,
             "outputTokenLimit": 65536,
             "supportedGenerationMethods": [
@@ -1258,7 +1261,8 @@
             "display_name": "Gemini 3 Flash",
             "name": "models/gemini-3-flash",
             "version": "3.0",
-            "description": "Our most intelligent model built for speed, combining frontier intelligence with superior search and grounding.",
+            "description":
+"Our most intelligent model built for speed, combining frontier intelligence with superior search and grounding.",
             "inputTokenLimit": 1048576,
             "outputTokenLimit": 65536,
             "supportedGenerationMethods": [
@@ -1433,7 +1437,8 @@
             "display_name": "Gemini 3.5 Flash",
             "name": "models/gemini-3.5-flash",
             "version": "3.5",
-            "description": "Our most intelligent model built for speed, combining frontier intelligence with superior search and grounding.",
+            "description":
+"Our most intelligent model built for speed, combining frontier intelligence with superior search and grounding.",
             "inputTokenLimit": 1048576,
             "outputTokenLimit": 65536,
             "supportedGenerationMethods": [
@@ -2158,7 +2163,8 @@
             "display_name": "Gemini 3 Flash Preview",
             "name": "models/gemini-3-flash-preview",
             "version": "3.0",
-            "description": "Our most intelligent model built for speed, combining frontier intelligence with superior search and grounding.",
+            "description":
+"Our most intelligent model built for speed, combining frontier intelligence with superior search and grounding.",
             "inputTokenLimit": 1048576,
             "outputTokenLimit": 65536,
             "supportedGenerationMethods": [
@@ -2366,7 +2372,8 @@
             "display_name": "Gemini 3 Flash Preview",
             "name": "models/gemini-3-flash-preview",
             "version": "3.0",
-            "description": "Our most intelligent model built for speed, combining frontier intelligence with superior search and grounding.",
+            "description":
+"Our most intelligent model built for speed, combining frontier intelligence with superior search and grounding.",
             "inputTokenLimit": 1048576,
             "outputTokenLimit": 65536,
             "supportedGenerationMethods": [
@@ -2553,7 +2560,8 @@
             "display_name": "Gemini 3.5 Flash",
             "name": "models/gemini-3.5-flash",
             "version": "3.5",
-            "description": "Our most intelligent model built for speed, combining frontier intelligence with superior search and grounding.",
+            "description":
+"Our most intelligent model built for speed, combining frontier intelligence with superior search and grounding.",
             "inputTokenLimit": 1048576,
             "outputTokenLimit": 65536,
             "supportedGenerationMethods": [
@@ -3169,6 +3177,41 @@
             "native_capabilities": {
                 "web_search": true
             }
+        },
+        {
+            "id": "gpt-6-chat-thinking",
+            "object": "model",
+            "created": 1790035200,
+            "owned_by": "openai",
+            "type": "openai",
+            "display_name": "GPT-6 Chat Thinking",
+            "version": "gpt-6.0",
+            "description": "GPT-6 Chat Thinking experiment",
+            "context_length": 272000,
+            "max_completion_tokens": 128000,
+            "supported_parameters": [
+                "tools"
+            ],
+            "thinking": {
+                "levels": [
+                    "low",
+                    "medium",
+                    "high",
+                    "xhigh",
+                    "max"
+                ]
+            },
+            "supportedInputModalities": [
+                "text",
+                "image"
+            ],
+            "supportedOutputModalities": [
+                "text"
+            ],
+            "native_capabilities": {
+                "web_search": true
+            },
+            "support_configuration_update": true
         }
     ],
     "codex-team": [
@@ -3543,6 +3586,41 @@
             "supported_parameters": [
                 "tools"
             ]
+        },
+        {
+            "id": "gpt-6-chat-thinking",
+            "object": "model",
+            "created": 1790035200,
+            "owned_by": "openai",
+            "type": "openai",
+            "display_name": "GPT-6 Chat Thinking",
+            "version": "gpt-6.0",
+            "description": "GPT-6 Chat Thinking experiment",
+            "context_length": 272000,
+            "max_completion_tokens": 128000,
+            "supported_parameters": [
+                "tools"
+            ],
+            "thinking": {
+                "levels": [
+                    "low",
+                    "medium",
+                    "high",
+                    "xhigh",
+                    "max"
+                ]
+            },
+            "supportedInputModalities": [
+                "text",
+                "image"
+            ],
+            "supportedOutputModalities": [
+                "text"
+            ],
+            "native_capabilities": {
+                "web_search": true
+            },
+            "support_configuration_update": true
         }
     ],
     "codex-plus": [
@@ -3917,6 +3995,41 @@
             "supported_parameters": [
                 "tools"
             ]
+        },
+        {
+            "id": "gpt-6-chat-thinking",
+            "object": "model",
+            "created": 1790035200,
+            "owned_by": "openai",
+            "type": "openai",
+            "display_name": "GPT-6 Chat Thinking",
+            "version": "gpt-6.0",
+            "description": "GPT-6 Chat Thinking experiment",
+            "context_length": 272000,
+            "max_completion_tokens": 128000,
+            "supported_parameters": [
+                "tools"
+            ],
+            "thinking": {
+                "levels": [
+                    "low",
+                    "medium",
+                    "high",
+                    "xhigh",
+                    "max"
+                ]
+            },
+            "supportedInputModalities": [
+                "text",
+                "image"
+            ],
+            "supportedOutputModalities": [
+                "text"
+            ],
+            "native_capabilities": {
+                "web_search": true
+            },
+            "support_configuration_update": true
         }
     ],
     "codex-pro": [
@@ -4291,6 +4404,41 @@
             "supported_parameters": [
                 "tools"
             ]
+        },
+        {
+            "id": "gpt-6-chat-thinking",
+            "object": "model",
+            "created": 1790035200,
+            "owned_by": "openai",
+            "type": "openai",
+            "display_name": "GPT-6 Chat Thinking",
+            "version": "gpt-6.0",
+            "description": "GPT-6 Chat Thinking experiment",
+            "context_length": 272000,
+            "max_completion_tokens": 128000,
+            "supported_parameters": [
+                "tools"
+            ],
+            "thinking": {
+                "levels": [
+                    "low",
+                    "medium",
+                    "high",
+                    "xhigh",
+                    "max"
+                ]
+            },
+            "supportedInputModalities": [
+                "text",
+                "image"
+            ],
+            "supportedOutputModalities": [
+                "text"
+            ],
+            "native_capabilities": {
+                "web_search": true
+            },
+            "support_configuration_update": true
         }
     ],
     "qwen": [
@@ -4448,7 +4596,8 @@
             "owned_by": "moonshot",
             "type": "kimi",
             "display_name": "Kimi K2.7 Code HighSpeed",
-            "description": "Kimi K2.7 Code HighSpeed - Same capabilities as Kimi K2.7 Code with higher output speed (~180 tokens/s)",
+            "description":
+            "Kimi K2.7 Code HighSpeed - Same capabilities as Kimi K2.7 Code with higher output speed (~180 tokens/s)",
             "context_length": 262144,
             "max_completion_tokens": 65536,
             "thinking": {
@@ -4470,7 +4619,8 @@
             "owned_by": "moonshot",
             "type": "kimi",
             "display_name": "Kimi K2.8 Preview",
-            "description": "Kimi K2.8 Preview - Lightweight coding and agent model with near-K3 performance and 1M context window",
+            "description":
+                "Kimi K2.8 Preview - Lightweight coding and agent model with near-K3 performance and 1M context window",
             "context_length": 1048576,
             "max_completion_tokens": 65536,
             "thinking": {
@@ -4497,7 +4647,8 @@
             "owned_by": "moonshot",
             "type": "kimi",
             "display_name": "Kimi K2.8 Code Preview",
-            "description": "Kimi K2.8 Code Preview - Lightweight coding and agent model with near-K3 performance and 1M context window",
+            "description":
+"Kimi K2.8 Code Preview - Lightweight coding and agent model with near-K3 performance and 1M context window",
             "context_length": 1048576,
             "max_completion_tokens": 65536,
             "thinking": {
@@ -4636,7 +4787,12 @@
                 "min": 1024,
                 "max": 64000,
                 "zero_allowed": true,
-                "dynamic_allowed": true
+                "dynamic_allowed": true,
+                "levels": [
+                    "low",
+                    "medium",
+                    "high"
+                ]
             },
             "supportedInputModalities": [
                 "text",
@@ -4662,7 +4818,12 @@
                 "min": 1024,
                 "max": 64000,
                 "zero_allowed": true,
-                "dynamic_allowed": true
+                "dynamic_allowed": true,
+                "levels": [
+                    "low",
+                    "medium",
+                    "high"
+                ]
             },
             "supportedInputModalities": [
                 "text",
@@ -5192,7 +5353,8 @@
             "type": "xai",
             "display_name": "Grok Build 0.1",
             "name": "grok-build-0.1",
-            "description": "Grok Build 0.1 is xAI’s fast coding model trained specifically for agentic software engineering workflows.",
+            "description":
+"Grok Build 0.1 is xAI’s fast coding model trained specifically for agentic software engineering workflows.",
             "context_length": 256000,
             "max_completion_tokens": 256000,
             "supportedInputModalities": [

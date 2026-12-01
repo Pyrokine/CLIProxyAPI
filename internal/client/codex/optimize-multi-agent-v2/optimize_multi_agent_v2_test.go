@@ -137,6 +137,28 @@ func TestCodexSpawnAgentModelsFromSourcesIncludesModelMetadata(t *testing.T) {
 	}
 }
 
+func TestCodexSpawnAgentModelsWithoutLiveDefaultTemplate(t *testing.T) {
+	t.Parallel()
+
+	catalog := []byte(`{"models":[{"slug":"live-model","description":"Live description","priority":1}]}`)
+	available := []map[string]any{
+		{"id": "custom-model", "display_name": "Custom model"},
+		{"id": "live-model"},
+	}
+	models := codexSpawnAgentModelsFromSources(available, catalog, nil)
+	if len(models) != 2 || models[0].id != "live-model" || models[0].description != "Live description" ||
+		models[1].id != "custom-model" || models[1].displayName != "Custom model" || len(models[1].serviceTiers) != 0 ||
+		len(models[1].reasoningEfforts) != 0 || models[1].defaultReasoningEffort != "" {
+		t.Fatalf("spawn agent models = %+v, want live entry and custom entry with only its proven capabilities", models)
+	}
+	if models := codexSpawnAgentModelsFromSources(nil, catalog, nil); len(models) != 0 {
+		t.Fatal("template is listed without an available model")
+	}
+	if models := codexSpawnAgentModelsFromSources(available, []byte(`{"models":[{}]}`), nil); len(models) != 0 {
+		t.Fatal("models advertised without a valid catalog template")
+	}
+}
+
 func TestDecodeCodexHomeAvailableModels(t *testing.T) {
 	t.Parallel()
 

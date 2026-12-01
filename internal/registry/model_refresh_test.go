@@ -76,7 +76,7 @@ func TestCurrentGeminiGenerateContentUsesLevelThinking(t *testing.T) {
 }
 
 func TestCurrentCodexPaidModelsAndFreeMediaBoundary(t *testing.T) {
-	for _, getter := range []func() []*ModelInfo{GetCodexTeamModels, GetCodexPlusModels, GetCodexProModels} {
+	for _, getter := range []func() []*ModelInfo{getCodexTeamModels, getCodexPlusModels, GetCodexProModels} {
 		for _, id := range []string{"gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.1-terra"} {
 			model := findModelByID(getter(), id)
 			if model == nil || !model.SupportConfigurationUpdate || model.Thinking == nil ||
@@ -86,7 +86,8 @@ func TestCurrentCodexPaidModelsAndFreeMediaBoundary(t *testing.T) {
 		}
 	}
 	for _, model := range GetCodexFreeModels() {
-		if IsCodexImageModel(model.ID) || model.ID == "gpt-6.2-astra" || model.ID == "gpt-6.2-sol" || model.ID == "gpt-6.1-terra" {
+		if IsCodexImageModel(model.ID) || model.ID == "gpt-6.2-astra" || model.ID == "gpt-6.2-sol" ||
+			model.ID == "gpt-6.1-terra" {
 			t.Errorf("paid capability exposed in Free catalog: %s", model.ID)
 		}
 	}

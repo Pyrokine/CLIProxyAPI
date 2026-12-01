@@ -1,7 +1,9 @@
 package management
 
 import (
+	"cmp"
 	"net/http"
+	"slices"
 	"strings"
 
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/registry"
@@ -20,18 +22,30 @@ func (h *Handler) GetStaticModelDefinitions(c *gin.Context) {
 		return
 	}
 
-	models := registry.GetStaticModelDefinitionsByChannel(channel)
+	normalized := strings.ToLower(channel)
+	models := registry.GetStaticModelDefinitionsByChannel(normalized)
 	if models == nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "unknown channel", "channel": channel})
-		return
+		if h != nil {
+			h.mu.RLock()
+			host, _ := h.pluginHost.(interface {
+				ModelsForProvider(string) []*registry.ModelInfo
+			})
+			h.mu.RUnlock()
+			if host != nil {
+				models = host.ModelsForProvider(normalized)
+			}
+		}
+		if len(models) == 0 {
+			models = registry.GetGlobalRegistry().GetAvailableModelsByProvider(normalized)
+			slices.SortFunc(models, func(a, b *registry.ModelInfo) int { return cmp.Compare(a.ID, b.ID) })
+		}
+		if len(models) == 0 {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "unknown channel", "channel": channel})
+			return
+		}
 	}
 
-	c.JSON(
-		http.StatusOK, gin.H{
-			"channel": strings.ToLower(strings.TrimSpace(channel)),
-			"models":  models,
-		},
-	)
+	c.JSON(http.StatusOK, gin.H{"channel": normalized, "models": models})
 }
 
 // GetRuntimeModels returns the current registry models without API-key filtering.
@@ -48,13 +62,32 @@ func (h *Handler) GetModelsCatalogMeta(c *gin.Context) {
 
 // PostModelsCatalogRefresh triggers an immediate model catalog refresh.
 func (h *Handler) PostModelsCatalogRefresh(c *gin.Context) {
-	meta, err := registry.TriggerCatalogRefresh(c.Request.Context())
-	if err != nil {
-		failMutation(c.Request.Context())
-		c.JSON(http.StatusBadGateway, gin.H{"error": err.Error(), "meta": meta})
+	ctx := c.Request.Context()
+	meta, catalogs, err := registry.RefreshModelCatalogs(ctx)
+	published := false
+	for _, status := range catalogs {
+		if status.Refreshed {
+			published = true
+			break
+		}
+	}
+	if err != nil && !published {
+		failMutation(ctx)
+		c.JSON(http.StatusBadGateway, gin.H{"error": err.Error(), "meta": meta, "catalogs": catalogs})
 		return
 	}
-	RecordMutationEffect(c.Request.Context(), "model.published", "model")
-	CompleteMutation(c.Request.Context())
-	c.JSON(http.StatusOK, meta)
+	if published {
+		RecordMutationEffect(ctx, "model.published", "model")
+	}
+	if err != nil {
+		failMutation(ctx)
+	} else {
+		CompleteMutation(ctx)
+	}
+	c.JSON(
+		http.StatusOK, struct {
+			registry.CatalogMeta
+			Catalogs map[string]registry.CatalogSourceStatus `json:"catalogs"`
+		}{meta, catalogs},
+	)
 }

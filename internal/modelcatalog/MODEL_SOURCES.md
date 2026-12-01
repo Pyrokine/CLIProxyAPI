@@ -43,7 +43,8 @@ access requirements continue to apply to each account; restricted models are not
 - [Codex plan pricing](https://learn.chatgpt.com/docs/pricing)
 - [Official client manifest](https://raw.githubusercontent.com/openai/codex/main/codex-rs/models-manager/models.json)
 - [Runtime provider catalog](https://raw.githubusercontent.com/router-for-me/models/refs/heads/main/models.json)
-- [Runtime client mirror](https://raw.githubusercontent.com/router-for-me/models/refs/heads/main/codex_client_models.json)
+- [Runtime client mirror](
+  https://raw.githubusercontent.com/router-for-me/models/refs/heads/main/codex_client_models.json)
 
 Paid Codex sections add `gpt-6.2-astra`, `gpt-6.2-sol`, and `gpt-6.1-terra`. Their default client context limits are
 272,000, 500,000, and 500,000 tokens. GPT-6.1 Sol also uses 500,000. GPT-5.6 client routes retain their current
@@ -226,7 +227,8 @@ supported. Realtime voice WebSocket support remains unimplemented, and real Meta
 ## iFlow, Devin, Home, and plugins
 
 - [iFlow shutdown announcement](https://vibex.iflow.cn/t/topic/4819)
-- [Devin public catalog mirror](https://raw.githubusercontent.com/router-for-me/models/refs/heads/main/devin_models.json)
+- [Devin public catalog mirror](
+  https://raw.githubusercontent.com/router-for-me/models/refs/heads/main/devin_models.json)
 
 iFlow API, model library, and CLI service closed on 2026-04-17. Its default inventory is empty and its exact historical
 metadata remains queryable. First-party model fees are not assigned to the retired subscription channel.

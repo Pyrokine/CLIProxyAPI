@@ -1018,12 +1018,15 @@ func (s *Server) currentHomeClient() *home.Client {
 
 func (s *Server) homeHeartbeatMiddleware() gin.HandlerFunc {
 	return func(c *gin.Context) {
+		if c == nil {
+			return
+		}
 		cfg := s.configSnapshot()
 		if cfg == nil || !cfg.Home.Enabled {
 			c.Next()
 			return
 		}
-		if c != nil && c.Request != nil {
+		if c.Request != nil && c.Request.URL != nil {
 			path := c.Request.URL.Path
 			if strings.HasPrefix(path, "/v0/management/") || path == "/v0/management" || strings.HasPrefix(
 				path, "/v0/resource/plugins/",
@@ -1047,8 +1050,10 @@ func (s *Server) exampleAPIKeySafeModeRequired(cfg *config.Config) bool {
 
 func (s *Server) exampleAPIKeySafeModeMiddleware() gin.HandlerFunc {
 	return func(c *gin.Context) {
-		if s == nil || !s.exampleAPIKeySafeModeActive.Load() || c == nil || c.Request == nil ||
-			c.Request.URL == nil {
+		if c == nil {
+			return
+		}
+		if s == nil || !s.exampleAPIKeySafeModeActive.Load() || c.Request == nil || c.Request.URL == nil {
 			c.Next()
 			return
 		}
@@ -2682,6 +2687,11 @@ func (s *Server) writeHomeCodexClientModels(c *gin.Context, catalog *modelcatalo
 			return s.handlers.AuthManager.SupportsApplyPatchForProviders(providers)
 		},
 	)
+	codexmodels.ApplyNativeToolSearch(
+		payload, func(model string) *bool {
+			return catalog.CodexToolSearchCapability(model, cfg != nil && cfg.Claude.ToolSearch)
+		},
+	)
 	for _, model := range payload["models"].([]map[string]any) {
 		id, _ := model["slug"].(string)
 		model["supports_reasoning_effort_updates"] = reasoningUpdates[strings.TrimSpace(id)]
@@ -2729,6 +2739,7 @@ type homeModelEntry struct {
 	ownedBy             string
 	displayName         string
 	contextLength       int
+	inputTokenLimit     int
 	maxCompletionTokens int
 	reasoningLevels     []string
 }
@@ -2932,12 +2943,19 @@ func formatHomeGeminiModel(entry homeModelEntry) map[string]any {
 	if displayName == "" {
 		displayName = entry.id
 	}
-	return map[string]any{
+	model := map[string]any{
 		"name":                       name,
 		"displayName":                displayName,
 		"description":                displayName,
 		"supportedGenerationMethods": []string{"generateContent"},
 	}
+	if entry.inputTokenLimit > 0 {
+		model["inputTokenLimit"] = entry.inputTokenLimit
+	}
+	if entry.maxCompletionTokens > 0 {
+		model["outputTokenLimit"] = entry.maxCompletionTokens
+	}
+	return model
 }
 
 func homeGeminiModelMatches(entry homeModelEntry, action string) bool {
@@ -2955,7 +2973,7 @@ func homeModelEntries(catalog *modelcatalog.HomeCatalog) []homeModelEntry {
 		return nil
 	}
 	models := catalog.Models()
-	seen := make(map[string]struct{}, len(models))
+	indexByID := make(map[string]int, len(models))
 	entries := make([]homeModelEntry, 0, len(models))
 	for _, model := range models {
 		id, _ := model["id"].(string)
@@ -2963,10 +2981,19 @@ func homeModelEntries(catalog *modelcatalog.HomeCatalog) []homeModelEntry {
 		if id == "" {
 			continue
 		}
-		if _, duplicate := seen[id]; duplicate {
+		inputLimit := modelMapInt(model, "context_length")
+		outputLimit := modelMapInt(model, "max_completion_tokens")
+		if index, duplicate := indexByID[id]; duplicate {
+			entry := &entries[index]
+			if entry.inputTokenLimit == 0 {
+				entry.inputTokenLimit = inputLimit
+			}
+			if entry.maxCompletionTokens == 0 {
+				entry.maxCompletionTokens = outputLimit
+			}
 			continue
 		}
-		seen[id] = struct{}{}
+		indexByID[id] = len(entries)
 
 		ownedBy, _ := model["owned_by"].(string)
 		displayName, _ := model["display_name"].(string)
@@ -2980,7 +3007,8 @@ func homeModelEntries(catalog *modelcatalog.HomeCatalog) []homeModelEntry {
 				ownedBy:             strings.TrimSpace(ownedBy),
 				displayName:         strings.TrimSpace(displayName),
 				contextLength:       modelMapInt(model, "max_context_length", "context_length"),
-				maxCompletionTokens: modelMapInt(model, "max_completion_tokens"),
+				inputTokenLimit:     inputLimit,
+				maxCompletionTokens: outputLimit,
 				reasoningLevels:     modelMapReasoningLevels(model),
 			},
 		)
@@ -3099,7 +3127,11 @@ func (s *Server) start(ready chan<- struct{}) error {
 	}
 
 	cfg := s.configSnapshot()
-	useTLS := cfg != nil && cfg.TLS.Enable
+	var tlsConfig config.TLSConfig
+	if cfg != nil {
+		tlsConfig = cfg.TLS
+	}
+	useTLS := tlsConfig.Enable
 	if !useTLS {
 		log.Warnf(
 			"security: TLS is disabled — API traffic (including Authorization headers) is transmitted in plaintext. " +
@@ -3117,8 +3149,8 @@ func (s *Server) start(ready chan<- struct{}) error {
 	}
 	var redirectSrv *http.Server
 	if useTLS {
-		cert := strings.TrimSpace(cfg.TLS.Cert)
-		key := strings.TrimSpace(cfg.TLS.Key)
+		cert := strings.TrimSpace(tlsConfig.Cert)
+		key := strings.TrimSpace(tlsConfig.Key)
 		if cert == "" || key == "" {
 			if errClose := listener.Close(); errClose != nil {
 				log.Errorf("failed to close listener after TLS validation failure: %v", errClose)
@@ -3134,7 +3166,7 @@ func (s *Server) start(ready chan<- struct{}) error {
 		}
 
 		// Start HTTP→HTTPS redirect listener if configured
-		redirectPort := cfg.TLS.HTTPRedirectPort
+		redirectPort := tlsConfig.HTTPRedirectPort
 		if redirectPort > 0 {
 			httpsAddr := listener.Addr().String()
 			redirectAddr := fmt.Sprintf(":%d", redirectPort)

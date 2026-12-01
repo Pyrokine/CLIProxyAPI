@@ -151,6 +151,14 @@ func (h *Handler) commitModelCatalogTransaction(
 		)
 	}
 
+	var publicationComplete func(bool)
+	commit.publicationComplete = &publicationComplete
+	accepted := false
+	defer func() {
+		if publicationComplete != nil {
+			publicationComplete(accepted)
+		}
+	}()
 	var transactionErr error
 	if callback != nil {
 		transactionErr = invokeConfigCommitted(ctx, callback, commit)
@@ -168,7 +176,9 @@ func (h *Handler) commitModelCatalogTransaction(
 		transactionErr = transaction.CommitFiles()
 	}
 	if transactionErr == nil {
-		return transaction.Finish()
+		err := transaction.Finish()
+		accepted = err == nil
+		return err
 	}
 
 	rollbackErr := transaction.Rollback()

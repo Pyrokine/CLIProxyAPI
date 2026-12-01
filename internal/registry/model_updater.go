@@ -191,28 +191,42 @@ func periodicRefresh(ctx context.Context) {
 // tryPeriodicRefresh fetches models from remote, compares with the current
 // catalog, and notifies the registered callback if any provider changed.
 func tryPeriodicRefresh(ctx context.Context) {
-	_ = tryRefreshModels(ctx, "periodic model refresh")
+	_, _ = tryRefreshModels(ctx, "periodic model refresh")
 }
 
 // tryStartupRefresh fetches models from remote in the background during
 // process startup. It uses the same change detection as periodic refresh so
 // existing auth registrations can be updated after the callback is registered.
 func tryStartupRefresh(ctx context.Context) {
-	_ = tryRefreshModels(ctx, "startup model refresh")
+	_, _ = tryRefreshModels(ctx, "startup model refresh")
 }
 
-func tryRefreshModels(ctx context.Context, label string) error {
+func tryRefreshModels(ctx context.Context, label string) (string, error) {
+	unlock, err := generalCatalogRefreshGate.lock(ctx)
+	if err != nil {
+		return "", err
+	}
+	var changed []string
+	defer func() {
+		unlock()
+		if len(changed) > 0 {
+			notifyModelRefresh(changed)
+		}
+	}()
 	oldData := getModels()
 
 	parsed, url := fetchModelsFromRemote(ctx, oldData)
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	if parsed == nil {
 		log.Warnf("%s: fetch failed from all URLs, keeping current data", label)
 		updateCatalogMetaAfterRefresh("", "fetch failed from all URLs")
-		return fmt.Errorf("fetch failed from all URLs")
+		return "", fmt.Errorf("fetch failed from all URLs")
 	}
 
 	// Detect changes before updating store.
-	changed := detectChangedProviders(oldData, parsed)
+	changed = detectChangedProviders(oldData, parsed)
 
 	// Update store with new data regardless.
 	modelsCatalogStore.mu.Lock()
@@ -223,12 +237,10 @@ func tryRefreshModels(ctx context.Context, label string) error {
 
 	if len(changed) == 0 {
 		log.Infof("%s completed from %s, no changes detected", label, url)
-		return nil
+	} else {
+		log.Infof("%s completed from %s, changes detected for providers: %v", label, url, changed)
 	}
-
-	log.Infof("%s completed from %s, changes detected for providers: %v", label, url, changed)
-	notifyModelRefresh(changed)
-	return nil
+	return url, nil
 }
 
 func updateCatalogMetaAfterRefresh(source, errMsg string) {
@@ -260,9 +272,9 @@ func GetCatalogMeta() CatalogMeta {
 	return snapshot
 }
 
-// TriggerCatalogRefresh 同步刷新目录，返回当前元数据快照和本次发布结果
-func TriggerCatalogRefresh(ctx context.Context) (CatalogMeta, error) {
-	err := tryRefreshModels(ctx, "manual model refresh")
+// triggerCatalogRefresh 同步刷新目录，返回当前元数据快照和本次发布结果
+func triggerCatalogRefresh(ctx context.Context) (CatalogMeta, error) {
+	_, err := tryRefreshModels(ctx, "manual model refresh")
 	return GetCatalogMeta(), err
 }
 

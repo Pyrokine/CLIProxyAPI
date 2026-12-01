@@ -53,7 +53,8 @@ func TestCurrentModelReferencePricesAndMediaChannels(t *testing.T) {
 			t.Errorf("media model %s missing from %s inventory: %+v", id, channel, model)
 		}
 		price, exists := catalog.Price(id)
-		if !exists || price.Status != PriceStatusPartial || !price.RequestScoped || price.HasBaseTokenRates() || len(price.ModalityRates)+len(price.ChargeRates) == 0 {
+		if !exists || price.Status != PriceStatusPartial || !price.RequestScoped || price.HasBaseTokenRates() ||
+			len(price.ModalityRates)+len(price.ChargeRates) == 0 {
 			t.Errorf("specialized price %s = %+v", id, price)
 		}
 	}

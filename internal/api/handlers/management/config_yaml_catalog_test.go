@@ -20,7 +20,7 @@ import (
 func TestConfigYAMLCatalogReplacementUsesPreparedTransaction(t *testing.T) {
 	for _, mode := range []string{
 		"replace", "unchanged-conditional", "unchanged-replay", "empty", "null", "absent",
-		"callback-failure", "runtime-failure", "catalog-publication-failure",
+		"callback-failure", "runtime-failure", "catalog-publication-failure", "newer-config-callback-failure",
 	} {
 		t.Run(
 			mode, func(t *testing.T) {
@@ -28,7 +28,8 @@ func TestConfigYAMLCatalogReplacementUsesPreparedTransaction(t *testing.T) {
 				root := t.TempDir()
 				path := filepath.Join(root, "config.yaml")
 				original := []byte("# retain original formatting\nport: 8317\ndebug: false\n")
-				aliasBlock := "oauth-model-alias: {claude: [{name: catalog-model, alias: fresh-alias, force-mapping: true}]}\n"
+				aliasBlock := ("oauth-model-alias: {claude: [{name: catalog-model, alias: " +
+					"fresh-alias, force-mapping: true}]}\n")
 				switch mode {
 				case "replace":
 					original = append(original, strings.Replace(aliasBlock, "fresh-alias", "legacy-yaml-alias", 1)...)
@@ -68,10 +69,19 @@ func TestConfigYAMLCatalogReplacementUsesPreparedTransaction(t *testing.T) {
 				cfg := &config.Config{Port: 8317, OAuthModelAlias: doc.ToOAuthModelAlias()}
 				h := &Handler{cfg: cfg, configFilePath: path}
 				var commits []ConfigCommit
+				newer := []byte("# saved by the other editor\nport: 8319\n")
 				h.configCommitted = func(_ context.Context, commit ConfigCommit) error {
 					commits = append(commits, commit)
-					if commit.Config.Port == 8318 && mode == "callback-failure" {
-						return errors.New("synthetic callback failure")
+					if commit.Config.Port == 8318 {
+						switch mode {
+						case "callback-failure":
+							return errors.New("synthetic callback failure")
+						case "newer-config-callback-failure":
+							if err := os.WriteFile(path, newer, 0o600); err != nil {
+								return err
+							}
+							return errors.New("synthetic callback failure after external save")
+						}
 					}
 					if commit.Config.Port == 8318 && mode == "catalog-publication-failure" {
 						if err := os.Remove(modelcatalog.PreviousPath(path)); err != nil && !errors.Is(
@@ -142,10 +152,17 @@ func TestConfigYAMLCatalogReplacementUsesPreparedTransaction(t *testing.T) {
 					t.Fatal(err)
 				}
 				if failure {
-					if !bytes.Equal(stored, original) || !bytes.Equal(
+					wantConfig := original
+					if mode == "newer-config-callback-failure" {
+						wantConfig = newer
+					}
+					if !bytes.Equal(stored, wantConfig) || !bytes.Equal(
 						before, after,
 					) || h.configSnapshot().Port != 8317 {
-						t.Fatal("failed compound save did not restore exact config/catalog and published config")
+						t.Fatalf(
+							"failed compound save: want config %q, got %q; published port = %d",
+							wantConfig, stored, h.configSnapshot().Port,
+						)
 					}
 					if len(commits) != 2 || !commits[0].ModelCatalogPrepared || !commits[1].ModelCatalogPrepared {
 						t.Fatalf("rollback prepared commits=%+v", commits)

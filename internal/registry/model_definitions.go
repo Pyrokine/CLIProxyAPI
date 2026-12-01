@@ -35,8 +35,8 @@ func withCodexBuiltins(models []*ModelInfo) []*ModelInfo {
 	return upsertModelInfos(models, codexBuiltinImageModelInfos()...)
 }
 
-// CanonicalCodexImageModel returns the canonical ID for a built-in Codex image model.
-func CanonicalCodexImageModel(modelID string) string {
+// canonicalCodexImageModel returns the canonical ID for a built-in Codex image model.
+func canonicalCodexImageModel(modelID string) string {
 	modelID = strings.ToLower(strings.TrimSpace(modelID))
 	for _, candidate := range codexBuiltinImageModelIDs {
 		if modelID == candidate {
@@ -48,7 +48,7 @@ func CanonicalCodexImageModel(modelID string) string {
 
 // IsCodexImageModel reports whether modelID is a built-in Codex image model.
 func IsCodexImageModel(modelID string) bool {
-	return CanonicalCodexImageModel(modelID) != ""
+	return canonicalCodexImageModel(modelID) != ""
 }
 
 // CodexImageModelIDs returns all built-in Codex image model IDs.

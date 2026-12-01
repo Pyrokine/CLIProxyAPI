@@ -258,7 +258,7 @@ func (r *ModelRegistry) GetGeneration() uint64 {
 	return r.generation
 }
 
-// LookupModelInfo searches dynamic registry (provider-specific > global) then static definitions.
+// LookupModelInfo 在指定 Provider 的注册和静态目录中查询，未指定 Provider 时查询全局注册。
 func LookupModelInfo(modelID string, provider ...string) *ModelInfo {
 	modelID = strings.TrimSpace(modelID)
 	if modelID == "" {
@@ -1558,18 +1558,12 @@ func (r *ModelRegistry) getModelInfo(modelID, provider string) *ModelInfo {
 	r.mutex.RLock()
 	defer r.mutex.RUnlock()
 	if reg, ok := r.models[modelID]; ok && reg != nil {
-		// Try provider specific definition first
-		if provider != "" && reg.InfoByProvider != nil {
-			if reg.Providers != nil {
-				if count, ok := reg.Providers[provider]; ok && count > 0 {
-					if info, ok := reg.InfoByProvider[provider]; ok && info != nil {
-						return info
-					}
-				}
-			}
+		if provider == "" {
+			return reg.Info
 		}
-		// Fallback to global info (last registered)
-		return reg.Info
+		if reg.Providers[provider] > 0 {
+			return reg.InfoByProvider[provider]
+		}
 	}
 	return nil
 }
@@ -1665,11 +1659,18 @@ func (r *ModelRegistry) convertModelToMap(model *ModelInfo, handlerType string) 
 		if model.Description != "" {
 			result["description"] = model.Description
 		}
-		if model.InputTokenLimit > 0 {
-			result["inputTokenLimit"] = model.InputTokenLimit
+		inputLimit, outputLimit := model.InputTokenLimit, model.OutputTokenLimit
+		if inputLimit <= 0 {
+			inputLimit = model.ContextLength
 		}
-		if model.OutputTokenLimit > 0 {
-			result["outputTokenLimit"] = model.OutputTokenLimit
+		if outputLimit <= 0 {
+			outputLimit = model.MaxCompletionTokens
+		}
+		if inputLimit > 0 {
+			result["inputTokenLimit"] = inputLimit
+		}
+		if outputLimit > 0 {
+			result["outputTokenLimit"] = outputLimit
 		}
 		if len(model.SupportedGenerationMethods) > 0 {
 			result["supportedGenerationMethods"] = model.SupportedGenerationMethods

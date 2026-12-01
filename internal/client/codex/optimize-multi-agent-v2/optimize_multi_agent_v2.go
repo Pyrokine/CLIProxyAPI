@@ -371,18 +371,13 @@ func codexSpawnAgentModelsFromSources(
 	}
 
 	templates := make(map[string]map[string]any, len(catalog.Models))
-	var defaultTemplate map[string]any
 	for _, model := range catalog.Models {
 		modelID := mapString(model, "slug")
-		if modelID == "" {
-			continue
-		}
-		templates[modelID] = model
-		if modelID == "gpt-5.5" {
-			defaultTemplate = model
+		if modelID != "" {
+			templates[modelID] = model
 		}
 	}
-	if defaultTemplate == nil {
+	if len(templates) == 0 {
 		return nil
 	}
 
@@ -404,10 +399,10 @@ func codexSpawnAgentModelsFromSources(
 			continue
 		}
 
-		profile := codexSpawnAgentModelFromMetadata(modelID, defaultTemplate)
-		profile.id = modelID
-		profile.description = mapString(availableModel, "description")
-		profile.displayName = mapString(availableModel, "display_name")
+		profile := codexSpawnAgentModel{
+			id: modelID, description: mapString(availableModel, "description"),
+			displayName: mapString(availableModel, "display_name"),
+		}
 		if profile.displayName == "" {
 			profile.displayName = modelID
 		}
@@ -422,7 +417,6 @@ func codexSpawnAgentModelsFromSources(
 		if profile.description == "" {
 			profile.description = modelID
 		}
-		profile.serviceTiers = nil
 		synthesizedModels = append(synthesizedModels, profile)
 	}
 

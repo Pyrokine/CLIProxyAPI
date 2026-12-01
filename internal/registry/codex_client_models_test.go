@@ -36,7 +36,7 @@ func TestLoadCodexClientModelsRejectsInvalidWithoutReplacing(t *testing.T) {
 		},
 	)
 
-	valid := testCodexClientCatalog(t, testCodexClientModel("gpt-5.5", 1))
+	valid := testCodexClientCatalog(t, testCodexClientModel("live-only-model", 1))
 	changed, err := loadCodexClientModelsFromBytes(valid, "test")
 	if err != nil {
 		t.Fatalf("load valid catalog: %v", err)

@@ -13,8 +13,8 @@ func TestCodexConfigurationUpdateCapability(t *testing.T) {
 		capable []string
 	}{
 		{name: "free", models: GetCodexFreeModels, capable: []string{"gpt-6-luna"}},
-		{name: "team", models: GetCodexTeamModels, capable: []string{"gpt-6-astra", "gpt-6-sol", "gpt-6-luna"}},
-		{name: "plus", models: GetCodexPlusModels, capable: []string{"gpt-6-astra", "gpt-6-sol", "gpt-6-luna"}},
+		{name: "team", models: getCodexTeamModels, capable: []string{"gpt-6-astra", "gpt-6-sol", "gpt-6-luna"}},
+		{name: "plus", models: getCodexPlusModels, capable: []string{"gpt-6-astra", "gpt-6-sol", "gpt-6-luna"}},
 		{name: "pro", models: GetCodexProModels, capable: []string{"gpt-6-astra", "gpt-6-sol", "gpt-6-luna"}},
 	} {
 		t.Run(
@@ -31,14 +31,11 @@ func TestCodexConfigurationUpdateCapability(t *testing.T) {
 						t.Errorf("%s is missing", id)
 						continue
 					}
-					want := true
-					if info.SupportConfigurationUpdate != want {
-						t.Errorf("%s configuration_update = %v, want %v", id, info.SupportConfigurationUpdate, want)
+					if !info.SupportConfigurationUpdate {
+						t.Errorf("%s configuration_update is false, want true", id)
 					}
-					if cloned := cloneModelInfo(info); cloned.SupportConfigurationUpdate != want {
-						t.Errorf(
-							"%s clone configuration_update = %v, want %v", id, cloned.SupportConfigurationUpdate, want,
-						)
+					if cloned := cloneModelInfo(info); !cloned.SupportConfigurationUpdate {
+						t.Errorf("%s clone configuration_update is false, want true", id)
 					}
 					raw, err := json.Marshal(info)
 					if err != nil {

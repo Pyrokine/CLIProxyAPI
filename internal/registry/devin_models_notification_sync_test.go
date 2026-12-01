@@ -1,7 +1,6 @@
 package registry
 
 import (
-	"context"
 	"net/http"
 	"reflect"
 	"testing"
@@ -59,10 +58,16 @@ func TestDevinRefreshNotifiesOnlyWhenCatalogChanges(t *testing.T) {
 	defer invalid.Close()
 
 	devinModelsURLs = []string{valid.URL}
-	tryRefreshDevinModels(context.Background(), "test")
-	tryRefreshDevinModels(context.Background(), "test")
+	if _, err := tryRefreshDevinModels(t.Context(), "test"); err != nil {
+		t.Fatalf("refresh valid Devin catalog: %v", err)
+	}
+	if _, err := tryRefreshDevinModels(t.Context(), "test"); err != nil {
+		t.Fatalf("refresh unchanged Devin catalog: %v", err)
+	}
 	devinModelsURLs = []string{invalid.URL}
-	tryRefreshDevinModels(context.Background(), "test")
+	if _, err := tryRefreshDevinModels(t.Context(), "test"); err == nil {
+		t.Fatal("refresh accepted an invalid Devin catalog")
+	}
 	if !reflect.DeepEqual(notifications, [][]string{{"devin"}}) {
 		t.Fatalf("refresh notifications = %v, want one Devin change", notifications)
 	}

@@ -97,7 +97,9 @@ func (h *Handler) PutModelCatalog(c *gin.Context) {
 			for i := range body.Models {
 				model := &body.Models[i]
 				if model.Price != nil {
-					if err := validateModelPriceEntries(map[string]modelPriceEntry{model.Name: *model.Price}); err != nil {
+					if err := validateModelPriceEntries(
+						map[string]modelPriceEntry{model.Name: *model.Price},
+					); err != nil {
 						return newConfigMutationError(http.StatusBadRequest, err.Error())
 					}
 				}

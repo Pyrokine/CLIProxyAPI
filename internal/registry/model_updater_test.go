@@ -171,6 +171,9 @@ func TestMetaModelCatalogAndProviderLookup(t *testing.T) {
 		}
 	}
 	contributor := LookupStaticModelInfoByChannel("muse-spark-1.3-contributor", "meta")
+	if contributor == nil {
+		t.Fatal("Meta catalog is missing muse-spark-1.3-contributor")
+	}
 	if contributor.Thinking == nil || slices.Contains(contributor.Thinking.Levels, "max") {
 		t.Fatalf("Contributor reasoning levels = %+v", contributor.Thinking)
 	}

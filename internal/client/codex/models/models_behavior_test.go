@@ -365,6 +365,35 @@ func TestLoadCodexClientModelTemplatesRefreshesOnRevision(t *testing.T) {
 	if got := stringModelValue(templates["gpt-5.5"], "display_name"); got != "Second" {
 		t.Fatalf("cached display_name = %q, want Second", got)
 	}
+
+	withoutDefault := []byte(
+		(`{"models":[{"slug":"live-model","display_name":"Live model","priority":1,"input_modalities":["TEXT",` +
+			`"audio"],"supports_image_detail_original":true}]}`),
+	)
+	revision := registry.GetCodexClientModelsRevision()
+	_, defaultTemplate, err = loadCodexClientModelTemplatesSnapshot(withoutDefault, revision)
+	if err != nil || stringModelValue(defaultTemplate, "slug") != registry.CodexClientDefaultTemplateSlug {
+		t.Fatalf("built-in default template not available: %v", err)
+	}
+	response := BuildResponse([]map[string]any{{"id": "custom-model"}, {"id": "live-model"}}, nil, false)
+	models := response["models"].([]map[string]any)
+	if len(models) != 2 || models[0]["slug"] != "live-model" || models[0]["display_name"] != "Live model" ||
+		models[1]["slug"] != "custom-model" ||
+		models[1]["minimal_client_version"] != defaultTemplate["minimal_client_version"] {
+		t.Fatalf("response models = %#v, want live entry followed by compatible custom entry", models)
+	}
+	assertCodexClientModalities(t, models[0], []string{"text"})
+	if _, exists := models[0]["supports_image_detail_original"]; exists {
+		t.Fatal("text-only inherited input advertised original image detail")
+	}
+	custom := models[1]
+	if custom["visibility"] != "list" || custom["supported_in_api"] != true || custom["tool_mode"] != "direct" ||
+		custom["use_responses_lite"] != false {
+		t.Fatal("custom fallback fields do not describe the available direct API route")
+	}
+	if models := BuildResponse(nil, nil, false)["models"].([]map[string]any); len(models) != 0 {
+		t.Fatal("template is listed without an available model")
+	}
 }
 
 func TestApplyCodexClientModelMetadataPreservesMultiAgentVersionWhenDisabled(t *testing.T) {
@@ -1048,6 +1077,10 @@ func TestCodexClientModelsResponse_MixedProvidersRestrictProtocolCapabilities(t 
 				}
 				if got, _ := entry["prefer_websockets"].(bool); got {
 					t.Errorf("prefer_websockets = %v, want false for mixed provider", got)
+				}
+				if entry["tool_mode"] != "direct" || entry["use_responses_lite"] != false ||
+					entry["supports_reasoning_effort_updates"] != false {
+					t.Fatal("mixed routes advertised a native Codex request mode")
 				}
 				for _, field := range []string{"apply_patch_tool_type", "upgrade", "availability_nux"} {
 					value, exists := entry[field]

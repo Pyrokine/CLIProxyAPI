@@ -10,6 +10,9 @@ import (
 	"testing"
 
 	codexauth "github.com/Pyrokine/CLIProxyAPI/v6/internal/auth/codex"
+	clientmodels "github.com/Pyrokine/CLIProxyAPI/v6/internal/client/codex/models"
+	"github.com/Pyrokine/CLIProxyAPI/v6/internal/registry"
+	"github.com/Pyrokine/CLIProxyAPI/v6/internal/util"
 	coreauth "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/auth"
 )
 
@@ -117,6 +120,48 @@ func TestFetchModelsUses159MetadataAndFakeTransport(t *testing.T) {
 	}
 }
 
+func TestFetchModelsPreservesUpstreamModelIdentity(t *testing.T) {
+	const required = `,"description":"Fixture model","base_instructions":"Help with code.",` +
+		`"minimal_client_version":"0.124.0","default_reasoning_level":"medium",` +
+		`"supported_reasoning_levels":[{"effort":"medium"}],"context_window":16384,` +
+		`"max_context_window":16384,"priority":1`
+	const reported = `{"slug":"gpt-fixture","display_name":"Observed model","visibility":"list",` +
+		`"supported_in_api":true,"service_tiers":[{"id":"priority"}],"tool_mode":"code_mode_only",` +
+		`"use_responses_lite":true,"supports_reasoning_effort_updates":true,"future_limit":9007199254740993` +
+		required + `}`
+	const hidden = `,{"slug":"gpt-5.5","visibility":"hide","display_name":"Original title"` + required + `}`
+	for _, baseline := range []string{"", hidden} {
+		fixture := `{"models":[` + reported + baseline + `],"unknown":{"enabled":true}}`
+		client := &http.Client{
+			Transport: roundTripFunc(
+				func(*http.Request) (*http.Response, error) {
+					return response(http.StatusOK, fixture), nil
+				},
+			),
+		}
+		wantCount := 1
+		if baseline != "" {
+			wantCount = 2
+		}
+		body, count, err := fetchModelsWithClient(
+			t.Context(), nil, "synthetic-test-access", defaultClientVersion, client,
+		)
+		if err != nil || count != wantCount || string(body) != fixture {
+			t.Fatalf("export modified the provider catalog: count=%d error=%v", count, err)
+		}
+		if err = registry.ValidateCodexClientModelsJSON(body); err != nil {
+			t.Fatalf("exported provider catalog failed the serving validator: %v", err)
+		}
+	}
+
+	const localID = "synthetic-local-model"
+	available := []map[string]any{{"id": localID}}
+	public, ok := clientmodels.BuildResponse(available, nil, false)["models"].([]map[string]any)
+	if !ok || len(public) != 1 || public[0]["slug"] != localID {
+		t.Fatalf("public catalog did not preserve model availability: %v", public)
+	}
+}
+
 func TestFetchModelsRejectsCredentialMaterialInOutput(t *testing.T) {
 	const accessToken = "codex-secret-token-for-test"
 	client := &http.Client{
@@ -172,6 +217,26 @@ func TestFetchModelsRedactsTransportAndStatusFailures(t *testing.T) {
 		t.Fatal("status error = nil")
 	} else if strings.Contains(err.Error(), accessToken) {
 		t.Fatalf("status error leaked access token: %q", err)
+	}
+}
+
+func TestCatalogFetchStopsRedirect(t *testing.T) {
+	calls := 0
+	ctx := util.WithRoundTripper(
+		t.Context(), roundTripFunc(
+			func(request *http.Request) (*http.Response, error) {
+				calls++
+				if request.URL.Host != "chatgpt.com" {
+					t.Fatal("catalog request followed a redirect")
+				}
+				redirect := response(http.StatusTemporaryRedirect, "")
+				redirect.Header.Set("Location", "https://untrusted.invalid/models")
+				return redirect, nil
+			},
+		),
+	)
+	if _, _, err := fetchModels(ctx, nil, "synthetic-models-access", defaultClientVersion); err == nil || calls != 1 {
+		t.Fatalf("unexpected redirect result: calls=%d error=%v", calls, err)
 	}
 }
 

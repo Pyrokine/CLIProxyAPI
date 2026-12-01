@@ -2,6 +2,7 @@ package registry
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"sync"
@@ -35,7 +36,11 @@ func StartCodexClientModelsUpdater(ctx context.Context, refreshHours int) {
 }
 
 func runCodexClientModelsUpdater(ctx context.Context, interval time.Duration) {
-	tryRefreshCodexClientModels(ctx, "startup Codex client model refresh")
+	if _, err := tryRefreshCodexClientModels(
+		ctx, "startup Codex client model refresh",
+	); err != nil && ctx.Err() != nil {
+		return
+	}
 
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
@@ -45,28 +50,41 @@ func runCodexClientModelsUpdater(ctx context.Context, interval time.Duration) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			tryRefreshCodexClientModels(ctx, "periodic Codex client model refresh")
+			if _, err := tryRefreshCodexClientModels(
+				ctx, "periodic Codex client model refresh",
+			); err != nil && ctx.Err() != nil {
+				return
+			}
 		}
 	}
 }
 
-func tryRefreshCodexClientModels(ctx context.Context, label string) {
+func tryRefreshCodexClientModels(ctx context.Context, label string) (string, error) {
+	unlock, err := codexCatalogRefreshGate.lock(ctx)
+	if err != nil {
+		return "", err
+	}
+	defer unlock()
 	data, sourceURL := fetchCodexClientModelsFromRemote(ctx)
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	if data == nil {
 		log.Warnf("%s: fetch failed from all URLs, keeping current data", label)
-		return
+		return "", errors.New("the Codex client model catalog unavailable")
 	}
 
 	changed, err := loadCodexClientModelsFromBytes(data, sourceURL)
 	if err != nil {
 		log.Warnf("%s: fetched catalog rejected, keeping current data: %v", label, err)
-		return
+		return "", err
 	}
 	if !changed {
 		log.Infof("%s completed from %s, no changes detected", label, sourceURL)
-		return
+		return sourceURL, nil
 	}
 	log.Infof("%s completed from %s, catalog updated", label, sourceURL)
+	return sourceURL, nil
 }
 
 func fetchCodexClientModelsFromRemote(ctx context.Context) ([]byte, string) {

@@ -1,4 +1,5 @@
 // Command fetch_devin_models fetches and aggregates Devin model catalogs for offline inspection.
+// The aggregate groups SWE-2 Lightning by model and lists its efforts; --raw keeps each upstream UID.
 //
 // Usage:
 //
@@ -37,6 +38,7 @@ import (
 const (
 	devinGetCliModelConfigsPath = "/exa.api_server_pb.ApiServerService/GetCliModelConfigs"
 	devinDefaultUserAgent       = "connect-go/1.19.1 (go1.25.0)"
+	devinLightningID            = "swe-2-lightning"
 )
 
 func init() {
@@ -535,6 +537,14 @@ func formatRawModels(raw []rawDevinModel) []devinModelJSON {
 }
 
 func splitDevinUID(uid string) (string, string) {
+	if middle, ok := strings.CutPrefix(strings.ToLower(uid), "swe-2-"); ok {
+		if level, ok := strings.CutSuffix(middle, "-lightning"); ok {
+			wireUID, model, err := helps.ResolveDevinChatModel(uid, "", 0)
+			if err == nil && model != nil && model.ID == "devin/"+devinLightningID && strings.EqualFold(wireUID, uid) {
+				return devinLightningID, level
+			}
+		}
+	}
 	if uid == "swe-1-6-slow" {
 		return uid, ""
 	}
@@ -608,7 +618,7 @@ func aggregateModels(raw []rawDevinModel) []devinModelJSON {
 			}
 			entry = &aggregateEntry{
 				baseID:        baseID,
-				displayName:   cleanDisplayName(source.Label),
+				displayName:   cleanDisplayName(baseID, source.Label),
 				vendorID:      source.VendorID,
 				contextLength: source.ContextLength,
 				multimodal:    source.Multimodal,
@@ -618,14 +628,14 @@ func aggregateModels(raw []rawDevinModel) []devinModelJSON {
 		}
 		if baseID == source.UID {
 			if source.Label != "" {
-				entry.displayName = cleanDisplayName(source.Label)
+				entry.displayName = cleanDisplayName(baseID, source.Label)
 			}
 			if source.VendorID != 0 {
 				entry.vendorID = source.VendorID
 			}
 		}
 		if entry.displayName == "" {
-			entry.displayName = cleanDisplayName(source.Label)
+			entry.displayName = cleanDisplayName(baseID, source.Label)
 		}
 		if entry.vendorID == 0 && source.VendorID != 0 {
 			entry.vendorID = source.VendorID
@@ -679,9 +689,14 @@ func aggregateModels(raw []rawDevinModel) []devinModelJSON {
 	return models
 }
 
-func cleanDisplayName(label string) string {
+func cleanDisplayName(id, label string) string {
 	name := strings.TrimSpace(label)
+	lightning := id == devinLightningID
 	for {
+		if lightning && strings.HasSuffix(strings.ToLower(name), " lightning") {
+			name = strings.TrimSpace(name[:len(name)-len(" Lightning")])
+			continue
+		}
 		changed := false
 		for _, suffix := range []string{
 			" Low Thinking Fast", " Medium Thinking Fast", " High Thinking Fast",
@@ -699,6 +714,9 @@ func cleanDisplayName(label string) string {
 			}
 		}
 		if !changed {
+			if lightning && name != "" {
+				return name + " Lightning"
+			}
 			return name
 		}
 	}

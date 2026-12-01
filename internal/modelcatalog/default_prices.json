@@ -3699,7 +3699,7 @@
       "suggested_fields 的输入/缓存率针对 text/image/video；audio 费率在原始表单列",
       "Input price: $0.50 (text / image / video); $1.00 (audio)",
       "Output price (including thinking tokens): $3.00",
-      "Context caching price: $0.05 (text / image / video); $0.10 (audio); $1.00 / 1,000,000 tokens per hour (storage price)"
+"Context caching price: $0.05 (text / image / video); $0.10 (audio); $1.00 / 1,000,000 tokens per hour (storage price)"
     ],
     "request_scoped": true,
     "coverage_gaps": [
@@ -4265,7 +4265,7 @@
       "2026-12-01 API 自动路由及计费目标发生变化；不将旧率延续到该日期以后",
       "Input price: $0.30 (text / image / video); $1.00 (audio)",
       "Output price (including thinking tokens): $2.50",
-      "Context caching price: $0.03 (text / image / video); $0.1 (audio); $1.00 / 1,000,000 tokens per hour (storage price)"
+"Context caching price: $0.03 (text / image / video); $0.1 (audio); $1.00 / 1,000,000 tokens per hour (storage price)"
     ],
     "request_scoped": true,
     "coverage_gaps": [
@@ -4449,7 +4449,7 @@
       "suggested_fields 的输入/缓存率针对 text/image/video；audio 费率在原始表单列",
       "Input price (text, image, video): $0.10 (text / image / video); $0.30 (audio)",
       "Output price (including thinking tokens): $0.40",
-      "Context caching price: $0.01 (text / image / video); $0.03 (audio); $1.00 / 1,000,000 tokens per hour (storage price)"
+"Context caching price: $0.01 (text / image / video); $0.03 (audio); $1.00 / 1,000,000 tokens per hour (storage price)"
     ],
     "request_scoped": true,
     "coverage_gaps": [
@@ -4847,7 +4847,7 @@
     "checked_at": "2026-11-18",
     "source": "https://cloud.google.com/model-garden/pricing",
     "limitations": [
-      "Vertex AI image-generation reference: USD 0.04 per generated image; this price schema has no per-image billing unit.",
+"Vertex AI image-generation reference: USD 0.04 per generated image; this price schema has no per-image billing unit.",
       "Exact model ID: https://docs.cloud.google.com/vertex-ai/generative-ai/docs/models/imagen/4-0-generate; endpoint discontinued on 2026-06-30.",
       "The pricing table specifies no region, service tier or rate-effective period. The endpoint discontinuation date is recorded separately from rate-effective boundaries.",
       "价表没有价格生效期、区域或 Batch 档位，保持未知；端点退役日期单独记录",
@@ -4880,7 +4880,7 @@
     "checked_at": "2026-11-18",
     "source": "https://cloud.google.com/model-garden/pricing",
     "limitations": [
-      "Vertex AI image-generation reference: USD 0.06 per generated image; this price schema has no per-image billing unit.",
+"Vertex AI image-generation reference: USD 0.06 per generated image; this price schema has no per-image billing unit.",
       "Exact model ID: https://docs.cloud.google.com/vertex-ai/generative-ai/docs/models/imagen/4-0-generate; endpoint discontinued on 2026-06-30.",
       "The pricing table specifies no region, service tier or rate-effective period. The endpoint discontinuation date is recorded separately from rate-effective boundaries.",
       "价表没有价格生效期、区域或 Batch 档位，保持未知；端点退役日期单独记录",
@@ -4913,7 +4913,7 @@
     "checked_at": "2026-11-18",
     "source": "https://cloud.google.com/model-garden/pricing",
     "limitations": [
-      "Vertex AI image-generation reference: USD 0.02 per generated image; this price schema has no per-image billing unit.",
+"Vertex AI image-generation reference: USD 0.02 per generated image; this price schema has no per-image billing unit.",
       "Exact model ID: https://docs.cloud.google.com/vertex-ai/generative-ai/docs/models/imagen/4-0-generate; endpoint discontinued on 2026-06-30.",
       "The pricing table specifies no region, service tier or rate-effective period. The endpoint discontinuation date is recorded separately from rate-effective boundaries.",
       "价表没有价格生效期、区域或 Batch 档位，保持未知；端点退役日期单独记录",
@@ -4946,7 +4946,7 @@
     "checked_at": "2026-11-18",
     "source": "https://cloud.google.com/model-garden/pricing",
     "limitations": [
-      "Vertex AI image-generation reference: USD 0.04 per generated image; this price schema has no per-image billing unit.",
+"Vertex AI image-generation reference: USD 0.04 per generated image; this price schema has no per-image billing unit.",
       "Exact model ID: https://docs.cloud.google.com/vertex-ai/generative-ai/docs/models/imagen/3-0-generate; endpoint discontinued on 2026-06-30.",
       "The pricing table specifies no region, service tier or rate-effective period. The endpoint discontinuation date is recorded separately from rate-effective boundaries.",
       "价表没有价格生效期、区域或 Batch 档位，保持未知；端点退役日期单独记录",
@@ -4979,7 +4979,7 @@
     "checked_at": "2026-11-18",
     "source": "https://cloud.google.com/model-garden/pricing",
     "limitations": [
-      "Vertex AI image-generation reference: USD 0.02 per generated image; this price schema has no per-image billing unit.",
+"Vertex AI image-generation reference: USD 0.02 per generated image; this price schema has no per-image billing unit.",
       "Exact model ID: https://docs.cloud.google.com/vertex-ai/generative-ai/docs/models/imagen/3-0-generate; endpoint discontinued on 2026-06-30.",
       "The pricing table specifies no region, service tier or rate-effective period. The endpoint discontinuation date is recorded separately from rate-effective boundaries.",
       "价表没有价格生效期、区域或 Batch 档位，保持未知；端点退役日期单独记录",
@@ -5671,7 +5671,7 @@
       "suggested_fields 的输入/缓存率针对 text/image/video；audio 费率在原始表单列",
       "Input price: $0.25 (text / image / video); $0.50 (audio)",
       "Output price (including thinking tokens): $1.50",
-      "Context caching price: $0.025 (text / image / video); $0.05 (audio); $1.00 / 1,000,000 tokens per hour (storage price)"
+"Context caching price: $0.025 (text / image / video); $0.05 (audio); $1.00 / 1,000,000 tokens per hour (storage price)"
     ],
     "request_scoped": true,
     "coverage_gaps": [
@@ -11837,6 +11837,14 @@
         "source": "https://developers.openai.com/api/docs/pricing"
       }
     ]
+  },
+  "gpt-6-chat-thinking": {
+    "status": "unpriced",
+    "checked_at": "2026-11-25",
+    "currency": "USD",
+    "region": "global",
+    "unpriced_reason": "固定上游目录列出此型号，未提供该精确 ID 的价格",
+    "source": "https://github.com/router-for-me/CLIProxyAPI/commit/c1842be2111065160ea7768ffb9a3f71b17b890d"
   },
   "gpt-6.2-sol": {
     "prompt": 2.0,

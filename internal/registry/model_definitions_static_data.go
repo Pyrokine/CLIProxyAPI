@@ -50,8 +50,8 @@ func GetCodexFreeModels() []*ModelInfo {
 	)
 }
 
-// GetCodexTeamModels returns the Codex team-plan model definitions.
-func GetCodexTeamModels() []*ModelInfo {
+// getCodexTeamModels returns the Codex team-plan model definitions.
+func getCodexTeamModels() []*ModelInfo {
 	if dynamic := getCodexModels(func(data *staticModelsJSON) []*ModelInfo { return data.CodexTeam }); len(
 		dynamic,
 	) > 0 {
@@ -60,8 +60,8 @@ func GetCodexTeamModels() []*ModelInfo {
 	return getEmbeddedOpenAIModels()
 }
 
-// GetCodexPlusModels returns the Codex plus-plan model definitions.
-func GetCodexPlusModels() []*ModelInfo {
+// getCodexPlusModels returns the Codex plus-plan model definitions.
+func getCodexPlusModels() []*ModelInfo {
 	if dynamic := getCodexModels(func(data *staticModelsJSON) []*ModelInfo { return data.CodexPlus }); len(
 		dynamic,
 	) > 0 {
@@ -86,9 +86,9 @@ func GetCodexModelsForPlan(plan string, apiKey bool) []*ModelInfo {
 	case "free":
 		return GetCodexFreeModels()
 	case "team", "business", "go":
-		return GetCodexTeamModels()
+		return getCodexTeamModels()
 	case "plus":
-		return GetCodexPlusModels()
+		return getCodexPlusModels()
 	case "pro":
 		return GetCodexProModels()
 	case "promax":

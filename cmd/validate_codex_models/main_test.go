@@ -53,7 +53,7 @@ func TestValidateCodexModelsCLI(t *testing.T) {
 		{name: "empty", data: []byte(`{"models":[]}`), exit: 1, stderr: "has no models"},
 		{name: "duplicate", data: duplicate, exit: 1, stderr: "duplicate slug"},
 		{name: "missing-field", data: missingField, exit: 1, stderr: `field "base_instructions"`},
-		{name: "missing-default", data: missingDefault, exit: 1, stderr: "missing default template"},
+		{name: "catalog with its own model set", data: missingDefault},
 		{
 			name: "missing-file", args: []string{"--file", filepath.Join(dir, "missing.json")}, exit: 1,
 			stderr: "error: read",

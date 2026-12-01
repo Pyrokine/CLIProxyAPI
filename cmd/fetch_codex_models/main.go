@@ -1,4 +1,6 @@
 // Command fetch_codex_models fetches the official Codex client model catalog for offline inspection.
+// The export preserves upstream model identities and remains separate from the catalog served by CPA.
+// A needed OAuth rotation must pass the credential version check before the command fetches models.
 //
 // Usage:
 //
@@ -8,6 +10,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -20,6 +23,7 @@ import (
 	"strings"
 	"time"
 
+	authfile "github.com/Pyrokine/CLIProxyAPI/v6/internal/auth"
 	codexauth "github.com/Pyrokine/CLIProxyAPI/v6/internal/auth/codex"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/config"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/logging"
@@ -208,10 +212,24 @@ func ensureAccessToken(
 		return "", false, errors.New("missing access_token and refresh_token")
 	}
 
-	refreshConfig := &config.Config{}
-	refreshConfig.ProxyURL = auth.ProxyURL
-	service := codexauth.NewAuth(refreshConfig)
-	tokenData, err := service.RefreshTokensWithRetry(ctx, refreshToken, 3)
+	path := auth.Attributes[coreauth.AttributePath]
+	if !filepath.IsAbs(path) || auth.AuthSourceKind() != coreauth.AuthSourceFile || coreauth.IsPluginVirtualAuth(auth) {
+		return "", false, errors.New("the Codex refresh requires a file-backed credential")
+	}
+	client, err := codexHTTPClient(ctx, auth)
+	if err != nil {
+		return "", false, err
+	}
+	unlock := authfile.LockFileMutation(path)
+	err = checkCodexCredentialVersion(auth, path)
+	unlock()
+	if err != nil {
+		return "", false, err
+	}
+
+	service := codexauth.NewAuth(nil, client)
+	journalCtx := store.WithCodexRefreshJournal(ctx, auth)
+	tokenData, err := service.RefreshTokensWithRetry(journalCtx, refreshToken, 3)
 	if err != nil {
 		return "", false, err
 	}
@@ -219,29 +237,52 @@ func ensureAccessToken(
 		return "", false, errors.New("refresh response did not include access_token")
 	}
 
-	if auth.Metadata == nil {
-		auth.Metadata = make(map[string]any)
+	updated := auth.Clone()
+	if tokenData.IDToken != "" {
+		updated.Metadata["id_token"] = tokenData.IDToken
 	}
-	auth.Metadata["id_token"] = tokenData.IDToken
-	auth.Metadata["access_token"] = tokenData.AccessToken
+	updated.Metadata["access_token"] = tokenData.AccessToken
 	if tokenData.RefreshToken != "" {
-		auth.Metadata["refresh_token"] = tokenData.RefreshToken
+		updated.Metadata["refresh_token"] = tokenData.RefreshToken
 	}
 	if tokenData.AccountID != "" {
-		auth.Metadata["account_id"] = tokenData.AccountID
+		updated.Metadata["account_id"] = tokenData.AccountID
 	}
 	if tokenData.Email != "" {
-		auth.Metadata["email"] = tokenData.Email
+		updated.Metadata["email"] = tokenData.Email
 	}
-	auth.Metadata["expired"] = tokenData.Expire
-	auth.Metadata["type"] = "codex"
-	auth.Metadata["last_refresh"] = time.Now().Format(time.RFC3339)
-	applyRefreshedCodexPlan(auth, tokenData)
+	updated.Metadata["expired"] = tokenData.Expire
+	updated.Metadata["type"] = "codex"
+	updated.Metadata["last_refresh"] = time.Now().Format(time.RFC3339)
+	applyRefreshedCodexPlan(updated, tokenData)
 
-	if _, errSave := store.Save(ctx, auth); errSave != nil {
-		return "", false, fmt.Errorf("save refreshed auth: %w", errSave)
+	commitCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	defer cancel()
+	unlock = authfile.LockFileMutation(path)
+	defer unlock()
+	if err = checkCodexCredentialVersion(auth, path); err != nil {
+		return "", false, err
 	}
+	if _, err = store.Save(commitCtx, updated); err != nil {
+		return "", false, fmt.Errorf("save refreshed auth: %w", err)
+	}
+	*auth = *updated
 	return tokenData.AccessToken, true, nil
+}
+
+func checkCodexCredentialVersion(auth *coreauth.Auth, path string) error {
+	info, err := os.Lstat(path)
+	if err != nil || !info.Mode().IsRegular() {
+		return errors.New("the Codex credential file is missing or not a regular file")
+	}
+	version, err := coreauth.ReadPersistedVersion(path)
+	if err != nil {
+		return errors.New("cannot read the persisted Codex credential version")
+	}
+	if hex.EncodeToString(version.SHA256[:]) != auth.Attributes[coreauth.PersistedSHA256Attribute] {
+		return errors.New("the Codex credential file changed; reload it before continuing")
+	}
+	return nil
 }
 
 func applyRefreshedCodexPlan(auth *coreauth.Auth, tokenData *codexauth.TokenData) {
@@ -267,23 +308,29 @@ func fetchModels(
 	accessToken string,
 	clientVersion string,
 ) ([]byte, int, error) {
-	client, err := codexHTTPClient(auth)
+	client, err := codexHTTPClient(ctx, auth)
 	if err != nil {
 		return nil, 0, err
 	}
 	return fetchModelsWithClient(ctx, auth, accessToken, clientVersion, client)
 }
 
-func codexHTTPClient(auth *coreauth.Auth) (*http.Client, error) {
-	client := &http.Client{Timeout: 30 * time.Second}
-	if auth == nil || strings.TrimSpace(auth.ProxyURL) == "" {
-		return client, nil
+func codexHTTPClient(ctx context.Context, auth *coreauth.Auth) (*http.Client, error) {
+	client := &http.Client{
+		Timeout: 30 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
 	}
-	transport, _, err := proxyutil.BuildHTTPTransport(auth.ProxyURL)
-	if err != nil {
-		return nil, fmt.Errorf("build auth proxy transport: %w", err)
+	if auth != nil && strings.TrimSpace(auth.ProxyURL) != "" {
+		transport, _, err := proxyutil.BuildHTTPTransport(auth.ProxyURL)
+		if err != nil {
+			return nil, fmt.Errorf("build auth proxy transport: %w", err)
+		}
+		client.Transport = transport
+	} else if transport, ok := util.RoundTripperValue(ctx).(http.RoundTripper); ok {
+		client.Transport = transport
 	}
-	client.Transport = transport
 	return client, nil
 }
 
@@ -331,6 +378,7 @@ func fetchModelsWithClient(
 	if containsCredentialMaterial(body, credentialSecrets(auth, accessToken)) {
 		return nil, 0, errors.New("models response contains credential material")
 	}
+	// Keep account visibility and model identities as reported by the provider.
 	count, err := countModels(body)
 	if err != nil {
 		return nil, 0, err

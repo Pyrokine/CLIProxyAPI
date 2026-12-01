@@ -224,6 +224,79 @@ func TestAggregateDevinModelsPreservesEffortsAndGrokOwner(t *testing.T) {
 	t.Fatal("raw Grok model missing")
 }
 
+func TestDevinLightningCatalogRoundTrip(t *testing.T) {
+	levels := []string{"medium", "high", "max"}
+	labels := []string{"SWE-2 Medium Lightning", "SWE-2 Lightning High", "SWE-2 Max Thinking Lightning"}
+	sources := []rawDevinModel{{UID: "swe-2-flash-medium", Label: "SWE-2 Flash Medium", VendorID: 1}}
+	for i, level := range levels {
+		uid, model, err := helps.ResolveDevinChatModel("devin/"+devinLightningID, level, 0)
+		if err != nil || uid != "swe-2-"+level+"-lightning" || model == nil || model.ID != "devin/"+devinLightningID {
+			t.Fatalf("runtime Lightning lookup for %s = %q, %v", level, uid, err)
+		}
+		if level == "max" {
+			uid = strings.ToUpper(uid)
+		}
+		sources = append(
+			sources, rawDevinModel{
+				UID: uid, Label: labels[i], ContextLength: 262144, Multimodal: true, VendorID: 1,
+			},
+		)
+	}
+	const fixtureSession = "synthetic-lightning-session"
+	account := devinAuth("synthetic.json", fixtureSession, "synthetic-seed", false)
+	credentials, err := enabledDevinCredentials([]*coreauth.Auth{account})
+	if err != nil || len(credentials) != 1 {
+		t.Fatalf("credential selection: %v", err)
+	}
+	client := &http.Client{
+		Transport: roundTripFunc(
+			func(request *http.Request) (*http.Response, error) {
+				wantAuth := "Basic " + fixtureSession + "-" + fixtureSession
+				if request.URL.Path != devinGetCliModelConfigsPath || request.Header.Get("Authorization") != wantAuth {
+					t.Fatal("unexpected catalog request")
+				}
+				return response(http.StatusOK, devinFixture(sources...)), nil
+			},
+		),
+	}
+	fetched, err := fetchRawDevinModels(t.Context(), credentials[0], client)
+	if err != nil {
+		t.Fatal(err)
+	}
+	models := aggregateModels(fetched)
+	if len(models) != 2 || models[0].ID != "swe-2-flash" || models[0].DisplayName != "SWE-2 Flash" {
+		t.Fatalf("unexpected aggregated model list: %+v", models)
+	}
+	lightning := models[1]
+	if lightning.ID != devinLightningID || lightning.DisplayName != "SWE-2 Lightning" ||
+		lightning.MaxCompletionTokens != helps.DevinDefaultMaxTokens || lightning.ContextLength != 262144 ||
+		lightning.Thinking == nil || !reflect.DeepEqual(lightning.Thinking.Levels, levels) {
+		t.Fatalf("unexpected Lightning list entry: %+v", lightning)
+	}
+	byUID := make(map[string]string)
+	for _, entry := range formatRawModels(fetched) {
+		byUID[entry.ID] = entry.DisplayName
+	}
+	for i, source := range sources[1:] {
+		if byUID[source.UID] != source.Label {
+			t.Fatalf("raw export lost UID or label %q", source.UID)
+		}
+		base, level := splitDevinUID(source.UID)
+		if base != lightning.ID || level != levels[i] {
+			t.Fatalf("splitDevinUID(%q) = %q/%q", source.UID, base, level)
+		}
+		explicit, _, err := helps.ResolveDevinChatModel("devin/"+source.UID, "low", 0)
+		if err != nil || !strings.EqualFold(explicit, source.UID) {
+			t.Fatalf("explicit Lightning UID changed: got %q, error %v", explicit, err)
+		}
+	}
+	for _, uid := range []string{"swe-2-none-lightning", "swe-2-low-lightning", "custom-max-lightning"} {
+		if base, level := splitDevinUID(uid); base != uid || level != "" {
+			t.Fatalf("unroutable UID %q became %q/%q", uid, base, level)
+		}
+	}
+}
+
 func TestFetchAllRawDevinModelsPreservesSafeCredentialErrors(t *testing.T) {
 	const tokenA = "enabled-token-a-for-test"
 	const tokenB = "enabled-token-b-for-test"

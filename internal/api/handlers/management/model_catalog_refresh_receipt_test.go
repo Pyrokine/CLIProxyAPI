@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"os/exec"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -64,10 +65,12 @@ func TestModelCatalogRefreshReceiptFollowsActualPublication(t *testing.T) {
 	h := &Handler{}
 	engine := resourceMutationEngine(t, h)
 	engine.POST("/models-catalog-refresh", h.PostModelsCatalogRefresh)
+	engine.GET("/mutations/:mutation_id", h.GetMutationResult)
 	for _, name := range []string{"success", "unchanged publication", "failure", "cancelled"} {
 		mode = name
+		id := uuid.NewString()
 		request := httptest.NewRequest(http.MethodPost, "/models-catalog-refresh", nil)
-		request.Header.Set("X-CPA-Mutation-ID", uuid.NewString())
+		request.Header.Set("X-CPA-Mutation-ID", id)
 		if name == "cancelled" {
 			ctx, cancel := context.WithCancel(request.Context())
 			cancel()
@@ -75,12 +78,34 @@ func TestModelCatalogRefreshReceiptFollowsActualPublication(t *testing.T) {
 		}
 		response := httptest.NewRecorder()
 		engine.ServeHTTP(response, request)
+		var body struct {
+			registry.CatalogMeta
+			Catalogs map[string]registry.CatalogSourceStatus `json:"catalogs"`
+		}
+		if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil {
+			t.Fatal(err)
+		}
+		for _, source := range []string{"catalog", "codex-catalog", "devin-catalog"} {
+			status, exists := body.Catalogs[source]
+			wantRefreshed := source == "catalog" && (name == "success" || name == "unchanged publication")
+			if !exists || status.Refreshed != wantRefreshed || (!wantRefreshed && status.Error == "") {
+				t.Fatalf("%s source=%s status=%+v body=%s", name, source, status, response.Body.String())
+			}
+		}
+		if response.Code == http.StatusOK && body.LastRefreshAt.IsZero() {
+			t.Fatalf("%s lost the top-level v0 catalog metadata", name)
+		}
 		result := decodeMutationHeader(t, response)
 		if name == "success" || name == "unchanged publication" {
-			if response.Code != 200 || result.Outcome != "succeeded" || !result.ConfirmedEffect ||
-				len(result.Effects) != 1 ||
-				result.Effects[0].Kind != "model.published" {
+			if response.Code != http.StatusOK || result.MutationID != id || result.Outcome != "partial" ||
+				!result.ConfirmedEffect || len(result.Effects) != 1 || result.Effects[0].Kind != "model.published" {
 				t.Fatalf("%s status=%d result=%+v body=%s", name, response.Code, result, response.Body.String())
+			}
+			readback := mutationResultRequest(engine, http.MethodGet, "/mutations/"+id, "")
+			var stored MutationResult
+			if err := json.Unmarshal(readback.Body.Bytes(), &stored); err != nil || readback.Code != http.StatusOK ||
+				!reflect.DeepEqual(result, stored) {
+				t.Fatalf("%s readback status=%d result=%+v error=%v", name, readback.Code, stored, err)
 			}
 		} else if response.Code != 502 || result.ConfirmedEffect || len(result.Effects) != 0 {
 			t.Fatalf("%s status=%d result=%+v", name, response.Code, result)

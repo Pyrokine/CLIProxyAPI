@@ -15,6 +15,24 @@ import (
 //go:embed models/codex_client_models.json
 var embeddedCodexClientModelsJSON []byte
 
+const CodexClientDefaultTemplateSlug = "gpt-5.5"
+
+// EmbeddedCodexClientDefaultTemplate returns a private template for custom client entries.
+func EmbeddedCodexClientDefaultTemplate() map[string]any {
+	var payload codexClientModelsPayload
+	if err := json.Unmarshal(embeddedCodexClientModelsJSON, &payload); err != nil {
+		log.Errorf("read the built-in Codex client template: %v", err)
+		return nil
+	}
+	for _, model := range payload.Models {
+		if model["slug"] == CodexClientDefaultTemplateSlug {
+			return model
+		}
+	}
+	log.Error("built-in Codex client default template is missing")
+	return nil
+}
+
 type codexClientModelsPayload struct {
 	Models []map[string]any `json:"models"`
 }
@@ -53,12 +71,14 @@ func GetCodexClientModelsSnapshot() ([]byte, uint64) {
 
 // GetCodexClientModelsRevision returns the current validated catalog revision.
 func GetCodexClientModelsRevision() uint64 {
-	_, revision := GetCodexClientModelsSnapshot()
-	return revision
+	codexClientCatalogStore.mu.RLock()
+	defer codexClientCatalogStore.mu.RUnlock()
+	return codexClientCatalogStore.revision
 }
 
 func loadCodexClientModelsFromBytes(data []byte, source string) (bool, error) {
-	if err := ValidateCodexClientModelsJSON(data); err != nil {
+	hasDefault, err := validateCodexClientModelsJSON(data)
+	if err != nil {
 		return false, fmt.Errorf("%s: %w", source, err)
 	}
 
@@ -70,39 +90,45 @@ func loadCodexClientModelsFromBytes(data []byte, source string) (bool, error) {
 	}
 	codexClientCatalogStore.data = cloned
 	codexClientCatalogStore.revision++
+	if !hasDefault {
+		log.Info("Codex client catalog uses the built-in template for custom model entries")
+	}
 	return true, nil
 }
 
 // ValidateCodexClientModelsJSON validates the fields required to serve a
 // complete Codex client model catalog.
 func ValidateCodexClientModelsJSON(data []byte) error {
+	_, err := validateCodexClientModelsJSON(data)
+	return err
+}
+
+func validateCodexClientModelsJSON(data []byte) (bool, error) {
 	var payload codexClientModelsPayload
 	if err := json.Unmarshal(data, &payload); err != nil {
-		return fmt.Errorf("decode Codex client model catalog: %w", err)
+		return false, fmt.Errorf("decode Codex client model catalog: %w", err)
 	}
 	if len(payload.Models) == 0 {
-		return fmt.Errorf("codex client model catalog has no models")
+		return false, fmt.Errorf("codex client model catalog has no models")
 	}
 
 	seen := make(map[string]struct{}, len(payload.Models))
 	for i, model := range payload.Models {
 		slug, err := requiredCodexClientModelString(model, "slug")
 		if err != nil {
-			return fmt.Errorf("codex client model catalog models[%d]: %w", i, err)
+			return false, fmt.Errorf("codex client model catalog models[%d]: %w", i, err)
 		}
 		if _, exists := seen[slug]; exists {
-			return fmt.Errorf("codex client model catalog contains duplicate slug %q", slug)
+			return false, fmt.Errorf("codex client model catalog contains duplicate slug %q", slug)
 		}
 		seen[slug] = struct{}{}
 
 		if err = validateCodexClientModel(model); err != nil {
-			return fmt.Errorf("codex client model catalog model %q: %w", slug, err)
+			return false, fmt.Errorf("codex client model catalog model %q: %w", slug, err)
 		}
 	}
-	if _, ok := seen["gpt-5.5"]; !ok {
-		return fmt.Errorf("codex client model catalog is missing default template %q", "gpt-5.5")
-	}
-	return nil
+	_, hasDefault := seen[CodexClientDefaultTemplateSlug]
+	return hasDefault, nil
 }
 
 func validateCodexClientModel(model map[string]any) error {
@@ -171,7 +197,7 @@ func requiredCodexClientModelString(model map[string]any, field string) (string,
 
 func requiredCodexClientModelInteger(model map[string]any, field string, positive bool) (int64, error) {
 	value, ok := model[field].(float64)
-	if !ok || math.IsNaN(value) || math.IsInf(value, 0) || math.Trunc(value) != value || value > math.MaxInt64 {
+	if !ok || math.IsNaN(value) || math.IsInf(value, 0) || math.Trunc(value) != value || value >= 1<<63 {
 		return 0, fmt.Errorf("field %q must be an integer", field)
 	}
 	if positive && value <= 0 {

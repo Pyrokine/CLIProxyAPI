@@ -34,7 +34,9 @@ func StartDevinModelsUpdater(ctx context.Context, refreshHours int) {
 }
 
 func runDevinModelsUpdater(ctx context.Context, interval time.Duration) {
-	tryRefreshDevinModels(ctx, "startup Devin model refresh")
+	if _, err := tryRefreshDevinModels(ctx, "startup Devin model refresh"); err != nil && ctx.Err() != nil {
+		return
+	}
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	log.Infof("periodic Devin model refresh started (interval=%s)", interval)
@@ -43,28 +45,44 @@ func runDevinModelsUpdater(ctx context.Context, interval time.Duration) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			tryRefreshDevinModels(ctx, "periodic Devin model refresh")
+			if _, err := tryRefreshDevinModels(ctx, "periodic Devin model refresh"); err != nil && ctx.Err() != nil {
+				return
+			}
 		}
 	}
 }
 
-func tryRefreshDevinModels(ctx context.Context, label string) {
+func tryRefreshDevinModels(ctx context.Context, label string) (string, error) {
+	unlock, err := devinCatalogRefreshGate.lock(ctx)
+	if err != nil {
+		return "", err
+	}
+	var changed bool
+	defer func() {
+		unlock()
+		if changed {
+			notifyModelRefresh([]string{"devin"})
+		}
+	}()
 	data, sourceURL, err := fetchDevinModelsFromRemote(ctx)
+	if ctx.Err() != nil {
+		return "", ctx.Err()
+	}
 	if err != nil {
 		log.Warnf("%s: %v, keeping current data", label, err)
-		return
+		return "", err
 	}
-	changed, err := loadDevinModelsFromBytes(data, sourceURL)
+	changed, err = loadDevinModelsFromBytes(data, sourceURL)
 	if err != nil {
 		log.Warnf("%s: fetched catalog rejected, keeping current data: %v", label, err)
-		return
+		return "", err
 	}
 	if !changed {
 		log.Infof("%s completed from %s, no changes detected", label, sourceURL)
-		return
+		return sourceURL, nil
 	}
 	log.Infof("%s completed from %s, catalog updated", label, sourceURL)
-	notifyModelRefresh([]string{"devin"})
+	return sourceURL, nil
 }
 
 func fetchDevinModelsFromRemote(ctx context.Context) ([]byte, string, error) {

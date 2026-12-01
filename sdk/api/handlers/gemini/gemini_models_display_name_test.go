@@ -20,9 +20,11 @@ func TestGeminiModelsUsesConfiguredDisplayName(t *testing.T) {
 	modelRegistry.RegisterClient(
 		clientID, "gemini", []*registry.ModelInfo{
 			{
-				ID:          modelID,
-				Name:        modelID,
-				DisplayName: "Configured Gemini Name",
+				ID:                  modelID,
+				Name:                modelID,
+				DisplayName:         "Configured Gemini Name",
+				ContextLength:       8192,
+				MaxCompletionTokens: 2048,
 			},
 		},
 	)
@@ -45,6 +47,18 @@ func TestGeminiModelsUsesConfiguredDisplayName(t *testing.T) {
 		}
 		if got := model.Get("displayName").String(); got != "Configured Gemini Name" {
 			t.Fatalf("displayName = %q, want Configured Gemini Name", got)
+		}
+		if model.Get("inputTokenLimit").Int() != 8192 || model.Get("outputTokenLimit").Int() != 2048 {
+			t.Fatalf("list model token limits: %s", model.Raw)
+		}
+		detail := httptest.NewRecorder()
+		detailCtx, _ := gin.CreateTestContext(detail)
+		detailCtx.Request = httptest.NewRequest(http.MethodGet, "/v1beta/models/"+modelID, nil)
+		detailCtx.Params = gin.Params{{Key: "action", Value: "/" + modelID}}
+		handler.GeminiGetHandler(detailCtx)
+		fields := gjson.GetManyBytes(detail.Body.Bytes(), "inputTokenLimit", "outputTokenLimit")
+		if detail.Code != http.StatusOK || fields[0].Int() != 8192 || fields[1].Int() != 2048 {
+			t.Fatalf("detail model token limits: %d %s", detail.Code, detail.Body.String())
 		}
 		return
 	}

@@ -109,9 +109,9 @@ settled reservations. The existing default-update preview and confirmation flow 
 
 ## 2026-11-18 base reference prices
 
-The manifest contains 214 exact-ID records: 24 complete, 94 partial, and 96 unpriced. Each record carries its source,
-check date, and applicable conditions. All check dates are 2026-11-18. The defaults revision remains 2026-10-09.1 during
-this local, unpublished update.
+The manifest contains 215 exact-ID records: 24 complete, 123 partial, and 68 unpriced. The Codex catalog lists
+`gpt-6-chat-thinking` without an exact-ID rate, so its price remains unspecified. The defaults revision remains
+2026-10-09.1 during this local, unpublished update.
 
 The following values are USD per one million tokens. They use the named API's Standard reference tier; subscription
 access and quota consumption have separate contracts.
@@ -164,9 +164,8 @@ MiniMax M3 Standard uses 0.30/0.06/1.20 through 512K input and 0.60/0.12/2.40 ab
 subscription aliases redirect under their own M Plan or Token Plan terms.
 
 Kimi K3 now records 5-minute and 1-hour writes at 3 and 6. K3.1 Pro Highspeed keeps the same 0.20 cache-read price as
-standard K3.1 Pro. K2 API access is limited to eligible existing accounts, with retirement planned for late December
-
-2026. Coding aliases and their membership quota usage remain separate from these API reference prices.
+standard K3.1 Pro. K2 API access is limited to eligible existing accounts, with retirement planned for
+late December 2026. Coding aliases and their membership quota usage remain separate from these API reference prices.
 
 DeepSeek's existing weekday UTC peak bands are retained. Chinese public holidays use off-peak rates; the recurring
 weekly selector has no holiday calendar, so these references remain partial. The four old iFlow DeepSeek IDs have no

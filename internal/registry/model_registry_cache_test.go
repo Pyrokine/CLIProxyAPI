@@ -74,6 +74,37 @@ func TestGetAvailableModelsClaudeIncludesAnthropicSchemaFields(t *testing.T) {
 	}
 }
 
+func TestGetAvailableModelsGeminiProjectsKnownTokenLimits(t *testing.T) {
+	r := newTestModelRegistry()
+	r.RegisterClient(
+		"client-1", "gemini", []*ModelInfo{
+			{
+				ID: "gemini-explicit", InputTokenLimit: 4096, OutputTokenLimit: 1024,
+				ContextLength: 8192, MaxCompletionTokens: 2048,
+			},
+			{ID: "gemini-generic", ContextLength: 8192, MaxCompletionTokens: 2048},
+			{ID: "gemini-unknown", InputTokenLimit: -1, OutputTokenLimit: -1},
+		},
+	)
+	want := map[string][2]any{
+		"gemini-explicit": {4096, 1024},
+		"gemini-generic":  {8192, 2048},
+		"gemini-unknown":  {},
+	}
+	models := r.GetAvailableModels("gemini")
+	if len(models) != len(want) {
+		t.Fatalf("models = %v, want %d entries", models, len(want))
+	}
+	for _, model := range models {
+		name, _ := model["name"].(string)
+		expected, ok := want[name]
+		if !ok || model["inputTokenLimit"] != expected[0] || model["outputTokenLimit"] != expected[1] {
+			t.Fatalf("unexpected token limits on model %v, want %v", model, expected)
+		}
+		delete(want, name)
+	}
+}
+
 func TestGetAvailableModelsInvalidatesCacheOnRegistryChanges(t *testing.T) {
 	r := newTestModelRegistry()
 	r.RegisterClient("client-1", "OpenAI", []*ModelInfo{{ID: "m1", OwnedBy: "team-a", DisplayName: "Model One"}})
