@@ -16,18 +16,19 @@ import (
 )
 
 type claudeToResponsesState struct {
-	Seq                 int
-	ResponseID          string
-	CreatedAt           int64
-	NextOutputIndex     int
-	CurrentMsgID        string
-	InTextBlock         bool
-	MessageOpen         bool
-	ContentPartOpen     bool
-	MessageOutputIndex  int
-	ToolCalls           map[int]*claudeResponsesToolCall
-	ToolIdentity        *translatorcommon.ResponsesToolIdentity
-	ToolNamesReverseMap map[string]string
+	Seq                  int
+	ResponseID           string
+	CreatedAt            int64
+	NextOutputIndex      int
+	CurrentMsgID         string
+	InTextBlock          bool
+	MessageOpen          bool
+	ContentPartOpen      bool
+	MessageOutputIndex   int
+	ToolCalls            map[int]*claudeResponsesToolCall
+	ToolIdentity         *translatorcommon.ResponsesToolIdentity
+	ToolNamesReverseMap  map[string]string
+	NativeToolSearchName string
 	// message text aggregation
 	TextBuf            strings.Builder
 	MessageAnnotations []any
@@ -47,6 +48,7 @@ type claudeToResponsesState struct {
 	WebSearchByToolID map[string]*claudeResponsesWebSearchItem
 	WebSearchItems    []*claudeResponsesWebSearchItem
 	StopReason        string
+	Fallbacks         translatorcommon.ClaudeFallbacks
 	// usage aggregation
 	Usage  claudeResponsesUsageTokens
 	closed bool
@@ -64,6 +66,7 @@ type claudeResponsesToolCall struct {
 	IdentityConflict bool
 	Patch            bool
 	Custom           bool
+	NativeToolSearch bool
 	Added            bool
 	Done             bool
 	Stopped          bool
@@ -73,6 +76,9 @@ type claudeResponsesToolCall struct {
 }
 
 func (call *claudeResponsesToolCall) itemID() string {
+	if call.NativeToolSearch {
+		return "tsc_" + call.CallID
+	}
 	if call.Custom || call.Patch {
 		return "ctc_" + call.CallID
 	}
@@ -240,8 +246,10 @@ func (u *claudeResponsesUsageTokens) openAIResponsesUsage() (
 
 func claudeResponsesTerminalState(stopReason string) (event, status string, details []byte) {
 	switch strings.ToLower(strings.TrimSpace(stopReason)) {
-	case "max_tokens":
+	case "max_tokens", "model_context_window_exceeded":
 		return "response.incomplete", "incomplete", []byte(`{"reason":"max_output_tokens"}`)
+	case "refusal":
+		return "response.incomplete", "incomplete", []byte(`{"reason":"content_filter"}`)
 	case "pause_turn":
 		return "response.incomplete", "incomplete", []byte(`null`)
 	default:
@@ -343,6 +351,23 @@ func (st *claudeToResponsesState) isPatch(name string) bool {
 }
 
 func (st *claudeToResponsesState) toolItem(call *claudeResponsesToolCall, status string) []byte {
+	if call.NativeToolSearch {
+		item := []byte(
+			`{"id":"","type":"tool_search_call","status":"","call_id":"","execution":"client","arguments":{}}`,
+		)
+		arguments := nativeSearchArguments(gjson.Parse(call.arguments("incomplete")))
+		if status == "completed" &&
+			(!call.Stopped || call.IdentityConflict || !arguments.Exists() || st.StopReason != "tool_use") {
+			status = "incomplete"
+		}
+		if status == "completed" {
+			item, _ = sjson.SetRawBytes(item, "arguments", []byte(arguments.Raw))
+		}
+		item, _ = sjson.SetBytes(item, "id", call.itemID())
+		item, _ = sjson.SetBytes(item, "call_id", call.CallID)
+		item, _ = sjson.SetBytes(item, "status", status)
+		return item
+	}
 	item := []byte(`{"id":"","type":"function_call","status":"","arguments":"","call_id":"","name":""}`)
 	if call.Custom {
 		item = []byte(`{"id":"","type":"custom_tool_call","status":"","input":"","call_id":"","name":""}`)
@@ -385,14 +410,19 @@ func (st *claudeToResponsesState) emitFuncItem(
 		return st.failToolInput(fmt.Errorf("tool call name is missing"), nextSeq)
 	}
 	if call.CallID == "" {
+		if call.NativeToolSearch {
+			call.IdentityConflict = true
+		}
 		call.CallID = fmt.Sprintf("call_%s_%d", st.ResponseID, call.BlockIndex)
 	}
 	item := st.toolItem(call, "in_progress")
-	field := "arguments"
-	if call.Custom {
-		field = "input"
+	if !call.NativeToolSearch {
+		field := "arguments"
+		if call.Custom {
+			field = "input"
+		}
+		item, _ = sjson.SetBytes(item, field, "")
 	}
-	item, _ = sjson.SetBytes(item, field, "")
 	added := []byte(`{"type":"response.output_item.added","sequence_number":0,"output_index":0,"item":{}}`)
 	added, _ = sjson.SetBytes(added, "sequence_number", nextSeq())
 	added, _ = sjson.SetBytes(added, "output_index", call.OutputIndex)
@@ -406,7 +436,7 @@ func (st *claudeToResponsesState) emitFuncArgs(
 	final bool,
 	nextSeq func() int,
 ) [][]byte {
-	if !call.Added || call.Done || st.err != nil {
+	if !call.Added || call.Done || st.err != nil || call.NativeToolSearch {
 		return nil
 	}
 	arguments := call.Arguments.String()
@@ -461,20 +491,22 @@ func (st *claudeToResponsesState) finalizeFuncItem(
 	if st.err != nil {
 		return out
 	}
-	out = append(out, st.emitFuncArgs(call, true, nextSeq)...)
-	kind, field := "response.function_call_arguments.done", "arguments"
-	value := call.arguments(status)
-	if call.Custom {
-		kind, field = "response.custom_tool_call_input.done", "input"
-		value = translatorcommon.UnwrapResponsesCustomToolInput(value)
+	if !call.NativeToolSearch {
+		out = append(out, st.emitFuncArgs(call, true, nextSeq)...)
+		kind, field := "response.function_call_arguments.done", "arguments"
+		value := call.arguments(status)
+		if call.Custom {
+			kind, field = "response.custom_tool_call_input.done", "input"
+			value = translatorcommon.UnwrapResponsesCustomToolInput(value)
+		}
+		done := []byte(`{"type":"","sequence_number":0,"item_id":"","output_index":0}`)
+		done, _ = sjson.SetBytes(done, "type", kind)
+		done, _ = sjson.SetBytes(done, "sequence_number", nextSeq())
+		done, _ = sjson.SetBytes(done, "item_id", call.itemID())
+		done, _ = sjson.SetBytes(done, "output_index", call.OutputIndex)
+		done, _ = translatorcommon.SetStringWithoutHTMLEscape(done, field, value)
+		out = append(out, emitEvent(kind, done))
 	}
-	done := []byte(`{"type":"","sequence_number":0,"item_id":"","output_index":0}`)
-	done, _ = sjson.SetBytes(done, "type", kind)
-	done, _ = sjson.SetBytes(done, "sequence_number", nextSeq())
-	done, _ = sjson.SetBytes(done, "item_id", call.itemID())
-	done, _ = sjson.SetBytes(done, "output_index", call.OutputIndex)
-	done, _ = translatorcommon.SetStringWithoutHTMLEscape(done, field, value)
-	out = append(out, emitEvent(kind, done))
 	itemDone := []byte(`{"type":"response.output_item.done","sequence_number":0,"output_index":0,"item":{}}`)
 	itemDone, _ = sjson.SetBytes(itemDone, "sequence_number", nextSeq())
 	itemDone, _ = sjson.SetBytes(itemDone, "output_index", call.OutputIndex)
@@ -618,9 +650,23 @@ func (st *claudeToResponsesState) finalizeReasoningItem(status string, nextSeq f
 	}
 }
 
+func (st *claudeToResponsesState) inProgress(model string, seq int) []byte {
+	payload := []byte(
+		(`{"type":"response.in_progress","sequence_number":0,"response":{"id":"","object":"response",` +
+			`"created_at":0,"status":"in_progress","output":[]}}`),
+	)
+	payload, _ = sjson.SetBytes(payload, "sequence_number", seq)
+	payload, _ = sjson.SetBytes(payload, "response.id", st.ResponseID)
+	payload, _ = sjson.SetBytes(payload, "response.created_at", st.CreatedAt)
+	if model := st.Fallbacks.Model(model); model != "" {
+		payload, _ = sjson.SetBytes(payload, "response.model", model)
+	}
+	return emitEvent("response.in_progress", st.Fallbacks.WriteMetadata(payload, "response."))
+}
+
 // convertClaudeResponseToOpenAIResponses converts Claude SSE to OpenAI Responses SSE events.
 func convertClaudeResponseToOpenAIResponses(
-	_ context.Context,
+	ctx context.Context,
 	modelName string,
 	originalRequestRawJSON, requestRawJSON, rawJSON []byte,
 	param *any,
@@ -629,18 +675,23 @@ func convertClaudeResponseToOpenAIResponses(
 		param = new(any)
 	}
 	if *param == nil {
-		request := pickRequestJSON(originalRequestRawJSON, requestRawJSON)
-		identity := translatorcommon.NewResponsesToolIdentity(request)
+		var identity *translatorcommon.ResponsesToolIdentity
+		var names map[string]string
+		var searchName string
+		if snapshot := nativeToolSearchFromContext(ctx); snapshot != nil && snapshot.identity != nil {
+			identity, names, searchName = snapshot.identity, snapshot.names, snapshot.name
+		} else {
+			request := pickRequestJSON(originalRequestRawJSON, requestRawJSON)
+			identity = translatorcommon.NewResponsesToolIdentity(request)
+			names = claudeResponsesFunctionNameMap(identity, gjson.ParseBytes(request))
+		}
 		*param = &claudeToResponsesState{
 			MessageOutputIndex: -1, ReasoningIndex: -1, ReasoningBlockIndex: -1,
 			ToolCalls: make(map[int]*claudeResponsesToolCall), ToolIdentity: identity,
-			ToolNamesReverseMap: util.ReverseToolNameMap(
-				claudeResponsesFunctionNameMap(
-					identity, gjson.ParseBytes(request),
-				),
-			),
-			WebSearchByBlock:  make(map[int]*claudeResponsesWebSearchItem),
-			WebSearchByToolID: make(map[string]*claudeResponsesWebSearchItem),
+			ToolNamesReverseMap:  util.ReverseToolNameMap(names),
+			NativeToolSearchName: searchName,
+			WebSearchByBlock:     make(map[int]*claudeResponsesWebSearchItem),
+			WebSearchByToolID:    make(map[string]*claudeResponsesWebSearchItem),
 		}
 	}
 	st := (*param).(*claudeToResponsesState)
@@ -660,6 +711,8 @@ func convertClaudeResponseToOpenAIResponses(
 			st.ResponseID = msg.Get("id").String()
 			st.CreatedAt = time.Now().Unix()
 			st.Usage.merge(msg.Get("usage"))
+			st.Fallbacks.Start(requestRawJSON, msg.Get("model"))
+			st.Fallbacks.Usage(msg.Get("usage"), "")
 			created := []byte((`{"type":"response.created","sequence_number":0,"response":{"id":"","object":"` +
 				`response","created_at":0,"status":"in_progress","background":false,"error":null,"output":[]}` +
 				`}`))
@@ -670,20 +723,11 @@ func convertClaudeResponseToOpenAIResponses(
 			if requestModelName == "" {
 				requestModelName = modelName
 			}
-			if requestModelName != "" {
-				created, _ = sjson.SetBytes(created, "response.model", requestModelName)
+			if model := st.Fallbacks.Model(requestModelName); model != "" {
+				created, _ = sjson.SetBytes(created, "response.model", model)
 			}
-			out = append(out, emitEvent("response.created", created))
-			inprog := []byte((`{"type":"response.in_progress","sequence_number":0,"response":{"id":""` +
-				`,"object":"response","created_at":0,"status":"in_progress","output":[]` +
-				`}}`))
-			inprog, _ = sjson.SetBytes(inprog, "sequence_number", nextSeq())
-			inprog, _ = sjson.SetBytes(inprog, "response.id", st.ResponseID)
-			inprog, _ = sjson.SetBytes(inprog, "response.created_at", st.CreatedAt)
-			if requestModelName != "" {
-				inprog, _ = sjson.SetBytes(inprog, "response.model", requestModelName)
-			}
-			out = append(out, emitEvent("response.in_progress", inprog))
+			created = st.Fallbacks.WriteMetadata(created, "response.")
+			out = append(out, emitEvent("response.created", created), st.inProgress(requestModelName, nextSeq()))
 		}
 	case "content_block_start":
 		cb := root.Get("content_block")
@@ -700,7 +744,8 @@ func convertClaudeResponseToOpenAIResponses(
 		}
 		for _, previous := range st.toolCallIndices() {
 			call := st.ToolCalls[previous]
-			if previous != idx && !call.Done && call.Stopped && call.Name != "" && typ != "tool_use" {
+			if previous != idx && !call.Done && call.Stopped && !call.NativeToolSearch && call.Name != "" &&
+				typ != "tool_use" {
 				out = append(out, st.finalizeFuncItem(call, "completed", nextSeq)...)
 				if st.err != nil {
 					return out
@@ -713,6 +758,10 @@ func convertClaudeResponseToOpenAIResponses(
 			}
 		}
 		switch typ {
+		case "fallback":
+			if st.Fallbacks.Block(cb, "output_index", st.NextOutputIndex) {
+				out = append(out, st.inProgress("", nextSeq()))
+			}
 		case "text":
 			st.InTextBlock = true
 			outputIndex := st.messageOutputIndex()
@@ -749,14 +798,18 @@ func convertClaudeResponseToOpenAIResponses(
 		case "tool_use":
 			call := st.toolCall(idx)
 			id := cb.Get("id").String()
-			name := util.RestoreSanitizedToolName(st.ToolNamesReverseMap, cb.Get("name").String())
+			wireName := cb.Get("name").String()
+			name := util.RestoreSanitizedToolName(st.ToolNamesReverseMap, wireName)
+			search := wireName != "" && wireName == st.NativeToolSearchName
 			if id != "" && call.CallID != "" && id != call.CallID {
 				call.IdentityConflict = true
 			}
-			if name != "" && call.Name != "" && name != call.Name && (call.Patch || st.isPatch(name)) {
+			if name != "" && call.Name != "" && name != call.Name &&
+				(call.NativeToolSearch || search || call.Patch || st.isPatch(name)) {
 				call.IdentityConflict = true
 			}
 			if !call.Added {
+				call.NativeToolSearch = search
 				if id != "" {
 					call.CallID = id
 				}
@@ -874,9 +927,13 @@ func convertClaudeResponseToOpenAIResponses(
 			st.InTextBlock = false
 		}
 	case "message_delta":
-		st.Usage.merge(root.Get("usage"))
+		usage := root.Get("usage")
+		st.Usage.merge(usage)
 		if reason := root.Get("delta.stop_reason"); reason.Exists() {
 			st.StopReason = reason.String()
+		}
+		if st.Fallbacks.Usage(usage, "") {
+			out = append(out, st.inProgress("", nextSeq()))
 		}
 	case "message_stop":
 		event, status, details := claudeResponsesTerminalState(st.StopReason)
@@ -905,6 +962,10 @@ func convertClaudeResponseToOpenAIResponses(
 		if request := pickRequestJSON(originalRequestRawJSON, requestRawJSON); len(request) > 0 {
 			completed = translatorcommon.EchoRequestFields(completed, gjson.ParseBytes(request), "response.")
 		}
+		if model := st.Fallbacks.Model(""); model != "" {
+			completed, _ = sjson.SetBytes(completed, "response.model", model)
+		}
+		completed = st.Fallbacks.WriteMetadata(completed, "response.")
 		outputs := []byte(`{"arr":[]}`)
 		for _, reasoning := range st.ReasoningItems {
 			item := []byte(`{"id":"","type":"reasoning","encrypted_content":"","summary":[]}`)
@@ -997,7 +1058,8 @@ func convertClaudeResponseToOpenAIResponsesNonStream(
 	nativeModel := ""
 	if gjson.ValidBytes(rawJSON) && native.Get("type").String() == "message" {
 		nativeModel = native.Get("model").String()
-		feed([]byte(`data: {"type":"message_start","message":` + native.Raw + `}`))
+		start, _ := sjson.DeleteBytes([]byte(native.Raw), "usage.iterations")
+		feed([]byte(`data: {"type":"message_start","message":` + string(start) + `}`))
 		for index, block := range native.Get("content").Array() {
 			start := []byte(fmt.Sprintf(
 				`data: {"type":"content_block_start","index":%d,"content_block":%s}`, index, block.Raw,
@@ -1051,7 +1113,7 @@ func convertClaudeResponseToOpenAIResponsesNonStream(
 	if len(response) == 0 {
 		return nil
 	}
-	if nativeModel != "" {
+	if nativeModel != "" && !gjson.GetBytes(response, "fallback").Exists() {
 		response, _ = sjson.SetBytes(response, "model", nativeModel)
 	}
 	if !gjson.GetBytes(response, "usage").Exists() {

@@ -381,19 +381,20 @@ func (h *Handler) Handle(c *gin.Context) {
 		return closeResponseErr
 	}
 	defer func() { _ = closeResponseBody() }()
+	responseHeaders := callResponseHeaders(resp.Header)
+	runtimeexecutor.RecordAPIResponseMetadata(ctx, runtimeConfig, resp.StatusCode, responseHeaders, resp)
 	if selection != nil {
 		if errBind := selection.Bind(closeResponseBody); errBind != nil {
 			if resp.StatusCode == http.StatusUnauthorized {
 				h.authManager.ReportHomeUnauthorized(ctx, selected, "codex", model)
 			}
+			runtimeexecutor.RecordAPIResponseError(ctx, runtimeConfig, errBind)
 			selection.End("response_bind_failed")
 			writeLiveError(c, http.StatusServiceUnavailable, errBind.Error())
 			return
 		}
 	}
 
-	responseHeaders := callResponseHeaders(resp.Header)
-	runtimeexecutor.RecordAPIResponseMetadata(ctx, runtimeConfig, resp.StatusCode, responseHeaders, resp)
 	responseBody, errResponse := readLimitedBody(resp.Body)
 	runtimeexecutor.AppendAPIResponseChunk(ctx, runtimeConfig, responseBody)
 	if selection != nil && resp.StatusCode == http.StatusUnauthorized {

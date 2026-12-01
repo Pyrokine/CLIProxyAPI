@@ -483,6 +483,9 @@ func ClaudePayloadHas1hTTL(payload []byte) bool {
 		}
 		return true
 	}
+	if !checkBlock(gjson.ParseBytes(payload)) {
+		return true
+	}
 	if tools := gjson.GetBytes(payload, "tools"); tools.IsArray() {
 		tools.ForEach(func(_, item gjson.Result) bool { return checkBlock(item) })
 		if has1h {

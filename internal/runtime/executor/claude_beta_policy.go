@@ -3,6 +3,7 @@ package executor
 import (
 	"bytes"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -28,6 +29,7 @@ const (
 	claudeAdvancedToolUseBeta        = "advanced-tool-use-2025-11-20"
 	claudeEffortBeta                 = "effort-2025-11-24"
 	claudeServerSideFallbackBeta     = "server-side-fallback-2026-06-01"
+	claudeDefaultFallbackBeta        = "server-side-fallback-2026-07-01"
 	claudeFallbackCreditBeta         = "fallback-credit-2026-06-01"
 	claudeStructuredOutputsBeta      = "structured-outputs-2025-12-15"
 	claudeThinkingDisplayUpdatesBeta = "thinking-display-updates-2026-08-18"
@@ -359,12 +361,7 @@ func claudeBodyHasAdvisorTool(body []byte) bool {
 	if !tools.IsArray() {
 		return false
 	}
-	for _, tool := range tools.Array() {
-		if strings.HasPrefix(strings.ToLower(strings.TrimSpace(tool.Get("type").String())), "advisor_") {
-			return true
-		}
-	}
-	return false
+	return slices.ContainsFunc(tools.Array(), isClaudeAdvisorTool)
 }
 
 func claudeRequestUsesFastMode(body []byte, requested map[string]bool) bool {
@@ -543,12 +540,23 @@ func (e *claudeRateLimitError) ExecutionDisposition() cliproxyexecutor.Execution
 }
 
 func classifyClaudeUpstreamError(statusCode int, body []byte, modelLevelCooling bool, headers ...http.Header) error {
-	err := statusErr{code: statusCode, msg: string(body)}
 	var responseHeaders http.Header
 	if len(headers) > 0 {
 		responseHeaders = headers[0]
-		err = err.withUpstreamResponse(responseHeaders)
-		err.retryAfter = helps.ParseClaudeRateLimitReset(responseHeaders, time.Now(), statusCode)
+	}
+	err := newUpstreamStatusErr(statusCode, body, responseHeaders)
+	if err.IsRequestScoped() {
+		return err
+	}
+	if len(headers) > 0 {
+		now := time.Now()
+		if statusCode == http.StatusTooManyRequests {
+			err.retryAfter = claudeExplicitMinuteRetry(responseHeaders, body, now)
+		}
+		// Keep explicit zero distinct; positive waits follow Claude's rate-limit rules.
+		if err.retryAfter == nil || (statusCode != http.StatusTooManyRequests && *err.retryAfter > 0) {
+			err.retryAfter = helps.ParseClaudeRateLimitReset(responseHeaders, now, statusCode)
+		}
 	}
 	if statusCode != http.StatusTooManyRequests {
 		return err
@@ -571,6 +579,38 @@ func classifyClaudeUpstreamError(statusCode int, body []byte, modelLevelCooling 
 		statusErr:   err,
 		effectScope: cliproxyexecutor.StateEffectScopeExactModel,
 	}
+}
+
+func claudeExplicitMinuteRetry(headers http.Header, body []byte, now time.Time) *time.Duration {
+	if !gjson.ValidBytes(body) || gjson.GetBytes(body, "error.type").String() != "rate_limit_error" {
+		return nil
+	}
+	switch strings.ToLower(strings.TrimSpace(gjson.GetBytes(body, "error.message").String())) {
+	case "this request would exceed the requests per minute rate limit. please try again later.",
+		"this request would exceed the input tokens per minute rate limit. please try again later.",
+		"this request would exceed the output tokens per minute rate limit. please try again later.":
+	default:
+		return nil
+	}
+	var retry []string
+	for k, values := range headers {
+		key := strings.ToLower(k)
+		if strings.HasPrefix(key, "anthropic-ratelimit-unified-") && strings.HasSuffix(key, "-status") {
+			for _, value := range values {
+				if strings.TrimSpace(value) != "" {
+					return nil
+				}
+			}
+		}
+		if key == "retry-after" {
+			if retry != nil || len(values) != 1 {
+				return nil
+			}
+			retry = values
+		}
+	}
+	// A limit per minute can use the explicit wait when no quota window is in force.
+	return helps.ParseClaudeRateLimitReset(http.Header{"Retry-After": retry}, now, http.StatusTooManyRequests)
 }
 
 func claudeBodyIndicatesFastModeCredits(body []byte) bool {

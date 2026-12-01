@@ -13,6 +13,7 @@ func TestPublishCodexImageToolUsageRequiresExecution(t *testing.T) {
 		name      string
 		output    string
 		imageUse  string
+		collected []byte
 		wantImage bool
 	}{
 		{
@@ -44,6 +45,17 @@ func TestPublishCodexImageToolUsageRequiresExecution(t *testing.T) {
 			imageUse: `{"input_tokens":0,"output_tokens":0,"total_tokens":0}`,
 		},
 		{
+			name: "completed item omitted from native terminal", output: `[]`,
+			imageUse:  `{"input_tokens":0,"output_tokens":0,"total_tokens":0}`,
+			collected: []byte(`{"type":"image_generation_call","status":"completed","result":"AA=="}`),
+			wantImage: true,
+		},
+		{
+			name: "failed item omitted from native terminal", output: `[]`,
+			imageUse:  `{"input_tokens":0,"output_tokens":0,"total_tokens":0}`,
+			collected: []byte(`{"type":"image_generation_call","status":"failed"}`),
+		},
+		{
 			name: "positive image accounting without output", output: `[]`,
 			imageUse: `{"input_tokens":7,"output_tokens":9,"total_tokens":16}`, wantImage: true,
 		},
@@ -64,6 +76,7 @@ func TestPublishCodexImageToolUsageRequiresExecution(t *testing.T) {
 				publishCodexImageToolUsage(
 					ctx, reporter,
 					[]byte(`{"tools":[{"type":"image_generation","model":"gpt-image-2"}]}`), completed,
+					nil, [][]byte{tt.collected},
 				)
 				manager.Stop()
 				close(capture.records)

@@ -25,6 +25,7 @@ type codexToInteractionsStreamState struct {
 	Model                  string
 	CreatedAt              int64
 	HasOutputText          bool
+	HasRefusalText         bool
 	FunctionCallName       string
 	FunctionCallItemID     string
 	FunctionCallID         string
@@ -66,7 +67,7 @@ func convertCodexResponseToInteractions(
 		return appendCodexInteractionsCreated(nil, st, root.Get("response"))
 	case "response.output_item.added":
 		return codexOutputItemAddedToInteractions(st, root)
-	case "response.output_text.delta":
+	case "response.output_text.delta", "response.refusal.delta":
 		return codexOutputTextDeltaToInteractions(st, root)
 	case "response.reasoning_summary_text.delta", "response.reasoning_text.delta":
 		return codexReasoningDeltaToInteractions(st, root)
@@ -213,6 +214,7 @@ func codexOutputItemAddedToInteractions(st *codexToInteractionsStreamState, root
 	item := root.Get("item")
 	switch item.Get("type").String() {
 	case "message":
+		st.HasOutputText, st.HasRefusalText = false, false
 		return ensureCodexInteractionsStep(out, st, "model_output", item)
 	case "reasoning":
 		return ensureCodexInteractionsStep(out, st, "thought", item)
@@ -230,8 +232,15 @@ func codexOutputTextDeltaToInteractions(st *codexToInteractionsStreamState, root
 	out = ensureCodexInteractionsStep(out, st, "model_output", gjson.Result{})
 	delta := []byte(`{"index":0,"delta":{"text":"","type":"text"},"event_type":"step.delta"}`)
 	delta, _ = sjson.SetBytes(delta, "index", st.ActiveStepIndex)
-	delta, _ = sjson.SetBytes(delta, "delta.text", root.Get("delta").String())
-	st.HasOutputText = true
+	text := root.Get("delta").String()
+	delta, _ = sjson.SetBytes(delta, "delta.text", text)
+	if text != "" {
+		if root.Get("type").Str == "response.refusal.delta" {
+			st.HasRefusalText = true
+		} else {
+			st.HasOutputText = true
+		}
+	}
 	return append(out, translatorcommon.SSEEventData("step.delta", delta))
 }
 
@@ -259,10 +268,8 @@ func codexOutputItemDoneToInteractions(st *codexToInteractionsStreamState, item 
 	out := appendCodexInteractionsCreated(nil, st, gjson.Result{})
 	switch item.Get("type").String() {
 	case "message":
-		if st.HasOutputText {
-			return appendCodexInteractionsStepStop(out, st)
-		}
 		out = appendCodexMessageItemToInteractionsStream(out, st, item)
+		st.HasOutputText, st.HasRefusalText = false, false
 		return appendCodexInteractionsStepStop(out, st)
 	case "reasoning":
 		out = appendCodexReasoningItemToInteractionsStream(out, st, item)
@@ -427,6 +434,10 @@ func appendCodexMessageItemToInteractionsStream(
 ) [][]byte {
 	item.Get("content").ForEach(
 		func(_, content gjson.Result) bool {
+			if isRefusal := content.Get("type").Str == "refusal"; isRefusal && st.HasRefusalText ||
+				!isRefusal && st.HasOutputText {
+				return true
+			}
 			if text := codexContentText(content); text != "" {
 				out = ensureCodexInteractionsStep(out, st, "model_output", item)
 				delta := []byte(`{"index":0,"delta":{"text":"","type":"text"},"event_type":"step.delta"}`)
@@ -516,6 +527,11 @@ func codexContentToInteractionsContent(content gjson.Result) []byte {
 }
 
 func codexContentText(content gjson.Result) string {
+	if content.Get("type").Str == "refusal" {
+		if text := content.Get("refusal").Str; text != "" {
+			return text
+		}
+	}
 	for _, path := range []string{"text", "content"} {
 		if value := content.Get(path); value.Exists() && value.Type == gjson.String {
 			return value.String()

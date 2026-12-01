@@ -1,10 +1,76 @@
 package chat_completions
 
 import (
+	"strings"
 	"testing"
 
+	"github.com/Pyrokine/CLIProxyAPI/v6/internal/registry"
+	translatorcommon "github.com/Pyrokine/CLIProxyAPI/v6/internal/translator/common"
+	sdktranslator "github.com/Pyrokine/CLIProxyAPI/v6/sdk/translator"
 	"github.com/tidwall/gjson"
 )
+
+func TestRegisteredChatClaudeStructuredOutput(t *testing.T) {
+	const schema = `{ "type":"object", "properties":{"code":{"const":9007199254740993}}, "additionalProperties":false }`
+	for _, test := range []struct {
+		name, format, wantPrompt string
+		capable, wantNative      bool
+	}{
+		{
+			"selected native",
+			`{"type":"json_schema","json_schema":{"name":"answer","description":"Use the label.","schema":` +
+				schema + `}}`,
+			"Schema Name: answer\nSchema Description: Use the label.", true, true,
+		},
+		{"unbound model name", `{"type":"json_schema","json_schema":{"schema":` + schema + `}}`, schema, false, false},
+		{
+			"strict false", `{"type":"json_schema","json_schema":{"strict":false,"schema":` + schema + `}}`, schema,
+			true, false,
+		},
+		{
+			"invalid schema", `{"type":"json_schema","json_schema":{"schema":null},"schema":` + schema + `}`,
+			"JSON Schema:\nnull", true, false,
+		},
+		{"json object", `{"type":"json_object"}`, "valid JSON object", true, false},
+	} {
+		t.Run(
+			test.name, func(t *testing.T) {
+				ctx := t.Context()
+				if test.capable {
+					ctx = translatorcommon.WithClaudeStructuredOutput(
+						ctx, &translatorcommon.ClaudeStructuredOutput{Native: true},
+					)
+				}
+				payload := []byte(
+					(`{"messages":[{"role":"system","content":"Caller instruction"},{` +
+						`"role":"user","content":"Test"}],"response_format":`) + test.format + `}`,
+				)
+				body, err := sdktranslator.TranslateRequestChecked(
+					ctx, sdktranslator.FormatOpenAI, sdktranslator.FormatClaude, "claude-sonnet-5-5", payload, true,
+				)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got := gjson.GetBytes(
+					body, translatorcommon.ClaudeOutputFormatPath,
+				); got.Exists() != test.wantNative ||
+					(test.wantNative && (got.Get("type").String() != "json_schema" ||
+						got.Get("schema").Raw != schema || got.Get("strict").Exists())) {
+					t.Fatalf("unexpected wire format: %s", body)
+				}
+				prompt := gjson.GetBytes(body, "system.1.text").String()
+				if !strings.Contains(prompt, test.wantPrompt) || (test.wantNative && strings.Contains(
+					prompt, "JSON Schema:",
+				)) ||
+					gjson.GetBytes(body, "system.0.text").String() != "Caller instruction" || !gjson.GetBytes(
+					body, "stream",
+				).Bool() {
+					t.Fatalf("prompt or source fields changed: %s", body)
+				}
+			},
+		)
+	}
+}
 
 // noinspection GoTypeAssertionOnErrors
 func TestConvertOpenAIRequestToClaudeToolChoiceConstraints(t *testing.T) {
@@ -72,10 +138,12 @@ func TestConvertOpenAIRequestToClaudeToolChoiceConstraints(t *testing.T) {
 					body += `,"parallel_tool_calls":` + test.parallel
 				}
 				out, err := convertOpenAIRequestToClaudeChecked(
+					t.Context(),
 					"claude-sonnet-4-5",
 					[]byte(body+`}`),
 					false,
 					false,
+					nil,
 				)
 				if test.wantError {
 					requestError, ok := err.(claudeRequestError)
@@ -150,7 +218,9 @@ func TestConvertOpenAIRequestToClaudeToolResultCacheControl(t *testing.T) {
 					`,"cache_control":` +
 					test.messageCache +
 					`}]}`
-				out, err := convertOpenAIRequestToClaudeChecked("claude-sonnet-4-5", []byte(body), false, false)
+				out, err := convertOpenAIRequestToClaudeChecked(
+					t.Context(), "claude-sonnet-4-5", []byte(body), false, false, nil,
+				)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -599,6 +669,44 @@ func TestConvertOpenAIRequestToClaudeSystemOnlyInputKeepsFallbackUserMessage(t *
 	}
 }
 
+func TestRegisteredChatClaudeModelTokenLimit(t *testing.T) {
+	selected := &registry.ModelInfo{
+		ID: "selected-claude", MaxCompletionTokens: 24576,
+		Thinking: &registry.ThinkingSupport{Levels: []string{"high", "xhigh", "max"}},
+	}
+	for _, tt := range []struct {
+		model string
+		info  *registry.ModelInfo
+		extra string
+		want  int64
+	}{
+		{"claude-3-7-sonnet-20250219", nil, "", 8192},
+		{"claude-sonnet-5", nil, "", 128000},
+		{"claude-fable-5-2", nil, "", 64000},
+		{"model-alias", &registry.ModelInfo{ID: "claude-fable-5-2", MaxCompletionTokens: 128000}, "", 64000},
+		{selected.ID, selected, `,"reasoning_effort":"xhigh"`, 24576},
+		{selected.ID, selected, `,"max_tokens":1024,"max_completion_tokens":2048`, 1024},
+	} {
+		t.Run(
+			tt.model+tt.extra, func(t *testing.T) {
+				body := []byte(`{"model":"unbound-model","messages":[{"role":"user","content":"hi"}]` + tt.extra + `}`)
+				out := sdktranslator.TranslateRequestEnvelope(
+					t.Context(), sdktranslator.FormatOpenAI, sdktranslator.FormatClaude,
+					sdktranslator.RequestEnvelope{Model: tt.model, ModelInfo: tt.info, Body: body},
+				)
+				if got := gjson.GetBytes(out.Body, "max_tokens").Int(); out.Err != nil || got != tt.want {
+					t.Fatalf("max_tokens = %d, want %d, err=%v; output=%s", got, tt.want, out.Err, out.Body)
+				}
+				if strings.Contains(tt.extra, "reasoning_effort") && gjson.GetBytes(
+					out.Body, "output_config.effort",
+				).String() != "xhigh" {
+					t.Fatalf("declared effort changed: %s", out.Body)
+				}
+			},
+		)
+	}
+}
+
 func TestConvertOpenAIRequestToClaudeMaxCompletionTokensFallback(t *testing.T) {
 	tests := []struct {
 		name string
@@ -620,11 +728,9 @@ func TestConvertOpenAIRequestToClaudeMaxCompletionTokensFallback(t *testing.T) {
 	for _, test := range tests {
 		t.Run(
 			test.name, func(t *testing.T) {
-				for _, model := range []string{"claude-test", "claude-3-7-sonnet-20250219"} {
-					out := convertOpenAIRequestToClaudeDefault(model, []byte(test.body), false)
-					if got := gjson.GetBytes(out, "max_tokens").Int(); got != test.want {
-						t.Fatalf("model=%s max_tokens = %d, want %d; output=%s", model, got, test.want, out)
-					}
+				out := convertOpenAIRequestToClaudeDefault("claude-test", []byte(test.body), false)
+				if got := gjson.GetBytes(out, "max_tokens").Int(); got != test.want {
+					t.Fatalf("max_tokens = %d, want %d; output=%s", got, test.want, out)
 				}
 			},
 		)

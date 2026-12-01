@@ -5,7 +5,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/Pyrokine/CLIProxyAPI/v6/internal/signature"
 	"github.com/tidwall/gjson"
 )
 
@@ -62,14 +61,13 @@ func TestConvertClaudeResponseToGeminiStreamsAggregatedThinkingSignature(t *test
 			wantSignature: geminiResponseSignatureB,
 		},
 		{
-			name: "foreign signature maps to bypass",
+			name: "foreign signature is omitted",
 			events: []string{
 				`data: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}`,
 				`data: {"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"EgQK"}}`,
 				`data: {"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"AggM"}}`,
 				`data: {"type":"content_block_stop","index":0}`,
 			},
-			wantSignature: signature.GeminiSkipThoughtSignatureValidator,
 		},
 	}
 
@@ -90,6 +88,12 @@ func TestConvertClaudeResponseToGeminiStreamsAggregatedThinkingSignature(t *test
 					if index < len(testCase.events)-1 && len(chunks) != 0 {
 						t.Fatalf("event %d emitted %d chunks before signature completion", index, len(chunks))
 					}
+				}
+				if testCase.wantSignature == "" {
+					if len(chunks) != 0 {
+						t.Fatalf("incompatible signature emitted: %q", chunks)
+					}
+					return
 				}
 				if len(chunks) != 1 {
 					t.Fatalf("final chunk count = %d, want 1", len(chunks))

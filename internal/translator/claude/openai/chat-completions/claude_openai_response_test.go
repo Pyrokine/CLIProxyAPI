@@ -8,6 +8,111 @@ import (
 	"github.com/tidwall/gjson"
 )
 
+func TestClaudeChatFallbackEvidence(t *testing.T) {
+	const model = "claude-fable-5-1"
+	const first = "claude-opus-5"
+	const final = "claude-opus-4-8"
+	const from = `{"model":"client-alias","fallbacks":"default"}`
+	const wire = `{"model":"` + model + `","fallbacks":"default"}`
+	const firstBlock = `{"type":"fallback","from":{"model":"` + model + `"},"to":{"model":"` +
+		first + `"},"trigger":{"type":"refusal","category":"first","fallback_credit_token":"fixture-private"}}`
+	const secondBlock = `{"type":"fallback","from":{"model":"` + first + `"},"to":{"model":"` + final + `"}}`
+	const usage = `{"input_tokens":7,"output_tokens":4,"iterations":[{"type":"message","model":"` +
+		model + `","output_tokens":19},{"type":"fallback_message","model":"` +
+		first + `"},{"type":"fallback_message","model":"` + final + `","output_tokens":4}]}`
+	t.Run(
+		"native multi-stage", func(t *testing.T) {
+			raw := []byte(
+				`{"type":"message","id":"msg_fb","model":"` + model +
+					`","content":[{"type":"text","text":"甲 "},` + firstBlock + `,{"type":"text","text":"beta "},` +
+					secondBlock + `,{"type":"text","text":"done"}],"stop_reason":"end_turn","usage":` + usage + `}`,
+			)
+			out := convertClaudeResponseToOpenAINonStream(t.Context(), model, []byte(from), []byte(wire), raw, nil)
+			root := gjson.ParseBytes(out)
+			msg := root.Get("choices.0.message")
+			if root.Get("model").Str != final ||
+				msg.Get("fallback.to.model").Str != final || msg.Get("fallbacks.#").Int() != 2 ||
+				msg.Get("fallbacks.0.from.model").Str != model || msg.Get("fallbacks.0.to.model").Str != first ||
+				msg.Get("fallbacks.0.trigger.category").Str != "first" ||
+				msg.Get("fallbacks.0.content_offset").Int() != int64(len("甲 ")) ||
+				msg.Get("fallbacks.1.content_offset").Int() != int64(len("甲 beta ")) ||
+				msg.Get("content").Str != "甲 beta done" ||
+				strings.Contains(string(out), "fixture-private") {
+				t.Fatalf("native translation did not retain confirmed stages: %s", out)
+			}
+			assertClaudeOpenAIUsage(t, out, 7, 4, 11, 0, 0)
+		},
+	)
+	t.Run(
+		"stream model and receipts", func(t *testing.T) {
+			var state any
+			for _, tc := range []struct {
+				input, wantModel, wantReceipt string
+			}{
+				{
+					`{"type":"message_start","message":{"id":"msg_fb","model":"` +
+						model + `","usage":{"input_tokens":7}}}`,
+					"client-alias", "",
+				},
+				{`{"type":"content_block_start","index":0,"content_block":` + firstBlock + `}`, first, first},
+				{`{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"beta"}}`, first, ""},
+				{`{"type":"content_block_start","index":2,"content_block":` + secondBlock + `}`, final, final},
+				{
+					`{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":` + strings.Replace(
+						usage, `"`+final+`"`, `"`+final+`-20261001"`, 1,
+					) + `}`, final + "-20261001", final + "-20261001",
+				},
+				{`{"type":"message_stop"}`, final + "-20261001", ""},
+			} {
+				chunks := convertClaudeResponseToOpenAI(
+					t.Context(), "client-alias", []byte(from), []byte(wire), []byte("data: "+tc.input), &state,
+				)
+				if len(chunks) != 1 {
+					t.Fatalf("unexpected chunks %q for %s", chunks, tc.input)
+				}
+				root := gjson.ParseBytes(chunks[0])
+				if root.Get("model").Str != tc.wantModel ||
+					root.Get("choices.0.delta.fallback.to.model").Str != tc.wantReceipt {
+					t.Fatalf("model or stage does not match the wire: %s", chunks[0])
+				}
+				if gjson.Get(tc.input, "type").Str == "message_stop" {
+					if root.Get("choices.#").Int() != 0 || root.Get("usage.total_tokens").Int() != 11 {
+						t.Fatalf("trailing usage missing: %s", chunks[0])
+					}
+				}
+			}
+		},
+	)
+	t.Run(
+		"sticky model then usage confirmation", func(t *testing.T) {
+			var state any
+			result := convertClaudeResponseToOpenAI(
+				t.Context(), "client-alias", []byte(from), []byte(wire),
+				[]byte(`data: {"type":"message_start","message":{"model":"`+final+`"}}`), &state,
+			)
+			if len(result) != 1 || gjson.GetBytes(result[0], "model").Str != final || gjson.GetBytes(
+				result[0], "choices.0.delta.fallback",
+			).Exists() {
+				t.Fatalf("initial wire model did not remain distinct from the fallback receipt: %q", result)
+			}
+			result = convertClaudeResponseToOpenAI(
+				t.Context(),
+				"client-alias",
+				[]byte(from),
+				[]byte(wire),
+				[]byte(
+					`data: {"type":"message_delta","usage":{"iterations":[{"type":"fallback_message","model":"`+
+						final+`"}]}}`,
+				),
+				&state,
+			)
+			if len(result) != 1 || gjson.GetBytes(result[0], "choices.0.delta.fallback.to.model").Str != final {
+				t.Fatalf("confirmed sticky fallback receipt missing: %q", result)
+			}
+		},
+	)
+}
+
 func assertCachedCreationTokens(t *testing.T, payload []byte, want int64) {
 	t.Helper()
 

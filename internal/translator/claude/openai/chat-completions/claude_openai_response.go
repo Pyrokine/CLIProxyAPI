@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	translatorcommon "github.com/Pyrokine/CLIProxyAPI/v6/internal/translator/common"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/util"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
@@ -27,6 +28,7 @@ type convertAnthropicResponseToOpenAIParams struct {
 	ResponseID        string
 	FinishReason      string
 	Usage             claudeUsageTokens
+	Fallbacks         translatorcommon.ClaudeFallbacks
 	TrailingUsageSent bool
 	// Tool calls accumulator for streaming
 	ToolCallsAccumulator map[int]*toolCallAccumulator
@@ -39,6 +41,8 @@ type claudeUsageTokens struct {
 	OutputTokens             int64
 	CacheCreationInputTokens int64
 	CacheReadInputTokens     int64
+	ThinkingTokens           int64
+	HasThinkingTokens        bool
 	HasUsage                 bool
 }
 
@@ -53,6 +57,9 @@ func (u *claudeUsageTokens) merge(usage gjson.Result) {
 	if outputTokens := usage.Get("output_tokens"); outputTokens.Exists() {
 		u.OutputTokens = outputTokens.Int()
 	}
+	if thinking := usage.Get("output_tokens_details.thinking_tokens"); thinking.Type == gjson.Number {
+		u.ThinkingTokens, u.HasThinkingTokens = thinking.Int(), true
+	}
 	if cacheCreationInputTokens := usage.Get("cache_creation_input_tokens"); cacheCreationInputTokens.Exists() {
 		u.CacheCreationInputTokens = cacheCreationInputTokens.Int()
 	}
@@ -61,15 +68,18 @@ func (u *claudeUsageTokens) merge(usage gjson.Result) {
 	}
 }
 
-func (u *claudeUsageTokens) openAIUsage() (
-	promptTokens, completionTokens, totalTokens, cachedTokens, cachedCreationTokens int64,
-) {
-	cachedTokens = u.CacheReadInputTokens
-	cachedCreationTokens = u.CacheCreationInputTokens
-	promptTokens = u.InputTokens + cachedCreationTokens + cachedTokens
-	completionTokens = u.OutputTokens
-	totalTokens = promptTokens + completionTokens
-	return promptTokens, completionTokens, totalTokens, cachedTokens, cachedCreationTokens
+func (u *claudeUsageTokens) applyOpenAIUsage(out []byte) []byte {
+	prompt := u.InputTokens + u.CacheCreationInputTokens + u.CacheReadInputTokens
+	out, _ = sjson.SetBytes(out, "usage.prompt_tokens", prompt)
+	out, _ = sjson.SetBytes(out, "usage.completion_tokens", u.OutputTokens)
+	out, _ = sjson.SetBytes(out, "usage.total_tokens", prompt+u.OutputTokens)
+	out, _ = sjson.SetBytes(out, "usage.prompt_tokens_details.cached_tokens", u.CacheReadInputTokens)
+	out, _ = sjson.SetBytes(out, "usage.prompt_tokens_details.cached_creation_tokens", u.CacheCreationInputTokens)
+	out, _ = sjson.SetBytes(out, "usage.prompt_tokens_details.cache_write_tokens", u.CacheCreationInputTokens)
+	if u.HasThinkingTokens {
+		out, _ = sjson.SetBytes(out, "usage.completion_tokens_details.reasoning_tokens", u.ThinkingTokens)
+	}
+	return out
 }
 
 // toolCallAccumulator holds the state for accumulating tool call data
@@ -118,14 +128,14 @@ func convertClaudeResponseToOpenAI(
 
 	root := gjson.ParseBytes(rawJSON)
 	eventType := root.Get("type").String()
+	state := (*param).(*convertAnthropicResponseToOpenAIParams)
 
 	// Base OpenAI streaming response template
 	template := []byte((`{"id":"","object":"chat.completion.chunk","created":0,"model":"","choices":[{"index":` +
 		`0,"delta":{},"finish_reason":null}]}`))
 
-	// Set model
-	if modelName != "" {
-		template, _ = sjson.SetBytes(template, "model", modelName)
+	if model := state.Fallbacks.Model(modelName); model != "" {
+		template, _ = sjson.SetBytes(template, "model", model)
 	}
 
 	// Set response ID and creation time
@@ -156,9 +166,13 @@ func convertClaudeResponseToOpenAI(
 				"id",
 				(*param).(*convertAnthropicResponseToOpenAIParams).ResponseID,
 			)
-			template, _ = sjson.SetBytes(template, "model", modelName)
+			state.Fallbacks.Start(requestRawJSON, message.Get("model"))
+			if state.Fallbacks.Usage(message.Get("usage"), "") {
+				template = state.Fallbacks.WriteMetadata(template, "choices.0.delta.")
+			}
+			template, _ = sjson.SetBytes(template, "model", state.Fallbacks.Model(modelName))
 			template, _ = sjson.SetBytes(
-				template, "created", (*param).(*convertAnthropicResponseToOpenAIParams).CreatedAt,
+				template, "created", state.CreatedAt,
 			)
 
 			// Set initial role to assistant for the response
@@ -179,6 +193,10 @@ func convertClaudeResponseToOpenAI(
 		// Start of a content block (text, tool use, or reasoning)
 		if contentBlock := root.Get("content_block"); contentBlock.Exists() {
 			blockType := contentBlock.Get("type").String()
+			if blockType == "fallback" && state.Fallbacks.Block(contentBlock, "", 0) {
+				template, _ = sjson.SetBytes(template, "model", state.Fallbacks.Model(modelName))
+				return [][]byte{state.Fallbacks.WriteMetadata(template, "choices.0.delta.")}
+			}
 
 			if blockType == "tool_use" {
 				// Start of tool call - initialize accumulator to track arguments
@@ -302,45 +320,22 @@ func convertClaudeResponseToOpenAI(
 
 		// Handle usage information for token counts
 		if usage := root.Get("usage"); usage.Exists() {
-			usageTokens := &(*param).(*convertAnthropicResponseToOpenAIParams).Usage
-			usageTokens.merge(usage)
-			promptTokens, completionTokens, totalTokens, cachedTokens, cachedCreationTokens :=
-				usageTokens.openAIUsage()
-			template, _ = sjson.SetBytes(template, "usage.prompt_tokens", promptTokens)
-			template, _ = sjson.SetBytes(template, "usage.completion_tokens", completionTokens)
-			template, _ = sjson.SetBytes(template, "usage.total_tokens", totalTokens)
-			template, _ = sjson.SetBytes(template, "usage.prompt_tokens_details.cached_tokens", cachedTokens)
-			template, _ = sjson.SetBytes(
-				template,
-				"usage.prompt_tokens_details.cached_creation_tokens",
-				cachedCreationTokens,
-			)
-			template, _ = sjson.SetBytes(
-				template, "usage.prompt_tokens_details.cache_write_tokens", cachedCreationTokens,
-			)
+			if state.Fallbacks.Usage(usage, "") {
+				template = state.Fallbacks.WriteMetadata(template, "choices.0.delta.")
+			}
+			template, _ = sjson.SetBytes(template, "model", state.Fallbacks.Model(modelName))
+			state.Usage.merge(usage)
+			template = state.Usage.applyOpenAIUsage(template)
 		}
 		return [][]byte{template}
 
 	case "message_stop":
-		state := (*param).(*convertAnthropicResponseToOpenAIParams)
 		if !state.Usage.HasUsage || state.TrailingUsageSent {
 			return [][]byte{}
 		}
 		state.TrailingUsageSent = true
 		template, _ = sjson.SetRawBytes(template, "choices", []byte(`[]`))
-		promptTokens, completionTokens, totalTokens, cachedTokens, cachedCreationTokens := state.Usage.openAIUsage()
-		template, _ = sjson.SetBytes(template, "usage.prompt_tokens", promptTokens)
-		template, _ = sjson.SetBytes(template, "usage.completion_tokens", completionTokens)
-		template, _ = sjson.SetBytes(template, "usage.total_tokens", totalTokens)
-		template, _ = sjson.SetBytes(template, "usage.prompt_tokens_details.cached_tokens", cachedTokens)
-		template, _ = sjson.SetBytes(
-			template, "usage.prompt_tokens_details.cached_creation_tokens", cachedCreationTokens,
-		)
-		template, _ = sjson.SetBytes(
-			template,
-			"usage.prompt_tokens_details.cache_write_tokens",
-			cachedCreationTokens,
-		)
+		template = state.Usage.applyOpenAIUsage(template)
 		return [][]byte{template}
 
 	case "ping":
@@ -370,7 +365,7 @@ func mapAnthropicStopReasonToOpenAI(anthropicReason string) string {
 		return "stop"
 	case "tool_use":
 		return "tool_calls"
-	case "max_tokens":
+	case "max_tokens", "model_context_window_exceeded":
 		return "length"
 	case "stop_sequence":
 		return "stop"
@@ -427,6 +422,8 @@ func convertClaudeResponseToOpenAINonStream(
 	var stopReason string
 	var contentParts []string
 	var reasoningParts []string
+	var contentBytes int
+	var fallbacks translatorcommon.ClaudeFallbacks
 	usageTokens := claudeUsageTokens{}
 	toolCallsAccumulator := make(map[int]*toolCallAccumulator)
 
@@ -434,13 +431,18 @@ func convertClaudeResponseToOpenAINonStream(
 		native.Get("content").IsArray() {
 		messageID = native.Get("id").String()
 		model = native.Get("model").String()
+		fallbacks.Start(requestRawJSON, native.Get("model"))
 		createdAt = time.Now().Unix()
 		stopReason = native.Get("stop_reason").String()
 		usageTokens.merge(native.Get("usage"))
 		for index, block := range native.Get("content").Array() {
 			switch block.Get("type").String() {
 			case "text":
-				contentParts = append(contentParts, block.Get("text").String())
+				text := block.Get("text").String()
+				contentParts = append(contentParts, text)
+				contentBytes += len(text)
+			case "fallback":
+				fallbacks.Block(block, "content_offset", contentBytes)
 			case "thinking":
 				reasoningParts = append(reasoningParts, block.Get("thinking").String())
 			case "tool_use":
@@ -453,6 +455,7 @@ func convertClaudeResponseToOpenAINonStream(
 				toolCallsAccumulator[index] = call
 			}
 		}
+		fallbacks.Usage(native.Get("usage"), "content_offset")
 	}
 
 	for _, chunk := range chunks {
@@ -465,6 +468,8 @@ func convertClaudeResponseToOpenAINonStream(
 			if message := root.Get("message"); message.Exists() {
 				messageID = message.Get("id").String()
 				model = message.Get("model").String()
+				fallbacks.Start(requestRawJSON, message.Get("model"))
+				fallbacks.Usage(message.Get("usage"), "content_offset")
 				createdAt = time.Now().Unix()
 				usageTokens.merge(message.Get("usage"))
 			}
@@ -476,6 +481,8 @@ func convertClaudeResponseToOpenAINonStream(
 				if blockType == "thinking" {
 					// Start of thinking/reasoning content - skip for now as it's handled in delta
 					continue
+				} else if blockType == "fallback" {
+					fallbacks.Block(contentBlock, "content_offset", contentBytes)
 				} else if blockType == "tool_use" {
 					// Initialize tool call accumulator for this index
 					index := int(root.Get("index").Int())
@@ -494,7 +501,9 @@ func convertClaudeResponseToOpenAINonStream(
 				case "text_delta":
 					// Accumulate text content
 					if text := delta.Get("text"); text.Exists() {
-						contentParts = append(contentParts, text.String())
+						value := text.String()
+						contentParts = append(contentParts, value)
+						contentBytes += len(value)
 					}
 				case "thinking_delta":
 					// Accumulate reasoning/thinking content
@@ -529,30 +538,21 @@ func convertClaudeResponseToOpenAINonStream(
 				}
 			}
 			if usage := root.Get("usage"); usage.Exists() {
+				fallbacks.Usage(usage, "content_offset")
 				usageTokens.merge(usage)
 			}
 		}
 	}
 
 	if usageTokens.HasUsage {
-		promptTokens, completionTokens, totalTokens, cachedTokens, cachedCreationTokens :=
-			usageTokens.openAIUsage()
-		out, _ = sjson.SetBytes(out, "usage.prompt_tokens", promptTokens)
-		out, _ = sjson.SetBytes(out, "usage.completion_tokens", completionTokens)
-		out, _ = sjson.SetBytes(out, "usage.total_tokens", totalTokens)
-		out, _ = sjson.SetBytes(out, "usage.prompt_tokens_details.cached_tokens", cachedTokens)
-		out, _ = sjson.SetBytes(
-			out,
-			"usage.prompt_tokens_details.cached_creation_tokens",
-			cachedCreationTokens,
-		)
-		out, _ = sjson.SetBytes(out, "usage.prompt_tokens_details.cache_write_tokens", cachedCreationTokens)
+		out = usageTokens.applyOpenAIUsage(out)
 	}
 
 	// Set basic response fields including message ID, creation time, and model
 	out, _ = sjson.SetBytes(out, "id", messageID)
 	out, _ = sjson.SetBytes(out, "created", createdAt)
-	out, _ = sjson.SetBytes(out, "model", model)
+	out, _ = sjson.SetBytes(out, "model", fallbacks.Model(model))
+	out = fallbacks.WriteMetadata(out, "choices.0.message.")
 
 	// Set message content by combining all text parts
 	messageContent := strings.Join(contentParts, "")
@@ -597,14 +597,11 @@ func convertClaudeResponseToOpenAINonStream(
 			out, _ = sjson.SetBytes(out, argumentsPath, arguments)
 			toolCallsCount++
 		}
-		if toolCallsCount > 0 {
-			out, _ = sjson.SetBytes(out, "choices.0.finish_reason", "tool_calls")
-		} else if finishReason := mapAnthropicStopReasonToOpenAI(stopReason); finishReason != "stop" {
-			out, _ = sjson.SetBytes(out, "choices.0.finish_reason", finishReason)
+		if toolCallsCount > 0 && stopReason == "" {
+			stopReason = "tool_use"
 		}
-	} else if finishReason := mapAnthropicStopReasonToOpenAI(stopReason); finishReason != "stop" {
-		out, _ = sjson.SetBytes(out, "choices.0.finish_reason", finishReason)
 	}
+	out, _ = sjson.SetBytes(out, "choices.0.finish_reason", mapAnthropicStopReasonToOpenAI(stopReason))
 
 	return out
 }

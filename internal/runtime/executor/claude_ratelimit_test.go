@@ -132,6 +132,110 @@ func TestClassifyClaudeUpstreamRateLimitScope(t *testing.T) {
 	}
 }
 
+func TestClaudeHTTPBalanceRejectionRequiresNativeEndpoint(t *testing.T) {
+	const balance = ((`{"type":"error","error":{"type":"invalid_request_error",` +
+		`"message":"Your credit balance is too low to `) +
+		`access the Anthropic API."}}`)
+	for _, tc := range []struct {
+		name, endpoint, reply string
+		status, wantStatus    int
+		wantScope             cliproxyexecutor.StateEffectScope
+	}{
+		{
+			"native balance", "https://api.anthropic.com/v1/messages", balance, 400, 402,
+			cliproxyexecutor.StateEffectScopeCredential,
+		},
+		{
+			"compatible balance text", "https://claude.fixture.invalid/v1/messages", balance, 400, 400,
+			cliproxyexecutor.StateEffectScopeRequest,
+		},
+		{
+			"ordinary validation", "https://api.anthropic.com/v1/messages",
+			`{"error":{"type":"invalid_request_error","message":"bad input"}}`, 400, 400,
+			cliproxyexecutor.StateEffectScopeRequest,
+		},
+		{
+			"account permission", "https://api.anthropic.com/v1/messages",
+			`{"error":{"type":"permission_error","message":"account access denied"}}`, 403, 403,
+			cliproxyexecutor.StateEffectScopeCredential,
+		},
+	} {
+		t.Run(
+			tc.name, func(t *testing.T) {
+				ctx := util.WithRoundTripper(
+					t.Context(), &auditClaudeContractTransport{
+						respond: func(request *http.Request) (*http.Response, error) {
+							return &http.Response{
+								StatusCode: tc.status, Body: io.NopCloser(strings.NewReader(tc.reply)),
+								Request: request,
+							}, nil
+						},
+					},
+				)
+				req, err := http.NewRequestWithContext(ctx, http.MethodPost, tc.endpoint, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				executor := NewClaudeExecutor(&config.Config{})
+				_, _, err = executor.openClaudeResponse(
+					ctx, nil,
+					&claudeRequest{httpReq: req, reporter: newUsageReporter(ctx, executor, "claude-test", nil)},
+				)
+				var typed cliproxyexecutor.ExecutionDispositionError
+				if !errors.As(err, &typed) || testExecutorStatusCode(err) != tc.wantStatus || err.Error() != tc.reply {
+					t.Fatalf(
+						"response=%v status=%d, want %d with original body", err, testExecutorStatusCode(err),
+						tc.wantStatus,
+					)
+				}
+				if got := typed.ExecutionDisposition(); got.EffectScope != tc.wantScope {
+					t.Fatalf("response disposition = %+v, want %s", got, tc.wantScope)
+				}
+			},
+		)
+	}
+}
+
+func TestClaudeLateStreamPolicyErrorRetainsFailedRequestOutcome(t *testing.T) {
+	var state claudeStreamingValidator
+	if err := state.observe(
+		[]byte(`data: {"type":"message_start","message":{"id":"msg_synthetic","model":"claude-test"}}`)); err != nil {
+		t.Fatal(err)
+	}
+	failure := state.observe(
+		[]byte(`data: {"type":"error","error":{"code":"content_policy_violation","message":"request refused"}}`),
+	)
+	var typed cliproxyexecutor.ExecutionDispositionError
+	if !errors.As(failure, &typed) {
+		t.Fatalf("expected typed rejection, got %v", failure)
+	}
+	if got := typed.ExecutionDisposition(); got.Outcome != cliproxyexecutor.ExecutionOutcomeFailed ||
+		got.EffectScope != cliproxyexecutor.StateEffectScopeRequest ||
+		got.RetryDirective != cliproxyexecutor.RetryDirectiveNoRetry {
+		t.Fatalf("accepted stream rejection disposition = %+v", got)
+	}
+}
+
+func TestClaudeFastPreservesStatusFromErrorInsideSuccessfulHTTP(t *testing.T) {
+	upstream := acceptedRequestError{
+		responseStartedError{
+			cause: statusErr{
+				code: http.StatusBadRequest, msg: "synthetic policy rejection", requestScoped: true,
+			},
+		},
+	}
+	err := wrapClaudeFastRequestError(true, http.StatusOK, upstream)
+	if got := testExecutorStatusCode(err); got != http.StatusBadRequest {
+		t.Fatalf("error status = %d, want %d", got, http.StatusBadRequest)
+	}
+	var disposition cliproxyexecutor.ExecutionDispositionError
+	if !errors.As(
+		err, &disposition,
+	) || disposition.ExecutionDisposition().RetryDirective != cliproxyexecutor.RetryDirectiveNoRetry {
+		t.Fatalf("error lost terminal no_retry: %v", err)
+	}
+}
+
 func TestClaudeFastDirectResponsePreservesRateLimitScope(t *testing.T) {
 	const body = `{"type":"error","error":{"type":"rate_limit_error","message":"rate limit exceeded"}}`
 	tests := []struct {

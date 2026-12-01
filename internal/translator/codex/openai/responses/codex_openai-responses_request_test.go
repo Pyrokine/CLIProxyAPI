@@ -466,8 +466,8 @@ func TestConvertOpenAIResponsesRequestToCodexNormalizesRequiredFields(t *testing
 	if store := gjson.GetBytes(output, "store"); store.Type != gjson.False {
 		t.Fatalf("store = %s, want false", store.Raw)
 	}
-	if parallel := gjson.GetBytes(output, "parallel_tool_calls"); parallel.Type != gjson.True {
-		t.Fatalf("parallel_tool_calls = %s, want true", parallel.Raw)
+	if parallel := gjson.GetBytes(output, "parallel_tool_calls"); parallel.Type != gjson.False {
+		t.Fatalf("parallel_tool_calls = %s, want false", parallel.Raw)
 	}
 	include := gjson.GetBytes(output, "include").Array()
 	if len(include) != 1 || include[0].Type != gjson.String ||
@@ -520,8 +520,10 @@ func TestConvertOpenAIResponsesRequestToCodexNormalizesRequiredFields(t *testing
 		t.Fatalf("metadata.sentinel = %q, want keep", got)
 	}
 
+	if got := gjson.GetBytes(output, "max_output_tokens").Raw; got != "4096" {
+		t.Fatalf("max_output_tokens = %q, want 4096: %s", got, output)
+	}
 	for _, path := range []string{
-		"max_output_tokens",
 		"max_completion_tokens",
 		"temperature",
 		"top_p",

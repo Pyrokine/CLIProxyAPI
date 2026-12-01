@@ -126,6 +126,20 @@ func TestInterruptExecutionSessionAfterTerminal(t *testing.T) {
 							if errRead != nil {
 								return
 							}
+							if string(payload) != `{"type":"response.create"}` {
+								t.Errorf("late interrupt forwarded before the next response: %s", payload)
+								return
+							}
+							if err = conn.WriteMessage(
+								websocket.TextMessage, []byte(`{"type":"response.created","response":{"id":"r2"}}`),
+							); err != nil {
+								t.Errorf("write r2 creation: %v", err)
+								return
+							}
+							_, payload, errRead = conn.ReadMessage()
+							if errRead != nil {
+								return
+							}
 							if string(payload) != `{"type":"response.interrupt","response_id":"r2"}` {
 								t.Errorf("late interrupt contaminated next response: %s", payload)
 							}
@@ -181,6 +195,10 @@ func TestInterruptExecutionSessionAfterTerminal(t *testing.T) {
 				}
 				readCh = make(chan codexWebsocketRead, 4)
 				sess.setActive(client, readCh)
+				if err = client.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.create"}`)); err != nil {
+					t.Fatal(err)
+				}
+				read()
 				if err = executor.InterruptExecutionSession(t.Context(), sessionID, late); err != nil {
 					t.Fatalf("late r1 during r2 = %v", err)
 				}

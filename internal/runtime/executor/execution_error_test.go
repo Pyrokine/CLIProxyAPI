@@ -2,6 +2,7 @@ package executor
 
 import (
 	"errors"
+	"fmt"
 	"net/http"
 	"testing"
 	"time"
@@ -142,6 +143,71 @@ func TestResponseStartedErrorPreservesTypedSemantics(t *testing.T) {
 		disposition.EffectScope != cliproxyexecutor.StateEffectScopeQuotaFamily ||
 		disposition.EffectKey != "shared-family" {
 		t.Fatalf("execution disposition = %+v", disposition)
+	}
+}
+
+func TestCodexCapacityErrorPreservesCauseAfterOutput(t *testing.T) {
+	capacity := codexCapacityError{
+		code:    http.StatusTooManyRequests,
+		msg:     "model capacity",
+		headers: http.Header{"X-Request-Id": {"fixture"}},
+	}
+	original := fmt.Errorf("reading upstream stream: %w", capacity)
+	if err := codexStreamErrorAfterOutput(original, false); err != original {
+		t.Fatalf("before output error = %v", err)
+	}
+	late := codexStreamErrorAfterOutput(original, true)
+	if !errors.Is(late, original) || late.Error() != original.Error() {
+		t.Fatalf("wrapped capacity error lost its cause: %v", late)
+	}
+	var marker interface{ IsModelCapacityError() bool }
+	if !errors.As(late, &marker) || !marker.IsModelCapacityError() {
+		t.Fatal("capacity marker missing after output")
+	}
+	result, ok := errors.AsType[codexAcceptedOutputError](late)
+	if !ok || result.StatusCode() != http.StatusTooManyRequests || result.Headers().Get("X-Request-Id") != "fixture" {
+		t.Fatalf("upstream response evidence lost: %v", late)
+	}
+	disposition := result.ExecutionDisposition()
+	if disposition.RetryDirective != cliproxyexecutor.RetryDirectiveNoRetry ||
+		disposition.Outcome != cliproxyexecutor.ExecutionOutcomeFailed ||
+		disposition.EffectScope != cliproxyexecutor.StateEffectScopeExactModel {
+		t.Fatalf("capacity error after output disposition = %+v", disposition)
+	}
+}
+
+func TestStructuredContentPolicyErrorsRemainRequestScoped(t *testing.T) {
+	body := []byte(`{"type":"error","error":{"code":"content_policy_violation","message":"request refused"}}`)
+	headers := http.Header{"Retry-After": {"10"}}
+	codexErr, ok := parseCodexEventError(body, headers)
+	if !ok {
+		t.Fatal("Codex error envelope was not recognized")
+	}
+	for _, err := range []error{newUpstreamStatusErr(http.StatusTooManyRequests, body, headers), codexErr} {
+		var typed cliproxyexecutor.ExecutionDispositionError
+		if !errors.As(err, &typed) {
+			t.Fatalf("no disposition for %T", err)
+		}
+		if got := typed.ExecutionDisposition(); got.RetryDirective != cliproxyexecutor.RetryDirectiveNoRetry ||
+			got.EffectScope != cliproxyexecutor.StateEffectScopeRequest {
+			t.Fatalf("policy refusal disposition = %+v", got)
+		}
+	}
+	late := codexStreamErrorAfterOutput(
+		codexErr, true,
+	).(cliproxyexecutor.ExecutionDispositionError).ExecutionDisposition()
+	if late.Outcome != cliproxyexecutor.ExecutionOutcomeFailed ||
+		late.RetryDirective != cliproxyexecutor.RetryDirectiveNoRetry {
+		t.Fatalf("late policy refusal disposition = %+v", late)
+	}
+	for _, payload := range []string{
+		`{"type":"response.metadata","error":{"code":"content_policy_violation"}}`,
+		`{"type":"response.output_text.delta","delta":"content_policy_violation"}`,
+		`{"response":{"error":false},"status":403}`,
+	} {
+		if _, ok := parseCodexEventError([]byte(payload), headers); ok {
+			t.Fatalf("classified non-error frame: %s", payload)
+		}
 	}
 }
 

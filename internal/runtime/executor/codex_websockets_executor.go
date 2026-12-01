@@ -20,6 +20,7 @@ import (
 
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/client/grokbuild"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/config"
+	"github.com/Pyrokine/CLIProxyAPI/v6/internal/logging"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/misc"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/runtime/executor/helps"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/util"
@@ -48,7 +49,10 @@ const (
 // not available over WebSocket (e.g. /responses/compact) and for WebSocket upgrade failures.
 type codexWebsocketsExecutor struct {
 	*codexExecutor
+	*codexWebsocketSessionStore
+}
 
+type codexWebsocketSessionStore struct {
 	sessMu   sync.Mutex
 	sessions map[string]*codexWebsocketSession
 }
@@ -108,6 +112,7 @@ type codexWebsocketSession struct {
 	activeCancel context.CancelFunc
 
 	responseStateConn   *websocket.Conn
+	activeResponseID    string
 	terminalResponseIDs map[string]struct{}
 
 	readerConn *websocket.Conn
@@ -121,8 +126,8 @@ type codexWebsocketSession struct {
 
 func newCodexWebsocketsExecutor(cfg *config.Config) *codexWebsocketsExecutor {
 	return &codexWebsocketsExecutor{
-		codexExecutor: newCodexExecutor(cfg),
-		sessions:      make(map[string]*codexWebsocketSession),
+		codexExecutor:              newCodexExecutor(cfg),
+		codexWebsocketSessionStore: &codexWebsocketSessionStore{sessions: make(map[string]*codexWebsocketSession)},
 	}
 }
 
@@ -143,6 +148,7 @@ func (s *codexWebsocketSession) setActive(conn *websocket.Conn, ch chan codexWeb
 	}
 	s.activeConn = conn
 	s.activeCh = ch
+	s.activeResponseID = ""
 	s.activeDone = nil
 	s.activeCancel = nil
 	if conn != nil && ch != nil {
@@ -164,6 +170,7 @@ func (s *codexWebsocketSession) clearActive(conn *websocket.Conn, ch chan codexW
 	}
 	s.activeConn = nil
 	s.activeCh = nil
+	s.activeResponseID = ""
 	if s.activeCancel != nil {
 		s.activeCancel()
 	}
@@ -209,10 +216,12 @@ func (s *codexWebsocketSession) writeMessage(conn *websocket.Conn, msgType int, 
 	}
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
-	if err := s.upstreamDisconnectError(conn); err != nil {
-		return err
+	if s.upstreamDisconnectError(conn) != nil {
+		return cliproxyexecutor.NewUpstreamWebsocketReplayRequiredError()
 	}
-	return conn.WriteMessage(msgType, payload)
+	err := conn.WriteMessage(msgType, payload)
+	s.setUpstreamDisconnectError(conn, err)
+	return err
 }
 
 func (s *codexWebsocketSession) setMultiAgentV2Optimized(conn *websocket.Conn, optimized bool) {
@@ -426,14 +435,27 @@ func (e *codexWebsocketsExecutor) Execute(
 		return e.codexExecutor.executeCompact(ctx, auth, req, opts)
 	}
 
-	baseModel, apiKey, baseURL := codexResolveBase(auth, req.Model)
+	ctx, baseModel, apiKey, baseURL, err := e.codexResponsesRoute(ctx, auth, req, opts)
+	if err != nil {
+		return resp, err
+	}
+
+	ctx, err = prepareCodexCompaction(ctx, auth, &req, &opts, baseModel, baseURL, apiKey)
+	if err != nil {
+		return resp, err
+	}
+	if state := codexCompactionFromContext(ctx); state != nil && state.summary {
+		return e.codexExecutor.executeResponse(ctx, auth, req, opts, baseModel, apiKey, baseURL)
+	}
 
 	reporter := newUsageReporter(ctx, e, baseModel, auth)
 	ctx = reporter.withContext(ctx)
 	defer reporter.trackFailure(ctx, &err)
+	defer func() { err = codexRequestPartitionError(ctx, err) }()
 
 	from := opts.SourceFormat
 	to := sdktranslator.FromString("codex")
+	ctx = e.withCodexCommentary(ctx, auth, req, opts, baseModel, baseURL)
 	prepared, err := codexResponsesBody(
 		ctx, e.cfg, auth, baseModel, req.Model, e.Identifier(), from, opts, req, false, true,
 	)
@@ -445,6 +467,7 @@ func (e *codexWebsocketsExecutor) Execute(
 	if err != nil {
 		return resp, err
 	}
+	ctx = codexCommentaryAfterModelSelection(ctx, baseModel, body)
 	originalPayload := prepared.OriginalPayload
 	body, replayScope, errReplay := applyCodexReasoningReplayCacheRequired(ctx, auth, from, req, opts, body)
 	if errReplay != nil {
@@ -457,17 +480,16 @@ func (e *codexWebsocketsExecutor) Execute(
 		return resp, err
 	}
 
-	body, wsHeaders := applyCodexPromptCacheHeadersWithContext(ctx, from, req, body, opts.Headers)
-	upstreamBody, identityState := applyCodexIdentityConfuseBody(
-		e.cfg, auth, originalPayload, body, req.Metadata[codexConfiguredPromptCacheMetadataKey] == true,
+	body, wsHeaders, identityState, modelHeaders := e.websocketRequestData(
+		ctx, auth, apiKey, req, opts, originalPayload, body, prepared.Native,
 	)
-	body = upstreamBody
+	if codexNativeResponsesRoute(ctx, auth, baseURL) {
+		if err := validateCodexHostedImages(body, wsHeaders, gjson.GetBytes(body, "model").Str, e.cfg); err != nil {
+			return resp, err
+		}
+	}
 	reporter.setTranslatedReasoningEffort(body, to.String())
 	clientBody := body
-	wsHeaders = applyCodexWebsocketHeaders(ctx, wsHeaders, auth, apiKey, e.cfg, prepared.Native, opts.Headers)
-	applyCodexIdentityConfuseHeaders(wsHeaders, &identityState)
-	applyCodexRoutingHint(ctx, wsHeaders, auth, gjson.GetBytes(body, "model").String(), body, opts.Headers)
-	modelHeaders := applyModelHeaderOverrides(wsHeaders, gjson.GetBytes(body, "model").String(), e.Identifier())
 
 	var authID string
 	if auth != nil {
@@ -482,7 +504,7 @@ func (e *codexWebsocketsExecutor) Execute(
 		defer sess.reqMu.Unlock()
 	}
 
-	wsReqBody := buildCodexWebsocketRequestBody(upstreamBody)
+	wsReqBody := buildCodexWebsocketRequestBody(body)
 	wsReqLog := codexWebsocketRequestLog(wsURL, wsHeaders, wsReqBody, e.Identifier(), auth)
 	recordUpstreamRequest(ctx, e.cfg, wsURL, wsHeaders.Clone(), wsReqBody, e.Identifier(), auth)
 	recordAPIWebsocketRequest(ctx, e.cfg, wsReqLog)
@@ -493,7 +515,7 @@ func (e *codexWebsocketsExecutor) Execute(
 	var errDial error
 	if cliproxyexecutor.RequiredUpstreamWebsocket(ctx) {
 		conn = existingCodexWebsocketSessionConn(
-			sess, authID, wsURL, cliproxyauth.AccessTokenSHA256(auth), effectiveProxyURL(ctx, e.cfg, auth),
+			sess, authID, wsURL, codexWebsocketCredentialHash(ctx, auth), effectiveProxyURL(ctx, e.cfg, auth),
 		)
 		if conn != nil {
 			sess.connMu.Lock()
@@ -509,17 +531,10 @@ func (e *codexWebsocketsExecutor) Execute(
 		)
 	}
 	if errDial != nil {
-		bodyErr, normalizedDialErr := codexWebsocketDialError(respHS, errDial)
-		if respHS != nil {
-			recordAPIWebsocketUpgradeRejection(
-				ctx,
-				e.cfg,
-				websocketUpgradeRequestLog(wsReqLog),
-				respHS.StatusCode,
-				respHS.Header.Clone(),
-				bodyErr,
-				respHS,
-			)
+		bodyErr, normalizedDialErr, readErr := codexWebsocketDialError(respHS, errDial)
+		recordCodexWebsocketUpgradeRejection(ctx, e.cfg, wsReqLog, respHS, bodyErr)
+		if readErr != nil {
+			recordAPIResponseError(ctx, e.cfg, readErr)
 		}
 		recordAPIResponseError(ctx, e.cfg, normalizedDialErr)
 		recordAPIWebsocketError(ctx, e.cfg, "dial", normalizedDialErr)
@@ -574,9 +589,11 @@ func (e *codexWebsocketsExecutor) Execute(
 		)
 	}
 
-	responseStarted := false
+	observedUsage := streamUsageBuffer{responsesUsage: true}
+	responseStarted, sawOutput := false, false
 	outputItemsByIndex := make(map[int64][]byte)
 	var outputItemsFallback [][]byte
+	commentaryPhases := codexCommentaryPhases(ctx, opts)
 	for {
 		if ctx != nil && ctx.Err() != nil {
 			return resp, ctx.Err()
@@ -589,6 +606,7 @@ func (e *codexWebsocketsExecutor) Execute(
 			}
 			recordAPIResponseError(ctx, e.cfg, errRead)
 			recordAPIWebsocketError(ctx, e.cfg, "read", errRead)
+			reporter.publishFailureWithDetail(ctx, observedUsage.detail, errRead)
 			return resp, errRead
 		}
 		if msgType != websocket.TextMessage {
@@ -613,7 +631,23 @@ func (e *codexWebsocketsExecutor) Execute(
 		appendAPIResponseChunk(ctx, e.cfg, payload)
 		appendAPIWebsocketResponse(ctx, e.cfg, payload)
 
+		if !gjson.ValidBytes(payload) {
+			err := markResponseStarted(
+				statusErr{
+					code: http.StatusBadGateway,
+					msg:  "codex websockets executor: upstream returned malformed event data",
+				},
+			)
+			if sess != nil {
+				e.invalidateUpstreamConn(sess, conn, "upstream_error", err)
+			}
+			recordAPIResponseError(ctx, e.cfg, err)
+			reporter.publishFailureWithDetail(ctx, observedUsage.detail, err)
+			return resp, err
+		}
+		observedUsage.observeOpenAIEvent(payload)
 		if wsErr, ok := parseCodexWebsocketError(payload); ok {
+			wsErr = codexStreamErrorAfterOutput(wsErr, sawOutput)
 			if errClearReplay := clearCodexReasoningReplayOnInvalidSignature(
 				ctx,
 				replayScope,
@@ -627,12 +661,15 @@ func (e *codexWebsocketsExecutor) Execute(
 			}
 			recordAPIResponseError(ctx, e.cfg, wsErr)
 			recordAPIWebsocketError(ctx, e.cfg, "upstream_error", wsErr)
+			reporter.publishFailureWithDetail(ctx, observedUsage.detail, wsErr)
 			return resp, wsErr
 		}
 
 		payload = normalizeCodexCompletionEvent(payload)
 		payload = helps.RestoreCodexMultiAgentV2Response(payload, restoreMultiAgentV2)
+		payload = commentaryPhases.patch(payload)
 		eventType := gjson.GetBytes(payload, "type").String()
+		sawOutput = sawOutput || codexOutputEvent(eventType)
 		switch eventType {
 		case "response.output_item.done":
 			collectCodexOutputItemDone(payload, outputItemsByIndex, &outputItemsFallback)
@@ -656,8 +693,7 @@ func (e *codexWebsocketsExecutor) Execute(
 					)
 				}
 				recordAPIResponseError(ctx, e.cfg, errTranslate)
-				detail, _ := parseCodexUsage(payload)
-				reporter.publishFailureWithDetail(ctx, detail, errTranslate)
+				reporter.publishFailureWithDetail(ctx, observedUsage.detail, errTranslate)
 				return resp, errTranslate
 			}
 			if eventType == "response.completed" {
@@ -665,11 +701,11 @@ func (e *codexWebsocketsExecutor) Execute(
 			}
 			observeResponseTokenEvent(ctx, payload)
 			reporter.observeResponseModel(payload)
-			if detail, ok := parseCodexUsage(payload); ok {
+			if detail, ok := observedUsage.detailValue(); ok {
 				reporter.publish(ctx, detail)
 			}
 			reporter.ensurePublished(ctx)
-			publishCodexImageToolUsage(ctx, reporter, clientBody, payload)
+			publishCodexImageToolUsage(ctx, reporter, clientBody, payload, outputItemsByIndex, outputItemsFallback)
 			resp = cliproxyexecutor.Response{Payload: out}
 			return resp, nil
 		}
@@ -681,8 +717,12 @@ func (e *codexWebsocketsExecutor) ExecuteStream(
 	auth *cliproxyauth.Auth,
 	req cliproxyexecutor.Request,
 	opts cliproxyexecutor.Options,
-) (_ *cliproxyexecutor.StreamResult, err error) {
-	log.Debugf("Executing Codex Websockets stream request with auth ID: %s, model: %s", auth.ID, req.Model)
+) (resp *cliproxyexecutor.StreamResult, err error) {
+	var authID string
+	if auth != nil {
+		authID = auth.ID
+	}
+	log.Debugf("Executing Codex Websockets stream request with auth ID: %s, model: %s", authID, req.Model)
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -693,14 +733,27 @@ func (e *codexWebsocketsExecutor) ExecuteStream(
 		}
 	}
 
-	baseModel, apiKey, baseURL := codexResolveBase(auth, req.Model)
+	ctx, baseModel, apiKey, baseURL, err := e.codexResponsesRoute(ctx, auth, req, opts)
+	if err != nil {
+		return resp, err
+	}
+
+	ctx, err = prepareCodexCompaction(ctx, auth, &req, &opts, baseModel, baseURL, apiKey)
+	if err != nil {
+		return resp, err
+	}
+	if state := codexCompactionFromContext(ctx); state != nil && state.summary {
+		return e.codexExecutor.streamLocalCompaction(ctx, auth, req, opts, baseModel, apiKey, baseURL)
+	}
 
 	reporter := newUsageReporter(ctx, e, baseModel, auth)
 	ctx = reporter.withContext(ctx)
 	defer reporter.trackFailure(ctx, &err)
+	defer func() { err = codexRequestPartitionError(ctx, err) }()
 
 	from := opts.SourceFormat
 	to := sdktranslator.FromString("codex")
+	ctx = e.withCodexCommentary(ctx, auth, req, opts, baseModel, baseURL)
 	prepared, err := codexResponsesBody(
 		ctx, e.cfg, auth, baseModel, req.Model, e.Identifier(), from, opts, req, true, true,
 	)
@@ -712,6 +765,7 @@ func (e *codexWebsocketsExecutor) ExecuteStream(
 	if err != nil {
 		return nil, err
 	}
+	ctx = codexCommentaryAfterModelSelection(ctx, baseModel, body)
 	originalPayload := prepared.OriginalPayload
 	body, replayScope, errReplay := applyCodexReasoningReplayCacheRequired(ctx, auth, from, req, opts, body)
 	if errReplay != nil {
@@ -725,19 +779,16 @@ func (e *codexWebsocketsExecutor) ExecuteStream(
 		return nil, err
 	}
 
-	body, wsHeaders := applyCodexPromptCacheHeadersWithContext(ctx, from, req, body, opts.Headers)
-	upstreamBody, identityState := applyCodexIdentityConfuseBody(
-		e.cfg, auth, originalPayload, body, req.Metadata[codexConfiguredPromptCacheMetadataKey] == true,
+	body, wsHeaders, identityState, modelHeaders := e.websocketRequestData(
+		ctx, auth, apiKey, req, opts, originalPayload, body, prepared.Native,
 	)
-	body = upstreamBody
+	if codexNativeResponsesRoute(ctx, auth, baseURL) {
+		if err := validateCodexHostedImages(body, wsHeaders, gjson.GetBytes(body, "model").Str, e.cfg); err != nil {
+			return nil, err
+		}
+	}
 	reporter.setTranslatedReasoningEffort(body, to.String())
 	clientBody := body
-	wsHeaders = applyCodexWebsocketHeaders(ctx, wsHeaders, auth, apiKey, e.cfg, prepared.Native, opts.Headers)
-	applyCodexIdentityConfuseHeaders(wsHeaders, &identityState)
-	applyCodexRoutingHint(ctx, wsHeaders, auth, gjson.GetBytes(body, "model").String(), body, opts.Headers)
-	modelHeaders := applyModelHeaderOverrides(wsHeaders, gjson.GetBytes(body, "model").String(), e.Identifier())
-
-	authID := auth.ID
 
 	// noinspection GoDfaConstantCondition,GoMaybeNil — sess may or may not be nil depending on runtime path.
 	executionSessionID := executionSessionIDFromOptions(opts)
@@ -749,7 +800,7 @@ func (e *codexWebsocketsExecutor) ExecuteStream(
 		}
 	}
 
-	wsReqBody := buildCodexWebsocketRequestBody(upstreamBody)
+	wsReqBody := buildCodexWebsocketRequestBody(body)
 	wsReqLog := codexWebsocketRequestLog(wsURL, wsHeaders, wsReqBody, e.Identifier(), auth)
 	recordUpstreamRequest(ctx, e.cfg, wsURL, wsHeaders.Clone(), wsReqBody, e.Identifier(), auth)
 	recordAPIWebsocketRequest(ctx, e.cfg, wsReqLog)
@@ -762,8 +813,10 @@ func (e *codexWebsocketsExecutor) ExecuteStream(
 		if sess == nil {
 			return nil, cliproxyexecutor.NewUpstreamWebsocketReplayRequiredError()
 		}
+		// The session closer owns the borrowed connection.
+		//goland:noinspection GoResourceLeak
 		conn = existingCodexWebsocketSessionConn(
-			sess, authID, wsURL, cliproxyauth.AccessTokenSHA256(auth), effectiveProxyURL(ctx, e.cfg, auth),
+			sess, authID, wsURL, codexWebsocketCredentialHash(ctx, auth), effectiveProxyURL(ctx, e.cfg, auth),
 		)
 		if conn == nil {
 			sess.reqMu.Unlock()
@@ -782,17 +835,10 @@ func (e *codexWebsocketsExecutor) ExecuteStream(
 		upstreamHeaders = respHS.Header.Clone()
 	}
 	if errDial != nil {
-		bodyErr, normalizedDialErr := codexWebsocketDialError(respHS, errDial)
-		if respHS != nil {
-			recordAPIWebsocketUpgradeRejection(
-				ctx,
-				e.cfg,
-				websocketUpgradeRequestLog(wsReqLog),
-				respHS.StatusCode,
-				respHS.Header.Clone(),
-				bodyErr,
-				respHS,
-			)
+		bodyErr, normalizedDialErr, readErr := codexWebsocketDialError(respHS, errDial)
+		recordCodexWebsocketUpgradeRejection(ctx, e.cfg, wsReqLog, respHS, bodyErr)
+		if readErr != nil {
+			recordAPIResponseError(ctx, e.cfg, readErr)
 		}
 		recordAPIResponseError(ctx, e.cfg, normalizedDialErr)
 		recordAPIWebsocketError(ctx, e.cfg, "dial", normalizedDialErr)
@@ -848,6 +894,7 @@ func (e *codexWebsocketsExecutor) ExecuteStream(
 		)
 	}
 
+	observedUsage := streamUsageBuffer{responsesUsage: true}
 	out := make(chan cliproxyexecutor.StreamChunk)
 	go func() {
 		terminateReason := "completed"
@@ -870,6 +917,7 @@ func (e *codexWebsocketsExecutor) ExecuteStream(
 		}()
 
 		send := func(chunk cliproxyexecutor.StreamChunk) bool {
+			chunk.Err = codexRequestPartitionError(ctx, chunk.Err)
 			if ctx == nil {
 				out <- chunk
 				return true
@@ -890,16 +938,20 @@ func (e *codexWebsocketsExecutor) ExecuteStream(
 			terminateReason = "context_done"
 			terminateErr = errContext
 			recordAPIResponseError(ctx, e.cfg, errContext)
-			reporter.publishFailure(ctx, errContext)
+			reporter.publishFailureWithDetail(ctx, observedUsage.detail, errContext)
 			return errContext
 		}
 
 		var param any
 		inputTokensHandled := from != sdktranslator.FormatClaude ||
 			cliproxyexecutor.ResponseFormatOrSource(opts) != sdktranslator.FormatClaude
+		var finalClaudeFormat gjson.Result
+		if !inputTokensHandled {
+			finalClaudeFormat = gjson.GetBytes(wsReqBody, "text.format")
+		}
 		outputItemsByIndex := make(map[int64][]byte)
 		var outputItemsFallback [][]byte
-		responseStarted := false
+		responseStarted, sawOutput := false, false
 		for {
 			if ctx != nil && ctx.Err() != nil {
 				errContext := failContext()
@@ -921,7 +973,7 @@ func (e *codexWebsocketsExecutor) ExecuteStream(
 				terminateErr = errRead
 				recordAPIResponseError(ctx, e.cfg, errRead)
 				recordAPIWebsocketError(ctx, e.cfg, "read", errRead)
-				reporter.publishFailure(ctx, errRead)
+				reporter.publishFailureWithDetail(ctx, observedUsage.detail, errRead)
 				_ = send(cliproxyexecutor.StreamChunk{Err: errRead})
 				return
 			}
@@ -934,7 +986,7 @@ func (e *codexWebsocketsExecutor) ExecuteStream(
 					terminateErr = errBinary
 					recordAPIResponseError(ctx, e.cfg, errBinary)
 					recordAPIWebsocketError(ctx, e.cfg, "unexpected_binary", errBinary)
-					reporter.publishFailure(ctx, errBinary)
+					reporter.publishFailureWithDetail(ctx, observedUsage.detail, errBinary)
 					if sess != nil {
 						e.invalidateUpstreamConn(sess, conn, "unexpected_binary", errBinary)
 					}
@@ -966,7 +1018,7 @@ func (e *codexWebsocketsExecutor) ExecuteStream(
 				terminateErr = errMalformed
 				recordAPIResponseError(ctx, e.cfg, errMalformed)
 				recordAPIWebsocketError(ctx, e.cfg, "upstream_error", errMalformed)
-				reporter.publishFailure(ctx, errMalformed)
+				reporter.publishFailureWithDetail(ctx, observedUsage.detail, errMalformed)
 				if sess != nil {
 					e.invalidateUpstreamConn(sess, conn, "upstream_error", errMalformed)
 				}
@@ -974,7 +1026,9 @@ func (e *codexWebsocketsExecutor) ExecuteStream(
 				return
 			}
 
+			observedUsage.observeOpenAIEvent(payload)
 			if wsErr, ok := parseCodexWebsocketError(payload); ok {
+				wsErr = codexStreamErrorAfterOutput(wsErr, sawOutput)
 				if errClearReplay := clearCodexReasoningReplayOnInvalidSignature(
 					ctx,
 					replayScope,
@@ -987,7 +1041,7 @@ func (e *codexWebsocketsExecutor) ExecuteStream(
 				terminateErr = wsErr
 				recordAPIResponseError(ctx, e.cfg, wsErr)
 				recordAPIWebsocketError(ctx, e.cfg, "upstream_error", wsErr)
-				reporter.publishFailure(ctx, wsErr)
+				reporter.publishFailureWithDetail(ctx, observedUsage.detail, wsErr)
 				if sess != nil {
 					e.invalidateUpstreamConn(sess, conn, "upstream_error", wsErr)
 				}
@@ -996,6 +1050,7 @@ func (e *codexWebsocketsExecutor) ExecuteStream(
 			}
 
 			eventType := gjson.GetBytes(payload, "type").String()
+			sawOutput = sawOutput || codexOutputEvent(eventType)
 			switch eventType {
 			case "response.output_item.done":
 				collectCodexOutputItemDone(payload, outputItemsByIndex, &outputItemsFallback)
@@ -1040,7 +1095,7 @@ func (e *codexWebsocketsExecutor) ExecuteStream(
 							errDelivery = ctx.Err()
 						}
 					}
-					detail, hasUsage := parseCodexUsage(payload)
+					detail, hasUsage := observedUsage.detailValue()
 					if errDelivery != nil {
 						terminateReason = "downstream_delivery_error"
 						terminateErr = errDelivery
@@ -1059,7 +1114,9 @@ func (e *codexWebsocketsExecutor) ExecuteStream(
 					} else {
 						reporter.ensurePublished(usageCtx)
 					}
-					publishCodexImageToolUsage(usageCtx, reporter, clientBody, payload)
+					publishCodexImageToolUsage(
+						usageCtx, reporter, clientBody, payload, outputItemsByIndex, outputItemsFallback,
+					)
 					return
 				}
 				continue
@@ -1080,14 +1137,16 @@ func (e *codexWebsocketsExecutor) ExecuteStream(
 				ctx, to, cliproxyexecutor.ResponseFormatOrSource(opts), req.Model, originalPayload, clientBody,
 				applyCodexIdentityExposeResponsePayload(line, identityState), &param,
 			)
-			chunks = estimateClaudeStreamInputTokens(ctx, chunks, originalPayload, &inputTokensHandled)
+			chunks = estimateClaudeStreamInputTokens(
+				ctx, chunks, originalPayload, &inputTokensHandled, finalClaudeFormat,
+			)
 			if errTranslate := sdktranslator.ResponseTranslationError(&param); errTranslate != nil {
 				errTranslate = markResponseStarted(errTranslate)
 				terminateReason = "translation_error"
 				terminateErr = errTranslate
 				recordAPIResponseError(ctx, e.cfg, errTranslate)
 				recordAPIWebsocketError(ctx, e.cfg, "translation_error", errTranslate)
-				reporter.publishFailure(ctx, errTranslate)
+				reporter.publishFailureWithDetail(ctx, observedUsage.detail, errTranslate)
 				if sess != nil {
 					e.invalidateUpstreamConn(sess, conn, "translation_error", errTranslate)
 				}
@@ -1107,18 +1166,43 @@ func (e *codexWebsocketsExecutor) ExecuteStream(
 				}
 				observeResponseTokenEvent(ctx, completedUsagePayload)
 				reporter.observeResponseModel(completedUsagePayload)
-				if detail, ok := parseCodexUsage(completedUsagePayload); ok {
+				if detail, ok := observedUsage.detailValue(); ok {
 					reporter.publish(ctx, detail)
 				} else {
 					reporter.ensurePublished(ctx)
 				}
-				publishCodexImageToolUsage(ctx, reporter, clientBody, completedUsagePayload)
+				publishCodexImageToolUsage(
+					ctx, reporter, clientBody, completedUsagePayload, outputItemsByIndex, outputItemsFallback,
+				)
 				return
 			}
 		}
 	}()
 
 	return &cliproxyexecutor.StreamResult{Headers: upstreamHeaders, Chunks: out}, nil
+}
+
+func (e *codexWebsocketsExecutor) websocketRequestData(
+	ctx context.Context, auth *cliproxyauth.Auth, token string, req cliproxyexecutor.Request,
+	opts cliproxyexecutor.Options, original, body []byte, native bool,
+) ([]byte, http.Header, codexIdentityConfuseState, map[string]string) {
+	if codexSIWCSelected(ctx) {
+		headers := make(http.Header)
+		applyCodexSIWCHeaders(headers, token, false)
+		headers.Set("OpenAI-Beta", codexResponsesWebsocketBetaHeaderValue)
+		body, _ = sjson.DeleteBytes(body, "stream")
+		body, _ = sjson.DeleteBytes(body, "background")
+		return body, headers, codexIdentityConfuseState{}, nil
+	}
+	body, headers := applyCodexPromptCacheHeadersWithContext(ctx, opts.SourceFormat, req, body, opts.Headers)
+	body, identity := applyCodexIdentityConfuseBody(
+		e.cfg, auth, original, body, req.Metadata[codexConfiguredPromptCacheMetadataKey] == true,
+	)
+	model := gjson.GetBytes(body, "model").String()
+	headers = applyCodexWebsocketHeaders(ctx, headers, auth, token, e.cfg, native, opts.Headers)
+	applyCodexIdentityConfuseHeaders(headers, &identity)
+	applyCodexRoutingHint(ctx, headers, auth, model, body, opts.Headers)
+	return body, headers, identity, applyModelHeaderOverrides(headers, model, e.Identifier())
 }
 
 func (e *codexWebsocketsExecutor) dialCodexWebsocket(
@@ -1133,14 +1217,18 @@ func (e *codexWebsocketsExecutor) dialCodexWebsocket(
 	}
 	dialer.HandshakeTimeout = codexResponsesWebsocketHandshakeTO
 	dialer.EnableCompression = true
+	writeCompression := false
+	if e.cfg != nil && e.cfg.Codex.WebsocketCompression != nil {
+		dialer.EnableCompression = *e.cfg.Codex.WebsocketCompression
+		writeCompression = dialer.EnableCompression
+	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	conn, resp, err := dialer.DialContext(ctx, wsURL, headers)
 	if conn != nil {
-		// Avoid gorilla/websocket flate tail validation issues on some upstreams/Go versions.
-		// Negotiating permessage-deflate is fine; we just don't compress outbound messages.
-		conn.EnableWriteCompression(false)
+		// Gorilla sends compressed messages only after permessage-deflate negotiation.
+		conn.EnableWriteCompression(writeCompression)
 	}
 	return conn, resp, err
 }
@@ -1156,15 +1244,15 @@ func writeCodexWebsocketMessage(sess *codexWebsocketSession, conn *websocket.Con
 }
 
 func mapCodexWebsocketWriteError(sess *codexWebsocketSession, conn *websocket.Conn, err error) error {
-	if err == nil || sess == nil || conn == nil {
+	if err == nil || cliproxyexecutor.IsUpstreamWebsocketReplayRequired(err) {
 		return err
 	}
 	upstreamErr := sess.upstreamDisconnectError(conn)
 	var closeErr *websocket.CloseError
-	if !errors.As(upstreamErr, &closeErr) || closeErr.Code != websocket.CloseMessageTooBig {
-		return err
+	if errors.As(upstreamErr, &closeErr) && closeErr.Code == websocket.CloseMessageTooBig {
+		return mapCodexWebsocketReadError(upstreamErr)
 	}
-	return mapCodexWebsocketReadError(upstreamErr)
+	return codexRequestOutcomeUnknown{err}
 }
 
 type codexWebsocketMessageTooBigError struct {
@@ -1188,7 +1276,10 @@ func mapCodexWebsocketReadError(err error) error {
 				`"message_too_big"}}`,
 		}
 	}
-	return err
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return err
+	}
+	return codexRequestOutcomeUnknown{err}
 }
 
 func buildCodexWebsocketRequestBody(body []byte) []byte {
@@ -1514,31 +1605,43 @@ func parseCodexWebsocketError(payload []byte) (error, bool) {
 }
 
 func parseCodexWebsocketErrorHeaders(payload []byte) http.Header {
-	headersNode := gjson.GetBytes(payload, "headers")
-	if !headersNode.Exists() || !headersNode.IsObject() {
-		return nil
-	}
 	mapped := make(http.Header)
-	headersNode.ForEach(
-		func(key, value gjson.Result) bool {
-			name := strings.TrimSpace(key.String())
-			if name == "" {
+	var retryPresent bool
+	for _, path := range []string{
+		"headers", "body.headers", "error.headers", "body.error.headers", "response.error.headers",
+	} {
+		headers := gjson.GetBytes(payload, path)
+		if !headers.IsObject() {
+			continue
+		}
+		headers.ForEach(
+			func(key, value gjson.Result) bool {
+				name := strings.TrimSpace(key.String())
+				if name == "" {
+					return true
+				}
+				if strings.EqualFold(name, "Retry-After") {
+					if retryPresent || parseRetryAfterHeader(
+						http.Header{"Retry-After": {value.String()}}, time.Now(),
+					) == nil {
+						return true
+					}
+					retryPresent = true
+				} else if path != "headers" {
+					return true
+				}
+				switch value.Type {
+				case gjson.String, gjson.Number, gjson.True, gjson.False:
+					if v := strings.TrimSpace(value.String()); v != "" {
+						mapped.Set(name, v)
+					}
+				case gjson.Null, gjson.JSON:
+					return true
+				}
 				return true
-			}
-			switch value.Type {
-			case gjson.String:
-				if v := strings.TrimSpace(value.String()); v != "" {
-					mapped.Set(name, v)
-				}
-			case gjson.Number, gjson.True, gjson.False:
-				if v := strings.TrimSpace(value.Raw); v != "" {
-					mapped.Set(name, v)
-				}
-			default:
-			}
-			return true
-		},
-	)
+			},
+		)
+	}
 	if len(mapped) == 0 {
 		return nil
 	}
@@ -1611,6 +1714,27 @@ func websocketUpgradeRequestLog(info upstreamRequestLog) upstreamRequestLog {
 	return upgradeInfo
 }
 
+func recordCodexWebsocketUpgradeRejection(
+	ctx context.Context, cfg *config.Config, request upstreamRequestLog, resp *http.Response, body []byte,
+) {
+	if resp == nil {
+		return
+	}
+	headers := resp.Header.Clone()
+	recordAPIWebsocketUpgradeRejection(
+		ctx, cfg, websocketUpgradeRequestLog(request), resp.StatusCode, headers, body, resp,
+	)
+	if cfg == nil || cfg.CommercialMode || requestLogCaptureEnabled(cfg) {
+		return
+	}
+	if capture := logging.ResponseLogCaptureFromContext(ctx); capture != nil {
+		var rendered strings.Builder
+		writeHeaders(&rendered, headers)
+		capture.RecordDeferredResponse(ctx, resp.StatusCode, rendered.String())
+		capture.AppendDeferredResponse(ctx, body)
+	}
+}
+
 func recordCodexWebsocketHandshake(
 	ctx context.Context,
 	cfg *config.Config,
@@ -1629,24 +1753,38 @@ func recordCodexWebsocketHandshake(
 	closeHTTPResponseBody(resp, "codex websockets executor: close handshake response body error")
 }
 
-func codexWebsocketDialError(resp *http.Response, dialErr error) ([]byte, error) {
-	body := websocketHandshakeBody(resp)
+func codexWebsocketDialError(resp *http.Response, dialErr error) ([]byte, error, error) {
+	body, readErr := readWebsocketHandshakeBody(resp)
 	if resp != nil && resp.StatusCode > 0 {
-		return body, newCodexStatusErr(resp.StatusCode, body, resp.Header)
+		if readErr != nil {
+			failure := newUpstreamStatusErrMessage(
+				resp.StatusCode, fmt.Sprintf("read Codex handshake response: %v", readErr), resp.Header,
+			)
+			return body, markResponseStarted(
+				codexRequestOutcomeUnknown{
+					codexStatusWithEvidence(
+						failure, resp.Header,
+					),
+				},
+			), readErr
+		}
+		return body, codexStatusWithEvidence(newCodexStatusErr(resp.StatusCode, body, resp.Header), resp.Header), nil
 	}
-	return body, dialErr
+	return body, dialErr, readErr
 }
 
 func websocketHandshakeBody(resp *http.Response) []byte {
-	if resp == nil || resp.Body == nil {
-		return nil
-	}
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 50<<20))
-	closeHTTPResponseBody(resp, "codex websockets executor: close handshake response body error")
-	if len(body) == 0 {
-		return nil
-	}
+	body, _ := readWebsocketHandshakeBody(resp)
 	return body
+}
+
+func readWebsocketHandshakeBody(resp *http.Response) ([]byte, error) {
+	if resp == nil || resp.Body == nil {
+		return nil, nil
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxCodexResponseBytes))
+	closeHTTPResponseBody(resp, "codex websockets executor: close handshake response body error")
+	return body, err
 }
 
 func closeHTTPResponseBody(resp *http.Response, logPrefix string) {
@@ -1770,7 +1908,7 @@ func (e *codexWebsocketsExecutor) ensureUpstreamConn(
 			modelHeaders[http.CanonicalHeaderKey(name)] = headers.Get(name)
 		}
 	}
-	credentialSHA256 := cliproxyauth.AccessTokenSHA256(auth)
+	credentialSHA256 := codexWebsocketCredentialHash(ctx, auth)
 	proxyURL := effectiveProxyURL(ctx, e.cfg, auth)
 	sess.connMu.Lock()
 	conn := sess.conn
@@ -1953,18 +2091,7 @@ func (e *codexWebsocketsExecutor) readUpstreamLoop(sess *codexWebsocketSession, 
 			continue
 		}
 
-		eventType := gjson.GetBytes(payload, "type").String()
-		if eventType == "response.completed" || eventType == "response.done" ||
-			eventType == "response.incomplete" || eventType == "response.failed" {
-			responseID := gjson.GetBytes(payload, "response.id")
-			if responseID.Type == gjson.String && responseID.String() != "" {
-				sess.activeMu.Lock()
-				if sess.responseStateConn == conn {
-					sess.terminalResponseIDs[responseID.String()] = struct{}{}
-				}
-				sess.activeMu.Unlock()
-			}
-		}
+		sess.noteResponseEvent(conn, payload)
 
 		ch, done, ok := sess.activeForConn(conn)
 		if !ok {
@@ -1974,6 +2101,52 @@ func (e *codexWebsocketsExecutor) readUpstreamLoop(sess *codexWebsocketSession, 
 		case ch <- codexWebsocketRead{conn: conn, msgType: msgType, payload: payload}:
 		case <-done:
 		}
+	}
+}
+
+func (s *codexWebsocketSession) noteResponseEvent(conn *websocket.Conn, payload []byte) {
+	if !gjson.ValidBytes(payload) {
+		return
+	}
+	event := codexResponseEventType(gjson.ParseBytes(payload))
+	switch event {
+	case "response.created", "response.completed", "response.done", "response.incomplete", "response.failed", "error":
+	default:
+		return
+	}
+	id := gjson.GetBytes(payload, "response.id")
+	failure := event == "response.failed" || event == "error"
+	if failure && !id.Exists() {
+		id = gjson.GetBytes(payload, "response_id")
+	}
+	if id.Exists() && (id.Type != gjson.String || strings.TrimSpace(id.String()) == "") {
+		return
+	}
+	s.activeMu.Lock()
+	defer s.activeMu.Unlock()
+	if s.responseStateConn != conn {
+		return
+	}
+	if event == "response.created" {
+		if id.Exists() && s.activeConn == conn && s.activeCh != nil {
+			if _, ended := s.terminalResponseIDs[id.String()]; !ended {
+				s.activeResponseID = id.String()
+			}
+		}
+		return
+	}
+	terminalID := id.String()
+	if failure && terminalID == "" && s.activeConn == conn {
+		terminalID = s.activeResponseID
+	}
+	if terminalID == "" {
+		return
+	}
+	if event != "error" {
+		s.terminalResponseIDs[terminalID] = struct{}{}
+	}
+	if terminalID == s.activeResponseID {
+		s.activeResponseID = ""
 	}
 }
 
@@ -2175,6 +2348,43 @@ func NewCodexAutoExecutor(cfg *config.Config) *CodexAutoExecutor {
 
 func (e *CodexAutoExecutor) Identifier() string { return "codex" }
 
+// UsesConfig reports whether the executor already uses this runtime snapshot.
+func (e *CodexAutoExecutor) UsesConfig(cfg *config.Config) bool {
+	return e != nil && e.httpExec != nil && e.httpExec.cfg == cfg
+}
+
+// WithConfig updates the immutable config and keeps this owner's sockets when
+// the upstream handshake settings are unchanged.
+func (e *CodexAutoExecutor) WithConfig(cfg *config.Config) *CodexAutoExecutor {
+	if e.UsesConfig(cfg) {
+		return e
+	}
+	next := NewCodexAutoExecutor(cfg)
+	if e == nil || e.wsExec == nil || e.wsExec.cfg == nil || cfg == nil {
+		return next
+	}
+	previous := e.wsExec.cfg
+	if previous.ProxyURL == cfg.ProxyURL && previous.Home == cfg.Home &&
+		previous.CodexHeaderDefaults == cfg.CodexHeaderDefaults &&
+		previous.CodexSIWCClientID == cfg.CodexSIWCClientID &&
+		previous.Codex.IdentityConfuse == cfg.Codex.IdentityConfuse &&
+		previous.Codex.DisableCodexCloaking == cfg.Codex.DisableCodexCloaking &&
+		previous.Codex.OptimizeMultiAgentV2 == cfg.Codex.OptimizeMultiAgentV2 &&
+		reflect.DeepEqual(previous.Codex.WebsocketCompression, cfg.Codex.WebsocketCompression) &&
+		reflect.DeepEqual(previous.CodexKey, cfg.CodexKey) {
+		next.wsExec.codexWebsocketSessionStore = e.wsExec.codexWebsocketSessionStore
+	}
+	return next
+}
+
+// SharesExecutionSessionsWith reports whether next owns the same socket store.
+func (e *CodexAutoExecutor) SharesExecutionSessionsWith(next cliproxyauth.ProviderExecutor) bool {
+	other, ok := next.(*CodexAutoExecutor)
+	return ok && e != nil && other != nil && e.wsExec != nil && other.wsExec != nil &&
+		e.wsExec.codexWebsocketSessionStore != nil &&
+		e.wsExec.codexWebsocketSessionStore == other.wsExec.codexWebsocketSessionStore
+}
+
 func (e *CodexAutoExecutor) SupportsApplyPatch() bool {
 	return e != nil && e.httpExec != nil && e.wsExec != nil &&
 		e.httpExec.SupportsApplyPatch() && e.wsExec.SupportsApplyPatch()
@@ -2234,6 +2444,10 @@ func (e *CodexAutoExecutor) ExecuteStream(
 		return nil, cliproxyexecutor.NewUpstreamWebsocketReplayRequiredError()
 	}
 	return e.httpExec.ExecuteStream(ctx, auth, req, opts)
+}
+
+func (e *CodexAutoExecutor) ShouldRefreshSIWC(now time.Time, auth *cliproxyauth.Auth) bool {
+	return e != nil && e.httpExec != nil && e.httpExec.shouldRefreshSIWC(now, auth)
 }
 
 func (e *CodexAutoExecutor) Refresh(ctx context.Context, auth *cliproxyauth.Auth) (*cliproxyauth.Auth, error) {
@@ -2298,23 +2512,32 @@ func (e *codexWebsocketsExecutor) InterruptExecutionSession(
 	if conn == nil {
 		return cliproxyexecutor.ErrNoActiveUpstreamWebsocket
 	}
-	// Recheck the response state after the auth callback, which may outlive the current turn.
+	responseID := gjson.GetBytes(payload, "response_id")
+	if !gjson.ValidBytes(payload) || gjson.GetBytes(payload, "type").String() != "response.interrupt" ||
+		responseID.Type != gjson.String || strings.TrimSpace(responseID.String()) == "" {
+		return errors.New("invalid response.interrupt frame")
+	}
+	// Recheck after the authorization callback and serialize the forward with the next create frame.
 	authEnabled := cliproxyexecutor.WebsocketAuthEnabled(ctx, authID)
+	sess.writeMu.Lock()
+	defer sess.writeMu.Unlock()
+	if ctx != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
 	sess.connMu.Lock()
-	if sess.conn != conn {
+	if sess.conn != conn || sess.authID != authID {
 		sess.connMu.Unlock()
 		return cliproxyexecutor.ErrNoActiveUpstreamWebsocket
 	}
 	sess.activeMu.Lock()
-	responseID := gjson.GetBytes(payload, "response_id").String()
-	_, alreadyTerminal := sess.terminalResponseIDs[responseID]
+	_, alreadyTerminal := sess.terminalResponseIDs[responseID.String()]
 	alreadyTerminal = alreadyTerminal && sess.responseStateConn == conn
 	active := sess.activeConn == conn && sess.activeCh != nil
-	disconnectErr := sess.upstreamDisconnectError(conn)
+	matches := sess.responseStateConn == conn && sess.activeResponseID == responseID.String()
 	sess.activeMu.Unlock()
 	sess.connMu.Unlock()
-	if disconnectErr != nil {
-		return disconnectErr
+	if err := sess.upstreamDisconnectError(conn); err != nil {
+		return err
 	}
 	if alreadyTerminal {
 		return nil
@@ -2322,10 +2545,13 @@ func (e *codexWebsocketsExecutor) InterruptExecutionSession(
 	if !active {
 		return cliproxyexecutor.ErrNoActiveUpstreamWebsocket
 	}
+	if !matches {
+		return errors.New("response.interrupt response_id does not match the active upstream response")
+	}
 	if !authEnabled {
 		return fmt.Errorf("websocket credential is no longer enabled")
 	}
-	if err := writeCodexWebsocketMessage(sess, conn, payload); err != nil {
+	if err := conn.WriteMessage(websocket.TextMessage, payload); err != nil {
 		return err
 	}
 	log.WithField("outcome", "forwarded").Debug("codex websockets: response.interrupt handled")

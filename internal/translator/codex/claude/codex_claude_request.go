@@ -6,6 +6,7 @@
 package claude
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -70,8 +71,8 @@ func convertClaudeRequestToCodex(
 	return body
 }
 
-// ConvertClaudeRequestToCodexWithCompatReturningError reports unsupported user attachments.
-func ConvertClaudeRequestToCodexWithCompatReturningError(modelName string, inputRawJSON []byte, stream bool) (
+// convertClaudeRequestToCodexWithCompatReturningError reports unsupported user attachments.
+func convertClaudeRequestToCodexWithCompatReturningError(modelName string, inputRawJSON []byte, stream bool) (
 	[]byte,
 	error,
 ) {
@@ -84,24 +85,39 @@ func convertClaudeRequestToCodexChecked(
 	_ bool,
 	preserveCompatThinkingBlocks bool,
 ) ([]byte, error) {
+	return convertClaudeRequestToCodexWithContext(
+		context.Background(), modelName, inputRawJSON, preserveCompatThinkingBlocks,
+	)
+}
+
+func convertClaudeRequestToCodexWithContext(
+	ctx context.Context, modelName string, inputRawJSON []byte, preserveCompatThinkingBlocks bool,
+) ([]byte, error) {
+	commentary := translatorcommon.CodexCommentaryFromContext(ctx)
 	rootResult := gjson.ParseBytes(inputRawJSON)
 	var drops translatorcommon.UserTurnDrops
 	inputItems := translatorcommon.NewRawArrayItems(rootResult.Get("messages.#").Int())
 
 	toolsResult := rootResult.Get("tools")
-	hasTools := toolsResult.IsArray()
 	toolResults := toolsResult.Array()
-	toolNameMap := map[string]string{}
-	if hasTools {
-		names := make([]string, 0, len(toolResults))
-		for i := range toolResults {
-			if name := toolResults[i].Get("name").String(); name != "" {
-				names = append(names, name)
-			}
+	tools := newCodexClaudeTools(rootResult)
+	if isClaudeCatalogSearch(tools.definitions[tools.forced]) {
+		return nil, &translatorcommon.UnsupportedPartError{Type: "Claude server tool search as tool_choice"}
+	}
+	hasTools := toolsResult.IsArray()
+	var hasAdditionalTools bool
+	additionalToolsItem := func(additions []gjson.Result) []byte {
+		hasAdditionalTools = true
+		converted := make([][]byte, 0, len(additions))
+		for _, tool := range additions {
+			converted = append(
+				converted, convertClaudeFunctionToolToCodex(tool, tools.wireName(tool.Get("name").String())),
+			)
 		}
-		if len(names) > 0 {
-			toolNameMap = buildShortNameMap(names)
-		}
+		item, _ := sjson.SetRawBytes(
+			[]byte(`{"type":"additional_tools","role":"developer"}`), "tools", translatorcommon.JoinRawArray(converted),
+		)
+		return item
 	}
 
 	// Process system messages and convert them to input content format.
@@ -143,31 +159,44 @@ func convertClaudeRequestToCodexChecked(
 		messageResults := messagesResult.Array()
 		var pendingToolUseIDs []string
 		var pendingSystemReminders [][]byte
+		var pendingCommentaryMirror string
 		flushSystemReminders := func() {
 			inputItems = append(inputItems, pendingSystemReminders...)
 			pendingSystemReminders = nil
+		}
+		appendSystemItem := func(item []byte) {
+			if len(pendingToolUseIDs) > 0 {
+				pendingSystemReminders = append(pendingSystemReminders, item)
+			} else {
+				inputItems = append(inputItems, item)
+			}
 		}
 
 		for i := range messageResults {
 			messageResult := messageResults[i]
 			messageRole := messageResult.Get("role").String()
+			messageContentsResult := messageResult.Get("content")
+			if messageRole != "assistant" ||
+				(messageContentsResult.IsArray() && messageContentsResult.Get("#").Int() == 0) {
+				pendingCommentaryMirror = ""
+			}
 			if messageRole == "system" {
-				if reminderText,
-					ok := translatorcommon.ClaudeMessageSystemReminderText(messageResult.Get("content")); ok {
+				if reminderText, ok := translatorcommon.ClaudeMessageSystemReminderText(messageContentsResult); ok {
 					message := []byte(
 						`{"type":"message","role":"user","content":[{"type":"input_text","text":""}]}`,
 					)
 					message, _ = sjson.SetBytes(message, "content.0.text", reminderText)
-					if len(pendingToolUseIDs) > 0 {
-						pendingSystemReminders = append(pendingSystemReminders, message)
-					} else {
-						inputItems = append(inputItems, message)
-					}
+					appendSystemItem(message)
+				}
+				additions, err := tools.systemChanges(messageContentsResult)
+				if err != nil {
+					return nil, err
+				}
+				if len(additions) > 0 {
+					appendSystemItem(additionalToolsItem(additions))
 				}
 				continue
 			}
-
-			messageContentsResult := messageResult.Get("content")
 			if messageRole == "user" && len(pendingToolUseIDs) > 0 {
 				messageContentsResult = translatorcommon.AlignClaudeToolResults(
 					messageContentsResult, pendingToolUseIDs,
@@ -218,20 +247,6 @@ func convertClaudeRequestToCodexChecked(
 				hasContent = true
 			}
 
-			appendDocumentContent := func(dataURL string) {
-				flushSystemReminders()
-				turnSendable++
-				message, _ = sjson.SetBytes(message, fmt.Sprintf("content.%d.type", contentIndex), "input_file")
-				message, _ = sjson.SetBytes(message, fmt.Sprintf("content.%d.file_data", contentIndex), dataURL)
-				message, _ = sjson.SetBytes(
-					message,
-					fmt.Sprintf("content.%d.filename", contentIndex),
-					"document.pdf",
-				)
-				contentIndex++
-				hasContent = true
-			}
-
 			appendReasoningContent := func(part gjson.Result) {
 				if messageRole != "assistant" {
 					return
@@ -239,6 +254,24 @@ func convertClaudeRequestToCodexChecked(
 
 				signatureValue := part.Get("signature")
 				rawSignature := signatureValue.String()
+				if sigcompat.IsCodexCommentaryMarker(rawSignature) {
+					text := part.Get("thinking").Str
+					parts, mirrored := commentary.Restore(rawSignature, text)
+					if len(parts) != 0 {
+						flushMessage()
+						flushSystemReminders()
+						item := []byte(`{"type":"message","role":"assistant","phase":"commentary","content":[]}`)
+						for _, partText := range parts {
+							part, _ := sjson.SetBytes([]byte(`{"type":"output_text"}`), "text", partText)
+							item, _ = sjson.SetRawBytes(item, "content.-1", part)
+						}
+						inputItems = append(inputItems, item)
+						if mirrored {
+							pendingCommentaryMirror = text
+						}
+					}
+					return
+				}
 				options := sigcompat.SignatureCompatibilityOptions{}
 				if preserveCompatThinkingBlocks {
 					options.PreserveUnknownNonEmpty = true
@@ -273,11 +306,28 @@ func convertClaudeRequestToCodexChecked(
 			}
 
 			if messageContentsResult.IsArray() {
-				messageContentResults := messageContentsResult.Array()
-				for j := range messageContentResults {
-					messageContentResult := messageContentResults[j]
+				var discovered []gjson.Result
+				flushDiscovered := func() {
+					if len(discovered) > 0 {
+						flushSystemReminders()
+						inputItems = append(inputItems, additionalToolsItem(discovered))
+						discovered = discovered[:0]
+					}
+				}
+				for _, messageContentResult := range messageContentsResult.Array() {
 					contentType := messageContentResult.Get("type").String()
-
+					if pendingCommentaryMirror != "" {
+						mirror := contentType == "text" &&
+							messageContentResult.Get("text").Str == pendingCommentaryMirror
+						pendingCommentaryMirror = ""
+						if mirror {
+							continue
+						}
+					}
+					if contentType != "tool_result" {
+						// Keep consecutive function results adjacent to their calls.
+						flushDiscovered()
+					}
 					switch contentType {
 					case "text":
 						appendTextContent(messageContentResult.Get("text").String())
@@ -290,15 +340,10 @@ func convertClaudeRequestToCodexChecked(
 							drops.Drop(contentType)
 						}
 					case "document", "container_upload":
-						sourceResult := messageContentResult.Get("source")
-						mediaType := strings.TrimSpace(sourceResult.Get("media_type").String())
-						data := sourceResult.Get("data").String()
-						if data == "" {
-							data = sourceResult.Get("base64").String()
-						}
-						if sourceResult.Get("type").String() == "base64" &&
-							strings.EqualFold(mediaType, "application/pdf") && data != "" {
-							appendDocumentContent(fmt.Sprintf("data:%s;base64,%s", mediaType, data))
+						if text, ok := translatorcommon.ClaudeDocumentText(messageContentResult); ok {
+							appendTextContent(text)
+						} else if part := claudeDocumentInputPart(messageContentResult); part != nil {
+							appendImageContent(part)
 						} else if messageRole == "user" {
 							drops.Drop(contentType)
 						}
@@ -310,75 +355,37 @@ func convertClaudeRequestToCodexChecked(
 							functionCallMessage, "call_id",
 							shortenCodexCallIDIfNeeded(messageContentResult.Get("id").String()),
 						)
-						{
-							name := messageContentResult.Get("name").String()
-							if short, ok := toolNameMap[name]; ok {
-								name = short
-							} else {
-								name = shortenNameIfNeeded(name)
-							}
-							functionCallMessage, _ = sjson.SetBytes(functionCallMessage, "name", name)
+						name := tools.historyCall(messageContentResult, messageRole)
+						functionCallMessage, _ = sjson.SetBytes(functionCallMessage, "name", name)
+						arguments := messageContentResult.Get("input").Raw
+						if arguments == "" {
+							arguments = `{}`
 						}
-						functionCallMessage, _ = sjson.SetBytes(
-							functionCallMessage, "arguments", messageContentResult.Get("input").Raw,
-						)
+						functionCallMessage, _ = sjson.SetBytes(functionCallMessage, "arguments", arguments)
 						inputItems = append(inputItems, functionCallMessage)
 					case "tool_result":
 						flushMessage()
-						functionCallOutputMessage := []byte(`{"type":"function_call_output"}`)
-						functionCallOutputMessage, _ = sjson.SetBytes(
-							functionCallOutputMessage, "call_id",
-							shortenCodexCallIDIfNeeded(messageContentResult.Get("tool_use_id").String()),
-						)
-
-						contentResult := messageContentResult.Get("content")
-						if contentResult.IsArray() {
-							toolResultContentIndex := 0
-							toolResultContent := []byte(`[]`)
-							contentResults := contentResult.Array()
-							for k := range contentResults {
-								toolResultContentType := contentResults[k].Get("type").String()
-								if toolResultContentType == "image" {
-									if part, ok := claudeImageInputPart(contentResults[k].Get("source")); ok {
-										toolResultContent, _ = sjson.SetRawBytes(
-											toolResultContent, strconv.Itoa(toolResultContentIndex), part,
-										)
-										toolResultContentIndex++
-									}
-								} else if toolResultContentType == "text" {
-									toolResultContent, _ = sjson.SetBytes(
-										toolResultContent, fmt.Sprintf("%d.type", toolResultContentIndex), "input_text",
-									)
-									toolResultContent, _ = sjson.SetBytes(
-										toolResultContent, fmt.Sprintf("%d.text", toolResultContentIndex),
-										contentResults[k].Get("text").String(),
-									)
-									toolResultContentIndex++
-								}
-							}
-							if toolResultContentIndex > 0 {
-								functionCallOutputMessage, _ = sjson.SetRawBytes(
-									functionCallOutputMessage, "output", toolResultContent,
-								)
-							} else {
-								functionCallOutputMessage, _ = sjson.SetBytes(
-									functionCallOutputMessage, "output", messageContentResult.Get("content").String(),
-								)
-							}
-						} else {
-							functionCallOutputMessage, _ = sjson.SetBytes(
-								functionCallOutputMessage, "output", messageContentResult.Get("content").String(),
-							)
-						}
-
-						inputItems = append(inputItems, functionCallOutputMessage)
+						discovered = tools.discover(discovered, messageContentResult)
+						inputItems = append(inputItems, tools.functionOutput(messageContentResult))
 						turnSendable++
+					case "tool_reference", "tool_search_tool_result":
+						if additions := tools.discover(nil, messageContentResult); len(additions) > 0 {
+							flushMessage()
+							flushSystemReminders()
+							inputItems = append(inputItems, additionalToolsItem(additions))
+							turnSendable++
+						}
 					}
 				}
 				flushMessage()
-			} else if messageContentsResult.Type == gjson.String {
-				appendTextContent(messageContentsResult.String())
-				flushMessage()
+				flushDiscovered()
+			} else {
+				if messageContentsResult.Type == gjson.String &&
+					(pendingCommentaryMirror == "" || messageContentsResult.Str != pendingCommentaryMirror) {
+					appendTextContent(messageContentsResult.Str)
+					flushMessage()
+				}
+				pendingCommentaryMirror = ""
 			}
 			flushSystemReminders()
 			if messageRole == "user" {
@@ -395,9 +402,11 @@ func convertClaudeRequestToCodexChecked(
 	if hasTools {
 		for i := range toolResults {
 			toolResult := toolResults[i]
-			// Special handling: map Claude web search tool to Codex web_search
-			toolType := toolResult.Get("type").String()
-			if toolType == "web_search_20250305" || toolType == "web_search_20260209" {
+			if !isTopLevelClaudeTool(toolResult) &&
+				!(tools.legacy[toolResult.Get("name").Str] && additionalClaudeFunction(toolResult)) {
+				continue
+			}
+			if isClaudeWebSearch(toolResult) {
 				hasWebSearchTool = true
 				if name := toolResult.Get("name").String(); name != "" {
 					webSearchToolNames[name] = struct{}{}
@@ -412,35 +421,12 @@ func convertClaudeRequestToCodexChecked(
 				outputTools = append(outputTools, tool)
 				continue
 			}
-			tool := []byte(toolResult.Raw)
-			if toolResult.Get("type").Type != gjson.String || toolResult.Get("type").String() != "function" {
-				tool, _ = sjson.SetBytes(tool, "type", "function")
-			}
-			// Apply shortened name if needed
-			if v := toolResult.Get("name"); v.Exists() {
-				originalName := v.String()
-				name := originalName
-				if short, ok := toolNameMap[name]; ok {
-					name = short
-				} else {
-					name = shortenNameIfNeeded(name)
-				}
-				if v.Type != gjson.String || name != originalName {
-					tool, _ = sjson.SetBytes(tool, "name", name)
-				}
-			}
-			tool, _ = sjson.SetRawBytes(
-				tool, "parameters", []byte(normalizeToolParameters(toolResult.Get("input_schema").Raw)),
-			)
-			for _, path := range []string{"input_schema", "parameters.$schema", "cache_control", "defer_loading"} {
-				if gjson.GetBytes(tool, path).Exists() {
-					tool, _ = sjson.DeleteBytes(tool, path)
-				}
-			}
-			if gjson.GetBytes(tool, "strict").Type != gjson.False {
-				tool, _ = sjson.SetBytes(tool, "strict", false)
-			}
-			outputTools = append(outputTools, tool)
+			name := tools.wireName(toolResult.Get("name").String())
+			outputTools = append(outputTools, convertClaudeFunctionToolToCodex(toolResult, name))
+		}
+		if tools.forcedDeclaration.Exists() {
+			name := tools.wireName(tools.forced)
+			outputTools = append(outputTools, convertClaudeFunctionToolToCodex(tools.forcedDeclaration, name))
 		}
 	}
 
@@ -486,8 +472,13 @@ func convertClaudeRequestToCodexChecked(
 		serviceTier = "priority"
 	}
 	textFormat := mapClaudeOutputFormatToCodex(rootResult.Get("output_config.format"))
+	limit := rootResult.Get("max_tokens")
+	if !limit.Exists() {
+		limit = rootResult.Get("max_output_tokens")
+	}
+	maxOutputTokens := translatorcommon.CodexOutputTokenLimit(limit)
 
-	capacity := len(modelName) + len(reasoningEffort) + len(serviceTier) + len(textFormat) + 240
+	capacity := len(modelName) + len(reasoningEffort) + len(serviceTier) + len(textFormat) + len(maxOutputTokens) + 240
 	for i := 0; i < len(inputItems); i++ {
 		capacity += len(inputItems[i]) + 1
 	}
@@ -505,7 +496,7 @@ func convertClaudeRequestToCodexChecked(
 		output = append(output, inputItems[i]...)
 	}
 	output = append(output, ']')
-	if hasTools {
+	if hasTools || hasAdditionalTools {
 		output = append(output, `,"tools":[`...)
 		for i := 0; i < len(outputTools); i++ {
 			if i > 0 {
@@ -529,13 +520,8 @@ func convertClaudeRequestToCodexChecked(
 			if _, ok := webSearchToolNames[name]; ok {
 				output = append(output, `{"type":"web_search"}`...)
 			} else if name != "" {
-				if short, ok := toolNameMap[name]; ok {
-					name = short
-				} else {
-					name = shortenNameIfNeeded(name)
-				}
 				output = append(output, `{"type":"function","name":`...)
-				output = appendJSONString(output, name)
+				output = appendJSONString(output, tools.wireName(name))
 				output = append(output, '}')
 			} else {
 				output = append(output, `"auto"`...)
@@ -557,6 +543,10 @@ func convertClaudeRequestToCodexChecked(
 	if serviceTier != "" {
 		output = append(output, `,"service_tier":`...)
 		output = appendJSONString(output, serviceTier)
+	}
+	if maxOutputTokens != "" {
+		output = append(output, `,"max_output_tokens":`...)
+		output = append(output, maxOutputTokens...)
 	}
 	output = append(output, `,"stream":true,"store":false,"include":["reasoning.encrypted_content"`...)
 	if hasWebSearchTool {
@@ -650,55 +640,292 @@ func shortenNameIfNeeded(name string) string {
 	return name[:limit]
 }
 
-// buildShortNameMap ensures uniqueness of shortened names within a request.
-func buildShortNameMap(names []string) map[string]string {
-	const limit = 64
-	used := map[string]struct{}{}
-	m := map[string]string{}
+type codexClaudeTools struct {
+	definitions       map[string]gjson.Result
+	exposed           map[string]gjson.Result
+	aliases           map[string]string
+	used              map[string]struct{}
+	legacy            map[string]bool
+	forced            string
+	forcedDeclaration gjson.Result
+}
 
-	baseCandidate := func(n string) string {
-		if len(n) <= limit {
-			return n
-		}
-		if strings.HasPrefix(n, "mcp__") {
-			idx := strings.LastIndex(n, "__")
-			if idx > 0 {
-				candidate := "mcp__" + n[idx+2:]
-				if len(candidate) > limit {
-					candidate = candidate[:limit]
+func newCodexClaudeTools(root gjson.Result) codexClaudeTools {
+	tools := codexClaudeTools{
+		definitions: make(map[string]gjson.Result),
+		exposed:     make(map[string]gjson.Result),
+		aliases:     make(map[string]string),
+		used:        make(map[string]struct{}),
+		legacy:      make(map[string]bool),
+	}
+	if root.Get("tool_choice.type").String() == "tool" {
+		tools.forced = root.Get("tool_choice.name").String()
+	}
+	if declarations := root.Get("tools"); declarations.IsArray() {
+		for _, tool := range declarations.Array() {
+			if name := tool.Get("name").String(); name != "" {
+				if _, exists := tools.definitions[name]; !exists || !isClaudeCatalogSearch(tool) {
+					tools.definitions[name] = tool
 				}
-				return candidate
+				if isTopLevelClaudeTool(tool) {
+					tools.expose(name, tool)
+				}
 			}
 		}
-		return n[:limit]
 	}
+	// Allocate the regular declarations first, so a forced deferred tool cannot rename them.
+	if tool := tools.definitions[tools.forced]; tool.Exists() &&
+		!isTopLevelClaudeTool(tool) && !isClaudeCatalogSearch(tool) {
+		tools.forcedDeclaration = tool
+		tools.expose(tools.forced, tool)
+	}
+	return tools
+}
 
-	makeUnique := func(candidate string) string {
-		if _, ok := used[candidate]; !ok {
-			return candidate
-		}
-		base := candidate
-		for i := 1; ; i++ {
-			suffix := "_" + strconv.Itoa(i)
-			allowed := max(limit-len(suffix), 0)
-			tmp := base
-			if len(tmp) > allowed {
-				tmp = tmp[:allowed]
-			}
-			tmp = tmp + suffix
-			if _, ok := used[tmp]; !ok {
-				return tmp
-			}
-		}
-	}
+func isClaudeWebSearch(tool gjson.Result) bool {
+	typ := tool.Get("type").String()
+	return typ == "web_search_20250305" || typ == "web_search_20260209"
+}
 
-	for _, n := range names {
-		candidate := baseCandidate(n)
-		uniq := makeUnique(candidate)
-		used[uniq] = struct{}{}
-		m[n] = uniq
+func isClaudeCatalogSearch(tool gjson.Result) bool {
+	return strings.HasPrefix(tool.Get("type").String(), "tool_search_tool_")
+}
+
+func isTopLevelClaudeTool(tool gjson.Result) bool {
+	return !isClaudeCatalogSearch(tool) && (isClaudeWebSearch(tool) || tool.Get("defer_loading").Type != gjson.True)
+}
+
+func (tools *codexClaudeTools) wireName(name string) string {
+	if name == "" {
+		return ""
 	}
-	return m
+	if alias, ok := tools.aliases[name]; ok {
+		return alias
+	}
+	base := shortenNameIfNeeded(name)
+	alias := base
+	for i := 1; ; i++ {
+		if _, exists := tools.used[alias]; !exists {
+			tools.aliases[name] = alias
+			tools.used[alias] = struct{}{}
+			return alias
+		}
+		suffix := "_" + strconv.Itoa(i)
+		alias = base[:min(len(base), 64-len(suffix))] + suffix
+	}
+}
+
+func (tools *codexClaudeTools) expose(name string, tool gjson.Result) {
+	tools.exposed[name] = tool
+	tools.wireName(name)
+}
+
+func (tools *codexClaudeTools) historyCall(part gjson.Result, role string) string {
+	name := part.Get("name").String()
+	if role == "assistant" && part.Get("id").Str != "" && !tools.exposed[name].Exists() {
+		// Legacy replay can include a previously used declaration without its discovery block.
+		if _, removed := tools.legacy[name]; !removed {
+			if def := tools.definitions[name]; additionalClaudeFunction(def) {
+				tools.legacy[name] = true
+				tools.expose(name, def)
+			}
+		}
+	}
+	return tools.wireName(name)
+}
+
+func additionalClaudeFunction(tool gjson.Result) bool {
+	if tool.Get("name").Str == "" || isClaudeWebSearch(tool) || isClaudeCatalogSearch(tool) {
+		return false
+	}
+	switch tool.Get("type").String() {
+	case "", "custom", "function":
+		return true
+	default:
+		return tool.Get("input_schema").IsObject()
+	}
+}
+
+func claudeToolReference(part gjson.Result) (name, field string) {
+	if name := part.Get("tool_name").Str; name != "" {
+		return name, "tool_name"
+	}
+	return part.Get("name").Str, "name"
+}
+
+func (tools *codexClaudeTools) systemChanges(content gjson.Result) ([]gjson.Result, error) {
+	if !content.IsArray() {
+		return nil, nil
+	}
+	var additions []gjson.Result
+	var positions map[string]int
+	for _, block := range content.Array() {
+		spec := block.Get("tool")
+		kind := spec.Get("type").String()
+		name := spec.Get("name").Str
+		if name == "" {
+			name = spec.Get("tool_name").Str
+		}
+		switch block.Get("type").String() {
+		case "tool_removal":
+			if kind == "tool_reference" {
+				if _, visible := tools.exposed[name]; visible {
+					return nil, &translatorcommon.UnsupportedPartError{Type: "tool_removal"}
+				}
+				if tools.definitions[name].Exists() {
+					tools.legacy[name] = false
+				}
+			}
+		case "tool_addition":
+			var definition gjson.Result
+			switch kind {
+			case "tool_reference":
+				definition = tools.reveal(name)
+			case "tool_definition", "":
+				if def := spec.Get("definition"); additionalClaudeFunction(def) {
+					name := def.Get("name").Str
+					tools.definitions[name] = def
+					tools.expose(name, def)
+					definition = def
+				}
+			}
+			if name := definition.Get("name").Str; name != "" {
+				if positions == nil {
+					positions = make(map[string]int)
+				}
+				if index, found := positions[name]; found {
+					additions[index] = definition
+				} else {
+					positions[name] = len(additions)
+					additions = append(additions, definition)
+				}
+			}
+		}
+	}
+	return additions, nil
+}
+
+func (tools *codexClaudeTools) discover(additions []gjson.Result, block gjson.Result) []gjson.Result {
+	content := block.Get("content")
+	switch block.Get("type").String() {
+	case "tool_reference":
+		name, _ := claudeToolReference(block)
+		if def := tools.reveal(name); def.Exists() {
+			additions = append(additions, def)
+		}
+		return additions
+	case "tool_result":
+		if block.Get("is_error").Bool() {
+			return additions
+		}
+	case "tool_search_tool_result":
+		if content.Get("type").String() != "tool_search_tool_search_result" {
+			return additions
+		}
+		content = content.Get("tool_references")
+	default:
+		return additions
+	}
+	if content.IsArray() {
+		for _, part := range content.Array() {
+			if part.Get("type").String() == "tool_reference" {
+				name, _ := claudeToolReference(part)
+				if def := tools.reveal(name); def.Exists() {
+					additions = append(additions, def)
+				}
+			}
+		}
+	}
+	return additions
+}
+
+func (tools *codexClaudeTools) reveal(name string) gjson.Result {
+	if _, visible := tools.exposed[name]; !visible {
+		if def := tools.definitions[name]; additionalClaudeFunction(def) {
+			tools.expose(name, def)
+			return def
+		}
+	}
+	return gjson.Result{}
+}
+
+func convertClaudeFunctionToolToCodex(declaration gjson.Result, name string) []byte {
+	tool := []byte(declaration.Raw)
+	if declaration.Get("type").Str != "function" {
+		tool, _ = sjson.SetBytes(tool, "type", "function")
+	}
+	if original := declaration.Get("name"); original.Exists() &&
+		(original.Type != gjson.String || original.Str != name) {
+		tool, _ = sjson.SetBytes(tool, "name", name)
+	}
+	tool, _ = sjson.SetRawBytes(
+		tool, "parameters", []byte(normalizeToolParameters(declaration.Get("input_schema").Raw)),
+	)
+	for _, path := range []string{"input_schema", "parameters.$schema", "cache_control", "defer_loading"} {
+		if gjson.GetBytes(tool, path).Exists() {
+			tool, _ = sjson.DeleteBytes(tool, path)
+		}
+	}
+	if gjson.GetBytes(tool, "strict").Type != gjson.False {
+		tool, _ = sjson.SetBytes(tool, "strict", false)
+	}
+	return tool
+}
+
+func (tools *codexClaudeTools) functionOutput(result gjson.Result) []byte {
+	out, _ := sjson.SetBytes(
+		[]byte(`{"type":"function_call_output"}`), "call_id",
+		shortenCodexCallIDIfNeeded(result.Get("tool_use_id").String()),
+	)
+	content := result.Get("content")
+	textOutput := content.String()
+	if content.IsArray() {
+		items := content.Array()
+		var parts [][]byte
+		var rich, rewroteReference bool
+		for i, item := range items {
+			var part []byte
+			kind := item.Get("type").String()
+			switch kind {
+			case "image":
+				part, _ = claudeImageInputPart(item.Get("source"))
+			case "document", "container_upload":
+				if text, ok := translatorcommon.ClaudeDocumentText(item); ok {
+					part, _ = sjson.SetBytes([]byte(`{"type":"input_text"}`), "text", text)
+				} else {
+					part = claudeDocumentInputPart(item)
+				}
+			case "text":
+				part, _ = sjson.SetBytes([]byte(`{"type":"input_text"}`), "text", item.Get("text").String())
+			case "tool_reference":
+				name, field := claudeToolReference(item)
+				ref := item.Raw
+				if short := tools.aliases[name]; short != "" && short != name && tools.exposed[name].Exists() {
+					ref, _ = sjson.Set(ref, field, short)
+					items[i].Raw = ref
+					rewroteReference = true
+				}
+				part, _ = sjson.SetBytes([]byte(`{"type":"input_text"}`), "text", ref)
+			}
+			if len(part) > 0 {
+				parts = append(parts, part)
+				rich = rich || kind != "tool_reference"
+			}
+		}
+		if rich {
+			out, _ = sjson.SetRawBytes(out, "output", translatorcommon.JoinRawArray(parts))
+			return out
+		}
+		if rewroteReference {
+			rawParts := make([][]byte, len(items))
+			for i, item := range items {
+				rawParts[i] = []byte(item.Raw)
+			}
+			textOutput = string(translatorcommon.JoinRawArray(rawParts))
+		}
+	}
+	out, _ = sjson.SetBytes(out, "output", textOutput)
+	return out
 }
 
 // normalizeToolParameters 保留 Schema 类型和字面值，移除不支持的方言元数据与正则转义
@@ -727,6 +954,25 @@ func normalizeToolParameters(raw string) string {
 		normalized, _ = sjson.SetRawBytes(normalized, "properties", []byte(`{}`))
 	}
 	return string(normalized)
+}
+
+func claudeDocumentInputPart(document gjson.Result) []byte {
+	source := document.Get("source")
+	mimeType := strings.TrimSpace(source.Get("media_type").String())
+	data := source.Get("data").String()
+	if data == "" {
+		data = source.Get("base64").String()
+	}
+	if source.Get("type").String() != "base64" || !strings.EqualFold(mimeType, "application/pdf") || data == "" {
+		return nil
+	}
+	name := document.Get("filename").String()
+	if name == "" {
+		name = "document.pdf"
+	}
+	part, _ := sjson.SetBytes([]byte(`{"type":"input_file"}`), "filename", name)
+	part, _ = sjson.SetBytes(part, "file_data", "data:"+mimeType+";base64,"+data)
+	return part
 }
 
 func claudeImageInputPart(source gjson.Result) ([]byte, bool) {

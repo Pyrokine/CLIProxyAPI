@@ -34,7 +34,14 @@ func (e *claudeFastRequestError) Unwrap() error {
 }
 
 func (e *claudeFastRequestError) StatusCode() int {
-	if e == nil || (e.status >= http.StatusOK && e.status < http.StatusMultipleChoices) {
+	if e == nil {
+		return 0
+	}
+	if e.status >= http.StatusOK && e.status < http.StatusMultipleChoices {
+		var cause interface{ StatusCode() int }
+		if errors.As(e.cause, &cause) {
+			return cause.StatusCode()
+		}
 		return 0
 	}
 	return e.status

@@ -1,6 +1,7 @@
 package responses
 
 import (
+	"context"
 	"fmt"
 	"strings"
 
@@ -12,11 +13,6 @@ import (
 	log "github.com/sirupsen/logrus"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
-)
-
-const (
-	defaultClaudeResponsesMaxTokens = 32000
-	defaultFableResponsesMaxTokens  = 64000
 )
 
 // convertOpenAIResponsesRequestToClaudeDefault transforms an OpenAI Responses API request
@@ -50,7 +46,7 @@ func convertOpenAIResponsesRequestToClaude(
 	preserveThinkingBlocks bool,
 ) []byte {
 	body, err := convertOpenAIResponsesRequestToClaudeChecked(
-		modelName,
+		context.Background(), modelName,
 		inputRawJSON,
 		stream,
 		preserveThinkingBlocks,
@@ -67,10 +63,11 @@ func ConvertOpenAIResponsesRequestToClaudeWithCompatReturningError(
 	inputRawJSON []byte,
 	stream bool,
 ) ([]byte, error) {
-	return convertOpenAIResponsesRequestToClaudeChecked(modelName, inputRawJSON, stream, true)
+	return convertOpenAIResponsesRequestToClaudeChecked(context.Background(), modelName, inputRawJSON, stream, true)
 }
 
 func convertOpenAIResponsesRequestToClaudeChecked(
+	ctx context.Context,
 	modelName string,
 	inputRawJSON []byte,
 	stream bool,
@@ -85,9 +82,10 @@ func convertOpenAIResponsesRequestToClaudeChecked(
 	// Base Claude message payload with a deterministic request identity.
 	out := []byte(`{"model":"","max_tokens":32000,"messages":[],"metadata":{}}`)
 	out, _ = sjson.SetBytes(out, "metadata.user_id", deriveClaudeResponsesUserID(root, modelName))
-	out, _ = sjson.SetBytes(out, "max_tokens", defaultClaudeResponsesMaxTokensForModel(modelName))
-	toolIdentity := translatorcommon.NewResponsesToolIdentity(rawJSON)
-	functionNameMap := claudeResponsesFunctionNameMap(toolIdentity, root)
+	out, _ = sjson.SetBytes(out, "max_tokens", translatorcommon.ClaudeDefaultMaxTokens(modelName, nil))
+	toolIdentity, functionNameMap, searchName, anchorName, searchHistory := prepareClaudeResponsesTools(
+		ctx, rawJSON, root,
+	)
 	mapFunctionName := func(name string) string {
 		if mapped := functionNameMap[name]; mapped != "" {
 			return mapped
@@ -100,16 +98,18 @@ func convertOpenAIResponsesRequestToClaudeChecked(
 		effort := strings.ToLower(strings.TrimSpace(v.String()))
 		if effort != "" {
 			mi := registry.LookupModelInfo(modelName, "claude")
-			supportsAdaptive := mi != nil && mi.Thinking != nil && len(mi.Thinking.Levels) > 0
-			supportsMax := supportsAdaptive && thinking.HasLevel(mi.Thinking.Levels, string(thinking.LevelMax))
 
 			// Claude 4.6 supports adaptive thinking with output_config.effort.
 			// MapToClaudeEffort normalizes levels (e.g. minimal→low, xhigh→high) to avoid
 			// validation errors since validate treats same-provider unsupported levels as errors.
-			if supportsAdaptive {
+			if mi != nil && mi.Thinking != nil && len(mi.Thinking.Levels) > 0 {
 				switch effort {
 				case "none":
-					out, _ = sjson.SetBytes(out, "thinking.type", "disabled")
+					disableType := mi.Thinking.DisableType
+					if disableType == "" {
+						disableType = "disabled"
+					}
+					out, _ = sjson.SetBytes(out, "thinking.type", disableType)
 					out, _ = sjson.DeleteBytes(out, "thinking.budget_tokens")
 					out, _ = sjson.DeleteBytes(out, "output_config.effort")
 				case "auto":
@@ -117,6 +117,7 @@ func convertOpenAIResponsesRequestToClaudeChecked(
 					out, _ = sjson.DeleteBytes(out, "thinking.budget_tokens")
 					out, _ = sjson.DeleteBytes(out, "output_config.effort")
 				default:
+					supportsMax := thinking.HasLevel(mi.Thinking.Levels, string(thinking.LevelMax))
 					if mapped, ok := thinking.MapToClaudeEffort(effort, supportsMax); ok {
 						effort = mapped
 					}
@@ -237,9 +238,11 @@ func convertOpenAIResponsesRequestToClaudeChecked(
 	if !formatResult.Exists() {
 		formatResult = root.Get("response_format")
 	}
-	if formatInstruction := claudeResponsesStructuredOutputInstruction(formatResult); formatInstruction != "" {
-		appendSystemText(formatInstruction, gjson.Result{})
+	out, formatInstruction, err := translatorcommon.TranslateClaudeOutputFormat(ctx, out, formatResult)
+	if err != nil {
+		return nil, err
 	}
+	appendSystemText(formatInstruction, gjson.Result{})
 
 	// input array processing
 	var pendingRole string
@@ -363,17 +366,28 @@ func convertOpenAIResponsesRequestToClaudeChecked(
 		inputItems := translatorcommon.NormalizeResponsesToolCallOutputs(input.Array())
 		toolCallIDs := make(map[string]string)
 		usedToolCallIDs := make(map[string]struct{})
-		for _, item := range inputItems {
-			if typ := item.Get("type").String(); typ == "function_call" || typ == "custom_tool_call" {
-				callID := util.SanitizeClaudeToolID(translatorcommon.ExtractResponsesCallID(item))
-				reservedToolCallIDs[callID] = struct{}{}
+		toolCallID := func(item gjson.Result) (string, bool) {
+			switch item.Get("type").String() {
+			case "function_call", "custom_tool_call":
+				return translatorcommon.ExtractResponsesCallID(item), true
+			case "tool_search_call":
+				id := nativeSearchCallID(item)
+				return id, searchName != "" &&
+					searchHistory.calls[id] && translatorcommon.IsResponsesClientToolSearchHistory(item)
+			default:
+				return "", false
 			}
 		}
 		for _, item := range inputItems {
-			if typ := item.Get("type").String(); typ != "function_call" && typ != "custom_tool_call" {
+			if rawID, ok := toolCallID(item); ok {
+				reservedToolCallIDs[util.SanitizeClaudeToolID(rawID)] = struct{}{}
+			}
+		}
+		for _, item := range inputItems {
+			rawID, ok := toolCallID(item)
+			if !ok {
 				continue
 			}
-			rawID := translatorcommon.ExtractResponsesCallID(item)
 			if _, exists := toolCallIDs[rawID]; exists {
 				continue
 			}
@@ -447,35 +461,15 @@ func convertOpenAIResponsesRequestToClaudeChecked(
 									drops.Drop("input_image")
 									droppedPartTypes["input_image"]++
 								}
-							case "input_file":
-								fileData := part.Get("file_data").String()
-								if fileData == "" && item.Get("role").String() != "assistant" {
-									drops.Drop("input_file")
-									droppedPartTypes["input_file"]++
-								}
-								if fileData != "" {
-									mediaType := "application/octet-stream"
-									data := fileData
-									if after, ok := strings.CutPrefix(fileData, "data:"); ok {
-										trimmed := after
-										mediaAndData := strings.SplitN(trimmed, ";base64,", 2)
-										if len(mediaAndData) == 2 {
-											if mediaAndData[0] != "" {
-												mediaType = mediaAndData[0]
-											}
-											data = mediaAndData[1]
-										}
-									}
-									contentPart := []byte((`{"type":"document","source":{"type":"base64",` +
-										`"media_type":"","data":` +
-										`""}}`))
-									contentPart, _ = sjson.SetBytes(contentPart, "source.media_type", mediaType)
-									contentPart, _ = sjson.SetBytes(contentPart, "source.data", data)
-									contentPart = translatorcommon.AttachCacheControl(contentPart, part)
-									partsJSON = append(partsJSON, contentPart)
+							case "input_file", "file":
+								if document := responsesClaudeDocumentPart(part); len(document) > 0 {
+									partsJSON = append(partsJSON, document)
 									if role == "" {
 										role = "user"
 									}
+								} else if item.Get("role").String() != "assistant" {
+									drops.Drop(partType)
+									droppedPartTypes[partType]++
 								}
 							case "input_audio":
 								if item.Get("role").String() != "assistant" {
@@ -531,20 +525,31 @@ func convertOpenAIResponsesRequestToClaudeChecked(
 			case "reasoning":
 				appendReasoning(convertResponsesReasoningToClaudeThinking(item, preserveThinkingBlocks))
 
-			case "function_call", "custom_tool_call":
-				// Map function and freeform custom calls to Claude tool_use blocks.
-				rawID := translatorcommon.ExtractResponsesCallID(item)
+			case "function_call", "custom_tool_call", "tool_search_call":
+				rawID, ok := toolCallID(item)
+				if !ok {
+					unmappedItemTypes[typ]++
+					continue
+				}
 				callID := toolCallIDs[rawID]
-				name := mapFunctionName(
-					toolIdentity.ResolveName(
-						item.Get("name").String(), item.Get("namespace").String(),
-					),
-				)
-
+				name := searchName
+				if typ != "tool_search_call" {
+					name = mapFunctionName(
+						toolIdentity.ResolveName(
+							item.Get("name").String(), item.Get("namespace").String(),
+						),
+					)
+				}
 				toolUse := []byte(`{"type":"tool_use","id":"","name":"","input":{}}`)
 				toolUse, _ = sjson.SetBytes(toolUse, "id", callID)
 				toolUse, _ = sjson.SetBytes(toolUse, "name", name)
-				if typ == "custom_tool_call" {
+				if typ == "tool_search_call" {
+					arguments := nativeSearchArguments(item.Get("arguments"))
+					if !arguments.Exists() || nativeSearchFailed(item) {
+						continue
+					}
+					toolUse, _ = sjson.SetRawBytes(toolUse, "input", []byte(arguments.Raw))
+				} else if typ == "custom_tool_call" {
 					toolUse, _ = sjson.SetRawBytes(
 						toolUse, "input", []byte(translatorcommon.WrapResponsesCustomToolInput(item.Get("input"))),
 					)
@@ -562,6 +567,19 @@ func convertOpenAIResponsesRequestToClaudeChecked(
 				pendingToolUses[rawID] = callID
 				pendingToolCallIDs = append(pendingToolCallIDs, rawID)
 
+			case "tool_search_output":
+				rawID := nativeSearchCallID(item)
+				if searchName == "" || !translatorcommon.IsResponsesClientToolSearchHistory(item) {
+					unmappedItemTypes[typ]++
+					continue
+				}
+				if result := searchHistory.results[rawID]; result.Exists() &&
+					result.Index == item.Index && pendingToolUses[rawID] != "" {
+					answeredToolCalls[rawID] = struct{}{}
+					appendParts(
+						"user", nativeSearchResult(result, toolIdentity, functionNameMap, pendingToolUses[rawID]),
+					)
+				}
 			case "function_call_output", "custom_tool_call_output":
 				// Deduplicate using the raw call ID so sanitizer collisions remain distinct.
 				rawID := translatorcommon.ExtractResponsesCallID(item)
@@ -574,19 +592,27 @@ func convertOpenAIResponsesRequestToClaudeChecked(
 				if lastItem, exists := lastToolResult[rawID]; rawID != "" && exists {
 					item = lastItem
 				}
-				outputParts := responsesClaudeToolOutputParts(item.Get("output"))
+				outputParts, err := responsesClaudeToolOutputParts(item.Get("output"))
+				if err != nil {
+					return nil, err
+				}
 				if callID := pendingToolUses[rawID]; callID != "" {
 					toolResult := []byte(`{"type":"tool_result","tool_use_id":"","content":""}`)
 					toolResult, _ = sjson.SetBytes(toolResult, "tool_use_id", callID)
+					if strings.EqualFold(strings.TrimSpace(item.Get("status").String()), "incomplete") {
+						toolResult, _ = sjson.SetBytes(toolResult, "is_error", true)
+					}
 					var text strings.Builder
+					var cacheSource gjson.Result
 					structured := false
-					for _, part := range outputParts {
-						if gjson.GetBytes(part, "type").String() != "text" || gjson.GetBytes(
-							part, "cache_control",
-						).Exists() {
-							structured = true
+					for index, part := range outputParts {
+						result := gjson.ParseBytes(part)
+						if result.Get("cache_control").Exists() {
+							cacheSource = result
+							outputParts[index], _ = sjson.DeleteBytes(part, "cache_control")
 						}
-						text.WriteString(gjson.GetBytes(part, "text").String())
+						structured = structured || result.Get("type").String() != "text"
+						text.WriteString(result.Get("text").String())
 					}
 					if structured {
 						toolResult, _ = sjson.SetRawBytes(
@@ -595,6 +621,8 @@ func convertOpenAIResponsesRequestToClaudeChecked(
 					} else {
 						toolResult, _ = sjson.SetBytes(toolResult, "content", text.String())
 					}
+					// Child content in a tool_result cannot carry cache control.
+					toolResult = translatorcommon.AttachCacheControl(toolResult, cacheSource)
 					toolResult = translatorcommon.AttachCacheControl(toolResult, item)
 					answeredToolCalls[rawID] = struct{}{}
 					appendParts("user", toolResult)
@@ -658,7 +686,9 @@ func convertOpenAIResponsesRequestToClaudeChecked(
 	if problems := claudeMessageInvariantProblems(messageBlocks); len(problems) > 0 {
 		log.Warnf("responses->claude: message invariants violated (model=%q): %q", modelName, problems)
 	}
-	if len(messageBlocks) == 0 && (len(systemBlocks) > 0 || hadMessages) {
+	if len(messageBlocks) == 0 && (len(systemBlocks) > 0 || hadMessages || gjson.GetBytes(
+		out, translatorcommon.ClaudeOutputFormatPath,
+	).Exists()) {
 		messageBlocks = append(messageBlocks, []byte(`{"role":"user","content":[{"type":"text","text":""}]}`))
 	}
 	out = translatorcommon.SetRawArrayItems(out, "messages", messageBlocks)
@@ -668,13 +698,24 @@ func convertOpenAIResponsesRequestToClaudeChecked(
 
 	includedToolNames := map[string]struct{}{}
 	toolsJSON := []byte("[]")
+	var deferredTools [][]byte
 	for _, declaration := range toolIdentity.Declarations() {
+		if declaration.Kind == translatorcommon.ResponsesClientToolSearch {
+			toolsJSON, _ = sjson.SetRawBytes(toolsJSON, "-1", nativeToolSearchFromContext(ctx).declaration)
+			continue
+		}
 		tJSON, ok := convertResponsesDeclarationToClaude(declaration)
 		if !ok {
 			continue
 		}
 		tJSON, _ = sjson.SetBytes(tJSON, "name", mapFunctionName(declaration.QualifiedName))
 		includedToolNames[declaration.QualifiedName] = struct{}{}
+		if declaration.FromToolSearch() {
+			tJSON, _ = sjson.DeleteBytes(tJSON, "cache_control")
+			tJSON, _ = sjson.SetBytes(tJSON, "defer_loading", true)
+			deferredTools = append(deferredTools, tJSON)
+			continue
+		}
 		toolsJSON, _ = sjson.SetRawBytes(toolsJSON, "-1", tJSON)
 	}
 	appendBuiltinTools := func(tools gjson.Result) {
@@ -683,7 +724,8 @@ func convertOpenAIResponsesRequestToClaudeChecked(
 		}
 		for _, tool := range tools.Array() {
 			toolType := strings.TrimSpace(tool.Get("type").String())
-			if toolType == "" || toolType == "function" || toolType == "custom" || toolType == "namespace" {
+			if toolType == "" || toolType == "function" || toolType == "custom" || toolType == "namespace" ||
+				(searchName != "" && toolType == "tool_search") {
 				continue
 			}
 			for _, tJSON := range convertResponsesToolToClaudeTools(tool) {
@@ -706,21 +748,35 @@ func convertOpenAIResponsesRequestToClaudeChecked(
 			}
 		}
 	}
-	if parsedTools := gjson.ParseBytes(toolsJSON); parsedTools.IsArray() && len(parsedTools.Array()) > 0 {
+	if searchName != "" {
+		anchor := []byte(
+			(`{"name":"","description":"Reserved deferred tool.","input_schema":{"type":"object","properties":{}}` +
+				`,"defer_loading":true}`),
+		)
+		anchor, _ = sjson.SetBytes(anchor, "name", anchorName)
+		toolsJSON, _ = sjson.SetRawBytes(toolsJSON, "-1", anchor)
+		for _, tool := range deferredTools {
+			toolsJSON, _ = sjson.SetRawBytes(toolsJSON, "-1", tool)
+		}
+	}
+	hasTools := gjson.GetBytes(toolsJSON, "#").Int() > 0
+	if hasTools {
 		out, _ = sjson.SetRawBytes(out, "tools", toolsJSON)
 	}
 
-	// Map tool_choice similar to Chat Completions translator (optional in docs, safe to handle)
-	if toolChoice := root.Get("tool_choice"); toolChoice.Exists() {
+	toolChoice := root.Get("tool_choice")
+	if toolChoice.Exists() {
 		switch toolChoice.Type {
 		case gjson.String:
 			switch toolChoice.String() {
 			case "auto":
 				out, _ = sjson.SetRawBytes(out, "tool_choice", []byte(`{"type":"auto"}`))
 			case "none":
-				// Leave unset; implies no tools
+				if searchName != "" {
+					out, _ = sjson.SetRawBytes(out, "tool_choice", []byte(`{"type":"none"}`))
+				}
 			case "required":
-				if len(includedToolNames) > 0 {
+				if len(includedToolNames) > 0 || searchName != "" {
 					out, _ = sjson.SetRawBytes(out, "tool_choice", []byte(`{"type":"any"}`))
 				}
 			}
@@ -753,26 +809,17 @@ func convertOpenAIResponsesRequestToClaudeChecked(
 		}
 	}
 
+	if hasTools && root.Get("parallel_tool_calls").Type == gjson.False {
+		if choice := gjson.GetBytes(out, "tool_choice.type").String(); choice != "" && choice != "none" {
+			out, _ = sjson.SetBytes(out, "tool_choice.disable_parallel_tool_use", true)
+		} else if toolChoice.Type == gjson.Null || toolChoice.Get("type").String() == "auto" {
+			out, _ = sjson.SetRawBytes(out, "tool_choice", []byte(`{"type":"auto","disable_parallel_tool_use":true}`))
+		}
+	}
 	if err := drops.Err(); err != nil {
 		return nil, err
 	}
 	return out, nil
-}
-
-func defaultClaudeResponsesMaxTokensForModel(modelName string) int {
-	fable := strings.Contains(strings.ToLower(strings.TrimSpace(modelName)), "fable")
-	maxTokens := defaultClaudeResponsesMaxTokens
-	if fable {
-		maxTokens = defaultFableResponsesMaxTokens
-	}
-	info := registry.LookupModelInfo(modelName, "claude")
-	if info == nil || info.MaxCompletionTokens <= 0 {
-		return maxTokens
-	}
-	if fable && info.MaxCompletionTokens >= maxTokens {
-		return maxTokens
-	}
-	return info.MaxCompletionTokens
 }
 
 func isResponsesSystemLevelRole(role string) bool {

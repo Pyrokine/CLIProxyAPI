@@ -15,6 +15,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Pyrokine/CLIProxyAPI/v6/internal/config"
+	"github.com/Pyrokine/CLIProxyAPI/v6/internal/runtime/executor/helps"
+	"github.com/Pyrokine/CLIProxyAPI/v6/internal/util"
+	coreauth "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/auth"
 	tls "github.com/refraction-networking/utls"
 )
 
@@ -73,10 +77,7 @@ func TestClaudeCodeTLSClientHelloSpecMatches220Capture(t *testing.T) {
 		t.Fatalf("JA3 = %q (%s), want %q (%s)", actual.ja3, actual.ja3MD5, fixture.ja3, fixture.ja3MD5)
 	}
 
-	transport, ok := newClaudeCodeRoundTripper("").(*http.Transport)
-	if !ok {
-		t.Fatalf("Claude Code transport type = %T, want *http.Transport", newClaudeCodeRoundTripper(""))
-	}
+	transport := newClaudeCodeRoundTripper("", 0)
 	if transport.ForceAttemptHTTP2 {
 		t.Fatal("Claude Code transport must not force HTTP/2")
 	}
@@ -126,17 +127,17 @@ func TestClaudeCodeRequestHeaderOrderMatchesNative220Capture(t *testing.T) {
 
 func TestCachedClaudeCodeRoundTripperReusesAndBoundsTransports(t *testing.T) {
 	firstProxy := "http://127.0.0.1:32000"
-	first := cachedClaudeCodeRoundTripper(firstProxy)
-	if second := cachedClaudeCodeRoundTripper(firstProxy); first != second {
+	first := cachedClaudeCodeRoundTripper(firstProxy, 0)
+	if second := cachedClaudeCodeRoundTripper(firstProxy, 0); first != second {
 		t.Fatal("Claude Code transport cache returned different transports for one proxy")
 	}
 	for index := 1; index <= claudeCodeRoundTripperCacheCapacity; index++ {
-		cachedClaudeCodeRoundTripper(fmt.Sprintf("http://127.0.0.1:%d", 32000+index))
+		cachedClaudeCodeRoundTripper(fmt.Sprintf("http://127.0.0.1:%d", 32000+index), 0)
 	}
 	if got := claudeCodeRoundTripperCache.Len(); got > claudeCodeRoundTripperCacheCapacity {
 		t.Fatalf("transport cache entries = %d, want at most %d", got, claudeCodeRoundTripperCacheCapacity)
 	}
-	if recreated := cachedClaudeCodeRoundTripper(firstProxy); recreated == first {
+	if recreated := cachedClaudeCodeRoundTripper(firstProxy, 0); recreated == first {
 		t.Fatal("least recently used proxy transport was not evicted")
 	}
 }
@@ -383,4 +384,41 @@ func joinClaudeCodeUint8(values []uint8) string {
 		parts[index] = strconv.Itoa(int(value))
 	}
 	return strings.Join(parts, "-")
+}
+
+func TestCredentialConnectionPoolProtectedTransport(t *testing.T) {
+	cfg := &config.Config{}
+	auth := &coreauth.Auth{
+		ID: "synthetic-pool", Provider: "claude", ProxyURL: "direct",
+		ProxyConnectionPool: &config.ProxyConnectionPoolConfig{IdleConnTimeout: "21s", MaxIdleConnsPerHost: new(3)},
+		Attributes: map[string]string{
+			coreauth.AttributeAPIKey: "synthetic-key", coreauth.AttributeSource: "config:claude",
+		},
+	}
+	var owner helps.CredentialPoolPublisher
+	owner.Prepare(cfg, []*coreauth.Auth{auth})
+	owner.Finish(cfg, true)
+	t.Cleanup(owner.Close)
+	first := newProtectedUtlsHTTPClient(t.Context(), cfg, auth, 0).Transport.(*claudeFallbackRoundTripper)
+	second := newProtectedUtlsHTTPClient(t.Context(), cfg, auth, 0).Transport.(*claudeFallbackRoundTripper)
+	wire := first.anthropic.(lazyHTTPTransport)().(*helps.CachedTransport)
+	fallback := first.fallback.(lazyHTTPTransport)().(*helps.CachedTransport)
+	if second.anthropic.(lazyHTTPTransport)() != wire || second.fallback.(lazyHTTPTransport)() != fallback ||
+		wire == fallback || wire.DialTLSContext == nil ||
+		fallback.TLSClientConfig != nil && fallback.TLSClientConfig.InsecureSkipVerify ||
+		wire.IdleConnTimeout != 21*time.Second || wire.MaxIdleConnsPerHost != 3 {
+		t.Fatal("protected wire and fallback transports did not keep separate verified pools")
+	}
+	if _, ok := first.chrome.(*claudeUtlsRoundTripper); !ok {
+		t.Fatal("protected Chrome route no longer performs the per-request TLS path")
+	}
+	auth = auth.Clone()
+	auth.ProxyURL = ""
+	contextTransport := &http.Transport{}
+	ctx := util.WithRoundTripper(t.Context(), contextTransport)
+	chosen := newProtectedUtlsHTTPClient(ctx, cfg, auth, 0).Transport.(*claudeFallbackRoundTripper)
+	if chosen.anthropic != contextTransport || chosen.chrome != contextTransport ||
+		chosen.fallback != contextTransport {
+		t.Fatal("pool overrode the configured context transport")
+	}
 }

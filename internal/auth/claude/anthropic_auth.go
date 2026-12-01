@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	authfile "github.com/Pyrokine/CLIProxyAPI/v6/internal/auth"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/config"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/misc"
 	log "github.com/sirupsen/logrus"
@@ -47,10 +48,20 @@ var (
 	claudeRefreshHandshakeTimeout = 10 * time.Second
 )
 
+const claudeRefreshExpiredCode = "refresh_token_expired"
+
 type refreshHTTPError struct {
 	status    int
 	message   string
 	retryable bool
+	expired   bool
+}
+
+func (e *refreshHTTPError) OAuthRefreshTerminalCode() string {
+	if e != nil && e.expired {
+		return claudeRefreshExpiredCode
+	}
+	return ""
 }
 
 func (e *refreshHTTPError) Error() string {
@@ -505,24 +516,41 @@ func (o *Auth) RefreshTokens(ctx context.Context, refreshToken string) (*TokenDa
 		}
 	}
 
-	result, err, _ := claudeRefreshGroup.Do(
-		refreshToken, func() (any, error) {
-			refreshCtx, cancelRefresh := context.WithTimeout(context.WithoutCancel(ctx), claudeRefreshTimeout)
-			defer cancelRefresh()
-			refreshCtx = context.WithValue(
-				refreshCtx, claudeRefreshHandshakeTimeoutContextKey{}, claudeRefreshHandshakeTimeout,
-			)
-			return o.refreshTokensSingleFlight(refreshCtx, refreshToken)
-		},
-	)
-	if err != nil {
-		return nil, err
+	readiness := authfile.MacOSRefreshReadiness(ctx)
+	refresh := func() (any, error) {
+		refreshCtx, cancelRefresh := context.WithTimeout(context.WithoutCancel(ctx), claudeRefreshTimeout)
+		defer cancelRefresh()
+		if readiness != nil {
+			if err := readiness(refreshCtx); err != nil {
+				return refreshPreflightFailure{cause: err}, nil
+			}
+		}
+		refreshCtx = context.WithValue(
+			refreshCtx, claudeRefreshHandshakeTimeoutContextKey{}, claudeRefreshHandshakeTimeout,
+		)
+		return o.refreshTokensSingleFlight(refreshCtx, refreshToken)
 	}
-	TokenData, ok := result.(*TokenData)
-	if !ok || TokenData == nil {
-		return nil, fmt.Errorf("token refresh failed: invalid single-flight result")
+	for {
+		result, err, _ := claudeRefreshGroup.Do(refreshToken, refresh)
+		if err != nil {
+			return nil, err
+		}
+		if preflight, ok := result.(refreshPreflightFailure); ok {
+			if readiness != nil {
+				return nil, preflight.cause
+			}
+			// A foreground caller can rejoin only after the worker stopped before sending the grant.
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			continue
+		}
+		token, ok := result.(*TokenData)
+		if !ok || token == nil {
+			return nil, fmt.Errorf("token refresh failed: invalid single-flight result")
+		}
+		return token, nil
 	}
-	return TokenData, nil
 }
 
 func (o *Auth) refreshTokensSingleFlight(ctx context.Context, refreshToken string) (*TokenData, error) {
@@ -566,6 +594,18 @@ func (o *Auth) refreshTokensSingleFlight(ctx context.Context, refreshToken strin
 	}
 
 	if resp.StatusCode != http.StatusOK {
+		if resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusUnauthorized {
+			var rejected struct {
+				Error       string `json:"error"`
+				Description string `json:"error_description"`
+			}
+			if json.Unmarshal(body, &rejected) == nil && (rejected.Error == claudeRefreshExpiredCode ||
+				rejected.Error == "invalid_grant" && strings.EqualFold(
+					strings.TrimSpace(rejected.Description), "Refresh token expired",
+				)) {
+				return nil, &refreshHTTPError{status: resp.StatusCode, message: claudeRefreshExpiredCode, expired: true}
+			}
+		}
 		message := string(body)
 		if resp.StatusCode == http.StatusTooManyRequests {
 			retryAfter := parseClaudeRetryAfter(resp)
@@ -651,7 +691,7 @@ func (o *Auth) RefreshTokensWithRetry(ctx context.Context, refreshToken string, 
 	var lastErr error
 	attempts := 0
 
-	for attempt := range maxRetries {
+	for attempt := range max(1, maxRetries) {
 		if attempt > 0 {
 			// Wait before retry
 			select {
@@ -663,8 +703,8 @@ func (o *Auth) RefreshTokensWithRetry(ctx context.Context, refreshToken string, 
 
 		TokenData, err := o.RefreshTokens(ctx, refreshToken)
 		attempts++
-		if err == nil {
-			return TokenData, nil
+		if err == nil || errors.Is(err, authfile.ErrRefreshDeferred) {
+			return TokenData, err
 		}
 
 		lastErr = err

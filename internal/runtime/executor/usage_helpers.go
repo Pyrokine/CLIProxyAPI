@@ -1327,6 +1327,7 @@ type streamUsageBuffer struct {
 	detail              usage.Detail
 	hasUsage            bool
 	hasTier             bool
+	responsesUsage      bool
 	pending             []byte
 	pendingOverflow     bool
 	modelReporter       *usageReporter
@@ -1483,6 +1484,37 @@ func (b *streamUsageBuffer) observeGeminiStream(line []byte) {
 	}
 	b.geminiPromptTokens, b.geminiToolUseTokens = promptTokens, toolUseTokens
 	b.observe(next, true, false)
+}
+
+func (b *streamUsageBuffer) observeOpenAIEvent(payload []byte) {
+	if b.modelReporter != nil && !b.modelOverflow {
+		b.modelReporter.observeResponseModel(payload)
+	}
+	if !bytes.Contains(payload, openAIStreamUsageMarker) && !bytes.Contains(payload, openAIStreamTierMarker) &&
+		!bytes.Contains(payload, []byte(`\u`)) {
+		return
+	}
+	root := gjson.ParseBytes(payload)
+	usageNode := root.Get("usage")
+	hasUsage := openAIStyleUsageTokenFieldsExist(usageNode)
+	var detail usage.Detail
+	if hasUsage {
+		detail = parseOpenAIStyleUsageNode(usageNode)
+	}
+	if b.responsesUsage {
+		if nested := root.Get("response.usage"); openAIStyleUsageTokenFieldsExist(nested) {
+			candidate := parseOpenAIStyleUsageNode(nested)
+			if hasNonZeroTokenUsage(candidate) || !hasUsage {
+				usageNode, hasUsage, detail = nested, true, candidate
+			}
+		}
+	}
+	detail.ResponseServiceTier = extractResponseServiceTierFromValidJSON(payload)
+	writes := b.cacheWriteUsage
+	if hasUsage {
+		writes.observeOpenAI(usageNode)
+	}
+	b.observe(detail, hasUsage, detail.ResponseServiceTier != "", writes)
 }
 
 func (b *streamUsageBuffer) observeOpenAIStream(line []byte) {

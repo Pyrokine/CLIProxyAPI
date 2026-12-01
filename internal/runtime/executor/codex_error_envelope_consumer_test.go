@@ -62,7 +62,14 @@ func codexConsumerError(
 	return terminalErr
 }
 
-func assertCodexConsumerError(t *testing.T, err error, payload string, status int, wantRetry *time.Duration) {
+func assertCodexConsumerError(
+	t *testing.T,
+	err error,
+	payload string,
+	status int,
+	wantRetry *time.Duration,
+	capacity, outputSeen bool,
+) {
 	t.Helper()
 	if err == nil || statusErrCode(err) != status {
 		t.Fatalf("error=%v, status=%d, want %d", err, statusErrCode(err), status)
@@ -82,6 +89,13 @@ func assertCodexConsumerError(t *testing.T, err error, payload string, status in
 		t.Fatalf("error lost execution disposition: %T", err)
 	}
 	want := core.HTTPStatusDisposition(status, wantRetry != nil)
+	if capacity {
+		want.EffectScope = core.StateEffectScopeExactModel
+		if outputSeen {
+			want.Outcome = core.ExecutionOutcomeFailed
+			want.RetryDirective = core.RetryDirectiveNoRetry
+		}
+	}
 	if status == http.StatusTooManyRequests && wantRetry != nil && *wantRetry == 0 && strings.Contains(
 		payload, `"websocket_connection_limit_reached"`,
 	) {
@@ -341,6 +355,11 @@ func TestNewCodexStatusErrPreservesUnclassifiedErrors(t *testing.T) {
 func TestCodexErrorEnvelopeConsumers(t *testing.T) {
 	retryDelay := 7 * time.Second
 	immediate := time.Duration(0)
+	const turnCapacity = `{"type":"error","status":429,"headers":{"X-Request-Id":"synthetic-envelope"},` +
+		`"error":{"code":"turn_rate_limit_exceeded","type":"rate_limit_error","headers":{"retry-after":"7"}}}`
+	const outputDelta = ((`{"type":"response.output_text.delta","item_id":"msg_synthetic",` +
+		`"output_index":0,"content_index":0,`) +
+		`"delta":"partial"}`)
 	for _, fixture := range []struct {
 		name    string
 		payload string
@@ -358,6 +377,17 @@ func TestCodexErrorEnvelopeConsumers(t *testing.T) {
 		{
 			"legacy capacity message", `{"type":"error","status":400,"sequence_number":18,` +
 				`"error":{"message":"The requested model currently operates at capacity"}}`, 429, nil,
+		},
+		{"turn capacity", turnCapacity, 429, &retryDelay},
+		{"late turn capacity", turnCapacity, 429, &retryDelay},
+		{
+			name: "missing event type", status: http.StatusForbidden,
+			payload: `{"status_code":403,"body":{"error":{"code":"access_denied",` +
+				`"message":"synthetic wrapped error"}},"headers":{"X-Request-Id":"synthetic-envelope"}}`,
+		},
+		{
+			"generic rate limit", `{"type":"error","status":429,` +
+				`"error":{"code":"rate_limit_exceeded","message":"The model is at capacity"}}`, 429, nil,
 		},
 		{
 			"nested quota", `{"type":"response.failed","sequence_number":19,"extension":["synthetic"],` +
@@ -397,13 +427,13 @@ func TestCodexErrorEnvelopeConsumers(t *testing.T) {
 				`"message":"original permission error"}},"headers":{"X-Request-Id":"synthetic-envelope"}}`,
 		},
 	} {
+		capacity := strings.Contains(fixture.name, "capacity")
+		outputSeen := fixture.name == "late turn capacity"
 		for _, transport := range []string{"http", "sse", "websocket"} {
 			if fixture.name == "plain HTTP capacity" && transport != "http" {
 				continue
 			}
-			if transport == "http" && fixture.name != "plain HTTP capacity" &&
-				fixture.name != "capacity code" &&
-				fixture.name != "legacy capacity message" {
+			if transport == "http" && (!capacity || outputSeen) {
 				continue
 			}
 			for _, stream := range []bool{false, true} {
@@ -434,6 +464,14 @@ func TestCodexErrorEnvelopeConsumers(t *testing.T) {
 											return
 										}
 										attempts.Add(1)
+										if outputSeen {
+											if err = peer.WriteMessage(
+												websocket.TextMessage, []byte(outputDelta),
+											); err != nil {
+												t.Error(err)
+												return
+											}
+										}
 										if err = peer.WriteMessage(
 											websocket.TextMessage, []byte(fixture.payload),
 										); err != nil {
@@ -452,6 +490,9 @@ func TestCodexErrorEnvelopeConsumers(t *testing.T) {
 									) (*http.Response, error) {
 										attempts.Add(1)
 										status, body := http.StatusOK, "data: "+fixture.payload+"\n\n"
+										if outputSeen {
+											body = "data: " + outputDelta + "\n\n" + body
+										}
 										if transport == "http" {
 											status = http.StatusBadRequest
 											body = fixture.payload
@@ -482,7 +523,9 @@ func TestCodexErrorEnvelopeConsumers(t *testing.T) {
 							transport == "websocket",
 							stream,
 						)
-						assertCodexConsumerError(t, err, fixture.payload, fixture.status, fixture.retry)
+						assertCodexConsumerError(
+							t, err, fixture.payload, fixture.status, fixture.retry, capacity, outputSeen,
+						)
 						if attempts.Load() != 1 {
 							t.Errorf("generation attempts=%d, want one", attempts.Load())
 						}
@@ -657,7 +700,7 @@ func TestCodexReplayCleanupPreservesUpstreamErrorConsumers(t *testing.T) {
 							payload, `"code":"invalid_encrypted_content"`,
 							`"code":"thinking_signature_invalid","type":"invalid_request_error"`, 1,
 						)
-						assertCodexConsumerError(t, err, canonical, http.StatusBadRequest, nil)
+						assertCodexConsumerError(t, err, canonical, http.StatusBadRequest, nil, false, false)
 						if attempts.Load() != 1 || client.deletes.Load() != 1 {
 							t.Fatalf(
 								"generation attempts=%d, replay deletes=%d, want one each", attempts.Load(),
@@ -833,14 +876,19 @@ func TestCodexCapacityManagerConsumer(t *testing.T) {
 			t.Run(
 				name, func(t *testing.T) {
 					cfg := &config.Config{DisableImageGeneration: config.DisableImageGenerationAll}
+					capacity := strings.Contains(fixture.name, "capacity")
 					var attempts atomic.Int32
 					transport := &auditClaudeContractTransport{
 						respond: func(request *http.Request) (*http.Response, error) {
 							attempts.Add(1)
+							headers := http.Header{"Content-Type": {"text/event-stream"}}
+							if capacity {
+								headers.Set("Retry-After", "2")
+							}
 							return &http.Response{
 								StatusCode: fixture.status, Request: request,
 								Body:   io.NopCloser(strings.NewReader(fixture.body)),
-								Header: http.Header{"Content-Type": {"text/event-stream"}},
+								Header: headers,
 							}, nil
 						},
 					}
@@ -857,6 +905,20 @@ func TestCodexCapacityManagerConsumer(t *testing.T) {
 					auth := runtimeCodexAuth("https://codex-manager-consumer.invalid/v1")
 					auth.ID = "synthetic-manager-" + t.Name()
 					auth.Status = coreauth.StatusActive
+					if capacity {
+						observedAt := time.Now().Add(-time.Minute)
+						auth.Quota = coreauth.QuotaState{
+							ObservedAt: observedAt, Signals: map[string]string{"X-Codex-Primary-Used-Percent": "11"},
+						}
+						auth.ModelStates = map[string]*coreauth.ModelState{
+							"gpt-5.5": {
+								Status: coreauth.StatusActive, QuotaEpoch: 3, Quota: coreauth.QuotaState{
+									ObservedAt: observedAt,
+									Signals:    map[string]string{"X-Codex-Secondary-Used-Percent": "17"},
+								},
+							},
+						}
+					}
 					registered, err := manager.Register(coreauth.WithSkipPersist(ctx), auth)
 					if err != nil {
 						t.Fatal(err)
@@ -901,9 +963,29 @@ func TestCodexCapacityManagerConsumer(t *testing.T) {
 					}
 					if fixture.wantStatus == 429 {
 						model := state.ModelStates[req.Model]
-						if model == nil || !model.Unavailable || !model.Quota.Exceeded ||
-							model.EffectScope != core.StateEffectScopeQuotaFamily || model.NextRetryAfter.IsZero() {
-							t.Fatalf("quota-family state=%+v", model)
+						wantQuota := !capacity
+						wantScope := core.StateEffectScopeExactModel
+						if wantQuota {
+							wantScope = core.StateEffectScopeQuotaFamily
+						}
+						if model == nil || !model.Unavailable || model.Quota.Exceeded != wantQuota ||
+							model.EffectScope != wantScope || model.NextRetryAfter.IsZero() {
+							t.Fatalf("model state=%+v, want scope %s, quota exceeded=%t", model, wantScope, wantQuota)
+						}
+						if capacity {
+							previous := registered.ModelStates[req.Model]
+							if model.NextRetryAfter.Sub(
+								model.UpdatedAt) != 2*time.Second || model.QuotaEpoch != previous.QuotaEpoch ||
+								!reflect.DeepEqual(
+									model.Quota, previous.Quota,
+								) || !state.Quota.ObservedAt.Equal(registered.Quota.ObservedAt) ||
+								state.Quota.Signals["X-Codex-Primary-Used-Percent"] != "11" {
+								t.Fatalf(
+									("capacity ignored its short retry hint or changed the previous quota " +
+										"observation: %+v"),
+									model,
+								)
+							}
 						}
 					} else {
 						var typed core.ExecutionDispositionError

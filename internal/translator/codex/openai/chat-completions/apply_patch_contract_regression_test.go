@@ -12,8 +12,28 @@ import (
 )
 
 func TestCodexChatSDKApplyPatchJSONRoundTrip(t *testing.T) {
+	t.Run(
+		"flat", func(t *testing.T) {
+			assertCodexChatPatchRoundTrip(
+				t, `{"type":"custom","name":"apply_patch"}`, `{"type":"custom","name":"apply_patch"}`, "",
+			)
+		},
+	)
+	t.Run(
+		"nested", func(t *testing.T) {
+			const grammar = `{"type":"grammar","syntax":"lark","definition":"start: /.+/"}`
+			assertCodexChatPatchRoundTrip(
+				t, `{"type":"custom","custom":{"name":"apply_patch","format":`+grammar+`}}`,
+				`{"type":"custom","custom":{"name":"apply_patch"}}`, grammar,
+			)
+		},
+	)
+}
+
+func assertCodexChatPatchRoundTrip(t *testing.T, declaration, choice, grammar string) {
+	t.Helper()
 	original := []byte(
-		`{"tools":[{"type":"custom","name":"apply_patch"}],"messages":[{"role":"user","content":"patch"}]}`,
+		`{"tools":[` + declaration + `],"tool_choice":` + choice + `,"messages":[{"role":"user","content":"patch"}]}`,
 	)
 	patch := "*** Begin Patch\n+中文 \"value\" \\path\n*** End Patch"
 	item := []byte(`{"id":"item-a","type":"custom_tool_call","call_id":"call-a","name":"apply_patch","input":""}`)
@@ -47,6 +67,12 @@ func TestCodexChatSDKApplyPatchJSONRoundTrip(t *testing.T) {
 			out, "input.1.type",
 		).String() != "custom_tool_call" {
 			t.Fatalf("patch round-trip changed: error=%v body=%s", err, out)
+		}
+		if gjson.GetBytes(out, "tools.0.custom").Exists() || gjson.GetBytes(out, "tools.0.format").Raw != grammar ||
+			gjson.GetBytes(out, "tool_choice.name").String() != "apply_patch" ||
+			gjson.GetBytes(out, "input.2.call_id").String() != "call-a" ||
+			gjson.GetBytes(out, "input.2.type").String() != "custom_tool_call_output" {
+			t.Fatalf("tool declaration, choice, or result changed: %s", out)
 		}
 	}
 	var state any

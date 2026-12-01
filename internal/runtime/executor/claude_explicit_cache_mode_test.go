@@ -17,6 +17,57 @@ import (
 	"github.com/tidwall/gjson"
 )
 
+func TestClaudeOperatorCacheOptionsSurvivePhysicalCountRequest(t *testing.T) {
+	const model = "claude-sonnet-4-6"
+	cfg := &config.Config{
+		Payload: config.PayloadConfig{
+			Default: []config.PayloadRule{
+				{
+					Models: []config.PayloadModelRule{{Name: model, Protocol: "claude"}},
+					Params: map[string]any{"prompt_cache_options.mode": "explicit"},
+				},
+			},
+		},
+	}
+	calls := 0
+	ctx := util.WithRoundTripper(
+		t.Context(), protectedUtlsRoundTripFunc(
+			func(r *http.Request) (*http.Response, error) {
+				calls++
+				body, err := io.ReadAll(r.Body)
+				if err != nil {
+					return nil, err
+				}
+				if mode := gjson.GetBytes(body, "prompt_cache_options.mode").Str; mode != "explicit" ||
+					gjson.GetBytes(body, "prompt_cache_options.caller_only").Exists() {
+					t.Errorf("count request did not use operator cache options: %s", body)
+				}
+				return &http.Response{
+					Request: r, StatusCode: http.StatusOK, Header: make(http.Header),
+					Body: io.NopCloser(strings.NewReader(`{"input_tokens":7}`)),
+				}, nil
+			},
+		),
+	)
+	auth := &cliproxyauth.Auth{
+		Provider:   "claude",
+		Attributes: map[string]string{"api_key": "synthetic", "base_url": "https://api.anthropic.com"},
+	}
+	req := cliproxyexecutor.Request{
+		Model: model, Payload: []byte(`{"messages":[{"role":"user","content":"hi"}],` +
+			`"prompt_cache_options":{"mode":"automatic","caller_only":true}}`),
+	}
+	resp, err := NewClaudeExecutor(cfg).CountTokens(
+		ctx, auth, req, cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatClaude},
+	)
+	if err != nil {
+		t.Fatalf("calls=%d, count failed: %v", calls, err)
+	}
+	if calls != 1 || gjson.GetBytes(resp.Payload, "input_tokens").Int() != 7 {
+		t.Fatalf("calls=%d, response=%s, want one call and input_tokens=7", calls, resp.Payload)
+	}
+}
+
 func TestClaudeChatToolConstraintsAndCacheReachTransport(t *testing.T) {
 	for _, oauth := range []bool{false, true} {
 		for _, test := range []struct{ name, choice, wantType string }{

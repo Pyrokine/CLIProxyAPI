@@ -202,33 +202,17 @@ func AppendCodexReasoningReplayItemsBestEffort(
 				)
 				return false
 			}
-			if len(existingRaw) > codexReasoningReplayCacheMaxSerializedBytes {
-				log.Error(
-					"home kv best-effort codex reasoning replay append failed prefix=cpa:" +
-						"codex:*: value exceeds serialized size " +
-						"limit",
-				)
-				return false
-			}
 			var existing [][]byte
 			if found {
-				if errUnmarshal := json.Unmarshal(existingRaw, &existing); errUnmarshal != nil {
+				var errDecode error
+				existing, errDecode = decodeCodexReasoningReplayHomeItems(existingRaw)
+				if errDecode != nil {
 					log.Errorf(
 						"home kv best-effort codex reasoning replay append failed prefix=cpa:codex:*: %v",
-						errUnmarshal,
+						errDecode,
 					)
 					return false
 				}
-				normalizedExisting, okExisting := normalizeCodexReasoningReplayItems(existing)
-				if !okExisting || len(normalizedExisting) != len(existing) {
-					log.Error(
-						"home kv best-effort codex reasoning replay append failed prefix=cpa:" +
-							"codex:*: existing value is " +
-							"invalid",
-					)
-					return false
-				}
-				existing = normalizedExisting
 			}
 			combined := appendCodexReasoningReplayTurn(existing, normalized)
 			raw, errMarshal := json.Marshal(combined)
@@ -351,16 +335,9 @@ func GetCodexReasoningReplayItemsRequired(
 		if errGet != nil || !found {
 			return nil, false, errGet
 		}
-		if len(raw) > codexReasoningReplayCacheMaxSerializedBytes {
-			return nil, false, fmt.Errorf("home kv codex reasoning replay value exceeds serialized size limit")
-		}
-		var items [][]byte
-		if errUnmarshal := json.Unmarshal(raw, &items); errUnmarshal != nil {
-			return nil, false, errUnmarshal
-		}
-		normalized, okNormalize := normalizeCodexReasoningReplayItems(items)
-		if !okNormalize || len(normalized) != len(items) {
-			return nil, false, fmt.Errorf("home kv codex reasoning replay value is invalid")
+		normalized, errDecode := decodeCodexReasoningReplayHomeItems(raw)
+		if errDecode != nil {
+			return nil, false, errDecode
 		}
 		if _, errExpire := client.KVExpire(ctx, remoteKey, codexReasoningReplayCacheTTL); errExpire != nil {
 			return nil, false, errExpire
@@ -384,6 +361,21 @@ func GetCodexReasoningReplayItemsRequired(
 	entry.Timestamp = now
 	codexReasoningReplayEntries[key] = entry
 	return cloneCodexReasoningReplayItems(entry.Items), true, nil
+}
+
+func decodeCodexReasoningReplayHomeItems(raw []byte) ([][]byte, error) {
+	if len(raw) > codexReasoningReplayCacheMaxSerializedBytes {
+		return nil, fmt.Errorf("home kv codex reasoning replay value exceeds serialized size limit")
+	}
+	items, err := decodeReasoningReplayHomeItems(raw)
+	if err != nil {
+		return nil, err
+	}
+	normalized, ok := normalizeCodexReasoningReplayItems(items)
+	if !ok || len(normalized) != len(items) {
+		return nil, fmt.Errorf("home kv codex reasoning replay value is invalid")
+	}
+	return normalized, nil
 }
 
 func DeleteCodexReasoningReplayItemRequired(ctx context.Context, modelName, sessionKey string) error {

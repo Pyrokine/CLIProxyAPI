@@ -42,7 +42,7 @@ func TestNormalizeCodexToolSchemasMatchesSequentialEdits(t *testing.T) {
 			fmt.Sprint(index), func(t *testing.T) {
 				body := []byte(input)
 				want := codexSequentialToolSchemas(body)
-				got := NormalizeCodexToolSchemas(body)
+				got := NormalizeCodexToolSchemas(body, true)
 				if !bytes.Equal(got, want) {
 					t.Fatalf("output differs from sequential edits:\ngot  %s\nwant %s", got, want)
 				}
@@ -89,14 +89,14 @@ func BenchmarkNormalizeCodexToolSchemas(b *testing.B) {
 				}
 				body := []byte(`{"input":"` + strings.Repeat("x", 1<<20) + `","tools":[` + tools + `]}`)
 				want := codexSequentialToolSchemas(body)
-				if got := NormalizeCodexToolSchemas(body); !bytes.Equal(got, want) {
+				if got := NormalizeCodexToolSchemas(body, true); !bytes.Equal(got, want) {
 					b.Fatal("normalization differs from sequential edits")
 				}
 				b.ReportAllocs()
 				b.SetBytes(int64(len(body)))
 				b.ResetTimer()
 				for b.Loop() {
-					NormalizeCodexToolSchemas(body)
+					NormalizeCodexToolSchemas(body, true)
 				}
 			},
 		)
@@ -121,7 +121,7 @@ func codexSequentialToolSchemas(body []byte) []byte {
 
 func codexSequentialTool(tool gjson.Result) ([]byte, bool) {
 	if tool.Get("type").String() != "namespace" {
-		return normalizeCodexTool(tool)
+		return normalizeCodexTool(tool, true)
 	}
 	nested := tool.Get("tools")
 	if !nested.IsArray() || len(nested.Array()) == 0 {

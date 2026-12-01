@@ -22,6 +22,347 @@ import (
 	"github.com/tidwall/sjson"
 )
 
+func TestClaudeServerSideFallbackWirePolicy(t *testing.T) {
+	const opus = "claude-opus-5-5"
+	const fable = "claude-fable-5-1"
+	const opusFallback = `[{"model":"claude-opus-4-8"}]`
+	const fableFallback = `[{"model":"claude-opus-5"}]`
+	const explicit = `[{"model":"claude-opus-5","max_tokens":128}]`
+	for _, tc := range []struct {
+		name, model, base, caller, want, beta  string
+		enabled, probe, helper, compat, native bool
+		override                               config.PayloadConfig
+	}{
+		{name: "default opus", model: opus},
+		{name: "default fable", model: fable},
+		{name: "enabled opus", model: opus, enabled: true, want: opusFallback, beta: claudeServerSideFallbackBeta},
+		{name: "enabled fable", model: fable, enabled: true, want: fableFallback, beta: claudeServerSideFallbackBeta},
+		{name: "unmapped model", model: "claude-fable-5-2", enabled: true},
+		{
+			name: "explicit array with switch off", model: opus, caller: explicit, want: explicit,
+			beta: claudeServerSideFallbackBeta,
+		},
+		{
+			name: "explicit default without cloaking", model: opus, enabled: true, native: true, caller: `"default"`,
+			want: `"default"`, beta: claudeDefaultFallbackBeta,
+		},
+		{
+			name: "explicit empty array", model: opus, enabled: true, caller: `[]`, want: `[]`,
+			beta: claudeServerSideFallbackBeta,
+		},
+		{
+			name: "explicit null", model: opus, enabled: true, caller: `null`, want: `null`,
+			beta: claudeServerSideFallbackBeta,
+		},
+		{name: "probe", model: opus, enabled: true, probe: true},
+		{name: "title helper", model: opus, enabled: true, helper: true},
+		{name: "caller-managed request", model: opus, enabled: true, native: true},
+		{name: "compatible selected model", model: opus, enabled: true, compat: true},
+		{name: "compatible gateway", model: opus, enabled: true, base: "https://claude-fixture.invalid"},
+		{
+			name: "filter", model: opus, enabled: true, override: config.PayloadConfig{
+				Filter: []config.PayloadFilterRule{
+					{
+						Models: []config.PayloadModelRule{{Name: opus}}, Params: []string{"fallbacks"},
+					},
+				},
+			},
+		},
+		{
+			name: "payload default", model: opus, enabled: true, want: explicit, beta: claudeServerSideFallbackBeta,
+			override: config.PayloadConfig{
+				DefaultRaw: []config.PayloadRule{
+					{
+						Models: []config.PayloadModelRule{{Name: opus}}, Params: map[string]any{"fallbacks": explicit},
+					},
+				},
+			},
+		},
+		{
+			name: "final model after rewrite", model: opus, enabled: true, want: fableFallback,
+			beta: claudeServerSideFallbackBeta,
+			override: config.PayloadConfig{
+				Override: []config.PayloadRule{
+					{
+						Models: []config.PayloadModelRule{{Name: opus}}, Params: map[string]any{"model": fable},
+					},
+				},
+			},
+		},
+	} {
+		t.Run(
+			tc.name, func(t *testing.T) {
+				body := []byte(`{"max_tokens":64,"messages":[{"role":"user","content":"hello"}]}`)
+				if tc.caller != "" {
+					body, _ = sjson.SetRawBytes(body, "fallbacks", []byte(tc.caller))
+				}
+				if tc.probe {
+					body, _ = sjson.SetBytes(body, "max_tokens", 1)
+					body, _ = sjson.SetBytes(body, "messages.0.content", "probe")
+				}
+				if tc.helper {
+					body, _ = sjson.SetBytes(body, "system", "Return a short title")
+				}
+				auth := &cliproxyauth.Auth{
+					Provider: "claude", Attributes: map[string]string{
+						"api_key": "synthetic-key", "base_url": tc.base, "cloak_mode": "always",
+					},
+				}
+				if tc.native {
+					auth.Attributes["cloak_mode"] = "never"
+				}
+				req := cliproxyexecutor.Request{Model: tc.model, Payload: body}
+				if tc.compat {
+					req.Metadata = map[string]any{
+						"cliproxy.resolved_api_key_model_info": &registry.ModelInfo{IsCompat: true},
+					}
+				}
+				cfg := &config.Config{Claude: config.ClaudeConfig{ServerSideFallback: tc.enabled}, Payload: tc.override}
+				prepared, err := NewClaudeExecutor(cfg).prepareClaudeRequest(
+					t.Context(), auth, req,
+					cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatClaude}, false,
+				)
+				if err != nil {
+					t.Fatal(err)
+				}
+				sent, err := io.ReadAll(prepared.httpReq.Body)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got := gjson.GetBytes(sent, "fallbacks").Raw; got != tc.want {
+					t.Fatalf("wire fallbacks = %s, want %s", got, tc.want)
+				}
+				betas := claudeRequestedBetas(prepared.httpReq.Header.Get("Anthropic-Beta"), nil)
+				for _, beta := range []string{claudeServerSideFallbackBeta, claudeDefaultFallbackBeta} {
+					if betas[beta] != (beta == tc.beta) {
+						t.Fatalf("wire betas = %v, want fallback beta %q", betas, tc.beta)
+					}
+				}
+				if tc.want == "" && betas[claudeFallbackCreditBeta] {
+					t.Fatalf("unexpected fallback credit beta: %v", betas)
+				}
+			},
+		)
+	}
+
+	t.Run(
+		"count", func(t *testing.T) {
+			calls := 0
+			ctx := util.WithRoundTripper(
+				t.Context(), protectedUtlsRoundTripFunc(
+					func(req *http.Request) (*http.Response, error) {
+						calls++
+						body, err := io.ReadAll(req.Body)
+						if err != nil {
+							return nil, err
+						}
+						if req.URL.Path != "/v1/messages/count_tokens" || gjson.GetBytes(body, "fallbacks").Exists() ||
+							strings.Contains(req.Header.Get("Anthropic-Beta"), "server-side-fallback-") {
+							t.Errorf(
+								"unexpected count wire path, body or betas: %s, %s, %s", req.URL.Path, body,
+								req.Header.Get("Anthropic-Beta"),
+							)
+						}
+						return &http.Response{
+							StatusCode: http.StatusOK, Header: make(http.Header),
+							Body: io.NopCloser(strings.NewReader(`{"input_tokens":7}`)), Request: req,
+						}, nil
+					},
+				),
+			)
+			auth := &cliproxyauth.Auth{
+				Provider: "claude", Attributes: map[string]string{"api_key": "synthetic-key", "cloak_mode": "always"},
+			}
+			req := cliproxyexecutor.Request{
+				Model: opus, Payload: []byte(`{"messages":[{"role":"user","content":"hello"}]}`),
+			}
+			exec := NewClaudeExecutor(&config.Config{Claude: config.ClaudeConfig{ServerSideFallback: true}})
+			resp, err := exec.CountTokens(
+				ctx, auth, req, cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatClaude},
+			)
+			if err != nil || calls != 1 || gjson.GetBytes(resp.Payload, "input_tokens").Int() != 7 {
+				t.Fatalf("count response = %s, dispatches = %d, error = %v", resp.Payload, calls, err)
+			}
+		},
+	)
+}
+
+func TestClaudeFallbackWireEvidence(t *testing.T) {
+	const requested = "public-alias"
+	const primary = "claude-opus-5-5"
+	const served = "claude-opus-4-8"
+	const responseURL = "https://response.synthetic.invalid/v1/messages"
+	const start = `{"type":"message_start","message":{"id":"msg_fallback","model":"` +
+		primary + `","usage":{"input_tokens":7,"speed":"fast"}}}`
+	const block = `{"type":"fallback","from":{"model":"` +
+		primary + `"},"to":{"model":"` + served + `"},"trigger":{"type":"refusal","category":"synthetic"}}`
+	const done = `{"type":"message_stop"}`
+	const successUsage = `"output_tokens":4,"speed":"standard","iterations":[{"type":"message","model":"` +
+		primary + `","output_tokens":90},{"type":"fallback_message","model":"` + served + `","output_tokens":4}]`
+	for _, mode := range []struct {
+		name, stopReason, wantModel, wantSpeed string
+		fallback, truncated                    bool
+	}{
+		{name: "served", stopReason: "end_turn", wantModel: served, wantSpeed: "standard", fallback: true},
+		{name: "refusal without confirmation", stopReason: "refusal", wantModel: primary, wantSpeed: "fast"},
+		{name: "truncated after fallback", stopReason: "end_turn", wantModel: served, fallback: true, truncated: true},
+	} {
+		for _, format := range []sdktranslator.Format{
+			sdktranslator.FormatClaude, sdktranslator.FormatOpenAI, sdktranslator.FormatOpenAIResponse,
+		} {
+			for _, stream := range []bool{false, true} {
+				if mode.truncated && format == sdktranslator.FormatClaude && !stream {
+					continue // A native non-stream response is JSON and has no message_stop event.
+				}
+				name := mode.name + "/" + format.String() + "/messages"
+				if stream {
+					name = mode.name + "/" + format.String() + "/stream"
+				}
+				t.Run(
+					name, func(t *testing.T) {
+						plugin := &captureUsagePlugin{records: make(chan usage.Record, 2)}
+						registerTestUsagePlugin(t, plugin)
+						calls := 0
+						ctx := usage.WithRequestedModelAlias(t.Context(), requested)
+						ctx = util.WithRoundTripper(
+							ctx, protectedUtlsRoundTripFunc(
+								func(req *http.Request) (*http.Response, error) {
+									calls++
+									outgoing, err := io.ReadAll(req.Body)
+									if err != nil {
+										return nil, err
+									}
+									if gjson.GetBytes(outgoing, "model").Str != primary || gjson.GetBytes(
+										outgoing, "fallbacks.0.model",
+									).Str != served {
+										t.Errorf("wrong outgoing model or explicit fallbacks: %s", outgoing)
+									}
+									var wire, contentType string
+									if gjson.GetBytes(outgoing, "stream").Bool() {
+										contentType = "text/event-stream"
+										events := []string{start}
+										wireUsage := `"output_tokens":4`
+										if mode.fallback {
+											events = append(
+												events,
+												`{"type":"content_block_start","index":0,"content_block":`+block+`}`,
+												`{"type":"content_block_stop","index":0}`,
+											)
+											if !mode.truncated {
+												wireUsage = successUsage
+											}
+										}
+										events = append(
+											events,
+											`{"type":"message_delta","delta":{"stop_reason":"`+
+												mode.stopReason+`","stop_details":{"recommended_model":"`+
+												served+`"}},"usage":{`+wireUsage+`}}`,
+										)
+										if !mode.truncated {
+											events = append(events, done)
+										}
+										wire = "data: " + strings.Join(events, "\n\ndata: ") + "\n\n"
+									} else {
+										contentType = "application/json"
+										content, wireUsage := `[]`, `"output_tokens":4,"speed":"fast"`
+										if mode.fallback {
+											content, wireUsage = `[`+block+`]`, successUsage
+										}
+										wire = `{"type":"message","id":"msg_fallback","model":"` +
+											primary + `","content":` + content + `,"stop_reason":"` +
+											mode.stopReason + `","usage":{"input_tokens":7,` + wireUsage + `}}`
+									}
+									final, err := http.NewRequestWithContext(
+										req.Context(), req.Method, responseURL, nil,
+									)
+									if err != nil {
+										return nil, err
+									}
+									return &http.Response{
+										StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {contentType}},
+										Body: io.NopCloser(strings.NewReader(wire)), Request: final,
+									}, nil
+								},
+							),
+						)
+						auth := &cliproxyauth.Auth{
+							ID: t.Name(), Provider: "claude", Attributes: map[string]string{"api_key": "synthetic-key"},
+						}
+						req := cliproxyexecutor.Request{
+							Model: primary,
+							Payload: []byte(
+								`{"model":"` + requested + `","speed":"fast","fallbacks":[{"model":"` +
+									served + `"}],"messages":[{"role":"user","content":"hello"}]}`,
+							),
+						}
+						opts := cliproxyexecutor.Options{
+							SourceFormat: sdktranslator.FormatClaude, ResponseFormat: format,
+						}
+						e := NewClaudeExecutor(&config.Config{})
+						var outputs [][]byte
+						var err error
+						if stream {
+							result, openErr := e.ExecuteStream(ctx, auth, req, opts)
+							if openErr != nil {
+								t.Fatal(openErr)
+							}
+							for chunk := range result.Chunks {
+								if chunk.Err != nil {
+									err = chunk.Err
+								}
+								outputs = append(outputs, chunk.Payload)
+							}
+						} else {
+							var response cliproxyexecutor.Response
+							response, err = e.Execute(ctx, auth, req, opts)
+							outputs = append(outputs, response.Payload)
+						}
+						if (err != nil) != mode.truncated || mode.truncated && !strings.Contains(
+							err.Error(), "missing message_stop",
+						) || calls != 1 {
+							t.Fatalf("wire calls = %d, unexpected execution error: %v", calls, err)
+						}
+						joined := string(bytes.Join(outputs, []byte("\n")))
+						if mode.truncated && (strings.Contains(
+							joined, `"type":"response.completed"`,
+						) || strings.Contains(joined, `"choices":[]`)) {
+							t.Fatalf("truncated stream emitted a completion: %s", joined)
+						}
+						if mode.stopReason == "refusal" && format != sdktranslator.FormatClaude && !mode.truncated &&
+							(!strings.Contains(joined, `"content_filter"`) || strings.Contains(joined, `"fallback":`)) {
+							t.Fatalf("refusal or its unconfirmed fallback was mistranslated: %s", joined)
+						}
+						if mode.fallback && !mode.truncated && format != sdktranslator.FormatClaude &&
+							(!strings.Contains(
+								joined, `"fallback":{"from":{"model":"`+primary+`"},"to":{"model":"`+served+`"}`,
+							) ||
+								!strings.Contains(joined, `"total_tokens":11`)) {
+							t.Fatalf("translated model receipt or final usage missing: %s", joined)
+						}
+						select {
+						case record := <-plugin.records:
+							if record.ClientModel != requested ||
+								record.UpstreamModel != primary || record.ResponseModel != mode.wantModel ||
+								record.RequestSpeed != "fast" || record.ResponseSpeed != mode.wantSpeed ||
+								record.Failed != mode.truncated || record.Detail.TotalTokens != 11 ||
+								!strings.HasPrefix(
+									record.UpstreamURL, "https://api.anthropic.com/v1/messages",
+								) ||
+								record.ResponseURL != responseURL ||
+								record.ResponseURLSource != "http_response_request_url" ||
+								record.ResponseURLStatus != "observed" {
+								t.Fatalf("unexpected model, mode, endpoint or usage receipt: %+v", record)
+							}
+						case <-time.After(2 * time.Second):
+							t.Fatal("missing usage record")
+						}
+					},
+				)
+			}
+		}
+	}
+}
+
 func TestSignAnthropicMessagesBodyReplacesCCHPlaceholder(t *testing.T) {
 	body := []byte((`{"system":[{"type":"text","text":"x-anthropic-billing-header: cc_version=2.1.63.abc; ` +
 		`cc_entrypoint=cli; cch=00000;"}],"messages":[{"role":"user","content":"hi"}]}`))
@@ -907,6 +1248,67 @@ func TestClaudeSonnet55CountTokensValidatesOutboundRequest(t *testing.T) {
 	}
 }
 
+func TestClaudeCountTokensUsesPayloadRuleTargetThinkingContract(t *testing.T) {
+	for _, tc := range []struct {
+		name, requested, target, extras, wantThinking string
+	}{
+		{"to legacy", "claude-sonnet-5-5", "claude-sonnet-5", `,"thinking":{"type":"disabled"}`, "disabled"},
+		{"to Sonnet 5.5", "claude-sonnet-5(none)", "claude-sonnet-5-5", "", "between_tools"},
+	} {
+		t.Run(
+			tc.name, func(t *testing.T) {
+				cfg := &config.Config{
+					Payload: config.PayloadConfig{
+						Override: []config.PayloadRule{
+							{
+								Models: []config.PayloadModelRule{{Name: "*"}},
+								Params: map[string]any{"model": tc.target},
+							},
+						},
+					},
+				}
+				calls := 0
+				ctx := util.WithRoundTripper(
+					t.Context(), protectedUtlsRoundTripFunc(
+						func(request *http.Request) (*http.Response, error) {
+							calls++
+							body, err := io.ReadAll(request.Body)
+							if err != nil {
+								return nil, err
+							}
+							if request.URL.Path != "/v1/messages/count_tokens" || gjson.GetBytes(
+								body, "model",
+							).Str != tc.target ||
+								gjson.GetBytes(body, "thinking.type").Str != tc.wantThinking {
+								t.Errorf(
+									"path=%s body=%s, want model=%q thinking=%q", request.URL.Path, body, tc.target,
+									tc.wantThinking,
+								)
+							}
+							return &http.Response{
+								StatusCode: http.StatusOK, Header: make(http.Header), Request: request,
+								Body: io.NopCloser(strings.NewReader(`{"input_tokens":7}`)),
+							}, nil
+						},
+					),
+				)
+				result, err := NewClaudeExecutor(cfg).CountTokens(
+					ctx,
+					&cliproxyauth.Auth{Attributes: map[string]string{"api_key": "test-key"}},
+					cliproxyexecutor.Request{
+						Model:   tc.requested,
+						Payload: []byte(`{"messages":[{"role":"user","content":"hi"}]` + tc.extras + `}`),
+					},
+					cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatClaude},
+				)
+				if err != nil || calls != 1 || gjson.GetBytes(result.Payload, "input_tokens").Int() != 7 {
+					t.Fatalf("CountTokens result=%s calls=%d err=%v", result.Payload, calls, err)
+				}
+			},
+		)
+	}
+}
+
 func TestNormalizeClaudeSonnet55Request(t *testing.T) {
 	body := []byte(`{"model":"claude-sonnet-5-5","thinking":{"type":"disabled","display":"` +
 		`updates","budget_tokens":1024,"block_binding":{"prefix_mismatch_behavi` +
@@ -1603,6 +2005,26 @@ func TestApplyClaudeToolPrefix_SkipsBuiltinToolReference(t *testing.T) {
 	}
 }
 
+func TestClaudeRootCacheControlTargetsLastEligibleContent(t *testing.T) {
+	const root = `{"type":"ephemeral","ttl":"1h","scope":"org"}`
+	body := []byte(`{"cache_control":` + root + `,"system":[{"type":"text","text":"   "}],` +
+		`"tools":[{"name":"deferred","defer_loading":true,"cache_control":{"type":"ephemeral"}}],` +
+		`"messages":[{"role":"user","content":[{"type":"text","text":"cache this"},{"type":"text","text":""}]},` +
+		`{"role":"assistant","content":[{"type":"thinking","thinking":"synthetic"}]}]}`)
+	got := ensureCacheControl(body, false)
+	if gjson.GetBytes(got, "cache_control").Exists() || gjson.GetBytes(
+		got, "messages.0.content.0.cache_control",
+	).Raw != root {
+		t.Fatalf("root cache control did not move to the last eligible block: %s", got)
+	}
+	if count := countCacheControls(got); count != 1 {
+		t.Fatalf("eligible breakpoint count = %d, want 1: %s", count, got)
+	}
+	if !bytes.Equal(enforceCacheControlLimit(got, 1), got) {
+		t.Fatal("ineligible marker displaced a valid breakpoint")
+	}
+}
+
 func TestNormalizeCacheControlTTL_DowngradesLaterOneHourBlocks(t *testing.T) {
 	payload := []byte(("{\n\t\t\"tools\": [{\"name\":\"t1\",\"cache_control\":{\"type\":\"ephemeral\",\"ttl\":" +
 		"\"1h\"}}],\n\t\t\"system\": [{\"type\":\"text\",\"text\":\"s1\",\"cache_control\":{\"type\":\"" +
@@ -1937,6 +2359,14 @@ func TestClaudeExecutorExecuteValidatesTranslatedStream(t *testing.T) {
 			wantErr: "upstream returned error event: rate limited",
 		},
 		{
+			name: "explicit policy refusal",
+			body: `data: {"type":"message_start","message":{"id":"msg_synthetic","model":"claude-test"}}` + "\n\n" +
+				(`data: {"type":"message_delta","delta":{"stop_reason":"refusal","stop_details":{` +
+					`"type":"refusal","explanation":"synthetic refusal"}}}`) + "\n\n" +
+				`data: {"type":"message_stop"}` + "\n\n",
+			wantErr: "synthetic refusal",
+		},
+		{
 			name: "malformed event",
 			body: "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"model\":\"claude-test\"}}\n\n" +
 				"data: {malformed\n\n",
@@ -1949,6 +2379,14 @@ func TestClaudeExecutorExecuteValidatesTranslatedStream(t *testing.T) {
 					"\"end_turn\"},\"usage\":{\"output_tokens\":" +
 					"1}}\n\n"),
 			wantErr: "missing message_stop",
+		},
+		{
+			name: "multiline stream",
+			body: "data: {\"type\":\"message_start\",\ndata: \"message\":{\"id\":\"msg_1\",\"type\":\"message\"," +
+				"\"role\":\"assistant\",\"model\":\"claude-test\",\"content\":[],\"usage\":{\"input_tokens\":1}}}\n\n" +
+				("data: {\"type\":\"message_delta\",\ndata: \"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{" +
+					"\"output_tokens\":1}}\n\n") +
+				"data: {\"type\":\"message_stop\"}\n\n",
 		},
 		{
 			name: "valid stream",

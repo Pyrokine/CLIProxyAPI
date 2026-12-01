@@ -117,6 +117,22 @@ func TestTranslatedClaudeInputEstimateReachesHTTPConsumers(t *testing.T) {
 						implementation, model = NewAntigravityExecutor(cfg), "gemini-2.5-flash"
 					}
 					request, opts := claudeInputEstimateRequest(model, explicitOriginal)
+					const finalFormat = (`{"type":"json_schema","schema":{"type":"object","properties":{` +
+						`"answer":{"type":"string"}}}}`)
+					wantInitial := int64(13)
+					if provider == "codex" && explicitOriginal {
+						cfg.Payload.OverrideRaw = []config.PayloadRule{
+							{
+								Models: []config.PayloadModelRule{{Name: model}},
+								Params: map[string]any{"text.format": finalFormat},
+							},
+						}
+						var err error
+						wantInitial, err = countClaudeInputTokens(opts.OriginalRequest, gjson.Parse(finalFormat))
+						if err != nil || wantInitial <= 13 {
+							t.Fatalf("final schema should contribute to estimate: %d, %v", wantInitial, err)
+						}
+					}
 					before, originalBefore := bytes.Clone(request.Payload), bytes.Clone(opts.OriginalRequest)
 					plugin := &captureUsagePlugin{records: make(chan usage.Record, 4)}
 					registerTestUsagePlugin(t, plugin)
@@ -127,8 +143,16 @@ func TestTranslatedClaudeInputEstimateReachesHTTPConsumers(t *testing.T) {
 							if req.URL.Host != "payload-contract.invalid" {
 								return nil, fmt.Errorf("unexpected isolated route %s", req.URL)
 							}
-							if _, err := io.ReadAll(req.Body); err != nil {
+							body, err := io.ReadAll(req.Body)
+							if err != nil {
 								return nil, err
+							}
+							if provider == "codex" && explicitOriginal && gjson.GetBytes(
+								body, "text.format",
+							).Raw != finalFormat {
+								return nil, fmt.Errorf(
+									"configured schema was not sent: %s", gjson.GetBytes(body, "text.format").Raw,
+								)
 							}
 							wire := "data: " + `{"id":"chat-estimate","model":"synthetic-model","choices":[` +
 								(`{"index":0,"delta":{"role":"assistant","content":"answer"},` +
@@ -173,7 +197,7 @@ func TestTranslatedClaudeInputEstimateReachesHTTPConsumers(t *testing.T) {
 					if err != nil {
 						t.Fatal(err)
 					}
-					assertClaudeInputEstimateDelivery(t, ctx, result, plugin.records, 13)
+					assertClaudeInputEstimateDelivery(t, ctx, result, plugin.records, wantInitial)
 					if calls != 1 || !bytes.Equal(request.Payload, before) ||
 						!bytes.Equal(opts.OriginalRequest, originalBefore) {
 						t.Fatalf("calls=%d, caller request changed", calls)

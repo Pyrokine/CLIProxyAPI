@@ -342,14 +342,17 @@ func TestHomeHangupUnauthorizedKeepsBodyAndReadFailure(t *testing.T) {
 				)
 				records := captureLiveUnauthorizedUsage(t)
 				router := gin.New()
-				var apiResponse []byte
+				var apiResponse string
+				var evidence logging.ResponseLogSnapshot
 				router.Use(
 					func(c *gin.Context) {
+						ctx := logging.StartResponseLogCapture(c.Request.Context(), false)
+						c.Request = c.Request.WithContext(ctx)
 						c.Next()
-						raw, _ := c.Get("API_RESPONSE")
-						if buffer, ok := raw.(*logging.BoundedLogBuffer); ok {
-							apiResponse = []byte(buffer.String())
+						if raw, _ := c.Get("API_RESPONSE"); raw != nil {
+							apiResponse = raw.(*logging.BoundedLogBuffer).String()
 						}
+						evidence = logging.ResponseLogCaptureFromContext(ctx).Seal()
 					},
 				)
 				router.POST("/v1/realtime/calls/:call_id/hangup", handler.HandleHangup)
@@ -364,10 +367,15 @@ func TestHomeHangupUnauthorizedKeepsBodyAndReadFailure(t *testing.T) {
 				if response.Code != wantStatus || (!partial && response.Body.String() != upstreamBody) {
 					t.Fatalf("hangup status=%d body=%q", response.Code, response.Body.String())
 				}
-				if partial && (!strings.Contains(
-					string(apiResponse), upstreamBody,
-				) || !strings.Contains(string(apiResponse), io.ErrUnexpectedEOF.Error())) {
-					t.Fatalf("hangup read failure lost original log evidence: %q", apiResponse)
+				if !strings.Contains(apiResponse, "Status: 401") || !strings.Contains(
+					apiResponse, upstreamBody,
+				) || strings.Contains(apiResponse, io.ErrUnexpectedEOF.Error()) {
+					t.Fatalf("hangup did not record only upstream evidence: %q", apiResponse)
+				}
+				diagnostics := evidence.Diagnostics
+				if partial && (len(diagnostics) != 1 || diagnostics[0].Error.Error() != io.ErrUnexpectedEOF.Error()) ||
+					!partial && len(diagnostics) != 0 {
+					t.Fatalf("hangup local read diagnostics = %v", diagnostics)
 				}
 				if executor.calls.Load() != 1 || executor.refreshCalls.Load() != 0 ||
 					dispatcher.calls.Load() != 1 ||
@@ -408,14 +416,17 @@ func TestHandlerReportsUnauthorizedBeforeEarlyReturn(t *testing.T) {
 				t.Cleanup(func() { _ = handler.Close() })
 				records := captureLiveUnauthorizedUsage(t)
 				router := gin.New()
-				var apiResponse []byte
+				var apiResponse string
+				var evidence logging.ResponseLogSnapshot
 				router.Use(
 					func(c *gin.Context) {
+						ctx := logging.StartResponseLogCapture(c.Request.Context(), false)
+						c.Request = c.Request.WithContext(ctx)
 						c.Next()
-						raw, _ := c.Get("API_RESPONSE")
-						if buffer, ok := raw.(*logging.BoundedLogBuffer); ok {
-							apiResponse = []byte(buffer.String())
+						if raw, _ := c.Get("API_RESPONSE"); raw != nil {
+							apiResponse = raw.(*logging.BoundedLogBuffer).String()
 						}
+						evidence = logging.ResponseLogCaptureFromContext(ctx).Seal()
 					},
 				)
 				router.POST("/v1/live", handler.Handle)
@@ -440,10 +451,16 @@ func TestHandlerReportsUnauthorizedBeforeEarlyReturn(t *testing.T) {
 						body.closes.Load(),
 					)
 				}
-				if !bindFailure && (!strings.Contains(
-					string(apiResponse), upstreamBody,
-				) || !strings.Contains(string(apiResponse), io.ErrUnexpectedEOF.Error())) {
-					t.Fatalf("early return lost original response/read failure: %q", apiResponse)
+				if !strings.Contains(apiResponse, "Status: 401") || strings.Contains(
+					apiResponse, io.ErrUnexpectedEOF.Error(),
+				) ||
+					strings.Contains(apiResponse, upstreamBody) == bindFailure {
+					t.Fatalf("early return upstream evidence = %q, bind failed = %t", apiResponse, bindFailure)
+				}
+				diagnostics := evidence.Diagnostics
+				if len(diagnostics) != 1 ||
+					!bindFailure && diagnostics[0].Error.Error() != io.ErrUnexpectedEOF.Error() {
+					t.Fatalf("early return local diagnostics = %v", diagnostics)
 				}
 				assertLiveUnauthorizedUsage(t, records, wantBody)
 			},

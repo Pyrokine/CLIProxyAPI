@@ -195,25 +195,13 @@ func (o *Auth) refreshTokens(ctx context.Context, refreshToken string) (*TokenDa
 	if refreshToken == "" {
 		return nil, fmt.Errorf("refresh token is required")
 	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-
-	result, err, _ := codexRefreshGroup.Do(
-		refreshToken, func() (any, error) {
-			refreshCtx, cancelRefresh := context.WithTimeout(context.WithoutCancel(ctx), codexRefreshTimeout)
-			defer cancelRefresh()
+	return renewGrant(
+		ctx, ClientID, refreshToken, func(refreshCtx context.Context) (*TokenData, error) {
 			return o.refreshTokensSingleFlight(refreshCtx, refreshToken)
+		}, func(td *TokenData) (string, string) {
+			return td.RefreshToken, td.Expire
 		},
 	)
-	if err != nil {
-		return nil, err
-	}
-	tokenData, ok := result.(*TokenData)
-	if !ok || tokenData == nil {
-		return nil, fmt.Errorf("token refresh failed: invalid single-flight result")
-	}
-	return tokenData, nil
 }
 
 func (o *Auth) refreshTokensSingleFlight(ctx context.Context, refreshToken string) (*TokenData, error) {
@@ -224,29 +212,27 @@ func (o *Auth) refreshTokensSingleFlight(ctx context.Context, refreshToken strin
 		"scope":         {"openid profile email"},
 	}
 
-	req, err := http.NewRequestWithContext(ctx, "POST", tokenURL, strings.NewReader(data.Encode()))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, tokenURL, strings.NewReader(data.Encode()))
 	if err != nil {
-		return nil, fmt.Errorf("failed to create refresh request: %w", err)
+		return nil, &refreshPreSendError{Stage: "request", Cause: err}
 	}
 
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.Header.Set("Accept", "application/json")
 
-	resp, err := o.httpClient.Do(req)
+	resp, err := o.sendRefresh(req)
 	if err != nil {
-		return nil, fmt.Errorf("token refresh request failed: %w", err)
+		return nil, err
 	}
-	defer func() {
-		_ = resp.Body.Close()
-	}()
+	defer func() { _ = resp.Body.Close() }()
 
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	if err != nil {
-		return nil, fmt.Errorf("failed to read refresh response: %w", err)
+	const maxResponseSize = 1 << 20
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseSize+1))
+	if err != nil || len(body) > maxResponseSize {
+		return nil, &refreshOutcomeUnknownError{Stage: "response-read", Cause: err}
 	}
-
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("token refresh failed with status %d: %s", resp.StatusCode, string(body))
+		return nil, refreshHTTPError(resp.StatusCode, body)
 	}
 
 	var tokenResp struct {
@@ -258,10 +244,14 @@ func (o *Auth) refreshTokensSingleFlight(ctx context.Context, refreshToken strin
 	}
 
 	if err = json.Unmarshal(body, &tokenResp); err != nil {
-		return nil, fmt.Errorf("failed to parse refresh response: %w", err)
+		return nil, &refreshOutcomeUnknownError{Stage: "response-decode", Cause: err}
 	}
 	if strings.TrimSpace(tokenResp.AccessToken) == "" {
-		return nil, errMissingAccessToken
+		return nil, &refreshOutcomeUnknownError{Stage: "missing-access-token", Cause: errMissingAccessToken}
+	}
+	expires, err := expiryFromSeconds(int64(tokenResp.ExpiresIn))
+	if err != nil {
+		return nil, &refreshOutcomeUnknownError{Stage: "invalid-expiry", Cause: err}
 	}
 
 	// Extract account ID from ID token
@@ -284,8 +274,15 @@ func (o *Auth) refreshTokensSingleFlight(ctx context.Context, refreshToken strin
 		AccountID:    accountID,
 		Email:        email,
 		PlanType:     claims.GetPlanType(),
-		Expire:       time.Now().Add(time.Duration(tokenResp.ExpiresIn) * time.Second).Format(time.RFC3339),
+		Expire:       expires,
 	}, nil
+}
+
+func expiryFromSeconds(seconds int64) (string, error) {
+	if seconds <= 0 || seconds > int64((1<<63-1)/time.Second) {
+		return "", errors.New("invalid OAuth token expiration")
+	}
+	return time.Now().Add(time.Duration(seconds) * time.Second).Format(time.RFC3339Nano), nil
 }
 
 // CreateTokenStorage creates a new TokenStorage from an AuthBundle.
@@ -316,16 +313,12 @@ func (o *Auth) RefreshTokensWithRetry(ctx context.Context, refreshToken string, 
 	*TokenData,
 	error,
 ) {
-	return auth.RefreshWithRetry(ctx, refreshToken, maxRetries, o.refreshTokens, isNonRetryableRefreshErr)
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return auth.RefreshWithRetry(ctx, refreshToken, max(1, maxRetries), o.refreshTokens, isNonRetryableRefreshErr)
 }
 
 func isNonRetryableRefreshErr(err error) bool {
-	if err == nil {
-		return false
-	}
-	if errors.Is(err, errMissingAccessToken) {
-		return true
-	}
-	raw := strings.ToLower(err.Error())
-	return strings.Contains(raw, "refresh_token_reused")
+	return err != nil && (!IsRefreshPreSendError(err) || isRefreshReadinessError(err))
 }

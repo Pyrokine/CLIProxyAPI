@@ -6,6 +6,7 @@
 package chat_completions
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
@@ -60,7 +61,9 @@ func convertOpenAIRequestToClaude(
 	stream bool,
 	preserveThinkingBlocks bool,
 ) []byte {
-	body, _ := convertOpenAIRequestToClaudeChecked(modelName, inputRawJSON, stream, preserveThinkingBlocks)
+	body, _ := convertOpenAIRequestToClaudeChecked(
+		context.Background(), modelName, inputRawJSON, stream, preserveThinkingBlocks, nil,
+	)
 	return body
 }
 
@@ -69,14 +72,16 @@ func ConvertOpenAIRequestToClaudeWithCompatReturningError(modelName string, inpu
 	[]byte,
 	error,
 ) {
-	return convertOpenAIRequestToClaudeChecked(modelName, inputRawJSON, stream, true)
+	return convertOpenAIRequestToClaudeChecked(context.Background(), modelName, inputRawJSON, stream, true, nil)
 }
 
 func convertOpenAIRequestToClaudeChecked(
+	ctx context.Context,
 	modelName string,
 	inputRawJSON []byte,
 	stream bool,
 	preserveThinkingBlocks bool,
+	modelInfo *registry.ModelInfo,
 ) ([]byte, error) {
 	rawJSON := inputRawJSON
 	root := gjson.ParseBytes(rawJSON)
@@ -89,20 +94,21 @@ func convertOpenAIRequestToClaudeChecked(
 	}
 
 	// Base Claude Code API template with a deterministic request identity.
-	out := []byte(`{"model":"","max_tokens":32000,"messages":[],"metadata":{}}`)
+	out := []byte(`{"model":"","messages":[],"metadata":{}}`)
 	out, _ = sjson.SetBytes(out, "metadata.user_id", deriveClaudeUserID(root, modelName, "messages"))
 
 	// Convert OpenAI reasoning_effort to Claude thinking config.
 	if v := root.Get("reasoning_effort"); v.Exists() {
 		effort := strings.ToLower(strings.TrimSpace(v.String()))
 		if effort != "" {
-			mi := registry.LookupModelInfo(modelName, "claude")
+			mi := modelInfo
+			if mi == nil {
+				mi = registry.LookupModelInfo(modelName, "claude")
+			}
 			supportsAdaptive := mi != nil && mi.Thinking != nil && len(mi.Thinking.Levels) > 0
 			supportsMax := supportsAdaptive && thinking.HasLevel(mi.Thinking.Levels, string(thinking.LevelMax))
 
-			// Claude 4.6 supports adaptive thinking with output_config.effort.
-			// MapToClaudeEffort normalizes levels (e.g. minimal→low, xhigh→high) to avoid
-			// validation errors since validate treats same-provider unsupported levels as errors.
+			// Keep an effort the target declares before applying compatibility mappings.
 			if supportsAdaptive {
 				switch effort {
 				case "none":
@@ -114,8 +120,10 @@ func convertOpenAIRequestToClaudeChecked(
 					out, _ = sjson.DeleteBytes(out, "thinking.budget_tokens")
 					out, _ = sjson.DeleteBytes(out, "output_config.effort")
 				default:
-					if mapped, ok := thinking.MapToClaudeEffort(effort, supportsMax); ok {
-						effort = mapped
+					if !thinking.HasLevel(mi.Thinking.Levels, effort) {
+						if mapped, ok := thinking.MapToClaudeEffort(effort, supportsMax); ok {
+							effort = mapped
+						}
 					}
 					out, _ = sjson.SetBytes(out, "thinking.type", "adaptive")
 					out, _ = sjson.DeleteBytes(out, "thinking.budget_tokens")
@@ -165,6 +173,8 @@ func convertOpenAIRequestToClaudeChecked(
 	}
 	if maxTokens.Exists() {
 		out, _ = sjson.SetBytes(out, "max_tokens", maxTokens.Int())
+	} else {
+		out, _ = sjson.SetBytes(out, "max_tokens", translatorcommon.ClaudeDefaultMaxTokens(modelName, modelInfo))
 	}
 
 	// Top P setting for nucleus sampling.
@@ -412,12 +422,18 @@ func convertOpenAIRequestToClaudeChecked(
 		messageBlocks = messageAccumulator.Messages()
 	}
 
-	if formatInstruction := claudeStructuredOutputInstruction(root.Get("response_format")); formatInstruction != "" {
+	out, formatInstruction, err := translatorcommon.TranslateClaudeOutputFormat(ctx, out, root.Get("response_format"))
+	if err != nil {
+		return nil, err
+	}
+	if formatInstruction != "" {
 		systemBlock := []byte(`{"type":"text","text":""}`)
 		systemBlock, _ = sjson.SetBytes(systemBlock, "text", formatInstruction)
 		systemBlocks = append(systemBlocks, systemBlock)
 	}
-	if len(messageBlocks) == 0 && len(systemBlocks) > 0 {
+	if len(messageBlocks) == 0 && (len(systemBlocks) > 0 || gjson.GetBytes(
+		out, translatorcommon.ClaudeOutputFormatPath,
+	).Exists()) {
 		messageBlocks = append(
 			messageBlocks,
 			[]byte(`{"role":"user","content":[{"type":"text","text":""}]}`),
@@ -748,58 +764,4 @@ func stableMessageText(content gjson.Result) string {
 		},
 	)
 	return strings.Join(texts, "\n")
-}
-
-func claudeStructuredOutputInstruction(format gjson.Result) string {
-	if !format.Exists() {
-		return ""
-	}
-	switch strings.ToLower(strings.TrimSpace(format.Get("type").String())) {
-	case "json_object":
-		return "You must format your entire response as a valid JSON object. Do not include any explanations," +
-			" markdown code blocks (such as ```json), or any text outside of the JSON object."
-	case "json_schema":
-		jsonSchema := format.Get("json_schema")
-		schema := jsonSchema.Get("schema")
-		if !schema.Exists() {
-			schema = format.Get("schema")
-		}
-		if !schema.Exists() {
-			return "You must format your entire response as a valid JSON object. Do not include any " +
-				"explanations, markdown code blocks (such as ```json), or any text outside of the JSON " +
-				"object."
-		}
-		var instruction strings.Builder
-		instruction.WriteString(
-			"You must format your entire response as valid JSON that conforms strictly to the following JSON schema:\n",
-		)
-		name := strings.TrimSpace(jsonSchema.Get("name").String())
-		if name == "" {
-			name = strings.TrimSpace(format.Get("name").String())
-		}
-		if name != "" {
-			instruction.WriteString("Schema Name: ")
-			instruction.WriteString(name)
-			instruction.WriteByte('\n')
-		}
-		description := strings.TrimSpace(jsonSchema.Get("description").String())
-		if description == "" {
-			description = strings.TrimSpace(format.Get("description").String())
-		}
-		if description != "" {
-			instruction.WriteString("Schema Description: ")
-			instruction.WriteString(description)
-			instruction.WriteByte('\n')
-		}
-		instruction.WriteString("JSON Schema:\n")
-		instruction.WriteString(schema.Raw)
-		instruction.WriteString(
-			"\nDo not include any explanations, markdown code blocks (such as " +
-				"```json), or any text outside of the JSON " +
-				"object.",
-		)
-		return instruction.String()
-	default:
-		return ""
-	}
 }

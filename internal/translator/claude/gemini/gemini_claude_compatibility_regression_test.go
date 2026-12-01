@@ -192,13 +192,15 @@ func TestGeminiClaudeNativeAndSSEResponses(t *testing.T) {
 					`{"type":"message","id":"msg-native","model":"claude-test","content":[{`+
 						`"type":"text","text":%q},{"type":"tool_use","id":"call-native","name":`+
 						`%q,"input":{"value":9007199254740993}}],"stop_reason":"max_tokens","us`+
-						`age":{"input_tokens":11,"output_tokens":7,"cache_read_input_tokens":3}`+
+						(`age":{"input_tokens":11,"output_tokens":7,"cache_read_input_tokens":3,`+
+							`"cache_creation_input_tokens":2,"output_tokens_details":{"thinking_tokens":2}}`)+
 						`}`,
 					text, alias,
 				)
 				events := []string{
 					`data: {"type":"message_start","message":{"id":"msg-native","model":"cl` +
-						`aude-test","usage":{"input_tokens":11,"cache_read_input_tokens":3}}}`,
+						(`aude-test","usage":{"input_tokens":11,"cache_read_input_tokens":3,` +
+							`"cache_creation_input_tokens":2}}}`),
 					fmt.Sprintf(
 						`data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":%q}}`,
 						text[:len(text)/2],
@@ -216,7 +218,8 @@ func TestGeminiClaudeNativeAndSSEResponses(t *testing.T) {
 					`data: {"type":"content_block_delta","index":1,"delta":{"type":"input_j` +
 						`son_delta","partial_json":"{\"value\":9007199254740993}"}}`,
 					`data: {"type":"content_block_stop","index":1}`,
-					`data: {"type":"message_delta","delta":{"stop_reason":"max_tokens"},"usage":{"output_tokens":7}}`,
+					(`data: {"type":"message_delta","delta":{"stop_reason":"max_tokens"},"usage":{` +
+						`"output_tokens":7,"output_tokens_details":{"thinking_tokens":2}}}`),
 				}
 				for name, body := range map[string]string{"native": native, "sse": strings.Join(events, "\n\n")} {
 					t.Run(
@@ -241,10 +244,11 @@ func TestGeminiClaudeNativeAndSSEResponses(t *testing.T) {
 								"candidates.0.content.parts.1.functionCall.name":       "tool:name",
 								"candidates.0.content.parts.1.functionCall.args.value": "9007199254740993",
 								"candidates.0.finishReason":                            "MAX_TOKENS",
-								"usageMetadata.promptTokenCount":                       "11",
-								"usageMetadata.candidatesTokenCount":                   "7", "usageMetadata." +
-									"totalTokenCount": "18",
-								"usageMetadata.cachedContentTokenCount": "3",
+								"usageMetadata.promptTokenCount":                       "16",
+								"usageMetadata.candidatesTokenCount":                   "5",
+								"usageMetadata.totalTokenCount":                        "23",
+								"usageMetadata.thoughtsTokenCount":                     "2",
+								"usageMetadata.cachedContentTokenCount":                "3",
 							} {
 								if got := gjson.GetBytes(out, prefix+path).String(); got != want {
 									t.Fatalf("%s = %.80q, want %.80q", path, got, want)

@@ -1,12 +1,15 @@
 package live
 
 import (
+	"context"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"testing/iotest"
 
+	"github.com/Pyrokine/CLIProxyAPI/v6/internal/clienterror"
 	"github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/auth"
 	"github.com/gin-gonic/gin"
 )
@@ -117,6 +120,56 @@ func TestHandleHangupEnforcesOwnerAndRejectsClientSecret(t *testing.T) {
 				}
 			},
 		)
+	}
+}
+
+func TestRealtimeRequestBodyErrorsKeepClientStatus(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	manager := auth.NewManager(nil, nil, nil)
+	executor := &captureExecutor{}
+	manager.RegisterExecutor(executor)
+	registerCredential(
+		t, manager, &auth.Auth{
+			ID: "fixture-oauth", Provider: "codex", Status: auth.StatusActive,
+			Metadata: map[string]any{"access_token": "fixture-token"},
+		},
+	)
+	handler := NewHandler(manager, nil)
+	t.Cleanup(func() { _ = handler.Close() })
+	handler.sessions.put("call-123", liveSession{authID: "fixture-oauth", model: defaultLiveModel})
+	router := gin.New()
+	router.POST("/v1/realtime/calls/:call_id/hangup", handler.HandleHangup)
+	router.POST("/v1/realtime/client_secrets", handler.CreateClientSecret)
+	router.POST("/v1/realtime/sessions", handler.CreateLegacySession)
+
+	for _, tc := range []struct {
+		name string
+		err  error
+		want int
+	}{
+		{"limit", &http.MaxBytesError{Limit: 16}, http.StatusRequestEntityTooLarge},
+		{"canceled", context.Canceled, clienterror.StatusClientClosedRequest},
+		{"malformed", io.ErrUnexpectedEOF, http.StatusBadRequest},
+	} {
+		t.Run(
+			tc.name, func(t *testing.T) {
+				for _, path := range []string{
+					"/v1/realtime/calls/call-123/hangup", "/v1/realtime/client_secrets", "/v1/realtime/sessions",
+				} {
+					response := httptest.NewRecorder()
+					request := httptest.NewRequest(http.MethodPost, path, iotest.ErrReader(tc.err))
+					router.ServeHTTP(response, request)
+					if response.Code != tc.want || !strings.Contains(
+						response.Body.String(), `"code":"invalid_request"`,
+					) {
+						t.Fatalf("%s status=%d, want %d; body=%s", path, response.Code, tc.want, response.Body.String())
+					}
+				}
+			},
+		)
+	}
+	if _, ok := handler.sessions.peek("call-123"); !ok || executor.calls.Load() != 0 {
+		t.Fatal("local request read error dispatched upstream or ended the session")
 	}
 }
 

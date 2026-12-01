@@ -28,6 +28,10 @@ const codexThinkingSummaryPartSeparator = "\n\n"
 
 // convertCodexResponseToClaudeParams holds parameters for response conversion.
 type convertCodexResponseToClaudeParams struct {
+	CommentaryPolicy         translatorcommon.CodexCommentaryPolicy
+	Commentary               *codexClaudeCommentaryItem
+	CommentaryDelivered      map[string]bool
+	AnonymousCommentary      map[string]int
 	HasToolCall              bool
 	BlockIndex               int
 	ThinkingBlockOpen        bool
@@ -42,6 +46,7 @@ type convertCodexResponseToClaudeParams struct {
 	FunctionBlocks           map[string]*codexClaudeFunctionBlock
 	FunctionBlockOrder       []*codexClaudeFunctionBlock
 	FunctionBlockQueue       []*codexClaudeFunctionBlock
+	ToolNames                map[string]string
 	ActiveFunctionBlock      *codexClaudeFunctionBlock
 	LastFunctionBlock        *codexClaudeFunctionBlock
 	DeferredStreamEvents     [][]byte
@@ -60,6 +65,7 @@ func (params *convertCodexResponseToClaudeParams) ResponseTranslationError() err
 
 type codexClaudeTextBlock struct {
 	Index    int
+	ItemID   string
 	Started  bool
 	Stopped  bool
 	HasDelta bool
@@ -94,13 +100,15 @@ type codexClaudeFunctionBlock struct {
 // Returns:
 //   - [][]byte: A slice of Claude Code-compatible JSON responses
 func ConvertCodexResponseToClaude(
-	_ context.Context,
+	ctx context.Context,
 	modelName string,
-	originalRequestRawJSON, _, rawJSON []byte,
+	originalRequestRawJSON, requestRawJSON, rawJSON []byte,
 	param *any,
 ) [][]byte {
 	if *param == nil {
-		*param = &convertCodexResponseToClaudeParams{}
+		*param = &convertCodexResponseToClaudeParams{
+			CommentaryPolicy: translatorcommon.CodexCommentaryFromContext(ctx),
+		}
 	}
 
 	if !bytes.HasPrefix(rawJSON, dataTag) {
@@ -117,12 +125,16 @@ func ConvertCodexResponseToClaude(
 	}
 
 	eventType := rootResult.Get("type").String()
-	if params.ActiveFunctionBlock != nil && shouldDeferCodexClaudeStreamEvent(eventType, rootResult) {
+	if (params.ActiveFunctionBlock != nil && shouldDeferCodexClaudeStreamEvent(eventType, rootResult)) ||
+		params.Commentary.defers(rootResult, eventType) {
 		params.DeferredStreamEvents = append(params.DeferredStreamEvents, streamEventRawJSON)
 		return [][]byte{output}
 	}
 	if codexClaudeEventStartsMessage(eventType) {
 		output = append(output, startCodexClaudeMessage(params, modelName, rootResult)...)
+	}
+	if params.collectCommentary(rootResult, eventType) {
+		return [][]byte{output}
 	}
 
 	switch eventType {
@@ -161,31 +173,49 @@ func ConvertCodexResponseToClaude(
 		}
 		output = append(output, emitPendingCodexThinkingBlock(params)...)
 		output = append(output, finalizeCodexThinkingBlock(params)...)
-		block := codexClaudeTextBlockForEvent(params, rootResult, gjson.Result{}, true)
+		block := codexClaudeTextBlockForEvent(params, rootResult, true)
 		output = append(output, startCodexClaudeTextBlock(params, block)...)
-	case "response.output_text.delta":
+	case "response.output_text.delta", "response.refusal.delta":
+		text := rootResult.Get("delta").String()
+		if eventType == "response.refusal.delta" && text == "" {
+			break
+		}
 		output = append(output, emitPendingCodexThinkingBlock(params)...)
 		output = append(output, finalizeCodexThinkingBlock(params)...)
-		block := codexClaudeTextBlockForEvent(params, rootResult, gjson.Result{}, true)
+		block := codexClaudeTextBlockForEvent(params, rootResult, true)
 		output = append(output, startCodexClaudeTextBlock(params, block)...)
-		output = append(output, appendCodexClaudeTextDelta(block, rootResult.Get("delta").String())...)
-	case "response.output_text.done":
+		output = append(output, appendCodexClaudeTextDelta(block, text)...)
+	case "response.output_text.done", "response.refusal.done":
+		text := rootResult.Get("text").String()
+		refusal := eventType == "response.refusal.done"
+		if refusal {
+			text = codexClaudeRefusalText(rootResult)
+		}
+		block := codexClaudeTextBlockForEvent(params, rootResult, !refusal || text != "")
+		if block == nil {
+			break
+		}
 		output = append(output, emitPendingCodexThinkingBlock(params)...)
 		output = append(output, finalizeCodexThinkingBlock(params)...)
-		block := codexClaudeTextBlockForEvent(params, rootResult, gjson.Result{}, true)
 		if !block.HasDelta {
 			output = append(output, startCodexClaudeTextBlock(params, block)...)
-			output = append(output, appendCodexClaudeTextDelta(block, rootResult.Get("text").String())...)
+			output = append(output, appendCodexClaudeTextDelta(block, text)...)
 		}
 		output = append(output, stopCodexClaudeTextBlock(block)...)
 	case "response.content_part.done":
-		if partType := rootResult.Get("part.type").String(); partType != "" && partType != "output_text" {
+		part := rootResult.Get("part")
+		partType := part.Get("type").String()
+		if partType != "" && partType != "output_text" && partType != "refusal" {
 			break
 		}
-		block := codexClaudeTextBlockForEvent(params, rootResult, gjson.Result{}, false)
-		if block == nil {
-			if text := rootResult.Get("part.text").String(); text != "" {
-				block = codexClaudeTextBlockForEvent(params, rootResult, gjson.Result{}, true)
+		block := codexClaudeTextBlockForEvent(params, rootResult, false)
+		if block == nil || !block.HasDelta {
+			text := part.Get("text").String()
+			if partType == "refusal" {
+				text = codexClaudeRefusalText(part)
+			}
+			if text != "" {
+				block = codexClaudeTextBlockForEvent(params, rootResult, true)
 				output = append(output, startCodexClaudeTextBlock(params, block)...)
 				output = append(output, appendCodexClaudeTextDelta(block, text)...)
 			}
@@ -193,6 +223,22 @@ func ConvertCodexResponseToClaude(
 		output = append(output, stopCodexClaudeTextBlock(block)...)
 	case "response.output_item.added":
 		itemResult := rootResult.Get("item")
+		keys := codexClaudeBlockKeys(rootResult, itemResult)
+		if pending := params.Commentary; pending != nil {
+			if itemResult.Get("type").Str == "message" && len(pending.keys) != 0 && len(keys) != 0 &&
+				pending.matches(keys) {
+				pending.marked = pending.marked || isCodexCommentaryMessage(itemResult)
+				break
+			}
+			output = append(output, params.finishPendingMessage()...)
+		}
+		if params.CommentaryPolicy.Selected && isCodexAssistantMessage(itemResult) {
+			marked := isCodexCommentaryMessage(itemResult)
+			// Identified items can carry their first phase on output_item.done.
+			if marked || (len(keys) != 0 && itemResult.Get("phase").Str == "") {
+				params.Commentary = &codexClaudeCommentaryItem{keys: keys, marked: marked}
+			}
+		}
 		switch itemResult.Get("type").String() {
 		case "function_call":
 			output = append(output, emitPendingCodexThinkingBlock(params)...)
@@ -214,6 +260,20 @@ func ConvertCodexResponseToClaude(
 		itemResult := rootResult.Get("item")
 		switch itemResult.Get("type").String() {
 		case "message":
+			if params.CommentaryPolicy.Selected {
+				keys := codexClaudeBlockKeys(rootResult, itemResult)
+				pending := params.Commentary
+				matches := pending.matches(keys)
+				if isCodexCommentaryMessage(itemResult) || (matches && pending.marked &&
+					isCodexAssistantMessage(itemResult) && itemResult.Get("phase").Str == "") {
+					output = append(output, params.finishCommentary(keys, codexCommentaryParts(itemResult), true)...)
+					break
+				}
+				if matches {
+					output = append(output, params.finishUnmarkedMessage(rootResult, itemResult)...)
+					break
+				}
+			}
 			output = append(output, emitCodexDoneOnlyMessageText(params, rootResult, itemResult)...)
 		case "function_call":
 			output = append(output, emitPendingCodexThinkingBlock(params)...)
@@ -250,12 +310,21 @@ func ConvertCodexResponseToClaude(
 		// Wait for output_item.done, which carries action.query and results.
 	case "response.completed", "response.done", "response.incomplete":
 		responseData := rootResult.Get("response")
+		if params.CommentaryPolicy.Selected {
+			output = append(
+				output, completeCodexCommentaryOutput(
+					ctx, params, originalRequestRawJSON, requestRawJSON, responseData, param,
+				)...,
+			)
+			output = append(output, params.finishPendingMessage()...)
+		}
 		output = append(output, emitPendingCodexThinkingBlock(params)...)
 		output = append(output, stopOpenCodexClaudeTextBlocks(params)...)
 		output = hydrateCodexClaudeFunctionBlocksFromTerminal(
 			output,
 			params,
 			originalRequestRawJSON,
+			requestRawJSON,
 			responseData,
 		)
 		if params.responseError != nil {
@@ -263,10 +332,7 @@ func ConvertCodexResponseToClaude(
 		}
 		if len(params.FunctionBlockQueue) == 0 {
 			output = appendDeferredCodexClaudeStreamEvents(
-				output,
-				params,
-				originalRequestRawJSON,
-				param,
+				ctx, output, params, originalRequestRawJSON, requestRawJSON, param,
 			)
 		}
 		output = append(output, emitPendingCodexThinkingBlock(params)...)
@@ -301,6 +367,7 @@ func ConvertCodexResponseToClaude(
 		)
 		params.TerminalEmitted = true
 	case "error", "response.error", "response.failed":
+		output = append(output, params.finishPendingMessage()...)
 		output = append(output, emitPendingCodexThinkingBlock(params)...)
 		output = append(output, finalizeCodexClaudeOpenBlocks(params)...)
 		output = translatorcommon.AppendSSEEventBytes(output, "error", codexClaudeErrorEvent(rootResult), 2)
@@ -310,14 +377,11 @@ func ConvertCodexResponseToClaude(
 	if params.responseError != nil {
 		return nil
 	}
-	if !params.TerminalEmitted {
-		output = appendCodexClaudeFunctionBlockQueue(output, params, originalRequestRawJSON)
+	if !params.TerminalEmitted && params.Commentary == nil {
+		output = appendCodexClaudeFunctionBlockQueue(output, params, originalRequestRawJSON, requestRawJSON)
 		if len(params.FunctionBlockQueue) == 0 {
 			output = appendDeferredCodexClaudeStreamEvents(
-				output,
-				params,
-				originalRequestRawJSON,
-				param,
+				ctx, output, params, originalRequestRawJSON, requestRawJSON, param,
 			)
 		}
 	}
@@ -334,6 +398,8 @@ func codexClaudeEventStartsMessage(eventType string) bool {
 		"response.content_part.added",
 		"response.output_text.delta",
 		"response.output_text.done",
+		"response.refusal.delta",
+		"response.refusal.done",
 		"response.content_part.done",
 		"response.output_item.added",
 		"response.output_item.done",
@@ -457,82 +523,61 @@ func codexClaudeBlockKeys(rootResult, itemResult gjson.Result) []string {
 
 func codexClaudeTextBlockForEvent(
 	params *convertCodexResponseToClaudeParams,
-	rootResult, itemResult gjson.Result,
+	event gjson.Result,
 	create bool,
 ) *codexClaudeTextBlock {
-	return codexClaudeTextBlockForKeys(
-		params,
-		codexClaudeBlockKeys(rootResult, itemResult),
-		codexClaudeTextContentKey(rootResult, itemResult, rootResult.Get("content_index")),
-		create,
-	)
+	return codexClaudeTextBlockForContent(params, event, gjson.Result{}, event.Get("content_index").Int(), create)
 }
 
-func codexClaudeTextContentKey(rootResult, itemResult, contentIndex gjson.Result) string {
-	if !contentIndex.Exists() {
-		return ""
-	}
-	outputIndex := rootResult.Get("output_index")
-	if !outputIndex.Exists() {
-		outputIndex = itemResult.Get("output_index")
-	}
-	if outputIndex.Exists() {
-		return "content:" + outputIndex.String() + ":" + contentIndex.String()
-	}
-	itemID := rootResult.Get("item_id").String()
-	if itemID == "" {
-		itemID = itemResult.Get("id").String()
-	}
-	if itemID != "" {
-		return "item-content:" + itemID + ":" + contentIndex.String()
-	}
-	return ""
-}
-
-func codexClaudeTextBlockForKeys(
+func codexClaudeTextBlockForContent(
 	params *convertCodexResponseToClaudeParams,
-	keys []string,
-	contentKey string,
+	event, item gjson.Result,
+	contentIndex int64,
 	create bool,
 ) *codexClaudeTextBlock {
-	if params == nil {
-		return nil
+	index := strconv.FormatInt(contentIndex, 10)
+	id := event.Get("item_id").Str
+	if id == "" {
+		id = item.Get("id").Str
 	}
-	if contentKey != "" {
-		if block := params.TextBlocks[contentKey]; block != nil {
-			return block
+	position := event.Get("output_index")
+	if !position.Exists() {
+		position = item.Get("output_index")
+	}
+	var idKey, positionKey string
+	var block *codexClaudeTextBlock
+	if id != "" {
+		idKey = "item-content:" + id + ":" + index
+		block = params.TextBlocks[idKey]
+	}
+	if position.Type == gjson.Number {
+		positionKey = "content:" + position.Raw + ":" + index
+		if candidate := params.TextBlocks[positionKey]; block == nil && candidate != nil &&
+			(id == "" || candidate.ItemID == "" || id == candidate.ItemID) {
+			block = candidate
 		}
+	}
+	if idKey == "" && positionKey == "" && params.LastTextBlock != nil && !params.LastTextBlock.Stopped {
+		return params.LastTextBlock
+	}
+	if block == nil {
 		if !create {
 			return nil
 		}
-	} else {
-		for _, key := range keys {
-			if block := params.TextBlocks[key]; block != nil {
-				return block
-			}
-		}
-		if len(keys) == 0 && params.LastTextBlock != nil && !params.LastTextBlock.Stopped {
-			return params.LastTextBlock
-		}
-		if !create {
-			return nil
-		}
+		block = &codexClaudeTextBlock{Index: -1}
+		params.TextBlockOrder = append(params.TextBlockOrder, block)
+		params.LastTextBlock = block
 	}
-
-	block := &codexClaudeTextBlock{Index: -1}
 	if params.TextBlocks == nil {
 		params.TextBlocks = make(map[string]*codexClaudeTextBlock)
 	}
-	if contentKey != "" {
-		params.TextBlocks[contentKey] = block
+	if idKey != "" {
+		block.ItemID = id
+		params.TextBlocks[idKey] = block
 	}
-	for _, key := range keys {
-		if params.TextBlocks[key] == nil {
-			params.TextBlocks[key] = block
-		}
+	if positionKey != "" {
+		params.TextBlocks[positionKey] = block
 	}
-	params.TextBlockOrder = append(params.TextBlockOrder, block)
-	params.LastTextBlock = block
 	return block
 }
 
@@ -582,21 +627,12 @@ func emitCodexDoneOnlyMessageText(
 		return nil
 	}
 
-	keys := codexClaudeBlockKeys(rootResult, itemResult)
 	output := make([]byte, 0, 256)
-	emitText := func(contentIndex gjson.Result, text string) {
+	emitText := func(contentIndex int64, text string) {
 		if text == "" {
 			return
 		}
-		block := codexClaudeTextBlockForKeys(
-			params,
-			keys,
-			codexClaudeTextContentKey(rootResult, itemResult, contentIndex),
-			true,
-		)
-		if block == nil || block.Stopped {
-			return
-		}
+		block := codexClaudeTextBlockForContent(params, rootResult, itemResult, contentIndex, true)
 		if !block.HasDelta {
 			output = append(output, startCodexClaudeTextBlock(params, block)...)
 			output = append(output, appendCodexClaudeTextDelta(block, text)...)
@@ -604,18 +640,31 @@ func emitCodexDoneOnlyMessageText(
 		output = append(output, stopCodexClaudeTextBlock(block)...)
 	}
 	if content.IsArray() {
-		content.ForEach(
-			func(index, part gjson.Result) bool {
-				if part.Get("type").String() == "output_text" {
-					emitText(index, part.Get("text").String())
-				}
-				return true
-			},
-		)
+		for index, part := range content.Array() {
+			emitText(int64(index), codexClaudeMessageText(part))
+		}
 	} else {
-		emitText(gjson.Parse("0"), content.String())
+		emitText(0, content.String())
 	}
 	return output
+}
+
+func codexClaudeMessageText(part gjson.Result) string {
+	switch part.Get("type").String() {
+	case "output_text":
+		return part.Get("text").Str
+	case "refusal":
+		return codexClaudeRefusalText(part)
+	default:
+		return ""
+	}
+}
+
+func codexClaudeRefusalText(result gjson.Result) string {
+	if refusal := result.Get("refusal").Str; refusal != "" {
+		return refusal
+	}
+	return result.Get("text").Str
 }
 
 func codexClaudeFunctionBlockForEvent(
@@ -726,9 +775,10 @@ func shouldDeferCodexClaudeStreamEvent(eventType string, rootResult gjson.Result
 }
 
 func appendDeferredCodexClaudeStreamEvents(
+	ctx context.Context,
 	output []byte,
 	params *convertCodexResponseToClaudeParams,
-	originalRequestRawJSON []byte,
+	originalRequestRawJSON, requestRawJSON []byte,
 	param *any,
 ) []byte {
 	if params == nil || len(params.DeferredStreamEvents) == 0 {
@@ -738,14 +788,7 @@ func appendDeferredCodexClaudeStreamEvents(
 	events := params.DeferredStreamEvents
 	params.DeferredStreamEvents = nil
 	for _, event := range events {
-		translated := ConvertCodexResponseToClaude(
-			context.Background(),
-			"",
-			originalRequestRawJSON,
-			nil,
-			event,
-			param,
-		)
+		translated := ConvertCodexResponseToClaude(ctx, "", originalRequestRawJSON, requestRawJSON, event, param)
 		for _, chunk := range translated {
 			output = append(output, chunk...)
 		}
@@ -768,7 +811,7 @@ func hasOpenCodexClaudeTextBlock(params *convertCodexResponseToClaudeParams) boo
 func appendCodexClaudeFunctionBlockQueue(
 	output []byte,
 	params *convertCodexResponseToClaudeParams,
-	originalRequestRawJSON []byte,
+	originalRequestRawJSON, requestRawJSON []byte,
 ) []byte {
 	if params == nil {
 		return output
@@ -798,7 +841,10 @@ func appendCodexClaudeFunctionBlockQueue(
 		if block.Name == "" {
 			return output
 		}
-		output = append(output, startCodexClaudeFunctionBlock(params, block, originalRequestRawJSON)...)
+		if params.ToolNames == nil {
+			params.ToolNames = buildReverseMapFromClaudeOriginalShortToOriginal(originalRequestRawJSON, requestRawJSON)
+		}
+		output = append(output, startCodexClaudeFunctionBlock(params, block)...)
 		params.ActiveFunctionBlock = block
 		output = append(output, flushCodexClaudeFunctionArguments(block)...)
 	}
@@ -826,7 +872,6 @@ func removeCodexClaudeFunctionBlockFromQueue(
 func startCodexClaudeFunctionBlock(
 	params *convertCodexResponseToClaudeParams,
 	block *codexClaudeFunctionBlock,
-	originalRequestRawJSON []byte,
 ) []byte {
 	if params == nil || block == nil || block.Started || block.Stopped || block.Name == "" {
 		return nil
@@ -841,7 +886,7 @@ func startCodexClaudeFunctionBlock(
 		callID = "call_" + strconv.Itoa(block.Index)
 	}
 	name := block.Name
-	if original, ok := buildReverseMapFromClaudeOriginalShortToOriginal(originalRequestRawJSON)[name]; ok {
+	if original, ok := params.ToolNames[name]; ok {
 		name = original
 	}
 	start := []byte(
@@ -884,7 +929,7 @@ func stopCodexClaudeFunctionBlock(block *codexClaudeFunctionBlock) []byte {
 func hydrateCodexClaudeFunctionBlocksFromTerminal(
 	output []byte,
 	params *convertCodexResponseToClaudeParams,
-	originalRequestRawJSON []byte,
+	originalRequestRawJSON, requestRawJSON []byte,
 	responseData gjson.Result,
 ) []byte {
 	responseData.Get("output").ForEach(
@@ -932,7 +977,7 @@ func hydrateCodexClaudeFunctionBlocksFromTerminal(
 		}
 		block.Done = true
 	}
-	return appendCodexClaudeFunctionBlockQueue(output, params, originalRequestRawJSON)
+	return appendCodexClaudeFunctionBlockQueue(output, params, originalRequestRawJSON, requestRawJSON)
 }
 
 func stopOpenCodexClaudeTextBlocks(params *convertCodexResponseToClaudeParams) []byte {
@@ -1048,17 +1093,19 @@ func finalizeCodexThinkingBlock(params *convertCodexResponseToClaudeParams) []by
 // Returns:
 //   - []byte: A Claude Code-compatible JSON response containing all message content and metadata
 func ConvertCodexResponseToClaudeNonStream(
-	_ context.Context,
+	ctx context.Context,
 	_ string,
-	originalRequestRawJSON, _ []byte,
+	originalRequestRawJSON, requestRawJSON []byte,
 	rawJSON []byte,
 	_ *any,
 ) []byte {
-	revNames := buildReverseMapFromClaudeOriginalShortToOriginal(originalRequestRawJSON)
-
 	rootResult := gjson.ParseBytes(rawJSON)
 	responseType := rootResult.Get("type").String()
-	if responseType != "response.completed" && responseType != "response.incomplete" {
+	switch responseType {
+	case "error", "response.error", "response.failed":
+		return codexClaudeErrorEvent(rootResult)
+	case "response.completed", "response.incomplete":
+	default:
 		return []byte{}
 	}
 
@@ -1084,7 +1131,9 @@ func ConvertCodexResponseToClaudeNonStream(
 	}
 	out = setClaudeReasoningUsage(out, responseData.Get("usage"))
 
+	commentary := translatorcommon.CodexCommentaryFromContext(ctx)
 	hasToolCall := false
+	var revNames map[string]string
 	webSearchSeen := make(map[string]struct{})
 
 	if output := responseData.Get("output"); output.Exists() && output.IsArray() {
@@ -1137,17 +1186,18 @@ func ConvertCodexResponseToClaudeNonStream(
 						out, _ = sjson.SetRawBytes(out, "content.-1", block)
 					}
 				case "message":
+					if commentary.Selected && isCodexCommentaryMessage(item) {
+						out = appendCodexCommentaryNonStream(out, commentary, codexCommentaryParts(item))
+						break
+					}
 					if content := item.Get("content"); content.Exists() {
 						if content.IsArray() {
 							content.ForEach(
 								func(_, part gjson.Result) bool {
-									if part.Get("type").String() == "output_text" {
-										text := part.Get("text").String()
-										if text != "" {
-											block := []byte(`{"type":"text","text":""}`)
-											block, _ = sjson.SetBytes(block, "text", text)
-											out, _ = sjson.SetRawBytes(out, "content.-1", block)
-										}
+									if text := codexClaudeMessageText(part); text != "" {
+										block := []byte(`{"type":"text","text":""}`)
+										block, _ = sjson.SetBytes(block, "text", text)
+										out, _ = sjson.SetRawBytes(out, "content.-1", block)
 									}
 									return true
 								},
@@ -1165,6 +1215,11 @@ func ConvertCodexResponseToClaudeNonStream(
 					out = appendCodexWebSearchNonStreamContent(out, item, webSearchSeen)
 				case "function_call":
 					hasToolCall = true
+					if revNames == nil {
+						revNames = buildReverseMapFromClaudeOriginalShortToOriginal(
+							originalRequestRawJSON, requestRawJSON,
+						)
+					}
 					name := item.Get("name").String()
 					if original, ok := revNames[name]; ok {
 						name = original
@@ -1290,28 +1345,60 @@ func setClaudeReasoningUsage(out []byte, usage gjson.Result) []byte {
 	return updated
 }
 
-// buildReverseMapFromClaudeOriginalShortToOriginal builds a map[short]original from original Claude request tools.
-func buildReverseMapFromClaudeOriginalShortToOriginal(original []byte) map[string]string {
-	tools := gjson.GetBytes(original, "tools")
-	rev := map[string]string{}
-	if !tools.IsArray() {
-		return rev
-	}
-	var names []string
-	arr := tools.Array()
-	for i := range arr {
-		n := arr[i].Get("name").String()
-		if n != "" {
-			names = append(names, n)
+func buildReverseMapFromClaudeOriginalShortToOriginal(original, translated []byte) map[string]string {
+	root := gjson.ParseBytes(original)
+	tools := newCodexClaudeTools(root)
+	if bytes.Contains(original, []byte("defer_loading")) || bytes.Contains(original, []byte("tool_addition")) ||
+		bytes.Contains(original, []byte(`\u`)) {
+		var pendingToolUseIDs []string
+		if messages := root.Get("messages"); messages.IsArray() {
+			for _, message := range messages.Array() {
+				role := message.Get("role").Str
+				content := message.Get("content")
+				if role == "system" {
+					if _, err := tools.systemChanges(content); err != nil {
+						break
+					}
+					continue
+				}
+				if role == "user" && len(pendingToolUseIDs) > 0 {
+					content = translatorcommon.AlignClaudeToolResults(content, pendingToolUseIDs)
+				}
+				pendingToolUseIDs = nil
+				if !content.IsArray() {
+					continue
+				}
+				for _, part := range content.Array() {
+					if part.Get("type").Str == "tool_use" {
+						pendingToolUseIDs = append(pendingToolUseIDs, part.Get("id").String())
+						tools.historyCall(part, role)
+					} else {
+						tools.discover(nil, part)
+					}
+				}
+			}
 		}
 	}
-	if len(names) > 0 {
-		m := buildShortNameMap(names)
-		for orig, short := range m {
-			rev[short] = orig
+
+	reverse := make(map[string]string)
+	for name, definition := range tools.exposed {
+		if short := tools.aliases[name]; short != name && !isClaudeWebSearch(definition) {
+			reverse[strings.Clone(short)] = strings.Clone(name)
 		}
 	}
-	return rev
+	if len(reverse) == 0 || len(translated) == 0 {
+		return reverse
+	}
+	actual := make(map[string]string, len(reverse))
+	for _, declaration := range translatorcommon.NewResponsesToolIdentity(translated).Declarations() {
+		if declaration.Kind != translatorcommon.ResponsesFunctionTool || declaration.Namespace != "" {
+			continue
+		}
+		if name, ok := reverse[declaration.QualifiedName]; ok {
+			actual[strings.Clone(declaration.QualifiedName)] = name
+		}
+	}
+	return actual
 }
 
 func tokenCount(_ context.Context, count int64) []byte {

@@ -296,6 +296,9 @@ func (s *ConfigSynthesizer) synthesizeClaudeKeys(ctx *SynthesisContext) ([]*core
 		if ck.RebuildMidSystemMessage {
 			attrs["rebuild_mid_system_message"] = "true"
 		}
+		if ck.NativeToolSearch != nil {
+			attrs["native_tool_search"] = strconv.FormatBool(*ck.NativeToolSearch)
+		}
 		if modelsHash != "" {
 			attrs["models_hash"] = modelsHash
 		}

@@ -136,6 +136,11 @@ func TestCodexWebsocketOriginalErrorEnvelopeFallbacks(t *testing.T) {
 			status: http.StatusBadRequest, message: "inner",
 		},
 		{
+			name:    "inner status",
+			payload: `{"type":"error","body":{"status_code":422,"error":{"message":"original validation error"}}}`,
+			status:  http.StatusUnprocessableEntity, message: "original validation error",
+		},
+		{
 			name:    "missing details",
 			payload: `{"type":"error","status":503,"headers":{"x-request-id":"req-2"}}`,
 			status:  http.StatusServiceUnavailable, message: http.StatusText(http.StatusServiceUnavailable),
@@ -180,6 +185,12 @@ func TestCodexWebsocketErrorRetryMetadataPriority(t *testing.T) {
 			name: "ordinary retry header", status: http.StatusTooManyRequests, delay: time.Second,
 			payload: `{"type":"error","status":429,"error":{"type":"rate_limit_error"},` +
 				`"headers":{"Retry-After":"1"}}`,
+		},
+		{
+			name: "invalid outer retry header leaves valid nested hint", status: http.StatusTooManyRequests,
+			delay: 3 * time.Second,
+			payload: `{"type":"error","status":429,"headers":{"Retry-After":"invalid"},` +
+				`"body":{"headers":{"Retry-After":3},"error":{"type":"rate_limit_error"}}}`,
 		},
 		{
 			name: "unknown timeout", status: http.StatusRequestTimeout, delay: time.Second,

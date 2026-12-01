@@ -2,10 +2,12 @@ package executor
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
 	"strings"
+	"time"
 
 	internalcache "github.com/Pyrokine/CLIProxyAPI/v6/internal/cache"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/httpwire"
@@ -20,9 +22,14 @@ const (
 	claudeCodeRoundTripperCacheCapacity = 64
 )
 
-var claudeCodeRoundTripperCache = internalcache.NewBoundedLRU[string, http.RoundTripper](
+type claudeCodeTransportKey struct {
+	proxyURL   string
+	tlsTimeout time.Duration
+}
+
+var claudeCodeRoundTripperCache = internalcache.NewBoundedLRU[claudeCodeTransportKey, http.RoundTripper](
 	claudeCodeRoundTripperCacheCapacity,
-	func(_ string, roundTripper http.RoundTripper) {
+	func(_ claudeCodeTransportKey, roundTripper http.RoundTripper) {
 		if transport, ok := roundTripper.(interface{ CloseIdleConnections() }); ok {
 			transport.CloseIdleConnections()
 		}
@@ -148,22 +155,24 @@ func claudeCodeTLSClientHelloSpec() *tls.ClientHelloSpec {
 	}
 }
 
-func cachedClaudeCodeRoundTripper(proxyURL string) http.RoundTripper {
+func cachedClaudeCodeRoundTripper(proxyURL string, tlsTimeout time.Duration) http.RoundTripper {
 	return claudeCodeRoundTripperCache.GetOrAdd(
-		proxyURL, func() http.RoundTripper {
-			return newClaudeCodeRoundTripper(proxyURL)
+		claudeCodeTransportKey{proxyURL: proxyURL, tlsTimeout: tlsTimeout}, func() http.RoundTripper {
+			return newClaudeCodeRoundTripper(proxyURL, tlsTimeout)
 		},
 	)
 }
 
-func newClaudeCodeRoundTripper(proxyURL string) http.RoundTripper {
+func newClaudeCodeRoundTripper(proxyURL string, tlsTimeout time.Duration) *http.Transport {
 	sessionCache := tls.NewLRUClientSessionCache(claudeCodeSessionCacheCapacity)
 	var dialer proxy.Dialer = proxy.Direct
 	if proxyURL != "" {
 		if errValidate := proxyutil.ValidateProxyURL(proxyURL); errValidate != nil {
 			log.Errorf("Claude TLS proxy URL rejected: %v", errValidate)
 			dialer = proxyErrorDialer{err: errValidate}
-		} else if proxyDialer, mode, errBuild := proxyutil.BuildDialer(proxyURL); errBuild != nil {
+		} else if proxyDialer, mode, errBuild := proxyutil.BuildDialerWithTLSHandshakeTimeout(
+			proxyURL, tlsTimeout,
+		); errBuild != nil {
 			log.Errorf("failed to configure Claude TLS proxy: %v", errBuild)
 			dialer = proxyErrorDialer{err: errBuild}
 		} else if mode != proxyutil.ModeInherit && proxyDialer != nil {
@@ -201,9 +210,13 @@ func newClaudeCodeRoundTripper(proxyURL string) http.RoundTripper {
 				}
 				return nil, fmt.Errorf("claude tls: apply Claude Code ClientHello: %w", errPreset)
 			}
-			if errHandshake := tlsConn.HandshakeContext(ctx); errHandshake != nil {
-				if errClose := tlsConn.Close(); errClose != nil {
-					log.Debugf("claude tls: close connection after handshake failure: %v", errClose)
+			if errHandshake := proxyutil.HandshakeWithTimeout(
+				ctx, tlsTimeout, tlsConn.HandshakeContext,
+			); errHandshake != nil {
+				if !errors.Is(errHandshake, proxyutil.TLSHandshakeTimeoutError{}) {
+					if errClose := tlsConn.Close(); errClose != nil {
+						log.Debugf("claude tls: close connection after handshake failure: %v", errClose)
+					}
 				}
 				return nil, fmt.Errorf("claude tls: handshake upstream: %w", errHandshake)
 			}

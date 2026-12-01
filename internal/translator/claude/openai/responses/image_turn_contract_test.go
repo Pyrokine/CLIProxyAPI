@@ -11,7 +11,7 @@ import (
 func TestResponsesClaudeImageTurnCheckedEntrypoints(t *testing.T) {
 	paths := map[string]func([]byte) ([]byte, error){
 		"direct default": func(body []byte) ([]byte, error) {
-			return convertOpenAIResponsesRequestToClaudeChecked("claude-test", body, false, false)
+			return convertOpenAIResponsesRequestToClaudeChecked(t.Context(), "claude-test", body, false, false)
 		},
 		"SDK default": func(body []byte) ([]byte, error) {
 			return sdk.TranslateRequestChecked(

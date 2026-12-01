@@ -10,19 +10,98 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"testing/iotest"
 
 	"github.com/andybalholm/brotli"
+	"github.com/klauspost/compress/zstd"
 )
 
 type claudeDecodeTrackingBody struct {
 	io.Reader
+	readCount  int
 	closeCount int
 	closeErr   error
+}
+
+func (b *claudeDecodeTrackingBody) Read(p []byte) (int, error) {
+	b.readCount++
+	return b.Reader.Read(p)
 }
 
 func (b *claudeDecodeTrackingBody) Close() error {
 	b.closeCount++
 	return b.closeErr
+}
+
+func TestDecodeResponseBodyDefersUnlabeledSniff(t *testing.T) {
+	payload := []byte("response")
+	encoder, err := zstd.NewWriter(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	compressed := encoder.EncodeAll(payload, nil)
+	if err := encoder.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for name, input := range map[string][]byte{
+		"plain": payload, "gzip": encodeClaudeTestGzip(t, payload), "zstd": compressed,
+	} {
+		t.Run(
+			name, func(t *testing.T) {
+				body := &claudeDecodeTrackingBody{Reader: iotest.OneByteReader(bytes.NewReader(input))}
+				decoded, err := decodeResponseBody(body, "")
+				if err != nil || body.readCount != 0 {
+					t.Fatalf("unlabeled body read before consumption: reads=%d, err=%v", body.readCount, err)
+				}
+				if name == "plain" {
+					var first [1]byte
+					if _, err := io.ReadFull(
+						decoded, first[:],
+					); err != nil || first[0] != payload[0] || body.readCount != 1 {
+						t.Fatalf("first plain byte=%q, reads=%d, err=%v", first, body.readCount, err)
+					}
+				}
+				want := payload
+				if name == "plain" {
+					want = want[1:]
+				}
+				got, err := io.ReadAll(decoded)
+				if err != nil || !bytes.Equal(got, want) {
+					t.Fatalf("decoded=%q, want=%q, err=%v", got, want, err)
+				}
+				if err := decoded.Close(); err != nil || body.closeCount != 1 {
+					t.Fatalf("close count=%d, err=%v", body.closeCount, err)
+				}
+			},
+		)
+	}
+}
+
+func TestDecodeResponseBodyUnlabeledClosesOnUnreadAndFailedReads(t *testing.T) {
+	sourceErr := errors.New("fixture body read canceled")
+	for _, read := range []bool{false, true} {
+		body := &claudeDecodeTrackingBody{Reader: iotest.ErrReader(sourceErr)}
+		decoded, err := decodeResponseBody(body, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if read {
+			if _, err := io.ReadAll(decoded); !errors.Is(err, sourceErr) {
+				t.Fatalf("read error=%v, want %v", err, sourceErr)
+			}
+		}
+		if err := decoded.Close(); err != nil || body.closeCount != 1 || (!read && body.readCount != 0) {
+			t.Fatalf("close after read=%t: reads=%d, closes=%d, err=%v", read, body.readCount, body.closeCount, err)
+		}
+	}
+}
+
+func TestDecodeResponseBodyRejectedResponseKeepsInitializationFailure(t *testing.T) {
+	body := &claudeDecodeTrackingBody{Reader: bytes.NewReader([]byte{0x1f, 0x8b})}
+	decoded, err := decodeRejectedClaudeResponse(&http.Response{StatusCode: http.StatusBadRequest, Body: body})
+	if decoded != nil || !errors.Is(err, io.ErrUnexpectedEOF) || body.closeCount != 1 {
+		t.Fatalf("decode error=%v, closed=%d, reader=%v", err, body.closeCount, decoded)
+	}
 }
 
 func TestDecodeResponseBodyStackedRepeatedHeaders(t *testing.T) {

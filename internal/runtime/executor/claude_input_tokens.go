@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 
+	translatorcommon "github.com/Pyrokine/CLIProxyAPI/v6/internal/translator/common"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
 	"github.com/tiktoken-go/tokenizer"
@@ -29,7 +30,7 @@ func claudeInputTokenizer() (tokenizer.Codec, error) {
 }
 
 func estimateClaudeStreamInputTokens(
-	ctx context.Context, chunks [][]byte, originalRequest []byte, handled *bool,
+	ctx context.Context, chunks [][]byte, originalRequest []byte, handled *bool, finalFormat ...gjson.Result,
 ) [][]byte {
 	if *handled || ctx.Err() != nil {
 		return chunks
@@ -45,7 +46,12 @@ func estimateClaudeStreamInputTokens(
 					if gjson.GetBytes(payload, "message.usage.input_tokens").Int() != 0 {
 						return chunks
 					}
-					count, err := countClaudeInputTokens(originalRequest)
+					// Only a format observed on the translated request contributes to a stream estimate.
+					var outputFormat gjson.Result
+					if len(finalFormat) > 0 {
+						outputFormat = finalFormat[0]
+					}
+					count, err := countClaudeInputTokens(originalRequest, outputFormat)
 					if err != nil {
 						logWithRequestID(ctx).WithError(err).Warn("failed to estimate Claude input tokens")
 						return chunks
@@ -72,23 +78,23 @@ func estimateClaudeStreamInputTokens(
 	return chunks
 }
 
-func countClaudeInputTokens(payload []byte) (int64, error) {
+func countClaudeInputTokens(payload []byte, finalFormat ...gjson.Result) (int64, error) {
 	enc, err := claudeInputTokenizer()
 	if err != nil {
 		return 0, fmt.Errorf("initialize O200kBase tokenizer: %w", err)
 	}
-	count, err := countClaudeInputTokensWithCodec(enc, payload)
+	count, err := countClaudeInputTokensWithCodec(enc, payload, finalFormat...)
 	if err != nil {
 		return 0, fmt.Errorf("count Claude input tokens: %w", err)
 	}
 	return count, nil
 }
 
-func countClaudeInputTokensWithCodec(enc tokenizer.Codec, payload []byte) (int64, error) {
+func countClaudeInputTokensWithCodec(enc tokenizer.Codec, payload []byte, finalFormat ...gjson.Result) (int64, error) {
 	if enc == nil {
 		return 0, fmt.Errorf("encoder is nil")
 	}
-	segments, err := collectClaudeInputTokenSegments(payload)
+	segments, err := collectClaudeInputTokenSegments(payload, finalFormat...)
 	if err != nil {
 		return 0, err
 	}
@@ -102,7 +108,7 @@ func countClaudeInputTokensWithCodec(enc tokenizer.Codec, payload []byte) (int64
 	return int64(count), nil
 }
 
-func collectClaudeInputTokenSegments(payload []byte) ([]string, error) {
+func collectClaudeInputTokenSegments(payload []byte, finalFormat ...gjson.Result) ([]string, error) {
 	if len(bytes.TrimSpace(payload)) == 0 {
 		return nil, nil
 	}
@@ -116,6 +122,14 @@ func collectClaudeInputTokenSegments(payload []byte) ([]string, error) {
 	collectClaudeMessageTokenSegments(root.Get("messages"), &segments)
 	collectClaudeToolTokenSegments(root.Get("tools"), &segments)
 	collectClaudeToolChoiceTokenSegments(root.Get("tool_choice"), &segments)
+	format := root.Get("output_config.format")
+	if len(finalFormat) > 0 {
+		format = finalFormat[0]
+	}
+	if schema := translatorcommon.ClaudeOutputJSONSchema(format); schema.Exists() {
+		appendClaudeTokenString(&segments, format.Get("type").String())
+		appendClaudeTokenJSON(&segments, schema)
+	}
 	return segments, nil
 }
 

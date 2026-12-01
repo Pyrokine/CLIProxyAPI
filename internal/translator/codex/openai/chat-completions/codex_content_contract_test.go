@@ -30,7 +30,8 @@ func TestCodexChatRegisteredAttachments(t *testing.T) {
 			"input_file", "file_data", "data:application/pdf;base64,AA==",
 		},
 		{
-			"audio", `{"type":"input_audio","input_audio":{"data":"SUQzBA==","format":"mp3"}}`, "input_audio", "data",
+			"audio", `{"type":"input_audio","input_audio":{"data":"SUQzBA==","format":"mp3"}}`, "input_audio",
+			"input_audio.data",
 			"SUQzBA==",
 		},
 	} {
@@ -62,8 +63,9 @@ func TestCodexChatRegisteredAttachments(t *testing.T) {
 					if tc.kind == "input_file" && part.Get("filename").String() != "fixture.pdf" {
 						t.Fatalf("filename missing: %s", out)
 					}
-					if tc.kind == "input_audio" && part.Get("format").String() != "mp3" {
-						t.Fatalf("audio format missing: %s", out)
+					if tc.kind == "input_audio" && (part.Get("input_audio.format").String() != "mp3" ||
+						part.Get("data").Exists() || part.Get("format").Exists()) {
+						t.Fatalf("audio object has incorrect wire shape: %s", out)
 					}
 				},
 			)

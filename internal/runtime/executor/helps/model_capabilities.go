@@ -23,10 +23,12 @@ import (
 
 var apiKeyCompatRequestRegistry = func() *sdktranslator.Registry {
 	registry := sdktranslator.NewRegistry()
-	registry.RegisterCheckedRequest(
+	registry.RegisterRequestEnvelope(
 		sdktranslator.FormatClaude,
 		sdktranslator.FormatCodex,
-		codexclaude.ConvertClaudeRequestToCodexWithCompatReturningError,
+		func(ctx context.Context, req sdktranslator.RequestEnvelope) sdktranslator.RequestEnvelope {
+			return codexclaude.ConvertClaudeRequestToCodexEnvelope(ctx, req, true)
+		},
 	)
 	registry.RegisterRequestEnvelope(
 		sdktranslator.FormatClaude,

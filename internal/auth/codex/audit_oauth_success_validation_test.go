@@ -40,7 +40,8 @@ func TestAuditOAuthSuccessRequiresAccessToken(t *testing.T) {
 					var err error
 					if flow == "refresh" {
 						token, err = auth.RefreshTokensWithRetry(
-							t.Context(), fmt.Sprintf("synthetic-%s-%d", flow, i), 3,
+							WithRefreshJournal(t.Context(), &memoryRefreshJournal{entries: make(map[string][]byte)}),
+							fmt.Sprintf("synthetic-%s-%d", flow, i), 3,
 						)
 					} else {
 						var bundle *AuthBundle

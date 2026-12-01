@@ -14,6 +14,7 @@ import (
 
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/config"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/runtime/executor/helps"
+	"github.com/Pyrokine/CLIProxyAPI/v6/internal/util"
 	cliproxyauth "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/executor"
 	sdktranslator "github.com/Pyrokine/CLIProxyAPI/v6/sdk/translator"
@@ -271,6 +272,30 @@ func TestReverseRemapOAuthToolNamesRecoversMangledAliases(t *testing.T) {
 				}
 			},
 		)
+	}
+}
+
+func TestReverseRemapOAuthToolNamesRestoresFullWrappedCallerDeclaration(t *testing.T) {
+	const declared = "mcp__synthetic__query"
+	remapped, reverseMap := remapOAuthToolNamesWithOptions(
+		[]byte(`{"tools":[{"name":"local_tool"},{"name":"`+declared+`"}]}`),
+		claudeMCPAliasOptions{callerIdentity: "synthetic-wrapper"},
+	)
+	server := claudeMCPAliasServer(gjson.GetBytes(remapped, "tools.0.name").Str)
+	if server == "" || reverseMap[declared] != declared {
+		t.Fatalf("fixture did not retain its caller-owned alias: %s", remapped)
+	}
+	name := "mcp__" + server + "__" + declared
+	block := fmt.Sprintf(`{"type":"tool_use","id":"toolu_synthetic","name":%q,"input":{}}`, name)
+	body, err := reverseRemapOAuthToolNames([]byte(`{"content":[`+block+`]}`), reverseMap)
+	if err != nil || gjson.GetBytes(body, "content.0.name").Str != declared {
+		t.Fatalf("ordinary response = %s, %v", body, err)
+	}
+	line, err := reverseRemapOAuthToolNamesFromStreamLine(
+		[]byte(`data: {"type":"content_block_start","content_block":`+block+`}`), reverseMap,
+	)
+	if err != nil || gjson.GetBytes(jsonPayload(line), "content_block.name").Str != declared {
+		t.Fatalf("stream event = %s, %v", line, err)
 	}
 }
 
@@ -812,55 +837,63 @@ func TestRemapOAuthToolNamesForwardsOriginalAfterAliasSpaceExhaustion(t *testing
 func TestClaudeExecutorRestoresOAuthToolNamesAcrossThreadContinuation(t *testing.T) {
 	var aliasMu sync.Mutex
 	var alias string
-	server := httptest.NewServer(
-		http.HandlerFunc(
-			func(w http.ResponseWriter, request *http.Request) {
-				body, err := io.ReadAll(request.Body)
-				if err != nil {
-					http.Error(w, err.Error(), http.StatusBadRequest)
-					return
-				}
-				switch gjson.GetBytes(body, "thread.type").String() {
-				case "create":
-					aliasMu.Lock()
-					alias = gjson.GetBytes(body, "tools.0.name").String()
-					aliasMu.Unlock()
-				case "continue":
-					if gjson.GetBytes(body, "thread.previous_message_id").String() != "msg-one" ||
-						gjson.GetBytes(body, "tools").Exists() {
-						http.Error(w, "unexpected continuation", http.StatusBadRequest)
-						return
-					}
-				default:
-					http.Error(w, "missing thread type", http.StatusBadRequest)
-					return
-				}
+	handler := http.HandlerFunc(
+		func(w http.ResponseWriter, request *http.Request) {
+			body, err := io.ReadAll(request.Body)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			switch gjson.GetBytes(body, "thread.type").String() {
+			case "create":
 				aliasMu.Lock()
-				responseAlias := alias
+				alias = gjson.GetBytes(body, "tools.0.name").String()
 				aliasMu.Unlock()
-				_, _ = fmt.Fprintf(
-					w,
-					`{"id":"msg-one","type":"message","role":"assistant","model":"claude-op`+
-						`us-4-7","content":[{"type":"tool_use","id":"tool-one","name":%q,"input`+
-						`":{}}],"stop_reason":"tool_use","usage":{"input_tokens":1,"output_toke`+
-						`ns":1}}`,
-					responseAlias,
-				)
+			case "continue":
+				if gjson.GetBytes(body, "thread.previous_message_id").String() != "msg-one" ||
+					gjson.GetBytes(body, "tools").Exists() {
+					http.Error(w, "unexpected continuation", http.StatusBadRequest)
+					return
+				}
+			default:
+				http.Error(w, "missing thread type", http.StatusBadRequest)
+				return
+			}
+			aliasMu.Lock()
+			responseAlias := alias
+			aliasMu.Unlock()
+			_, _ = fmt.Fprintf(
+				w,
+				`{"id":"msg-one","type":"message","role":"assistant","model":"claude-op`+
+					`us-4-7","content":[{"type":"tool_use","id":"tool-one","name":%q,"input`+
+					`":{}}],"stop_reason":"tool_use","usage":{"input_tokens":1,"output_toke`+
+					`ns":1}}`,
+				responseAlias,
+			)
+		},
+	)
+	ctx := util.WithRoundTripper(
+		t.Context(), claudeContractTransport(
+			func(req *http.Request) (*http.Response, error) {
+				recorder := httptest.NewRecorder()
+				handler.ServeHTTP(recorder, req)
+				response := recorder.Result()
+				response.Request = req
+				return response, nil
 			},
 		),
 	)
-	defer server.Close()
 
 	//goland:noinspection SpellCheckingInspection
 	auth := &cliproxyauth.Auth{
-		ID: "claude-thread-auth", Provider: "claude",
-		Attributes: map[string]string{"api_key": "sk-ant-oat01-test", "base_url": server.URL},
+		ID: t.Name(), Provider: "claude",
+		Attributes: map[string]string{"api_key": "sk-ant-oat01-test"},
 		Metadata: map[string]any{
 			"account_uuid":      "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
 			"claude_device_ids": []string{strings.Repeat("a", 64)},
 		},
 	}
-	executor := NewClaudeExecutor(&config.Config{})
+	manager := newThreadFixtureManager(t, &config.Config{}, auth)
 	for _, tc := range []struct {
 		name, body string
 	}{
@@ -879,10 +912,10 @@ func TestClaudeExecutorRestoresOAuthToolNamesAcrossThreadContinuation(t *testing
 	} {
 		t.Run(
 			tc.name, func(t *testing.T) {
-				response, err := executor.Execute(
-					context.Background(), auth,
+				response, err := manager.Execute(
+					ctx, []string{"claude"},
 					cliproxyexecutor.Request{Model: "claude-opus-4-7", Payload: []byte(tc.body)},
-					cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatClaude},
+					threadFixtureOptions(),
 				)
 				if err != nil {
 					t.Fatal(err)
@@ -904,79 +937,88 @@ func TestClaudeExecutorRestoresOAuthToolNamesAcrossThreadContinuation(t *testing
 func TestClaudeExecutorStreamedOAuthToolNamesAcrossThreadContinuation(t *testing.T) {
 	var aliasMu sync.Mutex
 	var alias string
-	server := httptest.NewServer(
-		http.HandlerFunc(
-			func(w http.ResponseWriter, request *http.Request) {
-				body, err := io.ReadAll(request.Body)
-				if err != nil {
-					http.Error(w, err.Error(), http.StatusBadRequest)
-					return
-				}
-				if !gjson.GetBytes(body, "stream").Bool() {
-					http.Error(w, "expected stream request", http.StatusBadRequest)
-					return
-				}
-				threadType := gjson.GetBytes(body, "thread.type").String()
-				incomplete := strings.Contains(string(body), `"incomplete"`)
-				aliasMu.Lock()
-				if threadType == "create" {
-					alias = gjson.GetBytes(body, "tools.0.name").String()
-				}
-				responseAlias := alias
-				aliasMu.Unlock()
-				if responseAlias == "" || (threadType == "continue" &&
-					(gjson.GetBytes(body, "thread.previous_message_id").String() != "msg-one" ||
-						gjson.GetBytes(body, "tools").Exists())) {
-					http.Error(w, "unexpected tool or thread state", http.StatusBadRequest)
-					return
-				}
-				messageID := "msg-one"
-				if incomplete {
-					messageID = "msg-incomplete"
-				}
-				w.Header().Set("Content-Type", "text/event-stream")
-				_, _ = fmt.Fprintf(
-					w,
-					"data: {\"type\":\"message_start\",\"message\":{\"id\":%q,\"model\":\"claude-opus-4-7\"}}\n",
-					messageID,
-				)
-				_, _ = fmt.Fprintf(
-					w,
-					"data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":"+
-						"{\"type\":\"tool_use\",\"id\":\"tool-one\",\"name\":%q,\"input\":{}}}"+
-						"\n",
-					responseAlias,
-				)
-				_, _ = fmt.Fprint(w, "data: {\"type\":\"content_block_stop\",\"index\":0}\n")
-				_, _ = fmt.Fprint(
-					w,
-					"data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":"+
-						"\"tool_use\"},\"usage\":{\"output_tokens\":"+
-						"1}}\n",
-				)
-				if !incomplete {
-					_, _ = fmt.Fprint(w, "data: {\"type\":\"message_stop\"}\n\n")
-				}
+	handler := http.HandlerFunc(
+		func(w http.ResponseWriter, request *http.Request) {
+			body, err := io.ReadAll(request.Body)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			if !gjson.GetBytes(body, "stream").Bool() {
+				http.Error(w, "expected stream request", http.StatusBadRequest)
+				return
+			}
+			threadType := gjson.GetBytes(body, "thread.type").String()
+			incomplete := strings.Contains(string(body), `"incomplete"`)
+			aliasMu.Lock()
+			if threadType == "create" {
+				alias = gjson.GetBytes(body, "tools.0.name").String()
+			}
+			responseAlias := alias
+			aliasMu.Unlock()
+			if responseAlias == "" || (threadType == "continue" &&
+				(gjson.GetBytes(body, "thread.previous_message_id").String() != "msg-one" ||
+					gjson.GetBytes(body, "tools").Exists())) {
+				http.Error(w, "unexpected tool or thread state", http.StatusBadRequest)
+				return
+			}
+			messageID := "msg-one"
+			if incomplete {
+				messageID = "msg-incomplete"
+			}
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = fmt.Fprintf(
+				w,
+				"data: {\"type\":\"message_start\",\"message\":{\"id\":%q,\"model\":\"claude-opus-4-7\"}}\n\n",
+				messageID,
+			)
+			_, _ = fmt.Fprintf(
+				w,
+				"data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":"+
+					"{\"type\":\"tool_use\",\"id\":\"tool-one\",\"name\":%q,\"input\":{}}}"+
+					"\n\n",
+				responseAlias,
+			)
+			_, _ = fmt.Fprint(w, "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n")
+			_, _ = fmt.Fprint(
+				w,
+				"data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":"+
+					"\"tool_use\"},\"usage\":{\"output_tokens\":"+
+					"1}}\n\n",
+			)
+			if !incomplete {
+				_, _ = fmt.Fprint(w, "data: {\"type\":\"message_stop\"}\n\n")
+			}
+		},
+	)
+	ctx := util.WithRoundTripper(
+		t.Context(), claudeContractTransport(
+			func(req *http.Request) (*http.Response, error) {
+				recorder := httptest.NewRecorder()
+				handler.ServeHTTP(recorder, req)
+				response := recorder.Result()
+				response.Request = req
+				return response, nil
 			},
 		),
 	)
-	defer server.Close()
 
 	//goland:noinspection SpellCheckingInspection
 	auth := &cliproxyauth.Auth{
-		ID: "claude-stream-thread-auth", Provider: "claude",
-		Attributes: map[string]string{"api_key": "sk-ant-oat01-test", "base_url": server.URL},
+		ID: t.Name(), Provider: "claude",
+		Attributes: map[string]string{"api_key": "sk-ant-oat01-test"},
 		Metadata: map[string]any{
 			"account_uuid":      "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
 			"claude_device_ids": []string{strings.Repeat("a", 64)},
 		},
 	}
-	executor := NewClaudeExecutor(&config.Config{})
+	manager := newThreadFixtureManager(t, &config.Config{}, auth)
 	run := func(body string) (string, error) {
-		result, err := executor.ExecuteStream(
-			context.Background(), auth,
-			cliproxyexecutor.Request{Model: "claude-opus-4-7", Payload: []byte(body)},
-			cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatClaude},
+		opts := threadFixtureOptions()
+		opts.Stream = true
+		result, err := manager.ExecuteStream(
+			ctx, []string{"claude"},
+			cliproxyexecutor.Request{Model: "claude-opus-4-7", Payload: []byte(body)}, opts,
 		)
 		if err != nil {
 			return "", err

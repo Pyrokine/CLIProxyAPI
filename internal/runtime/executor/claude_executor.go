@@ -12,19 +12,25 @@ import (
 	"io"
 	"net/http"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
 	claudeauth "github.com/Pyrokine/CLIProxyAPI/v6/internal/auth/claude"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/buildinfo"
+	"github.com/Pyrokine/CLIProxyAPI/v6/internal/cache"
+	"github.com/Pyrokine/CLIProxyAPI/v6/internal/clienterror"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/config"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/misc"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/runtime/executor/helps"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/signature"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/thinking"
+	responsesclaude "github.com/Pyrokine/CLIProxyAPI/v6/internal/translator/claude/openai/responses"
+	translatorcommon "github.com/Pyrokine/CLIProxyAPI/v6/internal/translator/common"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/util"
 	cliproxyauth "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/executor"
+	cliproxysession "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/session"
 	sdktranslator "github.com/Pyrokine/CLIProxyAPI/v6/sdk/translator"
 	"github.com/andybalholm/brotli"
 	"github.com/google/uuid"
@@ -42,7 +48,7 @@ type ClaudeExecutor struct {
 	cfg                 *config.Config
 	requestLogProvider  string
 	oauthProfileFetcher claudeOAuthProfileFetcher
-	oauthToolAliases    claudeOAuthToolAliasStore
+	webSearchResults    *cache.ClaudeSearchReplayCache
 }
 
 const claudeFingerprintSalt = "59cf53e54c78"
@@ -104,7 +110,18 @@ func restoreClaudeResponseModel(payload []byte, model string) []byte {
 	return payload
 }
 
-func NewClaudeExecutor(cfg *config.Config) *ClaudeExecutor { return &ClaudeExecutor{cfg: cfg} }
+func NewClaudeExecutor(cfg *config.Config) *ClaudeExecutor {
+	e := &ClaudeExecutor{cfg: cfg}
+	if cfg != nil && cfg.Client.Codex.WebSearchResultCache.Enabled {
+		ttl, limit, err := cfg.Client.Codex.WebSearchResultCache.Bounds()
+		if err != nil {
+			log.WithError(err).Warn("Claude web search replay disabled by invalid cache configuration")
+		} else {
+			e.webSearchResults = cache.NewClaudeSearchReplayCache(limit, ttl)
+		}
+	}
+	return e
+}
 
 func (e *ClaudeExecutor) Identifier() string { return "claude" }
 
@@ -171,8 +188,10 @@ type claudeRequest struct {
 	translationStream        bool // whether the upstream response uses SSE
 	bodyForTranslation       []byte
 	oauthToolNamesReverseMap map[string]string
-	oauthToolAliasScope      string
+	thread                   *claudeThreadResponse
 	diagnosticsState         claudeDiagnosticsRequestState
+	advisorState             *claudeAdvisorRequestState
+	webSearchReplay          *claudeWebSearchReplay
 	fastRequest              bool
 	thinkingReplayScope      claudeThinkingReplayScope
 	httpReq                  *http.Request
@@ -272,11 +291,15 @@ func (v *claudeStreamingValidator) observe(line []byte) error {
 		if message == "" {
 			message = "unknown upstream error"
 		}
-		return claudeUpstreamSSEError{
-			code:      http.StatusBadGateway,
-			msg:       "claude executor: upstream returned error event: " + message,
-			errorType: errorType,
+		upstream := newUpstreamStatusErr(http.StatusBadGateway, payload, nil)
+		if !upstream.IsRequestScoped() {
+			upstream.msg = "claude executor: upstream returned error event: " + message
 		}
+		failure := claudeUpstreamSSEError{statusErr: upstream, errorType: errorType}
+		if upstream.IsRequestScoped() && v.hasMessageStart {
+			return acceptedRequestError{responseStartedError{cause: failure}}
+		}
+		return failure
 	case "message_start":
 		if v.hasMessageStart || v.hasMessageDelta || v.hasMessageStop {
 			return statusErr{
@@ -321,6 +344,11 @@ func (v *claudeStreamingValidator) observe(line []byte) error {
 			return statusErr{code: http.StatusBadGateway, msg: "claude executor: invalid content block lifecycle"}
 		}
 	case "message_delta", "message_stop":
+		if root.Get("type").Str == "message_delta" {
+			if refusal := claudePolicyRefusal(root.Get("delta")); refusal != nil {
+				return acceptedRequestError{responseStartedError{cause: claudeUpstreamSSEError{statusErr: *refusal}}}
+			}
+		}
 		for _, open := range v.contentBlocks {
 			if open {
 				return statusErr{
@@ -335,6 +363,30 @@ func (v *claudeStreamingValidator) observe(line []byte) error {
 		}
 	}
 	return nil
+}
+
+func claudePolicyRefusal(message gjson.Result) *statusErr {
+	details := message.Get("stop_details")
+	if !details.IsObject() {
+		return nil
+	}
+	category := strings.ToLower(strings.TrimSpace(details.Get("category").Str))
+	policyCategory := false
+	switch category {
+	case "cyber", "bio", "frontier_llm", "reasoning_extraction", "general_harms":
+		policyCategory = true
+	}
+	explanation := strings.TrimSpace(details.Get("explanation").Str)
+	if details.Get("type").Str != "refusal" && !policyCategory &&
+		!(message.Get("stop_reason").Str == "refusal" && explanation != "") {
+		return nil
+	}
+	text := "Claude declined the request under its content policy"
+	if explanation != "" {
+		text += ": " + explanation
+	}
+	err := statusErr{code: http.StatusBadRequest, msg: text, requestScoped: true}
+	return &err
 }
 
 func (v *claudeStreamingValidator) finish() error {
@@ -361,6 +413,48 @@ func (v *claudeStreamingValidator) finish() error {
 	return nil
 }
 
+func normalizeClaudeSSEFrame(frame []byte) []byte {
+	count, standalone := 0, true
+	for line := range bytes.Lines(frame) {
+		if data, ok := bytes.CutPrefix(bytes.TrimSpace(line), dataTag); ok {
+			count++
+			data = bytes.TrimSpace(data)
+			standalone = standalone && (gjson.ValidBytes(data) || bytes.Equal(data, []byte("[DONE]")))
+		}
+	}
+	if count < 2 || standalone {
+		// Some compatible upstreams emit one complete JSON event per line without separators.
+		return frame
+	}
+	payload, _, valid := sseDataPayload(frame)
+	if !valid {
+		for line := range bytes.Lines(frame) {
+			if data, ok := bytes.CutPrefix(bytes.TrimSpace(line), dataTag); ok {
+				data = bytes.TrimSpace(data)
+				if len(data) > 0 && !gjson.ValidBytes(data) && !bytes.Equal(data, []byte("[DONE]")) {
+					return line
+				}
+			}
+		}
+		return frame
+	}
+	var normalized bytes.Buffer
+	written := false
+	for line := range bytes.Lines(frame) {
+		if bytes.HasPrefix(bytes.TrimSpace(line), dataTag) {
+			if !written {
+				normalized.WriteString("data: ")
+				normalized.Write(bytes.ReplaceAll(payload, []byte("\n"), []byte(" ")))
+				normalized.WriteByte('\n')
+				written = true
+			}
+			continue
+		}
+		normalized.Write(line)
+	}
+	return normalized.Bytes()
+}
+
 func consumeClaudeStream(
 	ctx context.Context,
 	cfg *config.Config,
@@ -374,7 +468,12 @@ func consumeClaudeStream(
 	statusCode int,
 	transform func([]byte) ([][]byte, error),
 	observer claudeStreamObserver,
+	threads ...*claudeThreadResponse,
 ) {
+	var gate claudeThreadStream
+	if len(threads) > 0 {
+		gate.response = threads[0]
+	}
 	var streamUsage claudeStreamUsageBuffer
 	outcome := claudeStreamOutcomeIncomplete
 	defer func() {
@@ -394,68 +493,84 @@ func consumeClaudeStream(
 	terminalDelivered := false
 	scanner := bufio.NewScanner(body)
 	scanner.Buffer(nil, maxClaudeResponseBytes)
+	scanner.Split(scanSSEFrame)
+stream:
 	for scanner.Scan() {
-		line := scanner.Bytes()
-		appendAPIResponseChunk(ctx, cfg, line)
-		observeResponseTokenEvent(ctx, line)
-		reporter.observeResponseModel(line)
-		if observer != nil {
-			observer.ObserveClaudeSSELine(line)
-		}
-		streamUsage.observe(line)
-		if errValidate := validator.observe(line); errValidate != nil {
-			if _, ok := errors.AsType[claudeUpstreamSSEError](errValidate); ok {
-				outcome = claudeStreamOutcomeUpstreamError
-			} else {
-				outcome = claudeStreamOutcomeValidationFailure
+		frame := scanner.Bytes()
+		appendAPIResponseChunk(ctx, cfg, frame)
+		for line := range bytes.Lines(normalizeClaudeSSEFrame(frame)) {
+			line = bytes.TrimRight(line, "\r\n")
+			observeResponseTokenEvent(ctx, line)
+			if observer != nil {
+				observer.ObserveClaudeSSELine(line)
 			}
-			errValidate = wrapClaudeFastRequestError(fastRequest, statusCode, markResponseStarted(errValidate))
-			sendClaudeStreamError(ctx, cfg, out, reporter, &streamUsage, errValidate)
-			return
-		}
-		if restoreOAuthToolNames {
-			restoredLine, errRestore := restoreClaudeOAuthToolNamesFromStreamLine(line, reverseMap)
-			if errRestore != nil {
-				outcome = claudeStreamOutcomeValidationFailure
-				errRestore = fmt.Errorf("restore Claude OAuth tool name from streaming response: %w", errRestore)
-				errRestore = wrapClaudeFastRequestError(fastRequest, statusCode, markResponseStarted(errRestore))
-				sendClaudeStreamError(ctx, cfg, out, reporter, &streamUsage, errRestore)
+			streamUsage.observe(line)
+			if errValidate := validator.observe(line); errValidate != nil {
+				if _, ok := errors.AsType[claudeUpstreamSSEError](errValidate); ok {
+					outcome = claudeStreamOutcomeUpstreamError
+				} else {
+					outcome = claudeStreamOutcomeValidationFailure
+				}
+				errValidate = wrapClaudeFastRequestError(
+					fastRequest, statusCode, gate.response.afterResponse(errValidate),
+				)
+				sendClaudeStreamError(ctx, cfg, out, reporter, &streamUsage, errValidate)
 				return
 			}
-			line = restoredLine
-		}
-		payloads, errTranslate := transform(bytes.Clone(line))
-		if errTranslate != nil {
-			outcome = claudeStreamOutcomeValidationFailure
-			errTranslate = wrapClaudeFastRequestError(fastRequest, statusCode, markResponseStarted(errTranslate))
-			sendClaudeStreamError(ctx, cfg, out, reporter, &streamUsage, errTranslate)
-			return
-		}
-		if ctx.Err() != nil || !sendStreamPayloads(ctx, out, payloads) {
-			if errStream := scannerOrContextError(ctx, scanner); errStream != nil {
-				canceled := false
-				if cancelErr := newClaudeOAuthCancellationError(
-					ctx, oauthCancellation, errStream,
-				); cancelErr != nil {
-					errStream = cancelErr
-					canceled = true
-				} else {
-					errStream = wrapClaudeFastRequestError(fastRequest, statusCode, markResponseStarted(errStream))
+			reporter.observeResponseModel(line)
+			if restoreOAuthToolNames {
+				restoredLine, errRestore := restoreClaudeOAuthToolNamesFromStreamLine(line, reverseMap)
+				if errRestore != nil {
+					outcome = claudeStreamOutcomeValidationFailure
+					errRestore = fmt.Errorf("restore Claude OAuth tool name from streaming response: %w", errRestore)
+					errRestore = wrapClaudeFastRequestError(
+						fastRequest, statusCode, gate.response.afterResponse(errRestore),
+					)
+					sendClaudeStreamError(ctx, cfg, out, reporter, &streamUsage, errRestore)
+					return
 				}
-				recordAPIResponseError(ctx, cfg, errStream)
-				streamUsage.publishFailure(ctx, reporter, errStream)
-				if canceled {
-					sendClaudeCancellationResult(out, errStream)
-				}
+				line = restoredLine
 			}
-			outcome = claudeStreamOutcomeCanceled
-			return
-		}
-		if validator.hasMessageStop && ((len(payloads) > 0 && bytes.HasSuffix(
-			payloads[len(payloads)-1], []byte("\n\n"),
-		)) || len(bytes.TrimSpace(line)) == 0) {
-			terminalDelivered = true
-			break
+			payloads, errTranslate := transform(bytes.Clone(line))
+			if errTranslate == nil {
+				payloads, errTranslate = gate.forward(ctx, validator, line, payloads)
+			}
+			if errTranslate != nil {
+				outcome = claudeStreamOutcomeValidationFailure
+				errTranslate = wrapClaudeFastRequestError(
+					fastRequest, statusCode, gate.response.afterResponse(errTranslate),
+				)
+				sendClaudeStreamError(ctx, cfg, out, reporter, &streamUsage, errTranslate)
+				return
+			}
+			if ctx.Err() != nil || !sendStreamPayloads(ctx, out, payloads) {
+				if errStream := scannerOrContextError(ctx, scanner); errStream != nil {
+					canceled := false
+					if cancelErr := newClaudeOAuthCancellationError(
+						ctx, oauthCancellation, errStream,
+					); cancelErr != nil {
+						errStream = cancelErr
+						canceled = true
+					} else {
+						errStream = wrapClaudeFastRequestError(
+							fastRequest, statusCode, gate.response.afterResponse(errStream),
+						)
+					}
+					recordAPIResponseError(ctx, cfg, errStream)
+					streamUsage.publishFailure(ctx, reporter, errStream)
+					if canceled {
+						sendClaudeCancellationResult(out, errStream)
+					}
+				}
+				outcome = claudeStreamOutcomeCanceled
+				return
+			}
+			if validator.hasMessageStop && ((len(payloads) > 0 && bytes.HasSuffix(
+				payloads[len(payloads)-1], []byte("\n\n"),
+			)) || len(bytes.TrimSpace(line)) == 0) {
+				terminalDelivered = true
+				break stream
+			}
 		}
 	}
 	if errScan := scanner.Err(); errScan != nil && !terminalDelivered {
@@ -471,13 +586,17 @@ func consumeClaudeStream(
 			sendClaudeCancellationResult(out, errScan)
 			return
 		}
-		errScan = wrapClaudeFastRequestError(fastRequest, statusCode, markResponseStarted(errScan))
+		errScan = wrapClaudeFastRequestError(fastRequest, statusCode, gate.response.afterResponse(errScan))
 		sendClaudeStreamError(ctx, cfg, out, reporter, &streamUsage, errScan)
 		return
 	}
-	if errValidate := validator.finish(); errValidate != nil {
+	errValidate := validator.finish()
+	if errValidate == nil && gate.response != nil && !terminalDelivered {
+		errValidate = invalidClaudeThreadResponse()
+	}
+	if errValidate != nil {
 		outcome = claudeStreamOutcomeIncomplete
-		errValidate = wrapClaudeFastRequestError(fastRequest, statusCode, markResponseStarted(errValidate))
+		errValidate = wrapClaudeFastRequestError(fastRequest, statusCode, gate.response.afterResponse(errValidate))
 		sendClaudeStreamError(ctx, cfg, out, reporter, &streamUsage, errValidate)
 		return
 	}
@@ -504,6 +623,30 @@ func sendClaudeStreamError(
 	recordAPIResponseError(ctx, cfg, err)
 	streamUsage.publishFailure(ctx, reporter, err)
 	_ = sendStreamChunk(ctx, out, cliproxyexecutor.StreamChunk{Err: err})
+}
+
+func claudePayloadRuleSource(from sdktranslator.Format, original, translated []byte) []byte {
+	var budgetFields []string
+	switch from {
+	case sdktranslator.FormatOpenAI:
+		budgetFields = []string{"max_tokens", "max_completion_tokens"}
+	case sdktranslator.FormatOpenAIResponse:
+		budgetFields = []string{"max_output_tokens"}
+	case sdktranslator.FormatGemini:
+		budgetFields = []string{"generationConfig.maxOutputTokens"}
+	default:
+		return translated
+	}
+	for _, field := range budgetFields {
+		if value := gjson.GetBytes(original, field); value.Exists() && value.Type != gjson.Null {
+			return translated
+		}
+	}
+	// A translation default supplies the wire budget but does not override payload.default.
+	if source, err := sjson.DeleteBytes(translated, "max_tokens"); err == nil {
+		return source
+	}
+	return translated
 }
 
 // prepareClaudeRequest builds the translated, cloaked, and header-enriched HTTP request
@@ -533,12 +676,27 @@ func (e *ClaudeExecutor) prepareClaudeRequest(
 	to := sdktranslator.FromString("claude")
 	upstreamStream := forceStream || responseFormat != to
 	isCompat := helps.APIKeyModelIsCompat(req)
+	thread, err := e.claudeThreadForRequest(ctx, auth, req, opts, baseURL, isCompat)
+	if err != nil {
+		return nil, err
+	}
+	threadContinuation := false
+	var oauthToolNamesReverseMap map[string]string
+	if thread != nil && thread.Request.PreviousID != "" {
+		threadContinuation = true
+		oauthToolNamesReverseMap = thread.Aliases
+	}
 
 	originalPayloadSource := req.Payload
 	if len(opts.OriginalRequest) > 0 {
 		originalPayloadSource = opts.OriginalRequest
 	}
 	originalPayload := originalPayloadSource
+	if provider == "claude" && sourceFormatEqual(from, sdktranslator.FormatClaude) {
+		if speed := gjson.GetBytes(originalPayload, "speed"); speed.Type == gjson.String {
+			reporter.requestSpeed = strings.TrimSpace(speed.String())
+		}
+	}
 	incomingHeaders, claudeCodeDetection := detectIncomingClaudeCodeRequest(
 		ctx,
 		opts.Headers,
@@ -558,8 +716,13 @@ func (e *ClaudeExecutor) prepareClaudeRequest(
 			req.Metadata,
 		)
 	}
+	if responseFormat == sdktranslator.FormatOpenAIResponse {
+		ctx = e.withNativeToolSearch(ctx, auth, req, opts)
+	}
+	translationCtx, outputFormat := e.claudeOutputFormatContext(ctx, from, baseModel, apiKey, baseURL, auth, isCompat)
 	originalTranslated, body, err := helps.TranslateRequestPairWithAPIKeyModelCompatibilityChecked(
-		ctx, opts.Headers, e.cfg, from, to, baseModel, originalPayload, req.Payload, upstreamStream, isCompat, &req,
+		translationCtx, opts.Headers, e.cfg, from, to, baseModel, originalPayload, req.Payload, upstreamStream,
+		isCompat, &req,
 	)
 	if err != nil {
 		return nil, err
@@ -578,12 +741,15 @@ func (e *ClaudeExecutor) prepareClaudeRequest(
 		}
 	}
 
+	requestedBetweenTools := gjson.GetBytes(body, "thinking.type").String() == "between_tools"
 	body, err = helps.ApplyThinkingWithSourcePayload(
 		body, req.Payload, originalPayloadSource, req.Model, from.String(), to.String(), provider, req,
 	)
 	if err != nil {
 		return nil, err
 	}
+	generatedSonnetDisable := isClaudeSonnet55Model(upstreamModel) && !requestedBetweenTools &&
+		gjson.GetBytes(body, "thinking.type").String() == "between_tools"
 	if rebuildMidSystemMessageEnabled(e.cfg, auth) {
 		body = rebuildMidSystemMessagesToTopLevel(body)
 	}
@@ -621,7 +787,7 @@ func (e *ClaudeExecutor) prepareClaudeRequest(
 
 	diagnosticsState := claudeDiagnosticsRequestState{}
 	contextManagementState := claudeCodeContextManagementState{
-		eligible:    cloaked && isAnthropicUpstreamBase(baseURL),
+		eligible:    thread == nil && cloaked && isAnthropicUpstreamBase(baseURL),
 		callerOwned: gjson.GetBytes(body, "context_management").Exists(),
 	}
 	if contextManagementState.eligible {
@@ -632,6 +798,15 @@ func (e *ClaudeExecutor) prepareClaudeRequest(
 	body = reconcileClaudeCodeContextManagement(body, contextManagementState)
 
 	requestedModel := payloadRequestedModel(opts, req.Model)
+	originalTranslated = claudePayloadRuleSource(from, originalPayload, originalTranslated)
+	originalTranslated, err = stripPromptCacheOptions(originalTranslated)
+	if err != nil {
+		return nil, fmt.Errorf("remove Claude prompt cache options: %w", err)
+	}
+	body, err = stripPromptCacheOptions(body)
+	if err != nil {
+		return nil, fmt.Errorf("remove Claude prompt cache options: %w", err)
+	}
 	var touchedPayloadPaths map[string]bool
 	body, touchedPayloadPaths = applyPayloadConfigWithRequestTracked(
 		e.cfg,
@@ -644,7 +819,7 @@ func (e *ClaudeExecutor) prepareClaudeRequest(
 		requestedModel,
 		payloadRequestPath(opts), opts.Headers, e.Identifier(),
 		"context_management", "diagnostics", "system", "messages", "max_tokens", "output_config", "tools",
-		"fallbacks", "thinking.type", "thinking.display",
+		"betas", "fallbacks", "thinking.type", "thinking.display", "thinking", translatorcommon.ClaudeOutputFormatPath,
 	)
 
 	if err := bindFinalModelContext(&req, auth, opts, gjson.GetBytes(body, "model").String()); err != nil {
@@ -652,6 +827,12 @@ func (e *ClaudeExecutor) prepareClaudeRequest(
 	}
 	contextManagementState.payloadRuleTouched = touchedPayloadPaths["context_management"]
 	body = reconcileClaudeCodeSystemPlacementAfterPayload(body, systemPlacementState)
+	body, err = e.reconcileClaudeOutputFormat(
+		body, outputFormat, touchedPayloadPaths, auth, apiKey, cloaked, confirmedClaudeCode,
+	)
+	if err != nil {
+		return nil, err
+	}
 	isProbeOrHelper := helps.IsClaudeProbeOrHelperRequest(body)
 	if initialProbeOrHelper &&
 		!touchedPayloadPaths["system"] &&
@@ -670,6 +851,34 @@ func (e *ClaudeExecutor) prepareClaudeRequest(
 	)
 
 	finalModel := gjson.GetBytes(body, "model").String()
+	if generatedSonnetDisable && !isClaudeSonnet55Model(finalModel) && !touchedPayloadPaths["thinking.type"] &&
+		gjson.GetBytes(body, "thinking.type").String() == "between_tools" {
+		body = helps.SetStringIfDifferent(body, "thinking.type", "disabled")
+	}
+	_, compacting := ctx.Value(claudeCompactionSummaryContextKey{}).(antigravityCompactionRequestContext)
+	if e.cfg != nil && e.cfg.Claude.ServerSideFallback && provider == "claude" && cloaked &&
+		isAnthropicUpstreamBase(baseURL) && !isCompat && !isProbeOrHelper && !claudeCodeDetection.HelperProfile &&
+		thread == nil && !compacting && !touchedPayloadPaths["fallbacks"] && !gjson.GetBytes(
+		body, "fallbacks",
+	).Exists() {
+		var fallback string
+		switch {
+		case isClaudeOpus55Model(finalModel):
+			fallback = `[{"model":"claude-opus-4-8"}]`
+		case claudeCanonicalModel(finalModel) == "claude-fable-5-1",
+			claudeCanonicalModel(finalModel) == "claude-mythos-5-1":
+			fallback = `[{"model":"claude-opus-5"}]`
+		}
+		if fallback != "" {
+			body, err = sjson.SetRawBytes(body, "fallbacks", []byte(fallback))
+			if err != nil {
+				return nil, fmt.Errorf("set Claude server-side fallback: %w", err)
+			}
+		}
+	}
+	if err := e.validateNativeToolSearchModel(ctx, baseModel, req, body); err != nil {
+		return nil, err
+	}
 	if (isClaudeSonnet55Model(finalModel) || isClaudeFableModel(finalModel) || isClaudeHaiku55Model(finalModel)) &&
 		!touchedPayloadPaths["thinking.type"] && preThinkingErr != nil {
 		return nil, preThinkingErr
@@ -700,6 +909,16 @@ func (e *ClaudeExecutor) prepareClaudeRequest(
 		body = replayReq.Payload
 	}
 
+	body, webSearchReplay, err := e.prepareClaudeWebSearchReplay(ctx, auth, req, opts, apiKey, baseURL, body)
+	if err != nil {
+		return nil, err
+	}
+	body, advisorState, err := prepareClaudeAdvisorRequest(ctx, auth, req, opts, apiKey, baseURL, body, true)
+	if err != nil {
+		return nil, err
+	}
+
+	explicitCacheMode = explicitCacheMode || isExplicitPromptCacheMode(body)
 	cpaOwnsCacheControl := !explicitCacheMode && shouldEnsureCacheControl(
 		body,
 		cloaked,
@@ -714,7 +933,7 @@ func (e *ClaudeExecutor) prepareClaudeRequest(
 	// (e.g. Amp CLI) already sends multiple cache_control blocks.
 	body = enforceCacheControlLimit(body, 4)
 
-	if cloaked && fingerprint.ProfileClaudeCodeCLI && !isProbeOrHelper &&
+	if !threadContinuation && cloaked && fingerprint.ProfileClaudeCodeCLI && !isProbeOrHelper &&
 		claudeCCHSigningEnabled(
 			apiKey, fingerprint.ProfileClaudeCodeCLI, baseURL,
 		) && claudeBodyNeedsBillingFallback(body) {
@@ -732,7 +951,7 @@ func (e *ClaudeExecutor) prepareClaudeRequest(
 		}
 	}
 	isSubagent := helps.IsClaudeSubagentRequest(incomingHeaders, body)
-	if cloaked && fingerprint.ProfileClaudeCodeCLI && isSubagent && !isProbeOrHelper {
+	if !threadContinuation && cloaked && fingerprint.ProfileClaudeCodeCLI && isSubagent && !isProbeOrHelper {
 		body = injectClaudeSubagentBillingTag(body)
 	}
 	subagent1h := isSubagent && helps.ClaudeSubagentRequests1h(incomingHeaders, body)
@@ -759,6 +978,7 @@ func (e *ClaudeExecutor) prepareClaudeRequest(
 
 	// Fill an omitted max_tokens from the final model metadata.
 	body = capMaxTokens(body, gjson.GetBytes(body, "model").String())
+	body = signature.StripCodexCommentaryMarkers(body)
 	if shouldSanitizeClaudeMessagesForUpstream(baseModel) || isCompat {
 		var report signature.SanitizeReport
 		body, report = signature.SanitizeClaudeMessagesForClaudeUpstream(body, baseModel, isCompat)
@@ -776,7 +996,7 @@ func (e *ClaudeExecutor) prepareClaudeRequest(
 		}
 		if isProbeOrHelper {
 			body = helps.StripClaudeBillingTags(body)
-		} else if fingerprint.ProfileClaudeCodeCLI {
+		} else if fingerprint.ProfileClaudeCodeCLI && !threadContinuation {
 			continuityBody := bodyBeforeCloaking
 			if initialProbeOrHelper {
 				continuityBody = body
@@ -805,24 +1025,17 @@ func (e *ClaudeExecutor) prepareClaudeRequest(
 		}
 	}
 	// Extract betas from body and convert to header
-	var extraBetas []string
-	extraBetas, body = extractAndRemoveBetas(body)
-	extraBetas = appendClaudeFastModeBeta(body, extraBetas)
+	bodyBetas, body := extractAndRemoveBetas(body)
+	extraBetas := appendClaudeFastModeBeta(body, slices.Clone(bodyBetas))
 	if thinking.HasContext1MTag(req.Model) && !containsTrimmedString(extraBetas, "context-1m-2025-08-07") {
 		extraBetas = append(extraBetas, "context-1m-2025-08-07")
 	}
 	bodyForTranslation := body
 	bodyForUpstream := body
-	var oauthToolNamesReverseMap map[string]string
-	var oauthToolAliasScope string
-	if fingerprint.ProfileClaudeCodeCLI && cloaked {
-		oauthToolAliasScope = claudeOAuthToolAliasScope(ctx, auth)
-		bodyForUpstream, oauthToolNamesReverseMap, err = e.prepareClaudeOAuthToolNamesForRequest(
-			bodyForUpstream, resolveClaudeMCPAliasOptions(ctx), oauthToolAliasScope,
+	if !threadContinuation && fingerprint.ProfileClaudeCodeCLI && cloaked {
+		bodyForUpstream, oauthToolNamesReverseMap = prepareClaudeOAuthToolNamesForUpstream(
+			bodyForUpstream, resolveClaudeMCPAliasOptions(ctx),
 		)
-		if err != nil {
-			return nil, err
-		}
 	}
 	if fingerprint.ProfileClaudeCodeCLI {
 		bodyForUpstream, err = applyClaudeCLIIdentity(bodyForUpstream, auth, apiKey, claudeSessionID, fingerprint)
@@ -849,11 +1062,13 @@ func (e *ClaudeExecutor) prepareClaudeRequest(
 	if err != nil {
 		return nil, err
 	}
-	bodyForUpstream, err = stripPromptCacheOptions(bodyForUpstream)
-	if err != nil {
-		return nil, fmt.Errorf("remove Claude prompt cache options: %w", err)
+	if !isCompat && isAnthropicUpstreamBase(baseURL) && !touchedPayloadPaths["thinking"] {
+		bodyForUpstream, err = applyClaudePreservedThinkingBinding(bodyForUpstream)
+		if err != nil {
+			return nil, fmt.Errorf("set Claude preserved thinking policy: %w", err)
+		}
 	}
-	if claudeCCHSigningEnabled(apiKey, fingerprint.ProfileClaudeCodeCLI, baseURL) {
+	if !threadContinuation && claudeCCHSigningEnabled(apiKey, fingerprint.ProfileClaudeCodeCLI, baseURL) {
 		fallback := ""
 		if claudeBodyNeedsBillingFallback(bodyForUpstream) {
 			fallback = generateClaudeBillingHeader(
@@ -897,6 +1112,18 @@ func (e *ClaudeExecutor) prepareClaudeRequest(
 	); errHeaders != nil {
 		return nil, errHeaders
 	}
+	if thread != nil {
+		if _, err := cliproxyauth.ClaudeThreadExecution(ctx, auth, opts); err != nil {
+			return nil, err
+		}
+	}
+	threadResponse, err := bindClaudeThreadWire(
+		httpReq, auth, thread, apiKey, bodyForUpstream, incomingHeaders, bodyBetas,
+		touchedPayloadPaths["betas"], cloaked, confirmedClaudeCode, fingerprint, oauthToolNamesReverseMap,
+	)
+	if err != nil {
+		return nil, err
+	}
 	fastRequest := isAnthropicUpstreamBase(baseURL) && claudeRequestIsFast(httpReq, bodyForUpstream)
 	recordUpstreamRequest(
 		ctx,
@@ -915,13 +1142,26 @@ func (e *ClaudeExecutor) prepareClaudeRequest(
 		translationStream:        upstreamStream,
 		bodyForTranslation:       bodyForTranslation,
 		oauthToolNamesReverseMap: oauthToolNamesReverseMap,
-		oauthToolAliasScope:      oauthToolAliasScope,
+		thread:                   threadResponse,
 		diagnosticsState:         diagnosticsState,
+		advisorState:             advisorState,
+		webSearchReplay:          webSearchReplay,
 		fastRequest:              fastRequest,
 		thinkingReplayScope:      thinkingReplayScope,
 		httpReq:                  httpReq,
 		reporter:                 reporter,
 	}, nil
+}
+
+func claudeHTTPErrorStatus(request *http.Request, response *http.Response, body []byte) int {
+	status := response.StatusCode
+	if clienterror.IsAnthropicCreditBalanceTooLow(status, body) &&
+		request != nil && helps.IsAnthropicUpstreamURL(request.URL) &&
+		(response.Request == nil || helps.IsAnthropicUpstreamURL(response.Request.URL)) &&
+		!clienterror.IsContentPolicyError(statusErr{msg: string(body)}) {
+		return http.StatusPaymentRequired
+	}
+	return status
 }
 
 func (e *ClaudeExecutor) openClaudeResponse(
@@ -931,6 +1171,14 @@ func (e *ClaudeExecutor) openClaudeResponse(
 ) (*http.Response, io.ReadCloser, error) {
 	ctx = request.reporter.withContext(ctx)
 	httpClient := newClaudeUtlsHTTPClient(ctx, e.cfg, auth, 0)
+	if request.thread != nil {
+		// The prepared body and binding are valid only for this exact endpoint.
+		threadClient := *httpClient
+		threadClient.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+		httpClient = &threadClient
+	}
+	// The caller closes a successful body; this path closes error responses.
+	//goland:noinspection GoResourceLeak
 	httpResp, err := doClaudeUpstreamRequest(httpClient, request.httpReq)
 	if err != nil {
 		recordAPIResponseError(ctx, e.cfg, err, httpResp)
@@ -940,7 +1188,7 @@ func (e *ClaudeExecutor) openClaudeResponse(
 	request.diagnosticsState.requestID = helps.HeaderValueCaseInsensitive(httpResp.Header, "Request-Id")
 	if httpResp.StatusCode < 200 || httpResp.StatusCode >= 300 {
 		// Decompress error responses and support both declared and magic-byte-detected compression.
-		errBody, errDecode := decodeResponseBody(httpResp.Body, claudeResponseContentEncoding(httpResp.Header))
+		errBody, errDecode := decodeRejectedClaudeResponse(httpResp)
 		if errDecode != nil {
 			recordAPIResponseError(ctx, e.cfg, errDecode)
 			message := fmt.Sprintf("failed to decode error response body: %v", errDecode)
@@ -953,14 +1201,22 @@ func (e *ClaudeExecutor) openClaudeResponse(
 				claudeUpstreamHTTPError{localErr},
 			)
 		}
-		body, errRead := io.ReadAll(io.LimitReader(errBody, 50<<20))
+		body, errRead := io.ReadAll(io.LimitReader(errBody, maxClaudeResponseBytes))
+		if len(body) > 0 {
+			appendAPIResponseChunk(ctx, e.cfg, body)
+		}
 		if errRead != nil {
 			recordAPIResponseError(ctx, e.cfg, errRead)
 			message := fmt.Sprintf("failed to read error response body: %v", errRead)
 			logWithRequestID(ctx).Warn(message)
-			body = []byte(message)
+			if errClose := errBody.Close(); errClose != nil {
+				log.Errorf("response body close error: %v", errClose)
+			}
+			failure := newUpstreamStatusErrMessage(httpResp.StatusCode, message, httpResp.Header).asRequestRejection()
+			return nil, nil, wrapClaudeFastRequestError(
+				request.fastRequest, httpResp.StatusCode, claudeUpstreamHTTPError{failure},
+			)
 		}
-		appendAPIResponseChunk(ctx, e.cfg, body)
 		logWithRequestID(ctx).Debugf(
 			"request error, error status: %d, error message: %s", httpResp.StatusCode,
 			summarizeErrorBody(httpResp.Header.Get("Content-Type"), body),
@@ -968,21 +1224,27 @@ func (e *ClaudeExecutor) openClaudeResponse(
 		if errClose := errBody.Close(); errClose != nil {
 			log.Errorf("response body close error: %v", errClose)
 		}
-		if request.fastRequest {
+		status := claudeHTTPErrorStatus(request.httpReq, httpResp, body)
+		if request.fastRequest && status == httpResp.StatusCode {
 			return nil, nil, newClaudeFastDirectResponseError(httpResp, body, e.modelLevelCooling())
 		}
+		if request.thread != nil && status == http.StatusNotFound &&
+			gjson.GetBytes(body, "error.details.error_code").Str == "thread_not_found" {
+			return nil, nil, claudeUpstreamHTTPError{
+				newUpstreamStatusErr(
+					status, body, httpResp.Header,
+				).asRequestRejection(),
+			}
+		}
 		return nil, nil, claudeUpstreamHTTPError{
-			classifyClaudeUpstreamError(httpResp.StatusCode, body, e.modelLevelCooling(), httpResp.Header),
+			classifyClaudeUpstreamError(status, body, e.modelLevelCooling(), httpResp.Header),
 		}
 	}
 	decodedBody, errDecode := decodeResponseBody(httpResp.Body, claudeResponseContentEncoding(httpResp.Header))
 	if errDecode != nil {
 		recordAPIResponseError(ctx, e.cfg, errDecode)
-		if errClose := httpResp.Body.Close(); errClose != nil {
-			log.Errorf("response body close error: %v", errClose)
-		}
 		return nil, nil, wrapClaudeFastRequestError(
-			request.fastRequest, httpResp.StatusCode, markResponseStarted(errDecode),
+			request.fastRequest, httpResp.StatusCode, request.thread.afterResponse(errDecode),
 		)
 	}
 	return httpResp, decodedBody, nil
@@ -1027,8 +1289,11 @@ func (e *ClaudeExecutor) Execute(
 	}()
 	data, err := io.ReadAll(io.LimitReader(decodedBody, maxClaudeResponseBytes+1))
 	if err != nil {
+		if len(data) > 0 {
+			appendAPIResponseChunk(ctx, e.cfg, data[:min(len(data), maxClaudeResponseBytes)])
+		}
 		recordAPIResponseError(ctx, e.cfg, err)
-		return resp, wrapClaudeFastRequestError(cr.fastRequest, httpResp.StatusCode, markResponseStarted(err))
+		return resp, wrapClaudeFastRequestError(cr.fastRequest, httpResp.StatusCode, cr.thread.afterResponse(err))
 	}
 	if len(data) > maxClaudeResponseBytes {
 		err = newUpstreamStatusErrMessage(
@@ -1037,50 +1302,87 @@ func (e *ClaudeExecutor) Execute(
 			httpResp.Header,
 		)
 		recordAPIResponseError(ctx, e.cfg, err)
-		return resp, wrapClaudeFastRequestError(cr.fastRequest, httpResp.StatusCode, markResponseStarted(err))
+		return resp, wrapClaudeFastRequestError(cr.fastRequest, httpResp.StatusCode, cr.thread.afterResponse(err))
 	}
 	appendAPIResponseChunk(ctx, e.cfg, data)
 	var streamUsage claudeStreamUsageBuffer
 	if cr.translationStream {
 		validator := &claudeStreamingValidator{}
-		lines := bytes.Split(data, []byte("\n"))
-		for index, line := range lines {
-			if errValidate := validator.observe(line); errValidate != nil {
-				recordAPIResponseError(ctx, e.cfg, errValidate)
-				streamUsage.publishFailure(ctx, cr.reporter, errValidate)
-				err = wrapClaudeFastRequestError(cr.fastRequest, httpResp.StatusCode, markResponseStarted(errValidate))
-				return resp, err
+		var normalized bytes.Buffer
+		for remaining := data; len(remaining) > 0; {
+			frameLen := sseFrameLen(remaining)
+			if frameLen == 0 {
+				frameLen = len(remaining)
 			}
-			observeResponseTokenEvent(ctx, line)
-			cr.reporter.observeResponseModel(line)
-			streamUsage.observe(line)
-			if len(cr.oauthToolNamesReverseMap) > 0 {
-				restoredLine, errRestore := restoreClaudeOAuthToolNamesFromStreamLine(
-					line,
-					cr.oauthToolNamesReverseMap,
-				)
-				if errRestore != nil {
-					errRestore = fmt.Errorf("restore Claude OAuth tool name from streaming response: %w", errRestore)
-					recordAPIResponseError(ctx, e.cfg, errRestore)
-					streamUsage.publishFailure(ctx, cr.reporter, errRestore)
+			frame := normalizeClaudeSSEFrame(remaining[:frameLen])
+			remaining = remaining[frameLen:]
+			for rawLine := range bytes.Lines(frame) {
+				line := bytes.TrimRight(rawLine, "\r\n")
+				streamUsage.observe(line)
+				if errValidate := validator.observe(line); errValidate != nil {
+					recordAPIResponseError(ctx, e.cfg, errValidate)
+					streamUsage.publishFailure(ctx, cr.reporter, errValidate)
 					err = wrapClaudeFastRequestError(
-						cr.fastRequest, httpResp.StatusCode, markResponseStarted(errRestore),
+						cr.fastRequest, httpResp.StatusCode, cr.thread.afterResponse(errValidate),
 					)
 					return resp, err
 				}
-				lines[index] = restoredLine
+				observeResponseTokenEvent(ctx, line)
+				cr.reporter.observeResponseModel(line)
+				ending := rawLine[len(line):]
+				if len(cr.oauthToolNamesReverseMap) > 0 {
+					restoredLine, errRestore := restoreClaudeOAuthToolNamesFromStreamLine(
+						line,
+						cr.oauthToolNamesReverseMap,
+					)
+					if errRestore != nil {
+						errRestore = fmt.Errorf(
+							"restore Claude OAuth tool name from streaming response: %w", errRestore,
+						)
+						recordAPIResponseError(ctx, e.cfg, errRestore)
+						streamUsage.publishFailure(ctx, cr.reporter, errRestore)
+						err = wrapClaudeFastRequestError(
+							cr.fastRequest, httpResp.StatusCode, cr.thread.afterResponse(errRestore),
+						)
+						return resp, err
+					}
+					line = restoredLine
+				}
+				normalized.Write(line)
+				normalized.Write(ending)
 			}
 		}
 		if errValidate := validator.finish(); errValidate != nil {
 			recordAPIResponseError(ctx, e.cfg, errValidate)
 			streamUsage.publishFailure(ctx, cr.reporter, errValidate)
-			err = wrapClaudeFastRequestError(cr.fastRequest, httpResp.StatusCode, markResponseStarted(errValidate))
+			err = wrapClaudeFastRequestError(cr.fastRequest, httpResp.StatusCode, cr.thread.afterResponse(errValidate))
 			return resp, err
 		}
-		data = bytes.Join(lines, []byte("\n"))
+		data = normalized.Bytes()
 	} else {
 		observeResponseTokenEvent(ctx, data)
 		cr.reporter.observeResponseModel(data)
+		if gjson.ValidBytes(data) {
+			root := gjson.ParseBytes(data)
+			var upstream error
+			switch root.Get("type").Str {
+			case "error":
+				upstream = classifyClaudeUpstreamError(
+					http.StatusBadGateway, data, e.modelLevelCooling(), httpResp.Header,
+				)
+			case "message":
+				if refusal := claudePolicyRefusal(root); refusal != nil {
+					upstream = *refusal
+				}
+			}
+			if upstream != nil {
+				err = acceptedRequestError{responseStartedError{cause: upstream}}
+				err = wrapClaudeFastRequestError(cr.fastRequest, httpResp.StatusCode, err)
+				recordAPIResponseError(ctx, e.cfg, err)
+				cr.reporter.publishFailureWithDetail(ctx, parseClaudeUsage(data), err)
+				return resp, err
+			}
+		}
 		if len(cr.oauthToolNamesReverseMap) > 0 {
 			var errRestore error
 			data, errRestore = restoreClaudeOAuthToolNamesFromResponse(
@@ -1090,7 +1392,9 @@ func (e *ClaudeExecutor) Execute(
 			if errRestore != nil {
 				errRestore = fmt.Errorf("restore Claude OAuth tool name from response: %w", errRestore)
 				recordAPIResponseError(ctx, e.cfg, errRestore)
-				err = wrapClaudeFastRequestError(cr.fastRequest, httpResp.StatusCode, markResponseStarted(errRestore))
+				err = wrapClaudeFastRequestError(
+					cr.fastRequest, httpResp.StatusCode, cr.thread.afterResponse(errRestore),
+				)
 				return resp, err
 			}
 		}
@@ -1100,7 +1404,7 @@ func (e *ClaudeExecutor) Execute(
 	}
 	var param any
 	out := sdktranslator.TranslateNonStream(
-		ctx,
+		cr.httpReq.Context(),
 		cr.to,
 		cr.responseFormat,
 		req.Model,
@@ -1112,7 +1416,7 @@ func (e *ClaudeExecutor) Execute(
 	errTranslate := sdktranslator.ResponseTranslationError(&param)
 	if errTranslate == nil && len(out) == 0 {
 		errTranslate = wrapClaudeFastRequestError(
-			cr.fastRequest, httpResp.StatusCode, markResponseStarted(
+			cr.fastRequest, httpResp.StatusCode, cr.thread.afterResponse(
 				statusErr{
 					code: http.StatusBadGateway, msg: "claude executor: upstream returned empty response",
 				},
@@ -1128,6 +1432,12 @@ func (e *ClaudeExecutor) Execute(
 		}
 		return resp, errTranslate
 	}
+	if errThread := cr.thread.finishMessage(ctx, data, out); errThread != nil {
+		err = wrapClaudeFastRequestError(cr.fastRequest, httpResp.StatusCode, cr.thread.afterResponse(errThread))
+		recordAPIResponseError(ctx, e.cfg, err)
+		cr.reporter.publishFailureWithDetail(ctx, parseClaudeUsage(data), err)
+		return resp, err
+	}
 	messageID := claudeMessageIDFromResponse(data)
 	if cr.translationStream {
 		messageID = claudeMessageIDFromSSE(data)
@@ -1138,10 +1448,9 @@ func (e *ClaudeExecutor) Execute(
 		cr.reporter.publish(ctx, parseClaudeUsage(data))
 	}
 	commitClaudeDiagnostics(cr.diagnosticsState, messageID)
-	e.rememberClaudeOAuthToolAliases(
-		cr.bodyForTranslation, cr.oauthToolNamesReverseMap, messageID, cr.oauthToolAliasScope,
-	)
 	cacheClaudeThinkingReplayResponse(ctx, cr.thinkingReplayScope, data)
+	cr.advisorState.recordResponse(ctx, data, cr.translationStream)
+	cr.webSearchReplay.recordResponse(ctx, data, cr.translationStream)
 	resp = cliproxyexecutor.Response{Payload: out, Headers: httpResp.Header.Clone()}
 	return resp, nil
 }
@@ -1203,13 +1512,11 @@ func (e *ClaudeExecutor) executeStreamWithObserver(
 		newClaudeThinkingReplayStreamObserver(ctx, cr.thinkingReplayScope),
 		newClaudeDiagnosticsStreamObserver(cr.diagnosticsState),
 	)
-	if cr.oauthToolAliasScope != "" {
-		observer = combineClaudeStreamObservers(
-			observer, &claudeOAuthToolAliasStreamObserver{
-				executor: e, request: cr.bodyForTranslation,
-				aliases: cr.oauthToolNamesReverseMap, scope: cr.oauthToolAliasScope,
-			},
-		)
+	if cr.webSearchReplay != nil {
+		observer = combineClaudeStreamObservers(observer, cr.webSearchReplay)
+	}
+	if cr.advisorState != nil {
+		observer = combineClaudeStreamObservers(observer, cr.advisorState)
 	}
 	out := make(chan cliproxyexecutor.StreamChunk)
 	var nativeFrame []byte
@@ -1217,7 +1524,7 @@ func (e *ClaudeExecutor) executeStreamWithObserver(
 		if len(line) > 0 {
 			nativeFrame = append(nativeFrame, line...)
 			nativeFrame = append(nativeFrame, '\n')
-			if gjson.GetBytes(jsonPayload(line), "type").String() != "message_stop" {
+			if cr.thread != nil || gjson.GetBytes(jsonPayload(line), "type").Str != "message_stop" {
 				return nil, nil
 			}
 		}
@@ -1232,7 +1539,7 @@ func (e *ClaudeExecutor) executeStreamWithObserver(
 		var param any
 		transform = func(line []byte) ([][]byte, error) {
 			chunks := sdktranslator.TranslateStream(
-				ctx,
+				cr.httpReq.Context(),
 				cr.to,
 				cr.responseFormat,
 				req.Model,
@@ -1270,6 +1577,7 @@ func (e *ClaudeExecutor) executeStreamWithObserver(
 			httpResp.StatusCode,
 			transform,
 			observer,
+			cr.thread,
 		)
 	}()
 	return &cliproxyexecutor.StreamResult{Headers: httpResp.Header.Clone(), Chunks: out}, nil
@@ -1281,6 +1589,10 @@ func (e *ClaudeExecutor) CountTokens(
 	req cliproxyexecutor.Request,
 	opts cliproxyexecutor.Options,
 ) (cliproxyexecutor.Response, error) {
+	opts.CountTokens = true
+	if _, err := cliproxysession.ParseClaudeThreadRequest(req, opts); err != nil {
+		return cliproxyexecutor.Response{}, err
+	}
 	apiKey, baseURL := claudeCreds(auth)
 	if baseURL == "" {
 		baseURL = "https://api.anthropic.com"
@@ -1293,6 +1605,7 @@ func (e *ClaudeExecutor) CountTokens(
 	to := sdktranslator.FromString("claude")
 	stream := from != to
 	isCompat := helps.APIKeyModelIsCompat(req)
+	ctx = e.withNativeToolSearch(ctx, auth, req, opts)
 	originalPayload := req.Payload
 	if len(opts.OriginalRequest) > 0 {
 		originalPayload = opts.OriginalRequest
@@ -1313,9 +1626,13 @@ func (e *ClaudeExecutor) CountTokens(
 	if err := bindFinalModelContext(&req, auth, opts, gjson.GetBytes(body, "model").String()); err != nil {
 		return cliproxyexecutor.Response{}, err
 	}
+	if err := e.validateNativeToolSearchModel(ctx, baseModel, req, body); err != nil {
+		return cliproxyexecutor.Response{}, err
+	}
 	if rebuildMidSystemMessageEnabled(e.cfg, auth) {
 		body = rebuildMidSystemMessagesToTopLevel(body)
 	}
+	body = signature.StripCodexCommentaryMarkers(body)
 	if shouldSanitizeClaudeMessagesForUpstream(baseModel) || isCompat {
 		var report signature.SanitizeReport
 		body, report = signature.SanitizeClaudeMessagesForClaudeUpstream(body, baseModel, isCompat)
@@ -1330,6 +1647,10 @@ func (e *ClaudeExecutor) CountTokens(
 		return cliproxyexecutor.Response{}, fmt.Errorf("remove Claude prompt cache options: %w", err)
 	}
 	body, err = sanitizeClaudeWebSearchDomains(body)
+	if err != nil {
+		return cliproxyexecutor.Response{}, err
+	}
+	body, err = normalizeClaudeAdvisorToolModels(body)
 	if err != nil {
 		return cliproxyexecutor.Response{}, err
 	}
@@ -1364,6 +1685,9 @@ func validateClaudeTokenCountRequest(body []byte, allowMidSystem bool) error {
 	root := gjson.ParseBytes(body)
 	if !root.IsObject() {
 		return newClaudeTokenCountValidationError("Claude token count request must be a JSON object")
+	}
+	if root.Get("thread").Exists() {
+		return cliproxysession.ClaudeThreadCountError()
 	}
 	messages := root.Get("messages")
 	if !messages.IsArray() || len(messages.Array()) == 0 {
@@ -1406,6 +1730,7 @@ func (e *ClaudeExecutor) countTokensUpstream(
 	auth *cliproxyauth.Auth,
 	req cliproxyexecutor.Request,
 	opts cliproxyexecutor.Options,
+	checkWire ...func([]byte, *http.Request) error,
 ) (cliproxyexecutor.Response, error) {
 	baseModel := thinking.ParseSuffix(req.Model).ModelName
 
@@ -1443,29 +1768,58 @@ func (e *ClaudeExecutor) countTokensUpstream(
 	// Use streaming translation to preserve function calling, except for claude.
 	stream := from != to
 	isCompat := helps.APIKeyModelIsCompat(req)
+	ctx = e.withNativeToolSearch(ctx, auth, req, opts)
+	translationCtx, outputFormat := e.claudeOutputFormatContext(ctx, from, baseModel, apiKey, baseURL, auth, isCompat)
 	originalTranslated, body, err := helps.TranslateRequestPairWithAPIKeyModelCompatibilityChecked(
-		ctx, opts.Headers, e.cfg, from, to, baseModel, originalPayload, req.Payload, stream, isCompat, &req,
+		translationCtx, opts.Headers, e.cfg, from, to, baseModel, originalPayload, req.Payload, stream, isCompat, &req,
 	)
 	if err != nil {
 		return cliproxyexecutor.Response{}, err
 	}
 	body = helps.SetStringIfDifferent(body, "model", baseModel)
 	body = helps.NormalizeClaudeToolCallIDs(body)
-	body = applyPayloadConfigWithRequest(
+	explicitCacheMode := isExplicitPromptCacheMode(originalPayload, req.Payload, body)
+	originalTranslated, err = stripPromptCacheOptions(originalTranslated)
+	if err != nil {
+		return cliproxyexecutor.Response{}, fmt.Errorf("remove Claude prompt cache options: %w", err)
+	}
+	body, err = stripPromptCacheOptions(body)
+	if err != nil {
+		return cliproxyexecutor.Response{}, fmt.Errorf("remove Claude prompt cache options: %w", err)
+	}
+	body, touchedPayloadPaths := applyPayloadConfigWithRequestTracked(
 		e.cfg, baseModel, to.String(), from.String(), "", body, originalTranslated,
 		payloadRequestedModel(opts, req.Model), "/v1/messages/count_tokens", opts.Headers, e.Identifier(),
+		"thinking", "system", translatorcommon.ClaudeOutputFormatPath,
 	)
 
-	if err := bindFinalModelContext(&req, auth, opts, gjson.GetBytes(body, "model").String()); err != nil {
+	finalModel := gjson.GetBytes(body, "model").String()
+	if err := bindFinalModelContext(&req, auth, opts, finalModel); err != nil {
 		return cliproxyexecutor.Response{}, err
 	}
-	if isClaudeSonnet55Model(baseModel) || isClaudeFableModel(baseModel) || isClaudeHaiku55Model(baseModel) {
+	if err := e.validateNativeToolSearchModel(ctx, baseModel, req, body); err != nil {
+		return cliproxyexecutor.Response{}, err
+	}
+	body, err = e.reconcileClaudeOutputFormat(
+		body, outputFormat, touchedPayloadPaths, auth, apiKey, false, confirmedClaudeCode,
+	)
+	if err != nil {
+		return cliproxyexecutor.Response{}, err
+	}
+	if isClaudeSonnet55Model(finalModel) || isClaudeFableModel(finalModel) || isClaudeHaiku55Model(finalModel) {
 		body, err = normalizeClaudeThinkingRequest(body, isCompat)
 		if err != nil {
 			return cliproxyexecutor.Response{}, err
 		}
+		thinkingModel := thinking.PreserveRequestModelDecorations(finalModel, req.Model)
+		thinkingRequest := []cliproxyexecutor.Request{req}
+		if selected, bound := cliproxyauth.ResolvedModelInfo(req); bound && !strings.EqualFold(baseModel, finalModel) &&
+			!strings.EqualFold(thinking.ParseSuffix(selected.ID).ModelName, finalModel) {
+			thinkingRequest = nil
+		}
 		body, err = helps.ApplyThinkingWithSourcePayload(
-			body, req.Payload, originalPayload, req.Model, from.String(), to.String(), e.Identifier(), req,
+			body, req.Payload, originalPayload, thinkingModel, from.String(), to.String(), e.Identifier(),
+			thinkingRequest...,
 		)
 		if err != nil {
 			return cliproxyexecutor.Response{}, err
@@ -1476,7 +1830,7 @@ func (e *ClaudeExecutor) countTokensUpstream(
 	}
 
 	directAnthropic := isAnthropicUpstreamBase(baseURL)
-	explicitCacheMode := isExplicitPromptCacheMode(originalPayload, req.Payload, body)
+	explicitCacheMode = explicitCacheMode || isExplicitPromptCacheMode(body)
 	var cloaked bool
 	if directAnthropic || fingerprint.ProfileClaudeCodeCLI {
 		policy, settings := resolveClaudeWirePolicy(e.cfg, auth, apiKey, confirmedClaudeCode)
@@ -1496,6 +1850,9 @@ func (e *ClaudeExecutor) countTokensUpstream(
 	}
 
 	// Keep count_tokens requests compatible with Anthropic cache-control constraints too.
+	if directAnthropic && !confirmedClaudeCode && !explicitCacheMode {
+		body, _ = materializeClaudeRootCacheControl(body, touchedPayloadPaths["system"])
+	}
 	body = enforceCacheControlLimit(body, 4)
 	if !explicitCacheMode {
 		body = normalizeCacheControlTTL(body)
@@ -1508,6 +1865,7 @@ func (e *ClaudeExecutor) countTokensUpstream(
 	if fingerprint.ProfileClaudeCodeCLI && cloaked {
 		body, _ = prepareClaudeOAuthToolNamesForUpstream(body, resolveClaudeMCPAliasOptions(ctx))
 	}
+	body = signature.StripCodexCommentaryMarkers(body)
 	if shouldSanitizeClaudeMessagesForUpstream(baseModel) || isCompat {
 		var report signature.SanitizeReport
 		body, report = signature.SanitizeClaudeMessagesForClaudeUpstream(body, baseModel, isCompat)
@@ -1526,10 +1884,6 @@ func (e *ClaudeExecutor) countTokensUpstream(
 	if err != nil {
 		return cliproxyexecutor.Response{}, err
 	}
-	body, err = stripPromptCacheOptions(body)
-	if err != nil {
-		return cliproxyexecutor.Response{}, fmt.Errorf("remove Claude prompt cache options: %w", err)
-	}
 	if errMidSystem := validateClaudeMidSystemMessageModel(
 		body,
 		confirmedClaudeCode,
@@ -1541,8 +1895,22 @@ func (e *ClaudeExecutor) countTokensUpstream(
 	if err != nil {
 		return cliproxyexecutor.Response{}, err
 	}
+	body, _, err = e.prepareClaudeWebSearchReplay(ctx, auth, req, opts, apiKey, baseURL, body)
+	if err != nil {
+		return cliproxyexecutor.Response{}, err
+	}
+	body, _, err = prepareClaudeAdvisorRequest(ctx, auth, req, opts, apiKey, baseURL, body, false)
+	if err != nil {
+		return cliproxyexecutor.Response{}, err
+	}
 	if errValidate := validateClaudeTokenCountRequest(body, true); errValidate != nil {
 		return cliproxyexecutor.Response{}, errValidate
+	}
+	if directAnthropic && !isCompat && !touchedPayloadPaths["thinking"] {
+		body, err = applyClaudePreservedThinkingBinding(body)
+		if err != nil {
+			return cliproxyexecutor.Response{}, fmt.Errorf("set Claude preserved thinking policy: %w", err)
+		}
 	}
 	url := fmt.Sprintf("%s/v1/messages/count_tokens?beta=true", baseURL)
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
@@ -1564,6 +1932,11 @@ func (e *ClaudeExecutor) countTokensUpstream(
 	); errHeaders != nil {
 		return cliproxyexecutor.Response{}, errHeaders
 	}
+	for _, check := range checkWire {
+		if err := check(body, httpReq); err != nil {
+			return cliproxyexecutor.Response{}, err
+		}
+	}
 	recordUpstreamRequest(
 		ctx,
 		e.cfg,
@@ -1575,6 +1948,11 @@ func (e *ClaudeExecutor) countTokensUpstream(
 	)
 
 	httpClient := newClaudeUtlsHTTPClient(ctx, e.cfg, auth, 0)
+	if len(checkWire) != 0 {
+		httpClient.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	}
+	// The response body is closed on both the success and error paths below.
+	//goland:noinspection GoResourceLeak
 	resp, err := doClaudeUpstreamRequest(httpClient, httpReq)
 	if err != nil {
 		recordAPIResponseError(ctx, e.cfg, err, resp)
@@ -1585,7 +1963,7 @@ func (e *ClaudeExecutor) countTokensUpstream(
 		// Decompress error responses — pass the Content-Encoding value (maybe empty)
 		// and let decodeResponseBody handle both header-declared and magic-byte-detected
 		// compression.
-		errBody, decErr := decodeResponseBody(resp.Body, claudeResponseContentEncoding(resp.Header))
+		errBody, decErr := decodeRejectedClaudeResponse(resp)
 		if decErr != nil {
 			recordAPIResponseError(ctx, e.cfg, decErr)
 			msg := fmt.Sprintf("failed to decode error response body: %v", decErr)
@@ -1594,28 +1972,29 @@ func (e *ClaudeExecutor) countTokensUpstream(
 			localErr.requestScoped = true
 			return cliproxyexecutor.Response{}, localErr
 		}
-		b, readErr := io.ReadAll(io.LimitReader(errBody, 50<<20))
+		b, readErr := io.ReadAll(io.LimitReader(errBody, maxClaudeResponseBytes))
+		if len(b) > 0 {
+			appendAPIResponseChunk(ctx, e.cfg, b)
+		}
+		if errClose := errBody.Close(); errClose != nil {
+			log.Errorf("response body close error: %v", errClose)
+		}
 		if readErr != nil {
 			recordAPIResponseError(ctx, e.cfg, readErr)
 			msg := fmt.Sprintf("failed to read error response body: %v", readErr)
 			logWithRequestID(ctx).Warn(msg)
-			b = []byte(msg)
-		}
-		appendAPIResponseChunk(ctx, e.cfg, b)
-		if errClose := errBody.Close(); errClose != nil {
-			log.Errorf("response body close error: %v", errClose)
+			return cliproxyexecutor.Response{}, newUpstreamStatusErrMessage(
+				resp.StatusCode, msg, resp.Header,
+			).asRequestRejection()
 		}
 		return cliproxyexecutor.Response{}, classifyClaudeUpstreamError(
-			resp.StatusCode, b, e.modelLevelCooling(), resp.Header,
+			claudeHTTPErrorStatus(httpReq, resp, b), b, e.modelLevelCooling(), resp.Header,
 		)
 	}
 	decodedBody, err := decodeResponseBody(resp.Body, claudeResponseContentEncoding(resp.Header))
 	if err != nil {
 		err = markResponseStarted(err)
 		recordAPIResponseError(ctx, e.cfg, err)
-		if errClose := resp.Body.Close(); errClose != nil {
-			log.Errorf("response body close error: %v", errClose)
-		}
 		return cliproxyexecutor.Response{}, err
 	}
 	defer func() {
@@ -1623,13 +2002,15 @@ func (e *ClaudeExecutor) countTokensUpstream(
 			log.Errorf("response body close error: %v", errClose)
 		}
 	}()
-	data, err := io.ReadAll(io.LimitReader(decodedBody, 50<<20))
+	data, err := io.ReadAll(io.LimitReader(decodedBody, maxClaudeResponseBytes))
+	if len(data) > 0 {
+		appendAPIResponseChunk(ctx, e.cfg, data)
+	}
 	if err != nil {
 		err = markResponseStarted(err)
 		recordAPIResponseError(ctx, e.cfg, err)
 		return cliproxyexecutor.Response{}, err
 	}
-	appendAPIResponseChunk(ctx, e.cfg, data)
 	count, errCount := parseUpstreamTokenCount(data, "input_tokens")
 	if errCount != nil {
 		return cliproxyexecutor.Response{}, errCount
@@ -1733,6 +2114,67 @@ func (claudeModelRequestError) IsRequestScoped() bool { return true }
 
 func newClaudeModelRequestError(message string) error {
 	return claudeModelRequestError{statusErr{code: http.StatusBadRequest, msg: message}}
+}
+
+func applyClaudePreservedThinkingBinding(body []byte) ([]byte, error) {
+	root := gjson.ParseBytes(body)
+	model := claudeCanonicalModel(root.Get("model").String())
+	haiku, sonnet := isClaudeHaiku55Model(model), isClaudeSonnet55Model(model)
+	preservesThinking := haiku || sonnet || isClaudeOpus55Model(model)
+	if !preservesThinking {
+		for _, fable := range []string{"claude-fable-5-1", "claude-fable-5-2", "claude-fable-5.1", "claude-fable-5.2"} {
+			if suffix, ok := strings.CutPrefix(
+				model, fable,
+			); ok && (suffix == "" || suffix[0] == '-' || suffix[0] == '[') {
+				preservesThinking = true
+				break
+			}
+		}
+	}
+	choice := root.Get("tool_choice.type").String()
+	if !preservesThinking || choice == "any" || choice == "tool" {
+		return body, nil
+	}
+	settings := root.Get("thinking")
+	if settings.Exists() {
+		mode := settings.Get("type").String()
+		if mode != "adaptive" && (mode != "enabled" || haiku || sonnet) {
+			return body, nil
+		}
+		binding := settings.Get("block_binding")
+		if binding.Exists() && (!binding.IsObject() || binding.Get("prefix_mismatch_behavior").Exists()) {
+			return body, nil
+		}
+	}
+	found := false
+	root.Get("messages").ForEach(
+		func(_, message gjson.Result) bool {
+			if message.Get("role").String() != "assistant" {
+				return true
+			}
+			message.Get("content").ForEach(
+				func(_, block gjson.Result) bool {
+					switch block.Get("type").String() {
+					case "thinking":
+						found = strings.TrimSpace(block.Get("signature").String()) != ""
+					case "redacted_thinking":
+						found = strings.TrimSpace(block.Get("data").String()) != ""
+					}
+					return !found
+				},
+			)
+			return !found
+		},
+	)
+	if !found {
+		return body, nil
+	}
+	if !settings.Exists() {
+		return sjson.SetRawBytes(
+			body, "thinking", []byte(`{"type":"adaptive","block_binding":{"prefix_mismatch_behavior":"drop_block"}}`),
+		)
+	}
+	return sjson.SetBytes(body, "thinking.block_binding.prefix_mismatch_behavior", "drop_block")
 }
 
 func normalizeClaudeThinkingRequest(body []byte, isCompat bool) ([]byte, error) {
@@ -1870,17 +2312,6 @@ func (c *compositeReadCloser) Close() error {
 	return firstErr
 }
 
-// peekableBody wraps a bufio.Reader around the original ReadCloser so that
-// magic bytes can be inspected without consuming them from the stream.
-type peekableBody struct {
-	*bufio.Reader
-	closer io.Closer
-}
-
-func (p *peekableBody) Close() error {
-	return p.closer.Close()
-}
-
 func newClaudeZstdReader(reader io.Reader) (*zstd.Decoder, error) {
 	return zstd.NewReader(
 		reader,
@@ -1894,46 +2325,102 @@ func claudeResponseContentEncoding(header http.Header) string {
 	return strings.Join(header.Values("Content-Encoding"), ",")
 }
 
+// 响应读取方管理解码器，请求取消仍由传输层关闭原始正文
+type sniffingResponseBody struct {
+	body    io.ReadCloser
+	decoded io.ReadCloser
+	err     error
+}
+
+func (b *sniffingResponseBody) Read(p []byte) (int, error) {
+	if b.body == nil {
+		return 0, io.ErrClosedPipe
+	}
+	if len(p) == 0 {
+		return 0, nil
+	}
+	if b.decoded == nil && b.err == nil {
+		b.decoded, b.err = sniffClaudeResponseBody(b.body)
+	}
+	if b.err != nil {
+		return 0, b.err
+	}
+	return b.decoded.Read(p)
+}
+
+func (b *sniffingResponseBody) Close() error {
+	body := b.body
+	b.body = nil
+	if body == nil {
+		return nil
+	}
+	var err error
+	if b.decoded != nil {
+		err = b.decoded.Close()
+		b.decoded = nil
+	}
+	if closeErr := body.Close(); err == nil {
+		err = closeErr
+	}
+	return err
+}
+
+func sniffClaudeResponseBody(body io.Reader) (io.ReadCloser, error) {
+	buffered := bufio.NewReader(body)
+	first, err := buffered.Peek(1)
+	if err != nil {
+		return nil, err
+	}
+	var encoding string
+	var prefix []byte
+	switch first[0] {
+	case 0x1f:
+		encoding, prefix = "gzip", []byte{0x1f, 0x8b}
+	case 0x28:
+		encoding, prefix = "zstd", []byte{0x28, 0xb5, 0x2f, 0xfd}
+	default:
+		return io.NopCloser(buffered), nil
+	}
+	magic, err := buffered.Peek(len(prefix))
+	if err != nil && err != io.EOF {
+		return nil, err
+	}
+	if !bytes.Equal(magic, prefix) {
+		return io.NopCloser(buffered), nil
+	}
+	// 传输正文由外层读取器管理，解码初始化失败时也由外层关闭
+	decoded, err := decodeResponseBody(io.NopCloser(buffered), encoding)
+	if err != nil {
+		return nil, fmt.Errorf("magic-byte %s: %w", encoding, err)
+	}
+	return decoded, nil
+}
+
+// HTTP 拒绝响应仍在解码阶段区分初始化失败与读取失败，保留各自的重派规则
+func decodeRejectedClaudeResponse(resp *http.Response) (io.ReadCloser, error) {
+	decoded, err := decodeResponseBody(resp.Body, claudeResponseContentEncoding(resp.Header))
+	if err != nil {
+		return nil, err
+	}
+	if lazy, ok := decoded.(*sniffingResponseBody); ok {
+		lazy.decoded, lazy.err = sniffClaudeResponseBody(lazy.body)
+		if lazy.err != nil && lazy.err != io.EOF {
+			if errClose := lazy.Close(); errClose != nil {
+				log.Errorf("claude executor: close response body failed (%T)", errClose)
+			}
+			return nil, lazy.err
+		}
+	}
+	return decoded, nil
+}
+
+// decodeResponseBody transfers ownership of body to the returned reader or closes it on error.
 func decodeResponseBody(body io.ReadCloser, contentEncoding string) (io.ReadCloser, error) {
 	if body == nil {
 		return nil, fmt.Errorf("response body is nil")
 	}
 	if contentEncoding == "" {
-		// No Content-Encoding header. Attempt best-effort magic-byte detection to
-		// handle misbehaving upstreams that compress without setting the header.
-		pb := &peekableBody{Reader: bufio.NewReader(body), closer: body}
-		magic, peekErr := pb.Peek(4)
-		if peekErr == nil || (peekErr == io.EOF && len(magic) >= 2) {
-			switch {
-			case len(magic) >= 2 && magic[0] == 0x1f && magic[1] == 0x8b:
-				gzipReader, gzErr := gzip.NewReader(pb)
-				if gzErr != nil {
-					_ = pb.Close()
-					return nil, fmt.Errorf("magic-byte gzip: failed to create reader: %w", gzErr)
-				}
-				return &compositeReadCloser{
-					Reader: gzipReader,
-					closers: []func() error{
-						gzipReader.Close,
-						pb.Close,
-					},
-				}, nil
-			case len(magic) >= 4 && magic[0] == 0x28 && magic[1] == 0xb5 && magic[2] == 0x2f && magic[3] == 0xfd:
-				decoder, zdErr := newClaudeZstdReader(pb)
-				if zdErr != nil {
-					_ = pb.Close()
-					return nil, fmt.Errorf("magic-byte zstd: failed to create reader: %w", zdErr)
-				}
-				return &compositeReadCloser{
-					Reader: decoder,
-					closers: []func() error{
-						func() error { decoder.Close(); return nil },
-						pb.Close,
-					},
-				}, nil
-			}
-		}
-		return pb, nil
+		return &sniffingResponseBody{body: body}, nil
 	}
 
 	encodings := strings.Split(contentEncoding, ",")
@@ -1941,9 +2428,13 @@ func decodeResponseBody(body io.ReadCloser, contentEncoding string) (io.ReadClos
 	decoderClosers := make([]func() error, 0, len(encodings))
 	cleanup := func() {
 		for _, decoderCloser := range slices.Backward(decoderClosers) {
-			_ = decoderCloser()
+			if errClose := decoderCloser(); errClose != nil {
+				log.Errorf("claude executor: close response decoder failed (%T)", errClose)
+			}
 		}
-		_ = body.Close()
+		if errClose := body.Close(); errClose != nil {
+			log.Errorf("claude executor: close response body failed (%T)", errClose)
+		}
 	}
 	for _, encoding := range slices.Backward(encodings) {
 		encoding := strings.TrimSpace(strings.ToLower(encoding))
@@ -2214,6 +2705,9 @@ func applyClaudeHeadersWithNativeProfile(
 		}
 		existingSet[beta] = true
 	}
+	if responsesclaude.NativeToolSearchActive(r.Context()) && claudeBodyUsesAdvancedToolUse(body) {
+		appendBeta(claudeAdvancedToolUseBeta)
+	}
 	if preserveCallerFingerprint {
 		if !countTokens && strings.EqualFold(
 			strings.TrimSpace(gjson.GetBytes(body, "speed").String()),
@@ -2247,14 +2741,26 @@ func applyClaudeHeadersWithNativeProfile(
 		requestProbeOrHelper := helps.IsClaudeProbeOrHelperRequest(body)
 		if requestProbeOrHelper && !helperProfile {
 			baseBetas = withoutClaudeBeta(baseBetas, claudeServerSideFallbackBeta)
+			baseBetas = withoutClaudeBeta(baseBetas, claudeDefaultFallbackBeta)
 			baseBetas = withoutClaudeBeta(baseBetas, claudeThinkingDisplayUpdatesBeta)
 			baseBetas = withoutClaudeBeta(baseBetas, claudeExtendedCacheTTLBeta)
 		}
-		if strings.EqualFold(
-			strings.TrimSpace(gjson.GetBytes(body, "thinking.type").String()),
-			"disabled",
-		) {
+		if isAnthropicBase && !countTokens && !requestProbeOrHelper && !helperProfile {
+			fallbacks := gjson.GetBytes(body, "fallbacks")
+			switch {
+			case fallbacks.Str == "default" || requestedBetas[claudeDefaultFallbackBeta]:
+				baseBetas = withoutClaudeBeta(baseBetas, claudeServerSideFallbackBeta)
+				appendBeta(claudeDefaultFallbackBeta)
+			case fallbacks.Exists():
+				appendBeta(claudeServerSideFallbackBeta)
+			}
+		}
+		mode := strings.ToLower(strings.TrimSpace(gjson.GetBytes(body, "thinking.type").String()))
+		if mode == "disabled" || mode == "between_tools" {
 			baseBetas = withoutClaudeBeta(baseBetas, claudeThinkingDisplayUpdatesBeta)
+		}
+		if isAnthropicBase && gjson.GetBytes(body, "thinking.block_binding").IsObject() {
+			appendBeta(claudeThinkingBindingBeta)
 		}
 		if helps.IsClaudeSubagentRequest(incomingHeaders, body) &&
 			!helps.ClaudeSubagentRequests1h(incomingHeaders, body) {
@@ -2826,33 +3332,21 @@ func applyCloaking(
 	fingerprint := resolveClaudeFingerprintPolicy(cfg, auth, apiKey)
 	_, baseURL := claudeCreds(auth)
 	cchSigning := claudeCCHSigningEnabled(apiKey, fingerprint.ProfileClaudeCodeCLI, baseURL)
-	payload = checkClaudeSystemInstructionsWithSigningModeAt(
-		payload,
-		settings.strictMode,
-		cchSigning,
-		helps.DefaultClaudeVersion(cfg),
-		"cli",
-		getClaudeWorkloadFromContext(ctx),
-		claudeCodeCurrentTime(cfg, auth),
-		isExplicitPromptCacheMode(payload) || (len(explicitCacheMode) > 0 && explicitCacheMode[0]),
-		!policy.OAuth,
-	)
-	isProbeOrHelper := helps.IsClaudeProbeOrHelperRequest(payload)
-	if isClaudeOpus55Model(gjson.GetBytes(payload, "model").String()) &&
-		!isProbeOrHelper && !gjson.GetBytes(payload, "fallbacks").Exists() {
-		payload, _ = sjson.SetRawBytes(payload, "fallbacks", []byte(`[{"model":"claude-opus-4-8"}]`))
+	// The request that created the thread already supplied these instructions upstream.
+	if !cliproxyauth.IsClaudeThreadContinuation(ctx) {
+		payload = checkClaudeSystemInstructionsWithSigningModeAt(
+			payload,
+			settings.strictMode,
+			cchSigning,
+			helps.DefaultClaudeVersion(cfg),
+			"cli",
+			getClaudeWorkloadFromContext(ctx),
+			claudeCodeCurrentTime(cfg, auth),
+			isExplicitPromptCacheMode(payload) || (len(explicitCacheMode) > 0 && explicitCacheMode[0]),
+			!policy.OAuth,
+		)
 	}
-	if isClaudeFableModel(gjson.GetBytes(payload, "model").String()) &&
-		!isProbeOrHelper {
-		if !gjson.GetBytes(payload, "fallbacks").Exists() {
-			payload, _ = sjson.SetRawBytes(
-				payload,
-				"fallbacks",
-				[]byte(`[{"model":"claude-opus-5"}]`),
-			)
-		}
-	}
-	if !isProbeOrHelper {
+	if !helps.IsClaudeProbeOrHelperRequest(payload) {
 		payload = applyClaudeCloakThinkingDisplay(payload, false)
 	}
 	if !fingerprint.ProfileClaudeCodeCLI {
@@ -2878,13 +3372,16 @@ func applyCloaking(
 // prefix without adding the redundant tools marker that native Claude Code omits.
 // Each section injects independently and enforceCacheControlLimit applies the API cap.
 func ensureCacheControl(payload []byte, systemOwned bool) []byte {
+	payload, messageCached := materializeClaudeRootCacheControl(payload, systemOwned)
 	if !claudePayloadHasCacheableSystem(payload) {
 		payload = injectToolsCacheControl(payload)
 	}
 	if !systemOwned {
 		payload = injectSystemCacheControl(payload)
 	}
-	payload = injectMessagesCacheControl(payload)
+	if !messageCached {
+		payload = injectMessagesCacheControl(payload)
+	}
 	return payload
 }
 
@@ -2894,7 +3391,7 @@ func claudePayloadHasCacheableSystem(payload []byte) bool {
 	case !system.Exists():
 		return false
 	case system.IsArray():
-		return system.Get("#").Int() > 0
+		return claudeSystemCacheableIndex(system) >= 0
 	case system.Type == gjson.String:
 		return strings.TrimSpace(system.String()) != ""
 	default:
@@ -2926,55 +3423,83 @@ func shouldEnsureCacheControl(payload []byte, cloaked, confirmedClaudeCode bool)
 
 func countCacheControls(payload []byte) int {
 	count := 0
-
-	// Check system
-	system := gjson.GetBytes(payload, "system")
-	if system.IsArray() {
-		system.ForEach(
-			func(_, item gjson.Result) bool {
-				if item.Get("cache_control").Exists() {
-					count++
-				}
-				return true
-			},
-		)
-	}
-
-	// Check tools
-	tools := gjson.GetBytes(payload, "tools")
-	if tools.IsArray() {
-		tools.ForEach(
-			func(_, item gjson.Result) bool {
-				if item.Get("cache_control").Exists() {
-					count++
-				}
-				return true
-			},
-		)
-	}
-
-	// Check messages
-	messages := gjson.GetBytes(payload, "messages")
-	if messages.IsArray() {
-		messages.ForEach(
-			func(_, msg gjson.Result) bool {
-				content := msg.Get("content")
-				if content.IsArray() {
-					content.ForEach(
-						func(_, item gjson.Result) bool {
-							if item.Get("cache_control").Exists() {
-								count++
-							}
-							return true
-						},
-					)
-				}
-				return true
-			},
-		)
-	}
-
+	forEachClaudeCacheControlBlock(
+		payload, func(_ string, block gjson.Result) {
+			if claudeCacheMarker(block) {
+				count++
+			}
+		},
+	)
 	return count
+}
+
+func claudeCacheMarker(block gjson.Result) bool {
+	return block.Get("cache_control.type").Str == "ephemeral"
+}
+
+func claudeSystemCacheableIndex(system gjson.Result) int {
+	for i, block := range slices.Backward(system.Array()) {
+		if claudeCacheableSystemBlock(block) {
+			return i
+		}
+	}
+	return -1
+}
+
+func claudeCacheableSystemBlock(block gjson.Result) bool {
+	kind := block.Get("type").Str
+	return (kind == "text" || kind == "") && strings.TrimSpace(block.Get("text").Str) != ""
+}
+
+func claudeCacheableTool(tool gjson.Result) bool {
+	return tool.IsObject() && !tool.Get("defer_loading").Bool()
+}
+
+func materializeClaudeRootCacheControl(payload []byte, systemOwned bool) ([]byte, bool) {
+	root := gjson.GetBytes(payload, "cache_control")
+	if root.Get("type").Str != "ephemeral" {
+		return payload, false
+	}
+	path, block := claudeRollingCacheTarget(payload)
+	inMessages := path != ""
+	if path == "" && !systemOwned {
+		system := gjson.GetBytes(payload, "system")
+		if system.Type == gjson.String && strings.TrimSpace(system.Str) != "" {
+			path, block = "system", system
+		} else if system.IsArray() {
+			if index := claudeSystemCacheableIndex(system); index >= 0 {
+				path = fmt.Sprintf("system.%d", index)
+				block = system.Get(strconv.Itoa(index))
+			}
+		}
+	}
+	if path == "" {
+		tools := gjson.GetBytes(payload, "tools").Array()
+		for i, tool := range slices.Backward(tools) {
+			if claudeCacheableTool(tool) {
+				path, block = fmt.Sprintf("tools.%d", i), tool
+				break
+			}
+		}
+	}
+	if path == "" {
+		return payload, false
+	}
+	updated := payload
+	if existing := block.Get("cache_control"); !existing.Exists() || existing.Type == gjson.Null {
+		updated = setClaudeCacheControlAt(payload, path, block, root.Raw)
+		if bytes.Equal(payload, updated) {
+			return payload, false
+		}
+	} else if existing.Raw != root.Raw {
+		return payload, inMessages
+	}
+	withoutRoot, err := sjson.DeleteBytes(updated, "cache_control")
+	if err != nil {
+		log.Warnf("failed to remove Claude root cache_control: %v", err)
+		return payload, false
+	}
+	return withoutRoot, inMessages
 }
 
 const claudeCacheControlTTL1h = "1h"
@@ -2986,23 +3511,21 @@ func upgradeClaudeCacheControlTTL(payload []byte, ttl string) []byte {
 	forEachClaudeCacheControlBlock(
 		payload, func(path string, block gjson.Result) {
 			cacheControl := block.Get("cache_control")
-			if !cacheControl.IsObject() || cacheControl.Get("ttl").Exists() {
+			if !claudeCacheMarker(block) || cacheControl.Get("ttl").Exists() {
 				return
 			}
-			blockType := cacheControl.Get("type")
-			if blockType.Type != gjson.String {
-				return
-			}
-			upgraded := `{"type":` + marshalClaudeJSONString(
-				blockType.String(),
-			) + `,"ttl":` + marshalClaudeJSONString(
-				ttl,
+			var marker strings.Builder
+			marker.WriteString(`{"type":` + cacheControl.Get("type").Raw + `,"ttl":` + marshalClaudeJSONString(ttl))
+			cacheControl.ForEach(
+				func(key, value gjson.Result) bool {
+					if name := key.Str; name != "type" && name != "ttl" {
+						marker.WriteString("," + key.Raw + ":" + value.Raw)
+					}
+					return true
+				},
 			)
-			if scope := cacheControl.Get("scope"); scope.Exists() {
-				upgraded += `,"scope":` + scope.Raw
-			}
-			upgraded += "}"
-			if updated, err := sjson.SetRawBytes(payload, path+".cache_control", []byte(upgraded)); err == nil {
+			marker.WriteByte('}')
+			if updated, err := sjson.SetRawBytes(payload, path+".cache_control", []byte(marker.String())); err == nil {
 				payload = updated
 			}
 		},
@@ -3017,7 +3540,7 @@ func stripClaudeCacheControlTTL(payload []byte) []byte {
 	forEachClaudeCacheControlBlock(
 		payload, func(path string, block gjson.Result) {
 			cacheControl := block.Get("cache_control")
-			if !cacheControl.IsObject() || !cacheControl.Get("ttl").Exists() {
+			if !claudeCacheMarker(block) || !cacheControl.Get("ttl").Exists() {
 				return
 			}
 			if updated, err := sjson.DeleteBytes(payload, path+".cache_control.ttl"); err == nil {
@@ -3032,7 +3555,9 @@ func forEachClaudeCacheControlBlock(payload []byte, visit func(path string, bloc
 	if tools := gjson.GetBytes(payload, "tools"); tools.IsArray() {
 		tools.ForEach(
 			func(index, item gjson.Result) bool {
-				visit(fmt.Sprintf("tools.%d", int(index.Int())), item)
+				if claudeCacheableTool(item) {
+					visit(fmt.Sprintf("tools.%d", int(index.Int())), item)
+				}
 				return true
 			},
 		)
@@ -3040,7 +3565,9 @@ func forEachClaudeCacheControlBlock(payload []byte, visit func(path string, bloc
 	if system := gjson.GetBytes(payload, "system"); system.IsArray() {
 		system.ForEach(
 			func(index, item gjson.Result) bool {
-				visit(fmt.Sprintf("system.%d", int(index.Int())), item)
+				if claudeCacheableSystemBlock(item) {
+					visit(fmt.Sprintf("system.%d", int(index.Int())), item)
+				}
 				return true
 			},
 		)
@@ -3054,6 +3581,9 @@ func forEachClaudeCacheControlBlock(payload []byte, visit func(path string, bloc
 				}
 				content.ForEach(
 					func(itemIndex, item gjson.Result) bool {
+						if !claudeCacheableMessageBlock(item) {
+							return true
+						}
 						visit(
 							fmt.Sprintf("messages.%d.content.%d", int(messageIndex.Int()), int(itemIndex.Int())),
 							item,
@@ -3082,78 +3612,23 @@ func normalizeCacheControlTTL(payload []byte) []byte {
 	if len(payload) == 0 || !gjson.ValidBytes(payload) {
 		return payload
 	}
-
-	original := payload
 	seen5m := false
-	modified := false
-
-	processBlock := func(path string, obj gjson.Result) {
-		cc := obj.Get("cache_control")
-		if !cc.Exists() {
-			return
-		}
-		if !cc.IsObject() {
-			seen5m = true
-			return
-		}
-		ttl := cc.Get("ttl")
-		if ttl.Type != gjson.String || ttl.String() != "1h" {
-			seen5m = true
-			return
-		}
-		if !seen5m {
-			return
-		}
-		updated, errDel := sjson.DeleteBytes(payload, path+".cache_control.ttl")
-		if errDel != nil {
-			return
-		}
-		payload = updated
-		modified = true
-	}
-
-	tools := gjson.GetBytes(payload, "tools")
-	if tools.IsArray() {
-		tools.ForEach(
-			func(idx, item gjson.Result) bool {
-				processBlock(fmt.Sprintf("tools.%d", int(idx.Int())), item)
-				return true
-			},
-		)
-	}
-
-	system := gjson.GetBytes(payload, "system")
-	if system.IsArray() {
-		system.ForEach(
-			func(idx, item gjson.Result) bool {
-				processBlock(fmt.Sprintf("system.%d", int(idx.Int())), item)
-				return true
-			},
-		)
-	}
-
-	messages := gjson.GetBytes(payload, "messages")
-	if messages.IsArray() {
-		messages.ForEach(
-			func(msgIdx, msg gjson.Result) bool {
-				content := msg.Get("content")
-				if !content.IsArray() {
-					return true
+	forEachClaudeCacheControlBlock(
+		payload, func(path string, block gjson.Result) {
+			if !claudeCacheMarker(block) {
+				return
+			}
+			if block.Get("cache_control.ttl").Str != claudeCacheControlTTL1h {
+				seen5m = true
+				return
+			}
+			if seen5m {
+				if updated, err := sjson.DeleteBytes(payload, path+".cache_control.ttl"); err == nil {
+					payload = updated
 				}
-				content.ForEach(
-					func(itemIdx, item gjson.Result) bool {
-						processBlock(fmt.Sprintf("messages.%d.content.%d", int(msgIdx.Int()), int(itemIdx.Int())), item)
-						return true
-					},
-				)
-				return true
-			},
-		)
-	}
-
-	if !modified {
-		return original
-	}
+			}
+		},
+	)
 	return payload
 }
 
@@ -3183,6 +3658,9 @@ func enforceCacheControlLimit(payload []byte, maxBlocks int) []byte {
 		maxBlocks--
 	}
 
+	if claudeCacheMarker(gjson.ParseBytes(payload)) && maxBlocks > 0 {
+		maxBlocks--
+	}
 	total := countCacheControls(payload)
 	if total <= maxBlocks {
 		return payload
@@ -3195,7 +3673,7 @@ func enforceCacheControlLimit(payload []byte, maxBlocks int) []byte {
 		lastIdx := -1
 		system.ForEach(
 			func(idx, item gjson.Result) bool {
-				if item.Get("cache_control").Exists() {
+				if claudeCacheableSystemBlock(item) && claudeCacheMarker(item) {
 					lastIdx = int(idx.Int())
 				}
 				return true
@@ -3208,7 +3686,7 @@ func enforceCacheControlLimit(payload []byte, maxBlocks int) []byte {
 						return false
 					}
 					i := int(idx.Int())
-					if i == lastIdx || !item.Get("cache_control").Exists() {
+					if i == lastIdx || !(claudeCacheableSystemBlock(item) && claudeCacheMarker(item)) {
 						return true
 					}
 					updated, errDel := sjson.DeleteBytes(payload, fmt.Sprintf("system.%d.cache_control", i))
@@ -3231,7 +3709,7 @@ func enforceCacheControlLimit(payload []byte, maxBlocks int) []byte {
 		lastIdx := -1
 		tools.ForEach(
 			func(idx, item gjson.Result) bool {
-				if item.Get("cache_control").Exists() {
+				if claudeCacheableTool(item) && claudeCacheMarker(item) {
 					lastIdx = int(idx.Int())
 				}
 				return true
@@ -3244,7 +3722,7 @@ func enforceCacheControlLimit(payload []byte, maxBlocks int) []byte {
 						return false
 					}
 					i := int(idx.Int())
-					if i == lastIdx || !item.Get("cache_control").Exists() {
+					if i == lastIdx || !(claudeCacheableTool(item) && claudeCacheMarker(item)) {
 						return true
 					}
 					updated, errDel := sjson.DeleteBytes(payload, fmt.Sprintf("tools.%d.cache_control", i))
@@ -3278,7 +3756,7 @@ func enforceCacheControlLimit(payload []byte, maxBlocks int) []byte {
 						if excess <= 0 {
 							return false
 						}
-						if !item.Get("cache_control").Exists() {
+						if !(claudeCacheableMessageBlock(item) && claudeCacheMarker(item)) {
 							return true
 						}
 						path := fmt.Sprintf(
@@ -3308,7 +3786,7 @@ func enforceCacheControlLimit(payload []byte, maxBlocks int) []byte {
 				if excess <= 0 {
 					return false
 				}
-				if !item.Get("cache_control").Exists() {
+				if !(claudeCacheableSystemBlock(item) && claudeCacheMarker(item)) {
 					return true
 				}
 				updated, errDel := sjson.DeleteBytes(payload, fmt.Sprintf("system.%d.cache_control", int(idx.Int())))
@@ -3332,7 +3810,7 @@ func enforceCacheControlLimit(payload []byte, maxBlocks int) []byte {
 				if excess <= 0 {
 					return false
 				}
-				if !item.Get("cache_control").Exists() {
+				if !(claudeCacheableTool(item) && claudeCacheMarker(item)) {
 					return true
 				}
 				updated, errDel := sjson.DeleteBytes(payload, fmt.Sprintf("tools.%d.cache_control", int(idx.Int())))
@@ -3354,109 +3832,81 @@ func enforceCacheControlLimit(payload []byte, maxBlocks int) []byte {
 // eligible unless their final array block is thinking-like. Internal system turns
 // are skipped, except for the native final-system string special case.
 func injectMessagesCacheControl(payload []byte) []byte {
-	messages := gjson.GetBytes(payload, "messages")
-	if !messages.Exists() || !messages.IsArray() {
+	path, content := claudeRollingCacheTarget(payload)
+	messagePath, _, _ := strings.Cut(path, ".content")
+	if path == "" || messageContentHasCacheControl(gjson.GetBytes(payload, messagePath+".content")) {
 		return payload
 	}
-
-	lastMessageIndex := int(messages.Get("#").Int()) - 1
-	lastEligibleIndex := -1
-	messages.ForEach(
-		func(index, message gjson.Result) bool {
-			if role := message.Get("role").String(); role != "user" && role != "assistant" {
-				return true
-			}
-			if claudeMessageEligibleForRollingCache(message) {
-				lastEligibleIndex = int(index.Int())
-			}
-			return true
-		},
-	)
-
-	if lastEligibleIndex >= 0 {
-		finalMessage := messages.Get(fmt.Sprintf("%d", lastMessageIndex))
-		finalContent := finalMessage.Get("content")
-		if finalMessage.Get("role").String() == "system" &&
-			finalContent.Type == gjson.String &&
-			strings.TrimSpace(finalContent.String()) != "" {
-			return injectClaudeFinalSystemCacheControl(
-				payload,
-				lastMessageIndex,
-				finalContent.String(),
-			)
-		}
-	}
-	if lastEligibleIndex < 0 {
-		return payload
-	}
-
-	contentPath := fmt.Sprintf("messages.%d.content", lastEligibleIndex)
-	content := gjson.GetBytes(payload, contentPath)
-	if messageContentHasCacheControl(content) {
-		return payload
-	}
-
-	cacheControl := map[string]string{"type": "ephemeral"}
-	if content.IsArray() {
-		contentCount := int(content.Get("#").Int())
-		if contentCount > 0 {
-			cacheControlPath := fmt.Sprintf(
-				"messages.%d.content.%d.cache_control",
-				lastEligibleIndex,
-				contentCount-1,
-			)
-			result, err := sjson.SetBytes(payload, cacheControlPath, cacheControl)
-			if err != nil {
-				log.Warnf("failed to inject cache_control into messages: %v", err)
-				return payload
-			}
-			payload = result
-		}
-	} else if content.Type == gjson.String {
-		newContent := "[" + buildClaudeTextBlock(content.String(), cacheControl) + "]"
-		result, err := sjson.SetRawBytes(payload, contentPath, []byte(newContent))
-		if err != nil {
-			log.Warnf("failed to inject cache_control into message string content: %v", err)
-			return payload
-		}
-		payload = result
-	}
-
-	return payload
+	return setClaudeCacheControlAt(payload, path, content, `{"type":"ephemeral"}`)
 }
 
-func claudeMessageEligibleForRollingCache(message gjson.Result) bool {
-	content := message.Get("content")
-	if content.Type == gjson.String {
-		return true
+func claudeRollingCacheTarget(payload []byte) (string, gjson.Result) {
+	messages := gjson.GetBytes(payload, "messages").Array()
+	for index, message := range slices.Backward(messages) {
+		content := message.Get("content")
+		role := message.Get("role").Str
+		if role != "user" && role != "assistant" {
+			continue
+		}
+		contentPath := fmt.Sprintf("messages.%d.content", index)
+		var target string
+		var block gjson.Result
+		switch {
+		case content.Type == gjson.String && strings.TrimSpace(content.Str) != "":
+			target, block = contentPath, content
+		case content.IsArray():
+			for i, item := range slices.Backward(content.Array()) {
+				kind := item.Get("type").Str
+				if role == "assistant" && (kind == "thinking" || kind == "redacted_thinking") {
+					break
+				}
+				if claudeCacheableMessageBlock(item) {
+					target, block = fmt.Sprintf("%s.%d", contentPath, i), item
+					break
+				}
+			}
+		}
+		if target != "" {
+			last := messages[len(messages)-1]
+			trailing := last.Get("content")
+			if last.Get("role").Str == "system" && trailing.Type == gjson.String &&
+				strings.TrimSpace(trailing.Str) != "" {
+				return fmt.Sprintf("messages.%d.content", len(messages)-1), trailing
+			}
+			return target, block
+		}
 	}
-	if !content.IsArray() || content.Get("#").Int() == 0 {
+	return "", gjson.Result{}
+}
+
+func claudeCacheableMessageBlock(block gjson.Result) bool {
+	if !block.IsObject() {
 		return false
 	}
-	if message.Get("role").String() != "assistant" {
-		return true
-	}
-	lastBlock := content.Get(fmt.Sprintf("%d", content.Get("#").Int()-1))
-	switch lastBlock.Get("type").String() {
+	switch block.Get("type").Str {
 	case "thinking", "redacted_thinking":
 		return false
+	case "text":
+		return strings.TrimSpace(block.Get("text").Str) != ""
 	default:
 		return true
 	}
 }
 
-func injectClaudeFinalSystemCacheControl(payload []byte, messageIndex int, text string) []byte {
-	contentPath := fmt.Sprintf("messages.%d.content", messageIndex)
-	newContent := "[" + buildClaudeTextBlock(
-		text,
-		map[string]string{"type": "ephemeral"},
-	) + "]"
-	result, err := sjson.SetRawBytes(payload, contentPath, []byte(newContent))
+func setClaudeCacheControlAt(payload []byte, path string, block gjson.Result, raw string) []byte {
+	var updated []byte
+	var err error
+	if block.Type == gjson.String {
+		content := "[" + (claudeForwardedSystemBlock{cacheControl: raw}).textBlock(block.Str, nil) + "]"
+		updated, err = sjson.SetRawBytes(payload, path, []byte(content))
+	} else {
+		updated, err = sjson.SetRawBytes(payload, path+".cache_control", []byte(raw))
+	}
 	if err != nil {
-		log.Warnf("failed to inject cache_control into trailing system message: %v", err)
+		log.Warnf("failed to place Claude cache_control: %v", err)
 		return payload
 	}
-	return result
+	return updated
 }
 
 func messageContentHasCacheControl(content gjson.Result) bool {
@@ -3466,7 +3916,7 @@ func messageContentHasCacheControl(content gjson.Result) bool {
 	found := false
 	content.ForEach(
 		func(_, item gjson.Result) bool {
-			if item.Get("cache_control").Exists() {
+			if claudeCacheableMessageBlock(item) && claudeCacheMarker(item) {
 				found = true
 				return false
 			}
@@ -3490,13 +3940,14 @@ func injectToolsCacheControl(payload []byte) []byte {
 	lastEligibleToolIndex := -1
 	tools.ForEach(
 		func(index, tool gjson.Result) bool {
-			if tool.Get("cache_control").Exists() {
+			if !claudeCacheableTool(tool) {
+				return true
+			}
+			if claudeCacheMarker(tool) {
 				hasCacheControlInTools = true
 				return false
 			}
-			if !tool.Get("defer_loading").Bool() {
-				lastEligibleToolIndex = int(index.Int())
-			}
+			lastEligibleToolIndex = int(index.Int())
 			return true
 		},
 	)
@@ -3524,8 +3975,8 @@ func injectSystemCacheControl(payload []byte) []byte {
 	}
 
 	if system.IsArray() {
-		count := int(system.Get("#").Int())
-		if count == 0 {
+		lastIndex := claudeSystemCacheableIndex(system)
+		if lastIndex < 0 {
 			return payload
 		}
 
@@ -3533,7 +3984,7 @@ func injectSystemCacheControl(payload []byte) []byte {
 		hasCacheControlInSystem := false
 		system.ForEach(
 			func(_, item gjson.Result) bool {
-				if item.Get("cache_control").Exists() {
+				if claudeCacheableSystemBlock(item) && claudeCacheMarker(item) {
 					hasCacheControlInSystem = true
 					return false
 				}
@@ -3545,14 +3996,14 @@ func injectSystemCacheControl(payload []byte) []byte {
 		}
 
 		// Add cache_control to the last system element
-		lastSystemPath := fmt.Sprintf("system.%d.cache_control", count-1)
+		lastSystemPath := fmt.Sprintf("system.%d.cache_control", lastIndex)
 		result, err := sjson.SetBytes(payload, lastSystemPath, map[string]string{"type": "ephemeral"})
 		if err != nil {
 			log.Warnf("failed to inject cache_control into system array: %v", err)
 			return payload
 		}
 		payload = result
-	} else if system.Type == gjson.String {
+	} else if system.Type == gjson.String && strings.TrimSpace(system.Str) != "" {
 		if strings.TrimSpace(system.String()) == "" {
 			return payload
 		}

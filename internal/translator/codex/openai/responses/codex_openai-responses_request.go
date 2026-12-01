@@ -26,17 +26,20 @@ func ConvertOpenAIResponsesRequestToCodex(_ string, inputRawJSON []byte, _ bool)
 
 	rawJSON = setCodexRequiredBool(rawJSON, "stream", true)
 	rawJSON = setCodexRequiredBool(rawJSON, "store", false)
-	rawJSON = setCodexRequiredBool(rawJSON, "parallel_tool_calls", true)
+	if gjson.GetBytes(rawJSON, "parallel_tool_calls").Type != gjson.False {
+		rawJSON = setCodexRequiredBool(rawJSON, "parallel_tool_calls", true)
+	}
 	rawJSON = setCodexRequiredInclude(rawJSON)
 
-	// Codex Responses rejects token limit fields, so strip them out before forwarding.
-	rawJSON = deleteCodexRequestFields(
-		rawJSON,
-		"max_output_tokens",
-		"max_completion_tokens",
-		"temperature",
-		"top_p",
-	)
+	// An explicit Responses limit takes precedence over the legacy request fields.
+	if limit := gjson.GetBytes(rawJSON, "max_output_tokens"); limit.Type == gjson.Null {
+		if legacy := translatorcommon.CodexOutputTokenLimit(
+			gjson.GetBytes(rawJSON, "max_completion_tokens"), gjson.GetBytes(rawJSON, "max_tokens"),
+		); legacy != "" {
+			rawJSON, _ = sjson.SetRawBytes(rawJSON, "max_output_tokens", []byte(legacy))
+		}
+	}
+	rawJSON = deleteCodexRequestFields(rawJSON, "max_completion_tokens", "max_tokens", "temperature", "top_p")
 	rawJSON = translatorcommon.NormalizeCodexStreamOptions(rawJSON)
 	if serviceTier := gjson.GetBytes(rawJSON, "service_tier"); serviceTier.Exists() {
 		tier := strings.ToLower(strings.TrimSpace(serviceTier.String()))

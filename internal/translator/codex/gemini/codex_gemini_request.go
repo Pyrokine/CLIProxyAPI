@@ -117,10 +117,11 @@ func convertGeminiRequestToCodexChecked(modelName string, inputRawJSON []byte, _
 		items := contents.Array()
 		for i := range items {
 			item := items[i]
-			role := item.Get("role").String()
-			if role == "model" {
+			role := translatorcommon.GeminiContentRole(item)
+			switch role {
+			case "model":
 				role = "assistant"
-			} else if role == "" {
+			case "function", "tool":
 				role = "user"
 			}
 			sendable := 0
@@ -171,7 +172,7 @@ func convertGeminiRequestToCodexChecked(modelName string, inputRawJSON []byte, _
 				}
 
 				// function call from model
-				if fc := p.Get("functionCall"); fc.Exists() {
+				if fc := translatorcommon.GeminiFunctionCall(p); fc.IsObject() && role == "assistant" {
 					fn := []byte(`{"type":"function_call"}`)
 					functionName := fc.Get("name").String()
 					providerName := functionName
@@ -196,7 +197,7 @@ func convertGeminiRequestToCodexChecked(modelName string, inputRawJSON []byte, _
 				}
 
 				// function response from user
-				if fr := p.Get("functionResponse"); fr.Exists() {
+				if fr := translatorcommon.GeminiFunctionResponse(p); fr.IsObject() {
 					fno := []byte(`{"type":"function_call_output"}`)
 					// Prefer a string result if present; otherwise embed the raw response as a string
 					if res := fr.Get("response.result"); res.Exists() {
@@ -251,10 +252,10 @@ func convertGeminiRequestToCodexChecked(modelName string, inputRawJSON []byte, _
 					tool, _ = sjson.SetBytes(tool, "description", v.String())
 				}
 				if prm := fn.Get("parameters"); prm.Exists() {
-					cleaned := cleanGeminiCodexToolParameters(prm)
+					cleaned := cleanGeminiCodexToolParameters(prm, true)
 					tool, _ = sjson.SetRawBytes(tool, "parameters", cleaned)
 				} else if prm = fn.Get("parametersJsonSchema"); prm.Exists() {
-					cleaned := cleanGeminiCodexToolParameters(prm)
+					cleaned := cleanGeminiCodexToolParameters(prm, false)
 					tool, _ = sjson.SetRawBytes(tool, "parameters", cleaned)
 				}
 				tool, _ = sjson.SetBytes(tool, "strict", false)
@@ -274,39 +275,48 @@ func convertGeminiRequestToCodexChecked(modelName string, inputRawJSON []byte, _
 	}
 	out = setCodexToolChoiceFromGeminiToolConfig(out, config)
 
-	// Convert Gemini thinkingConfig to Codex reasoning.effort.
-	// Note: Google official Python SDK sends snake_case fields (thinking_level/thinking_budget).
-	effortSet := false
-	if genConfig := root.Get("generationConfig"); genConfig.Exists() {
-		if thinkingConfig := genConfig.Get("thinkingConfig"); thinkingConfig.Exists() && thinkingConfig.IsObject() {
-			thinkingLevel := thinkingConfig.Get("thinkingLevel")
-			if !thinkingLevel.Exists() {
-				thinkingLevel = thinkingConfig.Get("thinking_level")
+	genConfig := root.Get("generationConfig")
+	if !genConfig.Exists() {
+		genConfig = root.Get("generation_config")
+	}
+	if limit := translatorcommon.CodexOutputTokenLimit(
+		genConfig.Get("maxOutputTokens"), genConfig.Get("max_output_tokens"),
+		root.Get("maxOutputTokens"), root.Get("max_output_tokens"), root.Get("max_tokens"),
+	); limit != "" {
+		out, _ = sjson.SetRawBytes(out, "max_output_tokens", []byte(limit))
+	}
+
+	// The Python SDK can place thinking_level directly in generation_config.
+	effort := "medium"
+	level := genConfig.Get("thinkingLevel")
+	if !level.Exists() {
+		level = genConfig.Get("thinking_level")
+	}
+	if !level.Exists() {
+		thinkingConfig := genConfig.Get("thinkingConfig")
+		if !thinkingConfig.Exists() {
+			thinkingConfig = genConfig.Get("thinking_config")
+		}
+		level = thinkingConfig.Get("thinkingLevel")
+		if !level.Exists() {
+			level = thinkingConfig.Get("thinking_level")
+		}
+		if !level.Exists() {
+			budget := thinkingConfig.Get("thinkingBudget")
+			if !budget.Exists() {
+				budget = thinkingConfig.Get("thinking_budget")
 			}
-			if thinkingLevel.Exists() {
-				effort := strings.ToLower(strings.TrimSpace(thinkingLevel.String()))
-				if effort != "" {
-					out, _ = sjson.SetBytes(out, "reasoning.effort", effort)
-					effortSet = true
-				}
-			} else {
-				thinkingBudget := thinkingConfig.Get("thinkingBudget")
-				if !thinkingBudget.Exists() {
-					thinkingBudget = thinkingConfig.Get("thinking_budget")
-				}
-				if thinkingBudget.Exists() {
-					if effort, ok := thinking.ConvertBudgetToLevel(int(thinkingBudget.Int())); ok {
-						out, _ = sjson.SetBytes(out, "reasoning.effort", effort)
-						effortSet = true
-					}
+			if budget.Exists() {
+				if configured, ok := thinking.ConvertBudgetToLevel(int(budget.Int())); ok {
+					effort = configured
 				}
 			}
 		}
 	}
-	if !effortSet {
-		// No thinking config, set default effort
-		out, _ = sjson.SetBytes(out, "reasoning.effort", "medium")
+	if configured := strings.ToLower(strings.TrimSpace(level.String())); configured != "" {
+		effort = configured
 	}
+	out, _ = sjson.SetBytes(out, "reasoning.effort", effort)
 	out, _ = sjson.SetBytes(out, "stream", true)
 	out, _ = sjson.SetBytes(out, "store", false)
 	out, _ = sjson.SetBytes(out, "include", []string{"reasoning.encrypted_content"})
@@ -434,8 +444,8 @@ func setCodexToolChoiceFromGeminiToolConfig(out []byte, functionCallingConfig gj
 	return out
 }
 
-func cleanGeminiCodexToolParameters(parameters gjson.Result) []byte {
-	cleaned := []byte(parameters.Raw)
+func cleanGeminiCodexToolParameters(parameters gjson.Result, proto bool) []byte {
+	cleaned := translatorcommon.NormalizeGeminiSchema(parameters, proto)
 	if parameters.Get("$schema").Exists() {
 		cleaned, _ = sjson.DeleteBytes(cleaned, "$schema")
 	}

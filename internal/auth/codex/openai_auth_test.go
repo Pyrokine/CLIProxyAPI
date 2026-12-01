@@ -37,7 +37,8 @@ func TestRefreshTokensDetachedRequestHasTimeout(t *testing.T) {
 		},
 	}
 	started := time.Now()
-	_, errRefresh := auth.refreshTokens(context.Background(), "timeout-refresh-token")
+	ctx := WithRefreshJournal(t.Context(), &memoryRefreshJournal{entries: make(map[string][]byte)})
+	_, errRefresh := auth.refreshTokens(ctx, "timeout-refresh-token")
 	if !errors.Is(errRefresh, context.DeadlineExceeded) {
 		t.Fatalf("RefreshTokens() error = %v", errRefresh)
 	}

@@ -95,6 +95,26 @@ func TestSanitizeCodexInputItemIDsNormalizesResponseItemIDs(t *testing.T) {
 	}
 }
 
+func TestSanitizeCodexInputItemIDsKeepsNativeSearchIDsDistinct(t *testing.T) {
+	body := []byte(`{"input":[{"type":"tool_search_call","id":"term","call_id":"client"},` +
+		`{"type":"tool_search_call","id":"ts_term"},{"type":"tool_search_call","id":"tsc_term"},` +
+		`{"type":"tool_search_call","id":"ts_unique"},{"type":"tool_search_call","id":""}]}`)
+	if got := SanitizeCodexInputItemIDs(body); string(got) != string(body) {
+		t.Fatalf("compatibility search IDs changed: %s", got)
+	}
+	got := SanitizeCodexInputItemIDs(body, true)
+	items := gjson.GetBytes(got, "input").Array()
+	a, b, preserved := items[0].Get("id").Str, items[1].Get("id").Str, items[2].Get("id").Str
+	if a == b || a == preserved || b == preserved || !strings.HasPrefix(a, "tsc_") || !strings.HasPrefix(b, "tsc_") ||
+		preserved != "tsc_term" || items[3].Get("id").Str != "tsc_unique" || items[4].Get("id").Str != "" ||
+		items[0].Get("call_id").Str != "client" {
+		t.Fatalf("unexpected native tool search IDs: %s", got)
+	}
+	if again := SanitizeCodexInputItemIDs(got, true); string(again) != string(got) {
+		t.Fatalf("normalized native IDs changed: %s", again)
+	}
+}
+
 func TestSanitizeCodexInputItemIDsAvoidsNormalizationCollisions(t *testing.T) {
 	for _, testCase := range []struct {
 		name     string
@@ -323,6 +343,35 @@ func TestSanitizeCodexInputItemIDsAvoidsExistingIDCollision(t *testing.T) {
 	}
 	if actual := gjson.GetBytes(second, "input.0.id").String(); actual != shortened {
 		t.Fatalf("collision resolution is not deterministic: first=%q second=%q", shortened, actual)
+	}
+}
+
+func TestSanitizeCodexInputItemIDsRepairsNonportableIDs(t *testing.T) {
+	body := []byte(`{"input":[` +
+		`{"type":"function_call","id":"fc_a/界","call_id":"pair/+"},` +
+		`{"type":"function_call_output","id":"out+界","call_id":"pair/+"},` +
+		`{"type":"function_call","id":"fc_a+界"},` +
+		`{"type":"function_call","id":"fc_a__"},` +
+		`{"type":"message","id":"msg_+/` + strings.Repeat("界", 70) + `"},` +
+		`{"type":"reasoning","id":"rs_opaque+/","encrypted_content":"opaque"},` +
+		`{"type":"item_reference","id":"fc_a/界"}]}`)
+	fixed := SanitizeCodexInputItemIDs(body)
+	items := gjson.GetBytes(fixed, "input").Array()
+	seen := make(map[string]bool)
+	for _, item := range items[:5] {
+		id := item.Get("id").String()
+		if !portableToolCallID(id) || len(id) > 64 || seen[id] {
+			t.Fatalf("invalid or repeated normalized ID %q", id)
+		}
+		seen[id] = true
+	}
+	if items[0].Get("call_id").String() != "pair/+" || items[1].Get("call_id").String() != "pair/+" ||
+		items[3].Get("id").String() != "fc_a__" || items[5].Get("id").String() != "rs_opaque+/" ||
+		items[6].Get("id").String() != "fc_a/界" {
+		t.Fatalf("normalization changed an existing ID or call association: %s", fixed)
+	}
+	if got := SanitizeCodexInputItemIDs(fixed); string(got) != string(fixed) {
+		t.Fatalf("normalization was not idempotent: %s", got)
 	}
 }
 

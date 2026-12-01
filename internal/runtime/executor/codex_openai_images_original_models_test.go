@@ -133,14 +133,17 @@ func TestCodexExecutorDirectOpenAIImage25Models(t *testing.T) {
 }
 
 func TestCodexDirectImageReadFailurePreservesObservedUsage(t *testing.T) {
-	const wire = "data: " + `{"type":"image_generation.completed","b64_json":"AA==",` +
-		`"usage":{"input_tokens":7,"output_tokens":5,"total_tokens":12}}` + "\n\n"
+	const fragment = `data: {"type":"response.completed","response":{"model":"unframed-model"}}`
+	const wire = "invalid\n\n" + `data: {"type":"image_generation.completed","b64_json":"AA==",` + "\n" +
+		"data: " + `"usage":{"input_tokens":7,"output_tokens":5,"total_tokens":12}}` + "\n\n"
 	for _, readErr := range []error{io.EOF, io.ErrUnexpectedEOF} {
 		t.Run(
 			readErr.Error(), func(t *testing.T) {
 				capture := newCodexContractUsageCapture(t)
 				body := &auditImageBody{
-					Reader: &auditImageFinalRead{payload: []byte(wire), err: readErr},
+					Reader: io.MultiReader(
+						strings.NewReader(fragment), &auditImageFinalRead{payload: []byte(wire), err: readErr},
+					),
 					closed: make(chan struct{}),
 				}
 				ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
@@ -176,12 +179,13 @@ func TestCodexDirectImageReadFailurePreservesObservedUsage(t *testing.T) {
 						streamErr = chunk.Err
 					}
 				}
-				if payload.String() != wire || (readErr == io.EOF && streamErr != nil) ||
+				if payload.String() != fragment+wire || (readErr == io.EOF && streamErr != nil) ||
 					(readErr != io.EOF && !errors.Is(streamErr, readErr)) {
 					t.Fatalf("payload=%q error=%v read-error=%v", payload.String(), streamErr, readErr)
 				}
 				record := capture.next(t)
-				if record.Model != "gpt-image-1.5" || record.Failed != (readErr != io.EOF) ||
+				if record.Model != "gpt-image-1.5" || record.ResponseModel != "" ||
+					record.Failed != (readErr != io.EOF) ||
 					record.Detail.InputTokens !=
 						7 ||
 					record.Detail.OutputTokens !=

@@ -137,6 +137,51 @@ func TestRefreshTokensWithRetryDoesNotReplayAmbiguousFailure(t *testing.T) {
 	}
 }
 
+func TestRefreshTokensRecognizesStructuredExpiry(t *testing.T) {
+	for _, tt := range []struct {
+		name, body, wantCode string
+	}{
+		{
+			"OAuth description",
+			`{"error":"invalid_grant","error_description":"Refresh token expired","echo":"synthetic-refresh-value"}`,
+			claudeRefreshExpiredCode,
+		},
+		{
+			"explicit code", `{"error":"refresh_token_expired","echo":"synthetic-refresh-value"}`,
+			claudeRefreshExpiredCode,
+		},
+		{"ordinary invalid grant", `{"error":"invalid_grant","error_description":"Refresh token no longer valid"}`, ""},
+		{"unstructured", `refresh_token_expired`, ""},
+	} {
+		t.Run(
+			tt.name, func(t *testing.T) {
+				calls := 0
+				auth := &Auth{
+					httpClient: &http.Client{
+						Transport: roundTripFunc(
+							func(r *http.Request) (*http.Response, error) {
+								calls++
+								return &http.Response{
+									StatusCode: http.StatusBadRequest, Request: r,
+									Body: io.NopCloser(strings.NewReader(tt.body)),
+								}, nil
+							},
+						),
+					},
+				}
+				_, err := auth.RefreshTokensWithRetry(t.Context(), "synthetic-refresh-value", 3)
+				var coded interface{ OAuthRefreshTerminalCode() string }
+				if calls != 1 || !errors.As(err, &coded) || coded.OAuthRefreshTerminalCode() != tt.wantCode {
+					t.Fatalf("refresh calls=%d, error=%v, want terminal code %q", calls, err, tt.wantCode)
+				}
+				if tt.wantCode != "" && strings.Contains(err.Error(), "synthetic-refresh-value") {
+					t.Fatal("recognized expiry exposed the provider response")
+				}
+			},
+		)
+	}
+}
+
 func TestRefreshTokensDeduplicatesConcurrentRefresh(t *testing.T) {
 	resetClaudeRefreshState()
 	defer resetClaudeRefreshState()

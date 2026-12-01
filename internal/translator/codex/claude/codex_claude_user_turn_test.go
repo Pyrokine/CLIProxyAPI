@@ -104,7 +104,7 @@ func TestClaudeToCodexEmptiedImageTurnIsRejected(t *testing.T) {
 				) || unsupported.Type != "image" || unsupported.StatusCode() != 400 || len(envelope.Body) != 0 {
 					t.Fatalf("envelope error = %v, body = %s", envelope.Err, envelope.Body)
 				}
-				body, err := ConvertClaudeRequestToCodexWithCompatReturningError(
+				body, err := convertClaudeRequestToCodexWithCompatReturningError(
 					"compat-fixture",
 					payload,
 					false,

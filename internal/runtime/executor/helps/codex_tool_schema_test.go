@@ -33,7 +33,7 @@ func TestNormalizeCodexToolSchemasComplexUnionPreservesLiteralPropertyNames(t *t
 		}]
 	}`)
 
-	output := NormalizeCodexToolSchemas(input)
+	output := NormalizeCodexToolSchemas(input, true)
 	var decoded struct {
 		Tools []struct {
 			Parameters struct {
@@ -89,7 +89,7 @@ func TestNormalizeCodexToolSchemasPreservesAmbiguousUnions(t *testing.T) {
 			test.name, func(t *testing.T) {
 				input := []byte(`{"tools":[{"type":"function","name":"f","parameters":{"type":"object",` +
 					`"properties":{"value":` + test.property + `}}}]}`)
-				output := NormalizeCodexToolSchemas(input)
+				output := NormalizeCodexToolSchemas(input, true)
 				if !gjson.GetBytes(output, "tools.0.parameters.properties.value.oneOf").Exists() {
 					t.Fatalf("ambiguous oneOf was changed: %s", output)
 				}
@@ -102,7 +102,7 @@ func TestNormalizeCodexToolSchemasPreservesLargeIntegerPrecision(t *testing.T) {
 	input := []byte(`{"tools":[{"type":"custom","name":"f","parameters":{"type":"object","properties":{` +
 		`"value":{"oneOf":[{"const":90071992547409931234567890},{"const":2},{"const":3},{"const":4},` +
 		`{"const":5},{"const":6},{"const":7},{"const":8}]}}}}]}`)
-	output := NormalizeCodexToolSchemas(input)
+	output := NormalizeCodexToolSchemas(input, true)
 	if !bytes.Contains(output, []byte("90071992547409931234567890")) {
 		t.Fatalf("large integer precision was lost: %s", output)
 	}
@@ -111,6 +111,42 @@ func TestNormalizeCodexToolSchemasPreservesLargeIntegerPrecision(t *testing.T) {
 	}
 	if got := len(gjson.GetBytes(output, "tools.0.parameters.properties.value.enum").Array()); got != 8 {
 		t.Fatalf("enum length = %d, want 8", got)
+	}
+}
+
+func TestNormalizeCodexToolSchemasRemovesOnlyUnrepresentableBounds(t *testing.T) {
+	body := []byte(
+		`{"tools":[{"type":"namespace","name":"tools","tools":[{"type":"function","name":"query","parameters":{` +
+			`"type":"object","properties":{"results":{"type":"array","uniqueItems":true,"minItems":1,` +
+			`"items":{"type":"integer","minimum":-9223372036854775808,"maximum":9223372036854775807,` +
+			`"exclusiveMinimum":-9223372036854775809,"exclusiveMaximum":9.223372036854775808e18}},` +
+			`"decimal":{"type":"number","maximum":9223372036854775807.5,"minimum":0e999999999999999999999},` +
+			`"huge":{"maximum":1e999999999999999999999},` +
+			(`"opaque":{"default":{"uniqueItems":true,"maximum":9223372036854775808},"enum":[9223372036854775808]` +
+				`}}}}]}]}`),
+	)
+	if actual := NormalizeCodexToolSchemas(body, false); !bytes.Equal(actual, body) {
+		t.Fatalf("changed constraints outside the Codex backend: %s", actual)
+	}
+	fixed := NormalizeCodexToolSchemas(body, true)
+	properties := gjson.GetBytes(fixed, "tools.0.tools.0.parameters.properties")
+	for _, path := range []string{
+		"results.uniqueItems", "results.items.exclusiveMinimum", "results.items.exclusiveMaximum", "huge.maximum",
+	} {
+		if properties.Get(path).Exists() {
+			t.Errorf("unsupported keyword survived at %s", path)
+		}
+	}
+	for path, want := range map[string]string{
+		"results.minItems": "1", "results.items.minimum": "-9223372036854775808",
+		"results.items.maximum": "9223372036854775807",
+		"decimal.maximum":       "9223372036854775807.5", "decimal.minimum": "0e999999999999999999999",
+		"opaque.default.uniqueItems": "true", "opaque.default.maximum": "9223372036854775808",
+		"opaque.enum.0": "9223372036854775808",
+	} {
+		if actual := properties.Get(path).Raw; actual != want {
+			t.Errorf("schema value at %s = %q, want %q", path, actual, want)
+		}
 	}
 }
 
@@ -137,7 +173,7 @@ func TestNormalizeCodexToolSchemasStripsOnlySchemaUnicodePatterns(t *testing.T) 
 		}]
 	}`)
 
-	output := NormalizeCodexToolSchemas(input)
+	output := NormalizeCodexToolSchemas(input, true)
 	params := gjson.GetBytes(output, "tools.0.parameters")
 	if params.Get("properties.name.pattern").Exists() || params.Get("properties.nested.items.pattern").Exists() {
 		t.Fatalf("unsupported schema patterns remain: %s", output)
@@ -165,8 +201,10 @@ func TestNormalizeCodexToolSchemasStripsOnlySchemaUnicodePatterns(t *testing.T) 
 	if _, exists := patternProperties["^ok$"]; !exists {
 		t.Fatalf("valid patternProperties key removed: %s", output)
 	}
-	if !bytes.Equal(output, NormalizeCodexToolSchemas(output)) {
-		t.Fatalf("normalization is not idempotent:\nfirst:  %s\nsecond: %s", output, NormalizeCodexToolSchemas(output))
+	if !bytes.Equal(output, NormalizeCodexToolSchemas(output, true)) {
+		t.Fatalf(
+			"normalization is not idempotent:\nfirst:  %s\nsecond: %s", output, NormalizeCodexToolSchemas(output, true),
+		)
 	}
 }
 
@@ -183,7 +221,7 @@ func TestNormalizeCodexToolSchemasStripsOctalNULPatternsOnlyFromSchemas(t *testi
 		"patternProperties":{"\\0":{"type":"string"},"^ok$":{"type":"string","pattern":"^[0-9]+$"}}
 	}}]}`)
 
-	output := NormalizeCodexToolSchemas(input)
+	output := NormalizeCodexToolSchemas(input, true)
 	params := gjson.GetBytes(output, "tools.0.parameters")
 	if params.Get("properties.file_paths.items.pattern").Exists() {
 		t.Fatalf("octal NUL pattern was not removed: %s", output)
@@ -214,7 +252,7 @@ func TestNormalizeCodexToolSchemasStripsOctalNULPatternsOnlyFromSchemas(t *testi
 	if _, exists := patternProperties["^ok$"]; !exists {
 		t.Fatalf("valid patternProperties key was removed: %s", output)
 	}
-	if !bytes.Equal(output, NormalizeCodexToolSchemas(output)) {
+	if !bytes.Equal(output, NormalizeCodexToolSchemas(output, true)) {
 		t.Fatalf("normalization is not idempotent: %s", output)
 	}
 }
@@ -230,7 +268,7 @@ func TestNormalizeCodexToolSchemasPreservesMixedToolList(t *testing.T) {
 		"\n  ], \"after\": \"untouched\"\r\n}")
 	original := bytes.Clone(input)
 
-	output := NormalizeCodexToolSchemas(input)
+	output := NormalizeCodexToolSchemas(input, true)
 	if !bytes.Equal(input, original) {
 		t.Fatal("normalization modified the caller's request")
 	}
@@ -254,7 +292,7 @@ func TestNormalizeCodexToolSchemasPreservesMixedToolList(t *testing.T) {
 			t.Fatalf("unchanged request section %q was rewritten: %s", preserved, output)
 		}
 	}
-	if !bytes.Equal(output, NormalizeCodexToolSchemas(output)) {
+	if !bytes.Equal(output, NormalizeCodexToolSchemas(output, true)) {
 		t.Fatalf("normalization is not idempotent: %s", output)
 	}
 }
@@ -265,7 +303,7 @@ func TestNormalizeCodexToolSchemasHandlesNamespaceAndMalformedParameters(t *test
 		`"model":{"anyOf":[{"const":"a"},{"const":"b"},{"const":"c"},{"const":"d"},` +
 		`{"const":"e"},{"const":"f"},{"const":"g"},{"const":"h"}]}}}},` +
 		`{"type":"function","name":"broken","parameters":null}]}]}`)
-	output := NormalizeCodexToolSchemas(input)
+	output := NormalizeCodexToolSchemas(input, true)
 	if gjson.GetBytes(output, "tools.0.tools.0.parameters.properties.model.anyOf").Exists() {
 		t.Fatalf("nested anyOf was not removed: %s", output)
 	}
@@ -277,7 +315,7 @@ func TestNormalizeCodexToolSchemasHandlesNamespaceAndMalformedParameters(t *test
 	}
 
 	invalid := []byte(`{"tools":[`)
-	if got := NormalizeCodexToolSchemas(invalid); !bytes.Equal(got, invalid) {
+	if got := NormalizeCodexToolSchemas(invalid, true); !bytes.Equal(got, invalid) {
 		t.Fatalf("invalid payload changed: %s", got)
 	}
 }
@@ -290,6 +328,6 @@ func BenchmarkNormalizeCodexToolSchemasManyTools(b *testing.B) {
 	b.ReportAllocs()
 	b.SetBytes(int64(len(body)))
 	for i := 0; i < b.N; i++ {
-		NormalizeCodexToolSchemas(body)
+		NormalizeCodexToolSchemas(body, true)
 	}
 }

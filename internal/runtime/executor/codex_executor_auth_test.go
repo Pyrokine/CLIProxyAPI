@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -11,9 +12,11 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	authfile "github.com/Pyrokine/CLIProxyAPI/v6/internal/auth"
 	codexauth "github.com/Pyrokine/CLIProxyAPI/v6/internal/auth/codex"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/config"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/util"
@@ -44,6 +47,7 @@ func codexRefreshTestContext(t *testing.T, idToken, refreshToken string) context
 	calls := 0
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	t.Cleanup(cancel)
+	ctx = codexauth.WithRefreshJournal(ctx, codexauth.FileRefreshJournal{Dir: t.TempDir()})
 	t.Cleanup(
 		func() {
 			if calls != 1 {
@@ -194,6 +198,271 @@ func TestCodexExecutorRefresh_EmptyAttributesSnapshotIsolation(t *testing.T) {
 	}
 	if _, exists := emptyAttrs["plan_type"]; exists || len(emptyAttrs) != 0 {
 		t.Errorf("original empty attributes changed: %#v", emptyAttrs)
+	}
+}
+
+func TestCodexRefreshUsesRealFileTokenStoreJournal(t *testing.T) {
+	for _, unknown := range []bool{false, true} {
+		t.Run(
+			fmt.Sprintf("unknown=%t", unknown), func(t *testing.T) {
+				dir := t.TempDir()
+				const name = "codex-fixture.json"
+				path := filepath.Join(dir, name)
+				seed := []byte(
+					`{"type":"codex","access_token":"original","refresh_token":"synthetic-grant","plan_type":"free"}`,
+				)
+				if err := os.WriteFile(path, seed, 0o600); err != nil {
+					t.Fatal(err)
+				}
+				calls := 0
+				ctx := util.WithRoundTripper(
+					t.Context(), devinTestRoundTripper(
+						func(r *http.Request) (*http.Response, error) {
+							calls++
+							if r.URL.String() != "https://auth.openai.com/oauth/token" || r.ParseForm() != nil ||
+								r.Form.Get("refresh_token") != "synthetic-grant" {
+								t.Fatal("unexpected issuer or refresh grant")
+							}
+							if unknown {
+								return nil, io.ErrUnexpectedEOF
+							}
+							return &http.Response{
+								StatusCode: http.StatusOK, Header: http.Header{}, Request: r,
+								Body: io.NopCloser(
+									strings.NewReader(
+										`{"access_token":"rotated","refresh_token":"synthetic-next","expires_in":3600}`,
+									),
+								),
+							}, nil
+						},
+					),
+				)
+				managers := 1
+				if unknown {
+					managers = 2
+				}
+				for range managers {
+					store := fileauth.NewFileTokenStore()
+					store.SetBaseDir(dir)
+					manager := cliproxyauth.NewManager(store, nil, nil)
+					manager.RegisterExecutor(NewCodexAutoExecutor(&config.Config{AuthDir: dir}))
+					if err := manager.Load(ctx); err != nil {
+						t.Fatal(err)
+					}
+					result, err := manager.ForceRefreshAuth(ctx, name)
+					if unknown {
+						if !codexauth.IsRefreshOutcomeUnknown(err) {
+							t.Fatalf("unresolved authorization result = %v", err)
+						}
+					} else if err != nil || result.FileName != name || result.Provider != "codex" {
+						t.Fatalf("FileTokenStore refresh result = %+v, %v", result, err)
+					}
+				}
+				if calls != 1 {
+					t.Fatalf("issuer submissions = %d, want exactly 1", calls)
+				}
+				receipts, err := os.ReadDir(filepath.Join(dir, ".codex-refresh"))
+				if err != nil || len(receipts) != 1 {
+					t.Fatalf("durable receipt not found under the actual store directory: %v", err)
+				}
+				raw, err := os.ReadFile(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if unknown {
+					if string(raw) != string(seed) {
+						t.Fatal("unknown outcome changed the outer credential file")
+					}
+				} else {
+					metadata, err := cliproxyauth.DecodeCredentialMetadata(raw)
+					if err != nil ||
+						metadata["access_token"] != "rotated" || metadata["refresh_token"] != "synthetic-next" {
+						t.Fatalf("known rotation was not persisted: %v", err)
+					}
+				}
+			},
+		)
+	}
+}
+
+type codexSIWCRefreshHook struct {
+	cliproxyauth.NoopHook
+	updated chan struct{}
+}
+
+func (h codexSIWCRefreshHook) OnAuthUpdated(_ context.Context, auth *cliproxyauth.Auth) {
+	if codexauth.SIWCFromMetadata(auth.Metadata).AccessToken != "updated-optional" {
+		return
+	}
+	select {
+	case h.updated <- struct{}{}:
+	default:
+	}
+}
+
+func TestCodexSIWCOnlyAutoRefreshUsesRealFileTokenStore(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "codex-supplemental-fixture.json")
+	now := time.Now()
+	seed := syntheticSIWCAuth(now.Add(time.Minute)).Metadata
+	seed["type"] = "codex"
+	seed["expired"] = now.Add(7 * 24 * time.Hour).Format(time.RFC3339Nano)
+	seed["last_refresh"] = now.Format(time.RFC3339Nano)
+	fixture, err := json.Marshal(seed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(path, fixture, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var calls atomic.Int32
+	ctx, cancel := context.WithTimeout(t.Context(), 6*time.Second)
+	defer cancel()
+	ctx = util.WithRoundTripper(
+		ctx, proxyTestRoundTripper(
+			func(r *http.Request) (*http.Response, error) {
+				calls.Add(1)
+				if r.URL.String() != "https://auth.openai.com/api/accounts/oauth/token" || r.ParseForm() != nil ||
+					r.Form.Get("refresh_token") != "optional-refresh" || r.Form.Get("client_id") != "oaiapp_fixture" {
+					return nil, fmt.Errorf("background refresh selected the wrong authorization partition")
+				}
+				return &http.Response{
+					Request: r, StatusCode: http.StatusOK, Header: http.Header{},
+					Body: io.NopCloser(
+						strings.NewReader(
+							`{"access_token":"updated-optional","refresh_token":"next-optional","expires_in":3600}`,
+						),
+					),
+				}, nil
+			},
+		),
+	)
+	store := fileauth.NewFileTokenStore()
+	store.SetBaseDir(dir)
+	hook := codexSIWCRefreshHook{updated: make(chan struct{}, 1)}
+	manager := cliproxyauth.NewManager(store, nil, hook)
+	manager.RegisterExecutor(NewCodexAutoExecutor(&config.Config{AuthDir: dir, CodexSIWCClientID: "oaiapp_fixture"}))
+	if err = manager.Load(ctx); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(
+		func() {
+			cleanupCtx, cancelCleanup := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancelCleanup()
+			if err := manager.StopAutoRefresh(cleanupCtx); err != nil {
+				t.Errorf("stop auto refresh during cleanup: %v", err)
+			}
+		},
+	)
+	manager.StartAutoRefresh(ctx, time.Hour)
+	select {
+	case <-hook.updated:
+	case <-ctx.Done():
+		t.Fatalf("SIWC-only refresh did not publish a file update; issuer calls=%d", calls.Load())
+	}
+	if err = manager.StopAutoRefresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	saved, err := cliproxyauth.DecodeCredentialMetadata(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, field := range []string{"access_token", "refresh_token", "id_token", "expired", "last_refresh"} {
+		if saved[field] != seed[field] {
+			t.Errorf("SIWC refresh changed outer credential field %q", field)
+		}
+	}
+	grant := codexauth.SIWCFromMetadata(saved)
+	receipts, err := os.ReadDir(filepath.Join(dir, ".codex-refresh"))
+	if grant.AccessToken != "updated-optional" || grant.RefreshToken != "next-optional" || calls.Load() != 1 ||
+		len(receipts) != 1 ||
+		err != nil {
+		t.Fatalf("SIWC-only refresh did not publish the new grant and one durable receipt: %v", err)
+	}
+}
+
+func TestCodexRefreshReadinessKeepsIndependentPartitionOutcomes(t *testing.T) {
+	const awake = "Current System Capabilities are: CPU Graphics Network"
+	const asleep = "Current System Capabilities are: CPU Network"
+	for _, test := range []struct {
+		name                string
+		outer, siwc         string
+		failure             bool
+		wantDeferred        bool
+		wantOuter, wantSIWC string
+	}{
+		{name: "both deferred", outer: asleep, siwc: asleep, wantDeferred: true},
+		{name: "optional completed", outer: asleep, siwc: awake, wantOuter: "outer", wantSIWC: "updated"},
+		{name: "outer completed", outer: awake, siwc: asleep, wantOuter: "updated", wantSIWC: "optional"},
+		{name: "optional result unknown", outer: asleep, siwc: awake, failure: true},
+		{name: "outer result unknown", outer: awake, siwc: asleep, failure: true},
+	} {
+		t.Run(
+			test.name, func(t *testing.T) {
+				auth := syntheticSIWCAuth(time.Now().Add(time.Minute))
+				ctx := codexauth.WithRefreshJournal(t.Context(), codexauth.FileRefreshJournal{Dir: t.TempDir()})
+				checks, calls := 0, 0
+				ctx = authfile.WithMacOSRefreshReadiness(
+					ctx, func(context.Context) ([]byte, error) {
+						checks++
+						if checks == 1 {
+							return []byte(test.outer), nil
+						}
+						return []byte(test.siwc), nil
+					},
+				)
+				ctx = util.WithRoundTripper(
+					ctx, devinTestRoundTripper(
+						func(r *http.Request) (*http.Response, error) {
+							calls++
+							want := "/oauth/token"
+							if test.siwc == awake {
+								want = "/api/accounts/oauth/token"
+							}
+							if r.URL.Path != want {
+								t.Fatalf("issuer path = %q, want %q", r.URL.Path, want)
+							}
+							if test.failure {
+								return nil, io.ErrUnexpectedEOF
+							}
+							return &http.Response{
+								StatusCode: http.StatusOK, Request: r, Header: make(http.Header),
+								Body: io.NopCloser(strings.NewReader(`{"access_token":"updated","expires_in":3600}`)),
+							}, nil
+						},
+					),
+				)
+				fresh, err := NewCodexAutoExecutor(&config.Config{CodexSIWCClientID: "oaiapp_fixture"}).Refresh(
+					ctx, auth,
+				)
+				if checks != 2 || calls != map[bool]int{true: 0, false: 1}[test.wantDeferred] {
+					t.Fatalf("readiness checks = %d, issuer calls = %d", checks, calls)
+				}
+				if errors.Is(
+					err, authfile.ErrRefreshDeferred,
+				) != test.wantDeferred || codexauth.IsRefreshOutcomeUnknown(err) != test.failure {
+					t.Fatalf("renewal result = %v", err)
+				}
+				if test.wantDeferred || test.failure {
+					if fresh != nil {
+						t.Fatal("failed renewal returned a credential update")
+					}
+					return
+				}
+				if err != nil || fresh == nil || fresh.Metadata["access_token"] != test.wantOuter ||
+					codexauth.SIWCFromMetadata(fresh.Metadata).AccessToken != test.wantSIWC {
+					t.Fatalf("successful partition did not preserve its update: %v", err)
+				}
+				if auth.Metadata["access_token"] != "outer" ||
+					codexauth.SIWCFromMetadata(auth.Metadata).AccessToken != "optional" {
+					t.Fatal("renewal modified the input snapshot")
+				}
+			},
+		)
 	}
 }
 

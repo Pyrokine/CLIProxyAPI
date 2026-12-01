@@ -37,11 +37,16 @@ func geminiResponseSignature(rawSignature string, blockKind signature.BlockKind)
 	if strings.TrimSpace(rawSignature) == "" {
 		return ""
 	}
-	if normalized, ok := signature.CompatibleSignatureForProvider(
-		signature.ProviderGemini,
-		rawSignature,
-		blockKind,
-	); ok {
+	normalized, compatible := signature.CompatibleSignatureForProvider(
+		signature.ProviderGemini, rawSignature, blockKind,
+	)
+	if blockKind == signature.BlockKindGeminiModelPart {
+		if !compatible || signature.IsGeminiBypass(normalized) {
+			return ""
+		}
+		return normalized
+	}
+	if compatible {
 		return normalized
 	}
 	return signature.GeminiReplaySignatureOrBypass(rawSignature, blockKind)
@@ -547,6 +552,25 @@ func ConvertClaudeResponseToGeminiNonStream(
 	}
 	if params.ResponseID != "" {
 		template, _ = sjson.SetBytes(template, "responseId", params.ResponseID)
+	}
+	if usage := gjson.ParseBytes(params.Usage); usage.IsObject() {
+		cached := usage.Get("cache_read_input_tokens")
+		prompt := usage.Get("input_tokens").Int() + usage.Get("cache_creation_input_tokens").Int() + cached.Int()
+		output := usage.Get("output_tokens").Int()
+		thinking := usage.Get("thinking_tokens")
+		if thinking.Type != gjson.Number {
+			thinking = usage.Get("output_tokens_details.thinking_tokens")
+		}
+		template, _ = sjson.SetRawBytes(template, "usageMetadata", []byte(`{"trafficType":"PROVISIONED_THROUGHPUT"}`))
+		template, _ = sjson.SetBytes(template, "usageMetadata.promptTokenCount", prompt)
+		template, _ = sjson.SetBytes(template, "usageMetadata.candidatesTokenCount", max(output-thinking.Int(), 0))
+		template, _ = sjson.SetBytes(template, "usageMetadata.totalTokenCount", prompt+output)
+		if cached.Type == gjson.Number {
+			template, _ = sjson.SetBytes(template, "usageMetadata.cachedContentTokenCount", cached.Int())
+		}
+		if thinking.Type == gjson.Number {
+			template, _ = sjson.SetBytes(template, "usageMetadata.thoughtsTokenCount", thinking.Int())
+		}
 	}
 	for _, part := range consolidateParts(allParts) {
 		template, _ = sjson.SetRawBytes(template, "candidates.0.content.parts.-1", part)

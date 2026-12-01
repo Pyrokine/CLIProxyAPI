@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httptrace"
 	"net/url"
 	"strings"
 	"testing"
@@ -19,6 +20,7 @@ import (
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/config"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/registry"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/runtime/executor/helps"
+	"github.com/Pyrokine/CLIProxyAPI/v6/internal/util"
 	cliproxyauth "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/executor"
 	"github.com/Pyrokine/CLIProxyAPI/v6/sdk/proxyutil"
@@ -449,5 +451,98 @@ func TestUpstreamTLSHandshakeTimeoutConfigReloadPreservesActiveStream(t *testing
 	close(streamFinished)
 	if rest, err := io.ReadAll(reader); err != nil || string(rest) != "final\n" {
 		t.Fatalf("stream was interrupted by TLS limit or pool reload: %q %v", rest, err)
+	}
+}
+
+func TestUpstreamTLSHandshakeTimeoutProtectsReuseAndCustomTransports(t *testing.T) {
+	for _, makeClient := range []func(context.Context, *config.Config, *cliproxyauth.Auth, time.Duration) *http.Client{
+		NewProxyAwareHTTPClient, newAntigravityHTTPClient, newDevinHTTPClient,
+	} {
+		one := makeClient(t.Context(), tlsTimeoutConfig(1), nil, 0)
+		two := makeClient(t.Context(), tlsTimeoutConfig(2), nil, 0)
+		same := makeClient(t.Context(), tlsTimeoutConfig(1), nil, 0)
+		if one.Transport == two.Transport || one.Transport != same.Transport {
+			t.Fatal("built-in transport cache did not use the TLS setting")
+		}
+	}
+	if cachedClaudeCodeRoundTripper("", time.Second) == cachedClaudeCodeRoundTripper("", 2*time.Second) ||
+		cachedClaudeCodeRoundTripper("", time.Second) != cachedClaudeCodeRoundTripper("", time.Second) {
+		t.Fatal("Claude Code transport did not preserve connection reuse per TLS configuration")
+	}
+	if transport := NewProxyAwareHTTPClient(t.Context(), tlsTimeoutConfig(0), nil, 0).Transport; transport != nil {
+		t.Fatalf("zero timeout replaced the default transport: %T", transport)
+	}
+	if fallback := newProtectedUtlsHTTPClient(
+		t.Context(), tlsTimeoutConfig(0), nil, 0,
+	).Transport.(*claudeFallbackRoundTripper); fallback.trackTLS ||
+		fallback.fallback.(*http.Transport).TLSHandshakeTimeout != 0 {
+		t.Fatal("zero timeout changed built-in protected transport defaults")
+	}
+
+	custom := &http.Transport{TLSHandshakeTimeout: 77 * time.Second}
+	ctx := util.WithRoundTripper(t.Context(), custom)
+	for _, cfg := range []*config.Config{tlsTimeoutConfig(1), tlsTimeoutConfig(0)} {
+		if got := NewProxyAwareHTTPClient(ctx, cfg, nil, 0).Transport; got != custom {
+			t.Fatal("standard client replaced the caller-selected transport")
+		}
+		protected := newProtectedUtlsHTTPClient(ctx, cfg, nil, 0).Transport.(*claudeFallbackRoundTripper)
+		if protected.trackTLS || protected.chrome != custom || protected.anthropic != custom ||
+			protected.fallback != custom {
+			t.Fatal("protected client reinterpreted the caller-selected transport")
+		}
+		for _, makeClient := range []func(
+			context.Context,
+			*config.Config,
+			*cliproxyauth.Auth,
+			time.Duration,
+		) *http.Client{
+			newAntigravityHTTPClient, newDevinHTTPClient,
+		} {
+			if got := makeClient(
+				ctx, cfg, nil, 0,
+			).Transport.(*helps.CachedTransport).TLSHandshakeTimeout; got != custom.TLSHandshakeTimeout {
+				t.Fatalf("configured TLS limit overrode the caller's transport policy: %s", got)
+			}
+		}
+		dialer, err := newProxyAwareWebsocketDialer(t.Context(), cfg, nil)
+		if err != nil || dialer.HandshakeTimeout != codexResponsesWebsocketHandshakeTO ||
+			dialer.NetDialTLSContext != nil {
+			t.Fatalf("standard WebSocket handshake policy changed: %v", err)
+		}
+	}
+}
+
+func TestUpstreamTLSHandshakeTimeoutDoesNotMarkPossibleDeliveryNotSent(t *testing.T) {
+	for _, test := range []string{"pooled connection", "redirect", "context joined"} {
+		t.Run(
+			test, func(t *testing.T) {
+				rt := &claudeFallbackRoundTripper{
+					trackTLS: true, fallback: proxyTestRoundTripper(
+						func(req *http.Request) (*http.Response, error) {
+							if test == "pooled connection" {
+								httptrace.ContextClientTrace(req.Context()).GotConn(httptrace.GotConnInfo{Reused: true})
+							}
+							if test == "context joined" {
+								return nil, errors.Join(proxyutil.TLSHandshakeTimeoutError{}, context.Canceled)
+							}
+							return nil, proxyutil.TLSHandshakeTimeoutError{}
+						},
+					),
+				}
+				req, err := http.NewRequestWithContext(
+					t.Context(), http.MethodPost, "https://fixture.test/continued", nil,
+				)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if test == "redirect" {
+					req.Response = &http.Response{StatusCode: http.StatusTemporaryRedirect}
+				}
+				_, err = rt.RoundTrip(req)
+				if _, typed := errors.AsType[cliproxyexecutor.ExecutionDispositionError](err); typed {
+					t.Fatalf("possibly delivered or canceled request was marked safe for redispatch: %v", err)
+				}
+			},
+		)
 	}
 }

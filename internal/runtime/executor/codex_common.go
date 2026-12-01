@@ -5,9 +5,12 @@ import (
 	"context"
 	"fmt"
 	"maps"
+	"math"
 	"net/http"
+	"slices"
 	"strings"
 
+	codexauth "github.com/Pyrokine/CLIProxyAPI/v6/internal/auth/codex"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/config"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/runtime/executor/helps"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/thinking"
@@ -100,13 +103,14 @@ type codexResponsesBodyResult struct {
 	auth                   *cliproxyauth.Auth
 	Body                   []byte
 	OriginalPayload        []byte
-	OptimizedMultiAgentV2  bool
-	MultiAgentV2Conflict   bool
-	Native                 bool
 	baseModel              string
 	requestedModel         string
 	from                   sdktranslator.Format
 	originalTranslated     []byte
+	OptimizedMultiAgentV2  bool
+	MultiAgentV2Conflict   bool
+	Native                 bool
+	streaming              bool
 	imageGenerationEnabled bool
 }
 
@@ -147,6 +151,21 @@ func codexResponsesBody(
 	if err != nil {
 		return codexResponsesBodyResult{}, err
 	}
+	if sourceFormatEqual(from, sdktranslator.FormatOpenAIResponse) {
+		_, _, upstream := codexResolveBase(auth, req.Model)
+		upstream = strings.TrimRight(upstream, "/")
+		platform := codexSIWCSelected(ctx) || upstream == codexauth.SIWCResource
+		if platform || upstream == codexDefaultBaseURL {
+			body, err = applyCodexResponseIncludes(body, req.Payload, platform)
+			if err != nil {
+				return codexResponsesBodyResult{}, err
+			}
+			originalTranslated, err = applyCodexResponseIncludes(originalTranslated, originalPayload, platform)
+			if err != nil {
+				return codexResponsesBodyResult{}, err
+			}
+		}
+	}
 
 	body, err = helps.ApplyThinkingWithSourcePayload(
 		body, req.Payload, originalPayloadSource, model, from.String(), to.String(), executorID, req,
@@ -174,9 +193,10 @@ func codexResponsesBody(
 		baseModel:          baseModel,
 		requestedModel:     requestedModel,
 		from:               from,
+		streaming:          streaming,
 		originalTranslated: bytes.Clone(originalTranslated),
 		imageGenerationEnabled: (cfg == nil || cfg.DisableImageGeneration == config.DisableImageGenerationOff) &&
-			!isCodexFreePlanAuth(auth),
+			!isCodexFreePlanAuth(auth) && !codexSIWCSelected(ctx),
 	}
 	if !deferPayloadRules {
 		if err := prepared.finalize(ctx, cfg, req, opts, executorID); err != nil {
@@ -184,6 +204,34 @@ func codexResponsesBody(
 		}
 	}
 	return prepared, nil
+}
+
+func applyCodexResponseIncludes(body, source []byte, platform bool) ([]byte, error) {
+	requested := gjson.GetBytes(source, "include")
+	if !requested.IsArray() {
+		return body, nil
+	}
+	includes := []string{"reasoning.encrypted_content"}
+	for _, value := range requested.Array() {
+		if value.Type != gjson.String {
+			continue
+		}
+		name := value.String()
+		switch name {
+		case "web_search_call.action.sources", "web_search_call.results", "output.encrypted_content":
+		case "file_search_call.results", "message.input_image.image_url", "computer_call_output.output.image_url",
+			"code_interpreter_call.outputs", "message.output_text.logprobs":
+			if !platform {
+				continue
+			}
+		default:
+			continue
+		}
+		if !slices.Contains(includes, name) {
+			includes = append(includes, name)
+		}
+	}
+	return sjson.SetBytes(body, "include", includes)
 }
 
 func preserveCodexPreviousResponseID(body []byte, requestPayload []byte) ([]byte, error) {
@@ -223,6 +271,19 @@ func codexPayloadFinalizer(
 		if err := prepared.finalize(ctx, cfg, *req, opts, executorID); err != nil {
 			return nil, err
 		}
+		if budget := gjson.GetBytes(prepared.Body, "max_output_tokens"); opts.Alt != "responses/compact" &&
+			!codexSIWCSelected(ctx) && budget.Type == gjson.Number {
+			tokens := budget.Float()
+			if tokens >= 1 && tokens < 16 && tokens == math.Trunc(tokens) {
+				_, _, upstream := codexResolveBase(prepared.auth, req.Model)
+				if strings.TrimRight(upstream, "/") == codexDefaultBaseURL {
+					return nil, statusErr{
+						code: http.StatusBadRequest, msg: "Codex responses require max_output_tokens of at least 16",
+						requestScoped: true, dispatchPhase: cliproxyexecutor.DispatchPhaseNotSent,
+					}
+				}
+			}
+		}
 		return prepared.Body, nil
 	}
 }
@@ -240,19 +301,64 @@ func (p *codexResponsesBodyResult) finalize(
 		to = sdktranslator.FormatOpenAIResponse
 		requestPath = "/v1/responses/compact"
 	}
+	_, _, endpoint := codexResolveBase(p.auth, req.Model)
+	native := codexNativeResponsesRoute(ctx, p.auth, endpoint) && !helps.APIKeyModelIsCompat(req) &&
+		(sourceFormatEqual(p.from, sdktranslator.FormatCodex) || sourceFormatEqual(
+			p.from, sdktranslator.FormatOpenAIResponse,
+		))
 	body, touched := applyPayloadConfigWithRequestTracked(
-		cfg, p.baseModel, to.String(), p.from.String(), "", helps.SanitizeCodexInputItemIDs(p.Body),
+		cfg, p.baseModel, to.String(), p.from.String(), "", helps.SanitizeCodexInputItemIDs(p.Body, native),
 		p.originalTranslated,
-		p.requestedModel, requestPath, opts.Headers, executorID, "tools", "prompt_cache_key",
+		p.requestedModel, requestPath, opts.Headers, executorID, "tools", "prompt_cache_key", "reasoning.effort",
 	)
+	policy := translatorcommon.CodexCommentaryFromContext(ctx)
+	if policy.CanReplay() && gjson.GetBytes(body, "model").Str != p.baseModel &&
+		gjson.GetBytes(p.Body, `input.#(phase=="commentary")`).Exists() {
+		// Rebuild from the visible history when payload rules change the selected model.
+		ctx = translatorcommon.WithCodexCommentary(ctx, policy.Visible)
+		prepared, err := codexResponsesBody(
+			ctx, cfg, p.auth, p.baseModel, req.Model, executorID, p.from, opts, req, p.streaming, true,
+		)
+		if err != nil {
+			return err
+		}
+		*p = prepared
+		return p.finalize(ctx, cfg, req, opts, executorID)
+	}
 	if err := bindFinalModelContext(&req, p.auth, opts, gjson.GetBytes(body, "model").String()); err != nil {
 		return err
 	}
 	if req.Metadata != nil {
 		req.Metadata[codexConfiguredPromptCacheMetadataKey] = touched["prompt_cache_key"]
 	}
-	if p.imageGenerationEnabled && !touched["tools"] {
-		body = ensureImageGenerationTool(body, gjson.GetBytes(body, "model").String(), nil, opts.Headers)
+	compaction := codexCompactionFromContext(ctx)
+	if compaction != nil {
+		var err error
+		body, err = compaction.finalize(body)
+		if err != nil {
+			return err
+		}
+	}
+	if codexSIWCSelected(ctx) {
+		if hasCodexImageCreationTool(body) {
+			return statusErr{code: http.StatusBadRequest, msg: "SIWC responses cannot use the outer Codex image grant"}
+		}
+		body = prepareCodexSIWCBody(body, req.Model, opts, touched["reasoning.effort"])
+	} else if opts.Alt != "responses/compact" && !touched["tools"] && (compaction == nil || !compaction.summary) {
+		model := gjson.GetBytes(body, "model").Str
+		lite := false
+		if codexNativeResponsesRoute(ctx, p.auth, endpoint) {
+			lite = isCodexResponsesLiteRequest(body, codexNativeFeatureHeaders(ctx, p.auth, model, opts.Headers))
+			var err error
+			body, err = reconcileCodexWebSearchHistory(body, lite)
+			if err != nil {
+				return fmt.Errorf("reconcile Codex Web Search history: %w", err)
+			}
+			lite = lite || codexRequestHasHostedImageReasoning(body, req.Model) && codexModelUsesResponsesLite(model)
+		}
+		if p.imageGenerationEnabled && !lite {
+			body = ensureImageGenerationTool(body, model, nil, opts.Headers)
+		}
 	}
 	body = translatorcommon.NormalizeCodexStreamOptions(body)
 	body = sanitizeOpenAIResponsesReasoningEncryptedContent(ctx, "codex", body, helps.APIKeyModelIsCompat(req))
@@ -268,7 +374,11 @@ func (p *codexResponsesBodyResult) finalize(
 			return err
 		}
 	}
-	body = helps.NormalizeCodexToolSchemas(body)
+	_, _, upstream := codexResolveBase(p.auth, req.Model)
+	codexSchemaLimits := opts.Alt != "responses/compact" && !codexSIWCSelected(ctx) && strings.TrimRight(
+		upstream, "/",
+	) == codexDefaultBaseURL
+	body = helps.NormalizeCodexToolSchemas(body, codexSchemaLimits)
 	body = normalizeCodexParallelToolCalls(body, opts.Headers)
 	conflict := helps.HasCodexMultiAgentV2NamespaceConflict(body)
 	body, optimized := helps.OptimizeCodexMultiAgentV2Request(

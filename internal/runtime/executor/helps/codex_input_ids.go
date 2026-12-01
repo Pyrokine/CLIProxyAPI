@@ -19,14 +19,15 @@ const (
 	codexCustomToolCallItemIDPrefix       = "ctc"
 	codexCustomToolCallOutputItemIDPrefix = "ctco"
 
-	codexInputItemIDOccupied  uint8 = 1 << 0
-	codexInputItemIDPreserved uint8 = 1 << 1
+	codexInputItemIDOccupied   uint8 = 1 << 0
+	codexInputItemIDPreserved  uint8 = 1 << 1
+	codexInputItemIDConflicted uint8 = 1 << 2
 )
 
-// SanitizeCodexInputItemIDs normalizes supported input item IDs for Codex, removes encrypted
-// reasoning items whose IDs exceed the Codex limit, and deterministically shortens
-// other overlong input item IDs.
-func SanitizeCodexInputItemIDs(body []byte) []byte {
+// SanitizeCodexInputItemIDs normalizes Codex input IDs, preserving call_id and
+// short encrypted reasoning IDs while dropping overlong encrypted reasoning items.
+func SanitizeCodexInputItemIDs(body []byte, nativeToolSearch ...bool) []byte {
+	native := len(nativeToolSearch) > 0 && nativeToolSearch[0]
 	input := util.GetGJSONBytesNoCopy(body, "input")
 	if !input.IsArray() {
 		return body
@@ -34,6 +35,7 @@ func SanitizeCodexInputItemIDs(body []byte) []byte {
 
 	items := input.Array()
 	idStates := make(map[string]uint8, len(items))
+	var normalizedOwners map[string]string
 	for _, item := range items {
 		if shouldDropCodexEncryptedReasoningItem(item) {
 			continue
@@ -43,10 +45,19 @@ func SanitizeCodexInputItemIDs(body []byte) []byte {
 			continue
 		}
 		originalID := itemID.String()
-		id := normalizeCodexInputItemID(item, originalID)
+		id := normalizeCodexInputItemID(item, originalID, native)
 		state := idStates[id]
 		if id == originalID {
 			state |= codexInputItemIDPreserved
+		} else {
+			if normalizedOwners == nil {
+				normalizedOwners = make(map[string]string)
+			}
+			if previous, exists := normalizedOwners[id]; exists && previous != originalID {
+				state |= codexInputItemIDConflicted
+			} else {
+				normalizedOwners[id] = originalID
+			}
 		}
 		if len([]rune(id)) <= codexInputItemIDLimit {
 			state |= codexInputItemIDOccupied
@@ -57,7 +68,7 @@ func SanitizeCodexInputItemIDs(body []byte) []byte {
 	}
 
 	var mapped map[string]string
-	var collisionMapped map[string]string
+	var collisionMapped map[[2]string]string
 	rebuilt := make([]string, 0, len(items))
 	changed := false
 	for _, item := range items {
@@ -70,9 +81,10 @@ func SanitizeCodexInputItemIDs(body []byte) []byte {
 		itemID := item.Get("id")
 		if itemID.Type == gjson.String {
 			originalID := itemID.String()
-			id := normalizeCodexInputItemID(item, originalID)
-			if id != originalID && idStates[id]&codexInputItemIDPreserved != 0 {
-				collisionID, ok := collisionMapped[id]
+			id := normalizeCodexInputItemID(item, originalID, native)
+			if id != originalID && idStates[id]&(codexInputItemIDPreserved|codexInputItemIDConflicted) != 0 {
+				key := [2]string{id, originalID}
+				collisionID, ok := collisionMapped[key]
 				if !ok {
 					for attempt := 0; ; attempt++ {
 						collisionID = codexInputItemIDWithHashSuffix(id, attempt)
@@ -80,9 +92,9 @@ func SanitizeCodexInputItemIDs(body []byte) []byte {
 							continue
 						}
 						if collisionMapped == nil {
-							collisionMapped = make(map[string]string)
+							collisionMapped = make(map[[2]string]string)
 						}
-						collisionMapped[id] = collisionID
+						collisionMapped[key] = collisionID
 						idStates[collisionID] |= codexInputItemIDOccupied
 						break
 					}
@@ -129,12 +141,18 @@ func SanitizeCodexInputItemIDs(body []byte) []byte {
 	return updated
 }
 
-func normalizeCodexInputItemID(item gjson.Result, id string) string {
+func normalizeCodexInputItemID(item gjson.Result, id string, nativeToolSearch bool) string {
+	if id == "" {
+		return id
+	}
 	var prefix string
 	switch item.Get("type").String() {
 	case "message":
 		prefix = codexMessageItemIDPrefix
 	case "reasoning":
+		if encrypted := item.Get("encrypted_content"); encrypted.Type == gjson.String && encrypted.String() != "" {
+			return id
+		}
 		prefix = codexReasoningItemIDPrefix
 	case "function_call":
 		prefix = codexFunctionCallItemIDPrefix
@@ -142,13 +160,24 @@ func normalizeCodexInputItemID(item gjson.Result, id string) string {
 		prefix = codexCustomToolCallItemIDPrefix
 	case "custom_tool_call_output":
 		prefix = codexCustomToolCallOutputItemIDPrefix
-	default:
+	case "tool_search_call":
+		if nativeToolSearch {
+			prefix = "tsc"
+			if legacy, ok := strings.CutPrefix(id, "ts_"); ok && legacy != "" {
+				id = "tsc_" + legacy
+			}
+		}
+	case "item_reference":
 		return id
 	}
-	if id == "" || strings.HasPrefix(id, prefix) {
-		return id
+	if prefix != "" && !strings.HasPrefix(id, prefix) {
+		id = prefix + "_" + id
 	}
-	return prefix + "_" + id
+	if !portableToolCallID(id) {
+		// Hash the original characters so that different IDs remain distinct after replacement.
+		id = codexInputItemIDWithHashSuffix(id, 0)
+	}
+	return id
 }
 
 func shouldDropCodexEncryptedReasoningItem(item gjson.Result) bool {
@@ -187,5 +216,16 @@ func codexInputItemIDWithHashSuffixRunes(id string, runes []rune, attempt int) s
 	sum := sha256.Sum256([]byte(hashInput))
 	suffix := "_" + hex.EncodeToString(sum[:8])
 	prefixLength := min(len(runes), codexInputItemIDLimit-len(suffix))
-	return string(runes[:prefixLength]) + suffix
+	prefix := string(runes[:prefixLength])
+	if !portableToolCallID(prefix) {
+		prefix = strings.Map(
+			func(r rune) rune {
+				if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' || r == '-' {
+					return r
+				}
+				return '_'
+			}, prefix,
+		)
+	}
+	return prefix + suffix
 }

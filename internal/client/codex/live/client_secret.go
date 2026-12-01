@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Pyrokine/CLIProxyAPI/v6/internal/clienterror"
 	"github.com/gin-gonic/gin"
 )
 
@@ -225,6 +226,14 @@ func bearerToken(request *http.Request) string {
 	return strings.TrimSpace(authorization[len(bearerPrefix):])
 }
 
+func writeRealtimeRequestReadError(c *gin.Context, err error) {
+	status := clienterror.HTTPStatusFromErrorOr(err, http.StatusBadRequest)
+	if errors.Is(err, errBodyTooLarge) {
+		status = http.StatusRequestEntityTooLarge
+	}
+	writeRealtimeError(c, status, err.Error(), "invalid_request_error", "invalid_request")
+}
+
 // CreateClientSecret creates a short-lived credential scoped to this proxy.
 func (h *Handler) CreateClientSecret(c *gin.Context) {
 	if h == nil || h.clientSecrets == nil {
@@ -239,11 +248,7 @@ func (h *Handler) CreateClientSecret(c *gin.Context) {
 	}
 	body, errRead := readClientSecretBody(c.Request.Body)
 	if errRead != nil {
-		status := http.StatusBadRequest
-		if errors.Is(errRead, errBodyTooLarge) {
-			status = http.StatusRequestEntityTooLarge
-		}
-		writeRealtimeError(c, status, errRead.Error(), "invalid_request_error", "invalid_request")
+		writeRealtimeRequestReadError(c, errRead)
 		return
 	}
 	var request clientSecretCreateRequest
@@ -276,11 +281,7 @@ func (h *Handler) CreateLegacySession(c *gin.Context) {
 	}
 	body, errRead := readClientSecretBody(c.Request.Body)
 	if errRead != nil {
-		status := http.StatusBadRequest
-		if errors.Is(errRead, errBodyTooLarge) {
-			status = http.StatusRequestEntityTooLarge
-		}
-		writeRealtimeError(c, status, errRead.Error(), "invalid_request_error", "invalid_request")
+		writeRealtimeRequestReadError(c, errRead)
 		return
 	}
 	h.createClientSecret(c, body, nil, true)

@@ -391,9 +391,7 @@
                     "available_count": 1
                 },
                 "rate_limit_reset_credits_details": {
-                    "credits": [
-                        42
-                    ]
+                    "credits": [42]
                 }
             }
         },

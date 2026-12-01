@@ -15,8 +15,37 @@ import (
 	"github.com/gorilla/websocket"
 )
 
+func TestCodexWebsocketNilCredentialRejectsCompactBeforeDial(t *testing.T) {
+	executor := newCodexWebsocketsExecutor(&config.Config{})
+	_, err := executor.ExecuteStream(
+		t.Context(), nil, cliproxyexecutor.Request{}, cliproxyexecutor.Options{Alt: "responses/compact"},
+	)
+	if statusErrCode(err) != http.StatusBadRequest {
+		t.Fatalf("compact stream error = %v", err)
+	}
+}
+
+func TestCodexInterruptIdlessFailureEndsOnlyCurrentResponse(t *testing.T) {
+	conn := &websocket.Conn{}
+	sess := &codexWebsocketSession{responseStateConn: conn, terminalResponseIDs: make(map[string]struct{})}
+	read := make(chan codexWebsocketRead)
+	sess.setActive(conn, read)
+	defer sess.clearActive(conn, read)
+	sess.noteResponseEvent(conn, []byte(`{"type":"response.created","response":{"id":"active"}}`))
+	sess.noteResponseEvent(conn, []byte(`{"type":"error","response_id":"other"}`))
+	if sess.activeResponseID != "active" {
+		t.Fatal("an unrelated failure ended the active response")
+	}
+	sess.noteResponseEvent(conn, []byte(`{"type":"response.failed"}`))
+	if _, done := sess.terminalResponseIDs["active"]; !done || sess.activeResponseID != "" {
+		t.Fatal("an idless terminal failure did not end the active response")
+	}
+}
+
 func TestCodexInterruptPreservesFrameAndIgnoresTerminalTurn(t *testing.T) {
 	upstreamFrames := make(chan [][]byte, 1)
+	publishFirst := make(chan struct{}, 1)
+	publishSecond := make(chan struct{}, 1)
 	keepUpstreamOpen := make(chan struct{})
 	upstream := httptest.NewServer(
 		http.HandlerFunc(
@@ -28,6 +57,22 @@ func TestCodexInterruptPreservesFrameAndIgnoresTerminalTurn(t *testing.T) {
 				}
 				defer func() { _ = conn.Close() }()
 				_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+				send := func(payload string) bool {
+					if err := conn.WriteMessage(websocket.TextMessage, []byte(payload)); err != nil {
+						t.Errorf("send upstream frame: %v", err)
+						return false
+					}
+					return true
+				}
+				select {
+				case <-publishFirst:
+				case <-keepUpstreamOpen:
+					return
+				}
+				if !send(`{"type":"response.created","response":{"id":"r1"}}`) ||
+					!send(`{"type":"response.failed","response":{"id":"queued"}}`) {
+					return
+				}
 				var received [][]byte
 				for len(received) < 2 {
 					_, payload, errRead := conn.ReadMessage()
@@ -37,11 +82,15 @@ func TestCodexInterruptPreservesFrameAndIgnoresTerminalTurn(t *testing.T) {
 					}
 					received = append(received, bytes.Clone(payload))
 					if len(received) == 1 {
-						if errWrite := conn.WriteMessage(
-							websocket.TextMessage,
-							[]byte(`{"type":"response.completed","response":{"id":"r1","output":[]}}`),
-						); errWrite != nil {
-							t.Errorf("send terminal frame: %v", errWrite)
+						if !send(`{"type":"response.completed","response":{"id":"r1","output":[]}}`) {
+							return
+						}
+						select {
+						case <-publishSecond:
+						case <-keepUpstreamOpen:
+							return
+						}
+						if !send(`{"type":"response.created","response":{"id":"r2"}}`) {
 							return
 						}
 					}
@@ -79,6 +128,29 @@ func TestCodexInterruptPreservesFrameAndIgnoresTerminalTurn(t *testing.T) {
 	}
 	readCh := make(chan codexWebsocketRead, 4)
 	sess.setActive(conn, readCh)
+	if err := executor.InterruptExecutionSession(context.Background(), sessionID, first); err == nil {
+		t.Fatal("interrupt was forwarded before response.created")
+	}
+	publishFirst <- struct{}{}
+	read := func(event string) {
+		t.Helper()
+		select {
+		case frame := <-readCh:
+			if frame.err != nil || !bytes.Contains(frame.payload, []byte(event)) {
+				t.Fatalf("expected %s, got %+v", event, frame)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatalf("did not receive %s", event)
+		}
+	}
+	read(`"response.created"`)
+	read(`"response.failed"`)
+	if err := executor.InterruptExecutionSession(
+		context.Background(), sessionID,
+		[]byte(`{"type":"response.interrupt","response_id":"unknown"}`),
+	); err == nil {
+		t.Fatal("interrupt targeting an unknown response was forwarded")
+	}
 	denied := cliproxyexecutor.WithWebsocketAuthCheck(
 		context.Background(), func(authID string) bool {
 			return false
@@ -95,14 +167,7 @@ func TestCodexInterruptPreservesFrameAndIgnoresTerminalTurn(t *testing.T) {
 	if errForward := executor.InterruptExecutionSession(allowed, sessionID, first); errForward != nil {
 		t.Fatalf("active interrupt: %v", errForward)
 	}
-	select {
-	case frame := <-readCh:
-		if frame.err != nil || !bytes.Contains(frame.payload, []byte(`"response.completed"`)) {
-			t.Fatalf("terminal frame = %+v", frame)
-		}
-	case <-time.After(3 * time.Second):
-		t.Fatal("terminal frame not received")
-	}
+	read(`"response.completed"`)
 	sess.clearActive(conn, readCh)
 	if errLate := executor.InterruptExecutionSession(allowed, sessionID, first); errLate != nil {
 		t.Fatalf("late interrupt after completion = %v", errLate)
@@ -116,6 +181,8 @@ func TestCodexInterruptPreservesFrameAndIgnoresTerminalTurn(t *testing.T) {
 		t.Fatalf("late interrupt during next turn = %v", errLate)
 	}
 	second := []byte(`{"type":"response.interrupt","response_id":"r2"}`)
+	publishSecond <- struct{}{}
+	read(`"response.created"`)
 	if errSecond := executor.InterruptExecutionSession(allowed, sessionID, second); errSecond != nil {
 		t.Fatalf("next-turn interrupt: %v", errSecond)
 	}

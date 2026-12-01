@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/runtime/executor/helps"
+	"github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/usage"
 	log "github.com/sirupsen/logrus"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
@@ -18,10 +19,11 @@ type claudeMCPAliasOptions struct {
 }
 
 func resolveClaudeMCPAliasOptions(ctx context.Context) claudeMCPAliasOptions {
-	// Alias identity belongs to the downstream caller, not to the selected
-	// upstream credential. This keeps names stable across OAuth refresh and auth
-	// failover while giving one caller a shared virtual MCP server component.
-	callerIdentity := strings.TrimSpace(apiKeyFromContext(ctx))
+	// The authenticated caller survives a plugin callback without Gin; a callback handle is only request-scoped.
+	callerIdentity := usage.APIKeyIdentityFromContext(ctx)
+	if !strings.HasPrefix(callerIdentity, usage.APIKeyIdentityPrefix) {
+		callerIdentity = usage.HashAPIKeyIdentity(apiKeyFromContext(ctx))
+	}
 	if callerIdentity == "" {
 		callerIdentity = "cpa-claude-mcp-default-caller"
 	}
@@ -788,6 +790,10 @@ func (resolver claudeMCPAliasResolver) resolve(name string) (string, bool, error
 		}
 	}
 
+	if original, declared := resolver.exact[suffix]; declared && original == suffix &&
+		helps.IsClaudeMCPToolName(original) {
+		return original, true, nil
+	}
 	matchedOriginal := ""
 	matchCount := 0
 	for _, entry := range resolver.aliases {

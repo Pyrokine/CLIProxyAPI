@@ -8,14 +8,18 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/config"
 	helpers "github.com/Pyrokine/CLIProxyAPI/v6/internal/runtime/executor/helps"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/util"
 	cliproxyauth "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/auth"
+	cliproxyexecutor "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/executor"
+	"github.com/Pyrokine/CLIProxyAPI/v6/sdk/httptransport"
 	"github.com/Pyrokine/CLIProxyAPI/v6/sdk/proxyutil"
 	utls "github.com/refraction-networking/utls"
 	log "github.com/sirupsen/logrus"
@@ -30,6 +34,7 @@ type claudeHTTPClientConn interface {
 type claudeUtlsRoundTripper struct {
 	dialer            proxy.Dialer
 	connectionFactory func(context.Context, string, string) (claudeHTTPClientConn, error)
+	tlsTimeout        time.Duration
 }
 
 type closeConnectionBody struct {
@@ -131,20 +136,22 @@ func (d proxyErrorDialer) DialContext(context.Context, string, string) (net.Conn
 	return nil, d.err
 }
 
-func newClaudeUtlsRoundTripper(proxyURL string) *claudeUtlsRoundTripper {
+func newClaudeUtlsRoundTripper(proxyURL string, tlsTimeout time.Duration) *claudeUtlsRoundTripper {
 	var dialer proxy.Dialer = proxy.Direct
 	if proxyURL != "" {
 		if errValidate := proxyutil.ValidateProxyURL(proxyURL); errValidate != nil {
 			log.Errorf("utls: proxy URL rejected: %v", errValidate)
 			dialer = proxyErrorDialer{err: errValidate}
-		} else if proxyDialer, mode, errBuild := proxyutil.BuildDialer(proxyURL); errBuild != nil {
+		} else if proxyDialer, mode, errBuild := proxyutil.BuildDialerWithTLSHandshakeTimeout(
+			proxyURL, tlsTimeout,
+		); errBuild != nil {
 			log.Errorf("utls: failed to configure proxy dialer for %q: %v", proxyURL, errBuild)
 			dialer = proxyErrorDialer{err: errBuild}
 		} else if mode != proxyutil.ModeInherit && proxyDialer != nil {
 			dialer = proxyDialer
 		}
 	}
-	return &claudeUtlsRoundTripper{dialer: dialer}
+	return &claudeUtlsRoundTripper{dialer: dialer, tlsTimeout: tlsTimeout}
 }
 
 func (t *claudeUtlsRoundTripper) createConnection(
@@ -166,11 +173,12 @@ func (t *claudeUtlsRoundTripper) createConnection(
 
 	//noinspection GoResourceLeak
 	tlsConn := utls.UClient(conn, &utls.Config{ServerName: host}, utls.HelloChrome_Auto)
-	if errHandshake := tlsConn.HandshakeContext(ctx); errHandshake != nil {
-		// HandshakeContext closes the underlying connection when its context is
-		// canceled. Avoid closing it a second time while preserving the context
-		// error for callers.
-		if errors.Is(errHandshake, context.Canceled) || errors.Is(errHandshake, context.DeadlineExceeded) {
+	if errHandshake := proxyutil.HandshakeWithTimeout(
+		ctx, t.tlsTimeout, tlsConn.HandshakeContext,
+	); errHandshake != nil {
+		// HandshakeContext closes the underlying connection when its context is canceled.
+		if errors.Is(errHandshake, context.Canceled) || errors.Is(errHandshake, context.DeadlineExceeded) ||
+			errors.Is(errHandshake, proxyutil.TLSHandshakeTimeoutError{}) {
 			return nil, fmt.Errorf("utls: TLS handshake: %w", errHandshake)
 		}
 		if errClose := tlsConn.Close(); errClose != nil {
@@ -266,17 +274,61 @@ type claudeFallbackRoundTripper struct {
 	anthropic http.RoundTripper
 	chrome    http.RoundTripper
 	fallback  http.RoundTripper
+	trackTLS  bool
 }
 
 func (f *claudeFallbackRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	transport := f.fallback
 	if req != nil && helpers.IsAnthropicUpstreamURL(req.URL) {
-		return f.anthropic.RoundTrip(req)
-	}
-	if req != nil && req.URL != nil && req.URL.Scheme == "https" &&
+		transport = f.anthropic
+	} else if req != nil && req.URL != nil && req.URL.Scheme == "https" &&
 		strings.EqualFold(req.URL.Hostname(), "chatgpt.com") {
-		return f.chrome.RoundTrip(req)
+		transport = f.chrome
 	}
-	return f.fallback.RoundTrip(req)
+	if !f.trackTLS || req == nil || req.Response != nil {
+		return transport.RoundTrip(req)
+	}
+
+	// An earlier pooled connection may have carried the request before a new dial.
+	var gotConn atomic.Bool
+	ctx := httptrace.WithClientTrace(
+		req.Context(), &httptrace.ClientTrace{
+			GotConn: func(httptrace.GotConnInfo) { gotConn.Store(true) },
+		},
+	)
+	resp, err := transport.RoundTrip(req.WithContext(ctx))
+	if resp == nil && ctx.Err() == nil && !gotConn.Load() && errors.Is(err, proxyutil.TLSHandshakeTimeoutError{}) &&
+		!errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+		err = preSendTLSHandshakeError{err}
+	}
+	return resp, err
+}
+
+type preSendTLSHandshakeError struct{ error }
+
+func (e preSendTLSHandshakeError) Unwrap() error { return e.error }
+func (preSendTLSHandshakeError) Timeout() bool   { return true }
+func (preSendTLSHandshakeError) Temporary() bool { return true }
+func (preSendTLSHandshakeError) ExecutionDisposition() cliproxyexecutor.ExecutionDisposition {
+	return cliproxyexecutor.ExecutionDisposition{
+		DispatchPhase:  cliproxyexecutor.DispatchPhaseNotSent,
+		Outcome:        cliproxyexecutor.ExecutionOutcomeRejectedBeforeProcessing,
+		RetryDirective: cliproxyexecutor.RetryDirectiveNextAuth,
+		EffectScope:    cliproxyexecutor.StateEffectScopeRequest,
+	}
+}
+
+type lazyHTTPTransport func() http.RoundTripper
+
+func (t lazyHTTPTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	return t().RoundTrip(req)
+}
+
+func protectedFallbackTransport() *http.Transport {
+	return &http.Transport{
+		Proxy:       http.ProxyFromEnvironment,
+		DialContext: (&net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+	}
 }
 
 func newProtectedUtlsHTTPClient(
@@ -287,18 +339,56 @@ func newProtectedUtlsHTTPClient(
 ) *http.Client {
 	proxyURL := effectiveProxyURL(ctx, cfg, auth)
 
-	var chromeTransport http.RoundTripper = newClaudeUtlsRoundTripper(proxyURL)
-	var anthropicTransport = cachedClaudeCodeRoundTripper(proxyURL)
-	var fallback http.RoundTripper = &http.Transport{
-		Proxy:       http.ProxyFromEnvironment,
-		DialContext: (&net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
-	}
-	if proxyURL != "" {
-		fallback = buildProxyTransport(proxyURL, cfg.TLSHandshakeTimeout())
-	} else if roundTripper, ok := util.RoundTripperValue(ctx).(http.RoundTripper); ok && roundTripper != nil {
-		chromeTransport = roundTripper
-		anthropicTransport = roundTripper
-		fallback = roundTripper
+	var chromeTransport, anthropicTransport, fallback http.RoundTripper
+	var tlsTimeout time.Duration
+	if contextTransport, _ := util.RoundTripperValue(ctx).(http.RoundTripper); proxyURL == "" &&
+		contextTransport != nil {
+		chromeTransport, anthropicTransport, fallback = contextTransport, contextTransport, contextTransport
+	} else {
+		tlsTimeout = cfg.TLSHandshakeTimeout()
+		chromeTransport = newClaudeUtlsRoundTripper(proxyURL, tlsTimeout)
+		if helpers.CredentialPoolEnabled(auth) {
+			base, _ := http.DefaultTransport.(*http.Transport)
+			anthropicTransport = lazyHTTPTransport(
+				sync.OnceValue(
+					func() http.RoundTripper {
+						return credentialHTTPTransport(
+							cfg, auth, proxyURL, "claude-code", nil,
+							func() (*http.Transport, error) {
+								return newClaudeCodeRoundTripper(
+									proxyURL, tlsTimeout,
+								), nil
+							},
+						)
+					},
+				),
+			)
+			fallback = lazyHTTPTransport(
+				sync.OnceValue(
+					func() http.RoundTripper {
+						return credentialHTTPTransport(
+							cfg, auth, proxyURL, "protected-fallback", base,
+							func() (*http.Transport, error) {
+								if proxyURL == "" {
+									return withTLSHandshakeTimeout(protectedFallbackTransport(), tlsTimeout), nil
+								}
+								transport, _, err := proxyutil.BuildHTTPTransportWithTLSHandshakeTimeout(
+									proxyURL, tlsTimeout,
+								)
+								return transport, err
+							},
+						)
+					},
+				),
+			)
+		} else {
+			anthropicTransport = cachedClaudeCodeRoundTripper(proxyURL, tlsTimeout)
+			if proxyURL != "" {
+				fallback = buildProxyTransport(proxyURL, tlsTimeout)
+			} else {
+				fallback = withTLSHandshakeTimeout(protectedFallbackTransport(), tlsTimeout)
+			}
+		}
 	}
 
 	client := &http.Client{
@@ -307,12 +397,13 @@ func newProtectedUtlsHTTPClient(
 			anthropic: anthropicTransport,
 			chrome:    chromeTransport,
 			fallback:  fallback,
+			trackTLS:  tlsTimeout > 0,
 		},
 	}
 	if timeout > 0 {
 		client.Timeout = timeout
 	}
-	return client
+	return httptransport.Decorate(ctx, client)
 }
 
 func newClaudeUtlsHTTPClient(

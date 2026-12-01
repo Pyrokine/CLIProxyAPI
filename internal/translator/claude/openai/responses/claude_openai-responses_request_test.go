@@ -2,11 +2,71 @@ package responses
 
 import (
 	"encoding/base64"
+	"strings"
 	"testing"
 
+	translatorcommon "github.com/Pyrokine/CLIProxyAPI/v6/internal/translator/common"
+	sdktranslator "github.com/Pyrokine/CLIProxyAPI/v6/sdk/translator"
 	"github.com/tidwall/gjson"
 	"google.golang.org/protobuf/encoding/protowire"
 )
+
+func TestRegisteredResponsesClaudeStructuredOutput(t *testing.T) {
+	const schema = (`{"type":"object","properties":{"refs":{"type":"array","items":{"type":"string"}}},` +
+		`"additionalProperties":false}`)
+	for _, test := range []struct {
+		name, fields, wantPrompt string
+		wantNative               bool
+	}{
+		{
+			"primary format",
+			(`"text":{"format":{"type":" JSON_SCHEMA ",` +
+				`"name":"linked","description":"Use links.",` +
+				`"strict":true,"schema":`) + schema + `}},"response_format":{"type":"json_object"}`,
+			"Schema Name: linked\nSchema Description: Use links.", true,
+		},
+		{"fallback field", `"response_format":{"type":"json_schema","schema":` + schema + `}`, "", true},
+		{
+			"explicit non-strict", `"text":{"format":{"type":"json_schema","strict":false,"schema":` + schema + `}}`,
+			schema, false,
+		},
+		{"no schema", `"text":{"format":{"type":"json_schema"}}`, "valid JSON object", false},
+		{"text", `"text":{"format":{"type":"text"}}`, "", false},
+	} {
+		t.Run(
+			test.name, func(t *testing.T) {
+				payload := []byte(
+					(`{"instructions":"Caller instruction","input":[{"role":"user",` +
+						`"content":"Test"}],"max_output_tokens":128,"parallel_tool_calls":false,`) + test.fields + `}`,
+				)
+				ctx := translatorcommon.WithClaudeStructuredOutput(
+					t.Context(), &translatorcommon.ClaudeStructuredOutput{Native: true},
+				)
+				body, err := sdktranslator.TranslateRequestChecked(
+					ctx, sdktranslator.FormatOpenAIResponse, sdktranslator.FormatClaude, "claude-sonnet-5-5", payload,
+					false,
+				)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got := gjson.GetBytes(
+					body, translatorcommon.ClaudeOutputFormatPath,
+				); got.Exists() != test.wantNative ||
+					(test.wantNative && (got.Get("type").String() != "json_schema" ||
+						got.Get("schema").Raw != schema || got.Get("strict").Exists())) {
+					t.Fatalf("unexpected wire format: %s", body)
+				}
+				prompt := gjson.GetBytes(body, "system.1.text").String()
+				if !strings.Contains(prompt, test.wantPrompt) || (test.wantPrompt == "" && prompt != "") ||
+					(test.wantNative && strings.Contains(prompt, "JSON Schema:")) ||
+					gjson.GetBytes(body, "system.0.text").String() != "Caller instruction" ||
+					gjson.GetBytes(body, "max_tokens").Int() != 128 || gjson.GetBytes(body, "stream").Bool() {
+					t.Fatalf("prompt or source fields changed: %s", body)
+				}
+			},
+		)
+	}
+}
 
 func validClaudeThinkingSignature() string {
 	channel := protowire.AppendTag(nil, 1, protowire.VarintType)
@@ -668,7 +728,7 @@ func TestConvertOpenAIResponsesRequestToClaudeStringInput(t *testing.T) {
 			tc.name, func(t *testing.T) {
 				for _, preserveThinking := range []bool{false, true} {
 					out, err := convertOpenAIResponsesRequestToClaudeChecked(
-						"claude-sonnet-4-6", []byte(tc.request), false, preserveThinking,
+						t.Context(), "claude-sonnet-4-6", []byte(tc.request), false, preserveThinking,
 					)
 					if err != nil {
 						t.Fatalf("translate Responses string: %v", err)

@@ -6,6 +6,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/tidwall/gjson"
 	"github.com/tiktoken-go/tokenizer"
 )
 
@@ -129,6 +130,41 @@ func TestCountClaudeInputTokensExcludesMultimediaAndControlFields(t *testing.T) 
 	}
 	if excludedCount != baseCount {
 		t.Fatalf("count with excluded fields = %d, want %d", excludedCount, baseCount)
+	}
+}
+
+func TestClaudeInputEstimateCountsOnlyEffectiveOutputSchema(t *testing.T) {
+	request := []byte(
+		(`{"messages":[{"role":"user","content":"hello"}],"output_config":{"format":{"type":"json_schema",` +
+			`"schema":{"description":"removed"}}}}`),
+	)
+	wireFormat := gjson.Parse(
+		`{"type":"json_schema","schema":{"description":"transmitted structure with a second field","type":"object"}}`,
+	)
+	for _, tc := range []struct {
+		name   string
+		format []gjson.Result
+		want   string
+	}{
+		{"native request", nil, `{"description":"removed"}`},
+		{"translated request", []gjson.Result{wireFormat}, wireFormat.Get("schema").Raw},
+		{"filtered request", []gjson.Result{{}}, ""},
+	} {
+		t.Run(
+			tc.name, func(t *testing.T) {
+				segments, err := collectClaudeInputTokenSegments(request, tc.format...)
+				if err != nil {
+					t.Fatal(err)
+				}
+				want := "user\nhello"
+				if tc.want != "" {
+					want += "\njson_schema\n" + tc.want
+				}
+				if got := strings.Join(segments, "\n"); got != want {
+					t.Fatalf("segments=%q, want %q", got, want)
+				}
+			},
+		)
 	}
 }
 

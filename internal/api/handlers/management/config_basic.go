@@ -253,11 +253,12 @@ func (h *Handler) GetVersion(c *gin.Context) {
 			"commit":            buildinfo.Commit,
 			"min_panel_version": minPanelVersion,
 			"features": gin.H{
-				"plugins":                    true,
-				"management_session_ttl":     true,
-				"payload_replace":            true,
-				"deployment_config_settings": true,
-				"tls_handshake_timeout":      true,
+				"plugins":                            true,
+				"management_session_ttl":             true,
+				"payload_replace":                    true,
+				"deployment_config_settings":         true,
+				"tls_handshake_timeout":              true,
+				"claude_native_tool_search_override": true,
 			},
 		},
 	)

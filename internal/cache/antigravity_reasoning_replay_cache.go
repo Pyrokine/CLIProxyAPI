@@ -63,13 +63,14 @@ const antigravityReasoningReplayGenerationItemType = "cpa_antigravity_replay_gen
 // AntigravityReasoningReplaySnapshot identifies the exact replay state read for
 // one request. Its fields are intentionally opaque outside this package.
 type AntigravityReasoningReplaySnapshot struct {
-	raw           []byte
-	items         [][]byte
-	loaded        bool
-	found         bool
-	revision      uint64
-	branch        string
-	evictionEpoch uint64
+	raw             []byte
+	items           [][]byte
+	loaded          bool
+	found           bool
+	mutationBlocked bool
+	revision        uint64
+	branch          string
+	evictionEpoch   uint64
 }
 
 var (
@@ -279,12 +280,14 @@ func getAntigravityReasoningReplayItems(
 	}
 	client, homeMode, scopeID, errClient := antigravityReasoningReplayRuntime(ctx)
 	if homeMode {
+		// A failed read supplies neither an exact version nor a confirmed miss.
+		mutationBlocked := AntigravityReasoningReplaySnapshot{loaded: true, mutationBlocked: true}
 		if errClient != nil {
-			return nil, AntigravityReasoningReplaySnapshot{}, false, errClient
+			return nil, mutationBlocked, false, errClient
 		}
 		casClient, supportsCAS := client.(antigravityReasoningReplayCASClient)
 		if reserveAbsent && !supportsCAS {
-			return nil, AntigravityReasoningReplaySnapshot{}, false, homekv.ErrCompareAndSwapUnsupported
+			return nil, mutationBlocked, false, homekv.ErrCompareAndSwapUnsupported
 		}
 		kvKey := antigravityReasoningReplayKVKey(modelName, sessionKey)
 		var raw []byte
@@ -292,7 +295,7 @@ func getAntigravityReasoningReplayItems(
 		for range 4 {
 			currentRaw, currentFound, errGet := client.KVGet(ctx, kvKey)
 			if errGet != nil {
-				return nil, AntigravityReasoningReplaySnapshot{loaded: true}, false, errGet
+				return nil, mutationBlocked, false, errGet
 			}
 			if currentFound {
 				raw = currentRaw
@@ -302,50 +305,44 @@ func getAntigravityReasoningReplayItems(
 			if !reserveAbsent {
 				return nil, AntigravityReasoningReplaySnapshot{}, false, nil
 			}
-			reservation := newAntigravityReasoningReplayTombstone()
+			reservation := newAntigravityReasoningReplayHomeTombstone()
 			swapped, errReserve := casClient.KVCompareAndSwap(
-				ctx, kvKey, nil, false, reservation, antigravityReasoningReplayCacheTTL,
+				ctx, kvKey, nil, false, reservation.raw, antigravityReasoningReplayCacheTTL,
 			)
 			if errReserve != nil {
-				return nil, AntigravityReasoningReplaySnapshot{loaded: true}, false, errReserve
+				return nil, mutationBlocked, false, errReserve
 			}
 			if swapped {
-				raw = reservation
-				found = true
-				break
+				return nil, reservation, false, nil
 			}
 		}
 		if !found {
-			return nil, AntigravityReasoningReplaySnapshot{
-				loaded: true,
-			}, false, fmt.Errorf(
-				"could not fence absent antigravity reasoning replay state",
-			)
+			return nil, mutationBlocked, false, fmt.Errorf("could not fence absent antigravity reasoning replay state")
 		}
 		if len(raw) > antigravityReasoningReplayCacheMaxSerializedBytes {
-			return nil, AntigravityReasoningReplaySnapshot{loaded: true, found: true}, false, nil
-		}
-		snapshot := AntigravityReasoningReplaySnapshot{
-			raw:    append([]byte(nil), raw...),
-			loaded: true,
-			found:  true,
+			return nil, mutationBlocked, false, nil
 		}
 		homeItems, deleted, _, branch, okDecode := decodeAntigravityReasoningReplayHomeValue(raw)
-		snapshot.branch = branch
-		if !okDecode || deleted || len(homeItems) == 0 {
-			return nil, snapshot, false, nil
+		if !okDecode {
+			return nil, mutationBlocked, false, nil
 		}
-		if len(homeItems) > AntigravityReasoningReplayCacheMaxItemsPerEntry {
+		snapshot := AntigravityReasoningReplaySnapshot{
+			raw:    bytes.Clone(raw),
+			loaded: true,
+			found:  true,
+			branch: branch,
+		}
+		if deleted || len(homeItems) == 0 {
 			return nil, snapshot, false, nil
 		}
 		normalized, okNormalize := normalizeAntigravityReasoningReplayItems(homeItems)
 		if !okNormalize || len(normalized) != len(homeItems) {
-			return nil, snapshot, false, nil
+			return nil, mutationBlocked, false, nil
+		}
+		if _, errExpire := client.KVExpire(ctx, kvKey, antigravityReasoningReplayCacheTTL); errExpire != nil {
+			return nil, mutationBlocked, false, errExpire
 		}
 		snapshot.items = cloneAntigravityReasoningReplayItems(normalized)
-		if _, errExpire := client.KVExpire(ctx, kvKey, antigravityReasoningReplayCacheTTL); errExpire != nil {
-			return nil, snapshot, false, errExpire
-		}
 		return normalized, snapshot, true, nil
 	}
 
@@ -364,7 +361,7 @@ func getAntigravityReasoningReplayItems(
 		if !reserveAbsent {
 			return nil, AntigravityReasoningReplaySnapshot{}, false, nil
 		}
-		return nil, reserveAntigravityReasoningReplayAbsentLocked(key, now), false, nil
+		return nil, writeAntigravityReasoningReplayTombstoneLocked(key, now), false, nil
 	}
 	entry.Timestamp = now
 	antigravityReasoningReplayEntries[key] = entry
@@ -379,14 +376,13 @@ func getAntigravityReasoningReplayItems(
 	return cloneAntigravityReasoningReplayItems(entry.Items), snapshot, true, nil
 }
 
-// reserveAntigravityReasoningReplayAbsentLocked fences a local miss with a
-// per-key tombstone so eviction of an unrelated key cannot invalidate it.
-// antigravityReasoningReplayMu must be held by the caller.
-func reserveAntigravityReasoningReplayAbsentLocked(
+// writeAntigravityReasoningReplayTombstoneLocked returns the version of the tombstone written under the cache lock.
+func writeAntigravityReasoningReplayTombstoneLocked(
 	key string,
 	now time.Time,
 ) AntigravityReasoningReplaySnapshot {
-	if len(antigravityReasoningReplayEntries) >= antigravityReasoningReplayCacheMaxEntries {
+	if _, found := antigravityReasoningReplayEntries[key]; !found &&
+		len(antigravityReasoningReplayEntries) >= antigravityReasoningReplayCacheMaxEntries {
 		evictOldestAntigravityReasoningReplayEntries(antigravityReasoningReplayCacheEvictBatchSize)
 	}
 	antigravityReasoningReplayNextRevision++
@@ -415,7 +411,7 @@ func ReplaceAntigravityReasoningReplayItemsIfUnchanged(
 	items [][]byte,
 ) (bool, error) {
 	key := antigravityReasoningReplayCacheKey(modelName, sessionKey)
-	if key == "" {
+	if key == "" || snapshot.mutationBlocked {
 		return false, nil
 	}
 	normalized, okNormalize := normalizeAntigravityReasoningReplayItems(items)
@@ -522,12 +518,26 @@ func DeleteAntigravityReasoningReplayItemsIfUnchanged(
 	modelName, sessionKey string,
 	snapshot AntigravityReasoningReplaySnapshot,
 ) (bool, error) {
-	key := antigravityReasoningReplayCacheKey(modelName, sessionKey)
-	if key == "" {
-		return false, nil
-	}
-	if !snapshot.loaded {
+	if !snapshot.loaded && antigravityReasoningReplayCacheKey(modelName, sessionKey) != "" {
 		return true, DeleteAntigravityReasoningReplayItemRequired(ctx, modelName, sessionKey)
+	}
+	_, deleted, err := DeleteAntigravityReasoningReplayItemsIfUnchangedWithSnapshot(
+		ctx, modelName, sessionKey, snapshot,
+	)
+	return deleted, err
+}
+
+// DeleteAntigravityReasoningReplayItemsIfUnchangedWithSnapshot returns the exact
+// tombstone version on success. A failed delete supplies no writable version.
+func DeleteAntigravityReasoningReplayItemsIfUnchangedWithSnapshot(
+	ctx context.Context,
+	modelName, sessionKey string,
+	snapshot AntigravityReasoningReplaySnapshot,
+) (AntigravityReasoningReplaySnapshot, bool, error) {
+	blocked := AntigravityReasoningReplaySnapshot{loaded: true, mutationBlocked: true}
+	key := antigravityReasoningReplayCacheKey(modelName, sessionKey)
+	if key == "" || !snapshot.loaded || snapshot.mutationBlocked {
+		return blocked, false, nil
 	}
 	if ctx == nil {
 		ctx = context.Background()
@@ -535,16 +545,21 @@ func DeleteAntigravityReasoningReplayItemsIfUnchanged(
 	client, homeMode, scopeID, errClient := antigravityReasoningReplayRuntime(ctx)
 	if homeMode {
 		if errClient != nil {
-			return false, errClient
+			return blocked, false, errClient
 		}
 		casClient, supportsCAS := client.(antigravityReasoningReplayCASClient)
 		if !supportsCAS {
-			return false, homekv.ErrCompareAndSwapUnsupported
+			return blocked, false, homekv.ErrCompareAndSwapUnsupported
 		}
-		return casClient.KVCompareAndSwap(
+		tombstone := newAntigravityReasoningReplayHomeTombstone()
+		deleted, err := casClient.KVCompareAndSwap(
 			ctx, antigravityReasoningReplayKVKey(modelName, sessionKey), snapshot.raw, snapshot.found,
-			newAntigravityReasoningReplayTombstone(), antigravityReasoningReplayCacheTTL,
+			tombstone.raw, antigravityReasoningReplayCacheTTL,
 		)
+		if err != nil || !deleted {
+			return blocked, false, err
+		}
+		return tombstone, true, nil
 	}
 	key = antigravityReasoningReplayLocalCacheKey(scopeID, key)
 	cacheCleanupOnce.Do(startCacheCleanup)
@@ -553,17 +568,9 @@ func DeleteAntigravityReasoningReplayItemsIfUnchanged(
 	entry, found := antigravityReasoningReplayEntries[key]
 	if found != snapshot.found || (found && entry.Revision != snapshot.revision) ||
 		(!found && snapshot.evictionEpoch != antigravityReasoningReplayEvictionEpoch) {
-		return false, nil
+		return blocked, false, nil
 	}
-	antigravityReasoningReplayNextRevision++
-	antigravityReasoningReplayEntries[key] = antigravityReasoningReplayEntry{
-		Timestamp: time.Now(), Revision: antigravityReasoningReplayNextRevision,
-		Branch: newAntigravityReasoningReplayGeneration(), Deleted: true,
-	}
-	if len(antigravityReasoningReplayEntries) > antigravityReasoningReplayCacheMaxEntries {
-		evictOldestAntigravityReasoningReplayEntries(antigravityReasoningReplayCacheEvictBatchSize)
-	}
-	return true, nil
+	return writeAntigravityReasoningReplayTombstoneLocked(key, time.Now()), true, nil
 }
 
 // DeleteAntigravityReasoningReplayItem 清除会话回放内容，失败时记录告警
@@ -594,7 +601,7 @@ func DeleteAntigravityReasoningReplayItemRequired(ctx context.Context, modelName
 		_, errSet := client.KVSet(
 			ctx,
 			antigravityReasoningReplayKVKey(modelName, sessionKey),
-			newAntigravityReasoningReplayTombstone(),
+			newAntigravityReasoningReplayHomeTombstone().raw,
 			homekv.KVSetOptions{EX: antigravityReasoningReplayCacheTTL},
 		)
 		return errSet
@@ -602,14 +609,7 @@ func DeleteAntigravityReasoningReplayItemRequired(ctx context.Context, modelName
 	key = antigravityReasoningReplayLocalCacheKey(scopeID, key)
 	cacheCleanupOnce.Do(startCacheCleanup)
 	antigravityReasoningReplayMu.Lock()
-	antigravityReasoningReplayNextRevision++
-	antigravityReasoningReplayEntries[key] = antigravityReasoningReplayEntry{
-		Timestamp: time.Now(), Revision: antigravityReasoningReplayNextRevision,
-		Branch: newAntigravityReasoningReplayGeneration(), Deleted: true,
-	}
-	if len(antigravityReasoningReplayEntries) > antigravityReasoningReplayCacheMaxEntries {
-		evictOldestAntigravityReasoningReplayEntries(antigravityReasoningReplayCacheEvictBatchSize)
-	}
+	writeAntigravityReasoningReplayTombstoneLocked(key, time.Now())
 	antigravityReasoningReplayMu.Unlock()
 	return nil
 }
@@ -636,13 +636,44 @@ func marshalAntigravityReasoningReplayHomeValue(items [][]byte, branch string) (
 	return json.Marshal(stored)
 }
 
+// decodeReasoningReplayHomeItems reads legacy base64 strings and direct JSON objects.
+func decodeReasoningReplayHomeItems(raw []byte) ([][]byte, error) {
+	var elements []json.RawMessage
+	if err := json.Unmarshal(raw, &elements); err != nil {
+		return nil, err
+	}
+	if elements == nil {
+		return nil, fmt.Errorf("reasoning replay value must be an array")
+	}
+	items := make([][]byte, len(elements))
+	for index, element := range elements {
+		switch element[0] {
+		case '{':
+			items[index] = element
+		case '"':
+			if err := json.Unmarshal(element, &items[index]); err != nil {
+				return nil, fmt.Errorf("invalid legacy reasoning replay item %d: %w", index, err)
+			}
+			object := bytes.TrimSpace(items[index])
+			if len(object) == 0 || object[0] != '{' || !json.Valid(items[index]) {
+				return nil, fmt.Errorf("invalid JSON object in legacy reasoning replay item %d", index)
+			}
+		default:
+			return nil, fmt.Errorf("unsupported reasoning replay item type at index %d", index)
+		}
+	}
+	return items, nil
+}
+
 func decodeAntigravityReasoningReplayHomeValue(raw []byte) (
 	items [][]byte,
 	deleted bool,
 	generation, branch string,
 	ok bool,
 ) {
-	if errUnmarshal := json.Unmarshal(raw, &items); errUnmarshal != nil {
+	items, err := decodeReasoningReplayHomeItems(raw)
+	if err != nil {
+		log.Warnf("home kv antigravity reasoning replay decode failed: %v", err)
 		return nil, false, "", "", false
 	}
 	if len(items) == 0 || strings.TrimSpace(
@@ -671,13 +702,14 @@ func antigravityReasoningReplayItemsPrefix(prefix, items [][]byte) bool {
 	return true
 }
 
-func newAntigravityReasoningReplayTombstone() []byte {
+func newAntigravityReasoningReplayHomeTombstone() AntigravityReasoningReplaySnapshot {
+	branch := newAntigravityReasoningReplayGeneration()
 	marker := []byte(`{"type":"","generation":"","branch":"","deleted":true}`)
 	marker, _ = sjson.SetBytes(marker, "type", antigravityReasoningReplayGenerationItemType)
 	marker, _ = sjson.SetBytes(marker, "generation", newAntigravityReasoningReplayGeneration())
-	marker, _ = sjson.SetBytes(marker, "branch", newAntigravityReasoningReplayGeneration())
+	marker, _ = sjson.SetBytes(marker, "branch", branch)
 	raw, _ := json.Marshal([][]byte{marker})
-	return raw
+	return AntigravityReasoningReplaySnapshot{raw: raw, loaded: true, found: true, branch: branch}
 }
 
 // ClearAntigravityReasoningReplayCache clears all Antigravity reasoning replay state.

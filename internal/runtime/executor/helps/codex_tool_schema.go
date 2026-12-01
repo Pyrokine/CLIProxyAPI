@@ -3,8 +3,10 @@ package helps
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"io"
 	"math/big"
+	"strconv"
 	"strings"
 
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/util"
@@ -15,10 +17,10 @@ import (
 
 const codexComplexUnionBranchThreshold = 8
 
-// NormalizeCodexToolSchemas simplifies pure constant unions in Codex tool schemas
-// and removes pattern escapes unsupported by upstream schema validators.
-func NormalizeCodexToolSchemas(body []byte) []byte {
-	updatedTools, changed := normalizeCodexToolList(gjson.GetBytes(body, "tools"))
+// NormalizeCodexToolSchemas simplifies pure constant unions and removes keywords
+// the Codex schema validator cannot represent.
+func NormalizeCodexToolSchemas(body []byte, enforceCodexLimits bool) []byte {
+	updatedTools, changed := normalizeCodexToolList(gjson.GetBytes(body, "tools"), enforceCodexLimits)
 	if !changed {
 		return body
 	}
@@ -30,7 +32,7 @@ func NormalizeCodexToolSchemas(body []byte) []byte {
 	return updatedBody
 }
 
-func normalizeCodexToolList(tools gjson.Result) ([]byte, bool) {
+func normalizeCodexToolList(tools gjson.Result, enforceCodexLimits bool) ([]byte, bool) {
 	if !tools.IsArray() {
 		return nil, false
 	}
@@ -38,7 +40,7 @@ func normalizeCodexToolList(tools gjson.Result) ([]byte, bool) {
 	offset := 0
 	tools.ForEach(
 		func(_, tool gjson.Result) bool {
-			updatedTool, changed := normalizeCodexTool(tool)
+			updatedTool, changed := normalizeCodexTool(tool, enforceCodexLimits)
 			if !changed {
 				return true
 			}
@@ -58,10 +60,10 @@ func normalizeCodexToolList(tools gjson.Result) ([]byte, bool) {
 	return append(updated, tools.Raw[offset:]...), true
 }
 
-func normalizeCodexTool(tool gjson.Result) ([]byte, bool) {
+func normalizeCodexTool(tool gjson.Result, enforceCodexLimits bool) ([]byte, bool) {
 	switch tool.Get("type").String() {
 	case "namespace":
-		updatedTools, changed := normalizeCodexToolList(tool.Get("tools"))
+		updatedTools, changed := normalizeCodexToolList(tool.Get("tools"), enforceCodexLimits)
 		if !changed {
 			return nil, false
 		}
@@ -76,7 +78,7 @@ func normalizeCodexTool(tool gjson.Result) ([]byte, bool) {
 	if !params.Exists() || !params.IsObject() {
 		return nil, false
 	}
-	updatedParams, paramsChanged := normalizeCodexParameters(params)
+	updatedParams, paramsChanged := normalizeCodexParameters(params, enforceCodexLimits)
 	if !paramsChanged {
 		return nil, false
 	}
@@ -87,10 +89,12 @@ func normalizeCodexTool(tool gjson.Result) ([]byte, bool) {
 	return updatedTool, true
 }
 
-func normalizeCodexParameters(params gjson.Result) ([]byte, bool) {
+func normalizeCodexParameters(params gjson.Result, enforceCodexLimits bool) ([]byte, bool) {
 	rawParams := []byte(params.Raw)
 	changed := false
-	if sanitizedParams, patternChanged := stripCodexIncompatiblePatterns(rawParams); patternChanged {
+	if sanitizedParams, schemaChanged := stripUnsupportedCodexSchemaKeywords(
+		rawParams, enforceCodexLimits,
+	); schemaChanged {
 		rawParams = sanitizedParams
 		params = gjson.ParseBytes(rawParams)
 		changed = true
@@ -118,12 +122,15 @@ func normalizeCodexParameters(params gjson.Result) ([]byte, bool) {
 	return rawParams, changed
 }
 
-func stripCodexIncompatiblePatterns(raw []byte) ([]byte, bool) {
+func stripUnsupportedCodexSchemaKeywords(raw []byte, enforceCodexLimits bool) ([]byte, bool) {
 	rawText := string(raw)
 	if !strings.Contains(rawText, `\p{`) &&
 		!strings.Contains(rawText, `\P{`) &&
 		!strings.Contains(rawText, `\u`) &&
-		!strings.Contains(rawText, `\\0`) {
+		!strings.Contains(rawText, `\\0`) &&
+		(!enforceCodexLimits || !strings.Contains(rawText, `"uniqueItems"`) &&
+			!strings.Contains(rawText, `"minimum"`) && !strings.Contains(rawText, `"maximum"`) &&
+			!strings.Contains(rawText, `"exclusiveMinimum"`) && !strings.Contains(rawText, `"exclusiveMaximum"`)) {
 		return raw, false
 	}
 
@@ -137,7 +144,7 @@ func stripCodexIncompatiblePatterns(raw []byte) ([]byte, bool) {
 	if errTrailing := decoder.Decode(&trailing); errTrailing != io.EOF {
 		return raw, false
 	}
-	if !stripCodexIncompatiblePatternsFromSchema(root) {
+	if !stripUnsupportedCodexSchemaKeywordsFromSchema(root, enforceCodexLimits) {
 		return raw, false
 	}
 
@@ -150,13 +157,25 @@ func stripCodexIncompatiblePatterns(raw []byte) ([]byte, bool) {
 	return bytes.TrimSpace(buffer.Bytes()), true
 }
 
-func stripCodexIncompatiblePatternsFromSchema(value any) bool {
+func stripUnsupportedCodexSchemaKeywordsFromSchema(value any, enforceCodexLimits bool) bool {
 	changed := false
 	switch schema := value.(type) {
 	case map[string]any:
 		if pattern, ok := schema["pattern"].(string); ok && util.HasUnsupportedUnicodePropertyEscape(pattern) {
 			delete(schema, "pattern")
 			changed = true
+		}
+		if enforceCodexLimits {
+			for _, keyword := range []string{"minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum"} {
+				if bound, ok := schema[keyword].(json.Number); ok && codexIntegerBoundOutOfRange(bound) {
+					delete(schema, keyword)
+					changed = true
+				}
+			}
+			if _, ok := schema["uniqueItems"]; ok {
+				delete(schema, "uniqueItems")
+				changed = true
+			}
 		}
 
 		if patternProperties, ok := schema["patternProperties"].(map[string]any); ok {
@@ -166,7 +185,7 @@ func stripCodexIncompatiblePatternsFromSchema(value any) bool {
 					changed = true
 					continue
 				}
-				if stripCodexIncompatiblePatternsFromSchema(child) {
+				if stripUnsupportedCodexSchemaKeywordsFromSchema(child, enforceCodexLimits) {
 					changed = true
 				}
 			}
@@ -181,25 +200,69 @@ func stripCodexIncompatiblePatternsFromSchema(value any) bool {
 				continue
 			}
 			for _, child := range children {
-				if stripCodexIncompatiblePatternsFromSchema(child) {
+				if stripUnsupportedCodexSchemaKeywordsFromSchema(child, enforceCodexLimits) {
 					changed = true
 				}
 			}
 		}
 		for _, keyword := range util.SchemaValueKeywords {
 			child, exists := schema[keyword]
-			if exists && stripCodexIncompatiblePatternsFromSchema(child) {
+			if exists && stripUnsupportedCodexSchemaKeywordsFromSchema(child, enforceCodexLimits) {
 				changed = true
 			}
 		}
 	case []any:
 		for _, child := range schema {
-			if stripCodexIncompatiblePatternsFromSchema(child) {
+			if stripUnsupportedCodexSchemaKeywordsFromSchema(child, enforceCodexLimits) {
 				changed = true
 			}
 		}
 	}
 	return changed
+}
+
+func codexIntegerBoundOutOfRange(number json.Number) bool {
+	raw := number.String()
+	mantissa := raw
+	var exponent string
+	if index := strings.IndexAny(raw, "eE"); index >= 0 {
+		mantissa, exponent = raw[:index], raw[index+1:]
+	}
+	mantissa, negative := strings.CutPrefix(mantissa, "-")
+	whole, fraction, _ := strings.Cut(mantissa, ".")
+	digits := strings.TrimLeft(whole+fraction, "0")
+	if digits == "" {
+		return false
+	}
+	var power int64
+	if exponent != "" {
+		var err error
+		power, err = strconv.ParseInt(exponent, 10, 64)
+		if err != nil {
+			return errors.Is(err, strconv.ErrRange) && !strings.HasPrefix(exponent, "-")
+		}
+	}
+	if power < -int64(len(raw)) {
+		return false
+	}
+	if power > int64(len(raw))+19 {
+		return true
+	}
+	// Compare exact decimal digits so boundary values do not round and exponents cannot allocate large integers.
+	significant := strings.TrimRight(digits, "0")
+	zeroes := power - int64(len(fraction)) + int64(len(digits)-len(significant))
+	if zeroes < 0 {
+		return false
+	}
+	if int64(len(significant))+zeroes > 19 {
+		return true
+	}
+	integer := significant + strings.Repeat("0", int(zeroes))
+	if negative {
+		integer = "-" + integer
+	}
+	_, err := strconv.ParseInt(integer, 10, 64)
+	return errors.Is(err, strconv.ErrRange)
 }
 
 func normalizeCodexPropertySchema(property gjson.Result) ([]byte, bool) {

@@ -14,6 +14,28 @@ import (
 	"github.com/tidwall/gjson"
 )
 
+func TestCodexCountTokensAcceptsResponsesMessageShapes(t *testing.T) {
+	codec, err := tokenizerForCodexModel("gpt-5.4")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err := codec.Count("a synthetic message with several words")
+	if err != nil || want == 0 {
+		t.Fatalf("reference count = %d, err = %v", want, err)
+	}
+	for _, body := range []string{
+		`{"input":"a synthetic message with several words"}`,
+		`{"input":[{"type":"message","role":"user","content":"a synthetic message with several words"}]}`,
+		`{"input":[{"role":"user","content":"a synthetic message with several words"}]}`,
+		`{"input":[{"role":"user","content":[{"type":"input_text","text":"a synthetic message with several words"}]}]}`,
+	} {
+		got, err := countCodexInputTokens(codec, []byte(body))
+		if err != nil || got != int64(want) {
+			t.Errorf("count(%s) = %d, %v; want %d", body, got, err, want)
+		}
+	}
+}
+
 func TestCodexCountTokensUsesFinalRequestPayload(t *testing.T) {
 	marker := strings.Repeat("synthetic operator instructions affect the provider prompt ", 100)
 	for _, test := range []struct {

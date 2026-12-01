@@ -30,6 +30,136 @@ func parseClaudeResponsesSSEEvent(t *testing.T, chunk []byte) (string, gjson.Res
 	return event, gjson.Parse(data)
 }
 
+func TestClaudeResponsesFallbackEvidence(t *testing.T) {
+	const primary = "claude-opus-5-5"
+	const served = "claude-opus-4-8"
+	const orig = `{"model":"client-alias","instructions":"retain this"}`
+	const wire = `{"model":"` + primary + `","fallbacks":"default"}`
+	const block = `{"type":"fallback","from":{"model":"` +
+		primary + `"},"to":{"model":"` + served + `"},"trigger":{"type":"refusal","category":"fixture"}}`
+	const finalUsage = `{"input_tokens":8,"output_tokens":4,"iterations":[{"type":"message","model":"` +
+		primary + `","output_tokens":73},{"type":"fallback_message","model":"` + served + `","output_tokens":4}]}`
+	const delta = `{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":` + finalUsage + `}`
+	const stop = `{"type":"message_stop"}`
+	events := []string{
+		`{"type":"message_start","message":{"id":"msg_fb","model":"` + primary + `","usage":{"input_tokens":8}}}`,
+		`{"type":"content_block_start","index":0,"content_block":{"type":"text"}}`,
+		`{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"before"}}`,
+		`{"type":"content_block_stop","index":0}`,
+		`{"type":"content_block_start","index":1,"content_block":` + block + `}`,
+		`{"type":"content_block_stop","index":1}`,
+		`{"type":"content_block_start","index":2,"content_block":{"type":"text"}}`,
+		`{"type":"content_block_delta","index":2,"delta":{"type":"text_delta","text":"after"}}`,
+		`{"type":"content_block_stop","index":2}`,
+		delta,
+	}
+	check := func(t *testing.T, payload gjson.Result) {
+		t.Helper()
+		if payload.Get("model").Str != served ||
+			payload.Get("fallback.from.model").Str != primary || payload.Get("fallback.to.model").Str != served ||
+			payload.Get("fallbacks.#").Int() != 1 || payload.Get(
+			"fallback.trigger.category",
+		).Str != "fixture" || payload.Get("fallback.output_index").Int() != 1 ||
+			payload.Get("instructions").Str != "retain this" ||
+			payload.Get("usage.total_tokens").Int() != 12 ||
+			payload.Get("output.0.content.0.text").Str != "before" ||
+			payload.Get("output.1.content.0.text").Str != "after" {
+			t.Fatalf("final Responses output lost the model, stages, or original fields: %s", payload.Raw)
+		}
+	}
+	t.Run(
+		"stream and actual terminal", func(t *testing.T) {
+			var state any
+			var receipt, terminal int
+			for _, event := range append(events, stop, stop) {
+				for _, frame := range convertClaudeResponseToOpenAIResponses(
+					t.Context(), primary, []byte(orig), []byte(wire), []byte("data: "+event), &state,
+				) {
+					kind, data := parseClaudeResponsesSSEEvent(t, frame)
+					response := data.Get("response")
+					if kind == "response.created" &&
+						(response.Get("model").Str != "client-alias" || response.Get("fallback").Exists()) {
+						t.Fatalf("response.created inferred a fallback from the request: %s", data.Raw)
+					}
+					if kind == "response.in_progress" && response.Get("fallback").Exists() {
+						receipt++
+						if response.Get("model").Str != served || response.Get("fallback.to.model").Str != served ||
+							response.Get("fallback.output_index").Int() != 1 {
+							t.Fatalf("response.in_progress lacks the confirmed serving model or boundary: %s", data.Raw)
+						}
+					}
+					if kind == "response.completed" {
+						terminal++
+						if event != stop {
+							t.Fatalf("terminal preceded message_stop: %s", data.Raw)
+						}
+						check(t, response)
+					}
+				}
+			}
+			if receipt != 1 || terminal != 1 {
+				t.Fatalf("fallback receipts=%d, terminal frames=%d, want one each", receipt, terminal)
+			}
+		},
+	)
+	t.Run(
+		"native and iteration-only replies", func(t *testing.T) {
+			native := []byte(
+				`{"type":"message","id":"msg_fb","model":"` +
+					primary + `","content":[{"type":"text","text":"before"},` +
+					block + `,{"type":"text","text":"after"}],"stop_reason":"end_turn","usage":` + finalUsage + `}`,
+			)
+			check(
+				t, gjson.ParseBytes(
+					convertClaudeResponseToOpenAIResponsesNonStream(
+						t.Context(), primary, []byte(orig), []byte(wire), native, nil,
+					),
+				),
+			)
+			sticky := []byte(
+				`{"type":"message","id":"msg_fb","model":"` +
+					served + `","content":[],"stop_reason":"refusal","usage":` + finalUsage + `}`,
+			)
+			out := gjson.ParseBytes(
+				convertClaudeResponseToOpenAIResponsesNonStream(
+					t.Context(), primary, []byte(orig), []byte(wire), sticky, nil,
+				),
+			)
+			if out.Get("model").Str != served || out.Get("fallback.to.model").Str != served ||
+				out.Get("fallback.output_index").Exists() ||
+				out.Get("status").Str != "incomplete" ||
+				out.Get("incomplete_details.reason").Str != "content_filter" {
+				t.Fatalf("iteration-only evidence changed the refusal or invented a boundary: %s", out.Raw)
+			}
+		},
+	)
+	t.Run(
+		"ordinary snapshot alias", func(t *testing.T) {
+			var state any
+			start := []byte(
+				`data: {"type":"message_start","message":{"id":"msg_fb","model":"` + primary + `-20261001"}}`,
+			)
+			frames := convertClaudeResponseToOpenAIResponses(
+				t.Context(), primary, []byte(orig), []byte(wire), start, &state,
+			)
+			frames = append(
+				frames, convertClaudeResponseToOpenAIResponses(
+					t.Context(), primary, []byte(orig), []byte(wire), []byte("data: "+stop), &state,
+				)...,
+			)
+			if len(frames) != 3 {
+				t.Fatalf("unexpected frames: %q", frames)
+			}
+			for _, frame := range frames {
+				_, data := parseClaudeResponsesSSEEvent(t, frame)
+				if data.Get("response.model").Str != "client-alias" || data.Get("response.fallback").Exists() {
+					t.Fatalf("snapshot changed alias or reported an unconfirmed fallback: %s", data.Raw)
+				}
+			}
+		},
+	)
+}
+
 func TestClaudeResponsesStopReasonStatus(t *testing.T) {
 	for _, tc := range []struct {
 		reason, status, details string

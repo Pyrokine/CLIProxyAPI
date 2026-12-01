@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/config"
+	"github.com/Pyrokine/CLIProxyAPI/v6/internal/runtime/executor"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/util"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/watcher/synthesizer"
 	coreauth "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/auth"
@@ -387,7 +388,7 @@ func TestPatchClaudeKeyMaskedIdentityPreservesCloak(t *testing.T) {
 	}
 }
 
-func TestPatchClaudeKeyNativeToolSearchPersists(t *testing.T) {
+func TestPatchClaudeKeyNativeToolSearchPersistsAndControlsEligibility(t *testing.T) {
 	h := newConfigListTestHandler(
 		t, &config.Config{
 			Claude: config.ClaudeConfig{ToolSearch: true},
@@ -438,6 +439,24 @@ func TestPatchClaudeKeyNativeToolSearchPersists(t *testing.T) {
 					len(body.Keys) != 1 || !reflect.DeepEqual(body.Keys[0].Override, tc.value) ||
 					strings.Contains(readback.Body.String(), "synthetic-search-key") {
 					t.Fatalf("unexpected readback for %s: %v", tc.name, err)
+				}
+				auths, err := synthesizer.NewConfigSynthesizer().Synthesize(
+					&synthesizer.SynthesisContext{
+						Config: stored, IDGenerator: synthesizer.NewStableIDGenerator(),
+					},
+				)
+				if err != nil || len(auths) != 1 {
+					t.Fatalf("synthesize Claude key: %d entries, %v", len(auths), err)
+				}
+				wantSupport := tc.value != nil && *tc.value
+				if executor.NewClaudeExecutor(stored).SupportsNativeToolSearch(
+					auths[0], "claude-sonnet-4-6",
+				) != wantSupport {
+					t.Fatal("persisted override did not control the selected gateway")
+				}
+				stored.Claude.ToolSearch = false
+				if executor.NewClaudeExecutor(stored).SupportsNativeToolSearch(auths[0], "claude-sonnet-4-6") {
+					t.Fatal("credential override bypassed the deployment switch")
 				}
 			},
 		)

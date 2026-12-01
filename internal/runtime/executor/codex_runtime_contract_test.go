@@ -29,6 +29,29 @@ func runtimeCodexAuth(url string) *cliproxyauth.Auth {
 	}
 }
 
+func TestCodexWebsocketTransportLossKeepsWriteCertainty(t *testing.T) {
+	session := &codexWebsocketSession{}
+	conn := &websocket.Conn{}
+	session.resetUpstreamDisconnectError(conn)
+	session.setUpstreamDisconnectError(conn, io.ErrUnexpectedEOF)
+	beforeWrite := session.writeMessage(conn, websocket.TextMessage, []byte(`{"type":"response.create"}`))
+	if !core.IsUpstreamWebsocketReplayRequired(beforeWrite) {
+		t.Fatalf("known lost connection did not request complete input: %v", beforeWrite)
+	}
+	for _, failure := range []error{
+		mapCodexWebsocketWriteError(session, conn, io.ErrUnexpectedEOF),
+		mapCodexWebsocketReadError(io.ErrUnexpectedEOF),
+	} {
+		var disp core.ExecutionDispositionError
+		if !errors.Is(failure, io.ErrUnexpectedEOF) || !errors.As(failure, &disp) ||
+			disp.ExecutionDisposition().Outcome != core.ExecutionOutcomeUnknown ||
+			disp.ExecutionDisposition().RetryDirective != core.RetryDirectiveNoRetry ||
+			core.IsUpstreamWebsocketReplayRequired(failure) {
+			t.Fatalf("unknown execution was treated as safe replay: %v", failure)
+		}
+	}
+}
+
 func TestCodexRuntimeCancellationOwnsEphemeralSocket(t *testing.T) {
 	peerCh := make(chan *websocket.Conn, 1)
 	release := make(chan struct{})

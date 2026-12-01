@@ -5,7 +5,7 @@
 ## 接口
 
 | 方法   | 路径                          | 用途                       |
-|--------|-------------------------------|----------------------------|
+| ------ | ----------------------------- | -------------------------- |
 | `POST` | `/v1/live`                    | 创建 Live 会话             |
 | `GET`  | `/v1/live/:call_id`           | 连接 Live sideband         |
 | `POST` | `/v1/realtime/calls`          | 创建兼容 Realtime 会话     |
@@ -49,14 +49,14 @@ Media relay 默认关闭，可通过以下配置开启：
 
 ```yaml
 codex:
-  live-media-relay:
-    enabled: true
-    max-sessions: 32
-    disable-private-remote-ips: false
-    public-ip: ""
-    udp-port-min: 0
-    udp-port-max: 0
-    ice-servers: []
+    live-media-relay:
+        enabled: true
+        max-sessions: 32
+        disable-private-remote-ips: false
+        public-ip: ''
+        udp-port-min: 0
+        udp-port-max: 0
+        ice-servers: []
 ```
 
 开启后，CPA 创建两个 `PeerConnection`：

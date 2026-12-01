@@ -36,7 +36,7 @@ func TestCodexRequiredFieldsOriginalMinimalInput(t *testing.T) {
 	output := ConvertOpenAIResponsesRequestToCodex("gpt-5.6", input, true)
 	if gjson.GetBytes(output, "stream").Type != gjson.True ||
 		gjson.GetBytes(output, "store").Type != gjson.False ||
-		gjson.GetBytes(output, "parallel_tool_calls").Type != gjson.True {
+		gjson.GetBytes(output, "parallel_tool_calls").Type != gjson.False {
 		t.Fatalf("required boolean fields changed: %s", output)
 	}
 	include := gjson.GetBytes(output, "include").Array()
@@ -46,8 +46,11 @@ func TestCodexRequiredFieldsOriginalMinimalInput(t *testing.T) {
 	if gjson.GetBytes(output, "input.0.role").String() != "developer" {
 		t.Fatalf("original system role was not normalized: %s", output)
 	}
+	if got := gjson.GetBytes(output, "max_output_tokens").Raw; got != "4096" {
+		t.Fatalf("max_output_tokens = %q, want 4096: %s", got, output)
+	}
 	for _, field := range []string{
-		"max_output_tokens", "max_completion_tokens", "temperature", "top_p", "service_tier", "truncation", "user",
+		"max_completion_tokens", "temperature", "top_p", "service_tier", "truncation", "user",
 	} {
 		if gjson.GetBytes(output, field).Exists() {
 			t.Fatalf("%s should be removed: %s", field, output)

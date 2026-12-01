@@ -1199,8 +1199,8 @@ func TestClaudeFallbackUsesFinalModelAtTransport(t *testing.T) {
 		name, model, finalModel, extra, want string
 		filter                               bool
 	}{
-		{name: "Opus default", model: "claude-opus-5-5", want: "claude-opus-4-8"},
-		{name: "Fable default", model: "claude-fable-5-1", want: "claude-opus-5"},
+		{name: "Opus enabled", model: "claude-opus-5-5", want: "claude-opus-4-8"},
+		{name: "Fable enabled", model: "claude-fable-5-1", want: "claude-opus-5"},
 		{name: "Opus becomes Fable", model: "claude-opus-5-5", finalModel: "claude-fable-5-1", want: "claude-opus-5"},
 		{name: "Fable becomes Opus", model: "claude-fable-5-1", finalModel: "claude-opus-5-5", want: "claude-opus-4-8"},
 		{name: "Sonnet becomes Opus", model: "claude-sonnet-5", finalModel: "claude-opus-5-5", want: "claude-opus-4-8"},
@@ -1214,7 +1214,7 @@ func TestClaudeFallbackUsesFinalModelAtTransport(t *testing.T) {
 		for _, operation := range []string{"messages", "stream"} {
 			t.Run(
 				test.name+"/"+operation, func(t *testing.T) {
-					cfg := &config.Config{}
+					cfg := &config.Config{Claude: config.ClaudeConfig{ServerSideFallback: true}}
 					models := []config.PayloadModelRule{{Name: "*", Protocol: "claude"}}
 					if test.finalModel != "" {
 						cfg.Payload.Override = []config.PayloadRule{

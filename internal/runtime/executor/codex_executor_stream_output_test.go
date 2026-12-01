@@ -134,6 +134,20 @@ func TestCodexTerminalOriginalErrorFieldsAndStatus(t *testing.T) {
 	}
 }
 
+func TestCodexTerminalRetryHintDoesNotReplayAcceptedOutput(t *testing.T) {
+	payload := []byte(`{"type":"response.failed","response":{"usage":{"output_tokens":2},` +
+		`"error":{"type":"usage_limit_reached","resets_in_seconds":5,"message":"synthetic limit"}}}`)
+	err, ok := parseCodexEventError(payload)
+	var typed core.ExecutionDispositionError
+	if !ok || !errors.As(err, &typed) || typed.ExecutionDisposition().RetryDirective != core.RetryDirectiveNoRetry {
+		t.Fatalf("accepted output retained a retry directive: %v", err)
+	}
+	var retry interface{ RetryAfter() *time.Duration }
+	if !errors.As(err, &retry) || retry.RetryAfter() == nil || *retry.RetryAfter() != 5*time.Second {
+		t.Fatalf("failure lost the observed reset: %v", err)
+	}
+}
+
 func TestCodexTransportFailureBeforeAndAfterTerminal(t *testing.T) {
 	for _, stream := range []bool{false, true} {
 		for _, completed := range []bool{false, true} {
@@ -149,9 +163,11 @@ func TestCodexTransportFailureBeforeAndAfterTerminal(t *testing.T) {
 						ctx, devinTestRoundTripper(
 							func(r *http.Request) (*http.Response, error) {
 								calls++
-								frame := ""
+								frame := `data: {"type":"response.in_progress","response":{"id":"resp_partial",` +
+									(`"model":"gpt-5.5","usage":{"input_tokens":1,"output_tokens":2,` +
+										`"total_tokens":3}}}`) + "\n\n"
 								if completed {
-									frame = `data: {"type":"response.completed","response":{"id":"resp_partial",` +
+									frame += `data: {"type":"response.completed","response":{"id":"resp_partial",` +
 										`"model":"gpt-5.5","output":[],"usage":{"input_tokens":1,"output_tokens":2,` +
 										`"total_tokens":3}}}` + "\n\n"
 								}
@@ -199,9 +215,9 @@ func TestCodexTransportFailureBeforeAndAfterTerminal(t *testing.T) {
 						}
 					}
 					record := capture.next(t)
-					if record.Failed == completed {
+					if record.Failed == completed || record.Detail.TotalTokens != 3 {
 						t.Fatalf(
-							"terminal outcome and usage disagree: completed=%t record=%+v",
+							"terminal outcome or observed usage changed: completed=%t record=%+v",
 							completed,
 							record,
 						)

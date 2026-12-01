@@ -48,6 +48,112 @@ func TestReadCodexResponseBodyRequiresEOFWithinLimit(t *testing.T) {
 	}
 }
 
+func TestCodexFinalOutputBudgetUsesActualEndpoint(t *testing.T) {
+	for _, tt := range []struct {
+		name, value, baseURL, alt string
+		siwc, reject              bool
+	}{
+		{name: "official small", value: "15", reject: true},
+		{name: "official minimum", value: "16"},
+		{name: "official null", value: "null"},
+		{name: "official zero", value: "0"},
+		{name: "official fraction", value: "2.5"},
+		{name: "explicit compact", value: "8", alt: "responses/compact"},
+		{name: "custom endpoint", value: "8", baseURL: "https://synthetic.invalid/v1"},
+		{name: "SIWC endpoint", value: "8", siwc: true},
+	} {
+		t.Run(
+			tt.name, func(t *testing.T) {
+				ctx := t.Context()
+				if tt.siwc {
+					ctx = context.WithValue(ctx, codexSIWCContextKey{}, true)
+				}
+				const model = "gpt-5.5"
+				opts := cliproxyexecutor.Options{Alt: tt.alt, SourceFormat: sdktranslator.FormatCodex}
+				prepared := codexResponsesBodyResult{
+					auth:      &cliproxyauth.Auth{Attributes: map[string]string{"base_url": tt.baseURL}},
+					baseModel: model, from: opts.SourceFormat,
+				}
+				req := cliproxyexecutor.Request{Model: model}
+				finish := codexPayloadFinalizer(ctx, nil, &prepared, &req, opts, "codex")
+				body, err := finish([]byte(`{"model":"gpt-5.5","max_output_tokens":` + tt.value + `}`))
+				if tt.reject {
+					classified, ok := errors.AsType[cliproxyexecutor.ExecutionDispositionError](err)
+					if statusErrCode(err) != http.StatusBadRequest || !ok ||
+						classified.ExecutionDisposition().DispatchPhase != cliproxyexecutor.DispatchPhaseNotSent ||
+						classified.ExecutionDisposition().RetryDirective != cliproxyexecutor.RetryDirectiveNoRetry {
+						t.Fatalf("expected request-local rejection before dispatch, got %v", err)
+					}
+					return
+				}
+				if got := gjson.GetBytes(body, "max_output_tokens").Raw; err != nil || got != tt.value {
+					t.Fatalf("output budget %q, want %q, error %v", got, tt.value, err)
+				}
+			},
+		)
+	}
+}
+
+func TestCodexOutputBudgetSurvivesRegisteredTranslation(t *testing.T) {
+	for _, tt := range []struct {
+		format sdktranslator.Format
+		body   string
+	}{
+		{sdktranslator.FormatClaude, `{"messages":[{"role":"user","content":"synthetic"}],"max_tokens":%d}`},
+		{
+			sdktranslator.FormatOpenAI,
+			`{"messages":[{"role":"user","content":"synthetic"}],"max_tokens":48,"max_completion_tokens":%d}`,
+		},
+		{sdktranslator.FormatOpenAIResponse, `{"input":"synthetic","max_output_tokens":%d,"max_completion_tokens":48}`},
+		{
+			sdktranslator.FormatGemini,
+			`{"contents":[{"role":"user","parts":[{"text":"synthetic"}]}],"generationConfig":{"maxOutputTokens":%d}}`,
+		},
+		{sdktranslator.FormatInteractions, `{"input":"synthetic","max_output_tokens":%d}`},
+		{sdktranslator.FormatCodex, `{"input":"synthetic","max_output_tokens":%d}`},
+	} {
+		for _, budget := range []int{8, 24} {
+			t.Run(
+				fmt.Sprintf("%s/%d", tt.format, budget), func(t *testing.T) {
+					calls := 0
+					ctx := util.WithRoundTripper(
+						t.Context(), proxyTestRoundTripper(
+							func(r *http.Request) (*http.Response, error) {
+								calls++
+								body, err := io.ReadAll(r.Body)
+								if err != nil {
+									return nil, err
+								}
+								if got := gjson.GetBytes(body, "max_output_tokens").Raw; got != strconv.Itoa(budget) {
+									t.Errorf("wire budget %q, want %d", got, budget)
+								}
+								return &http.Response{
+									StatusCode: http.StatusTeapot, Header: http.Header{}, Request: r,
+									Body: io.NopCloser(strings.NewReader(`{"error":{"message":"synthetic response"}}`)),
+								}, nil
+							},
+						),
+					)
+					exec := newCodexExecutor(&config.Config{})
+					auth := &cliproxyauth.Auth{Provider: "codex", Metadata: map[string]any{"access_token": "synthetic"}}
+					payload := []byte(fmt.Sprintf(tt.body, budget))
+					_, err := exec.Execute(
+						ctx, auth, cliproxyexecutor.Request{Model: "gpt-5.5", Payload: payload},
+						cliproxyexecutor.Options{SourceFormat: tt.format},
+					)
+					if budget < 16 {
+						if statusErrCode(err) != http.StatusBadRequest || calls != 0 {
+							t.Fatalf("small budget reached upstream: calls=%d, err=%v", calls, err)
+						}
+					} else if statusErrCode(err) != http.StatusTeapot || calls != 1 {
+						t.Fatalf("request did not reach its synthetic backend: calls=%d, err=%v", calls, err)
+					}
+				},
+			)
+		}
+	}
+}
+
 func TestParseCodexRetryAfter(t *testing.T) {
 	now := time.Unix(1_700_000_000, 0)
 	tests := []struct {
@@ -235,7 +341,8 @@ func TestCodexRefreshUpdatesPlanTypeForRuntimeAndPersistence(t *testing.T) {
 					Attributes: map[string]string{"plan_type": tc.oldPlan},
 					Storage:    storage,
 				}
-				refreshed, err := newCodexExecutor(&config.Config{}).Refresh(context.Background(), auth)
+				ctx := codexauth.WithRefreshJournal(t.Context(), codexauth.FileRefreshJournal{Dir: t.TempDir()})
+				refreshed, err := newCodexExecutor(&config.Config{}).Refresh(ctx, auth)
 				if err != nil {
 					t.Fatalf("Refresh() error = %v", err)
 				}
@@ -888,10 +995,13 @@ func TestCodexExecuteMissingCompletionIsRequestScoped(t *testing.T) {
 	)
 	defer server.Close()
 
+	capture := newCodexContractUsageCapture(t)
 	exec := newCodexExecutor(&config.Config{})
 	_, err := exec.Execute(
-		context.Background(),
-		&cliproxyauth.Auth{Attributes: map[string]string{"api_key": "test", "base_url": server.URL}},
+		t.Context(),
+		&cliproxyauth.Auth{
+			ID: capture.authID, Attributes: map[string]string{"api_key": "test", "base_url": server.URL},
+		},
 		cliproxyexecutor.Request{Model: "gpt-5.5", Payload: []byte(`{"model":"gpt-5.5","input":"hi"}`)},
 		cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatOpenAIResponse},
 	)
@@ -901,6 +1011,10 @@ func TestCodexExecuteMissingCompletionIsRequestScoped(t *testing.T) {
 	var requestErr cliproxyexecutor.RequestScopedError
 	if !errors.As(err, &requestErr) || !requestErr.IsRequestScoped() {
 		t.Fatalf("Execute error = %T %v, want request-scoped error", err, err)
+	}
+	if record := capture.next(t); !record.Failed || record.Completed ||
+		record.Fail.Code != usage.FailureStreamTruncatedCode || record.Fail.StatusCode != http.StatusRequestTimeout {
+		t.Fatalf("incomplete response usage = %+v", record.Fail)
 	}
 }
 
@@ -914,10 +1028,13 @@ func TestCodexExecuteStreamMissingCompletionIsRequestScoped(t *testing.T) {
 	)
 	defer server.Close()
 
+	capture := newCodexContractUsageCapture(t)
 	exec := newCodexExecutor(&config.Config{})
 	stream, err := exec.ExecuteStream(
-		context.Background(),
-		&cliproxyauth.Auth{Attributes: map[string]string{"api_key": "test", "base_url": server.URL}},
+		t.Context(),
+		&cliproxyauth.Auth{
+			ID: capture.authID, Attributes: map[string]string{"api_key": "test", "base_url": server.URL},
+		},
 		cliproxyexecutor.Request{
 			Model:   "gpt-5.5",
 			Payload: []byte(`{"model":"gpt-5.5","stream":true,"input":"hi"}`),
@@ -939,6 +1056,10 @@ func TestCodexExecuteStreamMissingCompletionIsRequestScoped(t *testing.T) {
 	var requestErr cliproxyexecutor.RequestScopedError
 	if !errors.As(streamErr, &requestErr) || !requestErr.IsRequestScoped() {
 		t.Fatalf("stream error = %T %v, want request-scoped error", streamErr, streamErr)
+	}
+	if record := capture.next(t); !record.Failed || record.Completed ||
+		record.Fail.Code != usage.FailureStreamTruncatedCode || record.Fail.StatusCode != http.StatusRequestTimeout {
+		t.Fatalf("incomplete stream usage = %+v", record.Fail)
 	}
 }
 

@@ -24,6 +24,7 @@ type claudeToInteractionsStreamState struct {
 	StatusUpdated      bool
 	Completed          bool
 	Done               bool
+	StopReason         string
 	UsageRaw           []byte
 	StepIndex          int
 	ActiveStepIndex    int
@@ -116,6 +117,7 @@ func convertClaudeMessageToInteractions(modelName string, root gjson.Result) []b
 			return true
 		},
 	)
+	out, _ = sjson.SetBytes(out, "status", claudeInteractionsStatus(root.Get("stop_reason").String()))
 	out = setInteractionsUsageFromClaude(out, "usage", root.Get("usage"))
 	return out
 }
@@ -159,10 +161,12 @@ func convertClaudeSSEToInteractionsNonStream(modelName string, rawJSON []byte) [
 			}
 		case "message_delta":
 			mergeClaudeUsage(st, root.Get("usage"))
+			st.StopReason = firstNonEmptyString(root.Get("delta.stop_reason").String(), st.StopReason)
 		case "error":
 			return convertClaudeMessageToInteractions(modelName, root)
 		}
 	}
+	out, _ = sjson.SetBytes(out, "status", claudeInteractionsStatus(st.StopReason))
 	out = setInteractionsUsageFromClaude(out, "usage", claudeMergedUsage(st))
 	return out
 }
@@ -202,9 +206,11 @@ func convertClaudeEventToInteractions(
 		return claudeContentBlockStopToInteractions(root, st)
 	case "message_delta":
 		mergeClaudeUsage(st, root.Get("usage"))
-		out := appendClaudeInteractionsStepStop(nil, st)
-		out = appendClaudeInteractionsCompleted(out, st, modelName, root)
-		return out
+		st.StopReason = firstNonEmptyString(root.Get("delta.stop_reason").String(), st.StopReason)
+		if st.StopReason == "" {
+			return nil
+		}
+		return appendClaudeInteractionsCompleted(nil, st, modelName, root)
 	case "message_stop":
 		if st.Completed {
 			return nil
@@ -665,6 +671,12 @@ func appendClaudeInteractionsCompleted(
 	}
 	completed = setInteractionsUsageFromClaude(completed, "interaction.usage", usage)
 	eventType := "interaction.completed"
+	status := claudeInteractionsStatus(st.StopReason)
+	if status == "failed" {
+		eventType = "interaction.failed"
+	}
+	completed, _ = sjson.SetBytes(completed, "interaction.status", status)
+	completed, _ = sjson.SetBytes(completed, "event_type", eventType)
 	if root.Get("type").String() == "error" {
 		eventType = "interaction.failed"
 		completed, _ = sjson.SetBytes(completed, "event_type", eventType)
@@ -702,6 +714,19 @@ func claudeInteractionsSSEPayload(rawJSON []byte) []byte {
 		return nil
 	}
 	return bytes.TrimSpace(rawJSON[len(claudeInteractionsDataTag):])
+}
+
+func claudeInteractionsStatus(stopReason string) string {
+	switch stopReason {
+	case "tool_use":
+		return "requires_action"
+	case "max_tokens", "model_context_window_exceeded":
+		return "incomplete"
+	case "refusal":
+		return "failed"
+	default:
+		return "completed"
+	}
 }
 
 func claudeBlockInteractionsStepType(blockType string) string {

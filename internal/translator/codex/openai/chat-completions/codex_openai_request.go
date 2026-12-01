@@ -7,6 +7,8 @@
 package chat_completions
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"strconv"
 	"strings"
 
@@ -42,7 +44,7 @@ func convertOpenAIRequestToCodexChecked(modelName string, inputRawJSON []byte, s
 	// Stream must be set to true
 	out, _ = sjson.SetBytes(out, "stream", stream)
 
-	// Codex not support temperature, top_p, top_k, max_output_tokens, so comment them
+	// Codex does not support temperature, top_p or top_k.
 	// if v := gjson.GetBytes(rawJSON, "temperature"); v.Exists() {
 	// 	out, _ = sjson.SetBytes(out, "temperature", v.Value())
 	// }
@@ -53,13 +55,12 @@ func convertOpenAIRequestToCodexChecked(modelName string, inputRawJSON []byte, s
 	// 	out, _ = sjson.SetBytes(out, "top_k", v.Value())
 	// }
 
-	// Map token limits
-	// if v := gjson.GetBytes(rawJSON, "max_tokens"); v.Exists() {
-	// 	out, _ = sjson.SetBytes(out, "max_output_tokens", v.Value())
-	// }
-	// if v := gjson.GetBytes(rawJSON, "max_completion_tokens"); v.Exists() {
-	// 	out, _ = sjson.SetBytes(out, "max_output_tokens", v.Value())
-	// }
+	if limit := translatorcommon.CodexOutputTokenLimit(
+		gjson.GetBytes(rawJSON, "max_completion_tokens"), gjson.GetBytes(rawJSON, "max_tokens"),
+		gjson.GetBytes(rawJSON, "max_output_tokens"),
+	); limit != "" {
+		out, _ = sjson.SetRawBytes(out, "max_output_tokens", []byte(limit))
+	}
 
 	// Map reasoning effort
 	if v := gjson.GetBytes(rawJSON, "reasoning_effort"); v.Exists() {
@@ -67,7 +68,8 @@ func convertOpenAIRequestToCodexChecked(modelName string, inputRawJSON []byte, s
 	} else {
 		out, _ = sjson.SetBytes(out, "reasoning.effort", "medium")
 	}
-	out, _ = sjson.SetBytes(out, "parallel_tool_calls", true)
+	parallel := gjson.GetBytes(rawJSON, "parallel_tool_calls").Type != gjson.False
+	out, _ = sjson.SetBytes(out, "parallel_tool_calls", parallel)
 	out, _ = sjson.SetBytes(out, "include", []string{"reasoning.encrypted_content"})
 
 	// Model
@@ -93,7 +95,7 @@ func convertOpenAIRequestToCodexChecked(modelName string, inputRawJSON []byte, s
 			case "function":
 				functionToolNames[tool.Get("function.name").String()] = struct{}{}
 			case "custom":
-				customToolNames[tool.Get("name").String()] = struct{}{}
+				customToolNames[chatCustomToolDefinition(tool).Get("name").String()] = struct{}{}
 			}
 		}
 		// A normalized function envelope cannot disambiguate declarations that share a name.
@@ -156,6 +158,35 @@ func convertOpenAIRequestToCodexChecked(modelName string, inputRawJSON []byte, s
 	out, _ = sjson.SetRawBytes(out, "input", []byte(`[]`))
 	if messages.IsArray() {
 		arr := messages.Array()
+		shortIDs := make(map[string]struct{})
+		for _, message := range arr {
+			if message.Get("role").String() != "assistant" {
+				continue
+			}
+			for _, call := range message.Get("tool_calls").Array() {
+				if id := call.Get("id").String(); len(id) != 0 && len(id) <= 64 {
+					shortIDs[id] = struct{}{}
+				}
+			}
+		}
+		translatedIDs := make(map[string]string)
+		boundedID := func(id string) string {
+			if len(id) <= 64 {
+				return id
+			}
+			if prior := translatedIDs[id]; prior != "" {
+				return prior
+			}
+			for n := 0; ; n++ {
+				hash := sha256.Sum256([]byte(id + "\x00" + strconv.Itoa(n)))
+				candidate := "call_" + hex.EncodeToString(hash[:29])
+				if _, used := shortIDs[candidate]; !used {
+					shortIDs[candidate] = struct{}{}
+					translatedIDs[id] = candidate
+					return candidate
+				}
+			}
+		}
 		for i := range arr {
 			m := arr[i]
 			role := m.Get("role").String()
@@ -173,7 +204,8 @@ func convertOpenAIRequestToCodexChecked(modelName string, inputRawJSON []byte, s
 					if pendingCall.consumed {
 						continue
 					}
-					if toolCallID == "" || pendingCall.sourceCallID == toolCallID || pendingCall.callID == toolCallID {
+					if toolCallID == "" || pendingCall.sourceCallID == toolCallID ||
+						(pendingCall.sourceCallID == "" && pendingCall.callID == toolCallID) {
 						pendingIndex = index
 						break
 					}
@@ -263,9 +295,9 @@ func convertOpenAIRequestToCodexChecked(modelName string, inputRawJSON []byte, s
 								audio := it.Get("input_audio")
 								if data := audio.Get("data"); data.Type == gjson.String && data.String() != "" {
 									part := []byte(`{"type":"input_audio"}`)
-									part, _ = sjson.SetBytes(part, "data", data.String())
+									part, _ = sjson.SetRawBytes(part, "input_audio.data", []byte(data.Raw))
 									if format := audio.Get("format"); format.Exists() {
-										part, _ = sjson.SetRawBytes(part, "format", []byte(format.Raw))
+										part, _ = sjson.SetRawBytes(part, "input_audio.format", []byte(format.Raw))
 									}
 									msg, _ = sjson.SetRawBytes(msg, "content.-1", part)
 								} else {
@@ -295,13 +327,11 @@ func convertOpenAIRequestToCodexChecked(modelName string, inputRawJSON []byte, s
 					if toolCalls.Exists() && toolCalls.IsArray() {
 						toolCallsArr := toolCalls.Array()
 						callIDCounts := map[string]int{}
-						usedCallIDs := map[string]struct{}{}
 						for _, toolCall := range toolCallsArr {
 							_, _, _, valid := resolveToolCall(toolCall)
 							callID := toolCall.Get("id").String()
 							if valid && callID != "" {
 								callIDCounts[callID]++
-								usedCallIDs[callID] = struct{}{}
 							}
 						}
 						for callID, count := range callIDCounts {
@@ -319,17 +349,17 @@ func convertOpenAIRequestToCodexChecked(modelName string, inputRawJSON []byte, s
 							if _, ambiguous := ambiguousToolCallIDs[sourceCallID]; sourceCallID != "" && ambiguous {
 								continue
 							}
-							callID := sourceCallID
+							callID := boundedID(sourceCallID)
 							if callID == "" {
 								baseCallID := "call_missing_" + strconv.Itoa(i) + "_" + strconv.Itoa(j)
 								callID = baseCallID
 								for suffix := 1; ; suffix++ {
-									if _, used := usedCallIDs[callID]; !used {
+									if _, used := shortIDs[callID]; !used {
 										break
 									}
 									callID = baseCallID + "_" + strconv.Itoa(suffix)
 								}
-								usedCallIDs[callID] = struct{}{}
+								shortIDs[callID] = struct{}{}
 							}
 							pendingToolCalls = append(
 								pendingToolCalls, pendingToolCall{
@@ -418,8 +448,12 @@ func convertOpenAIRequestToCodexChecked(modelName string, inputRawJSON []byte, s
 		for _, tool := range toolResults {
 			toolType := tool.Get("type").String()
 			if toolType == "custom" {
-				item := []byte(tool.Raw)
-				name := tool.Get("name").String()
+				definition := chatCustomToolDefinition(tool)
+				item := []byte(definition.Raw)
+				if definition.Raw != tool.Raw {
+					item, _ = sjson.SetBytes(item, "type", "custom")
+				}
+				name := definition.Get("name").String()
 				if short, ok := originalToolNameMap[name]; ok {
 					name = short
 				} else {
@@ -478,7 +512,7 @@ func convertOpenAIRequestToCodexChecked(modelName string, inputRawJSON []byte, s
 		case toolChoice.IsObject():
 			toolChoiceType := toolChoice.Get("type").String()
 			if toolChoiceType == "function" || toolChoiceType == "custom" {
-				name := toolChoice.Get("name").String()
+				name := chatCustomToolDefinition(toolChoice).Get("name").String()
 				if toolChoiceType == "function" {
 					name = toolChoice.Get("function.name").String()
 					if _, custom := customToolNames[name]; custom {
@@ -624,6 +658,15 @@ func shortenNameIfNeeded(name string) string {
 	return util.SanitizeClaudeFunctionName(name)
 }
 
+func chatCustomToolDefinition(tool gjson.Result) gjson.Result {
+	if tool.Get("type").String() == "custom" {
+		if nested := tool.Get("custom"); nested.IsObject() {
+			return nested
+		}
+	}
+	return tool
+}
+
 // buildShortNameMap 优先分配声明名称，历史和工具选择不改变已分配的名称
 func buildShortNameMap(rawJSON []byte) map[string]string {
 	var names []string
@@ -632,7 +675,7 @@ func buildShortNameMap(rawJSON []byte) map[string]string {
 		case "function":
 			names = append(names, tool.Get("function.name").String())
 		case "custom":
-			names = append(names, tool.Get("name").String())
+			names = append(names, chatCustomToolDefinition(tool).Get("name").String())
 		}
 	}
 	for _, message := range gjson.GetBytes(rawJSON, "messages").Array() {
@@ -653,7 +696,7 @@ func buildShortNameMap(rawJSON []byte) map[string]string {
 	case "function":
 		names = append(names, choice.Get("function.name").String())
 	case "custom":
-		names = append(names, choice.Get("name").String())
+		names = append(names, chatCustomToolDefinition(choice).Get("name").String())
 	}
 
 	const limit = 64

@@ -2,12 +2,16 @@ package responses
 
 import (
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
+	"github.com/Pyrokine/CLIProxyAPI/v6/internal/misc"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/thinking"
 	translatorcommon "github.com/Pyrokine/CLIProxyAPI/v6/internal/translator/common"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/util"
@@ -92,59 +96,6 @@ func stableResponsesMessageText(content gjson.Result) string {
 		},
 	)
 	return strings.Join(texts, "\n")
-}
-
-func claudeResponsesStructuredOutputInstruction(format gjson.Result) string {
-	if !format.Exists() {
-		return ""
-	}
-	jsonObjectInstruction := "You must format your entire response as a valid JSON object. Do not include " +
-		"any explanations, markdown code blocks (such as ```json), or any text outside of the JSON object."
-	switch strings.ToLower(strings.TrimSpace(format.Get("type").String())) {
-	case "json_object":
-		return jsonObjectInstruction
-	case "json_schema":
-		jsonSchema := format.Get("json_schema")
-		schema := jsonSchema.Get("schema")
-		if !schema.Exists() {
-			schema = format.Get("schema")
-		}
-		if !schema.Exists() {
-			return jsonObjectInstruction
-		}
-		var instruction strings.Builder
-		instruction.WriteString(
-			"You must format your entire response as valid JSON that conforms strictly to the following JSON schema:\n",
-		)
-		name := strings.TrimSpace(jsonSchema.Get("name").String())
-		if name == "" {
-			name = strings.TrimSpace(format.Get("name").String())
-		}
-		if name != "" {
-			instruction.WriteString("Schema Name: ")
-			instruction.WriteString(name)
-			instruction.WriteByte('\n')
-		}
-		description := strings.TrimSpace(jsonSchema.Get("description").String())
-		if description == "" {
-			description = strings.TrimSpace(format.Get("description").String())
-		}
-		if description != "" {
-			instruction.WriteString("Schema Description: ")
-			instruction.WriteString(description)
-			instruction.WriteByte('\n')
-		}
-		instruction.WriteString("JSON Schema:\n")
-		instruction.WriteString(schema.Raw)
-		instruction.WriteString(
-			"\nDo not include any explanations, markdown code blocks (such as " +
-				"```json), or any text outside of the JSON " +
-				"object.",
-		)
-		return instruction.String()
-	default:
-		return ""
-	}
 }
 
 func dropUnsupportedClaudeAssistantPrefill(modelName string, messages [][]byte) [][]byte {
@@ -249,8 +200,8 @@ func responsesClaudeInputImagePart(part gjson.Result) []byte {
 	}
 	var converted []byte
 	if source, inline := strings.CutPrefix(url, "data:"); inline {
-		mediaType, data, base64 := strings.Cut(source, ";base64,")
-		if !base64 || data == "" {
+		mediaType, data, hasBase64Marker := strings.Cut(source, ";base64,")
+		if !hasBase64Marker || data == "" {
 			return nil
 		}
 		if mediaType == "" {
@@ -266,7 +217,80 @@ func responsesClaudeInputImagePart(part gjson.Result) []byte {
 	return translatorcommon.AttachCacheControl(converted, part)
 }
 
-func responsesClaudeToolOutputParts(output gjson.Result) [][]byte {
+func responsesClaudeDocumentPart(part gjson.Result) []byte {
+	fileData := strings.TrimSpace(part.Get("file_data").String())
+	if fileData == "" {
+		fileData = strings.TrimSpace(part.Get("file.file_data").String())
+	}
+	if fileData == "" {
+		for _, path := range []string{"file_url", "file.file_url"} {
+			if value := strings.TrimSpace(part.Get(path).String()); len(value) >= 5 && strings.EqualFold(
+				value[:5], "data:",
+			) {
+				fileData = value
+				break
+			}
+		}
+	}
+	if fileData == "" {
+		return nil
+	}
+	filename := strings.TrimSpace(part.Get("filename").String())
+	if filename == "" {
+		filename = strings.TrimSpace(part.Get("file.filename").String())
+	}
+	var fallback string
+	for _, path := range []string{"mime_type", "file.mime_type", "format", "file.format"} {
+		hint := strings.ToLower(strings.TrimSpace(part.Get(path).String()))
+		if !strings.Contains(hint, "/") {
+			hint = misc.MimeTypes[strings.TrimPrefix(hint, ".")]
+		}
+		if hint != "" && hint != "application/octet-stream" && hint != "binary/octet-stream" {
+			fallback = hint
+			break
+		}
+	}
+	if fallback == "" {
+		fallback = misc.MimeTypes[strings.ToLower(strings.TrimPrefix(filepath.Ext(filename), "."))]
+	}
+	if fallback == "" && strings.HasPrefix(fileData, "JVBERi0") {
+		fallback = "application/pdf"
+	}
+	mime, data, ok := translatorcommon.NormalizeOpenAIFileData(filename, fallback, fileData)
+	if !ok || strings.TrimSpace(data) == "" {
+		return nil
+	}
+	mime = strings.ToLower(strings.TrimSpace(mime))
+	if mime == "application/octet-stream" || mime == "binary/octet-stream" {
+		mime = fallback
+		if mime == "" && strings.HasPrefix(data, "JVBERi0") {
+			mime = "application/pdf"
+		}
+	}
+	sourceType := "base64"
+	switch mime {
+	case "application/pdf":
+	case "text/plain":
+		decoded, err := base64.StdEncoding.DecodeString(data)
+		if err != nil {
+			decoded, err = base64.RawStdEncoding.DecodeString(data)
+		}
+		if err != nil || len(decoded) == 0 || !utf8.Valid(decoded) {
+			return nil
+		}
+		sourceType = "text"
+		data = string(decoded)
+	default:
+		return nil
+	}
+	document := []byte(`{"type":"document","source":{"type":"","media_type":"","data":""}}`)
+	document, _ = sjson.SetBytes(document, "source.type", sourceType)
+	document, _ = sjson.SetBytes(document, "source.media_type", mime)
+	document, _ = sjson.SetBytes(document, "source.data", data)
+	return translatorcommon.AttachCacheControl(document, part)
+}
+
+func responsesClaudeToolOutputParts(output gjson.Result) ([][]byte, error) {
 	var parts [][]byte
 	appendText := func(text string, source gjson.Result) {
 		if text == "" {
@@ -276,26 +300,46 @@ func responsesClaudeToolOutputParts(output gjson.Result) [][]byte {
 		part, _ = sjson.SetBytes(part, "text", text)
 		parts = append(parts, translatorcommon.AttachCacheControl(part, source))
 	}
-	if !output.IsArray() {
-		appendText(translatorcommon.ResponsesToolOutputText(output), gjson.Result{})
-		return parts
+	var items []gjson.Result
+	if output.IsArray() {
+		items = output.Array()
+	} else {
+		switch output.Get("type").String() {
+		case "input_text",
+			"output_text", "text", "input_image", "input_file", "file", "input_audio", "audio", "input_video", "video":
+			items = []gjson.Result{output}
+		default:
+			appendText(translatorcommon.ResponsesToolOutputText(output), gjson.Result{})
+			return parts, nil
+		}
 	}
-	for _, part := range output.Array() {
-		if part.Get("type").String() == "input_image" {
-			if image := responsesClaudeInputImagePart(part); len(image) > 0 {
-				parts = append(parts, image)
-				continue
+	for _, part := range items {
+		switch kind := part.Get("type").String(); kind {
+		case "input_image":
+			image := responsesClaudeInputImagePart(part)
+			if len(image) == 0 {
+				return nil, &translatorcommon.UnsupportedPartError{Type: kind}
+			}
+			parts = append(parts, image)
+		case "input_file", "file":
+			document := responsesClaudeDocumentPart(part)
+			if len(document) == 0 {
+				return nil, &translatorcommon.UnsupportedPartError{Type: kind}
+			}
+			parts = append(parts, document)
+		case "input_audio", "audio", "input_video", "video":
+			return nil, &translatorcommon.UnsupportedPartError{Type: kind}
+		default:
+			if part.Type == gjson.String {
+				appendText(part.String(), gjson.Result{})
+			} else if text := part.Get("text"); text.Type == gjson.String {
+				appendText(text.String(), part)
+			} else {
+				appendText(part.Raw, part)
 			}
 		}
-		if part.Type == gjson.String {
-			appendText(part.String(), gjson.Result{})
-		} else if text := part.Get("text"); text.Type == gjson.String {
-			appendText(text.String(), part)
-		} else {
-			appendText(part.Raw, part)
-		}
 	}
-	return parts
+	return parts, nil
 }
 
 func claudeThinkingSeparatorForToolUse(parts [][]byte) []byte {

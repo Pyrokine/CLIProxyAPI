@@ -5,8 +5,51 @@ import (
 	"strings"
 	"testing"
 
+	sdktranslator "github.com/Pyrokine/CLIProxyAPI/v6/sdk/translator"
 	"github.com/tidwall/gjson"
 )
+
+func TestRegisteredCodexClaudeFailureKeepsProviderError(t *testing.T) {
+	const failure = ((`{"type":"response.failed","response":{"status":"failed","error":{` +
+		`"type":"overloaded_error","code":"busy",`) +
+		`"message":"capacity exceeded"}}}`)
+	valid := func(node gjson.Result) bool {
+		return node.Get("type").String() == "error" && node.Get("error.type").String() == "overloaded_error" &&
+			node.Get("error.code").String() == "busy" && node.Get("error.message").String() == "capacity exceeded"
+	}
+	body := sdktranslator.TranslateNonStream(
+		t.Context(), sdktranslator.FormatCodex, sdktranslator.FormatClaude,
+		"test-model", nil, nil, []byte(failure), nil,
+	)
+	if !valid(gjson.ParseBytes(body)) {
+		t.Fatalf("JSON failure envelope = %s", body)
+	}
+	var state any
+	var errorsSeen int
+	for _, frame := range []string{
+		failure, failure, `{"type":"response.completed","response":{"status":"completed"}}`,
+	} {
+		for _, event := range sdktranslator.Default().TranslateStream(
+			t.Context(), sdktranslator.FormatCodex, sdktranslator.FormatClaude,
+			"test-model", nil, nil, []byte("data: "+frame), &state,
+		) {
+			for line := range strings.SplitSeq(string(event), "\n") {
+				if data, ok := strings.CutPrefix(line, "data: "); ok {
+					node := gjson.Parse(data)
+					if node.Get("type").String() == "message_stop" {
+						t.Fatal("failure followed by a success terminal")
+					}
+					if valid(node) {
+						errorsSeen++
+					}
+				}
+			}
+		}
+	}
+	if errorsSeen != 1 {
+		t.Fatalf("received %d provider errors, want one", errorsSeen)
+	}
+}
 
 func collectCodexClaudeEvents(chunks ...string) string {
 	var param any

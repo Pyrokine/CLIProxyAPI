@@ -1368,6 +1368,32 @@ func TestCodexWebsocketsCloseAllMarkerClosesSessions(t *testing.T) {
 	}
 }
 
+func TestCodexWebsocketReloadSharesOnlyCompatibleSessionStore(t *testing.T) {
+	old := NewCodexAutoExecutor(&config.Config{})
+	sessA := old.wsExec.getOrCreateSession("synthetic-a")
+	sessB := old.wsExec.getOrCreateSession("synthetic-b")
+	if sessA == nil || sessB == nil {
+		t.Fatal("failed to create both WebSocket sessions")
+	}
+	sessA.authID = "auth-a"
+	sessB.authID = "auth-b"
+	compatible := old.WithConfig(&config.Config{Debug: true})
+	if !old.SharesExecutionSessionsWith(compatible) || compatible.wsExec.sessions["synthetic-b"] != sessB {
+		t.Fatal("unrelated configuration change lost execution sessions")
+	}
+	compatible.CloseExecutionSessionsForAuth("auth-a")
+	if old.wsExec.sessions["synthetic-a"] != nil || old.wsExec.sessions["synthetic-b"] != sessB {
+		t.Fatal("credential deletion did not release only its own session")
+	}
+	proxyConfig := &config.Config{}
+	proxyConfig.ProxyURL = "direct"
+	for _, next := range []*config.Config{proxyConfig, {CodexSIWCClientID: "synthetic-partition"}} {
+		if old.SharesExecutionSessionsWith(old.WithConfig(next)) {
+			t.Fatal("changed handshake or grant configuration reused the prior session store")
+		}
+	}
+}
+
 func TestCodexWebsocketsCloseExecutionSessionsForAuth(t *testing.T) {
 	exec := newCodexWebsocketsExecutor(&config.Config{})
 	markerA := &websocket.Conn{}

@@ -16,6 +16,7 @@ import (
 type fakeAntigravityReasoningReplayKVClient struct {
 	mu          sync.Mutex
 	values      map[string][]byte
+	getCount    int
 	expireCount int
 	expireTTL   time.Duration
 	setOptions  homekv.KVSetOptions
@@ -38,6 +39,7 @@ func (c *fakeAntigravityReasoningReplayKVClient) HeartbeatOK() bool {
 func (c *fakeAntigravityReasoningReplayKVClient) KVGet(_ context.Context, key string) ([]byte, bool, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.getCount++
 	if c.getErr != nil {
 		return nil, false, c.getErr
 	}
@@ -123,6 +125,31 @@ func useFakeAntigravityReasoningReplayKVClient(
 
 func antigravityReplayTestItem(signature string) []byte {
 	return []byte(`{"type":"thought_signature","contentIndex":1,"partIndex":0,"thoughtSignature":"` + signature + `"}`)
+}
+
+func rawReasoningReplayHomeFixture(items ...[]byte) []byte {
+	raw := append([]byte("[\n"), bytes.Join(items, []byte(",\n"))...)
+	return append(raw, '\n', ']')
+}
+
+func TestAntigravityReasoningReplayReadOnlyMissDoesNotReserve(t *testing.T) {
+	const model, session = "gemini-3.6-flash-high", "readonly-miss"
+	client := newFakeAntigravityReasoningReplayKVClient()
+	homeCtx := homekv.WithClientScope(t.Context(), homekv.ClientScope{Client: client, ID: t.Name(), Enabled: true})
+	localCtx := homekv.WithClientScope(t.Context(), homekv.ClientScope{ID: t.Name()})
+	for _, ctx := range []context.Context{homeCtx, localCtx} {
+		if items, found, err := GetAntigravityReasoningReplayItemsRequired(ctx, model, session); err != nil ||
+			found || items != nil {
+			t.Fatalf("read-only miss got items=%q, found=%v, err=%v", items, found, err)
+		}
+	}
+	localKey := antigravityReasoningReplayLocalCacheKey(t.Name(), antigravityReasoningReplayCacheKey(model, session))
+	antigravityReasoningReplayMu.Lock()
+	_, reserved := antigravityReasoningReplayEntries[localKey]
+	antigravityReasoningReplayMu.Unlock()
+	if reserved || len(client.values) != 0 || client.expireCount != 0 {
+		t.Fatal("read-only miss changed replay state")
+	}
 }
 
 func TestAntigravityReasoningReplayConditionalMutationRejectsStaleLocalSnapshot(t *testing.T) {
@@ -596,6 +623,43 @@ func TestAntigravityReasoningReplayHomeReportsCASErrors(t *testing.T) {
 	}
 }
 
+func TestAntigravityReasoningReplayHomeCASRetryReadsDirectArray(t *testing.T) {
+	const model, session = "gemini-3.6-flash-high", "home-mixed-version-cas"
+	client := newFakeAntigravityReasoningReplayKVClient()
+	ctx := homekv.WithClientScope(t.Context(), homekv.ClientScope{Client: client, ID: t.Name(), Enabled: true})
+	first := antigravityReplayTestItem("prefix-signature-123456")
+	second := antigravityReplayTestItem("descendant-signature-123456")
+	third := antigravityReplayTestItem("next-signature-123456")
+	if !CacheAntigravityReasoningReplayItemsBestEffort(ctx, model, session, [][]byte{first}) {
+		t.Fatal("initial Home write failed")
+	}
+	_, snapshot, found, err := GetAntigravityReasoningReplayItemsWithSnapshotRequired(ctx, model, session)
+	if err != nil || !found {
+		t.Fatalf("initial read: found=%v, err=%v", found, err)
+	}
+	key := antigravityReasoningReplayKVKey(model, session)
+	marker := []byte(fmt.Sprintf(
+		`{"type":%q,"generation":"descendant","branch":%q}`,
+		antigravityReasoningReplayGenerationItemType, snapshot.branch,
+	))
+	client.values[key] = rawReasoningReplayHomeFixture(marker, first, second)
+	updated, err := ReplaceAntigravityReasoningReplayItemsIfUnchanged(
+		ctx, model, session, snapshot,
+		[][]byte{first, second, third},
+	)
+	if err != nil || !updated {
+		t.Fatalf("append after cross-format CAS conflict = %v, %v", updated, err)
+	}
+	var legacy [][]byte
+	if err := json.Unmarshal(client.values[key], &legacy); err != nil || len(legacy) != 4 {
+		t.Fatalf("legacy reader of CAS value got %d items, err=%v", len(legacy), err)
+	}
+	if gjson.GetBytes(legacy[0], "branch").String() != snapshot.branch ||
+		gjson.GetBytes(legacy[3], "thoughtSignature").String() != "next-signature-123456" {
+		t.Fatal("descendant CAS discarded the branch or the appended item")
+	}
+}
+
 func TestAntigravityReasoningReplayHomeCASRetryRejectsOversizedValue(t *testing.T) {
 	client := newFakeAntigravityReasoningReplayKVClient()
 	useFakeAntigravityReasoningReplayKVClient(t, client, true)
@@ -779,6 +843,148 @@ func TestAntigravityReasoningReplayUsesRequestScopedHomeClient(t *testing.T) {
 	)
 	if errA != nil || !foundA || len(itemsA) != 1 {
 		t.Fatalf("service A replay = %q, found=%v err=%v", itemsA, foundA, errA)
+	}
+}
+
+func TestAntigravityReasoningReplayHomeDirectArrayPreservesBytesAndRejectsInvalidChain(t *testing.T) {
+	const model, session = "gemini-3.6-flash-high", "home-direct-array"
+	key := antigravityReasoningReplayKVKey(model, session)
+	client := newFakeAntigravityReasoningReplayKVClient()
+	ctx := homekv.WithClientScope(t.Context(), homekv.ClientScope{Client: client, ID: t.Name(), Enabled: true})
+	marker := []byte(`{"type":"cpa_antigravity_replay_generation","generation":"direct-gen","branch":"direct-branch"}`)
+	const args = `{"b": 2, "a": 1}`
+	item := []byte(`{"type":"function_call_part","name":"run","args":` + args + `,"targetOccurrence":1}`)
+	raw := rawReasoningReplayHomeFixture(marker, item)
+	client.values[key] = bytes.Clone(raw)
+	items, snapshot, found, err := GetAntigravityReasoningReplayItemsWithSnapshotRequired(ctx, model, session)
+	if err != nil || !found || len(items) != 1 || gjson.GetBytes(items[0], "args").Raw != args {
+		t.Fatalf("direct read = %q, %v, %v; want original args", items, found, err)
+	}
+	if snapshot.branch != "direct-branch" || !bytes.Equal(snapshot.raw, raw) ||
+		!bytes.Equal(client.values[key], raw) || client.expireCount != 1 ||
+		client.expireTTL != antigravityReasoningReplayCacheTTL {
+		t.Fatal("direct read did not preserve the stored bytes, branch, or TTL")
+	}
+	for _, unreadable := range [][]byte{
+		[]byte(`{"version":2,"items":[]}`),
+		rawReasoningReplayHomeFixture(marker, item, []byte(`{"type":"unknown"}`)),
+	} {
+		client.values[key] = bytes.Clone(unreadable)
+		_, invalid, found, err := GetAntigravityReasoningReplayItemsWithSnapshotRequired(ctx, model, session)
+		if err != nil || found {
+			t.Fatalf("invalid Home read: found=%v, err=%v", found, err)
+		}
+		if _, deleted, err := DeleteAntigravityReasoningReplayItemsIfUnchangedWithSnapshot(
+			ctx, model, session, invalid,
+		); err != nil || deleted {
+			t.Fatalf("invalid snapshot delete = %v, %v; want no mutation", deleted, err)
+		}
+		if replaced, err := ReplaceAntigravityReasoningReplayItemsIfUnchanged(
+			ctx, model, session, invalid, [][]byte{item},
+		); err != nil || replaced {
+			t.Fatalf("invalid snapshot replace = %v, %v; want no mutation", replaced, err)
+		}
+		if client.expireCount != 1 || !bytes.Equal(client.values[key], unreadable) {
+			t.Fatal("invalid read changed the stored value or refreshed its TTL")
+		}
+	}
+
+	tombstoneMarker := []byte(`{"type":"` + antigravityReasoningReplayGenerationItemType +
+		`","generation":"direct-gen","branch":"direct-branch","deleted":true}`)
+	client.values[key] = rawReasoningReplayHomeFixture(tombstoneMarker)
+	if items, deleted, found, err := GetAntigravityReasoningReplayItemsWithSnapshotRequired(
+		ctx, model, session,
+	); err != nil || found || items != nil || !bytes.Equal(deleted.raw, client.values[key]) || client.expireCount != 1 {
+		t.Fatalf("direct tombstone read: items=%q, found=%v, err=%v", items, found, err)
+	}
+}
+
+func TestAntigravityReasoningReplayConditionalDeleteReturnsCommittedSnapshot(t *testing.T) {
+	for _, mode := range []string{"local", "home"} {
+		t.Run(
+			mode, func(t *testing.T) {
+				const model, session = "gemini-3.6-flash-high", "conditional-delete"
+				var client *fakeAntigravityReasoningReplayKVClient
+				scope := homekv.ClientScope{ID: t.Name()}
+				if mode == "home" {
+					client = newFakeAntigravityReasoningReplayKVClient()
+					scope.Client, scope.Enabled = client, true
+				}
+				ctx := homekv.WithClientScope(t.Context(), scope)
+				if client == nil {
+					t.Cleanup(ClearAntigravityReasoningReplayCache)
+				}
+				first := antigravityReplayTestItem("initial-signature-123456")
+				fresh := antigravityReplayTestItem("fresh-signature-123456")
+				competing := antigravityReplayTestItem("concurrent-signature-123456")
+				for _, resume := range []bool{true, false} {
+					if !CacheAntigravityReasoningReplayItemsBestEffort(ctx, model, session, [][]byte{first}) {
+						t.Fatal("cache write failed")
+					}
+					_, initial, found, err := GetAntigravityReasoningReplayItemsWithSnapshotRequired(
+						ctx, model, session,
+					)
+					if err != nil || !found {
+						t.Fatalf("read before delete = %v, %v", found, err)
+					}
+					getCount := 0
+					if client != nil {
+						getCount = client.getCount
+					}
+					tombstone, deleted, err := DeleteAntigravityReasoningReplayItemsIfUnchangedWithSnapshot(
+						ctx, model, session, initial,
+					)
+					if err != nil || !deleted || !tombstone.loaded || !tombstone.found ||
+						tombstone.branch == initial.branch {
+						t.Fatalf(
+							"conditional delete = deleted %v, err %v; want a committed tombstone version", deleted, err,
+						)
+					}
+					if client != nil {
+						raw := client.values[antigravityReasoningReplayKVKey(model, session)]
+						var legacy [][]byte
+						if err := json.Unmarshal(raw, &legacy); err != nil || len(legacy) != 1 ||
+							!gjson.GetBytes(legacy[0], "deleted").Bool() || !bytes.Equal(tombstone.raw, raw) {
+							t.Fatal("returned bytes differ from the committed legacy tombstone")
+						}
+						if client.getCount != getCount {
+							t.Fatal("conditional delete re-read Home state")
+						}
+					}
+					for _, invalid := range []AntigravityReasoningReplaySnapshot{initial, {}} {
+						miss, deleted, err := DeleteAntigravityReasoningReplayItemsIfUnchangedWithSnapshot(
+							ctx, model, session, invalid,
+						)
+						if err != nil || deleted || miss.branch != "" || len(miss.raw) != 0 || miss.revision != 0 {
+							t.Fatalf("stale or missing snapshot delete = %v, %v; want no new version", deleted, err)
+						}
+						if replaced, err := ReplaceAntigravityReasoningReplayItemsIfUnchanged(
+							ctx, model, session, miss, [][]byte{competing},
+						); err != nil || replaced {
+							t.Fatalf("replace after failed delete = %v, %v; want no mutation", replaced, err)
+						}
+					}
+					want := fresh
+					if !resume {
+						if !CacheAntigravityReasoningReplayItemsBestEffort(ctx, model, session, [][]byte{competing}) {
+							t.Fatal("concurrent write failed")
+						}
+						want = competing
+					}
+					if replaced, err := ReplaceAntigravityReasoningReplayItemsIfUnchanged(
+						ctx, model, session, tombstone, [][]byte{fresh},
+					); err != nil || replaced != resume {
+						t.Fatalf("replace from returned snapshot = %v, %v; want %v", replaced, err, resume)
+					}
+					items, found, err := GetAntigravityReasoningReplayItemsRequired(ctx, model, session)
+					wantSignature := gjson.GetBytes(want, "thoughtSignature").String()
+					if err != nil || !found || len(items) != 1 ||
+						gjson.GetBytes(items[0], "thoughtSignature").String() != wantSignature {
+						t.Fatalf("read after replace = %q, %v, %v; want %q", items, found, err, want)
+					}
+				}
+			},
+		)
 	}
 }
 

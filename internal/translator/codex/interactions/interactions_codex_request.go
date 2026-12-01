@@ -51,37 +51,29 @@ func copyInteractionsSystemToCodex(out []byte, root gjson.Result) []byte {
 	if !systemInstruction.Exists() {
 		systemInstruction = root.Get("systemInstruction")
 	}
-	if !systemInstruction.Exists() {
-		return out
-	}
+	var text string
 	if systemInstruction.Type == gjson.String {
-		out, _ = sjson.SetBytes(out, "instructions", systemInstruction.String())
-		return out
-	}
-	if text := systemInstruction.Get("text"); text.Exists() && text.Type == gjson.String {
-		out, _ = sjson.SetBytes(out, "instructions", text.String())
-		return out
-	}
-	if parts := systemInstruction.Get("parts"); parts.Exists() && parts.IsArray() {
+		text = systemInstruction.String()
+	} else if objectText := systemInstruction.Get("text"); objectText.Type == gjson.String {
+		text = objectText.String()
+	} else if parts := systemInstruction.Get("parts"); parts.IsArray() {
 		var builder strings.Builder
-		parts.ForEach(
-			func(_, part gjson.Result) bool {
-				text := part.Get("text").String()
-				if text == "" {
-					return true
-				}
-				if builder.Len() > 0 {
-					builder.WriteByte('\n')
-				}
-				builder.WriteString(text)
-				return true
-			},
-		)
-		if builder.Len() > 0 {
-			out, _ = sjson.SetBytes(out, "instructions", builder.String())
+		for _, part := range parts.Array() {
+			partText := part.Get("text").String()
+			if partText == "" {
+				continue
+			}
+			if builder.Len() > 0 {
+				builder.WriteByte('\n')
+			}
+			builder.WriteString(partText)
 		}
+		text = builder.String()
 	}
-	return out
+	if text == "" {
+		return out
+	}
+	return appendInteractionsTextToCodex(out, "developer", text)
 }
 
 func copyInteractionsGenerationConfigToCodex(out []byte, root gjson.Result) []byte {
@@ -104,32 +96,35 @@ func copyInteractionsGenerationConfigToCodex(out []byte, root gjson.Result) []by
 	if summary := interactionsCodexReasoningSummary(cfg); summary != "" {
 		out, _ = sjson.SetBytes(out, "reasoning.summary", summary)
 	}
-	copyRawPaths := map[string]string{
-		"max_output_tokens":   "max_output_tokens",
-		"maxOutputTokens":     "max_output_tokens",
-		"max_tokens":          "max_output_tokens",
-		"temperature":         "temperature",
-		"top_p":               "top_p",
-		"topP":                "top_p",
-		"presence_penalty":    "presence_penalty",
-		"presencePenalty":     "presence_penalty",
-		"frequency_penalty":   "frequency_penalty",
-		"frequencyPenalty":    "frequency_penalty",
-		"parallel_tool_calls": "parallel_tool_calls",
-		"parallelToolCalls":   "parallel_tool_calls",
-		"response_format":     "response_format",
-		"responseFormat":      "response_format",
-		"text":                "text",
-		"verbosity":           "text.verbosity",
-		"truncation":          "truncation",
-		"tool_choice":         "tool_choice",
-		"toolChoice":          "tool_choice",
-		"service_tier":        "service_tier",
-		"serviceTier":         "service_tier",
-	}
-	for sourcePath, targetPath := range copyRawPaths {
-		if value := cfg.Get(sourcePath); value.Exists() {
-			out, _ = sjson.SetRawBytes(out, targetPath, []byte(value.Raw))
+	// The first supplied spelling wins, including an explicit zero or false.
+	for _, mapping := range [...][2]string{
+		{"max_output_tokens", "max_output_tokens"},
+		{"maxOutputTokens", "max_output_tokens"},
+		{"max_completion_tokens", "max_output_tokens"},
+		{"maxCompletionTokens", "max_output_tokens"},
+		{"max_tokens", "max_output_tokens"},
+		{"temperature", "temperature"},
+		{"top_p", "top_p"},
+		{"topP", "top_p"},
+		{"presence_penalty", "presence_penalty"},
+		{"presencePenalty", "presence_penalty"},
+		{"frequency_penalty", "frequency_penalty"},
+		{"frequencyPenalty", "frequency_penalty"},
+		{"parallel_tool_calls", "parallel_tool_calls"},
+		{"parallelToolCalls", "parallel_tool_calls"},
+		{"response_format", "response_format"},
+		{"responseFormat", "response_format"},
+		{"text", "text"},
+		{"verbosity", "text.verbosity"},
+		{"truncation", "truncation"},
+		{"tool_choice", "tool_choice"},
+		{"toolChoice", "tool_choice"},
+		{"service_tier", "service_tier"},
+		{"serviceTier", "service_tier"},
+	} {
+		source, target := mapping[0], mapping[1]
+		if value := cfg.Get(source); value.Exists() && !gjson.GetBytes(out, target).Exists() {
+			out, _ = sjson.SetRawBytes(out, target, []byte(value.Raw))
 		}
 	}
 	return out
@@ -377,6 +372,17 @@ func copyInteractionsToolsToCodex(out []byte, root gjson.Result) []byte {
 }
 
 func copyInteractionsCodexTopLevel(out []byte, root gjson.Result) []byte {
+	if !gjson.GetBytes(out, "max_output_tokens").Exists() {
+		for _, path := range []string{
+			"max_output_tokens", "maxOutputTokens", "max_completion_tokens", "maxCompletionTokens", "max_tokens",
+			"agent_config.max_total_tokens", "agentConfig.maxTotalTokens",
+		} {
+			if limit := root.Get(path); limit.Exists() {
+				out, _ = sjson.SetRawBytes(out, "max_output_tokens", []byte(limit.Raw))
+				break
+			}
+		}
+	}
 	if serviceTier := normalizeInteractionsCodexServiceTier(root.Get("service_tier")); serviceTier != "" {
 		current := gjson.GetBytes(out, "service_tier")
 		if current.Type != gjson.String || current.String() != serviceTier {

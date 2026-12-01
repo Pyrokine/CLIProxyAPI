@@ -30,6 +30,7 @@ type convertCodexResponseToGeminiParams struct {
 	ResponseID         string
 	LastStorageOutput  []byte
 	HasOutputTextDelta bool
+	HasRefusalDelta    bool
 	ImageResults       map[string]string
 }
 
@@ -169,46 +170,47 @@ func ConvertCodexResponseToGemini(
 		template, _ = sjson.SetBytes(template, "modelVersion", rootResult.Get("response.model").String())
 		template, _ = sjson.SetBytes(template, "responseId", rootResult.Get("response.id").String())
 		params.ResponseID = rootResult.Get("response.id").String()
+	} else if typeStr == "response.output_item.added" && rootResult.Get("item.type").Str == "message" {
+		params.HasOutputTextDelta, params.HasRefusalDelta = false, false
+		return nil
 	} else if typeStr == "response.reasoning_summary_text.delta" { // Handle reasoning/thinking content delta
 		part := []byte(`{"thought":true,"text":""}`)
 		part, _ = sjson.SetBytes(part, "text", rootResult.Get("delta").String())
 		template, _ = sjson.SetRawBytes(template, "candidates.0.content.parts.-1", part)
-	} else if typeStr == "response.output_text.delta" { // Handle regular text content delta
-		params.HasOutputTextDelta = true
-		part := []byte(`{"text":""}`)
-		part, _ = sjson.SetBytes(part, "text", rootResult.Get("delta").String())
+	} else if typeStr == "response.output_text.delta" || typeStr == "response.refusal.delta" {
+		text := rootResult.Get("delta").String()
+		if text != "" {
+			if typeStr == "response.refusal.delta" {
+				params.HasRefusalDelta = true
+			} else {
+				params.HasOutputTextDelta = true
+			}
+		}
+		part, _ := sjson.SetBytes([]byte(`{}`), "text", text)
 		template, _ = sjson.SetRawBytes(template, "candidates.0.content.parts.-1", part)
 	} else if typeStr == "response.output_item.done" {
-		itemResult := rootResult.Get("item")
-		if itemResult.Get("type").String() != "message" || params.HasOutputTextDelta {
-			return [][]byte{}
+		item := rootResult.Get("item")
+		if item.Get("type").Str != "message" {
+			return nil
 		}
-		contentResult := itemResult.Get("content")
-		if !contentResult.Exists() || !contentResult.IsArray() {
-			return [][]byte{}
-		}
-		wroteText := false
-		contentResult.ForEach(
-			func(_, partResult gjson.Result) bool {
-				if partResult.Get("type").String() != "output_text" {
-					return true
-				}
-				text := partResult.Get("text").String()
-				if text == "" {
-					return true
-				}
-				part := []byte(`{"text":""}`)
-				part, _ = sjson.SetBytes(part, "text", text)
+		hasText, hasRefusal := params.HasOutputTextDelta, params.HasRefusalDelta
+		params.HasOutputTextDelta, params.HasRefusalDelta = false, false
+		var wroteText bool
+		for _, content := range item.Get("content").Array() {
+			kind := content.Get("type").Str
+			if kind == "output_text" && hasText || kind == "refusal" && hasRefusal {
+				continue
+			}
+			if text := codexGeminiMessageText(content).String(); text != "" {
+				part, _ := sjson.SetBytes([]byte(`{}`), "text", text)
 				template, _ = sjson.SetRawBytes(template, "candidates.0.content.parts.-1", part)
 				wroteText = true
-				return true
-			},
-		)
+			}
+		}
 		if wroteText {
-			params.HasOutputTextDelta = true
 			return [][]byte{template}
 		}
-		return [][]byte{}
+		return nil
 	} else if typeStr == "response.completed" || typeStr == "response.incomplete" {
 		for index, item := range rootResult.Get("response.output").Array() {
 			if item.Get("type").String() == "image_generation_call" {
@@ -353,14 +355,9 @@ func ConvertCodexResponseToGeminiNonStream(
 						if content := value.Get("content"); content.Exists() && content.IsArray() {
 							content.ForEach(
 								func(_, contentItem gjson.Result) bool {
-									if contentItem.Get("type").String() == "output_text" {
-										if text := contentItem.Get("text"); text.Exists() {
-											part := []byte(`{"text":""}`)
-											part, _ = sjson.SetBytes(part, "text", text.String())
-											template, _ = sjson.SetRawBytes(
-												template, "candidates.0.content.parts.-1", part,
-											)
-										}
+									if text := codexGeminiMessageText(contentItem); text.Exists() {
+										part, _ := sjson.SetBytes([]byte(`{}`), "text", text.String())
+										template, _ = sjson.SetRawBytes(template, "candidates.0.content.parts.-1", part)
 									}
 									return true
 								},
@@ -412,6 +409,20 @@ func ConvertCodexResponseToGeminiNonStream(
 
 	}
 	return template
+}
+
+func codexGeminiMessageText(content gjson.Result) gjson.Result {
+	switch content.Get("type").Str {
+	case "refusal":
+		if refusal := content.Get("refusal"); refusal.Str != "" {
+			return refusal
+		}
+		fallthrough
+	case "output_text":
+		return content.Get("text")
+	default:
+		return gjson.Result{}
+	}
 }
 
 func codexGeminiIncompleteFinishReason(reason string) string {

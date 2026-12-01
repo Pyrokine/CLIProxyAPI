@@ -228,7 +228,7 @@ func checkClaudeSystemInstructionsWithSigningModeAt(
 	if len(forwardedSystemBlocks) == 0 {
 		return injectClaudeCodeCurrentDate(payload, now, explicitCacheMode)
 	}
-	if claudeHistoryHasAdvisorCallOrResult(payload) {
+	if claudeBodyHasAdvisorTool(payload) || claudeHistoryHasAdvisorCallOrResult(payload) {
 		for _, block := range forwardedSystemBlocks {
 			systemBlocks = append(systemBlocks, block.textBlock(block.text, nil))
 		}
@@ -271,7 +271,7 @@ func relocateClaudeSystemPromptForCountTokens(
 		updated, _ := sjson.DeleteBytes(payload, "system")
 		return updated
 	}
-	if claudeHistoryHasAdvisorCallOrResult(payload) {
+	if claudeBodyHasAdvisorTool(payload) || claudeHistoryHasAdvisorCallOrResult(payload) {
 		blocks := make([]string, 0, len(forwardedSystemBlocks))
 		for _, block := range forwardedSystemBlocks {
 			blocks = append(blocks, block.textBlock(block.text, nil))
@@ -487,38 +487,9 @@ func collectForwardedClaudeSystemPromptBlocks(
 }
 
 func claudeHistoryHasAdvisorCallOrResult(payload []byte) bool {
-	messages := gjson.GetBytes(payload, "messages")
-	if !messages.IsArray() {
-		return false
-	}
-	for _, message := range messages.Array() {
-		content := message.Get("content")
-		if content.IsArray() {
-			for _, block := range content.Array() {
-				switch block.Get("type").String() {
-				case "advisor_tool_result", "advisor_redacted_result":
-					return true
-				case "server_tool_use":
-					if block.Get("name").String() == "advisor" {
-						return true
-					}
-				case "tool_result":
-					inner := block.Get("content")
-					if inner.IsArray() {
-						for _, nested := range inner.Array() {
-							if nested.Get("type").String() == "advisor_redacted_result" {
-								return true
-							}
-						}
-					} else if inner.IsObject() &&
-						inner.Get("type").String() == "advisor_redacted_result" {
-						return true
-					}
-				}
-			}
-		} else if content.IsObject() {
-			switch content.Get("type").String() {
-			case "advisor_tool_result", "advisor_redacted_result":
+	for _, message := range gjson.GetBytes(payload, "messages").Array() {
+		for _, block := range message.Get("content").Array() {
+			if _, advisor := claudeAdvisorBlock(block); advisor {
 				return true
 			}
 		}
@@ -800,7 +771,6 @@ func reconcileClaudeCodeSystemPlacementAfterPayload(
 }
 
 type claudeCodeFableState struct {
-	injectedFallbacks bool
 	injectedDisplay   bool
 	injectedReporting bool
 }
@@ -830,8 +800,6 @@ func captureClaudeCodeFableState(
 		return claudeCodeFableState{}
 	}
 	return claudeCodeFableState{
-		injectedFallbacks: !gjson.GetBytes(before, "fallbacks").Exists() &&
-			gjson.GetBytes(after, "fallbacks").Exists(),
 		injectedDisplay: !gjson.GetBytes(before, "thinking.display").Exists() &&
 			gjson.GetBytes(after, "thinking.display").Exists(),
 		injectedReporting: !hasClaudeFableReportingBlock(before) &&
@@ -904,9 +872,6 @@ func reconcileClaudeCodeFableModelAfterPayload(
 		return body
 	}
 	if isProbeOrHelper {
-		if state.injectedFallbacks && !payloadTouchedPaths["fallbacks"] {
-			body, _ = sjson.DeleteBytes(body, "fallbacks")
-		}
 		if state.injectedDisplay && !payloadTouchedPaths["thinking.display"] {
 			body, _ = sjson.DeleteBytes(body, "thinking.display")
 		}
@@ -916,21 +881,6 @@ func reconcileClaudeCodeFableModelAfterPayload(
 		return body
 	}
 	model := gjson.GetBytes(body, "model").String()
-	fallback := ""
-	switch {
-	case isClaudeFableModel(model):
-		fallback = "claude-opus-5"
-	case isClaudeOpus55Model(model):
-		fallback = "claude-opus-4-8"
-	}
-	if !payloadTouchedPaths["fallbacks"] {
-		if state.injectedFallbacks && gjson.GetBytes(body, "fallbacks.0.model").String() != fallback {
-			body, _ = sjson.DeleteBytes(body, "fallbacks")
-		}
-		if fallback != "" && !gjson.GetBytes(body, "fallbacks").Exists() {
-			body, _ = sjson.SetRawBytes(body, "fallbacks", []byte(`[{"model":"`+fallback+`"}]`))
-		}
-	}
 	if isClaudeFableModel(model) {
 		thinkingType := gjson.GetBytes(body, "thinking.type").String()
 		if thinkingType != "adaptive" && thinkingType != "enabled" &&
@@ -1048,7 +998,10 @@ func injectClaudeCodeCurrentDate(payload []byte, now time.Time, explicitCacheMod
 		cacheControl = map[string]string{"type": "ephemeral"}
 	}
 	if content.Type == gjson.String {
-		userBlock := buildClaudeTextBlock(content.String(), cacheControl)
+		if strings.TrimSpace(content.Str) == "" {
+			cacheControl = nil
+		}
+		userBlock := buildClaudeTextBlock(content.Str, cacheControl)
 		payload, _ = sjson.SetRawBytes(payload, contentPath, []byte("["+dateBlock+","+userBlock+"]"))
 		return payload
 	}
@@ -1064,7 +1017,8 @@ func injectClaudeCodeCurrentDate(payload []byte, now time.Time, explicitCacheMod
 			if isClaudeCodeCurrentDateReminder(text) {
 				continue
 			}
-			if cacheControl != nil && !actualTextCached && !isClaudeCodeContextReminder(text) {
+			if cacheControl != nil && !actualTextCached && strings.TrimSpace(text) != "" &&
+				!isClaudeCodeContextReminder(text) {
 				rawBlocks = append(rawBlocks, withClaudeEphemeralCacheControl(block.Raw))
 				actualTextCached = true
 				continue

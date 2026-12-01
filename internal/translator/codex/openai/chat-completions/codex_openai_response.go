@@ -66,8 +66,7 @@ type convertCliToOpenAIParams struct {
 	FunctionCallIndex    int
 	TerminalEmitted      bool
 	citationKeys         map[string]struct{}
-	textPartOffsets      map[string]int64
-	textPartBytes        map[string]int
+	textParts            map[codexChatTextKey]*codexChatTextPart
 	emittedTextRunes     int64
 	toolCallStates       map[string]*toolCallStreamState
 	currentToolCallState *toolCallStreamState
@@ -124,7 +123,6 @@ func ConvertCodexResponseToOpenAI(
 	params := (*param).(*convertCliToOpenAIParams)
 	if params.citationKeys == nil {
 		params.citationKeys = make(map[string]struct{})
-		params.textPartOffsets = make(map[string]int64)
 	}
 	if tier := codexResponseServiceTier(rootResult.Get("response")); tier != "" {
 		params.ServiceTier = tier
@@ -134,37 +132,47 @@ func ConvertCodexResponseToOpenAI(
 	if params.ServiceTier != "" {
 		template, _ = sjson.SetBytes(template, "service_tier", params.ServiceTier)
 	}
-	if params.textPartBytes == nil {
-		params.textPartBytes = make(map[string]int)
-	}
 	emitText := func(event gjson.Result, contentIndex int64, text string) string {
-		key := codexTextPartKey(event, contentIndex)
-		if _, exists := params.textPartOffsets[key]; !exists {
-			params.textPartOffsets[key] = params.emittedTextRunes
+		if text != "" {
+			part := params.textPart(event, contentIndex, true)
+			part.emittedBytes += len(text)
+			params.emittedTextRunes += int64(utf8.RuneCountInString(text))
 		}
-		params.textPartBytes[key] += len(text)
-		params.emittedTextRunes += int64(utf8.RuneCountInString(text))
 		return text
 	}
-	completeText := func(event gjson.Result, contentIndex int64, text string) string {
-		seen := params.textPartBytes[codexTextPartKey(event, contentIndex)]
-		if seen >= len(text) {
+	completeText := func(event gjson.Result, contentIndex int64, value string, refusal bool) string {
+		if value == "" {
 			return ""
 		}
-		return emitText(event, contentIndex, text[seen:])
+		if part := params.textPart(event, contentIndex, false); part != nil {
+			if refusal || part.emittedBytes >= len(value) || !utf8.RuneStart(value[part.emittedBytes]) {
+				return ""
+			}
+			value = value[part.emittedBytes:]
+		} else if params.hasUnlocatedText(event, contentIndex) {
+			return ""
+		}
+		return emitText(event, contentIndex, value)
 	}
 	completeMessage := func(event, item gjson.Result) (string, [][]byte) {
 		var text strings.Builder
 		var citations [][]byte
-		for index, part := range item.Get("content").Array() {
-			if part.Get("type").String() != "output_text" {
-				continue
+		content := item.Get("content")
+		if !content.IsArray() {
+			return "", nil
+		}
+		for index, part := range content.Array() {
+			kind := part.Get("type").String()
+			text.WriteString(completeText(event, int64(index), codexChatMessageText(part), kind == "refusal"))
+			if kind == "output_text" {
+				var offset int64
+				if delivered := params.textPart(event, int64(index), false); delivered != nil {
+					offset = delivered.offset
+				}
+				citations = append(
+					citations, codexChatURLCitations(part.Get("annotations"), offset, params.citationKeys)...,
+				)
 			}
-			text.WriteString(completeText(event, int64(index), part.Get("text").String()))
-			offset := params.textPartOffsets[codexTextPartKey(event, int64(index))]
-			citations = append(
-				citations, codexChatURLCitations(part.Get("annotations"), offset, params.citationKeys)...,
-			)
 		}
 		return text.String(), citations
 	}
@@ -224,7 +232,7 @@ func ConvertCodexResponseToOpenAI(
 			}
 			call, _ = sjson.SetBytes(call, "function.name", name)
 			state.WrapInput = item.Get("type").String() == "custom_tool_call" && name == "apply_patch" &&
-				translatorcommon.NewResponsesToolIdentity(originalRequestRawJSON).IsCustom(name)
+				codexChatHasCustomPatch(originalRequestRawJSON)
 			if state.WrapInput {
 				call, _ = sjson.SetBytes(call, "function.arguments", `{"input":"`)
 			}
@@ -313,24 +321,24 @@ func ConvertCodexResponseToOpenAI(
 	} else if dataType == "response.reasoning_summary_text.done" || dataType == "response.reasoning_text.done" {
 		template, _ = sjson.SetBytes(template, "choices.0.delta.role", "assistant")
 		template, _ = sjson.SetBytes(template, "choices.0.delta.reasoning_content", "\n\n")
-	} else if dataType == "response.output_text.delta" {
-		if deltaResult := rootResult.Get("delta"); deltaResult.Exists() {
-			text := emitText(rootResult, rootResult.Get("content_index").Int(), deltaResult.String())
+	} else if dataType == "response.output_text.delta" || dataType == "response.refusal.delta" {
+		if value := rootResult.Get("delta"); value.Exists() {
+			text := emitText(rootResult, codexChatTextIndex(rootResult.Get("content_index")), value.String())
 			template, _ = sjson.SetBytes(template, "choices.0.delta.role", "assistant")
 			template, _ = sjson.SetBytes(template, "choices.0.delta.content", text)
 		}
-	} else if dataType ==
-		"response.output_text.annotation.added" ||
-		dataType ==
-			"response.output_text.done" ||
-		dataType ==
-			("response.conte"+
-				"nt_part.done") {
-		text := ""
-		if dataType == "response.output_text.done" {
-			text = completeText(rootResult, rootResult.Get("content_index").Int(), rootResult.Get("text").String())
-		} else if dataType == "response.content_part.done" && rootResult.Get("part.type").String() == "output_text" {
-			text = completeText(rootResult, rootResult.Get("content_index").Int(), rootResult.Get("part.text").String())
+	} else if dataType == "response.output_text.annotation.added" || dataType == "response.output_text.done" ||
+		dataType == "response.refusal.done" || dataType == "response.content_part.done" {
+		var text string
+		index := codexChatTextIndex(rootResult.Get("content_index"))
+		switch dataType {
+		case "response.output_text.done":
+			text = completeText(rootResult, index, rootResult.Get("text").String(), false)
+		case "response.refusal.done":
+			text = completeText(rootResult, index, codexChatRefusalText(rootResult), true)
+		case "response.content_part.done":
+			part := rootResult.Get("part")
+			text = completeText(rootResult, index, codexChatMessageText(part), part.Get("type").String() == "refusal")
 		}
 		citations := codexStreamURLCitations(rootResult, params)
 		if text == "" && len(citations) == 0 {
@@ -340,20 +348,29 @@ func ConvertCodexResponseToOpenAI(
 	} else if dataType == "response.completed" || dataType == "response.done" || dataType == "response.incomplete" {
 		var text strings.Builder
 		var citations [][]byte
-		for index, item := range rootResult.Get("response.output").Array() {
-			event := gjson.Parse(`{"output_index":` + strconv.Itoa(index) + `}`)
-			if isCodexToolCallType(item.Get("type").String()) {
+		var items []gjson.Result
+		if output := rootResult.Get("response.output"); output.IsArray() {
+			items = output.Array()
+		}
+		for index, item := range items {
+			itemType := item.Get("type").Str
+			eventJSON := `{"output_index":` + strconv.Itoa(index)
+			if id := item.Get("id"); itemType == "message" && id.Type == gjson.String {
+				eventJSON += `,"item_id":` + id.Raw
+			}
+			event := gjson.Parse(eventJSON + `}`)
+			if isCodexToolCallType(itemType) {
 				emitToolCall(event, item, true)
 				if params.responseError != nil {
 					return nil
 				}
 				continue
 			}
-			if item.Get("type").String() == "image_generation_call" {
+			if itemType == "image_generation_call" {
 				emitImage(event, item, "result")
 				continue
 			}
-			if item.Get("type").String() != "message" {
+			if itemType != "message" {
 				continue
 			}
 			tail, itemCitations := completeMessage(event, item)
@@ -585,16 +602,16 @@ func ConvertCodexResponseToOpenAINonStream(
 				if contentResult := outputItem.Get("content"); contentResult.IsArray() {
 					contentArray := contentResult.Array()
 					for _, contentItem := range contentArray {
+						text := codexChatMessageText(contentItem)
+						contentText.WriteString(text)
 						if contentItem.Get("type").String() == "output_text" {
-							text := contentItem.Get("text").String()
-							contentText.WriteString(text)
 							messageAnnotations = append(
 								messageAnnotations, codexChatURLCitations(
 									contentItem.Get("annotations"), contentRuneOffset, annotationKeys,
 								)...,
 							)
-							contentRuneOffset += int64(utf8.RuneCountInString(text))
 						}
+						contentRuneOffset += int64(utf8.RuneCountInString(text))
 					}
 				}
 			case "image_generation_call":
@@ -623,7 +640,7 @@ func ConvertCodexResponseToOpenAINonStream(
 				arguments := codexToolCallArguments(outputItem)
 				name := gjson.GetBytes(functionCallTemplate, "function.name").String()
 				if outputType == "custom_tool_call" && name == "apply_patch" &&
-					translatorcommon.NewResponsesToolIdentity(originalRequestRawJSON).IsCustom(name) {
+					codexChatHasCustomPatch(originalRequestRawJSON) {
 					arguments = translatorcommon.WrapResponsesCustomToolInput(outputItem.Get("input"))
 				}
 				functionCallTemplate, _ = sjson.SetBytes(functionCallTemplate, "function.arguments", arguments)
@@ -723,8 +740,42 @@ func toolCallStateKeys(eventResult gjson.Result, itemResult gjson.Result) []stri
 	return keys
 }
 
+func codexChatMessageText(part gjson.Result) string {
+	switch part.Get("type").String() {
+	case "output_text":
+		return part.Get("text").Str
+	case "refusal":
+		return codexChatRefusalText(part)
+	default:
+		return ""
+	}
+}
+
+func codexChatRefusalText(part gjson.Result) string {
+	if value := part.Get("refusal").Str; value != "" {
+		return value
+	}
+	return part.Get("text").Str
+}
+
 func isCodexToolCallType(itemType string) bool {
 	return itemType == "function_call" || itemType == "custom_tool_call"
+}
+
+func codexChatHasCustomPatch(original []byte) bool {
+	const patch = "apply_patch"
+	declared := false
+	for _, tool := range gjson.GetBytes(original, "tools").Array() {
+		switch tool.Get("type").String() {
+		case "function":
+			if tool.Get("function.name").String() == patch {
+				return false
+			}
+		case "custom":
+			declared = declared || chatCustomToolDefinition(tool).Get("name").String() == patch
+		}
+	}
+	return declared || translatorcommon.NewResponsesToolIdentity(original).IsCustom(patch)
 }
 
 func codexToolCallArguments(itemResult gjson.Result) string {

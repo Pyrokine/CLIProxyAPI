@@ -19,7 +19,7 @@ go build -o /tmp/validate_codex_models ./cmd/validate_codex_models
 ```
 
 | Exit code | Meaning                                   | Output                    |
-|-----------|-------------------------------------------|---------------------------|
+| --------- | ----------------------------------------- | ------------------------- |
 | 0         | Valid catalog                             | Success message on stdout |
 | 1         | File read or catalog validation failed    | Error on stderr           |
 | 2         | Required `--file` missing or invalid flag | Error on stderr           |

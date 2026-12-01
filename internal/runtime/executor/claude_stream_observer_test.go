@@ -169,6 +169,31 @@ func TestConsumeClaudeStreamObserverReportsOneCompleteOutcome(t *testing.T) {
 	}
 }
 
+func TestConsumeClaudeStreamAssemblesMultilineEvents(t *testing.T) {
+	const start = "event: message_start\r\ndata: {\"type\":\"message_start\",\r\n" +
+		"data: \"message\":{\"id\":\"msg_synthetic\",\"model\":\"claude-test\",\"usage\":{\"input_tokens\":4}}}\r\n\r\n"
+	const delta = ("event: message_delta\ndata: {\"type\":\"message_delta\",\ndata: " +
+		"\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n")
+	for _, test := range []struct {
+		stop string
+		want claudeStreamOutcome
+	}{
+		{"event: message_stop\ndata: {\ndata: \"type\":\"message_stop\"}\n\n", claudeStreamOutcomeComplete},
+		{"event: message_stop\ndata: {\"type\":\"message_stop\"}\ndata: x\n\n", claudeStreamOutcomeValidationFailure},
+	} {
+		observer, chunks := consumeClaudeStreamForObserverTest(t, start+delta+test.stop)
+		if len(observer.outcomes) != 1 || observer.outcomes[0] != test.want {
+			t.Fatalf("outcomes = %v, want %v", observer.outcomes, test.want)
+		}
+		if len(chunks) == 0 || (chunks[len(chunks)-1].Err == nil) != (test.want == claudeStreamOutcomeComplete) {
+			t.Fatalf("terminal chunk = %+v", chunks)
+		}
+		if !strings.Contains(strings.Join(observer.lines, "\n"), `"input_tokens":4`) {
+			t.Fatalf("observer missed assembled input usage: %q", observer.lines)
+		}
+	}
+}
+
 func TestConsumeClaudeStreamTerminalReadErrorRequiresDeliveredFrame(t *testing.T) {
 	start := `data: {"type":"message_start","message":{"id":"msg","model":"claude-test"}}`
 	delta := `data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}`

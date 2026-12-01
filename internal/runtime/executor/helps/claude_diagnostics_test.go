@@ -133,6 +133,7 @@ func TestClaudeJSONPrefilterKeepsClassifications(t *testing.T) {
 		payload string
 		want    bool
 	}{
+		{"top-level cache breakpoint", `{"cache_control":{"type":"ephemeral","ttl":"1h"}}`, true},
 		{"tool", `{"tools":[{"cache_control":{"ttl":"1h"}}]}`, true},
 		{"system", `{"system":[{"cache_control":{"ttl":"1h"}}]}`, true},
 		{"escaped digit in message", `{"messages":[{"content":[{"cache_control":{"ttl":"\u0031h"}}]}]}`, true},

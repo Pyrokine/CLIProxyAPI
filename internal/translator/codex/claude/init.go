@@ -1,6 +1,8 @@
 package claude
 
 import (
+	"context"
+
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/constant"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/interfaces"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/translator/translator"
@@ -18,10 +20,17 @@ func init() {
 			TokenCount: tokenCount,
 		},
 	)
-	sdktranslator.RegisterCheckedRequest(
+	sdktranslator.RegisterRequestEnvelope(
 		sdktranslator.FormatClaude, sdktranslator.FormatCodex,
-		func(model string, body []byte, stream bool) ([]byte, error) {
-			return convertClaudeRequestToCodexChecked(model, body, stream, false)
+		func(ctx context.Context, req sdktranslator.RequestEnvelope) sdktranslator.RequestEnvelope {
+			return ConvertClaudeRequestToCodexEnvelope(ctx, req, false)
 		},
 	)
+}
+
+func ConvertClaudeRequestToCodexEnvelope(
+	ctx context.Context, req sdktranslator.RequestEnvelope, preserveCompatThinkingBlocks bool,
+) sdktranslator.RequestEnvelope {
+	req.Body, req.Err = convertClaudeRequestToCodexWithContext(ctx, req.Model, req.Body, preserveCompatThinkingBlocks)
+	return req
 }
