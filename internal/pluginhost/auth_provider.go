@@ -4,18 +4,21 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"maps"
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"time"
 
 	internalauth "github.com/Pyrokine/CLIProxyAPI/v6/internal/auth"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/config"
 	coreauth "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/auth"
+	"github.com/Pyrokine/CLIProxyAPI/v6/sdk/pluginabi"
 	"github.com/Pyrokine/CLIProxyAPI/v6/sdk/pluginapi"
 	log "github.com/sirupsen/logrus"
 )
@@ -86,6 +89,8 @@ func cloneStringSliceMap(in map[string][]string) map[string][]string {
 	return out
 }
 
+const pluginOAuthPortalMetadataKey = "plugin_oauth_portal"
+
 func normalizeProviderID(provider string) string {
 	return strings.ToLower(strings.TrimSpace(provider))
 }
@@ -94,42 +99,159 @@ func authIDForPath(path, authDir string) string {
 	return filepath.ToSlash(internalauth.FileAuthID(path, authDir))
 }
 
-func (h *Host) authProviderIdentifiers() []string {
-	if h == nil {
+func recordAuthProviders(record capabilityRecord) []pluginapi.AuthProvider {
+	var providers []pluginapi.AuthProvider
+	if provider := record.plugin.Capabilities.AuthProvider; provider != nil {
+		providers = append(providers, provider)
+	}
+	if record.plugin.SchemaVersion >= pluginabi.SchemaVersionMultiAuthProviders {
+		providers = append(providers, record.plugin.Capabilities.AuthProviders...)
+	}
+	return providers
+}
+
+func (h *Host) authProviderEntries(
+	record capabilityRecord,
+	provider pluginapi.AuthProvider,
+) (entries []pluginapi.AuthProviderEntry) {
+	if provider == nil || h.isPluginFused(record.id) {
 		return nil
 	}
-	out := make([]string, 0)
-	for _, record := range h.activeRecords() {
-		provider := record.plugin.Capabilities.AuthProvider
-		if provider == nil || h.isPluginFused(record.id) {
-			continue
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			h.fusePlugin(record.id, "AuthProvider.AuthEntries", recovered)
+			entries = nil
 		}
-		identifier, okIdentifier := h.callAuthProviderIdentifier(record.id, provider)
-		if okIdentifier && identifier != "" {
-			out = append(out, identifier)
+	}()
+	seen := make(map[string]int)
+	add := func(entry pluginapi.AuthProviderEntry) {
+		entry.Identifier = normalizeProviderID(entry.Identifier)
+		if entry.Identifier == "" {
+			return
+		}
+		if index, exists := seen[entry.Identifier]; exists {
+			if name := strings.TrimSpace(entry.Name); name != "" {
+				entries[index].Name = name
+			}
+			if logo := strings.TrimSpace(entry.Logo); logo != "" {
+				entries[index].Logo = logo
+			}
+			return
+		}
+		entry.Name = strings.TrimSpace(entry.Name)
+		entry.Logo = strings.TrimSpace(entry.Logo)
+		seen[entry.Identifier] = len(entries)
+		entries = append(entries, entry)
+	}
+	add(pluginapi.AuthProviderEntry{Identifier: provider.Identifier()})
+	if record.plugin.SchemaVersion >= pluginabi.SchemaVersionMultiAuthProviders {
+		if multi, ok := provider.(pluginapi.MultiAuthProvider); ok {
+			for _, id := range multi.Identifiers() {
+				add(pluginapi.AuthProviderEntry{Identifier: id})
+			}
+		}
+		if named, ok := provider.(pluginapi.AuthProviderEntries); ok {
+			for _, entry := range named.AuthEntries() {
+				add(entry)
+			}
+		}
+	}
+	return entries
+}
+
+func (h *Host) credentialProviderIDs(record capabilityRecord, provider pluginapi.AuthProvider) (ids []string) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			h.fusePlugin(record.id, "AuthProvider.CredentialProviders", recovered)
+			ids = nil
+		}
+	}()
+	if record.plugin.SchemaVersion >= pluginabi.SchemaVersionMultiAuthProviders {
+		if declared, ok := provider.(pluginapi.AuthCredentialProviders); ok {
+			for _, id := range declared.CredentialProviders() {
+				if id = normalizeProviderID(id); id != "" && !slices.Contains(ids, id) {
+					ids = append(ids, id)
+				}
+			}
+			if len(ids) > 0 {
+				return ids
+			}
+		}
+	}
+	for _, entry := range h.authProviderEntries(record, provider) {
+		ids = append(ids, entry.Identifier)
+	}
+	return ids
+}
+
+func (h *Host) authProviderIdentifiers() []string {
+	var out []string
+	for _, record := range h.activeRecords() {
+		for _, provider := range recordAuthProviders(record) {
+			for _, id := range h.credentialProviderIDs(record, provider) {
+				if !slices.Contains(out, id) {
+					out = append(out, id)
+				}
+			}
 		}
 	}
 	return out
 }
 
 func (h *Host) HasAuthProvider(provider string) bool {
-	return h.authProviderRecord(provider) != nil
+	return h.authProviderRecord(provider) != nil || h.authProviderRoute(provider, true) != nil
+}
+
+// AllowsOAuthPortalProvider reports whether the selected schema 10 portal accepts the credential provider.
+func (h *Host) AllowsOAuthPortalProvider(portal, provider string) bool {
+	provider = normalizeProviderID(provider)
+	if h == nil || provider == "" {
+		return false
+	}
+	snapshot := h.Snapshot()
+	record := h.authProviderRouteFromSnapshot(snapshot, portal, true, "")
+	return record != nil && record.plugin.SchemaVersion >= pluginabi.SchemaVersionMultiAuthProviders &&
+		slices.Contains(h.credentialProviderIDs(*record, record.plugin.Capabilities.AuthProvider), provider) &&
+		h.Snapshot() == snapshot
 }
 
 func (h *Host) authProviderRecord(provider string) *capabilityRecord {
-	provider = normalizeProviderID(provider)
-	if h == nil || provider == "" {
+	return h.authProviderRoute(provider, false)
+}
+
+func (h *Host) authProviderRoute(id string, login bool) *capabilityRecord {
+	return h.authProviderRouteFromSnapshot(h.Snapshot(), id, login, "")
+}
+
+func (h *Host) authProviderRouteFromSnapshot(
+	snapshot *Snapshot,
+	id string,
+	login bool,
+	pluginID string,
+) *capabilityRecord {
+	id = normalizeProviderID(id)
+	if h == nil || id == "" {
 		return nil
 	}
-	for _, record := range h.activeRecords() {
-		authProvider := record.plugin.Capabilities.AuthProvider
-		if authProvider == nil || h.isPluginFused(record.id) {
+	for _, record := range h.activeRecordsFromSnapshot(snapshot) {
+		if (pluginID != "" && record.id != pluginID) || h.isPluginFused(record.id) {
 			continue
 		}
-		identifier, okIdentifier := h.callAuthProviderIdentifier(record.id, authProvider)
-		if okIdentifier && identifier == provider {
-			copyRecord := record
-			return &copyRecord
+		for _, provider := range recordAuthProviders(record) {
+			var matches bool
+			if login {
+				matches = slices.ContainsFunc(
+					h.authProviderEntries(record, provider), func(entry pluginapi.AuthProviderEntry) bool {
+						return entry.Identifier == id
+					},
+				)
+			} else {
+				matches = slices.Contains(h.credentialProviderIDs(record, provider), id)
+			}
+			if matches && h.recordCurrent(record) {
+				record.plugin.Capabilities.AuthProvider = provider
+				return &record
+			}
 		}
 	}
 	return nil
@@ -173,12 +295,12 @@ func (h *Host) ParseAuths(ctx context.Context, req pluginapi.AuthParseRequest) (
 		return h.callParseAuths(ctx, *record, req)
 	}
 	for _, record := range h.activeRecords() {
-		if record.plugin.Capabilities.AuthProvider == nil || h.isPluginFused(record.id) {
-			continue
-		}
-		auths, handled, errParse := h.callParseAuths(ctx, record, req)
-		if errParse != nil || handled {
-			return auths, handled, errParse
+		for _, provider := range recordAuthProviders(record) {
+			record.plugin.Capabilities.AuthProvider = provider
+			auths, handled, errParse := h.callParseAuths(ctx, record, req)
+			if errParse != nil || handled {
+				return auths, handled, errParse
+			}
 		}
 	}
 	return nil, false, nil
@@ -201,12 +323,21 @@ func (h *Host) callParseAuths(
 			err = fmt.Errorf("auth provider panic: %v", recovered)
 		}
 	}()
+	host := h.hostConfigSummary()
 	if req.Host.AuthDir == "" {
-		req.Host = h.hostConfigSummary()
+		req.Host = host
+	}
+	if record.plugin.SchemaVersion >= pluginabi.SchemaVersionMultiAuthProviders && strings.TrimSpace(req.Path) != "" {
+		if err := validatePluginAuthSource(host.AuthDir, req.Path); err != nil {
+			return nil, false, err
+		}
 	}
 	req.Provider = normalizeProviderID(req.Provider)
 	if req.Provider == "" {
-		req.Provider = normalizeProviderID(provider.Identifier())
+		ids := h.credentialProviderIDs(record, provider)
+		if len(ids) > 0 {
+			req.Provider = ids[0]
+		}
 	}
 	req.RawJSON = bytes.Clone(req.RawJSON)
 	resp, errParse := provider.ParseAuth(ctx, req)
@@ -228,6 +359,26 @@ func (h *Host) callParseAuths(
 		if normalizeProviderID(data.Provider) == "" {
 			return nil, true, fmt.Errorf("auth provider %s returned auth without provider", record.id)
 		}
+		if record.plugin.SchemaVersion >= pluginabi.SchemaVersionMultiAuthProviders &&
+			!slices.Contains(h.credentialProviderIDs(record, provider), normalizeProviderID(data.Provider)) {
+			return nil, true, fmt.Errorf("auth provider %s returned an undeclared credential provider", record.id)
+		}
+		if record.plugin.SchemaVersion >= pluginabi.SchemaVersionMultiAuthProviders {
+			data.Metadata = cloneAnyMap(data.Metadata)
+			delete(data.Metadata, pluginOAuthPortalMetadataKey)
+			var stored map[string]json.RawMessage
+			var portal string
+			if json.Unmarshal(req.RawJSON, &stored) == nil && json.Unmarshal(
+				stored[pluginOAuthPortalMetadataKey], &portal,
+			) == nil {
+				if portal = normalizeProviderID(portal); portal != "" {
+					if data.Metadata == nil {
+						data.Metadata = make(map[string]any, 1)
+					}
+					data.Metadata[pluginOAuthPortalMetadataKey] = portal
+				}
+			}
+		}
 		parsed := h.authDataToCoreAuth(data, req.Path, req.FileName)
 		if parsed == nil {
 			return nil, true, fmt.Errorf("auth provider %s returned invalid auth data", record.id)
@@ -235,6 +386,44 @@ func (h *Host) callParseAuths(
 		auths = append(auths, parsed)
 	}
 	return auths, true, nil
+}
+
+func validatePluginAuthSource(authDir, path string) error {
+	if strings.TrimSpace(authDir) == "" {
+		return fmt.Errorf("plugin auth file requires a configured auth directory")
+	}
+	root, err := filepath.EvalSymlinks(authDir)
+	if err != nil {
+		return fmt.Errorf("resolve plugin auth directory: %w", err)
+	}
+	root, err = filepath.Abs(root)
+	if err != nil {
+		return err
+	}
+	resolved, err := filepath.EvalSymlinks(path)
+	if errors.Is(err, os.ErrNotExist) {
+		// Management upload can validate a new file before persisting it.
+		parent, errParent := filepath.EvalSymlinks(filepath.Dir(path))
+		if errParent != nil {
+			return fmt.Errorf("resolve plugin auth file parent: %w", errParent)
+		}
+		if _, errLink := os.Lstat(path); !errors.Is(errLink, os.ErrNotExist) {
+			return fmt.Errorf("plugin auth file path cannot be resolved")
+		}
+		resolved, err = filepath.Join(parent, filepath.Base(path)), nil
+	}
+	if err != nil {
+		return fmt.Errorf("resolve plugin auth file: %w", err)
+	}
+	resolved, err = filepath.Abs(resolved)
+	if err != nil {
+		return err
+	}
+	relative, err := filepath.Rel(root, resolved)
+	if err != nil || !filepath.IsLocal(relative) || relative == "." {
+		return fmt.Errorf("plugin auth file is outside the configured auth directory")
+	}
+	return nil
 }
 
 func pluginAuthParseResponseAuths(resp pluginapi.AuthParseResponse) []pluginapi.AuthData {
@@ -260,7 +449,7 @@ func (h *Host) startLogin(
 	baseURL string,
 	metadata ...map[string]any,
 ) (pluginapi.AuthLoginStartResponse, bool, error) {
-	record := h.authProviderRecord(provider)
+	record := h.authProviderRoute(provider, true)
 	if record == nil {
 		return pluginapi.AuthLoginStartResponse{}, false, nil
 	}
@@ -290,16 +479,26 @@ func (h *Host) callStartLogin(
 			err = fmt.Errorf("auth provider start login panic: %v", recovered)
 		}
 	}()
+	host, proxy, errProxy := h.oauthProxyConfig(ctx)
+	if errProxy != nil {
+		return pluginapi.AuthLoginStartResponse{}, true, errProxy
+	}
 	req := pluginapi.AuthLoginStartRequest{
 		Provider:   normalizeProviderID(provider),
 		BaseURL:    strings.TrimSpace(baseURL),
-		Host:       h.hostConfigSummary(),
-		HTTPClient: h.newHTTPClient(nil),
+		Host:       host,
+		HTTPClient: h.newHTTPClientWithProxy(nil, proxy, provider),
 		Metadata:   cloneInterceptorMetadata(metadata),
 	}
 	resp, errStart := authProvider.StartLogin(ctx, req)
 	if errStart != nil {
 		return pluginapi.AuthLoginStartResponse{}, true, errStart
+	}
+	if record.plugin.SchemaVersion >= pluginabi.SchemaVersionMultiAuthProviders {
+		if id := normalizeProviderID(resp.Provider); id != "" && id != req.Provider {
+			return pluginapi.AuthLoginStartResponse{}, true, fmt.Errorf("plugin login returned a different portal")
+		}
+		resp.Provider = req.Provider
 	}
 	return resp, true, nil
 }
@@ -318,7 +517,7 @@ func (h *Host) pollLogin(
 	provider, state string,
 	metadata ...map[string]any,
 ) (pluginapi.AuthLoginPollResponse, bool, error) {
-	record := h.authProviderRecord(provider)
+	record := h.authProviderRoute(provider, true)
 	if record == nil {
 		return pluginapi.AuthLoginPollResponse{}, false, nil
 	}
@@ -347,18 +546,92 @@ func (h *Host) callPollLogin(
 			err = fmt.Errorf("auth provider poll login panic: %v", recovered)
 		}
 	}()
+	host, proxy, errProxy := h.oauthProxyConfig(ctx)
+	if errProxy != nil {
+		return pluginapi.AuthLoginPollResponse{}, true, errProxy
+	}
 	req := pluginapi.AuthLoginPollRequest{
 		Provider:   normalizeProviderID(provider),
 		State:      strings.TrimSpace(state),
-		Host:       h.hostConfigSummary(),
-		HTTPClient: h.newHTTPClient(nil),
+		Host:       host,
+		HTTPClient: h.newHTTPClientWithProxy(nil, proxy, provider),
 		Metadata:   cloneInterceptorMetadata(metadata),
 	}
 	resp, errPoll := authProvider.PollLogin(ctx, req)
 	if errPoll != nil {
 		return pluginapi.AuthLoginPollResponse{}, true, errPoll
 	}
+	if record.plugin.SchemaVersion >= pluginabi.SchemaVersionMultiAuthProviders &&
+		resp.Status == pluginapi.AuthLoginStatusSuccess {
+		if !h.recordCurrent(record) {
+			return pluginapi.AuthLoginPollResponse{}, true, context.Canceled
+		}
+		ids := h.credentialProviderIDs(record, authProvider)
+		validate := func(data *pluginapi.AuthData) bool {
+			id := normalizeProviderID(data.Provider)
+			if id == "" {
+				if slices.Contains(ids, req.Provider) {
+					id = req.Provider
+				} else if len(ids) == 1 {
+					id = ids[0]
+				}
+			}
+			if id == "" || !slices.Contains(ids, id) {
+				return false
+			}
+			data.Provider = id
+			data.Metadata = cloneAnyMap(data.Metadata)
+			if data.Metadata == nil {
+				data.Metadata = make(map[string]any, 1)
+			}
+			data.Metadata[pluginOAuthPortalMetadataKey] = req.Provider
+			return true
+		}
+		if resp.Auths != nil {
+			resp.Auths = slices.Clone(resp.Auths)
+			for index := range resp.Auths {
+				if !validate(&resp.Auths[index]) {
+					return pluginapi.AuthLoginPollResponse{}, true, fmt.Errorf(
+						"plugin login returned an undeclared credential provider",
+					)
+				}
+			}
+		} else if !validate(&resp.Auth) {
+			return pluginapi.AuthLoginPollResponse{},
+				true, fmt.Errorf("plugin login returned an undeclared credential provider")
+		}
+	}
 	return resp, true, nil
+}
+
+type oauthProxyContextKey struct{}
+
+// WithOAuthProxyURL binds the selected proxy to one authorized OAuth session.
+func WithOAuthProxyURL(ctx context.Context, raw string) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, oauthProxyContextKey{}, strings.TrimSpace(raw))
+}
+
+func oauthProxyURL(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	raw, _ := ctx.Value(oauthProxyContextKey{}).(string)
+	return raw
+}
+
+func (h *Host) oauthProxyConfig(ctx context.Context) (pluginapi.HostConfigSummary, string, error) {
+	proxy := oauthProxyURL(ctx)
+	if err := validateHostModelProxy(proxy); err != nil {
+		return pluginapi.HostConfigSummary{}, "", err
+	}
+	host := h.hostConfigSummary()
+	if proxy != "" {
+		host.ProxyURL = proxy
+	}
+	return host, proxy, nil
 }
 
 func (h *Host) refreshAuth(
@@ -376,6 +649,25 @@ func (h *Host) refreshAuth(
 	if record == nil || record.plugin.Capabilities.AuthProvider == nil {
 		return nil, false, nil
 	}
+	if auth.Disabled || auth.Status == coreauth.StatusDisabled {
+		return auth.Clone(), true, nil
+	}
+	portal, _ := auth.Metadata[pluginOAuthPortalMetadataKey].(string)
+	if portal = normalizeProviderID(portal); portal != "" {
+		owner := h.authProviderRouteFromSnapshot(h.Snapshot(), portal, true, record.id)
+		switch {
+		case owner != nil && owner.plugin.SchemaVersion >= pluginabi.SchemaVersionMultiAuthProviders &&
+			slices.Contains(
+				h.credentialProviderIDs(*owner, owner.plugin.Capabilities.AuthProvider),
+				normalizeProviderID(auth.Provider),
+			):
+			record = owner
+		case record.plugin.SchemaVersion >= pluginabi.SchemaVersionMultiAuthProviders:
+			return nil, true, fmt.Errorf("the credential's OAuth portal is unavailable")
+		default:
+			portal = ""
+		}
+	}
 	token, okToken := h.capturePluginOperationToken(*record, applyGeneration)
 	if !okToken {
 		return nil, true, fmt.Errorf("auth provider refresh owner changed: %w", context.Canceled)
@@ -390,14 +682,15 @@ func (h *Host) refreshAuth(
 	}()
 
 	pluginResp, errRefresh := record.plugin.Capabilities.AuthProvider.RefreshAuth(
-		ctx, pluginapi.AuthRefreshRequest{
-			AuthID:       authID(auth),
-			AuthProvider: authProvider(auth),
-			StorageJSON:  storageJSONFromAuth(auth),
-			Metadata:     cloneAnyMap(authMetadata(auth)),
-			Attributes:   authAttributes(auth),
-			Host:         h.hostConfigSummary(),
-			HTTPClient:   h.newHTTPClient(auth),
+		withPluginAuthModels(ctx, auth), pluginapi.AuthRefreshRequest{
+			AuthID:        authID(auth),
+			AuthProvider:  authProvider(auth),
+			OAuthProvider: portal,
+			StorageJSON:   storageJSONFromAuth(auth),
+			Metadata:      cloneAnyMap(authMetadata(auth)),
+			Attributes:    authAttributes(auth),
+			Host:          h.hostConfigSummary(),
+			HTTPClient:    h.newHTTPClient(auth),
 		},
 	)
 	if !h.pluginOperationTokenCurrent(token) {
@@ -458,6 +751,17 @@ func (h *Host) refreshAuth(
 	if len(data.Metadata) == 0 {
 		data.Metadata = cloneAnyMap(auth.Metadata)
 	}
+	if record.plugin.SchemaVersion >= pluginabi.SchemaVersionMultiAuthProviders {
+		data.Metadata = cloneAnyMap(data.Metadata)
+		if portal == "" {
+			delete(data.Metadata, pluginOAuthPortalMetadataKey)
+		} else {
+			if data.Metadata == nil {
+				data.Metadata = make(map[string]any, 1)
+			}
+			data.Metadata[pluginOAuthPortalMetadataKey] = portal
+		}
+	}
 	if auth.Attributes[coreauth.AttributeSourceBackend] == coreauth.AuthSourceFile &&
 		auth.Attributes[coreauth.AttributeFilePriority] == "true" {
 		if data.Metadata == nil {
@@ -471,6 +775,17 @@ func (h *Host) refreshAuth(
 	}
 	if len(data.StorageJSON) == 0 {
 		data.StorageJSON = storageJSONFromAuth(auth)
+	} else if record.plugin.SchemaVersion >= pluginabi.SchemaVersionMultiAuthProviders {
+		var patch map[string]any
+		if err := decodePluginStorageJSON(data.StorageJSON, &patch); err != nil || patch == nil {
+			return nil, true, fmt.Errorf("plugin credential refresh returned invalid storage")
+		}
+		delete(patch, pluginOAuthPortalMetadataKey)
+		merged, err := mergedStorageJSON(storageJSONFromAuth(auth), patch, expectedProvider)
+		if err != nil {
+			return nil, true, err
+		}
+		data.StorageJSON = merged
 	}
 	if pluginResp.NextRefreshAfter.IsZero() {
 		data.NextRefreshAfter = auth.NextRefreshAfter
@@ -568,7 +883,7 @@ func (s *pluginTokenStorage) SaveTokenToFile(path string) error {
 	if pluginTokenStorageFileCurrent(path, payload) {
 		return nil
 	}
-	return atomicWriteFile(path, payload)
+	return internalauth.WriteTokenFileAtomic(path, payload)
 }
 
 func pluginTokenStorageFileCurrent(path string, payload []byte) bool {
@@ -634,38 +949,6 @@ func mergedStorageJSON(raw []byte, metadata map[string]any, provider string) ([]
 		return nil, fmt.Errorf("encode plugin token storage: %w", errMarshal)
 	}
 	return payload, nil
-}
-
-func atomicWriteFile(path string, data []byte) error {
-	path = strings.TrimSpace(path)
-	if path == "" {
-		return fmt.Errorf("path is empty")
-	}
-	dir := filepath.Dir(path)
-	if errMkdir := os.MkdirAll(dir, 0o700); errMkdir != nil {
-		return fmt.Errorf("create auth directory: %w", errMkdir)
-	}
-	tmp, errCreate := os.CreateTemp(dir, ".plugin-auth-*.tmp")
-	if errCreate != nil {
-		return fmt.Errorf("create temp auth file: %w", errCreate)
-	}
-	tmpPath := tmp.Name()
-	defer func() {
-		_ = os.Remove(tmpPath)
-	}()
-	if _, errWrite := tmp.Write(data); errWrite != nil {
-		if errClose := tmp.Close(); errClose != nil {
-			errWrite = fmt.Errorf("%w; close temp auth file: %v", errWrite, errClose)
-		}
-		return fmt.Errorf("write temp auth file: %w", errWrite)
-	}
-	if errClose := tmp.Close(); errClose != nil {
-		return fmt.Errorf("close temp auth file: %w", errClose)
-	}
-	if errRename := os.Rename(tmpPath, path); errRename != nil {
-		return fmt.Errorf("rename temp auth file: %w", errRename)
-	}
-	return nil
 }
 
 func pluginAuthDataToCoreAuth(data pluginapi.AuthData, path, fileName string, authDir string) *coreauth.Auth {

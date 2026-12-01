@@ -65,7 +65,7 @@ results set `Metadata["source"]` to `authorization`, `x-goog-api-key`, `x-api-ke
 
 ```yaml
 api-keys:
-  - sk-test-123
+    - sk-test-123
 allow-query-auth: false
 ```
 

@@ -6,8 +6,57 @@ import (
 	"testing"
 
 	coreexecutor "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/executor"
+	"github.com/Pyrokine/CLIProxyAPI/v6/sdk/pluginapi"
 	sdktranslator "github.com/Pyrokine/CLIProxyAPI/v6/sdk/translator"
 )
+
+func TestFusionExecutorUsesCountOnlyTranslator(t *testing.T) {
+	const requested, native = sdktranslator.Format("fusion-count-client"), sdktranslator.Format("fusion-count-plugin")
+	sdktranslator.Register(
+		requested, native, nil, sdktranslator.ResponseTransform{
+			TokenCount: func(_ context.Context, count int64) []byte {
+				return fmt.Appendf(nil, `{"count":%d}`, count)
+			},
+		},
+	)
+	req := coreexecutor.Request{Model: "fixture-model", Payload: []byte(`{}`)}
+	opts := coreexecutor.Options{SourceFormat: requested, ResponseFormat: requested}
+	for _, test := range []struct{ payload, want string }{
+		{`{"input_tokens":0}`, `{"count":0}`},
+		{`{"input_tokens":71}`, `{"count":71}`},
+		{`{"input_tokens":"8"}`, ""},
+		{`{"input_tokens":-1}`, ""},
+		{`{"input_tokens":null}`, ""},
+		{`{"fixture":true}`, ""},
+	} {
+		t.Run(
+			test.payload, func(t *testing.T) {
+				adapter := &executorAdapter{
+					host: newHostWithRecords(), provider: "fusion-count-fixture",
+					inputFormats: []sdktranslator.Format{requested}, outputFormats: []sdktranslator.Format{native},
+					executor: &fakeExecutor{
+						countTokens: func(
+							_ context.Context,
+							call pluginapi.ExecutorRequest,
+						) (pluginapi.ExecutorResponse, error) {
+							if call.Format != string(native) {
+								t.Fatalf("executor format %q, want %q", call.Format, native)
+							}
+							return pluginapi.ExecutorResponse{Payload: []byte(test.payload)}, nil
+						},
+					},
+				}
+				response, err := adapter.CountTokens(t.Context(), nil, req, opts)
+				if (err == nil) != (test.want != "") || string(response.Payload) != test.want {
+					t.Fatalf("count returned %q, %v; want %q", response.Payload, err, test.want)
+				}
+				if _, err := adapter.prepareExecutorCall(t.Context(), req, opts, false); err == nil {
+					t.Fatal("generation accepted a count-only response transformer")
+				}
+			},
+		)
+	}
+}
 
 func TestExecutorOutputFormatRequiresMatchingResponseTransformer(t *testing.T) {
 	streamTransform := func(context.Context, string, []byte, []byte, []byte, *any) [][]byte { return nil }
@@ -58,6 +107,7 @@ func TestExecutorOutputFormatRequiresMatchingResponseTransformer(t *testing.T) {
 							context.Background(), coreexecutor.Request{
 								Model: "model", Payload: []byte(`{}`),
 							}, coreexecutor.Options{SourceFormat: requested, ResponseFormat: requested, Stream: stream},
+							false,
 						)
 						supported := (!stream && test.response.NonStream != nil) ||
 							(stream && test.response.Stream != nil)

@@ -104,6 +104,44 @@ func TestPluginSchedulerPriorityScopeAndFallback(t *testing.T) {
 	}
 }
 
+func TestPluginSchedulerExclusionsStayWithinSelection(t *testing.T) {
+	const high, low = "priority-plugin-high", "priority-plugin-low"
+	for _, tc := range []struct {
+		name     string
+		response pluginapi.SchedulerPickResponse
+	}{
+		{"unhandled", pluginapi.SchedulerPickResponse{ExcludeCandidates: []string{high, "not-a-candidate"}}},
+		{
+			"delegate", pluginapi.SchedulerPickResponse{
+				Handled: true, AuthID: high,
+				DelegateBuiltin: pluginapi.SchedulerBuiltinFillFirst, ExcludeCandidates: []string{high},
+			},
+		},
+	} {
+		t.Run(
+			tc.name, func(t *testing.T) {
+				manager := newPriorityPluginManager(t, false)
+				scheduler := &priorityPluginScheduler{across: true, response: tc.response}
+				manager.SetPluginScheduler(scheduler)
+				selectAuth := func(want string) {
+					t.Helper()
+					got, _, err := manager.PickNext(t.Context(), "gemini", "", cliproxyexecutor.Options{}, nil)
+					if err != nil || got == nil || got.ID != want {
+						t.Fatalf("selection = %+v, %v; want %s", got, err, want)
+					}
+				}
+				selectAuth(low)
+				scheduler.response = pluginapi.SchedulerPickResponse{Handled: true, AuthID: high}
+				selectAuth(high)
+				ids := scheduler.selectionIDs
+				if len(ids) != 2 || ids[0] == "" || ids[1] == "" || ids[0] == ids[1] {
+					t.Fatalf("selection IDs must be present and separate: %v", ids)
+				}
+			},
+		)
+	}
+}
+
 func TestPluginSchedulerRejectTerminatesSelection(t *testing.T) {
 	for _, mixed := range []bool{false, true} {
 		manager := newPriorityPluginManager(t, mixed)

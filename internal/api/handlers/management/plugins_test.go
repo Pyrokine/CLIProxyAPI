@@ -31,7 +31,13 @@ func TestListPluginsPublishesOAuthRouteProvider(t *testing.T) {
 	h := NewHandler(cfg, "", nil)
 	h.pluginHost = &fakePluginRuntimeHost{
 		registered: []pluginhost.RegisteredPluginInfo{
-			{ID: "binary-name", SupportsOAuth: true, OAuthProvider: "custom-provider"},
+			{
+				ID: "binary-name", SupportsOAuth: true, OAuthProvider: "custom-provider", Priority: 7,
+				AuthProviders: []pluginapi.AuthProviderEntry{
+					{Identifier: "custom-provider", Name: "Default portal"},
+					{Identifier: "second-portal", Name: "Second portal"},
+				},
+			},
 			{ID: "without-oauth"},
 			{ID: "claude", SupportsOAuth: true},
 		},
@@ -53,8 +59,13 @@ func TestListPluginsPublishesOAuthRouteProvider(t *testing.T) {
 	for _, info := range response.Plugins {
 		switch info.ID {
 		case "binary-name":
-			if !info.SupportsOAuth || info.OAuthProvider != "custom-provider" || !info.EffectiveEnabled {
-				t.Fatalf("OAuth route provider was not published: %#v", info)
+			if !info.SupportsOAuth || info.OAuthProvider != "custom-provider" || !info.EffectiveEnabled ||
+				info.Priority != 7 {
+				t.Fatalf("OAuth route provider or runtime priority was not published: %#v", info)
+			}
+			if len(info.OAuthProviders) != 2 || info.OAuthProviders[1] != "second-portal" ||
+				len(info.OAuthProviderEntries) != 2 || info.OAuthProviderEntries[1].Name != "Second portal" {
+				t.Fatalf("OAuth portal entries were not published: %#v", info)
 			}
 		case "claude":
 			if info.OAuthProvider != "" {

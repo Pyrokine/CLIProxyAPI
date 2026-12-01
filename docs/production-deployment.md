@@ -68,6 +68,9 @@ For the separate layout, list the business routes on the public TLS host and ret
 (`/management.html`), management API (`/v0/management/`) and plugin resources (`/v0/resource/plugins/`) on an HTTPS host
 reachable only through the management network or VPN. Keep port 8317 private, including for RESP clients
 
+See the [v0 management API contracts](management-api-v0.md) for instance identity, account recovery, and the plugin
+store.
+
 For Nginx and a native CPA process on the same Linux host, bind CPA to `127.0.0.1:8317`. Use `proxy_bind 127.0.0.2;`
 in both TLS server blocks and set `remote-management.trusted-proxies` to `["127.0.0.2/32"]` in CPA. Keep `127.0.0.1`
 for direct TUI access. Enable `tls.require-for-auth` and `tls.trust-forwarded-proto` in CPA. Enable
@@ -196,7 +199,7 @@ keys, or query strings to this log
 ## Buffering and timeout semantics
 
 | Layer or directive             | What it controls                                                                 | Important boundary                                                                           |
-|--------------------------------|----------------------------------------------------------------------------------|----------------------------------------------------------------------------------------------|
+| ------------------------------ | -------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------- |
 | `client_body_timeout`          | Idle time between successive reads of the request body from the client           | Nginx returns 408 when the interval expires; it is not the total upload duration             |
 | `proxy_send_timeout`           | Idle time between successive writes while Nginx sends the request to CLIProxyAPI | It is not the total request duration                                                         |
 | `proxy_read_timeout`           | Idle time between successive reads of the response from CLIProxyAPI              | Streaming data or heartbeats must arrive before this interval                                |
@@ -329,7 +332,7 @@ release and client, verify:
 ## Troubleshooting
 
 | Status | Meaning in this topology                                                      | What to check                                                                                                                    |
-|--------|-------------------------------------------------------------------------------|----------------------------------------------------------------------------------------------------------------------------------|
+| ------ | ----------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------- |
 | 408    | A layer stopped waiting for request headers or body data                      | Identify which layer generated it; compare client upload gaps, Nginx `client_body_timeout`, and the deployed application release |
 | 499    | Nginx observed the client closing the connection                              | Check the client's timeout or retry first; 499 is often the result of an earlier delay                                           |
 | 504    | A gateway timed out while waiting for an upstream                             | Compare Nginx proxy timing with CLIProxyAPI and provider timing                                                                  |
@@ -372,5 +375,4 @@ response bytes, and retry count. Do not assume consecutive requests represent se
 - [NGINX core HTTP module](https://nginx.org/en/docs/http/ngx_http_core_module.html)
 - [Cloudflare Configuration Rules settings](https://developers.cloudflare.com/rules/configuration-rules/settings/)
 - [Cloudflare connection limits](https://developers.cloudflare.com/fundamentals/reference/connection-limits/)
-- [Cloudflare Error 524](
-  https://developers.cloudflare.com/support/troubleshooting/http-status-codes/cloudflare-5xx-errors/error-524/)
+- [Cloudflare Error 524](https://developers.cloudflare.com/support/troubleshooting/http-status-codes/cloudflare-5xx-errors/error-524/)

@@ -100,7 +100,8 @@ func TestServiceGemini31FlashLitePreviewExplicitModels(t *testing.T) {
 				if model == nil || model.CatalogName != modelID || !model.UserDefined || model.Thinking == nil {
 					t.Fatalf("configured preview metadata = %+v", model)
 				}
-				if model.NativeCapabilities == nil || model.NativeCapabilities.WebSearch == nil || !*model.NativeCapabilities.WebSearch {
+				if model.NativeCapabilities == nil || model.NativeCapabilities.WebSearch == nil ||
+					!*model.NativeCapabilities.WebSearch {
 					t.Fatalf("configured preview native capabilities = %+v", model.NativeCapabilities)
 				}
 				want := registry.LookupStaticModelInfoByChannel(modelID, provider)

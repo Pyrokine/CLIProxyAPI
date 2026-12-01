@@ -11,6 +11,20 @@
 通过 `request.complete` 发送完成通知时，保留可序列化为 JSON 的 metadata 和回调身份，channel、func 等仅供本地使用的值保留在调用方的
 metadata 中，发送给插件的内容省略这些值
 
+## 构建供其他机器使用的动态库
+
+构建 JS 处理器时，运行 `make -C examples/plugin/jshandler build`，并设置宿主的 `GOOS` 和 `GOARCH`；准备分发制品时，可将
+`BUILD_DIR` 指向已存在的输出目录，构建同时设置 Go 和 C 的指令集基线
+
+| 目标架构 | Go 参数        | C 编译参数       |
+| -------- | -------------- | ---------------- |
+| `amd64`  | `GOAMD64=v1`   | `-march=x86-64`  |
+| `arm64`  | `GOARM64=v8.0` | `-march=armv8-a` |
+
+其他示例执行 `go build -buildmode=c-shared` 时使用相同参数；Makefile 保留显式 Go 架构等级、`PLUGIN_ARCH_CFLAGS` 和
+`CGO_CFLAGS` 设置，只有目标机器都支持时才提高基线，动态库的操作系统、架构和 C 库仍须与宿主一致，例如 GNU libc 制品对应 GNU
+libc 环境；CPA 服务端流水线构建服务端压缩包，分发插件动态库需要单独制作并验证制品
+
 ## 主机 HTTP 回调取消
 
 需要在 `host.http.do` 或 `host.http.do_stream` 返回响应或 `stream_id` 之前取消请求时：

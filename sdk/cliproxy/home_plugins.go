@@ -223,7 +223,7 @@ func (s *Service) finalizeHomePluginTasksWithClient(ctx context.Context, client 
 }
 
 func (s *Service) runHomePluginTaskReports(ctx context.Context, client *home.Client) {
-	for waitForHomeSubscriberRetry(ctx, homeSubscriberRetryBackoff) {
+	for waitForHomeSubscriberRetry(ctx, time.Second) {
 		s.homePluginTasksMu.Lock()
 		s.finalizeHomePluginTasksWithClient(ctx, client)
 		s.homePluginTasksMu.Unlock()

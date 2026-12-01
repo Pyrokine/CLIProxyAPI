@@ -98,6 +98,21 @@ func BuildConfigChangeDetails(oldCfg, newCfg *config.Config) []string {
 			),
 		)
 	}
+	oldSearchCache, newSearchCache := oldCfg.Client.Codex.WebSearchResultCache, newCfg.Client.Codex.WebSearchResultCache
+	if oldSearchCache != newSearchCache {
+		oldTTL, oldLimit, oldErr := oldSearchCache.Bounds()
+		newTTL, newLimit, newErr := newSearchCache.Bounds()
+		if oldErr != nil || newErr != nil {
+			changes = append(changes, "client.codex.web-search-result-cache: invalid bounds")
+		} else {
+			changes = append(
+				changes, fmt.Sprintf(
+					"client.codex.web-search-result-cache: enabled %t -> %t; ttl %s -> %s; limit %d -> %d",
+					oldSearchCache.Enabled, newSearchCache.Enabled, oldTTL, newTTL, oldLimit, newLimit,
+				),
+			)
+		}
+	}
 	if oldCfg.ClaudeCode.DisableCloakingModelList != newCfg.ClaudeCode.DisableCloakingModelList {
 		changes = append(
 			changes,
@@ -390,6 +405,7 @@ func BuildConfigChangeDetails(oldCfg, newCfg *config.Config) []string {
 		for i := 0; i < min(len(provider.old), len(provider.new)); i++ {
 			o := provider.old[i]
 			n := provider.new[i]
+			changes = appendCredentialPoolChange(changes, provider.label, i, o.ConnectionPool, n.ConnectionPool)
 			if o.Priority != n.Priority {
 				changes = append(
 					changes, fmt.Sprintf("%s[%d].priority: %d -> %d", provider.label, i, o.Priority, n.Priority),
@@ -483,6 +499,19 @@ func BuildConfigChangeDetails(oldCfg, newCfg *config.Config) []string {
 		}
 	}
 
+	if oldCfg.Claude.ToolSearch != newCfg.Claude.ToolSearch {
+		changes = append(
+			changes, fmt.Sprintf("claude.tool-search: %t -> %t", oldCfg.Claude.ToolSearch, newCfg.Claude.ToolSearch),
+		)
+	}
+	if oldCfg.Claude.ServerSideFallback != newCfg.Claude.ServerSideFallback {
+		changes = append(
+			changes, fmt.Sprintf(
+				"claude.server-side-fallback: %t -> %t", oldCfg.Claude.ServerSideFallback,
+				newCfg.Claude.ServerSideFallback,
+			),
+		)
+	}
 	// Claude keys (do not print key material)
 	if len(oldCfg.ClaudeKey) != len(newCfg.ClaudeKey) {
 		changes = append(
@@ -492,6 +521,15 @@ func BuildConfigChangeDetails(oldCfg, newCfg *config.Config) []string {
 		for i := range oldCfg.ClaudeKey {
 			o := oldCfg.ClaudeKey[i]
 			n := newCfg.ClaudeKey[i]
+			changes = appendCredentialPoolChange(changes, "claude", i, o.ConnectionPool, n.ConnectionPool)
+			if !reflect.DeepEqual(o.NativeToolSearch, n.NativeToolSearch) {
+				changes = append(
+					changes, fmt.Sprintf(
+						"claude[%d].native-tool-search: %s -> %s", i,
+						formatOptionalConfigValue(o.NativeToolSearch), formatOptionalConfigValue(n.NativeToolSearch),
+					),
+				)
+			}
 			if o.Priority != n.Priority {
 				changes = append(changes, fmt.Sprintf("claude[%d].priority: %d -> %d", i, o.Priority, n.Priority))
 			}
@@ -634,6 +672,7 @@ func BuildConfigChangeDetails(oldCfg, newCfg *config.Config) []string {
 		for i := range oldCfg.CodexKey {
 			o := oldCfg.CodexKey[i]
 			n := newCfg.CodexKey[i]
+			changes = appendCredentialPoolChange(changes, "codex", i, o.ConnectionPool, n.ConnectionPool)
 			if o.Priority != n.Priority {
 				changes = append(changes, fmt.Sprintf("codex[%d].priority: %d -> %d", i, o.Priority, n.Priority))
 			}
@@ -741,6 +780,12 @@ func BuildConfigChangeDetails(oldCfg, newCfg *config.Config) []string {
 		changes = append(changes, "meta-api-key entries: updated")
 	}
 
+	for i := range min(len(oldCfg.MetaKey), len(newCfg.MetaKey)) {
+		changes = appendCredentialPoolChange(
+			changes, "meta", i, oldCfg.MetaKey[i].ConnectionPool, newCfg.MetaKey[i].ConnectionPool,
+		)
+	}
+
 	// xAI keys (do not print key material)
 	if len(oldCfg.XAIKey) != len(newCfg.XAIKey) {
 		changes = append(changes, fmt.Sprintf("xai-api-key count: %d -> %d", len(oldCfg.XAIKey), len(newCfg.XAIKey)))
@@ -748,6 +793,7 @@ func BuildConfigChangeDetails(oldCfg, newCfg *config.Config) []string {
 		for i := range oldCfg.XAIKey {
 			o := oldCfg.XAIKey[i]
 			n := newCfg.XAIKey[i]
+			changes = appendCredentialPoolChange(changes, "xai", i, o.ConnectionPool, n.ConnectionPool)
 			if !reflect.DeepEqual(o.DisableCooling, n.DisableCooling) {
 				changes = append(
 					changes, fmt.Sprintf(
@@ -957,6 +1003,7 @@ func BuildConfigChangeDetails(oldCfg, newCfg *config.Config) []string {
 		for i := range oldCfg.VertexCompatAPIKey {
 			o := oldCfg.VertexCompatAPIKey[i]
 			n := newCfg.VertexCompatAPIKey[i]
+			changes = appendCredentialPoolChange(changes, "vertex", i, o.ConnectionPool, n.ConnectionPool)
 			if o.Priority != n.Priority {
 				changes = append(changes, fmt.Sprintf("vertex[%d].priority: %d -> %d", i, o.Priority, n.Priority))
 			}
@@ -1008,6 +1055,17 @@ func BuildConfigChangeDetails(oldCfg, newCfg *config.Config) []string {
 			if strings.TrimSpace(o.APIKey) != strings.TrimSpace(n.APIKey) {
 				changes = append(changes, fmt.Sprintf("vertex[%d].api-key: updated", i))
 			}
+			if !reflect.DeepEqual(o.OpenAPI, n.OpenAPI) {
+				changes = append(
+					changes, fmt.Sprintf(
+						"vertex[%d].openapi: %s -> %s", i,
+						formatOptionalConfigValue(o.OpenAPI), formatOptionalConfigValue(n.OpenAPI),
+					),
+				)
+			}
+			if strings.TrimSpace(o.OpenAPILocation) != strings.TrimSpace(n.OpenAPILocation) {
+				changes = append(changes, fmt.Sprintf("vertex[%d].openapi-location: updated", i))
+			}
 			oldModels := summarizeVertexModels(o.Models)
 			newModels := summarizeVertexModels(n.Models)
 			if oldModels.hash != newModels.hash {
@@ -1048,6 +1106,12 @@ func appendPayloadConfigChanges(changes []string, oldPayload, newPayload config.
 	changes = appendPayloadRuleChanges(changes, "default-raw", oldPayload.DefaultRaw, newPayload.DefaultRaw)
 	changes = appendPayloadRuleChanges(changes, "override", oldPayload.Override, newPayload.Override)
 	changes = appendPayloadRuleChanges(changes, "override-raw", oldPayload.OverrideRaw, newPayload.OverrideRaw)
+	if !reflect.DeepEqual(oldPayload.Replace, newPayload.Replace) {
+		changes = append(
+			changes,
+			fmt.Sprintf("payload.replace: updated (%d -> %d rules)", len(oldPayload.Replace), len(newPayload.Replace)),
+		)
+	}
 	changes = appendPayloadFilterRuleChanges(changes, "filter", oldPayload.Filter, newPayload.Filter)
 	return changes
 }

@@ -8,15 +8,75 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/config"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/pluginstore"
+	coreusage "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/usage"
 	"github.com/Pyrokine/CLIProxyAPI/v6/sdk/pluginabi"
 	"github.com/Pyrokine/CLIProxyAPI/v6/sdk/pluginapi"
 	"gopkg.in/yaml.v3"
 )
+
+func TestFusionPluginSnapshotCacheKeepsVerifiedPrivateCopies(t *testing.T) {
+	root := t.TempDir()
+	extension := pluginExtension(runtime.GOOS)
+	old := pluginFile{ID: "sample", Path: filepath.Join(root, "sample-v1.0.0"+extension), Version: "1.0.0"}
+	current := pluginFile{ID: "sample", Path: filepath.Join(root, "sample-v2.0.0"+extension), Version: "2.0.0"}
+	for _, file := range []pluginFile{old, current} {
+		if err := os.WriteFile(file.Path, []byte(file.Version), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	scanned, err := preparePluginCleanupSnapshots([]pluginFile{old, current})
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapshot := func() []pluginFile {
+		t.Helper()
+		files, dir, err := preparePluginFileSnapshots(scanned, nil, scanned)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { removePluginFileSnapshots(dir) })
+		return files
+	}
+	first := snapshot()
+	cachePath := func(file pluginFile) string {
+		return filepath.Join(root, pluginSnapshotCacheDir, pluginSnapshotCacheName(file.ID, file.digest))
+	}
+	cacheInfo, err := os.Stat(cachePath(first[1]))
+	if err != nil {
+		t.Fatal(err)
+	}
+	second := snapshot()
+	refreshed, err := os.Stat(cachePath(second[1]))
+	if err != nil || !os.SameFile(cacheInfo, refreshed) || first[1].loadPath == second[1].loadPath {
+		t.Fatalf("shared cache was rewritten or private load path was reused: %v", err)
+	}
+	if err := os.WriteFile(cachePath(second[1]), []byte("other"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	third := snapshot()
+	if blob, err := os.ReadFile(third[1].loadPath); err != nil || string(blob) != current.Version {
+		t.Fatalf("private snapshot accepted corrupt cached bytes: %v", err)
+	}
+	if err := cleanupUnselectedPluginFiles(scanned, third[1:]); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(cachePath(first[0])); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("unselected artifact cache was not removed: %v", err)
+	}
+	if _, err := os.Stat(cachePath(first[1])); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(first[0].loadPath); err != nil {
+		t.Fatalf("cache cleanup removed a private load instance: %v", err)
+	}
+}
 
 func TestSelectPluginFilesSkipsPluginWithPendingDeletionJournal(t *testing.T) {
 	root := t.TempDir()
@@ -152,6 +212,82 @@ func TestApplyConfigFinalizesInstallTransactionWithPersistedConfigFingerprint(t 
 	written, errRead := os.ReadFile(target)
 	if errRead != nil || string(written) != string(data) {
 		t.Fatalf("committed artifact = %q, error = %v", written, errRead)
+	}
+}
+
+func TestFusionUsageHoldReplaysOnlyToPublishedConsumer(t *testing.T) {
+	if pluginReloadRequiresRestart() {
+		t.Skip("native reload requires restart on this platform")
+	}
+	for _, replace := range []bool{true, false} {
+		t.Run(
+			strconv.FormatBool(replace), func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+				defer cancel()
+				root := makePluginDir(t, "alpha")
+				loader := newTestSymbolLoader()
+				host := newForTest(loader)
+				t.Cleanup(func() { _ = host.ShutdownAllContext(context.Background()) })
+				manager := coreusage.NewManager(32)
+				host.SetUsageManager(manager)
+				localRecords := 0
+				manager.Register(coreUsagePluginFunc(func(context.Context, coreusage.Record) { localRecords++ }))
+				old, next := reloadTestPlugin("old"), reloadTestPlugin("next")
+				var oldDeliveries, nextDeliveries []string
+				old.Capabilities.UsagePlugin = usagePluginFunc(
+					func(_ context.Context, record pluginapi.UsageRecord) {
+						oldDeliveries = append(oldDeliveries, record.RequestID)
+					},
+				)
+				next.Capabilities.UsagePlugin = usagePluginFunc(
+					func(_ context.Context, record pluginapi.UsageRecord) {
+						nextDeliveries = append(nextDeliveries, record.RequestID)
+					},
+				)
+				previous := newTestSymbolLookup(&testPlugin{registerResult: old, reconfigureResult: old})
+				previous.methodHandlers = map[string]func(context.Context, []byte) ([]byte, error){
+					pluginabi.MethodPluginQuiesce: func(ctx context.Context, _ []byte) ([]byte, error) {
+						for i := range maxHeldPluginUsage + 2 {
+							if err := manager.Publish(ctx, coreusage.Record{ExecutionID: strconv.Itoa(i)}); err != nil {
+								return nil, err
+							}
+						}
+						if err := manager.StopContext(ctx); err != nil {
+							return nil, err
+						}
+						if len(oldDeliveries) != 0 || len(nextDeliveries) != 0 {
+							t.Error("local usage reached a native plugin before replacement was resolved")
+						}
+						return marshalRPCResult(rpcEmptyResponse{})
+					},
+				}
+				loader.lookups["alpha"] = previous
+				if err := host.ApplyConfig(ctx, pluginRuntimeConfigForTest(root, 1)); err != nil {
+					t.Fatal(err)
+				}
+				candidate := newTestSymbolLookup(&testPlugin{registerResult: next})
+				if !replace {
+					candidate.registerOverride = func([]byte) pluginapi.Plugin { return pluginapi.Plugin{} }
+				}
+				loader.lookups["alpha"] = candidate
+				err := host.ApplyConfig(ctx, pluginRuntimeConfigForTest(root, 2))
+				if (err == nil) != replace {
+					t.Fatalf("replacement=%t, error=%v", replace, err)
+				}
+				deliveries, inactive := nextDeliveries, oldDeliveries
+				if !replace {
+					deliveries, inactive = oldDeliveries, nextDeliveries
+				}
+				if len(deliveries) != maxHeldPluginUsage || len(inactive) != 0 || localRecords != maxHeldPluginUsage+2 {
+					t.Fatalf("selected=%d inactive=%d local=%d", len(deliveries), len(inactive), localRecords)
+				}
+				for i, id := range deliveries {
+					if id != strconv.Itoa(i) {
+						t.Fatalf("delivery %d has execution ID %q", i, id)
+					}
+				}
+			},
+		)
 	}
 }
 

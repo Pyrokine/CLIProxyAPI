@@ -260,7 +260,9 @@ func (h *Handler) GetVersion(c *gin.Context) {
 		"features": gin.H{
 			"plugins":                            true,
 			"payload_replace":                    true,
+			"credential_connection_pool":         true,
 			"deployment_config_settings":         true,
+			"session_affinity_rebind":            localRouting,
 			"tls_handshake_timeout":              true,
 			"management_session_ttl":             true,
 			"antigravity_tos_pause":              localRouting,

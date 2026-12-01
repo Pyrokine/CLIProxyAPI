@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -16,8 +17,6 @@ import (
 	"github.com/Pyrokine/CLIProxyAPI/v6/sdk/config"
 	log "github.com/sirupsen/logrus"
 )
-
-const homeSubscriberRetryBackoff = time.Second
 
 type homeSubscriberSupervisor struct {
 	cancel context.CancelFunc
@@ -130,6 +129,7 @@ func (s *Service) runHomeSubscriber(
 	}()
 
 	var previousClient *home.Client
+	var retryDelay time.Duration
 	registry := executionregistry.New()
 	releaseFlusher := home.NewReleaseFlusher(nil, nil)
 	registry.SetReleaseSink(releaseFlusher.MarkDirty)
@@ -168,7 +168,7 @@ func (s *Service) runHomeSubscriber(
 			releaseFlusher.Run(releaseCtx)
 		}()
 
-		var published atomic.Bool
+		var publishedAt time.Time
 		var background sync.WaitGroup
 		updates := make(chan *config.Config, 1)
 		ready := make(chan struct{})
@@ -191,7 +191,7 @@ func (s *Service) runHomeSubscriber(
 						return
 					}
 					if err := s.applyHomeOverlayWithClient(lifetimeCtx, parsed, client); err != nil {
-						if !published.Load() {
+						if publishedAt.IsZero() {
 							configErr = err
 							lifetimeCancel()
 							return
@@ -199,7 +199,7 @@ func (s *Service) runHomeSubscriber(
 						log.WithError(err).Warn("failed to apply Home config update")
 						continue
 					}
-					if published.Load() {
+					if !publishedAt.IsZero() {
 						continue
 					}
 					if !s.publishHomeLifetime(
@@ -207,7 +207,7 @@ func (s *Service) runHomeSubscriber(
 					) {
 						return
 					}
-					published.Store(true)
+					publishedAt = time.Now()
 					if s.coreManager != nil {
 						background.Go(
 							func() {
@@ -257,6 +257,7 @@ func (s *Service) runHomeSubscriber(
 			}, func() { close(ready) },
 		)
 
+		disconnectedAt := time.Now()
 		lifetimeCancel()
 		background.Wait()
 		if configErr != nil {
@@ -310,8 +311,15 @@ func (s *Service) runHomeSubscriber(
 				releaseFlusher = home.NewReleaseFlusher(nil, nil)
 				registry.SetReleaseSink(releaseFlusher.MarkDirty)
 			}
-			log.WithError(errRun).Warn("Home config subscription lifetime ended")
-			if !published.Load() && !waitForHomeSubscriberRetry(homeCtx, homeSubscriberRetryBackoff) {
+			var healthyFor time.Duration
+			if !publishedAt.IsZero() {
+				healthyFor = disconnectedAt.Sub(publishedAt)
+			}
+			retryDelay = nextHomeSubscriberRetry(retryDelay, healthyFor)
+			// Keep a quiet period even when a connection fails immediately.
+			wait := retryDelay/2 + time.Duration(rand.Int64N(int64(retryDelay/2)))
+			log.WithError(errRun).WithField("retry_in", wait).Warn("Home config subscription lifetime ended")
+			if !waitForHomeSubscriberRetry(homeCtx, wait) {
 				return
 			}
 			previousClient = client
@@ -506,16 +514,5 @@ func (s *Service) runHomeUsageForwarder(ctx context.Context, client *home.Client
 				break
 			}
 		}
-	}
-}
-
-func waitForHomeSubscriberRetry(ctx context.Context, delay time.Duration) bool {
-	timer := time.NewTimer(delay)
-	defer timer.Stop()
-	select {
-	case <-ctx.Done():
-		return false
-	case <-timer.C:
-		return true
 	}
 }

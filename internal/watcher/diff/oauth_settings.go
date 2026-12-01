@@ -36,6 +36,9 @@ func SummarizeOAuthSettings(entries map[string][]config.OAuthModelSetting) map[s
 			if setting.MaxContextLength > 0 {
 				key += fmt.Sprintf("|max-context-length=%d", setting.MaxContextLength)
 			}
+			if setting.OpenAPI != nil {
+				key += "|openapi=" + formatOptionalConfigValue(setting.OpenAPI)
+			}
 			if _, exists := seen[key]; exists {
 				continue
 			}

@@ -13,16 +13,19 @@ import (
 )
 
 func TestHomeOverlayEmitsRedactedModelAndConfigurationChanges(t *testing.T) {
-	parse := func(secret, display string, retention, maxContext int) *config.Config {
+	parse := func(secret, display, header string, retention, maxContext int) *config.Config {
 		t.Helper()
 		body := fmt.Sprintf(
-			"{\n\t\t\t\"debug\":true,\"redis-usage-queue-retention-seconds\":%d,\n"+
-				`			"gemini-api-key":[{"api-key":%q,"models":[{"name":"fixture-model","`+
-				"display-name\":%q,\"max-context-length\":%d}]}],\n\t\t\t\"interactions"+
-				"-api-key\":[{\"api-key\":%q,\"headers\":{\"Authorization\":%q}}],\n\t"+
-				`		"oauth-settings":{"codex":[{"name":"fixture-oauth-model","alias":%q,`+
-				("\"max-context-length\":%d}]}\n\t\t"+
-					"}"), retention, secret, display, maxContext, secret, secret, secret, maxContext,
+			`{
+			"debug": true,
+			"redis-usage-queue-retention-seconds": %d,
+			"gemini-api-key": [{
+				"api-key": %q,
+				"models": [{"name": "fixture-model", "display-name": %q, "max-context-length": %d}]
+			}],
+			"interactions-api-key": [{"api-key": %q, "headers": {%q: %q}}],
+			"oauth-settings": {"codex": [{"name": "fixture-oauth-model", "alias": %q, "max-context-length": %d}]}
+		}`, retention, secret, display, maxContext, secret, header, secret, secret, maxContext,
 		)
 		cfg, err := config.ParseConfigBytes([]byte(body))
 		if err != nil {
@@ -30,11 +33,12 @@ func TestHomeOverlayEmitsRedactedModelAndConfigurationChanges(t *testing.T) {
 		}
 		return cfg
 	}
-	previous := parse("fixture-secret-previous", "Previous display", 60, 4096)
+	const allowedHeader = "X-Fixture-Token"
+	previous := parse("fixture-secret-previous", "Previous display", allowedHeader, 60, 4096)
 	previous.Home, _ = homeLifecycleRedis(t, nil)
 	client := home.New(previous.Home)
 	t.Cleanup(func() { client.Close() })
-	current := parse("fixture-secret-current", "Current display", 180, 262144)
+	current := parse("fixture-secret-current", "Current display", allowedHeader, 180, 262144)
 	service := &Service{cfg: previous, configPath: filepath.Join(t.TempDir(), "config.yaml")}
 
 	logger := log.StandardLogger()
@@ -66,14 +70,22 @@ func TestHomeOverlayEmitsRedactedModelAndConfigurationChanges(t *testing.T) {
 			t.Errorf("Home callback exposed credential %q", secret)
 		}
 	}
-	if service.cfg ==
-		previous ||
-		!service.cfg.Home.Enabled ||
-		service.cfg.GeminiKey[0].Models[0].DisplayName !=
-			"Current display" ||
-		service.cfg.RedisUsageQueueRetentionSeconds != 180 ||
-		len(service.cfg.OAuthSettings["codex"]) != 1 ||
-		service.cfg.OAuthSettings["codex"][0].MaxContextLength != 262144 {
+	published := service.cfg
+	if published == previous ||
+		!published.Home.Enabled ||
+		published.GeminiKey[0].Models[0].DisplayName != "Current display" ||
+		published.RedisUsageQueueRetentionSeconds != 180 ||
+		len(published.OAuthSettings["codex"]) != 1 ||
+		published.OAuthSettings["codex"][0].MaxContextLength != 262144 {
 		t.Fatal("Home callback did not publish the changed configuration")
+	}
+
+	restricted := parse("fixture-secret-rejected", "Rejected display", "Authorization", 240, 4096)
+	if err := service.applyHomeOverlayWithClient(t.Context(), restricted, client); err == nil ||
+		!strings.Contains(err.Error(), `custom header "Authorization" is restricted`) {
+		t.Fatalf("Home callback must reject a restricted custom header: %v", err)
+	}
+	if service.cfg != published {
+		t.Fatal("rejected Home callback replaced the published configuration")
 	}
 }

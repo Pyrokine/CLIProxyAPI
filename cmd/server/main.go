@@ -22,7 +22,6 @@ import (
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/homeplugins"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/logging"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/managementasset"
-	"github.com/Pyrokine/CLIProxyAPI/v6/internal/misc"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/redisqueue"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/registry"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/safemode"
@@ -395,7 +394,6 @@ func main() {
 	if tuiMode {
 		if standalone {
 			managementasset.StartAutoUpdater(context.Background(), configFilePath)
-			misc.StartAntigravityVersionUpdater(context.Background())
 			startModelCatalogUpdaters(localModel, cfg.Home.Enabled, cfg.ModelRefreshInterval)
 		}
 		if errRun := runTUIMode(
@@ -406,7 +404,6 @@ func main() {
 		}
 	} else {
 		managementasset.StartAutoUpdater(context.Background(), configFilePath)
-		misc.StartAntigravityVersionUpdater(context.Background())
 		startModelCatalogUpdaters(localModel, cfg.Home.Enabled, cfg.ModelRefreshInterval)
 		if errStart := cmd.StartServiceWithPluginHost(
 			cfg, configFilePath, password, pluginHost, serverOptions...,

@@ -258,3 +258,115 @@ func TestGetConfigIncludesAuthIndexes(t *testing.T) {
 		)
 	}
 }
+
+func TestCredentialConnectionPoolManagement(t *testing.T) {
+	cfg, err := config.ParseConfigBytes(
+		[]byte(`gemini-api-key:
+  - api-key: synthetic-native
+  - api-key: synthetic-native
+    connection-pool: {}
+  - api-key: synthetic-patch
+    connection-pool: {}
+openai-compatibility:
+  - name: fixture
+    base-url: https://upstream.invalid/v1
+    connection-pool: {idle-conn-timeout: "10s"}
+    api-key-entries:
+      - api-key: synthetic-identical
+      - api-key: synthetic-identical
+        connection-pool: {enabled: false, max-idle-conns-per-host: 0}
+`),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cfg.GeminiKey) != 3 {
+		t.Fatal("config load lost a distinct credential pool for the same key")
+	}
+	h := newConfigListTestHandler(t, cfg)
+	manager := coreauth.NewManager(nil, nil, nil)
+	h.authManager = manager
+	synthesize := func(cfg *config.Config) []*coreauth.Auth {
+		t.Helper()
+		auths, err := synthesizer.NewConfigSynthesizer().Synthesize(
+			&synthesizer.SynthesisContext{
+				Config: cfg, Now: time.Now(), IDGenerator: synthesizer.NewStableIDGenerator(),
+			},
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return auths
+	}
+	auths := synthesize(cfg)
+	legacy := synthesize(&config.Config{GeminiKey: cfg.GeminiKey[:1]})[0]
+	if len(auths) != 5 || auths[0].ID != legacy.ID || auths[0].EnsureIndex() != legacy.EnsureIndex() ||
+		auths[0].EnsureIndex() == auths[1].EnsureIndex() || auths[3].EnsureIndex() == auths[4].EnsureIndex() {
+		t.Fatal("pool configuration changed the omitted identity or collapsed distinct auth indexes")
+	}
+	publish := func(ctx context.Context, next *config.Config) error {
+		for _, auth := range synthesize(next) {
+			if _, err := manager.Update(coreauth.WithSkipPersist(ctx), auth); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	if err := publish(t.Context(), cfg); err != nil {
+		t.Fatal(err)
+	}
+	h.configCommitted = func(ctx context.Context, commit ConfigCommit) error { return publish(ctx, commit.Config) }
+	got := runConfigListRequest(h.GetConfig, http.MethodGet, "/v0/management/config", "")
+	var top struct {
+		Indexes configAuthIndexResponse `json:"auth-indexes"`
+	}
+	if err := json.Unmarshal(got.Body.Bytes(), &top); got.Code != http.StatusOK || err != nil {
+		t.Fatalf("config status=%d decode=%v", got.Code, err)
+	}
+	if len(top.Indexes.Gemini) != 3 || len(top.Indexes.OpenAIEntries) != 1 ||
+		len(top.Indexes.OpenAIEntries[0]) != 2 || top.Indexes.Gemini[0] != auths[0].EnsureIndex() ||
+		top.Indexes.Gemini[1] != auths[1].EnsureIndex() || top.Indexes.OpenAIEntries[0][0] != auths[3].EnsureIndex() ||
+		top.Indexes.OpenAIEntries[0][1] != auths[4].EnsureIndex() {
+		t.Fatalf("v0 auth-indexes = %#v", top.Indexes)
+	}
+	listed := h.openAICompatibilityWithAuthIndex()[0]
+	if listed.ConnectionPool.Identity() != cfg.OpenAICompatibility[0].ConnectionPool.Identity() ||
+		listed.APIKeyEntries[0].ConnectionPool != nil || listed.APIKeyEntries[1].ConnectionPool == nil {
+		t.Fatal("compatibility list lost configured pool blocks")
+	}
+	for _, disabled := range []bool{true, false} {
+		body, err := json.Marshal(
+			gin.H{
+				"name": auths[4].ID, "auth_index": auths[4].EnsureIndex(), "disabled": disabled,
+			},
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		response := runConfigListRequest(h.PatchAuthFileStatus, http.MethodPatch, "/auth-files/status", string(body))
+		if response.Code != http.StatusOK {
+			t.Fatalf("toggle status=%d body=%s", response.Code, response.Body.String())
+		}
+		native := h.configSnapshot().OpenAICompatibility[0].APIKeyEntries
+		if native[0].Disabled || native[1].Disabled != disabled {
+			t.Fatal("toggle affected a different pool credential")
+		}
+	}
+	for _, input := range []struct {
+		body    string
+		want    int
+		present bool
+	}{
+		{`{"index":2,"value":{"priority":1}}`, http.StatusOK, true},
+		{`{"index":2,"value":{"connection-pool":{"max-idle-conns-per-host":1.5}}}`, http.StatusBadRequest, true},
+		{`{"index":2,"value":{"connection-pool":null}}`, http.StatusOK, false},
+	} {
+		response := runConfigListRequest(h.PatchGeminiKey, http.MethodPatch, "/gemini-api-key", input.body)
+		if response.Code != input.want {
+			t.Fatalf("native patch status=%d want %d; body=%s", response.Code, input.want, response.Body.String())
+		}
+		if got := h.configSnapshot().GeminiKey[2].ConnectionPool != nil; got != input.present {
+			t.Fatalf("native patch pool present=%t want %t", got, input.present)
+		}
+	}
+}

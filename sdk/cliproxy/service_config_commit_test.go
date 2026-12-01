@@ -228,6 +228,95 @@ func TestApplyManagementConfigCommitDoesNotMutatePublishedSnapshot(t *testing.T)
 	}
 }
 
+func TestConfigAppliedHookFollowsRuntimeCommits(t *testing.T) {
+	fixture := newConfigCommitSequenceService(t)
+	manager := coreauth.NewManager(nil, nil, nil)
+	credential, err := manager.Register(
+		coreauth.WithSkipPersist(t.Context()), &coreauth.Auth{
+			ID: "config-hook-fixture", Provider: "claude", Status: coreauth.StatusActive,
+		},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(
+		func() {
+			GlobalModelRegistry().UnregisterClient(credential.ID)
+			_ = manager.StopDeferredAuthRecreates(context.Background())
+		},
+	)
+	wrapper := &customOwnedExecutor{id: "claude"}
+	var service *Service
+	var generations []uint64
+	var debugValues []bool
+	service, err = NewBuilder().WithConfig(fixture.cfg).WithConfigPath(fixture.configPath).
+		WithCoreAuthManager(manager).WithHooks(Hooks{nil, nil}).
+		WithConfigAppliedHook(
+			func(current *Service, cfg *config.Config) {
+				current.cfgMu.RLock()
+				published := current.cfg
+				current.cfgMu.RUnlock()
+				if current != service || published != cfg {
+					t.Error("callback did not receive the published service configuration")
+				}
+				if bound, ok := manager.Executor("claude"); !ok || bound == nil {
+					t.Error("callback ran before the native executor was installed")
+				}
+				generations = append(generations, current.managementConfigGeneration)
+				debugValues = append(debugValues, cfg.Debug)
+				manager.RegisterExecutor(wrapper)
+			},
+		).Build()
+	if err != nil || len(generations) != 0 {
+		t.Fatalf("Build fired config hook or failed: generations=%v error=%v", generations, err)
+	}
+	service.server = fixture.server
+
+	badWeight := 1_000_001
+	invalid := &config.Config{ClaudeKey: []config.ClaudeKey{{APIKey: "fixture", Weight: &badWeight}}}
+	if err := service.applyManagementConfigCommit(
+		t.Context(), internalapi.ManagementConfigCommit{
+			Config: invalid, Generation: 1,
+		},
+	); err == nil || len(generations) != 0 {
+		t.Fatalf("rejected configuration notified callback: generations=%v error=%v", generations, err)
+	}
+	commit := internalapi.ManagementConfigCommit{Config: &config.Config{AuthDir: fixture.cfg.AuthDir}, Generation: 1}
+	canceled, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := service.applyManagementConfigCommit(canceled, commit); !errors.Is(
+		err, context.Canceled,
+	) || len(generations) != 0 {
+		t.Fatalf("canceled configuration notified callback: generations=%v error=%v", generations, err)
+	}
+	service.server.ManagementHandler().SetConfigCommit(commit)
+	for range 2 {
+		if err := service.applyManagementConfigCommit(t.Context(), commit); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(generations) != 1 || generations[0] != 1 || debugValues[0] {
+		t.Fatalf("management callback generations=%v debug=%v", generations, debugValues)
+	}
+
+	data := []byte("debug: true\n")
+	if err := os.WriteFile(service.configPath, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	watcherConfig := &config.Config{AuthDir: fixture.cfg.AuthDir, Debug: true}
+	if service.applyWatcherConfigUpdate(watcherConfig, "superseded-fixture") || len(generations) != 1 {
+		t.Fatal("superseded watcher snapshot notified callback")
+	}
+	digest := sha256.Sum256(data)
+	if !service.applyWatcherConfigUpdate(watcherConfig, hex.EncodeToString(digest[:])) ||
+		len(generations) != 2 || generations[1] != 2 || !debugValues[1] {
+		t.Fatalf("watcher callback generations=%v debug=%v", generations, debugValues)
+	}
+	if bound, _ := manager.Executor("claude"); bound != wrapper {
+		t.Fatalf("callback's executor was replaced by %T", bound)
+	}
+}
+
 func TestApplyWatcherConfigUpdateUsesCommittedGeneration(t *testing.T) {
 	svc := newConfigCommitSequenceService(t)
 	data := []byte("debug: false\n")

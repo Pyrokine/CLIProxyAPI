@@ -37,18 +37,20 @@ import (
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/redisqueue"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/registry"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/runtime/executor"
+	"github.com/Pyrokine/CLIProxyAPI/v6/internal/runtime/executor/helps"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/thinking"
 	internalUsage "github.com/Pyrokine/CLIProxyAPI/v6/internal/usage"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/util"
+	"github.com/Pyrokine/CLIProxyAPI/v6/internal/watcher"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/watcher/diff"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/watcher/synthesizer"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/wsrelay"
 	sdkaccess "github.com/Pyrokine/CLIProxyAPI/v6/sdk/access"
 	sdkapi "github.com/Pyrokine/CLIProxyAPI/v6/sdk/api"
 	sdkAuth "github.com/Pyrokine/CLIProxyAPI/v6/sdk/auth"
-	cliproxyexecutor "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/executor"
 	coreauth "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/auth"
 	"github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/executionregistry"
+	cliproxyexecutor "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/executor"
 	"github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/usage"
 	"github.com/Pyrokine/CLIProxyAPI/v6/sdk/config"
 	"github.com/Pyrokine/CLIProxyAPI/v6/sdk/pluginapi"
@@ -223,6 +225,8 @@ func newServiceAuthApplyLock() *serviceAuthApplyLock {
 }
 
 type Service struct {
+	credentialPools helps.CredentialPoolPublisher
+
 	// cfg holds the current application configuration.
 	cfg *config.Config
 
@@ -251,7 +255,9 @@ type Service struct {
 	watcherFactory func(configPath, authDir string, reload func(*config.Config) bool) (*WatcherWrapper, error)
 
 	// hooks provides lifecycle callbacks.
-	hooks Hooks
+	hooks           Hooks
+	onConfigApplied func(*Service, *config.Config)
+	executorWrapper ExecutorWrapper
 
 	// serverOptions contains additional server configuration options.
 	serverOptions []sdkapi.ServerOption
@@ -525,7 +531,7 @@ func (s *Service) syncPluginRuntimeConfig(ctx context.Context) error {
 	cfg := s.cfg
 	s.cfgMu.RUnlock()
 
-	watcher := s.currentWatcher()
+	activeWatcher := s.currentWatcher()
 	if s.pluginHost != nil {
 		s.pluginHost.SetAccessManager(s.accessManager)
 		if s.coreManager != nil {
@@ -537,16 +543,16 @@ func (s *Service) syncPluginRuntimeConfig(ctx context.Context) error {
 		if s.server != nil {
 			s.server.RefreshPluginManagementRoutes()
 		}
-		if watcher != nil {
-			watcher.SetPluginAuthParser(s.pluginHost)
+		if activeWatcher != nil {
+			activeWatcher.SetPluginAuthParser(s.pluginHost)
 		}
 	}
 	if s.coreManager != nil {
 		s.coreManager.SetPluginScheduler(s.pluginHost)
 	}
 	if s.pluginHost == nil {
-		if watcher != nil {
-			watcher.SetPluginAuthParser(nil)
+		if activeWatcher != nil {
+			activeWatcher.SetPluginAuthParser(nil)
 		}
 		return nil
 	}
@@ -703,7 +709,7 @@ func (s *Service) emitAuthUpdate(ctx context.Context, update AuthUpdate) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if watcher := s.currentWatcher(); watcher != nil && watcher.DispatchRuntimeAuthUpdate(update) {
+	if activeWatcher := s.currentWatcher(); activeWatcher != nil && activeWatcher.DispatchRuntimeAuthUpdate(update) {
 		return
 	}
 	if s.authUpdates != nil {
@@ -779,11 +785,26 @@ func (s *Service) handleAuthUpdate(ctx context.Context, update AuthUpdate) (errA
 	if id == "" {
 		return nil
 	}
+	var discardFileRead bool
 	defer func() {
 		if errApply != nil {
 			log.WithError(errApply).Warnf("failed to apply auth update %s", id)
 		}
+		if discardFileRead && ctx.Err() == nil {
+			if watch := s.currentWatcher(); watch != nil && watch.rereadDiscardedAuth != nil {
+				watch.rereadDiscardedAuth(ctx, update)
+			}
+		}
 	}()
+	var proveFileRemoval func(context.Context) (bool, error)
+	var fileCheckErr error
+	var fileWatcher *WatcherWrapper
+	if update.Action == AuthUpdateActionDelete && update.fileDeletePath != "" {
+		fileWatcher = s.currentWatcher()
+		proveFileRemoval, fileCheckErr = fileWatcher.checkFileRemoval(
+			ctx, update.fileDeletePath, id, update.fileRemoved,
+		)
+	}
 	// 同一认证的登记、重复等待和取消复用可取消的 apply lock
 	unlockApply, err := s.lockAuthApply(ctx, id)
 	if err != nil {
@@ -804,14 +825,51 @@ func (s *Service) handleAuthUpdate(ctx context.Context, update AuthUpdate) (errA
 		if update.AllowAuthRecreate {
 			ctx = coreauth.WithAllowAuthRecreate(ctx)
 		}
-		return s.applyCoreAuthAddOrUpdateLocked(ctx, update.Auth)
+		discardFileRead, errApply = s.applyCoreAuthAddOrUpdateLocked(ctx, update.Auth)
+		return errApply
 	case AuthUpdateActionDelete:
+		if update.fileDeletePath != "" {
+			return s.applyFileAuthRemovalLocked(ctx, fileWatcher, update, proveFileRemoval, fileCheckErr)
+		}
 		if s.coreManager.SupersedeAuthRecreation(ctx, id) {
 			ctx = coreauth.WithForcePersist(ctx)
 		}
 		return s.applyCoreAuthRemovalLocked(ctx, id)
 	default:
 		log.Debugf("received unknown auth update action: %v", update.Action)
+	}
+	return nil
+}
+
+func (s *Service) applyFileAuthRemovalLocked(
+	ctx context.Context, watch *WatcherWrapper, update AuthUpdate,
+	prove func(context.Context) (bool, error), errSnapshot error,
+) error {
+	id := authUpdateID(update)
+	current, ok := s.coreManager.GetByID(id)
+	if !ok || !watcher.SameAuthFile(update.fileDeletePath, watcher.FileAuthPath(current)) {
+		return nil
+	}
+	if watch != s.currentWatcher() {
+		return nil
+	}
+	var removed bool
+	if prove != nil && errSnapshot == nil {
+		removed, errSnapshot = s.coreManager.RemoveIfGenerations(ctx, map[string]uint64{id: current.Generation}, prove)
+	}
+	if !removed {
+		if watch != nil && watch.retainFileAuth != nil {
+			latest, _ := s.coreManager.GetByID(id)
+			watch.retainFileAuth(update, latest)
+		}
+		return errSnapshot
+	}
+	if _, present := s.coreManager.GetByID(id); !present {
+		s.cancelModelRefresh(id)
+		if isAntigravityAuth(current) {
+			executor.CloseAntigravityAuthIdleTransports(current)
+		}
+		GlobalModelRegistry().UnregisterClient(id)
 	}
 	return nil
 }
@@ -1009,11 +1067,15 @@ func (s *Service) applyCoreAuthAddOrUpdate(ctx context.Context, auth *coreauth.A
 		return errApplyLock
 	}
 	defer unlockApply()
-	return s.applyCoreAuthAddOrUpdateLocked(ctx, auth)
+	_, err := s.applyCoreAuthAddOrUpdateLocked(ctx, auth)
+	return err
 }
 
-// 调用方持有该认证的 apply lock，并传入自有快照
-func (s *Service) applyCoreAuthAddOrUpdateLocked(ctx context.Context, auth *coreauth.Auth) error {
+// 调用方持有该认证的 apply lock，返回值区分 Manager 拒绝与后续发布失败
+func (s *Service) applyCoreAuthAddOrUpdateLocked(ctx context.Context, auth *coreauth.Auth) (
+	discarded bool,
+	errApply error,
+) {
 	if providerKey, compatName, compat := openAICompatInfoFromAuth(auth); compat {
 		previousKey := strings.TrimSpace(auth.Attributes["provider_key"])
 		if auth.Attributes == nil {
@@ -1037,10 +1099,10 @@ func (s *Service) applyCoreAuthAddOrUpdateLocked(ctx context.Context, auth *core
 		}
 	}
 	if err := ctx.Err(); err != nil {
-		return err
+		return false, err
 	}
 	if !s.coreManager.AuthRecreationIntentCurrent(ctx, auth.ID) {
-		return nil
+		return false, nil
 	}
 	existing, hadExisting := s.coreManager.GetByID(auth.ID)
 	if hadExisting && auth.Generation > 0 && auth.Generation < existing.Generation {
@@ -1050,7 +1112,7 @@ func (s *Service) applyCoreAuthAddOrUpdateLocked(ctx context.Context, auth *core
 			auth.Generation,
 			existing.Generation,
 		)
-		return s.publishCoreAuthRuntime(ctx, existing)
+		return false, s.publishCoreAuthRuntime(ctx, existing)
 	}
 	s.cancelModelRefresh(auth.ID)
 
@@ -1078,7 +1140,7 @@ func (s *Service) applyCoreAuthAddOrUpdateLocked(ctx context.Context, auth *core
 		if !ok || current.Disabled {
 			GlobalModelRegistry().UnregisterClient(auth.ID)
 		}
-		return fmt.Errorf("%s auth %s: %w", op, auth.ID, err)
+		return auth.Generation == 0, fmt.Errorf("%s auth %s: %w", op, auth.ID, err)
 	}
 	if updated == nil {
 		current, ok := s.coreManager.GetByID(auth.ID)
@@ -1086,14 +1148,14 @@ func (s *Service) applyCoreAuthAddOrUpdateLocked(ctx context.Context, auth *core
 			GlobalModelRegistry().UnregisterClient(auth.ID)
 		} else if auth.Generation > 0 {
 			log.Debugf("auth %s changed during runtime update; publishing current state", auth.ID)
-			return s.publishCoreAuthRuntime(ctx, current)
+			return false, s.publishCoreAuthRuntime(ctx, current)
 		}
-		return nil
+		return auth.Generation == 0, nil
 	}
 	if hadExisting && (isAntigravityAuth(existing) || isAntigravityAuth(updated)) {
 		executor.CloseAntigravityAuthIdleTransports(existing)
 	}
-	return s.publishCoreAuthRuntime(ctx, updated)
+	return false, s.publishCoreAuthRuntime(ctx, updated)
 }
 
 func (s *Service) publishCoreAuthRuntime(ctx context.Context, auth *coreauth.Auth) error {
@@ -1231,24 +1293,34 @@ func (s *Service) configureCooldownStateStore(cfg *config.Config) {
 	s.coreManager.SetCooldownStateStore(s.resolveCooldownStateStore(cfg))
 }
 
+func synthesizeServiceConfigAPIKeyAuths(cfg *config.Config) ([]*coreauth.Auth, error) {
+	auths, err := synthesizer.NewConfigSynthesizer().Synthesize(
+		&synthesizer.SynthesisContext{
+			Config: cfg, Now: time.Now(), IDGenerator: synthesizer.NewStableIDGenerator(),
+		},
+	)
+	if err != nil {
+		return nil, fmt.Errorf("synthesize config API key auths: %w", err)
+	}
+	return auths, nil
+}
+
 func (s *Service) registerConfigAPIKeyAuths(ctx context.Context, cfg *config.Config) error {
 	if s == nil || s.coreManager == nil || cfg == nil {
 		return nil
 	}
+	auths, err := synthesizeServiceConfigAPIKeyAuths(cfg)
+	if err != nil {
+		return err
+	}
+	return s.registerSynthesizedConfigAPIKeyAuths(ctx, auths)
+}
+
+func (s *Service) registerSynthesizedConfigAPIKeyAuths(ctx context.Context, auths []*coreauth.Auth) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	ctx = coreauth.WithAllowAuthRecreate(coreauth.WithSkipPersist(ctx))
-	auths, errSynthesize := synthesizer.NewConfigSynthesizer().Synthesize(
-		&synthesizer.SynthesisContext{
-			Config:      cfg,
-			Now:         time.Now(),
-			IDGenerator: synthesizer.NewStableIDGenerator(),
-		},
-	)
-	if errSynthesize != nil {
-		return fmt.Errorf("synthesize config API key auths: %w", errSynthesize)
-	}
 	ctx = coreauth.WithDeferredAPIKeyModelAliasRebuild(ctx)
 	defer s.coreManager.RefreshAPIKeyModelAlias()
 	for _, auth := range auths {
@@ -1358,11 +1430,15 @@ func (s *Service) ensureExecutorsForAuthWithConfigContext(
 		return false
 	}
 	publish := func(candidate coreauth.ProviderExecutor) bool {
+		published := s.executorWrapper.bind(s, candidate)
+		if ctx.Err() != nil {
+			return false
+		}
 		if forceReplace || a.Generation == 0 {
-			s.coreManager.RegisterExecutor(candidate)
+			s.coreManager.RegisterExecutor(published)
 			return true
 		}
-		return s.coreManager.RegisterExecutorIfAuthPublicationCurrent(ctx, a.ID, a.Generation, candidate)
+		return s.coreManager.RegisterExecutorIfAuthPublicationCurrent(ctx, a.ID, a.Generation, published)
 	}
 	if compatProviderKey, _, isCompat := openAICompatInfoFromAuth(a); isCompat {
 		if a.Disabled {
@@ -1372,24 +1448,21 @@ func (s *Service) ensureExecutorsForAuthWithConfigContext(
 	}
 	if strings.EqualFold(strings.TrimSpace(a.Provider), "codex") {
 		if !forceReplace {
-			existingExecutor, hasExecutor := s.coreManager.Executor("codex")
-			if hasExecutor {
-				_, isCodexAutoExecutor := existingExecutor.(*executor.CodexAutoExecutor)
-				if isCodexAutoExecutor {
+			existing, _ := s.coreManager.Executor("codex")
+			if current, ok := s.builtinExecutor(existing).(*executor.CodexAutoExecutor); ok {
+				if current.UsesConfig(cfg) {
 					return true
 				}
+				return publish(current.WithConfig(cfg))
 			}
 		}
 		return publish(executor.NewCodexAutoExecutor(cfg))
 	}
 	if strings.EqualFold(strings.TrimSpace(a.Provider), "xai") {
 		if !forceReplace {
-			existingExecutor, hasExecutor := s.coreManager.Executor("xai")
-			if hasExecutor {
-				_, isXAIAutoExecutor := existingExecutor.(*executor.XAIAutoExecutor)
-				if isXAIAutoExecutor {
-					return true
-				}
+			existing, _ := s.coreManager.Executor("xai")
+			if current, ok := s.builtinExecutor(existing).(*executor.XAIAutoExecutor); ok && current.UsesConfig(cfg) {
+				return true
 			}
 		}
 		return publish(executor.NewXAIAutoExecutor(cfg))
@@ -1441,10 +1514,7 @@ func (s *Service) ensureExecutorsForAuthWithConfigContext(
 		}
 		if s.pluginHost != nil && s.pluginHost.HasExecutorCandidateProvider(providerKey) {
 			if existing, ok := s.coreManager.Executor(providerKey); ok {
-				if _, isCompat := existing.(*executor.OpenAICompatExecutor); isCompat {
-					s.coreManager.UnregisterExecutorIfSame(providerKey, existing)
-				}
-				if pluginhost.IsPluginRefreshCompatExecutor(existing) {
+				if serviceOwnsOpenAICompatExecutor(s.builtinExecutor(existing)) {
 					s.coreManager.UnregisterExecutorIfSame(providerKey, existing)
 				}
 			}
@@ -1473,7 +1543,9 @@ func (s *Service) publishOpenAICompatExecutor(
 	nextExecutor := s.wrapOpenAICompatIfPluginAuth(compatExecutor, auth)
 	existing, hasExisting := s.coreManager.Executor(providerKey)
 	if hasExisting && existing != nil {
-		if !forceReplace && shouldKeepExistingOpenAICompatExecutor(existing, nextExecutor, preserveExternal) {
+		if !forceReplace && shouldKeepExistingOpenAICompatExecutor(
+			s.builtinExecutor(existing), nextExecutor, cfg, preserveExternal,
+		) {
 			return true
 		}
 	}
@@ -1521,20 +1593,26 @@ func pluginAuthProviderLookupKeys(auth *coreauth.Auth, fallback string) []string
 func shouldKeepExistingOpenAICompatExecutor(
 	existing coreauth.ProviderExecutor,
 	next coreauth.ProviderExecutor,
+	cfg *config.Config,
 	preserveExternal bool,
 ) bool {
 	if existing == nil || next == nil {
 		return false
 	}
-	if pluginhost.IsPluginRefreshCompatExecutor(next) {
-		if _, bareCompat := existing.(*executor.OpenAICompatExecutor); bareCompat {
+	_, existingBare := existing.(*executor.OpenAICompatExecutor)
+	existingWrapped := pluginhost.IsPluginRefreshCompatExecutor(existing)
+	nextWrapped := pluginhost.IsPluginRefreshCompatExecutor(next)
+	if existingBare && nextWrapped {
+		return false
+	}
+	if existingBare || existingWrapped {
+		if bound, ok := existing.(interface{ UsesConfig(*config.Config) bool }); ok && !bound.UsesConfig(cfg) {
 			return false
 		}
 	}
-	if pluginhost.IsPluginRefreshCompatExecutor(existing) && pluginhost.IsPluginRefreshCompatExecutor(next) {
+	if existingWrapped && nextWrapped {
 		return true
 	}
-	_, existingBare := existing.(*executor.OpenAICompatExecutor)
 	_, nextBare := next.(*executor.OpenAICompatExecutor)
 	if existingBare && nextBare {
 		return true
@@ -1646,20 +1724,8 @@ func (s *Service) rebindExecutors() {
 	s.cfgMu.RLock()
 	cfg := s.cfg
 	s.cfgMu.RUnlock()
-	reboundCodex := false
-	reboundXAI := false
-	if existing, ok := s.coreManager.Executor("codex"); ok {
-		if _, auto := existing.(*executor.CodexAutoExecutor); auto {
-			s.coreManager.RegisterExecutor(executor.NewCodexAutoExecutor(cfg))
-			reboundCodex = true
-		}
-	}
-	if existing, ok := s.coreManager.Executor("xai"); ok {
-		if _, auto := existing.(*executor.XAIAutoExecutor); auto {
-			s.coreManager.RegisterExecutor(executor.NewXAIAutoExecutor(cfg))
-			reboundXAI = true
-		}
-	}
+	reboundCodex := s.rebindSessionExecutor("codex", cfg)
+	reboundXAI := s.rebindSessionExecutor("xai", cfg)
 	auths := s.coreManager.List()
 	for _, auth := range auths {
 		if auth != nil && strings.EqualFold(strings.TrimSpace(auth.Provider), "codex") {
@@ -1682,7 +1748,7 @@ func (s *Service) rebindExecutors() {
 			}
 		}
 		existing, _ := s.coreManager.Executor(providerKey)
-		s.ensureExecutorsForAuthWithMode(auth, serviceOwnsOpenAICompatExecutor(existing))
+		s.ensureExecutorsForAuthWithMode(auth, serviceOwnsOpenAICompatExecutor(s.builtinExecutor(existing)))
 	}
 }
 
@@ -1696,24 +1762,31 @@ func (s *Service) registerHomeExecutors() {
 	if cfg == nil {
 		return
 	}
-	s.coreManager.RegisterExecutor(executor.NewCodexAutoExecutor(cfg))
-	s.coreManager.RegisterExecutor(executor.NewClaudeExecutor(cfg))
-	s.coreManager.RegisterExecutor(executor.NewGeminiExecutor(cfg))
-	s.coreManager.RegisterExecutor(executor.NewGeminiInteractionsExecutor(cfg))
-	s.coreManager.RegisterExecutor(executor.NewGeminiVertexExecutor(cfg))
-	s.coreManager.RegisterExecutor(executor.NewGeminiCLIExecutor(cfg))
-	if s.wsGateway != nil {
-		s.coreManager.RegisterExecutor(executor.NewAIStudioExecutor(cfg, "", s.wsGateway))
+	register := func(candidate coreauth.ProviderExecutor) {
+		s.coreManager.RegisterExecutor(s.executorWrapper.bind(s, candidate))
 	}
-	s.coreManager.RegisterExecutor(executor.NewAntigravityExecutor(cfg))
-	s.coreManager.RegisterExecutor(executor.NewDevinExecutor(cfg))
-	s.coreManager.RegisterExecutor(executor.NewKimiExecutor(cfg))
-	s.coreManager.RegisterExecutor(executor.NewKimiAIExecutor(cfg))
-	s.coreManager.RegisterExecutor(executor.NewMetaExecutor(cfg))
-	s.coreManager.RegisterExecutor(executor.NewQwenExecutor(cfg))
-	s.coreManager.RegisterExecutor(executor.NewIFlowExecutor(cfg))
-	s.coreManager.RegisterExecutor(executor.NewXAIAutoExecutor(cfg))
-	s.coreManager.RegisterExecutor(executor.NewOpenAICompatExecutor("openai-compatibility", cfg))
+	if !s.rebindSessionExecutor("codex", cfg) {
+		register(executor.NewCodexAutoExecutor(cfg))
+	}
+	register(executor.NewClaudeExecutor(cfg))
+	register(executor.NewGeminiExecutor(cfg))
+	register(executor.NewGeminiInteractionsExecutor(cfg))
+	register(executor.NewGeminiVertexExecutor(cfg))
+	register(executor.NewGeminiCLIExecutor(cfg))
+	if s.wsGateway != nil {
+		register(executor.NewAIStudioExecutor(cfg, "", s.wsGateway))
+	}
+	register(executor.NewAntigravityExecutor(cfg))
+	register(executor.NewDevinExecutor(cfg))
+	register(executor.NewKimiExecutor(cfg))
+	register(executor.NewKimiAIExecutor(cfg))
+	register(executor.NewMetaExecutor(cfg))
+	register(executor.NewQwenExecutor(cfg))
+	register(executor.NewIFlowExecutor(cfg))
+	if !s.rebindSessionExecutor("xai", cfg) {
+		register(executor.NewXAIAutoExecutor(cfg))
+	}
+	register(executor.NewOpenAICompatExecutor("openai-compatibility", cfg))
 }
 
 const homeConfigPrepareMaxAttempts = 3
@@ -1897,6 +1970,11 @@ func (s *Service) applyModelCatalogRuntimeUpdate(nextCfg *config.Config) error {
 	if s.shuttingDown.Load() {
 		return fmt.Errorf("service is shutting down")
 	}
+	s.cfgMu.RLock()
+	if s.cfg != nil && nextCfg != s.cfg {
+		nextCfg.CredentialTransports = s.cfg.CredentialTransports
+	}
+	s.cfgMu.RUnlock()
 	s.publishConfig(nextCfg)
 	if s.coreManager == nil {
 		return nil
@@ -1932,13 +2010,13 @@ func (s *Service) applyManagementConfigCommit(
 	commit internalapi.ManagementConfigCommit,
 ) error {
 	runtimeSource := commit.Config
-	watcher := s.currentWatcher()
-	if watcher != nil && commit.ConfigFileHash != "" {
+	activeWatcher := s.currentWatcher()
+	if activeWatcher != nil && commit.ConfigFileHash != "" {
 		watcherCfg, errClone := internalconfig.Clone(commit.Config)
 		if errClone != nil {
 			return fmt.Errorf("cliproxy: clone management config for watcher: %w", errClone)
 		}
-		if watcher.AcknowledgeConfigFile(watcherCfg, commit.ConfigFileHash) {
+		if activeWatcher.AcknowledgeConfigFile(watcherCfg, commit.ConfigFileHash) {
 			runtimeSource = watcherCfg
 		} else {
 			log.WithField("generation", commit.Generation).Warn(
@@ -1956,6 +2034,7 @@ func (s *Service) applyManagementConfigCommit(
 		commit.Generation,
 		commit.DeferPluginRuntimeSync,
 		commit.ModelCatalogPrepared,
+		commit.OnPublicationComplete,
 	)
 	if !applied {
 		if errApply != nil {
@@ -2144,7 +2223,7 @@ func (s *Service) applyConfigUpdateRuntimeGeneration(
 	newCfg *config.Config,
 	managementGeneration uint64,
 ) (bool, error) {
-	return s.applyConfigUpdateRuntimeGenerationOptions(ctx, newCfg, managementGeneration, false, false)
+	return s.applyConfigUpdateRuntimeGenerationOptions(ctx, newCfg, managementGeneration, false, false, nil)
 }
 
 func sessionAffinitySubagentsEnabled(value *bool) bool {
@@ -2157,12 +2236,20 @@ func (s *Service) applyConfigUpdateRuntimeGenerationOptions(
 	managementGeneration uint64,
 	deferPluginRuntimeSync bool,
 	modelCatalogPrepared bool,
+	deferAcceptance func(func(bool)) bool,
 ) (bool, error) {
 	if s == nil {
 		return false, fmt.Errorf("cliproxy: service is unavailable")
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if !s.beginConfigPublication() {
 		return false, fmt.Errorf("cliproxy: service is shutting down")
+	}
+	if err := ctx.Err(); err != nil {
+		s.endConfigPublication()
+		return false, err
 	}
 	if managementGeneration > 0 && managementGeneration <= s.managementConfigGeneration {
 		s.endConfigPublication()
@@ -2188,7 +2275,10 @@ func (s *Service) applyConfigUpdateRuntimeGenerationOptions(
 
 	if newCfg == nil {
 		s.cfgMu.RLock()
-		newCfg = s.cfg
+		if s.cfg != nil {
+			copyCfg := *s.cfg
+			newCfg = &copyCfg
+		}
 		s.cfgMu.RUnlock()
 	}
 	if newCfg == nil {
@@ -2199,9 +2289,18 @@ func (s *Service) applyConfigUpdateRuntimeGenerationOptions(
 		s.endConfigPublication()
 		return false, fmt.Errorf("cliproxy: invalid credential weight: %w", errValidate)
 	}
+	if err := newCfg.Routing.ValidateSessionAffinityRebindOn(); err != nil {
+		s.endConfigPublication()
+		return false, fmt.Errorf("cliproxy: %w", err)
+	}
 	if homeEnabled {
 		config.ApplyHomeRuntimeConfig(newCfg)
 		newCfg.Plugins.StoreAuth = nil
+	}
+	auths, errSynthesize := synthesizeServiceConfigAPIKeyAuths(newCfg)
+	if errSynthesize != nil {
+		s.endConfigPublication()
+		return false, errSynthesize
 	}
 	var modelAliases map[string][]config.OAuthModelAlias
 	if modelCatalogPrepared {
@@ -2254,6 +2353,7 @@ func (s *Service) applyConfigUpdateRuntimeGenerationOptions(
 					Fallback:         selector,
 					TTL:              ttl,
 					SubagentAffinity: nextSessionAffinitySubagents,
+					RebindOn:         newCfg.Routing.SessionAffinityRebindOn,
 				},
 			)
 		}
@@ -2267,14 +2367,31 @@ func (s *Service) applyConfigUpdateRuntimeGenerationOptions(
 			s.endConfigPublication()
 			return false, fmt.Errorf("cliproxy: cooldown state store transition failed")
 		}
-		if errRegister := s.registerConfigAPIKeyAuths(ctx, newCfg); errRegister != nil {
+		if errRegister := s.registerSynthesizedConfigAPIKeyAuths(ctx, auths); errRegister != nil {
 			s.endConfigPublication()
 			return false, errRegister
 		}
 		s.coreManager.SetOAuthModelAlias(modelAliases)
 	}
+	if err := ctx.Err(); err != nil {
+		s.endConfigPublication()
+		return false, err
+	}
+	s.credentialPools.Prepare(newCfg, auths)
+	accepted, deferred := false, false
+	finishPools := func(commit bool) { s.credentialPools.Finish(newCfg, commit) }
+	defer func() {
+		if !deferred {
+			finishPools(accepted)
+		}
+	}()
 	s.applyPprofConfig(newCfg)
 	s.publishConfig(newCfg)
+	if s.coreManager != nil && nextSessionAffinity {
+		if affinity, ok := s.coreManager.Selector().(*coreauth.SessionAffinitySelector); ok {
+			affinity.SetRebindOn(newCfg.Routing.SessionAffinityRebindOn)
+		}
+	}
 	if homeEnabled {
 		s.registerHomeExecutors()
 	}
@@ -2296,15 +2413,46 @@ func (s *Service) applyConfigUpdateRuntimeGenerationOptions(
 	if managementGeneration > s.managementConfigGeneration {
 		s.managementConfigGeneration = managementGeneration
 	}
-	s.endConfigPublication()
+	func() {
+		defer s.endConfigPublication()
+		// A prepared catalog is either awaiting acceptance or restoring the last accepted config.
+		if !modelCatalogPrepared && s.onConfigApplied != nil && ctx.Err() == nil {
+			s.onConfigApplied(s, newCfg)
+		}
+	}()
 	if deferPluginRuntimeSync {
 		s.schedulePluginRuntimeRetry()
-		return true, nil
+	} else {
+		if errSync := s.syncPluginRuntime(ctx); errSync != nil {
+			return true, errSync
+		}
+		s.stopPendingPluginRuntimeRetry()
 	}
-	if errSync := s.syncPluginRuntime(ctx); errSync != nil {
-		return true, errSync
+	if err := ctx.Err(); err != nil {
+		return true, err
 	}
-	s.stopPendingPluginRuntimeRetry()
+	deferred = deferAcceptance != nil && deferAcceptance(
+		func(committed bool) {
+			finishPools(committed)
+			if !committed || s.onConfigApplied == nil || !s.beginConfigPublication() {
+				return
+			}
+			defer s.endConfigPublication()
+			if ctx.Err() != nil {
+				return
+			}
+			s.cfgMu.RLock()
+			published := s.cfg
+			s.cfgMu.RUnlock()
+			defer func() {
+				if recover() != nil {
+					log.Error("config applied hook panicked after the model catalog committed")
+				}
+			}()
+			s.onConfigApplied(s, published)
+		},
+	)
+	accepted = true
 	return true, nil
 }
 
@@ -2408,6 +2556,7 @@ func (s *Service) Run(ctx context.Context) (runErr error) {
 		defer shutdownCancel()
 		if err := s.Shutdown(shutdownCtx); err != nil {
 			log.Errorf("service shutdown returned error: %v", err)
+			// Keep wrapped or joined run errors; only bare cancellation has no diagnostic detail.
 			if runErr == context.Canceled {
 				runErr = err
 			} else {
@@ -2697,6 +2846,15 @@ func (s *Service) Run(ctx context.Context) (runErr error) {
 		log.Infof("core auth auto-refresh started (interval=%s)", interval)
 	}
 
+	stopAntigravityVersionUpdater := misc.StartAntigravityVersionUpdater(
+		ctx, func() string {
+			s.cfgMu.RLock()
+			defer s.cfgMu.RUnlock()
+			return s.cfg.ProxyURL
+		},
+	)
+	defer stopAntigravityVersionUpdater()
+
 	select {
 	case <-ctx.Done():
 		log.Debug("service context cancelled, shutting down...")
@@ -2766,6 +2924,7 @@ func (s *Service) shutdown(ctx context.Context) error {
 	s.configPublicationMu.Lock()
 	s.shuttingDown.Store(true)
 	s.configPublicationMu.Unlock()
+	s.credentialPools.Close()
 	if s.server != nil {
 		s.server.BeginShutdown()
 	}
@@ -2811,8 +2970,8 @@ func (s *Service) shutdown(ctx context.Context) error {
 			shutdownErrors = append(shutdownErrors, errStopRefresh)
 		}
 	}
-	if watcher := s.currentWatcher(); watcher != nil {
-		if err := watcher.Stop(); err != nil {
+	if activeWatcher := s.currentWatcher(); activeWatcher != nil {
+		if err := activeWatcher.Stop(); err != nil {
 			log.Errorf("failed to stop file watcher: %v", err)
 			shutdownErrors = append(shutdownErrors, err)
 		}

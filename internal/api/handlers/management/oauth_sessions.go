@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Pyrokine/CLIProxyAPI/v6/internal/pluginhost"
 	log "github.com/sirupsen/logrus"
 )
 
@@ -60,6 +61,11 @@ type oauthSession struct {
 	CreatedAt        time.Time
 	ExpiresAt        time.Time
 	cancel           context.CancelFunc
+	pluginLogin      *pluginhost.OAuthLoginRoute
+}
+
+func (session oauthSession) pluginOwnerCurrent() bool {
+	return session.pluginLogin == nil || session.pluginLogin.Current()
 }
 
 type oauthSessionStore struct {
@@ -130,6 +136,8 @@ func (s *oauthSessionStore) registerPlugin(
 	authDir string,
 	metadata map[string]any,
 	initiator [sha256.Size]byte,
+	requireNonce bool,
+	login *pluginhost.OAuthLoginRoute,
 	registered ...*oauthSession,
 ) error {
 	state = strings.TrimSpace(state)
@@ -150,15 +158,20 @@ func (s *oauthSessionStore) registerPlugin(
 	if _, exists := s.sessions[state]; exists {
 		return errOAuthSessionExists
 	}
+	if login != nil && !login.Current() {
+		return errOAuthSessionNotPending
+	}
 	session := oauthSession{
-		Provider:  provider,
-		AuthDir:   authDir,
-		Source:    oauthSessionSourcePlugin,
-		Metadata:  cloneOAuthSessionMetadata(metadata),
-		NonceHash: hashOAuthNonce(nonce),
-		Initiator: initiator,
-		CreatedAt: now,
-		ExpiresAt: now.Add(s.ttl),
+		Provider:     provider,
+		AuthDir:      authDir,
+		Source:       oauthSessionSourcePlugin,
+		requireNonce: requireNonce,
+		pluginLogin:  login,
+		Metadata:     cloneOAuthSessionMetadata(metadata),
+		NonceHash:    hashOAuthNonce(nonce),
+		Initiator:    initiator,
+		CreatedAt:    now,
+		ExpiresAt:    now.Add(s.ttl),
 	}
 	s.sessions[state] = session
 	if len(registered) > 0 && registered[0] != nil {
@@ -191,6 +204,7 @@ func (s *oauthSessionStore) setErrorIfPending(state, provider, message string, c
 	}
 	cancel := session.cancel
 	session.cancel = nil
+	session.pluginLogin = nil
 	session.Status = message
 	session.ExpiresAt = now.Add(s.ttl)
 	s.sessions[state] = session
@@ -222,6 +236,7 @@ func (s *oauthSessionStore) setError(state, message string, createdAt ...time.Ti
 	}
 	cancel := session.cancel
 	session.cancel = nil
+	session.pluginLogin = nil
 	session.Status = message
 	session.Saving = false
 	session.Phase = ""
@@ -262,6 +277,7 @@ func (s *oauthSessionStore) complete(state string, createdAt ...time.Time) {
 	}
 	cancel := session.cancel
 	session.cancel = nil
+	session.pluginLogin = nil
 	session.Status = ""
 	session.Metadata = nil
 	session.Saving = false
@@ -393,6 +409,7 @@ func (s *oauthSessionStore) claimCallback(
 	s.purgeExpiredLocked(now)
 	session, ok := s.sessions[state]
 	if !ok || session.CallbackAccepted || session.Completed || session.Saving || session.Status != "" ||
+		!session.pluginOwnerCurrent() ||
 		(provider != "" && !strings.EqualFold(session.Provider, provider)) ||
 		(manual != nil && !session.acceptsManualCallback(*manual)) {
 		return "", false, false
@@ -451,7 +468,7 @@ func (s *oauthSessionStore) callbackClaimActive(state, provider string) bool {
 	s.purgeExpiredLocked(now)
 	session, ok := s.sessions[state]
 	return ok && session.CallbackAccepted && !session.Completed && !session.Saving && session.Status == "" &&
-		(provider == "" || strings.EqualFold(session.Provider, provider))
+		session.pluginOwnerCurrent() && (provider == "" || strings.EqualFold(session.Provider, provider))
 }
 
 func (s *oauthSessionStore) claimForSave(state, provider string, createdAt ...time.Time) bool {
@@ -463,7 +480,7 @@ func (s *oauthSessionStore) claimForSave(state, provider string, createdAt ...ti
 	s.purgeExpiredLocked(now)
 	session, ok := s.sessions[state]
 	if !ok || len(createdAt) > 0 && !session.CreatedAt.Equal(createdAt[0]) || session.Completed || session.Saving ||
-		session.Status != "" ||
+		session.Status != "" || !session.pluginOwnerCurrent() ||
 		(provider != "" && !strings.EqualFold(session.Provider, provider)) {
 		s.mu.Unlock()
 		return false
@@ -566,7 +583,9 @@ func registerPluginOAuthSession(
 	metadata map[string]any,
 	registered ...*oauthSession,
 ) error {
-	return oauthSessions.registerPlugin(state, provider, nonce, authDir, metadata, [sha256.Size]byte{}, registered...)
+	return oauthSessions.registerPlugin(
+		state, provider, nonce, authDir, metadata, [sha256.Size]byte{}, false, nil, registered...,
+	)
 }
 
 func setOAuthSessionError(state, message string) { oauthSessions.setError(state, message) }

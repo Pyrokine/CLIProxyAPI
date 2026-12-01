@@ -118,27 +118,35 @@ func (f *ReleaseFlusher) Run(ctx context.Context) {
 	}
 
 	timer := time.NewTimer(0)
+	timer.Stop()
 	defer timer.Stop()
+	var tick <-chan time.Time
+	f.signal()
 	delay := f.timings().flushInterval
 	backingOff := false
-	for {
+	for ctx.Err() == nil {
+		flushCtx := ctx
 		select {
 		case <-ctx.Done():
 			return
 		case <-f.wake:
-			if !backingOff {
-				resetReleaseTimer(timer, 0)
+			if backingOff || f.idle() {
+				continue
 			}
-		case forceCtx := <-f.force:
-			resetReleaseTimer(timer, 0)
-			failed := f.flush(forceCtx)
-			delay, backingOff = f.nextDelay(delay, failed)
-			resetReleaseTimer(timer, delay)
-		case <-timer.C:
-			failed := f.flush(ctx)
-			delay, backingOff = f.nextDelay(delay, failed)
-			timer.Reset(delay)
+		case flushCtx = <-f.force:
+		case <-tick:
 		}
+
+		failed := f.flush(flushCtx)
+		if f.idle() {
+			timer.Stop()
+			tick = nil
+			delay, backingOff = f.nextDelay(delay, false)
+			continue
+		}
+		delay, backingOff = f.nextDelay(delay, failed)
+		resetReleaseTimer(timer, delay)
+		tick = timer.C
 	}
 }
 
@@ -147,7 +155,11 @@ func (f *ReleaseFlusher) nextDelay(delay time.Duration, failed bool) (time.Durat
 	if !failed {
 		return timings.flushInterval, false
 	}
-	delay *= 2
+	if delay > timings.maxBackoff/2 {
+		delay = timings.maxBackoff
+	} else {
+		delay *= 2
+	}
 	if delay < timings.flushInterval {
 		delay = timings.flushInterval
 	}

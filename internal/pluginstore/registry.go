@@ -6,9 +6,13 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net/url"
 	"regexp"
+	"slices"
 	"strings"
+
+	"golang.org/x/text/language"
 )
 
 const (
@@ -42,19 +46,77 @@ type Registry struct {
 }
 
 type Plugin struct {
-	ID           string      `json:"id"`
-	Name         string      `json:"name"`
-	Description  string      `json:"description"`
-	Author       string      `json:"author"`
-	Version      string      `json:"version"`
-	Versions     []Version   `json:"versions,omitempty"`
-	Repository   string      `json:"repository,omitempty"`
-	Logo         string      `json:"logo,omitempty"`
-	Homepage     string      `json:"homepage,omitempty"`
-	License      string      `json:"license,omitempty"`
-	Tags         []string    `json:"tags,omitempty"`
-	Install      InstallPlan `json:"install"`
-	AuthRequired bool        `json:"auth_required,omitempty"`
+	ID           string                  `json:"id"`
+	Name         string                  `json:"name"`
+	Description  string                  `json:"description"`
+	Author       string                  `json:"author"`
+	Version      string                  `json:"version"`
+	Versions     []Version               `json:"versions,omitempty"`
+	Repository   string                  `json:"repository,omitempty"`
+	Logo         string                  `json:"logo,omitempty"`
+	Homepage     string                  `json:"homepage,omitempty"`
+	License      string                  `json:"license,omitempty"`
+	Tags         []string                `json:"tags,omitempty"`
+	Locales      map[string]PluginLocale `json:"locales,omitempty"`
+	Install      InstallPlan             `json:"install"`
+	AuthRequired bool                    `json:"auth_required,omitempty"`
+}
+
+// PluginLocale contains optional display text; install sources never come from locales.
+type PluginLocale struct {
+	Name        string   `yaml:"name,omitempty" json:"name,omitempty"`
+	Description string   `yaml:"description,omitempty" json:"description,omitempty"`
+	Author      string   `yaml:"author,omitempty" json:"author,omitempty"`
+	Homepage    string   `yaml:"homepage,omitempty" json:"homepage,omitempty"`
+	License     string   `yaml:"license,omitempty" json:"license,omitempty"`
+	Tags        []string `yaml:"tags,omitempty" json:"tags,omitempty"`
+}
+
+// NormalizePluginLocales copies display text under normalized language tags.
+// An exact canonical key wins; aliases of equal priority use lexical order.
+func NormalizePluginLocales(locales map[string]PluginLocale) map[string]PluginLocale {
+	if len(locales) == 0 {
+		return nil
+	}
+	out := make(map[string]PluginLocale, len(locales))
+	for _, raw := range slices.Sorted(maps.Keys(locales)) {
+		tag, err := language.Raw.Parse(strings.ReplaceAll(strings.TrimSpace(raw), "_", "-"))
+		if err != nil {
+			continue
+		}
+		key := tag.String()
+		if _, exists := out[key]; exists && raw != key {
+			continue
+		}
+		v := locales[raw]
+		v.Name = strings.TrimSpace(v.Name)
+		v.Description = strings.TrimSpace(v.Description)
+		v.Author = strings.TrimSpace(v.Author)
+		v.Homepage = strings.TrimSpace(v.Homepage)
+		if v.Homepage != "" {
+			link, err := url.Parse(v.Homepage)
+			if err != nil || (link.Scheme != "https" && link.Scheme != "http") || link.Host == "" ||
+				link.User != nil || hasSensitiveQueryParameter(link) {
+				v.Homepage = ""
+			}
+		}
+		v.License = strings.TrimSpace(v.License)
+		var tags []string
+		for _, item := range v.Tags {
+			if trimmed := strings.TrimSpace(item); trimmed != "" {
+				tags = append(tags, trimmed)
+			}
+		}
+		v.Tags = tags
+		if v.Name != "" || v.Description != "" || v.Author != "" || v.Homepage != "" ||
+			v.License != "" || len(v.Tags) > 0 {
+			out[key] = v
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 type Version struct {
@@ -156,6 +218,7 @@ func normalizeRegistry(registry *Registry) {
 		plugin.Logo = strings.TrimSpace(plugin.Logo)
 		plugin.Homepage = strings.TrimSpace(plugin.Homepage)
 		plugin.License = strings.TrimSpace(plugin.License)
+		plugin.Locales = NormalizePluginLocales(plugin.Locales)
 		plugin.Install = NormalizeInstallPlan(plugin.Install)
 		for versionIndex := range plugin.Versions {
 			version := &plugin.Versions[versionIndex]

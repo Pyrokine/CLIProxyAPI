@@ -9,8 +9,8 @@ import (
 func TestSchemaVersionCapabilities(t *testing.T) {
 	// These contract tests intentionally compare compile-time ABI constants.
 	// noinspection GoBoolExpressions
-	if SchemaVersion != 6 {
-		t.Fatalf("SchemaVersion = %d, want 6", SchemaVersion)
+	if SchemaVersion != 10 {
+		t.Fatalf("SchemaVersion = %d, want 10", SchemaVersion)
 	}
 	if SchemaVersionStreamChunkOmitRequestBody != 3 {
 		t.Fatalf("SchemaVersionStreamChunkOmitRequestBody = %d, want 3", SchemaVersionStreamChunkOmitRequestBody)

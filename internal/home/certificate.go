@@ -14,6 +14,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -29,6 +30,7 @@ import (
 const (
 	homeCertificateRequestTimeout  = 30 * time.Second
 	homeCertificateMaxResponseSize = 1 << 20
+	homeCertificateMaxLineSize     = 64 << 10
 )
 
 type homeJWTClaims struct {
@@ -429,35 +431,54 @@ func readRESPBulk(reader *bufio.Reader) ([]byte, error) {
 	if errRead != nil {
 		return nil, errRead
 	}
-	switch prefix {
-	case '$':
-		line, errLine := reader.ReadString('\n')
-		if errLine != nil {
-			return nil, errLine
-		}
-		size, errSize := strconv.Atoi(strings.TrimSpace(line))
-		if errSize != nil {
-			return nil, errSize
-		}
-		if size < 0 {
-			return nil, fmt.Errorf("home certificate request returned nil")
-		}
-		if size > homeCertificateMaxResponseSize {
-			return nil, fmt.Errorf("home certificate response too large")
-		}
-		payload := make([]byte, size+2)
-		if _, errFull := io.ReadFull(reader, payload); errFull != nil {
-			return nil, errFull
-		}
-		return payload[:size], nil
-	case '-':
-		line, errLine := reader.ReadString('\n')
-		if errLine != nil {
-			return nil, errLine
-		}
-		return nil, fmt.Errorf("%s", strings.TrimSpace(line))
-	default:
+	if prefix != '$' && prefix != '-' {
 		return nil, fmt.Errorf("home certificate request returned unsupported resp prefix %q", prefix)
+	}
+	line, errLine := readCertificateRESPLine(reader)
+	if errLine != nil {
+		return nil, errLine
+	}
+	if prefix == '-' {
+		return nil, fmt.Errorf("%s", line)
+	}
+	if string(line) == "-1" {
+		return nil, fmt.Errorf("home certificate request returned nil")
+	}
+	size, errSize := strconv.ParseUint(string(line), 10, 32)
+	if errSize != nil {
+		return nil, fmt.Errorf("home certificate response has an invalid bulk length")
+	}
+	if size > homeCertificateMaxResponseSize {
+		return nil, fmt.Errorf("home certificate response too large")
+	}
+	payload := make([]byte, int(size)+2)
+	if _, errFull := io.ReadFull(reader, payload); errFull != nil {
+		return nil, errFull
+	}
+	if payload[size] != '\r' || payload[size+1] != '\n' {
+		return nil, fmt.Errorf("home certificate response is missing the bulk CRLF")
+	}
+	return payload[:size], nil
+}
+
+func readCertificateRESPLine(reader *bufio.Reader) ([]byte, error) {
+	var line []byte
+	for {
+		part, errRead := reader.ReadSlice('\n')
+		if len(part) > homeCertificateMaxLineSize-len(line) {
+			return nil, fmt.Errorf("home certificate response line too long")
+		}
+		line = append(line, part...)
+		if errors.Is(errRead, bufio.ErrBufferFull) {
+			continue
+		}
+		if errRead != nil {
+			return nil, errRead
+		}
+		if !bytes.HasSuffix(line, []byte("\r\n")) {
+			return nil, fmt.Errorf("home certificate response is missing the line CRLF")
+		}
+		return line[:len(line)-2], nil
 	}
 }
 

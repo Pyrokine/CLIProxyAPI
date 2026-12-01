@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/Pyrokine/CLIProxyAPI/v6/internal/config"
 	coreauth "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/executor"
 )
@@ -16,6 +17,7 @@ type pluginRefreshCompatExecutor struct {
 	inner    coreauth.ProviderExecutor
 	host     *Host
 	provider string
+	cfg      *config.Config
 }
 
 // NewPluginRefreshCompatExecutor wraps a native provider executor so Refresh is
@@ -28,6 +30,7 @@ func NewPluginRefreshCompatExecutor(inner coreauth.ProviderExecutor, host *Host)
 		inner:    inner,
 		host:     host,
 		provider: strings.ToLower(strings.TrimSpace(inner.Identifier())),
+		cfg:      host.currentRuntimeConfig(),
 	}
 }
 
@@ -58,11 +61,22 @@ func (e *pluginRefreshCompatExecutor) ForAPIKey() coreauth.ProviderExecutor {
 	if e == nil {
 		return nil
 	}
-	view := *e
 	if scoped, ok := e.inner.(coreauth.APIKeyConfigExecutor); ok {
+		view := *e
 		view.inner = scoped.ForAPIKey()
+		return &view
 	}
-	return &view
+	return e
+}
+
+func (e *pluginRefreshCompatExecutor) UsesConfig(cfg *config.Config) bool {
+	if e == nil || cfg == nil {
+		return false
+	}
+	if native, ok := e.inner.(interface{ UsesConfig(*config.Config) bool }); ok {
+		return native.UsesConfig(cfg)
+	}
+	return e.cfg == cfg
 }
 
 func (e *pluginRefreshCompatExecutor) Identifier() string {

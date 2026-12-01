@@ -29,6 +29,7 @@ const maxQuotaProbeResponseBytes = 10 << 20
 
 type quotaPluginHost interface {
 	QuotaProviders(context.Context) []pluginhost.RegisteredQuotaProviderInfo
+	QuotaPluginSelector(context.Context) func(string) string
 	HasQuotaProviderContext(context.Context, string) bool
 	HasQuotaProviderForPlugin(string) bool
 	DescribeQuota(context.Context, string) (pluginapi.QuotaDescribeResponse, bool, error)
@@ -92,7 +93,7 @@ func (h *Handler) GetQuotaProviders(c *gin.Context) {
 func (h *Handler) FetchCredentialQuota(c *gin.Context) {
 	var body credentialQuotaRequest
 	if errBind := c.ShouldBindJSON(&body); errBind != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid_request_body"})
+		c.JSON(managementBodyErrorStatus(c, errBind), gin.H{"error": "invalid_request_body"})
 		return
 	}
 	authIndex := body.resolveAuthIndex()
@@ -174,6 +175,28 @@ func (h *Handler) FetchCredentialQuota(c *gin.Context) {
 		}
 	}
 
+	if pluginID == "" && strings.EqualFold(provider, string(quota.TypeCopilot)) &&
+		strings.EqualFold(auth.Provider, string(quota.TypeCopilot)) {
+		scheduler := h.quotaScheduler
+		if scheduler == nil {
+			c.JSON(http.StatusServiceUnavailable, gin.H{"error": "quota_provider_unavailable"})
+			return
+		}
+		key := quota.BindingEntryKey(quota.TypeCopilot, auth.FileName, authIndex)
+		targets, _ := scheduler.ResolveRefreshTargets([]string{key})
+		if len(targets) != 1 || targets[0].AuthIndex != authIndex || targets[0].Type != quota.TypeCopilot ||
+			targets[0].Disabled {
+			c.JSON(http.StatusNotFound, gin.H{"error": "quota_credential_unavailable"})
+			return
+		}
+		result := scheduler.ProbeTarget(c.Request.Context(), targets[0])
+		if result.Outcome != quota.ProbeOutcomePassed {
+			c.JSON(http.StatusBadGateway, gin.H{"error": "quota_fetch_failed"})
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{"data": result.Data})
+		return
+	}
 	probe, okProbe := quotaProbeFromAuth(auth)
 	if !okProbe {
 		c.JSON(http.StatusNotImplemented, gin.H{"error": "quota_provider_unavailable"})
@@ -251,7 +274,7 @@ func (h *Handler) FetchPluginQuota(c *gin.Context) {
 	}
 	var body credentialQuotaRequest
 	if errBind := c.ShouldBindJSON(&body); errBind != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid_request_body"})
+		c.JSON(managementBodyErrorStatus(c, errBind), gin.H{"error": "invalid_request_body"})
 		return
 	}
 	authIndex := body.resolveAuthIndex()

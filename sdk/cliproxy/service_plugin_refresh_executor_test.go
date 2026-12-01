@@ -181,6 +181,50 @@ func TestEnsureExecutorsForAuthUpgradesOwnedNativeExecutor(t *testing.T) {
 	}
 }
 
+func TestEnsureExecutorsForAuthUsesCurrentCompatConfig(t *testing.T) {
+	for _, name := range []string{"native", "plugin refresh"} {
+		t.Run(
+			name, func(t *testing.T) {
+				const key = "openai-compatible-config-reload"
+				oldHasAuthProvider := pluginHostHasAuthProvider
+				pluginHostHasAuthProvider = func(_ *pluginhost.Host, provider string) bool {
+					return provider == "plugin-provider" && name == "plugin refresh"
+				}
+				t.Cleanup(func() { pluginHostHasAuthProvider = oldHasAuthProvider })
+				manager := coreauth.NewManager(nil, nil, nil)
+				service := &Service{coreManager: manager, pluginHost: pluginhost.New()}
+				auth := &coreauth.Auth{
+					ID: "compat-config-auth", Provider: "plugin-provider",
+					Attributes: map[string]string{"compat_name": "custom", "provider_key": key},
+				}
+				publish := func(cfg *config.Config) coreauth.ProviderExecutor {
+					t.Helper()
+					if !service.ensureExecutorsForAuthWithConfigContext(t.Context(), auth, false, cfg) {
+						t.Fatal("configuration executor was not published")
+					}
+					executor, ok := manager.Executor(key)
+					bound, usesConfig := executor.(interface{ UsesConfig(*config.Config) bool })
+					if !ok || !usesConfig || !bound.UsesConfig(cfg) {
+						t.Fatalf("%T is not bound to the current configuration", executor)
+					}
+					if pluginhost.IsPluginRefreshCompatExecutor(executor) != (name == "plugin refresh") {
+						t.Fatalf("unexpected wrapper: %T", executor)
+					}
+					return executor
+				}
+				oldCfg, nextCfg := &config.Config{}, &config.Config{}
+				initial := publish(oldCfg)
+				if reused := publish(oldCfg); reused != initial {
+					t.Fatal("unchanged configuration replaced the executor")
+				}
+				if replaced := publish(nextCfg); replaced == initial {
+					t.Fatal("changed configuration reused the old executor")
+				}
+			},
+		)
+	}
+}
+
 func TestEnsureExecutorsForAuthPreservesCustomExecutorOwnership(t *testing.T) {
 	oldHasAuthProvider := pluginHostHasAuthProvider
 	pluginHostHasAuthProvider = func(host *pluginhost.Host, provider string) bool {

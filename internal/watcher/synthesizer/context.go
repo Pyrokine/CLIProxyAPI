@@ -29,5 +29,8 @@ type SynthesisContext struct {
 	// IDGenerator generates stable IDs for auth entries
 	IDGenerator *StableIDGenerator
 	// PluginAuthParser parses plugin-owned auth files
-	PluginAuthParser PluginAuthParser
+	PluginAuthParser  PluginAuthParser
+	Context           context.Context
+	StrictFileParsing bool
+	ReadFile          func(string) ([]byte, error)
 }

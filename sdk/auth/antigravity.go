@@ -262,6 +262,14 @@ func AntigravityUserAgent() string {
 	return misc.AntigravityUserAgent()
 }
 
+// StartAntigravityVersionUpdater runs the shared version updater until ctx ends or the returned stop function is
+// called.
+// A nil proxy provider inherits the process proxy; a non-nil provider is read for each fetch.
+// Starting a new updater stops the previous worker.
+func StartAntigravityVersionUpdater(ctx context.Context, proxyURL func() string) func() {
+	return misc.StartAntigravityVersionUpdater(ctx, proxyURL)
+}
+
 // BuildAntigravityAuthURL builds an OAuth authorization URL without starting a callback server.
 func BuildAntigravityAuthURL(state, redirectURI string) string {
 	return antigravity.NewAuth(nil, nil).BuildAuthURL(state, redirectURI)

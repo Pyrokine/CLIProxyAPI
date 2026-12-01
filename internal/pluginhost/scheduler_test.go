@@ -497,6 +497,101 @@ func TestHostSchedulerManagerPriorityAndRejection(t *testing.T) {
 	}
 }
 
+func TestHostSchedulerChainReachesManagerFallback(t *testing.T) {
+	const highID, lowID = "chain-high", "chain-low"
+	for _, mode := range []string{"pick", "delegate", "decline", "invalid", "reject"} {
+		t.Run(
+			mode, func(t *testing.T) {
+				var selectionID string
+				first := schedulerFunc(
+					func(_ context.Context, req pluginapi.SchedulerPickRequest) (
+						pluginapi.SchedulerPickResponse,
+						error,
+					) {
+						if len(req.Candidates) != 1 || req.Candidates[0].ID != highID {
+							t.Fatalf("first scheduler candidates = %+v, want %s", req.Candidates, highID)
+						}
+						selectionID, _ = req.Options.Metadata[pluginapi.SelectionIDMetadataKey].(string)
+						delete(req.Options.Metadata, pluginapi.SelectionIDMetadataKey)
+						return pluginapi.SchedulerPickResponse{
+							ExcludeCandidates: []string{
+								highID, lowID, "unoffered",
+							},
+						}, nil
+					},
+				)
+				second := schedulerFunc(
+					func(_ context.Context, req pluginapi.SchedulerPickRequest) (
+						pluginapi.SchedulerPickResponse,
+						error,
+					) {
+						if len(req.Candidates) != 1 || req.Candidates[0].ID != lowID || selectionID == "" ||
+							req.Options.Metadata[pluginapi.SelectionIDMetadataKey] != selectionID {
+							t.Fatalf("second scheduler lost candidate or selection identity: %+v", req.Candidates)
+						}
+						switch mode {
+						case "pick":
+							return pluginapi.SchedulerPickResponse{Handled: true, AuthID: lowID}, nil
+						case "delegate":
+							return pluginapi.SchedulerPickResponse{
+								Handled: true, DelegateBuiltin: pluginapi.SchedulerBuiltinFillFirst,
+							}, nil
+						case "invalid":
+							return pluginapi.SchedulerPickResponse{Handled: true, AuthID: highID}, nil
+						case "reject":
+							return pluginapi.SchedulerPickResponse{
+								Handled: true, Reject: true, RejectCode: "route_rejected",
+							}, nil
+						default:
+							return pluginapi.SchedulerPickResponse{}, nil
+						}
+					},
+				)
+				host := newHostWithRecords(
+					capabilityRecord{
+						id: "first", priority: 10, plugin: pluginapi.Plugin{
+							SchemaVersion: schedulerChainSchemaVersion,
+							Capabilities:  pluginapi.Capabilities{Scheduler: first},
+						},
+					},
+					capabilityRecord{
+						id: "second", priority: 1, plugin: pluginapi.Plugin{
+							SchemaVersion: schedulerChainSchemaVersion,
+							Capabilities:  pluginapi.Capabilities{Scheduler: second},
+						},
+					},
+				)
+				manager := coreauth.NewManager(nil, &coreauth.FillFirstSelector{}, nil)
+				manager.RegisterExecutor(&stubRefreshCompatExecutor{id: "gemini"})
+				for id, priority := range map[string]string{highID: "10", lowID: "1"} {
+					if _, err := manager.Register(
+						t.Context(), &coreauth.Auth{
+							ID: id, Provider: "gemini", Attributes: map[string]string{"priority": priority},
+						},
+					); err != nil {
+						t.Fatal(err)
+					}
+				}
+				manager.SetPluginScheduler(host)
+				selected, _, err := manager.PickNext(t.Context(), "gemini", "", cliproxyexecutor.Options{}, nil)
+				if mode == "reject" {
+					var rejected *coreauth.Error
+					if selected != nil || !errors.As(err, &rejected) || rejected.Code != "route_rejected" {
+						t.Fatalf("PickNext = %v, %v, want scheduler rejection", selected, err)
+					}
+				} else if err != nil || selected == nil || selected.ID != lowID {
+					t.Fatalf("PickNext = %v, %v, want %s", selected, err, lowID)
+				}
+				manager.SetPluginScheduler(nil)
+				selected, _, err = manager.PickNext(t.Context(), "gemini", "", cliproxyexecutor.Options{}, nil)
+				if err != nil || selected == nil || selected.ID != highID {
+					t.Fatalf("a separate selection inherited exclusions: %v, %v", selected, err)
+				}
+			},
+		)
+	}
+}
+
 func schedulerRequest(ids ...string) pluginapi.SchedulerPickRequest {
 	req := pluginapi.SchedulerPickRequest{
 		Provider: "test",

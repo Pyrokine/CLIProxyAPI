@@ -3,6 +3,7 @@ package auth
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"sync/atomic"
 	"testing"
@@ -56,10 +57,13 @@ func (e *callbackPinHomeExecutor) Execute(
 }
 func (e *callbackPinHomeExecutor) ExecuteStream(
 	_ context.Context,
-	_ *Auth,
+	auth *Auth,
 	_ cliproxyexecutor.Request,
 	opts cliproxyexecutor.Options,
 ) (*cliproxyexecutor.StreamResult, error) {
+	if id := opts.Metadata[cliproxyexecutor.SelectedAuthMetadataKey]; id != auth.ID {
+		return nil, fmt.Errorf("execution metadata selected %v, want %s", id, auth.ID)
+	}
 	if e.calls.Add(1) == 2 {
 		return nil, errSelectedAuthCallbackFailure
 	}
@@ -101,6 +105,14 @@ func TestHomeSelectedAuthCallbackPinsFirstHandlerSelectionAndCleansFailure(t *te
 			cliproxyexecutor.SelectedAuthCallbackMetadataKey: func(authID string) {
 				_, callbackSawRuntimeAuth = manager.GetExecutionSessionAuthByID(executor.session, authID)
 			},
+		},
+		RequestAfterAuthInterceptor: func(
+			_ context.Context, req cliproxyexecutor.RequestAfterAuthInterceptRequest,
+		) cliproxyexecutor.RequestAfterAuthInterceptResponse {
+			req.Options.Metadata[cliproxyexecutor.SelectedAuthMetadataKey] = "unselected"
+			return cliproxyexecutor.RequestAfterAuthInterceptResponse{
+				Handled: true, Request: req.Request, Options: req.Options,
+			}
 		},
 	}
 	result, errExecute := manager.ExecuteStream(

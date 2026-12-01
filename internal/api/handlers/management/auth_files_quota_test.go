@@ -7,6 +7,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -14,6 +16,7 @@ import (
 
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/config"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/pluginhost"
+	"github.com/Pyrokine/CLIProxyAPI/v6/internal/quota"
 	coreauth "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/auth"
 	"github.com/Pyrokine/CLIProxyAPI/v6/sdk/pluginapi"
 	"github.com/gin-gonic/gin"
@@ -68,6 +71,15 @@ func (h *managementQuotaHost) QuotaProviders(context.Context) []pluginhost.Regis
 			SupportedProviders: []string{h.provider},
 			SupportsReset:      h.supportsReset,
 		},
+	}
+}
+
+func (h *managementQuotaHost) QuotaPluginSelector(ctx context.Context) func(string) string {
+	return func(provider string) string {
+		if h.HasQuotaProviderContext(ctx, provider) {
+			return h.pluginID
+		}
+		return ""
 	}
 }
 
@@ -446,7 +458,8 @@ func TestListAuthFilesAdvertisesQuotaWithoutExposingProbeConfiguration(t *testin
 		}
 	}
 	if byName["plugin.json"]["supports_quota"] != true ||
-		byName["plugin.json"]["quota_provider"] != "quota-provider" {
+		byName["plugin.json"]["quota_provider"] != "quota-provider" ||
+		byName["plugin.json"]["quota_plugin_id"] != "quota-plugin" {
 		t.Fatalf("plugin file = %#v", byName["plugin.json"])
 	}
 	if byName["probe.json"]["supports_quota"] != true || byName["probe.json"]["quota_provider"] != nil {
@@ -454,6 +467,143 @@ func TestListAuthFilesAdvertisesQuotaWithoutExposingProbeConfiguration(t *testin
 	}
 	if byName["plain.json"]["supports_quota"] != nil {
 		t.Fatalf("plain file = %#v", byName["plain.json"])
+	}
+}
+
+func TestCredentialQuotaListAndReadOnlyDispatchAgree(t *testing.T) {
+	const pluginID = "fixture-copilot"
+	authDir := t.TempDir()
+	path := filepath.Join(authDir, "same.json")
+	if err := os.WriteFile(path, []byte(`{"type":"copilot","disabled":true}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	manager := coreauth.NewManager(nil, nil, nil)
+	for _, auth := range []*coreauth.Auth{
+		{
+			ID: "first", Index: "index-first", FileName: "same.json", Provider: "copilot",
+			Attributes: map[string]string{"runtime_only": "true"},
+		},
+		{
+			ID: "second", Index: "index-second", FileName: "same.json", Provider: "copilot",
+			Attributes: map[string]string{"runtime_only": "true"},
+		},
+		{
+			ID: "disabled", Index: "index-disabled", FileName: "same.json", Provider: "copilot", Disabled: true,
+			Attributes: map[string]string{"path": path},
+		},
+		{
+			ID: "builtin", Index: "index-builtin", FileName: "native.json", Provider: "claude",
+			Attributes: map[string]string{"runtime_only": "true"},
+		},
+		{
+			ID: "probe", Index: "index-probe", FileName: "probe.json", Provider: "custom",
+			Attributes: map[string]string{"runtime_only": "true"},
+			Metadata:   map[string]any{pluginapi.QuotaProbeMetadataKey: map[string]any{"url": "not-a-url"}},
+		},
+	} {
+		if _, err := manager.Register(context.Background(), auth); err != nil {
+			t.Fatalf("register %s: %v", auth.ID, err)
+		}
+	}
+	host := &managementQuotaHost{
+		pluginID: pluginID, provider: "copilot", fetchResponse: validQuotaResponse(), fetchHandled: true,
+	}
+	handler := NewHandlerWithoutConfigFilePath(&config.Config{AuthDir: authDir}, manager)
+	handler.pluginHost = host
+	nativeCalls := 0
+	scheduler := quota.NewSchedulerWithResult(
+		quota.Config{}, func(_ context.Context, entry *quota.Entry) (quota.FetchResult, error) {
+			nativeCalls++
+			if entry.AuthIndex != "index-first" || entry.Type != quota.TypeCopilot {
+				t.Fatalf("wrong native credential: %s %s", entry.AuthIndex, entry.Type)
+			}
+			return quota.FetchResult{Data: json.RawMessage(`{"native":true}`)}, nil
+		},
+	)
+	scheduler.RegisterBinding("same.json", quota.TypeCopilot, "index-first", "fixture-revision")
+	handler.SetQuotaScheduler(scheduler)
+	router := gin.New()
+	routes := router.Group("/v0/management")
+	routes.GET("/auth-files", handler.ListAuthFiles)
+	routes.POST("/quota/fetch", handler.FetchCredentialQuota)
+	routes.POST("/plugins/:id/quota", handler.FetchPluginQuota)
+	request := func(method, endpoint, body string, want int) string {
+		t.Helper()
+		req := httptest.NewRequest(method, "/v0/management"+endpoint, strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		if rec.Code != want {
+			t.Fatalf("%s %s: status=%d want=%d body=%s", method, endpoint, rec.Code, want, rec.Body)
+		}
+		return rec.Body.String()
+	}
+	fetch := func(endpoint, index string, want int) string {
+		t.Helper()
+		return request(http.MethodPost, endpoint, `{"auth_index":"`+index+`"}`, want)
+	}
+	list := func() map[string]map[string]any {
+		t.Helper()
+		var reply struct{ Files []map[string]any }
+		if err := json.Unmarshal(
+			[]byte(request(http.MethodGet, "/auth-files", "", http.StatusOK)), &reply,
+		); err != nil {
+			t.Fatal(err)
+		}
+		rows := make(map[string]map[string]any, len(reply.Files))
+		for _, row := range reply.Files {
+			rows[row["auth_index"].(string)] = row
+		}
+		return rows
+	}
+	rows := list()
+	if len(rows) != 5 || host.fetchCalls != 0 || nativeCalls != 0 || host.resetCalls != 0 {
+		t.Fatalf(
+			"unexpected list result or quota calls: %d rows, %d plugin, %d native, %d reset", len(rows),
+			host.fetchCalls, nativeCalls, host.resetCalls,
+		)
+	}
+	for _, index := range []string{"index-first", "index-second"} {
+		row := rows[index]
+		if row["name"] != "same.json" || row["quota_provider"] != "copilot" || row["quota_plugin_id"] != pluginID {
+			t.Fatalf("list row %s = %#v", index, row)
+		}
+		fetch("/plugins/"+row["quota_plugin_id"].(string)+"/quota", index, http.StatusOK)
+		if host.lastFetch.AuthIndex != index || host.lastFetch.Provider != "copilot" {
+			t.Fatalf(
+				"read dispatched to %s/%s, want %s/copilot", host.lastFetch.AuthIndex, host.lastFetch.Provider, index,
+			)
+		}
+	}
+	for _, index := range []string{"index-disabled", "index-builtin", "index-probe"} {
+		if rows[index]["quota_plugin_id"] != nil {
+			t.Fatalf("unexpected plugin for %s: %#v", index, rows[index])
+		}
+	}
+	if rows["index-probe"]["supports_quota"] != true || rows["index-probe"]["quota_probe"] != nil {
+		t.Fatalf("legacy declarative probe row = %#v", rows["index-probe"])
+	}
+	if row := rows["index-disabled"]; row["supports_quota"] != true || row["disabled"] != true {
+		t.Fatalf("disabled row lost legacy capability: %#v", row)
+	}
+	fetch("/quota/fetch", "index-first", http.StatusOK)
+	fetch("/quota/fetch", "index-disabled", http.StatusOK)
+	if host.fetchCalls != 4 || nativeCalls != 0 || host.resetCalls != 0 {
+		t.Fatalf("before plugin removal: %d plugin, %d native, %d reset", host.fetchCalls, nativeCalls, host.resetCalls)
+	}
+	handler.pluginHost = nil
+	if row := list()["index-first"]; row["quota_plugin_id"] != nil || row["supports_quota"] != nil {
+		t.Fatalf("removed plugin still advertised: %#v", row)
+	}
+	for _, index := range []string{"index-first", "index-probe"} {
+		reply := fetch("/plugins/"+pluginID+"/quota", index, http.StatusNotFound)
+		if !strings.Contains(reply, "quota_provider_not_found") {
+			t.Fatalf("unavailable plugin response = %s", reply)
+		}
+	}
+	reply := fetch("/quota/fetch", "index-first", http.StatusOK)
+	if reply != `{"data":{"native":true}}` || nativeCalls != 1 {
+		t.Fatalf("legacy native response = %s, calls = %d", reply, nativeCalls)
 	}
 }
 

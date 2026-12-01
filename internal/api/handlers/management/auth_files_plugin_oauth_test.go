@@ -5,10 +5,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -16,6 +20,8 @@ import (
 
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/config"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/pluginhost"
+	"github.com/Pyrokine/CLIProxyAPI/v6/internal/watcher/synthesizer"
+	sdkAuth "github.com/Pyrokine/CLIProxyAPI/v6/sdk/auth"
 	coreauth "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/auth"
 	"github.com/Pyrokine/CLIProxyAPI/v6/sdk/pluginapi"
 	"github.com/gin-gonic/gin"
@@ -229,6 +235,259 @@ func TestServePluginAuthURLPreservesQueryMetadataAndSessionNonce(t *testing.T) {
 	}
 }
 
+func TestPluginOAuthPortalPersistsRegisteredCredentialProvider(t *testing.T) {
+	if runtime.GOOS != "linux" || pluginhost.SupportPluginHeaderValue() != "1" {
+		t.Skip("fixture requires the Linux native plugin loader")
+	}
+	compiler, err := exec.LookPath("cc")
+	if err != nil {
+		t.Skip("C compiler unavailable")
+	}
+	isolateDevinOAuthSessions(t)
+	const portal = "claude"
+	const startPath = "/v0/management/oauth/start"
+	const callbackRoute = "/v0/management/oauth-callback"
+	pluginDir, authDir := t.TempDir(), t.TempDir()
+	const code = `#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+#include <unistd.h>
+typedef struct { void *data; size_t size; } buffer;
+typedef struct {
+    uint32_t version;
+    int (*call)(const char *, const uint8_t *, size_t, buffer *);
+    void (*release)(void *, size_t);
+    void (*shutdown)(void);
+} abi;
+static int invoke(const char *method, const uint8_t *in, size_t size, buffer *out) {
+    const char *json = "{\"ok\":true,\"result\":{}}";
+    if (strcmp(method, "plugin.register") == 0) {
+        json = "{\"ok\":true,\"result\":{\"schema_version\":10,\"metadata\":{\"Name\":\"Synthetic ` +
+		`OAuth portal\",\"Version\":\"1.0.0\",\"Author\":\"fixture\",\"GitHubRepository\":\"https://` +
+		`fixture.invalid/portal\"},\"capabilities\":{\"auth_provider\":true}}}";
+    } else if (strcmp(method, "auth.identifier") == 0) {
+        json = %s;
+    } else if (strcmp(method, "auth.parse") == 0) {
+        json = %s;
+    } else if (strcmp(method, "auth.login.start") == 0) {
+        json = %s;
+    } else if (strcmp(method, "auth.login.poll") == 0) {
+        json = access(%s, F_OK) == 0 && unlink(%s) == 0 ? %s : "{\"ok\":true,\"result\":{\"Status\":\"pending\"}}";
+    }
+    out->data = (void *)json; out->size = strlen(json); return 0;
+}
+static void release(void *ptr, size_t len) {}
+int cliproxy_plugin_init(const void *host, abi *out) {
+    out->version = 1; out->call = invoke; out->release = release; out->shutdown = 0; return 0;
+}`
+	callbackPath := func(id string) string {
+		return filepath.Join(authDir, ".oauth-"+portal+"-"+id+".oauth")
+	}
+	readyPath := func(id string) string { return filepath.Join(authDir, id+".ready") }
+	cfg := &config.Config{
+		AuthDir: authDir, Port: 8317, Plugins: config.PluginsConfig{
+			Enabled: true, Dir: pluginDir, Configs: make(map[string]config.PluginInstanceConfig),
+		},
+	}
+	for index, id := range []string{"fixture-alpha", "fixture-beta"} {
+		// Both binaries advertise the same login portal and a distinct stored credential type.
+		declaration := fmt.Sprintf(
+			`{"ok":true,"result":{"identifier":"other-portal","identifiers":[%q],"credential_providers":[%q]}}`, portal,
+			id+"-data",
+		)
+		parse := fmt.Sprintf(
+			(`{"ok":true,"result":{"Handled":true,"Auth":{"Provider":%q,"Metadata":{` +
+				`"plugin_oauth_portal":"plugin-reported"}}}}`),
+			id+"-data",
+		)
+		start := fmt.Sprintf(
+			`{"ok":true,"result":{"Provider":%q,"State":%q,"URL":"https://fixture.invalid/login"}}`, portal, id,
+		)
+		success := fmt.Sprintf(
+			`{"ok":true,"result":{"Status":"success","Auth":{"Provider":%q,"FileName":%q}}}`, id+"-data", id+".json",
+		)
+		cmd := exec.CommandContext(
+			t.Context(), compiler, "-shared", "-fPIC", "-x", "c", "-", "-o", filepath.Join(pluginDir, id+".so"),
+		)
+		cmd.Stdin = strings.NewReader(
+			fmt.Sprintf(
+				code, strconv.Quote(declaration), strconv.Quote(parse), strconv.Quote(start),
+				strconv.Quote(readyPath(id)), strconv.Quote(callbackPath(id)), strconv.Quote(success),
+			),
+		)
+		if output, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("compile synthetic OAuth fixture: %v: %s", err, output)
+		}
+		cfg.Plugins.Configs[id] = pluginConfigFromYAML(t, fmt.Sprintf("enabled: true\npriority: %d\n", 20-index))
+	}
+	host := pluginhost.New()
+	t.Cleanup(
+		func() {
+			if err := host.ShutdownAllContext(context.Background()); err != nil {
+				t.Error(err)
+			}
+		},
+	)
+	if err := host.ApplyConfig(t.Context(), cfg); err != nil {
+		t.Fatal(err)
+	}
+	if fallback, handled, err := host.StartLogin(
+		t.Context(), portal, "https://fixture.invalid/callback",
+	); err != nil || !handled || fallback.State != "fixture-alpha" {
+		t.Fatalf("default plugin route: %+v, handled=%t, err=%v", fallback, handled, err)
+	}
+	store := sdkAuth.NewFileTokenStore()
+	manager := coreauth.NewManager(store, nil, nil)
+	h := &Handler{cfg: cfg, pluginHost: host, tokenStore: store, authManager: manager}
+	engine := pluginMutationEngine(t, h)
+	engine.POST(startPath, h.StartOAuth)
+	engine.GET("/v0/management/plugins", h.ListPlugins)
+	request := func(method, path, body, nonce string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, path, strings.NewReader(body))
+		req.RemoteAddr = "127.0.0.1:12345"
+		req.Header.Set("Content-Type", "application/json")
+		if nonce != "" {
+			req.Header.Set(oauthNonceHeader, nonce)
+		}
+		out := httptest.NewRecorder()
+		engine.ServeHTTP(out, req)
+		return out
+	}
+	listed := request(http.MethodGet, "/v0/management/plugins", "", "")
+	var listing pluginListResponse
+	if err := json.Unmarshal(
+		listed.Body.Bytes(), &listing,
+	); err != nil || listed.Code != http.StatusOK || !listing.OAuthPluginSelection || len(listing.Plugins) != 2 {
+		t.Fatalf("plugin selection capability: %d %+v (%v)", listed.Code, listing, err)
+	}
+	for _, plugin := range listing.Plugins {
+		if len(plugin.OAuthProviderEntries) != 2 || plugin.OAuthProviderEntries[1].Identifier != portal {
+			t.Fatalf("portal declaration missing: %+v", plugin)
+		}
+	}
+	for _, invalid := range []struct {
+		id, provider string
+		code         int
+	}{
+		{"null", portal, http.StatusBadRequest},
+		{`"missing-plugin"`, portal, http.StatusConflict},
+		{`"fixture-beta"`, "unknown-portal", http.StatusConflict},
+	} {
+		out := request(
+			http.MethodPost, startPath,
+			fmt.Sprintf(`{"plugin_id":%s,"provider":%q,"nonce":"invalid-nonce"}`, invalid.id, invalid.provider), "",
+		)
+		if out.Code != invalid.code {
+			t.Fatalf("invalid plugin selection: %d %s", out.Code, out.Body)
+		}
+	}
+	start := func(id string) {
+		t.Helper()
+		out := request(
+			http.MethodPost, startPath,
+			fmt.Sprintf(`{"plugin_id":%q,"provider":%q,"nonce":"fixture-nonce"}`, id, portal), "fixture-nonce",
+		)
+		var result struct{ State string }
+		if err := json.Unmarshal(
+			out.Body.Bytes(), &result,
+		); err != nil || out.Code != http.StatusOK || result.State != id {
+			t.Fatalf("explicit portal start: %d %s", out.Code, out.Body)
+		}
+		session, ok := oauthSessions.get(id)
+		if !ok || session.Source != oauthSessionSourcePlugin || session.Provider != portal ||
+			session.pluginLogin == nil {
+			t.Fatalf("selected plugin session was not bound: %+v", session)
+		}
+	}
+	callback := func(id, provider, nonce string, status int) {
+		t.Helper()
+		out := request(
+			http.MethodPost, callbackRoute,
+			fmt.Sprintf(`{"provider":%q,"state":%q,"code":"fixture-code"}`, provider, id), nonce,
+		)
+		if out.Code != status {
+			t.Fatalf("plugin callback: %d %s, want %d", out.Code, out.Body, status)
+		}
+	}
+	start("fixture-beta")
+	callback("fixture-beta", "anthropic", "fixture-nonce", http.StatusBadRequest)
+	callback("fixture-beta", portal, "different-nonce", http.StatusForbidden)
+	callback("fixture-beta", portal, "fixture-nonce", http.StatusOK)
+	if err := os.WriteFile(readyPath("fixture-beta"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if terminal := waitPluginOAuthTerminal(
+		t, oauthSessions, "fixture-beta",
+	); !terminal.Completed || terminal.pluginLogin != nil {
+		t.Fatalf("selected plugin did not complete: %+v", terminal)
+	}
+	path := filepath.Join(authDir, "fixture-beta.json")
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var metadata map[string]any
+	if err := json.Unmarshal(data, &metadata); err != nil {
+		t.Fatal(err)
+	}
+	if metadata["type"] != "fixture-beta-data" || metadata["plugin_oauth_portal"] != portal {
+		t.Fatalf("wrong provider or portal in saved credential: %#v", metadata)
+	}
+	record, ok := manager.GetByID("fixture-beta.json")
+	if !ok || record.Provider != "fixture-beta-data" || record.Attributes[coreauth.AttributePath] != path {
+		t.Fatalf("unexpected registered auth: %+v", record)
+	}
+
+	reopened := sdkAuth.NewFileTokenStore()
+	reopened.SetBaseDir(authDir)
+	reloaded, err := reopened.List(sdkAuth.WithPluginAuthParser(t.Context(), host))
+	if err != nil || len(reloaded) != 1 || reloaded[0].ID != record.ID ||
+		reloaded[0].Provider != record.Provider || reloaded[0].Metadata["plugin_oauth_portal"] != portal {
+		t.Fatalf("file store did not reload the persisted identity: %+v (%v)", reloaded, err)
+	}
+	if entry := h.buildAuthFileEntry(reloaded[0]); entry["oauth_provider"] != portal ||
+		entry["provider"] != record.Provider {
+		t.Fatal("credential readback did not distinguish the actual OAuth portal from the credential provider")
+	}
+	observed, err := synthesizer.NewFileSynthesizer().Synthesize(
+		&synthesizer.SynthesisContext{
+			Context: t.Context(), Config: cfg, AuthDir: authDir, Now: time.Now(), PluginAuthParser: host,
+		},
+	)
+	if err != nil || len(observed) != 1 || observed[0].ID != record.ID ||
+		observed[0].Provider != record.Provider || observed[0].Metadata["plugin_oauth_portal"] != portal {
+		t.Fatalf("file watcher did not reload the persisted identity: %+v (%v)", observed, err)
+	}
+
+	start("fixture-alpha")
+	if !host.UnloadPlugin("fixture-alpha") || !host.HasAuthProvider(portal) {
+		t.Fatal("the original owner should retire while the other login portal stays active")
+	}
+	callback("fixture-alpha", portal, "fixture-nonce", http.StatusConflict)
+	if terminal := waitPluginOAuthTerminal(
+		t, oauthSessions, "fixture-alpha",
+	); terminal.Completed || terminal.Status != "Authentication provider unavailable" {
+		t.Fatalf("retired plugin did not stop its own login: %+v", terminal)
+	}
+	for _, path := range []string{callbackPath("fixture-alpha"), filepath.Join(authDir, "fixture-alpha.json")} {
+		if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("retired OAuth flow published %s: %v", filepath.Base(path), err)
+		}
+	}
+}
+
+func TestPluginOAuthLegacyHostRejectsDifferentCredentialProvider(t *testing.T) {
+	host := &managementPluginOAuthHost{provider: "legacy-login"}
+	response := pluginapi.AuthLoginPollResponse{
+		Auth: pluginapi.AuthData{
+			Provider: "other-provider", FileName: "fixture-auth.json",
+		},
+	}
+	if records, err := pluginLoginPollRecords(host, host.provider, response, nil); err == nil || len(records) != 0 {
+		t.Fatalf("legacy host accepted a different provider: %v", err)
+	}
+}
+
 func TestPluginOAuthPollPersistsMultipleRecordsOnce(t *testing.T) {
 	previousSessions := oauthSessions
 	oauthSessions = newOAuthSessionStore(time.Minute)
@@ -351,7 +610,7 @@ func TestPluginLoginPollAuthsExpandsMultipleAuths(t *testing.T) {
 	} {
 		t.Run(
 			tc.name, func(t *testing.T) {
-				records, err := pluginLoginPollRecords(host, "gemini-cli", tc.response)
+				records, err := pluginLoginPollRecords(host, "gemini-cli", tc.response, nil)
 				if tc.want == 0 {
 					if err == nil || len(records) != 0 {
 						t.Fatalf("empty login records = %#v, error = %v", records, err)

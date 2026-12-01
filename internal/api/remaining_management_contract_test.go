@@ -58,7 +58,8 @@ func TestFusionRegisteredManagementIdentityAndCapabilities(t *testing.T) {
 	}
 	version := request(http.MethodGet, versionPath, token)
 	for _, field := range []string{
-		"plugins", "management_session_ttl", "payload_replace", "deployment_config_settings", "tls_handshake_timeout", "claude_native_tool_search_override", "vertex_openapi", "oauth_targeted_relogin", "oauth_session_proxy",
+		"plugins", "payload_replace", "credential_connection_pool", "deployment_config_settings",
+		"claude_native_tool_search_override", "vertex_openapi", "oauth_targeted_relogin", "oauth_session_proxy",
 	} {
 		if version.Code != http.StatusOK || gjson.Get(version.Body.String(), "features."+field).Type != gjson.True {
 			t.Fatalf("version omitted enabled feature %s: %d", field, version.Code)

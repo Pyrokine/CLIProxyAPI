@@ -3404,6 +3404,89 @@ func TestQuotaProviderPluginIDFallbackDoesNotRequireIdentifier(t *testing.T) {
 	}
 }
 
+func TestQuotaPluginSelectorMatchesReadOnlyDispatch(t *testing.T) {
+	ctx := context.Background()
+	describeCalls := make(map[string]int)
+	fetchCalls := 0
+	plugin := func(id, identifier string, priority int, supported ...string) capabilityRecord {
+		return capabilityRecord{
+			id: id, priority: priority,
+			plugin: pluginapi.Plugin{
+				Capabilities: pluginapi.Capabilities{
+					QuotaProvider: quotaProviderStub{
+						identifier: identifier,
+						describe: func(
+							context.Context,
+							pluginapi.QuotaDescribeRequest,
+						) (pluginapi.QuotaDescribeResponse, error) {
+							describeCalls[id]++
+							return pluginapi.QuotaDescribeResponse{SupportedProviders: supported}, nil
+						},
+						fetch: func(_ context.Context, req pluginapi.QuotaFetchRequest) (
+							pluginapi.QuotaFetchResponse,
+							error,
+						) {
+							fetchCalls++
+							return pluginapi.QuotaFetchResponse{
+								Subscription: &pluginapi.QuotaSubscription{Plan: id + "/" + req.AuthIndex},
+							}, nil
+						},
+					},
+				},
+			},
+		}
+	}
+	described := plugin("fixture-described", "descriptor", 30, "copilot", "shared", "also-shared")
+	direct := plugin("fixture-direct", "copilot", 20)
+	direct.plugin.Capabilities.AuthProvider = fakeAuthProvider{identifier: "auth-alias"}
+	other := plugin("fixture-other", "copilot", 10, "shared")
+	host := newHostWithRecords(described, direct, other)
+	selectPlugin := host.QuotaPluginSelector(ctx)
+	cases := []struct{ provider, pluginID string }{
+		{" Copilot ", "fixture-direct"}, {"auth-alias", "fixture-direct"},
+		{"fixture-direct", "fixture-direct"}, {"shared", "fixture-described"},
+		{"also-shared", "fixture-described"}, {"missing", ""}, {"shared", "fixture-described"},
+	}
+	for _, tc := range cases {
+		if got := selectPlugin(tc.provider); got != tc.pluginID {
+			t.Fatalf("plugin for %q = %q, want %q", tc.provider, got, tc.pluginID)
+		}
+	}
+	if fetchCalls != 0 || !reflect.DeepEqual(
+		describeCalls, map[string]int{
+			"fixture-direct": 1, "fixture-described": 1, "fixture-other": 1,
+		},
+	) {
+		t.Fatalf("listing called fetch %d times or repeated describe: %v", fetchCalls, describeCalls)
+	}
+	for _, tc := range cases {
+		req := pluginapi.QuotaFetchRequest{Provider: tc.provider, AuthIndex: "fixture-index"}
+		response, handled, err := host.FetchQuota(ctx, req)
+		if tc.pluginID == "" {
+			if handled || err != nil {
+				t.Fatalf("missing provider: handled=%v err=%v", handled, err)
+			}
+			continue
+		}
+		if !handled || err != nil || response.Subscription == nil ||
+			response.Subscription.Plan != tc.pluginID+"/fixture-index" {
+			t.Fatalf("legacy fetch for %q: response=%#v handled=%v err=%v", tc.provider, response, handled, err)
+		}
+	}
+	host.fused["fixture-direct"] = "synthetic unavailable plugin"
+	if got := host.QuotaPluginSelector(ctx)("copilot"); got != "fixture-other" {
+		t.Fatalf("plugin after fusion = %q, want fixture-other", got)
+	}
+	req := pluginapi.QuotaFetchRequest{Provider: "copilot", AuthIndex: "fixture-index"}
+	if _, handled, err := host.FetchQuotaByPlugin(ctx, "fixture-direct", req); handled || err != nil {
+		t.Fatalf("unavailable explicit fetch: handled=%v err=%v", handled, err)
+	}
+	if response, handled, err := host.FetchQuota(ctx, req); !handled || err != nil || response.Subscription == nil ||
+		response.Subscription.Plan != "fixture-other/fixture-index" {
+		t.Fatalf("fallback fetch: response=%#v handled=%v err=%v", response, handled, err)
+	}
+}
+
 func TestQuotaProviderRPCContract(t *testing.T) {
 	plugin := validTestPlugin("rpc-quota")
 	plugin.Capabilities.QuotaProvider = quotaProviderStub{identifier: "rpc-quota"}
@@ -4391,8 +4474,10 @@ func TestUsageAdapterPropagatesServiceTiers(t *testing.T) {
 		{
 			name: "top level response tier",
 			record: coreusage.Record{
-				RequestServiceTier:  "flex",
-				ResponseServiceTier: "priority",
+				RequestServiceTier:   "flex",
+				RequestedServiceTier: "auto",
+				SentServiceTier:      " flex ",
+				ResponseServiceTier:  "priority",
 				Detail: coreusage.Detail{
 					TotalTokens:         1,
 					ResponseServiceTier: "default",
@@ -4450,6 +4535,14 @@ func TestUsageAdapterPropagatesServiceTiers(t *testing.T) {
 						tt.wantRequest,
 						tt.wantRequest,
 						tt.wantResponse,
+					)
+				}
+				if captured.RequestedServiceTier != strings.TrimSpace(tt.record.RequestedServiceTier) ||
+					captured.SentServiceTier != strings.TrimSpace(tt.record.SentServiceTier) ||
+					captured.EffectiveServiceTier != tt.wantResponse {
+					t.Fatalf(
+						"usage tier observations = (%q, %q, %q)", captured.RequestedServiceTier,
+						captured.SentServiceTier, captured.EffectiveServiceTier,
 					)
 				}
 				if captured.Detail.ResponseServiceTier != tt.wantResponse {

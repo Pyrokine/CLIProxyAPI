@@ -203,7 +203,19 @@ func (c *hostHTTPClient) doHTTP(
 	if client == nil {
 		client = &http.Client{}
 	}
-	resp, errDo := client.Do(httpReq)
+	boundedClient := *client
+	boundedClient.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if client.CheckRedirect != nil {
+			if err := client.CheckRedirect(req, via); err != nil {
+				return err
+			}
+		} else if len(via) >= 10 {
+			return errors.New("stopped after 10 redirects")
+		}
+		stripPluginRedirectCredentials(req, via)
+		return nil
+	}
+	resp, errDo := boundedClient.Do(httpReq)
 	if errDo != nil {
 		if cleanup != nil {
 			cleanup()
@@ -211,6 +223,50 @@ func (c *hostHTTPClient) doHTTP(
 		return nil, cfg, nil, fmt.Errorf("execute host http request: %w", errDo)
 	}
 	return resp, cfg, cleanup, nil
+}
+
+func stripPluginRedirectCredentials(req *http.Request, via []*http.Request) {
+	if req == nil || len(via) == 0 || via[0] == nil {
+		return
+	}
+	first := via[0].URL
+	sameOrigin := func(other *url.URL) bool {
+		if first == nil || other == nil || first.Hostname() == "" || other.Hostname() == "" {
+			return false
+		}
+		port := func(addr *url.URL) string {
+			if p := addr.Port(); p != "" {
+				return p
+			}
+			switch strings.ToLower(addr.Scheme) {
+			case "http":
+				return "80"
+			case "https":
+				return "443"
+			}
+			return ""
+		}
+		return strings.EqualFold(first.Scheme, other.Scheme) && strings.EqualFold(
+			first.Hostname(), other.Hostname(),
+		) && port(first) == port(other)
+	}
+	crossed := !sameOrigin(req.URL)
+	for _, prior := range via[1:] {
+		crossed = crossed || prior == nil || !sameOrigin(prior.URL)
+	}
+	if !crossed {
+		return
+	}
+	for key := range req.Header {
+		name := strings.ToLower(strings.TrimSpace(key))
+		if util.IsSensitiveFieldName(name) || name == "referer" || name == "cookie2" || name == "www-authenticate" ||
+			strings.Contains(name, "token") || strings.Contains(name, "secret") || strings.Contains(
+			name, "credential",
+		) ||
+			strings.Contains(name, "api-key") || strings.Contains(name, "api_key") || strings.Contains(name, "apikey") {
+			delete(req.Header, key)
+		}
+	}
 }
 
 func (h *Host) currentRuntimeConfig() *config.Config {

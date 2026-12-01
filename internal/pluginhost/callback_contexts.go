@@ -186,12 +186,18 @@ func (h *Host) resolvePluginCallbackContext(ctx context.Context, callbackID stri
 	if strings.TrimSpace(callbackID) == "" {
 		return ctx, nil
 	}
-	callbackCtx, pluginID, exists := h.activeCallbackContext(callbackID)
-	if !exists {
+	callbackCtx, pluginID, instance, exists := h.lookupCallbackContext(callbackID)
+	if !exists || (instance != nil && instance.closed.Load()) {
 		return nil, fmt.Errorf("host callback ID is not open")
 	}
 	if callerID := hostCallbackPluginIDFromContext(ctx); callerID != "" && callerID != pluginID {
 		return nil, fmt.Errorf("host callback ID does not belong to the calling plugin")
+	}
+	if caller := hostCallbackInstanceFromContext(ctx); caller != nil && instance != nil && caller != instance {
+		return nil, fmt.Errorf("host callback ID does not belong to the calling plugin instance")
+	}
+	if err := callbackCtx.Err(); err != nil {
+		return nil, err
 	}
 	return callbackCtx, nil
 }

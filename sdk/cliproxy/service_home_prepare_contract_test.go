@@ -22,6 +22,7 @@ func TestHomePrepareFailureKeepsCurrentConfiguration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	published := service.cfg
 	t.Cleanup(
 		func() {
 			if err := service.Shutdown(context.Background()); err != nil {
@@ -49,10 +50,10 @@ func TestHomePrepareFailureKeepsCurrentConfiguration(t *testing.T) {
 		},
 	}
 	err = service.applyHomeOverlayContext(context.Background(), remote)
-	if err == nil {
-		t.Errorf("invalid store manifest was acknowledged as a successful Home config")
+	if err == nil || !strings.Contains(err.Error(), "failed to prepare home plugins") {
+		t.Errorf("Home plugin preparation did not report the invalid store manifest: %v", err)
 	}
-	if service.cfg != base {
+	if service.cfg != published {
 		t.Errorf("failed Home plugin preparation replaced current config")
 	}
 }

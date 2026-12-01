@@ -44,6 +44,7 @@ Claude Code / Codex / Gemini 官方渠道低至 3.8 / 0.2 / 0.9 折，充值更�
 - 提供 OpenAI、Gemini、Claude 与 Codex 兼容 API
 - 支持已接入提供商的 OAuth 与 API Key 认证，包括 Meta Muse 账户和 Meta Model API Key
 - 支持 Kimi.com、Kimi.ai 设备授权，以及通过 `--devin-login` 登录 Devin 账户
+- 配置已获准的 OAuth 客户端后，可通过 `--copilot-login` 登录 GitHub Copilot，模型取自登录账号的目录
 - 支持多账户路由、轮询选择和提供商前缀
 - 支持流式与非流式响应、函数调用、工具和多模态输入
 - 返回动态 OpenAI 模型元数据，并提供兼容的 Responses 端点

@@ -14,10 +14,12 @@ import (
 	"runtime/debug"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
 
+	"github.com/Pyrokine/CLIProxyAPI/v6/internal/httpwire"
 	internallogging "github.com/Pyrokine/CLIProxyAPI/v6/internal/logging"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/pluginstore"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/registry"
@@ -25,6 +27,7 @@ import (
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/thinking"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/util"
 	sdkaccess "github.com/Pyrokine/CLIProxyAPI/v6/sdk/access"
+	"github.com/Pyrokine/CLIProxyAPI/v6/sdk/api/handlers"
 	coreauth "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/auth"
 	coreexecutor "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/executor"
 	coreusage "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/usage"
@@ -33,6 +36,7 @@ import (
 	sdktranslator "github.com/Pyrokine/CLIProxyAPI/v6/sdk/translator"
 	_ "github.com/Pyrokine/CLIProxyAPI/v6/sdk/translator/builtin"
 	log "github.com/sirupsen/logrus"
+	"github.com/tidwall/gjson"
 )
 
 type registryModelInfo = registry.ModelInfo
@@ -54,6 +58,8 @@ type pluginModelRegistration struct {
 	models      []*registry.ModelInfo
 	outcome     pluginapi.ModelDiscoveryOutcome
 	hasExecutor bool
+	multi       bool
+	additional  []pluginModelRegistration
 }
 
 func normalizedExecutorModelScope(caps pluginapi.Capabilities) pluginapi.ExecutorModelScope {
@@ -191,6 +197,7 @@ func pluginThinkingSupportToRegistryThinkingSupport(
 		Max:            thinking.Max,
 		ZeroAllowed:    thinking.ZeroAllowed,
 		DynamicAllowed: thinking.DynamicAllowed,
+		DisableType:    thinking.DisableType,
 		Levels:         cloneStringSlice(thinking.Levels),
 	}
 }
@@ -233,6 +240,7 @@ func registryThinkingSupportToPluginThinkingSupport(
 		Max:            thinking.Max,
 		ZeroAllowed:    thinking.ZeroAllowed,
 		DynamicAllowed: thinking.DynamicAllowed,
+		DisableType:    thinking.DisableType,
 		Levels:         cloneStringSlice(thinking.Levels),
 	}
 }
@@ -284,6 +292,7 @@ func (h *Host) RegisterModels(ctx context.Context, modelRegistry modelRegistry) 
 		provider string,
 		models []*registry.ModelInfo,
 		outcome pluginapi.ModelDiscoveryOutcome,
+		multi bool,
 	) {
 		provider = strings.ToLower(strings.TrimSpace(provider))
 		models = cloneRegistryModels(models)
@@ -293,16 +302,24 @@ func (h *Host) RegisterModels(ctx context.Context, modelRegistry modelRegistry) 
 		if outcome == "" {
 			outcome = pluginapi.ModelDiscoveryComplete
 		}
-		nextModelRegistrations[record.id] = pluginModelRegistration{
+		previous := nextModelRegistrations[record.id]
+		reg := pluginModelRegistration{
 			pluginID:    record.id,
 			provider:    provider,
 			priority:    record.priority,
 			models:      cloneRegistryModels(models),
 			outcome:     outcome,
-			hasExecutor: record.plugin.Capabilities.Executor != nil,
+			hasExecutor: record.plugin.Capabilities.Executor != nil && previous.provider == "",
+			multi:       multi,
 		}
-		nextProviders[record.id] = provider
-		if record.plugin.Capabilities.Executor == nil {
+		if previous.provider == "" {
+			nextModelRegistrations[record.id] = reg
+			nextProviders[record.id] = provider
+		} else {
+			previous.additional = append(previous.additional, reg)
+			nextModelRegistrations[record.id] = previous
+		}
+		if record.plugin.Capabilities.Executor == nil && !multi {
 			clientID := "plugin:" + record.id + ":" + provider
 			registrations = append(
 				registrations, modelClientRegistration{
@@ -320,7 +337,10 @@ func (h *Host) RegisterModels(ctx context.Context, modelRegistry modelRegistry) 
 		if previous.pluginID == "" || previous.provider == "" || len(previous.models) == 0 {
 			return false
 		}
-		appendRegistration(record, previous.provider, previous.models, previous.outcome)
+		appendRegistration(record, previous.provider, previous.models, previous.outcome, previous.multi)
+		for _, reg := range previous.additional {
+			appendRegistration(record, reg.provider, reg.models, reg.outcome, true)
+		}
 		return true
 	}
 
@@ -330,7 +350,8 @@ func (h *Host) RegisterModels(ctx context.Context, modelRegistry modelRegistry) 
 		if modelProvider == nil && registrar == nil {
 			continue
 		}
-		if !executorScopeAllowsStaticModels(record.plugin.Capabilities) {
+		if record.plugin.SchemaVersion < pluginabi.SchemaVersionMultiProviderModels &&
+			!executorScopeAllowsStaticModels(record.plugin.Capabilities) {
 			continue
 		}
 
@@ -348,8 +369,9 @@ func (h *Host) RegisterModels(ctx context.Context, modelRegistry modelRegistry) 
 					errRegisterModels = errOutcome
 				} else {
 					resp = pluginapi.ModelRegistrationResponse{
-						Provider: modelResp.Provider,
-						Models:   modelResp.Models,
+						Provider:      modelResp.Provider,
+						Models:        modelResp.Models,
+						Registrations: modelResp.Registrations,
 					}
 				}
 			}
@@ -369,34 +391,37 @@ func (h *Host) RegisterModels(ctx context.Context, modelRegistry modelRegistry) 
 			continue
 		}
 
-		provider := strings.ToLower(strings.TrimSpace(resp.Provider))
-		if provider == "" {
-			log.Warnf("pluginhost: model registrar %s returned an empty provider", record.id)
-			preserveRegistration(record)
-			continue
+		multi := record.plugin.SchemaVersion >= pluginabi.SchemaVersionMultiProviderModels &&
+			len(resp.Registrations) > 0
+		sets := resp.Registrations
+		if !multi {
+			sets = []pluginapi.ProviderModels{{Provider: resp.Provider, Models: resp.Models}}
 		}
-		if len(resp.Models) == 0 {
-			if outcome != pluginapi.ModelDiscoveryComplete {
-				preserveRegistration(record)
-			}
-			continue
-		}
-
-		models := make([]*registry.ModelInfo, 0, len(resp.Models))
-		for _, item := range resp.Models {
-			model := pluginModelInfoToRegistryModelInfo(item)
-			if model == nil || strings.TrimSpace(model.ID) == "" {
+		seen := make(map[string]bool, len(sets))
+		for _, set := range sets {
+			provider := normalizeProviderID(set.Provider)
+			if provider == "" || seen[provider] {
+				log.Warnf("pluginhost: model registrar %s returned a missing or repeated provider", record.id)
+				if !multi {
+					preserveRegistration(record)
+				}
 				continue
 			}
-			model.ID = strings.TrimSpace(model.ID)
-			models = append(models, model)
+			seen[provider] = true
+			models := make([]*registry.ModelInfo, 0, len(set.Models))
+			for _, item := range set.Models {
+				if item.ID = strings.TrimSpace(item.ID); item.ID != "" {
+					models = append(models, pluginModelInfoToRegistryModelInfo(item))
+				}
+			}
+			if len(models) == 0 {
+				if !multi && (len(set.Models) != 0 || outcome != pluginapi.ModelDiscoveryComplete) {
+					preserveRegistration(record)
+				}
+				continue
+			}
+			appendRegistration(record, provider, models, outcome, multi)
 		}
-		if len(models) == 0 {
-			log.Warnf("pluginhost: model registrar %s returned no valid models", record.id)
-			preserveRegistration(record)
-			continue
-		}
-		appendRegistration(record, provider, models, outcome)
 	}
 	h.commitModelClients(
 		token,
@@ -429,9 +454,21 @@ func (h *Host) authModelProviderMatches(record capabilityRecord, provider string
 	if caps.ModelProvider == nil || h.isPluginFused(record.id) || !executorScopeAllowsOAuthModels(caps) {
 		return false
 	}
-	if caps.AuthProvider != nil {
-		identifier, ok := h.callAuthProviderIdentifier(record.id, caps.AuthProvider)
-		return ok && normalizeProviderID(identifier) == provider
+	authProviders := recordAuthProviders(record)
+	if len(authProviders) != 0 {
+		return slices.ContainsFunc(
+			authProviders, func(authProvider pluginapi.AuthProvider) bool {
+				return slices.Contains(h.credentialProviderIDs(record, authProvider), provider)
+			},
+		)
+	}
+	registration := h.modelRegistration(record.id)
+	if slices.ContainsFunc(
+		registration.additional, func(additional pluginModelRegistration) bool {
+			return additional.provider == provider
+		},
+	) {
+		return true
 	}
 	candidate := normalizeProviderID(h.modelProvider(record.id))
 	if candidate == "" && caps.Executor != nil {
@@ -646,7 +683,12 @@ func (h *Host) callModelRegistrar(
 			err = fmt.Errorf("model registrar panic: %v", recovered)
 		}
 	}()
-	return registrar.RegisterModels(ctx, pluginapi.ModelRegistrationRequest{Plugin: record.meta})
+	return registrar.RegisterModels(
+		ctx, pluginapi.ModelRegistrationRequest{
+			Plugin:              record.meta,
+			MultiProviderModels: record.plugin.SchemaVersion >= pluginabi.SchemaVersionMultiProviderModels,
+		},
+	)
 }
 
 func (h *Host) callModelProviderStaticModels(
@@ -666,8 +708,9 @@ func (h *Host) callModelProviderStaticModels(
 	}()
 	return provider.StaticModels(
 		ctx, pluginapi.StaticModelRequest{
-			Plugin: record.meta,
-			Host:   h.hostConfigSummary(),
+			Plugin:              record.meta,
+			Host:                h.hostConfigSummary(),
+			MultiProviderModels: record.plugin.SchemaVersion >= pluginabi.SchemaVersionMultiProviderModels,
 		},
 	)
 }
@@ -689,7 +732,7 @@ func (h *Host) callModelsForAuth(
 		}
 	}()
 	return provider.ModelsForAuth(
-		ctx, pluginapi.AuthModelRequest{
+		withPluginAuthModels(ctx, auth), pluginapi.AuthModelRequest{
 			Plugin:       record.meta,
 			AuthID:       auth.ID,
 			AuthProvider: auth.Provider,
@@ -835,6 +878,12 @@ func (h *Host) interceptRequest(
 		Headers: cloneHeader(req.Headers),
 	}
 	currentBody := req.Body
+	before := method == "RequestInterceptor.InterceptRequestBeforeAuth"
+	callerScope := strings.TrimSpace(req.CallerScope)
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	ctx = context.WithValue(ctx, pluginCallerScopeKey{}, callerScope)
 	skipPluginID = strings.TrimSpace(skipPluginID)
 	for _, record := range h.activeRecords() {
 		interceptor := record.plugin.Capabilities.RequestInterceptor
@@ -843,8 +892,26 @@ func (h *Host) interceptRequest(
 		}
 		nextReq := req
 		nextReq.Headers = cloneHeader(current.Headers)
-		nextReq.Body = bytes.Clone(currentBody)
+		caps := record.plugin.Capabilities
+		omitBody := record.plugin.SchemaVersion >= pluginabi.SchemaVersionRequestInterceptorOmitBody &&
+			((before && caps.RequestInterceptorOmitBodyBefore) || (!before && caps.RequestInterceptorOmitBodyAfter))
+		if omitBody {
+			nextReq.Body = nil
+		} else {
+			if len(currentBody) > maxPluginRequestBodyBytes {
+				return pluginBodyTooLargeResponse()
+			}
+			nextReq.Body = bytes.Clone(currentBody)
+		}
+		nextReq.CallerScope = callerScope
 		nextReq.Metadata = cloneInterceptorMetadata(req.Metadata)
+		delete(nextReq.Metadata, pluginapi.CallerScopeMetadataKey)
+		if callerScope != "" {
+			if nextReq.Metadata == nil {
+				nextReq.Metadata = make(map[string]any, 1)
+			}
+			nextReq.Metadata[pluginapi.CallerScopeMetadataKey] = callerScope
+		}
 		if current.Path != "" {
 			if nextReq.Metadata == nil {
 				nextReq.Metadata = make(map[string]any, 1)
@@ -861,6 +928,9 @@ func (h *Host) interceptRequest(
 		); ok {
 			current.Headers = mergeHeaders(current.Headers, resp.Headers, resp.ClearHeaders)
 			if len(resp.Body) > 0 {
+				if len(resp.Body) > maxPluginRequestBodyBytes {
+					return pluginBodyTooLargeResponse()
+				}
 				currentBody = bytes.Clone(resp.Body)
 				current.Body = currentBody
 			}
@@ -869,6 +939,9 @@ func (h *Host) interceptRequest(
 			}
 			if resp.Terminate {
 				current.Terminate = true
+				if !before && strings.EqualFold(strings.TrimSpace(resp.TerminateScope), "credential") {
+					current.TerminateScope = "credential"
+				}
 				current.StatusCode = resp.StatusCode
 				current.ResponseHeaders = cloneHeader(resp.ResponseHeaders)
 				current.ResponseBody = bytes.Clone(resp.ResponseBody)
@@ -1166,6 +1239,10 @@ func (h *Host) RegisterExecutors(manager executorManager, modelRegistry modelPro
 			continue
 		}
 		registration := h.modelRegistration(record.id)
+		if !pluginAllowsStaticPublication(record) {
+			appendModelsForProvider(providerModels, provider, registration.models)
+			continue
+		}
 		if h.providerHasNativeExecutor(manager, provider) {
 			appendModelsForProvider(providerModels, provider, registration.models)
 			continue
@@ -1207,7 +1284,8 @@ func (h *Host) RegisterExecutors(manager executorManager, modelRegistry modelPro
 			continue
 		}
 		registration := h.modelRegistration(record.id)
-		if len(registration.models) > 0 && len(selectedModels[record.id]) == 0 {
+		if pluginAllowsStaticPublication(record) && len(registration.models) > 0 &&
+			len(selectedModels[record.id]) == 0 {
 			continue
 		}
 		if _, seenProvider := seenProviders[provider]; seenProvider {
@@ -1244,6 +1322,15 @@ func (h *Host) RegisterExecutors(manager executorManager, modelRegistry modelPro
 	)
 }
 
+func pluginAllowsStaticPublication(record capabilityRecord) bool {
+	caps := record.plugin.Capabilities
+	if record.plugin.SchemaVersion >= pluginabi.SchemaVersionMultiProviderModels &&
+		len(recordAuthProviders(record)) != 0 {
+		return caps.ExecutorModelScope == pluginapi.ExecutorModelScopeStatic
+	}
+	return executorScopeAllowsStaticModels(caps)
+}
+
 func pluginExecutorModelClientID(pluginID, provider string) string {
 	return "plugin:" + pluginID + ":" + provider + ":executor"
 }
@@ -1268,10 +1355,8 @@ func (h *Host) commitExecutorState(
 		return
 	}
 
-	h.providerModels = make(map[string][]*registryModelInfo, len(providerModels))
-	for provider, models := range providerModels {
-		h.providerModels[provider] = cloneRegistryModels(models)
-	}
+	previousProviders := maps.Clone(h.executorProviders)
+	h.mu.Unlock()
 
 	nextProviders := make(map[string]struct{}, len(registrations))
 	nextProviderOwners := make(map[string]string, len(registrations))
@@ -1294,7 +1379,7 @@ func (h *Host) commitExecutorState(
 		nextProviders[registration.provider] = struct{}{}
 		nextProviderOwners[registration.provider] = registration.adapter.pluginID
 	}
-	for provider := range h.executorProviders {
+	for provider := range previousProviders {
 		if _, retained := nextProviders[provider]; retained {
 			continue
 		}
@@ -1304,6 +1389,13 @@ func (h *Host) commitExecutorState(
 		}
 		manager.UnregisterExecutorIfSame(provider, existing)
 	}
+	h.mu.Lock()
+
+	h.providerModels = make(map[string][]*registryModelInfo, len(providerModels))
+	for provider, models := range providerModels {
+		h.providerModels[provider] = cloneRegistryModels(models)
+	}
+
 	h.executorProviders = nextProviders
 	h.executorProviderOwners = nextProviderOwners
 	h.executorManager = manager
@@ -1357,13 +1449,16 @@ func newExecutorAdapterRegistration(
 			executor:      executor,
 			inputFormats:  normalizeExecutorFormats(record.plugin.Capabilities.ExecutorInputFormats),
 			outputFormats: normalizeExecutorFormats(record.plugin.Capabilities.ExecutorOutputFormats),
+			schemaVersion: record.plugin.SchemaVersion,
 		},
 	}
 }
 
 func executorAdaptersEquivalent(left, right *executorAdapter) bool {
 	if left == nil || right == nil || left.host != right.host || left.pluginID != right.pluginID ||
-		left.provider != right.provider || !pluginExecutorIdentityEqual(left.executor, right.executor) {
+		left.provider != right.provider || left.schemaVersion != right.schemaVersion || !pluginExecutorIdentityEqual(
+		left.executor, right.executor,
+	) {
 		return false
 	}
 	return reflect.DeepEqual(left.inputFormats, right.inputFormats) &&
@@ -1400,6 +1495,10 @@ func (h *Host) snapshotModelRegistrations() []pluginModelRegistration {
 	for _, registration := range h.modelRegistrations {
 		registration.models = cloneRegistryModels(registration.models)
 		registrations = append(registrations, registration)
+		for _, extra := range registration.additional {
+			extra.models = cloneRegistryModels(extra.models)
+			registrations = append(registrations, extra)
+		}
 	}
 	sort.SliceStable(
 		registrations, func(i, j int) bool {
@@ -1420,6 +1519,10 @@ func (h *Host) modelRegistration(pluginID string) pluginModelRegistration {
 	defer h.mu.Unlock()
 	registration := h.modelRegistrations[pluginID]
 	registration.models = cloneRegistryModels(registration.models)
+	registration.additional = slices.Clone(registration.additional)
+	for i := range registration.additional {
+		registration.additional[i].models = cloneRegistryModels(registration.additional[i].models)
+	}
 	return registration
 }
 
@@ -1606,6 +1709,9 @@ func (h *Host) RegisterFrontendAuthProviders() {
 			host:     h,
 			pluginID: record.id,
 			provider: provider,
+			schema:   record.plugin.SchemaVersion,
+			omitBody: record.plugin.Capabilities.FrontendAuthProviderOmitBody ||
+				record.plugin.Capabilities.FrontendAuthOmitBody,
 		}
 		key := strings.TrimSpace(adapter.Identifier())
 		if key == "" {
@@ -1744,6 +1850,10 @@ func (h *Host) refreshUsagePlugins(records []capabilityRecord) {
 		}
 		pluginID := strings.TrimSpace(record.id)
 		key := h.usagePluginKey(pluginID)
+		nextKeys[key] = pluginID
+		if h.usageHolds[pluginID] != nil {
+			continue
+		}
 		retirement := h.usageDispatcher().RegisterNamedWithRetirement(
 			key, &usageAdapter{
 				host:     h,
@@ -1752,7 +1862,6 @@ func (h *Host) refreshUsagePlugins(records []capabilityRecord) {
 			},
 		)
 		h.addUsageRetirementLocked(pluginID, retirement)
-		nextKeys[key] = pluginID
 	}
 	for key, pluginID := range h.usagePluginKeys {
 		if _, ok := nextKeys[key]; !ok {
@@ -1963,10 +2072,34 @@ func (h *Host) isPluginFused(id string) bool {
 	return fused
 }
 
+const maxPluginRequestBodyBytes = 50 << 20
+
+var frontendAuthBodySlots = make(chan struct{}, 2)
+
+type pluginCallerScopeKey struct{}
+
+type frontendAuthBodyLease struct{ refs atomic.Int32 }
+type frontendAuthBodyLeaseKey struct{}
+
+func (l *frontendAuthBodyLease) release() {
+	if l.refs.Add(-1) == 0 {
+		<-frontendAuthBodySlots
+	}
+}
+
+func pluginBodyTooLargeResponse() pluginapi.RequestInterceptResponse {
+	return pluginapi.RequestInterceptResponse{
+		Terminate: true, StatusCode: http.StatusRequestEntityTooLarge,
+		ResponseBody: []byte(`{"error":{"type":"invalid_request_error","message":"Request body too large"}}`),
+	}
+}
+
 type accessAdapter struct {
 	host     *Host
 	pluginID string
 	provider pluginapi.FrontendAuthProvider
+	schema   uint32
+	omitBody bool
 }
 
 func (a *accessAdapter) Identifier() (identifier string) {
@@ -2004,19 +2137,60 @@ func (a *accessAdapter) Authenticate(ctx context.Context, r *http.Request) (
 		}
 	}()
 
-	body, errReadAll := readAndRestoreRequestBody(r)
-	if errReadAll != nil {
-		return nil, sdkaccess.NewInternalAuthError("failed to read plugin auth request body", errReadAll)
+	if r == nil || r.URL == nil {
+		return nil, sdkaccess.NewNotHandledError()
 	}
-	resp, errAuthenticate := a.provider.Authenticate(
-		ctx, pluginapi.FrontendAuthRequest{
-			Method:  r.Method,
-			Path:    r.URL.Path,
-			Headers: cloneHeader(r.Header),
-			Query:   cloneValues(r.URL.Query()),
-			Body:    bytes.Clone(body),
-		},
-	)
+	if ctx == nil {
+		ctx = r.Context()
+	}
+	req := pluginapi.FrontendAuthRequest{
+		Method: r.Method, Path: r.URL.Path, Headers: cloneHeader(r.Header), Query: cloneValues(r.URL.Query()),
+	}
+	negotiated := a.schema >= pluginabi.SchemaVersionFrontendAuthOmitBody
+	if r.Body != nil && r.Body != http.NoBody && !(negotiated && a.omitBody) {
+		select {
+		case frontendAuthBodySlots <- struct{}{}:
+		case <-ctx.Done():
+			return nil, sdkaccess.NewInternalAuthError("plugin auth request canceled", ctx.Err())
+		}
+		lease := &frontendAuthBodyLease{}
+		lease.refs.Store(1)
+		defer lease.release()
+		ctx = context.WithValue(ctx, frontendAuthBodyLeaseKey{}, lease)
+		if err := ctx.Err(); err != nil {
+			return nil, sdkaccess.NewInternalAuthError("plugin auth request canceled", err)
+		}
+		body, err := readAndRestoreRequestBody(r)
+		if err != nil {
+			if _, tooLarge := errors.AsType[*http.MaxBytesError](err); tooLarge {
+				return nil, &sdkaccess.AuthError{
+					Code:    sdkaccess.AuthErrorCodeInternal,
+					Message: "Request body too large", StatusCode: http.StatusRequestEntityTooLarge, Cause: err,
+				}
+			}
+			return nil, sdkaccess.NewInternalAuthError("failed to read plugin auth request body", err)
+		}
+		req.Body = bytes.Clone(body)
+		encoding := strings.Join(r.Header.Values("Content-Encoding"), ",")
+		if negotiated && encoding != "" && !strings.EqualFold(strings.TrimSpace(encoding), "identity") {
+			limit := int64(maxPluginRequestBodyBytes)
+			if configured := httpwire.RequestBodyLimit(r.Context()); configured > 0 {
+				limit = min(configured, limit)
+			}
+			req.DecodedBody, err = handlers.DecodeRequestBodyWithLimit(body, encoding, limit)
+			if err != nil {
+				status := handlers.RequestBodyErrorStatus(err)
+				message := "Invalid encoded request body"
+				if status == http.StatusRequestEntityTooLarge {
+					message = "Request body too large"
+				}
+				return nil, &sdkaccess.AuthError{
+					Code: sdkaccess.AuthErrorCodeInternal, Message: message, StatusCode: status,
+				}
+			}
+		}
+	}
+	resp, errAuthenticate := a.provider.Authenticate(ctx, req)
 	if errAuthenticate != nil || !resp.Authenticated {
 		return nil, sdkaccess.NewNotHandledError()
 	}
@@ -2038,6 +2212,7 @@ type executorAdapter struct {
 	executor      pluginapi.ProviderExecutor
 	inputFormats  []sdktranslator.Format
 	outputFormats []sdktranslator.Format
+	schemaVersion uint32
 }
 
 type executorUsageDelegationKey struct{}
@@ -2094,6 +2269,7 @@ func (a *executorAdapter) prepareExecutorCall(
 	ctx context.Context,
 	req coreexecutor.Request,
 	opts coreexecutor.Options,
+	countTokens bool,
 ) (preparedExecutorCall, error) {
 	inputRequested := executorInputFormat(req, opts)
 	requestedFormat := executorRequestedFormat(req, opts)
@@ -2101,7 +2277,7 @@ func (a *executorAdapter) prepareExecutorCall(
 	if errInput != nil {
 		return preparedExecutorCall{}, errInput
 	}
-	outputFormat, errOutput := a.selectExecutorOutputFormat(requestedFormat, inputFormat, opts.Stream)
+	outputFormat, errOutput := a.selectExecutorOutputFormat(requestedFormat, inputFormat, opts.Stream, countTokens)
 	if errOutput != nil {
 		return preparedExecutorCall{}, errOutput
 	}
@@ -2119,6 +2295,33 @@ func (a *executorAdapter) prepareExecutorCall(
 			return preparedExecutorCall{}, errTranslate
 		}
 		nativeReq.Payload = translated
+	}
+	baseModel := strings.TrimSpace(thinking.ParseSuffix(req.Model).ModelName)
+	modelInfo := registry.LookupModelInfo(baseModel, a.provider)
+	if modelInfo == nil {
+		for _, model := range a.host.ModelsForProvider(a.provider) {
+			if model.ID == baseModel || model.Name == baseModel {
+				modelInfo = model
+				break
+			}
+		}
+	}
+	if json.Valid(nativeReq.Payload) {
+		adjusted, err := thinking.ApplyThinkingWithModelInfoAndSummary(
+			nativeReq.Payload, nativeOpts.OriginalRequest,
+			req.Model, inputRequested.String(), inputFormat.String(), a.provider, modelInfo,
+			thinking.ExtractSummaryConfig(nativeOpts.OriginalRequest, inputRequested.String()),
+		)
+		if err != nil {
+			return preparedExecutorCall{}, coreauth.NewRequestScopedError(err.Error(), http.StatusBadRequest)
+		}
+		requestedModel, _ := opts.Metadata[coreexecutor.RequestedModelMetadataKey].(string)
+		path, _ := opts.Metadata[coreexecutor.RequestPathMetadataKey].(string)
+		nativeReq.Payload = runtimeexecutor.ApplyPluginPayloadRules(
+			a.host.currentRuntimeConfig(), baseModel,
+			inputFormat.String(), inputRequested.String(), adjusted, nativeOpts.OriginalRequest, requestedModel, path,
+			opts.Headers, a.provider,
+		)
 	}
 	nativeReq.Format = outputFormat
 	nativeOpts.SourceFormat = inputFormat
@@ -2186,7 +2389,10 @@ func (a *executorAdapter) selectExecutorInputFormat(
 	return "", fmt.Errorf("plugin executor %s does not support input format %q", a.Identifier(), requested)
 }
 
-func (a *executorAdapter) selectExecutorOutputFormat(requested, inputFormat sdktranslator.Format, stream bool) (
+func (a *executorAdapter) selectExecutorOutputFormat(
+	requested, inputFormat sdktranslator.Format,
+	stream, countTokens bool,
+) (
 	sdktranslator.Format,
 	error,
 ) {
@@ -2196,13 +2402,25 @@ func (a *executorAdapter) selectExecutorOutputFormat(requested, inputFormat sdkt
 	if executorFormatContains(a.outputFormats, requested) {
 		return requested, nil
 	}
+	if countTokens {
+		if executorFormatContains(
+			a.outputFormats, inputFormat,
+		) && sdktranslator.HasTokenCountResponseTransformer(requested, inputFormat) {
+			return inputFormat, nil
+		}
+		for _, format := range a.outputFormats {
+			if sdktranslator.HasTokenCountResponseTransformer(requested, format) {
+				return format, nil
+			}
+		}
+	}
 	if executorFormatContains(a.outputFormats, inputFormat) && a.executorResponseTranslationAvailable(
-		inputFormat, requested, stream,
+		inputFormat, requested, stream && !countTokens,
 	) {
 		return inputFormat, nil
 	}
 	for _, format := range a.outputFormats {
-		if requested == "" || a.executorResponseTranslationAvailable(format, requested, stream) {
+		if requested == "" || a.executorResponseTranslationAvailable(format, requested, stream && !countTokens) {
 			return format, nil
 		}
 	}
@@ -2306,19 +2524,29 @@ func (a *executorAdapter) translateExecutorStreamChunks(
 	go func() {
 		defer close(out)
 		var param any
+		var sawFrame, sawTerminal, sawData bool
 		for {
 			select {
 			case <-ctx.Done():
 				return
 			case chunk, ok := <-in:
 				if !ok {
-					a.emitTranslatedExecutorStreamTail(ctx, prepared, out, &param)
+					if sawData && !sawFrame && !sawTerminal {
+						a.emitTranslatedExecutorStreamTail(ctx, prepared, out, &param)
+					}
 					return
 				}
 				if chunk.Err != nil {
 					_ = sendExecutorPluginStreamChunk(ctx, out, chunk)
 					return
 				}
+				data, framed := executorSSEData(chunk.Payload)
+				sawFrame = sawFrame || framed
+				sawData = sawData || len(chunk.Payload) != 0
+				if !framed {
+					data = chunk.Payload
+				}
+				sawTerminal = sawTerminal || executorStreamTerminal(data)
 				frames := a.translateExecutorStreamPayload(ctx, prepared, chunk.Payload, &param)
 				if errTranslate := sdktranslator.ResponseTranslationError(&param); errTranslate != nil {
 					_ = sendExecutorPluginStreamChunk(
@@ -2355,6 +2583,14 @@ func (a *executorAdapter) translateExecutorStreamPayload(
 	originalRequest := prepared.opts.OriginalRequest
 	if len(originalRequest) == 0 {
 		originalRequest = prepared.req.Payload
+	}
+	if executorNativeStreamResponseTranslatorExists(prepared.outputFormat, prepared.requestedFormat) {
+		if data, framed := executorSSEData(payload); framed {
+			if len(data) == 0 {
+				return nil
+			}
+			payload = append([]byte("data: "), data...)
+		}
 	}
 	translate := func(translationPayload []byte) [][]byte {
 		frames := sdktranslator.TranslateStream(
@@ -2461,7 +2697,7 @@ func (a *executorAdapter) Execute(
 	if a == nil || a.executor == nil || a.host.isPluginFused(a.pluginID) {
 		return coreexecutor.Response{}, fmt.Errorf("plugin executor %s is unavailable", a.Identifier())
 	}
-	ctx, delegatedUsage := withExecutorUsageDelegation(ctx)
+	ctx, delegatedUsage := withExecutorUsageDelegation(internallogging.WithResponseTimingHolder(ctx))
 	var reporter *runtimeexecutor.PluginExecutorUsageReporter
 	var observedUsage coreusage.Detail
 	defer func() {
@@ -2481,17 +2717,18 @@ func (a *executorAdapter) Execute(
 	}
 	reporter = runtimeexecutor.NewPluginExecutorUsageReporter(ctx, a, modelName, auth)
 	ctx = reporter.WithContext(ctx)
-	prepared, errPrepare := a.prepareExecutorCall(ctx, req, opts)
+	prepared, errPrepare := a.prepareExecutorCall(ctx, req, opts, false)
 	if errPrepare != nil {
 		return coreexecutor.Response{}, errPrepare
 	}
 	reporter.SetTranslatedReasoningEffort(prepared.req.Payload, prepared.inputFormat.String())
 	pluginResp, errExecute := a.executor.Execute(
-		ctx, buildExecutorRequest(a.host, a.provider, auth, prepared.req, prepared.opts),
+		withPluginAuthModels(ctx, auth), buildExecutorRequest(a.host, a.provider, auth, prepared.req, prepared.opts),
 	)
 	if errExecute != nil {
 		return coreexecutor.Response{}, errExecute
 	}
+	reporter.ApplyPluginExecutorAttribution(a.pluginID, pluginResp.Attribution)
 	internallogging.MarkFirstResponseByte(ctx)
 	observedUsage = runtimeexecutor.ParsePluginExecutorResponseUsage(
 		prepared.outputFormat.String(),
@@ -2525,7 +2762,7 @@ func (a *executorAdapter) ExecuteStream(
 	if a == nil || a.executor == nil || a.host.isPluginFused(a.pluginID) {
 		return nil, fmt.Errorf("plugin executor %s is unavailable", a.Identifier())
 	}
-	ctx, delegatedUsage := withExecutorUsageDelegation(ctx)
+	ctx, delegatedUsage := withExecutorUsageDelegation(internallogging.WithResponseTimingHolder(ctx))
 	var reporter *runtimeexecutor.PluginExecutorUsageReporter
 	var cancelStream context.CancelFunc
 	defer func() {
@@ -2550,7 +2787,7 @@ func (a *executorAdapter) ExecuteStream(
 	}
 	reporter = runtimeexecutor.NewPluginExecutorUsageReporter(ctx, a, modelName, auth)
 	ctx = reporter.WithContext(ctx)
-	prepared, errPrepare := a.prepareExecutorCall(ctx, req, opts)
+	prepared, errPrepare := a.prepareExecutorCall(ctx, req, opts, false)
 	if errPrepare != nil {
 		return nil, errPrepare
 	}
@@ -2561,12 +2798,14 @@ func (a *executorAdapter) ExecuteStream(
 	}
 	streamCtx, cancelStream := context.WithCancel(ctx)
 	pluginResp, errExecuteStream := a.executor.ExecuteStream(
-		streamCtx, buildExecutorRequest(a.host, a.provider, auth, prepared.req, prepared.opts),
+		withPluginAuthModels(streamCtx, auth),
+		buildExecutorRequest(a.host, a.provider, auth, prepared.req, prepared.opts),
 	)
 	if errExecuteStream != nil {
 		cancelStream()
 		return nil, errExecuteStream
 	}
+	reporter.ApplyPluginExecutorAttribution(a.pluginID, pluginResp.Attribution)
 	return &coreexecutor.StreamResult{
 		Headers: cloneHeader(pluginResp.Headers),
 		Chunks: a.observeAndTranslateExecutorStream(
@@ -2601,17 +2840,13 @@ func (a *executorAdapter) observeAndTranslateExecutorStream(
 	usage := runtimeexecutor.NewPluginExecutorStreamUsage(prepared.outputFormat.String())
 	observedDone := make(chan struct{})
 	var streamErr error
+	in = deframeExecutorStream(
+		observationCtx, in, prepared.outputFormat, a.schemaVersion >= pluginabi.SchemaVersionRequestInterceptorOmitBody,
+	)
 	go func() {
 		defer close(observedDone)
 		defer close(observed)
-		var pending []byte
-		var oversized bool
-		defer func() {
-			if len(pending) > 0 && !oversized {
-				usage.ObserveLine(pending)
-			}
-		}()
-
+		var plainJSON []byte
 		for {
 			select {
 			case <-observationCtx.Done():
@@ -2623,37 +2858,32 @@ func (a *executorAdapter) observeAndTranslateExecutorStream(
 				if chunk.Err != nil {
 					streamErr = chunk.Err
 				} else if len(chunk.Payload) > 0 {
-					internallogging.MarkFirstResponseByte(ctx)
-					payload := chunk.Payload
-					for len(payload) > 0 {
-						end := bytes.IndexByte(payload, '\n')
-						if end < 0 {
-							if !oversized && len(pending)+len(payload) > 64*1024 {
-								pending = nil
-								oversized = true
-								log.Warn("pluginhost: executor stream usage line exceeds 64 KiB; skipping the line")
-							} else if !oversized {
-								pending = append(pending, payload...)
-								if data := bytes.TrimSpace(
-									bytes.TrimPrefix(
-										bytes.TrimSpace(pending), []byte("data:"),
-									),
-								); json.Valid(data) || bytes.Equal(data, []byte("[DONE]")) {
-									usage.ObserveLine(pending)
-									pending = pending[:0]
+					data, framed := executorSSEData(chunk.Payload)
+					if framed {
+						plainJSON = nil
+					} else {
+						data = bytes.TrimSpace(chunk.Payload)
+						if len(plainJSON) != 0 ||
+							(len(data) != 0 && (data[0] == '{' || data[0] == '[') && !json.Valid(data)) {
+							if len(plainJSON)+len(chunk.Payload) > maxPluginSSEEventBytes {
+								plainJSON = nil
+								log.Warn("pluginhost: fragmented usage event exceeds the framing limit")
+							} else {
+								plainJSON = append(plainJSON, chunk.Payload...)
+								if json.Valid(plainJSON) {
+									data, plainJSON = plainJSON, nil
+								} else {
+									data = nil
 								}
 							}
-							break
 						}
-						if !oversized && len(pending)+end <= 64*1024 {
-							pending = append(pending, payload[:end]...)
-							usage.ObserveLine(pending)
-						} else if !oversized {
-							log.Warn("pluginhost: executor stream usage line exceeds 64 KiB; skipping the line")
+					}
+					if len(bytes.TrimSpace(data)) > 0 {
+						internallogging.MarkFirstResponseByte(ctx)
+						usage.ObserveLine(data)
+						if internallogging.GetFirstResponseTokenAt(ctx).IsZero() && executorStreamHasOutput(data) {
+							internallogging.MarkFirstResponseToken(ctx)
 						}
-						pending = pending[:0]
-						oversized = false
-						payload = payload[end+1:]
 					}
 				}
 				select {
@@ -2767,29 +2997,73 @@ func (a *executorAdapter) CountTokens(
 		}
 	}()
 
-	prepared, errPrepare := a.prepareExecutorCall(ctx, req, opts)
+	prepared, errPrepare := a.prepareExecutorCall(ctx, req, opts, true)
 	if errPrepare != nil {
 		return coreexecutor.Response{}, errPrepare
 	}
 	pluginResp, errCountTokens := a.executor.CountTokens(
-		ctx, buildExecutorRequest(a.host, a.provider, auth, prepared.req, prepared.opts),
+		withPluginAuthModels(ctx, auth), buildExecutorRequest(a.host, a.provider, auth, prepared.req, prepared.opts),
 	)
 	if errCountTokens != nil {
 		return coreexecutor.Response{}, errCountTokens
 	}
-	var param any
-	payload := a.translateExecutorResponse(ctx, prepared, pluginResp.Payload, false, &param)
-	if errTranslate := sdktranslator.ResponseTranslationError(&param); errTranslate != nil {
+	var payload []byte
+	count, recognized, valid := pluginExecutorTokenCount(prepared.outputFormat, pluginResp.Payload)
+	countTranslation := prepared.outputFormat != prepared.requestedFormat &&
+		sdktranslator.HasTokenCountResponseTransformer(prepared.requestedFormat, prepared.outputFormat)
+	switch {
+	case recognized && !valid:
 		return coreexecutor.Response{}, coreauth.NewRequestScopedError(
-			errTranslate.Error(),
-			http.StatusBadGateway,
+			"plugin returned an invalid token count", http.StatusBadGateway,
 		)
+	case countTranslation && recognized:
+		payload = sdktranslator.TranslateTokenCount(
+			ctx, prepared.outputFormat, prepared.requestedFormat, count, pluginResp.Payload,
+		)
+	case countTranslation && !a.executorResponseTranslationAvailable(
+		prepared.outputFormat, prepared.requestedFormat, false,
+	):
+		return coreexecutor.Response{}, coreauth.NewRequestScopedError(
+			"plugin response did not contain a token count", http.StatusBadGateway,
+		)
+	default:
+		var param any
+		payload = a.translateExecutorResponse(ctx, prepared, pluginResp.Payload, false, &param)
+		if errTranslate := sdktranslator.ResponseTranslationError(&param); errTranslate != nil {
+			return coreexecutor.Response{}, coreauth.NewRequestScopedError(errTranslate.Error(), http.StatusBadGateway)
+		}
 	}
 	return coreexecutor.Response{
 		Payload:  payload,
 		Metadata: cloneAnyMap(pluginResp.Metadata),
 		Headers:  cloneHeader(pluginResp.Headers),
 	}, nil
+}
+
+func pluginExecutorTokenCount(format sdktranslator.Format, payload []byte) (count int64, recognized, valid bool) {
+	if !gjson.ValidBytes(payload) {
+		return 0, len(bytes.TrimSpace(payload)) != 0, false
+	}
+	for _, output := range []string{"choices", "content", "candidates", "output", "response.output"} {
+		if gjson.GetBytes(payload, output).Exists() {
+			return 0, false, false
+		}
+	}
+	paths := []string{
+		"input_tokens", "usage.prompt_tokens", "response.usage.input_tokens", "total_tokens", "totalTokens",
+	}
+	if format == sdktranslator.FormatGemini || format == sdktranslator.FormatGeminiCLI {
+		paths = []string{"totalTokens", "usageMetadata.promptTokenCount", "input_tokens", "total_tokens"}
+	}
+	for _, path := range paths {
+		value := gjson.GetBytes(payload, path)
+		if !value.Exists() {
+			continue
+		}
+		parsed, err := strconv.ParseInt(value.Raw, 10, 64)
+		return parsed, true, value.Type == gjson.Number && err == nil && parsed >= 0
+	}
+	return 0, false, false
 }
 
 func (a *executorAdapter) HttpRequest(ctx context.Context, auth *coreauth.Auth, req *http.Request) (
@@ -2814,7 +3088,7 @@ func (a *executorAdapter) HttpRequest(ctx context.Context, auth *coreauth.Auth, 
 		return nil, fmt.Errorf("read plugin http request body: %w", errReadAll)
 	}
 	pluginResp, errHTTPRequest := a.executor.HttpRequest(
-		ctx, pluginapi.ExecutorHTTPRequest{
+		withPluginAuthModels(ctx, auth), pluginapi.ExecutorHTTPRequest{
 			AuthID:       authID(auth),
 			AuthProvider: authProvider(auth),
 			Method:       req.Method,
@@ -2900,45 +3174,40 @@ func (a *usageAdapter) HandleUsage(ctx context.Context, record coreusage.Record)
 	}
 	plugin.HandleUsage(
 		ctx, pluginapi.UsageRecord{
-			RequestID:           strings.TrimSpace(record.ExecutionID),
-			TraceID:             traceID,
-			Provider:            record.Provider,
-			BaseURL:             record.BaseURL,
-			ExecutorType:        record.ExecutorType,
-			Model:               record.Model,
-			ResponseModel:       strings.TrimSpace(record.ResponseModel),
-			Stream:              record.Stream,
-			Alias:               record.Alias,
-			APIKey:              record.APIKey,
-			SessionID:           sessionID,
-			ParentSessionID:     parentSessionID,
-			AuthID:              record.AuthID,
-			AuthIndex:           record.AuthIndex,
-			AuthType:            record.AuthType,
-			Source:              record.Source,
-			ReasoningEffort:     record.ReasoningEffort,
-			ServiceTier:         requestServiceTier,
-			RequestServiceTier:  requestServiceTier,
-			ResponseServiceTier: responseServiceTier,
-			Generate:            coreusage.GenerateEnabled(record.Generate),
-			RequestedAt:         record.RequestedAt,
-			Latency:             record.Latency,
-			TTFT:                time.Duration(record.TimeToFirstByteMs) * time.Millisecond,
-			Failed:              record.Failed,
+			RequestID:            strings.TrimSpace(record.ExecutionID),
+			TraceID:              traceID,
+			SelectionID:          strings.TrimSpace(record.SelectionID),
+			Provider:             record.Provider,
+			BaseURL:              record.BaseURL,
+			ExecutorType:         record.ExecutorType,
+			Model:                record.Model,
+			ResponseModel:        strings.TrimSpace(record.ResponseModel),
+			Stream:               record.Stream,
+			Alias:                record.Alias,
+			APIKey:               record.APIKey,
+			SessionID:            sessionID,
+			ParentSessionID:      parentSessionID,
+			AuthID:               record.AuthID,
+			AuthIndex:            record.AuthIndex,
+			AuthType:             record.AuthType,
+			Source:               record.Source,
+			ReasoningEffort:      record.ReasoningEffort,
+			ServiceTier:          requestServiceTier,
+			RequestServiceTier:   requestServiceTier,
+			RequestedServiceTier: strings.TrimSpace(record.RequestedServiceTier),
+			SentServiceTier:      strings.TrimSpace(record.SentServiceTier),
+			ResponseServiceTier:  responseServiceTier,
+			EffectiveServiceTier: responseServiceTier,
+			Generate:             coreusage.GenerateEnabled(record.Generate),
+			RequestedAt:          record.RequestedAt,
+			Latency:              record.Latency,
+			TTFT:                 time.Duration(record.TimeToFirstByteMs) * time.Millisecond,
+			Failed:               record.Failed,
 			Failure: pluginapi.UsageFailure{
 				StatusCode: record.Fail.StatusCode,
 				Body:       record.Fail.Body,
 			},
-			Detail: pluginapi.UsageDetail{
-				InputTokens:         record.Detail.InputTokens,
-				OutputTokens:        record.Detail.OutputTokens,
-				ReasoningTokens:     record.Detail.ReasoningTokens,
-				CachedTokens:        record.Detail.CachedTokens,
-				CacheReadTokens:     record.Detail.CacheReadTokens,
-				CacheCreationTokens: record.Detail.CacheCreationTokens,
-				TotalTokens:         record.Detail.TotalTokens,
-				ResponseServiceTier: responseServiceTier,
-			},
+			Detail:          pluginUsageDetail(record, responseServiceTier),
 			ResponseHeaders: cloneHeader(record.ResponseHeaders),
 		},
 	)
@@ -3326,13 +3595,29 @@ func readAndRestoreRequestBody(r *http.Request) ([]byte, error) {
 	if r == nil || r.Body == nil {
 		return nil, nil
 	}
-	body, errReadAll := io.ReadAll(r.Body)
-	if errReadAll != nil {
-		r.Body = io.NopCloser(bytes.NewReader(body))
-		return nil, errReadAll
+	if r.ContentLength > maxPluginRequestBodyBytes {
+		return nil, &http.MaxBytesError{Limit: maxPluginRequestBodyBytes}
 	}
-	r.Body = io.NopCloser(bytes.NewReader(body))
+	original := r.Body
+	body, err := io.ReadAll(io.LimitReader(original, maxPluginRequestBodyBytes+1))
+	if err != nil || len(body) > maxPluginRequestBodyBytes {
+		r.Body = &pluginRequestBody{Reader: io.MultiReader(bytes.NewReader(body), original), Closer: original}
+		if err != nil {
+			return nil, err
+		}
+		return nil, &http.MaxBytesError{Limit: maxPluginRequestBodyBytes}
+	}
+	closer := io.Closer(original)
+	if replay, ok := original.(*pluginRequestBody); ok {
+		closer = replay.Closer
+	}
+	r.Body = &pluginRequestBody{Reader: bytes.NewReader(body), Closer: closer}
 	return body, nil
+}
+
+type pluginRequestBody struct {
+	io.Reader
+	io.Closer
 }
 
 func authID(auth *coreauth.Auth) string {

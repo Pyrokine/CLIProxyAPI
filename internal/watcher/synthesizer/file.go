@@ -2,7 +2,9 @@ package synthesizer
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -28,39 +30,63 @@ func NewFileSynthesizer() *FileSynthesizer {
 
 // Synthesize generates Auth entries from auth files in the auth directory.
 func (s *FileSynthesizer) Synthesize(ctx *SynthesisContext) ([]*coreauth.Auth, error) {
+	auths, incomplete := s.Scan(ctx)
+	if incomplete == nil || (incomplete.Directory && errors.Is(incomplete, os.ErrNotExist)) {
+		return auths, nil
+	}
+	return auths, incomplete
+}
+
+// AuthFileScanError identifies paths whose absence from a scan is inconclusive.
+type AuthFileScanError struct {
+	Directory bool
+	Paths     map[string]struct{}
+	cause     error
+}
+
+func (e *AuthFileScanError) Error() string { return e.cause.Error() }
+func (e *AuthFileScanError) Unwrap() error { return e.cause }
+
+// Scan keeps successful entries separate from files that could not be read or parsed.
+func (s *FileSynthesizer) Scan(ctx *SynthesisContext) ([]*coreauth.Auth, *AuthFileScanError) {
 	out := make([]*coreauth.Auth, 0, 16)
 	if ctx == nil || ctx.AuthDir == "" {
 		return out, nil
 	}
-
 	entries, err := os.ReadDir(ctx.AuthDir)
 	if err != nil {
-		// Not an error if directory doesn't exist
-		return out, nil
+		return out, &AuthFileScanError{Directory: true, cause: fmt.Errorf("read auth directory: %w", err)}
 	}
-
+	readFile := ctx.ReadFile
+	if readFile == nil {
+		readFile = os.ReadFile
+	}
+	var incomplete *AuthFileScanError
 	for _, e := range entries {
-		if e.IsDir() {
-			continue
-		}
 		name := e.Name()
-		if !strings.HasSuffix(strings.ToLower(name), ".json") {
+		if !strings.HasSuffix(strings.ToLower(name), ".json") || e.IsDir() && !ctx.StrictFileParsing {
 			continue
 		}
 		full := filepath.Join(ctx.AuthDir, name)
-		data, errRead := os.ReadFile(full)
-		if errRead != nil || len(data) == 0 {
-			continue
+		data, err := readFile(full)
+		if err == nil && len(data) == 0 {
+			err = io.ErrUnexpectedEOF
 		}
-		auths, errSynthesize := synthesizeFileAuths(ctx, full, data)
-		if errSynthesize != nil {
-			return out, fmt.Errorf("synthesize auth file %s: %w", name, errSynthesize)
+		if err == nil {
+			var auths []*coreauth.Auth
+			auths, err = synthesizeFileAuths(ctx, full, data)
+			if err == nil {
+				out = append(out, auths...)
+				continue
+			}
 		}
-		if len(auths) > 0 {
-			out = append(out, auths...)
+		if incomplete == nil {
+			incomplete = &AuthFileScanError{Paths: make(map[string]struct{})}
 		}
+		incomplete.Paths[full] = struct{}{}
+		incomplete.cause = errors.Join(incomplete.cause, fmt.Errorf("auth file %s: %w", name, err))
 	}
-	return out, nil
+	return out, incomplete
 }
 
 // SynthesizeAuthFile generates Auth entries for one auth JSON file payload.
@@ -90,7 +116,13 @@ func synthesizeFileAuths(ctx *SynthesisContext, fullPath string, data []byte) ([
 }
 
 func synthesizeFileAuthsRaw(ctx *SynthesisContext, fullPath string, data []byte) ([]*coreauth.Auth, error) {
-	if ctx == nil || len(data) == 0 {
+	if ctx == nil {
+		return nil, nil
+	}
+	if len(data) == 0 {
+		if ctx.StrictFileParsing {
+			return nil, io.ErrUnexpectedEOF
+		}
 		return nil, nil
 	}
 
@@ -114,8 +146,12 @@ func synthesizeFileAuthsRaw(ctx *SynthesisContext, fullPath string, data []byte)
 	t, _ := metadata["type"].(string)
 	provider := strings.ToLower(strings.TrimSpace(t))
 	if ctx.PluginAuthParser != nil {
+		parseCtx := ctx.Context
+		if parseCtx == nil {
+			parseCtx = context.Background()
+		}
 		auths, handled, errParse := parsePluginFileAuths(
-			ctx.PluginAuthParser,
+			parseCtx, ctx.PluginAuthParser,
 			pluginapi.AuthParseRequest{
 				Provider: provider,
 				Path:     fullPath,
@@ -127,6 +163,16 @@ func synthesizeFileAuthsRaw(ctx *SynthesisContext, fullPath string, data []byte)
 			return nil, fmt.Errorf("parse plugin auth: %w", errParse)
 		}
 		if handled {
+			if ctx.StrictFileParsing {
+				for _, auth := range auths {
+					if auth == nil {
+						return nil, fmt.Errorf("plugin auth result contains an empty identity")
+					}
+					if err := coreauth.ValidateAuthWeight(auth); err != nil {
+						return nil, err
+					}
+				}
+			}
 			auths = compactPluginAuths(auths)
 			if len(auths) == 0 {
 				return nil, nil
@@ -202,6 +248,9 @@ func synthesizeFileAuthsRaw(ctx *SynthesisContext, fullPath string, data []byte)
 		}
 	}
 	if provider == "" {
+		if ctx.StrictFileParsing {
+			return nil, fmt.Errorf("auth file does not identify a provider")
+		}
 		return nil, nil
 	}
 	if provider == "gemini" {
@@ -313,16 +362,14 @@ func synthesizeFileAuthsRaw(ctx *SynthesisContext, fullPath string, data []byte)
 }
 
 func parsePluginFileAuths(
+	ctx context.Context,
 	parser PluginAuthParser,
 	req pluginapi.AuthParseRequest,
 ) ([]*coreauth.Auth, bool, error) {
-	if parser == nil {
-		return nil, false, nil
-	}
 	if multiParser, ok := parser.(pluginMultiAuthParser); ok {
-		return multiParser.ParseAuths(context.Background(), req)
+		return multiParser.ParseAuths(ctx, req)
 	}
-	auth, handled, errParse := parser.ParseAuth(context.Background(), req)
+	auth, handled, errParse := parser.ParseAuth(ctx, req)
 	if errParse != nil || !handled || auth == nil {
 		return nil, handled, errParse
 	}

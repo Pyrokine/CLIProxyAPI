@@ -302,8 +302,7 @@ func TestListPluginStoreRefreshesInstalledMatchingSourceOnly(t *testing.T) {
 				case customURL:
 					body = customRegistry
 				case "https://api.github.com/repos/owner/default-plugin/releases/latest":
-					defaultCalls.Add(1)
-					body = `{"tag_name":"v2.0.0"}`
+					body = fmt.Sprintf(`{"tag_name":"v%d.0.0"}`, 1+defaultCalls.Add(1))
 				case "https://api.github.com/repos/owner/custom-plugin/releases/latest":
 					customCalls.Add(1)
 					body = `{"tag_name":"v3.0.0"}`
@@ -318,13 +317,56 @@ func TestListPluginStoreRefreshesInstalledMatchingSourceOnly(t *testing.T) {
 			},
 		),
 	}
-	response := listPluginStoreReleaseTest(t, h)
-	if len(response.Plugins) != 2 || response.Plugins[0].Version != "2.0.0" ||
-		response.Plugins[1].Version != "1.0.0" {
-		t.Fatalf("plugins = %#v", response.Plugins)
+	for _, tc := range []struct {
+		query, version string
+		calls          int32
+		ageCache       bool
+	}{
+		{version: "2.0.0", calls: 1},
+		{version: "2.0.0", calls: 1},
+		{query: "?refresh=true", version: "2.0.0", calls: 1},
+		{query: "?refresh=true", version: "3.0.0", calls: 2, ageCache: true},
+		{version: "3.0.0", calls: 2},
+	} {
+		if tc.ageCache {
+			h.pluginReleaseCacheMu.Lock()
+			for key, entry := range h.pluginReleaseCache {
+				entry.checkedAt = time.Now().Add(-pluginReleaseRefreshFloor)
+				h.pluginReleaseCache[key] = entry
+			}
+			h.pluginReleaseCacheMu.Unlock()
+		}
+		response := listPluginStoreReleaseTest(t, h, tc.query)
+		if len(response.Plugins) != 2 || response.Plugins[0].Version != tc.version ||
+			response.Plugins[1].Version != "1.0.0" {
+			t.Fatalf("query %q: plugins = %#v", tc.query, response.Plugins)
+		}
+		if defaultCalls.Load() != tc.calls || customCalls.Load() != 0 {
+			t.Fatalf(
+				"query %q: release calls = default:%d custom:%d", tc.query, defaultCalls.Load(), customCalls.Load(),
+			)
+		}
 	}
-	if defaultCalls.Load() != 1 || customCalls.Load() != 0 {
-		t.Fatalf("release calls = default:%d custom:%d", defaultCalls.Load(), customCalls.Load())
+}
+
+func TestPluginStoreExplicitRefreshCoalescesSameRelease(t *testing.T) {
+	var calls atomic.Int32
+	client := pluginstore.Client{
+		HTTPClient: pluginReleaseDoerFunc(
+			func(*http.Request) (*http.Response, error) {
+				calls.Add(1)
+				return pluginReleaseResponse("v2.0.0"), nil
+			},
+		),
+	}
+	plugin := pluginstore.Plugin{ID: "one", Repository: "https://github.com/owner/plugin"}
+	other := plugin
+	other.ID = "two"
+	ctx := context.WithValue(t.Context(), pluginReleaseRefreshKey{}, true)
+	versions := (&Handler{}).latestPluginVersions(ctx, client, []pluginstore.Plugin{plugin, {}, other})
+	if len(versions) != 3 || versions[0] != "2.0.0" || versions[1] != "" || versions[2] != "2.0.0" ||
+		calls.Load() != 1 {
+		t.Fatalf("versions=%q release calls=%d", versions, calls.Load())
 	}
 }
 
@@ -351,7 +393,7 @@ func TestListPluginStoreUsesCachedVersionWithoutRefreshingUninstalled(t *testing
 	plugin := pluginstore.Plugin{Repository: "https://github.com/owner/plugin"}
 	key := pluginReleaseKey(h.newPluginStoreClient("", "", nil), plugin)
 	h.pluginReleaseCache[key] = pluginReleaseCacheEntry{version: "2.0.0"}
-	response := listPluginStoreReleaseTest(t, h)
+	response := listPluginStoreReleaseTest(t, h, "?refresh=true")
 	if len(response.Plugins) != 1 || response.Plugins[0].Version != "2.0.0" || releaseCalls.Load() != 0 {
 		t.Fatalf("plugins=%#v release calls=%d", response.Plugins, releaseCalls.Load())
 	}
@@ -471,11 +513,11 @@ func TestManagementPluginClientSharesCooldownByCredentialAndScope(t *testing.T) 
 	}
 }
 
-func listPluginStoreReleaseTest(t *testing.T, h *Handler) pluginStoreListResponse {
+func listPluginStoreReleaseTest(t *testing.T, h *Handler, query string) pluginStoreListResponse {
 	t.Helper()
 	recorder := httptest.NewRecorder()
 	ctx, _ := gin.CreateTestContext(recorder)
-	ctx.Request = httptest.NewRequest(http.MethodGet, "/v0/management/plugin-store", nil)
+	ctx.Request = httptest.NewRequest(http.MethodGet, "/v0/management/plugin-store"+query, nil)
 	h.ListPluginStore(ctx)
 	if recorder.Code != http.StatusOK {
 		t.Fatalf("status=%d body=%s", recorder.Code, recorder.Body.String())

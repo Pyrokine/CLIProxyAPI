@@ -87,10 +87,16 @@ import "C"
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"os"
+	"os/exec"
 	"sync"
 	"sync/atomic"
+	"time"
 	"unsafe"
+
+	"golang.org/x/sync/singleflight"
 )
 
 var (
@@ -114,7 +120,86 @@ func defaultPluginLoader() pluginLoader {
 	return dynamicLibraryLoader{}
 }
 
+const pluginPreflightArgument = "--internal-plugin-abi-preflight"
+const pluginPreflightFailure = 42
+
+var nativePluginPreflight struct {
+	checks  singleflight.Group
+	results sync.Map
+}
+
+func init() {
+	if len(os.Args) != 5 || os.Args[1] != pluginPreflightArgument || os.Getenv("CLIPROXY_PLUGIN_ABI_PREFLIGHT") != "1" {
+		return
+	}
+	file := pluginFile{Path: os.Args[2], ID: os.Args[3], digest: os.Args[4]}
+	current, err := pluginFileSnapshotCurrent(file)
+	if err != nil || !current {
+		os.Exit(pluginPreflightFailure)
+	}
+	client, err := openUnixPlugin(file, New())
+	if err != nil {
+		os.Exit(pluginPreflightFailure)
+	}
+	client.Shutdown()
+	os.Exit(0)
+}
+
+func preflightUnixPlugin(ctx context.Context, file pluginFile) error {
+	if file.digest == "" {
+		return nil
+	}
+	key := file.ID + ":" + file.digest
+	_, err, _ := nativePluginPreflight.checks.Do(
+		key, func() (any, error) {
+			if previous, ok := nativePluginPreflight.results.Load(key); ok {
+				return nil, previous.(struct{ err error }).err
+			}
+			exe, err := os.Executable()
+			if err != nil {
+				return nil, fmt.Errorf("locate plugin preflight executable: %w", err)
+			}
+			bounded, cancel := context.WithTimeout(ctx, 10*time.Second)
+			defer cancel()
+			command := exec.CommandContext(bounded, exe, pluginPreflightArgument, file.Path, file.ID, file.digest)
+			command.Env = []string{"CLIPROXY_PLUGIN_ABI_PREFLIGHT=1", "GOTRACEBACK=none"}
+			for _, name := range []string{
+				"PATH", "LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH", "DYLD_FALLBACK_LIBRARY_PATH",
+			} {
+				if value, exists := os.LookupEnv(name); exists {
+					command.Env = append(command.Env, name+"="+value)
+				}
+			}
+			err = command.Run()
+			if bounded.Err() != nil {
+				return nil, fmt.Errorf("plugin load preflight interrupted: %w", bounded.Err())
+			}
+			var exit *exec.ExitError
+			if err != nil && (!errors.As(err, &exit) || exit.ExitCode() != pluginPreflightFailure) {
+				return nil, fmt.Errorf("plugin load preflight process failed: %w", err)
+			}
+			if err != nil {
+				err = fmt.Errorf("plugin load preflight rejected the library or ABI")
+			}
+			nativePluginPreflight.results.Store(key, struct{ err error }{err})
+			return nil, err
+		},
+	)
+	return err
+}
+
 func (dynamicLibraryLoader) Open(file pluginFile, host *Host) (pluginClient, error) {
+	ctx := context.Background()
+	if host != nil && host.shutdownContext != nil {
+		ctx = host.shutdownContext
+	}
+	if err := preflightUnixPlugin(ctx, file); err != nil {
+		return nil, err
+	}
+	return openUnixPlugin(file, host)
+}
+
+func openUnixPlugin(file pluginFile, host *Host) (pluginClient, error) {
 	cPath := C.CString(file.Path)
 	defer C.free(unsafe.Pointer(cPath))
 

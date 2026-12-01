@@ -6,6 +6,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Pyrokine/CLIProxyAPI/v6/sdk/pluginabi"
 	log "github.com/sirupsen/logrus"
 )
 
@@ -16,6 +17,8 @@ type guardedPluginClient struct {
 	inner           pluginClient
 	instance        *hostCallbackInstance
 	calls           int
+	usageCalls      int
+	usageDone       chan struct{}
 	closed          bool
 	shutdownStarted bool
 	shutdownDone    chan struct{}
@@ -54,12 +57,21 @@ func (c *guardedPluginClient) Call(ctx context.Context, method string, request [
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	inner, errAcquire := c.acquire()
+	usageCall := method == pluginabi.MethodUsageHandle
+	inner, errAcquire := c.acquire(usageCall)
 	if errAcquire != nil {
 		return nil, errAcquire
 	}
-	if ctx.Done() == nil {
-		defer c.release()
+	lease, _ := ctx.Value(frontendAuthBodyLeaseKey{}).(*frontendAuthBodyLease)
+	if lease != nil {
+		lease.refs.Add(1)
+	}
+	observeCompletion, _ := ctx.Value(externalUsageCompletionKey{}).(bool)
+	if ctx.Done() == nil || observeCompletion {
+		defer c.release(usageCall)
+		if lease != nil {
+			defer lease.release()
+		}
 		return inner.Call(ctx, method, request)
 	}
 
@@ -73,7 +85,10 @@ func (c *guardedPluginClient) Call(ctx context.Context, method string, request [
 		var result callResult
 		defer func() {
 			result.panicked = recover()
-			c.release()
+			c.release(usageCall)
+			if lease != nil {
+				lease.release()
+			}
 			if result.panicked != nil {
 				log.WithField("method", method).Error("pluginhost: plugin RPC call panicked")
 			}
@@ -95,7 +110,7 @@ func (c *guardedPluginClient) Call(ctx context.Context, method string, request [
 	}
 }
 
-func (c *guardedPluginClient) acquire() (pluginClient, error) {
+func (c *guardedPluginClient) acquire(usageCall bool) (pluginClient, error) {
 	if c == nil {
 		return nil, fmt.Errorf("plugin client is closed")
 	}
@@ -105,10 +120,16 @@ func (c *guardedPluginClient) acquire() (pluginClient, error) {
 		return nil, fmt.Errorf("plugin client is closed")
 	}
 	c.calls++
+	if usageCall {
+		if c.usageCalls == 0 {
+			c.usageDone = make(chan struct{})
+		}
+		c.usageCalls++
+	}
 	return c.inner, nil
 }
 
-func (c *guardedPluginClient) release() {
+func (c *guardedPluginClient) release(usageCall bool) {
 	if c == nil {
 		return
 	}
@@ -116,9 +137,31 @@ func (c *guardedPluginClient) release() {
 	if c.calls > 0 {
 		c.calls--
 	}
+	if usageCall {
+		c.usageCalls--
+		if c.usageCalls == 0 {
+			close(c.usageDone)
+			c.usageDone = nil
+		}
+	}
 	inner := c.detachShutdownLocked()
 	c.mu.Unlock()
 	c.startShutdown(inner)
+}
+
+func (c *guardedPluginClient) waitUsage(ctx context.Context) error {
+	c.mu.Lock()
+	done := c.usageDone
+	c.mu.Unlock()
+	if done == nil {
+		return nil
+	}
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 func (c *guardedPluginClient) Shutdown() {

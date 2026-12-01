@@ -106,6 +106,7 @@ func TestListPluginStoreReturnsRegistryEntries(t *testing.T) {
 						"description": "Adds <b>sample</b> provider support.",
 						"author": "author-name",
 						"version": "0.2.0",
+						"locales": {"zh_CN": {"name": "本地化插件", "tags": ["示例"]}},
 						"install": {"type": "direct", "artifacts": [{
 							"goos": "linux",
 							"goarch": "amd64",
@@ -148,6 +149,10 @@ func TestListPluginStoreReturnsRegistryEntries(t *testing.T) {
 	}
 	if got := response.Plugins[0].Description; got != "Adds <b>sample</b> provider support." {
 		t.Fatalf("plugin description = %q, want raw JSON value", got)
+	}
+	locale := response.Plugins[0].Locales["zh-CN"]
+	if locale.Name != "本地化插件" || len(locale.Tags) != 1 || locale.Tags[0] != "示例" {
+		t.Fatalf("plugin locale = %#v", locale)
 	}
 }
 

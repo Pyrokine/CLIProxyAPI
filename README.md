@@ -50,6 +50,8 @@ enterprise customers can get up to 25% off!</td>
 - OpenAI, Gemini, Claude, and Codex-compatible API endpoints
 - OAuth and API-key access for supported providers, including Meta Muse accounts and `Meta Model` API keys
 - Kimi.com and Kimi.ai device login, and Devin account login through `--devin-login`
+- GitHub Copilot device login with `--copilot-login` and an approved OAuth client, with models from the signed-in
+  account
 - Multiple-account routing, round-robin selection, and configurable provider prefixes
 - Streaming and non-streaming responses, function calls, tools, and text and image input
 - Dynamic OpenAI model metadata and compatible Responses endpoints

@@ -99,16 +99,17 @@ func TestBuilderWatcherFactoryKeepsPublishedCallbackTypes(t *testing.T) {
 				next := &config.Config{AuthDir: initial.AuthDir}
 				next.Plugins.Dir = initial.Plugins.Dir
 				next.Routing.Strategy = "fill-first"
+				previous := service.cfg
 				service.shuttingDown.Store(mode == "reject")
 				reloadCallback(next)
 				service.cfgMu.RLock()
 				published := service.cfg
 				service.cfgMu.RUnlock()
 				if mode == "reject" {
-					if published != initial {
+					if published != previous {
 						t.Fatal("rejected legacy callback changed the runtime configuration")
 					}
-				} else if published == initial || published == next || published.Routing.Strategy != "fill-first" {
+				} else if published == previous || published == next || published.Routing.Strategy != "fill-first" {
 					t.Fatal("legacy callback did not publish an independent runtime configuration")
 				}
 			},

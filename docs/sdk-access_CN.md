@@ -61,7 +61,7 @@ Provider 接受以下请求头：
 
 ```yaml
 api-keys:
-  - sk-test-123
+    - sk-test-123
 allow-query-auth: false
 ```
 

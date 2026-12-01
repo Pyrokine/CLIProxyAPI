@@ -18,21 +18,21 @@ streaming chunks using the Goja VM engine.
 
 ```yaml
 plugins:
-  enabled: true
-  dir: "plugins-dir"
-  configs:
-    jshandler:
-      enabled: true
-      script_paths:
-        - /path/to/custom_handler.js
-        - ./relative_handler.js
-      timeout: 1s
+    enabled: true
+    dir: 'plugins-dir'
+    configs:
+        jshandler:
+            enabled: true
+            script_paths:
+                - /path/to/custom_handler.js
+                - ./relative_handler.js
+            timeout: 1s
 ```
 
 ### Fields
 
 | Field          | Type    | Default | Description                                                     |
-|----------------|---------|---------|-----------------------------------------------------------------|
+| -------------- | ------- | ------- | --------------------------------------------------------------- |
 | `enabled`      | boolean | `true`  | Enable or disable the plugin                                    |
 | `script_paths` | array   | `[]`    | JS script file paths (absolute or relative to plugin directory) |
 | `timeout`      | string  | `1s`    | Execution timeout per JS hook call                              |
@@ -49,16 +49,16 @@ Called before credential selection. At this point the target upstream protocol i
 
 ```json5
 {
-    "id": "request-id",
-    "body": "...",        // Request body string
-    "headers": {},        // Request headers
-    "url": "",
-    "model": "gpt-4",
-    "protocol": "openai",
-    "source_format": "openai",
-    "sourceFormat": "openai",
-    "to_format": "",
-    "toFormat": ""
+    id: 'request-id',
+    body: '...', // Request body string
+    headers: {}, // Request headers
+    url: '',
+    model: 'gpt-4',
+    protocol: 'openai',
+    source_format: 'openai',
+    sourceFormat: 'openai',
+    to_format: '',
+    toFormat: '',
 }
 ```
 
@@ -71,16 +71,16 @@ configuration.
 
 ```json5
 {
-    "id": "request-id",
-    "body": "...",             // Request body string
-    "headers": {},             // Request headers
-    "url": "",
-    "model": "gpt-4",
-    "protocol": "openai",      // Same as source_format
-    "source_format": "openai",
-    "sourceFormat": "openai",
-    "to_format": "codex",
-    "toFormat": "codex"
+    id: 'request-id',
+    body: '...', // Request body string
+    headers: {}, // Request headers
+    url: '',
+    model: 'gpt-4',
+    protocol: 'openai', // Same as source_format
+    source_format: 'openai',
+    sourceFormat: 'openai',
+    to_format: 'codex',
+    toFormat: 'codex',
 }
 ```
 
@@ -92,13 +92,13 @@ Called after a non-streaming response is received from upstream.
 
 ```json5
 {
-    "id": "request-id",
-    "body": "...",        // Full response body
-    "req": { "body": "...", "headers": {}, "url": "" },
-    "protocol": "openai",
-    "headers": {},
-    "chunk": null,
-    "history_chunks": null
+    id: 'request-id',
+    body: '...', // Full response body
+    req: { body: '...', headers: {}, url: '' },
+    protocol: 'openai',
+    headers: {},
+    chunk: null,
+    history_chunks: null,
 }
 ```
 
@@ -112,13 +112,13 @@ The plugin advertises schema 2 to retain these inputs on every chunk.
 
 ```json5
 {
-    "id": "request-id",
-    "body": null,
-    "req": { "body": "...", "headers": {}, "url": "" },
-    "protocol": "openai",
-    "headers": {},
-    "chunk": "...",              // Current writable chunk
-    "history_chunks": ["..."]    // Read-only frozen array
+    id: 'request-id',
+    body: null,
+    req: { body: '...', headers: {}, url: '' },
+    protocol: 'openai',
+    headers: {},
+    chunk: '...', // Current writable chunk
+    history_chunks: ['...'], // Read-only frozen array
 }
 ```
 
@@ -141,7 +141,7 @@ make build
 The Makefile chooses the plugin extension from the target platform:
 
 | GOOS                | Output            |
-|---------------------|-------------------|
+| ------------------- | ----------------- |
 | `linux` / `freebsd` | `jshandler.so`    |
 | `darwin`            | `jshandler.dylib` |
 | `windows`           | `jshandler.dll`   |

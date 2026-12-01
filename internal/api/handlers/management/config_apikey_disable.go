@@ -39,27 +39,23 @@ func toggleConfigAPIKeyExcludedAll(cfg *config.Config, target *coreauth.Auth, di
 	if err != nil {
 		return fmt.Errorf("synthesize config credentials: %w", err)
 	}
-	compatEntries := make(map[int]int)
 	for _, auth := range auths {
-		if strings.HasPrefix(auth.ID, "openai-compatibility:") {
-			groupIndex, indexError := strconv.Atoi(auth.Attributes[coreauth.AttributeConfigIndex])
-			if indexError == nil && groupIndex >= 0 && groupIndex < len(cfg.OpenAICompatibility) {
-				entryIndex := compatEntries[groupIndex]
-				compatEntries[groupIndex]++
-				if auth.ID == target.ID && coreauth.IsConfigAPIKeyAuth(auth) {
-					if entryIndex < len(cfg.OpenAICompatibility[groupIndex].APIKeyEntries) {
-						cfg.OpenAICompatibility[groupIndex].APIKeyEntries[entryIndex].Disabled = disabled
-						return nil
-					}
-					break
-				}
-			}
-		}
 		if auth.ID != target.ID || !coreauth.IsConfigAPIKeyAuth(auth) {
 			continue
 		}
 		index, errIndex := strconv.Atoi(auth.Attributes[coreauth.AttributeConfigIndex])
 		if errIndex != nil || index < 0 {
+			break
+		}
+		if strings.HasPrefix(auth.ID, "openai-compatibility:") {
+			if index < len(cfg.OpenAICompatibility) {
+				entries := cfg.OpenAICompatibility[index].APIKeyEntries
+				keyIndex, err := strconv.Atoi(auth.Attributes[synthesizer.ConfigAPIKeyEntryIndex])
+				if err == nil && keyIndex >= 0 && keyIndex < len(entries) {
+					entries[keyIndex].Disabled = disabled
+					return nil
+				}
+			}
 			break
 		}
 		var excluded *[]string

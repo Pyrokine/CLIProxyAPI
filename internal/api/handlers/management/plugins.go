@@ -19,27 +19,31 @@ import (
 )
 
 type pluginListResponse struct {
-	PluginsEnabled bool              `json:"plugins_enabled"`
-	PluginsDir     string            `json:"plugins_dir"`
-	Plugins        []pluginListEntry `json:"plugins"`
+	PluginsEnabled       bool              `json:"plugins_enabled"`
+	PluginsDir           string            `json:"plugins_dir"`
+	Plugins              []pluginListEntry `json:"plugins"`
+	OAuthPluginSelection bool              `json:"oauth_plugin_selection,omitempty"`
 }
 
 type pluginListEntry struct {
-	ID               string                  `json:"id"`
-	Path             string                  `json:"path"`
-	Configured       bool                    `json:"configured"`
-	Registered       bool                    `json:"registered"`
-	Enabled          bool                    `json:"enabled"`
-	EffectiveEnabled bool                    `json:"effective_enabled"`
-	SupportsOAuth    bool                    `json:"supports_oauth"`
-	OAuthProvider    string                  `json:"oauth_provider"`
-	SupportsQuota    bool                    `json:"supports_quota"`
-	QuotaProvider    string                  `json:"quota_provider,omitempty"`
-	Logo             string                  `json:"logo"`
-	Config           map[string]any          `json:"config"`
-	ConfigFields     []pluginConfigFieldInfo `json:"config_fields"`
-	Menus            []pluginMenuInfo        `json:"menus"`
-	Metadata         *pluginMetadataInfo     `json:"metadata"`
+	ID                   string                        `json:"id"`
+	Path                 string                        `json:"path"`
+	Configured           bool                          `json:"configured"`
+	Registered           bool                          `json:"registered"`
+	Enabled              bool                          `json:"enabled"`
+	EffectiveEnabled     bool                          `json:"effective_enabled"`
+	SupportsOAuth        bool                          `json:"supports_oauth"`
+	OAuthProvider        string                        `json:"oauth_provider"`
+	OAuthProviders       []string                      `json:"oauth_providers,omitempty"`
+	OAuthProviderEntries []pluginapi.AuthProviderEntry `json:"oauth_provider_entries,omitempty"`
+	Priority             int                           `json:"priority"`
+	SupportsQuota        bool                          `json:"supports_quota"`
+	QuotaProvider        string                        `json:"quota_provider,omitempty"`
+	Logo                 string                        `json:"logo"`
+	Config               map[string]any                `json:"config"`
+	ConfigFields         []pluginConfigFieldInfo       `json:"config_fields"`
+	Menus                []pluginMenuInfo              `json:"menus"`
+	Metadata             *pluginMetadataInfo           `json:"metadata"`
 }
 
 type pluginMetadataInfo struct {
@@ -152,6 +156,11 @@ func (h *Handler) ListPlugins(c *gin.Context) {
 			entry.Registered = true
 			entry.SupportsOAuth = info.SupportsOAuth
 			entry.OAuthProvider = info.OAuthProvider
+			entry.OAuthProviderEntries = info.AuthProviders
+			entry.Priority = info.Priority
+			for _, entryInfo := range info.AuthProviders {
+				entry.OAuthProviders = append(entry.OAuthProviders, entryInfo.Identifier)
+			}
 			if quotaInfo, supportsQuota := quotaProvidersByPlugin[id]; supportsQuota {
 				entry.SupportsQuota = true
 				entry.QuotaProvider = quotaInfo.Provider
@@ -189,11 +198,13 @@ func (h *Handler) ListPlugins(c *gin.Context) {
 		out = append(out, entry)
 	}
 
+	_, supportsOAuthPluginSelection := host.(pluginOAuthRouteHost)
 	c.JSON(
 		http.StatusOK, pluginListResponse{
-			PluginsEnabled: pluginsEnabled,
-			PluginsDir:     pluginsDir,
-			Plugins:        out,
+			PluginsEnabled:       pluginsEnabled,
+			PluginsDir:           pluginsDir,
+			Plugins:              out,
+			OAuthPluginSelection: supportsOAuthPluginSelection,
 		},
 	)
 }

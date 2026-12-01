@@ -300,6 +300,9 @@ func verifyAccountedHomeConcurrencyIdentity(tuple homeConcurrencyTuple, auth *Au
 
 // SafeResponseHeaders returns trusted, locally computed retry headers.
 func SafeResponseHeaders(err error) http.Header {
+	if cooldown, ok := errors.AsType[*poolCooldownTerminalError](err); ok {
+		return safeRetryAfterHeader(cooldown.retryAfter)
+	}
 	if cooldown, ok := errors.AsType[*homeDispatchRetryAfterError](err); ok {
 		return safeRetryAfterHeader(cooldown.retryAfter)
 	}

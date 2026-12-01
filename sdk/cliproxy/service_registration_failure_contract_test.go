@@ -49,7 +49,7 @@ func TestAuthRegistrationSaveFailurePreservesPublishedModels(t *testing.T) {
 				update.Metadata["note"] = "rejected"
 				if err := service.applyCoreAuthAddOrUpdate(t.Context(), update); err == nil ||
 					!strings.Contains(err.Error(), name+" auth ") || !strings.Contains(
-					err.Error(), "secure dir failed",
+					err.Error(), "credential file lock",
 				) {
 					t.Fatalf("save failure was not returned by Service: %v", err)
 				}

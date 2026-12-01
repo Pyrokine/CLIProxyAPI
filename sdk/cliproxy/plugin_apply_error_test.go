@@ -190,29 +190,34 @@ func TestServiceRunDoesNotEnterStartedPhaseAfterListenerFailure(t *testing.T) {
 
 func TestServiceRunDoesNotStartServerAfterPluginApplyError(t *testing.T) {
 	cfg := &config.Config{Host: "127.0.0.1", Port: 0, AuthDir: t.TempDir()}
-	cfg.Plugins.Dir = t.TempDir()
-	beforeStartCalled := false
+	pluginRoot := t.TempDir()
+	cfg.Plugins.Dir = pluginRoot
+	cfg.RemoteManagement.DisableControlPanel = true
 	service, errBuild := NewBuilder().
 		WithConfig(cfg).
 		WithConfigPath(filepath.Join(t.TempDir(), "config.yaml")).
-		WithHooks(Hooks{OnBeforeStart: func(*config.Config) { beforeStartCalled = true }}).
+		WithHooks(
+			Hooks{
+				OnBeforeStart: func(*config.Config) {
+					t.Fatal("Run() invoked OnBeforeStart after plugin apply failed")
+				},
+			},
+		).
 		Build()
 	if errBuild != nil {
 		t.Fatalf("Build() error = %v", errBuild)
 	}
 
-	blocker := filepath.Join(t.TempDir(), "plugin-root-file")
-	if errWrite := os.WriteFile(blocker, []byte("not a directory"), 0o600); errWrite != nil {
+	if errRename := os.Rename(pluginRoot, pluginRoot+".before-run"); errRename != nil {
+		t.Fatalf("move plugin root: %v", errRename)
+	}
+	if errWrite := os.WriteFile(pluginRoot, []byte("not a directory"), 0o600); errWrite != nil {
 		t.Fatalf("write plugin root blocker: %v", errWrite)
 	}
-	cfg.Plugins.Dir = blocker
 
-	errRun := service.Run(context.Background())
+	errRun := service.Run(t.Context())
 	if errRun == nil || !strings.Contains(errRun.Error(), "apply plugin runtime config") {
 		t.Fatalf("Run() error = %v, want plugin apply error", errRun)
-	}
-	if beforeStartCalled {
-		t.Fatal("Run() invoked OnBeforeStart after plugin apply failed")
 	}
 	if service.serverErr != nil {
 		t.Fatal("Run() launched the HTTP server after plugin apply failed")

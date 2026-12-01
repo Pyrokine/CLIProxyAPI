@@ -374,7 +374,7 @@ func TestPluginOAuthWorkerCancellationExpiryAndReusedState(t *testing.T) {
 				}
 				if scenario == "reused_state" {
 					if err := sessions.registerPlugin(
-						"late-state", "custom-sso", "new-nonce", dir, nil, [32]byte{},
+						"late-state", "custom-sso", "new-nonce", dir, nil, [32]byte{}, false, nil,
 					); err != nil {
 						t.Fatal(err)
 					}

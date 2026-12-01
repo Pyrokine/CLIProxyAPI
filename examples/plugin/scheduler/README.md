@@ -16,13 +16,13 @@ Add the plugin under `plugins.configs`:
 
 ```yaml
 plugins:
-  configs:
-    scheduler:
-      enabled: true
-      priority: 1
-      auth_id: ""
-      delegate: ""
-      deny: false
+    configs:
+        scheduler:
+            enabled: true
+            priority: 1
+            auth_id: ''
+            delegate: ''
+            deny: false
 ```
 
 Fields:

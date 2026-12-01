@@ -159,7 +159,7 @@ HTTP-status classification when no outcome was supplied. `ExecutionStateGenerati
 `ErrorCodeTransientTransport` identifies a transport failure; dispatch phase and outcome determine retry eligibility.
 
 | Execution value   | Read                                                | Write through `WithExecutionDisposition` |
-|-------------------|-----------------------------------------------------|------------------------------------------|
+| ----------------- | --------------------------------------------------- | ---------------------------------------- |
 | `DispatchPhase`   | `err.ExplicitExecutionDisposition().DispatchPhase`  | `disposition.DispatchPhase`              |
 | `Outcome`         | `err.ExplicitExecutionDisposition().Outcome`        | `disposition.Outcome`                    |
 | `RetryDirective`  | `err.ExplicitExecutionDisposition().RetryDirective` | `disposition.RetryDirective`             |
@@ -199,7 +199,7 @@ After-auth callbacks receive independent request containers. When a callback ret
 its selected request and options again before execution:
 
 | Fields                                       | Copy behavior                     | Ownership after migration                                                                        |
-|----------------------------------------------|-----------------------------------|--------------------------------------------------------------------------------------------------|
+| -------------------------------------------- | --------------------------------- | ------------------------------------------------------------------------------------------------ |
 | `Request.Payload`, `Options.OriginalRequest` | Independent byte buffers          | Callback edits preserve the caller's input; later callback edits preserve the selected execution |
 | `Options.Headers`, `Options.Query`           | Independent maps and value slices | Each request owns its header and query edits                                                     |
 | `Request.Metadata`, `Options.Metadata`       | Independent top-level maps        | Nested extension values retain their existing ownership                                          |
@@ -218,7 +218,7 @@ Use `CanonicalSessionID` for internal reporting and routing that need a source-q
 separate:
 
 | Input or field                                                        | `ExtractSessionID` result                          | Canonical consumer                                                         |
-|-----------------------------------------------------------------------|----------------------------------------------------|----------------------------------------------------------------------------|
+| --------------------------------------------------------------------- | -------------------------------------------------- | -------------------------------------------------------------------------- |
 | `Session-Id: s` or `Session_id: s`                                    | `s`                                                | `codex:s`                                                                  |
 | `X-Session-ID: s`                                                     | `s`                                                | `header:s`                                                                 |
 | A body with both `prompt_cache_key: cache` and `session_id: session`  | `cache`                                            | `session:session`                                                          |
@@ -348,7 +348,7 @@ TTL; changing that TTL clears the alias cache. The cache has a soft limit of 409
 manager-owned selection and retains these routing attributes:
 
 | `Auth.Attributes` key | Meaning                                    | Replacement rule           |
-|-----------------------|--------------------------------------------|----------------------------|
+| --------------------- | ------------------------------------------ | -------------------------- |
 | `home_upstream_model` | Home-selected upstream model               | Keep the selection's value |
 | `home_force_mapping`  | Whether the response uses the client alias | Keep the selection's value |
 | `home_original_alias` | Original client-visible model name         | Keep the selection's value |
@@ -439,7 +439,7 @@ lowercasing it. An empty key uses `compat_name`. Request execution, request refr
 key.
 
 | Field                        | Direct SDK registration                                                        | Service configuration publication                                                                |
-|------------------------------|--------------------------------------------------------------------------------|--------------------------------------------------------------------------------------------------|
+| ---------------------------- | ------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------ |
 | `Auth.Provider`              | Keep the logical provider, including a plugin provider                         | Configuration credentials use the namespaced key; plugin credentials keep their logical provider |
 | `Attributes["provider_key"]` | Match the registered `Identifier()`, including an explicit raw or prefixed key | Normalize through `OpenAICompatibleProviderKey`, such as `custom` to `openai-compatible-custom`  |
 | `Attributes["compat_name"]`  | Supply the key when `provider_key` is empty                                    | Keep the original channel name                                                                   |
@@ -455,6 +455,32 @@ site keeps its own executor and credentials. A configured compatibility channel 
 `Builder.WithWatcherFactory` accepts the published `WatcherFactory` callback, `reload func(*config.Config)`.
 `Build` retains the factory selected at that call. The built-in watcher still uses acceptance results and file-version
 acknowledgement; a rejected update retains the previous configuration and file acknowledgement.
+
+Use `Builder.WithConfigAppliedHook(func(*cliproxy.Service, *config.Config))` to restore caller-owned executor or routing
+state after a runtime configuration update. The callback receives the published, read-only config after executor and
+model updates. It runs once for each successful publication, including management saves and accepted watcher updates.
+Register the callback separately from `WithHooks`; return without waiting for another config update or for shutdown.
+
+Use `Builder.WithExecutorWrapper` to decorate built-in executors when the service registers them. The callback receives
+the
+normalized provider key and the built-in executor. Return a decorator with the same provider key, or return `nil` to
+keep
+the built-in executor. Registration may call the wrapper concurrently. Return without waiting for configuration updates
+or registering another executor. Use `coreauth.ExecutorCapability[T](executor)` to query optional methods on a decorated
+registration. A decorator that owns WebSocket resources should implement session cleanup and report sharing through
+`coreauth.ExecutionSessionSharer` when a replacement uses the same resources.
+
+Use `Builder.WithPluginInterceptorHost` or `sdk/api.WithPluginInterceptorHost` for trusted in-process interception. It
+replaces inference request, response and stream interceptors only. Client authentication, plugin executor and model
+routing,
+lifecycle callbacks and usage publishing keep their existing owners. A nil host selects built-in interception. If the
+host
+implements the `Except` variants, it receives the originating plugin ID on nested execution.
+
+Use `core.AddHook(observer)` when an SDK component needs to observe credential registration, updates, or results. It
+keeps the hook passed to `NewManager` and returns a function that removes only this subscription. Call it when the
+component stops. Callbacks run synchronously with read-only inputs, and a notification already in progress can finish
+after removal. Keep callbacks short and move long-running work outside them.
 
 ## Credential identity and routing
 
@@ -671,7 +697,7 @@ credential restrictions; credential-scoped success follows the observed state ge
 Single and batch management HTTP responses use the same five-field summary on success and failure.
 
 | HTTP field     | SDK source                                | Projection rule                                        |
-|----------------|-------------------------------------------|--------------------------------------------------------|
+| -------------- | ----------------------------------------- | ------------------------------------------------------ |
 | `filename`     | `Auth.FileName`, then `Auth.ID`           | Return the base filename                               |
 | `provider`     | `Auth.Provider`                           | Trim surrounding whitespace                            |
 | `auth_index`   | `Auth.Index`                              | Derive a missing index on an independent copy          |
@@ -728,7 +754,7 @@ Read the selected credential snapshot from `Register`, `GetByID`, `List` or `Upd
 `Generation` to credentials read from storage. Keep that value with the request instead of assuming version 1 or 2.
 
 | Upstream field                                         | Current public input                          | Current meaning                                                                                                                    |
-|--------------------------------------------------------|-----------------------------------------------|------------------------------------------------------------------------------------------------------------------------------------|
+| ------------------------------------------------------ | --------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
 | `Auth.CredentialVersion`                               | `Auth.Generation`                             | The manager advances the published snapshot version, including label-only updates                                                  |
 | `Auth.RegistrationEpoch`                               | The newly registered `Auth.Generation`        | Keep a fresh snapshot after removal and re-registration; earlier registration results stay isolated                                |
 | `Result.CredentialVersion`, `Result.RegistrationEpoch` | `Result.AuthGeneration = selected.Generation` | Direct `MarkResult` calls bind to the selected published snapshot; also retain the observed state generation and model quota epoch |
@@ -744,7 +770,7 @@ An in-flight request keeps its original HTTP error even when that result leaves 
 For a credential-wide quota result, replace the former `CredentialScope` flag with the following disposition fields:
 
 | Field                         | Value                              | Meaning                                               |
-|-------------------------------|------------------------------------|-------------------------------------------------------|
+| ----------------------------- | ---------------------------------- | ----------------------------------------------------- |
 | `DispatchPhase`               | `response_started`                 | An upstream response has started                      |
 | `Outcome`                     | `rejected_before_processing`       | The upstream rejected processing                      |
 | `RetryDirective`              | `retry_after`                      | A retry follows the supplied wait and existing budget |
@@ -804,7 +830,7 @@ for _, next := range auths {
 ```
 
 | Input or entry point                                                  | Retained meaning                                                                                                           | Publication behavior                                                                   |
-|-----------------------------------------------------------------------|----------------------------------------------------------------------------------------------------------------------------|----------------------------------------------------------------------------------------|
+| --------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------- |
 | `ctx`                                                                 | Cancellation, deadline and existing context values; a nil parent uses `context.Background()`                               | Credential mutations using the derived context defer alias-table rebuilds              |
 | `Auth.ID`, `Attributes`, `Metadata`                                   | Existing credential identity, config selection and field meanings                                                          | Successful mutations still commit credential snapshots and scheduler state             |
 | `Generation`                                                          | The generation returned in the snapshot; typed mutations and conditional deletion still validate their expected generation | Stale mutations remain rejected                                                        |
@@ -826,7 +852,7 @@ immediately.
 Existing upstream key lists load through the current YAML decoder and config-file entry points:
 
 | Legacy key                                                                                               | Decoded value                                                | Save behavior                                                                       |
-|----------------------------------------------------------------------------------------------------------|--------------------------------------------------------------|-------------------------------------------------------------------------------------|
+| -------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------ | ----------------------------------------------------------------------------------- |
 | `generative-language-api-key`                                                                            | String entries become `api-key` fields in `gemini-api-key`   | An explicit save writes the current field and removes the old key                   |
 | `openai-compatibility[].api-keys`                                                                        | String entries become `api-key-entries` on the same provider | Keeps that provider's URL, models and headers; an explicit save removes the old key |
 | `amp-upstream-url`, `amp-upstream-api-key`, `amp-restrict-management-to-localhost`, `amp-model-mappings` | Returns a migration diagnostic naming the retired field      | Remove the retired fields before saving                                             |
@@ -844,7 +870,7 @@ single-provider and mixed-provider selection. A false result uses the built-in s
 credential rotation.
 
 | Entry point or field                    | When it applies                | Behavior                                                                                                                                                              |
-|-----------------------------------------|--------------------------------|-----------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| --------------------------------------- | ------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `PluginScheduler.PickAuth(ctx, req)`    | Required scheduler entry point | Keeps `SchedulerPickRequest`, `SchedulerPickResponse` and error returns; `Provider`, `Providers`, `Model`, `Stream`, `Options` and `Candidates` retain their meanings |
 | `HasScheduler() bool`                   | Optional scheduler method      | False skips `PickAuth`; true continues candidate filtering and scheduling. Existing schedulers that implement only `PickAuth` still participate                       |
 | `SchedulerWantsAcrossPriorities() bool` | Optional scheduler method      | True allows selection across priority tiers; the default uses the highest available tier. Cooldown and disabled-state checks still apply                              |

@@ -7,6 +7,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/Pyrokine/CLIProxyAPI/v6/sdk/pluginabi"
 	"github.com/Pyrokine/CLIProxyAPI/v6/sdk/pluginapi"
 )
 
@@ -22,28 +23,46 @@ type streamInput struct {
 }
 
 type streamEntry struct {
-	input     chan streamInput
-	chunks    chan pluginapi.ExecutorStreamChunk
-	done      chan struct{}
-	abort     chan struct{}
-	finished  chan struct{}
-	closeOnce sync.Once
-	abortOnce sync.Once
-	onDone    func()
-	mu        sync.Mutex
-	closed    bool
-	closeErr  error
+	pluginID   string
+	instanceID uintptr
+	input      chan streamInput
+	chunks     chan pluginapi.ExecutorStreamChunk
+	done       chan struct{}
+	abort      chan struct{}
+	finished   chan struct{}
+	closeOnce  sync.Once
+	abortOnce  sync.Once
+	onDone     func()
+	mu         sync.Mutex
+	closed     bool
+	closeErr   error
 }
 
 type rpcStreamEmitRequest struct {
-	StreamID string `json:"stream_id"`
-	Payload  []byte `json:"payload,omitempty"`
-	Error    string `json:"error,omitempty"`
+	StreamID    string           `json:"stream_id"`
+	Payload     []byte           `json:"payload,omitempty"`
+	Error       string           `json:"error,omitempty"`
+	ErrorDetail *pluginabi.Error `json:"error_detail,omitempty"`
 }
 
 type rpcStreamCloseRequest struct {
-	StreamID string `json:"stream_id"`
-	Error    string `json:"error,omitempty"`
+	StreamID    string           `json:"stream_id"`
+	Error       string           `json:"error,omitempty"`
+	ErrorDetail *pluginabi.Error `json:"error_detail,omitempty"`
+}
+
+func pluginStreamFailure(message string, detail *pluginabi.Error) error {
+	if detail != nil {
+		errorDetail := *detail
+		if errorDetail.Message == "" {
+			errorDetail.Message = message
+		}
+		return decodePluginError(&errorDetail)
+	}
+	if message != "" {
+		return fmt.Errorf("%s", message)
+	}
+	return nil
 }
 
 func newStreamBridge() *streamBridge {
@@ -150,7 +169,7 @@ func (e *streamEntry) emit(ctx context.Context, chunk pluginapi.ExecutorStreamCh
 	return fmt.Errorf("stream is closed")
 }
 
-func (e *streamEntry) close(errorMessage string) {
+func (e *streamEntry) close(err error) {
 	if e == nil {
 		return
 	}
@@ -158,9 +177,7 @@ func (e *streamEntry) close(errorMessage string) {
 		func() {
 			e.mu.Lock()
 			e.closed = true
-			if errorMessage != "" {
-				e.closeErr = fmt.Errorf("%s", errorMessage)
-			}
+			e.closeErr = err
 			close(e.done)
 			e.mu.Unlock()
 		},
@@ -186,7 +203,7 @@ func (b *streamBridge) open(
 	ctx context.Context,
 	onDone ...func(),
 ) (string, <-chan pluginapi.ExecutorStreamChunk, func()) {
-	if b == nil {
+	if b == nil || (ctx != nil && ctx.Err() != nil) {
 		chunks := make(chan pluginapi.ExecutorStreamChunk)
 		close(chunks)
 		return "", chunks, func() {}
@@ -201,7 +218,13 @@ func (b *streamBridge) open(
 			b.remove(id, entry)
 		},
 	)
+	entry.pluginID, entry.instanceID = modelStreamOwner(ctx)
 	b.mu.Lock()
+	if instance := hostCallbackInstanceFromContext(ctx); instance != nil && instance.closed.Load() {
+		b.mu.Unlock()
+		entry.cancel()
+		return "", entry.chunks, func() {}
+	}
 	b.streams[id] = entry
 	b.mu.Unlock()
 	cleanup := func() {
@@ -229,6 +252,10 @@ func (b *streamBridge) emit(ctx context.Context, id string, chunk pluginapi.Exec
 	if entry == nil {
 		return fmt.Errorf("stream %s is not open", id)
 	}
+	pluginID, instanceID := modelStreamOwner(ctx)
+	if entry.pluginID != pluginID || entry.instanceID != instanceID {
+		return fmt.Errorf("stream does not belong to the calling plugin instance")
+	}
 	if err := entry.emit(ctx, chunk); err != nil {
 		return fmt.Errorf("stream %s: %w", id, err)
 	}
@@ -242,7 +269,43 @@ func (b *streamBridge) close(id string, errorMessage string) {
 	b.mu.Lock()
 	entry := b.streams[id]
 	b.mu.Unlock()
-	entry.close(errorMessage)
+	entry.close(pluginStreamFailure(errorMessage, nil))
+}
+
+func (b *streamBridge) closeOwned(ctx context.Context, id string, err error) error {
+	if b == nil || id == "" {
+		return nil
+	}
+	b.mu.Lock()
+	entry := b.streams[id]
+	b.mu.Unlock()
+	if entry == nil {
+		return nil
+	}
+	pluginID, instanceID := modelStreamOwner(ctx)
+	if entry.pluginID != pluginID || entry.instanceID != instanceID {
+		return fmt.Errorf("stream does not belong to the calling plugin instance")
+	}
+	entry.close(err)
+	return nil
+}
+
+func (b *streamBridge) closeInstance(pluginID string, instanceID uintptr) {
+	if b == nil {
+		return
+	}
+	b.mu.Lock()
+	var entries []*streamEntry
+	for id, entry := range b.streams {
+		if entry.pluginID == pluginID && entry.instanceID == instanceID {
+			delete(b.streams, id)
+			entries = append(entries, entry)
+		}
+	}
+	b.mu.Unlock()
+	for _, entry := range entries {
+		entry.cancel()
+	}
 }
 
 func (b *streamBridge) abort(id string) {

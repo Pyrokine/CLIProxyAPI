@@ -3,9 +3,12 @@ package home
 import (
 	"context"
 	"errors"
+	"os"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/Pyrokine/CLIProxyAPI/v6/internal/config"
 	"github.com/redis/go-redis/v9"
 )
 
@@ -58,4 +61,63 @@ func TestReceiveHomeSubscriptionEventKeepsSilentConnectionHealthy(t *testing.T) 
 	if subscription.pingCalls != 1 {
 		t.Fatalf("ping calls = %d, want 1", subscription.pingCalls)
 	}
+}
+
+func TestFusionHomeHeartbeatOnlyEmptyPongExtendsDeadline(t *testing.T) {
+	for _, sample := range []struct {
+		label       string
+		pong        *redis.Pong
+		wantConfigs int
+	}{
+		{"configuration activity", nil, 2},
+		{"unrelated pong payload", &redis.Pong{Payload: "probe"}, 1},
+		{"persisted empty pong", &redis.Pong{}, 2},
+	} {
+		t.Run(
+			sample.label, func(t *testing.T) {
+				synctest.Test(
+					t, func(t *testing.T) {
+						client := New(config.HomeConfig{Enabled: true})
+						client.testOperationTimeout = 10 * time.Millisecond
+						message := &redis.Message{Channel: "config", Payload: "{}"}
+						first := any(message)
+						if sample.pong != nil {
+							first = sample.pong
+						}
+						sub := &timedHomeSubscription{events: []any{first, message, message}}
+						count := 0
+						err := client.consumeConfigSubscription(
+							t.Context(), sub, time.Now().Add(10*time.Millisecond), func([]byte) error {
+								count++
+								return nil
+							},
+						)
+						if !errors.Is(err, os.ErrDeadlineExceeded) || count != sample.wantConfigs {
+							t.Fatalf("subscription error=%v configs=%d, want %d", err, count, sample.wantConfigs)
+						}
+					},
+				)
+			},
+		)
+	}
+}
+
+type timedHomeSubscription struct {
+	fakeHomeSubscription
+	events []any
+}
+
+func (s *timedHomeSubscription) ReceiveTimeout(_ context.Context, remaining time.Duration) (any, error) {
+	delay := 4 * time.Millisecond
+	if remaining <= delay || len(s.events) == 0 {
+		time.Sleep(remaining)
+		return nil, os.ErrDeadlineExceeded
+	}
+	time.Sleep(delay)
+	if len(s.events) == 3 {
+		time.Sleep(time.Millisecond)
+	}
+	event := s.events[0]
+	s.events = s.events[1:]
+	return event, nil
 }

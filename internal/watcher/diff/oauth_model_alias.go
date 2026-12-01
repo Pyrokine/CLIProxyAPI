@@ -59,6 +59,9 @@ func summarizeOAuthModelAliasList(list []config.OAuthModelAlias) modelsSummary {
 		if alias.ForceMapping {
 			key += "|force-mapping"
 		}
+		if alias.OpenAPI != nil {
+			key += "|openapi=" + formatOptionalConfigValue(alias.OpenAPI)
+		}
 		if _, exists := seen[key]; exists {
 			continue
 		}

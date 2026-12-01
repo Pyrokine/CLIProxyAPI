@@ -43,7 +43,8 @@ func checkPluginRepairReceipt(
 		t.Fatalf("status=%d want %d; body=%s", res.Code, status, res.Body)
 	}
 	result := decodeMutationHeader(t, res)
-	if result.Outcome != outcome || !result.AuditAvailable || result.ConfirmedEffect != (len(effects) != 0) || len(result.Effects) != len(effects) {
+	if result.Outcome != outcome || !result.AuditAvailable || result.ConfirmedEffect != (len(effects) != 0) ||
+		len(result.Effects) != len(effects) {
 		t.Fatalf("mutation result=%+v; want %s %v", result, outcome, effects)
 	}
 	for _, kind := range effects {
@@ -69,7 +70,8 @@ func TestPluginRepairStoreReceiptsAndSavedEnabledState(t *testing.T) {
 	const artifactURL = "https://registry.fixture.invalid/fixture.zip"
 	archive := pluginStoreTestArchive(t, "fixture.so", "synthetic artifact, never loaded")
 	registry := fmt.Sprintf(
-		`{"schema_version":2,"plugins":[{"id":"fixture","name":"Fixture","description":"Synthetic plugin","author":"Fixture","version":"0.2.0",`+
+		(`{"schema_version":2,"plugins":[{"id":"fixture","name":"Fixture","description":"Synthetic plugin",`+
+			`"author":"Fixture","version":"0.2.0",`)+
 			`"install":{"type":"direct","artifacts":[{"goos":"linux","goarch":"amd64","url":%q,"sha256":"%x"}]}}]}`,
 		artifactURL, sha256.Sum256(archive),
 	)
@@ -98,7 +100,8 @@ func TestPluginRepairStoreReceiptsAndSavedEnabledState(t *testing.T) {
 					}
 					configs["fixture"] = pluginConfigFromYAML(
 						t,
-						"enabled: false\npriority: 7\nmode: retained\nstore:\n  id: fixture\n  version: v0.1.0\n  source-url: "+registryURL+"\n",
+						("enabled: false\npriority: 7\nmode: retained\nstore:\n  id: fixture\n  "+
+							"version: v0.1.0\n  source-url: ")+registryURL+"\n",
 					)
 				}
 				h := newConfigListTestHandler(
@@ -125,7 +128,8 @@ func TestPluginRepairStoreReceiptsAndSavedEnabledState(t *testing.T) {
 				applied := 0
 				h.configCommitted = func(_ context.Context, commit ConfigCommit) error {
 					applied++
-					if enabled := pluginInstanceEnabled(commit.Config.Plugins.Configs["fixture"]); enabled == test.update {
+					if enabled := pluginInstanceEnabled(
+						commit.Config.Plugins.Configs["fixture"]); enabled == test.update {
 						t.Errorf("runtime received enabled=%v, update=%v", enabled, test.update)
 					}
 					if test.failure {
@@ -227,7 +231,8 @@ func TestPluginRepairDeleteReturnsCommittedEffects(t *testing.T) {
 				}
 				if err := json.Unmarshal(
 					res.Body.Bytes(), &body,
-				); err != nil || !body.FileDeleted || !body.ConfiguredRemoved || body.RestartRequired != (test.status == http.StatusConflict) {
+				); err != nil || !body.FileDeleted ||
+					!body.ConfiguredRemoved || body.RestartRequired != (test.status == http.StatusConflict) {
 					t.Fatalf("deletion response=%s", res.Body)
 				}
 				files, err := filepath.Glob(filepath.Join(dir, "fixture-*"))
@@ -275,7 +280,8 @@ func TestPluginRepairRateLimitUnbanDistinguishesRuntimeAndPersistence(t *testing
 						t, engine, res, http.StatusOK, "succeeded", "security.runtime_applied", "security.persisted",
 					)
 					saved, err := h.stateStore.loadRateLimitState(context.Background())
-					if err != nil || saved == nil || len(saved.ActiveBans) != 0 || len(saved.Events) != 1 || saved.Events[0].Type != rateLimitEventManualUnban {
+					if err != nil || saved == nil || len(saved.ActiveBans) != 0 ||
+						len(saved.Events) != 1 || saved.Events[0].Type != rateLimitEventManualUnban {
 						t.Fatalf("saved rate-limit state=%+v err=%v", saved, err)
 					}
 				}
@@ -325,7 +331,8 @@ func TestPluginRepairConfigReadbackRetainsSelectedVersionPrecisionAndRedaction(t
 	engine.GET("/plugins/:id/config", h.GetPluginConfig)
 	engine.GET("/plugins", h.ListPlugins)
 	engine.GET("/mutations/:mutation_id", h.GetMutationResult)
-	patch := `{"priority":0,"api-key":"synthetic-private-value","options":{"nested":[9007199254740993,0.1234567890123456789],"label":"changed"},"mode":null}`
+	patch := (`{"priority":0,"api-key":"synthetic-private-value","options":{"nested":[9007199254740993,` +
+		`0.1234567890123456789],"label":"changed"},"mode":null}`)
 	res := pluginRepairRequest(engine, http.MethodPatch, "/plugins/fixture/config", patch)
 	checkPluginRepairReceipt(
 		t, engine, res, http.StatusOK, "succeeded", "configuration.persisted", "configuration.published",

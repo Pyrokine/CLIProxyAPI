@@ -15,6 +15,8 @@ import (
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/auth/codex"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/auth/kimi"
 	xaiauth "github.com/Pyrokine/CLIProxyAPI/v6/internal/auth/xai"
+	"github.com/Pyrokine/CLIProxyAPI/v6/internal/pluginhost"
+	"github.com/Pyrokine/CLIProxyAPI/v6/internal/pluginstore"
 	sdkAuth "github.com/Pyrokine/CLIProxyAPI/v6/sdk/auth"
 	coreauth "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/auth"
 	"github.com/Pyrokine/CLIProxyAPI/v6/sdk/proxyutil"
@@ -70,7 +72,7 @@ func oauthStartFromContext(ctx context.Context) *oauthStartOptions {
 	return options
 }
 
-// StartOAuth starts a built-in login using the requested proxy and optional target.
+// StartOAuth starts a built-in or plugin login using the requested proxy and optional target.
 func (h *Handler) StartOAuth(c *gin.Context) {
 	c.Header("Cache-Control", "no-store")
 	fail := func(status int, message string) {
@@ -84,6 +86,7 @@ func (h *Handler) StartOAuth(c *gin.Context) {
 	}
 	var request struct {
 		Provider  string          `json:"provider"`
+		PluginID  json.RawMessage `json:"plugin_id"`
 		Nonce     string          `json:"nonce"`
 		Name      *string         `json:"name"`
 		AuthIndex *string         `json:"auth_index"`
@@ -109,16 +112,42 @@ func (h *Handler) StartOAuth(c *gin.Context) {
 		fail(http.StatusBadRequest, "oauth initiator credential is required")
 		return
 	}
+	var pluginID string
+	if request.PluginID != nil {
+		if err := json.Unmarshal(request.PluginID, &pluginID); err != nil {
+			fail(http.StatusBadRequest, "invalid OAuth plugin id")
+			return
+		}
+		pluginID = pluginstore.CanonicalPluginID(pluginID)
+		if !pluginhost.ValidatePluginID(pluginID) {
+			fail(http.StatusBadRequest, "invalid OAuth plugin id")
+			return
+		}
+	}
 	requestedProvider := request.Provider
-	if strings.EqualFold(strings.TrimSpace(requestedProvider), "gemini-cli") {
+	if pluginID == "" && strings.EqualFold(strings.TrimSpace(requestedProvider), "gemini-cli") {
 		requestedProvider = "gemini"
 	}
 	provider, err := normalizeOAuthProvider(requestedProvider)
-	if err != nil {
-		fail(http.StatusBadRequest, "unsupported OAuth provider")
-		return
+	var plugin pluginOAuthHost
+	if err != nil || pluginID != "" {
+		provider, err = normalizePluginOAuthProvider(request.Provider)
+		plugin = h.pluginOAuthHost()
+		if err != nil {
+			fail(http.StatusBadRequest, "unsupported OAuth provider")
+			return
+		}
+		if pluginID != "" {
+			if _, supported := plugin.(pluginOAuthRouteHost); !supported {
+				fail(http.StatusConflict, "selected OAuth plugin is unavailable")
+				return
+			}
+		} else if plugin == nil || !plugin.HasAuthProvider(provider) {
+			fail(http.StatusBadRequest, "unsupported OAuth provider")
+			return
+		}
 	}
-	if provider == "copilot" && !sdkAuth.CopilotOAuthAvailable() {
+	if plugin == nil && provider == "copilot" && !sdkAuth.CopilotOAuthAvailable() {
 		fail(http.StatusServiceUnavailable, "Copilot OAuth is not configured")
 		return
 	}
@@ -127,7 +156,7 @@ func (h *Handler) StartOAuth(c *gin.Context) {
 		kimiDomain = kimi.AIDomain
 	}
 	if request.Domain != nil {
-		if provider != "kimi" && provider != "kimi-ai" {
+		if plugin != nil || provider != "kimi" && provider != "kimi-ai" {
 			fail(http.StatusBadRequest, "domain is supported only for Kimi OAuth")
 			return
 		}
@@ -161,7 +190,7 @@ func (h *Handler) StartOAuth(c *gin.Context) {
 		options.proxyURL = &proxyURL
 	}
 	if request.Name != nil || request.AuthIndex != nil {
-		if !slices.Contains(oauthTargetedProviders, provider) {
+		if plugin != nil || !slices.Contains(oauthTargetedProviders, provider) {
 			fail(http.StatusUnprocessableEntity, "this provider does not identify the account for targeted login")
 			return
 		}
@@ -183,6 +212,16 @@ func (h *Handler) StartOAuth(c *gin.Context) {
 	}
 
 	c.Request = c.Request.WithContext(context.WithValue(c.Request.Context(), oauthStartContextKey{}, options))
+	if plugin != nil {
+		if !h.startPluginOAuth(c, provider, plugin, pluginID) {
+			if pluginID != "" {
+				fail(http.StatusConflict, "selected OAuth plugin or entry is unavailable")
+			} else {
+				fail(http.StatusServiceUnavailable, "authentication provider unavailable")
+			}
+		}
+		return
+	}
 	switch provider {
 	case "anthropic":
 		h.RequestAnthropicToken(c)

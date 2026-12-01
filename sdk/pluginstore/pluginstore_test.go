@@ -149,3 +149,26 @@ func validTestManifest() Manifest {
 		Repository:  "https://github.com/author-name/sample-provider",
 	}
 }
+
+func TestFusionPluginLocalesManifestRoundTrip(t *testing.T) {
+	input := map[string]PluginLocale{"zh_cn": {Name: " Localized ", Tags: []string{"one"}}}
+	manifest, err := ManifestFromRelease(
+		DefaultSource(), Plugin{
+			ID: "sample", Name: "Base", Description: "Base description", Author: "Test",
+			Repository: "https://github.com/example/sample", Locales: input,
+		}, Release{TagName: "v1.2.3"},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	input["zh_cn"].Tags[0] = "mutated"
+	plugin := manifest.Plugin()
+	if got := plugin.Locales["zh-CN"]; got.Name != "Localized" || len(got.Tags) != 1 || got.Tags[0] != "one" ||
+		manifest.ReleaseTag != "v1.2.3" || manifest.SourceID != DefaultSourceID {
+		t.Fatalf("manifest locale or pinned source = %#v", manifest)
+	}
+	plugin.Locales["zh-CN"].Tags[0] = "mutated"
+	if manifest.Locales["zh-CN"].Tags[0] != "one" {
+		t.Fatal("plugin result aliases installed manifest")
+	}
+}

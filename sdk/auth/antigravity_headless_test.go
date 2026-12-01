@@ -28,6 +28,18 @@ func antigravityResponse(statusCode int, body string) *http.Response {
 	}
 }
 
+func TestAntigravityVersionUpdaterSkipsFetchAfterCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	stop := auth.StartAntigravityVersionUpdater(
+		ctx, func() string {
+			t.Error("version updater requested a proxy after cancellation")
+			return "direct"
+		},
+	)
+	stop()
+}
+
 func TestAntigravityHeadlessOAuthUsesInjectedClientWithoutPersistence(t *testing.T) {
 	credentialRoot := t.TempDir()
 	t.Setenv("HOME", credentialRoot)

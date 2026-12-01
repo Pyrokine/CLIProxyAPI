@@ -149,6 +149,7 @@ type HomeDispatchSelection struct {
 	Auth                       *Auth
 	Executor                   ProviderExecutor
 	Provider                   string
+	selectionID                string
 	CanonicalSessionID         string
 	ParentSessionID            string
 	requestRetry               int

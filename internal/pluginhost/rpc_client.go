@@ -5,7 +5,11 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
+	"net/http"
+	"slices"
 	"strings"
+	"time"
 
 	"github.com/Pyrokine/CLIProxyAPI/v6/sdk/pluginabi"
 	"github.com/Pyrokine/CLIProxyAPI/v6/sdk/pluginapi"
@@ -13,14 +17,18 @@ import (
 )
 
 type rpcPluginAdapter struct {
-	id       string
-	host     *Host
-	client   pluginClient
-	instance *hostCallbackInstance
+	id               string
+	host             *Host
+	client           pluginClient
+	instance         *hostCallbackInstance
+	omitFrontendBody bool
+	omitBeforeBody   bool
+	omitAfterBody    bool
 }
 
 type rpcAuthProvider struct {
 	*rpcPluginAdapter
+	registration *rpcIdentifierResponse
 }
 
 type rpcFrontendAuthProvider struct {
@@ -45,9 +53,11 @@ type rpcResponseNormalizer struct {
 }
 
 type rpcError struct {
-	Code       string
-	message    string
-	httpStatus int
+	Code              string
+	message           string
+	httpStatus        int
+	retryAfterSeconds int
+	credentialScoped  bool
 }
 
 func (e rpcError) Error() string {
@@ -56,6 +66,42 @@ func (e rpcError) Error() string {
 
 func (e rpcError) StatusCode() int {
 	return e.httpStatus
+}
+
+func (e rpcError) IsCredentialScoped() bool {
+	return e.credentialScoped || e.Code == pluginabi.ErrorCodeCredentialQuota
+}
+
+func (e rpcError) IsRequestScoped() bool {
+	return !e.IsCredentialScoped() && e.Code == pluginabi.ErrorCodeRequestScoped
+}
+
+func (e rpcError) IsModelCapacityError() bool {
+	return e.httpStatus == http.StatusTooManyRequests && !e.IsCredentialScoped() &&
+		e.Code == pluginabi.ErrorCodeTransientRateLimit
+}
+
+func (e rpcError) RetryAfter() *time.Duration {
+	if e.retryAfterSeconds <= 0 || int64(e.retryAfterSeconds) > math.MaxInt64/int64(time.Second) {
+		return nil
+	}
+	duration := time.Duration(e.retryAfterSeconds) * time.Second
+	return &duration
+}
+
+func decodePluginError(detail *pluginabi.Error) rpcError {
+	message := strings.TrimSpace(detail.Message)
+	if message == "" {
+		message = "plugin call failed"
+	}
+	status := detail.HTTPStatus
+	if status < http.StatusBadRequest || status >= 600 {
+		status = 0
+	}
+	return rpcError{
+		Code: strings.TrimSpace(detail.Code), message: message, httpStatus: status,
+		retryAfterSeconds: detail.RetryAfterSeconds, credentialScoped: detail.CredentialScoped,
+	}
 }
 
 func normalizedPluginSchemaVersion(version uint32) uint32 {
@@ -78,8 +124,9 @@ func registerRPCPlugin(
 	}
 	resp, errCall := callPlugin[rpcRegistration](
 		ctx, client, method, rpcLifecycleRequest{
-			ConfigYAML:    bytes.Clone(configYAML),
-			SchemaVersion: pluginabi.SchemaVersion,
+			ConfigYAML:         bytes.Clone(configYAML),
+			SchemaVersion:      pluginabi.SchemaVersion,
+			MultiAuthProviders: true,
 		},
 	)
 	if errCall != nil {
@@ -88,6 +135,9 @@ func registerRPCPlugin(
 	schemaVersion := normalizedPluginSchemaVersion(resp.SchemaVersion)
 	if schemaVersion > pluginabi.SchemaVersion {
 		return pluginapi.Plugin{}, fmt.Errorf("plugin schema version %d is not supported", resp.SchemaVersion)
+	}
+	if resp.Capabilities.RequiresRawBodyBefore || resp.Capabilities.RequiresRawBodyAfter {
+		return pluginapi.Plugin{}, fmt.Errorf("plugin requires unsupported raw-body editing")
 	}
 	adapter := &rpcPluginAdapter{id: id, host: host, client: client, instance: pluginCallbackInstance(client)}
 	plugin := pluginapi.Plugin{
@@ -109,10 +159,28 @@ func registerRPCPlugin(
 		plugin.Capabilities.ModelProvider = adapter
 	}
 	if resp.Capabilities.AuthProvider {
-		plugin.Capabilities.AuthProvider = rpcAuthProvider{rpcPluginAdapter: adapter}
+		provider := rpcAuthProvider{rpcPluginAdapter: adapter}
+		if schemaVersion >= pluginabi.SchemaVersionMultiAuthProviders {
+			entry, err := callPlugin[rpcIdentifierResponse](
+				ctx, client, pluginabi.MethodAuthIdentifier, rpcEmptyResponse{},
+			)
+			if err != nil {
+				return pluginapi.Plugin{}, fmt.Errorf("load plugin auth providers: %w", err)
+			}
+			if entry.Identifier == "" && len(entry.Identifiers) == 0 && len(entry.Entries) == 0 {
+				return pluginapi.Plugin{}, fmt.Errorf("plugin declares auth support without a login identifier")
+			}
+			provider.registration = &entry
+		}
+		plugin.Capabilities.AuthProvider = provider
 	}
 	if resp.Capabilities.FrontendAuthProvider {
 		plugin.Capabilities.FrontendAuthProvider = rpcFrontendAuthProvider{rpcPluginAdapter: adapter}
+		if schemaVersion >= pluginabi.SchemaVersionFrontendAuthOmitBody {
+			adapter.omitFrontendBody = resp.Capabilities.FrontendAuthProviderOmitBody ||
+				resp.Capabilities.FrontendAuthOmitBody
+			plugin.Capabilities.FrontendAuthProviderOmitBody = adapter.omitFrontendBody
+		}
 	}
 	if resp.Capabilities.Scheduler {
 		plugin.Capabilities.Scheduler = adapter
@@ -128,6 +196,12 @@ func registerRPCPlugin(
 	}
 	if resp.Capabilities.RequestInterceptor {
 		plugin.Capabilities.RequestInterceptor = adapter
+		if schemaVersion >= pluginabi.SchemaVersionRequestInterceptorOmitBody {
+			adapter.omitBeforeBody = resp.Capabilities.RequestInterceptorOmitBodyBefore
+			adapter.omitAfterBody = resp.Capabilities.RequestInterceptorOmitBodyAfter
+			plugin.Capabilities.RequestInterceptorOmitBodyBefore = adapter.omitBeforeBody
+			plugin.Capabilities.RequestInterceptorOmitBodyAfter = adapter.omitAfterBody
+		}
 	}
 	if resp.Capabilities.RequestLifecyclePlugin {
 		plugin.Capabilities.RequestLifecyclePlugin = adapter
@@ -346,15 +420,7 @@ func decodeEnvelopeResult[T any](envelope pluginabi.Envelope) (T, error) {
 	var zero T
 	if !envelope.OK {
 		if envelope.Error != nil {
-			message := strings.TrimSpace(envelope.Error.Message)
-			if message == "" {
-				message = "plugin call failed"
-			}
-			return zero, rpcError{
-				Code:       strings.TrimSpace(envelope.Error.Code),
-				message:    message,
-				httpStatus: envelope.Error.HTTPStatus,
-			}
+			return zero, decodePluginError(envelope.Error)
 		}
 		return zero, fmt.Errorf("plugin call failed")
 	}
@@ -431,7 +497,31 @@ func callPluginIdentifier(client pluginClient, method string) string {
 }
 
 func (a rpcAuthProvider) Identifier() string {
+	if a.registration != nil {
+		return a.registration.Identifier
+	}
 	return callPluginIdentifier(a.client, pluginabi.MethodAuthIdentifier)
+}
+
+func (a rpcAuthProvider) Identifiers() []string {
+	if a.registration == nil {
+		return nil
+	}
+	return slices.Clone(a.registration.Identifiers)
+}
+
+func (a rpcAuthProvider) CredentialProviders() []string {
+	if a.registration == nil {
+		return nil
+	}
+	return slices.Clone(a.registration.CredentialProviders)
+}
+
+func (a rpcAuthProvider) AuthEntries() []pluginapi.AuthProviderEntry {
+	if a.registration == nil {
+		return nil
+	}
+	return slices.Clone(a.registration.Entries)
 }
 
 func (a rpcFrontendAuthProvider) Identifier() string {
@@ -504,6 +594,14 @@ func (a *rpcPluginAdapter) Authenticate(
 	ctx context.Context,
 	req pluginapi.FrontendAuthRequest,
 ) (pluginapi.FrontendAuthResponse, error) {
+	if a.omitFrontendBody {
+		wire := struct {
+			pluginapi.FrontendAuthRequest
+			Body        *struct{} `json:",omitempty"`
+			DecodedBody *struct{} `json:",omitempty"`
+		}{FrontendAuthRequest: req}
+		return callPlugin[pluginapi.FrontendAuthResponse](ctx, a.client, pluginabi.MethodFrontendAuthAuthenticate, wire)
+	}
 	return callPlugin[pluginapi.FrontendAuthResponse](ctx, a.client, pluginabi.MethodFrontendAuthAuthenticate, req)
 }
 
@@ -531,7 +629,15 @@ func (a *rpcPluginAdapter) ExecuteStream(
 		return pluginapi.ExecutorStreamResponse{}, fmt.Errorf("plugin stream bridge is unavailable")
 	}
 	callbackID, closeCallback := a.openHostCallbackContext(ctx)
-	streamID, chunks, cleanup := a.host.streams.open(ctx, closeCallback)
+	streamCtx := ctx
+	if a.instance != nil {
+		streamCtx = withHostCallbackInstance(withHostCallbackPluginID(ctx, a.id), a.instance)
+	}
+	streamID, chunks, cleanup := a.host.streams.open(streamCtx, closeCallback)
+	if streamID == "" {
+		closeCallback()
+		return pluginapi.ExecutorStreamResponse{}, fmt.Errorf("plugin stream owner is no longer active")
+	}
 	rpcReq := rpcExecutorRequest{
 		ExecutorRequest: req,
 		StreamID:        streamID,
@@ -549,9 +655,9 @@ func (a *rpcPluginAdapter) ExecuteStream(
 			out <- chunk
 		}
 		close(out)
-		return pluginapi.ExecutorStreamResponse{Headers: resp.Headers, Chunks: out}, nil
+		chunks = out
 	}
-	return pluginapi.ExecutorStreamResponse{Headers: resp.Headers, Chunks: chunks}, nil
+	return pluginapi.ExecutorStreamResponse{Headers: resp.Headers, Chunks: chunks, Attribution: resp.Attribution}, nil
 }
 
 //goland:noinspection GoUnnecessarilyExportedIdentifiers
@@ -599,31 +705,33 @@ func (a *rpcPluginAdapter) NormalizeRequest(
 }
 
 func (a *rpcPluginAdapter) InterceptRequestBeforeAuth(
-	ctx context.Context,
-	req pluginapi.RequestInterceptRequest,
+	ctx context.Context, req pluginapi.RequestInterceptRequest,
 ) (pluginapi.RequestInterceptResponse, error) {
-	callbackID, closeCallback := a.openHostCallbackContext(ctx)
-	defer closeCallback()
-	return callPlugin[pluginapi.RequestInterceptResponse](
-		ctx, a.client, pluginabi.MethodRequestInterceptBefore, rpcRequestInterceptRequest{
-			RequestInterceptRequest: req,
-			HostCallbackID:          callbackID,
-		},
-	)
+	return a.callRequestInterceptor(ctx, req, pluginabi.MethodRequestInterceptBefore, a.omitBeforeBody)
 }
 
 func (a *rpcPluginAdapter) InterceptRequestAfterAuth(
-	ctx context.Context,
-	req pluginapi.RequestInterceptRequest,
+	ctx context.Context, req pluginapi.RequestInterceptRequest,
+) (pluginapi.RequestInterceptResponse, error) {
+	return a.callRequestInterceptor(ctx, req, pluginabi.MethodRequestInterceptAfter, a.omitAfterBody)
+}
+
+func (a *rpcPluginAdapter) callRequestInterceptor(
+	ctx context.Context, req pluginapi.RequestInterceptRequest, method string, omitBody bool,
 ) (pluginapi.RequestInterceptResponse, error) {
 	callbackID, closeCallback := a.openHostCallbackContext(ctx)
 	defer closeCallback()
-	return callPlugin[pluginapi.RequestInterceptResponse](
-		ctx, a.client, pluginabi.MethodRequestInterceptAfter, rpcRequestInterceptRequest{
-			RequestInterceptRequest: req,
-			HostCallbackID:          callbackID,
-		},
-	)
+	wire := rpcRequestInterceptRequest{RequestInterceptRequest: req, HostCallbackID: callbackID}
+	if omitBody {
+		wire.Metadata = sanitizePluginMetadata(wire.Metadata)
+		return callPlugin[pluginapi.RequestInterceptResponse](
+			ctx, a.client, method, struct {
+				rpcRequestInterceptRequest
+				Body *struct{} `json:",omitempty"`
+			}{rpcRequestInterceptRequest: wire},
+		)
+	}
+	return callPlugin[pluginapi.RequestInterceptResponse](ctx, a.client, method, wire)
 }
 
 func (a *rpcPluginAdapter) HandleRequestComplete(
@@ -716,9 +824,14 @@ func (a *rpcPluginAdapter) HandleUsage(ctx context.Context, record pluginapi.Usa
 	if a == nil {
 		return
 	}
-	if _, errCall := callPlugin[rpcEmptyResponse](ctx, a.client, pluginabi.MethodUsageHandle, record); errCall != nil {
+	if errCall := a.deliverUsage(ctx, record); errCall != nil {
 		log.WithError(errCall).WithField("plugin_id", a.id).Error("pluginhost: usage delivery failed")
 	}
+}
+
+func (a *rpcPluginAdapter) deliverUsage(ctx context.Context, record pluginapi.UsageRecord) error {
+	_, err := callPlugin[rpcEmptyResponse](ctx, a.client, pluginabi.MethodUsageHandle, record)
+	return err
 }
 
 func (a *rpcPluginAdapter) RegisterCommandLine(

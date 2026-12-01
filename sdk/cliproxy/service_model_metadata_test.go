@@ -6,8 +6,60 @@ import (
 
 	internalconfig "github.com/Pyrokine/CLIProxyAPI/v6/internal/config"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/registry"
+	"github.com/Pyrokine/CLIProxyAPI/v6/internal/watcher/synthesizer"
 	coreauth "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/auth"
 )
+
+func TestRegisterVertexOpenAPICatalogUsesCredentialSettings(t *testing.T) {
+	cfg := &internalconfig.Config{
+		VertexCompatAPIKey: []internalconfig.VertexCompatKey{
+			{
+				APIKey: "fixture-vertex-key", OpenAPI: new(true), Prefix: "team",
+				Models: []internalconfig.VertexCompatModel{
+					{Name: "publishers/fixture/models/model", Alias: "partner"},
+					{Name: "publishers/fixture/models/model", Alias: "native", OpenAPI: new(false)},
+					{
+						Name: "fixture/other", Alias: "explicit-thinking",
+						Thinking: &registry.ThinkingSupport{Levels: []string{"high"}},
+					},
+				},
+			},
+		},
+	}
+	clients, err := synthesizer.NewConfigSynthesizer().Synthesize(
+		&synthesizer.SynthesisContext{
+			Config: cfg, IDGenerator: synthesizer.NewStableIDGenerator(),
+		},
+	)
+	if err != nil || len(clients) != 1 {
+		t.Fatalf("synthesis yielded %d clients: %v", len(clients), err)
+	}
+	auth := clients[0]
+	catalog := registry.GetGlobalRegistry()
+	t.Cleanup(func() { catalog.UnregisterClient(auth.ID) })
+	service := &Service{cfg: cfg}
+	service.registerModelsForAuthWithConfig(auth, cfg)
+	for _, tc := range []struct {
+		alias, publisher string
+		levels           []string
+	}{
+		{"team/partner", "fixture", []string{"low", "medium", "high"}},
+		{"team/native", "google", nil},
+		{"team/explicit-thinking", "fixture", []string{"high"}},
+	} {
+		info := catalog.GetModelInfoForClient(auth.ID, tc.alias)
+		if info == nil || info.OwnedBy != tc.publisher {
+			t.Fatalf("directory model %q = %+v, owner should be %q", tc.alias, info, tc.publisher)
+		}
+		var got []string
+		if info.Thinking != nil {
+			got = info.Thinking.Levels
+		}
+		if !reflect.DeepEqual(got, tc.levels) {
+			t.Fatalf("directory model %q thinking = %v, want %v", tc.alias, got, tc.levels)
+		}
+	}
+}
 
 func TestBuildCodexConfigModelsConfigurationUpdateCapability(t *testing.T) {
 	models := buildCodexConfigModels(
@@ -381,7 +433,8 @@ func TestBuildGeminiConfigModelsPreservesExplicitMetadataSources(t *testing.T) {
 						Models: []internalconfig.GeminiModel{{Name: id, Alias: "configured-model"}},
 					},
 				)
-				if len(models) != 1 || models[0].ID != "configured-model" || models[0].CatalogName != id || !models[0].UserDefined {
+				if len(models) != 1 || models[0].ID != "configured-model" || models[0].CatalogName != id ||
+					!models[0].UserDefined {
 					t.Fatalf("explicit unknown model was not preserved: %+v", models)
 				}
 				if id == "gpt-5.5" {

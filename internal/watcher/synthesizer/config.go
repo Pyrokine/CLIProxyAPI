@@ -16,6 +16,16 @@ import (
 // It handles Gemini, Claude, Codex, OpenAI-compat, and Vertex-compat providers.
 type ConfigSynthesizer struct{}
 
+// ConfigAPIKeyEntryIndex locates a key within an OpenAI-compatible provider group.
+const ConfigAPIKeyEntryIndex = "config_api_key_entry_index"
+
+func appendConnectionPoolIdentity(parts []string, pool *config.ProxyConnectionPoolConfig) []string {
+	if identity := pool.Identity(); identity != "" {
+		return append(parts, identity)
+	}
+	return parts
+}
+
 func stableConfigAuthRouteIdentity(parts ...any) (string, error) {
 	data, err := json.Marshal(parts)
 	if err != nil {
@@ -188,6 +198,11 @@ func (s *ConfigSynthesizer) synthesizeGeminiKeyEntries(
 		headers := config.NormalizeHeaders(entry.Headers)
 		idParts := []string{key, base, proxyURL, prefix, config.FormatSortedHeaders(headers)}
 		idParts = appendCredentialOverrideIdentity(idParts, entry.DisableCooling, entry.RequestRetry)
+		var pool *config.ProxyConnectionPoolConfig
+		if key != "" {
+			pool = entry.ConnectionPool
+		}
+		idParts = appendConnectionPoolIdentity(idParts, pool)
 		id, token := idGen.next(idKind, idParts...)
 		attrs := map[string]string{
 			"source":                      fmt.Sprintf("config:%s[%s]", sourceName, token),
@@ -210,13 +225,14 @@ func (s *ConfigSynthesizer) synthesizeGeminiKeyEntries(
 			return nil, err
 		}
 		a := &coreauth.Auth{
-			ID:         id,
-			Provider:   provider,
-			Label:      label,
-			Prefix:     prefix,
-			Status:     coreauth.StatusActive,
-			ProxyURL:   proxyURL,
-			Attributes: attrs,
+			ID:                  id,
+			Provider:            provider,
+			Label:               label,
+			Prefix:              prefix,
+			Status:              coreauth.StatusActive,
+			ProxyURL:            proxyURL,
+			ProxyConnectionPool: pool.Clone(),
+			Attributes:          attrs,
 			Metadata: credentialMetadata(
 				entry.DisableCooling, entry.RequestRetry, entry.RequestScopedErrors,
 			),
@@ -277,6 +293,11 @@ func (s *ConfigSynthesizer) synthesizeClaudeKeys(ctx *SynthesisContext) ([]*core
 			idParts = append(idParts, routeIdentity)
 		}
 		idParts = appendCredentialOverrideIdentity(idParts, ck.DisableCooling, ck.RequestRetry)
+		var pool *config.ProxyConnectionPoolConfig
+		if key != "" {
+			pool = ck.ConnectionPool
+		}
+		idParts = appendConnectionPoolIdentity(idParts, pool)
 		id, token := idGen.next("claude:apikey", idParts...)
 		attrs := map[string]string{
 			"source":                      fmt.Sprintf("config:claude[%s]", token),
@@ -306,13 +327,14 @@ func (s *ConfigSynthesizer) synthesizeClaudeKeys(ctx *SynthesisContext) ([]*core
 			return nil, err
 		}
 		a := &coreauth.Auth{
-			ID:         id,
-			Provider:   "claude",
-			Label:      "claude-apikey",
-			Prefix:     prefix,
-			Status:     coreauth.StatusActive,
-			ProxyURL:   proxyURL,
-			Attributes: attrs,
+			ID:                  id,
+			Provider:            "claude",
+			Label:               "claude-apikey",
+			Prefix:              prefix,
+			Status:              coreauth.StatusActive,
+			ProxyURL:            proxyURL,
+			ProxyConnectionPool: pool.Clone(),
+			Attributes:          attrs,
 			Metadata: credentialMetadata(
 				ck.DisableCooling, ck.RequestRetry, ck.RequestScopedErrors,
 			),
@@ -394,6 +416,11 @@ func (s *ConfigSynthesizer) synthesizeCodexStyleKeys(
 				idParts = append(idParts, "disable-codex-cloaking="+strconv.FormatBool(*entry.DisableCodexCloaking))
 			}
 		}
+		var pool *config.ProxyConnectionPoolConfig
+		if key != "" {
+			pool = entry.ConnectionPool
+		}
+		idParts = appendConnectionPoolIdentity(idParts, pool)
 		id, token := idGen.next(provider+":apikey", idParts...)
 		attrs := map[string]string{
 			"source":                      fmt.Sprintf("config:%s[%s]", provider, token),
@@ -427,13 +454,14 @@ func (s *ConfigSynthesizer) synthesizeCodexStyleKeys(
 			return nil, err
 		}
 		a := &coreauth.Auth{
-			ID:         id,
-			Provider:   provider,
-			Label:      provider + "-apikey",
-			Prefix:     prefix,
-			Status:     coreauth.StatusActive,
-			ProxyURL:   proxyURL,
-			Attributes: attrs,
+			ID:                  id,
+			Provider:            provider,
+			Label:               provider + "-apikey",
+			Prefix:              prefix,
+			Status:              coreauth.StatusActive,
+			ProxyURL:            proxyURL,
+			ProxyConnectionPool: pool.Clone(),
+			Attributes:          attrs,
 			Metadata: credentialMetadata(
 				entry.DisableCooling, entry.RequestRetry, entry.RequestScopedErrors,
 			),
@@ -480,13 +508,19 @@ func (s *ConfigSynthesizer) synthesizeOpenAICompat(ctx *SynthesisContext) ([]*co
 			idParts := appendCredentialOverrideIdentity(
 				[]string{key, base, proxyURL}, coolingIdentity, compat.RequestRetry,
 			)
+			var pool *config.ProxyConnectionPoolConfig
+			if key != "" {
+				pool = compat.EffectiveConnectionPool(*entry)
+			}
+			idParts = appendConnectionPoolIdentity(idParts, pool)
 			id, token := idGen.next(idKind, idParts...)
 			attrs := map[string]string{
-				"source":       fmt.Sprintf("config:%s[%s]", providerName, token),
-				"base_url":     base,
-				"compat_name":  compat.Name,
-				"provider_key": providerKey,
-				"config_index": strconv.Itoa(i),
+				"source":                      fmt.Sprintf("config:%s[%s]", providerName, token),
+				"base_url":                    base,
+				"compat_name":                 compat.Name,
+				"provider_key":                providerKey,
+				coreauth.AttributeConfigIndex: strconv.Itoa(i),
+				ConfigAPIKeyEntryIndex:        strconv.Itoa(j),
 			}
 			if compat.Priority != 0 {
 				attrs["priority"] = strconv.Itoa(compat.Priority)
@@ -502,13 +536,14 @@ func (s *ConfigSynthesizer) synthesizeOpenAICompat(ctx *SynthesisContext) ([]*co
 				return nil, err
 			}
 			a := &coreauth.Auth{
-				ID:         id,
-				Provider:   providerKey,
-				Label:      compat.Name,
-				Prefix:     prefix,
-				Status:     coreauth.StatusActive,
-				ProxyURL:   proxyURL,
-				Attributes: attrs,
+				ID:                  id,
+				Provider:            providerKey,
+				Label:               compat.Name,
+				Prefix:              prefix,
+				Status:              coreauth.StatusActive,
+				ProxyURL:            proxyURL,
+				ProxyConnectionPool: pool.Clone(),
+				Attributes:          attrs,
 				Metadata: credentialMetadata(
 					compat.DisableCooling, compat.RequestRetry, compat.RequestScopedErrors,
 				),
@@ -581,6 +616,11 @@ func (s *ConfigSynthesizer) synthesizeVertexCompat(ctx *SynthesisContext) ([]*co
 		idParts := appendCredentialOverrideIdentity(
 			[]string{key, base, proxyURL}, compat.DisableCooling, compat.RequestRetry,
 		)
+		var pool *config.ProxyConnectionPoolConfig
+		if key != "" {
+			pool = compat.ConnectionPool
+		}
+		idParts = appendConnectionPoolIdentity(idParts, pool)
 		id, token := idGen.next(idKind, idParts...)
 		attrs := map[string]string{
 			"source":                      fmt.Sprintf("config:vertex-apikey[%s]", token),
@@ -629,16 +669,17 @@ func (s *ConfigSynthesizer) synthesizeVertexCompat(ctx *SynthesisContext) ([]*co
 			return nil, err
 		}
 		a := &coreauth.Auth{
-			ID:         id,
-			Provider:   providerName,
-			Label:      "vertex-apikey",
-			Prefix:     prefix,
-			Status:     coreauth.StatusActive,
-			ProxyURL:   proxyURL,
-			Attributes: attrs,
-			Metadata:   credentialOverrideMetadata(compat.DisableCooling, compat.RequestRetry),
-			CreatedAt:  now,
-			UpdatedAt:  now,
+			ID:                  id,
+			Provider:            providerName,
+			Label:               "vertex-apikey",
+			Prefix:              prefix,
+			Status:              coreauth.StatusActive,
+			ProxyURL:            proxyURL,
+			ProxyConnectionPool: pool.Clone(),
+			Attributes:          attrs,
+			Metadata:            credentialOverrideMetadata(compat.DisableCooling, compat.RequestRetry),
+			CreatedAt:           now,
+			UpdatedAt:           now,
 		}
 		ApplyAuthExcludedModelsMeta(a, cfg, compat.ExcludedModels, "apikey")
 		out = append(out, a)

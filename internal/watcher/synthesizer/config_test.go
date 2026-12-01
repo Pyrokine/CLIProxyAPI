@@ -331,6 +331,31 @@ func TestConfigSynthesizer_ClaudeKeys(t *testing.T) {
 	}
 }
 
+func TestConfigSynthesizer_ClaudeKeys_ToolSearchReloadPreservesIdentity(t *testing.T) {
+	cfg := &config.Config{ClaudeKey: []config.ClaudeKey{{APIKey: "synthetic-route-key"}}}
+	var id string
+	for _, tc := range []struct {
+		opt  *bool
+		want string
+	}{{nil, ""}, {new(true), "true"}, {new(false), "false"}, {nil, ""}} {
+		cfg.ClaudeKey[0].NativeToolSearch = tc.opt
+		auths, err := NewConfigSynthesizer().Synthesize(
+			&SynthesisContext{
+				Config: cfg, IDGenerator: NewStableIDGenerator(),
+			},
+		)
+		if err != nil || len(auths) != 1 {
+			t.Fatalf("synthesis count=%d err=%v", len(auths), err)
+		}
+		if id == "" {
+			id = auths[0].ID
+		}
+		if got := auths[0].Attributes["native_tool_search"]; got != tc.want || auths[0].ID != id {
+			t.Fatalf("capability=%q want=%q, credential ID preserved=%t", got, tc.want, auths[0].ID == id)
+		}
+	}
+}
+
 func TestConfigSynthesizer_ClaudeKeys_SkipsEmptyAndHeaders(t *testing.T) {
 	synth := NewConfigSynthesizer()
 	ctx := &SynthesisContext{

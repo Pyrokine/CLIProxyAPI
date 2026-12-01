@@ -133,7 +133,7 @@ if err == nil {
 `executor.Options.SourceFormat` 指定请求格式，`ResponseFormat` 指定响应格式，未设置 `ResponseFormat` 时使用 `SourceFormat`
 ，非流式、流式和计数响应遵循相同规则
 
-Vertex 原生 Interactions 要求 `SourceFormat` 为 `translator.FormatInteractions`，并在选中凭证中启用以下任一标志：
+Vertex 原生 Interactions 要求 `SourceFormat` 为 `translator.FormatInteractions`，并在选中凭证中启用以下任意一个标志：
 `Metadata["native_interactions"]` 或 `Metadata["interactions"]` 为布尔值 `true`；`Attributes["interactions"]` 为 `"true"`
 或 `"1"`，字符串属性忽略大小写和首尾空白，metadata 字符串 `"true"` 不启用该功能
 
@@ -149,8 +149,8 @@ audio-only 模型不声明
 
 ```yaml
 client:
-  codex:
-    enable-apply-patch: true
+    codex:
+        enable-apply-patch: true
 ```
 
 执行器通过可选的 `auth.ApplyPatchSupport` 接口提供 `SupportsApplyPatch() bool`；实现了 `APIKeyConfigExecutor` 时，

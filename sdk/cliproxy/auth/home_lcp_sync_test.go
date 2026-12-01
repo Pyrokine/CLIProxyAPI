@@ -115,7 +115,7 @@ func homeLCPOptions(messages string) cliproxyexecutor.Options {
 func TestHomeExecuteBindsLCPToDispatchedAuth(t *testing.T) {
 	manager := NewManager(nil, nil, nil)
 	manager.SetConfig(&internalconfig.Config{Home: internalconfig.HomeConfig{Enabled: true}})
-	selector := NewSessionAffinitySelectorWithConfig(SessionAffinityConfig{TTL: time.Hour})
+	selector := NewSessionAffinitySelectorWithConfig(SessionAffinityConfig{TTL: time.Hour, RebindOn: "never"})
 	manager.SetSelector(selector)
 	t.Cleanup(selector.Stop)
 	dispatcher := &homeLCPRecordingDispatcher{}

@@ -28,6 +28,45 @@ func TestBuildConfigChangeDetailsClientCodexEnableApplyPatch(t *testing.T) {
 	}
 }
 
+func TestConfigDiffClaudeServerSideFallback(t *testing.T) {
+	for _, initial := range []string{"", "claude:\n  server-side-fallback: false\n"} {
+		off, err := config.ParseConfigBytes([]byte("port: 8317\n" + initial))
+		if err != nil || off.Claude.ServerSideFallback {
+			t.Fatalf("default/false config %#v, parse error %v", off, err)
+		}
+		on, err := config.ParseConfigBytes([]byte("port: 8317\nclaude:\n  server-side-fallback: true\n"))
+		if err != nil || !on.Claude.ServerSideFallback {
+			t.Fatalf("true config %#v, parse error %v", on, err)
+		}
+		expectContains(t, BuildConfigChangeDetails(off, on), "claude.server-side-fallback: false -> true")
+		expectContains(t, BuildConfigChangeDetails(on, off), "claude.server-side-fallback: true -> false")
+		if changes := BuildConfigChangeDetails(off, off); len(changes) != 0 {
+			t.Fatalf("unchanged config reported %v", changes)
+		}
+	}
+}
+
+func TestConfigDiffClaudeNativeToolSearch(t *testing.T) {
+	const key = "synthetic-diff-key"
+	const baseline = "claude-api-key:\n  - api-key: " + key + "\n"
+	oldCfg, err := config.ParseConfigBytes([]byte(baseline))
+	if err != nil {
+		t.Fatal(err)
+	}
+	newCfg, err := config.ParseConfigBytes(
+		[]byte(baseline + "    native-tool-search: false\nclaude:\n  tool-search: true\n"),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	changes := BuildConfigChangeDetails(oldCfg, newCfg)
+	expectContains(t, changes, "claude.tool-search: false -> true")
+	expectContains(t, changes, "claude[0].native-tool-search: inherit -> false")
+	if strings.Contains(strings.Join(changes, "\n"), key) {
+		t.Fatal("tool search change log exposed the credential")
+	}
+}
+
 func TestBuildConfigChangeDetailsIncludesPayloadChanges(t *testing.T) {
 	oldCfg := &config.Config{}
 	newCfg := &config.Config{
@@ -752,5 +791,44 @@ func TestTrimStrings(t *testing.T) {
 	out := trimStrings([]string{" a ", "b", "  c"})
 	if len(out) != 3 || out[0] != "a" || out[1] != "b" || out[2] != "c" {
 		t.Fatalf("unexpected trimmed strings: %v", out)
+	}
+}
+
+func TestCredentialConnectionPoolDiffRedactsConfiguration(t *testing.T) {
+	const key = "synthetic-unlogged-key"
+	const malformedTimeout = "synthetic-unlogged-value"
+	const endpoint = "https://unlogged-endpoint.invalid/v1"
+	before := &config.Config{
+		VertexCompatAPIKey: []config.VertexCompatKey{{APIKey: key, BaseURL: endpoint}},
+		OpenAICompatibility: []config.OpenAICompatibility{
+			{
+				Name: "fixture", BaseURL: endpoint,
+				APIKeyEntries: []config.OpenAICompatibilityAPIKey{{APIKey: key}},
+			},
+		},
+	}
+	after, err := config.Clone(before)
+	if err != nil {
+		t.Fatal(err)
+	}
+	after.VertexCompatAPIKey[0].ConnectionPool = &config.ProxyConnectionPoolConfig{IdleConnTimeout: malformedTimeout}
+	after.OpenAICompatibility[0].ConnectionPool = &config.ProxyConnectionPoolConfig{IdleConnTimeout: "21s"}
+	after.OpenAICompatibility[0].APIKeyEntries[0].ConnectionPool = &config.ProxyConnectionPoolConfig{
+		Enabled: new(false),
+	}
+	changes := strings.Join(BuildConfigChangeDetails(before, after), "\n")
+	for _, want := range []string{
+		"vertex[0].connection-pool: omitted -> configured (idle=invalid, max-idle-per-host=default)",
+		"connection-pool: omitted -> configured (idle=21s, max-idle-per-host=default)",
+		"api-key-entry[0].connection-pool: omitted -> opted out",
+	} {
+		if !strings.Contains(changes, want) {
+			t.Fatalf("missing %q in %q", want, changes)
+		}
+	}
+	for _, secret := range []string{key, endpoint, malformedTimeout} {
+		if strings.Contains(changes, secret) {
+			t.Fatal("configuration diff logged raw pool data")
+		}
 	}
 }

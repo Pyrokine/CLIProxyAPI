@@ -43,11 +43,9 @@ store:
 	dir := t.TempDir()
 	h := newConfigListTestHandler(
 		t, &config.Config{
-			SDKConfig: config.SDKConfig{
-				APIKeys: []string{"synthetic-client"},
-				APIKeyRules: map[string]config.APIKeyRule{
-					"synthetic-client": {Limits: []config.APIKeyPolicyLimit{{Window: "1h", Tokens: 100}}},
-				},
+			APIKeys: []string{"synthetic-client"},
+			APIKeyRules: map[string]config.APIKeyRule{
+				"synthetic-client": {Limits: []config.APIKeyPolicyLimit{{Window: "1h", Tokens: 100}}},
 			},
 			Plugins: config.PluginsConfig{
 				Dir: dir, Configs: map[string]config.PluginInstanceConfig{

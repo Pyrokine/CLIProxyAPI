@@ -9,8 +9,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io/fs"
-	"maps"
-	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -56,25 +54,7 @@ func (w *Watcher) reloadClientsWithConfig(
 	}
 
 	if len(affectedOAuthProviders) > 0 {
-		w.clientsMutex.Lock()
-		if w.currentAuths != nil {
-			filtered := make(map[string]*coreauth.Auth, len(w.currentAuths))
-			for id, auth := range w.currentAuths {
-				if auth == nil {
-					continue
-				}
-				provider := strings.ToLower(strings.TrimSpace(auth.Provider))
-				if _, match := matchProvider(provider, affectedOAuthProviders); match {
-					continue
-				}
-				filtered[id] = auth
-			}
-			w.currentAuths = filtered
-			log.Debugf("applying oauth-excluded-models to providers %v", affectedOAuthProviders)
-		} else {
-			w.currentAuths = nil
-		}
-		w.clientsMutex.Unlock()
+		log.Debugf("applying oauth-excluded-models to providers %v", affectedOAuthProviders)
 	}
 
 	geminiAPIKeyCount, vertexCompatAPIKeyCount, claudeAPIKeyCount, codexAPIKeyCount, xaiAPIKeyCount,
@@ -104,17 +84,16 @@ func (w *Watcher) reloadClientsWithConfig(
 	if rescanAuth {
 		w.authRescanMu.Lock()
 		w.clientsMutex.Lock()
-		parser := w.pluginAuthParser
-
 		w.lastAuthHashes = make(map[string]string)
-		w.lastAuthVersions = make(map[string]coreauth.PersistedVersion)
+		if w.lastAuthVersions == nil {
+			w.lastAuthVersions = make(map[string]coreauth.PersistedVersion)
+		}
 		cacheAuthContents := log.IsLevelEnabled(log.DebugLevel)
 		if cacheAuthContents {
 			w.lastAuthContents = make(map[string]*coreauth.Auth)
 		} else {
 			w.lastAuthContents = nil
 		}
-		w.fileAuthsByPath = make(map[string]map[string]*coreauth.Auth)
 		if resolvedAuthDir, errResolveAuthDir := util.ResolveAuthDir(cfg.AuthDir); errResolveAuthDir != nil {
 			log.Errorf("failed to resolve auth directory for hash cache: %v", errResolveAuthDir)
 		} else if resolvedAuthDir != "" {
@@ -124,8 +103,9 @@ func (w *Watcher) reloadClientsWithConfig(
 						return nil
 					}
 					if !info.IsDir() && strings.HasSuffix(strings.ToLower(info.Name()), ".json") {
-						readAt := time.Now()
-						if data, errReadFile := os.ReadFile(path); errReadFile == nil && len(data) > 0 {
+						if data, _, errReadFile := readAuthFile(
+							path, resolvedAuthDir,
+						); errReadFile == nil && len(data) > 0 {
 							sum := sha256.Sum256(data)
 							normalizedPath := w.normalizeAuthPath(path)
 							w.lastAuthHashes[normalizedPath] = hex.EncodeToString(sum[:])
@@ -142,21 +122,6 @@ func (w *Watcher) reloadClientsWithConfig(
 								var auth coreauth.Auth
 								if errParse := json.Unmarshal(data, &auth); errParse == nil {
 									w.lastAuthContents[normalizedPath] = &auth
-								}
-							}
-							ctx := &synthesizer.SynthesisContext{
-								Config:           cfg,
-								AuthDir:          resolvedAuthDir,
-								Now:              readAt,
-								IDGenerator:      synthesizer.NewStableIDGenerator(),
-								PluginAuthParser: parser,
-							}
-							generated, errSynthesize := synthesizer.SynthesizeAuthFile(ctx, path, data)
-							if errSynthesize != nil {
-								log.Errorf("failed to synthesize auth file %s: %v", filepath.Base(path), errSynthesize)
-							} else if len(generated) > 0 {
-								if pathAuths := authSliceToMap(generated); len(pathAuths) > 0 {
-									w.fileAuthsByPath[normalizedPath] = authIDSet(pathAuths)
 								}
 							}
 						}
@@ -178,7 +143,7 @@ func (w *Watcher) reloadClientsWithConfig(
 		metaAPIKeyCount +
 		openAICompatCount
 
-	w.refreshAuthState(forceAuthRefresh)
+	w.refreshAuthState(forceAuthRefresh, affectedOAuthProviders...)
 	w.notifyUsageRefresh()
 
 	log.Infof(
@@ -199,11 +164,47 @@ func (w *Watcher) reloadClientsWithConfig(
 }
 
 func (w *Watcher) addOrUpdateClient(path string) {
-	w.observeAuthFile(path)
+	w.syncAuthFile(context.Background(), path, AuthUpdate{})
+}
+
+// RereadDiscardedAuth retries a still-current file observation once, using fresh bytes.
+func (w *Watcher) RereadDiscardedAuth(ctx context.Context, update AuthUpdate) {
+	if update.FileReread || update.revision == 0 || update.Auth == nil ||
+		update.Auth.Attributes[coreauth.PersistedSHA256Attribute] == "" {
+		return
+	}
+	w.syncAuthFile(ctx, FileAuthPath(update.Auth), update)
+}
+
+func (w *Watcher) syncAuthFile(ctx context.Context, path string, rejected AuthUpdate) {
+	if path == "" || ctx.Err() != nil || w.stopped.Load() {
+		return
+	}
+	path, errPath := filepath.Abs(path)
+	if errPath != nil {
+		log.WithError(errPath).Warn("failed to resolve auth file path")
+		return
+	}
+	normalized := w.normalizeAuthPath(path)
+	w.clientsMutex.RLock()
+	cfg, authDir, parser := w.config, w.authDir, w.pluginAuthParser
+	retry := rejected.revision != 0
+	current := !retry || w.authRevisions[rejected.ID] == rejected.revision
+	w.clientsMutex.RUnlock()
+	if !current || !w.inAuthDirectory(path, authDir) {
+		return
+	}
+	if cfg == nil {
+		log.Error("config is nil, cannot add or update client")
+		return
+	}
+	if !retry {
+		w.observeAuthFile(path)
+	}
 	unlockFile := authfile.LockFileMutation(path)
-	defer unlockFile()
 	readAt := time.Now()
-	data, errRead := os.ReadFile(path)
+	data, observed, errRead := readAuthFile(path, authDir)
+	unlockFile()
 	if errRead != nil {
 		log.Errorf("failed to read auth file %s: %v", filepath.Base(path), errRead)
 		return
@@ -213,9 +214,7 @@ func (w *Watcher) addOrUpdateClient(path string) {
 		return
 	}
 
-	sum := sha256.Sum256(data)
-	curHash := hex.EncodeToString(sum[:])
-	normalized := w.normalizeAuthPath(path)
+	curHash := hex.EncodeToString(observed.hash[:])
 
 	// Parse new auth content for diff comparison
 	var newAuth coreauth.Auth
@@ -229,21 +228,19 @@ func (w *Watcher) addOrUpdateClient(path string) {
 		return
 	}
 
-	w.clientsMutex.RLock()
-	cfg := w.config
-	authDir := w.authDir
-	parser := w.pluginAuthParser
-	w.clientsMutex.RUnlock()
-	if cfg == nil {
-		log.Error("config is nil, cannot add or update client")
+	absoluteDir, errDir := filepath.Abs(authDir)
+	if errDir != nil {
+		log.WithError(errDir).Warn("failed to resolve auth directory")
 		return
 	}
 	synthesisContext := &synthesizer.SynthesisContext{
-		Config:           cfg,
-		AuthDir:          authDir,
-		Now:              readAt,
-		IDGenerator:      synthesizer.NewStableIDGenerator(),
-		PluginAuthParser: parser,
+		Config:            cfg,
+		AuthDir:           absoluteDir,
+		Now:               readAt,
+		IDGenerator:       synthesizer.NewStableIDGenerator(),
+		PluginAuthParser:  parser,
+		Context:           ctx,
+		StrictFileParsing: true,
 	}
 	generated, errSynthesize := synthesizer.SynthesizeAuthFile(synthesisContext, path, data)
 	if errSynthesize != nil {
@@ -252,16 +249,20 @@ func (w *Watcher) addOrUpdateClient(path string) {
 	}
 	newByID := authSliceToMap(generated)
 
+	unlockFile = authfile.LockFileMutation(path)
+	defer unlockFile()
 	w.authRescanMu.Lock()
 	defer w.authRescanMu.Unlock()
-	currentVersion, errCurrentVersion := coreauth.ReadPersistedVersion(path)
-	if errCurrentVersion != nil || currentVersion.SHA256 != persistedDigest {
+	_, latest, errCurrent := readAuthFile(path, authDir)
+	if errCurrent != nil || !observed.matches(latest) {
 		log.Debugf("auth file changed again before publication, skipping stale update: %s", filepath.Base(path))
 		return
 	}
+	currentVersion := coreauth.PersistedVersion{Path: path, SHA256: persistedDigest}
 
 	w.clientsMutex.Lock()
-	if w.config != cfg || w.authDir != authDir {
+	if w.config != cfg || w.authDir != authDir || w.stopped.Load() || ctx.Err() != nil ||
+		retry && w.authRevisions[rejected.ID] != rejected.revision {
 		w.clientsMutex.Unlock()
 		log.Debugf(
 			"auth configuration changed before publication, skipping stale update: %s",
@@ -272,7 +273,7 @@ func (w *Watcher) addOrUpdateClient(path string) {
 	if w.fileAuthsByPath == nil {
 		w.fileAuthsByPath = make(map[string]map[string]*coreauth.Auth)
 	}
-	if prev, ok := w.lastAuthHashes[normalized]; ok && prev == curHash {
+	if prev, ok := w.lastAuthHashes[normalized]; !retry && ok && prev == curHash {
 		log.Debugf("auth file unchanged (hash match), skipping reload: %s", filepath.Base(path))
 		w.clientsMutex.Unlock()
 		return
@@ -304,14 +305,12 @@ func (w *Watcher) addOrUpdateClient(path string) {
 		w.lastAuthContents[normalized] = &newAuth
 	}
 
-	oldByID := make(map[string]*coreauth.Auth, len(w.fileAuthsByPath[normalized]))
-	maps.Copy(oldByID, w.fileAuthsByPath[normalized])
-	if len(newByID) > 0 {
-		w.fileAuthsByPath[normalized] = authIDSet(newByID)
-	} else {
-		delete(w.fileAuthsByPath, normalized)
+	oldByID := w.fileAuthsByPath[normalized]
+	w.fileAuthsByPath[normalized] = authIDSet(newByID)
+	updates := w.computePerPathUpdatesLocked(oldByID, newByID, path, rejected.ID)
+	for i := range updates {
+		updates[i].FileReread = retry
 	}
-	updates := w.computePerPathUpdatesLocked(oldByID, newByID)
 	queue := w.authQueue
 	w.clientsMutex.Unlock()
 
@@ -319,47 +318,68 @@ func (w *Watcher) addOrUpdateClient(path string) {
 		log.Debugf("triggering server update callback after add/update")
 		w.triggerServerUpdate(cfg)
 	}
-	w.persistAuthVersionAsync(fmt.Sprintf("Sync auth %s", filepath.Base(path)), path, currentVersion)
+	if !retry {
+		w.persistAuthVersionAsync(fmt.Sprintf("Sync auth %s", filepath.Base(path)), path, currentVersion)
+	}
 	w.dispatchAuthUpdates(updates)
 	w.notifyUsageRefresh()
 }
 
 func (w *Watcher) removeClient(path string) {
+	path, errPath := filepath.Abs(path)
+	if errPath != nil {
+		log.WithError(errPath).Warn("failed to resolve removed auth path")
+		return
+	}
 	w.observeAuthFile(path)
 	unlockFile := authfile.LockFileMutation(path)
 	defer unlockFile()
-	if _, errStat := os.Stat(path); errStat == nil {
-		log.Debugf("auth file exists after remove event, skipping stale removal: %s", filepath.Base(path))
-		return
-	}
 	w.authRescanMu.Lock()
 	defer w.authRescanMu.Unlock()
 
 	normalized := w.normalizeAuthPath(path)
 	w.clientsMutex.Lock()
-	cfg := w.config
-	oldByID := make(map[string]*coreauth.Auth, len(w.fileAuthsByPath[normalized]))
-	maps.Copy(oldByID, w.fileAuthsByPath[normalized])
+	cfg, authDir := w.config, w.authDir
+	if w.stopped.Load() || !w.inAuthDirectory(path, authDir) {
+		w.clientsMutex.Unlock()
+		return
+	}
+	missing, errCheck := authFileMissing(path, authDir)
+	if !missing {
+		w.clientsMutex.Unlock()
+		if errCheck != nil {
+			log.WithError(errCheck).Warnf("auth file removal not confirmed: %s", filepath.Base(path))
+		}
+		return
+	}
+	oldByID := w.fileAuthsByPath[normalized]
 	version, hasVersion := w.lastAuthVersions[normalized]
 	delete(w.lastAuthHashes, normalized)
 	delete(w.lastAuthVersions, normalized)
 	delete(w.lastAuthContents, normalized)
 	delete(w.fileAuthsByPath, normalized)
 
-	updates := w.computePerPathUpdatesLocked(oldByID, map[string]*coreauth.Auth{})
+	updates := w.computePerPathUpdatesLocked(oldByID, nil, path, "")
+	for i := range updates {
+		updates[i].FileRemoved = true
+	}
 	queue := w.authQueue
 	w.clientsMutex.Unlock()
+	w.recordRemove(normalized, time.Now())
 
 	if queue == nil && w.reloadCallback != nil {
 		log.Debugf("triggering server update callback after removal")
 		w.triggerServerUpdate(cfg)
 	}
-	w.persistAuthDeletionAsync(fmt.Sprintf("Remove auth %s", filepath.Base(path)), path, version, hasVersion)
+	w.persistAuthDeletionAsync(fmt.Sprintf("Remove auth %s", filepath.Base(path)), path, authDir, version, hasVersion)
 	w.dispatchAuthUpdates(updates)
 	w.notifyUsageRefresh()
 }
 
-func (w *Watcher) computePerPathUpdatesLocked(oldByID, newByID map[string]*coreauth.Auth) []AuthUpdate {
+func (w *Watcher) computePerPathUpdatesLocked(
+	oldByID, newByID map[string]*coreauth.Auth,
+	path, forceID string,
+) []AuthUpdate {
 	if w.currentAuths == nil {
 		w.currentAuths = make(map[string]*coreauth.Auth)
 	}
@@ -379,7 +399,7 @@ func (w *Watcher) computePerPathUpdatesLocked(oldByID, newByID map[string]*corea
 			)
 			continue
 		}
-		if !authEqual(existing, newAuth) {
+		if id == forceID || !authEqual(existing, newAuth) {
 			w.currentAuths[id] = newAuth.Clone()
 			updates = append(
 				updates,
@@ -396,8 +416,11 @@ func (w *Watcher) computePerPathUpdatesLocked(oldByID, newByID map[string]*corea
 		if _, stillExists := newByID[id]; stillExists {
 			continue
 		}
+		if current := w.currentAuths[id]; path != "" && current != nil && !SameAuthFile(path, FileAuthPath(current)) {
+			continue
+		}
 		delete(w.currentAuths, id)
-		updates = append(updates, AuthUpdate{Action: AuthUpdateActionDelete, ID: id})
+		updates = append(updates, AuthUpdate{Action: AuthUpdateActionDelete, ID: id, FileDeletePath: path})
 	}
 	w.stampAuthUpdatesLocked(updates)
 	return updates
@@ -444,7 +467,7 @@ func (w *Watcher) loadFileClients(cfg *config.Config) int {
 			if !info.IsDir() && strings.HasSuffix(strings.ToLower(info.Name()), ".json") {
 				authFileCount++
 				log.Debugf("processing auth file %d: %s", authFileCount, filepath.Base(path))
-				if data, errCreate := os.ReadFile(path); errCreate == nil && len(data) > 0 {
+				if data, _, errRead := readAuthFile(path, authDir); errRead == nil && len(data) > 0 {
 					successfulAuthCount++
 				}
 			}
@@ -567,6 +590,7 @@ func (w *Watcher) persistAuthAsync(message string, paths ...string) {
 func (w *Watcher) persistAuthDeletionAsync(
 	message string,
 	path string,
+	authDir string,
 	version coreauth.PersistedVersion,
 	hasVersion bool,
 ) {
@@ -574,6 +598,12 @@ func (w *Watcher) persistAuthDeletionAsync(
 		return
 	}
 	go func() {
+		unlockFile := authfile.LockFileMutation(path)
+		defer unlockFile()
+		if missing, err := authFileMissing(path, authDir); !missing {
+			log.WithError(err).Debugf("skipping persistence of unconfirmed auth removal: %s", filepath.Base(path))
+			return
+		}
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
 		if versionedStore, ok := w.storePersister.(coreauth.VersionedStore); ok {

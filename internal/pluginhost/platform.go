@@ -317,6 +317,7 @@ func cleanupUnselectedPluginFiles(candidates []pluginFile, loaded []pluginFile) 
 		return nil
 	}
 	loadedByID := make(map[string]map[string]struct{}, len(loaded))
+	selectedCacheNames := make(map[string]struct{}, len(loaded))
 	for _, file := range loaded {
 		if strings.TrimSpace(file.ID) == "" || strings.TrimSpace(file.Path) == "" {
 			continue
@@ -327,6 +328,9 @@ func cleanupUnselectedPluginFiles(candidates []pluginFile, loaded []pluginFile) 
 			loadedByID[file.ID] = paths
 		}
 		paths[filepath.Clean(file.Path)] = struct{}{}
+		if name := pluginSnapshotCacheName(file.ID, file.digest); name != "" {
+			selectedCacheNames[filepath.Join(filepath.Dir(file.Path), name)] = struct{}{}
+		}
 	}
 	var errs []error
 	for _, candidate := range candidates {
@@ -358,6 +362,13 @@ func cleanupUnselectedPluginFiles(candidates []pluginFile, loaded []pluginFile) 
 				candidate.ID, "", candidate.Version, candidate.Path,
 			),
 		).Info("pluginhost: old plugin file removed")
+		if name := pluginSnapshotCacheName(candidate.ID, candidate.digest); name != "" {
+			if _, selected := selectedCacheNames[filepath.Join(filepath.Dir(candidate.Path), name)]; !selected {
+				if err := removeCachedPluginSnapshot(candidate.Path, name); err != nil {
+					errs = append(errs, err)
+				}
+			}
+		}
 	}
 	return errors.Join(errs...)
 }

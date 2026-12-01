@@ -551,6 +551,7 @@ func TestConfigUpdateReprojectsExistingAuthModelsWithoutPluginHost(t *testing.T)
 		1,
 		false,
 		false,
+		nil,
 	)
 	if errApply != nil || !applied {
 		t.Fatalf("applyConfigUpdateRuntimeGenerationOptions() = (%t, %v)", applied, errApply)

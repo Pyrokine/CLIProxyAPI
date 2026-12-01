@@ -57,19 +57,28 @@ type Registry struct {
 
 // Plugin describes a plugin entry in a registry.
 type Plugin struct {
-	ID           string      `json:"id"`
-	Name         string      `json:"name"`
-	Description  string      `json:"description"`
-	Author       string      `json:"author"`
-	Version      string      `json:"version"`
-	Versions     []Version   `json:"versions,omitempty"`
-	Repository   string      `json:"repository,omitempty"`
-	Logo         string      `json:"logo,omitempty"`
-	Homepage     string      `json:"homepage,omitempty"`
-	License      string      `json:"license,omitempty"`
-	Tags         []string    `json:"tags,omitempty"`
-	Install      InstallPlan `json:"install"`
-	AuthRequired bool        `json:"auth_required,omitempty"`
+	ID           string                  `json:"id"`
+	Name         string                  `json:"name"`
+	Description  string                  `json:"description"`
+	Author       string                  `json:"author"`
+	Version      string                  `json:"version"`
+	Versions     []Version               `json:"versions,omitempty"`
+	Repository   string                  `json:"repository,omitempty"`
+	Logo         string                  `json:"logo,omitempty"`
+	Homepage     string                  `json:"homepage,omitempty"`
+	License      string                  `json:"license,omitempty"`
+	Tags         []string                `json:"tags,omitempty"`
+	Locales      map[string]PluginLocale `json:"locales,omitempty"`
+	Install      InstallPlan             `json:"install"`
+	AuthRequired bool                    `json:"auth_required,omitempty"`
+}
+
+// PluginLocale is optional localized display text for a market listing.
+type PluginLocale = internalpluginstore.PluginLocale
+
+// NormalizePluginLocales returns a copy under normalized language tags.
+func NormalizePluginLocales(locales map[string]PluginLocale) map[string]PluginLocale {
+	return internalpluginstore.NormalizePluginLocales(locales)
 }
 
 // Version describes one plugin version entry.
@@ -351,22 +360,23 @@ type Platform struct {
 
 // Manifest pins the source, plugin and version selected for installation.
 type Manifest struct {
-	SchemaVersion int         `yaml:"schema-version,omitempty" json:"schema_version,omitempty"`
-	ID            string      `yaml:"id,omitempty" json:"id,omitempty"`
-	Name          string      `yaml:"name,omitempty" json:"name,omitempty"`
-	Description   string      `yaml:"description,omitempty" json:"description,omitempty"`
-	Author        string      `yaml:"author,omitempty" json:"author,omitempty"`
-	Version       string      `yaml:"version,omitempty" json:"version,omitempty"`
-	ReleaseTag    string      `yaml:"release-tag,omitempty" json:"release_tag,omitempty"`
-	Repository    string      `yaml:"repository,omitempty" json:"repository,omitempty"`
-	Logo          string      `yaml:"logo,omitempty" json:"logo,omitempty"`
-	Homepage      string      `yaml:"homepage,omitempty" json:"homepage,omitempty"`
-	License       string      `yaml:"license,omitempty" json:"license,omitempty"`
-	Tags          []string    `yaml:"tags,omitempty" json:"tags,omitempty"`
-	SourceID      string      `yaml:"source-id,omitempty" json:"source_id,omitempty"`
-	SourceName    string      `yaml:"source-name,omitempty" json:"source_name,omitempty"`
-	SourceURL     string      `yaml:"source-url,omitempty" json:"source_url,omitempty"`
-	Install       InstallPlan `yaml:"install,omitempty" json:"install"`
+	SchemaVersion int                     `yaml:"schema-version,omitempty" json:"schema_version,omitempty"`
+	ID            string                  `yaml:"id,omitempty" json:"id,omitempty"`
+	Name          string                  `yaml:"name,omitempty" json:"name,omitempty"`
+	Description   string                  `yaml:"description,omitempty" json:"description,omitempty"`
+	Author        string                  `yaml:"author,omitempty" json:"author,omitempty"`
+	Version       string                  `yaml:"version,omitempty" json:"version,omitempty"`
+	ReleaseTag    string                  `yaml:"release-tag,omitempty" json:"release_tag,omitempty"`
+	Repository    string                  `yaml:"repository,omitempty" json:"repository,omitempty"`
+	Logo          string                  `yaml:"logo,omitempty" json:"logo,omitempty"`
+	Homepage      string                  `yaml:"homepage,omitempty" json:"homepage,omitempty"`
+	License       string                  `yaml:"license,omitempty" json:"license,omitempty"`
+	Tags          []string                `yaml:"tags,omitempty" json:"tags,omitempty"`
+	Locales       map[string]PluginLocale `yaml:"locales,omitempty" json:"locales,omitempty"`
+	SourceID      string                  `yaml:"source-id,omitempty" json:"source_id,omitempty"`
+	SourceName    string                  `yaml:"source-name,omitempty" json:"source_name,omitempty"`
+	SourceURL     string                  `yaml:"source-url,omitempty" json:"source_url,omitempty"`
+	Install       InstallPlan             `yaml:"install,omitempty" json:"install"`
 }
 
 // AuthConfig describes credentials for registry, metadata, or artifact requests.
@@ -627,6 +637,7 @@ func toInternalPlugin(plugin Plugin) internalpluginstore.Plugin {
 		Homepage:     plugin.Homepage,
 		License:      plugin.License,
 		Tags:         append([]string(nil), plugin.Tags...),
+		Locales:      NormalizePluginLocales(plugin.Locales),
 		Install:      toInternalInstallPlan(plugin.Install),
 		AuthRequired: plugin.AuthRequired,
 	}
@@ -645,6 +656,7 @@ func fromInternalPlugin(plugin internalpluginstore.Plugin) Plugin {
 		Homepage:     plugin.Homepage,
 		License:      plugin.License,
 		Tags:         append([]string(nil), plugin.Tags...),
+		Locales:      NormalizePluginLocales(plugin.Locales),
 		Install:      fromInternalInstallPlan(plugin.Install),
 		AuthRequired: plugin.AuthRequired,
 	}
@@ -898,6 +910,7 @@ func toInternalManifest(manifest Manifest) internalpluginstore.Manifest {
 		Homepage:      manifest.Homepage,
 		License:       manifest.License,
 		Tags:          append([]string(nil), manifest.Tags...),
+		Locales:       NormalizePluginLocales(manifest.Locales),
 		SourceID:      manifest.SourceID,
 		SourceName:    manifest.SourceName,
 		SourceURL:     manifest.SourceURL,
@@ -919,6 +932,7 @@ func fromInternalManifest(manifest internalpluginstore.Manifest) Manifest {
 		Homepage:      manifest.Homepage,
 		License:       manifest.License,
 		Tags:          append([]string(nil), manifest.Tags...),
+		Locales:       NormalizePluginLocales(manifest.Locales),
 		SourceID:      manifest.SourceID,
 		SourceName:    manifest.SourceName,
 		SourceURL:     manifest.SourceURL,

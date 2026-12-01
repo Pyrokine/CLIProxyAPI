@@ -4,9 +4,11 @@ package watcher
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"maps"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"sync"
@@ -88,29 +90,18 @@ func (w *Watcher) dispatchPersistedAuthUpdateWithRevision(update *AuthUpdate) (b
 	if w == nil || update == nil || update.Auth == nil || strings.TrimSpace(update.Auth.ID) == "" {
 		return false, 0
 	}
-	path := ""
-	if update.Auth.Attributes != nil {
-		path = update.Auth.Attributes[coreauth.AttributePath]
-		if path == "" {
-			path = update.Auth.Attributes[coreauth.AttributeSource]
-		}
-	}
-	normalized := w.normalizeAuthPath(path)
-	if normalized == "" {
+	path := FileAuthPath(update.Auth)
+	if path == "" {
 		return false, 0
 	}
 
 	clone := update.Auth.Clone()
 	w.clientsMutex.Lock()
-	if w.fileAuthsByPath == nil {
-		w.fileAuthsByPath = make(map[string]map[string]*coreauth.Auth)
+	if w.stopped.Load() || w.authDir != "" && !w.inAuthDirectory(path, w.authDir) {
+		w.clientsMutex.Unlock()
+		return false, 0
 	}
-	pathAuths := w.fileAuthsByPath[normalized]
-	if pathAuths == nil {
-		pathAuths = make(map[string]*coreauth.Auth)
-		w.fileAuthsByPath[normalized] = pathAuths
-	}
-	pathAuths[clone.ID] = nil
+	w.rememberFileAuthLocked(path, clone)
 	if w.currentAuths == nil {
 		w.currentAuths = make(map[string]*coreauth.Auth)
 	}
@@ -133,7 +124,57 @@ func (w *Watcher) dispatchPersistedAuthUpdateWithRevision(update *AuthUpdate) (b
 	return true, revision
 }
 
-func (w *Watcher) refreshAuthState(force bool) {
+func (w *Watcher) rememberFileAuthLocked(path string, auth *coreauth.Auth) {
+	normalized := w.normalizedFilePath(path)
+	if normalized == "" {
+		return
+	}
+	if w.fileAuthsByPath == nil {
+		w.fileAuthsByPath = make(map[string]map[string]*coreauth.Auth)
+	}
+	if w.fileAuthsByPath[normalized] == nil {
+		w.fileAuthsByPath[normalized] = make(map[string]*coreauth.Auth)
+	}
+	w.fileAuthsByPath[normalized][auth.ID] = nil
+	version := coreauth.PersistedVersion{Path: path}
+	digest := auth.Attributes[coreauth.PersistedSHA256Attribute]
+	if len(digest) != hex.EncodedLen(len(version.SHA256)) {
+		return
+	}
+	if _, err := hex.Decode(version.SHA256[:], []byte(digest)); err != nil {
+		return
+	}
+	if previous, ok := w.lastAuthVersions[normalized]; ok && previous.SHA256 != version.SHA256 {
+		delete(w.lastAuthHashes, normalized)
+	}
+	if w.lastAuthVersions == nil {
+		w.lastAuthVersions = make(map[string]coreauth.PersistedVersion)
+	}
+	w.lastAuthVersions[normalized] = version
+}
+
+// RetainFileAuth keeps the source discoverable after the consumer defers a file delete.
+func (w *Watcher) RetainFileAuth(update AuthUpdate, auth *coreauth.Auth) {
+	if !SameAuthFile(update.FileDeletePath, FileAuthPath(auth)) {
+		return
+	}
+	w.clientsMutex.Lock()
+	defer w.clientsMutex.Unlock()
+	if w.stopped.Load() || w.authRevisions[update.ID] != update.revision ||
+		!w.inAuthDirectory(update.FileDeletePath, w.authDir) || w.currentAuths[update.ID] != nil {
+		return
+	}
+	if w.currentAuths == nil {
+		w.currentAuths = make(map[string]*coreauth.Auth)
+	}
+	w.currentAuths[update.ID] = auth.Clone()
+	w.rememberFileAuthLocked(update.FileDeletePath, auth)
+	path := w.normalizedFilePath(update.FileDeletePath)
+	delete(w.lastAuthHashes, path)
+	delete(w.lastRemoveTimes, path)
+}
+
+func (w *Watcher) refreshAuthState(force bool, affectedOAuthProviders ...string) {
 	w.clientsMutex.Lock()
 	w.activeAuthScans++
 	cfg := w.config
@@ -144,53 +185,85 @@ func (w *Watcher) refreshAuthState(force bool) {
 	w.clientsMutex.Unlock()
 
 	auths, errSnapshot := snapshotCoreAuthsFunc(cfg, authDir, parser)
+	incomplete, _ := errors.AsType[*synthesizer.AuthFileScanError](errSnapshot)
 	w.clientsMutex.Lock()
 	w.activeAuthScans--
-	if cfg != w.config || authDir != w.authDir {
+	if cfg != w.config || authDir != w.authDir || w.stopped.Load() {
 		w.clientsMutex.Unlock()
-		log.Debug("discarding auth snapshot after configuration or auth directory change")
+		log.Debug("discarding auth snapshot after watcher configuration change or stop")
 		return
 	}
-	if errSnapshot != nil && w.currentAuths != nil {
+	if errSnapshot != nil && incomplete == nil && w.currentAuths != nil {
 		w.clientsMutex.Unlock()
 		log.Errorf("failed to refresh auth snapshot; retaining current auth state: %v", errSnapshot)
 		return
 	}
-	changedDuringScan := func(auth *coreauth.Auth) bool {
-		if auth == nil {
-			return false
+	var uncertainPaths map[string]struct{}
+	if incomplete != nil {
+		log.WithError(incomplete).Warn("auth scan incomplete; retaining credentials for unreadable paths")
+		uncertainPaths = make(map[string]struct{}, len(incomplete.Paths))
+		for path := range incomplete.Paths {
+			uncertainPaths[w.normalizedFilePath(path)] = struct{}{}
 		}
-		path := auth.Attributes[coreauth.AttributePath]
-		if path == "" {
-			path = auth.Attributes[coreauth.AttributeSource]
-		}
-		normalized := w.normalizeAuthPath(path)
-		return previousRevisions[auth.ID] != w.authRevisions[auth.ID] ||
-			previousFiles[normalized] != w.fileObservations[normalized]
+	}
+	normalizedDir := w.normalizedFilePath(authDir)
+	uncertain := func(path string) bool {
+		_, failed := uncertainPaths[path]
+		return failed || (incomplete != nil && incomplete.Directory && pathWithinDirectory(path, normalizedDir))
+	}
+	observedAfterScanStart := func(auth *coreauth.Auth, path string) bool {
+		return previousRevisions[auth.ID] != w.authRevisions[auth.ID] || previousFiles[path] != w.fileObservations[path]
 	}
 	for index, auth := range auths {
-		if changedDuringScan(auth) {
+		if auth != nil && observedAfterScanStart(auth, w.normalizedCredentialPath(auth)) {
 			auths[index] = nil
 		}
 	}
 	for _, auth := range w.currentAuths {
-		if changedDuringScan(auth) {
-			auths = append(auths, auth.Clone())
-		}
-	}
-	if len(w.runtimeAuths) > 0 {
-		for _, a := range w.runtimeAuths {
-			if a != nil {
-				auths = append(auths, a.Clone())
+		if auth != nil {
+			path := w.normalizedCredentialPath(auth)
+			if uncertain(path) || observedAfterScanStart(auth, path) {
+				auths = append(auths, auth.Clone())
 			}
 		}
 	}
-	updates := w.prepareAuthUpdatesLocked(auths, force)
+	for _, auth := range w.runtimeAuths {
+		if auth != nil {
+			auths = append(auths, auth.Clone())
+		}
+	}
+	updates := w.prepareAuthUpdatesLocked(
+		auths, func(auth *coreauth.Auth) bool {
+			_, affected := matchProvider(auth.Provider, affectedOAuthProviders)
+			return (force || affected) && !uncertain(w.normalizedCredentialPath(auth))
+		},
+	)
+	w.fileAuthsByPath = nil
+	for _, auth := range w.currentAuths {
+		w.rememberFileAuthLocked(FileAuthPath(auth), auth)
+	}
+	for path, version := range w.lastAuthVersions {
+		if len(w.fileAuthsByPath[path]) != 0 || uncertain(path) || previousFiles[path] != w.fileObservations[path] {
+			continue
+		}
+		if pathWithinDirectory(path, normalizedDir) {
+			w.persistAuthDeletionAsync(
+				fmt.Sprintf("Remove auth %s", filepath.Base(version.Path)), version.Path, authDir, version, true,
+			)
+		}
+		delete(w.lastAuthVersions, path)
+		delete(w.lastAuthHashes, path)
+		delete(w.lastAuthContents, path)
+	}
 	w.clientsMutex.Unlock()
 	w.dispatchAuthUpdates(updates)
 }
 
-func (w *Watcher) prepareAuthUpdatesLocked(auths []*coreauth.Auth, force bool) []AuthUpdate {
+func (w *Watcher) normalizedCredentialPath(auth *coreauth.Auth) string {
+	return w.normalizedFilePath(FileAuthPath(auth))
+}
+
+func (w *Watcher) prepareAuthUpdatesLocked(auths []*coreauth.Auth, refresh func(*coreauth.Auth) bool) []AuthUpdate {
 	newState := make(map[string]*coreauth.Auth, len(auths))
 	for _, auth := range auths {
 		if auth == nil || auth.ID == "" {
@@ -210,7 +283,7 @@ func (w *Watcher) prepareAuthUpdatesLocked(auths []*coreauth.Auth, force bool) [
 					AllowAuthRecreate: allowAuthRecreateForUpdate(auth),
 				},
 			)
-		} else if force || !authEqual(existing, auth) {
+		} else if !authEqual(existing, auth) || (refresh != nil && refresh(auth)) {
 			updates = append(
 				updates,
 				AuthUpdate{
@@ -222,9 +295,11 @@ func (w *Watcher) prepareAuthUpdatesLocked(auths []*coreauth.Auth, force bool) [
 			)
 		}
 	}
-	for id := range w.currentAuths {
+	for id, auth := range w.currentAuths {
 		if _, ok := newState[id]; !ok {
-			updates = append(updates, AuthUpdate{Action: AuthUpdateActionDelete, ID: id})
+			updates = append(
+				updates, AuthUpdate{Action: AuthUpdateActionDelete, ID: id, FileDeletePath: FileAuthPath(auth)},
+			)
 		}
 	}
 	w.currentAuths = newState
@@ -392,7 +467,7 @@ func allowAuthRecreateForUpdate(auth *coreauth.Auth) bool {
 	if auth == nil || auth.Attributes == nil {
 		return true
 	}
-	return !strings.EqualFold(strings.TrimSpace(auth.Attributes["runtime_only"]), "true")
+	return FileAuthPath(auth) != "" || !strings.EqualFold(strings.TrimSpace(auth.Attributes["runtime_only"]), "true")
 }
 
 func normalizeAuth(a *coreauth.Auth) *coreauth.Auth {
@@ -406,6 +481,7 @@ func normalizeAuth(a *coreauth.Auth) *coreauth.Auth {
 	clone.NextRefreshAfter = time.Time{}
 	clone.Runtime = nil
 	clone.Quota.NextRecoverAt = time.Time{}
+	delete(clone.Attributes, coreauth.PersistedReadAtAttribute)
 	return clone
 }
 
@@ -415,31 +491,30 @@ func snapshotCoreAuths(
 	parser synthesizer.PluginAuthParser,
 ) ([]*coreauth.Auth, error) {
 	ctx := &synthesizer.SynthesisContext{
-		Config:           cfg,
-		AuthDir:          authDir,
-		Now:              time.Now(),
-		IDGenerator:      synthesizer.NewStableIDGenerator(),
-		PluginAuthParser: parser,
+		Config:            cfg,
+		AuthDir:           authDir,
+		Now:               time.Now(),
+		IDGenerator:       synthesizer.NewStableIDGenerator(),
+		PluginAuthParser:  parser,
+		StrictFileParsing: true,
+		ReadFile: func(path string) ([]byte, error) {
+			data, _, err := readAuthFile(path, authDir)
+			return data, err
+		},
 	}
 
-	var (
-		out         []*coreauth.Auth
-		errSnapshot error
-	)
-
-	configSynth := synthesizer.NewConfigSynthesizer()
-	configAuths, errConfig := configSynth.Synthesize(ctx)
-	out = append(out, configAuths...)
-	if errConfig != nil {
-		errSnapshot = errors.Join(errSnapshot, fmt.Errorf("synthesize config auths: %w", errConfig))
-	}
-
-	fileSynth := synthesizer.NewFileSynthesizer()
-	fileAuths, errFiles := fileSynth.Synthesize(ctx)
+	out, errConfig := synthesizer.NewConfigSynthesizer().Synthesize(ctx)
+	fileAuths, errFiles := synthesizer.NewFileSynthesizer().Scan(ctx)
 	out = append(out, fileAuths...)
-	if errFiles != nil {
-		errSnapshot = errors.Join(errSnapshot, fmt.Errorf("synthesize file auths: %w", errFiles))
+	if errConfig != nil {
+		errSnapshot := fmt.Errorf("synthesize config auths: %w", errConfig)
+		if errFiles != nil {
+			return out, errors.Join(errSnapshot, errFiles)
+		}
+		return out, errSnapshot
 	}
-
-	return out, errSnapshot
+	if errFiles != nil {
+		return out, errFiles
+	}
+	return out, nil
 }

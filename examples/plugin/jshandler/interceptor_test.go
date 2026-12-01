@@ -145,6 +145,45 @@ function on_after_stream_response(ctx) {
 	}
 }
 
+func TestCopilotScriptUpdatesToolFinishReason(t *testing.T) {
+	const ordinary = `data: {"choices":[{"delta":{},"finish_reason":"stop"}]}` + "\n\n"
+	const tool = `data: {"choices":[{"delta":{"tool_calls":[{"index":0}]},"finish_reason":"stop"}]}` + "\n\n"
+	for _, tc := range []struct {
+		name    string
+		chunk   string
+		history []string
+		want    string
+	}{
+		{
+			name:  "tool delta",
+			chunk: "event: chunk\n" + tool,
+			want: "event: chunk\n" +
+				`data: {"choices":[{"delta":{"tool_calls":[{"index":0}]},"finish_reason":null}]}` + "\n\n",
+		},
+		{
+			name:    "after tool delta",
+			chunk:   ordinary,
+			history: []string{"data: [DONE]", "data: {", tool},
+			want:    `data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}` + "\n\n",
+		},
+		{"malformed history only", ordinary, []string{"data: {"}, ordinary},
+		{"done", "data: [DONE]\n\n", []string{tool}, "data: [DONE]\n\n"},
+	} {
+		t.Run(
+			tc.name, func(t *testing.T) {
+				plugin := &jsHandlerPlugin{cfg: defaultJSHandlerConfig()}
+				got, _, _, err := plugin.applyJSAfterResponse(
+					filepath.Join("scripts", "copilot_handler.js"), "gpt-test", "openai", nil, nil, "", &tc.chunk,
+					http.Header{}, true, tc.history, "",
+				)
+				if err != nil || got != tc.want {
+					t.Fatalf("processed chunk = %q, %v; want %q", got, err, tc.want)
+				}
+			},
+		)
+	}
+}
+
 func TestApplyJSAfterResponseDispatchesNonStreamHook(t *testing.T) {
 	scriptPath := filepath.Join(t.TempDir(), "nonstream.js")
 	script := `

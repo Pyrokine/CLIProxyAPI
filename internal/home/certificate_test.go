@@ -215,3 +215,24 @@ func readCertificateTestRESPArray(reader *bufio.Reader) ([]string, error) {
 	}
 	return args, nil
 }
+
+func TestFusionHomeCertResponseChecksFrameBounds(t *testing.T) {
+	for _, test := range []struct{ input, want string }{
+		{"$2\r\n{}\r\n", ""},
+		{"$-1\r\n", "returned nil"},
+		{"$-2\r\n", "invalid bulk length"},
+		{"$2\n{}\r\n", "line CRLF"},
+		{"$2\r\n{}xx", "bulk CRLF"},
+		{"$2\r\n{", "unexpected EOF"},
+		{"-" + strings.Repeat("a", homeCertificateMaxLineSize) + "\r\n", "line too long"},
+	} {
+		payload, err := readRESPBulk(bufio.NewReaderSize(strings.NewReader(test.input), 32))
+		if test.want == "" {
+			if err != nil || string(payload) != "{}" {
+				t.Fatalf("valid frame = %q, %v", payload, err)
+			}
+		} else if err == nil || !strings.Contains(err.Error(), test.want) {
+			t.Fatalf("error = %v, want %q", err, test.want)
+		}
+	}
+}

@@ -30,6 +30,7 @@ import (
 const (
 	pluginReleaseCacheTTL             = time.Hour
 	pluginReleaseFailureCacheTTL      = 30 * time.Second
+	pluginReleaseRefreshFloor         = 10 * time.Second
 	pluginReleaseLookupConcurrency    = 2
 	pluginStoreHTTPTimeout            = 30 * time.Second
 	pluginStoreInstallRequestMaxBytes = 16 * 1024
@@ -44,7 +45,9 @@ type pluginReleaseLookup struct {
 
 type pluginReleaseCacheEntry struct {
 	version     string
+	checkedAt   time.Time
 	nextCheckAt time.Time
+	rateLimited bool
 	inflight    *pluginReleaseLookup
 }
 
@@ -73,34 +76,35 @@ type pluginStoreSourceErr struct {
 }
 
 type pluginStoreListEntry struct {
-	StoreID             string                `json:"store_id"`
-	SourceID            string                `json:"source_id"`
-	SourceName          string                `json:"source_name"`
-	SourceURL           string                `json:"source_url"`
-	ID                  string                `json:"id"`
-	Name                string                `json:"name"`
-	Description         string                `json:"description"`
-	Author              string                `json:"author"`
-	Version             string                `json:"version"`
-	Repository          string                `json:"repository"`
-	InstallType         string                `json:"install_type"`
-	AuthRequired        bool                  `json:"auth_required"`
-	AuthConfigured      bool                  `json:"auth_configured"`
-	Platforms           []pluginStorePlatform `json:"platforms,omitempty"`
-	Logo                string                `json:"logo,omitempty"`
-	Homepage            string                `json:"homepage,omitempty"`
-	License             string                `json:"license,omitempty"`
-	Tags                []string              `json:"tags,omitempty"`
-	Installed           bool                  `json:"installed"`
-	InstalledVersion    string                `json:"installed_version"`
-	InstalledSourceID   string                `json:"installed_source_id,omitempty"`
-	InstallSourceStatus string                `json:"install_source_status,omitempty"`
-	Path                string                `json:"path"`
-	Configured          bool                  `json:"configured"`
-	Registered          bool                  `json:"registered"`
-	Enabled             bool                  `json:"enabled"`
-	EffectiveEnabled    bool                  `json:"effective_enabled"`
-	UpdateAvailable     bool                  `json:"update_available"`
+	StoreID             string                              `json:"store_id"`
+	SourceID            string                              `json:"source_id"`
+	SourceName          string                              `json:"source_name"`
+	SourceURL           string                              `json:"source_url"`
+	ID                  string                              `json:"id"`
+	Name                string                              `json:"name"`
+	Description         string                              `json:"description"`
+	Author              string                              `json:"author"`
+	Version             string                              `json:"version"`
+	Repository          string                              `json:"repository"`
+	InstallType         string                              `json:"install_type"`
+	AuthRequired        bool                                `json:"auth_required"`
+	AuthConfigured      bool                                `json:"auth_configured"`
+	Platforms           []pluginStorePlatform               `json:"platforms,omitempty"`
+	Logo                string                              `json:"logo,omitempty"`
+	Homepage            string                              `json:"homepage,omitempty"`
+	License             string                              `json:"license,omitempty"`
+	Tags                []string                            `json:"tags,omitempty"`
+	Locales             map[string]pluginstore.PluginLocale `json:"locales,omitempty"`
+	Installed           bool                                `json:"installed"`
+	InstalledVersion    string                              `json:"installed_version"`
+	InstalledSourceID   string                              `json:"installed_source_id,omitempty"`
+	InstallSourceStatus string                              `json:"install_source_status,omitempty"`
+	Path                string                              `json:"path"`
+	Configured          bool                                `json:"configured"`
+	Registered          bool                                `json:"registered"`
+	Enabled             bool                                `json:"enabled"`
+	EffectiveEnabled    bool                                `json:"effective_enabled"`
+	UpdateAvailable     bool                                `json:"update_available"`
 }
 
 type pluginStorePlatform struct {
@@ -135,12 +139,12 @@ type pluginInstallRequest struct {
 }
 
 type pluginLocalStatus struct {
-	Installed          bool
 	InstalledVersion   string
-	StoreManaged       bool
 	InstalledSourceID  string
 	InstalledSourceURL string
 	Path               string
+	Installed          bool
+	StoreManaged       bool
 	Configured         bool
 	Registered         bool
 	Enabled            bool
@@ -212,7 +216,11 @@ func (h *Handler) ListPluginStore(c *gin.Context) {
 		}
 	}
 	client := h.newPluginStoreClient(proxyURL, "", storeAuth)
-	latestVersions := h.latestPluginVersions(c.Request.Context(), client, latestInput)
+	lookupContext := c.Request.Context()
+	if c.Query("refresh") == "true" {
+		lookupContext = context.WithValue(lookupContext, pluginReleaseRefreshKey{}, true)
+	}
+	latestVersions := h.latestPluginVersions(lookupContext, client, latestInput)
 
 	entries := make([]pluginStoreListEntry, 0, len(plugins))
 	for index, item := range plugins {
@@ -252,6 +260,7 @@ func (h *Handler) ListPluginStore(c *gin.Context) {
 				Homepage:            pluginStoreText(plugin.Homepage),
 				License:             pluginStoreText(plugin.License),
 				Tags:                pluginStoreTextList(plugin.Tags),
+				Locales:             plugin.Locales,
 				Installed:           status.Installed,
 				InstalledVersion:    pluginStoreText(installedVersion),
 				InstalledSourceID:   pluginStoreText(installedSourceID),
@@ -357,7 +366,10 @@ func (h *Handler) installPluginFromStore(c *gin.Context, goos, goarch string) {
 	}
 	requestedVersion, errVersionRequest := pluginInstallRequestedVersion(c)
 	if errVersionRequest != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid_request", "message": errVersionRequest.Error()})
+		c.JSON(
+			managementBodyErrorStatus(c, errVersionRequest),
+			gin.H{"error": "invalid_request", "message": errVersionRequest.Error()},
+		)
 		return
 	}
 	installCtx := c.Request.Context()
@@ -1393,20 +1405,28 @@ func (h *Handler) latestPluginVersions(
 	plugins []pluginstore.Plugin,
 ) []string {
 	versions := make([]string, len(plugins))
-	var wg sync.WaitGroup
+	indices := make(map[string][]int)
 	for index, plugin := range plugins {
-		if pluginReleaseKey(client, plugin) == "" {
-			continue
+		if key := pluginReleaseKey(client, plugin); key != "" {
+			indices[key] = append(indices[key], index)
 		}
-		wg.Add(1)
-		go func(index int) {
-			defer wg.Done()
-			versions[index] = h.latestPluginVersion(ctx, client, plugins[index])
-		}(index)
+	}
+	var wg sync.WaitGroup
+	for _, group := range indices {
+		wg.Go(
+			func() {
+				version := h.latestPluginVersion(ctx, client, plugins[group[0]])
+				for _, index := range group {
+					versions[index] = version
+				}
+			},
+		)
 	}
 	wg.Wait()
 	return versions
 }
+
+type pluginReleaseRefreshKey struct{}
 
 // latestPluginVersion shares cache entries and in-flight work across concurrent
 // catalog requests while retaining the last successful version after failures.
@@ -1423,12 +1443,18 @@ func (h *Handler) latestPluginVersion(
 		return ""
 	}
 
+	refresh, _ := ctx.Value(pluginReleaseRefreshKey{}).(bool)
 	var entry pluginReleaseCacheEntry
 	var lookup *pluginReleaseLookup
 	for {
 		h.pluginReleaseCacheMu.Lock()
 		entry = h.pluginReleaseCache[key]
-		if time.Now().Before(entry.nextCheckAt) || ctx.Err() != nil {
+		now := time.Now()
+		fresh := now.Before(entry.nextCheckAt)
+		if refresh && !(entry.rateLimited && fresh) {
+			fresh = now.Before(entry.checkedAt.Add(pluginReleaseRefreshFloor))
+		}
+		if ctx.Err() != nil || fresh {
 			h.pluginReleaseCacheMu.Unlock()
 			return entry.version
 		}
@@ -1463,18 +1489,23 @@ func (h *Handler) latestPluginVersion(
 				version, errRelease = pluginstore.ReleaseVersion(release)
 			}
 			if ctx.Err() == nil {
-				ttl := pluginReleaseFailureCacheTTL
-				if errRelease != nil {
+				entry.checkedAt = time.Now()
+				entry.rateLimited = false
+				if errRelease == nil {
+					entry.version = version
+					entry.nextCheckAt = entry.checkedAt.Add(pluginReleaseCacheTTL)
+				} else {
 					log.WithError(errRelease).WithField("plugin_id", plugin.ID).Warn(
 						"pluginstore: failed to fetch latest release",
 					)
-				} else {
-					entry.version = version
-					ttl = pluginReleaseCacheTTL
-				}
-				entry.nextCheckAt = time.Now().Add(ttl)
-				if rateLimit, ok := errors.AsType[*pluginstore.RateLimitError](errRelease); ok {
-					entry.nextCheckAt = rateLimit.RetryAt
+					if rateLimit, ok := errors.AsType[*pluginstore.RateLimitError](errRelease); ok {
+						entry.nextCheckAt = rateLimit.RetryAt
+						entry.rateLimited = true
+					} else if retry := entry.checkedAt.Add(
+						pluginReleaseFailureCacheTTL,
+					); retry.After(entry.nextCheckAt) {
+						entry.nextCheckAt = retry
+					}
 				}
 			}
 		}

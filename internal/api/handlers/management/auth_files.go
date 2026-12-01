@@ -355,13 +355,9 @@ func (h *Handler) ListAuthFiles(c *gin.Context) {
 	}
 	observedAt := time.Now().UTC()
 	cooldownsKnown := !h.authManager.HomeEnabled()
-	quotaProviders := make(map[string]struct{})
+	var selectQuotaPlugin func(string) string
 	if host := h.quotaPluginHost(); host != nil {
-		for _, provider := range host.QuotaProviders(c.Request.Context()) {
-			for _, supported := range provider.SupportedProviders {
-				quotaProviders[strings.ToLower(strings.TrimSpace(supported))] = struct{}{}
-			}
-		}
+		selectQuotaPlugin = host.QuotaPluginSelector(c.Request.Context())
 	}
 	total, end := 0, 0
 	if pagination.enabled {
@@ -374,9 +370,16 @@ func (h *Handler) ListAuthFiles(c *gin.Context) {
 		}
 		auth.EnsureIndex()
 		if entry := h.buildAuthFileEntry(auth); entry != nil {
-			if _, supported := quotaProviders[strings.ToLower(strings.TrimSpace(auth.Provider))]; supported {
+			var pluginID string
+			if selectQuotaPlugin != nil {
+				pluginID = selectQuotaPlugin(auth.Provider)
+			}
+			if pluginID != "" {
 				entry["supports_quota"] = true
 				entry["quota_provider"] = auth.Provider
+				if !auth.Disabled && auth.Status != coreauth.StatusDisabled {
+					entry["quota_plugin_id"] = pluginID
+				}
 			} else if _, hasProbe := quotaProbeFromAuth(auth); hasProbe {
 				entry["supports_quota"] = true
 			}

@@ -153,6 +153,8 @@ type Host struct {
 	usageManager                 *coreusage.Manager
 	usagePluginKeys              map[string]string
 	usageRetirements             map[string][]*coreusage.Retirement
+	usageHolds                   map[string]*pluginUsageHold
+	externalUsageEvents          map[string]*externalUsageEvent
 	commandLineFlags             map[string]commandLineFlagRecord
 	commandLineHits              map[string]struct{}
 	managementRoutes             map[string]managementRouteRecord
@@ -270,6 +272,9 @@ func (h *Host) closeHostCallbackInstances(pluginID string, instances []*hostCall
 		}
 		if h.modelStreams != nil {
 			h.modelStreams.closeInstance(pluginID, instance.id)
+		}
+		if h.streams != nil {
+			h.streams.closeInstance(pluginID, instance.id)
 		}
 	}
 }
@@ -577,7 +582,7 @@ func (h *Host) ApplyConfig(ctx context.Context, cfg *config.Config) (err error) 
 		return fmt.Errorf("pluginhost: snapshot cleanup candidates: %w", errCleanupSnapshots)
 	}
 	files = h.withLoadedPluginFallbacks(files, rc.Items, desiredVersions)
-	files, snapshotDir, errSnapshots := preparePluginFileSnapshots(files, rc.Items)
+	files, snapshotDir, errSnapshots := preparePluginFileSnapshots(files, rc.Items, cleanupCandidates)
 	if errSnapshots != nil {
 		return fmt.Errorf("pluginhost: snapshot plugin files: %w", errSnapshots)
 	}
@@ -590,6 +595,7 @@ func (h *Host) ApplyConfig(ctx context.Context, cfg *config.Config) (err error) 
 	recordGenerations := make(map[string]uint64, len(files))
 	pendingLoads := make(map[*loadedPlugin]pendingPluginLoad)
 	quiescedReplacements := make(map[*loadedPlugin]struct{})
+	usageHolds := make(map[string]*pluginUsageHold)
 	publishedRecords := make(map[string]capabilityRecord)
 	for _, record := range h.activeRecords() {
 		publishedRecords[record.id] = record
@@ -615,7 +621,14 @@ func (h *Host) ApplyConfig(ctx context.Context, cfg *config.Config) (err error) 
 		for previous := range quiescedReplacements {
 			if errRestore := h.restoreQuiescedPlugin(previous); errRestore != nil {
 				err = errors.Join(err, errRestore)
+				if hold := usageHolds[previous.id]; hold != nil {
+					h.finishPluginUsageHold(previous.id, hold, false)
+					delete(usageHolds, previous.id)
+				}
 			}
+		}
+		for id, hold := range usageHolds {
+			h.finishPluginUsageHold(id, hold, true)
 		}
 	}()
 	for _, file := range files {
@@ -681,6 +694,15 @@ func (h *Host) ApplyConfig(ctx context.Context, cfg *config.Config) (err error) 
 		)
 
 		if previous != nil {
+			hold, errHold := h.beginPluginUsageHold(ctx, previous)
+			if hold != nil {
+				usageHolds[previous.id] = hold
+			}
+			if errHold != nil {
+				h.finishAbortedInitialization(file.ID, initialization)
+				stopInitializationCancel()
+				return fmt.Errorf("pluginhost: wait for usage delivery before quiescing %s: %w", previous.id, errHold)
+			}
 			restoreRequired, errQuiesce := h.callQuiesce(ctx, previous)
 			if restoreRequired {
 				quiescedReplacements[previous] = struct{}{}
@@ -1850,6 +1872,9 @@ func (h *Host) removePluginRuntimeStateLocked(id string) {
 	}
 	if registration, ok := h.modelRegistrations[id]; ok {
 		delete(h.providerModels, registration.provider)
+		for _, extra := range registration.additional {
+			delete(h.providerModels, extra.provider)
+		}
 	}
 	delete(h.modelProviders, id)
 	delete(h.modelRegistrations, id)

@@ -253,6 +253,65 @@ func TestApplyOAuthModelAlias_Rename(t *testing.T) {
 	}
 }
 
+func TestPublishedGeminiPrefixKeepsOAuthSourceAndPublicName(t *testing.T) {
+	reg := GlobalModelRegistry()
+	for _, force := range []bool{false, true} {
+		name := "optional"
+		if force {
+			name = "required"
+		}
+		t.Run(
+			name, func(t *testing.T) {
+				const provider, native, alias = "gemini-cli", "original-model-fixture", "public-model-fixture"
+				cfg := &config.Config{
+					OAuthModelAlias: map[string][]config.OAuthModelAlias{
+						provider: {{Name: native, Alias: alias}},
+					},
+				}
+				cfg.ForceModelPrefix = force
+				credential := &coreauth.Auth{
+					ID: t.Name(), Provider: provider, Prefix: "team",
+					Attributes: map[string]string{"auth_kind": "oauth"},
+				}
+				model := &ModelInfo{ID: native, Name: "models/" + native}
+				s := &Service{cfg: cfg}
+				t.Cleanup(func() { reg.UnregisterClient(credential.ID) })
+				if !s.registerDiscoveredModels(
+					credential, cfg, provider, []*ModelInfo{model}, reg.ClientRegistrationEpoch(credential.ID),
+				) {
+					t.Fatal("catalog publication failed")
+				}
+				prefixed := "team/" + alias
+				if reg.ClientSupportsModel(credential.ID, alias) == force || !reg.ClientSupportsModel(
+					credential.ID, prefixed,
+				) {
+					t.Fatalf("unexpected model availability for %q (force=%t)", prefixed, force)
+				}
+				found := false
+				for _, published := range reg.GetModelsForClient(credential.ID) {
+					if published.ID != prefixed {
+						continue
+					}
+					found = true
+					if published.Name != "models/"+prefixed || published.CatalogName != native {
+						t.Fatalf("public route = %+v", published)
+					}
+				}
+				manager := coreauth.NewManager(nil, nil, nil)
+				manager.SetOAuthModelAlias(cfg.OAuthModelAlias)
+				if !found || manager.ResolveExecutionModel(
+					credential, prefixed,
+				) != native || model.Name != "models/"+native {
+					t.Fatalf(
+						"prefixed route changed or failed to resolve the native source: found=%t source=%+v", found,
+						model,
+					)
+				}
+			},
+		)
+	}
+}
+
 func TestApplyOAuthModelAliasUsesConfiguredDisplayName(t *testing.T) {
 	cfg := &config.Config{
 		OAuthModelAlias: map[string][]config.OAuthModelAlias{

@@ -3,6 +3,7 @@ package pluginhost
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -283,14 +284,21 @@ func (h *Host) ServeManagementHTTP(w http.ResponseWriter, r *http.Request) bool 
 
 	var body []byte
 	if r.Body != nil {
+		bounded := http.MaxBytesReader(w, r.Body, maxPluginRequestBodyBytes)
+		defer func() {
+			if err := bounded.Close(); err != nil {
+				log.WithError(err).Warn("pluginhost: failed to close plugin management request body")
+			}
+		}()
 		var errRead error
-		body, errRead = io.ReadAll(r.Body)
+		body, errRead = io.ReadAll(bounded)
 		if errRead != nil {
-			http.Error(w, "failed to read plugin management request body", http.StatusBadRequest)
+			if _, tooLarge := errors.AsType[*http.MaxBytesError](errRead); tooLarge {
+				http.Error(w, "plugin management request body too large", http.StatusRequestEntityTooLarge)
+			} else {
+				http.Error(w, "failed to read plugin management request body", http.StatusBadRequest)
+			}
 			return true
-		}
-		if errClose := r.Body.Close(); errClose != nil {
-			log.Warnf("pluginhost: failed to close plugin management request body: %v", errClose)
 		}
 	}
 	r.Body = io.NopCloser(bytes.NewReader(body))

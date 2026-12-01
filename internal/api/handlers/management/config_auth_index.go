@@ -1,11 +1,13 @@
 package management
 
 import (
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/config"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/watcher/synthesizer"
+	coreauth "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/auth"
 )
 
 type configAuthIndexViews struct {
@@ -95,6 +97,7 @@ type openAICompatibilityWithAuthIndex struct {
 	DisableCooling        *bool                                    `json:"disable-cooling,omitempty"`
 	RequestRetry          *int                                     `json:"request-retry,omitempty"`
 	RequestScopedErrors   []config.RequestScopedErrorRule          `json:"request-scoped-errors,omitempty"`
+	ConnectionPool        *config.ProxyConnectionPoolConfig        `json:"connection-pool,omitempty"`
 	AuthIndex             string                                   `json:"auth-index,omitempty"`
 }
 
@@ -140,116 +143,47 @@ func (h *Handler) buildConfigAuthIndexViews(cfg *config.Config) configAuthIndexV
 		return views
 	}
 
-	type authIndexQueues struct {
-		gemini       []string
-		interactions []string
-		claude       []string
-		codex        []string
-		meta         []string
-		xai          []string
-		vertex       []string
-		openAI       []string
+	for i, group := range cfg.OpenAICompatibility {
+		if !group.Disabled && len(group.APIKeyEntries) != 0 {
+			views.openAIEntries[i] = make([]string, len(group.APIKeyEntries))
+		}
 	}
-	queues := authIndexQueues{}
 	for _, auth := range auths {
-		if auth == nil || strings.TrimSpace(auth.ID) == "" {
+		if auth == nil || auth.ID == "" {
+			continue
+		}
+		position, err := strconv.Atoi(auth.Attributes[coreauth.AttributeConfigIndex])
+		if err != nil || position < 0 {
 			continue
 		}
 		index := liveIndexByID[auth.ID]
+		var indexes []string
 		switch {
 		case strings.HasPrefix(auth.ID, "gemini:apikey:"):
-			queues.gemini = append(queues.gemini, index)
+			indexes = views.gemini
 		case strings.HasPrefix(auth.ID, "gemini-interactions:apikey:"):
-			queues.interactions = append(queues.interactions, index)
+			indexes = views.interactions
 		case strings.HasPrefix(auth.ID, "claude:apikey:"):
-			queues.claude = append(queues.claude, index)
+			indexes = views.claude
 		case strings.HasPrefix(auth.ID, "codex:apikey:"):
-			queues.codex = append(queues.codex, index)
+			indexes = views.codex
 		case strings.HasPrefix(auth.ID, "meta:apikey:"):
-			queues.meta = append(queues.meta, index)
+			indexes = views.meta
 		case strings.HasPrefix(auth.ID, "xai:apikey:"):
-			queues.xai = append(queues.xai, index)
+			indexes = views.xai
 		case strings.HasPrefix(auth.ID, "vertex:apikey:"):
-			queues.vertex = append(queues.vertex, index)
-		case strings.HasPrefix(auth.ID, "openai-compatibility:"):
-			queues.openAI = append(queues.openAI, index)
+			indexes = views.vertex
+		case strings.HasPrefix(auth.ID, "openai-compatibility:") && position < len(views.openAIEntries):
+			if keyIndex, err := strconv.Atoi(auth.Attributes[synthesizer.ConfigAPIKeyEntryIndex]); err == nil {
+				indexes = views.openAIEntries[position]
+				position = keyIndex
+			} else {
+				indexes = views.openAIFallback
+			}
 		}
-	}
-
-	nextAuthIndex := func(indexes []string, cursor *int) string {
-		if *cursor >= len(indexes) {
-			return ""
+		if position >= 0 && position < len(indexes) {
+			indexes[position] = index
 		}
-		index := indexes[*cursor]
-		*cursor++
-		return index
-	}
-
-	geminiCursor := 0
-	for i := range cfg.GeminiKey {
-		if strings.TrimSpace(cfg.GeminiKey[i].APIKey) == "" && strings.TrimSpace(cfg.GeminiKey[i].BaseURL) == "" {
-			continue
-		}
-		views.gemini[i] = nextAuthIndex(queues.gemini, &geminiCursor)
-	}
-	interactionsCursor := 0
-	for i := range cfg.InteractionsKey {
-		if strings.TrimSpace(cfg.InteractionsKey[i].APIKey) == "" &&
-			strings.TrimSpace(cfg.InteractionsKey[i].BaseURL) == "" {
-			continue
-		}
-		views.interactions[i] = nextAuthIndex(queues.interactions, &interactionsCursor)
-	}
-	claudeCursor := 0
-	for i := range cfg.ClaudeKey {
-		if strings.TrimSpace(cfg.ClaudeKey[i].APIKey) == "" && strings.TrimSpace(cfg.ClaudeKey[i].BaseURL) == "" {
-			continue
-		}
-		views.claude[i] = nextAuthIndex(queues.claude, &claudeCursor)
-	}
-	codexCursor := 0
-	for i := range cfg.CodexKey {
-		if strings.TrimSpace(cfg.CodexKey[i].APIKey) == "" && strings.TrimSpace(cfg.CodexKey[i].BaseURL) == "" {
-			continue
-		}
-		views.codex[i] = nextAuthIndex(queues.codex, &codexCursor)
-	}
-	metaCursor := 0
-	for i := range cfg.MetaKey {
-		if strings.TrimSpace(cfg.MetaKey[i].APIKey) == "" {
-			continue
-		}
-		views.meta[i] = nextAuthIndex(queues.meta, &metaCursor)
-	}
-	xaiCursor := 0
-	for i := range cfg.XAIKey {
-		if strings.TrimSpace(cfg.XAIKey[i].APIKey) == "" && strings.TrimSpace(cfg.XAIKey[i].BaseURL) == "" {
-			continue
-		}
-		views.xai[i] = nextAuthIndex(queues.xai, &xaiCursor)
-	}
-	openAICursor := 0
-	for i := range cfg.OpenAICompatibility {
-		if cfg.OpenAICompatibility[i].Disabled {
-			continue
-		}
-		entries := cfg.OpenAICompatibility[i].APIKeyEntries
-		if len(entries) == 0 {
-			views.openAIFallback[i] = nextAuthIndex(queues.openAI, &openAICursor)
-			continue
-		}
-
-		views.openAIEntries[i] = make([]string, len(entries))
-		for j := range entries {
-			views.openAIEntries[i][j] = nextAuthIndex(queues.openAI, &openAICursor)
-		}
-	}
-	vertexCursor := 0
-	for i := range cfg.VertexCompatAPIKey {
-		if strings.TrimSpace(cfg.VertexCompatAPIKey[i].APIKey) == "" {
-			continue
-		}
-		views.vertex[i] = nextAuthIndex(queues.vertex, &vertexCursor)
 	}
 
 	return views
@@ -397,6 +331,7 @@ func (h *Handler) openAICompatibilityWithAuthIndex() []openAICompatibilityWithAu
 			DisableCooling:        entry.DisableCooling,
 			RequestRetry:          entry.RequestRetry,
 			RequestScopedErrors:   entry.RequestScopedErrors,
+			ConnectionPool:        entry.ConnectionPool,
 			AuthIndex:             views.openAIFallback[i],
 		}
 		if len(entry.APIKeyEntries) > 0 {

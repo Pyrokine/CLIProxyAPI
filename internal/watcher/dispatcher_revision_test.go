@@ -92,6 +92,7 @@ func TestRefreshAuthStatePreservesConcurrentAuthRevision(t *testing.T) {
 				updates := w.computePerPathUpdatesLocked(
 					map[string]*coreauth.Auth{oldAuth.ID: nil},
 					newByID,
+					path, "",
 				)
 				w.clientsMutex.Unlock()
 				w.dispatchAuthUpdates(updates)
@@ -113,6 +114,160 @@ func TestRefreshAuthStatePreservesConcurrentAuthRevision(t *testing.T) {
 				}
 			},
 		)
+	}
+}
+
+func TestRefreshAuthStateKeepsUncertainFilesAndPublishesIndependentChanges(t *testing.T) {
+	dir := t.TempDir()
+	write := func(name, body string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(dir, name+".json"), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, name := range []string{"a-malformed", "b-empty", "c-deleted", "d-healthy"} {
+		write(name, `{"type":"claude","proxy_url":"http://old.invalid"}`)
+	}
+	w := &Watcher{authDir: dir, config: &config.Config{AuthDir: dir}}
+	w.refreshAuthState(false)
+	if len(w.currentAuths) != 4 {
+		t.Fatalf("initial auth count = %d", len(w.currentAuths))
+	}
+	write("a-malformed", `{"type":`)
+	write("b-empty", "")
+	if err := os.Remove(filepath.Join(dir, "c-deleted.json")); err != nil {
+		t.Fatal(err)
+	}
+	write("d-healthy", `{"type":"claude","proxy_url":"http://new.invalid"}`)
+	previousRevision := w.authRevisions["a-malformed.json"]
+	if !w.reloadClients(false, []string{"claude"}, false) {
+		t.Fatal("client reload failed")
+	}
+	if w.authRevisions["a-malformed.json"] != previousRevision {
+		t.Fatal("partial scan re-published an unreadable credential")
+	}
+	if len(w.currentAuths) != 3 || w.currentAuths["c-deleted.json"] != nil {
+		t.Fatalf(
+			"auth count after partial scan = %d; deleted file retained = %t", len(w.currentAuths),
+			w.currentAuths["c-deleted.json"] != nil,
+		)
+	}
+	for name, want := range map[string]string{
+		"a-malformed.json": "http://old.invalid", "b-empty.json": "http://old.invalid",
+		"d-healthy.json": "http://new.invalid",
+	} {
+		if auth := w.currentAuths[name]; auth == nil || auth.ProxyURL != want {
+			t.Fatalf("%s did not retain the expected credential state", name)
+		}
+	}
+	if err := os.Rename(dir, filepath.Join(t.TempDir(), "unavailable")); err != nil {
+		t.Fatal(err)
+	}
+	w.refreshAuthState(false)
+	if len(w.currentAuths) != 3 {
+		t.Fatalf("unavailable directory erased current credentials: count = %d", len(w.currentAuths))
+	}
+}
+
+func TestFileAuthRemovalCheckRevalidatesFileIdentity(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "current.json")
+	const content = `{"type":"qwen"}`
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cwd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	relative, err := filepath.Rel(cwd, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := &Watcher{config: &config.Config{AuthDir: relative}, authDir: relative}
+	if check, err := w.FileAuthRemovalCheck(t.Context(), path, "current.json", true); err != nil || check != nil {
+		t.Fatalf("existing identity at relative auth directory: proof=%t err=%v", check != nil, err)
+	}
+	check, err := w.FileAuthRemovalCheck(t.Context(), path, "obsolete.json", true)
+	if err != nil || check == nil {
+		t.Fatalf("missing identity in readable file: proof=%t err=%v", check != nil, err)
+	}
+	if stable, err := check(t.Context()); err != nil || !stable {
+		t.Fatalf("unchanged source: confirmed=%t err=%v", stable, err)
+	}
+	replacement := filepath.Join(dir, "replacement")
+	if err := os.WriteFile(replacement, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(replacement, path); err != nil {
+		t.Fatal(err)
+	}
+	if stable, err := check(t.Context()); err != nil || stable {
+		t.Fatalf("same bytes in a new file: confirmed=%t err=%v", stable, err)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	check, err = w.FileAuthRemovalCheck(t.Context(), path, "obsolete.json", true)
+	if err != nil || check == nil {
+		t.Fatalf("absent file: proof=%t err=%v", check != nil, err)
+	}
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if stable, err := check(t.Context()); err != nil || stable {
+		t.Fatalf("file present after absence: confirmed=%t err=%v", stable, err)
+	}
+}
+
+func TestRemoveClientKeepsStateWhenPathCannotBeInspected(t *testing.T) {
+	dir := t.TempDir()
+	sub := filepath.Join(dir, "sub")
+	path := filepath.Join(sub, "auth.json")
+	if err := os.Mkdir(sub, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(`{"type":"qwen"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	w := &Watcher{
+		authDir: dir, config: &config.Config{AuthDir: dir}, authQueue: make(chan AuthUpdate, 1),
+		lastAuthHashes: make(map[string]string),
+	}
+	w.addOrUpdateClient(path)
+	id := filepath.Join("sub", "auth.json")
+	initial := w.pendingUpdates[id]
+	if initial.Auth == nil {
+		t.Fatal("credential did not reach watcher state")
+	}
+	saved := filepath.Join(dir, "saved")
+	if err := os.Rename(sub, saved); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(sub, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(path); err == nil || os.IsNotExist(err) {
+		t.Skipf("platform returned %v for a path with a non-directory component", err)
+	}
+	w.removeClient(path)
+	if w.currentAuths[id] == nil || w.pendingUpdates[id].Revision() != initial.Revision() {
+		t.Fatal("inconclusive lookup removed the existing credential")
+	}
+	if err := os.Remove(sub); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(saved, sub); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	w.removeClient(path)
+	removed := w.pendingUpdates[id]
+	if w.currentAuths[id] != nil || removed.Action != AuthUpdateActionDelete || removed.FileDeletePath != path ||
+		removed.Revision() <= initial.Revision() {
+		t.Fatal("confirmed absence did not publish a newer scoped removal")
 	}
 }
 
@@ -210,12 +365,13 @@ func TestDispatchAuthUpdatesRejectsDelayedRevision(t *testing.T) {
 	oldAuth := &coreauth.Auth{ID: "account", Provider: "test", ProxyURL: "http://old.example"}
 	w := newRevisionTestWatcher(oldAuth)
 	w.clientsMutex.Lock()
-	delayed := w.prepareAuthUpdatesLocked([]*coreauth.Auth{oldAuth.Clone()}, true)
+	delayed := w.prepareAuthUpdatesLocked([]*coreauth.Auth{oldAuth.Clone()}, func(*coreauth.Auth) bool { return true })
 	updated := oldAuth.Clone()
 	updated.ProxyURL = "http://latest.example"
 	latest := w.computePerPathUpdatesLocked(
 		map[string]*coreauth.Auth{oldAuth.ID: nil},
 		map[string]*coreauth.Auth{updated.ID: updated},
+		"", "",
 	)
 	w.clientsMutex.Unlock()
 
@@ -239,7 +395,7 @@ func TestAuthRevisionsAdvanceWithoutConsumer(t *testing.T) {
 	auth := &coreauth.Auth{ID: "account", Provider: "test"}
 	w := &Watcher{currentAuths: map[string]*coreauth.Auth{auth.ID: auth}}
 	w.clientsMutex.Lock()
-	updates := w.prepareAuthUpdatesLocked(nil, false)
+	updates := w.prepareAuthUpdatesLocked(nil, nil)
 	revision := w.authRevisions[auth.ID]
 	w.clientsMutex.Unlock()
 	if updates != nil {

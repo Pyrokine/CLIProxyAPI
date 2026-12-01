@@ -23,40 +23,57 @@ function on_after_auth_request(ctx) {
     return ctx;
 }
 
-function parse_stream_chunk(chunk) {
+function parseStreamChunk(chunk) {
     let leading = '';
-    let payload = chunk.trim();
     let trailing = '';
-
+    let payload = chunk;
     const dataIndex = chunk.indexOf('data:');
     if (dataIndex >= 0) {
         leading = chunk.substring(0, dataIndex) + 'data:';
         const afterData = chunk.substring(dataIndex + 5);
         const newlineIndex = afterData.indexOf('\n');
-        if (newlineIndex >= 0) {
-            payload = afterData.substring(0, newlineIndex).trim();
-            trailing = afterData.substring(newlineIndex);
-        } else {
-            payload = afterData.trim();
-        }
+        const end = newlineIndex < 0 ? afterData.length : newlineIndex;
+        payload = afterData.substring(0, end);
+        trailing = afterData.substring(end);
     }
-
-    if (payload === '' || payload === '[DONE]') {
-        return null;
-    }
-
-    return {
-        obj: JSON.parse(payload),
-        leading: leading,
-        trailing: trailing,
-    };
+    payload = payload.trim();
+    return payload === '' || payload === '[DONE]' ? null : { obj: JSON.parse(payload), leading, trailing };
 }
 
-function stringify_stream_chunk(parsed) {
-    if (parsed.leading !== '') {
-        return parsed.leading + ' ' + JSON.stringify(parsed.obj) + parsed.trailing;
+function stringifyStreamChunk(parsed) {
+    const payload = JSON.stringify(parsed.obj);
+    return parsed.leading === '' ? payload : parsed.leading + ' ' + payload + parsed.trailing;
+}
+
+function hasToolCalls(choice) {
+    return (choice?.delta?.tool_calls?.length ?? 0) > 0;
+}
+
+function historyHasToolCalls(ctx) {
+    return (ctx.history_chunks || []).some(chunk => {
+        try {
+            const parsed = parseStreamChunk(chunk);
+            return hasToolCalls(parsed?.obj?.choices?.[0]);
+        } catch {
+            console.log('[' + ctx.id + '] Skipping malformed streaming history chunk');
+            return false;
+        }
+    });
+}
+
+function updateStreamFinishReason(ctx, choice) {
+    if (!choice || choice.finish_reason === null) {
+        return false;
     }
-    return JSON.stringify(parsed.obj);
+    const toolChunk = hasToolCalls(choice);
+    if (!toolChunk && (choice.finish_reason === 'tool_calls' || !historyHasToolCalls(ctx))) {
+        return false;
+    }
+    const reason = toolChunk ? null : 'tool_calls';
+    const toolIndex = toolChunk ? ', tool index: ' + choice.delta.tool_calls[0].index : '';
+    console.log(`[${ctx.id}] Changing finish_reason from [${choice.finish_reason}] to [${reason}]${toolIndex}`);
+    choice.finish_reason = reason;
+    return true;
 }
 
 function on_after_stream_response(ctx) {
@@ -66,67 +83,12 @@ function on_after_stream_response(ctx) {
     }
 
     try {
-        const parsed = parse_stream_chunk(ctx.chunk);
-        if (parsed === null) {
-            return ctx;
-        }
-        const obj = parsed.obj;
-        if (obj.choices && obj.choices.length > 0) {
-            const choice = obj.choices[0];
-            const has_tool_calls = choice.delta && choice.delta.tool_calls && choice.delta.tool_calls.length > 0;
-
-            if (has_tool_calls) {
-                if (choice.finish_reason !== null) {
-                    console.log('[' +
-                                ctx.id +
-                                '] Tool call chunk has finish_reason = [' +
-                                choice.finish_reason +
-                                '], forcing reset to null, tool index: ' +
-                                choice.delta.tool_calls[0].index);
-                    choice.finish_reason = null;
-                    ctx.chunk = stringify_stream_chunk(parsed);
-                }
-            } else {
-                let history_had_tool_calls = false;
-                if (ctx.history_chunks && ctx.history_chunks.length > 0) {
-                    for (let i = 0; i < ctx.history_chunks.length; i++) {
-                        try {
-                            const h_parsed = parse_stream_chunk(ctx.history_chunks[i]);
-                            if (h_parsed === null) {
-                                continue;
-                            }
-                            const hist_obj = h_parsed.obj;
-                            if (hist_obj.choices && hist_obj.choices.length > 0) {
-                                const h_choice = hist_obj.choices[0];
-                                if (h_choice.delta &&
-                                    h_choice.delta.tool_calls &&
-                                    h_choice.delta.tool_calls.length >
-                                    0) {
-                                    history_had_tool_calls = true;
-                                    break;
-                                }
-                            }
-                        } catch (err) {
-                        }
-                    }
-                }
-
-                if (history_had_tool_calls && choice.finish_reason !== null && choice.finish_reason !== 'tool_calls') {
-                    console.log('[' +
-                                ctx.id +
-                                '] Detected history contains tool calls, modifying finish_reason from [' +
-                                choice.finish_reason +
-                                '] to [tool_calls]');
-                    choice.finish_reason = 'tool_calls';
-                    ctx.chunk = stringify_stream_chunk(parsed);
-                }
-            }
+        const parsed = parseStreamChunk(ctx.chunk);
+        if (parsed !== null && updateStreamFinishReason(ctx, parsed.obj?.choices?.[0])) {
+            ctx.chunk = stringifyStreamChunk(parsed);
         }
     } catch (e) {
-        console.log('[' +
-                    ctx.id +
-                    '] Failed to parse streaming response JSON chunk: ' +
-                    e.message);
+        console.log('[' + ctx.id + '] Failed to parse streaming response JSON chunk: ' + e.message);
     }
     return ctx;
 }

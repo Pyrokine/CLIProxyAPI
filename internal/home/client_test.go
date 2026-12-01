@@ -1,6 +1,7 @@
 package home
 
 import (
+	"bufio"
 	"context"
 	"crypto/tls"
 	"encoding/json"
@@ -8,8 +9,14 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"strings"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
+
+	"github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/executionregistry"
+	"github.com/redis/go-redis/v9"
 
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/config"
 )
@@ -206,8 +213,9 @@ func TestCloseDetachedClientsClosesUnderlyingTLSConnAndUntracks(t *testing.T) {
 	client.connections = map[*homeDispatchConn]struct{}{dispatchConn: {}}
 
 	closeDetachedClients(nil, nil, []*homeDispatchConn{dispatchConn})
-	dispatchConn.untrack()
-	dispatchConn.untrack()
+	if err := dispatchConn.Close(); err != nil {
+		t.Fatalf("repeated transport close: %v", err)
+	}
 
 	if got := dispatchConn.NetConn(); got != tlsConn {
 		t.Fatalf("NetConn() = %T, want original TLS connection", got)
@@ -343,4 +351,167 @@ func TestAuthDispatchRequestRetryConstraints(t *testing.T) {
 		payload["excluded_auth_ids"].([]any)[0] != "synthetic-a" {
 		t.Fatalf("wire=%s", raw)
 	}
+}
+
+func TestFusionHomeClusterKeepsBestUniqueValidAddresses(t *testing.T) {
+	nodes := normalizeClusterNodes(
+		[]clusterNode{
+			{IP: " test.example ", Port: 6000, ClientCount: 3},
+			{IP: "test.example", Port: 6000, ClientCount: 1},
+			{IP: "example.invalid", Port: 65536},
+			{IP: "::1", Port: 65535, ClientCount: -1},
+		},
+	)
+	if len(nodes) != 2 || nodes[0].IP != "::1" || nodes[1].IP != "test.example" || nodes[1].ClientCount != 1 {
+		t.Fatalf("normalized nodes = %+v", nodes)
+	}
+}
+
+func TestFusionHomeReleaseStaysOnConfirmedSource(t *testing.T) {
+	client := New(config.HomeConfig{Enabled: true, Host: "source.example", Port: 444})
+	client.SetManagedLifetime(true)
+	if _, err := client.concurrencyReleaseClient(); !errors.Is(err, ErrNotConnected) {
+		t.Fatalf("unconfirmed source error = %v", err)
+	}
+	client.releaseReady = true
+	client.markMembershipTakeoverEligible()
+	if err := client.endConfigSubscriberLifetime(context.Canceled); !errors.Is(err, context.Canceled) {
+		t.Fatalf("end config subscriber lifetime: %v", err)
+	}
+	if _, err := client.commandClient(); !errors.Is(err, errDispatchFenced) {
+		t.Fatalf("managed dispatch error = %v", err)
+	}
+	if release, err := client.concurrencyReleaseClient(); err != nil || release.Options().Addr != "source.example:444" {
+		t.Fatalf("confirmed source release = %v, %v", release, err)
+	}
+	next := client.NewLifetime()
+	if _, err := next.concurrencyReleaseClient(); !errors.Is(err, ErrNotConnected) {
+		t.Fatalf("replacement release error = %v", err)
+	}
+	client.mu.Lock()
+	client.switchToNodeLocked(clusterNode{IP: "target.example", Port: 445})
+	client.mu.Unlock()
+	client.Close()
+	if _, err := client.concurrencyReleaseClient(); !errors.Is(err, ErrNotConnected) {
+		t.Fatalf("switched source release error = %v", err)
+	}
+}
+
+func TestFusionHomePluginStatusCancelClosesOnlyItsTransport(t *testing.T) {
+	client := New(config.HomeConfig{Enabled: true, Host: "source.example", Port: 444})
+	t.Cleanup(client.Close)
+	parent, parentPeer := net.Pipe()
+	t.Cleanup(func() { _ = parentPeer.Close() })
+	tracked := &homeDispatchConn{Conn: parent, client: client}
+	client.connections = map[*homeDispatchConn]struct{}{tracked: {}}
+	statusStarted := make(chan struct{})
+	peerClosed := make(chan error, 1)
+	client.cmdOptions = &redis.Options{
+		Addr: "source.example:444", Protocol: 2, DisableIdentity: true,
+		MaxRetries: -1, ContextTimeoutEnabled: true,
+		Dialer: func(context.Context, string, string) (net.Conn, error) {
+			conn, peer := net.Pipe()
+			go func() {
+				defer func() { peerClosed <- peer.Close() }()
+				reader := bufio.NewReader(peer)
+				for {
+					args, err := readC08RedisCommand(reader)
+					if err != nil {
+						return
+					}
+					if strings.EqualFold(args[0], "RPUSH") {
+						close(statusStarted)
+						_, _ = reader.ReadByte()
+						return
+					}
+					_, _ = io.WriteString(peer, "-ERR unknown command\r\n")
+				}
+			}()
+			return conn, nil
+		},
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	t.Cleanup(cancel)
+	done := make(chan error, 1)
+	go func() { done <- client.RPushPluginStatus(ctx, []byte(`{"status":"ready"}`)) }()
+	select {
+	case <-statusStarted:
+	case err := <-done:
+		t.Fatalf("status never issued: %v", err)
+	case <-time.After(time.Second):
+		t.Fatal("status command did not start")
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("status error = %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("canceled command did not return")
+	}
+	select {
+	case err := <-peerClosed:
+		if err != nil {
+			t.Fatalf("close plugin status peer: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("canceled transport did not close")
+	}
+	if err := parentPeer.SetReadDeadline(time.Now().Add(time.Millisecond)); err != nil {
+		t.Fatalf("dispatch transport was closed: %v", err)
+	}
+}
+
+func TestFusionHomeReleaseFlusherIdlesRetriesAndForces(t *testing.T) {
+	synctest.Test(
+		t, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			var attempts atomic.Int32
+			var timingReads atomic.Int32
+			f := NewReleaseFlusher(
+				func() config.CredentialConcurrencyConfig {
+					timingReads.Add(1)
+					return config.CredentialConcurrencyConfig{
+						ReleaseFlushInterval: time.Millisecond, ReleaseMaxBackoff: 4 * time.Millisecond,
+					}
+				}, func(_ context.Context, frame concurrencyReleaseFrame) error {
+					if frame.ReleaseSeq != 2 {
+						t.Errorf("release seq = %d", frame.ReleaseSeq)
+					}
+					if attempts.Add(1) == 1 {
+						return errors.New("unavailable")
+					}
+					return nil
+				},
+			)
+			go f.Run(ctx)
+			synctest.Wait()
+			idleReads := timingReads.Load()
+			time.Sleep(20 * time.Millisecond)
+			synctest.Wait()
+			if timingReads.Load() != idleReads {
+				t.Fatal("idle timer kept firing")
+			}
+			group := executionregistry.ReleaseGroup{CredentialID: "c", Model: "m"}
+			f.MarkDirty(group, 2)
+			synctest.Wait()
+			if attempts.Load() != 1 || f.idle() {
+				t.Fatal("failed release was not retained")
+			}
+			f.SetSender(
+				func(_ context.Context, frame concurrencyReleaseFrame) error {
+					attempts.Add(1)
+					if frame.ReleaseSeq != 2 {
+						t.Errorf("final release seq = %d", frame.ReleaseSeq)
+					}
+					return nil
+				},
+			)
+			if err := f.Flush(t.Context()); err != nil || !f.idle() || attempts.Load() != 2 {
+				t.Fatalf("force flush error=%v idle=%t attempts=%d", err, f.idle(), attempts.Load())
+			}
+		},
+	)
 }

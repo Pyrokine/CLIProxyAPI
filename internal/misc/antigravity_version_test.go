@@ -27,26 +27,23 @@ func overrideAntigravityVersionURLsForTest(t *testing.T, manifestURL string, lat
 	}
 }
 
-func overrideAntigravityVersionCacheForTest(t *testing.T, version string, expiry time.Time) func() {
+func overrideAntigravityVersionCacheForTest(t *testing.T, version string) func() {
 	t.Helper()
 
 	antigravityVersionMu.Lock()
 	oldVersion := cachedAntigravityVersion
-	oldExpiry := antigravityVersionExpiry
 	cachedAntigravityVersion = version
-	antigravityVersionExpiry = expiry
 	antigravityVersionMu.Unlock()
 
 	return func() {
 		antigravityVersionMu.Lock()
 		cachedAntigravityVersion = oldVersion
-		antigravityVersionExpiry = oldExpiry
 		antigravityVersionMu.Unlock()
 	}
 }
 
 func TestAntigravityLatestVersionUsesCurrentCLIFallback(t *testing.T) {
-	restore := overrideAntigravityVersionCacheForTest(t, "", time.Time{})
+	restore := overrideAntigravityVersionCacheForTest(t, "")
 	defer restore()
 
 	if version := antigravityLatestVersion(); version != "2.9.1" {
@@ -58,7 +55,7 @@ func TestAntigravityUserAgentUsesAgyCLIFamily(t *testing.T) {
 	for _, version := range []string{"1.2.3", "1.0.8"} {
 		t.Run(
 			version, func(t *testing.T) {
-				restore := overrideAntigravityVersionCacheForTest(t, version, time.Now().Add(time.Hour))
+				restore := overrideAntigravityVersionCacheForTest(t, version)
 				defer restore()
 
 				want := "antigravity/cli/" + version + " (aidev_client; os_type=darwin; arch=arm64)"
@@ -84,7 +81,7 @@ func TestAntigravityVersionFromUserAgentParsesAidevClientSuffix(t *testing.T) {
 }
 
 func TestAntigravityLoadCodeAssistUserAgentUsesShortUA(t *testing.T) {
-	restore := overrideAntigravityVersionCacheForTest(t, "1.0.13", time.Now().Add(time.Hour))
+	restore := overrideAntigravityVersionCacheForTest(t, "1.0.13")
 	defer restore()
 
 	want := "antigravity/cli/1.0.13 (aidev_client; os_type=darwin; arch=arm64)"
@@ -126,7 +123,7 @@ func TestFetchAntigravityLatestVersionPrefersCLIUpdaterManifest(t *testing.T) {
 	)
 	defer restore()
 
-	version, errFetch := fetchAntigravityLatestVersion(context.Background())
+	version, errFetch := fetchAntigravityLatestVersion(t.Context(), "direct")
 	if errFetch != nil {
 		t.Fatalf("fetchAntigravityLatestVersion() error = %v", errFetch)
 	}
@@ -168,7 +165,7 @@ func TestFetchAntigravityLatestVersionFallsBackToCLILatest(t *testing.T) {
 	)
 	defer restore()
 
-	version, errFetch := fetchAntigravityLatestVersion(context.Background())
+	version, errFetch := fetchAntigravityLatestVersion(t.Context(), "direct")
 	if errFetch != nil {
 		t.Fatalf("fetchAntigravityLatestVersion() error = %v", errFetch)
 	}
@@ -213,7 +210,7 @@ func TestFetchAntigravityLatestVersionFallsBackToCLIGCSList(t *testing.T) {
 	)
 	defer restore()
 
-	version, errFetch := fetchAntigravityLatestVersion(context.Background())
+	version, errFetch := fetchAntigravityLatestVersion(t.Context(), "direct")
 	if errFetch != nil {
 		t.Fatalf("fetchAntigravityLatestVersion() error = %v", errFetch)
 	}
@@ -255,4 +252,161 @@ func TestAntigravityCLIVersionFromPrefixIgnoresNonVersionNames(t *testing.T) {
 			},
 		)
 	}
+}
+
+func TestFetchAntigravityRejectsOversizedVersionResponses(t *testing.T) {
+	server := httptest.NewServer(
+		http.HandlerFunc(
+			func(w http.ResponseWriter, r *http.Request) {
+				var content string
+				var limit int
+				switch r.URL.Path {
+				case "/manifests/darwin_arm64.json":
+					content, limit = `{"version":"3.2.1"}`, 4<<10
+				case "/latest":
+					content, limit = "3.2.1", 256
+				case "/gcs":
+					content, limit = `<ListBucketResult><CommonPrefixes>`+
+						`<Prefix>antigravity-cli/3.2.1/</Prefix></CommonPrefixes></ListBucketResult>`, 1<<20
+				default:
+					http.NotFound(w, r)
+					return
+				}
+				_, _ = w.Write([]byte(content + strings.Repeat(" ", limit)))
+			},
+		),
+	)
+	defer server.Close()
+	defer overrideAntigravityVersionURLsForTest(t, server.URL+"/manifests", server.URL+"/latest", server.URL+"/gcs")()
+
+	version, err := fetchAntigravityLatestVersion(t.Context(), "direct")
+	if version != "" || err == nil || strings.Count(err.Error(), "version response exceeds") != 3 {
+		t.Fatalf("catalog returned version %q with error %v", version, err)
+	}
+}
+
+func TestAntigravityRefreshReadsCurrentProxyAndKeepsLastValidVersion(t *testing.T) {
+	origin := httptest.NewServer(
+		http.HandlerFunc(
+			func(w http.ResponseWriter, r *http.Request) {
+				t.Error("catalog request unexpectedly used the direct connection")
+				http.Error(w, "unexpected direct connection", http.StatusBadGateway)
+			},
+		),
+	)
+	defer origin.Close()
+	defer overrideAntigravityVersionURLsForTest(t, origin.URL+"/manifests", origin.URL+"/latest", origin.URL+"/gcs")()
+	defer overrideAntigravityVersionCacheForTest(t, "")()
+
+	startProxy := func(version string) *httptest.Server {
+		return httptest.NewServer(
+			http.HandlerFunc(
+				func(w http.ResponseWriter, r *http.Request) {
+					if r.URL.Path != "/manifests/darwin_arm64.json" || r.URL.Host != origin.Listener.Addr().String() {
+						t.Error("proxy did not receive the catalog manifest request")
+						http.NotFound(w, r)
+						return
+					}
+					_, _ = w.Write([]byte(`{"version":"` + version + `"}`))
+				},
+			),
+		)
+	}
+	first := startProxy("3.10.1")
+	defer first.Close()
+	second := startProxy("3.10.2")
+	defer second.Close()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	ticks := make(chan time.Time)
+	done := make(chan struct{})
+	seen := make(chan string, 4)
+	go func() {
+		defer close(done)
+		proxies := []string{first.URL, second.URL, "invalid-synthetic-proxy", second.URL}
+		runAntigravityVersionUpdater(
+			ctx, func() string {
+				seen <- antigravityLatestVersion()
+				proxy := proxies[0]
+				proxies = proxies[1:]
+				return proxy
+			}, ticks,
+		)
+	}()
+	defer func() {
+		cancel()
+		<-done
+	}()
+
+	for i, want := range []string{antigravityFallbackVersion, "3.10.1", "3.10.2", "3.10.2"} {
+		if i != 0 {
+			select {
+			case ticks <- time.Now():
+			case <-ctx.Done():
+				t.Fatal("refresh did not finish")
+			}
+		}
+		select {
+		case got := <-seen:
+			if got != want {
+				t.Fatalf("before refresh %d current version = %q, want %q", i, got, want)
+			}
+		case <-ctx.Done():
+			t.Fatal("refresh did not resolve its proxy")
+		}
+	}
+}
+
+func TestAntigravityUpdaterReplacesWorkerAndStopsOnCancellation(t *testing.T) {
+	started := make(chan int, 2)
+	finished := make(chan int, 2)
+	makeProxy := func(id int) *httptest.Server {
+		return httptest.NewServer(
+			http.HandlerFunc(
+				func(w http.ResponseWriter, r *http.Request) {
+					started <- id
+					<-r.Context().Done()
+					finished <- id
+				},
+			),
+		)
+	}
+	first := makeProxy(1)
+	defer first.Close()
+	second := makeProxy(2)
+	defer second.Close()
+	defer overrideAntigravityVersionURLsForTest(t, first.URL+"/manifests", first.URL+"/latest", first.URL+"/gcs")()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	waitFor := func(event <-chan int, want int) {
+		t.Helper()
+		select {
+		case got := <-event:
+			if got != want {
+				t.Fatalf("worker %d, want %d", got, want)
+			}
+		case <-ctx.Done():
+			t.Fatalf("worker %d did not signal", want)
+		}
+	}
+	stopFirst := StartAntigravityVersionUpdater(ctx, func() string { return first.URL })
+	defer stopFirst()
+	waitFor(started, 1)
+
+	secondCtx, cancelSecond := context.WithCancel(ctx)
+	defer cancelSecond()
+	stopSecond := StartAntigravityVersionUpdater(secondCtx, func() string { return second.URL })
+	defer stopSecond()
+	waitFor(finished, 1)
+	waitFor(started, 2)
+	stopFirst()
+	select {
+	case <-finished:
+		t.Fatal("stopping the first worker also stopped its replacement")
+	default:
+	}
+	cancelSecond()
+	stopSecond()
+	waitFor(finished, 2)
 }

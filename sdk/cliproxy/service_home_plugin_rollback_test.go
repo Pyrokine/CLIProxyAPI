@@ -281,9 +281,7 @@ func TestHomePluginFailedBatchRestoresPublishedRuntime(t *testing.T) {
 				if service.pluginHost == nil {
 					t.Fatal("builder did not create the plugin runtime")
 				}
-				if err := service.pluginHost.ApplyConfig(t.Context(), base); err != nil {
-					t.Fatal(err)
-				}
+				published := service.cfg
 				t.Cleanup(
 					func() {
 						if err := service.Shutdown(context.Background()); err != nil {
@@ -324,7 +322,7 @@ func TestHomePluginFailedBatchRestoresPublishedRuntime(t *testing.T) {
 				if strings.Contains(err.Error(), "restore published plugin runtime") != restoreFailure {
 					t.Fatalf("runtime restoration result was lost: %v", err)
 				}
-				if service.cfg != base || service.pluginHost.PluginBusy("alpha") {
+				if service.cfg != published || service.pluginHost.PluginBusy("alpha") {
 					t.Fatal("failed batch changed the published plugin runtime")
 				}
 				if _, err := os.Stat(

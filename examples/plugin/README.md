@@ -11,6 +11,23 @@ examples above; the standalone `request-lifecycle` example is retired.
 Completion callbacks over `request.complete` preserve JSON-compatible metadata and the callback identity. Runtime-only
 values such as channels and functions remain in the caller's metadata and are omitted from the RPC payload.
 
+## Build a shared library for another machine
+
+For the JS handler, run `make -C examples/plugin/jshandler build` with the host's target `GOOS` and `GOARCH`. Set
+`BUILD_DIR` to an existing output directory when preparing an artifact for distribution. The build pins the Go and C
+instruction sets together:
+
+| Target  | Go setting     | C compiler flag  |
+| ------- | -------------- | ---------------- |
+| `amd64` | `GOAMD64=v1`   | `-march=x86-64`  |
+| `arm64` | `GOARM64=v8.0` | `-march=armv8-a` |
+
+Use the same settings for the other examples' `go build -buildmode=c-shared` commands. The Makefile accepts explicit Go
+variant and `PLUGIN_ARCH_CFLAGS` overrides and retains `CGO_CFLAGS`. Raise the baseline only when every target machine
+supports it. Match the host's OS, architecture and C library; the CPU flags do not make a GNU libc build compatible with
+musl. The CPA server release workflow builds the server archives, so package and verify separately any plugin library
+you distribute.
+
 ## Host HTTP callback cancellation
 
 To cancel `host.http.do` or `host.http.do_stream` before a response or `stream_id` is returned:

@@ -8,9 +8,11 @@ import (
 	"time"
 
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/clienterror"
+	"github.com/Pyrokine/CLIProxyAPI/v6/internal/logging"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/thinking"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/util"
 	cliproxyexecutor "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/executor"
+	coreusage "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/usage"
 )
 
 type homePreparedAttempt struct {
@@ -40,7 +42,12 @@ func (m *Manager) prepareHomeAttempt(
 			Action:   "attempt.prepare_started",
 		},
 	)
-	attemptCtx := contextWithRequestedModelAlias(ctx, opts, routeModel)
+	ctx, errThread := bindClaudeThreadSelection(ctx, auth)
+	if errThread != nil {
+		return homePreparedAttempt{}, errThread
+	}
+	attemptCtx := logging.WithResponseLogAttempt(contextWithRequestedModelAlias(ctx, opts, routeModel))
+	attemptCtx = coreusage.WithSelectionID(attemptCtx, selection.selectionID)
 	attemptCtx = context.WithValue(attemptCtx, homeSelectionContextKey{}, selection)
 	debugLogAuthSelection(logEntryWithRequestID(attemptCtx), auth, selection.Provider, routeModel)
 	prepareStarted := time.Now()
@@ -98,7 +105,7 @@ func (m *Manager) prepareHomeAttempt(
 			aliasResult = OAuthModelAliasResult{}
 		}
 	}
-	execOpts := opts
+	execOpts := withExecutorSelectionID(opts, selection.selectionID)
 	execOpts.ExecutionLifecycle = selection
 	var errIntercept error
 	attemptCtx, execReq, execOpts, errIntercept = applyRequestAfterAuthInterceptor(
@@ -158,6 +165,11 @@ func (m *Manager) prepareHomeAttempt(
 	)
 	execReq = sanitizeDownstreamWebsocketFallbackRequest(attemptCtx, preparedAuth, execReq)
 	publishSelectedAuthMetadata(opts.Metadata, preparedAuth)
+	if execOpts.Metadata == nil {
+		execOpts.Metadata = make(map[string]any, 2)
+	}
+	setSelectedAuthMetadata(execOpts.Metadata, preparedAuth)
+	execOpts = restoreClaudeThreadSelectedAuth(attemptCtx, execOpts)
 	if opts.Stream {
 		attemptCtx = contextWithRouteTraceStream(attemptCtx, opts, execReq.Model)
 	}
@@ -335,6 +347,13 @@ func (m *Manager) executeHome(
 				attemptCtx = attempt.ctx
 			}
 			releaseAttempt()
+			if !selection.retained.Load() && canReselectAfterCredentialRefusal(attemptOpts, errPrepare) {
+				lastErr = retryRoundFromContext(ctx).rememberCredentialRefusal(auth.ID, errPrepare)
+				if errEnd := m.endHomeSelectionBeforeRedispatch(ctx, selection, "credential_refused"); errEnd != nil {
+					return cliproxyexecutor.Response{}, errEnd
+				}
+				continue
+			}
 			if isRequestScopedError(errPrepare) {
 				selection.End("request_intercepted")
 				return cliproxyexecutor.Response{}, errPrepare
@@ -568,13 +587,13 @@ func validateStreamResult(
 	result *cliproxyexecutor.StreamResult,
 	err error,
 ) (*cliproxyexecutor.StreamResult, error) {
-	if err != nil {
-		return result, err
+	if err == nil && (result == nil || result.Chunks == nil) {
+		err = &Error{Code: "empty_stream", Message: "upstream stream has no source", Retryable: true}
 	}
-	if result == nil || result.Chunks == nil {
-		return result, &Error{Code: "empty_stream", Message: "upstream stream has no source", Retryable: true}
+	if err != nil && result != nil && len(result.Headers) != 0 {
+		err = newStreamBootstrapError(err, result.Headers)
 	}
-	return result, nil
+	return result, err
 }
 
 func (m *Manager) startHomeStreamAttempt(
@@ -583,13 +602,11 @@ func (m *Manager) startHomeStreamAttempt(
 	selection *HomeDispatchSelection,
 	routeModel string,
 ) (*cliproxyexecutor.StreamResult, error) {
-	streamResult, errStream := attempt.executor.ExecuteStream(
-		attempt.ctx, attempt.auth, attempt.request, externalRouteTraceOptions(attempt.options),
+	streamResult, errStream := validateStreamResult(
+		attempt.executor.ExecuteStream(
+			attempt.ctx, attempt.auth, attempt.request, externalRouteTraceOptions(attempt.options),
+		),
 	)
-	if errStream != nil {
-		return streamResult, errStream
-	}
-	streamResult, errStream = validateStreamResult(streamResult, nil)
 	if errStream != nil {
 		return streamResult, errStream
 	}
@@ -740,6 +757,13 @@ func (m *Manager) executeHomeStream(
 				attemptCtx = attempt.ctx
 			}
 			releaseAttempt()
+			if !selection.retained.Load() && canReselectAfterCredentialRefusal(attemptOpts, errPrepare) {
+				lastErr = retryRoundFromContext(ctx).rememberCredentialRefusal(auth.ID, errPrepare)
+				if errEnd := m.endHomeSelectionBeforeRedispatch(ctx, selection, "credential_refused"); errEnd != nil {
+					return nil, errEnd
+				}
+				continue
+			}
 			if isRequestScopedError(errPrepare) {
 				selection.End("request_intercepted")
 				return nil, errPrepare

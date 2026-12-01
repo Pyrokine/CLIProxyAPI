@@ -60,6 +60,9 @@ func toWatcherAuthUpdate(update AuthUpdate) watcher.AuthUpdate {
 		ID:                update.ID,
 		Auth:              update.Auth,
 		AllowAuthRecreate: update.AllowAuthRecreate,
+		FileDeletePath:    update.fileDeletePath,
+		FileRemoved:       update.fileRemoved,
+		FileReread:        update.fileReread,
 	}
 	converted.SetRevision(update.Revision())
 	switch update.Action {
@@ -78,6 +81,9 @@ func fromWatcherAuthUpdate(update watcher.AuthUpdate) AuthUpdate {
 		ID:                update.ID,
 		Auth:              update.Auth,
 		AllowAuthRecreate: update.AllowAuthRecreate,
+		fileDeletePath:    update.FileDeletePath,
+		fileRemoved:       update.FileRemoved,
+		fileReread:        update.FileReread,
 	}
 	converted.SetRevision(update.Revision())
 	switch update.Action {
@@ -125,7 +131,14 @@ func defaultWatcherFactory(configPath, authDir string, reload func(*config.Confi
 		setUsageQueue: func(queue *redisqueue.Queue) {
 			w.SetUsageQueue(queue)
 		},
-		snapshotAuths: func() []*coreauth.Auth { return w.SnapshotCoreAuths() },
+		snapshotAuths:    w.SnapshotCoreAuths,
+		fileRemovalCheck: w.FileAuthRemovalCheck,
+		retainFileAuth: func(update AuthUpdate, auth *coreauth.Auth) {
+			w.RetainFileAuth(toWatcherAuthUpdate(update), auth)
+		},
+		rereadDiscardedAuth: func(ctx context.Context, update AuthUpdate) {
+			w.RereadDiscardedAuth(ctx, toWatcherAuthUpdate(update))
+		},
 		setUpdateQueue: func(queue chan<- AuthUpdate) {
 			if bridge != nil {
 				w.SetAuthUpdateQueue(nil)

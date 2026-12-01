@@ -96,6 +96,9 @@ func TestPreparedSyncBatchFailureRollsBackEarlierInstallsAndRetries(t *testing.T
 				} else if errRead != nil || string(data) != previous {
 					t.Errorf("failed batch did not restore previous artifact: %q, %v", data, errRead)
 				}
+				if len(report.Plugins) == 0 {
+					t.Fatalf("failed batch omitted plugin results: %+v", report)
+				}
 				if previous != "new-alpha" && report.Plugins[0].InstallStatus == pluginInstallStatusInstalled {
 					t.Errorf("rolled-back plugin was reported installed: %+v", report.Plugins[0])
 				}

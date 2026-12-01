@@ -61,6 +61,8 @@ C 库一致
 管理面板 `/management.html`、管理 API `/v0/management/` 和插件资源 `/v0/resource/plugins/` 由管理网或 VPN 内的 HTTPS
 域名提供；CPA 的 8317 端口保持私有，RESP 客户端也通过私网连接
 
+实例身份、凭据恢复与插件商店接口见 [v0 管理 API](management-api-v0.md)
+
 Nginx 与 CPA 原生进程位于同一台 Linux 主机时，CPA 绑定 `127.0.0.1:8317`，两个 HTTPS `server` 使用 `proxy_bind 127.0.0.2;`
 ，CPA 的 `remote-management.trusted-proxies` 只配置 `["127.0.0.2/32"]`，本机 TUI 仍直连 `127.0.0.1`
 
@@ -184,7 +186,7 @@ access_log /var/log/nginx/cli-proxy-api-timing.log cli_proxy_timing;
 ## 缓冲与超时语义
 
 | 层或指令                       | 控制对象                                        | 重要边界                                                     |
-|--------------------------------|-------------------------------------------------|--------------------------------------------------------------|
+| ------------------------------ | ----------------------------------------------- | ------------------------------------------------------------ |
 | `client_body_timeout`          | 从客户端连续读取请求体之间的空闲时间            | 超时后 Nginx 返回 408，不是完整上传总时长                    |
 | `proxy_send_timeout`           | Nginx 向 CLIProxyAPI 连续写入请求之间的空闲时间 | 不是请求总时长                                               |
 | `proxy_read_timeout`           | 从 CLIProxyAPI 连续读取响应之间的空闲时间       | 流式数据或 heartbeat 必须在该间隔内到达                      |
@@ -300,7 +302,7 @@ time 和响应字节数
 ## 故障排查
 
 | 状态 | 在该拓扑中的含义                                                 | 检查内容                                                                                  |
-|------|------------------------------------------------------------------|-------------------------------------------------------------------------------------------|
+| ---- | ---------------------------------------------------------------- | ----------------------------------------------------------------------------------------- |
 | 408  | 某一层停止等待请求头或正文数据                                   | 先确定生成状态码的层，再比较客户端上传空档、Nginx `client_body_timeout` 和已部署应用版本  |
 | 499  | Nginx 观察到客户端关闭连接                                       | 先检查客户端 timeout 或 retry，499 通常是此前延迟的结果                                   |
 | 504  | 网关等待上游时超时                                               | 对比 Nginx proxy timing、CLIProxyAPI 和提供商耗时                                         |
@@ -314,7 +316,7 @@ count，不要直接把连续请求视为不同用户操作
 - 保持 API 和管理认证启用
 - 只信任已知代理地址提供的转发头
 - 按允许的 timeout 窗口配置连接和速率限制
-- 保持有限的请求体上限，并为代理缓冲准备足够临时空间
+- 设置请求体大小上限，并为代理缓冲预留临时空间
 - 不记录请求体、响应体、凭证、Cookie、query token 或完整 header map
 - 发布诊断信息前删除公网 host、Origin IP、rule ID、Cloudflare ray、PID、本地路径、hash、时间戳、流量数量和会话标识
 - 在 issue 和文档中使用 `api.example.com`、`<CF-RAY>` 和 `<REDACTED>` 等占位符
@@ -341,5 +343,4 @@ count，不要直接把连续请求视为不同用户操作
 - [NGINX core HTTP module](https://nginx.org/en/docs/http/ngx_http_core_module.html)
 - [Cloudflare Configuration Rules settings](https://developers.cloudflare.com/rules/configuration-rules/settings/)
 - [Cloudflare connection limits](https://developers.cloudflare.com/fundamentals/reference/connection-limits/)
-- [Cloudflare Error 524](
-  https://developers.cloudflare.com/support/troubleshooting/http-status-codes/cloudflare-5xx-errors/error-524/)
+- [Cloudflare Error 524](https://developers.cloudflare.com/support/troubleshooting/http-status-codes/cloudflare-5xx-errors/error-524/)

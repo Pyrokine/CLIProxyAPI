@@ -23,6 +23,10 @@ import (
 
 const pluginOAuthMutationRoute = "/v0/management/:plugin_provider-auth-url"
 
+type pluginOAuthRouteHost interface {
+	BindOAuthLogin(pluginID, portal string) *pluginhost.OAuthLoginRoute
+}
+
 type pluginOAuthHost interface {
 	HasAuthProvider(string) bool
 	StartLogin(
@@ -112,91 +116,118 @@ func (h *Handler) ServePluginAuthURL(c *gin.Context) bool {
 	if host == nil || !host.HasAuthProvider(provider) {
 		return false
 	}
-	served := true
+	served := false
 	h.AuditMutation(
 		c, pluginOAuthMutationRoute, func() {
-			setManagementMutationTarget(c, "provider", provider)
-			flowCfg, okConfig := h.authFlowConfig(c)
-			if !okConfig {
-				return
-			}
-			baseURL, errBaseURL := managementCallbackURL(flowCfg, "/v0/management/oauth-callback")
-			if errBaseURL != nil {
-				log.WithError(errBaseURL).WithField(
-					"provider", provider,
-				).Error("failed to compute plugin OAuth callback URL")
-				c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to generate authorization url"})
-				return
-			}
-			response, handled, errStart := host.StartLogin(
-				populateAuthContext(c.Request.Context(), c), provider, baseURL,
-				queryValuesToMetadata(c.Request.URL.Query()),
-			)
-			if !handled {
-				served = false
-				return
-			}
-			if errStart != nil {
-				log.WithError(errStart).WithField("provider", provider).Error("failed to start plugin OAuth login")
-				c.JSON(http.StatusBadGateway, gin.H{"error": "failed to generate authorization url"})
-				return
-			}
-			if responseProvider := strings.TrimSpace(response.Provider); responseProvider != "" {
-				canonicalResponseProvider, errProvider := normalizePluginOAuthProvider(responseProvider)
-				if errProvider != nil || canonicalResponseProvider != provider {
-					log.WithFields(
-						log.Fields{
-							"provider": provider, "response_provider": responseProvider,
-						},
-					).Error("plugin OAuth login changed provider")
-					c.JSON(http.StatusBadGateway, gin.H{"error": "invalid oauth provider"})
-					return
-				}
-			}
-			state := strings.TrimSpace(response.State)
-			if errState := validateOAuthState(state); errState != nil {
-				log.WithError(errState).WithField(
-					"provider", provider,
-				).Error("plugin OAuth provider returned invalid state")
-				c.JSON(http.StatusBadGateway, gin.H{"error": "invalid oauth state"})
-				return
-			}
-			var session oauthSession
-			sessions := oauthSessions
-			if errRegister := sessions.registerPlugin(
-				state, provider, oauthRequestNonce(c), flowCfg.AuthDir, response.Metadata,
-				SessionID(c.Request.Context()), &session,
-			); errRegister != nil {
-				log.WithError(errRegister).WithField(
-					"provider", provider,
-				).Error("failed to register plugin OAuth session")
-				c.JSON(http.StatusBadGateway, gin.H{"error": "failed to generate authorization url"})
-				return
-			}
-			// The creation receipt confirms the task, not its later credential writes.
-			workerCtx := populateAuthContext(context.Background(), c)
-			workerCtx = withOAuthSessionContext(workerCtx, state, provider)
-			workerCtx, cancel := context.WithDeadline(workerCtx, session.ExpiresAt)
-			if sessions.attachCancel(state, provider, cancel, session.CreatedAt) {
-				go func() {
-					defer cancel()
-					ticker := time.NewTicker(time.Second)
-					defer ticker.Stop()
-					for h.pollPluginOAuthSession(workerCtx, state, session, sessions) {
-						select {
-						case <-workerCtx.Done():
-							return
-						case <-ticker.C:
-						}
-					}
-				}()
-			}
-			RecordMutationEffect(c.Request.Context(), "task.created", "task")
-			CompleteMutation(c.Request.Context())
-			c.JSON(http.StatusOK, gin.H{"status": "ok", "url": response.URL, "state": state})
+			served = h.startPluginOAuth(c, provider, host, "")
 		},
 	)
 	return served
+}
+
+func (h *Handler) startPluginOAuth(c *gin.Context, provider string, host pluginOAuthHost, pluginID string) bool {
+	var login *pluginhost.OAuthLoginRoute
+	if resolver, ok := host.(pluginOAuthRouteHost); ok {
+		login = resolver.BindOAuthLogin(pluginID, provider)
+		if login == nil {
+			return false
+		}
+	} else if pluginID != "" {
+		return false
+	}
+	setManagementMutationTarget(c, "provider", provider)
+	flowCfg, okConfig := h.authFlowConfig(c)
+	if !okConfig {
+		return true
+	}
+	baseURL, errBaseURL := managementCallbackURL(flowCfg, "/v0/management/oauth-callback")
+	if errBaseURL != nil {
+		log.WithError(errBaseURL).WithField(
+			"provider", provider,
+		).Error("failed to compute plugin OAuth callback URL")
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to generate authorization url"})
+		return true
+	}
+	startContext := populateAuthContext(c.Request.Context(), c)
+	if oauthStartFromContext(startContext) != nil {
+		startContext = pluginhost.WithOAuthProxyURL(startContext, flowCfg.ProxyURL)
+	}
+	metadata := queryValuesToMetadata(c.Request.URL.Query())
+	var response pluginapi.AuthLoginStartResponse
+	var handled bool
+	var errStart error
+	if login != nil {
+		response, handled, errStart = login.Start(startContext, baseURL, metadata)
+	} else {
+		response, handled, errStart = host.StartLogin(startContext, provider, baseURL, metadata)
+	}
+	if !handled {
+		return false
+	}
+	if errStart != nil {
+		log.WithError(oauthErrorForDiagnostics(startContext, errStart)).WithField(
+			"provider", provider,
+		).Error("failed to start plugin OAuth login")
+		c.JSON(http.StatusBadGateway, gin.H{"error": "failed to generate authorization url"})
+		return true
+	}
+	if responseProvider := strings.TrimSpace(response.Provider); responseProvider != "" {
+		canonicalResponseProvider, errProvider := normalizePluginOAuthProvider(responseProvider)
+		if errProvider != nil || canonicalResponseProvider != provider {
+			log.WithFields(
+				log.Fields{
+					"provider": provider, "response_provider": responseProvider,
+				},
+			).Error("plugin OAuth login changed provider")
+			c.JSON(http.StatusBadGateway, gin.H{"error": "invalid oauth provider"})
+			return true
+		}
+	}
+	state := strings.TrimSpace(response.State)
+	if errState := validateOAuthState(state); errState != nil {
+		log.WithError(errState).WithField(
+			"provider", provider,
+		).Error("plugin OAuth provider returned invalid state")
+		c.JSON(http.StatusBadGateway, gin.H{"error": "invalid oauth state"})
+		return true
+	}
+	var session oauthSession
+	sessions := oauthSessions
+	if errRegister := sessions.registerPlugin(
+		state, provider, oauthRequestNonce(c), flowCfg.AuthDir, response.Metadata,
+		SessionID(c.Request.Context()), oauthStartFromContext(startContext) != nil, login, &session,
+	); errRegister != nil {
+		log.WithError(errRegister).WithField(
+			"provider", provider,
+		).Error("failed to register plugin OAuth session")
+		c.JSON(http.StatusBadGateway, gin.H{"error": "failed to generate authorization url"})
+		return true
+	}
+	// The creation receipt confirms the task, not its later credential writes.
+	workerCtx := populateAuthContext(context.Background(), c)
+	if oauthStartFromContext(workerCtx) != nil {
+		workerCtx = pluginhost.WithOAuthProxyURL(workerCtx, flowCfg.ProxyURL)
+	}
+	workerCtx = withOAuthSessionContext(workerCtx, state, provider)
+	workerCtx, cancel := context.WithDeadline(workerCtx, session.ExpiresAt)
+	if sessions.attachCancel(state, provider, cancel, session.CreatedAt) {
+		go func() {
+			defer cancel()
+			ticker := time.NewTicker(time.Second)
+			defer ticker.Stop()
+			for h.pollPluginOAuthSession(workerCtx, state, session, sessions) {
+				select {
+				case <-workerCtx.Done():
+					return
+				case <-ticker.C:
+				}
+			}
+		}()
+	}
+	RecordMutationEffect(c.Request.Context(), "task.created", "task")
+	CompleteMutation(c.Request.Context())
+	c.JSON(http.StatusOK, gin.H{"status": "ok", "url": response.URL, "state": state})
+	return true
 }
 
 func (h *Handler) pollPluginOAuthSession(
@@ -211,11 +242,14 @@ func (h *Handler) pollPluginOAuthSession(
 	message := ""
 	defer func() { sessions.releasePoll(state, session.Provider, message, session.CreatedAt) }()
 	host := h.pluginOAuthHost()
-	if host == nil || !host.HasAuthProvider(session.Provider) {
-		sessions.setErrorIfPending(state, session.Provider, "Authentication provider unavailable", session.CreatedAt)
-		return false
+	var response pluginapi.AuthLoginPollResponse
+	var handled bool
+	var errPoll error
+	if host != nil && session.pluginLogin != nil {
+		response, handled, errPoll = session.pluginLogin.Poll(ctx, state, session.Metadata)
+	} else if host != nil && host.HasAuthProvider(session.Provider) {
+		response, handled, errPoll = host.PollLogin(ctx, session.Provider, state, session.Metadata)
 	}
-	response, handled, errPoll := host.PollLogin(ctx, session.Provider, state, session.Metadata)
 	if ctx.Err() != nil {
 		return false
 	}
@@ -224,25 +258,34 @@ func (h *Handler) pollPluginOAuthSession(
 		return false
 	}
 	if errPoll != nil {
-		sessions.setErrorIfPending(state, session.Provider, pluginOAuthErrorMessage(errPoll.Error()), session.CreatedAt)
-		log.WithError(errPoll).WithField("provider", session.Provider).Warn("plugin OAuth poll failed")
+		sessions.setErrorIfPending(
+			state, session.Provider, pluginOAuthStartErrorMessage(ctx, errPoll.Error()), session.CreatedAt,
+		)
+		log.WithError(oauthErrorForDiagnostics(ctx, errPoll)).WithField(
+			"provider", session.Provider,
+		).Warn("plugin OAuth poll failed")
 		return false
 	}
 	switch response.Status {
 	case "", pluginapi.AuthLoginStatusPending:
-		if pending := pluginOAuthErrorMessage(response.Message); pending != "Authentication failed" {
+		if pending := pluginOAuthStartErrorMessage(ctx, response.Message); pending != "Authentication failed" {
 			message = pending
 		}
 		return true
 	case pluginapi.AuthLoginStatusError:
 		sessions.setErrorIfPending(
-			state, session.Provider, pluginOAuthErrorMessage(response.Message), session.CreatedAt,
+			state, session.Provider, pluginOAuthStartErrorMessage(ctx, response.Message), session.CreatedAt,
 		)
 	case pluginapi.AuthLoginStatusSuccess:
 		if !sessions.claimForSave(state, session.Provider, session.CreatedAt) {
+			if !session.pluginOwnerCurrent() {
+				sessions.setErrorIfPending(
+					state, session.Provider, "Authentication provider unavailable", session.CreatedAt,
+				)
+			}
 			return false
 		}
-		records, errRecords := pluginLoginPollRecords(host, session.Provider, response)
+		records, errRecords := pluginLoginPollRecords(host, session.Provider, response, session.pluginLogin)
 		if errRecords != nil {
 			sessions.setError(state, "Authentication failed", session.CreatedAt)
 			log.WithError(errRecords).WithField(
@@ -252,9 +295,14 @@ func (h *Handler) pollPluginOAuthSession(
 		}
 		saveCtx, cancelSave := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
 		defer cancelSave()
+		if options := oauthStartFromContext(ctx); options != nil && options.proxyURL != nil {
+			for _, record := range records {
+				applyLoginProxy(record, *options.proxyURL)
+			}
+		}
 		if errSave := h.saveClaimedPluginLoginRecords(saveCtx, session.AuthDir, records); errSave != nil {
 			sessions.setError(state, "Failed to save authentication tokens", session.CreatedAt)
-			log.WithError(errSave).WithField(
+			log.WithError(oauthErrorForDiagnostics(ctx, errSave)).WithField(
 				"provider", session.Provider,
 			).Error("failed to save plugin OAuth credentials")
 			return false
@@ -264,6 +312,13 @@ func (h *Handler) pollPluginOAuthSession(
 		sessions.setError(state, "Authentication provider returned invalid status", session.CreatedAt)
 	}
 	return false
+}
+
+func pluginOAuthStartErrorMessage(ctx context.Context, message string) string {
+	if oauthStartFromContext(ctx) != nil {
+		return "Authentication failed"
+	}
+	return pluginOAuthErrorMessage(message)
 }
 
 func pluginOAuthErrorMessage(message string) string {
@@ -278,6 +333,7 @@ func pluginLoginPollRecords(
 	host pluginOAuthHost,
 	provider string,
 	response pluginapi.AuthLoginPollResponse,
+	login *pluginhost.OAuthLoginRoute,
 ) ([]*coreauth.Auth, error) {
 	if host == nil {
 		return nil, fmt.Errorf("plugin OAuth host is unavailable")
@@ -289,6 +345,7 @@ func pluginLoginPollRecords(
 	if len(authData) == 0 {
 		return nil, fmt.Errorf("plugin OAuth returned no auth records")
 	}
+	portalHost, _ := host.(interface{ AllowsOAuthPortalProvider(string, string) bool })
 	records := make([]*coreauth.Auth, 0, len(authData))
 	for index := range authData {
 		data := authData[index]
@@ -296,7 +353,15 @@ func pluginLoginPollRecords(
 			data.Provider = provider
 		}
 		canonicalProvider, errProvider := normalizePluginOAuthProvider(data.Provider)
-		if errProvider != nil || canonicalProvider != provider {
+		if errProvider != nil {
+			return nil, fmt.Errorf("invalid plugin OAuth auth provider at record %d", index)
+		}
+		if login != nil {
+			if !login.AllowsCredentialProvider(canonicalProvider) {
+				return nil, fmt.Errorf("plugin OAuth credential provider is unavailable for record %d", index)
+			}
+		} else if canonicalProvider != provider &&
+			(portalHost == nil || !portalHost.AllowsOAuthPortalProvider(provider, canonicalProvider)) {
 			return nil, fmt.Errorf("plugin OAuth auth provider changed at record %d", index)
 		}
 		data.Provider = canonicalProvider

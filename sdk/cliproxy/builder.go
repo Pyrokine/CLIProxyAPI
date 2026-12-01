@@ -15,6 +15,7 @@ import (
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/util"
 	sdkaccess "github.com/Pyrokine/CLIProxyAPI/v6/sdk/access"
 	sdkapi "github.com/Pyrokine/CLIProxyAPI/v6/sdk/api"
+	"github.com/Pyrokine/CLIProxyAPI/v6/sdk/api/handlers"
 	sdkAuth "github.com/Pyrokine/CLIProxyAPI/v6/sdk/auth"
 	coreauth "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/auth"
 	coreusage "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/usage"
@@ -41,7 +42,8 @@ type Builder struct {
 	watcherFactory WatcherFactory
 
 	// hooks provides lifecycle callbacks.
-	hooks Hooks
+	hooks           Hooks
+	onConfigApplied func(*Service, *config.Config)
 
 	// authManager handles legacy authentication operations.
 	authManager *sdkAuth.Manager
@@ -56,7 +58,8 @@ type Builder struct {
 	cooldownStateStore coreauth.CooldownStateStore
 
 	// resultPolicy intercepts execution results before state mutation and persistence.
-	resultPolicy coreauth.ResultPolicy
+	resultPolicy    coreauth.ResultPolicy
+	executorWrapper ExecutorWrapper
 
 	// pluginHost manages dynamic plugin lifecycle and callbacks.
 	pluginHost *PluginHost
@@ -141,6 +144,16 @@ func (b *Builder) WithHooks(h Hooks) *Builder {
 	return b
 }
 
+// WithConfigAppliedHook registers a callback after a new runtime configuration
+// is published and its executors and model routes are refreshed. Management
+// updates involving the model catalog notify after the transaction commits.
+// The snapshot is read-only. The callback runs synchronously in the update
+// sequence and must return without waiting for another update or service shutdown.
+func (b *Builder) WithConfigAppliedHook(hook func(*Service, *config.Config)) *Builder {
+	b.onConfigApplied = hook
+	return b
+}
+
 // WithAuthManager overrides the authentication manager used for token lifecycle operations.
 //
 //goland:noinspection GoUnnecessarilyExportedIdentifiers
@@ -177,6 +190,21 @@ func (b *Builder) WithCooldownStateStore(store coreauth.CooldownStateStore) *Bui
 func (b *Builder) WithResultPolicy(policy coreauth.ResultPolicy) *Builder {
 	b.resultPolicy = policy
 	return b
+}
+
+// WithExecutorWrapper decorates Service-owned executors before registration.
+// Nil disables the hook. The callback may run concurrently and must not wait
+// for config updates or re-enter Service registration.
+func (b *Builder) WithExecutorWrapper(wrapper ExecutorWrapper) *Builder {
+	b.executorWrapper = wrapper
+	return b
+}
+
+// WithPluginInterceptorHost replaces inference interception for this Service.
+// Nil selects the built-in interceptors. Authentication and other built-in
+// plugin capabilities are unchanged.
+func (b *Builder) WithPluginInterceptorHost(host handlers.PluginInterceptorHost) *Builder {
+	return b.WithServerOptions(sdkapi.WithPluginInterceptorHost(host))
 }
 
 // WithPluginHost overrides the dynamic plugin host used by the service.
@@ -277,6 +305,20 @@ func (b *Builder) Build() (*Service, error) {
 	if errValidate := b.cfg.ValidateCredentialWeights(); errValidate != nil {
 		return nil, fmt.Errorf("cliproxy: invalid credential weight: %w", errValidate)
 	}
+	if err := b.cfg.Routing.ValidateSessionAffinityRebindOn(); err != nil {
+		return nil, fmt.Errorf("cliproxy: %w", err)
+	}
+
+	var poolAuths []*coreauth.Auth
+	if b.cfg.HasCredentialConnectionPools() {
+		var err error
+		poolAuths, err = synthesizeServiceConfigAPIKeyAuths(b.cfg)
+		if err != nil {
+			return nil, err
+		}
+	}
+	runtimeConfig := *b.cfg
+	runtimeConfig.CredentialTransports = nil
 
 	coreManager := b.coreManager
 	cooldownStateStore := b.cooldownStateStore
@@ -312,6 +354,7 @@ func (b *Builder) Build() (*Service, error) {
 					Fallback:         selector,
 					TTL:              sessionAffinityTTL,
 					SubagentAffinity: sessionAffinitySubagents,
+					RebindOn:         b.cfg.Routing.SessionAffinityRebindOn,
 				},
 			)
 		}
@@ -335,24 +378,16 @@ func (b *Builder) Build() (*Service, error) {
 	usageQueue.SetUsageStatisticsEnabled(b.cfg.Home.Enabled || b.cfg.UsageStatisticsEnabled)
 	usageQueue.SetRetentionSeconds(b.cfg.RedisUsageQueueRetentionSeconds)
 	internalPluginHost := pluginHost.internal()
-	if internalPluginHost != nil {
-		internalPluginHost.SetUsageManager(usageManager)
-		internalPluginHost.SetAccessManager(accessManager)
-		if errApply := internalPluginHost.ApplyConfig(context.Background(), b.cfg); errApply != nil {
-			return nil, fmt.Errorf("cliproxy: apply plugin config during build: %w", errApply)
-		}
-		internalPluginHost.RegisterFrontendAuthProviders()
-		accessManager.SetProviders(sdkaccess.RegisteredProviders())
-		coreManager.SetPluginScheduler(internalPluginHost)
-	}
 
 	service := &Service{
-		cfg:                b.cfg,
+		cfg:                &runtimeConfig,
 		configPath:         b.configPath,
 		tokenProvider:      tokenProvider,
 		apiKeyProvider:     apiKeyProvider,
 		watcherFactory:     watcherFactory,
 		hooks:              b.hooks,
+		onConfigApplied:    b.onConfigApplied,
+		executorWrapper:    b.executorWrapper,
 		authManager:        authManager,
 		accessManager:      accessManager,
 		coreManager:        coreManager,
@@ -363,6 +398,19 @@ func (b *Builder) Build() (*Service, error) {
 		usageQueue:         usageQueue,
 		serverOptions:      append([]sdkapi.ServerOption(nil), b.serverOptions...),
 	}
+	service.credentialPools.Prepare(service.cfg, poolAuths)
+	if internalPluginHost != nil {
+		internalPluginHost.SetUsageManager(usageManager)
+		internalPluginHost.SetAccessManager(accessManager)
+		if errApply := internalPluginHost.ApplyConfig(context.Background(), service.cfg); errApply != nil {
+			service.credentialPools.Close()
+			return nil, fmt.Errorf("cliproxy: apply plugin config during build: %w", errApply)
+		}
+		internalPluginHost.RegisterFrontendAuthProviders()
+		accessManager.SetProviders(sdkaccess.RegisteredProviders())
+		coreManager.SetPluginScheduler(internalPluginHost)
+	}
+	service.credentialPools.Finish(service.cfg, true)
 	service.usageStatisticsEnabled.Store(b.cfg.UsageStatisticsEnabled)
 	coreManager.SetRefreshBindingObserver(service.onRefreshBindingChange)
 	coreManager.SetHomeClientProvider(

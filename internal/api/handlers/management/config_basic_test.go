@@ -59,8 +59,9 @@ func TestGetVersionIncludesFeatureCapabilities(t *testing.T) {
 				wantCopilot := tc.wantLocal && tc.copilotID != ""
 				wantSIWC := tc.wantLocal && tc.siwcID != ""
 				if !body.Features["plugins"] || !body.Features["payload_replace"] || !body.Features["vertex_openapi"] ||
-					!body.Features["deployment_config_settings"] ||
+					!body.Features["credential_connection_pool"] || !body.Features["deployment_config_settings"] ||
 					!body.Features["management_session_ttl"] || !body.Features["tls_handshake_timeout"] ||
+					body.Features["session_affinity_rebind"] != !tc.home ||
 					body.Features["antigravity_tos_pause"] != !tc.home ||
 					!body.Features["claude_native_tool_search_override"] ||
 					body.Features["vertex_oauth_openapi"] != tc.wantLocal ||

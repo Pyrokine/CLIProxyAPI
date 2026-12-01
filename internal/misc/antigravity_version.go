@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Pyrokine/CLIProxyAPI/v6/sdk/proxyutil"
 	log "github.com/sirupsen/logrus"
 )
 
@@ -20,7 +21,7 @@ const (
 	antigravityFallbackVersion = "2.9.1"
 	antigravityCLIPlatform     = "darwin/arm64"
 	antigravityCLIClientName   = "aidev_client"
-	antigravityVersionCacheTTL = 6 * time.Hour
+	antigravityRefreshInterval = 3 * time.Hour
 	antigravityFetchTimeout    = 10 * time.Second
 	antigravityNodeAPIClientUA = "google-api-nodejs-client/10.3.0"
 	AntigravityGoogAPIClientUA = "gl-node/22.21.1"
@@ -53,75 +54,101 @@ type antigravitySemVersion struct {
 }
 
 var (
-	cachedAntigravityVersion = antigravityFallbackVersion
+	cachedAntigravityVersion string
 	antigravityVersionMu     sync.RWMutex
-	antigravityVersionExpiry time.Time
-	antigravityUpdaterOnce   sync.Once
+	antigravityUpdater       struct {
+		sync.Mutex
+		cancel context.CancelFunc
+		done   chan struct{}
+	}
 )
 
-func StartAntigravityVersionUpdater(ctx context.Context) {
-	antigravityUpdaterOnce.Do(
-		func() {
-			go runAntigravityVersionUpdater(ctx)
-		},
-	)
-}
-
-func runAntigravityVersionUpdater(ctx context.Context) {
+// StartAntigravityVersionUpdater refreshes the CLI version using the current proxy setting.
+// It replaces the existing worker and returns a function that cancels and waits for this worker.
+func StartAntigravityVersionUpdater(ctx context.Context, proxyURL func() string) func() {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	ctx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
 
-	ticker := time.NewTicker(antigravityVersionCacheTTL / 2)
-	defer ticker.Stop()
+	antigravityUpdater.Lock()
+	if antigravityUpdater.cancel != nil {
+		antigravityUpdater.cancel()
+		<-antigravityUpdater.done
+	}
+	antigravityUpdater.cancel = cancel
+	antigravityUpdater.done = done
+	antigravityUpdater.Unlock()
 
-	log.Infof("periodic antigravity version refresh started (interval=%s)", antigravityVersionCacheTTL/2)
-	refreshAntigravityVersion(ctx)
+	go func() {
+		ticker := time.NewTicker(antigravityRefreshInterval)
+		runAntigravityVersionUpdater(ctx, proxyURL, ticker.C)
+		ticker.Stop()
+		cancel()
+		close(done)
 
-	for {
+		antigravityUpdater.Lock()
+		if antigravityUpdater.done == done {
+			antigravityUpdater.cancel = nil
+			antigravityUpdater.done = nil
+		}
+		antigravityUpdater.Unlock()
+	}()
+
+	return func() {
+		cancel()
+		<-done
+	}
+}
+
+func runAntigravityVersionUpdater(ctx context.Context, proxyURL func() string, ticks <-chan time.Time) {
+	for ctx.Err() == nil {
+		var proxy string
+		if proxyURL != nil {
+			proxy = proxyURL()
+		}
+		refreshAntigravityVersion(ctx, proxy)
 		select {
 		case <-ctx.Done():
 			return
-		case <-ticker.C:
-			refreshAntigravityVersion(ctx)
+		case <-ticks:
 		}
 	}
 }
 
-func refreshAntigravityVersion(ctx context.Context) {
-	version, errFetch := fetchAntigravityLatestVersion(ctx)
+func refreshAntigravityVersion(ctx context.Context, proxyURL string) {
+	version, errFetch := fetchAntigravityLatestVersion(ctx, proxyURL)
 
 	antigravityVersionMu.Lock()
-	defer antigravityVersionMu.Unlock()
-
-	now := time.Now()
+	if ctx.Err() != nil {
+		antigravityVersionMu.Unlock()
+		return
+	}
+	firstSuccessPending := cachedAntigravityVersion == ""
 	if errFetch == nil {
 		cachedAntigravityVersion = version
-		antigravityVersionExpiry = now.Add(antigravityVersionCacheTTL)
+	}
+	antigravityVersionMu.Unlock()
+
+	switch {
+	case errFetch == nil:
 		log.WithField("version", version).Info("fetched latest antigravity version")
-		return
+	case firstSuccessPending:
+		log.WithError(errFetch).Warn("failed to refresh antigravity version, using built-in version")
+	default:
+		log.WithError(errFetch).Debug("failed to refresh antigravity version, keeping last successful value")
 	}
-
-	if cachedAntigravityVersion == "" || now.After(antigravityVersionExpiry) {
-		cachedAntigravityVersion = antigravityFallbackVersion
-		antigravityVersionExpiry = now.Add(antigravityVersionCacheTTL)
-		log.WithError(errFetch).Warn("failed to refresh antigravity version, using fallback version")
-		return
-	}
-
-	log.WithError(errFetch).Debug("failed to refresh antigravity version, keeping cached value")
 }
 
 func antigravityLatestVersion() string {
 	antigravityVersionMu.RLock()
-	if cachedAntigravityVersion != "" && time.Now().Before(antigravityVersionExpiry) {
-		version := cachedAntigravityVersion
-		antigravityVersionMu.RUnlock()
-		return version
-	}
+	version := cachedAntigravityVersion
 	antigravityVersionMu.RUnlock()
-
-	return antigravityFallbackVersion
+	if version == "" {
+		return antigravityFallbackVersion
+	}
+	return version
 }
 
 func AntigravityUserAgent() string {
@@ -223,38 +250,51 @@ func antigravityCLIUpdaterManifestName() string {
 	return strings.ReplaceAll(antigravityCLIPlatform, "/", "_")
 }
 
-func fetchAntigravityLatestVersion(ctx context.Context) (string, error) {
-	if ctx == nil {
-		ctx = context.Background()
+func fetchAntigravityLatestVersion(ctx context.Context, proxyURL string) (string, error) {
+	client := &http.Client{Timeout: antigravityFetchTimeout}
+	transport, _, errTransport := proxyutil.BuildHTTPTransport(proxyURL)
+	if errTransport != nil {
+		return "", fmt.Errorf("configure antigravity CLI version transport: %w", errTransport)
+	}
+	if transport != nil {
+		client.Transport = transport
+		defer transport.CloseIdleConnections()
 	}
 
-	client := &http.Client{Timeout: antigravityFetchTimeout}
 	version, errManifest := fetchAntigravityCLIUpdaterManifestVersion(ctx, client)
 	if errManifest == nil {
 		return version, nil
 	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 
-	log.WithError(errManifest).
-		Debug("failed to fetch antigravity CLI updater manifest, trying CLI latest pointer")
+	log.Debug("failed to fetch antigravity CLI updater manifest, trying CLI latest pointer")
 	version, errLatest := fetchAntigravityCLILatestVersion(ctx, client)
 	if errLatest == nil {
 		return version, nil
 	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 
-	log.WithError(errLatest).Debug("failed to fetch antigravity CLI latest version, trying CLI GCS prefix list")
+	log.Debug("failed to fetch antigravity CLI latest version, trying CLI GCS prefix list")
 	version, errList := fetchAntigravityCLIGCSLatestVersion(ctx, client)
 	if errList == nil {
 		return version, nil
 	}
+	return "", errors.Join(errManifest, errLatest, errList)
+}
 
-	return "", fmt.Errorf(
-		"fetch antigravity CLI updater manifest: %v; fetch antigravity CLI "+
-			"latest: %v; fetch antigravity CLI GCS version: "+
-			"%w",
-		errManifest,
-		errLatest,
-		errList,
-	)
+func readAntigravityVersionResponse(body io.Reader, limit int64) ([]byte, error) {
+	raw, err := io.ReadAll(io.LimitReader(body, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(raw)) > limit {
+		return nil, fmt.Errorf("version response exceeds %d bytes", limit)
+	}
+	return raw, nil
 }
 
 func fetchAntigravityCLIUpdaterManifestVersion(ctx context.Context, client *http.Client) (string, error) {
@@ -282,7 +322,7 @@ func fetchAntigravityCLIUpdaterManifestVersion(ctx context.Context, client *http
 		return "", fmt.Errorf("antigravity CLI updater manifest returned status %d", resp.StatusCode)
 	}
 
-	raw, errRead := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	raw, errRead := readAntigravityVersionResponse(resp.Body, 4<<10)
 	if errRead != nil {
 		return "", fmt.Errorf("read antigravity CLI updater manifest: %w", errRead)
 	}
@@ -297,7 +337,7 @@ func fetchAntigravityCLIUpdaterManifestVersion(ctx context.Context, client *http
 		return "", errors.New("antigravity CLI updater manifest returned empty version")
 	}
 	if _, ok := parseAntigravitySemVersion(version); !ok {
-		return "", fmt.Errorf("antigravity CLI updater manifest returned invalid version %q", version)
+		return "", errors.New("antigravity CLI updater manifest returned an invalid version")
 	}
 	return version, nil
 }
@@ -322,7 +362,7 @@ func fetchAntigravityCLILatestVersion(ctx context.Context, client *http.Client) 
 		return "", fmt.Errorf("antigravity CLI latest returned status %d", resp.StatusCode)
 	}
 
-	raw, errRead := io.ReadAll(io.LimitReader(resp.Body, 256))
+	raw, errRead := readAntigravityVersionResponse(resp.Body, 256)
 	if errRead != nil {
 		return "", fmt.Errorf("read antigravity CLI latest: %w", errRead)
 	}
@@ -332,7 +372,7 @@ func fetchAntigravityCLILatestVersion(ctx context.Context, client *http.Client) 
 	}
 	semVersion, ok := parseAntigravitySemVersion(version)
 	if !ok {
-		return "", fmt.Errorf("antigravity CLI latest returned invalid version %q", version)
+		return "", errors.New("antigravity CLI latest returned an invalid version")
 	}
 	return semVersion.raw, nil
 }
@@ -357,8 +397,12 @@ func fetchAntigravityCLIGCSLatestVersion(ctx context.Context, client *http.Clien
 		return "", fmt.Errorf("antigravity CLI GCS list returned status %d", resp.StatusCode)
 	}
 
+	raw, errRead := readAntigravityVersionResponse(resp.Body, 1<<20)
+	if errRead != nil {
+		return "", fmt.Errorf("read antigravity CLI GCS list: %w", errRead)
+	}
 	var list antigravityGCSList
-	if errDecode := xml.NewDecoder(resp.Body).Decode(&list); errDecode != nil {
+	if errDecode := xml.Unmarshal(raw, &list); errDecode != nil {
 		return "", fmt.Errorf("decode antigravity CLI GCS list: %w", errDecode)
 	}
 

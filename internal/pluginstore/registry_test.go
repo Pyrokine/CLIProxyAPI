@@ -367,3 +367,24 @@ func TestGitHubRepositoryPartsRejectsNonRepositoryURLs(t *testing.T) {
 		)
 	}
 }
+
+func TestFusionPluginLocalesRegistryKeepsCanonicalTextAndInstallSource(t *testing.T) {
+	registry, err := parseRegistry(
+		[]byte(`{"schema_version":1,"plugins":[{
+		"id":"sample","name":"Sample","description":"Base description","author":"Test",
+		"repository":"https://github.com/example/sample",
+		"locales":{" zh_cn ":{"name":"ignored"},"zh-CN":{"name":" Localized ","tags":[" tools "," "],` +
+			`"homepage":"https://example.invalid/?token=synthetic"},"_":{"name":"invalid"}}
+	}]}`),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plugin := registry.Plugins[0]
+	locale := plugin.Locales["zh-CN"]
+	if len(plugin.Locales) != 1 || locale.Name != "Localized" || locale.Homepage != "" ||
+		len(locale.Tags) != 1 || locale.Tags[0] != "tools" || plugin.Description != "Base description" ||
+		plugin.Repository != "https://github.com/example/sample" {
+		t.Fatalf("registry plugin = %#v", plugin)
+	}
+}

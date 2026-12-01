@@ -29,6 +29,29 @@ func TestDiffOAuthSettingsChanges(t *testing.T) {
 	}
 }
 
+func TestVertexOAuthOpenAPIOnlyChangesReachConfigDiagnostics(t *testing.T) {
+	configFor := func(flag *bool) *config.Config {
+		return &config.Config{
+			OAuthSettings: map[string][]config.OAuthModelSetting{"vertex": {{Name: "fixture", OpenAPI: flag}}},
+			OAuthModelAlias: map[string][]config.OAuthModelAlias{
+				"vertex": {{Name: "fixture", Alias: "public", OpenAPI: flag}},
+			},
+		}
+	}
+	want := []string{
+		"oauth-model-alias[vertex]: updated (1 -> 1 entries)", "oauth-settings[vertex]: updated (1 -> 1 entries)",
+	}
+	states := []*bool{nil, new(false), new(true)}
+	for i, from := range states {
+		for j, to := range states {
+			changes := diff.BuildConfigChangeDetails(configFor(from), configFor(to))
+			if i == j && len(changes) != 0 || i != j && !reflect.DeepEqual(changes, want) {
+				t.Errorf("state %d -> %d produced %v", i, j, changes)
+			}
+		}
+	}
+}
+
 func TestDiffOAuthSettingsChangesReordering(t *testing.T) {
 	first := config.OAuthModelSetting{Name: "gpt-6-sol", MaxContextLength: 524288}
 	second := config.OAuthModelSetting{Name: "deepseek-v4-flash", MaxContextLength: 1048576}

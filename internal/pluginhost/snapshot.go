@@ -1,10 +1,13 @@
 package pluginhost
 
 import (
+	"bytes"
+	"encoding/json"
 	"sort"
 	"strings"
 
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/pluginstore"
+	"github.com/Pyrokine/CLIProxyAPI/v6/internal/util"
 	"github.com/Pyrokine/CLIProxyAPI/v6/sdk/pluginapi"
 )
 
@@ -29,6 +32,7 @@ type RegisteredPluginInfo struct {
 	Metadata      pluginapi.Metadata
 	SupportsOAuth bool
 	OAuthProvider string
+	AuthProviders []pluginapi.AuthProviderEntry
 	Menus         []RegisteredPluginMenu
 }
 
@@ -69,14 +73,42 @@ func (h *Host) RegisteredPlugins() []RegisteredPluginInfo {
 	menusByPlugin := h.registeredPluginMenus()
 	out := make([]RegisteredPluginInfo, 0, len(records))
 	for _, record := range records {
-		provider, _ := h.callAuthProviderIdentifier(record.id, record.plugin.Capabilities.AuthProvider)
+		var entries []pluginapi.AuthProviderEntry
+		seen := make(map[string]bool)
+		for _, provider := range recordAuthProviders(record) {
+			for _, entry := range h.authProviderEntries(record, provider) {
+				if seen[entry.Identifier] {
+					continue
+				}
+				seen[entry.Identifier] = true
+				entries = append(entries, entry)
+			}
+		}
+		primary := ""
+		if len(entries) > 0 {
+			primary = entries[0].Identifier
+		}
+		meta := clonePluginMetadata(record.meta)
+		for i := range meta.ConfigFields {
+			field := &meta.ConfigFields[i]
+			if field.Default == nil {
+				continue
+			}
+			raw, err := json.Marshal(field.Default)
+			if err != nil || util.IsSensitiveFieldName(field.Name) || !bytes.Equal(
+				raw, util.MaskSensitivePayload(raw),
+			) {
+				field.Default = nil
+			}
+		}
 		out = append(
 			out, RegisteredPluginInfo{
 				ID:            record.id,
 				Priority:      record.priority,
-				Metadata:      clonePluginMetadata(record.meta),
-				SupportsOAuth: record.plugin.Capabilities.AuthProvider != nil,
-				OAuthProvider: provider,
+				Metadata:      meta,
+				SupportsOAuth: len(entries) != 0 || record.plugin.Capabilities.AuthProvider != nil,
+				OAuthProvider: primary,
+				AuthProviders: entries,
 				Menus:         menusByPlugin[record.id],
 			},
 		)
@@ -154,6 +186,9 @@ func cloneConfigFields(fields []pluginapi.ConfigField) []pluginapi.ConfigField {
 	copy(out, fields)
 	for index := range out {
 		out[index].EnumValues = append([]string(nil), fields[index].EnumValues...)
+		if fields[index].Default != nil {
+			out[index].Default = cloneInterceptorMetadata(map[string]any{"value": fields[index].Default})["value"]
+		}
 	}
 	return out
 }

@@ -163,6 +163,10 @@ type subscriptionCloser interface {
 	Close() error
 }
 
+type subscriptionCloseFunc func() error
+
+func (close subscriptionCloseFunc) Close() error { return close() }
+
 type recoveryState uint32
 
 const (
@@ -179,15 +183,16 @@ type Client struct {
 	seedHost string
 	seedPort int
 
-	cmd         *redis.Client
-	cmdOptions  *redis.Options
-	sub         *redis.Client
-	release     *redis.Client
-	connections map[*homeDispatchConn]struct{}
-	closing     chan struct{}
-	lifecycle   config.CredentialConcurrencyConfig
-	limiter     atomic.Pointer[config.CredentialConcurrencyConfig]
-	managed     bool
+	cmd          *redis.Client
+	cmdOptions   *redis.Options
+	sub          *redis.Client
+	release      *redis.Client
+	releaseReady bool
+	connections  map[*homeDispatchConn]struct{}
+	closing      chan struct{}
+	lifecycle    config.CredentialConcurrencyConfig
+	limiter      atomic.Pointer[config.CredentialConcurrencyConfig]
+	managed      bool
 
 	heartbeatOK          atomic.Bool
 	dispatchFenced       atomic.Bool
@@ -286,12 +291,13 @@ func (c *Client) Close() {
 	if c == nil {
 		return
 	}
+	c.mu.Lock()
 	c.dispatchFenced.Store(true)
 	c.heartbeatOK.Store(false)
-	c.mu.Lock()
 	commandClient, subscriptionClient, connections := c.detachClientsLocked()
 	releaseClient := c.release
 	c.release = nil
+	c.releaseReady = false
 	closing := c.closing
 	c.mu.Unlock()
 	closeDetachedClients(commandClient, subscriptionClient, connections)
@@ -320,13 +326,14 @@ func (c *Client) AbortAmbiguousDispatch() {
 	if c == nil {
 		return
 	}
+	c.mu.Lock()
 	c.ambiguousDispatch.Store(true)
 	c.dispatchFenced.Store(true)
 	c.heartbeatOK.Store(false)
-	c.mu.Lock()
 	commandClient, subscriptionClient, connections := c.detachClientsLocked()
 	releaseClient := c.release
 	c.release = nil
+	c.releaseReady = false
 	c.mu.Unlock()
 	for _, conn := range connections {
 		_ = closeUnderlyingTransport(conn)
@@ -397,6 +404,7 @@ func (c *Client) closeClientsLocked() {
 	commandClient, subscriptionClient, connections := c.detachClientsLocked()
 	releaseClient := c.release
 	c.release = nil
+	c.releaseReady = false
 	previousClosing := c.closing
 	done := make(chan struct{})
 	c.closing = done
@@ -549,8 +557,9 @@ func (c *Client) redisOptionsLocked(addr string) (*redis.Options, error) {
 
 type homeDispatchConn struct {
 	net.Conn
-	client *Client
-	once   sync.Once
+	client   *Client
+	once     sync.Once
+	closeErr error
 }
 
 func (c *Client) trackedRedisDialer(
@@ -583,9 +592,13 @@ func (c *Client) trackedRedisDialer(
 	}
 }
 
-func (c *homeDispatchConn) untrack() {
-	if c == nil {
-		return
+func (c *homeDispatchConn) Close() error {
+	return c.close(false)
+}
+
+func (c *homeDispatchConn) close(abort bool) error {
+	if c == nil || c.Conn == nil {
+		return net.ErrClosed
 	}
 	c.once.Do(
 		func() {
@@ -594,16 +607,14 @@ func (c *homeDispatchConn) untrack() {
 				delete(c.client.connections, c)
 				c.client.mu.Unlock()
 			}
+			if abort {
+				c.closeErr = closeUnderlyingTransport(c.Conn)
+			} else {
+				c.closeErr = c.Conn.Close()
+			}
 		},
 	)
-}
-
-func (c *homeDispatchConn) Close() error {
-	if c == nil || c.Conn == nil {
-		return net.ErrClosed
-	}
-	c.untrack()
-	return c.Conn.Close()
+	return c.closeErr
 }
 
 //goland:noinspection GoUnnecessarilyExportedIdentifiers
@@ -621,7 +632,7 @@ func closeUnderlyingTransport(conn net.Conn) error {
 	current := conn
 	for {
 		if dispatchConn, ok := current.(*homeDispatchConn); ok {
-			dispatchConn.untrack()
+			return dispatchConn.close(true)
 		}
 		unwrapper, ok := current.(interface{ NetConn() net.Conn })
 		if !ok {
@@ -859,7 +870,7 @@ func normalizeClusterNodes(nodes []clusterNode) []clusterNode {
 	out := make([]clusterNode, 0, len(nodes))
 	for _, node := range nodes {
 		node.IP = strings.TrimSpace(node.IP)
-		if node.IP == "" || node.Port <= 0 {
+		if node.IP == "" || node.Port <= 0 || node.Port > 65535 {
 			continue
 		}
 		if node.ClientCount < 0 {
@@ -872,12 +883,20 @@ func normalizeClusterNodes(nodes []clusterNode) []clusterNode {
 			return out[i].ClientCount < out[j].ClientCount
 		},
 	)
-	return out
+	seen := make(map[string]struct{}, len(out))
+	return slices.DeleteFunc(
+		out, func(node clusterNode) bool {
+			address := net.JoinHostPort(node.IP, strconv.Itoa(node.Port))
+			_, duplicate := seen[address]
+			seen[address] = struct{}{}
+			return duplicate
+		},
+	)
 }
 
 func (c *Client) switchToNodeLocked(node clusterNode) bool {
 	host := strings.TrimSpace(node.IP)
-	if host == "" || node.Port <= 0 {
+	if host == "" || node.Port <= 0 || node.Port > 65535 {
 		return false
 	}
 	if strings.TrimSpace(c.homeCfg.Host) == host && c.homeCfg.Port == node.Port {
@@ -1430,7 +1449,12 @@ func (c *Client) rPopAuth(ctx context.Context, req authDispatchRequest) ([]byte,
 	if errProbe := conn.Ping(ctx).Err(); errProbe != nil {
 		return nil, errProbe
 	}
-	if c.dispatchFenced.Load() {
+	// Admission and shutdown share the same gate. The pending dispatch remains
+	// tracked by its caller until RPop has returned.
+	c.mu.Lock()
+	fenced := c.dispatchFenced.Load() || c.cmd != cmd
+	c.mu.Unlock()
+	if fenced {
 		return nil, errDispatchFenced
 	}
 	raw, errRPop := conn.RPop(ctx, string(keyBytes)).Bytes()
@@ -1530,26 +1554,15 @@ func (c *Client) PushConcurrencyRelease(ctx context.Context, frame concurrencyRe
 }
 
 func (c *Client) concurrencyReleaseClient() (*redis.Client, error) {
-	if c == nil || c.dispatchFenced.Load() {
+	if c == nil {
 		return nil, errDispatchFenced
 	}
-	state := recoveryState(c.recoveryState.Load())
-	if state == recoveryStateTakeoverEligible || state == recoveryStateSwitching ||
-		state == recoveryStateSwitchingTakeover {
-		return nil, ErrNotConnected
-	}
-	if !c.Enabled() {
-		return nil, ErrDisabled
-	}
-
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.dispatchFenced.Load() {
-		return nil, errDispatchFenced
+	if !c.homeCfg.Enabled {
+		return nil, ErrDisabled
 	}
-	state = recoveryState(c.recoveryState.Load())
-	if state == recoveryStateTakeoverEligible || state == recoveryStateSwitching ||
-		state == recoveryStateSwitchingTakeover {
+	if !c.releaseReady {
 		return nil, ErrNotConnected
 	}
 	if c.release != nil {
@@ -1634,15 +1647,70 @@ func (c *Client) RPushAppLog(ctx context.Context, payload []byte) error {
 }
 
 func (c *Client) RPushPluginStatus(ctx context.Context, payload []byte) error {
-	cmd, errClient := c.commandClient()
-	if errClient != nil {
-		return errClient
+	if c == nil {
+		return ErrDisabled
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	if len(payload) == 0 {
 		return nil
 	}
-	return cmd.RPush(ctx, redisKeyPluginStatus, payload).Err()
+	c.mu.Lock()
+	if c.dispatchFenced.Load() || !c.homeCfg.Enabled {
+		c.mu.Unlock()
+		return ErrNotConnected
+	}
+	addr, ok := c.addrLocked()
+	if !ok {
+		c.mu.Unlock()
+		return ErrNotConnected
+	}
+	options := cloneRedisOptions(c.cmdOptions)
+	var errOptions error
+	if options == nil {
+		options, errOptions = c.redisOptionsLocked(addr)
+	}
+	c.mu.Unlock()
+	if errOptions != nil {
+		return errOptions
+	}
+	baseDial := options.Dialer
+	if baseDial == nil {
+		baseDial = redis.NewDialer(options)
+	}
+	options.Dialer = func(dialCtx context.Context, network, address string) (net.Conn, error) {
+		conn, err := baseDial(dialCtx, network, address)
+		if err != nil {
+			return nil, err
+		}
+		closeTransport := sync.OnceValue(func() error { return closeUnderlyingTransport(conn) })
+		stop := context.AfterFunc(ctx, func() { _ = closeTransport() })
+		return &pluginStatusConn{
+			Conn: conn, close: func() error {
+				stop()
+				return closeTransport()
+			},
+		}, nil
+	}
+	client := redis.NewClient(options)
+	errPush := client.RPush(ctx, redisKeyPluginStatus, payload).Err()
+	errClose := client.Close()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return errors.Join(errPush, errClose)
 }
+
+type pluginStatusConn struct {
+	net.Conn
+	close func() error
+}
+
+func (c *pluginStatusConn) Close() error { return c.close() }
 
 func (c *Client) GetPluginTasks(ctx context.Context) ([]PluginTask, error) {
 	cmd, errClient := c.commandClient()
@@ -1736,10 +1804,21 @@ func (c *Client) markMembershipTakeoverEligible() {
 
 func (c *Client) rebuildCommandPoolAndProbe(ctx context.Context) error {
 	c.promoteSubscription()
-	if errPing := c.Ping(ctx); errPing != nil {
-		return errPing
+	command, err := c.commandClient()
+	if err != nil {
+		return err
+	}
+	if err = command.Ping(ctx).Err(); err != nil {
+		return err
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.dispatchFenced.Load() || command != c.cmd {
+		return ErrNotConnected
 	}
 	c.recoveryState.Store(uint32(recoveryStateStable))
+	c.releaseReady = true
+	c.heartbeatOK.Store(true)
 	return nil
 }
 
@@ -1855,13 +1934,8 @@ func (c *Client) RunConfigSubscriberLifetime(
 		return c.endConfigSubscriberLifetime(ErrNotConnected)
 	}
 
-	stopCancel := context.AfterFunc(
-		ctx, func() {
-			if errClose := pubsub.Close(); errClose != nil {
-				log.WithError(errClose).Debug("Home canceled subscription close failed")
-			}
-		},
-	)
+	closer := subscriptionCloseFunc(sync.OnceValue(pubsub.Close))
+	stopCancel := context.AfterFunc(ctx, func() { _ = closer.Close() })
 	defer stopCancel()
 
 	if errACK := receiveSubscriptionACKs(ctx, pubsub, receiveTimeout, args[:1]); errACK != nil {
@@ -1870,7 +1944,7 @@ func (c *Client) RunConfigSubscriberLifetime(
 		} else {
 			c.markReconnectFailure("subscribe")
 		}
-		return c.endConfigSubscriberLifetimeWithSubscription(errACK, pubsub, "failed ACK")
+		return c.endConfigSubscriberLifetimeWithSubscription(errACK, closer, "failed ACK")
 	}
 	// A protocol-one ACK means Home already committed this membership. Preserve it if the command probe fails.
 	if len(args) > 1 {
@@ -1881,31 +1955,39 @@ func (c *Client) RunConfigSubscriberLifetime(
 		if ctx.Err() == nil {
 			c.markReconnectFailure("command probe")
 		}
-		return c.endConfigSubscriberLifetimeWithSubscription(errProbe, pubsub, "fresh command probe failure")
+		return c.endConfigSubscriberLifetimeWithSubscription(errProbe, closer, "fresh command probe failure")
 	}
 	c.resetReconnectFailures()
-	c.heartbeatOK.Store(true)
+	deadline := time.Now().Add(receiveTimeout)
 	if onReady != nil {
 		onReady()
 	}
+	errReceive := c.consumeConfigSubscription(ctx, pubsub, deadline, onConfig)
+	if errContext := ctx.Err(); errContext != nil {
+		errReceive = errContext
+	} else {
+		if c.heartbeatOK.Load() {
+			c.markMembershipTakeoverEligible()
+		}
+		if isTimeoutError(errReceive) {
+			c.markSubscriptionTimeout()
+		} else {
+			c.markReconnectFailure("subscription")
+		}
+	}
+	return c.endConfigSubscriberLifetimeWithSubscription(errReceive, closer, "heartbeat loss")
+}
 
+func (c *Client) consumeConfigSubscription(
+	ctx context.Context,
+	sub homeSubscription,
+	deadline time.Time,
+	onConfig func([]byte) error,
+) error {
 	for {
-		_, receiveTimeout = c.subscriptionParameters()
-		event, errReceive := pubsub.ReceiveTimeout(ctx, receiveTimeout)
-		if errReceive != nil {
-			if errContext := ctx.Err(); errContext != nil {
-				errReceive = errContext
-			} else {
-				if c.heartbeatOK.Load() {
-					c.markMembershipTakeoverEligible()
-				}
-				if isTimeoutError(errReceive) {
-					c.markSubscriptionTimeout()
-				} else {
-					c.markReconnectFailure("subscription")
-				}
-			}
-			return c.endConfigSubscriberLifetimeWithSubscription(errReceive, pubsub, "heartbeat loss")
+		event, err := receiveSubscriptionBefore(ctx, sub, deadline)
+		if err != nil {
+			return err
 		}
 		switch msg := event.(type) {
 		case *redis.Message:
@@ -1920,13 +2002,29 @@ func (c *Client) RunConfigSubscriberLifetime(
 				}
 			}
 		case *redis.Pong:
-			c.resetReconnectFailures()
+			if msg != nil && msg.Payload == "" {
+				_, receiveTimeout := c.subscriptionParameters()
+				deadline = time.Now().Add(receiveTimeout)
+				c.resetReconnectFailures()
+			}
 		case *redis.Subscription:
 			continue
 		default:
 			log.Debugf("home subscription returned unsupported message type %T", event)
 		}
 	}
+}
+
+func receiveSubscriptionBefore(ctx context.Context, sub homeSubscription, deadline time.Time) (any, error) {
+	remaining := time.Until(deadline)
+	if remaining <= 0 {
+		return nil, os.ErrDeadlineExceeded
+	}
+	event, err := sub.ReceiveTimeout(ctx, remaining)
+	if err == nil && !time.Now().Before(deadline) {
+		return nil, os.ErrDeadlineExceeded
+	}
+	return event, err
 }
 
 func receiveSubscriptionACKs(
@@ -1954,8 +2052,12 @@ func receiveSubscriptionACKs(
 func (c *Client) endConfigSubscriberLifetime(err error) error {
 	c.heartbeatOK.Store(false)
 	if c.managedLifetime() {
-		// 中断命令读取，并发释放连接保留到 Service 确认释放后关闭
-		c.closeBootstrapPools()
+		c.mu.Lock()
+		c.dispatchFenced.Store(true)
+		c.mu.Unlock()
+		if !errors.Is(err, context.Canceled) {
+			c.closeBootstrapPools()
+		}
 	} else {
 		c.Close()
 	}

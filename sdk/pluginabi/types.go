@@ -5,7 +5,7 @@ import "encoding/json"
 const (
 	ABIVersion uint32 = 1
 	// SchemaVersion is the newest plugin contract understood by the host.
-	SchemaVersion uint32 = 6
+	SchemaVersion uint32 = 10
 	// SchemaVersionStreamChunkOmitRequestBody is the first schema version that omits
 	// OriginalRequest and RequestBody from payload stream-chunk interceptor calls.
 	SchemaVersionStreamChunkOmitRequestBody uint32 = 3
@@ -16,7 +16,13 @@ const (
 	// HistoryChunks from payload stream-chunk interceptor calls.
 	SchemaVersionStreamChunkOmitHistory uint32 = 5
 	// SchemaVersionRawManagementResponse guarantees raw JSON management response bytes.
-	SchemaVersionRawManagementResponse uint32 = 6
+	SchemaVersionRawManagementResponse      uint32 = 6
+	SchemaVersionRequestInterceptorOmitBody uint32 = 7
+	SchemaVersionFrontendAuthOmitBody       uint32 = 7
+	// SchemaVersionMultiProviderModels adds registration for multiple providers.
+	// The host skips schema 8, which specifies raw-body editing.
+	SchemaVersionMultiProviderModels uint32 = 9
+	SchemaVersionMultiAuthProviders  uint32 = 10
 )
 
 // These method names are part of the public plugin ABI.
@@ -80,6 +86,7 @@ const (
 	MethodQuotaFetch      = "quota.fetch"
 	MethodQuotaReset      = "quota.reset"
 
+	MethodHostAuthModels           = "host.auth.models"
 	MethodHostAffinityLookup       = "host.affinity.lookup"
 	MethodHostRoutingResetCooldown = "host.routing.reset_cooldown"
 	MethodHostHTTPDo               = "host.http.do"

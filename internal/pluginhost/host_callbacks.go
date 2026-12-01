@@ -5,12 +5,15 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"sync/atomic"
 
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/clienterror"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/logging"
+	"github.com/Pyrokine/CLIProxyAPI/v6/internal/registry"
 	"github.com/Pyrokine/CLIProxyAPI/v6/sdk/api/handlers"
+	coreauth "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/auth"
 	coreusage "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/usage"
 	"github.com/Pyrokine/CLIProxyAPI/v6/sdk/pluginabi"
 	"github.com/Pyrokine/CLIProxyAPI/v6/sdk/pluginapi"
@@ -164,6 +167,8 @@ func (h *Host) callFromPlugin(ctx context.Context, method string, request []byte
 		return nil, fmt.Errorf("host plugin callback instance is closed")
 	}
 	switch method {
+	case pluginabi.MethodHostAuthModels:
+		return h.callHostAuthModels(ctx, request)
 	case pluginabi.MethodHostAffinityLookup:
 		return h.callHostAffinityLookup(ctx, request)
 	case pluginabi.MethodHostRoutingResetCooldown:
@@ -191,12 +196,56 @@ func (h *Host) callFromPlugin(ctx context.Context, method string, request []byte
 	case pluginabi.MethodHostStreamEmit:
 		return h.callHostStreamEmit(ctx, request)
 	case pluginabi.MethodHostStreamClose:
-		return h.callHostStreamClose(request)
+		return h.callHostStreamCloseOwned(ctx, request)
 	case pluginabi.MethodHostLog:
 		return h.callHostLog(ctx, request)
 	default:
 		return nil, fmt.Errorf("unsupported host callback %s", method)
 	}
+}
+
+type pluginAuthModelsKey struct{}
+
+func withPluginAuthModels(ctx context.Context, auth *coreauth.Auth) context.Context {
+	if auth == nil || strings.TrimSpace(auth.ID) == "" {
+		return ctx
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(
+		ctx, pluginAuthModelsKey{}, pluginapi.HostAuthModels{
+			ID: auth.ID, AuthIndex: auth.Clone().EnsureIndex(), Provider: auth.Provider,
+		},
+	)
+}
+
+func (h *Host) callHostAuthModels(ctx context.Context, raw []byte) ([]byte, error) {
+	var req pluginapi.HostAuthModelsRequest
+	if err := json.Unmarshal(raw, &req); err != nil {
+		return nil, fmt.Errorf("decode host auth models request: %w", err)
+	}
+	resolved, err := h.resolvePluginCallbackContext(ctx, req.HostCallbackID)
+	if err != nil {
+		return nil, err
+	}
+	if err = resolved.Err(); err != nil {
+		return nil, err
+	}
+	auth, ok := resolved.Value(pluginAuthModelsKey{}).(pluginapi.HostAuthModels)
+	if !ok || (req.AuthIndex != "" && strings.TrimSpace(req.AuthIndex) != auth.AuthIndex) {
+		return nil, fmt.Errorf("credential is outside the active plugin callback")
+	}
+	models := registry.GetGlobalRegistry().GetModelsForClient(auth.ID)
+	auth.Models = make([]string, 0, len(models))
+	for _, model := range models {
+		if model != nil && strings.TrimSpace(model.ID) != "" {
+			auth.Models = append(auth.Models, model.ID)
+		}
+	}
+	slices.Sort(auth.Models)
+	auth.Models = slices.Compact(auth.Models)
+	return marshalRPCResult(pluginapi.HostAuthModelsResponse{Credentials: []pluginapi.HostAuthModels{auth}})
 }
 
 func (h *Host) callbackCallerPluginID(ctx context.Context, callbackID string) string {
@@ -216,7 +265,7 @@ func (h *Host) callHostHTTPDo(ctx context.Context, request []byte) ([]byte, erro
 		return nil, errAcquire
 	}
 	defer operation.finish()
-	resp, errDo := h.newHTTPClient(nil).Do(operation.ctx, httpReq)
+	resp, errDo := h.newHTTPClientWithProxy(nil, oauthProxyURL(operation.ctx)).Do(operation.ctx, httpReq)
 	if errDo != nil {
 		return nil, errDo
 	}
@@ -250,7 +299,7 @@ func (h *Host) callHostHTTPDoStream(ctx context.Context, request []byte) ([]byte
 			operation.finish()
 		}
 	}()
-	resp, errDo := h.newHTTPClient(nil).DoStream(streamCtx, httpReq)
+	resp, errDo := h.newHTTPClientWithProxy(nil, oauthProxyURL(streamCtx)).DoStream(streamCtx, httpReq)
 	if errDo != nil {
 		return nil, errDo
 	}
@@ -395,21 +444,21 @@ func (h *Host) callHostStreamEmit(ctx context.Context, request []byte) ([]byte, 
 		return nil, fmt.Errorf("decode stream emit request: %w", errUnmarshal)
 	}
 	chunk := pluginapi.ExecutorStreamChunk{Payload: append([]byte(nil), req.Payload...)}
-	if req.Error != "" {
-		chunk.Err = fmt.Errorf("%s", req.Error)
-	}
+	chunk.Err = pluginStreamFailure(req.Error, req.ErrorDetail)
 	if errEmit := h.streams.emit(ctx, req.StreamID, chunk); errEmit != nil {
 		return nil, errEmit
 	}
 	return marshalRPCResult(rpcEmptyResponse{})
 }
 
-func (h *Host) callHostStreamClose(request []byte) ([]byte, error) {
+func (h *Host) callHostStreamCloseOwned(ctx context.Context, request []byte) ([]byte, error) {
 	var req rpcStreamCloseRequest
 	if errUnmarshal := json.Unmarshal(request, &req); errUnmarshal != nil {
 		return nil, fmt.Errorf("decode stream close request: %w", errUnmarshal)
 	}
-	h.streams.close(req.StreamID, req.Error)
+	if err := h.streams.closeOwned(ctx, req.StreamID, pluginStreamFailure(req.Error, req.ErrorDetail)); err != nil {
+		return nil, err
+	}
 	return marshalRPCResult(rpcEmptyResponse{})
 }
 
@@ -433,6 +482,11 @@ func (h *Host) callHostModelExecute(ctx context.Context, request []byte) ([]byte
 	if errResolve != nil {
 		return nil, errResolve
 	}
+	confirmed, _ := ctx.Value(pluginCallerScopeKey{}).(string)
+	if scope := strings.TrimSpace(req.CallerScope); scope != "" && scope != confirmed {
+		return nil, fmt.Errorf("caller scope does not belong to the active plugin request")
+	}
+	req.CallerScope = confirmed
 	ctx = withDelegatedExecutorUsage(ctx)
 	ctx = coreusage.WithoutDeferredRecord(ctx)
 	resp, errMsg := executor.ExecuteModel(
@@ -470,6 +524,11 @@ func (h *Host) callHostModelExecuteStream(ctx context.Context, request []byte) (
 	if errResolve != nil {
 		return nil, errResolve
 	}
+	confirmed, _ := ctx.Value(pluginCallerScopeKey{}).(string)
+	if scope := strings.TrimSpace(req.CallerScope); scope != "" && scope != confirmed {
+		return nil, fmt.Errorf("caller scope does not belong to the active plugin request")
+	}
+	req.CallerScope = confirmed
 	ctx = withDelegatedExecutorUsage(ctx)
 	ctx = coreusage.WithoutDeferredRecord(ctx)
 	streamCtx, cancel := context.WithCancel(ctx)
@@ -493,12 +552,20 @@ func (h *Host) callHostModelExecuteStream(ctx context.Context, request []byte) (
 		return nil, fmt.Errorf("host model stream bridge is unavailable")
 	}
 	if req.HostCallbackID != "" {
-		removeCleanup, _ := h.addCallbackCleanupHandle(
+		removeCleanup, attached := h.addCallbackCleanupHandle(
 			req.HostCallbackID, func() {
 				_ = h.modelStreams.close(streamCtx, streamID)
 			},
 		)
+		if !attached {
+			_ = h.modelStreams.close(streamCtx, streamID)
+			return nil, fmt.Errorf("host model stream callback is no longer open")
+		}
 		h.modelStreams.setCleanup(streamCtx, streamID, removeCleanup)
+	}
+	if err := streamCtx.Err(); err != nil {
+		_ = h.modelStreams.close(streamCtx, streamID)
+		return nil, err
 	}
 	return marshalRPCResult(
 		pluginapi.HostModelStreamResponse{
@@ -558,6 +625,7 @@ func modelExecutionRequestFromPlugin(
 		Headers:                 cloneHeader(req.Headers),
 		Query:                   cloneValues(req.Query),
 		Alt:                     req.Alt,
+		CallerScope:             req.CallerScope,
 		SkipInterceptorPluginID: skipPluginID,
 		SkipRouterPluginID:      skipPluginID,
 		ForcedProvider:          req.ForcedProvider,

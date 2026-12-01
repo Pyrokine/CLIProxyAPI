@@ -43,12 +43,12 @@ For example, `plugins/host-model-callback.dylib` maps to `plugins.configs.host-m
 
 ```yaml
 plugins:
-  enabled: true
-  dir: "plugins"
-  configs:
-    host-model-callback:
-      enabled: true
-      priority: 1
+    enabled: true
+    dir: 'plugins'
+    configs:
+        host-model-callback:
+            enabled: true
+            priority: 1
 ```
 
 This plugin does not define plugin-specific configuration fields.
@@ -103,14 +103,14 @@ The generated default body is OpenAI-compatible:
 
 ```json
 {
-  "model": "gpt-5.5",
-  "stream": false,
-  "messages": [
-    {
-      "role": "user",
-      "content": "Summarize host model callbacks in one short sentence."
-    }
-  ]
+    "model": "gpt-5.5",
+    "stream": false,
+    "messages": [
+        {
+            "role": "user",
+            "content": "Summarize host model callbacks in one short sentence."
+        }
+    ]
 }
 ```
 

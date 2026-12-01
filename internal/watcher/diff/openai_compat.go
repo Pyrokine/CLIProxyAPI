@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"reflect"
 	"sort"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/config"
 )
@@ -105,6 +107,15 @@ func describeOpenAICompatibilityUpdate(oldEntry, newEntry config.OpenAICompatibi
 	if oldKeyCount == newKeyCount && !reflect.DeepEqual(oldEntry.APIKeyEntries, newEntry.APIKeyEntries) {
 		details = append(details, "api-keys updated (redacted)")
 	}
+	if change := credentialPoolChange(oldEntry.ConnectionPool, newEntry.ConnectionPool); change != "" {
+		details = append(details, change)
+	}
+	for i := range min(len(oldEntry.APIKeyEntries), len(newEntry.APIKeyEntries)) {
+		details = appendCredentialPoolChange(
+			details, "api-key-entry", i,
+			oldEntry.APIKeyEntries[i].ConnectionPool, newEntry.APIKeyEntries[i].ConnectionPool,
+		)
+	}
 	if strings.TrimSpace(oldEntry.BaseURL) != strings.TrimSpace(newEntry.BaseURL) {
 		details = append(
 			details, fmt.Sprintf("base-url %s -> %s", formatURL(oldEntry.BaseURL), formatURL(newEntry.BaseURL)),
@@ -163,6 +174,45 @@ func describeOpenAICompatibilityUpdate(oldEntry, newEntry config.OpenAICompatibi
 		return ""
 	}
 	return "(" + strings.Join(details, ", ") + ")"
+}
+
+func appendCredentialPoolChange(
+	changes []string,
+	label string,
+	index int,
+	previous, next *config.ProxyConnectionPoolConfig,
+) []string {
+	if change := credentialPoolChange(previous, next); change != "" {
+		return append(changes, fmt.Sprintf("%s[%d].%s", label, index, change))
+	}
+	return changes
+}
+
+func credentialPoolChange(previous, next *config.ProxyConnectionPoolConfig) string {
+	if previous.Identity() == next.Identity() {
+		return ""
+	}
+	return "connection-pool: " + describeCredentialPool(previous) + " -> " + describeCredentialPool(next)
+}
+
+func describeCredentialPool(pool *config.ProxyConnectionPoolConfig) string {
+	if pool == nil {
+		return "omitted"
+	}
+	if pool.Enabled != nil && !*pool.Enabled {
+		return "opted out"
+	}
+	idle, maxIdle := "default", "default"
+	if raw := strings.TrimSpace(pool.IdleConnTimeout); raw != "" {
+		idle = "invalid"
+		if duration, err := time.ParseDuration(raw); err == nil {
+			idle = duration.String()
+		}
+	}
+	if pool.MaxIdleConnsPerHost != nil {
+		maxIdle = strconv.Itoa(*pool.MaxIdleConnsPerHost)
+	}
+	return fmt.Sprintf("configured (idle=%s, max-idle-per-host=%s)", idle, maxIdle)
 }
 
 func countAPIKeys(entry config.OpenAICompatibility) int {

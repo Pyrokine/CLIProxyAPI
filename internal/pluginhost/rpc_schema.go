@@ -8,8 +8,9 @@ import (
 )
 
 type rpcLifecycleRequest struct {
-	ConfigYAML    []byte `json:"config_yaml"`
-	SchemaVersion uint32 `json:"schema_version"`
+	ConfigYAML         []byte `json:"config_yaml"`
+	SchemaVersion      uint32 `json:"schema_version"`
+	MultiAuthProviders bool   `json:"multi_auth_providers,omitempty"`
 }
 
 type rpcRegistration struct {
@@ -24,6 +25,8 @@ type rpcCapabilities struct {
 	AuthProvider                  bool                         `json:"auth_provider"`
 	FrontendAuthProvider          bool                         `json:"frontend_auth_provider"`
 	FrontendAuthProviderExclusive bool                         `json:"frontend_auth_provider_exclusive"`
+	FrontendAuthProviderOmitBody  bool                         `json:"frontend_auth_provider_omit_body,omitempty"`
+	FrontendAuthOmitBody          bool                         `json:"frontend_auth_omit_body,omitempty"`
 	Scheduler                     bool                         `json:"scheduler"`
 	SchedulerAcrossPriorities     bool                         `json:"scheduler_across_priorities,omitempty"`
 	Executor                      bool                         `json:"executor"`
@@ -32,28 +35,38 @@ type rpcCapabilities struct {
 	ExecutorOutputFormats         []string                     `json:"executor_output_formats,omitempty"`
 	RequestTranslator             bool                         `json:"request_translator"`
 	RequestNormalizer             bool                         `json:"request_normalizer"`
-	RequestInterceptor            bool                         `json:"request_interceptor"`
-	RequestLifecyclePlugin        bool                         `json:"request_lifecycle_plugin"`
-	ResponseTranslator            bool                         `json:"response_translator"`
-	ResponseBeforeTranslator      bool                         `json:"response_before_translator"`
-	ResponseAfterTranslator       bool                         `json:"response_after_translator"`
-	ResponseInterceptor           bool                         `json:"response_interceptor"`
-	StreamChunkInterceptor        bool                         `json:"response_stream_interceptor"`
-	WebSocketResponseObserver     bool                         `json:"websocket_response_observer"`
-	ThinkingApplier               bool                         `json:"thinking_applier"`
-	UsagePlugin                   bool                         `json:"usage_plugin"`
-	CommandLinePlugin             bool                         `json:"command_line_plugin"`
-	ManagementAPI                 bool                         `json:"management_api"`
-	QuotaProvider                 bool                         `json:"quota_provider"`
+
+	RequestInterceptor               bool `json:"request_interceptor"`
+	RequestInterceptorOmitBodyBefore bool `json:"request_interceptor_omit_body_before,omitempty"`
+	RequestInterceptorOmitBodyAfter  bool `json:"request_interceptor_omit_body_after,omitempty"`
+	RequiresRawBodyBefore            bool `json:"request_interceptor_patch_body_before,omitempty"`
+	RequiresRawBodyAfter             bool `json:"request_interceptor_patch_body_after,omitempty"`
+
+	RequestLifecyclePlugin    bool `json:"request_lifecycle_plugin"`
+	ResponseTranslator        bool `json:"response_translator"`
+	ResponseBeforeTranslator  bool `json:"response_before_translator"`
+	ResponseAfterTranslator   bool `json:"response_after_translator"`
+	ResponseInterceptor       bool `json:"response_interceptor"`
+	StreamChunkInterceptor    bool `json:"response_stream_interceptor"`
+	WebSocketResponseObserver bool `json:"websocket_response_observer"`
+	ThinkingApplier           bool `json:"thinking_applier"`
+	UsagePlugin               bool `json:"usage_plugin"`
+	CommandLinePlugin         bool `json:"command_line_plugin"`
+	ManagementAPI             bool `json:"management_api"`
+	QuotaProvider             bool `json:"quota_provider"`
 }
 
 type rpcIdentifierResponse struct {
-	Identifier string `json:"identifier"`
+	Identifier          string                        `json:"identifier"`
+	Identifiers         []string                      `json:"identifiers,omitempty"`
+	CredentialProviders []string                      `json:"credential_providers,omitempty"`
+	Entries             []pluginapi.AuthProviderEntry `json:"entries,omitempty"`
 }
 
 type rpcExecutorStreamResponse struct {
-	Headers http.Header                     `json:"headers,omitempty"`
-	Chunks  []pluginapi.ExecutorStreamChunk `json:"chunks,omitempty"`
+	Headers     http.Header                     `json:"headers,omitempty"`
+	Chunks      []pluginapi.ExecutorStreamChunk `json:"chunks,omitempty"`
+	Attribution *pluginapi.UsageAttribution     `json:"attribution,omitempty"`
 }
 
 type rpcAuthLoginStartRequest struct {
@@ -142,32 +155,35 @@ type rpcEmptyResponse struct{}
 func rpcCapabilitiesFromPlugin(plugin pluginapi.Plugin) rpcCapabilities {
 	caps := plugin.Capabilities
 	return rpcCapabilities{
-		ModelRegistrar:                caps.ModelRegistrar != nil,
-		ModelProvider:                 caps.ModelProvider != nil,
-		AuthProvider:                  caps.AuthProvider != nil,
-		FrontendAuthProvider:          caps.FrontendAuthProvider != nil,
-		FrontendAuthProviderExclusive: caps.FrontendAuthProvider != nil && caps.FrontendAuthProviderExclusive,
-		Scheduler:                     caps.Scheduler != nil,
-		SchedulerAcrossPriorities:     schedulerWantsAcrossPriorities(caps),
-		Executor:                      caps.Executor != nil,
-		ExecutorModelScope:            normalizedExecutorModelScope(caps),
-		ExecutorInputFormats:          append([]string(nil), caps.ExecutorInputFormats...),
-		ExecutorOutputFormats:         append([]string(nil), caps.ExecutorOutputFormats...),
-		RequestTranslator:             caps.RequestTranslator != nil,
-		RequestNormalizer:             caps.RequestNormalizer != nil,
-		RequestInterceptor:            caps.RequestInterceptor != nil,
-		RequestLifecyclePlugin:        caps.RequestLifecyclePlugin != nil,
-		ResponseTranslator:            caps.ResponseTranslator != nil,
-		ResponseBeforeTranslator:      caps.ResponseBeforeTranslator != nil,
-		ResponseAfterTranslator:       caps.ResponseAfterTranslator != nil,
-		ResponseInterceptor:           caps.ResponseInterceptor != nil,
-		StreamChunkInterceptor:        caps.StreamChunkInterceptor != nil,
-		WebSocketResponseObserver:     caps.WebSocketResponseObserver != nil,
-		ThinkingApplier:               caps.ThinkingApplier != nil,
-		UsagePlugin:                   caps.UsagePlugin != nil,
-		CommandLinePlugin:             caps.CommandLinePlugin != nil,
-		ManagementAPI:                 caps.ManagementAPI != nil,
-		QuotaProvider:                 caps.QuotaProvider != nil,
+		ModelRegistrar:                   caps.ModelRegistrar != nil,
+		ModelProvider:                    caps.ModelProvider != nil,
+		AuthProvider:                     caps.AuthProvider != nil || len(caps.AuthProviders) > 0,
+		FrontendAuthProvider:             caps.FrontendAuthProvider != nil,
+		FrontendAuthProviderExclusive:    caps.FrontendAuthProvider != nil && caps.FrontendAuthProviderExclusive,
+		FrontendAuthProviderOmitBody:     caps.FrontendAuthProviderOmitBody || caps.FrontendAuthOmitBody,
+		RequestInterceptorOmitBodyBefore: caps.RequestInterceptorOmitBodyBefore,
+		RequestInterceptorOmitBodyAfter:  caps.RequestInterceptorOmitBodyAfter,
+		Scheduler:                        caps.Scheduler != nil,
+		SchedulerAcrossPriorities:        schedulerWantsAcrossPriorities(caps),
+		Executor:                         caps.Executor != nil,
+		ExecutorModelScope:               normalizedExecutorModelScope(caps),
+		ExecutorInputFormats:             append([]string(nil), caps.ExecutorInputFormats...),
+		ExecutorOutputFormats:            append([]string(nil), caps.ExecutorOutputFormats...),
+		RequestTranslator:                caps.RequestTranslator != nil,
+		RequestNormalizer:                caps.RequestNormalizer != nil,
+		RequestInterceptor:               caps.RequestInterceptor != nil,
+		RequestLifecyclePlugin:           caps.RequestLifecyclePlugin != nil,
+		ResponseTranslator:               caps.ResponseTranslator != nil,
+		ResponseBeforeTranslator:         caps.ResponseBeforeTranslator != nil,
+		ResponseAfterTranslator:          caps.ResponseAfterTranslator != nil,
+		ResponseInterceptor:              caps.ResponseInterceptor != nil,
+		StreamChunkInterceptor:           caps.StreamChunkInterceptor != nil,
+		WebSocketResponseObserver:        caps.WebSocketResponseObserver != nil,
+		ThinkingApplier:                  caps.ThinkingApplier != nil,
+		UsagePlugin:                      caps.UsagePlugin != nil,
+		CommandLinePlugin:                caps.CommandLinePlugin != nil,
+		ManagementAPI:                    caps.ManagementAPI != nil,
+		QuotaProvider:                    caps.QuotaProvider != nil,
 	}
 }
 

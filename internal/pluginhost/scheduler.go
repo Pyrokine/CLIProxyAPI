@@ -2,36 +2,110 @@ package pluginhost
 
 import (
 	"context"
+	"slices"
 	"strings"
 
 	"github.com/Pyrokine/CLIProxyAPI/v6/sdk/pluginapi"
 	log "github.com/sirupsen/logrus"
 )
 
+// Plugin schedulers registered against the expanded contract may compose their filters.
+const schedulerChainSchemaVersion uint32 = 7
+
 func (h *Host) PickAuth(ctx context.Context, req pluginapi.SchedulerPickRequest) (
 	pluginapi.SchedulerPickResponse,
 	bool,
 	error,
 ) {
-	record, snapshot := h.schedulerRecord()
-	if record == nil {
+	snapshot := h.Snapshot()
+	remaining := slices.Clone(req.Candidates)
+	excluded := make(map[string]bool)
+	var exclusions []string
+	for _, record := range h.schedulerRecords(snapshot) {
+		caps := record.plugin.Capabilities
+		if caps.Scheduler == nil || h.isPluginFused(record.id) {
+			continue
+		}
+		offered := remaining
+		if len(offered) > 0 && !schedulerWantsAcrossPriorities(caps) {
+			priority := offered[0].Priority
+			for _, candidate := range offered[1:] {
+				priority = max(priority, candidate.Priority)
+			}
+			offered = slices.DeleteFunc(
+				slices.Clone(offered), func(candidate pluginapi.SchedulerAuthCandidate) bool {
+					return candidate.Priority != priority
+				},
+			)
+		}
+		attempt := cloneSchedulerRequest(req, offered)
+		resp, called, err := h.callScheduler(ctx, record, snapshot, attempt)
+		if err != nil {
+			return resp, true, err
+		}
+		if !called {
+			continue
+		}
+		if resp.Handled {
+			var valid bool
+			var reason string
+			resp, valid, reason = normalizeSchedulerResponse(resp, pluginapi.SchedulerPickRequest{Candidates: offered})
+			if !valid {
+				log.WithField("plugin_id", record.id).Warnf(
+					"pluginhost: scheduler returned invalid response: %s", reason,
+				)
+				continue
+			}
+			if resp.Reject || resp.AuthID != "" {
+				resp.ExcludeCandidates = nil
+				return resp, true, nil
+			}
+		}
+		if h.Snapshot() != snapshot {
+			resp.ExcludeCandidates = nil
+			return resp, resp.Handled, nil
+		}
+		for _, id := range resp.ExcludeCandidates {
+			id = strings.TrimSpace(id)
+			if id != "" && !excluded[id] && schedulerCandidateExists(offered, id) {
+				excluded[id] = true
+				exclusions = append(exclusions, id)
+			}
+		}
+		if resp.Handled {
+			resp.ExcludeCandidates = exclusions
+			return resp, true, nil
+		}
+		if len(exclusions) > 0 {
+			remaining = slices.DeleteFunc(
+				remaining, func(candidate pluginapi.SchedulerAuthCandidate) bool {
+					return excluded[strings.TrimSpace(candidate.ID)]
+				},
+			)
+			if len(remaining) == 0 {
+				break
+			}
+		}
+	}
+	if h.Snapshot() != snapshot {
 		return pluginapi.SchedulerPickResponse{}, false, nil
 	}
+	return pluginapi.SchedulerPickResponse{ExcludeCandidates: exclusions}, false, nil
+}
 
-	resp, handled, errPick := h.callScheduler(ctx, *record, snapshot, req)
-	if errPick != nil || !handled {
-		return resp, handled, errPick
+func cloneSchedulerRequest(
+	req pluginapi.SchedulerPickRequest,
+	candidates []pluginapi.SchedulerAuthCandidate,
+) pluginapi.SchedulerPickRequest {
+	req.Providers = slices.Clone(req.Providers)
+	req.Options.Headers = cloneHeader(req.Options.Headers)
+	req.Options.Metadata = cloneInterceptorMetadata(req.Options.Metadata)
+	req.Candidates = slices.Clone(candidates)
+	for i := range req.Candidates {
+		req.Candidates[i].Attributes = cloneStringMap(req.Candidates[i].Attributes)
+		req.Candidates[i].Metadata = cloneInterceptorMetadata(req.Candidates[i].Metadata)
 	}
-	if !resp.Handled {
-		return pluginapi.SchedulerPickResponse{}, false, nil
-	}
-
-	resp, valid, reason := normalizeSchedulerResponse(resp, req)
-	if !valid {
-		log.WithField("plugin_id", record.id).Warnf("pluginhost: scheduler returned invalid response: %s", reason)
-		return pluginapi.SchedulerPickResponse{}, false, nil
-	}
-	return resp, true, nil
+	return req
 }
 
 func (h *Host) HasScheduler() bool {
@@ -40,8 +114,34 @@ func (h *Host) HasScheduler() bool {
 }
 
 func (h *Host) SchedulerWantsAcrossPriorities() bool {
-	record, _ := h.schedulerRecord()
-	return record != nil && schedulerWantsAcrossPriorities(record.plugin.Capabilities)
+	for _, record := range h.schedulerRecords(h.Snapshot()) {
+		if schedulerWantsAcrossPriorities(record.plugin.Capabilities) {
+			return true
+		}
+	}
+	return false
+}
+
+// SchedulerWantsAllPriorityCandidates includes lower tiers for chained picks.
+func (h *Host) SchedulerWantsAllPriorityCandidates() bool {
+	records := h.schedulerRecords(h.Snapshot())
+	return len(records) > 1 || (len(records) == 1 && schedulerWantsAcrossPriorities(records[0].plugin.Capabilities))
+}
+
+func (h *Host) schedulerRecords(snapshot *Snapshot) []capabilityRecord {
+	var active []capabilityRecord
+	negotiated := false
+	for _, record := range h.activeRecordsFromSnapshot(snapshot) {
+		if h.isPluginFused(record.id) || record.plugin.Capabilities.Scheduler == nil {
+			continue
+		}
+		active = append(active, record)
+		negotiated = negotiated || record.plugin.SchemaVersion >= schedulerChainSchemaVersion
+	}
+	if !negotiated && len(active) > 1 {
+		return active[:1]
+	}
+	return active
 }
 
 func (h *Host) schedulerRecord() (*capabilityRecord, *Snapshot) {
@@ -79,7 +179,7 @@ func (h *Host) callScheduler(
 		}
 	}()
 
-	req.Plugin = record.meta
+	req.Plugin = clonePluginMetadata(record.meta)
 	resp, errPick := scheduler.Pick(ctx, req)
 	if errPick != nil {
 		log.WithField("plugin_id", record.id).WithError(errPick).Warn("pluginhost: scheduler rejected auth pick")

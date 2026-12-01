@@ -181,6 +181,7 @@ func TestServiceOriginalHomeSubscriberRecoveryInputs(t *testing.T) {
 					}
 					return
 				}
+				disconnectStarted := time.Now()
 				if mode == "ambiguous" {
 					client.AbortAmbiguousDispatch()
 				} else {
@@ -190,7 +191,7 @@ func TestServiceOriginalHomeSubscriberRecoveryInputs(t *testing.T) {
 				}
 				select {
 				case <-replacementStarted:
-				case <-time.After(4 * time.Second):
+				case <-time.After(9 * time.Second):
 					t.Fatal("Home subscriber did not request a replacement lifetime")
 				}
 				if current := service.currentHomeClient(); current != nil && current != client {
@@ -209,8 +210,12 @@ func TestServiceOriginalHomeSubscriberRecoveryInputs(t *testing.T) {
 				if mode == "pre-ack-retry" {
 					attemptMu.Lock()
 					if len(failedAttempts) != 2 ||
-						failedAttempts[1].Sub(failedAttempts[0]) < 75*time.Millisecond {
-						t.Errorf("pre-ACK retries did not retain their backoff: %v", failedAttempts)
+						failedAttempts[0].Sub(disconnectStarted) < homeSubscriberInitialRetry/2 ||
+						failedAttempts[1].Sub(failedAttempts[0]) < homeSubscriberInitialRetry {
+						t.Errorf(
+							"short-lived published and pre-ACK subscriptions did not retain their backoff: %v",
+							failedAttempts,
+						)
 					}
 					attemptMu.Unlock()
 				}

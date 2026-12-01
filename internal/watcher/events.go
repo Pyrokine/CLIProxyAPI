@@ -78,12 +78,12 @@ func (w *Watcher) handleEvent(event fsnotify.Event) {
 	}
 	// Filter only relevant events: config file or auth-dir JSON files.
 	configOps := fsnotify.Write | fsnotify.Create | fsnotify.Rename
-	normalizedName := w.normalizeAuthPath(event.Name)
-	normalizedConfigPath := w.normalizeAuthPath(w.configPath)
+	normalizedName := w.normalizedFilePath(event.Name)
+	normalizedConfigPath := w.normalizedFilePath(w.configPath)
 	w.clientsMutex.RLock()
 	authDir := w.authDir
 	w.clientsMutex.RUnlock()
-	normalizedAuthDir := w.normalizeAuthPath(authDir)
+	normalizedAuthDir := w.normalizedFilePath(authDir)
 	isConfigEvent := normalizedName == normalizedConfigPath && event.Op&configOps != 0
 	authOps := fsnotify.Create | fsnotify.Write | fsnotify.Remove | fsnotify.Rename
 	isAuthJSON := pathWithinDirectory(normalizedName, normalizedAuthDir) &&
@@ -116,11 +116,11 @@ func (w *Watcher) handleEvent(event fsnotify.Event) {
 		// Atomic replace on some platforms may surface as Rename (or Remove) before the new file is ready.
 		// Wait briefly; if the path exists again, treat as an update instead of removal.
 		time.Sleep(replaceCheckDelay)
-		_, statErr := os.Stat(event.Name)
-		if statErr != nil && w.isKnownAuthFile(event.Name) {
+		_, statErr := os.Lstat(event.Name)
+		if os.IsNotExist(statErr) && w.isKnownAuthFile(event.Name) {
 			for range 3 {
 				time.Sleep(25 * time.Millisecond)
-				if _, statErr = os.Stat(event.Name); statErr == nil {
+				if _, statErr = os.Lstat(event.Name); !os.IsNotExist(statErr) {
 					break
 				}
 			}
@@ -137,11 +137,14 @@ func (w *Watcher) handleEvent(event fsnotify.Event) {
 			w.addOrUpdateClient(event.Name)
 			return
 		}
+		if !os.IsNotExist(statErr) {
+			log.WithError(statErr).Warnf("auth file removal not confirmed: %s", filepath.Base(event.Name))
+			return
+		}
 		if !w.isKnownAuthFile(event.Name) {
 			log.Debugf("ignoring remove for unknown auth file: %s", filepath.Base(event.Name))
 			return
 		}
-		w.recordRemove(normalizedName, now)
 		log.Infof("auth file changed (%s): %s, processing incrementally", event.Op.String(), filepath.Base(event.Name))
 		w.removeClient(event.Name)
 		return
@@ -159,7 +162,7 @@ func (w *Watcher) handleEvent(event fsnotify.Event) {
 
 // observeAuthFile invalidates scans even when deduplication suppresses an update.
 func (w *Watcher) observeAuthFile(path string) {
-	normalized := w.normalizeAuthPath(path)
+	normalized := w.normalizedFilePath(path)
 	if normalized == "" {
 		return
 	}
@@ -198,7 +201,7 @@ func (w *Watcher) authFileUnchanged(path string) (bool, error) {
 	sum := sha256.Sum256(data)
 	curHash := hex.EncodeToString(sum[:])
 
-	normalized := w.normalizeAuthPath(path)
+	normalized := w.normalizedFilePath(path)
 	w.clientsMutex.RLock()
 	prevHash, ok := w.lastAuthHashes[normalized]
 	w.clientsMutex.RUnlock()
@@ -209,11 +212,11 @@ func (w *Watcher) authFileUnchanged(path string) (bool, error) {
 }
 
 func (w *Watcher) isKnownAuthFile(path string) bool {
-	normalized := w.normalizeAuthPath(path)
+	normalized := w.normalizedFilePath(path)
 	w.clientsMutex.RLock()
 	defer w.clientsMutex.RUnlock()
 	_, ok := w.lastAuthHashes[normalized]
-	return ok
+	return ok || len(w.fileAuthsByPath[normalized]) > 0
 }
 
 func (w *Watcher) normalizeAuthPath(path string) string {

@@ -79,6 +79,9 @@ func (m *Manager) pickHomeDispatchSelection(
 		}
 	}
 	client := bundle.client
+	if err := verifyClaudeThreadHome(ctx, client); err != nil {
+		return nil, err
+	}
 	registry := bundle.registry
 	if !client.HeartbeatOK() {
 		return nil, &Error{
@@ -329,6 +332,7 @@ func (m *Manager) pickHomeDispatchSelection(
 			HTTPStatus: http.StatusServiceUnavailable,
 		}
 	}
+	selection.selectionID = strings.TrimSpace(dispatch.SelectionID)
 	selection.CanonicalSessionID = sessionID
 	selection.ParentSessionID = parentSessionID
 	if concurrencyPresent {
@@ -343,7 +347,8 @@ func (m *Manager) pickHomeDispatchSelection(
 	}
 	state.observeHomeLimit(dispatch.RequestRetry, authCopy, constraints.PinnedAuthID != "")
 	excluded := slices.Contains(constraints.ExcludedAuthIDs, authCopy.ID)
-	if (constraints.PinnedAuthID != "" && constraints.PinnedAuthID != authCopy.ID) || excluded ||
+	pinMismatch := constraints.PinnedAuthID != "" && constraints.PinnedAuthID != authCopy.ID
+	if pinMismatch || excluded ||
 		(state !=
 			nil &&
 			((state.homeAuthority &&
@@ -360,6 +365,11 @@ func (m *Manager) pickHomeDispatchSelection(
 		if state != nil {
 			_, supportsConstraints := client.(homeConstraintsDispatcher)
 			state.homeStopped = supportsConstraints || constraints.PinnedAuthID != ""
+		}
+		if pinMismatch {
+			if turn := claudeThreadFromContext(ctx); turn != nil && turn.Request.PreviousID != "" {
+				return nil, claudeThreadOwnerError(ctx, pinnedAuthNotFoundError(constraints.PinnedAuthID))
+			}
 		}
 		return nil, repeatedHomeAuthError()
 	}

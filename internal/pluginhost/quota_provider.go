@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 
@@ -185,15 +186,43 @@ func (h *Host) QuotaSupportedProvidersSet(ctx context.Context) map[string]struct
 	return out
 }
 
+// QuotaPluginSelector resolves quota plugin IDs for a single listing request without fetching quota.
+func (h *Host) QuotaPluginSelector(ctx context.Context) func(string) string {
+	records := h.activeRecords()
+	if len(records) == 0 {
+		return nil
+	}
+	descriptions := make(map[string][]string)
+	selections := make(map[string]*capabilityRecord)
+	return func(provider string) string {
+		provider = normalizeProviderID(provider)
+		record, found := selections[provider]
+		if !found {
+			record = h.selectQuotaProviderRecord(ctx, provider, records, descriptions)
+			selections[provider] = record
+		}
+		if record == nil || h.isPluginFused(record.id) || !h.recordCurrent(*record) ||
+			(ctx != nil && ctx.Err() != nil) {
+			return ""
+		}
+		return record.id
+	}
+}
+
 func (h *Host) quotaProviderRecord(ctx context.Context, provider string) *capabilityRecord {
+	return h.selectQuotaProviderRecord(ctx, provider, h.activeRecords(), nil)
+}
+
+func (h *Host) selectQuotaProviderRecord(
+	ctx context.Context, provider string, records []capabilityRecord, descriptions map[string][]string,
+) *capabilityRecord {
 	provider = normalizeProviderID(provider)
-	if h == nil || provider == "" {
+	if provider == "" {
 		return nil
 	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	records := h.activeRecords()
 	for _, record := range records {
 		if ctx.Err() != nil {
 			return nil
@@ -222,18 +251,22 @@ func (h *Host) quotaProviderRecord(ctx context.Context, provider string) *capabi
 			return nil
 		}
 		quotaProvider := record.plugin.Capabilities.QuotaProvider
-		if quotaProvider == nil || h.isPluginFused(record.id) {
+		if quotaProvider == nil || h.isPluginFused(record.id) || !h.recordCurrent(record) {
 			continue
 		}
-		description, handled, errDescribe := h.callQuotaDescribe(ctx, record, quotaProvider)
-		if errDescribe != nil || !handled {
-			continue
-		}
-		for _, supported := range description.SupportedProviders {
-			if normalizeProviderID(supported) == provider {
-				copyRecord := record
-				return &copyRecord
+		supportedProviders, described := descriptions[record.id]
+		if !described {
+			description, handled, errDescribe := h.callQuotaDescribe(ctx, record, quotaProvider)
+			if errDescribe == nil && handled {
+				supportedProviders = description.SupportedProviders
 			}
+			if descriptions != nil {
+				descriptions[record.id] = supportedProviders
+			}
+		}
+		if slices.Contains(supportedProviders, provider) {
+			copyRecord := record
+			return &copyRecord
 		}
 	}
 	return nil
