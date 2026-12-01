@@ -6,6 +6,7 @@ import (
 	"slices"
 	"sync"
 
+	"github.com/Pyrokine/CLIProxyAPI/v6/internal/signature"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/thinking"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/util"
 	log "github.com/sirupsen/logrus"
@@ -134,6 +135,9 @@ func (r *Registry) TranslateRequestEnvelope(ctx context.Context, from, to Format
 	}
 	if req.Err != nil {
 		return req
+	}
+	if from == FormatClaude && to != FormatCodex {
+		req.Body = signature.StripCodexCommentaryMarkers(req.Body)
 	}
 	r.mu.RLock()
 	var fn RequestEnvelopeTransform
@@ -265,6 +269,13 @@ func (r *Registry) HasNonStreamResponseTransformer(from, to Format) bool {
 		}
 	}
 	return false
+}
+
+// HasTokenCountResponseTransformer 查询注册方向的 TokenCount 响应转换能力。
+func (r *Registry) HasTokenCountResponseTransformer(from, to Format) bool {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.responses[from][to].TokenCount != nil
 }
 
 // TranslateStream applies the registered streaming response translator.
@@ -493,6 +504,11 @@ func HasStreamResponseTransformer(from, to Format) bool {
 // HasNonStreamResponseTransformer inspects the default registry for a non-streaming translator.
 func HasNonStreamResponseTransformer(from, to Format) bool {
 	return defaultRegistry.HasNonStreamResponseTransformer(from, to)
+}
+
+// HasTokenCountResponseTransformer 查询默认注册表的计数响应转换能力。
+func HasTokenCountResponseTransformer(from, to Format) bool {
+	return defaultRegistry.HasTokenCountResponseTransformer(from, to)
 }
 
 // TranslateStream is a helper on the default registry.

@@ -240,7 +240,8 @@
                     "high",
                     "xhigh",
                     "max"
-                ]
+                ],
+                "disable_type": "between_tools"
             },
             "supportedInputModalities": [
                 "text",

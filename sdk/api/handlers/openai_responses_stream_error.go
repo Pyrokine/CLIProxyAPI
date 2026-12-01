@@ -97,9 +97,13 @@ func BuildOpenAIResponsesStreamErrorChunk(status int, errText string, sequenceNu
 					sequenceNumber = int(number)
 				}
 			}
-			if e, ok := payload["error"].(map[string]any); ok {
-				message, code = extractErrorFields(e, message, code)
+			detail, ok := payload["error"].(map[string]any)
+			if !ok {
+				if response, found := payload["response"].(map[string]any); found {
+					detail, _ = response["error"].(map[string]any)
+				}
 			}
+			message, code = extractErrorFields(detail, message, code)
 		}
 	}
 

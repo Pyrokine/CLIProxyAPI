@@ -37,7 +37,7 @@ const (
 
 // ResolvedModelInfo returns the model capabilities selected for this execution attempt.
 func ResolvedModelInfo(req cliproxyexecutor.Request) (*registry.ModelInfo, bool) {
-	if modelInfo, ok := req.Metadata[resolvedHomeModelInfoMetadataKey].(*registry.ModelInfo); ok && modelInfo != nil {
+	if modelInfo, ok := ResolvedHomeModelInfo(req); ok {
 		return modelInfo, true
 	}
 	if modelInfo, ok := req.Metadata[resolvedCodexOAuthModelInfoMetadataKey].(*registry.ModelInfo); ok &&
@@ -48,6 +48,12 @@ func ResolvedModelInfo(req cliproxyexecutor.Request) (*registry.ModelInfo, bool)
 		return modelInfo, true
 	}
 	return ResolvedAPIKeyModelInfo(req)
+}
+
+// ResolvedHomeModelInfo returns only model capabilities supplied for this Home dispatch.
+func ResolvedHomeModelInfo(req cliproxyexecutor.Request) (*registry.ModelInfo, bool) {
+	info, ok := req.Metadata[resolvedHomeModelInfoMetadataKey].(*registry.ModelInfo)
+	return info, ok && info != nil
 }
 
 // ResolvedHomeModelOptions returns the selected credential's model options for this attempt.

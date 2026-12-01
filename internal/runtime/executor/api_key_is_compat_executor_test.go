@@ -399,11 +399,14 @@ func TestGeminiExecutorUsesResolvedModelIsCompat(t *testing.T) {
 		&cliproxyauth.Auth{Attributes: map[string]string{"api_key": "test-key"}},
 		cliproxyexecutor.Request{
 			Model: "deepseek-v4",
-			Payload: []byte(
-				`{"messages":[{"role":"assistant","content":[{"type":"thinking",` +
-					`"thinking":"prior reasoning","signature":` +
-					`""}]}]}`,
-			),
+			Payload: []byte(`{"messages":[
+				{"role":"user","content":"First question"},
+				{"role":"assistant","content":[
+					{"type":"thinking","thinking":"prior reasoning","signature":""},
+					{"type":"text","text":"First answer"}
+				]},
+				{"role":"user","content":"Follow-up question"}
+			]}`),
 			Metadata: map[string]any{
 				"cliproxy.resolved_api_key_model_info": &registry.ModelInfo{IsCompat: true},
 			},

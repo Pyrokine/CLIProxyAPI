@@ -883,6 +883,7 @@ func SanitizeGeminiRequestThoughtSignatures(
 	if contentsPath == "" {
 		contentsPath = "contents"
 	}
+	payload = stripEmptyGeminiSystemParts(payload, contentsPath)
 	contents := util.GetGJSONBytesNoCopy(payload, contentsPath)
 	if !contents.IsArray() || !geminiContentsThoughtSignaturesNeedSanitize(contents) {
 		return payload
@@ -943,14 +944,7 @@ func SanitizeGeminiRequestThoughtSignatures(
 				func(partIndex, part gjson.Result) bool {
 					partJSON := []byte(part.Raw)
 					rawSignature, hasSignature := geminiPartThoughtSignature(part)
-					if preserveEmpty &&
-						part.Get("thought").Bool() &&
-						hasSignature &&
-						strings.TrimSpace(rawSignature) == "" {
-						partItems = append(partItems, partJSON)
-						return true
-					}
-					if part.Get("functionResponse").Exists() {
+					if geminiFunctionResponsePart(part) {
 						if hasSignature {
 							partJSON = deleteGeminiPartThoughtSignatureFields(partJSON)
 							partsChanged = true
@@ -967,7 +961,8 @@ func SanitizeGeminiRequestThoughtSignatures(
 						partItems = append(partItems, partJSON)
 						return true
 					}
-					if !isModelTurn {
+					if !isModelTurn || preserveEmpty && part.Get("thought").Bool() && hasSignature &&
+						strings.TrimSpace(rawSignature) == "" {
 						partItems = append(partItems, partJSON)
 						return true
 					}
@@ -1065,6 +1060,44 @@ func SanitizeGeminiRequestThoughtSignatures(
 	return updated
 }
 
+func geminiFunctionResponsePart(part gjson.Result) bool {
+	return part.Get("functionResponse").Exists() || part.Get("function_response").Exists()
+}
+
+func stripEmptyGeminiSystemParts(payload []byte, contentsPath string) []byte {
+	prefix := ""
+	if contentsPath == "request.contents" {
+		prefix = "request."
+	} else if contentsPath != "contents" {
+		return payload
+	}
+	for _, field := range []string{"systemInstruction", "system_instruction"} {
+		instruction := prefix + field
+		path := instruction + ".parts"
+		parts := util.GetGJSONBytesNoCopy(payload, path)
+		if !parts.IsArray() {
+			continue
+		}
+		var kept [][]byte
+		removed := false
+		for _, part := range parts.Array() {
+			if part.IsObject() && len(part.Map()) == 0 {
+				removed = true
+				continue
+			}
+			kept = append(kept, []byte(part.Raw))
+		}
+		if removed {
+			if len(kept) == 0 {
+				payload, _ = sjson.DeleteBytes(payload, instruction)
+			} else {
+				payload, _ = sjson.SetRawBytes(payload, path, joinGeminiSignatureRawArray(kept))
+			}
+		}
+	}
+	return payload
+}
+
 func geminiContentsThoughtSignaturesNeedSanitize(contents gjson.Result) bool {
 	needsSanitize := false
 	contents.ForEach(
@@ -1078,7 +1111,7 @@ func geminiContentsThoughtSignaturesNeedSanitize(contents gjson.Result) bool {
 			parts.ForEach(
 				func(_, part gjson.Result) bool {
 					rawSignature, hasSignature := geminiPartThoughtSignature(part)
-					if part.Get("functionResponse").Exists() {
+					if geminiFunctionResponsePart(part) {
 						needsSanitize = hasSignature
 						return !needsSanitize
 					}
@@ -1137,10 +1170,14 @@ func validateGeminiThoughtSignatures(payload []byte, allowBypass bool) error {
 		isModelTurn := strings.EqualFold(strings.TrimSpace(content.Get("role").String()), "model")
 		firstFunctionCallSeen := false
 		for partIndex, part := range parts.Array() {
-			hasFunctionCall := part.Get("functionCall").Exists()
+			hasFunctionCall := part.Get("functionCall").Exists() || !allowBypass && part.Get("function_call").Exists()
 			isFirstFunctionCall := isModelTurn && hasFunctionCall && !firstFunctionCallSeen
-			if isModelTurn && hasFunctionCall {
-				firstFunctionCallSeen = true
+			if isModelTurn {
+				if hasFunctionCall {
+					firstFunctionCallSeen = true
+				} else if !allowBypass && !part.Get("thought").Bool() && !isGeminiServerToolPart(part) {
+					firstFunctionCallSeen = false
+				}
 			}
 			rawSignature, hasSignature := geminiPartThoughtSignature(part)
 			if !hasFunctionCall && !hasSignature {
@@ -1148,7 +1185,7 @@ func validateGeminiThoughtSignatures(payload []byte, allowBypass bool) error {
 			}
 			partPath := fmt.Sprintf("%s[%d].parts[%d]", contentsPath, contentIndex, partIndex)
 			rawSignature = strings.TrimSpace(rawSignature)
-			if part.Get("functionResponse").Exists() && hasSignature {
+			if geminiFunctionResponsePart(part) && hasSignature {
 				return fmt.Errorf("%s: functionResponse must not carry thoughtSignature", partPath)
 			}
 			if rawSignature == "" {
@@ -1339,6 +1376,8 @@ var geminiPartThoughtSignaturePaths = []string{
 	"functionCall.thought_signature",
 	"functionResponse.thoughtSignature",
 	"functionResponse.thought_signature",
+	"function_response.thoughtSignature",
+	"function_response.thought_signature",
 	"extra_content.google.thought_signature",
 }
 

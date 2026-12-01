@@ -43,6 +43,12 @@ func WithRouterConfigurator(fn func(*gin.Engine, *handlers.BaseAPIHandler, *conf
 	return internalapi.WithRouterConfigurator(fn)
 }
 
+// WithPluginInterceptorHost installs a trusted embedder's inference interceptors.
+// Nil selects the built-in plugin interceptors.
+func WithPluginInterceptorHost(host handlers.PluginInterceptorHost) ServerOption {
+	return internalapi.WithPluginInterceptorHost(host)
+}
+
 // WithLocalManagementPassword stores a runtime-only management password accepted for localhost requests.
 // noinspection GoUnusedExportedFunction
 func WithLocalManagementPassword(password string) ServerOption {

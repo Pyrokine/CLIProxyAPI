@@ -237,6 +237,17 @@ func TestOriginalOverrideCredentialRejectionsAndSession(t *testing.T) {
 			},
 		},
 		{
+			"anthropic credit balance", "claude", "claude-opus-4-6", "aa-empty-balance", "bb-available-balance",
+			(&Error{HTTPStatus: http.StatusPaymentRequired, Message: "confirmed Anthropic credit balance rejection"}).
+				WithExecutionDisposition(
+					core.ExecutionDisposition{
+						DispatchPhase:  core.DispatchPhaseResponseStarted,
+						Outcome:        core.ExecutionOutcomeRejectedBeforeProcessing,
+						RetryDirective: core.RetryDirectiveNextAuth, EffectScope: core.StateEffectScopeCredential,
+					}, 0,
+				),
+		},
+		{
 			"rate limit with generic request error code", "openai-compatibility", "deepseek-v4-pro", "aa-failed-key",
 			"bb-valid-key", &Error{
 				HTTPStatus: 429,
@@ -254,7 +265,7 @@ func TestOriginalOverrideCredentialRejectionsAndSession(t *testing.T) {
 			},
 		},
 	} {
-		for _, kind := range []string{"execute", "stream"} {
+		for _, kind := range []string{"execute", "count", "stream"} {
 			t.Run(
 				test.name+"/"+kind, func(t *testing.T) {
 					manager := NewManager(nil, &FillFirstSelector{}, nil)
@@ -262,7 +273,7 @@ func TestOriginalOverrideCredentialRejectionsAndSession(t *testing.T) {
 					manager.SetRetryConfig(2, 30*time.Second, 0)
 					opts := core.Options{}
 					var affinity *SessionAffinitySelector
-					if test.name == "insufficient balance" {
+					if test.failure.HTTPStatus == http.StatusPaymentRequired {
 						affinity = NewSessionAffinitySelectorWithConfig(
 							SessionAffinityConfig{
 								Fallback: &RoundRobinSelector{}, TTL: time.Hour,
@@ -271,7 +282,7 @@ func TestOriginalOverrideCredentialRejectionsAndSession(t *testing.T) {
 						t.Cleanup(affinity.Stop)
 						manager.SetSelector(affinity)
 						opts.Metadata = map[string]any{
-							core.DerivedSessionIDMetadataKey: "deepseek-insufficient-balance",
+							core.DerivedSessionIDMetadataKey: "balance-rejection-session",
 						}
 					}
 					var calls []string
@@ -282,7 +293,7 @@ func TestOriginalOverrideCredentialRejectionsAndSession(t *testing.T) {
 						}
 						return core.Response{Payload: []byte(auth.ID)}, nil
 					}
-					executor := &requestScopedTestExecutor{provider: test.provider, execute: attempt}
+					executor := &requestScopedTestExecutor{provider: test.provider, execute: attempt, count: attempt}
 					executor.stream = func(auth *Auth) (*core.StreamResult, error) {
 						response, err := attempt(auth)
 						chunks := make(chan core.StreamChunk, 1)
@@ -322,7 +333,11 @@ func TestOriginalOverrideCredentialRejectionsAndSession(t *testing.T) {
 							}
 						} else {
 							var response core.Response
-							response, err = manager.Execute(
+							execute := manager.Execute
+							if kind == "count" {
+								execute = manager.ExecuteCount
+							}
+							response, err = execute(
 								t.Context(), []string{test.provider}, core.Request{Model: test.model}, opts,
 							)
 							payload = response.Payload
@@ -338,13 +353,13 @@ func TestOriginalOverrideCredentialRejectionsAndSession(t *testing.T) {
 					if blocked, _, _ := isAuthBlockedForModel(failed, test.model, time.Now()); !blocked {
 						t.Fatal("rejected credential or model remained selectable")
 					}
-					if test.name == "insufficient balance" {
+					if test.failure.HTTPStatus == http.StatusPaymentRequired {
 						if failed.NextRetryAfter.Before(before.Add(29*time.Minute)) ||
 							failed.NextRetryAfter.After(before.Add(31*time.Minute)) {
 							t.Fatalf("credential balance cooldown=%v", failed.NextRetryAfter)
 						}
 						if id, _ := affinity.LookupAffinity(
-							test.provider, test.model, "deepseek-insufficient-balance",
+							test.provider, test.model, "balance-rejection-session",
 						); id != test.second {
 							t.Fatalf("rebound session credential=%q", id)
 						}
@@ -352,6 +367,52 @@ func TestOriginalOverrideCredentialRejectionsAndSession(t *testing.T) {
 				},
 			)
 		}
+	}
+}
+
+func TestClaudeBalanceHandlingKeepsOtherFailuresTerminal(t *testing.T) {
+	credential := &Auth{ID: "synthetic", Provider: "claude"}
+	for _, tc := range []struct {
+		name string
+		err  *Error
+	}{
+		{"plain request error", &Error{HTTPStatus: http.StatusBadRequest, Message: "invalid input"}},
+		{
+			"request-scoped forbidden", (&Error{HTTPStatus: http.StatusForbidden, Message: "request forbidden"}).
+				WithExecutionDisposition(
+					core.ExecutionDisposition{
+						DispatchPhase:  core.DispatchPhaseResponseStarted,
+						Outcome:        core.ExecutionOutcomeRejectedBeforeProcessing,
+						RetryDirective: core.RetryDirectiveNoRetry, EffectScope: core.StateEffectScopeRequest,
+					}, 0,
+				),
+		},
+		{
+			"content policy",
+			&Error{HTTPStatus: http.StatusForbidden, Message: `{"error":{"code":"content_policy_violation"}}`},
+		},
+		{
+			"already delivered",
+			(&Error{HTTPStatus: http.StatusPaymentRequired, Message: "balance error after delivery"}).
+				WithExecutionDisposition(
+					core.ExecutionDisposition{
+						DispatchPhase:  core.DispatchPhaseDownstreamCommitted,
+						Outcome:        core.ExecutionOutcomeRejectedBeforeProcessing,
+						RetryDirective: core.RetryDirectiveNextAuth, EffectScope: core.StateEffectScopeCredential,
+					}, 0,
+				),
+		},
+	} {
+		t.Run(
+			tc.name, func(t *testing.T) {
+				result := executionResult(
+					credential, credential.Provider, "synthetic", tc.err, core.DispatchPhaseMaybeSent,
+				)
+				if retryDirectiveAllowsRedispatch(result.Disposition) {
+					t.Fatalf("unrelated failure unexpectedly allowed retry: %+v", result.Disposition)
+				}
+			},
+		)
 	}
 }
 

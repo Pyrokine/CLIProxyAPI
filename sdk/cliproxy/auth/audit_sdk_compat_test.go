@@ -149,12 +149,13 @@ func TestAuditCreditsCandidatesUseCredentialExecutorAndHomeGate(t *testing.T) {
 	manager.auths[credential.ID] = credential
 	manager.mu.Unlock()
 	key := schedulerTestExecutor{}.Identifier()
-	candidates := manager.findAllAntigravityCreditsCandidateAuths("claude-synthetic", executor.Options{})
+	candidates := manager.findAllAntigravityCreditsCandidateAuths(t.Context(), "claude-synthetic", executor.Options{})
 	if len(candidates) != 1 || candidates[0].executor.Identifier() != key {
 		t.Fatalf("candidates=%+v", candidates)
 	}
 	manager.SetConfig(&config.Config{Home: config.HomeConfig{Enabled: true}})
 	if candidates := manager.findAllAntigravityCreditsCandidateAuths(
+		t.Context(),
 		"claude-synthetic", executor.Options{},
 	); len(candidates) != 0 {
 		t.Fatal("Home used local credits fallback")

@@ -44,6 +44,8 @@ type ModelExecutionRequest struct {
 	Query                   url.Values
 	Alt                     string
 	SkipInterceptorPluginID string
+	// CallerScope is assigned by the plugin host after it verifies a nested call.
+	CallerScope string
 	// SkipRouterPluginID 兼容旧调用，显式 SkipInterceptorPluginID 优先
 	SkipRouterPluginID string
 	ForcedProvider     string
@@ -92,6 +94,7 @@ func (e *ModelExecutionStreamError) Error() string {
 
 type forcedModelProviderContextKey struct{}
 type modelExecutionPathContextKey struct{}
+type pluginCallerScopeContextKey struct{}
 type protocolAuthSelectionModelContextKey struct{}
 
 func withModelExecutionPath(ctx context.Context, path string) context.Context {
@@ -139,6 +142,9 @@ func (h *BaseAPIHandler) ExecuteModel(ctx context.Context, req ModelExecutionReq
 	}
 	ctx = coreexecutor.WithoutStreamDeliveryAcknowledgement(ctx)
 	ctx = coreusage.WithoutStreamDelivery(ctx)
+	if scope := strings.TrimSpace(req.CallerScope); scope != "" {
+		ctx = context.WithValue(ctx, pluginCallerScopeContextKey{}, scope)
+	}
 	ctx = withModelExecutionPath(ctx, path)
 	ctx = withForcedModelProvider(ctx, req.ForcedProvider)
 	ctx = WithPinnedAuthID(ctx, req.AuthID)
@@ -181,6 +187,9 @@ func (h *BaseAPIHandler) ExecuteModelStream(ctx context.Context, req ModelExecut
 	}
 	ctx = coreexecutor.WithoutStreamDeliveryAcknowledgement(ctx)
 	ctx = coreusage.WithoutStreamDelivery(ctx)
+	if scope := strings.TrimSpace(req.CallerScope); scope != "" {
+		ctx = context.WithValue(ctx, pluginCallerScopeContextKey{}, scope)
+	}
 	ctx = withModelExecutionPath(ctx, path)
 	ctx = withForcedModelProvider(ctx, req.ForcedProvider)
 	ctx = WithPinnedAuthID(ctx, req.AuthID)

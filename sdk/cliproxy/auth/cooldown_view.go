@@ -195,6 +195,8 @@ func cooldownErrorReason(err *Error) string {
 		return "cloudflare_challenge"
 	case isInvalidGrantResultError(err):
 		return "invalid_grant"
+	case isModelCapacityError(err):
+		return "transient_rate_limit"
 	}
 	switch statusCodeFromResult(err) {
 	case 401:

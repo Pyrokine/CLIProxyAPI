@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -343,6 +344,170 @@ func TestBuildHTTPTransportSOCKS5hProxy(t *testing.T) {
 	}
 	if transport.Proxy != nil {
 		t.Fatal("SOCKS transport must not use http.ProxyURL")
+	}
+}
+
+func TestSOCKSTransportCancellationAndReuse(t *testing.T) {
+	for _, scheme := range []string{"socks5", "socks5h"} {
+		t.Run(
+			scheme, func(t *testing.T) {
+				listener, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(
+					func() {
+						if err := listener.Close(); err != nil {
+							t.Errorf("close SOCKS listener: %v", err)
+						}
+					},
+				)
+				deadline := time.Now().Add(5 * time.Second)
+				if err := listener.SetDeadline(deadline); err != nil {
+					t.Fatal(err)
+				}
+				transport, _, err := BuildHTTPTransport(scheme + "://" + listener.Addr().String())
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer transport.CloseIdleConnections()
+				client := &http.Client{Transport: transport, Timeout: 5 * time.Second}
+				dialCtx, stop := context.WithDeadline(t.Context(), deadline)
+				defer stop()
+				const host = "localhost"
+				target := fmt.Sprintf("%s:%d", host, listener.Addr().(*net.TCPAddr).Port)
+				acceptGreeting := func() net.Conn {
+					t.Helper()
+					peer, err := listener.Accept()
+					if err != nil {
+						t.Fatal(err)
+					}
+					t.Cleanup(func() { _ = peer.Close() })
+					if err := peer.SetDeadline(deadline); err != nil {
+						t.Fatal(err)
+					}
+					var greeting [3]byte
+					if _, err := io.ReadFull(peer, greeting[:]); err != nil || greeting != [3]byte{5, 1, 0} {
+						t.Fatalf("SOCKS greeting = %v, error = %v", greeting, err)
+					}
+					return peer
+				}
+				assertClosed := func(peer net.Conn) {
+					t.Helper()
+					var b [1]byte
+					if _, err := peer.Read(b[:]); !errors.Is(err, io.EOF) && !errors.Is(err, syscall.ECONNRESET) {
+						t.Fatalf("proxy connection read = %v, want peer close", err)
+					}
+				}
+				cause := errors.New("synthetic dial cancellation")
+				canceled, cancel := context.WithCancelCause(dialCtx)
+				defer cancel(nil)
+				dial := func(ctx context.Context) <-chan error {
+					result := make(chan error, 1)
+					go func() {
+						conn, err := transport.DialContext(ctx, "tcp", target)
+						if conn != nil {
+							_ = conn.Close()
+						}
+						result <- err
+					}()
+					return result
+				}
+				dialResult := dial(canceled)
+				peer := acceptGreeting()
+				cancel(cause)
+				select {
+				case err := <-dialResult:
+					var opErr *net.OpError
+					if !errors.Is(err, context.Canceled) || !errors.Is(err, cause) || !errors.As(err, &opErr) {
+						t.Fatalf("dial error = %v, want cancellation and original dial causes", err)
+					}
+				case <-dialCtx.Done():
+					t.Fatal("canceled SOCKS dial did not return")
+				}
+				assertClosed(peer)
+				timed, expire := context.WithTimeout(dialCtx, 350*time.Millisecond)
+				defer expire()
+				dialResult = dial(timed)
+				peer = acceptGreeting()
+				select {
+				case err := <-dialResult:
+					var netErr net.Error
+					if !errors.Is(err, context.DeadlineExceeded) && (!errors.As(err, &netErr) || !netErr.Timeout()) {
+						t.Fatalf("stalled SOCKS dial error = %v, want deadline exceeded", err)
+					}
+				case <-dialCtx.Done():
+					t.Fatal("SOCKS dial did not honor deadline")
+				}
+				assertClosed(peer)
+				<-timed.Done()
+				if err := <-dial(timed); !errors.Is(err, context.DeadlineExceeded) {
+					t.Fatalf("dial with expired context = %v", err)
+				}
+
+				requestResult := make(chan error, 1)
+				requestCtx, cancelRequest := context.WithCancelCause(dialCtx)
+				defer cancelRequest(nil)
+				go func() {
+					req, err := http.NewRequestWithContext(requestCtx, http.MethodGet, "http://"+target, nil)
+					if err != nil {
+						requestResult <- err
+						return
+					}
+					resp, err := client.Do(req)
+					if resp != nil {
+						_ = resp.Body.Close()
+					}
+					requestResult <- err
+				}()
+				peer = acceptGreeting()
+				cancelRequest(cause)
+				if err := <-requestResult; !errors.Is(err, cause) {
+					t.Fatalf("request error = %v, want request cancellation cause", err)
+				}
+				// net/http can reuse an in-flight dial; closing idle connections also cancels an abandoned dial.
+				transport.CloseIdleConnections()
+				assertClosed(peer)
+
+				healthy := make(chan string, 1)
+				go func() {
+					resp, err := client.Get("http://" + target + "/health")
+					if err != nil {
+						healthy <- err.Error()
+						return
+					}
+					body, err := io.ReadAll(resp.Body)
+					if err := errors.Join(err, resp.Body.Close()); err != nil {
+						healthy <- err.Error()
+						return
+					}
+					healthy <- string(body)
+				}()
+				peer = acceptGreeting()
+				if _, err := peer.Write([]byte{5, 0}); err != nil {
+					t.Fatal(err)
+				}
+				connect := make([]byte, 7+len(host))
+				if _, err := io.ReadFull(
+					peer, connect,
+				); err != nil || connect[3] != 3 || string(connect[5:len(connect)-2]) != host {
+					t.Fatalf("SOCKS connect request = %v, error = %v", connect, err)
+				}
+				if _, err := peer.Write([]byte{5, 0, 0, 1, 127, 0, 0, 1, 0, 0}); err != nil {
+					t.Fatal(err)
+				}
+				req, err := http.ReadRequest(bufio.NewReader(peer))
+				if err != nil || req.URL.Path != "/health" {
+					t.Fatalf("HTTP through SOCKS: request=%v error=%v", req, err)
+				}
+				if _, err := io.WriteString(peer, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"); err != nil {
+					t.Fatal(err)
+				}
+				if result := <-healthy; result != "ok" {
+					t.Fatalf("request after cancellation = %q", result)
+				}
+			},
+		)
 	}
 }
 

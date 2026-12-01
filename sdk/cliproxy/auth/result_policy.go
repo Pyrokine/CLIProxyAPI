@@ -34,6 +34,7 @@ type resultGenerationSnapshot struct {
 	credentialGeneration      uint64
 	accessTokenSHA256         string
 	credentialStateGeneration uint64
+	exactModelKey             string
 	exactModelStateGeneration uint64
 	quotaFamilyGeneration     uint64
 }
@@ -50,6 +51,7 @@ func captureResultGenerationSnapshot(auth *Auth, model string) resultGenerationS
 		credentialGeneration:      auth.credentialGeneration,
 		accessTokenSHA256:         AccessTokenSHA256(auth),
 		credentialStateGeneration: normalizedStateGeneration(auth.StateGeneration),
+		exactModelKey:             model,
 		exactModelStateGeneration: stateGenerationForDisposition(
 			auth,
 			model,
@@ -143,7 +145,7 @@ func (snapshot resultGenerationSnapshot) apply(
 		disposition.EffectKey = ""
 		return disposition, 0, true
 	case cliproxyexecutor.StateEffectScopeExactModel:
-		disposition.EffectKey = canonicalModelKey(result.Model)
+		disposition.EffectKey = snapshot.exactModelKey
 		return disposition, snapshot.exactModelStateGeneration, true
 	case cliproxyexecutor.StateEffectScopeQuotaFamily:
 		disposition.EffectKey = snapshot.quotaFamily

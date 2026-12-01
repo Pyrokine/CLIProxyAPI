@@ -5,6 +5,7 @@ package cliproxy
 
 import (
 	"context"
+	"errors"
 
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/redisqueue"
 	coreauth "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/auth"
@@ -94,6 +95,9 @@ type AuthUpdate struct {
 	ID                string
 	Auth              *coreauth.Auth
 	AllowAuthRecreate bool
+	fileDeletePath    string
+	fileRemoved       bool
+	fileReread        bool
 	revision          uint64
 }
 
@@ -156,6 +160,23 @@ type WatcherWrapper struct {
 	setUpdateQueue               func(queue chan<- AuthUpdate)
 	dispatchRuntimeUpdate        func(update AuthUpdate) bool
 	dispatchPersistedAuthWithRev func(update *AuthUpdate) (bool, uint64)
+	fileRemovalCheck             func(context.Context, string, string, bool) (
+		func(context.Context) (bool, error),
+		error,
+	)
+	retainFileAuth      func(AuthUpdate, *coreauth.Auth)
+	rereadDiscardedAuth func(context.Context, AuthUpdate)
+}
+
+func (w *WatcherWrapper) checkFileRemoval(
+	ctx context.Context,
+	path, id string,
+	wholeFile bool,
+) (func(context.Context) (bool, error), error) {
+	if w == nil || w.fileRemovalCheck == nil {
+		return nil, errors.New("watcher file snapshot is unavailable")
+	}
+	return w.fileRemovalCheck(ctx, path, id, wholeFile)
 }
 
 // Start proxies to the underlying watcher Start implementation.

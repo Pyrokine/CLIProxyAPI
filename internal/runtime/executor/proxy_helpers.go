@@ -13,6 +13,7 @@ import (
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/util"
 	cliproxyauth "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/executor"
+	"github.com/Pyrokine/CLIProxyAPI/v6/sdk/httptransport"
 	"github.com/Pyrokine/CLIProxyAPI/v6/sdk/proxyutil"
 	log "github.com/sirupsen/logrus"
 )
@@ -93,26 +94,82 @@ func NewProxyAwareHTTPClient(
 		httpClient.Timeout = timeout
 	}
 
+	base, _ := http.DefaultTransport.(*http.Transport)
+	httpClient.Transport = proxyAwareHTTPTransport(ctx, cfg, auth, base)
+	if handshakeTimeout := cfg.TLSHandshakeTimeout(); httpClient.Transport == nil && base != nil &&
+		handshakeTimeout > 0 {
+		transport, err := standardTLSTransports.Get(
+			standardTLSTransportKey{base: base, timeout: handshakeTimeout},
+			func() (*http.Transport, error) { return withTLSHandshakeTimeout(base.Clone(), handshakeTimeout), nil },
+		)
+		if err != nil {
+			httpClient.Transport = proxyErrorTransport{err: err}
+		} else {
+			httpClient.Transport = transport
+		}
+	}
+	return httptransport.Decorate(ctx, httpClient)
+}
+
+type standardTLSTransportKey struct {
+	base    *http.Transport
+	timeout time.Duration
+}
+
+var standardTLSTransports = helps.NewTransportCache[standardTLSTransportKey](helps.DefaultTransportCacheCapacity)
+
+func proxyAwareHTTPTransport(
+	ctx context.Context, cfg *config.Config, auth *cliproxyauth.Auth, base *http.Transport,
+) http.RoundTripper {
 	proxyURL := effectiveProxyURL(ctx, cfg, auth)
-
-	// If we have a proxy URL configured, use either its transport or a rejecting transport.
+	handshakeTimeout := cfg.TLSHandshakeTimeout()
 	if proxyURL != "" {
-		httpClient.Transport = buildProxyTransport(proxyURL)
-		return httpClient
+		transport := credentialHTTPTransport(
+			cfg, auth, proxyURL, "standard", base,
+			func() (*http.Transport, error) {
+				built, _, err := proxyutil.BuildHTTPTransportWithTLSHandshakeTimeout(proxyURL, handshakeTimeout)
+				return built, err
+			},
+		)
+		if transport == nil {
+			return buildProxyTransport(proxyURL, handshakeTimeout)
+		}
+		return transport
 	}
-
-	// Priority 3: Use RoundTripper from context (typically from RoundTripperFor)
 	if rt, ok := util.RoundTripperValue(ctx).(http.RoundTripper); ok && rt != nil {
-		httpClient.Transport = rt
-		return httpClient
+		return rt
 	}
+	if base == nil {
+		return nil
+	}
+	return credentialHTTPTransport(
+		cfg, auth, "", "standard", base,
+		func() (*http.Transport, error) { return withTLSHandshakeTimeout(base.Clone(), handshakeTimeout), nil },
+	)
+}
 
-	return httpClient
+func withTLSHandshakeTimeout(transport *http.Transport, timeout time.Duration) *http.Transport {
+	if timeout > 0 {
+		transport.TLSHandshakeTimeout = timeout
+	}
+	return transport
+}
+
+func credentialHTTPTransport(
+	cfg *config.Config, auth *cliproxyauth.Auth, proxyURL, wire string, base *http.Transport,
+	build func() (*http.Transport, error),
+) http.RoundTripper {
+	transport, err := helps.CredentialPoolTransport(cfg, auth, proxyURL, wire, base, build)
+	if err != nil {
+		return proxyErrorTransport{err: err}
+	}
+	return transport
 }
 
 type devinTransportKey struct {
 	proxyURL      string
 	baseTransport *http.Transport
+	tlsTimeout    time.Duration
 }
 
 var devinTransports = helps.NewTransportCache[devinTransportKey](helps.DefaultTransportCacheCapacity)
@@ -125,7 +182,8 @@ func newDevinHTTPClient(
 	auth *cliproxyauth.Auth,
 	timeout time.Duration,
 ) *http.Client {
-	if ctx != nil && cliproxyexecutor.RequestProxyURL(ctx) == "" {
+	proxyURL := effectiveProxyURL(ctx, cfg, auth)
+	if ctx != nil && proxyURL == "" {
 		if roundTripper, ok := util.RoundTripperValue(ctx).(http.RoundTripper); ok && roundTripper != nil {
 			if transport, isTransport := roundTripper.(*http.Transport); isTransport {
 				key := devinTransportKey{baseTransport: transport}
@@ -137,44 +195,48 @@ func newDevinHTTPClient(
 					},
 				)
 				if err == nil {
-					return &http.Client{Transport: cloned, Timeout: timeout}
+					return httptransport.Decorate(ctx, &http.Client{Transport: cloned, Timeout: timeout})
 				}
 			}
-			return &http.Client{
-				Transport: devinNoGzipRoundTripper{base: roundTripper},
-				Timeout:   timeout,
-			}
+			return httptransport.Decorate(
+				ctx, &http.Client{
+					Transport: devinNoGzipRoundTripper{base: roundTripper},
+					Timeout:   timeout,
+				},
+			)
 		}
 	}
 
-	proxyURL := effectiveProxyURL(ctx, cfg, auth)
-
-	key := devinTransportKey{proxyURL: proxyURL}
+	key := devinTransportKey{proxyURL: proxyURL, tlsTimeout: cfg.TLSHandshakeTimeout()}
 	transport, err := devinTransports.Get(
 		key, func() (*http.Transport, error) {
 			if proxyURL != "" {
 				if errValidate := proxyutil.ValidateProxyURL(proxyURL); errValidate != nil {
 					return nil, errValidate
 				}
-				built, _, errBuild := proxyutil.BuildHTTPTransport(proxyURL)
+				built, _, errBuild := proxyutil.BuildHTTPTransportWithTLSHandshakeTimeout(proxyURL, key.tlsTimeout)
 				if errBuild != nil {
 					return nil, errBuild
 				}
 				built.DisableCompression = true
 				return built, nil
 			}
-			if defaultTransport, ok := http.DefaultTransport.(*http.Transport); ok {
-				cloned := defaultTransport.Clone()
-				cloned.DisableCompression = true
-				return cloned, nil
+			var built http.Transport
+			transport := &built
+			if defaultTransport, ok := http.DefaultTransport.(*http.Transport); ok && defaultTransport != nil {
+				transport = defaultTransport.Clone()
 			}
-			return &http.Transport{DisableCompression: true}, nil
+			transport.DisableCompression = true
+			return withTLSHandshakeTimeout(transport, key.tlsTimeout), nil
 		},
 	)
+	client := &http.Client{Timeout: timeout}
 	if err != nil {
-		return &http.Client{Transport: proxyErrorTransport{err: err}, Timeout: timeout}
+		client.Transport = proxyErrorTransport{err: err}
+	} else {
+		client.Transport = transport
 	}
-	return &http.Client{Transport: transport, Timeout: timeout}
+	return httptransport.Decorate(ctx, client)
 }
 
 type devinNoGzipRoundTripper struct {
@@ -183,6 +245,10 @@ type devinNoGzipRoundTripper struct {
 
 func (r devinNoGzipRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
 	if req.Header.Get("Accept-Encoding") == "" {
+		req = req.Clone(req.Context())
+		if req.Header == nil {
+			req.Header = make(http.Header)
+		}
 		req.Header.Set("Accept-Encoding", "identity")
 	}
 	return r.base.RoundTrip(req)
@@ -206,15 +272,16 @@ func effectiveProxyURL(ctx context.Context, cfg *config.Config, auth *cliproxyau
 //
 // Parameters:
 //   - proxyURL: The proxy URL string (e.g., "socks5://user:pass@host:port", "http://host:port")
+//   - tlsTimeout: An optional timeout for each TLS handshake
 //
 // Returns:
 //   - http.RoundTripper: A configured transport, or a rejecting transport if the proxy URL is invalid
-func buildProxyTransport(proxyURL string) http.RoundTripper {
+func buildProxyTransport(proxyURL string, tlsTimeout time.Duration) http.RoundTripper {
 	if errValidate := proxyutil.ValidateProxyURL(proxyURL); errValidate != nil {
 		log.Errorf("proxy URL rejected: %v", errValidate)
 		return proxyErrorTransport{err: errValidate}
 	}
-	transport, _, errBuild := proxyutil.BuildHTTPTransport(proxyURL)
+	transport, _, errBuild := proxyutil.BuildHTTPTransportWithTLSHandshakeTimeout(proxyURL, tlsTimeout)
 	if errBuild != nil {
 		log.Errorf("build proxy transport failed: %v", errBuild)
 		return proxyErrorTransport{err: errBuild}

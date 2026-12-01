@@ -52,7 +52,9 @@ func TestParseRetryAfterHeader(t *testing.T) {
 		{name: "delta seconds", value: "120", want: 2 * time.Minute},
 		{name: "http date", value: now.Add(90 * time.Second).Format(http.TimeFormat), want: 90 * time.Second},
 		{name: "negative", value: "-1", wantNil: true},
-		{name: "past date", value: now.Add(-time.Second).Format(http.TimeFormat), wantNil: true},
+		{name: "zero delay", value: "0"},
+		{name: "current date", value: now.Format(http.TimeFormat)},
+		{name: "past date", value: now.Add(-time.Second).Format(http.TimeFormat)},
 		{name: "invalid", value: "tomorrow", wantNil: true},
 		{name: "empty", value: "", wantNil: true},
 	}

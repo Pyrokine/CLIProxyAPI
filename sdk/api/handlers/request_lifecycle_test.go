@@ -1412,14 +1412,51 @@ func TestExecutionErrorMessagePreservesTerminationResponse(t *testing.T) {
 }
 
 type lifecycleUpstreamError struct {
-	body   []byte
-	direct bool
+	body    []byte
+	headers http.Header
+	direct  bool
 }
 
 func (e *lifecycleUpstreamError) Error() string        { return "synthetic diagnostic" }
 func (e *lifecycleUpstreamError) StatusCode() int      { return http.StatusUnauthorized }
 func (e *lifecycleUpstreamError) DirectResponse() bool { return e.direct }
 func (e *lifecycleUpstreamError) ResponseBody() []byte { return e.body }
+func (e *lifecycleUpstreamError) Headers() http.Header { return e.headers }
+
+func TestWrappedExecutionErrorRetainsAllowedHeaders(t *testing.T) {
+	for _, direct := range []bool{false, true} {
+		original := &lifecycleUpstreamError{
+			body: []byte(`{"error":"synthetic diagnostic"}`), direct: direct,
+			headers: http.Header{
+				"X-Request-Id": {"reply-1"},
+				"Content-Type": {"text/plain"},
+				"Set-Cookie":   {"test=value"},
+			},
+		}
+		msg := executionErrorMessage(fmt.Errorf("stream start: %w", original))
+		original.headers["X-Request-Id"][0] = "changed after capture"
+		for _, enabled := range []bool{false, true} {
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+			h := NewBaseAPIHandlers(&sdkconfig.SDKConfig{PassthroughHeaders: enabled}, nil)
+			if err := h.WriteErrorResponseWithError(c, msg); err != nil {
+				t.Fatal(err)
+			}
+			wantID := ""
+			if enabled {
+				wantID = "reply-1"
+			}
+			if rec.Code != http.StatusUnauthorized || rec.Header().Get("X-Request-Id") != wantID ||
+				rec.Header().Get("Set-Cookie") != "" || rec.Header().Get("Content-Type") != "application/json" {
+				t.Fatalf("direct=%v passthrough=%v: status=%d headers=%v", direct, enabled, rec.Code, rec.Header())
+			}
+			if direct && rec.Body.String() != string(original.body) {
+				t.Fatalf("direct upstream body changed: %q", rec.Body.String())
+			}
+		}
+	}
+}
 
 func TestExecutionErrorMessagePreservesUpstreamResponse(t *testing.T) {
 	for _, test := range []struct{ name, body, contentType string }{

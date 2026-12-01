@@ -59,8 +59,14 @@ func TestClientModelProjectionUsesRegisteredRouteIdentity(t *testing.T) {
 		t.Fatalf("base route projection = %#v, want independent clean state", base)
 	}
 	prefixed := clientModelProjectionForAuth(auth, "team/route-alias", now)
-	if !prefixed.Suspended || !prefixed.QuotaExceeded || prefixed.SuspendReason != "quota" {
-		t.Fatalf("prefixed route projection = %#v, want route-key quota state", prefixed)
+	if !prefixed.Suspended || !prefixed.QuotaExceeded || prefixed.SuspendReason != "quota" ||
+		!prefixed.SuspendUntil.Equal(future) {
+		t.Fatalf("prefixed route projection = %#v, want route-key quota state until %v", prefixed, future)
+	}
+	auth.Disabled = true
+	disabled := clientModelProjectionForAuth(auth, "team/route-alias", now)
+	if !disabled.Suspended || disabled.SuspendReason != "disabled" || !disabled.SuspendUntil.IsZero() {
+		t.Fatalf("disabled route projection = %#v, want indefinite suspension", disabled)
 	}
 
 	expiredCredentialQuota := clientModelProjectionForAuth(

@@ -2,6 +2,7 @@ package auth
 
 import (
 	"context"
+	"maps"
 	"net/http"
 	"strings"
 	"time"
@@ -65,6 +66,7 @@ func authSelectionEligibilityForRequest(ctx context.Context, opts cliproxyexecut
 	}
 	if state := retryRoundFromContext(ctx); state != nil {
 		eligibility.retryRound, eligibility.defaultRetry = state.round, state.defaultRetry
+		maps.Copy(eligibility.excluded, state.refused)
 	}
 	return eligibility
 }
@@ -187,11 +189,7 @@ func (m *Manager) rotateExecutionModelAliases(
 
 func (m *Manager) selectionModelForAuth(auth *Auth, routeModel string) string {
 	// 别名改变实际模型时使用目标状态，显式前缀键沿用原作用域
-	target := m.ResolveExecutionModel(auth, routeModel)
-	if canonicalModelKey(target) == canonicalModelKey(rewriteModelForAuth(routeModel, auth)) {
-		return routeModel
-	}
-	return target
+	return stateModelForExecution(auth, routeModel, m.ResolveExecutionModel(auth, routeModel))
 }
 
 func stateModelForExecution(auth *Auth, routeModel, upstreamModel string) string {
@@ -210,6 +208,9 @@ func (m *Manager) authSupportsRouteModel(auth *Auth, routeModel string) bool {
 	reg := registry.GetGlobalRegistry()
 	if reg.ClientSupportsModel(auth.ID, routeKey) {
 		return true
+	}
+	if routeKey != canonicalModelKey(routeModel) {
+		return false
 	}
 	target := canonicalModelKey(m.ResolveExecutionModel(auth, routeModel))
 	return target != "" && target != routeKey && reg.ClientSupportsModel(auth.ID, target)

@@ -130,20 +130,24 @@ func requestScopedHomeAuth(id, provider string, status int, action string) *Auth
 // noinspection GoDirectComparisonOfErrors
 func TestRequestScopedErrorActionsHomeExecution(t *testing.T) {
 	for _, test := range []struct {
-		name                  string
-		action                string
-		status                int
-		wantSuccess           bool
-		wantDispatch          int
-		forceCooldown         bool
-		explicitRequestScoped bool
+		name          string
+		action        string
+		status        int
+		wantSuccess   bool
+		wantDispatch  int
+		forceCooldown bool
+		reportedRetry cliproxyexecutor.RetryDirective
 	}{
 		{name: "stop", action: RequestScopedActionStop, wantDispatch: 1},
 		{name: "stop and cooldown", action: RequestScopedActionStopAndCooldown, wantDispatch: 1, forceCooldown: true},
 		{name: "continue", action: RequestScopedActionContinue, wantSuccess: true, wantDispatch: 2},
 		{
-			name: "continue explicit request-scoped error", action: RequestScopedActionContinue, wantSuccess: true,
-			wantDispatch: 2, explicitRequestScoped: true,
+			name: "continue with reported next auth", action: RequestScopedActionContinue, wantSuccess: true,
+			wantDispatch: 2, reportedRetry: cliproxyexecutor.RetryDirectiveNextAuth,
+		},
+		{
+			name: "continue preserves reported no retry", action: RequestScopedActionContinue,
+			wantDispatch: 1, reportedRetry: cliproxyexecutor.RetryDirectiveNoRetry,
 		},
 		{
 			name: "continue unknown outcome", action: RequestScopedActionContinue,
@@ -163,7 +167,7 @@ func TestRequestScopedErrorActionsHomeExecution(t *testing.T) {
 					status = http.StatusBadRequest
 				}
 				var upstream error = &requestScopedTestError{status: status, message: "matched"}
-				if test.explicitRequestScoped {
+				if test.reportedRetry != "" {
 					upstream = errorWithState(
 						&Error{
 							Code:       ErrorCodeRequestScoped,
@@ -172,11 +176,10 @@ func TestRequestScopedErrorActionsHomeExecution(t *testing.T) {
 						}, errorState{
 							DispatchPhase:  cliproxyexecutor.DispatchPhaseResponseStarted,
 							Outcome:        cliproxyexecutor.ExecutionOutcomeRejectedBeforeProcessing,
-							RetryDirective: cliproxyexecutor.RetryDirectiveNoRetry,
+							RetryDirective: test.reportedRetry,
 							EffectScope:    cliproxyexecutor.StateEffectScopeRequest,
 						},
 					)
-
 				}
 				executor := &requestScopedTestExecutor{provider: provider}
 				executor.execute = func(auth *Auth) (cliproxyexecutor.Response, error) {
@@ -275,17 +278,21 @@ func TestRequestScopedErrorHomeCountTokensForceCooldownOverridesNeutral404(t *te
 // noinspection GoDirectComparisonOfErrors
 func TestRequestScopedErrorHomeStreamBootstrap(t *testing.T) {
 	for _, test := range []struct {
-		name                  string
-		action                string
-		wantSuccess           bool
-		wantDispatch          int
-		explicitRequestScoped bool
+		name          string
+		action        string
+		wantSuccess   bool
+		wantDispatch  int
+		reportedRetry cliproxyexecutor.RetryDirective
 	}{
 		{name: "stop", action: RequestScopedActionStop, wantDispatch: 1},
 		{name: "continue", action: RequestScopedActionContinue, wantSuccess: true, wantDispatch: 2},
 		{
-			name: "continue explicit request-scoped error", action: RequestScopedActionContinue, wantSuccess: true,
-			wantDispatch: 2, explicitRequestScoped: true,
+			name: "continue with reported next auth", action: RequestScopedActionContinue, wantSuccess: true,
+			wantDispatch: 2, reportedRetry: cliproxyexecutor.RetryDirectiveNextAuth,
+		},
+		{
+			name: "continue preserves reported no retry", action: RequestScopedActionContinue,
+			wantDispatch: 1, reportedRetry: cliproxyexecutor.RetryDirectiveNoRetry,
 		},
 	} {
 		t.Run(
@@ -293,7 +300,7 @@ func TestRequestScopedErrorHomeStreamBootstrap(t *testing.T) {
 				const provider = "request-home-stream"
 				const model = "request-home-model"
 				var upstream error = &requestScopedTestError{status: http.StatusBadRequest, message: "matched"}
-				if test.explicitRequestScoped {
+				if test.reportedRetry != "" {
 					upstream = errorWithState(
 						&Error{
 							Code:       ErrorCodeRequestScoped,
@@ -302,11 +309,10 @@ func TestRequestScopedErrorHomeStreamBootstrap(t *testing.T) {
 						}, errorState{
 							DispatchPhase:  cliproxyexecutor.DispatchPhaseResponseStarted,
 							Outcome:        cliproxyexecutor.ExecutionOutcomeRejectedBeforeProcessing,
-							RetryDirective: cliproxyexecutor.RetryDirectiveNoRetry,
+							RetryDirective: test.reportedRetry,
 							EffectScope:    cliproxyexecutor.StateEffectScopeRequest,
 						},
 					)
-
 				}
 				executor := &requestScopedTestExecutor{provider: provider}
 				executor.stream = func(auth *Auth) (*cliproxyexecutor.StreamResult, error) {
@@ -353,8 +359,7 @@ func TestRequestScopedErrorHomeStreamBootstrap(t *testing.T) {
 						t.Fatalf("stream payload = %q, error = %v", payload, delivered)
 					}
 				} else {
-					var got *requestScopedTestError
-					if !errors.As(delivered, &got) || got != upstream || isRequestStopError(delivered) {
+					if !errors.Is(delivered, upstream) || isRequestStopError(delivered) {
 						t.Fatalf("stream error = %T/%v, want original without action marker", delivered, delivered)
 					}
 				}

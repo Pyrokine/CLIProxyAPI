@@ -39,6 +39,7 @@ import (
 	cliproxyexecutor "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/executor"
 	cliproxysession "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/session"
 	coreusage "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/usage"
+	"github.com/Pyrokine/CLIProxyAPI/v6/sdk/httptransport"
 	"github.com/Pyrokine/CLIProxyAPI/v6/sdk/proxyutil"
 	sdktranslator "github.com/Pyrokine/CLIProxyAPI/v6/sdk/translator"
 	"github.com/google/uuid"
@@ -172,9 +173,11 @@ const (
 )
 
 type antigravityPoolSettings struct {
-	shortMode           bool
 	idleConnTimeout     time.Duration
 	maxIdleConnsPerHost int
+	shortMode           bool
+	idleTimeoutExplicit bool
+	maxIdleExplicit     bool
 }
 
 func resolveAntigravityPoolSettings(cfg *config.Config) antigravityPoolSettings {
@@ -189,7 +192,8 @@ func resolveAntigravityPoolSettings(cfg *config.Config) antigravityPoolSettings 
 
 	pool := cfg.Antigravity.ConnectionPool
 	idleConnTimeout := antigravityDefaultIdleConnTimeout
-	if rawTimeout := strings.TrimSpace(pool.IdleConnTimeout); rawTimeout != "" {
+	rawTimeout := strings.TrimSpace(pool.IdleConnTimeout)
+	if rawTimeout != "" {
 		parsedTimeout, errParse := time.ParseDuration(rawTimeout)
 		if errParse != nil {
 			log.Warnf(
@@ -219,16 +223,34 @@ func resolveAntigravityPoolSettings(cfg *config.Config) antigravityPoolSettings 
 	return antigravityPoolSettings{
 		idleConnTimeout:     idleConnTimeout,
 		maxIdleConnsPerHost: maxIdleConnsPerHost,
+		idleTimeoutExplicit: rawTimeout != "",
+		maxIdleExplicit:     pool.MaxIdleConnsPerHost != nil && maxIdleConnsPerHost > 0,
 	}
 }
 
 type antigravityTransportKey struct {
-	credential          string
-	proxy               string
-	base                *http.Transport
-	shortMode           bool
-	idleConnTimeout     time.Duration
-	maxIdleConnsPerHost int
+	credential antigravityTransportCredential
+	proxy      string
+	base       *http.Transport
+	pool       antigravityPoolSettings
+	tlsTimeout time.Duration
+}
+
+type antigravityTransportCredential struct {
+	owner  string
+	marker string
+}
+
+func antigravityTransportCredentialOf(auth *cliproxyauth.Auth) antigravityTransportCredential {
+	credential := antigravityTransportCredential{owner: antigravityTransportScope(auth)}
+	if auth != nil {
+		if refresh := strings.TrimSpace(metaStringValue(auth.Metadata, "refresh_token")); refresh != "" {
+			credential.marker = antigravityCredentialScope("refresh:", refresh)
+		} else if access := strings.TrimSpace(metaStringValue(auth.Metadata, "access_token")); access != "" {
+			credential.marker = antigravityCredentialScope("token:", access)
+		}
+	}
+	return credential
 }
 
 // ResetAntigravityTransports closes all cached idle connections.
@@ -245,13 +267,13 @@ func CloseAntigravityAuthIdleTransports(auth *cliproxyauth.Auth) {
 	if auth == nil {
 		return
 	}
-	scope := antigravityTransportScope(auth)
-	if scope == "" || scope == antigravityAnonymousTransportScope {
+	credential := antigravityTransportCredentialOf(auth)
+	if credential.owner == antigravityAnonymousTransportScope {
 		return
 	}
 	antigravityTransports.CloseMatching(
 		func(key antigravityTransportKey) bool {
-			return key.credential == scope
+			return key.credential == credential
 		},
 	)
 }
@@ -301,19 +323,15 @@ func applyAntigravityPoolLimits(transport *http.Transport, configs ...*config.Co
 	if transport.MaxIdleConnsPerHost < 0 {
 		return
 	}
-	if transport.MaxIdleConnsPerHost < settings.maxIdleConnsPerHost {
+	if settings.maxIdleExplicit || transport.MaxIdleConnsPerHost < settings.maxIdleConnsPerHost {
 		transport.MaxIdleConnsPerHost = settings.maxIdleConnsPerHost
 	}
 	if transport.MaxIdleConns > 0 && transport.MaxIdleConns < transport.MaxIdleConnsPerHost {
 		transport.MaxIdleConns = transport.MaxIdleConnsPerHost
 	}
 
-	rawTimeout := ""
-	if cfg != nil {
-		rawTimeout = strings.TrimSpace(cfg.Antigravity.ConnectionPool.IdleConnTimeout)
-	}
 	switch {
-	case rawTimeout != "":
+	case settings.idleTimeoutExplicit:
 		transport.IdleConnTimeout = settings.idleConnTimeout
 	case transport.IdleConnTimeout == 0 || transport.IdleConnTimeout == 90*time.Second:
 		transport.IdleConnTimeout = settings.idleConnTimeout
@@ -326,7 +344,16 @@ func antigravityHTTP11Transport(
 	auth *cliproxyauth.Auth,
 	base *http.Transport,
 	configs ...*config.Config,
-) *http.Transport {
+) http.RoundTripper {
+	return antigravityHTTP11TransportWithTimeout(auth, base, 0, configs...)
+}
+
+func antigravityHTTP11TransportWithTimeout(
+	auth *cliproxyauth.Auth,
+	base *http.Transport,
+	tlsTimeout time.Duration,
+	configs ...*config.Config,
+) http.RoundTripper {
 	if base == nil {
 		return nil
 	}
@@ -334,22 +361,20 @@ func antigravityHTTP11Transport(
 	if len(configs) > 0 {
 		cfg = configs[0]
 	}
-	settings := resolveAntigravityPoolSettings(cfg)
 	key := antigravityTransportKey{
-		credential:          antigravityTransportScope(auth),
-		base:                base,
-		shortMode:           settings.shortMode,
-		idleConnTimeout:     settings.idleConnTimeout,
-		maxIdleConnsPerHost: settings.maxIdleConnsPerHost,
+		credential: antigravityTransportCredentialOf(auth),
+		base:       base,
+		pool:       resolveAntigravityPoolSettings(cfg),
+		tlsTimeout: tlsTimeout,
 	}
-	transport, errGet := antigravityTransports.Get(
-		key, func() (*http.Transport, error) {
-			return cloneTransportWithHTTP11(base, configs...), nil
-		},
-	)
+	build := func() (*http.Transport, error) {
+		return withTLSHandshakeTimeout(cloneTransportWithHTTP11(base, cfg), tlsTimeout), nil
+	}
+	transport, errGet := antigravityTransports.Get(key, build)
 	if errGet != nil {
 		log.Debugf("antigravity executor: cache HTTP/1.1 transport failed: %v", errGet)
-		return cloneTransportWithHTTP11(base, configs...)
+		unpooled, _ := build()
+		return unpooled
 	}
 	return transport
 }
@@ -358,7 +383,7 @@ func antigravityProxiedHTTP11Transport(
 	auth *cliproxyauth.Auth,
 	proxyURL string,
 	configs ...*config.Config,
-) *http.Transport {
+) *helps.CachedTransport {
 	proxyURL = strings.TrimSpace(proxyURL)
 	if proxyURL == "" {
 		return nil
@@ -367,17 +392,15 @@ func antigravityProxiedHTTP11Transport(
 	if len(configs) > 0 {
 		cfg = configs[0]
 	}
-	settings := resolveAntigravityPoolSettings(cfg)
 	key := antigravityTransportKey{
-		credential:          antigravityTransportScope(auth),
-		proxy:               proxyURL,
-		shortMode:           settings.shortMode,
-		idleConnTimeout:     settings.idleConnTimeout,
-		maxIdleConnsPerHost: settings.maxIdleConnsPerHost,
+		credential: antigravityTransportCredentialOf(auth),
+		proxy:      proxyURL,
+		pool:       resolveAntigravityPoolSettings(cfg),
+		tlsTimeout: cfg.TLSHandshakeTimeout(),
 	}
 	transport, errGet := antigravityTransports.Get(
 		key, func() (*http.Transport, error) {
-			base, _, errBuild := proxyutil.BuildHTTPTransport(proxyURL)
+			base, _, errBuild := proxyutil.BuildHTTPTransportWithTLSHandshakeTimeout(proxyURL, key.tlsTimeout)
 			if errBuild != nil {
 				return nil, errBuild
 			}
@@ -517,24 +540,25 @@ func newAntigravityHTTPClient(
 ) *http.Client {
 	if proxyURL := effectiveProxyURL(ctx, cfg, auth); proxyURL != "" {
 		if transport := antigravityProxiedHTTP11Transport(auth, proxyURL, cfg); transport != nil {
-			return &http.Client{Transport: transport, Timeout: timeout}
+			return httptransport.Decorate(ctx, &http.Client{Transport: transport, Timeout: timeout})
 		}
 	}
 
-	client := newProxyAwareHTTPClient(ctx, cfg, auth, timeout)
-	if client.Transport == nil {
-		client.Transport = antigravityHTTP11Transport(auth, antigravityBaseTransport, cfg)
-		return client
+	base, _ := http.DefaultTransport.(*http.Transport)
+	client := &http.Client{Transport: proxyAwareHTTPTransport(ctx, cfg, auth, base)}
+	if timeout > 0 {
+		client.Timeout = timeout
 	}
-	transport, ok := client.Transport.(*http.Transport)
-	if !ok {
-		return client
+	if transport, ok := client.Transport.(*http.Transport); ok || client.Transport == nil {
+		if transport == nil {
+			client.Transport = antigravityHTTP11TransportWithTimeout(
+				auth, antigravityBaseTransport, cfg.TLSHandshakeTimeout(), cfg,
+			)
+		} else {
+			client.Transport = antigravityHTTP11Transport(auth, transport, cfg)
+		}
 	}
-	if transport == nil {
-		transport = antigravityBaseTransport
-	}
-	client.Transport = antigravityHTTP11Transport(auth, transport, cfg)
-	return client
+	return httptransport.Decorate(ctx, client)
 }
 
 func validateAntigravityRequestSignatures(

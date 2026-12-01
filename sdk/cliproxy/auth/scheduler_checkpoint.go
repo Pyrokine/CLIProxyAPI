@@ -346,14 +346,7 @@ func (s *authScheduler) restoreStateLocked(state schedulerState, now time.Time) 
 		if shard.cursorStatesByPriority == nil {
 			shard.cursorStatesByPriority = make(map[int]readyBucketCursorState)
 		}
-		cursors = cloneReadyBucketCursorState(cursors)
-		shard.cursorStatesByPriority[key.priority] = cursors
-		bucket := shard.readyByPriority[key.priority]
-		if bucket == nil {
-			continue
-		}
-		restoreReadyViewCursors(&bucket.all, cursors.all)
-		restoreReadyViewCursors(&bucket.ws, cursors.ws)
+		shard.restoreReadyBucketCursorsLocked(key.priority, cloneReadyBucketCursorState(cursors))
 	}
 }
 

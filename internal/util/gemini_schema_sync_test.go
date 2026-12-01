@@ -1,6 +1,7 @@
 package util
 
 import (
+	"reflect"
 	"testing"
 
 	"github.com/tidwall/gjson"
@@ -132,6 +133,133 @@ func TestGeminiSchemaPreservesObjectPropertiesFromMixedUnions(t *testing.T) {
 				},
 			)
 		}
+	}
+}
+
+func TestGeminiSchemaModeSelectsLegacyTupleAndPlaceholderProjection(t *testing.T) {
+	const input = `{"type":"object","properties":{
+		"choice":{"anyOf":[{"type":"string"},{"type":"object","properties":{"name":{"type":"string"}},` +
+		`"required":["name"]}]},
+		"exclusive":{"oneOf":[{"type":"string"},{"type":"integer"}]},
+		"simultaneous":{"anyOf":[{"type":"string"},{"type":"integer"}],"oneOf":[{"type":"string",` +
+		`"pattern":"^a"},{"type":"integer","minimum":2}]},
+		"tuple":{"type":"array","items":[{"type":"integer"},{"type":"boolean"},{"type":"null"}]},
+		"prefix":{"type":["string","array"],"prefixItems":[{"type":"integer"}],"items":false},
+		"plain":{"type":"array"},
+		"empty":{"type":"OBJECT"},
+		"closed":{"type":"object","additionalProperties":false},
+		"authored":{"type":"object","properties":{"_":{"type":"string"}}}
+	}}`
+	for _, tc := range []struct {
+		name                      string
+		clean                     func(string) string
+		strict, tool, placeholder bool
+	}{
+		{"claude", CleanJSONSchemaForAntigravity, true, true, true},
+		{
+			"antigravity pro", func(raw string) string { return CleanJSONSchemaForAntigravityTool(raw, true) }, false,
+			true, true,
+		},
+		{
+			"antigravity ordinary", func(raw string) string { return CleanJSONSchemaForAntigravityTool(raw, false) },
+			false, true, false,
+		},
+		{"gemini tool", CleanJSONSchemaForGemini, false, true, false},
+		{"gemini response", CleanJSONSchemaForGeminiResponse, false, false, false},
+		{"antigravity response", CleanJSONSchemaForAntigravityResponse, false, false, false},
+	} {
+		t.Run(
+			tc.name, func(t *testing.T) {
+				result := gjson.Parse(tc.clean(input))
+				choice := result.Get("properties.choice")
+				if tc.strict &&
+					(choice.Get("anyOf").Exists() || choice.Get("properties.name.type").String() != "string") ||
+					!tc.strict && len(choice.Get("anyOf").Array()) != 2 {
+					t.Errorf("unexpected alternatives: %s", choice.Raw)
+				}
+				if !tc.strict && tc.name != "antigravity response" {
+					if exclusive := result.Get("properties.exclusive"); exclusive.Get("oneOf").Exists() ||
+						len(exclusive.Get("anyOf").Array()) != 2 {
+						t.Errorf("exclusive branches did not project to the legacy union: %s", exclusive.Raw)
+					}
+					if simultaneous := result.Get("properties.simultaneous"); simultaneous.Get("oneOf").Exists() ||
+						len(simultaneous.Get("anyOf").Array()) != 2 {
+						t.Errorf("conjunctive unions were combined as alternatives: %s", simultaneous.Raw)
+					}
+				}
+				tuple := result.Get("properties.tuple.items")
+				if !tuple.IsObject() || !tuple.Get("nullable").Bool() ||
+					tc.strict && tuple.Get("type").String() != "integer" ||
+					!tc.strict && len(tuple.Get("anyOf").Array()) != 2 {
+					t.Errorf("tuple did not project to supported items: %s", tuple.Raw)
+				}
+				if result.Get("properties.prefix.prefixItems").Exists() ||
+					result.Get("properties.prefix.items.type").String() != "integer" {
+					t.Errorf("prefix items did not project: %s", result.Get("properties.prefix").Raw)
+				}
+				if result.Get("properties.plain.items").Exists() != tc.tool ||
+					result.Get("properties.empty.properties.reason").Exists() != tc.placeholder {
+					t.Errorf("unexpected default or placeholder: %s", result.Raw)
+				}
+				if result.Get("properties.closed.properties.reason").Exists() ||
+					result.Get("properties.closed.required").Exists() ||
+					result.Get("properties.closed.additionalProperties").Type != gjson.False {
+					t.Errorf("closed object changed: %s", result.Get("properties.closed").Raw)
+				}
+				if again := tc.clean(result.Raw); again != result.Raw {
+					t.Errorf("second cleanup changed the projection: %s", again)
+				}
+				if result.Get("properties.authored.required").Exists() ||
+					result.Get("properties.authored.properties._.type").String() != "string" {
+					t.Errorf("authored underscore changed: %s", result.Get("properties.authored").Raw)
+				}
+			},
+		)
+	}
+	if got := CleanJSONSchemaForGeminiJSONSchema(input); got != input {
+		t.Errorf("native tuple and object contracts changed: %s", got)
+	}
+}
+
+func TestGeminiSchemaConvertsOnlyProtoNumbersInSchemaPositions(t *testing.T) {
+	const literal = (`{"$ref":"#/value","type":6,"minItems":"3","const":9007199254740993,` +
+		`"x-meta":{"type":5,"items":false}}`)
+	input := `{"type":6,"minProperties":"3","maxProperties":"9223372036854775807","example":` +
+		literal + `,"properties":{
+		"type":{"type":1,"minLength":"2","maxLength":"5.5"},
+		"items":{"type":5,"minItems":"1","maxItems":"9223372036854775808","items":{"type":3,"const":9007199254740993}},
+		"minItems":{"type":2,"minimum":0.1234567890123456789,"maximum":"5.125","enum":[1.234567890123456789e-10]},
+		"name.with\\slash|part":{"type":3,"const":10,"x-meta":true},
+		"x-meta":{"type":4}
+	}}`
+	wantLiteral, _ := decodeSchemaJSON(literal)
+	for _, clean := range []func(string) string{CleanJSONSchemaForGemini, CleanJSONSchemaForGeminiResponse} {
+		result := gjson.Parse(clean(input))
+		gotLiteral, ok := decodeSchemaJSON(result.Get("example").Raw)
+		if !ok || !reflect.DeepEqual(gotLiteral, wantLiteral) {
+			t.Errorf("literal values changed: %s", result.Get("example").Raw)
+		}
+		for path, want := range map[string]string{
+			"type": `"object"`, "minProperties": "3", "maxProperties": "9223372036854775807",
+			"properties.type.type": `"string"`, "properties.type.minLength": "2", "properties.type.maxLength": `"5.5"`,
+			"properties.items.minItems": "1", "properties.items.maxItems": `"9223372036854775808"`,
+			"properties.items.items.enum.0": `"9007199254740993"`,
+			"properties.minItems.minimum":   "0.1234567890123456789",
+			"properties.minItems.maximum":   `"5.125"`, "properties.minItems.enum.0": `"1.234567890123456789e-10"`,
+			`properties.name\.with\\slash\|part.enum.0`: `"10"`, "properties.x-meta.type": `"boolean"`,
+		} {
+			if got := result.Get(path).Raw; got != want {
+				t.Errorf("%s = %s, want %s: %s", path, got, want, result.Raw)
+			}
+		}
+		if result.Get(`properties.name\.with\\slash\|part.x-meta`).Exists() {
+			t.Errorf("unsupported extension survived at a schema location: %s", result.Raw)
+		}
+	}
+	const native = (`{"type":"object","properties":{"value":{"type":"number","const":0.1234567890123456789,` +
+		`"minimum":0,"examples":[`) + literal + `]}}}`
+	if got := CleanJSONSchemaForGeminiJSONSchema(native); got != native {
+		t.Errorf("native numeric and literal values changed: %s", got)
 	}
 }
 

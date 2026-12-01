@@ -1,6 +1,7 @@
 package thinking
 
 import (
+	"bytes"
 	"testing"
 
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/registry"
@@ -104,4 +105,71 @@ func TestIsSameProviderFamily(t *testing.T) {
 			},
 		)
 	}
+}
+
+func TestResolvedPluginApplierPreferredOverFormatAndBuiltin(t *testing.T) {
+	const owner = "test-selected-applier"
+	const missing = "test-no-applier"
+	const chosen = "test-provider-applier"
+	const format = "test-format-applier"
+	t.Cleanup(func() { UnregisterPluginProviders(owner) })
+	if !RegisterPluginProvider(owner, chosen, 10, testThinkingApplier(chosen)) || !RegisterPluginProvider(
+		owner, format, 10, testThinkingApplier(format),
+	) {
+		t.Fatal("register appliers")
+	}
+	for _, tc := range []struct{ provider, format, want string }{{chosen, format, chosen}, {missing, format, format}} {
+		actual, fromPlugin := getProviderApplier(tc.format, tc.provider)
+		if !fromPlugin || actual != testThinkingApplier(tc.want) {
+			t.Fatalf("got %v, want %s", actual, tc.want)
+		}
+	}
+}
+
+func TestGoogleThinkingFallbackStaysOnGeminiTargets(t *testing.T) {
+	body := []byte(`{"extra_body":{"google":{"thinkingConfig":{"thinkingLevel":"low"}}}}`)
+	if got := extractSourceConfig(body, "openai", "gemini"); got.Mode != ModeLevel || got.Level != levelLow {
+		t.Fatalf("Gemini fallback = %+v", got)
+	}
+	if got := extractSourceConfig(body, "openai", "kimi"); hasConfig(got) {
+		t.Fatalf("Google configuration applied to Kimi: %+v", got)
+	}
+	body = []byte(`{"reasoning_effort":"high","extra_body":{"google":{"thinkingConfig":{"thinkingLevel":"low"}}}}`)
+	if got := extractSourceConfig(body, "openai", "kimi"); got.Mode != ModeLevel || got.Level != LevelHigh {
+		t.Fatalf("Kimi lost the Chat effort: %+v", got)
+	}
+}
+
+func TestSelectedLegacyApplierPreservesInPlaceBytes(t *testing.T) {
+	const owner = "test-legacy-byte-applier"
+	t.Cleanup(func() { UnregisterPluginProviders(owner) })
+	if !RegisterPluginProvider(owner, owner, 10, legacyInPlaceApplier{}) {
+		t.Fatal("register byte applier")
+	}
+	info := &registry.ModelInfo{
+		ID: "fixture", Type: "codex", Thinking: &registry.ThinkingSupport{Levels: []string{"low", "high"}},
+	}
+	body := []byte(`{"reasoning":{"effort":"low"},"marker":"old","input":"hello"}`)
+	out, err := ApplyThinkingWithModelInfoAndSummary(
+		body, body, info.ID, "codex", "codex", owner, info, SummaryConfig{},
+	)
+	if err != nil || string(out) != `{"reasoning":{"effort":"low"},"marker":"new","input":"hello"}` {
+		t.Fatalf("legacy byte result = %s, %v", out, err)
+	}
+}
+
+type legacyInPlaceApplier struct{}
+
+func (legacyInPlaceApplier) Apply(body []byte, _ Config, _ *registry.ModelInfo) ([]byte, error) {
+	const old = `"marker":"old"`
+	if index := bytes.Index(body, []byte(old)); index >= 0 {
+		copy(body[index:], `"marker":"new"`)
+	}
+	return body, nil
+}
+
+type testThinkingApplier string
+
+func (a testThinkingApplier) Apply(body []byte, _ Config, _ *registry.ModelInfo) ([]byte, error) {
+	return body, nil
 }

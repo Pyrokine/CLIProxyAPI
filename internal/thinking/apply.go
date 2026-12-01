@@ -35,15 +35,17 @@ var (
 	pluginProviderAppliers = map[string]pluginProviderApplier{}
 )
 
-// getProviderApplier returns the ProviderApplier for the given provider name.
-// Returns nil if the provider is not registered.
-func getProviderApplier(provider string) ProviderApplier {
+// getProviderApplier prefers an applier registered for the selected route.
+func getProviderApplier(format, provider string) (applier ProviderApplier, fromPlugin bool) {
 	providerAppliersMu.RLock()
 	defer providerAppliersMu.RUnlock()
-	if applier := providerAppliers[provider]; applier != nil {
-		return applier
+	if selected := pluginProviderAppliers[provider].applier; selected != nil {
+		return selected, true
 	}
-	return pluginProviderAppliers[provider].applier
+	if selected := pluginProviderAppliers[format].applier; selected != nil {
+		return selected, true
+	}
+	return providerAppliers[format], false
 }
 
 // RegisterProvider registers a provider applier by name.
@@ -245,7 +247,7 @@ func applyThinking(
 	}
 	if !hasConfig(sourceConfig) && !updatesChanged && len(sourceBody) == 0 &&
 		fromFormat != providerFormat && !hasConfig(extractConfigForUsage(body, providerFormat)) {
-		sourceConfig = extractSourceConfig(body, fromFormat)
+		sourceConfig = extractSourceConfig(body, fromFormat, providerFormat)
 	}
 	if responsesTarget && !supportsUpdates {
 		var err error
@@ -256,7 +258,7 @@ func applyThinking(
 	}
 	nativeResponses := responsesTarget && responsesSource && supportsUpdates
 	// 2. Route check: Get provider applier
-	applier := getProviderApplier(providerFormat)
+	applier, fromPlugin := getProviderApplier(providerFormat, providerKey)
 	if applier == nil {
 		log.WithFields(
 			log.Fields{
@@ -268,6 +270,18 @@ func applyThinking(
 	if !suffixResult.HasSuffix && len(sourceBody) > 0 && responsesSource && !gjson.ValidBytes(body) &&
 		hasConfig(extractConfigurationUpdateConfig(sourceBody)) {
 		return body, nil
+	}
+	if nativeResponses {
+		skipBaseline := suffixResult.HasSuffix && hasConfig(
+			parseSuffixToConfig(
+				suffixResult.RawSuffix, providerFormat, model,
+			),
+		)
+		var err error
+		body, err = normalizeNativeResponsesEffort(body, modelInfo, applier, fromFormat, providerFormat, skipBaseline)
+		if err != nil {
+			return body, err
+		}
 	}
 	if nativeResponses && !suffixResult.HasSuffix {
 		if modelInfo != nil && log.IsLevelEnabled(log.DebugLevel) &&
@@ -291,7 +305,7 @@ func applyThinking(
 	// 3. Model capability check
 	// Unknown models are treated as user-defined so thinking config can still be applied.
 	// The upstream service is responsible for validating the configuration.
-	if IsUserDefinedModel(modelInfo) {
+	if modelInfo == nil || modelInfo.UserDefined {
 		return applyUserDefinedModel(
 			body,
 			modelInfo,
@@ -303,7 +317,6 @@ func applyThinking(
 			summaryConfig,
 		)
 	}
-	// noinspection GoMaybeNil — modelInfo != nil guaranteed: IsUserDefinedModel returns true for nil.
 	if modelInfo.Thinking == nil {
 		config := sourceConfig
 		if !hasConfig(config) {
@@ -350,7 +363,7 @@ func applyThinking(
 			config = extractKimiConfig(body)
 		}
 		if !hasConfig(config) && !nativeKimiThinking && !updatesChanged && modelInfoResolved && len(sourceBody) > 0 {
-			config = extractSourceConfig(sourceBody, fromFormat)
+			config = extractSourceConfig(sourceBody, fromFormat, providerFormat)
 		}
 		if !hasConfig(config) {
 			config = extractConfig(body, providerFormat)
@@ -422,8 +435,16 @@ func applyThinking(
 		config.Level = LevelNone
 	}
 
-	// 5. Validate and normalize configuration
-	validated, err := validateConfig(config, modelInfo, fromFormat, providerFormat, suffixResult.HasSuffix)
+	// Chat 只接受离散档位，模型目录仍保留原生协议的预算范围
+	validationModel := modelInfo
+	if providerFormat == "openai" && !fromPlugin && detectModelCapability(modelInfo) == capabilityHybrid {
+		levelSupport := *modelInfo.Thinking
+		levelSupport.Min, levelSupport.Max = 0, 0
+		levelModel := *modelInfo
+		levelModel.Thinking = &levelSupport
+		validationModel = &levelModel
+	}
+	validated, err := validateConfig(config, validationModel, fromFormat, providerFormat, suffixResult.HasSuffix)
 	if err != nil {
 		log.WithFields(
 			log.Fields{
@@ -466,6 +487,12 @@ func applyThinking(
 		return applied, err
 	}
 	if thinkingIsFullyDisabled(*validated) || nativeResponses {
+		return applied, nil
+	}
+	if providerFormat == "antigravity" && validated.Mode == ModeBudget &&
+		strings.Contains(strings.ToLower(modelInfo.ID), "claude") && !gjson.GetBytes(
+		applied, GeminiCLIPrefix,
+	).Exists() {
 		return applied, nil
 	}
 	return applySummaryConfigForProvider(
@@ -579,7 +606,7 @@ func applyUserDefinedModel(
 		), nil
 	}
 
-	applier := getProviderApplier(toFormat)
+	applier, _ := getProviderApplier(toFormat, providerKey)
 	if applier == nil {
 		log.WithFields(
 			log.Fields{
@@ -636,12 +663,21 @@ func normalizeUserDefinedConfig(config Config, toFormat string) Config {
 }
 
 // extractConfig extracts provider-specific thinking config from request body.
-func extractSourceConfig(body []byte, provider string) Config {
+func extractSourceConfig(body []byte, provider, target string) Config {
 	provider = strings.ToLower(strings.TrimSpace(provider))
 	if provider == "openai-response" {
 		provider = "codex"
 	}
-	return extractConfig(body, provider)
+	if provider == "claude" && target != "claude" {
+		return extractClaudeUsageConfig(body)
+	}
+	config := extractConfig(body, provider)
+	if provider == "openai" && !hasConfig(config) &&
+		(target == "gemini" || target == "antigravity" || target == "gemini-cli") {
+		translated := ApplyGoogleChatThinkingFallback([]byte(`{}`), body, GeminiDirectPrefix)
+		return extractGeminiConfig(translated, "gemini")
+	}
+	return config
 }
 
 func extractConfig(body []byte, provider string) Config {
@@ -733,6 +769,8 @@ func extractConfigForUsage(body []byte, provider string) Config {
 	switch strings.ToLower(strings.TrimSpace(provider)) {
 	case "codex", "xai", "openai-response":
 		return extractCodexUsageConfig(body)
+	case "claude":
+		return extractClaudeUsageConfig(body)
 	default:
 		return extractConfig(body, provider)
 	}
@@ -776,6 +814,30 @@ func reasoningEffortFromConfig(config Config) string {
 //
 // 显式禁用优先于其他字段，enabled 的预算优先于 effort
 // enabled 未给预算时保留显式 effort，未给 effort 时使用 ModeAuto
+func extractClaudeUsageConfig(body []byte) Config {
+	mode := gjson.GetBytes(body, "thinking.type").String()
+	if mode == "between_tools" {
+		return Config{Mode: ModeNone}
+	}
+	if config := extractClaudeConfig(body); hasConfig(config) {
+		return config
+	}
+	if mode == "" {
+		if effort := gjson.GetBytes(body, "output_config.effort"); effort.Type == gjson.String {
+			switch value := strings.ToLower(strings.TrimSpace(effort.String())); value {
+			case "none":
+				return Config{Mode: ModeNone}
+			case "auto":
+				return Config{Mode: ModeAuto, Budget: -1}
+			case "":
+			default:
+				return Config{Mode: ModeLevel, Level: Level(value)}
+			}
+		}
+	}
+	return Config{}
+}
+
 func extractClaudeConfig(body []byte) Config {
 	thinkingType := gjson.GetBytes(body, "thinking.type").String()
 	if thinkingType == "disabled" {
@@ -832,14 +894,20 @@ func extractGeminiConfig(body []byte, provider string) Config {
 		prefix = "request.generationConfig.thinkingConfig"
 	}
 
-	// Check thinkingLevel first (Gemini 3 format takes precedence)
-	level := gjson.GetBytes(body, prefix+".thinkingLevel")
-	if !level.Exists() {
-		// Google official Gemini Python SDK sends snake_case field names
-		level = gjson.GetBytes(body, prefix+".thinking_level")
+	config := extractGeminiThinkingFields(gjson.GetBytes(body, prefix))
+	if provider == "antigravity" && !hasConfig(config) {
+		return extractGeminiThinkingFields(gjson.GetBytes(body, "request.generationConfig.thinking_config"))
 	}
-	if level.Exists() {
-		value := level.String()
+	return config
+}
+
+func extractGeminiThinkingFields(node gjson.Result) Config {
+	// Check thinkingLevel first (Gemini 3 format takes precedence)
+	level := node.Get("thinkingLevel")
+	if !level.Exists() {
+		level = node.Get("thinking_level")
+	}
+	if value := strings.ToLower(strings.TrimSpace(level.String())); level.Type == gjson.String && value != "" {
 		switch value {
 		case "none":
 			return Config{Mode: ModeNone, Budget: 0}
@@ -851,12 +919,11 @@ func extractGeminiConfig(body []byte, provider string) Config {
 	}
 
 	// Check thinkingBudget (Gemini 2.5 format)
-	budget := gjson.GetBytes(body, prefix+".thinkingBudget")
+	budget := node.Get("thinkingBudget")
 	if !budget.Exists() {
-		// Google official Gemini Python SDK sends snake_case field names
-		budget = gjson.GetBytes(body, prefix+".thinking_budget")
+		budget = node.Get("thinking_budget")
 	}
-	if budget.Exists() {
+	if budget.Type == gjson.Number && !strings.ContainsAny(budget.Raw, ".eE") {
 		value := int(budget.Int())
 		switch value {
 		case 0:
@@ -880,12 +947,14 @@ func extractGeminiConfig(body []byte, provider string) Config {
 // The "none" value is treated specially to return ModeNone.
 func extractOpenAIConfig(body []byte) Config {
 	// Check reasoning_effort (OpenAI Chat Completions format)
-	if effort := gjson.GetBytes(body, "reasoning_effort"); effort.Exists() {
-		value := effort.String()
-		if value == "none" {
-			return Config{Mode: ModeNone, Budget: 0}
+	if effort := gjson.GetBytes(body, "reasoning_effort"); effort.Type == gjson.String {
+		switch value := strings.ToLower(strings.TrimSpace(effort.String())); value {
+		case "none":
+			return Config{Mode: ModeNone}
+		case "":
+		default:
+			return Config{Mode: ModeLevel, Level: Level(value)}
 		}
-		return Config{Mode: ModeLevel, Level: Level(value)}
 	}
 
 	return Config{}

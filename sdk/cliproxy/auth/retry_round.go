@@ -12,12 +12,81 @@ import (
 	cliproxyexecutor "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/executor"
 )
 
+type poolCooldownTerminalError struct {
+	cause      error
+	retryAfter time.Duration
+}
+
+func (e *poolCooldownTerminalError) Error() string       { return e.cause.Error() }
+func (e *poolCooldownTerminalError) Unwrap() error       { return e.cause }
+func (*poolCooldownTerminalError) IsModelCooldown() bool { return true }
+
+func (e *poolCooldownTerminalError) RetryAfter() *time.Duration {
+	wait := e.retryAfter
+	return &wait
+}
+
+func isModelCapacityError(err error) bool {
+	if statusCodeFromError(err) != http.StatusTooManyRequests {
+		return false
+	}
+	if authErr, ok := errors.AsType[*Error](err); ok && authErr != nil && authErr.executionState().TransientRateLimit {
+		return true
+	}
+	var marker interface{ IsModelCapacityError() bool }
+	return errors.As(err, &marker) && marker.IsModelCapacityError()
+}
+
+func (m *Manager) annotatePoolCooldownTerminalError(
+	ctx context.Context, opts cliproxyexecutor.Options, providers []string, model string, err error,
+) error {
+	if m.HomeEnabled() || statusCodeFromError(err) != http.StatusTooManyRequests ||
+		isRequestStopError(err) || isRequestScopedError(err) || isRequestInvalidError(err) {
+		return err
+	}
+	var cooldown interface{ IsModelCooldown() bool }
+	if errors.As(err, &cooldown) && cooldown.IsModelCooldown() {
+		return err
+	}
+	if !retryDirectiveAllowsRedispatch(executionDispositionForError(err, cliproxyexecutor.DispatchPhaseMaybeSent)) {
+		return err
+	}
+	now := time.Now()
+	var earliest time.Time
+	ready, timed429 := false, false
+	m.visitCooldownCandidates(
+		ctx, opts, providers, model, func(auth *Auth, stateModel string) bool {
+			blocked, reason, next := isAuthBlockedForModel(auth, stateModel, now)
+			if !blocked {
+				ready = true
+				return false
+			}
+			if !next.After(now) {
+				return true
+			}
+			if earliest.IsZero() || next.Before(earliest) {
+				earliest = next
+			}
+			state, _ := findModelState(auth, stateModel)
+			timed429 = timed429 || reason == blockReasonCooldown ||
+				(state != nil &&
+					state.Unavailable && state.NextRetryAfter.Equal(next) && isModelCapacityError(state.LastError))
+			return true
+		},
+	)
+	if ready || !timed429 || earliest.IsZero() {
+		return err
+	}
+	return &poolCooldownTerminalError{cause: err, retryAfter: earliest.Sub(now)}
+}
+
 type retryRoundContextKey struct{}
 
 // retryRoundState belongs to one synchronous selection round, not an executor session.
 type retryRoundState struct {
 	round, defaultRetry, maxCredentials int
 	attempted                           map[string]struct{}
+	refused                             map[string]struct{}
 	homeLimit                           int
 	homeAuthority                       bool
 	homeWait                            time.Duration
@@ -38,6 +107,25 @@ func (s *retryRoundState) observeUpstreamError(err error, disposition cliproxyex
 	if s != nil && err != nil && disposition.DispatchPhase != cliproxyexecutor.DispatchPhaseNotSent {
 		s.upstreamErr = err
 	}
+}
+
+func canReselectAfterCredentialRefusal(opts cliproxyexecutor.Options, err error) bool {
+	termination, ok := errors.AsType[*cliproxyexecutor.RequestTerminatedError](err)
+	return ok && termination != nil && termination.CredentialOnly && pinnedAuthIDFromMetadata(opts.Metadata) == ""
+}
+
+func (s *retryRoundState) rememberCredentialRefusal(id string, err error) error {
+	if s == nil {
+		return err
+	}
+	if s.refused == nil {
+		s.refused = make(map[string]struct{})
+	}
+	s.refused[id] = struct{}{}
+	if s.upstreamErr != nil {
+		return s.upstreamErr
+	}
+	return err
 }
 
 func (s *retryRoundState) preferredError(err error) error {
@@ -153,6 +241,9 @@ func homeDispatchConstraints(ctx context.Context, opts cliproxyexecutor.Options)
 		for id := range state.attempted {
 			excluded[id] = struct{}{}
 		}
+		for id := range state.refused {
+			excluded[id] = struct{}{}
+		}
 	}
 	for id := range excluded {
 		constraints.ExcludedAuthIDs = append(constraints.ExcludedAuthIDs, id)
@@ -227,10 +318,7 @@ func retryRoundStateEligible(auth *Auth, model string, now time.Time) (time.Time
 	if auth.Unavailable && auth.NextRetryAfter.After(now) {
 		return next, eligible(auth.LastError, auth.Quota.Exceeded)
 	}
-	state := auth.ModelStates[model]
-	if state == nil {
-		state = auth.ModelStates[canonicalModelKey(model)]
-	}
+	state, _ := findModelState(auth, model)
 	if state != nil && state.Unavailable && state.NextRetryAfter.After(now) {
 		return next, eligible(state.LastError, state.Quota.Exceeded)
 	}

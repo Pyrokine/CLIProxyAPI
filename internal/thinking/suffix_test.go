@@ -2,6 +2,18 @@ package thinking
 
 import "testing"
 
+func TestHasThinkingSuffixDistinguishesModelAlias(t *testing.T) {
+	for model, want := range map[string]bool{
+		"fixture[1m](HIGH)": true, "fixture(0)": true, "fixture(2048)": true, "fixture(-1)": true,
+		"fixture(auto)":   true,
+		"fixture(locale)": false, "fixture()": false, "fixture(-2)": false, "fixture(1.5)": false, "fixture[1m]": false,
+	} {
+		if got := hasThinkingSuffix(model); got != want {
+			t.Errorf("hasThinkingSuffix(%q) = %t, want %t", model, got, want)
+		}
+	}
+}
+
 func TestParseSuffix_StripsTrailingContext1MTagWithoutThinkingSuffix(t *testing.T) {
 	tests := []struct {
 		name      string

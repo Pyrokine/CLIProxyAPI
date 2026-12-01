@@ -266,6 +266,58 @@ func TestResponsesPatchHistoryRequestContract(t *testing.T) {
 	}
 }
 
+func TestResponsesPatchClientSearchKeepsDeferredHistoryValidation(t *testing.T) {
+	request := []byte(`{
+		"tools":[{"type":"tool_search","execution":"client"},{"type":"namespace","name":"notes","tools":[
+			{"type":"custom","name":"apply_patch","defer_loading":true}
+		]}],
+		"input":[{"type":"custom_tool_call","call_id":"patch","name":"notes__apply_patch","input":"patch text"}]
+	}`)
+	for _, provider := range []Format{FormatGemini, FormatGeminiCLI, FormatAntigravity} {
+		t.Run(
+			provider.String(), func(t *testing.T) {
+				for _, discovered := range []bool{false, true} {
+					body := request
+					if discovered {
+						body, _ = sjson.SetRawBytes(
+							body, "input.-1",
+							[]byte(`{"type":"tool_search_output","execution":"client","call_id":"search",
+						"tools":[{"type":"namespace","name":"notes","tools":[{`+
+								`"type":"function","name":"apply_patch"}]}]}`),
+						)
+					}
+					got, err := prepareResponsesPatchRequest(FormatOpenAIResponse, provider, body)
+					if err != nil || gjson.GetBytes(got, "input.0.type").String() != "function_call" ||
+						gjson.Parse(
+							gjson.GetBytes(
+								got, "input.0.arguments",
+							).String(),
+						).Get("input").String() != "patch text" {
+						t.Fatalf("discovered=%t: patch history was not normalized: %s, %v", discovered, got, err)
+					}
+					invalid, _ := sjson.SetBytes(body, "input.0.input", 42)
+					if got, err := prepareResponsesPatchRequest(
+						FormatOpenAIResponse, provider, invalid,
+					); err == nil || got != nil {
+						t.Fatalf("discovered=%t: invalid patch history accepted: %s, %v", discovered, got, err)
+					}
+					if discovered {
+						response := []byte(
+							(`{"output":[{"type":"function_call","name":"apply_patch","namespace":"notes",` +
+								`"id":"fc_1","call_id":"ordinary","arguments":"{\"input\":42}"}]}`),
+						)
+						bridge, _, _ := prepareResponsesPatchResponse(provider, FormatOpenAIResponse, body, nil)
+						out := bridge.nonStream(response)
+						if gjson.GetBytes(out, "output.0.type").String() != "function_call" || bridge.err != nil {
+							t.Fatalf("discovered ordinary function lost its identity: %s, %v", out, bridge.err)
+						}
+					}
+				}
+			},
+		)
+	}
+}
+
 func TestResponsesPatchNativeAndOrdinaryRequestsUnchanged(t *testing.T) {
 	for _, from := range []Format{FormatCodex, FormatOpenAIResponse} {
 		var param any

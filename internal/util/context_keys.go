@@ -90,3 +90,23 @@ func WithRoundTripper(ctx context.Context, rt any) context.Context {
 func RoundTripperValue(ctx context.Context) any {
 	return ctx.Value(roundTripperContextKey{})
 }
+
+const XAIImageResponseFormatMetadataKey = "xai_image_response_format"
+
+type xaiImageRequestContextKey struct{}
+
+// XAIImageRequest preserves client field presence and the selected executor's final format.
+// The synchronous image handler reads ResponseFormat after execution returns.
+type XAIImageRequest struct {
+	OriginalRequest []byte
+	ResponseFormat  string
+}
+
+func WithXAIImageRequest(ctx context.Context, request *XAIImageRequest) context.Context {
+	return context.WithValue(ctx, xaiImageRequestContextKey{}, request)
+}
+
+func XAIImageRequestFromContext(ctx context.Context) *XAIImageRequest {
+	request, _ := ctx.Value(xaiImageRequestContextKey{}).(*XAIImageRequest)
+	return request
+}

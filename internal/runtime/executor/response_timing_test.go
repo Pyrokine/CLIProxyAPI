@@ -84,6 +84,24 @@ func TestResponseTokenEvents(t *testing.T) {
 			`{"type":"response.output_item.done","item":{"type":"message","arguments":"metadata"}}`, false,
 		},
 		{"responses empty item", `{"type":"response.output_item.done","item":{"type":"message","content":[]}}`, false},
+		{
+			"responses reasoning summary item",
+			`{"type":"response.output_item.done","item":{"type":"reasoning","summary":[{"text":"summary"}]}}`, true,
+		},
+		{
+			"responses reasoning content item",
+			`{"type":"response.output_item.done","item":{"type":"reasoning","content":[{"text":"thinking"}]}}`, true,
+		},
+		{
+			"responses empty reasoning item",
+			(`{"type":"response.output_item.done","item":{"type":"reasoning","summary":[{"text":7},{"text":" \n"}` +
+				`],"encrypted_content":"metadata"}}`),
+			false,
+		},
+		{
+			"responses reasoning announced",
+			`{"type":"response.output_item.added","item":{"type":"reasoning","summary":[]}}`, false,
+		},
 		{"responses completed", `{"type":"response.completed"}`, true},
 		{"responses failed", `{"type":"response.failed"}`, true},
 		{

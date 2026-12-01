@@ -164,21 +164,7 @@ func restoreReadyViewCursors(view *readyView, state readyViewCursorState) {
 	}
 	view.lastPickedAuth = state.lastPickedAuth
 	view.lastPickedParent = state.lastPickedParent
-	weights := scheduledWeightVector(view.flat)
-	view.weightedState.lastPicked = state.weightedState.lastPicked
-	if len(state.weightedState.current) > 0 && !weightsConfigChanged(state.weightedState.weights, weights) {
-		current := make(map[string]int64, len(view.flat))
-		for _, entry := range view.flat {
-			if entry == nil || entry.auth == nil {
-				continue
-			}
-			if value, ok := state.weightedState.current[entry.auth.ID]; ok {
-				current[entry.auth.ID] = value
-			}
-		}
-		view.weightedState.current = current
-		view.weightedState.weights = weights
-	}
+	view.weightedState = state.weightedState
 	view.quotaState = cloneQuotaAwareViewState(state.quotaState)
 	if len(view.children) == 0 || len(state.childLastPicked) == 0 {
 		return
@@ -192,16 +178,13 @@ func restoreReadyViewCursors(view *readyView, state readyViewCursorState) {
 }
 
 func cloneSmoothWeightedState(state smoothWeightedState) smoothWeightedState {
-	cloned := smoothWeightedState{lastPicked: state.lastPicked}
-	if len(state.current) > 0 {
-		cloned.current = make(map[string]int64, len(state.current))
-		maps.Copy(cloned.current, state.current)
+	return smoothWeightedState{
+		lastPicked:  state.lastPicked,
+		current:     maps.Clone(state.current),
+		weights:     maps.Clone(state.weights),
+		generations: maps.Clone(state.generations),
+		peak:        state.peak,
 	}
-	if len(state.weights) > 0 {
-		cloned.weights = make(map[string]int64, len(state.weights))
-		maps.Copy(cloned.weights, state.weights)
-	}
-	return cloned
 }
 
 func cloneReadyViewCursorState(state readyViewCursorState) readyViewCursorState {
@@ -309,7 +292,26 @@ func (s *authScheduler) setSelector(selector Selector) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.strategy = selectorStrategy(selector)
+	next := selectorStrategy(selector)
+	if next == schedulerStrategyWeightedRoundRobin && next == s.strategy {
+		return
+	}
+	if s.strategy == schedulerStrategyWeightedRoundRobin || next == schedulerStrategyWeightedRoundRobin {
+		for _, provider := range s.providers {
+			for _, shard := range provider.modelShards {
+				for _, bucket := range shard.readyByPriority {
+					bucket.all.weightedState.reset()
+					bucket.ws.weightedState.reset()
+				}
+				for priority, cursor := range shard.cursorStatesByPriority {
+					cursor.all.weightedState = smoothWeightedState{}
+					cursor.ws.weightedState = smoothWeightedState{}
+					shard.cursorStatesByPriority[priority] = cursor
+				}
+			}
+		}
+	}
+	s.strategy = next
 	clear(s.mixedCursors)
 	clear(s.mixedWeightedStates)
 	clear(s.mixedQuotaStates)
@@ -550,7 +552,7 @@ func (s *authScheduler) pickSingleWithPredicate(
 			},
 		)
 	}
-	predicate := func(entry *scheduledAuth) bool {
+	accountingPredicate := func(entry *scheduledAuth) bool {
 		if entry == nil || !entry.auth.allowsRelayOwner(clientIdentity) {
 			return false
 		}
@@ -558,23 +560,44 @@ func (s *authScheduler) pickSingleWithPredicate(
 			traceExclusion(entry, "weight_non_positive")
 			return false
 		}
-		if pinnedAuthID != "" && entry.auth.ID != pinnedAuthID {
-			traceExclusion(entry, "pinned_auth_mismatch")
-			return false
-		}
 		if requestPredicate != nil && !requestPredicate(entry.auth) {
 			traceExclusion(entry, "request_filter")
 			return false
 		}
-		if len(tried) > 0 {
-			if _, ok := tried[entry.auth.ID]; ok {
-				traceExclusion(entry, "already_tried")
-				return false
-			}
+		if _, used := tried[entry.auth.ID]; used {
+			traceExclusion(entry, "already_tried")
+			return false
 		}
 		return true
 	}
-	if strategy == schedulerStrategyQuotaAware {
+	predicate := func(entry *scheduledAuth) bool {
+		if pinnedAuthID != "" && entry != nil && entry.auth != nil && entry.auth.ID != pinnedAuthID {
+			traceExclusion(entry, "pinned_auth_mismatch")
+			return false
+		}
+		return accountingPredicate(entry)
+	}
+	if strategy == schedulerStrategyWeightedRoundRobin {
+		if priority, ready := shard.highestReadyPriorityLocked(preferWebsocket, predicate); ready {
+			var bound *Auth
+			if pinnedAuthID != "" {
+				bound = shard.entries[pinnedAuthID].auth
+			}
+			picked, err := s.pickWeightedLocked(
+				ctx, []string{providerKey}, modelKey, priority, accountingPredicate, bound, false,
+			)
+			if err != nil {
+				return nil, err
+			}
+			if picked != nil {
+				appendSchedulerSelection(
+					&traceEvents, opts, decision, picked, providerKey, model, strategy,
+					shard.routeDecisionSelectionRulesLocked(picked, preferWebsocket, strategy, true)...,
+				)
+				return picked, nil
+			}
+		}
+	} else if strategy == schedulerStrategyQuotaAware {
 		priority, okPriority := shard.highestReadyPriorityLocked(preferWebsocket, predicate)
 		if okPriority {
 			entries := shard.readyEntriesAtPriorityLocked(preferWebsocket, priority, predicate)
@@ -652,7 +675,6 @@ func (s *authScheduler) pickMixedWithPredicate(
 	}
 	pinnedAuthID := pinnedAuthIDFromMetadata(opts.Metadata)
 	clientIdentity := coreusage.APIKeyIdentityFromContext(ctx)
-	modelKey := canonicalModelKey(model)
 
 	var traceEvents []cliproxyexecutor.RouteTraceEvent
 	s.mu.Lock()
@@ -697,13 +719,14 @@ func (s *authScheduler) pickMixedWithPredicate(
 			)
 			return nil, "", &Error{Code: "auth_not_found", Message: "no auth available"}
 		}
-		shard := providerState.ensureModelLocked(modelKey, time.Now())
+		shard := providerState.ensureModelLocked(canonicalModelKey(model), time.Now())
 		shard.promoteExpiredLocked(time.Now())
 		decision.mergeShard(shard, model, clientIdentity)
 		appendScheduledStateExclusions(&traceEvents, opts, shard, providerKey, model, clientIdentity)
 		tracedExclusions := make(map[string]struct{})
 		traceExclusion := func(entry *scheduledAuth, reason string) {
-			if routeTraceCallback(opts.Metadata) == nil || entry == nil || !entry.auth.allowsRelayOwner(clientIdentity) {
+			if routeTraceCallback(opts.Metadata) == nil || entry == nil ||
+				!entry.auth.allowsRelayOwner(clientIdentity) {
 				return
 			}
 			key := entry.auth.ID + "\x00" + reason
@@ -741,7 +764,24 @@ func (s *authScheduler) pickMixedWithPredicate(
 			}
 			return !ok
 		}
-		if strategy == schedulerStrategyQuotaAware {
+		if strategy == schedulerStrategyWeightedRoundRobin {
+			if priority, ready := shard.highestReadyPriorityLocked(false, predicate); ready {
+				picked, err := s.pickWeightedLocked(
+					ctx, normalized, model, priority, func(entry *scheduledAuth) bool {
+						_, used := tried[entry.auth.ID]
+						return !used && entry.auth.allowsRelayOwner(clientIdentity) &&
+							(requestPredicate == nil || requestPredicate(entry.auth))
+					}, shard.entries[pinnedAuthID].auth, false,
+				)
+				if err != nil {
+					return nil, "", err
+				}
+				if picked != nil {
+					appendSchedulerSelection(&traceEvents, opts, decision, picked, providerKey, model, strategy)
+					return picked, providerKey, nil
+				}
+			}
+		} else if strategy == schedulerStrategyQuotaAware {
 			priority, okPriority := shard.highestReadyPriorityLocked(false, predicate)
 			if okPriority {
 				entries := shard.readyEntriesAtPriorityLocked(false, priority, predicate)
@@ -850,7 +890,7 @@ func (s *authScheduler) pickMixedWithPredicate(
 			)
 			continue
 		}
-		shard := providerState.ensureModelLocked(modelKey, now)
+		shard := providerState.ensureModelLocked(canonicalModelKey(model), now)
 		candidateShards[providerIndex] = shard
 		preferWebsocket := cliproxyexecutor.DownstreamWebsocket(ctx) &&
 			providerPrefersWebsocketTransport(providerKey)
@@ -902,7 +942,7 @@ func (s *authScheduler) pickMixedWithPredicate(
 		return nil, "", s.mixedUnavailableErrorLocked(normalized, model, predicate)
 	}
 
-	cursorKey := mixedSchedulerCursorKey(normalized, modelKey)
+	cursorKey := mixedSchedulerCursorKey(normalized, model)
 	if strategy == schedulerStrategyQuotaAware {
 		entries := make([]*scheduledAuth, 0)
 		for providerIndex, shard := range candidateShards {
@@ -966,64 +1006,20 @@ func (s *authScheduler) pickMixedWithPredicate(
 		return nil, "", s.mixedUnavailableErrorLocked(normalized, model, predicate)
 	}
 	if strategy == schedulerStrategyWeightedRoundRobin {
-		entries := make([]*scheduledAuth, 0)
-		for providerIndex, shard := range candidateShards {
-			if shard == nil {
-				continue
-			}
-			entries = append(
-				entries,
-				shard.readyEntriesAtPriorityLocked(
-					preferWebsocketByProvider[providerIndex], bestPriority, predicate,
-				)...,
-			)
+		picked, err := s.pickWeightedLocked(ctx, normalized, model, bestPriority, predicate, nil, false)
+		if err != nil {
+			return nil, "", err
 		}
-		sort.Slice(
-			entries, func(i, j int) bool {
-				if entries[i] == nil || entries[i].auth == nil {
-					return false
-				}
-				if entries[j] == nil || entries[j].auth == nil {
-					return true
-				}
-				return entries[i].auth.ID < entries[j].auth.ID
-			},
+		if picked == nil {
+			return nil, "", s.mixedUnavailableErrorLocked(normalized, model, predicate)
+		}
+		providerKey := executorKeyFromAuth(picked)
+		providerIndex := providerKeyIndex(normalized, providerKey)
+		matchedRules := candidateShards[providerIndex].routeDecisionSelectionRulesLocked(
+			picked, preferWebsocketByProvider[providerIndex], strategy, false,
 		)
-		if s.mixedWeightedStates == nil {
-			s.mixedWeightedStates = make(map[string]*smoothWeightedState)
-		}
-		state := s.mixedWeightedStates[cursorKey]
-		if state == nil {
-			state = &smoothWeightedState{}
-			s.mixedWeightedStates[cursorKey] = state
-		}
-		state.prepare(scheduledWeightVectorMatching(entries, predicate))
-		picked := pickSmoothWeightedScheduled(entries, state, predicate)
-		if picked != nil && picked.auth != nil && picked.meta != nil {
-			providerIndex := providerKeyIndex(normalized, picked.meta.providerKey)
-			var matchedRules []string
-			if providerIndex >= 0 && candidateShards[providerIndex] != nil {
-				matchedRules = candidateShards[providerIndex].routeDecisionSelectionRulesLocked(
-					picked.auth,
-					preferWebsocketByProvider[providerIndex],
-					strategy,
-					false,
-				)
-			}
-			s.markCheckpointDirtyLocked()
-			appendSchedulerSelection(
-				&traceEvents,
-				opts,
-				decision,
-				picked.auth,
-				picked.meta.providerKey,
-				model,
-				strategy,
-				matchedRules...,
-			)
-			return picked.auth, picked.meta.providerKey, nil
-		}
-		return nil, "", s.mixedUnavailableErrorLocked(normalized, model, predicate)
+		appendSchedulerSelection(&traceEvents, opts, decision, picked, providerKey, model, strategy, matchedRules...)
+		return picked, providerKey, nil
 	}
 
 	entries := make([]*scheduledAuth, 0)
@@ -1182,9 +1178,10 @@ func providerKeyIndex(providers []string, provider string) int {
 }
 
 func mixedSchedulerCursorKey(providers []string, model string) string {
+	modelKey := canonicalModelKey(model)
 	providerSet := append([]string(nil), providers...)
 	sort.Strings(providerSet)
-	return strings.Join(providerSet, ",") + ":" + model
+	return strings.Join(providerSet, ",") + ":" + modelKey
 }
 
 func pickStableMixedScheduled(entries []*scheduledAuth, lastPicked string) *scheduledAuth {
@@ -1279,13 +1276,12 @@ func (s *authScheduler) upsertAuthLocked(auth *Auth, now time.Time) {
 		return
 	}
 	if previousProvider := s.authProviders[authID]; previousProvider != "" && previousProvider != providerKey {
-		if previousState := s.providers[previousProvider]; previousState != nil {
-			previousState.removeAuthLocked(authID)
-		}
+		s.removeAuthFromProvidersLocked(authID)
 	}
-	modelSet, registryEpoch := registeredModelSetForAuth(authID)
+	modelSet, registryEpoch := registeredModelSetForAuth(auth)
 	meta := buildScheduledAuthMetaWithModelSet(auth, modelSet, registryEpoch)
 	meta.modelResolver = s.modelResolver
+	s.updateMixedWeightedMemberLocked(meta)
 	s.authProviders[authID] = providerKey
 	s.ensureProviderLocked(providerKey).upsertAuthForModelsLocked(meta, nil, true, now)
 }
@@ -1322,9 +1318,7 @@ func (s *authScheduler) upsertAuthResultLocked(
 		return
 	}
 	if previousProvider := s.authProviders[authID]; previousProvider != "" && previousProvider != providerKey {
-		if previousState := s.providers[previousProvider]; previousState != nil {
-			previousState.removeAuthLocked(authID)
-		}
+		s.removeAuthFromProvidersLocked(authID)
 	}
 
 	providerState := s.ensureProviderLocked(providerKey)
@@ -1333,12 +1327,13 @@ func (s *authScheduler) upsertAuthResultLocked(
 	modelSetChanged := existingMeta == nil || existingMeta.registryEpoch != registryEpoch
 	var modelSet map[string]struct{}
 	if modelSetChanged {
-		modelSet, registryEpoch = registeredModelSetForAuth(authID)
+		modelSet, registryEpoch = registeredModelSetForAuth(auth)
 	} else {
 		modelSet = existingMeta.supportedModelSet
 	}
 	meta := buildScheduledAuthMetaWithModelSet(auth, modelSet, registryEpoch)
 	meta.modelResolver = s.modelResolver
+	s.updateMixedWeightedMemberLocked(meta)
 	s.authProviders[authID] = providerKey
 
 	if fullClient || len(targetModels) == 0 || modelSetChanged ||
@@ -1370,9 +1365,10 @@ func (s *authScheduler) refreshAuthModelRegistrationLocked(authID string, now ti
 	if existingMeta.registryEpoch == registryEpoch {
 		return false
 	}
-	modelSet, registryEpoch := registeredModelSetForAuth(authID)
+	modelSet, registryEpoch := registeredModelSetForAuth(existingMeta.auth)
 	meta := buildScheduledAuthMetaWithModelSet(existingMeta.auth, modelSet, registryEpoch)
 	meta.modelResolver = s.modelResolver
+	s.updateMixedWeightedMemberLocked(meta)
 	providerState.upsertAuthForModelsLocked(meta, nil, true, now)
 	return true
 }
@@ -1386,6 +1382,8 @@ func scheduledAuthMetadataChanged(previous, current *scheduledAuthMeta) bool {
 		previous.weight != current.weight ||
 		previous.virtualParent != current.virtualParent ||
 		previous.websocketEnabled != current.websocketEnabled ||
+		weightedAuthGeneration(previous.auth) != weightedAuthGeneration(current.auth) ||
+		previous.auth.RelayOwner != current.auth.RelayOwner ||
 		(previous.auth.Status == StatusDisabled) != (current.auth.Status == StatusDisabled)
 }
 
@@ -1411,6 +1409,7 @@ func (s *authScheduler) recordRemovalTombstoneLocked(authID string, tombstone sc
 }
 
 func (s *authScheduler) removeAuthFromProvidersLocked(authID string) {
+	s.forgetMixedWeightedMemberLocked(authID, false)
 	if providerKey := s.authProviders[authID]; providerKey != "" {
 		if providerState := s.providers[providerKey]; providerState != nil {
 			providerState.removeAuthLocked(authID)
@@ -1462,12 +1461,11 @@ func buildScheduledAuthMetaWithModelSet(
 	}
 }
 
-func registeredModelSetForAuth(authID string) (map[string]struct{}, uint64) {
-	authID = strings.TrimSpace(authID)
-	if authID == "" {
+func registeredModelSetForAuth(auth *Auth) (map[string]struct{}, uint64) {
+	if auth == nil || strings.TrimSpace(auth.ID) == "" {
 		return nil, 0
 	}
-	models, registryEpoch := registry.GetGlobalRegistry().GetModelsAndEpochForClient(authID)
+	models, registryEpoch := registry.GetGlobalRegistry().GetModelsAndEpochForClient(strings.TrimSpace(auth.ID))
 	if len(models) == 0 {
 		return nil, registryEpoch
 	}
@@ -1486,8 +1484,8 @@ func registeredModelSetForAuth(authID string) (map[string]struct{}, uint64) {
 }
 
 // supportedModelSetForAuth snapshots the registry models currently registered for an auth.
-func supportedModelSetForAuth(authID string) map[string]struct{} {
-	modelSet, _ := registeredModelSetForAuth(authID)
+func supportedModelSetForAuth(auth *Auth) map[string]struct{} {
+	modelSet, _ := registeredModelSetForAuth(auth)
 	return modelSet
 }
 
@@ -1587,7 +1585,6 @@ func (p *providerScheduler) ensureModelLocked(modelKey string, now time.Time) *m
 	if p == nil {
 		return nil
 	}
-	modelKey = canonicalModelKey(modelKey)
 	if shard, ok := p.modelShards[modelKey]; ok && shard != nil {
 		shard.promoteExpiredLocked(now)
 		return shard
@@ -1610,12 +1607,11 @@ func (p *providerScheduler) ensureModelLocked(modelKey string, now time.Time) *m
 
 // supportsModel reports whether the auth metadata currently supports modelKey.
 func (m *scheduledAuthMeta) supportsModel(modelKey string) bool {
-	modelKey = canonicalModelKey(modelKey)
 	if modelKey == "" {
 		return true
 	}
 	if len(m.supportedModelSet) == 0 {
-		m.supportedModelSet = supportedModelSetForAuth(m.auth.ID)
+		m.supportedModelSet = supportedModelSetForAuth(m.auth)
 	}
 	if len(m.supportedModelSet) == 0 {
 		return false
@@ -1624,13 +1620,13 @@ func (m *scheduledAuthMeta) supportsModel(modelKey string) bool {
 		return true
 	}
 	target := modelKey
-	if m.modelResolver != nil {
+	if m.modelResolver != nil && modelKey == canonicalModelKey(modelKey) {
 		target = canonicalModelKey(rewriteModelForAuth(m.modelResolver(m.auth, modelKey), m.auth))
 		if _, ok := m.supportedModelSet[target]; target != "" && ok {
 			return true
 		}
 	}
-	refreshed := supportedModelSetForAuth(m.auth.ID)
+	refreshed := supportedModelSetForAuth(m.auth)
 	if len(refreshed) == 0 {
 		return false
 	}
@@ -1665,11 +1661,14 @@ func (m *modelScheduler) upsertEntryLocked(meta *scheduledAuthMeta, now time.Tim
 	previousWeight := int64(0)
 	previousParent := ""
 	previousWebsocketEnabled := false
+	publicationChanged := false
 	if entry.meta != nil {
 		previousPriority = entry.meta.priority
 		previousWeight = entry.meta.weight
 		previousParent = entry.meta.virtualParent
 		previousWebsocketEnabled = entry.meta.websocketEnabled
+		publicationChanged = weightedAuthGeneration(entry.auth) != weightedAuthGeneration(meta.auth) ||
+			entry.auth.RelayOwner != meta.auth.RelayOwner
 	}
 
 	entry.meta = meta
@@ -1689,7 +1688,7 @@ func (m *modelScheduler) upsertEntryLocked(meta *scheduledAuthMeta, now time.Tim
 		entry.nextRetryAt = next
 	}
 
-	if ok && previousState == entry.state && previousNextRetryAt.Equal(entry.nextRetryAt) &&
+	if ok && !publicationChanged && previousState == entry.state && previousNextRetryAt.Equal(entry.nextRetryAt) &&
 		previousPriority == meta.priority && previousWeight == meta.weight && previousParent == meta.virtualParent &&
 		previousWebsocketEnabled == meta.websocketEnabled {
 		return
@@ -1862,8 +1861,6 @@ func (m *modelScheduler) pickReadyAtPriorityLocked(
 	switch strategy {
 	case schedulerStrategyFillFirst:
 		picked = view.pickFirst(predicate)
-	case schedulerStrategyWeightedRoundRobin:
-		picked = view.pickWeighted(predicate)
 	default:
 		picked = view.pickRoundRobin(predicate)
 	}
@@ -2139,25 +2136,20 @@ func (m *modelScheduler) rebuildIndexesLocked() {
 			m.blocked = append(m.blocked, entry)
 		}
 	}
-	m.cursorStatesByPriority = make(map[int]readyBucketCursorState, len(knownPriorities))
-	for priority := range knownPriorities {
-		if state, ok := cursorStates[priority]; ok {
-			m.cursorStatesByPriority[priority] = state
-		}
-	}
+	m.cursorStatesByPriority = make(map[int]readyBucketCursorState)
 	for priority, entries := range priorityBuckets {
 		sort.Slice(
 			entries, func(i, j int) bool {
 				return entries[i].auth.ID < entries[j].auth.ID
 			},
 		)
-		bucket := buildReadyBucket(entries)
-		if cursorState, ok := cursorStates[priority]; ok && bucket != nil {
-			restoreReadyViewCursors(&bucket.all, cursorState.all)
-			restoreReadyViewCursors(&bucket.ws, cursorState.ws)
-		}
-		m.readyByPriority[priority] = bucket
+		m.readyByPriority[priority] = buildReadyBucket(entries)
 		m.priorityOrder = append(m.priorityOrder, priority)
+	}
+	for priority := range knownPriorities {
+		if state, ok := cursorStates[priority]; ok {
+			m.restoreReadyBucketCursorsLocked(priority, state)
+		}
 	}
 	sort.Slice(
 		m.priorityOrder, func(i, j int) bool {
@@ -2275,19 +2267,6 @@ func nextSortedScheduledAuthIndex(entries []*scheduledAuth, lastPicked string) i
 		return index
 	}
 	return 0
-}
-
-// pickWeighted returns the next ready entry using smooth weighted round-robin.
-func (v *readyView) pickWeighted(predicate func(*scheduledAuth) bool) *scheduledAuth {
-	if v == nil || len(v.flat) == 0 {
-		return nil
-	}
-	v.weightedState.prepare(scheduledWeightVectorMatching(v.flat, predicate))
-	return pickSmoothWeightedScheduled(v.flat, &v.weightedState, predicate)
-}
-
-func scheduledWeightVector(entries []*scheduledAuth) map[string]int64 {
-	return scheduledWeightVectorMatching(entries, nil)
 }
 
 func scheduledWeightVectorMatching(

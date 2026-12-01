@@ -7,12 +7,15 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/config"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/registry"
+	"github.com/Pyrokine/CLIProxyAPI/v6/internal/runtime/executor/helps"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/util"
 	cliproxyauth "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/executor"
+	"github.com/Pyrokine/CLIProxyAPI/v6/sdk/httptransport"
 	sdktranslator "github.com/Pyrokine/CLIProxyAPI/v6/sdk/translator"
 )
 
@@ -31,6 +34,83 @@ func unwrapPublicHostTransport(rt http.RoundTripper) http.RoundTripper {
 		return getter.BaseTransport()
 	}
 	return rt
+}
+
+func TestProviderHTTPDecoratorWrapsSelectedTransportOnce(t *testing.T) {
+	clients := map[string]func(context.Context, *config.Config, *cliproxyauth.Auth, time.Duration) *http.Client{
+		"proxy-aware": NewProxyAwareHTTPClient,
+		"devin":       newDevinHTTPClient,
+		"claude":      newClaudeUtlsHTTPClient,
+		"antigravity": newAntigravityHTTPClient,
+	}
+	for name, newClient := range clients {
+		t.Run(
+			name, func(t *testing.T) {
+				t.Parallel()
+				decorations, observed, forwarded := 0, 0, 0
+				ctx := util.WithRoundTripper(
+					t.Context(), proxyTestRoundTripper(
+						func(req *http.Request) (*http.Response, error) {
+							forwarded++
+							if name == "devin" && req.Header.Get("Accept-Encoding") != "identity" {
+								t.Errorf("Devin did not preserve Connect framing: %v", req.Header)
+							}
+							return &http.Response{
+								StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader("synthetic response")),
+								Request: req,
+							}, nil
+						},
+					),
+				)
+				ctx = httptransport.WithDecorator(
+					ctx, func(next http.RoundTripper) http.RoundTripper {
+						decorations++
+						return proxyTestRoundTripper(
+							func(req *http.Request) (*http.Response, error) {
+								observed++
+								if req.URL.Path != "/synthetic" {
+									t.Errorf("unexpected request: %s", req.URL.Path)
+								}
+								return next.RoundTrip(req)
+							},
+						)
+					},
+				)
+				client := newClient(ctx, nil, nil, time.Second)
+				if name == "claude" && client.CheckRedirect == nil || client.Timeout != time.Second {
+					t.Fatalf("decorator changed redirect or timeout policy: %#v", client)
+				}
+				req, err := http.NewRequestWithContext(
+					ctx, http.MethodGet, "https://provider.fixture.invalid/synthetic", nil,
+				)
+				if err != nil {
+					t.Fatal(err)
+				}
+				resp, err := client.Do(req)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer func() { _ = resp.Body.Close() }()
+				body, err := io.ReadAll(resp.Body)
+				if err != nil || string(body) != "synthetic response" || decorations != 1 || observed != 1 ||
+					forwarded != 1 {
+					t.Fatalf(
+						"body=%q err=%v decorated=%d observed=%d forwarded=%d", body, err, decorations, observed,
+						forwarded,
+					)
+				}
+				if name != "claude" {
+					client = newClient(ctx, nil, &cliproxyauth.Auth{ProxyURL: "://invalid"}, time.Second)
+					if _, err := client.Do(req); err == nil || forwarded != 1 || decorations != 2 || observed != 2 {
+						t.Fatalf(
+							"invalid proxy: err=%v decorated=%d observed=%d forwarded=%d", err, decorations, observed,
+							forwarded,
+						)
+					}
+				}
+			},
+		)
+	}
 }
 
 func TestProviderHTTPClientsKeepRedirectsOnConfiguredOrigin(t *testing.T) {
@@ -68,6 +148,11 @@ func TestProviderHTTPClientsKeepRedirectsOnConfiguredOrigin(t *testing.T) {
 								return response, nil
 							},
 						),
+					)
+					ctx = httptransport.WithDecorator(
+						ctx, func(next http.RoundTripper) http.RoundTripper {
+							return proxyTestRoundTripper(next.RoundTrip)
+						},
 					)
 					request, err := http.NewRequestWithContext(
 						ctx, http.MethodPost, "https://provider.fixture.invalid/configured",
@@ -284,7 +369,7 @@ func TestNewDevinHTTPClientRequestOverride(t *testing.T) {
 		&cliproxyauth.Auth{ProxyURL: "direct"},
 		0,
 	)
-	transport, ok := client.Transport.(*http.Transport)
+	transport, ok := client.Transport.(*helps.CachedTransport)
 	if !ok || transport.Proxy == nil || !transport.DisableCompression {
 		t.Fatalf("Devin transport = %T, want no-gzip proxy transport", client.Transport)
 	}

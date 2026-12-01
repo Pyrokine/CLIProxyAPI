@@ -294,7 +294,7 @@ func newProtectedUtlsHTTPClient(
 		DialContext: (&net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
 	}
 	if proxyURL != "" {
-		fallback = buildProxyTransport(proxyURL)
+		fallback = buildProxyTransport(proxyURL, cfg.TLSHandshakeTimeout())
 	} else if roundTripper, ok := util.RoundTripperValue(ctx).(http.RoundTripper); ok && roundTripper != nil {
 		chromeTransport = roundTripper
 		anthropicTransport = roundTripper

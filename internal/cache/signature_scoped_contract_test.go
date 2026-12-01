@@ -2,9 +2,12 @@ package cache
 
 import (
 	"bytes"
+	"context"
 	"errors"
+	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/home"
 	log "github.com/sirupsen/logrus"
@@ -51,7 +54,7 @@ func TestSignatureRequiredHomeErrorsRemainVisibleAndLogsHideValues(t *testing.T)
 		t.Run(
 			operation, func(t *testing.T) {
 				client := newFakeCodexReasoningReplayKVClient()
-				client.values[signatureKVKey(testModelName, text)] = []byte(signature)
+				client.values["cpa:signature:claude:"+home.HashKeyPart(text)] = []byte(signature)
 				ctx := home.WithClientScope(t.Context(), home.ClientScope{Client: client, Enabled: true})
 				var err error
 				switch operation {
@@ -143,4 +146,152 @@ func TestSignatureRequiredLocalScopesRemainIndependent(t *testing.T) {
 	if got, err := GetCachedSignatureRequired(second, testModelName, "same-text"); err != nil || got != "" {
 		t.Fatalf("group clear left scoped signature: %q, %v", got, err)
 	}
+}
+
+func TestSignatureCacheCredentialAndServiceIsolation(t *testing.T) {
+	const text = "same thinking on two grants"
+	first, second, legacy := strings.Repeat("a", 64), strings.Repeat("b", 64), strings.Repeat("l", 64)
+	for _, useHome := range []bool{false, true} {
+		name := "local"
+		if useHome {
+			name = "home"
+		}
+		t.Run(
+			name, func(t *testing.T) {
+				client := newFakeCodexReasoningReplayKVClient()
+				service := home.WithClientScope(
+					t.Context(), home.ClientScope{ID: t.Name(), Client: client, Enabled: useHome},
+				)
+				otherService := home.WithClientScope(
+					t.Context(), home.ClientScope{ID: "other-" + t.Name(), Client: client, Enabled: useHome},
+				)
+				ctxA := WithSignatureCacheScope(service, "grant-a", false)
+				ctxB := WithSignatureCacheScope(service, "grant-b", false)
+				for _, entry := range []struct {
+					ctx   context.Context
+					value string
+				}{{ctxA, first}, {ctxB, second}, {service, legacy}} {
+					if !CacheSignatureBestEffort(entry.ctx, testModelName, text, entry.value) {
+						t.Fatal("failed to write signature")
+					}
+				}
+				check := func(ctx context.Context, model, want string) {
+					t.Helper()
+					if got, err := GetCachedSignatureRequired(ctx, model, text); err != nil || got != want {
+						t.Fatalf("model %q signature=%q, err=%v, want %q", model, got, err, want)
+					}
+				}
+				check(ctxA, "  Claude-Opus-4-6  ", first)
+				check(ctxB, testModelName, second)
+				check(WithSignatureCacheScope(otherService, "grant-a", false), testModelName, "")
+				check(service, testModelName, legacy)
+				check(RequireSignatureCacheScope(service), testModelName, "")
+				check(ctxA, "custom-claude", "")
+				if err := DeleteCachedSignatureRequired(ctxA, testModelName, text); err != nil {
+					t.Fatal(err)
+				}
+				check(ctxA, testModelName, "")
+				check(ctxB, testModelName, second)
+				check(service, testModelName, legacy)
+			},
+		)
+	}
+}
+
+func TestSignatureCacheEmptyScopeAndHomeErrors(t *testing.T) {
+	const text = "synthetic thought"
+	const gemini = "  Gemini-2.5-Pro "
+	const sentinel = "skip_thought_signature_validator"
+	client := newFakeCodexReasoningReplayKVClient()
+	client.getErr = errors.New("fixture Home unavailable")
+	service := home.WithClientScope(t.Context(), home.ClientScope{Client: client, ID: t.Name(), Enabled: true})
+	for _, ctx := range []context.Context{
+		RequireSignatureCacheScope(service), WithSignatureCacheScope(service, "", false),
+	} {
+		for _, thinking := range []string{"", text} {
+			if got, err := GetCachedSignatureRequired(ctx, gemini, thinking); err != nil || got != sentinel {
+				t.Fatalf("Gemini empty-scope signature=%q, error=%v", got, err)
+			}
+		}
+		if got, err := GetCachedSignatureRequired(ctx, "custom-gemini", text); err != nil || got != "" {
+			t.Fatalf("unrecognized family signature=%q, error=%v", got, err)
+		}
+		if CacheSignatureBestEffort(ctx, gemini, text, strings.Repeat("s", 64)) {
+			t.Fatal("missing credential scope accepted a write")
+		}
+		if err := DeleteCachedSignatureRequired(ctx, gemini, text); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if client.getCount != 0 || client.setCount != 0 || client.delCount != 0 {
+		t.Fatal("empty scope issued a KV operation")
+	}
+	local := home.WithClientScope(t.Context(), home.ClientScope{ID: t.Name()})
+	if !CacheSignatureBestEffort(
+		WithSignatureCacheScope(local, "grant-a", false), gemini, text, strings.Repeat("s", 64),
+	) {
+		t.Fatal("failed to seed local cache")
+	}
+	ctx := WithSignatureCacheScope(service, "grant-a", false)
+	got, err := GetCachedSignatureRequired(ctx, gemini, text)
+	var requestErr signatureKVError
+	if got != "" || !errors.Is(err, client.getErr) || !errors.As(err, &requestErr) ||
+		requestErr.StatusCode() != http.StatusServiceUnavailable || !requestErr.IsRequestScoped() {
+		t.Fatalf("scoped Home failure returned signature=%q, error=%v", got, err)
+	}
+}
+
+func TestSignatureCacheReadOnlyLeavesTTLAndValueUnchanged(t *testing.T) {
+	const text = "synthetic read-only thought"
+	const grant = "current-grant"
+	value := strings.Repeat("s", 64)
+	t.Run(
+		"home", func(t *testing.T) {
+			client := newFakeCodexReasoningReplayKVClient()
+			service := home.WithClientScope(t.Context(), home.ClientScope{Client: client, ID: t.Name(), Enabled: true})
+			ctx := WithSignatureCacheScope(service, grant, false)
+			if !CacheSignatureBestEffort(ctx, testModelName, text, value) {
+				t.Fatal("failed to seed Home cache")
+			}
+			readOnly := WithSignatureCacheScope(service, grant, true)
+			if got, err := GetCachedSignatureRequired(readOnly, testModelName, text); err != nil || got != value {
+				t.Fatalf("read-only value=%q, error=%v", got, err)
+			}
+			if CacheSignatureBestEffort(readOnly, testModelName, text, strings.Repeat("x", 64)) {
+				t.Fatal("read-only cache accepted a write")
+			}
+			if err := DeleteCachedSignatureRequired(readOnly, testModelName, text); err != nil {
+				t.Fatal(err)
+			}
+			if client.expireCount != 0 || client.setCount != 1 || client.delCount != 0 {
+				t.Fatal("read-only scope mutated Home")
+			}
+		},
+	)
+	t.Run(
+		"local", func(t *testing.T) {
+			ctx := WithSignatureCacheScope(t.Context(), grant, false)
+			if !CacheSignatureBestEffort(ctx, testModelName, text, value) {
+				t.Fatal("failed to seed local cache")
+			}
+			group, _, _ := signatureCacheKey(ctx, testModelName)
+			stored, _ := signatureCache.Load(group)
+			bucket := stored.(*groupCache)
+			key := home.HashKeyPart(text)
+			bucket.mu.Lock()
+			timestamp := time.Now().Add(-time.Hour)
+			bucket.entries[key] = signatureEntry{Signature: value, Timestamp: timestamp}
+			bucket.mu.Unlock()
+			readOnly := WithSignatureCacheScope(t.Context(), grant, true)
+			if got, err := GetCachedSignatureRequired(readOnly, testModelName, text); err != nil || got != value {
+				t.Fatalf("read-only value=%q, error=%v", got, err)
+			}
+			bucket.mu.RLock()
+			got := bucket.entries[key].Timestamp
+			bucket.mu.RUnlock()
+			if got != timestamp {
+				t.Fatal("read-only lookup extended local expiry")
+			}
+		},
+	)
 }

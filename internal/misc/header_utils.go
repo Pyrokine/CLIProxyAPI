@@ -102,8 +102,7 @@ func ScrubProxyAndFingerprintHeaders(req *http.Request) {
 
 // EnsureHeader ensures that a header exists in the target header map by checking
 // multiple sources in order of priority: source headers, existing target headers,
-// and finally the default value. It only sets the header if it's not already present
-// and the value is not empty after trimming whitespace.
+// and finally the default value. Blank values are ignored.
 //
 // Parameters:
 //   - target: The target header map to modify
@@ -114,11 +113,26 @@ func EnsureHeader(target http.Header, source http.Header, key, defaultValue stri
 	if target == nil {
 		return
 	}
-	if source != nil {
-		if val := strings.TrimSpace(source.Get(key)); val != "" {
-			target.Set(key, val)
-			return
+	value := strings.TrimSpace(source.Get(key))
+	if value == "" {
+		for name, values := range source {
+			if !strings.EqualFold(name, key) || len(values) == 0 {
+				continue
+			}
+			candidate := strings.TrimSpace(values[0])
+			if candidate == "" {
+				continue
+			}
+			if value != "" && value != candidate {
+				value = ""
+				break
+			}
+			value = candidate
 		}
+	}
+	if value != "" {
+		target.Set(key, value)
+		return
 	}
 	if strings.TrimSpace(target.Get(key)) != "" {
 		return

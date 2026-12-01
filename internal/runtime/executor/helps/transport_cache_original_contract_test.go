@@ -108,7 +108,7 @@ func TestTransportCacheConcurrentCallersShareOneInstance(t *testing.T) {
 	key := cacheKey{"auth-concurrent", "socks5://127.0.0.1:1080"}
 
 	const callers = 32
-	results := make([]*http.Transport, callers)
+	results := make([]*CachedTransport, callers)
 	var wg sync.WaitGroup
 	wg.Add(callers)
 	for i := range callers {

@@ -1230,7 +1230,7 @@ func TestFailFromErrorsMapsContextStatuses(t *testing.T) {
 	for _, test := range tests {
 		t.Run(
 			test.name, func(t *testing.T) {
-				fail := failFromErrors(test.err)
+				fail := failFromErrors(t.Context(), test.err)
 				if fail.StatusCode != test.want {
 					t.Fatalf("StatusCode = %d, want %d; body=%q", fail.StatusCode, test.want, fail.Body)
 				}
@@ -1241,7 +1241,7 @@ func TestFailFromErrorsMapsContextStatuses(t *testing.T) {
 		)
 	}
 
-	if fail := failFromErrors(nil, nil); fail.StatusCode != 0 || fail.Body != "" {
+	if fail := failFromErrors(t.Context(), nil, nil); fail.StatusCode != 0 || fail.Body != "" {
 		t.Fatalf("failFromErrors(nil) = %+v, want empty failure", fail)
 	}
 }

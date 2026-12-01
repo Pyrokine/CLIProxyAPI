@@ -515,6 +515,9 @@ func TestToolStreamExecutionPathConformance(t *testing.T) {
 							disposition.EffectScope != cliproxyexecutor.StateEffectScopeRequest {
 							t.Fatalf("bootstrap stream disposition = %#v", disposition)
 						}
+						if chunk.Acknowledge != nil {
+							chunk.Acknowledge(nil)
+						}
 						if _, open := <-stream.Chunks; open {
 							t.Fatal("bootstrap error stream remained open")
 						}

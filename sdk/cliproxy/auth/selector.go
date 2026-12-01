@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/credentialweight"
@@ -42,9 +43,15 @@ type QuotaAwareSelector struct {
 }
 
 type smoothWeightedState struct {
-	current    map[string]int64
-	weights    map[string]int64
-	lastPicked string
+	current     map[string]int64
+	weights     map[string]int64
+	generations map[string]uint64
+	pending     map[string]int64
+	lastPicked  string
+	peak        int
+	revision    uint64
+	sequence    uint64
+	committed   uint64
 }
 
 // FillFirstSelector selects the first available credential (deterministic ordering).
@@ -59,11 +66,33 @@ type StoppableSelector interface {
 	Stop()
 }
 
+const (
+	affinityRebindAny uint32 = iota
+	affinityRebindQuota
+	affinityRebindNever
+)
+
+const affinityAttemptMetadataKey = "internal_session_affinity_attempt"
+
+type affinityAttempt struct {
+	selector *SessionAffinitySelector
+	boundID  string
+	mode     uint32
+	held     bool
+}
+
+func affinityStopsRedispatch(opts cliproxyexecutor.Options, result Result) bool {
+	attempt, _ := opts.Metadata[affinityAttemptMetadataKey].(affinityAttempt)
+	return attempt.mode == affinityRebindNever && attempt.boundID != "" && attempt.boundID == result.AuthID &&
+		!affinityTerminalFailure(result.Error, result.Disposition)
+}
+
 // SessionAffinityConfig configures session-sticky routing.
 type SessionAffinityConfig struct {
 	Fallback         Selector
 	TTL              time.Duration
 	SubagentAffinity *bool
+	RebindOn         string // "any" (default), "quota", or "never"
 }
 
 // SessionAffinitySelector keeps explicit and rolling-prefix sessions on one auth.
@@ -72,6 +101,7 @@ type SessionAffinitySelector struct {
 	cache            *SessionCache
 	matcher          *cliproxysession.MerklePrefixMatcher
 	subagentAffinity bool
+	rebindOn         atomic.Uint32
 }
 
 func NewSessionAffinitySelector(fallback Selector) *SessionAffinitySelector {
@@ -89,12 +119,26 @@ func NewSessionAffinitySelectorWithConfig(cfg SessionAffinityConfig) *SessionAff
 	if cfg.SubagentAffinity != nil {
 		subagentAffinity = *cfg.SubagentAffinity
 	}
-	return &SessionAffinitySelector{
+	selector := &SessionAffinitySelector{
 		fallback:         cfg.Fallback,
 		cache:            NewSessionCache(cfg.TTL),
 		matcher:          cliproxysession.NewMerklePrefixMatcher(cfg.TTL),
 		subagentAffinity: subagentAffinity,
 	}
+	selector.SetRebindOn(cfg.RebindOn)
+	return selector
+}
+
+// SetRebindOn updates the policy without discarding live session bindings.
+func (s *SessionAffinitySelector) SetRebindOn(policy string) {
+	mode := affinityRebindAny
+	switch policy {
+	case "quota":
+		mode = affinityRebindQuota
+	case "never":
+		mode = affinityRebindNever
+	}
+	s.rebindOn.Store(mode)
 }
 
 func (s *SessionAffinitySelector) FallbackSelector() Selector {
@@ -123,7 +167,7 @@ func (s *SessionAffinitySelector) pickStickyForModel(
 	opts cliproxyexecutor.Options,
 	auths []*Auth,
 ) *Auth {
-	auth, _ := s.pickStickyForModelWithRule(provider, model, opts, auths, nil)
+	auth, _, _ := s.pickStickyForModelWithRule(provider, model, opts, auths, nil, nil)
 	return auth
 }
 
@@ -133,32 +177,69 @@ func (s *SessionAffinitySelector) pickStickyForModelWithRule(
 	opts cliproxyexecutor.Options,
 	auths []*Auth,
 	resolveModel func(*Auth, string) string,
-) (*Auth, string) {
+	lookup func(string) (*Auth, bool),
+) (*Auth, string, error) {
 	if s == nil {
-		return nil, ""
+		return nil, "", nil
+	}
+	attempt := affinityAttempt{selector: s, mode: s.rebindOn.Load()}
+	if opts.Metadata != nil {
+		defer func() { opts.Metadata[affinityAttemptMetadataKey] = attempt }()
 	}
 	setSessionAffinityNamespaceMetadata(opts.Metadata, provider, model)
 	availabilityCandidates := auths
 	if selectorUsesPositiveWeights(s.fallback) {
 		availabilityCandidates = positiveWeightAuths(auths, opts, model)
 	}
+	if resolveModel == nil && attempt.mode != affinityRebindAny {
+		resolveModel = func(_ *Auth, model string) string { return model }
+	}
 	available := availableAffinityAuths(availabilityCandidates, provider, model, opts, resolveModel)
-	if len(available) == 0 {
-		return nil, ""
+	if len(available) == 0 && attempt.mode == affinityRebindAny {
+		return nil, "", nil
+	}
+	var blockedErr error
+	hold := func(authID string) bool {
+		if attempt.mode == affinityRebindAny {
+			return false
+		}
+		candidate, tried := authByID(availabilityCandidates, authID), false
+		if lookup != nil {
+			candidate, tried = lookup(authID)
+		}
+		if candidate == nil || (selectorUsesPositiveWeights(s.fallback) && authWeight(candidate) == 0) {
+			return false
+		}
+		target := model
+		if resolveModel != nil {
+			target = resolveModel(candidate, model)
+		}
+		err := affinityUnavailable(candidate, target, tried, attempt.mode)
+		if err == nil {
+			return false
+		}
+		attempt.held = true
+		if attempt.mode == affinityRebindNever {
+			blockedErr = &affinityBlockedError{error: err, authID: authID}
+		}
+		return true
 	}
 
 	primaryID, parentID := extractExplicitSessionIDs(opts.Headers, opts.OriginalRequest, opts.Metadata)
 	if primaryID == "" {
-		if auth, match := s.pickLCPAffinity(provider, model, opts, available); match {
-			return auth, "session_affinity_lcp"
+		if auth, match := s.pickLCPAffinity(provider, model, opts, available, hold); match {
+			if auth != nil {
+				attempt.boundID = auth.ID
+			}
+			return auth, "session_affinity_lcp", blockedErr
 		}
 		if _, prepared := lcpFingerprintsFromMetadata(opts.Metadata); prepared {
-			return nil, ""
+			return nil, "", nil
 		}
 		primaryID, parentID = extractSessionIDs(opts.Headers, opts.OriginalRequest, opts.Metadata)
 	}
 	if primaryID == "" || s.cache == nil {
-		return nil, ""
+		return nil, "", nil
 	}
 	primaryID = cliproxysession.BoundSessionIdentity(primaryID)
 	parentID = cliproxysession.BoundSessionIdentity(parentID)
@@ -174,17 +255,26 @@ func (s *SessionAffinitySelector) pickStickyForModelWithRule(
 		}
 		s.cache.Set(cacheKey, authID)
 	}
-	if authID, ok := s.cache.GetAndRefresh(cacheKey); ok {
+	getBinding := s.cache.Get
+	if attempt.mode == affinityRebindAny {
+		getBinding = s.cache.GetAndRefresh
+	}
+	if authID, ok := getBinding(cacheKey); ok {
 		if auth := authByID(available, authID); auth != nil {
 			bind(authID)
+			attempt.boundID = authID
 			publishSessionAffinitySelection(opts, auth, provider, model, "session_affinity")
-			return auth, "session_affinity"
+			return auth, "session_affinity", nil
+		}
+		if hold(authID) {
+			return nil, "", blockedErr
 		}
 	}
 	if parentKey != "" && (isFork || (isSubagent && s.subagentAffinity) || aliasParent) {
 		if authID, ok := s.cache.Get(parentKey); ok {
 			if auth := authByID(available, authID); auth != nil {
 				bind(authID)
+				attempt.boundID = authID
 				rule := "session_affinity_fallback"
 				if isFork {
 					rule = "session_affinity_fork"
@@ -192,11 +282,14 @@ func (s *SessionAffinitySelector) pickStickyForModelWithRule(
 					rule = "session_affinity_parent"
 				}
 				publishSessionAffinitySelection(opts, auth, provider, model, rule)
-				return auth, rule
+				return auth, rule, nil
+			}
+			if aliasParent && hold(authID) {
+				return nil, "", blockedErr
 			}
 		}
 	}
-	return nil, ""
+	return nil, "", nil
 }
 
 func (s *SessionAffinitySelector) pickLCPAffinity(
@@ -204,6 +297,7 @@ func (s *SessionAffinitySelector) pickLCPAffinity(
 	model string,
 	opts cliproxyexecutor.Options,
 	available []*Auth,
+	hold ...func(string) bool,
 ) (*Auth, bool) {
 	if s == nil || s.matcher == nil {
 		return nil, false
@@ -223,9 +317,17 @@ func (s *SessionAffinitySelector) pickLCPAffinity(
 		return nil, false
 	}
 	auth := authByID(available, match.AuthID)
-	if auth == nil || !s.matcher.TouchFingerprintsWithContext(
-		namespace, fingerprints, tails, envDigest, minimum, match.AuthID,
-	) {
+	if auth == nil {
+		if !match.IsFork && len(hold) != 0 && hold[0](match.AuthID) {
+			setLCPMatchMetadata(
+				opts.Metadata, match.SessionID, match.ParentSessionID, match.IsFork, match.IsCompaction,
+				match.AccessNumber,
+			)
+			return nil, true
+		}
+		return nil, false
+	}
+	if !s.matcher.TouchFingerprintsWithContext(namespace, fingerprints, tails, envDigest, minimum, match.AuthID) {
 		return nil, false
 	}
 	if bound, boundOK := s.matcher.MatchFingerprintsWithContext(
@@ -245,11 +347,22 @@ func (s *SessionAffinitySelector) Remember(provider string, opts cliproxyexecuto
 	if s == nil || auth == nil {
 		return
 	}
+	attempt, _ := opts.Metadata[affinityAttemptMetadataKey].(affinityAttempt)
+	if attempt.selector == s && attempt.held {
+		return
+	}
 	model := sessionMetadataString(opts.Metadata, cliproxyexecutor.SessionAffinityModelMetadataKey)
 	setSessionAffinityNamespaceMetadata(opts.Metadata, provider, model)
+	remembered := func() {
+		if attempt.selector == s {
+			attempt.boundID = auth.ID
+			opts.Metadata[affinityAttemptMetadataKey] = attempt
+		}
+	}
 	primaryID, parentID := extractExplicitSessionIDs(opts.Headers, opts.OriginalRequest, opts.Metadata)
 	if primaryID == "" {
 		if s.rememberLCP(provider, model, opts, auth.ID) {
+			remembered()
 			return
 		}
 		primaryID, parentID = extractSessionIDs(opts.Headers, opts.OriginalRequest, opts.Metadata)
@@ -257,6 +370,7 @@ func (s *SessionAffinitySelector) Remember(provider string, opts cliproxyexecuto
 	if primaryID == "" || s.cache == nil {
 		return
 	}
+	remembered()
 	primaryID = cliproxysession.BoundSessionIdentity(primaryID)
 	parentID = cliproxysession.BoundSessionIdentity(parentID)
 	setCanonicalSessionMetadata(opts.Metadata, primaryID, parentID)
@@ -383,13 +497,113 @@ func (s *SessionAffinitySelector) RecordResult(
 //
 //goland:noinspection GoUnnecessarilyExportedIdentifiers
 func (s *SessionAffinitySelector) OnResult(result Result) {
-	if s == nil || strings.TrimSpace(result.AuthID) == "" {
+	if s != nil {
+		s.onResult(result, s.rebindOn.Load())
+	}
+}
+
+func (s *SessionAffinitySelector) onResult(result Result, mode uint32) {
+	if strings.TrimSpace(result.AuthID) == "" {
 		return
+	}
+	if attempt, ok := result.Options.Metadata[affinityAttemptMetadataKey].(affinityAttempt); ok {
+		if attempt.selector != s || attempt.mode != mode || attempt.held ||
+			(attempt.mode != affinityRebindAny && attempt.boundID != result.AuthID) {
+			return
+		}
 	}
 	if result.Error != nil && shouldSkipCredentialCooldown(result.Error) {
 		return
 	}
+	if !result.Success && mode != affinityRebindAny {
+		disposition := normalizeResultDisposition(result)
+		if !affinityTerminalFailure(result.Error, disposition) &&
+			(mode == affinityRebindNever || !affinityQuotaFailure(result.Error, disposition)) {
+			return
+		}
+	}
 	s.RecordResult(result.Provider, result.Model, result.Options, result.AuthID, result.Success)
+}
+
+func affinityTerminalFailure(err *Error, disposition cliproxyexecutor.ExecutionDisposition) bool {
+	if err == nil || dispositionIsAvailabilityNeutral(disposition) {
+		return false
+	}
+	switch disposition.EffectScope {
+	case cliproxyexecutor.StateEffectScopeCredential:
+		switch err.HTTPStatus {
+		case http.StatusUnauthorized, http.StatusForbidden, http.StatusPaymentRequired:
+			return true
+		}
+		return IsTerminalAuthError(err) || err.Code == "invalid_grant" || err.Code == "refresh_token_expired"
+	case cliproxyexecutor.StateEffectScopeExactModel:
+		return err.HTTPStatus == http.StatusNotFound || err.Code == "model_not_found" ||
+			err.Code == "model_not_supported"
+	default:
+		return false
+	}
+}
+
+func affinityQuotaFailure(err *Error, disposition cliproxyexecutor.ExecutionDisposition) bool {
+	return err != nil && err.HTTPStatus == http.StatusTooManyRequests &&
+		!dispositionIsAvailabilityNeutral(disposition) && !isModelCapacityError(err)
+}
+
+type affinityBlockedError struct {
+	error
+	authID string
+}
+
+func (e *affinityBlockedError) Unwrap() error     { return e.error }
+func (*affinityBlockedError) IsRequestStop() bool { return true }
+
+func affinityUnavailable(auth *Auth, model string, tried bool, mode uint32) error {
+	now := time.Now()
+	if auth.Disabled || auth.Status == StatusDisabled || hasUnauthorizedAuthFailure(auth) ||
+		auth.hasRejectedAccessToken() {
+		return nil
+	}
+	if expiry, ok := auth.AccessTokenExpirationTime(); ok && !expiry.IsZero() && !expiry.After(now) {
+		return nil
+	}
+	state, _ := findModelState(auth, model)
+	if state != nil && state.Status == StatusDisabled {
+		return nil
+	}
+	blocked, reason, next := isAuthBlockedForModel(auth, model, now)
+	if !blocked && !tried {
+		return nil
+	}
+	lastErr := auth.LastError
+	if state != nil &&
+		(auth.StateEffectScope != cliproxyexecutor.StateEffectScopeCredential || state.NextRetryAfter.Equal(next)) {
+		lastErr = state.LastError
+	}
+	disposition := normalizeResultDisposition(
+		Result{
+			AuthID: auth.ID, Provider: auth.Provider, Model: model, Error: lastErr,
+		},
+	)
+	if blocked && (affinityTerminalFailure(lastErr, disposition) ||
+		mode == affinityRebindQuota && (reason == blockReasonCooldown || affinityQuotaFailure(lastErr, disposition))) {
+		return nil
+	}
+	status := statusCodeFromResult(lastErr)
+	if status == 0 {
+		status = http.StatusServiceUnavailable
+		if reason == blockReasonCooldown {
+			status = http.StatusTooManyRequests
+		}
+	}
+	return &authUnavailableError{
+		errorWithCause: &errorWithCause{
+			base: &Error{
+				Code: "session_auth_unavailable", Message: "session credential is temporarily unavailable",
+				HTTPStatus: status, Retryable: next.After(now),
+			},
+		},
+		retryAfter: max(next.Sub(now), 0),
+	}
 }
 
 //goland:noinspection GoUnnecessarilyExportedIdentifiers
@@ -1295,38 +1509,10 @@ func (s *WeightedRoundRobinSelector) Pick(
 	opts cliproxyexecutor.Options,
 	auths []*Auth,
 ) (*Auth, error) {
-	available, errAvailable := getAvailableAuths(
-		positiveWeightAuths(auths, opts, model), provider, model, opts, time.Now(),
-	)
-	if errAvailable != nil {
-		return nil, errAvailable
+	picked, err := s.pick(ctx, provider, model, opts, auths, pinnedAuthIDFromMetadata(opts.Metadata))
+	if err != nil {
+		return nil, err
 	}
-	available = preferCodexWebsocketAuths(ctx, provider, available)
-	key := provider + ":" + canonicalModelKey(model)
-
-	s.mu.Lock()
-	if s.states == nil {
-		s.states = make(map[string]*smoothWeightedState)
-	}
-	limit := s.maxKeys
-	if limit <= 0 {
-		limit = 4096
-	}
-	if _, ok := s.states[key]; !ok && len(s.states) >= limit {
-		s.states = make(map[string]*smoothWeightedState)
-	}
-	state := s.states[key]
-	if state == nil {
-		state = &smoothWeightedState{}
-		s.states[key] = state
-	}
-	state.prepare(authWeightVector(available))
-	picked := pickSmoothWeightedAuth(available, state)
-	if picked == nil {
-		s.mu.Unlock()
-		return nil, &Error{Code: "auth_unavailable", Message: "no auth available with positive weight"}
-	}
-	s.mu.Unlock()
 	publishAuthRouteTraceEvent(
 		opts, picked, cliproxyexecutor.RouteTraceEvent{
 			Provider: provider,
@@ -1336,6 +1522,88 @@ func (s *WeightedRoundRobinSelector) Pick(
 		},
 	)
 	return picked, nil
+}
+
+func (s *WeightedRoundRobinSelector) pick(
+	ctx context.Context,
+	provider, model string,
+	opts cliproxyexecutor.Options,
+	auths []*Auth,
+	boundID string,
+) (*Auth, error) {
+	if ctx != nil && ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	candidates := positiveWeightAuths(auths, opts, model)
+	if boundID != "" {
+		bound := authByID(candidates, boundID)
+		if bound == nil {
+			return nil, &Error{Code: "auth_unavailable", Message: "bound auth is not available with positive weight"}
+		}
+		priority := authPriority(bound)
+		peers := candidates[:0]
+		for _, candidate := range candidates {
+			if authPriority(candidate) == priority {
+				peers = append(peers, candidate)
+			}
+		}
+		candidates = peers
+	}
+	available, err := getAvailableAuths(candidates, provider, model, opts, time.Now())
+	if err != nil {
+		return nil, err
+	}
+	if boundID != "" && authByID(available, boundID) == nil {
+		return nil, &Error{Code: "auth_unavailable", Message: "bound auth is unavailable"}
+	}
+	transport := ""
+	if cliproxyexecutor.DownstreamWebsocket(ctx) && providerPrefersWebsocketTransport(provider) {
+		transport = "http"
+		preferred := preferCodexWebsocketAuths(ctx, "codex", available)
+		if authWebsocketsEnabled(preferred[0]) {
+			if boundID == "" || authByID(preferred, boundID) != nil {
+				available, transport = preferred, "ws"
+			} else {
+				httpOnly := available[:0]
+				for _, candidate := range available {
+					if !authWebsocketsEnabled(candidate) {
+						httpOnly = append(httpOnly, candidate)
+					}
+				}
+				available = httpOnly
+			}
+		}
+	}
+	key := fmt.Sprintf(
+		"%s\x00%s\x00%d\x00%s",
+		strings.ToLower(strings.TrimSpace(provider)), strings.ToLower(canonicalModelKey(model)),
+		authPriority(available[0]), transport,
+	)
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if ctx != nil && ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	if s.states == nil {
+		s.states = make(map[string]*smoothWeightedState)
+	}
+	limit := s.maxKeys
+	if limit <= 0 {
+		limit = 4096
+	}
+	if _, ok := s.states[key]; !ok && len(s.states) >= limit {
+		clear(s.states)
+	}
+	state := s.states[key]
+	if state == nil {
+		state = &smoothWeightedState{}
+		s.states[key] = state
+	}
+	if picked := pickSmoothWeightedAuth(available, state, boundID); picked != nil {
+		return picked, nil
+	}
+	return nil, &Error{Code: "auth_unavailable", Message: "no auth available with positive weight"}
 }
 
 func (s *QuotaAwareSelector) Pick(
@@ -1358,6 +1626,7 @@ const maxSmoothWeightedStateEntries = 1024
 func (s *smoothWeightedState) prepare(weights map[string]int64) {
 	if s.current == nil || weightsConfigChanged(s.weights, weights) {
 		s.current = make(map[string]int64, len(weights))
+		s.invalidatePending()
 	}
 	if s.weights == nil {
 		s.weights = make(map[string]int64, len(weights))
@@ -1366,11 +1635,18 @@ func (s *smoothWeightedState) prepare(weights map[string]int64) {
 	s.pruneStale(weights)
 }
 
-// pruneStale removes inactive credentials only after retained state crosses the bound.
+// Leave room for request subsets to change without erasing large-pool credits.
+func (s *smoothWeightedState) overCapacity() bool {
+	limit := max(maxSmoothWeightedStateEntries, 2*s.peak)
+	return len(s.current) > limit || len(s.weights) > limit
+}
+
 func (s *smoothWeightedState) pruneStale(weights map[string]int64) {
-	if len(s.current) <= maxSmoothWeightedStateEntries && len(s.weights) <= maxSmoothWeightedStateEntries {
+	s.peak = max(s.peak, len(weights))
+	if !s.overCapacity() {
 		return
 	}
+	s.invalidatePending()
 	for authID := range s.current {
 		if _, ok := weights[authID]; !ok {
 			delete(s.current, authID)
@@ -1379,6 +1655,7 @@ func (s *smoothWeightedState) pruneStale(weights map[string]int64) {
 	for authID := range s.weights {
 		if _, ok := weights[authID]; !ok {
 			delete(s.weights, authID)
+			delete(s.generations, authID)
 		}
 	}
 }
@@ -1409,36 +1686,27 @@ func authWeightVector(auths []*Auth) map[string]int64 {
 	return weights
 }
 
-func pickSmoothWeightedAuth(auths []*Auth, state *smoothWeightedState) *Auth {
+func pickSmoothWeightedAuth(auths []*Auth, state *smoothWeightedState, binding ...string) *Auth {
 	if state == nil {
 		return nil
 	}
-	start := nextSortedAuthIndex(auths, state.lastPicked)
-	var picked *Auth
-	var pickedCurrent int64
-	var totalWeight int64
-	for offset := range auths {
-		auth := auths[(start+offset)%len(auths)]
-		if auth == nil {
-			continue
-		}
-		weight := authWeight(auth)
-		if weight <= 0 {
-			continue
-		}
-		state.current[auth.ID] = saturatingAddInt64(state.current[auth.ID], weight)
-		totalWeight = saturatingAddInt64(totalWeight, weight)
-		if picked == nil || state.current[auth.ID] > pickedCurrent {
-			picked = auth
-			pickedCurrent = state.current[auth.ID]
+	candidates := make([]weightedCandidate, 0, len(auths))
+	for _, auth := range auths {
+		if weight := authWeight(auth); auth != nil && weight > 0 {
+			candidates = append(candidates, weightedCandidate{auth: auth, weight: weight})
 		}
 	}
-	if picked == nil {
+	boundID := ""
+	if len(binding) > 0 {
+		boundID = binding[0]
+	}
+	round := state.choose(state.prepareCandidates(candidates), boundID)
+	if round.selected.auth == nil {
 		return nil
 	}
-	state.current[picked.ID] = saturatingAddInt64(state.current[picked.ID], -totalWeight)
-	state.lastPicked = picked.ID
-	return picked
+	state.sequence++
+	state.settle(round, state.sequence)
+	return round.selected.auth
 }
 
 func saturatingAddInt64(value, delta int64) int64 {
@@ -1540,8 +1808,21 @@ func (s *SessionAffinitySelector) Pick(
 		opts.Metadata = make(map[string]any)
 	}
 	setSessionAffinityNamespaceMetadata(opts.Metadata, provider, model)
-	if auth, _ := s.pickStickyForModelWithRule(provider, model, opts, auths, nil); auth != nil {
-		return auth, nil
+	weighted, _ := s.fallback.(*WeightedRoundRobinSelector)
+	if weighted != nil && ctx != nil && ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	if weighted == nil || pinnedAuthIDFromMetadata(opts.Metadata) == "" {
+		auth, _, err := s.pickStickyForModelWithRule(provider, model, opts, auths, nil, nil)
+		if err != nil {
+			return nil, err
+		}
+		if auth != nil {
+			if weighted != nil {
+				return weighted.pick(ctx, provider, model, opts, auths, auth.ID)
+			}
+			return auth, nil
+		}
 	}
 	auth, err := s.fallback.Pick(ctx, provider, model, opts, auths)
 	if err != nil || auth == nil {

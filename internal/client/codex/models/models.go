@@ -106,6 +106,18 @@ func BuildResponseForClientWithCPACapabilities(
 	}
 }
 
+// ApplyNativeToolSearch sets the Codex client flag using exact route evidence.
+// A nil decision leaves the catalog's existing Codex tool search behavior intact.
+func ApplyNativeToolSearch(payload map[string]any, capability func(string) *bool) {
+	models, _ := payload["models"].([]map[string]any)
+	for _, model := range models {
+		id := strings.TrimSpace(stringModelValue(model, "slug"))
+		if supported := capability(id); supported != nil {
+			model["supports_search_tool"] = *supported && !isCodexClientNonTextModel(id)
+		}
+	}
+}
+
 // MarshalCompact serializes a Codex client catalog without HTML escaping or a trailing newline.
 func MarshalCompact(payload any) ([]byte, error) {
 	var body bytes.Buffer

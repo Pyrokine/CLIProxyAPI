@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/Pyrokine/CLIProxyAPI/v6/internal/registry"
 	internalsignature "github.com/Pyrokine/CLIProxyAPI/v6/internal/signature"
 	_ "github.com/Pyrokine/CLIProxyAPI/v6/internal/translator"
 	codexclaude "github.com/Pyrokine/CLIProxyAPI/v6/internal/translator/codex/claude"
@@ -16,6 +17,7 @@ import (
 	translatorcommon "github.com/Pyrokine/CLIProxyAPI/v6/internal/translator/common"
 	sdktranslator "github.com/Pyrokine/CLIProxyAPI/v6/sdk/translator"
 	"github.com/tidwall/gjson"
+	"github.com/tidwall/sjson"
 )
 
 type toolFixture struct {
@@ -108,6 +110,7 @@ func TestClaudeGeminiRequestContract(t *testing.T) {
 		name, input string
 		values      map[string]string
 		reminders   map[string]string
+		gemini      map[string]string
 	}{
 		{
 			name: "tool input JSON is not a schema",
@@ -179,6 +182,14 @@ func TestClaudeGeminiRequestContract(t *testing.T) {
 				"contents.1.parts.2.functionResponse.id":                   "toolu_1",
 				"contents.1.parts.2.functionResponse.name":                 "lookup",
 				"contents.1.parts.2.functionResponse.response.result.text": "alpha",
+			},
+			gemini: map[string]string{
+				"contents.1.parts.#": "2", "contents.1.parts.0.text": "after",
+				"contents.1.parts.1.functionResponse.id":                          "toolu_1",
+				"contents.1.parts.1.functionResponse.name":                        "lookup",
+				"contents.1.parts.1.functionResponse.response.result.text":        "alpha",
+				"contents.1.parts.1.functionResponse.parts.0.inlineData.mimeType": "image/png",
+				"contents.1.parts.1.functionResponse.parts.0.inlineData.data":     "aGVsbG8=",
 			},
 		},
 		{
@@ -295,7 +306,11 @@ func TestClaudeGeminiRequestContract(t *testing.T) {
 						if target.root != "" {
 							root = root.Get(target.root)
 						}
-						for path, want := range tc.values {
+						values := tc.values
+						if target.format == sdktranslator.FormatGemini && tc.gemini != nil {
+							values = tc.gemini
+						}
+						for path, want := range values {
 							path = strings.ReplaceAll(path, "{image}", target.image)
 							if got := root.Get(path).String(); got != want {
 								t.Fatalf("%s=%q, want %q; body=%s", path, got, want, body)
@@ -572,7 +587,7 @@ func TestUnsupportedUserAttachmentConformance(t *testing.T) {
 			[]byte(`{"input":[{"type":"message","role":"user","content":[{"type":"input_fi` +
 				`le","filename":"document.pdf","file_data":"data:application/pdf;base64` +
 				`,aGVsbG8="}]}]}`),
-			"request.contents.0.parts.0.inline_data.data",
+			"request.contents.0.parts.0.inlineData.data",
 		},
 		{
 			"Responses/GeminiCLI", sdktranslator.FormatOpenAIResponse, sdktranslator.FormatGeminiCLI, responsesFileID,
@@ -614,8 +629,39 @@ func TestUnsupportedUserAttachmentConformance(t *testing.T) {
 					if err != nil || gjson.GetBytes(body, tt.validPath).String() == "" {
 						t.Fatalf("valid inline document = (%s, %v), want preserved %s", body, err, tt.validPath)
 					}
+					if tt.name == "Responses/Antigravity" {
+						part := gjson.GetBytes(body, "request.contents.0.parts.0")
+						if part.Get("inlineData.mimeType").String() != "application/pdf" ||
+							part.Get("inlineData.data").String() != "aGVsbG8=" ||
+							part.Get("inline_data").
+								Exists() ||
+							part.Get("fileData").Exists() || part.Get("file_data").Exists() {
+							t.Fatalf("Antigravity PDF must remain inline bytes: %s", part.Raw)
+						}
+					}
 				},
 			)
+		}
+	}
+}
+
+func TestRegisteredCodexRejectsUnsourcedFilesAndAudioAfterHistory(t *testing.T) {
+	const history = `{"messages":[{"role":"system","content":"instruction"},{"role":"user","content":"earlier"},` +
+		`{"role":"assistant","content":"ready"},{"role":"user","content":[`
+	for _, tc := range []struct{ part, kind string }{
+		{`{"type":"file","file":{"filename":"missing.pdf"}}`, "file"},
+		{`{"type":"input_audio","input_audio":{"format":"wav"}}`, "input_audio"},
+	} {
+		for _, stream := range []bool{false, true} {
+			body := []byte(history + tc.part + `]},{"role":"user","content":"later"}]}`)
+			out, err := sdktranslator.TranslateRequestChecked(
+				t.Context(), sdktranslator.FormatOpenAI, sdktranslator.FormatCodex, "synthetic", body, stream,
+			)
+			var unsupported *translatorcommon.UnsupportedPartError
+			if len(out) != 0 || !errors.As(err, &unsupported) || unsupported.Type != tc.kind ||
+				unsupported.StatusCode() != 400 || !unsupported.IsRequestScoped() {
+				t.Fatalf("unsourced %s, stream=%t: %s, %v", tc.kind, stream, out, err)
+			}
 		}
 	}
 }
@@ -1687,5 +1733,1051 @@ func assertToolOnlyResponse(
 		if response.Calls[index] != expectedCall {
 			t.Fatalf("call %d = %#v, want %#v", index, response.Calls[index], expectedCall)
 		}
+	}
+}
+
+func TestClaudeDocumentAndGenerationRegisteredRequests(t *testing.T) {
+	input := []byte(
+		(`{"max_tokens":9007199254740993,"stop_sequences":["stop",9,"","end"],"output_config":{"format":{` +
+			`"type":"json_schema","schema":{"type":"object"}}},"messages":[{"role":"user","content":[{` +
+			`"type":"document","title":"note","source":{"type":"text","text":"plain document"}}]},{` +
+			`"role":"assistant","content":[{"type":"tool_use","name":"lookup","id":"call_doc"}]},{"role":"user",` +
+			`"content":[{"type":"tool_result","tool_use_id":"call_doc","is_error":true,"content":[{"type":"text",` +
+			`"text":"failed lookup"},{"type":"document","source":{"type":"base64","media_type":"application/pdf",` +
+			`"data":"JVBERi0xLjQK"}}]}]}]}`),
+	)
+	for _, target := range []struct {
+		format                    sdktranslator.Format
+		prefix, schema, errorPath string
+	}{
+		{sdktranslator.FormatGemini, "", "responseJsonSchema", ".text"},
+		{sdktranslator.FormatAntigravity, "request.", "responseSchema", ".text"},
+	} {
+		t.Run(
+			string(target.format), func(t *testing.T) {
+				body, err := sdktranslator.TranslateRequestChecked(
+					t.Context(), sdktranslator.FormatClaude, target.format, "gemini-3-flash-preview", input, false,
+				)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for path, want := range map[string]string{
+					"contents.0.parts.0.text": ("Title: note\nplain " +
+						"document"),
+					"contents.1.parts.0.functionCall.args":                                  "{}",
+					"contents.2.parts.0.functionResponse.id":                                "call_doc",
+					"contents.2.parts.0.functionResponse.response.error" + target.errorPath: "failed lookup",
+					"contents.2.parts.0.functionResponse.parts.0.inlineData.mimeType":       "application/pdf",
+					"contents.2.parts.0.functionResponse.parts.0.inlineData.data":           "JVBERi0xLjQK",
+					"generationConfig.maxOutputTokens":                                      "9007199254740993",
+					"generationConfig.stopSequences":                                        `["stop","end"]`,
+					"generationConfig." + target.schema + ".type":                           "object",
+				} {
+					if got := gjson.GetBytes(body, target.prefix+path).String(); got != want {
+						t.Fatalf("%s = %q, want %q, body=%s", path, got, want, body)
+					}
+				}
+				if gjson.GetBytes(body, target.prefix+"contents.2.parts.0.functionResponse.response.result").Exists() {
+					t.Fatalf("failed result presented as success: %s", body)
+				}
+				success, err := sjson.SetBytes(input, "messages.2.content.0.is_error", false)
+				if err != nil {
+					t.Fatal(err)
+				}
+				body, err = sdktranslator.TranslateRequestChecked(
+					t.Context(), sdktranslator.FormatClaude, target.format, "gemini-3-flash-preview", success, false,
+				)
+				if err != nil {
+					t.Fatal(err)
+				}
+				result := gjson.GetBytes(body, target.prefix+"contents.2.parts.0.functionResponse")
+				if result.Get("response.error").Exists() ||
+					result.Get("response.result.text").String() != "failed lookup" ||
+					result.Get("parts.0.inlineData.data").String() != "JVBERi0xLjQK" {
+					t.Fatalf("successful result lost text or separated media: %s", result.Raw)
+				}
+			},
+		)
+	}
+}
+
+func TestGeminiRoleAliasesReachRegisteredTargets(t *testing.T) {
+	input := []byte(
+		(`{"contents":[{"parts":[{"function_call":{"name":"lookup","id":"call_role","args":{}}}]},{` +
+			`"role":"function","parts":[{"function_response":{"name":"lookup","id":"call_role","response":{` +
+			`"result":"ok"}}}]}]}`),
+	)
+	for _, target := range []struct {
+		format       sdktranslator.Format
+		call, result string
+	}{
+		{sdktranslator.FormatClaude, "messages.0.content.0.id", "messages.1.content.0.tool_use_id"},
+		{sdktranslator.FormatCodex, "input.0.call_id", "input.1.call_id"},
+		{sdktranslator.FormatOpenAI, "messages.0.tool_calls.0.id", "messages.1.tool_call_id"},
+	} {
+		t.Run(
+			string(target.format), func(t *testing.T) {
+				out, err := sdktranslator.TranslateRequestChecked(
+					t.Context(), sdktranslator.FormatGemini, target.format, "synthetic", input, false,
+				)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if gjson.GetBytes(out, target.call).String() != "call_role" || gjson.GetBytes(
+					out, target.result,
+				).String() != "call_role" {
+					t.Fatalf("tool history lost the original call: %s", out)
+				}
+			},
+		)
+	}
+}
+
+func TestGoogleInteractionsFinalUsageAtRegisteredEntry(t *testing.T) {
+	for _, from := range []sdktranslator.Format{sdktranslator.FormatGemini, sdktranslator.FormatAntigravity} {
+		t.Run(
+			string(from), func(t *testing.T) {
+				for _, late := range []bool{false, true} {
+					var state any
+					translate := func(frame string) [][]byte {
+						return sdktranslator.TranslateStream(
+							t.Context(), from, sdktranslator.FormatInteractions, "synthetic", nil, nil, []byte(frame),
+							&state,
+						)
+					}
+					const text = (`data: {"candidates":[{"content":{"parts":[{"text":"hello"}]},"finishReason":""}],` +
+						`"usageMetadata":{"promptTokenCount":5,"totalTokenCount":5}}`)
+					if streams := translate(text); !strings.Contains(
+						streamsAsText(streams), "hello",
+					) || strings.Contains(streamsAsText(streams), "interaction.completed") {
+						t.Fatalf("content frame ended early: %q", streams)
+					}
+					if streams := translate(`data: {"candidates":[{"finishReason":"STOP"}]}`); strings.Contains(
+						streamsAsText(streams), "interaction.completed",
+					) {
+						t.Fatalf("finish frame ended before final usage: %q", streams)
+					}
+					total := "5"
+					var all [][]byte
+					if late {
+						total = "8"
+						all = append(
+							all,
+							translate(
+								(`data: {"usageMetadata":{"promptTokenCount":5,"candidatesTokenCount":3,` +
+									`"totalTokenCount":8}}`),
+							)...,
+						)
+					}
+					all = append(all, translate(`[DONE]`)...)
+					all = append(all, translate(`data: [DONE]`)...)
+					terminals := 0
+					for _, event := range all {
+						_, data, ok := strings.Cut(string(event), "data: ")
+						if !ok || gjson.Get(data, "event_type").String() != "interaction.completed" {
+							continue
+						}
+						terminals++
+						if gjson.Get(data, "interaction.usage.total_tokens").String() != total {
+							t.Fatalf("incorrect usage: %s", data)
+						}
+					}
+					if terminals != 1 {
+						t.Fatalf("want one terminal event, got %q", all)
+					}
+				}
+			},
+		)
+	}
+}
+
+func streamsAsText(chunks [][]byte) string {
+	var out strings.Builder
+	for _, chunk := range chunks {
+		out.Write(chunk)
+	}
+	return out.String()
+}
+
+func TestAntigravitySearchUsesBoundCapability(t *testing.T) {
+	for _, tc := range []struct {
+		name, tools, choice string
+		supported, search   bool
+	}{
+		{"supported", `[{"google_search":{}}]`, `"auto"`, true, true},
+		{"unsupported", `[{"google_search":{}}]`, `"auto"`, false, false},
+		{"disabled", `[{"google_search":{}}]`, `"none"`, true, false},
+		{
+			"mixed",
+			`[{"google_search":{}},{"type":"function","function":{"name":"lookup","parameters":{"type":"object"}}}]`,
+			`"auto"`, true, false,
+		},
+	} {
+		t.Run(
+			tc.name, func(t *testing.T) {
+				body := []byte(
+					`{"messages":[{"role":"user","content":"lookup"}],"tools":` +
+						tc.tools + `,"tool_choice":` + tc.choice + `}`,
+				)
+				req := sdktranslator.TranslateRequestEnvelope(
+					t.Context(), sdktranslator.FormatOpenAI, sdktranslator.FormatAntigravity,
+					sdktranslator.RequestEnvelope{
+						Model: "synthetic", Body: body,
+						ModelInfo: &registry.ModelInfo{
+							NativeCapabilities: &registry.NativeCapabilities{WebSearch: &tc.supported},
+						},
+					},
+				)
+				if req.Err != nil {
+					t.Fatal(req.Err)
+				}
+				if got := gjson.GetBytes(req.Body, "requestType").String() == "web_search"; got != tc.search {
+					t.Fatalf("incorrect search route: %s", req.Body)
+				}
+				if tc.name == "mixed" && gjson.GetBytes(
+					req.Body, "request.tools.0.functionDeclarations.0.name",
+				).String() != "lookup" {
+					t.Fatalf("lost function tool: %s", req.Body)
+				}
+				if tc.name == "disabled" && gjson.GetBytes(req.Body, "request.tools").Exists() {
+					t.Fatalf("enabled tool despite explicit none: %s", req.Body)
+				}
+			},
+		)
+	}
+}
+
+func TestGeminiProviderSchemaRetainsExactNumbers(t *testing.T) {
+	input := []byte(
+		`{"contents":[{"role":"user","parts":[{"text":"lookup"}]}],"tools":[{"functionDeclarations":[{` +
+			`"name":"lookup","parameters":{
+  "type":6,"properties":{"type":{"type":1},"count":{"type":3,"minimum":9007199254740993},"choice":{"anyOf":[{` +
+			`"type":2},{"type":7}]}},"required":["count"]
+ }}]}]}`,
+	)
+	for _, tc := range []struct {
+		target sdktranslator.Format
+		schema string
+	}{
+		{sdktranslator.FormatGemini, "tools.0.function_declarations.0.parametersJsonSchema"},
+		{sdktranslator.FormatOpenAI, "tools.0.function.parameters"},
+		{sdktranslator.FormatClaude, "tools.0.input_schema"},
+		{sdktranslator.FormatCodex, "tools.0.parameters"},
+		{sdktranslator.FormatAntigravity, "request.tools.0.functionDeclarations.0.parametersJsonSchema"},
+	} {
+		t.Run(
+			string(tc.target), func(t *testing.T) {
+				out, err := sdktranslator.TranslateRequestChecked(
+					t.Context(), sdktranslator.FormatGemini, tc.target, "synthetic", input, false,
+				)
+				if err != nil {
+					t.Fatal(err)
+				}
+				schema := gjson.GetBytes(out, tc.schema)
+				if schema.Get("type").String() != "object" || schema.Get("properties.type.type").String() != "string" ||
+					schema.Get("properties.count.minimum").Raw != "9007199254740993" {
+					t.Fatalf("schema conversion lost types or precision: %s", out)
+				}
+			},
+		)
+	}
+}
+
+func TestGoogleChatFinalImagesAndNativeFinishReasons(t *testing.T) {
+	for _, from := range []sdktranslator.Format{sdktranslator.FormatGemini, sdktranslator.FormatAntigravity} {
+		for _, finish := range []struct{ native, chat string }{
+			{"MAX_TOKENS", "length"}, {"IMAGE_SAFETY", "content_filter"}, {"MALFORMED_FUNCTION_CALL", "content_filter"},
+			{"STOP", "tool_calls"},
+		} {
+			t.Run(
+				string(from)+"/"+finish.native, func(t *testing.T) {
+					body := `{"responseId":"synthetic","candidates":[{"finishReason":"` +
+						finish.native + `","content":{"parts":[` +
+						`{"thought":true,"inlineData":{"mimeType":"image/png","data":"ZHJhZnQ="}},` +
+						`{"inline_data":{"mime_type":"image/jpeg","data":"ZmluYWw="}},` +
+						(`{"functionCall":{"id":"call_one","name":"lookup","args":{}}}]}}],"usageMetadata":{` +
+							`"totalTokenCount":4}}`)
+					if from == sdktranslator.FormatAntigravity {
+						body = `{"response":` + body + `}`
+					}
+					assertImage := func(result gjson.Result) {
+						t.Helper()
+						images := result.Array()
+						if len(images) != 1 ||
+							images[0].Get("image_url.url").String() != "data:image/jpeg;base64,ZmluYWw=" ||
+							images[0].Get("index").Int() != 0 {
+							t.Fatalf("only the final image belongs in the payload: %s", result.Raw)
+						}
+					}
+					assertFinish := func(choice gjson.Result, completeToolPriority bool) {
+						t.Helper()
+						want := finish.chat
+						if completeToolPriority && finish.native == "MAX_TOKENS" {
+							want = "tool_calls"
+						}
+						if choice.Get("finish_reason").String() != want ||
+							choice.Get("native_finish_reason").String() != strings.ToLower(finish.native) {
+							t.Fatalf("lost native or Chat finish reason: %s", choice.Raw)
+						}
+					}
+					var state any
+					frames := sdktranslator.TranslateStream(
+						t.Context(), from, sdktranslator.FormatOpenAI, "synthetic", nil, nil, []byte("data: "+body),
+						&state,
+					)
+					if len(frames) != 2 || gjson.GetBytes(
+						frames[0], "choices.0.finish_reason",
+					).Type != gjson.Null || gjson.GetBytes(frames[1], "choices.0.delta").Raw != `{}` {
+						t.Fatalf("payload and terminal must remain separate: %q", frames)
+					}
+					assertImage(gjson.GetBytes(frames[0], "choices.0.delta.images"))
+					assertFinish(gjson.GetBytes(frames[1], "choices.0"), from == sdktranslator.FormatAntigravity)
+					out := sdktranslator.TranslateNonStream(
+						t.Context(), from, sdktranslator.FormatOpenAI, "synthetic", nil, nil, []byte(body), nil,
+					)
+					assertImage(gjson.GetBytes(out, "choices.0.message.images"))
+					assertFinish(gjson.GetBytes(out, "choices.0"), true)
+				},
+			)
+		}
+	}
+}
+
+func TestGoogleChatStreamingWholeToolIDsAndIndices(t *testing.T) {
+	const privateSignature = "EgYKBAECAwQ="
+	const first = (`{"candidates":[{"content":{"parts":[{"functionCall":{"name":"lookup",` +
+		`"id":"call_first","args":{}},"thoughtSignature":"`) + privateSignature + `"}]}}]}`
+	const next = (`{"candidates":[{"content":{"parts":[{"functionCall":{"name":"lookup",` +
+		`"callId":"call_second","args":{}}},`) +
+		`{"functionCall":{"name":"lookup","call_id":"call_third","args":{"n":9007199254740993}}}]}},` +
+		`{"content":{"parts":[{"functionCall":{"name":"lookup","id":"call_candidate_two","args":{}}}]}}]}`
+	for _, from := range []sdktranslator.Format{sdktranslator.FormatGemini, sdktranslator.FormatAntigravity} {
+		t.Run(
+			string(from), func(t *testing.T) {
+				var state any
+				translate := func(raw string) [][]byte {
+					if from == sdktranslator.FormatAntigravity {
+						raw = `{"response":` + raw + `}`
+					}
+					return sdktranslator.TranslateStream(
+						t.Context(), from, sdktranslator.FormatOpenAI, "synthetic", nil, nil, []byte("data: "+raw),
+						&state,
+					)
+				}
+				assertCall := func(frame []byte, choice, index int, path, id string) {
+					t.Helper()
+					root := gjson.ParseBytes(frame).Get("choices.0")
+					call := root.Get("delta.tool_calls." + path)
+					if root.Get("index").Int() != int64(choice) || call.Get("index").Int() != int64(index) ||
+						call.Get("id").String() != id {
+						t.Fatalf("expected choice %d, tool index %d and ID %q: %s", choice, index, id, frame)
+					}
+				}
+				initial, later := translate(first), translate(next)
+				if len(initial) != 1 || len(later) == 0 {
+					t.Fatalf("expected tool deltas, got %q and %q", initial, later)
+				}
+				assertCall(initial[0], 0, 0, "0", "call_first")
+				if strings.Contains(string(initial[0]), privateSignature) {
+					t.Fatalf("native tool signature leaked into Chat: %s", initial[0])
+				}
+				assertCall(later[0], 0, 1, "0", "call_second")
+				assertCall(later[0], 0, 2, "1", "call_third")
+				if got := gjson.GetBytes(
+					later[0], "choices.0.delta.tool_calls.1.function.arguments",
+				).String(); got != `{"n":9007199254740993}` {
+					t.Fatalf("whole tool arguments changed: %q", got)
+				}
+				if from == sdktranslator.FormatGemini {
+					if len(later) != 2 {
+						t.Fatalf("candidate deltas were merged: %q", later)
+					}
+					assertCall(later[1], 1, 0, "0", "call_candidate_two")
+				}
+			},
+		)
+	}
+}
+
+func TestCodexOutputTokenLimitsThroughRegisteredRequests(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		from sdktranslator.Format
+		body string
+		want string
+	}{
+		{"claude native", sdktranslator.FormatClaude, `{"max_tokens":1,"max_output_tokens":64}`, "1"},
+		{"claude alias", sdktranslator.FormatClaude, `{"max_output_tokens":9007199254740993}`, "9007199254740993"},
+		{"claude invalid", sdktranslator.FormatClaude, `{"max_tokens":0,"max_output_tokens":64}`, ""},
+		{
+			"gemini native", sdktranslator.FormatGemini,
+			`{"generationConfig":{"maxOutputTokens":15,"max_output_tokens":64},"maxOutputTokens":128}`, "15",
+		},
+		{
+			"gemini generation alias", sdktranslator.FormatGemini, `{"generation_config":{"max_output_tokens":1024}}`,
+			"1024",
+		},
+		{
+			"gemini root alias", sdktranslator.FormatGemini,
+			`{"generationConfig":{"maxOutputTokens":-2},"max_tokens":37}`, "37",
+		},
+		{"gemini cli", sdktranslator.FormatGeminiCLI, `{"request":{"generationConfig":{"maxOutputTokens":16}}}`, "16"},
+		{
+			"chat completion budget", sdktranslator.FormatOpenAI,
+			`{"max_completion_tokens":12,"max_tokens":55,"max_output_tokens":64}`, "12",
+		},
+		{"chat legacy", sdktranslator.FormatOpenAI, `{"max_tokens":16,"max_output_tokens":64}`, "16"},
+		{
+			"chat canonical alias", sdktranslator.FormatOpenAI,
+			`{"max_completion_tokens":"16","max_output_tokens":9007199254740993}`, "9007199254740993",
+		},
+		{
+			"chat invalid", sdktranslator.FormatOpenAI,
+			`{"max_completion_tokens":1.5,"max_tokens":1e2,"max_output_tokens":"64"}`, "",
+		},
+		{"chat unset", sdktranslator.FormatOpenAI, `{}`, ""},
+		{
+			"responses explicit", sdktranslator.FormatOpenAIResponse,
+			`{"input":"hello","max_output_tokens":8,"max_completion_tokens":2048}`, "8",
+		},
+		{
+			"responses exact", sdktranslator.FormatOpenAIResponse, `{"max_output_tokens":9007199254740993}`,
+			"9007199254740993",
+		},
+		{
+			"responses null", sdktranslator.FormatOpenAIResponse,
+			`{"max_output_tokens":null,"max_completion_tokens":32,"max_tokens":64}`, "32",
+		},
+		{"responses legacy", sdktranslator.FormatOpenAIResponse, `{"max_tokens":16}`, "16"},
+		{
+			"responses invalid canonical not replaced", sdktranslator.FormatOpenAIResponse,
+			`{"max_output_tokens":1.5,"max_tokens":64}`, "1.5",
+		},
+		{"responses unset", sdktranslator.FormatOpenAIResponse, `{}`, ""},
+	} {
+		t.Run(
+			tc.name, func(t *testing.T) {
+				out, err := sdktranslator.TranslateRequestChecked(
+					t.Context(), tc.from, sdktranslator.FormatCodex, "synthetic", []byte(tc.body), false,
+				)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got := gjson.GetBytes(out, "max_output_tokens").Raw; got != tc.want || !gjson.ValidBytes(out) {
+					t.Fatalf("max_output_tokens = %q, want %q: %s", got, tc.want, out)
+				}
+				if gjson.GetBytes(out, "max_tokens").Exists() || gjson.GetBytes(out, "max_completion_tokens").Exists() {
+					t.Fatalf("legacy budgets must be canonicalized: %s", out)
+				}
+			},
+		)
+	}
+}
+
+func TestCodexGeminiGenerationConfigAliases(t *testing.T) {
+	for _, config := range []string{"generationConfig", "generation_config"} {
+		t.Run(
+			config, func(t *testing.T) {
+				body := []byte(fmt.Sprintf(
+					`{%q:{"thinking_level":"high","max_output_tokens":1024,"thinkingConfig":{"thinkingLevel":"low"}}}`,
+					config,
+				))
+				out := sdktranslator.TranslateRequestEnvelope(
+					t.Context(), sdktranslator.FormatGemini, sdktranslator.FormatCodex,
+					sdktranslator.RequestEnvelope{Model: "synthetic", Body: body},
+				)
+				if out.Err != nil {
+					t.Fatal(out.Err)
+				}
+				if gjson.GetBytes(out.Body, "reasoning.effort").String() != "high" || gjson.GetBytes(
+					out.Body, "max_output_tokens",
+				).Raw != "1024" {
+					t.Fatalf("Gemini generation settings missing: %s", out.Body)
+				}
+			},
+		)
+	}
+}
+
+func TestCodexInteractionsGenerationAndSystem(t *testing.T) {
+	translate := func(t *testing.T, body []byte) []byte {
+		t.Helper()
+		out, err := sdktranslator.TranslateRequestChecked(
+			t.Context(), sdktranslator.FormatInteractions, sdktranslator.FormatCodex, "synthetic", body, false,
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	for _, prefix := range []string{"generation_config.", "generationConfig.", ""} {
+		paths := []string{
+			"max_output_tokens", "maxOutputTokens", "max_completion_tokens", "maxCompletionTokens", "max_tokens",
+		}
+		if prefix == "" {
+			paths = append(paths, "agent_config.max_total_tokens", "agentConfig.maxTotalTokens")
+		}
+		for i, path := range paths {
+			t.Run(
+				prefix+path, func(t *testing.T) {
+					body := []byte(`{"input":"hello"}`)
+					if prefix != "" {
+						body, _ = sjson.SetBytes(body, "max_output_tokens", 4096)
+					}
+					for offset, alias := range paths[i:] {
+						body, _ = sjson.SetBytes(body, prefix+alias, 1024+offset)
+					}
+					out := translate(t, body)
+					if got := gjson.GetBytes(out, "max_output_tokens").Raw; got != "1024" {
+						t.Fatalf("max_output_tokens = %q, want 1024: %s", got, out)
+					}
+				},
+			)
+		}
+	}
+	body := []byte(
+		`{"input":"hello","system_instruction":{"parts":[{"text":" first "},{"text":""},{"text":"second"}]},` +
+			`"generation_config":{"max_tokens":0,"top_p":0.5,"topP":0.9,"parallel_tool_calls":false,` +
+			(`"parallelToolCalls":true,"tool_choice":"none","toolChoice":"auto","text":{"verbosity":"low"},` +
+				`"verbosity":"high"},`) +
+			`"generationConfig":{"max_output_tokens":10},"max_output_tokens":64}`,
+	)
+	out := translate(t, body)
+	for path, want := range map[string]string{
+		"max_output_tokens": "0", "top_p": "0.5", "parallel_tool_calls": "false", "tool_choice": `"none"`,
+		"text.verbosity": `"low"`,
+		"instructions":   `""`, "input.0.role": `"developer"`, "input.0.content.0.type": `"input_text"`,
+		"input.0.content.0.text": `" first \nsecond"`, "input.1.role": `"user"`, "input.1.content.0.text": `"hello"`,
+	} {
+		if got := gjson.GetBytes(out, path).Raw; got != want {
+			t.Errorf("%s = %q, want %q: %s", path, got, want, out)
+		}
+	}
+	for _, test := range []struct{ body, want string }{
+		{`{"input":"hello","generation_config":{},"max_tokens":2048}`, "2048"},
+		{`{"input":"hello","max_output_tokens":0,"max_tokens":32}`, "0"},
+		{`{"input":"hello"}`, ""},
+	} {
+		if out := translate(t, []byte(test.body)); gjson.GetBytes(out, "max_output_tokens").Raw != test.want {
+			t.Errorf("limit for %s should be %q: %s", test.body, test.want, out)
+		}
+	}
+}
+
+func TestRegisteredCodexInteractionsSystemInstructionPrecedesHistory(t *testing.T) {
+	const history = ((`"input":[{"type":"user_input","content":"request"},{` +
+		`"type":"function_call","name":"lookup","call_id":"c",`) +
+		`"arguments":{"n":2}},{"type":"function_result","name":"lookup","call_id":"c","result":{"n":2}}]`)
+	for _, tc := range []struct{ name, fields, text string }{
+		{"snake case precedence", `"system_instruction":"  short\n","systemInstruction":"ignored",`, "  short\n"},
+		{
+			"object text precedence", `"systemInstruction":{"text":"  object  ","parts":[{"text":"ignored"}]},`,
+			"  object  ",
+		},
+		{
+			"ordered parts",
+			`"system_instruction":{"parts":[{"text":" first "},{"text":""},{"type":"image"},{"text":"\tsecond\n"}]},`,
+			" first \n\tsecond\n",
+		},
+		{"empty instruction suppresses alias", `"system_instruction":"","systemInstruction":"ignored",`, ""},
+	} {
+		t.Run(
+			tc.name, func(t *testing.T) {
+				out, err := sdktranslator.TranslateRequestChecked(
+					t.Context(), sdktranslator.FormatInteractions, sdktranslator.FormatCodex, "synthetic",
+					[]byte(`{`+tc.fields+history+`}`), false,
+				)
+				if err != nil {
+					t.Fatal(err)
+				}
+				root := gjson.ParseBytes(out)
+				input := root.Get("input").Array()
+				if tc.text != "" {
+					if len(input) == 0 || input[0].Get("role").String() != "developer" ||
+						input[0].Get("content.0.type").String() != "input_text" ||
+						input[0].Get("content.0.text").String() != tc.text {
+						t.Fatalf("system instruction is not a leading Codex developer message: %s", out)
+					}
+					input = input[1:]
+				}
+				if root.Get("instructions").Raw != `""` ||
+					root.Get("system_instruction").Exists() || root.Get("systemInstruction").Exists() ||
+					len(input) != 3 ||
+					input[0].Get("content.0.text").String() != "request" ||
+					input[1].Get("type").String() != "function_call" ||
+					input[1].Get("call_id").String() != "c" ||
+					input[2].Get("type").String() != "function_call_output" ||
+					input[2].Get("call_id").String() != "c" {
+					t.Fatalf("instruction changed the original history or leaked to the top level: %s", out)
+				}
+			},
+		)
+	}
+}
+
+func TestCodexChatKeepsLongCallAndResultPairs(t *testing.T) {
+	longA, longB := strings.Repeat("a", 90)+"1", strings.Repeat("a", 90)+"2"
+	input := []byte(fmt.Sprintf(
+		(`{"parallel_tool_calls":false,"messages":[{"role":"assistant","tool_calls":[{"id":%q,"type":"function",` +
+			`"function":{"name":"a","arguments":"{}"}},{"id":%q,"type":"function","function":{"name":"b",` +
+			`"arguments":"{}"}}]},{"role":"tool","tool_call_id":%q,"content":"second"},{"role":"tool",` +
+			`"tool_call_id":%q,"content":"first"}]}`),
+		longA,
+		longB,
+		longB,
+		longA,
+	))
+	out, err := sdktranslator.TranslateRequestChecked(
+		t.Context(), sdktranslator.FormatOpenAI, sdktranslator.FormatCodex, "synthetic", input, false,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	callA, callB := gjson.GetBytes(out, "input.0.call_id").String(), gjson.GetBytes(out, "input.1.call_id").String()
+	if len(callA) == 0 || len(callA) > 64 || len(callB) == 0 || len(callB) > 64 || callA == callB ||
+		gjson.GetBytes(out, "input.2.call_id").String() != callB || gjson.GetBytes(
+		out, "input.3.call_id",
+	).String() != callA || gjson.GetBytes(out, "parallel_tool_calls").Type != gjson.False {
+		t.Fatalf("incorrect Codex history: %s", out)
+	}
+}
+
+func TestRegisteredClaudeInteractionsUsesActualStopReason(t *testing.T) {
+	for _, tc := range []struct{ reason, status, event string }{
+		{"tool_use", "requires_action", "interaction.completed"},
+		{"max_tokens", "incomplete", "interaction.completed"},
+		{"refusal", "failed", "interaction.failed"},
+		{"end_turn", "completed", "interaction.completed"},
+	} {
+		t.Run(
+			tc.reason, func(t *testing.T) {
+				ctx := t.Context()
+				const model = "synthetic"
+				var state any
+				translate := func(frame string) [][]byte {
+					return sdktranslator.TranslateStream(
+						ctx, sdktranslator.FormatClaude, sdktranslator.FormatInteractions, model, nil, nil,
+						[]byte(frame), &state,
+					)
+				}
+				translate(`data: {"type":"message_start","message":{"id":"msg-fixture","usage":{"input_tokens":3}}}`)
+				if events := translate(`data: {"type":"message_delta","delta":{},"usage":{"output_tokens":2}}`); len(
+					events,
+				) != 0 {
+					t.Fatalf("usage-only delta ended interaction: %q", events)
+				}
+				wire := streamsAsText(
+					translate(`data: {"type":"message_delta","delta":{"stop_reason":"` + tc.reason + `"}}`),
+				)
+				if strings.Count(wire, "event: "+tc.event+"\n") != 1 || !strings.Contains(
+					wire, `"status":"`+tc.status+`"`,
+				) ||
+					!strings.Contains(
+						wire, `"total_output_tokens":2`,
+					) || len(translate(`data: {"type":"message_stop"}`)) != 0 {
+					t.Fatalf("incorrect terminal for %s: %s", tc.reason, wire)
+				}
+				plain := sdktranslator.TranslateNonStream(
+					ctx, sdktranslator.FormatClaude, sdktranslator.FormatInteractions, model, nil, nil,
+					[]byte(`{"type":"message","id":"msg-fixture","content":[],"stop_reason":"`+tc.reason+`"}`), nil,
+				)
+				if gjson.GetBytes(plain, "status").String() != tc.status {
+					t.Fatalf("non-stream terminal for %s: %s", tc.reason, plain)
+				}
+			},
+		)
+	}
+}
+
+func TestChatTypedReasoningRemainsBetweenTextParts(t *testing.T) {
+	const content = ((`[{"type":"text","text":"before"},{"type":"thinking",` +
+		`"thinking":"analysis"},{"type":"output_text",`) +
+		`"text":"after"}]`)
+	var state any
+	stream := sdktranslator.TranslateStream(
+		t.Context(), sdktranslator.FormatOpenAI, sdktranslator.FormatClaude, "synthetic", []byte(`{"stream":true}`),
+		nil, []byte(`data: {"choices":[{"delta":{"content":`+content+`}}]}`), &state,
+	)
+	wire := streamsAsText(stream)
+	before, think, after := strings.Index(wire, `"text":"before"`), strings.Index(
+		wire, `"thinking":"analysis"`,
+	), strings.Index(wire, `"text":"after"`)
+	if before < 0 || think <= before || after <= think {
+		t.Fatalf("out of order: %s", wire)
+	}
+	plain := sdktranslator.TranslateNonStream(
+		t.Context(), sdktranslator.FormatOpenAI, sdktranslator.FormatClaude, "synthetic", nil, nil,
+		[]byte(`{"choices":[{"message":{"content":`+content+`},"finish_reason":"stop"}]}`), nil,
+	)
+	for path, want := range map[string]string{
+		"content.0.text": "before", "content.1.thinking": "analysis", "content.2.text": "after",
+	} {
+		if gjson.GetBytes(plain, path).String() != want {
+			t.Fatalf("out of order: %s", plain)
+		}
+	}
+}
+
+func TestResponsesToClaudePreservesToolResultStatusAndMedia(t *testing.T) {
+	const pdf = "JVBERi0xLjQK"
+	const head = `{"input":[{"role":"user","content":[{"type":"input_text","text":"read files"},` +
+		`{"type":"input_file","filename":"sample.pdf","file_data":"` + pdf + `"},` +
+		`{"type":"file","file":{"format":"txt","file_data":"aGVsbG8="}}]},` +
+		`{"type":"function_call","call_id":"call_synthetic","name":"lookup","arguments":"{}"},` +
+		`{"type":"function_call_output","call_id":"call_synthetic","status":"incomplete",` +
+		`"cache_control":{"type":"ephemeral","ttl":"5m"},"output":`
+	translate := func(output string) ([]byte, error) {
+		return sdktranslator.TranslateRequestChecked(
+			t.Context(), sdktranslator.FormatOpenAIResponse, sdktranslator.FormatClaude, "synthetic",
+			[]byte(head+output+`}]}`), false,
+		)
+	}
+	out, err := translate(
+		`[{"type":"input_text","text":"partial","cache_control":{"type":"ephemeral","ttl":"5m"}},` +
+			`{"type":"input_image","image_url":"data:image/png;base64,aW1hZ2U="},` +
+			`{"type":"input_file","file_data":"data:application/octet-stream;base64,` +
+			pdf + `","cache_control":{"type":"ephemeral","ttl":"1h"}}]`,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for path, want := range map[string]string{
+		"messages.0.content.1.source.media_type": "application/pdf", "messages.0.content.1.source.data": pdf,
+		"messages.0.content.2.source.type": "text", "messages.0.content.2.source.data": "hello",
+		"messages.1.content.0.id": "call_synthetic", "messages.2.content.0.tool_use_id": "call_synthetic",
+		"messages.2.content.0.is_error": "true", "messages.2.content.0.cache_control.ttl": "1h",
+		"messages.2.content.0.content.0.text": "partial", "messages.2.content.0.content.1.source.data": "aW1hZ2U=",
+		"messages.2.content.0.content.2.type":              "document",
+		"messages.2.content.0.content.2.source.media_type": "application/pdf",
+		"messages.2.content.0.content.2.source.data":       pdf,
+	} {
+		if got := gjson.GetBytes(out, path).String(); got != want {
+			t.Errorf("%s = %q, want %q: %s", path, got, want, out)
+		}
+	}
+	for _, part := range gjson.GetBytes(out, "messages.2.content.0.content").Array() {
+		if part.Get("cache_control").Exists() {
+			t.Fatalf("tool-result cache markers belong on the outer block: %s", out)
+		}
+	}
+	single, err := translate(`{"type":"input_file","file":{"file_data":"` + pdf + `"}}`)
+	if err != nil || gjson.GetBytes(single, "messages.2.content.0.content.0.source.data").String() != pdf ||
+		gjson.GetBytes(single, "messages.2.content.0.cache_control.ttl").String() != "5m" {
+		t.Fatalf("single inline tool output or outer cache marker missing: %s, %v", single, err)
+	}
+	for _, media := range []string{
+		`{"type":"input_image"}`, `{"type":"input_audio"}`, `{"type":"input_file","file_id":"synthetic"}`,
+		`{"type":"input_file","file_url":"https://synthetic.invalid/file.pdf"}`,
+	} {
+		out, err := translate(media)
+		var unsupported *translatorcommon.UnsupportedPartError
+		if !errors.As(err, &unsupported) || len(out) != 0 || unsupported.Type != gjson.Get(media, "type").String() {
+			t.Fatalf("unsupported media did not report a checked request error: %s, %v", out, err)
+		}
+	}
+}
+
+func TestRegisteredResponsesChatKeepsPDFAndExistingToolMediaPlacement(t *testing.T) {
+	const pdfURL = "data:application/pdf;base64,JVBERi0xLjQK"
+	const imageURL = "data:image/png;base64,YQ=="
+	for _, model := range []string{"chat-fixture", "copilot/fixture"} {
+		t.Run(
+			model, func(t *testing.T) {
+				body := []byte(
+					`{"input":[{"role":"user","content":[{"type":"input_file","filename":"report.pdf","file_data":"` +
+						pdfURL + `"}]},` +
+						`{"type":"function_call","call_id":"image","name":"lookup","arguments":"{}"},` +
+						(`{"type":"function_call_output","call_id":"image","output":[{"type":"input_text",` +
+							`"text":"found"},`) +
+						`{"type":"input_image","image_url":"` + imageURL + `"}]}]}`,
+				)
+				out, err := sdktranslator.TranslateRequestChecked(
+					t.Context(), sdktranslator.FormatOpenAIResponse, sdktranslator.FormatOpenAI, model, body, false,
+				)
+				if err != nil {
+					t.Fatal(err)
+				}
+				messages := gjson.GetBytes(out, "messages")
+				for path, want := range map[string]string{
+					"#": "3", "0.role": "user", "0.content.0.type": "file", "0.content.0.file.filename": "report.pdf",
+					"0.content.0.file.file_data": pdfURL,
+					"1.tool_calls.0.id":          "image", "2.role": "tool", "2.tool_call_id": "image",
+					"2.content.0.text": "found", "2.content.1.image_url.url": imageURL,
+				} {
+					if got := messages.Get(path).String(); got != want {
+						t.Errorf("messages.%s = %q, want %q: %s", path, got, want, out)
+					}
+				}
+			},
+		)
+	}
+}
+
+func TestResponsesToClaudePreservesSerialToolChoice(t *testing.T) {
+	const tools = `,"tools":[{"type":"function","name":"lookup","parameters":{"type":"object"}}]`
+	for _, tc := range []struct {
+		name, fields, want string
+		serial             bool
+	}{
+		{"default", tools + `,"parallel_tool_calls":false`, "auto", true},
+		{"auto", tools + `,"parallel_tool_calls":false,"tool_choice":"auto"`, "auto", true},
+		{"required", tools + `,"parallel_tool_calls":false,"tool_choice":"required"`, "any", true},
+		{
+			"named", tools + `,"parallel_tool_calls":false,"tool_choice":{"type":"function","name":"lookup"}`, "tool",
+			true,
+		},
+		{
+			"unavailable", tools + `,"parallel_tool_calls":false,"tool_choice":{"type":"function","name":"other"}`, "",
+			false,
+		},
+		{"none", tools + `,"parallel_tool_calls":false,"tool_choice":"none"`, "", false},
+		{"no tools", `,"parallel_tool_calls":false`, "", false},
+		{"explicit parallel", tools + `,"parallel_tool_calls":true,"tool_choice":"auto"`, "auto", false},
+		{"unspecified parallel", tools, "", false},
+	} {
+		t.Run(
+			tc.name, func(t *testing.T) {
+				body := []byte(`{"input":"hello"` + tc.fields + `}`)
+				out, err := sdktranslator.TranslateRequestChecked(
+					t.Context(), sdktranslator.FormatOpenAIResponse, sdktranslator.FormatClaude, "synthetic", body,
+					false,
+				)
+				if err != nil {
+					t.Fatal(err)
+				}
+				choice := gjson.GetBytes(out, "tool_choice")
+				if choice.Get("type").String() != tc.want ||
+					choice.Get("disable_parallel_tool_use").Exists() != tc.serial ||
+					choice.Get("disable_parallel_tool_use").Bool() != tc.serial {
+					t.Fatalf("expected choice %q with serial=%t: %s", tc.want, tc.serial, out)
+				}
+				if tc.want == "tool" && choice.Get("name").String() != "lookup" {
+					t.Fatalf("forced tool was changed: %s", out)
+				}
+			},
+		)
+	}
+}
+
+func TestClaudeChatAuthoritativeStopReasons(t *testing.T) {
+	const start = `data: {"type":"message_start","message":{"id":"msg_synthetic","usage":{"input_tokens":10}}}`
+	const text = `data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"partial"}}`
+	const tool = ((`data: {"type":"content_block_start","index":1,"content_block":{` +
+		`"type":"tool_use","id":"tool_synthetic",`) +
+		`"name":"lookup","input":{}}}`)
+	const toolStop = `data: {"type":"content_block_stop","index":1}`
+	for _, tc := range []struct{ source, target string }{
+		{"model_context_window_exceeded", "length"}, {"max_tokens", "length"}, {"refusal", "content_filter"},
+		{"tool_use", "tool_calls"}, {"end_turn", "stop"},
+	} {
+		t.Run(
+			tc.source, func(t *testing.T) {
+				original := []byte(`{"stream":true}`)
+				stop := `data: {"type":"message_delta","delta":{"stop_reason":"` +
+					tc.source + `"},"usage":{"output_tokens":3}}`
+				frames := []string{start, text, tool, toolStop, stop, `data: {"type":"message_stop"}`}
+				var state any
+				var sawText, sawTool, sawStop bool
+				for _, raw := range frames {
+					for _, frame := range sdktranslator.TranslateStream(
+						t.Context(), sdktranslator.FormatClaude, sdktranslator.FormatOpenAI, "synthetic", original, nil,
+						[]byte(raw), &state,
+					) {
+						result := gjson.ParseBytes(frame)
+						sawText = sawText || result.Get("choices.0.delta.content").String() == "partial"
+						sawTool = sawTool || result.Get("choices.0.delta.tool_calls.0.id").String() == "tool_synthetic"
+						if reason := result.Get("choices.0.finish_reason").String(); reason != "" {
+							if sawStop || reason != tc.target || result.Get("usage.completion_tokens").Int() != 3 {
+								t.Fatalf("expected one %q finish with usage: %s", tc.target, frame)
+							}
+							sawStop = true
+						}
+					}
+				}
+				if !sawText || !sawTool || !sawStop {
+					t.Fatalf("stream lost text, completed tool or finish: %t %t %t", sawText, sawTool, sawStop)
+				}
+				out := sdktranslator.TranslateNonStream(
+					t.Context(), sdktranslator.FormatClaude, sdktranslator.FormatOpenAI, "synthetic", nil, nil,
+					[]byte(strings.Join(frames, "\n")), nil,
+				)
+				if gjson.GetBytes(out, "choices.0.finish_reason").String() != tc.target || gjson.GetBytes(
+					out, "choices.0.message.content",
+				).String() != "partial" ||
+					gjson.GetBytes(
+						out, "choices.0.message.tool_calls.0.id",
+					).String() != "tool_synthetic" || gjson.GetBytes(out, "usage.completion_tokens").Int() != 3 {
+					t.Fatalf("expected %q finish with text, tool and usage: %s", tc.target, out)
+				}
+			},
+		)
+	}
+}
+
+func TestClaudeUsageAndContextLimitThroughChat(t *testing.T) {
+	native := []byte(
+		(`{"id":"msg_real","type":"message","content":[{"type":"text","text":"partial"}],` +
+			`"stop_reason":"model_context_window_exceeded","usage":{"input_tokens":10,"output_tokens":2,` +
+			`"output_tokens_details":{"thinking_tokens":0}}}`),
+	)
+	out := sdktranslator.TranslateNonStream(
+		t.Context(), sdktranslator.FormatClaude, sdktranslator.FormatOpenAI, "synthetic", nil, nil, native, nil,
+	)
+	if gjson.GetBytes(out, "choices.0.finish_reason").String() != "length" || gjson.GetBytes(
+		out, "usage.completion_tokens_details.reasoning_tokens",
+	).Raw != "0" {
+		t.Fatalf("lost stop reason or explicit 0: %s", out)
+	}
+}
+
+func TestGoogleMalformedToolProducesClaudeError(t *testing.T) {
+	for _, from := range []sdktranslator.Format{sdktranslator.FormatGemini, sdktranslator.FormatAntigravity} {
+		t.Run(
+			string(from), func(t *testing.T) {
+				raw := `{"candidates":[{"finishReason":"MALFORMED_FUNCTION_CALL","content":{"parts":[]}}]}`
+				if from == sdktranslator.FormatAntigravity {
+					raw = `{"response":` + raw + `}`
+				}
+				var state any
+				stream := sdktranslator.TranslateStream(
+					t.Context(), from, sdktranslator.FormatClaude, "synthetic", nil, nil, []byte(raw), &state,
+				)
+				tail := sdktranslator.TranslateStream(
+					t.Context(), from, sdktranslator.FormatClaude, "synthetic", nil, nil, []byte(`[DONE]`), &state,
+				)
+				wire := streamsAsText(stream)
+				if strings.Count(wire, `"type":"api_error"`) != 1 || strings.Contains(wire, "event: message_stop\n") ||
+					strings.Contains(wire, `"type":"tool_use"`) || len(tail) != 0 {
+					t.Fatalf("malformed call did not end with one error: %q then %q", stream, tail)
+				}
+				out := sdktranslator.TranslateNonStream(
+					t.Context(), from, sdktranslator.FormatClaude, "synthetic", nil, nil, []byte(raw), nil,
+				)
+				if gjson.GetBytes(out, "error.type").String() != "api_error" {
+					t.Fatalf("missing native error: %s", out)
+				}
+			},
+		)
+	}
+}
+
+func TestGeminiToolErrorMediaRemainInClaudeResult(t *testing.T) {
+	body := []byte(
+		(`{"contents":[{"parts":[{"functionCall":{"id":"call_media","name":"lookup","args":{}}}]},{` +
+			`"role":"function","parts":[{"text":"after result"},{"function_response":{"id":"call_media",` +
+			`"name":"lookup","response":{"error":{"code":7}},"parts":[{"inlineData":{"mimeType":"image/png",` +
+			`"data":"YQ=="}}]}}]}]}`),
+	)
+	out, err := sdktranslator.TranslateRequestChecked(
+		t.Context(), sdktranslator.FormatGemini, sdktranslator.FormatClaude, "synthetic", body, false,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	result := gjson.GetBytes(out, "messages.1.content.0")
+	if result.Get("tool_use_id").String() != "call_media" || result.Get("is_error").Type != gjson.True ||
+		result.Get("content.0.text").String() != `{"code":7}` ||
+		result.Get("content.1.source.data").String() != "YQ==" ||
+		gjson.GetBytes(
+			out, "messages.1.content.1.text",
+		).String() != "after result" {
+		t.Fatalf("result lost media, error or ordering: %s", out)
+	}
+}
+
+func TestGoogleChatCompatibilityPrefersNativeThinking(t *testing.T) {
+	for _, target := range []struct {
+		format sdktranslator.Format
+		prefix string
+	}{{sdktranslator.FormatGemini, ""}, {sdktranslator.FormatAntigravity, "request."}} {
+		t.Run(
+			string(target.format), func(t *testing.T) {
+				const extra = `,"extra_body":{"google":{"thinking_config":{"thinking_budget":2048}}}`
+				for _, tc := range []struct{ added, path, want string }{
+					{extra, "thinkingBudget", "2048"},
+					{
+						`,"extra_body":{"google":{"thinkingConfig":{"thinkingLevel":"MEDIUM"}}}`, "thinkingLevel",
+						"medium",
+					},
+					{
+						`,"extra_body":{"extra_body":{"google":{"thinking_config":{"thinking_level":"low"}}}}`,
+						"thinkingLevel", "low",
+					},
+					{
+						extra + `,"generationConfig":{"thinkingConfig":{"thinkingBudget":4096}}`, "thinkingBudget",
+						"4096",
+					},
+					{extra + `,"reasoning_effort":"high"`, "thinkingLevel", "high"},
+				} {
+					raw := []byte(`{"messages":[{"role":"user","content":"hello"}]` + tc.added + `}`)
+					body, err := sdktranslator.TranslateRequestChecked(
+						t.Context(), sdktranslator.FormatOpenAI, target.format, "synthetic", raw, false,
+					)
+					if err != nil || gjson.GetBytes(
+						body, target.prefix+"generationConfig.thinkingConfig."+tc.path,
+					).String() != tc.want {
+						t.Fatalf("incorrect thinking priority: %s, %v", body, err)
+					}
+				}
+			},
+		)
+	}
+}
+
+func TestGoogleClaudeResponseIDFollowsUpstreamOrIsUnique(t *testing.T) {
+	for _, from := range []sdktranslator.Format{sdktranslator.FormatGemini, sdktranslator.FormatAntigravity} {
+		t.Run(
+			string(from), func(t *testing.T) {
+				nativeFrame := func(s string) []byte {
+					if from == sdktranslator.FormatAntigravity {
+						return []byte(`{"response":` + s + `}`)
+					}
+					return []byte(s)
+				}
+				plainID := func(s string) string {
+					out := sdktranslator.TranslateNonStream(
+						t.Context(), from, sdktranslator.FormatClaude, "synthetic", nil, nil, nativeFrame(s), nil,
+					)
+					return gjson.GetBytes(out, "id").String()
+				}
+				streamID := func(s string) string {
+					var state any
+					wire := streamsAsText(
+						sdktranslator.TranslateStream(
+							t.Context(), from, sdktranslator.FormatClaude, "synthetic", nil, nil, nativeFrame(s),
+							&state,
+						),
+					)
+					wire += streamsAsText(
+						sdktranslator.TranslateStream(
+							t.Context(), from, sdktranslator.FormatClaude, "synthetic", nil, nil, []byte(`[DONE]`),
+							&state,
+						),
+					)
+					if strings.Count(wire, "event: message_start\n") != 1 {
+						t.Fatalf("stream restarted its message: %s", wire)
+					}
+					for line := range strings.SplitSeq(wire, "\n") {
+						if data, ok := strings.CutPrefix(line, "data: "); ok && gjson.Get(
+							data, "type",
+						).String() == "message_start" {
+							return gjson.Get(data, "message.id").String()
+						}
+					}
+					return ""
+				}
+				const withoutID = `{"candidates":[{"content":{"parts":[{"text":"ok"}]},"finishReason":"STOP"}]}`
+				for _, translate := range []func(string) string{plainID, streamID} {
+					first, second := translate(withoutID), translate(withoutID)
+					if !strings.HasPrefix(first, "msg_") || !strings.HasPrefix(second, "msg_") || first == second {
+						t.Fatalf("missing or repeated response ID: %q %q", first, second)
+					}
+					if got := translate((`{"responseId":"upstream_id","candidates":[{"content":{"parts":[{` +
+						`"text":"ok"}]},"finishReason":"STOP"}]}`)); got != "upstream_id" {
+						t.Fatalf("changed upstream ID: %q", got)
+					}
+				}
+			},
+		)
 	}
 }

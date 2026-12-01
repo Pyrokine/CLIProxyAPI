@@ -31,6 +31,7 @@ func newUpstreamAttemptContext(ctx context.Context, stream bool) context.Context
 		ctx = context.Background()
 	}
 	ctx = internallogging.WithResponseHeadersHolder(ctx)
+	ctx = internallogging.WithResponseLogAttempt(ctx)
 	ctx = coreusage.WithStream(ctx, stream)
 	return context.WithValue(ctx, upstreamResponseHeadersKey{}, &upstreamResponseHeadersHolder{})
 }

@@ -129,7 +129,7 @@ func externalRouteTraceMetadata(metadata map[string]any) map[string]any {
 	}
 	out := make(map[string]any, len(metadata))
 	for key, value := range metadata {
-		if isRouteTraceMetadataKey(key) {
+		if isRouteTraceMetadataKey(key) || key == affinityAttemptMetadataKey {
 			continue
 		}
 		out[key] = value

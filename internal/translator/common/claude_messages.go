@@ -4,9 +4,32 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/Pyrokine/CLIProxyAPI/v6/internal/registry"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
 )
+
+// ClaudeDefaultMaxTokens selects the budget for an omitted compatibility request field.
+func ClaudeDefaultMaxTokens(modelName string, info *registry.ModelInfo) int {
+	wireModel := modelName
+	if info == nil {
+		info = registry.LookupModelInfo(modelName, "claude")
+	} else if info.ID != "" {
+		wireModel = info.ID
+	}
+	fable := strings.Contains(strings.ToLower(strings.TrimSpace(wireModel)), "fable")
+	fallback := 32000
+	if fable {
+		fallback = 64000
+	}
+	if info == nil || info.MaxCompletionTokens <= 0 {
+		return fallback
+	}
+	if fable {
+		return min(info.MaxCompletionTokens, fallback)
+	}
+	return info.MaxCompletionTokens
+}
 
 // ClaudeMessageAccumulator groups consecutive Claude messages by role.
 type ClaudeMessageAccumulator struct {
@@ -145,21 +168,74 @@ func alignToolResults(content gjson.Result, toolUseIDs []string, typePath, typeN
 	return gjson.ParseBytes(JoinRawArray(ordered))
 }
 
-// ClaudeToolResultContent 提取工具结果中的内联图片，合并文本并保留其他 JSON 内容
+// ClaudeDocumentText returns the contents of a plain-text Claude document.
+func ClaudeDocumentText(part gjson.Result) (string, bool) {
+	if part.Get("type").String() != "document" || part.Get("source.type").String() != "text" {
+		return "", false
+	}
+	text := part.Get("source.text")
+	if text.Type != gjson.String || strings.TrimSpace(text.String()) == "" {
+		return "", false
+	}
+	var lines []string
+	if title := strings.TrimSpace(part.Get("title").String()); title != "" {
+		lines = append(lines, "Title: "+title)
+	}
+	if contextText := strings.TrimSpace(part.Get("context").String()); contextText != "" {
+		lines = append(lines, "Context: "+contextText)
+	}
+	return strings.Join(append(lines, text.String()), "\n"), true
+}
+
+// ClaudeGeminiResultMedia translates inline media without following URLs or resolving file IDs.
+func ClaudeGeminiResultMedia(part gjson.Result, preservePartialImage bool) []byte {
+	typ := part.Get("type").String()
+	if typ != "image" && typ != "document" {
+		return nil
+	}
+	source := part.Get("source")
+	mime, data := source.Get("media_type"), source.Get("data")
+	if source.Get("type").String() != "base64" {
+		return nil
+	}
+	validMIME := mime.Type == gjson.String && mime.String() != ""
+	validData := data.Type == gjson.String && data.String() != ""
+	if !(typ == "image" && preservePartialImage) && (!validMIME || !validData) {
+		return nil
+	}
+	out := []byte(`{"inlineData":{}}`)
+	if validMIME {
+		out, _ = sjson.SetRawBytes(out, "inlineData.mimeType", []byte(mime.Raw))
+	}
+	if validData {
+		out, _ = sjson.SetRawBytes(out, "inlineData.data", []byte(data.Raw))
+	}
+	return out
+}
+
+// ClaudeToolResultContent 提取工具结果中的内联媒体，合并文本并保留其他 JSON 内容
 func ClaudeToolResultContent(content gjson.Result) (gjson.Result, []gjson.Result) {
 	if !content.IsArray() || len(content.Array()) == 0 {
 		return content, nil
 	}
 
 	var texts []string
-	var images []gjson.Result
+	var media []gjson.Result
 	var remaining [][]byte
 	allText := true
 	for _, part := range content.Array() {
 		source := part.Get("source")
-		if part.Get("type").String() == "image" && source.Get("type").String() == "base64" &&
-			source.Get("media_type").String() != "" && source.Get("data").String() != "" {
-			images = append(images, source)
+		kind := part.Get("type").String()
+		mime, data := source.Get("media_type"), source.Get("data")
+		if (kind == "image" || kind == "document") && source.Get("type").String() == "base64" &&
+			mime.Type == gjson.String && mime.String() != "" && data.Type == gjson.String && data.String() != "" {
+			media = append(media, source)
+			continue
+		}
+		if text, ok := ClaudeDocumentText(part); ok {
+			converted, _ := sjson.SetBytes([]byte(`{"type":"text"}`), "text", text)
+			remaining = append(remaining, converted)
+			texts = append(texts, text)
 			continue
 		}
 		remaining = append(remaining, []byte(part.Raw))
@@ -170,10 +246,10 @@ func ClaudeToolResultContent(content gjson.Result) (gjson.Result, []gjson.Result
 		}
 	}
 	if !allText {
-		return gjson.ParseBytes(JoinRawArray(remaining)), images
+		return gjson.ParseBytes(JoinRawArray(remaining)), media
 	}
 	result, _ := sjson.SetBytes([]byte(`{"text":""}`), "text", strings.Join(texts, "\n"))
-	return gjson.ParseBytes(result), images
+	return gjson.ParseBytes(result), media
 }
 
 func claudeMessageContentParts(content gjson.Result) [][]byte {

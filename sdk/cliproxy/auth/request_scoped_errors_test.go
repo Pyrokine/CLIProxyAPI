@@ -13,6 +13,7 @@ import (
 	internalconfig "github.com/Pyrokine/CLIProxyAPI/v6/internal/config"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/registry"
 	cliproxyexecutor "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/executor"
+	coreusage "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/usage"
 )
 
 type requestScopedTestError struct {
@@ -336,6 +337,12 @@ func TestApplyRequestScopedErrorRuleActionMatrix(t *testing.T) {
 			wantKey:     "model-a", wantGeneration: 7, forceCooldown: true,
 		},
 		{
+			name: "continue preserves explicit no retry", action: RequestScopedActionContinue,
+			disposition: requestScopedDispositionWithRetry(base, cliproxyexecutor.RetryDirectiveNoRetry),
+			wantStop:    true, wantRetry: cliproxyexecutor.RetryDirectiveNoRetry,
+			wantScope: cliproxyexecutor.StateEffectScopeRequest,
+		},
+		{
 			name: "continue unknown", action: RequestScopedActionContinue,
 			disposition: requestScopedDispositionWithOutcome(base, cliproxyexecutor.ExecutionOutcomeUnknown),
 			wantRetry:   cliproxyexecutor.RetryDirectiveNoRetry, wantScope: cliproxyexecutor.StateEffectScopeRequest,
@@ -377,15 +384,25 @@ func TestApplyRequestScopedErrorRuleActionMatrix(t *testing.T) {
 						},
 					},
 				}
-				upstream := &requestScopedTestError{status: 400, message: "matched"}
+				upstream := &requestScopedDispositionError{
+					requestScopedTestError: &requestScopedTestError{status: 400, message: "matched"},
+					disposition:            test.disposition,
+				}
 				result := Result{
 					AuthID: auth.ID, AuthGeneration: auth.Generation, Provider: auth.Provider, Model: model,
 					ModelQuotaEpoch: 23, StateGeneration: 99, Disposition: test.disposition,
 					Error: errorForResultWithDisposition(upstream, test.disposition, 99),
 				}
-				decision := manager.applyRequestScopedErrorRule(auth, upstream, &result)
+				decision := manager.applyRequestScopedErrorRule(t.Context(), auth, upstream, &result)
 				if !decision.matched || decision.action != test.action || decision.stop != test.wantStop {
 					t.Fatalf("decision = %#v", decision)
+				}
+				wantCode := coreusage.FailureRequestScopedCode
+				if test.forceCooldown {
+					wantCode = coreusage.FailureForceCooldownCode
+				}
+				if got := coreusage.FailureCodeFromError(decision.err); got != wantCode {
+					t.Fatalf("usage failure code = %q, want %q", got, wantCode)
 				}
 				if result.Disposition.RetryDirective !=
 					test.wantRetry ||
@@ -428,6 +445,36 @@ func TestApplyRequestScopedErrorRuleActionMatrix(t *testing.T) {
 				}
 			},
 		)
+	}
+}
+
+func TestRequestScopedUsageAndDispatchShareAttemptRules(t *testing.T) {
+	manager := NewManager(nil, nil, nil)
+	rules := []internalconfig.RequestScopedErrorRule{
+		{
+			Status: http.StatusBadRequest, Match: []string{"fixture refusal"},
+			Action: RequestScopedActionStopAndCooldown,
+		},
+	}
+	credential := &Auth{ID: "fixture", Provider: "codex", Metadata: map[string]any{"request_scoped_errors": rules}}
+	oldAttempt := manager.withAttemptRequestScopedRules(t.Context(), credential)
+	rules[0].Match[0] = "changed rule"
+	newAttempt := manager.withAttemptRequestScopedRules(t.Context(), credential)
+	err := &requestScopedTestError{status: http.StatusBadRequest, message: "fixture refusal"}
+	for _, tc := range []struct {
+		ctx  context.Context
+		want string
+	}{
+		{oldAttempt, coreusage.FailureForceCooldownCode},
+		{newAttempt, ""},
+	} {
+		result := executionResult(
+			credential, "codex", "fixture-model", err, cliproxyexecutor.DispatchPhaseResponseStarted,
+		)
+		decision := manager.applyRequestScopedErrorRule(tc.ctx, credential, err, &result)
+		if got := UsageFailureCodeForAttempt(tc.ctx, err); got != tc.want || decision.matched != (tc.want != "") {
+			t.Fatalf("failure code=%q rule matched=%t; want %q", got, decision.matched, tc.want)
+		}
 	}
 }
 
@@ -903,7 +950,7 @@ func TestRequestScopedErrorForceCooldownOverridesDisableCooling(t *testing.T) {
 				result := executionResult(
 					current, current.Provider, model, upstream, cliproxyexecutor.DispatchPhaseMaybeSent,
 				)
-				manager.applyRequestScopedErrorRule(current, upstream, &result)
+				manager.applyRequestScopedErrorRule(t.Context(), current, upstream, &result)
 				before := time.Now()
 				manager.MarkResult(context.Background(), result)
 				updated := getExecutionOutcomeTestAuth(t, manager, current.ID)
@@ -944,7 +991,7 @@ func TestRequestScopedErrorForceCooldownKeepsLaterDeadline(t *testing.T) {
 		upstream,
 		cliproxyexecutor.DispatchPhaseMaybeSent,
 	)
-	manager.applyRequestScopedErrorRule(current, upstream, &result)
+	manager.applyRequestScopedErrorRule(t.Context(), current, upstream, &result)
 	manager.MarkResult(context.Background(), result)
 
 	state := getExecutionOutcomeTestAuth(t, manager, current.ID).ModelStates[model]
@@ -966,7 +1013,7 @@ func TestRequestScopedErrorRetryAfterSurvivesActionWrapper(t *testing.T) {
 		},
 	}
 	result := executionResult(auth, "claude", "model", upstream, cliproxyexecutor.DispatchPhaseMaybeSent)
-	decision := NewManager(nil, nil, nil).applyRequestScopedErrorRule(auth, upstream, &result)
+	decision := NewManager(nil, nil, nil).applyRequestScopedErrorRule(t.Context(), auth, upstream, &result)
 	got := retryAfterFromError(decision.err)
 	if got == nil || *got != retryAfter {
 		t.Fatalf("Retry-After through action wrapper = %v, want %v", got, retryAfter)

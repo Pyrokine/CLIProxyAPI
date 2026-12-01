@@ -18,19 +18,24 @@ func executionDispositionForAttempt(
 	model string,
 ) cliproxyexecutor.ExecutionDisposition {
 	disposition := executionDispositionForError(err, fallbackPhase)
+	modelKey := canonicalModelKey(model)
 	if isCloudflareOriginStatus(statusCodeFromError(err)) &&
 		disposition.EffectScope == cliproxyexecutor.StateEffectScopeExactModel &&
-		canonicalModelKey(model) == "" {
+		modelKey == "" {
 		disposition.EffectScope = cliproxyexecutor.StateEffectScopeCredential
 	}
 	switch disposition.EffectScope {
 	case cliproxyexecutor.StateEffectScopeExactModel:
 		if disposition.EffectKey == "" {
-			disposition.EffectKey = canonicalModelKey(model)
+			disposition.EffectKey = modelKey
 		}
 	case cliproxyexecutor.StateEffectScopeQuotaFamily:
 		if disposition.EffectKey == "" {
-			disposition.EffectKey = quotaFamilyKey(auth, model)
+			if auth == nil {
+				disposition.EffectKey = modelKey
+			} else {
+				disposition.EffectKey = quotaFamilyKey(auth, model)
+			}
 		}
 	case cliproxyexecutor.StateEffectScopeCredential:
 		if disposition.EffectKey == "" && auth != nil {
@@ -73,6 +78,13 @@ func executionDispositionForError(
 		}
 	} else if status != 0 {
 		disposition = cliproxyexecutor.HTTPStatusDisposition(status, retryAfterFromError(err) != nil)
+		if status == http.StatusTooManyRequests {
+			if errorDispositionUsesCredentialState(err) {
+				disposition.EffectScope = cliproxyexecutor.StateEffectScopeCredential
+			} else if isModelCapacityError(err) {
+				disposition.EffectScope = cliproxyexecutor.StateEffectScopeExactModel
+			}
+		}
 	} else if fallbackPhase == cliproxyexecutor.DispatchPhaseNotSent {
 		disposition = cliproxyexecutor.ExecutionDisposition{
 			DispatchPhase:  fallbackPhase,
@@ -597,8 +609,11 @@ func quotaFamilyStateAllowsRefreshRecovery(model string, state *ModelState, fami
 }
 
 func quotaFamilyKey(auth *Auth, model string) string {
-	modelKey := canonicalModelKey(model)
-	if state, _ := findModelState(auth, modelKey); state != nil {
+	if auth == nil {
+		return canonicalModelKey(model)
+	}
+	state, modelKey := findModelState(auth, model)
+	if state != nil {
 		if family := strings.TrimSpace(state.Quota.Family); family != "" {
 			return family
 		}

@@ -3,6 +3,7 @@ package helps
 import (
 	"crypto/sha256"
 	"encoding/binary"
+	"fmt"
 	"strconv"
 	"strings"
 
@@ -53,8 +54,39 @@ func DerivedAntigravitySessionID(metadataSets ...map[string]any) string {
 		return ""
 	}
 	sum := sha256.Sum256([]byte("cli-proxy-api:antigravity:derived-session\x00" + derivedID))
-	value := int64(binary.BigEndian.Uint64(sum[:8])) & 0x7FFFFFFFFFFFFFFF
-	return "-" + strconv.FormatInt(value, 10)
+	return antigravitySessionDecimal(sum[:])
+}
+
+// AntigravitySessionIdentity prefers canonical child identities over execution or derived metadata.
+func AntigravitySessionIdentity(metadataSets ...map[string]any) string {
+	for _, key := range []string{
+		cliproxyexecutor.CanonicalSessionIDMetadataKey,
+		cliproxyexecutor.ExecutionSessionMetadataKey,
+		cliproxyexecutor.DerivedSessionIDMetadataKey,
+	} {
+		for _, metadata := range metadataSets {
+			if value := metadataString(metadata, key); value != "" {
+				return key + ":" + value
+			}
+		}
+	}
+	return ""
+}
+
+// ScopeAntigravitySessionID maps a session identity and upstream scope to the provider's decimal format.
+func ScopeAntigravitySessionID(identity string, scope ...string) string {
+	digest := sha256.New()
+	// The SHA-256 writer never returns an error.
+	_, _ = fmt.Fprintf(digest, "cli-proxy-api:antigravity:wire-session:%d:%s", len(identity), identity)
+	for _, value := range scope {
+		_, _ = fmt.Fprintf(digest, "%d:%s", len(value), value)
+	}
+	return antigravitySessionDecimal(digest.Sum(nil))
+}
+
+func antigravitySessionDecimal(sum []byte) string {
+	value := binary.BigEndian.Uint64(sum[:8]) & 0x7FFFFFFFFFFFFFFF
+	return "-" + strconv.FormatUint(value, 10)
 }
 
 func metadataString(metadata map[string]any, key string) string {

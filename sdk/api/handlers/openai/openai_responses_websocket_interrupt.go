@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"strings"
 	"sync"
@@ -120,13 +121,25 @@ func readResponsesWebsocketInput(
 		defer close(done)
 		defer close(input)
 		for {
-			kind, payload, errRead := conn.ReadMessage()
+			kind, reader, errRead := conn.NextReader()
 			if errRead != nil {
 				cancel(errRead)
 				return
 			}
 			if kind != websocket.TextMessage && kind != websocket.BinaryMessage {
 				continue
+			}
+			payload, errRead := io.ReadAll(io.LimitReader(reader, wsMaxMessageBytes+1))
+			if errRead != nil {
+				cancel(errRead)
+				return
+			}
+			// Gorilla's read limit is applied before permessage-deflate decompression.
+			if len(payload) > wsMaxMessageBytes {
+				errSize := &websocket.CloseError{Code: websocket.CloseMessageTooBig, Text: "message too big"}
+				_, _, _ = writer.closeForUpstreamError(errSize)
+				cancel(errSize)
+				return
 			}
 			if json.Valid(payload) && gjson.GetBytes(payload, "type").String() == "response.interrupt" {
 				appendResponsesInterruptDiagnostic(timeline, payload, "")
@@ -200,9 +213,9 @@ func (h *ResponsesAPIHandler) forwardResponsesWebsocketInterrupt(
 	if !ok || executor == nil {
 		return cliproxyexecutor.ErrNoActiveUpstreamWebsocket
 	}
-	sender, ok := executor.(interface {
+	sender, ok := coreauth.ExecutorCapability[interface {
 		InterruptExecutionSession(context.Context, string, []byte) error
-	})
+	}](executor)
 	if !ok {
 		return fmt.Errorf("upstream executor does not support response.interrupt")
 	}

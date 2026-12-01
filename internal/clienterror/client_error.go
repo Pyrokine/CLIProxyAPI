@@ -12,7 +12,6 @@ import (
 )
 
 var requestFaultCodes = map[string]struct{}{
-	"cyber_policy":                {},
 	"context_length_exceeded":     {},
 	"message_too_big":             {},
 	"string_above_max_length":     {},
@@ -47,6 +46,10 @@ func HTTPStatusFromError(err error) int {
 			return status
 		}
 	}
+	var limitErr *http.MaxBytesError
+	if errors.As(err, &limitErr) && limitErr != nil {
+		return http.StatusRequestEntityTooLarge
+	}
 	if errors.Is(err, context.Canceled) {
 		return StatusClientClosedRequest
 	}
@@ -79,34 +82,28 @@ func ResponseBodyFromError(err error) ([]byte, bool) {
 // IsRequestFault reports whether an upstream failure is caused by the request
 // and therefore must not rotate or penalize credentials.
 func IsRequestFault(status int, err error) bool {
-	if status <= 0 && err != nil {
-		type statusCoder interface {
-			StatusCode() int
-		}
-		var statusErr statusCoder
-		if errors.As(err, &statusErr) && statusErr != nil {
-			status = statusErr.StatusCode()
-		}
+	if status <= 0 {
+		status = HTTPStatusFromError(err)
 	}
-	// Payment and rate-limit statuses are authoritative even when an upstream
-	// pairs them with a generic invalid_request_error body.
+	body := structuredErrorBody(err)
+	if hasContentPolicyCode(body) {
+		return true
+	}
+	// Generic payment and rate-limit errors retain their credential scope.
 	if status == http.StatusPaymentRequired || status == http.StatusTooManyRequests {
 		return false
 	}
-	// Authentication failures remain credential-scoped when the upstream uses
-	// the generic invalid_request_error code alongside authentication_error.
-	if status == http.StatusUnauthorized && hasAuthenticationErrorBody(err) {
+	if status == http.StatusUnauthorized && hasAuthenticationErrorBody(body) {
 		return false
 	}
 	if IsClaudeThreadNotFound(status, err) {
 		return true
 	}
-	// Model-not-found responses describe credential/model capability rather than
-	// a caller request fault, so routing may try another credential.
-	if hasModelNotFoundErrorBody(err) {
+	// Model-not-found describes the selected credential's model capability.
+	if hasModelNotFoundErrorBody(err, body) {
 		return false
 	}
-	if hasRequestFaultBody(err) || err != nil && IsItemNotPersisted(err.Error()) {
+	if hasRequestFaultBody(body) || err != nil && IsItemNotPersisted(err.Error()) {
 		return true
 	}
 	switch status {
@@ -150,69 +147,122 @@ func IsClaudeThreadNotFound(status int, err error) bool {
 	return strings.Contains(lower, "thread state") && strings.Contains(lower, "previous_message_id")
 }
 
-func hasModelNotFoundErrorBody(err error) bool {
-	if err == nil {
+// IsContentPolicyError reports a recognized policy code in an upstream error.
+// Text from messages, completions, or diagnostics is not a policy signal.
+func IsContentPolicyError(err error) bool {
+	return hasContentPolicyCode(structuredErrorBody(err))
+}
+
+// IsDevinRequestPermissionDenied distinguishes a refused request from a Devin
+// account permission error. Call it with the original HTTP error or Connect trailer body.
+func IsDevinRequestPermissionDenied(status int, body []byte) bool {
+	if status != http.StatusForbidden {
 		return false
 	}
-	body := strings.TrimSpace(err.Error())
-	if body == "" {
+	payload := parseErrorObject(string(body))
+	if errorField(payload, "error.code") != "permission_denied" {
 		return false
 	}
-	if code, _, found := strings.Cut(strings.ToLower(body), ":"); found &&
-		(code == "model_not_found" || code == "model_not_found_error") {
-		return true
-	}
-	if !json.Valid([]byte(body)) {
+	message := errorField(payload, "error.message")
+	return strings.HasPrefix(message, "unable to process request due to an mcp configuration issue.") ||
+		strings.HasPrefix(message, "your request was blocked by our content policy.")
+}
+
+// IsAnthropicCreditBalanceTooLow reports a depleted API credit balance in an
+// Anthropic HTTP error response. Other 400 responses remain request errors.
+func IsAnthropicCreditBalanceTooLow(status int, body []byte) bool {
+	if status != http.StatusBadRequest {
 		return false
 	}
-	for _, path := range []string{"error.code", "code", "response.error.code", "body.error.code"} {
-		code := strings.ToLower(strings.TrimSpace(gjson.Get(body, path).String()))
-		if code == "model_not_found" || code == "model_not_found_error" {
+	payload := parseErrorObject(string(body))
+	return errorField(payload, "error.type") == "invalid_request_error" &&
+		strings.HasPrefix(
+			errorField(payload, "error.message"), "your credit balance is too low to access the anthropic api.",
+		)
+}
+
+var errorCodePaths = [...]string{"error.code", "code", "response.error.code", "body.error.code"}
+var errorTypePaths = [...]string{"error.type", "type", "response.error.type", "body.error.type"}
+
+func structuredErrorBody(err error) gjson.Result {
+	var response interface{ ResponseBody() []byte }
+	if errors.As(err, &response) && response != nil {
+		if body := response.ResponseBody(); len(body) > 0 {
+			return parseErrorObject(string(body))
+		}
+	}
+	for ; err != nil; err = errors.Unwrap(err) {
+		if body := parseErrorObject(err.Error()); body.Exists() {
+			return body
+		}
+	}
+	return gjson.Result{}
+}
+
+func parseErrorObject(raw string) gjson.Result {
+	body := strings.TrimSpace(raw)
+	if strings.HasPrefix(body, "{") && gjson.Valid(body) {
+		return gjson.Parse(body)
+	}
+	return gjson.Result{}
+}
+
+func errorField(body gjson.Result, path string) string {
+	value := body.Get(path)
+	if value.Type == gjson.String {
+		return strings.ToLower(strings.TrimSpace(value.Str))
+	}
+	return ""
+}
+
+func hasContentPolicyCode(body gjson.Result) bool {
+	kind := errorField(body, "type")
+	if kind == "message" || kind == "message_delta" ||
+		(strings.HasPrefix(kind, "response.") && kind != "response.failed" && kind != "response.error") {
+		return false
+	}
+	for _, path := range errorCodePaths {
+		switch errorField(body, path) {
+		case "cyber_policy", "cyber_policy_violation", "bio_policy", "misalignment_policy_violation",
+			"content_policy_violation", "image_content_policy_violation":
 			return true
 		}
 	}
 	return false
 }
 
-func hasAuthenticationErrorBody(err error) bool {
-	if err == nil {
-		return false
+func hasModelNotFoundErrorBody(err error, body gjson.Result) bool {
+	if !body.Exists() && err != nil {
+		if code, _, found := strings.Cut(strings.ToLower(strings.TrimSpace(err.Error())), ":"); found &&
+			(code == "model_not_found" || code == "model_not_found_error") {
+			return true
+		}
 	}
-	body := strings.TrimSpace(err.Error())
-	if body == "" || !json.Valid([]byte(body)) {
-		return false
-	}
-	for _, path := range []string{"error.type", "type", "response.error.type", "body.error.type"} {
-		if errType := strings.ToLower(
-			strings.TrimSpace(
-				gjson.Get(
-					body, path,
-				).String(),
-			),
-		); errType == "authentication_error" {
+	for _, path := range errorCodePaths {
+		if code := errorField(body, path); code == "model_not_found" || code == "model_not_found_error" {
 			return true
 		}
 	}
 	return false
 }
 
-func hasRequestFaultBody(err error) bool {
-	if err == nil {
-		return false
-	}
-	body := strings.TrimSpace(err.Error())
-	if body == "" || !json.Valid([]byte(body)) {
-		return false
-	}
-	for _, path := range []string{"error.code", "code", "response.error.code", "body.error.code"} {
-		code := strings.ToLower(strings.TrimSpace(gjson.Get(body, path).String()))
-		if _, ok := requestFaultCodes[code]; ok {
+func hasAuthenticationErrorBody(body gjson.Result) bool {
+	for _, path := range errorTypePaths {
+		if errorField(body, path) == "authentication_error" {
 			return true
 		}
 	}
-	for _, path := range []string{"error.type", "type", "response.error.type", "body.error.type"} {
-		errType := strings.ToLower(strings.TrimSpace(gjson.Get(body, path).String()))
-		if _, ok := requestFaultTypes[errType]; ok {
+	return false
+}
+
+func hasRequestFaultBody(body gjson.Result) bool {
+	for _, path := range errorCodePaths {
+		if _, ok := requestFaultCodes[errorField(body, path)]; ok {
+			return true
+		}
+	}
+	for _, path := range errorTypePaths {
+		if _, ok := requestFaultTypes[errorField(body, path)]; ok {
 			return true
 		}
 	}

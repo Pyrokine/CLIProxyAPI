@@ -54,13 +54,14 @@ type Error struct {
 }
 
 type errorState struct {
-	DispatchPhase   cliproxyexecutor.DispatchPhase    `json:"dispatch_phase,omitempty"`
-	Outcome         cliproxyexecutor.ExecutionOutcome `json:"outcome,omitempty"`
-	RetryDirective  cliproxyexecutor.RetryDirective   `json:"retry_directive,omitempty"`
-	EffectScope     cliproxyexecutor.StateEffectScope `json:"effect_scope,omitempty"`
-	EffectKey       string                            `json:"effect_key,omitempty"`
-	StateGeneration uint64                            `json:"state_generation,omitempty"`
-	cause           error
+	DispatchPhase      cliproxyexecutor.DispatchPhase    `json:"dispatch_phase,omitempty"`
+	Outcome            cliproxyexecutor.ExecutionOutcome `json:"outcome,omitempty"`
+	RetryDirective     cliproxyexecutor.RetryDirective   `json:"retry_directive,omitempty"`
+	EffectScope        cliproxyexecutor.StateEffectScope `json:"effect_scope,omitempty"`
+	EffectKey          string                            `json:"effect_key,omitempty"`
+	StateGeneration    uint64                            `json:"state_generation,omitempty"`
+	TransientRateLimit bool                              `json:"transient_rate_limit,omitempty"`
+	cause              error
 }
 
 var errorStates sync.Map

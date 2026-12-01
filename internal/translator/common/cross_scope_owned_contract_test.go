@@ -179,7 +179,8 @@ func TestCrossScopeSDKResponsesStartingModels(t *testing.T) {
 									}
 									found = true
 									wantModel := request.model
-									if tc.name == "Gemini" {
+									if tc.name == "Gemini" ||
+										tc.name == "Claude" && request.name == "original request" {
 										wantModel = "provider-model"
 									}
 									output := payload.Get("response.output")

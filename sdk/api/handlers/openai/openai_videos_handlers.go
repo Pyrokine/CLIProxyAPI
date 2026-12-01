@@ -849,7 +849,7 @@ func (h *APIHandler) VideosCreate(c *gin.Context) {
 	if err != nil {
 		writeVideosFailedError(
 			c,
-			http.StatusBadRequest,
+			handlers.RequestBodyErrorStatus(err),
 			defaultXAIVideosModel,
 			"invalid_request_error",
 			fmt.Sprintf("Invalid request: %v", err),
@@ -896,7 +896,7 @@ func (h *APIHandler) handleXAIVideosNativePost(c *gin.Context, mutation bool) {
 	rawJSON, videoID, err := readXAIVideosNativeRequest(c, mutation)
 	if err != nil {
 		c.JSON(
-			http.StatusBadRequest, handlers.ErrorResponse{
+			handlers.RequestBodyErrorStatus(err), handlers.ErrorResponse{
 				Error: handlers.ErrorDetail{
 					Message: fmt.Sprintf("Invalid request: %v", err),
 					Type:    "invalid_request_error",

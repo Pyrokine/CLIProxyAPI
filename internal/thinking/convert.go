@@ -67,7 +67,8 @@ const (
 //   - 513-1024  → low
 //   - 1025-8192 → medium
 //   - 8193-24576 → high
-//   - 24577+    → xhigh
+//   - 24577-32768 → xhigh
+//   - 32769+      → max
 //
 // Returns:
 //   - level: The converted thinking level string
@@ -89,8 +90,10 @@ func ConvertBudgetToLevel(budget int) (string, bool) {
 		return string(levelMedium), true
 	case budget <= thresholdHigh:
 		return string(LevelHigh), true
-	default:
+	case budget <= levelToBudgetMap[string(LevelXHigh)]:
 		return string(LevelXHigh), true
+	default:
+		return string(LevelMax), true
 	}
 }
 

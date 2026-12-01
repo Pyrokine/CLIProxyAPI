@@ -102,7 +102,8 @@ func (e *apiKeyReservationUsageExecutor) ExecuteStream(
 	}
 	reporter := newUsageReporter(ctx, e, req.Model, auth)
 	reporter.publish(ctx, coreusage.Detail{InputTokens: 20, TotalTokens: 20})
-	chunks := make(chan coreexecutor.StreamChunk, 1)
+	chunks := make(chan coreexecutor.StreamChunk, 2)
+	chunks <- coreexecutor.StreamChunk{Payload: []byte(`{"choices":[{"index":0,"delta":{"content":"fixture"}}]}`)}
 	chunks <- coreexecutor.StreamChunk{Terminal: true}
 	close(chunks)
 	return &coreexecutor.StreamResult{Chunks: chunks}, nil
@@ -440,10 +441,17 @@ func TestAPIKeyReservationUsageEvidenceSettlesAfterStreamDeliveryFailure(t *test
 		[]byte(`{"model":"`+harness.model+`","stream":true}`),
 		"",
 	)
+	payload, ok := <-chunks
+	if !ok || payload.Terminal || len(payload.Payload) == 0 || payload.Acknowledge == nil {
+		t.Fatalf("first stream payload = %+v", payload)
+	}
+	payload.Acknowledge(nil)
+	terminal := false
 	for chunk := range chunks {
-		if !chunk.Terminal || chunk.Acknowledge == nil {
+		if terminal || !chunk.Terminal || chunk.Acknowledge == nil {
 			t.Fatalf("stream chunk = %+v", chunk)
 		}
+		terminal = true
 		select {
 		case <-harness.gate.entered:
 		case <-time.After(time.Second):
@@ -451,6 +459,9 @@ func TestAPIKeyReservationUsageEvidenceSettlesAfterStreamDeliveryFailure(t *test
 		}
 		chunk.Acknowledge(errors.New("downstream write failed"))
 		harness.gate.unblock()
+	}
+	if !terminal {
+		t.Fatal("missing terminal stream chunk")
 	}
 	for errMsg := range errs {
 		if errMsg != nil {

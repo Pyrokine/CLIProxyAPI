@@ -8,7 +8,9 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"slices"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/tidwall/gjson"
@@ -55,6 +57,48 @@ func Walk(value gjson.Result, path, field string, paths *[]string) {
 	case gjson.String, gjson.Number, gjson.True, gjson.False, gjson.Null:
 		// Terminal types - no further traversal needed
 	}
+}
+
+// walkSchema visits only schema objects, leaving names and literal values uninterpreted.
+func walkSchema(value gjson.Result, path string, visit func(gjson.Result, string)) {
+	if !value.IsObject() {
+		return
+	}
+	visit(value, path)
+	forEachSchemaChild(
+		value, func(child gjson.Result, relative string) {
+			walkSchema(child, joinPath(path, relative), visit)
+		},
+	)
+}
+
+func forEachSchemaChild(value gjson.Result, visit func(gjson.Result, string)) {
+	value.ForEach(
+		func(key, child gjson.Result) bool {
+			keyword := key.String()
+			switch {
+			case slices.Contains(SchemaMapKeywords[:], keyword) && child.IsObject():
+				child.ForEach(
+					func(name, schema gjson.Result) bool {
+						visit(schema, joinPath(keyword, escapeGJSONPathKey(name.String())))
+						return true
+					},
+				)
+			case slices.Contains(SchemaValueKeywords[:], keyword):
+				if child.IsArray() {
+					child.ForEach(
+						func(index, schema gjson.Result) bool {
+							visit(schema, joinPath(keyword, strconv.FormatInt(index.Int(), 10)))
+							return true
+						},
+					)
+				} else {
+					visit(child, keyword)
+				}
+			}
+			return true
+		},
+	)
 }
 
 // RenameKey renames a key in a JSON string by moving its value to a new key path
@@ -228,73 +272,474 @@ func FixJSON(input string) string {
 }
 
 func canonicalToolName(name string) string {
-	canonical := strings.TrimSpace(name)
-	return strings.ToLower(canonical)
+	return strings.ToLower(strings.TrimLeft(strings.TrimSpace(name), "_"))
 }
 
-// ToolNameMapFromClaudeRequest returns a canonical-name -> original-name map extracted from a Claude request.
-// It is used to restore exact tool name casing for clients that require strict tool name matching (e.g. Claude Code).
+func jsonArray(value gjson.Result) []gjson.Result {
+	if value.IsArray() {
+		return value.Array()
+	}
+	return nil
+}
+
+// ClaudeToolDeclarations returns the final client-tool table and known names for
+// providers with one declaration list. History calls do not declare tools.
+func ClaudeToolDeclarations(rawJSON []byte) ([]gjson.Result, []string) {
+	type toolState struct {
+		definition gjson.Result
+		active     bool
+	}
+	var order []string
+	var tools map[string]toolState
+	store := func(tool gjson.Result, active bool) {
+		name := tool.Get("name")
+		if name.Type != gjson.String || strings.TrimSpace(name.String()) == "" {
+			return
+		}
+		switch kind := strings.ToLower(strings.TrimSpace(tool.Get("type").String())); {
+		case kind == "web_search", strings.HasPrefix(kind, "web_search_"), strings.HasPrefix(kind, "tool_search_tool_"):
+			return // Provider-operated search cannot be sent as a client function.
+		}
+		if tools == nil {
+			tools = make(map[string]toolState)
+		}
+		key := name.String()
+		if _, exists := tools[key]; !exists {
+			order = append(order, key)
+		}
+		tools[key] = toolState{tool, active}
+	}
+	for _, tool := range jsonArray(gjson.GetBytes(rawJSON, "tools")) {
+		if tool.IsObject() {
+			store(tool, tool.Get("defer_loading").Type != gjson.True)
+		}
+	}
+	if bytes.Contains(rawJSON, []byte("tool_addition")) || bytes.Contains(
+		rawJSON, []byte("tool_removal"),
+	) || bytes.Contains(rawJSON, []byte(`\u`)) {
+		for _, message := range jsonArray(gjson.GetBytes(rawJSON, "messages")) {
+			if message.Get("role").String() != "system" {
+				continue
+			}
+			for _, block := range jsonArray(message.Get("content")) {
+				change := block.Get("type").String()
+				if change != "tool_addition" && change != "tool_removal" {
+					continue
+				}
+				tool := block.Get("tool")
+				switch tool.Get("type").String() {
+				case "tool_reference":
+					name := tool.Get("name")
+					if !name.Exists() {
+						name = tool.Get("tool_name")
+					}
+					if key := name.String(); name.Type == gjson.String {
+						if current, exists := tools[key]; exists {
+							current.active = change == "tool_addition"
+							tools[key] = current
+						}
+					}
+				case "tool_definition", "":
+					if definition := tool.Get("definition"); change == "tool_addition" && definition.IsObject() {
+						store(definition, true)
+					}
+				}
+			}
+		}
+	}
+	active := make([]gjson.Result, 0, len(order))
+	for _, name := range order {
+		if tool := tools[name]; tool.active {
+			active = append(active, tool.definition)
+		}
+	}
+	return active, order
+}
+
+// ToolNameMapFromClaudeRequest indexes the active Claude client declarations.
 func ToolNameMapFromClaudeRequest(rawJSON []byte) map[string]string {
-	if len(rawJSON) == 0 || !gjson.ValidBytes(rawJSON) {
+	if !gjson.ValidBytes(rawJSON) {
 		return nil
 	}
-
-	tools := gjson.GetBytes(rawJSON, "tools")
-	if !tools.Exists() || !tools.IsArray() {
-		return nil
+	var names map[string]string
+	tools, _ := ClaudeToolDeclarations(rawJSON)
+	for _, tool := range tools {
+		addClaudeToolName(&names, tool.Get("name").String())
 	}
+	return names
+}
 
-	toolResults := tools.Array()
-	out := make(map[string]string, len(toolResults))
-	tools.ForEach(
-		func(_, tool gjson.Result) bool {
-			name := strings.TrimSpace(tool.Get("name").String())
-			if name == "" {
-				return true
-			}
-			key := canonicalToolName(name)
-			if key == "" {
-				return true
-			}
-			if _, exists := out[key]; !exists {
-				out[key] = name
-			}
-			return true
-		},
-	)
+// ClaudeChatToolNames resolves sent Chat functions without aliasing a known, unsent symbol.
+type ClaudeChatToolNames struct {
+	canonical map[string]string
+	omitted   map[string]struct{}
+}
 
-	if len(out) == 0 {
-		return nil
+func NewClaudeChatToolNames(original, request []byte) ClaudeChatToolNames {
+	var names ClaudeChatToolNames
+	for _, tool := range jsonArray(gjson.GetBytes(request, "tools")) {
+		if name := tool.Get("function.name"); tool.Get("type").String() == "function" && name.Type == gjson.String {
+			addClaudeToolName(&names.canonical, name.String())
+		}
+	}
+	if len(names.canonical) > 0 {
+		_, known := ClaudeToolDeclarations(original)
+		for _, name := range known {
+			if MapToolName(names.canonical, name) != name {
+				if names.omitted == nil {
+					names.omitted = make(map[string]struct{})
+				}
+				names.omitted[strings.Clone(name)] = struct{}{}
+			}
+		}
+	}
+	return names
+}
+
+func (names ClaudeChatToolNames) Resolve(wireName string) string {
+	if _, omitted := names.omitted[wireName]; omitted {
+		return wireName
+	}
+	return MapToolName(names.canonical, wireName)
+}
+
+func addClaudeToolName(names *map[string]string, name string) {
+	name = strings.Clone(name)
+	key := canonicalToolName(name)
+	if key == "" {
+		return
+	}
+	if *names == nil {
+		*names = make(map[string]string)
+	}
+	if previous, exists := (*names)[key]; !exists {
+		(*names)[key] = name
+	} else if previous != name {
+		// Empty values preserve the upstream spelling for case/underscore collisions.
+		(*names)[key] = ""
+	}
+}
+
+func MapToolName(toolNameMap map[string]string, name string) string {
+	if len(toolNameMap) == 0 {
+		return name
+	}
+	if declared := toolNameMap[canonicalToolName(name)]; declared != "" {
+		return declared
+	}
+	return name
+}
+
+// ClaudeToolProjection pairs one caller declaration with its actual Google wire schema.
+// A zero projection leaves the incoming argument JSON unchanged.
+type ClaudeToolProjection struct {
+	Name     string
+	original gjson.Result
+	wire     gjson.Result
+}
+
+// ClaudeGoogleToolProjections indexes the final request's declarations and their unique source tools.
+type ClaudeGoogleToolProjections struct {
+	byWire    map[string]ClaudeToolProjection
+	canonical map[string]string
+}
+
+func NewClaudeGoogleToolProjections(
+	original []gjson.Result,
+	knownNames []string,
+	sentTools gjson.Result,
+	wireName func(string) string,
+) ClaudeGoogleToolProjections {
+	var tools ClaudeGoogleToolProjections
+	if !sentTools.IsArray() {
+		return tools
+	}
+	byWire := make(map[string]ClaudeToolProjection, len(original))
+	for _, tool := range original {
+		name := tool.Get("name")
+		if name.Type != gjson.String || name.String() == "" {
+			continue
+		}
+		wire := wireName(name.String())
+		if _, exists := byWire[wire]; exists {
+			byWire[wire] = ClaudeToolProjection{} // Ambiguous caller identity.
+		} else {
+			byWire[wire] = ClaudeToolProjection{Name: name.String(), original: tool.Get("input_schema")}
+		}
+	}
+	tools.byWire = make(map[string]ClaudeToolProjection)
+	for _, group := range sentTools.Array() {
+		for _, key := range []string{"functionDeclarations", "function_declarations"} {
+			for _, declaration := range jsonArray(group.Get(key)) {
+				name := declaration.Get("name")
+				if name.Type != gjson.String || name.String() == "" {
+					continue
+				}
+				wire := name.String()
+				addClaudeToolName(&tools.canonical, wire)
+				p := byWire[wire]
+				if p.Name == "" {
+					p.Name = wire
+				}
+				for _, key := range []string{"parametersJsonSchema", "parameters_json_schema", "parameters"} {
+					if schema := declaration.Get(key); schema.Exists() {
+						if p.wire.Exists() || !schema.IsObject() {
+							p.wire = gjson.Result{}
+							break
+						}
+						p.wire = schema
+					}
+				}
+				if _, duplicate := tools.byWire[wire]; duplicate {
+					p = ClaudeToolProjection{Name: wire}
+				}
+				tools.byWire[wire] = p
+			}
+		}
+	}
+	for _, name := range knownNames {
+		for _, key := range [2]string{name, wireName(name)} {
+			if _, exists := tools.byWire[key]; !exists && MapToolName(tools.canonical, key) != key {
+				// Keep a known unsent spelling from being claimed by a similarly named active tool.
+				tools.byWire[key] = ClaudeToolProjection{Name: key}
+			}
+		}
+	}
+	return tools
+}
+
+// Exact looks up a wire declaration without canonical spelling recovery.
+func (tools ClaudeGoogleToolProjections) Exact(name string) ClaudeToolProjection {
+	return tools.byWire[name]
+}
+
+// Resolve prefers an exact wire symbol; canonical spelling is usable only when unique.
+func (tools ClaudeGoogleToolProjections) Resolve(name string) ClaudeToolProjection {
+	if projection, exists := tools.byWire[name]; exists {
+		return projection
+	}
+	return tools.byWire[MapToolName(tools.canonical, name)]
+}
+
+// Clean removes only fields explicitly ruled out by the source and marked as generated on the wire.
+func (tool ClaudeToolProjection) Clean(rawArgs string) string {
+	if !tool.original.IsObject() || !tool.wire.IsObject() ||
+		(!strings.Contains(rawArgs, `"_"`) && !strings.Contains(rawArgs, `"reason"`) && !strings.Contains(
+			rawArgs, `\u`,
+		)) || !gjson.Valid(rawArgs) {
+		return rawArgs
+	}
+	out := rawArgs
+	var visit func(arg gjson.Result, original, wire []gjson.Result, path string, depth int)
+	visit = func(arg gjson.Result, original, wire []gjson.Result, path string, depth int) {
+		if depth >= maxLegacyRefDepth || len(original) == 0 || len(wire) == 0 {
+			return
+		}
+		isObject := arg.IsObject()
+		if !isObject && !arg.IsArray() {
+			return
+		}
+		kind := "array"
+		if isObject {
+			kind = "object"
+		}
+		original = claudeSchemaConjuncts(original, tool.original, kind)
+		wire = claudeSchemaConjuncts(wire, tool.wire, kind)
+		if len(original) == 0 || len(wire) == 0 {
+			return
+		}
+		if !isObject {
+			originalItems := claudeSchemaChildren(original, "items")
+			wireItems := claudeSchemaChildren(wire, "items")
+			arg.ForEach(
+				func(index, value gjson.Result) bool {
+					visit(value, originalItems, wireItems, joinPath(path, strconv.FormatInt(index.Int(), 10)), depth+1)
+					return true
+				},
+			)
+			return
+		}
+		closed := slices.ContainsFunc(
+			original, func(schema gjson.Result) bool {
+				return schema.Get("additionalProperties").Type == gjson.False
+			},
+		)
+		arg.ForEach(
+			func(key, value gjson.Result) bool {
+				name := key.String()
+				escaped := escapeGJSONPathKey(name)
+				childPath := joinPath(path, escaped)
+				propertyPath := joinPath("properties", escaped)
+				declared := claudeSchemaChildren(original, propertyPath)
+				if len(declared) != 0 {
+					visit(value, declared, claudeSchemaChildren(wire, propertyPath), childPath, depth+1)
+				} else if closed && (name == "_" || name == "reason") && claudeProjectedPlaceholder(
+					name, propertyPath, value, original, wire,
+				) {
+					if next, err := sjson.Delete(out, childPath); err == nil {
+						out = next
+					}
+				}
+				return true
+			},
+		)
+	}
+	visit(gjson.Parse(rawArgs), []gjson.Result{tool.original}, []gjson.Result{tool.wire}, "", 0)
+	return out
+}
+
+// Resolve only paths whose schema has a deterministic structural interpretation.
+func claudeSchemaConjuncts(nodes []gjson.Result, root gjson.Result, kind string) []gjson.Result {
+	var out []gjson.Result
+	for _, node := range nodes {
+		if !node.IsObject() || len(out) >= maxLegacyRefDepth {
+			return nil
+		}
+		out = append(out, node)
+	}
+	for i := 0; i < len(out); i++ {
+		node := out[i]
+		for key, value := range node.Map() {
+			switch key {
+			case "type":
+				if !strings.EqualFold(value.String(), kind) && !slices.ContainsFunc(
+					jsonArray(value), func(entry gjson.Result) bool {
+						return strings.EqualFold(entry.String(), kind)
+					},
+				) {
+					return nil
+				}
+			case "$ref", "allOf", "anyOf", "oneOf":
+				var branches []gjson.Result
+				if key == "$ref" {
+					// Older drafts ignore siblings of $ref; don't infer closure from such siblings.
+					for _, field := range []string{
+						"type", "properties", "items", "required", "additionalProperties", "allOf", "anyOf", "oneOf",
+					} {
+						if node.Get(field).Exists() {
+							return nil
+						}
+					}
+					branches = []gjson.Result{resolveLegacySchemaPointer(root, value.String())}
+				} else {
+					branches = jsonArray(value)
+					if len(branches) == 0 || key != "allOf" && len(branches) != 1 {
+						return nil
+					}
+				}
+				for _, branch := range branches {
+					if !branch.IsObject() || len(out) >= maxLegacyRefDepth {
+						return nil
+					}
+					out = append(out, branch)
+				}
+			case "properties", "$defs", "definitions":
+				if !value.IsObject() {
+					return nil
+				}
+			case "required":
+				if !value.IsArray() || slices.ContainsFunc(
+					value.Array(), func(entry gjson.Result) bool { return entry.Type != gjson.String },
+				) {
+					return nil
+				}
+			case "items", "additionalProperties":
+				if !value.IsObject() && value.Type != gjson.True && value.Type != gjson.False {
+					return nil
+				}
+			case "$schema",
+				"$comment",
+				"title",
+				"description",
+				"default",
+				"examples",
+				"readOnly",
+				"writeOnly",
+				"nullable",
+				"format",
+				"minProperties",
+				"maxProperties",
+				"minItems",
+				"maxItems",
+				"uniqueItems",
+				"minLength",
+				"maxLength",
+				"pattern",
+				"minimum",
+				"maximum",
+				"exclusiveMinimum",
+				"exclusiveMaximum",
+				"multipleOf":
+			default:
+				return nil
+			}
+		}
 	}
 	return out
 }
 
-func MapToolName(toolNameMap map[string]string, name string) string {
-	if name == "" || toolNameMap == nil {
-		return name
+func claudeSchemaChildren(nodes []gjson.Result, path string) []gjson.Result {
+	var children []gjson.Result
+	for _, node := range nodes {
+		if child := node.Get(path); child.Exists() {
+			children = append(children, child)
+		}
 	}
-	canonical := canonicalToolName(name)
-	if mapped, ok := toolNameMap[canonical]; ok && mapped != "" {
-		return mapped
+	return children
+}
+
+func claudeProjectedPlaceholder(name, propertyPath string, value gjson.Result, original, wire []gjson.Result) bool {
+	requires := func(result gjson.Result) bool { return result.Type == gjson.String && result.String() == name }
+	for _, node := range original {
+		if slices.ContainsFunc(jsonArray(node.Get("required")), requires) {
+			return false
+		}
 	}
-	base := strings.TrimLeft(canonical, "_")
-	if base == "" {
-		return name
-	}
-	mapped := ""
-	for key, original := range toolNameMap {
-		if strings.TrimLeft(key, "_") != base {
+	matched := false
+	for _, node := range wire {
+		property := node.Get(propertyPath)
+		if !property.Exists() {
 			continue
 		}
-		if mapped != "" && mapped != original {
-			return name
+		required := jsonArray(node.Get("required"))
+		if !property.IsObject() || len(required) != 1 || !requires(required[0]) {
+			return false
 		}
-		mapped = original
+		kind := property.Get("type").String()
+		switch name {
+		case "_":
+			if (value.Type != gjson.True && value.Type != gjson.False) || !strings.EqualFold(
+				kind, "boolean",
+			) || len(property.Map()) != 1 {
+				return false
+			}
+		case "reason":
+			if value.Type != gjson.String || !strings.EqualFold(kind, "string") || len(property.Map()) != 2 ||
+				property.Get("description").String() != placeholderReasonDescription {
+				return false
+			}
+		}
+		matched = true
 	}
-	if mapped != "" {
-		return mapped
+	return matched
+}
+
+// JoinClaudeToolArgumentChunks joins successive Gemini object fragments without decoding numbers.
+func JoinClaudeToolArgumentChunks(chunks []string) string {
+	if len(chunks) <= 1 {
+		return strings.Join(chunks, "")
 	}
-	return name
+	var members []string
+	for _, chunk := range chunks {
+		if !gjson.Valid(chunk) || !gjson.Parse(chunk).IsObject() {
+			return strings.Join(chunks, "")
+		}
+		trimmed := strings.TrimSpace(chunk)
+		if contents := strings.TrimSpace(trimmed[1 : len(trimmed)-1]); contents != "" {
+			members = append(members, contents)
+		}
+	}
+	return "{" + strings.Join(members, ",") + "}"
 }
 
 // SanitizedFunctionNameMap builds an original-name → sanitized-name map from request tools.

@@ -45,12 +45,24 @@ func ResponseTranslationError(param *any) error {
 	return nil
 }
 
+func responsesPatchBridge(provider Format, body []byte) *translatorcommon.ResponsesPatchBridge {
+	switch provider {
+	case FormatGemini, FormatGeminiCLI, FormatAntigravity:
+		return translatorcommon.NewResponsesPatchBridgeWithClientSearch(body)
+	default:
+		return translatorcommon.NewResponsesPatchBridge(body)
+	}
+}
+
 func prepareResponsesPatchRequest(from, to Format, body []byte) ([]byte, error) {
-	if from != FormatOpenAIResponse || to == FormatCodex || to == FormatOpenAIResponse ||
-		translatorcommon.NewResponsesPatchBridge(body) == nil {
+	if from != FormatOpenAIResponse || to == FormatCodex || to == FormatOpenAIResponse {
 		return body, nil
 	}
-	return translatorcommon.NormalizeResponsesPatchTools(body)
+	bridge := responsesPatchBridge(to, body)
+	if bridge == nil {
+		return body, nil
+	}
+	return bridge.NormalizeRequest(body)
 }
 
 func prepareResponsesPatchResponse(from, to Format, original []byte, param *any) (
@@ -66,12 +78,12 @@ func prepareResponsesPatchResponse(from, to Format, original []byte, param *any)
 			return state, state.original, &state.inner
 		}
 	}
-	bridge := translatorcommon.NewResponsesPatchBridge(original)
+	bridge := responsesPatchBridge(from, original)
 	if bridge == nil {
 		return nil, original, param
 	}
 	state := &responsesPatchTranslation{client: original, bridge: bridge}
-	state.original, state.err = translatorcommon.NormalizeResponsesPatchTools(original)
+	state.original, state.err = bridge.NormalizeRequest(original)
 	if from == FormatClaude || from == FormatInteractions {
 		state.original = original
 	}
@@ -186,24 +198,35 @@ func (s *responsesPatchTranslation) stream(frames [][]byte) [][]byte {
 	if s.err == nil {
 		s.err = ResponseTranslationError(&s.inner)
 	}
-	if s.err != nil {
-		if s.closed {
-			return nil
-		}
-		return [][]byte{responsesPatchSSE(s.fail(s.err))}
+	if s.err != nil && s.closed {
+		return nil
 	}
 	var out [][]byte
+	convert := func(payload []byte, sse bool) error {
+		if s.err != nil && (s.closed || !responsesPatchFailure(gjson.GetBytes(payload, "type").String())) {
+			return nil
+		}
+		events, err := s.event(payload)
+		if err != nil {
+			return err
+		}
+		for _, event := range events {
+			if sse {
+				event = responsesPatchSSE(event)
+			}
+			out = append(out, event)
+		}
+		return nil
+	}
 	for _, frame := range frames {
 		trimmed := bytes.TrimSpace(frame)
 		if len(trimmed) == 0 {
 			continue
 		}
 		if trimmed[0] == '{' || bytes.Equal(trimmed, []byte("[DONE]")) {
-			events, err := s.event(trimmed)
-			if err != nil {
+			if err := convert(trimmed, false); err != nil {
 				return [][]byte{responsesPatchSSE(s.fail(err))}
 			}
-			out = append(out, events...)
 			continue
 		}
 		for raw := range bytes.SplitSeq(bytes.ReplaceAll(frame, []byte("\r\n"), []byte("\n")), []byte("\n\n")) {
@@ -216,14 +239,14 @@ func (s *responsesPatchTranslation) stream(frames [][]byte) [][]byte {
 			if len(data) == 0 {
 				continue
 			}
-			events, err := s.event(bytes.Join(data, []byte("\n")))
-			if err != nil {
+			if err := convert(bytes.Join(data, []byte("\n")), true); err != nil {
 				return [][]byte{responsesPatchSSE(s.fail(err))}
 			}
-			for _, event := range events {
-				out = append(out, responsesPatchSSE(event))
-			}
 		}
+	}
+	// 供应商已给出失败终态时保留原响应 ID；否则用转换错误结束流
+	if s.err != nil && !s.closed {
+		return [][]byte{responsesPatchSSE(s.fail(s.err))}
 	}
 	return out
 }

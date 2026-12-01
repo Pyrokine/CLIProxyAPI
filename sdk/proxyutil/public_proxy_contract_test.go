@@ -23,6 +23,9 @@ func TestPublicProxyRedactionPreservesPublishedContract(t *testing.T) {
 		{"bad-value", "<invalid proxy URL>"},
 		{"", ""},
 		{" \t ", ""},
+		{" direct ", "direct"},
+		{" NoNe\t", "NoNe"},
+		{"direct/extra", "<invalid proxy URL>"},
 		{"https://user:pass@[::1]:8443/path?token=secret#fragment", "https://redacted@[::1]:8443"},
 		{"http://user:pass@proxy.example.com/%zz", "<invalid proxy URL>"},
 	} {

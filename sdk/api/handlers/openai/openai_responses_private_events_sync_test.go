@@ -2,6 +2,7 @@ package openai
 
 import (
 	"bytes"
+	"net/http"
 	"testing"
 )
 
@@ -62,5 +63,48 @@ func TestResponsesSSEPreservesCodexMetadataButNotRateLimits(t *testing.T) {
 	if len(frames) != 2 || !bytes.Contains(frames[0], []byte("codex.response.metadata")) ||
 		!bytes.Contains(frames[1], []byte("response.failed")) {
 		t.Fatalf("Codex client frames = %q, want metadata and failure only", frames)
+	}
+}
+
+func TestPublicResponsesMetadataKeepsBusinessUsagePrivateTelemetrySeparate(t *testing.T) {
+	const metadata = ("event: response.metadata\ndata: {\"type\":\"response.metadata\"," +
+		"\"marker\":\"fixture-metadata\"}\n\n")
+	const subscription = "data: {\"type\":\"response.subscription_usage\",\"consumed\":17}\n\n"
+	const finished = ("event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"usage\":{" +
+		"\"output_tokens\":3}}}\n\n")
+	for _, codex := range []bool{false, true} {
+		a := newResponsesSSEFrameAccumulator()
+		a.isCodexClient = codex
+		var frames [][]byte
+		if !codex {
+			frames = append(frames, a.AddChunk([]byte("data: {\"type\":\"response.metadata\",\"missing\":\n\n"))...)
+		}
+		for _, frame := range []string{metadata, subscription, finished} {
+			frames = append(frames, a.AddChunk([]byte(frame))...)
+		}
+		frames = append(frames, a.Finalize()...)
+		got := bytes.Join(frames, nil)
+		if a.Err() != nil || bytes.Contains(got, []byte("subscription_usage")) ||
+			bytes.Contains(got, []byte("fixture-metadata")) != codex || !bytes.Contains(
+			got, []byte(`"output_tokens":3`),
+		) {
+			t.Fatalf("codex=%t output=%s error=%v", codex, got, a.Err())
+		}
+	}
+	for _, codex := range []bool{false, true} {
+		headers := make(http.Header)
+		if codex {
+			headers.Set("Originator", "codex_cli_rs")
+		}
+		frames, result, _ := runResponsesWebsocketForwardErrorWithHeaders(
+			t, []byte(metadata+subscription+finished), nil, headers,
+		)
+		got := bytes.Join(frames, nil)
+		if result.errMsg != nil || result.forward != nil || bytes.Contains(got, []byte("subscription_usage")) ||
+			bytes.Contains(got, []byte("fixture-metadata")) != codex || !bytes.Contains(
+			got, []byte(`"output_tokens":3`),
+		) {
+			t.Fatalf("websocket codex=%t output=%q result=%+v", codex, got, result)
+		}
 	}
 }

@@ -28,6 +28,32 @@ func TestAttachToolMessageCacheControlFindsToolResultAndValidSource(t *testing.T
 	}
 }
 
+func TestAttachMessageCacheControlTargetsLastUsableBlock(t *testing.T) {
+	const head = `{"role":"assistant","content":[{"type":"text","text":"first"},{"type":"text","text":"last"`
+	const tail = ((`},{"type":"text","text":" \t"},{"type":"thinking",` +
+		`"thinking":"internal"},{"type":"redacted_thinking",`) +
+		`"data":"fixture"}]}`)
+	source := gjson.Parse(`{"cache_control":{"type":"ephemeral","ttl":"5m"}}`)
+	for _, tc := range []struct{ existing, wantTTL string }{
+		{"", "5m"}, {`,"cache_control":{"type":"ephemeral","ttl":"1h"}`, "1h"},
+	} {
+		out := AttachMessageCacheControl([]byte(head+tc.existing+tail), source)
+		parts := gjson.GetBytes(out, "content").Array()
+		if len(parts) != 5 {
+			t.Fatalf("cache placement changed content length: %s", out)
+		}
+		for i, part := range parts {
+			if i == 1 {
+				if part.Get("cache_control.ttl").String() != tc.wantTTL {
+					t.Fatalf("last usable block cache marker = %s", part.Raw)
+				}
+			} else if part.Get("cache_control").Exists() {
+				t.Fatalf("cache marker moved to block %d: %s", i, out)
+			}
+		}
+	}
+}
+
 func TestAttachCacheControlCopiesObject(t *testing.T) {
 	source := gjson.Parse(`{"cache_control":{"type":"ephemeral","ttl":"5m"}}`)
 	out := AttachCacheControl([]byte(`{"type":"text","text":"cached"}`), source)

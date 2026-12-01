@@ -52,6 +52,7 @@ type ThinkingSupport struct {
 	Max            int      `json:"max,omitempty"`
 	ZeroAllowed    bool     `json:"zero_allowed,omitempty"`
 	DynamicAllowed bool     `json:"dynamic_allowed,omitempty"`
+	DisableType    string   `json:"disable_type,omitempty"`
 	Levels         []string `json:"levels,omitempty"`
 }
 
@@ -317,6 +318,7 @@ func toRegistryThinkingSupport(thinking *ThinkingSupport) *registry.ThinkingSupp
 		Max:            thinking.Max,
 		ZeroAllowed:    thinking.ZeroAllowed,
 		DynamicAllowed: thinking.DynamicAllowed,
+		DisableType:    thinking.DisableType,
 		Levels:         append([]string(nil), thinking.Levels...),
 	}
 }
@@ -390,6 +392,7 @@ func fromRegistryThinkingSupport(thinking *registry.ThinkingSupport) *ThinkingSu
 		Max:            thinking.Max,
 		ZeroAllowed:    thinking.ZeroAllowed,
 		DynamicAllowed: thinking.DynamicAllowed,
+		DisableType:    thinking.DisableType,
 		Levels:         append([]string(nil), thinking.Levels...),
 	}
 }

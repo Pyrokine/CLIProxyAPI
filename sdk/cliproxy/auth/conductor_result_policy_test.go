@@ -60,8 +60,10 @@ func TestManagerMarkResultResultPolicyUsesObservedGenerationBeforeMutationPersis
 		sibling  = "result-policy-sibling"
 	)
 	store := &resultPolicyRecordingStore{}
-	hook := &resultPolicyRecordingHook{}
+	hook, observer := &resultPolicyRecordingHook{}, &resultPolicyRecordingHook{}
 	manager := NewManager(store, nil, hook)
+	unsubscribe := manager.AddHook(observer)
+	t.Cleanup(unsubscribe)
 	registered, errRegister := manager.Register(
 		WithSkipPersist(context.Background()),
 		&Auth{
@@ -209,8 +211,17 @@ func TestManagerMarkResultResultPolicyUsesObservedGenerationBeforeMutationPersis
 			7 {
 		t.Fatalf("hook result after policy = %+v", received)
 	}
+	observed := observer.last.Load()
+	if observed == nil || observed.AuthID != received.AuthID || observed.StateGeneration != received.StateGeneration ||
+		observed.Disposition != received.Disposition {
+		t.Fatalf("subscribed observer result after policy = %+v, constructor hook = %+v", observed, received)
+	}
+	unsubscribe()
 
 	manager.MarkResult(context.Background(), stale)
+	if observer.last.Load() != observed {
+		t.Fatal("unsubscribed observer received another result")
+	}
 	stillUpdated := getExecutionOutcomeTestAuth(t, manager, authID)
 	if stillUpdated.ModelStates[model].Generation != 8 || stillUpdated.Failed != 1 ||
 		len(store.snapshot()) != 1 || cooldownStore.saveCount.Load() != 1 {

@@ -215,6 +215,9 @@ func applySummaryConfigForProvider(
 		value := "omitted"
 		if enabled {
 			value = "summarized"
+			if config.Detail == "updates" {
+				value = "updates"
+			}
 		}
 		body, _ = sjson.SetBytes(body, "thinking.display", value)
 	case "gemini":
@@ -449,6 +452,8 @@ func claudeSummaryConfig(body []byte, path string) (SummaryConfig, bool) {
 	switch strings.ToLower(strings.TrimSpace(value.String())) {
 	case "summarized":
 		return SummaryConfig{Mode: SummaryEnabled, Detail: "auto"}, true
+	case "updates":
+		return SummaryConfig{Mode: SummaryEnabled, Detail: "updates"}, true
 	case "omitted":
 		return SummaryConfig{Mode: SummaryDisabled}, true
 	default:

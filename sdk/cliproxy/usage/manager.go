@@ -27,26 +27,30 @@ const (
 
 // Record contains the usage statistics captured for a single provider request.
 type Record struct {
-	Provider              string
-	BaseURL               string
-	ExecutorType          string
-	Model                 string
-	Stream                bool
-	Alias                 string
-	APIKey                string
-	SessionID             string
-	ParentSessionID       string
-	ReservationID         string
-	AuthID                string
-	AuthIndex             string
-	AccessTokenSHA256     string
-	AuthType              string
-	Source                string
-	SourceKind            CredentialSourceKind
-	SourceRedacted        bool
-	ReasoningEffort       string
-	ServiceTier           string
-	RequestServiceTier    string
+	Provider           string
+	BaseURL            string
+	ExecutorType       string
+	Model              string
+	Stream             bool
+	Alias              string
+	APIKey             string
+	SessionID          string
+	ParentSessionID    string
+	ReservationID      string
+	AuthID             string
+	AuthIndex          string
+	AccessTokenSHA256  string
+	AuthType           string
+	Source             string
+	SourceKind         CredentialSourceKind
+	SourceRedacted     bool
+	ReasoningEffort    string
+	ServiceTier        string
+	RequestServiceTier string
+	// RequestedServiceTier 记录客户端档位，未指定时为 default
+	RequestedServiceTier string
+	// SentServiceTier 记录最终出站请求中的档位，未观察到时为空
+	SentServiceTier       string
 	ResponseServiceTier   string
 	RequestSpeed          string
 	ResponseSpeed         string
@@ -72,7 +76,9 @@ type Record struct {
 	// RequestID identifies the inbound HTTP request used by persisted request logs.
 	RequestID string
 	// ExecutionID identifies the model execution shared with plugin lifecycle events.
-	ExecutionID       string
+	ExecutionID string
+	// SelectionID identifies the credential choice that issued this execution.
+	SelectionID       string
 	ClientIP          string
 	XForwardedFor     string
 	UserAgent         string
@@ -387,11 +393,38 @@ func deferredRecordWithOutcome(record Record, err error) Record {
 	if record.Fail.StatusCode == 0 {
 		record.Fail.StatusCode = clienterror.HTTPStatusFromError(err)
 	}
+	if record.Fail.Code == "" {
+		record.Fail.Code = FailureCodeFromError(err)
+	}
 	return record
+}
+
+type selectionIDContextKey struct{}
+
+// WithSelectionID associates a usage record with the host's credential choice.
+func WithSelectionID(ctx context.Context, id string) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, selectionIDContextKey{}, strings.TrimSpace(id))
+}
+
+// SelectionIDFromContext returns the host's choice ID when present.
+func SelectionIDFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	id, _ := ctx.Value(selectionIDContextKey{}).(string)
+	return id
 }
 
 func prepareRecordForDelivery(ctx context.Context, record Record) Record {
 	record = cloneRecord(record)
+	if id, present := ctx.Value(selectionIDContextKey{}).(string); present {
+		record.SelectionID = id
+	} else {
+		record.SelectionID = strings.TrimSpace(record.SelectionID)
+	}
 	record.CacheReadReported = record.CacheReadReported || record.Detail.CacheReadReported
 	if record.Detail.CacheWriteReported == nil {
 		record.Detail.CacheWriteReported = record.CacheWriteReported
@@ -482,10 +515,37 @@ func AddNonNegativeInt64(values ...int64) (int64, bool) {
 	return total, true
 }
 
+const (
+	FailureStreamTruncatedCode = "stream_truncated"
+	FailureRequestScopedCode   = "request_scoped"
+	FailureForceCooldownCode   = "force_cooldown"
+)
+
 // Failure holds HTTP failure metadata for an upstream request attempt.
 type Failure struct {
 	StatusCode int
 	Body       string
+	Code       string `json:",omitempty"`
+}
+
+// FailureCodeFromError reports typed failure information independently of the response body.
+func FailureCodeFromError(err error) string {
+	var truncated interface{ IsStreamTruncated() bool }
+	if errors.As(err, &truncated) && truncated.IsStreamTruncated() {
+		return FailureStreamTruncatedCode
+	}
+	var classified interface{ UsageFailureCode() string }
+	if errors.As(err, &classified) {
+		switch code := classified.UsageFailureCode(); code {
+		case FailureRequestScopedCode, FailureForceCooldownCode:
+			return code
+		}
+	}
+	var scoped interface{ IsRequestScoped() bool }
+	if errors.As(err, &scoped) && scoped.IsRequestScoped() {
+		return FailureRequestScopedCode
+	}
+	return ""
 }
 
 // Detail holds the token usage breakdown.

@@ -253,7 +253,9 @@ func TestManagerLegacyAffinityInvalidatesRemovedAndReloadedCredentials(t *testin
 }
 
 func TestManagerLegacyAffinityKeepsHomeSelectionAuthority(t *testing.T) {
-	manager := NewManager(nil, nil, nil)
+	selector := NewSessionAffinitySelectorWithConfig(SessionAffinityConfig{RebindOn: "never"})
+	t.Cleanup(selector.Stop)
+	manager := NewManager(nil, selector, nil)
 	t.Cleanup(
 		func() {
 			//lint:ignore SA1012 验证 nil context 使用独立的 5 s 停止期限

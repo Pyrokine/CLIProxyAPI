@@ -67,7 +67,7 @@ func Parse(raw string) (Setting, error) {
 		return setting, nil
 	}
 
-	if strings.EqualFold(trimmed, "direct") || strings.EqualFold(trimmed, "none") {
+	if isDirectSetting(trimmed) {
 		setting.Mode = ModeDirect
 		return setting, nil
 	}
@@ -332,6 +332,11 @@ func PinnedTransport(base http.RoundTripper, hostname string, pinnedAddr string)
 
 // BuildHTTPTransport constructs an HTTP transport for the provided proxy setting.
 func BuildHTTPTransport(raw string) (*http.Transport, Mode, error) {
+	return BuildHTTPTransportWithTLSHandshakeTimeout(raw, 0)
+}
+
+// BuildHTTPTransportWithTLSHandshakeTimeout sets the limit for both proxy and upstream TLS handshakes.
+func BuildHTTPTransportWithTLSHandshakeTimeout(raw string, timeout time.Duration) (*http.Transport, Mode, error) {
 	setting, errParse := Parse(raw)
 	if errParse != nil {
 		return nil, 0, errParse
@@ -341,22 +346,45 @@ func BuildHTTPTransport(raw string) (*http.Transport, Mode, error) {
 	case ModeInherit:
 		return nil, setting.Mode, nil
 	case ModeDirect:
-		return NewDirectTransport(), setting.Mode, nil
+		transport := NewDirectTransport()
+		if timeout > 0 {
+			transport.TLSHandshakeTimeout = timeout
+		}
+		return transport, setting.Mode, nil
 	case ModeProxy:
 		base, ok := http.DefaultTransport.(*http.Transport)
 		if !ok || base == nil {
 			base = &http.Transport{}
 		}
 		clone := base.Clone()
+		if timeout > 0 {
+			clone.TLSHandshakeTimeout = timeout
+		}
 		switch setting.URL.Scheme {
 		case "socks5", "socks5h":
 			dialer, errDialer := NewDialerForURL(setting.URL)
 			if errDialer != nil {
 				return nil, setting.Mode, errDialer
 			}
+			contextDialer, ok := dialer.(proxy.ContextDialer)
+			if !ok {
+				return nil, setting.Mode, errors.New("SOCKS5 dialer does not support context cancellation")
+			}
 			clone.Proxy = nil
-			clone.DialContext = func(_ context.Context, network, addr string) (net.Conn, error) {
-				return dialer.Dial(network, addr)
+			clone.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+				if ctx == nil {
+					ctx = context.Background()
+				}
+				conn, err := contextDialer.DialContext(ctx, network, addr)
+				if ctxErr := ctx.Err(); err != nil && ctxErr != nil {
+					if !errors.Is(err, ctxErr) {
+						err = errors.Join(err, ctxErr)
+					}
+					if cause := context.Cause(ctx); !errors.Is(err, cause) {
+						err = errors.Join(err, cause)
+					}
+				}
+				return conn, err
 			}
 		case "http", "https":
 			clone.Proxy = http.ProxyURL(setting.URL)
@@ -380,13 +408,6 @@ func BuildHTTPTransport(raw string) (*http.Transport, Mode, error) {
 						return nil, errDial
 					}
 
-					handshakeCtx := ctx
-					cancelHandshake := func() {}
-					if timeout := clone.TLSHandshakeTimeout; timeout > 0 {
-						handshakeCtx, cancelHandshake = context.WithTimeout(ctx, timeout)
-					}
-					defer cancelHandshake()
-
 					tlsConfig := &tls.Config{}
 					if clone.TLSClientConfig != nil {
 						tlsConfig = clone.TLSClientConfig.Clone()
@@ -394,7 +415,9 @@ func BuildHTTPTransport(raw string) (*http.Transport, Mode, error) {
 					tlsConfig.ServerName = proxyHostname
 					tlsConfig.NextProtos = []string{"http/1.1"}
 					tlsConnection := tls.Client(connection, tlsConfig)
-					if errHandshake := tlsConnection.HandshakeContext(handshakeCtx); errHandshake != nil {
+					if errHandshake := tlsHandshake(
+						ctx, clone.TLSHandshakeTimeout, timeout > 0, tlsConnection.HandshakeContext,
+					); errHandshake != nil {
 						if errClose := connection.Close(); errClose != nil && !errors.Is(errClose, net.ErrClosed) {
 							return nil, fmt.Errorf(
 								"HTTPS proxy TLS handshake failed: %w; close failed: %v",
@@ -419,6 +442,11 @@ func BuildHTTPTransport(raw string) (*http.Transport, Mode, error) {
 // BuildDialer constructs a proxy dialer for settings that operate at the connection layer.
 // noinspection GoUnusedExportedFunction — public SDK API.
 func BuildDialer(raw string) (proxy.Dialer, Mode, error) {
+	return BuildDialerWithTLSHandshakeTimeout(raw, 0)
+}
+
+// BuildDialerWithTLSHandshakeTimeout sets the limit for the HTTPS proxy TLS handshake.
+func BuildDialerWithTLSHandshakeTimeout(raw string, timeout time.Duration) (proxy.Dialer, Mode, error) {
 	setting, errParse := Parse(raw)
 	if errParse != nil {
 		return nil, 0, errParse
@@ -433,6 +461,10 @@ func BuildDialer(raw string) (proxy.Dialer, Mode, error) {
 		dialer, errDialer := NewDialerForURL(setting.URL)
 		if errDialer != nil {
 			return nil, setting.Mode, errDialer
+		}
+		if httpsDialer, ok := dialer.(*httpConnectDialer); ok && setting.URL.Scheme == "https" && timeout > 0 {
+			httpsDialer.tlsHandshakeTimeout = timeout
+			httpsDialer.configuredTLSHandshakeTimeout = true
 		}
 		return dialer, setting.Mode, nil
 	default:
@@ -466,7 +498,8 @@ func newSOCKS5Dialer(proxyURL *url.URL) (proxy.Dialer, error) {
 		password, _ := proxyURL.User.Password()
 		proxyAuth = &proxy.Auth{User: username, Password: password}
 	}
-	dialer, errSOCKS5 := proxy.SOCKS5("tcp", proxyURL.Host, proxyAuth, proxy.Direct)
+	forward := &net.Dialer{KeepAlive: 30 * time.Second}
+	dialer, errSOCKS5 := proxy.SOCKS5("tcp", proxyURL.Host, proxyAuth, forward)
 	if errSOCKS5 != nil {
 		return nil, fmt.Errorf("create SOCKS5 dialer failed: %w", errSOCKS5)
 	}
@@ -474,9 +507,10 @@ func newSOCKS5Dialer(proxyURL *url.URL) (proxy.Dialer, error) {
 }
 
 type httpConnectDialer struct {
-	proxyURL            *url.URL
-	dialer              proxy.Dialer
-	tlsHandshakeTimeout time.Duration
+	proxyURL                      *url.URL
+	dialer                        proxy.Dialer
+	tlsHandshakeTimeout           time.Duration
+	configuredTLSHandshakeTimeout bool
 }
 
 func (d *httpConnectDialer) Dial(network string, addr string) (net.Conn, error) {
@@ -513,13 +547,6 @@ func (d *httpConnectDialer) DialContext(ctx context.Context, network string, add
 		}
 	}()
 	if d.proxyURL.Scheme == "https" {
-		handshakeCtx := ctx
-		cancelHandshake := func() {}
-		if d.tlsHandshakeTimeout > 0 {
-			handshakeCtx, cancelHandshake = context.WithTimeout(ctx, d.tlsHandshakeTimeout)
-		}
-		defer cancelHandshake()
-
 		// A successful TLS connection is returned to the caller; failure closes the underlying connection.
 		// noinspection GoResourceLeak
 		tlsConnection := tls.Client(
@@ -529,7 +556,9 @@ func (d *httpConnectDialer) DialContext(ctx context.Context, network string, add
 				NextProtos: []string{"http/1.1"},
 			},
 		)
-		if errHandshake := tlsConnection.HandshakeContext(handshakeCtx); errHandshake != nil {
+		if errHandshake := tlsHandshake(
+			ctx, d.tlsHandshakeTimeout, d.configuredTLSHandshakeTimeout, tlsConnection.HandshakeContext,
+		); errHandshake != nil {
 			if errClose := connection.Close(); errClose != nil && !errors.Is(errClose, net.ErrClosed) {
 				return nil, fmt.Errorf("HTTPS proxy TLS handshake failed: %w; close failed: %v", errHandshake, errClose)
 			}
@@ -606,12 +635,17 @@ func proxyAuthorization(user *url.Userinfo) string {
 	return "Basic " + encoded
 }
 
-// Redact 返回移除凭据、路径、查询参数和片段的代理 URL
+func isDirectSetting(value string) bool {
+	return strings.EqualFold(value, "direct") || strings.EqualFold(value, "none")
+}
+
+// Redact 保留直连设置，移除代理 URL 中的凭据、路径、查询参数和片段
 func Redact(raw string) string {
-	if strings.TrimSpace(raw) == "" {
-		return ""
+	value := strings.TrimSpace(raw)
+	if value == "" || isDirectSetting(value) {
+		return value
 	}
-	parsed, err := url.Parse(strings.TrimSpace(raw))
+	parsed, err := url.Parse(value)
 	if err != nil || parsed.Scheme == "" || parsed.Host == "" {
 		return "<invalid proxy URL>"
 	}

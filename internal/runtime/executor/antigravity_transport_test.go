@@ -11,9 +11,11 @@ import (
 	"time"
 
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/config"
+	"github.com/Pyrokine/CLIProxyAPI/v6/internal/runtime/executor/helps"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/util"
 	cliproxyauth "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/executor"
+	"github.com/Pyrokine/CLIProxyAPI/v6/sdk/httptransport"
 	sdktranslator "github.com/Pyrokine/CLIProxyAPI/v6/sdk/translator"
 )
 
@@ -31,6 +33,44 @@ func resetAntigravityTransportTestCache(t *testing.T) {
 	t.Helper()
 	ResetAntigravityTransports()
 	t.Cleanup(ResetAntigravityTransports)
+}
+
+func TestAntigravityDecoratorReceivesCredentialHTTP11Pool(t *testing.T) {
+	resetAntigravityTransportTestCache(t)
+	for _, proxy := range []string{"", "direct"} {
+		name := "fallback"
+		if proxy != "" {
+			name = "explicit-transport"
+		}
+		t.Run(
+			name, func(t *testing.T) {
+				var selected []http.RoundTripper
+				ctx := httptransport.WithDecorator(
+					t.Context(), func(next http.RoundTripper) http.RoundTripper {
+						selected = append(selected, next)
+						return proxyTestRoundTripper(next.RoundTrip)
+					},
+				)
+				first := &cliproxyauth.Auth{ID: "decorator-a", ProxyURL: proxy}
+				second := &cliproxyauth.Auth{ID: "decorator-b", ProxyURL: proxy}
+				for _, auth := range []*cliproxyauth.Auth{first, first, second} {
+					client := newAntigravityHTTPClient(ctx, nil, auth, time.Second)
+					if _, ok := client.Transport.(interface{ CloseIdleConnections() }); !ok ||
+						client.Timeout != time.Second {
+						t.Fatalf("wrapped client lost pool lifecycle or timeout: %#v", client)
+					}
+				}
+				if len(selected) != 3 || selected[0] != selected[1] || selected[0] == selected[2] {
+					t.Fatalf("wrapper invocations or credential pool reuse: %v", selected)
+				}
+				if transport, ok := selected[0].(*helps.CachedTransport); !ok || transport.ForceAttemptHTTP2 ||
+					transport.TLSNextProto == nil || len(transport.TLSNextProto) != 0 ||
+					transport.TLSClientConfig == nil || len(transport.TLSClientConfig.NextProtos) != 0 {
+					t.Fatalf("wrapper did not receive final cached HTTP/1.1 transport: %T", selected[0])
+				}
+			},
+		)
+	}
 }
 
 func TestAntigravityTransportReuseAndIsolation(t *testing.T) {
@@ -355,6 +395,33 @@ func TestApplyAntigravityPoolLimitsHonorsBaseTransport(t *testing.T) {
 	}
 }
 
+func TestAntigravitySmallExplicitPoolLimitsDoNotReuseImplicitPool(t *testing.T) {
+	resetAntigravityTransportTestCache(t)
+	const baseMaxIdle = 8
+	base := &http.Transport{MaxIdleConnsPerHost: baseMaxIdle, IdleConnTimeout: time.Minute}
+	implicitCfg := &config.Config{}
+	implicitCfg.Antigravity.ConnectionPool.Enabled = new(true)
+	configuredCfg := &config.Config{}
+	configuredCfg.Antigravity.ConnectionPool.Enabled = new(true)
+	configuredCfg.Antigravity.ConnectionPool.MaxIdleConnsPerHost = new(antigravityDefaultMaxIdleConnsPerHost)
+	configuredCfg.Antigravity.ConnectionPool.IdleConnTimeout = antigravityDefaultIdleConnTimeout.String()
+
+	auth := &cliproxyauth.Auth{ID: "fixture-pool-settings"}
+	implicit := antigravityHTTP11Transport(auth, base, implicitCfg).(*helps.CachedTransport)
+	explicit := antigravityHTTP11Transport(auth, base, configuredCfg).(*helps.CachedTransport)
+	if implicit == explicit || implicit.MaxIdleConnsPerHost != baseMaxIdle || implicit.IdleConnTimeout != time.Minute {
+		t.Fatal("implicit pool settings did not preserve the existing base")
+	}
+	if explicit.MaxIdleConnsPerHost != antigravityDefaultMaxIdleConnsPerHost ||
+		explicit.IdleConnTimeout != antigravityDefaultIdleConnTimeout {
+		t.Fatalf(
+			"explicit pool limits were not applied: max=%d timeout=%s",
+			explicit.MaxIdleConnsPerHost,
+			explicit.IdleConnTimeout,
+		)
+	}
+}
+
 func TestNewAntigravityHTTPClientHandlesTypedNilAndPreservesForeignTransport(t *testing.T) {
 	resetAntigravityTransportTestCache(t)
 
@@ -363,11 +430,11 @@ func TestNewAntigravityHTTPClientHandlesTypedNilAndPreservesForeignTransport(t *
 	client := newAntigravityHTTPClient(
 		typedNilContext, &config.Config{}, &cliproxyauth.Auth{ID: "typed-nil"}, time.Second,
 	)
-	transport, ok := client.Transport.(*http.Transport)
+	transport, ok := client.Transport.(*helps.CachedTransport)
 	if !ok || transport == nil {
-		t.Fatalf("typed-nil context transport resolved to %T, want non-nil *http.Transport", client.Transport)
+		t.Fatalf("typed-nil context transport resolved to %T, want non-nil cached transport", client.Transport)
 	}
-	if transport == antigravityBaseTransport {
+	if transport.Transport == antigravityBaseTransport {
 		t.Fatal("typed-nil context reused mutable base transport directly")
 	}
 
@@ -422,6 +489,41 @@ func TestAntigravityGeneration429ClosesOnlyCredentialTransports(t *testing.T) {
 	}
 	if reused := antigravityHTTP11Transport(secondAuth, firstBase); reused != secondTransport {
 		t.Fatal("429 removed another credential's transport")
+	}
+}
+
+func TestAntigravityTransportSeparatesReplacedCredentialBehindSameID(t *testing.T) {
+	for _, tc := range []struct{ name, proxy string }{{"default", ""}, {"proxy", "http://proxy.invalid:3128"}} {
+		t.Run(
+			tc.name, func(t *testing.T) {
+				resetAntigravityTransportTestCache(t)
+				old := &cliproxyauth.Auth{
+					ID: "same-id", ProxyURL: tc.proxy, Generation: 1,
+					Metadata: map[string]any{"refresh_token": "first-fixture", "access_token": "old-fixture"},
+				}
+				rotated := old.Clone()
+				rotated.Generation = 2
+				rotated.Metadata["access_token"] = "rotated-fixture"
+				replacement := rotated.Clone()
+				replacement.Generation = 3
+				replacement.Metadata["refresh_token"] = "replacement-fixture"
+				transport := func(credential *cliproxyauth.Auth) http.RoundTripper {
+					return newAntigravityHTTPClient(t.Context(), &config.Config{}, credential, time.Second).Transport
+				}
+				first := transport(old)
+				if next := transport(rotated); next != first {
+					t.Fatal("access token rotation discarded the same authorization's transport")
+				}
+				current := transport(replacement)
+				if current == first || AntigravityTransportsLen() != 2 {
+					t.Fatal("replacement reused the previous authorization's transport")
+				}
+				CloseAntigravityAuthIdleTransports(old)
+				if AntigravityTransportsLen() != 1 || transport(replacement) != current {
+					t.Fatal("cleanup of the previous authorization retired the replacement's pool")
+				}
+			},
+		)
 	}
 }
 

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"net/url"
 	"slices"
 	"sort"
 	"strconv"
@@ -16,24 +17,23 @@ import (
 	"github.com/tidwall/sjson"
 )
 
-var gjsonPathKeyReplacer = strings.NewReplacer(".", "\\.", "*", "\\*", "?", "\\?")
+var gjsonPathKeyReplacer = strings.NewReplacer(
+	`\`, `\\`, `.`, `\.`, `*`, `\*`, `?`, `\?`, `|`, `\|`, `@`, `\@`, `#`, `\#`, `!`, `\!`, `:`, `\:`,
+)
 
 const placeholderReasonDescription = "Brief explanation of why you are calling this tool"
 
-// Pass a single JSON schema to the functions below, never a whole request document.
-//
-// Cleaning walks every node and rewrites keys by name. Schema keywords such as "title",
-// "format", "default", and "const" are also ordinary data keys. Passing a request silently
-// rewrites tool-call arguments in conversation history, so every call site must select the schema.
+// The cleaners accept a single schema or its internal {"schema": ...} carrier.
 
 type jsonSchemaCleanOptions struct {
-	addPlaceholder                    bool
-	addMissingArrayItems              bool
-	removeGeminiMetadata              bool
-	flattenUnions                     bool
-	inferEnumStringType               bool
-	preserveAdditionalPropertiesFalse bool
-	preserveStandardConstraints       bool
+	addPlaceholder              bool
+	addMissingArrayItems        bool
+	removeGeminiMetadata        bool
+	flattenUnions               bool
+	projectOneOf                bool
+	inferEnumStringType         bool
+	preserveStandardConstraints bool
+	preserveProtoCounts         bool
 }
 
 // CleanJSONSchemaForAntigravity transforms a tool schema to be compatible with Antigravity API.
@@ -45,6 +45,18 @@ func CleanJSONSchemaForAntigravity(jsonStr string) string {
 			addPlaceholder:       true,
 			addMissingArrayItems: true,
 			flattenUnions:        true,
+			inferEnumStringType:  true,
+		},
+	)
+}
+
+// CleanJSONSchemaForAntigravityTool projects legacy parameters while preserving usable alternatives.
+func CleanJSONSchemaForAntigravityTool(jsonStr string, requirePlaceholder bool) string {
+	return cleanJSONSchema(
+		jsonStr, jsonSchemaCleanOptions{
+			addPlaceholder:       requirePlaceholder,
+			addMissingArrayItems: true,
+			projectOneOf:         true,
 			inferEnumStringType:  true,
 		},
 	)
@@ -64,10 +76,7 @@ func CleanJSONSchemaForAntigravityJSONSchema(jsonStr string) string {
 // CleanJSONSchemaForAntigravityResponse transforms a response schema without applying tool-only
 // compatibility rewrites that would alter the client's structured output contract.
 func CleanJSONSchemaForAntigravityResponse(jsonStr string) string {
-	return cleanJSONSchema(
-		jsonStr,
-		jsonSchemaCleanOptions{preserveAdditionalPropertiesFalse: true},
-	)
+	return cleanJSONSchema(jsonStr, jsonSchemaCleanOptions{})
 }
 
 // CleanJSONSchemaForGemini transforms a JSON schema to be compatible with Gemini tool calling.
@@ -77,13 +86,25 @@ func CleanJSONSchemaForGemini(jsonStr string) string {
 		jsonStr, jsonSchemaCleanOptions{
 			addMissingArrayItems: true,
 			removeGeminiMetadata: true,
-			flattenUnions:        true,
+			projectOneOf:         true,
 			inferEnumStringType:  true,
+			preserveProtoCounts:  true,
 		},
 	)
 }
 
-// CleanJSONSchemaForGeminiJSONSchema preserves standard constraints in the parametersJsonSchema carrier.
+// CleanJSONSchemaForGeminiResponse projects a legacy responseSchema without tool-only defaults.
+func CleanJSONSchemaForGeminiResponse(jsonStr string) string {
+	return cleanJSONSchema(
+		jsonStr, jsonSchemaCleanOptions{
+			removeGeminiMetadata: true,
+			projectOneOf:         true,
+			preserveProtoCounts:  true,
+		},
+	)
+}
+
+// CleanJSONSchemaForGeminiJSONSchema preserves standard constraints in JSON Schema carriers.
 func CleanJSONSchemaForGeminiJSONSchema(jsonStr string) string {
 	return cleanJSONSchema(
 		jsonStr, jsonSchemaCleanOptions{
@@ -96,66 +117,133 @@ func CleanJSONSchemaForGeminiJSONSchema(jsonStr string) string {
 
 // cleanJSONSchema performs the core cleaning operations on the JSON schema.
 func cleanJSONSchema(jsonStr string, options jsonSchemaCleanOptions) string {
-	// Phase 0: Repair malformed schema nodes before keyword-based transforms.
 	jsonStr = normalizeMalformedSchemaObjects(jsonStr, options)
-	if options.preserveStandardConstraints {
+	if options.preserveStandardConstraints || !gjson.Parse(jsonStr).IsObject() {
 		return jsonStr
 	}
 
-	// Phase 1: Convert and add hints
+	// Resolve asserted properties and real items before adding any compatibility defaults.
 	jsonStr = convertRefsToHints(jsonStr)
+	jsonStr = mergeConditionals(jsonStr)
+	jsonStr = mergeAllOf(jsonStr)
+	jsonStr = mergeObjectUnions(jsonStr, options.flattenUnions)
+	jsonStr = flattenAnyOfOneOf(jsonStr, options)
+	jsonStr = flattenTypeArrays(jsonStr)
+
 	jsonStr = convertConstToEnum(jsonStr)
 	jsonStr = convertEnumValuesToStrings(jsonStr, options.inferEnumStringType)
 	jsonStr = addEnumHints(jsonStr)
-	if !options.preserveAdditionalPropertiesFalse {
+	if options.flattenUnions {
 		jsonStr = addAdditionalPropertiesHints(jsonStr)
 	}
-	jsonStr = moveConstraintsToDescription(jsonStr)
-
-	// Phase 2: Flatten complex structures
-	jsonStr = mergeConditionals(jsonStr)
-	jsonStr = mergeAllOf(jsonStr)
-	jsonStr = mergeObjectUnions(jsonStr)
-	jsonStr = flattenAnyOfOneOf(jsonStr, options.flattenUnions)
-	jsonStr = flattenTypeArrays(jsonStr)
-
-	// Phase 3: Cleanup
-	jsonStr = removeUnsupportedKeywords(jsonStr, options)
+	jsonStr = moveConstraintsToDescription(jsonStr, options)
 	if options.removeGeminiMetadata {
 		// nullable 保留必填字段允许 null 的语义
 		jsonStr = removeKeywords(jsonStr, []string{"title"})
-		jsonStr = removePlaceholderFields(jsonStr)
+		if options.addMissingArrayItems {
+			jsonStr = removePlaceholderFields(jsonStr)
+		}
 	}
 	jsonStr = cleanupRequiredFields(jsonStr)
 	jsonStr = sanitizeObjectProperties(jsonStr)
-	jsonStr = sanitizeArrayItems(jsonStr)
-	// Phase 4: Add placeholder for empty object schemas (Claude VALIDATED mode requirement)
+	jsonStr = sanitizeArrayItems(jsonStr, options)
 	if options.addPlaceholder {
 		jsonStr = addEmptySchemaPlaceholder(jsonStr)
 	}
-
-	return jsonStr
+	return removeUnsupportedKeywords(jsonStr, options)
 }
 
-// sanitizeArrayItems keeps items only on array nodes accepted by Gemini's schema validator.
-func sanitizeArrayItems(jsonStr string) string {
-	paths := findPaths(jsonStr, "items")
+// sanitizeArrayItems projects tuple and boolean items to the legacy Schema object field.
+func sanitizeArrayItems(jsonStr string, options jsonSchemaCleanOptions) string {
+	root, path := schemaRoot(jsonStr)
+	var paths []string
+	walkSchema(
+		root, path, func(node gjson.Result, path string) {
+			if node.Get("items").Exists() || node.Get("prefixItems").Exists() ||
+				(options.addMissingArrayItems && strings.EqualFold(node.Get("type").String(), "array")) {
+				paths = append(paths, path)
+			}
+		},
+	)
 	sortByDepth(paths)
 	for _, path := range paths {
-		parent := trimSuffix(path, ".items")
-		if isPropertyDefinition(parent) {
+		node := schemaAt(jsonStr, path)
+		items := node.Get("items")
+		itemPath := joinPath(path, "items")
+		kind := node.Get("type").String()
+		if kind == "" {
+			jsonStr, _ = sjson.Set(jsonStr, joinPath(path, "type"), "array")
+		} else if !strings.EqualFold(kind, "array") {
+			if items.Exists() {
+				jsonStr, _ = sjson.Delete(jsonStr, itemPath)
+			}
 			continue
 		}
-		typePath := joinPath(parent, "type")
-		declaredType := gjson.Get(jsonStr, typePath).String()
-		if declaredType == "" {
-			updated, _ := sjson.SetBytes([]byte(jsonStr), typePath, "array")
-			jsonStr = string(updated)
-		} else if !strings.EqualFold(declaredType, "array") {
-			jsonStr, _ = sjson.Delete(jsonStr, path)
+		if items.IsObject() {
+			continue
+		}
+		tuple := items.Array()
+		if !items.IsArray() {
+			tuple = node.Get("prefixItems").Array()
+		}
+		if projected := legacyTupleItems(tuple, options.flattenUnions); projected != "" {
+			jsonStr = setRawAt(jsonStr, itemPath, projected)
+			if items.Type == gjson.False {
+				jsonStr = appendHint(jsonStr, path, "No additional items allowed")
+			}
+			continue
+		}
+		if items.Type == gjson.False {
+			jsonStr = appendHint(jsonStr, path, "No items allowed")
+		}
+		if items.Exists() || options.addMissingArrayItems {
+			fallback := `{}`
+			if options.addMissingArrayItems {
+				fallback = `{"type":"string"}`
+			}
+			jsonStr = setRawAt(jsonStr, itemPath, fallback)
 		}
 	}
 	return jsonStr
+}
+
+func legacyTupleItems(tuple []gjson.Result, strict bool) string {
+	var raw []json.RawMessage
+	var candidates []gjson.Result
+	seen := make(map[string]struct{}, len(tuple))
+	nullable := false
+	for _, candidate := range tuple {
+		if !candidate.IsObject() {
+			continue
+		}
+		if candidate.Get("type").String() == "null" {
+			nullable = true
+			continue
+		}
+		if _, exists := seen[candidate.Raw]; !exists {
+			seen[candidate.Raw] = struct{}{}
+			candidates = append(candidates, candidate)
+			raw = append(raw, json.RawMessage(candidate.Raw))
+		}
+	}
+	projected := `{}`
+	switch {
+	case len(candidates) == 0 && !nullable:
+		return ""
+	case len(candidates) > 1 && !strict:
+		branches, _ := marshalJSONNoHTMLEscape(raw)
+		projected = `{"anyOf":` + string(branches) + `}`
+	case len(candidates) > 0:
+		best, types := selectBest(candidates)
+		projected = candidates[best].Raw
+		if len(types) > 1 {
+			projected = appendHintRaw(projected, "Accepts: "+strings.Join(types, " | "))
+		}
+	}
+	if nullable {
+		projected, _ = sjson.Set(projected, "nullable", true)
+	}
+	return projected
 }
 
 // sanitizeObjectProperties keeps properties on object nodes accepted by Gemini's schema validator.
@@ -195,70 +283,19 @@ func removeKeywords(jsonStr string, keywords []string) string {
 	return jsonStr
 }
 
-// removePlaceholderFields removes placeholder-only properties ("_" and "reason") and their required entries.
+// removePlaceholderFields removes the marked reason field generated for an empty tool schema.
 func removePlaceholderFields(jsonStr string) string {
-	// Remove "_" placeholder properties.
-	paths := findPaths(jsonStr, "_")
-	sortByDepth(paths)
-	for _, p := range paths {
-		if !strings.HasSuffix(p, ".properties._") {
-			continue
-		}
-		jsonStr, _ = sjson.Delete(jsonStr, p)
-		parentPath := trimSuffix(p, ".properties._")
-		reqPath := joinPath(parentPath, "required")
-		req := gjson.Get(jsonStr, reqPath)
-		if req.IsArray() {
-			var filtered []string
-			for _, r := range req.Array() {
-				if r.String() != "_" {
-					filtered = append(filtered, r.String())
-				}
+	root, path := schemaRoot(jsonStr)
+	walkSchema(
+		root, path, func(node gjson.Result, path string) {
+			props := node.Get("properties")
+			reason := props.Get("reason")
+			if reason.Get("description").String() == placeholderReasonDescription &&
+				reason.Get("type").String() == "string" && len(reason.Map()) == 2 && len(props.Map()) == 1 {
+				jsonStr, _ = sjson.Delete(jsonStr, joinPath(path, "properties.reason"))
 			}
-			if len(filtered) == 0 {
-				jsonStr, _ = sjson.Delete(jsonStr, reqPath)
-			} else {
-				updated, _ := sjson.SetBytes([]byte(jsonStr), reqPath, filtered)
-				jsonStr = string(updated)
-			}
-		}
-	}
-
-	// Remove placeholder-only "reason" objects.
-	reasonPaths := findPaths(jsonStr, "reason")
-	sortByDepth(reasonPaths)
-	for _, p := range reasonPaths {
-		if !strings.HasSuffix(p, ".properties.reason") {
-			continue
-		}
-		parentPath := trimSuffix(p, ".properties.reason")
-		props := gjson.Get(jsonStr, joinPath(parentPath, "properties"))
-		if !props.IsObject() || len(props.Map()) != 1 {
-			continue
-		}
-		desc := gjson.Get(jsonStr, p+".description").String()
-		if desc != placeholderReasonDescription {
-			continue
-		}
-		jsonStr, _ = sjson.Delete(jsonStr, p)
-		reqPath := joinPath(parentPath, "required")
-		req := gjson.Get(jsonStr, reqPath)
-		if req.IsArray() {
-			var filtered []string
-			for _, r := range req.Array() {
-				if r.String() != "reason" {
-					filtered = append(filtered, r.String())
-				}
-			}
-			if len(filtered) == 0 {
-				jsonStr, _ = sjson.Delete(jsonStr, reqPath)
-			} else {
-				updated, _ := sjson.SetBytes([]byte(jsonStr), reqPath, filtered)
-				jsonStr = string(updated)
-			}
-		}
-	}
-
+		},
+	)
 	return jsonStr
 }
 
@@ -282,6 +319,23 @@ func normalizeMalformedSchemaObjects(jsonStr string, options jsonSchemaCleanOpti
 		return jsonStr
 	}
 
+	if options.preserveStandardConstraints {
+		if rootWasStringified {
+			trimmed = root.(string)
+		}
+		if wrapped, ok := rootMap["schema"].(string); ok && len(rootMap) == 1 {
+			trimmed = wrapped
+		}
+		parsed, path := schemaRoot(trimmed)
+		walkSchema(
+			parsed, path, func(node gjson.Result, _ string) {
+				if node.Get("$ref").Exists() || node.Get("allOf").IsArray() {
+					options.addMissingArrayItems = false
+					options.addPlaceholder = false
+				}
+			},
+		)
+	}
 	if len(rootMap) == 1 {
 		if inner, innerWasStringified := schemaMapFromValue(rootMap["schema"]); inner != nil {
 			repairedInner, modified := repairSchemaNode(inner, options, true)
@@ -359,6 +413,7 @@ func isKnownSchemaKeywordOrExtension(key string) bool {
 	}
 	switch key {
 	case "properties", "patternProperties", "additionalProperties", "items", "prefixItems",
+		"anyOf", "oneOf", "allOf", "$ref", "$dynamicRef", "title", "description",
 		"$defs", "definitions", "dependentSchemas", "dependentRequired", "dependencies",
 		"if", "then", "else", "not", "contains", "propertyNames",
 		"unevaluatedProperties", "unevaluatedItems", "contentSchema", "additionalItems",
@@ -412,6 +467,31 @@ func isAPIRequestDocument(value map[string]any) bool {
 	return false
 }
 
+var protoSchemaCountKeywords = [...]string{
+	"minLength", "maxLength", "minItems", "maxItems", "minProperties", "maxProperties",
+}
+
+func normalizeProtoSchemaNode(node map[string]any) (changed bool) {
+	if kind, ok := node["type"].(json.Number); ok {
+		types := [...]string{"", "string", "number", "integer", "boolean", "array", "object", "null"}
+		if index, err := strconv.Atoi(string(kind)); err == nil && index > 0 && index < len(types) {
+			node["type"] = types[index]
+			changed = true
+		}
+	}
+	for _, keyword := range protoSchemaCountKeywords {
+		if raw, ok := node[keyword].(string); ok {
+			if count, err := strconv.ParseInt(raw, 10, 64); err == nil && count >= 0 && strconv.FormatInt(
+				count, 10,
+			) == raw {
+				node[keyword] = json.Number(raw)
+				changed = true
+			}
+		}
+	}
+	return changed
+}
+
 func repairSchemaNode(node map[string]any, options jsonSchemaCleanOptions, nested bool) (map[string]any, bool) {
 	if node == nil {
 		return nil, false
@@ -451,6 +531,8 @@ func repairSchemaNode(node map[string]any, options jsonSchemaCleanOptions, neste
 				}
 			}
 		}
+	} else {
+		modified = normalizeProtoSchemaNode(clone)
 	}
 
 	if !isNonObjectDeclaredType(clone["type"]) {
@@ -501,21 +583,14 @@ func repairSchemaNode(node map[string]any, options jsonSchemaCleanOptions, neste
 		}
 	}
 
-	if options.addMissingArrayItems {
-		if isArrayDeclaredType(clone["type"]) {
-			if _, hasItems := clone["items"]; !hasItems && !options.preserveStandardConstraints {
-				clone["items"] = map[string]any{"type": "string"}
-				modified = true
-			}
-		} else if _, hasItems := clone["items"]; hasItems {
-			if clone["type"] == nil || clone["type"] == "" {
-				clone["type"] = "array"
-				modified = true
-			} else if options.preserveStandardConstraints {
-				delete(clone, "items")
-				modified = true
-			}
+	if _, hasItems := clone["items"]; options.preserveStandardConstraints && options.addMissingArrayItems &&
+		hasItems && !isArrayDeclaredType(clone["type"]) {
+		if clone["type"] == nil || clone["type"] == "" {
+			clone["type"] = "array"
+		} else {
+			delete(clone, "items")
 		}
+		modified = true
 	}
 
 	if items, stringified := schemaMapFromValue(clone["items"]); items != nil {
@@ -602,20 +677,21 @@ func repairSchemaNode(node map[string]any, options jsonSchemaCleanOptions, neste
 			modified = true
 		}
 	}
-	// const 和 enum 中的对象是数据，占位字段只添加到 schema 节点
-	if options.preserveStandardConstraints && options.addPlaceholder && clone["type"] == "object" {
+	// const 和 enum 中的对象是数据，占位字段只添加到开放的 schema 节点
+	kind, _ := clone["type"].(string)
+	closed, hasClosure := clone["additionalProperties"].(bool)
+	if options.preserveStandardConstraints && options.addPlaceholder && strings.EqualFold(kind, "object") &&
+		(!hasClosure || closed) {
 		properties, _ := clone["properties"].(map[string]any)
-		if len(properties) == 0 {
+		if len(properties) == 0 && len(extractStringArray(clone["required"])) == 0 {
 			clone["properties"] = map[string]any{
 				"reason": map[string]any{"type": "string", "description": placeholderReasonDescription},
 			}
 			clone["required"] = []string{"reason"}
 			modified = true
-		} else if nested && len(extractStringArray(clone["required"])) == 0 {
+		} else if _, exists := properties["_"]; !exists && nested && len(extractStringArray(clone["required"])) == 0 {
 			properties = maps.Clone(properties)
-			if _, exists := properties["_"]; !exists {
-				properties["_"] = map[string]any{"type": "boolean"}
-			}
+			properties["_"] = map[string]any{"type": "boolean"}
 			clone["properties"] = properties
 			clone["required"] = []string{"_"}
 			modified = true
@@ -714,69 +790,102 @@ func mergeStringSlices(existing, additional []string) []string {
 	return merged
 }
 
-// convertRefsToHints inlines local definitions and describes unresolved or recursive references.
+const (
+	maxLegacyRefBytes = 256 * 1024
+	maxLegacyRefDepth = 64
+)
+
+// convertRefsToHints expands local references in legacy schemas within a shared copy budget.
 func convertRefsToHints(jsonStr string) string {
-	root := gjson.Parse(jsonStr)
-	var visit func(gjson.Result, map[string]bool) string
-	visit = func(node gjson.Result, active map[string]bool) string {
-		if node.IsArray() {
-			items := make([]string, 0, len(node.Array()))
-			for _, item := range node.Array() {
-				items = append(items, visit(item, active))
-			}
-			return "[" + strings.Join(items, ",") + "]"
-		}
+	if !strings.Contains(jsonStr, `"$ref"`) && !strings.Contains(jsonStr, `\u`) {
+		return jsonStr
+	}
+	root, path := schemaRoot(jsonStr)
+	active := make(map[string]bool)
+	targets := make(map[string]gjson.Result)
+	remaining := maxLegacyRefBytes
+	var visit func(gjson.Result) string
+	visit = func(node gjson.Result) string {
 		if !node.IsObject() {
 			return node.Raw
 		}
 		out := node.Raw
+		forEachSchemaChild(
+			node, func(child gjson.Result, relative string) {
+				if strings.HasPrefix(relative, "$defs.") || strings.HasPrefix(relative, "definitions.") {
+					return // Definitions are visited on demand and removed from the wire schema.
+				}
+				if next := visit(child); next != child.Raw {
+					out = setRawAt(out, relative, next)
+				}
+			},
+		)
 		if ref := node.Get("$ref"); ref.Type == gjson.String {
 			refValue := ref.String()
-			var target gjson.Result
-			if refValue == "#" {
-				target = root
-			} else if after, ok := strings.CutPrefix(refValue, "#/"); ok {
-				segments := strings.Split(after, "/")
-				for i, segment := range segments {
-					segments[i] = escapeGJSONPathKey(
-						strings.ReplaceAll(
-							strings.ReplaceAll(segment, "~1", "/"), "~0", "~",
-						),
-					)
-				}
-				target = root.Get(strings.Join(segments, "."))
+			out, _ = sjson.Delete(out, "$ref")
+			target, known := targets[refValue]
+			if !known {
+				target = resolveLegacySchemaPointer(root, refValue)
+				targets[refValue] = target
 			}
-			if target.IsObject() && !active[refValue] {
+			switch {
+			case target.IsObject() &&
+				!active[refValue] && len(active) < maxLegacyRefDepth && len(target.Raw) <= remaining:
+				remaining -= len(target.Raw)
 				active[refValue] = true
-				out = visit(target, active)
+				out = mergeLegacySchema(out, gjson.Parse(visit(target)))
 				delete(active, refValue)
-				node.ForEach(
-					func(key, value gjson.Result) bool {
-						if key.String() != "$ref" {
-							out, _ = sjson.SetRaw(out, escapeGJSONPathKey(key.String()), value.Raw)
-						}
-						return true
-					},
-				)
-			} else {
-				out, _ = sjson.Delete(out, "$ref")
-				if !gjson.Get(out, "type").Exists() {
-					out, _ = sjson.Set(out, "type", "object")
+			case target.Type == gjson.True:
+				// A true schema imposes no additional constraints.
+			default:
+				if !gjson.Get(out, "type").Exists() && !gjson.Get(out, "properties").Exists() && !gjson.Get(
+					out, "items",
+				).Exists() {
+					if kind := target.Get("type"); kind.Type == gjson.String {
+						out = setRawAt(out, "type", kind.Raw)
+					} else {
+						out, _ = sjson.Set(out, "type", "object")
+					}
 				}
 			}
 			out = appendHintRaw(out, "See: "+refValue[strings.LastIndex(refValue, "/")+1:])
 		}
-		gjson.Parse(out).ForEach(
-			func(key, value gjson.Result) bool {
-				if value.IsObject() || value.IsArray() {
-					out, _ = sjson.SetRaw(out, escapeGJSONPathKey(key.String()), visit(value, active))
-				}
-				return true
-			},
-		)
 		return out
 	}
-	return visit(root, make(map[string]bool))
+	if cleaned := visit(root); cleaned != root.Raw {
+		return setRawAt(jsonStr, path, cleaned)
+	}
+	return jsonStr
+}
+
+func resolveLegacySchemaPointer(root gjson.Result, ref string) gjson.Result {
+	fragment, local := strings.CutPrefix(ref, "#")
+	if !local || fragment == "" {
+		if local {
+			return root
+		}
+		return gjson.Result{}
+	}
+	pointer, err := url.PathUnescape(fragment)
+	if err != nil || !strings.HasPrefix(pointer, "/") {
+		return gjson.Result{}
+	}
+	for part := range strings.SplitSeq(pointer[1:], "/") {
+		key := strings.ReplaceAll(strings.ReplaceAll(part, "~1", "/"), "~0", "~")
+		switch {
+		case root.IsObject():
+			root = root.Map()[key]
+		case root.IsArray():
+			index, err := strconv.Atoi(key)
+			if err != nil || index < 0 || strconv.Itoa(index) != key {
+				return gjson.Result{}
+			}
+			root = root.Get(key)
+		default:
+			return gjson.Result{}
+		}
+	}
+	return root
 }
 
 func convertConstToEnum(jsonStr string) string {
@@ -785,10 +894,9 @@ func convertConstToEnum(jsonStr string) string {
 		if !val.Exists() {
 			continue
 		}
-		enumPath := trimSuffix(p, ".const") + ".enum"
+		enumPath := joinPath(trimSuffix(p, ".const"), "enum")
 		if !gjson.Get(jsonStr, enumPath).Exists() {
-			updated, _ := sjson.SetBytes([]byte(jsonStr), enumPath, []any{val.Value()})
-			jsonStr = string(updated)
+			jsonStr = setRawAt(jsonStr, enumPath, "["+val.Raw+"]")
 		}
 	}
 	return jsonStr
@@ -805,7 +913,11 @@ func convertEnumValuesToStrings(jsonStr string, inferStringType bool) string {
 
 		var stringVals []string
 		for _, item := range arr.Array() {
-			stringVals = append(stringVals, item.String())
+			value := item.String()
+			if item.Type == gjson.Number {
+				value = item.Raw
+			}
+			stringVals = append(stringVals, value)
 		}
 
 		updated, _ := sjson.SetBytes([]byte(jsonStr), p, stringVals)
@@ -854,9 +966,22 @@ var unsupportedConstraints = []string{
 	"default", "examples", // Claude rejects these in VALIDATED mode
 }
 
-func moveConstraintsToDescription(jsonStr string) string {
-	pathsByField := findPathsByFields(jsonStr, unsupportedConstraints)
-	for _, key := range unsupportedConstraints {
+func legacyConstraintKeywords(options jsonSchemaCleanOptions) []string {
+	keywords := slices.Clone(unsupportedConstraints)
+	if options.preserveProtoCounts {
+		keywords = slices.DeleteFunc(
+			keywords, func(keyword string) bool {
+				return slices.Contains(protoSchemaCountKeywords[:], keyword)
+			},
+		)
+	}
+	return keywords
+}
+
+func moveConstraintsToDescription(jsonStr string, options jsonSchemaCleanOptions) string {
+	keywords := legacyConstraintKeywords(options)
+	pathsByField := findPathsByFields(jsonStr, keywords)
+	for _, key := range keywords {
 		for _, p := range pathsByField[key] {
 			val := gjson.Get(jsonStr, p)
 			if !val.Exists() {
@@ -866,9 +991,9 @@ func moveConstraintsToDescription(jsonStr string) string {
 			if isPropertyDefinition(parentPath) {
 				continue
 			}
-			value := val.String()
-			if val.IsObject() || val.IsArray() {
-				value = val.Raw
+			value := val.Raw
+			if val.Type == gjson.String {
+				value = val.String()
 			}
 			jsonStr = appendHint(jsonStr, parentPath, fmt.Sprintf("%s: %s", key, value))
 		}
@@ -921,7 +1046,7 @@ func mergeConditionals(jsonStr string) string {
 // mergeObjectUnions retains an existing object schema and projects only missing
 // branch properties into it. Alternative required lists are intentionally not
 // promoted because no branch is unconditionally required.
-func mergeObjectUnions(jsonStr string) string {
+func mergeObjectUnions(jsonStr string, flattenAll bool) string {
 	for _, key := range []string{"anyOf", "oneOf"} {
 		paths := findPaths(jsonStr, key)
 		sortByDepth(paths)
@@ -930,19 +1055,25 @@ func mergeObjectUnions(jsonStr string) string {
 			if isPropertyDefinition(parentPath) {
 				continue
 			}
-			parent := gjson.Get(jsonStr, parentPath)
-			if parentPath == "" {
-				parent = gjson.Parse(jsonStr)
-			}
+			parent := schemaAt(jsonStr, parentPath)
 			if !parent.Get("properties").IsObject() {
 				continue
 			}
-			union := gjson.Get(jsonStr, path)
+			union := parent.Get(key)
 			if !union.IsArray() {
 				continue
 			}
 			branches := union.Array()
-			hasNull := false
+			if len(branches) == 0 {
+				continue
+			}
+			hasNull, requiredOnly := false, true
+			for _, branch := range branches {
+				requiredOnly = requiredOnly && branch.Get("required").IsArray() && len(branch.Map()) == 1
+			}
+			if !flattenAll && !requiredOnly && parent.Get("additionalProperties").Type == gjson.False {
+				continue
+			}
 			for _, branch := range branches {
 				if branch.Get("type").String() == "null" {
 					hasNull = true
@@ -969,11 +1100,12 @@ func mergeObjectUnions(jsonStr string) string {
 					},
 				)
 			}
-			if hasNull {
-				updated, _ := sjson.SetBytes([]byte(jsonStr), joinPath(parentPath, "nullable"), true)
-				jsonStr = string(updated)
+			if flattenAll || requiredOnly {
+				if hasNull {
+					jsonStr, _ = sjson.Set(jsonStr, joinPath(parentPath, "nullable"), true)
+				}
+				jsonStr, _ = sjson.Delete(jsonStr, path)
 			}
-			jsonStr, _ = sjson.Delete(jsonStr, path)
 		}
 	}
 	return jsonStr
@@ -982,45 +1114,84 @@ func mergeObjectUnions(jsonStr string) string {
 func mergeAllOf(jsonStr string) string {
 	paths := findPaths(jsonStr, "allOf")
 	sortByDepth(paths)
-
-	for _, p := range paths {
-		allOf := gjson.Get(jsonStr, p)
-		if !allOf.IsArray() {
-			continue
-		}
-		parentPath := trimSuffix(p, ".allOf")
-
-		for _, item := range allOf.Array() {
-			if props := item.Get("properties"); props.IsObject() {
-				props.ForEach(
-					func(key, value gjson.Result) bool {
-						destPath := joinPath(parentPath, "properties."+escapeGJSONPathKey(key.String()))
-						if !gjson.Get(jsonStr, destPath).Exists() {
-							updated, _ := sjson.SetRawBytes([]byte(jsonStr), destPath, []byte(value.Raw))
-							jsonStr = string(updated)
-						}
-						return true
-					},
-				)
+	for _, path := range paths {
+		parentPath := trimSuffix(path, ".allOf")
+		parent := schemaAt(jsonStr, parentPath)
+		if branches := parent.Get("allOf"); branches.IsArray() {
+			projected, _ := sjson.Delete(parent.Raw, "allOf")
+			for _, branch := range branches.Array() {
+				projected = mergeLegacySchema(projected, branch)
 			}
-			if req := item.Get("required"); req.IsArray() {
-				reqPath := joinPath(parentPath, "required")
-				current := getStrings(jsonStr, reqPath)
-				for _, r := range req.Array() {
-					if s := r.String(); !contains(current, s) {
-						current = append(current, s)
-					}
-				}
-				updated, _ := sjson.SetBytes([]byte(jsonStr), reqPath, current)
-				jsonStr = string(updated)
-			}
+			jsonStr = setRawAt(jsonStr, parentPath, projected)
 		}
-		jsonStr, _ = sjson.Delete(jsonStr, p)
 	}
 	return jsonStr
 }
 
-func flattenAnyOfOneOf(jsonStr string, flattenAll bool) string {
+// mergeLegacySchema combines fields representable by the old Schema carrier.
+// A conflicting scalar assertion keeps the explicit local value.
+func mergeLegacySchema(out string, incoming gjson.Result) string {
+	if !incoming.IsObject() {
+		return out
+	}
+	incoming.ForEach(
+		func(key, value gjson.Result) bool {
+			field := key.String()
+			if field == "$defs" || field == "definitions" {
+				return true
+			}
+			path := escapeGJSONPathKey(field)
+			current := gjson.Get(out, path)
+			switch {
+			case !current.Exists():
+				out = setRawAt(out, path, value.Raw)
+			case field == "required" && current.IsArray() && value.IsArray():
+				out, _ = sjson.Set(out, path, mergeStringSlices(getStrings(out, path), getStrings(incoming.Raw, path)))
+			case field == "properties" && current.IsObject() && value.IsObject():
+				properties := make(map[string]json.RawMessage)
+				current.ForEach(
+					func(name, property gjson.Result) bool {
+						properties[name.String()] = json.RawMessage(property.Raw)
+						return true
+					},
+				)
+				value.ForEach(
+					func(name, property gjson.Result) bool {
+						key := name.String()
+						if previous, exists := properties[key]; !exists {
+							properties[key] = json.RawMessage(property.Raw)
+						} else if gjson.ParseBytes(previous).IsObject() && property.IsObject() {
+							properties[key] = json.RawMessage(mergeLegacySchema(string(previous), property))
+						}
+						return true
+					},
+				)
+				if encoded, err := marshalJSONNoHTMLEscape(properties); err == nil {
+					out = setRawAt(out, path, string(encoded))
+				}
+			case field == "items" && current.IsObject() && value.IsObject():
+				out = setRawAt(out, path, mergeLegacySchema(current.Raw, value))
+			case field == "allOf" && current.IsArray() && value.IsArray():
+				var parts []json.RawMessage
+				for _, list := range []gjson.Result{current, value} {
+					for _, item := range list.Array() {
+						parts = append(parts, json.RawMessage(item.Raw))
+					}
+				}
+				if encoded, err := marshalJSONNoHTMLEscape(parts); err == nil && len(parts) > 0 {
+					out = setRawAt(out, path, string(encoded))
+				}
+			case field == "additionalProperties" && value.Type == gjson.False:
+				out = setRawAt(out, path, value.Raw)
+			}
+			return true
+		},
+	)
+	return out
+}
+
+func flattenAnyOfOneOf(jsonStr string, options jsonSchemaCleanOptions) string {
+	flattenAll := options.flattenUnions
 	for _, key := range []string{"anyOf", "oneOf"} {
 		paths := findPaths(jsonStr, key)
 		sortByDepth(paths)
@@ -1032,9 +1203,22 @@ func flattenAnyOfOneOf(jsonStr string, flattenAll bool) string {
 			}
 
 			parentPath := trimSuffix(p, "."+key)
-			parentDesc := gjson.Get(jsonStr, descriptionPath(parentPath)).String()
+			parent := schemaAt(jsonStr, parentPath)
+			parentDesc := parent.Get("description").String()
+			projectOneOf := options.projectOneOf && key == "oneOf"
+			if projectOneOf && parent.Get("anyOf").IsArray() {
+				jsonStr = appendHint(jsonStr, parentPath, "oneOf: "+arr.Raw)
+				jsonStr, _ = sjson.Delete(jsonStr, p)
+				continue
+			}
 
 			items := arr.Array()
+			if flattenAll {
+				items = slices.DeleteFunc(items, func(item gjson.Result) bool { return !item.IsObject() })
+				if len(items) == 0 {
+					continue
+				}
+			}
 			hasNull, nonNullCount, nonNullIndex := false, 0, -1
 			for index, item := range items {
 				if item.Get("type").String() == "null" {
@@ -1046,6 +1230,10 @@ func flattenAnyOfOneOf(jsonStr string, flattenAll bool) string {
 			}
 			if !flattenAll && (len(items) != 2 || !hasNull || nonNullCount != 1 ||
 				items[nonNullIndex].Get("type").Type != gjson.String || items[nonNullIndex].Get("nullable").Bool()) {
+				if projectOneOf {
+					jsonStr = setRawAt(jsonStr, joinPath(parentPath, "anyOf"), arr.Raw)
+					jsonStr, _ = sjson.Delete(jsonStr, p)
+				}
 				continue
 			}
 			bestIdx, allTypes := selectBest(items)
@@ -1053,20 +1241,19 @@ func flattenAnyOfOneOf(jsonStr string, flattenAll bool) string {
 				bestIdx = nonNullIndex
 			}
 			selected := items[bestIdx].Raw
-			if hasNull {
-				selected, _ = sjson.Set(selected, "nullable", true)
-			}
-
+			projected, _ := sjson.Delete(parent.Raw, key)
 			if parentDesc != "" {
 				selected = mergeDescriptionRaw(selected, parentDesc)
+				projected, _ = sjson.Delete(projected, "description")
 			}
-
+			projected = mergeLegacySchema(projected, gjson.Parse(selected))
+			if hasNull {
+				projected, _ = sjson.Set(projected, "nullable", true)
+			}
 			if len(allTypes) > 1 {
-				hint := "Accepts: " + strings.Join(allTypes, " | ")
-				selected = appendHintRaw(selected, hint)
+				projected = appendHintRaw(projected, "Accepts: "+strings.Join(allTypes, " | "))
 			}
-
-			jsonStr = setRawAt(jsonStr, parentPath, selected)
+			jsonStr = setRawAt(jsonStr, parentPath, projected)
 		}
 	}
 	return jsonStr
@@ -1123,7 +1310,8 @@ func flattenTypeArrays(jsonStr string) string {
 		parentPath := trimSuffix(p, ".type")
 		firstType := "string"
 		if len(nonNullTypes) > 0 {
-			if gjson.Get(jsonStr, joinPath(parentPath, "items")).Exists() && contains(nonNullTypes, "array") {
+			parent := schemaAt(jsonStr, parentPath)
+			if contains(nonNullTypes, "array") && (parent.Get("items").Exists() || parent.Get("prefixItems").Exists()) {
 				firstType = "array"
 			} else {
 				firstType = nonNullTypes[0]
@@ -1151,16 +1339,16 @@ func flattenTypeArrays(jsonStr string) string {
 }
 
 func removeUnsupportedKeywords(jsonStr string, options jsonSchemaCleanOptions) string {
-	keywords := append([]string{}, unsupportedConstraints...)
-	keywords = append(
-		keywords,
+	keywords := append(
+		legacyConstraintKeywords(options),
 		"$schema", "$defs", "definitions", "const", "$ref", "$id", "id", "additionalProperties",
 		"$anchor", "$vocabulary", "$dynamicRef", "$dynamicAnchor",
-		"propertyNames", "patternProperties", "additionalItems", "unevaluatedProperties", "unevaluatedItems",
-		"contentSchema",
+		"propertyNames", "patternProperties", "additionalItems", "prefixItems", "unevaluatedProperties",
+		"unevaluatedItems",
+		"dependentRequired", "dependentSchemas", "dependencies", "contentSchema", "contentMediaType", "contentEncoding",
 		"if", "then", "else",
 		"$comment", "enumDescriptions", "enumTitles", "prefill", "encrypted",
-		"deprecated",
+		"deprecated", "discriminator", "readOnly", "writeOnly",
 	)
 
 	deletePaths := make([]string, 0)
@@ -1170,8 +1358,7 @@ func removeUnsupportedKeywords(jsonStr string, options jsonSchemaCleanOptions) s
 			if isPropertyDefinition(trimSuffix(p, "."+key)) {
 				continue
 			}
-			if key == "additionalProperties" && options.preserveAdditionalPropertiesFalse &&
-				gjson.Get(jsonStr, p).Type == gjson.False {
+			if key == "additionalProperties" && gjson.Get(jsonStr, p).Type == gjson.False {
 				continue
 			}
 			deletePaths = append(deletePaths, p)
@@ -1189,46 +1376,20 @@ func removeUnsupportedKeywords(jsonStr string, options jsonSchemaCleanOptions) s
 // removeExtensionFields removes all x-* extension fields from the JSON schema.
 // These are OpenAPI/JSON Schema extension fields that Google APIs don't recognize.
 func removeExtensionFields(jsonStr string) string {
-	var paths []string
-	walkForExtensions(gjson.Parse(jsonStr), "", &paths)
-	// walkForExtensions returns paths in a way that deeper paths are added before their ancestors
-	// when they are not deleted wholesale, but since we skip children of deleted x-* nodes,
-	// any collected path is safe to delete. We still use DeleteBytes for efficiency.
-
-	b := []byte(jsonStr)
-	for _, p := range paths {
-		b, _ = sjson.DeleteBytes(b, p)
-	}
-	return string(b)
-}
-
-func walkForExtensions(value gjson.Result, path string, paths *[]string) {
-	if value.IsArray() {
-		arr := value.Array()
-		for i, a := range slices.Backward(arr) {
-			walkForExtensions(a, joinPath(path, strconv.Itoa(i)), paths)
-		}
-		return
-	}
-
-	if value.IsObject() {
-		value.ForEach(
-			func(key, val gjson.Result) bool {
-				keyStr := key.String()
-				safeKey := escapeGJSONPathKey(keyStr)
-				childPath := joinPath(path, safeKey)
-
-				// If it's an extension field, we delete it and don't need to look at its children.
-				if strings.HasPrefix(keyStr, "x-") && !isPropertyDefinition(path) {
-					*paths = append(*paths, childPath)
+	root, path := schemaRoot(jsonStr)
+	walkSchema(
+		root, path, func(node gjson.Result, path string) {
+			node.ForEach(
+				func(key, _ gjson.Result) bool {
+					if name := key.String(); strings.HasPrefix(name, "x-") {
+						jsonStr, _ = sjson.Delete(jsonStr, joinPath(path, escapeGJSONPathKey(name)))
+					}
 					return true
-				}
-
-				walkForExtensions(val, childPath, paths)
-				return true
-			},
-		)
-	}
+				},
+			)
+		},
+	)
+	return jsonStr
 }
 
 func cleanupRequiredFields(jsonStr string) string {
@@ -1277,12 +1438,14 @@ func addEmptySchemaPlaceholder(jsonStr string) string {
 
 	for _, p := range paths {
 		typeVal := gjson.Get(jsonStr, p)
-		if typeVal.String() != "object" {
+		if !strings.EqualFold(typeVal.String(), "object") {
 			continue
 		}
 
-		// Get the parent path (the object containing "type")
 		parentPath := trimSuffix(p, ".type")
+		if schemaAt(jsonStr, parentPath).Get("additionalProperties").Type == gjson.False {
+			continue
+		}
 
 		// Check if properties exists and is empty or missing
 		propsPath := joinPath(parentPath, "properties")
@@ -1320,18 +1483,12 @@ func addEmptySchemaPlaceholder(jsonStr string) string {
 
 		// If schema has properties but none are required, add a minimal placeholder.
 		if propsVal.IsObject() && !hasRequiredProperties {
-			// DO NOT add placeholder if it's a top-level schema (parentPath is empty)
-			// or if we've already added a placeholder reason above.
-			if parentPath == "" {
+			placeholderPath := joinPath(propsPath, "_")
+			if parentPath == "" || gjson.Get(jsonStr, placeholderPath).Exists() {
 				continue
 			}
-			placeholderPath := joinPath(propsPath, "_")
-			if !gjson.Get(jsonStr, placeholderPath).Exists() {
-				updated, _ := sjson.SetBytes([]byte(jsonStr), placeholderPath+".type", "boolean")
-				jsonStr = string(updated)
-			}
-			updated, _ := sjson.SetBytes([]byte(jsonStr), reqPath, []string{"_"})
-			jsonStr = string(updated)
+			jsonStr, _ = sjson.Set(jsonStr, placeholderPath+".type", "boolean")
+			jsonStr, _ = sjson.Set(jsonStr, reqPath, []string{"_"})
 		}
 	}
 
@@ -1340,48 +1497,45 @@ func addEmptySchemaPlaceholder(jsonStr string) string {
 
 // --- Helpers ---
 
+func schemaRoot(jsonStr string) (gjson.Result, string) {
+	root := gjson.Parse(jsonStr)
+	if inner := root.Get("schema"); inner.IsObject() && len(root.Map()) == 1 {
+		return inner, "schema"
+	}
+	return root, ""
+}
+
+func schemaAt(jsonStr, path string) gjson.Result {
+	if path == "" {
+		return gjson.Parse(jsonStr)
+	}
+	return gjson.Get(jsonStr, path)
+}
+
 func findPaths(jsonStr, field string) []string {
-	var paths []string
-	Walk(gjson.Parse(jsonStr), "", field, &paths)
-	return paths
+	return findPathsByFields(jsonStr, []string{field})[field]
 }
 
 func findPathsByFields(jsonStr string, fields []string) map[string][]string {
-	set := make(map[string]struct{}, len(fields))
+	paths := make(map[string][]string, len(fields))
 	for _, field := range fields {
-		set[field] = struct{}{}
+		paths[field] = nil
 	}
-	paths := make(map[string][]string, len(set))
-	walkForFields(gjson.Parse(jsonStr), "", set, paths)
+	root, path := schemaRoot(jsonStr)
+	walkSchema(
+		root, path, func(node gjson.Result, path string) {
+			node.ForEach(
+				func(key, _ gjson.Result) bool {
+					field := key.String()
+					if previous, ok := paths[field]; ok {
+						paths[field] = append(previous, joinPath(path, escapeGJSONPathKey(field)))
+					}
+					return true
+				},
+			)
+		},
+	)
 	return paths
-}
-
-func walkForFields(value gjson.Result, path string, fields map[string]struct{}, paths map[string][]string) {
-	switch value.Type {
-	case gjson.JSON:
-		value.ForEach(
-			func(key, val gjson.Result) bool {
-				keyStr := key.String()
-				safeKey := escapeGJSONPathKey(keyStr)
-
-				var childPath string
-				if path == "" {
-					childPath = safeKey
-				} else {
-					childPath = path + "." + safeKey
-				}
-
-				if _, ok := fields[keyStr]; ok {
-					paths[keyStr] = append(paths[keyStr], childPath)
-				}
-
-				walkForFields(val, childPath, fields, paths)
-				return true
-			},
-		)
-	case gjson.String, gjson.Number, gjson.True, gjson.False, gjson.Null:
-		// Terminal types - no further traversal needed
-	}
 }
 
 func sortByDepth(paths []string) {
@@ -1454,10 +1608,7 @@ func mergeHint(existing, hint string) string {
 }
 
 func appendHint(jsonStr, parentPath, hint string) string {
-	descPath := parentPath + ".description"
-	if parentPath == "" || parentPath == "@this" {
-		descPath = "description"
-	}
+	descPath := descriptionPath(parentPath)
 	merged := mergeHint(gjson.Get(jsonStr, descPath).String(), hint)
 	updated, _ := sjson.SetBytes([]byte(jsonStr), descPath, merged)
 	jsonStr = string(updated)
@@ -1493,7 +1644,7 @@ func orDefault(val, def string) string {
 }
 
 func escapeGJSONPathKey(key string) string {
-	if !strings.ContainsAny(key, ".*?") {
+	if !strings.ContainsAny(key, `\.*?|@#!:`) {
 		return key
 	}
 	return gjsonPathKeyReplacer.Replace(key)

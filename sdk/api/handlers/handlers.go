@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"net/url"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -32,6 +33,7 @@ import (
 	coresession "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/session"
 	coreusage "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/usage"
 	"github.com/Pyrokine/CLIProxyAPI/v6/sdk/config"
+	"github.com/Pyrokine/CLIProxyAPI/v6/sdk/httptransport"
 	"github.com/Pyrokine/CLIProxyAPI/v6/sdk/pluginapi"
 	sdktranslator "github.com/Pyrokine/CLIProxyAPI/v6/sdk/translator"
 	"github.com/gin-gonic/gin"
@@ -42,6 +44,9 @@ import (
 
 type handlerContextKey struct{}
 
+// MaxRequestBodyBytesContextKey lets trusted middleware lower the handler's request body limit.
+const MaxRequestBodyBytesContextKey = "maxRequestBodyBytes"
+
 // ReadRequestBody returns the request body after applying supported Content-Encoding decoders.
 func ReadRequestBody(c *gin.Context) ([]byte, error) {
 	return ReadRequestBodyWithLimit(c, maxDecodedRequestBodyBytes)
@@ -51,6 +56,17 @@ func ReadRequestBodyWithLimit(c *gin.Context, maxDecodedBytes int64) ([]byte, er
 	if c == nil || c.Request == nil {
 		return nil, nil
 	}
+	ctx := c.Request.Context()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if c.Request.Body == nil {
+		return nil, nil
+	}
+	if configured := c.GetInt64(MaxRequestBodyBytesContextKey); configured > 0 &&
+		(maxDecodedBytes <= 0 || configured < maxDecodedBytes) {
+		maxDecodedBytes = configured
+	}
 	if maxDecodedBytes > 0 {
 		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, maxDecodedBytes)
 	}
@@ -58,13 +74,34 @@ func ReadRequestBodyWithLimit(c *gin.Context, maxDecodedBytes int64) ([]byte, er
 	if err != nil {
 		return nil, err
 	}
+	if err = ctx.Err(); err != nil {
+		return nil, err
+	}
 	decoded, errDecode := DecodeRequestBodyWithLimit(raw, c.GetHeader("Content-Encoding"), maxDecodedBytes)
 	if errDecode != nil {
 		return nil, errDecode
 	}
+	if err = ctx.Err(); err != nil {
+		return nil, err
+	}
 	c.Request.Header.Del("Content-Encoding")
 	c.Request.ContentLength = int64(len(decoded))
 	return decoded, nil
+}
+
+// RequestBodyErrorStatus classifies errors from reading or decoding an HTTP request body.
+func RequestBodyErrorStatus(err error) int {
+	var tooLarge *http.MaxBytesError
+	switch {
+	case errors.As(err, &tooLarge):
+		return http.StatusRequestEntityTooLarge
+	case errors.Is(err, context.Canceled):
+		return clienterror.StatusClientClosedRequest
+	case errors.Is(err, context.DeadlineExceeded):
+		return http.StatusRequestTimeout
+	default:
+		return http.StatusBadRequest
+	}
 }
 
 //goland:noinspection GoUnnecessarilyExportedIdentifiers
@@ -76,7 +113,7 @@ func DecodeRequestBodyWithLimit(raw []byte, contentEncoding string, maxDecodedBy
 	encoding := strings.ToLower(strings.TrimSpace(contentEncoding))
 	if encoding == "" || encoding == "identity" {
 		if maxDecodedBytes > 0 && int64(len(raw)) > maxDecodedBytes {
-			return nil, fmt.Errorf("decoded request body exceeds %d bytes", maxDecodedBytes)
+			return nil, &http.MaxBytesError{Limit: maxDecodedBytes}
 		}
 		return raw, nil
 	}
@@ -115,11 +152,12 @@ func DecodeRequestBodyWithLimit(raw []byte, contentEncoding string, maxDecodedBy
 		}
 		reader = zr
 	case "zstd":
+		decoderLimit := max(uint64(limit), zstd.MinWindowSize)
 		zr, errZstd := zstd.NewReader(
 			bytes.NewReader(raw),
 			zstd.WithDecoderConcurrency(1),
-			zstd.WithDecoderMaxWindow(uint64(limit)),
-			zstd.WithDecoderMaxMemory(uint64(limit)),
+			zstd.WithDecoderMaxWindow(decoderLimit),
+			zstd.WithDecoderMaxMemory(decoderLimit),
 		)
 		if errZstd != nil {
 			return nil, errZstd
@@ -129,12 +167,14 @@ func DecodeRequestBodyWithLimit(raw []byte, contentEncoding string, maxDecodedBy
 		return nil, fmt.Errorf("unsupported content-encoding: %s", contentEncoding)
 	}
 	defer func() { _ = reader.Close() }()
+	// A single extra byte distinguishes a full body from one that exceeds the limit.
 	decoded, errRead := io.ReadAll(io.LimitReader(reader, limit+1))
+	if errors.Is(errRead, zstd.ErrDecoderSizeExceeded) || errors.Is(errRead, zstd.ErrWindowSizeExceeded) ||
+		int64(len(decoded)) > limit {
+		return nil, &http.MaxBytesError{Limit: limit}
+	}
 	if errRead != nil {
 		return nil, errRead
-	}
-	if int64(len(decoded)) > limit {
-		return nil, fmt.Errorf("decoded request body exceeds %d bytes", limit)
 	}
 	return decoded, nil
 }
@@ -639,6 +679,11 @@ func requestExecutionMetadata(ctx context.Context) map[string]any {
 	}
 	if callerScope := requestCallerScope(ginCtx); callerScope != "" {
 		meta[coreexecutor.CallerScopeMetadataKey] = callerScope
+	} else if identity := coreusage.APIKeyIdentityFromContext(ctx); strings.HasPrefix(
+		identity, coreusage.APIKeyIdentityPrefix,
+	) {
+		// A nested callback retains the authenticated context even when there is no Gin request.
+		meta[coreexecutor.CallerScopeMetadataKey] = coresession.CallerScope(identity)
 	}
 	if disallowFreeAuthFromContext(ctx) {
 		meta[coreexecutor.DisallowFreeAuthMetadataKey] = true
@@ -1014,6 +1059,7 @@ func (h *BaseAPIHandler) WriteModelListResponseBody(c *gin.Context, sourceFormat
 	}
 	body, responseHeaders := h.applyResponseInterceptors(
 		ctx,
+		pluginapi.ResponseInterceptKindModelList,
 		sourceFormat,
 		"",
 		"",
@@ -1238,6 +1284,8 @@ func (h *BaseAPIHandler) GetContextWithCancel(
 		if outcomeState := logging.RequestOutcomeStateFromContext(requestCtx); outcomeState != nil {
 			parentCtx = logging.WithRequestOutcomeState(parentCtx, outcomeState)
 		}
+		parentCtx = logging.ResponseLogCaptureFromContext(requestCtx).WithContext(parentCtx)
+		parentCtx = httptransport.InheritDecorator(parentCtx, requestCtx)
 	}
 	newCtx, cancel := context.WithCancelCause(parentCtx)
 
@@ -1317,7 +1365,7 @@ func (h *BaseAPIHandler) GetContextWithCancel(
 			case []byte:
 				payload = data
 			case error:
-				if data != nil {
+				if data != nil && !logging.ResponseLogCaptureFromContext(cancelCtx).HasDiagnostics() {
 					payload = []byte(data.Error())
 				}
 			case string:
@@ -1510,6 +1558,7 @@ func (h *BaseAPIHandler) ExecuteCountWithAuthManager(
 		nil,
 		"",
 		h.AuthManager.ExecuteCount,
+		pluginapi.ResponseInterceptKindCountTokens,
 	)
 }
 
@@ -1523,6 +1572,7 @@ func (h *BaseAPIHandler) executeNonStream(
 	requestQuery url.Values,
 	skipPluginID string,
 	execFn func(context.Context, []string, coreexecutor.Request, coreexecutor.Options) (coreexecutor.Response, error),
+	responseKinds ...string,
 ) ([]byte, http.Header, *ErrorMessage) {
 	ctx, releaseInference, admissionErr := h.InferenceAdmission.Acquire(ctx, nil)
 	if admissionErr != nil {
@@ -1564,12 +1614,20 @@ func (h *BaseAPIHandler) executeNonStream(
 	)
 	defer lifecycle.stopObservation()
 	afterAuthCapture := &requestAfterAuthCapture{}
+	originalRequest := rawJSON
+	var imageRequest *util.XAIImageRequest
+	if allowImageModel && !internalExecution {
+		imageRequest = util.XAIImageRequestFromContext(ctx)
+		if imageRequest != nil {
+			originalRequest = imageRequest.OriginalRequest
+		}
+	}
 	opts := coreexecutor.Options{
 		Stream:                      false,
 		Alt:                         alt,
 		Headers:                     headers,
 		Query:                       query,
-		OriginalRequest:             rawJSON,
+		OriginalRequest:             originalRequest,
 		SourceFormat:                sdktranslator.FromString(handlerType),
 		ResponseFormat:              sdktranslator.FromString(responseType),
 		RequestAfterAuthInterceptor: h.requestAfterAuthInterceptor(afterAuthCapture, lifecycle, skipPluginID),
@@ -1598,6 +1656,11 @@ func (h *BaseAPIHandler) executeNonStream(
 		lifecycle.completeError(ctx, errMsg)
 		return nil, nil, errMsg
 	}
+	if imageRequest != nil {
+		if format, ok := resp.Metadata[util.XAIImageResponseFormatMetadataKey].(string); ok {
+			imageRequest.ResponseFormat = format
+		}
+	}
 	executedReq, executedOpts := afterAuthCapture.apply(req, opts)
 	ctx = enrichContextWithSessionHierarchy(
 		ctx,
@@ -1609,8 +1672,12 @@ func (h *BaseAPIHandler) executeNonStream(
 	responseHeaders := downstreamHeadersFromExecutor(
 		rawResponseHeaders, internalExecution || PassthroughHeadersEnabled(h.ConfigSnapshot()),
 	)
+	responseKind := pluginapi.ResponseInterceptKindExecution
+	if len(responseKinds) != 0 {
+		responseKind = responseKinds[0]
+	}
 	body, responseHeaders := h.applyResponseInterceptors(
-		ctx, responseType, normalizedModel, modelName, executedOpts, rawResponseHeaders, responseHeaders,
+		ctx, responseKind, responseType, normalizedModel, modelName, executedOpts, rawResponseHeaders, responseHeaders,
 		executedOpts.OriginalRequest, executedReq.Payload, resp.Payload, http.StatusOK, lifecycle.requestID(),
 		skipPluginID, internalExecution,
 	)
@@ -2619,6 +2686,7 @@ func (h *BaseAPIHandler) applyRequestInterceptorsBeforeAuth(
 		ctx, host, pluginapi.RequestInterceptRequest{
 			RequestID:      lifecycle.requestID(),
 			TraceID:        lifecycle.traceID(),
+			CallerScope:    lifecycle.scope(),
 			SourceFormat:   handlerType,
 			Model:          req.Model,
 			RequestedModel: requestedModel,
@@ -2631,7 +2699,16 @@ func (h *BaseAPIHandler) applyRequestInterceptorsBeforeAuth(
 	opts.Headers = mergeRequestInterceptorHeaders(opts.Headers, resp.Headers, resp.ClearHeaders)
 	if len(resp.Body) > 0 {
 		req.Payload = cloneBytes(resp.Body)
-		opts.OriginalRequest = cloneBytes(resp.Body)
+		isClaude := opts.SourceFormat == sdktranslator.FormatClaude
+		// A plugin may transform a native turn, but cannot supply its original Thread identity.
+		if !isClaude || !gjson.GetBytes(opts.OriginalRequest, "thread").Exists() {
+			if isClaude && !resp.Terminate && gjson.GetBytes(resp.Body, "thread").Exists() {
+				return req, opts, modelExecutionModeError(
+					"Claude thread must be present in the original native Messages request",
+				)
+			}
+			opts.OriginalRequest = cloneBytes(resp.Body)
+		}
 	}
 	if !overrideRequestPathMetadata(&opts, resp.Path) {
 		return req, opts, modelExecutionModeError("invalid request path")
@@ -2747,6 +2824,7 @@ func (h *BaseAPIHandler) applyRequestInterceptorsAfterAuth(
 		ctx, host, pluginapi.RequestInterceptRequest{
 			RequestID:      lifecycle.requestID(),
 			TraceID:        lifecycle.traceID(),
+			CallerScope:    lifecycle.scope(),
 			SourceFormat:   req.SourceFormat.String(),
 			ToFormat:       req.ToFormat.String(),
 			Model:          req.Model,
@@ -2808,6 +2886,7 @@ func (h *BaseAPIHandler) applyRequestInterceptorsAfterAuth(
 		Options:         nextOpts,
 		Handled:         true,
 		Terminate:       resp.Terminate,
+		CredentialOnly:  resp.Terminate && resp.TerminateScope == "credential",
 		StatusCode:      normalizedTerminationStatus(resp.StatusCode),
 		ResponseHeaders: cloneHeader(resp.ResponseHeaders),
 		ResponseBody:    cloneBytes(resp.ResponseBody),
@@ -2816,7 +2895,7 @@ func (h *BaseAPIHandler) applyRequestInterceptorsAfterAuth(
 
 func (h *BaseAPIHandler) applyResponseInterceptors(
 	ctx context.Context,
-	handlerType, normalizedModel, requestedModel string,
+	kind, handlerType, normalizedModel, requestedModel string,
 	opts coreexecutor.Options,
 	rawResponseHeaders, responseHeaders http.Header,
 	originalRequest, requestBody, body []byte,
@@ -2831,6 +2910,7 @@ func (h *BaseAPIHandler) applyResponseInterceptors(
 	}
 	resp := interceptResponse(
 		ctx, host, pluginapi.ResponseInterceptRequest{
+			Kind:            kind,
 			RequestID:       requestID,
 			SourceFormat:    handlerType,
 			Model:           normalizedModel,
@@ -2957,11 +3037,14 @@ func (h *BaseAPIHandler) getRequestDetailsWithOptions(
 				}
 			}
 		}
-		// Fallback: if baseModel has no provider but differs from resolvedModelName,
-		// try using the full model name. This handles edge cases where custom models
-		// may be registered with their full suffixed name (e.g., "my-model(8192)").
-		// Evaluated in Story 11.8: This fallback is intentionally preserved to support
-		// custom model registrations that include thinking suffixes.
+		// Copilot can register a model whose literal ID includes a thinking suffix.
+		if exactModel := strings.TrimSpace(resolvedModelName); baseModel != exactModel && !h.AuthManager.HomeEnabled() {
+			exactProviders := registry.GetGlobalRegistry().GetModelProviders(exactModel)
+			if slices.Contains(exactProviders, "copilot") {
+				providers = exactProviders
+			}
+		}
+		// Preserve the exact-name fallback for custom models without a registered base model.
 		if len(providers) == 0 && baseModel != resolvedModelName {
 			providers = util.GetProviderName(resolvedModelName)
 		}
@@ -3227,20 +3310,16 @@ func (h *BaseAPIHandler) WriteErrorResponseWithError(c *gin.Context, msg *ErrorM
 	if msg != nil && msg.DirectResponse {
 		return h.writeDirectErrorResponse(c, status, msg)
 	}
-	if msg != nil && msg.Error != nil {
-		for _, value := range coreauth.SafeResponseHeaders(msg.Error).Values("Retry-After") {
-			c.Writer.Header().Add("Retry-After", value)
+	if msg != nil && !c.Writer.Written() {
+		if PassthroughHeadersEnabled(h.ConfigSnapshot()) {
+			for key, values := range FilterUpstreamHeaders(msg.Addon) {
+				if len(values) != 0 {
+					c.Writer.Header()[http.CanonicalHeaderKey(key)] = slices.Clone(values)
+				}
+			}
 		}
-	}
-	if msg != nil && msg.Addon != nil && PassthroughHeadersEnabled(h.ConfigSnapshot()) {
-		for key, values := range msg.Addon {
-			if len(values) == 0 || IsCPAReservedResponseHeader(key) {
-				continue
-			}
-			c.Writer.Header().Del(key)
-			for _, value := range values {
-				c.Writer.Header().Add(key, value)
-			}
+		if retryAfter := coreauth.SafeResponseHeaders(msg.Error).Get("Retry-After"); retryAfter != "" {
+			c.Writer.Header().Set("Retry-After", retryAfter)
 		}
 	}
 
@@ -3256,7 +3335,7 @@ func (h *BaseAPIHandler) WriteErrorResponseWithError(c *gin.Context, msg *ErrorM
 		cause = msg.Error
 	}
 	body := BuildErrorResponseBodyWithError(status, errText, cause)
-	if h.requestLoggingEnabled() {
+	if h.requestLoggingEnabled() && !logging.ResponseLogCaptureFromContext(c.Request.Context()).HasDiagnostics() {
 		captured, existsCaptured := c.Get(logging.APIResponseCapturedContextKey)
 		if !existsCaptured || captured != true {
 			previous := requestLogContextBytes(c, "API_RESPONSE")
@@ -3286,6 +3365,14 @@ func (h *BaseAPIHandler) writeDirectErrorResponse(c *gin.Context, status int, ms
 		c.Writer.Header().Del(key)
 		for _, value := range values {
 			c.Writer.Header().Add(key, value)
+		}
+	}
+	if msg.Addon != nil && PassthroughHeadersEnabled(h.ConfigSnapshot()) {
+		WriteUpstreamHeaders(c.Writer.Header(), FilterUpstreamHeaders(msg.Addon))
+	}
+	if !c.Writer.Written() {
+		if retryAfter := coreauth.SafeResponseHeaders(msg.Error).Get("Retry-After"); retryAfter != "" {
+			c.Writer.Header().Set("Retry-After", retryAfter)
 		}
 	}
 	body := cloneBytes(msg.Body)

@@ -14,6 +14,7 @@ import (
 
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/config"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/logging"
+	"github.com/Pyrokine/CLIProxyAPI/v6/internal/runtime/executor/helps"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/util"
 	cliproxyauth "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/auth"
 	"github.com/gin-gonic/gin"
@@ -195,7 +196,8 @@ func recordAPIRequest(ctx context.Context, cfg *config.Config, info upstreamRequ
 		return
 	}
 	if !cfg.RequestLog {
-		deferAPIRequest(ginCtx, info)
+		index := deferAPIRequest(ginCtx, info)
+		logging.ResponseLogCaptureFromContext(ctx).BeginDeferredAttempt(ctx, index)
 		return
 	}
 
@@ -239,10 +241,7 @@ func recordAPIRequest(ctx context.Context, cfg *config.Config, info upstreamRequ
 	ginCtx.Set(apiAttemptsKey, attempts)
 }
 
-func deferAPIRequest(ginCtx *gin.Context, info upstreamRequestLog) {
-	if ginCtx == nil {
-		return
-	}
+func deferAPIRequest(ginCtx *gin.Context, info upstreamRequestLog) int {
 	var requests []logging.DeferredAPIRequest
 	if value, exists := ginCtx.Get(logging.DeferredAPIRequestContextKey); exists {
 		requests, _ = value.([]logging.DeferredAPIRequest)
@@ -278,6 +277,7 @@ func deferAPIRequest(ginCtx *gin.Context, info upstreamRequestLog) {
 		},
 	)
 	ginCtx.Set(logging.DeferredAPIRequestContextKey, requests)
+	return index
 }
 
 func newAPIRequestLogBuilder(index int, info upstreamRequestLog, timestamp time.Time) *strings.Builder {
@@ -314,6 +314,11 @@ func recordAPIResponseMetadata(
 	logging.SetResponseHeaders(ctx, headers)
 	cliproxyauth.RecordUpstreamResponseHeaders(ctx, headers)
 	if !requestLogCaptureEnabled(cfg) {
+		if capture := logging.ResponseLogCaptureFromContext(ctx); capture != nil && cfg != nil && !cfg.CommercialMode {
+			var output strings.Builder
+			writeHeaders(&output, headers)
+			capture.RecordDeferredResponse(ctx, status, output.String())
+		}
 		return
 	}
 	ginCtx := ginContextFrom(ctx)
@@ -346,7 +351,14 @@ func recordAPIResponseError(ctx context.Context, cfg *config.Config, err error, 
 		response := responses[0]
 		recordAPIResponseMetadata(ctx, cfg, response.StatusCode, response.Header.Clone(), response)
 	}
-	if !requestLogCaptureEnabled(cfg) || err == nil {
+	if cfg == nil || cfg.CommercialMode || err == nil {
+		return
+	}
+	if capture := logging.ResponseLogCaptureFromContext(ctx); capture != nil {
+		capture.RecordDiagnostic(err)
+		return
+	}
+	if !cfg.RequestLog {
 		return
 	}
 	ginCtx := ginContextFrom(ctx)
@@ -371,8 +383,16 @@ func recordAPIResponseError(ctx context.Context, cfg *config.Config, err error, 
 // appendAPIResponseChunk appends an upstream response chunk to Gin context for request logging.
 func appendAPIResponseChunk(ctx context.Context, cfg *config.Config, chunk []byte) {
 	usageReporterFromContext(ctx).observeResponseChunk(chunk)
+	appendAPIResponseLogChunk(ctx, cfg, chunk)
+}
+
+// Raw reads use their framed stream observer to capture usage, so this only logs bytes.
+func appendAPIResponseLogChunk(ctx context.Context, cfg *config.Config, chunk []byte) {
 	logging.MarkFirstResponseByte(ctx)
 	if !requestLogCaptureEnabled(cfg) {
+		if capture := logging.ResponseLogCaptureFromContext(ctx); capture != nil && cfg != nil && !cfg.CommercialMode {
+			capture.AppendDeferredResponse(ctx, bytes.TrimSpace(chunk))
+		}
 		return
 	}
 	data := bytes.TrimSpace(chunk)
@@ -1081,19 +1101,7 @@ func isResponsesTokenEvent(root gjson.Result) bool {
 	case "response.content_part.done":
 		return root.Get("part.text").String() != "" || root.Get("part.refusal").String() != ""
 	case "response.output_item.done":
-		item := root.Get("item")
-		switch item.Get("type").String() {
-		case "function_call":
-			return item.Get("arguments").String() != ""
-		case "custom_tool_call":
-			return item.Get("input").String() != ""
-		case "message":
-			for _, content := range item.Get("content").Array() {
-				if content.Get("text").String() != "" || content.Get("refusal").String() != "" {
-					return true
-				}
-			}
-		}
+		return helps.ResponsesOutputItemHasToken(root.Get("item"))
 	case "response.completed", "response.done", "response.incomplete", "response.failed", "error":
 		return true
 	}

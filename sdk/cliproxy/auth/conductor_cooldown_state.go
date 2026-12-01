@@ -14,8 +14,18 @@ import (
 
 const cooldownStatePersistenceTimeout = 5 * time.Second
 
+func (a *Auth) retainRefreshTokenExpiry(previous *Auth) {
+	a.refreshTokenExpired = false
+	if previous == nil || !previous.refreshTokenExpired || !strings.EqualFold(previous.Provider, a.Provider) {
+		return
+	}
+	oldToken, _ := previous.Metadata["refresh_token"].(string)
+	newToken, _ := a.Metadata["refresh_token"].(string)
+	a.refreshTokenExpired = oldToken != "" && newToken == oldToken
+}
+
 func authAutoRefreshRestricted(auth *Auth) bool {
-	if auth == nil || auth.Disabled || auth.Status == StatusDisabled ||
+	if auth == nil || auth.Disabled || auth.Status == StatusDisabled || auth.refreshTokenExpired ||
 		hasUnauthorizedAuthFailure(auth) || hasQuotaCooldownState(auth.Quota, auth.LastError) {
 		return true
 	}
@@ -271,7 +281,7 @@ func (m *Manager) restoreCooldownRecordLocked(record CooldownStateRecord, now ti
 	terminalRecord := strings.TrimSpace(record.Model) == "" && record.NextRetryAfter.IsZero() &&
 		record.LastError != nil && record.LastError.StatusCode() == http.StatusUnauthorized &&
 		isInvalidGrantResultError(record.LastError)
-	if auth == nil || hasTerminalUnauthorizedAuthFailure(auth) ||
+	if auth == nil || hasTerminalUnauthorizedAuthFailure(auth) || HasAntigravityTOSViolation(auth) ||
 		((auth.Disabled || auth.Status == StatusDisabled || m.cooldownDisabledForAuth(auth)) && !terminalRecord) {
 		return false
 	}
@@ -361,8 +371,8 @@ func (m *Manager) restoreCooldownRecordLocked(record CooldownStateRecord, now ti
 			quota.ResetAuthority = resetAuthority
 		}
 	}
-	current, modelKey := findModelState(auth, model)
-	if current != nil {
+	modelKey := canonicalModelKey(model)
+	if current := auth.ModelStates[modelKey]; current != nil {
 		newerQuota := quota.Exceeded && (quota.Generation > current.Quota.Generation ||
 			(quota.Generation == current.Quota.Generation && quota.ObservedAt.After(current.Quota.ObservedAt)))
 		if (normalizedStateGeneration(current.Generation) > stateGeneration ||
@@ -373,7 +383,7 @@ func (m *Manager) restoreCooldownRecordLocked(record CooldownStateRecord, now ti
 			return false
 		}
 	}
-	state := ensureModelState(auth, model)
+	state := ensureModelStateForKey(auth, modelKey)
 	candidate := &ModelState{
 		Status: StatusError, StatusMessage: reason, Unavailable: true, NextRetryAfter: record.NextRetryAfter,
 		Quota: quota, EffectScope: effectScope, EffectKey: effectKey, ResetAuthority: resetAuthority,
@@ -482,7 +492,7 @@ func (m *Manager) clearDisabledCooldownStates(cfg *internalconfig.Config) bool {
 }
 
 func clearCooldownStateForAuth(auth *Auth, now time.Time) bool {
-	if auth == nil || hasTerminalUnauthorizedAuthFailure(auth) {
+	if auth == nil || hasTerminalUnauthorizedAuthFailure(auth) || HasAntigravityTOSViolation(auth) {
 		return false
 	}
 	changed := false

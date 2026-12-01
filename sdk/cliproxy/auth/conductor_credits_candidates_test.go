@@ -41,7 +41,7 @@ func TestFindAllAntigravityCreditsCandidateAuths_PrefersKnownCreditsThenUnknown(
 
 	opts := cliproxyexecutor.Options{}
 
-	candidates := m.findAllAntigravityCreditsCandidateAuths("claude-sonnet-4-6", opts)
+	candidates := m.findAllAntigravityCreditsCandidateAuths(t.Context(), "claude-sonnet-4-6", opts)
 	if len(candidates) != 2 {
 		t.Fatalf("candidates len = %d, want 2", len(candidates))
 	}
@@ -52,7 +52,7 @@ func TestFindAllAntigravityCreditsCandidateAuths_PrefersKnownCreditsThenUnknown(
 		t.Fatalf("candidates[1].auth.ID = %q, want %q", candidates[1].auth.ID, "aa-unknown")
 	}
 
-	nonClaude := m.findAllAntigravityCreditsCandidateAuths("gemini-3-flash", opts)
+	nonClaude := m.findAllAntigravityCreditsCandidateAuths(t.Context(), "gemini-3-flash", opts)
 	if len(nonClaude) != 0 {
 		t.Fatalf("nonClaude len = %d, want 0", len(nonClaude))
 	}
@@ -60,13 +60,75 @@ func TestFindAllAntigravityCreditsCandidateAuths_PrefersKnownCreditsThenUnknown(
 	pinnedOpts := cliproxyexecutor.Options{
 		Metadata: map[string]any{cliproxyexecutor.PinnedAuthMetadataKey: "aa-unknown"},
 	}
-	pinned := m.findAllAntigravityCreditsCandidateAuths("claude-sonnet-4-6", pinnedOpts)
+	pinned := m.findAllAntigravityCreditsCandidateAuths(t.Context(), "claude-sonnet-4-6", pinnedOpts)
 	if len(pinned) != 1 {
 		t.Fatalf("pinned len = %d, want 1", len(pinned))
 	}
 	if pinned[0].auth.ID != "aa-unknown" {
 		t.Fatalf("pinned[0].auth.ID = %q, want %q", pinned[0].auth.ID, "aa-unknown")
 	}
+}
+
+func TestAntigravityCreditsSelectionUsesFreshCurrentAndEligibleHints(t *testing.T) {
+	synctest.Test(
+		t, func(t *testing.T) {
+			manager := NewManager(nil, nil, nil)
+			manager.RegisterExecutor(&forceMappingCreditsFallbackExecutor{id: "antigravity"})
+			ctx := WithSkipPersist(t.Context())
+			const id, model = "antigravity-credit-freshness-fixture", "claude-sonnet-4-6"
+			credential, err := manager.Register(
+				ctx, &Auth{
+					ID: id, Provider: "antigravity", Metadata: map[string]any{
+						"access_token": "synthetic-only",
+					},
+				},
+			)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { antigravityCreditsHintByAuth.Delete(id) })
+			if !credential.PublishAntigravityCreditsHint(AntigravityCreditsHint{Known: true}) {
+				t.Fatal("current credit observation rejected")
+			}
+			candidates := func(ctx context.Context, opts cliproxyexecutor.Options) int {
+				return len(manager.findAllAntigravityCreditsCandidateAuths(ctx, model, opts))
+			}
+			if candidates(ctx, cliproxyexecutor.Options{}) != 0 {
+				t.Fatal("fresh negative observation did not exclude the credential")
+			}
+			time.Sleep(10 * time.Minute)
+			if candidates(ctx, cliproxyexecutor.Options{}) != 1 {
+				t.Fatal("expired observation continued excluding the credential")
+			}
+			if candidates(
+				ctx, cliproxyexecutor.Options{Metadata: map[string]any{ExcludedAuthIDsMetadataKey: []string{id}}},
+			) != 0 ||
+				candidates(
+					ctx,
+					cliproxyexecutor.Options{
+						Metadata: map[string]any{cliproxyexecutor.RequireAPIKeyAuthMetadataKey: true},
+					},
+				) != 0 {
+				t.Fatal("paid fallback ignored request credential eligibility")
+			}
+			refused := context.WithValue(
+				ctx, retryRoundContextKey{}, &retryRoundState{refused: map[string]struct{}{id: {}}},
+			)
+			if candidates(refused, cliproxyexecutor.Options{}) != 0 {
+				t.Fatal("paid fallback ignored a credential refusal")
+			}
+			if !credential.PublishAntigravityCreditsHint(AntigravityCreditsHint{Known: true}) {
+				t.Fatal("new current credit observation rejected")
+			}
+			credential.Metadata["access_token"] = "synthetic-rotated"
+			if _, err := manager.Update(ctx, credential); err != nil {
+				t.Fatal(err)
+			}
+			if candidates(ctx, cliproxyexecutor.Options{}) != 1 {
+				t.Fatal("older credential observation excluded the replacement")
+			}
+		},
+	)
 }
 
 func TestAntigravityCreditsContext1MSkipsLowContextCredential(t *testing.T) {
@@ -318,6 +380,7 @@ func TestAntigravityCreditsFailureKeepsOriginalFiveHourPause(t *testing.T) {
 						creditsCtx := WithAntigravityCredits(ctx)
 						if len(
 							manager.findAllAntigravityCreditsCandidateAuths(
+								t.Context(),
 								model, cliproxyexecutor.Options{},
 							),
 						) != 1 {
@@ -391,7 +454,9 @@ func TestAntigravityCreditsFailureKeepsOriginalFiveHourPause(t *testing.T) {
 						case "cooling-disabled", "feature-disabled":
 							wantCandidate = true
 						}
-						candidates := manager.findAllAntigravityCreditsCandidateAuths(model, cliproxyexecutor.Options{})
+						candidates := manager.findAllAntigravityCreditsCandidateAuths(
+							t.Context(), model, cliproxyexecutor.Options{},
+						)
 						if got := len(candidates) == 1; got != wantCandidate {
 							t.Fatalf("credits candidate available=%t, want %t", got, wantCandidate)
 						}

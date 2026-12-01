@@ -17,6 +17,47 @@ import (
 	"github.com/tidwall/gjson"
 )
 
+func TestAuditClaudeCacheSkipsEmptyUserTextAtTransport(t *testing.T) {
+	const model = "claude-opus-5"
+	const payload = `{"model":"claude-opus-5","max_tokens":64,"messages":[{"role":"user","content":[
+		{"type":"text","text":""},{"type":"text","text":" \t "},{"type":"text","text":"question"}
+	]}]}`
+	calls := 0
+	ctx := util.WithRoundTripper(
+		t.Context(), claudeContractTransport(
+			func(request *http.Request) (*http.Response, error) {
+				calls++
+				body, err := io.ReadAll(request.Body)
+				if err != nil {
+					return nil, err
+				}
+				var sawDate, sawQuestion bool
+				for _, block := range gjson.GetBytes(body, "messages.0.content").Array() {
+					text := block.Get("text").Str
+					cache := block.Get("cache_control")
+					sawDate = sawDate || isClaudeCodeCurrentDateReminder(text)
+					sawQuestion = sawQuestion || (text == "question" && cache.Get("type").Str == "ephemeral")
+					if strings.TrimSpace(text) == "" && cache.Exists() {
+						t.Errorf("cache control on empty user text: %s", block.Raw)
+					}
+				}
+				if !sawDate || !sawQuestion {
+					t.Errorf("date and the real user text cache breakpoint must reach transport: %s", body)
+				}
+				return claudeContractResponse(request, body), nil
+			},
+		),
+	)
+	executeClaudeContractRequest(
+		t, NewClaudeExecutor(&config.Config{}), ctx,
+		claudeNativeHelperOAuthAuth("https://api.anthropic.com"), core.Request{Model: model, Payload: []byte(payload)},
+		core.Options{SourceFormat: translator.FormatClaude}, "messages",
+	)
+	if calls != 1 {
+		t.Fatalf("upstream calls=%d, want 1", calls)
+	}
+}
+
 func TestAuditClaudeExplicitCachePayloadRulesReachFinalTransport(t *testing.T) {
 	for _, remove := range []bool{false, true} {
 		for _, operation := range []string{"messages", "stream", "count"} {

@@ -61,6 +61,10 @@ func MergeExistingAuthMetadata(target *Auth, existingMap map[string]any) error {
 		target.Metadata = make(map[string]any)
 	}
 	NormalizeCredentialMetadata(target.Metadata)
+	portalExplicit := false
+	for key := range target.Metadata {
+		portalExplicit = portalExplicit || isLegacyOAuthPortalKey(key)
+	}
 	authoritativeStorageKeys := make(map[string]struct{})
 	if target.Storage != nil {
 		rawStorage, errMarshal := json.Marshal(target.Storage)
@@ -73,11 +77,12 @@ func MergeExistingAuthMetadata(target *Auth, existingMap map[string]any) error {
 		}
 		for key := range storagePayload {
 			authoritativeStorageKeys[strings.ToLower(strings.TrimSpace(key))] = struct{}{}
+			portalExplicit = portalExplicit || isLegacyOAuthPortalKey(key)
 		}
 	}
 	_, disabledExplicit := target.Metadata["disabled"]
 	for key, value := range existing {
-		if IsAuthTokenPayloadKey(key) {
+		if IsAuthTokenPayloadKey(key) || (portalExplicit && isLegacyOAuthPortalKey(key)) {
 			continue
 		}
 		if strings.EqualFold(strings.TrimSpace(target.Provider), "meta") {
@@ -132,6 +137,11 @@ func MergeExistingAuthMetadata(target *Auth, existingMap map[string]any) error {
 		setter.SetMetadata(target.Metadata)
 	}
 	return nil
+}
+
+func isLegacyOAuthPortalKey(key string) bool {
+	key = strings.TrimSpace(key)
+	return strings.EqualFold(key, "oauth_provider") || strings.EqualFold(key, "portal")
 }
 
 func mergeAuthContent(base, current, updated *Auth) *Auth {

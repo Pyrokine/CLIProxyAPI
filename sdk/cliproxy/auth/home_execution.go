@@ -171,7 +171,7 @@ func (m *Manager) prepareHomeAttempt(
 		},
 	)
 	return homePreparedAttempt{
-		ctx:         attemptCtx,
+		ctx:         m.withAttemptRequestScopedRules(attemptCtx, preparedAuth),
 		auth:        preparedAuth,
 		executor:    preparedExecutor,
 		request:     execReq,
@@ -439,7 +439,7 @@ func (m *Manager) executeHome(
 		compactRequestFault := false
 		if errExecute != nil {
 			result.RetryAfter = retryAfterFromError(errExecute)
-			decision = m.applyRequestScopedErrorRule(attempt.auth, errExecute, &result)
+			decision = m.applyRequestScopedErrorRule(attempt.ctx, attempt.auth, errExecute, &result)
 			errExecute = decision.err
 			if !decision.matched {
 				compactRequestFault = applyResponsesCompactErrorDisposition(opts, errExecute, &result)
@@ -508,7 +508,10 @@ func (m *Manager) executeHome(
 		)
 		releaseAttempt()
 		if errExecute == nil {
-			rewriteForceMappedResponse(&response, attempt.aliasResult)
+			rewriteForceMappedResponse(
+				&response, attempt.aliasResult,
+				!countTokens && keepsClaudeFallbackModel(selection.Provider, attempt.options),
+			)
 			if !m.retainHomeWebsocketSelection(ctx, opts, routeModel, selection) {
 				selection.End("completed")
 			}
@@ -809,7 +812,7 @@ func (m *Manager) executeHomeStream(
 		retryRoundFromContext(ctx).observeUpstreamError(errStream, result.Disposition)
 		result.Options = cloneExecutorOptions(attempt.options)
 		result.RetryAfter = retryAfterFromError(errStream)
-		decision := m.applyRequestScopedErrorRule(attempt.auth, errStream, &result)
+		decision := m.applyRequestScopedErrorRule(attempt.ctx, attempt.auth, errStream, &result)
 		errStream = decision.err
 		resultCode, httpStatus, retryAfterMS := routeTraceError(opts.Metadata, errStream, "stream_bootstrap_failed")
 		publishResultRouteTraceEvent(

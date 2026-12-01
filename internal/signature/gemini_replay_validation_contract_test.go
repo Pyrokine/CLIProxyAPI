@@ -31,6 +31,32 @@ func TestGeminiWrappedUUIDEnvelopeAndFunctionCallCompatibility(t *testing.T) {
 	}
 }
 
+func TestStrictGeminiSignatureValidationTreatsVisibleTextAsToolGroupBoundary(t *testing.T) {
+	const nativeSignatureFixture = "EgYKBAECAwQ="
+	const first = `{"functionCall":{"name":"first","args":{}},"thoughtSignature":"` + nativeSignatureFixture + `"}`
+	const sibling = `{"function_call":{"name":"second","args":{}}}`
+	for _, tt := range []struct {
+		name, between string
+		wantError     bool
+	}{
+		{"parallel", "", false},
+		{"parallel across thought", `,{"thought":true,"text":"working"}`, false},
+		{"new group", `,{"text":"new batch"}`, true},
+	} {
+		t.Run(
+			tt.name, func(t *testing.T) {
+				body := []byte(`{"contents":[{"role":"model","parts":[` + first + tt.between + `,` + sibling + `]}]}`)
+				err := validateGeminiThoughtSignatures(body, false)
+				if tt.wantError && (err == nil || !strings.Contains(
+					err.Error(), "missing thoughtSignature",
+				)) || !tt.wantError && err != nil {
+					t.Fatalf("strict validation returned %v, want error=%t", err, tt.wantError)
+				}
+			},
+		)
+	}
+}
+
 func TestValidateGeminiThoughtSignatures_FirstFunctionCallRequiresSignature(t *testing.T) {
 	input := []byte(`{
 		"contents": [{

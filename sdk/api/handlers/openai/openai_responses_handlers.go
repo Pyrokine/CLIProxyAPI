@@ -52,7 +52,7 @@ func writeResponsesSSEChunk(w io.Writer, chunk []byte) error {
 	if err := handlers.WriteStreamBytes(w, chunk); err != nil {
 		return err
 	}
-	if bytes.HasSuffix(chunk, []byte("\n\n")) || bytes.HasSuffix(chunk, []byte("\r\n\r\n")) {
+	if bytes.HasSuffix(chunk, []byte("\n\n")) || bytes.HasSuffix(chunk, []byte("\n\r\n")) {
 		return nil
 	}
 	suffix := []byte("\n\n")
@@ -138,8 +138,8 @@ func isResponsesTerminalSSEFrame(frame []byte) bool {
 	if !hasData || !valid || bytes.Equal(payload, []byte("[DONE]")) {
 		return false
 	}
-	switch strings.TrimSpace(gjson.GetBytes(payload, "type").String()) {
-	case "response.completed", "response.done":
+	switch responsesSSEType(frame, payload) {
+	case "response.completed", "response.done", "response.incomplete":
 		return true
 	default:
 		return false
@@ -191,7 +191,7 @@ func (h *ResponsesAPIHandler) writeInitialResponsesStreamError(
 	errMsg *handlers.ErrorMessage,
 ) error {
 	errMsg = sanitizeOpenAIUpstreamError(errMsg)
-	errWrite := handlers.DeliverStreamResponse(
+	errWrite := handlers.DeliverTerminalStreamResponse(
 		c.Writer, flusher, func() error {
 			switch {
 			case c.Writer.Written():
@@ -319,10 +319,9 @@ func (h *ResponsesAPIHandler) prepareCodexMultiAgentV2Tools(c *gin.Context, payl
 //   - c: The Gin context containing the HTTP request and response
 func (h *ResponsesAPIHandler) Responses(c *gin.Context) {
 	rawJSON, err := handlers.ReadRequestBody(c)
-	// If data retrieval fails, return a 400 Bad Request error.
 	if err != nil {
 		c.JSON(
-			http.StatusBadRequest, handlers.ErrorResponse{
+			handlers.RequestBodyErrorStatus(err), handlers.ErrorResponse{
 				Error: handlers.ErrorDetail{
 					Message: fmt.Sprintf("Invalid request: %v", err),
 					Type:    "invalid_request_error",
@@ -332,7 +331,7 @@ func (h *ResponsesAPIHandler) Responses(c *gin.Context) {
 		return
 	}
 
-	rawJSON = h.prepareCodexMultiAgentV2Tools(c, rawJSON)
+	rawJSON = h.prepareCodexMultiAgentV2Tools(c, dedupeResponsesRequestToolItems(rawJSON))
 
 	// Check if the client requested a streaming response.
 	streamResult := gjson.GetBytes(rawJSON, "stream")
@@ -348,7 +347,7 @@ func (h *ResponsesAPIHandler) Compact(c *gin.Context) {
 	rawJSON, err := handlers.ReadRequestBody(c)
 	if err != nil {
 		c.JSON(
-			http.StatusBadRequest, handlers.ErrorResponse{
+			handlers.RequestBodyErrorStatus(err), handlers.ErrorResponse{
 				Error: handlers.ErrorDetail{
 					Message: fmt.Sprintf("Invalid request: %v", err),
 					Type:    "invalid_request_error",
@@ -358,6 +357,7 @@ func (h *ResponsesAPIHandler) Compact(c *gin.Context) {
 		return
 	}
 
+	rawJSON = dedupeResponsesRequestToolItems(rawJSON)
 	streamResult := gjson.GetBytes(rawJSON, "stream")
 	if streamResult.Type == gjson.True {
 		c.JSON(
@@ -738,10 +738,10 @@ func (h *ResponsesAPIHandler) forwardResponsesStreamChunksWithMode(
 				if errMsg == nil {
 					return nil
 				}
-				frameWriter.writeFrames(acc.Flush())
+				// An incomplete frame cannot replace a real upstream failure.
 				frameWriter.discardDeferred()
-				if err := doneError(); err != nil {
-					return writeProtocolFailure(err)
+				if frameWriter.err != nil {
+					return frameWriter.err
 				}
 				if acc.failure != nil || frameWriter.failedWritten {
 					return nil

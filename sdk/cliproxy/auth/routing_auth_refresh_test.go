@@ -218,6 +218,67 @@ func TestRefreshFailureKeepsValidTokenAndRemovesExpiredToken(t *testing.T) {
 	}
 }
 
+type expiredClaudeRefreshTestError struct{}
+
+func (expiredClaudeRefreshTestError) Error() string { return "synthetic provider response" }
+func (expiredClaudeRefreshTestError) OAuthRefreshTerminalCode() string {
+	return "refresh_token_expired"
+}
+
+func TestClaudeExpiredRefreshStopsUntilRefreshTokenChanges(t *testing.T) {
+	for _, valid := range []bool{true, false} {
+		t.Run(
+			fmt.Sprintf("valid access=%t", valid), func(t *testing.T) {
+				now := time.Now().UTC()
+				expires := now.Add(-time.Hour)
+				if valid {
+					expires = now.Add(time.Hour)
+				}
+				manager := NewManager(nil, &RoundRobinSelector{}, nil)
+				executor := &routingRefreshTestExecutor{provider: "claude", refreshErr: expiredClaudeRefreshTestError{}}
+				manager.RegisterExecutor(executor)
+				ctx := WithSkipPersist(t.Context())
+				registered, err := manager.Register(
+					ctx, &Auth{
+						ID: t.Name(), Provider: "claude", Status: StatusActive,
+						Metadata: map[string]any{
+							"access_token": "synthetic-access", "refresh_token": "synthetic-refresh",
+							"expired": expires.Format(time.RFC3339Nano),
+						},
+					},
+				)
+				if err != nil {
+					t.Fatal(err)
+				}
+				manager.refreshAuth(ctx, registered.ID)
+				current, ok := manager.GetByID(registered.ID)
+				if !ok || current.LastError == nil || current.LastError.Code != "refresh_token_expired" ||
+					!current.NextRefreshAfter.IsZero() || manager.shouldRefresh(current, now) {
+					t.Fatal("expired refresh token was not marked terminal")
+				}
+				if blocked, _, _ := isAuthBlockedForModel(current, "", now); blocked == valid {
+					t.Fatalf("blocked=%t, valid access=%t", blocked, valid)
+				}
+				executor.refreshErr = errors.New("unexpected further refresh")
+				_, retryErr := manager.refreshAuthForRequest(ctx, registered.ID, "")
+				if coded, ok := errors.AsType[*Error](retryErr); !ok || coded.Code != "refresh_token_expired" {
+					t.Fatalf("repeat automatic refresh returned %v", retryErr)
+				}
+				current.Label = "Synthetic renamed credential"
+				updated, err := manager.Update(ctx, current)
+				if err != nil || !updated.refreshTokenExpired {
+					t.Fatalf("metadata edit lost refresh state: %v", err)
+				}
+				updated.Metadata["refresh_token"] = "synthetic-replacement"
+				updated, err = manager.Update(ctx, updated)
+				if err != nil || updated.refreshTokenExpired {
+					t.Fatalf("changed refresh token retained expiry state: %v", err)
+				}
+			},
+		)
+	}
+}
+
 type rejectingRefreshGuard struct {
 	calls int
 }

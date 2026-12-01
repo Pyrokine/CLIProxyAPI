@@ -2,7 +2,6 @@ package openai
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -27,12 +26,7 @@ func (h *APIHandler) MetaAudioTranscribe(c *gin.Context) {
 	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, runtimeexecutor.MetaAudioMaxRequestBytes)
 	body, err := handlers.ReadRequestBody(c)
 	if err != nil {
-		status := http.StatusBadRequest
-		var tooLarge *http.MaxBytesError
-		if errors.As(err, &tooLarge) {
-			status = http.StatusRequestEntityTooLarge
-		}
-		h.WriteErrorResponse(c, &handlers.ErrorMessage{StatusCode: status, Error: err})
+		h.WriteErrorResponse(c, &handlers.ErrorMessage{StatusCode: handlers.RequestBodyErrorStatus(err), Error: err})
 		return
 	}
 	model, err := runtimeexecutor.MetaAudioRequestModel(body, c.GetHeader("Content-Type"))

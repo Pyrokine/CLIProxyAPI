@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"net"
+	"reflect"
 	"regexp"
 	"strings"
 
@@ -58,6 +59,9 @@ func sanitizeOpenAIUpstreamErrorNode(value any) any {
 		for key, item := range typed {
 			normalized := strings.ReplaceAll(strings.ToLower(key), "-", "_")
 			switch normalized {
+			case "headers", "account",
+				"account_id", "account_index", "credential_id", "organization_id", "project_id", "workspace_id":
+				continue
 			case "tokens", "token_count", "token_limit", "token_usage":
 				cleaned[key] = sanitizeOpenAIUpstreamErrorNode(item)
 			default:
@@ -129,6 +133,20 @@ func sanitizeOpenAIUpstreamErrorFrame(frame []byte) ([]byte, error) {
 		return nil, err
 	}
 	return replaceResponsesSSEData(frame, cleaned), nil
+}
+
+func sanitizeOpenAIWebsocketErrorFrame(payload []byte) ([]byte, error) {
+	decoder := json.NewDecoder(bytes.NewReader(payload))
+	decoder.UseNumber()
+	var root map[string]any
+	if err := decoder.Decode(&root); err != nil {
+		return nil, err
+	}
+	cleaned := sanitizeOpenAIUpstreamErrorNode(root)
+	if reflect.DeepEqual(root, cleaned) {
+		return payload, nil
+	}
+	return json.Marshal(cleaned)
 }
 
 type openAIUpstreamClientError struct {

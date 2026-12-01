@@ -22,10 +22,10 @@ type ModelAvailability struct {
 	Clients              []ModelAvailabilityClient `json:"-"`
 }
 
-type ModelClientState uint8
+type modelClientState uint8
 
 const (
-	ModelClientSuspended ModelClientState = iota
+	ModelClientSuspended modelClientState = iota
 	ModelClientQuotaCooldown
 	ModelClientAvailable
 )
@@ -35,7 +35,7 @@ type ModelAvailabilityClient struct {
 	ID          string
 	Provider    string
 	CatalogName string
-	State       ModelClientState
+	State       modelClientState
 }
 
 type modelAvailabilityState struct {
@@ -95,19 +95,13 @@ func (r *ModelRegistry) GetModelAvailabilitySnapshot() []ModelAvailability {
 			if info := r.clientModelInfos[clientID][modelID]; info != nil {
 				client.CatalogName = info.CatalogName
 			}
-			reason := strings.TrimSpace(registration.SuspendedClients[clientID])
-			quotaTime := registration.QuotaExceededClients[clientID]
-			switch {
-			case reason != "" && !strings.EqualFold(reason, "quota"):
-				client.State = ModelClientSuspended
+			client.State = registration.clientState(clientID, now)
+			switch client.State {
+			case ModelClientSuspended:
 				state.availability.SuspendedClients++
-			case strings.EqualFold(
-				reason, "quota",
-			) || quotaTime != nil && now.Sub(*quotaTime) < modelQuotaCooldownDuration:
-				client.State = ModelClientQuotaCooldown
+			case ModelClientQuotaCooldown:
 				state.availability.QuotaCooldownClients++
-			default:
-				client.State = ModelClientAvailable
+			case ModelClientAvailable:
 				state.availability.AvailableClients++
 				if provider != "" {
 					state.availableProvider[provider]++

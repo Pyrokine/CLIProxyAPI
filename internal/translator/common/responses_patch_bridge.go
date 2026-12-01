@@ -3,6 +3,7 @@ package common
 import (
 	"bytes"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 
@@ -16,10 +17,14 @@ const patchFunctionParameters = `{"type":"object","properties":{"input":{"type":
 // NormalizeResponsesPatchTools 使用现有声明优先级，将 freeform patch 转为函数参数
 // 原始声明保留在 ResponsesPatchBridge 中，普通同名函数不参与转换
 func NormalizeResponsesPatchTools(body []byte) ([]byte, error) {
+	identity := NewResponsesToolIdentity(body)
+	return normalizeResponsesPatchTools(body, identity, identity)
+}
+
+func normalizeResponsesPatchTools(body []byte, identity, history *ResponsesToolIdentity) ([]byte, error) {
 	if !gjson.ValidBytes(body) {
 		return nil, fmt.Errorf("invalid Responses request JSON")
 	}
-	identity := NewResponsesToolIdentity(body)
 	affected := make(map[string]bool)
 	for _, declaration := range identity.declarations {
 		if declaration.Name == "apply_patch" && declaration.Kind == ResponsesCustomTool {
@@ -120,11 +125,17 @@ Example input:
 		if strings.TrimSpace(item.Get("name").String()) == "apply_patch" {
 			return true
 		}
-		declaration, err := identity.ResolveDeclaration(
-			item.Get("name").String(),
-			item.Get("namespace").String(),
-		)
-		return err == nil && declaration.Name == "apply_patch"
+		name, namespace := item.Get("name").String(), item.Get("namespace").String()
+		if declaration, err := history.ResolveDeclaration(
+			name, namespace,
+		); err == nil && declaration.Name == "apply_patch" {
+			return true
+		}
+		if history != identity {
+			declaration, err := identity.ResolveDeclaration(name, namespace)
+			return err == nil && declaration.Name == "apply_patch"
+		}
+		return false
 	}
 	patchCalls := make(map[string]bool)
 	for _, item := range gjson.GetBytes(body, "input").Array() {
@@ -197,25 +208,42 @@ func (call *responsesPatchCall) identityReady() bool {
 // ResponsesPatchBridge 由非原生执行器显式创建，使用原始声明还原函数调用
 // 每个请求独立持有调用身份、参数解码和失败状态
 type ResponsesPatchBridge struct {
-	identity *ResponsesToolIdentity
-	byItem   map[string]*responsesPatchCall
-	byCall   map[string]*responsesPatchCall
-	byIndex  map[int64]*responsesPatchCall
-	sequence int64
-	err      error
+	identity        *ResponsesToolIdentity
+	historyIdentity *ResponsesToolIdentity
+	byItem          map[string]*responsesPatchCall
+	byCall          map[string]*responsesPatchCall
+	byIndex         map[int64]*responsesPatchCall
+	sequence        int64
+	err             error
 }
 
 func NewResponsesPatchBridge(body []byte) *ResponsesPatchBridge {
 	identity := NewResponsesToolIdentity(body)
-	for _, declaration := range identity.Declarations() {
-		if declaration.Name == "apply_patch" && declaration.Kind == ResponsesCustomTool {
-			return &ResponsesPatchBridge{
-				identity: identity, byItem: make(map[string]*responsesPatchCall),
-				byCall: make(map[string]*responsesPatchCall), byIndex: make(map[int64]*responsesPatchCall),
-			}
-		}
+	return newResponsesPatchBridge(identity, identity)
+}
+
+// NewResponsesPatchBridgeWithClientSearch resolves discovered tools without dropping validation of prior patch calls.
+func NewResponsesPatchBridgeWithClientSearch(body []byte) *ResponsesPatchBridge {
+	return newResponsesPatchBridge(NewResponsesToolIdentityWithClientSearch(body), NewResponsesToolIdentity(body))
+}
+
+func newResponsesPatchBridge(identity, history *ResponsesToolIdentity) *ResponsesPatchBridge {
+	isPatch := func(declaration ResponsesToolDeclaration) bool {
+		return declaration.Name == "apply_patch" && declaration.Kind == ResponsesCustomTool
 	}
-	return nil
+	if !slices.ContainsFunc(identity.Declarations(), isPatch) &&
+		(history == identity || !slices.ContainsFunc(history.Declarations(), isPatch)) {
+		return nil
+	}
+	return &ResponsesPatchBridge{
+		identity: identity, historyIdentity: history, byItem: make(map[string]*responsesPatchCall),
+		byCall: make(map[string]*responsesPatchCall), byIndex: make(map[int64]*responsesPatchCall),
+	}
+}
+
+// NormalizeRequest keeps the active tool declarations and validates patch history against its original identities.
+func (b *ResponsesPatchBridge) NormalizeRequest(body []byte) ([]byte, error) {
+	return normalizeResponsesPatchTools(body, b.identity, b.historyIdentity)
 }
 
 func (b *ResponsesPatchBridge) fail() error {

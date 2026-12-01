@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Pyrokine/CLIProxyAPI/v6/internal/clienterror"
 	cliproxyexecutor "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/executor"
 )
 
@@ -35,7 +36,28 @@ func (e statusErr) withUpstreamResponse(headers http.Header) statusErr {
 }
 
 func newUpstreamStatusErr(statusCode int, body []byte, headers http.Header) statusErr {
-	return statusErr{code: statusCode, msg: string(body)}.withUpstreamResponse(headers)
+	err := statusErr{code: statusCode, msg: string(body)}.withUpstreamResponse(headers)
+	if clienterror.IsContentPolicyError(err) {
+		return err.asRequestRejection()
+	}
+	return err
+}
+
+func (e statusErr) asRequestRejection() statusErr {
+	e.requestScoped = true
+	e.retryAfter = nil
+	return e
+}
+
+type acceptedRequestError struct{ responseStartedError }
+
+func (e acceptedRequestError) ExecutionDisposition() cliproxyexecutor.ExecutionDisposition {
+	disposition := e.responseStartedError.ExecutionDisposition()
+	disposition.Outcome = cliproxyexecutor.ExecutionOutcomeFailed
+	disposition.RetryDirective = cliproxyexecutor.RetryDirectiveNoRetry
+	disposition.EffectScope = cliproxyexecutor.StateEffectScopeRequest
+	disposition.EffectKey = ""
+	return disposition
 }
 
 func newUpstreamStatusErrMessage(statusCode int, message string, headers http.Header) statusErr {
@@ -135,9 +157,6 @@ func parseRetryAfterHeader(headers http.Header, now time.Time) *time.Duration {
 	if errTime != nil {
 		return nil
 	}
-	delay := deadline.Sub(now)
-	if delay <= 0 {
-		return nil
-	}
+	delay := max(deadline.Sub(now), 0)
 	return &delay
 }

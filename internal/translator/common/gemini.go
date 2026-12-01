@@ -1,12 +1,250 @@
 package common
 
 import (
+	"encoding/json"
+	"fmt"
+	"slices"
+	"strconv"
 	"strings"
 
+	"github.com/Pyrokine/CLIProxyAPI/v6/internal/util"
 	log "github.com/sirupsen/logrus"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
 )
+
+// NormalizeGeminiSchema converts types at schema positions, retaining exact numeric constraints.
+// Only a protobuf Schema field assigns an enum meaning to numeric type values.
+func NormalizeGeminiSchema(schema gjson.Result, proto bool) []byte {
+	raw := []byte(schema.Raw)
+	if !schema.IsObject() {
+		return raw
+	}
+	var value map[string]any
+	decoder := json.NewDecoder(strings.NewReader(schema.Raw))
+	decoder.UseNumber()
+	if decoder.Decode(&value) != nil || !normalizeGeminiSchemaNode(value, proto) {
+		return raw
+	}
+	normalized, err := json.Marshal(value)
+	if err != nil {
+		return raw
+	}
+	return normalized
+}
+
+func normalizeGeminiSchemaNode(node any, proto bool) (changed bool) {
+	types := [...]string{"", "string", "number", "integer", "boolean", "array", "object", "null"}
+	switch value := node.(type) {
+	case []any:
+		for _, child := range value {
+			if normalizeGeminiSchemaNode(child, proto) {
+				changed = true
+			}
+		}
+	case map[string]any:
+		switch kind := value["type"].(type) {
+		case string:
+			normalized := strings.ToLower(kind)
+			if normalized != kind && slices.Contains(types[1:], normalized) {
+				value["type"] = normalized
+				changed = true
+			}
+		case json.Number:
+			if proto {
+				if n, err := strconv.Atoi(string(kind)); err == nil && n > 0 && n < len(types) {
+					value["type"] = types[n]
+					changed = true
+				}
+			}
+		}
+		if proto {
+			for _, key := range []string{
+				"minItems", "maxItems", "minLength", "maxLength", "minProperties", "maxProperties",
+			} {
+				if raw, ok := value[key].(string); ok &&
+					gjson.Valid(raw) && gjson.Parse(raw).Type == gjson.Number && !strings.ContainsAny(
+					raw, ".eE- \t\r\n",
+				) {
+					value[key] = json.Number(raw)
+					changed = true
+				}
+			}
+		}
+		for _, key := range util.SchemaMapKeywords {
+			if children, ok := value[key].(map[string]any); ok {
+				for _, child := range children {
+					if _, isSchema := child.(map[string]any); isSchema && normalizeGeminiSchemaNode(child, proto) {
+						changed = true
+					}
+				}
+			}
+		}
+		for _, key := range util.SchemaValueKeywords {
+			if normalizeGeminiSchemaNode(value[key], proto) {
+				changed = true
+			}
+		}
+	}
+	return changed
+}
+
+const GeminiClaudeMalformedCallError = (`{"type":"error","error":{"type":"api_error","message":"Upstream Gemini ` +
+	`returned a malformed function call"}}`)
+
+// GeminiClaudeTerminalError projects a provider error or malformed call without a success terminal.
+func GeminiClaudeTerminalError(root gjson.Result, emitted bool) []byte {
+	reported := root.Get("error")
+	if !reported.IsObject() {
+		reported = root.Get("response.error")
+	}
+	candidate := root.Get("candidates.0")
+	if !candidate.Exists() {
+		candidate = root.Get("response.candidates.0")
+	}
+	message := reported.Get("message").String()
+	if reported.IsObject() {
+		if message == "" {
+			message = "Upstream Gemini request failed"
+		}
+	} else {
+		if emitted || !strings.EqualFold(candidate.Get("finishReason").String(), "MALFORMED_FUNCTION_CALL") {
+			return nil
+		}
+		for _, part := range candidate.Get("content.parts").Array() {
+			if strings.TrimSpace(part.Get("text").String()) != "" {
+				return nil
+			}
+		}
+		return []byte(GeminiClaudeMalformedCallError)
+	}
+	body, _ := sjson.SetBytes([]byte(`{"type":"error","error":{"type":"api_error"}}`), "error.message", message)
+	return body
+}
+
+// GeminiClaudeStopReason keeps upstream outcomes ahead of tool-call defaults.
+func GeminiClaudeStopReason(reason string, sawToolCall bool) string {
+	switch strings.ToUpper(strings.TrimSpace(reason)) {
+	case "MAX_TOKENS":
+		return "max_tokens"
+	case "SAFETY", "RECITATION", "PROHIBITED_CONTENT", "SPII", "BLOCKLIST", "IMAGE_SAFETY":
+		return "refusal"
+	}
+	if sawToolCall {
+		return "tool_use"
+	}
+	return "end_turn"
+}
+
+// HasAntigravityResponsePayload detects generated content and output accounting in an unwrapped response.
+func HasAntigravityResponsePayload(root gjson.Result) bool {
+	if slices.ContainsFunc(root.Get("candidates").Array(), AntigravityCandidateHasOutput) {
+		return true
+	}
+	for _, key := range []string{"usageMetadata", "cpaUsageMetadata"} {
+		usage := root.Get(key)
+		if usage.Get("candidatesTokenCount").Int() > 0 || usage.Get("thoughtsTokenCount").Int() > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// AntigravityCandidateHasOutput distinguishes generated parts from blank placeholders.
+func AntigravityCandidateHasOutput(candidate gjson.Result) bool {
+	if len(candidate.Get("groundingMetadata.groundingChunks").Array()) > 0 {
+		return true
+	}
+	for _, part := range candidate.Get("content.parts").Array() {
+		if strings.TrimSpace(part.Get("text").Str) != "" || GeminiFunctionCall(part).Get("name").Str != "" {
+			return true
+		}
+		for _, key := range []string{
+			"fileData.fileUri", "file_data.file_uri", "executableCode.code", "executable_code.code",
+			"codeExecutionResult.output", "code_execution_result.output",
+		} {
+			if part.Get(key).Str != "" {
+				return true
+			}
+		}
+		if !part.Get("thought").Bool() &&
+			(part.Get("inlineData.data").Str != "" || part.Get("inline_data.data").Str != "") {
+			return true
+		}
+	}
+	return false
+}
+
+// NormalizeAntigravityMedia canonicalizes media only in part lists, leaving tool arguments and result values intact.
+func NormalizeAntigravityMedia(body []byte) []byte {
+	normalizePart := func(part gjson.Result, path string) {
+		for _, container := range [][2]string{{"inline_data", "inlineData"}, {"file_data", "fileData"}} {
+			snake, camel := container[0], container[1]
+			media := part.Get(camel)
+			if alias := part.Get(snake); alias.IsObject() {
+				if !media.Exists() {
+					media = alias
+					body, _ = sjson.SetRawBytes(body, path+"."+camel, []byte(alias.Raw))
+				}
+				body, _ = sjson.DeleteBytes(body, path+"."+snake)
+			}
+			for _, field := range [][2]string{{"mime_type", "mimeType"}, {"file_uri", "fileUri"}} {
+				if camel == "inlineData" && field[0] == "file_uri" {
+					continue
+				}
+				if alias := media.Get(field[0]); alias.Exists() {
+					if !media.Get(field[1]).Exists() {
+						body, _ = sjson.SetRawBytes(body, path+"."+camel+"."+field[1], []byte(alias.Raw))
+					}
+					body, _ = sjson.DeleteBytes(body, path+"."+camel+"."+field[0])
+				}
+			}
+		}
+	}
+	normalizeParts := func(path string) {
+		for i, part := range util.GetGJSONBytesNoCopy(body, path).Array() {
+			partPath := path + "." + strconv.Itoa(i)
+			normalizePart(part, partPath)
+			for _, field := range []string{"functionResponse", "function_response"} {
+				for j, resultPart := range part.Get(field + ".parts").Array() {
+					normalizePart(resultPart, partPath+"."+field+".parts."+strconv.Itoa(j))
+				}
+			}
+		}
+	}
+	for i := range util.GetGJSONBytesNoCopy(body, "request.contents").Array() {
+		normalizeParts(fmt.Sprintf("request.contents.%d.parts", i))
+	}
+	for _, path := range []string{"request.systemInstruction.parts", "request.system_instruction.parts"} {
+		normalizeParts(path)
+	}
+	return body
+}
+
+// StripGeminiServerToolInvocations removes the Gemini-only capability before another wire consumes it.
+func StripGeminiServerToolInvocations(payload []byte) []byte {
+	const path = "toolConfig.includeServerSideToolInvocations"
+	if !gjson.GetBytes(payload, path).Exists() {
+		return payload
+	}
+	payload, _ = sjson.DeleteBytes(payload, path)
+	if configuration := gjson.GetBytes(
+		payload, "toolConfig",
+	); configuration.IsObject() && len(configuration.Map()) == 0 {
+		payload, _ = sjson.DeleteBytes(payload, "toolConfig")
+	}
+	return payload
+}
+
+// GeminiInteractionsError preserves a provider error in the Interactions stream format.
+func GeminiInteractionsError(errorNode gjson.Result, id string) []byte {
+	payload := []byte(
+		`{"interaction":{"id":"","status":"failed","object":"interaction"},"event_type":"interaction.failed"}`,
+	)
+	payload, _ = sjson.SetBytes(payload, "interaction.id", id)
+	payload, _ = sjson.SetRawBytes(payload, "interaction.error", []byte(errorNode.Raw))
+	return SSEEventData("interaction.failed", payload)
+}
 
 // ReorderGeminiUserParts places trailing text before function responses within
 // one user turn. Image and other part slots are left untouched.
@@ -117,6 +355,35 @@ func geminiContentParts(content []byte) [][]byte {
 		rawParts = append(rawParts, []byte(part.Raw))
 	}
 	return rawParts
+}
+
+// GeminiContentRole infers model turns from function calls when the wire omits its role.
+func GeminiContentRole(content gjson.Result) string {
+	if role := content.Get("role"); role.Type == gjson.String && strings.TrimSpace(role.String()) != "" {
+		return role.String()
+	}
+	for _, part := range content.Get("parts").Array() {
+		if GeminiFunctionCall(part).IsObject() {
+			return "model"
+		}
+	}
+	return "user"
+}
+
+// GeminiFunctionCall recognizes both Gemini wire field spellings.
+func GeminiFunctionCall(part gjson.Result) gjson.Result {
+	if call := part.Get("functionCall"); call.Exists() {
+		return call
+	}
+	return part.Get("function_call")
+}
+
+// GeminiFunctionResponse recognizes both Gemini wire field spellings.
+func GeminiFunctionResponse(part gjson.Result) gjson.Result {
+	if result := part.Get("functionResponse"); result.Exists() {
+		return result
+	}
+	return part.Get("function_response")
 }
 
 // contentHasGeminiFunctionCall reports whether a content turn contains a tool call.

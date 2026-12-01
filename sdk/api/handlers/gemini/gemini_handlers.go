@@ -9,6 +9,7 @@ package gemini
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"net/http"
@@ -162,7 +163,11 @@ func (h *APIHandler) GeminiHandler(c *gin.Context) {
 	}
 
 	method := action[1]
-	rawJSON, _ := handlers.ReadRequestBody(c)
+	rawJSON, err := handlers.ReadRequestBody(c)
+	if err != nil {
+		h.WriteErrorResponse(c, &handlers.ErrorMessage{StatusCode: handlers.RequestBodyErrorStatus(err), Error: err})
+		return
+	}
 
 	switch method {
 	case "generateContent":
@@ -201,35 +206,103 @@ func (h *APIHandler) handleStreamGenerateContent(c *gin.Context, modelName strin
 	}
 
 	cliCtx, cliCancel := h.GetContextWithCancel(h, c, context.Background())
-	dataChan, upstreamHeaders, errChan := h.ExecuteStreamChunksWithAuthManager(
-		cliCtx, h.HandlerType(), modelName, rawJSON, alt,
+	var (
+		dataChan        <-chan coreexecutor.StreamChunk
+		upstreamHeaders http.Header
+		errChan         <-chan *handlers.ErrorMessage
+		keepAlive       <-chan time.Time
+		stopKeepAlive   func()
 	)
-
-	setSSEHeaders := func() {
+	if interval := handlers.StreamingKeepAliveInterval(h.ConfigSnapshot()); alt == "" && interval > 0 {
+		ticker := time.NewTicker(interval)
+		keepAlive, stopKeepAlive = ticker.C, ticker.Stop
+		defer stopKeepAlive()
+	}
+	writeKeepAlive := func() bool {
 		handlers.SetSSEHeaders(c)
+		if err := handlers.DeliverStreamResponse(
+			c.Writer, flusher, func() error {
+				return handlers.WriteStreamBytes(c.Writer, []byte(": keep-alive\n\n"))
+			},
+		); err != nil {
+			handlers.MarkStreamRequestFailure(c, err)
+			cliCancel(err)
+			return false
+		}
+		return true
+	}
+	if keepAlive == nil {
+		dataChan, upstreamHeaders, errChan = h.ExecuteStreamChunksWithAuthManager(
+			cliCtx, h.HandlerType(), modelName, rawJSON, alt,
+		)
+	} else {
+		type streamSetup struct {
+			data    <-chan coreexecutor.StreamChunk
+			headers http.Header
+			errs    <-chan *handlers.ErrorMessage
+		}
+		started := make(chan streamSetup, 1)
+		go func() {
+			data, headers, errs := h.ExecuteStreamChunksWithAuthManager(
+				cliCtx, h.HandlerType(), modelName, rawJSON, alt,
+			)
+			started <- streamSetup{data: data, headers: headers, errs: errs}
+		}()
+	setup:
+		for {
+			select {
+			case <-c.Request.Context().Done():
+				cliCancel(context.Cause(c.Request.Context()))
+				return
+			case result := <-started:
+				dataChan, upstreamHeaders, errChan = result.data, result.headers, result.errs
+				break setup
+			case <-keepAlive:
+				select {
+				case result := <-started:
+					dataChan, upstreamHeaders, errChan = result.data, result.headers, result.errs
+					break setup
+				default:
+				}
+				if !writeKeepAlive() {
+					return
+				}
+			}
+		}
 	}
 
 	// 首块到达前保留错误通道，等待两个通道分别结束
 	for dataChan != nil || errChan != nil {
 		select {
 		case <-c.Request.Context().Done():
-			cliCancel(c.Request.Context().Err())
+			cliCancel(context.Cause(c.Request.Context()))
 			return
+		case <-keepAlive:
+			if !writeKeepAlive() {
+				return
+			}
 		case errMsg, ok := <-errChan:
 			if !ok {
 				// Err channel closed cleanly; wait for data channel.
 				errChan = nil
 				continue
 			}
-			// Upstream failed immediately. Return proper error status and JSON.
-			errWrite := h.WriteAcknowledgedStreamError(c, flusher, errMsg)
-			if errWrite != nil {
-				cliCancel(errWrite)
-			} else if errMsg != nil {
-				cliCancel(errMsg.Error)
-			} else {
-				cliCancel(nil)
+			if errMsg == nil {
+				continue
 			}
+			var errWrite error
+			if c.Writer.Written() {
+				handlers.MarkStreamRequestFailure(c, errMsg.Error)
+				errWrite = handlers.DeliverTerminalStreamResponse(
+					c.Writer, flusher, func() error {
+						return writeGeminiStreamError(c, alt, errMsg)
+					},
+				)
+				handlers.AcknowledgeStreamError(errMsg, errWrite)
+			} else {
+				errWrite = h.WriteAcknowledgedStreamError(c, flusher, errMsg)
+			}
+			cliCancel(errors.Join(errMsg.Error, errWrite))
 			return
 		case chunk, ok := <-dataChan:
 			if !ok {
@@ -237,9 +310,11 @@ func (h *APIHandler) handleStreamGenerateContent(c *gin.Context, modelName strin
 				continue
 			}
 
-			// Success! Set headers.
+			if stopKeepAlive != nil {
+				stopKeepAlive()
+			}
 			if alt == "" {
-				setSSEHeaders()
+				handlers.SetSSEHeaders(c)
 			}
 			handlers.WriteUpstreamHeaders(c.Writer.Header(), upstreamHeaders)
 
@@ -251,7 +326,7 @@ func (h *APIHandler) handleStreamGenerateContent(c *gin.Context, modelName strin
 	}
 
 	if alt == "" {
-		setSSEHeaders()
+		handlers.SetSSEHeaders(c)
 	}
 	handlers.WriteUpstreamHeaders(c.Writer.Header(), upstreamHeaders)
 	cliCancel(handlers.DeliverStreamResponse(c.Writer, flusher, func() error { return nil }))
@@ -349,26 +424,27 @@ func forwardStream(
 			KeepAliveInterval: keepAliveInterval,
 			WriteChunk:        writeChunk,
 			WriteTerminalError: func(errMsg *handlers.ErrorMessage) error {
-				if errMsg == nil {
-					return nil
-				}
-				status := http.StatusInternalServerError
-				if errMsg.StatusCode > 0 {
-					status = errMsg.StatusCode
-				}
-				errText := http.StatusText(status)
-				if errMsg.Error != nil && errMsg.Error.Error() != "" {
-					errText = errMsg.Error.Error()
-				}
-				body := handlers.BuildErrorResponseBodyWithError(status, errText, errMsg.Error)
-				if alt == "" {
-					return handlers.WriteStreamBytes(
-						c.Writer, []byte("event: error\ndata: "), body, []byte("\n\n"),
-					)
-				}
-				return handlers.WriteStreamBytes(c.Writer, body)
+				return writeGeminiStreamError(c, alt, errMsg)
 			},
 		},
 		initial...,
 	)
+}
+func writeGeminiStreamError(c *gin.Context, alt string, errMsg *handlers.ErrorMessage) error {
+	if errMsg == nil {
+		return nil
+	}
+	status := http.StatusInternalServerError
+	if errMsg.StatusCode > 0 {
+		status = errMsg.StatusCode
+	}
+	errText := http.StatusText(status)
+	if errMsg.Error != nil && errMsg.Error.Error() != "" {
+		errText = errMsg.Error.Error()
+	}
+	body := handlers.BuildErrorResponseBodyWithError(status, errText, errMsg.Error)
+	if alt == "" {
+		return handlers.WriteStreamBytes(c.Writer, []byte("event: error\ndata: "), body, []byte("\n\n"))
+	}
+	return handlers.WriteStreamBytes(c.Writer, body)
 }

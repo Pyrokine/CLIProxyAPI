@@ -2,6 +2,7 @@ package helps
 
 import (
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -135,7 +136,7 @@ func TestTransportCacheConcurrentSameKeyReuse(t *testing.T) {
 
 	const callers = 32
 	start := make(chan struct{})
-	results := make(chan *http.Transport, callers)
+	results := make(chan *CachedTransport, callers)
 	errorsCh := make(chan error, callers)
 	var wg sync.WaitGroup
 	wg.Add(callers)
@@ -164,10 +165,12 @@ func TestTransportCacheConcurrentSameKeyReuse(t *testing.T) {
 			t.Fatalf("Get error = %v", err)
 		}
 	}
+	var shared *CachedTransport
 	for transport := range results {
-		if transport != want {
-			t.Fatalf("transport = %p, want %p", transport, want)
+		if transport == nil || transport.Transport != want || shared != nil && transport != shared {
+			t.Fatalf("Get did not return the shared cached transport: %p", transport)
 		}
+		shared = transport
 	}
 	if builds.Load() != 1 {
 		t.Fatalf("build count = %d, want 1", builds.Load())
@@ -217,7 +220,7 @@ func TestTransportCacheDoesNotCacheBuildFailures(t *testing.T) {
 	for _, key := range []string{"error", "nil"} {
 		want := &http.Transport{}
 		transport, err := cache.Get(key, func() (*http.Transport, error) { return want, nil })
-		if err != nil || transport != want || !cache.Contains(key) {
+		if err != nil || transport == nil || transport.Transport != want || !cache.Contains(key) {
 			t.Fatalf("retry after failed build for %q = (%p, %v)", key, transport, err)
 		}
 	}
@@ -265,4 +268,96 @@ func TestTransportCacheCloseOperations(t *testing.T) {
 	}
 	waitForIdleTransportClose(t, keep.closed)
 	waitForIdleTransportClose(t, purge.closed)
+}
+
+func TestTransportCacheRetiredInstanceCannotRebuildIdlePool(t *testing.T) {
+	t.Run("HTTP/1.1", func(t *testing.T) { checkRetiredTransport(t, false) })
+	t.Run("HTTP/2", func(t *testing.T) { checkRetiredTransport(t, true) })
+}
+
+func checkRetiredTransport(t *testing.T, http2 bool) {
+	t.Helper()
+	inFlight, release := make(chan struct{}), make(chan struct{})
+	closed := make(chan struct{}, 4)
+	observed := make(chan string, 4)
+	server := httptest.NewUnstartedServer(
+		http.HandlerFunc(
+			func(w http.ResponseWriter, req *http.Request) {
+				observed <- req.RemoteAddr
+				if req.URL.Path == "/in-flight" {
+					close(inFlight)
+					<-release
+				}
+				_, _ = io.WriteString(w, "ok")
+			},
+		),
+	)
+	server.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		if state == http.StateClosed {
+			closed <- struct{}{}
+		}
+	}
+	server.EnableHTTP2 = http2
+	if http2 {
+		server.StartTLS()
+	} else {
+		server.Start()
+	}
+	defer server.Close()
+	var releaseOnce sync.Once
+	complete := func() { releaseOnce.Do(func() { close(release) }) }
+	defer complete()
+
+	cache := NewTransportCache[string](1)
+	build := func() (*http.Transport, error) { return server.Client().Transport.(*http.Transport).Clone(), nil }
+	old, err := cache.Get("credential", build)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldClient := &http.Client{Transport: old, Timeout: 2 * time.Second}
+	get := func(path string) (err error) {
+		resp, err := oldClient.Get(server.URL + path)
+		if err != nil {
+			return err
+		}
+		defer func() {
+			if closeErr := resp.Body.Close(); closeErr != nil {
+				err = errors.Join(err, fmt.Errorf("close response body: %w", closeErr))
+			}
+		}()
+		if (resp.ProtoMajor == 2) != http2 {
+			return fmt.Errorf("unexpected response protocol: %s", resp.Proto)
+		}
+		_, err = io.Copy(io.Discard, resp.Body)
+		return err
+	}
+	result := make(chan error, 1)
+	go func() { result <- get("/in-flight") }()
+	select {
+	case <-inFlight:
+	case <-time.After(2 * time.Second):
+		t.Fatal("request did not reach the transport fixture")
+	}
+	if !cache.CloseKey("credential") {
+		t.Fatal("credential transport did not retire")
+	}
+	fresh, err := cache.Get("credential", build)
+	if err != nil || fresh == old {
+		t.Fatalf("current generation transport = %p, err = %v", fresh, err)
+	}
+	for range 2 {
+		if err := get("/already-selected"); err != nil {
+			t.Fatalf("request that already held the old instance: %v", err)
+		}
+		waitForIdleTransportClose(t, closed)
+	}
+	complete()
+	if err := <-result; err != nil {
+		t.Fatalf("retirement interrupted the request: %v", err)
+	}
+	waitForIdleTransportClose(t, closed)
+	active, firstLate, secondLate := <-observed, <-observed, <-observed
+	if active == firstLate || firstLate == secondLate || active == secondLate {
+		t.Fatal("a late request reused a connection from the retired transport")
+	}
 }

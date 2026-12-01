@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"testing"
 
+	"github.com/Pyrokine/CLIProxyAPI/v6/internal/cache"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/config"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/home"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/registry"
@@ -110,6 +111,9 @@ func TestRequestSignatureCacheUsesHomeErrorAtCheckedEntrypoints(t *testing.T) {
 				ctx := home.WithClientScope(
 					t.Context(), home.ClientScope{Client: client, ID: "signature-owner", Enabled: true},
 				)
+				if sample.format == translator.FormatAntigravity {
+					ctx = cache.WithSignatureCacheScope(ctx, "synthetic-antigravity-credential", false)
+				}
 				var err error
 				if sample.compat {
 					_, err = helps.TranslateRequestWithAPIKeyModelCompatibilityChecked(

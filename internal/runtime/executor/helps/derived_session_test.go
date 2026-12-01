@@ -57,6 +57,34 @@ func TestProviderSessionUUIDPrefersExecutionSession(t *testing.T) {
 	}
 }
 
+func TestAntigravityScopedSessionIdentity(t *testing.T) {
+	t.Parallel()
+
+	derived := map[string]any{cliproxyexecutor.DerivedSessionIDMetadataKey: "ctx:v1:first"}
+	execution := map[string]any{cliproxyexecutor.ExecutionSessionMetadataKey: "connection"}
+	parent := map[string]any{cliproxyexecutor.CanonicalSessionIDMetadataKey: "claude:fixture"}
+	child := map[string]any{cliproxyexecutor.CanonicalSessionIDMetadataKey: "claude:fixture:agent:child"}
+	identity := AntigravitySessionIdentity(derived, execution, parent)
+	if identity != AntigravitySessionIdentity(parent) || identity == AntigravitySessionIdentity(
+		derived, execution, child,
+	) {
+		t.Fatal("canonical identity must outrank other metadata and preserve child identity")
+	}
+	if AntigravitySessionIdentity(derived, execution) != AntigravitySessionIdentity(execution) ||
+		AntigravitySessionIdentity(derived) == "" || AntigravitySessionIdentity(nil) != "" {
+		t.Fatal("execution and derived metadata priorities changed")
+	}
+
+	id := ScopeAntigravitySessionID(identity, "ab", "c")
+	if !regexp.MustCompile(`^-[0-9]+$`).MatchString(id) || id != ScopeAntigravitySessionID(identity, "ab", "c") {
+		t.Fatalf("invalid or unstable scoped decimal ID: %q", id)
+	}
+	if id == ScopeAntigravitySessionID(identity, "a", "bc") ||
+		id == ScopeAntigravitySessionID(AntigravitySessionIdentity(child), "ab", "c") {
+		t.Fatal("distinct credential fields or child identity reused the parent scope")
+	}
+}
+
 func TestDerivedSessionProviderMappingsRequireIdentity(t *testing.T) {
 	t.Parallel()
 

@@ -99,6 +99,22 @@ func ParseSuffix(model string) SuffixResult {
 	}
 }
 
+// hasThinkingSuffix reports whether the parenthesized suffix contains a recognized thinking value.
+func hasThinkingSuffix(model string) bool {
+	suffix := ParseSuffix(model)
+	if !suffix.HasSuffix {
+		return false
+	}
+	if _, ok := parseSpecialSuffix(suffix.RawSuffix); ok {
+		return true
+	}
+	if _, ok := parseLevelSuffix(suffix.RawSuffix); ok {
+		return true
+	}
+	_, ok := parseNumericSuffix(suffix.RawSuffix)
+	return ok
+}
+
 // parseNumericSuffix attempts to parse a raw suffix as a numeric budget value.
 //
 // This function parses the raw suffix content (from ParseSuffix.RawSuffix) as an integer.

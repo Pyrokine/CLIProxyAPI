@@ -17,6 +17,7 @@ import (
 	"time"
 
 	cliproxyexecutor "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/executor"
+	"github.com/Pyrokine/CLIProxyAPI/v6/sdk/config"
 	"github.com/Pyrokine/CLIProxyAPI/v6/sdk/proxyutil"
 )
 
@@ -95,6 +96,8 @@ type Auth struct {
 	Unavailable bool `json:"unavailable"`
 	// ProxyURL overrides the global proxy setting for this auth if provided.
 	ProxyURL string `json:"proxy_url,omitempty"`
+	// ProxyConnectionPool is set only for synthesized API keys with explicit pool settings.
+	ProxyConnectionPool *config.ProxyConnectionPoolConfig `json:"-"`
 	// Attributes stores provider specific metadata needed by executors (immutable configuration).
 	Attributes map[string]string `json:"attributes,omitempty"`
 	// Metadata stores runtime mutable provider state (e.g. tokens, cookies).
@@ -152,6 +155,7 @@ type Auth struct {
 	creditsHintGeneration     uint64
 	creditsRetryAfter         time.Time
 	rejectedAccessTokenSHA256 string
+	refreshTokenExpired       bool
 	quotaPersistedRevision    string
 	quotaPersistedSHA256      string
 }
@@ -395,6 +399,7 @@ func (a *Auth) Clone() *Auth {
 	copyAuth.recentRequests.cachedSnapshot = nil
 	authSnapshotMu.Unlock()
 	copyAuth.Quota = a.Quota.Clone()
+	copyAuth.ProxyConnectionPool = a.ProxyConnectionPool.Clone()
 	if a.quotaUpdateBase != nil {
 		base := a.quotaUpdateBase.Clone()
 		copyAuth.quotaUpdateBase = &base
@@ -508,7 +513,7 @@ func (a *Auth) indexSeed() string {
 	}
 	if apiPrefix != "" {
 		parts := []string{apiPrefix, strings.TrimSpace(baseURL), strings.TrimSpace(apiKey)}
-		if source != "" && apiPrefix != "meta-api-key" {
+		if source != "" && (apiPrefix != "meta-api-key" || a.ProxyConnectionPool != nil) {
 			parts = append(parts, source)
 		}
 		return strings.Join(parts, "\x00")

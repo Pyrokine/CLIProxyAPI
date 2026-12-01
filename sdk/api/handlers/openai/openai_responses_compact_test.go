@@ -15,11 +15,13 @@ import (
 	coreexecutor "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/executor"
 	sdkconfig "github.com/Pyrokine/CLIProxyAPI/v6/sdk/config"
 	"github.com/gin-gonic/gin"
+	"github.com/tidwall/gjson"
 )
 
 type compactCaptureExecutor struct {
 	alt          string
 	sourceFormat string
+	body         string
 	calls        int
 	compactErr   error
 	normalResp   []byte
@@ -30,12 +32,13 @@ func (e *compactCaptureExecutor) Identifier() string { return "test-provider" }
 func (e *compactCaptureExecutor) Execute(
 	_ context.Context,
 	_ *coreauth.Auth,
-	_ coreexecutor.Request,
+	req coreexecutor.Request,
 	opts coreexecutor.Options,
 ) (coreexecutor.Response, error) {
 	e.calls++
 	e.alt = opts.Alt
 	e.sourceFormat = opts.SourceFormat.String()
+	e.body = string(req.Payload)
 	if opts.Alt == "responses/compact" && e.compactErr != nil {
 		return coreexecutor.Response{}, e.compactErr
 	}
@@ -260,6 +263,49 @@ func TestOpenAIResponsesCompactFailurePreservesErrorAndAvailability(t *testing.T
 				if normalResp.Code != http.StatusOK ||
 					!strings.Contains(normalResp.Body.String(), `"id":"normal"`) {
 					t.Fatalf("normal response = %d/%s", normalResp.Code, normalResp.Body.String())
+				}
+			},
+		)
+	}
+}
+
+func TestPublicResponsesAndCompactDeduplicateExactToolInputs(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	const model = "synthetic-responses-dedupe-model"
+	const tool = `{"type":"function_call_output","call_id":"call_fixture","output":"one"}`
+	clientBody := `{"model":"` + model +
+		`","input":[` + tool + `,` + tool + `,{"type":"function_call_output","call_id":"call_fixture","output":"two"}]}`
+	executor := &compactCaptureExecutor{}
+	manager := coreauth.NewManager(nil, nil, nil)
+	manager.RegisterExecutor(executor)
+	auth := &coreauth.Auth{ID: t.Name(), Provider: executor.Identifier(), Status: coreauth.StatusActive}
+	if _, err := manager.Register(t.Context(), auth); err != nil {
+		t.Fatal(err)
+	}
+	models := registry.GetGlobalRegistry()
+	models.RegisterClient(auth.ID, auth.Provider, []*registry.ModelInfo{{ID: model}})
+	t.Cleanup(func() { models.UnregisterClient(auth.ID) })
+	h := NewResponsesAPIHandler(handlers.NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, manager))
+	router := gin.New()
+	router.POST("/v1/responses", h.Responses)
+	router.POST("/v1/responses/compact", h.Compact)
+	for _, path := range []string{"/v1/responses", "/v1/responses/compact"} {
+		t.Run(
+			path, func(t *testing.T) {
+				rec := httptest.NewRecorder()
+				router.ServeHTTP(
+					rec,
+					httptest.NewRequestWithContext(t.Context(), http.MethodPost, path, strings.NewReader(clientBody)),
+				)
+				items := gjson.Get(executor.body, "input").Array()
+				if rec.Code != http.StatusOK || len(items) != 2 || items[0].Get("output").String() != "one" ||
+					items[1].Get("output").String() != "two" {
+					t.Fatalf(
+						"status=%d route=%s request=%s response=%s", rec.Code, executor.alt, executor.body, rec.Body,
+					)
+				}
+				if path == "/v1/responses/compact" && executor.alt != "responses/compact" {
+					t.Fatalf("compact route lost execution mode: %q", executor.alt)
 				}
 			},
 		)

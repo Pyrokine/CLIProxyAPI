@@ -63,8 +63,11 @@ func storeAntigravityCreditsHint(authID string, hint AntigravityCreditsHint, exp
 	antigravityCreditsHintMu.Lock()
 	defer antigravityCreditsHintMu.Unlock()
 	if expected != nil {
-		if previous, ok := GetAntigravityCreditsHint(authID); ok && previous.UpdatedAt.After(hint.UpdatedAt) {
-			return false
+		if value, found := antigravityCreditsHintByAuth.Load(authID); found {
+			if previous, ok := value.(antigravityCreditsHintEntry); ok &&
+				creditsHintMatchesAuth(previous, expected) && previous.hint.UpdatedAt.After(hint.UpdatedAt) {
+				return false
+			}
 		}
 	}
 	antigravityCreditsHintByAuth.Store(authID, antigravityCreditsHintEntry{hint: hint, auth: expected.Clone()})
@@ -207,11 +210,7 @@ func invalidateAntigravityCreditsHint(auth, previous *Auth) {
 	if ok && entry.auth == nil && (previous == nil || runtimeAuthCredentialsEqual(previous, auth)) {
 		return
 	}
-	if ok && entry.auth != nil && entry.auth.creditsHintManager == auth.creditsHintManager &&
-		entry.auth.creditsHintGeneration == auth.creditsHintGeneration &&
-		entry.auth.creditsHintRemovalEpoch == auth.creditsHintRemovalEpoch && runtimeAuthCredentialsEqual(
-		entry.auth, auth,
-	) {
+	if ok && entry.auth != nil && creditsHintMatchesAuth(entry, auth) {
 		return
 	}
 	antigravityCreditsHintByAuth.Delete(auth.ID)
@@ -243,21 +242,23 @@ func HasKnownAntigravityCreditsHint(authID string) bool {
 	return ok && hint.Known
 }
 
-func antigravityCreditsAvailableForModel(auth *Auth, model string) bool {
-	if auth == nil {
-		return false
+func creditsHintMatchesAuth(entry antigravityCreditsHintEntry, auth *Auth) bool {
+	return entry.auth == nil ||
+		entry.auth.creditsHintManager == auth.creditsHintManager &&
+			entry.auth.creditsHintGeneration == auth.creditsHintGeneration &&
+			entry.auth.creditsHintRemovalEpoch == auth.creditsHintRemovalEpoch &&
+			runtimeAuthCredentialsEqual(entry.auth, auth)
+}
+
+func freshAntigravityCreditsHint(auth *Auth, now time.Time) (AntigravityCreditsHint, bool) {
+	value, _ := antigravityCreditsHintByAuth.Load(auth.ID)
+	entry, found := value.(antigravityCreditsHintEntry)
+	if !found || !creditsHintMatchesAuth(entry, auth) || !entry.hint.Known ||
+		entry.hint.UpdatedAt.IsZero() ||
+		entry.hint.UpdatedAt.After(now) || now.Sub(entry.hint.UpdatedAt) >= 10*time.Minute {
+		return AntigravityCreditsHint{}, false
 	}
-	if !strings.EqualFold(strings.TrimSpace(auth.Provider), "antigravity") {
-		return false
-	}
-	if !strings.Contains(strings.ToLower(strings.TrimSpace(model)), "claude") {
-		return false
-	}
-	if !HasKnownAntigravityCreditsHint(auth.ID) {
-		return false
-	}
-	hint, _ := GetAntigravityCreditsHint(auth.ID)
-	return hint.Available
+	return entry.hint, true
 }
 
 // GetAntigravityCreditsHintRequired reads Home-owned observations when Home is active.

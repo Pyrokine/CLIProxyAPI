@@ -1,6 +1,7 @@
 package common
 
 import (
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"strings"
@@ -8,6 +9,14 @@ import (
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
 )
+
+// ResponseID preserves an upstream identifier or generates one for the outgoing response.
+func ResponseID(id, prefix string) string {
+	if strings.TrimSpace(id) != "" {
+		return id
+	}
+	return prefix + strings.ToLower(rand.Text())
+}
 
 // ResponsesToolKind identifies the Responses tool family represented by a
 // provider-neutral declaration.
@@ -17,9 +26,12 @@ type ResponsesToolKind string
 
 //goland:noinspection GoUnnecessarilyExportedIdentifiers
 const (
-	ResponsesFunctionTool ResponsesToolKind = "function"
-	ResponsesCustomTool   ResponsesToolKind = "custom"
+	ResponsesFunctionTool     ResponsesToolKind = "function"
+	ResponsesCustomTool       ResponsesToolKind = "custom"
+	ResponsesClientToolSearch ResponsesToolKind = "tool_search"
 )
+
+const responsesDiscoveredToolPriority = 2
 
 var (
 	// ErrResponsesToolNameAmbiguous reports a local alias shared by multiple
@@ -30,8 +42,7 @@ var (
 )
 
 // ResponsesToolDeclaration is a tool declaration after namespace expansion.
-// QualifiedName is the provider-facing name, while Name and Namespace retain
-// the reversible Responses identity.
+// QualifiedName identifies a named tool. Client search is identified by Kind.
 type ResponsesToolDeclaration struct {
 	Kind           ResponsesToolKind
 	Name           string
@@ -41,6 +52,12 @@ type ResponsesToolDeclaration struct {
 	SourcePriority int
 	Direct         bool
 	Order          int
+	deferLoading   bool
+}
+
+// FromToolSearch reports whether a winning declaration came from a search result.
+func (d ResponsesToolDeclaration) FromToolSearch() bool {
+	return d.SourcePriority == responsesDiscoveredToolPriority
 }
 
 // ResponsesToolIdentity is a request-local registry of the tool declarations
@@ -50,11 +67,28 @@ type ResponsesToolIdentity struct {
 	winners          map[string]ResponsesToolDeclaration
 	aliases          map[string]string
 	ambiguousAliases map[string]struct{}
+	clientToolSearch bool
 }
 
 // NewResponsesToolIdentity builds a deterministic identity registry from the
 // top-level tools and Responses Lite additional_tools declarations.
 func NewResponsesToolIdentity(requestRawJSON []byte) *ResponsesToolIdentity {
+	return newResponsesToolIdentity(requestRawJSON, false)
+}
+
+// NewResponsesToolIdentityWithClientSearch also recognizes client search and its discoveries.
+func NewResponsesToolIdentityWithClientSearch(
+	requestRawJSON []byte,
+	includeResult ...func(gjson.Result) bool,
+) *ResponsesToolIdentity {
+	return newResponsesToolIdentity(requestRawJSON, true, includeResult...)
+}
+
+func newResponsesToolIdentity(
+	requestRawJSON []byte,
+	clientSearch bool,
+	includeResult ...func(gjson.Result) bool,
+) *ResponsesToolIdentity {
 	identity := &ResponsesToolIdentity{
 		winners: make(map[string]ResponsesToolDeclaration),
 		aliases: make(map[string]string),
@@ -64,11 +98,18 @@ func NewResponsesToolIdentity(requestRawJSON []byte) *ResponsesToolIdentity {
 	}
 
 	root := gjson.ParseBytes(requestRawJSON)
-	identity.collect(root.Get("tools"), 0, "", true)
-	if input := root.Get("input"); input.IsArray() {
-		for _, item := range input.Array() {
-			if strings.TrimSpace(item.Get("type").String()) == "additional_tools" {
-				identity.collect(item.Get("tools"), 1, "", true)
+	identity.collect(root.Get("tools"), 0, "", true, clientSearch)
+	items := root.Get("input").Array()
+	for _, item := range items {
+		if strings.TrimSpace(item.Get("type").String()) == "additional_tools" {
+			identity.collect(item.Get("tools"), 1, "", true, clientSearch)
+		}
+	}
+	if clientSearch {
+		for _, item := range items {
+			if item.Get("type").String() == "tool_search_output" && IsResponsesClientToolSearchHistory(item) &&
+				(len(includeResult) == 0 || includeResult[0](item)) {
+				identity.collect(item.Get("tools"), responsesDiscoveredToolPriority, "", true, false)
 			}
 		}
 	}
@@ -76,8 +117,18 @@ func NewResponsesToolIdentity(requestRawJSON []byte) *ResponsesToolIdentity {
 	return identity
 }
 
-// Declarations returns the winning declarations in their original canonical
-// order. The returned slice is detached from the registry.
+// IsResponsesClientToolSearchHistory recognizes client calls and outputs, including history that omits execution.
+func IsResponsesClientToolSearchHistory(item gjson.Result) bool {
+	switch item.Get("type").String() {
+	case "tool_search_call", "tool_search_output":
+		execution := strings.TrimSpace(item.Get("execution").String())
+		return execution == "" || execution == "client"
+	default:
+		return false
+	}
+}
+
+// Declarations returns the currently available declarations in canonical order.
 func (identity *ResponsesToolIdentity) Declarations() []ResponsesToolDeclaration {
 	if identity == nil || len(identity.declarations) == 0 {
 		return nil
@@ -85,11 +136,31 @@ func (identity *ResponsesToolIdentity) Declarations() []ResponsesToolDeclaration
 	declarations := make([]ResponsesToolDeclaration, 0, len(identity.winners))
 	for _, declaration := range identity.declarations {
 		winner, ok := identity.winners[declaration.QualifiedName]
-		if ok && winner.Order == declaration.Order {
+		if declaration.Kind == ResponsesClientToolSearch ||
+			(ok && winner.Order == declaration.Order && !identity.deferred(declaration)) {
 			declarations = append(declarations, declaration)
 		}
 	}
 	return declarations
+}
+
+// DiscoveredToolNames returns this search result's available qualified names in result order.
+func (identity *ResponsesToolIdentity) DiscoveredToolNames(tools gjson.Result) []string {
+	var result ResponsesToolIdentity
+	result.collect(tools, responsesDiscoveredToolPriority, "", true, false)
+	names := make([]string, 0, len(result.declarations))
+	seen := make(map[string]struct{}, len(result.declarations))
+	for _, declaration := range result.declarations {
+		name := declaration.QualifiedName
+		winner, exists := identity.resolve(name)
+		if _, duplicate := seen[name]; duplicate || !exists || winner.Kind != declaration.Kind ||
+			identity.deferred(winner) {
+			continue
+		}
+		seen[name] = struct{}{}
+		names = append(names, name)
+	}
+	return names
 }
 
 // resolve maps a provider-facing qualified name back to its Responses identity.
@@ -186,7 +257,12 @@ func (identity *ResponsesToolIdentity) SetToolCallIdentity(item []byte, qualifie
 	return setResponsesToolCallIdentity(item, name, namespace, itemPath)
 }
 
-func (identity *ResponsesToolIdentity) collect(tools gjson.Result, sourcePriority int, namespace string, direct bool) {
+func (identity *ResponsesToolIdentity) collect(
+	tools gjson.Result,
+	sourcePriority int,
+	namespace string,
+	direct, clientSearch bool,
+) {
 	if !tools.IsArray() {
 		return
 	}
@@ -198,20 +274,32 @@ func (identity *ResponsesToolIdentity) collect(tools gjson.Result, sourcePriorit
 			if !children.IsArray() {
 				children = tool.Get("children")
 			}
-			identity.collect(children, sourcePriority, childNamespace, false)
+			identity.collect(children, sourcePriority, childNamespace, false, false)
 			continue
 		}
 
+		name := responsesDeclarationName(tool)
+		qualifiedName := QualifyResponsesNamespaceToolName(namespace, name)
 		var kind ResponsesToolKind
 		switch toolType {
 		case "", "function":
 			kind = ResponsesFunctionTool
 		case "custom":
+			// Discovered patch tools have no declaration in the patch bridge.
+			if sourcePriority == responsesDiscoveredToolPriority && name == "apply_patch" {
+				continue
+			}
 			kind = ResponsesCustomTool
+		case string(ResponsesClientToolSearch):
+			if !clientSearch || identity.clientToolSearch ||
+				strings.TrimSpace(tool.Get("execution").String()) != "client" {
+				continue
+			}
+			identity.clientToolSearch = true
+			kind, name, qualifiedName = ResponsesClientToolSearch, toolType, ""
 		default:
 			continue
 		}
-		name := responsesDeclarationName(tool)
 		if name == "" {
 			continue
 		}
@@ -220,20 +308,28 @@ func (identity *ResponsesToolIdentity) collect(tools gjson.Result, sourcePriorit
 				Kind:           kind,
 				Name:           name,
 				Namespace:      namespace,
-				QualifiedName:  QualifyResponsesNamespaceToolName(namespace, name),
+				QualifiedName:  qualifiedName,
 				Raw:            tool.Raw,
 				SourcePriority: sourcePriority,
 				Direct:         direct && namespace == "",
 				Order:          len(identity.declarations),
+				deferLoading:   sourcePriority != responsesDiscoveredToolPriority && tool.Get("defer_loading").Bool(),
 			},
 		)
 	}
 }
 
+func (identity *ResponsesToolIdentity) deferred(declaration ResponsesToolDeclaration) bool {
+	return identity.clientToolSearch && declaration.deferLoading
+}
+
 func (identity *ResponsesToolIdentity) selectWinners() {
 	for _, declaration := range identity.declarations {
+		if declaration.Kind == ResponsesClientToolSearch {
+			continue
+		}
 		current, exists := identity.winners[declaration.QualifiedName]
-		if !exists || responsesDeclarationPrecedes(declaration, current) {
+		if !exists || identity.precedes(declaration, current) {
 			identity.winners[declaration.QualifiedName] = declaration
 		}
 	}
@@ -257,7 +353,10 @@ func (identity *ResponsesToolIdentity) selectWinners() {
 	}
 }
 
-func responsesDeclarationPrecedes(left, right ResponsesToolDeclaration) bool {
+func (identity *ResponsesToolIdentity) precedes(left, right ResponsesToolDeclaration) bool {
+	if leftDeferred, rightDeferred := identity.deferred(left), identity.deferred(right); leftDeferred != rightDeferred {
+		return !leftDeferred
+	}
 	if left.SourcePriority != right.SourcePriority {
 		return left.SourcePriority < right.SourcePriority
 	}

@@ -1,13 +1,13 @@
 # Server host/interface to bind to. Default is "127.0.0.1" for local-only access.
 # Use "0.0.0.0" to bind all IPv4 interfaces if remote access is needed.
-host: "127.0.0.1"
+host: '127.0.0.1'
 # Use a fixed port for the server and management clients. Omission loads 0 (OS-assigned port in local mode).
 port: 8317
 # TLS settings for HTTPS. When enabled, the server listens with the provided certificate and key.
 tls:
     enable: false
-    cert: ""
-    key: ""
+    cert: ''
+    key: ''
     # Optional HTTP listener for HTTPS redirects. Set to 80 for the standard HTTP port.
     http-redirect-port: 0
     # Reject plaintext requests to authenticated HTTP endpoints and Redis usage output.
@@ -25,20 +25,24 @@ remote-management:
     # headers may identify clients for API and management authentication.
     # Leave empty when CPA is exposed directly. Full-network CIDRs are rejected.
     # Example for a local Nginx proxy: ["127.0.0.1/32", "::1/128"]
-    trusted-proxies: [ ]
+    trusted-proxies: []
     # Management key for panel sign-in and direct API clients. CPA hashes plaintext on startup.
-    # The browser uses a 30-minute session after sign-in. Scripts and TUI can still send the key directly.
+    # Browsers use a revocable session after sign-in. Scripts and TUI can still send the key directly.
     # Leave empty to disable the Management API entirely (404 for all /v0/management routes).
-    secret-key: ""
+    secret-key: ''
+    # Browser session lifetime in seconds from sign-in. Zero (the default) disables time-based expiration.
+    # Saving a new value does not restore expired sessions.
+    # Sign-out, authorization changes and restarts revoke sessions.
+    session-ttl-seconds: 0
     # Disable the bundled management control panel asset download and HTTP route when true.
     disable-control-panel: false
     # Disable automatic management panel asset updates while keeping the panel route enabled.
     # If omitted, the legacy auto-update-panel flag applies; when both are unset, updates are enabled.
     disable-auto-update-panel: false
     # GitHub repository for the management control panel. Accepts a repository URL or releases API URL.
-    panel-github-repository: "https://github.com/Pyrokine/Cli-Proxy-API-Management-Center"
+    panel-github-repository: 'https://github.com/Pyrokine/Cli-Proxy-API-Management-Center'
     # GitHub repository for CPA backend releases.
-    cpa-github-repository: "https://github.com/Pyrokine/CLIProxyAPI"
+    cpa-github-repository: 'https://github.com/Pyrokine/CLIProxyAPI'
     # Periodically check GitHub for newer panel/backend releases.
     auto-check-update: false
     # Automatically install the CPA backend when auto-check-update finds a newer release.
@@ -49,16 +53,16 @@ remote-management:
 # If set, the server will look for management.html in the specified path instead of the default location.
 # Example: MANAGEMENT_STATIC_PATH=/opt/cpa/static
 # Local auth directory. Empty uses ~/.cli-proxy-api, resolved under the running user's home directory.
-auth-dir: "~/.cli-proxy-api"
+auth-dir: '~/.cli-proxy-api'
 # Client authentication keys. These template values keep local CPA in setup mode with proxy requests disabled.
 # Replace them with your own client keys before sending proxy requests.
 api-keys:
-    - "your-api-key-1"
-    - "your-api-key-2"
-    - "your-api-key-3"
+    - 'your-api-key-1'
+    - 'your-api-key-2'
+    - 'your-api-key-3'
 # Use an existing client key as the map key. Empty maps set no display aliases or access/usage rules.
-api-key-aliases: { }
-api-key-rules: { }
+api-key-aliases: {}
+api-key-rules: {}
 # api-key-aliases:
 #   "<client-key>": "Team name" # Omission leaves the key unnamed.
 # api-key-rules:
@@ -78,14 +82,33 @@ api-key-rules: { }
 client:
     codex:
         enable-apply-patch: false
+        # 为同一调用方、会话和 Claude 凭证恢复缺失的搜索结果，仅在当前执行器内存保存
+        # ttl 支持持续时间或整数秒，上限 24 小时；limit 上限 1024 条，每条最多 64 KiB
+        web-search-result-cache:
+            enabled: false
+            ttl: '24h'
+            limit: 1024
+    claude:
+        # Show public progress as text when Claude requests use Codex.
+        show-codex-commentary: false
 # Enable debug logging.
 debug: false
 # Write per-request logs. Keep false unless you need request traces.
 request-log: false
+# Optional HTTP request body cap in bytes. Existing route limits still apply.
+# The cap also applies when supported request decoders expand a compressed body.
+max-request-body-bytes: 0
+# Negotiate gzip or zstd for JSON and SSE on selected inference and model routes.
+# Management, OAuth, realtime and media routes keep their original responses.
+response-compression:
+    enabled: false
+    # Buffer up to this many JSON bytes to decide whether to compress.
+    # Default: 1024 bytes. Maximum: 65536 bytes. SSE flushes without this threshold.
+    min-bytes: 1024
 # Enable pprof HTTP debug server (host:port). Keep it bound to localhost for safety.
 pprof:
     enable: false
-    addr: "127.0.0.1:8316"
+    addr: '127.0.0.1:8316'
 # Standard dynamic library plugins are trusted in-process code. They are disabled by default.
 # Build Go examples with go build -buildmode=c-shared for the target GOOS/GOARCH.
 # Other languages can implement the same C ABI and JSON method protocol.
@@ -96,12 +119,12 @@ pprof:
 # Per-plugin enabled only controls plugins.configs.<pluginID>.enabled; it does not change global plugins.enabled.
 plugins:
     enabled: false
-    dir: "plugins"
+    dir: 'plugins'
     # Additional registry URLs (for example, https://registry.example.invalid/plugins.json) follow the official source.
-    store-sources: [ ]
+    store-sources: []
     # No authenticated store requests by default. Each rule requires a matching URL prefix.
     # Set environment variable names here; keep their secret values in the environment.
-    store-auth: [ ]
+    store-auth: []
     # store-auth:
     #   - match: "https://registry.example.invalid/private/"
     #     apply-to: [] # Omit or leave empty for registry, metadata, and artifact requests.
@@ -113,7 +136,7 @@ plugins:
     #     header-value-env: "" # Required for header.
     #     allow-insecure: false # Keep false to send configured credentials only over HTTPS.
     # Home supplies auth-revision when it manages plugin credentials.
-    configs: { }
+    configs: {}
     # configs:
     #   "<installed-plugin-id>": # Use the ID shown on the Plugins page.
     #     enabled: false         # Enable this plugin only when plugins.enabled is true.
@@ -140,14 +163,14 @@ error-logs-max-files: 10
 # When false, disable in-memory usage statistics aggregation
 usage-statistics-enabled: false
 # Empty uses WRITABLE_PATH/usage-data, then usage-data beside config.yaml.
-usage-data-dir: ""
+usage-data-dir: ''
 # Legacy flag: "disabled" prevents persistence. Other values leave the path selection unchanged.
 # usage-statistics-file: ""
 
 # Usage retention deletes old events and rebuilds aggregate statistics in the same transaction.
 usage-retention:
-    days: 0                  # 0 uses the default (-1, keep history). Set a positive number of days to expire events.
-    max-db-size-mb: 0         # 0 disables the SQLite write cap (events.db + WAL + SHM).
+    days: 0 # 0 uses the default (-1, keep history). Set a positive number of days to expire events.
+    max-db-size-mb: 0 # 0 disables the SQLite write cap (events.db + WAL + SHM).
     warning-threshold-pct: 0 # 0 uses 80%. Applies only when max-db-size-mb is positive.
 
 # Disk cleanup for generated image artifacts. Either limit can be disabled with 0.
@@ -156,7 +179,11 @@ image-artifact-cache:
     max-total-size-mb: 10240
 
 # Proxy URL. Supports socks5/http/https protocols. Example: socks5://user:pass@192.168.1.1:1080/
-proxy-url: ""
+proxy-url: ''
+# TLS handshake timeout for new connections from built-in upstream HTTPS clients, including TLS to an HTTPS proxy.
+# Set 0 or omit to keep the transport defaults. Accepted range: 0–9223372036 seconds.
+# TCP dial, proxy negotiation, response and WebSocket timeouts keep their own limits.
+tls-handshake-timeout-seconds: 0
 # When true, unprefixed model requests only use credentials without a prefix (except when prefix == model name).
 force-model-prefix: false
 # When true, enable Gemini CLI internal endpoints (`/v1internal:*`).
@@ -218,19 +245,24 @@ quota-exceeded:
     antigravity-credits: false
 # Routing strategy for selecting credentials when multiple match.
 routing:
-    strategy: "round-robin" # round-robin (default), weighted-round-robin, quota-aware, fill-first
+    strategy: 'round-robin' # round-robin (default), weighted-round-robin, quota-aware, fill-first
     # Keep requests from the same explicit or inferred session on one credential.
     # 旧 claude-code-session-affinity 在读取时迁移，新键显式值优先，成功保存后移除旧键
     session-affinity: false
+    # Local session affinity: any (default) permits rebinding on retryable failures.
+    # quota permits rebinding on confirmed quota or credential eligibility failures.
+    # never retains the binding while the credential remains eligible for the request.
+    # Home manages its own credential selection.
+    session-affinity-rebind-on: 'any'
     # Expire inactive session bindings after this duration.
-    session-affinity-ttl: "1h"
+    session-affinity-ttl: '1h'
     # Subagents inherit the parent credential by default across Claude, Codex, Antigravity, Gemini,
     # and generic harnesses.
     # Set false to distribute subagents through the configured fallback strategy.
     # Ignored when session-affinity is false.
     session-affinity-subagents: true
 # CORS allowed origins. Empty allows all origins (*). To restrict access, list origins such as http://localhost:5173.
-cors-allowed-origins: [ ]
+cors-allowed-origins: []
 
 # With ws-auth enabled, an AI Studio relay serves only requests authenticated with the same client key.
 # With ws-auth disabled, registration and use of unauthenticated relays are limited to direct loopback clients.
@@ -249,9 +281,9 @@ model-refresh-interval: 3
 nonstream-keepalive-interval: 0
 # Base model used by the legacy hosted image_generation tool path for GPT Image 2 and 2.5 requests
 # that are not proxied directly through the Images API. Defaults to the model ID "gpt-5.4-mini".
-gpt-image-2-base-model: "gpt-5.4-mini"
+gpt-image-2-base-model: 'gpt-5.4-mini'
 # How long video IDs stay pinned to the credential that created them. Empty or invalid uses 3h.
-video-result-auth-cache-ttl: "3h"
+video-result-auth-cache-ttl: '3h'
 # Optional periodic quota polling; limits below are in seconds.
 quota-refresh:
     enabled: false
@@ -261,6 +293,16 @@ quota-refresh:
 claude:
     # Cool down only the rejected model on a shared 429. Default false cools the credential.
     model-level-cooling: false
+    # Enable Codex tool search on Claude routes that support deferred tools.
+    tool-search: false
+    # Allow automatic server-side fallbacks on supported Anthropic Messages requests.
+    # Explicit fallbacks from the caller or payload rules take precedence.
+    # Chat Completions and Responses report the serving model when Anthropic confirms a fallback.
+    server-side-fallback: false
+
+# Optional provider-issued application ID for Sign in with ChatGPT on local Codex OAuth credentials.
+# Leave unset to keep ordinary Codex authorization only. Home mode does not use this setting.
+# codex-siwc-client-id: "oaiapp_example"
 
 # Codex provider behavior.
 codex:
@@ -275,6 +317,11 @@ codex:
     # codex_app/send_message_to_thread into standard user messages when the request
     # header contains X-Openai-Subagent: collab_spawn.
     orphan-delegation-compatibility: false
+    # 向 Codex 端点发送 JSON 时，可对达到阈值的请求启用 zstd
+    upstream-request-compression: false
+    upstream-request-compression-min-bytes: 1024
+    # 显式设为 true 时，WebSocket 协商成功后才发送压缩帧
+    # websocket-compression: true
     # Optional in-process WebRTC gateway for Codex Live audio and oai-events.
     live-media-relay:
         enabled: false
@@ -284,7 +331,7 @@ codex:
         # Leave false for local or LAN clients. Use only this key or the legacy inverse allow-private-remote-ips.
         disable-private-remote-ips: false
         # Public address announced by host candidates when CPA is behind NAT.
-        public-ip: ""
+        public-ip: ''
         # Set both values to reserve a UDP range. The range needs at least two ports per session.
         udp-port-min: 0
         udp-port-max: 0
@@ -292,7 +339,7 @@ codex:
         # With http, https, socks5, or socks5h proxy-url, the OpenAI-facing leg uses authenticated
         # ICE-TCP through that proxy and does not fall back to UDP or a direct connection.
         # The Codex Desktop-facing leg remains direct, and configured ICE servers still apply to it.
-        ice-servers: [ ]
+        ice-servers: []
         # Example TURN server:
         # ice-servers:
         #     - urls: ["turn:turn.example.invalid:3478?transport=udp"]
@@ -305,7 +352,7 @@ codex:
 #       api-key-entries:
 #         - api-key: "<client-key>"
 # off/all/chat/passthrough
-disable-image-generation: "off"
+disable-image-generation: 'off'
 redis-usage-queue-retention-seconds: 60
 
 # Streaming defaults: no SSE heartbeats and no retries before the first response byte.
@@ -421,13 +468,18 @@ streaming:
 
 # Antigravity request behavior
 # antigravity:
+#   # Confirmed service-terms denials disable the affected local OAuth credential until explicitly enabled.
+#   # An optional duration such as 30m also pauses new requests to the native local Antigravity OAuth pool.
+#   # Leave blank, omit, or use "0" to keep the other credentials available. Home keeps its own policy.
+#   tos-pause-window: "0"
 #   sensitive-words: # optional: words to obfuscate with zero-width characters in system instructions
 #     - "API"
 #     - "proxy"
 #   connection-pool:
 #     enabled: false            # Omission also uses short-lived connections.
 #     idle-conn-timeout: ""    # Keep a custom transport timeout; the standard default is 30s. Cap: 210s.
-#     max-idle-conns-per-host: 2 # Default when enabled. 0 keeps the transport/Go default; a negative value disables pooling.
+#     # Default when enabled: 2. 0 keeps the transport/Go default; a negative value disables pooling.
+#     max-idle-conns-per-host: 2
 
 # Devin request behavior
 # devin:
@@ -494,6 +546,8 @@ streaming:
 #     request-retry: null # Inherit the global retry count.
 #     disable-cooling: null # Inherit global cooldown scheduling.
 #     base-url: "" # Empty uses the official Anthropic endpoint.
+#     # Inherit Anthropic support. true trusts this route; false disables it. Requires claude.tool-search.
+#     native-tool-search: null
 #     headers:
 #       X-Custom-Header: "custom-value"
 #     proxy-url: "socks5://proxy.example.com:1080" # optional: per-key proxy override
@@ -539,8 +593,8 @@ streaming:
 #   user-agent: ""      # CLI baseline: claude-cli/2.1.280 (external, cli).
 #   package-version: "" # CLI baseline: 0.112.1.
 #   runtime-version: "" # CLI baseline: v26.3.0.
-#   os: ""             # Stabilized baseline: MacOS. Otherwise keep the caller or host OS.
-#   arch: ""           # Stabilized baseline: arm64. Otherwise keep the caller or host architecture.
+#   os: ""             # Stabilized baseline: `MacOS`. Otherwise, keep the caller or host OS.
+#   arch: ""           # Stabilized baseline: arm64. Otherwise, keep the caller or host architecture.
 #   timeout: ""        # CLI request header fallback: "600".
 #   timezone: ""       # Use the server's timezone unless the credential supplies a timezone.
 #   stabilize-device-profile: false # Optional. Omission also leaves the caller's platform unstabilized.
@@ -566,11 +620,18 @@ streaming:
 #         action: "continue"
 #     headers:
 #       X-Custom-Header: "custom-value"
+#     # Optional HTTP connection reuse for this provider's API keys. Each key gets its own pool.
+#     # Omission keeps existing behavior; {} enables 300s idle timeout and 2 idle connections.
+#     # Native providers accept this block on each API key. Antigravity has separate pool settings.
+#     connection-pool: {idle-conn-timeout: "300s"}
 #     api-key-entries: # Omit for an endpoint that accepts requests without a key.
 #       - api-key: "<provider-api-key>"
 #         disabled: false # When true, exclude this credential without changing its routing weight.
 #         weight: null    # Uses 1 in weighted routing; 0 excludes this credential from weighted selection.
 #         proxy-url: "" # Inherit the global proxy.
+#         # Omitted fields inherit the provider's settings. A nonpositive timeout or idle limit disables reuse.
+#         connection-pool: {max-idle-conns-per-host: 2}
+#         # Set connection-pool: {enabled: false} to opt this key out of the provider's pool.
 #     models: # The models supported by the provider.
 #       - name: "moonshotai/kimi-k2:free" # The actual model name.
 #         alias: "kimi-k2" # The alias used in the API.
@@ -593,6 +654,8 @@ streaming:
 #     request-retry: null # Inherit the global retry count.
 #     disable-cooling: null # Inherit global cooldown scheduling.
 #     interactions: false # Omission also uses the regular Vertex route.
+#     openapi: null # true 选 OpenAPI，false 选 Vertex 原生接口，省略时按发布者选择
+#     openapi-location: "" # 使用项目资源路径时，可为 OpenAPI 请求指定区域
 #     base-url: "" # Empty uses the built-in Vertex endpoint.
 #     proxy-url: "socks5://proxy.example.com:1080" # optional per-key proxy override
 #     headers:
@@ -605,6 +668,7 @@ streaming:
 #           levels: ["high", "medium", "low", "none", "auto"]
 #       - name: "gemini-2.5-pro"
 #         alias: "vertex-pro"
+#         openapi: false # 此别名使用 Vertex 原生接口，覆盖凭证级配置
 #     excluded-models: [] # No per-credential exclusions by default.
 
 # The Models page stores the catalog, OAuth aliases, and prices in models.json.

@@ -277,28 +277,49 @@ func (m *Manager) resolveOAuthModelAliasWithResult(auth *Auth, requestedModel st
 	return resolveUpstreamModelFromAliasTable(m, auth, requestedModel, channel)
 }
 
-func resolveUpstreamModelFromAliases(aliases []config.OAuthModelAlias, requestedModel string) OAuthModelAliasResult {
+// ConfiguredOAuthModelAlias returns the rule selected for the requested alias.
+// A credential rule takes precedence even when it leaves an optional field unset.
+func ConfiguredOAuthModelAlias(
+	auth *Auth,
+	global []config.OAuthModelAlias,
+	requestedModel string,
+) *config.OAuthModelAlias {
+	if entry := findOAuthModelAlias(OAuthModelAliasesFromAttributes(auth.Attributes), requestedModel); entry != nil {
+		return entry
+	}
+	return findOAuthModelAlias(global, requestedModel)
+}
+
+func findOAuthModelAlias(aliases []config.OAuthModelAlias, requestedModel string) *config.OAuthModelAlias {
 	baseModel, candidates := modelAliasLookupCandidates(requestedModel)
 	for _, candidate := range candidates {
-		for _, entry := range aliases {
-			if !strings.EqualFold(entry.Alias, candidate) {
-				continue
-			}
-			if strings.EqualFold(entry.Name, baseModel) && !entry.ForceMapping {
-				return OAuthModelAliasResult{}
-			}
-			originalAlias := requestedModel
-			if entry.ForceMapping {
-				originalAlias = oauthModelAliasForceMappingResponseModel(entry.Alias)
-			}
-			return OAuthModelAliasResult{
-				UpstreamModel: thinking.PreserveRequestModelDecorations(entry.Name, requestedModel),
-				ForceMapping:  entry.ForceMapping,
-				OriginalAlias: originalAlias,
+		for i := range aliases {
+			entry := &aliases[i]
+			if strings.EqualFold(entry.Alias, candidate) {
+				if strings.EqualFold(entry.Name, baseModel) && !entry.ForceMapping {
+					return nil
+				}
+				return entry
 			}
 		}
 	}
-	return OAuthModelAliasResult{}
+	return nil
+}
+
+func resolveUpstreamModelFromAliases(aliases []config.OAuthModelAlias, requestedModel string) OAuthModelAliasResult {
+	entry := findOAuthModelAlias(aliases, requestedModel)
+	if entry == nil {
+		return OAuthModelAliasResult{}
+	}
+	originalAlias := requestedModel
+	if entry.ForceMapping {
+		originalAlias = oauthModelAliasForceMappingResponseModel(entry.Alias)
+	}
+	return OAuthModelAliasResult{
+		UpstreamModel: thinking.PreserveRequestModelDecorations(entry.Name, requestedModel),
+		ForceMapping:  entry.ForceMapping,
+		OriginalAlias: originalAlias,
+	}
 }
 
 func (m *Manager) applyOAuthModelAliasWithResult(auth *Auth, requestedModel string) OAuthModelAliasResult {

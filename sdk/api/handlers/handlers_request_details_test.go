@@ -809,3 +809,41 @@ func TestSetServiceTierMetadataBodyOverridesContextValue(t *testing.T) {
 		t.Fatalf("ServiceTierMetadataKey = %v, want %q", got, "priority")
 	}
 }
+
+func TestPublicCopilotPrefersExactRegisteredThinkingAlias(t *testing.T) {
+	const base = "fixture-team/public-copilot-alias"
+	const exact = base + "(high)"
+	const ordinary = base + "(low)"
+	const fallback = "fixture-team/custom-alias(8192)"
+	models := registry.GetGlobalRegistry()
+	for provider, model := range map[string]string{
+		"gemini": base, "copilot": exact, "claude": ordinary, "custom-fixture": fallback,
+	} {
+		id := t.Name() + "/" + provider
+		models.RegisterClient(id, provider, []*registry.ModelInfo{{ID: model}})
+		t.Cleanup(func() { models.UnregisterClient(id) })
+	}
+	manager := coreauth.NewManager(nil, nil, nil)
+	h := NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, manager)
+	for requested, want := range map[string][]string{
+		base: {"gemini"}, exact: {"copilot"}, " " + exact + " ": {"copilot"},
+		ordinary: {"gemini"}, fallback: {"custom-fixture"},
+	} {
+		t.Run(
+			requested, func(t *testing.T) {
+				providers, model, msg := h.getRequestDetails(requested)
+				if msg != nil || model != requested || !reflect.DeepEqual(providers, want) {
+					t.Fatalf(
+						"providers=%v, model=%q, error=%+v; want %v and original model", providers, model, msg, want,
+					)
+				}
+			},
+		)
+	}
+	manager.SetConfig(&internalconfig.Config{Home: internalconfig.HomeConfig{Enabled: true}})
+	if providers, model, msg := h.getRequestDetails(exact); msg != nil || model != exact || !reflect.DeepEqual(
+		providers, []string{"gemini"},
+	) {
+		t.Fatalf("Home changed local route precedence: providers=%v, model=%q, error=%+v", providers, model, msg)
+	}
+}

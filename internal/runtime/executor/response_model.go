@@ -2,12 +2,14 @@ package executor
 
 import (
 	"context"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 	"unicode"
 
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/thinking"
+	translatorcommon "github.com/Pyrokine/CLIProxyAPI/v6/internal/translator/common"
 	"github.com/tidwall/gjson"
 )
 
@@ -63,17 +65,44 @@ func responseModelEvent(payload []byte, provider string) (string, bool) {
 	case "claude":
 		switch kind {
 		case "message_start":
+			if fallback := translatorcommon.ClaudeFallbackIterationModel(
+				gjson.GetBytes(
+					data, "message.usage",
+				),
+			); fallback != "" {
+				return fallback, false
+			}
 			model = gjson.GetBytes(data, "message.model")
+		case "content_block_start":
+			return translatorcommon.ClaudeFallbackBlockModel(gjson.GetBytes(data, "content_block")), false
+		case "message_delta":
+			return translatorcommon.ClaudeFallbackIterationModel(gjson.GetBytes(data, "usage")), false
 		case "message_stop":
 			return "", true
 		case "message":
+			if fallback := translatorcommon.ClaudeFallbackIterationModel(
+				gjson.GetBytes(
+					data, "usage",
+				),
+			); fallback != "" {
+				return fallback, true
+			}
+			if content := gjson.GetBytes(data, "content"); content.IsArray() {
+				for _, block := range slices.Backward(content.Array()) {
+					if fallback := translatorcommon.ClaudeFallbackBlockModel(block); fallback != "" {
+						return fallback, true
+					}
+				}
+			}
 			model = gjson.GetBytes(data, "model")
 			terminal = true
-		default:
+		case "":
 			model = gjson.GetBytes(data, "message.model")
 			if model.Type != gjson.String {
 				model = gjson.GetBytes(data, "model")
 			}
+		default:
+			return "", false
 		}
 	case "gemini", "gemini-cli", "gemini-interactions", "vertex", "aistudio", "antigravity":
 		model = gjson.GetBytes(data, "response.modelVersion")

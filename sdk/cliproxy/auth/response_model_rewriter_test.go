@@ -267,7 +267,7 @@ func TestRewriteForceMappedResponseNoRewriteWhenForceMappingDisabled(t *testing.
 			UpstreamModel: "gpt-5.4",
 			ForceMapping:  false,
 			OriginalAlias: "gpt-5.4-fast",
-		},
+		}, false,
 	)
 	if string(resp.Payload) != string(upstream) {
 		t.Fatalf("payload = %s, want unchanged %s", resp.Payload, upstream)

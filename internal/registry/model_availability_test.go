@@ -2,6 +2,7 @@ package registry
 
 import (
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -106,7 +107,7 @@ func TestCredentialQuotaRefreshKeepsHealthyModelAvailable(t *testing.T) {
 
 	r.mutex.Lock()
 	old := time.Now().Add(-6 * time.Minute)
-	r.models[model.ID].QuotaExceededClients["exhausted-oauth"] = &old
+	r.models[model.ID].QuotaExceededClients["exhausted-oauth"] = old
 	r.mutex.Unlock()
 	checkAvailable("quota window expired")
 
@@ -134,4 +135,92 @@ func TestModelAvailabilitySnapshotTreatsQuotaSuspensionAsCooldown(t *testing.T) 
 		got.QuotaCooldownClients != 1 || got.SuspendedClients != 0 || len(got.AvailableProviders) != 0 {
 		t.Fatalf("availability = %#v", got)
 	}
+}
+
+func TestModelCatalogRestoresOnlyEligibleRoutesAtDeadline(t *testing.T) {
+	synctest.Test(
+		t, func(t *testing.T) {
+			r := newTestModelRegistry()
+			const clientID, provider = "client", "claude"
+			const quota, sibling, transient, disabled = "quota", "sibling", "transient", "disabled"
+			r.RegisterClient(
+				clientID, provider, []*ModelInfo{
+					{ID: quota}, {ID: sibling}, {ID: transient}, {ID: transient}, {ID: disabled},
+				},
+			)
+			_, epoch := r.GetModelsAndEpochForClient(clientID)
+			deadline := time.Now().Add(30 * time.Second)
+			if !r.ApplyClientModelProjections(
+				clientID, epoch, 2, []ClientModelProjection{
+					{
+						ModelID: quota, Suspended: true, SuspendReason: "quota", SuspendUntil: deadline,
+						QuotaExceeded: true,
+					},
+					{ModelID: sibling, Suspended: true, SuspendReason: "credential_quota"},
+					{ModelID: transient, Suspended: true, SuspendReason: "temporary failure", SuspendUntil: deadline},
+					{ModelID: disabled, Suspended: true, SuspendReason: "disabled"},
+				},
+			) {
+				t.Fatal("model projection was rejected")
+			}
+			assertViews := func(want map[string]modelClientState, hidden ...string) {
+				t.Helper()
+				public := make(map[string]bool)
+				for _, model := range r.GetAvailableModels("claude") {
+					id, _ := model["id"].(string)
+					public[id] = true
+				}
+				byProvider := make(map[string]bool)
+				for _, model := range r.GetAvailableModelsByProvider(provider) {
+					byProvider[model.ID] = true
+				}
+				for model := range want {
+					if !public[model] || !byProvider[model] {
+						t.Errorf("model %s missing from public or provider catalog", model)
+					}
+				}
+				for _, model := range hidden {
+					if public[model] || byProvider[model] {
+						t.Errorf("model %s listed during a non-quota suspension", model)
+					}
+				}
+				for _, item := range r.GetModelAvailabilitySnapshot() {
+					expected := ModelClientSuspended
+					if state, ok := want[item.ModelID]; ok {
+						expected = state
+					}
+					if len(item.Clients) != 1 || item.Clients[0].State != expected {
+						t.Errorf("model %s: clients = %#v, want state %v", item.ModelID, item.Clients, expected)
+					}
+				}
+			}
+			during := map[string]modelClientState{quota: ModelClientQuotaCooldown, sibling: ModelClientQuotaCooldown}
+			time.Sleep(time.Until(deadline) - time.Nanosecond)
+			assertViews(during, transient, disabled)
+			if r.getModelCount(quota) != 0 || r.getModelCount(transient) != 0 {
+				t.Fatal("a cooldown or duplicate registration counted as a usable route")
+			}
+			time.Sleep(time.Nanosecond)
+			assertViews(
+				map[string]modelClientState{
+					quota: ModelClientAvailable, sibling: ModelClientQuotaCooldown, transient: ModelClientAvailable,
+				}, disabled,
+			)
+			if r.IsModelSuspendedForClient(clientID, quota) || r.IsModelQuotaExceededForClient(clientID, quota) {
+				t.Fatal("the expired quota projection still blocks the route")
+			}
+			if r.ApplyClientModelProjections(
+				clientID, epoch, 1, []ClientModelProjection{
+					{ModelID: transient, Suspended: true, SuspendReason: "old failure"},
+				},
+			) {
+				t.Fatal("older generation reapplied a suspension after recovery")
+			}
+			r.RegisterClient("backup", provider, []*ModelInfo{{ID: sibling}})
+			r.SuspendClientModel("backup", sibling, "manual")
+			if got := len(r.GetAvailableModelsByProvider(provider)); got != 2 {
+				t.Fatalf("mixed quota and manual suspension lists %d models, want 2", got)
+			}
+		},
+	)
 }

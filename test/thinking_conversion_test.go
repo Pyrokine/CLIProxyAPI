@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"strings"
 	"testing"
-	"time"
 
 	_ "github.com/Pyrokine/CLIProxyAPI/v6/internal/translator"
 
@@ -50,12 +49,6 @@ type thinkingTestCase struct {
 // Data flow: Input JSON → TranslateRequest → ApplyThinking → Validate Output
 // No helper functions are used; all test data is inline.
 func TestThinkingE2EMatrix_Suffix(t *testing.T) {
-	reg := registry.GetGlobalRegistry()
-	uid := fmt.Sprintf("thinking-e2e-suffix-%d", time.Now().UnixNano())
-
-	reg.RegisterClient(uid, "test", getTestModels())
-	defer reg.UnregisterClient(uid)
-
 	cases := []thinkingTestCase{
 		// level-model (Levels=minimal/low/medium/high, ZeroAllowed=false, DynamicAllowed=false)
 
@@ -827,7 +820,7 @@ func TestThinkingE2EMatrix_Suffix(t *testing.T) {
 			expectValue: "medium",
 			expectErr:   false,
 		},
-		// Case 68: Budget 64000 → passthrough logic → xhigh
+		// Case 68: Budget 64000 → passthrough logic → max
 		{
 			name:        "68",
 			from:        "gemini",
@@ -835,7 +828,7 @@ func TestThinkingE2EMatrix_Suffix(t *testing.T) {
 			model:       "user-defined-model(64000)",
 			inputJSON:   `{"model":"user-defined-model(64000)","contents":[{"role":"user","parts":[{"text":"hi"}]}]}`,
 			expectField: "reasoning_effort",
-			expectValue: "xhigh",
+			expectValue: "max",
 			expectErr:   false,
 		},
 		// Case 69: Budget 0 → passthrough logic → none
@@ -882,7 +875,7 @@ func TestThinkingE2EMatrix_Suffix(t *testing.T) {
 			expectValue: "medium",
 			expectErr:   false,
 		},
-		// Case 73: Budget 64000 → passthrough logic → xhigh
+		// Case 73: Budget 64000 → passthrough logic → max
 		{
 			name:        "73",
 			from:        "claude",
@@ -890,7 +883,7 @@ func TestThinkingE2EMatrix_Suffix(t *testing.T) {
 			model:       "user-defined-model(64000)",
 			inputJSON:   `{"model":"user-defined-model(64000)","messages":[{"role":"user","content":"hi"}]}`,
 			expectField: "reasoning.effort",
-			expectValue: "xhigh",
+			expectValue: "max",
 			expectErr:   false,
 		},
 		// Case 74: Budget 0 → passthrough logic → none
@@ -1359,12 +1352,6 @@ func TestThinkingE2EMatrix_Suffix(t *testing.T) {
 // TestThinkingE2EMatrix_Body tests the thinking configuration transformation using request body parameters.
 // Data flow: Input JSON with thinking params → TranslateRequest → ApplyThinking → Validate Output
 func TestThinkingE2EMatrix_Body(t *testing.T) {
-	reg := registry.GetGlobalRegistry()
-	uid := fmt.Sprintf("thinking-e2e-body-%d", time.Now().UnixNano())
-
-	reg.RegisterClient(uid, "test", getTestModels())
-	defer reg.UnregisterClient(uid)
-
 	cases := []thinkingTestCase{
 		// level-model (Levels=minimal/low/medium/high, ZeroAllowed=false, DynamicAllowed=false)
 
@@ -2213,7 +2200,7 @@ func TestThinkingE2EMatrix_Body(t *testing.T) {
 			expectValue: "medium",
 			expectErr:   false,
 		},
-		// Case 68: thinkingBudget=64000 → xhigh (passthrough)
+		// Case 68: thinkingBudget=64000 → max (passthrough)
 		{
 			name:  "68",
 			from:  "gemini",
@@ -2223,7 +2210,7 @@ func TestThinkingE2EMatrix_Body(t *testing.T) {
 				`xt":"hi"}]}],"generationConfig":{"thinkingConfig":{"thinkingBudget":64` +
 				`000}}}`,
 			expectField: "reasoning_effort",
-			expectValue: "xhigh",
+			expectValue: "max",
 			expectErr:   false,
 		},
 		// Case 69: thinkingBudget=0 → none
@@ -2275,7 +2262,7 @@ func TestThinkingE2EMatrix_Body(t *testing.T) {
 			expectValue: "medium",
 			expectErr:   false,
 		},
-		// Case 73: thinking.budget_tokens=64000 → xhigh (passthrough)
+		// Case 73: thinking.budget_tokens=64000 → max (passthrough)
 		{
 			name:  "73",
 			from:  "claude",
@@ -2284,7 +2271,7 @@ func TestThinkingE2EMatrix_Body(t *testing.T) {
 			inputJSON: `{"model":"user-defined-model","messages":[{"role":"user","content":"hi` +
 				`"}],"thinking":{"type":"enabled","budget_tokens":64000}}`,
 			expectField: "reasoning.effort",
-			expectValue: "xhigh",
+			expectValue: "max",
 			expectErr:   false,
 		},
 		// Case 74: thinking.budget_tokens=0 → none
@@ -2771,12 +2758,6 @@ func TestThinkingE2EMatrix_Body(t *testing.T) {
 // These cases validate that adaptive means "thinking enabled without explicit budget", and
 // cross-protocol conversion should resolve to target-model maximum thinking capability.
 func TestThinkingE2EClaudeAdaptive_Body(t *testing.T) {
-	reg := registry.GetGlobalRegistry()
-	uid := fmt.Sprintf("thinking-e2e-claude-adaptive-%d", time.Now().UnixNano())
-
-	reg.RegisterClient(uid, "test", getTestModels())
-	defer reg.UnregisterClient(uid)
-
 	cases := []thinkingTestCase{
 		// A1: Claude adaptive to OpenAI level model -> the highest supported level
 		{
@@ -3718,6 +3699,27 @@ func getTestModels() []*registry.ModelInfo {
 
 // runThinkingTests runs thinking test cases using the real data flow path.
 func runThinkingTests(t *testing.T, cases []thinkingTestCase) {
+	reg := registry.GetGlobalRegistry()
+	models := make(map[string]*registry.ModelInfo)
+	for _, model := range getTestModels() {
+		models[model.ID] = model
+	}
+	byTarget := make(map[string][]*registry.ModelInfo)
+	seen := make(map[[2]string]bool)
+	for _, tc := range cases {
+		modelID := thinking.ParseSuffix(tc.model).ModelName
+		key := [2]string{tc.to, modelID}
+		if model := models[modelID]; model != nil && !seen[key] {
+			byTarget[tc.to] = append(byTarget[tc.to], model)
+			seen[key] = true
+		}
+	}
+	for provider, models := range byTarget {
+		id := t.Name() + "/" + provider
+		reg.RegisterClient(id, provider, models)
+		t.Cleanup(func() { reg.UnregisterClient(id) })
+	}
+
 	for _, tc := range cases {
 		testName := fmt.Sprintf("Case%s_%s->%s_%s", tc.name, tc.from, tc.to, tc.model)
 		t.Run(
@@ -3871,11 +3873,6 @@ func runThinkingTests(t *testing.T, cases []thinkingTestCase) {
 }
 
 func TestThinkingE2ENewProviderTargets(t *testing.T) {
-	reg := registry.GetGlobalRegistry()
-	uid := fmt.Sprintf("thinking-e2e-new-providers-%d", time.Now().UnixNano())
-	reg.RegisterClient(uid, "test", getTestModels())
-	defer reg.UnregisterClient(uid)
-
 	cases := []thinkingTestCase{
 		{
 			name:         "K1",
@@ -4075,12 +4072,6 @@ func TestThinkingE2ENewProviderTargets(t *testing.T) {
 }
 
 func TestThinkingE2EProviderTargets(t *testing.T) {
-	reg := registry.GetGlobalRegistry()
-	uid := fmt.Sprintf("thinking-e2e-provider-targets-%d", time.Now().UnixNano())
-
-	reg.RegisterClient(uid, "test", getTestModels())
-	defer reg.UnregisterClient(uid)
-
 	cases := []thinkingTestCase{
 		// Kimi target: emit the native thinking object and accept reasoning_effort only as legacy input.
 		{
@@ -4474,12 +4465,6 @@ func TestThinkingE2EProviderTargets(t *testing.T) {
 // round trip in both roles.
 
 func TestThinkingE2EInteractionsMatrix(t *testing.T) {
-	reg := registry.GetGlobalRegistry()
-	uid := fmt.Sprintf("thinking-e2e-interactions-%d", time.Now().UnixNano())
-
-	reg.RegisterClient(uid, "test", getTestModels())
-	defer reg.UnregisterClient(uid)
-
 	cases := []thinkingTestCase{
 		// Interactions as provider: explicit on from every client protocol.
 		{
@@ -4741,10 +4726,6 @@ func TestThinkingE2EInteractionsMatrix(t *testing.T) {
 // It focuses on Claude 4.6 adaptive thinking and effort/level cross-protocol semantics (body-only).
 
 func TestThinkingSourceIntentAuthority(t *testing.T) {
-	reg := registry.GetGlobalRegistry()
-	const uid = "thinking-summary-authority"
-	reg.RegisterClient(uid, "test", getTestModels())
-	defer reg.UnregisterClient(uid)
 	runThinkingTests(
 		t, []thinkingTestCase{
 			{
@@ -4764,4 +4745,87 @@ func TestThinkingSourceIntentAuthority(t *testing.T) {
 			},
 		},
 	)
+}
+
+func TestThinkingSameAliasUsesTargetCapabilities(t *testing.T) {
+	const model = "thinking-shared-alias-fixture"
+	reg := registry.GetGlobalRegistry()
+	for provider, support := range map[string]*registry.ThinkingSupport{
+		"gemini":      {Levels: []string{"low", "high"}},
+		"antigravity": nil,
+	} {
+		id := t.Name() + "/" + provider
+		reg.RegisterClient(id, provider, []*registry.ModelInfo{{ID: model, Type: provider, Thinking: support}})
+		t.Cleanup(func() { reg.UnregisterClient(id) })
+	}
+	const responses = `{"model":"` + model + `","reasoning":{"effort":"xhigh"},"input":"fixture"}`
+	runThinkingTests(
+		t, []thinkingTestCase{
+			{
+				name: "cross protocol level alias", from: "openai-response", to: "gemini", model: model,
+				inputJSON:   responses,
+				expectField: "generationConfig.thinkingConfig.thinkingLevel", expectValue: "high",
+				expectAbsent: []string{"generationConfig.thinkingConfig.thinkingBudget"},
+			},
+			{
+				name: "same alias without thinking support", from: "openai-response", to: "antigravity",
+				model: model, inputJSON: responses,
+			},
+			{
+				name: "native unsupported level", from: "gemini", to: "gemini", model: model,
+				inputJSON: `{"generationConfig":{"thinkingConfig":{"thinkingLevel":"xhigh"}},` +
+					`"contents":[{"role":"user","parts":[{"text":"fixture"}]}]}`,
+				expectErr: true,
+			},
+		},
+	)
+}
+
+type thinkingFixtureApplier func([]byte, thinking.Config, *registry.ModelInfo) ([]byte, error)
+
+func (f thinkingFixtureApplier) Apply(body []byte, cfg thinking.Config, model *registry.ModelInfo) ([]byte, error) {
+	return f(body, cfg, model)
+}
+
+func TestThinkingSelectedPluginAppliesBudget(t *testing.T) {
+	const model, provider = "thinking-plugin-fixture", "thinking-plugin-provider"
+	reg := registry.GetGlobalRegistry()
+	reg.RegisterClient(
+		t.Name(), provider, []*registry.ModelInfo{
+			{
+				ID: model, Type: provider,
+				Thinking: &registry.ThinkingSupport{Min: 128, Max: 32768, Levels: []string{"low", "medium", "high"}},
+			},
+		},
+	)
+	t.Cleanup(func() { reg.UnregisterClient(t.Name()) })
+	if !thinking.RegisterPluginProvider(
+		t.Name(), provider, 0,
+		thinkingFixtureApplier(
+			func(body []byte, cfg thinking.Config, info *registry.ModelInfo) ([]byte, error) {
+				if info.ID != model || cfg.Mode != thinking.ModeBudget || cfg.Budget != 8192 {
+					return nil, fmt.Errorf("unexpected model %q or thinking config %+v", info.ID, cfg)
+				}
+				return sjson.SetBytes(body, "thinking_budget", cfg.Budget)
+			},
+		),
+	) {
+		t.Fatal("register thinking applier")
+	}
+	t.Cleanup(func() { thinking.UnregisterPluginProviders(t.Name()) })
+	source := []byte(`{"messages":[{"role":"user","content":"fixture"}]}`)
+	out, err := sdktranslator.TranslateRequestChecked(
+		t.Context(), sdktranslator.FormatOpenAI,
+		sdktranslator.FormatOpenAI, model, source, false,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err = helps.ApplyThinkingWithSourcePayload(out, source, source, model+"(8192)", "openai", "openai", provider)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gjson.GetBytes(out, "thinking_budget").Raw != "8192" || gjson.GetBytes(out, "reasoning_effort").Exists() {
+		t.Fatalf("the selected provider did not emit a budget-only request: %s", out)
+	}
 }

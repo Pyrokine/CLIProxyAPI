@@ -99,6 +99,44 @@ func TestAuditPersistentMutationCurrentGenerationAndUnboundCalls(t *testing.T) {
 	}
 }
 
+func TestAuditStaleUpdatePreservesPendingRefresh(t *testing.T) {
+	manager := NewManager(nil, nil, nil)
+	original, err := manager.Register(
+		t.Context(), &Auth{
+			ID: "synthetic", Provider: "codex", Metadata: map[string]any{"access_token": "before"},
+		},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	next := original.Clone()
+	next.Metadata["access_token"] = "current"
+	current, err := manager.Update(t.Context(), next)
+	if err != nil || current == nil {
+		t.Fatalf("publish current credential: %v", err)
+	}
+	pending, cancel := context.WithCancel(t.Context())
+	t.Cleanup(cancel)
+	manager.pendingRefreshPersistenceRetries.Store(current.ID, &authRefreshPersistenceIntent{cancel: cancel})
+	stale := original.Clone()
+	stale.Disabled = true
+	if updated, err := manager.Update(
+		WithExpectedAuthGeneration(t.Context(), original.Generation), stale,
+	); updated != nil || !errors.Is(err, ErrAuthGenerationConflict) {
+		t.Fatalf("stale status update = (%v, %v)", updated, err)
+	}
+	if updated, err := manager.MergePersistentUpdate(t.Context(), original, stale); updated != nil || err != nil {
+		t.Fatalf("stale fields update = (%v, %v)", updated, err)
+	}
+	if pending.Err() != nil {
+		t.Fatal("a rejected update canceled pending refresh persistence")
+	}
+	got, _ := manager.GetByID(current.ID)
+	if got == nil || got.Disabled || got.Metadata["access_token"] != "current" {
+		t.Fatalf("rejected update changed current credential: %v", got)
+	}
+}
+
 func TestAuditRemoveIfGenerationsProtectsAllIdentitiesBeforeDeletion(t *testing.T) {
 	for _, mode := range []string{"success", "generation_conflict", "delete_error", "delete_mismatch"} {
 		t.Run(
@@ -119,9 +157,15 @@ func TestAuditRemoveIfGenerationsProtectsAllIdentitiesBeforeDeletion(t *testing.
 					}
 				}
 				before := make(map[string]uint64)
+				intents := make(map[string]*authRefreshPersistenceIntent)
 				for id := range expected {
 					current, _ := manager.GetByID(id)
 					before[id] = current.Generation
+					ctx, cancel := context.WithCancel(t.Context())
+					t.Cleanup(cancel)
+					intent := &authRefreshPersistenceIntent{ctx: ctx, cancel: cancel, generation: current.Generation}
+					intents[id] = intent
+					manager.pendingRefreshPersistenceRetries.Store(id, intent)
 				}
 				calls := 0
 				syntheticError := errors.New("synthetic conditional delete failure")
@@ -160,6 +204,15 @@ func TestAuditRemoveIfGenerationsProtectsAllIdentitiesBeforeDeletion(t *testing.
 					}
 					if mode == "success" && (manager.authRemovalEpoch(id) == 0 || manager.removedAuths[id] == 0) {
 						t.Fatalf("identity %s has no removal epoch or tombstone", id)
+					}
+					intent := intents[id]
+					pending, registered := manager.pendingRefreshPersistenceRetries.Load(id)
+					if removed {
+						if registered || intent.ctx.Err() == nil {
+							t.Fatalf("removed identity %s still has pending persistence", id)
+						}
+					} else if !registered || pending != intent || intent.ctx.Err() != nil {
+						t.Fatalf("rejected deletion canceled pending persistence for %s", id)
 					}
 				}
 			},

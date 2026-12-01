@@ -113,7 +113,11 @@ func (h *CLIAPIHandler) CLIHandler(c *gin.Context) {
 		return
 	}
 
-	rawJSON, _ := handlers.ReadRequestBody(c)
+	rawJSON, err := handlers.ReadRequestBody(c)
+	if err != nil {
+		h.WriteErrorResponse(c, &handlers.ErrorMessage{StatusCode: handlers.RequestBodyErrorStatus(err), Error: err})
+		return
+	}
 	requestRawURI := c.Request.URL.Path
 
 	if requestRawURI == "/v1internal:generateContent" {

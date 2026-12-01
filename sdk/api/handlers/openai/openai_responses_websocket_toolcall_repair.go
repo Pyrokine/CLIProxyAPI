@@ -254,7 +254,7 @@ func (t *responsesWebsocketToolCacheTurn) recordRequest(payload []byte) {
 		return
 	}
 	for _, item := range input.Array() {
-		t.recordItem(item)
+		t.recordItem(item, false)
 	}
 }
 
@@ -270,13 +270,13 @@ func (t *responsesWebsocketToolCacheTurn) recordResponse(payload []byte) {
 		}
 		for _, item := range output.Array() {
 			if isCompleteResponsesWebsocketToolCall(item) {
-				t.recordItem(item)
+				t.recordItem(item, true)
 			}
 		}
 	case "response.output_item.added", "response.output_item.done":
 		item := gjson.GetBytes(payload, "item")
 		if isCompleteResponsesWebsocketToolCall(item) {
-			t.recordItem(item)
+			t.recordItem(item, true)
 		}
 	}
 }
@@ -304,11 +304,15 @@ func isCompleteResponsesWebsocketToolCall(item gjson.Result) bool {
 	}
 }
 
-func (t *responsesWebsocketToolCacheTurn) recordItem(item gjson.Result) {
+func (t *responsesWebsocketToolCacheTurn) recordItem(item gjson.Result, fromUpstream bool) {
 	if t == nil || !item.Exists() {
 		return
 	}
-	parsed, errParse := parseResponsesWebsocketInputItem(json.RawMessage(item.Raw))
+	raw := item.Raw
+	if fromUpstream {
+		raw = sanitizeResponsesReplayOutput(raw)
+	}
+	parsed, errParse := parseResponsesWebsocketInputItem(json.RawMessage(raw))
 	if errParse != nil {
 		return
 	}
@@ -544,6 +548,7 @@ func repairResponsesToolCallItems(
 	turn *responsesWebsocketToolCacheTurn,
 	repairEnabled bool,
 ) ([]responsesWebsocketInputItem, error) {
+	items = dedupeExactResponsesToolItems(items)
 	if !repairEnabled {
 		return dedupeResponsesWebsocketInputItems(items), nil
 	}
@@ -681,7 +686,7 @@ func recordResponsesWebsocketToolCallsFromPayloadWithCache(
 				continue
 			}
 			callID := strings.TrimSpace(item.Get("call_id").String())
-			cache.record(sessionKey, callID, json.RawMessage(item.Raw))
+			cache.record(sessionKey, callID, json.RawMessage(sanitizeResponsesReplayOutput(item.Raw)))
 		}
 	case "response.output_item.added", "response.output_item.done":
 		item := gjson.GetBytes(payload, "item")
@@ -689,8 +694,93 @@ func recordResponsesWebsocketToolCallsFromPayloadWithCache(
 			return
 		}
 		callID := strings.TrimSpace(item.Get("call_id").String())
-		cache.record(sessionKey, callID, json.RawMessage(item.Raw))
+		cache.record(sessionKey, callID, json.RawMessage(sanitizeResponsesReplayOutput(item.Raw)))
 	}
+}
+
+// sanitizeResponsesReplayOutput removes response-only token metadata from generated history.
+func sanitizeResponsesReplayOutput(raw string) string {
+	const passthroughKey = "internal_chat_message_metadata_passthrough"
+	if !strings.Contains(raw, passthroughKey) && !strings.Contains(raw, `\`) {
+		return raw
+	}
+	item := gjson.Parse(raw)
+	if !item.IsObject() {
+		return raw
+	}
+	changed := false
+	var fields []string
+	item.ForEach(
+		func(key, value gjson.Result) bool {
+			if key.String() == passthroughKey && value.IsObject() {
+				var metadata []string
+				removed := false
+				value.ForEach(
+					func(name, field gjson.Result) bool {
+						if name.String() == "content_token_count" {
+							removed = true
+						} else {
+							metadata = append(metadata, name.Raw+":"+field.Raw)
+						}
+						return true
+					},
+				)
+				if removed {
+					changed = true
+					if len(metadata) > 0 {
+						fields = append(fields, key.Raw+":{"+strings.Join(metadata, ",")+"}")
+					}
+					return true
+				}
+			}
+			fields = append(fields, key.Raw+":"+value.Raw)
+			return true
+		},
+	)
+	if changed {
+		return "{" + strings.Join(fields, ",") + "}"
+	}
+	return raw
+}
+
+func dedupeExactResponsesToolItems(items []responsesWebsocketInputItem) []responsesWebsocketInputItem {
+	seen := make(map[string]struct{})
+	filtered := items[:0]
+	for _, item := range items {
+		if item.callID != "" &&
+			(isResponsesToolCallType(item.itemType) || isResponsesToolCallOutputType(item.itemType)) {
+			key := string(item.raw)
+			if _, exists := seen[key]; exists {
+				continue
+			}
+			seen[key] = struct{}{}
+		}
+		filtered = append(filtered, item)
+	}
+	clear(items[len(filtered):])
+	return filtered
+}
+
+func dedupeResponsesRequestToolItems(payload []byte) []byte {
+	input, _, ok := parseResponsesWebsocketRepairRequest(payload)
+	if !ok {
+		return payload
+	}
+	items, rawItems, ok := parseResponsesWebsocketInputItemsNoCopy(payload, input)
+	if !ok {
+		return payload
+	}
+	unique := dedupeExactResponsesToolItems(items)
+	if len(unique) == len(rawItems) {
+		return payload
+	}
+	updatedInput, err := marshalResponsesWebsocketInputItems(unique)
+	if err == nil {
+		if updated, ok := replaceResponsesWebsocketRawResult(payload, input, []byte(updatedInput)); ok {
+			return updated
+		}
+	}
+	return payload
 }
 
 func isResponsesToolCallType(itemType string) bool {

@@ -97,6 +97,13 @@ const (
 	MethodHostLog                  = "host.log"
 )
 
+const (
+	ErrorCodeCredentialQuota    = "credential_quota"
+	ErrorCodeTransientRateLimit = "transient_rate_limit"
+	ErrorCodeRequestScoped      = "request_scoped"
+	ErrorCodeStreamTruncated    = "stream_truncated"
+)
+
 type Envelope struct {
 	OK     bool            `json:"ok"`
 	Result json.RawMessage `json:"result,omitempty"`
@@ -105,10 +112,12 @@ type Envelope struct {
 
 //goland:noinspection GoUnnecessarilyExportedIdentifiers
 type Error struct {
-	Code       string `json:"code"`
-	Message    string `json:"message"`
-	Retryable  bool   `json:"retryable,omitempty"`
-	HTTPStatus int    `json:"http_status,omitempty"`
+	Code              string `json:"code"`
+	Message           string `json:"message"`
+	Retryable         bool   `json:"retryable,omitempty"`
+	HTTPStatus        int    `json:"http_status,omitempty"`
+	RetryAfterSeconds int    `json:"retry_after_seconds,omitempty"`
+	CredentialScoped  bool   `json:"credential_scoped,omitempty"`
 }
 
 func (e *Error) Error() string {

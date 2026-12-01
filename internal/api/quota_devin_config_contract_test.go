@@ -94,7 +94,7 @@ func TestServerQuotaBuiltInAPICallbacksPublishStatus(t *testing.T) {
 		codexUsageURL: `{"rate_limit":{"allowed":true}}`, codexRateLimitResetCreditsURL: `{}`,
 		codexSubscriptionsURL + "?account_id=synthetic-account": `{"active_until":"2026-12-01T00:00:00Z"}`,
 		geminiQuotaURL: `{"buckets":[]}`, geminiCodeAssistURL: `{}`,
-		antigravityQuotaURLs[0]: `{"groups":[]}`, antigravityLoadCodeAssistURL: `{}`,
+		antigravityQuotaURLs[0]: `{"buckets":[{"remainingFraction":0}]}`, antigravityLoadCodeAssistURL: `{}`,
 		kimiUsageURL:         `{"usage":{"limit":100,"used":25}}`,
 		xaiBillingCreditsURL: `{"config":{"creditUsagePercent":25,"currentPeriod":{"type":"weekly"}}}`,
 		xaiBillingURL:        `{"config":{"monthlyLimit":{"val":100},"used":{"val":25}}}`,

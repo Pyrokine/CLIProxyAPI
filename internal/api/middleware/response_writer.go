@@ -18,6 +18,7 @@ import (
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/httpwire"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/interfaces"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/logging"
+	"github.com/Pyrokine/CLIProxyAPI/v6/sdk/api/handlers"
 	"github.com/gin-gonic/gin"
 	log "github.com/sirupsen/logrus"
 )
@@ -417,8 +418,10 @@ func (w *responseWriterWrapper) finalizeRequest(c *gin.Context) (err error) {
 	}
 
 	var requestOutcome logging.RequestOutcome
+	var responseEvidence logging.ResponseLogSnapshot
 	if c != nil && c.Request != nil {
 		requestContext := c.Request.Context()
+		responseEvidence = logging.ResponseLogCaptureFromContext(requestContext).Seal()
 		switch {
 		case w.handlerPanicked:
 			logging.MarkRequestOutcomeFailure(
@@ -471,6 +474,31 @@ func (w *responseWriterWrapper) finalizeRequest(c *gin.Context) (err error) {
 		}
 	}
 
+	streaming := w.isStreaming && !isNilStreamingLogWriter(w.streamWriter)
+	var discardStream func() error
+	if finalStatusCode == http.StatusNotFound && c != nil && c.FullPath() == "" && !w.handlerPanicked &&
+		(!requestOutcome.Failed || (requestOutcome.Kind == logging.RequestOutcomeClientError &&
+			requestOutcome.Stage == "http" && requestOutcome.Reason == "status 404")) &&
+		len(
+			slicesAPIResponseError,
+		) == 0 && len(responseEvidence.Diagnostics) == 0 && !responseEvidence.HasDeferredResponses() &&
+		!apiRequestSource.HasPayload() && !apiResponseSource.HasPayload() &&
+		!websocketTimelineSource.HasPayload() && !apiWebsocketTimelineSource.HasPayload() &&
+		len(w.extractAPIRequest(c)) == 0 && len(w.extractAPIResponse(c)) == 0 &&
+		len(w.extractWebsocketTimeline(c)) == 0 && len(w.extractAPIWebsocketTimeline(c)) == 0 {
+		deferred, _ := c.Get(logging.DeferredAPIRequestContextKey)
+		requests, _ := deferred.([]logging.DeferredAPIRequest)
+		if len(requests) == 0 {
+			if !streaming {
+				w.recordUnmatchedRequestLogArtifact()
+				return w.streamError()
+			}
+			if writer, ok := w.streamWriter.(interface{ Discard() error }); ok {
+				discardStream = writer.Discard
+			}
+		}
+	}
+
 	hasAPIError := requestOutcome.Failed || w.handlerPanicked ||
 		len(slicesAPIResponseError) > 0 || finalStatusCode >= http.StatusBadRequest
 	forceLog := w.logOnErrorOnly && hasAPIError && !w.loggerEnabled
@@ -487,26 +515,35 @@ func (w *responseWriterWrapper) finalizeRequest(c *gin.Context) (err error) {
 		return nil
 	}
 
-	handlerDetail := fmt.Sprintf("status=%d", finalStatusCode)
-	if w.handlerPanicked {
-		handlerDetail += " panic=true"
+	slicesAPIResponseError = append(slicesAPIResponseError, responseEvidence.Diagnostics...)
+	if discardStream == nil {
+		handlerDetail := fmt.Sprintf("status=%d", finalStatusCode)
+		if w.handlerPanicked {
+			handlerDetail += " panic=true"
+		}
+		w.addTimelineEvent("request.handler.done", handlerDetail)
+		w.addTimelineEvent("request.log.start", "")
 	}
-	w.addTimelineEvent("request.handler.done", handlerDetail)
-	w.addTimelineEvent("request.log.start", "")
 
-	if w.isStreaming && !isNilStreamingLogWriter(w.streamWriter) {
+	if streaming {
 		return w.finalizeStreamingRequest(
 			c,
 			websocketTimelineSource,
 			apiRequestSource,
 			apiResponseSource,
 			apiWebsocketTimelineSource,
+			slicesAPIResponseError,
+			discardStream,
 		)
 	}
 
 	apiRequest := w.extractAPIRequest(c)
 	if forceLog && len(apiRequest) == 0 {
 		apiRequest = w.extractDeferredAPIRequest(c)
+	}
+	apiResponse := w.extractAPIResponse(c)
+	if forceLog && responseEvidence.HasDeferredResponses() {
+		apiResponse = responseEvidence.DeferredResponses()
 	}
 	return errors.Join(
 		w.streamError(),
@@ -519,9 +556,7 @@ func (w *responseWriterWrapper) finalizeRequest(c *gin.Context) (err error) {
 			websocketTimelineSource,
 			apiRequest,
 			apiRequestSource,
-			w.extractAPIResponse(
-				c,
-			),
+			apiResponse,
 			apiResponseSource,
 			w.extractAPIWebsocketTimeline(c),
 			apiWebsocketTimelineSource,
@@ -539,6 +574,8 @@ func (w *responseWriterWrapper) finalizeStreamingRequest(
 	apiRequestSource *logging.FileBodySource,
 	apiResponseSource *logging.FileBodySource,
 	apiWebsocketTimelineSource *logging.FileBodySource,
+	apiResponseErrors []*interfaces.ErrorMessage,
+	discardStream func() error,
 ) (streamErr error) {
 	streamWriter := w.streamWriter
 	w.streamWriter = nil
@@ -553,14 +590,15 @@ func (w *responseWriterWrapper) finalizeStreamingRequest(
 			),
 		)
 	}()
+	closeLog, closeAction := streamWriter.Close, "close streaming request log"
+	if discardStream != nil {
+		closeLog, closeAction = discardStream, "discard unmatched streaming request log"
+	}
 	defer func() {
-		streamErr = errors.Join(
-			streamErr,
-			invokeRequestLogOperation(
-				"close streaming request log",
-				streamWriter.Close,
-			),
-		)
+		streamErr = errors.Join(streamErr, invokeRequestLogOperation(closeAction, closeLog))
+		if discardStream != nil {
+			w.recordUnmatchedRequestLogArtifact()
+		}
 	}()
 
 	if w.chunkChannel != nil {
@@ -572,6 +610,19 @@ func (w *responseWriterWrapper) finalizeStreamingRequest(
 		w.streamDone = nil
 	}
 	streamErr = errors.Join(streamErr, w.streamError())
+	if discardStream != nil {
+		return streamErr
+	}
+	if errorWriter, ok := streamWriter.(interface {
+		WriteAPIResponseErrors([]*interfaces.ErrorMessage) error
+	}); ok && len(apiResponseErrors) > 0 {
+		streamErr = errors.Join(
+			streamErr, invokeRequestLogOperation(
+				"write streaming request log API errors",
+				func() error { return errorWriter.WriteAPIResponseErrors(apiResponseErrors) },
+			),
+		)
+	}
 	streamErr = errors.Join(
 		streamErr,
 		invokeRequestLogAction(
@@ -685,6 +736,18 @@ func (w *responseWriterWrapper) finalizeStreamingRequest(
 		)
 	}
 	return streamErr
+}
+
+func (w *responseWriterWrapper) recordUnmatchedRequestLogArtifact() {
+	if w.requestInfo != nil {
+		recordRequestLogArtifact(
+			w.logger, logging.RequestLogArtifact{
+				RequestID: w.requestInfo.RequestID,
+				State:     logging.RequestLogNotCaptured,
+				Reason:    "no matching route or upstream activity",
+			},
+		)
+	}
 }
 
 func (w *responseWriterWrapper) cloneHeaders() map[string][]string {
@@ -816,7 +879,15 @@ func (w *responseWriterWrapper) extractRequestBody(c *gin.Context) []byte {
 			break
 		}
 	}
-	body = decodeCapturedRequestBodyForLogWithLimit(body, encoding, maxDeferredErrorRequestBodyBytes)
+	var limit int64
+	if c != nil {
+		limit = c.GetInt64(handlers.MaxRequestBodyBytesContextKey)
+	}
+	if limit > 0 {
+		body = decodeConfiguredRequestBodyForLog(body, encoding, min(limit, maxDeferredErrorRequestBodyBytes))
+	} else {
+		body = decodeCapturedRequestBodyForLogWithLimit(body, encoding, maxDeferredErrorRequestBodyBytes)
+	}
 	if statusMarker == "" {
 		return body
 	}

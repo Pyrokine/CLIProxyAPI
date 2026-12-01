@@ -3,8 +3,10 @@ package helps
 import (
 	"container/list"
 	"errors"
+	"io"
 	"net/http"
 	"sync"
+	"sync/atomic"
 )
 
 // DefaultTransportCacheCapacity bounds how many transports a TransportCache keeps
@@ -25,7 +27,47 @@ type TransportCache[K comparable] struct {
 
 type transportCacheEntry[K comparable] struct {
 	key       K
-	transport *http.Transport
+	transport *CachedTransport
+}
+
+// CachedTransport retires its idle pool without interrupting existing requests.
+type CachedTransport struct {
+	*http.Transport
+	retired atomic.Bool
+	late    func() *http.Transport
+}
+
+func (t *CachedTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if t.retired.Load() {
+		// A request that already selected this transport can finish without reviving its pool.
+		return t.late().RoundTrip(req)
+	}
+	resp, err := t.Transport.RoundTrip(req)
+	if t.retired.Load() {
+		t.CloseIdleConnections()
+	}
+	if resp != nil && resp.Body != nil && resp.Body != http.NoBody && resp.StatusCode != http.StatusSwitchingProtocols {
+		resp.Body = &cachedTransportBody{ReadCloser: resp.Body, transport: t}
+	}
+	return resp, err
+}
+
+type cachedTransportBody struct {
+	io.ReadCloser
+	transport *CachedTransport
+}
+
+func (b *cachedTransportBody) Close() error {
+	err := b.ReadCloser.Close()
+	if b.transport.retired.Load() {
+		b.transport.CloseIdleConnections()
+	}
+	return err
+}
+
+func (e *transportCacheEntry[K]) retire() *CachedTransport {
+	e.transport.retired.Store(true)
+	return e.transport
 }
 
 // NewTransportCache returns a cache holding at most capacity transports. A
@@ -42,8 +84,8 @@ func NewTransportCache[K comparable](capacity int) *TransportCache[K] {
 }
 
 // Get returns the transport cached under key, calling build on the first use of
-// that key. Concurrent callers observe the same instance.
-func (c *TransportCache[K]) Get(key K, build func() (*http.Transport, error)) (*http.Transport, error) {
+// that key. The cache owns the transport returned by build.
+func (c *TransportCache[K]) Get(key K, build func() (*http.Transport, error)) (*CachedTransport, error) {
 	if c == nil {
 		return nil, errors.New("transport cache: nil cache")
 	}
@@ -69,18 +111,28 @@ func (c *TransportCache[K]) Get(key K, build func() (*http.Transport, error)) (*
 		return nil, errors.New("transport cache: build returned no transport")
 	}
 
-	c.items[key] = c.order.PushFront(&transportCacheEntry[K]{key: key, transport: transport})
+	cached := &CachedTransport{
+		Transport: transport,
+		late: sync.OnceValue(
+			func() *http.Transport {
+				clone := transport.Clone()
+				clone.DisableKeepAlives = true
+				return clone
+			},
+		),
+	}
+	c.items[key] = c.order.PushFront(&transportCacheEntry[K]{key: key, transport: cached})
 	evicted := c.evictLocked()
 	c.mu.Unlock()
 
 	for _, evictedTransport := range evicted {
 		evictedTransport.CloseIdleConnections()
 	}
-	return transport, nil
+	return cached, nil
 }
 
-func (c *TransportCache[K]) evictLocked() []*http.Transport {
-	var evicted []*http.Transport
+func (c *TransportCache[K]) evictLocked() []*CachedTransport {
+	var evicted []*CachedTransport
 	for c.order.Len() > c.capacity {
 		oldest := c.order.Back()
 		if oldest == nil {
@@ -89,7 +141,7 @@ func (c *TransportCache[K]) evictLocked() []*http.Transport {
 		c.order.Remove(oldest)
 		entry := oldest.Value.(*transportCacheEntry[K])
 		delete(c.items, entry.key)
-		evicted = append(evicted, entry.transport)
+		evicted = append(evicted, entry.retire())
 	}
 	return evicted
 }
@@ -130,7 +182,7 @@ func (c *TransportCache[K]) CloseKey(key K) bool {
 	}
 	c.order.Remove(element)
 	delete(c.items, key)
-	transport := element.Value.(*transportCacheEntry[K]).transport
+	transport := element.Value.(*transportCacheEntry[K]).retire()
 	c.mu.Unlock()
 
 	transport.CloseIdleConnections()
@@ -144,14 +196,14 @@ func (c *TransportCache[K]) CloseMatching(predicate func(key K) bool) int {
 		return 0
 	}
 	c.mu.Lock()
-	var toClose []*http.Transport
+	var toClose []*CachedTransport
 	for element := c.order.Front(); element != nil; {
 		next := element.Next()
 		entry := element.Value.(*transportCacheEntry[K])
 		if predicate(entry.key) {
 			c.order.Remove(element)
 			delete(c.items, entry.key)
-			toClose = append(toClose, entry.transport)
+			toClose = append(toClose, entry.retire())
 		}
 		element = next
 	}
@@ -169,9 +221,9 @@ func (c *TransportCache[K]) Purge() {
 		return
 	}
 	c.mu.Lock()
-	toClose := make([]*http.Transport, 0, c.order.Len())
+	toClose := make([]*CachedTransport, 0, c.order.Len())
 	for element := c.order.Front(); element != nil; element = element.Next() {
-		toClose = append(toClose, element.Value.(*transportCacheEntry[K]).transport)
+		toClose = append(toClose, element.Value.(*transportCacheEntry[K]).retire())
 	}
 	c.order.Init()
 	c.items = make(map[K]*list.Element, c.capacity)

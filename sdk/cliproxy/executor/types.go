@@ -375,6 +375,8 @@ type RequestAfterAuthInterceptResponse struct {
 	Handled bool
 	// Terminate prevents the selected executor from receiving the request.
 	Terminate bool
+	// CredentialOnly rejects the selected credential for this request without changing its state.
+	CredentialOnly bool
 	// StatusCode is the downstream HTTP status used when Terminate is true.
 	StatusCode int
 	// ResponseHeaders contains downstream response headers used when Terminate is true.
@@ -385,9 +387,10 @@ type RequestAfterAuthInterceptResponse struct {
 
 // RequestTerminatedError carries a plugin-defined downstream response without executing upstream.
 type RequestTerminatedError struct {
-	HTTPStatus int
-	Header     http.Header
-	Body       []byte
+	HTTPStatus     int
+	Header         http.Header
+	Body           []byte
+	CredentialOnly bool
 }
 
 func (e *RequestTerminatedError) Error() string {
@@ -425,10 +428,14 @@ func (e *RequestTerminatedError) IsRequestScoped() bool {
 
 // ExecutionDisposition reports that the plugin rejected the request before upstream dispatch.
 func (e *RequestTerminatedError) ExecutionDisposition() ExecutionDisposition {
+	retry := RetryDirectiveNoRetry
+	if e != nil && e.CredentialOnly {
+		retry = RetryDirectiveNextAuth
+	}
 	return ExecutionDisposition{
 		DispatchPhase:  DispatchPhaseNotSent,
 		Outcome:        ExecutionOutcomeRejectedBeforeProcessing,
-		RetryDirective: RetryDirectiveNoRetry,
+		RetryDirective: retry,
 		EffectScope:    StateEffectScopeRequest,
 	}
 }

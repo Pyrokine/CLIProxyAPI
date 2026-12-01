@@ -1,13 +1,16 @@
 package auth
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"regexp"
+	"slices"
 	"strings"
 
 	internalconfig "github.com/Pyrokine/CLIProxyAPI/v6/internal/config"
 	cliproxyexecutor "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/executor"
+	coreusage "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/usage"
 )
 
 const (
@@ -33,7 +36,18 @@ func (e requestStopError) IsRequestStop() bool {
 
 type requestRuleDispositionError struct {
 	error
-	disposition cliproxyexecutor.ExecutionDisposition
+	disposition   cliproxyexecutor.ExecutionDisposition
+	forceCooldown bool
+}
+
+func (e *requestRuleDispositionError) UsageFailureCode() string {
+	if e == nil {
+		return ""
+	}
+	if e.forceCooldown {
+		return coreusage.FailureForceCooldownCode
+	}
+	return coreusage.FailureRequestScopedCode
 }
 
 //goland:noinspection GoUnnecessarilyExportedIdentifiers
@@ -213,16 +227,51 @@ func extractRequestScopedErrorBody(err error) string {
 	return err.Error()
 }
 
+type attemptRequestScopedRulesKey struct{}
+
+func (m *Manager) withAttemptRequestScopedRules(ctx context.Context, auth *Auth) context.Context {
+	rules := slices.Clone(extractRequestScopedErrorRules(auth, m.runtimeConfigSnapshot()))
+	for i := range rules {
+		rules[i].Match = slices.Clone(rules[i].Match)
+		rules[i].MatchRegexr = slices.Clone(rules[i].MatchRegexr)
+	}
+	return context.WithValue(ctx, attemptRequestScopedRulesKey{}, rules)
+}
+
+func attemptRequestScopedRules(ctx context.Context) ([]internalconfig.RequestScopedErrorRule, bool) {
+	if ctx == nil {
+		return nil, false
+	}
+	rules, ok := ctx.Value(attemptRequestScopedRulesKey{}).([]internalconfig.RequestScopedErrorRule)
+	return rules, ok
+}
+
+// UsageFailureCodeForAttempt uses the rule snapshot used by the selected attempt.
+func UsageFailureCodeForAttempt(ctx context.Context, err error) string {
+	code := coreusage.FailureCodeFromError(err)
+	if code == coreusage.FailureStreamTruncatedCode {
+		return code
+	}
+	rules, _ := attemptRequestScopedRules(ctx)
+	switch action, _ := matchRequestScopedErrorRules(rules, err); action {
+	case RequestScopedActionStopAndCooldown, RequestScopedActionContinueAndCooldown:
+		return coreusage.FailureForceCooldownCode
+	case RequestScopedActionStop, RequestScopedActionContinue:
+		return coreusage.FailureRequestScopedCode
+	}
+	return code
+}
+
 func matchRequestScopedErrorAction(
 	auth *Auth,
 	err error,
 	cfg *internalconfig.Config,
 ) (string, bool) {
-	if err == nil {
-		return "", false
-	}
-	rules := extractRequestScopedErrorRules(auth, cfg)
-	if len(rules) == 0 {
+	return matchRequestScopedErrorRules(extractRequestScopedErrorRules(auth, cfg), err)
+}
+
+func matchRequestScopedErrorRules(rules []internalconfig.RequestScopedErrorRule, err error) (string, bool) {
+	if err == nil || len(rules) == 0 {
 		return "", false
 	}
 	statusCode := statusCodeFromError(err)
@@ -267,6 +316,7 @@ func matchRequestScopedErrorAction(
 }
 
 func (m *Manager) applyRequestScopedErrorRule(
+	ctx context.Context,
 	auth *Auth,
 	err error,
 	result *Result,
@@ -275,7 +325,13 @@ func (m *Manager) applyRequestScopedErrorRule(
 	if err == nil || result == nil || result.Error == nil {
 		return decision
 	}
-	action, matched := matchRequestScopedErrorAction(auth, err, m.runtimeConfigSnapshot())
+	var action string
+	var matched bool
+	if rules, captured := attemptRequestScopedRules(ctx); captured {
+		action, matched = matchRequestScopedErrorRules(rules, err)
+	} else {
+		action, matched = matchRequestScopedErrorAction(auth, err, m.runtimeConfigSnapshot())
+	}
 	if !matched {
 		return decision
 	}
@@ -285,6 +341,16 @@ func (m *Manager) applyRequestScopedErrorRule(
 		action == RequestScopedActionContinueAndCooldown
 	continueFallback := action == RequestScopedActionContinue ||
 		action == RequestScopedActionContinueAndCooldown
+	reportedErr := err
+	// Skip the bootstrap wrapper's derived disposition, but keep any outer error's explicit disposition.
+	if bootstrap, ok := reportedErr.(*streamBootstrapError); ok {
+		reportedErr = bootstrap.Unwrap()
+	}
+	var reported cliproxyexecutor.ExecutionDispositionError
+	if continueFallback && errors.As(reportedErr, &reported) && reported != nil &&
+		reported.ExecutionDisposition().RetryDirective == cliproxyexecutor.RetryDirectiveNoRetry {
+		continueFallback = false
+	}
 	if forceCooldown {
 		disposition = forceCooldownDisposition(auth, result.Model, disposition)
 	} else {
@@ -309,13 +375,12 @@ func (m *Manager) applyRequestScopedErrorRule(
 	if forceCooldown && result.Error != nil {
 		result.Error.Code = ErrorCodeForceCooldown
 	}
-	adaptedErr := &requestRuleDispositionError{error: err, disposition: disposition}
+	adaptedErr := &requestRuleDispositionError{error: err, disposition: disposition, forceCooldown: forceCooldown}
 	decision = requestScopedActionDecision{
 		action:  action,
 		matched: true,
-		stop: action == RequestScopedActionStop ||
-			action == RequestScopedActionStopAndCooldown,
-		err: adaptedErr,
+		stop:    !continueFallback,
+		err:     adaptedErr,
 	}
 	return decision
 }

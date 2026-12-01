@@ -2,11 +2,13 @@ package auth
 
 import (
 	"context"
+	"maps"
 	"testing"
 )
 
 type metadataSetterStorage struct {
 	Cookie   string `json:"cookie"`
+	Portal   string `json:"portal,omitempty"`
 	metadata map[string]any
 }
 
@@ -119,6 +121,43 @@ func TestMergeExistingAuthMetadataKeepsExplicitDisabledState(t *testing.T) {
 			target.Disabled,
 			target.Status,
 			target.Metadata,
+		)
+	}
+}
+
+func TestMergeExistingAuthMetadataKeepsNewPortalAttribution(t *testing.T) {
+	existing := map[string]any{"portal": "previous", "OAUTH_PROVIDER": "previous", "note": "keep"}
+	for _, tc := range []struct {
+		name     string
+		metadata map[string]any
+		storage  string
+		want     map[string]any
+	}{
+		{name: "unspecified", want: existing},
+		{
+			name: "explicit provider", metadata: map[string]any{"oauth_provider": "next"},
+			want: map[string]any{"oauth_provider": "next", "note": "keep"},
+		},
+		{
+			name: "explicit portal clear", metadata: map[string]any{"portal": nil},
+			want: map[string]any{"portal": nil, "note": "keep"},
+		},
+		{name: "storage authority", storage: "next", want: map[string]any{"note": "keep"}},
+	} {
+		t.Run(
+			tc.name, func(t *testing.T) {
+				storage := &metadataSetterStorage{Portal: tc.storage}
+				target := &Auth{Storage: storage, Metadata: tc.metadata}
+				if err := MergeExistingAuthMetadata(target, existing); err != nil {
+					t.Fatal(err)
+				}
+				if !maps.Equal(target.Metadata, tc.want) || !maps.Equal(storage.metadata, tc.want) {
+					t.Fatalf(
+						"portal attribution = %v, storage metadata = %v; want %v", target.Metadata, storage.metadata,
+						tc.want,
+					)
+				}
+			},
 		)
 	}
 }

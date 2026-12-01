@@ -185,3 +185,47 @@ func requestModelName(rawJSON []byte) string {
 	}
 	return ""
 }
+
+// ClaudeMaxTokensRaw preserves integer token limits without a float conversion.
+func ClaudeMaxTokensRaw(value gjson.Result) string {
+	if value.Type == gjson.Number && !strings.ContainsAny(value.Raw, ".eE") {
+		return value.Raw
+	}
+	return ""
+}
+
+// CodexOutputTokenLimit returns the first positive integer limit without rounding it.
+func CodexOutputTokenLimit(values ...gjson.Result) string {
+	for _, value := range values {
+		raw := value.Raw
+		if value.Type == gjson.Number && len(raw) != 0 && raw[0] >= '1' && raw[0] <= '9' && strings.Trim(
+			raw, "0123456789",
+		) == "" {
+			return raw
+		}
+	}
+	return ""
+}
+
+// ClaudeStopSequences retains the order and text of valid sequence values.
+func ClaudeStopSequences(input gjson.Result) []string {
+	var result []string
+	if input.IsArray() {
+		for _, value := range input.Array() {
+			if value.Type == gjson.String && value.String() != "" {
+				result = append(result, value.String())
+			}
+		}
+	}
+	return result
+}
+
+// ClaudeOutputJSONSchema selects the schema from a native JSON output format.
+func ClaudeOutputJSONSchema(format gjson.Result) gjson.Result {
+	if format.IsObject() && strings.EqualFold(strings.TrimSpace(format.Get("type").String()), "json_schema") {
+		if schema := format.Get("schema"); schema.IsObject() {
+			return schema
+		}
+	}
+	return gjson.Result{}
+}

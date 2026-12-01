@@ -2,8 +2,6 @@ package cache
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"net/http"
 	"strings"
 	"sync"
@@ -23,9 +21,6 @@ const (
 	// signatureCacheTTL is how long signatures are valid
 	signatureCacheTTL = 3 * time.Hour
 
-	// signatureTextHashLen is the length of the hash key (16 hex chars = 64-bit key space)
-	signatureTextHashLen = 16
-
 	// minValidSignatureLen is the minimum length for a signature to be considered valid
 	minValidSignatureLen = 50
 
@@ -33,8 +28,50 @@ const (
 	cleanupInterval = 10 * time.Minute
 )
 
-// signatureCache stores signatures by model group -> textHash -> SignatureEntry
+// signatureCache stores signatures by service, credential and model group.
 var signatureCache sync.Map
+
+type signatureCacheScopeKey struct{}
+
+type signatureCacheScope struct {
+	identity string
+	readOnly bool
+}
+
+// WithSignatureCacheScope binds cache operations to a selected credential and caller.
+// An empty identity disables caching for the request without consulting legacy entries.
+func WithSignatureCacheScope(ctx context.Context, identity string, readOnly bool) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, signatureCacheScopeKey{}, signatureCacheScope{identity: identity, readOnly: readOnly})
+}
+
+// RequireSignatureCacheScope keeps Antigravity callers without a selected scope out of the legacy cache.
+func RequireSignatureCacheScope(ctx context.Context) context.Context {
+	if ctx != nil {
+		if _, ok := ctx.Value(signatureCacheScopeKey{}).(signatureCacheScope); ok {
+			return ctx
+		}
+	}
+	return WithSignatureCacheScope(ctx, "", false)
+}
+
+type signatureGroupKey struct {
+	model, service, credential string
+}
+
+func signatureCacheKey(ctx context.Context, modelName string) (signatureGroupKey, bool, bool) {
+	key := signatureGroupKey{model: GetModelGroup(modelName)}
+	if service, ok := home.ClientScopeFromContext(ctx); ok {
+		key.service = service.ID
+	}
+	if scope, ok := ctx.Value(signatureCacheScopeKey{}).(signatureCacheScope); ok {
+		key.credential = scope.identity
+		return key, scope.identity != "" && (key.model == "claude" || key.model == "gemini"), scope.readOnly
+	}
+	return key, true, false
+}
 
 // cacheCleanupOnce ensures the background cleanup goroutine starts only once
 var cacheCleanupOnce sync.Once
@@ -45,14 +82,8 @@ type groupCache struct {
 	entries map[string]signatureEntry
 }
 
-// hashText creates a stable, Unicode-safe key from text content
-func hashText(text string) string {
-	h := sha256.Sum256([]byte(text))
-	return hex.EncodeToString(h[:])[:signatureTextHashLen]
-}
-
 // getOrCreateGroupCache gets or creates a cache bucket for a model group
-func getOrCreateGroupCache(groupKey string) *groupCache {
+func getOrCreateGroupCache(groupKey signatureGroupKey) *groupCache {
 	// Start background cleanup on first access
 	cacheCleanupOnce.Do(startCacheCleanup)
 
@@ -89,12 +120,10 @@ func purgeExpiredCaches() {
 					delete(sc.entries, k)
 				}
 			}
-			isEmpty := len(sc.entries) == 0
-			sc.mu.Unlock()
-			// Remove cache bucket if empty
-			if isEmpty {
-				signatureCache.Delete(key)
+			if len(sc.entries) == 0 {
+				signatureCache.CompareAndDelete(key, sc)
 			}
+			sc.mu.Unlock()
 			return true
 		},
 	)
@@ -121,6 +150,10 @@ func CacheSignatureBestEffort(ctx context.Context, modelName, text, signature st
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	group, usable, readOnly := signatureCacheKey(ctx, modelName)
+	if !usable || readOnly {
+		return false
+	}
 	client, homeMode, err := home.KVClientFromContext(ctx)
 	if homeMode {
 		if err != nil {
@@ -128,8 +161,7 @@ func CacheSignatureBestEffort(ctx context.Context, modelName, text, signature st
 			return false
 		}
 		written, err := client.KVSet(
-			ctx, signatureKVKey(modelName, text), []byte(signature),
-			home.KVSetOptions{EX: signatureCacheTTL},
+			ctx, group.homeKey(text), []byte(signature), home.KVSetOptions{EX: signatureCacheTTL},
 		)
 		if err != nil {
 			log.Errorf("home kv best-effort signature set failed prefix=cpa:signature:*: %v", err)
@@ -141,17 +173,17 @@ func CacheSignatureBestEffort(ctx context.Context, modelName, text, signature st
 		return written
 	}
 
-	groupKey := signatureLocalGroupKey(ctx, GetModelGroup(modelName))
-	textHash := hashText(text)
-	sc := getOrCreateGroupCache(groupKey)
-	sc.mu.Lock()
-	defer sc.mu.Unlock()
-
-	sc.entries[textHash] = signatureEntry{
-		Signature: signature,
-		Timestamp: time.Now(),
+	textHash := home.HashKeyPart(text)
+	for {
+		sc := getOrCreateGroupCache(group)
+		sc.mu.Lock()
+		if current, _ := signatureCache.Load(group); current == sc {
+			sc.entries[textHash] = signatureEntry{Signature: strings.Clone(signature), Timestamp: time.Now()}
+			sc.mu.Unlock()
+			return true
+		}
+		sc.mu.Unlock()
 	}
-	return true
 }
 
 // GetCachedSignature retrieves a cached signature for a given model group and text.
@@ -177,23 +209,23 @@ func (signatureKVError) IsRequestScoped() bool { return true }
 
 // GetCachedSignatureRequired 读取签名并延长有效期，Home 错误继续返回调用方
 func GetCachedSignatureRequired(ctx context.Context, modelName, text string) (string, error) {
-	groupKey := GetModelGroup(modelName)
-	missing := ""
-	if groupKey == "gemini" {
-		missing = "skip_thought_signature_validator"
-	}
-	if text == "" {
-		return missing, nil
-	}
 	if ctx == nil {
 		ctx = context.Background()
+	}
+	group, usable, readOnly := signatureCacheKey(ctx, modelName)
+	missing := ""
+	if group.model == "gemini" {
+		missing = "skip_thought_signature_validator"
+	}
+	if text == "" || !usable {
+		return missing, nil
 	}
 	client, homeMode, err := home.KVClientFromContext(ctx)
 	if homeMode {
 		if err != nil {
 			return "", signatureKVError{cause: err}
 		}
-		key := signatureKVKey(modelName, text)
+		key := group.homeKey(text)
 		raw, found, err := client.KVGet(ctx, key)
 		if err != nil {
 			return "", signatureKVError{cause: err}
@@ -201,36 +233,37 @@ func GetCachedSignatureRequired(ctx context.Context, modelName, text string) (st
 		if !found {
 			return missing, nil
 		}
-		if _, err := client.KVExpire(ctx, key, signatureCacheTTL); err != nil {
-			return "", signatureKVError{cause: err}
+		if !readOnly {
+			if _, err := client.KVExpire(ctx, key, signatureCacheTTL); err != nil {
+				return "", signatureKVError{cause: err}
+			}
 		}
 		return string(raw), nil
 	}
-	val, ok := signatureCache.Load(signatureLocalGroupKey(ctx, groupKey))
+	val, ok := signatureCache.Load(group)
 	if !ok {
 		return missing, nil
 	}
 	sc := val.(*groupCache)
 
-	textHash := hashText(text)
-	now := time.Now()
+	textHash := home.HashKeyPart(text)
 	sc.mu.Lock()
+	defer sc.mu.Unlock()
 	entry, exists := sc.entries[textHash]
 	if !exists {
-		sc.mu.Unlock()
 		return missing, nil
 	}
+	now := time.Now()
 	if now.Sub(entry.Timestamp) > signatureCacheTTL {
-		delete(sc.entries, textHash)
-		sc.mu.Unlock()
+		if !readOnly {
+			delete(sc.entries, textHash)
+		}
 		return missing, nil
 	}
-
-	// Refresh TTL on access (sliding expiration).
-	entry.Timestamp = now
-	sc.entries[textHash] = entry
-	sc.mu.Unlock()
-
+	if !readOnly {
+		entry.Timestamp = now
+		sc.entries[textHash] = entry
+	}
 	return entry.Signature, nil
 }
 
@@ -248,7 +281,7 @@ func ClearSignatureCache(modelName string) {
 	groupKey := GetModelGroup(modelName)
 	signatureCache.Range(
 		func(key, _ any) bool {
-			if name := key.(string); name == groupKey || strings.HasSuffix(name, "\x00"+groupKey) {
+			if key.(signatureGroupKey).model == groupKey {
 				signatureCache.Delete(key)
 			}
 			return true
@@ -264,32 +297,41 @@ func DeleteCachedSignatureRequired(ctx context.Context, modelName, text string) 
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	group, usable, readOnly := signatureCacheKey(ctx, modelName)
+	if !usable || readOnly {
+		return nil
+	}
 	client, homeMode, err := home.KVClientFromContext(ctx)
 	if homeMode {
 		if err != nil {
 			return err
 		}
-		_, err := client.KVDel(ctx, signatureKVKey(modelName, text))
+		_, err := client.KVDel(ctx, group.homeKey(text))
 		return err
 	}
-	if value, ok := signatureCache.Load(signatureLocalGroupKey(ctx, GetModelGroup(modelName))); ok {
+	if value, ok := signatureCache.Load(group); ok {
 		sc := value.(*groupCache)
 		sc.mu.Lock()
-		delete(sc.entries, hashText(text))
+		delete(sc.entries, home.HashKeyPart(text))
+		if len(sc.entries) == 0 {
+			signatureCache.CompareAndDelete(group, sc)
+		}
 		sc.mu.Unlock()
 	}
 	return nil
 }
 
-func signatureKVKey(modelName, text string) string {
-	return "cpa:signature:" + GetModelGroup(modelName) + ":" + home.HashKeyPart(text)
-}
-
-func signatureLocalGroupKey(ctx context.Context, group string) string {
-	if scope, ok := home.ClientScopeFromContext(ctx); ok {
-		return scope.ID + "\x00" + group
+func (group signatureGroupKey) homeKey(text string) string {
+	if group.credential == "" {
+		return "cpa:signature:" + group.model + ":" + home.HashKeyPart(text)
 	}
-	return group
+	return "cpa:signature-scope:" + home.HashKeyPart(
+		group.service,
+	) + ":" + home.HashKeyPart(
+		group.credential,
+	) + ":" + group.model + ":" + home.HashKeyPart(
+		text,
+	)
 }
 
 // hasValidSignature checks if a signature is valid (non-empty and long enough)
@@ -299,12 +341,11 @@ func hasValidSignature(modelName, signature string) bool {
 }
 
 func GetModelGroup(modelName string) string {
-	if strings.Contains(modelName, "gpt") {
-		return "gpt"
-	} else if strings.Contains(modelName, "claude") {
-		return "claude"
-	} else if strings.Contains(modelName, "gemini") {
-		return "gemini"
+	normalized := strings.ToLower(strings.TrimSpace(modelName))
+	for _, family := range []string{"gpt", "claude", "gemini"} {
+		if normalized == family || strings.HasPrefix(normalized, family+"-") {
+			return family
+		}
 	}
 	return modelName
 }

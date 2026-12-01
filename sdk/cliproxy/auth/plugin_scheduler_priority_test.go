@@ -11,9 +11,10 @@ import (
 )
 
 type priorityPluginScheduler struct {
-	across   bool
-	response pluginapi.SchedulerPickResponse
-	selected [][]pluginapi.SchedulerAuthCandidate
+	across       bool
+	response     pluginapi.SchedulerPickResponse
+	selected     [][]pluginapi.SchedulerAuthCandidate
+	selectionIDs []string
 }
 
 func (s *priorityPluginScheduler) SchedulerWantsAcrossPriorities() bool {
@@ -25,6 +26,8 @@ func (s *priorityPluginScheduler) PickAuth(
 	req pluginapi.SchedulerPickRequest,
 ) (pluginapi.SchedulerPickResponse, bool, error) {
 	s.selected = append(s.selected, req.Candidates)
+	selectionID, _ := req.Options.Metadata[pluginapi.SelectionIDMetadataKey].(string)
+	s.selectionIDs = append(s.selectionIDs, selectionID)
 	return s.response, s.response.Handled, nil
 }
 

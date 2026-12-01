@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/url"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -533,7 +534,7 @@ func TestSchedulerPickResponseAcceptsLegacyAndSnakeCase(t *testing.T) {
 		if err := json.Unmarshal([]byte(tc.payload), &response); err != nil {
 			t.Fatalf("decode scheduler response: %v", err)
 		}
-		if response != tc.want {
+		if !reflect.DeepEqual(response, tc.want) {
 			t.Fatalf("scheduler response = %#v, want %#v", response, tc.want)
 		}
 	}
@@ -549,7 +550,7 @@ func TestSchedulerPickResponseAcceptsLegacyAndSnakeCase(t *testing.T) {
 	); err != nil {
 		t.Fatalf("decode explicit false: %v", err)
 	}
-	if response != (SchedulerPickResponse{}) {
+	if !reflect.DeepEqual(response, SchedulerPickResponse{}) {
 		t.Fatalf("explicit false and empty values did not overwrite prior decision: %#v", response)
 	}
 
@@ -561,7 +562,7 @@ func TestSchedulerPickResponseAcceptsLegacyAndSnakeCase(t *testing.T) {
 	if err := json.Unmarshal([]byte(`{"reject":true}`), &response); err != nil {
 		t.Fatalf("decode partial decision: %v", err)
 	}
-	if response != want {
+	if !reflect.DeepEqual(response, want) {
 		t.Fatalf("omitted fields changed: %#v, want %#v", response, want)
 	}
 }

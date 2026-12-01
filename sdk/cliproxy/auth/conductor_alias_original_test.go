@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 
@@ -326,6 +327,7 @@ func TestOriginalManagerExecute_ModelAliasRequestBlockedWhenTargetModelInQuotaCo
 		provider     = "antigravity"
 		requestModel = "gemini-3.6-flash"
 		targetModel  = "gemini-3.6-flash-high"
+		otherModel   = "GEMINI-3.6-FLASH-HIGH"
 	)
 
 	manager := NewManager(nil, &RoundRobinSelector{}, nil)
@@ -372,33 +374,31 @@ func TestOriginalManagerExecute_ModelAliasRequestBlockedWhenTargetModelInQuotaCo
 
 	reg := registry.GetGlobalRegistry()
 	reg.RegisterClient(
-		auth.ID, provider, []*registry.ModelInfo{
-			{ID: requestModel},
-			{ID: targetModel},
-		},
+		auth.ID, provider, []*registry.ModelInfo{{ID: requestModel}, {ID: targetModel}, {ID: otherModel}},
 	)
-	t.Cleanup(
-		func() {
-			reg.UnregisterClient(auth.ID)
-		},
-	)
+	t.Cleanup(func() { reg.UnregisterClient(auth.ID) })
 	manager.RefreshSchedulerEntry(auth.ID)
 
-	_, errExecute := manager.Execute(
-		context.Background(),
-		[]string{provider},
-		cliproxyexecutor.Request{Model: requestModel},
-		cliproxyexecutor.Options{},
+	for _, model := range []string{requestModel, strings.ToUpper(requestModel), targetModel} {
+		_, errExecute := manager.Execute(
+			t.Context(), []string{provider}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{},
+		)
+		var cooldownErr *modelCooldownError
+		if !errors.As(errExecute, &cooldownErr) || cooldownErr.model != model {
+			t.Fatalf("Execute(%q) = %v, want cooldown for the same request model", model, errExecute)
+		}
+	}
+	response, err := manager.Execute(
+		t.Context(), []string{provider}, cliproxyexecutor.Request{Model: otherModel}, cliproxyexecutor.Options{},
 	)
-	if errExecute == nil {
-		t.Fatal("Execute() error = nil, want cooldown error")
+	if err != nil {
+		t.Fatalf("execute separately registered model %q: %v", otherModel, err)
 	}
-	var cooldownErr *modelCooldownError
-	if !errors.As(errExecute, &cooldownErr) {
-		t.Fatalf("Execute() error = %T (%v), want *modelCooldownError", errExecute, errExecute)
-	}
-	if cooldownErr.model != requestModel {
-		t.Fatalf("cooldown model = %q, want %q", cooldownErr.model, requestModel)
+	if string(response.Payload) != otherModel || len(executor.attempts) != 1 {
+		t.Fatalf(
+			"separately registered model %q: payload %s, attempts %v",
+			otherModel, response.Payload, executor.attempts,
+		)
 	}
 }
 

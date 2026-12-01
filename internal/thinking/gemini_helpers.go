@@ -1,6 +1,8 @@
 package thinking
 
 import (
+	"strings"
+
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
 )
@@ -113,4 +115,43 @@ func ValidateGeminiPreconditions(body []byte, config Config) ([]byte, bool) {
 		body = []byte(`{}`)
 	}
 	return body, true
+}
+
+// ApplyGoogleChatThinkingFallback maps Google-specific Chat fields to the selected Gemini wire.
+func ApplyGoogleChatThinkingFallback(out, source []byte, prefix string) []byte {
+	if effort := gjson.GetBytes(
+		source, "reasoning_effort",
+	); effort.Type == gjson.String && strings.TrimSpace(effort.String()) != "" {
+		return out
+	}
+	for _, suffix := range []string{"thinkingLevel", "thinking_level", "thinkingBudget", "thinking_budget"} {
+		if gjson.GetBytes(out, prefix+"."+suffix).Exists() {
+			return out
+		}
+	}
+	for _, parent := range []string{
+		"generationConfig", "generation_config", "extra_body.google", "extra_body.extra_body.google",
+	} {
+		for _, name := range []string{"thinkingConfig", "thinking_config"} {
+			config := gjson.GetBytes(source, parent+"."+name)
+			if !config.IsObject() {
+				continue
+			}
+			for _, key := range []string{"thinkingLevel", "thinking_level"} {
+				if level := config.Get(key); level.Type == gjson.String && strings.TrimSpace(level.String()) != "" {
+					out, _ = sjson.SetBytes(
+						out, prefix+".thinkingLevel", strings.ToLower(strings.TrimSpace(level.String())),
+					)
+					return out
+				}
+			}
+			for _, key := range []string{"thinkingBudget", "thinking_budget"} {
+				if budget := config.Get(key); budget.Type == gjson.Number && !strings.ContainsAny(budget.Raw, ".eE") {
+					out, _ = sjson.SetRawBytes(out, prefix+".thinkingBudget", []byte(budget.Raw))
+					return out
+				}
+			}
+		}
+	}
+	return out
 }

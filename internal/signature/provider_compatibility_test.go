@@ -484,3 +484,42 @@ func normalizedGeminiSignatureHistory(turns, totalPayloadBytes int) []byte {
 	builder.WriteString(`]}`)
 	return []byte(builder.String())
 }
+
+func TestGeminiSanitizerDropsEmptyInstructionAndResultSignatureAlias(t *testing.T) {
+	body := []byte(
+		(`{"model":"test-model","request":{"systemInstruction":{"parts":[{},{}]},"system_instruction":{` +
+			`"role":"user","parts":[{}, {"text":"keep"}]},"contents":[{"role":"user","parts":[{"function_response":{` +
+			`"name":"lookup","response":{"result":"ok"},"thought_signature":"invalid"}}]}]}}`),
+	)
+	if err := validateGeminiThoughtSignatures(body, false); err == nil {
+		t.Fatal("strict validator accepted a nested signature on a tool result")
+	}
+	out := SanitizeGeminiRequestThoughtSignatures(body, "request.contents")
+	if gjson.GetBytes(out, "request.systemInstruction").Exists() ||
+		gjson.GetBytes(out, "request.system_instruction.role").String() != "user" ||
+		gjson.GetBytes(out, "request.system_instruction.parts.0.text").String() != "keep" ||
+		gjson.GetBytes(out, "request.contents.0.parts.0.function_response.thought_signature").Exists() ||
+		gjson.GetBytes(out, "request.contents.0.parts.0.function_response.response.result").String() != "ok" {
+		t.Fatalf("system instruction or tool result changed: %s", out)
+	}
+}
+
+func TestGeminiSanitizerPreservesRealSystemPartsAndDropsToolResultSignature(t *testing.T) {
+	payload := []byte(
+		(`{"request":{"systemInstruction":{"parts":[{},{"text":"keep"},{"inlineData":{"mimeType":"image/png",` +
+			`"data":"YQ=="}},{}]},"contents":[{"role":"user","parts":[{"function_response":{"name":"lookup",` +
+			`"response":{"result":"ok"}},"thought_signature":"invalid"}]}]}}`),
+	)
+	if err := validateGeminiThoughtSignatures(payload, false); err == nil {
+		t.Fatal("validator accepted a signature on a tool response")
+	}
+	out := SanitizeGeminiRequestThoughtSignatures(payload, "request.contents")
+	if gjson.GetBytes(out, "request.contents.0.parts.0.thought_signature").Exists() || gjson.GetBytes(
+		out, "request.contents.0.parts.0.function_response.response.result",
+	).String() != "ok" ||
+		gjson.GetBytes(out, "request.systemInstruction.parts.#").Int() != 2 || gjson.GetBytes(
+		out, "request.systemInstruction.parts.0.text",
+	).String() != "keep" || !gjson.GetBytes(out, "request.systemInstruction.parts.1.inlineData").Exists() {
+		t.Fatalf("incorrect cleanup: %s", out)
+	}
+}

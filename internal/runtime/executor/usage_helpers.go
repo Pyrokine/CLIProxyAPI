@@ -850,7 +850,7 @@ func (r *usageReporter) publishFailureWithDetail(ctx context.Context, detail usa
 	} else {
 		ctx = context.WithoutCancel(ctx)
 	}
-	r.publishWithOutcome(ctx, detail, true, failFromErrors(errs...))
+	r.publishWithOutcome(ctx, detail, true, failFromErrors(ctx, errs...))
 }
 
 func (r *usageReporter) trackFailure(ctx context.Context, errPtr *error) {
@@ -873,7 +873,7 @@ func (r *usageReporter) publishWithOutcome(ctx context.Context, detail usage.Det
 				if errContext := scannerOrContextError(ctx, nil); errContext != nil {
 					detail = usage.Detail{}
 					failed = true
-					fail = failFromErrors(errContext)
+					fail = failFromErrors(ctx, errContext)
 					publishCtx = context.WithoutCancel(ctx)
 				}
 			}
@@ -935,7 +935,7 @@ func (r *usageReporter) ensurePublished(ctx context.Context) {
 			publishCtx := ctx
 			if errContext := scannerOrContextError(ctx, nil); errContext != nil {
 				failed = true
-				fail = failFromErrors(errContext)
+				fail = failFromErrors(ctx, errContext)
 				publishCtx = context.WithoutCancel(ctx)
 			}
 			responseModel, expectedModel := r.responseModelSnapshot()
@@ -1105,7 +1105,7 @@ func (r *usageReporter) latency() time.Duration {
 	return latency
 }
 
-func failFromErrors(errs ...error) usage.Failure {
+func failFromErrors(ctx context.Context, errs ...error) usage.Failure {
 	for _, err := range errs {
 		if err == nil {
 			continue
@@ -1117,6 +1117,7 @@ func failFromErrors(errs ...error) usage.Failure {
 		return usage.Failure{
 			StatusCode: clienterror.HTTPStatusFromError(err),
 			Body:       body,
+			Code:       cliproxyauth.UsageFailureCodeForAttempt(ctx, err),
 		}
 	}
 	return usage.Failure{}

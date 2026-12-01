@@ -65,6 +65,11 @@ func TestRegistryTranslateTokenCountReturnsBytes(t *testing.T) {
 		},
 	)
 
+	if !registry.HasTokenCountResponseTransformer(FormatOpenAI, FormatGemini) ||
+		registry.HasTokenCountResponseTransformer(FormatGemini, FormatOpenAI) ||
+		registry.HasNonStreamResponseTransformer(FormatOpenAI, FormatGemini) {
+		t.Fatal("token count capability must follow the registered format pair and remain separate from non-stream")
+	}
 	got := registry.TranslateTokenCount(
 		context.Background(), FormatGemini, FormatOpenAI, 7, []byte(`{"fallback":true}`),
 	)

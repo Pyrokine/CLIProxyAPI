@@ -5,9 +5,12 @@ import (
 	"errors"
 	"net/http"
 	"net/url"
+	"slices"
 	"testing"
+	"time"
 
 	internalconfig "github.com/Pyrokine/CLIProxyAPI/v6/internal/config"
+	"github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/executionregistry"
 	cliproxyexecutor "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/executor"
 )
 
@@ -78,6 +81,117 @@ func TestApplyRequestAfterAuthInterceptorReturnsTerminationBeforeHandledRequest(
 		terminated.ResponseHeaders().Get("X-Policy") != "blocked" ||
 		string(terminated.ResponseBody()) != `{"error":"blocked"}` {
 		t.Fatalf("termination response = %#v", terminated)
+	}
+}
+
+func TestCredentialOnlyInterceptionSelectsAlternateBeforeDispatch(t *testing.T) {
+	const provider, model = "home-retry-contract", "refusal-test-model"
+	const refused, available = "home-retry-a", "home-retry-b"
+	for _, mode := range []string{"local", "home"} {
+		for _, kind := range []string{"execute", "count", "stream"} {
+			for _, scenario := range []string{"alternate", "exhausted", "pinned", "whole request"} {
+				t.Run(
+					mode+"/"+kind+"/"+scenario, func(t *testing.T) {
+						hook := &resultCaptureHook{}
+						manager := NewManager(nil, &FillFirstSelector{}, hook)
+						executor := &retryContractHomeExecutor{}
+						manager.RegisterExecutor(executor)
+						manager.SetRetryConfig(0, time.Second, 2)
+						executions := executionregistry.New()
+						dispatcher := &retryContractHomeDispatcher{authIDs: []string{refused, available}}
+						if mode == "home" {
+							manager.SetConfig(&internalconfig.Config{Home: internalconfig.HomeConfig{Enabled: true}})
+							manager.PublishHomeDispatch(dispatcher, executions, 1)
+						} else {
+							for _, id := range dispatcher.authIDs {
+								if _, err := manager.Register(
+									WithSkipPersist(t.Context()), &Auth{ID: id, Provider: provider},
+								); err != nil {
+									t.Fatal(err)
+								}
+							}
+							registerSchedulerModels(t, provider, model, dispatcher.authIDs...)
+						}
+						var attempts []string
+						opts := cliproxyexecutor.Options{
+							RequestAfterAuthInterceptor: func(
+								_ context.Context,
+								in cliproxyexecutor.RequestAfterAuthInterceptRequest,
+							) cliproxyexecutor.RequestAfterAuthInterceptResponse {
+								attempts = append(attempts, in.AuthID)
+								if in.AuthID == available && scenario != "exhausted" {
+									return cliproxyexecutor.RequestAfterAuthInterceptResponse{}
+								}
+								return cliproxyexecutor.RequestAfterAuthInterceptResponse{
+									Terminate: true, CredentialOnly: scenario != "whole request",
+									StatusCode:      http.StatusForbidden,
+									ResponseHeaders: http.Header{"X-Policy": {in.AuthID}},
+									ResponseBody:    []byte("local policy refusal"),
+								}
+							},
+						}
+						if scenario == "pinned" {
+							opts.Metadata = map[string]any{cliproxyexecutor.PinnedAuthMetadataKey: refused}
+						}
+						request := cliproxyexecutor.Request{Model: model}
+						var err error
+						switch kind {
+						case "execute":
+							_, err = manager.Execute(t.Context(), []string{provider}, request, opts)
+						case "count":
+							_, err = manager.ExecuteCount(t.Context(), []string{provider}, request, opts)
+						case "stream":
+							var result *cliproxyexecutor.StreamResult
+							result, err = manager.ExecuteStream(t.Context(), []string{provider}, request, opts)
+							if err == nil {
+								readOpenAICompatStreamPayload(t, result)
+							}
+						}
+						if scenario == "alternate" {
+							if err != nil || !slices.Equal(executor.Calls(), []string{available}) {
+								t.Fatalf("dispatches = %v, error = %v", executor.Calls(), err)
+							}
+						} else {
+							termination, ok := errors.AsType[*cliproxyexecutor.RequestTerminatedError](err)
+							want := refused
+							if scenario == "exhausted" {
+								want = available
+							}
+							if !ok ||
+								termination.ResponseHeaders().Get("X-Policy") != want || len(executor.Calls()) != 0 {
+								t.Fatalf(
+									"dispatches = %v; expected terminal interceptor response for %s, got %v",
+									executor.Calls(), want, err,
+								)
+							}
+						}
+						wantAttempts := []string{refused}
+						if scenario == "alternate" || scenario == "exhausted" {
+							wantAttempts = append(wantAttempts, available)
+						}
+						if !slices.Equal(attempts, wantAttempts) {
+							t.Fatalf("intercepted %v, want %v", attempts, wantAttempts)
+						}
+						for _, result := range hook.Results() {
+							if !result.Success || result.AuthID != available {
+								t.Fatalf("a refused credential was recorded: %+v", result)
+							}
+						}
+						if mode == "home" {
+							if active := executions.FreezeInFlight(time.Now()).Executions; len(active) != 0 {
+								t.Fatalf("Home leases remained active: %v", active)
+							}
+							if exclusions := dispatcher.Excluded(); len(wantAttempts) == 2 &&
+								(len(exclusions) < 2 || !slices.Contains(
+									exclusions[1], refused,
+								)) {
+								t.Fatalf("Home did not receive refused credential exclusion: %v", exclusions)
+							}
+						}
+					},
+				)
+			}
+		}
 	}
 }
 

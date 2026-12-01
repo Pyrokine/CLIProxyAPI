@@ -111,6 +111,8 @@ type ThinkingSupport struct {
 	ZeroAllowed bool `json:"zero_allowed,omitempty" yaml:"zero-allowed,omitempty"`
 	// DynamicAllowed indicates whether -1 is a valid value (dynamic thinking budget).
 	DynamicAllowed bool `json:"dynamic_allowed,omitempty" yaml:"dynamic-allowed,omitempty"`
+	// DisableType selects the native Claude thinking type for an explicit off request.
+	DisableType string `json:"disable_type,omitempty" yaml:"disable-type,omitempty"`
 	// Levels defines discrete reasoning effort levels (e.g., "low", "medium", "high").
 	// When set, the model uses level-based reasoning instead of token budgets.
 	Levels []string `json:"levels,omitempty" yaml:"levels,omitempty"`
@@ -150,12 +152,20 @@ type modelRegistration struct {
 	Count int
 	// LastUpdated tracks when this registration was last modified
 	LastUpdated time.Time
-	// QuotaExceededClients tracks which clients have exceeded quota for this model
-	QuotaExceededClients map[string]*time.Time
-	// Providers tracks available clients grouped by provider identifier
-	Providers map[string]int
-	// SuspendedClients tracks temporarily disabled clients keyed by client ID
-	SuspendedClients map[string]string
+	// QuotaExceededClients records each quota cooldown deadline.
+	QuotaExceededClients map[string]time.Time
+	// Providers tracks available clients grouped by provider identifier.
+	Providers        map[string]int
+	SuspendedClients map[string]modelSuspension
+}
+
+type modelSuspension struct {
+	reason string
+	until  time.Time
+}
+
+func (s modelSuspension) active(now time.Time) bool {
+	return s.until.IsZero() || s.until.After(now)
 }
 
 // ClientModelProjection describes the desired availability state for one client model.
@@ -163,6 +173,7 @@ type ClientModelProjection struct {
 	ModelID       string
 	Suspended     bool
 	SuspendReason string
+	SuspendUntil  time.Time
 	QuotaExceeded bool
 }
 
@@ -749,7 +760,7 @@ func (r *ModelRegistry) addModelRegistration(modelID, provider string, model *Mo
 		existing.LastUpdated = now
 		existing.Info = cloneModelInfo(model)
 		if existing.SuspendedClients == nil {
-			existing.SuspendedClients = make(map[string]string)
+			existing.SuspendedClients = make(map[string]modelSuspension)
 		}
 		if existing.InfoByProvider == nil {
 			existing.InfoByProvider = make(map[string]*ModelInfo)
@@ -770,8 +781,8 @@ func (r *ModelRegistry) addModelRegistration(modelID, provider string, model *Mo
 		InfoByProvider:       make(map[string]*ModelInfo),
 		Count:                1,
 		LastUpdated:          now,
-		QuotaExceededClients: make(map[string]*time.Time),
-		SuspendedClients:     make(map[string]string),
+		QuotaExceededClients: make(map[string]time.Time),
+		SuspendedClients:     make(map[string]modelSuspension),
 	}
 	if provider != "" {
 		registration.Providers = map[string]int{provider: 1}
@@ -956,8 +967,7 @@ func (r *ModelRegistry) SetModelQuotaExceeded(clientID, modelID string) {
 	defer r.mutex.Unlock()
 
 	if registration, exists := r.models[modelID]; exists {
-		now := time.Now()
-		registration.QuotaExceededClients[clientID] = &now
+		registration.QuotaExceededClients[clientID] = time.Now().Add(modelQuotaCooldownDuration)
 		r.generation++
 		log.Debugf("Marked model %s as quota exceeded for client %s", modelID, clientID)
 	}
@@ -1047,11 +1057,13 @@ func (r *ModelRegistry) ApplyClientModelProjections(
 		registration := r.models[projection.ModelID]
 		if projection.Suspended {
 			if registration.SuspendedClients == nil {
-				registration.SuspendedClients = make(map[string]string)
+				registration.SuspendedClients = make(map[string]modelSuspension)
 			}
-			if reason, suspended := registration.SuspendedClients[clientID]; !suspended ||
-				reason != projection.SuspendReason {
-				registration.SuspendedClients[clientID] = projection.SuspendReason
+			if previous, suspended := registration.SuspendedClients[clientID]; !suspended ||
+				previous.reason != projection.SuspendReason || !previous.until.Equal(projection.SuspendUntil) {
+				registration.SuspendedClients[clientID] = modelSuspension{
+					reason: projection.SuspendReason, until: projection.SuspendUntil,
+				}
 				registration.LastUpdated = now
 				changed = true
 			}
@@ -1065,11 +1077,18 @@ func (r *ModelRegistry) ApplyClientModelProjections(
 
 		if projection.QuotaExceeded {
 			if registration.QuotaExceededClients == nil {
-				registration.QuotaExceededClients = make(map[string]*time.Time)
+				registration.QuotaExceededClients = make(map[string]time.Time)
 			}
-			if _, exceeded := registration.QuotaExceededClients[clientID]; !exceeded {
-				quotaAt := now
-				registration.QuotaExceededClients[clientID] = &quotaAt
+			previous := registration.QuotaExceededClients[clientID]
+			deadline := projection.SuspendUntil
+			if deadline.IsZero() {
+				deadline = previous
+				if deadline.IsZero() {
+					deadline = now.Add(modelQuotaCooldownDuration)
+				}
+			}
+			if !deadline.Equal(previous) {
+				registration.QuotaExceededClients[clientID] = deadline
 				registration.LastUpdated = now
 				changed = true
 			}
@@ -1102,8 +1121,8 @@ func (r *ModelRegistry) IsModelSuspendedForClient(clientID, modelID string) bool
 	if registration == nil || registration.SuspendedClients == nil {
 		return false
 	}
-	_, suspended := registration.SuspendedClients[clientID]
-	return suspended
+	suspension, exists := registration.SuspendedClients[clientID]
+	return exists && suspension.active(time.Now())
 }
 
 // IsModelQuotaExceededForClient reports whether the client model is quota limited.
@@ -1121,8 +1140,7 @@ func (r *ModelRegistry) IsModelQuotaExceededForClient(clientID, modelID string) 
 	if registration == nil || registration.QuotaExceededClients == nil {
 		return false
 	}
-	_, exceeded := registration.QuotaExceededClients[clientID]
-	return exceeded
+	return registration.QuotaExceededClients[clientID].After(time.Now())
 }
 
 // SuspendClientModel marks a client's model as temporarily unavailable until explicitly resumed.
@@ -1142,12 +1160,12 @@ func (r *ModelRegistry) SuspendClientModel(clientID, modelID, reason string) {
 		return
 	}
 	if registration.SuspendedClients == nil {
-		registration.SuspendedClients = make(map[string]string)
+		registration.SuspendedClients = make(map[string]modelSuspension)
 	}
-	if _, already := registration.SuspendedClients[clientID]; already {
+	if previous, already := registration.SuspendedClients[clientID]; already && previous.until.IsZero() {
 		return
 	}
-	registration.SuspendedClients[clientID] = reason
+	registration.SuspendedClients[clientID] = modelSuspension{reason: reason}
 	registration.LastUpdated = time.Now()
 	r.generation++
 	if reason != "" {
@@ -1242,43 +1260,11 @@ func (r *ModelRegistry) GetAvailableModels(handlerType string) []map[string]any 
 	defer r.mutex.RUnlock()
 
 	models := make([]map[string]any, 0)
-	quotaExpiredDuration := 5 * time.Minute
+	now := time.Now()
 
-	for _, registration := range r.models {
-		// Check if model has any non-quota-exceeded clients
-		availableClients := registration.Count
-		now := time.Now()
-
-		// Count clients that have exceeded quota but haven't recovered yet
-		expiredClients := 0
-		for _, quotaTime := range registration.QuotaExceededClients {
-			if quotaTime != nil && now.Sub(*quotaTime) < quotaExpiredDuration {
-				expiredClients++
-			}
-		}
-
-		cooldownSuspended := 0
-		otherSuspended := 0
-		quotaAndOtherSuspended := 0
-		if registration.SuspendedClients != nil {
-			for clientID, reason := range registration.SuspendedClients {
-				if strings.EqualFold(reason, "quota") {
-					cooldownSuspended++
-					continue
-				}
-				otherSuspended++
-				if quotaTime := registration.QuotaExceededClients[clientID]; quotaTime != nil &&
-					now.Sub(*quotaTime) < quotaExpiredDuration {
-					quotaAndOtherSuspended++
-				}
-			}
-		}
-
-		effectiveClients := max(availableClients-expiredClients-otherSuspended+quotaAndOtherSuspended, 0)
-
-		// Include models that have available clients, or those solely cooling down.
-		if effectiveClients > 0 ||
-			(availableClients > 0 && (expiredClients > 0 || cooldownSuspended > 0) && otherSuspended == 0) {
+	for modelID, registration := range r.models {
+		quota, suspended := r.modelBlockCounts(modelID, "", registration, now)
+		if registration.Count > quota+suspended || quota > 0 && suspended == 0 {
 			model := r.convertModelToMap(registration.Info, handlerType)
 			if model != nil {
 				models = append(models, model)
@@ -1358,7 +1344,6 @@ func (r *ModelRegistry) GetAvailableModelsByProvider(provider string) []*ModelIn
 		return nil
 	}
 
-	quotaExpiredDuration := 5 * time.Minute
 	now := time.Now()
 	result := make([]*ModelInfo, 0, len(providerModels))
 
@@ -1367,51 +1352,8 @@ func (r *ModelRegistry) GetAvailableModelsByProvider(provider string) []*ModelIn
 			continue
 		}
 		registration, ok := r.models[modelID]
-
-		expiredClients := 0
-		cooldownSuspended := 0
-		otherSuspended := 0
-		quotaAndOtherSuspended := 0
-		if ok && registration != nil {
-			if registration.QuotaExceededClients != nil {
-				for clientID, quotaTime := range registration.QuotaExceededClients {
-					if clientID == "" {
-						continue
-					}
-					if p, okProvider := r.clientProviders[clientID]; !okProvider || p != provider {
-						continue
-					}
-					if quotaTime != nil && now.Sub(*quotaTime) < quotaExpiredDuration {
-						expiredClients++
-					}
-				}
-			}
-			if registration.SuspendedClients != nil {
-				for clientID, reason := range registration.SuspendedClients {
-					if clientID == "" {
-						continue
-					}
-					if p, okProvider := r.clientProviders[clientID]; !okProvider || p != provider {
-						continue
-					}
-					if strings.EqualFold(reason, "quota") {
-						cooldownSuspended++
-						continue
-					}
-					otherSuspended++
-					if quotaTime := registration.QuotaExceededClients[clientID]; quotaTime != nil &&
-						now.Sub(*quotaTime) < quotaExpiredDuration {
-						quotaAndOtherSuspended++
-					}
-				}
-			}
-		}
-
-		availableClients := entry.count
-		effectiveClients := max(availableClients-expiredClients-otherSuspended+quotaAndOtherSuspended, 0)
-
-		if effectiveClients > 0 ||
-			(availableClients > 0 && (expiredClients > 0 || cooldownSuspended > 0) && otherSuspended == 0) {
+		quota, suspended := r.modelBlockCounts(modelID, provider, registration, now)
+		if entry.count > quota+suspended || quota > 0 && suspended == 0 {
 			if entry.info != nil {
 				result = append(result, cloneModelInfo(entry.info))
 				continue
@@ -1435,32 +1377,62 @@ func (r *ModelRegistry) getModelCount(modelID string) int {
 	r.mutex.RLock()
 	defer r.mutex.RUnlock()
 
-	if registration, exists := r.models[modelID]; exists {
-		now := time.Now()
-		quotaExpiredDuration := 5 * time.Minute
-
-		// Count clients that have exceeded quota but haven't recovered yet
-		expiredClients := 0
-		for _, quotaTime := range registration.QuotaExceededClients {
-			if quotaTime != nil && now.Sub(*quotaTime) < quotaExpiredDuration {
-				expiredClients++
-			}
-		}
-		suspendedClients := 0
-		for clientID := range registration.SuspendedClients {
-			if quotaTime := registration.QuotaExceededClients[clientID]; quotaTime != nil &&
-				now.Sub(*quotaTime) < quotaExpiredDuration {
-				continue
-			}
-			suspendedClients++
-		}
-		result := registration.Count - expiredClients - suspendedClients
-		if result < 0 {
-			return 0
-		}
-		return result
+	registration := r.models[modelID]
+	if registration == nil {
+		return 0
 	}
-	return 0
+	quota, suspended := r.modelBlockCounts(modelID, "", registration, time.Now())
+	return max(0, registration.Count-quota-suspended)
+}
+
+func (registration *modelRegistration) clientState(clientID string, now time.Time) modelClientState {
+	if suspension, exists := registration.SuspendedClients[clientID]; exists && suspension.active(now) {
+		switch strings.ToLower(strings.TrimSpace(suspension.reason)) {
+		case "quota", "credential_quota":
+			return ModelClientQuotaCooldown
+		default:
+			return ModelClientSuspended
+		}
+	}
+	if registration.QuotaExceededClients[clientID].After(now) {
+		return ModelClientQuotaCooldown
+	}
+	return ModelClientAvailable
+}
+
+func (r *ModelRegistry) modelBlockCounts(
+	modelID, provider string, registration *modelRegistration, now time.Time,
+) (quota, suspended int) {
+	if registration == nil {
+		return 0, 0
+	}
+	countClient := func(clientID string) {
+		if provider != "" && r.clientProviders[clientID] != provider {
+			return
+		}
+		state := registration.clientState(clientID, now)
+		if state == ModelClientAvailable {
+			return
+		}
+		for _, registered := range r.clientModels[clientID] {
+			if registered == modelID {
+				if state == ModelClientQuotaCooldown {
+					quota++
+				} else {
+					suspended++
+				}
+			}
+		}
+	}
+	for id := range registration.SuspendedClients {
+		countClient(id)
+	}
+	for id := range registration.QuotaExceededClients {
+		if _, counted := registration.SuspendedClients[id]; !counted {
+			countClient(id)
+		}
+	}
+	return quota, suspended
 }
 
 // GetModelProviders returns provider identifiers that currently supply the given model

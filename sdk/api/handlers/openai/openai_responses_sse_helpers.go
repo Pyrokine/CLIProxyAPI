@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"encoding/json"
 	"strings"
+
+	"github.com/tidwall/gjson"
 )
 
 func responsesSSEFrameLen(chunk []byte) int {
@@ -11,19 +13,19 @@ func responsesSSEFrameLen(chunk []byte) int {
 		return 0
 	}
 	lf := bytes.Index(chunk, []byte("\n\n"))
-	crlf := bytes.Index(chunk, []byte("\r\n\r\n"))
+	crlf := bytes.Index(chunk, []byte("\n\r\n"))
 	switch {
 	case lf < 0:
 		if crlf < 0 {
 			return 0
 		}
-		return crlf + 4
+		return crlf + 3
 	case crlf < 0:
 		return lf + 2
 	case lf < crlf:
 		return lf + 2
 	default:
-		return crlf + 4
+		return crlf + 3
 	}
 }
 
@@ -78,6 +80,37 @@ func responsesSSEEventName(frame []byte) string {
 	return event
 }
 
+func responsesSSEType(frame, payload []byte) string {
+	object := gjson.ParseBytes(payload)
+	if !object.IsObject() {
+		return ""
+	}
+	if eventType := strings.TrimSpace(object.Get("type").String()); eventType != "" {
+		return eventType
+	}
+	return responsesSSEEventName(frame)
+}
+
+func skipResponsesEmptyMetadataBeforeFrame(frame []byte) []byte {
+	first, rest, _ := bytes.Cut(frame, []byte("\n"))
+	if !bytes.Equal(bytes.TrimSpace(first), []byte("event: response.metadata")) {
+		return frame
+	}
+	payloadField, ok := bytes.CutPrefix(rest, []byte("data:"))
+	if !ok {
+		return frame
+	}
+	next := bytes.TrimLeft(payloadField, " \t\r\n")
+	// Drop a placeholder only when the remainder is a complete terminal frame.
+	if payload, hasData, valid := responsesSSEDataPayload(next); hasData && valid {
+		switch responsesSSEType(next, payload) {
+		case "response.completed", "response.done", "response.incomplete", "response.failed", "error":
+			return next
+		}
+	}
+	return frame
+}
+
 func replaceResponsesSSEData(frame, payload []byte) []byte {
 	lines := bytes.Split(frame, []byte("\n"))
 	out := make([][]byte, 0, len(lines))
@@ -98,10 +131,12 @@ func replaceResponsesSSEData(frame, payload []byte) []byte {
 
 func shouldFilterPrivateResponsesSSEEvent(event string, isCodexClient bool) bool {
 	event = strings.TrimSpace(event)
-	if strings.HasPrefix(event, "responsesapi.") || event == "codex.rate_limits" {
+	if strings.HasPrefix(
+		event, "responsesapi.",
+	) || event == "codex.rate_limits" || event == "response.subscription_usage" {
 		return true
 	}
-	return !isCodexClient && strings.HasPrefix(event, "codex.")
+	return !isCodexClient && (strings.HasPrefix(event, "codex.") || event == "response.metadata")
 }
 
 func responsesSSEDataPayload(chunk []byte) ([]byte, bool, bool) {
@@ -126,10 +161,53 @@ func responsesSSEDataPayload(chunk []byte) ([]byte, bool, bool) {
 	}
 	payload := bytes.Join(dataLines, []byte("\n"))
 	if len(payload) == 0 {
-		return payload, true, false
+		return nil, false, true
 	}
 	if bytes.Equal(payload, []byte("[DONE]")) {
 		return payload, true, true
 	}
 	return payload, true, json.Valid(payload)
+}
+
+// Only repair transport boundary insertions when the original frame contains invalid JSON.
+type sseFragmentInsertion struct {
+	start, size int
+	comment     bool
+}
+
+func recoverResponsesSSEFrame(frame []byte, insertions []sseFragmentInsertion) []byte {
+	if len(insertions) == 0 {
+		return frame
+	}
+	if _, hasData, valid := responsesSSEDataPayload(frame); !hasData || valid {
+		return frame
+	}
+	recovered := make([]byte, 0, len(frame))
+	for _, insertion := range insertions {
+		if insertion.comment {
+			recovered = append(recovered, frame[insertion.start:insertion.start+insertion.size]...)
+			recovered = append(recovered, '\n')
+		}
+	}
+	start := 0
+	for _, insertion := range insertions {
+		recovered = append(recovered, frame[start:insertion.start]...)
+		start = insertion.start + insertion.size
+	}
+	recovered = append(recovered, frame[start:]...)
+	if _, hasData, valid := responsesSSEDataPayload(recovered); hasData && valid {
+		return recovered
+	}
+	return frame
+}
+
+func responsesPayloadErrorStatus(payload []byte, fallback int) int {
+	for _, path := range []string{
+		"status_code", "status", "error.status_code", "response.status_code", "response.error.status_code",
+	} {
+		if status := gjson.GetBytes(payload, path).Int(); status >= 400 && status <= 599 {
+			return int(status)
+		}
+	}
+	return fallback
 }

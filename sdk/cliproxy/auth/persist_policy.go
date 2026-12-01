@@ -121,11 +121,22 @@ var ErrAuthGenerationConflict = errors.New("auth generation conflict")
 
 type expectedAuthGenerationContextKey struct{}
 
-// WithExpectedAuthGeneration guards MutatePersistentAuth before its durable callback.
+// WithExpectedAuthGeneration guards Update and MutatePersistentAuth before persistence.
 // Generation zero requires the credential to be absent; unbound contexts keep unconditional semantics.
 func WithExpectedAuthGeneration(ctx context.Context, generation uint64) context.Context {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	return context.WithValue(ctx, expectedAuthGenerationContextKey{}, generation)
+}
+
+func expectedAuthGenerationMatches(ctx context.Context, current *Auth) bool {
+	expected, bound := ctx.Value(expectedAuthGenerationContextKey{}).(uint64)
+	if !bound {
+		return true
+	}
+	if current == nil {
+		return expected == 0
+	}
+	return current.Generation == expected
 }

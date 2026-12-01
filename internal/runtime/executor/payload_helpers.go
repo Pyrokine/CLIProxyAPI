@@ -63,6 +63,20 @@ func applyPayloadConfigWithRequest(
 	return out
 }
 
+// ApplyPluginPayloadRules applies the same request rules to a plugin's translated payload.
+func ApplyPluginPayloadRules(
+	cfg *config.Config,
+	model, protocol, fromProtocol string,
+	payload, original []byte,
+	requestedModel, requestPath string,
+	headers http.Header,
+	executorID string,
+) []byte {
+	return applyPayloadConfigWithRequest(
+		cfg, model, protocol, fromProtocol, "", payload, original, requestedModel, requestPath, headers, executorID,
+	)
+}
+
 // applyPayloadConfigWithRequestTracked 记录规则实际处理的目标路径及子路径，包括同值覆盖和显式删除
 func applyPayloadConfigWithRequestTracked(
 	cfg *config.Config,
@@ -106,7 +120,7 @@ func applyPayloadConfigWithRequestTracked(
 
 	rules := cfg.Payload
 	hasPayloadRules := len(rules.Default) != 0 || len(rules.DefaultRaw) != 0 || len(rules.Override) != 0 ||
-		len(rules.OverrideRaw) != 0 || len(rules.Filter) != 0
+		len(rules.OverrideRaw) != 0 || len(rules.Replace) != 0 || len(rules.Filter) != 0
 	if !hasPayloadRules {
 		return out, nil
 	}
@@ -223,6 +237,12 @@ func applyPayloadConfigWithRequestTracked(
 					markTouched(resolvedPath)
 				}
 			}
+		}
+	}
+	for i := range rules.Replace {
+		rule := &rules.Replace[i]
+		if payloadModelRulesMatch(rule.Models, protocol, fromProtocol, headers, out, root, candidates) {
+			out = replacePayloadText(out, protocol, root, rule, i, markTouched)
 		}
 	}
 	// Apply filter rules: remove matching paths from payload.

@@ -12,6 +12,7 @@ import (
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/logging"
 	coreauth "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/auth"
 	coreexecutor "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/executor"
+	coreusage "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/usage"
 	"github.com/Pyrokine/CLIProxyAPI/v6/sdk/pluginapi"
 	"github.com/google/uuid"
 )
@@ -31,6 +32,7 @@ type requestLifecycleTracker struct {
 	stopObservation context.CancelFunc
 	host            PluginInterceptorHost
 	skipPluginID    string
+	callerScope     string
 	completion      pluginapi.RequestCompletion
 }
 
@@ -54,6 +56,10 @@ func (h *BaseAPIHandler) newRequestLifecycleTracker(
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	callerScope, _ := ctx.Value(pluginCallerScopeContextKey{}).(string)
+	if callerScope == "" && coreusage.APIKeyIdentityFromContext(ctx) != "" {
+		callerScope = newExecutionRequestID()
+	}
 	observationCtx, stopObservation := context.WithCancel(ctx)
 	return &requestLifecycleTracker{
 		ctx:             ctx,
@@ -61,6 +67,7 @@ func (h *BaseAPIHandler) newRequestLifecycleTracker(
 		stopObservation: stopObservation,
 		host:            h.interceptorHost(),
 		skipPluginID:    skipPluginID,
+		callerScope:     callerScope,
 		completion: pluginapi.RequestCompletion{
 			RequestID:      requestID,
 			TraceID:        logging.GetRequestID(ctx),
@@ -79,6 +86,13 @@ func (t *requestLifecycleTracker) requestID() string {
 		return ""
 	}
 	return t.completion.RequestID
+}
+
+func (t *requestLifecycleTracker) scope() string {
+	if t == nil {
+		return ""
+	}
+	return t.callerScope
 }
 
 func (t *requestLifecycleTracker) traceID() string {
@@ -190,20 +204,19 @@ func executionErrorMessage(err error) *ErrorMessage {
 			status = http.StatusInternalServerError
 		}
 	}
+	var addon http.Header
+	var upstream interface{ Headers() http.Header }
+	if errors.As(err, &upstream) {
+		addon = FilterUpstreamHeaders(upstream.Headers()).Clone()
+	}
 	if body, direct := clienterror.ResponseBodyFromError(err); direct && !coreauth.IsTerminalAuthError(err) {
 		contentType := http.DetectContentType(body)
 		if json.Valid(body) {
 			contentType = "application/json"
 		}
 		return &ErrorMessage{
-			StatusCode: status, Error: err, DirectResponse: true,
+			StatusCode: status, Error: err, DirectResponse: true, Addon: addon,
 			Body: cloneBytes(body), Headers: http.Header{"Content-Type": {contentType}},
-		}
-	}
-	var addon http.Header
-	if headerError, ok := err.(interface{ Headers() http.Header }); ok && headerError != nil {
-		if headers := headerError.Headers(); headers != nil {
-			addon = headers.Clone()
 		}
 	}
 	return &ErrorMessage{StatusCode: status, Error: err, Addon: addon}

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"slices"
+	"strings"
 
 	log "github.com/sirupsen/logrus"
 	"github.com/tidwall/gjson"
@@ -24,6 +25,34 @@ func rewriteModelInResponse(data []byte, targetModel string) []byte {
 		}
 	}
 	return data
+}
+
+func confirmedClaudeFallbackModel(data []byte) string {
+	model := strings.TrimSpace(gjson.GetBytes(data, "response.model").String())
+	if model == "" {
+		model = strings.TrimSpace(gjson.GetBytes(data, "model").String())
+	}
+	if model == "" {
+		return ""
+	}
+	for _, parent := range [...]string{"choices.0.message.", "choices.0.delta.", "response.", ""} {
+		latest := gjson.GetBytes(data, parent+"fallback")
+		if !latest.IsObject() {
+			chain := gjson.GetBytes(data, parent+"fallbacks")
+			if !chain.IsArray() {
+				continue
+			}
+			hops := chain.Array()
+			if len(hops) == 0 {
+				continue
+			}
+			latest = hops[len(hops)-1]
+		}
+		if strings.TrimSpace(latest.Get("to.model").String()) == model {
+			return model
+		}
+	}
+	return ""
 }
 
 func rewriteSSEPayloadLines(payload []byte, targetModel string) []byte {
@@ -62,11 +91,13 @@ type StreamRewriteOptions struct {
 
 // StreamRewriter rewrites model names in streaming SSE responses.
 type StreamRewriter struct {
-	options         StreamRewriteOptions
-	pendingBuf      []byte
-	loggedPaths     map[string]struct{}
-	rewrittenEvents int
-	finishedLogged  bool
+	options               StreamRewriteOptions
+	pendingBuf            []byte
+	loggedPaths           map[string]struct{}
+	rewrittenEvents       int
+	finishedLogged        bool
+	keepClaudeFallback    bool
+	confirmedServingModel string
 }
 
 // NewStreamRewriter creates a new stream rewriter.
@@ -80,9 +111,16 @@ func (r *StreamRewriter) rewriteModel(data []byte) []byte {
 	if r == nil || r.options.RewriteModel == "" || len(data) == 0 {
 		return data
 	}
+	if r.keepClaudeFallback {
+		if model := confirmedClaudeFallbackModel(data); model != "" {
+			r.confirmedServingModel = model
+		}
+	}
 	rewrote := false
 	for _, path := range modelFieldPaths {
-		if !gjson.GetBytes(data, path).Exists() {
+		field := gjson.GetBytes(data, path)
+		if !field.Exists() ||
+			r.confirmedServingModel != "" && strings.TrimSpace(field.String()) == r.confirmedServingModel {
 			continue
 		}
 		updated, err := sjson.SetBytes(data, path, r.options.RewriteModel)

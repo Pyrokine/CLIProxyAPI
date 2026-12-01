@@ -15,6 +15,7 @@ import (
 
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/logging"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/util"
+	"github.com/Pyrokine/CLIProxyAPI/v6/sdk/api/handlers"
 	"github.com/gin-gonic/gin"
 	"github.com/klauspost/compress/zstd"
 	log "github.com/sirupsen/logrus"
@@ -210,6 +211,17 @@ type RequestLoggingOptions struct {
 	RuntimeEnabled func() bool
 }
 
+const authenticatedBodyCaptureKey = "cpa.request-log.authenticated-body-capture"
+
+// CaptureAuthenticatedRequestBody records the body after the route accepts the caller.
+func CaptureAuthenticatedRequestBody(c *gin.Context) {
+	value, _ := c.Get(authenticatedBodyCaptureKey)
+	if capture, ok := value.(func()); ok {
+		c.Set(authenticatedBodyCaptureKey, nil)
+		capture()
+	}
+}
+
 // RequestLoggingMiddleware creates a Gin middleware that logs HTTP requests and responses.
 // It captures detailed information about the request and response, including headers and body,
 // and uses the provided RequestLogger to record this data. When full request logging is disabled,
@@ -310,9 +322,8 @@ func RequestLoggingMiddleware(logger logging.RequestLogger, opts ...RequestLoggi
 		}
 
 		captureBody := shouldCaptureRequestBody(loggerEnabled, c.Request)
-
-		// Capture request information
-		requestInfo, err := captureRequestInfo(c, captureBody)
+		captureAfterAuth := c.GetInt64(handlers.MaxRequestBodyBytesContextKey) > 0
+		requestInfo, err := captureRequestInfo(c, captureBody && !captureAfterAuth)
 		if err != nil {
 			recordRequestLogArtifact(
 				requestLogger, logging.RequestLogArtifact{
@@ -329,7 +340,28 @@ func RequestLoggingMiddleware(logger logging.RequestLogger, opts ...RequestLoggi
 		if errSources := attachRequestLogSources(c, requestLogger, loggerEnabled); errSources != nil {
 			log.WithError(errSources).Warn("failed to attach request log sources")
 		}
-		attachDeferredRequestBodyCapture(c.Request, requestLogger, requestInfo, loggerEnabled, captureBody)
+		if captureAfterAuth {
+			c.Set(
+				authenticatedBodyCaptureKey, func() {
+					if c.Request.Context().Err() != nil {
+						return
+					}
+					if !captureBody {
+						attachDeferredRequestBodyCapture(c.Request, requestLogger, requestInfo, loggerEnabled, false)
+						return
+					}
+					body, errRead := captureRequestInfoBody(c)
+					if errRead != nil {
+						log.WithError(errRead).Debug("failed to capture authenticated request body")
+						return
+					}
+					requestInfo.Body = body
+				},
+			)
+		} else {
+			attachDeferredRequestBodyCapture(c.Request, requestLogger, requestInfo, loggerEnabled, captureBody)
+		}
+		c.Request = c.Request.WithContext(logging.StartResponseLogCapture(c.Request.Context(), !loggerEnabled))
 
 		// Create response writer wrapper
 		wrapper := newResponseWriterWrapper(c.Writer, requestLogger, requestInfo, requestTimeline(c), loggerEnabled)
@@ -507,7 +539,7 @@ func shouldCaptureRequestBody(loggerEnabled bool, req *http.Request) bool {
 // restored so that it can be processed by subsequent handlers.
 func captureRequestInfo(c *gin.Context, captureBody bool) (*requestInfo, error) {
 	// Capture URL with sensitive query parameters masked
-	maskedQuery := util.MaskSensitiveQuery(c.Request.URL.RawQuery)
+	maskedQuery := util.MaskSensitiveRequestQuery(c.Request)
 	url := c.Request.URL.Path
 	if maskedQuery != "" {
 		url += "?" + maskedQuery
@@ -519,19 +551,13 @@ func captureRequestInfo(c *gin.Context, captureBody bool) (*requestInfo, error) 
 	// Capture headers
 	headers := c.Request.Header.Clone()
 
-	// Capture request body
 	var body []byte
-	if captureBody && c.Request.Body != nil {
-		originalBody := c.Request.Body
-		bodyBytes, errRead := io.ReadAll(io.LimitReader(originalBody, maxCapturedRequestBodyBytes))
-		c.Request.Body = &replayRequestBody{
-			Reader: io.MultiReader(bytes.NewReader(bodyBytes), originalBody),
-			Closer: originalBody,
+	if captureBody {
+		var err error
+		body, err = captureRequestInfoBody(c)
+		if err != nil {
+			return nil, err
 		}
-		if errRead != nil {
-			return nil, errRead
-		}
-		body = decodeCapturedRequestBodyForLog(bodyBytes, c.Request.Header.Get("Content-Encoding"))
 	}
 
 	return &requestInfo{
@@ -544,9 +570,34 @@ func captureRequestInfo(c *gin.Context, captureBody bool) (*requestInfo, error) 
 	}, nil
 }
 
-// shouldLogRequest determines whether the request should be logged.
-// It skips management endpoints to avoid leaking secrets but allows
-// all other routes, including module-provided ones, to honor request-log.
+func captureRequestInfoBody(c *gin.Context) ([]byte, error) {
+	original := c.Request.Body
+	if original == nil || original == http.NoBody {
+		return nil, nil
+	}
+	body, errRead := io.ReadAll(io.LimitReader(original, maxCapturedRequestBodyBytes))
+	c.Request.Body = &replayRequestBody{Reader: io.MultiReader(bytes.NewReader(body), original), Closer: original}
+	if errRead != nil {
+		return nil, errRead
+	}
+	encoding := c.Request.Header.Get("Content-Encoding")
+	if limit := c.GetInt64(handlers.MaxRequestBodyBytesContextKey); limit > 0 {
+		return decodeConfiguredRequestBodyForLog(body, encoding, min(limit, maxDecodedRequestLogBodyBytes)), nil
+	}
+	return decodeCapturedRequestBodyForLog(body, encoding), nil
+}
+
+func decodeConfiguredRequestBodyForLog(raw []byte, encoding string, limit int64) []byte {
+	if len(raw) == 0 {
+		return raw
+	}
+	decoded, err := handlers.DecodeRequestBodyWithLimit(raw, encoding, limit)
+	if err != nil {
+		return []byte(fmt.Sprintf("[request body omitted: %v]", err))
+	}
+	return decoded
+}
+
 func decodeCapturedRequestBodyForLog(raw []byte, encoding string) []byte {
 	if len(raw) == 0 {
 		return raw
@@ -661,6 +712,7 @@ func decodeCapturedZstdRequestBodyWithLimit(raw []byte, limit int64) ([]byte, bo
 	return decoded, false, nil
 }
 
+// shouldLogRequest excludes management paths that can carry credentials.
 func shouldLogRequest(path string) bool {
 	if strings.HasPrefix(path, "/v0/management") || strings.HasPrefix(path, "/v8/management") || strings.HasPrefix(
 		path, "/management",

@@ -52,9 +52,10 @@ func TestFileCooldownStateStore_StateRelativePath(t *testing.T) {
 	store := NewFileCooldownStateStoreWithAuthDir(authDir, authDir)
 
 	cases := []struct {
-		name   string
-		record CooldownStateRecord
-		want   string
+		name    string
+		authDir string
+		record  CooldownStateRecord
+		want    string
 	}{
 		{
 			name: "absolute auth file under auth dir",
@@ -69,6 +70,15 @@ func TestFileCooldownStateStore_StateRelativePath(t *testing.T) {
 			record: CooldownStateRecord{
 				AuthID:   "auth-2",
 				AuthFile: filepath.Join("team", "xai.json"),
+			},
+			want: filepath.Join("team", "xai.cds"),
+		},
+		{
+			name:    "relative auth file already prefixed by auth dir",
+			authDir: filepath.Join("var", "auths"),
+			record: CooldownStateRecord{
+				AuthID:   "auth-2",
+				AuthFile: filepath.Join("var", "auths", "team", "xai.json"),
 			},
 			want: filepath.Join("team", "xai.cds"),
 		},
@@ -100,7 +110,11 @@ func TestFileCooldownStateStore_StateRelativePath(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(
 			tc.name, func(t *testing.T) {
-				if got := store.stateRelativePath(tc.record); got != tc.want {
+				caseStore := store
+				if tc.authDir != "" {
+					caseStore = NewFileCooldownStateStoreWithAuthDir(authDir, tc.authDir)
+				}
+				if got := caseStore.stateRelativePath(tc.record); got != tc.want {
 					t.Fatalf("stateRelativePath() = %q, want %q", got, tc.want)
 				}
 			},

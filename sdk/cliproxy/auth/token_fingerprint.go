@@ -152,6 +152,9 @@ func QuotaCredentialRevisions(auth *Auth) (string, []string, error) {
 	}
 	maps.Copy(material, auth.Metadata)
 	delete(material, "disabled")
+	if strings.EqualFold(strings.TrimSpace(auth.Provider), "antigravity") {
+		delete(material, antigravityTOSCode)
+	}
 	fingerprint := func(value any) (string, bool, error) {
 		encoded, err := json.Marshal(value)
 		if err != nil {

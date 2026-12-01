@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"io"
+	"net/http"
 	"net/url"
 	"regexp"
 	"slices"
@@ -190,8 +191,21 @@ func MaskSensitiveHeaderValue(key, value string) string {
 	}
 }
 
+// MaskSensitiveRequestQuery masks credential values according to the request's route.
+func MaskSensitiveRequestQuery(r *http.Request) string {
+	if r == nil || r.URL == nil {
+		return ""
+	}
+	apiKeyDelete := r.Method == http.MethodDelete && r.URL.Path == "/v0/management/api-keys"
+	return maskSensitiveQuery(r.URL.RawQuery, apiKeyDelete)
+}
+
 // MaskSensitiveQuery masks sensitive query parameters, e.g. auth_token, within the raw query string.
 func MaskSensitiveQuery(raw string) string {
+	return maskSensitiveQuery(raw, false)
+}
+
+func maskSensitiveQuery(raw string, apiKeyDelete bool) string {
 	if raw == "" {
 		return ""
 	}
@@ -212,7 +226,8 @@ func MaskSensitiveQuery(raw string) string {
 			decodedKey = keyPart
 		}
 		secret := strings.ToLower(strings.TrimSpace(decodedKey))
-		fullMask := secret == "code" || secret == "state" || secret == "nonce" || secret == "api_key_search"
+		fullMask := secret == "code" || secret == "state" || secret == "nonce" || secret == "api_key_search" ||
+			(apiKeyDelete && decodedKey == "value")
 		if !fullMask && !IsSensitiveFieldName(decodedKey) {
 			continue
 		}

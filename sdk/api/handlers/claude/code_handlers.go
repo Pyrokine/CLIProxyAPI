@@ -16,6 +16,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -138,13 +139,19 @@ func readClaudeRequestBody(c *gin.Context, idleTimeout time.Duration) ([]byte, i
 	status := http.StatusBadRequest
 	result := "complete"
 	if errRead != nil {
+		status = handlers.RequestBodyErrorStatus(errRead)
 		result = "error"
 		var timeoutError net.Error
-		if errors.As(errRead, &timeoutError) && timeoutError.Timeout() {
+		switch {
+		case status == http.StatusRequestEntityTooLarge:
+			result = "too_large"
+		case errors.As(errRead, &timeoutError) && timeoutError.Timeout():
 			status = http.StatusRequestTimeout
 			result = "timeout"
 			c.Request.Close = true
 			c.Header("Connection", "close")
+		case errors.Is(errRead, context.Canceled):
+			result = "canceled"
 		}
 	}
 	if timeline := requestTimeline(c); timeline != nil {
@@ -579,7 +586,7 @@ func (h *CodeAPIHandler) writeClaudeStreamError(
 	if len(terminal) == 0 {
 		return nil
 	}
-	return handlers.DeliverStreamResponse(
+	return handlers.DeliverTerminalStreamResponse(
 		c.Writer, flusher, func() error {
 			return handlers.WriteStreamBytes(c.Writer, terminal)
 		},
@@ -619,14 +626,19 @@ func (h *CodeAPIHandler) forwardClaudeStreamWithLifecycle(
 		c, flusher, cancel, data, errs, handlers.StreamForwardOptions{
 			KeepAliveInterval: &keepAliveInterval,
 			WriteDone: func() {
-				finalWriteErr = handlers.WriteStreamBytes(c.Writer, lifecycle.observe(nil, true))
+				terminal, protocolErr := h.claudeStreamTerminalEvents(lifecycle)
+				finalWriteErr = errors.Join(protocolErr, handlers.WriteStreamBytes(c.Writer, terminal))
 			},
 			DoneError: func() error { return finalWriteErr },
 			WriteChunkError: func(chunk []byte) error {
 				if len(chunk) == 0 || lifecycle.terminalSeen {
 					return nil
 				}
-				return handlers.WriteStreamBytes(c.Writer, lifecycle.observe(chunk, false))
+				frames := lifecycle.observe(chunk, false)
+				if lifecycle.failure != nil {
+					handlers.MarkStreamRequestFailure(c, lifecycle.failure)
+				}
+				return handlers.WriteStreamBytes(c.Writer, frames)
 			},
 			WriteKeepAlive: func() handlers.KeepAliveWriteResult {
 				if lifecycle.terminalSeen {
@@ -684,7 +696,11 @@ func (h *CodeAPIHandler) forwardClaudeStreamChunksWithLifecycle(
 				if len(chunk) == 0 || lifecycle.terminalSeen {
 					return nil
 				}
-				return handlers.WriteStreamBytes(c.Writer, lifecycle.observe(chunk, false))
+				frames := lifecycle.observe(chunk, false)
+				if lifecycle.failure != nil {
+					handlers.MarkStreamRequestFailure(c, lifecycle.failure)
+				}
+				return handlers.WriteStreamBytes(c.Writer, frames)
 			},
 			WriteKeepAlive: func() handlers.KeepAliveWriteResult {
 				if lifecycle.terminalSeen {
@@ -747,9 +763,9 @@ func (h *CodeAPIHandler) claudeStreamTerminalEvents(
 	}
 	pending := lifecycle.observe(nil, true)
 	if lifecycle.terminalSeen {
-		return pending, nil
+		return pending, lifecycle.failure
 	}
-	if lifecycle.messageDeltaSeen {
+	if lifecycle.stopReasonSeen {
 		return append(pending, lifecycle.finalizeError(nil)...), nil
 	}
 	protocolErr := errors.New("claude stream ended before message_stop")
@@ -765,11 +781,12 @@ func (h *CodeAPIHandler) claudeStreamTerminalEvents(
 }
 
 type claudeStreamLifecycle struct {
-	pending          []byte
-	openBlocks       map[int]bool
-	blockOrder       []int
-	messageDeltaSeen bool
-	terminalSeen     bool
+	pending        []byte
+	openBlocks     map[int]bool
+	blockOrder     []int
+	stopReasonSeen bool
+	terminalSeen   bool
+	failure        error
 }
 
 func newClaudeStreamLifecycle() *claudeStreamLifecycle {
@@ -872,9 +889,18 @@ func (lifecycle *claudeStreamLifecycle) observeBlock(block []byte) []byte {
 	case "content_block_stop":
 		delete(lifecycle.openBlocks, int(payload.Get("index").Int()))
 	case "message_delta":
-		lifecycle.messageDeltaSeen = true
+		if reason := payload.Get("delta.stop_reason"); reason.Type == gjson.String && reason.String() != "" {
+			lifecycle.stopReasonSeen = true
+		}
 		return lifecycle.closeBlocks(nil)
-	case "message_stop", "error":
+	case "error":
+		message := strings.TrimSpace(payload.Get("error.message").String())
+		if message == "" {
+			message = "upstream reported a Claude stream error"
+		}
+		lifecycle.failure = errors.New(message)
+		fallthrough
+	case "message_stop":
 		lifecycle.terminalSeen = true
 		return lifecycle.closeBlocks(nil)
 	}
@@ -902,7 +928,7 @@ func (lifecycle *claudeStreamLifecycle) finalizeError(errorBytes []byte) []byte 
 		return nil
 	}
 	output := lifecycle.closeBlocks(make([]byte, 0, len(errorBytes)+128))
-	if lifecycle.messageDeltaSeen {
+	if lifecycle.stopReasonSeen {
 		output = append(output, "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"...)
 	} else {
 		output = fmt.Appendf(output, "event: error\ndata: %s\n\n", errorBytes)
@@ -992,6 +1018,19 @@ func (h *CodeAPIHandler) toClaudeError(msg *handlers.ErrorMessage) claudeErrorRe
 		}
 	}
 
+	if status == http.StatusTooManyRequests {
+		var cooldown interface{ IsModelCooldown() bool }
+		if errors.As(originalError, &cooldown) && cooldown.IsModelCooldown() {
+			retryAfter := coreauth.SafeResponseHeaders(originalError).Get("Retry-After")
+			if seconds, err := strconv.ParseInt(retryAfter, 10, 64); err == nil && seconds > 0 {
+				delay := retryAfter + "s"
+				if seconds <= (1<<63-1)/int64(time.Second) {
+					delay = (time.Duration(seconds) * time.Second).String()
+				}
+				message += " (reset after " + delay + ")"
+			}
+		}
+	}
 	response := claudeErrorResponse{
 		Type: "error", Error: claudeErrorDetail{
 			Type: errType, Message: message, upstreamFields: upstreamFields,
@@ -1044,11 +1083,6 @@ func (h *CodeAPIHandler) WriteErrorResponseWithError(c *gin.Context, msg *handle
 		return h.BaseAPIHandler.WriteErrorResponseWithError(c, &marked)
 	}
 
-	if msg != nil && msg.Error != nil {
-		for _, value := range coreauth.SafeResponseHeaders(msg.Error).Values("Retry-After") {
-			c.Writer.Header().Add("Retry-After", value)
-		}
-	}
 	body, err := json.Marshal(h.toClaudeError(msg))
 	if err != nil {
 		return err
@@ -1056,6 +1090,16 @@ func (h *CodeAPIHandler) WriteErrorResponseWithError(c *gin.Context, msg *handle
 	encoded := handlers.ErrorMessage{StatusCode: status, Error: errors.New(string(body))}
 	if msg != nil {
 		encoded.Addon = msg.Addon
+		if retryAfter := coreauth.SafeResponseHeaders(msg.Error).Get("Retry-After"); retryAfter != "" &&
+			!c.Writer.Written() {
+			c.Writer.Header().Set("Retry-After", retryAfter)
+			encoded.Addon = msg.Addon.Clone()
+			for key := range encoded.Addon {
+				if strings.EqualFold(key, "Retry-After") {
+					delete(encoded.Addon, key)
+				}
+			}
+		}
 	}
 	return h.BaseAPIHandler.WriteErrorResponseWithError(c, &encoded)
 }
@@ -1085,6 +1129,8 @@ func claudeErrorTypeFromStatus(status int) string {
 		return "permission_error"
 	case http.StatusNotFound:
 		return "not_found_error"
+	case http.StatusConflict:
+		return "conflict_error"
 	case http.StatusRequestEntityTooLarge:
 		return "request_too_large"
 	case http.StatusTooManyRequests:

@@ -1,12 +1,62 @@
 package signature
 
 import (
+	"bytes"
 	"fmt"
 	"strings"
 
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
 )
+
+// CodexCommentaryMarker identifies a local Claude history carrier, not a provider signature.
+const CodexCommentaryMarker = "cpa:commentary:v1"
+
+func IsCodexCommentaryMarker(value string) bool {
+	value = strings.TrimSpace(value)
+	return value == CodexCommentaryMarker || strings.HasPrefix(value, CodexCommentaryMarker+":")
+}
+
+// StripCodexCommentaryMarkers preserves visible text and genuine provider thinking.
+func StripCodexCommentaryMarkers(payload []byte) []byte {
+	if !bytes.Contains(payload, []byte(CodexCommentaryMarker)) && !bytes.Contains(payload, []byte(`\u`)) {
+		return payload
+	}
+	messages := gjson.GetBytes(payload, "messages")
+	if !messages.IsArray() {
+		return payload
+	}
+	var changed bool
+	var history []string
+	for _, message := range messages.Array() {
+		content := message.Get("content")
+		if !content.IsArray() {
+			history = append(history, message.Raw)
+			continue
+		}
+		parts := content.Array()
+		kept := make([]string, 0, len(parts))
+		for _, part := range parts {
+			if part.Get("type").Str != "thinking" || !IsCodexCommentaryMarker(part.Get("signature").Str) {
+				kept = append(kept, part.Raw)
+			}
+		}
+		if len(kept) == len(parts) {
+			history = append(history, message.Raw)
+			continue
+		}
+		changed = true
+		if len(kept) != 0 {
+			updated, _ := sjson.SetRaw(message.Raw, "content", "["+strings.Join(kept, ",")+"]")
+			history = append(history, updated)
+		}
+	}
+	if !changed {
+		return payload
+	}
+	updated, _ := sjson.SetRawBytes(payload, "messages", []byte("["+strings.Join(history, ",")+"]"))
+	return updated
+}
 
 func sanitizeClaudeMessagesSignaturesForModel(payload []byte, targetModel string) ([]byte, SanitizeReport) {
 	return sanitizeClaudeMessagesSignaturesForTarget(
@@ -25,7 +75,7 @@ func SanitizeClaudeMessagesForClaudeUpstream(
 ) ([]byte, SanitizeReport) {
 	preserveThinking := len(preserveThinkingBlocks) > 0 && preserveThinkingBlocks[0]
 	return sanitizeClaudeMessagesSignaturesForTarget(
-		payload, claudeMessagesSanitizeOptions{
+		StripCodexCommentaryMarkers(payload), claudeMessagesSanitizeOptions{
 			TargetProvider:                ProviderClaude,
 			TargetModel:                   targetModel,
 			DropEmptyMessages:             true,

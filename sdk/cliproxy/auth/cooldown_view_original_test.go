@@ -2,6 +2,7 @@ package auth
 
 import (
 	"encoding/json"
+	"net/http"
 	"reflect"
 	"strings"
 	"testing"
@@ -9,6 +10,74 @@ import (
 
 	core "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/executor"
 )
+
+type modelCapacityViewError struct{ after time.Duration }
+
+func (modelCapacityViewError) Error() string                { return "model busy" }
+func (modelCapacityViewError) StatusCode() int              { return http.StatusTooManyRequests }
+func (modelCapacityViewError) IsModelCapacityError() bool   { return true }
+func (e modelCapacityViewError) RetryAfter() *time.Duration { return &e.after }
+
+func TestTransientModelRateLimitProjectsAndPersistsWithoutQuota(t *testing.T) {
+	const model, sibling = "target", "sibling"
+	now := time.Now()
+	const delay = 2 * time.Second
+	auth := &Auth{
+		ID: "capacity", Provider: "test", ModelStates: map[string]*ModelState{
+			sibling: {
+				Unavailable: true, NextRetryAfter: now.Add(time.Minute), Quota: QuotaState{
+					Exceeded: true, Reason: "quota", NextRecoverAt: now.Add(time.Minute),
+				},
+			},
+		},
+	}
+	result := executionResult(
+		auth, auth.Provider, model, modelCapacityViewError{after: delay}, core.DispatchPhaseResponseStarted,
+	)
+	result.RetryAfter = retryAfterFromError(modelCapacityViewError{after: delay})
+	if result.Disposition.EffectScope != core.StateEffectScopeExactModel {
+		t.Fatalf("scope = %s, want exact model", result.Disposition.EffectScope)
+	}
+	applyResultStateLocked(auth, result, now, false)
+	state := auth.ModelStates[model]
+	if state == nil || !state.NextRetryAfter.Equal(now.Add(delay)) || state.Quota.Exceeded || state.QuotaEpoch != 0 {
+		t.Fatalf("model state = %+v, want short exact-model cooldown without quota", state)
+	}
+	store := NewFileCooldownStateStore(t.TempDir())
+	if err := store.Save(
+		t.Context(), []CooldownStateRecord{
+			{
+				AuthID: auth.ID, Provider: auth.Provider, Model: model, LastError: state.LastError,
+				NextRetryAfter: state.NextRetryAfter,
+			},
+		},
+	); err != nil {
+		t.Fatal(err)
+	}
+	records, err := store.Load(t.Context())
+	if err != nil || len(records) != 1 {
+		t.Fatalf("load cooldown state = %v, %v", records, err)
+	}
+	state.LastError = records[0].LastError
+	views := CooldownSnapshotForAuth(auth, now)
+	if len(views) != 2 || views[0].ModelKey != sibling || views[0].Reason != "quota" ||
+		views[1].ModelKey != model ||
+		views[1].Reason != "transient_rate_limit" || views[1].HTTPStatus != http.StatusTooManyRequests {
+		t.Fatalf("cooldown views = %+v", views)
+	}
+	fresh := &Auth{ID: "immediate", Provider: auth.Provider}
+	result = executionResult(fresh, fresh.Provider, model, modelCapacityViewError{}, core.DispatchPhaseResponseStarted)
+	result.RetryAfter = retryAfterFromError(modelCapacityViewError{})
+	applyResultStateLocked(fresh, result, now, false)
+	if state := fresh.ModelStates[model]; state == nil || state.Unavailable || !state.NextRetryAfter.IsZero() ||
+		state.Quota.Exceeded {
+		t.Fatalf("explicit zero was treated as a cooldown: %+v", state)
+	}
+	ordinary := &Error{Code: "transient_rate_limit", HTTPStatus: http.StatusTooManyRequests}
+	if isModelCapacityError(ordinary) || cooldownErrorReason(ordinary) != "quota" {
+		t.Fatal("an untyped error code changed the ordinary quota contract")
+	}
+}
 
 func TestOriginalCooldownSnapshotForAuthScopes(t *testing.T) {
 	now := time.Date(2026, 7, 17, 10, 0, 0, 0, time.UTC)

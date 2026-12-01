@@ -84,6 +84,49 @@ func TestResponseModelEvent(t *testing.T) {
 	}
 }
 
+func TestClaudeFallbackUsageModelPrecedence(t *testing.T) {
+	const primary = "claude-opus-5-5"
+	const first = "claude-opus-4-8"
+	const final = "claude-opus-5"
+	reporter := &usageReporter{provider: "claude", model: primary}
+	reporter.setUpstreamModel(primary)
+	for _, tc := range []struct{ event, model string }{
+		{`{"type":"message_start","message":{"model":"` + primary + `"}}`, primary},
+		{`{"type":"content_block_start","content_block":{"type":"fallback","to":{"model":"` + first + `"}}}`, first},
+		{
+			(`{"type":"message_delta","delta":{"stop_reason":"refusal","stop_details":{` +
+				`"recommended_model":"unconfirmed"}},"usage":{"iterations":[{"type":"message","model":"unconfirmed"}` +
+				`]}}`),
+			first,
+		},
+		{`{"type":"message_delta","usage":{"iterations":{"type":"fallback_message","model":"unconfirmed"}}}`, first},
+		{
+			`{"type":"message_delta","usage":{"iterations":[{"type":"fallback_message","model":"` + final +
+				`"},{"type":"fallback_message","model":123},{"type":"fallback_message","model":"bad\nmodel"}]}}`,
+			final,
+		},
+		{`{"type":"message_stop"}`, final},
+		{`{"type":"content_block_start","content_block":{"type":"fallback","to":{"model":"unexpected"}}}`, final},
+	} {
+		reporter.observeResponseModel([]byte("data: " + tc.event))
+		if model, sent := reporter.responseModelSnapshot(); model != tc.model || sent != primary {
+			t.Fatalf("observed=(%q, %q) after %s, want (%q, %q)", model, sent, tc.event, tc.model, primary)
+		}
+	}
+	for _, tc := range []struct{ usage, model string }{
+		{`{}`, first},
+		{`{"iterations":[{"type":"fallback_message","model":"` + final + `"}]}`, final},
+	} {
+		body := []byte(
+			`{"type":"message","model":"` +
+				primary + `","content":[{"type":"fallback","to":{"model":"` + first + `"}}],"usage":` + tc.usage + `}`,
+		)
+		if model, terminal := responseModelEvent(body, "claude"); model != tc.model || !terminal {
+			t.Fatalf("native observed %q (terminal=%t), want %q", model, terminal, tc.model)
+		}
+	}
+}
+
 func TestUsageReporterResponseModelFinal(t *testing.T) {
 	reporter := &usageReporter{provider: "codex", model: "gpt-6-sol"}
 	reporter.observeResponseModel([]byte(`data: {"type":"response.created","response":{"model":"gpt-6-sol"}}`))

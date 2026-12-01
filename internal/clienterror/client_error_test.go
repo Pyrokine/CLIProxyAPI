@@ -72,6 +72,17 @@ func TestHTTPStatusFromError(t *testing.T) {
 		{name: "context canceled", err: context.Canceled, want: StatusClientClosedRequest},
 		{name: "context deadline exceeded", err: context.DeadlineExceeded, want: http.StatusGatewayTimeout},
 		{
+			name: "wrapped body limit", err: fmt.Errorf("decode request: %w", &http.MaxBytesError{Limit: 32}),
+			want: http.StatusRequestEntityTooLarge,
+		},
+		{
+			name: "explicit status precedes body limit",
+			err: statusAndUnwrapError{
+				status: http.StatusUnauthorized, body: "auth required", cause: &http.MaxBytesError{Limit: 32},
+			},
+			want: http.StatusUnauthorized,
+		},
+		{
 			name: "url error wraps canceled",
 			err:  &url.Error{Op: "Post", URL: "https://example.com", Err: context.Canceled},
 			want: StatusClientClosedRequest,
@@ -190,6 +201,90 @@ func TestIsRequestFaultStructuredIdentifiers(t *testing.T) {
 				}
 			},
 		)
+	}
+}
+
+func TestContentPolicyRequiresStructuredError(t *testing.T) {
+	for _, code := range []string{
+		"cyber_policy", "bio_policy", "cyber_policy_violation", "misalignment_policy_violation",
+		"content_policy_violation", "image_content_policy_violation",
+	} {
+		err := fmt.Errorf(
+			"stream failed: %w", upstreamBodyError{
+				status: http.StatusBadGateway, body: "redacted failure",
+				responseBody: `{"type":"response.failed","response":{"error":{"code":"` + code + `"}}}`,
+			},
+		)
+		if !IsContentPolicyError(err) || !IsRequestFault(0, err) {
+			t.Errorf("structured policy code %q was not a request fault", code)
+		}
+	}
+	for _, err := range []error{
+		errors.New("content_policy_violation"),
+		errors.New((`{"type":"response.output_text.delta","delta":"content_policy_violation",` +
+			`"code":"content_policy_violation"}`)),
+		errors.New(`{"error":{"code":"permission_denied","message":"Reference: content_policy_violation"}}`),
+		errors.New(`diagnostic: {"error":{"code":"content_policy_violation"}}`),
+		upstreamBodyError{
+			body:         `{"error":{"code":"content_policy_violation"}}`,
+			responseBody: `{"error":{"code":"model_not_found"}}`,
+		},
+	} {
+		if IsContentPolicyError(err) || IsRequestFault(http.StatusBadGateway, err) {
+			t.Errorf("non-policy error %q was classified as a refusal", err)
+		}
+	}
+	if !IsRequestFault(http.StatusTooManyRequests, errors.New(`{"error":{"code":"content_policy_violation"}}`)) ||
+		IsRequestFault(http.StatusTooManyRequests, errors.New(`{"error":{"code":"invalid_request_error"}}`)) {
+		t.Fatal("explicit refusal and ordinary rate-limit errors must stay distinct")
+	}
+}
+
+func TestProviderRejectionDistinguishesRequestAndCredential(t *testing.T) {
+	devin := []byte(
+		`{"error":{"code":"permission_denied","message":"Your request was blocked by our content policy."}}`,
+	)
+	devinConfig := []byte(
+		(`{"error":{"code":"permission_denied","message":"Unable to process request due to an MCP configuration ` +
+			`issue."}}`),
+	)
+	devinAccount := []byte(`{"error":{"code":"permission_denied","message":"This account cannot access the model."}}`)
+	devinWrongCode := []byte(
+		`{"error":{"code":"unauthenticated","message":"Your request was blocked by our content policy."}}`,
+	)
+	if !IsDevinRequestPermissionDenied(
+		http.StatusForbidden, devin,
+	) || !IsDevinRequestPermissionDenied(http.StatusForbidden, devinConfig) ||
+		IsDevinRequestPermissionDenied(
+			http.StatusForbidden, devinAccount,
+		) || IsDevinRequestPermissionDenied(http.StatusForbidden, devinWrongCode) ||
+		IsDevinRequestPermissionDenied(
+			http.StatusForbidden, []byte("permission_denied: Your request was blocked by our content policy."),
+		) ||
+		IsDevinRequestPermissionDenied(http.StatusTooManyRequests, devin) || IsRequestFault(
+		http.StatusForbidden, errors.New(string(devinAccount)),
+	) {
+		t.Fatal("Devin request and credential failures were not distinguished")
+	}
+	credit := []byte(
+		(`{"type":"error","error":{"type":"invalid_request_error","message":"Your credit balance is too low to ` +
+			`access the Anthropic API."}}`),
+	)
+	badInput := []byte(
+		`{"type":"error","error":{"type":"invalid_request_error","message":"The messages list cannot be empty."}}`,
+	)
+	quoted := []byte(
+		(`{"type":"error","error":{"type":"invalid_request_error","message":"Invalid content: Your credit ` +
+			`balance is too low to access the Anthropic API."}}`),
+	)
+	if !IsAnthropicCreditBalanceTooLow(
+		http.StatusBadRequest, credit,
+	) || IsAnthropicCreditBalanceTooLow(http.StatusBadRequest, badInput) ||
+		IsAnthropicCreditBalanceTooLow(
+			http.StatusBadRequest, quoted,
+		) || IsAnthropicCreditBalanceTooLow(http.StatusBadGateway, credit) ||
+		!IsRequestFault(http.StatusBadRequest, errors.New(string(badInput))) {
+		t.Fatal("Anthropic credit exhaustion and ordinary invalid input were not distinguished")
 	}
 }
 

@@ -2,6 +2,7 @@
 package pluginapi
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -66,10 +67,37 @@ type ConfigField struct {
 	Name string
 	// Type classifies the field value for management clients.
 	Type ConfigFieldType
+	// Default is an optional public display value. Use json.RawMessage("null") for an explicit null.
+	Default any `json:",omitempty"`
 	// EnumValues lists allowed values when Type is ConfigFieldTypeEnum.
 	EnumValues []string
 	// Description explains how the plugin uses the field.
 	Description string
+}
+
+// UnmarshalJSON preserves explicit JSON null and the precision of display defaults.
+func (f *ConfigField) UnmarshalJSON(data []byte) error {
+	type plain ConfigField
+	var wire struct {
+		*plain
+		Default json.RawMessage
+	}
+	var field ConfigField
+	wire.plain = (*plain)(&field)
+	if err := json.Unmarshal(data, &wire); err != nil {
+		return err
+	}
+	if string(wire.Default) == "null" {
+		field.Default = wire.Default
+	} else if len(wire.Default) != 0 {
+		decoder := json.NewDecoder(bytes.NewReader(wire.Default))
+		decoder.UseNumber()
+		if err := decoder.Decode(&field.Default); err != nil {
+			return err
+		}
+	}
+	*f = field
+	return nil
 }
 
 // Capabilities groups the optional host integration interfaces exposed by a plugin.
@@ -80,11 +108,15 @@ type Capabilities struct {
 	ModelProvider ModelProvider
 	// AuthProvider lets the host parse, login, poll, and refresh plugin provider auths.
 	AuthProvider AuthProvider
+	// AuthProviders registers additional login entries on schema 10 and newer.
+	AuthProviders []AuthProvider
 	// FrontendAuthProvider authenticates frontend requests before proxy handling.
 	FrontendAuthProvider FrontendAuthProvider
 	// FrontendAuthProviderExclusive makes this frontend auth provider the only active request auth provider when
 	// selected.
 	FrontendAuthProviderExclusive bool
+	FrontendAuthProviderOmitBody  bool
+	FrontendAuthOmitBody          bool
 	// Scheduler chooses an auth candidate before the built-in scheduler runs.
 	Scheduler Scheduler
 	// SchedulerAcrossPriorities includes available candidates from every priority tier.
@@ -109,7 +141,9 @@ type Capabilities struct {
 	// ResponseAfterTranslator normalizes translated responses before delivery.
 	ResponseAfterTranslator ResponseNormalizer
 	// RequestInterceptor rewrites execution requests before and after credential selection.
-	RequestInterceptor RequestInterceptor
+	RequestInterceptor               RequestInterceptor
+	RequestInterceptorOmitBodyBefore bool
+	RequestInterceptorOmitBodyAfter  bool
 	// RequestLifecyclePlugin asynchronously receives one terminal event for each request that reached request
 	// interception.
 	RequestLifecyclePlugin RequestLifecyclePlugin
@@ -187,6 +221,7 @@ type ModelInfo struct {
 
 // ThinkingSupport describes supported reasoning budget controls.
 type ThinkingSupport struct {
+	DisableType string `json:",omitempty"`
 	// Min is the minimum accepted reasoning budget.
 	Min int
 	// Max is the maximum accepted reasoning budget.
@@ -280,6 +315,31 @@ type AuthProvider interface {
 	RefreshAuth(context.Context, AuthRefreshRequest) (AuthRefreshResponse, error)
 }
 
+// MultiAuthProvider adds login identifiers distinct from the primary provider.
+type MultiAuthProvider interface {
+	AuthProvider
+	Identifiers() []string
+}
+
+// AuthProviderEntries adds optional display details for login portals.
+type AuthProviderEntries interface {
+	AuthProvider
+	AuthEntries() []AuthProviderEntry
+}
+
+// AuthCredentialProviders identifies the data providers a login implementation can handle.
+type AuthCredentialProviders interface {
+	AuthProvider
+	CredentialProviders() []string
+}
+
+// AuthProviderEntry describes a selectable login portal.
+type AuthProviderEntry struct {
+	Identifier string `json:"identifier"`
+	Name       string `json:"name,omitempty"`
+	Logo       string `json:"logo,omitempty"`
+}
+
 // AuthLoginStartRequest asks a plugin to start a provider login flow.
 type AuthLoginStartRequest struct {
 	// Provider is the provider key for the login flow.
@@ -351,6 +411,8 @@ type AuthLoginPollResponse struct {
 
 // AuthRefreshRequest asks a plugin to refresh provider auth data.
 type AuthRefreshRequest struct {
+	// OAuthProvider is the login portal selected for this credential when known.
+	OAuthProvider string `json:",omitempty"`
 	// AuthID identifies the auth record to refresh.
 	AuthID string
 	// AuthProvider identifies the credential provider.
@@ -382,12 +444,20 @@ type ModelRegistrar interface {
 
 // ModelRegistrationRequest carries host context for model registration.
 type ModelRegistrationRequest struct {
+	MultiProviderModels bool `json:"multi_provider_models,omitempty"`
 	// Plugin is the metadata of the plugin being registered.
 	Plugin Metadata
 }
 
+// ProviderModels associates a static model set with its provider.
+type ProviderModels struct {
+	Provider string      `json:"provider,omitempty"`
+	Models   []ModelInfo `json:"models,omitempty"`
+}
+
 // ModelRegistrationResponse returns provider and model metadata to register.
 type ModelRegistrationResponse struct {
+	Registrations []ProviderModels `json:"registrations,omitempty"`
 	// Provider is the provider key associated with the returned models.
 	Provider string
 	// Models is the complete set of plugin-provided models.
@@ -402,6 +472,7 @@ type ModelProvider interface {
 
 // StaticModelRequest carries host context for provider static models.
 type StaticModelRequest struct {
+	MultiProviderModels bool `json:"multi_provider_models,omitempty"`
 	// Plugin is the metadata of the plugin being registered.
 	Plugin Metadata
 	// Host contains relevant host configuration.
@@ -442,6 +513,7 @@ const (
 
 // ModelResponse returns provider and model metadata discovered by a plugin.
 type ModelResponse struct {
+	Registrations []ProviderModels `json:"registrations,omitempty"`
 	// Provider is the provider key associated with the returned models.
 	Provider string
 	// Models contains the discovered provider models.
@@ -460,6 +532,8 @@ type FrontendAuthProvider interface {
 
 // FrontendAuthRequest describes an inbound frontend authentication request.
 type FrontendAuthRequest struct {
+	// DecodedBody contains the decoded copy for a supported content encoding.
+	DecodedBody []byte `json:",omitempty"`
 	// Method is the HTTP method.
 	Method string
 	// Path is the request path.
@@ -487,6 +561,8 @@ const (
 	SchedulerBuiltinRoundRobin = "round-robin"
 	// SchedulerBuiltinFillFirst delegates auth selection to the built-in fill-first scheduler.
 	SchedulerBuiltinFillFirst = "fill-first"
+	SelectionIDMetadataKey    = "selection_id"
+	CallerScopeMetadataKey    = "caller_scope"
 )
 
 // Scheduler chooses an auth candidate before the built-in scheduler runs.
@@ -552,23 +628,27 @@ type SchedulerPickResponse struct {
 	RejectReason string
 	// RejectCode identifies the rejection; empty defaults to auth_unavailable.
 	RejectCode string
+	// ExcludeCandidates filters this selection pass without changing credential state.
+	ExcludeCandidates []string `json:",omitzero"`
 }
 
 // UnmarshalJSON accepts the existing Go-style fields and snake_case plugin responses.
 func (r *SchedulerPickResponse) UnmarshalJSON(data []byte) error {
 	var raw struct {
-		AuthID          *string `json:"AuthID"`
-		AltAuthID       *string `json:"auth_id"`
-		DelegateBuiltin *string `json:"DelegateBuiltin"`
-		AltDelegate     *string `json:"delegate_builtin"`
-		Handled         *bool   `json:"Handled"`
-		AltHandled      *bool   `json:"handled"`
-		Reject          *bool   `json:"Reject"`
-		AltReject       *bool   `json:"reject"`
-		RejectReason    *string `json:"RejectReason"`
-		AltRejectReason *string `json:"reject_reason"`
-		RejectCode      *string `json:"RejectCode"`
-		AltRejectCode   *string `json:"reject_code"`
+		AuthID               *string         `json:"AuthID"`
+		AltAuthID            *string         `json:"auth_id"`
+		DelegateBuiltin      *string         `json:"DelegateBuiltin"`
+		AltDelegate          *string         `json:"delegate_builtin"`
+		Handled              *bool           `json:"Handled"`
+		AltHandled           *bool           `json:"handled"`
+		Reject               *bool           `json:"Reject"`
+		AltReject            *bool           `json:"reject"`
+		RejectReason         *string         `json:"RejectReason"`
+		AltRejectReason      *string         `json:"reject_reason"`
+		RejectCode           *string         `json:"RejectCode"`
+		AltRejectCode        *string         `json:"reject_code"`
+		ExcludeCandidates    json.RawMessage `json:"ExcludeCandidates"`
+		AltExcludeCandidates json.RawMessage `json:"exclude_candidates"`
 	}
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return err
@@ -603,6 +683,13 @@ func (r *SchedulerPickResponse) UnmarshalJSON(data []byte) error {
 	} else if raw.AltRejectCode != nil {
 		r.RejectCode = *raw.AltRejectCode
 	}
+	excluded := raw.ExcludeCandidates
+	if len(excluded) == 0 {
+		excluded = raw.AltExcludeCandidates
+	}
+	if len(excluded) != 0 {
+		return json.Unmarshal(excluded, &r.ExcludeCandidates)
+	}
 	return nil
 }
 
@@ -623,8 +710,28 @@ type HostHTTPClient interface {
 	DoStream(context.Context, HTTPRequest) (HTTPStreamResponse, error)
 }
 
+// HostAuthModelsRequest selects the credential already authorized for this callback.
+type HostAuthModelsRequest struct {
+	HostCallbackID string `json:"host_callback_id,omitempty"`
+	AuthIndex      string `json:"auth_index,omitempty"`
+}
+
+// HostAuthModelsResponse contains only model metadata for the authorized credential.
+type HostAuthModelsResponse struct {
+	Credentials []HostAuthModels `json:"credentials"`
+}
+
+type HostAuthModels struct {
+	ID        string   `json:"id"`
+	AuthIndex string   `json:"auth_index"`
+	Provider  string   `json:"provider"`
+	Models    []string `json:"models"`
+}
+
 // HostModelExecutionRequest describes a model execution request issued through the host.
 type HostModelExecutionRequest struct {
+	// CallerScope is an opaque handle confirmed by the host for the active request.
+	CallerScope string `json:"caller_scope,omitempty"`
 	// EntryProtocol is the inbound client protocol format.
 	EntryProtocol string `json:"entry_protocol"`
 	// ExitProtocol is the target provider protocol format.
@@ -859,6 +966,14 @@ type ExecutorRequest struct {
 	HTTPClient HostHTTPClient `json:"-"`
 }
 
+// UsageAttribution describes the upstream account observed by a plugin executor.
+// The host keeps its own selected credential and redacts Source before publishing usage.
+type UsageAttribution struct {
+	AuthIndex string `json:"auth_index,omitempty"`
+	AuthType  string `json:"auth_type,omitempty"`
+	Source    string `json:"source,omitempty"`
+}
+
 // ExecutorResponse returns a non-streaming executor result.
 type ExecutorResponse struct {
 	// Payload contains the raw response body.
@@ -866,7 +981,8 @@ type ExecutorResponse struct {
 	// Headers contains response headers to forward or inspect.
 	Headers http.Header
 	// Metadata is an extension bag for executor-specific response data.
-	Metadata map[string]any
+	Metadata    map[string]any
+	Attribution *UsageAttribution `json:"attribution,omitempty"`
 }
 
 // ExecutorStreamResponse returns a streaming executor result.
@@ -874,7 +990,8 @@ type ExecutorStreamResponse struct {
 	// Headers contains response headers available before stream chunks.
 	Headers http.Header
 	// Chunks yields streaming payload chunks until the channel closes.
-	Chunks <-chan ExecutorStreamChunk
+	Chunks      <-chan ExecutorStreamChunk
+	Attribution *UsageAttribution `json:"attribution,omitempty"`
 }
 
 // ExecutorStreamChunk carries one streaming payload chunk or an error.
@@ -977,6 +1094,7 @@ type ResponseTransformRequest struct {
 
 // RequestInterceptRequest describes a request about to be executed upstream.
 type RequestInterceptRequest struct {
+	CallerScope string `json:",omitempty"`
 	// RequestID uniquely identifies one model execution and correlates it with RequestCompletion.
 	RequestID string
 	// TraceID identifies the parent inbound HTTP request when available.
@@ -1001,6 +1119,8 @@ type RequestInterceptRequest struct {
 
 // RequestInterceptResponse returns request modifications.
 type RequestInterceptResponse struct {
+	// TerminateScope may be credential only for an after-auth termination.
+	TerminateScope string `json:",omitempty"`
 	// Path overrides the target request path when set.
 	Path string `json:"path,omitempty"`
 	// Headers replaces matching current request headers and preserves headers not mentioned here.
@@ -1049,8 +1169,15 @@ type RequestCompletion struct {
 	Metadata       map[string]any
 }
 
+const (
+	ResponseInterceptKindModelList   = "model_list"
+	ResponseInterceptKindExecution   = "execution"
+	ResponseInterceptKindCountTokens = "count_tokens"
+)
+
 // ResponseInterceptRequest describes a successful non-streaming response.
 type ResponseInterceptRequest struct {
+	Kind            string `json:",omitempty"`
 	RequestID       string
 	SourceFormat    string
 	Model           string
@@ -1328,6 +1455,10 @@ type ManagementResponse struct {
 
 // UsageRecord describes request usage and billing metadata.
 type UsageRecord struct {
+	// SelectionID identifies the host's successful credential selection when known.
+	SelectionID string `json:",omitempty"`
+	// EffectiveServiceTier is the tier used for accounting when known.
+	EffectiveServiceTier string `json:",omitempty"`
 	// RequestID identifies the model execution shared with lifecycle events.
 	RequestID string
 	// TraceID identifies the inbound HTTP request when available.
@@ -1362,10 +1493,14 @@ type UsageRecord struct {
 	Source string
 	// ReasoningEffort records the requested reasoning effort.
 	ReasoningEffort string
-	// ServiceTier records the client-requested service tier for compatibility.
+	// ServiceTier 保留现有用量字段的兼容行为
 	ServiceTier string
-	// RequestServiceTier explicitly records the client-requested service tier.
+	// RequestServiceTier 保留原请求档位字段，和 ServiceTier 同值
 	RequestServiceTier string
+	// RequestedServiceTier 记录客户端档位，旧用量事件可缺省
+	RequestedServiceTier string `json:",omitempty"`
+	// SentServiceTier 记录最终出站请求中的档位，未观察到时为空
+	SentServiceTier string `json:",omitempty"`
 	// ResponseServiceTier records the final tier reported by the upstream response.
 	ResponseServiceTier string
 	// Generate reports whether the client requested actual generation.
@@ -1397,6 +1532,20 @@ type UsageFailure struct {
 
 // UsageDetail contains token accounting counters.
 type UsageDetail struct {
+	// Cache creation windows and modality counts are omitted when the host lacks a measured value.
+	CacheCreation5mTokens *int64 `json:",omitempty"`
+	CacheCreation1hTokens *int64 `json:",omitempty"`
+	TextInputTokens       *int64 `json:",omitempty"`
+	ImageInputTokens      *int64 `json:",omitempty"`
+	AudioInputTokens      *int64 `json:",omitempty"`
+	VideoInputTokens      *int64 `json:",omitempty"`
+	FileInputTokens       *int64 `json:",omitempty"`
+	CachedTextTokens      *int64 `json:",omitempty"`
+	CachedImageTokens     *int64 `json:",omitempty"`
+	CachedAudioTokens     *int64 `json:",omitempty"`
+	TextOutputTokens      *int64 `json:",omitempty"`
+	ImageOutputTokens     *int64 `json:",omitempty"`
+	AudioOutputTokens     *int64 `json:",omitempty"`
 	// InputTokens is the prompt or input token count.
 	InputTokens int64
 	// OutputTokens is the completion or output token count.

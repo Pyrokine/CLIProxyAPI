@@ -20,6 +20,7 @@ import (
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/buildinfo"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/config"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/util"
+	"github.com/Pyrokine/CLIProxyAPI/v6/sdk/api/handlers"
 	sdkconfig "github.com/Pyrokine/CLIProxyAPI/v6/sdk/config"
 	"github.com/Pyrokine/CLIProxyAPI/v6/sdk/proxyutil"
 	"github.com/gin-gonic/gin"
@@ -252,17 +253,30 @@ func (h *Handler) GetVersion(c *gin.Context) {
 			"commit":            buildinfo.Commit,
 			"min_panel_version": minPanelVersion,
 			"features": gin.H{
-				"plugins":                true,
-				"management_session_ttl": true,
+				"plugins":                    true,
+				"management_session_ttl":     true,
+				"payload_replace":            true,
+				"deployment_config_settings": true,
+				"tls_handshake_timeout":      true,
 			},
 		},
 	)
 }
 
+func managementBodyErrorStatus(c *gin.Context, err error) int {
+	limit := c.GetInt64(handlers.MaxRequestBodyBytesContextKey)
+	if exceeded, ok := errors.AsType[*http.MaxBytesError](err); limit > 0 && ok && exceeded.Limit == limit {
+		return http.StatusRequestEntityTooLarge
+	}
+	return http.StatusBadRequest
+}
+
 func readConfigYAMLBody(c *gin.Context) ([]byte, error) {
 	body, err := io.ReadAll(io.LimitReader(c.Request.Body, maxConfigYAMLBytes+1))
 	if err != nil {
-		if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
+		if _, ok := errors.AsType[*http.MaxBytesError](err); ok && managementBodyErrorStatus(
+			c, err,
+		) != http.StatusRequestEntityTooLarge {
 			return nil, errConfigYAMLBodyTooLarge
 		}
 		return nil, err
@@ -576,7 +590,9 @@ func (h *Handler) PutConfigYAML(c *gin.Context) {
 	warnings := beginConfigCommitWarnings(c)
 	body, err := readConfigYAMLBody(c)
 	if err != nil {
-		if errors.Is(err, errConfigYAMLBodyTooLarge) {
+		if errors.Is(err, errConfigYAMLBodyTooLarge) || managementBodyErrorStatus(
+			c, err,
+		) == http.StatusRequestEntityTooLarge {
 			rejectMutation(mutationRequestContext(c))
 			c.JSON(http.StatusRequestEntityTooLarge, gin.H{"error": "body_too_large", "message": err.Error()})
 			return
@@ -972,7 +988,9 @@ func inferConfigValidationField(message string) string {
 func (h *Handler) ValidateConfigYAML(c *gin.Context) {
 	body, err := readConfigYAMLBody(c)
 	if err != nil {
-		if errors.Is(err, errConfigYAMLBodyTooLarge) {
+		if errors.Is(err, errConfigYAMLBodyTooLarge) || managementBodyErrorStatus(
+			c, err,
+		) == http.StatusRequestEntityTooLarge {
 			rejectMutation(mutationRequestContext(c))
 			c.JSON(http.StatusRequestEntityTooLarge, gin.H{"error": "body_too_large", "message": err.Error()})
 			return

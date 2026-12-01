@@ -46,6 +46,7 @@ func (a *applier) Apply(body []byte, config thinking.Config, modelInfo *registry
 	if body, ok = thinking.ValidateGeminiPreconditions(body, config); !ok {
 		return body, nil
 	}
+	body = normalizeThinkingConfigAlias(body)
 
 	isClaude := strings.Contains(strings.ToLower(modelInfo.ID), "claude")
 
@@ -70,6 +71,7 @@ func (a *applier) applyCompatible(body []byte, config thinking.Config, modelInfo
 	if body, ok = thinking.ValidateGeminiPreconditions(body, config); !ok {
 		return body, nil
 	}
+	body = normalizeThinkingConfigAlias(body)
 
 	isClaude := false
 	if modelInfo != nil {
@@ -85,6 +87,30 @@ func (a *applier) applyCompatible(body []byte, config thinking.Config, modelInfo
 	}
 
 	return a.applyBudgetFormat(body, config, modelInfo, isClaude)
+}
+
+func normalizeThinkingConfigAlias(body []byte) []byte {
+	const aliasPath = "request.generationConfig.thinking_config"
+	alias := gjson.GetBytes(body, aliasPath)
+	if !alias.Exists() {
+		return body
+	}
+	canonical := gjson.GetBytes(body, thinking.GeminiCLIPrefix)
+	if alias.IsObject() {
+		if !canonical.IsObject() {
+			body, _ = sjson.SetRawBytes(body, thinking.GeminiCLIPrefix, []byte(alias.Raw))
+		} else if !canonical.Get("includeThoughts").IsBool() && !canonical.Get("include_thoughts").IsBool() {
+			include := alias.Get("includeThoughts")
+			if !include.IsBool() {
+				include = alias.Get("include_thoughts")
+			}
+			if include.IsBool() {
+				body, _ = sjson.SetBytes(body, thinking.GeminiCLIPrefix+".includeThoughts", include.Bool())
+			}
+		}
+	}
+	body, _ = sjson.DeleteBytes(body, aliasPath)
+	return body
 }
 
 // applyBudgetFormat applies Claude-specific budget normalization then delegates to shared logic.
@@ -134,7 +160,7 @@ func (a *applier) normalizeClaudeBudget(budget int, payload []byte, modelInfo *r
 	}
 	if minBudget > 0 && budget >= 0 && budget < minBudget {
 		// Budget is below minimum, remove thinking config entirely
-		payload, _ = sjson.DeleteBytes(payload, "request.generationConfig.thinkingConfig")
+		payload, _ = sjson.DeleteBytes(payload, thinking.GeminiCLIPrefix)
 		return -2, payload
 	}
 

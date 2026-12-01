@@ -37,6 +37,17 @@ func runResponsesWebsocketForwardError(
 	blockWriter ...bool,
 ) ([][]byte, responsesWebsocketForwardTestResult, error) {
 	t.Helper()
+	return runResponsesWebsocketForwardErrorWithHeaders(t, payload, errMsg, nil, blockWriter...)
+}
+
+func runResponsesWebsocketForwardErrorWithHeaders(
+	t *testing.T,
+	payload []byte,
+	errMsg *handlers.ErrorMessage,
+	headers http.Header,
+	blockWriter ...bool,
+) ([][]byte, responsesWebsocketForwardTestResult, error) {
+	t.Helper()
 	gin.SetMode(gin.TestMode)
 
 	resultCh := make(chan responsesWebsocketForwardTestResult, 1)
@@ -94,7 +105,7 @@ func runResponsesWebsocketForwardError(
 	)
 	defer server.Close()
 
-	conn, _, errDial := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(server.URL, "http"), nil)
+	conn, _, errDial := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(server.URL, "http"), headers)
 	if errDial != nil {
 		t.Fatalf("dial websocket: %v", errDial)
 	}

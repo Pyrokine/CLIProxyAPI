@@ -186,7 +186,7 @@ func TestRefreshAuthViaHomePreservesMarkedUpstreamResponse(t *testing.T) {
 							direct,
 						)
 					}
-					failure := failFromErrors(nil, cause)
+					failure := failFromErrors(t.Context(), nil, cause)
 					if failure.StatusCode != test.status || failure.Body != test.body {
 						t.Fatalf("usage failure=%#v", failure)
 					}
@@ -253,7 +253,7 @@ func TestRefreshAuthViaHomeKeepsControlErrorsPrivate(t *testing.T) {
 	if _, direct := clienterror.ResponseBodyFromError(err); direct {
 		t.Fatal("unmarked control error became direct response")
 	}
-	failure := failFromErrors(err)
+	failure := failFromErrors(t.Context(), err)
 	if failure.StatusCode != http.StatusUnauthorized || failure.Body != "credential unauthorized" {
 		t.Fatalf("failure=%#v", failure)
 	}

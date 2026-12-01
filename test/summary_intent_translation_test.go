@@ -3,6 +3,8 @@ package test
 import (
 	"testing"
 
+	"github.com/Pyrokine/CLIProxyAPI/v6/internal/registry"
+	"github.com/Pyrokine/CLIProxyAPI/v6/internal/runtime/executor/helps"
 	_ "github.com/Pyrokine/CLIProxyAPI/v6/internal/thinking/provider/antigravity"
 	_ "github.com/Pyrokine/CLIProxyAPI/v6/internal/translator"
 	sdktranslator "github.com/Pyrokine/CLIProxyAPI/v6/sdk/translator"
@@ -162,6 +164,84 @@ func TestInvalidInteractionsSummaryDoesNotWriteTargetControl(t *testing.T) {
 				)
 				if result := gjson.GetBytes(out, test.path); result.Exists() {
 					t.Fatalf("invalid Interactions summary wrote %s=%s; body=%s", test.path, result.Raw, out)
+				}
+			},
+		)
+	}
+}
+
+func TestSummaryIntentAtExecutorPreparation(t *testing.T) {
+	const model = "summary-capability-fixture"
+	reg := registry.GetGlobalRegistry()
+	for provider, modelInfo := range map[string]*registry.ModelInfo{
+		"claude": {ID: model, Type: "claude", Thinking: &registry.ThinkingSupport{Min: 1024, Max: 16384}},
+		"gemini": {
+			ID: model, Type: "gemini",
+			Thinking: &registry.ThinkingSupport{Levels: []string{"low", "high"}},
+		},
+		"antigravity": {ID: model, Type: "antigravity", Thinking: &registry.ThinkingSupport{Min: 128, Max: 16384}},
+	} {
+		id := t.Name() + "/" + provider
+		reg.RegisterClient(id, provider, []*registry.ModelInfo{modelInfo})
+		t.Cleanup(func() { reg.UnregisterClient(id) })
+	}
+	const nativeHistory = `[{"role":"assistant","content":[{"type":"thinking",` +
+		`"thinking":"","signature":"opaque-fixture"}]},{"role":"user","content":"continue"}]`
+	const summaryDisabled = `{"input":"fixture","reasoning":{"summary":null}}`
+	const antigravityThinking = "request.generationConfig.thinkingConfig."
+	for _, tc := range []struct {
+		name, from, to, source string
+		fields                 map[string]string
+	}{
+		{
+			"Claude summary without effort", "openai-response", "claude",
+			`{"input":"fixture","reasoning":{"summary":"auto"}}`,
+			map[string]string{
+				"thinking.type": `"enabled"`, "thinking.budget_tokens": "1024",
+				"thinking.display": `"summarized"`,
+			},
+		},
+		{
+			"Claude disabled summary leaves thinking absent", "openai-response", "claude", summaryDisabled,
+			map[string]string{"thinking": ""},
+		},
+		{
+			"Gemini summary can be explicitly disabled", "openai-response", "gemini", summaryDisabled,
+			map[string]string{"generationConfig.thinkingConfig.includeThoughts": "false"},
+		},
+		{
+			"Antigravity native budget keeps summary absent", "antigravity", "antigravity",
+			`{"request":{"generationConfig":{"thinkingConfig":{"thinkingBudget":8192}},` +
+				`"contents":[{"role":"user","parts":[{"text":"fixture"}]}]}}`,
+			map[string]string{
+				antigravityThinking + "thinkingBudget": "8192", antigravityThinking + "includeThoughts": "",
+			},
+		},
+		{
+			"Claude omission preserves original signature history", "claude", "claude",
+			`{"model":"` +
+				model + `","thinking":{"type":"enabled","budget_tokens":1024},"messages":` + nativeHistory + `}`,
+			map[string]string{"thinking.display": "", "messages": nativeHistory},
+		},
+	} {
+		t.Run(
+			tc.name, func(t *testing.T) {
+				source := []byte(tc.source)
+				out, err := sdktranslator.TranslateRequestChecked(
+					t.Context(), sdktranslator.FromString(tc.from),
+					sdktranslator.FromString(tc.to), model, source, false,
+				)
+				if err != nil {
+					t.Fatal(err)
+				}
+				out, err = helps.ApplyThinkingWithSourcePayload(out, source, source, model, tc.from, tc.to, tc.to)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for path, want := range tc.fields {
+					if got := gjson.GetBytes(out, path).Raw; got != want {
+						t.Errorf("%s = %s, want %s; request=%s", path, got, want, out)
+					}
 				}
 			},
 		)

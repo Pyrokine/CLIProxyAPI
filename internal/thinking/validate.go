@@ -179,7 +179,7 @@ func validateConfig(
 	if config.Mode == ModeNone && toFormat == "claude" {
 		config.Budget = 0
 		config.Level = ""
-		if cannotDisableLevelModel && len(support.Levels) > 0 {
+		if cannotDisableLevelModel && support.DisableType != "between_tools" && len(support.Levels) > 0 {
 			config.Mode = ModeLevel
 			config.Level = Level(support.Levels[0])
 		}

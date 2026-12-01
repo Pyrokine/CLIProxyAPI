@@ -99,6 +99,10 @@ var reviewedInPlaceByteWrites = map[string]reviewedInPlaceByteWrite{
 		2,
 		"仅修改 bytes.Clone 的五位 CCH，GJSON 结果来自原始 body，hash view 由独立 append 构造且不返回别名",
 	},
+	"internal/runtime/executor/claude_web_search_replay.go": {
+		2,
+		"copies two digests into a new local array without writing to the request body",
+	},
 	"internal/usage/backup.go": {
 		1,
 		"copies a decoded fingerprint into a local fixed-size array",

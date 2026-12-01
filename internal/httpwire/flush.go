@@ -26,6 +26,21 @@ func FlushResponse(writer http.ResponseWriter) error {
 	}
 }
 
+// FinishStreamResponse uses a writer's terminal flush when available, including on failure.
+func FinishStreamResponse(writer http.ResponseWriter) (bool, error) {
+	for writer != nil {
+		if finisher, ok := writer.(interface{ FinishStream() (bool, error) }); ok {
+			return finisher.FinishStream()
+		}
+		unwrapper, ok := writer.(interface{ Unwrap() http.ResponseWriter })
+		if !ok {
+			break
+		}
+		writer = unwrapper.Unwrap()
+	}
+	return false, nil
+}
+
 func isGinResponseWriter(writer http.ResponseWriter) bool {
 	t := reflect.TypeOf(writer)
 	return t != nil && t.Kind() == reflect.Pointer &&

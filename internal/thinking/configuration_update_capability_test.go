@@ -579,3 +579,71 @@ func TestNativeConfigurationUpdateEffectiveEffortLog(t *testing.T) {
 		}
 	}
 }
+
+func TestNativeResponsesValidatesEachKnownModelEffort(t *testing.T) {
+	model := &registry.ModelInfo{
+		ID: "selected", Type: "codex", SupportConfigurationUpdate: true,
+		Thinking: &registry.ThinkingSupport{Levels: []string{"low", "high"}},
+	}
+	const message = `,{"type":"message","role":"user","reasoning":{"effort":"not-an-update"}},`
+	for _, tc := range []struct {
+		name, baseline, update, suffix string
+		wantErr                        bool
+	}{
+		{"invalid later update", `"high"`, `"invalid"`, "", true},
+		{"invalid baseline", `"invalid"`, `"low"`, "", true},
+		{"suffix overrides baseline", `"invalid"`, `"none"`, "(high)", false},
+		{"suffix keeps validating later updates", `"invalid"`, `"invalid"`, "(high)", true},
+		{"non-string legacy values remain unmodified", `null`, `9`, "", false},
+		{"explicit none stays in the timeline", `"high"`, `"none"`, "", false},
+	} {
+		t.Run(
+			tc.name, func(t *testing.T) {
+				const template = `{"reasoning":{"effort":`
+				tail := `,"summary":"auto"},"input":[{"type":"configuration_update","reasoning":{"effort":"low"}}` +
+					message +
+					`{"type":"configuration_update","reasoning":{"effort":` + tc.update + `}}]}`
+				body := []byte(template + tc.baseline + tail)
+				out, err := thinking.ApplyThinkingWithModelInfoAndSummary(
+					body, body, model.ID+tc.suffix, "codex", "codex", "codex", model, thinking.SummaryConfig{},
+				)
+				if (err != nil) != tc.wantErr {
+					t.Fatalf("effort validation: %s, %v", out, err)
+				}
+				want := string(body)
+				if !tc.wantErr && tc.suffix != "" {
+					want = template + `"high"` + tail
+				}
+				if string(out) != want {
+					t.Fatalf("effort or input timeline = %s, want %s", out, want)
+				}
+			},
+		)
+	}
+}
+
+func TestResponsesUnsupportedConfigurationUpdatesKeepEmptyInputsAndOtherFields(t *testing.T) {
+	model := &registry.ModelInfo{
+		ID: "selected", Type: "codex", Thinking: &registry.ThinkingSupport{Levels: []string{"low", "high"}},
+	}
+	for _, tc := range []struct{ body, want string }{
+		{
+			`{"input":[],"reasoning":{"effort":"low","summary":"auto"}}`,
+			`{"input":[],"reasoning":{"effort":"low","summary":"auto"}}`,
+		},
+		{`{"input":[`, `{"input":[`},
+		{
+			(`{"input":[{"type":"configuration_update","reasoning":{"effort":"low"}},{` +
+				`"type":"configuration_update","reasoning":{"effort":"high"}}],"reasoning":{"summary":"auto"}}`),
+			`{"input":[],"reasoning":{"summary":"auto","effort":"high"}}`,
+		},
+	} {
+		body := []byte(tc.body)
+		out, err := thinking.ApplyThinkingWithModelInfoAndSummary(
+			body, body, model.ID, "codex", "codex", "codex", model, thinking.SummaryConfig{},
+		)
+		if err != nil || string(out) != tc.want {
+			t.Errorf("empty input boundary: %s, %v; want %s", out, err, tc.want)
+		}
+	}
+}

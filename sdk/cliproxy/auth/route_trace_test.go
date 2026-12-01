@@ -399,13 +399,35 @@ func TestManagerRouteTraceMetadataIsHiddenFromExtensions(t *testing.T) {
 			assertNoRouteTraceMetadata(t, executor.executeMetadata)
 			assertNoRouteTraceMetadata(t, interceptorMetadata)
 
+			countMetadata := newMetadata(model)
+			var countNotified []string
+			countMetadata[cliproxyexecutor.SelectedAuthCallbackMetadataKey] = func(id string) {
+				countNotified = append(countNotified, id)
+			}
 			if _, errCount := manager.ExecuteCount(
 				context.Background(),
 				[]string{provider},
 				cliproxyexecutor.Request{Model: model},
-				cliproxyexecutor.Options{Metadata: newMetadata(model)},
+				cliproxyexecutor.Options{
+					Metadata: countMetadata, RequestAfterAuthInterceptor: func(
+						_ context.Context, req cliproxyexecutor.RequestAfterAuthInterceptRequest,
+					) cliproxyexecutor.RequestAfterAuthInterceptResponse {
+						req.Options.Metadata[cliproxyexecutor.SelectedAuthMetadataKey] = "unselected"
+						return cliproxyexecutor.RequestAfterAuthInterceptResponse{
+							Handled: true, Request: req.Request, Options: req.Options,
+						}
+					},
+				},
 			); errCount != nil {
 				t.Fatalf("ExecuteCount() error = %v", errCount)
+			}
+			const selectedID = "route-trace-extension-selector-auth"
+			if !reflect.DeepEqual(countNotified, []string{selectedID}) ||
+				executor.countMetadata[cliproxyexecutor.SelectedAuthMetadataKey] != selectedID {
+				t.Fatalf(
+					"count selection callbacks = %v, executor selection = %v", countNotified,
+					executor.countMetadata[cliproxyexecutor.SelectedAuthMetadataKey],
+				)
 			}
 			assertNoRouteTraceMetadata(t, executor.countMetadata)
 
@@ -881,13 +903,21 @@ func TestManagerRouteTracePrepareFailureFallsBack(t *testing.T) {
 		&Auth{ID: "route-trace-prepare-b", Index: "prepare-index-b", Provider: provider},
 	)
 	recorder := &routeTraceTestRecorder{}
+	opts := routeTraceTestOptions(recorder.Add)
+	var notified []string
+	opts.Metadata[cliproxyexecutor.SelectedAuthCallbackMetadataKey] = func(id string) {
+		notified = append(notified, id)
+	}
 
 	response, errExecute := manager.Execute(
 		context.Background(),
 		[]string{provider},
 		cliproxyexecutor.Request{Model: model},
-		routeTraceTestOptions(recorder.Add),
+		opts,
 	)
+	if !reflect.DeepEqual(notified, []string{"route-trace-prepare-b"}) {
+		t.Fatalf("selected credential callbacks = %v, want only the executed credential", notified)
+	}
 	if errExecute != nil {
 		t.Fatalf("Execute() error = %v", errExecute)
 	}
@@ -1023,6 +1053,12 @@ func runRouteTraceCallbackEquivalenceScenario(
 	expectedCalls := []string{authA}
 	if got := executor.ExecuteCalls(); !reflect.DeepEqual(got, expectedCalls) {
 		t.Fatalf("execute calls = %v, want %v", got, expectedCalls)
+	}
+	if !reflect.DeepEqual(selectedAuthCallbacks, expectedCalls) || len(selectedIndexCallbacks) != len(expectedCalls) {
+		t.Fatalf(
+			"selection callbacks = %v, index callbacks = %v; want one per executed credential", selectedAuthCallbacks,
+			selectedIndexCallbacks,
+		)
 	}
 	if saturatedTrace != nil && saturatedTrace.Snapshot().TruncatedEvents == 0 {
 		t.Fatal("saturated collector did not record omitted events")
@@ -1210,6 +1246,9 @@ func runRouteTraceStreamEquivalenceScenario(
 	)
 	if got := executor.StreamCalls(); !reflect.DeepEqual(got, []string{authA}) {
 		t.Fatalf("stream calls = %v", got)
+	}
+	if !reflect.DeepEqual(selectedAuthCallbacks, []string{authA}) || len(selectedIndexCallbacks) != 1 {
+		t.Fatalf("stream selection callbacks = %v, index callbacks = %v", selectedAuthCallbacks, selectedIndexCallbacks)
 	}
 	result := routeTraceStreamEquivalenceResult{
 		streamCalls:            executor.StreamCalls(),

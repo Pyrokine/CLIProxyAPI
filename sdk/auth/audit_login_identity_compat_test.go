@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -50,6 +51,19 @@ func (s *auditIdentityStore) SaveWithBaseDir(
 func (s *auditIdentityStore) Delete(ctx context.Context, id string) error {
 	s.deletes++
 	return s.FileTokenStore.Delete(ctx, id)
+}
+
+func readLoginResultEntries(t *testing.T, dir string) []os.DirEntry {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return slices.DeleteFunc(
+		entries, func(entry os.DirEntry) bool {
+			return entry.IsDir() && entry.Name() == ".auth-file-locks"
+		},
+	)
 }
 
 func TestAuditMetaLoginReusesExistingIdentityBeforeSaving(t *testing.T) {
@@ -104,9 +118,8 @@ func TestAuditMetaLoginReusesExistingIdentityBeforeSaving(t *testing.T) {
 						store,
 					)
 				}
-				entries, err := os.ReadDir(root)
-				if err != nil || len(entries) != 1 {
-					t.Fatalf("credential files=%d error=%v", len(entries), err)
+				if entries := readLoginResultEntries(t, root); len(entries) != 1 {
+					t.Fatalf("credential files=%d", len(entries))
 				}
 				current, err := os.ReadFile(saved)
 				if err != nil {
@@ -229,9 +242,8 @@ func TestAuditClaudeLoginKeepsSameEmailOrganizationsSeparate(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	entries, err := os.ReadDir(root)
-	if err != nil || len(entries) != 2 {
-		t.Fatalf("organization files=%d error=%v", len(entries), err)
+	if entries := readLoginResultEntries(t, root); len(entries) != 2 {
+		t.Fatalf("organization files=%d", len(entries))
 	}
 	for _, org := range []string{"synthetic-org-a", "synthetic-org-b"} {
 		name := claudeauth.CredentialFileName("synthetic@example.test", org, "synthetic-account")

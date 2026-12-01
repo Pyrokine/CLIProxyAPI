@@ -1,12 +1,14 @@
 package handlers
 
 import (
+	"context"
 	"errors"
 	"io"
 	"net/http"
 	"slices"
 	"time"
 
+	"github.com/Pyrokine/CLIProxyAPI/v6/internal/httpwire"
 	internallogging "github.com/Pyrokine/CLIProxyAPI/v6/internal/logging"
 	coreexecutor "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/executor"
 	"github.com/gin-gonic/gin"
@@ -227,6 +229,36 @@ func (h *BaseAPIHandler) ForwardStream(
 	}
 }
 
+// DeliverTerminalStreamResponse writes the final stream bytes and flushes them under a write deadline.
+func DeliverTerminalStreamResponse(writer http.ResponseWriter, flusher http.Flusher, write func() error) error {
+	return deliverTerminalStreamResponseWithTimeout(writer, flusher, defaultStreamDeliveryTimeout, write)
+}
+
+func deliverTerminalStreamResponseWithTimeout(
+	writer http.ResponseWriter,
+	flusher http.Flusher,
+	timeout time.Duration,
+	write func() error,
+) error {
+	return withStreamWriteDeadline(
+		writer, timeout, func() error {
+			if write != nil {
+				if err := write(); err != nil {
+					return err
+				}
+			}
+			return flushTerminalStreamResponse(writer, flusher)
+		},
+	)
+}
+
+func flushTerminalStreamResponse(writer http.ResponseWriter, flusher http.Flusher) error {
+	if finished, err := httpwire.FinishStreamResponse(writer); finished {
+		return err
+	}
+	return FlushStreamResponse(writer, flusher)
+}
+
 // StreamChunkForwardOptions configures delivery-aware stream forwarding.
 type StreamChunkForwardOptions struct {
 	KeepAliveInterval  *time.Duration
@@ -306,7 +338,7 @@ func (h *BaseAPIHandler) ForwardStreamChunks(
 				if opts.DoneError != nil {
 					errDelivery = errors.Join(errDelivery, opts.DoneError())
 				}
-				errDelivery = errors.Join(errDelivery, FlushStreamResponse(c.Writer, flusher))
+				errDelivery = errors.Join(errDelivery, flushTerminalStreamResponse(c.Writer, flusher))
 				return errDelivery
 			},
 		)
@@ -315,6 +347,29 @@ func (h *BaseAPIHandler) ForwardStreamChunks(
 		if chunk.Acknowledge != nil {
 			chunk.Acknowledge(err)
 		}
+	}
+	pendingError := func() *ErrorMessage {
+		for errs != nil {
+			select {
+			case msg, ok := <-errs:
+				if !ok {
+					errs = nil
+				} else if msg != nil {
+					return msg
+				}
+			default:
+				return nil
+			}
+		}
+		return nil
+	}
+	cancelIncomplete := func(phaseError error) {
+		cause := context.Cause(c.Request.Context())
+		if msg := pendingError(); msg != nil {
+			cause = errors.Join(phaseError, msg.Error, cause)
+			AcknowledgeStreamError(msg, cause)
+		}
+		fail(cause)
 	}
 	postTerminalError := func(base, upstream error) error {
 		if upstream == nil {
@@ -332,21 +387,15 @@ func (h *BaseAPIHandler) ForwardStreamChunks(
 		for {
 			select {
 			case <-c.Request.Context().Done():
-				fail(c.Request.Context().Err())
+				cancelIncomplete(errStreamErrorAfterTransportTerminal)
 				return
 			case chunk, ok := <-data:
 				if !ok {
-					if errs != nil {
-						select {
-						case errMsg, okErr := <-errs:
-							if okErr && errMsg != nil {
-								err := postTerminalError(errStreamErrorAfterTransportTerminal, errMsg.Error)
-								AcknowledgeStreamError(errMsg, err)
-								fail(err)
-								return
-							}
-						default:
-						}
+					if errMsg := pendingError(); errMsg != nil {
+						err := postTerminalError(errStreamErrorAfterTransportTerminal, errMsg.Error)
+						AcknowledgeStreamError(errMsg, err)
+						fail(err)
+						return
 					}
 					cancel(nil)
 					return
@@ -385,6 +434,11 @@ func (h *BaseAPIHandler) ForwardStreamChunks(
 			cancel(nil)
 			return
 		}
+		if cause := context.Cause(c.Request.Context()); cause != nil {
+			AcknowledgeStreamError(errMsg, cause)
+			fail(errors.Join(errMsg.Error, cause))
+			return
+		}
 		MarkStreamRequestFailure(c, errMsg.Error)
 		if !c.Writer.Written() {
 			status := http.StatusInternalServerError
@@ -393,8 +447,8 @@ func (h *BaseAPIHandler) ForwardStreamChunks(
 			}
 			c.Status(status)
 		}
-		errDelivery := deliver(
-			func() error {
+		errDelivery := deliverTerminalStreamResponseWithTimeout(
+			c.Writer, flusher, deliveryTimeout, func() error {
 				if opts.WriteTerminalError == nil {
 					return nil
 				}
@@ -403,7 +457,7 @@ func (h *BaseAPIHandler) ForwardStreamChunks(
 		)
 		AcknowledgeStreamError(errMsg, errDelivery)
 		if errDelivery != nil {
-			fail(errDelivery)
+			fail(errors.Join(errMsg.Error, errDelivery))
 			return
 		}
 		cancel(errMsg.Error)
@@ -414,21 +468,15 @@ func (h *BaseAPIHandler) ForwardStreamChunks(
 		for {
 			select {
 			case <-c.Request.Context().Done():
-				fail(c.Request.Context().Err())
+				cancelIncomplete(errStreamErrorAfterProtocolTerminal)
 				return
 			case chunk, ok := <-data:
 				if !ok {
-					if errs != nil {
-						select {
-						case errMsg, okErr := <-errs:
-							if okErr && errMsg != nil {
-								err := postTerminalError(errStreamErrorAfterProtocolTerminal, errMsg.Error)
-								AcknowledgeStreamError(errMsg, err)
-								fail(err)
-								return
-							}
-						default:
-						}
+					if errMsg := pendingError(); errMsg != nil {
+						err := postTerminalError(errStreamErrorAfterProtocolTerminal, errMsg.Error)
+						AcknowledgeStreamError(errMsg, err)
+						fail(err)
+						return
 					}
 					fail(errStreamClosedBeforeTransportTerminal)
 					return
@@ -474,13 +522,9 @@ func (h *BaseAPIHandler) ForwardStreamChunks(
 	}
 	forwardChunk := func(chunk coreexecutor.StreamChunk) bool {
 		if chunk.Err != nil {
-			forwardTerminalError(
-				&ErrorMessage{
-					StatusCode:  http.StatusInternalServerError,
-					Error:       chunk.Err,
-					Acknowledge: chunk.Acknowledge,
-				},
-			)
+			msg := executionErrorMessage(chunk.Err)
+			msg.Acknowledge = chunk.Acknowledge
+			forwardTerminalError(msg)
 			return true
 		}
 		if chunk.Terminal {
@@ -517,25 +561,15 @@ func (h *BaseAPIHandler) ForwardStreamChunks(
 		return
 	}
 
-	var terminalErr *ErrorMessage
 	for {
 		select {
 		case <-c.Request.Context().Done():
-			fail(c.Request.Context().Err())
+			cancelIncomplete(nil)
 			return
 		case chunk, ok := <-data:
 			if !ok {
-				if terminalErr == nil {
-					select {
-					case errMsg, ok := <-errs:
-						if ok && errMsg != nil {
-							terminalErr = errMsg
-						}
-					default:
-					}
-				}
-				if terminalErr != nil {
-					forwardTerminalError(terminalErr)
+				if errMsg := pendingError(); errMsg != nil {
+					forwardTerminalError(errMsg)
 					return
 				}
 				if opts.RequireTerminal {
@@ -564,10 +598,9 @@ func (h *BaseAPIHandler) ForwardStreamChunks(
 				continue
 			}
 			if errMsg != nil {
-				terminalErr = errMsg
+				forwardTerminalError(errMsg)
+				return
 			}
-			forwardTerminalError(errMsg)
-			return
 		case <-keepAliveC:
 			var result KeepAliveWriteResult
 			errDelivery := deliver(

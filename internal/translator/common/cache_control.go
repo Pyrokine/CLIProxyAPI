@@ -1,28 +1,61 @@
 package common
 
 import (
+	"slices"
 	"strconv"
+	"strings"
 
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
 )
 
-// AttachMessageCacheControl 将消息级缓存标记写到最后一个内容块
+// AttachMessageCacheControl 将消息级缓存标记写到最后一个可承载的内容块
 func AttachMessageCacheControl(msg []byte, src gjson.Result) []byte {
-	content := gjson.GetBytes(msg, "content").Array()
-	if len(content) == 0 {
+	content := gjson.GetBytes(msg, "content")
+	if content.Type == gjson.String {
+		if strings.TrimSpace(content.String()) == "" {
+			return msg
+		}
+		block, _ := sjson.SetRawBytes([]byte(`{"type":"text"}`), "text", []byte(content.Raw))
+		block = AttachCacheControl(block, src)
+		if !gjson.GetBytes(block, "cache_control").Exists() {
+			return msg
+		}
+		out, err := sjson.SetRawBytes(msg, "content", JoinRawArray([][]byte{block}))
+		if err == nil {
+			return out
+		}
 		return msg
 	}
-	last := content[len(content)-1]
-	if last.Get("cache_control").Exists() || last.Get("type").String() == "thinking" {
-		return msg
+	for i, block := range slices.Backward(content.Array()) {
+		if !claudeCacheControlBlock(block) {
+			continue
+		}
+		updated := AttachCacheControl([]byte(block.Raw), src)
+		if string(updated) != block.Raw {
+			out, err := sjson.SetRawBytes(msg, "content."+strconv.Itoa(i), updated)
+			if err == nil {
+				return out
+			}
+		}
+		break
 	}
-	updated := AttachCacheControl([]byte(last.Raw), src)
-	out, err := sjson.SetRawBytes(msg, "content."+strconv.Itoa(len(content)-1), updated)
-	if err != nil {
-		return msg
+	return msg
+}
+
+func claudeCacheControlBlock(block gjson.Result) bool {
+	if !block.IsObject() {
+		return false
 	}
-	return out
+	switch block.Get("type").String() {
+	case "thinking", "redacted_thinking":
+		return false
+	case "text":
+		text := block.Get("text")
+		return text.Type == gjson.String && strings.TrimSpace(text.String()) != ""
+	default:
+		return true
+	}
 }
 
 // AttachToolMessageCacheControl 将首个有效内容标记或消息标记写到 tool_result 块
@@ -57,6 +90,10 @@ func AttachToolMessageCacheControl(msg []byte, src gjson.Result) []byte {
 
 // AttachCacheControl copies a Claude-compatible cache_control object from src onto dst.
 func AttachCacheControl(dst []byte, src gjson.Result) []byte {
+	block := gjson.ParseBytes(dst)
+	if !claudeCacheControlBlock(block) || block.Get("cache_control").Exists() {
+		return dst
+	}
 	cacheControl := src.Get("cache_control")
 	if !cacheControl.IsObject() || cacheControl.Get("type").Type != gjson.String ||
 		cacheControl.Get("type").String() != "ephemeral" {

@@ -39,6 +39,7 @@ import (
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/config"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/constant"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/home"
+	"github.com/Pyrokine/CLIProxyAPI/v6/internal/httpwire"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/logging"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/managementasset"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/modelcatalog"
@@ -255,6 +256,7 @@ type serverOptionConfig struct {
 	postAuthHook              auth.PostAuthHook
 	postAuthPersistHook       auth.PostAuthHook
 	pluginHost                *pluginhost.Host
+	interceptorHost           handlers.PluginInterceptorHost
 	managementConfigCommitted func(context.Context, ManagementConfigCommit) error
 	modelCatalogRuntimeSync   func(*config.Config) error
 	usageManager              *coreusage.Manager
@@ -564,12 +566,37 @@ func NewServer(
 	}
 
 	// Add middleware
+	var s *Server
 	engine.Use(logging.GinLogrusLogger())
 	engine.Use(logging.GinLogrusRecovery())
 	engine.Use(logging.CPATraceIDMiddleware())
+	engine.Use(
+		func(c *gin.Context) {
+			if current := s.configSnapshot(); current != nil && current.MaxRequestBodyBytes > 0 {
+				limit := current.MaxRequestBodyBytes
+				c.Set(handlers.MaxRequestBodyBytesContextKey, limit)
+				c.Request = c.Request.WithContext(httpwire.WithRequestBodyLimit(c.Request.Context(), limit))
+				if c.Request.Body != nil && c.Request.Body != http.NoBody {
+					c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, limit)
+				}
+			}
+			c.Next()
+		},
+	)
 	for _, mw := range optionState.extraMiddleware {
 		engine.Use(mw)
 	}
+
+	// The request logger wraps this writer so it sees the original response body.
+	engine.Use(
+		func(c *gin.Context) {
+			if current := s.configSnapshot(); current != nil && current.ResponseCompression.Enabled {
+				serveWithResponseCompression(c, current.ResponseCompression.MinBytes)
+				return
+			}
+			c.Next()
+		},
+	)
 
 	// Add request logging middleware (positioned after recovery, before auth)
 	// Resolve logs directory relative to the configuration file directory.
@@ -597,7 +624,6 @@ func NewServer(
 		}
 	}
 
-	var s *Server
 	engine.Use(
 		corsMiddleware(
 			func() []string {
@@ -607,6 +633,17 @@ func NewServer(
 				return cfg.CORSAllowedOrigins
 			},
 		),
+		func(c *gin.Context) {
+			if limit := c.GetInt64(handlers.MaxRequestBodyBytesContextKey); limit > 0 &&
+				c.Request.ContentLength > limit {
+				if c.Request.ProtoMajor == 1 {
+					c.Header("Connection", "close")
+				}
+				c.AbortWithStatusJSON(http.StatusRequestEntityTooLarge, gin.H{"error": "http: request body too large"})
+				return
+			}
+			c.Next()
+		},
 	)
 	wd, err := os.Getwd()
 	if err != nil {
@@ -659,8 +696,8 @@ func NewServer(
 		imageArtifactStore.StartCleaner()
 		baseHandlers.SetImageArtifactStore(imageArtifactStoreAdapter{store: imageArtifactStore})
 	}
+	baseHandlers.SetPluginHost(resolveInterceptorHost(optionState.pluginHost, optionState.interceptorHost))
 	if optionState.pluginHost != nil {
-		baseHandlers.SetPluginHost(optionState.pluginHost)
 		baseHandlers.SetTranslatorPluginHooks(optionState.pluginHost)
 		optionState.pluginHost.SetModelExecutor(baseHandlers)
 	}
@@ -1454,6 +1491,11 @@ func (s *Server) registerManagementRoutes() {
 		mgmt.POST("/session", s.mgmt.CreateManagementSession)
 		mgmt.DELETE("/session", s.mgmt.RevokeManagementSession)
 		mgmt.GET("/mutations/:mutation_id", s.mgmt.GetMutationResult)
+		mgmt.GET(
+			"/observability/requests/in-flight", func(c *gin.Context) {
+				c.JSON(http.StatusOK, s.handlers.AuthManager.InFlightSnapshot())
+			},
+		)
 		mgmt.GET("/usage", s.mgmt.GetUsageStatistics)
 		mgmt.GET("/usage-queue", s.mgmt.GetUsageQueue)
 		mgmt.GET("/usage/summary", s.mgmt.GetUsageSummary)
@@ -2094,6 +2136,7 @@ func authPolicyUnlockMiddleware() gin.HandlerFunc {
 				lock.release()
 			}
 		}
+		middleware.CaptureAuthenticatedRequestBody(c)
 		c.Next()
 	}
 }
@@ -3894,7 +3937,10 @@ func authMiddlewareWithErrorStyle(
 
 		statusCode := err.HTTPStatusCode()
 		message := "Unauthorized"
-		if statusCode >= http.StatusInternalServerError {
+		switch {
+		case statusCode == http.StatusRequestEntityTooLarge:
+			message = "Request body too large"
+		case statusCode >= http.StatusInternalServerError:
 			log.Errorf("authentication middleware error: %v", err)
 			message = "Authentication service error"
 		}

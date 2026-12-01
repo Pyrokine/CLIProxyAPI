@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 
 	codexmodels "github.com/Pyrokine/CLIProxyAPI/v6/internal/client/codex/models"
@@ -163,6 +164,16 @@ func (h *APIHandler) OpenAIModels(c *gin.Context) {
 				return cfg != nil && cfg.Client.Codex.EnableApplyPatch && h.SupportsApplyPatchModel(model)
 			},
 		)
+		if h.AuthManager != nil {
+			codexmodels.ApplyNativeToolSearch(
+				payload, func(model string) *bool {
+					if slices.Contains(registry.GetGlobalRegistry().GetModelProviders(model), "claude") {
+						return new(h.AuthManager.SupportsNativeToolSearchForModel(model))
+					}
+					return nil
+				},
+			)
+		}
 		body, err := codexmodels.MarshalCompact(payload)
 		if err != nil {
 			c.JSON(
@@ -194,10 +205,9 @@ func (h *APIHandler) OpenAIModels(c *gin.Context) {
 //   - c: The Gin context containing the HTTP request and response
 func (h *APIHandler) ChatCompletions(c *gin.Context) {
 	rawJSON, err := handlers.ReadRequestBody(c)
-	// If data retrieval fails, return a 400 Bad Request error.
 	if err != nil {
 		c.JSON(
-			http.StatusBadRequest, handlers.ErrorResponse{
+			handlers.RequestBodyErrorStatus(err), handlers.ErrorResponse{
 				Error: handlers.ErrorDetail{
 					Message: fmt.Sprintf("Invalid request: %v", err),
 					Type:    "invalid_request_error",
@@ -269,10 +279,9 @@ func shouldTreatAsResponsesFormat(rawJSON []byte) bool {
 //   - c: The Gin context containing the HTTP request and response
 func (h *APIHandler) Completions(c *gin.Context) {
 	rawJSON, err := handlers.ReadRequestBody(c)
-	// If data retrieval fails, return a 400 Bad Request error.
 	if err != nil {
 		c.JSON(
-			http.StatusBadRequest, handlers.ErrorResponse{
+			handlers.RequestBodyErrorStatus(err), handlers.ErrorResponse{
 				Error: handlers.ErrorDetail{
 					Message: fmt.Sprintf("Invalid request: %v", err),
 					Type:    "invalid_request_error",
@@ -685,6 +694,7 @@ func (h *APIHandler) handleStreamResult(
 	initial ...coreexecutor.StreamChunk,
 ) {
 	lifecycle := newOpenAIChatStreamLifecycle()
+	var streamFailure error
 	writeTerminalError := func(errMsg *handlers.ErrorMessage) error {
 		errMsg = sanitizeOpenAIUpstreamError(errMsg)
 		if errMsg == nil {
@@ -704,9 +714,26 @@ func (h *APIHandler) handleStreamResult(
 		)
 	}
 	h.ForwardStreamChunks(
-		c, flusher, cancel, data, errs, handlers.StreamChunkForwardOptions{
-			RequireTerminal: true,
+		c, flusher, func(err error) {
+			if streamFailure != nil && !errors.Is(err, streamFailure) {
+				err = errors.Join(streamFailure, err)
+			}
+			cancel(err)
+		}, data, errs, handlers.StreamChunkForwardOptions{
+			RequireTerminal:  true,
+			ProtocolTerminal: func() bool { return streamFailure != nil },
 			WriteChunk: func(chunk []byte) error {
+				root := gjson.ParseBytes(chunk)
+				event := root.Get("type").String()
+				if (event == "error" || (event == "" && root.Get("error").IsObject())) && json.Valid(chunk) {
+					status := responsesPayloadErrorStatus(chunk, http.StatusBadGateway)
+					streamFailure = errors.New(string(chunk))
+					handlers.MarkStreamRequestFailure(c, streamFailure)
+					if !c.Writer.Written() {
+						c.Status(status)
+					}
+					return writeTerminalError(&handlers.ErrorMessage{StatusCode: status, Error: streamFailure})
+				}
 				if err := lifecycle.observe(chunk); err != nil {
 					return err
 				}
@@ -722,6 +749,9 @@ func (h *APIHandler) handleStreamResult(
 			},
 			WriteTerminalError: writeTerminalError,
 			WriteDone: func() error {
+				if streamFailure != nil {
+					return streamFailure
+				}
 				if err := lifecycle.finalize(); err != nil {
 					return errors.Join(
 						err, writeTerminalError(

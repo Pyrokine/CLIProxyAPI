@@ -348,7 +348,7 @@ func TestExecutorsTranslateFreeformApplyPatch(t *testing.T) {
 					t.Run(
 						fmt.Sprintf("%s/stream=%t/invalid=%t/original=%t", tc.name, stream, invalid, original),
 						func(t *testing.T) {
-							const input = "*** Begin Patch\n中文🧪 <>&\n*** End Patch"
+							const input = "*** Begin Patch\n*** Add File: fixture.txt\n+中文🧪 <>&\n*** End Patch"
 							arguments, err := sjson.Set(`{}`, "input", input)
 							if err != nil {
 								t.Fatal(err)
