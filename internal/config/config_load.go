@@ -10,7 +10,6 @@ import (
 	"time"
 
 	log "github.com/sirupsen/logrus"
-	"golang.org/x/crypto/bcrypt"
 	"gopkg.in/yaml.v3"
 )
 
@@ -143,12 +142,37 @@ func validateTransientErrorCooldownYAML(data []byte) error {
 	return fmt.Errorf("transient-error-cooldown-seconds must be an integer")
 }
 
+// defaultConfigForYAML supplies defaults for keys absent from the YAML document.
+func defaultConfigForYAML() Config {
+	var cfg Config
+	cfg.Host = "127.0.0.1" // Default to loopback only; explicit config required for network exposure.
+	cfg.ErrorLogsMaxFiles = defaultErrorLogsMaxFiles
+	cfg.RedisUsageQueueRetentionSeconds = 60
+	cfg.ImageArtifactCache.RetentionDays = defaultImageArtifactRetentionDays
+	cfg.ImageArtifactCache.MaxTotalSizeMB = defaultImageArtifactCacheSizeMB
+	cfg.Pprof.Addr = DefaultPprofAddr
+	cfg.RemoteManagement.PanelGitHubRepository = DefaultPanelGitHubRepository
+	cfg.RemoteManagement.CPAGitHubRepository = defaultCPAGitHubRepository
+	cfg.CredentialInFlight = DefaultCredentialInFlightConfig()
+	cfg.WebsocketAuth = true // Require authentication for WebSocket connections by default.
+	// Quota refresh defaults to disabled (R-095); intervals must match quota.DefaultConfig.
+	cfg.QuotaRefresh.Interval = 600     // 10 minutes
+	cfg.QuotaRefresh.MaxInterval = 1800 // 30 minutes
+	// UsageRetention zero-values are handled by persister.NewPersister (0 → default, -1 → disabled).
+	// The refresh intervals use 0 as disabled and need explicit defaults before decoding.
+	cfg.AutoRefreshInterval = defaultAutoRefreshInterval
+	cfg.ModelRefreshInterval = defaultModelRefreshInterval
+	return cfg
+}
+
 // LoadConfigOptional reads YAML from configFile.
 // If optional is true and the file is missing, it returns an empty Config.
 // If optional is true and the file is empty or invalid, it returns an empty Config.
 func LoadConfigOptional(configFile string, optional bool) (*Config, error) {
-	// Read the entire configuration file into memory.
-	data, err := os.ReadFile(configFile)
+	base, err := ReadConfigFile(configFile)
+	if err == nil && !base.Exists() {
+		err = os.ErrNotExist
+	}
 	if err != nil {
 		if optional {
 			if os.IsNotExist(err) || errors.Is(err, syscall.EISDIR) {
@@ -159,9 +183,18 @@ func LoadConfigOptional(configFile string, optional bool) (*Config, error) {
 		return nil, fmt.Errorf("failed to read config file: %w", err)
 	}
 
+	data := base.Data
 	// In cloud deploy mode (optional=true), if file is empty or contains only whitespace, return empty config.
 	if optional && len(data) == 0 {
 		return &Config{CredentialInFlight: DefaultCredentialInFlightConfig()}, nil
+	}
+
+	if _, errDecode := decodeConfigYAMLStream(data, false); errDecode != nil {
+		if optional {
+			log.Warn("invalid optional configuration; waiting for a valid configuration")
+			return &Config{CredentialInFlight: DefaultCredentialInFlightConfig()}, nil
+		}
+		return nil, fmt.Errorf("failed to parse config file: %w", errDecode)
 	}
 
 	if errValidate := validateManagementSecretYAML(data); errValidate != nil {
@@ -189,36 +222,7 @@ func LoadConfigOptional(configFile string, optional bool) (*Config, error) {
 		return nil, fmt.Errorf("failed to validate config file: %w", errValidate)
 	}
 
-	// Unmarshal the YAML data into the Config struct.
-	var cfg Config
-	// Set defaults before unmarshal so that absent keys keep defaults.
-	cfg.Host = "127.0.0.1" // Default to loopback only; explicit config required for network exposure
-	cfg.LoggingToFile = false
-	cfg.LogsMaxTotalSizeMB = 0
-	cfg.ErrorLogsMaxFiles = defaultErrorLogsMaxFiles
-	cfg.UsageStatisticsEnabled = false
-	cfg.RedisUsageQueueRetentionSeconds = 60
-	cfg.ImageArtifactCache.RetentionDays = defaultImageArtifactRetentionDays
-	cfg.ImageArtifactCache.MaxTotalSizeMB = defaultImageArtifactCacheSizeMB
-	cfg.DisableCooling = false
-	cfg.SaveCooldownStatus = false
-	cfg.Pprof.Enable = false
-	cfg.Pprof.Addr = DefaultPprofAddr
-	cfg.RemoteManagement.PanelGitHubRepository = DefaultPanelGitHubRepository
-	cfg.RemoteManagement.CPAGitHubRepository = defaultCPAGitHubRepository
-	cfg.CredentialInFlight = DefaultCredentialInFlightConfig()
-	cfg.WebsocketAuth = true // Default to true: require authentication for WebSocket connections
-	// Quota refresh defaults (must match quota.DefaultConfig).
-	// Enabled defaults to false (R-095): auto-polling provider endpoints risks triggering anti-abuse detection.
-	// Frontend shows a confirmation dialog when user opts in (GlobalSettings.tsx:67).
-	cfg.QuotaRefresh.Enabled = false
-	cfg.QuotaRefresh.Interval = 600     // 10 minutes
-	cfg.QuotaRefresh.MaxInterval = 1800 // 30 minutes
-	// NOTE: UsageRetention zero-values are handled by persister.NewPersister (0 → default, -1 → disabled).
-	// AutoRefreshInterval (default 3) and ModelRefreshInterval (default 3) use 0 as "disabled",
-	// so their defaults must be set here rather than relying on zero-value semantics.
-	cfg.AutoRefreshInterval = defaultAutoRefreshInterval
-	cfg.ModelRefreshInterval = defaultModelRefreshInterval
+	cfg := defaultConfigForYAML()
 	if err = yaml.Unmarshal(data, &cfg); err != nil {
 		if optional {
 			// In cloud deploy mode, if YAML parsing fails, return empty config instead of error.
@@ -226,6 +230,9 @@ func LoadConfigOptional(configFile string, optional bool) (*Config, error) {
 			return &Config{CredentialInFlight: DefaultCredentialInFlightConfig()}, nil
 		}
 		return nil, fmt.Errorf("failed to parse config file: %w", err)
+	}
+	if err = cfg.validatePayloadReplace(); err != nil {
+		return nil, err
 	}
 	if cfg.Port < 0 || cfg.Port > 65535 {
 		return nil, fmt.Errorf("port %d is out of range [0, 65535]", cfg.Port)
@@ -263,20 +270,17 @@ func LoadConfigOptional(configFile string, optional bool) (*Config, error) {
 	}
 	cfg.APIKeys = mergeConfigAPIKeys(data, cfg.APIKeys)
 
-	// Hash remote management key if plaintext is detected (nested)
-	// We consider a value to be already hashed if it looks like a bcrypt hash ($2a$, $2b$, or $2y$ prefix).
-	if cfg.RemoteManagement.SecretKey != "" && !looksLikeBcrypt(cfg.RemoteManagement.SecretKey) {
-		hashed, errHash := hashSecret(cfg.RemoteManagement.SecretKey)
-		if errHash != nil {
-			return nil, fmt.Errorf("failed to hash remote management key: %w", errHash)
+	storedSecret, errSecret := normalizeManagementSecret(cfg.RemoteManagement.SecretKey)
+	if errSecret != nil {
+		return nil, errSecret
+	}
+	if storedSecret != cfg.RemoteManagement.SecretKey {
+		cfg.RemoteManagement.SecretKey = storedSecret
+		if errSave := updateConfigNestedScalar(
+			configFile, []string{"remote-management", "secret-key"}, storedSecret, &base,
+		); errSave != nil {
+			log.Warn("failed to persist the hashed management key; using it in memory")
 		}
-		cfg.RemoteManagement.SecretKey = hashed
-
-		// Persist the hashed value back to the config file to avoid re-hashing on next startup.
-		// Preserve YAML comments and ordering; update only the nested key.
-		_ = SaveConfigPreserveCommentsUpdateNestedScalar(
-			configFile, []string{"remote-management", "secret-key"}, hashed,
-		)
 	}
 
 	cfg.RemoteManagement.PanelGitHubRepository = strings.TrimSpace(cfg.RemoteManagement.PanelGitHubRepository)
@@ -371,7 +375,13 @@ func SaveLastGood(configFilePath string) error {
 	if err != nil {
 		return err
 	}
-	return writeFileAtomically(LastGoodPath(configFilePath), data)
+	return SaveLastGoodSnapshot(configFilePath, data)
+}
+
+// SaveLastGoodSnapshot backs up the bytes of the config revision the caller read.
+func SaveLastGoodSnapshot(configFilePath string, data []byte) error {
+	_, err := WriteConfigFile(LastGoodPath(configFilePath), data, nil)
+	return err
 }
 
 // LoadWithFallback tries to load configFilePath; on failure, falls back to config.yaml.last-good.
@@ -402,19 +412,4 @@ func LoadWithFallback(configFilePath string) (*Config, string, bool, error) {
 	}
 
 	return cfgFallback, configFilePath, true, nil
-}
-
-// looksLikeBcrypt returns true if the provided string appears to be a bcrypt hash.
-func looksLikeBcrypt(s string) bool {
-	return len(s) > 4 && (s[:4] == "$2a$" || s[:4] == "$2b$" || s[:4] == "$2y$")
-}
-
-// hashSecret hashes the given secret using bcrypt.
-func hashSecret(secret string) (string, error) {
-	// Use default cost for simplicity.
-	hashedBytes, err := bcrypt.GenerateFromPassword([]byte(secret), bcrypt.DefaultCost)
-	if err != nil {
-		return "", err
-	}
-	return string(hashedBytes), nil
 }

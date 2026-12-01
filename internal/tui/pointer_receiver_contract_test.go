@@ -290,6 +290,9 @@ func TestOAuthCommandsKeepClientSnapshot(t *testing.T) {
 				if requests != 0 {
 					t.Fatal("command issued a request before execution")
 				}
+				if command == nil {
+					t.Fatalf("%s did not produce a command", action)
+				}
 				switch result := command().(type) {
 				case oauthStartMsg:
 					if result.err != nil || result.state != state || result.generation != 7 ||
@@ -434,5 +437,44 @@ func TestAppOAuthCommandsAfterTabSwitch(t *testing.T) {
 				}
 			},
 		)
+	}
+}
+
+func TestKeyDeleteConfirmationKeepsSelectedRevision(t *testing.T) {
+	const selectedRevision = `"fixture-old-revision"`
+	requests := 0
+	client := &Client{
+		baseURL: "https://snapshot.invalid", http: &http.Client{
+			Transport: snapshotRoundTripper(
+				func(req *http.Request) (*http.Response, error) {
+					requests++
+					if req.Method != http.MethodDelete || req.URL.Query().Get("index") != "0" ||
+						req.Header.Get("If-Match") != selectedRevision {
+						t.Fatalf(
+							"confirmation used a new selection: %s %s %s", req.Method, req.URL,
+							req.Header.Get("If-Match"),
+						)
+					}
+					response := snapshotResponse(`{"error":"fixture server body"}`)
+					response.StatusCode = http.StatusPreconditionFailed
+					return response, nil
+				},
+			),
+		},
+	}
+	model := newKeysTabModel(client)
+	model.update(keysDataMsg{apiKeys: []string{"fixture-first", "fixture-second"}, revision: selectedRevision})
+	model.update(tea.KeyPressMsg{Code: 'd', Text: "d"})
+	model.update(keysDataMsg{apiKeys: []string{"fixture-second", "fixture-first"}, revision: `"fixture-new-revision"`})
+	_, command := model.update(tea.KeyPressMsg{Code: 'y', Text: "y"})
+	if command == nil {
+		t.Fatal("confirmation did not schedule a request")
+	}
+	result, ok := command().(keyActionMsg)
+	if !ok || result.err == nil || !strings.Contains(result.err.Error(), "select the key again") || requests != 1 {
+		t.Fatalf("key update did not return a safe stale-selection error: %#v", result)
+	}
+	if err := client.deleteAPIKey(0, ""); err == nil || requests != 1 {
+		t.Fatal("client attempted an index mutation without a revision")
 	}
 }

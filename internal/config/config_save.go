@@ -6,12 +6,10 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
-	"syscall"
 
 	"gopkg.in/yaml.v3"
 )
@@ -83,12 +81,18 @@ func SaveConfigPreserveCommentsWithDigest(configFile string, cfg *Config) (strin
 }
 
 func saveConfigPreserveComments(configFile string, cfg *Config, includeDefaults bool) (string, error) {
+	if cfg == nil {
+		return "", errors.New("config is required")
+	}
 	if err := validateStorageSizeConfig(cfg); err != nil {
+		return "", err
+	}
+	if err := cfg.Routing.ValidateSessionAffinityRebindOn(); err != nil {
 		return "", err
 	}
 	modelsExternal := modelsJSONExists(configFile)
 	persistCfg := cfg
-	if modelsExternal && cfg != nil {
+	if modelsExternal {
 		copyCfg := *cfg
 		copyCfg.ModelCatalog = ModelCatalogConfig{}
 		copyCfg.OAuthModelAlias = nil
@@ -116,20 +120,20 @@ func saveConfigPreserveComments(configFile string, cfg *Config, includeDefaults 
 	}
 
 	// Load original YAML as a node tree to preserve comments and ordering.
-	data, err := os.ReadFile(configFile)
-	if os.IsNotExist(err) {
+	base, err := ReadConfigFile(configFile)
+	if err != nil {
+		return "", err
+	}
+	if !base.Exists() {
 		setConfigAPIKeyProviderEntries(generated.Content[0], persistCfg.APIKeys)
 		if modelsExternal {
 			removeMapKey(generated.Content[0], "oauth-model-alias")
 			removeMapKey(generated.Content[0], "model-catalog")
 		}
-		return writeConfigYAML(configFile, &generated, persistCfg, includeDefaults)
-	}
-	if err != nil {
-		return "", err
+		return writeConfigYAML(configFile, &generated, persistCfg, includeDefaults, &base)
 	}
 
-	data, err = MigrateRoutingSessionAffinityYAML(data)
+	data, err := MigrateRoutingSessionAffinityYAML(base.Data)
 	if err != nil {
 		return "", err
 	}
@@ -142,6 +146,20 @@ func saveConfigPreserveComments(configFile string, cfg *Config, includeDefaults 
 	}
 	if original.Content[0] == nil || original.Content[0].Kind != yaml.MappingNode {
 		return "", fmt.Errorf("expected root mapping node")
+	}
+	const rebindKey = "session-affinity-rebind-on"
+	if persistCfg.Routing.SessionAffinityRebindOn == "" {
+		routing := yamlMappingValue(original.Content[0], "routing")
+		existing, _, err := configYAMLEffectiveMappingValue(routing, rebindKey, nil)
+		if err != nil {
+			return "", err
+		}
+		if existing != nil {
+			// Override inherited policies as well as values written directly in routing.
+			*getOrCreateMapValue(yamlMappingValue(generated.Content[0], "routing"), rebindKey) = yaml.Node{
+				Kind: yaml.ScalarNode, Tag: "!!str", Value: "any",
+			}
+		}
 	}
 
 	// Remove deprecated sections before merging back the sanitized config.
@@ -172,7 +190,7 @@ func saveConfigPreserveComments(configFile string, cfg *Config, includeDefaults 
 		removeMapKey(original.Content[0], "oauth-model-alias")
 		removeMapKey(original.Content[0], "model-catalog")
 	}
-	return writeConfigYAML(configFile, &original, persistCfg, includeDefaults)
+	return writeConfigYAML(configFile, &original, persistCfg, includeDefaults, &base)
 }
 
 type yamlDefault struct {
@@ -212,13 +230,19 @@ func addMissingYAMLDefaults(mapping *yaml.Node, defaults ...yamlDefault) error {
 	return nil
 }
 
-func writeConfigYAML(file string, document *yaml.Node, cfg *Config, includeDefaults bool) (string, error) {
+func writeConfigYAML(
+	file string,
+	document *yaml.Node,
+	cfg *Config,
+	includeDefaults bool,
+	base *FileSnapshot,
+) (string, error) {
 	root := document.Content[0]
 	if err := materializeYAMLDefaults(root, cfg, includeDefaults); err != nil {
 		return "", err
 	}
 	normalizeCollectionNodeStyles(root)
-	return writeYAMLNodeWithDigest(file, document)
+	return writeYAMLNodeWithDigest(file, document, base)
 }
 
 func materializeYAMLDefaults(root *yaml.Node, cfg *Config, includeDefaults bool) error {
@@ -283,7 +307,11 @@ func yamlRecordDefaults(path []string) []yamlDefault {
 		return []yamlDefault{priority, {"disabled", "!!bool", "false"}, {"support-prompt-cache-key", "!!bool", "false"}}
 	case "openai-compatibility.api-key-entries":
 		return []yamlDefault{{"disabled", "!!bool", "false"}}
-	case "gemini-api-key.models", "interactions-api-key.models", "claude-api-key.models", "xai-api-key.models", "meta-api-key.models":
+	case "gemini-api-key.models",
+		"interactions-api-key.models",
+		"claude-api-key.models",
+		"xai-api-key.models",
+		"meta-api-key.models":
 		return []yamlDefault{forceMapping, compatibility}
 	case "vertex-api-key.models":
 		return []yamlDefault{forceMapping}
@@ -366,11 +394,18 @@ func materializeYAMLRecordDefaults(root *yaml.Node) error {
 // SaveConfigPreserveCommentsUpdateNestedScalar updates a nested scalar key path like ["a","b"]
 // while preserving comments and positions.
 func SaveConfigPreserveCommentsUpdateNestedScalar(configFile string, path []string, value string) error {
-	data, err := os.ReadFile(configFile)
+	base, err := ReadConfigFile(configFile)
 	if err != nil {
 		return err
 	}
-	data, err = MigrateRoutingSessionAffinityYAML(data)
+	if !base.Exists() {
+		return os.ErrNotExist
+	}
+	return updateConfigNestedScalar(configFile, path, value, &base)
+}
+
+func updateConfigNestedScalar(configFile string, path []string, value string, base *FileSnapshot) error {
+	data, err := MigrateRoutingSessionAffinityYAML(base.Data)
 	if err != nil {
 		return err
 	}
@@ -394,16 +429,11 @@ func SaveConfigPreserveCommentsUpdateNestedScalar(configFile string, path []stri
 			node = getOrCreateMapValue(node, key)
 		}
 	}
-	return writeYAMLNode(configFile, &root)
-}
-
-// writeYAMLNode encodes a yaml.Node to the given file.
-func writeYAMLNode(filePath string, node *yaml.Node) error {
-	_, err := writeYAMLNodeWithDigest(filePath, node)
+	_, err = writeYAMLNodeWithDigest(configFile, &root, base)
 	return err
 }
 
-func writeYAMLNodeWithDigest(filePath string, node *yaml.Node) (string, error) {
+func writeYAMLNodeWithDigest(filePath string, node *yaml.Node, base *FileSnapshot) (string, error) {
 	var buf bytes.Buffer
 	enc := yaml.NewEncoder(&buf)
 	enc.SetIndent(2)
@@ -414,63 +444,12 @@ func writeYAMLNodeWithDigest(filePath string, node *yaml.Node) (string, error) {
 	if err := enc.Close(); err != nil {
 		return "", err
 	}
-	data := buf.Bytes()
+	data := PreserveConfigYAMLBOM(base.Data, buf.Bytes())
 	digest := sha256.Sum256(data)
-	if err := writeFileAtomically(filePath, data); err != nil {
+	if _, err := WriteConfigFile(filePath, data, base); err != nil {
 		return "", err
 	}
 	return hex.EncodeToString(digest[:]), nil
-}
-
-func writeFileAtomically(filePath string, data []byte) error {
-	targetPath, err := resolveAtomicWriteTarget(filePath)
-	if err != nil {
-		return err
-	}
-	dir := filepath.Dir(targetPath)
-	file, err := os.CreateTemp(dir, "."+filepath.Base(targetPath)+".tmp-*")
-	if err != nil {
-		return err
-	}
-	tempPath := file.Name()
-	fileOpen := true
-	defer func() {
-		if fileOpen {
-			_ = file.Close()
-		}
-		if tempPath != "" {
-			_ = os.Remove(tempPath)
-		}
-	}()
-	if err = file.Chmod(0o600); err != nil {
-		return err
-	}
-	written, err := file.Write(data)
-	if err != nil {
-		return err
-	}
-	if written != len(data) {
-		return io.ErrShortWrite
-	}
-	if err = file.Sync(); err != nil {
-		return err
-	}
-	if err = file.Close(); err != nil {
-		fileOpen = false
-		return err
-	}
-	fileOpen = false
-	if err = os.Rename(tempPath, targetPath); err != nil {
-		if errors.Is(err, syscall.EBUSY) {
-			return fmt.Errorf(
-				"replace config file: %w; mount the config directory instead of a single config file",
-				err,
-			)
-		}
-		return err
-	}
-	tempPath = ""
-	return syncParentDirectory(dir)
 }
 
 func syncParentDirectory(dir string) error {
@@ -486,20 +465,6 @@ func syncParentDirectory(dir string) error {
 		return err
 	}
 	return directory.Close()
-}
-
-func resolveAtomicWriteTarget(filePath string) (string, error) {
-	info, err := os.Lstat(filePath)
-	switch {
-	case err == nil && info.Mode()&os.ModeSymlink != 0:
-		return filepath.EvalSymlinks(filePath)
-	case err == nil:
-		return filePath, nil
-	case os.IsNotExist(err):
-		return filePath, nil
-	default:
-		return "", err
-	}
 }
 
 // EnsureDefaultsInFile writes applicable local defaults during startup.

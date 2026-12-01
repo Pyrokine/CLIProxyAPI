@@ -45,7 +45,7 @@ func TestManagementBrowserSessionRoutes(t *testing.T) {
 			req.Header.Set("X-Management-Key", key)
 		}
 		if token != "" {
-			req.Header.Set(management.ManagementSessionTokenHeader, token)
+			req.Header.Set(management.SessionTokenHeader, token)
 		}
 		rec := httptest.NewRecorder()
 		server.engine.ServeHTTP(rec, req)
@@ -236,7 +236,7 @@ func TestPluginResourceSessionFrontendLoginConsumer(t *testing.T) {
 				for _, token := range managementTokens {
 					req := httptest.NewRequest(http.MethodGet, "/v0/management/config", nil)
 					req.RemoteAddr = "127.0.0.1:12345"
-					req.Header.Set(management.ManagementSessionTokenHeader, token)
+					req.Header.Set(management.SessionTokenHeader, token)
 					rec := httptest.NewRecorder()
 					server.engine.ServeHTTP(rec, req)
 					if rec.Code != http.StatusUnauthorized {

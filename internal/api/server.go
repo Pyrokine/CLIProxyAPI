@@ -1477,6 +1477,7 @@ func (s *Server) registerManagementRoutes() {
 		mgmt.POST("/config.yaml/validate", s.mgmt.ValidateConfigYAML)
 		mgmt.GET("/latest-version", s.mgmt.GetLatestVersion)
 		mgmt.GET("/version", s.mgmt.GetVersion)
+		mgmt.GET("/server-id", s.mgmt.GetServerID)
 		mgmt.GET("/releases", s.mgmt.GetReleases)
 		mgmt.GET("/update-compatibility", s.mgmt.GetUpdateCompatibility)
 		mgmt.POST("/update", s.mgmt.PostUpdate)
@@ -1845,7 +1846,7 @@ func (s *Server) pluginResourceNoRoute(c *gin.Context) {
 	if c.IsAborted() {
 		return
 	}
-	hasBrowserCredential := len(c.Request.Header.Values(managementHandlers.ManagementSessionTokenHeader)) != 0
+	hasBrowserCredential := len(c.Request.Header.Values(managementHandlers.SessionTokenHeader)) != 0
 	sessionAuthenticated := !isSessionRotation && !hasBrowserCredential && s.pluginResourceSessionAuthenticated(c)
 	if !sessionAuthenticated {
 		s.mgmt.MiddlewareWithConfig(s.managementConfigSnapshot)(c)
@@ -1859,9 +1860,10 @@ func (s *Server) pluginResourceNoRoute(c *gin.Context) {
 	if isSessionLogout {
 		clearCookie := true
 		if cookie, err := c.Request.Cookie(pluginResourceSessionCookie); err == nil {
-			id := managementHandlers.ManagementSessionID(c.Request.Context())
+			id := managementHandlers.SessionID(c.Request.Context())
 			s.pluginResourceSessionMu.Lock()
-			if own := s.pluginResourceSessionTokens[cookie.Value].ManagementSession; id == ([sha256.Size]byte{}) || own == id {
+			if own := s.pluginResourceSessionTokens[cookie.Value].ManagementSession; id == ([sha256.Size]byte{}) ||
+				own == id {
 				delete(s.pluginResourceSessionTokens, cookie.Value)
 			} else {
 				clearCookie = false
@@ -1917,7 +1919,7 @@ func (s *Server) pluginResourceSessionAuthenticated(c *gin.Context) bool {
 		s.pluginResourceSessionMu.Unlock()
 		return false
 	}
-	id := managementHandlers.ManagementSessionID(c.Request.Context())
+	id := managementHandlers.SessionID(c.Request.Context())
 	cfg := s.managementConfigSnapshot(c)
 	if (id != ([sha256.Size]byte{}) && id != session.ManagementSession) ||
 		(session.ManagementSession != ([sha256.Size]byte{}) &&
@@ -1991,7 +1993,7 @@ func (s *Server) issuePluginResourceSession(c *gin.Context) bool {
 			delete(s.pluginResourceSessionTokens, existing)
 		}
 	}
-	id := managementHandlers.ManagementSessionID(c.Request.Context())
+	id := managementHandlers.SessionID(c.Request.Context())
 	if cookie, err := c.Request.Cookie(pluginResourceSessionCookie); err == nil {
 		owner := s.pluginResourceSessionTokens[cookie.Value].ManagementSession
 		if id == ([sha256.Size]byte{}) || owner == id || owner == ([sha256.Size]byte{}) {

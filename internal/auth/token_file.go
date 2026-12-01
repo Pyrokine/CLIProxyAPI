@@ -10,6 +10,47 @@ import (
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/util"
 )
 
+// ReadTokenFile reads a regular credential at a non-redirected path.
+func ReadTokenFile(path string) ([]byte, error) {
+	absolute, err := filepath.Abs(path)
+	if err != nil {
+		return nil, err
+	}
+	canonical, err := filepath.EvalSymlinks(absolute)
+	if err != nil {
+		return nil, err
+	}
+	if rel, err := filepath.Rel(absolute, canonical); err != nil || rel != "." {
+		return nil, fmt.Errorf("token target contains a redirected path")
+	}
+	root, err := os.OpenRoot(filepath.Dir(absolute))
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = root.Close() }()
+	name := filepath.Base(path)
+	info, err := root.Lstat(name)
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("token target is not a regular file")
+	}
+	file, err := root.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = file.Close() }()
+	opened, err := file.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !os.SameFile(info, opened) {
+		return nil, fmt.Errorf("token target changed during open")
+	}
+	return io.ReadAll(file)
+}
+
 // WriteTokenFileAtomic publishes payload without exposing a partially written credential.
 func WriteTokenFileAtomic(path string, payload []byte) error {
 	return PublishTokenFile(

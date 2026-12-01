@@ -20,6 +20,12 @@ type VertexCompatKey struct {
 	// Interactions 为此凭证启用 Vertex 原生 Interactions 路由，nil 和 false 保持原路径
 	Interactions *bool `yaml:"interactions,omitempty" json:"interactions,omitempty"`
 
+	// OpenAPI 覆盖按模型发布者自动选择的接口
+	OpenAPI *bool `yaml:"openapi,omitempty" json:"openapi,omitempty"`
+
+	// OpenAPILocation 指定 OpenAPI 请求使用的区域
+	OpenAPILocation string `yaml:"openapi-location,omitempty" json:"openapi-location,omitempty"`
+
 	// Priority controls selection preference when multiple credentials match.
 	// Higher values are preferred; defaults to 0.
 	Priority int `yaml:"priority,omitempty" json:"priority,omitempty"`
@@ -53,11 +59,16 @@ type VertexCompatKey struct {
 	DisableCooling *bool `yaml:"disable-cooling,omitempty" json:"disable-cooling,omitempty"`
 
 	// RequestRetry 指定额外重试轮数，nil 或负值继承，零禁用额外重试
-	RequestRetry *int `yaml:"request-retry,omitempty" json:"request-retry,omitempty"`
+	RequestRetry   *int                       `yaml:"request-retry,omitempty" json:"request-retry,omitempty"`
+	ConnectionPool *ProxyConnectionPoolConfig `yaml:"connection-pool,omitempty" json:"connection-pool,omitempty"`
 }
 
 func (k VertexCompatKey) GetAPIKey() string  { return k.APIKey }
 func (k VertexCompatKey) GetBaseURL() string { return k.BaseURL }
+
+func (k VertexCompatKey) DedupKey() [3]string {
+	return [3]string{strings.TrimSpace(k.APIKey), strings.TrimSpace(k.BaseURL), k.ConnectionPool.Identity()}
+}
 
 //goland:noinspection GoUnnecessarilyExportedIdentifiers
 func (k VertexCompatKey) GetPrefix() string { return k.Prefix }
@@ -80,6 +91,9 @@ type VertexCompatModel struct {
 	// ForceMapping rewrites the response model to the configured alias.
 	ForceMapping bool `yaml:"force-mapping,omitempty" json:"force-mapping,omitempty"`
 
+	// OpenAPI 优先于凭证级设置，nil 继承凭证的行为
+	OpenAPI *bool `yaml:"openapi,omitempty" json:"openapi,omitempty"`
+
 	// Thinking overrides the upstream model's thinking capability.
 	Thinking *registry.ThinkingSupport `yaml:"thinking,omitempty" json:"thinking,omitempty"`
 }
@@ -98,7 +112,7 @@ func (cfg *Config) SanitizeVertexCompatKeys() {
 		return
 	}
 
-	seen := make(map[[2]string]struct{}, len(cfg.VertexCompatAPIKey))
+	seen := make(map[[3]string]struct{}, len(cfg.VertexCompatAPIKey))
 	out := cfg.VertexCompatAPIKey[:0]
 	for i := range cfg.VertexCompatAPIKey {
 		entry := cfg.VertexCompatAPIKey[i]
@@ -109,6 +123,7 @@ func (cfg *Config) SanitizeVertexCompatKeys() {
 		entry.Prefix = NormalizeModelPrefix(entry.Prefix)
 		entry.BaseURL = strings.TrimSpace(entry.BaseURL)
 		entry.ProxyURL = strings.TrimSpace(entry.ProxyURL)
+		entry.OpenAPILocation = strings.TrimSpace(entry.OpenAPILocation)
 		entry.Headers = NormalizeHeaders(entry.Headers)
 		entry.ExcludedModels = NormalizeExcludedModels(entry.ExcludedModels)
 
@@ -126,7 +141,7 @@ func (cfg *Config) SanitizeVertexCompatKeys() {
 		}
 		entry.Models = sanitizedModels
 
-		uniqueKey := [2]string{entry.APIKey, entry.BaseURL}
+		uniqueKey := entry.DedupKey()
 		if _, exists := seen[uniqueKey]; exists {
 			continue
 		}

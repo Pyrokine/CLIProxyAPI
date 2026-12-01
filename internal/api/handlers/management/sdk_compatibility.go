@@ -14,7 +14,8 @@ func WriteConfig(path string, data []byte) error {
 	if err := yaml.Unmarshal(data, &document); err != nil {
 		return err
 	}
-	return writeConfigFileAtomically(path, config.NormalizeCommentIndentation(data))
+	_, err := config.WriteConfigFile(path, config.NormalizeCommentIndentation(data), nil)
+	return err
 }
 
 // RegisterOAuthSession 注册不含网页 nonce 的 SDK 内建会话

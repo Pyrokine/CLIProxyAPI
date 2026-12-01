@@ -130,16 +130,12 @@ func SanitizeOAuthModelAliasMap(entries map[string][]OAuthModelAlias) map[string
 				continue
 			}
 			seenAlias[aliasKey] = struct{}{}
-			clean = append(
-				clean,
-				OAuthModelAlias{
-					Name:         name,
-					Alias:        alias,
-					Fork:         entry.Fork,
-					DisplayName:  strings.TrimSpace(entry.DisplayName),
-					ForceMapping: entry.ForceMapping,
-				},
-			)
+			entry.Name, entry.Alias = name, alias
+			entry.DisplayName = strings.TrimSpace(entry.DisplayName)
+			if entry.OpenAPI != nil {
+				entry.OpenAPI = new(*entry.OpenAPI)
+			}
+			clean = append(clean, entry)
 		}
 		if len(clean) > 0 {
 			out[channel] = clean
@@ -178,6 +174,9 @@ func (cfg *Config) SanitizeOAuthSettings() {
 				continue
 			}
 			seen[key] = struct{}{}
+			if entry.OpenAPI != nil {
+				entry.OpenAPI = new(*entry.OpenAPI)
+			}
 			reversed = append(reversed, entry)
 		}
 		if len(reversed) > 0 {
@@ -420,6 +419,8 @@ func formatGeminiKeyDedupID(entry GeminiKey) string {
 	b.WriteString(entry.Prefix)
 	b.WriteByte(0)
 	b.WriteString(FormatSortedHeaders(entry.Headers))
+	b.WriteByte(0)
+	b.WriteString(entry.ConnectionPool.Identity())
 	return b.String()
 }
 

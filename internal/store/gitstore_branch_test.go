@@ -49,7 +49,7 @@ func TestGitTokenStoreRejectsMissingConfiguredRemoteBranch(t *testing.T) {
 			branch, func(t *testing.T) {
 				store := NewGitTokenStore(remote, "", "", branch)
 				store.SetBaseDir(filepath.Join(root, "auths"))
-				err := store.EnsureRepository()
+				err := store.ensureRepositoryContext(t.Context())
 				if branch == "missing-branch" {
 					if err == nil || !strings.Contains(err.Error(), "remote branch") {
 						t.Fatalf("missing configured remote branch error=%v", err)

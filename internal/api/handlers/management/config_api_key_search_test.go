@@ -16,9 +16,7 @@ func TestGetAPIKeysSearchMatchesOnlyVisibleFields(t *testing.T) {
 	keys := []string{"abcd-first-wxyz", "abcd-second-wxyz", "other-CASE-3333"}
 	h := &Handler{
 		cfg: &config.Config{
-			SDKConfig: config.SDKConfig{
-				APIKeys: keys, APIKeyAliases: map[string]string{keys[1]: "Alpha_Search"},
-			},
+			APIKeys: keys, APIKeyAliases: map[string]string{keys[1]: "Alpha_Search"},
 		},
 	}
 	before := maskAPIKeyList(keys)
@@ -76,6 +74,19 @@ func TestGetAPIKeysSearchMatchesOnlyVisibleFields(t *testing.T) {
 				}
 			},
 		)
+	}
+}
+
+func TestGetAPIKeysSearchWithoutConfiguration(t *testing.T) {
+	h := &Handler{}
+	c, response := newArtifactCacheTestContext(http.MethodGet, "/api-keys?api_key_search=sample", "")
+	h.GetAPIKeys(c)
+	var body map[string]json.RawMessage
+	if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil || response.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s error=%v", response.Code, response.Body.String(), err)
+	}
+	if string(body["api-keys"]) != "[]" || string(body["api-key-matches"]) != "[]" || body["revision"] != nil {
+		t.Fatalf("unexpected empty list response: %s", response.Body.String())
 	}
 }
 

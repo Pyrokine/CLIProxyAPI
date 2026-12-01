@@ -5,7 +5,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
-	"os"
 	"reflect"
 
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/config"
@@ -18,6 +17,7 @@ type configYAMLCatalogTransaction struct {
 	previousConfig *config.Config
 	previousYAML   []byte
 	previousExists bool
+	written        config.FileSnapshot
 	writesCatalog  bool
 	rollbackUsage  func() error
 }
@@ -105,13 +105,9 @@ func (h *Handler) commitConfigYAMLCatalog(
 			usageError = prepared.rollbackUsage()
 		}
 		if !prepared.previousExists {
-			err := os.Remove(h.configFilePath)
-			if errors.Is(err, os.ErrNotExist) {
-				err = nil
-			}
-			return "", errors.Join(usageError, err)
+			return "", errors.Join(usageError, config.RemoveConfigFile(h.configFilePath, prepared.written))
 		}
-		if err := writeConfigFileAtomically(h.configFilePath, prepared.previousYAML); err != nil {
+		if _, err := config.WriteConfigFile(h.configFilePath, prepared.previousYAML, &prepared.written); err != nil {
 			return "", errors.Join(usageError, err)
 		}
 		digest := sha256.Sum256(prepared.previousYAML)

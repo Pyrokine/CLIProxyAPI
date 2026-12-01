@@ -106,3 +106,46 @@ func TestVertexConfigInteractionsManagementCreateReplace(t *testing.T) {
 		)
 	}
 }
+
+func TestVertexOpenAPIManagementPatchPreservesTriState(t *testing.T) {
+	cfg := &config.Config{VertexCompatAPIKey: []config.VertexCompatKey{{APIKey: "synthetic-key"}}}
+	h := newConfigListTestHandler(t, cfg)
+	for _, sample := range []struct {
+		json, wantFlag, wantLocation string
+		code                         int
+	}{
+		{
+			`{"openapi":true,"openapi-location":" GLOBAL ","models":[{"name":"fixture","openapi":false}]}`, "true",
+			`"global"`, http.StatusOK,
+		},
+		{`{"priority":3}`, "true", `"global"`, http.StatusOK},
+		{`{"openapi":false,"openapi-location":""}`, "false", "", http.StatusOK},
+		{`{"openapi":null}`, "", "", http.StatusOK},
+		{`{"openapi-location":"../invalid"}`, "", "", http.StatusBadRequest},
+		{`{"openapi":"invalid"}`, "", "", http.StatusBadRequest},
+	} {
+		reply := runConfigListRequest(
+			h.PatchVertexCompatKey, http.MethodPatch, "/vertex-api-key", `{"index":0,"value":`+sample.json+`}`,
+		)
+		if reply.Code != sample.code {
+			t.Fatalf("Vertex PATCH = %d, want %d: %s", reply.Code, sample.code, reply.Body)
+		}
+		reply = runConfigListRequest(h.GetVertexCompatKeys, http.MethodGet, "/vertex-api-key", "")
+		var result struct {
+			Keys []map[string]json.RawMessage `json:"vertex-api-key"`
+		}
+		if err := json.Unmarshal(reply.Body.Bytes(), &result); err != nil || len(result.Keys) != 1 {
+			t.Fatalf("Vertex GET response: %v", err)
+		}
+		key := result.Keys[0]
+		if string(key["openapi"]) != sample.wantFlag || string(key["openapi-location"]) != sample.wantLocation {
+			t.Fatalf("Vertex key mode = %s %s", key["openapi"], key["openapi-location"])
+		}
+		var models []map[string]json.RawMessage
+		if err := json.Unmarshal(
+			key["models"], &models,
+		); err != nil || len(models) != 1 || string(models[0]["openapi"]) != "false" {
+			t.Fatalf("Vertex model lost the explicit false override: %v", err)
+		}
+	}
+}

@@ -5,7 +5,6 @@ import (
 	"strings"
 
 	"github.com/Pyrokine/CLIProxyAPI/v6/sdk/proxyutil"
-	"golang.org/x/crypto/bcrypt"
 	"gopkg.in/yaml.v3"
 )
 
@@ -16,6 +15,9 @@ func ParseConfigBytes(data []byte) (*Config, error) {
 		return nil, fmt.Errorf("config payload is empty")
 	}
 
+	if _, err := decodeConfigYAMLStream(data, false); err != nil {
+		return nil, fmt.Errorf("parse config payload: %w", err)
+	}
 	if errValidate := validateManagementSecretYAML(data); errValidate != nil {
 		return nil, fmt.Errorf("validate config payload: %w", errValidate)
 	}
@@ -26,31 +28,12 @@ func ParseConfigBytes(data []byte) (*Config, error) {
 		return nil, fmt.Errorf("validate config payload: %w", errValidate)
 	}
 
-	var cfg Config
-	cfg.Host = "127.0.0.1"
-	cfg.LoggingToFile = false
-	cfg.LogsMaxTotalSizeMB = 0
-	cfg.ErrorLogsMaxFiles = defaultErrorLogsMaxFiles
-	cfg.UsageStatisticsEnabled = false
-	cfg.RedisUsageQueueRetentionSeconds = 60
-	cfg.ImageArtifactCache.RetentionDays = defaultImageArtifactRetentionDays
-	cfg.ImageArtifactCache.MaxTotalSizeMB = defaultImageArtifactCacheSizeMB
-	cfg.DisableCooling = false
-	cfg.SaveCooldownStatus = false
-	cfg.Pprof.Enable = false
-	cfg.Pprof.Addr = DefaultPprofAddr
-	cfg.RemoteManagement.PanelGitHubRepository = DefaultPanelGitHubRepository
-	cfg.RemoteManagement.CPAGitHubRepository = defaultCPAGitHubRepository
-	cfg.CredentialInFlight = DefaultCredentialInFlightConfig()
-	cfg.WebsocketAuth = true
-	cfg.QuotaRefresh.Enabled = false
-	cfg.QuotaRefresh.Interval = 600
-	cfg.QuotaRefresh.MaxInterval = 1800
-	cfg.AutoRefreshInterval = defaultAutoRefreshInterval
-	cfg.ModelRefreshInterval = defaultModelRefreshInterval
-
+	cfg := defaultConfigForYAML()
 	if err := yaml.Unmarshal(data, &cfg); err != nil {
 		return nil, fmt.Errorf("parse config payload: %w", err)
+	}
+	if err := cfg.validatePayloadReplace(); err != nil {
+		return nil, err
 	}
 	if cfg.Port < 0 || cfg.Port > 65535 {
 		return nil, fmt.Errorf("port %d is out of range [0, 65535]", cfg.Port)
@@ -76,13 +59,11 @@ func ParseConfigBytes(data []byte) (*Config, error) {
 	}
 	cfg.APIKeys = mergeConfigAPIKeys(data, cfg.APIKeys)
 
-	if cfg.RemoteManagement.SecretKey != "" && !looksLikeBcrypt(cfg.RemoteManagement.SecretKey) {
-		hashed, errHash := bcrypt.GenerateFromPassword([]byte(cfg.RemoteManagement.SecretKey), bcrypt.DefaultCost)
-		if errHash != nil {
-			return nil, fmt.Errorf("hash remote management key: %w", errHash)
-		}
-		cfg.RemoteManagement.SecretKey = string(hashed)
+	storedSecret, errSecret := normalizeManagementSecret(cfg.RemoteManagement.SecretKey)
+	if errSecret != nil {
+		return nil, errSecret
 	}
+	cfg.RemoteManagement.SecretKey = storedSecret
 
 	cfg.RemoteManagement.PanelGitHubRepository = strings.TrimSpace(cfg.RemoteManagement.PanelGitHubRepository)
 	if cfg.RemoteManagement.PanelGitHubRepository == "" {

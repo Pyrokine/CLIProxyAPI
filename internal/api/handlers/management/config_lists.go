@@ -2,6 +2,7 @@ package management
 
 import (
 	"bytes"
+	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
@@ -11,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/Pyrokine/CLIProxyAPI/v6/internal/auth/vertex"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/config"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/modelcatalog"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/watcher/diff"
@@ -168,6 +170,29 @@ func (p credentialOverridesPatch) apply(cooling **bool, retry **int) error {
 	return nil
 }
 
+type configCredentialOverridesPatch struct {
+	credentialOverridesPatch
+	ConnectionPool json.RawMessage `json:"connection-pool"`
+}
+
+func (p configCredentialOverridesPatch) apply(
+	cooling **bool,
+	retry **int,
+	pool **config.ProxyConnectionPoolConfig,
+) error {
+	if err := p.credentialOverridesPatch.apply(cooling, retry); err != nil {
+		return err
+	}
+	if len(p.ConnectionPool) > 0 {
+		var value *config.ProxyConnectionPoolConfig
+		if err := json.Unmarshal(p.ConnectionPool, &value); err != nil {
+			return fmt.Errorf("invalid connection-pool: %w", err)
+		}
+		*pool = value
+	}
+	return nil
+}
+
 func setCredentialWeight(raw json.RawMessage, dst **int) error {
 	if len(raw) == 0 {
 		return nil
@@ -292,6 +317,9 @@ func (h *Handler) putStringList(
 	}
 	if _, ok := h.mutateConfig(
 		c, func(next *config.Config) error {
+			if err := h.checkAPIKeysRevision(c, get(next)); err != nil {
+				return err
+			}
 			arr := append([]string(nil), submitted...)
 			if transform != nil {
 				arr, err = transform(arr, get(next))
@@ -343,6 +371,9 @@ func (h *Handler) patchStringList(
 	}
 	if _, ok := h.mutateConfig(
 		c, func(next *config.Config) error {
+			if err := h.checkAPIKeysRevision(c, get(next)); err != nil {
+				return err
+			}
 			list := append([]string(nil), get(next)...)
 			if body.Index != nil && body.Value != nil && *body.Index >= 0 && *body.Index < len(list) {
 				resolvedValue, errResolve := resolveSubmittedAPIKey(*body.Value, list)
@@ -415,6 +446,9 @@ func (h *Handler) deleteFromStringList(
 	}
 	if _, ok := h.mutateConfig(
 		c, func(next *config.Config) error {
+			if err := h.checkAPIKeysRevision(c, get(next)); err != nil {
+				return err
+			}
 			list := append([]string(nil), get(next)...)
 			if idxStr != "" {
 				var index int
@@ -503,24 +537,50 @@ func validateAlias(alias string) error {
 
 // api-keys
 
+func (h *Handler) apiKeysRevision(keys []string) string {
+	// The ordered, unmasked keys distinguish lists whose display values collide.
+	if len(keys) == 0 {
+		keys = nil
+	}
+	data, _ := json.Marshal(keys)
+	mac := hmac.New(sha256.New, []byte(h.managementProofKey))
+	_, _ = mac.Write([]byte("api-key-list\x00"))
+	_, _ = mac.Write(data)
+	return fmt.Sprintf(`"%x"`, mac.Sum(nil))
+}
+
+func (h *Handler) checkAPIKeysRevision(c *gin.Context, keys []string) error {
+	if expected := strings.TrimSpace(c.GetHeader("If-Match")); expected != "" &&
+		!hmac.Equal([]byte(expected), []byte(h.apiKeysRevision(keys))) {
+		return newConfigMutationError(http.StatusPreconditionFailed, "API key list changed; reload before saving")
+	}
+	return nil
+}
+
 func (h *Handler) GetAPIKeys(c *gin.Context) {
 	cfg := h.configSnapshot()
 	//goland:noinspection GoPreferNilSlice
 	keys := []string{}
+	response := gin.H{}
 	if cfg != nil {
 		keys = maskAPIKeyList(cfg.APIKeys)
+		revision := h.apiKeysRevision(cfg.APIKeys)
+		c.Header("ETag", revision)
+		response["revision"] = revision
 	}
-	response := gin.H{"api-keys": keys}
+	response["api-keys"] = keys
 	if queries, requested := c.Request.URL.Query()["api_key_search"]; requested {
 		query := ""
 		if len(queries) > 0 {
 			query = strings.ToLower(strings.TrimSpace(queries[0]))
 		}
 		matches := make([]string, 0, len(keys))
-		for index, masked := range keys {
-			alias := cfg.APIKeyAliases[strings.TrimSpace(cfg.APIKeys[index])]
-			if strings.Contains(strings.ToLower(masked), query) || strings.Contains(strings.ToLower(alias), query) {
-				matches = append(matches, masked)
+		if cfg != nil {
+			for index, masked := range keys {
+				alias := cfg.APIKeyAliases[strings.TrimSpace(cfg.APIKeys[index])]
+				if strings.Contains(strings.ToLower(masked), query) || strings.Contains(strings.ToLower(alias), query) {
+					matches = append(matches, masked)
+				}
 			}
 		}
 		response["api-key-matches"] = matches
@@ -765,7 +825,7 @@ func patchGeminiKeyResource(h *Handler, c *gin.Context, resource structListResou
 	patchStructEntry(
 		h, c, resource, func(entry *config.GeminiKey, raw json.RawMessage) error {
 			var p struct {
-				credentialOverridesPatch
+				configCredentialOverridesPatch
 				APIKey              *string                          `json:"api-key"`
 				Priority            *int                             `json:"priority"`
 				Weight              json.RawMessage                  `json:"weight"`
@@ -789,7 +849,9 @@ func patchGeminiKeyResource(h *Handler, c *gin.Context, resource structListResou
 			if err := setCredentialWeight(p.Weight, &entry.Weight); err != nil {
 				return err
 			}
-			if err := p.credentialOverridesPatch.apply(&entry.DisableCooling, &entry.RequestRetry); err != nil {
+			if err := p.configCredentialOverridesPatch.apply(
+				&entry.DisableCooling, &entry.RequestRetry, &entry.ConnectionPool,
+			); err != nil {
 				return err
 			}
 			setTrimmed(p.Prefix, &entry.Prefix)
@@ -820,7 +882,7 @@ func (h *Handler) PatchClaudeKey(c *gin.Context) {
 	patchStructEntry(
 		h, c, claudeKeyResource, func(entry *config.ClaudeKey, raw json.RawMessage) error {
 			var p struct {
-				credentialOverridesPatch
+				configCredentialOverridesPatch
 				APIKey                  *string                          `json:"api-key"`
 				Priority                *int                             `json:"priority"`
 				Weight                  json.RawMessage                  `json:"weight"`
@@ -831,6 +893,7 @@ func (h *Handler) PatchClaudeKey(c *gin.Context) {
 				Headers                 *map[string]string               `json:"headers"`
 				ExcludedModels          *[]string                        `json:"excluded-models"`
 				RebuildMidSystemMessage *bool                            `json:"rebuild-mid-system-message"`
+				NativeToolSearch        json.RawMessage                  `json:"native-tool-search"`
 				Cloak                   json.RawMessage                  `json:"cloak"`
 				FingerprintProfile      json.RawMessage                  `json:"fingerprint-profile"`
 				RequestScopedErrors     *[]config.RequestScopedErrorRule `json:"request-scoped-errors"`
@@ -845,7 +908,9 @@ func (h *Handler) PatchClaudeKey(c *gin.Context) {
 			if err := setCredentialWeight(p.Weight, &entry.Weight); err != nil {
 				return err
 			}
-			if err := p.credentialOverridesPatch.apply(&entry.DisableCooling, &entry.RequestRetry); err != nil {
+			if err := p.configCredentialOverridesPatch.apply(
+				&entry.DisableCooling, &entry.RequestRetry, &entry.ConnectionPool,
+			); err != nil {
 				return err
 			}
 			setTrimmed(p.Prefix, &entry.Prefix)
@@ -861,6 +926,13 @@ func (h *Handler) PatchClaudeKey(c *gin.Context) {
 			setRequestScopedErrors(p.RequestScopedErrors, &entry.RequestScopedErrors)
 			if p.RebuildMidSystemMessage != nil {
 				entry.RebuildMidSystemMessage = *p.RebuildMidSystemMessage
+			}
+			if len(p.NativeToolSearch) > 0 {
+				var nativeToolSearch *bool
+				if err := json.Unmarshal(p.NativeToolSearch, &nativeToolSearch); err != nil {
+					return fmt.Errorf("native-tool-search must be a boolean or null")
+				}
+				entry.NativeToolSearch = nativeToolSearch
 			}
 			if len(p.FingerprintProfile) > 0 {
 				var rawProfile any
@@ -900,7 +972,7 @@ func (h *Handler) PatchOpenAICompat(c *gin.Context) {
 				Headers               *map[string]string                  `json:"headers"`
 				SupportPromptCacheKey *bool                               `json:"support-prompt-cache-key"`
 				RequestScopedErrors   *[]config.RequestScopedErrorRule    `json:"request-scoped-errors"`
-				credentialOverridesPatch
+				configCredentialOverridesPatch
 			}
 			if err := json.Unmarshal(raw, &p); err != nil {
 				return err
@@ -927,7 +999,9 @@ func (h *Handler) PatchOpenAICompat(c *gin.Context) {
 				entry.SupportPromptCacheKey = *p.SupportPromptCacheKey
 			}
 			setRequestScopedErrors(p.RequestScopedErrors, &entry.RequestScopedErrors)
-			return p.credentialOverridesPatch.apply(&entry.DisableCooling, &entry.RequestRetry)
+			return p.configCredentialOverridesPatch.apply(
+				&entry.DisableCooling, &entry.RequestRetry, &entry.ConnectionPool,
+			)
 		},
 	)
 }
@@ -946,18 +1020,20 @@ func (h *Handler) PatchVertexCompatKey(c *gin.Context) {
 	patchStructEntry(
 		h, c, vertexCompatKeyResource, func(entry *config.VertexCompatKey, raw json.RawMessage) error {
 			var p struct {
-				credentialOverridesPatch
-				APIKey         *string                     `json:"api-key"`
-				Priority       *int                        `json:"priority"`
-				Weight         json.RawMessage             `json:"weight"`
-				Prefix         *string                     `json:"prefix"`
-				BaseURL        *string                     `json:"base-url"`
-				ClearBaseURL   bool                        `json:"clear-base-url"`
-				ProxyURL       *string                     `json:"proxy-url"`
-				Headers        *map[string]string          `json:"headers"`
-				Models         *[]config.VertexCompatModel `json:"models"`
-				ExcludedModels *[]string                   `json:"excluded-models"`
-				Interactions   json.RawMessage             `json:"interactions"`
+				configCredentialOverridesPatch
+				APIKey          *string                     `json:"api-key"`
+				Priority        *int                        `json:"priority"`
+				Weight          json.RawMessage             `json:"weight"`
+				Prefix          *string                     `json:"prefix"`
+				BaseURL         *string                     `json:"base-url"`
+				ClearBaseURL    bool                        `json:"clear-base-url"`
+				ProxyURL        *string                     `json:"proxy-url"`
+				Headers         *map[string]string          `json:"headers"`
+				Models          *[]config.VertexCompatModel `json:"models"`
+				ExcludedModels  *[]string                   `json:"excluded-models"`
+				Interactions    json.RawMessage             `json:"interactions"`
+				OpenAPI         json.RawMessage             `json:"openapi"`
+				OpenAPILocation *string                     `json:"openapi-location"`
 			}
 			if err := json.Unmarshal(raw, &p); err != nil {
 				return err
@@ -971,7 +1047,9 @@ func (h *Handler) PatchVertexCompatKey(c *gin.Context) {
 			if err := setCredentialWeight(p.Weight, &entry.Weight); err != nil {
 				return err
 			}
-			if err := p.credentialOverridesPatch.apply(&entry.DisableCooling, &entry.RequestRetry); err != nil {
+			if err := p.configCredentialOverridesPatch.apply(
+				&entry.DisableCooling, &entry.RequestRetry, &entry.ConnectionPool,
+			); err != nil {
 				return err
 			}
 			setTrimmed(p.Prefix, &entry.Prefix)
@@ -997,6 +1075,14 @@ func (h *Handler) PatchVertexCompatKey(c *gin.Context) {
 				}
 				entry.Interactions = value
 			}
+			if len(p.OpenAPI) > 0 {
+				var value *bool
+				if err := json.Unmarshal(p.OpenAPI, &value); err != nil {
+					return fmt.Errorf("openapi must be a boolean or null")
+				}
+				entry.OpenAPI = value
+			}
+			setTrimmed(p.OpenAPILocation, &entry.OpenAPILocation)
 			setExcludedModels(p.ExcludedModels, &entry.ExcludedModels)
 			return nil
 		},
@@ -1461,7 +1547,7 @@ func patchCodexStyleKey(entry *config.CodexKey, raw json.RawMessage) error {
 		Headers             *map[string]string               `json:"headers"`
 		ExcludedModels      *[]string                        `json:"excluded-models"`
 		RequestScopedErrors *[]config.RequestScopedErrorRule `json:"request-scoped-errors"`
-		credentialOverridesPatch
+		configCredentialOverridesPatch
 	}
 	if err := json.Unmarshal(raw, &p); err != nil {
 		return err
@@ -1490,7 +1576,7 @@ func patchCodexStyleKey(entry *config.CodexKey, raw json.RawMessage) error {
 	setHeaders(p.Headers, &entry.Headers)
 	setExcludedModels(p.ExcludedModels, &entry.ExcludedModels)
 	setRequestScopedErrors(p.RequestScopedErrors, &entry.RequestScopedErrors)
-	return p.credentialOverridesPatch.apply(&entry.DisableCooling, &entry.RequestRetry)
+	return p.configCredentialOverridesPatch.apply(&entry.DisableCooling, &entry.RequestRetry, &entry.ConnectionPool)
 }
 
 func geminiKeyRouteEqual(left, right *config.GeminiKey) bool {
@@ -1502,7 +1588,9 @@ func geminiKeyRouteEqual(left, right *config.GeminiKey) bool {
 		strings.TrimSpace(left.ProxyURL) == strings.TrimSpace(right.ProxyURL) &&
 		config.NormalizeModelPrefix(left.Prefix) == config.NormalizeModelPrefix(right.Prefix) &&
 		config.FormatSortedHeaders(config.NormalizeHeaders(left.Headers)) ==
-			config.FormatSortedHeaders(config.NormalizeHeaders(right.Headers))
+			config.FormatSortedHeaders(
+				config.NormalizeHeaders(right.Headers),
+			) && left.ConnectionPool.Identity() == right.ConnectionPool.Identity()
 }
 
 func claudeKeyRouteEqual(left, right *config.ClaudeKey) bool {
@@ -1528,7 +1616,8 @@ func claudeKeyRouteEqual(left, right *config.ClaudeKey) bool {
 		reflect.DeepEqual(left.RequestRetry, right.RequestRetry) &&
 		reflect.DeepEqual(left.RequestScopedErrors, right.RequestScopedErrors) &&
 		reflect.DeepEqual(left.Cloak, right.Cloak) &&
-		left.ExperimentalCCHSigning == right.ExperimentalCCHSigning
+		left.ExperimentalCCHSigning == right.ExperimentalCCHSigning &&
+		left.ConnectionPool.Identity() == right.ConnectionPool.Identity()
 }
 
 func codexKeyRouteEqual(left, right *config.CodexKey) bool {
@@ -1553,7 +1642,8 @@ func codexKeyRouteEqual(left, right *config.CodexKey) bool {
 		reflect.DeepEqual(left.DisableCooling, right.DisableCooling) &&
 		reflect.DeepEqual(left.DisableCodexCloaking, right.DisableCodexCloaking) &&
 		reflect.DeepEqual(left.RequestRetry, right.RequestRetry) &&
-		reflect.DeepEqual(left.RequestScopedErrors, right.RequestScopedErrors)
+		reflect.DeepEqual(left.RequestScopedErrors, right.RequestScopedErrors) &&
+		left.ConnectionPool.Identity() == right.ConnectionPool.Identity()
 }
 
 func xaiKeyRouteEqual(left, right *config.XAIKey) bool {
@@ -1637,6 +1727,11 @@ func validateVertexCompatKey(entry *config.VertexCompatKey, existing *config.Ver
 	}
 	if err := validateBaseURL(entry.BaseURL); err != nil {
 		return err
+	}
+	if location := strings.TrimSpace(entry.OpenAPILocation); location != "" {
+		if _, err := vertex.NormalizeLocation(location); err != nil {
+			return fmt.Errorf("invalid openapi-location: %w", err)
+		}
 	}
 	if err := config.ValidateCredentialWeight(entry.Weight); err != nil {
 		return err
@@ -1829,6 +1924,12 @@ func normalizeVertexCompatKey(entry *config.VertexCompatKey) {
 	entry.Prefix = strings.TrimSpace(entry.Prefix)
 	entry.BaseURL = strings.TrimSpace(entry.BaseURL)
 	entry.ProxyURL = strings.TrimSpace(entry.ProxyURL)
+	entry.OpenAPILocation = strings.TrimSpace(entry.OpenAPILocation)
+	if entry.OpenAPILocation != "" {
+		if loc, err := vertex.NormalizeLocation(entry.OpenAPILocation); err == nil {
+			entry.OpenAPILocation = loc
+		}
+	}
 	entry.Headers = config.NormalizeHeaders(entry.Headers)
 }
 

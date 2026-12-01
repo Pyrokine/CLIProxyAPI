@@ -5,20 +5,30 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 
 	log "github.com/sirupsen/logrus"
 	"gopkg.in/yaml.v3"
 )
 
 // UnmarshalYAML 在读取旧配置时迁移亲和设置，显式的新键优先
-func (routing *routingConfig) UnmarshalYAML(node *yaml.Node) error {
+func (r *routingConfig) UnmarshalYAML(node *yaml.Node) error {
 	type fields routingConfig
-	decoded := fields(*routing)
-	if err := node.Decode(&decoded); err != nil {
-		return err
-	}
+	decoded := fields(*r)
 	var keys map[string]yaml.Node
 	if err := node.Decode(&keys); err != nil {
+		return err
+	}
+	if policy, exists := keys["session-affinity-rebind-on"]; exists {
+		var value string
+		if err := policy.Decode(&value); err != nil {
+			return fmt.Errorf("routing.session-affinity-rebind-on: %w", err)
+		}
+		if err := validateSessionAffinityRebindOn(value); err != nil {
+			return err
+		}
+	}
+	if err := node.Decode(&decoded); err != nil {
 		return err
 	}
 	if legacy, exists := keys["claude-code-session-affinity"]; exists {
@@ -31,21 +41,32 @@ func (routing *routingConfig) UnmarshalYAML(node *yaml.Node) error {
 			"routing.claude-code-session-affinity is retired; configuration saves use routing.session-affinity",
 		)
 	}
-	*routing = routingConfig(decoded)
+	*r = routingConfig(decoded)
 	return nil
 }
 
 // UnmarshalJSON 对 JSON 配置执行相同的单向迁移，保留 encoding/json 的字段校验
-func (routing *routingConfig) UnmarshalJSON(data []byte) error {
+func (r *routingConfig) UnmarshalJSON(data []byte) error {
 	type fields routingConfig
-	decoded := fields(*routing)
+	decoded := fields(*r)
 	value := struct {
 		*fields
 		Legacy   json.RawMessage `json:"claude-code-session-affinity"`
 		Affinity json.RawMessage `json:"session-affinity"`
+		RebindOn json.RawMessage `json:"session-affinity-rebind-on"`
 	}{fields: &decoded}
 	if err := json.Unmarshal(data, &value); err != nil {
 		return err
+	}
+	if len(value.RebindOn) != 0 {
+		var policy string
+		if err := json.Unmarshal(value.RebindOn, &policy); err != nil {
+			return fmt.Errorf("routing.session-affinity-rebind-on: %w", err)
+		}
+		if err := validateSessionAffinityRebindOn(policy); err != nil {
+			return err
+		}
+		decoded.SessionAffinityRebindOn = policy
 	}
 	raw := value.Affinity
 	if len(raw) == 0 {
@@ -61,14 +82,14 @@ func (routing *routingConfig) UnmarshalJSON(data []byte) error {
 			"routing.claude-code-session-affinity is retired; configuration saves use routing.session-affinity",
 		)
 	}
-	*routing = routingConfig(decoded)
+	*r = routingConfig(decoded)
 	return nil
 }
 
 // MigrateRoutingSessionAffinityYAML 将保存内容中的旧键改为新键，保留其他字段与注释
 func MigrateRoutingSessionAffinityYAML(data []byte) ([]byte, error) {
-	var document yaml.Node
-	if err := yaml.Unmarshal(data, &document); err != nil {
+	document, err := decodeConfigYAMLStream(data, true)
+	if err != nil {
 		return nil, err
 	}
 	if len(document.Content) == 0 {
@@ -170,11 +191,41 @@ func MigrateRoutingSessionAffinityYAML(data []byte) ([]byte, error) {
 	if err := encoder.Close(); err != nil {
 		return nil, err
 	}
-	return output.Bytes(), nil
+	return PreserveConfigYAMLBOM(data, output.Bytes()), nil
+}
+
+func validateDeploymentByteLimits(node *yaml.Node) error {
+	for _, path := range [][]string{
+		{"max-request-body-bytes"},
+		{"response-compression", "min-bytes"},
+		{"codex", "upstream-request-compression-min-bytes"},
+	} {
+		value := node
+		for _, key := range path {
+			var err error
+			value, _, err = configYAMLEffectiveMappingValue(value, key, nil)
+			if err != nil {
+				return err
+			}
+		}
+		if value != nil && value.ShortTag() != "!!int" && value.ShortTag() != "!!null" {
+			return fmt.Errorf("%s must be an integer", strings.Join(path, "."))
+		}
+	}
+	return nil
 }
 
 // UnmarshalYAML 读取旧 Provider 密钥，显式的现行字段优先
 func (cfg *Config) UnmarshalYAML(node *yaml.Node) error {
+	if err := validateDeploymentByteLimits(node); err != nil {
+		return err
+	}
+	if err := validateDurationSecondsYAML(node, "tls-handshake-timeout-seconds"); err != nil {
+		return err
+	}
+	if err := validateDurationSecondsYAML(node, "remote-management", "session-ttl-seconds"); err != nil {
+		return err
+	}
 	for _, key := range []string{
 		"amp-upstream-url", "amp-upstream-api-key", "amp-restrict-management-to-localhost", "amp-model-mappings",
 	} {
@@ -211,6 +262,10 @@ func (cfg *Config) UnmarshalYAML(node *yaml.Node) error {
 	if err = node.Decode((*configFields)(cfg)); err != nil {
 		return err
 	}
+	cfg.CodexSIWCClientID = strings.TrimSpace(cfg.CodexSIWCClientID)
+	if cfg.CodexSIWCClientID != "" && !ValidSIWCClientID(cfg.CodexSIWCClientID) {
+		return fmt.Errorf("codex-siwc-client-id must be empty or a valid oaiapp_ application identifier")
+	}
 	if legacy != nil && modern == nil {
 		cfg.GeminiKey = nil
 		for _, key := range normalizeStringSlice(keys) {
@@ -220,8 +275,31 @@ func (cfg *Config) UnmarshalYAML(node *yaml.Node) error {
 	return nil
 }
 
+func (a *AntigravityConfig) UnmarshalYAML(node *yaml.Node) error {
+	type fields AntigravityConfig
+	decoded := fields(*a)
+	pause, _, err := configYAMLEffectiveMappingValue(node, "tos-pause-window", nil)
+	if err != nil {
+		return err
+	}
+	if pause != nil {
+		decoded.TOSPauseWindow = ""
+		if err := pause.Decode(&decoded.TOSPauseWindow); err != nil {
+			return errors.New("antigravity.tos-pause-window must be a duration")
+		}
+	}
+	if _, err := (*AntigravityConfig)(&decoded).TOSPauseDuration(); err != nil {
+		return err
+	}
+	if err := node.Decode(&decoded); err != nil {
+		return err
+	}
+	*a = AntigravityConfig(decoded)
+	return nil
+}
+
 // UnmarshalYAML 将旧 api-keys 列表读取为 APIKeyEntries
-func (provider *OpenAICompatibility) UnmarshalYAML(node *yaml.Node) error {
+func (c *OpenAICompatibility) UnmarshalYAML(node *yaml.Node) error {
 	legacy, _, err := configYAMLEffectiveMappingValue(node, "api-keys", nil)
 	if err != nil {
 		return err
@@ -241,13 +319,13 @@ func (provider *OpenAICompatibility) UnmarshalYAML(node *yaml.Node) error {
 		return err
 	}
 	type providerFields OpenAICompatibility
-	if err = node.Decode((*providerFields)(provider)); err != nil {
+	if err = node.Decode((*providerFields)(c)); err != nil {
 		return err
 	}
 	if legacy != nil && modern == nil {
-		provider.APIKeyEntries = nil
+		c.APIKeyEntries = nil
 		for _, key := range normalizeStringSlice(keys) {
-			provider.APIKeyEntries = append(provider.APIKeyEntries, OpenAICompatibilityAPIKey{APIKey: key})
+			c.APIKeyEntries = append(c.APIKeyEntries, OpenAICompatibilityAPIKey{APIKey: key})
 		}
 	}
 	return nil

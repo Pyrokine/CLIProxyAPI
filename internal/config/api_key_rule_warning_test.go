@@ -8,13 +8,11 @@ import (
 func TestValidateAPIKeyRulesKeepsCredentialOutOfWarnings(t *testing.T) {
 	const key = "synthetic-configured-client-key"
 	cfg := &Config{
-		SDKConfig: SDKConfig{
-			APIKeys: []string{key},
-			APIKeyRules: map[string]APIKeyRule{
-				key: {
-					Providers: []string{" "},
-					Limits:    []APIKeyPolicyLimit{{Window: "24h", Tokens: -1}},
-				},
+		APIKeys: []string{key},
+		APIKeyRules: map[string]APIKeyRule{
+			key: {
+				Providers: []string{" "},
+				Limits:    []APIKeyPolicyLimit{{Window: "24h", Tokens: -1}},
 			},
 		},
 	}

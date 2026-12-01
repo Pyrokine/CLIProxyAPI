@@ -526,7 +526,7 @@ func registerOAuthSession(state, provider, nonce string) {
 func registerOAuthSessionForAuthDir(state, provider, nonce, authDir string, mutationContext ...context.Context) {
 	var initiator [sha256.Size]byte
 	if len(mutationContext) > 0 {
-		initiator = ManagementSessionID(mutationContext[0])
+		initiator = SessionID(mutationContext[0])
 	}
 	oauthSessions.register(state, provider, nonce, authDir, initiator)
 	if len(mutationContext) > 0 && isOAuthSessionPending(state, provider) {

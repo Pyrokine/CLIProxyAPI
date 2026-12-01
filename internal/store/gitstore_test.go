@@ -232,7 +232,7 @@ func TestGitTokenStoreHTTPAuthReachesTransportAndPreservesError(t *testing.T) {
 				store.password = "synthetic-password"
 				switch operation {
 				case "clone":
-					err = store.EnsureRepository()
+					err = store.ensureRepositoryContext(t.Context())
 				case "recovery clone":
 					err = store.recoverRepositoryLocked(t.Context(), repoDir, store.gitAuth(), nil, nil, nil, nil)
 				default:
@@ -250,7 +250,7 @@ func TestGitTokenStoreHTTPAuthReachesTransportAndPreservesError(t *testing.T) {
 						t.Fatal(errConfig)
 					}
 					if operation == "list" {
-						err = store.EnsureRepository()
+						err = store.ensureRepositoryContext(t.Context())
 					} else {
 						err = store.pushRepositoryHead(t.Context(), repo)
 					}

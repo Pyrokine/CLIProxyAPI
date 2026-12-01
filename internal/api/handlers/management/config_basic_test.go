@@ -3,10 +3,12 @@ package management
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -32,8 +34,50 @@ func TestGetVersionIncludesFeatureCapabilities(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
 		t.Fatalf("unmarshal version response: %v", err)
 	}
-	if !body.Features["plugins"] {
-		t.Fatalf("features.plugins = false, want true")
+	if !body.Features["plugins"] || !body.Features["management_session_ttl"] {
+		t.Fatalf("missing management capabilities")
+	}
+}
+
+func TestValidateConfigYAMLNamesDeploymentFieldsWithoutSaving(t *testing.T) {
+	h := newConfigBasicTestHandler(t, &config.Config{})
+	for _, tc := range []struct{ field, source string }{
+		{"max-request-body-bytes", "max-request-body-bytes: 12.5\n"},
+		{"response-compression.min-bytes", "response-compression: {min-bytes: 12.5}\n"},
+		{"codex.upstream-request-compression-min-bytes", "codex: {upstream-request-compression-min-bytes: 12.5}\n"},
+		{"client.codex.web-search-result-cache.limit", "client: {codex: {web-search-result-cache: {limit: 1025}}}\n"},
+		{"codex-siwc-client-id", "codex-siwc-client-id: synthetic-invalid-id\n"},
+		{"routing.session-affinity-rebind-on", "routing: {session-affinity-rebind-on: unsupported}\n"},
+		{"tls-handshake-timeout-seconds", "tls-handshake-timeout-seconds: 9223372037\n"},
+		{"remote-management.session-ttl-seconds", "remote-management: {session-ttl-seconds: -1}\n"},
+		{"remote-management.session-ttl-seconds", "remote-management: {session-ttl-seconds: 9223372037}\n"},
+		{"antigravity.tos-pause-window", "antigravity: {tos-pause-window: -1m}\n"},
+		{"antigravity.tos-pause-window", "antigravity: {tos-pause-window: [30m]}\n"},
+	} {
+		rec := runConfigListRequest(h.ValidateConfigYAML, http.MethodPost, "/config.yaml/validate", tc.source)
+		var body struct {
+			Valid  bool                    `json:"valid"`
+			Errors []configValidationError `json:"errors"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil || rec.Code != http.StatusOK || body.Valid ||
+			len(body.Errors) != 1 || body.Errors[0].Field != tc.field || strings.Contains(
+			rec.Body.String(), "synthetic-invalid-id",
+		) {
+			t.Fatalf("unexpected validation result for %s: %d %s", tc.field, rec.Code, rec.Body.String())
+		}
+	}
+	for _, value := range []string{"1h30m", "0", "null"} {
+		source := "antigravity: {tos-pause-window: " + value + "}\n"
+		rec := runConfigListRequest(h.ValidateConfigYAML, http.MethodPost, "/config.yaml/validate", source)
+		var body struct {
+			Valid bool `json:"valid"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil || rec.Code != http.StatusOK || !body.Valid {
+			t.Fatalf("unexpected duration validation for %s: %d %s", value, rec.Code, rec.Body.String())
+		}
+	}
+	if data, err := os.ReadFile(h.configFilePath); err != nil || string(data) != "{}\n" {
+		t.Fatalf("validation changed configuration: %v", err)
 	}
 }
 
@@ -487,6 +531,87 @@ func TestConfigYAMLRedactionKeyRejectsInvalidFiles(t *testing.T) {
 	}
 }
 
+func TestConfigYAMLWriteChecksBaseBeforeReplacing(t *testing.T) {
+	for _, tc := range []struct {
+		name              string
+		validated, actual []byte
+		conflict          bool
+	}{
+		{"changed", []byte("port: 8317\n"), []byte("port: 8319\n"), true},
+		{"removed", []byte("port: 8317\n"), nil, true},
+		{"created", nil, []byte("port: 8319\n"), true},
+		{"same", []byte("port: 8317\n"), []byte("port: 8317\n"), false},
+		{"still absent", nil, nil, false},
+	} {
+		t.Run(
+			tc.name, func(t *testing.T) {
+				dir := t.TempDir()
+				path := filepath.Join(dir, "config.yaml")
+				if tc.validated != nil {
+					if err := os.WriteFile(path, tc.validated, 0o600); err != nil {
+						t.Fatal(err)
+					}
+				}
+				base, err := config.ReadConfigFile(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if tc.actual != nil {
+					if err := os.WriteFile(path, tc.actual, 0o600); err != nil {
+						t.Fatal(err)
+					}
+				} else if tc.validated != nil {
+					if err := os.Remove(path); err != nil {
+						t.Fatal(err)
+					}
+				}
+				candidate := []byte("port: 8318\n")
+				_, err = config.WriteConfigFile(path, candidate, &base)
+				if tc.conflict && !errors.Is(err, errConfigYAMLChanged) || !tc.conflict && err != nil {
+					t.Fatalf("write error = %v, conflict expected = %v", err, tc.conflict)
+				}
+				want := candidate
+				if tc.conflict {
+					want = tc.actual
+				}
+				data, err := os.ReadFile(path)
+				if want == nil {
+					if !errors.Is(err, os.ErrNotExist) {
+						t.Fatalf("expected config to remain absent, read result: %v", err)
+					}
+				} else if err != nil || !bytes.Equal(data, want) {
+					t.Fatalf("config contents = %q, want %q; error = %v", data, want, err)
+				}
+				if staged, err := filepath.Glob(
+					filepath.Join(
+						dir, ".cpa-config-tmp-*",
+					),
+				); err != nil || len(staged) != 0 {
+					t.Fatalf("staged config remains: %v; glob error = %v", staged, err)
+				}
+			},
+		)
+	}
+}
+
+func TestConfigYAMLChangeUsesConditionalConflictStatus(t *testing.T) {
+	for _, tc := range []struct {
+		conditional bool
+		status      int
+	}{{true, http.StatusPreconditionFailed}, {false, http.StatusConflict}} {
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = httptest.NewRequest(http.MethodPut, "/v0/management/config.yaml", nil)
+		respondConfigYAMLChanged(c, tc.conditional)
+		if rec.Code != tc.status || !strings.Contains(rec.Body.String(), `"error":"config_changed"`) {
+			t.Fatalf(
+				"conditional=%v: want status %d and config_changed, got %d %s",
+				tc.conditional, tc.status, rec.Code, rec.Body.String(),
+			)
+		}
+	}
+}
+
 func TestPutConfigYAMLWithoutPlaceholdersOrIfMatchDoesNotNeedRedactionKey(t *testing.T) {
 	t.Setenv("WRITABLE_PATH", "")
 	configPath := filepath.Join(t.TempDir(), "config.yaml")
@@ -669,5 +794,59 @@ func TestPutProxyURLAllowsPrivateAndRejectsInvalidScheme(t *testing.T) {
 	}
 	if snapshot := h.configSnapshot(); snapshot.ProxyURL != "http://127.0.0.1:8080" {
 		t.Fatalf("proxy URL after invalid update = %q", snapshot.ProxyURL)
+	}
+}
+
+func TestAPIKeyListRevisionRejectsStaleIndexMutations(t *testing.T) {
+	keys := []string{"fixture-a-original", "fixture-b-original"}
+	h := newConfigBasicTestHandler(t, &config.Config{APIKeys: keys})
+	router := gin.New()
+	router.GET("/api-keys", h.GetAPIKeys)
+	router.PUT("/api-keys", h.PutAPIKeys)
+	router.PATCH("/api-keys", h.PatchAPIKeys)
+	router.DELETE("/api-keys", h.DeleteAPIKeys)
+	request := func(method, path, body, rev string) *httptest.ResponseRecorder {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(method, path, strings.NewReader(body))
+		req.Header.Set("If-Match", rev)
+		req.Header.Set("Content-Type", "application/json")
+		router.ServeHTTP(rec, req)
+		return rec
+	}
+	first := request(http.MethodGet, "/api-keys", "", "")
+	revision := first.Header().Get("ETag")
+	if revision == "" || strings.Contains(first.Body.String(), keys[0]) || strings.Contains(
+		first.Body.String(), keys[1],
+	) {
+		t.Fatal("API key revision response did not preserve key masking")
+	}
+	if result := request(
+		http.MethodPut, "/api-keys", `["fixture-b-original","fixture-a-original"]`, "",
+	); result.Code != http.StatusOK {
+		t.Fatalf("replace keys = %d %s", result.Code, result.Body)
+	}
+	for _, method := range []string{http.MethodPatch, http.MethodDelete, http.MethodPut} {
+		body := `{"index":0,"value":"fixture-edited"}`
+		if method == http.MethodPut {
+			body = `["fixture-edited"]`
+		}
+		if result := request(
+			method, "/api-keys?index=0", body, revision,
+		); result.Code != http.StatusPreconditionFailed {
+			t.Fatalf("stale %s = %d %s", method, result.Code, result.Body)
+		}
+	}
+	current := request(http.MethodGet, "/api-keys", "", "").Header().Get("ETag")
+	if current == revision || !slices.Equal(h.configSnapshot().APIKeys, []string{keys[1], keys[0]}) {
+		t.Fatal("stale API key operation affected the updated list")
+	}
+	if result := request(
+		http.MethodPatch, "/api-keys", `{"index":1,"value":"fixture-edited"}`, current,
+	); result.Code != http.StatusOK {
+		t.Fatalf("current patch = %d %s", result.Code, result.Body)
+	}
+	if got := h.configSnapshot().APIKeys; !slices.Equal(got, []string{keys[1], "fixture-edited"}) {
+		t.Fatalf("unexpected updated list: %v", got)
 	}
 }

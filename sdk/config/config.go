@@ -13,6 +13,9 @@ type ClientConfig = internalconfig.ClientConfig
 
 //goland:noinspection GoUnnecessarilyExportedIdentifiers
 type CodexClientConfig = internalconfig.CodexClientConfig
+type CodexWebSearchResultCacheConfig = internalconfig.CodexWebSearchResultCacheConfig
+
+type ClaudeClientConfig = internalconfig.ClaudeClientConfig
 
 type Config = internalconfig.Config
 
@@ -37,11 +40,15 @@ type OAuthModelSetting = internalconfig.OAuthModelSetting
 //goland:noinspection GoUnnecessarilyExportedIdentifiers
 type PayloadConfig = internalconfig.PayloadConfig
 type PayloadRule = internalconfig.PayloadRule
+type PayloadReplaceRule = internalconfig.PayloadReplaceRule
+type PayloadReplaceTarget = internalconfig.PayloadReplaceTarget
+type PayloadReplacement = internalconfig.PayloadReplacement
 
 //goland:noinspection GoUnnecessarilyExportedIdentifiers
 type PayloadFilterRule = internalconfig.PayloadFilterRule
 type PayloadModelRule = internalconfig.PayloadModelRule
 
+type ProxyConnectionPoolConfig = internalconfig.ProxyConnectionPoolConfig
 type GeminiKey = internalconfig.GeminiKey
 type CodexKey = internalconfig.CodexKey
 type XAIKey = internalconfig.XAIKey

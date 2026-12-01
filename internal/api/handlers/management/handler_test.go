@@ -82,32 +82,100 @@ func TestMiddlewareSetsSupportPluginHeader(t *testing.T) {
 	}
 }
 
-func TestManagementBrowserSessionExpires(t *testing.T) {
-	const token = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-	id := sha256.Sum256([]byte(token))
-	h := &Handler{
-		cfg: &config.Config{}, managementSessions: map[[sha256.Size]byte]managementSession{
-			id: {expiresAt: time.Now().Add(time.Minute), actor: managementMutationActorLocal},
-		},
-	}
+func TestManagementBrowserSessionTTL(t *testing.T) {
+	const (
+		key         = "test-management-secret"
+		sessionPath = "/v0/management/session"
+		configPath  = "/v0/management/config"
+	)
+	t.Setenv("MANAGEMENT_PASSWORD", "")
+	h := NewHandler(&config.Config{}, "", nil, withEnvSecret(key))
+	t.Cleanup(func() { _ = h.Close() })
 	engine := gin.New()
-	engine.GET("/v0/management/config", h.middleware(), func(c *gin.Context) { c.Status(http.StatusOK) })
-	request := func(want int) {
+	engine.POST(sessionPath, h.middleware(), h.CreateManagementSession)
+	engine.DELETE(sessionPath, h.middleware(), h.RevokeManagementSession)
+	engine.GET(configPath, h.middleware(), h.GetConfig)
+	request := func(method, path, header, credential string, want int) *httptest.ResponseRecorder {
 		t.Helper()
-		req := httptest.NewRequest(http.MethodGet, "/v0/management/config", nil)
+		req := httptest.NewRequest(method, path, nil)
 		req.RemoteAddr = "127.0.0.1:12345"
-		req.Header.Set(ManagementSessionTokenHeader, token)
+		req.Header.Set(header, credential)
 		rec := httptest.NewRecorder()
 		engine.ServeHTTP(rec, req)
 		if rec.Code != want {
-			t.Fatalf("status=%d, want %d", rec.Code, want)
+			t.Fatalf("%s %s status=%d, want %d", method, path, rec.Code, want)
+		}
+		return rec
+	}
+	login := func() string {
+		t.Helper()
+		rec := request(http.MethodPost, sessionPath, "X-Management-Key", key, http.StatusCreated)
+		var response struct {
+			Token string `json:"session_token"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &response); err != nil || len(response.Token) != 64 {
+			t.Fatalf("invalid browser session response: %v", err)
+		}
+		return response.Token
+	}
+	age := func(token string) {
+		t.Helper()
+		id := sha256.Sum256([]byte(token))
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		session, ok := h.managementSessions[id]
+		if !ok {
+			t.Fatal("browser session missing before aging")
+		}
+		session.issuedAt = time.Now().Add(-time.Hour)
+		h.managementSessions[id] = session
+	}
+	probe := func(token string, want int) {
+		t.Helper()
+		request(http.MethodGet, configPath, SessionTokenHeader, token, want)
+	}
+	checkTTL := func(token string, want int64) {
+		t.Helper()
+		rec := request(http.MethodGet, configPath, SessionTokenHeader, token, http.StatusOK)
+		var response struct {
+			RemoteManagement struct {
+				SessionTTLSeconds *int64 `json:"session-ttl-seconds"`
+			} `json:"remote-management"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &response); err != nil {
+			t.Fatalf("unmarshal config: %v", err)
+		}
+		got := response.RemoteManagement.SessionTTLSeconds
+		if got == nil || *got != want {
+			t.Fatalf("expected session-ttl-seconds=%d in config response, got %s", want, rec.Body.String())
 		}
 	}
-	request(http.StatusOK)
-	expired := h.managementSessions[id]
-	expired.expiresAt = time.Now().Add(-time.Second)
-	h.managementSessions[id] = expired
-	request(http.StatusUnauthorized)
+
+	old := login()
+	age(old)
+	checkTTL(old, 0)
+	h.SetConfig(&config.Config{RemoteManagement: config.RemoteManagement{SessionTTLSeconds: 1800}})
+	probe(old, http.StatusUnauthorized)
+
+	bounded := login()
+	checkTTL(bounded, 1800)
+	age(bounded)
+	probe(bounded, http.StatusUnauthorized)
+	unobserved := login()
+	age(unobserved)
+	live := login()
+	h.SetConfig(&config.Config{})
+	probe(old, http.StatusUnauthorized)
+	probe(bounded, http.StatusUnauthorized)
+	probe(unobserved, http.StatusUnauthorized)
+	age(live)
+	checkTTL(live, 0)
+
+	request(http.MethodDelete, sessionPath, SessionTokenHeader, live, http.StatusNoContent)
+	probe(live, http.StatusUnauthorized)
+	live = login()
+	h.SetLocalPassword("updated-local-password")
+	probe(live, http.StatusUnauthorized)
 }
 
 func TestGitHubGet_AllowsLargeResponseBody(t *testing.T) {
@@ -1463,7 +1531,7 @@ func TestUploadAuthFileInvalidReplacementPreservesExistingCredential(t *testing.
 	)
 	ctx.Request.Header.Set("Content-Type", "application/json")
 	h.UploadAuthFile(ctx)
-	if recorder.Code != http.StatusInternalServerError {
+	if recorder.Code != http.StatusBadRequest {
 		t.Fatalf("status = %d, body = %s", recorder.Code, recorder.Body.String())
 	}
 	current, errRead := os.ReadFile(path)

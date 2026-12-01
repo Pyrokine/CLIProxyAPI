@@ -6,8 +6,13 @@ package config
 
 import (
 	"errors"
+	"fmt"
+	"math"
 	"sort"
 	"strings"
+	"time"
+
+	"gopkg.in/yaml.v3"
 )
 
 // APIKeyPolicyLimit defines one persistent hard-limit window for an API key.
@@ -292,6 +297,9 @@ type SDKConfig struct {
 	// ProxyURL is the URL of an optional proxy server to use for outbound requests.
 	ProxyURL string `yaml:"proxy-url" json:"proxy-url"`
 
+	// TLSHandshakeTimeoutSeconds bounds each new outbound TLS handshake. Zero keeps transport defaults.
+	TLSHandshakeTimeoutSeconds int64 `yaml:"tls-handshake-timeout-seconds,omitempty" json:"tls-handshake-timeout-seconds,omitzero"`
+
 	ModelCatalog ModelCatalogConfig `yaml:"model-catalog,omitempty" json:"model-catalog"`
 
 	// ForceModelPrefix requires explicit model prefixes (e.g., "teamA/gemini-3-pro-preview")
@@ -313,6 +321,13 @@ type SDKConfig struct {
 
 	// RequestLog enables or disables detailed request logging functionality.
 	RequestLog bool `yaml:"request-log" json:"request-log"`
+
+	// MaxRequestBodyBytes adds a deployment-wide HTTP body cap without raising route limits.
+	// A nonpositive value leaves the existing route limits in effect.
+	MaxRequestBodyBytes int64 `yaml:"max-request-body-bytes,omitempty" json:"max-request-body-bytes,omitempty"`
+
+	// ResponseCompression negotiates downstream compression for selected API routes. The default is off.
+	ResponseCompression ResponseCompressionConfig `yaml:"response-compression,omitempty" json:"response-compression,omitzero"`
 
 	// APIKeys is a list of keys for authenticating clients to this proxy server.
 	APIKeys []string `yaml:"api-keys" json:"api-keys"`
@@ -353,13 +368,64 @@ type SDKConfig struct {
 	NonStreamKeepAliveInterval int `yaml:"nonstream-keepalive-interval" json:"nonstream-keepalive-interval,omitempty"`
 }
 
+const maxDurationSeconds = math.MaxInt64 / int64(time.Second)
+
+func durationFromSeconds(seconds int64) time.Duration {
+	return time.Duration(min(max(seconds, 0), maxDurationSeconds)) * time.Second
+}
+
+// TLSHandshakeTimeout returns the configured per-handshake time limit.
+func (cfg *Config) TLSHandshakeTimeout() time.Duration {
+	if cfg == nil {
+		return 0
+	}
+	return durationFromSeconds(cfg.TLSHandshakeTimeoutSeconds)
+}
+
+// ManagementSessionTTL returns the lifetime of a browser session. Zero disables time-based expiration.
+func (cfg *Config) ManagementSessionTTL() time.Duration {
+	if cfg == nil {
+		return 0
+	}
+	return durationFromSeconds(cfg.RemoteManagement.SessionTTLSeconds)
+}
+
+func validateDurationSecondsYAML(root *yaml.Node, path ...string) error {
+	value := root
+	for _, key := range path {
+		var err error
+		value, _, err = configYAMLEffectiveMappingValue(value, key, nil)
+		if err != nil || value == nil {
+			return err
+		}
+	}
+	var seconds int64
+	if value.ShortTag() != "!!int" || value.Decode(&seconds) != nil || seconds < 0 || seconds > maxDurationSeconds {
+		return fmt.Errorf("%s must be an integer in [0, %d]", strings.Join(path, "."), maxDurationSeconds)
+	}
+	return nil
+}
+
+// ResponseCompressionConfig sets the opt-in encoder and JSON size threshold.
+type ResponseCompressionConfig struct {
+	Enabled  bool `yaml:"enabled" json:"enabled"`
+	MinBytes int  `yaml:"min-bytes,omitempty" json:"min-bytes,omitempty"`
+}
+
 type ClientConfig struct {
-	Codex CodexClientConfig `yaml:"codex" json:"codex"`
+	Codex  CodexClientConfig  `yaml:"codex" json:"codex"`
+	Claude ClaudeClientConfig `yaml:"claude,omitempty" json:"claude"`
+}
+
+type ClaudeClientConfig struct {
+	// ShowCodexCommentary displays public Codex progress in Claude text blocks.
+	ShowCodexCommentary bool `yaml:"show-codex-commentary" json:"show-codex-commentary"`
 }
 
 type CodexClientConfig struct {
 	// EnableApplyPatch 仅为实际执行器支持的文本模型声明 freeform apply_patch
-	EnableApplyPatch bool `yaml:"enable-apply-patch" json:"enable-apply-patch"`
+	EnableApplyPatch     bool                            `yaml:"enable-apply-patch" json:"enable-apply-patch"`
+	WebSearchResultCache CodexWebSearchResultCacheConfig `yaml:"web-search-result-cache,omitempty" json:"web-search-result-cache,omitzero"`
 }
 
 // ClaudeCodeConfig configures Claude Code compatibility behavior.

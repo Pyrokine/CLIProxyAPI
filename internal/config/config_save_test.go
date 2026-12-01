@@ -368,3 +368,71 @@ func TestSaveConfigPreserveCommentsPreservesSymlink(t *testing.T) {
 		t.Fatalf("symlink target missing updated port:\n%s", written)
 	}
 }
+
+func TestCredentialConnectionPoolYAMLRoundTrip(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	const base = `gemini-api-key:
+  - api-key: synthetic-legacy
+  - api-key: synthetic-empty
+openai-compatibility:
+  - name: fixture
+    base-url: https://upstream.invalid/v1
+    api-key-entries:
+      - api-key: synthetic-inherits
+      - api-key: synthetic-disabled
+`
+	if err := os.WriteFile(path, []byte(base), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := ParseConfigBytes([]byte(base))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.GeminiKey[1].ConnectionPool = &ProxyConnectionPoolConfig{}
+	group := &cfg.OpenAICompatibility[0]
+	group.ConnectionPool = &ProxyConnectionPoolConfig{IdleConnTimeout: "10s", MaxIdleConnsPerHost: new(0)}
+	group.APIKeyEntries[1].ConnectionPool = &ProxyConnectionPoolConfig{Enabled: new(false), IdleConnTimeout: "-1s"}
+	if err := SaveConfigPreserveComments(path, cfg); err != nil {
+		t.Fatal(err)
+	}
+	reloaded, err := LoadConfig(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	live := &reloaded.OpenAICompatibility[0]
+	if reloaded.GeminiKey[0].ConnectionPool != nil || reloaded.GeminiKey[1].ConnectionPool == nil ||
+		live.ConnectionPool.Identity() != group.ConnectionPool.Identity() ||
+		live.APIKeyEntries[0].ConnectionPool != nil ||
+		live.APIKeyEntries[1].ConnectionPool.Identity() != group.APIKeyEntries[1].ConnectionPool.Identity() {
+		t.Fatal("credential pool fields or omission changed during save/load")
+	}
+	override := live.EffectiveConnectionPool(live.APIKeyEntries[1])
+	if override.Enabled == nil || *override.Enabled || override.IdleConnTimeout != "-1s" ||
+		override.MaxIdleConnsPerHost == nil || *override.MaxIdleConnsPerHost != 0 {
+		t.Fatalf("effective pool = %#v", override)
+	}
+	cloned, err := Clone(reloaded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	*cloned.OpenAICompatibility[0].APIKeyEntries[1].ConnectionPool.Enabled = true
+	*cloned.OpenAICompatibility[0].ConnectionPool.MaxIdleConnsPerHost = 3
+	if *live.APIKeyEntries[1].ConnectionPool.Enabled || *live.ConnectionPool.MaxIdleConnsPerHost != 0 {
+		t.Fatal("cloning a config snapshot shares credential pool settings")
+	}
+	reloaded.GeminiKey[1].ConnectionPool = nil
+	live.ConnectionPool.MaxIdleConnsPerHost = nil
+	live.APIKeyEntries[1].ConnectionPool = nil
+	if err := SaveConfigPreserveComments(path, reloaded); err != nil {
+		t.Fatal(err)
+	}
+	cleared, err := LoadConfig(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cleared.GeminiKey[1].ConnectionPool != nil ||
+		cleared.OpenAICompatibility[0].ConnectionPool.MaxIdleConnsPerHost != nil ||
+		cleared.OpenAICompatibility[0].APIKeyEntries[1].ConnectionPool != nil {
+		t.Fatal("saving removed settings resurrected a rendered connection pool block or its child field")
+	}
+}

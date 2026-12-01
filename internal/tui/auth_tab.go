@@ -195,6 +195,9 @@ func (m *authTabModel) renderContent() string {
 	for i, f := range m.files {
 		name := getString(f, "name")
 		channel := getString(f, "channel")
+		if channel == "" {
+			channel = getString(f, "provider")
+		}
 		email := getString(f, "email")
 		disabled := getBool(f, "disabled")
 
@@ -203,6 +206,9 @@ func (m *authTabModel) renderContent() string {
 		if disabled {
 			statusIcon = lipgloss.NewStyle().Foreground(colorMuted).Render("○")
 			statusText = t("status_disabled")
+		} else if getBool(f, "requires_sign_in") {
+			statusIcon = warningStyle.Render("!")
+			statusText = t("status_sign_in_required")
 		}
 
 		cursor := "  "
@@ -278,6 +284,7 @@ func (m *authTabModel) renderDetail(f map[string]any) string {
 	}{
 		{"Name", "name", false},
 		{"Channel", "channel", false},
+		{"Provider", "provider", false},
 		{"Email", "email", false},
 		{"Status", "status", false},
 		{"Status Msg", "status_message", false},
@@ -290,6 +297,8 @@ func (m *authTabModel) renderDetail(f map[string]any) string {
 		{"Disabled", "disabled", false},
 		{"Created", "created_at", false},
 		{"Updated", "updated_at", false},
+		{t("auth_last_refresh"), "last_refresh", false},
+		{t("auth_next_retry"), "next_retry_after", false},
 	}
 
 	for _, field := range fields {
@@ -315,6 +324,12 @@ func (m *authTabModel) renderDetail(f map[string]any) string {
 		sb.WriteString("\n")
 	}
 
+	if getBool(f, "requires_sign_in") {
+		sb.WriteString(
+			"    │ " + labelStyle.Render(t("auth_renewal")+":") + " " +
+				valueStyle.Render(t("status_sign_in_required")) + "\n",
+		)
+	}
 	sb.WriteString("    └─────────────────────────────────────────────\n")
 	return sb.String()
 }

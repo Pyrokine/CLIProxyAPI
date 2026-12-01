@@ -1,7 +1,6 @@
 package management
 
 import (
-	"bytes"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
@@ -35,6 +34,7 @@ const (
 
 var (
 	errConfigYAMLBodyTooLarge          = errors.New("config YAML body exceeds 10 MiB")
+	errConfigYAMLChanged               = config.ErrConfigFileChanged
 	errConfigYAMLManagementSecretAlias = errors.New(
 		"remote-management.secret-key cannot use YAML aliases or merge keys",
 	)
@@ -49,6 +49,7 @@ const minPanelVersion = "1.15.3-aug.1"
 type remoteManagementConfigResponse struct {
 	AllowRemote            bool     `json:"allow-remote"`
 	TrustedProxies         []string `json:"trusted-proxies,omitempty"`
+	SessionTTLSeconds      int64    `json:"session-ttl-seconds"`
 	DisableControlPanel    bool     `json:"disable-control-panel"`
 	AutoUpdatePanel        bool     `json:"auto-update-panel"`
 	DisableAutoUpdatePanel bool     `json:"disable-auto-update-panel"`
@@ -101,7 +102,13 @@ var (
 		{pattern: regexp.MustCompile(`\btls cert\b`), field: "tls.cert"},
 		{pattern: regexp.MustCompile(`\btls key\b`), field: "tls.key"},
 	}
-	yamlLinePattern                = regexp.MustCompile(`line\s+(\d+)`)
+	yamlLinePattern              = regexp.MustCompile(`line\s+(\d+)`)
+	deploymentConfigFieldPattern = regexp.MustCompile(
+		`\b(max-request-body-bytes|response-compression\.min-bytes|codex\.upstream-request-compression-min-bytes|` +
+			`codex-siwc-client-id|client\.codex\.web-search-result-cache(?:\.(?:enabled|ttl|limit))?|` +
+			`routing\.session-affinity-rebind-on|tls-handshake-timeout-seconds|` +
+			`remote-management\.session-ttl-seconds|antigravity\.tos-pause-window)\b`,
+	)
 	credentialInFlightFieldPattern = regexp.MustCompile(
 		`\bcredential-in-flight\.(snapshot-interval|stale-after|max-part-bytes|` +
 			`max-part-count|max-revision-bytes|max-aggregate-groups|max-details|max` +
@@ -135,6 +142,7 @@ func (h *Handler) GetConfig(c *gin.Context) {
 			RemoteManagement: remoteManagementConfigResponse{
 				AllowRemote:            cfg.RemoteManagement.AllowRemote,
 				TrustedProxies:         append([]string(nil), cfg.RemoteManagement.TrustedProxies...),
+				SessionTTLSeconds:      int64(cfg.ManagementSessionTTL() / time.Second),
 				DisableControlPanel:    cfg.RemoteManagement.DisableControlPanel,
 				AutoUpdatePanel:        cfg.RemoteManagement.IsAutoUpdatePanel(),
 				DisableAutoUpdatePanel: !cfg.RemoteManagement.IsAutoUpdatePanel(),
@@ -244,7 +252,8 @@ func (h *Handler) GetVersion(c *gin.Context) {
 			"commit":            buildinfo.Commit,
 			"min_panel_version": minPanelVersion,
 			"features": gin.H{
-				"plugins": true,
+				"plugins":                true,
+				"management_session_ttl": true,
 			},
 		},
 	)
@@ -460,21 +469,6 @@ func syncConfigRoot(root *os.Root) error {
 	return directory.Close()
 }
 
-func syncConfigDirectory(dir string) error {
-	if runtime.GOOS == "windows" {
-		return nil
-	}
-	directory, err := os.Open(dir)
-	if err != nil {
-		return err
-	}
-	if err = directory.Sync(); err != nil {
-		_ = directory.Close()
-		return err
-	}
-	return directory.Close()
-}
-
 func configYAMLRedactionKeyPath(configFilePath string) (string, error) {
 	if writablePath := util.WritablePath(); writablePath != "" {
 		return filepath.Join(writablePath, "management-state", "config-redaction.key"), nil
@@ -547,51 +541,18 @@ func resolveConfigTargetPath(path string) (string, error) {
 	return path, nil
 }
 
-func writeConfigFileAtomically(path string, data []byte) error {
-	targetPath, err := resolveConfigTargetPath(path)
-	if err != nil {
-		return err
+func respondConfigYAMLChanged(c *gin.Context, conditional bool) {
+	status := http.StatusConflict
+	if conditional {
+		status = http.StatusPreconditionFailed
 	}
-
-	dir := filepath.Dir(targetPath)
-	file, err := os.CreateTemp(dir, "."+filepath.Base(targetPath)+".tmp-*")
-	if err != nil {
-		return err
-	}
-	tempPath := file.Name()
-	fileOpen := true
-	defer func() {
-		if fileOpen {
-			_ = file.Close()
-		}
-		if tempPath != "" {
-			_ = os.Remove(tempPath)
-		}
-	}()
-
-	if err = file.Chmod(0o600); err != nil {
-		return err
-	}
-	written, errWrite := file.Write(data)
-	if errWrite != nil {
-		return errWrite
-	}
-	if written != len(data) {
-		return io.ErrShortWrite
-	}
-	if err = file.Sync(); err != nil {
-		return err
-	}
-	if err = file.Close(); err != nil {
-		fileOpen = false
-		return err
-	}
-	fileOpen = false
-	if err = os.Rename(tempPath, targetPath); err != nil {
-		return err
-	}
-	tempPath = ""
-	return syncConfigDirectory(dir)
+	rejectMutation(mutationRequestContext(c))
+	c.JSON(
+		status, gin.H{
+			"error":   "config_changed",
+			"message": "config changed since it was loaded; review the latest version before saving again",
+		},
+	)
 }
 
 func configYAMLETag(data []byte, key [32]byte) string {
@@ -671,9 +632,16 @@ func (h *Handler) commitConfigYAMLLocked(
 	body []byte,
 	containsPlaceholder bool,
 ) (ConfigCommit, ConfigCommittedFunc, bool) {
-	current, errRead := os.ReadFile(h.configFilePath)
-	currentExists := errRead == nil
-	ifMatch := strings.TrimSpace(c.GetHeader("If-Match"))
+	base, errRead := config.ReadConfigFile(h.configFilePath)
+	if errRead != nil {
+		log.WithError(errRead).Error("failed to read current config YAML")
+		c.JSON(
+			http.StatusInternalServerError, gin.H{"error": "read_failed", "message": "cannot read current config file"},
+		)
+		return ConfigCommit{}, nil, false
+	}
+	current, currentExists := base.Data, base.Exists()
+	ifMatch := strings.TrimSpace(strings.Join(c.Request.Header.Values("If-Match"), ","))
 	var placeholderKey [32]byte
 	if currentExists && (containsPlaceholder || ifMatch != "") {
 		var errKey error
@@ -688,14 +656,7 @@ func (h *Handler) commitConfigYAMLLocked(
 		}
 	}
 	if ifMatch != "" && (!currentExists || !configYAMLMatchesIfMatch(ifMatch, current, placeholderKey)) {
-		rejectMutation(mutationRequestContext(c))
-		c.JSON(
-			http.StatusPreconditionFailed,
-			gin.H{
-				"error":   "config_changed",
-				"message": "config changed since it was loaded; review the latest version before saving again",
-			},
-		)
+		respondConfigYAMLChanged(c, true)
 		return ConfigCommit{}, nil, false
 	}
 	switch {
@@ -708,16 +669,12 @@ func (h *Handler) commitConfigYAMLLocked(
 			return ConfigCommit{}, nil, false
 		}
 	case currentExists:
-	case os.IsNotExist(errRead) && containsPlaceholder:
+	case containsPlaceholder:
 		rejectMutation(mutationRequestContext(c))
 		c.JSON(
 			http.StatusUnprocessableEntity,
 			gin.H{"error": "invalid_config", "message": "redacted values require the current config file"},
 		)
-		return ConfigCommit{}, nil, false
-	case os.IsNotExist(errRead):
-	default:
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "read_failed", "message": errRead.Error()})
 		return ConfigCommit{}, nil, false
 	}
 
@@ -747,24 +704,36 @@ func (h *Handler) commitConfigYAMLLocked(
 		return ConfigCommit{}, nil, false
 	}
 
-	if currentExists {
-		latest, errLatest := os.ReadFile(h.configFilePath)
-		if errLatest != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "read_failed", "message": errLatest.Error()})
-			return ConfigCommit{}, nil, false
-		}
-		if !bytes.Equal(latest, current) {
+	persistedData, errPersisted := configYAMLWithManagementSecret(
+		body,
+		newCfg.RemoteManagement.SecretKey,
+	)
+	if errPersisted != nil {
+		if errors.Is(errPersisted, errConfigYAMLManagementSecretAlias) || errors.Is(
+			errPersisted, config.ErrRepeatedManagementSecret,
+		) {
 			rejectMutation(mutationRequestContext(c))
-			c.JSON(
-				http.StatusPreconditionFailed,
-				gin.H{
-					"error":   "config_changed",
-					"message": "config changed since it was loaded; review the latest version before saving again",
-				},
-			)
+			c.JSON(http.StatusUnprocessableEntity, gin.H{"error": "invalid_config", "message": errPersisted.Error()})
 			return ConfigCommit{}, nil, false
 		}
-		if err := config.SaveLastGood(h.configFilePath); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "write_failed", "message": "failed to secure config"})
+		return ConfigCommit{}, nil, false
+	}
+
+	if currentExists {
+		if errCheck := base.Check(h.configFilePath); errCheck != nil {
+			if errors.Is(errCheck, errConfigYAMLChanged) {
+				respondConfigYAMLChanged(c, ifMatch != "")
+			} else {
+				log.WithError(errCheck).Error("failed to recheck config YAML before backup")
+				c.JSON(
+					http.StatusInternalServerError,
+					gin.H{"error": "read_failed", "message": "cannot read current config file"},
+				)
+			}
+			return ConfigCommit{}, nil, false
+		}
+		if err := config.SaveLastGoodSnapshot(h.configFilePath, current); err != nil {
 			log.Errorf("failed to save last-good config: %v", err)
 			c.JSON(
 				http.StatusInternalServerError,
@@ -774,19 +743,6 @@ func (h *Handler) commitConfigYAMLLocked(
 		}
 	}
 
-	persistedData, errPersisted := configYAMLWithManagementSecret(
-		body,
-		newCfg.RemoteManagement.SecretKey,
-	)
-	if errPersisted != nil {
-		if errors.Is(errPersisted, errConfigYAMLManagementSecretAlias) {
-			rejectMutation(mutationRequestContext(c))
-			c.JSON(http.StatusUnprocessableEntity, gin.H{"error": "invalid_config", "message": errPersisted.Error()})
-			return ConfigCommit{}, nil, false
-		}
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "write_failed", "message": "failed to secure config"})
-		return ConfigCommit{}, nil, false
-	}
 	catalog, errCatalog := h.prepareConfigYAMLCatalog(
 		body, newCfg, current, currentExists, ifMatch != "" && ifMatch != "*",
 	)
@@ -809,16 +765,23 @@ func (h *Handler) commitConfigYAMLLocked(
 		)
 		return ConfigCommit{}, nil, false
 	}
-	if err := writeConfigFileAtomically(h.configFilePath, persistedData); err != nil {
+	written, err := config.WriteConfigFile(h.configFilePath, persistedData, &base)
+	if err != nil {
 		if errRollback := rollbackMigration(); errRollback != nil {
 			log.WithError(errRollback).
 				Error("failed to restore usage directory migration after configuration write failure")
 		}
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "write_failed", "message": "failed to write config"})
+		if errors.Is(err, errConfigYAMLChanged) {
+			respondConfigYAMLChanged(c, ifMatch != "")
+		} else {
+			log.WithError(err).Error("failed to write config YAML")
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "write_failed", "message": "failed to write config"})
+		}
 		return ConfigCommit{}, nil, false
 	}
 	if catalog != nil {
 		catalog.rollbackUsage = rollbackMigration
+		catalog.written = written
 	}
 	RecordMutationEffect(mutationRequestContext(c), "configuration.persisted", "configuration")
 	digest := sha256.Sum256(persistedData)
@@ -861,12 +824,19 @@ func configYAMLWithManagementSecret(body []byte, secret string) ([]byte, error) 
 	if merged || secretNode.Kind == yaml.AliasNode {
 		return nil, errConfigYAMLManagementSecretAlias
 	}
+	if err := config.CheckManagementSecretCopies(document, secretNode); err != nil {
+		return nil, err
+	}
 	secretNode.Kind = yaml.ScalarNode
 	secretNode.Tag = "!!str"
 	secretNode.Value = secret
 	secretNode.Content = nil
 	secretNode.Alias = nil
-	return encodeConfigYAML(document)
+	encoded, err := encodeConfigYAML(document)
+	if err != nil {
+		return nil, err
+	}
+	return config.PreserveConfigYAMLBOM(body, encoded), nil
 }
 
 func yamlEffectiveMappingValue(
@@ -980,6 +950,9 @@ func inferConfigValidationField(message string) string {
 	if field := credentialInFlightFieldPattern.FindString(message); field != "" {
 		return field
 	}
+	if field := deploymentConfigFieldPattern.FindString(message); field != "" {
+		return field
+	}
 	for _, candidate := range configFieldPatterns {
 		if candidate.pattern.MatchString(message) {
 			return candidate.field
@@ -1050,25 +1023,7 @@ func (h *Handler) validateConfigBody(body []byte, baseline ...[]byte) (*config.C
 		}
 	}
 
-	// Write to temp file for LoadConfigOptional validation
-	tmpDir := filepath.Dir(h.configFilePath)
-	tmpFile, err := os.CreateTemp(tmpDir, "config-validate-*.yaml")
-	if err != nil {
-		return nil, nil, &configValidationInternalError{err: err}
-	}
-	tempFile := tmpFile.Name()
-	defer func() {
-		_ = os.Remove(tempFile)
-	}()
-	if _, errWrite := tmpFile.Write(body); errWrite != nil {
-		_ = tmpFile.Close()
-		return nil, nil, &configValidationInternalError{err: errWrite}
-	}
-	if errClose := tmpFile.Close(); errClose != nil {
-		return nil, nil, &configValidationInternalError{err: errClose}
-	}
-
-	loaded, err := config.LoadConfigOptional(tempFile, false)
+	loaded, err := config.ParseConfigBytes(body)
 	if err != nil {
 		return nil, nil, err
 	}

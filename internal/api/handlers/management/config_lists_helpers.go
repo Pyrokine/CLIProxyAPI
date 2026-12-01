@@ -727,7 +727,10 @@ var vertexCompatKeyResource = structListResource[config.VertexCompatKey]{
 		}
 		return -1
 	},
-	postMatchSecondary:    true,
+	postMatchSecondary: true,
+	postEntryEqual: func(left, right *config.VertexCompatKey) bool {
+		return left.DedupKey() == right.DedupKey()
+	},
 	rejectPatchDuplicates: true,
 	trimMatch:             true,
 	trimSecondaryMatch:    true,

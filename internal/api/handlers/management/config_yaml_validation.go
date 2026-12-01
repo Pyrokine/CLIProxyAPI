@@ -86,6 +86,27 @@ func validateConfigYAMLRules(next *config.Config, previous []byte) ([]string, er
 			return warnings, err
 		}
 	}
+	for ruleIndex, rule := range next.Payload.Replace {
+		if err := rule.Validate(); err != nil {
+			return warnings, &configYAMLFieldError{
+				configValidationError{
+					Field: fmt.Sprintf("payload.replace[%d]", ruleIndex), Message: err.Error(),
+				},
+			}
+		}
+		for replacementIndex, replacement := range rule.Replacements {
+			if replacement.HasInvalidRegex() {
+				return warnings, &configYAMLFieldError{
+					configValidationError{
+						Field: fmt.Sprintf(
+							"payload.replace[%d].replacements[%d].pattern", ruleIndex, replacementIndex,
+						),
+						Message: "invalid Go regular expression",
+					},
+				}
+			}
+		}
+	}
 	for _, channel := range slices.Sorted(maps.Keys(next.OAuthRequestScopedErrors)) {
 		// The normal config validator already warns about unchanged invalid OAuth regex patterns.
 		if err := validateChangedConfigRows(

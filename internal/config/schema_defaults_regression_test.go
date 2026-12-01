@@ -60,7 +60,8 @@ payload:
 				if err != nil {
 					t.Fatal(err)
 				}
-				if len(actual.Payload.Override) != 1 || actual.Payload.Override[0].Params["note"] != "# payload text\nsucceeds\n" {
+				if len(actual.Payload.Override) != 1 ||
+					actual.Payload.Override[0].Params["note"] != "# payload text\nsucceeds\n" {
 					t.Fatalf("payload content changed after save: %#v", actual.Payload.Override)
 				}
 				file, err := os.ReadFile(path)
@@ -162,8 +163,9 @@ func TestSchemaDefaultsStartupOnlyWritesApplicableOmittedValues(t *testing.T) {
 			},
 		},
 		{
-			name:  "enabled",
-			input: "port: 8317\nrouting: {session-affinity: true}\nremote-management: {auto-check-update: true}\n" + inactive,
+			name: "enabled",
+			input: "port: 8317\nrouting: {session-affinity: true}\nremote-management: {auto-check-update: true}\n" +
+				inactive,
 			want: []string{
 				"session-affinity-ttl: 1h", "session-affinity-subagents: true", "check-interval: 180",
 				"alpha-search: false", "support-configuration-update: false", "synthetic-inactive-codex",
@@ -203,12 +205,16 @@ remote-management:
 				if err != nil {
 					t.Fatal(err)
 				}
-				if tc.name == "enabled" && (len(loaded.CodexKey) != 1 || loaded.CodexKey[0].APIKey != "synthetic-active-codex" ||
-					loaded.CodexKey[0].DisableCooling != nil || loaded.CodexKey[0].DisableCodexCloaking != nil || loaded.CodexKey[0].RequestRetry != nil) {
+				if tc.name == "enabled" &&
+					(len(loaded.CodexKey) != 1 || loaded.CodexKey[0].APIKey != "synthetic-active-codex" ||
+						loaded.CodexKey[0].DisableCooling != nil ||
+						loaded.CodexKey[0].DisableCodexCloaking != nil || loaded.CodexKey[0].RequestRetry != nil) {
 					t.Fatal("startup changed Codex activation or credential inheritance")
 				}
-				if loaded.TLS.HTTPRedirectPort != 0 || loaded.NonStreamKeepAliveInterval != 0 || loaded.Streaming != (StreamingConfig{}) ||
-					loaded.VideoResultAuthCacheTTL != "3h" || loaded.GPTImage2BaseModel != "gpt-5.4-mini" {
+				if loaded.TLS.HTTPRedirectPort != 0 ||
+					loaded.NonStreamKeepAliveInterval != 0 || loaded.Streaming != (StreamingConfig{}) ||
+					loaded.VideoResultAuthCacheTTL != "3h" ||
+					loaded.GPTImage2BaseModel != "gpt-5.4-mini" {
 					t.Fatal("loaded startup defaults differ from effective defaults")
 				}
 				loaded.Debug = true
@@ -398,9 +404,11 @@ plugins:
 		t.Fatal(err)
 	}
 	if !loaded.RemoteManagement.IsAutoUpdatePanel() || loaded.RemoteManagement.AutoUpdateCPA ||
-		loaded.Streaming != (StreamingConfig{}) || loaded.NonStreamKeepAliveInterval != 0 || loaded.CredentialInFlight.MaxDetails != 0 ||
+		loaded.Streaming != (StreamingConfig{}) ||
+		loaded.NonStreamKeepAliveInterval != 0 || loaded.CredentialInFlight.MaxDetails != 0 ||
 		loaded.Routing.SessionAffinitySubagents == nil || *loaded.Routing.SessionAffinitySubagents ||
-		loaded.ClaudeHeaderDefaults.StabilizeDeviceProfile == nil || *loaded.ClaudeHeaderDefaults.StabilizeDeviceProfile {
+		loaded.ClaudeHeaderDefaults.StabilizeDeviceProfile == nil ||
+		*loaded.ClaudeHeaderDefaults.StabilizeDeviceProfile {
 		t.Fatal("a typed zero or false did not reach the config reader")
 	}
 	codex := loaded.CodexKey[0]
@@ -409,17 +417,20 @@ plugins:
 		t.Fatal("typed save changed Codex defaults or overrides")
 	}
 	provider := loaded.OpenAICompatibility[0]
-	if key := provider.APIKeyEntries[0]; key.Weight == nil || *key.Weight != 0 || key.Disabled || provider.Models[0].UseMaxCompletionTokens {
+	if key := provider.APIKeyEntries[0]; key.Weight == nil || *key.Weight != 0 || key.Disabled ||
+		provider.Models[0].UseMaxCompletionTokens {
 		t.Fatal("typed save changed OpenAI selector defaults")
 	}
 	policy, ok := loaded.APIKeyRule("synthetic-client")
-	if !ok || policy.PolicyProfile != "default" || policy.ReservationTTL != "24h" || len(policy.Limits) != 1 || policy.Limits[0].Requests != 50 ||
+	if !ok || policy.PolicyProfile != "default" ||
+		policy.ReservationTTL != "24h" || len(policy.Limits) != 1 || policy.Limits[0].Requests != 50 ||
 		!loaded.APIKeyBlocksModel(
 			"synthetic-blocked", "fixture",
 		) || loaded.APIKeyRules["synthetic-blocked"].PolicyProfile != "" {
 		t.Fatal("typed save changed API-key policy or populated defaults on a rule without limits")
 	}
-	if len(loaded.Plugins.StoreAuth) != 1 || loaded.Plugins.StoreAuth[0].Type != "none" || loaded.Plugins.StoreAuth[0].AllowInsecure {
+	if len(loaded.Plugins.StoreAuth) != 1 || loaded.Plugins.StoreAuth[0].Type != "none" ||
+		loaded.Plugins.StoreAuth[0].AllowInsecure {
 		t.Fatal("store auth gained an active legacy row or changed authentication defaults")
 	}
 }
@@ -433,10 +444,12 @@ func TestSchemaDefaultsExampleKeepsSetupModeWithoutExampleRecords(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(cfg.APIKeys) != 3 || len(safemode.ExampleAPIKeys(cfg.APIKeys)) != len(cfg.APIKeys) || cfg.RemoteManagement.SecretKey != "" {
+	if len(cfg.APIKeys) != 3 || len(safemode.ExampleAPIKeys(cfg.APIKeys)) != len(cfg.APIKeys) ||
+		cfg.RemoteManagement.SecretKey != "" {
 		t.Fatal("example must keep only the client setup markers")
 	}
-	if len(cfg.APIKeyRules) != 0 || len(cfg.APIKeyAliases) != 0 || len(cfg.Plugins.Configs) != 0 || len(cfg.Plugins.StoreAuth) != 0 {
+	if len(cfg.APIKeyRules) != 0 || len(cfg.APIKeyAliases) != 0 || len(cfg.Plugins.Configs) != 0 ||
+		len(cfg.Plugins.StoreAuth) != 0 {
 		t.Fatal("example contains active policy or plugin records")
 	}
 	for family, rows := range cfg.ConfiguredProviderKeyRows() {
@@ -446,7 +459,8 @@ func TestSchemaDefaultsExampleKeepsSetupModeWithoutExampleRecords(t *testing.T) 
 	}
 	if cfg.Host != "127.0.0.1" || cfg.Port != 8317 || cfg.RequestRetry != 3 || cfg.MaxRetryInterval != 30 ||
 		cfg.QuotaRefresh.Enabled || cfg.Streaming != (StreamingConfig{}) || cfg.Plugins.Enabled ||
-		cfg.ImageArtifactCache.RetentionDays != defaultImageArtifactRetentionDays || cfg.ImageArtifactCache.MaxTotalSizeMB != defaultImageArtifactCacheSizeMB {
+		cfg.ImageArtifactCache.RetentionDays != defaultImageArtifactRetentionDays ||
+		cfg.ImageArtifactCache.MaxTotalSizeMB != defaultImageArtifactCacheSizeMB {
 		t.Fatal("example changed local startup settings or enabled a feature")
 	}
 }

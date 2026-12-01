@@ -165,7 +165,7 @@ func (h *Handler) ServePluginAuthURL(c *gin.Context) bool {
 			sessions := oauthSessions
 			if errRegister := sessions.registerPlugin(
 				state, provider, oauthRequestNonce(c), flowCfg.AuthDir, response.Metadata,
-				ManagementSessionID(c.Request.Context()), &session,
+				SessionID(c.Request.Context()), &session,
 			); errRegister != nil {
 				log.WithError(errRegister).WithField(
 					"provider", provider,

@@ -877,6 +877,15 @@ func TestResolveAPICallTokenPrefersDraftToken(t *testing.T) {
 	}
 }
 
+func TestResolveAPICallTokenKeepsStoredCopilotCredentialPrivate(t *testing.T) {
+	h := &Handler{}
+	auth := &coreauth.Auth{Provider: "Copilot", Metadata: map[string]any{"access_token": "local-test-value"}}
+	token, err := h.resolveAPICallToken(t.Context(), nil, auth, "")
+	if err == nil || token != "" {
+		t.Fatalf("generic token resolution must reject stored Copilot authorization: error=%v", err)
+	}
+}
+
 func TestAPICallRejectsDraftTokenWithoutPlaceholder(t *testing.T) {
 	installAPICallTestResolver(t)
 	h := newConfigListTestHandler(t, &config.Config{})

@@ -1,8 +1,10 @@
 package tui
 
 import (
+	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"strings"
 
@@ -34,6 +36,7 @@ type app struct {
 	authInput      textinput.Model
 	authError      string
 	authConnecting bool
+	exitError      error
 
 	dashboard dashboardModel
 	config    configTabModel
@@ -131,7 +134,21 @@ func (a *app) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case authConnectMsg:
 		a.authConnecting = false
 		if msg.err != nil {
-			a.authError = fmt.Sprintf(t("auth_gate_connect_fail"), msg.err.Error())
+			detail := msg.err.Error()
+			if reply, ok := errors.AsType[*managementHTTPError](msg.err); ok {
+				switch reply.code {
+				case http.StatusNotFound, http.StatusMethodNotAllowed:
+					a.exitError = errors.New(t("auth_gate_management_unavailable"))
+					return a, tea.Quit
+				case http.StatusUnauthorized:
+					detail = t("auth_gate_bad_password")
+				case http.StatusForbidden:
+					detail = t("auth_gate_access_denied")
+				default:
+					detail = fmt.Sprintf("HTTP %d", reply.code)
+				}
+			}
+			a.authError = fmt.Sprintf(t("auth_gate_connect_fail"), detail)
 			return a, nil
 		}
 		a.authError = ""
@@ -511,8 +528,10 @@ func Run(client *Client, secretKey string, hook *LogHook, output io.Writer) erro
 	}
 	app := new(newApp(client, secretKey, hook))
 	p := tea.NewProgram(app, tea.WithOutput(output))
-	_, err := p.Run()
-	return err
+	if _, err := p.Run(); err != nil {
+		return err
+	}
+	return app.exitError
 }
 
 func (a *app) broadcastToAllTabs(msg tea.Msg) (tea.Model, tea.Cmd) {

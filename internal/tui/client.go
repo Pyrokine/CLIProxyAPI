@@ -102,7 +102,7 @@ func (c *Client) SetSecretKey(secretKey string) {
 }
 
 func (c *Client) doRequest(method, path string, body io.Reader) ([]byte, int, error) {
-	return c.doRequestWithTimeout(method, path, body, 0)
+	return c.doRequestWithTimeout(method, path, body, 0, "")
 }
 
 func (c *Client) doRequestWithTimeout(
@@ -110,6 +110,7 @@ func (c *Client) doRequestWithTimeout(
 	path string,
 	body io.Reader,
 	timeout time.Duration,
+	ifMatch string,
 ) ([]byte, int, error) {
 	rawURL := c.baseURL + path
 	req, err := http.NewRequest(method, rawURL, body)
@@ -121,6 +122,9 @@ func (c *Client) doRequestWithTimeout(
 	}
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
+	}
+	if ifMatch != "" {
+		req.Header.Set("If-Match", ifMatch)
 	}
 	httpClient := c.http
 	if timeout > 0 && (httpClient.Timeout == 0 || httpClient.Timeout < timeout) {
@@ -140,13 +144,22 @@ func (c *Client) doRequestWithTimeout(
 	return data, resp.StatusCode, nil
 }
 
+type managementHTTPError struct {
+	code int
+	body string
+}
+
+func (e *managementHTTPError) Error() string {
+	return fmt.Sprintf("HTTP %d: %s", e.code, e.body)
+}
+
 func (c *Client) get(path string) ([]byte, error) {
-	data, code, err := c.doRequest("GET", path, nil)
+	data, code, err := c.doRequest(http.MethodGet, path, nil)
 	if err != nil {
 		return nil, err
 	}
 	if code >= 400 {
-		return nil, fmt.Errorf("HTTP %d: %s", code, strings.TrimSpace(string(data)))
+		return nil, &managementHTTPError{code: code, body: strings.TrimSpace(string(data))}
 	}
 	return data, nil
 }
@@ -262,6 +275,7 @@ func (c *Client) refreshAuthFile(name, authIndex string) error {
 		"/v0/management/auth-files/refresh",
 		strings.NewReader(string(body)),
 		35*time.Second,
+		"",
 	)
 	if errRequest != nil {
 		return errRequest
@@ -282,6 +296,7 @@ func (c *Client) refreshAllAuthFiles() error {
 		"/v0/management/auth-files/refresh",
 		strings.NewReader(string(body)),
 		4*time.Minute+35*time.Second,
+		"",
 	)
 	if errRequest != nil {
 		return errRequest
@@ -366,52 +381,58 @@ func (c *Client) getLogs(after int64, limit int) ([]string, int64, error) {
 	return lines, latest, nil
 }
 
-// getAPIKeys fetches the list of API keys.
-// API returns {"api-keys": [...]}.
-func (c *Client) getAPIKeys() ([]string, error) {
-	wrapper, err := c.getJSON("/v0/management/api-keys")
+func (c *Client) getAPIKeys() ([]string, string, error) {
+	data, code, err := c.doRequest(http.MethodGet, "/v0/management/api-keys", nil)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
-	arr, ok := wrapper["api-keys"]
-	if !ok {
-		return nil, nil
+	if code >= http.StatusBadRequest {
+		return nil, "", fmt.Errorf("HTTP %d", code)
 	}
-	raw, err := json.Marshal(arr)
-	if err != nil {
-		return nil, err
+	var response struct {
+		Keys     []string `json:"api-keys"`
+		Revision string   `json:"revision"`
 	}
-	var result []string
-	if err := json.Unmarshal(raw, &result); err != nil {
-		return nil, err
+	if err := json.Unmarshal(data, &response); err != nil {
+		return nil, "", err
 	}
-	return result, nil
+	return response.Keys, response.Revision, nil
 }
 
-// addAPIKey adds a new API key by sending old=nil, new=key which appends.
 func (c *Client) addAPIKey(key string) error {
-	body := map[string]any{"old": nil, "new": key}
-	jsonBody, _ := json.Marshal(body)
-	_, err := c.patch("/v0/management/api-keys", strings.NewReader(string(jsonBody)))
-	return err
-}
-
-// editAPIKey replaces an API key at the given index.
-func (c *Client) editAPIKey(index int, newValue string) error {
-	body := map[string]any{"index": index, "value": newValue}
-	jsonBody, _ := json.Marshal(body)
-	_, err := c.patch("/v0/management/api-keys", strings.NewReader(string(jsonBody)))
-	return err
-}
-
-// deleteAPIKey deletes an API key by index.
-func (c *Client) deleteAPIKey(index int) error {
-	_, code, err := c.doRequest("DELETE", fmt.Sprintf("/v0/management/api-keys?index=%d", index), nil)
+	body, _ := json.Marshal(map[string]string{"old": "", "new": key})
+	_, code, err := c.doRequest(http.MethodPatch, "/v0/management/api-keys", strings.NewReader(string(body)))
 	if err != nil {
 		return err
 	}
-	if code >= 400 {
-		return fmt.Errorf("delete failed (HTTP %d)", code)
+	if code >= http.StatusBadRequest {
+		return fmt.Errorf("add API key failed (HTTP %d)", code)
+	}
+	return nil
+}
+
+func (c *Client) editAPIKey(index int, newValue, revision string) error {
+	body, _ := json.Marshal(map[string]any{"index": index, "value": newValue})
+	return c.mutateAPIKey(http.MethodPatch, "/v0/management/api-keys", strings.NewReader(string(body)), revision)
+}
+
+func (c *Client) deleteAPIKey(index int, revision string) error {
+	return c.mutateAPIKey(http.MethodDelete, fmt.Sprintf("/v0/management/api-keys?index=%d", index), nil, revision)
+}
+
+func (c *Client) mutateAPIKey(method, path string, body io.Reader, revision string) error {
+	if revision == "" {
+		return fmt.Errorf("server did not provide an API key list revision")
+	}
+	_, code, err := c.doRequestWithTimeout(method, path, body, 0, revision)
+	if err != nil {
+		return err
+	}
+	if code == http.StatusPreconditionFailed {
+		return fmt.Errorf("API key list changed; select the key again")
+	}
+	if code >= http.StatusBadRequest {
+		return fmt.Errorf("API key update failed (HTTP %d)", code)
 	}
 	return nil
 }

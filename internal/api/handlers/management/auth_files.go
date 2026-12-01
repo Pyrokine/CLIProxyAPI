@@ -252,7 +252,7 @@ func (h *Handler) authDirSnapshot() string {
 }
 
 func (h *Handler) authFlowConfig(c *gin.Context) (*config.Config, bool) {
-	if c.Request.Method == http.MethodGet && ManagementSessionID(c.Request.Context()) != ([sha256.Size]byte{}) {
+	if c.Request.Method == http.MethodGet && SessionID(c.Request.Context()) != ([sha256.Size]byte{}) {
 		proofs := c.Request.Header.Values(oauthNonceHeader)
 		if len(proofs) != 1 || len(strings.TrimSpace(proofs[0])) == 0 || len(proofs[0]) > maxOAuthNonceLength {
 			rejectMutation(c.Request.Context())

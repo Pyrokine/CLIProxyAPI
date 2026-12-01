@@ -84,7 +84,19 @@ func mergeMappingPreserve(dst, src *yaml.Node, includeDefaults bool, path ...[]s
 		idx := findMapKeyIndex(dst, sk.Value)
 		childPath := appendPath(currentPath, sk.Value)
 		if idx >= 0 {
-			if err := mergeNodePreserve(dst.Content[idx+1], sv, includeDefaults, childPath); err != nil {
+			previous := dst.Content[idx+1]
+			if len(currentPath) == 1 && currentPath[0] == "claude-api-key" &&
+				sk.Value == "native-tool-search" && previous.Anchor != "" {
+				var enabled *bool
+				if err := previous.Decode(&enabled); err != nil {
+					return err
+				}
+				if enabled == nil || *enabled != (sv.Value == "true") {
+					return errors.New("edit the anchored Claude native-tool-search value in YAML source")
+				}
+				continue
+			}
+			if err := mergeNodePreserve(previous, sv, includeDefaults, childPath); err != nil {
 				return err
 			}
 			continue
@@ -132,6 +144,10 @@ func mergeNodePreserve(dst, src *yaml.Node, includeDefaults bool, path ...[]stri
 		return nil
 	}
 	if dst.Kind == yaml.AliasNode && dst.Alias != nil {
+		if src.Kind == yaml.ScalarNode && dst.Alias.Kind == yaml.ScalarNode &&
+			src.Tag == dst.Alias.Tag && src.Value == dst.Alias.Value {
+			return nil
+		}
 		resolved := deepCopyNode(dst.Alias)
 		resolved.Anchor = ""
 		*dst = *resolved
@@ -149,7 +165,8 @@ func mergeNodePreserve(dst, src *yaml.Node, includeDefaults bool, path ...[]stri
 			len(currentPath) == 3 && currentPath[0] == "api-key-rules" && currentPath[2] == "model-mappings" {
 			pruneMissingMapKeys(dst, src)
 		}
-		if len(currentPath) == 2 && currentPath[0] == "api-key-rules" {
+		if depth := credentialPoolYAMLPath(currentPath); len(currentPath) == 2 && currentPath[0] == "api-key-rules" ||
+			depth > 0 && depth == len(currentPath) {
 			return pruneMissingConfigMapKeys(dst, src, currentPath)
 		}
 	case yaml.SequenceNode:
@@ -181,7 +198,7 @@ func mergeNodePreserve(dst, src *yaml.Node, includeDefaults bool, path ...[]stri
 			}
 			dst.Content = active
 		}
-		reorderSequenceForMerge(dst, src)
+		reorderSequenceForMerge(dst, src, credentialPoolYAMLPath(appendPath(currentPath, "connection-pool")) != 0)
 		// Update elements in place
 		minContent := min(len(src.Content), len(dst.Content))
 		for i := range minContent {
@@ -265,7 +282,7 @@ func isInactiveCodexYAMLRow(node *yaml.Node) bool {
 	return node.Decode(&row) == nil && strings.TrimSpace(row.BaseURL) == ""
 }
 
-func reorderSequenceForMerge(dst, src *yaml.Node) {
+func reorderSequenceForMerge(dst, src *yaml.Node, matchPool bool) {
 	if dst == nil || src == nil {
 		return
 	}
@@ -279,7 +296,7 @@ func reorderSequenceForMerge(dst, src *yaml.Node) {
 	used := make([]bool, len(original))
 	ordered := make([]*yaml.Node, len(src.Content))
 	for i := range src.Content {
-		if idx := matchSequenceElement(original, used, src.Content[i]); idx >= 0 {
+		if idx := matchSequenceElement(original, used, src.Content[i], matchPool); idx >= 0 {
 			ordered[i] = original[idx]
 			used[idx] = true
 		}
@@ -287,7 +304,7 @@ func reorderSequenceForMerge(dst, src *yaml.Node) {
 	dst.Content = ordered
 }
 
-func matchSequenceElement(original []*yaml.Node, used []bool, target *yaml.Node) int {
+func matchSequenceElement(original []*yaml.Node, used []bool, target *yaml.Node, matchPool bool) int {
 	if target == nil {
 		return -1
 	}
@@ -295,13 +312,24 @@ func matchSequenceElement(original []*yaml.Node, used []bool, target *yaml.Node)
 	case yaml.MappingNode:
 		id := sequenceElementIdentity(target)
 		if id != "" {
+			first := -1
+			targetPool := yamlMappingValue(target, "connection-pool")
 			for i := range original {
 				if used[i] || original[i] == nil || original[i].Kind != yaml.MappingNode {
 					continue
 				}
-				if sequenceElementIdentity(original[i]) == id {
+				if sequenceElementIdentity(original[i]) != id {
+					continue
+				}
+				if !matchPool || nodesStructurallyEqual(yamlMappingValue(original[i], "connection-pool"), targetPool) {
 					return i
 				}
+				if first < 0 {
+					first = i
+				}
+			}
+			if first >= 0 {
+				return first
 			}
 		}
 	case yaml.ScalarNode:
@@ -681,10 +709,34 @@ func normalizeCollectionNodeStyles(node *yaml.Node) {
 	}
 }
 
+// credentialPoolYAMLPath returns the length of the path to the credential pool block.
+func credentialPoolYAMLPath(path []string) int {
+	if len(path) < 2 {
+		return 0
+	}
+	switch path[0] {
+	case "openai-compatibility":
+		if len(path) >= 3 && path[1] == "api-key-entries" && path[2] == "connection-pool" {
+			return 3
+		}
+		fallthrough
+	case "claude-api-key", "codex-api-key", "meta-api-key", "xai-api-key", "gemini-api-key",
+		"interactions-api-key", "vertex-api-key":
+		if path[1] == "connection-pool" {
+			return 2
+		}
+	}
+	return 0
+}
+
 // isKnownDefaultValue returns true if the given node at the specified path
 // represents a known default value that should not be written to the config file.
 // This prevents non-zero defaults from polluting the config.
 func isKnownDefaultValue(path []string, node *yaml.Node) bool {
+	// An empty pool opts in, and explicit false and zero affect reuse.
+	if credentialPoolYAMLPath(path) != 0 {
+		return false
+	}
 	if len(path) == 1 && path[0] == "plugins" && node != nil && node.Kind == yaml.MappingNode {
 		if index := findMapKeyIndex(node, "configs"); index >= 0 && index+1 < len(node.Content) {
 			configs := node.Content[index+1]
@@ -704,6 +756,10 @@ func isKnownDefaultValue(path []string, node *yaml.Node) bool {
 		path[2] == "cache-user-id" && node != nil && node.Tag == "!!bool" {
 		return false
 	}
+	// 显式关闭 WebSocket 压缩会停用协商，缺省仍接收压缩帧
+	if len(path) == 1 && path[0] == "codex" && yamlMappingValue(node, "websocket-compression") != nil {
+		return false
+	}
 	// 凭证覆盖项的 false 和零带有明确语义，不能按全局默认值省略
 	if len(path) == 2 && node != nil && node.Kind == yaml.ScalarNode {
 		switch path[0] {
@@ -716,6 +772,7 @@ func isKnownDefaultValue(path []string, node *yaml.Node) bool {
 			"meta-api-key",
 			"openai-compatibility":
 			if (path[1] == "disable-cooling" && node.Tag == "!!bool") ||
+				(path[0] == "claude-api-key" && path[1] == "native-tool-search" && node.Tag == "!!bool") ||
 				(path[0] == "codex-api-key" && path[1] == "disable-codex-cloaking" && node.Tag == "!!bool") ||
 				(path[0] == "vertex-api-key" && path[1] == "interactions" && node.Tag == "!!bool") ||
 				(path[1] == "request-retry" && node.Tag == "!!int") {
@@ -727,6 +784,10 @@ func isKnownDefaultValue(path []string, node *yaml.Node) bool {
 	// OpenAI 兼容模型在源文件中显式声明请求 token 上限字段的选择
 	if len(path) == 3 && path[0] == "openai-compatibility" && path[1] == "models" &&
 		path[2] == "use-max-completion-tokens" && node != nil && node.Tag == "!!bool" {
+		return false
+	}
+	if len(path) == 3 && (path[0] == "oauth-model-alias" || path[0] == "oauth-settings") &&
+		path[1] == "vertex" && path[2] == "openapi" && node != nil && node.Tag == "!!bool" {
 		return false
 	}
 
@@ -773,7 +834,8 @@ func isKnownDefaultValue(path []string, node *yaml.Node) bool {
 	case "remote-management", "routing", "image-artifact-cache", "claude-header-defaults":
 		return node.Kind == yaml.MappingNode && len(node.Content) == 0
 	case "remote-management.disable-auto-update-panel", "remote-management.auto-update-panel",
-		"routing.session-affinity-subagents", "claude-header-defaults.stabilize-device-profile":
+		"routing.session-affinity-subagents",
+		"claude-header-defaults.stabilize-device-profile", "codex.websocket-compression":
 		return false // These values are emitted only when set, including false.
 	case "credential-in-flight.max-details":
 		return node.Tag == "!!int" && node.Value == strconv.Itoa(DefaultInFlightMaxDetails)
@@ -884,6 +946,27 @@ func pruneMissingConfigMapKeys(dst, src *yaml.Node, path []string) error {
 		pruneMissingMapKeys(dst, src)
 		return nil
 	}
+	const toolSearch = "native-tool-search"
+	if len(path) == 1 && path[0] == "claude-api-key" && findMapKeyIndex(src, toolSearch) < 0 {
+		if node := yamlMappingValue(dst, toolSearch); node != nil && node.Anchor != "" && node.ShortTag() != "!!null" {
+			return errors.New("edit the anchored Claude native-tool-search value in YAML source")
+		}
+		if index := findMapKeyIndex(dst, "<<"); index >= 0 && dst.Content[index].ShortTag() == "!!merge" {
+			inherited, _, err := configYAMLMergedMappingValue(dst.Content[index+1], toolSearch, nil)
+			if err != nil {
+				return err
+			}
+			if inherited != nil && inherited.ShortTag() != "!!null" {
+				// A local null restores credential inheritance without changing the YAML anchor.
+				if err = mergeNodePreserve(
+					getOrCreateMapValue(dst, toolSearch),
+					&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!null", Value: "null"}, false,
+				); err != nil {
+					return err
+				}
+			}
+		}
+	}
 	t := reflect.TypeFor[Config]()
 	for _, key := range path {
 		t = configYAMLFieldType(t, key)
@@ -891,9 +974,11 @@ func pruneMissingConfigMapKeys(dst, src *yaml.Node, path []string) error {
 	defaults := yamlRecordDefaults(path)
 	for i := 0; i+1 < len(dst.Content); {
 		key, value := dst.Content[i].Value, dst.Content[i+1]
-		emptyCollection := (value.Kind == yaml.MappingNode || value.Kind == yaml.SequenceNode) && len(value.Content) == 0
+		emptyCollection := (value.Kind == yaml.MappingNode || value.Kind == yaml.SequenceNode) &&
+			len(value.Content) == 0
+		poolBlock := key == "connection-pool" && credentialPoolYAMLPath(appendPath(path, key)) != 0
 		if findMapKeyIndex(src, key) < 0 && configYAMLFieldType(t, key) != nil &&
-			value.Tag != "!!null" && !emptyCollection {
+			value.Tag != "!!null" && (!emptyCollection || poolBlock) {
 			if index := slices.IndexFunc(
 				defaults, func(field yamlDefault) bool { return field.key == key },
 			); index >= 0 {

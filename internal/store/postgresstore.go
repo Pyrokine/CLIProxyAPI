@@ -1,6 +1,7 @@
 package store
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -14,7 +15,7 @@ import (
 	"time"
 
 	internalauth "github.com/Pyrokine/CLIProxyAPI/v6/internal/auth"
-	"github.com/Pyrokine/CLIProxyAPI/v6/internal/misc"
+	"github.com/Pyrokine/CLIProxyAPI/v6/internal/config"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/util"
 	sdkauth "github.com/Pyrokine/CLIProxyAPI/v6/sdk/auth"
 	cliproxyauth "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/auth"
@@ -52,6 +53,8 @@ type PostgresStore struct {
 	authDir       string
 	cooldownStore *postgresCooldownStateStore
 	mu            sync.Mutex
+	configContent *string
+	configKnown   bool
 }
 
 // NewPostgresStore establishes a connection to PostgreSQL and prepares the local workspace.
@@ -85,8 +88,8 @@ func NewPostgresStore(ctx context.Context, cfg PostgresStoreConfig) (*PostgresSt
 	}
 	configDir := filepath.Join(absSpool, "config")
 	authDir := filepath.Join(absSpool, "auths")
-	if err = os.MkdirAll(configDir, 0o700); err != nil {
-		return nil, fmt.Errorf("postgres store: create config directory: %w", err)
+	if err = secureAuthDirectory(configDir); err != nil {
+		return nil, fmt.Errorf("postgres store: secure config directory: %w", err)
 	}
 	if err = secureAuthDirectory(authDir); err != nil {
 		return nil, fmt.Errorf("postgres store: secure auth directory: %w", err)
@@ -190,14 +193,28 @@ func (s *PostgresStore) ensureSchema(ctx context.Context) error {
 	if s == nil || s.db == nil {
 		return fmt.Errorf("postgres store: not initialized")
 	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("postgres store: begin schema initialization: %w", err)
+	}
+	defer func() {
+		if err := tx.Rollback(); err != nil && !errors.Is(err, sql.ErrTxDone) {
+			log.WithError(err).Warn("postgres store: roll back schema initialization")
+		}
+	}()
+	if _, err := tx.ExecContext(
+		ctx, "SELECT pg_advisory_xact_lock(hashtext('cliproxyapi:store-schema')::bigint)",
+	); err != nil {
+		return fmt.Errorf("postgres store: lock schema initialization: %w", err)
+	}
 	if schema := strings.TrimSpace(s.cfg.Schema); schema != "" {
 		query := fmt.Sprintf("CREATE SCHEMA IF NOT EXISTS %s", quoteIdentifier(schema))
-		if _, err := s.db.ExecContext(ctx, query); err != nil {
+		if _, err := tx.ExecContext(ctx, query); err != nil {
 			return fmt.Errorf("postgres store: create schema: %w", err)
 		}
 	}
 	configTable := s.fullTableName(s.cfg.ConfigTable)
-	if _, err := s.db.ExecContext(
+	if _, err := tx.ExecContext(
 		ctx, fmt.Sprintf(
 			`
 		CREATE TABLE IF NOT EXISTS %s (
@@ -212,7 +229,7 @@ func (s *PostgresStore) ensureSchema(ctx context.Context) error {
 		return fmt.Errorf("postgres store: create config table: %w", err)
 	}
 	authTable := s.fullTableName(s.cfg.AuthTable)
-	if _, err := s.db.ExecContext(
+	if _, err := tx.ExecContext(
 		ctx, fmt.Sprintf(
 			`
 		CREATE TABLE IF NOT EXISTS %s (
@@ -227,7 +244,7 @@ func (s *PostgresStore) ensureSchema(ctx context.Context) error {
 		return fmt.Errorf("postgres store: create auth table: %w", err)
 	}
 	cooldownTable := s.fullTableName(s.cfg.CooldownTable)
-	if _, err := s.db.ExecContext(
+	if _, err := tx.ExecContext(
 		ctx,
 		fmt.Sprintf(
 			`
@@ -245,24 +262,31 @@ func (s *PostgresStore) ensureSchema(ctx context.Context) error {
 	); err != nil {
 		return fmt.Errorf("postgres store: create cooldown table: %w", err)
 	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("postgres store: commit schema initialization: %w", err)
+	}
 	return nil
 }
 
 // Bootstrap synchronizes configuration and auth records between PostgreSQL and the local workspace.
-func (s *PostgresStore) Bootstrap(ctx context.Context, exampleConfigPath string) error {
+func (s *PostgresStore) Bootstrap(ctx context.Context, exampleConfigPath string, optional bool) (
+	*config.Config,
+	error,
+) {
 	if err := s.ensureSchema(ctx); err != nil {
-		return err
+		return nil, err
 	}
-	if err := s.syncConfigFromDatabase(ctx, exampleConfigPath); err != nil {
-		return err
+	cfg, err := s.syncConfigFromDatabase(ctx, exampleConfigPath, optional)
+	if err != nil {
+		return nil, err
 	}
 	if err := s.recoverAuthDeletions(ctx); err != nil {
-		return err
+		return nil, err
 	}
 	if err := s.syncAuthFromDatabase(ctx); err != nil {
-		return err
+		return nil, err
 	}
-	return nil
+	return cfg, nil
 }
 
 // ConfigPath returns the managed configuration file path inside the spool directory.
@@ -311,6 +335,12 @@ func (s *PostgresStore) Save(ctx context.Context, auth *cliproxyauth.Auth) (save
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err = ctx.Err(); err != nil {
+		return "", err
+	}
 
 	if auth.Disabled && !cliproxyauth.HasAuthCreationIntent(ctx) {
 		if _, errStat := os.Stat(path); errors.Is(errStat, fs.ErrNotExist) {
@@ -362,6 +392,9 @@ func (s *PostgresStore) Save(ctx context.Context, auth *cliproxyauth.Auth) (save
 			return "", fmt.Errorf("postgres store: marshal metadata: %w", errMarshal)
 		}
 		existing, errRead := os.ReadFile(path)
+		if err = ctx.Err(); err != nil {
+			return "", err
+		}
 		if errRead == nil && util.JSONEqual(existing, raw) {
 			if err = secureAuthFilePath(path); err != nil {
 				return "", fmt.Errorf("postgres store: secure existing metadata: %w", err)
@@ -391,8 +424,15 @@ func (s *PostgresStore) Save(ctx context.Context, auth *cliproxyauth.Auth) (save
 	if err != nil {
 		return "", err
 	}
+	data, err := readAuthSavePayload(path)
+	if err != nil {
+		return "", err
+	}
+	if err = ctx.Err(); err != nil {
+		return "", err
+	}
 	remoteAttempted = true
-	if err = s.upsertAuthRecord(ctx, relID, path); err != nil {
+	if err = s.persistAuth(ctx, relID, data); err != nil {
 		return "", err
 	}
 	mutationComplete = true
@@ -654,57 +694,77 @@ func (s *PostgresStore) PersistAuthFiles(ctx context.Context, _ string, paths ..
 func (s *PostgresStore) PersistConfig(ctx context.Context) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-
-	data, err := os.ReadFile(s.configPath)
-	if err != nil {
-		if errors.Is(err, fs.ErrNotExist) {
-			return s.deleteConfigRecord(ctx)
-		}
-		return fmt.Errorf("postgres store: read config file: %w", err)
+	if !s.configKnown {
+		return errors.New("postgres store: configuration version is unknown")
 	}
-	return s.persistConfig(ctx, data)
+	local, err := readConfigMirror(s.configPath)
+	if err != nil {
+		return fmt.Errorf("postgres store: read config mirror: %w", err)
+	}
+	data, _, err := config.PrepareRemoteConfig(local.Data, false)
+	if err != nil {
+		return err
+	}
+	content := string(data)
+	if err := s.persistConfig(ctx, content, s.configContent); err != nil {
+		return err
+	}
+	s.configContent = &content
+	return local.install(s.configPath, data)
 }
 
-// syncConfigFromDatabase writes the database-stored config to disk or seeds the database from template.
-func (s *PostgresStore) syncConfigFromDatabase(ctx context.Context, exampleConfigPath string) error {
+// syncConfigFromDatabase mirrors the current row or creates the initial row conditionally.
+func (s *PostgresStore) syncConfigFromDatabase(ctx context.Context, example string, optional bool) (
+	*config.Config,
+	error,
+) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	local, err := readConfigMirror(s.configPath)
+	if err != nil {
+		return nil, fmt.Errorf("postgres store: read config mirror: %w", err)
+	}
 	query := fmt.Sprintf("SELECT content FROM %s WHERE id = $1", s.fullTableName(s.cfg.ConfigTable))
 	var content string
-	err := s.db.QueryRowContext(ctx, query, defaultConfigKey).Scan(&content)
+	err = s.db.QueryRowContext(ctx, query, defaultConfigKey).Scan(&content)
+	var cfg *config.Config
+	var data []byte
+	var version *string
 	switch {
-	case errors.Is(err, sql.ErrNoRows):
-		if _, errStat := os.Stat(s.configPath); errors.Is(errStat, fs.ErrNotExist) {
-			if exampleConfigPath != "" {
-				if errCopy := misc.CopyConfigTemplate(exampleConfigPath, s.configPath); errCopy != nil {
-					return fmt.Errorf("postgres store: copy example config: %w", errCopy)
-				}
-			} else {
-				if errCreate := os.MkdirAll(filepath.Dir(s.configPath), 0o700); errCreate != nil {
-					return fmt.Errorf("postgres store: prepare config directory: %w", errCreate)
-				}
-				if errWrite := os.WriteFile(s.configPath, []byte{}, 0o600); errWrite != nil {
-					return fmt.Errorf("postgres store: create empty config: %w", errWrite)
-				}
+	case err == nil:
+		data, cfg, err = config.PrepareRemoteConfig([]byte(content), optional)
+		if err != nil {
+			return nil, err
+		}
+		if prepared := string(data); prepared != content {
+			if err := s.persistConfig(ctx, prepared, &content); err != nil {
+				return nil, err
 			}
+			content = prepared
 		}
-		data, errRead := os.ReadFile(s.configPath)
-		if errRead != nil {
-			return fmt.Errorf("postgres store: read local config: %w", errRead)
+		version = &content
+	case errors.Is(err, sql.ErrNoRows):
+		data, cfg, err = local.seed(example, optional)
+		if err != nil {
+			return nil, err
 		}
-		if errPersist := s.persistConfig(ctx, data); errPersist != nil {
-			return errPersist
+		if len(bytes.TrimSpace(data)) == 0 {
+			s.configContent, s.configKnown = nil, true
+			return cfg, nil
 		}
-	case err != nil:
-		return fmt.Errorf("postgres store: load config from database: %w", err)
+		content = string(data)
+		if err := s.persistConfig(ctx, content, nil); err != nil {
+			return nil, err
+		}
+		version = &content
 	default:
-		if err = os.MkdirAll(filepath.Dir(s.configPath), 0o700); err != nil {
-			return fmt.Errorf("postgres store: prepare config directory: %w", err)
-		}
-		normalized := normalizeLineEndings(content)
-		if err = os.WriteFile(s.configPath, []byte(normalized), 0o600); err != nil {
-			return fmt.Errorf("postgres store: write config to spool: %w", err)
-		}
+		return nil, fmt.Errorf("postgres store: load config: %w", err)
 	}
-	return nil
+	if err := local.install(s.configPath, data); err != nil {
+		return nil, fmt.Errorf("postgres store: install config mirror: %w", err)
+	}
+	s.configContent, s.configKnown = version, true
+	return cfg, nil
 }
 
 // syncAuthFromDatabase populates the local auth directory from PostgreSQL data.
@@ -763,17 +823,6 @@ func (s *PostgresStore) syncAuthFile(ctx context.Context, relID, path string) er
 	return s.persistAuth(ctx, relID, data)
 }
 
-func (s *PostgresStore) upsertAuthRecord(ctx context.Context, relID, path string) error {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return fmt.Errorf("postgres store: read auth file: %w", err)
-	}
-	if len(data) == 0 {
-		return s.deleteAuthRecord(ctx, relID)
-	}
-	return s.persistAuth(ctx, relID, data)
-}
-
 func (s *PostgresStore) persistAuth(ctx context.Context, relID string, data []byte) error {
 	jsonPayload := json.RawMessage(data)
 	query := fmt.Sprintf(
@@ -798,26 +847,32 @@ func (s *PostgresStore) deleteAuthRecord(ctx context.Context, relID string) erro
 	return nil
 }
 
-func (s *PostgresStore) persistConfig(ctx context.Context, data []byte) error {
-	query := fmt.Sprintf(
-		`
-		INSERT INTO %s (id, content, created_at, updated_at)
-		VALUES ($1, $2, NOW(), NOW())
-		ON CONFLICT (id)
-		DO UPDATE SET content = EXCLUDED.content, updated_at = NOW()
-	`, s.fullTableName(s.cfg.ConfigTable),
-	)
-	normalized := normalizeLineEndings(string(data))
-	if _, err := s.db.ExecContext(ctx, query, defaultConfigKey, normalized); err != nil {
-		return fmt.Errorf("postgres store: upsert config: %w", err)
+func (s *PostgresStore) persistConfig(ctx context.Context, content string, previous *string) error {
+	table := s.fullTableName(s.cfg.ConfigTable)
+	var result sql.Result
+	var err error
+	if previous == nil {
+		query := fmt.Sprintf(
+			`INSERT INTO %s (id, content, created_at, updated_at)
+			VALUES ($1, $2, NOW(), NOW()) ON CONFLICT (id) DO NOTHING`, table,
+		)
+		result, err = s.db.ExecContext(ctx, query, defaultConfigKey, content)
+	} else {
+		query := fmt.Sprintf(
+			`UPDATE %s SET content = $2, updated_at = NOW()
+			WHERE id = $1 AND content COLLATE "C" = $3`, table,
+		)
+		result, err = s.db.ExecContext(ctx, query, defaultConfigKey, content, *previous)
 	}
-	return nil
-}
-
-func (s *PostgresStore) deleteConfigRecord(ctx context.Context) error {
-	query := fmt.Sprintf("DELETE FROM %s WHERE id = $1", s.fullTableName(s.cfg.ConfigTable))
-	if _, err := s.db.ExecContext(ctx, query, defaultConfigKey); err != nil {
-		return fmt.Errorf("postgres store: delete config: %w", err)
+	if err != nil {
+		return fmt.Errorf("postgres store: save config: %w", err)
+	}
+	count, err := result.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("postgres store: confirm config write: %w", err)
+	}
+	if count != 1 {
+		return errConfigMirrorChanged
 	}
 	return nil
 }
@@ -927,13 +982,4 @@ func labelFor(metadata map[string]any) string {
 		return v
 	}
 	return ""
-}
-
-func normalizeLineEndings(s string) string {
-	if s == "" {
-		return s
-	}
-	s = strings.ReplaceAll(s, "\r\n", "\n")
-	s = strings.ReplaceAll(s, "\r", "\n")
-	return s
 }

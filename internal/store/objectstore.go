@@ -16,7 +16,7 @@ import (
 	"time"
 
 	internalauth "github.com/Pyrokine/CLIProxyAPI/v6/internal/auth"
-	"github.com/Pyrokine/CLIProxyAPI/v6/internal/misc"
+	"github.com/Pyrokine/CLIProxyAPI/v6/internal/config"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/util"
 	sdkauth "github.com/Pyrokine/CLIProxyAPI/v6/sdk/auth"
 	cliproxyauth "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/auth"
@@ -54,12 +54,14 @@ type ObjectStoreConfig struct {
 //
 //goland:noinspection GoUnnecessarilyExportedIdentifiers
 type ObjectTokenStore struct {
-	client     *minio.Client
-	cfg        ObjectStoreConfig
-	spoolRoot  string
-	configPath string
-	authDir    string
-	mu         sync.Mutex
+	client      *minio.Client
+	cfg         ObjectStoreConfig
+	spoolRoot   string
+	configPath  string
+	authDir     string
+	mu          sync.Mutex
+	configETag  string
+	configKnown bool
 }
 
 // NewObjectTokenStore initializes an object storage backed token store.
@@ -99,8 +101,8 @@ func NewObjectTokenStore(cfg ObjectStoreConfig) (*ObjectTokenStore, error) {
 	configDir := filepath.Join(absRoot, "config")
 	authDir := filepath.Join(absRoot, "auths")
 
-	if err = os.MkdirAll(configDir, 0o700); err != nil {
-		return nil, fmt.Errorf("object store: create config directory: %w", err)
+	if err = secureAuthDirectory(configDir); err != nil {
+		return nil, fmt.Errorf("object store: secure config directory: %w", err)
 	}
 	if err = secureAuthDirectory(authDir); err != nil {
 		return nil, fmt.Errorf("object store: secure auth directory: %w", err)
@@ -152,23 +154,27 @@ func (s *ObjectTokenStore) AuthDir() string {
 }
 
 // Bootstrap ensures the target bucket exists and synchronizes data from the object storage backend.
-func (s *ObjectTokenStore) Bootstrap(ctx context.Context, exampleConfigPath string) error {
+func (s *ObjectTokenStore) Bootstrap(ctx context.Context, exampleConfigPath string, optional bool) (
+	*config.Config,
+	error,
+) {
 	if s == nil {
-		return fmt.Errorf("object store: not initialized")
+		return nil, fmt.Errorf("object store: not initialized")
 	}
 	if err := s.ensureBucket(ctx); err != nil {
-		return err
+		return nil, err
 	}
-	if err := s.syncConfigFromBucket(ctx, exampleConfigPath); err != nil {
-		return err
+	cfg, err := s.syncConfigFromBucket(ctx, exampleConfigPath, optional)
+	if err != nil {
+		return nil, err
 	}
 	if err := s.recoverAuthDeletions(ctx); err != nil {
-		return err
+		return nil, err
 	}
 	if err := s.syncAuthFromBucket(ctx); err != nil {
-		return err
+		return nil, err
 	}
-	return nil
+	return cfg, nil
 }
 
 func (s *ObjectTokenStore) recoverAuthDeletions(ctx context.Context) error {
@@ -209,6 +215,12 @@ func (s *ObjectTokenStore) Save(ctx context.Context, auth *cliproxyauth.Auth) (s
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err = ctx.Err(); err != nil {
+		return "", err
+	}
 
 	if auth.Disabled && !cliproxyauth.HasAuthCreationIntent(ctx) {
 		if _, errStat := os.Stat(path); errors.Is(errStat, fs.ErrNotExist) {
@@ -260,6 +272,9 @@ func (s *ObjectTokenStore) Save(ctx context.Context, auth *cliproxyauth.Auth) (s
 			return "", fmt.Errorf("object store: marshal metadata: %w", errMarshal)
 		}
 		existing, errRead := os.ReadFile(path)
+		if err = ctx.Err(); err != nil {
+			return "", err
+		}
 		if errRead == nil && util.JSONEqual(existing, raw) {
 			if err = secureAuthFilePath(path); err != nil {
 				return "", fmt.Errorf("object store: secure existing metadata: %w", err)
@@ -277,6 +292,14 @@ func (s *ObjectTokenStore) Save(ctx context.Context, auth *cliproxyauth.Auth) (s
 		return "", fmt.Errorf("object store: nothing to persist for %s", auth.ID)
 	}
 
+	data, err := readAuthSavePayload(path)
+	if err != nil {
+		return "", err
+	}
+	if err = ctx.Err(); err != nil {
+		return "", err
+	}
+
 	if auth.Attributes == nil {
 		auth.Attributes = make(map[string]string)
 	}
@@ -286,7 +309,7 @@ func (s *ObjectTokenStore) Save(ctx context.Context, auth *cliproxyauth.Auth) (s
 	}
 
 	remoteAttempted = true
-	if err = s.uploadAuth(ctx, path); err != nil {
+	if err = s.uploadAuth(ctx, path, data); err != nil {
 		return "", err
 	}
 	mutationComplete = true
@@ -505,7 +528,7 @@ func (s *ObjectTokenStore) PersistAuthFiles(ctx context.Context, _ string, paths
 		if !filepath.IsAbs(abs) {
 			abs = filepath.Join(s.authDir, trimmed)
 		}
-		if err := s.uploadAuth(ctx, abs); err != nil {
+		if err := s.syncAuthFile(ctx, abs); err != nil {
 			return err
 		}
 	}
@@ -516,18 +539,23 @@ func (s *ObjectTokenStore) PersistAuthFiles(ctx context.Context, _ string, paths
 func (s *ObjectTokenStore) PersistConfig(ctx context.Context) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-
-	data, err := os.ReadFile(s.configPath)
+	if !s.configKnown {
+		return errors.New("object store: configuration version is unknown")
+	}
+	local, err := readConfigMirror(s.configPath)
 	if err != nil {
-		if errors.Is(err, fs.ErrNotExist) {
-			return s.deleteObject(ctx, objectStoreConfigKey)
-		}
-		return fmt.Errorf("object store: read config file: %w", err)
+		return fmt.Errorf("object store: read config mirror: %w", err)
 	}
-	if len(data) == 0 {
-		return s.deleteObject(ctx, objectStoreConfigKey)
+	data, _, err := config.PrepareRemoteConfig(local.Data, false)
+	if err != nil {
+		return err
 	}
-	return s.putObject(ctx, objectStoreConfigKey, data, "application/x-yaml")
+	etag, err := s.putConfigIfMatch(ctx, data, s.configETag)
+	if err != nil {
+		return err
+	}
+	s.configETag = etag
+	return local.install(s.configPath, data)
 }
 
 func (s *ObjectTokenStore) ensureBucket(ctx context.Context) error {
@@ -538,57 +566,114 @@ func (s *ObjectTokenStore) ensureBucket(ctx context.Context) error {
 	if exists {
 		return nil
 	}
-	if err = s.client.MakeBucket(ctx, s.cfg.Bucket, minio.MakeBucketOptions{Region: s.cfg.Region}); err != nil {
+	if err = s.client.MakeBucket(ctx, s.cfg.Bucket, minio.MakeBucketOptions{Region: s.cfg.Region}); err != nil &&
+		minio.ToErrorResponse(err).Code != "BucketAlreadyOwnedByYou" {
 		return fmt.Errorf("object store: create bucket: %w", err)
 	}
 	return nil
 }
 
-func (s *ObjectTokenStore) syncConfigFromBucket(ctx context.Context, example string) error {
+func (s *ObjectTokenStore) syncConfigFromBucket(ctx context.Context, example string, optional bool) (
+	*config.Config,
+	error,
+) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	local, err := readConfigMirror(s.configPath)
+	if err != nil {
+		return nil, fmt.Errorf("object store: read config mirror: %w", err)
+	}
 	key := s.prefixedKey(objectStoreConfigKey)
-	_, err := s.client.StatObject(ctx, s.cfg.Bucket, key, minio.StatObjectOptions{})
+	info, err := s.client.StatObject(ctx, s.cfg.Bucket, key, minio.StatObjectOptions{})
+	// MinIO can report a delete marker together with an error; a deleted config must not be reseeded.
+	var cfg *config.Config
+	var data []byte
+	var etag string
 	switch {
+	//goland:noinspection GoDfaErrorMayBeNotNil
+	case info.IsDeleteMarker:
+		return nil, errors.New("object store: config was deleted")
 	case err == nil:
-		object, errGet := s.client.GetObject(ctx, s.cfg.Bucket, key, minio.GetObjectOptions{})
-		if errGet != nil {
-			return fmt.Errorf("object store: fetch config: %w", errGet)
+		if info.Size > config.MaxRemoteConfigBytes {
+			return nil, errors.New("object store: config exceeds 10 MiB")
 		}
-		defer func() { _ = object.Close() }()
-		data, errRead := io.ReadAll(io.LimitReader(object, 50<<20))
-		if errRead != nil {
-			return fmt.Errorf("object store: read config: %w", errRead)
+		if !validConfigETag(info.ETag) {
+			return nil, errors.New("object store: config has no usable version")
 		}
-		if errWrite := os.WriteFile(s.configPath, normalizeLineEndingsBytes(data), 0o600); errWrite != nil {
-			return fmt.Errorf("object store: write config: %w", errWrite)
+		options := minio.GetObjectOptions{}
+		if err := options.SetMatchETag(info.ETag); err != nil {
+			return nil, fmt.Errorf("object store: set config read condition: %w", err)
 		}
-	case isObjectNotFound(err):
-		if _, statErr := os.Stat(s.configPath); errors.Is(statErr, fs.ErrNotExist) {
-			if example != "" {
-				if errCopy := misc.CopyConfigTemplate(example, s.configPath); errCopy != nil {
-					return fmt.Errorf("object store: copy example config: %w", errCopy)
-				}
-			} else {
-				if errCreate := os.MkdirAll(filepath.Dir(s.configPath), 0o700); errCreate != nil {
-					return fmt.Errorf("object store: prepare config directory: %w", errCreate)
-				}
-				if errWrite := os.WriteFile(s.configPath, []byte{}, 0o600); errWrite != nil {
-					return fmt.Errorf("object store: create empty config: %w", errWrite)
-				}
+		core := minio.Core{Client: s.client}
+		object, fetched, _, err := core.GetObject(ctx, s.cfg.Bucket, key, options)
+		if err != nil {
+			return nil, fmt.Errorf("object store: fetch config: %w", err)
+		}
+		if fetched.ETag != info.ETag {
+			return nil, errors.Join(errConfigMirrorChanged, object.Close())
+		}
+		raw, errRead := config.ReadRemoteConfigBytes(object)
+		if err := errors.Join(errRead, object.Close()); err != nil {
+			return nil, fmt.Errorf("object store: read config: %w", err)
+		}
+		data, cfg, err = config.PrepareRemoteConfig(raw, optional)
+		if err != nil {
+			return nil, err
+		}
+		etag = info.ETag
+		if !bytes.Equal(raw, data) {
+			etag, err = s.putConfigIfMatch(ctx, data, etag)
+			if err != nil {
+				return nil, err
 			}
 		}
-		data, errRead := os.ReadFile(s.configPath)
-		if errRead != nil {
-			return fmt.Errorf("object store: read local config: %w", errRead)
+	case minio.ToErrorResponse(err).Code == "NoSuchKey":
+		data, cfg, err = local.seed(example, optional)
+		if err != nil {
+			return nil, err
 		}
-		if len(data) > 0 {
-			if errPut := s.putObject(ctx, objectStoreConfigKey, data, "application/x-yaml"); errPut != nil {
-				return errPut
-			}
+		if len(bytes.TrimSpace(data)) == 0 {
+			s.configETag, s.configKnown = "", true
+			return cfg, nil
+		}
+		etag, err = s.putConfigIfMatch(ctx, data, "")
+		if err != nil {
+			return nil, err
 		}
 	default:
-		return fmt.Errorf("object store: stat config: %w", err)
+		return nil, fmt.Errorf("object store: stat config: %w", err)
 	}
-	return nil
+	if err := local.install(s.configPath, data); err != nil {
+		return nil, fmt.Errorf("object store: install config mirror: %w", err)
+	}
+	s.configETag, s.configKnown = etag, true
+	return cfg, nil
+}
+
+func (s *ObjectTokenStore) putConfigIfMatch(ctx context.Context, data []byte, etag string) (string, error) {
+	options := minio.PutObjectOptions{ContentType: "application/x-yaml", DisableMultipart: true}
+	if etag == "" {
+		options.SetMatchETagExcept("*")
+	} else {
+		options.SetMatchETag(etag)
+	}
+	result, err := s.client.PutObject(
+		ctx, s.cfg.Bucket, s.prefixedKey(objectStoreConfigKey), bytes.NewReader(data), int64(len(data)), options,
+	)
+	if isObjectPreconditionFailed(err) {
+		return "", errConfigMirrorChanged
+	}
+	if err != nil {
+		return "", fmt.Errorf("object store: save config: %w", err)
+	}
+	if !validConfigETag(result.ETag) {
+		return "", errors.New("object store: config write returned no usable version")
+	}
+	return result.ETag, nil
+}
+
+func validConfigETag(etag string) bool {
+	return etag != "" && !strings.ContainsAny(etag, "\" ,*\t\r\n")
 }
 
 func (s *ObjectTokenStore) syncAuthFromBucket(ctx context.Context) error {
@@ -651,26 +736,35 @@ func (s *ObjectTokenStore) syncAuthFromBucket(ctx context.Context) error {
 	return nil
 }
 
-func (s *ObjectTokenStore) uploadAuth(ctx context.Context, path string) error {
-	if path == "" {
-		return nil
-	}
-	rel, err := filepath.Rel(s.authDir, path)
-	if err != nil {
-		return fmt.Errorf("object store: resolve auth relative path: %w", err)
-	}
+func (s *ObjectTokenStore) syncAuthFile(ctx context.Context, path string) error {
 	data, err := os.ReadFile(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return s.deleteAuthObject(ctx, path)
+	}
 	if err != nil {
-		if errors.Is(err, fs.ErrNotExist) {
-			return s.deleteAuthObject(ctx, path)
-		}
 		return fmt.Errorf("object store: read auth file: %w", err)
 	}
 	if len(data) == 0 {
 		return s.deleteAuthObject(ctx, path)
 	}
-	key := objectStoreAuthPrefix + "/" + filepath.ToSlash(rel)
-	return s.putObject(ctx, key, data, "application/json")
+	return s.uploadAuth(ctx, path, data)
+}
+
+func (s *ObjectTokenStore) uploadAuth(ctx context.Context, path string, data []byte) error {
+	rel, err := filepath.Rel(s.authDir, path)
+	if err != nil {
+		return fmt.Errorf("object store: resolve auth relative path: %w", err)
+	}
+	key := s.prefixedKey(objectStoreAuthPrefix + "/" + filepath.ToSlash(rel))
+	_, err = s.client.PutObject(
+		ctx, s.cfg.Bucket, key, bytes.NewReader(data), int64(len(data)), minio.PutObjectOptions{
+			ContentType: "application/json",
+		},
+	)
+	if err != nil {
+		return fmt.Errorf("object store: put object %s: %w", key, err)
+	}
+	return nil
 }
 
 func (s *ObjectTokenStore) deleteAuthObject(ctx context.Context, path string) error {
@@ -683,23 +777,6 @@ func (s *ObjectTokenStore) deleteAuthObject(ctx context.Context, path string) er
 	}
 	key := objectStoreAuthPrefix + "/" + filepath.ToSlash(rel)
 	return s.deleteObject(ctx, key)
-}
-
-func (s *ObjectTokenStore) putObject(ctx context.Context, key string, data []byte, contentType string) error {
-	if len(data) == 0 {
-		return s.deleteObject(ctx, key)
-	}
-	fullKey := s.prefixedKey(key)
-	reader := bytes.NewReader(data)
-	_, err := s.client.PutObject(
-		ctx, s.cfg.Bucket, fullKey, reader, int64(len(data)), minio.PutObjectOptions{
-			ContentType: contentType,
-		},
-	)
-	if err != nil {
-		return fmt.Errorf("object store: put object %s: %w", fullKey, err)
-	}
-	return nil
 }
 
 func parseObjectStoreAuthTombstone(raw []byte) (objectStoreAuthTombstone, bool) {
@@ -794,20 +871,9 @@ func (s *ObjectTokenStore) resolveDeletePath(id string) (string, error) {
 }
 
 func (s *ObjectTokenStore) readAuthFiles(ctx context.Context, path, baseDir string) ([]*cliproxyauth.Auth, error) {
-	data, errRead := os.ReadFile(path)
-	if errRead != nil {
-		return nil, fmt.Errorf("read file: %w", errRead)
-	}
-	if len(data) == 0 {
-		return nil, nil
-	}
-	metadata := make(map[string]any)
-	if errJSON := json.Unmarshal(data, &metadata); errJSON != nil {
-		return nil, fmt.Errorf("unmarshal auth json: %w", errJSON)
-	}
-	cliproxyauth.NormalizeCredentialMetadata(metadata)
-	if errWeight := cliproxyauth.ValidateAuthWeight(&cliproxyauth.Auth{Metadata: metadata}); errWeight != nil {
-		return nil, errWeight
+	data, metadata, err := readStoredAuthMetadata(path)
+	if err != nil || len(data) == 0 {
+		return nil, err
 	}
 	provider := strings.TrimSpace(valueAsString(metadata["type"]))
 	info, errStat := os.Stat(path)
@@ -825,49 +891,6 @@ func (s *ObjectTokenStore) readAuthFiles(ctx context.Context, path, baseDir stri
 			auth.UpdatedAt = info.ModTime()
 		}
 		return auths, nil
-	}
-	auth, errBuiltIn := s.readAuthFile(sdkauth.WithPluginAuthParser(ctx, nil), path, baseDir)
-	if errBuiltIn != nil || auth == nil {
-		return nil, errBuiltIn
-	}
-	return []*cliproxyauth.Auth{auth}, nil
-}
-
-func (s *ObjectTokenStore) readAuthFile(ctx context.Context, path, baseDir string) (*cliproxyauth.Auth, error) {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return nil, fmt.Errorf("read file: %w", err)
-	}
-	if len(data) == 0 {
-		return nil, nil
-	}
-	metadata := make(map[string]any)
-	if err = json.Unmarshal(data, &metadata); err != nil {
-		return nil, fmt.Errorf("unmarshal auth json: %w", err)
-	}
-	cliproxyauth.NormalizeCredentialMetadata(metadata)
-	if errWeight := cliproxyauth.ValidateAuthWeight(&cliproxyauth.Auth{Metadata: metadata}); errWeight != nil {
-		return nil, errWeight
-	}
-	provider := strings.TrimSpace(valueAsString(metadata["type"]))
-	info, err := os.Stat(path)
-	if err != nil {
-		return nil, fmt.Errorf("stat auth file: %w", err)
-	}
-	id := internalauth.FileAuthID(path, baseDir)
-	pluginAuth, handled, errParse := sdkauth.ParsePluginAuthFile(
-		ctx, provider, path, id, data,
-	)
-	if errParse != nil {
-		return nil, errParse
-	}
-	if handled {
-		if pluginAuth == nil {
-			return nil, nil
-		}
-		pluginAuth.CreatedAt = info.ModTime()
-		pluginAuth.UpdatedAt = info.ModTime()
-		return pluginAuth, nil
 	}
 	if provider == "" {
 		provider = "unknown"
@@ -898,12 +921,7 @@ func (s *ObjectTokenStore) readAuthFile(ctx context.Context, path, baseDir strin
 	if err := cliproxyauth.ApplyCustomHeadersFromMetadata(auth); err != nil {
 		return nil, err
 	}
-	return auth, nil
-}
-
-func normalizeLineEndingsBytes(data []byte) []byte {
-	replaced := bytes.ReplaceAll(data, []byte{'\r', '\n'}, []byte{'\n'})
-	return bytes.ReplaceAll(replaced, []byte{'\r'}, []byte{'\n'})
+	return []*cliproxyauth.Auth{auth}, nil
 }
 
 func isObjectPreconditionFailed(err error) bool {

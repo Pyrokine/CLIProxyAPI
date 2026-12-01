@@ -49,7 +49,7 @@ func (m *dashboardModel) fetchData() tea.Msg {
 	cfg, cfgErr := m.client.GetConfig()
 	usage, usageErr := m.client.getUsage()
 	authFiles, authErr := m.client.getAuthFiles()
-	apiKeys, keysErr := m.client.getAPIKeys()
+	apiKeys, _, keysErr := m.client.getAPIKeys()
 
 	var err error
 	for _, e := range []error{cfgErr, usageErr, authErr, keysErr} {

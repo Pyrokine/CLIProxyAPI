@@ -122,10 +122,10 @@ func (h *Handler) trimRateLimitAttemptsLocked(now time.Time) int {
 
 	type rankedAttempt struct {
 		ip             string
-		activeBan      bool
 		failureCount   int
-		pendingNotices bool
 		lastActivity   time.Time
+		activeBan      bool
+		pendingNotices bool
 	}
 	cutoff := now.Add(-managementFailureWindow)
 	ranked := make([]rankedAttempt, 0, len(h.failedAttempts))

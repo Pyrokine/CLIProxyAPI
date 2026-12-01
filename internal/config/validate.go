@@ -9,6 +9,20 @@ import (
 	"time"
 )
 
+// ValidSIWCClientID checks the syntax of a Sign in with ChatGPT application identifier.
+func ValidSIWCClientID(clientID string) bool {
+	const prefix = "oaiapp_"
+	if len(clientID) <= len(prefix) || len(clientID) > 128 || !strings.HasPrefix(clientID, prefix) {
+		return false
+	}
+	for _, c := range clientID {
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || c == '-') {
+			return false
+		}
+	}
+	return true
+}
+
 // ValidateConfig checks the configuration for common issues and returns a list of warnings.
 // It does not prevent the server from starting, but helps users catch problems early.
 func ValidateConfig(cfg *Config) []string {
@@ -17,6 +31,17 @@ func ValidateConfig(cfg *Config) []string {
 	}
 
 	var warnings []string
+	for i, rule := range cfg.Payload.Replace {
+		for j, replacement := range rule.Replacements {
+			if replacement.HasInvalidRegex() {
+				warnings = append(
+					warnings, fmt.Sprintf(
+						"payload.replace[%d].replacements[%d]: invalid Go regular expression; entry skipped", i, j,
+					),
+				)
+			}
+		}
+	}
 
 	// Port
 	if cfg.Port < 0 || cfg.Port > 65535 {

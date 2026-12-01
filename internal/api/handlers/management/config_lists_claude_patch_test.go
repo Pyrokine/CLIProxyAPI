@@ -1,6 +1,7 @@
 package management
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"net/http"
@@ -383,6 +384,126 @@ func TestPatchClaudeKeyMaskedIdentityPreservesCloak(t *testing.T) {
 	updated := h.configSnapshot().ClaudeKey[0]
 	if updated.APIKey != key || updated.Cloak == nil || updated.Cloak.Mode != "always" {
 		t.Fatalf("masked identity changed key or cloak: %+v", updated)
+	}
+}
+
+func TestPatchClaudeKeyNativeToolSearchPersists(t *testing.T) {
+	h := newConfigListTestHandler(
+		t, &config.Config{
+			Claude: config.ClaudeConfig{ToolSearch: true},
+			ClaudeKey: []config.ClaudeKey{
+				{
+					APIKey: "synthetic-search-key", BaseURL: "https://gateway.example.test",
+					ExperimentalCCHSigning: true,
+				},
+			},
+		},
+	)
+	for _, tc := range []struct {
+		name, fields string
+		value        *bool
+		status       int
+	}{
+		{"false", `"native-tool-search":false`, new(false), http.StatusOK},
+		{"true", `"native-tool-search":true`, new(true), http.StatusOK},
+		{"omitted", `"priority":2`, new(true), http.StatusOK},
+		{"invalid", `"native-tool-search":"false"`, new(true), http.StatusBadRequest},
+		{"inherit", `"native-tool-search":null`, nil, http.StatusOK},
+	} {
+		t.Run(
+			tc.name, func(t *testing.T) {
+				response := runConfigListRequest(
+					h.PatchClaudeKey, http.MethodPatch, "/claude-api-key",
+					`{"index":0,"value":{`+tc.fields+`}}`,
+				)
+				if response.Code != tc.status {
+					t.Fatalf("PATCH = %d: %s", response.Code, response.Body.String())
+				}
+				live := h.configSnapshot().ClaudeKey[0]
+				stored, err := config.LoadConfig(h.configFilePath)
+				if err != nil || len(stored.ClaudeKey) != 1 || !reflect.DeepEqual(
+					stored.ClaudeKey[0].NativeToolSearch, tc.value,
+				) ||
+					!reflect.DeepEqual(live.NativeToolSearch, tc.value) || live.APIKey != "synthetic-search-key" ||
+					!live.ExperimentalCCHSigning || !stored.ClaudeKey[0].ExperimentalCCHSigning {
+					t.Fatalf("PATCH changed unrelated fields or lost the override: %v", err)
+				}
+				readback := runConfigListRequest(h.GetClaudeKeys, http.MethodGet, "/claude-api-key", "")
+				var body struct {
+					Keys []struct {
+						Override *bool `json:"native-tool-search"`
+					} `json:"claude-api-key"`
+				}
+				if err := json.Unmarshal(readback.Body.Bytes(), &body); err != nil || readback.Code != http.StatusOK ||
+					len(body.Keys) != 1 || !reflect.DeepEqual(body.Keys[0].Override, tc.value) ||
+					strings.Contains(readback.Body.String(), "synthetic-search-key") {
+					t.Fatalf("unexpected readback for %s: %v", tc.name, err)
+				}
+			},
+		)
+	}
+}
+
+func TestPatchClaudeKeyNativeToolSearchKeepsYAMLReferences(t *testing.T) {
+	for _, tc := range []struct {
+		name, source string
+		want         int
+	}{
+		{
+			"override merge", `defaults: &defaults {native-tool-search: true}
+claude-api-key:
+  - <<: *defaults
+    api-key: synthetic-search-one
+  - <<: *defaults
+    api-key: synthetic-search-two
+`, http.StatusOK,
+		},
+		{
+			"protect anchor", `claude-api-key:
+  - api-key: synthetic-search-one
+    native-tool-search: &enabled true
+  - api-key: synthetic-search-two
+    native-tool-search: *enabled
+`, http.StatusInternalServerError,
+		},
+	} {
+		t.Run(
+			tc.name, func(t *testing.T) {
+				source := []byte(tc.source)
+				cfg, err := config.ParseConfigBytes(source)
+				if err != nil {
+					t.Fatal(err)
+				}
+				h := newConfigListTestHandler(t, cfg)
+				if err := os.WriteFile(h.configFilePath, source, 0o600); err != nil {
+					t.Fatal(err)
+				}
+				response := runConfigListRequest(
+					h.PatchClaudeKey, http.MethodPatch, "/claude-api-key",
+					`{"index":0,"value":{"native-tool-search":null}}`,
+				)
+				if response.Code != tc.want {
+					t.Fatalf("PATCH = %d: %s", response.Code, response.Body.String())
+				}
+				data, err := os.ReadFile(h.configFilePath)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if tc.want != http.StatusOK {
+					if !bytes.Equal(data, source) || h.configSnapshot().ClaudeKey[0].NativeToolSearch == nil {
+						t.Fatal("failed edit changed the anchored configuration")
+					}
+					return
+				}
+				stored, err := config.ParseConfigBytes(data)
+				if err != nil || stored.ClaudeKey[0].NativeToolSearch != nil ||
+					!reflect.DeepEqual(stored.ClaudeKey[1].NativeToolSearch, new(true)) || !bytes.Contains(
+					data, []byte("<<: *defaults"),
+				) {
+					t.Fatalf("only the selected credential should inherit deployment behavior: %v", err)
+				}
+			},
+		)
 	}
 }
 

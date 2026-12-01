@@ -1,6 +1,7 @@
 package store
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -16,6 +17,7 @@ import (
 	"time"
 
 	internalauth "github.com/Pyrokine/CLIProxyAPI/v6/internal/auth"
+	appconfig "github.com/Pyrokine/CLIProxyAPI/v6/internal/config"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/util"
 	sdkauth "github.com/Pyrokine/CLIProxyAPI/v6/sdk/auth"
 	cliproxyauth "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/auth"
@@ -23,6 +25,7 @@ import (
 	"github.com/go-git/go-git/v5/config"
 	"github.com/go-git/go-git/v5/plumbing"
 	"github.com/go-git/go-git/v5/plumbing/filemode"
+	"github.com/go-git/go-git/v5/plumbing/format/gitignore"
 	gitindex "github.com/go-git/go-git/v5/plumbing/format/index"
 	"github.com/go-git/go-git/v5/plumbing/object"
 	"github.com/go-git/go-git/v5/plumbing/transport"
@@ -37,6 +40,7 @@ const (
 	gcInterval = 5 * time.Minute
 	// gcPruneGracePeriod keeps recently orphaned objects available for recovery.
 	gcPruneGracePeriod = 24 * time.Hour
+	gitConfigPath      = "config/config.yaml"
 )
 
 type contextMutex struct {
@@ -97,6 +101,7 @@ type GitTokenStore struct {
 	lastGC         time.Time
 	beforePush     func()
 	beforeRollback func(string)
+	configBase     gitConfigBase
 }
 
 // NewGitTokenStore creates a token store that saves credentials to disk through the
@@ -127,7 +132,11 @@ func (s *GitTokenStore) branchRef() plumbing.ReferenceName {
 func (s *GitTokenStore) SetBaseDir(dir string) {
 	s.operationMu.Lock()
 	defer s.operationMu.Unlock()
+	previous := s.repoDirSnapshot()
 	s.setBaseDir(dir)
+	if s.repoDirSnapshot() != previous {
+		s.configBase = gitConfigBase{}
+	}
 }
 
 func (s *GitTokenStore) setBaseDir(dir string) {
@@ -178,21 +187,16 @@ func (s *GitTokenStore) configPathSnapshot() string {
 	return filepath.Join(s.configDir, "config.yaml")
 }
 
-// EnsureRepository prepares the local git working tree by cloning or opening the repository.
-func (s *GitTokenStore) EnsureRepository() error {
-	return s.ensureRepositoryContext(context.Background())
-}
-
 // ensureRepositoryContext prepares the local git working tree with cancellation support.
 func (s *GitTokenStore) ensureRepositoryContext(ctx context.Context) error {
 	if err := s.operationMu.lockContext(ctx); err != nil {
 		return err
 	}
 	defer s.operationMu.Unlock()
-	return s.ensureRepository(ctx)
+	return s.ensureRepository(ctx, false)
 }
 
-func (s *GitTokenStore) ensureRepository(ctx context.Context) (errResult error) {
+func (s *GitTokenStore) ensureRepository(ctx context.Context, bootstrappingConfig bool) (errResult error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -222,6 +226,27 @@ func (s *GitTokenStore) ensureRepository(ctx context.Context) (errResult error) 
 	authDir := filepath.Join(repoDir, "auths")
 	configDir := filepath.Join(repoDir, "config")
 	gitDir := filepath.Join(repoDir, ".git")
+	configPath := filepath.Join(configDir, "config.yaml")
+	var originalConfig configMirrorSnapshot
+	if bootstrappingConfig {
+		if err := secureAuthDirectory(repoDir); err != nil {
+			s.dirLock.Unlock()
+			return fmt.Errorf("git token store: secure config workspace: %w", err)
+		}
+		info, err := os.Lstat(configDir)
+		if err == nil && !info.IsDir() {
+			err = errors.New("config parent must be a directory")
+		}
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+			s.dirLock.Unlock()
+			return fmt.Errorf("git token store: inspect config directory: %w", err)
+		}
+		originalConfig, err = readConfigMirror(configPath)
+		if err != nil {
+			s.dirLock.Unlock()
+			return fmt.Errorf("git token store: read config before synchronization: %w", err)
+		}
+	}
 	auth := s.gitAuth()
 	var initPaths []string
 	_, statErr := os.Stat(gitDir)
@@ -235,7 +260,7 @@ func (s *GitTokenStore) ensureRepository(ctx context.Context) (errResult error) 
 			return fmt.Errorf("git token store: create repo dir: %w", errMk)
 		}
 		branchRef := s.branchRef()
-		cloneOpts := &git.CloneOptions{Auth: auth, URL: s.remote}
+		cloneOpts := &git.CloneOptions{Auth: auth, URL: s.remote, NoCheckout: bootstrappingConfig}
 		if branchRef != "" {
 			cloneOpts.ReferenceName = branchRef
 			cloneOpts.SingleBranch = true
@@ -305,9 +330,17 @@ func (s *GitTokenStore) ensureRepository(ctx context.Context) (errResult error) 
 				s.dirLock.Unlock()
 				return fmt.Errorf("git token store: clone remote: %w", errClone)
 			}
-		} else if errClose := closeGitRepository(repo, "git token store: close cloned repo"); errClose != nil {
-			s.dirLock.Unlock()
-			return errClose
+		} else {
+			var errCheckout error
+			if bootstrappingConfig {
+				errCheckout = checkoutClonedConfig(repo, configPath, originalConfig)
+			}
+			if err := errors.Join(
+				errCheckout, closeGitRepository(repo, "git token store: close cloned repo"),
+			); err != nil {
+				s.dirLock.Unlock()
+				return err
+			}
 		}
 	} else {
 		repo, errOpen := git.PlainOpen(repoDir)
@@ -355,9 +388,15 @@ func (s *GitTokenStore) ensureRepository(ctx context.Context) (errResult error) 
 				return fmt.Errorf("git token store: inspect remote: %w", errRemote)
 			}
 			refs, errRefs := remote.ListContext(ctx, &git.ListOptions{Auth: auth})
-			if errRefs != nil && !errors.Is(errRefs, transport.ErrEmptyRemoteRepository) {
+			if errRefs != nil && (bootstrappingConfig || !errors.Is(errRefs, transport.ErrEmptyRemoteRepository)) {
 				s.dirLock.Unlock()
 				return fmt.Errorf("git token store: inspect remote branches: %w", errRefs)
+			}
+			if bootstrappingConfig && len(refs) == 0 {
+				s.dirLock.Unlock()
+				return fmt.Errorf(
+					"git token store: previously initialized remote has no branches: %w", errConfigMirrorChanged,
+				)
 			}
 			if len(refs) > 0 {
 				if branchRef == "" {
@@ -387,16 +426,21 @@ func (s *GitTokenStore) ensureRepository(ctx context.Context) (errResult error) 
 					s.dirLock.Unlock()
 					return fmt.Errorf("git token store: inspect current branch: %w", errHead)
 				}
-				if head.Name() != branchRef {
+				if head.Name() != branchRef || (bootstrappingConfig && head.Hash() != selectedRef.Hash()) {
+					excludes := worktree.Excludes
+					excludeConfigWriteLocks(worktree)
 					status, errStatus := worktree.Status()
+					worktree.Excludes = excludes
 					if errStatus != nil {
 						s.dirLock.Unlock()
 						return fmt.Errorf("git token store: inspect branch changes: %w", errStatus)
 					}
 					if !status.IsClean() {
 						s.dirLock.Unlock()
-						return fmt.Errorf("git token store: switch remote branch: %w", git.ErrUnstagedChanges)
+						return fmt.Errorf("git token store: synchronize remote branch: %w", git.ErrUnstagedChanges)
 					}
+				}
+				if head.Name() != branchRef {
 					checkout := &git.CheckoutOptions{Branch: branchRef}
 					if _, errLocal := repo.Reference(branchRef, true); errors.Is(
 						errLocal, plumbing.ErrReferenceNotFound,
@@ -462,6 +506,13 @@ func (s *GitTokenStore) ensureRepository(ctx context.Context) (errResult error) 
 				pullOpts.SingleBranch = true
 			}
 			if errPull := worktree.PullContext(ctx, pullOpts); errPull != nil {
+				if bootstrappingConfig && (errors.Is(errPull, git.ErrUnstagedChanges) ||
+					errors.Is(errPull, transport.ErrAuthenticationRequired) || errors.Is(
+					errPull, transport.ErrEmptyRemoteRepository,
+				)) {
+					s.dirLock.Unlock()
+					return fmt.Errorf("git token store: synchronize config checkout: %w", errPull)
+				}
 				switch {
 				case errors.Is(errPull, git.NoErrAlreadyUpToDate),
 					errors.Is(errPull, git.ErrUnstagedChanges):
@@ -617,7 +668,7 @@ func (s *GitTokenStore) save(ctx context.Context, auth *cliproxyauth.Auth) (save
 		}
 	}
 
-	if err = s.ensureRepository(ctx); err != nil {
+	if err = s.ensureRepository(ctx, false); err != nil {
 		return "", err
 	}
 	if ctx != nil {
@@ -771,7 +822,7 @@ func (s *GitTokenStore) List(ctx context.Context) ([]*cliproxyauth.Auth, error) 
 		return nil, err
 	}
 	defer s.operationMu.Unlock()
-	if err := s.ensureRepository(ctx); err != nil {
+	if err := s.ensureRepository(ctx, false); err != nil {
 		return nil, err
 	}
 	dir := s.baseDirSnapshot()
@@ -823,7 +874,7 @@ func (s *GitTokenStore) DeleteIfVersion(
 	if err != nil {
 		return false, err
 	}
-	if err = s.ensureRepository(ctx); err != nil {
+	if err = s.ensureRepository(ctx, false); err != nil {
 		return false, err
 	}
 	s.mu.Lock()
@@ -889,7 +940,7 @@ func (s *GitTokenStore) Delete(ctx context.Context, id string) error {
 	if err != nil {
 		return err
 	}
-	if err = s.ensureRepository(ctx); err != nil {
+	if err = s.ensureRepository(ctx, false); err != nil {
 		return err
 	}
 
@@ -926,7 +977,7 @@ func (s *GitTokenStore) PersistAuthFiles(ctx context.Context, message string, pa
 	if len(paths) == 0 {
 		return nil
 	}
-	if err := s.ensureRepository(ctx); err != nil {
+	if err := s.ensureRepository(ctx, false); err != nil {
 		return err
 	}
 
@@ -967,27 +1018,17 @@ func (s *GitTokenStore) resolveDeletePath(id string) (string, error) {
 }
 
 func (s *GitTokenStore) readAuthFiles(ctx context.Context, path, baseDir string) ([]*cliproxyauth.Auth, error) {
-	data, errRead := os.ReadFile(path)
-	if errRead != nil {
-		return nil, fmt.Errorf("read file: %w", errRead)
-	}
-	if len(data) == 0 {
-		return nil, nil
-	}
-	metadata := make(map[string]any)
-	if errJSON := json.Unmarshal(data, &metadata); errJSON != nil {
-		return nil, fmt.Errorf("unmarshal auth json: %w", errJSON)
-	}
-	cliproxyauth.NormalizeCredentialMetadata(metadata)
-	if errWeight := cliproxyauth.ValidateAuthWeight(&cliproxyauth.Auth{Metadata: metadata}); errWeight != nil {
-		return nil, errWeight
+	data, metadata, err := readStoredAuthMetadata(path)
+	if err != nil || len(data) == 0 {
+		return nil, err
 	}
 	provider, _ := metadata["type"].(string)
 	info, errStat := os.Stat(path)
 	if errStat != nil {
 		return nil, fmt.Errorf("stat file: %w", errStat)
 	}
-	auths, handled, errParse := sdkauth.ParsePluginAuthFiles(ctx, provider, path, s.idFor(path, baseDir), data)
+	id := s.idFor(path, baseDir)
+	auths, handled, errParse := sdkauth.ParsePluginAuthFiles(ctx, provider, path, id, data)
 	if errParse != nil {
 		return nil, errParse
 	}
@@ -998,50 +1039,7 @@ func (s *GitTokenStore) readAuthFiles(ctx context.Context, path, baseDir string)
 		}
 		return auths, nil
 	}
-	auth, errBuiltIn := s.readAuthFile(sdkauth.WithPluginAuthParser(ctx, nil), path, baseDir)
-	if errBuiltIn != nil || auth == nil {
-		return nil, errBuiltIn
-	}
-	return []*cliproxyauth.Auth{auth}, nil
-}
-
-func (s *GitTokenStore) readAuthFile(ctx context.Context, path, baseDir string) (*cliproxyauth.Auth, error) {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return nil, fmt.Errorf("read file: %w", err)
-	}
-	if len(data) == 0 {
-		return nil, nil
-	}
-	metadata := make(map[string]any)
-	if err = json.Unmarshal(data, &metadata); err != nil {
-		return nil, fmt.Errorf("unmarshal auth json: %w", err)
-	}
-	cliproxyauth.NormalizeCredentialMetadata(metadata)
-	if errWeight := cliproxyauth.ValidateAuthWeight(&cliproxyauth.Auth{Metadata: metadata}); errWeight != nil {
-		return nil, errWeight
-	}
-	provider, _ := metadata["type"].(string)
 	provider = strings.TrimSpace(provider)
-	info, err := os.Stat(path)
-	if err != nil {
-		return nil, fmt.Errorf("stat file: %w", err)
-	}
-	id := s.idFor(path, baseDir)
-	pluginAuth, handled, errParse := sdkauth.ParsePluginAuthFile(
-		ctx, provider, path, id, data,
-	)
-	if errParse != nil {
-		return nil, errParse
-	}
-	if handled {
-		if pluginAuth == nil {
-			return nil, nil
-		}
-		pluginAuth.CreatedAt = info.ModTime()
-		pluginAuth.UpdatedAt = info.ModTime()
-		return pluginAuth, nil
-	}
 	if provider == "" {
 		provider = "unknown"
 	}
@@ -1070,7 +1068,7 @@ func (s *GitTokenStore) readAuthFile(ctx context.Context, path, baseDir string) 
 	if email, ok := metadata["email"].(string); ok && email != "" {
 		auth.Attributes["email"] = email
 	}
-	return auth, nil
+	return []*cliproxyauth.Auth{auth}, nil
 }
 
 func (s *GitTokenStore) idFor(path, baseDir string) string {
@@ -1201,6 +1199,17 @@ func repositoryHeadTree(repo *git.Repository) (*object.Tree, error) {
 		return nil, errCommit
 	}
 	return commit.Tree()
+}
+
+func excludeConfigWriteLocks(worktree *git.Worktree) {
+	for _, target := range []string{gitConfigPath, appconfig.LastGoodPath(gitConfigPath)} {
+		name := filepath.ToSlash(appconfig.FileLockPath(target))
+		info, err := worktree.Filesystem.Lstat(name)
+		if err == nil && info.Mode().IsRegular() && info.Size() == 0 {
+			// Go-git excludes untracked entries only; tracked and staged changes remain visible.
+			worktree.Excludes = append(worktree.Excludes, gitignore.ParsePattern("/"+name, nil))
+		}
+	}
 }
 
 func worktreeDirtyPaths(worktree *git.Worktree) (map[string]struct{}, error) {
@@ -1819,9 +1828,9 @@ func verifyRepositoryHead(repo *git.Repository) error {
 }
 
 type fileMutationSnapshot struct {
-	exists bool
 	data   []byte
 	mode   fs.FileMode
+	exists bool
 }
 
 func captureFileMutationSnapshot(path string) (fileMutationSnapshot, error) {
@@ -1862,9 +1871,9 @@ func (s gitCommitIndex) Index() (*gitindex.Index, error) {
 }
 
 type gitHeadSnapshot struct {
-	exists bool
 	name   plumbing.ReferenceName
 	hash   plumbing.Hash
+	exists bool
 }
 
 func captureGitHeadSnapshot(repo *git.Repository) (gitHeadSnapshot, error) {
@@ -1987,8 +1996,10 @@ func (s *GitTokenStore) commitAndPushWithRollbackLocked(
 		}
 	}
 	relPaths = normalizedPaths
+	candidate, _ := ctx.Value(gitConfigCandidateKey{}).(*gitConfigCandidate)
 	var repo *git.Repository
 	pushAttempted := false
+	pushConfirmed := false
 	defer func() {
 		if errClose := closeGitRepository(repo, "git token store: close commit repo"); errClose != nil {
 			err = errors.Join(err, errClose)
@@ -2000,14 +2011,18 @@ func (s *GitTokenStore) commitAndPushWithRollbackLocked(
 	var headSnapshot gitHeadSnapshot
 	var indexEntries map[string][]gitindex.Entry
 	stateCaptured := false
-	if rollback != nil {
+	if rollback != nil || candidate != nil {
 		defer func() {
 			if err == nil {
 				return
 			}
-			errRollback := rollback()
-			var errState error
-			if stateCaptured && repo != nil {
+			var errRollback, errState error
+			if rollback != nil {
+				errRollback = rollback()
+			}
+			if candidate != nil && !pushConfirmed && !candidate.head.IsZero() {
+				errState = candidate.restoreHead(repo, headSnapshot)
+			} else if stateCaptured && repo != nil {
 				errState = restoreGitMutationState(repo, headSnapshot, indexEntries, relPaths)
 			}
 			if pushAttempted || errRollback != nil || errState != nil {
@@ -2031,7 +2046,8 @@ func (s *GitTokenStore) commitAndPushWithRollbackLocked(
 	if err != nil {
 		return fmt.Errorf("git token store: worktree: %w", err)
 	}
-	if rollback != nil {
+	excludeConfigWriteLocks(worktree)
+	if rollback != nil || candidate != nil {
 		headSnapshot, err = captureGitHeadSnapshot(repo)
 		if err != nil {
 			return err
@@ -2040,14 +2056,36 @@ func (s *GitTokenStore) commitAndPushWithRollbackLocked(
 		if err != nil {
 			return err
 		}
-		stateCaptured = true
+		stateCaptured = rollback != nil
+	}
+	push := func() error {
+		pushAttempted = true
+		if err := s.pushRepositoryHead(ctx, repo); err != nil {
+			return err
+		}
+		pushConfirmed = true
+		if candidate != nil {
+			if err := candidate.installIndex(repo, indexEntries[gitConfigPath]); err != nil {
+				return err
+			}
+		}
+		s.maybeRunGC(repo)
+		return nil
 	}
 	added := false
 	for _, rel := range relPaths {
 		if strings.TrimSpace(rel) == "" {
 			continue
 		}
-		if _, err = worktree.Add(rel); err != nil {
+		if candidate != nil && rel == gitConfigPath {
+			if err := candidate.stage(repo, headSnapshot, indexEntries[rel]); err != nil {
+				return err
+			}
+			added = true
+			continue
+		}
+		_, errAdd := worktree.Add(rel)
+		if err = errAdd; err != nil {
 			if errors.Is(err, os.ErrNotExist) || errors.Is(err, gitindex.ErrEntryNotFound) {
 				if _, errRemove := worktree.Remove(rel); errRemove != nil &&
 					!errors.Is(errRemove, os.ErrNotExist) && !errors.Is(errRemove, gitindex.ErrEntryNotFound) {
@@ -2062,17 +2100,14 @@ func (s *GitTokenStore) commitAndPushWithRollbackLocked(
 	if !added {
 		return nil
 	}
-	status, err := worktree.Status()
-	if err != nil {
-		return fmt.Errorf("git token store: status: %w", err)
-	}
-	if status.IsClean() {
-		pushAttempted = true
-		if err = s.pushRepositoryHead(ctx, repo); err != nil {
-			return err
+	if candidate == nil {
+		status, err := worktree.Status()
+		if err != nil {
+			return fmt.Errorf("git token store: status: %w", err)
 		}
-		s.maybeRunGC(repo)
-		return nil
+		if status.IsClean() {
+			return push()
+		}
 	}
 	if strings.TrimSpace(message) == "" {
 		message = "Update auth store"
@@ -2116,13 +2151,16 @@ func (s *GitTokenStore) commitAndPushWithRollbackLocked(
 		}
 	}
 	for _, entry := range index.Entries {
-		if entry == nil {
+		if entry == nil || candidate != nil && entry.Name == gitConfigPath {
 			continue
 		}
 		if _, selected := overlappingDirtyPath(entry.Name, selectedPaths); selected || wholeRepository {
 			copyEntry := *entry
 			commitIndex.Entries = append(commitIndex.Entries, &copyEntry)
 		}
+	}
+	if candidate != nil {
+		commitIndex.Entries = append(commitIndex.Entries, &candidate.entry)
 	}
 	commitHash, err := func() (plumbing.Hash, error) {
 		original := repo.Storer
@@ -2133,34 +2171,31 @@ func (s *GitTokenStore) commitAndPushWithRollbackLocked(
 	}()
 	if err != nil {
 		if errors.Is(err, git.ErrEmptyCommit) {
-			pushAttempted = true
-			if err = s.pushRepositoryHead(ctx, repo); err != nil {
-				return err
-			}
-			s.maybeRunGC(repo)
-			return nil
+			return push()
 		}
 		return fmt.Errorf("git token store: commit: %w", err)
+	}
+	if candidate != nil {
+		candidate.head = commitHash
 	}
 	headRef, errHead := repo.Head()
 	if errHead != nil {
 		if !errors.Is(errHead, plumbing.ErrReferenceNotFound) {
 			return fmt.Errorf("git token store: get head: %w", errHead)
 		}
-	} else if errRewrite := s.rewriteHeadAsSingleCommit(
-		repo, headRef.Name(), commitHash, message, signature,
-	); errRewrite != nil {
-		return errRewrite
+	} else {
+		squashed, errRewrite := s.rewriteHeadAsSingleCommit(repo, headRef.Name(), commitHash, message, signature)
+		if errRewrite != nil {
+			return errRewrite
+		}
+		if candidate != nil {
+			candidate.head = squashed
+		}
 	}
 	if errContext := ctx.Err(); errContext != nil {
 		return errContext
 	}
-	pushAttempted = true
-	if err = s.pushRepositoryHead(ctx, repo); err != nil {
-		return err
-	}
-	s.maybeRunGC(repo)
-	return nil
+	return push()
 }
 
 func (s *GitTokenStore) pushRepositoryHead(ctx context.Context, repo *git.Repository) error {
@@ -2178,16 +2213,39 @@ func (s *GitTokenStore) pushRepositoryHead(ctx context.Context, repo *git.Reposi
 			config.RefSpec(fmt.Sprintf("%s:%s", pushBranch.String(), pushBranch.String())),
 		},
 	}
-	remoteRefName := plumbing.NewRemoteReferenceName("origin", pushBranch.Short())
-	remoteRef, errRemoteRef := repo.Reference(remoteRefName, true)
-	switch {
-	case errRemoteRef == nil && remoteRef.Type() == plumbing.HashReference:
-		pushOpts.ForceWithLease = &git.ForceWithLease{
-			RefName: pushBranch,
-			Hash:    remoteRef.Hash(),
+	if candidate, ok := ctx.Value(gitConfigCandidateKey{}).(*gitConfigCandidate); ok {
+		if pushBranch != candidate.base.branch || headRef.Name() != pushBranch || headRef.Hash() != candidate.head {
+			return errConfigMirrorChanged
 		}
-	case errRemoteRef != nil && !errors.Is(errRemoteRef, plumbing.ErrReferenceNotFound):
-		return fmt.Errorf("git token store: inspect remote tracking ref: %w", errRemoteRef)
+		commit, err := repo.CommitObject(candidate.head)
+		if err != nil {
+			return err
+		}
+		tree, err := commit.Tree()
+		if err != nil {
+			return err
+		}
+		entry, err := gitConfigTreeEntry(tree)
+		if err != nil {
+			return err
+		}
+		if entry == nil || entry.Hash != candidate.entry.Hash {
+			return errConfigMirrorChanged
+		}
+		// The hash refspec publishes only the validated commit, even if the local branch moves.
+		pushOpts.RefSpecs = []config.RefSpec{config.RefSpec("+" + candidate.head.String() + ":" + pushBranch.String())}
+		pushOpts.RequireRemoteRefs = []config.RefSpec{
+			config.RefSpec(candidate.lease.String() + ":" + pushBranch.String()),
+		}
+	} else {
+		remoteRefName := plumbing.NewRemoteReferenceName("origin", pushBranch.Short())
+		remoteRef, errRemoteRef := repo.Reference(remoteRefName, true)
+		switch {
+		case errRemoteRef == nil && remoteRef.Type() == plumbing.HashReference:
+			pushOpts.ForceWithLease = &git.ForceWithLease{RefName: pushBranch, Hash: remoteRef.Hash()}
+		case errRemoteRef != nil && !errors.Is(errRemoteRef, plumbing.ErrReferenceNotFound):
+			return fmt.Errorf("git token store: inspect remote tracking ref: %w", errRemoteRef)
+		}
 	}
 	if s.beforePush != nil {
 		s.beforePush()
@@ -2206,10 +2264,10 @@ func (s *GitTokenStore) rewriteHeadAsSingleCommit(
 	commitHash plumbing.Hash,
 	message string,
 	signature *object.Signature,
-) error {
+) (plumbing.Hash, error) {
 	commitObj, err := repo.CommitObject(commitHash)
 	if err != nil {
-		return fmt.Errorf("git token store: inspect head commit: %w", err)
+		return plumbing.ZeroHash, fmt.Errorf("git token store: inspect head commit: %w", err)
 	}
 	squashed := &object.Commit{
 		Author:       *signature,
@@ -2223,16 +2281,18 @@ func (s *GitTokenStore) rewriteHeadAsSingleCommit(
 	mem := &plumbing.MemoryObject{}
 	mem.SetType(plumbing.CommitObject)
 	if err := squashed.Encode(mem); err != nil {
-		return fmt.Errorf("git token store: encode squashed commit: %w", err)
+		return plumbing.ZeroHash, fmt.Errorf("git token store: encode squashed commit: %w", err)
 	}
 	newHash, err := repo.Storer.SetEncodedObject(mem)
 	if err != nil {
-		return fmt.Errorf("git token store: write squashed commit: %w", err)
+		return plumbing.ZeroHash, fmt.Errorf("git token store: write squashed commit: %w", err)
 	}
-	if err := repo.Storer.SetReference(plumbing.NewHashReference(branch, newHash)); err != nil {
-		return fmt.Errorf("git token store: update branch reference: %w", err)
+	if err := repo.Storer.CheckAndSetReference(
+		plumbing.NewHashReference(branch, newHash), plumbing.NewHashReference(branch, commitHash),
+	); err != nil {
+		return plumbing.ZeroHash, fmt.Errorf("git token store: update branch reference: %w", err)
 	}
-	return nil
+	return newHash, nil
 }
 
 func (s *GitTokenStore) maybeRunGC(repo *git.Repository) {
@@ -2252,32 +2312,301 @@ func (s *GitTokenStore) maybeRunGC(repo *git.Repository) {
 	_ = repo.RepackObjects(&git.RepackConfig{})
 }
 
-// PersistConfig commits and pushes configuration changes to git.
+type gitConfigBase struct {
+	branch plumbing.ReferenceName
+	blob   plumbing.Hash
+}
+
+func gitConfigTreeEntry(tree *object.Tree) (*object.TreeEntry, error) {
+	if tree == nil {
+		return nil, nil
+	}
+	parent, err := tree.FindEntry("config")
+	if errors.Is(err, object.ErrEntryNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if parent.Mode != filemode.Dir {
+		return nil, errors.New("git token store: config parent must be a tree")
+	}
+	entry, err := tree.FindEntry(gitConfigPath)
+	if errors.Is(err, object.ErrEntryNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if entry.Mode != filemode.Regular && entry.Mode != filemode.Deprecated {
+		return nil, errors.New("git token store: config must be a regular file")
+	}
+	return entry, nil
+}
+
+func checkoutClonedConfig(repo *git.Repository, path string, original configMirrorSnapshot) error {
+	tree, err := repositoryHeadTree(repo)
+	if err != nil {
+		return err
+	}
+	entry, err := gitConfigTreeEntry(tree)
+	if err != nil {
+		return err
+	}
+	if err := original.Check(path); err != nil {
+		return configMirrorError(err)
+	}
+	entries, err := recoveryTreeEntries(tree)
+	if err != nil {
+		return err
+	}
+	repoDir := filepath.Dir(filepath.Dir(path))
+	for relative := range entries {
+		if relative == gitConfigPath && original.Exists() {
+			continue
+		}
+		if _, err := os.Lstat(filepath.Join(repoDir, filepath.FromSlash(relative))); !errors.Is(err, fs.ErrNotExist) {
+			if err != nil {
+				return err
+			}
+			return fmt.Errorf(
+				"git token store: clone would replace existing path %s: %w", relative, errConfigMirrorChanged,
+			)
+		}
+	}
+	worktree, err := repo.Worktree()
+	if err != nil {
+		return err
+	}
+	if entry != nil && original.Exists() {
+		if entry.Hash != plumbing.ComputeHash(plumbing.BlobObject, original.Data) {
+			return fmt.Errorf(
+				"git token store: existing local config differs from the remote: %w", errConfigMirrorChanged,
+			)
+		}
+		if err := worktree.Reset(&git.ResetOptions{Mode: git.MixedReset, Files: []string{gitConfigPath}}); err != nil {
+			return fmt.Errorf("git token store: index the existing config: %w", err)
+		}
+	}
+	return worktree.Reset(&git.ResetOptions{Mode: git.MergeReset})
+}
+
+func readGitConfigBase(repo *git.Repository, head gitHeadSnapshot) (gitConfigBase, error) {
+	if !head.exists || !head.name.IsBranch() {
+		return gitConfigBase{}, fmt.Errorf("git token store: no synchronized config branch: %w", errConfigMirrorChanged)
+	}
+	tracking, err := repo.Reference(plumbing.NewRemoteReferenceName("origin", head.name.Short()), true)
+	if err != nil {
+		return gitConfigBase{}, fmt.Errorf("git token store: read synchronized config branch: %w", err)
+	}
+	if head.hash != tracking.Hash() {
+		return gitConfigBase{}, fmt.Errorf(
+			"git token store: config checkout differs from the remote branch: %w", errConfigMirrorChanged,
+		)
+	}
+	commit, err := repo.CommitObject(head.hash)
+	if err != nil {
+		return gitConfigBase{}, err
+	}
+	tree, err := commit.Tree()
+	if err != nil {
+		return gitConfigBase{}, err
+	}
+	entry, err := gitConfigTreeEntry(tree)
+	if err != nil {
+		return gitConfigBase{}, err
+	}
+	base := gitConfigBase{branch: head.name}
+	if entry != nil {
+		base.blob = entry.Hash
+	}
+	return base, nil
+}
+
+type gitConfigCandidateKey struct{}
+
+type gitConfigCandidate struct {
+	path  string
+	local configMirrorSnapshot
+	base  gitConfigBase
+	data  []byte
+	lease plumbing.Hash
+	head  plumbing.Hash
+	entry gitindex.Entry
+}
+
+func (candidate *gitConfigCandidate) stage(repo *git.Repository, head gitHeadSnapshot, entries []gitindex.Entry) error {
+	base, err := readGitConfigBase(repo, head)
+	if err != nil {
+		return err
+	}
+	if base != candidate.base {
+		return errConfigMirrorChanged
+	}
+	if base.blob.IsZero() && len(entries) != 0 || !base.blob.IsZero() && (len(entries) != 1 ||
+		entries[0].Hash != base.blob || entries[0].Mode != filemode.Regular && entries[0].Mode != filemode.Deprecated) {
+		return fmt.Errorf("git token store: configuration has independent staged changes: %w", errConfigMirrorChanged)
+	}
+	if err := candidate.local.Check(candidate.path); err != nil {
+		return configMirrorError(err)
+	}
+	blob := &plumbing.MemoryObject{}
+	blob.SetType(plumbing.BlobObject)
+	blob.SetSize(int64(len(candidate.data)))
+	if _, err := blob.Write(candidate.data); err != nil {
+		return err
+	}
+	hash, err := repo.Storer.SetEncodedObject(blob)
+	if err != nil {
+		return err
+	}
+	candidate.entry = gitindex.Entry{
+		Name: gitConfigPath, Hash: hash, Mode: filemode.Regular, Size: uint32(len(candidate.data)),
+	}
+	candidate.lease, candidate.head = head.hash, head.hash
+	return nil
+}
+
+func (candidate *gitConfigCandidate) restoreHead(repo *git.Repository, before gitHeadSnapshot) error {
+	if candidate.head == before.hash {
+		return nil
+	}
+	return repo.Storer.CheckAndSetReference(
+		plumbing.NewHashReference(before.name, before.hash), plumbing.NewHashReference(before.name, candidate.head),
+	)
+}
+
+func (candidate *gitConfigCandidate) installIndex(repo *git.Repository, before []gitindex.Entry) error {
+	head, err := repo.Head()
+	if err != nil {
+		return err
+	}
+	if head.Name() != candidate.base.branch || head.Hash() != candidate.head {
+		return errConfigMirrorChanged
+	}
+	index, err := repo.Storer.Index()
+	if err != nil {
+		return err
+	}
+	var entry *gitindex.Entry
+	for _, item := range index.Entries {
+		if item != nil && item.Name == gitConfigPath {
+			if entry != nil {
+				return errConfigMirrorChanged
+			}
+			entry = item
+		}
+	}
+	if entry == nil {
+		if len(before) != 0 {
+			return errConfigMirrorChanged
+		}
+		entry = index.Add(gitConfigPath)
+	} else if len(before) != 1 || *entry != before[0] {
+		return errConfigMirrorChanged
+	}
+	*entry = candidate.entry
+	return repo.Storer.SetIndex(index)
+}
+
+// Bootstrap validates the current checkout or conditionally publishes its first config.
+func (s *GitTokenStore) Bootstrap(ctx context.Context, template string, optional bool) (*appconfig.Config, error) {
+	if err := s.operationMu.lockContext(ctx); err != nil {
+		return nil, err
+	}
+	defer s.operationMu.Unlock()
+	s.configBase = gitConfigBase{}
+	if err := s.ensureRepository(ctx, true); err != nil {
+		return nil, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	path := s.configPathSnapshot()
+	local, err := readConfigMirror(path)
+	if err != nil {
+		return nil, fmt.Errorf("git token store: read config mirror: %w", err)
+	}
+	repo, err := git.PlainOpen(s.repoDirSnapshot())
+	if err != nil {
+		return nil, fmt.Errorf("git token store: open config repository: %w", err)
+	}
+	head, err := captureGitHeadSnapshot(repo)
+	var base gitConfigBase
+	if err == nil {
+		base, err = readGitConfigBase(repo, head)
+	}
+	if err := errors.Join(err, closeGitRepository(repo, "git token store: close config repository")); err != nil {
+		return nil, err
+	}
+	if expected := s.branchRef(); expected != "" && base.branch != expected {
+		return nil, errConfigMirrorChanged
+	}
+	var data []byte
+	var cfg *appconfig.Config
+	if base.blob.IsZero() {
+		data, cfg, err = local.seed(template, optional)
+	} else {
+		if !local.Exists() || plumbing.ComputeHash(plumbing.BlobObject, local.Data) != base.blob {
+			return nil, fmt.Errorf(
+				"git token store: config mirror differs from the tracked file: %w", errConfigMirrorChanged,
+			)
+		}
+		data, cfg, err = appconfig.PrepareRemoteConfig(local.Data, optional)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if base.blob.IsZero() && len(bytes.TrimSpace(data)) != 0 || !base.blob.IsZero() && !bytes.Equal(data, local.Data) {
+		if err := s.publishPreparedConfig(ctx, path, local, base, data); err != nil {
+			return nil, err
+		}
+	} else {
+		s.configBase = base
+	}
+	return cfg, nil
+}
+
+func (s *GitTokenStore) publishPreparedConfig(
+	ctx context.Context,
+	path string,
+	local configMirrorSnapshot,
+	base gitConfigBase,
+	data []byte,
+) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	ctx = context.WithValue(
+		ctx, gitConfigCandidateKey{}, &gitConfigCandidate{path: path, local: local, base: base, data: data},
+	)
+	if err := s.commitAndPushWithRollbackLocked(ctx, "Update config", nil, gitConfigPath); err != nil {
+		return err
+	}
+	s.configBase = gitConfigBase{branch: base.branch, blob: plumbing.ComputeHash(plumbing.BlobObject, data)}
+	return local.install(path, data)
+}
+
+// PersistConfig commits and pushes configuration changes against the synchronized config version.
 func (s *GitTokenStore) PersistConfig(ctx context.Context) error {
 	if err := s.operationMu.lockContext(ctx); err != nil {
 		return err
 	}
 	defer s.operationMu.Unlock()
-	if err := s.ensureRepository(ctx); err != nil {
-		return err
-	}
-	configPath := s.configPathSnapshot()
-	if configPath == "" {
-		return fmt.Errorf("git token store: config path not configured")
-	}
-	if _, err := os.Stat(configPath); err != nil {
-		if errors.Is(err, fs.ErrNotExist) {
-			return nil
-		}
-		return fmt.Errorf("git token store: stat config: %w", err)
-	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	rel, err := s.relativeToRepo(configPath)
+	if s.configBase.branch == "" {
+		return errors.New("git token store: configuration version is unknown")
+	}
+	path := s.configPathSnapshot()
+	local, err := readConfigMirror(path)
+	if err != nil {
+		return fmt.Errorf("git token store: read config mirror: %w", err)
+	}
+	data, _, err := appconfig.PrepareRemoteConfig(local.Data, false)
 	if err != nil {
 		return err
 	}
-	return s.commitAndPushLocked(ctx, "Update config", rel)
+	return s.publishPreparedConfig(ctx, path, local, s.configBase, data)
 }
 
 func ensureEmptyFile(path string) error {

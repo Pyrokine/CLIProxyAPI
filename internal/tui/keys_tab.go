@@ -13,23 +13,25 @@ import (
 
 // keysTabModel displays and manages API keys.
 type keysTabModel struct {
-	client       *Client
-	viewport     viewport.Model
-	keys         []string
-	gemini       []map[string]any
-	claude       []map[string]any
-	codex        []map[string]any
-	vertex       []map[string]any
-	interactions []map[string]any
-	xai          []map[string]any
-	openai       []map[string]any
-	err          error
-	width        int
-	height       int
-	ready        bool
-	cursor       int
-	confirm      int // -1 = no deletion pending
-	status       string
+	client         *Client
+	viewport       viewport.Model
+	keys           []string
+	keysRevision   string
+	actionRevision string
+	gemini         []map[string]any
+	claude         []map[string]any
+	codex          []map[string]any
+	vertex         []map[string]any
+	interactions   []map[string]any
+	xai            []map[string]any
+	openai         []map[string]any
+	err            error
+	width          int
+	height         int
+	ready          bool
+	cursor         int
+	confirm        int // -1 = no deletion pending
+	status         string
 
 	// Editing / Adding
 	editing   bool
@@ -40,6 +42,7 @@ type keysTabModel struct {
 
 type keysDataMsg struct {
 	apiKeys      []string
+	revision     string
 	gemini       []map[string]any
 	claude       []map[string]any
 	codex        []map[string]any
@@ -72,12 +75,13 @@ func (m *keysTabModel) init() tea.Cmd {
 
 func (m *keysTabModel) fetchKeys() tea.Msg {
 	result := keysDataMsg{}
-	apiKeys, err := m.client.getAPIKeys()
+	apiKeys, revision, err := m.client.getAPIKeys()
 	if err != nil {
 		result.err = err
 		return result
 	}
 	result.apiKeys = apiKeys
+	result.revision = revision
 	for _, provider := range []struct {
 		name  string
 		fetch func() ([]map[string]any, error)
@@ -112,6 +116,7 @@ func (m *keysTabModel) update(msg tea.Msg) (keysTabModel, tea.Cmd) {
 		} else {
 			m.err = nil
 			m.keys = msg.apiKeys
+			m.keysRevision = msg.revision
 			m.gemini = msg.gemini
 			m.claude = msg.claude
 			m.codex = msg.codex
@@ -143,6 +148,7 @@ func (m *keysTabModel) update(msg tea.Msg) (keysTabModel, tea.Cmd) {
 			case "enter":
 				value := strings.TrimSpace(m.editInput.Value())
 				if value == "" {
+					m.actionRevision = ""
 					m.editing = false
 					m.adding = false
 					m.editInput.Blur()
@@ -150,7 +156,8 @@ func (m *keysTabModel) update(msg tea.Msg) (keysTabModel, tea.Cmd) {
 					return *m, nil
 				}
 				isAdding := m.adding
-				editIdx := m.editIdx
+				editIdx, revision := m.editIdx, m.actionRevision
+				m.actionRevision = ""
 				m.editing = false
 				m.adding = false
 				m.editInput.Blur()
@@ -164,13 +171,14 @@ func (m *keysTabModel) update(msg tea.Msg) (keysTabModel, tea.Cmd) {
 					}
 				}
 				return *m, func() tea.Msg {
-					err := m.client.editAPIKey(editIdx, value)
+					err := m.client.editAPIKey(editIdx, value, revision)
 					if err != nil {
 						return keyActionMsg{err: err}
 					}
 					return keyActionMsg{action: t("key_updated")}
 				}
 			case "esc":
+				m.actionRevision = ""
 				m.editing = false
 				m.adding = false
 				m.editInput.Blur()
@@ -188,10 +196,11 @@ func (m *keysTabModel) update(msg tea.Msg) (keysTabModel, tea.Cmd) {
 		if m.confirm >= 0 {
 			switch msg.String() {
 			case "y", "Y":
-				idx := m.confirm
+				idx, revision := m.confirm, m.actionRevision
+				m.actionRevision = ""
 				m.confirm = -1
 				return *m, func() tea.Msg {
-					err := m.client.deleteAPIKey(idx)
+					err := m.client.deleteAPIKey(idx, revision)
 					if err != nil {
 						return keyActionMsg{err: err}
 					}
@@ -199,6 +208,7 @@ func (m *keysTabModel) update(msg tea.Msg) (keysTabModel, tea.Cmd) {
 				}
 			case "n", "N", "esc":
 				m.confirm = -1
+				m.actionRevision = ""
 				m.viewport.SetContent(m.renderContent())
 				return *m, nil
 			}
@@ -234,6 +244,7 @@ func (m *keysTabModel) update(msg tea.Msg) (keysTabModel, tea.Cmd) {
 				m.editing = true
 				m.adding = false
 				m.editIdx = m.cursor
+				m.actionRevision = m.keysRevision
 				m.editInput.SetValue(m.keys[m.cursor])
 				m.editInput.Prompt = t("edit_key_prompt")
 				m.editInput.Focus()
@@ -245,6 +256,7 @@ func (m *keysTabModel) update(msg tea.Msg) (keysTabModel, tea.Cmd) {
 			// Delete selected key
 			if m.cursor < len(m.keys) {
 				m.confirm = m.cursor
+				m.actionRevision = m.keysRevision
 				m.viewport.SetContent(m.renderContent())
 			}
 			return *m, nil

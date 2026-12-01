@@ -27,6 +27,8 @@ type postgresTestState struct {
 	beginCalls          int
 	commitCalls         int
 	failExec            bool
+	failConfigQuery     bool
+	beforeConfigWrite   func()
 	id                  string
 	payload             string
 	localPath           string
@@ -92,6 +94,17 @@ func (c *postgresTestConn) ExecContext(
 		c.state.payload = ""
 		return driver.RowsAffected(1), nil
 	}
+	if c.state.beforeConfigWrite != nil && strings.Contains(query, defaultConfigTable) && len(args) >= 2 {
+		c.state.beforeConfigWrite()
+	}
+	if strings.Contains(query, "ON CONFLICT (id) DO NOTHING") && c.state.id != "" {
+		return driver.RowsAffected(0), nil
+	}
+	if strings.Contains(
+		query, `AND content COLLATE "C" = $3`,
+	) && (c.state.id == "" || len(args) != 3 || args[2].Value != c.state.payload) {
+		return driver.RowsAffected(0), nil
+	}
 	if len(args) >= 2 {
 		c.state.id = fmt.Sprint(args[0].Value)
 		switch value := args[1].Value.(type) {
@@ -122,7 +135,10 @@ func (c *postgresTestConn) QueryContext(
 		c.state.localMissingAtQuery = errors.Is(errStat, os.ErrNotExist)
 	}
 	if strings.Contains(query, "SELECT content") {
-		return &postgresTestContentRows{payload: c.state.payload}, nil
+		if c.state.failConfigQuery {
+			return nil, errors.New("synthetic configuration read failure")
+		}
+		return &postgresTestContentRows{exists: c.state.id != "", payload: c.state.payload}, nil
 	}
 	return &postgresTestRows{
 		id:      c.state.id,
@@ -132,6 +148,7 @@ func (c *postgresTestConn) QueryContext(
 
 type postgresTestContentRows struct {
 	payload string
+	exists  bool
 	read    bool
 }
 
@@ -144,7 +161,7 @@ func (*postgresTestContentRows) Close() error {
 }
 
 func (r *postgresTestContentRows) Next(dest []driver.Value) error {
-	if r.read || r.payload == "" {
+	if r.read || !r.exists {
 		return io.EOF
 	}
 	r.read = true

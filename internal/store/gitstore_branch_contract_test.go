@@ -21,7 +21,7 @@ func TestGitTokenStoreInitializesConfiguredBranchOnEmptyRemote(t *testing.T) {
 	repoDir := filepath.Join(t.TempDir(), "repo")
 	store := NewGitTokenStore(remoteDir, "", "", "feature/gemini-fix")
 	store.SetBaseDir(filepath.Join(repoDir, "auths"))
-	if err := store.EnsureRepository(); err != nil {
+	if err := store.ensureRepositoryContext(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	saveRecoveryTestAuth(t, store, "synthetic.json", "synthetic-token")
@@ -82,7 +82,7 @@ func TestGitTokenStoreUnsetBranchFollowsRemoteDefaultOnReopen(t *testing.T) {
 					}
 					configured := NewGitTokenStore(remoteDir, "", "", "develop")
 					configured.SetBaseDir(filepath.Join(repoDir, "auths"))
-					if err := configured.EnsureRepository(); err != nil {
+					if err := configured.ensureRepositoryContext(t.Context()); err != nil {
 						t.Fatal(err)
 					}
 				} else {
@@ -104,7 +104,7 @@ func TestGitTokenStoreUnsetBranchFollowsRemoteDefaultOnReopen(t *testing.T) {
 					}
 				}
 				store := newRecoveryTestStore(t, remoteDir, repoDir)
-				if err := store.EnsureRepository(); err != nil {
+				if err := store.ensureRepositoryContext(t.Context()); err != nil {
 					t.Fatal(err)
 				}
 				local, err := git.PlainOpen(repoDir)
@@ -173,7 +173,7 @@ func TestGitTokenStoreDefaultBranchChangePreservesPendingEdits(t *testing.T) {
 						t.Fatal(err)
 					}
 				}
-				if err := store.EnsureRepository(); !errors.Is(err, git.ErrUnstagedChanges) {
+				if err := store.ensureRepositoryContext(t.Context()); !errors.Is(err, git.ErrUnstagedChanges) {
 					t.Fatalf("branch change with pending edits: %v", err)
 				}
 				if data, err := os.ReadFile(path); err != nil || string(data) != pending {
@@ -216,7 +216,7 @@ func TestGitTokenStoreMissingConfiguredBranchPreservesLocalIdentity(t *testing.T
 	}
 	store := NewGitTokenStore(remoteDir, "", "", "missing-branch")
 	store.SetBaseDir(filepath.Join(repoDir, "auths"))
-	if err := store.EnsureRepository(); err == nil {
+	if err := store.ensureRepositoryContext(t.Context()); err == nil {
 		t.Fatal("missing remote branch was accepted")
 	}
 	local, err := git.PlainOpen(repoDir)

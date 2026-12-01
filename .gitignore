@@ -40,6 +40,8 @@ auths/*
 
 # Documentation (ignore generated files; keep maintained guides)
 docs/*
+!docs/management-api-v0.md
+!docs/codex-refresh-recovery.md
 !docs/production-deployment.md
 !docs/production-deployment_CN.md
 !docs/usage-sqlite-capacity.md

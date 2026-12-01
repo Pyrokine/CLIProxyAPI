@@ -45,7 +45,7 @@ func TestUsageBackupPasswordInBrowserSession(t *testing.T) {
 		req := httptest.NewRequest(method, path, bytes.NewReader(body))
 		req.RemoteAddr = "127.0.0.1:12345"
 		if token != "" {
-			req.Header.Set(ManagementSessionTokenHeader, token)
+			req.Header.Set(SessionTokenHeader, token)
 		}
 		if keyHeader != "" {
 			req.Header.Set(keyHeader, password)

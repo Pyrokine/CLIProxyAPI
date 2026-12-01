@@ -71,16 +71,19 @@ var zhStrings = map[string]string{
 	"error_prefix": "⚠ 错误: ",
 
 	// ── Status bar ──
-	"status_left":                 " CLIProxyAPI 管理终端",
-	"status_right":                "Tab/Shift+Tab: 切换 • L: 语言 • q/Ctrl+C: 退出 ",
-	"initializing_tui":            "正在初始化...",
-	"auth_gate_title":             "🔐 连接管理 API",
-	"auth_gate_help":              " 请输入管理密码并按 Enter 连接",
-	"auth_gate_password":          "密码",
-	"auth_gate_enter":             " Enter: 连接 • q/Ctrl+C: 退出 • L: 语言",
-	"auth_gate_connecting":        "正在连接...",
-	"auth_gate_connect_fail":      "连接失败：%s",
-	"auth_gate_password_required": "请输入密码",
+	"status_left":                      " CLIProxyAPI 管理终端",
+	"status_right":                     "Tab/Shift+Tab: 切换 • L: 语言 • q/Ctrl+C: 退出 ",
+	"initializing_tui":                 "正在初始化...",
+	"auth_gate_title":                  "🔐 连接管理 API",
+	"auth_gate_help":                   " 请输入管理密码并按 Enter 连接",
+	"auth_gate_password":               "密码",
+	"auth_gate_enter":                  " Enter: 连接 • q/Ctrl+C: 退出 • L: 语言",
+	"auth_gate_connecting":             "正在连接...",
+	"auth_gate_connect_fail":           "连接失败：%s",
+	"auth_gate_password_required":      "请输入密码",
+	"auth_gate_management_unavailable": "服务未提供管理接口，请检查端口和管理配置",
+	"auth_gate_bad_password":           "管理密码无效",
+	"auth_gate_access_denied":          "管理访问被拒绝",
 
 	// ── Dashboard ──
 	"dashboard_title":  "📊 仪表盘",
@@ -135,6 +138,10 @@ var zhStrings = map[string]string{
 	"updated_field":             "已更新 %s 的 %s",
 	"status_active":             "活跃",
 	"status_disabled":           "已停用",
+	"status_sign_in_required":   "需要重新登录",
+	"auth_renewal":              "续期状态",
+	"auth_last_refresh":         "上次刷新",
+	"auth_next_retry":           "下次重试",
 
 	// ── API Keys ──
 	"keys_title":         "🔐 API 密钥",
@@ -233,16 +240,19 @@ var enStrings = map[string]string{
 	"error_prefix": "⚠ Error: ",
 
 	// ── Status bar ──
-	"status_left":                 " CLIProxyAPI Management TUI",
-	"status_right":                "Tab/Shift+Tab: switch • L: lang • q/Ctrl+C: quit ",
-	"initializing_tui":            "Initializing...",
-	"auth_gate_title":             "🔐 Connect Management API",
-	"auth_gate_help":              " Enter management password and press Enter to connect",
-	"auth_gate_password":          "Password",
-	"auth_gate_enter":             " Enter: connect • q/Ctrl+C: quit • L: lang",
-	"auth_gate_connecting":        "Connecting...",
-	"auth_gate_connect_fail":      "Connection failed: %s",
-	"auth_gate_password_required": "password is required",
+	"status_left":                      " CLIProxyAPI Management TUI",
+	"status_right":                     "Tab/Shift+Tab: switch • L: lang • q/Ctrl+C: quit ",
+	"initializing_tui":                 "Initializing...",
+	"auth_gate_title":                  "🔐 Connect Management API",
+	"auth_gate_help":                   " Enter management password and press Enter to connect",
+	"auth_gate_password":               "Password",
+	"auth_gate_enter":                  " Enter: connect • q/Ctrl+C: quit • L: lang",
+	"auth_gate_connecting":             "Connecting...",
+	"auth_gate_connect_fail":           "Connection failed: %s",
+	"auth_gate_password_required":      "password is required",
+	"auth_gate_management_unavailable": "Management API unavailable; check the server port and management settings",
+	"auth_gate_bad_password":           "invalid management password",
+	"auth_gate_access_denied":          "management access denied",
 
 	// ── Dashboard ──
 	"dashboard_title":  "📊 Dashboard",
@@ -300,6 +310,10 @@ var enStrings = map[string]string{
 	"updated_field":             "Updated %s on %s",
 	"status_active":             "active",
 	"status_disabled":           "disabled",
+	"status_sign_in_required":   "sign in again",
+	"auth_renewal":              "Renewal",
+	"auth_last_refresh":         "Last refresh",
+	"auth_next_retry":           "Next retry",
 
 	// ── API Keys ──
 	"keys_title":         "🔐 API Keys",

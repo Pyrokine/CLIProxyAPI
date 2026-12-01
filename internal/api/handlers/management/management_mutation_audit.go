@@ -336,7 +336,7 @@ func isManagementMutationMethod(method string, route ...string) bool {
 			"/v0/management/qwen-auth-url", "/v0/management/kimi-auth-url",
 			"/v0/management/kimi-ai-auth-url", "/v0/management/xai-auth-url",
 			"/v0/management/meta-auth-url", "/v0/management/devin-auth-url",
-			"/v0/management/iflow-auth-url":
+			"/v0/management/iflow-auth-url", "/v0/management/copilot-auth-url":
 			return true
 		}
 	}

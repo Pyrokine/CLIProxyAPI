@@ -67,14 +67,17 @@ const (
 	maxManagementRateLimitClients              = 4096
 	maxManagementRateLimitStateBytes           = 8 << 20
 	managementRateLimitCapacityWarningInterval = time.Minute
-	managementSessionTTL                       = 30 * time.Minute
 	maxManagementSessions                      = 4096
-	ManagementSessionTokenHeader               = "X-CPA-Management-Session-Token"
+	SessionTokenHeader                         = "X-CPA-Management-Session-Token"
 )
 
 type managementSession struct {
-	expiresAt time.Time
-	actor     string
+	issuedAt time.Time
+	actor    string
+}
+
+func (s managementSession) expired(now time.Time, ttl time.Duration) bool {
+	return ttl > 0 && !now.Before(s.issuedAt.Add(ttl))
 }
 
 type managementSessionContextKey struct{}
@@ -103,6 +106,16 @@ type ConfigCommit struct {
 	DeferPluginRuntimeSync bool
 	ModelCatalogPrepared   bool
 	yamlCatalog            *configYAMLCatalogTransaction
+	publicationComplete    *func(bool)
+}
+
+// OnPublicationComplete defers a runtime effect until a catalog transaction finishes.
+func (c ConfigCommit) OnPublicationComplete(complete func(bool)) bool {
+	if c.publicationComplete == nil {
+		return false
+	}
+	*c.publicationComplete = complete
+	return true
 }
 
 // ConfigCommittedFunc applies a persisted management config to the running server.
@@ -210,6 +223,8 @@ type Handler struct {
 	modelCatalogRuntimeSync        func(*config.Config) error
 	accountInspection              *accountInspectionService
 	stateStore                     *managementStateStore
+	serverID                       string
+	serverIDPersistent             bool
 	inferenceAdmission             *executionregistry.Admission
 	internalToken                  string // random token for internal localhost requests (quota scheduler)
 	attemptCleanupCancel           context.CancelFunc
@@ -294,6 +309,7 @@ func NewHandler(cfg *config.Config, configFilePath string, manager *coreauth.Man
 	envSecret = strings.TrimSpace(envSecret)
 
 	h := &Handler{
+		serverID:                       generateInternalToken(),
 		cfg:                            cfg,
 		configFilePath:                 configFilePath,
 		usageQueue:                     redisqueue.DefaultQueue(),
@@ -330,6 +346,15 @@ func NewHandler(cfg *config.Config, configFilePath string, manager *coreauth.Man
 		h.stateStore = stateStore
 		h.rateLimitPersistenceAvailable.Store(stateStore != nil)
 		if stateStore != nil {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			id, errID := stateStore.loadOrCreateServerID(ctx, h.serverID)
+			cancel()
+			if errID != nil {
+				log.Warn("management server identity is temporary: could not load persistent identity")
+			} else {
+				h.serverID = id
+				h.serverIDPersistent = true
+			}
 			h.rateLimitPersistenceWake = make(chan struct{}, 1)
 			h.rateLimitPersistenceStop = make(chan struct{})
 			h.restoreRateLimitState()
@@ -358,6 +383,12 @@ func generateInternalToken() string {
 		log.Fatalf("crypto/rand.Read failed, system entropy source is broken: %v", err)
 	}
 	return hex.EncodeToString(b)
+}
+
+// GetServerID reports the instance identity to authenticated management clients.
+func (h *Handler) GetServerID(c *gin.Context) {
+	c.Header("Cache-Control", "no-store")
+	c.JSON(http.StatusOK, gin.H{"server-id": h.serverID, "persistent": h.serverIDPersistent})
 }
 
 // InternalToken returns the token for authenticating internal localhost requests.
@@ -758,6 +789,9 @@ func (h *Handler) setConfigLocked(cfg *config.Config) {
 		h.managementAuthGeneration++
 		clear(h.managementSessions)
 		h.managementProof = managementKeyProof{}
+	} else if h.cfg.ManagementSessionTTL() != cfg.ManagementSessionTTL() {
+		// Remove sessions expired under the old policy before applying the new lifetime.
+		h.purgeExpiredManagementSessionsLocked(time.Now())
 	}
 	h.cfg = cfg
 	h.replaceAPIKeyAliasesSnapshot(configAPIKeyAliases(cfg))
@@ -934,14 +968,12 @@ func (h *Handler) verifyManagementBcryptKey(secretHash, provided, clientIP strin
 		defer h.bcryptRetryMu.Unlock()
 		h.attemptsMu.Lock()
 		attempt := h.failedAttempts[clientIP]
-		canRetry := attempt != nil && now.Before(attempt.blockedUntil) && !now.Before(attempt.bcryptRetryAfter)
-		if canRetry {
-			attempt.bcryptRetryAfter = now.Add(managementFailureWindow / managementMaxFailures)
-		}
-		h.attemptsMu.Unlock()
-		if !canRetry {
+		if attempt == nil || !now.Before(attempt.blockedUntil) || now.Before(attempt.bcryptRetryAfter) {
+			h.attemptsMu.Unlock()
 			return false
 		}
+		attempt.bcryptRetryAfter = now.Add(managementFailureWindow / managementMaxFailures)
+		h.attemptsMu.Unlock()
 	}
 	if bcrypt.CompareHashAndPassword([]byte(secretHash), []byte(provided)) != nil {
 		return false
@@ -956,8 +988,8 @@ func (h *Handler) verifyManagementBcryptKey(secretHash, provided, clientIP strin
 	return true
 }
 
-// ManagementSessionID returns the ID of the browser session authenticating the request.
-func ManagementSessionID(ctx context.Context) [sha256.Size]byte {
+// SessionID returns the ID of the browser session authenticating the request.
+func SessionID(ctx context.Context) [sha256.Size]byte {
 	id, _ := ctx.Value(managementSessionContextKey{}).([sha256.Size]byte)
 	return id
 }
@@ -966,10 +998,11 @@ func (h *Handler) managementSessionActor(client managementClientAddress, id [sha
 	h.mu.RLock()
 	defer h.mu.RUnlock()
 	session, ok := h.managementSessions[id]
-	if !ok || !time.Now().Before(session.expiresAt) {
+	if !ok || session.expired(time.Now(), h.cfg.ManagementSessionTTL()) {
 		return ""
 	}
-	if !client.local && (session.actor == managementMutationActorLocal || h.cfg == nil || !h.cfg.RemoteManagement.AllowRemote) {
+	if !client.local &&
+		(session.actor == managementMutationActorLocal || h.cfg == nil || !h.cfg.RemoteManagement.AllowRemote) {
 		return ""
 	}
 	return session.actor
@@ -986,7 +1019,7 @@ type ResourceSessionAuthorization struct{ actor string }
 func (h *Handler) ResourceSessionAuthorization(c *gin.Context) (ResourceSessionAuthorization, uint64, bool) {
 	actor := managementMutationActor(c)
 	authorization := ResourceSessionAuthorization{actor: actor}
-	if actor == managementMutationActorInternal || ManagementSessionID(c.Request.Context()) != ([sha256.Size]byte{}) {
+	if actor == managementMutationActorInternal || SessionID(c.Request.Context()) != ([sha256.Size]byte{}) {
 		return authorization, h.ManagementAuthenticationGeneration(), true
 	}
 	value, _ := c.Get(managementKeyGenerationContextKey)
@@ -1009,8 +1042,12 @@ func (a ResourceSessionAuthorization) AllowsRequest(r *http.Request, cfg *config
 }
 
 func (h *Handler) purgeExpiredManagementSessionsLocked(now time.Time) {
+	ttl := h.cfg.ManagementSessionTTL()
+	if ttl == 0 {
+		return
+	}
 	for id, session := range h.managementSessions {
-		if !now.Before(session.expiresAt) {
+		if session.expired(now, ttl) {
 			delete(h.managementSessions, id)
 		}
 	}
@@ -1024,13 +1061,13 @@ func (h *Handler) CreateManagementSession(c *gin.Context) {
 	}
 	token := generateInternalToken()
 	id := sha256.Sum256([]byte(token))
-	now := time.Now()
 	h.mu.Lock()
 	if generation != h.managementAuthGeneration {
 		h.mu.Unlock()
 		c.JSON(http.StatusUnauthorized, gin.H{"error": managementAuthFailureMessage})
 		return
 	}
+	now := time.Now()
 	h.purgeExpiredManagementSessionsLocked(now)
 	if len(h.managementSessions) >= maxManagementSessions {
 		h.mu.Unlock()
@@ -1040,15 +1077,13 @@ func (h *Handler) CreateManagementSession(c *gin.Context) {
 	if h.managementSessions == nil {
 		h.managementSessions = make(map[[sha256.Size]byte]managementSession)
 	}
-	h.managementSessions[id] = managementSession{
-		expiresAt: now.Add(managementSessionTTL), actor: managementMutationActor(c),
-	}
+	h.managementSessions[id] = managementSession{issuedAt: now, actor: managementMutationActor(c)}
 	h.mu.Unlock()
 	c.JSON(http.StatusCreated, gin.H{"session_token": token})
 }
 
 func (h *Handler) RevokeManagementSession(c *gin.Context) {
-	id := ManagementSessionID(c.Request.Context())
+	id := SessionID(c.Request.Context())
 	if id == ([sha256.Size]byte{}) {
 		c.JSON(http.StatusUnauthorized, gin.H{"error": managementAuthFailureMessage})
 		return
@@ -1093,7 +1128,7 @@ func (h *Handler) MiddlewareWithConfig(configSnapshot func(*gin.Context) *config
 			)
 		}
 		c.Set(managementClientAddressContextKey, client)
-		if tokens := c.Request.Header.Values(ManagementSessionTokenHeader); len(tokens) != 0 {
+		if tokens := c.Request.Header.Values(SessionTokenHeader); len(tokens) != 0 {
 			if len(tokens) == 1 && len(tokens[0]) == 64 {
 				id := sha256.Sum256([]byte(tokens[0]))
 				if actor := h.managementSessionActor(client, id); actor != "" {
@@ -1102,7 +1137,7 @@ func (h *Handler) MiddlewareWithConfig(configSnapshot func(*gin.Context) *config
 							c.Request.Context(), managementSessionContextKey{}, id,
 						),
 					)
-					c.Request.Header.Del(ManagementSessionTokenHeader)
+					c.Request.Header.Del(SessionTokenHeader)
 					setManagementMutationActor(c, actor)
 					setManagementResponseHeaders(c)
 					c.Next()

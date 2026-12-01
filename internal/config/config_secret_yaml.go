@@ -1,15 +1,164 @@
 package config
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
+	"io"
+	"regexp"
+	"slices"
+	"strings"
 
+	"golang.org/x/crypto/bcrypt"
 	"gopkg.in/yaml.v3"
 )
 
-var errManagementSecretYAMLAlias = errors.New(
-	"remote-management.secret-key cannot use YAML aliases or merge keys",
+const (
+	// RedactedConfigValuePrefix identifies a placeholder valid only in management YAML edits.
+	RedactedConfigValuePrefix = "__CLI_PROXY_CONFIG_SECRET_"
+	// RedactedConfigAnchorPrefix identifies a redacted anchor name in management YAML edits.
+	RedactedConfigAnchorPrefix = "cpa_config_anchor_"
+	MaxRemoteConfigBytes       = 10 << 20
 )
+
+var storedBcryptSecret = regexp.MustCompile(`^\$2[aby]\$[0-9]{2}\$[./A-Za-z0-9]{53}$`)
+
+var (
+	errManagementSecretYAMLAlias   = errors.New("remote-management.secret-key cannot use YAML aliases or merge keys")
+	errInvalidManagementSecretHash = errors.New("remote-management.secret-key has an invalid bcrypt hash")
+	ErrRepeatedManagementSecret    = errors.New("management secret also appears outside remote-management.secret-key")
+)
+
+func looksLikeBcrypt(s string) bool {
+	return len(s) >= 4 && (s[:4] == "$2a$" || s[:4] == "$2b$" || s[:4] == "$2y$")
+}
+
+func normalizeManagementSecret(secret string) (string, error) {
+	if secret == "" {
+		return "", nil
+	}
+	if looksLikeBcrypt(secret) {
+		if _, err := bcrypt.Cost([]byte(secret)); err != nil || !storedBcryptSecret.MatchString(secret) {
+			return "", errInvalidManagementSecretHash
+		}
+		return secret, nil
+	}
+	hashed, err := bcrypt.GenerateFromPassword([]byte(secret), bcrypt.DefaultCost)
+	if err != nil {
+		return "", fmt.Errorf("remote-management.secret-key: %w", err)
+	}
+	return string(hashed), nil
+}
+
+// PrepareRemoteConfig validates one flat YAML document and returns the exact bytes safe to publish.
+func PrepareRemoteConfig(data []byte, optional bool) ([]byte, *Config, error) {
+	if len(data) > MaxRemoteConfigBytes {
+		return nil, nil, errors.New("remote config exceeds 10 MiB")
+	}
+	if !YAMLWritableEncoding(data) {
+		return nil, nil, errors.New("remote config must use UTF-8 without NUL bytes")
+	}
+	if bytes.Contains(data, []byte(RedactedConfigValuePrefix)) || bytes.Contains(
+		data, []byte(RedactedConfigAnchorPrefix),
+	) {
+		return nil, nil, errors.New("remote config contains an unresolved redaction placeholder")
+	}
+	decoder := yaml.NewDecoder(bytes.NewReader(data))
+	var document yaml.Node
+	if err := decoder.Decode(&document); err != nil {
+		if optional && err == io.EOF {
+			return data, &Config{CredentialInFlight: DefaultCredentialInFlightConfig()}, nil
+		}
+		return nil, nil, errors.New("remote config must be valid YAML")
+	}
+	if len(document.Content) != 1 || document.Content[0].Kind != yaml.MappingNode ||
+		decoder.Decode(new(yaml.Node)) != io.EOF {
+		return nil, nil, errors.New("remote config must contain one flat YAML document")
+	}
+	root := document.Content[0]
+	if containsRedactedRemoteConfigNode(root) {
+		return nil, nil, errors.New("remote config contains an unresolved redaction placeholder")
+	}
+	if marker, _, err := configYAMLEffectiveMappingValue(root, "config-version", nil); err != nil || marker != nil {
+		return nil, nil, errors.New("remote config requires flat YAML without config-version")
+	}
+	if err := validateManagementSecretYAML(data); err != nil {
+		return nil, nil, err
+	}
+	management := yamlMappingValue(root, "remote-management")
+	secret := yamlMappingValue(management, "secret-key")
+	if secret != nil &&
+		(secret.Kind != yaml.ScalarNode || secret.Tag != "!!str" && secret.Tag != "!!null" || secret.Anchor != "") {
+		return nil, nil, errors.New("remote-management.secret-key must be a string without an anchor")
+	}
+	cfg, err := ParseConfigBytes(data)
+	if errors.Is(err, errInvalidManagementSecretHash) {
+		return nil, nil, errInvalidManagementSecretHash
+	}
+	if err != nil {
+		return nil, nil, errors.New("remote config failed validation")
+	}
+	if cfg.RemoteManagement.SecretKey == "" {
+		return data, cfg, nil
+	}
+	if secret == nil || secret.Tag != "!!str" {
+		return nil, nil, errors.New("remote-management.secret-key could not be located")
+	}
+	if looksLikeBcrypt(secret.Value) {
+		return data, cfg, nil
+	}
+	if err := CheckManagementSecretCopies(&document, secret); err != nil {
+		return nil, nil, err
+	}
+	secret.Value = cfg.RemoteManagement.SecretKey
+	var output bytes.Buffer
+	encoder := yaml.NewEncoder(&output)
+	encoder.SetIndent(2)
+	if err := encoder.Encode(&document); err != nil {
+		return nil, nil, errors.New("failed to encode protected remote config")
+	}
+	if err := encoder.Close(); err != nil {
+		return nil, nil, errors.New("failed to finish protected remote config")
+	}
+	encoded := PreserveConfigYAMLBOM(data, output.Bytes())
+	if len(encoded) > MaxRemoteConfigBytes {
+		return nil, nil, errors.New("protected remote config exceeds 10 MiB")
+	}
+	return encoded, cfg, nil
+}
+
+func containsRedactedRemoteConfigNode(node *yaml.Node) bool {
+	if strings.Contains(node.Value, RedactedConfigValuePrefix) || strings.HasPrefix(
+		node.Anchor, RedactedConfigAnchorPrefix,
+	) {
+		return true
+	}
+	return slices.ContainsFunc(node.Content, containsRedactedRemoteConfigNode)
+}
+
+// CheckManagementSecretCopies rejects plaintext that would remain after rewriting the management key.
+func CheckManagementSecretCopies(document, secret *yaml.Node) error {
+	if secret.Kind == yaml.ScalarNode && secret.Tag == "!!str" && secret.Value != "" &&
+		!looksLikeBcrypt(secret.Value) &&
+		containsRemoteConfigSecret(document, secret, secret.Value) {
+		return ErrRepeatedManagementSecret
+	}
+	return nil
+}
+
+func containsRemoteConfigSecret(node, secret *yaml.Node, plain string) bool {
+	if (node != secret && node.Value == plain) || (len(plain) >= 6 &&
+		strings.Contains(node.HeadComment+node.LineComment+node.FootComment+node.Anchor, plain)) ||
+		(node != secret && len(plain) >= 6 && strings.Contains(node.Value, plain)) {
+		return true
+	}
+	for _, child := range node.Content {
+		if containsRemoteConfigSecret(child, secret, plain) {
+			return true
+		}
+	}
+	return false
+}
 
 func validateManagementSecretYAML(data []byte) error {
 	var document yaml.Node

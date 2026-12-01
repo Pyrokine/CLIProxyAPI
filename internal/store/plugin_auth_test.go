@@ -36,9 +36,9 @@ func (storedPluginAuthParser) ParseAuth(
 }
 
 func TestRemoteFileStoresSinglePluginResults(t *testing.T) {
-	readers := map[string]func(context.Context, string, string) (*coreauth.Auth, error){
-		"git":    (&GitTokenStore{}).readAuthFile,
-		"object": (&ObjectTokenStore{}).readAuthFile,
+	readers := map[string]func(context.Context, string, string) ([]*coreauth.Auth, error){
+		"git":    (&GitTokenStore{}).readAuthFiles,
+		"object": (&ObjectTokenStore{}).readAuthFiles,
 	}
 	for name, read := range readers {
 		t.Run(
@@ -62,18 +62,19 @@ func TestRemoteFileStoresSinglePluginResults(t *testing.T) {
 								t.Fatal(err)
 							}
 							ctx := sdkauth.WithPluginAuthParser(t.Context(), storedPluginAuthParser{})
-							auth, err := read(ctx, path, directory)
+							auths, err := read(ctx, path, directory)
 							if !errors.Is(err, tc.wantErr) {
 								t.Fatalf("read plugin auth: error=%v, want %v", err, tc.wantErr)
 							}
 							if tc.wantID == "" {
-								if auth != nil {
-									t.Fatalf("empty or failed plugin result produced an auth: %#v", auth)
+								if len(auths) != 0 {
+									t.Fatalf("empty or failed plugin result produced credentials: %#v", auths)
 								}
 								return
 							}
-							if auth == nil || auth.ID != tc.wantID || auth.CreatedAt.IsZero() || auth.UpdatedAt.IsZero() {
-								t.Fatalf("read plugin auth = %#v, want %s with file timestamps", auth, tc.wantID)
+							if len(auths) != 1 || auths[0] == nil || auths[0].ID != tc.wantID ||
+								auths[0].CreatedAt.IsZero() || auths[0].UpdatedAt.IsZero() {
+								t.Fatalf("read plugin auth = %#v, want %s with file timestamps", auths, tc.wantID)
 							}
 						},
 					)
@@ -90,17 +91,17 @@ func TestRemoteFileStoresUsePluginStableAuthID(t *testing.T) {
 	if errWrite := os.WriteFile(path, []byte(`{"type":"plugin-provider"}`), 0o600); errWrite != nil {
 		t.Fatal(errWrite)
 	}
-	gitAuth, errGit := (&GitTokenStore{}).readAuthFile(ctx, path, dir)
+	gitAuths, errGit := (&GitTokenStore{}).readAuthFiles(ctx, path, dir)
 	if errGit != nil {
 		t.Fatal(errGit)
 	}
-	objectAuth, errObject := (&ObjectTokenStore{}).readAuthFile(ctx, path, dir)
+	objectAuths, errObject := (&ObjectTokenStore{}).readAuthFiles(ctx, path, dir)
 	if errObject != nil {
 		t.Fatal(errObject)
 	}
-	for name, auth := range map[string]*coreauth.Auth{"git": gitAuth, "object": objectAuth} {
-		if auth == nil || auth.ID != "account-123" || auth.Attributes["path"] != path {
-			t.Fatalf("%s auth = %#v", name, auth)
+	for name, auths := range map[string][]*coreauth.Auth{"git": gitAuths, "object": objectAuths} {
+		if len(auths) != 1 || auths[0] == nil || auths[0].ID != "account-123" || auths[0].Attributes["path"] != path {
+			t.Fatalf("%s auths = %#v", name, auths)
 		}
 	}
 }

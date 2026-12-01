@@ -757,3 +757,29 @@ func TestQuotaStatePersistsAcrossHandlers(t *testing.T) {
 		t.Fatal("disabled state was not restored")
 	}
 }
+
+func TestManagementServerIDPersistsAndDistinguishesTemporaryInstances(t *testing.T) {
+	t.Setenv("WRITABLE_PATH", "")
+	t.Setenv("writable_path", "")
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	first := NewHandler(&config.Config{}, path, nil, withEnvSecret(""))
+	old, durable := first.serverID, first.serverIDPersistent
+	if err := first.Close(); err != nil || !durable || old == "" {
+		t.Fatalf("initialize persistent ID: %v", err)
+	}
+	second := NewHandler(&config.Config{}, path, nil, withEnvSecret(""))
+	t.Cleanup(func() { _ = second.Close() })
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequest(http.MethodGet, "/server-id", nil)
+	second.GetServerID(c)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), old) ||
+		!strings.Contains(rec.Body.String(), `"persistent":true`) || rec.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("stable instance response = %d %s", rec.Code, rec.Body)
+	}
+	local := NewHandler(&config.Config{}, "", nil, withEnvSecret(""))
+	t.Cleanup(func() { _ = local.Close() })
+	if local.serverIDPersistent || local.serverID == "" || local.serverID == old {
+		t.Fatal("temporary credentials state reused a durable identity")
+	}
+}

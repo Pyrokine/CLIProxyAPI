@@ -14,7 +14,6 @@ import (
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/config"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/home"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/homeplugins"
-	"github.com/Pyrokine/CLIProxyAPI/v6/internal/misc"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/store"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/util"
 	sdkAuth "github.com/Pyrokine/CLIProxyAPI/v6/sdk/auth"
@@ -202,8 +201,9 @@ func initStoreAndConfig(
 		cfg = &config.Config{}
 	}
 
-	// 启动时为源文件填充默认值
-	if !missingConfigForLogin && !cfg.Home.Enabled && !isCloudDeploy && configFilePath != "" {
+	// 远端镜像保留存储层安装的版本，默认值只写入本地配置文件
+	if !missingConfigForLogin && !cfg.Home.Enabled && !isCloudDeploy && !usePostgresStore && !useObjectStore &&
+		!useGitStore && configFilePath != "" {
 		config.EnsureDefaultsInFile(configFilePath, cfg)
 	}
 
@@ -318,23 +318,15 @@ func initPostgresStore(wd, dsn, schema, localPath string, isCloudDeploy bool) (
 		return nil, "", nil, fmt.Errorf("failed to initialize postgres token store: %w", err)
 	}
 
-	ctx, cancel = context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
+	bootstrapCtx, cancelBootstrap := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancelBootstrap()
 	examplePath := filepath.Join(wd, "config.example.yaml")
-	if errBootstrap := pgStoreInst.Bootstrap(ctx, examplePath); errBootstrap != nil {
-		_ = pgStoreInst.Close()
-		return nil, "", nil, fmt.Errorf("failed to bootstrap postgres-backed config: %w", errBootstrap)
-	}
-
-	configFilePath := pgStoreInst.ConfigPath()
-	cfg, err := config.LoadConfigOptional(configFilePath, isCloudDeploy)
+	cfg, err := pgStoreInst.Bootstrap(bootstrapCtx, examplePath, isCloudDeploy)
 	if err != nil {
 		_ = pgStoreInst.Close()
-		return nil, "", nil, err
+		return nil, "", nil, fmt.Errorf("failed to bootstrap postgres-backed config: %w", err)
 	}
-	if cfg == nil {
-		cfg = &config.Config{}
-	}
+	configFilePath := pgStoreInst.ConfigPath()
 	cfg.AuthDir = pgStoreInst.AuthDir()
 	log.Infof("postgres-backed token store enabled, workspace path: %s", pgStoreInst.WorkDir())
 
@@ -376,18 +368,11 @@ func initObjectStore(
 	examplePath := filepath.Join(wd, "config.example.yaml")
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	if errBootstrap := objectStoreInst.Bootstrap(ctx, examplePath); errBootstrap != nil {
-		return nil, "", nil, fmt.Errorf("failed to bootstrap object-backed config: %w", errBootstrap)
-	}
-
-	configFilePath := objectStoreInst.ConfigPath()
-	cfg, err := config.LoadConfigOptional(configFilePath, isCloudDeploy)
+	cfg, err := objectStoreInst.Bootstrap(ctx, examplePath, isCloudDeploy)
 	if err != nil {
-		return nil, "", nil, err
+		return nil, "", nil, fmt.Errorf("failed to bootstrap object-backed config: %w", err)
 	}
-	if cfg == nil {
-		cfg = &config.Config{}
-	}
+	configFilePath := objectStoreInst.ConfigPath()
 	cfg.AuthDir = objectStoreInst.AuthDir()
 	log.Infof("object-backed token store enabled, bucket: %s", bucket)
 
@@ -412,38 +397,13 @@ func initGitStore(wd, writableBase, remoteURL, user, password, branch, localPath
 
 	gitStoreInst := store.NewGitTokenStore(remoteURL, user, password, branch)
 	gitStoreInst.SetBaseDir(authDir)
-	if errRepo := gitStoreInst.EnsureRepository(); errRepo != nil {
-		return nil, "", nil, fmt.Errorf("failed to prepare git token store: %w", errRepo)
-	}
-
-	configFilePath := gitStoreInst.ConfigPath()
-	if configFilePath == "" {
-		configFilePath = filepath.Join(gitStoreRoot, "config", "config.yaml")
-	}
-
-	if _, statErr := os.Stat(configFilePath); errors.Is(statErr, fs.ErrNotExist) {
-		examplePath := filepath.Join(wd, "config.example.yaml")
-		if _, errExample := os.Stat(examplePath); errExample != nil {
-			return nil, "", nil, fmt.Errorf("failed to find template config file: %w", errExample)
-		}
-		if errCopy := misc.CopyConfigTemplate(examplePath, configFilePath); errCopy != nil {
-			return nil, "", nil, fmt.Errorf("failed to bootstrap git-backed config: %w", errCopy)
-		}
-		if errCommit := gitStoreInst.PersistConfig(context.Background()); errCommit != nil {
-			return nil, "", nil, fmt.Errorf("failed to commit initial git-backed config: %w", errCommit)
-		}
-		log.Infof("git-backed config initialized from template: %s", configFilePath)
-	} else if statErr != nil {
-		return nil, "", nil, fmt.Errorf("failed to inspect git-backed config: %w", statErr)
-	}
-
-	cfg, err := config.LoadConfigOptional(configFilePath, isCloudDeploy)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	cfg, err := gitStoreInst.Bootstrap(ctx, filepath.Join(wd, "config.example.yaml"), isCloudDeploy)
 	if err != nil {
-		return nil, "", nil, err
+		return nil, "", nil, fmt.Errorf("failed to prepare git token store configuration: %w", err)
 	}
-	if cfg == nil {
-		cfg = &config.Config{}
-	}
+	configFilePath := gitStoreInst.ConfigPath()
 	cfg.AuthDir = gitStoreInst.AuthDir()
 	log.Infof("git-backed token store enabled, repository path: %s", gitStoreRoot)
 
@@ -458,8 +418,8 @@ func parseObjectStoreEndpoint(raw string) (endpoint string, useSSL bool, err err
 
 	if strings.Contains(endpoint, "://") {
 		parsed, errParse := url.Parse(endpoint)
-		if errParse != nil {
-			return "", false, fmt.Errorf("failed to parse object store endpoint %q: %w", raw, errParse)
+		if errParse != nil || parsed.User != nil {
+			return "", false, errors.New("invalid object store endpoint; use a URL without embedded credentials")
 		}
 		switch strings.ToLower(parsed.Scheme) {
 		case "http":
@@ -472,7 +432,7 @@ func parseObjectStoreEndpoint(raw string) (endpoint string, useSSL bool, err err
 			)
 		}
 		if parsed.Host == "" {
-			return "", false, fmt.Errorf("object store endpoint %q is missing host information", raw)
+			return "", false, errors.New("object store endpoint is missing host information")
 		}
 		endpoint = parsed.Host
 		if parsed.Path != "" && parsed.Path != "/" {

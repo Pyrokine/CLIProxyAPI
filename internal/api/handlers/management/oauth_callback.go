@@ -25,7 +25,7 @@ type oauthCallbackInitiator struct {
 }
 
 func oauthRequestNonce(c *gin.Context) string {
-	if header := c.GetHeader(oauthNonceHeader); header != "" || ManagementSessionID(c.Request.Context()) != ([sha256.Size]byte{}) {
+	if header := c.GetHeader(oauthNonceHeader); header != "" || SessionID(c.Request.Context()) != ([sha256.Size]byte{}) {
 		return header
 	}
 	return c.Query("nonce")
@@ -38,7 +38,7 @@ func (session oauthSession) acceptsManualCallback(initiator oauthCallbackInitiat
 
 func (session oauthSession) authorizeManagementRequest(c *gin.Context) (bool, int) {
 	initiator := oauthCallbackInitiator{
-		sessionID: ManagementSessionID(c.Request.Context()), nonce: oauthRequestNonce(c),
+		sessionID: SessionID(c.Request.Context()), nonce: oauthRequestNonce(c),
 	}
 	if session.Initiator != ([sha256.Size]byte{}) {
 		return session.acceptsManualCallback(initiator), http.StatusForbidden
@@ -76,7 +76,7 @@ func (h *Handler) PostOAuthCallback(c *gin.Context) {
 		return
 	}
 	initiator := oauthCallbackInitiator{
-		sessionID: ManagementSessionID(c.Request.Context()), nonce: oauthRequestNonce(c),
+		sessionID: SessionID(c.Request.Context()), nonce: oauthRequestNonce(c),
 	}
 	h.handleOAuthCallback(c, req, &initiator)
 }

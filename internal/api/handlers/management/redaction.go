@@ -18,6 +18,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Pyrokine/CLIProxyAPI/v6/internal/config"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/util"
 	"github.com/gin-gonic/gin"
 	"gopkg.in/yaml.v3"
@@ -104,8 +105,8 @@ func isConfigAPIKeyProviderSchema(fieldName, parentFieldName, semanticPath strin
 }
 
 const (
-	configYAMLPlaceholderPrefix       = "__CLI_PROXY_CONFIG_SECRET_"
-	configYAMLAnchorPlaceholderPrefix = "cpa_config_anchor_"
+	configYAMLPlaceholderPrefix       = config.RedactedConfigValuePrefix
+	configYAMLAnchorPlaceholderPrefix = config.RedactedConfigAnchorPrefix
 )
 
 type configYAMLSecret struct {
@@ -172,7 +173,11 @@ func redactConfigYAMLWithKey(data []byte, placeholderKey [32]byte) ([]byte, erro
 		anchor.node.Anchor = anchor.placeholder
 	}
 	syncConfigYAMLAliasValues(document, make(map[*yaml.Node]struct{}))
-	return encodeConfigYAML(document)
+	encoded, err := encodeConfigYAML(document)
+	if err != nil {
+		return nil, err
+	}
+	return config.PreserveConfigYAMLBOM(data, encoded), nil
 }
 
 func restoreConfigYAMLPlaceholders(data []byte, source []byte) ([]byte, error) {
@@ -286,7 +291,11 @@ func restoreConfigYAMLPlaceholdersWithKey(
 		node.Anchor = anchor.value
 	}
 	syncConfigYAMLAliasValues(document, make(map[*yaml.Node]struct{}))
-	return encodeConfigYAML(document)
+	encoded, err := encodeConfigYAML(document)
+	if err != nil {
+		return nil, err
+	}
+	return config.PreserveConfigYAMLBOM(data, encoded), nil
 }
 
 func configYAMLClientKeyLocation(path string) string {
@@ -370,12 +379,10 @@ func configYAMLContainsPlaceholder(data []byte) (bool, error) {
 		return false, err
 	}
 	containsPlaceholder := false
-	err = visitConfigYAMLScalarNodes(
-		document,
-		"$",
-		make(map[*yaml.Node]struct{}),
-		func(node *yaml.Node, _ string) error {
-			containsPlaceholder = containsPlaceholder || isConfigYAMLPlaceholder(node.Value)
+	err = visitConfigYAMLNodeContexts(
+		document, func(node *yaml.Node, _, _ string, _ bool) error {
+			containsPlaceholder = containsPlaceholder || isConfigYAMLAnchorPlaceholder(node.Anchor) ||
+				node.Kind == yaml.ScalarNode && isConfigYAMLPlaceholder(node.Value)
 			return nil
 		},
 	)
@@ -383,6 +390,9 @@ func configYAMLContainsPlaceholder(data []byte) (bool, error) {
 }
 
 func decodeConfigYAML(data []byte) (*yaml.Node, error) {
+	if !config.YAMLWritableEncoding(data) {
+		return nil, errors.New("config YAML requires UTF-8 without NUL bytes")
+	}
 	var document yaml.Node
 	decoder := yaml.NewDecoder(bytes.NewReader(data))
 	if err := decoder.Decode(&document); err != nil {
@@ -685,61 +695,6 @@ func collectConfigYAMLScalars(node *yaml.Node, values map[string]struct{}, seen 
 	for _, child := range node.Content {
 		collectConfigYAMLScalars(child, values, seen)
 	}
-}
-
-func visitConfigYAMLScalarNodes(
-	node *yaml.Node,
-	path string,
-	stack map[*yaml.Node]struct{},
-	visit func(*yaml.Node, string) error,
-) error {
-	if node == nil {
-		return nil
-	}
-	if _, ok := stack[node]; ok {
-		return nil
-	}
-	stack[node] = struct{}{}
-
-	switch node.Kind {
-	case yaml.DocumentNode:
-		for index, child := range node.Content {
-			if err := visitConfigYAMLScalarNodes(
-				child,
-				fmt.Sprintf("%s/document%d", path, index),
-				stack,
-				visit,
-			); err != nil {
-				return err
-			}
-		}
-	case yaml.MappingNode:
-		for index := 0; index+1 < len(node.Content); index += 2 {
-			entryPath := fmt.Sprintf("%s/mapping%d", path, index/2)
-			if err := visitConfigYAMLScalarNodes(node.Content[index], entryPath+"/key", stack, visit); err != nil {
-				return err
-			}
-			if err := visitConfigYAMLScalarNodes(node.Content[index+1], entryPath+"/value", stack, visit); err != nil {
-				return err
-			}
-		}
-	case yaml.SequenceNode:
-		for index, child := range node.Content {
-			if err := visitConfigYAMLScalarNodes(
-				child,
-				fmt.Sprintf("%s/sequence%d", path, index),
-				stack,
-				visit,
-			); err != nil {
-				return err
-			}
-		}
-	case yaml.AliasNode:
-		return visitConfigYAMLScalarNodes(node.Alias, path+"/alias", stack, visit)
-	case yaml.ScalarNode:
-		return visit(node, path)
-	}
-	return nil
 }
 
 type configYAMLContextVisitState struct {
@@ -1089,7 +1044,12 @@ func publicInFlightConfigField(field string, node *yaml.Node) (known, public boo
 		}
 		_, err := time.ParseDuration(value)
 		return true, err == nil
-	case "max-part-bytes", "max-part-count", "max-revision-bytes", "max-aggregate-groups", "max-details", "max-string-bytes":
+	case "max-part-bytes",
+		"max-part-count",
+		"max-revision-bytes",
+		"max-aggregate-groups",
+		"max-details",
+		"max-string-bytes":
 		scalar, _, ok := yamlSemanticScalar(node)
 		var value int
 		return true, ok && scalar.Tag == "!!int" && scalar.Decode(&value) == nil
@@ -1130,7 +1090,11 @@ func isPublicTypedConfigValue(node *yaml.Node, field, path string) bool {
 		}
 		scalar, value, ok := yamlSemanticScalar(node)
 		return ok && scalar.Tag == "!!str" && configYAMLEnvName.MatchString(strings.TrimSpace(value))
-	case "max_tokens", "max_completion_tokens", "max_output_tokens", "generationConfig.maxOutputTokens", "thinking.budget_tokens":
+	case "max_tokens",
+		"max_completion_tokens",
+		"max_output_tokens",
+		"generationConfig.maxOutputTokens",
+		"thinking.budget_tokens":
 		return isPublicPayloadTokenBudget(node, field, path)
 	case "tokens":
 		rest, ok := strings.CutPrefix(path, configYAMLPolicyLimitsPath)

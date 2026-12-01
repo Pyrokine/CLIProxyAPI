@@ -122,6 +122,23 @@ func resolveManagementStateDBPath(configFilePath string) string {
 	return filepath.Join(filepath.Dir(configFilePath), "management-state.db")
 }
 
+func (s *managementStateStore) loadOrCreateServerID(ctx context.Context, candidate string) (string, error) {
+	if _, err := s.db.ExecContext(
+		ctx, `INSERT INTO meta(key, value) VALUES('server_id', ?)
+		ON CONFLICT(key) DO NOTHING`, candidate,
+	); err != nil {
+		return "", err
+	}
+	var id string
+	if err := s.db.QueryRowContext(ctx, "SELECT value FROM meta WHERE key='server_id'").Scan(&id); err != nil {
+		return "", err
+	}
+	if len(id) != 64 || strings.Trim(id, "0123456789abcdef") != "" {
+		return "", errors.New("management state: invalid server identity")
+	}
+	return id, nil
+}
+
 func (s *managementStateStore) applySchema(ctx context.Context) error {
 	if s == nil || s.db == nil {
 		return nil

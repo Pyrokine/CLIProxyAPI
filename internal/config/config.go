@@ -8,7 +8,9 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"strings"
+	"time"
 
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/registry"
 	sdkpluginstore "github.com/Pyrokine/CLIProxyAPI/v6/sdk/pluginstore"
@@ -50,6 +52,9 @@ type Config struct {
 
 	// Home config is runtime-only and is populated from -home-jwt.
 	Home HomeConfig `yaml:"-" json:"-"`
+
+	// CredentialTransports belongs to the Service that published this runtime snapshot.
+	CredentialTransports credentialTransportPool `yaml:"-" json:"-"`
 
 	// CredentialConcurrency contains Home-authoritative credential lifecycle settings.
 	CredentialConcurrency CredentialConcurrencyConfig `yaml:"credential-concurrency,omitempty" json:"credential-concurrency"`
@@ -174,6 +179,9 @@ type Config struct {
 	XAI XAIConfig `yaml:"xai" json:"xai"`
 
 	Codex CodexConfig `yaml:"codex" json:"codex"`
+
+	// CodexSIWCClientID is the optional OAuth client identifier for Sign in with ChatGPT.
+	CodexSIWCClientID string `yaml:"codex-siwc-client-id,omitempty" json:"codex-siwc-client-id,omitempty"`
 
 	Claude ClaudeConfig `yaml:"claude" json:"claude"`
 
@@ -347,8 +355,24 @@ type AntigravityConfig struct {
 	// SensitiveWords lists words obfuscated with zero-width characters in system instructions.
 	SensitiveWords []string `yaml:"sensitive-words,omitempty" json:"sensitive-words,omitempty"`
 
+	// TOSPauseWindow is an opt-in duration for pausing the local OAuth pool after a confirmed denial.
+	TOSPauseWindow string `yaml:"tos-pause-window,omitempty" json:"tos-pause-window,omitempty"`
+
 	// ConnectionPool configures upstream HTTP connection pooling behavior for Antigravity.
 	ConnectionPool AntigravityConnectionPoolConfig `yaml:"connection-pool,omitempty" json:"connection-pool"`
+}
+
+// TOSPauseDuration interprets an empty or zero value as a disabled pool pause.
+func (a AntigravityConfig) TOSPauseDuration() (time.Duration, error) {
+	raw := strings.TrimSpace(a.TOSPauseWindow)
+	if raw == "" {
+		return 0, nil
+	}
+	window, err := time.ParseDuration(raw)
+	if err != nil || window < 0 {
+		return 0, errors.New("antigravity.tos-pause-window: expected a non-negative Go duration")
+	}
+	return window, nil
 }
 
 // AntigravityConnectionPoolConfig controls upstream HTTP/1.1 connection pooling behavior for Antigravity.
@@ -382,6 +406,12 @@ type XAIConfig struct {
 type ClaudeConfig struct {
 	// ModelLevelCooling limits Claude quota cooldowns to the requested model.
 	ModelLevelCooling bool `yaml:"model-level-cooling" json:"model-level-cooling"`
+
+	// ToolSearch enables the Codex Responses tool search bridge on supported Claude routes.
+	ToolSearch bool `yaml:"tool-search,omitempty" json:"tool-search,omitempty"`
+
+	// ServerSideFallback allows automatic fallback selection for cloaked Anthropic Messages requests.
+	ServerSideFallback bool `yaml:"server-side-fallback,omitempty" json:"server-side-fallback,omitempty"`
 }
 
 // TLSConfig holds HTTPS server settings.
@@ -451,6 +481,8 @@ type RemoteManagement struct {
 	TrustedProxies []string `yaml:"trusted-proxies"`
 	// SecretKey is the management key (plaintext or bcrypt hashed). YAML key intentionally 'secret-key'.
 	SecretKey string `yaml:"secret-key"`
+	// SessionTTLSeconds limits browser sessions from sign-in. Zero leaves sessions revocable without a time limit.
+	SessionTTLSeconds int64 `yaml:"session-ttl-seconds,omitempty"`
 	// DisableControlPanel skips serving and syncing the bundled management UI when true.
 	DisableControlPanel bool `yaml:"disable-control-panel"`
 	// DisableAutoUpdatePanel disables automatic management panel asset updates when true.
@@ -534,6 +566,11 @@ type CodexConfig struct {
 	OrphanDelegationCompatibility bool `yaml:"orphan-delegation-compatibility" json:"orphan-delegation-compatibility"`
 	// LiveMediaRelay terminates and relays Codex Live WebRTC media in this process.
 	LiveMediaRelay CodexLiveMediaRelayConfig `yaml:"live-media-relay" json:"live-media-relay"`
+	// UpstreamRequestCompression enables zstd for JSON requests to the ChatGPT Codex endpoint.
+	UpstreamRequestCompression         bool `yaml:"upstream-request-compression" json:"upstream-request-compression"`
+	UpstreamRequestCompressionMinBytes int  `yaml:"upstream-request-compression-min-bytes,omitempty" json:"upstream-request-compression-min-bytes,omitempty"`
+	// WebsocketCompression sends compressed frames only when explicitly enabled and negotiated.
+	WebsocketCompression *bool `yaml:"websocket-compression,omitempty" json:"websocket-compression,omitempty"`
 }
 
 // CodexLiveMediaRelayConfig configures the in-process Codex Live WebRTC gateway.
@@ -596,6 +633,26 @@ type routingConfig struct {
 	// SessionAffinitySubagents controls whether child agents inherit their parent's credential.
 	// Nil preserves the default enabled behavior; false explicitly disables inheritance.
 	SessionAffinitySubagents *bool `yaml:"session-affinity-subagents,omitempty" json:"session-affinity-subagents,omitempty"`
+
+	// SessionAffinityRebindOn controls rebinding after an unavailable credential: any (default), quota, or never.
+	SessionAffinityRebindOn string `yaml:"session-affinity-rebind-on,omitempty" json:"session-affinity-rebind-on,omitempty"`
+}
+
+// ValidateSessionAffinityRebindOn checks a programmatically supplied routing policy.
+func (r routingConfig) ValidateSessionAffinityRebindOn() error {
+	if r.SessionAffinityRebindOn == "" {
+		return nil
+	}
+	return validateSessionAffinityRebindOn(r.SessionAffinityRebindOn)
+}
+
+func validateSessionAffinityRebindOn(value string) error {
+	switch value {
+	case "any", "quota", "never":
+		return nil
+	default:
+		return errors.New("routing.session-affinity-rebind-on must be any, quota, or never")
+	}
 }
 
 // OAuthModelAlias defines a model ID alias for a specific channel.
@@ -611,6 +668,8 @@ type OAuthModelAlias struct {
 	DisplayName string `yaml:"display-name,omitempty" json:"display-name,omitempty"`
 
 	ForceMapping bool `yaml:"force-mapping,omitempty" json:"force-mapping,omitempty"`
+	// OpenAPI overrides the endpoint for this Vertex OAuth alias when set.
+	OpenAPI *bool `yaml:"openapi,omitempty" json:"openapi,omitempty"`
 }
 
 // OAuthModelSetting overrides metadata for one OAuth model or its client-facing alias.
@@ -618,6 +677,8 @@ type OAuthModelSetting struct {
 	Name             string `yaml:"name" json:"name"`
 	Alias            string `yaml:"alias,omitempty" json:"alias,omitempty"`
 	MaxContextLength int    `yaml:"max-context-length,omitempty" json:"max-context-length,omitempty"`
+	// OpenAPI overrides the Vertex OAuth endpoint for this model or alias when set.
+	OpenAPI *bool `yaml:"openapi,omitempty" json:"openapi,omitempty"`
 }
 
 // ResolveOAuthModelSetting prefers an explicit alias over a model name; later rules of equal specificity win.
@@ -658,6 +719,8 @@ type PayloadConfig struct {
 	Override []PayloadRule `yaml:"override" json:"override"`
 	// OverrideRaw defines rules that always set raw JSON values, overwriting any existing values.
 	OverrideRaw []PayloadRule `yaml:"override-raw" json:"override-raw"`
+	// Replace applies ordered replacements to selected strings before filtering.
+	Replace []PayloadReplaceRule `yaml:"replace,omitempty" json:"replace,omitempty"`
 	// Filter defines rules that remove parameters from the payload by JSON path.
 	Filter []PayloadFilterRule `yaml:"filter" json:"filter"`
 }
@@ -757,6 +820,10 @@ type ClaudeKey struct {
 	// ExcludedModels lists model IDs that should be excluded for this provider.
 	ExcludedModels []string `yaml:"excluded-models,omitempty" json:"excluded-models,omitempty"`
 
+	// NativeToolSearch overrides whether this credential supports native tool search.
+	// Without an override, only the Anthropic origin is trusted.
+	NativeToolSearch *bool `yaml:"native-tool-search,omitempty" json:"native-tool-search,omitempty"`
+
 	// RebuildMidSystemMessage moves Claude messages with role "system" into the top-level system field.
 	RebuildMidSystemMessage bool `yaml:"rebuild-mid-system-message,omitempty" json:"rebuild-mid-system-message,omitempty"`
 
@@ -776,7 +843,8 @@ type ClaudeKey struct {
 	FingerprintProfile string `yaml:"fingerprint-profile,omitempty" json:"fingerprint-profile,omitempty"`
 
 	// ExperimentalCCHSigning 仅保留旧配置兼容，不授权请求签名
-	ExperimentalCCHSigning bool `yaml:"experimental-cch-signing,omitempty" json:"experimental-cch-signing,omitempty"`
+	ExperimentalCCHSigning bool                       `yaml:"experimental-cch-signing,omitempty" json:"experimental-cch-signing,omitempty"`
+	ConnectionPool         *ProxyConnectionPoolConfig `yaml:"connection-pool,omitempty" json:"connection-pool,omitempty"`
 }
 
 // noinspection GoMixedReceiverTypes
@@ -874,7 +942,8 @@ type CodexKey struct {
 	RequestRetry *int `yaml:"request-retry,omitempty" json:"request-retry,omitempty"`
 
 	// RequestScopedErrors configures custom classification rules for upstream errors.
-	RequestScopedErrors []RequestScopedErrorRule `yaml:"request-scoped-errors,omitempty" json:"request-scoped-errors,omitempty"`
+	RequestScopedErrors []RequestScopedErrorRule   `yaml:"request-scoped-errors,omitempty" json:"request-scoped-errors,omitempty"`
+	ConnectionPool      *ProxyConnectionPoolConfig `yaml:"connection-pool,omitempty" json:"connection-pool,omitempty"`
 }
 
 func (k CodexKey) GetAPIKey() string  { return k.APIKey }
@@ -975,7 +1044,8 @@ type GeminiKey struct {
 	RequestRetry *int `yaml:"request-retry,omitempty" json:"request-retry,omitempty"`
 
 	// RequestScopedErrors configures custom classification rules for upstream errors.
-	RequestScopedErrors []RequestScopedErrorRule `yaml:"request-scoped-errors,omitempty" json:"request-scoped-errors,omitempty"`
+	RequestScopedErrors []RequestScopedErrorRule   `yaml:"request-scoped-errors,omitempty" json:"request-scoped-errors,omitempty"`
+	ConnectionPool      *ProxyConnectionPoolConfig `yaml:"connection-pool,omitempty" json:"connection-pool,omitempty"`
 }
 
 func (k GeminiKey) GetAPIKey() string  { return k.APIKey }
@@ -1061,7 +1131,8 @@ type OpenAICompatibility struct {
 	RequestRetry *int `yaml:"request-retry,omitempty" json:"request-retry,omitempty"`
 
 	// RequestScopedErrors configures custom classification rules for upstream errors.
-	RequestScopedErrors []RequestScopedErrorRule `yaml:"request-scoped-errors,omitempty" json:"request-scoped-errors,omitempty"`
+	RequestScopedErrors []RequestScopedErrorRule   `yaml:"request-scoped-errors,omitempty" json:"request-scoped-errors,omitempty"`
+	ConnectionPool      *ProxyConnectionPoolConfig `yaml:"connection-pool,omitempty" json:"connection-pool,omitempty"`
 }
 
 // OpenAICompatibilityAPIKey represents an API key configuration with optional proxy setting.
@@ -1077,7 +1148,8 @@ type OpenAICompatibilityAPIKey struct {
 	Weight *int `yaml:"weight,omitempty" json:"weight,omitempty"`
 
 	// ProxyURL overrides the global proxy setting for this API key if provided.
-	ProxyURL string `yaml:"proxy-url,omitempty" json:"proxy-url,omitempty"`
+	ProxyURL       string                     `yaml:"proxy-url,omitempty" json:"proxy-url,omitempty"`
+	ConnectionPool *ProxyConnectionPoolConfig `yaml:"connection-pool,omitempty" json:"connection-pool,omitempty"`
 }
 
 // OpenAICompatibilityModel represents a model configuration for OpenAI compatibility,
