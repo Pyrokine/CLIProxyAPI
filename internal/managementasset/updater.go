@@ -1,10 +1,10 @@
 package managementasset
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -19,6 +19,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/Pyrokine/CLIProxyAPI/v6/internal/buildinfo"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/config"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/util"
 	sdkconfig "github.com/Pyrokine/CLIProxyAPI/v6/sdk/config"
@@ -42,6 +43,7 @@ const (
 const managementFileName = managementAssetName
 
 var (
+	managementInstallMu sync.Mutex
 	lastUpdateCheckMu   sync.Mutex
 	lastUpdateChecks    = make(map[string]time.Time)
 	currentConfigPtr    atomic.Pointer[config.Config]
@@ -153,29 +155,18 @@ func autoUpdateSkipReason(cfg *config.Config) (string, bool) {
 	return "", false
 }
 
-// NewReleaseHTTPClient limits metadata redirects to the configured release API origin.
-func NewReleaseHTTPClient(proxyURL string, source *url.URL) *http.Client {
+// newReleaseHTTPClient limits metadata redirects to the configured release API origin.
+func newReleaseHTTPClient(proxyURL string, source *url.URL) *http.Client {
 	client := &http.Client{
 		Timeout: panelRequestTimeout,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			if len(via) >= 10 || !AllowsReleaseOrigin(source, req.URL) {
+			if len(via) >= 10 || !allowsReleaseOrigin(source, req.URL) {
 				return errors.New("management release redirect rejected")
 			}
 			return nil
 		},
 	}
 	return util.SetProxy(&sdkconfig.SDKConfig{ProxyURL: strings.TrimSpace(proxyURL)}, client)
-}
-
-type releaseAsset struct {
-	Name               string `json:"name"`
-	BrowserDownloadURL string `json:"browser_download_url"`
-	Digest             string `json:"digest"`
-}
-
-type releaseResponse struct {
-	TagName string         `json:"tag_name"`
-	Assets  []releaseAsset `json:"assets"`
 }
 
 // StaticDir resolves the directory that stores the management control panel asset.
@@ -357,19 +348,30 @@ func installManagementHTML(
 	if err := os.MkdirAll(filepath.Dir(localPath), 0o755); err != nil {
 		return false, fmt.Errorf("prepare management asset directory: %w", err)
 	}
-	client := NewReleaseHTTPClient(proxyURL, source)
-	asset, remoteHash, err := fetchReleaseAsset(ctx, client, releaseURLForVersion(source, version), version)
+	client := newReleaseHTTPClient(proxyURL, source)
+	release, history, err := resolveManagementRelease(ctx, client, source, version)
 	if err != nil {
 		return false, fmt.Errorf("fetch management release: %w", err)
 	}
+	asset, remoteHash, err := managementReleaseAsset(release)
+	if err != nil {
+		return false, err
+	}
 	if version == "" && !onlyWhenMissing {
-		localHash, err := fileSHA256(localPath)
-		if err != nil && !errors.Is(err, os.ErrNotExist) {
-			log.WithError(err).Debug("failed to read local management asset hash")
-		}
-		if localHash == remoteHash {
-			log.Debug("management asset is already up to date")
-			return false, nil
+		if history != nil {
+			needed, err := shouldInstallOfficialPanel(localPath, release.TagName, remoteHash, history)
+			if !needed || err != nil {
+				return false, err
+			}
+		} else {
+			localHash, err := fileSHA256(localPath)
+			if err != nil && !errors.Is(err, os.ErrNotExist) {
+				log.WithError(err).Debug("failed to read local management asset hash")
+			}
+			if localHash == remoteHash {
+				log.Debug("management asset is already up to date")
+				return false, nil
+			}
 		}
 	}
 	data, downloadedHash, err := downloadAsset(ctx, client, source, asset.BrowserDownloadURL)
@@ -378,6 +380,18 @@ func installManagementHTML(
 	}
 	if remoteHash != downloadedHash {
 		return false, fmt.Errorf("management asset digest mismatch: expected %s, got %s", remoteHash, downloadedHash)
+	}
+	if err := verifyPanelBuild(source, release, data); err != nil {
+		return false, err
+	}
+	managementInstallMu.Lock()
+	defer managementInstallMu.Unlock()
+	if history != nil && !onlyWhenMissing {
+		if needed, err := shouldInstallOfficialPanel(
+			localPath, release.TagName, remoteHash, history,
+		); !needed || err != nil {
+			return false, err
+		}
 	}
 	if err := atomicWriteFile(ctx, localPath, data, onlyWhenMissing); err != nil {
 		if onlyWhenMissing && errors.Is(err, os.ErrExist) {
@@ -495,8 +509,8 @@ func IsGitHubAPIRequestURL(rawURL string) bool {
 	return err == nil && parsed.User == nil && githubAPIOrigin(parsed)
 }
 
-// AllowsReleaseOrigin checks the configured HTTPS origin for metadata redirects and continuations.
-func AllowsReleaseOrigin(source, target *url.URL) bool {
+// allowsReleaseOrigin checks the configured HTTPS origin for metadata redirects and continuations.
+func allowsReleaseOrigin(source, target *url.URL) bool {
 	return isHTTPSReleaseURL(target) && strings.EqualFold(source.Hostname(), target.Hostname()) &&
 		(source.Port() == target.Port() || defaultHTTPSPort(source) && defaultHTTPSPort(target)) &&
 		(target.User == nil || source.User != nil && source.User.String() == target.User.String())
@@ -507,7 +521,7 @@ func allowsAssetTarget(source, target *url.URL) bool {
 		return false
 	}
 	if !githubAPIOrigin(source) {
-		return AllowsReleaseOrigin(source, target)
+		return allowsReleaseOrigin(source, target)
 	}
 	if !defaultHTTPSPort(target) {
 		return false
@@ -531,64 +545,80 @@ func getReleaseAsset(ctx context.Context, proxyURL, repository, version string) 
 	if err != nil {
 		return nil, "", err
 	}
-	return fetchReleaseAsset(
-		ctx, NewReleaseHTTPClient(proxyURL, source), releaseURLForVersion(source, version), version,
-	)
+	release, _, err := resolveManagementRelease(ctx, newReleaseHTTPClient(proxyURL, source), source, version)
+	if err != nil {
+		return nil, "", err
+	}
+	return managementReleaseAsset(release)
 }
 
-func fetchReleaseAsset(
-	ctx context.Context,
-	client *http.Client,
-	releaseURL, version string,
-) (*releaseAsset, string, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, releaseURL, nil)
-	if err != nil {
-		return nil, "", errors.New("invalid management release request")
-	}
-	req.Header.Set("Accept", "application/vnd.github+json")
-	req.Header.Set("User-Agent", httpUserAgent)
-	if IsGitHubAPIRequestURL(releaseURL) {
-		if token := util.GitHubToken(); token != "" {
-			req.Header.Set("Authorization", "Bearer "+token)
+func resolveManagementRelease(
+	ctx context.Context, client *http.Client, source *url.URL, version string,
+) (Release, []Release, error) {
+	official := IsOfficialPanelSource(source)
+	if version == "" && official {
+		releases, err := fetchReleaseCollection(ctx, client, source)
+		if err != nil {
+			return Release{}, nil, err
 		}
+		if release := SelectCompatiblePanelRelease(source, releases, buildinfo.Version); release != nil {
+			return *release, releases, nil
+		}
+		return Release{}, nil, fmt.Errorf("%w: no compatible stable release was found", ErrIncompatiblePanel)
 	}
-
-	resp, err := client.Do(req)
+	release, err := fetchManagementRelease(ctx, client, releaseURLForVersion(source, version), version)
 	if err != nil {
-		return nil, "", fmt.Errorf("execute release request: %w", withoutRequestURL(err))
+		return Release{}, nil, err
 	}
-	defer func() {
-		_ = resp.Body.Close()
-	}()
-
-	if resp.StatusCode != http.StatusOK {
-		return nil, "", fmt.Errorf("unexpected release status %d", resp.StatusCode)
-	}
-
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxManagementAssetBytes+1))
+	minimum, err := releaseMinimumServer(release, official)
 	if err != nil {
-		return nil, "", fmt.Errorf("read release response: %w", err)
+		return Release{}, nil, err
 	}
-	if len(body) > maxManagementAssetBytes {
-		return nil, "", errors.New("management release response is too large")
+	if err := checkPanelMinimum(buildinfo.Version, minimum); err != nil {
+		return Release{}, nil, err
 	}
-	var release releaseResponse
-	if err = json.Unmarshal(body, &release); err != nil {
-		return nil, "", errors.New("invalid management release response")
+	return release, nil, nil
+}
+
+func fetchManagementRelease(ctx context.Context, client *http.Client, releaseURL, version string) (Release, error) {
+	var release Release
+	if _, err := fetchReleaseJSON(ctx, client, releaseURL, maxManagementAssetBytes, &release); err != nil {
+		return Release{}, err
 	}
 	if version != "" && release.TagName != version {
-		return nil, "", errors.New("management release tag does not match the requested version")
+		return Release{}, errors.New("management release tag does not match the requested version")
 	}
+	return release, nil
+}
 
-	for i := range release.Assets {
-		asset := &release.Assets[i]
-		if strings.EqualFold(asset.Name, managementAssetName) {
-			remoteHash, err := parseDigest(asset.Digest)
-			return asset, remoteHash, err
+func verifyPanelBuild(source *url.URL, release Release, data []byte) error {
+	official := IsOfficialPanelSource(source)
+	minimum, err := releaseMinimumServer(release, official)
+	if err != nil {
+		return err
+	}
+	build, err := readPanelBuildMetadata(bytes.NewReader(data))
+	if err != nil {
+		return err
+	}
+	if build.version == "" {
+		if requiresPanelBuildMetadata(release.TagName, official) {
+			return errors.New("management panel build metadata is missing")
+		}
+		if minimum == "" {
+			log.Warn("management panel release does not declare a minimum CPA version")
+		}
+		return nil
+	}
+	if build.version != release.TagName {
+		return errors.New("management panel build version does not match the release tag")
+	}
+	if minimum != "" {
+		if order, ok := buildinfo.CompareReleaseVersions(build.minimum, minimum); !ok || order != 0 {
+			return errors.New("management panel build and release disagree on the minimum CPA version")
 		}
 	}
-
-	return nil, "", fmt.Errorf("management asset %s not found in release", managementAssetName)
+	return checkPanelMinimum(buildinfo.Version, build.minimum)
 }
 
 func downloadAsset(ctx context.Context, client *http.Client, source *url.URL, downloadURL string) (

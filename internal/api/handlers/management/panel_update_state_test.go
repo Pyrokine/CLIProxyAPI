@@ -48,11 +48,12 @@ func TestGetPanelUpdateStateReadsActualAssetWithoutPublication(t *testing.T) {
 				http.DefaultTransport = releaseRoundTripper(
 					func(request *http.Request) (*http.Response, error) {
 						calls++
-						if !strings.Contains(request.URL.Path, "/releases/") {
-							t.Errorf("readback tried a non-release request: %s", request.URL.Path)
+						wantPath := "/repos/synthetic/panel/releases/latest"
+						if tc.version != "" {
+							wantPath = "/repos/synthetic/panel/releases/tags/" + tc.version
 						}
-						if tc.version != "" && !strings.HasSuffix(request.URL.Path, "/tags/"+tc.version) {
-							t.Errorf("version path=%s", request.URL.Path)
+						if request.URL.Path != wantPath {
+							t.Errorf("release path=%s, want %s", request.URL.Path, wantPath)
 						}
 						status := 200
 						body := (`{"tag_name":"v1.2.3","assets":[{"name":"management.html",` +
@@ -70,8 +71,11 @@ func TestGetPanelUpdateStateReadsActualAssetWithoutPublication(t *testing.T) {
 					},
 				)
 				t.Cleanup(func() { http.DefaultTransport = previous })
-				cfg := &config.Config{}
-				cfg.RemoteManagement.DisableControlPanel = tc.disabled
+				cfg := &config.Config{
+					RemoteManagement: config.RemoteManagement{
+						DisableControlPanel: tc.disabled, PanelGitHubRepository: "synthetic/panel",
+					},
+				}
 				h := &Handler{cfg: cfg, configFilePath: filepath.Join(dir, "config.yaml")}
 				engine := gin.New()
 				engine.Use(h.MutationAuditMiddleware())

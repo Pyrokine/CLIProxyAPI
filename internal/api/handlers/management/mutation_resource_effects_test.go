@@ -293,7 +293,8 @@ func TestMutationPanelUpdateEffectsTrackTheSpecificSynchronousPublication(t *tes
 		},
 	)
 	t.Cleanup(func() { http.DefaultTransport = previous })
-	h := &Handler{cfg: &config.Config{}, configFilePath: filepath.Join(dir, "config.yaml")}
+	cfg := &config.Config{RemoteManagement: config.RemoteManagement{PanelGitHubRepository: "synthetic/panel"}}
+	h := &Handler{cfg: cfg, configFilePath: filepath.Join(dir, "config.yaml")}
 	engine := resourceMutationEngine(t, h)
 	engine.POST("/panel", h.PostPanelUpdate)
 	callResourceMutation(t, engine, http.MethodPost, "/panel", `{}`, 200, "succeeded", "update.persisted")

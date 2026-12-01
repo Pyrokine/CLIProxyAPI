@@ -1,5 +1,38 @@
 # Changelog
 
+## v8.1.3-aug.1
+
+### Release basis
+
+- Previous fork release: v8.0.23-aug.7
+- Upstream releases compared: v8.0.23 through v8.1.3
+- Fork point: `09fec34e1cdfd99ac79be458fff29f94b834dbcc`
+- Paired panel / 配套面板: CPAM v1.29.2-aug.1
+
+The changes below were adapted for this fork. 以下为当前 fork 的融合与适配改动
+
+### English
+
+- Upgrade CPA first, then check the installed panel version under System. Docker images include CPAM v1.29.2-aug.1. The minimum supported panel is `v1.23.1-aug.1`.
+- Official panel updates select the newest stable release compatible with the running server. If there is no compatible update, CPA keeps the installed panel.
+- Set `remote-management.session-ttl-seconds` to an integer from `0` to `9223372036`. Omit it or set it to `0` to disable time-based expiry. A positive value counts from sign-in; activity does not extend it. Changes apply to sessions that are still active. Sign-out, authorization changes, and server restarts still revoke sessions.
+- Use device sign-in for GitHub Copilot and reauthenticate a selected provider account without replacing another account's credentials. Codex has additional sign-in options.
+- Streaming responses preserve tool calls, finish reasons, upstream errors, and reported usage. Automatic retries stop once output has been delivered.
+- The YAML editor checks the saved revision before writing. Catalog refreshes show the result for each source and retain the last usable catalog when a source fails.
+- Plugins can expose multiple OAuth sign-in entries. The C ABI stays at version 1, and hosts and plugins negotiate new RPC features.
+- Gemini quota checks keep the main quota data when the optional response is invalid and report a partial result.
+
+### 简体中文
+
+- 先升级 CPA，再到系统页查看已安装的面板版本；Docker 镜像内置 CPAM v1.29.2-aug.1，最低支持的面板版本为 `v1.23.1-aug.1`
+- 官方面板自动更新会选择与当前服务器兼容的最高稳定版本，查不到兼容更新时保留已装面板
+- `remote-management.session-ttl-seconds` 可设为 `0` 至 `9223372036` 的整数，单位为秒；省略或设为 `0` 时，会话不按时间失效；正值从登录时起算，使用面板不会续期；设置变更适用于仍有效的会话，退出、授权变更和服务重启仍会使会话失效
+- GitHub Copilot 支持设备登录，Codex 增加登录选项；可为选定的供应商账号重新授权，其他账号的凭证保持原样
+- 流式响应保留工具调用、结束原因、上游错误和已报告用量；开始交付输出后停止自动重试
+- YAML 编辑器保存前检查文件版本；模型目录按来源显示刷新结果，来源失败时保留上次可用目录
+- 插件可提供多个 OAuth 登录入口，C ABI 保持版本 1，新增 RPC 功能由宿主和插件协商启用
+- Gemini 额度查询遇到无效的辅助响应时保留主额度，并提示部分数据未取得
+
 ## v8.0.23-aug.7 - 2026-11-25
 
 ### Release basis

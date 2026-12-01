@@ -80,7 +80,9 @@ func TestUpdateManagementHTMLResultConfirmsActualPublication(t *testing.T) {
 						},
 					),
 				)
-				published, err := UpdateManagementHTMLWithResult(t.Context(), dir, "", "", scenario.version)
+				published, err := UpdateManagementHTMLWithResult(
+					t.Context(), dir, "", managementTestRepository, scenario.version,
+				)
 				if published != scenario.wantPublished {
 					t.Fatalf("published = %t, want %t; error = %v", published, scenario.wantPublished, err)
 				}

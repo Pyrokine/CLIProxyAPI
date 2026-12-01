@@ -2,6 +2,7 @@ package managementasset
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"os"
@@ -14,6 +15,11 @@ import (
 )
 
 func TestPrepareManagementHTMLOnlyInstallsMissingPanel(t *testing.T) {
+	setPanelTestServerVersion(t, "8.0.23-aug.7")
+	data, err := json.Marshal([]Release{testOfficialPanelRelease("v1.26.0-aug.7", "8.0.23-aug.7", "new panel")})
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, tc := range []struct {
 		name                  string
 		cfg                   config.Config
@@ -59,7 +65,7 @@ func TestPrepareManagementHTMLOnlyInstallsMissingPanel(t *testing.T) {
 							switch req.URL.Hostname() {
 							case "api.github.com":
 								return managementTestResponse(
-									req, http.StatusOK, managementTestRelease("new panel", managementTestAssetURL, ""),
+									req, http.StatusOK, string(data),
 								), nil
 							case "github.com":
 								if tc.restart && requests.Load() == 2 {

@@ -17,6 +17,8 @@ import (
 	"time"
 )
 
+const managementTestRepository = "fixture/panel"
+
 func setManagementTestTransport(t *testing.T, transport http.RoundTripper) {
 	t.Helper()
 	t.Setenv("GITHUB_TOKEN", "")
@@ -111,11 +113,11 @@ func TestUpdateManagementHTMLReportsFailureWhileEnsureKeepsAvailableAsset(t *tes
 					),
 				)
 				if err := updateManagementHTML(
-					t.Context(), dir, "", "", "",
+					t.Context(), dir, "", managementTestRepository, "",
 				); err == nil || !strings.Contains(err.Error(), tc.expected) {
 					t.Fatalf("update error=%v, want %q", err, tc.expected)
 				}
-				if !ensureManagementHTML(t.Context(), dir, "", "", "") {
+				if !ensureManagementHTML(t.Context(), dir, "", managementTestRepository, "") {
 					t.Fatal("existing valid panel became unavailable after update failure")
 				}
 				if data, err := os.ReadFile(assetPath); err != nil || string(data) != "previous panel" {
@@ -154,11 +156,11 @@ func TestUpdateManagementHTMLLatestBypassesAutomaticThrottle(t *testing.T) {
 			},
 		),
 	)
-	if !ensureManagementHTML(t.Context(), dir, "", "", "") {
+	if !ensureManagementHTML(t.Context(), dir, "", managementTestRepository, "") {
 		t.Fatal("initial automatic check lost available panel")
 	}
 	current.Store(2)
-	if err := updateManagementHTML(t.Context(), dir, "", "", ""); err != nil {
+	if err := updateManagementHTML(t.Context(), dir, "", managementTestRepository, ""); err != nil {
 		t.Fatal(err)
 	}
 	if releaseRequests.Load() != 2 {
@@ -276,7 +278,7 @@ func TestUpdateManagementHTMLCanceledWaiterKeepsSharedDownloadAlive(t *testing.T
 			},
 		),
 	)
-	go func() { firstDone <- updateManagementHTML(t.Context(), dir, "", "", "") }()
+	go func() { firstDone <- updateManagementHTML(t.Context(), dir, "", managementTestRepository, "") }()
 	defer func() {
 		close(release)
 		if err := <-firstDone; err != nil {
@@ -288,7 +290,7 @@ func TestUpdateManagementHTMLCanceledWaiterKeepsSharedDownloadAlive(t *testing.T
 	defer cancel()
 	waiter := &observedDoneContext{Context: ctx, observed: make(chan struct{})}
 	waiterDone := make(chan error, 1)
-	go func() { waiterDone <- updateManagementHTML(waiter, dir, "", "", "") }()
+	go func() { waiterDone <- updateManagementHTML(waiter, dir, "", managementTestRepository, "") }()
 	<-waiter.observed
 	cancel()
 	select {

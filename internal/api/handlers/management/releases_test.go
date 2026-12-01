@@ -3,6 +3,7 @@ package management
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -11,7 +12,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/Pyrokine/CLIProxyAPI/v6/internal/buildinfo"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/config"
+	"github.com/Pyrokine/CLIProxyAPI/v6/internal/managementasset"
 )
 
 type releaseRoundTripper func(*http.Request) (*http.Response, error)
@@ -73,7 +76,8 @@ func TestPanelReleasesAndInstallationUseSameSource(t *testing.T) {
 				cfg := &config.Config{RemoteManagement: config.RemoteManagement{PanelGitHubRepository: tc.configured}}
 				h := &Handler{cfg: cfg, configFilePath: filepath.Join(dir, "config.yaml")}
 				listed := runConfigListRequest(h.GetReleases, http.MethodGet, "/releases?target=panel&force=1", "")
-				if listed.Code != http.StatusOK || !strings.Contains(listed.Body.String(), tag) {
+				if listed.Code != http.StatusOK || !strings.Contains(listed.Body.String(), tag) ||
+					strings.Contains(listed.Body.String(), `"compatible_release"`) {
 					t.Fatalf("release list = %d: %s; requests = %v", listed.Code, listed.Body, requests)
 				}
 				installed := runConfigListRequest(
@@ -91,6 +95,81 @@ func TestPanelReleasesAndInstallationUseSameSource(t *testing.T) {
 				}
 			},
 		)
+	}
+}
+
+func TestOfficialPanelRecommendationAndExplicitCompatibility(t *testing.T) {
+	t.Setenv("GITHUB_TOKEN", "")
+	dir := t.TempDir()
+	t.Setenv("MANAGEMENT_STATIC_PATH", dir)
+	previousVersion := buildinfo.Version
+	buildinfo.Version = "8.1.3-aug.1"
+	t.Cleanup(func() { buildinfo.Version = previousVersion })
+	const newer, supported = "v1.30.0-aug.1", "v1.29.2-aug.10"
+	release := func(tag, minimum string) string {
+		return fmt.Sprintf(
+			`{"tag_name":%q,"body":%q,"assets":[{"name":"management.html",`+
+				`"browser_download_url":%q,"digest":"sha256:%x"}]}`,
+			tag, "- Required server: CLIProxyAPI v"+minimum,
+			"https://github.com/synthetic/panel/releases/download/"+tag+"/management.html",
+			sha256.Sum256([]byte(tag)),
+		)
+	}
+	source, err := managementasset.ResolveReleasesURL("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	previous := http.DefaultTransport
+	http.DefaultTransport = releaseRoundTripper(
+		func(request *http.Request) (*http.Response, error) {
+			headers := make(http.Header)
+			var body string
+			switch request.URL.String() {
+			case source.String() + "?per_page=100":
+				body = "[" + release(newer, "8.2.0") + "]"
+				headers.Set(
+					"Link", `<https://api.github.com/repositories/100001/releases?per_page=100&page=2>; rel="next"`,
+				)
+			case source.String() + "?page=2&per_page=100":
+				body = "[" + release(supported, "8.0.23-aug.7") + "]"
+			case source.String() + "/tags/" + newer:
+				body = release(newer, "8.2.0")
+			default:
+				return nil, fmt.Errorf("unexpected fixture request: %s", request.URL)
+			}
+			return &http.Response{
+				StatusCode: http.StatusOK, Header: headers, Body: io.NopCloser(strings.NewReader(body)),
+				Request: request,
+			}, nil
+		},
+	)
+	t.Cleanup(func() { http.DefaultTransport = previous })
+	h := &Handler{cfg: &config.Config{}, configFilePath: filepath.Join(dir, "config.yaml")}
+	const list = "/releases?target=panel&per_page=1&force=1"
+	listed := runConfigListRequest(h.GetReleases, http.MethodGet, list, "")
+	var data struct {
+		Releases   []managementasset.Release `json:"releases"`
+		Compatible *managementasset.Release  `json:"compatible_release"`
+		Total      int                       `json:"total"`
+	}
+	if err := json.Unmarshal(listed.Body.Bytes(), &data); err != nil || listed.Code != http.StatusOK ||
+		data.Total != 2 || len(data.Releases) != 1 || data.Releases[0].TagName != newer ||
+		data.Compatible == nil || data.Compatible.TagName != supported {
+		t.Fatalf("release list = %d: %s; decode error=%v", listed.Code, listed.Body.String(), err)
+	}
+
+	buildinfo.Version = "8.0.23-aug.6"
+	listed = runConfigListRequest(h.GetReleases, http.MethodGet, list, "")
+	if listed.Code != http.StatusOK || !strings.Contains(listed.Body.String(), `"compatible_release":null`) {
+		t.Fatalf("empty recommendation = %d: %s", listed.Code, listed.Body.String())
+	}
+	installed := runConfigListRequest(h.PostPanelUpdate, http.MethodPost, "/panel-update", `{"version":"`+newer+`"}`)
+	if installed.Code != http.StatusConflict ||
+		!strings.Contains(installed.Body.String(), `"error":"panel_incompatible"`) {
+		t.Fatalf("incompatible installation = %d: %s", installed.Code, installed.Body.String())
+	}
+	if _, err := os.Stat(filepath.Join(dir, "management.html")); !os.IsNotExist(err) {
+		t.Fatalf("incompatible release changed the missing panel: %v", err)
 	}
 }
 

@@ -42,12 +42,6 @@ var (
 	)
 )
 
-// minPanelVersion is the minimum management-panel (frontend) version this server
-// is compatible with. When the panel reports a lower version via __APP_VERSION__,
-// the frontend renders a compatibility banner. Bump when management API changes
-// require matching panel behavior.
-const minPanelVersion = "1.15.3-aug.1"
-
 type remoteManagementConfigResponse struct {
 	AllowRemote            bool     `json:"allow-remote"`
 	TrustedProxies         []string `json:"trusted-proxies,omitempty"`
@@ -248,15 +242,18 @@ func (h *Handler) GetLatestVersion(c *gin.Context) {
 // panel calls this on mount to decide whether to render a version mismatch banner.
 func (h *Handler) GetVersion(c *gin.Context) {
 	cfg := h.configSnapshot()
-	localRouting := cfg != nil && !cfg.Home.Enabled
-	localOAuth := localRouting && strings.TrimSpace(cfg.AuthDir) != ""
+	var localRouting, localOAuth bool
+	if cfg != nil && !cfg.Home.Enabled {
+		localRouting = true
+		localOAuth = strings.TrimSpace(cfg.AuthDir) != ""
+	}
 	targetedOAuth := localOAuth && h.authManager != nil
 	copilotAvailable := localOAuth && sdkAuth.CopilotOAuthAvailable()
 	response := gin.H{
 		"version":           buildinfo.Version,
 		"build_time":        buildinfo.BuildDate,
 		"commit":            buildinfo.Commit,
-		"min_panel_version": minPanelVersion,
+		"min_panel_version": buildinfo.MinimumPanelVersion,
 		"features": gin.H{
 			"plugins":                            true,
 			"payload_replace":                    true,
@@ -289,20 +286,26 @@ func managementBodyErrorStatus(c *gin.Context, err error) int {
 	return http.StatusBadRequest
 }
 
-func readConfigYAMLBody(c *gin.Context) ([]byte, error) {
+func readConfigYAMLBody(c *gin.Context) ([]byte, bool) {
 	body, err := io.ReadAll(io.LimitReader(c.Request.Body, maxConfigYAMLBytes+1))
-	if err != nil {
-		if _, ok := errors.AsType[*http.MaxBytesError](err); ok && managementBodyErrorStatus(
-			c, err,
-		) != http.StatusRequestEntityTooLarge {
-			return nil, errConfigYAMLBodyTooLarge
+	if err == nil {
+		if int64(len(body)) <= maxConfigYAMLBytes {
+			return body, true
 		}
-		return nil, err
+		err = errConfigYAMLBodyTooLarge
+	} else if _, ok := errors.AsType[*http.MaxBytesError](err); ok &&
+		managementBodyErrorStatus(c, err) != http.StatusRequestEntityTooLarge {
+		err = errConfigYAMLBodyTooLarge
 	}
-	if int64(len(body)) > maxConfigYAMLBytes {
-		return nil, errConfigYAMLBodyTooLarge
+
+	rejectMutation(mutationRequestContext(c))
+	if errors.Is(err, errConfigYAMLBodyTooLarge) ||
+		managementBodyErrorStatus(c, err) == http.StatusRequestEntityTooLarge {
+		c.JSON(http.StatusRequestEntityTooLarge, gin.H{"error": "body_too_large", "message": err.Error()})
+	} else {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid_yaml", "message": "cannot read request body"})
 	}
-	return body, nil
+	return nil, false
 }
 
 func (h *Handler) configYAMLRedactionKey() ([32]byte, error) {
@@ -606,17 +609,8 @@ func configYAMLMatchesIfMatch(header string, current []byte, key [32]byte) bool 
 
 func (h *Handler) PutConfigYAML(c *gin.Context) {
 	warnings := beginConfigCommitWarnings(c)
-	body, err := readConfigYAMLBody(c)
-	if err != nil {
-		if errors.Is(err, errConfigYAMLBodyTooLarge) || managementBodyErrorStatus(
-			c, err,
-		) == http.StatusRequestEntityTooLarge {
-			rejectMutation(mutationRequestContext(c))
-			c.JSON(http.StatusRequestEntityTooLarge, gin.H{"error": "body_too_large", "message": err.Error()})
-			return
-		}
-		rejectMutation(mutationRequestContext(c))
-		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid_yaml", "message": "cannot read request body"})
+	body, ok := readConfigYAMLBody(c)
+	if !ok {
 		return
 	}
 	containsPlaceholder, errPlaceholder := configYAMLContainsPlaceholder(body)
@@ -646,8 +640,8 @@ func (h *Handler) PutConfigYAML(c *gin.Context) {
 	} else if commit.ModelCatalogPrepared {
 		CompleteMutation(mutationRequestContext(c))
 	} else if document, errDecode := decodeConfigYAML(body); errDecode == nil && len(document.Content) > 0 {
-		aliases, _, aliasError := yamlEffectiveMappingValue(document.Content[0], "oauth-model-alias", nil)
-		catalog, _, catalogError := yamlEffectiveMappingValue(document.Content[0], "model-catalog", nil)
+		aliases, _, aliasError := config.YAMLEffectiveMappingValue(document.Content[0], "oauth-model-alias")
+		catalog, _, catalogError := config.YAMLEffectiveMappingValue(document.Content[0], "model-catalog")
 		if aliasError == nil && catalogError == nil && aliases == nil && catalog == nil {
 			CompleteMutation(mutationRequestContext(c))
 		}
@@ -838,7 +832,7 @@ func configYAMLWithManagementSecret(body []byte, secret string) ([]byte, error) 
 		return nil, fmt.Errorf("config YAML has no document root")
 	}
 	root := document.Content[0]
-	remoteManagement, merged, errLookup := yamlEffectiveMappingValue(root, "remote-management", nil)
+	remoteManagement, merged, errLookup := config.YAMLEffectiveMappingValue(root, "remote-management")
 	if errLookup != nil {
 		return nil, errLookup
 	}
@@ -848,7 +842,7 @@ func configYAMLWithManagementSecret(body []byte, secret string) ([]byte, error) 
 	if merged || remoteManagement.Kind == yaml.AliasNode {
 		return nil, errConfigYAMLManagementSecretAlias
 	}
-	secretNode, merged, errLookup := yamlEffectiveMappingValue(remoteManagement, "secret-key", nil)
+	secretNode, merged, errLookup := config.YAMLEffectiveMappingValue(remoteManagement, "secret-key")
 	if errLookup != nil {
 		return nil, errLookup
 	}
@@ -871,112 +865,6 @@ func configYAMLWithManagementSecret(body []byte, secret string) ([]byte, error) 
 		return nil, err
 	}
 	return config.PreserveConfigYAMLBOM(body, encoded), nil
-}
-
-func yamlEffectiveMappingValue(
-	mapping *yaml.Node,
-	key string,
-	seen map[*yaml.Node]struct{},
-) (*yaml.Node, bool, error) {
-	if mapping == nil {
-		return nil, false, nil
-	}
-	if seen == nil {
-		seen = make(map[*yaml.Node]struct{})
-	}
-	if _, duplicate := seen[mapping]; duplicate {
-		return nil, false, fmt.Errorf("config YAML contains a cyclic alias")
-	}
-	seen[mapping] = struct{}{}
-	defer delete(seen, mapping)
-	if mapping.Kind == yaml.AliasNode {
-		if mapping.Alias == nil {
-			return nil, false, fmt.Errorf("config YAML contains an unresolved alias")
-		}
-		value, _, errLookup := yamlEffectiveMappingValue(mapping.Alias, key, seen)
-		return value, true, errLookup
-	}
-	if mapping.Kind != yaml.MappingNode {
-		return nil, false, nil
-	}
-	for index := 0; index+1 < len(mapping.Content); index += 2 {
-		keyValue, aliased, errKey := yamlScalarValue(mapping.Content[index], nil)
-		if errKey != nil {
-			return nil, false, errKey
-		}
-		if keyValue == key && keyValue != "<<" {
-			return mapping.Content[index+1], aliased, nil
-		}
-	}
-	for index := 0; index+1 < len(mapping.Content); index += 2 {
-		keyValue, _, errKey := yamlScalarValue(mapping.Content[index], nil)
-		if errKey != nil {
-			return nil, false, errKey
-		}
-		if keyValue != "<<" {
-			continue
-		}
-		value, found, errLookup := yamlMergedMappingValue(mapping.Content[index+1], key, seen)
-		if errLookup != nil {
-			return nil, false, errLookup
-		}
-		if found {
-			return value, true, nil
-		}
-	}
-	return nil, false, nil
-}
-
-func yamlScalarValue(
-	node *yaml.Node,
-	seen map[*yaml.Node]struct{},
-) (string, bool, error) {
-	if node == nil {
-		return "", false, nil
-	}
-	if seen == nil {
-		seen = make(map[*yaml.Node]struct{})
-	}
-	if _, duplicate := seen[node]; duplicate {
-		return "", false, fmt.Errorf("config YAML contains a cyclic alias")
-	}
-	seen[node] = struct{}{}
-	defer delete(seen, node)
-	if node.Kind == yaml.AliasNode {
-		if node.Alias == nil {
-			return "", false, fmt.Errorf("config YAML contains an unresolved alias")
-		}
-		value, _, errResolve := yamlScalarValue(node.Alias, seen)
-		return value, true, errResolve
-	}
-	if node.Kind != yaml.ScalarNode {
-		return "", false, nil
-	}
-	return node.Value, false, nil
-}
-
-func yamlMergedMappingValue(
-	node *yaml.Node,
-	key string,
-	seen map[*yaml.Node]struct{},
-) (*yaml.Node, bool, error) {
-	if node == nil {
-		return nil, false, nil
-	}
-	if node.Kind == yaml.SequenceNode {
-		for _, child := range node.Content {
-			value, _, errLookup := yamlEffectiveMappingValue(child, key, seen)
-			if errLookup != nil {
-				return nil, false, errLookup
-			}
-			if value != nil {
-				return value, true, nil
-			}
-		}
-		return nil, false, nil
-	}
-	value, _, errLookup := yamlEffectiveMappingValue(node, key, seen)
-	return value, value != nil, errLookup
 }
 
 // ValidateConfigYAML validates a YAML config body without saving.
@@ -1004,17 +892,8 @@ func inferConfigValidationField(message string) string {
 }
 
 func (h *Handler) ValidateConfigYAML(c *gin.Context) {
-	body, err := readConfigYAMLBody(c)
-	if err != nil {
-		if errors.Is(err, errConfigYAMLBodyTooLarge) || managementBodyErrorStatus(
-			c, err,
-		) == http.StatusRequestEntityTooLarge {
-			rejectMutation(mutationRequestContext(c))
-			c.JSON(http.StatusRequestEntityTooLarge, gin.H{"error": "body_too_large", "message": err.Error()})
-			return
-		}
-		rejectMutation(mutationRequestContext(c))
-		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid_yaml", "message": "cannot read request body"})
+	body, ok := readConfigYAMLBody(c)
+	if !ok {
 		return
 	}
 	warnings, errValidate := h.previewConfigYAML(body)

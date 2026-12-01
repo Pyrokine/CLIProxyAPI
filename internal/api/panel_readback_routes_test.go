@@ -14,6 +14,7 @@ import (
 	"testing"
 
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/api/handlers/management"
+	"github.com/Pyrokine/CLIProxyAPI/v6/internal/buildinfo"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/managementasset"
 	"github.com/google/uuid"
 )
@@ -27,6 +28,9 @@ func (f managementPanelRoundTripper) RoundTrip(req *http.Request) (*http.Respons
 func TestManagementPanelReadbackRouteReconcilesNoPublication(t *testing.T) {
 	t.Setenv("MANAGEMENT_PASSWORD", "test-management-password")
 	t.Setenv("GITHUB_TOKEN", "")
+	previousVersion := buildinfo.Version
+	buildinfo.Version = "8.0.23-aug.7"
+	t.Cleanup(func() { buildinfo.Version = previousVersion })
 	dir := t.TempDir()
 	t.Setenv("MANAGEMENT_STATIC_PATH", dir)
 	const content = "fixture installed management panel"
@@ -42,11 +46,15 @@ func TestManagementPanelReadbackRouteReconcilesNoPublication(t *testing.T) {
 				downloads.Add(1)
 				return nil, fmt.Errorf("unexpected fixture host %q", req.URL.Hostname())
 			}
+			source, err := managementasset.ResolveReleasesURL("")
+			if err != nil || req.URL.Path != source.Path || req.URL.Query().Get("per_page") != "100" {
+				return nil, fmt.Errorf("unexpected release collection request: %s", req.URL)
+			}
 			releaseRequests.Add(1)
 			body := fmt.Sprintf(
-				`{"assets":[{"name":"management.html","browser_download_url":"https://`+
-					`assets.example/management.html","digest":`+
-					`%q}]}`,
+				`[{"tag_name":"v1.26.0-aug.7","assets":[{"name":"management.html","browser_download_url":`+
+					`"https://github.com/synthetic/panel/releases/download/v1.26.0-aug.7/management.html",`+
+					`"digest":%q}]}]`,
 				digest,
 			)
 			return &http.Response{

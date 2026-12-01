@@ -181,8 +181,8 @@ func TestFetchReleaseAssetUsesGitHubTokenOnlyForGitHubAPI(t *testing.T) {
 						},
 					),
 				}
-				if _, _, errFetch := fetchReleaseAsset(context.Background(), client, tt.url, ""); errFetch != nil {
-					t.Fatalf("fetchReleaseAsset() error = %v", errFetch)
+				if _, errFetch := fetchManagementRelease(context.Background(), client, tt.url, ""); errFetch != nil {
+					t.Fatalf("fetchManagementRelease() error = %v", errFetch)
 				}
 			},
 		)
@@ -230,7 +230,7 @@ func TestReleaseHTTPClientPreservesExplicitPrivateProxy(t *testing.T) {
 		t.Fatal(err)
 	}
 	const proxyURL = "http://127.0.0.1:12345"
-	client := NewReleaseHTTPClient(proxyURL, source)
+	client := newReleaseHTTPClient(proxyURL, source)
 	transport, ok := client.Transport.(*http.Transport)
 	if !ok || transport.Proxy == nil {
 		t.Fatalf("release transport = %T, want configured HTTP proxy", client.Transport)

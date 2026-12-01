@@ -84,7 +84,7 @@ func TestReadManagementHTMLStateUsesDiskAndTargetWithoutPublishing(t *testing.T)
 				if scenario.canceled {
 					cancel()
 				}
-				state, err := ReadManagementHTMLState(ctx, dir, "", "", scenario.version)
+				state, err := ReadManagementHTMLState(ctx, dir, "", managementTestRepository, scenario.version)
 				if scenario.wantError != "" {
 					if err == nil || !strings.Contains(
 						err.Error(), scenario.wantError,

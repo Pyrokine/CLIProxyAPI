@@ -19,7 +19,6 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -602,74 +601,6 @@ func (h *Handler) attachUpdateFailure(
 
 var validVersion = regexp.MustCompile(`^[a-zA-Z0-9._-]+$`)
 var validBuildVersion = regexp.MustCompile(`^[a-zA-Z0-9._-]+(?:\+[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)*)?$`)
-var comparableUpdateVersion = regexp.MustCompile(
-	`(?i)^v?([0-9]+)\.([0-9]+)\.([0-9]+)(?:-aug\.([0-9]+))?(?:\+[a-z0-9-]+(?:\.[a-z0-9-]+)*)?$`,
-)
-
-type parsedUpdateVersion struct {
-	major        uint64
-	minor        uint64
-	patch        uint64
-	augmented    bool
-	augmentation uint64
-}
-
-func compareUpdateVersions(left, right string) (int, bool) {
-	leftVersion, okLeft := parseUpdateVersion(left)
-	rightVersion, okRight := parseUpdateVersion(right)
-	if !okLeft || !okRight {
-		return 0, false
-	}
-	leftParts := [...]uint64{leftVersion.major, leftVersion.minor, leftVersion.patch}
-	rightParts := [...]uint64{rightVersion.major, rightVersion.minor, rightVersion.patch}
-	for i := range leftParts {
-		switch {
-		case leftParts[i] < rightParts[i]:
-			return -1, true
-		case leftParts[i] > rightParts[i]:
-			return 1, true
-		}
-	}
-	if leftVersion.augmented != rightVersion.augmented {
-		if leftVersion.augmented {
-			return 1, true
-		}
-		return -1, true
-	}
-	switch {
-	case leftVersion.augmentation < rightVersion.augmentation:
-		return -1, true
-	case leftVersion.augmentation > rightVersion.augmentation:
-		return 1, true
-	default:
-		return 0, true
-	}
-}
-
-func parseUpdateVersion(raw string) (parsedUpdateVersion, bool) {
-	matches := comparableUpdateVersion.FindStringSubmatch(strings.TrimSpace(raw))
-	if len(matches) != 5 {
-		return parsedUpdateVersion{}, false
-	}
-	var parts [4]uint64
-	for i := range parts {
-		if matches[i+1] == "" {
-			continue
-		}
-		part, err := strconv.ParseUint(matches[i+1], 10, 64)
-		if err != nil {
-			return parsedUpdateVersion{}, false
-		}
-		parts[i] = part
-	}
-	return parsedUpdateVersion{
-		major:        parts[0],
-		minor:        parts[1],
-		patch:        parts[2],
-		augmented:    matches[4] != "",
-		augmentation: parts[3],
-	}, true
-}
 
 func (h *Handler) fetchRelease(
 	ctx context.Context,
@@ -879,12 +810,12 @@ func (h *Handler) buildUpdateCompatibilityFromConfig(
 	compat := updateCompatibilityResponse{
 		CurrentVersion:          buildinfo.Version,
 		TargetVersion:           strings.TrimSpace(targetVersion),
-		MinPanelVersion:         minPanelVersion,
+		MinPanelVersion:         buildinfo.MinimumPanelVersion,
 		RequiresRestart:         true,
 		Compatible:              true,
 		SupportsClientAttemptID: true,
 	}
-	if order, ok := compareUpdateVersions(compat.TargetVersion, compat.CurrentVersion); ok && order < 0 {
+	if order, ok := buildinfo.CompareReleaseVersions(compat.TargetVersion, compat.CurrentVersion); ok && order < 0 {
 		compat.Compatible = false
 		compat.Warnings = append(
 			compat.Warnings,
@@ -1223,6 +1154,10 @@ func (h *Handler) PostPanelUpdate(c *gin.Context) {
 		c.Request.Context(), staticDir, proxyURL, panelRepo, version,
 	)
 	if errUpdate != nil {
+		if errors.Is(errUpdate, managementasset.ErrIncompatiblePanel) {
+			c.JSON(http.StatusConflict, gin.H{"error": "panel_incompatible", "message": errUpdate.Error()})
+			return
+		}
 		c.JSON(
 			http.StatusBadGateway,
 			gin.H{"error": "update_failed", "message": "Failed to update management panel"},

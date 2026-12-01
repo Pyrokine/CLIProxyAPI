@@ -2,10 +2,8 @@ package management
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"io"
-	"mime"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -13,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Pyrokine/CLIProxyAPI/v6/internal/buildinfo"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/config"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/managementasset"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/util"
@@ -27,21 +26,7 @@ const (
 	releasesMaxLimit     = 100
 )
 
-// gitHubRelease represents a single release from the GitHub API.
-type gitHubRelease struct {
-	TagName     string    `json:"tag_name"`
-	Name        string    `json:"name"`
-	Body        string    `json:"body"`
-	Draft       bool      `json:"draft"`
-	Prerelease  bool      `json:"prerelease"`
-	PublishedAt time.Time `json:"published_at"`
-	HTMLURL     string    `json:"html_url"`
-	Assets      []struct {
-		Name               string `json:"name"`
-		Size               int64  `json:"size"`
-		BrowserDownloadURL string `json:"browser_download_url"`
-	} `json:"assets"`
-}
+type gitHubRelease = managementasset.Release
 
 type releasesCacheEntry struct {
 	data      []gitHubRelease
@@ -80,12 +65,14 @@ func (h *Handler) GetReleases(c *gin.Context) {
 		panelRepo = cfg.RemoteManagement.PanelGitHubRepository
 	}
 	var releases []gitHubRelease
+	var panelSource *url.URL
 	if target == "panel" {
 		source, err := managementasset.ResolveReleasesURL(panelRepo)
 		if err != nil {
 			c.JSON(http.StatusBadGateway, gin.H{"error": "fetch_failed", "message": err.Error()})
 			return
 		}
+		panelSource = source
 		releases, err = h.fetchReleaseCollection(c, source, source.String(), force, proxyURL)
 		if err != nil {
 			c.JSON(
@@ -110,15 +97,22 @@ func (h *Handler) GetReleases(c *gin.Context) {
 	}
 	end := start + min(perPage, total-start)
 
-	c.JSON(
-		http.StatusOK, gin.H{
-			"releases": releases[start:end],
-			"total":    total,
-			"page":     page,
-			"per_page": perPage,
-			"target":   target,
-		},
-	)
+	response := gin.H{
+		"releases": releases[start:end],
+		"total":    total,
+		"page":     page,
+		"per_page": perPage,
+		"target":   target,
+	}
+	if panelSource != nil && managementasset.IsOfficialPanelSource(panelSource) {
+		response["compatible_release"] = nil
+		if release := managementasset.SelectCompatiblePanelRelease(
+			panelSource, releases, buildinfo.Version,
+		); release != nil {
+			response["compatible_release"] = gin.H{"tag_name": release.TagName, "published_at": release.PublishedAt}
+		}
+	}
+	c.JSON(http.StatusOK, response)
 }
 
 func cpaRepositoryFromConfig(cfg *config.Config) string {
@@ -160,33 +154,9 @@ func (h *Handler) fetchReleaseCollection(
 	}
 	cachedReleases.mu.RUnlock()
 
-	first := *source
-	query := first.Query()
-	query.Set("per_page", strconv.Itoa(releasesMaxLimit))
-	first.RawQuery = query.Encode()
-	requestURL := first.String()
-	client := managementasset.NewReleaseHTTPClient(proxyURL, source)
-	seen := make(map[string]struct{})
-	releases := make([]gitHubRelease, 0)
-	for requestURL != "" {
-		if _, duplicate := seen[requestURL]; duplicate {
-			return nil, fmt.Errorf("repeated releases continuation")
-		}
-		seen[requestURL] = struct{}{}
-		var headers http.Header
-		body, err := githubGet(c.Request.Context(), client, requestURL, &headers)
-		if err != nil {
-			return nil, err
-		}
-		var page []gitHubRelease
-		if err := json.Unmarshal(body, &page); err != nil {
-			return nil, fmt.Errorf("decode: %w", err)
-		}
-		releases = append(releases, page...)
-		requestURL, err = releasesNextURL(headers, requestURL, source)
-		if err != nil {
-			return nil, err
-		}
+	releases, err := managementasset.FetchReleaseCollection(c.Request.Context(), source, proxyURL)
+	if err != nil {
+		return nil, err
 	}
 
 	cachedReleases.mu.Lock()
@@ -196,57 +166,8 @@ func (h *Handler) fetchReleaseCollection(
 	return releases, nil
 }
 
-func releasesNextURL(headers http.Header, currentURL string, source *url.URL) (string, error) {
-	current, err := url.Parse(currentURL)
-	if err != nil {
-		return "", fmt.Errorf("invalid releases continuation")
-	}
-	next := ""
-	for _, line := range headers.Values("Link") {
-		for link := range strings.SplitSeq(line, ",") {
-			link = strings.TrimSpace(link)
-			end := strings.IndexByte(link, '>')
-			if !strings.HasPrefix(link, "<") || end < 1 {
-				return "", fmt.Errorf("invalid releases continuation")
-			}
-			_, parameters, err := mime.ParseMediaType("link" + link[end+1:])
-			if err != nil {
-				return "", fmt.Errorf("invalid releases continuation")
-			}
-			isNext := false
-			for relation := range strings.FieldsSeq(parameters["rel"]) {
-				isNext = isNext || strings.EqualFold(relation, "next")
-			}
-			if !isNext {
-				continue
-			}
-			if next != "" {
-				return "", fmt.Errorf("multiple releases continuations")
-			}
-			reference, err := url.Parse(link[1:end])
-			if err != nil {
-				return "", fmt.Errorf("invalid releases continuation")
-			}
-			candidate := current.ResolveReference(reference)
-			if !managementasset.AllowsReleaseOrigin(
-				source, candidate,
-			) || candidate.EscapedPath() != source.EscapedPath() {
-				return "", fmt.Errorf("invalid releases continuation")
-			}
-			query, err := url.ParseQuery(candidate.RawQuery)
-			if err != nil {
-				return "", fmt.Errorf("invalid releases continuation")
-			}
-			candidate.User = source.User
-			candidate.RawQuery = query.Encode()
-			next = candidate.String()
-		}
-	}
-	return next, nil
-}
-
 // githubGet performs a GET request to the GitHub API with standard headers (User-Agent, Accept, Authorization).
-func githubGet(ctx context.Context, client *http.Client, url string, responseHeaders ...*http.Header) ([]byte, error) {
+func githubGet(ctx context.Context, client *http.Client, url string) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return nil, err
@@ -263,9 +184,6 @@ func githubGet(ctx context.Context, client *http.Client, url string, responseHea
 		return nil, err
 	}
 	defer func() { _ = resp.Body.Close() }()
-	if len(responseHeaders) > 0 && responseHeaders[0] != nil {
-		*responseHeaders[0] = resp.Header.Clone()
-	}
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
 		return nil, fmt.Errorf("status %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))

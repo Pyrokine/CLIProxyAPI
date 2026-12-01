@@ -116,7 +116,7 @@ func TestCompareUpdateVersionsBuildMetadata(t *testing.T) {
 	} {
 		t.Run(
 			test.left+"/"+test.right, func(t *testing.T) {
-				order, canCompare := compareUpdateVersions(test.left, test.right)
+				order, canCompare := buildinfo.CompareReleaseVersions(test.left, test.right)
 				if order != test.order || canCompare != test.comparable {
 					t.Fatalf("comparison=(%d,%t), want (%d,%t)", order, canCompare, test.order, test.comparable)
 				}

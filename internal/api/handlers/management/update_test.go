@@ -108,7 +108,7 @@ func TestCompareUpdateVersions(t *testing.T) {
 	for _, test := range tests {
 		t.Run(
 			test.name, func(t *testing.T) {
-				gotOrder, gotComparable := compareUpdateVersions(test.left, test.right)
+				gotOrder, gotComparable := buildinfo.CompareReleaseVersions(test.left, test.right)
 				if gotComparable != test.wantComparable {
 					t.Fatalf("comparable = %t, want %t", gotComparable, test.wantComparable)
 				}
