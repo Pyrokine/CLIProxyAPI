@@ -204,7 +204,9 @@ func TestGetUsageEventsSpeedFilterAndExport(t *testing.T) {
 									}
 									for i, index := range indices {
 										got, want := payload.Events[i], seeds[index]
-										if got.RequestID != want.detail.RequestID || got.Speed != want.speed || got.Failed != want.detail.Failed || got.Completed {
+										if got.RequestID != want.detail.RequestID || got.Speed != want.speed ||
+											got.Failed != want.detail.Failed ||
+											got.Completed {
 											t.Fatalf(
 												"event=%+v want request=%s speed=%s failed=%t", got,
 												want.detail.RequestID, want.speed, want.detail.Failed,
@@ -257,10 +259,12 @@ func TestGetUsageEventsSpeedFilterAndExport(t *testing.T) {
 				); err != nil || response.Code != http.StatusOK {
 					t.Fatalf("detail export status=%d body=%s error=%v", response.Code, response.Body.String(), err)
 				}
-				if exported.Total != 3 || len(exported.Events) != 1 || exported.Events[0].RequestID != seeds[11].detail.RequestID ||
-					exported.Events[0].Speed != "fast" || !strings.HasPrefix(
-					exported.Events[0].ImportData, "usage-event-v1:",
-				) {
+				if exported.Total != 3 || len(exported.Events) != 1 ||
+					exported.Events[0].RequestID != seeds[11].detail.RequestID ||
+					exported.Events[0].Speed != "fast" ||
+					!strings.HasPrefix(
+						exported.Events[0].ImportData, "usage-event-v1:",
+					) {
 					t.Fatalf("detail export=%s", response.Body.String())
 				}
 				if backend == "sqlite" {
@@ -283,7 +287,8 @@ func TestGetUsageEventsSpeedFilterAndExport(t *testing.T) {
 						}
 						for _, event := range events {
 							got = append(got, event.RequestID)
-							if actual, _ := usage.ObservedRequestSpeed(&event); speed != "" && actual != strings.ToLower(speed) {
+							if actual, _ := usage.ObservedRequestSpeed(&event); speed != "" &&
+								actual != strings.ToLower(speed) {
 								t.Fatalf("backup contains actual speed %s", actual)
 							}
 						}

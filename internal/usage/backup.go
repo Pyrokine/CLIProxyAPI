@@ -87,6 +87,8 @@ type usageBackupEvent struct {
 	ReasoningEffort        string                     `json:"reasoning_effort,omitempty"`
 	ServiceTier            string                     `json:"service_tier,omitempty"`
 	RequestServiceTier     string                     `json:"request_service_tier,omitempty"`
+	RequestedServiceTier   string                     `json:"requested_service_tier,omitempty"`
+	SentServiceTier        string                     `json:"sent_service_tier,omitempty"`
 	ResponseServiceTier    string                     `json:"response_service_tier,omitempty"`
 	RequestSpeed           string                     `json:"request_speed,omitempty"`
 	ResponseSpeed          string                     `json:"response_speed,omitempty"`
@@ -441,6 +443,11 @@ func usageBackupEventFromFlatDetail(detail FlatDetail, identity string) usageBac
 		tokenBreakdown = &breakdown
 		accountingVersion = coreusage.TokenAccountingSchemaVersion
 	}
+	serviceTier, requestTier := detail.ServiceTier, detail.RequestServiceTier
+	if detail.RequestedServiceTier != "" {
+		serviceTier, _ = projectRequestServiceTiers(serviceTier, requestTier, detail.RequestedServiceTier)
+		requestTier = ""
+	}
 	return usageBackupEvent{
 		Fingerprint:            hex.EncodeToString(fingerprint[:]),
 		Timestamp:              detail.Timestamp,
@@ -470,8 +477,10 @@ func usageBackupEventFromFlatDetail(detail FlatDetail, identity string) usageBac
 		MetadataRecorded:       detail.MetadataRecorded,
 		MetadataTruncated:      detail.MetadataTruncated,
 		ReasoningEffort:        detail.ReasoningEffort,
-		ServiceTier:            detail.ServiceTier,
-		RequestServiceTier:     detail.RequestServiceTier,
+		ServiceTier:            serviceTier,
+		RequestServiceTier:     requestTier,
+		RequestedServiceTier:   detail.RequestedServiceTier,
+		SentServiceTier:        detail.SentServiceTier,
 		ResponseServiceTier:    detail.ResponseServiceTier,
 		ClientModel:            detail.ClientModel,
 		UpstreamURL:            util.SanitizeUpstreamURL(detail.UpstreamURL),
@@ -531,7 +540,7 @@ func (event usageBackupEvent) flatDetail(rawAPIKey string) (FlatDetail, error) {
 	if event.LatencyMs != nil {
 		latencyMs = *event.LatencyMs
 	}
-	return FlatDetail{
+	detail := FlatDetail{
 		Timestamp:              event.Timestamp,
 		Model:                  event.Model,
 		Source:                 event.Source,
@@ -562,6 +571,8 @@ func (event usageBackupEvent) flatDetail(rawAPIKey string) (FlatDetail, error) {
 		ReasoningEffort:        event.ReasoningEffort,
 		ServiceTier:            event.ServiceTier,
 		RequestServiceTier:     event.RequestServiceTier,
+		RequestedServiceTier:   event.RequestedServiceTier,
+		SentServiceTier:        event.SentServiceTier,
 		ResponseServiceTier:    event.ResponseServiceTier,
 		ClientModel:            event.ClientModel,
 		UpstreamURL:            util.SanitizeUpstreamURL(event.UpstreamURL),
@@ -595,7 +606,11 @@ func (event usageBackupEvent) flatDetail(rawAPIKey string) (FlatDetail, error) {
 		Cost:               float64(event.CostMicro) / costMicroPerUSD,
 		costMicro:          event.CostMicro,
 		costTrusted:        true,
-	}, nil
+	}
+	if detail.RequestedServiceTier != "" {
+		normalizeFlatDetailServiceTiers(&detail)
+	}
+	return detail, nil
 }
 
 // PrepareUsageEventExport seals canonical events before their display fields are masked.

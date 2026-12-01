@@ -49,11 +49,10 @@ func TestConditionalPriceValidationAndDeepCopy(t *testing.T) {
 	price := Price{
 		Prompt: 2, Completion: 10, RequestScoped: true, ConditionalRates: []ConditionalRate{
 			{
-				ID: "long", MinInputTokens: &minimum, RateOverrides: RateOverrides{
-					Prompt: new(4.0), Completion: new(15.0), CacheWrite30m: new(5.0), CacheWrite12h: new(10.0),
-				},
+				ID: "long", MinInputTokens: &minimum,
+				Prompt: new(4.0), Completion: new(15.0), CacheWrite30m: new(5.0), CacheWrite12h: new(10.0),
 			},
-		}, ModalityRates: []ModalityRate{{Modality: "text", RateOverrides: RateOverrides{Prompt: new(0.0)}}},
+		}, ModalityRates: []ModalityRate{{Modality: "text", Prompt: new(0.0)}},
 		ChargeRates: []ChargeRate{{Kind: "web_fetch", Unit: "request", Price: 0, PerUnits: 1}},
 	}
 	if err := price.validate(); err != nil {
@@ -63,7 +62,8 @@ func TestConditionalPriceValidationAndDeepCopy(t *testing.T) {
 	*cloned.ConditionalRates[0].Prompt = 99
 	*cloned.ConditionalRates[0].MinInputTokens = 1
 	*cloned.ModalityRates[0].Prompt = 99
-	if *price.ConditionalRates[0].Prompt != 4 || *price.ConditionalRates[0].MinInputTokens != 272001 || *price.ModalityRates[0].Prompt != 0 {
+	if *price.ConditionalRates[0].Prompt != 4 || *price.ConditionalRates[0].MinInputTokens != 272001 ||
+		*price.ModalityRates[0].Prompt != 0 {
 		t.Fatal("conditional clone shares pointers")
 	}
 	for name, mutate := range map[string]func(*Price){
@@ -78,13 +78,17 @@ func TestConditionalPriceValidationAndDeepCopy(t *testing.T) {
 			}
 		},
 		"unscoped multiplier": func(p *Price) { p.ConditionalRates = []ConditionalRate{{Multiplier: new(1.1)}} },
-		"mixed multiplier":    func(p *Price) { p.ConditionalRates[0].Region = "us"; p.ConditionalRates[0].Multiplier = new(1.1) },
+		"mixed multiplier": func(
+			p *Price,
+		) {
+			p.ConditionalRates[0].Region = "us"
+			p.ConditionalRates[0].Multiplier = new(1.1)
+		},
 		"conflicting unknown": func(p *Price) { p.ConditionalRates[0].UnpricedBuckets = []string{"prompt"} },
 		"overlapping rates": func(p *Price) {
 			p.ConditionalRates = append(
 				p.ConditionalRates, ConditionalRate{
-					ID: "duplicate-rate", MinInputTokens: new(int64(272001)),
-					RateOverrides: RateOverrides{Prompt: new(5.0)},
+					ID: "duplicate-rate", MinInputTokens: new(int64(272001)), Prompt: new(5.0),
 				},
 			)
 		},
@@ -106,7 +110,8 @@ func TestConditionalPriceValidationAndDeepCopy(t *testing.T) {
 func TestChargeSpeedNormalizationAndValidation(t *testing.T) {
 	var price Price
 	if err := json.Unmarshal(
-		[]byte(`{"charge_rates":[{"kind":"image","unit":"image","price":0,"per_units":1},{"kind":"image","unit":"image","price":0.5,"per_units":1,"speed":" BATCH "}]}`),
+		[]byte((`{"charge_rates":[{"kind":"image","unit":"image","price":0,"per_units":1},{"kind":"image",` +
+			`"unit":"image","price":0.5,"per_units":1,"speed":" BATCH "}]}`)),
 		&price,
 	); err != nil {
 		t.Fatal(err)

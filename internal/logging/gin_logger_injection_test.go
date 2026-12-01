@@ -96,3 +96,74 @@ func TestGinLogrusLoggerEscapesUntrustedFields(t *testing.T) {
 		)
 	}
 }
+
+func TestGinLogrusLoggerMasksDeletedAPIKey(t *testing.T) {
+	logger := log.StandardLogger()
+	previousOutput := logger.Out
+	t.Cleanup(func() { logger.SetOutput(previousOutput) })
+	var output bytes.Buffer
+	logger.SetOutput(&output)
+	gin.SetMode(gin.TestMode)
+	engine := gin.New()
+	engine.Use(GinLogrusLogger())
+	const fixture = "fixture-credential-value"
+	engine.DELETE(
+		"/v0/management/api-keys", func(c *gin.Context) {
+			if c.Query("value") != fixture {
+				t.Fatal("access logging changed the deletion input")
+			}
+			c.Status(http.StatusNoContent)
+		},
+	)
+	engine.ServeHTTP(
+		httptest.NewRecorder(), httptest.NewRequest(
+			http.MethodDelete, "/v0/management/api-keys?value="+fixture+"&mode=visible", nil,
+		),
+	)
+	if line := output.String(); strings.Contains(line, fixture) || !strings.Contains(line, "mode=visible") {
+		t.Fatal("access log omitted the ordinary query or exposed the deleted credential")
+	}
+}
+
+func TestGinLogrusLoggerOmitsSIWCQueries(t *testing.T) {
+	logger := log.StandardLogger()
+	previousOutput, previousFormatter, previousLevel := logger.Out, logger.Formatter, logger.GetLevel()
+	t.Cleanup(
+		func() {
+			logger.SetOutput(previousOutput)
+			logger.SetFormatter(previousFormatter)
+			logger.SetLevel(previousLevel)
+		},
+	)
+	logger.SetFormatter(&LogFormatter{})
+	logger.SetLevel(log.InfoLevel)
+	var output bytes.Buffer
+	logger.SetOutput(&output)
+	gin.SetMode(gin.TestMode)
+
+	engine := gin.New()
+	engine.Use(GinLogrusLogger())
+	for _, route := range []struct{ method, path string }{
+		{http.MethodPost, "/v0/management/oauth/siwc/bind"},
+		{http.MethodGet, "/v0/management/oauth/siwc/status"},
+		{http.MethodPost, "/v0/management/oauth/siwc/callback"},
+	} {
+		engine.Handle(
+			route.method, route.path, func(c *gin.Context) {
+				if c.Query("client_id") != "synthetic-client" || GetGinRequestID(c) == "" {
+					t.Fatal("access logging changed the request query or lost the request ID")
+				}
+				c.Status(http.StatusNoContent)
+			},
+		)
+		output.Reset()
+		recorder := httptest.NewRecorder()
+		query := "?state=synthetic-state&code=synthetic-code&client_id=synthetic-client&name=synthetic-account"
+		engine.ServeHTTP(recorder, httptest.NewRequest(route.method, route.path+query, nil))
+		line := output.String()
+		if recorder.Code != http.StatusNoContent || !strings.Contains(line, strconv.Quote(route.path)) ||
+			strings.Contains(line, "synthetic-") || strings.Count(line, "\n") != 1 {
+			t.Fatalf("unexpected access log for %s: %q", route.path, line)
+		}
+	}
+}

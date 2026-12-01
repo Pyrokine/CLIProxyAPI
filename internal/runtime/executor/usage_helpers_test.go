@@ -523,6 +523,143 @@ func TestPluginExecutorStreamUsageKeepsTopLevelResponsesTokens(t *testing.T) {
 	}
 }
 
+func TestPluginExecutorStreamUsageInteractionsMergesPartialReports(t *testing.T) {
+	initial := (`data: {"interaction":{"service_tier":"flex","usage":{"input_tokens":100,"cache_read_tokens":20,` +
+		`"total_tokens":100}}}`)
+	output := `{"usage":{"output_tokens":30,"reasoning_tokens":10}}`
+	for _, protocol := range []string{"interactions", "interactions-response"} {
+		t.Run(
+			protocol, func(t *testing.T) {
+				for _, tc := range []struct {
+					name         string
+					frames       []string
+					tokens       [5]int64
+					quality      usage.TokenAccountingQuality
+					promptLength int64
+				}{
+					{
+						name: "split reports", frames: []string{initial, output, output, `{"usage":{}}`},
+						tokens: [5]int64{100, 20, 30, 10, 140}, quality: usage.TokenAccountingQualityComplete,
+					},
+					{
+						name: "explicit zeros", frames: []string{
+							initial, output,
+							`{"usage":{"cache_read_tokens":0,"output_tokens":0,"reasoning_tokens":0}}`,
+						},
+						tokens: [5]int64{100, 0, 0, 0, 100}, quality: usage.TokenAccountingQualityComplete,
+					},
+					{
+						name: "aggregate cache cannot replace observed reads", frames: []string{
+							initial, output,
+							`{"usage":{"total_cached_tokens":25}}`,
+						},
+						tokens: [5]int64{100, 20, 30, 10, 140}, quality: usage.TokenAccountingQualityComplete,
+					},
+					{
+						name: "reported total with cache-only update", frames: []string{
+							initial, output,
+							`{"usage":{"total_tokens":150}}`, `{"usage":{"cache_read_tokens":0}}`,
+						},
+						tokens: [5]int64{100, 0, 30, 10, 150}, quality: usage.TokenAccountingQualityInconsistent,
+					},
+					{
+						name: "reported zero total", frames: []string{initial, output, `{"usage":{"total_tokens":0}}`},
+						tokens: [5]int64{100, 20, 30, 10, 0}, quality: usage.TokenAccountingQualityInconsistent,
+					},
+					{
+						name:   "overflowing frame leaves prior usage intact",
+						frames: []string{initial, output, `{"usage":{"output_tokens":9223372036854775807}}`},
+						tokens: [5]int64{100, 20, 30, 10, 140}, quality: usage.TokenAccountingQualityComplete,
+					},
+					{
+						name: "separate tool input and output", frames: []string{
+							(`{"service_tier":"flex","usageMetadata":{"promptTokenCount":100,` +
+								`"cachedContentTokenCount":20,`) +
+								(`"promptTokensDetails":[{"modality":"TEXT","tokenCount":100}],` +
+									`"cacheTokensDetails":[{"modality":"TEXT","tokenCount":20}]}}`),
+							(`{"usageMetadata":{"toolUsePromptTokenCount":3,"toolUsePromptTokensDetails":[{` +
+								`"modality":"TEXT","tokenCount":3}]}}`),
+							`{"usageMetadata":{"candidatesTokenCount":30,"thoughtsTokenCount":10,` +
+								`"candidatesTokensDetails":[{"modality":"TEXT","tokenCount":30}]}}`,
+						},
+						tokens: [5]int64{103, 20, 30, 10, 143}, quality: usage.TokenAccountingQualityComplete,
+						promptLength: 100,
+					},
+				} {
+					t.Run(
+						tc.name, func(t *testing.T) {
+							buffer := NewPluginExecutorStreamUsage(protocol)
+							for _, frame := range tc.frames {
+								buffer.ObserveLine([]byte(frame))
+							}
+							detail, ok := buffer.Detail()
+							counts := [5]int64{
+								detail.InputTokens, detail.CacheReadTokens, detail.OutputTokens,
+								detail.ReasoningTokens, detail.TotalTokens,
+							}
+							if !ok || counts != tc.tokens || !detail.CacheReadReported ||
+								detail.ResponseServiceTier != "flex" {
+								t.Fatalf(
+									"detail = %+v, found = %v, want counts %v and reported cache and tier", detail, ok,
+									tc.tokens,
+								)
+							}
+							breakdown := detail.TokenBreakdown
+							if !breakdown.Valid() || breakdown.Quality != tc.quality ||
+								breakdown.TotalTokens != tc.tokens[4] {
+								t.Fatalf(
+									"breakdown = %+v, want quality %s and total %d", breakdown, tc.quality,
+									tc.tokens[4],
+								)
+							}
+							if tc.quality == usage.TokenAccountingQualityComplete &&
+								(breakdown.Input.UncachedTokens != tc.tokens[0]-tc.tokens[1] ||
+									breakdown.Input.CacheReadTokens != tc.tokens[1] ||
+									breakdown.Output.NonReasoningTokens != tc.tokens[2] ||
+									breakdown.Output.ReasoningTokens != tc.tokens[3]) {
+								t.Fatalf(
+									"breakdown = %+v, want disjoint cache, ordinary output and reasoning buckets",
+									breakdown,
+								)
+							}
+							if tc.promptLength != 0 {
+								metadata := detail.BillingMetadata
+								if metadata == nil || metadata.ContextInputTokens == nil ||
+									*metadata.ContextInputTokens != tc.promptLength {
+									t.Fatalf(
+										"billing metadata = %+v, want prompt length %d independent of tool input",
+										metadata, tc.promptLength,
+									)
+								}
+								want := []usage.ModalityTokenUsage{
+									{Category: "uncached_input", Modality: "text", Tokens: 83},
+									{Category: "cache_read", Modality: "text", Tokens: 20},
+									{Category: "output", Modality: "text", Tokens: 30},
+								}
+								if !reflect.DeepEqual(metadata.Modalities, want) {
+									t.Fatalf("observed modality quantities = %+v, want %+v", metadata.Modalities, want)
+								}
+							}
+						},
+					)
+				}
+			},
+		)
+	}
+}
+
+func TestPluginExecutorStreamUsageInteractionsWithoutUsage(t *testing.T) {
+	buffer := NewPluginExecutorStreamUsage("interactions")
+	for _, frame := range []string{
+		`{"delta":"output"}`, `{"usage":{}}`, `{"usage":{"input_tokens":null}}`, `data: [DONE]`,
+	} {
+		buffer.ObserveLine([]byte(frame))
+	}
+	if detail, found := buffer.Detail(); found {
+		t.Fatalf("detail = %+v, want no usage", detail)
+	}
+}
+
 func TestPluginExecutorUsageReporterAttributesSelectedAuthOnce(t *testing.T) {
 	plugin := &captureUsagePlugin{records: make(chan usage.Record, 2)}
 	registerTestUsagePlugin(t, plugin)
@@ -592,6 +729,40 @@ func TestPluginExecutorUsageReporterPreservesPartialStreamUsageOnFailure(t *test
 		}
 	case <-time.After(time.Second):
 		t.Fatal("timed out waiting for failed stream usage record")
+	}
+}
+
+func TestPluginExecutorUsageReporterPublishesMergedInteractionsOnFailure(t *testing.T) {
+	plugin := &captureUsagePlugin{records: make(chan usage.Record, 1)}
+	registerTestUsagePlugin(t, plugin)
+	ctx := context.Background()
+	reporter := NewPluginExecutorUsageReporter(
+		ctx, testUsageExecutor{}, "interactions-test", &cliproxyauth.Auth{ID: "interactions-fixture"},
+	)
+	reporter.MarkStream()
+	buffer := NewPluginExecutorStreamUsage("interactions-response")
+	buffer.ObserveLine([]byte(`{"usage":{"input_tokens":100,"cache_read_tokens":20,"cache_write_tokens":5}}`))
+	buffer.ObserveLine([]byte(`{"usage":{"output_tokens":30,"reasoning_tokens":10}}`))
+	detail, found := buffer.Detail()
+	if !found {
+		t.Fatal("expected observed usage before failure")
+	}
+	reporter.PublishFailureWithDetail(ctx, detail, errors.New("stream interrupted"))
+	select {
+	case record := <-plugin.records:
+		got := record.Detail
+		if !record.Failed || record.Completed || !record.Stream || record.Fail.Body != "stream interrupted" ||
+			got.InputTokens != 100 || got.CacheReadTokens != 20 || got.CacheCreationTokens != 5 ||
+			got.CacheWriteReported == nil || !*got.CacheWriteReported ||
+			got.OutputTokens != 30 || got.ReasoningTokens != 10 || got.TotalTokens != 140 ||
+			!got.TokenBreakdown.Valid() || got.TokenBreakdown.Input.UncachedTokens != 75 {
+			t.Fatalf("record = %+v, want failed stream with merged usage and separate cache reads and writes", record)
+		}
+		if metadata := got.BillingMetadata; metadata != nil && (metadata.ChargesReported || len(metadata.Charges) > 0) {
+			t.Fatalf("partial token observation produced charges: %+v", metadata)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for failed Interactions usage record")
 	}
 }
 
@@ -1025,6 +1196,31 @@ func TestParseOpenAIUsageSkipsInvalidTokenAliases(t *testing.T) {
 	}
 	if detail.ResponseServiceTier != "" {
 		t.Fatalf("response tier = %q, want empty", detail.ResponseServiceTier)
+	}
+}
+
+func TestOpenAIUsageReasoningPrefersValidNestedCounters(t *testing.T) {
+	for _, tc := range []struct {
+		fields string
+		want   int64
+	}{
+		{`"reasoning_tokens":3`, 3},
+		{`"reasoning_tokens":3,"output_tokens_details":{"reasoning_tokens":0}`, 0},
+		{`"reasoning_tokens":3,"output_tokens_details":{"reasoning_tokens":"invalid"}`, 3},
+		{`"reasoning_tokens":-1`, 0},
+	} {
+		payload := []byte(`{"usage":{"input_tokens":6,"output_tokens":5,"total_tokens":11,` + tc.fields + `}}`)
+		var observed streamUsageBuffer
+		observed.observeOpenAIStream(payload)
+		streamed, ok := observed.detailValue()
+		for _, detail := range []usage.Detail{parseOpenAIUsage(payload), streamed} {
+			if !ok || detail.ReasoningTokens != tc.want || detail.InputTokens != 6 || detail.OutputTokens != 5 ||
+				detail.TotalTokens != 11 {
+				t.Fatalf(
+					"%s: usage=%+v observed=%v, want reasoning=%d and unchanged totals", tc.fields, detail, ok, tc.want,
+				)
+			}
+		}
 	}
 }
 

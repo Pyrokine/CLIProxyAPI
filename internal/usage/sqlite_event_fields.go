@@ -139,7 +139,9 @@ func (p *Persister) checkEventFieldsUpgradeCapacity() error {
 	reserve := min(maximum/100, int64(64<<20))
 	if size >= maximum-reserve {
 		return fmt.Errorf(
-			"structured storage upgrade paused to reserve capacity for live usage: database and sidecars use %d bytes of %d bytes, reserve %d bytes; increase the size limit or free capacity, then restart to resume",
+			("structured storage upgrade paused to reserve capacity for live usage: database and sidecars use %d " +
+				"bytes of %d bytes, reserve %d bytes; increase the size limit or free capacity, then restart to " +
+				"resume"),
 			size, maximum, reserve,
 		)
 	}
@@ -186,7 +188,8 @@ func eventFieldsColumns() []string {
 }
 
 func eventMetadataValueSQL(prefix, field string) string {
-	return "CASE WHEN json_valid(" + prefix + "metadata) THEN json_extract(" + prefix + "metadata,'$." + field + "') END"
+	return "CASE WHEN json_valid(" +
+		prefix + "metadata) THEN json_extract(" + prefix + "metadata,'$." + field + "') END"
 }
 
 func eventFieldsSelectSQL(prefix string) string {
@@ -199,7 +202,8 @@ func eventFieldsSelectSQL(prefix string) string {
 	}
 	values = append(
 		values,
-		"CASE WHEN "+prefix+"metadata IS NULL OR "+prefix+"metadata='' THEN 0 WHEN json_valid("+prefix+"metadata) THEN 1 ELSE -1 END AS metadata_state",
+		"CASE WHEN "+prefix+"metadata IS NULL OR "+
+			prefix+"metadata='' THEN 0 WHEN json_valid("+prefix+"metadata) THEN 1 ELSE -1 END AS metadata_state",
 		strings.ReplaceAll(observedRequestSpeedSQL(), "events.", prefix)+" AS observed_speed",
 		eventPricingMetadataSQL(prefix)+" AS pricing_metadata",
 	)
@@ -212,13 +216,15 @@ const pricingMetadataProjectionPrefix = `{"_pricing_projection":2`
 func eventPricingMetadataSQL(prefix string) string {
 	metadata := prefix + "metadata"
 	return "CASE WHEN json_valid(" + metadata + ") THEN CASE WHEN json_type(" + metadata + ")='object' THEN " +
-		"(SELECT '" + pricingMetadataProjectionPrefix + "' || CASE WHEN projected='{}' THEN '}' ELSE ',' || substr(projected,2) END " +
+		"(SELECT '" + pricingMetadataProjectionPrefix +
+		"' || CASE WHEN projected='{}' THEN '}' ELSE ',' || substr(projected,2) END " +
 		"FROM (SELECT json_group_object(key,json(CASE type WHEN 'text' THEN json_quote(value) " +
 		"WHEN 'true' THEN 'true' WHEN 'false' THEN 'false' WHEN 'null' THEN 'null' " +
 		"ELSE value END)) AS projected FROM (SELECT key,type,value FROM json_each(" + metadata + ") " +
 		"WHERE lower(key) IN ('accounting_version','token_breakdown','request_speed','response_speed'," +
 		"'response_service_tier','executor_type','billing_metadata','cache_read_reported','cache_write_reported'," +
-		"'pricing_receipt_v2') OR key GLOB '*[^ -~]*' ORDER BY id))) ELSE " + metadata + " END ELSE " + metadata + " END"
+		"'pricing_receipt_v2') OR key GLOB '*[^ -~]*' ORDER BY id))) ELSE " +
+		metadata + " END ELSE " + metadata + " END"
 }
 
 // Old projections lack billing evidence; read their canonical metadata only within the selected page.
@@ -238,7 +244,7 @@ func ensureEventFields(ctx context.Context, db *sql.DB) error {
 	var version string
 	if err := tx.QueryRowContext(
 		ctx, "SELECT value FROM meta WHERE key=?", eventFieldsVersionKey,
-	).Scan(&version); err != nil && err != sql.ErrNoRows {
+	).Scan(&version); err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return err
 	}
 	if version != "" && version != eventFieldsVersion {
@@ -340,7 +346,8 @@ func ensureEventFields(ctx context.Context, db *sql.DB) error {
 	}
 	if _, err := tx.ExecContext(
 		ctx,
-		"INSERT OR IGNORE INTO meta(key,value) SELECT ?,CASE WHEN EXISTS(SELECT 1 FROM events LIMIT 1) THEN '' ELSE 'complete' END",
+		("INSERT OR IGNORE INTO meta(key,value) SELECT ?,CASE WHEN EXISTS(SELECT 1 FROM events LIMIT 1) THEN '' " +
+			"ELSE 'complete' END"),
 		eventFieldsCursorKey,
 	); err != nil {
 		return err
@@ -401,7 +408,7 @@ func (s *sqliteStore) backfillEventFieldsPage(ctx context.Context) (bool, error)
 		status.StartedAt = costTaskNow()
 	}
 	where := ""
-	args := []any{}
+	var args []any
 	if cursor != "" {
 		id, err := strconv.ParseInt(cursor, 10, 64)
 		if err != nil {
@@ -441,7 +448,8 @@ func (s *sqliteStore) backfillEventFieldsPage(ctx context.Context) (bool, error)
 		}
 		if _, err := tx.ExecContext(
 			ctx, "INSERT INTO event_fields("+strings.Join(eventFieldsColumns(), ",")+") SELECT "+
-				eventFieldsSelectSQL("events.")+" FROM events WHERE id>=? AND id<=? AND NOT EXISTS(SELECT 1 FROM event_fields WHERE id=events.id)",
+				eventFieldsSelectSQL("events.")+
+				" FROM events WHERE id>=? AND id<=? AND NOT EXISTS(SELECT 1 FROM event_fields WHERE id=events.id)",
 			ids[0], ids[len(ids)-1],
 		); err != nil {
 			return false, fmt.Errorf("backfill event fields: %w", err)

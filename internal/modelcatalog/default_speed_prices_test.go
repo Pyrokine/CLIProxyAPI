@@ -76,11 +76,13 @@ func TestDefaultUltrafastRatesUseStandardPrices(t *testing.T) {
 	}
 	for model, price := range prices {
 		for _, rule := range price.SpeedRates {
-			if rule.Speed == "ultrafast" && (rule.Multiplier == 3 || rule.EffectiveUntil != "" || rule.EffectiveFrom != "2026-11-18T00:00:00Z") {
+			if rule.Speed == "ultrafast" &&
+				(rule.Multiplier == 3 || rule.EffectiveUntil != "" || rule.EffectiveFrom != "2026-11-18T00:00:00Z") {
 				t.Errorf("default ultrafast %q retains a promotional segment: %+v", model, rule)
 			}
 			if rule.Provider == "codex" {
-				if rule.Source != "https://learn.chatgpt.com/docs/pricing" || rule.Speed == "flex" || rule.Speed == "batch" {
+				if rule.Source != "https://learn.chatgpt.com/docs/pricing" || rule.Speed == "flex" ||
+					rule.Speed == "batch" {
 					t.Errorf("default Codex rule %q lacks a published Codex basis: %+v", model, rule)
 				}
 			}
@@ -109,10 +111,12 @@ func TestDefaultFastReferencesIncludeAllSupportedBasePrices(t *testing.T) {
 		"gpt-4o": {2.5, 10, 1.25}, "gpt-4o-mini": {0.15, 0.6, 0.075}, "o3": {2, 8, 0.5},
 	} {
 		price, found := prices[model]
-		if !found || price.Prompt != rates[0] || price.Completion != rates[1] || price.CacheRead == nil || *price.CacheRead != rates[2] {
+		if !found || price.Prompt != rates[0] || price.Completion != rates[1] || price.CacheRead == nil ||
+			*price.CacheRead != rates[2] {
 			t.Errorf("default price %q = %+v, want input/output/cache-read %v", model, price, rates)
 		}
-		if price.EffectiveStatus() != PriceStatusPartial || price.CacheWrite != nil || price.CacheWrite5m != nil || price.CacheWrite1h != nil {
+		if price.EffectiveStatus() != PriceStatusPartial || price.CacheWrite != nil || price.CacheWrite5m != nil ||
+			price.CacheWrite1h != nil {
 			t.Errorf("default price %q must retain unknown cache-write coverage: %+v", model, price)
 		}
 	}

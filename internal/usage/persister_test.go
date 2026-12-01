@@ -1418,7 +1418,9 @@ func TestCostRecalculationStatusPreservesPersistedCompletionTime(t *testing.T) {
 		}
 		p.restoreCostRecalculation(t.Context())
 		status := p.RecalculateCostsStatus()
-		if status.Status != "ok" || status.Running || status.Percent != 100 || status.StartedAt != task.StartedAt || status.UpdatedAt != task.UpdatedAt || status.CompletedAt != completedAt {
+		if status.Status != "ok" || status.Running || status.Percent != 100 || status.StartedAt != task.StartedAt ||
+			status.UpdatedAt != task.UpdatedAt ||
+			status.CompletedAt != completedAt {
 			t.Fatalf("persisted status=%+v", status)
 		}
 		data, err := json.Marshal(status)

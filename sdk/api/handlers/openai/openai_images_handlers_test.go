@@ -633,6 +633,71 @@ func TestImagesGenerationsPreservesCustomXAIPrefix(t *testing.T) {
 	}
 }
 
+func TestImagesGenerationsHonorsXAIAliasesWithForcePrefix(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	const model = xaiImages20Model
+	const client = "fixture-image-client"
+	for _, tc := range []struct {
+		name, requested, registered, prefix, blocked string
+		status                                       int
+	}{
+		{"xai alias", "XAI/" + model, model, "", "", http.StatusOK},
+		{"x-ai alias", "x-ai/" + model, model, "", "", http.StatusOK},
+		{"grok alias", "grok/" + model, model, "", "", http.StatusOK},
+		{"registered prefix", "TeamA/" + model, "TeamA/" + model, "TeamA", "", http.StatusOK},
+		{"alias without bare registration", "xai/" + model, "TeamA/" + model, "TeamA", "", http.StatusBadRequest},
+		{"unknown custom prefix", "Other/" + model, model, "", "", http.StatusBadRequest},
+		{"blocked canonical model", "grok/" + model, model, "", model, http.StatusForbidden},
+	} {
+		t.Run(
+			tc.name, func(t *testing.T) {
+				cfg := &internalconfig.Config{ForceModelPrefix: true}
+				if tc.blocked != "" {
+					cfg.APIKeyRules = map[string]internalconfig.APIKeyRule{
+						client: {BlockedModels: []string{tc.blocked}},
+					}
+				}
+				capture := &imageCaptureExecutor{}
+				manager := coreauth.NewManager(nil, nil, nil)
+				manager.SetHomeClientProvider(func() coreauth.HomeClient { return nil })
+				manager.SetConfig(cfg)
+				manager.RegisterExecutor(&xaiImageCaptureExecutor{imageCaptureExecutor: capture})
+				auth := &coreauth.Auth{ID: t.Name(), Provider: "xai", Prefix: tc.prefix, Status: coreauth.StatusActive}
+				if _, err := manager.Register(coreauth.WithSkipPersist(t.Context()), auth); err != nil {
+					t.Fatal(err)
+				}
+				models := registry.GetGlobalRegistry()
+				models.RegisterClient(auth.ID, auth.Provider, []*registry.ModelInfo{{ID: tc.registered}})
+				t.Cleanup(func() { models.UnregisterClient(auth.ID) })
+				manager.RefreshSchedulerEntry(auth.ID)
+
+				base := handlers.NewBaseAPIHandlers(&cfg.SDKConfig, manager)
+				setTestImageArtifactDeps(t, base)
+				router := gin.New()
+				router.Use(func(c *gin.Context) { c.Set("apiKey", client); c.Next() })
+				router.POST(imagesGenerationsPath, NewAPIHandler(base).ImagesGenerations)
+				body := strings.NewReader(`{"model":"` + tc.requested + `","prompt":"fixture"}`)
+				req := httptest.NewRequest(http.MethodPost, imagesGenerationsPath, body)
+				req.Header.Set("Content-Type", "application/json")
+				resp := httptest.NewRecorder()
+				router.ServeHTTP(resp, req)
+				if resp.Code != tc.status {
+					t.Fatalf("status = %d, want %d: %s", resp.Code, tc.status, resp.Body.String())
+				}
+				if tc.status != http.StatusOK {
+					if capture.model != "" {
+						t.Fatalf("rejected request reached executor: %q", capture.model)
+					}
+					return
+				}
+				if capture.model != model || gjson.GetBytes(capture.payload, "model").Str != model {
+					t.Fatalf("executor model = %q, request = %s", capture.model, capture.payload)
+				}
+			},
+		)
+	}
+}
+
 func TestImagesGenerationsChecksCustomXAIPrefixAccessRule(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	capture := &imageCaptureExecutor{}

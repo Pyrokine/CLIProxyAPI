@@ -1510,6 +1510,8 @@ func (p *Persister) querySnapshotFilteredContext(
 		detail.ReasoningEffort = flat.ReasoningEffort
 		detail.ServiceTier = flat.ServiceTier
 		detail.RequestServiceTier = flat.RequestServiceTier
+		detail.RequestedServiceTier = flat.RequestedServiceTier
+		detail.SentServiceTier = flat.SentServiceTier
 		detail.ResponseServiceTier = flat.ResponseServiceTier
 		detail.ClientModel = flat.ClientModel
 		detail.UpstreamURL = flat.UpstreamURL

@@ -270,6 +270,47 @@ func TestUsageQueuePluginPayloadIncludesStableFieldsAndFailureAndGinRequestID(t 
 	)
 }
 
+func TestUsageQueuePluginPersistsClassifiedFailure(t *testing.T) {
+	withEnabledQueue(
+		t, func() {
+			for _, tc := range []struct{ code, body, want string }{
+				{
+					coreusage.FailureStreamTruncatedCode, `{"error":{"code":"insufficient_quota"}}`,
+					coreusage.FailureStreamTruncatedCode,
+				},
+				{coreusage.FailureForceCooldownCode, "matched configured rule", coreusage.FailureForceCooldownCode},
+				{"", `{"error":{"code":"content_policy_violation"}}`, "content_policy_violation"},
+				{"unrecognized-fixture", "failure without a known code", ""},
+			} {
+				t.Run(
+					tc.want, func(t *testing.T) {
+						plugin := &usageQueuePlugin{}
+						plugin.HandleUsage(
+							t.Context(), coreusage.Record{
+								Provider: "codex", Model: "fixture", Failed: true,
+								Fail: coreusage.Failure{
+									StatusCode: http.StatusRequestTimeout, Body: tc.body, Code: tc.code,
+								},
+							},
+						)
+						payload := popSinglePayload(t)
+						requireFailField(t, payload, http.StatusRequestTimeout, tc.body)
+						var fail map[string]json.RawMessage
+						if err := json.Unmarshal(payload["fail"], &fail); err != nil {
+							t.Fatal(err)
+						}
+						if tc.want == "" {
+							requireMissingField(t, fail, "code")
+						} else {
+							requireStringField(t, fail, "code", tc.want)
+						}
+					},
+				)
+			}
+		},
+	)
+}
+
 func TestUsageQueuePluginAsyncIgnoresRecycledGinContext(t *testing.T) {
 	withEnabledQueue(
 		t, func() {
@@ -448,6 +489,31 @@ func TestUsageQueuePluginExecutionID(t *testing.T) {
 			)
 		}
 	}
+}
+
+func TestUsageQueuePluginSelectionID(t *testing.T) {
+	withEnabledQueue(
+		t, func() {
+			publisher := coreusage.NewManager(2)
+			defer publisher.Stop()
+			publisher.Register(NewUsagePluginForQueue(defaultQueue))
+			for _, selectionID := range []string{"selected", ""} {
+				ctx := coreusage.WithSelectionID(t.Context(), selectionID)
+				if err := publisher.Publish(
+					ctx, coreusage.Record{ExecutionID: "execution", SelectionID: "old"},
+				); err != nil {
+					t.Fatal(err)
+				}
+				payload := waitForSinglePayload(t, 2*time.Second)
+				requireStringField(t, payload, "execution_id", "execution")
+				if selectionID != "" {
+					requireStringField(t, payload, "selection_id", selectionID)
+				} else if _, ok := payload["selection_id"]; ok {
+					t.Fatal("queue emitted the previous selection ID")
+				}
+			}
+		},
+	)
 }
 
 func requireExecutionUUIDField(t *testing.T, payload map[string]json.RawMessage) string {

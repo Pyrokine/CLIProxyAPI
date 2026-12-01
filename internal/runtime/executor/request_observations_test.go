@@ -65,11 +65,20 @@ func TestRequestObservationsCacheWriteAggregatePresence(t *testing.T) {
 					var detail usage.Detail
 					switch protocol {
 					case "openai":
-						detail = parseOpenAIUsage([]byte(`{"model":"gpt-6.2-sol","usage":{"input_tokens":100,"output_tokens":1,"input_tokens_details":{"cached_tokens":0` + field + `}}}`))
+						detail = parseOpenAIUsage(
+							[]byte(
+								(`{"model":"gpt-6.2-sol","usage":{"input_tokens":100,` +
+									`"output_tokens":1,"input_tokens_details":{"cached_tokens":0`) + field + `}}}`,
+							),
+						)
 					case "claude":
-						detail = parseClaudeUsage([]byte(`{"usage":{"input_tokens":100,"output_tokens":1` + field + `}}`))
+						detail = parseClaudeUsage(
+							[]byte(`{"usage":{"input_tokens":100,"output_tokens":1` + field + `}}`),
+						)
 					case "interactions":
-						detail = parseInteractionsUsage([]byte(`{"usage":{"input_tokens":100,"output_tokens":1` + field + `}}`))
+						detail = parseInteractionsUsage(
+							[]byte(`{"usage":{"input_tokens":100,"output_tokens":1` + field + `}}`),
+						)
 					}
 					want := value == "0" || value == "7"
 					if detail.CacheWriteReported == nil || *detail.CacheWriteReported != want {
@@ -116,29 +125,49 @@ func TestRequestObservationsCacheWriteTTLCompleteness(t *testing.T) {
 					var detail usage.Detail
 					switch family {
 					case "claude":
-						detail = parseClaudeUsage([]byte(`{"usage":{"input_tokens":100,"cache_creation":{` + fields + `}}}`))
+						detail = parseClaudeUsage(
+							[]byte(`{"usage":{"input_tokens":100,"cache_creation":{` + fields + `}}}`),
+						)
 					case "qwen-chat":
-						detail = parseOpenAIUsage([]byte(`{"usage":{"prompt_tokens":100,"prompt_tokens_details":{"cache_creation":{` + fields + `}}}}`))
+						detail = parseOpenAIUsage(
+							[]byte(
+								`{"usage":{"prompt_tokens":100,"prompt_tokens_details":{"cache_creation":{` +
+									fields + `}}}}`,
+							),
+						)
 					default:
-						detail = parseOpenAIUsage([]byte(`{"usage":{"input_tokens":100,"input_tokens_details":{"cache_write_tokens_details":{` + fields + `}}}}`))
+						detail = parseOpenAIUsage(
+							[]byte(
+								`{"usage":{"input_tokens":100,"input_tokens_details":{"cache_write_tokens_details":{` +
+									fields + `}}}}`,
+							),
+						)
 					}
 					known := second == "0" || second == "4"
 					wantTotal := int64(3)
 					if second == "4" {
 						wantTotal = 7
 					}
-					if detail.CacheWriteReported == nil || *detail.CacheWriteReported != known || detail.CacheCreationTokens != wantTotal {
+					if detail.CacheWriteReported == nil || *detail.CacheWriteReported != known ||
+						detail.CacheCreationTokens != wantTotal {
 						t.Fatalf("partial TTL became a known total: %+v", detail)
 					}
-					if family == "openai" && detail.CacheCreation30mInputTokens != 3 || family != "openai" && detail.CacheCreation5mInputTokens != 3 {
+					if family == "openai" && detail.CacheCreation30mInputTokens != 3 ||
+						family != "openai" && detail.CacheCreation5mInputTokens != 3 {
 						t.Fatal("reported TTL quantity was lost")
 					}
 				},
 			)
 		}
 	}
-	zero := parseOpenAIUsage([]byte(`{"usage":{"input_tokens":100,"input_tokens_details":{"cache_write_tokens":0,"cache_write_tokens_details":{"ttl_30m_tokens":3}}}}`))
-	if zero.CacheWriteReported == nil || !*zero.CacheWriteReported || zero.CacheCreationTokens != 0 || zero.CacheCreation30mInputTokens != 3 {
+	zero := parseOpenAIUsage(
+		[]byte(
+			(`{"usage":{"input_tokens":100,"input_tokens_details":{"cache_write_tokens":0,` +
+				`"cache_write_tokens_details":{"ttl_30m_tokens":3}}}}`),
+		),
+	)
+	if zero.CacheWriteReported == nil || !*zero.CacheWriteReported || zero.CacheCreationTokens != 0 ||
+		zero.CacheCreation30mInputTokens != 3 {
 		t.Fatalf("explicit aggregate zero changed: %+v", zero)
 	}
 }
@@ -154,7 +183,8 @@ func TestRequestObservationsClaudeContextNeedsReportedCacheTotals(t *testing.T) 
 		{`,"cache_read_input_tokens":0,"cache_creation_input_tokens":0`, new(int64(10))},
 		{`,"cache_read_input_tokens":0,"cache_creation":{"ephemeral_5m_input_tokens":3}`, nil},
 		{
-			`,"cache_read_input_tokens":0,"cache_creation":{"ephemeral_5m_input_tokens":3,"ephemeral_1h_input_tokens":0}`,
+			(`,"cache_read_input_tokens":0,"cache_creation":{"ephemeral_5m_input_tokens":3,` +
+				`"ephemeral_1h_input_tokens":0}`),
 			new(int64(13)),
 		},
 	} {
@@ -166,48 +196,85 @@ func TestRequestObservationsClaudeContextNeedsReportedCacheTotals(t *testing.T) 
 		}
 	}
 	var buffer claudeStreamUsageBuffer
-	buffer.observe([]byte(`data: {"type":"message_start","message":{"usage":{"input_tokens":0,"cache_read_input_tokens":0,"cache_creation":{"ephemeral_5m_input_tokens":3}}}}`))
+	buffer.observe(
+		[]byte(
+			(`data: {"type":"message_start","message":{"usage":{"input_tokens":0,"cache_read_input_tokens":0,` +
+				`"cache_creation":{"ephemeral_5m_input_tokens":3}}}}`),
+		),
+	)
 	if buffer.detail.BillingMetadata.ContextInputTokens != nil {
 		t.Fatal("partial TTL was treated as a complete context")
 	}
-	buffer.observe([]byte(`data: {"type":"message_delta","usage":{"cache_creation":{"ephemeral_1h_input_tokens":0}}}`))
-	if buffer.detail.BillingMetadata.ContextInputTokens == nil || *buffer.detail.BillingMetadata.ContextInputTokens != 3 {
+	buffer.observe(
+		[]byte(`data: {"type":"message_delta","usage":{"cache_creation":{"ephemeral_1h_input_tokens":0}}}`),
+	)
+	if buffer.detail.BillingMetadata.ContextInputTokens == nil ||
+		*buffer.detail.BillingMetadata.ContextInputTokens != 3 {
 		t.Fatal("stream lost explicitly reported zero input")
 	}
 }
 
 func TestRequestObservationsCacheWriteStreamPresence(t *testing.T) {
 	var claude claudeStreamUsageBuffer
-	claude.observe([]byte(`data: {"type":"message_start","message":{"usage":{"input_tokens":10,"cache_creation":{"ephemeral_5m_input_tokens":3}}}}`))
+	claude.observe(
+		[]byte(
+			(`data: {"type":"message_start","message":{"usage":{"input_tokens":10,"cache_creation":{` +
+				`"ephemeral_5m_input_tokens":3}}}}`),
+		),
+	)
 	if claude.detail.CacheWriteReported == nil || *claude.detail.CacheWriteReported {
 		t.Fatal("partial Claude TTL total is known")
 	}
-	claude.observe([]byte(`data: {"type":"message_delta","usage":{"output_tokens":1,"cache_creation":{"ephemeral_1h_input_tokens":4}}}`))
+	claude.observe(
+		[]byte(
+			(`data: {"type":"message_delta","usage":{"output_tokens":1,"cache_creation":{` +
+				`"ephemeral_1h_input_tokens":4}}}`),
+		),
+	)
 	claude.observe([]byte(`data: {"type":"message_delta","usage":{"output_tokens":2}}`))
 	if !*claude.detail.CacheWriteReported || claude.detail.CacheCreationTokens != 7 || claude.detail.TotalTokens != 19 {
 		t.Fatalf("Claude TTL stream=%+v", claude.detail)
 	}
 	var openai streamUsageBuffer
-	openai.observeOpenAIStream([]byte(`data: {"usage":{"input_tokens":100,"output_tokens":1,"input_tokens_details":{"cache_write_tokens_details":{"ttl_30m_tokens":3}}}}`))
+	openai.observeOpenAIStream(
+		[]byte(
+			(`data: {"usage":{"input_tokens":100,"output_tokens":1,"input_tokens_details":{` +
+				`"cache_write_tokens_details":{"ttl_30m_tokens":3}}}}`),
+		),
+	)
 	if openai.detail.CacheWriteReported == nil || *openai.detail.CacheWriteReported {
 		t.Fatal("partial OpenAI TTL total is known")
 	}
-	openai.observeOpenAIStream([]byte(`data: {"usage":{"input_tokens":100,"output_tokens":2,"input_tokens_details":{"cache_write_tokens_details":{"ttl_12h_tokens":4}}}}`))
+	openai.observeOpenAIStream(
+		[]byte(
+			(`data: {"usage":{"input_tokens":100,"output_tokens":2,"input_tokens_details":{` +
+				`"cache_write_tokens_details":{"ttl_12h_tokens":4}}}}`),
+		),
+	)
 	openai.observeOpenAIStream([]byte(`data: {"usage":{"input_tokens":100,"output_tokens":3}}`))
-	if !*openai.detail.CacheWriteReported || openai.detail.CacheCreationTokens != 7 || openai.detail.TokenBreakdown.Input.CacheWriteTokens != 7 {
+	if !*openai.detail.CacheWriteReported || openai.detail.CacheCreationTokens != 7 ||
+		openai.detail.TokenBreakdown.Input.CacheWriteTokens != 7 {
 		t.Fatalf("OpenAI TTL stream=%+v", openai.detail)
 	}
-	openai.observeOpenAIStream([]byte(`data: {"usage":{"input_tokens":100,"output_tokens":3,"input_tokens_details":{"cache_write_tokens":0}}}`))
+	openai.observeOpenAIStream(
+		[]byte(
+			`data: {"usage":{"input_tokens":100,"output_tokens":3,"input_tokens_details":{"cache_write_tokens":0}}}`,
+		),
+	)
 	if !*openai.detail.CacheWriteReported || openai.detail.CacheCreationTokens != 0 {
 		t.Fatal("explicit zero did not replace the previous total")
 	}
 	var aggregate streamUsageBuffer
-	aggregate.observeOpenAIStream([]byte(`data: {"usage":{"input_tokens":100,"input_tokens_details":{"cache_write_tokens":7}}}`))
+	aggregate.observeOpenAIStream(
+		[]byte(`data: {"usage":{"input_tokens":100,"input_tokens_details":{"cache_write_tokens":7}}}`),
+	)
 	aggregate.observeOpenAIStream([]byte(`data: {"usage":{"input_tokens":100,"output_tokens":1}}`))
 	if !*aggregate.detail.CacheWriteReported || aggregate.detail.CacheCreationTokens != 7 {
 		t.Fatal("missing field cleared a known aggregate")
 	}
-	aggregate.observeOpenAIStream([]byte(`data: {"usage":{"input_tokens":100,"input_tokens_details":{"cache_write_tokens":null}}}`))
+	aggregate.observeOpenAIStream(
+		[]byte(`data: {"usage":{"input_tokens":100,"input_tokens_details":{"cache_write_tokens":null}}}`),
+	)
 	if *aggregate.detail.CacheWriteReported {
 		t.Fatal("invalid aggregate retained a known total")
 	}
@@ -247,7 +314,8 @@ func TestRequestObservationsCacheWriteDeliveryAndHeaders(t *testing.T) {
 	}
 	reported = false
 	got := requestObservationRecord(t, records)
-	if got.CacheWriteReported == nil || !*got.CacheWriteReported || got.Detail.CacheWriteReported == nil || !*got.Detail.CacheWriteReported {
+	if got.CacheWriteReported == nil || !*got.CacheWriteReported || got.Detail.CacheWriteReported == nil ||
+		!*got.Detail.CacheWriteReported {
 		t.Fatal("queued report state shared the caller's pointer")
 	}
 	*got.Detail.CacheWriteReported = false
@@ -270,6 +338,7 @@ func TestRequestObservationsCacheWriteDeliveryAndHeaders(t *testing.T) {
 func TestRequestObservationsCaptureWithoutRequestLog(t *testing.T) {
 	for _, cfg := range []*config.Config{nil, {}, {CommercialMode: true}} {
 		ctx, records := requestObservationCapture(t)
+		ctx = usage.WithServiceTier(ctx, "auto")
 		reporter := newUsageReporter(ctx, "codex", "routed-model", nil)
 		ctx = reporter.withContext(ctx)
 		recordUpstreamRequest(
@@ -287,16 +356,31 @@ func TestRequestObservationsCaptureWithoutRequestLog(t *testing.T) {
 			&http.Response{Request: finalRequest},
 		)
 		appendAPIResponseChunk(
-			ctx, cfg,
-			[]byte("data: {\"type\":\"response.completed\",\"response\":{\"model\":\"returned-model\",\"provider\":\"reported-channel\",\"service_tier\":\"default\"}}\n\n"),
+			ctx,
+			cfg,
+			[]byte(
+				("data: {\"type\":\"response.completed\",\"response\":{\"model\":\"returned-model\"," +
+					"\"provider\":\"reported-channel\",\"service_tier\":\"default\"}}\n\n"),
+			),
 		)
 		reporter.publish(ctx, usage.Detail{TotalTokens: 1})
 		got := requestObservationRecord(t, records)
-		if got.Model != "routed-model" || got.ClientModel != "client-alias" || got.UpstreamModel != "forwarded-model" || got.ResponseModel != "returned-model" ||
-			got.RequestServiceTier != "priority" || got.ResponseServiceTier != "default" || got.ResponseProvider != "reported-channel" || got.ResponseProviderSource != "body.response.provider" {
+		if got.Model != "routed-model" || got.ClientModel != "client-alias" ||
+			got.UpstreamModel != "forwarded-model" ||
+			got.ResponseModel != "returned-model" ||
+			got.ServiceTier != "priority" ||
+			got.RequestServiceTier != "priority" ||
+			got.RequestedServiceTier != "auto" ||
+			got.SentServiceTier != "priority" ||
+			got.ResponseServiceTier != "default" ||
+			got.ResponseProvider != "reported-channel" ||
+			got.ResponseProviderSource != "body.response.provider" {
 			t.Fatalf("request/response observations = %+v", got)
 		}
-		if got.ResponseURL != util.SanitizeUpstreamURL(finalRequest.URL.String()) || got.ResponseURLStatus != "observed" || got.ResponseURLSource != "http_response_request_url" || got.UpstreamNextHopStatus != "not_reported" {
+		if got.ResponseURL != util.SanitizeUpstreamURL(finalRequest.URL.String()) ||
+			got.ResponseURLStatus != "observed" ||
+			got.ResponseURLSource != "http_response_request_url" ||
+			got.UpstreamNextHopStatus != "not_reported" {
 			t.Fatalf("final response address = %+v", got)
 		}
 		if strings.Contains(got.UpstreamURL, "secret") || strings.Contains(
@@ -313,18 +397,23 @@ func TestRequestObservationsResetOnRetryAndIsolateRoutes(t *testing.T) {
 	ctx = util.WithGinContext(ctx, ginCtx)
 	first := newUsageReporter(ctx, "openai", "route-one", nil)
 	firstCtx := first.withContext(ctx)
-	second := newUsageReporter(ctx, "openai", "route-two", nil)
-	secondCtx := second.withContext(ctx)
+	secondCtx := usage.WithServiceTier(ctx, "flex")
+	second := newUsageReporter(secondCtx, "openai", "route-two", nil)
+	secondCtx = second.withContext(secondCtx)
 	recordUpstreamRequest(
 		firstCtx, nil, "https://first.example.test/v1/responses", nil,
 		[]byte(`{"model":"one","service_tier":"priority"}`), "openai", nil,
 	)
 	recordUpstreamRequest(
-		secondCtx, nil, "https://second.example.test/v1/responses", nil, []byte(`{"model":"two"}`), "openai", nil,
+		secondCtx, nil, "https://second.example.test/v1/responses", nil,
+		[]byte(`{"model":"two","service_tier":"priority"}`), "openai", nil,
 	)
 	appendAPIResponseChunk(
-		firstCtx, nil,
-		[]byte(`{"object":"chat.completion","model":"one-returned","provider":"one-channel","service_tier":"priority"}`),
+		firstCtx,
+		nil,
+		[]byte(
+			`{"object":"chat.completion","model":"one-returned","provider":"one-channel","service_tier":"priority"}`,
+		),
 	)
 	first.publish(firstCtx, usage.Detail{})
 	one := requestObservationRecord(t, records)
@@ -343,21 +432,70 @@ func TestRequestObservationsResetOnRetryAndIsolateRoutes(t *testing.T) {
 	)
 	second.publishFailure(secondCtx, errors.New("synthetic transport failure"))
 	two := requestObservationRecord(t, records)
-	if two.UpstreamURL != "https://retry.example.test/v1/responses" || two.UpstreamModel != "retry-model" || two.RequestServiceTier != "default" ||
-		two.ResponseURL != "" || two.ResponseURLSource != "" || two.ResponseURLStatus != "no_response" || two.UpstreamNextHopStatus != "not_reported" || two.ResponseModel != "" || two.ResponseProvider != "" || two.ResponseProviderSource != "" || two.ResponseServiceTier != "" || two.ResponseSpeed != "" || !two.Failed {
+	if two.UpstreamURL != "https://retry.example.test/v1/responses" ||
+		two.UpstreamModel != "retry-model" || two.RequestServiceTier != "flex" ||
+		two.RequestedServiceTier != "flex" || two.SentServiceTier != "" || two.ResponseURL != "" ||
+		two.ResponseURLSource != "" ||
+		two.ResponseURLStatus != "no_response" ||
+		two.UpstreamNextHopStatus != "not_reported" ||
+		two.ResponseModel != "" ||
+		two.ResponseProvider != "" ||
+		two.ResponseProviderSource != "" ||
+		two.ResponseServiceTier != "" ||
+		two.ResponseSpeed != "" ||
+		!two.Failed {
 		t.Fatalf("retry retained old response or lost failure destination: %+v", two)
+	}
+}
+
+func TestRequestObservationsSentTierRequiresFinalOutboundBody(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		body string
+		want string
+	}{
+		{name: "prepared only"},
+		{name: "response field", body: `{"response":{"service_tier":"priority"}}`},
+		{name: "malformed body", body: `{"service_tier":"priority"`},
+		{name: "interaction tier", body: `{"interaction":{"service_tier":"flex"}}`, want: "flex"},
+	} {
+		t.Run(
+			tc.name, func(t *testing.T) {
+				ctx, records := requestObservationCapture(t)
+				ctx = usage.WithServiceTier(ctx, "auto")
+				reporter := newUsageReporter(ctx, "openai", "routed-model", nil)
+				ctx = reporter.withContext(ctx)
+				reporter.setTranslatedReasoningEffort([]byte(`{"service_tier":"priority"}`), "openai")
+				if tc.body != "" {
+					recordUpstreamRequest(
+						ctx, nil, "https://fixture.example.test/v1/responses", nil, []byte(tc.body), "openai", nil,
+					)
+				}
+				reporter.ensurePublished(ctx)
+				got := requestObservationRecord(t, records)
+				if got.RequestedServiceTier != "auto" || got.SentServiceTier != tc.want ||
+					got.ResponseServiceTier != "" {
+					t.Fatalf(
+						"tier observations = (%q, %q, %q), want (auto, %q, empty)", got.RequestedServiceTier,
+						got.SentServiceTier, got.ResponseServiceTier, tc.want,
+					)
+				}
+			},
+		)
 	}
 }
 
 func TestRequestObservationsSplitSSEAndIndependentSpeed(t *testing.T) {
 	ctx, records := requestObservationCapture(t)
 	reporter := newUsageReporter(ctx, "claude", "routed-model", nil)
+	reporter.requestSpeed = "fast"
 	ctx = reporter.withContext(ctx)
 	recordUpstreamRequest(
 		ctx, nil, "https://upstream.example.test/v1/messages", nil,
-		[]byte(`{"model":"forwarded-model","speed":"fast"}`), "claude", nil,
+		[]byte(`{"model":"forwarded-model"}`), "claude", nil,
 	)
-	payload := "data: {\"type\":\"message_start\",\"message\":{\"model\":\"returned-model\",\"usage\":{\"service_tier\":\"standard\",\"speed\":\"fast\"}}}\n\n" +
+	payload := ("data: {\"type\":\"message_start\",\"message\":{\"model\":\"returned-model\",\"usage\":{" +
+		"\"service_tier\":\"standard\",\"speed\":\"fast\"}}}\n\n") +
 		"data: {\"type\":\"message_stop\"}\n\n" +
 		"data: {\"type\":\"message_delta\",\"usage\":{\"speed\":\"standard\"}}\n\n"
 	for offset := 0; offset < len(payload); offset += 7 {
@@ -366,7 +504,9 @@ func TestRequestObservationsSplitSSEAndIndependentSpeed(t *testing.T) {
 	}
 	reporter.publish(ctx, usage.Detail{})
 	got := requestObservationRecord(t, records)
-	if got.RequestSpeed != "fast" || got.ResponseSpeed != "standard" || got.ResponseServiceTier != "standard" || got.ResponseModel != "returned-model" {
+	if got.RequestSpeed != "fast" || got.ResponseSpeed != "standard" ||
+		got.ResponseServiceTier != "standard" ||
+		got.ResponseModel != "returned-model" {
 		t.Fatalf("split stream observations = %+v", got)
 	}
 }
@@ -389,7 +529,10 @@ func TestRequestObservationsBoundPartialFramesAndReadHeaderCase(t *testing.T) {
 	)
 	reporter.publish(ctx, usage.Detail{})
 	got := requestObservationRecord(t, records)
-	if got.ResponseProvider != "reported-channel" || got.ResponseProviderSource != "header.X-Upstream-Provider" || got.ResponseModel != "returned-model" || got.ResponseServiceTier != "priority" {
+	if got.ResponseProvider != "reported-channel" ||
+		got.ResponseProviderSource != "header.X-Upstream-Provider" ||
+		got.ResponseModel != "returned-model" ||
+		got.ResponseServiceTier != "priority" {
 		t.Fatalf("observation did not recover after bounded frame: %+v", got)
 	}
 }
@@ -403,21 +546,38 @@ func TestRequestObservationsAdditionalModelKeepsUnknownSources(t *testing.T) {
 		[]byte(`{"model":"main-forwarded","service_tier":"priority","speed":"fast"}`), "codex", nil,
 	)
 	appendAPIResponseChunk(
-		ctx, nil,
-		[]byte(`{"type":"response.completed","response":{"model":"main-returned","provider":"main-provider","service_tier":"priority","usage":{"speed":"fast"}}}`),
+		ctx,
+		nil,
+		[]byte(
+			(`{"type":"response.completed","response":{"model":"main-returned","provider":"main-provider",` +
+				`"service_tier":"priority","usage":{"speed":"fast"}}}`),
+		),
 	)
 	finalRequest, _ := http.NewRequest(http.MethodPost, "https://final.example.test/responses", nil)
 	recordAPIResponseMetadata(ctx, nil, http.StatusOK, nil, &http.Response{Request: finalRequest})
 	reporter.publishAdditionalModel(ctx, "gpt-image-2", usage.Detail{ResponseServiceTier: "image-tier"})
 	image := requestObservationRecord(t, records)
 	if image.Model != "gpt-image-2" || image.Alias != image.Model || image.ResponseServiceTier != "image-tier" ||
-		image.ResponseURL != "" || image.ResponseURLSource != "" || image.ResponseURLStatus != "" || image.UpstreamNextHopStatus != "" || image.ClientModel != "" || image.UpstreamURL != "" || image.UpstreamModel != "" || image.ResponseModel != "" ||
-		image.RequestSpeed != "" || image.ResponseSpeed != "" || image.ResponseProvider != "" || image.ResponseProviderSource != "" {
+		image.ResponseURL != "" || image.ResponseURLSource != "" ||
+		image.ResponseURLStatus != "" ||
+		image.UpstreamNextHopStatus != "" ||
+		image.ClientModel != "" ||
+		image.UpstreamURL != "" ||
+		image.UpstreamModel != "" ||
+		image.ResponseModel != "" ||
+		image.RequestSpeed != "" ||
+		image.ResponseSpeed != "" ||
+		image.ResponseProvider != "" ||
+		image.ResponseProviderSource != "" {
 		t.Fatalf("child usage acquired main execution observations: %+v", image)
 	}
 	reporter.publish(ctx, usage.Detail{})
 	main := requestObservationRecord(t, records)
-	if main.ResponseURL != "https://final.example.test/responses" || main.ResponseURLStatus != "observed" || main.UpstreamModel != "main-forwarded" || main.ResponseModel != "main-returned" || main.ResponseProvider != "main-provider" || main.ResponseServiceTier != "priority" {
+	if main.ResponseURL != "https://final.example.test/responses" || main.ResponseURLStatus != "observed" ||
+		main.UpstreamModel != "main-forwarded" ||
+		main.ResponseModel != "main-returned" ||
+		main.ResponseProvider != "main-provider" ||
+		main.ResponseServiceTier != "priority" {
 		t.Fatalf("child usage consumed main observations: %+v", main)
 	}
 }
@@ -433,7 +593,8 @@ func TestRequestObservationsDevinStreamKeepsNativeProvenance(t *testing.T) {
 				ctx = util.WithRoundTripper(
 					ctx, devinTestRoundTripper(
 						func(req *http.Request) (*http.Response, error) {
-							if reporter := usageReporterFromContext(req.Context()); reporter == nil || !reporter.stream {
+							if reporter := usageReporterFromContext(req.Context()); reporter == nil ||
+								!reporter.stream {
 								t.Error("outbound context has no streaming reporter")
 							}
 							return requestObservationDevinResponse(req, outcome)
@@ -467,8 +628,10 @@ func TestRequestObservationsDevinStreamKeepsNativeProvenance(t *testing.T) {
 				if (err != nil) != failed || !got.Stream || got.Failed != failed || got.Completed == failed {
 					t.Fatalf("outcome=%s error=%v record=%+v", outcome, err, got)
 				}
-				if got.Model != "devin/swe-2" || got.ClientModel != "client-alias" || got.UpstreamModel != "swe-2" ||
-					got.Provider != "devin" || got.UpstreamURL != "https://devin.synthetic.invalid"+helps.DevinChatPath {
+				if got.Model != "devin/swe-2" || got.ClientModel != "client-alias" ||
+					got.UpstreamModel != "swe-2" ||
+					got.Provider != "devin" ||
+					got.UpstreamURL != "https://devin.synthetic.invalid"+helps.DevinChatPath {
 					t.Fatalf("request provenance=%+v", got)
 				}
 				expectedModel, expectedProvider := "devin/swe-3", "native-channel"
@@ -522,12 +685,10 @@ func requestObservationDevinResponse(req *http.Request, outcome string) (*http.R
 
 func TestClaudeTokenCountSkipsModelSpeedConfig(t *testing.T) {
 	cfg := &config.Config{
-		SDKConfig: config.SDKConfig{
-			ModelCatalog: config.ModelCatalogConfig{
-				Models: []config.ModelCatalogModel{
-					{
-						Name: "claude-opus-5-5", Channel: "claude", Speed: "fast",
-					},
+		ModelCatalog: config.ModelCatalogConfig{
+			Models: []config.ModelCatalogModel{
+				{
+					Name: "claude-opus-5-5", Channel: "claude", Speed: "fast",
 				},
 			},
 		},
@@ -576,7 +737,7 @@ func TestRequestObservationsActualExecutors(t *testing.T) {
 			t.Run(
 				provider+"/"+map[bool]string{false: "nonstream", true: "stream"}[stream], func(t *testing.T) {
 					ctx, records := requestObservationCapture(t)
-					var sentModel string
+					var sentModel, sentSpeed string
 					ctx = util.WithRoundTripper(
 						ctx, protectedUtlsRoundTripFunc(
 							func(req *http.Request) (*http.Response, error) {
@@ -585,16 +746,35 @@ func TestRequestObservationsActualExecutors(t *testing.T) {
 									return nil, err
 								}
 								sentModel = gjson.GetBytes(body, "model").String()
-								payload := `{"id":"synthetic","object":"chat.completion","model":"returned-model","provider":"reported-channel","service_tier":"default","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}`
+								sentSpeed = gjson.GetBytes(body, "speed").String()
+								payload := (`{"id":"synthetic","object":"chat.completion","model":"returned-model",` +
+									`"provider":"reported-channel","service_tier":"default","choices":[{"index":0,` +
+									`"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],` +
+									`"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}`)
 								contentType := "application/json"
 								if provider == "claude" {
-									payload = `{"id":"synthetic","type":"message","role":"assistant","model":"returned-model","provider":"reported-channel","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1,"service_tier":"standard","speed":"standard"}}`
+									payload = (`{"id":"synthetic","type":"message","role":"assistant",` +
+										`"model":"returned-model","provider":"reported-channel","content":[{` +
+										`"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{` +
+										`"input_tokens":1,"output_tokens":1,"service_tier":"standard",` +
+										`"speed":"standard"}}`)
 								}
 								if stream {
 									contentType = "text/event-stream"
-									payload = "data: {\"id\":\"synthetic\",\"object\":\"chat.completion.chunk\",\"model\":\"returned-model\",\"provider\":\"reported-channel\",\"service_tier\":\"default\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":1,\"total_tokens\":2}}\n\ndata: [DONE]\n\n"
+									payload = ("data: {\"id\":\"synthetic\",\"object\":\"chat.completion.chunk\"," +
+										"\"model\":\"returned-model\",\"provider\":\"reported-channel\"," +
+										"\"service_tier\":\"default\",\"choices\":[{\"index\":0,\"delta\":{" +
+										"\"content\":\"ok\"},\"finish_reason\":\"stop\"}],\"usage\":{" +
+										"\"prompt_tokens\":1,\"completion_tokens\":1,\"total_tokens\":2}}\n\ndata: " +
+										"[DONE]\n\n")
 									if provider == "claude" {
-										payload = "data: {\"type\":\"message_start\",\"message\":{\"id\":\"synthetic\",\"model\":\"returned-model\",\"provider\":\"reported-channel\",\"usage\":{\"input_tokens\":1,\"service_tier\":\"standard\",\"speed\":\"standard\"}}}\n\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":1}}\n\ndata: {\"type\":\"message_stop\"}\n\n"
+										payload = (("data: {\"type\":\"message_start\"," +
+											"\"message\":{\"id\":\"synthetic\",") +
+											"\"model\":\"returned-model\",\"provider\":\"reported-channel\"," +
+											"\"usage\":{\"input_tokens\":1,\"service_tier\":\"standard\"," +
+											"\"speed\":\"standard\"}}}\n\ndata: {\"type\":\"message_delta\"," +
+											"\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{" +
+											"\"output_tokens\":1}}\n\ndata: {\"type\":\"message_stop\"}\n\n")
 									}
 								}
 								payload = strings.ReplaceAll(payload, `"provider":"reported-channel",`, "")
@@ -640,10 +820,26 @@ func TestRequestObservationsActualExecutors(t *testing.T) {
 						format = sdktranslator.FormatClaude
 					}
 					req := cliproxyexecutor.Request{
-						Model:   "routed-model",
-						Payload: []byte(`{"model":"client-alias","messages":[{"role":"user","content":"hi"}],"max_tokens":8,"service_tier":"priority","speed":"fast"}`),
+						Model: "routed-model",
+						Payload: []byte(
+							(`{"model":"client-alias","messages":[{"role":"user","content":"hi"}],"max_tokens":8,` +
+								`"service_tier":"priority","speed":"fast"}`),
+						),
 					}
 					opts := cliproxyexecutor.Options{SourceFormat: format}
+					var requestedSpeed string
+					if provider == "claude" {
+						opts.OriginalRequest = []byte(
+							`{"model":"client-alias","messages":[{"role":"user","content":"hi"}],"max_tokens":8}`,
+						)
+						if !stream {
+							requestedSpeed = "standard"
+							opts.OriginalRequest = []byte(
+								(`{"model":"client-alias","messages":[{"role":"user","content":"hi"}],` +
+									`"max_tokens":8,"speed":"standard"}`),
+							)
+						}
+					}
 					if stream {
 						response, err := executor.ExecuteStream(ctx, auth, req, opts)
 						if err != nil {
@@ -660,16 +856,31 @@ func TestRequestObservationsActualExecutors(t *testing.T) {
 						}
 					}
 					got := requestObservationRecord(t, records)
-					if got.Model != "routed-model" || got.ClientModel != "client-alias" || got.UpstreamModel != sentModel || got.ResponseModel != "returned-model" ||
-						got.ResponseURL != got.UpstreamURL || got.ResponseURLStatus != "observed" || got.ResponseURLSource != "http_response_request_url" || got.ResponseProvider != "reported-channel" || got.ResponseProviderSource != "header.X-Upstream-Provider" || !strings.HasPrefix(
-						got.UpstreamURL, "https://upstream.example.test/",
-					) || got.Failed || !got.Completed {
+					if got.Model != "routed-model" || got.ClientModel != "client-alias" ||
+						got.UpstreamModel != sentModel ||
+						got.ResponseModel != "returned-model" ||
+						got.ResponseURL != got.UpstreamURL ||
+						got.ResponseURLStatus != "observed" ||
+						got.ResponseURLSource != "http_response_request_url" ||
+						got.ResponseProvider != "reported-channel" ||
+						got.ResponseProviderSource != "header.X-Upstream-Provider" ||
+						!strings.HasPrefix(
+							got.UpstreamURL, "https://upstream.example.test/",
+						) ||
+						got.Failed ||
+						!got.Completed {
 						t.Fatalf("actual executor observations = %+v, sent model %q", got, sentModel)
 					}
-					if provider == "claude" && (got.RequestSpeed != "fast" || got.ResponseSpeed != "standard" || got.ResponseServiceTier != "standard") {
-						t.Fatalf("Claude speed/tier independence = %+v", got)
+					if provider == "claude" &&
+						(sentSpeed != "fast" || got.RequestSpeed != requestedSpeed ||
+							got.ResponseSpeed != "standard" || got.ResponseServiceTier != "standard") {
+						t.Fatalf(
+							"Claude speeds: requested=%q (want %q), sent=%q, returned=%q, returned tier=%q",
+							got.RequestSpeed, requestedSpeed, sentSpeed, got.ResponseSpeed, got.ResponseServiceTier,
+						)
 					}
-					if provider == "openai" && (got.RequestServiceTier != "priority" || got.ResponseServiceTier != "default") {
+					if provider == "openai" &&
+						(got.RequestServiceTier != "priority" || got.ResponseServiceTier != "default") {
 						t.Fatalf("OpenAI tier downgrade = %+v", got)
 					}
 				},
@@ -699,15 +910,22 @@ func TestRequestObservationsHTTPResponseAddress(t *testing.T) {
 							}
 							response := &http.Response{
 								StatusCode: http.StatusOK, Header: make(http.Header), Request: req,
-								Body: io.NopCloser(strings.NewReader(`{"model":"returned-model","choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}`)),
+								Body: io.NopCloser(
+									strings.NewReader(
+										(`{"model":"returned-model","choices":[{"message":{"role":"assistant",` +
+											`"content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,` +
+											`"completion_tokens":1,"total_tokens":2}}`),
+									),
+								),
 							}
 							if outcome == "redirects" && calls < 3 || outcome == "redirect-limit" {
 								response.StatusCode = http.StatusTemporaryRedirect
 								response.Header.Set(
 									"Location",
-									"https://initial.example.test/result?api_key=synthetic-secret&stage="+map[bool]string{
-										true: "one", false: "two",
-									}[calls == 1],
+									"https://initial.example.test/result?api_key=synthetic-secret&stage="+
+										map[bool]string{
+											true: "one", false: "two",
+										}[calls == 1],
 								)
 							}
 							if outcome == "http-error" {
@@ -744,12 +962,16 @@ func TestRequestObservationsHTTPResponseAddress(t *testing.T) {
 				wantURL, wantStatus := initialURL, "observed"
 				switch outcome {
 				case "redirects":
-					wantURL = util.SanitizeUpstreamURL("https://initial.example.test/result?api_key=synthetic-secret&stage=two")
+					wantURL = util.SanitizeUpstreamURL(
+						"https://initial.example.test/result?api_key=synthetic-secret&stage=two",
+					)
 					if calls != 3 {
 						t.Fatalf("redirect calls = %d", calls)
 					}
 				case "redirect-limit":
-					wantURL = util.SanitizeUpstreamURL("https://initial.example.test/result?api_key=synthetic-secret&stage=two")
+					wantURL = util.SanitizeUpstreamURL(
+						"https://initial.example.test/result?api_key=synthetic-secret&stage=two",
+					)
 					if calls != 10 {
 						t.Fatalf("default redirect limit changed: %d requests", calls)
 					}
@@ -794,7 +1016,11 @@ func TestRequestObservationsPreserveRedirectPolicy(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer response.Body.Close()
+	defer func() {
+		if err := response.Body.Close(); err != nil {
+			t.Errorf("close response body: %v", err)
+		}
+	}()
 	recordAPIResponseMetadata(ctx, nil, response.StatusCode, response.Header, response)
 	reporter.publish(ctx, usage.Detail{})
 	got := requestObservationRecord(t, records)
@@ -850,7 +1076,8 @@ func TestRequestObservationsWebsocketAddress(t *testing.T) {
 					if got.ResponseURL != "" || got.ResponseURLStatus != "no_response" {
 						t.Fatalf("failed handshake invented URL: %+v", got)
 					}
-				} else if got.ResponseURL != util.SanitizeUpstreamURL(request.URL.String()) || got.ResponseURLSource != "ws_handshake_request_url" || got.ResponseURLStatus != "observed" {
+				} else if got.ResponseURL != util.SanitizeUpstreamURL(request.URL.String()) ||
+					got.ResponseURLSource != "ws_handshake_request_url" || got.ResponseURLStatus != "observed" {
 					t.Fatalf("handshake URL = %+v", got)
 				}
 			},
@@ -908,7 +1135,9 @@ func TestRequestObservationsAIStudioBridgeFinalURL(t *testing.T) {
 						}
 						payload := map[string]any{
 							"status": http.StatusOK,
-							"body":   `{"candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":1,"candidatesTokenCount":1,"totalTokenCount":2}}`,
+							"body": (`{"candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]},` +
+								`"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":1,` +
+								`"candidatesTokenCount":1,"totalTokenCount":2}}`),
 						}
 						if finalURL != "" {
 							payload["final_url"] = finalURL
@@ -982,7 +1211,11 @@ func TestRequestObservationsAIStudioBridgeFinalURL(t *testing.T) {
 						if requestErr != nil {
 							t.Fatal(requestErr)
 						}
-						defer response.Body.Close()
+						defer func() {
+							if err := response.Body.Close(); err != nil {
+								t.Errorf("close response body: %v", err)
+							}
+						}()
 						recordAPIResponseMetadata(ctx, nil, response.StatusCode, response.Header, response)
 						reporter.publish(ctx, usage.Detail{})
 					} else if mode == "stream" || mode == "stream-final-url" {
@@ -1011,10 +1244,12 @@ func TestRequestObservationsAIStudioBridgeFinalURL(t *testing.T) {
 					}
 					got := requestObservationRecord(t, records)
 					if finalURL == "" {
-						if got.ResponseURL != "" || got.ResponseURLSource != "" || got.ResponseURLStatus != "not_provided" {
+						if got.ResponseURL != "" || got.ResponseURLSource != "" ||
+							got.ResponseURLStatus != "not_provided" {
 							t.Fatalf("legacy bridge invented URL: %+v", got)
 						}
-					} else if got.ResponseURL != util.SanitizeUpstreamURL(finalURL) || got.ResponseURLSource != "bridge_final_url" || got.ResponseURLStatus != "observed" {
+					} else if got.ResponseURL != util.SanitizeUpstreamURL(finalURL) ||
+						got.ResponseURLSource != "bridge_final_url" || got.ResponseURLStatus != "observed" {
 						t.Fatalf("bridge URL = %+v", got)
 					}
 				},
@@ -1035,27 +1270,46 @@ func TestRequestObservationsCacheReadPresence(t *testing.T) {
 					var detail usage.Detail
 					switch provider {
 					case "openai":
-						detail = parseOpenAIUsage([]byte(`{"usage":{"input_tokens":10,"output_tokens":2` + field + `}}`))
+						detail = parseOpenAIUsage(
+							[]byte(`{"usage":{"input_tokens":10,"output_tokens":2` + field + `}}`),
+						)
 					case "codex":
-						detail, _ = parseCodexUsage([]byte(`{"response":{"usage":{"input_tokens":10,"output_tokens":2` + field + `}}}`))
+						detail, _ = parseCodexUsage(
+							[]byte(
+								`{"response":{"usage":{"input_tokens":10,"output_tokens":2` + field + `}}}`,
+							),
+						)
 					case "claude":
 						field = ""
 						if value != "missing" {
 							field = `,"cache_read_input_tokens":` + value
 						}
-						detail = parseClaudeUsage([]byte(`{"usage":{"input_tokens":10,"output_tokens":2,"cache_creation_input_tokens":5` + field + `}}`))
+						detail = parseClaudeUsage(
+							[]byte(
+								`{"usage":{"input_tokens":10,"output_tokens":2,"cache_creation_input_tokens":5` +
+									field + `}}`,
+							),
+						)
 					case "gemini":
 						field = ""
 						if value != "missing" {
 							field = `,"cachedContentTokenCount":` + value
 						}
-						detail = parseGeminiUsage([]byte(`{"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":2` + field + `}}`))
+						detail = parseGeminiUsage(
+							[]byte(
+								`{"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":2` + field + `}}`,
+							),
+						)
 					case "interactions":
 						field = ""
 						if value != "missing" {
 							field = `,"cache_read_tokens":` + value
 						}
-						detail = parseInteractionsUsage([]byte(`{"usage":{"input_tokens":10,"output_tokens":2,"cached_tokens":5` + field + `}}`))
+						detail = parseInteractionsUsage(
+							[]byte(
+								`{"usage":{"input_tokens":10,"output_tokens":2,"cached_tokens":5` + field + `}}`,
+							),
+						)
 					}
 					reported := value == "0" || value == "3"
 					if detail.CacheReadReported != reported {
@@ -1068,7 +1322,8 @@ func TestRequestObservationsCacheReadPresence(t *testing.T) {
 					if record.CacheReadReported != reported || record.Detail.CacheReadReported != reported {
 						t.Fatalf("published presence = %+v", record)
 					}
-					if value == "0" && record.Detail.CacheReadTokens != 0 || value == "3" && record.Detail.CacheReadTokens != 3 {
+					if value == "0" && record.Detail.CacheReadTokens != 0 ||
+						value == "3" && record.Detail.CacheReadTokens != 3 {
 						t.Fatalf("published read count changed: %+v", record.Detail)
 					}
 				},
@@ -1079,19 +1334,33 @@ func TestRequestObservationsCacheReadPresence(t *testing.T) {
 		t.Run(
 			"stream/"+value, func(t *testing.T) {
 				var openai streamUsageBuffer
-				openai.observeOpenAIStream([]byte(`data: {"usage":{"input_tokens":10,"output_tokens":1,"input_tokens_details":{"cached_tokens":` + value + `}}}`))
+				openai.observeOpenAIStream(
+					[]byte(
+						`data: {"usage":{"input_tokens":10,"output_tokens":1,"input_tokens_details":{"cached_tokens":` +
+							value + `}}}`,
+					),
+				)
 				openai.observeOpenAIStream([]byte(`data: {"usage":{"input_tokens":10,"output_tokens":2}}`))
 				if !openai.detail.CacheReadReported || fmt.Sprint(openai.detail.CacheReadTokens) != value {
 					t.Fatalf("OpenAI stream lost reported cache: %+v", openai.detail)
 				}
 				var claude claudeStreamUsageBuffer
-				claude.observe([]byte(`data: {"type":"message_start","message":{"usage":{"input_tokens":10,"cache_read_input_tokens":` + value + `}}}`))
+				claude.observe(
+					[]byte(
+						(`data: {"type":"message_start","message":{"usage":{"input_tokens":10,` +
+							`"cache_read_input_tokens":`) + value + `}}}`,
+					),
+				)
 				claude.observe([]byte(`data: {"type":"message_delta","usage":{"output_tokens":2}}`))
 				if !claude.detail.CacheReadReported || fmt.Sprint(claude.detail.CacheReadTokens) != value {
 					t.Fatalf("Claude stream lost reported cache: %+v", claude.detail)
 				}
 				var gemini streamUsageBuffer
-				gemini.observeGeminiStream([]byte(`{"usageMetadata":{"promptTokenCount":10,"cachedContentTokenCount":` + value + `}}`))
+				gemini.observeGeminiStream(
+					[]byte(
+						`{"usageMetadata":{"promptTokenCount":10,"cachedContentTokenCount":` + value + `}}`,
+					),
+				)
 				gemini.observeGeminiStream([]byte(`{"usageMetadata":{"candidatesTokenCount":2}}`))
 				if !gemini.detail.CacheReadReported || fmt.Sprint(gemini.detail.CacheReadTokens) != value {
 					t.Fatalf("Gemini stream lost reported cache: %+v", gemini.detail)
@@ -1102,12 +1371,31 @@ func TestRequestObservationsCacheReadPresence(t *testing.T) {
 }
 
 func TestRequestObservationsBillingRawQuantities(t *testing.T) {
-	claude := parseClaudeUsage([]byte(`{"usage":{"input_tokens":10,"cache_read_input_tokens":3,"cache_creation_input_tokens":2,"output_tokens":2,"inference_geo":"us"}}`))
-	if claude.BillingMetadata == nil || claude.BillingMetadata.ContextInputTokens == nil || *claude.BillingMetadata.ContextInputTokens != 15 || claude.BillingMetadata.Region != "us" || claude.BillingMetadata.RegionSource != "usage.inference_geo" {
+	claude := parseClaudeUsage(
+		[]byte(
+			(`{"usage":{"input_tokens":10,"cache_read_input_tokens":3,"cache_creation_input_tokens":2,` +
+				`"output_tokens":2,"inference_geo":"us"}}`),
+		),
+	)
+	if claude.BillingMetadata == nil || claude.BillingMetadata.ContextInputTokens == nil ||
+		*claude.BillingMetadata.ContextInputTokens != 15 ||
+		claude.BillingMetadata.Region != "us" ||
+		claude.BillingMetadata.RegionSource != "usage.inference_geo" {
 		t.Fatalf("Claude billing metadata=%+v", claude.BillingMetadata)
 	}
-	gemini := parseGeminiUsage([]byte(`{"usageMetadata":{"promptTokenCount":10,"toolUsePromptTokenCount":4,"cachedContentTokenCount":3,"candidatesTokenCount":2,"thoughtsTokenCount":1,"totalTokenCount":17,"promptTokensDetails":[{"modality":"TEXT","tokenCount":6},{"modality":"IMAGE","tokenCount":4}],"cacheTokensDetails":[{"modality":"TEXT","tokenCount":2},{"modality":"IMAGE","tokenCount":1}],"toolUsePromptTokensDetails":[{"modality":"TEXT","tokenCount":1},{"modality":"IMAGE","tokenCount":3}],"candidatesTokensDetails":[{"modality":"TEXT","tokenCount":2}]}}`))
-	if gemini.BillingMetadata == nil || gemini.BillingMetadata.ContextInputTokens == nil || *gemini.BillingMetadata.ContextInputTokens != 10 || gemini.InputTokens != 14 {
+	gemini := parseGeminiUsage(
+		[]byte(
+			(`{"usageMetadata":{"promptTokenCount":10,"toolUsePromptTokenCount":4,"cachedContentTokenCount":3,` +
+				`"candidatesTokenCount":2,"thoughtsTokenCount":1,"totalTokenCount":17,"promptTokensDetails":[{` +
+				`"modality":"TEXT","tokenCount":6},{"modality":"IMAGE","tokenCount":4}],"cacheTokensDetails":[{` +
+				`"modality":"TEXT","tokenCount":2},{"modality":"IMAGE","tokenCount":1}],` +
+				`"toolUsePromptTokensDetails":[{"modality":"TEXT","tokenCount":1},{"modality":"IMAGE",` +
+				`"tokenCount":3}],"candidatesTokensDetails":[{"modality":"TEXT","tokenCount":2}]}}`),
+		),
+	)
+	if gemini.BillingMetadata == nil || gemini.BillingMetadata.ContextInputTokens == nil ||
+		*gemini.BillingMetadata.ContextInputTokens != 10 ||
+		gemini.InputTokens != 14 {
 		t.Fatalf("Gemini context includes tool use: %+v", gemini)
 	}
 	want := []usage.ModalityTokenUsage{
@@ -1120,23 +1408,43 @@ func TestRequestObservationsBillingRawQuantities(t *testing.T) {
 		t.Fatalf("Gemini modality groups=%+v", gemini.BillingMetadata.Modalities)
 	}
 	for _, node := range []string{
-		`{"input_tokens":100,"output_tokens":2,"input_tokens_details":{"cached_tokens":3,"cache_write_tokens":20,"cache_write_tokens_details":{"ttl_5m_tokens":3,"ttl_1h_tokens":4,"ttl_30m_tokens":5,"ttl_12h_tokens":8}}}`,
-		`{"prompt_tokens":100,"completion_tokens":2,"prompt_tokens_details":{"cached_tokens":3,"cache_write_tokens":20,"cache_creation":{"ephemeral_5m_input_tokens":3,"ephemeral_1h_input_tokens":4}},"input_tokens_details":{"cache_write_tokens_details":{"ttl_30m_tokens":5,"ttl_12h_tokens":8}}}`,
+		(`{"input_tokens":100,"output_tokens":2,"input_tokens_details":{"cached_tokens":3,` +
+			`"cache_write_tokens":20,"cache_write_tokens_details":{"ttl_5m_tokens":3,"ttl_1h_tokens":4,` +
+			`"ttl_30m_tokens":5,"ttl_12h_tokens":8}}}`),
+		(`{"prompt_tokens":100,"completion_tokens":2,"prompt_tokens_details":{"cached_tokens":3,` +
+			`"cache_write_tokens":20,"cache_creation":{"ephemeral_5m_input_tokens":3,"ephemeral_1h_input_tokens":4}}` +
+			`,"input_tokens_details":{"cache_write_tokens_details":{"ttl_30m_tokens":5,"ttl_12h_tokens":8}}}`),
 	} {
 		detail := parseOpenAIStyleUsageNode(gjson.Parse(node))
-		if detail.CacheCreationTokens != 20 || detail.CacheCreation5mInputTokens != 3 || detail.CacheCreation1hInputTokens != 4 || detail.CacheCreation30mInputTokens != 5 || detail.CacheCreation12hInputTokens != 8 || detail.TokenBreakdown.Input.UncachedTokens != 77 || detail.BillingMetadata == nil || *detail.BillingMetadata.ContextInputTokens != 100 {
+		if detail.CacheCreationTokens != 20 || detail.CacheCreation5mInputTokens != 3 ||
+			detail.CacheCreation1hInputTokens != 4 ||
+			detail.CacheCreation30mInputTokens != 5 ||
+			detail.CacheCreation12hInputTokens != 8 ||
+			detail.TokenBreakdown.Input.UncachedTokens != 77 ||
+			detail.BillingMetadata == nil ||
+			*detail.BillingMetadata.ContextInputTokens != 100 {
 			t.Fatalf("TTL detail duplicated aggregate: %+v", detail)
 		}
 	}
-	image, ok := parseCodexImageToolUsage([]byte(`{"response":{"tool_usage":{"image_gen":{"input_tokens":10,"output_tokens":4,"total_tokens":14,"cached_tokens":3,"input_tokens_details":{"text_tokens":6,"image_tokens":4},"output_tokens_details":{"text_tokens":1,"image_tokens":3},"cached_tokens_details":{"cached_text_tokens":2,"cached_image_tokens":1}}}}}`))
-	if !ok || !image.CacheReadReported || image.CacheReadTokens != 3 || image.BillingMetadata == nil || !image.BillingMetadata.ChargesReported || len(image.BillingMetadata.Modalities) != 6 {
+	image, ok := parseCodexImageToolUsage(
+		[]byte(
+			(`{"response":{"tool_usage":{"image_gen":{"input_tokens":10,"output_tokens":4,"total_tokens":14,` +
+				`"cached_tokens":3,"input_tokens_details":{"text_tokens":6,"image_tokens":4},` +
+				`"output_tokens_details":{"text_tokens":1,"image_tokens":3},"cached_tokens_details":{` +
+				`"cached_text_tokens":2,"cached_image_tokens":1}}}}}`),
+		),
+	)
+	if !ok || !image.CacheReadReported || image.CacheReadTokens != 3 || image.BillingMetadata == nil ||
+		!image.BillingMetadata.ChargesReported ||
+		len(image.BillingMetadata.Modalities) != 6 {
 		t.Fatalf("image child usage=%+v", image)
 	}
 	ctx, records := requestObservationCapture(t)
 	reporter := newUsageReporter(ctx, "codex", "main-model", nil)
 	reporter.publishAdditionalModel(ctx, "gpt-image-2", image)
 	child := requestObservationRecord(t, records)
-	if child.Detail.InputTokens != 10 || child.Detail.CacheReadTokens != 3 || child.BillingMetadata == nil || len(child.BillingMetadata.Modalities) != 6 {
+	if child.Detail.InputTokens != 10 || child.Detail.CacheReadTokens != 3 || child.BillingMetadata == nil ||
+		len(child.BillingMetadata.Modalities) != 6 {
 		t.Fatalf("image child metadata lost: %+v", child)
 	}
 }
@@ -1151,7 +1459,9 @@ func TestRequestObservationsKimiHeaderTTLRetryIsolation(t *testing.T) {
 	recordAPIResponseMetadata(
 		ctx, nil, 200, http.Header{"Msh-Usage-Cache-Write-Tokens-5m": {"0"}, "Msh-Usage-Cache-Write-Tokens-1h": {"7"}},
 	)
-	if reporter.cacheWrite5mTokens == nil || *reporter.cacheWrite5mTokens != 0 || reporter.cacheWrite1hTokens == nil || *reporter.cacheWrite1hTokens != 7 {
+	if reporter.cacheWrite5mTokens == nil || *reporter.cacheWrite5mTokens != 0 ||
+		reporter.cacheWrite1hTokens == nil ||
+		*reporter.cacheWrite1hTokens != 7 {
 		t.Fatal("response TTL headers lost their explicit zero")
 	}
 	recordUpstreamRequest(
@@ -1159,7 +1469,9 @@ func TestRequestObservationsKimiHeaderTTLRetryIsolation(t *testing.T) {
 	)
 	reporter.publishFailure(ctx, errors.New("synthetic retry failure"))
 	got := requestObservationRecord(t, records)
-	if reporter.cacheWrite5mTokens != nil || reporter.cacheWrite1hTokens != nil || got.Detail.CacheCreation5mInputTokens != 0 || got.Detail.CacheCreation1hInputTokens != 0 {
+	if reporter.cacheWrite5mTokens != nil || reporter.cacheWrite1hTokens != nil ||
+		got.Detail.CacheCreation5mInputTokens != 0 ||
+		got.Detail.CacheCreation1hInputTokens != 0 {
 		t.Fatalf("retry retained TTL headers: %+v", got.Detail)
 	}
 	ctx, records = requestObservationCapture(t)
@@ -1173,7 +1485,8 @@ func TestRequestObservationsKimiHeaderTTLRetryIsolation(t *testing.T) {
 	)
 	reporter.publish(ctx, usage.Detail{CacheCreationTokens: 7})
 	got = requestObservationRecord(t, records)
-	if got.Detail.CacheCreationTokens != 7 || got.Detail.CacheCreation5mInputTokens != 0 || got.Detail.CacheCreation1hInputTokens != 7 {
+	if got.Detail.CacheCreationTokens != 7 || got.Detail.CacheCreation5mInputTokens != 0 ||
+		got.Detail.CacheCreation1hInputTokens != 7 {
 		t.Fatalf("TTL headers not published independently: %+v", got.Detail)
 	}
 }
@@ -1194,13 +1507,16 @@ func TestRequestObservationsChargesNeedCompleteReportedSources(t *testing.T) {
 		},
 		{
 			name: "reported-search", provider: "claude", request: `{"tools":[{"type":"web_search_20250305"}]}`,
-			response: `{"type":"message","stop_reason":"end_turn","usage":{"server_tool_use":{"web_search_requests":2}}}`,
+			response: (`{"type":"message","stop_reason":"end_turn","usage":{` +
+				`"server_tool_use":{"web_search_requests":2}}}`),
 			reported: true, quantity: 2,
 		},
 		{
 			name: "free-code-with-reported-search", provider: "claude",
-			request:  `{"tools":[{"type":"web_search_20260209"},{"type":"code_execution_20250825"}]}`,
-			response: `{"type":"message","stop_reason":"end_turn","usage":{"server_tool_use":{"web_search_requests":2,"code_execution_requests":1}}}`,
+			request: `{"tools":[{"type":"web_search_20260209"},{"type":"code_execution_20250825"}]}`,
+			response: ((`{"type":"message","stop_reason":"end_turn","usage":{` +
+				`"server_tool_use":{"web_search_requests":2,`) +
+				`"code_execution_requests":1}}}`),
 			reported: true, quantity: 2,
 		},
 		{
@@ -1209,8 +1525,9 @@ func TestRequestObservationsChargesNeedCompleteReportedSources(t *testing.T) {
 		},
 		{
 			name: "code-without-duration", provider: "claude",
-			request:  `{"tools":[{"type":"code_execution_20250825"}]}`,
-			response: `{"type":"message","stop_reason":"end_turn","usage":{"server_tool_use":{"code_execution_requests":1}}}`,
+			request: `{"tools":[{"type":"code_execution_20250825"}]}`,
+			response: (`{"type":"message","stop_reason":"end_turn","usage":{` +
+				`"server_tool_use":{"code_execution_requests":1}}}`),
 		},
 		{
 			name: "incomplete", provider: "claude", request: `{}`,
@@ -1226,11 +1543,13 @@ func TestRequestObservationsChargesNeedCompleteReportedSources(t *testing.T) {
 		},
 		{
 			name: "undeclared-hosted-search", provider: "openai", request: `{}`,
-			response: `{"type":"response.completed","response":{"output":[{"type":"web_search_call","status":"completed"}]}}`,
+			response: (`{"type":"response.completed","response":{"output":[{` +
+				`"type":"web_search_call","status":"completed"}]}}`),
 		},
 		{
 			name: "undeclared-code", provider: "claude", request: `{}`,
-			response: `{"type":"message","stop_reason":"end_turn","usage":{"server_tool_use":{"code_execution_requests":1}}}`,
+			response: (`{"type":"message","stop_reason":"end_turn","usage":{` +
+				`"server_tool_use":{"code_execution_requests":1}}}`),
 		},
 		{
 			name: "meta-produced-images", provider: "meta",
@@ -1259,7 +1578,9 @@ func TestRequestObservationsChargesNeedCompleteReportedSources(t *testing.T) {
 				if got.BillingMetadata == nil || got.BillingMetadata.ChargesReported != test.reported {
 					t.Fatalf("charge coverage=%+v", got.BillingMetadata)
 				}
-				if test.quantity > 0 && (len(got.BillingMetadata.Charges) != 1 || got.BillingMetadata.Charges[0].Quantity != test.quantity) {
+				if test.quantity > 0 &&
+					(len(
+						got.BillingMetadata.Charges) != 1 || got.BillingMetadata.Charges[0].Quantity != test.quantity) {
 					t.Fatalf("charge quantities=%+v", got.BillingMetadata.Charges)
 				}
 			},
@@ -1278,7 +1599,7 @@ func TestRequestObservationsWebsocketConnectionURLLifecycle(t *testing.T) {
 							if err != nil {
 								return
 							}
-							defer conn.Close()
+							defer closeWebsocketFixture(conn)
 							for {
 								if _, _, err := conn.ReadMessage(); err != nil {
 									return
@@ -1333,8 +1654,14 @@ func TestRequestObservationsWebsocketConnectionURLLifecycle(t *testing.T) {
 							t.Fatal("session did not reuse its connection")
 						}
 					}
-					if closer.responseURL == "" || got.ResponseURL != closer.responseURL || got.ResponseURLSource != wantSource || got.ResponseURLStatus != "observed" {
-						t.Fatalf("connection address observation=%+v, resource URL=%q", got, closer.responseURL)
+					if closer.responseURL == "" || got.ResponseURL != closer.responseURL ||
+						got.ResponseURLSource != wantSource ||
+						got.ResponseURLStatus != "observed" {
+						t.Fatalf(
+							"connection address observation=%+v, resource URL=%q",
+							got,
+							closer.responseURL,
+						)
 					}
 					if index == 2 && closer == previous {
 						t.Fatal("replacement retained the old connection address")
@@ -1368,7 +1695,10 @@ func TestRequestObservationsBillingDeliveryIsolated(t *testing.T) {
 	metadata.Modalities[0].Tokens = 999
 	metadata.Charges[0].Quantity = 999
 	got := requestObservationRecord(t, records)
-	if !got.CacheReadReported || got.BillingMetadata == nil || *got.BillingMetadata.ContextInputTokens != 10 || got.BillingMetadata.Modalities[0].Tokens != 1 || got.BillingMetadata.Charges[0].Quantity != 2 {
+	if !got.CacheReadReported || got.BillingMetadata == nil ||
+		*got.BillingMetadata.ContextInputTokens != 10 ||
+		got.BillingMetadata.Modalities[0].Tokens != 1 ||
+		got.BillingMetadata.Charges[0].Quantity != 2 {
 		t.Fatalf("queued billing metadata retained caller-owned data: %+v", got.BillingMetadata)
 	}
 	if err := usage.PublishRecord(ctx, usage.Record{Failed: true, BillingMetadata: metadata}); err != nil {
@@ -1382,8 +1712,19 @@ func TestRequestObservationsBillingDeliveryIsolated(t *testing.T) {
 
 func TestRequestObservationsGeminiModalityStreamMerge(t *testing.T) {
 	var buffer streamUsageBuffer
-	buffer.observeGeminiStream([]byte(`{"usageMetadata":{"promptTokenCount":10,"cachedContentTokenCount":3,"promptTokensDetails":[{"modality":"TEXT","tokenCount":10}],"cacheTokensDetails":[{"modality":"TEXT","tokenCount":3}]}}`))
-	buffer.observeGeminiStream([]byte(`{"usageMetadata":{"toolUsePromptTokenCount":4,"toolUsePromptTokensDetails":[{"modality":"TEXT","tokenCount":4}],"candidatesTokenCount":2,"candidatesTokensDetails":[{"modality":"TEXT","tokenCount":2}]}}`))
+	buffer.observeGeminiStream(
+		[]byte(
+			(`{"usageMetadata":{"promptTokenCount":10,"cachedContentTokenCount":3,"promptTokensDetails":[{` +
+				`"modality":"TEXT","tokenCount":10}],"cacheTokensDetails":[{"modality":"TEXT","tokenCount":3}]}}`),
+		),
+	)
+	buffer.observeGeminiStream(
+		[]byte(
+			(`{"usageMetadata":{"toolUsePromptTokenCount":4,"toolUsePromptTokensDetails":[{"modality":"TEXT",` +
+				`"tokenCount":4}],"candidatesTokenCount":2,"candidatesTokensDetails":[{"modality":"TEXT",` +
+				`"tokenCount":2}]}}`),
+		),
+	)
 	metadata := buffer.detail.BillingMetadata
 	if metadata == nil || metadata.ContextInputTokens == nil || *metadata.ContextInputTokens != 10 {
 		t.Fatalf("stream lost raw context: %+v", metadata)
@@ -1396,8 +1737,15 @@ func TestRequestObservationsGeminiModalityStreamMerge(t *testing.T) {
 		t.Fatalf("stream double-counted prompt/cache/tool groups: %+v", metadata.Modalities)
 	}
 	before := buffer.detail
-	buffer.observeGeminiStream([]byte(`{"usageMetadata":{"promptTokenCount":0,"candidatesTokenCount":0,"totalTokenCount":0,"cachedContentTokenCount":0}}`))
-	if buffer.detail.InputTokens != before.InputTokens || buffer.detail.OutputTokens != before.OutputTokens || buffer.detail.CacheReadTokens != before.CacheReadTokens {
+	buffer.observeGeminiStream(
+		[]byte(
+			(`{"usageMetadata":{"promptTokenCount":0,"candidatesTokenCount":0,"totalTokenCount":0,` +
+				`"cachedContentTokenCount":0}}`),
+		),
+	)
+	if buffer.detail.InputTokens != before.InputTokens ||
+		buffer.detail.OutputTokens != before.OutputTokens ||
+		buffer.detail.CacheReadTokens != before.CacheReadTokens {
 		t.Fatal("zero placeholder changed the existing stream quantity contract")
 	}
 	buffer.observeGeminiStream([]byte(`{"usageMetadata":{"cachedContentTokenCount":0}}`))
@@ -1421,18 +1769,29 @@ func TestRequestObservationsBillingRegionsRequireOfficialEndpoint(t *testing.T) 
 		{"xai", "https://api.x.ai/v1/responses", "global"}, {"xai", "https://us.api.x.ai/v1/responses", "us"},
 		{"xai", "https://proxy.example.test/us/responses", ""}, {
 			"vertex",
-			"https://us-central1-aiplatform.googleapis.com/v1/projects/example/locations/us-central1/publishers/google/models/example:generateContent",
+			("https://us-central1-aiplatform.googleapis.com/v1/projects/example/locations/us-central1/publishers/" +
+				"google/models/example:generateContent"),
 			"us-central1",
 		},
 		{
 			"vertex",
-			"https://aiplatform.googleapis.com/v1/projects/example/locations/us-central1/publishers/google/models/example:generateContent",
+			("https://aiplatform.googleapis.com/v1/projects/example/locations/us-central1/publishers/google/" +
+				"models/example:generateContent"),
 			"us-central1",
 		},
 		{
 			"vertex",
-			"https://us-central1.aiplatform.googleapis.com/v1/projects/example/locations/us-central1/publishers/google/models/example:generateContent",
+			("https://us-central1.aiplatform.googleapis.com/v1/projects/example/locations/us-central1/publishers/" +
+				"google/models/example:generateContent"),
 			"",
+		},
+		{
+			"vertex", "https://aiplatform.us.rep.googleapis.com" +
+				"/v1/projects/example/locations/us/endpoints/openapi/chat/completions", "us",
+		},
+		{
+			"vertex", "https://aiplatform.eu.rep.googleapis.com" +
+				"/v1/projects/example/locations/eu/endpoints/openapi/chat/completions", "eu",
 		},
 		{"vertex", "https://proxy.example.test/v1/projects/example/locations/us-central1/models/example", ""},
 	} {

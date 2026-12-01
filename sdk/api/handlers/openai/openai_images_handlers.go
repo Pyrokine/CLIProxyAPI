@@ -21,6 +21,7 @@ import (
 	internalconfig "github.com/Pyrokine/CLIProxyAPI/v6/internal/config"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/registry"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/thinking"
+	"github.com/Pyrokine/CLIProxyAPI/v6/internal/util"
 	"github.com/Pyrokine/CLIProxyAPI/v6/sdk/api/handlers"
 	coreexecutor "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/executor"
 	cliproxyusage "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/usage"
@@ -44,6 +45,7 @@ const (
 	maxImagesEditMultipartBodyBytes   = 50 << 20
 	maxImagesEditMultipartMemoryBytes = 8 << 20
 	maxResponsesSSEFrameBytes         = 50 << 20
+	maxSSEFragmentInsertions          = 64
 )
 
 type imageCallResult struct {
@@ -70,6 +72,7 @@ type materializedImageArtifact struct {
 
 type sseFrameAccumulator struct {
 	pending              []byte
+	fragmentInsertions   []sseFragmentInsertion
 	maxPending           int
 	validateDataJSON     bool
 	isCodexClient        bool
@@ -93,14 +96,26 @@ func newResponsesSSEFrameAccumulator() *sseFrameAccumulator {
 
 func (a *sseFrameAccumulator) appendFrame(frames *[][]byte, frame []byte) bool {
 	if a.validateDataJSON {
+		if next := skipResponsesEmptyMetadataBeforeFrame(frame); len(next) != len(frame) {
+			frame = next
+			a.fragmentInsertions = nil
+		}
+	}
+	frame = recoverResponsesSSEFrame(frame, a.fragmentInsertions)
+	a.fragmentInsertions = nil
+	if a.frameExceedsLimit(len(frame)) {
+		return false
+	}
+	if a.validateDataJSON {
 		if a.sawResponsesTerminal {
 			return true
 		}
-		if shouldFilterPrivateResponsesSSEEvent(responsesSSEEventName(frame), a.isCodexClient) {
+		eventName := responsesSSEEventName(frame)
+		if shouldFilterPrivateResponsesSSEEvent(eventName, a.isCodexClient) {
 			return true
 		}
 		payload, hasData, valid := responsesSSEDataPayload(frame)
-		if hasData && valid && !bytes.Equal(payload, []byte("[DONE]")) &&
+		if hasData && eventName != "error" && eventName != "response.failed" &&
 			shouldFilterPrivateResponsesSSEEvent(gjson.GetBytes(payload, "type").String(), a.isCodexClient) {
 			return true
 		}
@@ -108,6 +123,13 @@ func (a *sseFrameAccumulator) appendFrame(frames *[][]byte, frame []byte) bool {
 			a.pending = nil
 			a.err = fmt.Errorf("responses SSE stream ended with malformed data")
 			return false
+		}
+		switch responsesSSEEventName(frame) {
+		case "response.completed", "response.done", "response.incomplete":
+			if responsesSSEType(frame, payload) == "" {
+				a.err = errors.New("responses SSE terminal event is missing its data object")
+				return false
+			}
 		}
 		if info := inspectImageSSEFrame(frame); info.err != nil {
 			cleaned, err := sanitizeOpenAIUpstreamErrorFrame(frame)
@@ -119,7 +141,7 @@ func (a *sseFrameAccumulator) appendFrame(frames *[][]byte, frame []byte) bool {
 			a.sawResponsesTerminal = true
 			a.failure = inspectImageSSEFrame(cleaned).err
 		} else if hasData && !bytes.Equal(payload, []byte("[DONE]")) {
-			switch strings.TrimSpace(gjson.GetBytes(payload, "type").String()) {
+			switch responsesSSEType(frame, payload) {
 			case "response.output_item.done":
 				if item := gjson.GetBytes(payload, "item"); item.IsObject() && item.Get("type").String() != "" {
 					if index := gjson.GetBytes(payload, "output_index"); index.Exists() {
@@ -183,6 +205,7 @@ func (a *sseFrameAccumulator) frameExceedsLimit(size int) bool {
 		return false
 	}
 	a.pending = nil
+	a.fragmentInsertions = nil
 	streamName := "image"
 	if a.validateDataJSON {
 		streamName = "Responses"
@@ -204,12 +227,14 @@ func (a *sseFrameAccumulator) AddChunk(chunk []byte) [][]byte {
 			if a.frameExceedsLimit(len(a.pending) + len(chunk)) {
 				return frames
 			}
+			a.noteFragmentInsertion(chunk)
 			a.pending = append(a.pending, chunk...)
 			return frames
 		}
 		if a.frameExceedsLimit(len(a.pending) + prefixLen) {
 			return frames
 		}
+		a.noteFragmentInsertion(chunk[:prefixLen])
 		frame := make([]byte, 0, len(a.pending)+prefixLen)
 		frame = append(frame, a.pending...)
 		frame = append(frame, chunk[:prefixLen]...)
@@ -249,6 +274,26 @@ func (a *sseFrameAccumulator) AddChunk(chunk []byte) [][]byte {
 	}
 	a.pending = append(a.pending[:0], remaining...)
 	return frames
+}
+
+func (a *sseFrameAccumulator) noteFragmentInsertion(chunk []byte) {
+	if len(a.fragmentInsertions) >= maxSSEFragmentInsertions || a.pending[len(a.pending)-1] == '\n' {
+		return
+	}
+	insertion := sseFragmentInsertion{start: len(a.pending)}
+	switch {
+	case bytes.Equal(chunk, []byte(": keep-alive")), bytes.Equal(chunk, []byte(": keepalive")):
+		insertion.size = len(chunk)
+		insertion.comment = true
+	case bytes.HasPrefix(chunk, []byte("data:")):
+		insertion.size = len("data:")
+		if len(chunk) > insertion.size && chunk[insertion.size] == ' ' {
+			insertion.size++
+		}
+	default:
+		return
+	}
+	a.fragmentInsertions = append(a.fragmentInsertions, insertion)
 }
 
 //goland:noinspection GoUnnecessarilyExportedIdentifiers
@@ -404,7 +449,8 @@ func inspectImageSSEFrame(frame []byte) imageSSEFrameInfo {
 		}
 	}
 	for _, path := range []string{"error", "response.error"} {
-		if value := gjson.GetBytes(payload, path); value.Exists() && value.Type != gjson.Null {
+		if value := gjson.GetBytes(payload, path); value.IsObject() ||
+			(value.Type == gjson.String && strings.TrimSpace(value.String()) != "") {
 			info.err = imageSSEEventError(payload)
 			return info
 		}
@@ -424,16 +470,7 @@ func inspectImageSSEFrame(frame []byte) imageSSEFrameInfo {
 }
 
 func imageSSEEventError(payload []byte) error {
-	status := int(gjson.GetBytes(payload, "status").Int())
-	if status <= 0 {
-		status = int(gjson.GetBytes(payload, "status_code").Int())
-	}
-	if status <= 0 {
-		status = int(gjson.GetBytes(payload, "response.status_code").Int())
-	}
-	if status <= 0 {
-		status = http.StatusBadGateway
-	}
+	status := responsesPayloadErrorStatus(payload, http.StatusBadGateway)
 	message := ""
 	for _, path := range []string{"error.message", "response.error.message", "message"} {
 		if value := strings.TrimSpace(gjson.GetBytes(payload, path).String()); value != "" {
@@ -1322,12 +1359,26 @@ func (h *APIHandler) handleXAIImages(
 	responseFormat string,
 	streamPrefix string,
 	stream bool,
+	implicitFields ...string,
 ) {
+	if responseFormat == "" {
+		implicitFields = append(implicitFields, "response_format")
+	}
+	original := xaiReq
+	for _, field := range implicitFields {
+		var err error
+		original, err = sjson.DeleteBytes(original, field)
+		if err != nil {
+			h.WriteErrorResponse(c, imageErrorMessage(err, http.StatusInternalServerError))
+			return
+		}
+	}
+	request := &util.XAIImageRequest{OriginalRequest: original, ResponseFormat: responseFormat}
 	if stream {
-		h.streamXAIImages(c, xaiReq, routeModel, responseFormat, streamPrefix)
+		h.streamXAIImages(c, xaiReq, routeModel, request, streamPrefix)
 		return
 	}
-	h.collectXAIImages(c, xaiReq, routeModel, responseFormat)
+	h.collectXAIImages(c, xaiReq, routeModel, request)
 }
 
 func (h *APIHandler) handleOpenAICompatImages(
@@ -1457,11 +1508,11 @@ func (h *APIHandler) writeInitialStreamError(
 	if c.Writer.Written() {
 		handlers.MarkStreamRequestFailure(c, imageHandlerError(errMsg))
 	}
-	if !c.Writer.Written() || errMsg.DirectResponse {
-		return h.WriteAcknowledgedStreamError(c, flusher, errMsg)
-	}
-	errWrite := handlers.DeliverStreamResponse(
+	errWrite := handlers.DeliverTerminalStreamResponse(
 		c.Writer, flusher, func() error {
+			if !c.Writer.Written() || errMsg.DirectResponse {
+				return h.WriteErrorResponseWithError(c, errMsg)
+			}
 			message := http.StatusText(errMsg.StatusCode)
 			if errMsg.Error != nil {
 				message = errMsg.Error.Error()
@@ -1713,10 +1764,11 @@ func (h *APIHandler) forwardRawImageStreamChunksWithMode(
 	return resultErr
 }
 
-func (h *APIHandler) collectXAIImages(c *gin.Context, xaiReq []byte, routeModel string, responseFormat string) {
+func (h *APIHandler) collectXAIImages(c *gin.Context, xaiReq []byte, routeModel string, request *util.XAIImageRequest) {
 	c.Header("Content-Type", "application/json")
 
 	cliCtx, cliCancel := h.GetContextWithCancel(h, c, context.Background())
+	cliCtx = util.WithXAIImageRequest(cliCtx, request)
 	cliCtx, deferredUsage := withDeferredImageUsage(cliCtx)
 	var finalErr error
 	defer func() { deferredUsage.Complete(cliCtx, finalErr) }()
@@ -1738,7 +1790,7 @@ func (h *APIHandler) collectXAIImages(c *gin.Context, xaiReq []byte, routeModel 
 		return
 	}
 
-	out, err := h.buildImagesAPIResponseFromXAI(cliCtx, c, resp, responseFormat)
+	out, err := h.buildImagesAPIResponseFromXAI(cliCtx, c, resp, request.ResponseFormat)
 	if err != nil {
 		errMsg := imageErrorMessage(err, http.StatusBadGateway)
 		finalErr = imageHandlerError(errMsg)
@@ -1757,7 +1809,7 @@ func (h *APIHandler) streamXAIImages(
 	c *gin.Context,
 	xaiReq []byte,
 	routeModel string,
-	responseFormat string,
+	request *util.XAIImageRequest,
 	streamPrefix string,
 ) {
 	flusher, ok := c.Writer.(http.Flusher)
@@ -1776,6 +1828,7 @@ func (h *APIHandler) streamXAIImages(
 	cliCtx, cliCancel := h.GetContextWithCancel(h, c, context.Background())
 	cliCtx, cancelWait := context.WithCancelCause(cliCtx)
 	defer cancelWait(nil)
+	cliCtx = util.WithXAIImageRequest(cliCtx, request)
 	cliCtx, deferredUsage := withDeferredImageUsage(cliCtx)
 	var finalErr error
 	defer func() { deferredUsage.Complete(cliCtx, finalErr) }()
@@ -1818,7 +1871,7 @@ func (h *APIHandler) streamXAIImages(
 	handlers.WriteUpstreamHeaders(c.Writer.Header(), upstreamHeaders)
 
 	eventName := streamPrefix + ".completed"
-	responseFormat = normalizeImagesResponseFormat(responseFormat)
+	responseFormat := normalizeImagesResponseFormat(request.ResponseFormat)
 	for _, img := range results {
 		artifact, errMaterialize := h.materializeImageSource(cliCtx, c, img.B64JSON, img.MimeType, img.URL)
 		if errMaterialize != nil {
@@ -1886,7 +1939,7 @@ func (h *APIHandler) ImagesGenerations(c *gin.Context) {
 	rawJSON, err := handlers.ReadRequestBody(c)
 	if err != nil {
 		c.JSON(
-			http.StatusBadRequest, handlers.ErrorResponse{
+			handlers.RequestBodyErrorStatus(err), handlers.ErrorResponse{
 				Error: handlers.ErrorDetail{
 					Message: fmt.Sprintf("Invalid request: %v", err),
 					Type:    "invalid_request_error",
@@ -1942,8 +1995,17 @@ func (h *APIHandler) ImagesGenerations(c *gin.Context) {
 	}
 	if isXAIImagesModel(imageModel) {
 		xaiReq := buildXAIImagesGenerationsRequest(rawJSON, imageModel, responseFormat)
+		aspect, resolution, _, _ := xaiImagesEditOptionsFromJSON(rawJSON)
+		var implicitFields []string
+		if aspect == "" {
+			implicitFields = append(implicitFields, "aspect_ratio")
+		}
+		if resolution == "" {
+			implicitFields = append(implicitFields, "resolution")
+		}
+		requestedFormat := strings.TrimSpace(gjson.GetBytes(rawJSON, "response_format").String())
 		//noinspection GoMaybeNil
-		h.handleXAIImages(c, xaiReq, imageModel, responseFormat, "image_generation", stream)
+		h.handleXAIImages(c, xaiReq, imageModel, requestedFormat, "image_generation", stream, implicitFields...)
 		return
 	}
 	if isOpenAICompatImagesModel(imageModel) {
@@ -2164,7 +2226,8 @@ func (h *APIHandler) imagesEditsFromMultipart(c *gin.Context) {
 		xaiReq := buildXAIImagesEditRequest(
 			imageModel, prompt, images, responseFormat, aspectRatio, resolution, c.PostForm("quality"), n,
 		)
-		h.handleXAIImages(c, xaiReq, imageModel, responseFormat, "image_edit", stream)
+		requestedFormat := strings.TrimSpace(c.PostForm("response_format"))
+		h.handleXAIImages(c, xaiReq, imageModel, requestedFormat, "image_edit", stream)
 		return
 	}
 
@@ -2213,7 +2276,7 @@ func (h *APIHandler) imagesEditsFromJSON(c *gin.Context) {
 	rawJSON, err := handlers.ReadRequestBody(c)
 	if err != nil {
 		c.JSON(
-			http.StatusBadRequest, handlers.ErrorResponse{
+			handlers.RequestBodyErrorStatus(err), handlers.ErrorResponse{
 				Error: handlers.ErrorDetail{
 					Message: fmt.Sprintf("Invalid request: %v", err),
 					Type:    "invalid_request_error",
@@ -2283,7 +2346,8 @@ func (h *APIHandler) imagesEditsFromJSON(c *gin.Context) {
 		xaiReq := buildXAIImagesEditRequest(
 			imageModel, prompt, xaiImages, responseFormat, aspectRatio, resolution, quality, n,
 		)
-		h.handleXAIImages(c, xaiReq, imageModel, responseFormat, "image_edit", stream)
+		requestedFormat := strings.TrimSpace(gjson.GetBytes(rawJSON, "response_format").String())
+		h.handleXAIImages(c, xaiReq, imageModel, requestedFormat, "image_edit", stream)
 		return
 	}
 

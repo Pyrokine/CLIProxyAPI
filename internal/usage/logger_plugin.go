@@ -4,6 +4,7 @@
 package usage
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -84,6 +85,17 @@ func thinkingFromCore(src *coreusage.Thinking) *Thinking {
 	)
 }
 
+func recordServiceTiers(ctx context.Context, record *coreusage.Record) (legacy, requested, sent, response string) {
+	legacy = cmp.Or(strings.TrimSpace(record.RequestServiceTier), strings.TrimSpace(record.ServiceTier))
+	if legacy == "" {
+		legacy = coreusage.ServiceTierFromContext(ctx)
+	}
+	response = cmp.Or(
+		strings.TrimSpace(record.ResponseServiceTier), strings.TrimSpace(record.Detail.ResponseServiceTier),
+	)
+	return legacy, strings.TrimSpace(record.RequestedServiceTier), strings.TrimSpace(record.SentServiceTier), response
+}
+
 // HandleUsage implements coreusage.Plugin.
 // When a global Persister is registered, records are routed through it (v2 path).
 // Otherwise, the legacy RequestStatistics is used as fallback.
@@ -142,17 +154,8 @@ func (p *loggerPlugin) HandleUsage(ctx context.Context, record coreusage.Record)
 	if reasoningEffort == "" {
 		reasoningEffort = coreusage.ReasoningEffortFromContext(ctx)
 	}
-	requestServiceTier := strings.TrimSpace(record.RequestServiceTier)
-	if requestServiceTier == "" {
-		requestServiceTier = strings.TrimSpace(record.ServiceTier)
-	}
-	if requestServiceTier == "" {
-		requestServiceTier = coreusage.ServiceTierFromContext(ctx)
-	}
-	responseServiceTier := strings.TrimSpace(record.ResponseServiceTier)
-	if responseServiceTier == "" {
-		responseServiceTier = strings.TrimSpace(record.Detail.ResponseServiceTier)
-	}
+	legacyTier, requestedTier, sentTier, responseServiceTier := recordServiceTiers(ctx, &record)
+	requestServiceTier := cmp.Or(requestedTier, legacyTier)
 	executorType := strings.TrimSpace(record.ExecutorType)
 
 	persister := p.persister
@@ -182,8 +185,10 @@ func (p *loggerPlugin) HandleUsage(ctx context.Context, record coreusage.Record)
 			cacheWrite30mTokens:    usageDetail.CacheCreation30mInputTokens,
 			cacheWrite12hTokens:    usageDetail.CacheCreation12hInputTokens,
 			ReasoningEffort:        reasoningEffort,
-			ServiceTier:            requestServiceTier,
+			ServiceTier:            legacyTier,
 			RequestServiceTier:     requestServiceTier,
+			RequestedServiceTier:   requestedTier,
+			SentServiceTier:        sentTier,
 			ResponseServiceTier:    responseServiceTier,
 			ClientModel:            record.ClientModel,
 			UpstreamURL:            util.SanitizeUpstreamURL(record.UpstreamURL),
@@ -280,6 +285,8 @@ type requestDetail struct {
 	ReasoningEffort        string                     `json:"reasoning_effort,omitempty"`
 	ServiceTier            string                     `json:"service_tier,omitempty"`
 	RequestServiceTier     string                     `json:"request_service_tier,omitempty"`
+	RequestedServiceTier   string                     `json:"requested_service_tier,omitempty"`
+	SentServiceTier        string                     `json:"sent_service_tier,omitempty"`
 	ResponseServiceTier    string                     `json:"response_service_tier,omitempty"`
 	RequestSpeed           string                     `json:"request_speed,omitempty"`
 	ResponseSpeed          string                     `json:"response_speed,omitempty"`
@@ -436,17 +443,8 @@ func (s *RequestStatistics) record(ctx context.Context, record coreusage.Record)
 	if reasoningEffort == "" {
 		reasoningEffort = coreusage.ReasoningEffortFromContext(ctx)
 	}
-	requestServiceTier := strings.TrimSpace(record.RequestServiceTier)
-	if requestServiceTier == "" {
-		requestServiceTier = strings.TrimSpace(record.ServiceTier)
-	}
-	if requestServiceTier == "" {
-		requestServiceTier = coreusage.ServiceTierFromContext(ctx)
-	}
-	responseServiceTier := strings.TrimSpace(record.ResponseServiceTier)
-	if responseServiceTier == "" {
-		responseServiceTier = strings.TrimSpace(record.Detail.ResponseServiceTier)
-	}
+	legacyTier, requestedTier, sentTier, responseServiceTier := recordServiceTiers(ctx, &record)
+	requestServiceTier := cmp.Or(requestedTier, legacyTier)
 	executorType := strings.TrimSpace(record.ExecutorType)
 	dayKey := timestamp.Format("2006-01-02")
 	hourKey := timestamp.Hour()
@@ -485,8 +483,10 @@ func (s *RequestStatistics) record(ctx context.Context, record coreusage.Record)
 			AccountingVersion:      coreusage.TokenAccountingSchemaVersion,
 			TokenBreakdown:         usageDetail.TokenBreakdown,
 			ReasoningEffort:        reasoningEffort,
-			ServiceTier:            requestServiceTier,
+			ServiceTier:            legacyTier,
 			RequestServiceTier:     requestServiceTier,
+			RequestedServiceTier:   requestedTier,
+			SentServiceTier:        sentTier,
 			ResponseServiceTier:    responseServiceTier,
 			ClientModel:            record.ClientModel,
 			UpstreamURL:            util.SanitizeUpstreamURL(record.UpstreamURL),
@@ -679,6 +679,8 @@ func estimateRequestDetailBytes(detail requestDetail) int64 {
 				len(detail.ReasoningEffort)+
 				len(detail.ServiceTier)+
 				len(detail.RequestServiceTier)+
+				len(detail.RequestedServiceTier)+
+				len(detail.SentServiceTier)+
 				len(detail.ResponseServiceTier)+
 				len(detail.ClientModel)+
 				len(detail.UpstreamURL)+
@@ -700,7 +702,9 @@ func estimateRequestDetailBytes(detail requestDetail) int64 {
 			estimatedBytes += int64(len(value.Category)+len(value.Modality))*legacySnapshotJSONStringExpansion + 128
 		}
 		for _, value := range metadata.Charges {
-			estimatedBytes += int64(len(value.Kind)+len(value.Unit)+len(value.Resolution))*legacySnapshotJSONStringExpansion + 128
+			estimatedBytes += int64(
+				len(value.Kind)+len(value.Unit)+len(value.Resolution),
+			)*legacySnapshotJSONStringExpansion + 128
 		}
 	}
 	if detail.Thinking != nil {
@@ -922,10 +926,9 @@ func (s *RequestStatistics) mergeSnapshot(snapshot StatisticsSnapshot, hooks ...
 				s.recordImported(apiName, modelName, stats, detail)
 				result.Added++
 				if len(hooks) > 0 && hooks[0] != nil {
-					requestServiceTier := strings.TrimSpace(detail.RequestServiceTier)
-					if requestServiceTier == "" {
-						requestServiceTier = strings.TrimSpace(detail.ServiceTier)
-					}
+					serviceTier, requestServiceTier := projectRequestServiceTiers(
+						detail.ServiceTier, detail.RequestServiceTier, detail.RequestedServiceTier,
+					)
 					hooks[0](
 						FlatDetail{
 							Timestamp:              detail.Timestamp,
@@ -946,8 +949,10 @@ func (s *RequestStatistics) mergeSnapshot(snapshot StatisticsSnapshot, hooks ...
 							AccountingVersion:      detail.AccountingVersion,
 							TokenBreakdown:         detail.TokenBreakdown,
 							ReasoningEffort:        strings.TrimSpace(detail.ReasoningEffort),
-							ServiceTier:            requestServiceTier,
+							ServiceTier:            serviceTier,
 							RequestServiceTier:     requestServiceTier,
+							RequestedServiceTier:   strings.TrimSpace(detail.RequestedServiceTier),
+							SentServiceTier:        strings.TrimSpace(detail.SentServiceTier),
 							ResponseServiceTier:    strings.TrimSpace(detail.ResponseServiceTier),
 							ClientModel:            detail.ClientModel,
 							UpstreamURL:            util.SanitizeUpstreamURL(detail.UpstreamURL),

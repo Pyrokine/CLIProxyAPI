@@ -40,6 +40,8 @@ type eventMetadata struct {
 	ReasoningEffort        string                     `json:"reasoning_effort,omitempty"`
 	ServiceTier            string                     `json:"service_tier,omitempty"`
 	RequestServiceTier     string                     `json:"request_service_tier,omitempty"`
+	ClientTierObserved     bool                       `json:"request_service_tier_observed,omitempty"`
+	SentServiceTier        string                     `json:"sent_service_tier,omitempty"`
 	ResponseServiceTier    string                     `json:"response_service_tier,omitempty"`
 	RequestSpeed           string                     `json:"request_speed,omitempty"`
 	ResponseSpeed          string                     `json:"response_speed,omitempty"`
@@ -80,10 +82,8 @@ func encodeEventMetadata(d *FlatDetail) (any, error) {
 	if d == nil {
 		return nil, nil
 	}
-	requestServiceTier := strings.TrimSpace(d.RequestServiceTier)
-	if requestServiceTier == "" {
-		requestServiceTier = strings.TrimSpace(d.ServiceTier)
-	}
+	requestedTier := strings.TrimSpace(d.RequestedServiceTier)
+	legacyTier, requestServiceTier := projectRequestServiceTiers(d.ServiceTier, d.RequestServiceTier, requestedTier)
 	responseHeaders := sanitizeResponseHeaders(d.ResponseHeaders)
 	if d.metadataTrusted {
 		responseHeaders = cloneHTTPHeader(d.ResponseHeaders)
@@ -116,8 +116,10 @@ func encodeEventMetadata(d *FlatDetail) (any, error) {
 		AccountingVersion:      accountingVersion,
 		TokenBreakdown:         tokenBreakdown,
 		ReasoningEffort:        strings.TrimSpace(d.ReasoningEffort),
-		ServiceTier:            requestServiceTier,
+		ServiceTier:            legacyTier,
 		RequestServiceTier:     requestServiceTier,
+		ClientTierObserved:     requestedTier != "",
+		SentServiceTier:        strings.TrimSpace(d.SentServiceTier),
 		ResponseServiceTier:    strings.TrimSpace(d.ResponseServiceTier),
 		ClientModel:            d.ClientModel,
 		UpstreamURL:            util.SanitizeUpstreamURL(d.UpstreamURL),
@@ -151,6 +153,8 @@ func encodeEventMetadata(d *FlatDetail) (any, error) {
 		meta.TokenBreakdown == nil &&
 		meta.ReasoningEffort == "" &&
 		meta.ServiceTier == "" &&
+		!meta.ClientTierObserved &&
+		meta.SentServiceTier == "" &&
 		meta.ResponseServiceTier == "" &&
 		meta.ClientModel == "" &&
 		meta.UpstreamURL == "" &&
@@ -213,6 +217,7 @@ func boundEventMetadata(meta *eventMetadata) {
 		&meta.ReasoningEffort,
 		&meta.ServiceTier,
 		&meta.RequestServiceTier,
+		&meta.SentServiceTier,
 		&meta.ResponseServiceTier,
 		&meta.ClientModel,
 		&meta.UpstreamModel,
@@ -382,12 +387,14 @@ func decodeEventMetadata(d *FlatDetail, raw sql.NullString) error {
 		return errors.New("usage: accounting version has no token breakdown")
 	}
 	d.ReasoningEffort = strings.TrimSpace(meta.ReasoningEffort)
-	d.RequestServiceTier = strings.TrimSpace(meta.RequestServiceTier)
-	if d.RequestServiceTier == "" {
-		d.RequestServiceTier = strings.TrimSpace(meta.ServiceTier)
+	d.ServiceTier = meta.ServiceTier
+	d.RequestServiceTier = meta.RequestServiceTier
+	if meta.ClientTierObserved {
+		d.RequestedServiceTier = d.RequestServiceTier
 	}
-	d.ServiceTier = d.RequestServiceTier
-	d.ResponseServiceTier = strings.TrimSpace(meta.ResponseServiceTier)
+	d.SentServiceTier = meta.SentServiceTier
+	d.ResponseServiceTier = meta.ResponseServiceTier
+	normalizeFlatDetailServiceTiers(d)
 	d.ClientModel = strings.TrimSpace(meta.ClientModel)
 	d.UpstreamURL = util.SanitizeUpstreamURL(meta.UpstreamURL)
 	d.ResponseURL = util.SanitizeUpstreamURL(meta.ResponseURL)
@@ -429,7 +436,8 @@ func decodeEventTokenBreakdown(raw sql.NullString) (*coreusage.TokenBreakdown, e
 	}
 	detail := FlatDetail{AccountingVersion: accounting.AccountingVersion}
 	if accounting.TokenBreakdown != nil {
-		if !accounting.TokenBreakdown.Valid() || accounting.AccountingVersion != coreusage.TokenAccountingSchemaVersion {
+		if !accounting.TokenBreakdown.Valid() ||
+			accounting.AccountingVersion != coreusage.TokenAccountingSchemaVersion {
 			return nil, errors.New("usage: invalid token breakdown metadata")
 		}
 		detail.TokenBreakdown = *accounting.TokenBreakdown

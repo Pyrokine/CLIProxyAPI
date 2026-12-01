@@ -27,7 +27,8 @@ func removeEventFields(t *testing.T, db *sql.DB) {
 			t.Fatal(err)
 		}
 	}
-	if _, err := db.Exec("DROP TABLE event_fields; DELETE FROM meta WHERE key IN ('event_fields_version','event_fields_cursor','event_fields_task_v1')"); err != nil {
+	if _, err := db.Exec(("DROP TABLE event_fields; DELETE FROM meta WHERE key IN ('event_fields_version'," +
+		"'event_fields_cursor','event_fields_task_v1')")); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -76,6 +77,13 @@ func eventStorageDigests(t *testing.T, db *sql.DB) map[string][32]byte {
 	return result
 }
 
+func rollbackTestTx(t *testing.T, tx *sql.Tx) {
+	t.Helper()
+	if err := tx.Rollback(); err != nil && !errors.Is(err, sql.ErrTxDone) {
+		t.Errorf("roll back test transaction: %v", err)
+	}
+}
+
 func seedEventFieldsHistory(t *testing.T, store *sqliteStore, count int) time.Time {
 	t.Helper()
 	removeEventFields(t, store.db)
@@ -84,7 +92,7 @@ func seedEventFieldsHistory(t *testing.T, store *sqliteStore, count int) time.Ti
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer tx.Rollback()
+	defer rollbackTestTx(t, tx)
 	for i := range count {
 		detail := FlatDetail{
 			Timestamp: base.Add(time.Duration(i) * time.Second), Model: "history-model", Source: "history-source",
@@ -162,7 +170,8 @@ func TestEventFieldsUpgradePreservesCanonicalHistoryAndResumes(t *testing.T) {
 	}
 	checkPage()
 	if _, err := store.db.Exec(
-		`CREATE TRIGGER reject_event_backfill_update BEFORE UPDATE ON events BEGIN SELECT RAISE(ABORT,'history update'); END;
+		`CREATE TRIGGER reject_event_backfill_update BEFORE UPDATE ON events BEGIN SELECT RAISE(ABORT,'history ` +
+			`update'); END;
 CREATE TRIGGER reject_event_backfill_delete BEFORE DELETE ON events BEGIN SELECT RAISE(ABORT,'history delete'); END;`,
 	); err != nil {
 		t.Fatal(err)
@@ -182,7 +191,9 @@ CREATE TRIGGER reject_event_backfill_delete BEFORE DELETE ON events BEGIN SELECT
 	if _, err := store.backfillEventFieldsPage(canceled); !errors.Is(err, context.Canceled) {
 		t.Fatalf("canceled page error=%v", err)
 	}
-	if _, err := store.db.Exec("CREATE TRIGGER reject_event_fields_page BEFORE INSERT ON event_fields WHEN NEW.id>128 BEGIN SELECT RAISE(ABORT,'injected upgrade failure'); END"); err != nil {
+	if _, err := store.db.Exec(
+		("CREATE TRIGGER reject_event_fields_page BEFORE INSERT ON event_fields WHEN NEW.id>128 BEGIN " +
+			"SELECT RAISE(ABORT,'injected upgrade failure'); END")); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := store.backfillEventFieldsPage(t.Context()); err == nil {
@@ -316,7 +327,9 @@ func TestEventFieldsUpdatesAndFailuresRemainAtomic(t *testing.T) {
 		t.Fatal(err)
 	}
 	before := eventStorageDigests(t, store.db)
-	if _, err := store.db.Exec("CREATE TRIGGER fail_field_cost BEFORE UPDATE OF cost_micro ON event_fields BEGIN SELECT RAISE(ABORT,'field cost failure'); END"); err != nil {
+	if _, err := store.db.Exec(
+		("CREATE TRIGGER fail_field_cost BEFORE UPDATE OF cost_micro ON event_fields BEGIN SELECT " +
+			"RAISE(ABORT,'field cost failure'); END")); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := store.db.Exec("UPDATE events SET cost_micro=cost_micro+1"); err == nil {
@@ -325,19 +338,26 @@ func TestEventFieldsUpdatesAndFailuresRemainAtomic(t *testing.T) {
 	if got := eventStorageDigests(t, store.db); !reflect.DeepEqual(got, before) {
 		t.Fatal("failed projection changed canonical data")
 	}
-	if _, err := store.db.Exec("DROP TRIGGER fail_field_cost; CREATE TRIGGER reject_field_metadata_reprice BEFORE UPDATE OF metadata_state,observed_speed,pricing_metadata,request_speed,response_speed,ts_ns,model_id,api_key_id,source_id,auth_index_id,credential_id,provider_id,failed,total_tokens ON event_fields BEGIN SELECT RAISE(ABORT,'reparsed metadata'); END"); err != nil {
+	if _, err := store.db.Exec(
+		("DROP TRIGGER fail_field_cost; CREATE TRIGGER reject_field_metadata_reprice BEFORE UPDATE OF " +
+			"metadata_state,observed_speed,pricing_metadata,request_speed,response_speed,ts_ns,model_id," +
+			"api_key_id,source_id,auth_index_id,credential_id,provider_id,failed,total_tokens ON " +
+			"event_fields BEGIN SELECT RAISE(ABORT,'reparsed metadata'); END")); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := store.db.Exec("UPDATE events SET cost_micro=cost_micro+1"); err != nil {
 		t.Fatal(err)
 	}
 	var actual, projected int64
-	if err := store.db.QueryRow("SELECT events.cost_micro,event_fields.cost_micro FROM events JOIN event_fields USING(id)").Scan(
+	if err := store.db.QueryRow(
+		"SELECT events.cost_micro,event_fields.cost_micro FROM events JOIN event_fields USING(id)").Scan(
 		&actual, &projected,
 	); err != nil || actual != projected {
 		t.Fatalf("cost=%d projected=%d error=%v", actual, projected, err)
 	}
-	if _, err := store.db.Exec("DROP TRIGGER reject_field_metadata_reprice; UPDATE events SET metadata=json_set(metadata,'$.response_service_tier','priority')"); err != nil {
+	if _, err := store.db.Exec(
+		("DROP TRIGGER reject_field_metadata_reprice; UPDATE events SET metadata=json_set(metadata," +
+			"'$.response_service_tier','priority')")); err != nil {
 		t.Fatal(err)
 	}
 	var speed, effort string
@@ -425,7 +445,10 @@ repriced:
 	if err := store.db.QueryRow("SELECT COUNT(*) FROM events").Scan(&count); err != nil || count != history+200 {
 		t.Fatalf("events=%d error=%v", count, err)
 	}
-	if err := store.db.QueryRow("SELECT COUNT(*) FROM events e LEFT JOIN event_fields f ON f.id=e.id WHERE f.id IS NULL OR f.ts_ns<>e.ts_ns OR f.total_tokens<>e.total_tokens OR f.cost_micro<>e.cost_micro OR f.cost_status<>e.cost_status").Scan(&mismatched); err != nil || mismatched != 0 {
+	if err := store.db.QueryRow(("SELECT COUNT(*) FROM events e LEFT JOIN event_fields f ON f.id=e.id WHERE " +
+		"f.id IS NULL OR f.ts_ns<>e.ts_ns OR f.total_tokens<>e.total_tokens OR " +
+		"f.cost_micro<>e.cost_micro OR f.cost_status<>e.cost_status")).Scan(&mismatched); err != nil ||
+		mismatched != 0 {
 		t.Fatalf("mismatched=%d error=%v", mismatched, err)
 	}
 }
@@ -440,7 +463,11 @@ func TestEventFieldsSchemaReadableByExistingSQLiteTools(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer store.Close()
+	defer func() {
+		if err := store.Close(); err != nil {
+			t.Errorf("close test store: %v", err)
+		}
+	}()
 	seedEventFieldsHistory(t, store, 4)
 	if err := ensureEventFields(t.Context(), store.db); err != nil {
 		t.Fatal(err)
@@ -454,7 +481,9 @@ func TestEventFieldsSchemaReadableByExistingSQLiteTools(t *testing.T) {
 			break
 		}
 	}
-	if err := store.Close(); err != nil {
+	err = store.Close()
+	store = nil
+	if err != nil {
 		t.Fatal(err)
 	}
 	const script = `import json, sqlite3, sys
@@ -465,8 +494,10 @@ with sqlite3.connect('file:' + sys.argv[1] + '?mode=ro', uri=True) as db:
     assert db.execute("SELECT value FROM meta WHERE key='event_fields_cursor'").fetchone() == ('complete',)
     assert db.execute('SELECT COUNT(*) FROM events').fetchone() == (4,)
     assert db.execute('SELECT COUNT(*) FROM event_fields').fetchone() == (4,)
-    assert db.execute('SELECT COUNT(*) FROM events e JOIN event_fields f ON f.id=e.id WHERE e.ts_ns<>f.ts_ns OR e.cost_micro<>f.cost_micro').fetchone() == (0,)
-    assert db.execute("SELECT COUNT(*) FROM sqlite_master WHERE type='trigger' AND name LIKE 'event_fields_%'").fetchone() == (5,)
+    assert db.execute('SELECT COUNT(*) FROM events e JOIN event_fields f ON f.id=e.id WHERE ` +
+		`e.ts_ns<>f.ts_ns OR e.cost_micro<>f.cost_micro').fetchone() == (0,)
+    assert db.execute("SELECT COUNT(*) FROM sqlite_master WHERE type='trigger' AND name LIKE ` +
+		`'event_fields_%'").fetchone() == (5,)
 print(json.dumps({'sqlite_version': sqlite3.sqlite_version, 'schema_readable': True, 'canonical_rows': 4}))
 `
 	output, err := exec.CommandContext(t.Context(), python, "-I", "-c", script, path).CombinedOutput()
@@ -538,7 +569,7 @@ func TestStorageUpgradeStatusCountsGapsDeletesAndOnlineWrites(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer tx.Rollback()
+	defer rollbackTestTx(t, tx)
 	detail := FlatDetail{
 		Timestamp: base.Add(time.Hour), Model: "live", RequestID: "live-status",
 		Tokens: tokenStats{InputTokens: 1, TotalTokens: 1},
@@ -562,7 +593,8 @@ func TestStorageUpgradeStatusCountsGapsDeletesAndOnlineWrites(t *testing.T) {
 	completed := assertStorageUpgradeCounts(t, store, "complete", 272, 272)
 	started, errStart := time.Parse(time.RFC3339Nano, completed.StartedAt)
 	finished, errEnd := time.Parse(time.RFC3339Nano, completed.CompletedAt)
-	if errStart != nil || errEnd != nil || finished.Before(started) || completed.UpdatedAt != completed.CompletedAt || completed.StartedAt != status.StartedAt {
+	if errStart != nil || errEnd != nil || finished.Before(started) || completed.UpdatedAt != completed.CompletedAt ||
+		completed.StartedAt != status.StartedAt {
 		t.Fatalf("completed times=%+v parse=%v/%v", completed, errStart, errEnd)
 	}
 	if err := store.Close(); err != nil {
@@ -575,7 +607,8 @@ func TestStorageUpgradeStatusCountsGapsDeletesAndOnlineWrites(t *testing.T) {
 	stop := store.startEventFieldsUpgrade(t.Context())
 	stop()
 	reopened := assertStorageUpgradeCounts(t, store, "complete", 272, 272)
-	if reopened.StartedAt != completed.StartedAt || reopened.CompletedAt != completed.CompletedAt || reopened.UpdatedAt != completed.UpdatedAt {
+	if reopened.StartedAt != completed.StartedAt || reopened.CompletedAt != completed.CompletedAt ||
+		reopened.UpdatedAt != completed.UpdatedAt {
 		t.Fatalf("reopen changed recorded times: %+v -> %+v", completed, reopened)
 	}
 }
@@ -606,7 +639,8 @@ func TestStorageUpgradeStatusPreservesUnknownLegacyTimes(t *testing.T) {
 				stop := store.startEventFieldsUpgrade(t.Context())
 				stop()
 				status := assertStorageUpgradeCounts(t, store, "complete", 1, 1)
-				if status.StartedAt != "" || complete && (status.CompletedAt != "" || status.UpdatedAt != "") || !complete && status.CompletedAt == "" {
+				if status.StartedAt != "" || complete && (status.CompletedAt != "" || status.UpdatedAt != "") ||
+					!complete && status.CompletedAt == "" {
 					t.Fatalf("fabricated or missing observed times: %+v", status)
 				}
 			},
@@ -628,7 +662,9 @@ func TestStorageUpgradeStatusPublishesFailureCancellationAndResume(t *testing.T)
 	if _, err := store.backfillEventFieldsPage(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.db.Exec("CREATE TRIGGER fail_upgrade BEFORE INSERT ON event_fields WHEN NEW.id>128 BEGIN SELECT RAISE(ABORT,'injected page failure'); END"); err != nil {
+	if _, err := store.db.Exec(
+		("CREATE TRIGGER fail_upgrade BEFORE INSERT ON event_fields WHEN NEW.id>128 BEGIN SELECT " +
+			"RAISE(ABORT,'injected page failure'); END")); err != nil {
 		t.Fatal(err)
 	}
 	stop := store.startEventFieldsUpgrade(t.Context())
@@ -676,8 +712,10 @@ func TestStorageUpgradeStatusRetainsFailureWhenMetaCannotBeWritten(t *testing.T)
 		t.Fatal(err)
 	}
 	if _, err := store.db.Exec(
-		`CREATE TRIGGER fail_upgrade BEFORE INSERT ON event_fields BEGIN SELECT RAISE(ABORT,'injected capacity failure'); END;
-	CREATE TRIGGER fail_status BEFORE INSERT ON meta WHEN NEW.key='event_fields_task_v1' AND json_extract(NEW.value,'$.status')='error' BEGIN SELECT RAISE(ABORT,'status write unavailable'); END;`,
+		`CREATE TRIGGER fail_upgrade BEFORE INSERT ON event_fields BEGIN SELECT RAISE(ABORT,'injected capacity ` +
+			`failure'); END;
+	CREATE TRIGGER fail_status BEFORE INSERT ON meta WHEN NEW.key='event_fields_task_v1' AND ` +
+			`json_extract(NEW.value,'$.status')='error' BEGIN SELECT RAISE(ABORT,'status write unavailable'); END;`,
 	); err != nil {
 		t.Fatal(err)
 	}
@@ -795,7 +833,11 @@ func TestStorageUpgradeCapacityReserveScalesAndCaps(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				defer f.Close()
+				defer func() {
+					if err := f.Close(); err != nil {
+						t.Errorf("close capacity file: %v", err)
+					}
+				}()
 				maximum := int64(limitMB) << 20
 				reserve := min(maximum/100, int64(64<<20))
 				if err := f.Truncate(maximum - reserve - 1); err != nil {
@@ -847,7 +889,11 @@ func TestStorageUpgradeYieldsCapacityToLiveWriterAndResumes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer store.Close()
+	defer func() {
+		if err := store.Close(); err != nil {
+			t.Errorf("close test store: %v", err)
+		}
+	}()
 	base := seedEventFieldsHistory(t, store, 273)
 	if err := ensureEventFields(t.Context(), store.db); err != nil {
 		t.Fatal(err)
@@ -916,7 +962,9 @@ func TestStorageUpgradeYieldsCapacityToLiveWriterAndResumes(t *testing.T) {
 		t.Fatalf("paused cursor=%q error=%v", cursor, err)
 	}
 	p.SetRetention(config.UsageRetention{Days: -1, MaxDBSizeMB: 128})
-	if err := store.Close(); err != nil {
+	err = store.Close()
+	store = nil
+	if err != nil {
 		t.Fatal(err)
 	}
 	reopened := NewPersister(dir, config.UsageRetention{Days: -1, MaxDBSizeMB: 128})
@@ -929,7 +977,11 @@ func TestStorageUpgradeYieldsCapacityToLiveWriterAndResumes(t *testing.T) {
 			t.Fatal(err)
 		}
 		if status.Status == "complete" {
-			if status.ProcessedEvents == nil || *status.ProcessedEvents != 274 || status.TotalEvents == nil || *status.TotalEvents != 274 || status.StartedAt != paused.StartedAt || status.CompletedAt == "" || status.Error != "" {
+			if status.ProcessedEvents == nil || *status.ProcessedEvents != 274 || status.TotalEvents == nil ||
+				*status.TotalEvents != 274 ||
+				status.StartedAt != paused.StartedAt ||
+				status.CompletedAt == "" ||
+				status.Error != "" {
 				t.Fatalf("resumed=%+v", status)
 			}
 			break
@@ -955,7 +1007,11 @@ func TestStorageUpgradeStatusReadOnlySnapshotUsesCountIndexes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer rows.Close()
+	defer func() {
+		if err := rows.Close(); err != nil {
+			t.Errorf("close EXPLAIN rows: %v", err)
+		}
+	}()
 	var plan strings.Builder
 	for rows.Next() {
 		var id, parent, unused int
@@ -1003,13 +1059,16 @@ json_object('reasoning_effort','high','response_service_tier','default','payload
 		ctx, store.db, base.UnixNano(), base.Add(30*24*time.Hour).UnixNano(), EventFilters{Search: "pending-auth"},
 		"timestamp", true,
 	)
-	if err != nil || prepared.total != matched {
-		t.Fatalf("partial count=%d error=%v", prepared.total, err)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if prepared.total != matched {
+		t.Fatalf("partial count=%d, want %d", prepared.total, matched)
 	}
 	if strings.Contains(prepared.fromSQL, "UNION") || strings.Contains(prepared.fromSQL, "FROM event_fields") {
 		t.Fatalf("partial upgrade used an unflattenable combined source: %s", prepared.fromSQL)
 	}
-	pageProjection := strings.SplitN(prepared.pageSQL(), " FROM ", 2)[0]
+	pageProjection, _, _ := strings.Cut(prepared.pageSQL(), " FROM ")
 	if strings.Contains(pageProjection, "events.metadata,") || strings.HasSuffix(
 		pageProjection, "events.metadata",
 	) || strings.Contains(pageProjection, "events.*") {
@@ -1048,7 +1107,8 @@ json_object('reasoning_effort','high','response_service_tier','default','payload
 			t.Fatalf("partial compact=%t total=%d rows=%d error=%v", compact, total, len(details), err)
 		}
 		for i, detail := range details {
-			if detail.ReasoningEffort != "high" || detail.AuthIndex != "pending-auth" || !detail.Timestamp.Equal(base.Add(time.Duration(events-i)*time.Second)) {
+			if detail.ReasoningEffort != "high" || detail.AuthIndex != "pending-auth" ||
+				!detail.Timestamp.Equal(base.Add(time.Duration(events-i)*time.Second)) {
 				t.Fatalf("partial compact=%t detail=%+v", compact, detail)
 			}
 		}

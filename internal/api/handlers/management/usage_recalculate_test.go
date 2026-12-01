@@ -125,31 +125,30 @@ func TestRecalculateCostsStartsOnceAndPublishesStatus(t *testing.T) {
 
 	close(release)
 	deadline := time.Now().Add(2 * time.Second)
-	for {
-		status := getRecalculateCostsStatus(t, h)
-		if !status.Running {
-			if status.Status != "ok" || status.Error != "" {
-				t.Fatalf("completed status = %+v", status)
-			}
-			startedAt, errStart := time.Parse(time.RFC3339Nano, status.StartedAt)
-			completedAt, errEnd := time.Parse(time.RFC3339Nano, status.CompletedAt)
-			if errStart != nil || errEnd != nil || completedAt.Before(startedAt) || status.UpdatedAt != status.CompletedAt {
-				t.Fatalf("completed times = %+v, parse errors=%v/%v", status, errStart, errEnd)
-			}
-			persister.Stop()
-			reopened := usage.NewPersister(baseDir, config.UsageRetention{})
-			reopened.Start(context.Background())
-			defer reopened.Stop()
-			restored := getRecalculateCostsStatus(t, &Handler{usagePersister: reopened})
-			if restored.StartedAt != status.StartedAt || restored.CompletedAt != status.CompletedAt || restored.UpdatedAt != status.UpdatedAt {
-				t.Fatalf("reopen changed recorded times: %+v -> %+v", status, restored)
-			}
-			break
-		}
+	status := getRecalculateCostsStatus(t, h)
+	for status.Running {
 		if time.Now().After(deadline) {
 			t.Fatalf("recalculation did not finish: %+v", status)
 		}
 		time.Sleep(10 * time.Millisecond)
+		status = getRecalculateCostsStatus(t, h)
+	}
+	if status.Status != "ok" || status.Error != "" {
+		t.Fatalf("completed status = %+v", status)
+	}
+	startedAt, errStart := time.Parse(time.RFC3339Nano, status.StartedAt)
+	completedAt, errEnd := time.Parse(time.RFC3339Nano, status.CompletedAt)
+	if errStart != nil || errEnd != nil || completedAt.Before(startedAt) || status.UpdatedAt != status.CompletedAt {
+		t.Fatalf("completed times = %+v, parse errors=%v/%v", status, errStart, errEnd)
+	}
+	persister.Stop()
+	reopened := usage.NewPersister(baseDir, config.UsageRetention{})
+	reopened.Start(context.Background())
+	defer reopened.Stop()
+	restored := getRecalculateCostsStatus(t, &Handler{usagePersister: reopened})
+	if restored.StartedAt != status.StartedAt || restored.CompletedAt != status.CompletedAt ||
+		restored.UpdatedAt != status.UpdatedAt {
+		t.Fatalf("reopen changed recorded times: %+v -> %+v", status, restored)
 	}
 }
 
@@ -181,7 +180,8 @@ func TestUsageStorageUpgradeHTTPStatusIsReadOnlyAndReportsErrors(t *testing.T) {
 				if err := json.Unmarshal(response.Body.Bytes(), &status); err != nil {
 					t.Fatal(err)
 				}
-				if status.Status != test.wantStatus || status.Running || test.wantStatus == "error" && status.Error == "" {
+				if status.Status != test.wantStatus || status.Running ||
+					test.wantStatus == "error" && status.Error == "" {
 					t.Fatalf("status=%+v", status)
 				}
 			},
@@ -206,10 +206,14 @@ func TestUsageStorageUpgradeHTTPStatusIsReadOnlyAndReportsErrors(t *testing.T) {
 			t.Fatal(err)
 		}
 		if canceled {
-			if response.Code != http.StatusInternalServerError || status.Status != "error" || status.Running || status.Error == "" {
+			if response.Code != http.StatusInternalServerError || status.Status != "error" || status.Running ||
+				status.Error == "" {
 				t.Fatalf("canceled status HTTP=%d %+v", response.Code, status)
 			}
-		} else if response.Code != http.StatusOK || status.Status != "complete" || status.Running || status.ProcessedEvents == nil || *status.ProcessedEvents != 0 || status.TotalEvents == nil || *status.TotalEvents != 0 || status.Percent == nil || *status.Percent != 100 || status.StartedAt != "" || status.CompletedAt != "" {
+		} else if response.Code != http.StatusOK ||
+			status.Status != "complete" || status.Running || status.ProcessedEvents == nil ||
+			*status.ProcessedEvents != 0 || status.TotalEvents == nil || *status.TotalEvents != 0 ||
+			status.Percent == nil || *status.Percent != 100 || status.StartedAt != "" || status.CompletedAt != "" {
 			t.Fatalf("complete empty status HTTP=%d %+v", response.Code, status)
 		}
 		if costs := p.RecalculateCostsStatus(); costs.Status != "idle" || costs.Running {

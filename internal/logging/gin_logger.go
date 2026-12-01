@@ -37,7 +37,11 @@ func GinLogrusLogger() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		start := time.Now()
 		path := c.Request.URL.Path
-		raw := util.MaskSensitiveQuery(c.Request.URL.RawQuery)
+		var raw string
+		// SIWC queries can contain callback capabilities or credential identifiers.
+		if !strings.HasPrefix(path, "/v0/management/oauth/siwc/") {
+			raw = util.MaskSensitiveRequestQuery(c.Request)
+		}
 
 		var requestID string
 		if requiresRequestID(path) {

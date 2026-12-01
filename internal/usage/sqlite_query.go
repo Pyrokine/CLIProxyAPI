@@ -62,9 +62,9 @@ var (
 // must resolve to "api_key_id IS NULL", which a regular IN-list cannot
 // express because SQL's NULL semantics make `col IN (NULL)` always false.
 type resolvedFilter struct {
+	ids          []int64
 	active       bool
 	matchedAny   bool
-	ids          []int64
 	includesNone bool
 }
 
@@ -2002,6 +2002,8 @@ func (s *sqliteStore) queryCompactEvents(
 		metadataValue("$.thinking") + ", " +
 		metadataValue("$.service_tier") + ", " +
 		metadataValue("$.request_service_tier") + ", " +
+		eventMetadataValueSQL("events.", "request_service_tier_observed") + ", " +
+		eventMetadataValueSQL("events.", "sent_service_tier") + ", " +
 		metadataValue("$.response_service_tier") + ", " +
 		metadataValue("$.client_model") + ", " +
 		metadataValue("$.upstream_url") + ", " +
@@ -2043,7 +2045,8 @@ func (s *sqliteStore) queryCompactEvents(
 		var latencyMs, timeToFirstByteMs, totalDurationMs, completed sql.NullInt64
 		var requestID, reasoningEffort, thinking sql.NullString
 		var pricingReceipt, artifactState, artifactHomeIP sql.NullString
-		var serviceTier, requestServiceTier, responseServiceTier sql.NullString
+		var serviceTier, requestServiceTier, sentServiceTier, responseServiceTier sql.NullString
+		var clientTierObserved sql.NullBool
 		var clientModel, upstreamURL, upstreamModel, responseModel sql.NullString
 		var responseURL, responseURLSource, responseURLStatus, upstreamNextHopStatus sql.NullString
 		var responseProvider, responseProviderSource, requestSpeed, responseSpeed sql.NullString
@@ -2082,6 +2085,8 @@ func (s *sqliteStore) queryCompactEvents(
 			&thinking,
 			&serviceTier,
 			&requestServiceTier,
+			&clientTierObserved,
+			&sentServiceTier,
 			&responseServiceTier,
 			&clientModel,
 			&upstreamURL,
@@ -2138,9 +2143,13 @@ func (s *sqliteStore) queryCompactEvents(
 		}
 		detail.RequestID = strings.TrimSpace(requestID.String)
 		detail.ReasoningEffort = strings.TrimSpace(reasoningEffort.String)
-		detail.ServiceTier = strings.TrimSpace(serviceTier.String)
-		detail.RequestServiceTier = strings.TrimSpace(requestServiceTier.String)
-		detail.ResponseServiceTier = strings.TrimSpace(responseServiceTier.String)
+		detail.ServiceTier = serviceTier.String
+		detail.RequestServiceTier = requestServiceTier.String
+		if clientTierObserved.Valid && clientTierObserved.Bool {
+			detail.RequestedServiceTier = detail.RequestServiceTier
+		}
+		detail.SentServiceTier = sentServiceTier.String
+		detail.ResponseServiceTier = responseServiceTier.String
 		detail.ClientModel = strings.TrimSpace(clientModel.String)
 		detail.UpstreamURL = strings.TrimSpace(upstreamURL.String)
 		detail.ResponseURL = strings.TrimSpace(responseURL.String)
@@ -2426,7 +2435,8 @@ func (s *sqliteStore) queryBackupEvents(
 	if err != nil {
 		return nil, err
 	}
-	query := "WITH event_export AS (SELECT events.id,events.request_id FROM " + source + " AS events" + whereSQL + ") " +
+	query := "WITH event_export AS (SELECT events.id,events.request_id FROM " +
+		source + " AS events" + whereSQL + ") " +
 		"SELECT events.fingerprint, events.ts_ns, " +
 		"(SELECT name FROM dim_model      WHERE id = events.model_id), " +
 		"(SELECT name FROM dim_source     WHERE id = events.source_id), " +

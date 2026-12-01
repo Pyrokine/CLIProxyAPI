@@ -354,6 +354,44 @@ func TestHomeCodexApplyPatchUsesCatalogRoutesAndCurrentConfig(t *testing.T) {
 	}
 }
 
+func TestHomeCodexNativeToolSearchRequiresAllExplicitClaudeRoutes(t *testing.T) {
+	const id = "home-order-search-alias"
+	catalog, err := modelcatalog.DecodeHomeCatalog(
+		[]byte(`{
+		"claude":[
+			{"id":"home-order-search-alias","catalog_name":"claude-sonnet-5-5",` +
+			`"native_capabilities":{"tool_search":true}},
+			{"id":"no-negotiation","catalog_name":"claude-sonnet-5-5"},
+			{"id":"explicit-off","catalog_name":"claude-sonnet-5-5","native_capabilities":{"tool_search":false}},
+			{"id":"unknown-model","native_capabilities":{"tool_search":true}},
+			{"id":"gpt-5.6-sol","catalog_name":"claude-sonnet-5-5","native_capabilities":{"tool_search":true}}
+		],
+		"codex":[{"id":"gpt-5.6-sol","native_capabilities":{"tool_search":true}},{"id":"gpt-6-sol"}]
+	}`),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := &config.Config{}
+	server := &Server{handlers: handlers.NewBaseAPIHandlers(&cfg.SDKConfig, nil)}
+	server.handlers.SetPluginHost(&homeCatalogInterceptorHost{})
+	for _, enabled := range []bool{false, true, false} {
+		updated := *cfg
+		updated.Claude.ToolSearch = enabled
+		server.setConfig(&updated)
+		models := writeHomeCatalogResponse(t, server, catalog, "cpa")
+		for _, model := range []string{
+			id, "no-negotiation", "explicit-off", "unknown-model", "gpt-5.6-sol", "gpt-6-sol",
+		} {
+			entry := uniqueHomeCodexModel(t, models, model)
+			want := model == id && enabled || model == "gpt-6-sol"
+			if got := entry["supports_search_tool"]; got != want {
+				t.Errorf("enabled=%t %s supports_search_tool = %v, want %t", enabled, model, got, want)
+			}
+		}
+	}
+}
+
 func writeHomeCatalogResponse(
 	t *testing.T,
 	server *Server,
@@ -477,6 +515,37 @@ func TestHomeModelRoutesPreserveCredentialErrors(t *testing.T) {
 				}
 			},
 		)
+	}
+}
+
+func TestHomeGeminiCatalogProjectsKnownTokenLimits(t *testing.T) {
+	catalog, err := modelcatalog.DecodeHomeCatalog(
+		[]byte(`{
+		"gemini": [
+			{"id":"fixture-gemini-limits","displayName":"Fixture","max_context_length":8192,"outputTokenLimit":1024},
+			{"id":"fixture-gemini-limits","inputTokenLimit":4096,"outputTokenLimit":2048},
+			{"id":"fixture-gemini-unreported","max_context_length":16384}
+		]
+	}`),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entries := homeModelEntries(catalog)
+	models := formatHomeGeminiModels(entries)
+	if len(models) != 2 {
+		t.Fatalf("Gemini models = %v, want two public IDs", models)
+	}
+	for _, route := range []map[string]any{models[0], formatHomeGeminiModel(entries[0])} {
+		if route["name"] != "models/fixture-gemini-limits" || route["displayName"] != "Fixture" ||
+			route["inputTokenLimit"] != 4096 || route["outputTokenLimit"] != 1024 {
+			t.Fatalf("unexpected Gemini model metadata: %v", route)
+		}
+	}
+	for _, key := range []string{"inputTokenLimit", "outputTokenLimit"} {
+		if _, reported := models[1][key]; reported {
+			t.Fatalf("unreported %s was included on %v", key, models[1])
+		}
 	}
 }
 

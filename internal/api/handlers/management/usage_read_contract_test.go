@@ -32,7 +32,8 @@ func TestUsageEventExactIDAndActualSummaryGranularity(t *testing.T) {
 					h.usagePersister = p
 					details := make([]usage.FlatDetail, newer+1)
 					if err := json.Unmarshal(
-						[]byte(`{"timestamp":"2026-10-15T15:14:00Z","model":"fixture","request_id":"Req-target","latency_ms":0,"failed":false}`),
+						[]byte((`{"timestamp":"2026-10-15T15:14:00Z","model":"fixture","request_id":"Req-target",` +
+							`"latency_ms":0,"failed":false}`)),
 						&details[0],
 					); err != nil {
 						t.Fatal(err)
@@ -100,7 +101,8 @@ func TestUsageEventExactIDAndActualSummaryGranularity(t *testing.T) {
 				for _, view := range []string{"compact", ""} {
 					query.Set("view", view)
 					exact := readPage()
-					if exact.Total != 1 || len(exact.Events) != 1 || exact.RequestIDFilter != targetID || exact.Events[0].RequestID != targetID {
+					if exact.Total != 1 || len(exact.Events) != 1 || exact.RequestIDFilter != targetID ||
+						exact.Events[0].RequestID != targetID {
 						t.Fatalf("exact request lookup: %+v", exact)
 					}
 					if exact.Events[0].LatencyMs == nil || *exact.Events[0].LatencyMs != 0 {
@@ -121,7 +123,8 @@ func TestUsageEventExactIDAndActualSummaryGranularity(t *testing.T) {
 					var summary summaryResponse
 					if err := json.Unmarshal(
 						response.Body.Bytes(), &summary,
-					); err != nil || response.Code != http.StatusOK || summary.Period.Granularity != tc.want || summary.Totals.Requests != newer+1 {
+					); err != nil || response.Code != http.StatusOK ||
+						summary.Period.Granularity != tc.want || summary.Totals.Requests != newer+1 {
 						t.Fatalf(
 							"summary grain for %s: status=%d period=%+v total=%d err=%v", tc.span, response.Code,
 							summary.Period, summary.Totals.Requests, err,
@@ -152,7 +155,11 @@ func TestUsageEventsReportReachablePagesSeparately(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
+	defer func() {
+		if err := db.Close(); err != nil {
+			t.Errorf("close usage fixture database: %v", err)
+		}
+	}()
 	if _, err := db.ExecContext(t.Context(), `INSERT INTO dim_model(id,name) VALUES(1,'fixture')`); err != nil {
 		t.Fatal(err)
 	}
@@ -168,7 +175,8 @@ func TestUsageEventsReportReachablePagesSeparately(t *testing.T) {
 	response := runConfigListRequest(h.GetUsageEvents, http.MethodGet, query+"2001", "")
 	var page compactEventsResponse
 	if err := json.Unmarshal(response.Body.Bytes(), &page); err != nil || response.Code != http.StatusOK ||
-		page.Total != 120000 || page.TotalPages != 2400 || page.AccessiblePages != 2001 || page.Page != 2001 || len(page.Events) != 50 {
+		page.Total != 120000 ||
+		page.TotalPages != 2400 || page.AccessiblePages != 2001 || page.Page != 2001 || len(page.Events) != 50 {
 		t.Fatalf(
 			"last accessible page: status=%d pagination=%+v len(events)=%d err=%v", response.Code,
 			page.eventsPagination, len(page.Events), err,

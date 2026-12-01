@@ -77,7 +77,9 @@ func TestConditionalFourCacheTTLsAndUnknownRetention(t *testing.T) {
 	pricing := defaultConditionalSnapshot()
 	detail := conditionalPricingDetail("gpt-6.2-sol", "openai", 3000, 2000, 0, 0, 3000, 4000, 1000)
 	cost, receipt, err := buildPricingReceipt(&detail, pricing, detail.Timestamp)
-	if err != nil || cost.Micro != 43700 || cost.Status != costStatusComplete || receipt.Coverage.TotalTokens != 13000 || receipt.SchemaVersion != 2 {
+	if err != nil || cost.Micro != 43700 || cost.Status != costStatusComplete ||
+		receipt.Coverage.TotalTokens != 13000 ||
+		receipt.SchemaVersion != 2 {
 		t.Fatalf("30m/12h receipt=%+v cost=%+v err=%v", receipt, cost, err)
 	}
 	detail = conditionalPricingDetail("claude-sonnet-5-5", "claude", 1000, 2000, 3000, 4000, 0, 0, 1000)
@@ -88,7 +90,8 @@ func TestConditionalFourCacheTTLsAndUnknownRetention(t *testing.T) {
 	detail = conditionalPricingDetail("gpt-6.2-sol", "openai", 3000, 2000, 0, 0, 3000, 4000, 1000)
 	detail.cacheWrite30mTokens, detail.cacheWrite12hTokens = 0, 0
 	cost, receipt, err = buildPricingReceipt(&detail, pricing, detail.Timestamp)
-	if err != nil || cost.Micro != 16200 || cost.Status != costStatusPartial || receipt.Coverage.UnpricedTokens != 7000 {
+	if err != nil || cost.Micro != 16200 || cost.Status != costStatusPartial ||
+		receipt.Coverage.UnpricedTokens != 7000 {
 		t.Fatalf("unknown TTL=%+v/%+v/%v", cost, receipt, err)
 	}
 }
@@ -116,9 +119,11 @@ func TestConditionalRequestCoverageMissingUsageAndFreeRates(t *testing.T) {
 	}
 	detail.CacheReadReported = false
 	cost, receipt, err := buildPricingReceipt(&detail, pricing, detail.Timestamp)
-	if err != nil || cost.Status != costStatusPartial || cost.Micro != 10000 || receipt.Coverage.UnpricedTokens != 1000 || !strings.Contains(
-		cost.Reason, "cache-read usage",
-	) {
+	if err != nil || cost.Status != costStatusPartial || cost.Micro != 10000 ||
+		receipt.Coverage.UnpricedTokens != 1000 ||
+		!strings.Contains(
+			cost.Reason, "cache-read usage",
+		) {
 		t.Fatalf("unknown cache usage=%+v/%+v/%v", cost, receipt, err)
 	}
 	detail = conditionalPricingDetail("glm-4.7-flash", "openai-compatibility", 1000, 0, 0, 0, 0, 0, 1000)
@@ -193,12 +198,14 @@ func TestConditionalCacheWritePresenceAndPremium(t *testing.T) {
 				detail.CacheWriteReported = test.reported
 				pricing := detailedPricingSnapshot(price, "write-presence")
 				cost, receipt, err := buildPricingReceipt(&detail, pricing, detail.Timestamp)
-				if err != nil || cost.Micro != test.micro || cost.Status != test.status || (test.status == costStatusPartial && !strings.Contains(
-					cost.Reason, "total cache-write usage",
-				)) {
+				if err != nil || cost.Micro != test.micro || cost.Status != test.status ||
+					(test.status == costStatusPartial && !strings.Contains(
+						cost.Reason, "total cache-write usage",
+					)) {
 					t.Fatalf("write evidence=%+v/%+v/%v", cost, receipt, err)
 				}
-				if test.reported != nil && (receipt.CacheWriteReported == nil || *receipt.CacheWriteReported != *test.reported) {
+				if test.reported != nil &&
+					(receipt.CacheWriteReported == nil || *receipt.CacheWriteReported != *test.reported) {
 					t.Fatal("receipt changed explicit write presence")
 				}
 				current, err := computeCurrentCatalogEventCost(
@@ -218,9 +225,8 @@ func TestConditionalCachePresenceUsesApplicableFinalRates(t *testing.T) {
 	price.CacheWrite, price.CacheWrite5m, price.CacheWrite1h = nil, nil, nil
 	price.ConditionalRates = []modelcatalog.ConditionalRate{
 		{
-			ID: "long", MinInputTokens: new(int64(100)), RateOverrides: modelcatalog.RateOverrides{
-				Prompt: new(2.0), CacheRead: new(0.2), CacheWrite30m: new(2.0), CacheWrite12h: new(2.0),
-			},
+			ID: "long", MinInputTokens: new(int64(100)),
+			Prompt: new(2.0), CacheRead: new(0.2), CacheWrite30m: new(2.0), CacheWrite12h: new(2.0),
 		},
 	}
 	detail := conditionalPricingDetail("custom", "openai", 100, 0, 0, 0, 0, 0, 10)
@@ -269,7 +275,8 @@ func TestConditionalModalityPartitionAndAdditionalPersistenceCompatibility(t *te
 		{Category: "output", Modality: "image", Tokens: 10},
 	}
 	cost, receipt, err := buildPricingReceipt(&detail, defaultConditionalSnapshot(), detail.Timestamp)
-	if err != nil || cost.Micro != 2400 || cost.Status != costStatusComplete || receipt.SchemaVersion != 2 || receipt.Coverage.PricedTokens != 310 {
+	if err != nil || cost.Micro != 2400 || cost.Status != costStatusComplete || receipt.SchemaVersion != 2 ||
+		receipt.Coverage.PricedTokens != 310 {
 		t.Fatalf("modality reference=%+v/%+v/%v", cost, receipt, err)
 	}
 	store := openTestStore(t)
@@ -279,7 +286,8 @@ func TestConditionalModalityPartitionAndAdditionalPersistenceCompatibility(t *te
 		t.Fatal(err)
 	}
 	detail.PricingReceipt = receipt
-	detail.costTrusted, detail.costMicro, detail.CostStatus, detail.CostReason = true, cost.Micro, cost.Status, cost.Reason
+	detail.costTrusted,
+		detail.costMicro, detail.CostStatus, detail.CostReason = true, cost.Micro, cost.Status, cost.Reason
 	if _, err = persistEventWithPricing(ctx, tx, store, &detail, pricingSnapshot{}); err != nil {
 		t.Fatal(err)
 	}
@@ -352,7 +360,9 @@ func TestConditionalSpeedFinalRatesOverrideRegionalBase(t *testing.T) {
 			fmt.Sprintf("modality=%t", modality), func(t *testing.T) {
 				var price modelcatalog.Price
 				if err := json.Unmarshal(
-					[]byte(`{"prompt":1,"completion":1,"cache_read":1,"region":"global","request_scoped":true,"speed_rates":[{"speed":"fast","multiplier":2}],"conditional_rates":[{"id":"us-base","region":"us","prompt":3},{"id":"fast-final","speed":"fast","prompt":4}]}`),
+					[]byte((`{"prompt":1,"completion":1,"cache_read":1,"region":"global","request_scoped":true,` +
+						`"speed_rates":[{"speed":"fast","multiplier":2}],"conditional_rates":[{"id":"us-base",` +
+						`"region":"us","prompt":3},{"id":"fast-final","speed":"fast","prompt":4}]}`)),
 					&price,
 				); err != nil {
 					t.Fatal(err)
@@ -360,7 +370,7 @@ func TestConditionalSpeedFinalRatesOverrideRegionalBase(t *testing.T) {
 				if modality {
 					price.ModalityRates = []modelcatalog.ModalityRate{
 						{
-							Modality: "text", RateOverrides: modelcatalog.RateOverrides{Prompt: new(1.0)},
+							Modality: "text", Prompt: new(1.0),
 						},
 					}
 				}
@@ -372,7 +382,8 @@ func TestConditionalSpeedFinalRatesOverrideRegionalBase(t *testing.T) {
 					t.Fatal(err)
 				}
 				detail := conditionalPricingDetail("custom", "openai", 1000000, 0, 0, 0, 0, 0, 0)
-				detail.ResponseSpeed, detail.ResponseServiceTier, detail.BillingMetadata.Region = "fast", "priority", "us"
+				detail.ResponseSpeed,
+					detail.ResponseServiceTier, detail.BillingMetadata.Region = "fast", "priority", "us"
 				if modality {
 					detail.BillingMetadata.Modalities = []coreusage.ModalityTokenUsage{
 						{
@@ -383,7 +394,8 @@ func TestConditionalSpeedFinalRatesOverrideRegionalBase(t *testing.T) {
 				cost, receipt, err := buildPricingReceipt(
 					&detail, pricingSnapshot{detailedPriceFn: detailedPriceFuncFromCatalog(catalog)}, detail.Timestamp,
 				)
-				if err != nil || cost.Status != costStatusComplete || cost.Micro != 4000000 || *receipt.LineItems[0].SpeedMultiplier != 1 {
+				if err != nil || cost.Status != costStatusComplete || cost.Micro != 4000000 ||
+					*receipt.LineItems[0].SpeedMultiplier != 1 {
 					t.Fatalf("final speed rate=%+v/%+v/%v", cost, receipt, err)
 				}
 			},
@@ -407,11 +419,11 @@ func TestConditionalLengthEvidenceOnlyForApplicableRules(t *testing.T) {
 				price.ConditionalRates = []modelcatalog.ConditionalRate{
 					{
 						ID: "fast-long", Speed: "fast", MinInputTokens: new(int64(100)),
-						RateOverrides: modelcatalog.RateOverrides{Prompt: new(3.0)},
+						Prompt: new(3.0),
 					},
 					{
 						ID: "eu-long", Region: "eu", MinInputTokens: new(int64(100)),
-						RateOverrides: modelcatalog.RateOverrides{Prompt: new(4.0)},
+						Prompt: new(4.0),
 					},
 				}
 				detail := conditionalPricingDetail("custom", "gemini", 10, 0, 0, 0, 0, 0, 0)
@@ -433,7 +445,8 @@ func TestConditionalLengthEvidenceOnlyForApplicableRules(t *testing.T) {
 func TestConditionalPublishedZeroSurvivesCatalogWriter(t *testing.T) {
 	for _, raw := range []string{
 		`{"prompt":0,"completion":0,"request_scoped":true}`,
-		`{"prompt":1,"completion":2,"request_scoped":true,"utc_rate_bands":[{"weekdays":["friday"],"start":"00:00","end":"23:59","prompt":0,"completion":0}]}`,
+		(`{"prompt":1,"completion":2,"request_scoped":true,"utc_rate_bands":[{"weekdays":["friday"],` +
+			`"start":"00:00","end":"23:59","prompt":0,"completion":0}]}`),
 	} {
 		t.Run(
 			raw, func(t *testing.T) {
@@ -455,7 +468,7 @@ func TestConditionalPublishedZeroSurvivesCatalogWriter(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				defer tx.Rollback()
+				defer rollbackTestTx(t, tx)
 				if _, err = persistEventWithPricing(t.Context(), tx, store, &detail, pricing); err != nil {
 					t.Fatal(err)
 				}
@@ -471,6 +484,19 @@ func TestConditionalPublishedZeroSurvivesCatalogWriter(t *testing.T) {
 				}
 			},
 		)
+	}
+}
+
+func TestConditionalRepricingReturnsNoCostOnInvalidReceipt(t *testing.T) {
+	cost, err := computeCurrentCatalogEventCost(
+		tokenStats{}, &PricingReceipt{}, pricingSnapshot{}, "test-model", "openai", time.Time{},
+		sql.NullString{String: "{", Valid: true},
+	)
+	if err == nil {
+		t.Fatal("invalid stored receipt was accepted")
+	}
+	if cost != (costResult{}) {
+		t.Fatalf("failed pricing returned cost data: %+v", cost)
 	}
 }
 
@@ -513,7 +539,7 @@ func TestConditionalPagedRecalculationRetainsExtendedEvidence(t *testing.T) {
 					if err != nil {
 						t.Fatal(err)
 					}
-					defer tx.Rollback()
+					defer rollbackTestTx(t, tx)
 					if _, err = persistEventWithPricing(ctx, tx, store, &detail, pricing); err != nil {
 						t.Fatal(err)
 					}
@@ -569,7 +595,7 @@ func TestConditionalPagedRecalculationRetainsExtendedEvidence(t *testing.T) {
 						if err != nil {
 							t.Fatal(err)
 						}
-						defer tx.Rollback()
+						defer rollbackTestTx(t, tx)
 						if err = repriceModelEvents(ctx, tx, model, pricing); err != nil {
 							t.Fatal(err)
 						}
@@ -581,9 +607,14 @@ func TestConditionalPagedRecalculationRetainsExtendedEvidence(t *testing.T) {
 					var status CostStatus
 					var oldColumn sql.NullString
 					var currentMetadata string
-					if err = store.db.QueryRow("SELECT cost_micro,cost_status,pricing_receipt,metadata FROM events").Scan(
+					if err = store.db.QueryRow(
+						"SELECT cost_micro,cost_status,pricing_receipt,metadata FROM events").Scan(
 						&amount, &status, &oldColumn, &currentMetadata,
-					); err != nil || amount != 22700 || status != costStatusComplete || oldColumn.Valid || currentMetadata != originalMetadata || receipt.CostMicro != 12400 {
+					); err != nil || amount != 22700 ||
+						status != costStatusComplete ||
+						oldColumn.Valid ||
+						currentMetadata != originalMetadata ||
+						receipt.CostMicro != 12400 {
 						t.Fatalf(
 							"paged result=%d/%s immutable=%t/%v", amount, status, currentMetadata == originalMetadata,
 							err,
@@ -751,7 +782,8 @@ func TestConditionalGoogleAudioAndMissingModalityEvidence(t *testing.T) {
 		}
 		detail.BillingMetadata.Modalities = nil
 		cost, receipt, err := buildPricingReceipt(&detail, defaultConditionalSnapshot(), detail.Timestamp)
-		if err != nil || cost.Micro != 0 || receipt.Coverage.UnpricedTokens != 3000 || cost.Status != CostStatusUnpriced {
+		if err != nil || cost.Micro != 0 || receipt.Coverage.UnpricedTokens != 3000 ||
+			cost.Status != CostStatusUnpriced {
 			t.Fatalf("unreported modality %s=%+v/%v", test.provider, cost, err)
 		}
 	}
@@ -776,7 +808,10 @@ func TestConditionalAdditionalChargeModesAreFinalPrices(t *testing.T) {
 					},
 				}
 				cost, receipt, err := buildPricingReceipt(&detail, defaultConditionalSnapshot(), detail.Timestamp)
-				if err != nil || cost.Micro != test.micro || len(receipt.AdditionalLineItems) != 1 || receipt.AdditionalLineItems[0].Priced != test.priced || (test.priced && cost.Status != costStatusComplete) || (!test.priced && cost.Status == costStatusComplete) {
+				if err != nil || cost.Micro != test.micro || len(receipt.AdditionalLineItems) != 1 ||
+					receipt.AdditionalLineItems[0].Priced != test.priced ||
+					(test.priced && cost.Status != costStatusComplete) ||
+					(!test.priced && cost.Status == costStatusComplete) {
 					t.Fatalf("final charge=%+v/%+v/%v", cost, receipt, err)
 				}
 			},
@@ -795,7 +830,11 @@ func TestConditionalWriterFreezesBillingEvidenceBeforeEnqueue(t *testing.T) {
 	*detail.CacheWriteReported = true
 	detail.BillingMetadata.Region = "mutated"
 	queued := <-writer.ch
-	if queued.CacheWriteReported == detail.CacheWriteReported || queued.CacheWriteReported == nil || *queued.CacheWriteReported || queued.PricingReceipt.CacheWriteReported == nil || *queued.PricingReceipt.CacheWriteReported || queued.BillingMetadata.Region != "global" {
+	if queued.CacheWriteReported == detail.CacheWriteReported || queued.CacheWriteReported == nil ||
+		*queued.CacheWriteReported ||
+		queued.PricingReceipt.CacheWriteReported == nil ||
+		*queued.PricingReceipt.CacheWriteReported ||
+		queued.BillingMetadata.Region != "global" {
 		t.Fatal("queued billing evidence aliases caller memory")
 	}
 	if err := writer.flushTransactionWithPricing(t.Context(), []FlatDetail{queued}, pricingSnapshot{}); err != nil {
@@ -808,11 +847,12 @@ func TestConditionalWriterFreezesBillingEvidenceBeforeEnqueue(t *testing.T) {
 	var restored FlatDetail
 	if err := decodeEventMetadata(
 		&restored, raw,
-	); err != nil || restored.CacheWriteReported == nil || *restored.CacheWriteReported || restored.BillingMetadata.Region != "global" {
+	); err != nil || restored.CacheWriteReported == nil ||
+		*restored.CacheWriteReported || restored.BillingMetadata.Region != "global" {
 		t.Fatalf("stored evidence changed=%+v/%v", restored, err)
 	}
 	receipt, err := decodePricingReceipt(receiptColumn, raw)
-	if err != nil || receipt.CacheWriteReported == nil || *receipt.CacheWriteReported {
+	if err != nil || receipt == nil || receipt.CacheWriteReported == nil || *receipt.CacheWriteReported {
 		t.Fatalf("stored receipt changed=%+v/%v", receipt, err)
 	}
 }

@@ -113,6 +113,8 @@ type compactUsageEventResponse struct {
 	ReasoningEffort        string                     `json:"reasoning_effort,omitempty"`
 	ServiceTier            string                     `json:"service_tier,omitempty"`
 	RequestServiceTier     string                     `json:"request_service_tier,omitempty"`
+	RequestedServiceTier   string                     `json:"requested_service_tier,omitempty"`
+	SentServiceTier        string                     `json:"sent_service_tier,omitempty"`
 	ResponseServiceTier    string                     `json:"response_service_tier,omitempty"`
 	RequestSpeed           string                     `json:"request_speed,omitempty"`
 	ResponseSpeed          string                     `json:"response_speed,omitempty"`
@@ -370,6 +372,8 @@ func compactUsageEventResponses(
 			ExecutorType:           event.ExecutorType,
 			ServiceTier:            event.ServiceTier,
 			RequestServiceTier:     event.RequestServiceTier,
+			RequestedServiceTier:   event.RequestedServiceTier,
+			SentServiceTier:        event.SentServiceTier,
 			ResponseServiceTier:    event.ResponseServiceTier,
 			Thinking:               event.Thinking,
 			Tokens: compactUsageEventTokens{

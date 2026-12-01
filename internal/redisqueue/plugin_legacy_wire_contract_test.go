@@ -139,6 +139,8 @@ func TestUsageQueuePluginAcceptsDeprecatedRequestTierRecordField(t *testing.T) {
 			payload := popSinglePayload(t)
 			requireStringField(t, payload, "service_tier", "priority")
 			requireMissingField(t, payload, "request_service_tier")
+			requireMissingField(t, payload, "requested_service_tier")
+			requireMissingField(t, payload, "sent_service_tier")
 		},
 	)
 }
@@ -149,12 +151,16 @@ func TestUsageQueuePluginCanonicalTierPrecedesDeprecatedAlias(t *testing.T) {
 			(&usageQueuePlugin{}).HandleUsage(
 				coreusage.WithServiceTier(context.Background(), "default"), coreusage.Record{
 					Provider: "openai", Model: "gpt-5.4", ServiceTier: "auto", RequestServiceTier: "priority",
-					ResponseServiceTier: "flex", Detail: coreusage.Detail{InputTokens: 1, TotalTokens: 1},
+					RequestedServiceTier: "default", SentServiceTier: " priority ", ResponseServiceTier: "flex",
+					Detail: coreusage.Detail{InputTokens: 1, TotalTokens: 1},
 				},
 			)
 			payload := popSinglePayload(t)
 			requireStringField(t, payload, "service_tier", "auto")
+			requireStringField(t, payload, "requested_service_tier", "default")
+			requireStringField(t, payload, "sent_service_tier", "priority")
 			requireStringField(t, payload, "response_service_tier", "flex")
+			requireStringField(t, payload, "effective_service_tier", "flex")
 			requireMissingField(t, payload, "request_service_tier")
 		},
 	)

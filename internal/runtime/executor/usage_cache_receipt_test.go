@@ -12,7 +12,8 @@ import (
 )
 
 func TestClaudeCacheTTLReachesPricingReceipt(t *testing.T) {
-	const initialUsage = `{"speed":"standard","input_tokens":10,"cache_read_input_tokens":3,"cache_creation_input_tokens":15,"` +
+	const initialUsage = (`{"speed":"standard","input_tokens":10,"cache_read_input_tokens":3,` +
+		`"cache_creation_input_tokens":15,"`) +
 		`cache_creation":{"ephemeral_5m_input_tokens":6,"ephemeral_1h_input_tokens":7}}`
 	const outputUsage = `{"output_tokens":5,"output_tokens_details":{"thinking_tokens":2}}`
 	for _, tc := range []struct {

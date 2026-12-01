@@ -285,10 +285,10 @@ func (csvParser) Parse(data []byte) ([]FlatDetail, error) {
 				return nil, fmt.Errorf("invalid billing metadata in CSV row %d", lineNo)
 			}
 		}
-		requestServiceTier := get(row, "request_service_tier")
-		if requestServiceTier == "" {
-			requestServiceTier = get(row, "service_tier")
-		}
+		requestedServiceTier := get(row, "requested_service_tier")
+		serviceTier, requestServiceTier := projectRequestServiceTiers(
+			get(row, "service_tier"), get(row, "request_service_tier"), requestedServiceTier,
+		)
 		details = append(
 			details, FlatDetail{
 				Timestamp:              ts,
@@ -301,8 +301,10 @@ func (csvParser) Parse(data []byte) ([]FlatDetail, error) {
 				LatencyMs:              latencyMs,
 				latencyRecorded:        get(row, "latency_ms") != "",
 				ReasoningEffort:        get(row, "reasoning_effort"),
-				ServiceTier:            requestServiceTier,
+				ServiceTier:            serviceTier,
 				RequestServiceTier:     requestServiceTier,
+				RequestedServiceTier:   requestedServiceTier,
+				SentServiceTier:        get(row, "sent_service_tier"),
 				ResponseServiceTier:    get(row, "response_service_tier"),
 				ClientModel:            get(row, "client_model"),
 				UpstreamURL:            get(row, "upstream_url"),
@@ -337,16 +339,30 @@ func (csvParser) Parse(data []byte) ([]FlatDetail, error) {
 	return details, nil
 }
 
+func projectRequestServiceTiers(serviceTier, requestTier, requestedTier string) (legacy, client string) {
+	serviceTier, requestTier = strings.TrimSpace(serviceTier), strings.TrimSpace(requestTier)
+	if requestedTier = strings.TrimSpace(requestedTier); requestedTier != "" {
+		if serviceTier == "" {
+			serviceTier = requestTier
+		}
+		return serviceTier, requestedTier
+	}
+	if requestTier != "" {
+		return requestTier, requestTier
+	}
+	return serviceTier, serviceTier
+}
+
 func normalizeFlatDetailServiceTiers(detail *FlatDetail) {
 	if detail == nil {
 		return
 	}
-	detail.RequestServiceTier = strings.TrimSpace(detail.RequestServiceTier)
-	if detail.RequestServiceTier == "" {
-		detail.RequestServiceTier = strings.TrimSpace(detail.ServiceTier)
-	}
-	detail.ServiceTier = detail.RequestServiceTier
+	detail.RequestedServiceTier = strings.TrimSpace(detail.RequestedServiceTier)
+	detail.SentServiceTier = strings.TrimSpace(detail.SentServiceTier)
 	detail.ResponseServiceTier = strings.TrimSpace(detail.ResponseServiceTier)
+	detail.ServiceTier, detail.RequestServiceTier = projectRequestServiceTiers(
+		detail.ServiceTier, detail.RequestServiceTier, detail.RequestedServiceTier,
+	)
 }
 
 func isMaskedAPIKey(value string) bool {
@@ -441,10 +457,9 @@ func flattenSnapshot(snap StatisticsSnapshot) []FlatDetail {
 			cleanModel := normaliseDimName(modelName, "unknown")
 			cleanAPI := normaliseDimName(apiName, "")
 			for _, d := range model.Details {
-				requestServiceTier := strings.TrimSpace(d.RequestServiceTier)
-				if requestServiceTier == "" {
-					requestServiceTier = strings.TrimSpace(d.ServiceTier)
-				}
+				serviceTier, requestServiceTier := projectRequestServiceTiers(
+					d.ServiceTier, d.RequestServiceTier, d.RequestedServiceTier,
+				)
 				out = append(
 					out, FlatDetail{
 						Timestamp:              d.Timestamp,
@@ -466,8 +481,10 @@ func flattenSnapshot(snap StatisticsSnapshot) []FlatDetail {
 						AccountingVersion:      d.AccountingVersion,
 						TokenBreakdown:         d.TokenBreakdown,
 						ReasoningEffort:        strings.TrimSpace(d.ReasoningEffort),
-						ServiceTier:            requestServiceTier,
+						ServiceTier:            serviceTier,
 						RequestServiceTier:     requestServiceTier,
+						RequestedServiceTier:   strings.TrimSpace(d.RequestedServiceTier),
+						SentServiceTier:        strings.TrimSpace(d.SentServiceTier),
 						ResponseServiceTier:    strings.TrimSpace(d.ResponseServiceTier),
 						ClientModel:            d.ClientModel,
 						UpstreamURL:            util.SanitizeUpstreamURL(d.UpstreamURL),

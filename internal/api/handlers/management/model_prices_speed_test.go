@@ -63,7 +63,8 @@ func TestSpeedPricingManagementRoundtripAndValidation(t *testing.T) {
 					},
 					{
 						http.MethodPut,
-						`{"models":[{"name":"speed-model","provider":"OpenAI","group":"GPT","price":{"prompt":1,"speed_rates":[` + test.rule + `]}}]}`,
+						(`{"models":[{"name":"speed-model","provider":"OpenAI",` +
+							`"group":"GPT","price":{"prompt":1,"speed_rates":[`) + test.rule + `]}}]}`,
 						h.PutModelCatalog,
 					},
 				} {

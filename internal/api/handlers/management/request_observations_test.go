@@ -13,7 +13,104 @@ import (
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/config"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/usage"
 	coreusage "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/usage"
+	"github.com/gin-gonic/gin"
 )
+
+func TestRequestObservationsTierProjection(t *testing.T) {
+	cases := []struct {
+		name       string
+		provider   string
+		legacy     string
+		requested  string
+		sent       string
+		response   string
+		replySpeed string
+		actual     string
+	}{
+		{"explicit-rewritten-and-downgraded", "codex", "priority", "flex", "priority", "default", "", "standard"},
+		{
+			"default-rewritten", "codex", "priority", coreusage.ServiceTierFromContext(t.Context()), "priority", "", "",
+			"unknown",
+		},
+		{"filtered-before-send", "codex", "flex", "flex", "", "", "", "unknown"},
+		{"legacy-without-observations", "codex", "priority", "", "", "", "", "unknown"},
+		{"claude-uses-independent-speed", "claude", "default", "default", "", "priority", "fast", "fast"},
+	}
+	for _, backing := range []string{"memory", "sqlite"} {
+		t.Run(
+			backing, func(t *testing.T) {
+				ctx := context.Background()
+				stats := usage.NewRequestStatistics()
+				var persister *usage.Persister
+				var dir string
+				if backing == "sqlite" {
+					dir = t.TempDir()
+					persister = usage.NewPersister(dir, config.UsageRetention{Days: -1})
+					persister.Start(ctx)
+					t.Cleanup(persister.Stop)
+					if !persister.IsReady() {
+						t.Fatal("synthetic SQLite did not start")
+					}
+				}
+				logger := usage.NewLoggerPlugin(persister, stats, func() bool { return true })
+				now := time.Date(2026, 11, 18, 1, 0, 0, 0, time.UTC)
+				for _, tc := range cases {
+					logger.HandleUsage(
+						ctx, coreusage.Record{
+							RequestID: tc.name, RequestedAt: now, Model: "synthetic-model", Provider: tc.provider,
+							ServiceTier: tc.legacy, RequestedServiceTier: tc.requested, SentServiceTier: tc.sent,
+							ResponseServiceTier: tc.response, ResponseSpeed: tc.replySpeed,
+							Detail: coreusage.Detail{InputTokens: 1, OutputTokens: 1, TotalTokens: 2},
+						},
+					)
+				}
+				if persister != nil {
+					persister.Stop()
+					persister = usage.NewPersister(dir, config.UsageRetention{Days: -1})
+					persister.Start(ctx)
+					t.Cleanup(persister.Stop)
+					if !persister.IsReady() {
+						t.Fatal("synthetic SQLite did not reopen")
+					}
+				}
+				h := NewHandler(&config.Config{}, "", nil, withUsagePersister(persister))
+				h.SetUsageStatistics(stats)
+				router := gin.New()
+				router.GET("/usage/events", h.GetUsageEvents)
+				for _, tc := range cases {
+					for _, view := range []string{"", "&view=compact"} {
+						query := "/usage/events?from=2026-11-18T00:00:00Z&to=2026-11-19T00:00:00Z" + view +
+							"&request_id=" + tc.name + "&speed=" + tc.actual
+						response := roundtripRequest(router, http.MethodGet, query, nil, "")
+						var got struct {
+							Events []map[string]json.RawMessage `json:"events"`
+						}
+						if response.Code != http.StatusOK || json.Unmarshal(
+							response.Body.Bytes(), &got,
+						) != nil || len(got.Events) != 1 {
+							t.Fatalf("%s%s: HTTP %d %s", tc.name, view, response.Code, response.Body.String())
+						}
+						request := tc.requested
+						if request == "" {
+							request = tc.legacy
+						}
+						for key, want := range map[string]string{
+							"service_tier": tc.legacy, "request_service_tier": request,
+							"requested_service_tier": tc.requested, "sent_service_tier": tc.sent,
+							"response_service_tier": tc.response, "response_speed": tc.replySpeed, "speed": tc.actual,
+						} {
+							raw, exists := got.Events[0][key]
+							if want == "" && !exists || want != "" && string(raw) == `"`+want+`"` {
+								continue
+							}
+							t.Errorf("%s%s: %s = %s, want %q (empty means omitted)", tc.name, view, key, raw, want)
+						}
+					}
+				}
+			},
+		)
+	}
+}
 
 func TestRequestObservationsLoggerToCompactAPI(t *testing.T) {
 	dir := t.TempDir()
@@ -51,11 +148,13 @@ func TestRequestObservationsLoggerToCompactAPI(t *testing.T) {
 		record.Model = "routed-model"
 		record.ClientModel = "client-alias"
 		if record.RequestID != "legacy-unknown" {
-			record.UpstreamURL = "https://name:synthetic-url-secret@upstream.example.test/v1/responses?api_key=synthetic-query-secret&region=test"
+			record.UpstreamURL = ("https://name:synthetic-url-secret@upstream.example.test/v1/" +
+				"responses?api_key=synthetic-query-secret&region=test")
 			record.UpstreamNextHopStatus = "not_reported"
 			record.ResponseURLStatus = "no_response"
 			if !record.Failed {
-				record.ResponseURL = "https://name:synthetic-url-secret@final.example.test/result?api_key=synthetic-query-secret&region=test"
+				record.ResponseURL = ("https://name:synthetic-url-secret@final.example.test/" +
+					"result?api_key=synthetic-query-secret&region=test")
 				record.ResponseURLStatus, record.ResponseURLSource = "observed", "http_response_request_url"
 			}
 		}
@@ -122,7 +221,10 @@ func TestRequestObservationsLoggerToCompactAPI(t *testing.T) {
 			t.Fatalf("model identity changed: %+v", event)
 		}
 	}
-	if result.Events[0]["request_service_tier"] != "priority" || result.Events[0]["response_service_tier"] != "default" || result.Events[1]["request_speed"] != "fast" || result.Events[1]["response_speed"] != "fast" {
+	if result.Events[0]["request_service_tier"] != "priority" ||
+		result.Events[0]["response_service_tier"] != "default" ||
+		result.Events[1]["request_speed"] != "fast" ||
+		result.Events[1]["response_speed"] != "fast" {
 		t.Fatalf("tier/speed results: %+v", result.Events)
 	}
 	for _, key := range []string{
@@ -134,17 +236,22 @@ func TestRequestObservationsLoggerToCompactAPI(t *testing.T) {
 			t.Fatalf("legacy event acquired %s", key)
 		}
 	}
-	if result.Events[3]["failed"] != true || result.Events[3]["completed"] != false || result.Events[3]["upstream_model"] != "forwarded-model" {
+	if result.Events[3]["failed"] != true || result.Events[3]["completed"] != false ||
+		result.Events[3]["upstream_model"] != "forwarded-model" {
 		t.Fatalf("failure lost its outbound destination: %+v", result.Events[3])
 	}
 	billing, ok := result.Events[0]["billing_metadata"].(map[string]any)
-	if !ok || billing["context_input_tokens"] != float64(5) || billing["region"] != "us" || billing["charges_reported"] != true {
+	if !ok || billing["context_input_tokens"] != float64(5) || billing["region"] != "us" ||
+		billing["charges_reported"] != true {
 		t.Fatalf("compact billing metadata lost: %+v", billing)
 	}
-	if result.Events[4]["cache_read_reported"] != nil || result.Events[5]["cache_read_reported"] != true || result.Events[6]["cache_read_reported"] != true {
+	if result.Events[4]["cache_read_reported"] != nil || result.Events[5]["cache_read_reported"] != true ||
+		result.Events[6]["cache_read_reported"] != true {
 		t.Fatalf("cache read missing/zero/positive collapsed: %+v", result.Events[4:])
 	}
-	if result.Events[2]["cache_write_reported"] != nil || result.Events[4]["cache_write_reported"] != false || result.Events[5]["cache_write_reported"] != true || result.Events[6]["cache_write_reported"] != false {
+	if result.Events[2]["cache_write_reported"] != nil || result.Events[4]["cache_write_reported"] != false ||
+		result.Events[5]["cache_write_reported"] != true ||
+		result.Events[6]["cache_write_reported"] != false {
 		t.Fatalf("cache write missing/unknown/zero/partial collapsed: %+v", result.Events)
 	}
 	zeroTokens := result.Events[5]["tokens"].(map[string]any)

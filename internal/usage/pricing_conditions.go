@@ -34,12 +34,16 @@ func pricingRegionMatches(region string, detail *FlatDetail) bool {
 		return false
 	}
 	actual := strings.TrimSpace(metadata.Region)
-	return region == actual || region == "non-global" && detail.Provider == "vertex" && metadata.RegionSource == "endpoint.locations" && actual != "" && actual != "global"
+	return region == actual ||
+		region == "non-global" &&
+			detail.Provider == "vertex" && metadata.RegionSource == "endpoint.locations" && actual != "" &&
+			actual != "global"
 }
 
 func conditionalRatePriority(rule modelcatalog.ConditionalRate, detail *FlatDetail) int {
 	priority := rule.Specificity() * 2
-	if rule.Region != "" && detail.BillingMetadata != nil && rule.Region == strings.TrimSpace(detail.BillingMetadata.Region) {
+	if rule.Region != "" && detail.BillingMetadata != nil &&
+		rule.Region == strings.TrimSpace(detail.BillingMetadata.Region) {
 		priority++
 	}
 	return priority
@@ -176,7 +180,9 @@ func validatePricingBillingMetadata(metadata *coreusage.BillingMetadata) error {
 		return errors.New("usage: invalid billing metadata version or context input tokens")
 	}
 	if len(metadata.Modalities) > maxPricingReceiptLineItems || len(metadata.Charges) > maxPricingReceiptLineItems ||
-		len(metadata.Region) > maxPricingReceiptStringBytes || len(metadata.RegionSource) > maxPricingReceiptStringBytes {
+		len(
+			metadata.Region,
+		) > maxPricingReceiptStringBytes || len(metadata.RegionSource) > maxPricingReceiptStringBytes {
 		return errors.New("usage: billing metadata exceeds size limits")
 	}
 	for _, item := range metadata.Modalities {
@@ -230,9 +236,11 @@ func resolvePricingLineSpecs(
 		region = strings.TrimSpace(metadata.Region)
 	}
 	input := pricingContextInput(detail)
-	inputTokens, readTokens, writeTokens := detail.Tokens.InputTokens, detail.Tokens.CacheReadTokens, detail.Tokens.CacheWriteTokens
+	inputTokens, readTokens,
+		writeTokens := detail.Tokens.InputTokens, detail.Tokens.CacheReadTokens, detail.Tokens.CacheWriteTokens
 	if detail.TokenBreakdown.Valid() {
-		inputTokens, readTokens, writeTokens = detail.TokenBreakdown.Input.TotalTokens, detail.TokenBreakdown.Input.CacheReadTokens, detail.TokenBreakdown.Input.CacheWriteTokens
+		inputTokens, readTokens, writeTokens = detail.TokenBreakdown.Input.TotalTokens,
+			detail.TokenBreakdown.Input.CacheReadTokens, detail.TokenBreakdown.Input.CacheWriteTokens
 	}
 	readUnreported := price.RequestScoped && !detail.CacheReadReported && readTokens == 0 && inputTokens > 0
 	writeReported := coreusage.NormalizeCacheWriteReported(detail.CacheWriteReported, writeTokens)
@@ -250,7 +258,8 @@ func resolvePricingLineSpecs(
 	hasRegionalRules, hasLengthRules := false, false
 	for index := range price.ConditionalRates {
 		rule := &price.ConditionalRates[index]
-		if rule.Provider != "" && rule.Provider != detail.Provider || rule.Speed != "" && rule.Speed != speed || !rule.EffectiveAt(at) {
+		if rule.Provider != "" && rule.Provider != detail.Provider || rule.Speed != "" && rule.Speed != speed ||
+			!rule.EffectiveAt(at) {
 			continue
 		}
 		hasRegionalRules = hasRegionalRules || rule.Region != ""
@@ -407,7 +416,8 @@ func resolvePricingLineSpecs(
 		case "region":
 			applies = region == "" || regionMismatch
 		case "modality":
-			applies = len(specs) > 0 && len(price.ModalityRates) > 0 && (metadata == nil || len(metadata.Modalities) == 0)
+			applies = len(specs) > 0 && len(price.ModalityRates) > 0 &&
+				(metadata == nil || len(metadata.Modalities) == 0)
 		case "tools":
 			applies = metadata == nil || !metadata.ChargesReported
 		case "calendar":
@@ -450,7 +460,8 @@ func priceAdditionalLineItems(
 			selected = nil
 			for _, candidateSpeed := range []string{"standard", "fast", "ultrafast", "flex", "batch"} {
 				candidate := selectChargeRate(price, quantity, provider, metadata.Region, candidateSpeed)
-				if candidate == nil || selected != nil && candidate.Price/candidate.PerUnits != selected.Price/selected.PerUnits {
+				if candidate == nil ||
+					selected != nil && candidate.Price/candidate.PerUnits != selected.Price/selected.PerUnits {
 					selected = nil
 					break
 				}
@@ -464,7 +475,8 @@ func priceAdditionalLineItems(
 			if math.IsNaN(raw) || math.IsInf(raw, 0) || raw < 0 || raw >= math.Exp2(63) {
 				return nil, 0, false, errors.New("usage: additional cost exceeds int64 range")
 			}
-			item.Price, item.PerUnits, item.Priced, item.CostMicro = &selected.Price, &selected.PerUnits, true, int64(raw)
+			item.Price,
+				item.PerUnits, item.Priced, item.CostMicro = &selected.Price, &selected.PerUnits, true, int64(raw)
 			item.RateSource = selected.Source
 			if item.RateSource == "" {
 				item.RateSource = "model-catalog"
@@ -492,10 +504,16 @@ func validateAdditionalLineItems(items []pricingAdditionalLineItem) (int64, erro
 			return 0, errors.New("usage: duplicate additional pricing line item")
 		}
 		seen[key] = struct{}{}
-		if strings.TrimSpace(item.Kind) == "" || strings.TrimSpace(item.Unit) == "" || strings.TrimSpace(item.RateSource) == "" ||
+		if strings.TrimSpace(
+			item.Kind,
+		) == "" || strings.TrimSpace(item.Unit) == "" || strings.TrimSpace(item.RateSource) == "" ||
 			len(item.Kind) > maxPricingReceiptStringBytes || len(item.Unit) > maxPricingReceiptStringBytes ||
-			len(item.Resolution) > maxPricingReceiptStringBytes || len(item.RateSource) > maxPricingReceiptStringBytes ||
-			math.IsNaN(item.Quantity) || math.IsInf(item.Quantity, 0) || item.Quantity < 0 || item.CostMicro < 0 {
+			len(item.Resolution) > maxPricingReceiptStringBytes ||
+			len(item.RateSource) > maxPricingReceiptStringBytes ||
+			math.IsNaN(item.Quantity) ||
+			math.IsInf(item.Quantity, 0) ||
+			item.Quantity < 0 ||
+			item.CostMicro < 0 {
 			return 0, errors.New("usage: invalid additional pricing line item")
 		}
 		if item.Priced {
@@ -529,8 +547,10 @@ func selectChargeRate(
 	var selected *modelcatalog.ChargeRate
 	for index := range price.ChargeRates {
 		rate := &price.ChargeRates[index]
-		if rate.Kind != quantity.Kind || rate.Unit != quantity.Unit || rate.Provider != "" && rate.Provider != provider ||
-			rate.Region != "" && rate.Region != region || rate.Resolution != "" && rate.Resolution != quantity.Resolution ||
+		if rate.Kind != quantity.Kind || rate.Unit != quantity.Unit ||
+			rate.Provider != "" && rate.Provider != provider ||
+			rate.Region != "" && rate.Region != region ||
+			rate.Resolution != "" && rate.Resolution != quantity.Resolution ||
 			rate.Speed != "" && rate.Speed != speed {
 			continue
 		}

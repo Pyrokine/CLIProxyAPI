@@ -380,12 +380,17 @@ func buildPricingReceipt(
 	if allFinal || len(lineSpecs) == 0 {
 		speedReason = ""
 	}
-	if price.RequestScoped && speed == "unknown" && len(price.SpeedRates) == 0 && strings.TrimSpace(detail.RequestSpeed) == "" {
+	if price.RequestScoped && speed == "unknown" && len(price.SpeedRates) == 0 &&
+		strings.TrimSpace(detail.RequestSpeed) == "" {
 		hasSpeedCondition := false
 		for _, rule := range price.ConditionalRates {
 			hasSpeedCondition = hasSpeedCondition || rule.Speed != ""
 		}
-		if !hasSpeedCondition && (detail.RequestServiceTier == "" || detail.RequestServiceTier == "default") {
+		legacyTier := detail.RequestServiceTier
+		if detail.RequestedServiceTier != "" {
+			legacyTier = detail.ServiceTier
+		}
+		if !hasSpeedCondition && (legacyTier == "" || legacyTier == "default") {
 			speedReason = ""
 		}
 	}
@@ -505,13 +510,16 @@ func computeCurrentCatalogEventCost(
 	} else {
 		cost, err = computeCost(tokens, breakdown, pricing, model, at, &detail)
 	}
+	if err != nil {
+		return costResult{}, err
+	}
 	if metadataReason != "" {
 		if cost.Reason != "" {
 			cost.Reason += "; "
 		}
 		cost.Reason += metadataReason
 	}
-	return cost, err
+	return cost, nil
 }
 
 func computeCurrentCatalogCostFromPricingReceipt(
@@ -791,7 +799,9 @@ func pricingSpeedMultiplier(rule modelcatalog.SpeedRate, category pricingLineIte
 	if multiplier, found := rule.Multipliers[bucket]; found {
 		return multiplier
 	}
-	if category == pricingLineItemCacheWrite5m || category == pricingLineItemCacheWrite1h || category == pricingLineItemCacheWrite30m || category == pricingLineItemCacheWrite12h {
+	if category == pricingLineItemCacheWrite5m || category == pricingLineItemCacheWrite1h ||
+		category == pricingLineItemCacheWrite30m ||
+		category == pricingLineItemCacheWrite12h {
 		if multiplier, found := rule.Multipliers["cache_write"]; found {
 			return multiplier
 		}
@@ -1048,7 +1058,8 @@ func validatePricingReceipt(receipt *PricingReceipt) error {
 	if receipt == nil {
 		return nil
 	}
-	if receipt.SchemaVersion != PricingReceiptSchemaVersion && receipt.SchemaVersion != extendedPricingReceiptSchemaVersion {
+	if receipt.SchemaVersion != PricingReceiptSchemaVersion &&
+		receipt.SchemaVersion != extendedPricingReceiptSchemaVersion {
 		return fmt.Errorf("usage: unsupported pricing receipt schema version %d", receipt.SchemaVersion)
 	}
 	if receipt.SchemaVersion == PricingReceiptSchemaVersion && requiresExtendedPricingReceipt(receipt) {
@@ -1163,7 +1174,8 @@ func validatePricingReceipt(receipt *PricingReceipt) error {
 			) || len(item.RateSource) > maxPricingReceiptStringBytes {
 			return fmt.Errorf("usage: pricing receipt line item %d is invalid", index)
 		}
-		if item.Modality != "" && item.Modality != "text" && item.Modality != "image" && item.Modality != "audio" && item.Modality != "video" {
+		if item.Modality != "" && item.Modality != "text" && item.Modality != "image" && item.Modality != "audio" &&
+			item.Modality != "video" {
 			return fmt.Errorf("usage: pricing receipt line item %d has invalid modality", index)
 		}
 		categoryTotal, categoryOK := addPricingReceiptValues(categoryTokens[item.Category], item.Tokens)
@@ -1290,11 +1302,13 @@ func requiresExtendedPricingReceipt(receipt *PricingReceipt) bool {
 	if receipt == nil {
 		return false
 	}
-	if receipt.SchemaVersion == extendedPricingReceiptSchemaVersion || len(receipt.LineItems) > 8 || len(receipt.AdditionalLineItems) > 0 {
+	if receipt.SchemaVersion == extendedPricingReceiptSchemaVersion || len(receipt.LineItems) > 8 ||
+		len(receipt.AdditionalLineItems) > 0 {
 		return true
 	}
 	for _, item := range receipt.LineItems {
-		if item.Modality != "" || item.Category == pricingLineItemCacheWrite30m || item.Category == pricingLineItemCacheWrite12h {
+		if item.Modality != "" || item.Category == pricingLineItemCacheWrite30m ||
+			item.Category == pricingLineItemCacheWrite12h {
 			return true
 		}
 	}

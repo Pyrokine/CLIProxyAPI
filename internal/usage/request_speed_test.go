@@ -157,7 +157,7 @@ func TestParseRequestSpeedFilter(t *testing.T) {
 		}
 	}
 	for _, value := range []string{"priority", "default", "turbo", "fast,flex", "fast unknown", "' OR 1=1 --"} {
-		if _, err := ParseRequestSpeedFilter(value); !errors.Is(err, ErrInvalidRequestSpeedFilter) {
+		if _, err := ParseRequestSpeedFilter(value); !errors.Is(err, errInvalidRequestSpeedFilter) {
 			t.Fatalf("parse %q error = %v", value, err)
 		}
 	}
@@ -278,7 +278,8 @@ func TestRequestSpeedQueriesSQLiteAndMemory(t *testing.T) {
 					if filter.Model != "" && filter.Model != tc.detail.Model {
 						continue
 					}
-					if filter.Status == "success" && tc.detail.Failed || filter.Status == "failure" && !tc.detail.Failed {
+					if filter.Status == "success" && tc.detail.Failed ||
+						filter.Status == "failure" && !tc.detail.Failed {
 						continue
 					}
 					searchable := strings.Join(
@@ -375,12 +376,12 @@ func TestRequestSpeedQueriesSQLiteAndMemory(t *testing.T) {
 		} {
 			if _, _, err := query(
 				ctx, base.Add(-time.Second), base.Add(time.Hour), filters, 1, 2, "timestamp", false,
-			); !errors.Is(err, ErrInvalidRequestSpeedFilter) {
+			); !errors.Is(err, errInvalidRequestSpeedFilter) {
 				t.Fatalf("%s %q error = %v", name, invalid, err)
 			}
 		}
 		if _, err := store.queryBackupEventSet(ctx, time.Time{}, time.Time{}, filters); !errors.Is(
-			err, ErrInvalidRequestSpeedFilter,
+			err, errInvalidRequestSpeedFilter,
 		) {
 			t.Fatalf("backup %q error = %v", invalid, err)
 		}
@@ -405,7 +406,9 @@ func TestRequestSpeedSQLLegacyMetadata(t *testing.T) {
 
 func TestRequestSpeedSQLWhitespaceMatchesGo(t *testing.T) {
 	store := openTestStore(t)
-	for _, r := range " \t\n\v\f\r\u0085\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000" {
+	for _, r := range (" \t\n\v\f\r\u0085\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006" +
+		"\u2007\u2008\u2009\u200a\u2028\u2029") +
+		"\u202f\u205f\u3000" {
 		metadata, err := json.Marshal(map[string]string{"response_speed": string(r) + "FaSt" + string(r)})
 		if err != nil {
 			t.Fatal(err)

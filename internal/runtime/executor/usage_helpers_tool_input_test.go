@@ -224,6 +224,30 @@ func TestUsageToolInputValidation(t *testing.T) {
 	}
 }
 
+func TestInteractionsStreamRecoversWhenToolInputCountIsCorrected(t *testing.T) {
+	buffer := NewPluginExecutorStreamUsage("interactions")
+	buffer.ObserveLine(
+		[]byte(
+			`data: {"usage":{"total_input_tokens":10,"total_output_tokens":3,` +
+				`"total_tool_use_tokens":1,"total_tokens":14}}`,
+		),
+	)
+	buffer.ObserveLine([]byte(`data: {"usage":{"total_tool_use_tokens":-1,"total_tokens":15}}`))
+	buffer.ObserveLine([]byte(`data: {"usage":{"total_output_tokens":4,"total_tokens":16}}`))
+	detail, present := buffer.Detail()
+	if !present || detail.TotalTokens != 16 || detail.InputTokens != 0 || detail.OutputTokens != 0 ||
+		detail.TokenBreakdown.Quality != usage.TokenAccountingQualityInconsistent {
+		t.Fatalf("invalid breakdown did not retain the latest reported total: %+v", detail)
+	}
+
+	buffer.ObserveLine([]byte(`data: {"usage":{"total_tool_use_tokens":2,"total_tokens":16}}`))
+	detail, present = buffer.Detail()
+	if !present || detail.InputTokens != 12 || detail.OutputTokens != 4 || detail.TotalTokens != 16 ||
+		!detail.TokenBreakdown.Valid() || detail.TokenBreakdown.Quality == usage.TokenAccountingQualityInconsistent {
+		t.Fatalf("corrected breakdown did not recover the accumulated counters: %+v", detail)
+	}
+}
+
 func TestInvalidToolInputCountPreservesAccountingFailure(t *testing.T) {
 	for _, field := range []struct{ protocol, path string }{
 		{"gemini", "toolUsePromptTokenCount"},

@@ -144,7 +144,8 @@ func TestEventStatementsTransactionAndLifecycle(t *testing.T) {
 				}
 				for _, table := range []string{"events", "hour_bucket", "dirty_day", "event_fields", "dim_model"} {
 					var count int
-					if err := store.db.QueryRow("SELECT COUNT(*) FROM " + table).Scan(&count); err != nil || count != 0 {
+					if err := store.db.QueryRow("SELECT COUNT(*) FROM " + table).Scan(&count); err != nil ||
+						count != 0 {
 						t.Fatalf("%s rows after rollback=%d error=%v", table, count, err)
 					}
 				}

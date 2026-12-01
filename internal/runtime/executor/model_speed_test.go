@@ -31,12 +31,10 @@ func TestModelCatalogSpeedReachesFinalProviderPayload(t *testing.T) {
 		t.Run(
 			test.model+"/"+test.mode, func(t *testing.T) {
 				cfg := &config.Config{
-					SDKConfig: config.SDKConfig{
-						ModelCatalog: config.ModelCatalogConfig{
-							Models: []config.ModelCatalogModel{
-								{
-									Name: test.model, Channel: test.channel, Speed: test.mode,
-								},
+					ModelCatalog: config.ModelCatalogConfig{
+						Models: []config.ModelCatalogModel{
+							{
+								Name: test.model, Channel: test.channel, Speed: test.mode,
 							},
 						},
 					},
@@ -56,11 +54,10 @@ func TestModelCatalogSpeedReachesFinalProviderPayload(t *testing.T) {
 
 func TestModelCatalogSpeedKeepsExplicitPayloadOverridePriority(t *testing.T) {
 	cfg := &config.Config{
-		SDKConfig: config.SDKConfig{
-			ModelCatalog: config.ModelCatalogConfig{
-				Models: []config.ModelCatalogModel{{Name: "gpt-6.2-astra", Channel: "codex", Speed: "ultrafast"}},
-			},
-		}, Payload: config.PayloadConfig{
+		ModelCatalog: config.ModelCatalogConfig{
+			Models: []config.ModelCatalogModel{{Name: "gpt-6.2-astra", Channel: "codex", Speed: "ultrafast"}},
+		},
+		Payload: config.PayloadConfig{
 			Override: []config.PayloadRule{
 				{
 					Models: []config.PayloadModelRule{{Name: "gpt-6.2-astra"}},
@@ -80,10 +77,8 @@ func TestModelCatalogSpeedKeepsExplicitPayloadOverridePriority(t *testing.T) {
 
 func TestModelCatalogSpeedSkipsNonInferenceEndpoints(t *testing.T) {
 	cfg := &config.Config{
-		SDKConfig: config.SDKConfig{
-			ModelCatalog: config.ModelCatalogConfig{
-				Models: []config.ModelCatalogModel{{Name: "gpt-6.2-astra", Channel: "codex", Speed: "ultrafast"}},
-			},
+		ModelCatalog: config.ModelCatalogConfig{
+			Models: []config.ModelCatalogModel{{Name: "gpt-6.2-astra", Channel: "codex", Speed: "ultrafast"}},
 		},
 	}
 	for _, path := range []string{
@@ -102,10 +97,8 @@ func TestModelCatalogSpeedSkipsNonInferenceEndpoints(t *testing.T) {
 
 func TestModelCatalogSpeedReachesPreparedClaudeRequest(t *testing.T) {
 	cfg := &config.Config{
-		SDKConfig: config.SDKConfig{
-			ModelCatalog: config.ModelCatalogConfig{
-				Models: []config.ModelCatalogModel{{Name: "claude-opus-5-5", Channel: "claude", Speed: "fast"}},
-			},
+		ModelCatalog: config.ModelCatalogConfig{
+			Models: []config.ModelCatalogModel{{Name: "claude-opus-5-5", Channel: "claude", Speed: "fast"}},
 		},
 	}
 	executor := NewClaudeExecutor(cfg)

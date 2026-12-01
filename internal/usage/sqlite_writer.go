@@ -938,6 +938,8 @@ func execEventStatement(
 	if stmt == nil {
 		return tx.ExecContext(ctx, query, args...)
 	}
+	// The transaction closes this statement when it commits or rolls back.
+	//goland:noinspection GoResourceLeak
 	return tx.StmtContext(ctx, stmt).ExecContext(ctx, args...)
 }
 
@@ -1021,7 +1023,10 @@ func computeCost(
 	if !price.Effective {
 		return costResult{Status: CostStatusUnpriced, Reason: "price is not effective at the event timestamp"}, nil
 	}
-	if price.RequestScoped || len(price.ConditionalRates) > 0 || len(price.ModalityRates) > 0 || len(price.ChargeRates) > 0 || price.CacheWrite30m != nil || price.CacheWrite12h != nil {
+	if price.RequestScoped || len(price.ConditionalRates) > 0 || len(price.ModalityRates) > 0 ||
+		len(price.ChargeRates) > 0 ||
+		price.CacheWrite30m != nil ||
+		price.CacheWrite12h != nil {
 		detail := FlatDetail{Timestamp: at, Model: model, Tokens: tokens}
 		if observed != nil {
 			detail = *observed
@@ -1163,11 +1168,15 @@ func mostConservativeCostStatus(left, right CostStatus) CostStatus {
 }
 
 func hasReferenceTokenRates(price detailedPrice) bool {
-	return price.HasBaseRates || price.PromptKnown != nil && *price.PromptKnown || price.CompletionKnown != nil && *price.CompletionKnown ||
+	return price.HasBaseRates ||
+		price.PromptKnown != nil && *price.PromptKnown || price.CompletionKnown != nil && *price.CompletionKnown ||
 		price.Prompt != 0 || price.Completion != 0 ||
 		price.CacheRead != nil || price.CacheWrite != nil ||
-		price.CacheWrite5m != nil || price.CacheWrite1h != nil || price.CacheWrite30m != nil || price.CacheWrite12h != nil ||
-		len(price.ConditionalRates) > 0 || len(price.ModalityRates) > 0
+		price.CacheWrite5m != nil || price.CacheWrite1h != nil ||
+		price.CacheWrite30m != nil ||
+		price.CacheWrite12h != nil ||
+		len(price.ConditionalRates) > 0 ||
+		len(price.ModalityRates) > 0
 }
 
 func lookupDetailedPrice(pricing pricingSnapshot, model string, at time.Time) (detailedPrice, bool) {

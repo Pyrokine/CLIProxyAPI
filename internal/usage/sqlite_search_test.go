@@ -157,7 +157,8 @@ func TestEventSearchPreservesLegacyLikeAndMetadataSemantics(t *testing.T) {
 								for _, offset := range []int{0, 3} {
 									args := append(append([]any{}, pageQuery.whereArgs...), 3, offset)
 									want := readIDs(
-										"SELECT events.id FROM "+pageQuery.fromSQL+" "+pageQuery.whereSQL+order+" LIMIT ? OFFSET ?",
+										"SELECT events.id FROM "+
+											pageQuery.fromSQL+" "+pageQuery.whereSQL+order+" LIMIT ? OFFSET ?",
 										args,
 									)
 									got := readIDs(
@@ -267,7 +268,11 @@ func BenchmarkEventAuthIndexSearch(b *testing.B) {
 	if err != nil {
 		b.Fatal(err)
 	}
-	defer store.Close()
+	defer func() {
+		if err := store.Close(); err != nil {
+			b.Errorf("close benchmark store: %v", err)
+		}
+	}()
 	const events = 32768
 	const matched = 6
 	base := time.Date(2026, 10, 20, 8, 53, 0, 0, time.UTC)
@@ -338,8 +343,11 @@ func TestEventAuthIndexSearchKeepsLargeMetadataOutOfRepeatedPredicates(t *testin
 		ctx, store.db, base.UnixNano(), base.Add(30*24*time.Hour).UnixNano(),
 		EventFilters{Search: auth}, "timestamp", true,
 	)
-	if err != nil || prepared.total != 6 {
-		t.Fatalf("auth-index search count=%d error=%v", prepared.total, err)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if prepared.total != 6 {
+		t.Fatalf("auth-index search count=%d, want 6", prepared.total)
 	}
 	for _, page := range []bool{false, true} {
 		querySQL := "SELECT COUNT(*) FROM " + prepared.fromSQL + " " + prepared.whereSQL

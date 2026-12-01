@@ -296,13 +296,14 @@ func (h *Handler) ImportUsageStatistics(c *gin.Context) {
 		if ctx.Err() != nil {
 			return
 		}
+		status := managementBodyErrorStatus(c, err)
 		message := "failed to read request body"
-		if strings.Contains(err.Error(), "request body too large") || strings.Contains(
-			err.Error(), "http: request body too large",
-		) {
+		if status == http.StatusRequestEntityTooLarge {
+			message = "import file exceeds the configured HTTP request body limit"
+		} else if _, oversized := errors.AsType[*http.MaxBytesError](err); oversized {
 			message = "import file too large: request body exceeds 100MB limit"
 		}
-		c.JSON(http.StatusBadRequest, gin.H{"error": message})
+		c.JSON(status, gin.H{"error": message})
 		return
 	}
 	if ctx.Err() != nil {

@@ -133,7 +133,7 @@ func TestSummaryGrainsRefreshInstalledTriggersAndKeepLargeHistoryWritable(t *tes
 		}
 		body := strings.TrimSuffix(strings.SplitN(definition, " BEGIN ", 2)[1], " END")
 		searches := 0
-		for _, statement := range strings.Split(replaceOld.Replace(body), ";") {
+		for statement := range strings.SplitSeq(replaceOld.Replace(body), ";") {
 			statement = strings.TrimSpace(statement)
 			if !strings.HasPrefix(statement, "UPDATE summary_bucket") &&
 				!strings.HasPrefix(statement, "DELETE FROM summary_bucket") {

@@ -24,7 +24,8 @@ func requestObservationFields(detail FlatDetail) []string {
 		detail.ResponseURL, detail.ResponseURLSource, detail.ResponseURLStatus, detail.UpstreamNextHopStatus,
 		strconv.FormatBool(detail.CacheReadReported), string(billing),
 		detail.ResponseModel, detail.ResponseProvider, detail.ResponseProviderSource, detail.ServiceTier,
-		detail.RequestServiceTier, detail.ResponseServiceTier, detail.RequestSpeed, detail.ResponseSpeed,
+		detail.RequestServiceTier, detail.RequestedServiceTier, detail.SentServiceTier, detail.ResponseServiceTier,
+		detail.RequestSpeed, detail.ResponseSpeed,
 	}
 }
 
@@ -135,8 +136,11 @@ func TestRequestObservationsCacheWriteImportsAndLegacy(t *testing.T) {
 		if test.flag != "" {
 			jsonFlag = `,"cache_write_reported":` + test.flag
 		}
-		plain := `[{"timestamp":"2026-11-20T01:00:00Z","model":"synthetic-model"` + jsonFlag + `,"tokens":{"input_tokens":10,"output_tokens":1,"total_tokens":11,"cache_read_tokens":1,"cache_write_tokens":` + strconv.FormatInt(
-			test.quantity, 10,
+		plain := `[{"timestamp":"2026-11-20T01:00:00Z","model":"synthetic-model"` +
+			jsonFlag + (`,"tokens":{"input_tokens":10,"output_tokens":1,"total_tokens":11,` +
+			`"cache_read_tokens":1,"cache_write_tokens":`) + strconv.FormatInt(
+			test.quantity,
+			10,
 		) + `}}]`
 		for _, raw := range [][]byte{csvData.Bytes(), []byte(plain)} {
 			details, _, err := parseAny(raw)
@@ -182,9 +186,11 @@ func TestRequestObservationsPersistCompactAndExport(t *testing.T) {
 	detail := FlatDetail{
 		Timestamp: base, Model: "routed-model", Provider: "codex", ClientModel: "client-alias",
 		APIKey: "synthetic-client-key",
-		UpstreamURL: "https://user:synthetic-secret@upstream.example.test/v1/responses?api_key=synthetic-key&region=" + strings.Repeat(
-			"a", 1024,
-		),
+		UpstreamURL: "https://user:synthetic-secret@upstream.example.test/v1/responses?api_key=synthetic-key&region=" +
+			strings.Repeat(
+				"a",
+				1024,
+			),
 		ResponseURL:       "https://user:synthetic-secret@final.example.test/result?token=synthetic-key&region=test",
 		ResponseURLSource: "http_response_request_url", ResponseURLStatus: "observed",
 		UpstreamNextHopStatus: "not_reported", CacheReadReported: true,
@@ -195,7 +201,8 @@ func TestRequestObservationsPersistCompactAndExport(t *testing.T) {
 			ChargesReported: true,
 		},
 		UpstreamModel: "forwarded-model", ResponseModel: "returned-model", ResponseProvider: "reported-channel",
-		ResponseProviderSource: "body.provider", RequestServiceTier: "priority", ResponseServiceTier: "default",
+		ResponseProviderSource: "body.provider", ServiceTier: "priority", RequestServiceTier: "flex",
+		RequestedServiceTier: "flex", SentServiceTier: "priority", ResponseServiceTier: "default",
 		RequestSpeed: "fast", ResponseSpeed: "standard", RequestID: "synthetic-request", Completed: true,
 		Tokens: tokenStats{InputTokens: 1, OutputTokens: 2, TotalTokens: 3},
 	}
@@ -222,9 +229,23 @@ func TestRequestObservationsPersistCompactAndExport(t *testing.T) {
 	if err != nil || len(compact) != 1 {
 		t.Fatalf("compact events: %+v, %v", compact, err)
 	}
+	for _, cursor := range []string{"complete", ""} {
+		if _, err := store.db.Exec("UPDATE meta SET value=? WHERE key=?", cursor, eventFieldsCursorKey); err != nil {
+			t.Fatal(err)
+		}
+		for _, search := range []string{"flex", "priority"} {
+			got, total, err := store.queryCompactEventDetails(
+				ctx, base.Add(-time.Minute), base.Add(time.Minute), EventFilters{Search: search}, 1, 50, "timestamp",
+				false,
+			)
+			if err != nil || total != 1 || len(got) != 1 ||
+				got[0].RequestedServiceTier != "flex" || got[0].SentServiceTier != "priority" {
+				t.Fatalf("cursor=%q search=%q: total=%d events=%+v err=%v", cursor, search, total, got, err)
+			}
+		}
+	}
 	detail.UpstreamURL = util.SanitizeUpstreamURL(detail.UpstreamURL)
 	detail.ResponseURL = util.SanitizeUpstreamURL(detail.ResponseURL)
-	detail.ServiceTier = detail.RequestServiceTier
 	want := requestObservationFields(detail)
 	for _, got := range []FlatDetail{full[0], compact[0]} {
 		if !reflect.DeepEqual(requestObservationFields(got), want) {
@@ -270,9 +291,9 @@ func TestRequestObservationsLegacyAndCSVCompatibility(t *testing.T) {
 		ResponseURL: "https://final.example.test/messages", ResponseURLSource: "http_response_request_url",
 		ResponseURLStatus: "observed", UpstreamNextHopStatus: "not_reported", CacheReadReported: true,
 		ResponseProvider: "reported-channel", ResponseProviderSource: "header.X-Upstream-Provider",
-		RequestServiceTier: "priority", ResponseServiceTier: "standard", RequestSpeed: "fast",
-		ResponseSpeed: "standard",
-		RequestedAt:   time.Date(2026, 11, 18, 1, 0, 0, 0, time.UTC), APIKey: "synthetic-client-key", Completed: true,
+		RequestServiceTier: "priority", RequestedServiceTier: "flex", SentServiceTier: "priority",
+		ResponseServiceTier: "standard", RequestSpeed: "fast", ResponseSpeed: "standard",
+		RequestedAt: time.Date(2026, 11, 18, 1, 0, 0, 0, time.UTC), APIKey: "synthetic-client-key", Completed: true,
 	}
 	record.BillingMetadata = &coreusage.BillingMetadata{
 		SchemaVersion: 1, ContextInputTokens: new(int64(10)), Region: "us", RegionSource: "usage.inference_geo",
@@ -284,9 +305,21 @@ func TestRequestObservationsLegacyAndCSVCompatibility(t *testing.T) {
 	}
 	stats.record(ctx, record)
 	flat := flattenSnapshot(stats.snapshot())
-	if len(flat) != 1 || flat[0].ClientModel != record.ClientModel || flat[0].UpstreamModel != record.UpstreamModel || flat[0].ResponseModel != record.ResponseModel ||
-		flat[0].ResponseURL != record.ResponseURL || flat[0].ResponseURLSource != record.ResponseURLSource || flat[0].ResponseURLStatus != record.ResponseURLStatus || flat[0].UpstreamNextHopStatus != record.UpstreamNextHopStatus || !flat[0].CacheReadReported || flat[0].ResponseProviderSource != record.ResponseProviderSource || flat[0].RequestSpeed != "fast" || flat[0].ResponseSpeed != "standard" {
+	if len(flat) != 1 || flat[0].ClientModel != record.ClientModel || flat[0].UpstreamModel != record.UpstreamModel ||
+		flat[0].ResponseModel != record.ResponseModel ||
+		flat[0].ResponseURL != record.ResponseURL ||
+		flat[0].ResponseURLSource != record.ResponseURLSource ||
+		flat[0].ResponseURLStatus != record.ResponseURLStatus ||
+		flat[0].UpstreamNextHopStatus != record.UpstreamNextHopStatus ||
+		!flat[0].CacheReadReported ||
+		flat[0].ResponseProviderSource != record.ResponseProviderSource ||
+		flat[0].RequestSpeed != "fast" ||
+		flat[0].ResponseSpeed != "standard" {
 		t.Fatalf("legacy snapshot lost observations: %+v", flat)
+	}
+	if flat[0].ServiceTier != "priority" || flat[0].RequestServiceTier != "flex" ||
+		flat[0].RequestedServiceTier != "flex" || flat[0].SentServiceTier != "priority" {
+		t.Fatalf("snapshot tier projection changed: %+v", flat[0])
 	}
 	var data bytes.Buffer
 	writer := csv.NewWriter(&data)
@@ -294,14 +327,17 @@ func TestRequestObservationsLegacyAndCSVCompatibility(t *testing.T) {
 		{
 			"timestamp", "model", "result", "input_tokens", "output_tokens", "total_tokens", "client_model",
 			"upstream_url", "upstream_model", "response_model", "response_provider", "response_provider_source",
-			"request_service_tier", "response_service_tier", "request_speed", "response_speed", "response_url",
+			"service_tier", "request_service_tier", "requested_service_tier", "sent_service_tier",
+			"response_service_tier",
+			"request_speed", "response_speed", "response_url",
 			"response_url_source", "response_url_status", "upstream_next_hop_status", "cache_read_reported",
 			"billing_metadata",
 		},
 		{
 			"2026-11-18T01:00:00Z", "routed-model", "success", "1", "1", "2", "client-alias", record.UpstreamURL,
-			"forwarded-model", "returned-model", "reported-channel", record.ResponseProviderSource, "priority",
-			"standard", "fast", "standard", record.ResponseURL, record.ResponseURLSource, record.ResponseURLStatus,
+			"forwarded-model", "returned-model", "reported-channel", record.ResponseProviderSource,
+			"priority", "flex", "flex", "priority", "standard", "fast", "standard",
+			record.ResponseURL, record.ResponseURLSource, record.ResponseURLStatus,
 			record.UpstreamNextHopStatus, "true", string(billingJSON),
 		},
 	} {
@@ -314,14 +350,38 @@ func TestRequestObservationsLegacyAndCSVCompatibility(t *testing.T) {
 		t.Fatal(err)
 	}
 	csvDetails, _, err := parseAny(data.Bytes())
-	if err != nil || len(csvDetails) != 1 || csvDetails[0].UpstreamModel != "forwarded-model" || csvDetails[0].ResponseModel != "returned-model" || csvDetails[0].ResponseProviderSource != record.ResponseProviderSource ||
-		!reflect.DeepEqual(
-			csvDetails[0].BillingMetadata, record.BillingMetadata,
-		) || csvDetails[0].ResponseURL != record.ResponseURL || csvDetails[0].ResponseURLSource != record.ResponseURLSource || csvDetails[0].ResponseURLStatus != record.ResponseURLStatus || csvDetails[0].UpstreamNextHopStatus != record.UpstreamNextHopStatus || !csvDetails[0].CacheReadReported || csvDetails[0].RequestServiceTier != "priority" || csvDetails[0].ResponseServiceTier != "standard" || csvDetails[0].RequestSpeed != "fast" || csvDetails[0].ResponseSpeed != "standard" {
-		t.Fatalf("CSV lost observations: %+v, %v", csvDetails, err)
+	if err != nil || len(csvDetails) != 1 {
+		t.Fatalf("CSV import: %+v, %v", csvDetails, err)
 	}
-	legacy, _, err := parseAny([]byte(`[{"timestamp":"2026-11-18T01:00:00Z","model":"old-model","service_tier":"priority","tokens":{"total_tokens":1}}]`))
-	if err != nil || len(legacy) != 1 || legacy[0].RequestServiceTier != "priority" || legacy[0].ResponseServiceTier != "" || legacy[0].ResponseModel != "" || legacy[0].ResponseSpeed != "" || legacy[0].UpstreamURL != "" || legacy[0].ResponseURL != "" || legacy[0].ResponseURLStatus != "" || legacy[0].ResponseURLSource != "" || legacy[0].UpstreamNextHopStatus != "" || legacy[0].CacheReadReported {
+	fromCSV := csvDetails[0]
+	if fromCSV.UpstreamModel != "forwarded-model" || fromCSV.ResponseModel != "returned-model" ||
+		fromCSV.ResponseProviderSource != record.ResponseProviderSource ||
+		!reflect.DeepEqual(fromCSV.BillingMetadata, record.BillingMetadata) ||
+		fromCSV.ResponseURL != record.ResponseURL || fromCSV.ResponseURLSource != record.ResponseURLSource ||
+		fromCSV.ResponseURLStatus != record.ResponseURLStatus ||
+		fromCSV.UpstreamNextHopStatus != record.UpstreamNextHopStatus || !fromCSV.CacheReadReported ||
+		fromCSV.ServiceTier != "priority" || fromCSV.RequestServiceTier != "flex" ||
+		fromCSV.RequestedServiceTier != "flex" || fromCSV.SentServiceTier != "priority" ||
+		fromCSV.ResponseServiceTier != "standard" ||
+		fromCSV.RequestSpeed != "fast" || fromCSV.ResponseSpeed != "standard" {
+		t.Fatalf("CSV lost observations: %+v", fromCSV)
+	}
+	legacy, _, err := parseAny(
+		[]byte(
+			(`[{"timestamp":"2026-11-18T01:00:00Z","model":"old-model","service_tier":"priority","tokens":{` +
+				`"total_tokens":1}}]`),
+		),
+	)
+	if err != nil || len(legacy) != 1 || legacy[0].RequestServiceTier != "priority" ||
+		legacy[0].ResponseServiceTier != "" ||
+		legacy[0].ResponseModel != "" ||
+		legacy[0].ResponseSpeed != "" ||
+		legacy[0].UpstreamURL != "" ||
+		legacy[0].ResponseURL != "" ||
+		legacy[0].ResponseURLStatus != "" ||
+		legacy[0].ResponseURLSource != "" ||
+		legacy[0].UpstreamNextHopStatus != "" ||
+		legacy[0].CacheReadReported {
 		t.Fatalf("legacy request tier acquired unsupported response evidence: %+v, %v", legacy, err)
 	}
 	if strings.Contains(data.String(), "synthetic-secret") {
@@ -337,14 +397,18 @@ func TestRequestObservationsResponseURLBoundsAndLegacy(t *testing.T) {
 		if err := decodeEventMetadata(&detail, legacy); err != nil {
 			t.Fatal(err)
 		}
-		if detail.ResponseURL != "" || detail.ResponseURLSource != "" || detail.ResponseURLStatus != "" || detail.UpstreamNextHopStatus != "" || detail.CacheReadReported {
+		if detail.ResponseURL != "" || detail.ResponseURLSource != "" || detail.ResponseURLStatus != "" ||
+			detail.UpstreamNextHopStatus != "" ||
+			detail.CacheReadReported {
 			t.Fatalf("old record acquired observations: %+v", detail)
 		}
 	}
 	detail := FlatDetail{
-		ResponseURL: "https://user:synthetic-secret@final.example.test/result?api_key=synthetic-secret&padding=" + strings.Repeat(
-			"a", maxEventURLBytes,
-		), ResponseURLSource: "http_response_request_url", ResponseURLStatus: "observed",
+		ResponseURL: "https://user:synthetic-secret@final.example.test/result?api_key=synthetic-secret&padding=" +
+			strings.Repeat(
+				"a",
+				maxEventURLBytes,
+			), ResponseURLSource: "http_response_request_url", ResponseURLStatus: "observed",
 		UpstreamNextHopStatus: "not_reported", CacheReadReported: true,
 	}
 	raw, err := encodeEventMetadata(&detail)
@@ -359,7 +423,8 @@ func TestRequestObservationsResponseURLBoundsAndLegacy(t *testing.T) {
 	if err := decodeEventMetadata(&restored, sql.NullString{Valid: true, String: value}); err != nil {
 		t.Fatal(err)
 	}
-	if len(restored.ResponseURL) > maxEventURLBytes || !restored.MetadataTruncated || !restored.CacheReadReported || restored.ResponseURLStatus != "observed" {
+	if len(restored.ResponseURL) > maxEventURLBytes || !restored.MetadataTruncated || !restored.CacheReadReported ||
+		restored.ResponseURLStatus != "observed" {
 		t.Fatalf("bounded observation = %+v", restored)
 	}
 }
@@ -390,7 +455,7 @@ func TestRequestObservationsBillingMetadataValidation(t *testing.T) {
 	if *metadata.ContextInputTokens != 0 {
 		t.Fatal("billing clone shared mutable context length")
 	}
-	for i := 0; i < 100; i++ {
+	for range 100 {
 		metadata.Charges = append(
 			metadata.Charges, coreusage.BillingQuantity{
 				Kind: "generated_image", Unit: "image", Quantity: 1, Resolution: strings.Repeat("x", 1000),
@@ -405,7 +470,8 @@ func TestRequestObservationsBillingMetadataValidation(t *testing.T) {
 	if err := decodeEventMetadata(&restored, sql.NullString{Valid: true, String: raw.(string)}); err != nil {
 		t.Fatal(err)
 	}
-	if !restored.MetadataTruncated || restored.BillingMetadata == nil || restored.BillingMetadata.ChargesReported || len(restored.BillingMetadata.Charges) > maxEventHeaderNames {
+	if !restored.MetadataTruncated || restored.BillingMetadata == nil || restored.BillingMetadata.ChargesReported ||
+		len(restored.BillingMetadata.Charges) > maxEventHeaderNames {
 		t.Fatalf("truncated charge metadata claimed completeness: %+v", restored.BillingMetadata)
 	}
 }

@@ -66,7 +66,8 @@ func (p Price) HasReferenceTokenRates() bool {
 }
 
 func (p Price) HasBaseTokenRates() bool {
-	return p.promptPresent || p.completionPresent || p.cachePresent || p.Prompt != 0 || p.Completion != 0 || p.Cache != 0 ||
+	return p.promptPresent ||
+		p.completionPresent || p.cachePresent || p.Prompt != 0 || p.Completion != 0 || p.Cache != 0 ||
 		p.CacheRead != nil || p.CacheWrite != nil || p.CacheWrite5m != nil || p.CacheWrite1h != nil ||
 		p.CacheWrite30m != nil || p.CacheWrite12h != nil
 }
@@ -116,7 +117,7 @@ func (r *SpeedRate) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-func (r SpeedRate) EffectiveAt(at time.Time) bool {
+func (r *SpeedRate) effectiveAt(at time.Time) bool {
 	return (Price{EffectiveFrom: r.EffectiveFrom, EffectiveUntil: r.EffectiveUntil}).EffectiveAt(at)
 }
 
@@ -124,7 +125,7 @@ func (p Price) SpeedRateAt(speed, provider string, at time.Time) (SpeedRate, boo
 	var generic SpeedRate
 	found := false
 	for _, rule := range p.SpeedRates {
-		if rule.Speed != speed || !rule.EffectiveAt(at) {
+		if rule.Speed != speed || !rule.effectiveAt(at) {
 			continue
 		}
 		if rule.Provider != "" && rule.Provider == provider {
@@ -148,11 +149,11 @@ func (p Price) Clone() Price {
 	p.CacheWrite12h = cloneFloat64(p.CacheWrite12h)
 	p.ConditionalRates = slices.Clone(p.ConditionalRates)
 	for index := range p.ConditionalRates {
-		p.ConditionalRates[index] = p.ConditionalRates[index].Clone()
+		p.ConditionalRates[index] = p.ConditionalRates[index].clone()
 	}
 	p.ModalityRates = slices.Clone(p.ModalityRates)
 	for index := range p.ModalityRates {
-		p.ModalityRates[index].RateOverrides = p.ModalityRates[index].RateOverrides.Clone()
+		p.ModalityRates[index].RateOverrides = p.ModalityRates[index].RateOverrides.clone()
 	}
 	p.ChargeRates = slices.Clone(p.ChargeRates)
 	p.CoverageGaps = slices.Clone(p.CoverageGaps)
@@ -283,7 +284,14 @@ func validateSpeedRates(rules []SpeedRate) error {
 		}
 		for bucket, multiplier := range rule.Multipliers {
 			switch bucket {
-			case "prompt", "completion", "cache_read", "cache_write", "cache_write_5m", "cache_write_1h", "cache_write_30m", "cache_write_12h":
+			case "prompt",
+				"completion",
+				"cache_read",
+				"cache_write",
+				"cache_write_5m",
+				"cache_write_1h",
+				"cache_write_30m",
+				"cache_write_12h":
 			default:
 				return fmt.Errorf("speed_rates[%d]: invalid multiplier bucket %q", index, bucket)
 			}

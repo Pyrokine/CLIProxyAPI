@@ -73,7 +73,8 @@ WHERE key IN ('schema_version', 'event_fields_version', 'event_fields_cursor');
 - 模型、凭据、API Key、auth index、来源和提供商的去重维度行
 
 ```text
-SQLite rows = N events + N event_fields + H hour_bucket + D day_bucket + S summary_bucket + P summary_projection + dimension rows
+SQLite rows = N events + N event_fields + H hour_bucket + D day_bucket
+            + S summary_bucket + P summary_projection + dimension rows
 S <= 3 * N
 ```
 
@@ -81,7 +82,7 @@ S <= 3 * N
 `/usage/db-size` 的实际占用
 
 规划 JSON 迁移时，除非预先知道存在重复 fingerprint，否则使用解析出的请求明细数量作为 `N` 的上限；不同输入格式结构不同，JSON
-字节数不能作为稳定的行数倍数
+字节数无法按固定比例换算为行数
 
 为 WAL 增长、页面变化和索引预留空间：
 
@@ -149,7 +150,7 @@ python3 -I scripts/cross_check.py --db /path/to/events.db --prices /path/to/mode
 当前目录价格变化后，请求时计价凭证继续保留捕获的价格，费用校验接受有效凭证金额，或按输入目录重算的金额，旧派生金额与两者都不同且缺少当时价格快照时，该笔费用保持未验证
 
 | 退出码 | 输出                | 含义                                         |
-|--------|---------------------|----------------------------------------------|
+| ------ | ------------------- | -------------------------------------------- |
 | `0`    | `ALL CHECKS PASSED` | 请求的检查全部完成且没有 warning             |
 | `1`    | `FAIL:`             | 发现数据不一致                               |
 | `2`    | `CHECKS INCOMPLETE` | 历史明细、精确汇总或参考价格不足，检查未完成 |

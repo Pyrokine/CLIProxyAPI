@@ -21,6 +21,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
 
 	"github.com/andybalholm/brotli"
 	"github.com/klauspost/compress/zstd"
@@ -33,6 +34,9 @@ import (
 )
 
 var requestLogID atomic.Uint64
+var requestLogFilenameSeparators = regexp.MustCompile(`[<>:"|?*/\\\s\p{Cc}]+|\.{2,}`)
+var requestLogFilenameRepeatedDash = regexp.MustCompile(`-+`)
+var requestLogFilenameTimestamp = regexp.MustCompile(`-\d{4}-\d{2}-\d{2}T\d{6}(?:_\d+)?-`)
 var removeRequestLogPath = os.Remove
 var pendingFileBodySourceCleanup FileBodySourceCleanupQueue
 
@@ -1672,8 +1676,8 @@ func (l *FileRequestLogger) logRequestWithSources(
 	}
 
 	filename := l.generateFilename(url, requestID)
-	if force && !loggerConfig.enabled {
-		filename = l.generateErrorFilename(url, requestID)
+	if isErrorLogStatus(statusCode) || force && !loggerConfig.enabled {
+		filename = "error-" + filename
 	}
 	filePath := filepath.Join(l.logsDir, filename)
 
@@ -1831,11 +1835,6 @@ func (l *FileRequestLogger) logStreamingRequest(
 	return writer, nil
 }
 
-// generateErrorFilename creates a filename with an error prefix to differentiate forced error logs.
-func (l *FileRequestLogger) generateErrorFilename(url string, requestID ...string) string {
-	return fmt.Sprintf("error-%s", l.generateFilename(url, requestID...))
-}
-
 // ensureLogsDir creates the logs directory if it doesn't exist.
 //
 // Returns:
@@ -1857,64 +1856,40 @@ func (l *FileRequestLogger) ensureLogsDir() error {
 // Returns:
 //   - string: A sanitized filename for the log file
 func (l *FileRequestLogger) generateFilename(url string, requestID ...string) string {
-	// Extract path from URL
-	path := url
-	if strings.Contains(url, "?") {
-		path = strings.Split(url, "?")[0]
+	path, _, _ := strings.Cut(url, "?")
+	path = requestLogFilenameSeparators.ReplaceAllString(path, "-")
+	path = strings.Trim(requestLogFilenameRepeatedDash.ReplaceAllString(path, "-"), "-.")
+	if path == "" {
+		path = "root"
 	}
 
-	// Remove leading slash
-	path = strings.TrimPrefix(path, "/")
-
-	// Sanitize path for filename
-	sanitized := l.sanitizeForFilename(path)
-
-	// Add timestamp
-	timestamp := time.Now().Format("2006-01-02T150405")
-
-	// Use request ID if provided, otherwise use sequential ID
 	var idPart string
-	if len(requestID) > 0 && requestID[0] != "" {
-		idPart = requestID[0]
-	} else {
-		id := requestLogID.Add(1)
-		idPart = fmt.Sprintf("%d", id)
+	if len(requestID) > 0 {
+		idPart = strings.TrimSpace(requestID[0])
 	}
-
-	return fmt.Sprintf("%s-%s-%s.log", sanitized, timestamp, idPart)
+	switch {
+	case idPart == "":
+		idPart = strconv.FormatUint(requestLogID.Add(1), 10)
+	case !validRequestLogFilename(idPart) || strings.HasPrefix(idPart, generatedLogFileIDPrefix) ||
+		requestLogFilenameTimestamp.MatchString(idPart):
+		// The lifecycle index still uses the original ID, not the generated file suffix.
+		idPart = generatedLogFileIDPrefix + strconv.FormatUint(requestLogID.Add(1), 10)
+	}
+	return fmt.Sprintf("%s-%s-%s.log", path, time.Now().Format("2006-01-02T150405"), idPart)
 }
 
-// sanitizeForFilename replaces characters that are not safe for filenames.
-//
-// Parameters:
-//   - path: The path to sanitize
-//
-// Returns:
-//   - string: A sanitized filename
-func (l *FileRequestLogger) sanitizeForFilename(path string) string {
-	// Replace slashes with hyphens
-	sanitized := strings.ReplaceAll(path, "/", "-")
+const generatedLogFileIDPrefix = "~log"
 
-	// Replace colons with hyphens
-	sanitized = strings.ReplaceAll(sanitized, ":", "-")
+func validRequestLogFilename(name string) bool {
+	return filepath.IsLocal(name) && name != "." && !strings.ContainsAny(name, `/\<>:"|?*`) &&
+		!strings.Contains(name, "..") && strings.IndexFunc(name, unicode.IsControl) == -1
+}
 
-	// Replace other problematic characters with hyphens
-	reg := regexp.MustCompile(`[<>:"|?*\s]`)
-	sanitized = reg.ReplaceAllString(sanitized, "-")
-
-	// Remove multiple consecutive hyphens
-	reg = regexp.MustCompile(`-+`)
-	sanitized = reg.ReplaceAllString(sanitized, "-")
-
-	// Remove leading/trailing hyphens
-	sanitized = strings.Trim(sanitized, "-")
-
-	// Handle empty result
-	if sanitized == "" {
-		sanitized = "root"
+func requestLogFilenameIDSeparator(base string) int {
+	if matches := requestLogFilenameTimestamp.FindAllStringIndex(base, -1); len(matches) != 0 {
+		return matches[len(matches)-1][1] - 1
 	}
-
-	return sanitized
+	return strings.LastIndexByte(base, '-')
 }
 
 // cleanupOldErrorLogs keeps only the newest errorLogsMaxFiles forced error log files.
@@ -2514,6 +2489,7 @@ func (l *FileRequestLogger) writeNonStreamingLog(
 	if requestTimestamp.IsZero() {
 		requestTimestamp = time.Now()
 	}
+	responseErrors := captureResponseLogErrors(apiResponseErrors)
 	isWebsocketTranscript := hasSectionPayload(websocketTimeline) || hasFileBodySourcePayload(websocketTimelineSource)
 	timeline, routeTrace := splitRequestTimelinePayload(requestTimeline)
 	if errWrite := writeRequestInfoWithBody(
@@ -2541,7 +2517,7 @@ func (l *FileRequestLogger) writeNonStreamingLog(
 	); errWrite != nil {
 		return errWrite
 	}
-	if errWrite := writeAPIErrorResponses(w, apiResponseErrors); errWrite != nil {
+	if errWrite := responseErrors.writeAPIErrorResponses(w); errWrite != nil {
 		return errWrite
 	}
 	if errWrite := writePreformattedAPISectionWithSource(
@@ -2550,12 +2526,16 @@ func (l *FileRequestLogger) writeNonStreamingLog(
 		return errWrite
 	}
 	if isWebsocketTranscript {
-		return writeTrailingRouteTrace(w, routeTrace)
-	}
-	if errWrite := writeResponseSection(
+		if len(responseErrors.diagnostics) > 0 {
+			if err := writeResponseSection(w, 0, false, nil, nil, nil, true, responseErrors.diagnostics); err != nil {
+				return err
+			}
+		}
+	} else if err := writeResponseSection(
 		w, statusCode, true, responseHeaders, bytes.NewReader(response), decompressErr, true,
-	); errWrite != nil {
-		return errWrite
+		responseErrors.diagnostics,
+	); err != nil {
+		return err
 	}
 	return writeTrailingRouteTrace(w, routeTrace)
 }
@@ -2661,6 +2641,11 @@ func writeRequestLogAtomicallyWithResult(
 	if strings.TrimSpace(path) == "" {
 		return false, "", fmt.Errorf("request log path is required")
 	}
+	dir, filename := filepath.Dir(path), filepath.Base(path)
+	if !validRequestLogFilename(filename) || logger != nil && dir != filepath.Clean(logger.logsDir) {
+		return false, "", fmt.Errorf("invalid request log destination: %q", filename)
+	}
+	path = filepath.Join(dir, filename)
 	if writeLog == nil {
 		return false, "", fmt.Errorf("request log writer is required")
 	}
@@ -2679,7 +2664,6 @@ func writeRequestLogAtomicallyWithResult(
 			}
 		}()
 	}
-	dir := filepath.Dir(path)
 	lease, errLease := createRequestLogTempLease(dir, "request-log-final-")
 	if errLease != nil {
 		return false, "", fmt.Errorf("create request log publish lease: %w", errLease)
@@ -2719,11 +2703,10 @@ func writeRequestLogAtomicallyWithResult(
 	for sequence := 0; sequence <= 1000; sequence++ {
 		candidate := path
 		if sequence > 0 {
-			filename := filepath.Base(path)
 			extension := filepath.Ext(filename)
 			base := strings.TrimSuffix(filename, extension)
-			if lastDash := strings.LastIndex(base, "-"); lastDash >= 0 {
-				base = fmt.Sprintf("%s_%d%s", base[:lastDash], sequence, base[lastDash:])
+			if separator := requestLogFilenameIDSeparator(base); separator >= 0 {
+				base = fmt.Sprintf("%s_%d%s", base[:separator], sequence, base[separator:])
 			} else {
 				base = fmt.Sprintf("%s_%d", base, sequence)
 			}
@@ -2902,31 +2885,6 @@ func writePreformattedAPISectionWithSource(
 	return nil
 }
 
-func writeAPIErrorResponses(w io.Writer, apiResponseErrors []*interfaces.ErrorMessage) error {
-	for i := range apiResponseErrors {
-		if apiResponseErrors[i] == nil {
-			continue
-		}
-		if _, errWrite := io.WriteString(w, "=== API ERROR RESPONSE ===\n"); errWrite != nil {
-			return errWrite
-		}
-		if _, errWrite := io.WriteString(
-			w, fmt.Sprintf("HTTP Status: %d\n", apiResponseErrors[i].StatusCode),
-		); errWrite != nil {
-			return errWrite
-		}
-		if apiResponseErrors[i].Error != nil {
-			if errWrite := writeMaskedPayload(w, []byte(apiResponseErrors[i].Error.Error())); errWrite != nil {
-				return errWrite
-			}
-		}
-		if _, errWrite := io.WriteString(w, "\n\n"); errWrite != nil {
-			return errWrite
-		}
-	}
-	return nil
-}
-
 var routeTraceSectionMarker = []byte("=== ROUTE TRACE ===\n")
 
 func splitRequestTimelinePayload(payload []byte) (timeline, routeTrace []byte) {
@@ -2973,31 +2931,43 @@ func writeResponseSection(
 	responseReader io.Reader,
 	decompressErr error,
 	trailingNewline bool,
+	diagnostics []string,
 ) error {
 	if _, errWrite := io.WriteString(w, "=== RESPONSE ===\n"); errWrite != nil {
 		return errWrite
 	}
 	if statusWritten {
-		if _, errWrite := io.WriteString(w, fmt.Sprintf("Status: %d\n", statusCode)); errWrite != nil {
+		if _, errWrite := fmt.Fprintf(w, "Status: %d\n", statusCode); errWrite != nil {
 			return errWrite
 		}
 	}
-
-	for key, values := range responseHeaders {
-		for _, value := range values {
-			masked := util.MaskSensitiveHeaderValue(key, value)
-			if _, errWrite := io.WriteString(
-				w, fmt.Sprintf("%s: %s\n", escapeLogField(key), escapeLogField(masked)),
-			); errWrite != nil {
-				return errWrite
-			}
+	for _, diagnostic := range diagnostics {
+		if _, err := fmt.Fprintf(w, "Error: %s\n", diagnostic); err != nil {
+			return err
 		}
 	}
 
-	if _, errWrite := io.WriteString(w, "\n"); errWrite != nil {
-		return errWrite
+	if statusWritten || responseHeaders != nil || responseReader != nil {
+		if _, err := io.WriteString(w, "\nHeaders:\n"); err != nil {
+			return err
+		}
+		if len(responseHeaders) == 0 {
+			if _, err := io.WriteString(w, "<none>\n"); err != nil {
+				return err
+			}
+		}
+		for key, values := range responseHeaders {
+			for _, value := range values {
+				masked := util.MaskSensitiveHeaderValue(key, value)
+				if _, err := fmt.Fprintf(w, "%s: %s\n", escapeLogField(key), escapeLogField(masked)); err != nil {
+					return err
+				}
+			}
+		}
+		if _, err := io.WriteString(w, "\nBody:\n"); err != nil {
+			return err
+		}
 	}
-
 	if responseReader != nil {
 		if errCopy := writeMaskedPayloadFromReader(w, responseReader); errCopy != nil {
 			return errCopy
@@ -3223,6 +3193,7 @@ type fileStreamingLogWriter struct {
 	apiResponse []byte
 
 	apiResponseSource *FileBodySource
+	responseErrors    responseLogErrors
 
 	// apiWebsocketTimeline stores the upstream websocket event timeline.
 	apiWebsocketTimeline       []byte
@@ -3325,6 +3296,19 @@ func (w *fileStreamingLogWriter) WriteAPIResponse(apiResponse []byte) error {
 	return nil
 }
 
+func (w *fileStreamingLogWriter) WriteAPIResponseErrors(entries []*interfaces.ErrorMessage) error {
+	if w == nil {
+		return nil
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.closed {
+		return errStreamingLogWriterClosed
+	}
+	w.responseErrors = captureResponseLogErrors(entries)
+	return nil
+}
+
 //goland:noinspection GoUnnecessarilyExportedIdentifiers
 func (w *fileStreamingLogWriter) WriteAPIRequestSource(source *FileBodySource) error {
 	if w == nil || source == nil || !source.HasPayload() {
@@ -3410,7 +3394,11 @@ func (w *fileStreamingLogWriter) WriteRequestTimeline(requestTimeline []byte) er
 //
 // Returns:
 //   - error: An error if closing fails, nil otherwise
-func (w *fileStreamingLogWriter) Close() error {
+func (w *fileStreamingLogWriter) Close() error { return w.finish(true) }
+
+func (w *fileStreamingLogWriter) Discard() error { return w.finish(false) }
+
+func (w *fileStreamingLogWriter) finish(publish bool) error {
 	if w == nil {
 		return nil
 	}
@@ -3427,6 +3415,11 @@ func (w *fileStreamingLogWriter) Close() error {
 			}
 			if closeChan != nil {
 				<-closeChan
+			}
+			if !publish {
+				w.closeErr = w.asyncError()
+				w.responseErrors = responseLogErrors{}
+				return
 			}
 			if asyncErr := w.asyncError(); asyncErr != nil {
 				w.closeErr = asyncErr
@@ -3446,9 +3439,13 @@ func (w *fileStreamingLogWriter) Close() error {
 				return
 			}
 
-			published, publishedPath, errWrite := writeRequestLogAtomicallyWithResult(
-				w.logger, w.logFilePath, w.writeFinalLog,
-			)
+			path := w.logFilePath
+			isErrorLog := w.responseStatus != clientClosedRequestStatus &&
+				(isErrorLogStatus(w.responseStatus) || w.responseErrors.failed)
+			if isErrorLog {
+				path = filepath.Join(filepath.Dir(path), "error-"+filepath.Base(path))
+			}
+			published, publishedPath, errWrite := writeRequestLogAtomicallyWithResult(w.logger, path, w.writeFinalLog)
 			w.closeErr = errWrite
 			if w.logger == nil {
 				return
@@ -3531,6 +3528,9 @@ func (w *fileStreamingLogWriter) writeFinalLog(logFile io.Writer) (err error) {
 	); errWrite != nil {
 		return errWrite
 	}
+	if errWrite := w.responseErrors.writeAPIErrorResponses(logFile); errWrite != nil {
+		return errWrite
+	}
 	if errWrite := writePreformattedAPISectionWithSource(
 		logFile, "=== API RESPONSE ===\n", "=== API RESPONSE", w.apiResponse, w.apiResponseSource,
 		w.apiResponseTimestamp,
@@ -3541,6 +3541,7 @@ func (w *fileStreamingLogWriter) writeFinalLog(logFile io.Writer) (err error) {
 	if w.responseBodyTruncated {
 		if errWrite := writeResponseSection(
 			logFile, w.responseStatus, w.statusWritten, w.responseHeaders, nil, nil, false,
+			w.responseErrors.diagnostics,
 		); errWrite != nil {
 			return errWrite
 		}
@@ -3560,6 +3561,7 @@ func (w *fileStreamingLogWriter) writeFinalLog(logFile io.Writer) (err error) {
 
 	if errWrite := writeResponseSection(
 		logFile, w.responseStatus, w.statusWritten, w.responseHeaders, responseBodyFile, nil, false,
+		w.responseErrors.diagnostics,
 	); errWrite != nil {
 		return errWrite
 	}
@@ -3641,6 +3643,7 @@ type homeStreamingLogWriter struct {
 	apiRequestSource           *FileBodySource
 	apiResponse                []byte
 	apiResponseSource          *FileBodySource
+	responseErrors             responseLogErrors
 	apiWebsocketTimeline       []byte
 	apiWebsocketTimelineSource *FileBodySource
 	requestTimeline            []byte
@@ -3747,6 +3750,19 @@ func (w *homeStreamingLogWriter) WriteAPIResponse(apiResponse []byte) error {
 	return nil
 }
 
+func (w *homeStreamingLogWriter) WriteAPIResponseErrors(entries []*interfaces.ErrorMessage) error {
+	if w == nil {
+		return nil
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.closed {
+		return errStreamingLogWriterClosed
+	}
+	w.responseErrors = captureResponseLogErrors(entries)
+	return nil
+}
+
 //goland:noinspection GoUnnecessarilyExportedIdentifiers
 func (w *homeStreamingLogWriter) WriteAPIRequestSource(source *FileBodySource) error {
 	if w == nil || source == nil || !source.HasPayload() {
@@ -3827,14 +3843,18 @@ func (w *homeStreamingLogWriter) WriteRequestTimeline(requestTimeline []byte) er
 	return nil
 }
 
-func (w *homeStreamingLogWriter) Close() error {
+func (w *homeStreamingLogWriter) Close() error { return w.finish(true) }
+
+func (w *homeStreamingLogWriter) Discard() error { return w.finish(false) }
+
+func (w *homeStreamingLogWriter) finish(publish bool) error {
 	if w == nil {
 		return nil
 	}
 	w.closeOnce.Do(
 		func() {
-			w.closeErr = w.close()
-			if w.logger == nil {
+			w.closeErr = w.close(publish)
+			if !publish || w.logger == nil {
 				return
 			}
 			if w.closeErr != nil {
@@ -3854,7 +3874,7 @@ func (w *homeStreamingLogWriter) Close() error {
 	)
 }
 
-func (w *homeStreamingLogWriter) close() error {
+func (w *homeStreamingLogWriter) close(publish bool) error {
 	w.mu.Lock()
 	w.closed = true
 	chunkChan := w.chunkChan
@@ -3866,6 +3886,11 @@ func (w *homeStreamingLogWriter) close() error {
 	}
 	if doneChan != nil {
 		<-doneChan
+	}
+	if !publish {
+		w.responseBody = BoundedLogBuffer{}
+		w.responseErrors = responseLogErrors{}
+		return nil
 	}
 	client := currentHomeRequestLogClient()
 	if w.clientProvider != nil {
@@ -3899,6 +3924,9 @@ func (w *homeStreamingLogWriter) close() error {
 	); errWrite != nil {
 		return errWrite
 	}
+	if errWrite := w.responseErrors.writeAPIErrorResponses(buf); errWrite != nil {
+		return errWrite
+	}
 	if errWrite := writePreformattedAPISectionWithSource(
 		buf, "=== API RESPONSE ===\n", "=== API RESPONSE", w.apiResponse, w.apiResponseSource,
 		w.apiResponseTimestamp,
@@ -3912,6 +3940,7 @@ func (w *homeStreamingLogWriter) close() error {
 	}
 	if errWrite := writeResponseSection(
 		buf, w.responseStatus, w.statusWritten, w.responseHeaders, responseReader, nil, false,
+		w.responseErrors.diagnostics,
 	); errWrite != nil {
 		return errWrite
 	}
@@ -3991,6 +4020,12 @@ func (w *noOpStreamingLogWriter) WriteAPIWebsocketTimeline(_ []byte) error {
 func (w *noOpStreamingLogWriter) SetFirstChunkTimestamp(_ time.Time) {}
 
 func (w *noOpStreamingLogWriter) WriteRequestTimeline(_ []byte) error { return nil }
+
+func (w *noOpStreamingLogWriter) WriteAPIResponseErrors(_ []*interfaces.ErrorMessage) error {
+	return nil
+}
+
+func (w *noOpStreamingLogWriter) Discard() error { return nil }
 
 // Close is a no-op implementation that does nothing and always returns nil.
 //

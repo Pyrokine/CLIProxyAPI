@@ -73,7 +73,8 @@ func (s *RequestStatistics) queryDetails(ctx context.Context, from, to time.Time
 				if filters.CanonicalAPIKeys && value == noneSentinel {
 					return detail.APIKey == ""
 				}
-				return value == detail.APIKey || coreusage.EnsureAPIKeyIdentity(value) == coreusage.EnsureAPIKeyIdentity(detail.APIKey) ||
+				return value == detail.APIKey ||
+					coreusage.EnsureAPIKeyIdentity(value) == coreusage.EnsureAPIKeyIdentity(detail.APIKey) ||
 					util.HideAPIKey(detail.APIKey) == value ||
 					(value == noneSentinel && detail.APIKey == "")
 			},

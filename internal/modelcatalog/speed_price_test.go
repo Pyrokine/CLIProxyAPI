@@ -63,7 +63,11 @@ func TestSpeedPricingRuleValidation(t *testing.T) {
 		{"duplicate open interval", []SpeedRate{{Speed: "fast", Multiplier: 2}, {Speed: "fast", Multiplier: 3}}, false},
 		{
 			"normalized overlap", []SpeedRate{
-				{Speed: " FAST ", Provider: " claude ", Multiplier: 2}, {Speed: "fast", Provider: "claude", Multiplier: 3},
+				{
+					Speed:      " FAST ",
+					Provider:   " claude ",
+					Multiplier: 2,
+				}, {Speed: "fast", Provider: "claude", Multiplier: 3},
 			}, false,
 		},
 		{
@@ -110,7 +114,8 @@ func TestSpeedPricingJSONOverridesRejectNull(t *testing.T) {
 		t.Run(
 			bucket, func(t *testing.T) {
 				for _, value := range []string{"null", "0"} {
-					raw := `{"prompt":3,"completion":15,"speed_rates":[{"speed":"fast","multiplier":2,"multipliers":{"` + bucket + `":` + value + `}}]}`
+					raw := (`{"prompt":3,"completion":15,"speed_rates":[{"speed":"fast",` +
+						`"multiplier":2,"multipliers":{"`) + bucket + `":` + value + `}}]}`
 					var price Price
 					err := json.Unmarshal([]byte(raw), &price)
 					if value == "null" {
@@ -127,7 +132,8 @@ func TestSpeedPricingJSONOverridesRejectNull(t *testing.T) {
 					}
 					base := t.TempDir()
 					configPath := filepath.Join(base, "config.yaml")
-					catalog := `{"schema_version":3,"defaults_version":"test","prices":{"json-speed-model":` + raw + `},"models":[]}`
+					catalog := `{"schema_version":3,"defaults_version":"test","prices":{"json-speed-model":` +
+						raw + `},"models":[]}`
 					if err := os.WriteFile(filepath.Join(base, FileName), []byte(catalog), 0600); err != nil {
 						t.Fatal(err)
 					}
@@ -140,7 +146,8 @@ func TestSpeedPricingJSONOverridesRejectNull(t *testing.T) {
 						if err != nil {
 							t.Fatal(err)
 						}
-						if multiplier, found := loaded.Prices["json-speed-model"].SpeedRates[0].Multipliers[bucket]; !found || multiplier != 0 {
+						multipliers := loaded.Prices["json-speed-model"].SpeedRates[0].Multipliers
+						if multiplier, found := multipliers[bucket]; !found || multiplier != 0 {
 							t.Fatalf("configuration lost explicit zero %s: %+v", bucket, loaded.Prices)
 						}
 					}
@@ -234,7 +241,9 @@ func TestSpeedPricingSaveAndClone(t *testing.T) {
 	price.SpeedRates[0].Multipliers["cache_read"] = 9
 	price.SpeedRates[0].Source = "changed"
 	saved := doc.Prices["speed-model"]
-	if saved.SpeedRates[0].Source != "source" || saved.SpeedRates[0].Speed != "fast" || saved.SpeedRates[0].Provider != "claude" || saved.SpeedRates[0].Multipliers["cache_read"] != 0 {
+	if saved.SpeedRates[0].Source != "source" || saved.SpeedRates[0].Speed != "fast" ||
+		saved.SpeedRates[0].Provider != "claude" ||
+		saved.SpeedRates[0].Multipliers["cache_read"] != 0 {
 		t.Fatalf("saved rule = %+v", saved)
 	}
 	cloned := saved.Clone()

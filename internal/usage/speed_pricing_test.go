@@ -172,20 +172,25 @@ func TestSpeedPricingUsesActualResponseOnly(t *testing.T) {
 					detail.Provider = test.provider
 				}
 				detail.RequestServiceTier, detail.ResponseServiceTier = test.requestTier, test.responseTier
-				detail.RequestSpeed, detail.ResponseSpeed, detail.Failed = test.requestSpeed, test.responseSpeed, test.failed
+				detail.RequestSpeed,
+					detail.ResponseSpeed, detail.Failed = test.requestSpeed, test.responseSpeed, test.failed
 				cost, receipt, err := buildPricingReceipt(
 					&detail, detailedPricingSnapshot(speedPricingPrice(), "speed-rev"), time.Now(),
 				)
 				if err != nil {
 					t.Fatal(err)
 				}
-				if cost.Micro != test.cost || cost.Status != test.status || receipt.Speed != test.speed || receipt.SpeedSource != test.source || receipt.Coverage.TotalTokens != 20 {
+				if cost.Micro != test.cost || cost.Status != test.status || receipt.Speed != test.speed ||
+					receipt.SpeedSource != test.source ||
+					receipt.Coverage.TotalTokens != 20 {
 					t.Fatalf("result = %+v receipt = %+v", cost, receipt)
 				}
 				if test.status == costStatusPartial && !strings.Contains(cost.Reason, "speed") {
 					t.Fatalf("missing partial reason: %+v", cost)
 				}
-				if test.speed == "fast" && (receipt.SpeedMultiplier == nil || *receipt.SpeedMultiplier != 2 || receipt.SpeedRateSource != "fast-source" || receipt.SpeedEffectiveUntil != "2026-02-17T00:00:00Z") {
+				if test.speed == "fast" &&
+					(receipt.SpeedMultiplier == nil || *receipt.SpeedMultiplier != 2 || receipt.SpeedRateSource !=
+						"fast-source" || receipt.SpeedEffectiveUntil != "2026-02-17T00:00:00Z") {
 					t.Fatalf("speed evidence = %+v", receipt)
 				}
 			},
@@ -206,6 +211,27 @@ func TestSpeedPricingUsesActualResponseOnly(t *testing.T) {
 		if err != nil || cost.Micro != 30 || cost.Status != test.status || receipt.SpeedMultiplier != nil {
 			t.Fatalf("legacy response %q = %+v/%+v/%v", test.response, cost, receipt, err)
 		}
+	}
+}
+
+func TestSpeedPricingTierProjectionPreservesReceipt(t *testing.T) {
+	price := speedPricingPrice()
+	price.RequestScoped = true
+	price.SpeedRates = nil
+	pricing := detailedPricingSnapshot(price, "request-tier")
+	legacy := speedPricingDetail()
+	legacy.RequestServiceTier = "priority"
+	observed := legacy
+	observed.ServiceTier, observed.RequestServiceTier = "priority", "default"
+	observed.RequestedServiceTier, observed.SentServiceTier = "default", "priority"
+	at := legacy.Timestamp
+	want, wantReceipt, err := buildPricingReceipt(&legacy, pricing, at)
+	if err != nil || !strings.Contains(want.Reason, unconfirmedRequestSpeedReason) {
+		t.Fatalf("legacy receipt: %+v / %v", wantReceipt, err)
+	}
+	got, gotReceipt, err := buildPricingReceipt(&observed, pricing, at)
+	if err != nil || !reflect.DeepEqual(got, want) || !reflect.DeepEqual(gotReceipt, wantReceipt) {
+		t.Fatalf("projected tiers changed pricing: got %+v / %v, want %+v", gotReceipt, err, wantReceipt)
 	}
 }
 
@@ -265,7 +291,8 @@ func TestSpeedPricingClassifiedRatesAndFallbacks(t *testing.T) {
 	price.SpeedRates = []modelcatalog.SpeedRate{
 		{
 			Speed: "fast", Multiplier: 2, Multipliers: map[string]float64{
-				"prompt": 3, "completion": 4, "cache_read": 0, "cache_write": 0.5, "cache_write_5m": 5, "cache_write_1h": 6,
+				"prompt":     3,
+				"completion": 4, "cache_read": 0, "cache_write": 0.5, "cache_write_5m": 5, "cache_write_1h": 6,
 			},
 		},
 	}
@@ -284,7 +311,10 @@ func TestSpeedPricingClassifiedRatesAndFallbacks(t *testing.T) {
 	}
 	for _, item := range receipt.LineItems {
 		rates := want[item.Category]
-		if item.BaseRatePerMillion == nil || item.SpeedMultiplier == nil || item.RatePerMillion == nil || *item.BaseRatePerMillion != rates[0] || *item.SpeedMultiplier != rates[1] || *item.RatePerMillion != rates[2] {
+		if item.BaseRatePerMillion == nil || item.SpeedMultiplier == nil || item.RatePerMillion == nil ||
+			*item.BaseRatePerMillion != rates[0] ||
+			*item.SpeedMultiplier != rates[1] ||
+			*item.RatePerMillion != rates[2] {
 			t.Fatalf("classified line = %+v", item)
 		}
 	}
@@ -317,7 +347,9 @@ func TestSpeedPricingClassifiedRatesAndFallbacks(t *testing.T) {
 					t.Fatal(err)
 				}
 				item := receipt.LineItems[0]
-				if *item.BaseRatePerMillion != test.wantBase || *item.SpeedMultiplier != test.wantMultiplier || *item.RatePerMillion != test.wantBase*test.wantMultiplier || item.RateSource != test.reason {
+				if *item.BaseRatePerMillion != test.wantBase || *item.SpeedMultiplier != test.wantMultiplier ||
+					*item.RatePerMillion != test.wantBase*test.wantMultiplier ||
+					item.RateSource != test.reason {
 					t.Fatalf("fallback line = %+v", item)
 				}
 			},
@@ -327,7 +359,8 @@ func TestSpeedPricingClassifiedRatesAndFallbacks(t *testing.T) {
 	price.SpeedRates[0].Multipliers = map[string]float64{"cache_write": 3, "cache_write_5m": 100}
 	detail.cacheWrite5mTokens = 0
 	_, receipt, err = buildPricingReceipt(&detail, detailedPricingSnapshot(price, "unknown-ttl"), time.Now())
-	if err != nil || *receipt.LineItems[0].BaseRatePerMillion != 8 || *receipt.LineItems[0].SpeedMultiplier != 3 || *receipt.LineItems[0].RatePerMillion != 24 {
+	if err != nil || *receipt.LineItems[0].BaseRatePerMillion != 8 || *receipt.LineItems[0].SpeedMultiplier != 3 ||
+		*receipt.LineItems[0].RatePerMillion != 24 {
 		t.Fatalf("unknown TTL pricing = %+v/%v", receipt, err)
 	}
 }
@@ -354,7 +387,9 @@ func TestSpeedPricingReceiptRoundtripCloneAndInvalidMoney(t *testing.T) {
 	*cloned.LineItems[0].BaseRatePerMillion = 8
 	*cloned.LineItems[0].SpeedMultiplier = 9
 	*cloned.LineItems[0].RatePerMillion = 10
-	if *receipt.SpeedMultiplier != 2 || *receipt.LineItems[0].BaseRatePerMillion != 1 || *receipt.LineItems[0].SpeedMultiplier != 2 || *receipt.LineItems[0].RatePerMillion != 2 {
+	if *receipt.SpeedMultiplier != 2 || *receipt.LineItems[0].BaseRatePerMillion != 1 ||
+		*receipt.LineItems[0].SpeedMultiplier != 2 ||
+		*receipt.LineItems[0].RatePerMillion != 2 {
 		t.Fatal("receipt clone shares speed pricing pointers")
 	}
 	for _, mutate := range []func(*PricingReceipt){
@@ -430,7 +465,11 @@ func TestSpeedPricingLegacyCostSharesRulesAndPreservesAccounting(t *testing.T) {
 	} {
 		t.Run(
 			test.name, func(t *testing.T) {
-				price.Prompt, price.Completion, price.CacheRead, price.CacheWrite = test.prompt, test.completion, new(0.5), new(float64(3))
+				price.Prompt, price.Completion, price.CacheRead, price.CacheWrite = test.prompt, test.completion, new(
+					0.5,
+				), new(
+					float64(3),
+				)
 				cost, err := computeCost(
 					test.tokens, test.breakdown, detailedPricingSnapshot(price, "legacy"), detail.Model,
 					detail.Timestamp, &detail,
@@ -469,7 +508,8 @@ func TestSpeedPricingReviewLegacyCacheWriteBase(t *testing.T) {
 	basePrice := modelcatalog.DefaultPrices()[model]
 	basePrice.RequestScoped, basePrice.Region = false, ""
 	basePrice.ConditionalRates, basePrice.ChargeRates, basePrice.CoverageGaps = nil, nil, nil
-	if basePrice.Prompt != 3 || basePrice.CacheWrite != nil || basePrice.CacheWrite5m == nil || basePrice.CacheWrite1h == nil {
+	if basePrice.Prompt != 3 || basePrice.CacheWrite != nil || basePrice.CacheWrite5m == nil ||
+		basePrice.CacheWrite1h == nil {
 		t.Fatalf("TTL-only fixture changed: %+v", basePrice)
 	}
 	for _, entry := range []string{"import", "model", "page"} {
@@ -561,7 +601,8 @@ func TestSpeedPricingReviewLegacyCacheWriteBase(t *testing.T) {
 						var status CostStatus
 						var reason string
 						var receipt sql.NullString
-						if err := store.db.QueryRow("SELECT cost_micro, cost_status, cost_reason, pricing_receipt FROM events").Scan(
+						if err := store.db.QueryRow(
+							"SELECT cost_micro, cost_status, cost_reason, pricing_receipt FROM events").Scan(
 							&amount, &status, &reason, &receipt,
 						); err != nil {
 							t.Fatal(err)
@@ -575,8 +616,13 @@ func TestSpeedPricingReviewLegacyCacheWriteBase(t *testing.T) {
 							)
 						}
 						t.Logf(
-							"entry=%s input_tokens=1000000 cache_write_tokens=%d speed=%s cost_micro=%d status=%s cache_write_base=prompt=3",
-							entry, detail.Tokens.CacheWriteTokens, detail.ResponseSpeed, amount, status,
+							("entry=%s input_tokens=1000000 cache_write_tokens=%d speed=%s cost_micro=%d " +
+								"status=%s cache_write_base=prompt=3"),
+							entry,
+							detail.Tokens.CacheWriteTokens,
+							detail.ResponseSpeed,
+							amount,
+							status,
 						)
 					},
 				)
@@ -585,7 +631,11 @@ func TestSpeedPricingReviewLegacyCacheWriteBase(t *testing.T) {
 	}
 	price := basePrice.Clone()
 	price.SpeedRates = nil
-	pricing := pricingSnapshot{detailedPriceFn: detailedPriceFuncFromCatalog(modelcatalog.File{Prices: map[string]modelcatalog.Price{model: price}})}
+	pricing := pricingSnapshot{
+		detailedPriceFn: detailedPriceFuncFromCatalog(
+			modelcatalog.File{Prices: map[string]modelcatalog.Price{model: price}},
+		),
+	}
 	for _, test := range []struct {
 		name             string
 		five, hour, want int64
@@ -656,15 +706,17 @@ func TestSpeedPricingReviewUnknownWithoutRulesRetainsReservation(t *testing.T) {
 				var amount int64
 				var status CostStatus
 				var reason, originalReceipt string
-				if err := store.db.QueryRow("SELECT cost_micro, cost_status, cost_reason, pricing_receipt FROM events").Scan(
+				if err := store.db.QueryRow(
+					"SELECT cost_micro, cost_status, cost_reason, pricing_receipt FROM events").Scan(
 					&amount, &status, &reason, &originalReceipt,
 				); err != nil {
 					t.Fatal(err)
 				}
 				_, _, _, _, tokens, windowAmount := readAPIKeyReservationWindow(t, store, reservation.ID)
-				if amount != 180 || status != test.status || tokens != 20 || windowAmount != test.wantAmount || (status == costStatusPartial && !strings.Contains(
-					reason, unconfirmedRequestSpeedReason,
-				)) {
+				if amount != 180 || status != test.status || tokens != 20 || windowAmount != test.wantAmount ||
+					(status == costStatusPartial && !strings.Contains(
+						reason, unconfirmedRequestSpeedReason,
+					)) {
 					t.Fatalf(
 						"no-rule request = %d/%s tokens=%d window=%d reason=%s", amount, status, tokens, windowAmount,
 						reason,
@@ -673,8 +725,10 @@ func TestSpeedPricingReviewUnknownWithoutRulesRetainsReservation(t *testing.T) {
 				changed := price.Clone()
 				changed.Prompt, changed.Completion = 6, 30
 				pricing := pricingSnapshot{
-					detailedPriceFn: detailedPriceFuncFromCatalog(modelcatalog.File{Prices: map[string]modelcatalog.Price{model: changed}}),
-					revision:        "review-unknown-recalculation",
+					detailedPriceFn: detailedPriceFuncFromCatalog(
+						modelcatalog.File{Prices: map[string]modelcatalog.Price{model: changed}},
+					),
+					revision: "review-unknown-recalculation",
 				}
 				p := &Persister{}
 				task, err := p.prepareCostRecalculationTask(ctx, store, pricing)
@@ -691,20 +745,29 @@ func TestSpeedPricingReviewUnknownWithoutRulesRetainsReservation(t *testing.T) {
 					t.Fatal(err)
 				}
 				_, _, _, _, afterTokens, afterAmount := readAPIKeyReservationWindow(t, store, reservation.ID)
-				if amount != 360 || status != test.status || afterReceipt != originalReceipt || afterTokens != 20 || afterAmount != windowAmount {
+				if amount != 360 || status != test.status || afterReceipt != originalReceipt || afterTokens != 20 ||
+					afterAmount != windowAmount {
 					t.Fatalf(
 						"no-rule recalculation = %d/%s tokens=%d window=%d", amount, status, afterTokens, afterAmount,
 					)
 				}
 				t.Logf(
-					"request_speed=%q response_speed=%q original_cost_micro=180 recalculated_cost_micro=360 status=%s tokens=20 reservation_cost_micro=%d",
-					test.requested, test.returned, status, windowAmount,
+					("request_speed=%q response_speed=%q original_cost_micro=180 recalculated_cost_micro=360 " +
+						"status=%s tokens=20 reservation_cost_micro=%d"),
+					test.requested,
+					test.returned,
+					status,
+					windowAmount,
 				)
 			},
 		)
 	}
 	legacy := tokenStats{InputTokens: 10, OutputTokens: 10, ReasoningTokens: 3, TotalTokens: 20}
-	pricing := pricingSnapshot{detailedPriceFn: detailedPriceFuncFromCatalog(modelcatalog.File{Prices: map[string]modelcatalog.Price{model: price}})}
+	pricing := pricingSnapshot{
+		detailedPriceFn: detailedPriceFuncFromCatalog(
+			modelcatalog.File{Prices: map[string]modelcatalog.Price{model: price}},
+		),
+	}
 	cost, err := computeCurrentCatalogEventCost(
 		legacy, nil, pricing, model, "claude", time.Now(),
 		sql.NullString{String: `{"request_speed":"fast"}`, Valid: true},
@@ -764,7 +827,9 @@ func TestSpeedPricingUnpricedReceiptsKeepFailureReason(t *testing.T) {
 					if err != nil {
 						t.Fatal(err)
 					}
-					if cost.Micro != 0 || cost.Status != CostStatusUnpriced || cost.Reason != test.wantReason || receipt.Coverage.PricedTokens != 0 || receipt.Coverage.UnpricedTokens != 20 {
+					if cost.Micro != 0 || cost.Status != CostStatusUnpriced || cost.Reason != test.wantReason ||
+						receipt.Coverage.PricedTokens != 0 ||
+						receipt.Coverage.UnpricedTokens != 20 {
 						t.Fatalf("unpriced receipt = %+v/%+v", cost, receipt)
 					}
 					wantSpeed, wantSource := "unknown", "unknown"
@@ -787,7 +852,8 @@ func TestSpeedPricingReviewJSONZeroIsExplicit(t *testing.T) {
 		value string
 		valid bool
 	}{{"null", false}, {"0", true}} {
-		raw := `{"prompt":3,"completion":15,"speed_rates":[{"speed":"fast","provider":"openai","multiplier":2,"multipliers":{"prompt":` + test.value + `}}]}`
+		raw := (`{"prompt":3,"completion":15,"speed_rates":[{"speed":"fast","provider":"openai",` +
+			`"multiplier":2,"multipliers":{"prompt":`) + test.value + `}}]}`
 		var price modelcatalog.Price
 		err := json.Unmarshal([]byte(raw), &price)
 		if !test.valid {
@@ -805,9 +871,16 @@ func TestSpeedPricingReviewJSONZeroIsExplicit(t *testing.T) {
 			TokenBreakdown:    coreusage.NewIndependentTokenBreakdown(1000000, 0, 0, 0, 0, 1000000),
 			Tokens:            tokenStats{InputTokens: 1000000, TotalTokens: 1000000},
 		}
-		pricing := pricingSnapshot{detailedPriceFn: detailedPriceFuncFromCatalog(modelcatalog.File{Prices: map[string]modelcatalog.Price{detail.Model: price}})}
+		pricing := pricingSnapshot{
+			detailedPriceFn: detailedPriceFuncFromCatalog(
+				modelcatalog.File{Prices: map[string]modelcatalog.Price{detail.Model: price}},
+			),
+		}
 		cost, receipt, err := buildPricingReceipt(&detail, pricing, time.Now())
-		if err != nil || cost.Micro != 0 || cost.Status != costStatusComplete || receipt.LineItems[0].SpeedMultiplier == nil || *receipt.LineItems[0].SpeedMultiplier != 0 || *receipt.LineItems[0].BaseRatePerMillion != 3 {
+		if err != nil || cost.Micro != 0 || cost.Status != costStatusComplete ||
+			receipt.LineItems[0].SpeedMultiplier == nil ||
+			*receipt.LineItems[0].SpeedMultiplier != 0 ||
+			*receipt.LineItems[0].BaseRatePerMillion != 3 {
 			t.Fatalf("explicit JSON zero = %+v/%+v/%v", cost, receipt, err)
 		}
 	}
@@ -831,9 +904,10 @@ func TestSpeedPricingHistoricalMetadataUsesPricingFieldsOnly(t *testing.T) {
 			detail.Tokens, nil, pricing, detail.Model, detail.Provider, detail.Timestamp,
 			sql.NullString{String: test.raw, Valid: true},
 		)
-		if err != nil || cost.Micro != test.want || cost.Status != test.status || (test.reason != "" && !strings.Contains(
-			cost.Reason, test.reason,
-		)) {
+		if err != nil || cost.Micro != test.want || cost.Status != test.status ||
+			(test.reason != "" && !strings.Contains(
+				cost.Reason, test.reason,
+			)) {
 			t.Fatalf("historical metadata %s = %+v/%v", test.raw, cost, err)
 		}
 	}
@@ -863,7 +937,9 @@ func TestSpeedPricingCatalogSnapshotAndRevision(t *testing.T) {
 	catalog.Prices["speed-model"].SpeedRates[0].Multipliers["cache_read"] = 7
 	catalog.Prices["speed-model"].SpeedRates[0].Multiplier = 9
 	price, found := fn("speed-alias", time.Now())
-	if !found || price.CanonicalModel != "speed-model" || price.SpeedRates[0].Multiplier != 2 || price.SpeedRates[0].Multipliers["cache_read"] != 0 || revision == catalogPriceRevision(catalog) {
+	if !found || price.CanonicalModel != "speed-model" || price.SpeedRates[0].Multiplier != 2 ||
+		price.SpeedRates[0].Multipliers["cache_read"] != 0 ||
+		revision == catalogPriceRevision(catalog) {
 		t.Fatalf("immutable price snapshot = %+v/%t", price, found)
 	}
 	price.SpeedRates[0].Multipliers["cache_read"] = 8
@@ -1046,7 +1122,8 @@ func TestSpeedPricingStartupMigrationPreservesObservationAndLegacyContract(t *te
 		if event.Timestamp.Equal(details[5].Timestamp) && !reflect.DeepEqual(event.PricingReceipt, original) {
 			t.Fatal("startup migration changed an existing receipt")
 		}
-		if event.Timestamp.Equal(details[4].Timestamp) && (event.Tokens.TotalTokens != 1 || event.TokenBreakdown.TotalTokens != 1000) {
+		if event.Timestamp.Equal(details[4].Timestamp) &&
+			(event.Tokens.TotalTokens != 1 || event.TokenBreakdown.TotalTokens != 1000) {
 			t.Fatal("startup migration changed legacy raw/canonical counts")
 		}
 	}
@@ -1065,7 +1142,8 @@ func TestSpeedPricingStartupMigrationPreservesObservationAndLegacyContract(t *te
 		t.Fatal(err)
 	}
 	var total int64
-	if err := persister.store.db.QueryRow("SELECT SUM(cost_micro) FROM events").Scan(&total); err != nil || total != 2210 {
+	if err := persister.store.db.QueryRow("SELECT SUM(cost_micro) FROM events").Scan(&total); err != nil ||
+		total != 2210 {
 		t.Fatalf("migration replay changed prices: %d/%v", total, err)
 	}
 }
@@ -1215,7 +1293,8 @@ func TestSpeedPricingReservationConsumesReceiptOnceAndSurvivesRecalculation(t *t
 				}
 				writer := newWriterWithPriceProviderAndGate(store, provider, nil, nil)
 				detail := speedPricingDetail()
-				detail.Timestamp, detail.ReservationID, detail.ResponseServiceTier, detail.Failed = now, reservation.ID, test.response, test.failed
+				detail.Timestamp, detail.ReservationID,
+					detail.ResponseServiceTier, detail.Failed = now, reservation.ID, test.response, test.failed
 				detail.RequestServiceTier = "priority"
 				plugin := &loggerPlugin{
 					persister: &Persister{store: store, writer: writer}, enabled: func() bool { return true },
@@ -1251,7 +1330,11 @@ func TestSpeedPricingReservationConsumesReceiptOnceAndSurvivesRecalculation(t *t
 					t.Fatal(err)
 				}
 				_, _, _, requests, tokens, amount := readAPIKeyReservationWindow(t, store, reservation.ID)
-				if eventCost != test.wantCost || reservationCost != eventCost || status != test.status || reservationTokens != 20 || requests != 1 || tokens != 20 || amount != test.wantAmount {
+				if eventCost != test.wantCost || reservationCost != eventCost || status != test.status ||
+					reservationTokens != 20 ||
+					requests != 1 ||
+					tokens != 20 ||
+					amount != test.wantAmount {
 					t.Fatalf(
 						"settlement = event %d/%s reservation %d/%d window %d/%d/%d", eventCost, status,
 						reservationTokens, reservationCost, requests, tokens, amount,
@@ -1284,10 +1367,14 @@ func TestSpeedPricingReservationConsumesReceiptOnceAndSurvivesRecalculation(t *t
 				_, _, _, afterRequests, afterTokens, afterAmount := readAPIKeyReservationWindow(
 					t, store, reservation.ID,
 				)
-				if err := store.db.QueryRow("SELECT cost_micro FROM api_key_reservation_event").Scan(&reservationCost); err != nil {
+				if err := store.db.QueryRow(
+					"SELECT cost_micro FROM api_key_reservation_event").Scan(&reservationCost); err != nil {
 					t.Fatal(err)
 				}
-				if afterCost != wantAfter || rawReceipt != afterReceipt || requests != afterRequests || tokens != afterTokens || amount != afterAmount || reservationCost != test.wantCost {
+				if afterCost != wantAfter || rawReceipt != afterReceipt || requests != afterRequests ||
+					tokens != afterTokens ||
+					amount != afterAmount ||
+					reservationCost != test.wantCost {
 					t.Fatalf(
 						"recalculation changed settlement: event=%d reservation=%d window=%d/%d/%d", afterCost,
 						reservationCost, afterRequests, afterTokens, afterAmount,

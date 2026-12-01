@@ -83,7 +83,8 @@ Use these dimensions when estimating an import or a long retention period:
 - dimension rows for distinct models, credentials, API keys, auth indexes, sources, and providers
 
 ```text
-SQLite rows = N events + N event_fields + H hour_bucket + D day_bucket + S summary_bucket + P summary_projection + dimension rows
+SQLite rows = N events + N event_fields + H hour_bucket + D day_bucket
+            + S summary_bucket + P summary_projection + dimension rows
 S <= 3 * N
 ```
 
@@ -184,7 +185,7 @@ immutable receipt amount or an amount recomputed from the supplied catalog. When
 and its price snapshot is unavailable, that cost remains unverified
 
 | Exit code | Output              | Meaning                                                                                      |
-|-----------|---------------------|----------------------------------------------------------------------------------------------|
+| --------- | ------------------- | -------------------------------------------------------------------------------------------- |
 | `0`       | `ALL CHECKS PASSED` | All requested checks completed without warnings                                              |
 | `1`       | `FAIL:`             | A data inconsistency was detected                                                            |
 | `2`       | `CHECKS INCOMPLETE` | Historical details, exact summaries, or reference prices were insufficient to finish a check |

@@ -112,7 +112,7 @@ func TestWriteResponseSectionEscapesHeaders(t *testing.T) {
 			"X-Upstream\r\n=== REQUEST INFO ===\x1b": {"value\r\n=== RESPONSE ===\nStatus: 200\x1b\"\\"},
 			"Set-Cookie":                             {"cookie-secret-value"},
 			"Content-Type":                           {"application/json"},
-		}, strings.NewReader(`{"error":"upstream failure"}`), nil, true,
+		}, strings.NewReader(`{"error":"upstream failure"}`), nil, true, nil,
 	); err != nil {
 		t.Fatal(err)
 	}

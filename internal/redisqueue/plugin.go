@@ -12,6 +12,7 @@ import (
 	coresession "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/session"
 	coreusage "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/usage"
 	"github.com/google/uuid"
+	"github.com/tidwall/gjson"
 )
 
 func init() {
@@ -197,30 +198,38 @@ func (p *usageQueuePlugin) HandleUsage(ctx context.Context, record coreusage.Rec
 
 	payload, err := json.Marshal(
 		queuedUsageDetail{
-			requestDetail:       detail,
-			AccountingVersion:   coreusage.TokenAccountingSchemaVersion,
-			TokenBreakdown:      usageDetail.TokenBreakdown,
-			Provider:            provider,
-			BaseURL:             strings.TrimSpace(record.BaseURL),
-			ExecutorType:        executorType,
-			Model:               modelName,
-			Stream:              record.Stream,
-			Alias:               aliasName,
-			Endpoint:            resolveEndpoint(ctx),
-			AuthType:            authType,
-			APIKey:              apiKey,
-			RequestID:           requestID,
-			ExecutionID:         executionID,
-			TraceID:             traceID,
-			SessionID:           sessionID,
-			ParentSessionID:     parentSessionID,
-			NodeKind:            nodeKind,
-			IsFork:              isFork,
-			IsCompaction:        isCompaction,
-			ReasoningEffort:     reasoningEffort,
-			ServiceTier:         requestServiceTier,
-			ResponseServiceTier: responseServiceTier,
-			ResponseModel:       strings.TrimSpace(record.ResponseModel),
+			requestDetail:        detail,
+			AccountingVersion:    coreusage.TokenAccountingSchemaVersion,
+			TokenBreakdown:       usageDetail.TokenBreakdown,
+			Provider:             provider,
+			BaseURL:              strings.TrimSpace(record.BaseURL),
+			ExecutorType:         executorType,
+			Model:                modelName,
+			Stream:               record.Stream,
+			Alias:                aliasName,
+			Endpoint:             resolveEndpoint(ctx),
+			AuthType:             authType,
+			APIKey:               apiKey,
+			RequestID:            requestID,
+			ExecutionID:          executionID,
+			SelectionID:          record.SelectionID,
+			TraceID:              traceID,
+			SessionID:            sessionID,
+			ParentSessionID:      parentSessionID,
+			NodeKind:             nodeKind,
+			IsFork:               isFork,
+			IsCompaction:         isCompaction,
+			ReasoningEffort:      reasoningEffort,
+			ServiceTier:          requestServiceTier,
+			RequestedServiceTier: strings.TrimSpace(record.RequestedServiceTier),
+			SentServiceTier:      strings.TrimSpace(record.SentServiceTier),
+			ResponseServiceTier:  responseServiceTier,
+			ResponseModel:        strings.TrimSpace(record.ResponseModel),
+			ClientModel:          strings.TrimSpace(record.ClientModel),
+			UpstreamModel:        strings.TrimSpace(record.UpstreamModel),
+			ResponseProvider:     strings.TrimSpace(record.ResponseProvider),
+			EffectiveServiceTier: responseServiceTier,
+			BillingMetadata:      coreusage.CloneBillingMetadata(usageDetail.BillingMetadata),
 		},
 	)
 	if err != nil {
@@ -231,29 +240,37 @@ func (p *usageQueuePlugin) HandleUsage(ctx context.Context, record coreusage.Rec
 
 type queuedUsageDetail struct {
 	requestDetail
-	AccountingVersion   int                      `json:"accounting_version"`
-	TokenBreakdown      coreusage.TokenBreakdown `json:"token_breakdown"`
-	Provider            string                   `json:"provider"`
-	BaseURL             string                   `json:"base_url,omitempty"`
-	ExecutorType        string                   `json:"executor_type"`
-	Model               string                   `json:"model"`
-	Stream              bool                     `json:"stream"`
-	Alias               string                   `json:"alias"`
-	Endpoint            string                   `json:"endpoint"`
-	AuthType            string                   `json:"auth_type"`
-	APIKey              string                   `json:"api_key"`
-	RequestID           string                   `json:"request_id"`
-	ExecutionID         string                   `json:"execution_id,omitempty"`
-	TraceID             string                   `json:"trace_id,omitempty"`
-	SessionID           string                   `json:"session_id,omitempty"`
-	ParentSessionID     string                   `json:"parent_session_id,omitempty"`
-	NodeKind            string                   `json:"node_kind,omitempty"`
-	IsFork              bool                     `json:"is_fork,omitempty"`
-	IsCompaction        bool                     `json:"is_compaction,omitempty"`
-	ReasoningEffort     string                   `json:"reasoning_effort"`
-	ServiceTier         string                   `json:"service_tier"`
-	ResponseServiceTier string                   `json:"response_service_tier,omitempty"`
-	ResponseModel       string                   `json:"response_model,omitempty"`
+	AccountingVersion    int                        `json:"accounting_version"`
+	TokenBreakdown       coreusage.TokenBreakdown   `json:"token_breakdown"`
+	Provider             string                     `json:"provider"`
+	BaseURL              string                     `json:"base_url,omitempty"`
+	ExecutorType         string                     `json:"executor_type"`
+	Model                string                     `json:"model"`
+	Stream               bool                       `json:"stream"`
+	Alias                string                     `json:"alias"`
+	Endpoint             string                     `json:"endpoint"`
+	AuthType             string                     `json:"auth_type"`
+	APIKey               string                     `json:"api_key"`
+	RequestID            string                     `json:"request_id"`
+	ExecutionID          string                     `json:"execution_id,omitempty"`
+	SelectionID          string                     `json:"selection_id,omitempty"`
+	TraceID              string                     `json:"trace_id,omitempty"`
+	SessionID            string                     `json:"session_id,omitempty"`
+	ParentSessionID      string                     `json:"parent_session_id,omitempty"`
+	NodeKind             string                     `json:"node_kind,omitempty"`
+	IsFork               bool                       `json:"is_fork,omitempty"`
+	IsCompaction         bool                       `json:"is_compaction,omitempty"`
+	ReasoningEffort      string                     `json:"reasoning_effort"`
+	ServiceTier          string                     `json:"service_tier"`
+	RequestedServiceTier string                     `json:"requested_service_tier,omitempty"`
+	SentServiceTier      string                     `json:"sent_service_tier,omitempty"`
+	ResponseServiceTier  string                     `json:"response_service_tier,omitempty"`
+	ResponseModel        string                     `json:"response_model,omitempty"`
+	ClientModel          string                     `json:"client_model,omitempty"`
+	UpstreamModel        string                     `json:"upstream_model,omitempty"`
+	ResponseProvider     string                     `json:"response_provider,omitempty"`
+	EffectiveServiceTier string                     `json:"effective_service_tier,omitempty"`
+	BillingMetadata      *coreusage.BillingMetadata `json:"billing_metadata,omitempty"`
 }
 
 type requestDetail struct {
@@ -289,6 +306,7 @@ type tokenStats struct {
 type failDetail struct {
 	StatusCode int    `json:"status_code"`
 	Body       string `json:"body"`
+	Code       string `json:"code,omitempty"`
 }
 
 func resolveFail(ctx context.Context, record coreusage.Record, failed bool) failDetail {
@@ -304,6 +322,21 @@ func resolveFail(ctx context.Context, record coreusage.Record, failed bool) fail
 	}
 	if fail.StatusCode <= 0 {
 		fail.StatusCode = 500
+	}
+	switch record.Fail.Code {
+	case coreusage.FailureRequestScopedCode, coreusage.FailureStreamTruncatedCode, coreusage.FailureForceCooldownCode:
+		fail.Code = record.Fail.Code
+	default:
+		code := gjson.Get(fail.Body, "error.code").String()
+		if code == "" {
+			code = gjson.Get(fail.Body, "code").String()
+		}
+		switch code {
+		case "context_length_exceeded", "invalid_request_error", "insufficient_quota", "rate_limit_exceeded",
+			"credential_quota", "transient_rate_limit", coreusage.FailureRequestScopedCode,
+			coreusage.FailureStreamTruncatedCode, "content_policy_violation", "model_not_found", "server_error":
+			fail.Code = code
+		}
 	}
 	return fail
 }

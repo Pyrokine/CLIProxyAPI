@@ -698,9 +698,12 @@ func TestAIStudioFailedResponsesPublishFailure(t *testing.T) {
 					}
 					select {
 					case record := <-plugin.records:
-						if record.ResponseProvider != "reported-aistudio" || record.ResponseProviderSource != "header.X-Upstream-Provider" || record.UpstreamModel != "gemini-3.6-flash" || !strings.Contains(
-							record.UpstreamURL, "/models/gemini-3.6-flash:",
-						) {
+						if record.ResponseProvider != "reported-aistudio" ||
+							record.ResponseProviderSource != "header.X-Upstream-Provider" ||
+							record.UpstreamModel != "gemini-3.6-flash" ||
+							!strings.Contains(
+								record.UpstreamURL, "/models/gemini-3.6-flash:",
+							) {
 							t.Errorf("request observations did not reach outer consumer: %+v", record)
 						}
 						if record.Alias != t.Name() || record.Failed != scenario.failed ||

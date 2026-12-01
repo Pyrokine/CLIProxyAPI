@@ -6,7 +6,9 @@ import (
 	"strings"
 )
 
-var ErrInvalidRequestSpeedFilter = errors.New("usage: invalid request speed filter")
+const claudeExecutorType = "ClaudeExecutor"
+
+var errInvalidRequestSpeedFilter = errors.New("usage: invalid request speed filter")
 
 // ParseRequestSpeedFilter accepts one actual speed or an empty all-speeds filter.
 func ParseRequestSpeedFilter(value string) (string, error) {
@@ -15,7 +17,7 @@ func ParseRequestSpeedFilter(value string) (string, error) {
 	case "", "standard", "fast", "ultrafast", "flex", "batch", "unknown":
 		return speed, nil
 	default:
-		return "", fmt.Errorf("%w: %q", ErrInvalidRequestSpeedFilter, value)
+		return "", fmt.Errorf("%w: %q", errInvalidRequestSpeedFilter, value)
 	}
 }
 
@@ -26,7 +28,7 @@ func ObservedRequestSpeed(detail *FlatDetail) (speed string, source string) {
 	}
 	raw, source := detail.ResponseServiceTier, "response_service_tier"
 	if strings.EqualFold(strings.TrimSpace(detail.Provider), "claude") ||
-		strings.EqualFold(strings.TrimSpace(detail.ExecutorType), "ClaudeExecutor") ||
+		strings.EqualFold(strings.TrimSpace(detail.ExecutorType), claudeExecutorType) ||
 		strings.TrimSpace(detail.RequestSpeed) != "" || strings.TrimSpace(detail.ResponseSpeed) != "" {
 		raw, source = detail.ResponseSpeed, "response_speed"
 	} else {
@@ -46,16 +48,20 @@ func ObservedRequestSpeed(detail *FlatDetail) (speed string, source string) {
 
 func observedRequestSpeedSQL() string {
 	// SQLite trim needs the same whitespace characters as strings.TrimSpace.
-	const whitespace = " \t\n\v\f\r\u0085\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000"
+	const whitespace = ((" \t\n\v\f\r\u0085\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006" +
+		"\u2007\u2008\u2009\u200a\u2028\u2029") +
+		"\u202f\u205f\u3000")
 	normalize := func(expression string) string {
 		return "lower(trim(COALESCE(" + expression + ", ''), '" + whitespace + "'))"
 	}
 	metadataValue := func(path string) string {
-		return normalize("CASE WHEN json_valid(events.metadata) THEN json_extract(events.metadata, '$." + path + "') END")
+		return normalize(
+			"CASE WHEN json_valid(events.metadata) THEN json_extract(events.metadata, '$." + path + "') END",
+		)
 	}
 	tier := metadataValue("response_service_tier")
 	observed := "CASE WHEN " + normalize("(SELECT name FROM dim_provider WHERE id = events.provider_id)") +
-		" = 'claude' OR " + metadataValue("executor_type") + " = 'claudeexecutor' OR " +
+		" = 'claude' OR " + metadataValue("executor_type") + " = '" + strings.ToLower(claudeExecutorType) + "' OR " +
 		metadataValue("request_speed") + " <> '' OR " + metadataValue("response_speed") + " <> '' THEN " +
 		metadataValue("response_speed") + " ELSE CASE " + tier +
 		" WHEN 'default' THEN 'standard' WHEN 'priority' THEN 'fast' ELSE " + tier + " END END"

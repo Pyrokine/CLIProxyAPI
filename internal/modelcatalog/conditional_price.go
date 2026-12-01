@@ -36,7 +36,7 @@ func (r RateOverrides) Rate(bucket string) *float64 {
 	}
 }
 
-func (r RateOverrides) Clone() RateOverrides {
+func (r RateOverrides) clone() RateOverrides {
 	r.Prompt = cloneFloat64(r.Prompt)
 	r.Completion = cloneFloat64(r.Completion)
 	r.CacheRead = cloneFloat64(r.CacheRead)
@@ -48,8 +48,8 @@ func (r RateOverrides) Clone() RateOverrides {
 	return r
 }
 
-func (r ConditionalRate) Clone() ConditionalRate {
-	r.RateOverrides = r.RateOverrides.Clone()
+func (r ConditionalRate) clone() ConditionalRate {
+	r.RateOverrides = r.RateOverrides.clone()
 	r.Multiplier = cloneFloat64(r.Multiplier)
 	if r.MinInputTokens != nil {
 		value := *r.MinInputTokens
@@ -106,7 +106,8 @@ func validateConditionalRates(rules []ConditionalRate) error {
 			}
 			ids[rule.ID] = struct{}{}
 		}
-		if rule.MinInputTokens != nil && *rule.MinInputTokens < 0 || rule.MaxInputTokens != nil && *rule.MaxInputTokens < 0 {
+		if rule.MinInputTokens != nil && *rule.MinInputTokens < 0 ||
+			rule.MaxInputTokens != nil && *rule.MaxInputTokens < 0 {
 			return fmt.Errorf("conditional_rates[%d]: input token bounds must be non-negative", index)
 		}
 		if rule.MinInputTokens != nil && rule.MaxInputTokens != nil && *rule.MinInputTokens > *rule.MaxInputTokens {
@@ -122,7 +123,8 @@ func validateConditionalRates(rules []ConditionalRate) error {
 		}
 		from, hasFrom := parsePriceBoundary(rule.EffectiveFrom, false)
 		until, hasUntil := parsePriceBoundary(rule.EffectiveUntil, true)
-		if rule.EffectiveFrom != "" && !hasFrom || rule.EffectiveUntil != "" && !hasUntil || hasFrom && hasUntil && !from.Before(until) {
+		if rule.EffectiveFrom != "" && !hasFrom || rule.EffectiveUntil != "" && !hasUntil ||
+			hasFrom && hasUntil && !from.Before(until) {
 			return fmt.Errorf("conditional_rates[%d]: invalid effective interval", index)
 		}
 		hasRate := false
@@ -147,8 +149,7 @@ func validateConditionalRates(rules []ConditionalRate) error {
 		if !hasRate && rule.Multiplier == nil && len(rule.UnpricedBuckets) == 0 {
 			return fmt.Errorf("conditional_rates[%d]: a rate, multiplier or unpriced bucket is required", index)
 		}
-		for earlier := 0; earlier < index; earlier++ {
-			other := rules[earlier]
+		for _, other := range rules[:index] {
 			if rule.Specificity() != other.Specificity() || !conditionalRatesOverlap(rule, other) {
 				continue
 			}

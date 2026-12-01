@@ -3,11 +3,13 @@ package executor
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -21,6 +23,7 @@ import (
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/util"
 	cliproxyauth "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/auth"
 	"github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/usage"
+	"github.com/Pyrokine/CLIProxyAPI/v6/sdk/pluginapi"
 	"github.com/gin-gonic/gin"
 	log "github.com/sirupsen/logrus"
 	"github.com/tidwall/gjson"
@@ -47,6 +50,7 @@ type usageReporter struct {
 	reasoningEffort          string
 	serviceTier              string
 	requestedTier            string
+	sentTier                 string
 	modelMu                  sync.RWMutex
 	responseModel            string
 	upstreamModel            string
@@ -150,9 +154,10 @@ func (r *usageReporter) observeUpstreamRequest(info upstreamRequestLog) {
 	if r.billingRequestKnown {
 		for _, tool := range gjson.GetBytes(info.Body, "tools").Array() {
 			kind := tool.Get("type").String()
-			if kind == "function" || kind == "custom" || (kind == "" && tool.Get("name").Type == gjson.String) || strings.HasPrefix(
-				kind, "text_editor_",
-			) {
+			if kind == "function" || kind == "custom" || (kind == "" && tool.Get("name").Type == gjson.String) ||
+				strings.HasPrefix(
+					kind, "text_editor_",
+				) {
 				continue
 			}
 			if kind != "" {
@@ -177,12 +182,25 @@ func (r *usageReporter) observeUpstreamRequest(info upstreamRequestLog) {
 	r.responseProvider = ""
 	r.responseProviderSource = ""
 	r.modelFinal = false
-	r.requestSpeed = ""
-	if speed := gjson.GetBytes(info.Body, "speed"); speed.Type == gjson.String {
-		r.requestSpeed = strings.TrimSpace(speed.String())
+	if r.provider != "claude" {
+		r.requestSpeed = ""
+		if speed := gjson.GetBytes(info.Body, "speed"); speed.Type == gjson.String {
+			r.requestSpeed = strings.TrimSpace(speed.String())
+		}
+	}
+	tier := explicitServiceTierFromPayload(info.Body, "service_tier", "request.service_tier")
+	r.sentTier = ""
+	if r.billingRequestKnown {
+		r.sentTier = tier
+		if r.sentTier == "" {
+			r.sentTier = explicitServiceTierFromPayload(info.Body, "interaction.service_tier")
+		}
 	}
 	r.serviceTier = r.requestedTier
-	if tier, ok := explicitServiceTierFromPayload(info.Body); ok {
+	if tier == "" {
+		tier = explicitServiceTierFromPayload(info.Body, "response.service_tier")
+	}
+	if tier != "" {
 		r.serviceTier = tier
 	}
 }
@@ -204,9 +222,9 @@ func (r *usageReporter) observeResponseURL(raw, source, missingStatus string) {
 			region, origin := "", ""
 			host := strings.ToLower(target.Hostname())
 			locationHost, regional := strings.CutSuffix(host, "-aiplatform.googleapis.com")
-			if r.provider == "vertex" && (host == "aiplatform.googleapis.com" || regional && locationHost != "" && !strings.Contains(
-				locationHost, ".",
-			)) {
+			regional = regional && locationHost != "" && !strings.Contains(locationHost, ".")
+			if r.provider == "vertex" &&
+				(host == "aiplatform.googleapis.com" || isVertexMultiRegionHost(host) || regional) {
 				parts := strings.Split(target.Path, "/")
 				for index, part := range parts {
 					if part == "locations" && index+1 < len(parts) && parts[index+1] != "" {
@@ -295,27 +313,25 @@ func (r *usageReporter) observeResponseChunk(payload []byte) {
 	}
 	r.observationMu.Lock()
 	defer r.observationMu.Unlock()
-	r.observationStream.modelReporter = r
-	defer func() {
-		if len(r.observationStream.pending) > maxStreamModelEventBytes {
-			r.observationStream.pending = nil
-			r.observationStream.pendingOverflow = true
+	b := &r.observationStream
+	b.modelReporter = r
+	if !b.pendingOverflow && len(b.pending) == 0 && !b.modelOverflow && len(b.modelLines) == 0 {
+		trimmed := bytes.TrimSpace(payload)
+		// Some executors supply complete JSON messages or scanner lines without a newline.
+		scannerLine := len(payload) <= maxStreamModelEventBytes && bytes.IndexByte(payload, '\n') < 0
+		if len(trimmed) > 0 && (trimmed[0] == '{' || scannerLine) {
+			if data := jsonPayload(payload); len(data) > 0 && data[0] == '{' && gjson.ValidBytes(data) {
+				r.observeResponseModel(data)
+				return
+			}
 		}
-	}()
-	if len(r.observationStream.pending) > 0 || r.observationStream.pendingOverflow ||
-		len(r.observationStream.modelLines) > 0 {
-		r.observationStream.observeOpenAIStreamChunk(payload)
-		return
 	}
-	if data := jsonPayload(payload); len(data) > 0 && data[0] == '{' && gjson.ValidBytes(data) {
-		r.observeResponseModel(data)
-		return
+	b.observeOpenAIStreamChunk(payload)
+	if len(b.pending) > maxStreamModelEventBytes {
+		b.pending = nil
+		b.pendingOverflow = true
+		b.discardOpenAIEvent()
 	}
-	if data, present, valid := sseDataPayload(payload); present && valid {
-		r.observeResponseModel(data)
-		return
-	}
-	r.observationStream.observeOpenAIStreamChunk(payload)
 }
 
 type usageExecutor interface {
@@ -340,6 +356,7 @@ func newUsageReporter(
 	if apiKeyIdentity == "" {
 		apiKeyIdentity = usage.HashAPIKeyIdentity(rawAPIKey)
 	}
+	requestedTier := usage.ServiceTierFromContext(ctx)
 	alias := usage.RequestedModelAliasFromContext(ctx)
 	clientModel := alias
 	if alias == "" {
@@ -361,8 +378,8 @@ func newUsageReporter(
 		sourceRedacted:  sourceRedacted,
 		authType:        resolveUsageAuthType(auth),
 		reasoningEffort: usage.ReasoningEffortFromContext(ctx),
-		serviceTier:     usage.ServiceTierFromContext(ctx),
-		requestedTier:   usage.ServiceTierFromContext(ctx),
+		serviceTier:     requestedTier,
+		requestedTier:   requestedTier,
 		generate:        usage.GenerateFromContext(ctx),
 		thinking:        thinkingFromAlias(alias),
 	}
@@ -399,6 +416,26 @@ func NewPluginExecutorUsageReporter(
 		return nil
 	}
 	return &PluginExecutorUsageReporter{reporter: newUsageReporter(ctx, providerOrExecutor, model, auth)}
+}
+
+// ApplyPluginExecutorAttribution records observations without changing the selected credential.
+func (r *PluginExecutorUsageReporter) ApplyPluginExecutorAttribution(
+	pluginID string,
+	attribution *pluginapi.UsageAttribution,
+) {
+	pluginID = strings.TrimSpace(pluginID)
+	if r == nil || attribution == nil || pluginID == "" {
+		return
+	}
+	reporter := r.reporter
+	reporter.executorType = "plugin:" + pluginID
+	if source := strings.TrimSpace(attribution.Source); source != "" && len(source) <= 512 {
+		// A plugin-provided label may contain credential material.
+		digest := sha256.Sum256([]byte(pluginID + "\x00" + source))
+		reporter.source = fmt.Sprintf("plugin-source:%x", digest)
+		reporter.sourceKind = usage.CredentialSourceKindIdentity
+		reporter.sourceRedacted = true
+	}
 }
 
 func (r *PluginExecutorUsageReporter) SetTranslatedReasoningEffort(payload []byte, format string) {
@@ -466,8 +503,12 @@ func (r *usageReporter) setTranslatedReasoningEffort(payload []byte, format stri
 		return
 	}
 	r.reasoningEffort = thinking.ExtractTranslatedReasoningEffort(payload, format)
-	if serviceTier, ok := explicitServiceTierFromPayload(payload); ok {
-		r.serviceTier = serviceTier
+	if tier := explicitServiceTierFromPayload(
+		payload, "service_tier", "request.service_tier", "response.service_tier",
+	); tier != "" {
+		r.modelMu.Lock()
+		r.serviceTier = tier
+		r.modelMu.Unlock()
 	}
 	if model := gjson.GetBytes(payload, "model"); model.Type == gjson.String {
 		r.setUpstreamModel(model.String())
@@ -498,6 +539,10 @@ func (r *usageReporter) observeResponseModel(payload []byte) {
 	model, terminal := responseModelEvent(payload, r.provider)
 	r.modelMu.Lock()
 	defer r.modelMu.Unlock()
+	if r.provider == "claude" && !r.modelFinal && modelIsSubstituted(r.responseModel, model) {
+		// The previous model's reported speed does not describe the next attempt.
+		r.responseSpeed = ""
+	}
 	if tier := extractResponseServiceTierFromValidJSON(payload); tier != "" {
 		r.responseTier = tier
 	}
@@ -538,10 +583,8 @@ func (r *usageReporter) requireBillingTool(tool string) {
 	if strings.HasPrefix(tool, "web_fetch") {
 		kind = "web_fetch"
 	}
-	for _, existing := range r.billingTools {
-		if existing == kind {
-			return
-		}
+	if slices.Contains(r.billingTools, kind) {
+		return
 	}
 	r.billingTools = append(r.billingTools, kind)
 }
@@ -550,8 +593,13 @@ func (r *usageReporter) observeBillingResponse(payload []byte) {
 	root := gjson.ParseBytes(payload)
 	kind := root.Get("type").String()
 	if kind == "response.completed" || kind == "response.done" || kind == "message_stop" ||
-		(kind == "message" && root.Get("stop_reason").String() != "") || root.Get("choices.0.finish_reason").String() != "" ||
-		root.Get("candidates.0.finishReason").String() != "" || root.Get("response.candidates.0.finishReason").String() != "" || root.Get("status").String() == "completed" {
+		(kind == "message" &&
+			root.Get("stop_reason").String() != "") || root.Get("choices.0.finish_reason").String() != "" ||
+		root.Get("candidates.0.finishReason").
+			String() !=
+			"" || root.Get(
+		"response.candidates.0.finishReason",
+	).String() != "" || root.Get("status").String() == "completed" {
 		status := root.Get("response.status").String()
 		if status != "incomplete" && status != "failed" && status != "cancelled" {
 			r.billingComplete = true
@@ -696,20 +744,16 @@ func (r *usageTimingReadCloser) Read(p []byte) (int, error) {
 	return n, err
 }
 
-func explicitServiceTierFromPayload(payload []byte) (string, bool) {
-	if len(payload) == 0 {
-		return "", false
-	}
-	for _, path := range []string{"service_tier", "request.service_tier", "response.service_tier"} {
+func explicitServiceTierFromPayload(payload []byte, paths ...string) string {
+	for _, path := range paths {
 		value := gjson.GetBytes(payload, path)
-		if value.Type != gjson.String {
-			continue
-		}
-		if tier := strings.TrimSpace(value.String()); tier != "" {
-			return tier, true
+		if value.Type == gjson.String {
+			if tier := strings.TrimSpace(value.String()); tier != "" {
+				return tier
+			}
 		}
 	}
-	return "", false
+	return ""
 }
 
 func usageReporterProvider(value any) (string, string) {
@@ -810,6 +854,9 @@ func (r *usageReporter) publishAdditionalModel(ctx context.Context, model string
 		return
 	}
 	detail = normalizeUsageDetailTotal(detail, r.provider, r.executorType)
+	r.modelMu.RLock()
+	serviceTier := r.serviceTier
+	r.modelMu.RUnlock()
 	r.publishRecordImmediate(
 		ctx, usage.Record{
 			Provider:            r.provider,
@@ -827,8 +874,8 @@ func (r *usageReporter) publishAdditionalModel(ctx context.Context, model string
 			AccessTokenSHA256:   r.accessTokenHash,
 			AuthType:            r.authType,
 			ReasoningEffort:     r.reasoningEffort,
-			ServiceTier:         r.serviceTier,
-			RequestServiceTier:  r.serviceTier,
+			ServiceTier:         serviceTier,
+			RequestServiceTier:  serviceTier,
 			ResponseServiceTier: strings.TrimSpace(detail.ResponseServiceTier),
 			Generate:            new(r.generate),
 			RequestedAt:         r.requestedAt,
@@ -899,8 +946,6 @@ func (r *usageReporter) publishWithOutcome(ctx context.Context, detail usage.Det
 					AccessTokenSHA256:   r.accessTokenHash,
 					AuthType:            r.authType,
 					ReasoningEffort:     r.reasoningEffort,
-					ServiceTier:         r.serviceTier,
-					RequestServiceTier:  r.serviceTier,
 					ResponseServiceTier: strings.TrimSpace(detail.ResponseServiceTier),
 					ResponseModel:       responseModel,
 					Generate:            new(r.generate),
@@ -944,31 +989,29 @@ func (r *usageReporter) ensurePublished(ctx context.Context) {
 			}
 			r.publishRecord(
 				publishCtx, usage.Record{
-					Provider:           r.provider,
-					BaseURL:            r.baseURL,
-					ExecutorType:       r.executorType,
-					Model:              r.model,
-					Stream:             r.stream,
-					Alias:              r.alias,
-					Source:             r.source,
-					SourceKind:         r.sourceKind,
-					SourceRedacted:     r.sourceRedacted,
-					APIKey:             r.apiKey,
-					AuthID:             r.authID,
-					AccessTokenSHA256:  r.accessTokenHash,
-					AuthIndex:          r.authIndex,
-					AuthType:           r.authType,
-					ReasoningEffort:    r.reasoningEffort,
-					ServiceTier:        r.serviceTier,
-					RequestServiceTier: r.serviceTier,
-					ResponseModel:      responseModel,
-					Generate:           new(r.generate),
-					RequestedAt:        r.requestedAt,
-					Latency:            r.latency(),
-					Thinking:           cloneUsageThinking(r.thinking),
-					Failed:             failed,
-					Fail:               fail,
-					Detail:             usage.Detail{},
+					Provider:          r.provider,
+					BaseURL:           r.baseURL,
+					ExecutorType:      r.executorType,
+					Model:             r.model,
+					Stream:            r.stream,
+					Alias:             r.alias,
+					Source:            r.source,
+					SourceKind:        r.sourceKind,
+					SourceRedacted:    r.sourceRedacted,
+					APIKey:            r.apiKey,
+					AuthID:            r.authID,
+					AccessTokenSHA256: r.accessTokenHash,
+					AuthIndex:         r.authIndex,
+					AuthType:          r.authType,
+					ReasoningEffort:   r.reasoningEffort,
+					ResponseModel:     responseModel,
+					Generate:          new(r.generate),
+					RequestedAt:       r.requestedAt,
+					Latency:           r.latency(),
+					Thinking:          cloneUsageThinking(r.thinking),
+					Failed:            failed,
+					Fail:              fail,
+					Detail:            usage.Detail{},
 				},
 			)
 		},
@@ -980,6 +1023,8 @@ func (r *usageReporter) publishRecord(ctx context.Context, record usage.Record) 
 	r.observationStream.observeOpenAIStreamChunk([]byte("\n\n"))
 	r.observationMu.Unlock()
 	r.modelMu.RLock()
+	record.ServiceTier, record.RequestServiceTier = r.serviceTier, r.serviceTier
+	record.RequestedServiceTier, record.SentServiceTier = r.requestedTier, r.sentTier
 	record.ClientModel = r.clientModel
 	record.UpstreamURL = r.upstreamURL
 	record.ResponseURL = r.responseURL
@@ -1357,7 +1402,8 @@ func (b *streamUsageBuffer) observe(detail usage.Detail, hasUsage bool, hasTier 
 				return
 			}
 			b.cacheWriteUsage = writes[0]
-			if detail.TokenBreakdown.Valid() && detail.TokenBreakdown.Quality != usage.TokenAccountingQualityInconsistent {
+			if detail.TokenBreakdown.Valid() &&
+				detail.TokenBreakdown.Quality != usage.TokenAccountingQualityInconsistent {
 				detail.TokenBreakdown = usage.NewPartialSubsetTokenBreakdown(
 					detail.InputTokens, detail.CacheReadTokens, detail.CacheCreationTokens, detail.OutputTokens,
 					detail.ReasoningTokens, detail.TotalTokens,
@@ -1472,18 +1518,61 @@ func (b *streamUsageBuffer) observeGeminiStream(line []byte) {
 			b.geminiModalities[index] = nil
 		}
 	}
-	billingNode := node
-	if next.CacheReadReported && !firstExistingUsageNode(node, "cachedContentTokenCount").Exists() {
-		if raw, err := sjson.SetBytes([]byte(node.Raw), "cachedContentTokenCount", next.CacheReadTokens); err == nil {
-			billingNode = gjson.ParseBytes(raw)
-		}
-	}
-	next.BillingMetadata = parseGeminiBillingMetadata(billingNode, &b.geminiModalities)
-	if next.BillingMetadata.ContextInputTokens == nil && b.detail.BillingMetadata != nil && b.detail.BillingMetadata.ContextInputTokens != nil {
+	next.BillingMetadata = parseGeminiBillingMetadata(
+		node, &b.geminiModalities, next.CacheReadReported && next.CacheReadTokens == 0,
+	)
+	if next.BillingMetadata.ContextInputTokens == nil && b.detail.BillingMetadata != nil &&
+		b.detail.BillingMetadata.ContextInputTokens != nil {
 		next.BillingMetadata.ContextInputTokens = new(*b.detail.BillingMetadata.ContextInputTokens)
 	}
 	b.geminiPromptTokens, b.geminiToolUseTokens = promptTokens, toolUseTokens
 	b.observe(next, true, false)
+}
+
+func (b *streamUsageBuffer) observeOpenAIStream(line []byte) {
+	if b == nil {
+		return
+	}
+	if len(line) == 0 || bytes.Equal(line, []byte("\r")) {
+		b.flushOpenAIEvent()
+		return
+	}
+	if b.modelReporter != nil && b.modelOverflow {
+		return
+	}
+	line = bytes.TrimSpace(line)
+	if len(line) == 0 {
+		return
+	}
+	data, isSSE := bytes.CutPrefix(line, dataTag)
+	if !isSSE {
+		if (b.modelReporter == nil || len(b.modelLines) == 0) && line[0] == '{' && gjson.ValidBytes(line) {
+			b.observeOpenAIEvent(line)
+		}
+		return
+	}
+	data = bytes.TrimSpace(data)
+	if bytes.Equal(data, []byte("[DONE]")) || (b.modelReporter == nil && len(data) == 0) {
+		return
+	}
+	if b.modelReporter == nil && len(b.modelLines) == 0 && data[0] == '{' && gjson.ValidBytes(data) {
+		b.observeOpenAIEvent(data)
+		return
+	}
+	if b.modelOverflow {
+		return
+	}
+	if b.modelBytes+len(data)+32 > maxStreamModelEventBytes || len(b.modelLines) >= maxStreamModelEventLines {
+		standalone := len(b.modelLines) == 0 && len(data) > 0 && data[0] == '{' && gjson.ValidBytes(data)
+		b.discardOpenAIEvent()
+		if standalone {
+			// A complete media payload can exceed the model budget and still carry token usage.
+			b.observeOpenAIEvent(data)
+		}
+		return
+	}
+	b.modelLines = append(b.modelLines, bytes.Clone(data))
+	b.modelBytes += len(data) + 32
 }
 
 func (b *streamUsageBuffer) observeOpenAIEvent(payload []byte) {
@@ -1517,78 +1606,33 @@ func (b *streamUsageBuffer) observeOpenAIEvent(payload []byte) {
 	b.observe(detail, hasUsage, detail.ResponseServiceTier != "", writes)
 }
 
-func (b *streamUsageBuffer) observeOpenAIStream(line []byte) {
-	if b == nil {
+func (b *streamUsageBuffer) flushOpenAIEvent() {
+	lines, overflow := b.modelLines, b.modelOverflow
+	b.modelLines, b.modelBytes, b.modelOverflow = nil, 0, false
+	if overflow || len(lines) == 0 {
 		return
 	}
-	b.observeOpenAIResponseModel(line)
-	payload := jsonPayload(line)
-	if len(payload) == 0 {
+	event := lines[0]
+	if len(lines) > 1 {
+		event = bytes.Join(lines, []byte("\n"))
+	}
+	if gjson.ValidBytes(event) {
+		b.observeOpenAIEvent(event)
 		return
 	}
-	hasDirectMarker := bytes.Contains(payload, openAIStreamUsageMarker) ||
-		bytes.Contains(payload, openAIStreamTierMarker)
-	if !hasDirectMarker && !bytes.Contains(payload, []byte(`\u`)) {
-		return
+	// Some data-only streams omit blank lines between complete JSON objects.
+	for _, line := range lines {
+		if len(line) == 0 || line[0] != '{' || !gjson.ValidBytes(line) {
+			return
+		}
 	}
-	if !gjson.ValidBytes(payload) {
-		return
+	for _, line := range lines {
+		b.observeOpenAIEvent(line)
 	}
-
-	var detail usage.Detail
-	usageNode := gjson.GetBytes(payload, "usage")
-	hasUsage := openAIStyleUsageTokenFieldsExist(usageNode)
-	if hasUsage {
-		detail = parseOpenAIStyleUsageNode(usageNode)
-	}
-	detail.ResponseServiceTier = extractResponseServiceTierFromValidJSON(payload)
-	writes := b.cacheWriteUsage
-	if hasUsage {
-		writes.observeOpenAI(usageNode)
-	}
-	b.observe(detail, hasUsage, detail.ResponseServiceTier != "", writes)
 }
 
-func (b *streamUsageBuffer) observeOpenAIResponseModel(line []byte) {
-	if b.modelReporter == nil {
-		return
-	}
-	trimmed := bytes.TrimSpace(line)
-	if len(trimmed) == 0 {
-		b.flushOpenAIResponseModel()
-		return
-	}
-	if b.modelOverflow {
-		return
-	}
-	if len(trimmed) > maxStreamModelEventBytes {
-		b.modelOverflow = true
-		b.modelLines = nil
-		b.modelBytes = 0
-		return
-	}
-	b.modelReporter.observeResponseModel(trimmed)
-	if !bytes.HasPrefix(trimmed, []byte("data:")) {
-		return
-	}
-	data := bytes.TrimSpace(trimmed[len("data:"):])
-	if b.modelBytes+len(data)+32 > maxStreamModelEventBytes || len(b.modelLines) >= maxStreamModelEventLines {
-		b.modelOverflow = true
-		b.modelLines = nil
-		b.modelBytes = 0
-		return
-	}
-	b.modelLines = append(b.modelLines, bytes.Clone(data))
-	b.modelBytes += len(data) + 32
-}
-
-func (b *streamUsageBuffer) flushOpenAIResponseModel() {
-	if b.modelReporter != nil && !b.modelOverflow && len(b.modelLines) > 1 {
-		b.modelReporter.observeResponseModel(bytes.Join(b.modelLines, []byte("\n")))
-	}
-	b.modelLines = nil
-	b.modelBytes = 0
-	b.modelOverflow = false
+func (b *streamUsageBuffer) discardOpenAIEvent() {
+	b.modelLines, b.modelBytes, b.modelOverflow = nil, 0, true
 }
 
 func (b *streamUsageBuffer) observeOpenAIStreamChunk(chunk []byte) {
@@ -1631,9 +1675,7 @@ func (b *streamUsageBuffer) observeOpenAIStreamChunk(chunk []byte) {
 func (b *streamUsageBuffer) discardOversizedOpenAIStreamLine() {
 	b.pending = nil
 	b.pendingOverflow = true
-	b.modelOverflow = true
-	b.modelLines = nil
-	b.modelBytes = 0
+	b.discardOpenAIEvent()
 	log.Warnf("stream usage SSE line exceeded %d bytes and was ignored", maxStreamUsageLineBytes)
 }
 
@@ -1644,7 +1686,7 @@ func (b *streamUsageBuffer) flushOpenAIStream() {
 	if !b.pendingOverflow && len(b.pending) > 0 {
 		b.observeOpenAIStream(b.pending)
 	}
-	b.flushOpenAIResponseModel()
+	b.flushOpenAIEvent()
 	b.pending = nil
 	b.pendingOverflow = false
 }
@@ -1670,13 +1712,20 @@ func (b *streamUsageBuffer) detailValue() (usage.Detail, bool) {
 
 // PluginExecutorStreamUsage collects completed usage events before response translation.
 type PluginExecutorStreamUsage struct {
-	protocol string
-	openAI   streamUsageBuffer
-	claude   claudeStreamUsageBuffer
+	protocol                      string
+	openAI                        streamUsageBuffer
+	claude                        claudeStreamUsageBuffer
+	interactionsPromptTokens      int64
+	interactionsToolUseTokens     int64
+	interactionsInconsistentTotal *int64
 }
 
 func NewPluginExecutorStreamUsage(protocol string) *PluginExecutorStreamUsage {
-	return &PluginExecutorStreamUsage{protocol: strings.ToLower(strings.TrimSpace(protocol))}
+	protocol = strings.ToLower(strings.TrimSpace(protocol))
+	return &PluginExecutorStreamUsage{
+		protocol: protocol,
+		openAI:   streamUsageBuffer{responsesUsage: protocol == "codex" || protocol == "openai-response"},
+	}
 }
 
 // ObserveLine accepts one complete SSE line or one complete JSON payload.
@@ -1690,31 +1739,140 @@ func (b *PluginExecutorStreamUsage) ObserveLine(line []byte) {
 	case "gemini":
 		b.openAI.observeGeminiStream(line)
 	case "interactions", "interactions-response":
-		if detail, hasUsage, hasTier := parseInteractionsStreamUsageState(line); hasUsage || hasTier {
-			writes := b.openAI.cacheWriteUsage
-			writes.observe(
-				cacheWriteUsageNode(
-					interactionsUsageNode(gjson.ParseBytes(jsonPayload(line))), "cache_creation_tokens",
-					"cacheCreationTokens", "cache_write_tokens", "cacheWriteTokens",
-				), [4]gjson.Result{},
-			)
-			b.openAI.observe(detail, hasUsage, hasTier, writes)
-		}
+		b.observeInteractions(line)
 	case "antigravity":
 		b.openAI.observeGeminiStream(line)
-	case "codex", "openai-response":
-		payload := jsonPayload(line)
-		if len(payload) > 0 && gjson.ValidBytes(payload) {
-			if detail, ok := parseCodexUsage(payload); ok && hasNonZeroTokenUsage(detail) {
-				writes := b.openAI.cacheWriteUsage
-				writes.observeOpenAI(gjson.GetBytes(payload, "response.usage"))
-				b.openAI.observe(detail, true, detail.ResponseServiceTier != "", writes)
-				return
-			}
-		}
-		b.openAI.observeOpenAIStream(line)
 	default:
 		b.openAI.observeOpenAIStream(line)
+	}
+}
+
+func (b *PluginExecutorStreamUsage) observeInteractions(line []byte) {
+	payload := jsonPayload(line)
+	if !gjson.ValidBytes(payload) {
+		return
+	}
+	if tier := extractResponseServiceTierFromValidJSON(payload); tier != "" {
+		b.openAI.observe(usage.Detail{ResponseServiceTier: tier}, false, true)
+	}
+	node := interactionsUsageNode(gjson.ParseBytes(payload))
+	if !node.Exists() {
+		return
+	}
+
+	previous := b.openAI.detail
+	next := previous
+	promptTokens, toolUseTokens := b.interactionsPromptTokens, b.interactionsToolUseTokens
+	prompt := firstExistingUsageNode(node, "promptTokenCount", "input_tokens", "prompt_tokens", "total_input_tokens")
+	if prompt.Exists() {
+		promptTokens = prompt.Int()
+	}
+	var toolUse gjson.Result
+	for _, field := range []string{"total_tool_use_tokens", "tool_use_tokens", "toolUsePromptTokenCount"} {
+		if value := node.Get(field); value.Exists() {
+			toolUse = value
+			toolUseTokens = value.Int()
+			break
+		}
+	}
+	reportedTotal := firstExistingUsageNode(node, "total_tokens", "totalTokenCount")
+	input, okInput := usage.AddNonNegativeInt64(promptTokens, toolUseTokens)
+	if !okInput || (toolUse.Exists() && !validUsageTokenNode(toolUse)) {
+		log.Warn("usage: rejected invalid or overflowing Interactions stream input detail")
+		if reportedTotal.Exists() {
+			// Keep the reported total and leave the counters available for later corrections.
+			b.interactionsInconsistentTotal = new(reportedTotal.Int())
+		}
+		return
+	}
+	next.InputTokens = input
+	if output := firstExistingUsageNode(
+		node, "candidatesTokenCount", "output_tokens", "completion_tokens", "total_output_tokens",
+	); output.Exists() {
+		next.OutputTokens = output.Int()
+	}
+	if reasoning := firstExistingUsageNode(
+		node, "reasoning_tokens", "thoughtsTokenCount", "total_thought_tokens",
+	); reasoning.Exists() {
+		next.ReasoningTokens = reasoning.Int()
+	}
+	if cached := firstExistingUsageNode(
+		node, "cached_tokens", "cachedContentTokenCount", "total_cached_tokens",
+	); cached.Exists() {
+		next.CachedTokens = cached.Int()
+		if !next.CacheReadReported {
+			next.CacheReadTokens = cached.Int()
+		}
+	}
+	if read := firstExistingUsageNode(
+		node, "cache_read_tokens", "cacheReadTokens", "cachedContentTokenCount",
+	); read.Exists() {
+		next.CacheReadTokens = read.Int()
+		next.CacheReadReported = true
+	}
+	writes := b.openAI.cacheWriteUsage
+	writes.observe(
+		cacheWriteUsageNode(
+			node, "cache_creation_tokens", "cacheCreationTokens", "cache_write_tokens", "cacheWriteTokens",
+		),
+		[4]gjson.Result{},
+	)
+	if !writes.apply(&next) {
+		return
+	}
+
+	calculatedTotal, okTotal := usage.AddNonNegativeInt64(next.InputTokens, next.OutputTokens, next.ReasoningTokens)
+	if reportedTotal.Exists() {
+		next.TotalTokens = reportedTotal.Int()
+	} else if next.InputTokens != previous.InputTokens ||
+		next.OutputTokens != previous.OutputTokens || next.ReasoningTokens != previous.ReasoningTokens {
+		if !okTotal {
+			log.Warn("usage: rejected overflowing Interactions stream token detail")
+			return
+		}
+		next.TotalTokens = calculatedTotal
+	}
+	next.TokenBreakdown = usage.NewSeparateReasoningTokenBreakdown(
+		next.InputTokens, next.CacheReadTokens, next.CacheCreationTokens,
+		next.OutputTokens, next.ReasoningTokens, next.TotalTokens,
+	)
+	// The accounting constructor treats zero as a missing total; keep a conflicting reported zero visible.
+	if next.TotalTokens == 0 && (!okTotal || calculatedTotal > 0) {
+		next.TokenBreakdown = usage.NewUnclassifiedTokenBreakdown(0)
+		next.TokenBreakdown.Quality = usage.TokenAccountingQualityInconsistent
+	}
+	if previous.BillingMetadata != nil || firstExistingUsageNode(
+		node, "promptTokenCount", "candidatesTokenCount",
+	).Exists() {
+		for index, field := range []struct {
+			path    string
+			changed bool
+		}{
+			{"promptTokensDetails", promptTokens != b.interactionsPromptTokens},
+			{"cacheTokensDetails", next.CacheReadTokens != previous.CacheReadTokens},
+			{"candidatesTokensDetails", next.OutputTokens != previous.OutputTokens},
+			{"toolUsePromptTokensDetails", toolUseTokens != b.interactionsToolUseTokens},
+		} {
+			if field.changed && !node.Get(field.path).IsArray() {
+				b.openAI.geminiModalities[index] = nil
+			}
+		}
+		next.BillingMetadata = parseGeminiBillingMetadata(
+			node, &b.openAI.geminiModalities, next.CacheReadReported && next.CacheReadTokens == 0,
+		)
+		if prompt.Exists() {
+			next.BillingMetadata.ContextInputTokens = new(promptTokens)
+		} else if previous.BillingMetadata != nil {
+			next.BillingMetadata.ContextInputTokens = previous.BillingMetadata.ContextInputTokens
+		}
+	}
+	b.interactionsPromptTokens, b.interactionsToolUseTokens = promptTokens, toolUseTokens
+	b.openAI.cacheWriteUsage = writes
+	b.openAI.observe(next, true, false)
+	if toolUse.Exists() {
+		b.interactionsInconsistentTotal = nil
+	} else if b.interactionsInconsistentTotal != nil && reportedTotal.Exists() {
+		b.interactionsInconsistentTotal = new(reportedTotal.Int())
 	}
 }
 
@@ -1724,6 +1882,15 @@ func (b *PluginExecutorStreamUsage) Detail() (usage.Detail, bool) {
 	}
 	if b.protocol == "claude" {
 		return b.claude.detailValue()
+	}
+	if total := b.interactionsInconsistentTotal; total != nil {
+		breakdown := usage.NewUnclassifiedTokenBreakdown(*total)
+		breakdown.Quality = usage.TokenAccountingQualityInconsistent
+		return usage.Detail{
+			TotalTokens:         *total,
+			TokenBreakdown:      breakdown,
+			ResponseServiceTier: b.openAI.detail.ResponseServiceTier,
+		}, true
 	}
 	return b.openAI.detailValue()
 }
@@ -1883,7 +2050,8 @@ func parseClaudeUsageNode(usageNode gjson.Result) usage.Detail {
 		)
 		detail.BillingMetadata.ContextInputTokens = &contextTokens
 	}
-	if region := usageNode.Get("inference_geo"); region.Type == gjson.String && strings.TrimSpace(region.String()) != "" {
+	if region := usageNode.Get("inference_geo"); region.Type == gjson.String &&
+		strings.TrimSpace(region.String()) != "" {
 		detail.BillingMetadata.Region = strings.TrimSpace(region.String())
 		detail.BillingMetadata.RegionSource = "usage.inference_geo"
 	}
@@ -2067,7 +2235,11 @@ func parseClaudeStreamUsage(line []byte) (usage.Detail, bool) {
 	return buffer.detailValue()
 }
 
-func parseGeminiBillingMetadata(node gjson.Result, groups *[4]map[string]int64) *usage.BillingMetadata {
+func parseGeminiBillingMetadata(
+	node gjson.Result,
+	groups *[4]map[string]int64,
+	cacheReadKnownZero bool,
+) *usage.BillingMetadata {
 	metadata := &usage.BillingMetadata{SchemaVersion: 1}
 	if prompt := firstExistingUsageNode(node, "promptTokenCount"); prompt.Exists() {
 		value := prompt.Int()
@@ -2104,8 +2276,7 @@ func parseGeminiBillingMetadata(node gjson.Result, groups *[4]map[string]int64) 
 		cached, cacheKnown := groups[1][modality]
 		tool, toolKnown := groups[3][modality]
 		ordinary, ordinaryKnown := tool, toolKnown
-		cachedTotal := firstExistingUsageNode(node, "cachedContentTokenCount")
-		if promptKnown && cached <= prompt && (cacheKnown || cachedTotal.Exists() && cachedTotal.Int() == 0) {
+		if promptKnown && cached <= prompt && (cacheKnown || cacheReadKnownZero) {
 			if count, ok := usage.AddNonNegativeInt64(prompt-cached, tool); ok {
 				ordinary, ordinaryKnown = count, true
 			}
@@ -2132,7 +2303,8 @@ func parseGeminiBillingMetadata(node gjson.Result, groups *[4]map[string]int64) 
 }
 
 func parseGeminiFamilyUsageDetail(node gjson.Result) usage.Detail {
-	cachedTokens := firstExistingUsageNode(node, "cachedContentTokenCount").Int()
+	cached := firstExistingUsageNode(node, "cachedContentTokenCount")
+	cachedTokens := cached.Int()
 	detail := usage.Detail{
 		InputTokens:        firstExistingUsageNode(node, "promptTokenCount").Int(),
 		OutputTokens:       firstExistingUsageNode(node, "candidatesTokenCount").Int(),
@@ -2140,9 +2312,9 @@ func parseGeminiFamilyUsageDetail(node gjson.Result) usage.Detail {
 		TotalTokens:        firstExistingUsageNode(node, "totalTokenCount").Int(),
 		CachedTokens:       cachedTokens,
 		CacheReadTokens:    cachedTokens,
-		CacheReadReported:  firstExistingUsageNode(node, "cachedContentTokenCount").Exists(),
+		CacheReadReported:  cached.Exists(),
 		CacheWriteReported: new(false),
-		BillingMetadata:    parseGeminiBillingMetadata(node, nil),
+		BillingMetadata:    parseGeminiBillingMetadata(node, nil, cached.Exists() && cachedTokens == 0),
 	}
 	if prompt := firstExistingUsageNode(node, "promptTokenCount"); prompt.Exists() {
 		value := prompt.Int()

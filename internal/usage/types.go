@@ -42,35 +42,39 @@ type costCoverage struct {
 // as identical to the historical NULL so legacy rows imported from the JSON
 // era keep their original deduplication identity.
 type FlatDetail struct {
-	ImportData             string                     `json:"import_data,omitempty"`
-	Timestamp              time.Time                  `json:"timestamp"`
-	Model                  string                     `json:"model"`
-	Source                 string                     `json:"source"`     // credential file name
-	AuthIndex              string                     `json:"auth_index"` // alternate credential identifier
-	APIKey                 string                     `json:"api_key"`    // stable irreversible client key identity
-	ReservationID          string                     `json:"-"`
-	Provider               string                     `json:"provider"` // upstream vendor (claude/codex/gemini/...)
-	LatencyMs              int64                      `json:"latency_ms,omitempty"`
-	RequestID              string                     `json:"request_id,omitempty"`
-	RequestLogState        logging.RequestLogState    `json:"request_log_state,omitempty"`
-	RequestLogLocation     logging.RequestLogLocation `json:"request_log_location,omitempty"`
-	RequestLogFileName     string                     `json:"request_log_file_name,omitempty"`
-	RequestLogHomeIP       string                     `json:"request_log_home_ip,omitempty"`
-	RequestLogReason       string                     `json:"request_log_reason,omitempty"`
-	RequestLogRevision     int64                      `json:"request_log_revision,omitempty"`
-	RequestLogUpdatedAt    time.Time                  `json:"request_log_updated_at,omitzero"`
-	TimeToFirstByteMs      int64                      `json:"time_to_first_byte_ms,omitempty"`
-	TotalDurationMs        int64                      `json:"total_duration_ms,omitempty"`
-	Completed              bool                       `json:"completed"`
-	Generate               bool                       `json:"generate"`
-	ClientIP               string                     `json:"client_ip,omitempty"`
-	XForwardedFor          string                     `json:"x_forwarded_for,omitempty"`
-	UserAgent              string                     `json:"user_agent,omitempty"`
-	MetadataRecorded       bool                       `json:"metadata_recorded,omitempty"`
-	MetadataTruncated      bool                       `json:"metadata_truncated,omitempty"`
-	ReasoningEffort        string                     `json:"reasoning_effort,omitempty"`
-	ServiceTier            string                     `json:"service_tier,omitempty"`
+	ImportData          string                     `json:"import_data,omitempty"`
+	Timestamp           time.Time                  `json:"timestamp"`
+	Model               string                     `json:"model"`
+	Source              string                     `json:"source"`     // credential file name
+	AuthIndex           string                     `json:"auth_index"` // alternate credential identifier
+	APIKey              string                     `json:"api_key"`    // stable irreversible client key identity
+	ReservationID       string                     `json:"-"`
+	Provider            string                     `json:"provider"` // upstream vendor (claude/codex/gemini/...)
+	LatencyMs           int64                      `json:"latency_ms,omitempty"`
+	RequestID           string                     `json:"request_id,omitempty"`
+	RequestLogState     logging.RequestLogState    `json:"request_log_state,omitempty"`
+	RequestLogLocation  logging.RequestLogLocation `json:"request_log_location,omitempty"`
+	RequestLogFileName  string                     `json:"request_log_file_name,omitempty"`
+	RequestLogHomeIP    string                     `json:"request_log_home_ip,omitempty"`
+	RequestLogReason    string                     `json:"request_log_reason,omitempty"`
+	RequestLogRevision  int64                      `json:"request_log_revision,omitempty"`
+	RequestLogUpdatedAt time.Time                  `json:"request_log_updated_at,omitzero"`
+	TimeToFirstByteMs   int64                      `json:"time_to_first_byte_ms,omitempty"`
+	TotalDurationMs     int64                      `json:"total_duration_ms,omitempty"`
+	Completed           bool                       `json:"completed"`
+	Generate            bool                       `json:"generate"`
+	ClientIP            string                     `json:"client_ip,omitempty"`
+	XForwardedFor       string                     `json:"x_forwarded_for,omitempty"`
+	UserAgent           string                     `json:"user_agent,omitempty"`
+	MetadataRecorded    bool                       `json:"metadata_recorded,omitempty"`
+	MetadataTruncated   bool                       `json:"metadata_truncated,omitempty"`
+	ReasoningEffort     string                     `json:"reasoning_effort,omitempty"`
+	// ServiceTier retains the tier used by pricing diagnostics.
+	ServiceTier string `json:"service_tier,omitempty"`
+	// RequestServiceTier uses the client tier when observed, otherwise the legacy tier.
 	RequestServiceTier     string                     `json:"request_service_tier,omitempty"`
+	RequestedServiceTier   string                     `json:"requested_service_tier,omitempty"`
+	SentServiceTier        string                     `json:"sent_service_tier,omitempty"`
 	ResponseServiceTier    string                     `json:"response_service_tier,omitempty"`
 	RequestSpeed           string                     `json:"request_speed,omitempty"`
 	ResponseSpeed          string                     `json:"response_speed,omitempty"`

@@ -197,9 +197,13 @@ func (l *FileRequestLogger) recordRequestLogPublishFailed(requestID string, err 
 
 func requestIDFromRequestLogFileName(fileName string) string {
 	base := strings.TrimSuffix(strings.TrimSpace(fileName), ".log")
-	separator := strings.LastIndexByte(base, '-')
+	separator := requestLogFilenameIDSeparator(base)
 	if separator < 0 || separator == len(base)-1 {
 		return ""
 	}
-	return strings.TrimSpace(base[separator+1:])
+	id := strings.TrimSpace(base[separator+1:])
+	if strings.HasPrefix(id, generatedLogFileIDPrefix) {
+		return ""
+	}
+	return id
 }

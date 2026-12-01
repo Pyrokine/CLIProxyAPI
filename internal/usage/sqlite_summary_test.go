@@ -325,7 +325,8 @@ func TestSummaryGrainsBackfillPreservesMetricsDimensionsAndBoundaries(t *testing
 			t.Fatal(err)
 		}
 	}
-	if _, err := store.db.Exec("DROP TABLE summary_bucket; DELETE FROM meta WHERE key='summary_grains_v1'"); err != nil {
+	if _,
+		err := store.db.Exec("DROP TABLE summary_bucket; DELETE FROM meta WHERE key='summary_grains_v1'"); err != nil {
 		t.Fatal(err)
 	}
 	if err := store.Close(); err != nil {
@@ -367,25 +368,28 @@ func TestSummaryGrainsBackfillPreservesMetricsDimensionsAndBoundaries(t *testing
 			t.Fatalf("restart=%d grouped metric/dimension differences=%d error=%v", restart, differences, err)
 		}
 		if restart == 1 {
-			tx, err := store.db.BeginTx(ctx, nil)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer func() { _ = tx.Rollback() }()
-			detail := FlatDetail{
-				Timestamp: time.Unix(0, 1), Model: "legacy-0", RequestID: "after-restart",
-				Tokens:      tokenStats{InputTokens: 1, TotalTokens: 1},
-				costTrusted: true, costMicro: 17, CostStatus: costStatusComplete,
-			}
-			if inserted, err := persistEvent(ctx, tx, store, &detail, nil); err != nil || !inserted {
-				t.Fatalf("write after migration: inserted=%t error=%v", inserted, err)
-			}
-			if err := tx.Commit(); err != nil {
-				t.Fatal(err)
-			}
+			func() {
+				tx, err := store.db.BeginTx(ctx, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer rollbackTestTx(t, tx)
+				detail := FlatDetail{
+					Timestamp: time.Unix(0, 1), Model: "legacy-0", RequestID: "after-restart",
+					Tokens:      tokenStats{InputTokens: 1, TotalTokens: 1},
+					costTrusted: true, costMicro: 17, CostStatus: costStatusComplete,
+				}
+				if inserted, err := persistEvent(ctx, tx, store, &detail, nil); err != nil || !inserted {
+					t.Fatalf("write after migration: inserted=%t error=%v", inserted, err)
+				}
+				if err := tx.Commit(); err != nil {
+					t.Fatal(err)
+				}
+			}()
 			result := readSummary(ranges[0])
 			prior := expected[0].Totals
-			if result.Totals.Requests != prior.Requests+1 || result.Totals.Tokens.TotalTokens != prior.Tokens.TotalTokens+1 ||
+			if result.Totals.Requests != prior.Requests+1 ||
+				result.Totals.Tokens.TotalTokens != prior.Tokens.TotalTokens+1 ||
 				math.Round(result.Totals.Cost*costMicroPerUSD) != math.Round(prior.Cost*costMicroPerUSD)+17 {
 				t.Fatalf("write after migration summary=%+v prior=%+v", result.Totals, prior)
 			}

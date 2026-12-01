@@ -6,16 +6,63 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/config"
+	"github.com/Pyrokine/CLIProxyAPI/v6/internal/logging"
+	"github.com/Pyrokine/CLIProxyAPI/v6/internal/util"
 	cliproxyexecutor "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/executor"
 	coreusage "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/usage"
 	sdktranslator "github.com/Pyrokine/CLIProxyAPI/v6/sdk/translator"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
 )
+
+func TestCodexHTTPPartialRejectionKeepsBodySeparateFromReadError(t *testing.T) {
+	const partial = `{"error":{"message":"synthetic partial response`
+	for _, streaming := range []bool{false, true} {
+		ctx := logging.StartResponseLogCapture(t.Context(), true)
+		calls := 0
+		ctx = util.WithRoundTripper(
+			ctx, devinTestRoundTripper(
+				func(r *http.Request) (*http.Response, error) {
+					calls++
+					return &http.Response{
+						StatusCode: http.StatusServiceUnavailable, Request: r,
+						Header: http.Header{"Content-Type": {"application/json"}, "Request-Id": {"synthetic"}},
+						Body: io.NopCloser(
+							io.MultiReader(
+								strings.NewReader(partial), iotest.ErrReader(io.ErrUnexpectedEOF),
+							),
+						),
+					}, nil
+				},
+			),
+		)
+		exec := newCodexExecutor(&config.Config{})
+		auth := runtimeCodexAuth("http://127.0.0.1:1")
+		req := cliproxyexecutor.Request{Model: "gpt-5.5", Payload: []byte(`{"input":"synthetic"}`)}
+		opts := cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatOpenAIResponse}
+		var err error
+		if streaming {
+			_, err = exec.ExecuteStream(ctx, auth, req, opts)
+		} else {
+			_, err = exec.Execute(ctx, auth, req, opts)
+		}
+		if calls != 1 || statusErrCode(err) != http.StatusServiceUnavailable {
+			t.Fatalf("stream=%t calls=%d status=%d error=%v", streaming, calls, statusErrCode(err), err)
+		}
+		snapshot := logging.ResponseLogCaptureFromContext(ctx).Seal()
+		raw := string(snapshot.DeferredResponses())
+		if !strings.Contains(raw, partial) || !strings.Contains(raw, "Status: 503") ||
+			strings.Contains(raw, io.ErrUnexpectedEOF.Error()) || len(snapshot.Diagnostics) == 0 {
+			t.Fatalf("stream=%t partial and diagnostic were not recorded separately: %q", streaming, raw)
+		}
+	}
+}
 
 func TestCodexExecutorExecutePublishesMainUsageBeforeImageUsage(t *testing.T) {
 	for _, mainUsage := range []bool{true, false} {

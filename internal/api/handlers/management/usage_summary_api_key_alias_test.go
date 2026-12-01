@@ -98,7 +98,8 @@ func TestGetUsageSummaryCanonicalAPIKeyAliases(t *testing.T) {
 					return result, fields.ByAPIKey, rec.Body.String()
 				}
 				legacy, legacyFields, legacyBody := request(h, basePath)
-				if len(legacy.ByAPIKey) != 2 || legacy.ByAPIKey[shortMask] == nil || legacy.ByAPIKey[shortMask].Requests != 3 {
+				if len(legacy.ByAPIKey) != 2 || legacy.ByAPIKey[shortMask] == nil ||
+					legacy.ByAPIKey[shortMask].Requests != 3 {
 					t.Fatalf("default masked contract changed: %+v", legacy.ByAPIKey)
 				}
 				for _, fields := range legacyFields {
@@ -128,7 +129,8 @@ func TestGetUsageSummaryCanonicalAPIKeyAliases(t *testing.T) {
 					if keyStats == nil || keyStats.Requests != want.count {
 						t.Fatalf("canonical identity %q lost distinct counts: %+v", identity, canonical.ByAPIKey)
 					}
-					if fields[identity]["alias"] != want.alias && !(want.alias == "" && fields[identity]["alias"] == nil) {
+					if fields[identity]["alias"] != want.alias &&
+						!(want.alias == "" && fields[identity]["alias"] == nil) {
 						t.Fatalf("identity %q alias=%v want %q", identity, fields[identity]["alias"], want.alias)
 					}
 					wantDisplay := shortMask
@@ -305,7 +307,8 @@ func TestUsageCanonicalNoneIdentityFiltersAllViews(t *testing.T) {
 					t.Fatalf("summary count=%d want %d", payload.Totals.Requests, len(tc.requestIDs))
 				}
 				if tc.mode == "canonical" {
-					if len(payload.ByAPIKey) != len(tc.identities) || len(payload.TimeSeriesByAPIKey) != len(tc.identities) {
+					if len(payload.ByAPIKey) != len(tc.identities) ||
+						len(payload.TimeSeriesByAPIKey) != len(tc.identities) {
 						t.Fatalf(
 							"canonical groups=%d series=%d want %d", len(payload.ByAPIKey),
 							len(payload.TimeSeriesByAPIKey), len(tc.identities),

@@ -65,7 +65,8 @@ func TestUsageDisplayExportRoundTrip(t *testing.T) {
 		`{"timestamp":"2026-11-09T01:02:03.123456789Z","model":"fixture","api_key":"synthetic-client-key","` +
 			`auth_index":"auth-a","provider":"codex","request_id":"request-a","client_model":"client-alias",` +
 			`"upstream_url":"https://upstream.example.test/v1/responses","upstream_model":"forwarded-model",` +
-			`"response_model":"returned-model","response_provider":"reported-channel","response_provider_source":"body.provider",` +
+			(`"response_model":"returned-model","response_provider":"reported-channel",` +
+				`"response_provider_source":"body.provider",`) +
 			`"request_service_tier":"priority","response_service_tier":"default","tokens":{"input_tokens":` +
 			`9007199254740993,"output_tokens":2,"total_tokens":9007199254740995},"failed":false}`,
 		`{"timestamp":"2026-11-09T02:02:03Z","model":"fixture","api_key":"synth` +

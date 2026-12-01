@@ -108,7 +108,8 @@ func TestMemoryCanonicalAPIKeyNoneFilter(t *testing.T) {
 					}
 				}
 				summary, err := stats.QuerySummary(ctx, at, at.Add(time.Hour), tc.filters, "hourly", "", true, false)
-				if err != nil || summary.Totals.Requests != int64(len(tc.want)) || len(summary.ByAPIKey) != len(tc.want) ||
+				if err != nil || summary.Totals.Requests != int64(len(tc.want)) ||
+					len(summary.ByAPIKey) != len(tc.want) ||
 					len(summary.TimeSeriesByAPIKey) != len(tc.want) {
 					t.Fatalf(
 						"summary=%d groups=%d series=%d error=%v", summary.Totals.Requests, len(summary.ByAPIKey),
