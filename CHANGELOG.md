@@ -1,5 +1,51 @@
 # Changelog
 
+## v8.1.3-aug.5
+
+### Release basis
+
+- Upgrade baseline: v8.0.23-aug.7
+- Upstream releases compared: v8.0.23 through v8.1.3
+- Fork point: `09fec34e1cdfd99ac79be458fff29f94b834dbcc`
+- Fork changes: v8.1.3-aug.4 with a corrected test fixture for conflicting Codex tool snapshots
+- Paired panel / 配套面板: CPAM v1.29.2-aug.1
+
+### English
+
+- Upgrade CPA first, then open System to check or update the panel. Docker images include CPAM v1.29.2-aug.1.
+  The minimum supported panel is v1.23.1-aug.1.
+- Official panel updates select the newest stable release compatible with the running server.
+  CPA keeps the installed panel when no compatible update is available.
+- Set `remote-management.session-ttl-seconds` to an integer from `0` to `9223372036`. Omit it or set it to `0`
+  to disable time-based expiry. Positive values count from sign-in. Changes apply to active sessions;
+  sign-out, authorization changes, and server restarts still revoke sessions.
+- Use device sign-in for GitHub Copilot and reauthenticate a selected provider account without replacing another
+  account's credentials. Codex has additional sign-in options.
+- Streaming responses preserve tool calls, finish reasons, upstream errors, and reported usage. Automatic retries
+  stop once output has been delivered.
+- The YAML editor checks the saved revision before writing. Catalog refreshes report the result for each source and
+  retain the last usable catalog when a source fails.
+- Plugins can expose multiple OAuth sign-in entries. The C ABI stays at version 1; hosts and plugins negotiate new
+  RPC features.
+- Gemini quota checks retain the main quota data and report a partial result when the optional response is invalid.
+- Release tests cover stream cancellation before EOF, usage persistence during shutdown, the original four-field
+  `auth.Error` literal, and conflicting Codex tool snapshots over HTTP and WebSocket.
+  Runtime behavior is unchanged from v8.1.3-aug.1.
+
+### 简体中文
+
+- 先升级 CPA，再到中心信息查看或更新面板；Docker 镜像内置 CPAM v1.29.2-aug.1，最低支持的面板版本为 v1.23.1-aug.1
+- 官方面板更新选择与当前服务器兼容的最高稳定版本，没有兼容更新时保留已装面板
+- `remote-management.session-ttl-seconds` 支持 `0` 至 `9223372036` 的整数，单位为秒；省略或设为 `0` 时，会话不按时间失效，
+  正值从登录时起算；设置变更适用于仍有效的会话，退出、授权变更和服务重启仍会使会话失效
+- GitHub Copilot 支持设备登录，Codex 增加登录选项；可为选定的供应商账号重新授权，其他账号的凭证保持原样
+- 流式响应保留工具调用、结束原因、上游错误和已报告用量；开始交付输出后停止自动重试
+- YAML 编辑器保存前检查文件版本；模型目录按来源显示刷新结果，来源失败时保留上次可用目录
+- 插件可提供多个 OAuth 登录入口，C ABI 保持版本 1，新增 RPC 功能由宿主和插件协商启用
+- Gemini 额度查询遇到无效的辅助响应时保留主额度，并提示部分数据未取得
+- 发布回归覆盖流结束前取消请求、停机保存用量、SDK 错误的四字段位置初始化，以及 HTTP 和 WebSocket 上的 Codex 工具参数冲突；
+  产品行为与 v8.1.3-aug.1 一致
+
 ## v8.1.3-aug.4
 
 ### Release basis
