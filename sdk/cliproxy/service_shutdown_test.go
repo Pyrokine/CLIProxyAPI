@@ -125,16 +125,18 @@ func TestShutdownCancelsRepricingBeforeDrainingUsage(t *testing.T) {
 	ticker := time.NewTicker(10 * time.Millisecond)
 	defer ticker.Stop()
 	for {
-		_, err := db.ExecContext(wait, "BEGIN IMMEDIATE")
-		if err != nil {
-			var coded interface{ Code() int }
-			if errors.As(err, &coded) && coded.Code()&0xff == 5 {
-				break
+		if status := persister.RecalculateCostsStatus(); status.Running && status.Phase == "repricing" {
+			_, err := db.ExecContext(wait, "BEGIN IMMEDIATE")
+			if err != nil {
+				var coded interface{ Code() int }
+				if errors.As(err, &coded) && coded.Code()&0xff == 5 {
+					break
+				}
+				t.Fatalf("wait for repricing write lock: %v", err)
 			}
-			t.Fatalf("wait for repricing write lock: %v", err)
-		}
-		if _, err := db.ExecContext(wait, "ROLLBACK"); err != nil {
-			t.Fatal(err)
+			if _, err := db.ExecContext(wait, "ROLLBACK"); err != nil {
+				t.Fatal(err)
+			}
 		}
 		select {
 		case <-ticker.C:
@@ -143,10 +145,9 @@ func TestShutdownCancelsRepricingBeforeDrainingUsage(t *testing.T) {
 		}
 	}
 
+	// 重算持有写锁时，用量记录超过写入器能缓冲的数量
 	const queued = 5000
 	manager := coreusage.NewManager(queued)
-	capture := &serviceUsageCapture{records: make(chan string, queued)}
-	manager.Register(capture)
 	manager.Register(internalUsage.NewLoggerPlugin(persister, nil, func() bool { return true }))
 	manager.Start(t.Context())
 	t.Cleanup(
@@ -166,13 +167,14 @@ func TestShutdownCancelsRepricingBeforeDrainingUsage(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	// One writer batch and its full input channel leave later dispatcher callbacks waiting.
-	for range 4197 {
-		select {
-		case <-capture.records:
-		case <-wait.Done():
-			t.Fatal("dispatcher did not reach writer backpressure")
-		}
+	if status := persister.RecalculateCostsStatus(); !status.Running || status.Phase != "repricing" {
+		t.Fatalf("repricing left its write phase before shutdown: status=%s phase=%s", status.Status, status.Phase)
+	}
+	const countLiveEvents = "SELECT COUNT(*) FROM events " +
+		"WHERE model_id=(SELECT id FROM dim_model WHERE name='shutdown-live')"
+	var persisted int
+	if err := db.QueryRowContext(t.Context(), countLiveEvents).Scan(&persisted); err != nil || persisted != 0 {
+		t.Fatalf("live events committed before shutdown: count=%d error=%v", persisted, err)
 	}
 	service := &Service{usageManager: manager, usagePersister: persister}
 	shutdownCtx, cancelShutdown := service.newShutdownContext()
@@ -180,10 +182,7 @@ func TestShutdownCancelsRepricingBeforeDrainingUsage(t *testing.T) {
 	shutdownErr := service.Shutdown(shutdownCtx)
 	persister.Stop()
 	manager.Stop()
-	var persisted int
-	if err := db.QueryRow(
-		"SELECT COUNT(*) FROM events WHERE model_id=(SELECT id FROM dim_model WHERE name='shutdown-live')",
-	).Scan(&persisted); err != nil {
+	if err := db.QueryRowContext(t.Context(), countLiveEvents).Scan(&persisted); err != nil {
 		t.Fatal(err)
 	}
 	if shutdownErr != nil || persisted != queued {
