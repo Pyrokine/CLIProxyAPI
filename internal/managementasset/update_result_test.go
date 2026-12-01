@@ -57,8 +57,8 @@ func TestUpdateManagementHTMLReportsFailureWhileEnsureKeepsAvailableAsset(t *tes
 		t.Run(
 			tc.name, func(t *testing.T) {
 				dir := t.TempDir()
-				path := filepath.Join(dir, managementAssetName)
-				if err := os.WriteFile(path, []byte("previous panel"), 0o600); err != nil {
+				assetPath := filepath.Join(dir, managementAssetName)
+				if err := os.WriteFile(assetPath, []byte("previous panel"), 0o600); err != nil {
 					t.Fatal(err)
 				}
 				setManagementTestTransport(
@@ -115,10 +115,10 @@ func TestUpdateManagementHTMLReportsFailureWhileEnsureKeepsAvailableAsset(t *tes
 				); err == nil || !strings.Contains(err.Error(), tc.expected) {
 					t.Fatalf("update error=%v, want %q", err, tc.expected)
 				}
-				if !EnsureManagementHTML(t.Context(), dir, "", "", "") {
+				if !ensureManagementHTML(t.Context(), dir, "", "", "") {
 					t.Fatal("existing valid panel became unavailable after update failure")
 				}
-				if data, err := os.ReadFile(path); err != nil || string(data) != "previous panel" {
+				if data, err := os.ReadFile(assetPath); err != nil || string(data) != "previous panel" {
 					t.Fatalf("failed update changed existing panel: data=%q err=%v", data, err)
 				}
 			},
@@ -128,8 +128,8 @@ func TestUpdateManagementHTMLReportsFailureWhileEnsureKeepsAvailableAsset(t *tes
 
 func TestUpdateManagementHTMLLatestBypassesAutomaticThrottle(t *testing.T) {
 	dir := t.TempDir()
-	path := filepath.Join(dir, managementAssetName)
-	if err := os.WriteFile(path, []byte("panel 1"), 0o600); err != nil {
+	assetPath := filepath.Join(dir, managementAssetName)
+	if err := os.WriteFile(assetPath, []byte("panel 1"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	var current, releaseRequests atomic.Int32
@@ -146,14 +146,15 @@ func TestUpdateManagementHTMLLatestBypassesAutomaticThrottle(t *testing.T) {
 						managementTestRelease(data, managementTestAssetURL, ""),
 					), nil
 				}
-				if request.URL.Hostname() != "github.com" && request.URL.Hostname() != "release-assets.githubusercontent.com" {
+				if request.URL.Hostname() != "github.com" &&
+					request.URL.Hostname() != "release-assets.githubusercontent.com" {
 					return nil, fmt.Errorf("unexpected fixture host %q", request.URL.Hostname())
 				}
 				return managementTestResponse(request, http.StatusOK, data), nil
 			},
 		),
 	)
-	if !EnsureManagementHTML(t.Context(), dir, "", "", "") {
+	if !ensureManagementHTML(t.Context(), dir, "", "", "") {
 		t.Fatal("initial automatic check lost available panel")
 	}
 	current.Store(2)
@@ -163,7 +164,7 @@ func TestUpdateManagementHTMLLatestBypassesAutomaticThrottle(t *testing.T) {
 	if releaseRequests.Load() != 2 {
 		t.Fatalf("manual latest request was throttled: requests=%d", releaseRequests.Load())
 	}
-	if data, err := os.ReadFile(path); err != nil || string(data) != "panel 2" {
+	if data, err := os.ReadFile(assetPath); err != nil || string(data) != "panel 2" {
 		t.Fatalf("latest update was not published: data=%q err=%v", data, err)
 	}
 }
@@ -200,7 +201,8 @@ func TestUpdateManagementHTMLSeparatesConcurrentTargets(t *testing.T) {
 									managementTestRelease(assetURL, assetURL, path.Base(request.URL.Path)),
 								), nil
 							}
-							if request.URL.Hostname() != "github.com" && request.URL.Hostname() != "release-assets.githubusercontent.com" {
+							if request.URL.Hostname() != "github.com" &&
+								request.URL.Hostname() != "release-assets.githubusercontent.com" {
 								return nil, fmt.Errorf("unexpected fixture host %q", request.URL.Hostname())
 							}
 							return managementTestResponse(request, http.StatusOK, request.URL.String()), nil
@@ -266,7 +268,8 @@ func TestUpdateManagementHTMLCanceledWaiterKeepsSharedDownloadAlive(t *testing.T
 						managementTestRelease("panel", managementTestAssetURL, ""),
 					), nil
 				}
-				if request.URL.Hostname() != "github.com" && request.URL.Hostname() != "release-assets.githubusercontent.com" {
+				if request.URL.Hostname() != "github.com" &&
+					request.URL.Hostname() != "release-assets.githubusercontent.com" {
 					return nil, fmt.Errorf("unexpected fixture host %q", request.URL.Hostname())
 				}
 				return managementTestResponse(request, http.StatusOK, "panel"), nil

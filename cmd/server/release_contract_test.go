@@ -248,13 +248,15 @@ func TestReleaseWorkflowsKeepPreflightAndPublicationGates(t *testing.T) {
 						t.Errorf("%s needs %v, want %v", id, got, want)
 					}
 				}
-				if len(tc.needs) != 0 && workflow.Jobs["preflight"].Uses != "./.github/workflows/release-preflight.yml" {
+				if len(tc.needs) != 0 &&
+					workflow.Jobs["preflight"].Uses != "./.github/workflows/release-preflight.yml" {
 					t.Error("workflow bypasses the shared release preflight")
 				}
 				var contractCheck, configCheck bool
 				for _, job := range workflow.Jobs {
 					for _, step := range job.Steps {
-						contractCheck = contractCheck || step.Run == "go -C cmd/server test -count=1 release_contract_test.go"
+						contractCheck = contractCheck ||
+							step.Run == "go -C cmd/server test -count=1 release_contract_test.go"
 						if strings.HasPrefix(step.Uses, "goreleaser/goreleaser-action@") {
 							toolVersions[tc.file] = step.With["version"]
 							configCheck = configCheck || step.With["args"] == "check"

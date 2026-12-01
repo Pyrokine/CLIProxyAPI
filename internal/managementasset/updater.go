@@ -109,7 +109,7 @@ func runAutoUpdater(ctx context.Context) {
 
 		configPath, _ := schedulerConfigPath.Load().(string)
 		staticDir := StaticDir(configPath)
-		EnsureManagementHTML(ctx, staticDir, cfg.ProxyURL, cfg.RemoteManagement.PanelGitHubRepository, "")
+		ensureManagementHTML(ctx, staticDir, cfg.ProxyURL, cfg.RemoteManagement.PanelGitHubRepository, "")
 	}
 
 	for {
@@ -259,12 +259,12 @@ func PrepareManagementHTML(ctx context.Context, configFilePath string, cfg *conf
 	}
 }
 
-// EnsureManagementHTML fetches a specific version (empty version means latest)
+// ensureManagementHTML fetches a specific version (empty version means latest)
 // of the management.html asset and updates the local copy when needed. It coalesces
 // concurrent sync attempts and returns whether the asset exists after the sync
 // attempt. Explicit version requests bypass the hash-equality short-circuit so
 // downgrades work, but they still respect the digest verification.
-func EnsureManagementHTML(
+func ensureManagementHTML(
 	ctx context.Context,
 	staticDir string,
 	proxyURL string,
