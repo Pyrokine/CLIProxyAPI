@@ -885,10 +885,7 @@ func (p *Persister) checkpointContext(parent context.Context, mode string) error
 	}
 	ctx, cancel := context.WithTimeout(parent, 5*time.Second)
 	defer cancel()
-	if _, err := s.db.ExecContext(ctx, "PRAGMA wal_checkpoint("+mode+")"); err != nil {
-		return fmt.Errorf("wal_checkpoint %s: %w", mode, err)
-	}
-	return nil
+	return s.checkpoint(ctx, mode)
 }
 
 // Trim deletes exact events older than retention and rebuilds every aggregate

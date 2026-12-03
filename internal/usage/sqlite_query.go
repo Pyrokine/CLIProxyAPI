@@ -1802,6 +1802,18 @@ type eventsPageQuery struct {
 	total     int
 }
 
+func observedSpeedClause(speeds []string) (string, []any) {
+	if len(speeds) == 0 {
+		return "", nil
+	}
+	placeholders := strings.TrimSuffix(strings.Repeat("?,", len(speeds)), ",")
+	args := make([]any, len(speeds))
+	for i, speed := range speeds {
+		args[i] = speed
+	}
+	return " AND events.observed_speed IN (" + placeholders + ")", args
+}
+
 func prepareEventsPageQuery(
 	ctx context.Context,
 	queryer dbQueryer,
@@ -1810,7 +1822,7 @@ func prepareEventsPageQuery(
 	sortField string,
 	desc bool,
 ) (eventsPageQuery, error) {
-	speedFilter, err := ParseRequestSpeedFilter(filters.Speed)
+	speeds, err := ParseRequestSpeedFilters(filters.Speeds)
 	if err != nil {
 		return eventsPageQuery{}, err
 	}
@@ -1846,10 +1858,9 @@ func prepareEventsPageQuery(
 		filterSQL += " AND failed = 1"
 	}
 
-	if speedFilter != "" {
-		filterSQL += " AND events.observed_speed = ?"
-		filterArgs = append(filterArgs, speedFilter)
-	}
+	speedSQL, speedArgs := observedSpeedClause(speeds)
+	filterSQL += speedSQL
+	filterArgs = append(filterArgs, speedArgs...)
 	if filters.RequestID != "" {
 		filterSQL += " AND events.request_id = ?"
 		filterArgs = append(filterArgs, filters.RequestID)
@@ -2370,7 +2381,7 @@ func (s *sqliteStore) queryBackupEvents(
 	if s == nil || s.db == nil {
 		return nil, fmt.Errorf("usage: query backup events on nil store")
 	}
-	speedFilter, err := ParseRequestSpeedFilter(filters.Speed)
+	speeds, err := ParseRequestSpeedFilters(filters.Speeds)
 	if err != nil {
 		return nil, err
 	}
@@ -2424,12 +2435,13 @@ func (s *sqliteStore) queryBackupEvents(
 	}
 
 	whereSQL, args := buildFilterClause(from, to, "ts_ns", "", modelF, apiKeyF, credF)
-	if speedFilter != "" {
+	if speedSQL, speedArgs := observedSpeedClause(speeds); speedSQL != "" {
 		if whereSQL == "" {
-			whereSQL = " WHERE 1=1"
+			whereSQL = " WHERE " + strings.TrimPrefix(speedSQL, " AND ")
+		} else {
+			whereSQL += speedSQL
 		}
-		whereSQL += " AND events.observed_speed = ?"
-		args = append(args, speedFilter)
+		args = append(args, speedArgs...)
 	}
 	source, err := eventFieldsSource(ctx, tx)
 	if err != nil {

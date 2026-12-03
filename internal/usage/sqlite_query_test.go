@@ -15,6 +15,8 @@ import (
 
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/logging"
 	coreusage "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/usage"
+	log "github.com/sirupsen/logrus"
+	logtest "github.com/sirupsen/logrus/hooks/test"
 )
 
 func TestEmptyEventsRejectMissingSelectedColumn(t *testing.T) {
@@ -623,6 +625,95 @@ func TestCheckpointContextHonorsCancellation(t *testing.T) {
 	cancel()
 	if err := p.checkpointContext(ctx, "TRUNCATE"); !errors.Is(err, context.Canceled) {
 		t.Fatalf("checkpointContext() error = %v, want %v", err, context.Canceled)
+	}
+}
+
+func TestBusyCheckpointWarnsAndKeepsCommittedUsage(t *testing.T) {
+	const retainedEvent = `[{"timestamp":"2026-04-27T10:00:00Z","model":"retained","tokens":{"total_tokens":1}}]`
+	logger := log.StandardLogger()
+	oldHooks, oldLevel := logger.ReplaceHooks(log.LevelHooks{}), logger.GetLevel()
+	logger.SetLevel(log.WarnLevel)
+	hook := logtest.NewGlobal()
+	t.Cleanup(
+		func() {
+			logger.ReplaceHooks(oldHooks)
+			logger.SetLevel(oldLevel)
+		},
+	)
+
+	for _, operation := range []string{"legacy migration", "manual import"} {
+		t.Run(
+			operation, func(t *testing.T) {
+				hook.Reset()
+				ctx := t.Context()
+				base := t.TempDir()
+				dbPath := filepath.Join(base, dbFileName)
+				store, err := openStore(dbPath)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = store.Close() })
+				store.db.SetMaxOpenConns(1)
+				if _, err := store.db.ExecContext(ctx, "PRAGMA busy_timeout(0)"); err != nil {
+					t.Fatal(err)
+				}
+				reader, err := sql.Open("sqlite", dbPath+"?mode=ro")
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = reader.Close() })
+				tx, err := reader.BeginTx(ctx, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = tx.Rollback() })
+				var count int
+				if err := tx.QueryRowContext(
+					ctx, "SELECT COUNT(*) FROM events",
+				).Scan(&count); err != nil || count != 0 {
+					t.Fatalf("reader snapshot count = %d, error = %v", count, err)
+				}
+
+				payload := []byte(retainedEvent)
+				p := &Persister{store: store}
+				if operation == "legacy migration" {
+					if err := os.WriteFile(filepath.Join(base, "today.json"), payload, 0o600); err != nil {
+						t.Fatal(err)
+					}
+					if err := migrateLegacyToSQLite(ctx, store, pricingSnapshot{}, base); err != nil {
+						t.Fatal(err)
+					}
+					if status, err := checkMigrationStatus(ctx, store); err != nil || status.From != "v1+v2-json" {
+						t.Fatalf("committed migration status = %+v, error = %v", status, err)
+					}
+				} else {
+					result, err := p.ImportContext(ctx, payload)
+					const wantWarning = "usage imported, but post-import maintenance did not finish"
+					if err != nil || result.Added != 1 || result.Warning != wantWarning {
+						t.Fatalf("import result = %+v, error = %v", result, err)
+					}
+				}
+				if entry := hook.LastEntry(); entry == nil || !strings.Contains(
+					entry.Message, "wal_checkpoint TRUNCATE: busy",
+				) {
+					t.Fatalf("expected a warning from SQLite's busy result, got %+v", entry)
+				}
+				if err := store.db.QueryRowContext(
+					ctx, "SELECT COUNT(*) FROM events",
+				).Scan(&count); err != nil || count != 1 {
+					t.Fatalf("committed event count = %d while checkpoint is busy, error = %v", count, err)
+				}
+				if err := tx.Rollback(); err != nil {
+					t.Fatal(err)
+				}
+				if err := p.checkpointContext(ctx, "TRUNCATE"); err != nil {
+					t.Fatalf("checkpoint after reader release: %v", err)
+				}
+				if info, err := os.Stat(dbPath + "-wal"); err != nil || info.Size() != 0 {
+					t.Fatalf("WAL after retry = %v, error = %v", info, err)
+				}
+			},
+		)
 	}
 }
 

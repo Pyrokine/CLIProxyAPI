@@ -151,14 +151,33 @@ func TestObservedRequestSpeedRejectsNonASCIITierAlias(t *testing.T) {
 
 func TestParseRequestSpeedFilter(t *testing.T) {
 	for _, value := range []string{"", " \t\n", "standard", " FAST ", "ULTRAFAST", "flex", "batch", "UNKNOWN"} {
-		got, err := ParseRequestSpeedFilter(value)
+		got, err := parseRequestSpeedFilter(value)
 		if err != nil || got != strings.ToLower(strings.TrimSpace(value)) {
 			t.Fatalf("parse %q = %q, %v", value, got, err)
 		}
 	}
 	for _, value := range []string{"priority", "default", "turbo", "fast,flex", "fast unknown", "' OR 1=1 --"} {
-		if _, err := ParseRequestSpeedFilter(value); !errors.Is(err, errInvalidRequestSpeedFilter) {
+		if _, err := parseRequestSpeedFilter(value); !errors.Is(err, errInvalidRequestSpeedFilter) {
 			t.Fatalf("parse %q error = %v", value, err)
+		}
+	}
+}
+
+func TestParseRequestSpeedFilters(t *testing.T) {
+	for _, tc := range []struct{ values, want []string }{
+		{nil, nil},
+		{[]string{" \t\n"}, nil},
+		{[]string{" FAST ", "fast"}, []string{"fast"}},
+		{[]string{"UNKNOWN", "　FaSt ", "unknown", " FLEX "}, []string{"unknown", "fast", "flex"}},
+	} {
+		got, err := ParseRequestSpeedFilters(tc.values)
+		if err != nil || !slices.Equal(got, tc.want) {
+			t.Fatalf("parse %q = %q, %v; want %q", tc.values, got, err, tc.want)
+		}
+	}
+	for _, values := range [][]string{{"fast", "turbo"}, {"fast,flex"}, {"", "fast"}, {"fast", " \t"}, {"", ""}} {
+		if got, err := ParseRequestSpeedFilters(values); got != nil || !errors.Is(err, errInvalidRequestSpeedFilter) {
+			t.Fatalf("parse %q = %q, %v; want invalid selection", values, got, err)
 		}
 	}
 }
@@ -234,20 +253,25 @@ func TestRequestSpeedQueriesSQLiteAndMemory(t *testing.T) {
 		filters EventFilters
 	}{
 		{"all", EventFilters{}},
-		{"standard", EventFilters{Speed: "standard"}},
-		{"fast", EventFilters{Speed: " \tFAST\n"}},
-		{"ultrafast", EventFilters{Speed: "ultrafast"}},
-		{"flex", EventFilters{Speed: "flex"}},
-		{"batch", EventFilters{Speed: "batch"}},
-		{"unknown", EventFilters{Speed: "unknown"}},
-		{"fast_failed", EventFilters{Speed: "fast", Status: "failure"}},
-		{"fast_success", EventFilters{Speed: "fast", Status: "success"}},
+		{"standard", EventFilters{Speeds: []string{"standard"}}},
+		{"fast", EventFilters{Speeds: []string{" \tFAST\n"}}},
+		{"ultrafast", EventFilters{Speeds: []string{"ultrafast"}}},
+		{"flex", EventFilters{Speeds: []string{"flex"}}},
+		{"batch", EventFilters{Speeds: []string{"batch"}}},
+		{"unknown", EventFilters{Speeds: []string{"unknown"}}},
+		{"fast_failed", EventFilters{Speeds: []string{"fast"}, Status: "failure"}},
+		{"fast_success", EventFilters{Speeds: []string{"fast"}, Status: "success"}},
+		{"union", EventFilters{Speeds: []string{" UNKNOWN ", "fast", "unknown", "flex"}}},
+		{"union_failed", EventFilters{Speeds: []string{"fast", "unknown"}, Status: "failure"}},
 		{
 			"combined", EventFilters{
-				Speed: "fast", Model: "speed-model", Source: "speed-credential", APIKey: "synthetic-speed-client",
+				Speeds: []string{"fast"},
+				Model:  "speed-model",
+				Source: "speed-credential",
+				APIKey: "synthetic-speed-client",
 			},
 		},
-		{"missing_model", EventFilters{Speed: "fast", Model: "absent"}},
+		{"missing_model", EventFilters{Speeds: []string{"fast", "unknown"}, Model: "absent"}},
 	}
 	for _, search := range []string{
 		"priority", "default", "standard", "ULTRAFAST", "request-only", "response-unrecognized", "unknown", " \tFAST\n",
@@ -263,7 +287,7 @@ func TestRequestSpeedQueriesSQLiteAndMemory(t *testing.T) {
 		queries, struct {
 			name    string
 			filters EventFilters
-		}{"request_only_unknown", EventFilters{Speed: "unknown", Search: "request-only"}},
+		}{"request_only_unknown", EventFilters{Speeds: []string{"unknown"}, Search: "request-only"}},
 	)
 
 	for _, query := range queries {
@@ -272,7 +296,11 @@ func TestRequestSpeedQueriesSQLiteAndMemory(t *testing.T) {
 				var want []string
 				for _, tc := range cases {
 					filter := query.filters
-					if speed := strings.ToLower(strings.TrimSpace(filter.Speed)); speed != "" && speed != tc.speed {
+					if len(filter.Speeds) > 0 && !slices.ContainsFunc(
+						filter.Speeds, func(value string) bool {
+							return strings.EqualFold(strings.TrimSpace(value), tc.speed)
+						},
+					) {
 						continue
 					}
 					if filter.Model != "" && filter.Model != tc.detail.Model {
@@ -338,29 +366,31 @@ func TestRequestSpeedQueriesSQLiteAndMemory(t *testing.T) {
 		)
 	}
 
-	for _, speed := range []string{"standard", "fast", "ultrafast", "flex", "batch", "unknown"} {
-		events, err := store.queryBackupEventSet(ctx, time.Time{}, time.Time{}, EventFilters{Speed: speed})
+	for _, speeds := range [][]string{
+		{"standard"}, {"fast"}, {"ultrafast"}, {"flex"}, {"batch"}, {"unknown"}, {"unknown", "fast", "flex"},
+	} {
+		events, err := store.queryBackupEventSet(ctx, time.Time{}, time.Time{}, EventFilters{Speeds: speeds})
 		if err != nil {
 			t.Fatal(err)
 		}
-		wantCount := 0
+		var got, want []string
 		for _, tc := range cases {
-			if tc.speed == speed {
-				wantCount++
+			if slices.Contains(speeds, tc.speed) {
+				want = append(want, tc.name)
 			}
-		}
-		if len(events) != wantCount {
-			t.Fatalf("backup %s count = %d, want %d", speed, len(events), wantCount)
 		}
 		for _, event := range events {
-			if actual, _ := ObservedRequestSpeed(&event); actual != speed {
-				t.Fatalf("backup %s contains %s", speed, event.RequestID)
-			}
+			got = append(got, event.RequestID)
+		}
+		if !slices.Equal(got, want) {
+			t.Fatalf("backup %q = %q, want %q", speeds, got, want)
 		}
 	}
 
-	for _, invalid := range []string{"turbo", "fast,flex", "priority", "' OR 1=1 --"} {
-		filters := EventFilters{Speed: invalid, Model: "absent"}
+	for _, invalid := range [][]string{
+		{"turbo"}, {"fast,flex"}, {"priority"}, {"' OR 1=1 --"}, {"fast", "turbo"}, {"fast", ""},
+	} {
+		filters := EventFilters{Speeds: invalid, Model: "absent"}
 		for name, query := range map[string]func(
 			context.Context,
 			time.Time,

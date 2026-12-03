@@ -3,6 +3,7 @@ package usage
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 )
 
@@ -10,8 +11,8 @@ const claudeExecutorType = "ClaudeExecutor"
 
 var errInvalidRequestSpeedFilter = errors.New("usage: invalid request speed filter")
 
-// ParseRequestSpeedFilter accepts one actual speed or an empty all-speeds filter.
-func ParseRequestSpeedFilter(value string) (string, error) {
+// parseRequestSpeedFilter accepts one actual speed or an empty all-speeds filter.
+func parseRequestSpeedFilter(value string) (string, error) {
 	speed := strings.ToLower(strings.TrimSpace(value))
 	switch speed {
 	case "", "standard", "fast", "ultrafast", "flex", "batch", "unknown":
@@ -19,6 +20,27 @@ func ParseRequestSpeedFilter(value string) (string, error) {
 	default:
 		return "", fmt.Errorf("%w: %q", errInvalidRequestSpeedFilter, value)
 	}
+}
+
+// ParseRequestSpeedFilters validates repeated speed values and keeps the first occurrence of each speed.
+func ParseRequestSpeedFilters(values []string) ([]string, error) {
+	var speeds []string
+	for _, value := range values {
+		speed, err := parseRequestSpeedFilter(value)
+		if err != nil {
+			return nil, err
+		}
+		if speed == "" {
+			if len(values) > 1 {
+				return nil, fmt.Errorf("%w: blank speed in repeated parameters", errInvalidRequestSpeedFilter)
+			}
+			return nil, nil
+		}
+		if !slices.Contains(speeds, speed) {
+			speeds = append(speeds, speed)
+		}
+	}
+	return speeds, nil
 }
 
 // ObservedRequestSpeed derives the actual speed from upstream response evidence.
@@ -39,7 +61,7 @@ func ObservedRequestSpeed(detail *FlatDetail) (speed string, source string) {
 			raw = "fast"
 		}
 	}
-	speed, err := ParseRequestSpeedFilter(raw)
+	speed, err := parseRequestSpeedFilter(raw)
 	if err != nil || speed == "" || speed == "unknown" {
 		return "unknown", "unknown"
 	}

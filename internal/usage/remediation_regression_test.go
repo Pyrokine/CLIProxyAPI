@@ -3,6 +3,7 @@ package usage
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"math"
 	"os"
 	"path/filepath"
@@ -134,5 +135,49 @@ func TestLegacyMigrationReadFailureDoesNotPublishMarker(t *testing.T) {
 	status, err = checkMigrationStatus(context.Background(), store)
 	if err != nil || status.From == "" {
 		t.Fatalf("retry status=%+v err=%v", status, err)
+	}
+}
+
+func TestLegacyMigrationStatFailureLeavesMarkerPending(t *testing.T) {
+	const retainedEvent = `[{"timestamp":"2026-04-27T10:00:00Z","model":"retained","tokens":{"total_tokens":1}}]`
+	for _, name := range []string{"usage-statistics.json", "today.json"} {
+		t.Run(
+			name, func(t *testing.T) {
+				base := t.TempDir()
+				path := filepath.Join(base, name)
+				if err := os.Symlink(name, path); err != nil {
+					t.Skipf("create symbolic link: %v", err)
+				}
+				store := openTestStore(t)
+				ctx := t.Context()
+				err := migrateLegacyToSQLite(ctx, store, pricingSnapshot{}, base)
+				var pathErr *os.PathError
+				if !errors.As(err, &pathErr) || pathErr.Path != path || errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("migration error = %v, want non-missing stat error for %s", err, path)
+				}
+				if status, err := checkMigrationStatus(ctx, store); err != nil || status.From != "" {
+					t.Fatalf("failed migration status = %+v, error = %v", status, err)
+				}
+				if err := os.Remove(path); err != nil {
+					t.Fatal(err)
+				}
+				payload := []byte(retainedEvent)
+				if err := os.WriteFile(path, payload, 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if err := migrateLegacyToSQLite(ctx, store, pricingSnapshot{}, base); err != nil {
+					t.Fatal(err)
+				}
+				if status, err := checkMigrationStatus(ctx, store); err != nil || status.From != "v1+v2-json" {
+					t.Fatalf("retried migration status = %+v, error = %v", status, err)
+				}
+				var count int
+				if err := store.db.QueryRowContext(
+					ctx, "SELECT COUNT(*) FROM events",
+				).Scan(&count); err != nil || count != 1 {
+					t.Fatalf("retried migration event count = %d, error = %v", count, err)
+				}
+			},
+		)
 	}
 }

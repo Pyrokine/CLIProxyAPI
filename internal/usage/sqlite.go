@@ -1039,6 +1039,19 @@ func (s *sqliteStore) database() *sql.DB {
 	return s.db
 }
 
+func (s *sqliteStore) checkpoint(ctx context.Context, mode string) error {
+	var busy, frames, checkpointed int
+	if err := s.db.QueryRowContext(ctx, "PRAGMA wal_checkpoint("+mode+")").Scan(
+		&busy, &frames, &checkpointed,
+	); err != nil {
+		return fmt.Errorf("wal_checkpoint %s: %w", mode, err)
+	}
+	if busy != 0 {
+		return fmt.Errorf("wal_checkpoint %s: busy (%d/%d WAL frames checkpointed)", mode, checkpointed, frames)
+	}
+	return nil
+}
+
 func (s *sqliteStore) setMaxSizeBytes(ctx context.Context, maxBytes int64) error {
 	if s == nil || s.db == nil {
 		return errors.New("usage: set max size on nil store")

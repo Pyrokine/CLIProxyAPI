@@ -59,9 +59,8 @@ func checkMigrationStatus(ctx context.Context, store *sqliteStore) (MigrationSta
 // A successful run records the marker, and subsequent invocations return
 // immediately without scanning disk.
 //
-// On parse failure the migration aborts with the failing file's path attached,
-// the meta row is NOT written, and the caller can decide whether to retry or
-// surface the failure.
+// On a scan or import failure the migration returns the error without writing
+// the marker, so the next startup can retry.
 func migrateLegacyToSQLite(ctx context.Context, store *sqliteStore, pricing pricingSnapshot, baseDir string) error {
 	if store == nil || store.db == nil {
 		return errors.New("usage: nil store")
@@ -119,7 +118,7 @@ func migrateLegacyToSQLite(ctx context.Context, store *sqliteStore, pricing pric
 	}
 
 	// Truncate WAL so the on-disk db is compact right after the big import.
-	if _, err := store.db.ExecContext(ctx, "PRAGMA wal_checkpoint(TRUNCATE)"); err != nil {
+	if err := store.checkpoint(ctx, "TRUNCATE"); err != nil {
 		log.Warnf("usage: wal_checkpoint failed: %v", err)
 	}
 
@@ -150,8 +149,11 @@ func collectLegacyPaths(baseDir string) ([]string, error) {
 	var paths []string
 
 	// 1) v1 usage-statistics.json
-	if p := filepath.Join(baseDir, "usage-statistics.json"); fileExists(p) {
-		paths = append(paths, p)
+	statisticsPath := filepath.Join(baseDir, "usage-statistics.json")
+	if exists, err := fileExists(statisticsPath); err != nil {
+		return nil, err
+	} else if exists {
+		paths = append(paths, statisticsPath)
 	}
 
 	// 2) v1 usage-archive-YYYY-MM.json
@@ -189,14 +191,20 @@ func collectLegacyPaths(baseDir string) ([]string, error) {
 	}
 
 	// 4) v2 today.json
-	if p := filepath.Join(baseDir, "today.json"); fileExists(p) {
-		paths = append(paths, p)
+	todayPath := filepath.Join(baseDir, "today.json")
+	if exists, err := fileExists(todayPath); err != nil {
+		return nil, err
+	} else if exists {
+		paths = append(paths, todayPath)
 	}
 
 	return paths, nil
 }
 
-func fileExists(path string) bool {
+func fileExists(path string) (bool, error) {
 	_, err := os.Stat(path)
-	return err == nil
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	return err == nil, err
 }

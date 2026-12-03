@@ -19,21 +19,27 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-func assertUsageSpeedFilter(t *testing.T, payload []byte, expected string) {
+func assertUsageSpeedFilter(t *testing.T, payload []byte, expected ...string) {
 	t.Helper()
 	var envelope map[string]json.RawMessage
 	if err := json.Unmarshal(payload, &envelope); err != nil {
 		t.Fatal(err)
 	}
-	value, present := envelope["speed_filter"]
-	if expected == "" {
-		if present {
-			t.Fatalf("inactive speed filter returned %s", value)
+	scalar, plural := envelope["speed_filter"], envelope["speed_filters"]
+	switch len(expected) {
+	case 0:
+		if scalar != nil || plural != nil {
+			t.Fatalf("inactive speed filter returned %s / %s", scalar, plural)
 		}
-		return
-	}
-	if !present || string(value) != strconv.Quote(expected) {
-		t.Fatalf("speed_filter = %s, want %q", value, expected)
+	case 1:
+		if string(scalar) != strconv.Quote(expected[0]) || plural != nil {
+			t.Fatalf("speed filters = %s / %s, want only %q", scalar, plural, expected[0])
+		}
+	default:
+		var got []string
+		if err := json.Unmarshal(plural, &got); scalar != nil || err != nil || !slices.Equal(got, expected) {
+			t.Fatalf("speed filters = %s / %s, want only %q", scalar, plural, expected)
+		}
 	}
 }
 
@@ -137,29 +143,66 @@ func TestGetUsageEventsSpeedFilterAndExport(t *testing.T) {
 				}
 
 				queries := []struct {
-					name    string
-					filters url.Values
-					want    []int
+					name       string
+					filters    url.Values
+					want       []int
+					wantSpeeds []string
 				}{
-					{"standard", url.Values{"speed": {"standard"}}, []int{0, 9, 12}},
-					{"fast", url.Values{"speed": {" \tFaSt\n"}}, []int{1, 10, 11}},
-					{"ultrafast", url.Values{"speed": {"ultrafast"}}, []int{2}},
-					{"flex", url.Values{"speed": {"flex"}}, []int{3}},
-					{"batch", url.Values{"speed": {"batch"}}, []int{4}},
-					{"unknown", url.Values{"speed": {"UNKNOWN"}}, []int{5, 6, 7, 8, 13}},
-					{"fast_failure", url.Values{"speed": {"fast"}, "status": {"failure"}}, []int{10, 11}},
-					{"fast_success", url.Values{"speed": {"fast"}, "status": {"success"}}, []int{1}},
+					{"standard", url.Values{"speed": {"standard"}}, []int{0, 9, 12}, []string{"standard"}},
+					{"fast", url.Values{"speed": {" \tFaSt\n"}}, []int{1, 10, 11}, []string{"fast"}},
+					{"ultrafast", url.Values{"speed": {"ultrafast"}}, []int{2}, []string{"ultrafast"}},
+					{"flex", url.Values{"speed": {"flex"}}, []int{3}, []string{"flex"}},
+					{"batch", url.Values{"speed": {"batch"}}, []int{4}, []string{"batch"}},
+					{"unknown", url.Values{"speed": {"UNKNOWN"}}, []int{5, 6, 7, 8, 13}, []string{"unknown"}},
+					{
+						name:       "fast_failure",
+						filters:    url.Values{"speed": {"fast"}, "status": {"failure"}},
+						want:       []int{10, 11},
+						wantSpeeds: []string{"fast"},
+					},
+					{"fast_success", url.Values{"speed": {"fast"}, "status": {"success"}}, []int{1}, []string{"fast"}},
 					{
 						"fast_intersection", url.Values{
 							"speed": {"fast"}, "model": {"speed-model"}, "source": {"synthetic-speed-credential"},
 							"api_key": {"synthetic-speed-client"},
-						}, []int{1, 10, 11},
+						}, []int{1, 10, 11}, []string{"fast"},
 					},
-					{"raw_requested_speed", url.Values{"speed": {"unknown"}, "search": {"fast"}}, []int{8}},
-					{"raw_requested_tier", url.Values{"speed": {"standard"}, "search": {"priority"}}, []int{9, 12}},
-					{"normalized_label", url.Values{"search": {"standard"}}, []int{0, 9, 12}},
-					{"empty", url.Values{"speed": {""}}, []int{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13}},
-					{"no_match", url.Values{"speed": {"fast"}, "model": {"absent"}}, nil},
+					{
+						name:       "raw_requested_speed",
+						filters:    url.Values{"speed": {"unknown"}, "search": {"fast"}},
+						want:       []int{8},
+						wantSpeeds: []string{"unknown"},
+					},
+					{
+						"raw_requested_tier", url.Values{"speed": {"standard"}, "search": {"priority"}},
+						[]int{9, 12}, []string{"standard"},
+					},
+					{"normalized_label", url.Values{"search": {"standard"}}, []int{0, 9, 12}, nil},
+					{"empty", url.Values{"speed": {""}}, []int{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13}, nil},
+					{"deduplicated", url.Values{"speed": {"FAST", " fast "}}, []int{1, 10, 11}, []string{"fast"}},
+					{
+						"union", url.Values{"speed": {" UNKNOWN ", "fast", "unknown", "BATCH"}},
+						[]int{1, 4, 5, 6, 7, 8, 10, 11, 13}, []string{"unknown", "fast", "batch"},
+					},
+					{
+						"union_intersection", url.Values{
+							"speed": {"unknown", "fast"}, "from": {base.Add(6 * time.Second).Format(time.RFC3339Nano)},
+							"model":   {"speed-model"},
+							"source":  {"synthetic-speed-credential"},
+							"api_key": {"synthetic-speed-client"},
+							"status":  {"success"}, "search": {"priority"},
+						}, []int{6, 7, 8}, []string{"unknown", "fast"},
+					},
+					{
+						name:       "no_match",
+						filters:    url.Values{"speed": {"fast", "unknown"}, "model": {"absent"}},
+						want:       nil,
+						wantSpeeds: []string{"fast", "unknown"},
+					},
+				}
+				invalidSpeeds := [][]string{
+					{"priority"}, {"default"}, {"turbo"}, {"fast,flex"}, {"' OR 1=1 --"},
+					{"fast", "turbo"}, {"fast", "flex,batch"}, {"fast", " \t"}, {"", "fast"}, {"", ""},
 				}
 				for _, view := range []string{"", "compact"} {
 					for _, query := range queries {
@@ -174,18 +217,16 @@ func TestGetUsageEventsSpeedFilterAndExport(t *testing.T) {
 									if recorder.Code != http.StatusOK {
 										t.Fatalf("status=%d body=%s", recorder.Code, recorder.Body.String())
 									}
-									assertUsageSpeedFilter(
-										t, recorder.Body.Bytes(),
-										strings.ToLower(strings.TrimSpace(query.filters.Get("speed"))),
-									)
+									assertUsageSpeedFilter(t, recorder.Body.Bytes(), query.wantSpeeds...)
 									var payload struct {
 										Total      int `json:"total"`
 										TotalPages int `json:"total_pages"`
 										Events     []struct {
-											RequestID string `json:"request_id"`
-											Speed     string `json:"speed"`
-											Failed    bool   `json:"failed"`
-											Completed bool   `json:"completed"`
+											RequestID           string `json:"request_id"`
+											Speed               string `json:"speed"`
+											ResponseServiceTier string `json:"response_service_tier"`
+											Failed              bool   `json:"failed"`
+											Completed           bool   `json:"completed"`
 										} `json:"events"`
 									}
 									if err := json.Unmarshal(recorder.Body.Bytes(), &payload); err != nil {
@@ -205,8 +246,8 @@ func TestGetUsageEventsSpeedFilterAndExport(t *testing.T) {
 									for i, index := range indices {
 										got, want := payload.Events[i], seeds[index]
 										if got.RequestID != want.detail.RequestID || got.Speed != want.speed ||
-											got.Failed != want.detail.Failed ||
-											got.Completed {
+											got.ResponseServiceTier != want.detail.ResponseServiceTier ||
+											got.Failed != want.detail.Failed || got.Completed {
 											t.Fatalf(
 												"event=%+v want request=%s speed=%s failed=%t", got,
 												want.detail.RequestID, want.speed, want.detail.Failed,
@@ -217,9 +258,9 @@ func TestGetUsageEventsSpeedFilterAndExport(t *testing.T) {
 							},
 						)
 					}
-					for _, invalid := range []string{"priority", "default", "turbo", "fast,flex", "' OR 1=1 --"} {
+					for _, invalid := range invalidSpeeds {
 						values := maps.Clone(baseQuery)
-						values.Set("speed", invalid)
+						values["speed"] = invalid
 						values.Set("view", view)
 						values.Set("model", "absent")
 						if response := request(
@@ -232,63 +273,76 @@ func TestGetUsageEventsSpeedFilterAndExport(t *testing.T) {
 							)
 						}
 					}
-					values := maps.Clone(baseQuery)
-					values["speed"] = []string{"fast", "unknown"}
-					values.Set("view", view)
-					if response := request("/usage/events", values, false); response.Code != http.StatusBadRequest {
-						t.Fatalf("repeated speed accepted: status=%d body=%s", response.Code, response.Body.String())
-					}
 				}
 
-				values := maps.Clone(baseQuery)
-				values.Set("speed", "fast")
-				values.Set("export", "true")
-				values.Set("page", "2")
-				response := request("/usage/events", values, true)
-				assertUsageSpeedFilter(t, response.Body.Bytes(), "fast")
-				var exported struct {
-					Total  int `json:"total"`
-					Events []struct {
-						RequestID  string `json:"request_id"`
-						Speed      string `json:"speed"`
-						ImportData string `json:"import_data"`
-					} `json:"events"`
-				}
-				if err := json.Unmarshal(
-					response.Body.Bytes(), &exported,
-				); err != nil || response.Code != http.StatusOK {
-					t.Fatalf("detail export status=%d body=%s error=%v", response.Code, response.Body.String(), err)
-				}
-				if exported.Total != 3 || len(exported.Events) != 1 ||
-					exported.Events[0].RequestID != seeds[11].detail.RequestID ||
-					exported.Events[0].Speed != "fast" ||
-					!strings.HasPrefix(
-						exported.Events[0].ImportData, "usage-event-v1:",
-					) {
-					t.Fatalf("detail export=%s", response.Body.String())
+				for _, tc := range []struct {
+					speeds    []string
+					wantTotal int
+					wantPage  []int
+				}{
+					{[]string{"fast"}, 3, []int{11}},
+					{[]string{"fast", "standard"}, 6, []int{9, 10}},
+				} {
+					values := maps.Clone(baseQuery)
+					values["speed"] = tc.speeds
+					values.Set("export", "true")
+					values.Set("page", "2")
+					if response := request("/usage/events", values, false); response.Code != http.StatusUnauthorized {
+						t.Fatalf("detail export without key status=%d body=%s", response.Code, response.Body.String())
+					}
+					response := request("/usage/events", values, true)
+					assertUsageSpeedFilter(t, response.Body.Bytes(), tc.speeds...)
+					var exported struct {
+						Total  int `json:"total"`
+						Events []struct {
+							RequestID  string `json:"request_id"`
+							Speed      string `json:"speed"`
+							ImportData string `json:"import_data"`
+						} `json:"events"`
+					}
+					if response.Code != http.StatusOK {
+						t.Fatalf("detail export status=%d body=%s", response.Code, response.Body.String())
+					}
+					if err := json.Unmarshal(response.Body.Bytes(), &exported); err != nil {
+						t.Fatalf("decode detail export: %v", err)
+					}
+					if exported.Total != tc.wantTotal || len(exported.Events) != len(tc.wantPage) {
+						t.Fatalf("detail export=%s", response.Body.String())
+					}
+					for i, index := range tc.wantPage {
+						got, want := exported.Events[i], seeds[index]
+						if got.RequestID != want.detail.RequestID || got.Speed != want.speed ||
+							!strings.HasPrefix(got.ImportData, "usage-event-v1:") {
+							t.Fatalf("detail export=%s", response.Body.String())
+						}
+					}
 				}
 				if backend == "sqlite" {
-					for _, speed := range []string{"FAST", "unknown", ""} {
-						query := url.Values{"speed": {speed}}
-						response := request("/usage/export", query, true)
+					for _, tc := range []struct{ speeds, want []string }{
+						{[]string{"FAST"}, []string{"fast"}},
+						{[]string{"unknown"}, []string{"unknown"}},
+						{[]string{""}, nil},
+						{[]string{" UNKNOWN ", "FAST", "unknown"}, []string{"unknown", "fast"}},
+					} {
+						response := request("/usage/export", url.Values{"speed": tc.speeds}, true)
 						if response.Code != http.StatusOK {
 							t.Fatalf("backup status=%d body=%s", response.Code, response.Body.String())
 						}
-						assertUsageSpeedFilter(t, response.Body.Bytes(), strings.ToLower(speed))
+						assertUsageSpeedFilter(t, response.Body.Bytes(), tc.want...)
 						events, err := usage.ParseUsageBackup(response.Body.Bytes(), "synthetic-speed-backup-key")
 						if err != nil {
 							t.Fatal(err)
 						}
 						var got, want []string
 						for _, seed := range seeds {
-							if speed == "" || seed.speed == strings.ToLower(speed) {
+							if len(tc.want) == 0 || slices.Contains(tc.want, seed.speed) {
 								want = append(want, seed.detail.RequestID)
 							}
 						}
 						for _, event := range events {
 							got = append(got, event.RequestID)
-							if actual, _ := usage.ObservedRequestSpeed(&event); speed != "" &&
-								actual != strings.ToLower(speed) {
+							actual, _ := usage.ObservedRequestSpeed(&event)
+							if len(tc.want) > 0 && !slices.Contains(tc.want, actual) {
 								t.Fatalf("backup contains actual speed %s", actual)
 							}
 						}
@@ -297,7 +351,7 @@ func TestGetUsageEventsSpeedFilterAndExport(t *testing.T) {
 						}
 					}
 					query := url.Values{
-						"speed": {"fast"}, "model": {"speed-model"}, "api_key": {"synthetic-speed-client"},
+						"speed": {"fast", "unknown"}, "model": {"speed-model"}, "api_key": {"synthetic-speed-client"},
 						"credential": {"claude:synthetic-speed-credential"},
 						"from":       {base.Add(5 * time.Second).Format(time.RFC3339Nano)},
 						"to":         {base.Add(time.Hour).Format(time.RFC3339Nano)},
@@ -306,9 +360,10 @@ func TestGetUsageEventsSpeedFilterAndExport(t *testing.T) {
 					if response.Code != http.StatusOK {
 						t.Fatalf("filtered backup status=%d body=%s", response.Code, response.Body.String())
 					}
-					assertUsageSpeedFilter(t, response.Body.Bytes(), "fast")
+					assertUsageSpeedFilter(t, response.Body.Bytes(), "fast", "unknown")
 					events, err := usage.ParseUsageBackup(response.Body.Bytes(), "synthetic-speed-backup-key")
-					if err != nil || len(events) != 1 || events[0].RequestID != seeds[10].detail.RequestID {
+					if err != nil || len(events) != 2 || events[0].RequestID != seeds[6].detail.RequestID ||
+						events[1].RequestID != seeds[10].detail.RequestID {
 						t.Fatalf("filtered backup events=%+v error=%v", events, err)
 					}
 					query.Set("model", "absent")
@@ -316,18 +371,16 @@ func TestGetUsageEventsSpeedFilterAndExport(t *testing.T) {
 					if response.Code != http.StatusOK {
 						t.Fatalf("empty backup status=%d body=%s", response.Code, response.Body.String())
 					}
-					assertUsageSpeedFilter(t, response.Body.Bytes(), "fast")
+					assertUsageSpeedFilter(t, response.Body.Bytes(), "fast", "unknown")
 					events, err = usage.ParseUsageBackup(response.Body.Bytes(), "synthetic-speed-backup-key")
 					if err != nil || len(events) != 0 {
 						t.Fatalf("empty backup events=%+v error=%v", events, err)
 					}
-					for _, invalid := range []url.Values{{"speed": {"turbo"}}, {"speed": {"fast", "unknown"}}} {
-						if response := request(
-							"/usage/export", invalid, true,
-						); response.Code != http.StatusBadRequest || !strings.Contains(
-							response.Body.String(), "invalid speed",
-						) {
-							t.Fatalf("invalid backup status=%d body=%s", response.Code, response.Body.String())
+					for _, invalid := range invalidSpeeds {
+						response := request("/usage/export", url.Values{"speed": invalid}, true)
+						body := response.Body.String()
+						if response.Code != http.StatusBadRequest || !strings.Contains(body, "invalid speed") {
+							t.Fatalf("invalid backup %q: status=%d, body=%s", invalid, response.Code, body)
 						}
 					}
 				}

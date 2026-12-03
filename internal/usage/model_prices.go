@@ -40,14 +40,14 @@ type detailedPrice struct {
 	ModalityRates      []modelcatalog.ModalityRate
 	ChargeRates        []modelcatalog.ChargeRate
 	CoverageGaps       []modelcatalog.CoverageGap
-	RequestScoped      bool
 	Region             string
+	Status             CostStatus
+	Reason             string
+	RequestScoped      bool
 	HasBaseRates       bool
 	CalendarRateActive bool
-	Status             CostStatus
 	Automatic          bool
 	Effective          bool
-	Reason             string
 }
 
 type detailedPriceFunc func(model string, at time.Time) (detailedPrice, bool)

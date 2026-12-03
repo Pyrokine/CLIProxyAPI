@@ -68,6 +68,18 @@ func (r *usageEventResponse) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
+type usageSpeedFilterResponse struct {
+	SpeedFilter  string   `json:"speed_filter,omitempty"`
+	SpeedFilters []string `json:"speed_filters,omitempty"`
+}
+
+func appliedUsageSpeeds(speeds []string) usageSpeedFilterResponse {
+	if len(speeds) == 1 {
+		return usageSpeedFilterResponse{SpeedFilter: speeds[0]}
+	}
+	return usageSpeedFilterResponse{SpeedFilters: speeds}
+}
+
 type eventsPagination struct {
 	Total           int    `json:"total"`
 	Page            int    `json:"page"`
@@ -75,7 +87,7 @@ type eventsPagination struct {
 	TotalPages      int    `json:"total_pages"`
 	AccessiblePages int    `json:"accessible_pages"`
 	RequestIDFilter string `json:"request_id_filter,omitempty"`
-	SpeedFilter     string `json:"speed_filter,omitempty"`
+	usageSpeedFilterResponse
 }
 
 // eventsResponse is the paginated response for GET /usage/events.
@@ -150,7 +162,7 @@ type compactEventsResponse struct {
 // GetUsageEvents returns paginated usage event details.
 //
 //	GET /v0/management/usage/events?from=...&to=...&page=1&page_size=50
-//	    &model=...&source=...&speed=...&search=...&request_id=...&sort=timestamp&order=desc
+//	    &model=...&source=...&speed=fast&speed=flex&search=...&request_id=...&sort=timestamp&order=desc
 //
 // export=true includes sealed canonical data for re-import using the same
 // authenticated management credential or an explicit X-Usage-Backup-Key.
@@ -182,8 +194,8 @@ func (h *Handler) GetUsageEvents(c *gin.Context) {
 		}
 	}
 
-	speed, errSpeed := usage.ParseRequestSpeedFilter(c.Query("speed"))
-	if errSpeed != nil || len(c.QueryArray("speed")) > 1 {
+	speeds, errSpeed := usage.ParseRequestSpeedFilters(c.QueryArray("speed"))
+	if errSpeed != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid speed parameter"})
 		return
 	}
@@ -227,7 +239,7 @@ func (h *Handler) GetUsageEvents(c *gin.Context) {
 		APIKeys:          apiKeyFilters,
 		CanonicalAPIKeys: canonicalAPIKeys,
 		Status:           c.Query("status"),
-		Speed:            speed,
+		Speeds:           speeds,
 		Search:           c.Query("search"),
 		RequestID:        c.Query("request_id"),
 	}
@@ -284,13 +296,13 @@ func (h *Handler) GetUsageEvents(c *gin.Context) {
 	}
 	totalPages := (total + pageSize - 1) / pageSize
 	pagination := eventsPagination{
-		Total:           total,
-		Page:            page,
-		PageSize:        pageSize,
-		TotalPages:      totalPages,
-		AccessiblePages: min(totalPages, usage.MaxEventsPage(pageSize)),
-		RequestIDFilter: filters.RequestID,
-		SpeedFilter:     speed,
+		Total:                    total,
+		Page:                     page,
+		PageSize:                 pageSize,
+		TotalPages:               totalPages,
+		AccessiblePages:          min(totalPages, usage.MaxEventsPage(pageSize)),
+		RequestIDFilter:          filters.RequestID,
+		usageSpeedFilterResponse: appliedUsageSpeeds(speeds),
 	}
 	credentialMasker := newUsageCredentialMasker(h.configSnapshot())
 	if compact {

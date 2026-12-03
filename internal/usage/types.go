@@ -189,8 +189,8 @@ type EventFilters struct {
 	Source           string
 	APIKey           string
 	APIKeys          []string
-	Status           string // "success", "failure", or "" (all)
-	Speed            string // actual upstream speed, or "" (all)
+	Status           string   // "success", "failure", or "" (all)
+	Speeds           []string // actual upstream speeds; empty selects all
 	Search           string
 	RequestID        string // exact match, or "" (all)
 	CanonicalAPIKeys bool   // (none) selects only requests without an API key

@@ -16,7 +16,7 @@ func (s *RequestStatistics) queryDetails(ctx context.Context, from, to time.Time
 	[]FlatDetail,
 	error,
 ) {
-	speedFilter, err := ParseRequestSpeedFilter(filters.Speed)
+	speeds, err := ParseRequestSpeedFilters(filters.Speeds)
 	if err != nil {
 		return nil, err
 	}
@@ -88,7 +88,7 @@ func (s *RequestStatistics) queryDetails(ctx context.Context, from, to time.Time
 			continue
 		}
 		speed, _ := ObservedRequestSpeed(&detail)
-		if speedFilter != "" && speed != speedFilter {
+		if len(speeds) > 0 && !slices.Contains(speeds, speed) {
 			continue
 		}
 		if search := strings.TrimSpace(filters.Search); search != "" && !strings.Contains(

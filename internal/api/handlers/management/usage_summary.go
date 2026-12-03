@@ -565,27 +565,7 @@ func buildSummaryResponse(
 		}
 	}
 	for key, byTime := range credentialTimeSeriesAccumulators {
-		times := make([]string, 0, len(byTime))
-		for pointTime := range byTime {
-			times = append(times, pointTime)
-		}
-		sort.Strings(times)
-		converted := make([]summaryTimePoint, 0, len(times))
-		for _, pointTime := range times {
-			accumulator := byTime[pointTime]
-			converted = append(
-				converted, summaryTimePoint{
-					Time:     pointTime,
-					Requests: accumulator.Requests,
-					Success:  accumulator.Success,
-					Failure:  accumulator.Failure,
-					Tokens:   accumulator.Tokens,
-					Cost:     accumulator.Cost,
-					HasCost:  accumulator.Cost > 0,
-				},
-			)
-		}
-		resp.TimeSeriesByCredential[key] = converted
+		resp.TimeSeriesByCredential[key] = summaryTimeSeriesFromAccumulator(byTime)
 	}
 
 	timeSeriesAccumulators := make(
@@ -619,27 +599,7 @@ func buildSummaryResponse(
 		}
 	}
 	for key, byTime := range timeSeriesAccumulators {
-		times := make([]string, 0, len(byTime))
-		for pointTime := range byTime {
-			times = append(times, pointTime)
-		}
-		sort.Strings(times)
-		converted := make([]summaryTimePoint, 0, len(times))
-		for _, pointTime := range times {
-			accumulator := byTime[pointTime]
-			converted = append(
-				converted, summaryTimePoint{
-					Time:     pointTime,
-					Requests: accumulator.Requests,
-					Success:  accumulator.Success,
-					Failure:  accumulator.Failure,
-					Tokens:   accumulator.Tokens,
-					Cost:     accumulator.Cost,
-					HasCost:  accumulator.Cost > 0,
-				},
-			)
-		}
-		resp.TimeSeriesByAPIKey[key] = converted
+		resp.TimeSeriesByAPIKey[key] = summaryTimeSeriesFromAccumulator(byTime)
 	}
 
 	for authIndex, points := range qr.TimeSeriesByAuthIndex {
@@ -667,6 +627,30 @@ func buildSummaryResponse(
 	}
 
 	return resp
+}
+
+func summaryTimeSeriesFromAccumulator(byTime map[string]*summaryTimePointAccumulator) []summaryTimePoint {
+	times := make([]string, 0, len(byTime))
+	for pointTime := range byTime {
+		times = append(times, pointTime)
+	}
+	sort.Strings(times)
+	converted := make([]summaryTimePoint, 0, len(times))
+	for _, pointTime := range times {
+		accumulator := byTime[pointTime]
+		converted = append(
+			converted, summaryTimePoint{
+				Time:     pointTime,
+				Requests: accumulator.Requests,
+				Success:  accumulator.Success,
+				Failure:  accumulator.Failure,
+				Tokens:   accumulator.Tokens,
+				Cost:     accumulator.Cost,
+				HasCost:  accumulator.Cost > 0,
+			},
+		)
+	}
+	return converted
 }
 
 func summaryCredentialMapKey(provider, source string) string {
