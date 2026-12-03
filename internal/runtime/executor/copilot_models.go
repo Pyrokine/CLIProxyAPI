@@ -42,9 +42,10 @@ func copilotInference(a *cliproxyauth.Auth, now time.Time) (base, token string, 
 	}
 	base, _ = a.Metadata["base_url"].(string)
 	token, _ = a.Metadata["access_token"].(string)
+	grant, _ := a.Metadata["refresh_token"].(string)
 	expires, hasExpiry := a.AccessTokenExpirationTime()
 	return strings.TrimSuffix(base, "/"), token,
-		copilot.TrustedAPI(base) && copilot.ValidCredential(token) && hasExpiry && now.Before(expires)
+		token != grant && copilot.TrustedAPI(base) && copilot.ValidCredential(token) && hasExpiry && now.Before(expires)
 }
 
 func copilotCatalogBinding(a *cliproxyauth.Auth) [32]byte {

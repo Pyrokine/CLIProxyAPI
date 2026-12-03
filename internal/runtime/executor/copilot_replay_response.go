@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"slices"
 	"strconv"
+	"time"
 
 	"github.com/Pyrokine/CLIProxyAPI/v6/sdk/translator"
 	"github.com/tidwall/gjson"
@@ -11,10 +12,12 @@ import (
 )
 
 type copilotStreamReplay struct {
-	remaining int
-	response  []byte
-	claude    *kimiThinkingReplayStreamAccumulator
-	chat      map[int]*clineResponseChoice
+	remaining   int
+	response    []byte
+	claude      *kimiThinkingReplayStreamAccumulator
+	chat        map[int]*clineResponseChoice
+	storedUntil time.Time
+	storedItems []copilotStoredItem
 }
 
 func newCopilotStreamReplay(p copilotPrepared) copilotStreamReplay {
@@ -23,6 +26,10 @@ func newCopilotStreamReplay(p copilotPrepared) copilotStreamReplay {
 	}
 	capture := copilotStreamReplay{remaining: copilotReplaySize}
 	switch p.upstream {
+	case translator.FormatOpenAIResponse:
+		if p.storesNativeResponse() {
+			capture.storedUntil = p.started.Add(copilotReplayTTL)
+		}
 	case translator.FormatClaude:
 		capture.claude = newKimiThinkingReplayStreamAccumulator()
 	case translator.FormatOpenAI:
@@ -39,8 +46,14 @@ func (c *copilotStreamReplay) observe(p copilotPrepared, payload []byte, root gj
 	c.remaining -= len(payload)
 	switch p.upstream {
 	case translator.FormatOpenAIResponse:
-		if root.Get("type").String() == "response.completed" || root.Get("type").String() == "response.incomplete" {
+		switch root.Get("type").Str {
+		case "response.completed", "response.incomplete":
 			c.response = []byte(root.Get("response").Raw)
+		case "response.output_item.done":
+			if !c.storedUntil.IsZero() {
+				item := copilotStoredItem{root.Get("item.id").Str, c.storedUntil}
+				c.storedItems = appendCopilotStoredItem(c.storedItems, item)
+			}
 		}
 	case translator.FormatClaude:
 		c.claude.observe(encodeSSEDataFrame(payload))
@@ -74,7 +87,15 @@ func (c *copilotStreamReplay) turn(p copilotPrepared) copilotReplayTurn {
 			body = append(body, '}')
 		}
 	}
-	return buildCopilotReplayTurn(p, body)
+	turn := buildCopilotReplayTurn(p, body)
+	if len(turn.storedItems) == 0 {
+		turn.storedItems = c.storedItems
+	} else {
+		for _, ref := range c.storedItems {
+			turn.storedItems = appendCopilotStoredItem(turn.storedItems, ref)
+		}
+	}
+	return turn
 }
 
 func copilotVisibleResponse(body []byte, format translator.Format) ([]byte, error) {

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -226,7 +227,10 @@ func (e *CopilotExecutor) prepare(
 	if !copilotJSONObject(req.Payload) {
 		return copilotPrepared{}, copilotRequestError(http.StatusBadRequest, "copilot: invalid JSON request")
 	}
-	if to != translator.FormatOpenAIResponse && gjson.GetBytes(req.Payload, "previous_response_id").String() != "" {
+	if to != translator.FormatOpenAIResponse && (gjson.GetBytes(req.Payload, "previous_response_id").String() != "" ||
+		from == translator.FormatOpenAIResponse && slices.ContainsFunc(
+			gjson.GetBytes(req.Payload, "input").Array(), copilotItemReference,
+		)) {
 		return copilotPrepared{}, copilotRequestError(
 			http.StatusBadRequest, "copilot: this route requires the full conversation history",
 		)

@@ -162,6 +162,11 @@ func Exchange(ctx context.Context, client *http.Client, githubToken string) (Inf
 	if err := getJSON(ctx, client, inferenceCredentialURL, githubToken, &wire); err != nil {
 		return InferenceCredential{}, err
 	}
+	if wire.Token == githubToken {
+		return InferenceCredential{}, errors.New(
+			"the Copilot token exchange did not issue a separate inference credential",
+		)
+	}
 	expiresAt := time.Unix(wire.ExpiresAt, 0).UTC()
 	if !ValidCredential(wire.Token) || !expiresAt.After(time.Now()) {
 		return InferenceCredential{}, errors.New("copilot: invalid inference credential")
@@ -292,8 +297,14 @@ func requestJSON(ctx context.Context, client *http.Client, endpoint, bearer stri
 		return HTTPError{Code: resp.StatusCode}
 	}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxJSONBytes+1))
-	if err != nil || len(data) > maxJSONBytes {
+	if err != nil {
+		if errCtx := ctx.Err(); errCtx != nil {
+			return errCtx
+		}
 		return errors.New("copilot: failed to read upstream JSON within the size limit")
+	}
+	if len(data) > maxJSONBytes {
+		return errors.New("copilot: upstream JSON exceeds the size limit")
 	}
 	if err = json.Unmarshal(data, out); err != nil {
 		return errors.New("copilot: invalid upstream JSON")

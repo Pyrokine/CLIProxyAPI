@@ -6,6 +6,8 @@ import (
 	"errors"
 	"net/http"
 	"strings"
+
+	"github.com/tidwall/gjson"
 )
 
 // Model carries only the account-level fields consumed when building a route.
@@ -38,7 +40,7 @@ type Model struct {
 	} `json:"capabilities"`
 }
 
-// FetchModels returns the raw response only for the credential's trusted inference origin.
+// FetchModels returns the raw model directory from the credential's trusted inference origin.
 func FetchModels(ctx context.Context, client *http.Client, base, accessToken string) (json.RawMessage, error) {
 	if !TrustedAPI(base) {
 		return nil, errors.New("copilot: untrusted model discovery origin")
@@ -46,6 +48,9 @@ func FetchModels(ctx context.Context, client *http.Client, base, accessToken str
 	var raw json.RawMessage
 	if err := getJSON(ctx, client, strings.TrimSuffix(base, "/")+"/models", accessToken, &raw); err != nil {
 		return nil, err
+	}
+	if !gjson.GetBytes(raw, "data").IsArray() {
+		return nil, errors.New("the Copilot response does not contain a model directory")
 	}
 	return raw, nil
 }

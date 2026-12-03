@@ -3,10 +3,12 @@ package copilot
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"strings"
 	"testing"
+	"testing/iotest"
 	"time"
 )
 
@@ -59,7 +61,12 @@ func TestCopilotDirectoryDistinguishesEmptyAndInvalid(t *testing.T) {
 	for _, tc := range []struct {
 		wire string
 		ok   bool
-	}{{`{"data":[]}`, true}, {`{"data":null}`, false}, {`{}`, false}, {`{"data":{}}`, false}} {
+	}{
+		{`{"data":[],"extra":{"unmodeled":true}}`, true}, {`{"data":null}`, false}, {
+			`{}`,
+			false,
+		}, {`{"data":{}}`, false},
+	} {
 		client := &http.Client{
 			Transport: fakeTransport(
 				func(req *http.Request) (*http.Response, error) {
@@ -67,9 +74,64 @@ func TestCopilotDirectoryDistinguishesEmptyAndInvalid(t *testing.T) {
 				},
 			),
 		}
-		data, err := FetchCatalog(t.Context(), client, "https://api.githubcopilot.com", "inference-fixture")
+		const base = "https://api.githubcopilot.com"
+		raw, err := FetchModels(t.Context(), client, base, "inference-fixture")
+		if (err == nil) != tc.ok || tc.ok && string(raw) != tc.wire || !tc.ok && len(raw) != 0 {
+			t.Errorf("raw catalog %s: data=%s error=%v", tc.wire, raw, err)
+		}
+		data, err := FetchCatalog(t.Context(), client, base, "inference-fixture")
 		if (err == nil) != tc.ok || tc.ok && (data == nil || len(data) != 0) {
 			t.Errorf("catalog %s: data=%v error=%v", tc.wire, data, err)
+		}
+	}
+}
+
+func TestCopilotDirectoryPreservesBodyReadCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	client := &http.Client{
+		Transport: fakeTransport(
+			func(req *http.Request) (*http.Response, error) {
+				resp := fakeJSON(req, http.StatusOK, "")
+				resp.Body = io.NopCloser(iotest.ErrReader(io.ErrUnexpectedEOF))
+				cancel()
+				return resp, nil
+			},
+		),
+	}
+	raw, err := FetchModels(ctx, client, "https://api.githubcopilot.com", "inference-fixture")
+	if !errors.Is(err, context.Canceled) || len(raw) != 0 {
+		t.Fatalf("canceled directory read returned %s, %v", raw, err)
+	}
+}
+
+func TestCopilotExchangeRequiresSeparateInferenceCredential(t *testing.T) {
+	const grant = "fixture-github-grant"
+	for _, issued := range []string{grant, "fixture-inference-credential"} {
+		client := &http.Client{
+			Transport: fakeTransport(
+				func(req *http.Request) (*http.Response, error) {
+					authorization := req.Header.Get("Authorization")
+					if req.URL.String() != inferenceCredentialURL || authorization != "Bearer "+grant {
+						t.Fatal("exchange used the wrong endpoint or credential")
+					}
+					return fakeJSON(
+						req, http.StatusOK, fmt.Sprintf(
+							`{"token":%q,"expires_at":%d,`+
+								`"endpoints":{"api":"https://api.githubcopilot.com"}}`, issued,
+							time.Now().Add(time.Hour).Unix(),
+						),
+					), nil
+				},
+			),
+		}
+		credential, err := Exchange(t.Context(), client, grant)
+		if issued == grant {
+			if err == nil || credential != (InferenceCredential{}) {
+				t.Fatal("exchange accepted the original GitHub grant for inference")
+			}
+		} else if err != nil || credential.AccessToken != issued {
+			t.Fatalf("exchange rejected the fresh inference credential: %v", err)
 		}
 	}
 }

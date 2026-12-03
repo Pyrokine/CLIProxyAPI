@@ -10,13 +10,16 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/auth/copilot"
+	"github.com/Pyrokine/CLIProxyAPI/v6/internal/clienterror"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/config"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/registry"
 	_ "github.com/Pyrokine/CLIProxyAPI/v6/internal/translator/openai/openai/chat-completions"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/util"
+	"github.com/Pyrokine/CLIProxyAPI/v6/sdk/api/handlers"
 	cliproxyauth "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/auth"
 	"github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/executionregistry"
 	cliproxyexecutor "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/executor"
@@ -104,6 +107,34 @@ func TestCopilotAccountCatalogIsolationAndExpiry(t *testing.T) {
 	registry.GetGlobalRegistry().RegisterClient(a.ID, copilot.Provider, models)
 	if exec.RequestToFormatForAuth(a, req, cliproxyexecutor.Options{}) != "" {
 		t.Fatal("expired model catalog was still selectable")
+	}
+}
+
+func TestCopilotStoredGrantIsNotAnInferenceCredential(t *testing.T) {
+	a := copilotTestAuth(t)
+	registerCopilotTestModels(t, a, CopilotPresetModels(a)...)
+	a.Metadata["access_token"] = a.Metadata["refresh_token"]
+	ctx := util.WithRoundTripper(
+		t.Context(), copilotTestTransport(
+			func(req *http.Request) (*http.Response, error) {
+				t.Fatalf("wrong credential class reached %s", req.URL.Path)
+				return nil, nil
+			},
+		),
+	)
+	exec := NewCopilotExecutor(nil)
+	if !exec.ShouldRefresh(time.Now(), a) || len(CopilotPresetModels(a)) != 0 {
+		t.Fatal("the account must obtain a distinct inference credential before model registration")
+	}
+	req := cliproxyexecutor.Request{Model: "gpt-6.2-sol", Payload: []byte(`{"input":"fixture"}`)}
+	opts := cliproxyexecutor.Options{SourceFormat: translator.FormatOpenAIResponse}
+	_, discoveryErr := DiscoverCopilotModels(ctx, nil, a)
+	_, executeErr := exec.Execute(ctx, a, req, opts)
+	_, streamErr := exec.ExecuteStream(ctx, a, req, opts)
+	for _, err := range []error{discoveryErr, executeErr, streamErr} {
+		if testExecutorStatusCode(err) != http.StatusUnauthorized {
+			t.Fatalf("expected unauthorized before HTTP dispatch: %v", err)
+		}
 	}
 }
 
@@ -383,6 +414,66 @@ func TestCopilotExecutesOnlySelectedProviderRoutes(t *testing.T) {
 	}
 }
 
+func TestCopilotFixedRouteRespectsAccountAndQuotaFailures(t *testing.T) {
+	for _, unavailable := range []int{http.StatusPaymentRequired, http.StatusForbidden, http.StatusTooManyRequests} {
+		t.Run(
+			http.StatusText(unavailable), func(t *testing.T) {
+				preferred := copilotTestAuth(t)
+				preferred.Attributes = map[string]string{"priority": "10"}
+				alternate := preferred.Clone()
+				alternate.ID += "-alternate"
+				alternate.Attributes = nil
+				alternate.Metadata["access_token"] = "fixture-alternate"
+				alternate.Metadata["refresh_token"] = "fixture-alternate-grant"
+				const model = "gpt-6.2-sol"
+				calls := make(map[string]int)
+				ctx := util.WithRoundTripper(
+					t.Context(),
+					copilotTestTransport(
+						func(req *http.Request) (*http.Response, error) {
+							credential := req.Header.Get("Authorization")
+							calls[credential]++
+							if req.URL.Path != copilot.ResponsesEndpoint {
+								t.Fatalf("unexpected fixed model endpoint: %s", req.URL.Path)
+							}
+							if credential == "Bearer fixture-inference-secret" {
+								resp := copilotTestResponse(req, `{"error":{"message":"fixture account unavailable"}}`)
+								resp.StatusCode = unavailable
+								resp.Header.Set("Retry-After", "60")
+								return resp, nil
+							}
+							return copilotTestResponse(req, `{"status":"completed","output":[]}`), nil
+						},
+					),
+				)
+				manager := cliproxyauth.NewManager(nil, &cliproxyauth.WeightedRoundRobinSelector{}, nil)
+				manager.SetRetryConfig(0, 0, 2)
+				manager.RegisterExecutor(NewCopilotExecutor(nil))
+				for _, auth := range []*cliproxyauth.Auth{preferred, alternate} {
+					if _, err := manager.Register(ctx, auth); err != nil {
+						t.Fatal(err)
+					}
+					registerCopilotTestModels(t, auth, CopilotPresetModels(auth)...)
+					manager.RefreshSchedulerEntry(auth.ID)
+				}
+				for range 2 {
+					if _, err := manager.Execute(
+						ctx, []string{copilot.Provider},
+						cliproxyexecutor.Request{Model: model, Payload: []byte(`{"input":"fixture"}`)},
+						cliproxyexecutor.Options{SourceFormat: translator.FormatOpenAIResponse},
+					); err != nil {
+						t.Fatalf("fixed route did not use the alternate account: %v", err)
+					}
+				}
+				if calls["Bearer fixture-inference-secret"] != 1 || calls["Bearer fixture-alternate"] != 2 ||
+					len(calls) != 2 {
+					t.Fatalf("unexpected fixed model attempts: %v", calls)
+				}
+			},
+		)
+	}
+}
+
 func TestCopilotHomeCannotBorrowLocalCatalog(t *testing.T) {
 	a := copilotTestAuth(t)
 	registerCopilotTestModels(t, a, CopilotPresetModels(a)...)
@@ -435,16 +526,19 @@ func TestCopilotStreamCommitsContinuationOnlyAfterDelivery(t *testing.T) {
 	a := copilotTestAuth(t)
 	registerCopilotTestModels(t, a, CopilotPresetModels(a)...)
 	exec := NewCopilotExecutor(nil)
-	contextWithIdentity := usage.WithAPIKeyIdentity(t.Context(), "test-caller-identity")
+	usageCtx, records := xaiOutcomeContext(t)
+	contextWithIdentity := usage.WithAPIKeyIdentity(usageCtx, "test-caller-identity")
 	ctx := cliproxyexecutor.WithStreamDeliveryAcknowledgement(contextWithIdentity)
 	ctx = util.WithRoundTripper(
 		ctx, copilotTestTransport(
 			func(req *http.Request) (*http.Response, error) {
 				return copilotTestResponse(
 					req,
-					"data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_fixture\","+
-						"\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":3,\"output_tokens\":4}}}"+
-						"\n\n",
+					`data: {"type":"response.output_item.done","output_index":0,"item":{"id":"msg_fixture",`+
+						`"type":"message","role":"assistant","content":[{"type":"output_text",`+
+						`"text":"hello"}]}}`+"\n\n"+
+						`data: {"type":"response.completed","response":{"id":"resp_fixture","status":"completed",`+
+						`"output":[],"usage":{"input_tokens":3,"output_tokens":4}}}`+"\n\n",
 				), nil
 			},
 		),
@@ -456,9 +550,9 @@ func TestCopilotStreamCommitsContinuationOnlyAfterDelivery(t *testing.T) {
 	req := cliproxyexecutor.Request{
 		Model: "gpt-6.2-sol", Payload: []byte(`{"store":true,"input":[{"role":"user","content":"hello"}]}`),
 	}
-	next := cliproxyexecutor.Request{
-		Model:   req.Model,
-		Payload: []byte(`{"previous_response_id":"resp_fixture","input":[{"role":"user","content":"follow-up"}]}`),
+	next := []cliproxyexecutor.Request{
+		{Model: req.Model, Payload: []byte(`{"previous_response_id":"resp_fixture","input":"follow-up"}`)},
+		{Model: req.Model, Payload: []byte(`{"input":[{"type":"item_reference","id":"msg_fixture"}]}`)},
 	}
 	for _, deliveryErr := range []error{errors.New("client disconnected"), nil} {
 		result, err := exec.ExecuteStream(ctx, a, req, opts)
@@ -477,18 +571,245 @@ func TestCopilotStreamCommitsContinuationOnlyAfterDelivery(t *testing.T) {
 		if ack == nil {
 			t.Fatal("stream did not offer a terminal delivery acknowledgement")
 		}
-		if _, err = exec.prepare(ctx, a, next, opts, false, false); err == nil {
-			t.Fatal("unacknowledged response was eligible for continuation")
+		for _, followup := range next {
+			if _, err = exec.prepare(ctx, a, followup, opts, false, false); err == nil {
+				t.Fatal("unacknowledged response was eligible for continuation")
+			}
 		}
 		ack(deliveryErr)
 		ack(nil)
-		if _, err = exec.prepare(ctx, a, next, opts, false, false); (err != nil) != (deliveryErr != nil) {
-			t.Fatalf("unexpected result after delivery: %v", err)
+		for _, followup := range next {
+			if _, err = exec.prepare(ctx, a, followup, opts, false, false); (err != nil) != (deliveryErr != nil) {
+				t.Fatalf("unexpected result after delivery: %v", err)
+			}
+		}
+	}
+	published := records()
+	if len(published) != 2 {
+		t.Fatalf("expected one usage record per terminal acknowledgement, got %+v", published)
+	}
+	for i, record := range published {
+		failed := i == 0
+		if record.Failed != failed || record.Completed == failed || record.Detail.TotalTokens != 7 ||
+			failed && record.Fail.Body != "client disconnected" {
+			t.Fatalf("usage did not retain token counts and transport outcome: %+v", record)
 		}
 	}
 	other := usage.WithAPIKeyIdentity(ctx, "different-test-caller")
-	if _, err := exec.prepare(other, a, next, opts, false, false); err == nil {
-		t.Fatal("another caller reused the first caller's upstream response")
+	for _, followup := range next {
+		if _, err := exec.prepare(other, a, followup, opts, false, false); err == nil {
+			t.Fatal("another caller reused the first caller's upstream response")
+		}
+	}
+}
+
+type copilotFinalFlushWriter struct {
+	*httptest.ResponseRecorder
+	terminalFlushes int
+	finalError      error
+}
+
+func (w *copilotFinalFlushWriter) FlushError() error {
+	if strings.Contains(w.Body.String(), `"type":"response.completed"`) {
+		w.terminalFlushes++
+		if w.terminalFlushes == 2 && w.finalError != nil {
+			return w.finalError
+		}
+	}
+	w.ResponseRecorder.Flush()
+	return nil
+}
+
+func TestCopilotResponsesUsageFollowsFinalHTTPFlush(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		flushErr error
+	}{
+		{name: "delivered"},
+		{name: "final flush failed", flushErr: errors.New("fixture final flush failed")},
+	} {
+		t.Run(
+			tc.name, func(t *testing.T) {
+				ctx, records := xaiOutcomeContext(t)
+				ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+				defer cancel()
+				auth := copilotTestAuth(t)
+				registerCopilotTestModels(t, auth, CopilotPresetModels(auth)...)
+				manager := cliproxyauth.NewManager(nil, nil, nil)
+				manager.SetHomeClientProvider(func() cliproxyauth.HomeClient { return nil })
+				manager.RegisterExecutor(NewCopilotExecutor(nil))
+				calls := 0
+				manager.SetRoundTripperProvider(
+					proxyTestRoundTripper(
+						func(req *http.Request) (*http.Response, error) {
+							calls++
+							const terminal = `data: {"type":"response.completed","response":{"id":"resp_fixture",` +
+								`"status":"completed","output":[],` +
+								`"usage":{"input_tokens":3,"output_tokens":4}}}` + "\n\n"
+							return copilotTestResponse(req, terminal), nil
+						},
+					),
+				)
+				if _, err := manager.Register(ctx, auth); err != nil {
+					t.Fatal(err)
+				}
+				base := handlers.NewBaseAPIHandlers(nil, manager)
+				base.UsageManager = usage.ManagerFromContext(ctx)
+				recorder := &copilotFinalFlushWriter{ResponseRecorder: httptest.NewRecorder(), finalError: tc.flushErr}
+				c, _ := gin.CreateTestContext(recorder)
+				const body = `{"model":"gpt-6.2-sol","input":"fixture","stream":true}`
+				c.Request = httptest.NewRequest(
+					http.MethodPost, "/v1/responses", strings.NewReader(body),
+				).WithContext(ctx)
+				streamCtx, cancelDelivery := context.WithCancelCause(util.WithGinContext(ctx, c))
+				defer cancelDelivery(nil)
+				data, _, errs := base.ExecuteStreamChunksWithAuthManager(
+					streamCtx, string(translator.FormatOpenAIResponse), "gpt-6.2-sol", []byte(body), "",
+				)
+				base.ForwardStreamChunks(
+					c, c.Writer, cancelDelivery, data, errs, handlers.StreamChunkForwardOptions{
+						RequireTerminal: true,
+						WriteChunk:      func(chunk []byte) error { return handlers.WriteStreamBytes(c.Writer, chunk) },
+					},
+				)
+				if recorder.terminalFlushes != 2 || calls != 1 {
+					t.Fatalf(
+						"expected one upstream attempt and a final transport flush: calls=%d flushes=%d response=%s",
+						calls, recorder.terminalFlushes, recorder.Body,
+					)
+				}
+				published := records()
+				failed := tc.flushErr != nil
+				if len(published) != 1 || published[0].Failed != failed || published[0].Completed == failed ||
+					published[0].Detail.TotalTokens != 7 || failed && published[0].Fail.Body != tc.flushErr.Error() {
+					t.Fatalf("usage did not reflect the final HTTP flush: %+v", published)
+				}
+			},
+		)
+	}
+}
+
+func TestCopilotStoredItemReferenceOwnership(t *testing.T) {
+	a := copilotTestAuth(t)
+	other := a.Clone()
+	other.ID += "-second"
+	registerCopilotTestModels(t, a, CopilotPresetModels(a)...)
+	registerCopilotTestModels(t, other, CopilotPresetModels(other)...)
+	exec := NewCopilotExecutor(nil)
+	const model = "gpt-6.2-sol"
+	opts := cliproxyexecutor.Options{
+		SourceFormat: translator.FormatOpenAIResponse,
+		Metadata:     map[string]any{cliproxyexecutor.ExecutionSessionMetadataKey: "fixture-session"},
+	}
+	calls := 0
+	ctx := util.WithRoundTripper(
+		t.Context(), copilotTestTransport(
+			func(req *http.Request) (*http.Response, error) {
+				body, err := io.ReadAll(req.Body)
+				if err != nil {
+					return nil, err
+				}
+				calls++
+				if req.URL.Path != copilot.ResponsesEndpoint || gjson.GetBytes(body, "model").Str != model {
+					t.Fatalf("unexpected model route %s %s", req.URL.Path, gjson.GetBytes(body, "model"))
+				}
+				if calls == 4 && (gjson.GetBytes(body, "input.0.type").Str != "item_reference" ||
+					gjson.GetBytes(body, "input.0.id").Str != "msg_fixture_1") {
+					t.Fatalf("owner's native item reference changed: %s", body)
+				}
+				return copilotTestResponse(
+					req, fmt.Sprintf(
+						`{"id":"resp_fixture_%d","status":"completed","output":[`+
+							`{"id":"msg_fixture_%d","type":"message","role":"assistant","content":[`+
+							`{"type":"output_text","text":"fixture"}]}]}`, calls, calls,
+					),
+				), nil
+			},
+		),
+	)
+	caller := usage.WithAPIKeyIdentity(ctx, "fixture-owner")
+	for _, store := range []bool{true, true, false} {
+		req := cliproxyexecutor.Request{
+			Model:   "copilot/" + model,
+			Payload: fmt.Appendf(nil, `{"input":"initial turn","store":%t}`, store),
+		}
+		if _, err := exec.Execute(caller, a, req, opts); err != nil {
+			t.Fatal(err)
+		}
+	}
+	followup := func(id string) cliproxyexecutor.Request {
+		return cliproxyexecutor.Request{
+			Model:   model,
+			Payload: fmt.Appendf(nil, `{"input":[{"type":"item_reference","id":%q}]}`, id),
+		}
+	}
+	if _, err := exec.Execute(caller, a, followup("msg_fixture_1"), opts); err != nil || calls != 4 {
+		t.Fatalf("stored item failed after intervening turns: calls=%d, err=%v", calls, err)
+	}
+	newGeneration := a.Clone()
+	newGeneration.Generation++
+	otherSession := opts
+	otherSession.Metadata = map[string]any{cliproxyexecutor.ExecutionSessionMetadataKey: "second-session"}
+	for _, tc := range []struct {
+		name, item string
+		ctx        context.Context
+		auth       *cliproxyauth.Auth
+		opts       cliproxyexecutor.Options
+	}{
+		{"different account", "msg_fixture_1", caller, other, opts},
+		{"different credential generation", "msg_fixture_1", caller, newGeneration, opts},
+		{"different caller", "msg_fixture_1", usage.WithAPIKeyIdentity(ctx, "second-caller"), a, opts},
+		{"missing caller", "msg_fixture_1", ctx, a, opts},
+		{"different session", "msg_fixture_1", caller, a, otherSession},
+		{"not stored", "msg_fixture_3", caller, a, opts},
+		{"missing item ID", "", caller, a, opts},
+	} {
+		t.Run(
+			tc.name, func(t *testing.T) {
+				_, err := exec.Execute(tc.ctx, tc.auth, followup(tc.item), tc.opts)
+				if typed, ok := errors.AsType[statusErr](err); !ok || !typed.IsRequestScoped() ||
+					typed.code != http.StatusBadRequest || calls != 4 {
+					t.Fatalf("expected local continuation rejection: calls=%d, err=%v", calls, err)
+				}
+			},
+		)
+	}
+}
+
+func TestCopilotStoredItemReferenceExpiryDoesNotMove(t *testing.T) {
+	var cache copilotReplayCache
+	key := [32]byte{1}
+	now := time.Now()
+	cache.save(
+		key, copilotReplayTurn{
+			started: now.Add(-time.Minute), storedItems: []copilotStoredItem{
+				{id: "expired", expiresAt: now.Add(-time.Second)},
+				{id: "active", expiresAt: now.Add(time.Minute)},
+			},
+		},
+	)
+	cache.save(key, copilotReplayTurn{started: now, responseID: "fresh"})
+	turn := cache.load(key)
+	if len(turn.storedItems) != 1 || turn.storedItems[0].id != "active" ||
+		!turn.storedItems[0].expiresAt.Equal(now.Add(time.Minute)) {
+		t.Fatalf("a later response changed item expiry: %+v", turn.storedItems)
+	}
+}
+
+func TestCopilotResponsesRejectsAmbiguousContinuationFields(t *testing.T) {
+	for _, body := range []string{
+		`{"input":[],"input":[]}`,
+		`{"input":[{"type":"message","type":"message"}]}`,
+		`{"input":[{"type":"item_reference","id":"fixture","id":"fixture"}]}`,
+		`{"Input":"fixture"}`,
+	} {
+		if err := copilotValidateContinuation(
+			[]byte(body), translator.FormatOpenAIResponse,
+			copilotReplayTurn{},
+		); err == nil ||
+			!strings.Contains(err.Error(), "ambiguous Responses") {
+			t.Fatalf("expected ambiguous request fields to be rejected: %s, %v", body, err)
+		}
 	}
 }
 
@@ -681,6 +1002,90 @@ func TestCopilotStreamRetainsObservedUsageOnFailure(t *testing.T) {
 					record.Detail.TotalTokens != 12 || record.ResponseModel != "gpt-6.2-sol" {
 					t.Fatalf("stream usage was lost or attributed to the wrong model: %+v", record)
 				}
+			},
+		)
+	}
+}
+
+func TestCopilotStreamCancellationUsage(t *testing.T) {
+	for _, tc := range []struct {
+		name, event        string
+		delivered, tracked bool
+	}{
+		{"blocked partial frame", "response.in_progress", false, false},
+		{"blocked terminal frame", "response.completed", false, false},
+		{"delivered terminal frame", "response.completed", true, false},
+		{"canceled before transport acknowledgement", "response.completed", true, true},
+	} {
+		t.Run(
+			tc.name, func(t *testing.T) {
+				synctest.Test(
+					t, func(t *testing.T) {
+						a := copilotTestAuth(t)
+						registerCopilotTestModels(t, a, CopilotPresetModels(a)...)
+						parent, records := xaiOutcomeContext(t)
+						ctx, cancel := context.WithCancelCause(parent)
+						defer cancel(nil)
+						if tc.tracked {
+							ctx = cliproxyexecutor.WithStreamDeliveryAcknowledgement(ctx)
+						}
+						ctx = util.WithRoundTripper(
+							ctx, copilotTestTransport(
+								func(req *http.Request) (*http.Response, error) {
+									body := fmt.Sprintf(
+										"data: {\"type\":%q,\"response\":{\"model\":\"gpt-6.2-sol\",\"output\":[],"+
+											`"usage":{"input_tokens":7,"output_tokens":5,"total_tokens":12}}}`+"\n\n",
+										tc.event,
+									)
+									return copilotTestResponse(req, body), nil
+								},
+							),
+						)
+						req := cliproxyexecutor.Request{Model: "gpt-6.2-sol", Payload: []byte(`{"input":"fixture"}`)}
+						stream, err := NewCopilotExecutor(nil).ExecuteStream(
+							ctx, a, req,
+							cliproxyexecutor.Options{SourceFormat: translator.FormatOpenAIResponse},
+						)
+						if err != nil {
+							t.Fatal(err)
+						}
+						synctest.Wait()
+						if tc.delivered {
+							chunk, ok := <-stream.Chunks
+							if !ok || chunk.Err != nil || !strings.Contains(string(chunk.Payload), tc.event) {
+								t.Fatalf("terminal frame not delivered: %+v", chunk)
+							}
+						}
+						var acknowledge func(error)
+						if tc.tracked {
+							chunk, ok := <-stream.Chunks
+							if !ok || !chunk.Terminal || chunk.Acknowledge == nil {
+								t.Fatalf(
+									"no transport acknowledgement for a response without reusable items: %+v", chunk,
+								)
+							}
+							acknowledge = chunk.Acknowledge
+						}
+						const reason = "fixture client disconnected"
+						cancel(errors.New(reason))
+						synctest.Wait()
+						if chunk, ok := <-stream.Chunks; ok {
+							t.Fatalf("unexpected chunk after cancellation: %+v", chunk)
+						}
+						if acknowledge != nil {
+							acknowledge(nil)
+						}
+						observed := records()
+						wantFailed := !tc.delivered || tc.tracked
+						if len(observed) != 1 || observed[0].Failed != wantFailed ||
+							observed[0].Completed == wantFailed ||
+							observed[0].Detail.InputTokens != 7 || observed[0].Detail.OutputTokens != 5 ||
+							observed[0].Detail.TotalTokens != 12 || tc.tracked && observed[0].Fail.Body != reason ||
+							!tc.delivered && observed[0].Fail.StatusCode != clienterror.StatusClientClosedRequest {
+							t.Fatalf("unexpected cancellation usage: %+v", observed)
+						}
+					},
+				)
 			},
 		)
 	}

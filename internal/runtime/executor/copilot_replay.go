@@ -23,9 +23,10 @@ import (
 )
 
 const (
-	copilotReplayCapacity = 128
-	copilotReplaySize     = 256 << 10
-	copilotReplayTTL      = 20 * time.Minute
+	copilotReplayCapacity     = 128
+	copilotReplaySize         = 256 << 10
+	copilotReplayTTL          = 20 * time.Minute
+	copilotStoredItemCapacity = 128
 )
 
 type copilotReplayCache struct {
@@ -34,13 +35,37 @@ type copilotReplayCache struct {
 }
 
 type copilotReplayTurn struct {
-	responseID string
-	started    time.Time
-	prefix     [32]byte
-	prefixLen  int
-	visible    [32]byte
-	visibleLen int
-	items      []json.RawMessage
+	responseID  string
+	started     time.Time
+	prefix      [32]byte
+	prefixLen   int
+	visible     [32]byte
+	visibleLen  int
+	items       []json.RawMessage
+	storedItems []copilotStoredItem
+}
+
+type copilotStoredItem struct {
+	id        string
+	expiresAt time.Time
+}
+
+func (t copilotReplayTurn) empty() bool {
+	return t.responseID == "" && len(t.items) == 0 && len(t.storedItems) == 0
+}
+
+func (p copilotPrepared) storesNativeResponse() bool {
+	return p.upstream == translator.FormatOpenAIResponse && p.downstream == p.upstream &&
+		gjson.GetBytes(p.body, "store").Type == gjson.True
+}
+
+func appendCopilotStoredItem(refs []copilotStoredItem, ref copilotStoredItem) []copilotStoredItem {
+	if len(refs) >= copilotStoredItemCapacity || ref.id == "" || len(ref.id) > 256 ||
+		slices.ContainsFunc(refs, func(saved copilotStoredItem) bool { return saved.id == ref.id }) {
+		return refs
+	}
+	ref.id = strings.Clone(ref.id)
+	return append(refs, ref)
 }
 
 func copilotReplayKey(
@@ -86,14 +111,27 @@ func (c *copilotReplayCache) load(key [32]byte) copilotReplayTurn {
 }
 
 func (c *copilotReplayCache) save(key [32]byte, entry copilotReplayTurn) {
-	if key == [32]byte{} || entry.responseID == "" && len(entry.items) == 0 ||
-		!time.Now().Before(entry.started.Add(copilotReplayTTL)) {
+	now := time.Now()
+	if key == [32]byte{} || entry.empty() || !now.Before(entry.started.Add(copilotReplayTTL)) {
 		return
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if current := c.entries[key]; current.started.After(entry.started) {
+	current := c.entries[key]
+	if current.started.After(entry.started) {
 		return
+	}
+	if len(current.storedItems) > 0 {
+		refs := slices.Clone(entry.storedItems)
+		for _, ref := range current.storedItems {
+			if len(refs) == copilotStoredItemCapacity {
+				break
+			}
+			if now.Before(ref.expiresAt) {
+				refs = appendCopilotStoredItem(refs, ref)
+			}
+		}
+		entry.storedItems = refs
 	}
 	if c.entries == nil {
 		c.entries = make(map[[32]byte]copilotReplayTurn)
@@ -244,21 +282,72 @@ func copilotReplayPrefix(body []byte, format translator.Format, items []json.Raw
 	return sha256.Sum256(fmt.Appendf(nil, "%x:%q:%q", prefix, system, instructions))
 }
 
+func copilotItemReference(item gjson.Result) bool {
+	return item.Get("type").Str == "item_reference"
+}
+
+func copilotUniqueContinuationFields(object gjson.Result, fields ...string) bool {
+	seen := make(map[string]bool, len(fields))
+	unique := true
+	object.ForEach(
+		func(key, _ gjson.Result) bool {
+			if field := strings.ToLower(key.Str); slices.Contains(fields, field) {
+				unique = key.Str == field && !seen[field]
+				seen[field] = true
+			}
+			return unique
+		},
+	)
+	return unique
+}
+
 func copilotValidateContinuation(body []byte, format translator.Format, turn copilotReplayTurn) error {
 	if format != translator.FormatOpenAIResponse {
 		return nil
 	}
-	if value := gjson.GetBytes(body, "conversation"); value.Exists() && value.Type != gjson.Null {
+	root := gjson.ParseBytes(body)
+	if !copilotUniqueContinuationFields(
+		root,
+		"model",
+		"input",
+		"stream",
+		"store",
+		"previous_response_id",
+		"conversation",
+	) {
+		return copilotRequestError(http.StatusBadRequest, "copilot: ambiguous Responses request fields")
+	}
+	if value := root.Get("conversation"); value.Exists() && value.Type != gjson.Null {
 		return copilotRequestError(
 			http.StatusBadRequest, "copilot: resend the full conversation instead of a conversation reference",
 		)
 	}
-	if previous := gjson.GetBytes(body, "previous_response_id"); previous.Exists() && previous.Type != gjson.Null &&
-		(previous.Type != gjson.String || previous.String() == "" || previous.String() != turn.responseID) {
+	if previous := root.Get("previous_response_id"); previous.Exists() && previous.Type != gjson.Null &&
+		(previous.Type != gjson.String || previous.Str == "" || previous.Str != turn.responseID) {
 		return copilotRequestError(
 			http.StatusBadRequest,
 			"copilot: previous response is unavailable for this account and session; resend the full conversation",
 		)
+	}
+	now := time.Now()
+	for _, item := range root.Get("input").Array() {
+		if item.IsObject() && !copilotUniqueContinuationFields(item, "type", "id") {
+			return copilotRequestError(http.StatusBadRequest, "copilot: ambiguous Responses input item fields")
+		}
+		if !copilotItemReference(item) {
+			continue
+		}
+		id := item.Get("id").Str
+		if !slices.ContainsFunc(
+			turn.storedItems, func(ref copilotStoredItem) bool {
+				return id == ref.id && now.Before(ref.expiresAt)
+			},
+		) {
+			return copilotRequestError(
+				http.StatusBadRequest,
+				"copilot: stored item is unavailable for this account and session; resend the full conversation",
+			)
+		}
 	}
 	return nil
 }
@@ -289,12 +378,22 @@ func buildCopilotReplayTurn(p copilotPrepared, response []byte) copilotReplayTur
 	var assistant []gjson.Result
 	switch p.upstream {
 	case translator.FormatOpenAIResponse:
-		if p.downstream == p.upstream && gjson.GetBytes(p.body, "store").Bool() {
-			if id := root.Get("id"); id.Type == gjson.String && len(id.Str) <= 256 {
-				turn.responseID = id.Str
+		assistant = root.Get("output").Array()
+		if p.storesNativeResponse() {
+			if id := root.Get("id").Str; len(id) <= 256 {
+				turn.responseID = strings.Clone(id)
+			}
+			expiresAt := p.started.Add(copilotReplayTTL)
+			for _, item := range assistant {
+				if len(turn.storedItems) == copilotStoredItemCapacity {
+					break
+				}
+				turn.storedItems = appendCopilotStoredItem(
+					turn.storedItems,
+					copilotStoredItem{item.Get("id").Str, expiresAt},
+				)
 			}
 		}
-		assistant = root.Get("output").Array()
 	case translator.FormatClaude:
 		if content := root.Get("content"); content.IsArray() {
 			message := append([]byte(`{"role":"assistant","content":`), []byte(content.Raw)...)

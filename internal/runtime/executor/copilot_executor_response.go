@@ -126,7 +126,11 @@ func (e *CopilotExecutor) readCopilotStream(
 			fail(errTranslate)
 			return false
 		}
-		return sendStreamPayloads(ctx, out, chunks)
+		if !sendStreamPayloads(ctx, out, chunks) {
+			fail(ctx.Err())
+			return false
+		}
+		return true
 	}
 	chatFinished, terminal := false, false
 	for scanner.Scan() {
@@ -218,36 +222,52 @@ func (e *CopilotExecutor) readCopilotStream(
 			return
 		}
 	}
-	if ctx.Err() != nil {
-		return
-	}
-	if detail, known := usage.Detail(); known {
-		reporter.publish(ctx, detail)
-	}
-	reporter.ensurePublished(ctx)
-	turn := capture.turn(p)
-	if turn.responseID == "" && len(turn.items) == 0 {
-		return
+	detail, known := usage.Detail()
+	complete := func(saveReplay bool) {
+		if saveReplay {
+			e.replay.save(p.replayKey, capture.turn(p))
+		}
+		completed := context.WithoutCancel(ctx)
+		if known {
+			reporter.publish(completed, detail)
+		} else {
+			reporter.ensurePublished(completed)
+		}
 	}
 	if !cliproxyexecutor.StreamDeliveryAcknowledgement(ctx) {
-		e.replay.save(p.replayKey, turn)
+		complete(ctx.Err() == nil)
 		return
 	}
+
+	// The transport outcome and token counts describe the same upstream attempt.
 	var once sync.Once
-	_ = sendStreamChunk(
+	acknowledge := func(errDelivery error) {
+		once.Do(
+			func() {
+				if errDelivery == nil {
+					errDelivery = context.Cause(ctx)
+				}
+				if errDelivery != nil {
+					reporter.publishFailureWithDetail(ctx, detail, errDelivery)
+					return
+				}
+				complete(true)
+			},
+		)
+	}
+	stopWatching := context.AfterFunc(ctx, func() { acknowledge(context.Cause(ctx)) })
+	if !sendStreamChunk(
 		ctx, out, cliproxyexecutor.StreamChunk{
 			Terminal: true,
 			Acknowledge: func(err error) {
-				once.Do(
-					func() {
-						if err == nil && ctx.Err() == nil {
-							e.replay.save(p.replayKey, turn)
-						}
-					},
-				)
+				stopWatching()
+				acknowledge(err)
 			},
 		},
-	)
+	) {
+		stopWatching()
+		acknowledge(context.Cause(ctx))
+	}
 }
 
 func copilotValidResponse(root gjson.Result, format translator.Format) bool {
