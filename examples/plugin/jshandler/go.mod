@@ -4,7 +4,7 @@ go 1.27.4
 
 require (
 	github.com/Pyrokine/CLIProxyAPI/v6 v6.10.9-aug.4
-	github.com/dop251/goja v0.0.0-20261124180248-00ef7861e082
+	github.com/dop251/goja v0.0.0-20261127213540-516d13cfa287
 	github.com/sirupsen/logrus v1.10.2
 	go.yaml.in/yaml/v4 v4.0.0
 	gopkg.in/yaml.v3 v3.0.1

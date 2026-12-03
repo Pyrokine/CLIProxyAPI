@@ -6,6 +6,6 @@
         "format:check": "prettier --ignore-path .prettierignore --check"
     },
     "devDependencies": {
-        "prettier": "3.9.5"
+        "prettier": "3.10.1"
     }
 }
