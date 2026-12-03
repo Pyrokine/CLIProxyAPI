@@ -1347,7 +1347,11 @@ func setClaudeReasoningUsage(out []byte, usage gjson.Result) []byte {
 
 func buildReverseMapFromClaudeOriginalShortToOriginal(original, translated []byte) map[string]string {
 	root := gjson.ParseBytes(original)
-	tools := newCodexClaudeTools(root)
+	var declarations []gjson.Result
+	if result := root.Get("tools"); result.IsArray() {
+		declarations = result.Array()
+	}
+	tools := newCodexClaudeTools(root, declarations)
 	if bytes.Contains(original, []byte("defer_loading")) || bytes.Contains(original, []byte("tool_addition")) ||
 		bytes.Contains(original, []byte(`\u`)) {
 		var pendingToolUseIDs []string

@@ -99,12 +99,15 @@ func convertClaudeRequestToCodexWithContext(
 	inputItems := translatorcommon.NewRawArrayItems(rootResult.Get("messages.#").Int())
 
 	toolsResult := rootResult.Get("tools")
-	toolResults := toolsResult.Array()
-	tools := newCodexClaudeTools(rootResult)
+	hasTools := toolsResult.IsArray()
+	var toolResults []gjson.Result
+	if hasTools {
+		toolResults = toolsResult.Array()
+	}
+	tools := newCodexClaudeTools(rootResult, toolResults)
 	if isClaudeCatalogSearch(tools.definitions[tools.forced]) {
 		return nil, &translatorcommon.UnsupportedPartError{Type: "Claude server tool search as tool_choice"}
 	}
-	hasTools := toolsResult.IsArray()
 	var hasAdditionalTools bool
 	additionalToolsItem := func(additions []gjson.Result) []byte {
 		hasAdditionalTools = true
@@ -442,7 +445,7 @@ func convertClaudeRequestToCodexWithContext(
 	if thinkingConfig := rootResult.Get("thinking"); thinkingConfig.Exists() && thinkingConfig.IsObject() {
 		switch thinkingConfig.Get("type").String() {
 		case "enabled":
-			if budgetTokens := thinkingConfig.Get("budget_tokens"); budgetTokens.Exists() {
+			if budgetTokens := thinkingConfig.Get("budget_tokens"); budgetTokens.Type == gjson.Number {
 				budget := int(budgetTokens.Int())
 				if effort, ok := thinking.ConvertBudgetToLevel(budget); ok && effort != "" {
 					reasoningEffort = effort
@@ -631,7 +634,7 @@ type codexClaudeTools struct {
 	forcedDeclaration gjson.Result
 }
 
-func newCodexClaudeTools(root gjson.Result) codexClaudeTools {
+func newCodexClaudeTools(root gjson.Result, declarations []gjson.Result) codexClaudeTools {
 	tools := codexClaudeTools{
 		definitions: make(map[string]gjson.Result),
 		exposed:     make(map[string]gjson.Result),
@@ -642,15 +645,13 @@ func newCodexClaudeTools(root gjson.Result) codexClaudeTools {
 	if root.Get("tool_choice.type").String() == "tool" {
 		tools.forced = root.Get("tool_choice.name").String()
 	}
-	if declarations := root.Get("tools"); declarations.IsArray() {
-		for _, tool := range declarations.Array() {
-			if name := tool.Get("name").String(); name != "" {
-				if _, exists := tools.definitions[name]; !exists || !isClaudeCatalogSearch(tool) {
-					tools.definitions[name] = tool
-				}
-				if isTopLevelClaudeTool(tool) {
-					tools.expose(name, tool)
-				}
+	for _, tool := range declarations {
+		if name := tool.Get("name").String(); name != "" {
+			if _, exists := tools.definitions[name]; !exists || !isClaudeCatalogSearch(tool) {
+				tools.definitions[name] = tool
+			}
+			if isTopLevelClaudeTool(tool) {
+				tools.expose(name, tool)
 			}
 		}
 	}

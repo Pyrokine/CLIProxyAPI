@@ -61,7 +61,12 @@ func convertGeminiRequestToCodexChecked(modelName string, inputRawJSON []byte, _
 		var names []string
 		toolArray := tools.Array()
 		for i := range toolArray {
-			fns := toolArray[i].Get("functionDeclarations")
+			fns := translatorcommon.GeminiField(
+				toolArray[i],
+				gjson.Result.IsArray,
+				"functionDeclarations",
+				"function_declarations",
+			)
 			if !fns.IsArray() {
 				continue
 			}
@@ -230,7 +235,12 @@ func convertGeminiRequestToCodexChecked(modelName string, inputRawJSON []byte, _
 		toolArray := tools.Array()
 		for i := range toolArray {
 			td := toolArray[i]
-			fns := td.Get("functionDeclarations")
+			fns := translatorcommon.GeminiField(
+				td,
+				gjson.Result.IsArray,
+				"functionDeclarations",
+				"function_declarations",
+			)
 			if !fns.IsArray() {
 				continue
 			}
@@ -251,10 +261,13 @@ func convertGeminiRequestToCodexChecked(modelName string, inputRawJSON []byte, _
 				if v := fn.Get("description"); v.Exists() {
 					tool, _ = sjson.SetBytes(tool, "description", v.String())
 				}
-				if prm := fn.Get("parameters"); prm.Exists() {
+				if prm := fn.Get("parameters"); prm.IsObject() {
 					cleaned := cleanGeminiCodexToolParameters(prm, true)
 					tool, _ = sjson.SetRawBytes(tool, "parameters", cleaned)
-				} else if prm = fn.Get("parametersJsonSchema"); prm.Exists() {
+				} else if prm = translatorcommon.GeminiField(
+					fn, gjson.Result.IsObject,
+					"parametersJsonSchema", "parameters_json_schema",
+				); prm.IsObject() {
 					cleaned := cleanGeminiCodexToolParameters(prm, false)
 					tool, _ = sjson.SetRawBytes(tool, "parameters", cleaned)
 				}
@@ -266,19 +279,16 @@ func convertGeminiRequestToCodexChecked(modelName string, inputRawJSON []byte, _
 
 	// Fixed flags aligning with Codex expectations
 	out, _ = sjson.SetBytes(out, "parallel_tool_calls", true)
-	config := root.Get("toolConfig.functionCallingConfig")
-	if names := config.Get("allowedFunctionNames").Array(); len(names) == 1 {
-		if mapped := shortMap[names[0].String()]; mapped != "" {
-			raw, _ := sjson.SetBytes([]byte(config.Raw), "allowedFunctionNames.0", mapped)
-			config = gjson.ParseBytes(raw)
-		}
-	}
-	out = setCodexToolChoiceFromGeminiToolConfig(out, config)
+	toolConfig := translatorcommon.GeminiField(root, gjson.Result.IsObject, "toolConfig", "tool_config")
+	config := translatorcommon.GeminiField(
+		toolConfig,
+		gjson.Result.IsObject,
+		"functionCallingConfig",
+		"function_calling_config",
+	)
+	out = setCodexToolChoiceFromGeminiToolConfig(out, config, shortMap)
 
-	genConfig := root.Get("generationConfig")
-	if !genConfig.Exists() {
-		genConfig = root.Get("generation_config")
-	}
+	genConfig := translatorcommon.GeminiField(root, gjson.Result.IsObject, "generationConfig", "generation_config")
 	if limit := translatorcommon.CodexOutputTokenLimit(
 		genConfig.Get("maxOutputTokens"), genConfig.Get("max_output_tokens"),
 		root.Get("maxOutputTokens"), root.Get("max_output_tokens"), root.Get("max_tokens"),
@@ -287,34 +297,16 @@ func convertGeminiRequestToCodexChecked(modelName string, inputRawJSON []byte, _
 	}
 
 	// The Python SDK can place thinking_level directly in generation_config.
-	effort := "medium"
-	level := genConfig.Get("thinkingLevel")
-	if !level.Exists() {
-		level = genConfig.Get("thinking_level")
+	effort := thinking.ExtractTranslatedReasoningEffort(rawJSON, "gemini")
+	if level := translatorcommon.GeminiField(
+		genConfig, func(v gjson.Result) bool {
+			return v.Type == gjson.String && strings.TrimSpace(v.String()) != ""
+		}, "thinkingLevel", "thinking_level",
+	); level.Exists() {
+		effort = strings.ToLower(strings.TrimSpace(level.String()))
 	}
-	if !level.Exists() {
-		thinkingConfig := genConfig.Get("thinkingConfig")
-		if !thinkingConfig.Exists() {
-			thinkingConfig = genConfig.Get("thinking_config")
-		}
-		level = thinkingConfig.Get("thinkingLevel")
-		if !level.Exists() {
-			level = thinkingConfig.Get("thinking_level")
-		}
-		if !level.Exists() {
-			budget := thinkingConfig.Get("thinkingBudget")
-			if !budget.Exists() {
-				budget = thinkingConfig.Get("thinking_budget")
-			}
-			if budget.Exists() {
-				if configured, ok := thinking.ConvertBudgetToLevel(int(budget.Int())); ok {
-					effort = configured
-				}
-			}
-		}
-	}
-	if configured := strings.ToLower(strings.TrimSpace(level.String())); configured != "" {
-		effort = configured
+	if effort == "" {
+		effort = "medium"
 	}
 	out, _ = sjson.SetBytes(out, "reasoning.effort", effort)
 	out, _ = sjson.SetBytes(out, "stream", true)
@@ -417,29 +409,43 @@ func geminiMediaPartToCodex(part gjson.Result) []byte {
 	return nil
 }
 
-func setCodexToolChoiceFromGeminiToolConfig(out []byte, functionCallingConfig gjson.Result) []byte {
-	if !functionCallingConfig.Exists() {
-		return out
-	}
-	mode := functionCallingConfig.Get("mode").String()
-	switch mode {
+func setCodexToolChoiceFromGeminiToolConfig(out []byte, config gjson.Result, shortNames map[string]string) []byte {
+	switch strings.ToUpper(strings.TrimSpace(config.Get("mode").String())) {
 	case "NONE":
 		out, _ = sjson.SetBytes(out, "tool_choice", "none")
 	case "AUTO":
-		current := gjson.GetBytes(out, "tool_choice")
-		if current.Type != gjson.String || current.String() != "auto" {
+		if current := gjson.GetBytes(out, "tool_choice"); current.Type != gjson.String || current.String() != "auto" {
 			out, _ = sjson.SetBytes(out, "tool_choice", "auto")
 		}
 	case "ANY":
-		allowedNames := functionCallingConfig.Get("allowedFunctionNames")
-		allowedNameItems := allowedNames.Array()
-		if allowedNames.IsArray() && len(allowedNameItems) == 1 {
-			choice := []byte(`{"type":"function","name":""}`)
-			name := translatorcommon.ShortenCodexToolName(allowedNameItems[0].String())
-			choice, _ = sjson.SetBytes(choice, "name", name)
-			out, _ = sjson.SetRawBytes(out, "tool_choice", choice)
-		} else {
+		names := translatorcommon.GeminiField(
+			config, gjson.Result.IsArray,
+			"allowedFunctionNames", "allowed_function_names",
+		).
+			Array()
+		if len(names) == 0 {
 			out, _ = sjson.SetBytes(out, "tool_choice", "required")
+			return out
+		}
+		var allowed []map[string]string
+		seen := make(map[string]bool, len(names))
+		for _, name := range names {
+			if mapped := shortNames[name.String()]; name.Type == gjson.String && mapped != "" && !seen[mapped] {
+				seen[mapped] = true
+				allowed = append(allowed, map[string]string{"type": "function", "name": mapped})
+			}
+		}
+		switch len(allowed) {
+		case 0:
+			out, _ = sjson.SetBytes(out, "tool_choice", "none")
+		case 1:
+			out, _ = sjson.SetBytes(out, "tool_choice", allowed[0])
+		default:
+			out, _ = sjson.SetBytes(
+				out,
+				"tool_choice",
+				map[string]any{"type": "allowed_tools", "mode": "required", "tools": allowed},
+			)
 		}
 	}
 	return out

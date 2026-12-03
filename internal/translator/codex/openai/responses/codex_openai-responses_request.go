@@ -287,7 +287,11 @@ func normalizeCodexBuiltinToolArray(rawJSON []byte, path string) []byte {
 			normalizedType := normalizeCodexBuiltinToolType(currentType)
 			if normalizedType != "" {
 				updated, err := sjson.SetBytes(item, "type", normalizedType)
-				if err == nil {
+				if err != nil {
+					log.WithError(err).Warnf(
+						"codex responses: could not normalize builtin tool at %s.%d.type", path, len(toolItems),
+					)
+				} else {
 					item = updated
 					changed = true
 					log.Debugf(
@@ -313,6 +317,7 @@ func normalizeCodexBuiltinToolArray(rawJSON []byte, path string) []byte {
 		translatorcommon.JoinRawArray(toolItems),
 	)
 	if err != nil {
+		log.WithError(err).Warnf("codex responses: could not write normalized builtin tools at %s", path)
 		return rawJSON
 	}
 	return updated
@@ -327,6 +332,7 @@ func normalizeCodexBuiltinToolAtPath(rawJSON []byte, path string) []byte {
 
 	updated, err := sjson.SetBytes(rawJSON, path, normalizedType)
 	if err != nil {
+		log.WithError(err).Warnf("codex responses: could not normalize builtin tool at %s", path)
 		return rawJSON
 	}
 

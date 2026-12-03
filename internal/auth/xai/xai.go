@@ -17,10 +17,13 @@ import (
 	"golang.org/x/sync/singleflight"
 )
 
+var configuredRefreshGroup singleflight.Group
+
 // Auth performs xAI OAuth discovery, token exchange, and refresh.
 type Auth struct {
 	httpClient      *http.Client
 	refreshGroup    singleflight.Group
+	configuredProxy *string
 	minPollInterval time.Duration
 	maxPollDuration time.Duration
 }
@@ -51,7 +54,7 @@ func NewXAIAuthWithProxyURL(cfg *config.Config, proxyURL string) *Auth {
 		}
 		return nil
 	}
-	return &Auth{httpClient: client}
+	return &Auth{httpClient: client, configuredProxy: &effectiveProxyURL}
 }
 
 // validateOAuthEndpoint validates an endpoint returned by xAI discovery.
@@ -463,11 +466,17 @@ func (a *Auth) RefreshTokens(ctx context.Context, refreshToken, tokenEndpoint st
 	if errContext := ctx.Err(); errContext != nil {
 		return nil, fmt.Errorf("xai token refresh: context cancelled: %w", errContext)
 	}
-	singleflightKey := refreshToken + "\x00" + validatedTokenEndpoint
+	key := refreshToken + "\x00" + validatedTokenEndpoint
+	group := &a.refreshGroup
+	if a.configuredProxy != nil {
+		// Only helpers configured for the same outbound route can share a token exchange.
+		key = fmt.Sprintf("%q:%s", *a.configuredProxy, key)
+		group = &configuredRefreshGroup
+	}
 	sharedCtx, cancelRefresh := context.WithTimeout(context.WithoutCancel(ctx), httpClientTimeout)
 	defer cancelRefresh()
-	result, errRefresh, _ := a.refreshGroup.Do(
-		singleflightKey, func() (any, error) {
+	result, errRefresh, _ := group.Do(
+		key, func() (any, error) {
 			return a.refreshTokensSingleFlight(sharedCtx, refreshToken, validatedTokenEndpoint)
 		},
 	)
@@ -478,7 +487,7 @@ func (a *Auth) RefreshTokens(ctx context.Context, refreshToken, tokenEndpoint st
 	if !ok || tokenData == nil {
 		return nil, fmt.Errorf("xai token refresh failed: invalid single-flight result")
 	}
-	return tokenData, nil
+	return new(*tokenData), nil
 }
 
 func (a *Auth) refreshTokensSingleFlight(ctx context.Context, refreshToken, tokenEndpoint string) (*TokenData, error) {

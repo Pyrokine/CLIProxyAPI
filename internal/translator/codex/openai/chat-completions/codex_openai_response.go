@@ -481,6 +481,36 @@ func ConvertCodexResponseToOpenAINonStream(
 ) []byte {
 	rootResult := gjson.ParseBytes(rawJSON)
 	responseType := rootResult.Get("type").String()
+	if responseType == "response.failed" || responseType == "error" {
+		failure := rootResult.Get("response.error")
+		if !failure.Exists() || failure.Type == gjson.Null {
+			failure = rootResult.Get("error")
+		}
+		message := failure.Get("message").String()
+		if failure.Type == gjson.String {
+			message = failure.String()
+		}
+		if strings.TrimSpace(message) == "" {
+			message = rootResult.Get("message").String()
+		}
+		if strings.TrimSpace(message) == "" {
+			message = "upstream response failed"
+		}
+		errorType := failure.Get("type").String()
+		if errorType == "" {
+			errorType = "server_error"
+		}
+		out, _ := sjson.SetBytes([]byte(`{"error":{}}`), "error.message", message)
+		out, _ = sjson.SetBytes(out, "error.type", errorType)
+		code := failure.Get("code")
+		if !code.Exists() || code.Type == gjson.Null {
+			code = rootResult.Get("code")
+		}
+		if code.Type == gjson.String && code.String() != "" {
+			out, _ = sjson.SetBytes(out, "error.code", code.String())
+		}
+		return out
+	}
 	if responseType != "response.completed" && responseType != "response.incomplete" {
 		return []byte{}
 	}

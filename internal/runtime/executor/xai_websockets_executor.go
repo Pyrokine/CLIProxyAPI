@@ -241,7 +241,7 @@ func (e *XAIWebsocketsExecutor) ExecuteStream(
 	var respHS *http.Response
 	var errDial error
 	if cliproxyexecutor.RequiredUpstreamWebsocket(ctx) {
-		conn = existingXAIWebsocketSessionConn(sess, authID, wsURL, credentialHash, owner.proxy)
+		conn = existingWebsocketSessionConn(sess, authID, wsURL, credentialHash, owner.proxy)
 		if conn != nil {
 			sess.connMu.Lock()
 			connCloser = sess.connCloser
@@ -891,27 +891,6 @@ func xaiWebsocketRequestLog(
 	return info
 }
 
-func existingXAIWebsocketSessionConn(
-	sess *codexWebsocketSession,
-	authID string,
-	wsURL string,
-	credentialSHA256 string,
-	proxyURL string,
-) *websocket.Conn {
-	if sess == nil {
-		return nil
-	}
-	sess.connMu.Lock()
-	conn := sess.conn
-	matches := conn != nil && sess.authID == authID && sess.wsURL == wsURL &&
-		sess.credentialSHA256 == credentialSHA256 && sess.proxyURL == proxyURL
-	sess.connMu.Unlock()
-	if !matches || sess.upstreamDisconnectError(conn) != nil {
-		return nil
-	}
-	return conn
-}
-
 func configureXAIWebsocketConn(sess *codexWebsocketSession, conn *websocket.Conn) {
 	if sess == nil || conn == nil {
 		return
@@ -1007,7 +986,7 @@ func (e *XAIWebsocketsExecutor) ensureUpstreamConn(
 	sess.connMu.Unlock()
 
 	if oldConn != nil {
-		logXAIWebsocketDisconnected(sess.sessionID, oldAuthID, oldURL, "replaced", nil)
+		logWebsocketDisconnected("xai", sess.sessionID, oldAuthID, oldURL, "replaced", nil)
 		if errClose := oldCloser.Close(); errClose != nil {
 			log.Errorf("xai websockets executor: close replaced websocket error: %v", errClose)
 		}
@@ -1045,24 +1024,7 @@ func (e *XAIWebsocketsExecutor) readSessionLoop(sess *codexWebsocketSession, con
 	for {
 		msgType, payload, errRead := conn.ReadMessage()
 		if errRead != nil {
-			sess.setUpstreamDisconnectError(conn, errRead)
-			idleOwner := sess.idleHomeOwner(conn)
-			invalidate := func() {
-				e.invalidateUpstreamConn(sess, conn, "upstream_disconnected", errRead)
-				if idleOwner != nil {
-					idleOwner.End("upstream_disconnected")
-				}
-			}
-			invalidated := false
-			if ch, done, ok := sess.activeForConn(conn); ok {
-				invalidated = sendTerminalWebsocketRead(
-					ch, done, codexWebsocketRead{conn: conn, err: errRead}, invalidate,
-				)
-				sess.clearActive(conn, ch)
-			}
-			if !invalidated {
-				invalidate()
-			}
+			sess.failRead("xai", conn, "upstream_disconnected", errRead)
 			return
 		}
 		if msgType == websocket.BinaryMessage {
@@ -1100,40 +1062,7 @@ func (e *XAIWebsocketsExecutor) invalidateUpstreamConn(
 	reason string,
 	err error,
 ) {
-	if sess == nil || conn == nil {
-		return
-	}
-	sess.connMu.Lock()
-	current := sess.conn
-	authID := sess.authID
-	wsURL := sess.wsURL
-	sessionID := sess.sessionID
-	if current == nil || current != conn {
-		sess.connMu.Unlock()
-		return
-	}
-	closer := sess.connCloser
-	var lifecycle cliproxyexecutor.ExecutionLifecycle
-	if sess.homeLifecycle == nil {
-		lifecycle = sess.lifecycle
-		sess.lifecycle = nil
-	}
-	sess.conn = nil
-	sess.connCloser = nil
-	sess.proxyURL = ""
-	if sess.readerConn == conn {
-		sess.readerConn = nil
-	}
-	sess.connMu.Unlock()
-
-	logXAIWebsocketDisconnected(sessionID, authID, wsURL, reason, err)
-	sess.notifyUpstreamDisconnect(err)
-	if errClose := closer.Close(); errClose != nil {
-		log.Errorf("xai websockets executor: close websocket error: %v", errClose)
-	}
-	if lifecycle != nil {
-		lifecycle.End(reason)
-	}
+	sess.invalidateConn("xai", conn, reason, err)
 }
 
 // UpstreamDisconnectChan 返回当前会话的首次上游断连通知
@@ -1223,7 +1152,7 @@ func (e *XAIWebsocketsExecutor) closeExecutionSession(sess *codexWebsocketSessio
 	if conn == nil {
 		return
 	}
-	logXAIWebsocketDisconnected(sessionID, authID, wsURL, reason, nil)
+	logWebsocketDisconnected("xai", sessionID, authID, wsURL, reason, nil)
 	if errClose := closer.Close(); errClose != nil {
 		log.Errorf("xai websockets executor: close websocket error: %v", errClose)
 	}
@@ -1827,24 +1756,6 @@ func logXAIWebsocketConnected(sessionID string, authID string, wsURL string) {
 	log.Infof(
 		"xai websockets: upstream connected session=%s auth=%s url=%s", strings.TrimSpace(sessionID),
 		strings.TrimSpace(authID), strings.TrimSpace(wsURL),
-	)
-}
-
-func logXAIWebsocketDisconnected(sessionID string, authID string, wsURL string, reason string, err error) {
-	if err != nil {
-		log.Infof(
-			"xai websockets: upstream disconnected session=%s auth=%s url=%s reason=%s err=%v",
-			strings.TrimSpace(sessionID), strings.TrimSpace(authID), strings.TrimSpace(wsURL),
-			strings.TrimSpace(reason), err,
-		)
-		return
-	}
-	log.Infof(
-		"xai websockets: upstream disconnected session=%s auth=%s url=%s reason=%s",
-		strings.TrimSpace(sessionID),
-		strings.TrimSpace(authID),
-		strings.TrimSpace(wsURL),
-		strings.TrimSpace(reason),
 	)
 }
 

@@ -362,27 +362,34 @@ func TestCodexChatToolSnapshotsAcrossTransports(t *testing.T) {
 							)
 							switch completion {
 							case "arguments done":
-								events = append(events, fmt.Sprintf(
-									`{"type":%q,"item_id":"item-fixture","output_index":0,%q:%q}`,
-									event+".done", field, snapshot,
-								))
+								events = append(
+									events, fmt.Sprintf(
+										`{"type":%q,"item_id":"item-fixture","output_index":0,%q:%q}`,
+										event+".done", field, snapshot,
+									),
+								)
 								if conflict {
 									break
 								}
 								fallthrough
 							case "item done":
-								events = append(events, `{"type":"response.output_item.done","output_index":0,"item":`+item+`}`)
+								events = append(
+									events, `{"type":"response.output_item.done","output_index":0,"item":`+item+`}`,
+								)
 							}
 							// 冲突用例只发送到预期触发断开的事件
 							if !conflict || completion == "terminal" {
-								events = append(events,
+								events = append(
+									events,
 									`{"type":"response.completed","response":{"id":"response-fixture",`+
 										`"status":"completed","output":[`+item+`]}}`,
 								)
 							}
 							serve := func(w http.ResponseWriter, r *http.Request) error {
 								if transport == "WebSocket" {
-									upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+									upgrader := websocket.Upgrader{
+										CheckOrigin: func(*http.Request) bool { return true },
+									}
 									conn, err := upgrader.Upgrade(w, r, nil)
 									if err != nil {
 										return fmt.Errorf("upgrade: %w", err)
@@ -410,9 +417,13 @@ func TestCodexChatToolSnapshotsAcrossTransports(t *testing.T) {
 								return nil
 							}
 							fixtureDone := make(chan error, 1)
-							server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-								fixtureDone <- serve(w, r)
-							}))
+							server := httptest.NewServer(
+								http.HandlerFunc(
+									func(w http.ResponseWriter, r *http.Request) {
+										fixtureDone <- serve(w, r)
+									},
+								),
+							)
 							defer server.Close()
 							cfg := &config.Config{DisableImageGeneration: config.DisableImageGenerationAll}
 							execute := newCodexExecutor(cfg).ExecuteStream
@@ -471,7 +482,9 @@ func TestCodexChatToolSnapshotsAcrossTransports(t *testing.T) {
 							}
 							if conflict {
 								if streamError == nil || statusErrCode(streamError) != http.StatusBadGateway ||
-									!strings.Contains(streamError.Error(), "conflicts with delivered input") || finish != "" {
+									!strings.Contains(
+										streamError.Error(), "conflicts with delivered input",
+									) || finish != "" {
 									t.Fatalf("冲突快照未终止交付：error=%v finish=%q", streamError, finish)
 								}
 							} else {

@@ -410,6 +410,18 @@ func TestCodexErrorEnvelopeConsumers(t *testing.T) {
 		},
 		{"legacy missing details", `{"type":"response.failed","sequence_number":23,"response":{}}`, 502, nil},
 		{
+			name: "legacy failed terminal", status: http.StatusForbidden,
+			payload: `{"type":"response.done","sequence_number":24,"headers":{"X-Request-Id":"synthetic-envelope"},` +
+				`"response":{"status":"failed","error":{"type":"permission_error","code":"forbidden",` +
+				`"message":"synthetic legacy rejection","cause":{"id":"fixture"}}}}`,
+		},
+		{
+			name: "inferred connection limit", status: http.StatusTooManyRequests, retry: &immediate,
+			payload: `{"type":"error","body":{"error":{"code":"websocket_connection_limit_reached",` +
+				`"type":"server_error","message":"too many websocket connections"}},` +
+				`"headers":{"Retry-After":"1","X-Request-Id":"synthetic-envelope"}}`,
+		},
+		{
 			name: "original connection limit", status: http.StatusTooManyRequests, retry: &immediate,
 			payload: `{"type":"error","status":429,"error":{"code":"websocket_connection_limit_reached",` +
 				`"message":"too many websockets"},` +
@@ -523,8 +535,11 @@ func TestCodexErrorEnvelopeConsumers(t *testing.T) {
 							transport == "websocket",
 							stream,
 						)
+						wantEnvelope := strings.Replace(
+							fixture.payload, `"type":"response.done"`, `"type":"response.failed"`, 1,
+						)
 						assertCodexConsumerError(
-							t, err, fixture.payload, fixture.status, fixture.retry, capacity, outputSeen,
+							t, err, wantEnvelope, fixture.status, fixture.retry, capacity, outputSeen,
 						)
 						if attempts.Load() != 1 {
 							t.Errorf("generation attempts=%d, want one", attempts.Load())
@@ -552,6 +567,127 @@ func TestCodexErrorEnvelopeConsumers(t *testing.T) {
 					},
 				)
 			}
+		}
+	}
+}
+
+func TestCodexBillingFailureAfterStreamAnnouncements(t *testing.T) {
+	const failure = `{"type":"response.failed","response":{"error":{"code":"credit_balance_exhausted",` +
+		`"message":"synthetic billing rejection"}}}`
+	for _, tc := range []struct {
+		name       string
+		events     []string
+		wantOutput bool
+	}{
+		{
+			name: "empty announcements", events: []string{
+				`{"type":"response.created","response":{"id":"fixture"}}`,
+				`{"type":"response.output_item.added","item":{"type":"message","content":[]}}`,
+				`{"type":"response.output_item.added","item":{"type":"reasoning","summary":[]}}`,
+				`{"type":"response.output_item.added","item":{"type":"function_call","arguments":""}}`,
+				`{"type":"response.content_part.added","part":{"type":"output_text","text":""}}`,
+				`{"type":"response.reasoning_summary_part.added","part":{"type":"summary_text","text":""}}`,
+			},
+		},
+		{
+			name: "embedded output", events: []string{
+				`{"type":"response.content_part.added","part":{"type":"output_text","text":"fixture"}}`,
+			}, wantOutput: true,
+		},
+		{
+			name: "output delta", events: []string{
+				`{"type":"response.output_text.delta","delta":"fixture"}`,
+			}, wantOutput: true,
+		},
+		{
+			name: "hosted tool started", events: []string{
+				`{"type":"response.output_item.added","item":{"type":"web_search_call","status":"in_progress"}}`,
+			}, wantOutput: true,
+		},
+	} {
+		for _, transport := range []string{"http", "websocket", "native websocket"} {
+			t.Run(
+				tc.name+"/"+transport, func(t *testing.T) {
+					ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+					defer cancel()
+					ctx = home.WithClientScope(ctx, home.ClientScope{ID: t.Name(), Enabled: false})
+					cfg := &config.Config{DisableImageGeneration: config.DisableImageGenerationAll}
+					execute := newCodexExecutor(cfg).ExecuteStream
+					auth := runtimeCodexAuth("https://codex-prelude.invalid")
+					events := append(tc.events, failure)
+					if transport == "http" {
+						ctx = util.WithRoundTripper(
+							ctx, proxyTestRoundTripper(
+								func(r *http.Request) (*http.Response, error) {
+									wire := "data: " + strings.Join(events, "\n\ndata: ") + "\n\n"
+									return &http.Response{
+										StatusCode: http.StatusOK, Request: r,
+										Body:   io.NopCloser(strings.NewReader(wire)),
+										Header: http.Header{"Content-Type": {"text/event-stream"}},
+									}, nil
+								},
+							),
+						)
+					} else {
+						server := httptest.NewServer(
+							http.HandlerFunc(
+								func(w http.ResponseWriter, r *http.Request) {
+									peer, err := (&websocket.Upgrader{}).Upgrade(w, r, nil)
+									if err != nil {
+										t.Error(err)
+										return
+									}
+									defer func() { _ = peer.Close() }()
+									if _, _, err = peer.ReadMessage(); err != nil {
+										t.Error(err)
+										return
+									}
+									for _, event := range events {
+										if err := peer.WriteMessage(websocket.TextMessage, []byte(event)); err != nil {
+											t.Error(err)
+											return
+										}
+									}
+								},
+							),
+						)
+						defer server.Close()
+						auth = runtimeCodexAuth(server.URL)
+						execute = newCodexWebsocketsExecutor(cfg).ExecuteStream
+						if transport == "native websocket" {
+							ctx = core.WithDownstreamWebsocket(ctx)
+						}
+					}
+					stream, err := execute(
+						ctx, auth, core.Request{
+							Model: "gpt-5.5", Payload: []byte(`{"model":"gpt-5.5","input":"hello"}`),
+						}, core.Options{SourceFormat: translator.FormatCodex, Stream: true},
+					)
+					if err != nil {
+						t.Fatal(err)
+					}
+					output := false
+					for chunk := range stream.Chunks {
+						output = output || len(chunk.Payload) > 0
+						if chunk.Err != nil {
+							err = chunk.Err
+						}
+					}
+					wantRetry := core.RetryDirectiveNextAuth
+					if tc.wantOutput {
+						wantRetry = core.RetryDirectiveNoRetry
+					}
+					var typed core.ExecutionDispositionError
+					if output != tc.wantOutput || statusErrCode(err) != http.StatusTooManyRequests ||
+						!errors.As(err, &typed) || typed.ExecutionDisposition().RetryDirective != wantRetry ||
+						typed.ExecutionDisposition().EffectScope != core.StateEffectScopeCredential {
+						t.Fatalf(
+							"output = %t, error = %v, want output %t and retry %v", output, err, tc.wantOutput,
+							wantRetry,
+						)
+					}
+				},
+			)
 		}
 	}
 }

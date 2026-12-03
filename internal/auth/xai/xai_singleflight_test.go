@@ -9,6 +9,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -16,6 +17,65 @@ type xaiRoundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f xaiRoundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
 	return f(req)
+}
+
+func TestConfiguredRefreshSharesOnlyTheSameOutboundRoute(t *testing.T) {
+	const tokenResponse = `{"access_token":"sample-access","refresh_token":"sample-rotated","expires_in":3600}`
+	for _, tc := range []struct {
+		name, proxy string
+		wantCalls   int
+	}{
+		{name: "same proxy", proxy: "http://fixture-one.invalid:8080", wantCalls: 1},
+		{name: "other proxy", proxy: "http://fixture-two.invalid:8080", wantCalls: 2},
+	} {
+		t.Run(
+			tc.name, func(t *testing.T) {
+				synctest.Test(
+					t, func(t *testing.T) {
+						var calls atomic.Int32
+						release := make(chan struct{})
+						fakeTransport := xaiRoundTripFunc(
+							func(req *http.Request) (*http.Response, error) {
+								calls.Add(1)
+								<-release
+								return &http.Response{
+									StatusCode: http.StatusOK, Request: req,
+									Body: io.NopCloser(strings.NewReader(tokenResponse)),
+								}, nil
+							},
+						)
+						first := NewXAIAuthWithProxyURL(nil, "http://fixture-one.invalid:8080")
+						second := NewXAIAuthWithProxyURL(nil, tc.proxy)
+						first.httpClient.Transport = fakeTransport
+						second.httpClient.Transport = fakeTransport
+						var results [2]*TokenData
+						var errs [2]error
+						for i, a := range []*Auth{first, second} {
+							go func() {
+								results[i], errs[i] = a.RefreshTokens(
+									t.Context(), "sample-shared", "https://x.ai/oauth/token",
+								)
+							}()
+						}
+						synctest.Wait()
+						close(release)
+						synctest.Wait()
+						if got := calls.Load(); got != int32(tc.wantCalls) {
+							t.Fatalf("token exchanges = %d, want %d", got, tc.wantCalls)
+						}
+						for i, result := range results {
+							if errs[i] != nil || result == nil || result.RefreshToken != "sample-rotated" {
+								t.Fatalf("refresh %d: %+v, %v", i, result, errs[i])
+							}
+						}
+						if results[0] == results[1] {
+							t.Fatal("callers share a mutable token result")
+						}
+					},
+				)
+			},
+		)
+	}
 }
 
 func TestRefreshTokensSingleflightDeduplicatesConcurrentCalls(t *testing.T) {

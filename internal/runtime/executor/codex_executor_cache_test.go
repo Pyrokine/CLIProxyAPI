@@ -28,19 +28,21 @@ func validGPTReasoningSignatureForTest() string {
 func captureCodexCompactRequest(t *testing.T, executor *codexExecutor, req cliproxyexecutor.Request) []byte {
 	t.Helper()
 	var captured []byte
-	server := httptest.NewServer(http.HandlerFunc(
-		func(w http.ResponseWriter, r *http.Request) {
-			body, err := io.ReadAll(r.Body)
-			if err != nil {
-				t.Errorf("read request body: %v", err)
-				w.WriteHeader(http.StatusBadRequest)
-				return
-			}
-			captured = body
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"id":"resp_1","output":[]}`))
-		},
-	))
+	server := httptest.NewServer(
+		http.HandlerFunc(
+			func(w http.ResponseWriter, r *http.Request) {
+				body, err := io.ReadAll(r.Body)
+				if err != nil {
+					t.Errorf("read request body: %v", err)
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				captured = body
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"id":"resp_1","output":[]}`))
+			},
+		),
+	)
 	auth := &cliproxyauth.Auth{Attributes: map[string]string{"api_key": "test-key", "base_url": server.URL}}
 	opts := cliproxyexecutor.Options{
 		Alt: "responses/compact", SourceFormat: sdktranslator.FromString("openai-response"),
@@ -331,34 +333,24 @@ func TestCodexExecutorCacheHelper_OpenAIResponses_ModelScopesPromptCacheKey(t *t
 }
 
 func TestApplyModelHeaderOverridesUsesEmbeddedModelConfig(t *testing.T) {
-	headers := http.Header{}
-	headers.Set("User-Agent", codexUserAgent)
-	headers.Set("Originator", codexOriginator)
-	headers.Set("Version", codexClientVersion)
-
-	applyModelHeaderOverrides(headers, "gpt-5.6-luna")
-
-	if got := headers.Get("User-Agent"); got != codexUserAgent {
-		t.Fatalf("User-Agent = %q, want %q", got, codexUserAgent)
-	}
-	if got := headers.Get("Originator"); got != codexOriginator {
-		t.Fatalf("Originator = %q, want %q", got, codexOriginator)
-	}
-	if got := headers.Get("Version"); got != codexClientVersion {
-		t.Fatalf("Version = %q, want %q", got, codexClientVersion)
-	}
+	headers := applyAndAssertCodexModelHeaders(t, "gpt-5.6-luna")
 	if got := headers.Get("Session-Id"); got == "" {
 		t.Fatal("Session_id is empty after Mac OS User-Agent override")
 	}
 }
 
 func TestApplyModelHeaderOverridesKeepsCurrentClientVersionForAstra(t *testing.T) {
+	applyAndAssertCodexModelHeaders(t, "gpt-6-astra")
+}
+
+func applyAndAssertCodexModelHeaders(t *testing.T, model string) http.Header {
+	t.Helper()
 	headers := http.Header{}
 	headers.Set("User-Agent", codexUserAgent)
 	headers.Set("Originator", codexOriginator)
 	headers.Set("Version", codexClientVersion)
 
-	applyModelHeaderOverrides(headers, "gpt-6-astra")
+	applyModelHeaderOverrides(headers, model)
 
 	if got := headers.Get("User-Agent"); got != codexUserAgent {
 		t.Fatalf("User-Agent = %q, want %q", got, codexUserAgent)
@@ -369,6 +361,7 @@ func TestApplyModelHeaderOverridesKeepsCurrentClientVersionForAstra(t *testing.T
 	if got := headers.Get("Version"); got != codexClientVersion {
 		t.Fatalf("Version = %q, want %q", got, codexClientVersion)
 	}
+	return headers
 }
 
 func TestApplyCodexHeadersKeepsPromptCacheSessionOverCodexClientSession(t *testing.T) {

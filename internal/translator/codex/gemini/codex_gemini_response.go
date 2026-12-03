@@ -26,7 +26,8 @@ type convertCodexResponseToGeminiParams struct {
 	Model              string
 	CreatedAt          int64
 	ResponseID         string
-	LastStorageOutput  []byte
+	StorageOutputs     [][]byte
+	SawToolCall        bool
 	HasOutputTextDelta bool
 	HasRefusalDelta    bool
 	ImageResults       map[string]string
@@ -56,7 +57,6 @@ func ConvertCodexResponseToGemini(
 			Model:              modelName,
 			CreatedAt:          0,
 			ResponseID:         "",
-			LastStorageOutput:  nil,
 			HasOutputTextDelta: false,
 		}
 	}
@@ -145,19 +145,14 @@ func ConvertCodexResponseToGemini(
 				functionCall, _ = sjson.SetBytes(functionCall, "functionCall.name", n)
 			}
 
-			// Parse and set arguments
-			argsStr := itemResult.Get("arguments").String()
-			if argsStr != "" {
-				argsResult := gjson.Parse(argsStr)
-				if argsResult.IsObject() {
-					functionCall, _ = sjson.SetRawBytes(functionCall, "functionCall.args", []byte(argsStr))
-				}
-			}
-
+			functionCall, _ = sjson.SetRawBytes(
+				functionCall,
+				"functionCall.args",
+				[]byte(translatorcommon.GeminiFunctionArguments(itemResult.Get("arguments"))),
+			)
 			template, _ = sjson.SetRawBytes(template, "candidates.0.content.parts.-1", functionCall)
-			template, _ = sjson.SetBytes(template, "candidates.0.finishReason", "STOP")
-
-			params.LastStorageOutput = append([]byte(nil), template...)
+			params.SawToolCall = true
+			params.StorageOutputs = append(params.StorageOutputs, template)
 
 			// Use this return to storage message
 			return [][]byte{}
@@ -226,20 +221,19 @@ func ConvertCodexResponseToGemini(
 			rootResult.Get("response.usage.output_tokens").Int()
 		template, _ = sjson.SetBytes(template, "usageMetadata.totalTokenCount", totalTokens)
 		if typeStr == "response.incomplete" {
-			template, _ = sjson.SetBytes(
-				template,
-				"candidates.0.finishReason",
-				codexGeminiIncompleteFinishReason(rootResult.Get("response.incomplete_details.reason").String()),
-			)
+			finish := codexGeminiIncompleteFinishReason(rootResult.Get("response.incomplete_details.reason").String())
+			template, _ = sjson.SetBytes(template, "candidates.0.finishReason", finish)
+		} else if params.SawToolCall {
+			template, _ = sjson.SetBytes(template, "candidates.0.finishReason", "STOP")
 		}
 	} else {
 		return [][]byte{}
 	}
 
-	if len(params.LastStorageOutput) > 0 {
-		stored := append([]byte(nil), params.LastStorageOutput...)
-		params.LastStorageOutput = nil
-		return [][]byte{stored, template}
+	if len(params.StorageOutputs) > 0 {
+		out := append(params.StorageOutputs, template)
+		params.StorageOutputs = nil
+		return out
 	}
 	return [][]byte{template}
 }
@@ -383,17 +377,11 @@ func ConvertCodexResponseToGeminiNonStream(
 							functionCall, _ = sjson.SetBytes(functionCall, "functionCall.name", n)
 						}
 
-						// Parse and set arguments
-						if argsStr := value.Get("arguments").String(); argsStr != "" {
-							argsResult := gjson.Parse(argsStr)
-							if argsResult.IsObject() {
-								functionCall, _ = sjson.SetRawBytes(
-									functionCall,
-									"functionCall.args",
-									[]byte(argsStr),
-								)
-							}
-						}
+						functionCall, _ = sjson.SetRawBytes(
+							functionCall,
+							"functionCall.args",
+							[]byte(translatorcommon.GeminiFunctionArguments(value.Get("arguments"))),
+						)
 
 						pendingFunctionCalls = append(pendingFunctionCalls, functionCall)
 					}
@@ -444,7 +432,12 @@ func buildReverseMapFromGeminiOriginal(original []byte) map[string]string {
 	var names []string
 	toolArray := tools.Array()
 	for i := range toolArray {
-		fns := toolArray[i].Get("functionDeclarations")
+		fns := translatorcommon.GeminiField(
+			toolArray[i],
+			gjson.Result.IsArray,
+			"functionDeclarations",
+			"function_declarations",
+		)
 		if !fns.IsArray() {
 			continue
 		}

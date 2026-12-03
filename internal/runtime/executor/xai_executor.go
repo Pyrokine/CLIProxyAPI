@@ -244,7 +244,7 @@ func (e *XAIExecutor) Execute(
 				}
 				continue
 			}
-			for _, eventData := range responseNormalizer.normalize(eventRaw) {
+			for _, eventData := range responseNormalizer.normalize(normalizeResponsesDone(eventRaw)) {
 				if len(eventData) == 0 {
 					continue
 				}
@@ -1071,8 +1071,9 @@ func (e *XAIExecutor) ExecuteStream(
 		inputTokensHandled := opts.SourceFormat != sdktranslator.FormatClaude ||
 			prepared.responseFormat != sdktranslator.FormatClaude
 		var observedUsage streamUsageBuffer
+		terminalDelivered := false
 		defer func() {
-			if errContext := ctx.Err(); errContext != nil {
+			if errContext := ctx.Err(); errContext != nil && !terminalDelivered {
 				reporter.publishFailureWithDetail(ctx, observedUsage.detail, errContext)
 			}
 		}()
@@ -1080,8 +1081,9 @@ func (e *XAIExecutor) ExecuteStream(
 		var outputItemsFallback [][]byte
 		var pendingEventLine []byte
 		responseNormalizer := prepared.newResponseNormalizer()
-		sawEvent, sawTerminal := false, false
+		sawEvent := false
 		var completedReplay []byte
+		var emittedChunks int
 		emitTranslatedLine := func(translatedLine []byte) bool {
 			chunks := sdktranslator.TranslateStream(
 				ctx, prepared.to, prepared.responseFormat, req.Model, prepared.originalPayload, prepared.body,
@@ -1097,6 +1099,7 @@ func (e *XAIExecutor) ExecuteStream(
 				_ = sendStreamChunk(ctx, out, cliproxyexecutor.StreamChunk{Err: translationErr})
 				return false
 			}
+			emittedChunks = len(chunks)
 			for i := range chunks {
 				select {
 				case out <- cliproxyexecutor.StreamChunk{Payload: chunks[i]}:
@@ -1124,6 +1127,14 @@ func (e *XAIExecutor) ExecuteStream(
 				eventDataList := xaiNormalizeReasoningSummaryDataEvents(bytes.TrimSpace(line[len(xaiDataTag):]))
 				for _, eventRaw := range eventDataList {
 					accepted := sawEvent
+					if openAICompatSSEErrorEvent(pendingEventLine) && gjson.ValidBytes(eventRaw) &&
+						!openAICompatErrorEvent(gjson.GetBytes(eventRaw, "type").String()) {
+						eventRaw, _ = sjson.SetBytes(eventRaw, "type", "error")
+					}
+					if prepared.responseFormat != sdktranslator.FormatOpenAIResponse ||
+						gjson.GetBytes(eventRaw, "response.status").String() == "failed" {
+						eventRaw = normalizeResponsesDone(eventRaw)
+					}
 					reporter.observeResponseModel(eventRaw)
 					sawEvent = observeXAIResponseEvent(&observedUsage, eventRaw) || sawEvent
 					for _, eventData := range responseNormalizer.normalize(eventRaw) {
@@ -1146,8 +1157,7 @@ func (e *XAIExecutor) ExecuteStream(
 							case <-ctx.Done():
 							}
 							return
-						case "response.completed", "response.incomplete":
-							sawTerminal = true
+						case "response.completed", "response.incomplete", "response.done":
 							eventData = xaiPatchCompletedOutput(
 								eventData,
 								outputItemsByIndex,
@@ -1155,8 +1165,9 @@ func (e *XAIExecutor) ExecuteStream(
 							)
 							eventData = xaiNormalizeReasoningSummaryData(eventData)
 							eventName = gjson.GetBytes(eventData, "type").String()
-							if eventName == "response.completed" {
-								completedReplay = bytes.Clone(eventData)
+							canonical := normalizeResponsesDone(eventData)
+							if gjson.GetBytes(canonical, "type").String() == "response.completed" {
+								completedReplay = bytes.Clone(canonical)
 							} else {
 								completedReplay = nil
 							}
@@ -1170,6 +1181,11 @@ func (e *XAIExecutor) ExecuteStream(
 						}
 						if !emitTranslatedLine(append([]byte("data: "), eventData...)) {
 							return
+						}
+						if emittedChunks > 0 &&
+							(eventName == "response.completed" || eventName == "response"+
+								".incomplete" || eventName == "response.done") {
+							terminalDelivered = true
 						}
 					}
 				}
@@ -1191,7 +1207,7 @@ func (e *XAIExecutor) ExecuteStream(
 				return
 			}
 		}
-		if errScan := scanner.Err(); errScan != nil {
+		if errScan := scanner.Err(); errScan != nil && !(terminalDelivered && isStreamCancellation(ctx, errScan)) {
 			errScan = markResponseStarted(errScan)
 			recordAPIResponseError(ctx, e.cfg, errScan)
 			reporter.publishFailureWithDetail(ctx, observedUsage.detail, errScan)
@@ -1201,7 +1217,7 @@ func (e *XAIExecutor) ExecuteStream(
 			}
 			return
 		}
-		if !sawTerminal && ctx.Err() == nil {
+		if !terminalDelivered && ctx.Err() == nil {
 			errIncomplete := xaiMissingStreamTerminal(sawEvent)
 			recordAPIResponseError(ctx, e.cfg, errIncomplete)
 			reporter.publishFailureWithDetail(ctx, observedUsage.detail, errIncomplete)
@@ -1211,11 +1227,12 @@ func (e *XAIExecutor) ExecuteStream(
 			}
 			return
 		}
-		if ctx.Err() != nil {
+		if !terminalDelivered {
 			return
 		}
-		observedUsage.publish(ctx, reporter)
-		reporter.ensurePublished(ctx)
+		publishCtx := context.WithoutCancel(ctx)
+		observedUsage.publish(publishCtx, reporter)
+		reporter.ensurePublished(publishCtx)
 		if ctx.Err() == nil && len(completedReplay) > 0 {
 			if cliproxyexecutor.StreamDeliveryAcknowledgement(ctx) {
 				terminal := cliproxyexecutor.StreamChunk{
@@ -2512,8 +2529,8 @@ func (n *xaiPreparedResponseNormalizer) normalize(event []byte) [][]byte {
 		for _, output := range items {
 			kind := gjson.GetBytes(output, "type").String()
 			if patchActive && kind == "response.done" {
-				output, _ = sjson.SetBytes(output, "type", "response.completed")
-				kind = "response.completed"
+				output = normalizeResponsesDone(output)
+				kind = gjson.GetBytes(output, "type").String()
 			}
 			if patchActive && (kind == "response.completed" || kind == "response.incomplete") {
 				n.sourceClosed = true

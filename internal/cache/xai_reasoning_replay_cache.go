@@ -320,7 +320,7 @@ func normalizeXAIReasoningReplayItem(item []byte) ([]byte, bool) {
 	case "function_call":
 		return normalizeXAIReasoningReplayFunctionCallItem(itemResult)
 	case "custom_tool_call":
-		return normalizeXAIReasoningReplayCustomToolCallItem(itemResult)
+		return normalizeReasoningReplayCustomToolCallItem(itemResult)
 	default:
 		return nil, false
 	}
@@ -402,28 +402,6 @@ func normalizeXAIReasoningReplayFunctionCallItem(itemResult gjson.Result) ([]byt
 		normalized, _ = sjson.SetBytes(normalized, "namespace", namespace)
 	}
 	normalized, _ = sjson.SetBytes(normalized, "arguments", arguments.String())
-	return normalized, true
-}
-
-func normalizeXAIReasoningReplayCustomToolCallItem(itemResult gjson.Result) ([]byte, bool) {
-	callID := strings.TrimSpace(itemResult.Get("call_id").String())
-	name := strings.TrimSpace(itemResult.Get("name").String())
-	input := itemResult.Get("input")
-	if callID == "" || name == "" || !input.Exists() {
-		return nil, false
-	}
-
-	normalized := []byte(`{"type":"custom_tool_call","status":"completed"}`)
-	if status := strings.TrimSpace(itemResult.Get("status").String()); status != "" {
-		normalized, _ = sjson.SetBytes(normalized, "status", status)
-	}
-	normalized, _ = sjson.SetBytes(normalized, "call_id", callID)
-	normalized, _ = sjson.SetBytes(normalized, "name", name)
-	if input.Type == gjson.String {
-		normalized, _ = sjson.SetBytes(normalized, "input", input.String())
-	} else {
-		normalized, _ = sjson.SetRawBytes(normalized, "input", []byte(input.Raw))
-	}
 	return normalized, true
 }
 

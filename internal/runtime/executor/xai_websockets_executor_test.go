@@ -28,29 +28,7 @@ import (
 )
 
 func TestExistingXAIWebsocketSessionRejectsRotatedCredential(t *testing.T) {
-	conn := &websocket.Conn{}
-	sess := &codexWebsocketSession{
-		conn:             conn,
-		authID:           "auth-a",
-		wsURL:            "wss://example.com/responses",
-		credentialSHA256: "credential-a",
-		proxyURL:         "http://proxy-a.example:8080",
-	}
-	if got := existingXAIWebsocketSessionConn(
-		sess, sess.authID, sess.wsURL, "credential-a", sess.proxyURL,
-	); got != conn {
-		t.Fatal("matching credential and proxy did not reuse the connection")
-	}
-	if got := existingXAIWebsocketSessionConn(
-		sess, sess.authID, sess.wsURL, "credential-b", sess.proxyURL,
-	); got != nil {
-		t.Fatal("rotated credential reused the old connection")
-	}
-	if got := existingXAIWebsocketSessionConn(
-		sess, sess.authID, sess.wsURL, "credential-a", "http://proxy-b.example:8080",
-	); got != nil {
-		t.Fatal("changed proxy reused the old connection")
-	}
+	assertExistingWebsocketSessionRejectsRotatedCredential(t)
 }
 
 func TestXAIWebsocketSessionRedialsAfterTerminalReadState(t *testing.T) {
@@ -90,7 +68,7 @@ func TestXAIWebsocketSessionRedialsAfterTerminalReadState(t *testing.T) {
 		t.Fatal(err)
 	}
 	sess.setUpstreamDisconnectError(first, errors.New("terminal read"))
-	if reusable := existingXAIWebsocketSessionConn(
+	if reusable := existingWebsocketSessionConn(
 		sess, auth.ID, wsURL,
 		cliproxyauth.AccessTokenSHA256(auth), effectiveProxyURL(ctx, exec.cfg, auth),
 	); reusable != nil {

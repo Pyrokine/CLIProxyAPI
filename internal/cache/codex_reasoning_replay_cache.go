@@ -456,7 +456,7 @@ func normalizeCodexReasoningReplayItem(item []byte) ([]byte, bool) {
 	case "function_call":
 		return normalizeCodexReasoningReplayFunctionCallItem(itemResult)
 	case "custom_tool_call":
-		return normalizeCodexReasoningReplayCustomToolCallItem(itemResult)
+		return normalizeReasoningReplayCustomToolCallItem(itemResult)
 	default:
 		return nil, false
 	}
@@ -518,7 +518,7 @@ func normalizeCodexReasoningReplayFunctionCallItem(itemResult gjson.Result) ([]b
 	return normalized, true
 }
 
-func normalizeCodexReasoningReplayCustomToolCallItem(itemResult gjson.Result) ([]byte, bool) {
+func normalizeReasoningReplayCustomToolCallItem(itemResult gjson.Result) ([]byte, bool) {
 	callID := strings.TrimSpace(itemResult.Get("call_id").String())
 	name := strings.TrimSpace(itemResult.Get("name").String())
 	input := itemResult.Get("input")

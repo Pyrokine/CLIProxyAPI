@@ -143,6 +143,54 @@ func TestCodexHTTPCompressionPreservesTerminalAndNeverReplays(t *testing.T) {
 	}
 }
 
+func TestCodexResponsesRequestBodyOwnership(t *testing.T) {
+	const payload = "fixture response"
+	for _, encoding := range []string{"plain", "gzip", "unsupported"} {
+		t.Run(
+			encoding, func(t *testing.T) {
+				body := &claudeDecodeTrackingBody{Reader: strings.NewReader(payload)}
+				header := make(http.Header)
+				if encoding != "plain" {
+					header.Set("Content-Encoding", encoding)
+				}
+				if encoding == "gzip" {
+					body.Reader = bytes.NewReader(encodeClaudeTestGzip(t, []byte(payload)))
+				}
+				ctx := util.WithRoundTripper(
+					t.Context(), proxyTestRoundTripper(
+						func(r *http.Request) (*http.Response, error) {
+							return &http.Response{
+								StatusCode: http.StatusOK, Header: header, Body: body, Request: r,
+							}, nil
+						},
+					),
+				)
+				req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://fixture.invalid/responses", nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				resp, err := newCodexExecutor(nil).sendCodexResponsesRequest(ctx, nil, req)
+				if encoding == "unsupported" {
+					if resp != nil || statusErrCode(err) != http.StatusBadGateway || body.closeCount != 1 {
+						t.Fatalf("decode failure: response=%v error=%v closes=%d", resp, err, body.closeCount)
+					}
+					return
+				}
+				if err != nil || resp == nil || body.closeCount != 0 {
+					t.Fatalf("response transfer: response=%v error=%v closes=%d", resp, err, body.closeCount)
+				}
+				data, err := io.ReadAll(resp.Body)
+				if closeErr := resp.Body.Close(); err != nil || closeErr != nil || string(data) != payload ||
+					body.closeCount != 1 {
+					t.Fatalf(
+						"response consumer: body=%q read=%v close=%v closes=%d", data, err, closeErr, body.closeCount,
+					)
+				}
+			},
+		)
+	}
+}
+
 func TestCodexWebsocketCompressionNegotiatesWithPeer(t *testing.T) {
 	for _, tc := range []struct {
 		cfg        *bool

@@ -3,6 +3,7 @@ package codex
 import (
 	"context"
 	"crypto/sha256"
+	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -19,6 +20,7 @@ import (
 )
 
 // RefreshJournal keeps a claim and its outcome in the credential store's trust boundary.
+// A pre-send claim error guarantees the attempted claim is absent.
 type RefreshJournal interface {
 	RefreshClaim(context.Context, string) (bool, error)
 	RefreshRead(context.Context, string) ([]byte, error)
@@ -158,6 +160,9 @@ func journalRefresh[T any](
 	key := refreshGrantKey(clientID, grant)
 	claimed, err := journal.RefreshClaim(ctx, key)
 	if err != nil {
+		if IsRefreshPreSendError(err) {
+			return nil, err
+		}
 		return nil, &refreshOutcomeUnknownError{Stage: "claim", Cause: err}
 	}
 	if !claimed {
@@ -340,21 +345,107 @@ func (b refreshRequestBody) Read(p []byte) (int, error) {
 	return b.ReadCloser.Read(p)
 }
 
+type refreshWriteProbe struct {
+	net.Conn
+	written atomic.Int64
+	writing atomic.Int64
+	stopped atomic.Bool
+}
+
+func (c *refreshWriteProbe) Write(p []byte) (int, error) {
+	c.writing.Add(1)
+	defer c.writing.Add(-1)
+	if c.stopped.Load() {
+		return 0, net.ErrClosed
+	}
+	n, err := c.Conn.Write(p)
+	c.written.Add(int64(n))
+	return n, err
+}
+
+func (c *refreshWriteProbe) noWritesSince(start int64) bool {
+	c.stopped.Store(true)
+	_ = c.Conn.Close()
+	return c.writing.Load() == 0 && c.written.Load() == start
+}
+
+func isolateRefreshTransport(base http.RoundTripper) *http.Transport {
+	if base == nil {
+		base = http.DefaultTransport
+	}
+	transport, ok := base.(*http.Transport)
+	if !ok || transport == nil {
+		return nil
+	}
+	isolated := transport.Clone()
+	isolated.DisableKeepAlives = true
+	//lint:ignore SA1019 Caller-provided transports may still use the legacy DialTLS callback.
+	if isolated.DialTLSContext != nil || isolated.DialTLS != nil ||
+		isolated.Protocols != nil && isolated.Protocols.UnencryptedHTTP2() {
+		return isolated
+	}
+	dial := isolated.DialContext
+	if dial == nil {
+		//lint:ignore SA1019 Caller-provided transports may still use the legacy Dial callback.
+		if legacyDial := isolated.Dial; legacyDial != nil {
+			dial = func(_ context.Context, network, address string) (net.Conn, error) {
+				return legacyDial(network, address)
+			}
+		} else {
+			dial = new(net.Dialer).DialContext
+		}
+	}
+	isolated.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
+		conn, err := dial(ctx, network, address)
+		if err != nil || conn == nil {
+			return conn, err
+		}
+		return &refreshWriteProbe{Conn: conn}, nil
+	}
+	return isolated
+}
+
 func (o *Auth) sendRefresh(req *http.Request) (*http.Response, error) {
 	if err := req.Context().Err(); err != nil {
 		return nil, &refreshPreSendError{Stage: "request-context", Cause: err}
 	}
+	type writeBaseline struct {
+		probe *refreshWriteProbe
+		bytes int64
+	}
+	var baseline atomic.Pointer[writeBaseline]
 	var acquiring, mayHaveSent atomic.Bool
 	req.GetBody = nil
 	req.Body = refreshRequestBody{ReadCloser: req.Body, started: &mayHaveSent}
 	trace := &httptrace.ClientTrace{
-		GetConn:      func(string) { acquiring.Store(true) },
-		GotConn:      func(httptrace.GotConnInfo) { mayHaveSent.Store(true) },
+		GetConn: func(string) { acquiring.Store(true) },
+		GotConn: func(info httptrace.GotConnInfo) {
+			mayHaveSent.Store(true)
+			conn := info.Conn
+			if tlsConn, ok := conn.(*tls.Conn); ok {
+				// HTTP/2 writes frames independently of this request.
+				if tlsConn.ConnectionState().NegotiatedProtocol == "h2" {
+					return
+				}
+				conn = tlsConn.NetConn()
+			}
+			if probe, ok := conn.(*refreshWriteProbe); ok && !info.Reused && probe.writing.Load() == 0 {
+				baseline.CompareAndSwap(nil, &writeBaseline{probe: probe, bytes: probe.written.Load()})
+			}
+		},
 		WroteHeaders: func() { mayHaveSent.Store(true) },
-		WroteRequest: func(httptrace.WroteRequestInfo) { mayHaveSent.Store(true) },
+		WroteRequest: func(info httptrace.WroteRequestInfo) {
+			if info.Err == nil {
+				mayHaveSent.Store(true)
+			}
+		},
 	}
 	req = req.WithContext(httptrace.WithClientTrace(req.Context(), trace))
 	client := *o.httpClient
+	if isolated := isolateRefreshTransport(client.Transport); isolated != nil {
+		client.Transport = isolated
+		defer isolated.CloseIdleConnections()
+	}
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	resp, err := client.Do(req)
 	if err == nil {
@@ -364,6 +455,9 @@ func (o *Auth) sendRefresh(req *http.Request) (*http.Response, error) {
 	var conn *net.OpError
 	if !mayHaveSent.Load() && (acquiring.Load() || errors.As(err, &dns) || errors.As(err, &conn) && conn.Op == "dial") {
 		return nil, &refreshPreSendError{Stage: "connect", Cause: err}
+	}
+	if start := baseline.Load(); start != nil && start.probe.noWritesSince(start.bytes) {
+		return nil, &refreshPreSendError{Stage: "write-zero", Cause: err}
 	}
 	return nil, &refreshOutcomeUnknownError{Stage: "transport", Cause: err}
 }

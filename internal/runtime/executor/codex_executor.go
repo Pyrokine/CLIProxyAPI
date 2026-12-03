@@ -1150,7 +1150,7 @@ events:
 			break
 		}
 		eventType := gjson.GetBytes(eventData, "type").String()
-		sawOutput = sawOutput || codexOutputEvent(eventType)
+		sawOutput = sawOutput || codexOutputEvent(eventType, eventData)
 		switch eventType {
 		case "response.output_item.done":
 			collectCodexOutputItemDone(eventData, outputItemsByIndex, &outputItemsFallback)
@@ -1427,6 +1427,7 @@ func (e *codexExecutor) ExecuteStream(
 		outputItemsByIndex := make(map[int64][]byte)
 		var outputItemsFallback [][]byte
 		var terminalUsagePayload []byte
+		var prelude codexStreamPrelude
 		observedUsage := streamUsageBuffer{responsesUsage: true}
 		sawTerminal, sawOutput := false, false
 		for scanner.Scan() {
@@ -1467,6 +1468,10 @@ func (e *codexExecutor) ExecuteStream(
 						observedUsage.observeOpenAIEvent(eventData)
 						recovered.addEvent(eventData)
 						if errEvent, ok := parseCodexEventError(eventData, httpResp.Header); ok {
+							if !isCodexBillingQuotaError(eventData) && !prelude.flush(ctx, out) {
+								reporter.publishFailureWithDetail(ctx, observedUsage.detail, ctx.Err())
+								return
+							}
 							errEvent = codexStreamErrorAfterOutput(errEvent, sawOutput)
 							if errClearReplay := clearCodexReasoningReplayOnInvalidSignature(
 								ctx,
@@ -1486,7 +1491,7 @@ func (e *codexExecutor) ExecuteStream(
 						observeResponseTokenEvent(ctx, eventData)
 						reporter.observeResponseModel(eventData)
 						eventType := gjson.GetBytes(eventData, "type").String()
-						sawOutput = sawOutput || codexOutputEvent(eventType)
+						sawOutput = sawOutput || codexOutputEvent(eventType, eventData)
 						switch eventType {
 						case "response.output_item.done":
 							collectCodexOutputItemDone(eventData, outputItemsByIndex, &outputItemsFallback)
@@ -1519,16 +1524,14 @@ func (e *codexExecutor) ExecuteStream(
 				_ = sendStreamChunk(ctx, out, cliproxyexecutor.StreamChunk{Err: errTranslate})
 				return
 			}
-			for i := range chunks {
-				if !sendStreamChunk(ctx, out, cliproxyexecutor.StreamChunk{Payload: chunks[i]}) {
-					errSend := ctx.Err()
-					if errSend == nil {
-						errSend = context.Canceled
-					}
-					recordAPIResponseError(ctx, e.cfg, errSend)
-					reporter.publishFailureWithDetail(ctx, observedUsage.detail, errSend)
-					return
-				}
+			if !sawOutput && !sawTerminal && prelude.hold(len(frame), chunks) {
+				continue
+			}
+			if !prelude.flush(ctx, out) || !sendStreamPayloads(ctx, out, chunks) {
+				errSend := ctx.Err()
+				recordAPIResponseError(ctx, e.cfg, errSend)
+				reporter.publishFailureWithDetail(ctx, observedUsage.detail, errSend)
+				return
 			}
 			if sawTerminal {
 				if gjson.GetBytes(terminalUsagePayload, "type").String() == "response.completed" {
@@ -1543,8 +1546,13 @@ func (e *codexExecutor) ExecuteStream(
 				return
 			}
 		}
+		if !prelude.flush(ctx, out) {
+			reporter.publishFailureWithDetail(ctx, observedUsage.detail, ctx.Err())
+			return
+		}
 		if errScan := scanner.Err(); errScan != nil {
-			if ctx.Err() != nil {
+			if errCtx := ctx.Err(); errCtx != nil {
+				reporter.publishFailureWithDetail(ctx, observedUsage.detail, errCtx)
 				return
 			}
 			recordAPIResponseError(ctx, e.cfg, errScan)
@@ -2503,7 +2511,7 @@ func newCodexStatusErr(statusCode int, body []byte, headers ...http.Header) stat
 		body = helps.SetStringIfDifferent(body, "error.code", code)
 		body = helps.SetStringIfDifferent(body, "error.type", kind)
 	}
-	if isCodexUsageLimitError(body) || isCodexModelCapacityError(body) {
+	if isCodexUsageLimitError(body) || isCodexBillingQuotaError(body) || isCodexModelCapacityError(body) {
 		statusCode = http.StatusTooManyRequests
 	}
 	err := statusErr{code: statusCode, msg: string(body)}
@@ -2514,22 +2522,16 @@ func newCodexStatusErr(statusCode int, body []byte, headers ...http.Header) stat
 	if len(headers) > 0 {
 		err = err.withUpstreamResponse(headers[0])
 		if statusCode == http.StatusTooManyRequests && headers[0].Values("Retry-After") == nil {
-			err.retryAfter = parseRetryAfterHeader(parseCodexWebsocketErrorHeaders(body), now)
+			frameHeaders, _ := parseCodexWebsocketErrorHeaders(body)
+			err.retryAfter = parseRetryAfterHeader(frameHeaders, now)
 		}
 	}
 	if retryAfter := parseCodexRetryAfter(statusCode, body, now); retryAfter != nil {
 		err.retryAfter = retryAfter
-	} else {
-		for _, path := range []string{
-			"error.code", "error.type", "body.error.code", "body.error.type", "code", "error",
-		} {
-			if strings.TrimSpace(gjson.GetBytes(body, path).String()) == "websocket_connection_limit_reached" {
-				delay := time.Duration(0)
-				err.retryAfter = &delay
-				err.requestScoped = statusCode == http.StatusTooManyRequests && !isCodexUsageLimitError(body)
-				break
-			}
-		}
+	} else if isCodexWebsocketConnectionLimitError(gjson.ParseBytes(body)) {
+		delay := time.Duration(0)
+		err.retryAfter = &delay
+		err.requestScoped = statusCode == http.StatusTooManyRequests && !isCodexUsageLimitError(body)
 	}
 	return err
 }
@@ -2544,9 +2546,21 @@ func (e codexCapacityError) ExecutionDisposition() cliproxyexecutor.ExecutionDis
 	return d
 }
 
+type codexBillingQuotaError struct{ statusErrWithHeaders }
+
+func (e codexBillingQuotaError) ExecutionDisposition() cliproxyexecutor.ExecutionDisposition {
+	d := e.statusErr.ExecutionDisposition()
+	d.EffectScope = cliproxyexecutor.StateEffectScopeCredential
+	d.RetryDirective = cliproxyexecutor.RetryDirectiveNextAuth
+	return d
+}
+
 func codexStatusWithEvidence(err statusErr, headers http.Header) error {
 	wrapped := statusErrWithHeaders{statusErr: err, headers: headers.Clone()}
 	body := []byte(err.msg)
+	if err.code == http.StatusTooManyRequests && !err.requestScoped && isCodexBillingQuotaError(body) {
+		return codexBillingQuotaError{statusErrWithHeaders: wrapped}
+	}
 	if err.code == http.StatusTooManyRequests && !err.requestScoped &&
 		!isCodexUsageLimitError(body) && isCodexModelCapacityError(body) {
 		return codexCapacityError{statusErrWithHeaders: wrapped}
@@ -2576,12 +2590,88 @@ func (e codexAcceptedOutputError) ExecutionDisposition() cliproxyexecutor.Execut
 	return d
 }
 
-func codexOutputEvent(eventType string) bool {
-	switch eventType {
-	case "response.created", "response.queued", "response.in_progress", "response.metadata":
+// codexStreamPrelude holds metadata so an immediate billing rejection can reach the scheduler before any payload.
+type codexStreamPrelude struct {
+	chunks  [][]byte
+	frames  int
+	bytes   int
+	flushed bool
+}
+
+func (p *codexStreamPrelude) hold(rawSize int, chunks [][]byte) bool {
+	if p.flushed || p.frames == 48 {
 		return false
+	}
+	size := rawSize
+	for _, chunk := range chunks {
+		size += len(chunk)
+	}
+	if size > (1<<20)-p.bytes {
+		return false
+	}
+	p.frames++
+	p.bytes += size
+	p.chunks = append(p.chunks, chunks...)
+	return true
+}
+
+func (p *codexStreamPrelude) flush(ctx context.Context, out chan<- cliproxyexecutor.StreamChunk) bool {
+	p.flushed = true
+	chunks := p.chunks
+	p.chunks = nil
+	return sendStreamPayloads(ctx, out, chunks)
+}
+
+// Only known metadata and empty announcements can precede a safe retry.
+func codexOutputEvent(eventType string, payload []byte) bool {
+	switch eventType {
+	case "response.created", "response.queued", "response.in_progress", "response.metadata",
+		"codex.response.metadata", "codex.rate_limits", "rate_limits.updated", "keepalive":
+		return false
+	case "response.output_item.added":
+		item := gjson.GetBytes(payload, "item")
+		switch item.Get("type").String() {
+		case "message":
+			return !codexEmptyContent(item.Get("content"))
+		case "reasoning":
+			return item.Get("encrypted_content").String() != "" ||
+				!codexEmptyContent(item.Get("summary")) || !codexEmptyContent(item.Get("content"))
+		case "function_call":
+			return item.Get("arguments").String() != ""
+		case "custom_tool_call":
+			return item.Get("input").String() != ""
+		}
+	case "response.content_part.added", "response.reasoning_summary_part.added":
+		return !codexEmptyContentPart(gjson.GetBytes(payload, "part"))
+	}
+	// An upstream tool can start as soon as its item is announced.
+	return true
+}
+
+func codexEmptyContent(list gjson.Result) bool {
+	if list.Type == gjson.Null {
+		return true
+	}
+	if !list.IsArray() {
+		return false
+	}
+	for _, part := range list.Array() {
+		if !codexEmptyContentPart(part) {
+			return false
+		}
+	}
+	return true
+}
+
+func codexEmptyContentPart(part gjson.Result) bool {
+	switch part.Get("type").String() {
+	case "output_text", "summary_text", "reasoning_text", "text":
+		return part.Get("text").String() == "" && part.Get("annotations.#").Int() == 0 &&
+			part.Get("logprobs.#").Int() == 0
+	case "refusal":
+		return part.Get("refusal").String() == ""
 	default:
-		return strings.HasPrefix(eventType, "response.")
+		return false
 	}
 }
 
@@ -2632,7 +2722,8 @@ func parseCodexEventError(payload []byte, headers ...http.Header) (error, bool) 
 	if !errNode.Exists() || errNode.Type == gjson.Null {
 		errNode = root.Get("response.error")
 	}
-	status := codexEventFailureStatus(root, errNode)
+	frameHeaders, hasFrameHeaders := parseCodexWebsocketErrorHeaders(payload)
+	status := codexEventFailureStatus(root, errNode, hasFrameHeaders)
 	body := bytes.Clone(payload)
 	if eventType == "error" && root.Get("status").Int() <= 0 {
 		body, _ = sjson.SetBytes(body, "status", status)
@@ -2662,7 +2753,6 @@ func parseCodexEventError(payload []byte, headers ...http.Header) (error, bool) 
 			}
 		}
 	}
-	frameHeaders := parseCodexWebsocketErrorHeaders(payload)
 	responseHeaders := frameHeaders
 	if len(headers) > 0 && len(headers[0]) > 0 {
 		responseHeaders = headers[0]
@@ -2678,7 +2768,7 @@ func parseCodexEventError(payload []byte, headers ...http.Header) (error, bool) 
 	return codexStreamErrorAfterOutput(err, sawOutput), true
 }
 
-func codexEventFailureStatus(root, errNode gjson.Result) int {
+func codexEventFailureStatus(root, errNode gjson.Result, frameHeaderEvidence ...bool) int {
 	errorCode := strings.ToLower(strings.TrimSpace(errNode.Get("code").String()))
 	if errorCode == "" {
 		errorCode = strings.ToLower(strings.TrimSpace(root.Get("code").String()))
@@ -2686,7 +2776,7 @@ func codexEventFailureStatus(root, errNode gjson.Result) int {
 	if errorCode == "cyber_policy" {
 		return http.StatusBadRequest
 	}
-	if isCodexModelCapacityError([]byte(root.Raw)) {
+	if payload := []byte(root.Raw); isCodexBillingQuotaError(payload) || isCodexModelCapacityError(payload) {
 		return http.StatusTooManyRequests
 	}
 	for _, path := range []string{"status", "status_code", "body.status", "body.status_code", "response.status_code"} {
@@ -2698,6 +2788,10 @@ func codexEventFailureStatus(root, errNode gjson.Result) int {
 		if status := int(errNode.Get(path).Int()); status >= 400 && status <= 599 {
 			return status
 		}
+	}
+
+	if len(frameHeaderEvidence) > 0 && frameHeaderEvidence[0] && isCodexWebsocketConnectionLimitError(root) {
+		return http.StatusTooManyRequests
 	}
 
 	errorType := strings.ToLower(strings.TrimSpace(errNode.Get("type").String()))
@@ -2717,6 +2811,18 @@ func codexEventFailureStatus(root, errNode gjson.Result) int {
 	default:
 		return http.StatusBadGateway
 	}
+}
+
+func isCodexWebsocketConnectionLimitError(root gjson.Result) bool {
+	for _, path := range []string{
+		"error.code", "error.type", "body.error.code", "body.error.type", "code", "error",
+		"response.error.code", "response.error.type",
+	} {
+		if strings.TrimSpace(root.Get(path).String()) == "websocket_connection_limit_reached" {
+			return true
+		}
+	}
+	return false
 }
 
 func codexErrorNodes(body []byte) [4]gjson.Result {
@@ -2755,6 +2861,19 @@ func isCodexModelCapacityError(errorBody []byte) bool {
 func isCodexUsageLimitError(errorBody []byte) bool {
 	for _, node := range codexErrorNodes(errorBody) {
 		if strings.EqualFold(strings.TrimSpace(node.Get("type").String()), "usage_limit_reached") {
+			return true
+		}
+	}
+	return false
+}
+
+func isCodexBillingQuotaError(body []byte) bool {
+	for _, node := range codexErrorNodes(body) {
+		if strings.EqualFold(strings.TrimSpace(node.Get("type").String()), "insufficient_quota") {
+			return true
+		}
+		switch strings.ToLower(strings.TrimSpace(node.Get("code").String())) {
+		case "insufficient_quota", "credit_balance_exhausted":
 			return true
 		}
 	}

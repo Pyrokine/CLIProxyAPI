@@ -36,7 +36,7 @@ func (j FileRefreshJournal) open(ctx context.Context, key string) (*os.Root, str
 func (j FileRefreshJournal) RefreshClaim(ctx context.Context, key string) (bool, error) {
 	root, dir, err := j.open(ctx, key)
 	if err != nil {
-		return false, err
+		return false, classifyClaimFailure(err)
 	}
 	defer func() { _ = root.Close() }()
 	file, err := root.OpenFile(key, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
@@ -44,7 +44,7 @@ func (j FileRefreshJournal) RefreshClaim(ctx context.Context, key string) (bool,
 		return false, nil
 	}
 	if err != nil {
-		return false, err
+		return false, classifyClaimFailure(err)
 	}
 	err = util.SecurePrivateFile(file, false)
 	if err == nil {
@@ -53,20 +53,30 @@ func (j FileRefreshJournal) RefreshClaim(ctx context.Context, key string) (bool,
 	if err == nil {
 		err = file.Sync()
 	}
-	if err = errors.Join(err, file.Close()); err != nil {
-		return false, err
-	}
+	err = errors.Join(err, file.Close())
 	// A crash must preserve the claim before any bytes can reach the issuer.
-	for {
-		if err = syncJournalDirectory(dir); err != nil {
-			return false, err
-		}
-		parent := filepath.Dir(dir)
-		if parent == dir {
+	for directory := dir; err == nil; directory = filepath.Dir(directory) {
+		err = syncJournalDirectory(directory)
+		if err == nil && filepath.Dir(directory) == directory {
 			return true, nil
 		}
-		dir = parent
 	}
+	if errRemove := root.Remove(key); errRemove != nil && !errors.Is(errRemove, os.ErrNotExist) {
+		return false, errors.Join(err, errRemove)
+	}
+	if errSync := syncJournalDirectory(dir); errSync != nil {
+		return false, errors.Join(err, errSync)
+	}
+	return false, &refreshPreSendError{Stage: "claim", Cause: err}
+}
+
+func classifyClaimFailure(err error) error {
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, os.ErrPermission) || errors.Is(err, os.ErrNotExist) || errors.Is(err, os.ErrInvalid) ||
+		isPlatformDefiniteClaimFailure(err) {
+		return &refreshPreSendError{Stage: "claim", Cause: err}
+	}
+	return err
 }
 
 func (j FileRefreshJournal) RefreshRead(ctx context.Context, key string) ([]byte, error) {

@@ -91,7 +91,7 @@ func TestSetCodexToolChoiceFromGeminiToolConfigReusesAutoChoice(t *testing.T) {
 	input := []byte(`{"tool_choice":"auto","input":[]}`)
 	config := gjson.Parse(`{"mode":"AUTO"}`)
 
-	output := setCodexToolChoiceFromGeminiToolConfig(input, config)
+	output := setCodexToolChoiceFromGeminiToolConfig(input, config, nil)
 
 	if &output[0] != &input[0] {
 		t.Fatal("AUTO tool choice caused a payload copy")

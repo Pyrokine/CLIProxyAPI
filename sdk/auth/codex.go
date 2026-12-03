@@ -124,13 +124,13 @@ func (a *CodexAuthenticator) Login(ctx context.Context, cfg *config.Config, opts
 	openBrowserForAuth("Codex", authURL, callbackPort, opts.NoBrowser)
 	fmt.Println("Waiting for Codex authentication callback...")
 
-	result, manualDescription, err := waitForOAuthCallback(oauthServer, "Codex", opts.Prompt)
+	result, err := waitForOAuthCallback(ctx, oauthServer, opts.Prompt)
 	if err != nil {
 		return nil, err
 	}
 
 	if result.Error != "" {
-		return nil, oauthcommon.NewOAuthError(result.Error, manualDescription, http.StatusBadRequest)
+		return nil, oauthcommon.NewOAuthError(result.Error, result.ErrorDescription, http.StatusBadRequest)
 	}
 
 	if result.State != state {

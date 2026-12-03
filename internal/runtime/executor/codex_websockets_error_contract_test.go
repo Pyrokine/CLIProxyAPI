@@ -1,6 +1,7 @@
 package executor
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 	"testing"
@@ -116,6 +117,26 @@ func TestCodexWebsocketConnectionLimitOriginalLocations(t *testing.T) {
 	}
 }
 
+func TestCodexWebsocketConnectionLimitUsesNestedHeaderEvidence(t *testing.T) {
+	payload := []byte(`{"type":"error","body":{"error":{"code":"websocket_connection_limit_reached"},` +
+		`"headers":{"X-Request-Id":"nested-fixture"}}}`)
+	err, handled := parseCodexWebsocketError(payload)
+	typed, ok := errors.AsType[core.ExecutionDispositionError](err)
+	if !handled || statusErrCode(err) != http.StatusTooManyRequests || !ok ||
+		typed.ExecutionDisposition().EffectScope != core.StateEffectScopeRequest ||
+		typed.ExecutionDisposition().RetryDirective != core.RetryDirectiveNoRetry {
+		t.Fatalf("expected a request-level connection rejection: %v", err)
+	}
+	if withHeaders, ok := err.(interface{ Headers() http.Header }); ok &&
+		withHeaders.Headers().Get("X-Request-Id") != "" {
+		t.Fatal("status inference changed the nested header passthrough policy")
+	}
+	root := gjson.ParseBytes(payload)
+	if status := codexEventFailureStatus(root, root.Get("body.error")); status != http.StatusBadGateway {
+		t.Fatalf("the shared classifier inferred a connection rejection without frame evidence: %d", status)
+	}
+}
+
 func TestCodexWebsocketOriginalErrorEnvelopeFallbacks(t *testing.T) {
 	for _, test := range []struct {
 		name    string
@@ -198,9 +219,13 @@ func TestCodexWebsocketErrorRetryMetadataPriority(t *testing.T) {
 				`"headers":{"Retry-After":"1"}}`,
 		},
 		{
-			name: "unknown connection outcome", status: http.StatusBadGateway,
+			name: "explicit unknown connection outcome", status: http.StatusBadGateway,
 			payload: `{"type":"error","status":502,"error":{"code":"websocket_connection_limit_reached"},` +
 				`"headers":{"Retry-After":"1"}}`,
+		},
+		{
+			name: "connection limit without status or frame headers", status: http.StatusBadGateway,
+			payload: `{"type":"error","error":{"code":"websocket_connection_limit_reached"}}`,
 		},
 	} {
 		t.Run(

@@ -195,6 +195,11 @@ func TestDeliverCodexWebsocketTerminalReadWaitsForConsumer(t *testing.T) {
 }
 
 func TestExistingCodexWebsocketSessionRejectsRotatedCredential(t *testing.T) {
+	assertExistingWebsocketSessionRejectsRotatedCredential(t)
+}
+
+func assertExistingWebsocketSessionRejectsRotatedCredential(t *testing.T) {
+	t.Helper()
 	conn := &websocket.Conn{}
 	sess := &codexWebsocketSession{
 		conn:             conn,
@@ -203,17 +208,17 @@ func TestExistingCodexWebsocketSessionRejectsRotatedCredential(t *testing.T) {
 		credentialSHA256: "credential-a",
 		proxyURL:         "http://proxy-a.example:8080",
 	}
-	if got := existingCodexWebsocketSessionConn(
+	if got := existingWebsocketSessionConn(
 		sess, sess.authID, sess.wsURL, "credential-a", sess.proxyURL,
 	); got != conn {
 		t.Fatal("matching credential and proxy did not reuse the connection")
 	}
-	if got := existingCodexWebsocketSessionConn(
+	if got := existingWebsocketSessionConn(
 		sess, sess.authID, sess.wsURL, "credential-b", sess.proxyURL,
 	); got != nil {
 		t.Fatal("rotated credential reused the old connection")
 	}
-	if got := existingCodexWebsocketSessionConn(
+	if got := existingWebsocketSessionConn(
 		sess, sess.authID, sess.wsURL, "credential-a", "http://proxy-b.example:8080",
 	); got != nil {
 		t.Fatal("changed proxy reused the old connection")

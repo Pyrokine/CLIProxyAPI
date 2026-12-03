@@ -383,21 +383,8 @@ func TestConvertCodexResponseToClaude_InterleavedItemsKeepTheirBlockIndexes(t *t
 	}
 }
 
-func TestConvertCodexResponseToClaude_SeparateContentIndexesUseSeparateTextBlocks(t *testing.T) {
-	events := collectStructuredCodexClaudeEvents(
-		t,
-		`{"type":"response.created","response":{"id":"resp_1","model":"gpt-5.5"}}`,
-		`{"type":"response.content_part.added","item_id":"msg_1","output_index"`+
-			`:0,"content_index":0,"part":{"type":"output_text","text":""}}`,
-		`{"type":"response.output_text.delta","item_id":"msg_1","output_index":0,"content_index":0,"delta":"first"}`,
-		`{"type":"response.content_part.done","item_id":"msg_1","output_index":0,"content_index":0}`,
-		`{"type":"response.content_part.added","item_id":"msg_1","output_index"`+
-			`:0,"content_index":1,"part":{"type":"output_text","text":""}}`,
-		`{"type":"response.output_text.delta","item_id":"msg_1","output_index":0,"content_index":1,"delta":"second"}`,
-		`{"type":"response.content_part.done","item_id":"msg_1","output_index":0,"content_index":1}`,
-		`{"type":"response.completed","response":{"usage":{"input_tokens":1,"output_tokens":2}}}`,
-	)
-
+func requireTwoOrderedCodexClaudeTextBlocks(t *testing.T, events []codexClaudeSSEEvent) {
+	t.Helper()
 	assertCodexClaudeBlockLifecycle(t, events)
 	starts := codexClaudeEventsByName(events, "content_block_start")
 	deltas := codexClaudeEventsByName(events, "content_block_delta")
@@ -414,6 +401,24 @@ func TestConvertCodexResponseToClaude_SeparateContentIndexesUseSeparateTextBlock
 	}
 }
 
+func TestConvertCodexResponseToClaude_SeparateContentIndexesUseSeparateTextBlocks(t *testing.T) {
+	events := collectStructuredCodexClaudeEvents(
+		t,
+		`{"type":"response.created","response":{"id":"resp_1","model":"gpt-5.5"}}`,
+		`{"type":"response.content_part.added","item_id":"msg_1","output_index"`+
+			`:0,"content_index":0,"part":{"type":"output_text","text":""}}`,
+		`{"type":"response.output_text.delta","item_id":"msg_1","output_index":0,"content_index":0,"delta":"first"}`,
+		`{"type":"response.content_part.done","item_id":"msg_1","output_index":0,"content_index":0}`,
+		`{"type":"response.content_part.added","item_id":"msg_1","output_index"`+
+			`:0,"content_index":1,"part":{"type":"output_text","text":""}}`,
+		`{"type":"response.output_text.delta","item_id":"msg_1","output_index":0,"content_index":1,"delta":"second"}`,
+		`{"type":"response.content_part.done","item_id":"msg_1","output_index":0,"content_index":1}`,
+		`{"type":"response.completed","response":{"usage":{"input_tokens":1,"output_tokens":2}}}`,
+	)
+
+	requireTwoOrderedCodexClaudeTextBlocks(t, events)
+}
+
 func TestConvertCodexResponseToClaude_DoneOnlyMessageUsesOneBlockPerTextPart(t *testing.T) {
 	events := collectStructuredCodexClaudeEvents(
 		t,
@@ -424,20 +429,7 @@ func TestConvertCodexResponseToClaude_DoneOnlyMessageUsesOneBlockPerTextPart(t *
 		`{"type":"response.completed","response":{"usage":{"input_tokens":1,"output_tokens":2}}}`,
 	)
 
-	assertCodexClaudeBlockLifecycle(t, events)
-	starts := codexClaudeEventsByName(events, "content_block_start")
-	deltas := codexClaudeEventsByName(events, "content_block_delta")
-	stops := codexClaudeEventsByName(events, "content_block_stop")
-	if len(starts) != 2 || starts[0].Data.Get("index").Int() != 0 || starts[1].Data.Get("index").Int() != 1 {
-		t.Fatalf("text starts = %#v, want indexes 0 and 1", starts)
-	}
-	if len(deltas) != 2 || deltas[0].Data.Get("delta.text").String() != "first" ||
-		deltas[1].Data.Get("delta.text").String() != "second" {
-		t.Fatalf("text deltas = %#v, want first and second", deltas)
-	}
-	if len(stops) != 2 {
-		t.Fatalf("text stops = %d, want 2", len(stops))
-	}
+	requireTwoOrderedCodexClaudeTextBlocks(t, events)
 }
 
 func TestConvertCodexResponseToClaude_CompletedClosesOpenBlocks(t *testing.T) {
