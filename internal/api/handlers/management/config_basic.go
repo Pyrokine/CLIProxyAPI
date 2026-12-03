@@ -632,7 +632,7 @@ func (h *Handler) PutConfigYAML(c *gin.Context) {
 	if !ok {
 		return
 	}
-	if !h.notifyConfigCommitted(c, callback, commit) {
+	if !h.notifyConfigCommitted(c, callback, commit) || respondConfigDirectorySyncFailure(c, commit) {
 		return
 	}
 	if warnings.cleanupErrorMessage() != "" {
@@ -761,8 +761,12 @@ func (h *Handler) commitConfigYAMLLocked(
 			}
 			return ConfigCommit{}, nil, false
 		}
-		if err := config.SaveLastGoodSnapshot(h.configFilePath, current); err != nil {
-			log.Errorf("failed to save last-good config: %v", err)
+		if err := config.SaveLastGoodSnapshot(h.configFilePath, current); errors.Is(
+			err, config.ErrInvalidLastGoodSnapshot,
+		) {
+			log.Warn(err.Error())
+		} else if err != nil {
+			log.WithError(err).Error("failed to save last-good config")
 			c.JSON(
 				http.StatusInternalServerError,
 				gin.H{"error": "backup_failed", "message": "failed to save config backup"},
@@ -793,8 +797,12 @@ func (h *Handler) commitConfigYAMLLocked(
 		)
 		return ConfigCommit{}, nil, false
 	}
-	written, err := config.WriteConfigFile(h.configFilePath, persistedData, &base)
-	if err != nil {
+	writeConfig := config.WriteConfigFile
+	if h.configFileWriter != nil {
+		writeConfig = h.configFileWriter
+	}
+	written, err := writeConfig(h.configFilePath, persistedData, &base)
+	if err != nil && !written.Exists() {
 		if errRollback := rollbackMigration(); errRollback != nil {
 			log.WithError(errRollback).
 				Error("failed to restore usage directory migration after configuration write failure")
@@ -811,15 +819,17 @@ func (h *Handler) commitConfigYAMLLocked(
 		catalog.rollbackUsage = rollbackMigration
 		catalog.written = written
 	}
-	RecordMutationEffect(mutationRequestContext(c), "configuration.persisted", "configuration")
-	digest := sha256.Sum256(persistedData)
-	commit, callback := h.publishConfigLocked(newCfg, fmt.Sprintf("%x", digest[:]))
+	ctx := mutationRequestContext(c)
+	recordConfigReplacement(ctx, err)
+	digest := sha256.Sum256(written.Data)
+	commit, callback := h.publishConfigLocked(newCfg, hex.EncodeToString(digest[:]))
+	commit.directorySyncFailed = err != nil
 	if catalog != nil {
 		commit.ModelCatalogPrepared = true
 		commit.yamlCatalog = catalog
 		catalogPrepared = true
 	}
-	RecordMutationEffect(mutationRequestContext(c), "configuration.published", "configuration")
+	RecordMutationEffect(ctx, "configuration.published", "configuration")
 	return commit, callback, true
 }
 

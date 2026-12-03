@@ -1204,11 +1204,14 @@ func TestSynthesizeAuthFileExpandsPluginMultiAuths(t *testing.T) {
 				}
 				return []*coreauth.Auth{
 					{
-						ID:         "plugin-a",
-						Provider:   "plugin",
-						FileName:   req.FileName,
-						Storage:    storage,
-						Attributes: map[string]string{"priority": "3"},
+						ID:       "plugin-a",
+						Provider: "plugin",
+						FileName: req.FileName,
+						Storage:  storage,
+						Attributes: map[string]string{
+							"priority":      "3",
+							"model_aliases": `[{"name":"real","alias":"plugin-default"}]`,
+						},
 						Metadata: map[string]any{
 							"type": "plugin", "request-retry": 2,
 							"headers": map[string]any{"X-Test": "value"},
@@ -1251,6 +1254,12 @@ func TestSynthesizeAuthFileExpandsPluginMultiAuths(t *testing.T) {
 		aliases := coreauth.OAuthModelAliasesFromAttributes(auth.Attributes)
 		if len(aliases) != 1 || aliases[0].Alias != "short" {
 			t.Fatalf("plugin %s model aliases = %#v", auth.ID, aliases)
+		}
+		if auth.ID == "plugin-a" {
+			defaults := coreauth.PluginOAuthModelAliasDefaults(auth)
+			if len(defaults) != 1 || defaults[0].Alias != "plugin-default" {
+				t.Fatalf("plugin default aliases = %#v", defaults)
+			}
 		}
 		if _, present := auth.Metadata["request_scoped_errors"]; !present {
 			t.Fatalf("plugin %s lost source request rules", auth.ID)

@@ -656,6 +656,10 @@ streaming:
 #     interactions: false # Omission also uses the regular Vertex route.
 #     openapi: null # true 选 OpenAPI，false 选 Vertex 原生接口，省略时按发布者选择
 #     openapi-location: "" # 使用项目资源路径时，可为 OpenAPI 请求指定区域
+#     request-scoped-errors:
+#       - status: 400
+#         match: ["invalid model input"]
+#         action: stop # 结束当前请求，不冷却凭证
 #     base-url: "" # Empty uses the built-in Vertex endpoint.
 #     proxy-url: "socks5://proxy.example.com:1080" # optional per-key proxy override
 #     headers:

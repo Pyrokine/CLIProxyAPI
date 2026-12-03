@@ -39,18 +39,50 @@ func (w *Watcher) start(ctx context.Context) error {
 	}
 	log.Debugf("watching config directory: %s", configDir)
 
-	if w.normalizeAuthPath(configDir) != w.normalizeAuthPath(w.authDir) {
+	if w.normalizedFilePath(configDir) != w.normalizedFilePath(w.authDir) {
 		if errAddAuthDir := w.watcher.Add(w.authDir); errAddAuthDir != nil {
+			_ = w.watcher.Remove(configDir)
 			log.Errorf("failed to watch auth directory %s: %v", w.authDir, errAddAuthDir)
 			return errAddAuthDir
 		}
 		log.Debugf("watching auth directory: %s", w.authDir)
 	}
+	w.refreshConfigFileWatch()
 
 	go w.processEvents(ctx)
 
 	w.reloadClients(true, nil, false)
 	return nil
+}
+
+// The parent directory detects replacement; the file watch detects writes through links and mounts.
+func (w *Watcher) refreshConfigFileWatch() {
+	if w.watcher == nil {
+		return
+	}
+	path, err := filepath.EvalSymlinks(w.configPath)
+	if err == nil {
+		path, err = filepath.Abs(path)
+	}
+	var info os.FileInfo
+	if err == nil {
+		info, err = os.Stat(path)
+	}
+	if err == nil && path == w.configWatchPath && w.configWatchInfo != nil && os.SameFile(w.configWatchInfo, info) {
+		return
+	}
+	if w.configWatchPath != "" {
+		_ = w.watcher.Remove(w.configWatchPath)
+		w.configWatchPath, w.configWatchInfo = "", nil
+	}
+	if err != nil {
+		return
+	}
+	if err = w.watcher.Add(path); err != nil {
+		log.WithError(err).Warnf("could not watch config file %s; watching its directory", w.configPath)
+		return
+	}
+	w.configWatchPath, w.configWatchInfo = path, info
 }
 
 func (w *Watcher) processEvents(ctx context.Context) {
@@ -77,14 +109,27 @@ func (w *Watcher) handleEvent(event fsnotify.Event) {
 		return
 	}
 	// Filter only relevant events: config file or auth-dir JSON files.
-	configOps := fsnotify.Write | fsnotify.Create | fsnotify.Rename
+	configOps := fsnotify.Write | fsnotify.Create | fsnotify.Rename | fsnotify.Remove
 	normalizedName := w.normalizedFilePath(event.Name)
 	normalizedConfigPath := w.normalizedFilePath(w.configPath)
+	watchedPath := w.normalizedFilePath(w.configWatchPath)
+	isConfigEvent := normalizedName != "" && event.Op&configOps != 0 &&
+		(normalizedName == normalizedConfigPath || normalizedName == watchedPath)
+	if !isConfigEvent && event.Op&configOps != 0 && normalizedConfigPath != "" &&
+		w.configWatchInfo != nil && filepath.Dir(normalizedName) == filepath.Dir(normalizedConfigPath) {
+		if watchedPath != normalizedConfigPath {
+			// A relative symlink can change target when a sibling link is replaced.
+			info, err := os.Stat(w.configPath)
+			isConfigEvent = err == nil && !os.SameFile(w.configWatchInfo, info)
+		} else if strings.EqualFold(filepath.Base(normalizedName), filepath.Base(normalizedConfigPath)) {
+			info, err := os.Stat(event.Name)
+			isConfigEvent = err == nil && os.SameFile(w.configWatchInfo, info)
+		}
+	}
 	w.clientsMutex.RLock()
 	authDir := w.authDir
 	w.clientsMutex.RUnlock()
 	normalizedAuthDir := w.normalizedFilePath(authDir)
-	isConfigEvent := normalizedName == normalizedConfigPath && event.Op&configOps != 0
 	authOps := fsnotify.Create | fsnotify.Write | fsnotify.Remove | fsnotify.Rename
 	isAuthJSON := pathWithinDirectory(normalizedName, normalizedAuthDir) &&
 		strings.EqualFold(filepath.Ext(normalizedName), ".json") && event.Op&authOps != 0
@@ -98,6 +143,12 @@ func (w *Watcher) handleEvent(event fsnotify.Event) {
 
 	// Handle config file changes
 	if isConfigEvent {
+		w.refreshConfigFileWatch()
+		if event.Op&(fsnotify.Remove|fsnotify.Rename) != 0 && w.configWatchPath == "" {
+			if _, err := os.Stat(w.configPath); err != nil {
+				return
+			}
+		}
 		log.Debugf(
 			"config file change details - operation: %s, timestamp: %s", event.Op.String(),
 			now.Format("2006-01-02 15:04:05.000"),

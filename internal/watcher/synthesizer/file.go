@@ -236,6 +236,7 @@ func synthesizeFileAuthsRaw(ctx *SynthesisContext, fullPath string, data []byte)
 				if errProfile := coreauth.ApplyClaudeFingerprintProfileMetadata(auth, metadata); errProfile != nil {
 					return nil, errProfile
 				}
+				coreauth.SavePluginOAuthModelAliasDefaults(auth)
 				if _, specified := metadata["model_aliases"]; specified {
 					if errAliases := coreauth.SetOAuthModelAliasesAttribute(
 						auth, perAccountModelAliases,

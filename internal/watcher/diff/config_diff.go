@@ -1031,6 +1031,14 @@ func BuildConfigChangeDetails(oldCfg, newCfg *config.Config) []string {
 					),
 				)
 			}
+			if !reflect.DeepEqual(o.RequestScopedErrors, n.RequestScopedErrors) {
+				changes = append(
+					changes, fmt.Sprintf(
+						"vertex[%d].request-scoped-errors: updated (%d -> %d entries)",
+						i, len(o.RequestScopedErrors), len(n.RequestScopedErrors),
+					),
+				)
+			}
 			if strings.TrimSpace(o.BaseURL) != strings.TrimSpace(n.BaseURL) {
 				changes = append(
 					changes, fmt.Sprintf(

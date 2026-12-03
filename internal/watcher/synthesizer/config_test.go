@@ -675,6 +675,11 @@ func TestConfigSynthesizer_VertexCompat(t *testing.T) {
 					APIKey:  "vertex-key-123",
 					BaseURL: "https://vertex.googleapis.com",
 					Prefix:  "vertex-prod",
+					RequestScopedErrors: []config.RequestScopedErrorRule{
+						{
+							Status: 400, Action: "stop", Match: []string{"synthetic invalid request"},
+						},
+					},
 				},
 			},
 		},
@@ -698,6 +703,11 @@ func TestConfigSynthesizer_VertexCompat(t *testing.T) {
 	}
 	if auths[0].Prefix != "vertex-prod" {
 		t.Errorf("expected prefix vertex-prod, got %s", auths[0].Prefix)
+	}
+	ctx.Config.VertexCompatAPIKey[0].RequestScopedErrors[0].Match[0] = "replacement"
+	rules, ok := auths[0].Metadata["request_scoped_errors"].([]config.RequestScopedErrorRule)
+	if !ok || len(rules) != 1 || rules[0].Status != 400 || rules[0].Match[0] != "synthetic invalid request" {
+		t.Fatalf("synthesized request rules = %#v", rules)
 	}
 }
 

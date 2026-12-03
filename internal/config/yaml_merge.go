@@ -779,7 +779,8 @@ func isKnownDefaultValue(path []string, node *yaml.Node) bool {
 			if (path[1] == "disable-cooling" && node.Tag == "!!bool") ||
 				(path[0] == "claude-api-key" && path[1] == "native-tool-search" && node.Tag == "!!bool") ||
 				(path[0] == "codex-api-key" && path[1] == "disable-codex-cloaking" && node.Tag == "!!bool") ||
-				(path[0] == "vertex-api-key" && path[1] == "interactions" && node.Tag == "!!bool") ||
+				(path[0] == "vertex-api-key" && (path[1] == "interactions" ||
+					path[1] == "openapi") && node.Tag == "!!bool") ||
 				(path[1] == "request-retry" && node.Tag == "!!int") {
 				return false
 			}
@@ -791,9 +792,11 @@ func isKnownDefaultValue(path []string, node *yaml.Node) bool {
 		path[2] == "use-max-completion-tokens" && node != nil && node.Tag == "!!bool" {
 		return false
 	}
-	if len(path) == 3 && (path[0] == "oauth-model-alias" || path[0] == "oauth-settings") &&
-		path[1] == "vertex" && path[2] == "openapi" && node != nil && node.Tag == "!!bool" {
-		return false
+	if len(path) == 3 && path[2] == "openapi" && node != nil && node.Tag == "!!bool" {
+		if (path[0] == "vertex-api-key" && path[1] == "models") ||
+			((path[0] == "oauth-model-alias" || path[0] == "oauth-settings") && path[1] == "vertex") {
+			return false
+		}
 	}
 
 	// Weight is pointer-backed, so an explicit zero is meaningful and must be preserved.

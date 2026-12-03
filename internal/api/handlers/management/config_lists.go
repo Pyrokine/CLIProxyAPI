@@ -296,24 +296,9 @@ func (h *Handler) putStringList(
 	validate func(string) error,
 	transform func([]string, []string) ([]string, error),
 ) {
-	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 10<<20)
-	data, err := handlers.ReadRequestBodyWithLimit(c, 10<<20)
-	if err != nil {
-		rejectMutation(mutationRequestContext(c))
-		c.JSON(400, gin.H{"error": "failed to read body"})
+	submitted, ok := readListReplacement[string](c)
+	if !ok {
 		return
-	}
-	var submitted []string
-	if err = json.Unmarshal(data, &submitted); err != nil {
-		var obj struct {
-			Items []string `json:"items"`
-		}
-		if err2 := json.Unmarshal(data, &obj); err2 != nil || len(obj.Items) == 0 {
-			rejectMutation(mutationRequestContext(c))
-			c.JSON(400, gin.H{"error": "invalid body"})
-			return
-		}
-		submitted = obj.Items
 	}
 	if _, ok := h.mutateConfig(
 		c, func(next *config.Config) error {
@@ -322,10 +307,11 @@ func (h *Handler) putStringList(
 			}
 			arr := append([]string(nil), submitted...)
 			if transform != nil {
-				arr, err = transform(arr, get(next))
+				transformed, err := transform(arr, get(next))
 				if err != nil {
 					return err
 				}
+				arr = transformed
 			}
 			if validate != nil {
 				for _, value := range arr {
@@ -1021,19 +1007,20 @@ func (h *Handler) PatchVertexCompatKey(c *gin.Context) {
 		h, c, vertexCompatKeyResource, func(entry *config.VertexCompatKey, raw json.RawMessage) error {
 			var p struct {
 				configCredentialOverridesPatch
-				APIKey          *string                     `json:"api-key"`
-				Priority        *int                        `json:"priority"`
-				Weight          json.RawMessage             `json:"weight"`
-				Prefix          *string                     `json:"prefix"`
-				BaseURL         *string                     `json:"base-url"`
-				ClearBaseURL    bool                        `json:"clear-base-url"`
-				ProxyURL        *string                     `json:"proxy-url"`
-				Headers         *map[string]string          `json:"headers"`
-				Models          *[]config.VertexCompatModel `json:"models"`
-				ExcludedModels  *[]string                   `json:"excluded-models"`
-				Interactions    json.RawMessage             `json:"interactions"`
-				OpenAPI         json.RawMessage             `json:"openapi"`
-				OpenAPILocation *string                     `json:"openapi-location"`
+				APIKey              *string                          `json:"api-key"`
+				Priority            *int                             `json:"priority"`
+				Weight              json.RawMessage                  `json:"weight"`
+				Prefix              *string                          `json:"prefix"`
+				BaseURL             *string                          `json:"base-url"`
+				ClearBaseURL        bool                             `json:"clear-base-url"`
+				ProxyURL            *string                          `json:"proxy-url"`
+				Headers             *map[string]string               `json:"headers"`
+				Models              *[]config.VertexCompatModel      `json:"models"`
+				ExcludedModels      *[]string                        `json:"excluded-models"`
+				Interactions        json.RawMessage                  `json:"interactions"`
+				OpenAPI             json.RawMessage                  `json:"openapi"`
+				OpenAPILocation     *string                          `json:"openapi-location"`
+				RequestScopedErrors *[]config.RequestScopedErrorRule `json:"request-scoped-errors"`
 			}
 			if err := json.Unmarshal(raw, &p); err != nil {
 				return err
@@ -1084,6 +1071,7 @@ func (h *Handler) PatchVertexCompatKey(c *gin.Context) {
 			}
 			setTrimmed(p.OpenAPILocation, &entry.OpenAPILocation)
 			setExcludedModels(p.ExcludedModels, &entry.ExcludedModels)
+			setRequestScopedErrors(p.RequestScopedErrors, &entry.RequestScopedErrors)
 			return nil
 		},
 	)
@@ -1108,7 +1096,6 @@ func (h *Handler) PutOAuthExcludedModels(c *gin.Context) {
 	if _, ok = h.mutateConfig(
 		c, func(next *config.Config) error {
 			next.OAuthExcludedModels = config.NormalizeOAuthExcludedModels(entries)
-			next.PruneGloballyExcludedAPIKeyRules()
 			return nil
 		},
 	); ok {
@@ -1153,7 +1140,6 @@ func (h *Handler) PatchOAuthExcludedModels(c *gin.Context) {
 				next.OAuthExcludedModels = make(map[string][]string)
 			}
 			next.OAuthExcludedModels[provider] = normalized
-			next.PruneGloballyExcludedAPIKeyRules()
 			return nil
 		},
 	); ok {

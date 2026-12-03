@@ -1,6 +1,7 @@
 package config
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -582,5 +583,25 @@ func TestSaveLastGoodReplacesBackupAtomically(t *testing.T) {
 	}
 	if string(written) != "port: 9090\n" {
 		t.Fatalf("last-good content = %q, want current config", written)
+	}
+}
+
+func TestSaveLastGoodRejectsDamagedSource(t *testing.T) {
+	for _, damaged := range []string{"", "# no configuration document\n", "null\n", "port: [\n", "port: 99999\n"} {
+		path := filepath.Join(t.TempDir(), "fixture.yaml")
+		lastGood := LastGoodPath(path)
+		const valid = "port: 8317\n"
+		if err := os.WriteFile(lastGood, []byte(valid), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(damaged), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := SaveLastGood(path); !errors.Is(err, ErrInvalidLastGoodSnapshot) {
+			t.Fatalf("copy invalid source %q: %v", damaged, err)
+		}
+		if got, err := os.ReadFile(lastGood); err != nil || string(got) != valid {
+			t.Fatalf("invalid source %q changed the recovery point: got=%q err=%v", damaged, got, err)
+		}
 	}
 }

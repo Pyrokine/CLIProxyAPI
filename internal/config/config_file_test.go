@@ -32,6 +32,35 @@ func TestConfigFileRejectsSameBytesFromAnotherFile(t *testing.T) {
 	}
 }
 
+func TestConfigFileDirectorySyncFailureReturnsPublishedSnapshot(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "fixture.yaml")
+	base, err := WriteConfigFile(path, []byte("port: 8317\n"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	candidate := []byte("port: 8318\n")
+	syncFailure := errors.New("synthetic directory sync failure")
+	written, err := writeConfigFile(
+		path, candidate, &base, func(_ string) error {
+			if current, err := os.ReadFile(path); err != nil || !bytes.Equal(current, candidate) {
+				t.Fatalf("sync preceded replacement: current=%q err=%v", current, err)
+			}
+			return syncFailure
+		},
+	)
+	if !errors.Is(err, ErrConfigDirectorySync) || !errors.Is(err, syncFailure) || !written.Exists() ||
+		!bytes.Equal(written.Data, candidate) {
+		t.Fatalf("published=%t data=%q err=%v", written.Exists(), written.Data, err)
+	}
+	if err = written.Check(path); err != nil {
+		t.Fatalf("written snapshot no longer identifies the replacement: %v", err)
+	}
+	if rejected, err := WriteConfigFile(path, []byte("port: 8319\n"), &base); !errors.Is(err, ErrConfigFileChanged) ||
+		rejected.Exists() {
+		t.Fatalf("stale writer: published=%t err=%v", rejected.Exists(), err)
+	}
+}
+
 func TestConfigFileSerializesCompetingProcesses(t *testing.T) {
 	const value = "port: 8318\n"
 	if path := os.Getenv("SYNTHETIC_CONFIG_FILE"); path != "" {

@@ -34,16 +34,6 @@ type APIKeyRule struct {
 	Limits          []APIKeyPolicyLimit `yaml:"limits,omitempty" json:"limits,omitempty"`
 }
 
-func (rule APIKeyRule) isEmpty() bool {
-	return len(rule.BlockedModels) == 0 &&
-		len(rule.Providers) == 0 &&
-		len(rule.CanonicalModels) == 0 &&
-		len(rule.ModelMappings) == 0 &&
-		strings.TrimSpace(rule.PolicyProfile) == "" &&
-		strings.TrimSpace(rule.ReservationTTL) == "" &&
-		len(rule.Limits) == 0
-}
-
 func (cfg *SDKConfig) APIKeyRule(apiKey string) (APIKeyRule, bool) {
 	if cfg == nil || len(cfg.APIKeyRules) == 0 {
 		return APIKeyRule{}, false
@@ -149,43 +139,13 @@ func (cfg *SDKConfig) APIKeyBlocksModel(apiKey string, model string) bool {
 	return cfg.blockedModelMatches(rule.BlockedModels, model)
 }
 
-func (cfg *Config) PruneGloballyExcludedAPIKeyRules() {
-	if cfg == nil || len(cfg.APIKeyRules) == 0 || len(cfg.OAuthExcludedModels) == 0 {
-		return
-	}
-	excluded := make([]string, 0)
-	for _, models := range cfg.OAuthExcludedModels {
-		excluded = append(excluded, models...)
-	}
-	if len(excluded) == 0 {
-		return
-	}
-	for apiKey, rule := range cfg.APIKeyRules {
-		blockedModels := make([]string, 0, len(rule.BlockedModels))
-		for _, model := range rule.BlockedModels {
-			if strings.TrimSpace(model) == "" || blockedModelMatches(excluded, model) {
-				continue
-			}
-			blockedModels = append(blockedModels, model)
-		}
-		rule.BlockedModels = blockedModels
-		if rule.isEmpty() {
-			delete(cfg.APIKeyRules, apiKey)
-			continue
-		}
-		cfg.APIKeyRules[apiKey] = rule
-	}
-	if len(cfg.APIKeyRules) == 0 {
-		cfg.APIKeyRules = nil
-	}
-}
+// PruneGloballyExcludedAPIKeyRules leaves API key rules unchanged.
+//
+// Deprecated: Provider OAuth exclusions affect model availability only. Keep the independent API key rules.
+func (*Config) PruneGloballyExcludedAPIKeyRules() {}
 
 func (cfg *SDKConfig) blockedModelMatches(patterns []string, model string) bool {
 	return blockedModelCandidateMatches(patterns, cfg.modelAccessCandidates(model))
-}
-
-func blockedModelMatches(patterns []string, model string) bool {
-	return blockedModelCandidateMatches(patterns, modelMatchCandidates(model))
 }
 
 func blockedModelCandidateMatches(patterns []string, modelCandidates []string) bool {

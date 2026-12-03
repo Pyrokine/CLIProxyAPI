@@ -211,7 +211,7 @@ func (w *Watcher) reloadConfigSnapshot(snapshot *configSnapshot) bool {
 		}
 	}
 
-	authDirChanged := w.normalizeAuthPath(previousAuthDir) != w.normalizeAuthPath(newConfig.AuthDir)
+	authDirChanged := w.normalizedFilePath(previousAuthDir) != w.normalizedFilePath(newConfig.AuthDir)
 	retryConfigChanged := oldConfig != nil &&
 		(oldConfig.RequestRetry !=
 			newConfig.RequestRetry ||
@@ -238,7 +238,7 @@ func (w *Watcher) reloadConfigSnapshot(snapshot *configSnapshot) bool {
 	newAuthWatchAdded := false
 	configDir := filepath.Dir(w.configPath)
 	if authDirChanged && w.watcher != nil &&
-		w.normalizeAuthPath(configDir) != w.normalizeAuthPath(newAuthDir) {
+		w.normalizedFilePath(configDir) != w.normalizedFilePath(newAuthDir) {
 		if errMkdir := os.MkdirAll(newAuthDir, 0o700); errMkdir != nil {
 			log.Errorf("failed to create new auth directory %s: %v", newAuthDir, errMkdir)
 			return false
@@ -292,7 +292,7 @@ func (w *Watcher) reloadConfigSnapshot(snapshot *configSnapshot) bool {
 		return false
 	}
 	if authDirChanged && w.watcher != nil &&
-		w.normalizeAuthPath(configDir) != w.normalizeAuthPath(previousAuthDir) {
+		w.normalizedFilePath(configDir) != w.normalizedFilePath(previousAuthDir) {
 		if errRemove := w.watcher.Remove(previousAuthDir); errRemove != nil {
 			log.Warnf("failed to remove old auth directory watch %s: %v", previousAuthDir, errRemove)
 		}

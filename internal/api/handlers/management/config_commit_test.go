@@ -4,11 +4,14 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -161,6 +164,197 @@ func TestPutDebugCreatesMissingConfig(t *testing.T) {
 	}
 	if _, err = os.Stat(config.LastGoodPath(configPath)); !os.IsNotExist(err) {
 		t.Fatalf("unexpected last-good file for first config creation: %v", err)
+	}
+}
+
+func TestManagementSaveBacksUpOnlyValidSource(t *testing.T) {
+	for _, tt := range []struct {
+		name, current string
+		wantRecovered int
+		structured    bool
+	}{
+		{"invalid YAML", "port: [\n", 8317, false},
+		{"invalid config", "port: 99999\n", 8317, false},
+		{"valid config", "port: 8316\n", 8316, false},
+		{"structured save over invalid config", "port: 99999\n", 8317, true},
+	} {
+		t.Run(
+			tt.name, func(t *testing.T) {
+				path := filepath.Join(t.TempDir(), "config.yaml")
+				if err := os.WriteFile(config.LastGoodPath(path), []byte("port: 8317\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(path, []byte(tt.current), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				h := &Handler{cfg: &config.Config{Port: 8317}, configFilePath: path}
+				route, body, save := "/config.yaml", "port: 8318\ndebug: true\n", h.PutConfigYAML
+				if tt.structured {
+					route, body, save = "/debug", `{"value":true}`, h.PutDebug
+				}
+				c, response := newConfigCommitTestContext(http.MethodPut, route, body)
+				save(c)
+				written, err := config.LoadConfig(path)
+				if response.Code != http.StatusOK || err != nil || !h.configSnapshot().Debug || !written.Debug {
+					t.Fatalf(
+						"save returned %d, state=%+v, body=%s, err=%v", response.Code, h.ConfigState(),
+						response.Body.String(), err,
+					)
+				}
+				if err := os.WriteFile(path, []byte("port: [\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				recovered, actualPath, fallback, err := config.LoadWithFallback(path)
+				if err != nil || !fallback || actualPath != path || recovered.Port != tt.wantRecovered {
+					t.Fatalf("recover config=%+v fallback=%t err=%v", recovered, fallback, err)
+				}
+			},
+		)
+	}
+}
+
+func TestConfigCommitDirectorySyncFailureReportsPartial(t *testing.T) {
+	for _, structured := range []bool{false, true} {
+		t.Run(
+			fmt.Sprintf("structured=%t", structured), func(t *testing.T) {
+				root := t.TempDir()
+				path := filepath.Join(root, "config.yaml")
+				from, to := filepath.Join(root, "usage-before"), filepath.Join(root, "usage-after")
+				before := fmt.Sprintf("port: 8317\ndebug: false\nusage-data-dir: %q\n", from)
+				if err := os.WriteFile(path, []byte(before), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				store, err := openManagementStateStore(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = store.Close() })
+				h := &Handler{
+					cfg: &config.Config{Port: 8317, UsageDataDir: from}, configFilePath: path, stateStore: store,
+				}
+				var applied ConfigCommit
+				h.configCommitted = func(_ context.Context, commit ConfigCommit) error {
+					applied = commit
+					return nil
+				}
+				engine := resourceMutationEngine(t, h)
+				engine.GET("/v0/management/mutations/:mutation_id", h.GetMutationResult)
+				engine.GET("/v0/management/config.yaml", h.GetConfigYAML)
+				route, body := "/v0/management/config.yaml", fmt.Sprintf(
+					"port: 8317\ndebug: true\nusage-data-dir: %q\n", to,
+				)
+				if structured {
+					route, body = "/v0/management/debug", `{"value":true}`
+					engine.PUT(route, h.PutDebug)
+					h.configCandidateWriter = func(path string, candidate *config.Config) (string, error) {
+						hash, err := config.SaveConfigPreserveCommentsWithDigest(path, candidate)
+						return hash, errors.Join(err, config.ErrConfigDirectorySync)
+					}
+				} else {
+					engine.PUT(route, h.PutConfigYAML)
+					h.configFileWriter = func(path string, data []byte, base *config.FileSnapshot) (
+						config.FileSnapshot,
+						error,
+					) {
+						written, err := config.WriteConfigFile(path, data, base)
+						return written, errors.Join(err, config.ErrConfigDirectorySync)
+					}
+				}
+				request := httptest.NewRequest(http.MethodPut, route, strings.NewReader(body))
+				response := httptest.NewRecorder()
+				engine.ServeHTTP(response, request)
+				result := decodeMutationHeader(t, response)
+				want := []MutationEffect{
+					{Kind: "configuration.replaced", Target: "configuration"},
+					{Kind: "configuration.published", Target: "configuration"},
+					{Kind: "configuration.runtime_applied", Target: "configuration"},
+				}
+				if response.Code != http.StatusServiceUnavailable ||
+					!strings.Contains(response.Body.String(), `"error":"config_directory_sync_failed"`) ||
+					result.Outcome != "partial" || !reflect.DeepEqual(result.Effects, want) {
+					t.Fatalf("status=%d body=%s receipt=%+v", response.Code, response.Body.String(), result)
+				}
+				stored, err := os.ReadFile(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if applied.Generation != 1 || !applied.Config.Debug || applied.Config != h.configSnapshot() ||
+					applied.ConfigFileHash != fmt.Sprintf("%x", sha256.Sum256(stored)) {
+					t.Fatalf("runtime configuration=%+v file=%q", applied, stored)
+				}
+				if !structured {
+					pending, err := PendingUsageDataDirMigration(t.Context(), path, to)
+					if err != nil || pending == nil || pending.From != from || applied.Config.UsageDataDir != to {
+						t.Fatalf("migration=%+v config=%+v err=%v", pending, applied.Config, err)
+					}
+				}
+				backup, err := os.ReadFile(config.LastGoodPath(path))
+				if err != nil || string(backup) != before {
+					t.Fatalf("last-good=%q err=%v", backup, err)
+				}
+				read := mutationResultRequest(engine, http.MethodGet, "/v0/management/mutations/"+result.MutationID, "")
+				var persisted MutationResult
+				if err := json.Unmarshal(read.Body.Bytes(), &persisted); err != nil || read.Code != http.StatusOK ||
+					!reflect.DeepEqual(persisted, result) {
+					t.Fatalf("readback status=%d body=%s err=%v", read.Code, read.Body.String(), err)
+				}
+				read = mutationResultRequest(engine, http.MethodGet, "/v0/management/config.yaml", "")
+				if read.Code != http.StatusOK || read.Header().Get("ETag") == "" ||
+					!strings.Contains(read.Body.String(), "debug: true") {
+					t.Fatalf("config readback status=%d body=%s", read.Code, read.Body.String())
+				}
+			},
+		)
+	}
+}
+
+func TestPutConfigYAMLConflictDuringWriteRestoresMigration(t *testing.T) {
+	root := t.TempDir()
+	path := filepath.Join(root, "config.yaml")
+	from, to := filepath.Join(root, "usage-before"), filepath.Join(root, "usage-after")
+	before := fmt.Sprintf("port: 8317\nusage-data-dir: %q\n", from)
+	newer := []byte(fmt.Sprintf("port: 8319\nusage-data-dir: %q\n", from))
+	if err := os.WriteFile(path, []byte(before), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	store, err := openManagementStateStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	h := &Handler{cfg: &config.Config{Port: 8317, UsageDataDir: from}, configFilePath: path, stateStore: store}
+	h.configFileWriter = func(path string, data []byte, base *config.FileSnapshot) (config.FileSnapshot, error) {
+		if _, err := config.WriteConfigFile(path, newer, base); err != nil {
+			t.Fatal(err)
+		}
+		return config.WriteConfigFile(path, data, base)
+	}
+	const route = "/v0/management/config.yaml"
+	engine := resourceMutationEngine(t, h)
+	engine.GET(route, h.GetConfigYAML)
+	engine.PUT(route, h.PutConfigYAML)
+	read := mutationResultRequest(engine, http.MethodGet, route, "")
+	etag := read.Header().Get("ETag")
+	if read.Code != http.StatusOK || etag == "" {
+		t.Fatalf("config read status=%d body=%s", read.Code, read.Body.String())
+	}
+	request := httptest.NewRequest(
+		http.MethodPut, route,
+		strings.NewReader(fmt.Sprintf("port: 8318\nusage-data-dir: %q\n", to)),
+	)
+	request.Header.Set("If-Match", etag)
+	response := httptest.NewRecorder()
+	engine.ServeHTTP(response, request)
+	result := decodeMutationHeader(t, response)
+	if response.Code != http.StatusPreconditionFailed || result.Outcome != "rejected" || result.ConfirmedEffect ||
+		h.ConfigState().Generation != 0 {
+		t.Fatalf("status=%d body=%s receipt=%+v", response.Code, response.Body.String(), result)
+	}
+	if data, err := os.ReadFile(path); err != nil || string(data) != string(newer) {
+		t.Fatalf("concurrent config changed: data=%q err=%v", data, err)
+	}
+	if pending, err := PendingUsageDataDirMigration(t.Context(), path, to); err != nil || pending != nil {
+		t.Fatalf("rejected config left migration=%+v err=%v", pending, err)
 	}
 }
 

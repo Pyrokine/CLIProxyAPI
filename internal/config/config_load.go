@@ -378,8 +378,18 @@ func SaveLastGood(configFilePath string) error {
 	return SaveLastGoodSnapshot(configFilePath, data)
 }
 
-// SaveLastGoodSnapshot backs up the bytes of the config revision the caller read.
+var ErrInvalidLastGoodSnapshot = errors.New("current configuration is invalid; last-good backup was not updated")
+
+// SaveLastGoodSnapshot backs up a valid revision without re-reading the source file.
 func SaveLastGoodSnapshot(configFilePath string, data []byte) error {
+	var document yaml.Node
+	if err := yaml.Unmarshal(data, &document); err != nil || len(document.Content) != 1 ||
+		document.Content[0].Kind != yaml.MappingNode {
+		return ErrInvalidLastGoodSnapshot
+	}
+	if _, err := ParseConfigBytes(data); err != nil {
+		return ErrInvalidLastGoodSnapshot
+	}
 	_, err := WriteConfigFile(LastGoodPath(configFilePath), data, nil)
 	return err
 }

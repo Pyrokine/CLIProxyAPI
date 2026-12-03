@@ -100,18 +100,24 @@ func (h *Handler) commitConfigYAMLCatalog(
 ) error {
 	prepared := commit.yamlCatalog
 	restore := func() (string, error) {
+		var hash string
+		var fileError error
+		if prepared.previousExists {
+			var restored config.FileSnapshot
+			restored, fileError = config.WriteConfigFile(h.configFilePath, prepared.previousYAML, &prepared.written)
+			if restored.Exists() {
+				digest := sha256.Sum256(restored.Data)
+				hash = hex.EncodeToString(digest[:])
+			}
+		} else {
+			fileError = config.RemoveConfigFile(h.configFilePath, prepared.written)
+		}
+		// The migration rollback checks which destination the config file still references.
 		var usageError error
 		if prepared.rollbackUsage != nil {
 			usageError = prepared.rollbackUsage()
 		}
-		if !prepared.previousExists {
-			return "", errors.Join(usageError, config.RemoveConfigFile(h.configFilePath, prepared.written))
-		}
-		if _, err := config.WriteConfigFile(h.configFilePath, prepared.previousYAML, &prepared.written); err != nil {
-			return "", errors.Join(usageError, err)
-		}
-		digest := sha256.Sum256(prepared.previousYAML)
-		return hex.EncodeToString(digest[:]), usageError
+		return hash, errors.Join(fileError, usageError)
 	}
 	err := h.commitModelCatalogTransaction(
 		ctx, callback, commit, prepared.transaction.Document(), prepared.transaction.BaseDocument(),

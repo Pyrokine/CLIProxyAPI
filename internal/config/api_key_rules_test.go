@@ -62,32 +62,17 @@ func TestModelCatalogModelEnabled(t *testing.T) {
 	}
 }
 
-func TestPruneGloballyExcludedAPIKeyRules(t *testing.T) {
+func TestPruneGloballyExcludedAPIKeyRulesPreservesSDKPolicy(t *testing.T) {
 	cfg := &Config{
 		APIKeyRules: map[string]APIKeyRule{
-			"sk-test": {
-				BlockedModels: []string{"claude-opus-4-7", "models/gemini-2.5-pro", "claude-sonnet-4-6", ""},
-			},
-			"sk-empty": {BlockedModels: []string{"claude-opus-4-7"}},
+			"fixture-key": {BlockedModels: []string{"claude-opus-4-7"}},
 		},
-		OAuthExcludedModels: map[string][]string{
-			"claude": {"claude-opus-*"},
-			"gemini": {"models/gemini-2.5-pro"},
-		},
+		OAuthExcludedModels: map[string][]string{"claude": {"claude-opus-*"}},
 	}
 
 	cfg.PruneGloballyExcludedAPIKeyRules()
 
-	if cfg.APIKeyBlocksModel("sk-test", "claude-opus-4-7") {
-		t.Fatal("expected globally excluded wildcard model to be removed from API key rule")
-	}
-	if cfg.APIKeyBlocksModel("sk-test", "models/gemini-2.5-pro") {
-		t.Fatal("expected globally excluded resource-prefixed model to be removed from API key rule")
-	}
-	if !cfg.APIKeyBlocksModel("sk-test", "claude-sonnet-4-6") {
-		t.Fatal("expected non-global API key block to remain")
-	}
-	if _, ok := cfg.APIKeyRules["sk-empty"]; ok {
-		t.Fatal("expected empty API key rule to be removed")
+	if !cfg.APIKeyBlocksModel("fixture-key", "claude-opus-4-7") {
+		t.Fatal("provider exclusion changed the caller's model restrictions")
 	}
 }

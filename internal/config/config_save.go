@@ -74,8 +74,8 @@ func SaveConfigPreserveComments(configFile string, cfg *Config) error {
 	return err
 }
 
-// SaveConfigPreserveCommentsWithDigest writes the config and returns the SHA-256
-// of the exact bytes atomically published to configFile.
+// SaveConfigPreserveCommentsWithDigest returns the SHA-256 of the exact bytes
+// published to configFile, including when ErrConfigDirectorySync is returned.
 func SaveConfigPreserveCommentsWithDigest(configFile string, cfg *Config) (string, error) {
 	return saveConfigPreserveComments(configFile, cfg, false)
 }
@@ -445,11 +445,12 @@ func writeYAMLNodeWithDigest(filePath string, node *yaml.Node, base *FileSnapsho
 		return "", err
 	}
 	data := PreserveConfigYAMLBOM(base.Data, buf.Bytes())
-	digest := sha256.Sum256(data)
-	if _, err := WriteConfigFile(filePath, data, base); err != nil {
+	written, err := WriteConfigFile(filePath, data, base)
+	if !written.Exists() {
 		return "", err
 	}
-	return hex.EncodeToString(digest[:]), nil
+	digest := sha256.Sum256(written.Data)
+	return hex.EncodeToString(digest[:]), err
 }
 
 func syncParentDirectory(dir string) error {

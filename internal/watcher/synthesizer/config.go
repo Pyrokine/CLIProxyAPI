@@ -19,6 +19,14 @@ type ConfigSynthesizer struct{}
 // ConfigAPIKeyEntryIndex locates a key within an OpenAI-compatible provider group.
 const ConfigAPIKeyEntryIndex = "config_api_key_entry_index"
 
+type configAuthOrigin struct{}
+
+// IsSynthesizedConfigAuth distinguishes generated credentials from SDK-provided auth records.
+func IsSynthesizedConfigAuth(auth *coreauth.Auth) bool {
+	_, ok := auth.Runtime.(configAuthOrigin)
+	return ok
+}
+
 func appendConnectionPoolIdentity(parts []string, pool *config.ProxyConnectionPoolConfig) []string {
 	if identity := pool.Identity(); identity != "" {
 		return append(parts, identity)
@@ -157,6 +165,9 @@ func (s *ConfigSynthesizer) Synthesize(ctx *SynthesisContext) ([]*coreauth.Auth,
 	}
 	out = append(out, vertexCompat...)
 
+	for _, auth := range out {
+		auth.Runtime = configAuthOrigin{}
+	}
 	return out, nil
 }
 
@@ -677,9 +688,13 @@ func (s *ConfigSynthesizer) synthesizeVertexCompat(ctx *SynthesisContext) ([]*co
 			ProxyURL:            proxyURL,
 			ProxyConnectionPool: pool.Clone(),
 			Attributes:          attrs,
-			Metadata:            credentialOverrideMetadata(compat.DisableCooling, compat.RequestRetry),
-			CreatedAt:           now,
-			UpdatedAt:           now,
+			Metadata: credentialMetadata(
+				compat.DisableCooling,
+				compat.RequestRetry,
+				compat.RequestScopedErrors,
+			),
+			CreatedAt: now,
+			UpdatedAt: now,
 		}
 		ApplyAuthExcludedModelsMeta(a, cfg, compat.ExcludedModels, "apikey")
 		out = append(out, a)

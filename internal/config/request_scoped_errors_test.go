@@ -18,7 +18,10 @@ func TestParseConfigRequestScopedErrorRules(t *testing.T) {
 		"and-cooldown\nxai-api-key:\n  - api-key: xai-key\n    base-url: https://api.x.ai/v1\n    request-" +
 		"scoped-errors:\n      - status: 500\n        match: [xai-limit]\n        action: stop\nopenai-" +
 		"compatibility:\n  - name: compat\n    base-url: https://compat.example/v1\n    request-scoped-" +
-		"errors:\n      - status: 422\n        match: [compat-limit]\n        action: continue\noauth-" +
+		"errors:\n      - status: 422\n        match: [compat-limit]\n        action: " +
+		"continue\nvertex-api-key:\n  - api-key: " +
+		"vertex-key\n    base-url: https://vertex.example\n    request-scoped-errors:\n      - status: 503\n" +
+		"        match: [vertex-key-limit]\n        action: continue-and-cooldown\noauth-" +
 		"request-scoped-errors:\n  Vertex:\n    - status: 400\n      match: [\" vertex-limit \"]\n      " +
 		"match-regexr: [\" ^vertex-limit$ \"]\n      action: \" STOP \"\n"
 
@@ -38,6 +41,12 @@ func TestParseConfigRequestScopedErrorRules(t *testing.T) {
 		{name: "claude", rules: cfg.ClaudeKey[0].RequestScopedErrors, status: 400, action: "stop-and-cooldown"},
 		{name: "codex", rules: cfg.CodexKey[0].RequestScopedErrors, status: 429, action: "continue-and-cooldown"},
 		{name: "xai", rules: cfg.XAIKey[0].RequestScopedErrors, status: 500, action: "stop"},
+		{
+			name:   "vertex key",
+			rules:  cfg.VertexCompatAPIKey[0].RequestScopedErrors,
+			status: 503,
+			action: "continue-and-cooldown",
+		},
 		{
 			name: "openai compatibility", rules: cfg.OpenAICompatibility[0].RequestScopedErrors, status: 422,
 			action: "continue",

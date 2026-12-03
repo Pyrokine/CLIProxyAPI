@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -21,6 +22,7 @@ func TestConfigYAMLCatalogReplacementUsesPreparedTransaction(t *testing.T) {
 	for _, mode := range []string{
 		"replace", "unchanged-conditional", "unchanged-replay", "empty", "null", "absent",
 		"callback-failure", "runtime-failure", "catalog-publication-failure", "newer-config-callback-failure",
+		"directory-sync-warning", "directory-sync-runtime-failure",
 	} {
 		t.Run(
 			mode, func(t *testing.T) {
@@ -35,6 +37,11 @@ func TestConfigYAMLCatalogReplacementUsesPreparedTransaction(t *testing.T) {
 					original = append(original, strings.Replace(aliasBlock, "fresh-alias", "legacy-yaml-alias", 1)...)
 				case "unchanged-conditional", "unchanged-replay":
 					original = append(original, aliasBlock...)
+				}
+				syncFault := strings.HasPrefix(mode, "directory-sync-")
+				from, to := filepath.Join(root, "usage-before"), filepath.Join(root, "usage-after")
+				if syncFault {
+					original = fmt.Appendf(original, "usage-data-dir: %q\n", from)
 				}
 				if err := os.WriteFile(path, original, 0600); err != nil {
 					t.Fatal(err)
@@ -68,13 +75,28 @@ func TestConfigYAMLCatalogReplacementUsesPreparedTransaction(t *testing.T) {
 				}
 				cfg := &config.Config{Port: 8317, OAuthModelAlias: doc.ToOAuthModelAlias()}
 				h := &Handler{cfg: cfg, configFilePath: path}
+				if syncFault {
+					cfg.UsageDataDir = from
+					h.stateStore, err = openManagementStateStore(path)
+					if err != nil {
+						t.Fatal(err)
+					}
+					t.Cleanup(func() { _ = h.stateStore.Close() })
+					h.configFileWriter = func(path string, data []byte, base *config.FileSnapshot) (
+						config.FileSnapshot,
+						error,
+					) {
+						written, err := config.WriteConfigFile(path, data, base)
+						return written, errors.Join(err, config.ErrConfigDirectorySync)
+					}
+				}
 				var commits []ConfigCommit
 				newer := []byte("# saved by the other editor\nport: 8319\n")
 				h.configCommitted = func(_ context.Context, commit ConfigCommit) error {
 					commits = append(commits, commit)
 					if commit.Config.Port == 8318 {
 						switch mode {
-						case "callback-failure":
+						case "callback-failure", "directory-sync-runtime-failure":
 							return errors.New("synthetic callback failure")
 						case "newer-config-callback-failure":
 							if err := os.WriteFile(path, newer, 0o600); err != nil {
@@ -121,6 +143,10 @@ func TestConfigYAMLCatalogReplacementUsesPreparedTransaction(t *testing.T) {
 				}
 				const route = "/v0/management/config.yaml"
 				engine := gin.New()
+				if syncFault {
+					body += fmt.Sprintf("usage-data-dir: %q\n", to)
+					engine = resourceMutationEngine(t, h)
+				}
 				engine.GET(route, h.GetConfigYAML)
 				engine.PUT(route, h.PutConfigYAML)
 				loadedYaml := httptest.NewRecorder()
@@ -136,12 +162,35 @@ func TestConfigYAMLCatalogReplacementUsesPreparedTransaction(t *testing.T) {
 				recorder := httptest.NewRecorder()
 				engine.ServeHTTP(recorder, request)
 				failure := strings.HasSuffix(mode, "failure")
-				wantStatus := 200
-				if failure {
-					wantStatus = 503
+				wantStatus := http.StatusOK
+				if failure || syncFault {
+					wantStatus = http.StatusServiceUnavailable
 				}
 				if recorder.Code != wantStatus {
 					t.Fatalf("status=%d want=%d body=%s", recorder.Code, wantStatus, recorder.Body.String())
+				}
+				if syncFault {
+					pending, err := PendingUsageDataDirMigration(t.Context(), path, to)
+					if err != nil || failure && pending != nil || !failure && (pending == nil || pending.From != from) {
+						t.Fatalf("after config and catalog outcome, migration=%+v err=%v", pending, err)
+					}
+					want := []MutationEffect{
+						{Kind: "configuration.replaced", Target: "configuration"},
+						{Kind: "configuration.published", Target: "configuration"},
+					}
+					if !failure {
+						want = append(
+							want,
+							MutationEffect{Kind: "configuration.runtime_applied", Target: "configuration"},
+							MutationEffect{Kind: "model.persisted", Target: "model"},
+							MutationEffect{Kind: "model.published", Target: "model"},
+						)
+					}
+					if result := decodeMutationHeader(
+						t, recorder,
+					); result.Outcome != "partial" || !reflect.DeepEqual(result.Effects, want) {
+						t.Fatalf("compound save receipt=%+v", result)
+					}
 				}
 				stored, err := os.ReadFile(path)
 				if err != nil {
@@ -225,5 +274,38 @@ func TestConfigYAMLCatalogReplacementUsesPreparedTransaction(t *testing.T) {
 				}
 			},
 		)
+	}
+}
+
+func TestPutOAuthModelAliasDirectorySyncFailureFinishesCatalog(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(path, []byte("port: 8317\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := modelcatalog.Save(path, modelcatalog.File{}); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { config.SetRuntimeModelCatalog(nil) })
+	h := &Handler{cfg: &config.Config{Port: 8317}, configFilePath: path}
+	h.configCandidateWriter = func(path string, candidate *config.Config) (string, error) {
+		hash, err := config.SaveConfigPreserveCommentsWithDigest(path, candidate)
+		return hash, errors.Join(err, config.ErrConfigDirectorySync)
+	}
+	engine := resourceMutationEngine(t, h)
+	const route = "/v0/management/oauth-model-alias"
+	engine.PUT(route, h.PutOAuthModelAlias)
+	callResourceMutation(
+		t, engine, http.MethodPut, route,
+		`{"claude":[{"name":"catalog-model","alias":"fresh-alias"}]}`, http.StatusServiceUnavailable, "partial",
+		"configuration.replaced", "configuration.published", "model.persisted", "model.published",
+	)
+	stored, err := modelcatalog.Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	aliases := stored.ToOAuthModelAlias()
+	if len(aliases["claude"]) != 1 || aliases["claude"][0].Alias != "fresh-alias" ||
+		!reflect.DeepEqual(h.configSnapshot().OAuthModelAlias, aliases) {
+		t.Fatalf("stored aliases=%+v runtime aliases=%+v", aliases, h.configSnapshot().OAuthModelAlias)
 	}
 }

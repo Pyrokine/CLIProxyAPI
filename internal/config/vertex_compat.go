@@ -61,6 +61,9 @@ type VertexCompatKey struct {
 	// RequestRetry 指定额外重试轮数，nil 或负值继承，零禁用额外重试
 	RequestRetry   *int                       `yaml:"request-retry,omitempty" json:"request-retry,omitempty"`
 	ConnectionPool *ProxyConnectionPoolConfig `yaml:"connection-pool,omitempty" json:"connection-pool,omitempty"`
+
+	// RequestScopedErrors controls how errors from this credential affect retries and cooldown.
+	RequestScopedErrors []RequestScopedErrorRule `yaml:"request-scoped-errors,omitempty" json:"request-scoped-errors,omitempty"`
 }
 
 func (k VertexCompatKey) GetAPIKey() string  { return k.APIKey }
@@ -126,6 +129,7 @@ func (cfg *Config) SanitizeVertexCompatKeys() {
 		entry.OpenAPILocation = strings.TrimSpace(entry.OpenAPILocation)
 		entry.Headers = NormalizeHeaders(entry.Headers)
 		entry.ExcludedModels = NormalizeExcludedModels(entry.ExcludedModels)
+		entry.RequestScopedErrors = sanitizeRequestScopedErrorRules(entry.RequestScopedErrors)
 
 		sanitizedModels := make([]VertexCompatModel, 0, len(entry.Models))
 		for _, model := range entry.Models {

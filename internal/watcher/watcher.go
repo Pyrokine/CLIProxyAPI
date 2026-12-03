@@ -40,6 +40,8 @@ type authDirProvider interface {
 //goland:noinspection GoUnnecessarilyExportedIdentifiers
 type Watcher struct {
 	configPath           string
+	configWatchPath      string
+	configWatchInfo      os.FileInfo
 	authDir              string
 	config               *config.Config
 	clientsMutex         sync.RWMutex
@@ -94,8 +96,8 @@ type AuthUpdate struct {
 	Action            authUpdateAction
 	ID                string
 	Auth              *coreauth.Auth
-	AllowAuthRecreate bool
 	FileDeletePath    string
+	AllowAuthRecreate bool
 	FileRemoved       bool
 	FileReread        bool
 	revision          uint64
@@ -211,13 +213,13 @@ func (w *Watcher) AcknowledgeConfigFile(cfg *config.Config, expectedHash string)
 	previousHash := w.lastConfigHash
 	w.clientsMutex.RUnlock()
 	newAuthDir := strings.TrimSpace(cfg.AuthDir)
-	authDirChanged := w.normalizeAuthPath(previousAuthDir) != w.normalizeAuthPath(newAuthDir)
+	authDirChanged := w.normalizedFilePath(previousAuthDir) != w.normalizedFilePath(newAuthDir)
 	if authDirChanged && newAuthDir == "" {
 		return false
 	}
 	newAuthWatchAdded := false
 	configDir := filepath.Dir(w.configPath)
-	if authDirChanged && w.watcher != nil && w.normalizeAuthPath(configDir) != w.normalizeAuthPath(newAuthDir) {
+	if authDirChanged && w.watcher != nil && w.normalizedFilePath(configDir) != w.normalizedFilePath(newAuthDir) {
 		if errMkdir := os.MkdirAll(newAuthDir, 0o700); errMkdir != nil {
 			log.Errorf("failed to create committed auth directory %s: %v", newAuthDir, errMkdir)
 			return false
@@ -267,7 +269,7 @@ func (w *Watcher) AcknowledgeConfigFile(cfg *config.Config, expectedHash string)
 		return false
 	}
 	if authDirChanged && w.watcher != nil && previousAuthDir != "" &&
-		w.normalizeAuthPath(configDir) != w.normalizeAuthPath(previousAuthDir) {
+		w.normalizedFilePath(configDir) != w.normalizedFilePath(previousAuthDir) {
 		if errRemove := w.watcher.Remove(previousAuthDir); errRemove != nil {
 			log.Warnf("failed to remove old auth directory watch %s: %v", previousAuthDir, errRemove)
 		}

@@ -159,44 +159,54 @@ func TestConfigYAMLSchemaPreservesStructuredZeros(t *testing.T) {
 	}
 }
 
-func TestConfigYAMLSchemaPrunesPersistedRuleMembers(t *testing.T) {
+func TestOAuthExclusionWritesPreserveIndependentAPIKeyRules(t *testing.T) {
 	const key = "synthetic-client-policy"
 	const original = `port: 8317
 api-keys: [` + key + `]
 api-key-rules:
   ` + key + `:
     blocked-models: [fixture-model]
-    providers: [codex] # Existing provider note
+    providers: [openai-compatible-other] # Existing provider note
     future-field: untouched
 `
+	const path = "/oauth-excluded-models"
 	h, router := newSchemaYAMLTest(t, original)
-	router.PUT("/oauth-excluded-models", h.PutOAuthExcludedModels)
-	for _, update := range []string{`{"codex":["fixture-model"]}`, `{}`} {
-		saved := schemaYAMLRequest(router, http.MethodPut, "/oauth-excluded-models", update, "")
+	router.PUT(path, h.PutOAuthExcludedModels)
+	router.PATCH(path, h.PatchOAuthExcludedModels)
+	router.DELETE(path, h.DeleteOAuthExcludedModels)
+	for _, update := range []struct{ method, path, body, exclusion string }{
+		{http.MethodPut, path, `{"codex":["fixture-model"]}`, "fixture-model"},
+		{http.MethodPatch, path, `{"provider":"codex","models":["fixture-*"]}`, "fixture-*"},
+		{http.MethodDelete, path + "?provider=codex", "", ""},
+	} {
+		saved := schemaYAMLRequest(router, update.method, update.path, update.body, "")
 		if saved.Code != http.StatusOK {
-			t.Fatalf("set exclusions returned %d: %s", saved.Code, saved.Body)
+			t.Fatalf("%s exclusions returned %d: %s", update.method, saved.Code, saved.Body)
 		}
-	}
-	loaded, err := config.LoadConfig(h.configFilePath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	rule, ok := loaded.APIKeyRule(key)
-	if !ok || len(rule.Providers) != 1 || rule.Providers[0] != "codex" || loaded.APIKeyBlocksModel(
-		key, "fixture-model",
-	) ||
-		len(loaded.OAuthExcludedModels) != 0 || h.configSnapshot().APIKeyBlocksModel(key, "fixture-model") {
-		t.Fatal("file reload reinstated a removed restriction or lost the provider restriction")
+		loaded, err := config.LoadConfig(h.configFilePath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, snapshot := range []*config.Config{loaded, h.configSnapshot()} {
+			if exclusions := strings.Join(snapshot.OAuthExcludedModels["codex"], ","); exclusions != update.exclusion {
+				t.Fatalf("%s exclusions = %q, want %q", update.method, exclusions, update.exclusion)
+			}
+			rule, ok := snapshot.APIKeyRule(key)
+			if !ok || len(rule.Providers) != 1 || rule.Providers[0] != "openai-compatible-other" ||
+				!snapshot.APIKeyBlocksModel(key, "fixture-model") ||
+				snapshot.APIKeyBlocksModel("other-key", "fixture-model") {
+				t.Fatalf("%s changed the caller's independent model or provider restrictions: %#v", update.method, rule)
+			}
+		}
 	}
 	stored, err := os.ReadFile(h.configFilePath)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(string(stored), "blocked-models:") || !strings.Contains(
-		string(stored), "future-field: untouched",
-	) ||
-		!strings.Contains(string(stored), "# Existing provider note") {
-		t.Fatal("writeback did not preserve retained rule data and comment")
+	for _, want := range []string{"blocked-models:", "future-field: untouched", "# Existing provider note"} {
+		if !strings.Contains(string(stored), want) {
+			t.Fatalf("writeback lost rule data or comment: %q", want)
+		}
 	}
 }
 

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -31,25 +32,25 @@ type structListResource[T any] struct {
 	matchBodyField           string                            // Patch body field for match lookup ("match" or "name")
 	stableMatchBodyField     string                            // Patch body field for stable runtime identity lookup
 	stableMatchIndex         func(h *Handler, cfg *config.Config, value string) int
-	postMatchSecondary       bool // include secondary match key when detecting duplicate POST entries
 	postEntryEqual           func(left, right *T) bool
-	rejectPatchDuplicates    bool // reject edits that sanitizing the list would collapse
 	reconcilePut             func(entry *T, existing []T)
 	reconcilePatch           func(entry *T, existing *T, raw json.RawMessage) error
-	trimMatch                bool                // whether to TrimSpace match values in Delete
-	trimSecondaryMatch       bool                // whether to TrimSpace secondary match values in Delete
 	filter                   func(entry *T) bool // optional PUT filter (nil = keep all)
 	prepareGet               func(list []T) []T  // optional GET transform (nil = return as-is)
+	postMatchSecondary       bool                // include secondary match key when detecting duplicate POST entries
+	rejectPatchDuplicates    bool                // reject edits that sanitizing the list would collapse
+	trimMatch                bool                // whether to TrimSpace match values in Delete
+	trimSecondaryMatch       bool                // whether to TrimSpace secondary match values in Delete
 	strictDelete             bool                // true = return 404 when item not found in Delete
 }
 
-func putStructList[T any](h *Handler, c *gin.Context, r structListResource[T]) {
+func readListReplacement[T any](c *gin.Context) ([]T, bool) {
 	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 10<<20)
 	data, err := handlers.ReadRequestBodyWithLimit(c, 10<<20)
 	if err != nil {
 		rejectMutation(mutationRequestContext(c))
 		c.JSON(400, gin.H{"error": "failed to read body"})
-		return
+		return nil, false
 	}
 	var submitted []T
 	if err = json.Unmarshal(data, &submitted); err != nil {
@@ -59,9 +60,17 @@ func putStructList[T any](h *Handler, c *gin.Context, r structListResource[T]) {
 		if err2 := json.Unmarshal(data, &obj); err2 != nil || len(obj.Items) == 0 {
 			rejectMutation(mutationRequestContext(c))
 			c.JSON(400, gin.H{"error": "invalid body"})
-			return
+			return nil, false
 		}
 		submitted = obj.Items
+	}
+	return submitted, true
+}
+
+func putStructList[T any](h *Handler, c *gin.Context, r structListResource[T]) {
+	submitted, ok := readListReplacement[T](c)
+	if !ok {
+		return
 	}
 
 	if _, ok := h.mutateConfig(
@@ -73,8 +82,7 @@ func putStructList[T any](h *Handler, c *gin.Context, r structListResource[T]) {
 				}
 			}
 			existing := r.getList(next)
-			var matches []*T
-			arr, matches, err = resolveStructListAPIKeyPlaceholders(arr, existing, r)
+			arr, matches, err := resolveStructListAPIKeyPlaceholders(arr, existing, r)
 			if err != nil {
 				return err
 			}
@@ -557,12 +565,7 @@ var geminiKeyResource = structListResource[config.GeminiKey]{
 	stableMatchBodyField:     "auth-index",
 	stableMatchIndex: func(h *Handler, cfg *config.Config, value string) int {
 		views := h.buildConfigAuthIndexViews(cfg)
-		for i := range views.gemini {
-			if views.gemini[i] == value {
-				return i
-			}
-		}
-		return -1
+		return slices.Index(views.gemini, value)
 	},
 	postEntryEqual:        geminiKeyRouteEqual,
 	rejectPatchDuplicates: true,
@@ -584,12 +587,7 @@ var interactionsKeyResource = structListResource[config.GeminiKey]{
 	stableMatchBodyField:     "auth-index",
 	stableMatchIndex: func(h *Handler, cfg *config.Config, value string) int {
 		views := h.buildConfigAuthIndexViews(cfg)
-		for i := range views.interactions {
-			if views.interactions[i] == value {
-				return i
-			}
-		}
-		return -1
+		return slices.Index(views.interactions, value)
 	},
 	postEntryEqual:        geminiKeyRouteEqual,
 	rejectPatchDuplicates: true,
@@ -612,12 +610,7 @@ var claudeKeyResource = structListResource[config.ClaudeKey]{
 	stableMatchBodyField:     "auth-index",
 	stableMatchIndex: func(h *Handler, cfg *config.Config, value string) int {
 		views := h.buildConfigAuthIndexViews(cfg)
-		for i := range views.claude {
-			if views.claude[i] == value {
-				return i
-			}
-		}
-		return -1
+		return slices.Index(views.claude, value)
 	},
 	postEntryEqual:     claudeKeyRouteEqual,
 	reconcilePut:       preserveClaudeCloakMode,
@@ -720,12 +713,7 @@ var vertexCompatKeyResource = structListResource[config.VertexCompatKey]{
 	stableMatchBodyField:     "auth-index",
 	stableMatchIndex: func(h *Handler, cfg *config.Config, value string) int {
 		views := h.buildConfigAuthIndexViews(cfg)
-		for i := range views.vertex {
-			if views.vertex[i] == value {
-				return i
-			}
-		}
-		return -1
+		return slices.Index(views.vertex, value)
 	},
 	postMatchSecondary: true,
 	postEntryEqual: func(left, right *config.VertexCompatKey) bool {
@@ -750,12 +738,7 @@ var codexKeyResource = structListResource[config.CodexKey]{
 	stableMatchBodyField:     "auth-index",
 	stableMatchIndex: func(h *Handler, cfg *config.Config, value string) int {
 		views := h.buildConfigAuthIndexViews(cfg)
-		for i := range views.codex {
-			if views.codex[i] == value {
-				return i
-			}
-		}
-		return -1
+		return slices.Index(views.codex, value)
 	},
 	postEntryEqual:     codexKeyRouteEqual,
 	trimSecondaryMatch: true,
@@ -776,12 +759,7 @@ var metaKeyResource = structListResource[config.MetaKey]{
 	stableMatchBodyField:     "auth-index",
 	stableMatchIndex: func(h *Handler, cfg *config.Config, value string) int {
 		views := h.buildConfigAuthIndexViews(cfg)
-		for i := range views.meta {
-			if views.meta[i] == value {
-				return i
-			}
-		}
-		return -1
+		return slices.Index(views.meta, value)
 	},
 	postEntryEqual:     codexKeyRouteEqual,
 	trimSecondaryMatch: true,
@@ -801,12 +779,7 @@ var xaiKeyResource = structListResource[config.XAIKey]{
 	stableMatchBodyField:     "auth-index",
 	stableMatchIndex: func(h *Handler, cfg *config.Config, value string) int {
 		views := h.buildConfigAuthIndexViews(cfg)
-		for i := range views.xai {
-			if views.xai[i] == value {
-				return i
-			}
-		}
-		return -1
+		return slices.Index(views.xai, value)
 	},
 	postEntryEqual:     xaiKeyRouteEqual,
 	trimMatch:          true,

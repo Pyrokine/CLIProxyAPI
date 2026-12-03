@@ -15,6 +15,7 @@ import (
 
 var (
 	ErrConfigFileChanged      = errors.New("config file changed during save")
+	ErrConfigDirectorySync    = errors.New("config changed but parent directory sync failed")
 	errConfigMirrorNotRegular = errors.New("config path must be a regular file")
 )
 
@@ -217,7 +218,12 @@ func resolveConfigParent(abs string) (string, error) {
 }
 
 // WriteConfigFile publishes bytes atomically. A non-nil base requires the original identity and contents to match.
+// ErrConfigDirectorySync is returned with the published snapshot when the rename succeeds but directory sync fails.
 func WriteConfigFile(path string, data []byte, base *FileSnapshot) (FileSnapshot, error) {
+	return writeConfigFile(path, data, base, syncParentDirectory)
+}
+
+func writeConfigFile(path string, data []byte, base *FileSnapshot, syncDir func(string) error) (FileSnapshot, error) {
 	target, err := resolveAtomicWriteTarget(path)
 	if base != nil && errors.Is(err, os.ErrNotExist) {
 		return FileSnapshot{}, ErrConfigFileChanged
@@ -273,10 +279,11 @@ func WriteConfigFile(path string, data []byte, base *FileSnapshot) (FileSnapshot
 		return FileSnapshot{}, configReplaceError(err)
 	}
 	tempPath = ""
-	if err := syncParentDirectory(dir); err != nil {
-		return FileSnapshot{}, err
+	written := FileSnapshot{target: target, Data: bytes.Clone(data), info: info}
+	if err := syncDir(dir); err != nil {
+		return written, fmt.Errorf("%w: %w", ErrConfigDirectorySync, err)
 	}
-	return FileSnapshot{target: target, Data: bytes.Clone(data), info: info}, nil
+	return written, nil
 }
 
 // RemoveConfigFile removes only the exact file a transaction published.

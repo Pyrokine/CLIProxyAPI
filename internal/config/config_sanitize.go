@@ -3,6 +3,7 @@ package config
 import (
 	"bytes"
 	"encoding/json"
+	"maps"
 	"slices"
 	"sort"
 	"strings"
@@ -104,18 +105,27 @@ func (cfg *Config) SanitizeOAuthModelAlias() {
 	cfg.OAuthModelAlias = SanitizeOAuthModelAliasMap(cfg.OAuthModelAlias)
 }
 
+// groupOAuthChannels keeps all entries when multiple keys name the same channel.
+// Original key order is lexical so first- and last-match rules are deterministic.
+func groupOAuthChannels[T any](entries map[string][]T) map[string][]T {
+	grouped := make(map[string][]T, len(entries))
+	for _, raw := range slices.Sorted(maps.Keys(entries)) {
+		channel := strings.ToLower(strings.TrimSpace(raw))
+		if channel != "" && len(entries[raw]) > 0 {
+			grouped[channel] = append(grouped[channel], entries[raw]...)
+		}
+	}
+	return grouped
+}
+
 func SanitizeOAuthModelAliasMap(entries map[string][]OAuthModelAlias) map[string][]OAuthModelAlias {
 	if len(entries) == 0 {
 		return nil
 	}
-	out := make(map[string][]OAuthModelAlias, len(entries))
-	for rawChannel, aliases := range entries {
-		channel := strings.ToLower(strings.TrimSpace(rawChannel))
-		if channel == "" || len(aliases) == 0 {
-			continue
-		}
+	out := groupOAuthChannels(entries)
+	for channel, aliases := range out {
 		seenAlias := make(map[string]struct{}, len(aliases))
-		clean := make([]OAuthModelAlias, 0, len(aliases))
+		clean := aliases[:0]
 		for _, entry := range aliases {
 			name := strings.TrimSpace(entry.Name)
 			alias := strings.TrimSpace(entry.Alias)
@@ -139,6 +149,8 @@ func SanitizeOAuthModelAliasMap(entries map[string][]OAuthModelAlias) map[string
 		}
 		if len(clean) > 0 {
 			out[channel] = clean
+		} else {
+			delete(out, channel)
 		}
 	}
 	if len(out) == 0 {
@@ -154,16 +166,11 @@ func (cfg *Config) SanitizeOAuthSettings() {
 	if cfg == nil || len(cfg.OAuthSettings) == 0 {
 		return
 	}
-	out := make(map[string][]OAuthModelSetting, len(cfg.OAuthSettings))
-	for rawChannel, settings := range cfg.OAuthSettings {
-		channel := strings.ToLower(strings.TrimSpace(rawChannel))
-		if channel == "" {
-			continue
-		}
+	out := groupOAuthChannels(cfg.OAuthSettings)
+	for channel, settings := range out {
 		seen := make(map[string]struct{}, len(settings))
 		reversed := make([]OAuthModelSetting, 0, len(settings))
 		for _, entry := range slices.Backward(settings) {
-
 			entry.Name = strings.TrimSpace(entry.Name)
 			entry.Alias = strings.TrimSpace(entry.Alias)
 			if entry.Name == "" {
@@ -180,11 +187,10 @@ func (cfg *Config) SanitizeOAuthSettings() {
 			reversed = append(reversed, entry)
 		}
 		if len(reversed) > 0 {
-			clean := make([]OAuthModelSetting, len(reversed))
-			for i := range reversed {
-				clean[len(reversed)-1-i] = reversed[i]
-			}
-			out[channel] = clean
+			slices.Reverse(reversed)
+			out[channel] = reversed
+		} else {
+			delete(out, channel)
 		}
 	}
 	cfg.OAuthSettings = out
@@ -195,38 +201,31 @@ func (cfg *Config) SanitizeOAuthRequestScopedErrors() {
 	if cfg == nil || len(cfg.OAuthRequestScopedErrors) == 0 {
 		return
 	}
-	out := make(map[string][]RequestScopedErrorRule, len(cfg.OAuthRequestScopedErrors))
-	for rawChannel, rules := range cfg.OAuthRequestScopedErrors {
-		channel := strings.ToLower(strings.TrimSpace(rawChannel))
-		if channel == "" || len(rules) == 0 {
-			continue
-		}
-		clean := make([]RequestScopedErrorRule, 0, len(rules))
-		for _, rule := range rules {
-			match := trimNonEmptyStrings(rule.Match)
-			matchRegexr := trimNonEmptyStrings(rule.MatchRegexr)
-			action := strings.ToLower(strings.TrimSpace(rule.Action))
-			if rule.Status <= 0 || (len(match) == 0 && len(matchRegexr) == 0) || action == "" {
-				continue
-			}
-			clean = append(
-				clean, RequestScopedErrorRule{
-					Status:      rule.Status,
-					Match:       match,
-					MatchRegexr: matchRegexr,
-					Action:      action,
-				},
-			)
-		}
-		if len(clean) > 0 {
+	out := groupOAuthChannels(cfg.OAuthRequestScopedErrors)
+	for channel, rules := range out {
+		if clean := sanitizeRequestScopedErrorRules(rules); len(clean) > 0 {
 			out[channel] = clean
+		} else {
+			delete(out, channel)
 		}
 	}
 	if len(out) == 0 {
-		cfg.OAuthRequestScopedErrors = nil
-		return
+		out = nil
 	}
 	cfg.OAuthRequestScopedErrors = out
+}
+
+func sanitizeRequestScopedErrorRules(rules []RequestScopedErrorRule) []RequestScopedErrorRule {
+	var clean []RequestScopedErrorRule
+	for _, rule := range rules {
+		rule.Match = trimNonEmptyStrings(rule.Match)
+		rule.MatchRegexr = trimNonEmptyStrings(rule.MatchRegexr)
+		rule.Action = strings.ToLower(strings.TrimSpace(rule.Action))
+		if rule.Status > 0 && (len(rule.Match) > 0 || len(rule.MatchRegexr) > 0) && rule.Action != "" {
+			clean = append(clean, rule)
+		}
+	}
+	return clean
 }
 
 func trimNonEmptyStrings(values []string) []string {
@@ -527,11 +526,7 @@ func NormalizeOAuthExcludedModels(entries map[string][]string) map[string][]stri
 		return nil
 	}
 	out := make(map[string][]string, len(entries))
-	for provider, models := range entries {
-		key := strings.ToLower(strings.TrimSpace(provider))
-		if key == "" {
-			continue
-		}
+	for key, models := range groupOAuthChannels(entries) {
 		normalized := NormalizeExcludedModels(models)
 		spelling := make(map[string]string, len(normalized))
 		for _, raw := range models {
