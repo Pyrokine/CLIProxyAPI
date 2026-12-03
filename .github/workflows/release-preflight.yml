@@ -30,6 +30,6 @@ jobs:
           # noinspection UndefinedParamsPresent
           distribution: goreleaser
           # noinspection UndefinedParamsPresent
-          version: v2.20.2
+          version: v2.20.3
           # noinspection UndefinedParamsPresent
           args: check

@@ -1,5 +1,31 @@
 # Changelog
 
+## v8.1.11-aug.1
+
+### Release basis
+
+- Previous fork release: v8.1.3-aug.5 (`5585e05ae78e5caec1c3fe4044c895c6ac5f55c6`)
+- Upstream comparison: [v8.1.3 through v8.1.11](https://github.com/router-for-me/CLIProxyAPI/compare/v8.1.3...v8.1.11), ending at `52532d8f3d082d21360a192c6d76c8783847de97`
+- Fork point: `09fec34e1cdfd99ac79be458fff29f94b834dbcc`
+- Commit attribution: selected upstream changes were adapted in this fork. The multi-mode request filter, dependency refresh, and release preparation are fork changes.
+- Paired panel / 配套面板: CPAM v1.29.3-aug.1
+
+### English
+
+- Filter request details by multiple processing modes. The detail list and CSV and JSON exports use the same selection.
+- Codex credential refresh distinguishes requests that were never sent from requests whose result is unknown. It stops replaying refreshes with an unknown outcome.
+- Codex and Copilot keep stream delivery and failure reporting consistent with the output sent to the client. Gemini and Vertex report a truncated response when a stream ends after a continuation marker without a final event.
+- Configuration and usage recovery retain the last usable data when a write or import fails. A partial YAML save reports its status so the panel can read back the current file.
+- Docker images include CPAM v1.29.3-aug.1 on both architectures. Keep CPA at or above the minimum required by the chosen panel; for this pair, upgrade CPA before upgrading the panel.
+
+### 简体中文
+
+- 请求明细可同时按多种实际处理模式筛选，明细列表、CSV 和 JSON 导出使用同一筛选条件
+- Codex 凭证续期区分请求尚未发送和结果不明，结果不明时停止重复发送续期请求
+- Codex 与 Copilot 的流式交付及错误回报跟随实际发送给客户端的内容；Gemini 和 Vertex 收到继续信号后缺少流结束事件时报告响应中断
+- 配置写入或用量导入失败时保留可用数据；YAML 部分保存时报告实际状态，面板可重新读取当前文件
+- 两种架构的 Docker 镜像均内置 CPAM v1.29.3-aug.1；升级这组版本时先更新 CPA，再更新面板
+
 ## v8.1.3-aug.5
 
 ### Release basis
