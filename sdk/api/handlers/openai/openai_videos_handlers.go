@@ -298,6 +298,16 @@ func readXAIVideosNativeRequest(c *gin.Context, mutation bool) ([]byte, string, 
 }
 
 func videosCreateRequestFromForm(c *gin.Context) ([]byte, error) {
+	var err error
+	if strings.EqualFold(strings.TrimSpace(c.ContentType()), "multipart/form-data") {
+		_, err = c.MultipartForm()
+	} else {
+		err = c.Request.ParseForm()
+	}
+	if err != nil {
+		return nil, fmt.Errorf("parse video form: %w", err)
+	}
+
 	rawJSON := []byte(`{}`)
 	for _, field := range []string{"model", "prompt", "seconds", "size", "aspect_ratio", "resolution"} {
 		if value := strings.TrimSpace(c.PostForm(field)); value != "" {
@@ -318,14 +328,80 @@ func videosCreateRequestFromForm(c *gin.Context) ([]byte, error) {
 	); value != "" {
 		rawJSON, _ = sjson.SetBytes(rawJSON, "input_reference.file_id", value)
 	}
-	if refs := strings.TrimSpace(c.PostForm("reference_image_urls")); refs != "" {
-		for ref := range strings.SplitSeq(refs, ",") {
-			if ref = strings.TrimSpace(ref); ref != "" {
-				rawJSON, _ = sjson.SetBytes(rawJSON, "reference_image_urls.-1", ref)
-			}
+	var references []string
+	for _, key := range []string{"reference_image_urls", "reference_image_urls[]"} {
+		for _, field := range c.PostFormArray(key) {
+			references = append(references, videoFormReferenceURLs(field)...)
 		}
 	}
+	if len(references) > 0 {
+		return sjson.SetBytes(rawJSON, "reference_image_urls", references)
+	}
 	return rawJSON, nil
+}
+
+func videoFormReferenceURLs(value string) []string {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return nil
+	}
+	var urls []string
+	if strings.HasPrefix(value, "[") && gjson.Valid(value) {
+		gjson.Parse(value).ForEach(
+			func(_, entry gjson.Result) bool {
+				if entry.IsObject() {
+					direct := entry.Get("url")
+					if direct.Type == gjson.String && strings.TrimSpace(direct.String()) != "" {
+						entry = direct
+					} else {
+						entry = entry.Get("image_url.url")
+					}
+				}
+				if entry.Type == gjson.String {
+					if ref := strings.TrimSpace(entry.String()); ref != "" {
+						urls = append(urls, ref)
+					}
+				}
+				return true
+			},
+		)
+		return urls
+	}
+
+	parts := strings.Split(value, ",")
+	for i := 0; i < len(parts); {
+		start := i
+		first := strings.TrimSpace(parts[i])
+		i++
+		if first == "" {
+			continue
+		}
+		if videoReferenceURLStart(first) {
+			// In a data URL the first comma separates the metadata from the payload.
+			if len(first) >= 5 && strings.EqualFold(first[:5], "data:") && i < len(parts) {
+				i++
+			}
+			end := i
+			for ; i < len(parts) && !videoReferenceURLStart(parts[i]); i++ {
+				if strings.TrimSpace(parts[i]) != "" {
+					end = i + 1
+				}
+			}
+			first = strings.TrimSpace(strings.Join(parts[start:end], ","))
+		}
+		urls = append(urls, first)
+	}
+	return urls
+}
+
+func videoReferenceURLStart(value string) bool {
+	value = strings.TrimSpace(value)
+	for _, prefix := range []string{"https://", "http://", "data:"} {
+		if len(value) >= len(prefix) && strings.EqualFold(value[:len(prefix)], prefix) {
+			return true
+		}
+	}
+	return false
 }
 
 func firstPostForm(c *gin.Context, keys ...string) string {

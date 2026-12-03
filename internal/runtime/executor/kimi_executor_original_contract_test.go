@@ -656,16 +656,23 @@ func TestKimiExecutor_KimiAI_TargetURL(t *testing.T) {
 		context.Background(), kimiTokenRoundTripper(
 			func(req *http.Request) (*http.Response, error) {
 				requestedURL = req.URL.String()
+				request, err := io.ReadAll(req.Body)
+				if err != nil {
+					return nil, err
+				}
+				contentType := "application/json"
+				body := `{"id":"1","object":"chat.completion","choices":[{"message":{"role":"assistant",` +
+					`"content":"hi"},"finish_reason":"stop"}]}`
+				if gjson.GetBytes(request, "stream").Bool() {
+					contentType = "text/event-stream"
+					body = `data: {"id":"1","object":"chat.completion.chunk","choices":[{"index":0,` +
+						`"delta":{"role":"assistant","content":"hi"},"finish_reason":"stop"}]}` +
+						"\n\ndata: [DONE]\n\n"
+				}
 				return &http.Response{
 					StatusCode: http.StatusOK,
-					Body: io.NopCloser(
-						strings.NewReader(
-							`{"id":"1","object":"chat.completion","choices":[{"message":{"role":` +
-								`"assistant","content":` +
-								`"hi"}}]}`,
-						),
-					),
-					Header: make(http.Header),
+					Header:     http.Header{"Content-Type": {contentType}},
+					Body:       io.NopCloser(strings.NewReader(body)),
 				}, nil
 			},
 		),
@@ -699,9 +706,10 @@ func TestKimiExecutor_KimiAI_TargetURL(t *testing.T) {
 	streamRes, errStream := executor.ExecuteStream(
 		ctx, auth, cliproxyexecutor.Request{
 			Model:   "kimi-k3",
-			Payload: payload,
+			Payload: []byte(`{"model":"kimi-k3","stream":true,"messages":[{"role":"user","content":"hello"}]}`),
 		}, cliproxyexecutor.Options{
 			SourceFormat: sdktranslator.FormatOpenAI,
+			Stream:       true,
 		},
 	)
 	if errStream != nil {
@@ -710,10 +718,17 @@ func TestKimiExecutor_KimiAI_TargetURL(t *testing.T) {
 	if streamRes == nil {
 		t.Fatal("expected stream result")
 	}
+	var sawContent, sawStop bool
 	for chunk := range streamRes.Chunks {
 		if chunk.Err != nil {
 			t.Fatalf("stream chunk error = %v", chunk.Err)
 		}
+		choice := gjson.GetBytes(jsonPayload(chunk.Payload), "choices.0")
+		sawContent = sawContent || choice.Get("delta.content").String() == "hi"
+		sawStop = sawStop || choice.Get("finish_reason").String() == "stop"
+	}
+	if !sawContent || !sawStop {
+		t.Fatalf("stream content=%t stop=%t", sawContent, sawStop)
 	}
 	if requestedURL != "https://api.kimi.ai/coding/v1/chat/completions" {
 		t.Fatalf("stream requestedURL = %q, want https://api.kimi.ai/coding/v1/chat/completions", requestedURL)

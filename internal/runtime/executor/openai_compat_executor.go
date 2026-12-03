@@ -449,7 +449,7 @@ func (e *OpenAICompatExecutor) ExecuteStream(
 		return nil, e.readHTTPError(ctx, httpResp)
 	}
 	out := make(chan cliproxyexecutor.StreamChunk)
-	go e.forwardChatStream(ctx, httpResp, out, req, opts, translated, reporter)
+	go forwardOpenAIChatStream(ctx, e.cfg, httpResp, out, req, opts, translated, reporter, false)
 	return &cliproxyexecutor.StreamResult{Headers: httpResp.Header.Clone(), Chunks: out}, nil
 }
 

@@ -321,23 +321,7 @@ func TestAuditDevinDefaultEffortAtExecutionEntry(t *testing.T) {
 								if err != nil {
 									t.Fatal(err)
 								}
-								wire := helps.WrapConnectEnvelope(
-									testDevinBytesField(
-										nil, 3, []byte("synthetic answer"),
-									),
-								)
-								wire = append(
-									wire,
-									helps.WrapConnectEnvelopeWithFlag(
-										helps.ConnectFlagEndStream,
-										[]byte(`{}`),
-									)...,
-								)
-								return &http.Response{
-									StatusCode: http.StatusOK,
-									Header:     http.Header{"Content-Type": {"application/connect+proto"}},
-									Body:       io.NopCloser(strings.NewReader(string(wire))), Request: request,
-								}, nil
+								return auditDevinGenerationResponse(request), nil
 							},
 						),
 					)
@@ -474,23 +458,7 @@ func TestAuditDevinGenerationConstraintsAtExecutionEntry(t *testing.T) {
 								if err != nil {
 									t.Fatal(err)
 								}
-								wire := helps.WrapConnectEnvelope(
-									testDevinBytesField(
-										nil, 3, []byte("synthetic answer"),
-									),
-								)
-								wire = append(
-									wire,
-									helps.WrapConnectEnvelopeWithFlag(
-										helps.ConnectFlagEndStream,
-										[]byte(`{}`),
-									)...,
-								)
-								return &http.Response{
-									StatusCode: http.StatusOK,
-									Header:     http.Header{"Content-Type": {"application/connect+proto"}},
-									Body:       io.NopCloser(strings.NewReader(string(wire))), Request: request,
-								}, nil
+								return auditDevinGenerationResponse(request), nil
 							},
 						),
 					)
@@ -554,5 +522,25 @@ func TestAuditDevinGenerationConstraintsAtExecutionEntry(t *testing.T) {
 				},
 			)
 		}
+	}
+}
+
+func auditDevinGenerationResponse(request *http.Request) *http.Response {
+	wire := helps.WrapConnectEnvelope(
+		testDevinBytesField(
+			nil, 3, []byte("synthetic answer"),
+		),
+	)
+	wire = append(
+		wire,
+		helps.WrapConnectEnvelopeWithFlag(
+			helps.ConnectFlagEndStream,
+			[]byte(`{}`),
+		)...,
+	)
+	return &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": {"application/connect+proto"}},
+		Body:       io.NopCloser(strings.NewReader(string(wire))), Request: request,
 	}
 }

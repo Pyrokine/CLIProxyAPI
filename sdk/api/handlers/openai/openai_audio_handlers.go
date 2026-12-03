@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"time"
 
 	runtimeexecutor "github.com/Pyrokine/CLIProxyAPI/v6/internal/runtime/executor"
 	"github.com/Pyrokine/CLIProxyAPI/v6/sdk/api/handlers"
@@ -73,23 +74,33 @@ func (h *APIHandler) MetaAudioTranscribe(c *gin.Context) {
 		_, finalErr = c.Writer.Write(response.Body)
 		return
 	}
-	response, errMsg := h.ExecuteProtocolStreamWithAuthManager(ctx, request)
-	if errMsg != nil {
-		finalErr = errMsg.Error
-		h.WriteErrorResponse(c, sanitizeOpenAIUpstreamError(errMsg))
-		return
-	}
-	handlers.SetSSEHeaders(c)
-	handlers.WriteUpstreamHeaders(c.Writer.Header(), response.Headers)
-	for chunk := range response.Chunks {
-		if chunk.Err != nil {
-			finalErr = chunk.Err
-			_ = writeResponsesStreamError(c, &handlers.ErrorMessage{StatusCode: chunk.Err.StatusCode, Error: chunk.Err})
-			return
+	chunks, headers, errs := h.ExecuteProtocolStreamChunksWithAuthManager(ctx, request)
+	setStreamHeaders := func() {
+		if !c.Writer.Written() {
+			handlers.SetSSEHeaders(c)
+			handlers.WriteUpstreamHeaders(c.Writer.Header(), headers)
 		}
-		if _, finalErr = c.Writer.Write(chunk.Payload); finalErr != nil {
-			return
-		}
-		c.Writer.Flush()
 	}
+	h.ForwardStreamChunks(
+		c, c.Writer, func(err error) { finalErr = err }, chunks, errs, handlers.StreamChunkForwardOptions{
+			KeepAliveInterval: new(time.Duration),
+			RequireTerminal:   true,
+			WriteChunk: func(payload []byte) error {
+				setStreamHeaders()
+				return handlers.WriteStreamBytes(c.Writer, payload)
+			},
+			WriteTerminalError: func(errMsg *handlers.ErrorMessage) error {
+				if !c.Writer.Written() {
+					return h.WriteErrorResponseWithError(c, sanitizeOpenAIUpstreamError(errMsg))
+				}
+				return writeResponsesStreamError(
+					c, &handlers.ErrorMessage{StatusCode: errMsg.StatusCode, Error: errMsg.Error},
+				)
+			},
+			WriteDone: func() error {
+				setStreamHeaders()
+				return nil
+			},
+		},
+	)
 }

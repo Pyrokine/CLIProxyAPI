@@ -279,9 +279,7 @@ func (e *IFlowExecutor) ExecuteStream(
 				ctx, to, from, req.Model, opts.OriginalRequest, body, []byte("[DONE]"), &param,
 			)
 			if errTranslate := sdktranslator.ResponseTranslationError(&param); errTranslate != nil {
-				recordAPIResponseError(ctx, e.cfg, errTranslate)
-				reporter.publishFailureWithDetail(ctx, streamUsage.detail, errTranslate)
-				_ = sendStreamChunk(ctx, out, cliproxyexecutor.StreamChunk{Err: errTranslate})
+				sendOpenAIChatStreamError(ctx, e.cfg, out, reporter, &streamUsage, errTranslate)
 				return
 			}
 			if !sendStreamPayloads(ctx, out, chunks) {

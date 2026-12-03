@@ -226,9 +226,27 @@ func openAICompatTerminal(payload []byte, format sdktranslator.Format) bool {
 	return false
 }
 
-func (e *OpenAICompatExecutor) forwardChatStream(
-	ctx context.Context, response *http.Response, out chan<- cliproxyexecutor.StreamChunk,
-	req cliproxyexecutor.Request, opts cliproxyexecutor.Options, translated []byte, reporter *usageReporter,
+func observeOpenAIChatChoices(choices map[int64]bool, list gjson.Result) {
+	for index, choice := range list.Array() {
+		key := int64(index)
+		if value := choice.Get("index"); value.Type == gjson.Number {
+			key = value.Int()
+		}
+		finish := choice.Get("finish_reason")
+		choices[key] = choices[key] || finish.Type == gjson.String && finish.String() != ""
+	}
+}
+
+func forwardOpenAIChatStream(
+	ctx context.Context,
+	cfg *config.Config,
+	response *http.Response,
+	out chan<- cliproxyexecutor.StreamChunk,
+	req cliproxyexecutor.Request,
+	opts cliproxyexecutor.Options,
+	translated []byte,
+	reporter *usageReporter,
+	requireFinish bool,
 ) {
 	defer close(out)
 	defer closeOpenAICompatBody(response.Body)
@@ -240,11 +258,18 @@ func (e *OpenAICompatExecutor) forwardChatStream(
 	inputTokensHandled := opts.SourceFormat != sdktranslator.FormatClaude || !claude
 	terminalDelivered, claudeFinished := false, false
 	responseChoices := make(map[int64]bool)
+	var deliveredChatChoices map[int64]bool
+	if requireFinish && responseFormat == sdktranslator.FormatOpenAI {
+		deliveredChatChoices = make(map[int64]bool)
+	}
 	var earlyClaudeUsage []byte
 
 	defer func() {
 		if terminalDelivered {
 			ctx = context.WithoutCancel(ctx)
+		} else if err := ctx.Err(); err != nil {
+			reporter.publishFailureWithDetail(ctx, streamUsage.detail, err)
+			return
 		}
 		if !streamUsage.publish(ctx, reporter) {
 			reporter.ensurePublished(ctx)
@@ -252,9 +277,21 @@ func (e *OpenAICompatExecutor) forwardChatStream(
 	}()
 	reportError := func(cause error, outcome cliproxyexecutor.ExecutionOutcome) {
 		streamErr := openAICompatResponseFailure(cause, outcome)
-		recordAPIResponseError(ctx, e.cfg, streamErr)
+		recordAPIResponseError(ctx, cfg, streamErr)
 		reporter.publishFailureWithDetail(ctx, streamUsage.detail, streamErr)
 		_ = sendStreamChunk(ctx, out, cliproxyexecutor.StreamChunk{Err: streamErr})
+	}
+	reportReadError := func(err error) {
+		if len(deliveredChatChoices) > 0 && len(responseChoices) > 0 && isStreamCancellation(ctx, err) {
+			terminalDelivered = true
+			for key := range responseChoices {
+				terminalDelivered = terminalDelivered && deliveredChatChoices[key]
+			}
+			if terminalDelivered {
+				return
+			}
+		}
+		reportError(err, cliproxyexecutor.ExecutionOutcomeUnknown)
 	}
 	truncated := func(message string) {
 		reportError(statusErr{code: http.StatusBadGateway, msg: message}, cliproxyexecutor.ExecutionOutcomeUnknown)
@@ -277,12 +314,17 @@ func (e *OpenAICompatExecutor) forwardChatStream(
 		for _, chunk := range estimateClaudeStreamInputTokens(ctx, chunks, opts.OriginalRequest, &inputTokensHandled) {
 			if !sendStreamChunk(ctx, out, cliproxyexecutor.StreamChunk{Payload: chunk}) {
 				if err := scannerOrContextError(ctx, scanner); err != nil && !terminalDelivered {
-					reportError(err, cliproxyexecutor.ExecutionOutcomeUnknown)
+					reportReadError(err)
 				}
 				return false
 			}
 			if (claude || responses) && openAICompatTerminal(chunk, responseFormat) {
 				terminalDelivered = true
+			}
+			if deliveredChatChoices != nil {
+				for line := range bytes.SplitSeq(chunk, []byte("\n")) {
+					observeOpenAIChatChoices(deliveredChatChoices, gjson.GetBytes(jsonPayload(line), "choices"))
+				}
 			}
 		}
 		return true
@@ -292,7 +334,7 @@ func (e *OpenAICompatExecutor) forwardChatStream(
 	errorEvent := false
 	for scanner.Scan() {
 		frame := scanner.Bytes()
-		appendAPIResponseChunk(ctx, e.cfg, frame)
+		appendAPIResponseChunk(ctx, cfg, frame)
 		data, hasData, valid := sseDataPayload(frame)
 		errorEvent = errorEvent || openAICompatSSEErrorEvent(frame)
 		if !hasData || len(data) == 0 {
@@ -347,15 +389,8 @@ func (e *OpenAICompatExecutor) forwardChatStream(
 			)
 			return
 		}
-		if responses {
-			for index, choice := range root.Get("choices").Array() {
-				key := int64(index)
-				if value := choice.Get("index"); value.Type == gjson.Number {
-					key = value.Int()
-				}
-				finish := choice.Get("finish_reason")
-				responseChoices[key] = responseChoices[key] || finish.Type == gjson.String && finish.String() != ""
-			}
+		if responses || requireFinish {
+			observeOpenAIChatChoices(responseChoices, root.Get("choices"))
 		}
 		if claude {
 			finish := root.Get("choices.0.finish_reason")
@@ -384,23 +419,25 @@ func (e *OpenAICompatExecutor) forwardChatStream(
 		}
 	}
 	if err := scannerOrContextError(ctx, scanner); err != nil {
-		reportError(err, cliproxyexecutor.ExecutionOutcomeUnknown)
+		reportReadError(err)
 		return
 	}
 	if errorEvent {
 		truncated("upstream SSE error event has no data")
 		return
 	}
-	if !claude && !responses {
+	if !claude && !responses && !requireFinish {
 		return
 	}
 	canFinish := claudeFinished
 	if responses {
 		state, ok := param.(interface{ CanFinalizeResponseStream() bool })
 		canFinish = ok && state.CanFinalizeResponseStream()
-		for _, finished := range responseChoices {
-			canFinish = canFinish && finished
-		}
+	} else if requireFinish && !claude {
+		canFinish = len(responseChoices) > 0
+	}
+	for _, finished := range responseChoices {
+		canFinish = canFinish && finished
 	}
 	if canFinish {
 		if len(earlyClaudeUsage) > 0 && !send(earlyClaudeUsage) {
@@ -408,6 +445,9 @@ func (e *OpenAICompatExecutor) forwardChatStream(
 		}
 		if !terminalDelivered && !send(done) {
 			return
+		}
+		if !claude && !responses {
+			terminalDelivered = true
 		}
 	}
 	if !terminalDelivered {

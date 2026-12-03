@@ -4,7 +4,17 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
+
+	cliproxyauth "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/auth"
 )
+
+func TestQwenRefreshLeadRegistered(t *testing.T) {
+	lead := cliproxyauth.ProviderRefreshLead("qwen", nil)
+	if lead == nil || *lead != 20*time.Minute {
+		t.Fatalf("Qwen provider refresh lead = %v, want 20 minutes", lead)
+	}
+}
 
 func TestQwenLoginEmailCancellationWinsAfterPrompt(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())

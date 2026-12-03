@@ -313,62 +313,53 @@ func (h *APIHandler) Completions(c *gin.Context) {
 func convertCompletionsRequestToChatCompletions(rawJSON []byte) []byte {
 	root := gjson.ParseBytes(rawJSON)
 
-	// Extract prompt from completions request
-	prompt := root.Get("prompt").String()
-	if prompt == "" {
-		prompt = "Complete this:"
+	prompt := "Complete this:"
+	if input := root.Get("prompt"); input.Type == gjson.String && input.String() != "" {
+		prompt = input.String()
+	} else if input.IsArray() {
+		var parts []string
+		input.ForEach(
+			func(_, item gjson.Result) bool {
+				if item.Type == gjson.String && item.String() != "" {
+					parts = append(parts, item.String())
+				}
+				return true
+			},
+		)
+		if len(parts) > 0 {
+			prompt = strings.Join(parts, "\n")
+		}
 	}
 
-	// Create chat completions structure
 	out := `{"model":"","messages":[{"role":"user","content":""}]}`
-
-	// Set model
-	if model := root.Get("model"); model.Exists() {
-		out, _ = sjson.Set(out, "model", model.String())
-	}
-
-	// Set the prompt as user message content
 	out, _ = sjson.Set(out, "messages.0.content", prompt)
-
-	// Copy other parameters from completions to chat completions
-	if maxTokens := root.Get("max_tokens"); maxTokens.Exists() {
-		out, _ = sjson.Set(out, "max_tokens", maxTokens.Int())
+	if model := root.Get("model"); model.Type == gjson.String {
+		out, _ = sjson.SetRaw(out, "model", model.Raw)
 	}
-
-	if temperature := root.Get("temperature"); temperature.Exists() {
-		out, _ = sjson.Set(out, "temperature", temperature.Float())
+	for _, field := range []string{"max_tokens", "temperature", "top_p", "frequency_penalty", "presence_penalty"} {
+		if value := root.Get(field); value.Type == gjson.Number {
+			out, _ = sjson.SetRaw(out, field, value.Raw)
+		}
 	}
-
-	if topP := root.Get("top_p"); topP.Exists() {
-		out, _ = sjson.Set(out, "top_p", topP.Float())
-	}
-
-	if frequencyPenalty := root.Get("frequency_penalty"); frequencyPenalty.Exists() {
-		out, _ = sjson.Set(out, "frequency_penalty", frequencyPenalty.Float())
-	}
-
-	if presencePenalty := root.Get("presence_penalty"); presencePenalty.Exists() {
-		out, _ = sjson.Set(out, "presence_penalty", presencePenalty.Float())
-	}
-
-	if stop := root.Get("stop"); stop.Exists() {
+	if stop := root.Get("stop"); stop.Type == gjson.String || stop.IsArray() {
 		out, _ = sjson.SetRaw(out, "stop", stop.Raw)
 	}
-
-	if stream := root.Get("stream"); stream.Exists() {
-		out, _ = sjson.Set(out, "stream", stream.Bool())
+	for _, field := range []string{"stream", "echo"} {
+		if value := root.Get(field); value.Type == gjson.True || value.Type == gjson.False {
+			out, _ = sjson.SetRaw(out, field, value.Raw)
+		}
 	}
-
-	if logprobs := root.Get("logprobs"); logprobs.Exists() {
-		out, _ = sjson.Set(out, "logprobs", logprobs.Bool())
+	if logprobs := root.Get("logprobs"); logprobs.Type == gjson.True || logprobs.Type == gjson.False {
+		out, _ = sjson.SetRaw(out, "logprobs", logprobs.Raw)
+	} else if logprobs.Type == gjson.Number {
+		n := logprobs.Int()
+		out, _ = sjson.Set(out, "logprobs", n > 0)
+		if n > 0 {
+			out, _ = sjson.Set(out, "top_logprobs", n)
+		}
 	}
-
-	if topLogprobs := root.Get("top_logprobs"); topLogprobs.Exists() {
+	if topLogprobs := root.Get("top_logprobs"); topLogprobs.Type == gjson.Number {
 		out, _ = sjson.Set(out, "top_logprobs", topLogprobs.Int())
-	}
-
-	if echo := root.Get("echo"); echo.Exists() {
-		out, _ = sjson.Set(out, "echo", echo.Bool())
 	}
 
 	return []byte(out)
@@ -404,7 +395,7 @@ func convertChatCompletionsResponseToCompletions(rawJSON []byte) []byte {
 	out := `{"id":"","object":"text_completion","created":0,"model":"","choices":[]}`
 	out = copyCompletionsBaseFields(out, root)
 
-	if usage := root.Get("usage"); usage.Exists() {
+	if usage := root.Get("usage"); usage.IsObject() {
 		out, _ = sjson.SetRaw(out, "usage", usage.Raw)
 	}
 
@@ -430,7 +421,8 @@ func convertChatCompletionsResponseToCompletions(rawJSON []byte) []byte {
 				}
 
 				// Copy finish_reason
-				if finishReason := choice.Get("finish_reason"); finishReason.Exists() {
+				if finishReason := choice.Get("finish_reason"); finishReason.Type == gjson.String &&
+					finishReason.String() != "" {
 					completionsChoice["finish_reason"] = finishReason.String()
 				}
 
@@ -466,7 +458,7 @@ func convertChatCompletionsStreamChunkToCompletions(chunkData []byte) []byte {
 
 	// Check if this chunk has any meaningful content
 	hasContent := false
-	hasUsage := root.Get("usage").Exists()
+	hasUsage := root.Get("usage").IsObject()
 	if chatChoices := root.Get("choices"); chatChoices.Exists() && chatChoices.IsArray() {
 		chatChoices.ForEach(
 			func(_, choice gjson.Result) bool {
@@ -541,7 +533,7 @@ func convertChatCompletionsStreamChunkToCompletions(chunkData []byte) []byte {
 	}
 
 	// Copy usage if present
-	if usage := root.Get("usage"); usage.Exists() {
+	if usage := root.Get("usage"); usage.IsObject() {
 		out, _ = sjson.SetRaw(out, "usage", usage.Raw)
 	}
 

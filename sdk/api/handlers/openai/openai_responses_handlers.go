@@ -216,14 +216,14 @@ func isCodexResponsesClientRequest(c *gin.Context) bool {
 		return true
 	}
 
-	switch originator := strings.ToLower(strings.TrimSpace(c.GetHeader("Originator"))); originator {
+	originator := strings.ToLower(strings.TrimSpace(c.GetHeader("Originator")))
+	application, _, _ := strings.Cut(originator, "/")
+	switch application {
 	case "codex desktop", "codex-tui", "codex_cli_rs":
 		return true
-	default:
-		return strings.HasPrefix(originator, "codex desktop/") ||
-			strings.HasPrefix(originator, "codex-tui/") ||
-			strings.HasPrefix(originator, "codex_cli_rs/")
 	}
+	return strings.TrimSpace(c.GetHeader("X-Codex-Window-Id")) != "" ||
+		strings.TrimSpace(c.GetHeader("X-Codex-Turn-Metadata")) != ""
 }
 
 func isResponsesEmptyStreamError(err error) bool {

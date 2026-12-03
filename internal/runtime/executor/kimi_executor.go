@@ -333,70 +333,8 @@ func (e *KimiExecutor) ExecuteStream(
 		return nil, err
 	}
 	out := make(chan cliproxyexecutor.StreamChunk)
-	reporter := prepared.reporter
-	body := prepared.body
-	from = prepared.responseFormat
-	to := prepared.to
-	go func() {
-		defer close(out)
-		var streamUsage streamUsageBuffer
-		defer e.finishKimiStream(ctx, reporter, &streamUsage, httpResp.Body)
-		scanner := bufio.NewScanner(httpResp.Body)
-		scanner.Buffer(nil, 1_048_576) // 1MB
-		var param any
-		translationFailed := func() bool {
-			translationErr := sdktranslator.ResponseTranslationError(&param)
-			if translationErr == nil {
-				return false
-			}
-			translationErr = markResponseStarted(statusErr{code: http.StatusBadGateway, msg: translationErr.Error()})
-			recordAPIResponseError(ctx, e.cfg, translationErr)
-			reporter.publishFailureWithDetail(ctx, streamUsage.detail, translationErr)
-			_ = sendStreamChunk(ctx, out, cliproxyexecutor.StreamChunk{Err: translationErr})
-			return true
-		}
-		for scanner.Scan() {
-			line := scanner.Bytes()
-			appendAPIResponseChunk(ctx, e.cfg, line)
-			observeResponseTokenEvent(ctx, line)
-			reporter.observeResponseModel(line)
-			streamUsage.observeOpenAIStream(line)
-			chunks := sdktranslator.TranslateStream(
-				ctx, to, from, req.Model, opts.OriginalRequest, body, bytes.Clone(line), &param,
-			)
-			if translationFailed() {
-				return
-			}
-			for i := range chunks {
-				if !sendStreamChunk(ctx, out, cliproxyexecutor.StreamChunk{Payload: chunks[i]}) {
-					if errStream := scannerOrContextError(ctx, scanner); errStream != nil {
-						recordAPIResponseError(ctx, e.cfg, errStream)
-						reporter.publishFailureWithDetail(ctx, streamUsage.detail, errStream)
-					}
-					return
-				}
-			}
-		}
-		if errScan := markResponseStarted(scanner.Err()); errScan != nil {
-			sendOpenAIChatStreamError(ctx, e.cfg, out, reporter, &streamUsage, errScan)
-			return
-		}
-		doneChunks := sdktranslator.TranslateStream(
-			ctx, to, from, req.Model, opts.OriginalRequest, body, []byte("[DONE]"), &param,
-		)
-		if translationFailed() {
-			return
-		}
-		for i := range doneChunks {
-			if !sendStreamChunk(ctx, out, cliproxyexecutor.StreamChunk{Payload: doneChunks[i]}) {
-				if errStream := scannerOrContextError(ctx, scanner); errStream != nil {
-					recordAPIResponseError(ctx, e.cfg, errStream)
-					reporter.publishFailureWithDetail(ctx, streamUsage.detail, errStream)
-				}
-				return
-			}
-		}
-	}()
+	opts.ResponseFormat = prepared.responseFormat
+	go forwardOpenAIChatStream(ctx, e.cfg, httpResp, out, req, opts, prepared.body, prepared.reporter, true)
 	return &cliproxyexecutor.StreamResult{Headers: httpResp.Header.Clone(), Chunks: out}, nil
 }
 
@@ -698,19 +636,6 @@ func closeKimiResponseBody(body io.Closer) {
 	}
 }
 
-func (e *KimiExecutor) finishKimiStream(
-	ctx context.Context, reporter *usageReporter, streamUsage *streamUsageBuffer, body io.Closer,
-) {
-	if err := scannerOrContextError(ctx, nil); err != nil {
-		recordAPIResponseError(ctx, e.cfg, err)
-		reporter.publishFailureWithDetail(ctx, streamUsage.detail, err)
-	} else {
-		streamUsage.publish(ctx, reporter)
-		reporter.ensurePublished(ctx)
-	}
-	closeKimiResponseBody(body)
-}
-
 func (e *KimiExecutor) sendKimiResponsesRequest(
 	ctx context.Context, auth *cliproxyauth.Auth, httpReq *http.Request, reporter *usageReporter, compaction bool,
 ) (*http.Response, error) {
@@ -900,89 +825,98 @@ func (e *KimiExecutor) executeResponsesStream(
 	out := make(chan cliproxyexecutor.StreamChunk, 1)
 	go func() {
 		defer close(out)
-		var streamUsage streamUsageBuffer
-		defer e.finishKimiStream(ctx, reporter, &streamUsage, httpResp.Body)
-
-		scanner := bufio.NewScanner(httpResp.Body)
-		scanner.Buffer(nil, 50<<20)
-		var param any
-		emitLine := func(line []byte) bool {
-			if responseFormat == sdktranslator.FormatOpenAIResponse {
-				payload := append(bytes.Clone(line), '\n')
-				payload = helps.EnsureResponsesUsageDetails(payload)
-				return sendStreamChunk(ctx, out, cliproxyexecutor.StreamChunk{Payload: payload})
-			}
-			chunks := sdktranslator.TranslateStream(
-				ctx,
-				sdktranslator.FormatOpenAIResponse,
-				responseFormat,
-				req.Model,
-				opts.OriginalRequest,
-				body,
-				bytes.Clone(line),
-				&param,
-			)
-			if translationErr := sdktranslator.ResponseTranslationError(&param); translationErr != nil {
-				translationErr = markResponseStarted(
-					statusErr{
-						code: http.StatusBadGateway, msg: translationErr.Error(),
-					},
-				)
-				recordAPIResponseError(ctx, e.cfg, translationErr)
-				reporter.publishFailureWithDetail(ctx, streamUsage.detail, translationErr)
-				_ = sendStreamChunk(ctx, out, cliproxyexecutor.StreamChunk{Err: translationErr})
-				return false
-			}
-			for i := range chunks {
-				if !sendStreamChunk(ctx, out, cliproxyexecutor.StreamChunk{Payload: chunks[i]}) {
-					return false
-				}
-			}
-			return true
-		}
-
-		for scanner.Scan() {
-			line := bytes.Clone(scanner.Bytes())
-			appendAPIResponseChunk(ctx, e.cfg, line)
-			observeResponseTokenEvent(ctx, line)
-			reporter.observeResponseModel(line)
-			if bytes.HasPrefix(line, dataTag) {
-				data := bytes.TrimSpace(line[len(dataTag):])
-				switch gjson.GetBytes(data, "type").String() {
-				case "response.completed", "response.incomplete", "response.done":
-					if detail, ok := parseCodexUsage(data); ok {
-						usageNode := gjson.GetBytes(data, "response.usage")
-						hasUsage := openAIStyleUsageTokenFieldsExist(usageNode)
-						writes := streamUsage.cacheWriteUsage
-						writes.observeOpenAI(usageNode)
-						streamUsage.observe(detail, hasUsage, detail.ResponseServiceTier != "", writes)
-					} else if detail, ok := parseOpenAIStreamUsage(data); ok {
-						usageNode := gjson.GetBytes(data, "usage")
-						hasUsage := openAIStyleUsageTokenFieldsExist(usageNode)
-						writes := streamUsage.cacheWriteUsage
-						writes.observeOpenAI(usageNode)
-						streamUsage.observe(detail, hasUsage, detail.ResponseServiceTier != "", writes)
-					}
-				}
-			}
-			if !emitLine(line) {
-				if errStream := scannerOrContextError(ctx, scanner); errStream != nil {
-					recordAPIResponseError(ctx, e.cfg, errStream)
-					reporter.publishFailureWithDetail(ctx, streamUsage.detail, errStream)
-				}
-				return
-			}
-		}
-		if errScan := markResponseStarted(scanner.Err()); errScan != nil {
-			recordAPIResponseError(ctx, e.cfg, errScan)
-			reporter.publishFailureWithDetail(ctx, streamUsage.detail, errScan)
-			errChunk := cliproxyexecutor.StreamChunk{Err: errScan}
-			if !sendStreamChunk(ctx, out, errChunk) && ctx.Err() != nil {
+		defer closeKimiResponseBody(httpResp.Body)
+		observed := streamUsageBuffer{responsesUsage: true}
+		reportError := func(err error) {
+			recordAPIResponseError(ctx, e.cfg, err)
+			reporter.publishFailureWithDetail(ctx, observed.detail, err)
+			chunk := cliproxyexecutor.StreamChunk{Err: err}
+			if !sendStreamChunk(ctx, out, chunk) && ctx.Err() != nil {
 				select {
-				case out <- errChunk:
+				case out <- chunk:
 				default:
 				}
 			}
+		}
+		scanner := bufio.NewScanner(httpResp.Body)
+		scanner.Split(scanSSEFrame)
+		scanner.Buffer(nil, maxStreamUsageLineBytes)
+		var param any
+		terminalDelivered := false
+		for scanner.Scan() {
+			frame := scanner.Bytes()
+			appendAPIResponseChunk(ctx, e.cfg, frame)
+			payload, hasData, valid := sseDataPayload(frame)
+			root := gjson.ParseBytes(payload)
+			event := root.Get("type").String()
+			if hasData && valid {
+				observeResponseTokenEvent(ctx, payload)
+				reporter.observeResponseModel(payload)
+				observed.observeOpenAIEvent(payload)
+			}
+			if errRead := scanner.Err(); errRead != nil {
+				break
+			}
+			if !valid {
+				reportError(newCodexIncompleteStreamError())
+				return
+			}
+			if openAICompatSSEErrorEvent(frame) || openAICompatErrorEvent(event) || openAICompatHasResponseError(root) {
+				if !hasData {
+					reportError(
+						markResponseStarted(
+							statusErr{
+								code: http.StatusBadGateway,
+								msg:  "kimi executor: upstream error event without data",
+							},
+						),
+					)
+				} else {
+					reportError(openAICompatStatusError(openAICompatEnvelopeStatus(root), payload, httpResp.Header))
+				}
+				return
+			}
+			terminal := event == "response.completed" || event == "response.incomplete" || event == "response.done"
+			if responseFormat == sdktranslator.FormatOpenAIResponse {
+				delivered := bytes.Clone(frame)
+				if terminal && !isCompleteSSEFrame(frame) {
+					delivered = append(bytes.TrimRight(delivered, "\r\n"), '\n', '\n')
+				}
+				if !sendStreamChunk(
+					ctx,
+					out,
+					cliproxyexecutor.StreamChunk{Payload: helps.EnsureResponsesUsageDetails(delivered)},
+				) {
+					break
+				}
+			} else if hasData {
+				chunks := sdktranslator.TranslateStream(
+					ctx, sdktranslator.FormatOpenAIResponse, responseFormat,
+					req.Model, opts.OriginalRequest, body, encodeSSEDataFrame(normalizeResponsesDone(payload)), &param,
+				)
+				if errTranslate := sdktranslator.ResponseTranslationError(&param); errTranslate != nil {
+					reportError(markResponseStarted(statusErr{code: http.StatusBadGateway, msg: errTranslate.Error()}))
+					return
+				}
+				if !sendStreamPayloads(ctx, out, chunks) {
+					break
+				}
+				terminal = terminal && len(chunks) > 0
+			}
+			terminalDelivered = terminalDelivered || terminal
+		}
+		if errStream := scannerOrContextError(ctx, scanner); errStream != nil &&
+			!(terminalDelivered && isStreamCancellation(ctx, errStream)) {
+			reportError(errStream)
+			return
+		}
+		if !terminalDelivered {
+			reportError(newCodexIncompleteStreamError())
+			return
+		}
+		publishCtx := context.WithoutCancel(ctx)
+		if !observed.publish(publishCtx, reporter) {
+			reporter.ensurePublished(publishCtx)
 		}
 	}()
 

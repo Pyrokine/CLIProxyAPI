@@ -1970,7 +1970,8 @@ func TestKimiResponseTranslationFailureMatchesUsage(t *testing.T) {
 									return bytes.Clone(tc.output)
 								},
 								Stream: func(_ context.Context, _ string, _, _, raw []byte, param *any) [][]byte {
-									if !bytes.HasPrefix(raw, []byte("data:")) {
+									if !bytes.HasPrefix(raw, []byte("data:")) ||
+										bytes.Equal(bytes.TrimSpace(raw), []byte("data: [DONE]")) {
 										return nil
 									}
 									setState(param)
@@ -1999,9 +2000,10 @@ func TestKimiResponseTranslationFailureMatchesUsage(t *testing.T) {
 											"unexpected synthetic target: " + req.URL.String(),
 										)
 									}
-									body := `{"id":"kimi-chat","choices":[{"message":{"role":"assistant","` +
-										`content":"ok"},"delta":{"content":"ok"}}],"usage":{"prompt_tokens":` +
-										`7,"completion_tokens":3,"total_tokens":10}}`
+									body := `{"id":"kimi-chat","choices":[{"message":` +
+										`{"role":"assistant","content":"ok"},` +
+										`"delta":{"content":"ok"},"finish_reason":"stop"}],` +
+										`"usage":{"prompt_tokens":7,"completion_tokens":3,"total_tokens":10}}`
 									if mode.format == sdktranslator.FormatOpenAIResponse {
 										body = (`{"id":"kimi-response","object":"response","status":` +
 											`"completed",` +

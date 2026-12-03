@@ -724,8 +724,8 @@ func metaCompletedEvent(
 		switch gjson.GetBytes(payload, "type").String() {
 		case "response.output_item.done":
 			xaiCollectOutputItemDone(payload, outputItems, &fallback)
-		case "response.completed", "response.incomplete":
-			return patchCodexCompletedOutput(payload, outputItems, fallback), nil
+		case "response.completed", "response.incomplete", "response.done":
+			return patchCodexCompletedOutput(normalizeResponsesDone(payload), outputItems, fallback), nil
 		}
 	}
 	if len(bytes.TrimSpace(data)) > 0 && bytes.HasPrefix(bytes.TrimSpace(data), []byte("{")) {
@@ -745,8 +745,8 @@ func metaCompletedEvent(
 				return nil, err
 			}
 			switch gjson.GetBytes(payload, "type").String() {
-			case "response.completed", "response.incomplete":
-				return patchCodexCompletedOutput(payload, outputItems, fallback), nil
+			case "response.completed", "response.incomplete", "response.done":
+				return patchCodexCompletedOutput(normalizeResponsesDone(payload), outputItems, fallback), nil
 			}
 			if gjson.GetBytes(payload, "object").String() == "response" ||
 				gjson.GetBytes(payload, "output").Exists() {
@@ -928,8 +928,15 @@ func (e *MetaExecutor) ExecuteStream(
 					switch event.Get("type").String() {
 					case "response.output_item.done":
 						xaiCollectOutputItemDone(payload, outputItems, &fallback)
-					case "response.completed", "response.incomplete":
+					case "response.completed", "response.incomplete", "response.done":
 						terminal = true
+						if event.Get("type").String() == "response.done" {
+							normalized := normalizeResponsesDone(payload)
+							event = gjson.ParseBytes(normalized)
+							if prepared.responseFormat != sdktranslator.FormatOpenAIResponse {
+								payload = normalized
+							}
+						}
 						if messages != nil {
 							extra, terminalPayload, errSynthesize := messages.MissingFrames(event, payload)
 							if errSynthesize != nil {

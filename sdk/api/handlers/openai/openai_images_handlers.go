@@ -1914,7 +1914,7 @@ func (h *APIHandler) streamXAIImages(
 	cliCancel(nil)
 }
 
-func readImagesJSON(c *gin.Context) []byte {
+func (h *APIHandler) readImagesJSON(c *gin.Context) ([]byte, string, string, string, bool) {
 	rawJSON, err := handlers.ReadRequestBody(c)
 	if err != nil {
 		c.JSON(
@@ -1925,7 +1925,7 @@ func readImagesJSON(c *gin.Context) []byte {
 				},
 			},
 		)
-		return nil
+		return nil, "", "", "", false
 	}
 	if !json.Valid(rawJSON) {
 		c.JSON(
@@ -1936,23 +1936,7 @@ func readImagesJSON(c *gin.Context) []byte {
 				},
 			},
 		)
-		return nil
-	}
-	return rawJSON
-}
-
-func (h *APIHandler) ImagesGenerations(c *gin.Context) {
-	if h != nil {
-		if cfg := h.ConfigSnapshot(); cfg != nil &&
-			cfg.DisableImageGeneration == internalconfig.DisableImageGenerationAll {
-			c.AbortWithStatus(http.StatusNotFound)
-			return
-		}
-	}
-
-	rawJSON := readImagesJSON(c)
-	if rawJSON == nil {
-		return
+		return nil, "", "", "", false
 	}
 
 	imageModel := strings.TrimSpace(gjson.GetBytes(rawJSON, "model").String())
@@ -1960,7 +1944,7 @@ func (h *APIHandler) ImagesGenerations(c *gin.Context) {
 		imageModel = defaultImagesToolModel
 	}
 	if rejectUnsupportedImagesModel(c, imageModel) || h.rejectUnavailableImagesHandler(c) {
-		return
+		return nil, "", "", "", false
 	}
 
 	prompt := strings.TrimSpace(gjson.GetBytes(rawJSON, "prompt").String())
@@ -1973,7 +1957,7 @@ func (h *APIHandler) ImagesGenerations(c *gin.Context) {
 				},
 			},
 		)
-		return
+		return nil, "", "", "", false
 	}
 
 	responseFormat := strings.TrimSpace(gjson.GetBytes(rawJSON, "response_format").String())
@@ -1981,6 +1965,22 @@ func (h *APIHandler) ImagesGenerations(c *gin.Context) {
 		responseFormat = "b64_json"
 	}
 	stream := gjson.GetBytes(rawJSON, "stream").Bool()
+	return rawJSON, imageModel, prompt, responseFormat, stream
+}
+
+func (h *APIHandler) ImagesGenerations(c *gin.Context) {
+	if h != nil {
+		if cfg := h.ConfigSnapshot(); cfg != nil &&
+			cfg.DisableImageGeneration == internalconfig.DisableImageGenerationAll {
+			c.AbortWithStatus(http.StatusNotFound)
+			return
+		}
+	}
+
+	rawJSON, imageModel, prompt, responseFormat, stream := h.readImagesJSON(c)
+	if rawJSON == nil {
+		return
+	}
 
 	if isCodexImagesToolModel(imageModel) {
 		compatReq := buildOpenAICompatImagesJSONRequest(rawJSON, imageModel, stream)
@@ -2259,37 +2259,10 @@ func (h *APIHandler) imagesEditsFromMultipart(c *gin.Context) {
 }
 
 func (h *APIHandler) imagesEditsFromJSON(c *gin.Context) {
-	rawJSON := readImagesJSON(c)
+	rawJSON, imageModel, prompt, responseFormat, stream := h.readImagesJSON(c)
 	if rawJSON == nil {
 		return
 	}
-
-	imageModel := strings.TrimSpace(gjson.GetBytes(rawJSON, "model").String())
-	if imageModel == "" {
-		imageModel = defaultImagesToolModel
-	}
-	if rejectUnsupportedImagesModel(c, imageModel) || h.rejectUnavailableImagesHandler(c) {
-		return
-	}
-
-	prompt := strings.TrimSpace(gjson.GetBytes(rawJSON, "prompt").String())
-	if prompt == "" {
-		c.JSON(
-			http.StatusBadRequest, handlers.ErrorResponse{
-				Error: handlers.ErrorDetail{
-					Message: "Invalid request: prompt is required",
-					Type:    "invalid_request_error",
-				},
-			},
-		)
-		return
-	}
-
-	responseFormat := strings.TrimSpace(gjson.GetBytes(rawJSON, "response_format").String())
-	if responseFormat == "" {
-		responseFormat = "b64_json"
-	}
-	stream := gjson.GetBytes(rawJSON, "stream").Bool()
 
 	if isCodexImagesToolModel(imageModel) || isOpenAICompatImagesModel(imageModel) {
 		compatReq := buildOpenAICompatImagesJSONRequest(rawJSON, imageModel, stream)
