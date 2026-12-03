@@ -858,52 +858,6 @@ func pluginExtension(goos string) string {
 	}
 }
 
-func writeFileAtomic(targetPath string, data []byte, mode os.FileMode) error {
-	targetDir := filepath.Dir(targetPath)
-	if errMkdir := os.MkdirAll(targetDir, 0o755); errMkdir != nil {
-		return fmt.Errorf("create plugin directory: %w", errMkdir)
-	}
-
-	temp, errTemp := os.CreateTemp(targetDir, "."+filepath.Base(targetPath)+".tmp-*")
-	if errTemp != nil {
-		return fmt.Errorf("create temp plugin file: %w", errTemp)
-	}
-	tempPath := temp.Name()
-	removeTemp := true
-	closed := false
-	defer func() {
-		if !closed {
-			if errClose := temp.Close(); errClose != nil {
-				log.WithError(errClose).Debug("failed to close temp plugin file")
-			}
-		}
-		if removeTemp {
-			if errRemove := os.Remove(tempPath); errRemove != nil && !errors.Is(errRemove, os.ErrNotExist) {
-				log.WithError(errRemove).Debug("failed to remove temp plugin file")
-			}
-		}
-	}()
-
-	if errChmod := temp.Chmod(mode); errChmod != nil {
-		return fmt.Errorf("chmod temp plugin file: %w", errChmod)
-	}
-	if _, errWrite := temp.Write(data); errWrite != nil {
-		return fmt.Errorf("write temp plugin file: %w", errWrite)
-	}
-	if errSync := temp.Sync(); errSync != nil {
-		return fmt.Errorf("sync temp plugin file: %w", errSync)
-	}
-	if errClose := temp.Close(); errClose != nil {
-		return fmt.Errorf("close temp plugin file: %w", errClose)
-	}
-	closed = true
-	if errReplace := replaceFile(tempPath, targetPath); errReplace != nil {
-		return fmt.Errorf("install plugin file: %w", errReplace)
-	}
-	removeTemp = false
-	return syncDirectory(targetDir)
-}
-
 func loadedPluginInstallBlocked(options InstallOptions) bool {
 	return options.PluginLoaded != nil && strings.EqualFold(options.GOOS, "windows") && options.PluginLoaded()
 }

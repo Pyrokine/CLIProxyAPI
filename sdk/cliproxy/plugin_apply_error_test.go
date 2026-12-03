@@ -22,22 +22,23 @@ func (p *serviceUsageCapture) HandleUsage(_ context.Context, record coreusage.Re
 	p.records <- record.Model
 }
 
-func TestBuilderCreatesServiceOwnedUsageState(t *testing.T) {
-	build := func() *Service {
-		cfg := &config.Config{AuthDir: t.TempDir()}
-		cfg.Plugins.Dir = t.TempDir()
-		service, errBuild := NewBuilder().
-			WithConfig(cfg).
-			WithConfigPath(filepath.Join(t.TempDir(), "config.yaml")).
-			Build()
-		if errBuild != nil {
-			t.Fatalf("Build() error = %v", errBuild)
-		}
-		return service
+func buildUsageTestService(t *testing.T) *Service {
+	t.Helper()
+	cfg := &config.Config{AuthDir: t.TempDir()}
+	cfg.Plugins.Dir = t.TempDir()
+	service, errBuild := NewBuilder().
+		WithConfig(cfg).
+		WithConfigPath(filepath.Join(t.TempDir(), "config.yaml")).
+		Build()
+	if errBuild != nil {
+		t.Fatalf("Build() error = %v", errBuild)
 	}
+	return service
+}
 
-	first := build()
-	second := build()
+func TestBuilderCreatesServiceOwnedUsageState(t *testing.T) {
+	first := buildUsageTestService(t)
+	second := buildUsageTestService(t)
 	if first.usageManager == nil || second.usageManager == nil || first.usageManager == second.usageManager {
 		t.Fatalf("usage managers are not service-owned: first=%p second=%p", first.usageManager, second.usageManager)
 	}
@@ -47,21 +48,8 @@ func TestBuilderCreatesServiceOwnedUsageState(t *testing.T) {
 }
 
 func TestServiceShutdownKeepsPeerUsageManagerRunning(t *testing.T) {
-	build := func() *Service {
-		cfg := &config.Config{AuthDir: t.TempDir()}
-		cfg.Plugins.Dir = t.TempDir()
-		service, errBuild := NewBuilder().
-			WithConfig(cfg).
-			WithConfigPath(filepath.Join(t.TempDir(), "config.yaml")).
-			Build()
-		if errBuild != nil {
-			t.Fatalf("Build() error = %v", errBuild)
-		}
-		return service
-	}
-
-	first := build()
-	second := build()
+	first := buildUsageTestService(t)
+	second := buildUsageTestService(t)
 	firstCapture := &serviceUsageCapture{records: make(chan string, 2)}
 	secondCapture := &serviceUsageCapture{records: make(chan string, 2)}
 	first.RegisterUsagePlugin(firstCapture)

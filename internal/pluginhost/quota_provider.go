@@ -301,6 +301,23 @@ func (h *Host) DescribeQuota(
 	return h.callQuotaDescribe(ctx, *record, record.plugin.Capabilities.QuotaProvider)
 }
 
+type quotaFetchProxyKey struct{}
+
+type quotaFetchProxy string
+
+// WithQuotaFetchProxyURL binds the selected credential's proxy to a host-only quota fetch context.
+func WithQuotaFetchProxyURL(ctx context.Context, proxyURL string) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, quotaFetchProxyKey{}, quotaFetchProxy(proxyURL))
+}
+
+func quotaFetchProxyURL(ctx context.Context) (string, bool) {
+	proxyURL, selected := ctx.Value(quotaFetchProxyKey{}).(quotaFetchProxy)
+	return string(proxyURL), selected
+}
+
 // FetchQuota asks the highest-priority matching plugin before callers consider declarative probes.
 func (h *Host) FetchQuota(
 	ctx context.Context,
@@ -421,7 +438,8 @@ func (h *Host) callQuotaFetch(
 	req.Attributes = cloneStringMap(req.Attributes)
 	req.Host = h.hostConfigSummary()
 	if req.HTTPClient == nil {
-		req.HTTPClient = h.newHTTPClient(nil, req.Provider)
+		proxyURL, _ := quotaFetchProxyURL(ctx)
+		req.HTTPClient = h.newHTTPClientWithProxy(nil, proxyURL, req.Provider)
 	}
 	defer func() {
 		if recovered := recover(); recovered != nil {

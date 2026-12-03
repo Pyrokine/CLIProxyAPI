@@ -275,3 +275,12 @@ func installTestDigest(data []byte) string {
 	digest := sha256.Sum256(data)
 	return hex.EncodeToString(digest[:])
 }
+
+func writeFileAtomic(targetPath string, data []byte, mode os.FileMode) error {
+	root, err := os.OpenRoot(filepath.Dir(targetPath))
+	if err != nil {
+		return err
+	}
+	writeErr := writeFileAtomicRooted(root, filepath.Base(targetPath), data, mode)
+	return errors.Join(writeErr, root.Close())
+}

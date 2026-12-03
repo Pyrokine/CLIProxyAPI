@@ -16,6 +16,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -2900,9 +2901,17 @@ func (a *executorAdapter) observeAndTranslateExecutorStream(
 
 	mapped := mapExecutorStreamChunks(ctx, a.translateExecutorStreamChunks(ctx, prepared, observed))
 	out := make(chan coreexecutor.StreamChunk)
+	deliveryAware := coreexecutor.StreamDeliveryAcknowledgement(ctx)
+	legacyDelivery := !deliveryAware && coreusage.StreamDeliveryTracked(ctx)
+	stopDelivery := func() {}
+	if legacyDelivery {
+		stopDelivery = coreusage.SupportStreamDelivery(ctx)
+	}
 	go func() {
-		defer close(out)
-		var hasPayload bool
+		defer stopDelivery()
+		closeOutput := sync.OnceFunc(func() { close(out) })
+		defer closeOutput()
+		var hasPayload, terminalDelivered bool
 		var mappedErr error
 		defer func() {
 			cancelObservation()
@@ -2911,14 +2920,26 @@ func (a *executorAdapter) observeAndTranslateExecutorStream(
 			if delegatedUsage.Load() {
 				return
 			}
+			finalErr := streamErr
+			if finalErr == nil {
+				finalErr = mappedErr
+			}
+			if finalErr == nil {
+				finalErr = context.Cause(ctx)
+			}
+			if legacyDelivery {
+				closeOutput()
+				if err, _ := coreusage.WaitStreamDelivery(ctx); finalErr == nil ||
+					errors.Is(finalErr, context.Canceled) {
+					finalErr = err
+				}
+			} else if !deliveryAware && terminalDelivered && errors.Is(finalErr, context.Canceled) {
+				finalErr = nil
+			}
 			detail, found := usage.Detail()
 			switch {
-			case streamErr != nil:
-				reporter.PublishFailureWithDetail(ctx, detail, streamErr)
-			case ctx.Err() != nil:
-				reporter.PublishFailureWithDetail(ctx, detail, ctx.Err())
-			case mappedErr != nil:
-				reporter.PublishFailureWithDetail(ctx, detail, mappedErr)
+			case finalErr != nil:
+				reporter.PublishFailureWithDetail(ctx, detail, finalErr)
 			case !hasPayload:
 				reporter.PublishFailureWithDetail(
 					ctx,
@@ -2940,12 +2961,14 @@ func (a *executorAdapter) observeAndTranslateExecutorStream(
 				if !ok {
 					return
 				}
-				if len(chunk.Payload) > 0 {
-					hasPayload = true
-				}
 				mappedErr = chunk.Err
+				hasChunkPayload := len(chunk.Payload) > 0
+				terminal := !legacyDelivery && !deliveryAware && !terminalDelivered &&
+					hasChunkPayload && chunk.Err == nil && deliveredPluginTerminal(chunk.Payload)
 				select {
 				case out <- chunk:
+					hasPayload = hasPayload || hasChunkPayload
+					terminalDelivered = terminalDelivered || terminal
 				case <-ctx.Done():
 					return
 				}
@@ -2956,6 +2979,42 @@ func (a *executorAdapter) observeAndTranslateExecutorStream(
 		}
 	}()
 	return out
+}
+
+func deliveredPluginTerminal(payload []byte) bool {
+	if data, framed := executorSSEData(payload); framed {
+		payload = data
+	}
+	if executorStreamPayloadIsDone(payload) {
+		return true
+	}
+	if !gjson.ValidBytes(payload) {
+		return false
+	}
+	record := gjson.ParseBytes(payload)
+	for _, path := range []string{
+		"error", "response.error", "interaction.error",
+		"incomplete_details", "response.incomplete_details", "interaction.incomplete_details",
+	} {
+		if field := record.Get(path); field.Exists() && field.Type != gjson.Null {
+			return false
+		}
+	}
+	for _, path := range []string{"status", "response.status", "interaction.status"} {
+		switch record.Get(path).String() {
+		case "failed", "incomplete", "cancelled", "canceled":
+			return false
+		}
+	}
+	for _, path := range []string{"type", "event_type"} {
+		switch record.Get(path).String() {
+		case "interaction.completed", "interaction.complete", "interaction.done":
+			return true
+		case "response.failed", "response.incomplete", "response.cancelled", "response.canceled", "error":
+			return false
+		}
+	}
+	return executorStreamTerminal(payload)
 }
 
 func (a *executorAdapter) ShouldRefreshAfterUnauthorized(auth *coreauth.Auth) bool {

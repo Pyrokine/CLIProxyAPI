@@ -2,6 +2,7 @@ package pluginhost
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"strings"
 
@@ -17,6 +18,11 @@ func (h *Host) PickAuth(ctx context.Context, req pluginapi.SchedulerPickRequest)
 	bool,
 	error,
 ) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return pluginapi.SchedulerPickResponse{}, true, err
+		}
+	}
 	snapshot := h.Snapshot()
 	remaining := slices.Clone(req.Candidates)
 	excluded := make(map[string]bool)
@@ -179,10 +185,20 @@ func (h *Host) callScheduler(
 		}
 	}()
 
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return pluginapi.SchedulerPickResponse{}, true, err
+		}
+	}
 	req.Plugin = clonePluginMetadata(record.meta)
 	resp, errPick := scheduler.Pick(ctx, req)
+	if ctx != nil && ctx.Err() != nil {
+		return pluginapi.SchedulerPickResponse{}, true, ctx.Err()
+	}
 	if errPick != nil {
-		log.WithField("plugin_id", record.id).WithError(errPick).Warn("pluginhost: scheduler rejected auth pick")
+		if !errors.Is(errPick, context.Canceled) && !errors.Is(errPick, context.DeadlineExceeded) {
+			log.WithField("plugin_id", record.id).WithError(errPick).Warn("pluginhost: scheduler rejected auth pick")
+		}
 		return pluginapi.SchedulerPickResponse{}, true, errPick
 	}
 	return resp, true, nil

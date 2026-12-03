@@ -136,6 +136,7 @@ func (h *Handler) FetchCredentialQuota(c *gin.Context) {
 	}
 
 	if host := h.quotaPluginHost(); host != nil {
+		ctx := pluginhost.WithQuotaFetchProxyURL(c.Request.Context(), auth.ProxyURL)
 		req := quotaFetchRequest(auth, provider)
 		var (
 			response pluginapi.QuotaFetchResponse
@@ -143,9 +144,9 @@ func (h *Handler) FetchCredentialQuota(c *gin.Context) {
 			errFetch error
 		)
 		if pluginID != "" {
-			response, handled, errFetch = host.FetchQuotaByPlugin(c.Request.Context(), pluginID, req)
+			response, handled, errFetch = host.FetchQuotaByPlugin(ctx, pluginID, req)
 		} else {
-			response, handled, errFetch = host.FetchQuota(c.Request.Context(), req)
+			response, handled, errFetch = host.FetchQuota(ctx, req)
 		}
 		if handled {
 			if errFetch != nil {
@@ -296,9 +297,8 @@ func (h *Handler) fetchQuotaForPlugin(c *gin.Context, pluginID, authIndex string
 		c.JSON(http.StatusNotFound, gin.H{"error": "quota_provider_not_found"})
 		return
 	}
-	response, handled, errFetch := host.FetchQuotaByPlugin(
-		c.Request.Context(), pluginID, quotaFetchRequest(auth, auth.Provider),
-	)
+	ctx := pluginhost.WithQuotaFetchProxyURL(c.Request.Context(), auth.ProxyURL)
+	response, handled, errFetch := host.FetchQuotaByPlugin(ctx, pluginID, quotaFetchRequest(auth, auth.Provider))
 	if !handled {
 		c.JSON(http.StatusNotFound, gin.H{"error": "quota_provider_not_found"})
 		return

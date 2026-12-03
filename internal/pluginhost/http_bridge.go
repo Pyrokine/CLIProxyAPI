@@ -58,6 +58,14 @@ func (h *Host) newHTTPClientWithProxy(
 	return &hostHTTPClient{host: h, auth: auth, provider: provider, requestProxyURL: strings.TrimSpace(requestProxyURL)}
 }
 
+func (h *Host) newHTTPClientForCallback(ctx context.Context) pluginapi.HostHTTPClient {
+	proxyURL, selected := quotaFetchProxyURL(ctx)
+	if !selected {
+		proxyURL = oauthProxyURL(ctx)
+	}
+	return h.newHTTPClientWithProxy(nil, proxyURL)
+}
+
 func (c *hostHTTPClient) proxyContext(ctx context.Context) context.Context {
 	if c == nil {
 		return cliproxyexecutor.WithoutRequestProxyURL(ctx)

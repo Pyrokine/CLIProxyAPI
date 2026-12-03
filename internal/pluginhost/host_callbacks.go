@@ -265,7 +265,7 @@ func (h *Host) callHostHTTPDo(ctx context.Context, request []byte) ([]byte, erro
 		return nil, errAcquire
 	}
 	defer operation.finish()
-	resp, errDo := h.newHTTPClientWithProxy(nil, oauthProxyURL(operation.ctx)).Do(operation.ctx, httpReq)
+	resp, errDo := h.newHTTPClientForCallback(operation.ctx).Do(operation.ctx, httpReq)
 	if errDo != nil {
 		return nil, errDo
 	}
@@ -299,7 +299,7 @@ func (h *Host) callHostHTTPDoStream(ctx context.Context, request []byte) ([]byte
 			operation.finish()
 		}
 	}()
-	resp, errDo := h.newHTTPClientWithProxy(nil, oauthProxyURL(streamCtx)).DoStream(streamCtx, httpReq)
+	resp, errDo := h.newHTTPClientForCallback(streamCtx).DoStream(streamCtx, httpReq)
 	if errDo != nil {
 		return nil, errDo
 	}
@@ -505,6 +505,7 @@ func (h *Host) callHostModelExecute(ctx context.Context, request []byte) ([]byte
 }
 
 func (h *Host) callHostModelExecuteStream(ctx context.Context, request []byte) ([]byte, error) {
+	rpcCtx := ctx
 	var req rpcHostModelExecutionRequest
 	if errUnmarshal := json.Unmarshal(request, &req); errUnmarshal != nil {
 		return nil, fmt.Errorf("decode host model execution stream request: %w", errUnmarshal)
@@ -537,13 +538,47 @@ func (h *Host) callHostModelExecuteStream(ctx context.Context, request []byte) (
 			cancel()
 		}
 	}()
+	var stopRPCCancel func() bool
+	if req.HostCallbackID != "" {
+		removeBootstrap, attached := h.addCallbackCleanupHandle(req.HostCallbackID, cancel)
+		if !attached {
+			return nil, fmt.Errorf("host model stream callback is no longer open")
+		}
+		defer removeBootstrap()
+		if rpcCtx != nil {
+			stopRPCCancel = context.AfterFunc(rpcCtx, cancel)
+			defer stopRPCCancel()
+			if err := rpcCtx.Err(); err != nil {
+				return nil, err
+			}
+		}
+	}
+	if h.shutdownContext != nil {
+		stopHostCancel := context.AfterFunc(h.shutdownContext, cancel)
+		defer stopHostCancel()
+		if err := h.shutdownContext.Err(); err != nil {
+			return nil, err
+		}
+	}
+	if err := streamCtx.Err(); err != nil {
+		return nil, err
+	}
 	stream, errMsg := executor.ExecuteModelStream(
 		streamCtx, modelExecutionRequestFromPlugin(req.HostModelExecutionRequest, skipPluginID),
 	)
+	if stopRPCCancel != nil {
+		stopRPCCancel()
+		if err := rpcCtx.Err(); err != nil {
+			return nil, err
+		}
+	}
+	if err := streamCtx.Err(); err != nil {
+		return nil, err
+	}
 	if errMsg != nil {
 		return nil, modelExecutionError(errMsg)
 	}
-	if h == nil || h.modelStreams == nil {
+	if h.modelStreams == nil {
 		return nil, fmt.Errorf("host model stream bridge is unavailable")
 	}
 	streamID := h.modelStreams.open(streamCtx, stream.Chunks, cancel)
