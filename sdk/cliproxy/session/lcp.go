@@ -1072,6 +1072,26 @@ func (matcher *MerklePrefixMatcher) RemoveFingerprintsBefore(
 	return true
 }
 
+// UnbindSessionBefore releases older bindings while keeping the trajectory and parent IDs.
+func (matcher *MerklePrefixMatcher) UnbindSessionBefore(namespace, sessionID, authID string, maxGeneration uint64) {
+	if matcher == nil || namespace == "" || sessionID == "" || authID == "" || maxGeneration == 0 {
+		return
+	}
+	matcher.mu.Lock()
+	defer matcher.mu.Unlock()
+	groups := matcher.namespaces[namespace]
+	if groups == nil {
+		return
+	}
+	now := matcher.now()
+	for _, group := range groups.groups {
+		if group.sessionID == sessionID && group.authID == authID && group.lastAccessNumber <= maxGeneration &&
+			now.Before(group.expiresAt) {
+			group.authID = ""
+		}
+	}
+}
+
 func (matcher *MerklePrefixMatcher) InvalidateAuth(authID string) {
 	if matcher == nil || strings.TrimSpace(authID) == "" {
 		return
@@ -1416,7 +1436,17 @@ func (matcher *MerklePrefixMatcher) matchLocked(
 		low = middle + 1
 	}
 	if best == nil {
-		return matcher.matchCompactionLocked(groups, namespace, fingerprints, tails, envDigest, minimum, 0, now)
+		return matcher.matchCompactionLocked(
+			groups,
+			namespace,
+			fingerprints,
+			tails,
+			prefixKeys,
+			envDigest,
+			minimum,
+			0,
+			now,
+		)
 	}
 	best.expiresAt = now.Add(matcher.ttl)
 	best.lastAccessNumber = matcher.nextAccessNumberLocked()
@@ -1435,7 +1465,7 @@ func (matcher *MerklePrefixMatcher) matchLocked(
 	}
 	if bestLength < len(best.fingerprints) && len(fingerprints) > bestLength {
 		if compaction, ok := matcher.matchCompactionLocked(
-			groups, namespace, fingerprints, tails, envDigest, minimum, bestLength, now,
+			groups, namespace, fingerprints, tails, prefixKeys, envDigest, minimum, bestLength, now,
 		); ok {
 			return compaction, true
 		}
@@ -1449,7 +1479,7 @@ func (matcher *MerklePrefixMatcher) matchLocked(
 }
 
 func (matcher *MerklePrefixMatcher) matchCompactionLocked(
-	groups *lcpNamespace, namespace string, fingerprints, tails []string,
+	groups *lcpNamespace, namespace string, fingerprints, tails, prefixKeys []string,
 	envDigest string, minimum, bestLength int, now time.Time,
 ) (MerklePrefixMatch, bool) {
 	if len(tails) < minCompactionOverlapTurns {
@@ -1535,9 +1565,13 @@ func (matcher *MerklePrefixMatcher) matchCompactionLocked(
 	if element := matcher.lruElements[best]; element != nil {
 		matcher.lru.MoveToBack(element)
 	}
+	anchor := minimum - 1
+	if bestLength >= minimum && bestLength < len(prefixKeys) {
+		anchor = bestLength
+	}
 	return MerklePrefixMatch{
 		AuthID:          best.authID,
-		SessionID:       newLCPCompactionSessionID(namespace, best.sessionID, sequenceKey(fingerprints)),
+		SessionID:       newLCPCompactionSessionID(namespace, best.sessionID, prefixKeys[anchor]),
 		ParentSessionID: best.sessionID,
 		PrefixLength:    bestOverlap,
 		IsCompaction:    true,

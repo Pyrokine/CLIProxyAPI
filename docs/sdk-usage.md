@@ -88,8 +88,12 @@ format. Cancel the calling context to end the execution.
 execution request and `requested_model` retain the execution model. Selection and `ForcedProvider` remain subject to the
 current API Key model and provider rules. `Headers`, `Query`, `Alt`, and `Path` apply to that request.
 
+For an HTTP stream, pass the channels from `ExecuteProtocolStreamChunksWithAuthManager` to `ForwardStreamChunks`.
+The forwarder acknowledges chunks and the terminal result after the HTTP write and flush succeed, and reports delivery
+failures to the execution. Use `ExecuteProtocolStreamWithAuthManager` when the caller reads the byte stream directly.
+
 `ExecuteModel` and `ExecuteModelStream` handle internal model callbacks and preserve
-`source=plugin_host_model_callback`. The two `ExecuteProtocol...` methods handle host-route requests.
+`source=plugin_host_model_callback`. The `ExecuteProtocol...` methods handle host-route requests.
 
 ## Supply a core auth manager
 

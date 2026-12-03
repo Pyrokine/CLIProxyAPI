@@ -405,11 +405,11 @@ func TestResponseCompressionInitialStreamErrorAfterHeartbeat(t *testing.T) {
 			transport.Result().Header.Get("Content-Encoding"), len(transport.flushed),
 		)
 	}
-	assertResponseCompressionFirstEvent(t, "gzip", transport.flushed[0], ": keep-alive\n\n")
+	assertResponseCompressionFirstEvent(t, "gzip", transport.flushed[0], "\n\n")
 	body := string(decodedResponseBody(t, "gzip", transport.flushed[1]))
-	if !strings.HasPrefix(body, ": keep-alive\n\nevent: error\n") || strings.Count(
-		body, "event: error\n",
-	) != 1 || !strings.Contains(body, message) {
+	if !strings.HasPrefix(body, "\n\n{\"error\":") || !strings.HasSuffix(body, "\n\n") ||
+		strings.Count(body, `{"error":`) != 1 || !strings.Contains(body, message) ||
+		!strings.Contains(body, `"code":400`) || !strings.Contains(body, `"status":"INVALID_ARGUMENT"`) {
 		t.Fatalf("unexpected setup error stream: %q", body)
 	}
 }

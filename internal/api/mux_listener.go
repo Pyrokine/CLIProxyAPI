@@ -2,8 +2,12 @@ package api
 
 import (
 	"net"
+	"os"
 	"sync"
+	"time"
 )
+
+const muxDeliveryTimeout = 5 * time.Second
 
 type muxListener struct {
 	addr    net.Addr
@@ -45,6 +49,18 @@ func (l *muxListener) put(conn net.Conn) error {
 		return net.ErrClosed
 	case l.connCh <- conn:
 		return nil
+	default:
+	}
+
+	timer := time.NewTimer(muxDeliveryTimeout)
+	defer timer.Stop()
+	select {
+	case <-l.closeCh:
+		return net.ErrClosed
+	case l.connCh <- conn:
+		return nil
+	case <-timer.C:
+		return os.ErrDeadlineExceeded
 	}
 }
 

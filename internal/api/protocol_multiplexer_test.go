@@ -1,12 +1,16 @@
 package api
 
 import (
+	"bufio"
 	"errors"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -76,4 +80,115 @@ func TestAcceptMuxNotBlockedByIdleConnection(t *testing.T) {
 	if routed.Load() == 0 {
 		t.Error("expected at least one request to be routed")
 	}
+}
+
+const fixtureMuxHTTPRequest = "GET /status HTTP/1.1\r\nHost: localhost\r\n\r\n"
+
+type scriptedMuxListener struct {
+	net.Listener
+	accept func() (net.Conn, error)
+}
+
+func (l scriptedMuxListener) Accept() (net.Conn, error) { return l.accept() }
+
+type temporaryMuxAcceptError struct{ error }
+
+func (temporaryMuxAcceptError) Temporary() bool { return true }
+func (temporaryMuxAcceptError) Timeout() bool   { return false }
+
+func TestAcceptMuxRecoversFromTemporaryErrors(t *testing.T) {
+	synctest.Test(
+		t, func(t *testing.T) {
+			conn, peer := net.Pipe()
+			defer func() {
+				_ = peer.Close()
+				_ = conn.Close()
+			}()
+			listener := newMuxListener(conn.LocalAddr(), 1)
+			defer func() { _ = listener.Close() }()
+			temporary := temporaryMuxAcceptError{errors.New("temporary accept fixture")}
+			permanent := errors.New("permanent accept fixture")
+			start := time.Now()
+			var acceptTimes []time.Duration
+			base := scriptedMuxListener{
+				Listener: listener, accept: func() (net.Conn, error) {
+					acceptTimes = append(acceptTimes, time.Since(start))
+					switch len(acceptTimes) {
+					case 1, 2, 4:
+						return nil, temporary
+					case 3:
+						return conn, nil
+					default:
+						return nil, permanent
+					}
+				},
+			}
+			written := make(chan error, 1)
+			go func() {
+				_, err := io.WriteString(peer, fixtureMuxHTTPRequest)
+				written <- err
+			}()
+			if err := (&Server{}).acceptMuxConnections(base, listener); !errors.Is(err, permanent) {
+				t.Fatalf("accept loop returned %v, want permanent error", err)
+			}
+			want := []time.Duration{
+				0, 5 * time.Millisecond, 15 * time.Millisecond, 15 * time.Millisecond, 20 * time.Millisecond,
+			}
+			if !slices.Equal(acceptTimes, want) {
+				t.Fatalf("accept attempts at %v, want %v", acceptTimes, want)
+			}
+			httpConn, err := listener.Accept()
+			if err != nil {
+				t.Fatal(err)
+			}
+			req, err := http.ReadRequest(bufio.NewReader(httpConn))
+			if err != nil || req.URL.Path != "/status" {
+				t.Fatalf("routed HTTP request = %v, %v", req, err)
+			}
+			if err := <-written; err != nil {
+				t.Fatal(err)
+			}
+		},
+	)
+}
+
+func TestMuxRouteClosesConnectionAtDeliveryTimeout(t *testing.T) {
+	synctest.Test(
+		t, func(t *testing.T) {
+			queued, queuedPeer := net.Pipe()
+			defer func() {
+				_ = queuedPeer.Close()
+				_ = queued.Close()
+			}()
+			listener := newMuxListener(queued.LocalAddr(), 1)
+			defer func() { _ = listener.Close() }()
+			if err := listener.put(queued); err != nil {
+				t.Fatal(err)
+			}
+			pending, peer := net.Pipe()
+			defer func() {
+				_ = peer.Close()
+				_ = pending.Close()
+			}()
+			written := make(chan error, 1)
+			go func() {
+				_, err := io.WriteString(peer, fixtureMuxHTTPRequest)
+				written <- err
+			}()
+			start := time.Now()
+			(&Server{}).routeMuxConnection(pending, listener)
+			if elapsed := time.Since(start); elapsed != muxDeliveryTimeout {
+				t.Fatalf("route returned after %s, want %s", elapsed, muxDeliveryTimeout)
+			}
+			if err := <-written; err != nil {
+				t.Fatal(err)
+			}
+			if got, err := listener.Accept(); err != nil || got != queued {
+				t.Fatalf("connection already queued was not kept: %v, %v", got, err)
+			}
+			if _, err := peer.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
+				t.Fatalf("client read after queue timeout returned %v, want EOF", err)
+			}
+		},
+	)
 }

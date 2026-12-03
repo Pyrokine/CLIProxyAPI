@@ -24,6 +24,7 @@ type sdkRequestLoggerSpy struct {
 	mu sync.Mutex
 
 	enabled           bool
+	force             bool
 	logCalls          int
 	snapshot          sdklogging.RequestLogger
 	snapshotCalls     int
@@ -44,7 +45,6 @@ type sdkRequestLoggerSpy struct {
 	apiWebsocketTimelineSource *internallogging.FileBodySource
 	requestTimeline            []byte
 	apiResponseErrors          []*handlers.ErrorMessage
-	force                      bool
 }
 
 func (l *sdkRequestLoggerSpy) LogRequest(

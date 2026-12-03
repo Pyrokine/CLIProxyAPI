@@ -84,8 +84,12 @@ api.WithPostAuthHook(coreauth.PostAuthHook)
 `requested_model` 继续使用实际模型；`ForcedProvider` 和选择模型仍受当前 API Key 的模型及 Provider
 规则约束，`Headers`、`Query`、`Alt` 和 `Path` 随本次请求传递
 
+HTTP 流式路由把 `ExecuteProtocolStreamChunksWithAuthManager` 返回的通道交给 `ForwardStreamChunks`，写入和 flush
+成功后确认数据分片和终态，交付失败时把错误传回本次执行；直接读取字节流的调用者使用
+`ExecuteProtocolStreamWithAuthManager`
+
 `ExecuteModel` 和 `ExecuteModelStream` 用于内部模型回调，并保留
-`source=plugin_host_model_callback`；两个 `ExecuteProtocol...` 入口按宿主路由请求处理
+`source=plugin_host_model_callback`；`ExecuteProtocol...` 入口按宿主路由请求处理
 
 ## 提供核心认证管理器
 

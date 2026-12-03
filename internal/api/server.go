@@ -570,6 +570,7 @@ func NewServer(
 	engine.Use(logging.GinLogrusLogger())
 	engine.Use(logging.GinLogrusRecovery())
 	engine.Use(logging.CPATraceIDMiddleware())
+	engine.Use(closeUnreadHTTP1OnError)
 	engine.Use(
 		func(c *gin.Context) {
 			if current := s.configSnapshot(); current != nil && current.MaxRequestBodyBytes > 0 {

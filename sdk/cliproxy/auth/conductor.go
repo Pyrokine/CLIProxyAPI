@@ -1847,6 +1847,13 @@ func (m *Manager) Register(ctx context.Context, auth *Auth) (*Auth, error) {
 		unlockMutation()
 		return nil, fmt.Errorf("ignored watcher replay of unpersisted refreshed credential %s", auth.ID)
 	}
+	m.mu.RLock()
+	matchesGeneration := expectedAuthGenerationMatches(ctx, m.auths[auth.ID])
+	m.mu.RUnlock()
+	if !matchesGeneration {
+		unlockMutation()
+		return nil, ErrAuthGenerationConflict
+	}
 	m.cancelPendingRefreshPersistence(auth.ID)
 	mutationLocked := true
 	defer func() {
@@ -6150,6 +6157,9 @@ func (m *Manager) pickViaPluginScheduler(
 	selectionID := uuid.NewString()
 	req.Options.Metadata[pluginapi.SelectionIDMetadataKey] = selectionID
 	resp, handled, errPick := scheduler.PickAuth(ctx, req)
+	if ctx != nil && ctx.Err() != nil {
+		return nil, true, schedulerStrategyCustom, "", ctx.Err()
+	}
 	if errPick != nil {
 		return nil, true, schedulerStrategyCustom, "", errPick
 	}
@@ -12159,6 +12169,13 @@ func (m *Manager) shouldRefresh(a *Auth, now time.Time) bool {
 	}
 	if evaluator, ok := a.Runtime.(RefreshEvaluator); ok && evaluator != nil {
 		return evaluator.ShouldRefresh(now, a)
+	}
+	if strings.EqualFold(strings.TrimSpace(a.Provider), "codex") && executorKeyFromAuth(a) == "codex" &&
+		!m.HomeEnabled() && !IsPluginVirtualAuth(a) {
+		token, _ := a.Metadata["refresh_token"].(string)
+		if strings.TrimSpace(token) == "" {
+			return false // Only the executor can decide whether supplemental SIWC renewal is due.
+		}
 	}
 
 	lastRefresh := a.LastRefreshedAt

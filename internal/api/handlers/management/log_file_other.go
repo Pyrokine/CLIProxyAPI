@@ -2,10 +2,14 @@
 
 package management
 
-import "os"
+import (
+	"os"
+	"path/filepath"
+)
 
 func openLogFileNoFollow(path string) (*os.File, error) {
-	return os.Open(path)
+	// Resolve the log name relative to its directory handle.
+	return os.OpenInRoot(filepath.Dir(path), filepath.Base(path))
 }
 
 func isLogSymlinkError(error) bool {

@@ -318,7 +318,7 @@ func (s *SessionAffinitySelector) pickLCPAffinity(
 	}
 	auth := authByID(available, match.AuthID)
 	if auth == nil {
-		if !match.IsFork && len(hold) != 0 && hold[0](match.AuthID) {
+		if match.AuthID != "" && !match.IsFork && len(hold) != 0 && hold[0](match.AuthID) {
 			setLCPMatchMetadata(
 				opts.Metadata, match.SessionID, match.ParentSessionID, match.IsFork, match.IsCompaction,
 				match.AccessNumber,
@@ -461,10 +461,12 @@ func (s *SessionAffinitySelector) RecordResult(
 					s.matcher.TouchFingerprintsWithContext(namespace, fingerprints, tails, envDigest, minimum, authID)
 				}
 			} else {
-				s.matcher.RemoveFingerprintsBefore(
-					namespace, fingerprints, authID,
-					metadataUint64(opts.Metadata, cliproxyexecutor.LCPAccessGenerationMetadataKey),
-				)
+				generation := metadataUint64(opts.Metadata, cliproxyexecutor.LCPAccessGenerationMetadataKey)
+				if !s.matcher.RemoveFingerprintsBefore(namespace, fingerprints, authID, generation) &&
+					!metadataBool(opts.Metadata, cliproxyexecutor.IsForkMetadataKey) {
+					sessionID := sessionMetadataString(opts.Metadata, cliproxyexecutor.LCPAffinitySessionIDMetadataKey)
+					s.matcher.UnbindSessionBefore(namespace, sessionID, authID, generation)
+				}
 			}
 			return
 		}
@@ -1832,6 +1834,20 @@ func (s *SessionAffinitySelector) Pick(
 	return auth, nil
 }
 
+// IsOrphanedAuthUnavailable identifies an unavailable flag without a matching failure or cooldown.
+func IsOrphanedAuthUnavailable(auth *Auth, now time.Time) bool {
+	if auth == nil || !auth.Unavailable || auth.Disabled || auth.Status != StatusActive ||
+		strings.TrimSpace(auth.StatusMessage) != "" || auth.LastError != nil || auth.Quota.Exceeded ||
+		!auth.Quota.NextRecoverAt.IsZero() || !auth.NextRetryAfter.IsZero() || auth.StateEffectScope != "" ||
+		auth.ResetAuthority != "" || auth.hasRejectedAccessToken() || auth.refreshTokenExpired {
+		return false
+	}
+	if expires, ok := auth.AccessTokenExpirationTime(); ok && !expires.IsZero() && !expires.After(now) {
+		return false
+	}
+	return !hasModelError(auth, now)
+}
+
 func isAuthBlockedForModel(auth *Auth, model string, now time.Time) (bool, blockReason, time.Time) {
 	if auth == nil {
 		return true, blockReasonOther, time.Time{}
@@ -1860,33 +1876,24 @@ func isAuthBlockedForModel(auth *Auth, model string, now time.Time) (bool, block
 			return true, reason, next
 		}
 	}
-	if model != "" {
-		if len(auth.ModelStates) > 0 {
-			state, _ := findModelState(auth, model)
-			if state == nil {
-				return false, blockReasonNone, time.Time{}
-			}
-			if state.Status == StatusDisabled {
-				return true, blockReasonDisabled, time.Time{}
-			}
-			return unavailableRoutingBlock(
-				state.Unavailable,
-				state.Quota.Exceeded,
-				state.NextRetryAfter,
-				state.Quota.NextRecoverAt,
-				now,
-			)
+	if model != "" && len(auth.ModelStates) > 0 {
+		state, _ := findModelState(auth, model)
+		if state == nil {
+			return false, blockReasonNone, time.Time{}
+		}
+		if state.Status == StatusDisabled {
+			return true, blockReasonDisabled, time.Time{}
 		}
 		return unavailableRoutingBlock(
-			auth.Unavailable,
-			auth.Quota.Exceeded,
-			auth.NextRetryAfter,
-			auth.Quota.NextRecoverAt,
+			state.Unavailable,
+			state.Quota.Exceeded,
+			state.NextRetryAfter,
+			state.Quota.NextRecoverAt,
 			now,
 		)
 	}
 	return unavailableRoutingBlock(
-		auth.Unavailable,
+		auth.Unavailable && !IsOrphanedAuthUnavailable(auth, now),
 		auth.Quota.Exceeded,
 		auth.NextRetryAfter,
 		auth.Quota.NextRecoverAt,

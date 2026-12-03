@@ -22,12 +22,17 @@ const (
 	redisMaxArrayLength            = 16
 	redisMaxBulkStringSize         = 1 << 20
 	redisMaxLineSize               = 4096
+	redisMaxCommandBytes           = 4 << 20
+	redisCommandReadTimeout        = 10 * time.Second
+	redisDefaultWriteTimeout       = 5 * time.Second
 	redisNoAuthMessage             = "NOAUTH Authentication required."
 	redisUnauthorizedMessage       = "ERR Unauthorized"
 	redisAuthRateLimitErrorMessage = "ERR too many authentication failures, please try again later"
 )
 
-var redisSubscriptionWriteTimeout = 5 * time.Second
+var redisSubscriptionWriteTimeout = redisDefaultWriteTimeout
+
+var errRedisCommandTooLarge = errors.New("command exceeds maximum size")
 
 type redisSubscriptionCommand struct {
 	args []string
@@ -85,11 +90,15 @@ func (s *Server) handleRedisConnection(conn net.Conn, reader *bufio.Reader) {
 			return
 		}
 
-		args, errRead := readRESPArray(reader)
+		args, errRead := readRedisCommand(conn, reader)
 		if errRead != nil {
 			if !errors.Is(errRead, io.EOF) {
+				if errDeadline := conn.SetWriteDeadline(time.Now().Add(redisDefaultWriteTimeout)); errDeadline != nil {
+					log.Debugf("redis protocol set error response deadline: %v", errDeadline)
+					return
+				}
 				_ = writeRedisError(writer, "ERR "+errRead.Error())
-				_ = writer.Flush()
+				flush()
 			}
 			return
 		}
@@ -288,7 +297,7 @@ func (s *Server) streamRedisSubscription(
 	commands := make(chan redisSubscriptionCommand, 1)
 	go func() {
 		defer close(readerDone)
-		readRedisSubscriptionCommands(reader, commands, done)
+		readRedisSubscriptionCommands(conn, reader, commands, done)
 	}()
 
 	for {
@@ -339,6 +348,7 @@ func setRedisSubscriptionWriteDeadline(conn net.Conn) error {
 }
 
 func readRedisSubscriptionCommands(
+	conn net.Conn,
 	reader *bufio.Reader,
 	commands chan<- redisSubscriptionCommand,
 	done <-chan struct{},
@@ -346,7 +356,7 @@ func readRedisSubscriptionCommands(
 	defer close(commands)
 
 	for {
-		args, errRead := readRESPArray(reader)
+		args, errRead := readRedisCommand(conn, reader)
 		if errRead != nil {
 			if !errors.Is(errRead, io.EOF) {
 				select {
@@ -487,7 +497,28 @@ func parsePopCount(args []string) (count int, hasCount bool, ok bool) {
 	return parsed, true, true
 }
 
-func readRESPArray(reader *bufio.Reader) ([]string, error) {
+func readRedisCommand(conn net.Conn, reader *bufio.Reader) ([]string, error) {
+	// An idle connection waits indefinitely between commands, including subscriptions.
+	if _, err := reader.Peek(1); err != nil {
+		return nil, err
+	}
+	if err := conn.SetReadDeadline(time.Now().Add(redisCommandReadTimeout)); err != nil {
+		return nil, err
+	}
+	args, err := readRESPArray(reader, redisMaxCommandBytes)
+	if err != nil {
+		return nil, err
+	}
+	if err = conn.SetReadDeadline(time.Time{}); err != nil {
+		return nil, err
+	}
+	return args, nil
+}
+
+func readRESPArray(reader *bufio.Reader, remaining int) ([]string, error) {
+	if remaining < 1 {
+		return nil, errRedisCommandTooLarge
+	}
 	prefix, errRead := reader.ReadByte()
 	if errRead != nil {
 		return nil, errRead
@@ -495,7 +526,8 @@ func readRESPArray(reader *bufio.Reader) ([]string, error) {
 	if prefix != '*' {
 		return nil, fmt.Errorf("protocol error")
 	}
-	line, errLine := readRESPLine(reader)
+	remaining--
+	line, errLine := readRESPLine(reader, &remaining)
 	if errLine != nil {
 		return nil, errLine
 	}
@@ -505,7 +537,7 @@ func readRESPArray(reader *bufio.Reader) ([]string, error) {
 	}
 	args := make([]string, 0, count)
 	for range count {
-		value, errString := readRESPString(reader)
+		value, errString := readRESPString(reader, &remaining)
 		if errString != nil {
 			return nil, errString
 		}
@@ -514,23 +546,27 @@ func readRESPArray(reader *bufio.Reader) ([]string, error) {
 	return args, nil
 }
 
-func readRESPString(reader *bufio.Reader) (string, error) {
+func readRESPString(reader *bufio.Reader, remaining *int) (string, error) {
+	if *remaining == 0 {
+		return "", errRedisCommandTooLarge
+	}
 	prefix, errRead := reader.ReadByte()
 	if errRead != nil {
 		return "", errRead
 	}
+	*remaining -= 1
 	switch prefix {
 	case '$':
-		return readRESPBulkString(reader)
+		return readRESPBulkString(reader, remaining)
 	case '+', ':':
-		return readRESPLine(reader)
+		return readRESPLine(reader, remaining)
 	default:
 		return "", fmt.Errorf("protocol error")
 	}
 }
 
-func readRESPBulkString(reader *bufio.Reader) (string, error) {
-	line, errLine := readRESPLine(reader)
+func readRESPBulkString(reader *bufio.Reader, remaining *int) (string, error) {
+	line, errLine := readRESPLine(reader, remaining)
 	if errLine != nil {
 		return "", errLine
 	}
@@ -544,23 +580,34 @@ func readRESPBulkString(reader *bufio.Reader) (string, error) {
 	if length > redisMaxBulkStringSize {
 		return "", fmt.Errorf("protocol error")
 	}
+	if length+2 > *remaining {
+		return "", errRedisCommandTooLarge
+	}
+	*remaining -= length + 2
 	buf := make([]byte, length+2)
 	if _, errRead := io.ReadFull(reader, buf); errRead != nil {
 		return "", errRead
 	}
-	if length+2 < 2 || buf[length] != '\r' || buf[length+1] != '\n' {
+	if buf[length] != '\r' || buf[length+1] != '\n' {
 		return "", fmt.Errorf("protocol error")
 	}
 	return string(buf[:length]), nil
 }
 
-func readRESPLine(reader *bufio.Reader) (string, error) {
+func readRESPLine(reader *bufio.Reader, remaining *int) (string, error) {
 	var line []byte
 	for {
+		if *remaining == 0 {
+			return "", errRedisCommandTooLarge
+		}
 		part, errRead := reader.ReadSlice('\n')
 		if len(line)+len(part) > redisMaxLineSize {
 			return "", fmt.Errorf("protocol error")
 		}
+		if len(part) > *remaining {
+			return "", errRedisCommandTooLarge
+		}
+		*remaining -= len(part)
 		line = append(line, part...)
 		if errRead == nil {
 			break

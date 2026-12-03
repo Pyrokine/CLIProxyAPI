@@ -218,7 +218,7 @@ func (m *Manager) configuredPoolModelInfo(auth *Auth, routeModel, upstreamModel 
 					info.ContextLength, info.MaxContextLength = limit, limit
 				}
 				if support := configured.GetThinking(); support != nil {
-					cloned := *support
+					cloned := *thinking.MergeModelThinkingSupport(info.Thinking, support)
 					cloned.Levels = append([]string(nil), support.Levels...)
 					info.Thinking = &cloned
 				}

@@ -455,6 +455,43 @@ func jsonInt(value any) int {
 	return int(number)
 }
 
+func TestHomeModelRoutesUseEmptyCatalog(t *testing.T) {
+	client := newHomeCatalogTestClient(t, `{"claude":[],"codex-pro":[]}`)
+	server := newTestServerWithOptions(t, WithHomeClientProvider(func() *home.Client { return client }))
+	server.cfg.Home.Enabled = true
+	engine := gin.New()
+	engine.GET("/v1/models", server.unifiedModelsHandler(nil, nil))
+	engine.GET("/v1beta/models", server.geminiModelsHandler(nil))
+	engine.GET("/v1beta/models/*action", server.geminiGetHandler(nil))
+	for _, tc := range []struct{ name, path, header, value, field string }{
+		{"openai", "/v1/models", "", "", "data"},
+		{"claude", "/v1/models", "Anthropic-Version", "2023-06-01", "data"},
+		{"codex", "/v1/models?client_version=0.153.4", "", "", "models"},
+		{"cpa", "/v1/models?client_version=cpa", "", "", "models"},
+		{"grok", "/v1/models", "User-Agent", "grok-shell", "data"},
+		{"gemini", "/v1beta/models", "", "", "models"},
+	} {
+		t.Run(
+			tc.name, func(t *testing.T) {
+				req := httptest.NewRequest(http.MethodGet, tc.path, nil)
+				if tc.header != "" {
+					req.Header.Set(tc.header, tc.value)
+				}
+				recorder := httptest.NewRecorder()
+				engine.ServeHTTP(recorder, req)
+				if recorder.Code != http.StatusOK || gjson.GetBytes(recorder.Body.Bytes(), tc.field).Raw != "[]" {
+					t.Fatalf("catalog status = %d, body = %s", recorder.Code, recorder.Body.String())
+				}
+			},
+		)
+	}
+	recorder := httptest.NewRecorder()
+	engine.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/v1beta/models/fixture", nil))
+	if recorder.Code != http.StatusNotFound {
+		t.Fatalf("missing model status = %d, body = %s", recorder.Code, recorder.Body.String())
+	}
+}
+
 func TestHomeModelRoutesPreserveCredentialErrors(t *testing.T) {
 	for _, test := range []struct {
 		name, raw, message string

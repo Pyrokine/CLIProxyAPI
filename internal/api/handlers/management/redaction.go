@@ -1640,33 +1640,24 @@ func findMatchingStructEntryIndex[T any](
 		return matched
 	}
 
-	matchValue := strings.TrimSpace(resource.matchKey(&value))
-	if matchValue != "" {
+	matchByKey := func(key func(*T) string) int {
+		matchValue := strings.TrimSpace(key(&value))
+		if matchValue == "" {
+			return -1
+		}
 		matches = matches[:0]
 		for i := range existing {
-			if available(i) && strings.TrimSpace(resource.matchKey(&existing[i])) == matchValue {
+			if available(i) && strings.TrimSpace(key(&existing[i])) == matchValue {
 				matches = append(matches, i)
 			}
 		}
-		if matched := uniqueMatch(matches); matched >= 0 {
-			return matched
-		}
+		return uniqueMatch(matches)
 	}
-
+	if matched := matchByKey(resource.matchKey); matched >= 0 {
+		return matched
+	}
 	if resource.secondaryMatchKey != nil {
-		secondaryValue := strings.TrimSpace(resource.secondaryMatchKey(&value))
-		if secondaryValue != "" {
-			matches = matches[:0]
-			for i := range existing {
-				if available(i) &&
-					strings.TrimSpace(resource.secondaryMatchKey(&existing[i])) == secondaryValue {
-					matches = append(matches, i)
-				}
-			}
-			if matched := uniqueMatch(matches); matched >= 0 {
-				return matched
-			}
-		}
+		return matchByKey(resource.secondaryMatchKey)
 	}
 	return -1
 }

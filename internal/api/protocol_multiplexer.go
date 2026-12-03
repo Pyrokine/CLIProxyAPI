@@ -91,11 +91,35 @@ func (s *Server) acceptMuxConnections(listener net.Listener, httpListener *muxLi
 		return net.ErrClosed
 	}
 
-	for {
+	var httpClosed <-chan struct{}
+	if httpListener != nil {
+		httpClosed = httpListener.closeCh
+	}
+	var retryDelay time.Duration
+	for !s.stopping.Load() {
 		conn, errAccept := listener.Accept()
 		if errAccept != nil {
-			return errAccept
+			var temporary net.Error
+			//lint:ignore SA1019 Listeners can report a retryable Accept error without a timeout.
+			if errors.Is(errAccept, net.ErrClosed) || !errors.As(errAccept, &temporary) || !temporary.Temporary() {
+				return errAccept
+			}
+			if retryDelay == 0 {
+				retryDelay = 5 * time.Millisecond
+			} else {
+				retryDelay = min(2*retryDelay, time.Second)
+			}
+			log.Warnf("shared listener accept error: %v; retrying in %v", errAccept, retryDelay)
+			timer := time.NewTimer(retryDelay)
+			select {
+			case <-httpClosed:
+				timer.Stop()
+				return net.ErrClosed
+			case <-timer.C:
+			}
+			continue
 		}
+		retryDelay = 0
 		if conn == nil {
 			continue
 		}
@@ -107,61 +131,54 @@ func (s *Server) acceptMuxConnections(listener net.Listener, httpListener *muxLi
 		// subsequent connections from being accepted (issue #3267).
 		go s.routeMuxConnection(conn, httpListener)
 	}
+	return net.ErrClosed
 }
 
 // routeMuxConnection performs per-connection protocol detection and routing.
 func (s *Server) routeMuxConnection(conn net.Conn, httpListener *muxListener) {
-	// Set a read deadline so that idle connections that never send bytes do not
-	// leak goroutines and file descriptors. The deadline is cleared once the
-	// connection is successfully routed to its handler.
+	// Limit how long an idle connection can wait for protocol detection.
 	const muxSniffDeadline = 10 * time.Second
 	_ = conn.SetReadDeadline(time.Now().Add(muxSniffDeadline))
 
-	tlsConn, ok := conn.(*tls.Conn)
-	if ok {
+	var proto string
+	tlsConn, isTLS := conn.(*tls.Conn)
+	if isTLS {
 		if errHandshake := tlsConn.Handshake(); errHandshake != nil {
 			if errClose := conn.Close(); errClose != nil {
 				log.Errorf("failed to close connection after TLS handshake error: %v", errClose)
 			}
 			return
 		}
-		proto := strings.TrimSpace(tlsConn.ConnectionState().NegotiatedProtocol)
-		if proto == "h2" || proto == "http/1.1" {
-			if httpListener == nil {
-				if errClose := conn.Close(); errClose != nil {
-					log.Errorf("failed to close connection: %v", errClose)
-				}
+		proto = strings.TrimSpace(tlsConn.ConnectionState().NegotiatedProtocol)
+	}
+
+	httpConn := conn
+	if proto != "h2" && proto != "http/1.1" {
+		reader := bufio.NewReader(conn)
+		prefix, errPeek := reader.Peek(1)
+		if errPeek != nil {
+			if errClose := conn.Close(); errClose != nil {
+				log.Errorf("failed to close connection after protocol peek failure: %v", errClose)
+			}
+			return
+		}
+
+		if isRedisRESPPrefix(prefix[0]) {
+			if !s.trackRedisConnection(conn) {
+				_ = conn.Close()
 				return
 			}
-			if errPut := httpListener.put(tlsConn); errPut != nil {
-				if errClose := conn.Close(); errClose != nil {
-					log.Errorf("failed to close connection after HTTP routing failure: %v", errClose)
-				}
-			} else {
-				_ = conn.SetReadDeadline(time.Time{})
-			}
+			defer s.untrackRedisConnection(conn)
+			_ = conn.SetReadDeadline(time.Time{})
+			s.handleRedisConnection(conn, reader)
 			return
 		}
-	}
 
-	reader := bufio.NewReader(conn)
-	prefix, errPeek := reader.Peek(1)
-	if errPeek != nil {
-		if errClose := conn.Close(); errClose != nil {
-			log.Errorf("failed to close connection after protocol peek failure: %v", errClose)
+		buffered := &bufferedConn{Conn: conn, reader: reader}
+		httpConn = buffered
+		if isTLS {
+			httpConn = &bufferedTLSConn{bufferedConn: buffered, tlsConn: tlsConn}
 		}
-		return
-	}
-
-	if isRedisRESPPrefix(prefix[0]) {
-		if !s.trackRedisConnection(conn) {
-			_ = conn.Close()
-			return
-		}
-		defer s.untrackRedisConnection(conn)
-		_ = conn.SetReadDeadline(time.Time{})
-		s.handleRedisConnection(conn, reader)
-		return
 	}
 
 	if httpListener == nil {
@@ -171,16 +188,12 @@ func (s *Server) routeMuxConnection(conn net.Conn, httpListener *muxListener) {
 		return
 	}
 
-	buffered := &bufferedConn{Conn: conn, reader: reader}
-	var httpConn net.Conn = buffered
-	if ok {
-		httpConn = &bufferedTLSConn{bufferedConn: buffered, tlsConn: tlsConn}
-	}
+	// Clear the sniff deadline before Serve can install its own deadlines.
+	_ = conn.SetReadDeadline(time.Time{})
 	if errPut := httpListener.put(httpConn); errPut != nil {
+		log.Debugf("failed to route HTTP connection: %v", errPut)
 		if errClose := conn.Close(); errClose != nil {
 			log.Errorf("failed to close connection after HTTP routing failure: %v", errClose)
 		}
-	} else {
-		_ = conn.SetReadDeadline(time.Time{})
 	}
 }

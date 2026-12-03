@@ -227,8 +227,9 @@ func newServiceAuthApplyLock() *serviceAuthApplyLock {
 type Service struct {
 	credentialPools helps.CredentialPoolPublisher
 
-	// cfg holds the current application configuration.
-	cfg *config.Config
+	// cfg and configAuthIndices are published together under cfgMu.
+	cfg               *config.Config
+	configAuthIndices map[string]string
 
 	// cfgMu protects concurrent access to the configuration.
 	cfgMu                      sync.RWMutex
@@ -1076,6 +1077,13 @@ func (s *Service) applyCoreAuthAddOrUpdateLocked(ctx context.Context, auth *core
 	discarded bool,
 	errApply error,
 ) {
+	s.cfgMu.RLock()
+	configAuthCurrent := s.matchesPublishedConfigAuthIndex(auth)
+	s.cfgMu.RUnlock()
+	if !configAuthCurrent {
+		log.Debugf("skipping auth %s from an older config binding", auth.ID)
+		return false, nil
+	}
 	if providerKey, compatName, compat := openAICompatInfoFromAuth(auth); compat {
 		previousKey := strings.TrimSpace(auth.Attributes["provider_key"])
 		if auth.Attributes == nil {
@@ -1133,7 +1141,14 @@ func (s *Service) applyCoreAuthAddOrUpdateLocked(ctx context.Context, auth *core
 			updated, err = s.coreManager.Update(ctx, auth)
 		}
 	} else {
-		updated, err = s.coreManager.Register(ctx, auth)
+		registerCtx := ctx
+		if auth.Generation == 0 && auth.Attributes[coreauth.PersistedSHA256Attribute] != "" {
+			registerCtx = coreauth.WithExpectedAuthGeneration(ctx, 0)
+		}
+		updated, err = s.coreManager.Register(registerCtx, auth)
+		if errors.Is(err, coreauth.ErrAuthGenerationConflict) {
+			return true, nil
+		}
 	}
 	if err != nil {
 		current, ok := s.coreManager.GetByID(auth.ID)
@@ -1313,7 +1328,11 @@ func (s *Service) registerConfigAPIKeyAuths(ctx context.Context, cfg *config.Con
 	if err != nil {
 		return err
 	}
-	return s.registerSynthesizedConfigAPIKeyAuths(ctx, auths)
+	if err := s.registerSynthesizedConfigAPIKeyAuths(ctx, auths); err != nil {
+		return err
+	}
+	s.publishConfig(cfg, auths...)
+	return nil
 }
 
 func (s *Service) registerSynthesizedConfigAPIKeyAuths(ctx context.Context, auths []*coreauth.Auth) error {
@@ -2386,7 +2405,7 @@ func (s *Service) applyConfigUpdateRuntimeGenerationOptions(
 		}
 	}()
 	s.applyPprofConfig(newCfg)
-	s.publishConfig(newCfg)
+	s.publishConfig(newCfg, auths...)
 	if s.coreManager != nil && nextSessionAffinity {
 		if affinity, ok := s.coreManager.Selector().(*coreauth.SessionAffinitySelector); ok {
 			affinity.SetRebindOn(newCfg.Routing.SessionAffinityRebindOn)
@@ -3235,6 +3254,9 @@ func modelRefreshEndpointIdentity(auth *coreauth.Auth, cfg *config.Config, provi
 	if auth != nil && strings.EqualFold(provider, "antigravity") {
 		project, _ := auth.Metadata["project_id"].(string)
 		values = append(values, "project_id="+strings.TrimSpace(project))
+		if userAgent := modelDiscoveryConfiguredUserAgent(auth); userAgent != "" {
+			values = append(values, "user_agent="+misc.AntigravityRequestUserAgent(userAgent))
+		}
 	}
 	if auth != nil && strings.TrimSpace(auth.ProxyURL) != "" {
 		values = append(values, "auth_proxy="+strings.TrimSpace(auth.ProxyURL))
@@ -3249,11 +3271,15 @@ func modelDiscoveryCatalogVersion(auth *coreauth.Auth, provider string, tryPlugi
 	if provider != "antigravity" || tryPlugin {
 		return ""
 	}
-	userAgent := strings.TrimSpace(auth.Attributes["user_agent"])
-	if userAgent == "" {
-		userAgent, _ = auth.Metadata["user_agent"].(string)
+	return misc.AntigravityVersionFromUserAgent(modelDiscoveryConfiguredUserAgent(auth))
+}
+
+func modelDiscoveryConfiguredUserAgent(auth *coreauth.Auth) string {
+	if userAgent := strings.TrimSpace(auth.Attributes["user_agent"]); userAgent != "" {
+		return userAgent
 	}
-	return misc.AntigravityVersionFromUserAgent(userAgent)
+	userAgent, _ := auth.Metadata["user_agent"].(string)
+	return strings.TrimSpace(userAgent)
 }
 
 func (s *Service) buildModelRefreshIdentity(
@@ -3511,7 +3537,7 @@ func (s *Service) stopModelRefreshWorkers(ctx context.Context) error {
 	}
 }
 
-func (s *Service) publishConfig(cfg *config.Config) {
+func (s *Service) publishConfig(cfg *config.Config, auths ...*coreauth.Auth) {
 	if s == nil {
 		return
 	}
@@ -3520,7 +3546,23 @@ func (s *Service) publishConfig(cfg *config.Config) {
 	s.cancelAllModelRefreshesLocked(false)
 	s.cfgMu.Lock()
 	s.cfg = cfg
+	// A catalog-only publication leaves credential positions unchanged.
+	if auths != nil {
+		s.configAuthIndices = make(map[string]string, len(auths))
+		for _, auth := range auths {
+			s.configAuthIndices[auth.ID] = auth.Attributes[coreauth.AttributeConfigIndex]
+		}
+	}
 	s.cfgMu.Unlock()
+}
+
+// The caller holds cfgMu or modelRefreshMu to keep the config snapshot current.
+func (s *Service) matchesPublishedConfigAuthIndex(auth *coreauth.Auth) bool {
+	if s.configAuthIndices == nil || !synthesizer.IsSynthesizedConfigAuth(auth) {
+		return true
+	}
+	index, ok := s.configAuthIndices[auth.ID]
+	return ok && index == auth.Attributes[coreauth.AttributeConfigIndex]
 }
 
 func (s *Service) ensureModelRefreshWorkersLocked() {
@@ -4268,6 +4310,11 @@ func (s *Service) scheduleExternalModelRefresh(a *coreauth.Auth, tryPlugin bool)
 	s.cfgMu.RLock()
 	cfg := s.cfg
 	s.cfgMu.RUnlock()
+	if !s.matchesPublishedConfigAuthIndex(auth) {
+		GlobalModelRegistry().UnregisterClient(id)
+		s.modelRefreshMu.Unlock()
+		return
+	}
 	if cfg == nil || (cfg.Home.Enabled && !tryPlugin) {
 		s.modelRefreshMu.Unlock()
 		return
@@ -4524,7 +4571,7 @@ func (s *Service) registerModelsForAuthWithConfig(a *coreauth.Auth, cfg *config.
 	if a == nil || a.ID == "" {
 		return
 	}
-	if a.Disabled {
+	if a.Disabled || !s.matchesPublishedConfigAuthIndex(a) {
 		GlobalModelRegistry().UnregisterClient(a.ID)
 		return
 	}
@@ -4925,24 +4972,19 @@ func resolveConfigCodexKey(cfg *config.Config, auth *coreauth.Auth) *config.Code
 	if auth == nil || cfg == nil {
 		return nil
 	}
-	if entry := configEntryForAuthIndex(auth, cfg.CodexKey); entry != nil {
-		return entry
-	}
-	var attrKey, attrBase string
-	if auth.Attributes != nil {
-		attrKey = strings.TrimSpace(auth.Attributes["api_key"])
-		attrBase = strings.TrimRight(strings.TrimSpace(auth.Attributes["base_url"]), "/")
-	}
+	attrKey := strings.TrimSpace(auth.Attributes["api_key"])
+	attrBase := strings.TrimRight(strings.TrimSpace(auth.Attributes["base_url"]), "/")
 	matchesCredentials := func(entry *config.CodexKey) bool {
-		if entry == nil {
-			return false
-		}
 		cfgKey := strings.TrimSpace(entry.APIKey)
 		cfgBase := strings.TrimRight(strings.TrimSpace(entry.BaseURL), "/")
 		if attrKey != "" {
-			return strings.EqualFold(cfgKey, attrKey) && (cfgBase == "" || strings.EqualFold(cfgBase, attrBase))
+			return cfgKey == attrKey && (cfgBase == "" || strings.EqualFold(cfgBase, attrBase))
 		}
 		return attrBase != "" && strings.EqualFold(cfgBase, attrBase)
+	}
+	if entry := configEntryForAuthIndex(auth, cfg.CodexKey); entry != nil &&
+		((attrKey == "" && attrBase == "") || matchesCredentials(entry)) {
+		return entry
 	}
 	for i := range cfg.CodexKey {
 		if entry := &cfg.CodexKey[i]; matchesCredentials(entry) {
@@ -5231,18 +5273,19 @@ func buildOpenAICompatibilityConfigModels(compat *config.OpenAICompatibility) []
 			IsCompat:    model.IsCompat,
 			UserDefined: true,
 		}
+		var catalogThinking *registry.ThinkingSupport
 		if name != "" && !model.Image {
 			if upstream := registry.LookupStaticModelInfo(name); upstream != nil {
 				info.ContextLength = upstream.ContextLength
 				info.MaxCompletionTokens = upstream.MaxCompletionTokens
 				info.SupportedParameters = append([]string(nil), upstream.SupportedParameters...)
 				info.NativeCapabilities = fromRegistryNativeCapabilities(upstream.NativeCapabilities)
-				info.Thinking = fromRegistryThinkingSupport(upstream.Thinking)
+				catalogThinking = upstream.Thinking
 			}
 		}
-		if thinkingSupport := model.Thinking; thinkingSupport != nil {
-			info.Thinking = fromRegistryThinkingSupport(normalizeConfiguredThinkingSupport(thinkingSupport))
-		}
+		info.Thinking = fromRegistryThinkingSupport(
+			thinking.MergeModelThinkingSupport(catalogThinking, normalizeConfiguredThinkingSupport(model.Thinking)),
+		)
 		if model.MaxContextLength > 0 {
 			info.ContextLength = model.MaxContextLength
 			info.MaxContextLength = model.MaxContextLength
@@ -5325,6 +5368,7 @@ func buildConfigModels[T modelEntry](models []T, ownedBy, modelType string) []*M
 		if compatModel, ok := any(model).(modelCompatEntry); ok {
 			info.IsCompat = compatModel.GetIsCompat()
 		}
+		var catalogThinking *registry.ThinkingSupport
 		if name != "" {
 			upstream := registry.LookupStaticModelInfoByChannel(name, channel)
 			// 显式配置允许跨 Provider 型号，渠道内的历史能力优先
@@ -5336,12 +5380,14 @@ func buildConfigModels[T modelEntry](models []T, ownedBy, modelType string) []*M
 				info.MaxCompletionTokens = upstream.MaxCompletionTokens
 				info.SupportedParameters = append([]string(nil), upstream.SupportedParameters...)
 				info.NativeCapabilities = fromRegistryNativeCapabilities(upstream.NativeCapabilities)
-				info.Thinking = fromRegistryThinkingSupport(upstream.Thinking)
+				catalogThinking = upstream.Thinking
 			}
 		}
-		if support := normalizeConfiguredThinkingSupport(model.GetThinking()); support != nil {
-			info.Thinking = fromRegistryThinkingSupport(support)
-		}
+		info.Thinking = fromRegistryThinkingSupport(
+			thinking.MergeModelThinkingSupport(
+				catalogThinking, normalizeConfiguredThinkingSupport(model.GetThinking()),
+			),
+		)
 		if maxContextModel, ok := any(model).(modelMaxContextLengthEntry); ok {
 			if maxContextLength := maxContextModel.GetMaxContextLength(); maxContextLength > 0 {
 				info.ContextLength = maxContextLength

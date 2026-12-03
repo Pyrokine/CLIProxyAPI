@@ -98,7 +98,7 @@ type pluginRuntimeHost interface {
 	UnloadPluginIfCurrentWithError(pluginhost.PluginRuntimeIdentity) (bool, error)
 }
 
-// ConfigCommit identifies a successfully persisted management config generation.
+// ConfigCommit identifies a management config generation and its file revision.
 type ConfigCommit struct {
 	Config                 *config.Config
 	Generation             uint64
@@ -107,6 +107,7 @@ type ConfigCommit struct {
 	ModelCatalogPrepared   bool
 	yamlCatalog            *configYAMLCatalogTransaction
 	publicationComplete    *func(bool)
+	directorySyncFailed    bool
 }
 
 // OnPublicationComplete defers a runtime effect until a catalog transaction finishes.
@@ -172,6 +173,8 @@ type Handler struct {
 	pluginVirtualStatusMu          sync.Mutex
 	mu                             sync.RWMutex
 	configGeneration               uint64
+	configFileWriter               func(string, []byte, *config.FileSnapshot) (config.FileSnapshot, error)
+	configCandidateWriter          func(string, *config.Config) (string, error)
 	managementAuthGeneration       uint64
 	managementSessions             map[[sha256.Size]byte]managementSession
 	managementProofKey             string
@@ -1207,7 +1210,7 @@ func (h *Handler) mutateConfig(
 		respondConfigMutationError(c, err)
 		return nil, false
 	}
-	if !h.notifyConfigCommitted(c, callback, commit) {
+	if !h.notifyConfigCommitted(c, callback, commit) || respondConfigDirectorySyncFailure(c, commit) {
 		return nil, false
 	}
 	return commit.Config, true
@@ -1243,14 +1246,15 @@ func (h *Handler) mutateConfigLocked(
 		rejectMutation(ctx)
 		return ConfigCommit{}, nil, err
 	}
-	persistedHash, err := h.persistConfigCandidate(next)
-	if err != nil {
+	writtenHash, err := h.persistConfigCandidate(next)
+	if err != nil && writtenHash == "" {
 		return ConfigCommit{}, nil, err
 	}
-	if persistedHash != "" {
-		RecordMutationEffect(ctx, "configuration.persisted", "configuration")
+	if writtenHash != "" {
+		recordConfigReplacement(ctx, err)
 	}
-	commit, callback := h.publishConfigLocked(next, persistedHash)
+	commit, callback := h.publishConfigLocked(next, writtenHash)
+	commit.directorySyncFailed = err != nil
 	RecordMutationEffect(ctx, "configuration.published", "configuration")
 	return commit, callback, nil
 }
@@ -1404,12 +1408,46 @@ func (e *configPersistenceError) Unwrap() error {
 	return e.err
 }
 
+const configReplacedEffect = "configuration.replaced"
+
+func recordConfigReplacement(ctx context.Context, syncErr error) {
+	if syncErr != nil {
+		log.WithError(syncErr).Warn("config file replaced but directory sync failed")
+		RecordMutationEffect(ctx, configReplacedEffect, "configuration")
+		return
+	}
+	RecordMutationEffect(ctx, "configuration.persisted", "configuration")
+}
+
+func respondConfigDirectorySyncFailure(c *gin.Context, commit ConfigCommit) bool {
+	if !commit.directorySyncFailed {
+		return false
+	}
+	ctx := mutationRequestContext(c)
+	failMutation(ctx)
+	response := gin.H{
+		"error": "config_directory_sync_failed", "generation": commit.Generation,
+		"message": "configuration file was replaced, but the parent directory could not be synchronized",
+	}
+	if ctx != nil {
+		warnings, _ := ctx.Value(configCommitWarningContextKey{}).(*configCommitWarnings)
+		if cleanupError := warnings.cleanupErrorMessage(); cleanupError != "" {
+			response["cleanup_error"] = cleanupError
+		}
+	}
+	c.JSON(http.StatusServiceUnavailable, response)
+	return true
+}
+
+// persistConfigCandidate returns a file hash once the replacement is visible, even if directory sync fails.
 func (h *Handler) persistConfigCandidate(candidate *config.Config) (string, error) {
 	if strings.TrimSpace(h.configFilePath) == "" {
 		return "", nil
 	}
 	if _, err := os.Stat(h.configFilePath); err == nil {
-		if err = config.SaveLastGood(h.configFilePath); err != nil {
+		if err = config.SaveLastGood(h.configFilePath); errors.Is(err, config.ErrInvalidLastGoodSnapshot) {
+			log.Warn(err.Error())
+		} else if err != nil {
 			return "", &configPersistenceError{
 				logMessage:  "failed to save last-good config",
 				userMessage: "failed to save config backup",
@@ -1430,15 +1468,22 @@ func (h *Handler) persistConfigCandidate(candidate *config.Config) (string, erro
 			userMessage: "failed to save usage directory migration", err: errMigration,
 		}
 	}
-	persistedHash, err := config.SaveConfigPreserveCommentsWithDigest(h.configFilePath, candidate)
+	writeCandidate := config.SaveConfigPreserveCommentsWithDigest
+	if h.configCandidateWriter != nil {
+		writeCandidate = h.configCandidateWriter
+	}
+	writtenHash, err := writeCandidate(h.configFilePath, candidate)
 	if err != nil {
+		if writtenHash != "" && errors.Is(err, config.ErrConfigDirectorySync) {
+			return writtenHash, err
+		}
 		return "", &configPersistenceError{
 			logMessage:  "failed to save config",
 			userMessage: "failed to save config",
 			err:         errors.Join(err, rollbackMigration()),
 		}
 	}
-	return persistedHash, nil
+	return writtenHash, nil
 }
 
 func respondConfigPersistenceError(c *gin.Context, err error) {
