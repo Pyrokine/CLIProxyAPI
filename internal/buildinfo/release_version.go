@@ -1,77 +1,77 @@
 package buildinfo
 
 import (
+	"cmp"
 	"regexp"
 	"strconv"
 	"strings"
 )
 
 var comparableUpdateVersion = regexp.MustCompile(
-	`(?i)^v?([0-9]+)\.([0-9]+)\.([0-9]+)(?:-aug\.([0-9]+))?(?:\+[a-z0-9-]+(?:\.[a-z0-9-]+)*)?$`,
+	`(?i)^v?([0-9]+)\.([0-9]+)(?:\.([0-9]+))?` +
+		`(?:-(rc\.?[0-9]+|sync\.[0-9]{8}|(?:aug|augmented)\.[0-9]+|augmented))?` +
+		`(?:\+[a-z0-9-]+(?:\.[a-z0-9-]+)*)?$`,
 )
-
-type parsedUpdateVersion struct {
-	major        uint64
-	minor        uint64
-	patch        uint64
-	augmented    bool
-	augmentation uint64
-}
 
 // CompareReleaseVersions orders stable releases and their aug revisions.
 func CompareReleaseVersions(left, right string) (int, bool) {
-	leftVersion, okLeft := parseUpdateVersion(left)
-	rightVersion, okRight := parseUpdateVersion(right)
-	if !okLeft || !okRight {
-		return 0, false
-	}
-	leftParts := [...]uint64{leftVersion.major, leftVersion.minor, leftVersion.patch}
-	rightParts := [...]uint64{rightVersion.major, rightVersion.minor, rightVersion.patch}
-	for i := range leftParts {
-		switch {
-		case leftParts[i] < rightParts[i]:
-			return -1, true
-		case leftParts[i] > rightParts[i]:
-			return 1, true
-		}
-	}
-	if leftVersion.augmented != rightVersion.augmented {
-		if leftVersion.augmented {
-			return 1, true
-		}
-		return -1, true
-	}
-	switch {
-	case leftVersion.augmentation < rightVersion.augmentation:
-		return -1, true
-	case leftVersion.augmentation > rightVersion.augmentation:
-		return 1, true
-	default:
-		return 0, true
-	}
+	return compareVersions(left, right, true)
 }
 
-func parseUpdateVersion(raw string) (parsedUpdateVersion, bool) {
-	matches := comparableUpdateVersion.FindStringSubmatch(strings.TrimSpace(raw))
-	if len(matches) != 5 {
-		return parsedUpdateVersion{}, false
+// CompareUpdateVersions orders history labels, including release candidates and dated sync builds.
+func CompareUpdateVersions(left, right string) (int, bool) {
+	return compareVersions(left, right, false)
+}
+
+func compareVersions(left, right string, stableOnly bool) (int, bool) {
+	a, okA := parseUpdateVersion(left, stableOnly)
+	b, okB := parseUpdateVersion(right, stableOnly)
+	if !okA || !okB {
+		return 0, false
 	}
-	var parts [4]uint64
-	for i := range parts {
-		if matches[i+1] == "" {
+	for i := range a {
+		if order := cmp.Compare(a[i], b[i]); order != 0 {
+			return order, true
+		}
+	}
+	return 0, true
+}
+
+func parseUpdateVersion(raw string, stableOnly bool) ([5]uint64, bool) {
+	var parts [5]uint64
+	matches := comparableUpdateVersion.FindStringSubmatch(strings.TrimSpace(raw))
+	if matches == nil {
+		return parts, false
+	}
+	suffix := strings.ToLower(matches[4])
+	channel, revision, _ := strings.Cut(suffix, ".")
+	bits := 53 // Release history in the panel compares numeric components as JavaScript numbers.
+	if stableOnly {
+		if matches[3] == "" || (channel != "" && channel != "aug") {
+			return parts, false
+		}
+		bits = 64
+	}
+	switch {
+	case strings.HasPrefix(channel, "rc"):
+		parts[3] = 0
+		revision = strings.TrimPrefix(suffix[2:], ".")
+	case channel == "sync":
+		parts[3] = 1
+	case channel == "":
+		parts[3] = 2
+	default:
+		parts[3] = 3
+	}
+	for i, value := range [...]string{matches[1], matches[2], matches[3], "", revision} {
+		if value == "" {
 			continue
 		}
-		part, err := strconv.ParseUint(matches[i+1], 10, 64)
+		number, err := strconv.ParseUint(value, 10, bits)
 		if err != nil {
-			return parsedUpdateVersion{}, false
+			return parts, false
 		}
-		parts[i] = part
+		parts[i] = number
 	}
-	return parsedUpdateVersion{
-		major:        parts[0],
-		minor:        parts[1],
-		patch:        parts[2],
-		augmented:    matches[4] != "",
-		augmentation: parts[3],
-	}, true
+	return parts, true
 }

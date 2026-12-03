@@ -11,6 +11,15 @@
 
 set -euo pipefail
 
+if (( $# == 0 )); then
+  WITH_USAGE=false
+elif [[ $# -eq 1 && "$1" == "--with-usage" ]]; then
+  WITH_USAGE=true
+else
+  printf 'Usage: %s [--with-usage]\n' "$0" >&2
+  exit 2
+fi
+
 STATE_HOME="${XDG_STATE_HOME:-}"
 if [[ -z "${STATE_HOME}" ]]; then
   if [[ -n "${HOME:-}" ]]; then
@@ -22,7 +31,6 @@ fi
 STATS_DIR="${CLI_PROXY_API_DOCKER_STATS_DIR:-${STATE_HOME}/cli-proxy-api/docker-build/stats}"
 STATS_FILE="${STATS_DIR}/usage_backup.json"
 SECRET_FILE="${STATS_DIR}/api_secret"
-WITH_USAGE=false
 CONFIG_DIR=""
 CONFIG_FILE=""
 
@@ -73,11 +81,17 @@ export_stats_api_secret() {
   fi
 }
 
+service_is_ready() {
+  local http_code
+  http_code=$(curl -s --max-time 1 -o /dev/null -w "%{http_code}" "http://localhost:$1/") &&
+    [[ "${http_code}" == "200" ]]
+}
+
 check_container_running() {
   local port
   port=$(get_port)
 
-  if ! curl -s -o /dev/null -w "%{http_code}" "http://localhost:${port}/" | grep -q "200"; then
+  if ! service_is_ready "${port}"; then
     echo "Error: cli-proxy-api service is not responding at localhost:${port}"
     echo "Please start the container first or use without --with-usage flag."
     exit 1
@@ -103,30 +117,41 @@ export_stats() {
     exit 1
   fi
 
-  echo "${RESPONSE_BODY}" > "${STATS_FILE}"
+  if ! (umask 077; set -o noclobber; printf '%s\n' "${RESPONSE_BODY}" > "${STATS_FILE}"); then
+    printf 'Could not save usage backup at %s; service restart cancelled.\n' "${STATS_FILE}" >&2
+    return 1
+  fi
   echo "Statistics exported to ${STATS_FILE}"
 }
 
 import_stats() {
-  local port
+  local port response status body
   port=$(get_port)
 
   echo "Importing usage statistics..."
-  IMPORT_RESPONSE=$(curl -s -w "\n%{http_code}" -X POST \
+  if ! response=$(curl -sS -w "\n%{http_code} %{content_type}" -X POST \
     -H "X-Management-Key: ${API_SECRET}" \
     -H "Content-Type: application/json" \
-    -d @"${STATS_FILE}" \
-    "http://localhost:${port}/v0/management/usage/import")
-  IMPORT_CODE=$(echo "${IMPORT_RESPONSE}" | tail -n1)
-  IMPORT_BODY=$(echo "${IMPORT_RESPONSE}" | sed '$d')
-
-  if [[ "${IMPORT_CODE}" == "200" ]]; then
-    echo "Statistics imported successfully"
-  else
-    echo "Import failed (HTTP ${IMPORT_CODE}): ${IMPORT_BODY}"
+    --data-binary @"${STATS_FILE}" \
+    "http://localhost:${port}/v0/management/usage/import"); then
+    printf 'Import request failed. Usage backup retained at %s\n' "${STATS_FILE}" >&2
+    return 1
+  fi
+  status=${response##*$'\n'}
+  body=${response%$'\n'*}
+  if [[ "${status%% *}" != "200" ]]; then
+    printf 'Import failed (HTTP %s): %s\nUsage backup retained at %s\n' \
+      "${status%% *}" "${body}" "${STATS_FILE}" >&2
+    return 1
+  fi
+  if [[ "${status}" != '200 application/json' && "${status}" != '200 application/json;'* ]] ||
+    [[ "${body}" != *[![:space:]]* ]]; then
+    printf 'Import did not return a usage result. Usage backup retained at %s\n' "${STATS_FILE}" >&2
+    return 1
   fi
 
-  rm -f "${STATS_FILE}"
+  rm -f -- "${STATS_FILE}"
+  echo "Statistics imported successfully"
 }
 
 wait_for_service() {
@@ -134,19 +159,26 @@ wait_for_service() {
   port=$(get_port)
 
   echo "Waiting for service to be ready..."
-  for i in {1..30}; do
-    if curl -s -o /dev/null -w "%{http_code}" "http://localhost:${port}/" | grep -q "200"; then
-      break
+  for _ in {1..30}; do
+    if service_is_ready "${port}"; then
+      sleep 2
+      return 0
     fi
     sleep 1
   done
-  sleep 2
+  printf 'Error: service is not ready at localhost:%s. Usage backup retained at %s\n' \
+    "${port}" "${STATS_FILE}" >&2
+  return 1
 }
 
 configure_local_config
 
-if [[ "${1:-}" == "--with-usage" ]]; then
-  WITH_USAGE=true
+if [[ "${WITH_USAGE}" == "true" ]]; then
+  if [[ -e "${STATS_FILE}" || -L "${STATS_FILE}" ]]; then
+    printf 'Usage backup already exists at %s. Restore it and move it out of this location before rebuilding.\n' \
+      "${STATS_FILE}" >&2
+    exit 1
+  fi
   export_stats_api_secret
 fi
 

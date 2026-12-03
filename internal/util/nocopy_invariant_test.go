@@ -87,6 +87,10 @@ var reviewedInPlaceByteWrites = map[string]reviewedInPlaceByteWrite{
 		1,
 		"copies validated key-file bytes into a local fixed-size key array",
 	},
+	"internal/buildinfo/release_version.go": {
+		1,
+		"sets the channel rank in a local [5]uint64 version array",
+	},
 	"internal/client/codex/live/tcp_proxy.go": {
 		1,
 		"copies payload bytes into a freshly allocated WebSocket frame",

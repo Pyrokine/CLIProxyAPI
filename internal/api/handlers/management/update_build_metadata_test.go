@@ -1,16 +1,20 @@
 package management
 
 import (
-	"context"
+	"encoding/json"
+	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/buildinfo"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/config"
 	"github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/executionregistry"
+	"github.com/gin-gonic/gin"
 )
 
 func TestUpdateGuardSessionBuildMetadata(t *testing.T) {
@@ -53,7 +57,7 @@ func TestUpdateGuardSessionBuildMetadata(t *testing.T) {
 	}
 }
 
-func TestBeginPersistentUpdatePreservesBuildMetadata(t *testing.T) {
+func TestManualDowngradeQueuesVerificationAndRejectsDraft(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skip("systemd host validation requires Linux")
 	}
@@ -65,37 +69,74 @@ func TestBeginPersistentUpdatePreservesBuildMetadata(t *testing.T) {
 	}
 	t.Setenv("PATH", binDir)
 	t.Setenv("INVOCATION_ID", "test-update-invocation")
-	previous := buildinfo.Version
-	t.Cleanup(func() { buildinfo.Version = previous })
-	buildinfo.Version = "v7.2.67-aug.3+dirty.8f1a76e34d62"
-	store := openUpdateGuardTestStore(t)
-	h := &Handler{stateStore: store, inferenceAdmission: executionregistry.NewAdmission()}
-	session, err := h.beginPersistentUpdate(
-		context.Background(), &config.Config{Port: 8317}, "v7.2.127-aug.1", false, "",
+	t.Setenv("GITHUB_TOKEN", "")
+	version, state, transport := buildinfo.Version, snapshotSelfUpdate(), http.DefaultTransport
+	t.Cleanup(
+		func() {
+			buildinfo.Version = version
+			http.DefaultTransport = transport
+			setSelfUpdate(state.status, state.message, state.version, state.attemptID, state.percent)
+		},
 	)
-	if err != nil {
-		t.Fatalf("begin persistent update: %v", err)
-	}
-	stored, err := store.loadUpdateSession(context.Background())
-	if err != nil || stored == nil {
-		t.Fatalf("load session: %#v, %v", stored, err)
-	}
-	if session.PreviousVersion != buildinfo.Version || stored.PreviousVersion != buildinfo.Version {
-		t.Fatalf("rollback identity changed: created=%q stored=%q", session.PreviousVersion, stored.PreviousVersion)
-	}
-	if stored.Phase != updatePhaseDownloading || stored.TargetVersion != "v7.2.127-aug.1" {
-		t.Fatalf("stored session: %#v", stored)
-	}
-}
-
-func TestBuildMetadataDoesNotBypassDowngradeProtection(t *testing.T) {
-	previous := buildinfo.Version
-	t.Cleanup(func() { buildinfo.Version = previous })
 	buildinfo.Version = "v7.2.67-aug.3+dirty.8f1a76e34d62"
-	var h *Handler
-	compat := h.buildUpdateCompatibility(context.Background(), "v7.2.67-aug.2")
-	if compat.Compatible || len(compat.Warnings) == 0 {
-		t.Fatalf("dirty-build downgrade accepted: %#v", compat)
+	setSelfUpdate("idle", "", "", "", 0)
+	const target = "v7.2.67-aug.2"
+	http.DefaultTransport = updateGuardRoundTripFunc(
+		func(r *http.Request) (*http.Response, error) {
+			data := `{"tag_name":"` + target + `"}`
+			if strings.HasSuffix(r.URL.Path, "/releases/tags/"+target) {
+				data = `{"tag_name":"` + target + `","draft":true}`
+			} else if !strings.HasSuffix(r.URL.Path, "/releases/latest") {
+				t.Errorf("unexpected release request: %s", r.URL.Path)
+				return nil, io.ErrUnexpectedEOF
+			}
+			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(data))}, nil
+		},
+	)
+	store := openUpdateGuardTestStore(t)
+	cfg := &config.Config{Port: 8317, UsageDataDir: t.TempDir()}
+	cfg.RemoteManagement.AutoCheckUpdate, cfg.RemoteManagement.AutoUpdateCPA = true, true
+	h := &Handler{cfg: cfg, stateStore: store, inferenceAdmission: executionregistry.NewAdmission()}
+	h.tryAutoUpdateCPA(t.Context(), cfg)
+	if session, err := store.loadUpdateSession(t.Context()); err != nil || session != nil {
+		t.Fatalf("automatic update must not start a downgrade: %#v, %v", session, err)
+	}
+
+	router := gin.New()
+	router.GET("/update-compatibility", h.GetUpdateCompatibility)
+	router.POST("/update", h.PostUpdate)
+	response := schemaYAMLRequest(router, http.MethodGet, "/update-compatibility?version="+target, "", "")
+	var compat updateCompatibilityResponse
+	if err := json.Unmarshal(response.Body.Bytes(), &compat); err != nil || response.Code != http.StatusOK ||
+		!compat.Compatible || compat.Direction != "downgrade" || compat.TargetVersion != target {
+		t.Fatalf("preflight: %d %s (decode: %v)", response.Code, response.Body, err)
+	}
+	for _, test := range []struct {
+		tag    string
+		status int
+	}{
+		{"master", http.StatusBadRequest},
+		{"7.2.67-aug.3", http.StatusBadRequest},
+		{target, http.StatusAccepted},
+	} {
+		response = schemaYAMLRequest(router, http.MethodPost, "/update", `{"version":"`+test.tag+`"}`, "")
+		if response.Code != test.status {
+			t.Fatalf("request %q: %d %s", test.tag, response.Code, response.Body)
+		}
+	}
+
+	deadline := time.Now().Add(3 * time.Second)
+	for snapshotSelfUpdate().status != "error" && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	stored, err := store.loadUpdateSession(t.Context())
+	if err != nil || stored == nil || stored.Automatic || stored.PreviousVersion != buildinfo.Version ||
+		stored.TargetVersion != target || stored.Phase != updatePhaseError || stored.ResultCode != "download_failed" ||
+		stored.CandidatePath != "" {
+		t.Fatalf("draft verification did not reject before replacement: %#v, %v", stored, err)
+	}
+	if _, err := os.Stat(stored.BackupPath); !os.IsNotExist(err) {
+		t.Fatalf("draft verification created a backup or reached replacement: %v", err)
 	}
 }
 

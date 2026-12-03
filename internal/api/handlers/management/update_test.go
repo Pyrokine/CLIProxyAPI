@@ -120,43 +120,62 @@ func TestCompareUpdateVersions(t *testing.T) {
 	}
 }
 
-func TestBuildUpdateCompatibility_RejectsComparableDowngrade(t *testing.T) {
-	oldVersion := buildinfo.Version
-	t.Cleanup(
-		func() {
-			buildinfo.Version = oldVersion
-		},
-	)
-	buildinfo.Version = "v7.2.50-aug.1"
-
-	var h *Handler
-	compat := h.buildUpdateCompatibility(context.Background(), "v7.2.50")
-	if compat.Compatible {
-		t.Fatalf("downgrade compatibility unexpectedly true: %#v", compat)
+func TestCompareCPAUpdateVersions(t *testing.T) {
+	for _, newer := range [][2]string{
+		{"v8.1.11-rc.10", "v8.1.11-RC2+build.9"},
+		{"v8.1.11-sync.20261202", "v8.1.11-sync.20261201"},
+		{"v8.1.11-sync.20261202", "v8.1.11-rc10"},
+		{"v8.1.11", "v8.1.11-sync.20261202"},
+		{"v8.1.11-augmented.0", "v8.1.11"},
+	} {
+		if order, ok := buildinfo.CompareUpdateVersions(newer[0], newer[1]); !ok || order != 1 {
+			t.Fatalf("compare %v = (%d, %v), want newer", newer, order, ok)
+		}
+		if order, ok := buildinfo.CompareUpdateVersions(newer[1], newer[0]); !ok || order != -1 {
+			t.Fatalf("compare %v reversed = (%d, %v), want older", newer, order, ok)
+		}
 	}
-	if len(compat.Warnings) != 1 {
-		t.Fatalf("warnings = %#v, want one downgrade warning", compat.Warnings)
+	if order, ok := buildinfo.CompareUpdateVersions("v8.1.11-rc.10", "8.1.11-RC10+build.9"); !ok || order != 0 {
+		t.Fatalf("compare equivalent RCs = (%d, %v)", order, ok)
 	}
 }
 
-func TestBuildUpdateCompatibility_AllowsNewerAndUncomparableTargets(t *testing.T) {
+func TestBuildUpdateCompatibilityManualReleaseDirections(t *testing.T) {
 	oldVersion := buildinfo.Version
-	t.Cleanup(
-		func() {
-			buildinfo.Version = oldVersion
-		},
-	)
-	buildinfo.Version = "v7.2.50-aug.1"
+	t.Cleanup(func() { buildinfo.Version = oldVersion })
+	h := &Handler{stateStore: openUpdateGuardTestStore(t), cfg: &config.Config{UsageDataDir: t.TempDir()}}
+	for _, tc := range []struct {
+		current, target, direction string
+		compatible                 bool
+	}{
+		{"v7.2.50-aug.1", "v7.2.50", "downgrade", true},
+		{"v7.2.50-sync.20261201", "v7.2.50-sync.20261202", "upgrade", true},
+		{"v7.2.50-rc.10", "v7.2.50-RC2", "downgrade", true},
+		{"v7.2.50-aug.1+build.1", "7.2.50-aug.1", "current", false},
+		{"v7.2.50", "master", "", false},
+		{"v7.2.50", "v7.2.51-aug.1-candidate", "", false},
+		{"v7.2.50", "v7.2.51+build.1", "", false},
+		{"v7.2.50", "v7.2.51-rc.9007199254740992", "", false},
+		{"unknown", "v7.2.51", "", false},
+		{"dev", "v7.2.51", "install", true},
+	} {
+		buildinfo.Version = tc.current
+		compat := h.buildUpdateCompatibility(t.Context(), tc.target)
+		if compat.Compatible != tc.compatible || compat.Direction != tc.direction ||
+			compat.MinPanelVersion != buildinfo.MinimumPanelVersion {
+			t.Fatalf("%q -> %q: compatibility = %#v", tc.current, tc.target, compat)
+		}
+	}
 
-	var h *Handler
-	for _, target := range []string{"v7.2.51", "dev"} {
-		compat := h.buildUpdateCompatibility(context.Background(), target)
-		if !compat.Compatible {
-			t.Fatalf("target %q compatibility unexpectedly false: %#v", target, compat)
-		}
-		if len(compat.Warnings) != 0 {
-			t.Fatalf("target %q warnings = %#v, want none", target, compat.Warnings)
-		}
+	buildinfo.Version = "v7.2.50-aug.1"
+	if _, err := h.stateStore.db.ExecContext(
+		t.Context(), "UPDATE meta SET value='6' WHERE key='schema_version'",
+	); err != nil {
+		t.Fatal(err)
+	}
+	compat := h.buildUpdateCompatibility(t.Context(), "v7.2.50")
+	if compat.Compatible || compat.Direction != "downgrade" || len(compat.Warnings) == 0 {
+		t.Fatalf("downgrade with unreadable current state = %#v", compat)
 	}
 }
 

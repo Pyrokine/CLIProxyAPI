@@ -52,6 +52,7 @@ type updateRequest struct {
 type updateCompatibilityResponse struct {
 	CurrentVersion          string                   `json:"current_version"`
 	TargetVersion           string                   `json:"target_version"`
+	Direction               string                   `json:"direction,omitempty"`
 	MinPanelVersion         string                   `json:"min_panel_version"`
 	RequiresRestart         bool                     `json:"requires_restart"`
 	Compatible              bool                     `json:"compatible"`
@@ -90,6 +91,7 @@ type githubReleaseAsset struct {
 type githubReleaseForUpdate struct {
 	Commit  string               `json:"-"`
 	TagName string               `json:"tag_name"`
+	Draft   bool                 `json:"draft"`
 	Assets  []githubReleaseAsset `json:"assets"`
 }
 
@@ -248,13 +250,14 @@ func (h *Handler) PostUpdate(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid_update_attempt"})
 		return
 	}
-	if !validVersion.MatchString(targetVersion) {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid_version", "message": "Version format is invalid"})
+	if !isUpdateReleaseTag(targetVersion) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid_version", "message": "A release tag is required"})
 		return
 	}
 	setManagementMutationTarget(c, "version", targetVersion)
 	cfg := h.configSnapshot()
-	if strings.EqualFold(targetVersion, buildinfo.Version) {
+	compat := h.buildUpdateCompatibilityFromConfig(c.Request.Context(), targetVersion, cfg)
+	if compat.Direction == "current" {
 		c.JSON(
 			http.StatusBadRequest,
 			gin.H{"error": "same_version", "message": "Target version is the same as current version"},
@@ -262,7 +265,6 @@ func (h *Handler) PostUpdate(c *gin.Context) {
 		return
 	}
 
-	compat := h.buildUpdateCompatibilityFromConfig(c.Request.Context(), targetVersion, cfg)
 	if !compat.Compatible {
 		c.JSON(
 			http.StatusConflict,
@@ -602,14 +604,19 @@ func (h *Handler) attachUpdateFailure(
 var validVersion = regexp.MustCompile(`^[a-zA-Z0-9._-]+$`)
 var validBuildVersion = regexp.MustCompile(`^[a-zA-Z0-9._-]+(?:\+[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)*)?$`)
 
+func isUpdateReleaseTag(version string) bool {
+	_, versionsComparable := buildinfo.CompareUpdateVersions(version, version)
+	return versionsComparable && validVersion.MatchString(version)
+}
+
 func (h *Handler) fetchRelease(
 	ctx context.Context,
 	repo string,
 	version string,
 	proxyURL string,
 ) (*githubReleaseForUpdate, error) {
-	if !validVersion.MatchString(version) {
-		return nil, fmt.Errorf("invalid version format: %q", version)
+	if !isUpdateReleaseTag(version) {
+		return nil, fmt.Errorf("invalid release tag: %q", version)
 	}
 	releaseURL := fmt.Sprintf("https://api.github.com/repos/%s/releases/tags/%s", repo, version)
 	client := newUpdateHTTPClient(proxyURL)
@@ -621,8 +628,8 @@ func (h *Handler) fetchRelease(
 	if err = json.Unmarshal(body, &release); err != nil {
 		return nil, err
 	}
-	if release.TagName != version {
-		return nil, fmt.Errorf("release tag does not match the requested version")
+	if release.Draft || release.TagName != version {
+		return nil, fmt.Errorf("no published release matches the requested tag")
 	}
 	commitURL := fmt.Sprintf("https://api.github.com/repos/%s/commits/%s", repo, url.PathEscape(version))
 	commitBody, err := githubGet(ctx, client, commitURL)
@@ -739,7 +746,7 @@ func (h *Handler) tryAutoUpdateCPA(ctx context.Context, cfg *config.Config) {
 	if !cfg.RemoteManagement.AutoUpdateCPA {
 		return
 	}
-	if latest == "" || strings.EqualFold(strings.TrimSpace(latest), buildinfo.Version) {
+	if order, ok := buildinfo.CompareUpdateVersions(latest, buildinfo.Version); !ok || order <= 0 {
 		return
 	}
 	compat := h.buildUpdateCompatibilityFromConfig(ctx, latest, cfg)
@@ -815,23 +822,40 @@ func (h *Handler) buildUpdateCompatibilityFromConfig(
 		Compatible:              true,
 		SupportsClientAttemptID: true,
 	}
-	if order, ok := buildinfo.CompareReleaseVersions(compat.TargetVersion, compat.CurrentVersion); ok && order < 0 {
-		compat.Compatible = false
-		compat.Warnings = append(
-			compat.Warnings,
-			fmt.Sprintf(
-				"target version %s is older than current version %s; automatic downgrade is not supported",
-				compat.TargetVersion,
-				compat.CurrentVersion,
-			),
-		)
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if compat.TargetVersion != "" {
+		order, versionsComparable := buildinfo.CompareUpdateVersions(compat.TargetVersion, compat.CurrentVersion)
+		switch {
+		case !isUpdateReleaseTag(compat.TargetVersion):
+			compat.Compatible = false
+			compat.Warnings = append(compat.Warnings, "A release tag is required")
+		case versionsComparable && order == 0:
+			compat.Direction = "current"
+			compat.Compatible = false
+			compat.Warnings = append(compat.Warnings, "The target version is already installed")
+		case versionsComparable && order < 0:
+			compat.Direction = "downgrade"
+			// Preflight checks current data; candidate and rollback formats are verified before replacement.
+			if _, err := h.updateDataReadiness(ctx); err != nil {
+				compat.Compatible = false
+				compat.Warnings = append(
+					compat.Warnings, fmt.Sprintf("Cannot verify current data for downgrade: %v", err),
+				)
+			}
+		case versionsComparable:
+			compat.Direction = "upgrade"
+		case strings.EqualFold(strings.TrimSpace(compat.CurrentVersion), "dev"):
+			compat.Direction = "install"
+		default:
+			compat.Compatible = false
+			compat.Warnings = append(compat.Warnings, "The current version cannot be compared with the release tag")
+		}
 	}
 
 	if h == nil {
 		return compat
-	}
-	if ctx == nil {
-		ctx = context.Background()
 	}
 	if h.stateStore != nil && validVersion.MatchString(compat.TargetVersion) {
 		failure, err := h.stateStore.loadUpdateFailure(ctx, compat.TargetVersion)

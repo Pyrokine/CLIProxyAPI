@@ -129,13 +129,16 @@ func TestUpdateGuardDrainFailureNeverInstallsOrRestarts(t *testing.T) {
 						return executionregistry.DrainConfirmation{}, errors.New("service restarted")
 					}
 					confirmation, err := originalDrain(ctx, current, token, action)
+					if err != nil {
+						return confirmation, err
+					}
 					if stage == "wrong_instance" {
 						confirmation.InstanceID = "previous-process"
 					}
 					if stage == "expired" {
 						confirmation.Deadline = clock.now().Add(-time.Second)
 					}
-					return confirmation, err
+					return confirmation, nil
 				}
 				err := runUpdateGuard(context.Background(), store, session.AttemptID, runtime)
 				if err == nil || !strings.Contains(

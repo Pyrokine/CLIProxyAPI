@@ -69,7 +69,7 @@ func validateUpdateDataFormats(session updateGuardSession) error {
 		}
 		if next[2] != version {
 			return fmt.Errorf(
-				"automatic update would change the %s database format; explicit migration is required", name,
+				"in-place update would change the %s database format; explicit migration is required", name,
 			)
 		}
 	}

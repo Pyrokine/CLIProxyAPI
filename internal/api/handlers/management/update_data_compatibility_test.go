@@ -79,7 +79,7 @@ func TestUpdateGuardChecksTargetAndRollbackDataFormatsBeforeInstallation(t *test
 					guardStore,
 					"http://127.0.0.1:8317",
 					now,
-					"v1.0.0",
+					"v1.0.2",
 					"v1.0.1",
 				)
 				session = updateSessionWithTestDataFormats(t, session, test.previous, test.target)

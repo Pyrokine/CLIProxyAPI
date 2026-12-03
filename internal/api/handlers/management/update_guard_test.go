@@ -223,12 +223,12 @@ func TestRunUpdateGuardSucceedsAfterThreeHealthSamples(t *testing.T) {
 	}
 }
 
-func TestRunUpdateGuardRollsBackAfterTargetVersionFailure(t *testing.T) {
+func TestRunUpdateGuardRollsBackAfterDowngradeHealthFailure(t *testing.T) {
 	store := openUpdateGuardTestStore(t)
 	clock := &updateGuardTestClock{current: time.Date(2026, 9, 5, 13, 0, 0, 0, time.UTC)}
 	attemptID := "0123456789abcdef0123456789abcdef"
-	previousVersion := "v9.9.8+dirty.123abc"
-	targetVersion := "v9.9.9"
+	previousVersion := "v9.9.9+dirty.123abc"
+	targetVersion := "v9.9.8"
 	var tokenValue atomic.Value
 	var restored atomic.Bool
 	server := httptest.NewServer(
