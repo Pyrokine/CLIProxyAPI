@@ -3,6 +3,10 @@ cli-proxy-api
 /server
 /cli-proxy-api.deploy
 *.exe
+/examples/plugin/codex-service-tier/go/go
+/examples/plugin/host-model-callback/go/go
+/examples/plugin/jshandler/jshandler
+/examples/plugin/scheduler/go/go
 
 # Configuration
 /config/
@@ -59,3 +63,4 @@ GEMINI.md
 .DS_Store
 ._*
 .ccg/
+
