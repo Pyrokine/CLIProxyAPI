@@ -143,6 +143,57 @@ func TestClaudeHeadersIndicateUnifiedRateLimitRejection(t *testing.T) {
 	}
 }
 
+func TestClaudeFableRejectionWithOmitted5hWindow(t *testing.T) {
+	now := time.Date(2026, time.December, 1, 12, 0, 0, 0, time.UTC)
+	const delay = 6 * 24 * time.Hour
+	reset := strconv.FormatInt(now.Add(delay).Unix(), 10)
+	fixture := http.Header{
+		"Retry-After":                                         {strconv.Itoa(int(delay / time.Second))},
+		"Anthropic-Ratelimit-Unified-Status":                  {"rejected"},
+		"Anthropic-Ratelimit-Unified-Representative-Claim":    {"seven_day_overage_included"},
+		"Anthropic-Ratelimit-Unified-7d-Status":               {"allowed"},
+		"Anthropic-Ratelimit-Unified-7d-Utilization":          {"0.62"},
+		"Anthropic-Ratelimit-Unified-7d_oi-Status":            {"rejected"},
+		"Anthropic-Ratelimit-Unified-7d_oi-Reset":             {reset},
+		"Anthropic-Ratelimit-Unified-Overage-Status":          {"rejected"},
+		"Anthropic-Ratelimit-Unified-Overage-Disabled-Reason": {"out_of_credits"},
+		"Anthropic-Ratelimit-Unified-Reset":                   {reset},
+	}
+	for _, tc := range []struct {
+		name, header string
+		values       []string
+		shared       bool
+	}{
+		{name: "omitted status and utilization"},
+		{"healthy utilization", "Anthropic-Ratelimit-Unified-5h-Utilization", []string{"0.99"}, false},
+		{"blank utilization", "anthropic-ratelimit-unified-5H-utilization", []string{""}, true},
+		{"nonfinite utilization", "Anthropic-Ratelimit-Unified-5h-Utilization", []string{"NaN"}, true},
+		{"exhausted utilization", "Anthropic-Ratelimit-Unified-5h-Utilization", []string{"1"}, true},
+		{"blank status", "Anthropic-Ratelimit-Unified-5h-Status", []string{""}, true},
+		{"shared 5h rejected", "Anthropic-Ratelimit-Unified-5h-Status", []string{"rejected"}, true},
+		{"shared 7d rejected", "Anthropic-Ratelimit-Unified-7d-Status", []string{"rejected"}, true},
+		{"conflicting 7d statuses", "Anthropic-Ratelimit-Unified-7d-Status", []string{"allowed", "rejected"}, true},
+	} {
+		t.Run(
+			tc.name, func(t *testing.T) {
+				headers := fixture.Clone()
+				if tc.header != "" {
+					headers[tc.header] = tc.values
+				}
+				if got := ClaudeHeadersIndicateUnifiedRateLimitRejection(headers); got != tc.shared {
+					t.Errorf("shared rejection = %t, want %t", got, tc.shared)
+				}
+				got := parseClaudeRateLimitResetWithFuzz(headers, now, 0, 0, http.StatusTooManyRequests)
+				if tc.shared {
+					assertClaudeResetDuration(t, got, delay, 0)
+				} else if got != nil {
+					t.Errorf("retry hint = %v, want nil for model-only rejection", *got)
+				}
+			},
+		)
+	}
+}
+
 func TestParseClaudeRateLimitResetRetryAfterFormats(t *testing.T) {
 	now := time.Date(2026, time.September, 16, 12, 0, 0, 0, time.UTC)
 	tests := []struct {

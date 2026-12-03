@@ -633,12 +633,18 @@ func claudePayloadRuleSource(from sdktranslator.Format, original, translated []b
 	case sdktranslator.FormatOpenAIResponse:
 		budgetFields = []string{"max_output_tokens"}
 	case sdktranslator.FormatGemini:
-		budgetFields = []string{"generationConfig.maxOutputTokens"}
+		budgetFields = []string{
+			"generationConfig.maxOutputTokens",
+			"generationConfig.max_output_tokens",
+			"generation_config.maxOutputTokens",
+			"generation_config.max_output_tokens",
+		}
 	default:
 		return translated
 	}
 	for _, field := range budgetFields {
-		if value := gjson.GetBytes(original, field); value.Exists() && value.Type != gjson.Null {
+		if value := gjson.GetBytes(original, field); value.Type == gjson.Number && value.Int() > 0 &&
+			!strings.ContainsAny(value.Raw, ".eE") {
 			return translated
 		}
 	}

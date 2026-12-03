@@ -112,20 +112,44 @@ func TestClaudeExecutorChatToolNameRoundTrip(t *testing.T) {
 					options := cliproxyexecutor.Options{
 						SourceFormat: sdktranslator.FormatOpenAI, OriginalRequest: input,
 					}
-					var calls []gjson.Result
+					const arguments = `{"n":9007199254740993}`
 					if stream {
 						result, executeErr := executor.ExecuteStream(ctx, auth, request, options)
 						if executeErr != nil {
 							t.Fatal(executeErr)
 						}
+						var deltas []gjson.Result
 						for chunk := range result.Chunks {
 							if chunk.Err != nil {
 								t.Fatal(chunk.Err)
 							}
 							payload := bytes.TrimSpace(chunk.Payload)
 							payload = bytes.TrimSpace(bytes.TrimPrefix(payload, []byte("data:")))
-							if call := gjson.GetBytes(payload, "choices.0.delta.tool_calls.0"); call.Exists() {
-								calls = append(calls, call)
+							if tools := gjson.GetBytes(payload, "choices.0.delta.tool_calls"); tools.Exists() {
+								if !tools.IsArray() {
+									t.Fatalf("tool deltas must be an array: %s", tools.Raw)
+								}
+								deltas = append(deltas, tools.Array()...)
+							}
+						}
+						if len(deltas) != 2*len(names) {
+							t.Fatalf("tool deltas=%d, want two per call", len(deltas))
+						}
+						for index, name := range names {
+							start, args := deltas[2*index], deltas[2*index+1]
+							wantIndex := fmt.Sprint(index)
+							if start.Get("index").Raw != wantIndex ||
+								start.Get("id").String() != fmt.Sprintf("call_%d", index) ||
+								start.Get("type").String() != "function" ||
+								start.Get("function.name").String() != name ||
+								start.Get("function.arguments").Raw != `""` {
+								t.Fatalf("unexpected tool declaration: %s", start.Raw)
+							}
+							if args.Get("index").Raw != wantIndex ||
+								args.Get("function.arguments").String() != arguments ||
+								args.Get("type").Exists() || args.Get("id").Exists() ||
+								args.Get("function.name").Exists() {
+								t.Fatalf("unexpected argument delta: %s", args.Raw)
 							}
 						}
 					} else {
@@ -133,15 +157,15 @@ func TestClaudeExecutorChatToolNameRoundTrip(t *testing.T) {
 						if executeErr != nil {
 							t.Fatal(executeErr)
 						}
-						calls = gjson.GetBytes(result.Payload, "choices.0.message.tool_calls").Array()
-					}
-					if len(calls) != len(names) {
-						t.Fatalf("calls=%d, want %d", len(calls), len(names))
-					}
-					for index, call := range calls {
-						if call.Get("function.name").String() != names[index] ||
-							call.Get("function.arguments").String() != `{"n":9007199254740993}` {
-							t.Fatalf("client tool identity or arguments changed: %s", call.Raw)
+						calls := gjson.GetBytes(result.Payload, "choices.0.message.tool_calls").Array()
+						if len(calls) != len(names) {
+							t.Fatalf("calls=%d, want %d", len(calls), len(names))
+						}
+						for index, call := range calls {
+							if call.Get("function.name").String() != names[index] ||
+								call.Get("function.arguments").String() != arguments {
+								t.Fatalf("client tool identity or arguments changed: %s", call.Raw)
+							}
 						}
 					}
 					select {

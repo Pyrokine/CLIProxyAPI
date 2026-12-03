@@ -258,7 +258,7 @@ func remapOAuthToolNamesWithBatchedEdits(body []byte, mcpAliases claudeMCPAliasO
 				}
 				content.ForEach(
 					func(_, part gjson.Result) bool {
-						switch part.Get("type").String() {
+						switch partType := part.Get("type").String(); partType {
 						case "tool_use":
 							nameResult := part.Get("name")
 							name := nameResult.String()
@@ -291,29 +291,12 @@ func remapOAuthToolNamesWithBatchedEdits(body []byte, mcpAliases claudeMCPAliasO
 									recordRename(changeToolName, newName)
 								}
 							}
-						case "tool_result":
-							nestedContent := part.Get("content")
-							if nestedContent.Exists() && nestedContent.IsArray() {
-								nestedContent.ForEach(
-									func(_, nestedPart gjson.Result) bool {
-										if nestedPart.Get("type").String() != "tool_reference" {
-											return true
-										}
-										nameResult := nestedPart.Get("tool_name")
-										nestedToolName := nameResult.String()
-										if newName, renamed := rewriteName(nestedToolName); renamed {
-											if !appendStringEdit(nameResult, newName) {
-												validOffsets = false
-												return false
-											}
-											recordRename(nestedToolName, newName)
-										}
-										return true
-									},
-								)
+						case "tool_result", "tool_search_tool_result":
+							refsPath := "content"
+							if partType == "tool_search_tool_result" {
+								refsPath = "content.tool_references"
 							}
-						case "tool_search_tool_result":
-							toolRefs := part.Get("content.tool_references")
+							toolRefs := part.Get(refsPath)
 							if toolRefs.Exists() && toolRefs.IsArray() {
 								toolRefs.ForEach(
 									func(_, refPart gjson.Result) bool {

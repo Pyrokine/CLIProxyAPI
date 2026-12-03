@@ -151,37 +151,23 @@ func convertOpenAIRequestToClaudeChecked(
 
 	// OpenAI deprecated max_tokens in favor of max_completion_tokens, so
 	// accept either spelling while preserving max_tokens precedence.
-	maxTokens := root.Get("max_tokens")
-	if !maxTokens.Exists() {
-		maxTokens = root.Get("max_completion_tokens")
-	}
-	if maxTokens.Exists() {
-		out, _ = sjson.SetBytes(out, "max_tokens", maxTokens.Int())
+	if limit := translatorcommon.CodexOutputTokenLimit(
+		root.Get("max_tokens"), root.Get(
+			"max_completion_tokens",
+		),
+	); limit != "" {
+		out, _ = sjson.SetRawBytes(out, "max_tokens", []byte(limit))
 	} else {
 		out, _ = sjson.SetBytes(out, "max_tokens", translatorcommon.ClaudeDefaultMaxTokens(modelName, modelInfo))
 	}
 
 	// Top P setting for nucleus sampling.
-	if topP := root.Get("top_p"); topP.Exists() {
-		out, _ = sjson.SetBytes(out, "top_p", topP.Float())
+	if topP := root.Get("top_p"); topP.Type == gjson.Number {
+		out, _ = sjson.SetRawBytes(out, "top_p", []byte(topP.Raw))
 	}
 
-	// Stop sequences configuration for custom termination conditions
-	if stop := root.Get("stop"); stop.Exists() {
-		if stop.IsArray() {
-			var stopSequences []string
-			stop.ForEach(
-				func(_, value gjson.Result) bool {
-					stopSequences = append(stopSequences, value.String())
-					return true
-				},
-			)
-			if len(stopSequences) > 0 {
-				out, _ = sjson.SetBytes(out, "stop_sequences", stopSequences)
-			}
-		} else {
-			out, _ = sjson.SetBytes(out, "stop_sequences", []string{stop.String()})
-		}
+	if stop := translatorcommon.OpenAIStopSequences(root.Get("stop")); len(stop) > 0 {
+		out, _ = sjson.SetBytes(out, "stop_sequences", stop)
 	}
 
 	// Stream configuration to enable or disable streaming responses

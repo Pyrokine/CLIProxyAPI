@@ -100,6 +100,109 @@ func TestCPA09ResponsesRequestReplaysWebSearchAndCitations(t *testing.T) {
 	}
 }
 
+func TestCPA09ResponsesPauseAndContinuationReplay(t *testing.T) {
+	const model = "claude-sonnet-4-6"
+	const question = `{"role":"user","content":"Look up the first item"}`
+	replay := func(t *testing.T, items ...string) []gjson.Result {
+		t.Helper()
+		request := []byte(`{"input":[` + question + `,` + strings.Join(items, ",") + `]}`)
+		translated, err := sdktranslator.TranslateRequestChecked(
+			t.Context(), sdktranslator.FormatOpenAIResponse, sdktranslator.FormatClaude, model, request, false,
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return gjson.GetBytes(translated, "messages.1.content").Array()
+	}
+	paused := gjson.ParseBytes(
+		convertClaudeResponseToOpenAIResponsesNonStream(
+			t.Context(), model, nil, nil, []byte(`{"type":"message","id":"msg_a","stop_reason":"pause_turn","content":[
+			{"type":"server_tool_use","id":"srvtoolu_a","name":"web_search","input":{"query":"first query"}}
+		]}`), nil,
+		),
+	)
+	pending := paused.Get("output.0")
+	if paused.Get("status").String() != "incomplete" || pending.Get("status").String() != "incomplete" ||
+		pending.Get("results").Exists() {
+		t.Fatalf("pause changed its public terminal state: %s", paused.Raw)
+	}
+	for _, snapshot := range []string{pending.Raw, strings.Replace(pending.Raw, `"incomplete"`, `"in_progress"`, 1)} {
+		blocks := replay(t, snapshot)
+		if len(blocks) != 1 || blocks[0].Get("type").String() != "server_tool_use" ||
+			blocks[0].Get("id").String() != "srvtoolu_a" || blocks[0].Get("input.query").String() != "first query" {
+			t.Fatalf("pause replay = %v, want only the pending call", blocks)
+		}
+	}
+
+	continued := gjson.ParseBytes(
+		convertClaudeResponseToOpenAIResponsesNonStream(
+			t.Context(), model, nil, nil, []byte(`{"type":"message","id":"msg_b","stop_reason":"pause_turn","content":[
+			{"type":"web_search_tool_result","tool_use_id":"srvtoolu_a","content":[
+				{"type":"web_search_result","url":"https://example.com/fixture","encrypted_content":"fixture"}
+			]},
+			{"type":"server_tool_use","id":"srvtoolu_b","name":"web_search","input":{"query":"second query"}}
+		]}`), nil,
+		),
+	)
+	finished := continued.Get("output.0")
+	next := continued.Get("output.1")
+	if finished.Get("id").String() != pending.Get("id").String() || finished.Get("status").String() != "completed" ||
+		next.Get("status").String() != "incomplete" {
+		t.Fatalf("continuation changed result ownership: %s", continued.Raw)
+	}
+	blocks := replay(t, pending.Raw, finished.Raw, next.Raw)
+	if len(blocks) != 3 {
+		t.Fatalf("second pause replay = %v, want three blocks", blocks)
+	}
+	result := blocks[1]
+	if blocks[0].Get("input.query").String() != "first query" ||
+		result.Get("type").String() != "web_search_tool_result" || result.Get("tool_use_id").String() != "srvtoolu_a" ||
+		result.Get("content.0.encrypted_content").String() != "fixture" ||
+		blocks[2].Get("id").String() != "srvtoolu_b" {
+		t.Fatalf("second pause replay = %v, want one completed pair and the next pending call", blocks)
+	}
+	blocks = replay(t, pending.Raw, `{"role":"user","content":"New question"}`, finished.Raw)
+	if len(blocks) != 2 {
+		t.Fatalf("replay across user turns = %v, want two blocks", blocks)
+	}
+	query := blocks[0].Get("input.query").String()
+	if query != "first query" || blocks[1].Get("content").Raw != "[]" {
+		t.Fatalf("new user turn merged a previous call with a later result: %v", blocks)
+	}
+}
+
+func TestCPA09ResponsesDeferredSearchReplaysWithoutResult(t *testing.T) {
+	const model = "claude-sonnet-4-6"
+	response := gjson.ParseBytes(
+		convertClaudeResponseToOpenAIResponsesNonStream(
+			t.Context(), model, nil, nil,
+			[]byte(`{"type":"message","id":"msg_deferred","stop_reason":"tool_use","content":[
+			{"type":"server_tool_use","id":"srvtoolu_deferred","name":"web_search","input":{"query":"options"}},
+			{"type":"tool_use","id":"toolu_read","name":"lookup","input":{}}
+		]}`), nil,
+		),
+	)
+	pending := response.Get("output.0")
+	if response.Get("status").String() != "completed" || pending.Get("status").String() != "in_progress" ||
+		pending.Get("results").Exists() {
+		t.Fatalf("deferred search and client-tool turn have incorrect states: %s", response.Raw)
+	}
+	const question = `{"role":"user","content":"Find options"}`
+	const reply = `{"type":"function_call_output","call_id":"toolu_read","output":"option one"}`
+	items := []string{question, pending.Raw, response.Get("output.1").Raw, reply}
+	request := []byte(`{"input":[` + strings.Join(items, ",") + `]}`)
+	translated := gjson.ParseBytes(convertOpenAIResponsesRequestToClaudeDefault(model, request, false))
+	parts := translated.Get("messages.1.content").Array()
+	if len(parts) != 2 {
+		t.Fatalf("deferred search and client tool were not both replayed: %s", translated.Raw)
+	}
+	search, tool := parts[0].Get("type").String(), parts[1].Get("type").String()
+	resultID := translated.Get("messages.2.content.0.tool_use_id").String()
+	if search != "server_tool_use" || tool != "tool_use" || resultID != "toolu_read" {
+		t.Fatalf("deferred search obscured the real client tool result: %s", translated.Raw)
+	}
+}
+
 func TestCPA09ResponsesRequestAssistantPrefillBoundary(t *testing.T) {
 	request := []byte(`{"input":[
 		{"type":"message","role":"user","content":[{"type":"input_text","text":"hello"}]},

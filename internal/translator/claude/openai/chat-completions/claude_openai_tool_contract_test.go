@@ -275,21 +275,34 @@ func TestClaudeRegisteredToolNameResponses(t *testing.T) {
 		"stream", func(t *testing.T) {
 			var state any
 			var restored []string
+			arguments := make([]strings.Builder, len(names))
 			for _, frame := range frames {
 				for _, out := range sdktranslator.TranslateStream(
 					context.Background(), sdktranslator.FormatClaude, sdktranslator.FormatOpenAI, "fixture-claude",
 					input, nil, []byte(frame), &state,
 				) {
 					if call := gjson.GetBytes(out, "choices.0.delta.tool_calls.0"); call.Exists() {
-						if call.Get("function.arguments").String() != `{"n":9007199254740993}` {
-							t.Fatalf("arguments changed: %s", out)
+						index := int(call.Get("index").Int())
+						if index < 0 || index >= len(arguments) {
+							t.Fatalf("unexpected tool index: %s", call.Raw)
 						}
-						restored = append(restored, call.Get("function.name").String())
+						if id := call.Get("id"); id.Exists() {
+							if id.String() != fmt.Sprintf("call_%d", index) {
+								t.Fatalf("unexpected tool ID: %s", call.Raw)
+							}
+							restored = append(restored, call.Get("function.name").String())
+						}
+						arguments[index].WriteString(call.Get("function.arguments").String())
 					}
 				}
 			}
 			if strings.Join(restored, "\x00") != strings.Join(names, "\x00") {
 				t.Fatalf("restored names=%q, want %q", restored, names)
+			}
+			for i := range arguments {
+				if got := arguments[i].String(); got != `{"n":9007199254740993}` {
+					t.Fatalf("tool %d arguments = %s", i, got)
+				}
 			}
 		},
 	)
@@ -338,7 +351,7 @@ func TestClaudeRegisteredToolNameResponseSource(t *testing.T) {
 						`%q}}`,
 					test.upstream,
 				))
-				sdktranslator.TranslateStream(
+				frames := sdktranslator.TranslateStream(
 					context.Background(),
 					sdktranslator.FormatClaude,
 					sdktranslator.FormatOpenAI,
@@ -348,7 +361,11 @@ func TestClaudeRegisteredToolNameResponseSource(t *testing.T) {
 					start,
 					&state,
 				)
-				frames := sdktranslator.TranslateStream(
+				if len(frames) != 1 ||
+					gjson.GetBytes(frames[0], "choices.0.delta.tool_calls.0.function.name").String() != test.want {
+					t.Fatalf("stream name not restored: %q", frames)
+				}
+				frames = sdktranslator.TranslateStream(
 					context.Background(),
 					sdktranslator.FormatClaude,
 					sdktranslator.FormatOpenAI,
@@ -358,10 +375,10 @@ func TestClaudeRegisteredToolNameResponseSource(t *testing.T) {
 					[]byte(`data: {"type":"content_block_stop","index":0}`),
 					&state,
 				)
-				if len(frames) != 1 || gjson.GetBytes(
-					frames[0], "choices.0.delta.tool_calls.0.function.name",
-				).String() != test.want {
-					t.Fatalf("stream name not restored: %q", frames)
+				if len(frames) != 1 ||
+					gjson.GetBytes(frames[0], "choices.0.delta.tool_calls.0.function.arguments").String() != "{}" ||
+					gjson.GetBytes(frames[0], "choices.0.delta.tool_calls.0.id").Exists() {
+					t.Fatalf("unexpected empty argument delta: %q", frames)
 				}
 			},
 		)
@@ -395,7 +412,7 @@ func TestClaudeRegisteredToolNameStreamIsolation(t *testing.T) {
 			for _, body := range out {
 				if call := gjson.GetBytes(
 					body, "choices.0.delta.tool_calls.0",
-				); call.Exists() && call.Get("function.name").String() != names[index] {
+				); call.Get("id").Exists() && call.Get("function.name").String() != names[index] {
 					t.Fatalf("stream=%d request-specific name not restored: %s", index, body)
 				}
 			}

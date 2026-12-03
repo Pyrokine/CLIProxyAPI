@@ -79,42 +79,41 @@ func ConvertGeminiRequestToClaudeChecked(modelName string, inputRawJSON []byte, 
 	// Model mapping to specify which Claude Code model to use
 	out, _ = sjson.SetBytes(out, "model", modelName)
 
-	// Generation config extraction from Gemini format
-	if genConfig := root.Get("generationConfig"); genConfig.Exists() {
-		// Max output tokens configuration
-		if maxTokens := genConfig.Get("maxOutputTokens"); maxTokens.Exists() {
-			out, _ = sjson.SetBytes(out, "max_tokens", maxTokens.Int())
+	genConfig := translatorcommon.GeminiField(root, gjson.Result.IsObject, "generationConfig", "generation_config")
+	if genConfig.IsObject() {
+		if tokenLimit := translatorcommon.CodexOutputTokenLimit(
+			genConfig.Get("maxOutputTokens"),
+			genConfig.Get("max_output_tokens"),
+		); tokenLimit != "" {
+			out, _ = sjson.SetRawBytes(out, "max_tokens", []byte(tokenLimit))
 		}
-		// Top P setting for nucleus sampling.
-		if topP := genConfig.Get("topP"); topP.Exists() {
-			out, _ = sjson.SetBytes(out, "top_p", topP.Float())
+		if topP := translatorcommon.GeminiField(
+			genConfig, func(v gjson.Result) bool {
+				return v.Type == gjson.Number
+			}, "topP", "top_p",
+		); topP.Exists() {
+			out, _ = sjson.SetRawBytes(out, "top_p", []byte(topP.Raw))
 		}
-		// Stop sequences configuration for custom termination conditions
-		if stopSeqs := genConfig.Get("stopSequences"); stopSeqs.Exists() && stopSeqs.IsArray() {
-			var stopSequences []string
-			stopSeqs.ForEach(
-				func(_, value gjson.Result) bool {
-					stopSequences = append(stopSequences, value.String())
-					return true
-				},
-			)
-			if len(stopSequences) > 0 {
-				out, _ = sjson.SetBytes(out, "stop_sequences", stopSequences)
-			}
+		stops := translatorcommon.GeminiField(genConfig, gjson.Result.IsArray, "stopSequences", "stop_sequences")
+		if sequences := translatorcommon.ClaudeStopSequences(stops); len(sequences) > 0 {
+			out, _ = sjson.SetBytes(out, "stop_sequences", sequences)
 		}
-		// Include thoughts configuration for reasoning process visibility
-		// Translator only does format conversion, ApplyThinking handles model capability validation.
-		if thinkingConfig := genConfig.Get("thinkingConfig"); thinkingConfig.Exists() && thinkingConfig.IsObject() {
+		if thinkingConfig := translatorcommon.GeminiField(
+			genConfig, gjson.Result.IsObject,
+			"thinkingConfig", "thinking_config",
+		); thinkingConfig.IsObject() {
 			mi := registry.LookupModelInfo(modelName, "claude")
 			supportsAdaptive := mi != nil && mi.Thinking != nil && len(mi.Thinking.Levels) > 0
 			supportsMax := supportsAdaptive && thinking.HasLevel(mi.Thinking.Levels, string(thinking.LevelMax))
 
 			// MapToClaudeEffort normalizes levels (e.g. minimal→low, xhigh→high) to avoid
 			// validation errors since validate treats same-provider unsupported levels as errors.
-			thinkingLevel := thinkingConfig.Get("thinkingLevel")
-			if !thinkingLevel.Exists() {
-				thinkingLevel = thinkingConfig.Get("thinking_level")
-			}
+			thinkingLevel := translatorcommon.GeminiField(
+				thinkingConfig,
+				func(v gjson.Result) bool { return v.Type == gjson.String && strings.TrimSpace(v.String()) != "" },
+				"thinkingLevel",
+				"thinking_level",
+			)
 			if thinkingLevel.Exists() {
 				level := strings.ToLower(strings.TrimSpace(thinkingLevel.String()))
 				if supportsAdaptive {
@@ -149,10 +148,11 @@ func ConvertGeminiRequestToClaudeChecked(modelName string, inputRawJSON []byte, 
 					}
 				}
 			} else {
-				thinkingBudget := thinkingConfig.Get("thinkingBudget")
-				if !thinkingBudget.Exists() {
-					thinkingBudget = thinkingConfig.Get("thinking_budget")
-				}
+				thinkingBudget := translatorcommon.GeminiField(
+					thinkingConfig,
+					func(v gjson.Result) bool { return v.Type == gjson.Number && !strings.ContainsAny(v.Raw, ".eE") },
+					"thinkingBudget", "thinking_budget",
+				)
 				if thinkingBudget.Exists() {
 					budget := int(thinkingBudget.Int())
 					if supportsAdaptive {
@@ -191,10 +191,7 @@ func ConvertGeminiRequestToClaudeChecked(modelName string, inputRawJSON []byte, 
 	}
 
 	// System instruction conversion to Claude Code format
-	sysInstr := root.Get("systemInstruction")
-	if !sysInstr.Exists() {
-		sysInstr = root.Get("system_instruction")
-	}
+	sysInstr := translatorcommon.GeminiField(root, gjson.Result.IsObject, "systemInstruction", "system_instruction")
 	if sysInstr.Exists() {
 		if parts := sysInstr.Get("parts"); parts.Exists() && parts.IsArray() {
 			var systemText strings.Builder
@@ -426,7 +423,10 @@ func ConvertGeminiRequestToClaudeChecked(modelName string, inputRawJSON []byte, 
 
 		tools.ForEach(
 			func(_, tool gjson.Result) bool {
-				if funcDecls := tool.Get("functionDeclarations"); funcDecls.Exists() && funcDecls.IsArray() {
+				if funcDecls := translatorcommon.GeminiField(
+					tool, gjson.Result.IsArray,
+					"functionDeclarations", "function_declarations",
+				); funcDecls.IsArray() {
 					funcDecls.ForEach(
 						func(_, funcDecl gjson.Result) bool {
 							anthropicTool := []byte(
@@ -439,10 +439,16 @@ func ConvertGeminiRequestToClaudeChecked(modelName string, inputRawJSON []byte, 
 							if desc := funcDecl.Get("description"); desc.Exists() {
 								anthropicTool, _ = sjson.SetBytes(anthropicTool, "description", desc.String())
 							}
-							if params := funcDecl.Get("parameters"); params.Exists() {
+							if params := funcDecl.Get("parameters"); params.Exists() && params.Type != gjson.Null {
 								cleaned := normalizeClaudeToolSchema(params, true)
 								anthropicTool, _ = sjson.SetRawBytes(anthropicTool, "input_schema", cleaned)
-							} else if params = funcDecl.Get("parametersJsonSchema"); params.Exists() {
+							} else if params = translatorcommon.GeminiField(
+								funcDecl,
+								func(v gjson.Result) bool {
+									return v.Exists() &&
+										v.Type != gjson.Null
+								}, "parametersJsonSchema", "parameters_json_schema",
+							); params.Exists() {
 								cleaned := normalizeClaudeToolSchema(params, false)
 								anthropicTool, _ = sjson.SetRawBytes(anthropicTool, "input_schema", cleaned)
 							}
@@ -462,25 +468,26 @@ func ConvertGeminiRequestToClaudeChecked(modelName string, inputRawJSON []byte, 
 	}
 
 	// Tool config mapping from Gemini format to Claude Code format
-	toolConfig := root.Get("toolConfig")
-	if !toolConfig.Exists() {
-		toolConfig = root.Get("tool_config")
-	}
-	funcCalling := toolConfig.Get("functionCallingConfig")
-	if !funcCalling.Exists() {
-		funcCalling = toolConfig.Get("function_calling_config")
-	}
-	switch funcCalling.Get("mode").String() {
+	toolConfig := translatorcommon.GeminiField(root, gjson.Result.IsObject, "toolConfig", "tool_config")
+	funcCalling := translatorcommon.GeminiField(
+		toolConfig,
+		gjson.Result.IsObject,
+		"functionCallingConfig",
+		"function_calling_config",
+	)
+	switch strings.ToUpper(strings.TrimSpace(funcCalling.Get("mode").String())) {
 	case "AUTO":
 		out, _ = sjson.SetRawBytes(out, "tool_choice", []byte(`{"type":"auto"}`))
 	case "NONE":
 		out, _ = sjson.SetRawBytes(out, "tool_choice", []byte(`{"type":"none"}`))
 	case "ANY":
-		allowedNames := funcCalling.Get("allowedFunctionNames")
-		if !allowedNames.Exists() {
-			allowedNames = funcCalling.Get("allowed_function_names")
-		}
-		if names := allowedNames.Array(); allowedNames.IsArray() && len(names) == 1 {
+		allowedNames := translatorcommon.GeminiField(
+			funcCalling,
+			gjson.Result.IsArray,
+			"allowedFunctionNames",
+			"allowed_function_names",
+		)
+		if names := allowedNames.Array(); len(names) == 1 && names[0].Type == gjson.String && names[0].String() != "" {
 			choice := []byte(`{"type":"tool","name":""}`)
 			choice, _ = sjson.SetBytes(choice, "name", mapToolName(names[0].String()))
 			out, _ = sjson.SetRawBytes(out, "tool_choice", choice)

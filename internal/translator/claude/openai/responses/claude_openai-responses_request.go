@@ -350,6 +350,7 @@ func convertOpenAIResponsesRequestToClaudeChecked(
 		appendParts("user", contentPart)
 	} else if input.IsArray() {
 		inputItems := translatorcommon.NormalizeResponsesToolCallOutputs(input.Array())
+		lastUserTurn := reconcileResponsesWebSearchHistory(inputItems)
 		toolCallIDs := make(map[string]string)
 		usedToolCallIDs := make(map[string]struct{})
 		toolCallID := func(item gjson.Result) (string, bool) {
@@ -394,7 +395,7 @@ func convertOpenAIResponsesRequestToClaudeChecked(
 			}
 		}
 		emittedToolResults := make(map[string]struct{})
-		for _, item := range inputItems {
+		for index, item := range inputItems {
 			if isResponsesSystemLevelRole(item.Get("role").String()) {
 				continue
 			}
@@ -504,7 +505,7 @@ func convertOpenAIResponsesRequestToClaudeChecked(
 				}
 
 			case "web_search_call":
-				if blocks := convertResponsesWebSearchCallToClaudeBlocks(item); len(blocks) > 0 {
+				if blocks := convertResponsesWebSearchCallToClaudeBlocks(item, index > lastUserTurn); len(blocks) > 0 {
 					appendParts("assistant", blocks...)
 				}
 
@@ -682,12 +683,50 @@ func convertOpenAIResponsesRequestToClaudeChecked(
 		out, _ = sjson.SetRawBytes(out, "system", translatorcommon.JoinRawArray(systemBlocks))
 	}
 
+	toolChoice := root.Get("tool_choice")
+	allowedChoice := toolChoice.Get("type").String() == "allowed_tools"
+	allowedMode := ""
+	allowedNames := make(map[string]bool)
+	allowedTypes := make(map[string]bool)
+	if allowedChoice {
+		choice := toolChoice
+		if nested := choice.Get("allowed_tools"); nested.IsObject() {
+			choice = nested
+		}
+		allowedMode = strings.TrimSpace(choice.Get("mode").String())
+		switch allowedMode {
+		case "auto", "required", "any", "none":
+			if choice.Get("tools").IsArray() {
+				for _, spec := range choice.Get("tools").Array() {
+					kind := spec.Get("type").String()
+					switch kind {
+					case "function", "custom":
+						name, namespace := responsesChoiceName(spec)
+						declaration, err := toolIdentity.ResolveDeclaration(name, namespace)
+						if err == nil && string(declaration.Kind) == kind {
+							allowedNames[declaration.QualifiedName] = true
+						}
+					case "web_search", "tool_search":
+						allowedTypes[kind] = true
+					}
+				}
+			}
+		default:
+			allowedMode = "none"
+		}
+	}
+	searchAllowed := searchName != "" && (!allowedChoice || allowedTypes["tool_search"])
 	includedToolNames := map[string]struct{}{}
 	toolsJSON := []byte("[]")
 	var deferredTools [][]byte
 	for _, declaration := range toolIdentity.Declarations() {
 		if declaration.Kind == translatorcommon.ResponsesClientToolSearch {
-			toolsJSON, _ = sjson.SetRawBytes(toolsJSON, "-1", nativeToolSearchFromContext(ctx).declaration)
+			if searchAllowed {
+				toolsJSON, _ = sjson.SetRawBytes(toolsJSON, "-1", nativeToolSearchFromContext(ctx).declaration)
+			}
+			continue
+		}
+		if allowedChoice && !allowedNames[declaration.QualifiedName] {
 			continue
 		}
 		tJSON, ok := convertResponsesDeclarationToClaude(declaration)
@@ -696,7 +735,7 @@ func convertOpenAIResponsesRequestToClaudeChecked(
 		}
 		tJSON, _ = sjson.SetBytes(tJSON, "name", mapFunctionName(declaration.QualifiedName))
 		includedToolNames[declaration.QualifiedName] = struct{}{}
-		if declaration.FromToolSearch() {
+		if declaration.FromToolSearch() && searchAllowed {
 			tJSON, _ = sjson.DeleteBytes(tJSON, "cache_control")
 			tJSON, _ = sjson.SetBytes(tJSON, "defer_loading", true)
 			deferredTools = append(deferredTools, tJSON)
@@ -710,6 +749,9 @@ func convertOpenAIResponsesRequestToClaudeChecked(
 		}
 		for _, tool := range tools.Array() {
 			toolType := strings.TrimSpace(tool.Get("type").String())
+			if allowedChoice && !allowedTypes[toolType] {
+				continue
+			}
 			if toolType == "" || toolType == "function" || toolType == "custom" || toolType == "namespace" ||
 				(searchName != "" && toolType == "tool_search") {
 				continue
@@ -734,7 +776,7 @@ func convertOpenAIResponsesRequestToClaudeChecked(
 			}
 		}
 	}
-	if searchName != "" {
+	if searchAllowed {
 		anchor := []byte(
 			(`{"name":"","description":"Reserved deferred tool.","input_schema":{"type":"object","properties":{}}` +
 				`,"defer_loading":true}`),
@@ -750,48 +792,26 @@ func convertOpenAIResponsesRequestToClaudeChecked(
 		out, _ = sjson.SetRawBytes(out, "tools", toolsJSON)
 	}
 
-	toolChoice := root.Get("tool_choice")
-	if toolChoice.Exists() {
-		switch toolChoice.Type {
-		case gjson.String:
-			switch toolChoice.String() {
-			case "auto":
-				out, _ = sjson.SetRawBytes(out, "tool_choice", []byte(`{"type":"auto"}`))
-			case "none":
-				if searchName != "" {
-					out, _ = sjson.SetRawBytes(out, "tool_choice", []byte(`{"type":"none"}`))
-				}
-			case "required":
-				if len(includedToolNames) > 0 || searchName != "" {
-					out, _ = sjson.SetRawBytes(out, "tool_choice", []byte(`{"type":"any"}`))
-				}
+	if hasTools {
+		choiceType := toolChoice.Get("type").String()
+		if toolChoice.Type == gjson.String {
+			choiceType = toolChoice.String()
+		}
+		if allowedChoice {
+			choiceType = allowedMode
+		}
+		switch choiceType {
+		case "auto", "none":
+			out, _ = sjson.SetBytes(out, "tool_choice.type", choiceType)
+		case "required", "any":
+			out, _ = sjson.SetBytes(out, "tool_choice.type", "any")
+		case "function", "custom":
+			fn, namespace := responsesChoiceName(toolChoice)
+			fn = toolIdentity.ResolveName(fn, namespace)
+			if _, ok := includedToolNames[fn]; ok {
+				out, _ = sjson.SetRawBytes(out, "tool_choice", []byte(`{"type":"tool"}`))
+				out, _ = sjson.SetBytes(out, "tool_choice.name", mapFunctionName(fn))
 			}
-		case gjson.JSON:
-			choiceType := toolChoice.Get("type").String()
-			if choiceType == "function" || choiceType == "custom" {
-				fn := toolChoice.Get("function.name").String()
-				if fn == "" {
-					fn = toolChoice.Get("custom.name").String()
-				}
-				if fn == "" {
-					fn = toolChoice.Get("name").String()
-				}
-				namespace := toolChoice.Get("namespace").String()
-				if namespace == "" {
-					namespace = toolChoice.Get("function.namespace").String()
-				}
-				if namespace == "" {
-					namespace = toolChoice.Get("custom.namespace").String()
-				}
-				fn = toolIdentity.ResolveName(fn, namespace)
-				if _, ok := includedToolNames[fn]; ok {
-					toolChoiceJSON := []byte(`{"name":"","type":"tool"}`)
-					toolChoiceJSON, _ = sjson.SetBytes(toolChoiceJSON, "name", mapFunctionName(fn))
-					out, _ = sjson.SetRawBytes(out, "tool_choice", toolChoiceJSON)
-				}
-			}
-		default:
-
 		}
 	}
 
@@ -806,6 +826,20 @@ func convertOpenAIResponsesRequestToClaudeChecked(
 		return nil, err
 	}
 	return out, nil
+}
+
+func responsesChoiceName(choice gjson.Result) (name, namespace string) {
+	for _, path := range []string{"function.name", "custom.name", "name"} {
+		if name = choice.Get(path).String(); name != "" {
+			break
+		}
+	}
+	for _, path := range []string{"namespace", "function.namespace", "custom.namespace"} {
+		if namespace = choice.Get(path).String(); namespace != "" {
+			break
+		}
+	}
+	return name, namespace
 }
 
 func isResponsesSystemLevelRole(role string) bool {

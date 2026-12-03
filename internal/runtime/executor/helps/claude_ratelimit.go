@@ -72,6 +72,25 @@ func isClaudeOverageOnlyRejection(
 			)) {
 		return true
 	}
+	// A rejected model-specific window can omit the shared 5h headers entirely.
+	if unifiedStatus == "rejected" && status7dOI == "rejected" && status5h == "" &&
+		isClaudeRateLimitWindowAllowed(status7d) {
+		for name, values := range headers {
+			switch strings.ToLower(name) {
+			case "anthropic-ratelimit-unified-5h-status", "anthropic-ratelimit-unified-5h-utilization":
+				return false
+			case "anthropic-ratelimit-unified-7d-status":
+				if len(values) != 1 || !isClaudeRateLimitWindowAllowed(strings.ToLower(strings.TrimSpace(values[0]))) {
+					return false
+				}
+			case "anthropic-ratelimit-unified-7d_oi-status":
+				if len(values) != 1 || !strings.EqualFold(strings.TrimSpace(values[0]), "rejected") {
+					return false
+				}
+			}
+		}
+		return true
+	}
 	if unifiedStatus == "rejected" && status5h == "" && status7d == "" && strings.Contains(claim, "overage") {
 		util5h := strings.TrimSpace(getClaudeHeader(headers, "Anthropic-Ratelimit-Unified-5h-Utilization"))
 		util7d := strings.TrimSpace(getClaudeHeader(headers, "Anthropic-Ratelimit-Unified-7d-Utilization"))

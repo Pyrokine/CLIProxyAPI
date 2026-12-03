@@ -70,6 +70,13 @@ func dropUnsupportedClaudeAssistantPrefill(modelName string, messages [][]byte) 
 	if !strings.EqualFold(strings.TrimSpace(last.Get("role").String()), "assistant") {
 		return messages
 	}
+	parts := last.Get("content").Array()
+	for index, part := range parts {
+		if part.Get("type").String() == "server_tool_use" && part.Get("name").String() == claudeWebSearchToolName &&
+			(index+1 == len(parts) || parts[index+1].Get("type").String() != "web_search_tool_result") {
+			return messages
+		}
+	}
 	return messages[:len(messages)-1]
 }
 

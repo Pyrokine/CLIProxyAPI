@@ -240,13 +240,7 @@ func (h *CodeAPIHandler) Models() []map[string]any {
 	return modelRegistry.GetAvailableModels("claude")
 }
 
-// ClaudeMessages handles constant.Claude-compatible streaming chat completions.
-// This function implements a sophisticated client rotation and quota management system
-// to ensure high availability and optimal resource utilization across multiple backend clients.
-//
-// Parameters:
-//   - c: The Gin context for the request.
-func (h *CodeAPIHandler) ClaudeMessages(c *gin.Context) {
+func (h *CodeAPIHandler) readClaudeClientRequest(c *gin.Context) ([]byte, bool) {
 	// Extract raw JSON data from the incoming request
 	rawJSON, errorStatus, err := readClaudeRequestBody(c, claudeRequestBodyReadIdleTimeout)
 	if err != nil {
@@ -255,14 +249,27 @@ func (h *CodeAPIHandler) ClaudeMessages(c *gin.Context) {
 			message = "Request body timed out before it was fully received"
 		}
 		h.WriteErrorResponse(c, &handlers.ErrorMessage{StatusCode: errorStatus, Error: errors.New(message)})
-		return
+		return nil, false
 	}
 
-	rawJSON = resolveClaudeClientModelInBody(
+	return resolveClaudeClientModelInBody(
 		rawJSON,
 		h.Models(),
 		claudeModelListCloakingDisabled(h.ConfigSnapshot()),
-	)
+	), true
+}
+
+// ClaudeMessages handles constant.Claude-compatible streaming chat completions.
+// This function implements a sophisticated client rotation and quota management system
+// to ensure high availability and optimal resource utilization across multiple backend clients.
+//
+// Parameters:
+//   - c: The Gin context for the request.
+func (h *CodeAPIHandler) ClaudeMessages(c *gin.Context) {
+	rawJSON, ok := h.readClaudeClientRequest(c)
+	if !ok {
+		return
+	}
 
 	// Check if the client requested a streaming response.
 	streamResult := gjson.GetBytes(rawJSON, "stream")
@@ -280,22 +287,10 @@ func (h *CodeAPIHandler) ClaudeMessages(c *gin.Context) {
 // Parameters:
 //   - c: The Gin context for the request.
 func (h *CodeAPIHandler) ClaudeCountTokens(c *gin.Context) {
-	// Extract raw JSON data from the incoming request
-	rawJSON, errorStatus, err := readClaudeRequestBody(c, claudeRequestBodyReadIdleTimeout)
-	if err != nil {
-		message := fmt.Sprintf("Invalid request: %v", err)
-		if errorStatus == http.StatusRequestTimeout {
-			message = "Request body timed out before it was fully received"
-		}
-		h.WriteErrorResponse(c, &handlers.ErrorMessage{StatusCode: errorStatus, Error: errors.New(message)})
+	rawJSON, ok := h.readClaudeClientRequest(c)
+	if !ok {
 		return
 	}
-
-	rawJSON = resolveClaudeClientModelInBody(
-		rawJSON,
-		h.Models(),
-		claudeModelListCloakingDisabled(h.ConfigSnapshot()),
-	)
 
 	c.Header("Content-Type", "application/json")
 
@@ -607,6 +602,17 @@ func (h *CodeAPIHandler) forwardClaudeStream(
 	)
 }
 
+func writeClaudeStreamChunk(c *gin.Context, lifecycle *claudeStreamLifecycle, chunk []byte) error {
+	if len(chunk) == 0 || lifecycle.terminalSeen {
+		return nil
+	}
+	frames := lifecycle.observe(chunk, false)
+	if lifecycle.failure != nil {
+		handlers.MarkStreamRequestFailure(c, lifecycle.failure)
+	}
+	return handlers.WriteStreamBytes(c.Writer, frames)
+}
+
 func (h *CodeAPIHandler) forwardClaudeStreamWithLifecycle(
 	c *gin.Context,
 	flusher http.Flusher,
@@ -631,14 +637,7 @@ func (h *CodeAPIHandler) forwardClaudeStreamWithLifecycle(
 			},
 			DoneError: func() error { return finalWriteErr },
 			WriteChunkError: func(chunk []byte) error {
-				if len(chunk) == 0 || lifecycle.terminalSeen {
-					return nil
-				}
-				frames := lifecycle.observe(chunk, false)
-				if lifecycle.failure != nil {
-					handlers.MarkStreamRequestFailure(c, lifecycle.failure)
-				}
-				return handlers.WriteStreamBytes(c.Writer, frames)
+				return writeClaudeStreamChunk(c, lifecycle, chunk)
 			},
 			WriteKeepAlive: func() handlers.KeepAliveWriteResult {
 				if lifecycle.terminalSeen {
@@ -693,14 +692,7 @@ func (h *CodeAPIHandler) forwardClaudeStreamChunksWithLifecycle(
 				return lifecycle.terminalSeen
 			},
 			WriteChunk: func(chunk []byte) error {
-				if len(chunk) == 0 || lifecycle.terminalSeen {
-					return nil
-				}
-				frames := lifecycle.observe(chunk, false)
-				if lifecycle.failure != nil {
-					handlers.MarkStreamRequestFailure(c, lifecycle.failure)
-				}
-				return handlers.WriteStreamBytes(c.Writer, frames)
+				return writeClaudeStreamChunk(c, lifecycle, chunk)
 			},
 			WriteKeepAlive: func() handlers.KeepAliveWriteResult {
 				if lifecycle.terminalSeen {

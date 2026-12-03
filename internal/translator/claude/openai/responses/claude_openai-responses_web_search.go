@@ -70,7 +70,57 @@ func buildResponsesWebSearchCallItem(claudeToolUseID, query string, results []by
 	return item
 }
 
-func convertResponsesWebSearchCallToClaudeBlocks(item gjson.Result) [][]byte {
+func responsesWebSearchAwaitsResult(item gjson.Result) bool {
+	switch strings.ToLower(strings.TrimSpace(item.Get("status").String())) {
+	case "in_progress", "incomplete":
+		results := item.Get("results")
+		return !results.IsArray() && !results.IsObject()
+	default:
+		return false
+	}
+}
+
+// A continuation replaces a pending snapshot with the same ID until a new user turn.
+func reconcileResponsesWebSearchHistory(items []gjson.Result) int {
+	lastUserTurn := -1
+	var pending map[string]int
+	for index, item := range items {
+		switch item.Get("type").String() {
+		case "web_search_call":
+			id := strings.TrimSpace(item.Get("id").String())
+			if id == "" {
+				continue
+			}
+			if previous, exists := pending[id]; exists {
+				query := responsesWebSearchCallQuery(items[previous])
+				if query != "" && responsesWebSearchCallQuery(item) == "" {
+					raw, err := sjson.Set(item.Raw, "action.query", query)
+					if err == nil {
+						items[index] = gjson.Parse(raw)
+					}
+				}
+				items[previous] = gjson.Result{}
+			}
+			if responsesWebSearchAwaitsResult(item) {
+				if pending == nil {
+					pending = make(map[string]int)
+				}
+				pending[id] = index
+			} else {
+				delete(pending, id)
+			}
+		case "message", "":
+			if role := item.Get("role").String(); role != "assistant" && !isResponsesSystemLevelRole(role) &&
+				(role != "" || item.Get("type").String() == "message") {
+				lastUserTurn = index
+				clear(pending)
+			}
+		}
+	}
+	return lastUserTurn
+}
+
+func convertResponsesWebSearchCallToClaudeBlocks(item gjson.Result, openTurn bool) [][]byte {
 	toolUseID := claudeWebSearchToolUseID(strings.TrimSpace(item.Get("id").String()))
 	if toolUseID == "" {
 		return nil
@@ -83,6 +133,9 @@ func convertResponsesWebSearchCallToClaudeBlocks(item gjson.Result) [][]byte {
 		toolUse, _ = sjson.SetBytes(toolUse, "input.query", query)
 	}
 
+	if openTurn && responsesWebSearchAwaitsResult(item) {
+		return [][]byte{toolUse}
+	}
 	result := []byte(`{"type":"web_search_tool_result","tool_use_id":"","content":[]}`)
 	result, _ = sjson.SetBytes(result, "tool_use_id", toolUseID)
 	if content := responsesWebSearchResultsToClaude(item.Get("results")); len(content) > 0 {

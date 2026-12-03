@@ -520,12 +520,18 @@ func (st *claudeToResponsesState) finalizeFuncItem(
 func (st *claudeToResponsesState) startWebSearch(
 	blockIndex int,
 	toolUseID string,
-) *claudeResponsesWebSearchItem {
+	nextSeq func() int,
+) (*claudeResponsesWebSearchItem, []byte) {
 	item := &claudeResponsesWebSearchItem{ToolUseID: toolUseID, OutputIndex: st.allocateOutputIndex()}
 	st.WebSearchByBlock[blockIndex] = item
 	st.WebSearchByToolID[toolUseID] = item
 	st.WebSearchItems = append(st.WebSearchItems, item)
-	return item
+	added := []byte(`{"type":"response.output_item.added","sequence_number":0,"output_index":0,"item":{}}`)
+	added, _ = sjson.SetBytes(added, "sequence_number", nextSeq())
+	added, _ = sjson.SetBytes(added, "output_index", item.OutputIndex)
+	item.Status = "in_progress"
+	added, _ = sjson.SetRawBytes(added, "item", item.render())
+	return item, emitEvent("response.output_item.added", added)
 }
 
 func (st *claudeToResponsesState) finalizeWebSearch(
@@ -545,7 +551,7 @@ func (st *claudeToResponsesState) finalizeWebSearch(
 	return [][]byte{emitEvent("response.output_item.done", done)}
 }
 
-func (st *claudeToResponsesState) finalizeAssistantMessage(nextSeq func() int) [][]byte {
+func (st *claudeToResponsesState) finalizeAssistantMessage(status string, nextSeq func() int) [][]byte {
 	if !st.MessageOpen {
 		return nil
 	}
@@ -576,7 +582,6 @@ func (st *claudeToResponsesState) finalizeAssistantMessage(nextSeq func() int) [
 	final, _ = sjson.SetBytes(final, "sequence_number", nextSeq())
 	final, _ = sjson.SetBytes(final, "output_index", outputIndex)
 	final, _ = sjson.SetBytes(final, "item.id", st.CurrentMsgID)
-	_, status, _ := claudeResponsesTerminalState(st.StopReason)
 	final, _ = sjson.SetBytes(final, "item.status", status)
 	final, _ = sjson.SetBytes(final, "item.content.0.text", fullText)
 	if len(st.MessageAnnotations) > 0 {
@@ -737,7 +742,8 @@ func convertClaudeResponseToOpenAIResponses(
 		idx := int(root.Get("index").Int())
 		typ := cb.Get("type").String()
 		if typ != "text" {
-			out = append(out, st.finalizeAssistantMessage(nextSeq)...)
+			_, status, _ := claudeResponsesTerminalState(st.StopReason)
+			out = append(out, st.finalizeAssistantMessage(status, nextSeq)...)
 		}
 		if st.ReasoningStopped {
 			out = append(out, st.finalizeReasoningItem("completed", nextSeq)...)
@@ -825,21 +831,22 @@ func convertClaudeResponseToOpenAIResponses(
 			out = append(out, st.emitFuncArgs(call, false, nextSeq)...)
 		case "server_tool_use":
 			if cb.Get("name").String() == claudeWebSearchToolName {
-				item := st.startWebSearch(idx, cb.Get("id").String())
+				item, added := st.startWebSearch(idx, cb.Get("id").String(), nextSeq)
 				if input := cb.Get("input"); input.IsObject() && claudeWebSearchQuery(input.Raw) != "" {
 					item.InputBuf.WriteString(input.Raw)
 				}
-				added := []byte((`{"type":"response.output_item.added","sequence_number":0,"output_index":0,"` +
-					`item":{"id":"","type":"web_search_call","status":"in_progress","action":{"type":"search"` +
-					`,"query":""}}}`))
-				added, _ = sjson.SetBytes(added, "sequence_number", nextSeq())
-				added, _ = sjson.SetBytes(added, "output_index", item.OutputIndex)
-				added, _ = sjson.SetBytes(added, "item.id", responsesWebSearchCallID(item.ToolUseID))
-				out = append(out, emitEvent("response.output_item.added", added))
+				out = append(out, added)
 			}
 		case "web_search_tool_result":
-			if item := st.WebSearchByToolID[cb.Get("tool_use_id").String()]; item != nil {
-				item.Results = claudeWebSearchResultsToResponses(cb.Get("content"))
+			toolUseID := cb.Get("tool_use_id").String()
+			results := claudeWebSearchResultsToResponses(cb.Get("content"))
+			if item := st.WebSearchByToolID[toolUseID]; item != nil {
+				item.Results = results
+			} else if toolUseID != "" && len(results) > 0 {
+				// A resumed search can return its result without repeating the call block.
+				item, added := st.startWebSearch(idx, toolUseID, nextSeq)
+				item.Results = results
+				out = append(out, added)
 			}
 		case "thinking", "redacted_thinking":
 			st.ReasoningActive = true
@@ -935,18 +942,40 @@ func convertClaudeResponseToOpenAIResponses(
 		if st.Fallbacks.Usage(usage, "") {
 			out = append(out, st.inProgress("", nextSeq()))
 		}
-	case "message_stop":
+	case "message_stop", "error":
 		event, status, details := claudeResponsesTerminalState(st.StopReason)
-		out = append(out, st.finalizeAssistantMessage(nextSeq)...)
-		out = append(out, st.finalizeReasoningItem(status, nextSeq)...)
+		itemStatus := status
+		upstreamFailure := root.Get("type").String() == "error"
+		if upstreamFailure {
+			event, status, details = "response.failed", "failed", nil
+			itemStatus = "incomplete"
+		}
+		out = append(out, st.finalizeAssistantMessage(itemStatus, nextSeq)...)
+		out = append(out, st.finalizeReasoningItem(itemStatus, nextSeq)...)
 		for _, index := range st.toolCallIndices() {
-			out = append(out, st.finalizeFuncItem(st.ToolCalls[index], status, nextSeq)...)
+			call := st.ToolCalls[index]
+			toolStatus := itemStatus
+			if upstreamFailure && !call.Done {
+				if !call.Stopped {
+					// Keep the partial tool item without emitting an arguments-complete event.
+					call.Status = "incomplete"
+					continue
+				}
+				toolStatus = "completed"
+			}
+			out = append(out, st.finalizeFuncItem(call, toolStatus, nextSeq)...)
 			if st.err != nil {
 				return out
 			}
 		}
 		for _, item := range st.WebSearchItems {
-			out = append(out, st.finalizeWebSearch(item, status, nextSeq)...)
+			searchStatus := itemStatus
+			if len(item.Results) > 0 {
+				searchStatus = "completed"
+			} else if !upstreamFailure && strings.EqualFold(strings.TrimSpace(st.StopReason), "tool_use") {
+				searchStatus = "in_progress"
+			}
+			out = append(out, st.finalizeWebSearch(item, searchStatus, nextSeq)...)
 		}
 		completed := []byte((`{"type":"response.completed","sequence_number":0,"response":{"id":"","` +
 			`object":"response","created_at":0,"status":"completed","background":fa` +
@@ -956,6 +985,21 @@ func convertClaudeResponseToOpenAIResponses(
 		completed, _ = sjson.SetBytes(completed, "response.id", st.ResponseID)
 		completed, _ = sjson.SetBytes(completed, "response.created_at", st.CreatedAt)
 		completed, _ = sjson.SetBytes(completed, "response.status", status)
+		if upstreamFailure {
+			code := strings.TrimSpace(root.Get("error.type").String())
+			if code == "" {
+				code = "server_error"
+			}
+			message := root.Get("error.message").String()
+			if strings.TrimSpace(message) == "" {
+				message = "upstream response failed"
+			}
+			completed, _ = sjson.SetBytes(
+				completed,
+				"response.error",
+				map[string]string{"code": code, "message": message},
+			)
+		}
 		if len(details) > 0 {
 			completed, _ = sjson.SetRawBytes(completed, "response.incomplete_details", details)
 		}
@@ -1094,6 +1138,8 @@ func convertClaudeResponseToOpenAIResponsesNonStream(
 			delta, _ = sjson.SetRawBytes(delta, "usage", []byte(usage.Raw))
 		}
 		feed(append([]byte("data: "), delta...))
+	} else if gjson.ValidBytes(rawJSON) && native.Get("type").String() == "error" {
+		feed(append([]byte("data: "), rawJSON...))
 	} else {
 		scanner := bufio.NewScanner(bytes.NewReader(rawJSON))
 		scanner.Buffer(make([]byte, 64*1024), 52_428_800)

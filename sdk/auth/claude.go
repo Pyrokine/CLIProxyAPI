@@ -94,13 +94,13 @@ func (a *ClaudeAuthenticator) Login(ctx context.Context, cfg *config.Config, opt
 	openBrowserForAuth("Claude", authURL, callbackPort, opts.NoBrowser)
 	fmt.Println("Waiting for Claude authentication callback...")
 
-	result, manualDescription, err := waitForOAuthCallback(oauthServer, "Claude", opts.Prompt)
+	result, err := waitForOAuthCallback(ctx, oauthServer, opts.Prompt)
 	if err != nil {
 		return nil, err
 	}
 
 	if result.Error != "" {
-		return nil, oauthcommon.NewOAuthError(result.Error, manualDescription, http.StatusBadRequest)
+		return nil, oauthcommon.NewOAuthError(result.Error, result.ErrorDescription, http.StatusBadRequest)
 	}
 
 	if result.State != state {

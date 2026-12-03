@@ -640,42 +640,7 @@ func TestApplyClaudeHeaders_AdvisorToolBetaPreservedWhenRequested(t *testing.T) 
 			t.Fatalf("stream=%v: Anthropic-Beta = %q, want advisor-tool-2026-03-01 preserved", stream, got)
 		}
 
-		parts := strings.Split(got, ",")
-		advIdx := -1
-		midIdx := -1
-		toolIdx := -1
-		for i, part := range parts {
-			switch strings.TrimSpace(part) {
-			case "advisor-tool-2026-03-01":
-				advIdx = i
-			case "mid-conversation-system-2026-04-07":
-				midIdx = i
-			case "advanced-tool-use-2025-11-20":
-				toolIdx = i
-			}
-		}
-
-		if advIdx == -1 {
-			t.Fatalf("stream=%v: advisor-tool-2026-03-01 missing from %q", stream, got)
-		}
-		if midIdx != -1 && advIdx < midIdx {
-			t.Fatalf(
-				"stream=%v: advisor-tool at %d should follow mid-conversation-system at %d in %q",
-				stream,
-				advIdx,
-				midIdx,
-				got,
-			)
-		}
-		if toolIdx != -1 && advIdx > toolIdx {
-			t.Fatalf(
-				"stream=%v: advisor-tool at %d should precede advanced-tool-use at %d in %q",
-				stream,
-				advIdx,
-				toolIdx,
-				got,
-			)
-		}
+		assertClaudeAdvisorBetaOrder(t, got, stream)
 	}
 }
 
@@ -707,42 +672,7 @@ func TestApplyClaudeHeaders_AdvisorToolBetaInjectedWhenBodyHasTool_ConfirmedClie
 			)
 		}
 
-		parts := strings.Split(got, ",")
-		advIdx := -1
-		midIdx := -1
-		toolIdx := -1
-		for i, part := range parts {
-			switch strings.TrimSpace(part) {
-			case "advisor-tool-2026-03-01":
-				advIdx = i
-			case "mid-conversation-system-2026-04-07":
-				midIdx = i
-			case "advanced-tool-use-2025-11-20":
-				toolIdx = i
-			}
-		}
-
-		if advIdx == -1 {
-			t.Fatalf("stream=%v: advisor-tool-2026-03-01 missing from %q", stream, got)
-		}
-		if midIdx != -1 && advIdx < midIdx {
-			t.Fatalf(
-				"stream=%v: advisor-tool at %d should follow mid-conversation-system at %d in %q",
-				stream,
-				advIdx,
-				midIdx,
-				got,
-			)
-		}
-		if toolIdx != -1 && advIdx > toolIdx {
-			t.Fatalf(
-				"stream=%v: advisor-tool at %d should precede advanced-tool-use at %d in %q",
-				stream,
-				advIdx,
-				toolIdx,
-				got,
-			)
-		}
+		assertClaudeAdvisorBetaOrder(t, got, stream)
 	}
 }
 
@@ -774,29 +704,47 @@ func TestApplyClaudeHeaders_AdvisorToolBetaInjectedWhenBodyHasTool_APIKeyPassthr
 			)
 		}
 
-		parts := strings.Split(got, ",")
-		advIdx := -1
-		midIdx := -1
-		toolIdx := -1
-		for i, part := range parts {
-			switch strings.TrimSpace(part) {
-			case "advisor-tool-2026-03-01":
-				advIdx = i
-			case "mid-conversation-system-2026-04-07":
-				midIdx = i
-			case "advanced-tool-use-2025-11-20":
-				toolIdx = i
-			}
+		assertClaudeAdvisorBetaOrder(t, got, stream)
+	}
+}
+
+func assertClaudeAdvisorBetaOrder(t *testing.T, got string, stream bool) {
+	t.Helper()
+	parts := strings.Split(got, ",")
+	advIdx := -1
+	midIdx := -1
+	toolIdx := -1
+	for i, part := range parts {
+		switch strings.TrimSpace(part) {
+		case "advisor-tool-2026-03-01":
+			advIdx = i
+		case "mid-conversation-system-2026-04-07":
+			midIdx = i
+		case "advanced-tool-use-2025-11-20":
+			toolIdx = i
 		}
-		if advIdx == -1 || (midIdx != -1 && advIdx < midIdx) || (toolIdx != -1 && advIdx > toolIdx) {
-			t.Fatalf(
-				"stream=%v: Anthropic-Beta = %q, want advisor-tool-2026-03-01 between "+
-					"mid-conversation-system and "+
-					"advanced-tool-use",
-				stream,
-				got,
-			)
-		}
+	}
+
+	if advIdx == -1 {
+		t.Fatalf("stream=%v: advisor-tool-2026-03-01 missing from %q", stream, got)
+	}
+	if midIdx != -1 && advIdx < midIdx {
+		t.Fatalf(
+			"stream=%v: advisor-tool at %d should follow mid-conversation-system at %d in %q",
+			stream,
+			advIdx,
+			midIdx,
+			got,
+		)
+	}
+	if toolIdx != -1 && advIdx > toolIdx {
+		t.Fatalf(
+			"stream=%v: advisor-tool at %d should precede advanced-tool-use at %d in %q",
+			stream,
+			advIdx,
+			toolIdx,
+			got,
+		)
 	}
 }
 
