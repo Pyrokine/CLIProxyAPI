@@ -379,13 +379,13 @@ func (d *retryContractHomeDispatcher) Excluded() [][]string {
 type retryContractHomeExecutor struct {
 	mu               sync.Mutex
 	calls            []string
-	failAll          bool
 	failure          error
 	failures         map[string]error
 	internalFailures map[string]bool
-	streamBootstrap  bool
 	streamHeaders    http.Header
 	refreshCalls     atomic.Int32
+	failAll          bool
+	streamBootstrap  bool
 }
 
 func (*retryContractHomeExecutor) Identifier() string { return "home-retry-contract" }

@@ -230,6 +230,58 @@ func (m *Manager) RefreshHomeSelectionAfterUnauthorized(
 	return current, false, nil
 }
 
+func homeDispatchSelectionError(
+	ctx context.Context, metadata map[string]any, routeModel string,
+	attemptOrdinal, previousAttempt int, lastErr, errSelection error,
+) error {
+	returnedErr := errSelection
+	if shouldReturnLastErrorOnPickFailure(
+		true, lastErr, errSelection,
+	) || (lastErr != nil && isHomeCooldownError(errSelection)) {
+		returnedErr = lastErr
+		if state := retryRoundFromContext(ctx); state != nil && state.hasHomeWait {
+			returnedErr = &homeDispatchRetryAfterError{cause: lastErr, retryAfter: state.homeWait}
+		}
+	}
+	resultCode, httpStatus, retryAfterMS := routeTraceError(metadata, returnedErr, "home_dispatch_failed")
+	publishRouteTraceEvent(
+		metadata, cliproxyexecutor.RouteTraceEvent{
+			Attempt:         attemptOrdinal,
+			PreviousAttempt: previousAttempt,
+			Provider:        "home",
+			Model:           routeModel,
+			Action:          "route.selection_failed",
+			Reason:          "home_dispatch_failed",
+			ResultCode:      resultCode,
+			HTTPStatus:      httpStatus,
+			RetryAfterMS:    retryAfterMS,
+		},
+	)
+	return returnedErr
+}
+
+func (m *Manager) recordHomePrepareFailure(
+	attemptCtx context.Context, auth *Auth, provider, routeModel string, errPrepare error,
+	metadata map[string]any, attemptOpts cliproxyexecutor.Options, countTokens bool,
+) Result {
+	result := executionResult(
+		auth, provider, routeModel, errPrepare, cliproxyexecutor.DispatchPhaseNotSent,
+	)
+	result.Options = cloneExecutorOptions(attemptOpts)
+	m.recordHomeExecutionResult(attemptCtx, result, countTokens)
+	resultCode, httpStatus, retryAfterMS := routeTraceError(metadata, errPrepare, "prepare_failed")
+	recordedEvent := cliproxyexecutor.RouteTraceEvent{
+		Provider:     provider,
+		Model:        routeModel,
+		Action:       "result.recorded",
+		ResultCode:   resultCode,
+		HTTPStatus:   httpStatus,
+		RetryAfterMS: retryAfterMS,
+	}
+	publishResultRouteTraceEvent(attemptOpts, auth, recordedEvent, result)
+	return result
+}
+
 func (m *Manager) executeHome(
 	ctx context.Context,
 	providers []string,
@@ -259,30 +311,9 @@ func (m *Manager) executeHome(
 		attemptOpts := withHomeAuthCount(withRouteTraceAttempt(opts, attemptOrdinal, previousAttempt), count)
 		selection, errSelection := m.selectHomeAuthForExecution(ctx, routeModel, attemptOpts)
 		if errSelection != nil {
-			returnedErr := errSelection
-			if shouldReturnLastErrorOnPickFailure(
-				true, lastErr, errSelection,
-			) || (lastErr != nil && isHomeCooldownError(errSelection)) {
-				returnedErr = lastErr
-				if state := retryRoundFromContext(ctx); state != nil && state.hasHomeWait {
-					returnedErr = &homeDispatchRetryAfterError{cause: lastErr, retryAfter: state.homeWait}
-				}
-			}
-			resultCode, httpStatus, retryAfterMS := routeTraceError(opts.Metadata, returnedErr, "home_dispatch_failed")
-			publishRouteTraceEvent(
-				opts.Metadata, cliproxyexecutor.RouteTraceEvent{
-					Attempt:         attemptOrdinal,
-					PreviousAttempt: previousAttempt,
-					Provider:        "home",
-					Model:           routeModel,
-					Action:          "route.selection_failed",
-					Reason:          "home_dispatch_failed",
-					ResultCode:      resultCode,
-					HTTPStatus:      httpStatus,
-					RetryAfterMS:    retryAfterMS,
-				},
+			return cliproxyexecutor.Response{}, homeDispatchSelectionError(
+				ctx, opts.Metadata, routeModel, attemptOrdinal, previousAttempt, lastErr, errSelection,
 			)
-			return cliproxyexecutor.Response{}, returnedErr
 		}
 		if errProvider := validateHomeExecutionProvider(selection, providers); errProvider != nil {
 			return cliproxyexecutor.Response{}, errProvider
@@ -358,22 +389,9 @@ func (m *Manager) executeHome(
 				selection.End("request_intercepted")
 				return cliproxyexecutor.Response{}, errPrepare
 			}
-			result := executionResult(
-				auth, selection.Provider, routeModel, errPrepare, cliproxyexecutor.DispatchPhaseNotSent,
+			result := m.recordHomePrepareFailure(
+				attemptCtx, auth, selection.Provider, routeModel, errPrepare, opts.Metadata, attemptOpts, countTokens,
 			)
-			result.Options = cloneExecutorOptions(attemptOpts)
-			m.recordHomeExecutionResult(attemptCtx, result, countTokens)
-			resultCode, httpStatus, retryAfterMS := routeTraceError(opts.Metadata, errPrepare, "prepare_failed")
-			recordedEvent := cliproxyexecutor.RouteTraceEvent{
-				Provider:     selection.Provider,
-				Model:        routeModel,
-				Action:       "result.recorded",
-				ResultCode:   resultCode,
-				HTTPStatus:   httpStatus,
-				RetryAfterMS: retryAfterMS,
-			}
-			applyDispositionToRouteTrace(&recordedEvent, result.Disposition, result.StateGeneration)
-			publishAuthRouteTraceEvent(attemptOpts, auth, recordedEvent)
 			lastErr = errPrepare
 			retryRoundFromContext(ctx).observeHomeAttempt(errPrepare)
 			if !retryDirectiveAllowsRedispatch(result.Disposition) {
@@ -669,30 +687,9 @@ func (m *Manager) executeHomeStream(
 		attemptOpts := withHomeAuthCount(withRouteTraceAttempt(opts, attemptOrdinal, previousAttempt), count)
 		selection, errSelection := m.selectHomeAuthForExecution(ctx, routeModel, attemptOpts)
 		if errSelection != nil {
-			returnedErr := errSelection
-			if shouldReturnLastErrorOnPickFailure(
-				true, lastErr, errSelection,
-			) || (lastErr != nil && isHomeCooldownError(errSelection)) {
-				returnedErr = lastErr
-				if state := retryRoundFromContext(ctx); state != nil && state.hasHomeWait {
-					returnedErr = &homeDispatchRetryAfterError{cause: lastErr, retryAfter: state.homeWait}
-				}
-			}
-			resultCode, httpStatus, retryAfterMS := routeTraceError(opts.Metadata, returnedErr, "home_dispatch_failed")
-			publishRouteTraceEvent(
-				opts.Metadata, cliproxyexecutor.RouteTraceEvent{
-					Attempt:         attemptOrdinal,
-					PreviousAttempt: previousAttempt,
-					Provider:        "home",
-					Model:           routeModel,
-					Action:          "route.selection_failed",
-					Reason:          "home_dispatch_failed",
-					ResultCode:      resultCode,
-					HTTPStatus:      httpStatus,
-					RetryAfterMS:    retryAfterMS,
-				},
+			return nil, homeDispatchSelectionError(
+				ctx, opts.Metadata, routeModel, attemptOrdinal, previousAttempt, lastErr, errSelection,
 			)
-			return nil, returnedErr
 		}
 		if errProvider := validateHomeExecutionProvider(selection, providers); errProvider != nil {
 			return nil, errProvider
@@ -768,22 +765,9 @@ func (m *Manager) executeHomeStream(
 				selection.End("request_intercepted")
 				return nil, errPrepare
 			}
-			result := executionResult(
-				auth, selection.Provider, routeModel, errPrepare, cliproxyexecutor.DispatchPhaseNotSent,
+			result := m.recordHomePrepareFailure(
+				attemptCtx, auth, selection.Provider, routeModel, errPrepare, opts.Metadata, attemptOpts, false,
 			)
-			result.Options = cloneExecutorOptions(attemptOpts)
-			m.recordHomeExecutionResult(attemptCtx, result, false)
-			resultCode, httpStatus, retryAfterMS := routeTraceError(opts.Metadata, errPrepare, "prepare_failed")
-			recordedEvent := cliproxyexecutor.RouteTraceEvent{
-				Provider:     selection.Provider,
-				Model:        routeModel,
-				Action:       "result.recorded",
-				ResultCode:   resultCode,
-				HTTPStatus:   httpStatus,
-				RetryAfterMS: retryAfterMS,
-			}
-			applyDispositionToRouteTrace(&recordedEvent, result.Disposition, result.StateGeneration)
-			publishAuthRouteTraceEvent(attemptOpts, auth, recordedEvent)
 			lastErr = errPrepare
 			retryRoundFromContext(ctx).observeHomeAttempt(errPrepare)
 			if !retryDirectiveAllowsRedispatch(result.Disposition) {

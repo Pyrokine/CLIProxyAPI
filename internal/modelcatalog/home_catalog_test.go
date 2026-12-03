@@ -8,6 +8,24 @@ import (
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/registry"
 )
 
+func TestDecodeHomeCatalogAcceptsOnlyExplicitEmptyCatalogs(t *testing.T) {
+	for _, raw := range []string{`{}`, `{"claude":[],"codex-pro":[]}`} {
+		catalog, err := modelcatalog.DecodeHomeCatalog([]byte(raw))
+		if err != nil || catalog == nil || len(catalog.Routes()) != 0 {
+			t.Fatalf("DecodeHomeCatalog(%q) = %v, %v; want empty catalog", raw, catalog, err)
+		}
+	}
+	for _, raw := range []string{
+		"", `null`, `[]`, `{bad}`, `{"claude":null}`, `{"claude":[{}]}`, `{"unexpected":true}`,
+		`{"error":null}`, `{"error":{},"claude":[]}`, `{"error":[],"claude":[{"id":"fixture"}]}`,
+		`{"error":[{"id":"not-a-model"}]}`,
+	} {
+		if _, err := modelcatalog.DecodeHomeCatalog([]byte(raw)); err == nil {
+			t.Errorf("DecodeHomeCatalog(%q) accepted malformed or error payload", raw)
+		}
+	}
+}
+
 func TestDecodeHomeCatalogRejectsTrailingJSON(t *testing.T) {
 	if _, err := modelcatalog.DecodeHomeCatalog([]byte(`{"codex":[{"id":"m"}]} {}`)); err == nil {
 		t.Fatal("DecodeHomeCatalog() error = nil, want trailing JSON rejected")

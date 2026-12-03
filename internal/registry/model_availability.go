@@ -1,6 +1,7 @@
 package registry
 
 import (
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -40,7 +41,7 @@ type ModelAvailabilityClient struct {
 
 type modelAvailabilityState struct {
 	availability       ModelAvailability
-	registration       *modelRegistration
+	modelIDs           []string
 	configuredProvider map[string]int
 	availableProvider  map[string]int
 }
@@ -62,40 +63,45 @@ func (r *ModelRegistry) GetModelAvailabilitySnapshot() []ModelAvailability {
 		if key == "" {
 			continue
 		}
-		states[key] = &modelAvailabilityState{
-			availability:       ModelAvailability{ModelID: modelID},
-			registration:       registration,
-			configuredProvider: make(map[string]int),
-			availableProvider:  make(map[string]int),
+		state := states[key]
+		if state == nil {
+			state = &modelAvailabilityState{
+				configuredProvider: make(map[string]int),
+				availableProvider:  make(map[string]int),
+			}
+			states[key] = state
 		}
+		state.modelIDs = append(state.modelIDs, modelID)
 	}
 
 	now := time.Now()
 	for clientID, modelIDs := range r.clientModels {
 		provider := strings.ToLower(strings.TrimSpace(r.clientProviders[clientID]))
-		seen := make(map[string]struct{}, len(modelIDs))
+		best := make(map[string]ModelAvailabilityClient, len(modelIDs))
 		for _, modelID := range modelIDs {
 			key := modelAvailabilityKey(modelID)
-			state := states[key]
 			registration := r.models[modelID]
-			if state == nil || registration == nil {
+			if states[key] == nil || registration == nil {
 				continue
 			}
-			if _, exists := seen[key]; exists {
+			status := registration.clientState(clientID, now)
+			// Any available registration keeps the credential available for this normalized model.
+			if current, exists := best[key]; exists && current.State >= status {
 				continue
 			}
-			seen[key] = struct{}{}
+			client := ModelAvailabilityClient{ID: clientID, Provider: provider, State: status}
+			if info := r.clientModelInfos[clientID][modelID]; info != nil {
+				client.CatalogName = info.CatalogName
+			}
+			best[key] = client
+		}
 
+		for key, client := range best {
+			state := states[key]
 			state.availability.ConfiguredClients++
 			if provider != "" {
 				state.configuredProvider[provider]++
 			}
-
-			client := ModelAvailabilityClient{ID: clientID, Provider: provider}
-			if info := r.clientModelInfos[clientID][modelID]; info != nil {
-				client.CatalogName = info.CatalogName
-			}
-			client.State = registration.clientState(clientID, now)
 			switch client.State {
 			case ModelClientSuspended:
 				state.availability.SuspendedClients++
@@ -112,7 +118,7 @@ func (r *ModelRegistry) GetModelAvailabilitySnapshot() []ModelAvailability {
 	}
 
 	result := make([]ModelAvailability, 0, len(states))
-	for _, state := range states {
+	for key, state := range states {
 		availability := state.availability
 		availability.ConfiguredProviders = sortedProvidersByCount(state.configuredProvider)
 		availability.AvailableProviders = sortedProvidersByCount(state.availableProvider)
@@ -121,11 +127,26 @@ func (r *ModelRegistry) GetModelAvailabilitySnapshot() []ModelAvailability {
 		} else if len(availability.ConfiguredProviders) > 0 {
 			availability.PreferredProvider = availability.ConfiguredProviders[0]
 		}
-		if info := state.registration.InfoByProvider[availability.PreferredProvider]; info != nil {
-			availability.Info = cloneModelInfo(info)
-		} else {
-			availability.Info = cloneModelInfo(state.registration.Info)
+
+		// Prefer the exact canonical ID for the name, even when its metadata comes from another registration.
+		slices.Sort(state.modelIDs)
+		availability.ModelID = state.modelIDs[0]
+		if slices.Contains(state.modelIDs, key) {
+			availability.ModelID = key
 		}
+		primary := r.models[availability.ModelID]
+		info := primary.InfoByProvider[availability.PreferredProvider]
+		if info == nil {
+			for _, modelID := range state.modelIDs {
+				if info = r.models[modelID].InfoByProvider[availability.PreferredProvider]; info != nil {
+					break
+				}
+			}
+		}
+		if info == nil {
+			info = primary.Info
+		}
+		availability.Info = cloneModelInfo(info)
 		result = append(result, availability)
 	}
 	sort.Slice(

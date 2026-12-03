@@ -45,8 +45,8 @@ func DecodeHomeCatalog(raw []byte) (*HomeCatalog, error) {
 		}
 		return nil, fmt.Errorf("parse home models payload: %w", err)
 	}
-	if len(sections) == 0 {
-		return nil, fmt.Errorf("home models payload has no sections")
+	if sections == nil {
+		return nil, fmt.Errorf("home models payload is not an object")
 	}
 
 	sectionNames := make([]string, 0, len(sections))
@@ -56,9 +56,18 @@ func DecodeHomeCatalog(raw []byte) (*HomeCatalog, error) {
 	sort.Strings(sectionNames)
 
 	routes := make([]HomeModelRoute, 0, 256)
+	hasModelRecords := false
 	for _, section := range sectionNames {
 		provider := homeRouteProvider(section)
-		for _, rawModel := range sections[section] {
+		if provider == "error" {
+			return nil, fmt.Errorf("home models payload contains an error envelope")
+		}
+		models := sections[section]
+		if models == nil {
+			return nil, fmt.Errorf("home models section %q is null", section)
+		}
+		hasModelRecords = hasModelRecords || len(models) > 0
+		for _, rawModel := range models {
 			route, ok, err := buildHomeModelRoute(section, provider, rawModel)
 			if err != nil {
 				return nil, fmt.Errorf("parse home models section %q: %w", section, err)
@@ -68,8 +77,8 @@ func DecodeHomeCatalog(raw []byte) (*HomeCatalog, error) {
 			}
 		}
 	}
-	if len(routes) == 0 {
-		return nil, fmt.Errorf("home models payload contains no models")
+	if len(routes) == 0 && hasModelRecords {
+		return nil, fmt.Errorf("home models payload contains no valid models")
 	}
 
 	sort.SliceStable(

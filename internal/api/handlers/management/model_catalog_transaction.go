@@ -77,23 +77,24 @@ func (h *Handler) mutateModelCatalog(
 	previousConfig.OAuthModelAlias = baseDoc.ToOAuthModelAlias()
 	next.ModelCatalog.Models = doc.ToModelCatalogModels()
 	next.OAuthModelAlias = doc.ToOAuthModelAlias()
-	var persistedHash string
+	var writtenHash string
 	var restoreConfig []func() (string, error)
 	if options.catalogOnly {
 		restoreConfig = append(restoreConfig, func() (string, error) { return "", nil })
 	} else {
-		persistedHash, err = h.persistConfigCandidate(next)
-		if err != nil {
+		writtenHash, err = h.persistConfigCandidate(next)
+		if err != nil && writtenHash == "" {
 			h.mu.Unlock()
 			rollbackErr := transaction.Rollback()
 			respondModelCatalogMutationError(c, errors.Join(err, rollbackErr))
 			return modelCatalogMutationResult{}, false
 		}
-		if persistedHash != "" {
-			RecordMutationEffect(mutationRequestContext(c), "configuration.persisted", "configuration")
+		if writtenHash != "" {
+			recordConfigReplacement(mutationRequestContext(c), err)
 		}
 	}
-	commit, callback := h.publishConfigLocked(next, persistedHash)
+	commit, callback := h.publishConfigLocked(next, writtenHash)
+	commit.directorySyncFailed = err != nil
 	RecordMutationEffect(mutationRequestContext(c), "configuration.published", "configuration")
 	commit.ModelCatalogPrepared = true
 	h.mu.Unlock()
@@ -123,6 +124,9 @@ func (h *Handler) mutateModelCatalog(
 	}
 	RecordMutationEffect(ctx, "model.persisted", "model")
 	RecordMutationEffect(ctx, "model.published", "model")
+	if respondConfigDirectorySyncFailure(c, commit) {
+		return modelCatalogMutationResult{}, false
+	}
 	CompleteMutation(ctx)
 	return modelCatalogMutationResult{
 		doc:        doc,
@@ -178,6 +182,9 @@ func (h *Handler) commitModelCatalogTransaction(
 	if transactionErr == nil {
 		err := transaction.Finish()
 		accepted = err == nil
+		if accepted && commit.directorySyncFailed && callback != nil {
+			RecordMutationEffect(ctx, "configuration.runtime_applied", "configuration")
+		}
 		return err
 	}
 
@@ -233,7 +240,7 @@ func (h *Handler) persistModelCatalogRollback(previousConfig *config.Config) (st
 	}
 	persistedHash, err := config.SaveConfigPreserveCommentsWithDigest(h.configFilePath, previousConfig)
 	if err != nil {
-		return "", fmt.Errorf("restore config after model catalog failure: %w", err)
+		return persistedHash, fmt.Errorf("restore config after model catalog failure: %w", err)
 	}
 	return persistedHash, nil
 }

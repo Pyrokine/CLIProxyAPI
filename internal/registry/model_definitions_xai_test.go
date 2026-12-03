@@ -65,6 +65,17 @@ func TestEmbeddedXAIModelsIncludeGrok47(t *testing.T) {
 	}
 }
 
+func TestEmbeddedGrokBuildThinkingLevels(t *testing.T) {
+	model := findModelByID(GetEmbeddedXAIModels(), "grok-build-0.1")
+	if model == nil || model.ContextLength != 256000 || model.MaxCompletionTokens != 256000 {
+		t.Fatalf("Grok Build limits = %+v", model)
+	}
+	if model.Thinking == nil || !model.Thinking.ZeroAllowed ||
+		!slices.Equal(model.Thinking.Levels, []string{"none", "low", "medium", "high"}) {
+		t.Fatalf("Grok Build thinking metadata = %+v", model.Thinking)
+	}
+}
+
 func TestWithXAIBuiltinsRegistersCurrentMediaModels(t *testing.T) {
 	models := withXAIBuiltins(nil)
 	image20 := findModelByID(models, xaiBuiltinImage20ModelID)

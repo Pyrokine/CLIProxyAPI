@@ -41,6 +41,65 @@ func TestModelAvailabilitySnapshotUsesActualClientState(t *testing.T) {
 	}
 }
 
+func TestModelAvailabilitySnapshotMergesNormalizedRegistrations(t *testing.T) {
+	t.Parallel()
+
+	const canonical, prefixed = "runtime-model", "models/RUNTIME-MODEL"
+	r := newTestModelRegistry()
+	r.RegisterClient(
+		"preferred", "codex", []*ModelInfo{
+			{ID: prefixed, DisplayName: "Preferred provider", ContextLength: 200}, {ID: canonical},
+		},
+	)
+	r.RegisterClient(
+		"cooldown", "claude", []*ModelInfo{
+			{ID: canonical, DisplayName: "Other provider", ContextLength: 100}, {ID: prefixed},
+		},
+	)
+	r.RegisterClient("suspended", "claude", []*ModelInfo{{ID: canonical}, {ID: prefixed}})
+	r.SuspendClientModel("preferred", prefixed, "maintenance")
+	r.SuspendClientModel("cooldown", canonical, "maintenance")
+	r.SetModelQuotaExceeded("cooldown", prefixed)
+	r.SuspendClientModel("suspended", canonical, "maintenance")
+	r.SuspendClientModel("suspended", prefixed, "maintenance")
+
+	for range 20 {
+		snapshot := r.GetModelAvailabilitySnapshot()
+		if len(snapshot) != 1 {
+			t.Fatalf("snapshot = %#v, want one merged model", snapshot)
+		}
+		got := snapshot[0]
+		if got.ModelID != canonical || got.ConfiguredClients != 3 || got.AvailableClients != 1 ||
+			got.QuotaCooldownClients != 1 || got.SuspendedClients != 1 || len(got.Clients) != 3 {
+			t.Fatalf("merged availability = %#v", got)
+		}
+		providers := got.AvailableProviders
+		if got.PreferredProvider != "codex" || len(providers) != 1 || providers[0] != "codex" {
+			t.Fatalf("merged provider availability = %#v", got)
+		}
+	}
+
+	// The stable catalog name is kept even if a different registration provides the preferred provider metadata.
+	r.UnregisterClient("preferred")
+	r.RegisterClient(
+		"preferred", "codex", []*ModelInfo{{ID: prefixed, DisplayName: "Preferred provider", ContextLength: 200}},
+	)
+	for range 20 {
+		snapshot := r.GetModelAvailabilitySnapshot()
+		if len(snapshot) != 1 {
+			t.Fatalf("snapshot = %#v, want one merged model", snapshot)
+		}
+		got := snapshot[0]
+		info := got.Info
+		if got.ModelID != canonical {
+			t.Fatalf("merged model identity = %q, want %q", got.ModelID, canonical)
+		}
+		if info == nil || info.DisplayName != "Preferred provider" || info.ContextLength != 200 {
+			t.Fatalf("merged model metadata = %+v", info)
+		}
+	}
+}
+
 func TestCredentialQuotaOverlapKeepsHealthyModelAvailable(t *testing.T) {
 	r := newTestModelRegistry()
 	model := &ModelInfo{ID: "shared-model", OwnedBy: "openai", Type: "openai"}

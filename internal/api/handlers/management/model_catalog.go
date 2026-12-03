@@ -23,25 +23,26 @@ type modelCatalogResponse struct {
 }
 
 type modelCatalogRow struct {
-	ID                        string           `json:"id"`
-	Name                      string           `json:"name"`
-	Provider                  string           `json:"provider"`
-	Channel                   string           `json:"channel"`
-	Group                     string           `json:"group"`
-	DisplayName               string           `json:"display_name,omitempty"`
-	UserCreated               bool             `json:"user_created"`
-	Enabled                   bool             `json:"enabled"`
-	Speed                     string           `json:"speed,omitempty"`
-	SpeedOptions              []string         `json:"speed_options,omitempty"`
-	RuntimeAvailable          bool             `json:"runtime_available"`
-	RuntimeOnly               bool             `json:"runtime_only,omitempty"`
-	RuntimeProviders          []string         `json:"runtime_providers,omitempty"`
-	RuntimeAvailableProviders []string         `json:"runtime_available_providers,omitempty"`
-	RuntimeConfiguredClients  int              `json:"runtime_configured_clients,omitempty"`
-	RuntimeAvailableClients   int              `json:"runtime_available_clients,omitempty"`
-	RuntimeQuotaCooldown      int              `json:"runtime_quota_cooldown_clients,omitempty"`
-	RuntimeSuspended          int              `json:"runtime_suspended_clients,omitempty"`
-	RuntimeAmbiguousAliases   []string         `json:"runtime_ambiguous_aliases,omitempty"`
+	ID                        string   `json:"id"`
+	Name                      string   `json:"name"`
+	Provider                  string   `json:"provider"`
+	Channel                   string   `json:"channel"`
+	Group                     string   `json:"group"`
+	DisplayName               string   `json:"display_name,omitempty"`
+	UserCreated               bool     `json:"user_created"`
+	Enabled                   bool     `json:"enabled"`
+	Speed                     string   `json:"speed,omitempty"`
+	SpeedOptions              []string `json:"speed_options,omitempty"`
+	RuntimeAvailable          bool     `json:"runtime_available"`
+	RuntimeOnly               bool     `json:"runtime_only,omitempty"`
+	RuntimeProviders          []string `json:"runtime_providers,omitempty"`
+	RuntimeAvailableProviders []string `json:"runtime_available_providers,omitempty"`
+	RuntimeConfiguredClients  int      `json:"runtime_configured_clients,omitempty"`
+	RuntimeAvailableClients   int      `json:"runtime_available_clients,omitempty"`
+	RuntimeQuotaCooldown      int      `json:"runtime_quota_cooldown_clients,omitempty"`
+	RuntimeSuspended          int      `json:"runtime_suspended_clients,omitempty"`
+	RuntimeAmbiguousAliases   []string `json:"runtime_ambiguous_aliases,omitempty"`
+	// Runtime readiness; caller policy is evaluated per request.
 	Requestable               bool             `json:"requestable"`
 	NotRequestableReason      string           `json:"not_requestable_reason,omitempty"`
 	Aliases                   []string         `json:"aliases,omitempty"`
@@ -416,14 +417,10 @@ func (h *Handler) modelCatalogResponse(
 			model, aliasScopesByModel[nameKey], availability.ConfiguredProviders,
 		)
 		credentialConfigured := availability.ConfiguredClients + credentialExcluded
-		accessRestricted := apiKeyRuleCount(cfg) > 0 && apiKeyBlocked >= apiKeyRuleCount(cfg)
-		requestable := model.Enabled && runtimeAvailable && !accessRestricted
 		reason := ""
 		switch {
 		case !model.Enabled:
 			reason = "disabled"
-		case accessRestricted:
-			reason = "access_restricted"
 		case !runtimeAvailable && len(runtime.ambiguousAliases) > 0:
 			reason = "ambiguous_alias"
 		case availability.ConfiguredClients == 0 && credentialExcluded > 0:
@@ -457,7 +454,7 @@ func (h *Handler) modelCatalogResponse(
 			RuntimeQuotaCooldown:      availability.QuotaCooldownClients,
 			RuntimeSuspended:          availability.SuspendedClients,
 			RuntimeAmbiguousAliases:   slices.Sorted(maps.Keys(runtime.ambiguousAliases)),
-			Requestable:               requestable,
+			Requestable:               model.Enabled && runtimeAvailable,
 			NotRequestableReason:      reason,
 			Aliases:                   slices.Sorted(maps.Values(aliasesByModel[nameKey])),
 			APIKeyBlockedCount:        apiKeyBlocked,
@@ -492,6 +489,7 @@ func (h *Handler) modelCatalogResponse(
 		"defaults_version":        doc.DefaultsVersion,
 		"schema_version":          doc.SchemaVersion,
 		"removed_default_count":   len(doc.RemovedDefaultModels),
+		"requestability_scope":    "runtime",
 	}
 	if doc.LoadMetadata.CurrentError != "" {
 		meta["current_error"] = doc.LoadMetadata.CurrentError
@@ -626,6 +624,7 @@ func (h *Handler) refreshModelPricing(recalculate bool) bool {
 	return true
 }
 
+// apiKeyBlockedCount counts direct blocked-models matches, not effective caller access.
 func apiKeyBlockedCount(cfg *config.Config, name string) int {
 	if cfg == nil || len(cfg.APIKeyRules) == 0 {
 		return 0
@@ -637,13 +636,6 @@ func apiKeyBlockedCount(cfg *config.Config, name string) int {
 		}
 	}
 	return count
-}
-
-func apiKeyRuleCount(cfg *config.Config) int {
-	if cfg == nil {
-		return 0
-	}
-	return len(cfg.APIKeyRules)
 }
 
 func (h *Handler) credentialExcludedCount(

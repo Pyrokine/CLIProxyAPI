@@ -190,9 +190,9 @@ func (s modelSuspension) active(now time.Time) bool {
 // ClientModelProjection describes the desired availability state for one client model.
 type ClientModelProjection struct {
 	ModelID       string
-	Suspended     bool
 	SuspendReason string
 	SuspendUntil  time.Time
+	Suspended     bool
 	QuotaExceeded bool
 }
 
@@ -1331,8 +1331,9 @@ func (r *ModelRegistry) GetAvailableModelsByProvider(provider string) []*ModelIn
 	defer r.mutex.RUnlock()
 
 	type providerModel struct {
-		count int
-		info  *ModelInfo
+		count     int
+		info      *ModelInfo
+		webSearch bool
 	}
 
 	providerModels := make(map[string]*providerModel)
@@ -1357,17 +1358,11 @@ func (r *ModelRegistry) GetAvailableModelsByProvider(provider string) []*ModelIn
 				providerModels[modelID] = entry
 			}
 			entry.count++
-			if entry.info == nil {
-				if clientInfos != nil {
-					if info := clientInfos[modelID]; info != nil {
-						entry.info = info
-					}
-				}
+			if info := clientInfos[modelID]; info != nil {
 				if entry.info == nil {
-					if reg, ok := r.models[modelID]; ok && reg != nil && reg.Info != nil {
-						entry.info = reg.Info
-					}
+					entry.info = info
 				}
+				entry.webSearch = entry.webSearch || info.SupportsWebSearch
 			}
 		}
 	}
@@ -1386,12 +1381,14 @@ func (r *ModelRegistry) GetAvailableModelsByProvider(provider string) []*ModelIn
 		registration, ok := r.models[modelID]
 		quota, suspended := r.modelBlockCounts(modelID, provider, registration, now)
 		if entry.count > quota+suspended || quota > 0 && suspended == 0 {
-			if entry.info != nil {
-				result = append(result, cloneModelInfo(entry.info))
-				continue
+			info := entry.info
+			if info == nil && ok && registration != nil {
+				info = registration.InfoByProvider[provider]
 			}
-			if ok && registration != nil && registration.Info != nil {
-				result = append(result, cloneModelInfo(registration.Info))
+			if info != nil {
+				cloned := cloneModelInfo(info)
+				cloned.SupportsWebSearch = cloned.SupportsWebSearch || entry.webSearch
+				result = append(result, cloned)
 			}
 		}
 	}
@@ -1713,35 +1710,35 @@ func (r *ModelRegistry) convertModelToMap(model *ModelInfo, handlerType string) 
 //   - string: The model ID of the first available model, or empty string if none available
 //   - error: An error if no models are available
 func (r *ModelRegistry) GetFirstAvailableModel(handlerType string) (string, error) {
+	r.mutex.RLock()
+	defer r.mutex.RUnlock()
 
-	// Get all available models for this handler type
-	models := r.GetAvailableModels(handlerType)
-	if len(models) == 0 {
-		return "", fmt.Errorf("no models available for handler type: %s", handlerType)
-	}
-
-	// Sort models by creation timestamp (newest first)
-	sort.Slice(
-		models, func(i, j int) bool {
-			// Extract created timestamps from map
-			createdI, okI := models[i]["created"].(int64)
-			createdJ, okJ := models[j]["created"].(int64)
-			if !okI || !okJ {
-				return false
-			}
-			return createdI > createdJ
-		},
-	)
-
-	// Find the first model with available clients
-	for _, model := range models {
-		if modelID, ok := model["id"].(string); ok {
-			if count := r.getModelCount(modelID); count > 0 {
-				return modelID, nil
-			}
+	now := time.Now()
+	var selected *ModelInfo
+	listed := false
+	for id, registration := range r.models {
+		model := registration.Info
+		if model == nil || model.ID == "" {
+			continue
+		}
+		quota, suspended := r.modelBlockCounts(id, "", registration, now)
+		available := registration.Count > quota+suspended
+		listed = listed || available || quota > 0 && suspended == 0
+		if !available {
+			continue
+		}
+		if selected == nil ||
+			model.Created != 0 && (selected.Created == 0 || model.Created > selected.Created) ||
+			model.Created == selected.Created && model.ID < selected.ID {
+			selected = model
 		}
 	}
-
+	if selected != nil {
+		return selected.ID, nil
+	}
+	if !listed {
+		return "", fmt.Errorf("no models available for handler type: %s", handlerType)
+	}
 	return "", fmt.Errorf("no available clients for any model in handler type: %s", handlerType)
 }
 

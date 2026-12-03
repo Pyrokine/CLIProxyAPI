@@ -748,7 +748,7 @@ func TestConfigResolversUseExactConfigIndex(t *testing.T) {
 	}
 }
 
-func TestResolveConfigCodexKeyUsesConfigIndexBeforeCredentialFallback(t *testing.T) {
+func TestResolveConfigCodexKeyValidatesIndexAgainstCredential(t *testing.T) {
 	cfg := &internalconfig.Config{
 		CodexKey: []internalconfig.CodexKey{
 			{
@@ -778,14 +778,31 @@ func TestResolveConfigCodexKeyUsesConfigIndexBeforeCredentialFallback(t *testing
 			wantIndex: 1,
 		},
 		{
-			name: "valid index is authoritative",
+			name: "index with different endpoint falls back by credentials",
 			attributes: map[string]string{
 				coreauth.AttributeSource:      "config:codex[test]",
 				coreauth.AttributeConfigIndex: "0",
 				coreauth.AttributeAPIKey:      "shared-key",
 				"base_url":                    "https://second.example/v1",
 			},
-			wantIndex: 0,
+			wantIndex: 1,
+		},
+		{
+			name: "base-address-only binding can match the configured entry",
+			attributes: map[string]string{
+				coreauth.AttributeSource:      "config:codex[test]",
+				coreauth.AttributeConfigIndex: "0",
+				"base_url":                    "https://second.example/v1/",
+			},
+			wantIndex: 1,
+		},
+		{
+			name: "index-only binding retains its designated entry",
+			attributes: map[string]string{
+				coreauth.AttributeSource:      "config:codex[test]",
+				coreauth.AttributeConfigIndex: "1",
+			},
+			wantIndex: 1,
 		},
 		{
 			name: "out of range index falls back by credentials",

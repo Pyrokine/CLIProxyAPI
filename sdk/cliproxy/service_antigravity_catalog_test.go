@@ -104,6 +104,18 @@ func TestAntigravityModelRefreshRestoresLocalCatalog(t *testing.T) {
 				if _, ok := loadAntigravityCatalogEntry(cfg, otherProject, otherIdentity, time.Now()); ok {
 					t.Fatal("a different project restored the previous catalog")
 				}
+				otherClient := current.Clone()
+				otherClient.Metadata["user_agent"] = "fixture-client/1.0"
+				clientIdentity, err := first.buildModelRefreshIdentity(otherClient, cfg, false)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, ok := loadAntigravityCatalogEntry(cfg, otherClient, clientIdentity, time.Now()); ok {
+					t.Fatal("a different client with the same catalog version restored the previous catalog")
+				}
+				if clientIdentity.catalogVersion != identity.catalogVersion || clientIdentity.sameSubject(identity) {
+					t.Fatal("catalog identity failed to separate equal-version clients")
+				}
 				if _, ok := loadAntigravityCatalogEntry(
 					cfg, current, identity, time.Now().Add(modelRefreshCacheTTL),
 				); ok {
