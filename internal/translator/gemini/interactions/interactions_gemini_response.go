@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 	"time"
@@ -109,7 +110,14 @@ func convertInteractionsResponseToGeminiNonStream(
 			return true
 		},
 	)
-	out := buildInteractionsGeminiChunk(st, modelName, parts, "STOP", translatorcommon.InteractionsUsage(root), true)
+	out := buildInteractionsGeminiChunk(
+		st,
+		modelName,
+		parts,
+		interactionsGeminiFinishReason(root, interaction),
+		translatorcommon.InteractionsUsage(root),
+		true,
+	)
 	return out
 }
 
@@ -166,7 +174,12 @@ func convertInteractionsEventToGemini(modelName string, rawJSON []byte, st *inte
 		st.Model = firstNonEmptyInteractionString(st.Model, interaction.Get("model").String(), modelName)
 		st.ServiceTier = firstNonEmptyInteractionString(st.ServiceTier, interaction.Get("service_tier").String())
 		chunk := buildInteractionsGeminiChunk(
-			st, modelName, nil, "STOP", translatorcommon.InteractionsUsage(root), true,
+			st,
+			modelName,
+			nil,
+			interactionsGeminiFinishReason(root, interaction),
+			translatorcommon.InteractionsUsage(root),
+			true,
 		)
 		st.finish()
 		return [][]byte{chunk}
@@ -194,6 +207,29 @@ func convertInteractionsEventToGemini(modelName string, rawJSON []byte, st *inte
 		return [][]byte{out}
 	}
 	return nil
+}
+
+func interactionsGeminiFinishReason(root, interaction gjson.Result) string {
+	reason := firstNonEmptyInteractionString(interaction.Get("finish_reason").Str, root.Get("finish_reason").Str)
+	switch strings.ToLower(strings.TrimSpace(reason)) {
+	case "safety", "content_filter":
+		return "SAFETY"
+	case "recitation":
+		return "RECITATION"
+	case "max_tokens", "max_output_tokens", "length":
+		return "MAX_TOKENS"
+	}
+	if status := firstNonEmptyInteractionString(
+		interaction.Get("status").Str, root.Get(
+			"status",
+		).Str,
+	); strings.EqualFold(
+		strings.TrimSpace(status),
+		"incomplete",
+	) {
+		return "MAX_TOKENS"
+	}
+	return "STOP"
 }
 
 func interactionsGeminiErrorStatus(code string) (int, string) {
@@ -264,9 +300,11 @@ func rememberInteractionsGeminiStep(index int, step gjson.Result, st *interactio
 		)
 	}
 	if call.Arguments.Len() == 0 {
-		arguments := firstExistingInteractionResult(step, "arguments", "args").String()
-		if strings.TrimSpace(arguments) != "" && st.appendArguments(index, call, arguments) {
-			call.InlineSnapshot = gjson.Valid(arguments) && gjson.Parse(arguments).IsObject()
+		args := firstExistingInteractionResult(step, "arguments", "args")
+		if snapshot := interactionsGeminiObjectArguments(args); snapshot != "" {
+			call.InlineSnapshot = st.appendArguments(index, call, snapshot)
+		} else if args.Type == gjson.String && strings.TrimSpace(args.Str) != "" && !gjson.Valid(args.Str) {
+			st.appendArguments(index, call, args.Str)
 		}
 	}
 }
@@ -367,7 +405,7 @@ func interactionsStepToGeminiParts(step gjson.Result, modelName string) [][]byte
 	case "function_result":
 		return [][]byte{interactionsFunctionResponseStepToGeminiPart(step)}
 	case "thought":
-		parts := interactionsContentToGeminiParts(step.Get("content"), true)
+		parts := interactionsGeminiThoughtParts(step)
 		signature := translatorcommon.CompatibleInteractionsSignature(
 			modelName,
 			firstNonEmptyInteractionString(
@@ -387,6 +425,20 @@ func interactionsStepToGeminiParts(step gjson.Result, modelName string) [][]byte
 	default:
 		return interactionsContentToGeminiParts(step.Get("content"), false)
 	}
+}
+
+func interactionsGeminiThoughtParts(step gjson.Result) [][]byte {
+	for _, field := range []string{"content", "summary", "text"} {
+		if parts := interactionsContentToGeminiParts(step.Get(field), true); len(parts) > 0 {
+			for i, part := range parts {
+				if !gjson.GetBytes(part, "thought").Bool() {
+					parts[i], _ = sjson.SetBytes(part, "thought", true)
+				}
+			}
+			return parts
+		}
+	}
+	return nil
 }
 
 func interactionsContentToGeminiParts(content gjson.Result, thought bool) [][]byte {
@@ -432,9 +484,14 @@ func interactionsFunctionCallStepToGeminiPart(step gjson.Result, modelName strin
 	); signature != "" {
 		part, _ = sjson.SetBytes(part, "thoughtSignature", signature)
 	}
-	part = setInteractionsGeminiRawObject(
-		part, "functionCall.args", firstExistingInteractionResult(step, "arguments", "args"),
-	)
+	if args := interactionsGeminiObjectArguments(
+		firstExistingInteractionResult(
+			step,
+			"arguments", "args",
+		),
+	); args != "" {
+		part, _ = sjson.SetRawBytes(part, "functionCall.args", []byte(args))
+	}
 	return part
 }
 
@@ -489,6 +546,7 @@ func setGeminiUsageMetadataFromInteractionsUsage(out []byte, usage gjson.Result)
 	inputTokens, hasInputTokens := interactionsUsageInt(usage, "input_tokens", "total_input_tokens")
 	outputTokens, hasOutputTokens := interactionsUsageInt(usage, "output_tokens", "total_output_tokens")
 	totalTokens, hasTotalTokens := interactionsUsageInt(usage, "total_tokens")
+	thoughtTokens, hasThoughtTokens := interactionsUsageInt(usage, "reasoning_tokens", "total_thought_tokens")
 	if hasInputTokens {
 		out, _ = sjson.SetBytes(out, "usageMetadata.promptTokenCount", inputTokens)
 		out, _ = sjson.SetRawBytes(
@@ -501,10 +559,11 @@ func setGeminiUsageMetadataFromInteractionsUsage(out []byte, usage gjson.Result)
 	}
 	if hasTotalTokens {
 		out, _ = sjson.SetBytes(out, "usageMetadata.totalTokenCount", totalTokens)
-	} else if hasInputTokens || hasOutputTokens {
-		out, _ = sjson.SetBytes(out, "usageMetadata.totalTokenCount", inputTokens+outputTokens)
+	} else if (hasInputTokens || hasOutputTokens || hasThoughtTokens) &&
+		inputTokens <= math.MaxInt64-outputTokens && inputTokens+outputTokens <= math.MaxInt64-thoughtTokens {
+		out, _ = sjson.SetBytes(out, "usageMetadata.totalTokenCount", inputTokens+outputTokens+thoughtTokens)
 	}
-	if thoughtTokens, ok := interactionsUsageInt(usage, "reasoning_tokens", "total_thought_tokens"); ok {
+	if hasThoughtTokens {
 		out, _ = sjson.SetBytes(out, "usageMetadata.thoughtsTokenCount", thoughtTokens)
 	}
 	if cachedTokens, ok := interactionsUsageInt(usage, "cached_tokens", "total_cached_tokens"); ok {
@@ -541,7 +600,7 @@ func interactionsGeminiSSEPayload(rawJSON []byte) []byte {
 
 func interactionsUsageInt(usage gjson.Result, paths ...string) (int64, bool) {
 	for _, path := range paths {
-		if value := usage.Get(path); value.Exists() {
+		if value := usage.Get(path); value.Type == gjson.Number && value.Int() >= 0 {
 			return value.Int(), true
 		}
 	}
@@ -557,22 +616,12 @@ func firstExistingInteractionResult(root gjson.Result, paths ...string) gjson.Re
 	return gjson.Result{}
 }
 
-func setInteractionsGeminiRawObject(out []byte, path string, value gjson.Result) []byte {
-	if !value.Exists() {
-		out, _ = sjson.SetRawBytes(out, path, []byte(`{}`))
-		return out
+func interactionsGeminiObjectArguments(value gjson.Result) string {
+	raw := strings.TrimSpace(value.String())
+	if gjson.Valid(raw) && gjson.Parse(raw).IsObject() {
+		return raw
 	}
-	if value.Type == gjson.String {
-		raw := strings.TrimSpace(value.String())
-		if raw != "" && gjson.Valid(raw) {
-			out, _ = sjson.SetRawBytes(out, path, []byte(raw))
-			return out
-		}
-	}
-	if value.Raw != "" {
-		out, _ = sjson.SetRawBytes(out, path, []byte(value.Raw))
-	}
-	return out
+	return ""
 }
 
 func setInteractionsGeminiFunctionResponse(out []byte, path string, value gjson.Result) []byte {

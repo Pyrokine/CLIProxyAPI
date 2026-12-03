@@ -701,6 +701,31 @@ func TestConvertGeminiResponseToClaude_SignatureOnlyPartDoesNotOpenEmptyTextBloc
 	}
 }
 
+func requireGeminiClaudeSignedThinking(
+	t *testing.T, req, response []byte, wantThought, wantSignature, wantText string,
+) {
+	t.Helper()
+	output := convertGeminiResponseToClaudeNonStream(context.Background(), "gemini-2.5-pro", req, req, response, nil)
+	blocks := gjson.GetBytes(output, "content").Array()
+	if len(blocks) != 2 {
+		t.Fatalf("expected 2 content blocks (thinking + text), got %d: %s", len(blocks), output)
+	}
+	thinkingBlock := blocks[0]
+	if thinkingBlock.Get("type").String() != "thinking" {
+		t.Fatalf("expected first block to be thinking: %s", thinkingBlock.Raw)
+	}
+	if got := thinkingBlock.Get("thinking").String(); got != wantThought {
+		t.Fatalf("thinking content = %q, want %q", got, wantThought)
+	}
+	if got := thinkingBlock.Get("signature").String(); got != wantSignature {
+		t.Fatalf("signature = %q, want %q: %s", got, wantSignature, output)
+	}
+	textBlock := blocks[1]
+	if textBlock.Get("type").String() != "text" || textBlock.Get("text").String() != wantText {
+		t.Fatalf("unexpected text block: %s", textBlock.Raw)
+	}
+}
+
 func TestConvertGeminiResponseToClaudeNonStream_PreservesThoughtSignature(t *testing.T) {
 	requestJSON := []byte(`{"model":"gemini-2.5-pro","messages":[{"role":"user","content":"hi"}]}`)
 	//goland:noinspection SpellCheckingInspection
@@ -723,37 +748,10 @@ func TestConvertGeminiResponseToClaudeNonStream_PreservesThoughtSignature(t *tes
 		"responseId": "resp-non-stream"
 	}`)
 
-	ctx := context.Background()
-	output := convertGeminiResponseToClaudeNonStream(
-		ctx, "gemini-2.5-pro", requestJSON, requestJSON, geminiResponse, nil,
-	)
-	outputJSON := gjson.ParseBytes(output)
-
-	blocks := outputJSON.Get("content").Array()
-	if len(blocks) != 2 {
-		t.Fatalf("expected 2 content blocks (thinking + text), got %d: %s", len(blocks), string(output))
-	}
-
-	thinkingBlock := blocks[0]
-	if thinkingBlock.Get("type").String() != "thinking" {
-		t.Fatalf("expected first block to be thinking, got %s", thinkingBlock.Get("type").String())
-	}
-	if thinkingBlock.Get("thinking").String() != "thinking step 1\nthinking step 2" {
-		t.Fatalf("unexpected thinking content: %s", thinkingBlock.Get("thinking").String())
-	}
 	//goland:noinspection SpellCheckingInspection
-	if thinkingBlock.Get("signature").String() != "EgYKBAECAw8=" {
-		//goland:noinspection SpellCheckingInspection
-		t.Fatalf(
-			"expected signature 'EgYKBAECAw8=', got %q. Output: %s", thinkingBlock.Get("signature").String(),
-			string(output),
-		)
-	}
-
-	textBlock := blocks[1]
-	if textBlock.Get("type").String() != "text" || textBlock.Get("text").String() != "visible answer" {
-		t.Fatalf("unexpected text block: %s", textBlock.Raw)
-	}
+	requireGeminiClaudeSignedThinking(
+		t, requestJSON, geminiResponse, "thinking step 1\nthinking step 2", "EgYKBAECAw8=", "visible answer",
+	)
 }
 
 func TestConvertGeminiResponseToClaudeNonStream_PartWithThoughtSignatureWithoutThoughtBool(t *testing.T) {
@@ -777,42 +775,10 @@ func TestConvertGeminiResponseToClaudeNonStream_PartWithThoughtSignatureWithoutT
 		"responseId": "resp-non-stream-2"
 	}`)
 
-	ctx := context.Background()
-	output := convertGeminiResponseToClaudeNonStream(
-		ctx, "gemini-2.5-pro", requestJSON, requestJSON, geminiResponse, nil,
+	//goland:noinspection SpellCheckingInspection
+	requireGeminiClaudeSignedThinking(
+		t, requestJSON, geminiResponse, "", "EgYKBAECAwY=", "inferred reasoningfinal answer",
 	)
-	outputJSON := gjson.ParseBytes(output)
-
-	blocks := outputJSON.Get("content").Array()
-	if len(blocks) != 2 {
-		t.Fatalf("expected 2 content blocks (thinking + text), got %d: %s", len(blocks), string(output))
-	}
-
-	thinkingBlock := blocks[0]
-	if thinkingBlock.Get("type").String() != "thinking" {
-		t.Fatalf("expected first block to be thinking, got %s", thinkingBlock.Get("type").String())
-	}
-	if thinkingBlock.Get("thinking").String() != "" {
-		t.Fatalf(
-			"carrier thinking block must have empty thinking, got %q",
-			thinkingBlock.Get("thinking").String(),
-		)
-	}
-	//goland:noinspection SpellCheckingInspection
-	if thinkingBlock.Get("signature").String() != "EgYKBAECAwY=" {
-		//goland:noinspection SpellCheckingInspection
-		t.Fatalf(
-			"expected signature 'EgYKBAECAwY=', got %q. Output: %s", thinkingBlock.Get("signature").String(),
-			string(output),
-		)
-	}
-
-	textBlock := blocks[1]
-	//goland:noinspection SpellCheckingInspection
-	if textBlock.Get("type").String() != "text" ||
-		textBlock.Get("text").String() != "inferred reasoningfinal answer" {
-		t.Fatalf("unexpected text block: %s", textBlock.Raw)
-	}
 }
 
 func TestConvertGeminiResponseToClaudeNonStream_TrailingSignatureOnlyPart(t *testing.T) {
@@ -837,37 +803,10 @@ func TestConvertGeminiResponseToClaudeNonStream_TrailingSignatureOnlyPart(t *tes
 		"responseId": "resp-non-stream-trailing"
 	}`)
 
-	ctx := context.Background()
-	output := convertGeminiResponseToClaudeNonStream(
-		ctx, "gemini-2.5-pro", requestJSON, requestJSON, geminiResponse, nil,
-	)
-	outputJSON := gjson.ParseBytes(output)
-
-	blocks := outputJSON.Get("content").Array()
-	if len(blocks) != 2 {
-		t.Fatalf("expected 2 content blocks (thinking + text), got %d: %s", len(blocks), string(output))
-	}
-
-	thinkingBlock := blocks[0]
-	if thinkingBlock.Get("type").String() != "thinking" {
-		t.Fatalf("expected first block to be thinking, got %s", thinkingBlock.Get("type").String())
-	}
-	if thinkingBlock.Get("thinking").String() != "thinking step 1\n" {
-		t.Fatalf("unexpected thinking content: %s", thinkingBlock.Get("thinking").String())
-	}
 	//goland:noinspection SpellCheckingInspection
-	if thinkingBlock.Get("signature").String() != "EgYKBAECAw0=" {
-		//goland:noinspection SpellCheckingInspection
-		t.Fatalf(
-			"expected signature 'EgYKBAECAw0=', got %q. Output: %s", thinkingBlock.Get("signature").String(),
-			string(output),
-		)
-	}
-
-	textBlock := blocks[1]
-	if textBlock.Get("type").String() != "text" || textBlock.Get("text").String() != "visible answer" {
-		t.Fatalf("unexpected text block: %s", textBlock.Raw)
-	}
+	requireGeminiClaudeSignedThinking(
+		t, requestJSON, geminiResponse, "thinking step 1\n", "EgYKBAECAw0=", "visible answer",
+	)
 }
 
 func TestConvertGeminiResponseToClaude_UsageWithCachedContentTokenCount(t *testing.T) {
@@ -1640,5 +1579,35 @@ func TestConvertGeminiResponseToClaudeStream_Issue6409_ThinkingFollowedBySignedV
 		`{"type":"content_block_delta","index":2,"delta":{"type":"text_delta","text":"visible text"}}`,
 	) {
 		t.Fatalf("expected block 2 text_delta, got: %s", outputText)
+	}
+}
+
+func TestGeminiClaudeDoesNotReuseToolIDsOrAppendToSignedThinking(t *testing.T) {
+	first := geminiClaudeSignatureForTest()
+	frame := []byte(`{"candidates":[{"content":{"parts":[
+		{"thought":true,"text":"signed","thoughtSignature":"` + first + `"},
+		{"thought":true,"text":"later","functionCall":{"id":"toolu_gemini_0000000000000001"}},
+		{"functionCall":{"name":"one","id":"fixture","args":{}}},
+		{"functionCall":{"name":"two","id":"fixture","args":{}}},
+		{"functionCall":{"name":"three","args":{}}}]},"finishReason":"STOP"}]}`)
+	out := gjson.ParseBytes(convertGeminiResponseToClaudeNonStream(t.Context(), "gemini-3-pro", nil, nil, frame, nil))
+	if out.Get("content.0.signature").Str != first || out.Get("content.0.thinking").Str != "signed" ||
+		out.Get("content.1.thinking").Str != "later" || out.Get("content.2.id").Str != "fixture" ||
+		out.Get("content.3.id").Str != "toolu_gemini_0000000000000001" ||
+		out.Get("content.4.id").Str != "toolu_gemini_0000000000000002" {
+		t.Fatalf("incorrect Claude response: %s", out.Raw)
+	}
+	var state any
+	chunks := convertGeminiResponseToClaude(t.Context(), "gemini-3-pro", nil, nil, frame, &state)
+	chunks = append(
+		chunks,
+		convertGeminiResponseToClaude(t.Context(), "gemini-3-pro", nil, nil, []byte("[DONE]"), &state)...,
+	)
+	stream := string(bytes.Join(chunks, nil))
+	if strings.Count(stream, `"id":"fixture"`) != 1 ||
+		!strings.Contains(stream, `"id":"toolu_gemini_0000000000000001"`) ||
+		!strings.Contains(stream, `"index":1,"delta":{"type":"thinking_delta","thinking":"later"}`) ||
+		strings.Contains(stream, `"partial_json":"{}"`) {
+		t.Fatalf("incorrect Claude stream: %s", stream)
 	}
 }

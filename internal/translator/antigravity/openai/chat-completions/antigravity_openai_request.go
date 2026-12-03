@@ -59,10 +59,10 @@ func convertOpenAIRequestToAntigravityChecked(
 
 	// Let user-provided generationConfig pass through
 	genConfig := gjson.GetBytes(rawJSON, "generationConfig")
-	if !genConfig.Exists() {
+	if !genConfig.IsObject() {
 		genConfig = gjson.GetBytes(rawJSON, "generation_config")
 	}
-	if genConfig.Exists() {
+	if genConfig.IsObject() {
 		out, _ = sjson.SetRawBytes(out, "request.generationConfig", []byte(genConfig.Raw))
 	}
 
@@ -78,6 +78,9 @@ func convertOpenAIRequestToAntigravityChecked(
 		rawJSON, "max_completion_tokens",
 	); maxCompletionTokens.Exists() && maxCompletionTokens.Type == gjson.Number {
 		out, _ = sjson.SetBytes(out, "request.generationConfig.maxOutputTokens", maxCompletionTokens.Num)
+	}
+	if sequence := translatorcommon.OpenAIStopSequences(gjson.GetBytes(rawJSON, "stop")); len(sequence) > 0 {
+		out, _ = sjson.SetBytes(out, "request.generationConfig.stopSequences", sequence)
 	}
 	out = applyOpenAIResponseFormatToAntigravity(out, rawJSON)
 
@@ -303,17 +306,18 @@ func convertOpenAIRequestToAntigravityChecked(
 						if functionName == "" {
 							continue
 						}
-						functionArguments := tc.Get("function.arguments").String()
+						arguments := tc.Get("function.arguments")
+						args := strings.TrimSpace(arguments.String())
 						node, _ = sjson.SetBytes(node, "parts."+itoa(p)+".functionCall.id", fid)
 						node, _ = sjson.SetBytes(node, "parts."+itoa(p)+".functionCall.name", functionName)
-						if gjson.Valid(functionArguments) {
-							node, _ = sjson.SetRawBytes(
-								node, "parts."+itoa(p)+".functionCall.args", []byte(functionArguments),
-							)
-						} else {
-							node, _ = sjson.SetBytes(
-								node, "parts."+itoa(p)+".functionCall.args.params", []byte(functionArguments),
-							)
+						argsPath := "parts." + itoa(p) + ".functionCall.args"
+						switch {
+						case args == "" || args == "null":
+							node, _ = sjson.SetRawBytes(node, argsPath, []byte(`{}`))
+						case gjson.Valid(args) && gjson.Parse(args).IsObject():
+							node, _ = sjson.SetRawBytes(node, argsPath, []byte(args))
+						default:
+							node, _ = sjson.SetBytes(node, argsPath+".params", arguments.String())
 						}
 						node, _ = sjson.SetBytes(
 							node, "parts."+itoa(p)+".thoughtSignature", geminiCLIFunctionThoughtSignature,
@@ -388,7 +392,9 @@ func convertOpenAIRequestToAntigravityChecked(
 		out, _ = sjson.SetRawBytes(out, "request.contents", translatorcommon.JoinRawArray(contentItems))
 	}
 
-	out = applyOpenAIToolChoiceToAntigravity(out, rawJSON, functionNameMap)
+	choice := gjson.GetBytes(rawJSON, "tool_choice")
+	allowed := parseAntigravityOpenAIAllowedTools(choice)
+	out = applyOpenAIToolChoiceToAntigravity(out, choice, functionNameMap)
 	callsDisabled := gjson.GetBytes(out, "request.toolConfig.functionCallingConfig.mode").String() == "NONE"
 	// Gemini can retain declarations in NONE mode; the Claude executor sets VALIDATED later.
 	tools := gjson.GetBytes(rawJSON, "tools")
@@ -406,6 +412,9 @@ func convertOpenAIRequestToAntigravityChecked(
 					}
 					nameResult := fn.Get("name")
 					originalName := nameResult.String()
+					if allowed != nil && !allowed.functions[originalName] {
+						continue
+					}
 					mappedName := mapOpenAIFunctionNameToAntigravity(functionNameMap, originalName)
 					if nameResult.Type != gjson.String || mappedName != originalName {
 						fnRawBytes, _ = sjson.SetBytes(fnRawBytes, "name", mappedName)
@@ -436,7 +445,16 @@ func convertOpenAIRequestToAntigravityChecked(
 			if callsDisabled {
 				continue
 			}
-			builtinTools.Add(t)
+			if allowed == nil {
+				builtinTools.Add(t)
+			} else {
+				for _, name := range []string{"google_search", "code_execution", "url_context"} {
+					if value := t.Get(name); allowed.builtins[name] && value.IsObject() {
+						filtered, _ := sjson.SetRawBytes([]byte(`{}`), name, []byte(value.Raw))
+						builtinTools.Add(gjson.ParseBytes(filtered))
+					}
+				}
+			}
 		}
 		if hasFunction {
 			declarations := gjson.GetBytes(functionToolNode, "functionDeclarations")
@@ -456,6 +474,31 @@ func convertOpenAIRequestToAntigravityChecked(
 		}
 	}
 
+	if allowed != nil {
+		functions := gjson.GetBytes(out, "request.tools.0.functionDeclarations").Array()
+		mode := "NONE"
+		switch allowed.mode {
+		case "auto":
+			if gjson.GetBytes(out, "request.tools.#").Int() > 0 {
+				mode = "AUTO"
+			}
+		case "required", "any":
+			if len(functions) > 0 {
+				mode = "ANY"
+				names := make([]string, 0, len(functions))
+				for _, fn := range functions {
+					names = append(names, fn.Get("name").String())
+				}
+				out, _ = sjson.SetBytes(out, "request.toolConfig.functionCallingConfig.allowedFunctionNames", names)
+			} else if gjson.GetBytes(out, "request.tools.#").Int() > 0 {
+				mode = "AUTO"
+			}
+		}
+		out, _ = sjson.SetBytes(out, "request.toolConfig.functionCallingConfig.mode", mode)
+		if mode == "NONE" {
+			out, _ = sjson.DeleteBytes(out, "request.tools")
+		}
+	}
 	out = antigravitygemini.SanitizeAntigravityClaudeGeminiRequestSignatures(modelName, out)
 	out = common.AttachDefaultSafetySettings(out, "request.safetySettings")
 	if err := drops.Err(); err != nil {
@@ -465,9 +508,10 @@ func convertOpenAIRequestToAntigravityChecked(
 	if len(models) > 0 {
 		selected = models[0]
 	}
-	if search := standaloneChatGoogleSearch(rawJSON); search.IsObject() && translatorcommon.AntigravityNativeSearch(
-		modelName, selected,
-	) {
+	if search := standaloneChatGoogleSearch(rawJSON, allowed); search.IsObject() &&
+		translatorcommon.AntigravityNativeSearch(
+			modelName, selected,
+		) {
 		var err error
 		out, err = translatorcommon.ApplyAntigravityWebSearch(out, search)
 		if err != nil {
@@ -478,7 +522,7 @@ func convertOpenAIRequestToAntigravityChecked(
 	return applyOpenAIThinkingCompatibilityToAntigravity(out, rawJSON), nil
 }
 
-func standaloneChatGoogleSearch(body []byte) gjson.Result {
+func standaloneChatGoogleSearch(body []byte, allowed *antigravityOpenAIAllowedTools) gjson.Result {
 	tools := gjson.GetBytes(body, "tools")
 	if !tools.IsArray() || len(tools.Array()) != 1 {
 		return gjson.Result{}
@@ -488,8 +532,15 @@ func standaloneChatGoogleSearch(body []byte) gjson.Result {
 		tool.Get("code_execution").Exists() || tool.Get("url_context").Exists() {
 		return gjson.Result{}
 	}
+	if allowed != nil {
+		if allowed.builtins["google_search"] &&
+			(allowed.mode == "auto" || allowed.mode == "required" || allowed.mode == "any") {
+			return tool.Get("google_search")
+		}
+		return gjson.Result{}
+	}
 	choice := gjson.GetBytes(body, "tool_choice")
-	if choice.Exists() && choice.Type != gjson.String && !choice.IsObject() {
+	if choice.Type != gjson.Null && choice.Type != gjson.String && !choice.IsObject() {
 		return gjson.Result{}
 	}
 	if choice.IsObject() {
@@ -684,13 +735,50 @@ func setAntigravityOpenAIRawIfDifferent(out []byte, path string, value gjson.Res
 	return updated
 }
 
+type antigravityOpenAIAllowedTools struct {
+	mode      string
+	functions map[string]bool
+	builtins  map[string]bool
+}
+
+func parseAntigravityOpenAIAllowedTools(choice gjson.Result) *antigravityOpenAIAllowedTools {
+	if !strings.EqualFold(strings.TrimSpace(choice.Get("type").Str), "allowed_tools") {
+		return nil
+	}
+	allowed := choice.Get("allowed_tools")
+	if !allowed.IsObject() {
+		allowed = choice
+	}
+	parsed := &antigravityOpenAIAllowedTools{
+		mode:      strings.ToLower(strings.TrimSpace(allowed.Get("mode").Str)),
+		functions: make(map[string]bool), builtins: make(map[string]bool),
+	}
+	if parsed.mode == "" {
+		parsed.mode = "auto"
+	}
+	for _, tool := range allowed.Get("tools").Array() {
+		switch kind := strings.ToLower(strings.TrimSpace(tool.Get("type").Str)); kind {
+		case "google_search", "code_execution", "url_context":
+			parsed.builtins[kind] = true
+		case "function", "":
+			name := strings.TrimSpace(tool.Get("function.name").Str)
+			if name == "" {
+				name = strings.TrimSpace(tool.Get("name").Str)
+			}
+			if name != "" {
+				parsed.functions[name] = true
+			}
+		}
+	}
+	return parsed
+}
+
 func applyOpenAIToolChoiceToAntigravity(
 	out []byte,
-	rawJSON []byte,
+	toolChoice gjson.Result,
 	functionNameMap map[string]string,
 ) []byte {
-	toolChoice := gjson.GetBytes(rawJSON, "tool_choice")
-	if !toolChoice.Exists() {
+	if toolChoice.Type == gjson.Null {
 		return out
 	}
 
@@ -709,9 +797,19 @@ func applyOpenAIToolChoiceToAntigravity(
 		switch strings.ToLower(strings.TrimSpace(toolChoice.Get("type").String())) {
 		case "none":
 			mode = "NONE"
-		case "function":
+		case "auto":
+			mode = "AUTO"
+		case "required", "any":
 			mode = "ANY"
-			allowedName = toolChoice.Get("function.name").String()
+		case "function", "tool":
+			allowedName = strings.TrimSpace(toolChoice.Get("function.name").Str)
+			if allowedName == "" {
+				allowedName = strings.TrimSpace(toolChoice.Get("name").Str)
+			}
+			mode = "NONE"
+			if allowedName != "" {
+				mode = "ANY"
+			}
 		}
 	}
 	if mode == "" {

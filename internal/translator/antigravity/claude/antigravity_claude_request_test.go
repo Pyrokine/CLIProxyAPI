@@ -225,6 +225,21 @@ func TestConvertClaudeRequestToAntigravity_DoesNotUseGeminiSentinelForClaudeTarg
 	}
 }
 
+func requireOnlyVisibleAntigravityAnswer(t *testing.T, inputJSON []byte) {
+	t.Helper()
+	output := convertClaudeRequestToAntigravity("claude-sonnet-4-5-thinking", inputJSON, false)
+	parts := gjson.GetBytes(output, "request.contents.0.parts").Array()
+	if len(parts) != 1 {
+		t.Fatalf("Expected 1 part (thinking removed), got %d", len(parts))
+	}
+	if parts[0].Get("thought").Bool() {
+		t.Error("Thinking block should be removed, not preserved")
+	}
+	if text := parts[0].Get("text").String(); text != "Answer" {
+		t.Errorf("Expected text 'Answer', got '%s'", text)
+	}
+}
+
 func TestConvertClaudeRequestToAntigravity_ThinkingBlockWithoutSignature(t *testing.T) {
 	cache.ClearSignatureCache("")
 
@@ -242,22 +257,7 @@ func TestConvertClaudeRequestToAntigravity_ThinkingBlockWithoutSignature(t *test
 		]
 	}`)
 
-	output := convertClaudeRequestToAntigravity("claude-sonnet-4-5-thinking", inputJSON, false)
-	outputStr := string(output)
-
-	// Without signature, thinking block should be removed (not converted to text)
-	parts := gjson.Get(outputStr, "request.contents.0.parts").Array()
-	if len(parts) != 1 {
-		t.Fatalf("Expected 1 part (thinking removed), got %d", len(parts))
-	}
-
-	// Only text part should remain
-	if parts[0].Get("thought").Bool() {
-		t.Error("Thinking block should be removed, not preserved")
-	}
-	if parts[0].Get("text").String() != "Answer" {
-		t.Errorf("Expected text 'Answer', got '%s'", parts[0].Get("text").String())
-	}
+	requireOnlyVisibleAntigravityAnswer(t, inputJSON)
 }
 
 func TestConvertClaudeRequestToAntigravity_ToolDeclarations(t *testing.T) {
@@ -1025,22 +1025,7 @@ func TestConvertClaudeRequestToAntigravity_MiddleUnsignedThinking_Removed(t *tes
 		]
 	}`)
 
-	output := convertClaudeRequestToAntigravity("claude-sonnet-4-5-thinking", inputJSON, false)
-	outputStr := string(output)
-
-	// Unsigned thinking should be removed entirely
-	parts := gjson.Get(outputStr, "request.contents.0.parts").Array()
-	if len(parts) != 1 {
-		t.Fatalf("Expected 1 part (thinking removed), got %d", len(parts))
-	}
-
-	// Only text part should remain
-	if parts[0].Get("thought").Bool() {
-		t.Error("Thinking block should be removed, not preserved")
-	}
-	if parts[0].Get("text").String() != "Answer" {
-		t.Errorf("Expected text 'Answer', got '%s'", parts[0].Get("text").String())
-	}
+	requireOnlyVisibleAntigravityAnswer(t, inputJSON)
 }
 
 // ============================================================================
@@ -2011,7 +1996,7 @@ func TestConvertClaudeRequestToAntigravityAlignsOnlyMatchedParallelResultSlots(t
 			{"role":"user","content":[
 				{"type":"text","text":"keep-first"},
 				{"type":"tool_result","tool_use_id":"call_b","content":"B"},
-				{"type":"image","source":{"type":"base64","media_type":"image/png","data":"IMAGE"}},
+				{"type":"image","source":{"type":"base64","media_type":"image/png","data":"SU1BR0U="}},
 				{"type":"tool_result","tool_use_id":"unmatched","content":"X"},
 				{"type":"tool_result","tool_use_id":"call_a","content":"A"}
 			]}
@@ -2034,7 +2019,7 @@ func TestConvertClaudeRequestToAntigravityAlignsOnlyMatchedParallelResultSlots(t
 	}
 	userParts := contents[2].Get("parts").Array()
 	if len(userParts) != 2 || userParts[0].Get("text").String() != "keep-first" ||
-		userParts[1].Get("inlineData.data").String() != "IMAGE" {
+		userParts[1].Get("inlineData.data").String() != "SU1BR0U=" {
 		t.Fatalf("user text and image changed: %s", contents[2].Raw)
 	}
 }
@@ -2049,7 +2034,7 @@ func TestConvertClaudeRequestToAntigravityDeduplicatesRawToolResultIDs(t *testin
 			{"role":"user","content":[
 				{"type":"text","text":"keep-first"},
 				{"type":"tool_result","tool_use_id":"call.a","content":"old"},
-				{"type":"image","source":{"type":"base64","media_type":"image/png","data":"IMAGE"}},
+				{"type":"image","source":{"type":"base64","media_type":"image/png","data":"SU1BR0U="}},
 				{"type":"tool_result","tool_use_id":"call_a","content":"other"},
 				{"type":"tool_result","tool_use_id":"call.a","content":"new"}
 			]}
@@ -2076,7 +2061,7 @@ func TestConvertClaudeRequestToAntigravityDeduplicatesRawToolResultIDs(t *testin
 	}
 	userParts := contents[2].Get("parts").Array()
 	if len(userParts) != 2 || userParts[0].Get("text").String() != "keep-first" ||
-		userParts[1].Get("inlineData.data").String() != "IMAGE" {
+		userParts[1].Get("inlineData.data").String() != "SU1BR0U=" {
 		t.Fatalf("user text and image changed: %s", contents[2].Raw)
 	}
 }

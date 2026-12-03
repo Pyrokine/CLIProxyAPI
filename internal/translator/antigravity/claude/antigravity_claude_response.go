@@ -11,8 +11,6 @@ import (
 	"context"
 	"fmt"
 	"strings"
-	"sync/atomic"
-	"time"
 
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/cache"
 	sigcompat "github.com/Pyrokine/CLIProxyAPI/v6/internal/signature"
@@ -75,6 +73,7 @@ type params struct {
 	Tools               util.ClaudeGoogleToolProjections
 	ToolProjection      util.ClaudeToolProjection
 	ToolWireID          string
+	NativeToolIDs       map[string]struct{}
 	ToolStart           []byte
 	ToolInput           []string
 	ToolSignatures      []string
@@ -89,10 +88,7 @@ type params struct {
 	CurrentThinkingSigned bool            // Tracks whether the active thinking block already has its terminal signature
 }
 
-// toolUseIDCounter provides a process-wide unique counter for tool use identifiers.
-var toolUseIDCounter atomic.Uint64
-
-func antigravityClaudeToolUseID(modelName string, functionCall gjson.Result, fallback string) string {
+func antigravityClaudeToolUseID(modelName string, functionCall gjson.Result, nativeIDs *map[string]struct{}) string {
 	if sigcompat.ProviderFromModelName(modelName) == sigcompat.ProviderGemini {
 		stableID := util.GeminiClaudeToolUseID(
 			functionCall.Get("id").String(),
@@ -102,8 +98,18 @@ func antigravityClaudeToolUseID(modelName string, functionCall gjson.Result, fal
 		if stableID != "" {
 			return stableID
 		}
+	} else if id := functionCall.Get("id").Str; id != "" && util.SanitizeClaudeToolID(
+		id,
+	) == id && !util.IsGeminiClaudeToolUseID(id) {
+		if _, exists := (*nativeIDs)[id]; !exists {
+			if *nativeIDs == nil {
+				*nativeIDs = make(map[string]struct{})
+			}
+			(*nativeIDs)[id] = struct{}{}
+			return id
+		}
 	}
-	return util.SanitizeClaudeToolID(fallback)
+	return translatorcommon.ResponseID("", "toolu_")
 }
 
 func restoreClaudeFunctionNameFromAntigravity(toolNameMap map[string]string, name string) string {
@@ -551,9 +557,11 @@ func convertAntigravityResponseToClaude(
 							`"name":"","input":{}}}`,
 						params.ResponseIndex,
 					))
-					fallbackID := fmt.Sprintf("%s-%d-%d", fcName, time.Now().UnixNano(), toolUseIDCounter.Add(1))
 					data, _ = sjson.SetBytes(
-						data, "content_block.id", antigravityClaudeToolUseID(modelName, functionCallResult, fallbackID),
+						data, "content_block.id", antigravityClaudeToolUseID(
+							modelName,
+							functionCallResult, &params.NativeToolIDs,
+						),
 					)
 					data, _ = sjson.SetBytes(data, "content_block.name", fcName)
 					if isClaudeTarget {
@@ -587,11 +595,9 @@ func convertAntigravityResponseToClaude(
 		}
 	}
 
-	if finishReasonResult := gjson.GetBytes(
-		rawJSON, "response.candidates.0.finishReason",
-	); finishReasonResult.Exists() {
+	if reason := strings.TrimSpace(gjson.GetBytes(rawJSON, "response.candidates.0.finishReason").Str); reason != "" {
 		params.HasFinishReason = true
-		params.FinishReason = finishReasonResult.String()
+		params.FinishReason = reason
 	}
 
 	if webSearchStreamMode && !params.HasWebSearchTool && params.HasFinishReason &&
@@ -618,12 +624,10 @@ func convertAntigravityResponseToClaude(
 
 func appendWebSearchBufferedText(partsResult gjson.Result, buffer *strings.Builder) {
 	for _, partResult := range partsResult.Array() {
-		if partResult.Get("thought").Bool() || partResult.Get("functionCall").Exists() {
+		if partResult.Get("thought").Bool() || translatorcommon.GeminiFunctionCall(partResult).IsObject() {
 			continue
 		}
-		if partTextResult := partResult.Get("text"); partTextResult.Exists() {
-			buffer.WriteString(partTextResult.String())
-		}
+		buffer.WriteString(partResult.Get("text").Str)
 	}
 }
 
@@ -791,7 +795,7 @@ func convertAntigravityResponseToClaudeNonStream(
 	thinkingSignature := ""
 	thinkingSignatureDirection := geminiClaudeCarrierStandalone
 	thinkingSignatureTargetKind := geminiClaudeCarrierText
-	toolIDCounter := 0
+	var nativeToolIDs map[string]struct{}
 	hasToolCall := false
 	hasSemanticContent := false
 	lastSemanticKind := geminiClaudeCarrierAny
@@ -882,7 +886,6 @@ func convertAntigravityResponseToClaudeNonStream(
 				hasToolCall = true
 
 				name := restoreClaudeFunctionNameFromAntigravity(toolNameMap, wireName)
-				toolIDCounter++
 				if !isClaudeTarget && rawSignature != "" && !signatureAttachedToThought {
 					appendSignatureCarrier(
 						rawSignature,
@@ -894,7 +897,7 @@ func convertAntigravityResponseToClaudeNonStream(
 				toolBlock, _ = sjson.SetBytes(
 					toolBlock,
 					"id",
-					antigravityClaudeToolUseID(modelName, functionCall, fmt.Sprintf("tool_%d", toolIDCounter)),
+					antigravityClaudeToolUseID(modelName, functionCall, &nativeToolIDs),
 				)
 				toolBlock, _ = sjson.SetBytes(toolBlock, "name", name)
 				if isClaudeTarget && rawSignature != "" {

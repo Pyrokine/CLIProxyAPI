@@ -57,6 +57,13 @@ func TestRegisteredAntigravityClaudeReasoningPreservesSignatureOrder(t *testing.
 				`{"type":"reasoning","id":"reason_detached_after_0","summary":[],"encrypted_content":"` + second + `"}`,
 			}, want: []string{secondCanonical},
 		},
+		{
+			name: "detached signature from another response", items: []string{
+				`{"type":"reasoning","id":"rs_current_0","summary":[{"type":"summary_text","text":"same"}]}`,
+				`{"type":"reasoning","id":"rs_other_detached_after_0","summary":[],` +
+					`"encrypted_content":"` + second + `"}`,
+			},
+		},
 	} {
 		t.Run(
 			tc.name, func(t *testing.T) {

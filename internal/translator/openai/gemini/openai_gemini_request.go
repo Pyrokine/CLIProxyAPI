@@ -30,73 +30,32 @@ func ConvertGeminiRequestToOpenAI(modelName string, inputRawJSON []byte, stream 
 	// Model mapping
 	out, _ = sjson.SetBytes(out, "model", modelName)
 
-	// Generation config mapping
-	if genConfig := root.Get("generationConfig"); genConfig.Exists() {
-		// Temperature
-		if temp := genConfig.Get("temperature"); temp.Exists() {
-			out, _ = sjson.SetBytes(out, "temperature", temp.Float())
+	gen := translatorcommon.GeminiField(root, gjson.Result.IsObject, "generationConfig", "generation_config")
+	for _, field := range []struct{ out, camel, snake string }{
+		{"temperature", "temperature", ""}, {"top_p", "topP", "top_p"},
+		{"top_k", "topK", "top_k"}, {"n", "candidateCount", "candidate_count"},
+	} {
+		if value := translatorcommon.GeminiField(
+			gen, func(v gjson.Result) bool {
+				return v.Type == gjson.Number
+			}, field.camel, field.snake,
+		); value.Exists() {
+			out, _ = sjson.SetRawBytes(out, field.out, []byte(value.Raw))
 		}
-
-		// Max tokens
-		if maxTokens := genConfig.Get("maxOutputTokens"); maxTokens.Exists() {
-			out, _ = sjson.SetBytes(out, "max_tokens", maxTokens.Int())
-		}
-
-		// Top P
-		if topP := genConfig.Get("topP"); topP.Exists() {
-			out, _ = sjson.SetBytes(out, "top_p", topP.Float())
-		}
-
-		// Top K (OpenAI doesn't have direct equivalent, but we can map it)
-		if topK := genConfig.Get("topK"); topK.Exists() {
-			// Store as custom parameter for potential use
-			out, _ = sjson.SetBytes(out, "top_k", topK.Int())
-		}
-
-		// Stop sequences
-		if stopSequences := genConfig.Get("stopSequences"); stopSequences.Exists() && stopSequences.IsArray() {
-			var stops []string
-			stopSequences.ForEach(
-				func(_, value gjson.Result) bool {
-					stops = append(stops, value.String())
-					return true
-				},
-			)
-			if len(stops) > 0 {
-				out, _ = sjson.SetBytes(out, "stop", stops)
-			}
-		}
-
-		// Candidate count (OpenAI 'n' parameter)
-		if candidateCount := genConfig.Get("candidateCount"); candidateCount.Exists() {
-			out, _ = sjson.SetBytes(out, "n", candidateCount.Int())
-		}
-
-		// Map Gemini thinkingConfig to OpenAI reasoning_effort.
-		// Always perform conversion to support allowCompat models that may not be in registry.
-		// Note: Google official Python SDK sends snake_case fields (thinking_level/thinking_budget).
-		if thinkingConfig := genConfig.Get("thinkingConfig"); thinkingConfig.Exists() && thinkingConfig.IsObject() {
-			thinkingLevel := thinkingConfig.Get("thinkingLevel")
-			if !thinkingLevel.Exists() {
-				thinkingLevel = thinkingConfig.Get("thinking_level")
-			}
-			if thinkingLevel.Exists() {
-				effort := strings.ToLower(strings.TrimSpace(thinkingLevel.String()))
-				if effort != "" {
-					out, _ = sjson.SetBytes(out, "reasoning_effort", effort)
-				}
-			} else {
-				thinkingBudget := thinkingConfig.Get("thinkingBudget")
-				if !thinkingBudget.Exists() {
-					thinkingBudget = thinkingConfig.Get("thinking_budget")
-				}
-				if thinkingBudget.Exists() {
-					if effort, ok := thinking.ConvertBudgetToLevel(int(thinkingBudget.Int())); ok {
-						out, _ = sjson.SetBytes(out, "reasoning_effort", effort)
-					}
-				}
-			}
-		}
+	}
+	if tokenLimit := translatorcommon.CodexOutputTokenLimit(
+		gen.Get("maxOutputTokens"), gen.Get(
+			"max_output_tokens",
+		),
+	); tokenLimit != "" {
+		out, _ = sjson.SetRawBytes(out, "max_tokens", []byte(tokenLimit))
+	}
+	stops := translatorcommon.GeminiField(gen, gjson.Result.IsArray, "stopSequences", "stop_sequences")
+	if sequences := translatorcommon.ClaudeStopSequences(stops); len(sequences) > 0 {
+		out, _ = sjson.SetBytes(out, "stop", sequences)
+	}
+	if effort := thinking.ExtractTranslatedReasoningEffort(rawJSON, "gemini"); effort != "" {
+		out, _ = sjson.SetBytes(out, "reasoning_effort", effort)
 	}
 
 	// Stream parameter
@@ -112,10 +71,12 @@ func ConvertGeminiRequestToOpenAI(modelName string, inputRawJSON []byte, stream 
 
 	// System instruction -> OpenAI system message
 	// Gemini may provide `systemInstruction` or `system_instruction`; support both keys.
-	systemInstruction := root.Get("systemInstruction")
-	if !systemInstruction.Exists() {
-		systemInstruction = root.Get("system_instruction")
-	}
+	systemInstruction := translatorcommon.GeminiField(
+		root,
+		gjson.Result.IsObject,
+		"systemInstruction",
+		"system_instruction",
+	)
 	if systemInstruction.Exists() {
 		parts := systemInstruction.Get("parts")
 		msg := []byte(`{"role":"system","content":[]}`)
@@ -203,7 +164,7 @@ func ConvertGeminiRequestToOpenAI(modelName string, inputRawJSON []byte, stream 
 							if functionCall := translatorcommon.GeminiFunctionCall(part); functionCall.IsObject() &&
 								role == "assistant" {
 								functionName := functionCall.Get("name").String()
-								argumentsRaw := ""
+								argumentsRaw := "{}"
 								if args := functionCall.Get("args"); args.Exists() {
 									argumentsRaw = args.Raw
 								}
@@ -216,11 +177,7 @@ func ConvertGeminiRequestToOpenAI(modelName string, inputRawJSON []byte, stream 
 								toolCall := []byte(`{"id":"","type":"function","function":{"name":"","arguments":""}}`)
 								toolCall, _ = sjson.SetBytes(toolCall, "id", toolCallID)
 								toolCall, _ = sjson.SetBytes(toolCall, "function.name", functionName)
-								if argumentsRaw != "" {
-									toolCall, _ = sjson.SetBytes(toolCall, "function.arguments", argumentsRaw)
-								} else {
-									toolCall, _ = sjson.SetBytes(toolCall, "function.arguments", "{}")
-								}
+								toolCall, _ = sjson.SetBytes(toolCall, "function.arguments", argumentsRaw)
 
 								toolCallsWrapper, _ = sjson.SetRawBytes(toolCallsWrapper, "arr.-1", toolCall)
 								toolCallsCount++
@@ -286,8 +243,11 @@ func ConvertGeminiRequestToOpenAI(modelName string, inputRawJSON []byte, stream 
 	if tools := root.Get("tools"); tools.Exists() && tools.IsArray() {
 		tools.ForEach(
 			func(_, tool gjson.Result) bool {
-				if functionDeclarations := tool.Get("functionDeclarations"); functionDeclarations.Exists() &&
-					functionDeclarations.IsArray() {
+				if functionDeclarations := translatorcommon.GeminiField(
+					tool,
+					gjson.Result.IsArray, "functionDeclarations", "function_declaration"+
+						"s",
+				); functionDeclarations.IsArray() {
 					functionDeclarations.ForEach(
 						func(_, funcDecl gjson.Result) bool {
 							openAITool := []byte(`{"type":"function","function":{"name":"","description":""}}`)
@@ -297,12 +257,15 @@ func ConvertGeminiRequestToOpenAI(modelName string, inputRawJSON []byte, stream 
 							)
 
 							// Convert parameters schema
-							if parameters := funcDecl.Get("parameters"); parameters.Exists() {
+							if parameters := funcDecl.Get("parameters"); parameters.IsObject() {
 								openAITool, _ = sjson.SetRawBytes(
 									openAITool, "function.parameters",
 									translatorcommon.NormalizeGeminiSchema(parameters, true),
 								)
-							} else if parameters := funcDecl.Get("parametersJsonSchema"); parameters.Exists() {
+							} else if parameters := translatorcommon.GeminiField(
+								funcDecl, gjson.Result.IsObject, "parametersJsonSchema",
+								"parameters_json_schema",
+							); parameters.IsObject() {
 								openAITool, _ = sjson.SetRawBytes(
 									openAITool, "function.parameters",
 									translatorcommon.NormalizeGeminiSchema(parameters, false),
@@ -319,24 +282,50 @@ func ConvertGeminiRequestToOpenAI(modelName string, inputRawJSON []byte, stream 
 		)
 	}
 
-	// Tool choice mapping (Gemini doesn't have direct equivalent, but we can handle it)
-	if toolConfig := root.Get("toolConfig"); toolConfig.Exists() {
-		if functionCallingConfig := toolConfig.Get("functionCallingConfig"); functionCallingConfig.Exists() {
-			mode := functionCallingConfig.Get("mode").String()
-			switch mode {
-			case "NONE":
-				out, _ = sjson.SetBytes(out, "tool_choice", "none")
-			case "AUTO":
-				out, _ = sjson.SetBytes(out, "tool_choice", "auto")
-			case "ANY":
-				out, _ = sjson.SetBytes(out, "tool_choice", "required")
-				if names := functionCallingConfig.Get("allowedFunctionNames").Array(); len(names) == 1 {
-					out, _ = sjson.SetBytes(
-						out, "tool_choice",
-						map[string]any{"type": "function", "function": map[string]string{"name": names[0].String()}},
-					)
-				}
+	toolConfig := translatorcommon.GeminiField(root, gjson.Result.IsObject, "toolConfig", "tool_config")
+	calling := translatorcommon.GeminiField(
+		toolConfig,
+		gjson.Result.IsObject,
+		"functionCallingConfig",
+		"function_calling_config",
+	)
+	switch strings.ToUpper(strings.TrimSpace(calling.Get("mode").String())) {
+	case "NONE":
+		out, _ = sjson.SetBytes(out, "tool_choice", "none")
+	case "AUTO":
+		out, _ = sjson.SetBytes(out, "tool_choice", "auto")
+	case "ANY":
+		names := translatorcommon.GeminiField(
+			calling, gjson.Result.IsArray,
+			"allowedFunctionNames", "allowed_function_names",
+		).
+			Array()
+		if len(names) == 0 {
+			out, _ = sjson.SetBytes(out, "tool_choice", "required")
+			break
+		}
+		allowed := make(map[string]bool, len(names))
+		for _, name := range names {
+			if name.Type == gjson.String && name.String() != "" {
+				allowed[name.String()] = true
 			}
+		}
+		var selected [][]byte
+		for _, tool := range gjson.GetBytes(out, "tools").Array() {
+			if allowed[tool.Get("function.name").String()] {
+				selected = append(selected, []byte(tool.Raw))
+			}
+		}
+		switch len(selected) {
+		case 0:
+			out, _ = sjson.SetBytes(out, "tool_choice", "none")
+		case 1:
+			choice := []byte(`{"type":"function","function":{}}`)
+			choice, _ = sjson.SetBytes(choice, "function.name", gjson.GetBytes(selected[0], "function.name").String())
+			out, _ = sjson.SetRawBytes(out, "tool_choice", choice)
+		default:
+			out, _ = sjson.SetRawBytes(out, "tools", translatorcommon.JoinRawArray(selected))
+			out, _ = sjson.SetBytes(out, "tool_choice", "required")
 		}
 	}
 

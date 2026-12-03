@@ -2439,3 +2439,67 @@ func TestConvertGeminiResponseToOpenAIResponsesNonStreamTerminalClassification(t
 		)
 	}
 }
+
+func TestGeminiResponsesEchoDoesNotCoerceNullOrWrongTypes(t *testing.T) {
+	request := []byte(`{"model":"requested-model","temperature":0,"store":false,"parallel_tool_calls":null,
+		"max_tool_calls":"not-a-number","tools":null,"instructions":false,"metadata":{"id":9007199254740993}}`)
+	frame := []byte(
+		`{"modelVersion":"reported-model","candidates":[{"content":{"parts":[{"text":` +
+			`"hello"}]},"finishReason":"STOP"}]}`,
+	)
+	assert := func(response gjson.Result) {
+		t.Helper()
+		if response.Get("model").Str != "reported-model" || response.Get("temperature").Type != gjson.Number ||
+			response.Get("temperature").Int() != 0 || response.Get("store").Type != gjson.False ||
+			response.Get("parallel_tool_calls").Exists() || response.Get("max_tool_calls").Exists() ||
+			response.Get("tools").Exists() || response.Get("instructions").Exists() ||
+			response.Get("metadata.id").Raw != "9007199254740993" {
+			t.Fatalf("incorrect response echo: %s", response.Raw)
+		}
+	}
+	assert(
+		gjson.ParseBytes(
+			ConvertGeminiResponseToOpenAIResponsesNonStream(t.Context(), "gemini-3-pro", request, nil, frame, nil),
+		),
+	)
+	var state any
+	for _, event := range translateGeminiFrameWithEOF(t.Context(), "gemini-3-pro", request, nil, frame, &state) {
+		if kind, node := parseSSEEvent(t, event); kind == "response.completed" {
+			assert(node.Get("response"))
+			return
+		}
+	}
+	t.Fatal("missing completed event")
+}
+
+func TestGeminiResponsesDistinctCandidatesDoNotShareCallIDs(t *testing.T) {
+	frame := []byte(
+		`{"candidates":[{"index":0,"content":{"parts":[{"functionCall":{"id":"shared",` +
+			`"name":"lookup","args":null}}]},"finishReason":"STOP"},{"index":1,"content":` +
+			`{"parts":[{"functionCall":{"id":"shared","name":"lookup","args":{"id":7}}}]},"finishReason":"STOP"}]}`,
+	)
+	assert := func(response gjson.Result) {
+		t.Helper()
+		first, second := response.Get("output.0"), response.Get("output.1")
+		if first.Get("call_id").Str != "shared" || first.Get("arguments").Str != "{}" ||
+			second.Get(
+				"call_id",
+			).Str == "" || second.Get("call_id").Str == "shared" || second.Get("id").Str == first.Get("id").Str ||
+			second.Get("arguments").Str != `{"id":7}` {
+			t.Fatalf("tool call identity was lost: %s", response.Raw)
+		}
+	}
+	assert(
+		gjson.ParseBytes(
+			ConvertGeminiResponseToOpenAIResponsesNonStream(t.Context(), "gemini-3-pro", nil, nil, frame, nil),
+		),
+	)
+	var state any
+	for _, event := range translateGeminiFrameWithEOF(t.Context(), "gemini-3-pro", nil, nil, frame, &state) {
+		if kind, node := parseSSEEvent(t, event); kind == "response.completed" {
+			assert(node.Get("response"))
+			return
+		}
+	}
+	t.Fatal("missing completed event")
+}

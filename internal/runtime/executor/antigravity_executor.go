@@ -33,6 +33,7 @@ import (
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/registry"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/runtime/executor/helps"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/thinking"
+	antigravitythinking "github.com/Pyrokine/CLIProxyAPI/v6/internal/thinking/provider/antigravity"
 	antigravityclaude "github.com/Pyrokine/CLIProxyAPI/v6/internal/translator/antigravity/claude"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/util"
 	sdkAuth "github.com/Pyrokine/CLIProxyAPI/v6/sdk/auth"
@@ -195,8 +196,9 @@ func (e *AntigravityExecutor) prepareAntigravitySignedRequest(
 		return prepared, err
 	}
 	source := req.Payload
+	readOnly := antigravitySignatureStateReadOnly(ctx, opts)
 	translate := func(scope string) error {
-		prepared.ctx = cache.WithSignatureCacheScope(ctx, scope, opts.CountTokens)
+		prepared.ctx = cache.WithSignatureCacheScope(ctx, scope, readOnly)
 		payload, err := validateAntigravityRequestSignatures(prepared.ctx, model, opts.SourceFormat, source)
 		if err != nil {
 			return err
@@ -1145,7 +1147,7 @@ func (e *AntigravityExecutor) sendAcrossBaseURLs(
 		if oversize {
 			bodyBytes = bodyBytes[:50<<20]
 		}
-		bodyBytes = antigravityVisibleErrorBody(httpResp.StatusCode, bodyBytes)
+		bodyBytes = antigravityVisibleErrorBody(httpResp.StatusCode, unwrapAntigravityRPCError(bodyBytes))
 		appendAPIResponseChunk(ctx, e.cfg, bodyBytes)
 		antigravityReleaseDeniedTransport(auth, httpResp.StatusCode, bodyBytes)
 		if errRead != nil {
@@ -1414,6 +1416,7 @@ func (a *antigravityStreamPayloadAssembler) appendLine(line []byte) ([]byte, err
 		trimmed = bytes.TrimSpace(trimmed[len("data:"):])
 	}
 	if len(a.pending) == 0 {
+		trimmed = unwrapAntigravityRPCError(trimmed)
 		if len(trimmed) == 0 || trimmed[0] != '{' {
 			return nil, nil
 		}
@@ -1455,8 +1458,7 @@ func antigravityStreamPayloadTerminal(payload []byte) bool {
 		"response.candidates.0.finishReason",
 		"candidates.0.finishReason",
 	} {
-		finishReason := gjson.GetBytes(payload, path)
-		if finishReason.Exists() && strings.TrimSpace(finishReason.String()) != "" {
+		if geminiTerminalFinish(gjson.GetBytes(payload, path)) {
 			return true
 		}
 	}
@@ -1469,11 +1471,27 @@ func antigravityIncompleteStreamError() error {
 	}
 }
 
+func unwrapAntigravityRPCError(payload []byte) []byte {
+	trimmed := bytes.TrimSpace(payload)
+	if len(trimmed) == 0 || trimmed[0] != '[' || !gjson.ValidBytes(trimmed) {
+		return payload
+	}
+	items := gjson.ParseBytes(trimmed).Array()
+	if len(items) != 1 || !items[0].IsObject() {
+		return payload
+	}
+	if items[0].Get("error").IsObject() || items[0].Get("response.error").IsObject() {
+		return []byte(items[0].Raw)
+	}
+	return payload
+}
+
 func antigravityStreamPayloadError(auth *cliproxyauth.Auth, payload []byte, headers http.Header) (error, bool) {
+	payload = unwrapAntigravityRPCError(payload)
 	upstreamError := gjson.GetBytes(payload, "error")
-	if !upstreamError.IsObject() {
+	if !hasAntigravityMetadata(upstreamError) {
 		upstreamError = gjson.GetBytes(payload, "response.error")
-		if !upstreamError.IsObject() {
+		if !hasAntigravityMetadata(upstreamError) {
 			return nil, false
 		}
 		var err error
@@ -1481,19 +1499,7 @@ func antigravityStreamPayloadError(auth *cliproxyauth.Auth, payload []byte, head
 			return openAICompatResponseFailure(err, cliproxyexecutor.ExecutionOutcomeFailed), true
 		}
 	}
-	statusCode := int(upstreamError.Get("code").Int())
-	if statusCode < http.StatusBadRequest || statusCode > 599 {
-		switch upstreamError.Get("status").Str {
-		case "UNAUTHENTICATED":
-			statusCode = http.StatusUnauthorized
-		case "PERMISSION_DENIED":
-			statusCode = http.StatusForbidden
-		case "RESOURCE_EXHAUSTED":
-			statusCode = http.StatusTooManyRequests
-		default:
-			statusCode = http.StatusBadGateway
-		}
-	}
+	statusCode := antigravityRPCStatus(upstreamError)
 	antigravityReleaseDeniedTransport(auth, statusCode, payload)
 	switch statusCode {
 	case http.StatusUnauthorized, http.StatusForbidden, http.StatusTooManyRequests:
@@ -1501,6 +1507,48 @@ func antigravityStreamPayloadError(auth *cliproxyauth.Auth, payload []byte, head
 	default:
 		return newUpstreamStatusErr(statusCode, payload, headers), true
 	}
+}
+
+func antigravityRPCStatus(rpc gjson.Result) int {
+	code := rpc.Get("code")
+	if code.Type == gjson.Number && code.Float() == float64(code.Int()) && code.Int() >= 400 && code.Int() <= 599 {
+		return int(code.Int())
+	}
+	switch strings.ToUpper(strings.TrimSpace(rpc.Get("status").Str)) {
+	case "UNAUTHENTICATED":
+		return http.StatusUnauthorized
+	case "PERMISSION_DENIED":
+		return http.StatusForbidden
+	case "RESOURCE_EXHAUSTED":
+		return http.StatusTooManyRequests
+	case "UNAVAILABLE":
+		return http.StatusServiceUnavailable
+	case "DEADLINE_EXCEEDED":
+		return http.StatusGatewayTimeout
+	case "INVALID_ARGUMENT", "FAILED_PRECONDITION", "OUT_OF_RANGE":
+		return http.StatusBadRequest
+	case "NOT_FOUND":
+		return http.StatusNotFound
+	}
+	if code.Type == gjson.Number && code.Float() == float64(code.Int()) {
+		switch code.Int() {
+		case 3, 9, 11:
+			return http.StatusBadRequest
+		case 4:
+			return http.StatusGatewayTimeout
+		case 5:
+			return http.StatusNotFound
+		case 7:
+			return http.StatusForbidden
+		case 8:
+			return http.StatusTooManyRequests
+		case 14:
+			return http.StatusServiceUnavailable
+		case 16:
+			return http.StatusUnauthorized
+		}
+	}
+	return http.StatusBadGateway
 }
 
 // Execute performs a non-streaming request to the Antigravity API.
@@ -1866,7 +1914,8 @@ func (e *AntigravityExecutor) executeClaudeNonStream(
 			continue
 		}
 		streamUsage.observeGeminiStream(payload)
-		replayAccumulator.observeSSELine(payload)
+		cleaned, _ := stripGeminiStreamContinuation(payload)
+		replayAccumulator.observeSSELine(cleaned)
 		if errUpstream, failed := antigravityStreamPayloadError(auth, payload, httpResp.Header); failed {
 			appendAPIResponseChunk(ctx, e.cfg, []byte(errUpstream.Error()))
 			recordAPIResponseError(ctx, e.cfg, errUpstream)
@@ -1878,7 +1927,7 @@ func (e *AntigravityExecutor) executeClaudeNonStream(
 		}
 		observeResponseTokenEvent(ctx, payload)
 		reporter.observeResponseModel(payload)
-		buffer.Write(payload)
+		buffer.Write(cleaned)
 		buffer.WriteByte('\n')
 	}
 	if errScan := antigravityResponseReadError(ctx, scanner.Err()); errScan != nil {
@@ -1943,6 +1992,32 @@ func (e *AntigravityExecutor) executeClaudeNonStream(
 	reporter.ensurePublished(ctx)
 
 	return resp, nil
+}
+
+func hasAntigravityMetadata(metadata gjson.Result) bool {
+	if !metadata.IsObject() {
+		return false
+	}
+	hasValue := false
+	metadata.ForEach(
+		func(_, value gjson.Result) bool {
+			switch value.Type {
+			case gjson.String:
+				hasValue = strings.TrimSpace(value.Str) != ""
+			case gjson.JSON:
+				if value.IsArray() {
+					hasValue = len(value.Array()) != 0
+				} else {
+					hasValue = hasAntigravityMetadata(value)
+				}
+			case gjson.Null:
+			default:
+				hasValue = true
+			}
+			return !hasValue
+		},
+	)
+	return hasValue
 }
 
 func (e *AntigravityExecutor) convertStreamToNonStream(stream []byte) ([]byte, error) {
@@ -2054,9 +2129,19 @@ func (e *AntigravityExecutor) convertStreamToNonStream(stream []byte) ([]byte, e
 				filterFinish = candidateFields["finishReason"]
 			}
 			for key, value := range candidateFields {
-				if key != "content" {
-					candidate[key] = value
+				switch key {
+				case "content":
+					continue
+				case "finishReason":
+					if strings.TrimSpace(gjson.ParseBytes(value).Str) == "" {
+						continue
+					}
+				case "groundingMetadata", "citationMetadata":
+					if candidate[key] != nil && !hasAntigravityMetadata(gjson.ParseBytes(value)) {
+						continue
+					}
 				}
+				candidate[key] = value
 			}
 			if contentNode := candidateNode.Get("content"); contentNode.Exists() {
 				if !contentNode.IsObject() {
@@ -2419,7 +2504,8 @@ func (e *AntigravityExecutor) ExecuteStream(
 			// Filter usage metadata for all models
 			// Only retain usage statistics in the terminal chunk
 			payload = filterSSEUsageMetadata(payload)
-			replayAccumulator.observeSSELine(payload)
+			cleaned, _ := stripGeminiStreamContinuation(payload)
+			replayAccumulator.observeSSELine(cleaned)
 			if errUpstream, failed := antigravityStreamPayloadError(auth, payload, resp.Header); failed {
 				recordAPIResponseError(ctx, e.cfg, errUpstream)
 				publishStreamFailure(errUpstream)
@@ -2432,6 +2518,9 @@ func (e *AntigravityExecutor) ExecuteStream(
 
 			observeResponseTokenEvent(ctx, payload)
 			reporter.observeResponseModel(payload)
+			if responseFormat != sdktranslator.FormatGemini && responseFormat != sdktranslator.FormatAntigravity {
+				payload = cleaned
+			}
 			if reason := geminiFilterReason(payload); reason == "prompt_blocked" {
 				promptBlocked = true
 			} else if reason != "" && filterPayload == nil && !terminalDelivered {
@@ -2657,6 +2746,11 @@ func (e *AntigravityExecutor) CountTokens(
 		originalTranslated, payloadRequestedModel(opts, req.Model), payloadRequestPath(opts), opts.Headers,
 		e.Identifier(),
 	)
+	payload = antigravitythinking.NormalizeRequestGenerationConfig(payload)
+	payload, err = finalizeAntigravityGenerationConfig(payload)
+	if err != nil {
+		return cliproxyexecutor.Response{}, fmt.Errorf("prepare Antigravity count generation config: %w", err)
+	}
 	payload = e.obfuscateSensitiveWords(payload)
 	payload = sanitizeAntigravityGeminiRequestSignatures(baseModel, payload)
 	payload, _, errReplay := prepareAntigravityGeminiReasoningReplayPayload(
@@ -2675,9 +2769,13 @@ func (e *AntigravityExecutor) CountTokens(
 		"project",
 		"model",
 		"request.safetySettings",
+		"request.safety_settings",
 		"request.toolConfig",
+		"request.tool_config",
 		"request.labels",
 		"request.sessionId",
+		"request.session_id",
+		"request.stream",
 	} {
 		payload = deleteJSONField(payload, field)
 	}
@@ -2736,7 +2834,7 @@ func (e *AntigravityExecutor) CountTokens(
 	if errClose := httpResp.Body.Close(); errClose != nil {
 		log.Errorf("antigravity executor: close response body error: %v", errClose)
 	}
-	bodyBytes = antigravityVisibleErrorBody(httpResp.StatusCode, bodyBytes)
+	bodyBytes = antigravityVisibleErrorBody(httpResp.StatusCode, unwrapAntigravityRPCError(bodyBytes))
 	appendAPIResponseChunk(ctx, e.cfg, bodyBytes)
 	if errRead != nil {
 		recordAPIResponseError(ctx, e.cfg, errRead)
@@ -2760,9 +2858,10 @@ func (e *AntigravityExecutor) CountTokens(
 			recordAPIResponseError(ctx, e.cfg, err)
 			return cliproxyexecutor.Response{}, err
 		}
-		if embedded := geminiAcceptedResponseError(bodyBytes, httpResp.Header); embedded != nil {
-			recordAPIResponseError(ctx, e.cfg, embedded)
-			return cliproxyexecutor.Response{}, embedded
+		if embedded, failed := antigravityStreamPayloadError(auth, bodyBytes, httpResp.Header); failed {
+			err := acceptedRequestError{responseStartedError{cause: embedded}}
+			recordAPIResponseError(ctx, e.cfg, err)
+			return cliproxyexecutor.Response{}, err
 		}
 		count, errCount := parseUpstreamTokenCount(bodyBytes, "totalTokens")
 		if errCount != nil {
@@ -3557,6 +3656,7 @@ func (e *AntigravityExecutor) prepareAntigravityRequestPayload(
 	)
 	legacySession := gjson.GetBytes(payload, antigravitySessionIDPath).Raw
 
+	payload = antigravitythinking.NormalizeRequestGenerationConfig(payload)
 	isClaudeModel := strings.Contains(baseModel, "claude")
 	useAntigravitySchema := isClaudeModel || strings.Contains(baseModel, "gemini-3-pro") || strings.Contains(
 		baseModel, "gemini-3.1-pro",
@@ -3602,6 +3702,7 @@ func (e *AntigravityExecutor) prepareAntigravityRequestPayload(
 		opts.Headers,
 		e.Identifier(),
 	)
+	payload = antigravitythinking.NormalizeRequestGenerationConfig(payload)
 	if maxOut := gjson.GetBytes(payload, "request.generationConfig.maxOutputTokens"); maxOut.Type == gjson.Number {
 		finalModel := gjson.GetBytes(payload, "model").String()
 		info := registry.LookupModelInfo(finalModel, e.Identifier())
@@ -3663,7 +3764,12 @@ func (e *AntigravityExecutor) prepareAntigravityRequestPayload(
 			if errSet != nil {
 				return nil, "", fmt.Errorf("disable compaction tools: %w", errSet)
 			}
-			payload = deleteJSONField(payload, "request.tool_choice")
+			for _, field := range []string{
+				"request.tool_config", "request.tool_choice", "request.toolChoice",
+				"tools", "toolConfig", "tool_config", "tool_choice", "toolChoice",
+			} {
+				payload = deleteJSONField(payload, field)
+			}
 			for _, container := range antigravityGenerationConfigContainers {
 				for _, field := range []string{
 					"responseSchema", "response_schema", "responseJsonSchema", "response_json_schema",
@@ -3677,6 +3783,11 @@ func (e *AntigravityExecutor) prepareAntigravityRequestPayload(
 		}
 	}
 
+	payload, err := finalizeAntigravityGenerationConfig(payload)
+	if err != nil {
+		return nil, "", fmt.Errorf("prepare Antigravity generation config: %w", err)
+	}
+
 	// Keep the provisional ID used by replay; the scoped ID is written only to the HTTP body.
 	wireSession := ""
 	if !isAntigravityImageModel(baseModel) {
@@ -3685,6 +3796,38 @@ func (e *AntigravityExecutor) prepareAntigravityRequestPayload(
 		)
 	}
 	return payload, wireSession, nil
+}
+
+// finalizeAntigravityGenerationConfig keeps settings and a native response schema in one wire envelope.
+func finalizeAntigravityGenerationConfig(payload []byte) ([]byte, error) {
+	canonical, alternate := antigravityGenerationConfigContainers[0], antigravityGenerationConfigContainers[1]
+	alias := gjson.GetBytes(payload, alternate)
+	if !alias.IsObject() {
+		return payload, nil
+	}
+	if len(alias.Map()) == 0 {
+		return sjson.DeleteBytes(payload, alternate)
+	}
+	settings := gjson.GetBytes(payload, canonical)
+	if !settings.IsObject() {
+		return payload, nil
+	}
+	for _, key := range antigravityGenerationSchemaKeys {
+		if settings.Get(key).Exists() {
+			return payload, nil
+		}
+	}
+	var fields map[string]json.RawMessage
+	for _, group := range []gjson.Result{alias, settings} {
+		if err := json.Unmarshal([]byte(group.Raw), &fields); err != nil {
+			return nil, err
+		}
+	}
+	updated, err := sjson.SetBytes(payload, alternate, fields)
+	if err != nil {
+		return nil, err
+	}
+	return sjson.DeleteBytes(updated, canonical)
 }
 
 func capAntigravityClaudeThinkingBudget(payload []byte, limit int64, info *registry.ModelInfo) ([]byte, error) {

@@ -2,10 +2,12 @@ package auth
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/auth/antigravity"
@@ -43,6 +45,9 @@ func (AntigravityAuthenticator) Login(ctx context.Context, cfg *config.Config, o
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if opts == nil {
 		opts = &LoginOptions{}
 	}
@@ -59,7 +64,8 @@ func (AntigravityAuthenticator) Login(ctx context.Context, cfg *config.Config, o
 		return nil, fmt.Errorf("antigravity: failed to generate state: %w", err)
 	}
 
-	srv, port, cbChan, errServer := startAntigravityCallbackServer(callbackPort)
+	callback := antigravityCallback{results: make(chan *misc.OAuthCallback, 1)}
+	srv, port, errServer := startAntigravityCallbackServer(callbackPort, callback.handler(state))
 	if errServer != nil {
 		return nil, fmt.Errorf("antigravity: failed to start callback server: %w", errServer)
 	}
@@ -76,62 +82,22 @@ func (AntigravityAuthenticator) Login(ctx context.Context, cfg *config.Config, o
 
 	fmt.Println("Waiting for antigravity authentication callback...")
 
-	var cbRes callbackResult
-	timeoutTimer := time.NewTimer(5 * time.Minute)
-	defer timeoutTimer.Stop()
-
-	var manualPromptTimer *time.Timer
-	var manualPromptC <-chan time.Time
-	if opts.Prompt != nil {
-		manualPromptTimer = time.NewTimer(15 * time.Second)
-		manualPromptC = manualPromptTimer.C
-		defer manualPromptTimer.Stop()
+	cbRes, err := misc.WaitForOAuthCallback(ctx, "antigravity", opts.Prompt, callback.results, nil)
+	if errors.Is(err, misc.ErrOAuthCallbackTimeout) {
+		return nil, fmt.Errorf("antigravity: authentication timed out")
 	}
-
-waitForCallback:
-	for {
-		select {
-		case res := <-cbChan:
-			cbRes = res
-			break waitForCallback
-		case <-manualPromptC:
-			manualPromptC = nil
-			if manualPromptTimer != nil {
-				manualPromptTimer.Stop()
-			}
-			select {
-			case res := <-cbChan:
-				cbRes = res
-				break waitForCallback
-			default:
-			}
-			input, errPrompt := opts.Prompt("Paste the antigravity callback URL (or press Enter to keep waiting): ")
-			if errPrompt != nil {
-				return nil, errPrompt
-			}
-			parsed, errParse := misc.ParseOAuthCallback(input)
-			if errParse != nil {
-				return nil, errParse
-			}
-			if parsed == nil {
-				continue
-			}
-			cbRes = callbackResult{
-				Code:  parsed.Code,
-				State: parsed.State,
-				Error: parsed.Error,
-			}
-			break waitForCallback
-		case <-timeoutTimer.C:
-			return nil, fmt.Errorf("antigravity: authentication timed out")
-		}
+	if err != nil {
+		return nil, err
 	}
-
-	if cbRes.Error != "" {
-		return nil, fmt.Errorf("antigravity: authentication failed: %s", cbRes.Error)
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	if cbRes.State != state {
 		return nil, fmt.Errorf("antigravity: invalid state")
+	}
+	cbRes = callback.accept(cbRes)
+	if cbRes.Error != "" {
+		return nil, fmt.Errorf("antigravity: authentication failed: %s", cbRes.Error)
 	}
 	if cbRes.Code == "" {
 		return nil, fmt.Errorf("antigravity: missing authorization code")
@@ -157,23 +123,17 @@ waitForCallback:
 	}
 
 	// Fetch project ID via loadCodeAssist (same approach as Gemini CLI)
-	projectID := ""
-	if accessToken != "" {
-		fetchedProjectID, errProject := authSvc.FetchProjectID(ctx, accessToken)
-		if errProject != nil {
-			return nil, fmt.Errorf("antigravity: failed to fetch project ID: %w", errProject)
-		}
-		projectID = fetchedProjectID
-		log.Infof("antigravity: obtained project ID %s", util.HideAPIKey(projectID))
+	projectID, errProject := authSvc.FetchProjectID(ctx, accessToken)
+	if errProject != nil {
+		return nil, fmt.Errorf("antigravity: failed to fetch project ID: %w", errProject)
 	}
+	log.Infof("antigravity: obtained project ID %s", util.HideAPIKey(projectID))
 	if strings.TrimSpace(projectID) == "" {
 		return nil, fmt.Errorf("antigravity: project ID discovery returned empty project")
 	}
 
 	fmt.Println("Antigravity authentication successful")
-	if projectID != "" {
-		fmt.Printf("Using GCP project: %s\n", util.HideAPIKey(projectID))
-	}
+	fmt.Printf("Using GCP project: %s\n", util.HideAPIKey(projectID))
 	return BuildAntigravityAuth(
 		&AntigravityTokenResponse{
 			AccessToken:  tokenResp.AccessToken,
@@ -184,50 +144,61 @@ waitForCallback:
 	), nil
 }
 
-type callbackResult struct {
-	Code  string
-	Error string
-	State string
+type antigravityCallback struct {
+	first   atomic.Pointer[misc.OAuthCallback]
+	results chan *misc.OAuthCallback
 }
 
-func startAntigravityCallbackServer(port int) (*http.Server, int, <-chan callbackResult, error) {
+func (c *antigravityCallback) accept(result *misc.OAuthCallback) *misc.OAuthCallback {
+	if c.first.CompareAndSwap(nil, result) {
+		return result
+	}
+	return c.first.Load()
+}
+
+func startAntigravityCallbackServer(port int, callback http.HandlerFunc) (*http.Server, int, error) {
 	if port <= 0 {
 		port = antigravity.CallbackPort
 	}
-	addr := fmt.Sprintf(":%d", port)
-	listener, err := net.Listen("tcp", addr)
+	listener, err := net.Listen("tcp4", net.JoinHostPort("127.0.0.1", fmt.Sprint(port)))
 	if err != nil {
-		return nil, 0, nil, err
+		return nil, 0, err
 	}
 	port = listener.Addr().(*net.TCPAddr).Port
-	resultCh := make(chan callbackResult, 1)
 
 	mux := http.NewServeMux()
-	mux.HandleFunc(
-		"/oauth-callback", func(w http.ResponseWriter, r *http.Request) {
-			q := r.URL.Query()
-			res := callbackResult{
-				Code:  strings.TrimSpace(q.Get("code")),
-				Error: strings.TrimSpace(q.Get("error")),
-				State: strings.TrimSpace(q.Get("state")),
-			}
-			resultCh <- res
-			if res.Code != "" && res.Error == "" {
-				_, _ = w.Write([]byte("<h1>Login successful</h1><p>You can close this window.</p>"))
-			} else {
-				_, _ = w.Write([]byte("<h1>Login failed</h1><p>Please check the CLI output.</p>"))
-			}
-		},
-	)
+	mux.HandleFunc("/oauth-callback", callback)
 
-	srv := &http.Server{Handler: mux}
+	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
 	go func() {
-		if errServe := srv.Serve(listener); errServe != nil && !strings.Contains(errServe.Error(), "Server closed") {
-			log.Warnf("antigravity callback server error: %v", errServe)
+		if err := srv.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			log.Warnf("antigravity callback server error: %v", err)
 		}
 	}()
 
-	return srv, port, resultCh, nil
+	return srv, port, nil
+}
+
+func (c *antigravityCallback) handler(state string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		res := &misc.OAuthCallback{
+			Code:  strings.TrimSpace(q.Get("code")),
+			Error: strings.TrimSpace(q.Get("error")),
+			State: q.Get("state"),
+		}
+		if r.Method != http.MethodGet || res.State != state || (res.Code == "" && res.Error == "") {
+			http.Error(w, "Invalid OAuth callback", http.StatusBadRequest)
+			return
+		}
+		if c.accept(res) != res {
+			http.Error(w, "OAuth callback already received", http.StatusConflict)
+			return
+		}
+		c.results <- res
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = w.Write([]byte("<h1>OAuth callback received</h1><p>Return to the CLI for the login result.</p>"))
+	}
 }
 
 // FetchAntigravityProjectID exposes project discovery for external callers.

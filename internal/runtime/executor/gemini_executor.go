@@ -430,6 +430,10 @@ func handleGeminiStreamResponse(
 		abnormalFinish := ""
 		var filterFrame []byte
 		var promptBlocked bool
+		requiresTerminal := provider == "gemini" || strings.HasPrefix(
+			httpResp.Header.Get("Content-Type"), "text/event-stream",
+		)
+		preserveContinuation := from == sdktranslator.FormatGemini || from == sdktranslator.FormatGeminiCLI
 		emit := func(frame []byte) bool {
 			lines := sdktranslator.TranslateStream(
 				ctx, to, from, req.Model, opts.OriginalRequest, body, bytes.Clone(frame), &param,
@@ -478,30 +482,45 @@ func handleGeminiStreamResponse(
 				return
 			}
 			receivedResponse = true
-			terminal := isGeminiStreamTerminalChunk(payload)
-			receivedTerminal = receivedTerminal || terminal
-			if filter := geminiFilterReason(payload); filter == "prompt_blocked" {
-				promptBlocked = true
-			} else if filter != "" && filterFrame == nil && !terminalDelivered {
-				filterFrame = bytes.Clone(line)
+			frame := line
+			if !preserveContinuation || !requiresTerminal {
+				cleaned, continuation := stripGeminiStreamContinuation(frame)
+				requiresTerminal = requiresTerminal || continuation
+				if !preserveContinuation {
+					frame = cleaned
+				}
+			}
+			if filter := geminiFilterReason(payload); filter != "" {
+				if filter == "prompt_blocked" {
+					promptBlocked = true
+				} else if !terminalDelivered {
+					filterFrame = bytes.Clone(frame)
+				}
+				continue
 			}
 			if promptBlocked || filterFrame != nil || abnormalFinish != "" {
 				continue
 			}
+			terminal := isGeminiStreamTerminalChunk(payload)
 			visible, reason := inspectGeminiOutput(payload)
 			visibleOutput = visibleOutput || visible
 			if reason != "" && !visibleOutput {
 				abnormalFinish = reason
 				continue
 			}
-			thoughtOutput = thoughtOutput || geminiHasThoughtText(payload)
+			thought := geminiHasThoughtText(payload)
+			thoughtOutput = thoughtOutput || thought
 			if !visibleOutput && !thoughtOutput && gjson.ValidBytes(payload) {
+				receivedTerminal = receivedTerminal || terminal
 				continue
 			}
-			frame := line
 			if provider == "gemini" {
-				frame = jsonPayload(filterSSEUsageMetadata(line))
+				frame = jsonPayload(filterSSEUsageMetadata(frame))
+			} else if provider == "vertex" && !terminal && !(receivedTerminal && !visible && !thought) {
+				// Send preview counts as CPA metadata; the final usage-only frame can follow STOP without a trace ID.
+				frame, _ = stripUsageMetadataFromJSON(jsonPayload(frame))
 			}
+			receivedTerminal = receivedTerminal || terminal
 			if !emit(frame) {
 				return
 			}
@@ -513,15 +532,12 @@ func handleGeminiStreamResponse(
 			return
 		}
 		var failure error
-		requiresTerminal := provider == "gemini" || strings.HasPrefix(
-			httpResp.Header.Get("Content-Type"), "text/event-stream",
-		)
 		switch {
 		case promptBlocked:
 			failure = geminiPromptBlocked()
 		case abnormalFinish != "" && filterFrame == nil:
 			failure = geminiAbnormalOutputError(abnormalFinish)
-		case requiresTerminal && !receivedTerminal && receivedResponse:
+		case requiresTerminal && !receivedTerminal && receivedResponse && filterFrame == nil:
 			failure = codexIncompleteStreamError{
 				code: http.StatusBadGateway, msg: "gemini executor: upstream stream ended before a terminal frame",
 			}
@@ -645,7 +661,7 @@ func inspectGeminiOutput(payload []byte) (visible bool, abnormalFinish string) {
 					"text", "functionCall.name", "function_call.name", "inlineData.data", "inline_data.data",
 					"fileData.fileUri", "file_data.file_uri", "executableCode.code", "executable_code.code",
 					"codeExecutionResult.outcome", "codeExecutionResult.output", "code_execution_result.outcome",
-					"code_execution_result.output",
+					"code_execution_result.output", "audioTranscription.text", "audio_transcription.text",
 				} {
 					if value := part.Get(field); value.Type == gjson.String && strings.TrimSpace(value.String()) != "" {
 						visible = true
@@ -957,6 +973,7 @@ func (e *GeminiExecutor) executeInteractionsStream(
 		}()
 		scanner := bufio.NewScanner(httpResp.Body)
 		scanner.Buffer(nil, streamScannerBuffer)
+		scanner.Split(scanInteractionsSSELines)
 		var param any
 		inputTokensHandled := opts.SourceFormat != sdktranslator.FormatClaude ||
 			responseFormat != sdktranslator.FormatClaude
@@ -1060,11 +1077,11 @@ func (e *GeminiExecutor) executeInteractionsStream(
 			return !done
 		}
 		for scanner.Scan() {
-			line := bytes.Clone(scanner.Bytes())
+			line, terminated := bytes.CutSuffix(scanner.Bytes(), []byte("\n"))
+			line = bytes.TrimSuffix(line, []byte("\r"))
 			appendAPIResponseChunk(ctx, e.cfg, line)
-			trimmed := bytes.TrimSpace(line)
-			if len(trimmed) == 0 {
-				if !emitFrame() {
+			if len(bytes.TrimSpace(line)) == 0 {
+				if terminated && !emitFrame() {
 					return
 				}
 				continue
@@ -1096,7 +1113,7 @@ func (e *GeminiExecutor) executeInteractionsStream(
 			_ = sendStreamChunk(ctx, out, cliproxyexecutor.StreamChunk{Err: errScan})
 			return
 		}
-		if !emitFrame() {
+		if ctx.Err() != nil || !emitFrame() {
 			return
 		}
 		if !sawTerminalEvent {
@@ -1113,6 +1130,17 @@ func (e *GeminiExecutor) executeInteractionsStream(
 		}
 	}()
 	return &cliproxyexecutor.StreamResult{Headers: httpResp.Header.Clone(), Chunks: out}, nil
+}
+
+// scanInteractionsSSELines keeps line endings so an unterminated whitespace tail cannot complete a frame.
+func scanInteractionsSSELines(data []byte, atEOF bool) (int, []byte, error) {
+	if i := bytes.IndexByte(data, '\n'); i >= 0 {
+		return i + 1, data[:i+1], nil
+	}
+	if atEOF && len(data) != 0 {
+		return len(data), data, nil
+	}
+	return 0, nil, nil
 }
 
 // CountTokens counts tokens for the given request using the Gemini API.
@@ -1284,29 +1312,31 @@ func nativeInteractionsSourceFormat(format sdktranslator.Format) bool {
 }
 
 // Gemini Interactions requires id on function_call, call_id on function_result,
-// and rejects id on other steps and content parts.
+// and rejects id on unrelated steps and content parts.
 func sanitizeGeminiInteractionsUnsupportedInputIDs(body []byte) []byte {
 	input := gjson.GetBytes(body, "input")
 	if !input.IsArray() {
 		return body
 	}
-	for i, item := range input.Array() {
-		if item.Get("type").String() == "function_call" {
-			if callID := item.Get("call_id"); callID.Type == gjson.String && callID.String() != "" &&
-				item.Get("id").String() == "" {
-				body, _ = sjson.SetBytes(body, fmt.Sprintf("input.%d.id", i), callID.String())
+	sanitizeItem := func(item gjson.Result, path string) {
+		if item.Get("type").Str == "function_call" {
+			if callID := item.Get("call_id").Str; strings.TrimSpace(callID) != "" &&
+				strings.TrimSpace(item.Get("id").Str) == "" {
+				body, _ = sjson.SetBytes(body, path+".id", callID)
 			}
 			if item.Get("call_id").Exists() {
-				body, _ = sjson.DeleteBytes(body, fmt.Sprintf("input.%d.call_id", i))
+				body, _ = sjson.DeleteBytes(body, path+".call_id")
 			}
 		} else if item.Get("id").Exists() {
-			body, _ = sjson.DeleteBytes(body, fmt.Sprintf("input.%d.id", i))
+			body, _ = sjson.DeleteBytes(body, path+".id")
 		}
+	}
+	for i, item := range input.Array() {
+		stepPath := fmt.Sprintf("input.%d", i)
+		sanitizeItem(item, stepPath)
 		if content := item.Get("content"); content.IsArray() {
 			for j, part := range content.Array() {
-				if part.Get("id").Exists() {
-					body, _ = sjson.DeleteBytes(body, fmt.Sprintf("input.%d.content.%d.id", i, j))
-				}
+				sanitizeItem(part, fmt.Sprintf("%s.content.%d", stepPath, j))
 			}
 		}
 	}

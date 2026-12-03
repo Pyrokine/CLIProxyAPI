@@ -354,8 +354,12 @@ func (e *AIStudioExecutor) ExecuteStream(
 		var frames aiStudioRelayFrames
 		inputTokensHandled := opts.SourceFormat != sdktranslator.FormatClaude ||
 			cliproxyexecutor.ResponseFormatOrSource(opts) != sdktranslator.FormatClaude
-		metadataLogged, done, visibleOutput := false, false, false
+		metadataLogged, done := false, false
+		visibleOutput, thoughtOutput, sawCandidate, finished, filtered := false, false, false, false, false
 		abnormalFinish := ""
+		emptyCandidate := func() bool {
+			return sawCandidate && !visibleOutput && !thoughtOutput && !filtered
+		}
 		failStream := func(errStream error) bool {
 			recordAPIResponseError(ctx, e.cfg, errStream)
 			if ctx.Err() != nil {
@@ -405,23 +409,38 @@ func (e *AIStudioExecutor) ExecuteStream(
 			if gjson.GetBytes(payload, "error").IsObject() {
 				return failStream(aiStudioRelayError("upstream provider returned an error in the stream"))
 			}
+			filter := geminiFilterReason(payload)
+			if filter == "prompt_blocked" {
+				return failStream(geminiPromptBlocked())
+			}
 			visible, reason := inspectGeminiOutput(payload)
 			visibleOutput = visibleOutput || visible
 			if reason != "" && !visibleOutput {
 				abnormalFinish = reason
 				return true
 			}
-			if done {
+			sawCandidate = sawCandidate || gjson.GetBytes(payload, "candidates.0").IsObject()
+			thoughtOutput = thoughtOutput || geminiHasThoughtText(payload)
+			filtered = filtered || filter != ""
+			terminal := isGeminiStreamTerminalChunk(payload)
+			finished = finished || terminal
+			if done || terminal && emptyCandidate() {
 				return true
 			}
 			return emitFrame(payload)
 		}
-		finishStream := func() bool {
+		finishStream := func(relayEnded bool) bool {
 			if len(bytes.TrimSpace(frames.pending)) > 0 && !processFrame(frames.pending) {
 				return false
 			}
 			if abnormalFinish != "" && !visibleOutput {
 				return failStream(geminiAbnormalOutputError(abnormalFinish))
+			}
+			if emptyCandidate() {
+				return failStream(geminiAbnormalOutputError("empty upstream stream"))
+			}
+			if !relayEnded && !done && !finished && (visibleOutput || thoughtOutput || !frames.seenData) {
+				return failStream(aiStudioRelayError("stream closed before a terminal event"))
 			}
 			if ctx.Err() == nil {
 				_ = emitFrame([]byte("[DONE]"))
@@ -459,13 +478,13 @@ func (e *AIStudioExecutor) ExecuteStream(
 					return false
 				}
 				if done {
-					return finishStream()
+					return finishStream(false)
 				}
 			case wsrelay.MessageTypeStreamEnd, wsrelay.MessageTypeHTTPResp:
 				if !frames.feed(event.Payload, processFrame, failStream) {
 					return false
 				}
-				return finishStream()
+				return finishStream(true)
 			case wsrelay.MessageTypeError:
 				return failStream(aiStudioRelayError("relay reported an error without a cause"))
 			}
@@ -483,11 +502,7 @@ func (e *AIStudioExecutor) ExecuteStream(
 			failStream(errStream)
 			return
 		}
-		if done {
-			finishStream()
-			return
-		}
-		failStream(aiStudioRelayError("stream closed before a terminal event"))
+		finishStream(false)
 	}(firstEvent)
 	return &cliproxyexecutor.StreamResult{Headers: firstEvent.Headers.Clone(), Chunks: out}, nil
 }

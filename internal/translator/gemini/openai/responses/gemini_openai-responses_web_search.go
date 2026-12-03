@@ -55,7 +55,7 @@ func hasResponsesWebSearchTool(root gjson.Result) bool {
 
 func allowsResponsesWebSearchChoice(root gjson.Result) bool {
 	choice := root.Get("tool_choice")
-	if !choice.Exists() {
+	if !choice.Exists() || choice.Type == gjson.Null {
 		return true
 	}
 	if choice.Type == gjson.String {
@@ -72,6 +72,11 @@ func allowsResponsesWebSearchChoice(root gjson.Result) bool {
 	case "", "auto", "required":
 		return true
 	case "allowed_tools":
+		switch responsesAllowedToolsMode(choice) {
+		case "", "auto", "required", "any":
+		default:
+			return false
+		}
 		tools := choice.Get("tools")
 		if !tools.IsArray() {
 			tools = choice.Get("allowed_tools.tools")

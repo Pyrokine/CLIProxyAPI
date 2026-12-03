@@ -1593,3 +1593,58 @@ func TestConvertOpenAIResponsesRequestToGeminiBuildsGenerationConfigWithoutInter
 		t.Fatal("responseSchema should not be present")
 	}
 }
+
+func TestGeminiResponsesAllowedToolsAndOptionalFields(t *testing.T) {
+	nativeSearch := true
+	input := []byte(`{"instructions":null,"temperature":null,"top_p":false,"max_output_tokens":null,
+		"stop_sequences":[null,3,"","end"],"input":"lookup",
+		"tools":[{"type":"function","name":"lookup","parameters":{}},{"type":"function",` +
+		`"name":"ignore","parameters":{}},{"type":"web_search"}],
+		"tool_choice":{"type":"allowed_tools","mode":"required","tools":[{"type":"function",` +
+		`"name":"lookup"},{"type":"custom","name":"ignore"}]}}`)
+	out, err := convertOpenAIResponsesRequestToGemini("gemini-3-pro", input, false, &nativeSearch)
+	root := gjson.ParseBytes(out)
+	if err != nil || root.Get("systemInstruction").Exists() || root.Get("generationConfig.temperature").Exists() ||
+		root.Get("generationConfig.topP").Exists() || root.Get("generationConfig.maxOutputTokens").Exists() ||
+		root.Get("generationConfig.stopSequences.#").Int() != 1 ||
+		root.Get("tools.#").Int() != 1 || root.Get("tools.0.functionDeclarations.#").Int() != 1 ||
+		root.Get("tools.0.functionDeclarations.0.name").Str != "lookup" ||
+		root.Get("toolConfig.functionCallingConfig.allowedFunctionNames.0").Str != "lookup" {
+		t.Fatalf("incorrect allowed tools request: %s, error=%v", out, err)
+	}
+	out, err = convertOpenAIResponsesRequestToGemini(
+		"gemini-3-pro",
+		[]byte(`{"input":"lookup","tools":[{"type":"web_search"}],"tool_choice":null}`), false, &nativeSearch,
+	)
+	if err != nil || !gjson.GetBytes(out, "tools.0.googleSearch").IsObject() {
+		t.Fatalf("null tool_choice disabled default web search: %s, error=%v", out, err)
+	}
+}
+
+func TestGeminiResponsesDetachedSignatureRequiresMatchingOrigin(t *testing.T) {
+	const detached = "rs_origin_detached_after_1"
+	for _, tt := range []struct {
+		id      string
+		matches bool
+	}{
+		{"rs_origin", true}, {"rs_origin_3", true}, {"rs_other", false}, {"rs_origin_detail", false},
+	} {
+		if got := translatorcommon.ResponsesDetachedReasoningMatches(tt.id, detached); got != tt.matches {
+			t.Errorf("reasoning ID %q bound to %q: %t", tt.id, detached, got)
+		}
+	}
+}
+
+func TestGeminiResponsesClientSearchHistoryUsesObjectArguments(t *testing.T) {
+	for _, tt := range []struct{ arguments, want string }{
+		{`{"query":"lookup"}`, `{"query":"lookup"}`},
+		{`[1,2]`, `{}`},
+		{`null`, `{}`},
+	} {
+		item := gjson.Parse(`{"type":"tool_search_call","call_id":"fixture","arguments":` + tt.arguments + `}`)
+		part := buildOpenAIResponsesFunctionCallPart(item, "")
+		if got := gjson.GetBytes(part, "functionCall.args").Raw; got != tt.want {
+			t.Errorf("tool-search arguments %s produced %s", tt.arguments, got)
+		}
+	}
+}

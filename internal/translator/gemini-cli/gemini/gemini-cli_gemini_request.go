@@ -137,7 +137,8 @@ func ConvertGeminiRequestToGeminiCLI(_ string, inputRawJSON []byte, _ bool) []by
 // functionCallGroup represents a group of function calls and their responses
 type functionCallGroup struct {
 	ResponsesNeeded int
-	CallNames       []string // ordered function call names for backfilling empty response names
+	CallNames       []string // ordered function call names for responses without IDs
+	CallNamesByID   map[string]string
 }
 
 // backfillFunctionResponseName ensures that a functionResponse JSON object has a non-empty name,
@@ -188,7 +189,11 @@ func fixCLIToolResponse(input string) (string, error) {
 				log.Warnf("failed to parse function response")
 				continue
 			}
-			raw := backfillFunctionResponseName(response.Raw, group.CallNames[ri])
+			name := group.CallNames[ri]
+			if id := translatorcommon.GeminiToolCallID(response.Get("functionResponse")); id != "" {
+				name = group.CallNamesByID[id]
+			}
+			raw := backfillFunctionResponseName(response.Raw, name)
 			functionResponseContent, _ = sjson.SetRawBytes(functionResponseContent, "parts.-1", []byte(raw))
 		}
 
@@ -247,10 +252,18 @@ func fixCLIToolResponse(input string) (string, error) {
 			// If this is a model with function calls, create a new group
 			if role == "model" {
 				var callNames []string
+				var callNamesByID map[string]string
 				parts.ForEach(
 					func(_, part gjson.Result) bool {
-						if part.Get("functionCall").Exists() {
-							callNames = append(callNames, part.Get("functionCall.name").String())
+						if call := part.Get("functionCall"); call.Exists() {
+							name := call.Get("name").String()
+							callNames = append(callNames, name)
+							if id := translatorcommon.GeminiToolCallID(call); id != "" {
+								if callNamesByID == nil {
+									callNamesByID = make(map[string]string)
+								}
+								callNamesByID[id] = name
+							}
 						}
 						return true
 					},
@@ -268,6 +281,7 @@ func fixCLIToolResponse(input string) (string, error) {
 					group := &functionCallGroup{
 						ResponsesNeeded: len(callNames),
 						CallNames:       callNames,
+						CallNamesByID:   callNamesByID,
 					}
 					pendingGroups = append(pendingGroups, group)
 				} else {

@@ -245,11 +245,7 @@ func (g *Auth) getTokenFromWeb(ctx context.Context, config *oauth2.Config, opts 
 	verifier := oauth2.GenerateVerifier()
 
 	// Use channels to pass the authorization code and state from the HTTP handler.
-	type callbackResult struct {
-		code  string
-		state string
-	}
-	codeChan := make(chan callbackResult, 1)
+	codeChan := make(chan *misc.OAuthCallback, 1)
 	errChan := make(chan error, 1)
 
 	// Create a new HTTP server with its own multiplexer.
@@ -280,7 +276,7 @@ func (g *Auth) getTokenFromWeb(ctx context.Context, config *oauth2.Config, opts 
 				w, "<html><body><h1>Authentication successful!</h1><p>You can close this window.</p></body></html>",
 			)
 			select {
-			case codeChan <- callbackResult{code: code, state: r.URL.Query().Get("state")}:
+			case codeChan <- &misc.OAuthCallback{Code: code, State: r.URL.Query().Get("state")}:
 			default:
 			}
 		},
@@ -297,8 +293,11 @@ func (g *Auth) getTokenFromWeb(ctx context.Context, config *oauth2.Config, opts 
 		}
 	}()
 	defer func() {
-		if err := server.Shutdown(ctx); err != nil {
+		stopCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		if err := server.Shutdown(stopCtx); err != nil {
 			log.Errorf("Failed to shut down server: %v", err)
+			_ = server.Close()
 		}
 	}()
 
@@ -343,71 +342,28 @@ func (g *Auth) getTokenFromWeb(ctx context.Context, config *oauth2.Config, opts 
 
 	fmt.Println("Waiting for authentication callback...")
 
-	// Wait for the authorization code or an error.
-	var cbResult callbackResult
-	timeoutTimer := time.NewTimer(5 * time.Minute)
-	defer timeoutTimer.Stop()
-
-	var manualPromptTimer *time.Timer
-	var manualPromptC <-chan time.Time
-	if opts != nil && opts.Prompt != nil {
-		manualPromptTimer = time.NewTimer(15 * time.Second)
-		manualPromptC = manualPromptTimer.C
-		defer manualPromptTimer.Stop()
+	var prompt func(string) (string, error)
+	if opts != nil {
+		prompt = opts.Prompt
 	}
-
-waitForCallback:
-	for {
-		select {
-		case res := <-codeChan:
-			cbResult = res
-			break waitForCallback
-		case err := <-errChan:
-			return nil, err
-		case <-manualPromptC:
-			manualPromptC = nil
-			if manualPromptTimer != nil {
-				manualPromptTimer.Stop()
-			}
-			select {
-			case res := <-codeChan:
-				cbResult = res
-				break waitForCallback
-			case err := <-errChan:
-				return nil, err
-			default:
-			}
-			input, err := opts.Prompt("Paste the Gemini callback URL (or press Enter to keep waiting): ")
-			if err != nil {
-				return nil, err
-			}
-			parsed, err := misc.ParseOAuthCallback(input)
-			if err != nil {
-				return nil, err
-			}
-			if parsed == nil {
-				continue
-			}
-			if parsed.Error != "" {
-				return nil, fmt.Errorf("authentication failed via callback: %s", parsed.Error)
-			}
-			if parsed.Code == "" {
-				return nil, fmt.Errorf("code not found in callback")
-			}
-			cbResult = callbackResult{code: parsed.Code, state: parsed.State}
-			break waitForCallback
-		case <-timeoutTimer.C:
-			return nil, fmt.Errorf("oauth flow timed out")
-		}
+	cbResult, err := misc.WaitForOAuthCallback(ctx, "Gemini", prompt, codeChan, errChan)
+	if errors.Is(err, misc.ErrOAuthCallbackTimeout) {
+		return nil, fmt.Errorf("oauth flow timed out")
+	}
+	if err != nil {
+		return nil, err
+	}
+	if cbResult.Error != "" {
+		return nil, fmt.Errorf("authentication failed via callback: %s", cbResult.Error)
 	}
 
 	// Validate state to prevent CSRF attacks.
-	if cbResult.state != state {
-		return nil, fmt.Errorf("invalid state: expected %s, got %s", state, cbResult.state)
+	if cbResult.State != state {
+		return nil, fmt.Errorf("invalid state: expected %s, got %s", state, cbResult.State)
 	}
 
 	// Exchange the authorization code for a token with PKCE verifier.
-	token, err := config.Exchange(ctx, cbResult.code, oauth2.VerifierOption(verifier))
+	token, err := config.Exchange(ctx, cbResult.Code, oauth2.VerifierOption(verifier))
 	if err != nil {
 		return nil, fmt.Errorf("failed to exchange token: %w", err)
 	}

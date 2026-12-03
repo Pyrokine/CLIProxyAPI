@@ -32,6 +32,10 @@ func TestGeminiFusionStreamUsesStructuredFilterAndRealEOFRules(t *testing.T) {
 		readFailure bool
 	}{
 		{"prompt block", promptBlock + usage, http.StatusBadRequest, false, false},
+		{
+			"candidate block before prompt block", candidateFilter + promptBlock + usage,
+			http.StatusBadRequest, false, false,
+		},
 		{"empty terminal", usage + stop, http.StatusBadGateway, false, false},
 		{"filter before usage and later stop", candidateFilter + usage + stop, 0, true, false},
 		{"read error before filter delivery", candidateFilter + usage, 0, false, true},

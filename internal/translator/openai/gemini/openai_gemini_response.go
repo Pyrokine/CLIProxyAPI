@@ -68,7 +68,7 @@ func ConvertOpenAIResponseToGemini(_ context.Context, _ string, _, _, rawJSON []
 		// Handle empty choices array (usage-only chunk)
 		if len(choices.Array()) == 0 {
 			// This is a usage-only chunk, handle usage and return
-			if usage := root.Get("usage"); usage.Exists() {
+			if usage := root.Get("usage"); usage.IsObject() {
 				template := []byte(`{"candidates":[],"usageMetadata":{}}`)
 
 				// Set model if available
@@ -224,7 +224,7 @@ func ConvertOpenAIResponseToGemini(_ context.Context, _ string, _, _, rawJSON []
 				}
 
 				// Handle usage information
-				if usage := root.Get("usage"); usage.Exists() {
+				if usage := root.Get("usage"); usage.IsObject() {
 					template, _ = sjson.SetBytes(
 						template, "usageMetadata.promptTokenCount", usage.Get("prompt_tokens").Int(),
 					)
@@ -598,7 +598,7 @@ func ConvertOpenAIResponseToGeminiNonStream(_ context.Context, _ string, _, _, r
 	}
 
 	// Handle usage information
-	if usage := root.Get("usage"); usage.Exists() {
+	if usage := root.Get("usage"); usage.IsObject() {
 		out, _ = sjson.SetBytes(out, "usageMetadata.promptTokenCount", usage.Get("prompt_tokens").Int())
 		out, _ = sjson.SetBytes(out, "usageMetadata.candidatesTokenCount", usage.Get("completion_tokens").Int())
 		out, _ = sjson.SetBytes(out, "usageMetadata.totalTokenCount", usage.Get("total_tokens").Int())

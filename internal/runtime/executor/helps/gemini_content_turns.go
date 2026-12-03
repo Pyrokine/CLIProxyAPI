@@ -13,7 +13,8 @@ var emptyGeminiUserTurnJSON = []byte(`{"role":"user","parts":[{"text":""}]}`)
 
 // EnsureGeminiLeadingUserContent ensures that the contents array at path starts with a user turn.
 func EnsureGeminiLeadingUserContent(payload []byte, path string) []byte {
-	if gjson.GetBytes(payload, path+".0.role").String() != "model" {
+	role := gjson.GetBytes(payload, path+".0.role").String()
+	if role != "model" && role != "assistant" {
 		return payload
 	}
 	contents := util.GetGJSONBytesNoCopy(payload, path)

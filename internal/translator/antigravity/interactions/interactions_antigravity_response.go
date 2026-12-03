@@ -3,9 +3,9 @@ package interactions
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"strings"
-	"time"
 
 	translatorcommon "github.com/Pyrokine/CLIProxyAPI/v6/internal/translator/common"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/util"
@@ -15,18 +15,26 @@ import (
 
 type antigravityToInteractionsStreamState struct {
 	Started         bool
-	Finished        bool
+	FinishReason    string
 	Completed       bool
 	Done            bool
 	ActiveStepOpen  bool
 	Usage           gjson.Result
 	ID              string
-	StepID          string
+	ToolIDs         map[string]struct{}
+	ActiveToolID    string
+	ActiveToolName  string
+	ToolHasMembers  bool
+	NativeTool      bool
+	NativeArgs      translatorcommon.VertexToolArguments
+	Err             error
 	ActiveStepType  string
 	ActiveStepIndex int
 	StepIndex       int
 	ToolNameMap     map[string]string
 }
+
+func (s *antigravityToInteractionsStreamState) ResponseTranslationError() error { return s.Err }
 
 func convertAntigravityResponseToInteractions(
 	_ context.Context,
@@ -41,11 +49,15 @@ func convertAntigravityResponseToInteractions(
 	}
 	if *param == nil {
 		*param = &antigravityToInteractionsStreamState{
-			ID:          fmt.Sprintf("interaction_%d", time.Now().UnixNano()),
+			ID:          translatorcommon.ResponseID("", "interaction_"),
 			ToolNameMap: util.DisambiguatedToolNameMap(originalRequestRawJSON),
 		}
 	}
 	st := (*param).(*antigravityToInteractionsStreamState)
+	if st.Err != nil {
+		return nil
+	}
+	const incompleteToolArguments = "antigravity interactions: stream ended with incomplete tool arguments"
 	payloads := antigravityStreamPayloads(rawJSON)
 	out := make([][]byte, 0)
 	for _, payload := range payloads {
@@ -54,8 +66,12 @@ func convertAntigravityResponseToInteractions(
 		}
 		if bytes.Equal(bytes.TrimSpace(payload), []byte("[DONE]")) {
 			if !st.Completed {
+				if st.ActiveStepType == "function_call" {
+					st.Err = errors.New(incompleteToolArguments)
+					return nil
+				}
 				out = appendAntigravityInteractionsStepStop(out, st)
-				if st.Finished {
+				if st.FinishReason != "" {
 					out = appendAntigravityInteractionsCompleted(out, st, modelName, st.Usage)
 				}
 			}
@@ -81,24 +97,32 @@ func convertAntigravityResponseToInteractions(
 			st.Completed = true
 			continue
 		}
+		st.NativeArgs.NextFrame()
 		root.Get("candidates.0.content.parts").ForEach(
 			func(_, part gjson.Result) bool {
 				out = appendAntigravityPartToInteractionsStream(out, st, part)
-				return true
+				return st.Err == nil
 			},
 		)
-		finish := root.Get("candidates.0.finishReason")
-		hasFinish := finish.Type == gjson.String && strings.TrimSpace(finish.String()) != ""
+		if st.Err != nil {
+			return nil
+		}
+		finish := antigravityInteractionsFinishReason(root)
 		hasUsage := hasAntigravityStreamUsage(root)
 		if hasUsage {
 			wire, _ := sjson.SetRawBytes([]byte(`{}`), "usageMetadata", []byte(antigravityUsageNode(root).Raw))
 			st.Usage = gjson.ParseBytes(wire)
 		}
-		if hasFinish && !st.Finished {
+		if finish != "" && st.FinishReason == "" {
+			if st.ActiveStepType == "function_call" {
+				st.Err = errors.New(incompleteToolArguments)
+				return nil
+			}
 			out = appendAntigravityInteractionsStepStop(out, st)
-			st.Finished = true
+			st.FinishReason = finish
 		}
-		if hasUsage && st.Finished && !st.Completed {
+		if hasUsage && st.FinishReason != "" &&
+			(root.Get("usageMetadata").IsObject() || root.Get("usage_metadata").IsObject()) {
 			out = appendAntigravityInteractionsCompleted(out, st, modelName, st.Usage)
 		}
 	}
@@ -114,7 +138,21 @@ func convertAntigravityResponseToInteractionsNonStream(
 
 	root := unwrapAntigravityResponse(gjson.ParseBytes(rawJSON))
 	root = restoreInteractionsFunctionNames(root, util.DisambiguatedToolNameMap(originalRequestRawJSON))
-	out := translatorcommon.GeminiInteractionsResponse(root, modelName, antigravityPartToInteractionsStep)
+	var toolIDs map[string]struct{}
+	out := translatorcommon.GeminiInteractionsResponse(
+		root, modelName, func(part gjson.Result) []byte {
+			step := antigravityPartToInteractionsStep(part)
+			if gjson.GetBytes(step, "type").Str == "function_call" {
+				call := translatorcommon.GeminiFunctionCall(part)
+				id := claimAntigravityInteractionsToolID(translatorcommon.GeminiToolCallID(call), &toolIDs)
+				step, _ = sjson.SetBytes(step, "id", id)
+				step, _ = sjson.SetBytes(step, "call_id", id)
+				step, _ = sjson.SetRawBytes(step, "arguments", []byte(antigravityInteractionsArgs(call.Get("args"))))
+			}
+			return step
+		},
+	)
+	out, _ = sjson.SetBytes(out, "status", antigravityInteractionsStatus(antigravityInteractionsFinishReason(root)))
 	out = setInteractionsUsageFromAntigravity(out, "usage", root)
 	return out
 }
@@ -148,11 +186,10 @@ func antigravityStreamPayloads(rawJSON []byte) [][]byte {
 }
 
 func unwrapAntigravityResponse(root gjson.Result) gjson.Result {
-	if response := root.Get("response"); response.Exists() {
-		response = restoreAntigravityUsageMetadata(response)
+	if response := root.Get("response"); response.IsObject() {
 		return response
 	}
-	return restoreAntigravityUsageMetadata(root)
+	return root
 }
 
 func restoreInteractionsFunctionNames(root gjson.Result, nameMap map[string]string) gjson.Result {
@@ -162,7 +199,7 @@ func restoreInteractionsFunctionNames(root gjson.Result, nameMap map[string]stri
 	raw := []byte(root.Raw)
 	for candidateIndex, candidate := range root.Get("candidates").Array() {
 		for partIndex, part := range candidate.Get("content.parts").Array() {
-			for _, field := range []string{"functionCall", "functionResponse"} {
+			for _, field := range []string{"functionCall", "function_call", "functionResponse", "function_response"} {
 				nameResult := part.Get(field + ".name")
 				name := nameResult.String()
 				if name == "" {
@@ -185,15 +222,25 @@ func restoreInteractionsFunctionNames(root gjson.Result, nameMap map[string]stri
 	return gjson.ParseBytes(raw)
 }
 
-func restoreAntigravityUsageMetadata(root gjson.Result) gjson.Result {
-	if !root.Get("usageMetadata").Exists() {
-		if cpaUsage := root.Get("cpaUsageMetadata"); cpaUsage.Exists() {
-			raw, _ := sjson.SetRawBytes([]byte(root.Raw), "usageMetadata", []byte(cpaUsage.Raw))
-			raw, _ = sjson.DeleteBytes(raw, "cpaUsageMetadata")
-			return gjson.ParseBytes(raw)
+func antigravityInteractionsFinishReason(root gjson.Result) string {
+	for _, path := range []string{"candidates.0.finishReason", "candidates.0.finish_reason"} {
+		if reason := strings.TrimSpace(root.Get(path).Str); reason != "" {
+			return reason
 		}
 	}
-	return root
+	return ""
+}
+
+func antigravityInteractionsStatus(reason string) string {
+	switch strings.ToUpper(reason) {
+	case "MAX_TOKENS":
+		return "incomplete"
+	case "SAFETY", "RECITATION", "BLOCKLIST", "PROHIBITED_CONTENT", "SPII", "IMAGE_SAFETY",
+		"MALFORMED_FUNCTION_CALL", "MALFORMED_RESPONSE", "UNEXPECTED_TOOL_CALL":
+		return "failed"
+	default:
+		return "completed"
+	}
 }
 
 func appendAntigravityInteractionsCreated(
@@ -229,6 +276,7 @@ func appendAntigravityInteractionsCompleted(
 	root gjson.Result,
 ) [][]byte {
 	completed := translatorcommon.NewInteractionsCompletion(st.ID, modelName)
+	completed, _ = sjson.SetBytes(completed, "interaction.status", antigravityInteractionsStatus(st.FinishReason))
 	if root.Exists() {
 		completed = setInteractionsStreamUsageFromAntigravity(completed, "interaction.usage", root)
 	}
@@ -252,7 +300,6 @@ func appendAntigravityInteractionsStepStart(
 	stepType string,
 	part gjson.Result,
 ) [][]byte {
-	st.StepID = fmt.Sprintf("step_%d", time.Now().UnixNano())
 	st.ActiveStepIndex = st.StepIndex
 	st.StepIndex++
 	st.ActiveStepType = stepType
@@ -261,10 +308,9 @@ func appendAntigravityInteractionsStepStart(
 	stepStart, _ = sjson.SetBytes(stepStart, "index", st.ActiveStepIndex)
 	stepStart, _ = sjson.SetBytes(stepStart, "step.type", stepType)
 	if stepType == "function_call" {
-		id := antigravityFunctionPartID(part)
-		if id == "" {
-			id = st.StepID
-		}
+		st.ActiveToolID = strings.Clone(translatorcommon.GeminiToolCallID(part))
+		st.ActiveToolName = strings.Clone(part.Get("name").Str)
+		id := claimAntigravityInteractionsToolID(st.ActiveToolID, &st.ToolIDs)
 		stepStart, _ = sjson.SetBytes(stepStart, "step.id", id)
 		stepStart, _ = sjson.SetBytes(stepStart, "step.call_id", id)
 		stepStart, _ = sjson.SetBytes(stepStart, "step.name", part.Get("name").String())
@@ -282,6 +328,7 @@ func appendAntigravityInteractionsStepStop(out [][]byte, st *antigravityToIntera
 	out = append(out, translatorcommon.SSEEventData("step.stop", stepStop))
 	st.ActiveStepOpen = false
 	st.ActiveStepType = ""
+	st.ActiveToolID, st.ActiveToolName, st.ToolHasMembers, st.NativeTool = "", "", false, false
 	return out
 }
 
@@ -304,7 +351,15 @@ func appendAntigravityPartToInteractionsStream(
 	st *antigravityToInteractionsStreamState,
 	part gjson.Result,
 ) [][]byte {
-	if text := part.Get("text"); text.Exists() && text.String() != "" {
+	fc := translatorcommon.GeminiFunctionCall(part)
+	if st.ActiveStepType == "function_call" && !fc.IsObject() {
+		if translatorcommon.GeminiInteractionsThoughtSignature(part) != "" && len(part.Map()) == 1 {
+			return appendAntigravityThoughtSignature(out, st, part)
+		}
+		st.Err = errors.New("antigravity interactions: changed steps with incomplete tool arguments")
+		return out
+	}
+	if text := part.Get("text"); text.Str != "" && !fc.IsObject() {
 		if part.Get("thought").Bool() {
 			out = ensureAntigravityInteractionsStep(out, st, "thought", gjson.Result{})
 			delta := []byte(
@@ -324,22 +379,10 @@ func appendAntigravityPartToInteractionsStream(
 		out = append(out, translatorcommon.SSEEventData("step.delta", delta))
 		return appendAntigravityThoughtSignature(out, st, part)
 	}
-	if fc := part.Get("functionCall"); fc.Exists() {
-		out = appendAntigravityThoughtSignature(out, st, part)
-		out = ensureAntigravityInteractionsStep(out, st, "function_call", fc)
-		delta := []byte(
-			`{"index":0,"delta":{"arguments":"","type":"arguments_delta"},"event_type":"step.delta"}`,
-		)
-		delta, _ = sjson.SetBytes(delta, "index", st.ActiveStepIndex)
-		arguments := `{}`
-		if args := fc.Get("args"); args.Exists() {
-			arguments = args.Raw
-		}
-		delta, _ = sjson.SetBytes(delta, "delta.arguments", arguments)
-		out = append(out, translatorcommon.SSEEventData("step.delta", delta))
-		return appendAntigravityInteractionsStepStop(out, st)
+	if fc.IsObject() {
+		return appendAntigravityInteractionsToolCall(out, st, part, fc)
 	}
-	if fr := part.Get("functionResponse"); fr.Exists() {
+	if fr := translatorcommon.GeminiFunctionResponse(part); fr.IsObject() {
 		out = ensureAntigravityInteractionsStep(out, st, "function_result", fr)
 		delta := []byte(
 			`{"index":0,"delta":{"type":"function_result","name":"","result":{}},"event_type":"step.delta"}`,
@@ -352,6 +395,15 @@ func appendAntigravityPartToInteractionsStream(
 		out = append(out, translatorcommon.SSEEventData("step.delta", delta))
 		return appendAntigravityInteractionsStepStop(out, st)
 	}
+	if !part.Get("thought").Bool() {
+		if item := antigravityInteractionsMediaItem(part); len(item) > 0 {
+			out = ensureAntigravityInteractionsStep(out, st, "model_output", gjson.Result{})
+			delta := []byte(`{"index":0,"delta":{},"event_type":"step.delta"}`)
+			delta, _ = sjson.SetBytes(delta, "index", st.ActiveStepIndex)
+			delta, _ = sjson.SetRawBytes(delta, "delta", item)
+			out = append(out, translatorcommon.SSEEventData("step.delta", delta))
+		}
+	}
 	return appendAntigravityThoughtSignature(out, st, part)
 }
 
@@ -361,7 +413,9 @@ func appendAntigravityThoughtSignature(
 	part gjson.Result,
 ) [][]byte {
 	if signature := translatorcommon.GeminiInteractionsThoughtSignature(part); signature != "" {
-		out = ensureAntigravityInteractionsStep(out, st, "thought", gjson.Result{})
+		if st.ActiveStepType != "function_call" {
+			out = ensureAntigravityInteractionsStep(out, st, "thought", gjson.Result{})
+		}
 		signatureDelta := []byte(
 			`{"index":0,"delta":{"signature":"","type":"thought_signature"},"event_type":"step.delta"}`,
 		)
@@ -390,10 +444,8 @@ func antigravityPartToInteractionsStep(part gjson.Result) []byte {
 		return step
 	}
 	var step []byte
-	if inline := part.Get("inlineData"); inline.Exists() {
-		step = antigravityInlineDataToInteractionsStep(inline)
-	} else if inline := part.Get("inline_data"); inline.Exists() {
-		step = antigravityInlineDataToInteractionsStep(inline)
+	if item := antigravityInteractionsMediaItem(part); len(item) > 0 {
+		step, _ = sjson.SetRawBytes([]byte(`{"type":"model_output","content":[]}`), "content.-1", item)
 	}
 	if signature := translatorcommon.GeminiInteractionsThoughtSignature(part); signature != "" {
 		if len(step) == 0 {
@@ -404,12 +456,16 @@ func antigravityPartToInteractionsStep(part gjson.Result) []byte {
 	return step
 }
 
-func antigravityInlineDataToInteractionsStep(inline gjson.Result) []byte {
-	mimeType := inline.Get("mimeType").String()
-	if mimeType == "" {
-		mimeType = inline.Get("mime_type").String()
+func antigravityInteractionsMediaItem(part gjson.Result) []byte {
+	inline := part.Get("inlineData")
+	if !inline.IsObject() {
+		inline = part.Get("inline_data")
 	}
-	data := inline.Get("data").String()
+	mimeType := inline.Get("mimeType").Str
+	if mimeType == "" {
+		mimeType = inline.Get("mime_type").Str
+	}
+	data := inline.Get("data").Str
 	if mimeType == "" || data == "" {
 		return nil
 	}
@@ -427,9 +483,7 @@ func antigravityInlineDataToInteractionsStep(inline gjson.Result) []byte {
 	item, _ = sjson.SetBytes(item, "type", contentType)
 	item, _ = sjson.SetBytes(item, "mime_type", mimeType)
 	item, _ = sjson.SetBytes(item, "data", data)
-	step := []byte(`{"type":"model_output","content":[]}`)
-	step, _ = sjson.SetRawBytes(step, "content.-1", item)
-	return step
+	return item
 }
 
 func hasAntigravityStreamUsage(root gjson.Result) bool {
@@ -503,14 +557,10 @@ func setInteractionsStreamUsageFromAntigravity(out []byte, path string, root gjs
 }
 
 func antigravityUsageNode(root gjson.Result) gjson.Result {
-	if usage := root.Get("usageMetadata"); usage.Exists() {
-		return usage
-	}
-	if usage := root.Get("usage_metadata"); usage.Exists() {
-		return usage
-	}
-	if usage := root.Get("cpaUsageMetadata"); usage.Exists() {
-		return usage
+	for _, key := range []string{"usageMetadata", "usage_metadata", "cpaUsageMetadata"} {
+		if usage := root.Get(key); usage.IsObject() {
+			return usage
+		}
 	}
 	return gjson.Result{}
 }
@@ -533,12 +583,126 @@ func antigravityUsagePathExists(usage gjson.Result, paths ...string) bool {
 	return false
 }
 
-func antigravityFunctionPartID(part gjson.Result) string {
-	if id := part.Get("id"); id.Exists() {
-		return id.String()
+func claimAntigravityInteractionsToolID(id string, seen *map[string]struct{}) string {
+	if _, used := (*seen)[id]; used || id == "" {
+		id = translatorcommon.ResponseID("", "call_")
 	}
-	if callID := part.Get("call_id"); callID.Exists() {
-		return callID.String()
+	if *seen == nil {
+		*seen = make(map[string]struct{})
 	}
-	return ""
+	(*seen)[strings.Clone(id)] = struct{}{}
+	return id
+}
+
+func antigravityInteractionsArgs(args gjson.Result) string {
+	raw := strings.TrimSpace(args.String())
+	if gjson.Valid(raw) && gjson.Parse(raw).IsObject() {
+		return raw
+	}
+	return "{}"
+}
+
+func appendAntigravityInteractionsToolCall(
+	out [][]byte,
+	st *antigravityToInteractionsStreamState,
+	part, call gjson.Result,
+) [][]byte {
+	continuing := st.ActiveStepType == "function_call"
+	name := call.Get("name").Str
+	if !continuing && strings.TrimSpace(name) == "" {
+		return appendAntigravityThoughtSignature(out, st, part)
+	}
+	flag := call.Get("willContinue")
+	if !flag.Exists() {
+		flag = call.Get("will_continue")
+	}
+	argsNode := call.Get("args")
+	partial := call.Get("partialArgs")
+	if !partial.Exists() {
+		partial = call.Get("partial_args")
+	}
+	if st.NativeTool || (partial.Exists() && (!partial.IsArray() || len(partial.Array()) > 0)) ||
+		(flag.Exists() && !argsNode.Exists() && st.ActiveStepType != "function_call") {
+		return appendAntigravityInteractionsNativeToolCall(out, st, part, call)
+	}
+	if flag.Exists() && !flag.IsBool() {
+		st.Err = errors.New("antigravity interactions: tool continuation flag must be boolean")
+		return out
+	}
+	if continuing {
+		id := translatorcommon.GeminiToolCallID(call)
+		if (id != "" && id != st.ActiveToolID) || (name != "" && (id == "" || name != st.ActiveToolName)) {
+			st.Err = errors.New("antigravity interactions: tool fragments have conflicting identities")
+			return out
+		}
+	} else {
+		out = ensureAntigravityInteractionsStep(out, st, "function_call", call)
+	}
+	out = appendAntigravityThoughtSignature(out, st, part)
+	args := antigravityInteractionsArgs(argsNode)
+	members := strings.TrimSpace(args[1 : len(args)-1])
+	var deltaArgs string
+	if !continuing {
+		deltaArgs = "{"
+	} else if members != "" && st.ToolHasMembers {
+		deltaArgs = ","
+	}
+	st.ToolHasMembers = st.ToolHasMembers || members != ""
+	deltaArgs += members
+	if !flag.Bool() {
+		deltaArgs += "}"
+	}
+	out = appendAntigravityInteractionsArgumentDelta(out, st, deltaArgs)
+	if flag.Bool() {
+		return out
+	}
+	return appendAntigravityInteractionsStepStop(out, st)
+}
+
+func appendAntigravityInteractionsNativeToolCall(
+	out [][]byte,
+	st *antigravityToInteractionsStreamState,
+	part, wire gjson.Result,
+) [][]byte {
+	if st.ActiveStepType == "function_call" && !st.NativeTool {
+		st.Err = errors.New("antigravity interactions: changed argument formats within a tool step")
+		return out
+	}
+	if !part.Get("functionCall").IsObject() {
+		normalized, _ := sjson.SetRawBytes([]byte(part.Raw), "functionCall", []byte(wire.Raw))
+		part = gjson.ParseBytes(normalized)
+	}
+	call, started, delta, handled, err := st.NativeArgs.Push(0, part)
+	if err != nil {
+		st.Err = err
+		return out
+	}
+	if !handled || call == nil || started == st.NativeTool {
+		st.Err = errors.New("antigravity interactions: tool fragments do not belong to one active step")
+		return out
+	}
+	if started {
+		out = ensureAntigravityInteractionsStep(out, st, "function_call", wire)
+	}
+	st.NativeTool = !call.Complete
+	out = appendAntigravityThoughtSignature(out, st, part)
+	out = appendAntigravityInteractionsArgumentDelta(out, st, delta)
+	if call.Complete {
+		return appendAntigravityInteractionsStepStop(out, st)
+	}
+	return out
+}
+
+func appendAntigravityInteractionsArgumentDelta(
+	out [][]byte,
+	st *antigravityToInteractionsStreamState,
+	arguments string,
+) [][]byte {
+	if arguments == "" {
+		return out
+	}
+	delta := []byte(`{"index":0,"delta":{"arguments":"","type":"arguments_delta"},"event_type":"step.delta"}`)
+	delta, _ = sjson.SetBytes(delta, "index", st.ActiveStepIndex)
+	delta, _ = sjson.SetBytes(delta, "delta.arguments", arguments)
+	return append(out, translatorcommon.SSEEventData("step.delta", delta))
 }

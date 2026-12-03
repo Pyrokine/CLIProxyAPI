@@ -55,15 +55,16 @@ func ConvertGeminiRequestToAntigravity(modelName string, inputRawJSON []byte, _ 
 	}
 	rawJSON = fixedJSON
 
-	if systemInstructionResult := util.GetGJSONBytesNoCopy(
-		rawJSON, "request.system_instruction",
-	); systemInstructionResult.Exists() {
-		rawJSON, _ = sjson.SetRawBytes(
-			rawJSON,
-			"request.systemInstruction",
-			[]byte(systemInstructionResult.Raw),
-		)
+	canonicalSystem := util.GetGJSONBytesNoCopy(rawJSON, "request.systemInstruction")
+	if alternate := util.GetGJSONBytesNoCopy(rawJSON, "request.system_instruction"); alternate.Exists() {
+		if canonicalSystem.Type == gjson.Null && alternate.Type != gjson.Null {
+			rawJSON, _ = sjson.SetRawBytes(rawJSON, "request.systemInstruction", []byte(alternate.Raw))
+			canonicalSystem = alternate
+		}
 		rawJSON, _ = sjson.DeleteBytes(rawJSON, "request.system_instruction")
+	}
+	if canonicalSystem.Exists() && canonicalSystem.Type == gjson.Null {
+		rawJSON, _ = sjson.DeleteBytes(rawJSON, "request.systemInstruction")
 	}
 
 	rawJSON = normalizeGeminiGenerationConfigResponseSchema(rawJSON)
@@ -188,7 +189,7 @@ func ConvertGeminiRequestToAntigravity(modelName string, inputRawJSON []byte, _ 
 
 func normalizeGeminiGenerationConfigResponseSchema(rawJSON []byte) []byte {
 	containers := []string{"request.generationConfig", "request.generation_config"}
-	schemaKeys := []string{"responseSchema", "responseJsonSchema", "response_json_schema", "response_schema"}
+	schemaKeys := []string{"responseSchema", "response_schema", "responseJsonSchema", "response_json_schema"}
 
 	selectedContainer := ""
 	selectedSchema := gjson.Result{}
@@ -198,7 +199,7 @@ func normalizeGeminiGenerationConfigResponseSchema(rawJSON []byte) []byte {
 			continue
 		}
 		for _, schemaKey := range schemaKeys {
-			if schema := util.GetGJSONBytesNoCopy(rawJSON, container+"."+schemaKey); schema.Exists() {
+			if schema := util.GetGJSONBytesNoCopy(rawJSON, container+"."+schemaKey); schema.Type != gjson.Null {
 				selectedContainer = container
 				selectedSchema = schema
 				protoSchema = schemaKey == "responseSchema" || schemaKey == "response_schema"
@@ -542,8 +543,12 @@ var antigravityGeminiSignaturePaths = []string{
 	"thought_signature",
 	"functionCall.thoughtSignature",
 	"functionCall.thought_signature",
+	"function_call.thoughtSignature",
+	"function_call.thought_signature",
 	"functionResponse.thoughtSignature",
 	"functionResponse.thought_signature",
+	"function_response.thoughtSignature",
+	"function_response.thought_signature",
 	"extra_content.google.thought_signature",
 }
 
@@ -571,11 +576,26 @@ func hasNormalizedAntigravityGeminiSignature(part gjson.Result, signatureValue s
 		return false
 	}
 	for _, path := range antigravityGeminiSignaturePaths[1:] {
-		if part.Get(path).Exists() {
+		if antigravityGeminiSignaturePathExists(part, path) {
 			return false
 		}
 	}
 	return true
+}
+
+func antigravityGeminiSignaturePathExists(object gjson.Result, path string) bool {
+	if !object.IsObject() {
+		return false
+	}
+	head, next, nested := strings.Cut(path, ".")
+	found := false
+	object.ForEach(
+		func(key, value gjson.Result) bool {
+			found = key.Str == head && (!nested || antigravityGeminiSignaturePathExists(value, next))
+			return !found
+		},
+	)
+	return found
 }
 
 func hasAntigravityGeminiContentPart(part gjson.Result) bool {
@@ -616,7 +636,12 @@ func deleteAntigravityGeminiSignatureFields(part []byte) []byte {
 				raw := []byte(value.Raw)
 				if len(nested) > 0 {
 					raw = strip(value, nested)
-					changed = changed || string(raw) != value.Raw
+					if string(raw) != value.Raw {
+						changed = true
+						if string(raw) == "{}" && (key.Str == "google" || key.Str == "extra_content") {
+							return true
+						}
+					}
 				}
 				field := append([]byte(key.Raw), ':')
 				fields = append(fields, append(field, raw...))
@@ -721,7 +746,7 @@ func selectFunctionResponses(calls []functionCallRef, responses []gjson.Result) 
 	}
 	for _, response := range responses {
 		ref := translatorcommon.GeminiFunctionResponse(response)
-		if id := ref.Get("id").String(); id != "" {
+		if id := translatorcommon.GeminiToolCallID(ref); id != "" {
 			if queue, exists := byID[id]; exists {
 				byID[id] = append(queue, response)
 				continue
@@ -866,22 +891,27 @@ func fixCLIToolResponse(input []byte) ([]byte, error) {
 					log.WithError(err).Warn("failed to preserve ordinary parts beside function responses")
 					return true
 				}
-			} else if role == "model" || (role != "user" && role != "") || parts.Get("#").Int() == 0 {
+			} else if role == "model" || (role != "user" && role != "") || parts.Get("#").Int() == 0 ||
+				(role == "" && (parts.Get("#(functionCall)").Exists() || parts.Get("#(function_call)").Exists())) {
 				flush()
-				contentItems = append(contentItems, content)
-				if role == "model" {
+				if role != "user" {
 					parts.ForEach(
 						func(_, part gjson.Result) bool {
-							if call := translatorcommon.GeminiFunctionCall(part); call.Exists() {
+							if call := translatorcommon.GeminiFunctionCall(part); call.IsObject() {
 								pendingCalls = append(
-									pendingCalls,
-									functionCallRef{id: call.Get("id").String(), name: call.Get("name").String()},
+									pendingCalls, functionCallRef{
+										id: translatorcommon.GeminiToolCallID(call), name: call.Get("name").String(),
+									},
 								)
 							}
 							return true
 						},
 					)
+					if len(pendingCalls) > 0 && role != "model" {
+						content, _ = sjson.SetBytes(content, "role", "model")
+					}
 				}
+				contentItems = append(contentItems, content)
 				return true
 			}
 			if len(pendingCalls) > 0 {

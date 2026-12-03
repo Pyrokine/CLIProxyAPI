@@ -95,3 +95,23 @@ func TestApplyGeminiBudgetFormatModeNoneZeroDeletesThinkingConfig(t *testing.T) 
 		t.Fatalf("temperature = %v, want 0.2", got)
 	}
 }
+
+func TestGeminiThinkingAliasesKeepExplicitFalseAndSampling(t *testing.T) {
+	out, err := ApplyGeminiLevelFormat(
+		[]byte(
+			`{"request":{"generation_config":{"thinking_config":{"include_thoughts":false,`+
+				`"thinking_budget":5},"temperature":0.2},"generationConfig":{"thinking_config":`+
+				`{"thinking_level":"low"}}}}`,
+		),
+		Config{Mode: ModeLevel, Level: LevelHigh},
+		GeminiCLIPrefix,
+	)
+	root := gjson.ParseBytes(out)
+	if err != nil || root.Get(GeminiCLIPrefix+".includeThoughts").Type != gjson.False ||
+		root.Get(GeminiCLIPrefix+".thinkingLevel").Str != "high" ||
+		root.Get("request.generation_config.temperature").Float() != 0.2 ||
+		root.Get("request.generation_config.thinking_config").Exists() ||
+		root.Get("request.generationConfig.thinking_config").Exists() {
+		t.Fatalf("thinking aliases not normalized: %s, error=%v", out, err)
+	}
+}

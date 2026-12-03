@@ -81,7 +81,8 @@ type geminiToResponsesState struct {
 	// function call aggregation (keyed by output_index)
 	NextIndex        int
 	VertexToolIDs    map[int]geminiResponsesToolIDs
-	ToolItemIDs      map[string]bool
+	UsedToolCallIDs  map[string]struct{}
+	ToolItemIDs      map[string]struct{}
 	FuncDone         map[int]bool
 	FuncSnapshots    map[string]string
 	ResponseError    error
@@ -156,7 +157,10 @@ func geminiResponsesPartText(part gjson.Result) gjson.Result {
 	if text := part.Get("text"); text.Exists() {
 		return text
 	}
-	return part.Get("audioTranscription.text")
+	if text := part.Get("audioTranscription.text"); text.Exists() {
+		return text
+	}
+	return part.Get("audio_transcription.text")
 }
 
 func geminiResponsesCandidatePartArrays(root gjson.Result) []gjson.Result {
@@ -305,6 +309,23 @@ func setGeminiResponsesToolIdentity(
 		return item
 	}
 	return registry.identity.SetToolCallIdentity(item, qualifiedName, itemPath)
+}
+
+func geminiResponsesCallID(id string, used, reserved map[string]struct{}) string {
+	if _, exists := used[id]; id != "" && !exists {
+		id = strings.Clone(id)
+		used[id] = struct{}{}
+		return id
+	}
+	for {
+		id = fmt.Sprintf("call_%d_%d", time.Now().UnixNano(), funcCallIDCounter.Add(1))
+		_, taken := used[id]
+		_, held := reserved[id]
+		if !taken && !held {
+			used[id] = struct{}{}
+			return id
+		}
+	}
 }
 
 func geminiResponsesToolItemID(isCustom bool, callID string) string {
@@ -1003,7 +1024,7 @@ func ConvertGeminiResponseToOpenAIResponses(
 		idx := st.NextIndex
 		callID, providerName := translatorcommon.GeminiToolCallID(fc), fc.Get("name").String()
 		argsJSON := "{}"
-		if args := fc.Get("args"); args.Exists() {
+		if args := fc.Get("args"); args.IsObject() && gjson.Valid(args.Raw) {
 			argsJSON = args.Raw
 		}
 		if call != nil {
@@ -1024,22 +1045,29 @@ func ConvertGeminiResponseToOpenAIResponses(
 		var itemID string
 		if first {
 			st.NextIndex++
-			if callID == "" {
-				callID = fmt.Sprintf("call_%d_%d", time.Now().UnixNano(), funcCallIDCounter.Add(1))
+			if st.UsedToolCallIDs == nil {
+				st.UsedToolCallIDs = make(map[string]struct{})
+			}
+			if call == nil || callID == "" {
+				callID = geminiResponsesCallID(callID, st.UsedToolCallIDs, nil)
+			} else {
+				// Vertex partial arguments use the provider ID within each candidate.
+				st.UsedToolCallIDs[callID] = struct{}{}
 			}
 			itemID = geminiResponsesToolItemID(isCustom, callID)
 			if isSearch {
 				itemID = "tsc_" + callID
 			}
 			if st.ToolItemIDs == nil {
-				st.ToolItemIDs = make(map[string]bool)
+				st.ToolItemIDs = make(map[string]struct{})
 			}
-			// Vertex IDs can repeat across candidates. Keep call_id, but give each Responses item its own identifier.
-			baseID := itemID
-			for suffix := idx; st.ToolItemIDs[itemID]; suffix++ {
-				itemID = fmt.Sprintf("%s_%d", baseID, suffix)
+			for base, suffix := itemID, idx; ; suffix++ {
+				if _, used := st.ToolItemIDs[itemID]; !used {
+					st.ToolItemIDs[itemID] = struct{}{}
+					break
+				}
+				itemID = fmt.Sprintf("%s_%d", base, suffix)
 			}
-			st.ToolItemIDs[itemID] = true
 			if !finished {
 				if st.VertexToolIDs == nil {
 					st.VertexToolIDs = make(map[int]geminiResponsesToolIDs)
@@ -1519,7 +1547,7 @@ func ConvertGeminiResponseToOpenAIResponses(
 		st.PendingTerminal = nil
 		st.FuncSnapshots, st.Images = nil, nil
 		st.VertexArguments = translatorcommon.VertexToolArguments{}
-		st.VertexToolIDs, st.ToolItemIDs = nil, nil
+		st.VertexToolIDs, st.UsedToolCallIDs, st.ToolItemIDs = nil, nil, nil
 		if terminal.status == "incomplete" {
 			messageStatus = "incomplete"
 		}
@@ -1804,9 +1832,23 @@ func ConvertGeminiResponseToOpenAIResponsesNonStream(
 	}
 
 	snapshots := make(map[string]string)
+	usedCallIDs, reservedCallIDs := make(map[string]struct{}), make(map[string]struct{})
+	partArrays := geminiResponsesCandidatePartArrays(root)
+	for _, parts := range partArrays {
+		parts.ForEach(
+			func(_, part gjson.Result) bool {
+				if !part.Get("thought").Bool() {
+					if id := translatorcommon.GeminiToolCallID(part.Get("functionCall")); id != "" {
+						reservedCallIDs[id] = struct{}{}
+					}
+				}
+				return true
+			},
+		)
+	}
 	var images geminiResponseImageSnapshots
 	var snapshotError error
-	for candidateIndex, parts := range geminiResponsesCandidatePartArrays(root) {
+	for candidateIndex, parts := range partArrays {
 		if candidateIndex > 0 {
 			flushReasoningOutput()
 			flushMessageOutput()
@@ -1912,10 +1954,7 @@ func ConvertGeminiResponseToOpenAIResponsesNonStream(
 					}
 					flushReasoningOutput()
 					flushMessageOutput()
-					callID := translatorcommon.GeminiToolCallID(fc)
-					if callID == "" {
-						callID = fmt.Sprintf("call_%x_%d", time.Now().UnixNano(), funcCallIDCounter.Add(1))
-					}
+					callID := geminiResponsesCallID(translatorcommon.GeminiToolCallID(fc), usedCallIDs, reservedCallIDs)
 					providerName := fc.Get("name").String()
 					var itemJSON []byte
 					if toolRegistry.isClientSearch(providerName) {
@@ -1925,7 +1964,7 @@ func ConvertGeminiResponseToOpenAIResponsesNonStream(
 							toolRegistry, sanitizedNameMap, providerName,
 						)
 						argsJSON := "{}"
-						if args := fc.Get("args"); args.Exists() && args.Raw != "" {
+						if args := fc.Get("args"); args.IsObject() && gjson.Valid(args.Raw) {
 							argsJSON = args.Raw
 						}
 						if isCustom {

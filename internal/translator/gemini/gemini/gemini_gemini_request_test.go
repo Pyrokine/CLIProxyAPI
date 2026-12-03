@@ -402,3 +402,21 @@ func TestBackfillEmptyFunctionResponseNames_MultipleGroups(t *testing.T) {
 		t.Errorf("Expected second group name 'Grep', got '%s'", name1)
 	}
 }
+
+func TestGeminiToolResultsGroupAndAlignByIdentity(t *testing.T) {
+	input := []byte(`{"contents":[{"role":"user","parts":[{"text":"look up"}]},
+		{"role":"assistant","parts":[{"function_call":{"name":"first","id":"shared"}},
+			{"functionCall":{"name":"second","id":"shared"}},{"functionCall":{"name":"third","id":"unique"}}]},
+		{"role":"user","parts":[{"text":"reminder"}]},
+		{"role":"function","parts":[{"functionResponse":{"name":"second","id":"shared","response":{"value":2}}}]},
+		{"role":"user","parts":[{"function_response":{"name":"","id":"unique","response":{"value":3}}},
+			{"functionResponse":{"name":"first","id":"shared","response":{"value":1}}}]}]}`)
+	out := gjson.ParseBytes(convertGeminiRequestToGemini("gemini-2.5-flash", input, false))
+	if out.Get("contents.#").Int() != 4 || out.Get("contents.1.role").Str != "model" ||
+		out.Get("contents.2.parts.0.functionResponse.response.value").Int() != 1 ||
+		out.Get("contents.2.parts.1.functionResponse.response.value").Int() != 2 ||
+		out.Get("contents.2.parts.2.function_response.name").Str != "third" ||
+		out.Get("contents.3.parts.0.text").Str != "reminder" {
+		t.Fatalf("misaligned tool history: %s", out.Raw)
+	}
+}

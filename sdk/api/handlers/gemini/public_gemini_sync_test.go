@@ -46,7 +46,7 @@ type geminiHeartbeatRecorder struct {
 }
 
 func (w *geminiHeartbeatRecorder) Write(p []byte) (int, error) {
-	if bytes.Equal(p, []byte(": keep-alive\n\n")) {
+	if bytes.Equal(p, []byte("\n\n")) {
 		w.once.Do(func() { close(w.ready) })
 	}
 	return w.ResponseRecorder.Write(p)
@@ -91,9 +91,12 @@ func TestPublicGeminiSetupHeartbeatAndOriginalFailure(t *testing.T) {
 					t.Fatalf("original failure lost: status=%d body=%s", rec.Code, body)
 				}
 				if alt == "sse" {
-					if rec.Code != http.StatusOK || !strings.HasPrefix(body, ": keep-alive\n\n") || strings.Count(
-						body, "event: error",
-					) != 1 {
+					if rec.Code != http.StatusOK || !strings.HasPrefix(body, "\n\n{\"error\":") ||
+						!strings.Contains(
+							body,
+							`"code":400`,
+						) || !strings.Contains(body, `"status":"INVALID_ARGUMENT"`) ||
+						strings.Contains(body, "event: error") {
 						t.Fatalf("committed SSE status=%d body=%s", rec.Code, body)
 					}
 				} else if rec.Code != http.StatusBadRequest || strings.Contains(

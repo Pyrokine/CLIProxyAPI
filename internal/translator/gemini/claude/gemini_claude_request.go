@@ -177,11 +177,11 @@ func convertClaudeRequestToGeminiChecked(
 								}
 								argsResult := gjson.Parse(functionArgs)
 								if argsResult.IsObject() && gjson.Valid(functionArgs) {
-									signature := resolveGeminiFunctionCallSignature(
+									callSignature := resolveGeminiFunctionCallSignature(
 										contentResult, preserveEmptyThinkingBlocks,
 									)
 									part := translatorcommon.ClaudeGeminiFunctionCall(
-										functionName, toolUseID, functionArgs, signature,
+										functionName, toolUseID, functionArgs, callSignature,
 									)
 									if toolUseID != "" && originalRole == "assistant" {
 										toolNameByID[toolUseID] = functionName

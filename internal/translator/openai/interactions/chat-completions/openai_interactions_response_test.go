@@ -211,6 +211,20 @@ func TestChatResponseRestoresAntigravityToolIdentity(t *testing.T) {
 	}
 }
 
+func TestChatNonStreamPreservesTextWithToolCall(t *testing.T) {
+	response := []byte(
+		`{"id":"interaction-1","steps":[{"type":"model_output","content":[{"type":"text",` +
+			`"text":"Checking"}]},{"type":"function_call","name":"lookup","call_id":"call-1","arguments":{}}]}`,
+	)
+	out := gjson.ParseBytes(convertInteractionsResponseToOpenAINonStream(t.Context(), "model", nil, nil, response, nil))
+	choice := out.Get("choices.0")
+	if choice.Get("message.content").String() != "Checking" ||
+		choice.Get("message.tool_calls.0.id").String() != "call-1" ||
+		choice.Get("finish_reason").String() != "tool_calls" {
+		t.Fatalf("unexpected mixed text and tool response: %s", out.Raw)
+	}
+}
+
 func TestChatStreamRestoresAntigravityToolIdentityAndEnvironment(t *testing.T) {
 	var openAIState any
 	interactionEvents := convertOpenAIResponseToInteractions(

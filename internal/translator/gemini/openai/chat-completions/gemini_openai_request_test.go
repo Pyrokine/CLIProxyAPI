@@ -432,3 +432,23 @@ func TestConvertOpenAIRequestToGeminiResponseFormatNoOp(t *testing.T) {
 		)
 	}
 }
+
+func TestGeminiChatPreservesToolIDsAndNormalizesArguments(t *testing.T) {
+	out := gjson.ParseBytes(
+		convertOpenAIRequestToGemini(
+			"gemini-3-flash", []byte(`{
+		"stop":["end",null,7,""],"messages":[{"role":"user","content":"lookup"},
+		{"role":"assistant","tool_calls":[{"id":"call_1","type":"function","function":`+
+				`{"name":"lookup","arguments":"[7]"}}]},
+		{"role":"tool","tool_call_id":"call_1","content":"result"}]
+	}`), false,
+		),
+	)
+	if out.Get("generationConfig.stopSequences.#").Int() != 1 ||
+		out.Get("generationConfig.stopSequences.0").Str != "end" ||
+		out.Get("contents.1.parts.0.functionCall.id").Str != "call_1" ||
+		out.Get("contents.1.parts.0.functionCall.args.params").Str != "[7]" ||
+		out.Get("contents.2.parts.0.functionResponse.id").Str != "call_1" {
+		t.Fatalf("incorrect Gemini Chat request: %s", out.Raw)
+	}
+}

@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/Pyrokine/CLIProxyAPI/v6/internal/registry"
 	antigravitychat "github.com/Pyrokine/CLIProxyAPI/v6/internal/translator/antigravity/openai/chat-completions"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/util"
 	cliproxyauth "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/auth"
@@ -443,6 +444,43 @@ func TestAntigravityBuildRequestSanitizesSnakeCaseGenerationResponseSchemas(t *t
 				},
 			)
 		}
+	}
+}
+
+func TestAntigravityNativeGenerationSchemaKeepsLimitAndThinking(t *testing.T) {
+	const model = "claude-generation-schema-fixture"
+	const payload = `{"request":{"contents":[{"role":"user","parts":[{"text":"hi"}]}],` +
+		`"generationConfig":{"maxOutputTokens":4096,"temperature":0.2},` +
+		`"generation_config":{"response_json_schema":{"type":"object","properties":{"item":{"type":"string"}}},` +
+		`"max_output_tokens":1500,"thinking_config":{"thinking_budget":2000,"include_thoughts":true}}}}`
+	reg := registry.GetGlobalRegistry()
+	reg.RegisterClient(
+		t.Name(), "antigravity", []*registry.ModelInfo{
+			{
+				ID: model, MaxCompletionTokens: 4096,
+				Thinking: &registry.ThinkingSupport{Min: 1024, Max: 8192, ZeroAllowed: true},
+			},
+		},
+	)
+	t.Cleanup(func() { reg.UnregisterClient(t.Name()) })
+	for _, route := range []string{"aggregate", "count"} {
+		t.Run(
+			route, func(t *testing.T) {
+				body := googlePayloadCall(
+					t, "antigravity", route, model, nil, []byte(payload), cliproxyexecutor.Options{
+						SourceFormat: sdktranslator.FormatAntigravity, ResponseFormat: sdktranslator.FormatAntigravity,
+					},
+				)
+				cfg := gjson.GetBytes(body, "request.generation_config")
+				if gjson.GetBytes(body, "request.generationConfig").Exists() ||
+					cfg.Get("response_json_schema.properties.item.type").Str != "string" ||
+					cfg.Get("temperature").Float() != 0.2 || cfg.Get("maxOutputTokens").Int() != 1500 ||
+					cfg.Get("thinkingConfig.thinkingBudget").Int() != 1499 ||
+					!cfg.Get("thinkingConfig.includeThoughts").Bool() {
+					t.Fatalf("native schema envelope lost its settings: %s", body)
+				}
+			},
+		)
 	}
 }
 

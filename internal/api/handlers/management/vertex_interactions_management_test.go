@@ -8,6 +8,45 @@ import (
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/config"
 )
 
+func TestVertexConfigRequestScopedErrorsManagementPatch(t *testing.T) {
+	h := newConfigListTestHandler(
+		t, &config.Config{
+			VertexCompatAPIKey: []config.VertexCompatKey{
+				{APIKey: "vertex-fixture", BaseURL: "https://vertex-config.invalid"},
+			},
+		},
+	)
+	for _, tc := range []struct {
+		patch string
+		want  int
+	}{
+		{`{"request-scoped-errors":[{"status":400,"match":["fixture invalid input"],"action":"STOP"}]}`, 1},
+		{`{"priority":3}`, 1},
+		{`{"request-scoped-errors":[]}`, 0},
+	} {
+		res := runConfigListRequest(
+			h.PatchVertexCompatKey,
+			http.MethodPatch,
+			"/vertex-api-key",
+			`{"index":0,"value":`+tc.patch+`}`,
+		)
+		if res.Code != http.StatusOK {
+			t.Fatalf("PATCH %s: status %d %s", tc.patch, res.Code, res.Body)
+		}
+		res = runConfigListRequest(h.GetVertexCompatKeys, http.MethodGet, "/vertex-api-key", "")
+		var body struct {
+			Keys []config.VertexCompatKey `json:"vertex-api-key"`
+		}
+		if err := json.Unmarshal(res.Body.Bytes(), &body); err != nil || len(body.Keys) != 1 {
+			t.Fatalf("GET entries = %d, error = %v", len(body.Keys), err)
+		}
+		rules := body.Keys[0].RequestScopedErrors
+		if len(rules) != tc.want || len(rules) > 0 && rules[0].Action != "stop" {
+			t.Fatalf("GET rules = %#v, want %d normalized rules", rules, tc.want)
+		}
+	}
+}
+
 func TestVertexConfigInteractionsManagementPatch(t *testing.T) {
 	h := newConfigListTestHandler(
 		t, &config.Config{

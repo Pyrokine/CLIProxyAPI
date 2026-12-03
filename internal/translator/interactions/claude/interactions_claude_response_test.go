@@ -242,3 +242,19 @@ func gptInteractionSignatureForTest() string {
 	payload[0] = 0x80
 	return base64.RawURLEncoding.EncodeToString(payload)
 }
+
+func TestInteractionsClaudeAddsSeparateThoughtTokensOnce(t *testing.T) {
+	for _, test := range []struct {
+		input string
+		want  int64
+	}{
+		{`{"total_input_tokens":10,"total_output_tokens":4,"total_thought_tokens":2}`, 6},
+		{`{"input_tokens":10,"output_tokens":6,"reasoning_tokens":2,"total_tokens":16}`, 6},
+		{`{"input_tokens":10,"output_tokens":4,"reasoning_tokens":2,"total_tokens":16}`, 6},
+	} {
+		out := setClaudeUsageFromInteractions([]byte(`{}`), "usage", gjson.Parse(test.input))
+		if gjson.GetBytes(out, "usage.output_tokens").Int() != test.want {
+			t.Errorf("usage %s gave %s", test.input, out)
+		}
+	}
+}

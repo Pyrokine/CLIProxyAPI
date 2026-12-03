@@ -283,3 +283,49 @@ func TestInteractionsFunctionArgumentsAreAssembledAtStepStop(t *testing.T) {
 		t.Fatalf("function city = %q, want Paris", got)
 	}
 }
+
+func TestInteractionsGeminiSignedSummaryRoundTripAndNativeUsage(t *testing.T) {
+	signature := geminiInteractionsSignatureForTest()
+	body := []byte(`{"model":"gemini-3-pro","status":"incomplete","steps":[{"type":"thought","summary":[
+		{"type":"text","text":"reason"},{"type":"image","mime_type":"image/png","data":` +
+		`"YQ=="}],"signature":"` + signature + `"},
+		{"type":"function_call","name":"lookup","id":"fixture","arguments":"{\"id\":7}"}],
+		"usage":{"total_input_tokens":10,"total_output_tokens":4,"total_thought_tokens":2}}`)
+	out := gjson.ParseBytes(
+		convertInteractionsResponseToGeminiNonStream(t.Context(), "gemini-3-pro", nil, nil, body, nil),
+	)
+	parts := out.Get("candidates.0.content.parts")
+	if out.Get("candidates.0.finishReason").Str != "MAX_TOKENS" ||
+		out.Get("usageMetadata.totalTokenCount").Int() != 16 ||
+		parts.Get("0.text").Str != "reason" ||
+		!parts.Get("1.thought").Bool() ||
+		parts.Get("1.thoughtSignature").Str != signature ||
+		parts.Get("2.functionCall.args.id").Int() != 7 {
+		t.Fatalf("incorrect Gemini translation: %s", out.Raw)
+	}
+	input := []byte(`{"model":"gemini-3-pro","contents":[` + out.Get("candidates.0.content").Raw + `]}`)
+	replayed, err := convertGeminiRequestToInteractionsChecked("gemini-3-pro", input, false)
+	steps := gjson.GetBytes(replayed, "input")
+	if err != nil || steps.Get("0.signature").Str != signature || steps.Get("0.summary.0.text").Str != "reason" ||
+		steps.Get("0.summary.1.data").Str != "YQ==" || steps.Get("1.arguments.id").Int() != 7 {
+		t.Fatalf("signed summary was not replayed: %s, error=%v", replayed, err)
+	}
+}
+
+func TestInteractionsConfigKeyConversionPreservesNestedArraysAndLiteralKeys(t *testing.T) {
+	root := gjson.ParseBytes(
+		convertCamelCaseKeysToSnakeCase(
+			[]byte(
+				`{"children":[{"firstKey":1,"secondKey":2},[],{}],"responseJsonSchema":` +
+					`{"type":"object","properties":{"keepKey":{}}},"literal.key":9007199254740993}`,
+			),
+		),
+	)
+	if root.Get("children.0.first_key").Int() != 1 || root.Get("children.0.second_key").Int() != 2 ||
+		!root.Get("children.1").IsArray() || !root.Get("children.2").IsObject() ||
+		!root.Get("response_json_schema.properties.keepKey").
+			IsObject() ||
+		root.Get(`literal\.key`).Raw != "9007199254740993" {
+		t.Fatalf("nested config structure changed: %s", root.Raw)
+	}
+}

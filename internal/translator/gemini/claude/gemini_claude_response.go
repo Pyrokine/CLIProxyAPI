@@ -34,6 +34,9 @@ type params struct {
 	ToolInput        []string
 	ToolSignatures   []string
 	ToolCallCounter  int
+	UsedToolIDs      map[string]struct{}
+	ReservedToolIDs  map[string]struct{}
+	SignedThinking   bool
 	SawToolCall      bool
 	HasFinalEvents   bool
 	Done             bool
@@ -84,12 +87,43 @@ func geminiClaudeToolProjections(original, sent []byte) util.ClaudeGoogleToolPro
 	return util.NewClaudeGoogleToolProjections(active, known, tools, util.SanitizeFunctionName)
 }
 
-func nextClaudeToolUseID(state *params, nativeID string) string {
-	if nativeID != "" {
-		return util.SanitizeClaudeToolID(nativeID)
+func validClaudeToolUseID(id string) bool {
+	return id != "" && id == util.SanitizeClaudeToolID(id) && !util.IsGeminiClaudeToolUseID(id)
+}
+
+func (state *params) reserveToolUseIDs(parts gjson.Result) {
+	for _, part := range parts.Array() {
+		if part.Get("thought").Bool() {
+			continue
+		}
+		if id := translatorcommon.GeminiToolCallID(part.Get("functionCall")); validClaudeToolUseID(id) {
+			if state.ReservedToolIDs == nil {
+				state.ReservedToolIDs = make(map[string]struct{})
+			}
+			state.ReservedToolIDs[strings.Clone(id)] = struct{}{}
+		}
 	}
-	state.ToolCallCounter++
-	return fmt.Sprintf("toolu_gemini_%016d", state.ToolCallCounter)
+}
+
+func nextClaudeToolUseID(state *params, nativeID string) string {
+	if state.UsedToolIDs == nil {
+		state.UsedToolIDs = make(map[string]struct{})
+	}
+	id := strings.TrimSpace(nativeID)
+	if _, used := state.UsedToolIDs[id]; used || !validClaudeToolUseID(id) {
+		for {
+			state.ToolCallCounter++
+			id = fmt.Sprintf("toolu_gemini_%016d", state.ToolCallCounter)
+			_, used := state.UsedToolIDs[id]
+			_, reserved := state.ReservedToolIDs[id]
+			if !used && !reserved {
+				break
+			}
+		}
+	}
+	id = strings.Clone(id)
+	state.UsedToolIDs[id] = struct{}{}
+	return id
 }
 
 func claudeUsageFromGemini(usage gjson.Result) (inputTokens, outputTokens, cacheReadTokens int64) {
@@ -170,11 +204,13 @@ func convertGeminiResponseToClaude(
 		)
 		appendEvent("content_block_delta", string(data))
 		state.HasContent = true
+		state.SignedThinking = true
 	}
 	stopBlock := func() {
 		appendEvent("content_block_stop", fmt.Sprintf(`{"type":"content_block_stop","index":%d}`, state.ResponseIndex))
 		state.ResponseIndex++
 		state.ResponseType = 0
+		state.SignedThinking = false
 	}
 	startThinkingBlock := func() {
 		appendEvent(
@@ -202,7 +238,9 @@ func convertGeminiResponseToClaude(
 			return
 		}
 		if state.ResponseType == 3 {
-			emitToolInput(util.JoinClaudeToolArgumentChunks(state.ToolInput))
+			if args := util.JoinClaudeToolArgumentChunks(state.ToolInput); args != "{}" {
+				emitToolInput(args)
+			}
 			state.ToolInput = nil
 			state.ToolProjection = util.ClaudeToolProjection{}
 			state.ToolWireID = ""
@@ -359,6 +397,9 @@ func convertGeminiResponseToClaude(
 		// Extract the different types of content from each part
 		partTextResult := partResult.Get("text")
 		functionCallResult := partResult.Get("functionCall")
+		if partResult.Get("thought").Bool() {
+			functionCallResult = gjson.Result{}
+		}
 		blockKind := signature.BlockKindGeminiModelPart
 		if functionCallResult.Exists() {
 			blockKind = signature.BlockKindGeminiFunctionCall
@@ -366,7 +407,7 @@ func convertGeminiResponseToClaude(
 		thoughtSignature, hasThoughtSignature := compatibleGeminiPartSignature(partResult, blockKind)
 
 		if hasThoughtSignature && !partTextResult.Exists() && !functionCallResult.Exists() {
-			if state.ResponseType == 2 {
+			if state.ResponseType == 2 && !state.SignedThinking {
 				appendSignatureDelta(thoughtSignature)
 			} else {
 				appendSignatureCarrier(thoughtSignature)
@@ -378,7 +419,7 @@ func convertGeminiResponseToClaude(
 		if partTextResult.Exists() {
 			isThinking := partResult.Get("thought").Bool()
 			if hasThoughtSignature && partTextResult.String() == "" {
-				if state.ResponseType == 2 {
+				if state.ResponseType == 2 && !state.SignedThinking {
 					appendSignatureDelta(thoughtSignature)
 				} else {
 					appendSignatureCarrier(thoughtSignature)
@@ -388,7 +429,7 @@ func convertGeminiResponseToClaude(
 			if hasThoughtSignature && !isThinking {
 				appendSignatureCarrier(thoughtSignature)
 			}
-			if state.ResponseType == 3 {
+			if state.ResponseType == 3 || isThinking && state.SignedThinking {
 				closeCurrentBlock()
 			}
 			blockState := &translatorcommon.ClaudeBlockState{
@@ -406,10 +447,11 @@ func convertGeminiResponseToClaude(
 			(*param).(*params).HasContent = blockState.HasContent
 			if isThinking {
 				appendSignatureDelta(thoughtSignature)
+			} else {
+				state.SignedThinking = false
 			}
-		} else if functionCallResult.Exists() {
-			state.SawToolCall = true
-			wireName := functionCallResult.Get("name").String()
+		} else if functionCallResult.IsObject() {
+			wireName := strings.TrimSpace(functionCallResult.Get("name").Str)
 			wireID := translatorcommon.GeminiToolCallID(functionCallResult)
 			continuation := state.ResponseType == 3 && wireName == "" && (wireID == "" || wireID == state.ToolWireID)
 			if continuation {
@@ -417,9 +459,14 @@ func convertGeminiResponseToClaude(
 					state.ToolSignatures = append(state.ToolSignatures, strings.Clone(thoughtSignature))
 				}
 			} else {
+				if wireName == "" {
+					appendSignatureCarrier(thoughtSignature)
+					return
+				}
 				startTool(wireName, wireID, thoughtSignature)
 			}
-			if args := functionCallResult.Get("args"); args.Exists() {
+			state.SawToolCall = true
+			if args := functionCallResult.Get("args"); args.Exists() && gjson.Valid(args.Raw) {
 				state.ToolInput = append(state.ToolInput, strings.Clone(state.ToolProjection.Clean(args.Raw)))
 			}
 		}
@@ -471,12 +518,14 @@ func convertGeminiResponseToClaude(
 	}
 
 	state.VertexArguments.NextFrame()
-	for _, part := range candidate.Get("content.parts").Array() {
+	parts := candidate.Get("content.parts")
+	state.reserveToolUseIDs(parts)
+	for _, part := range parts.Array() {
 		var call *translatorcommon.VertexToolCall
 		var started, native bool
 		var delta string
 		var err error
-		if !part.Get("text").Exists() {
+		if !part.Get("text").Exists() && !part.Get("thought").Bool() {
 			call, started, delta, native, err = state.VertexArguments.Push(int(state.CandidateIndex), part)
 		}
 		if err != nil {
@@ -606,6 +655,7 @@ func convertGeminiResponseToClaudeNonStream(
 	thinkingBuilder := strings.Builder{}
 	thinkingSignature := ""
 	toolState := &params{}
+	toolState.reserveToolUseIDs(parts)
 	hasToolCall := false
 
 	flushText := func() {
@@ -634,7 +684,8 @@ func convertGeminiResponseToClaudeNonStream(
 
 	if parts.IsArray() {
 		for _, part := range parts.Array() {
-			if functionCall := part.Get("functionCall"); functionCall.Exists() {
+			if functionCall := part.Get("functionCall"); functionCall.IsObject() && !part.Get("thought").Bool() &&
+				strings.TrimSpace(functionCall.Get("name").Str) != "" {
 				flushThinking()
 				flushText()
 				hasToolCall = true
@@ -673,7 +724,8 @@ func convertGeminiResponseToClaudeNonStream(
 				isThinking := part.Get("thought").Bool()
 				if isThinking || (hasThoughtSignature && text.String() == "") {
 					flushText()
-					if !isThinking && thinkingBuilder.Len() == 0 {
+					if thinkingSignature != "" && (text.Str != "" || hasThoughtSignature) ||
+						!isThinking && thinkingBuilder.Len() == 0 {
 						flushThinking()
 					}
 					thinkingBuilder.WriteString(text.String())
@@ -695,7 +747,7 @@ func convertGeminiResponseToClaudeNonStream(
 			}
 			if hasThoughtSignature {
 				flushText()
-				if thinkingBuilder.Len() == 0 {
+				if thinkingBuilder.Len() == 0 || thinkingSignature != "" {
 					flushThinking()
 				}
 				thinkingSignature = thoughtSignature

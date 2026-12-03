@@ -1,11 +1,12 @@
 package claude
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"slices"
 	"strings"
-	"time"
+	"unicode/utf8"
 
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/registry"
 	translatorcommon "github.com/Pyrokine/CLIProxyAPI/v6/internal/translator/common"
@@ -229,11 +230,21 @@ func shouldTranslateWebSearchGrounding(originalRequestRawJSON, requestRawJSON []
 }
 
 func antigravityGroundingMetadata(root gjson.Result) gjson.Result {
-	groundingMetadata := root.Get("response.candidates.0.groundingMetadata")
-	if groundingMetadata.Exists() {
-		return groundingMetadata
+	metadata := root.Get("response.candidates.0.groundingMetadata")
+	if !metadata.IsObject() {
+		metadata = root.Get("candidates.0.groundingMetadata")
 	}
-	return root.Get("candidates.0.groundingMetadata")
+	if webSearchQueryFromGrounding(metadata) != "" {
+		return metadata
+	}
+	if chunks := metadata.Get("groundingChunks"); chunks.IsArray() {
+		for _, chunk := range chunks.Array() {
+			if strings.TrimSpace(chunk.Get("web.uri").Str) != "" {
+				return metadata
+			}
+		}
+	}
+	return gjson.Result{}
 }
 
 func antigravityTextContent(root gjson.Result) string {
@@ -242,19 +253,17 @@ func antigravityTextContent(root gjson.Result) string {
 	if !parts.IsArray() {
 		parts = root.Get("candidates.0.content.parts")
 	}
-	if parts.IsArray() {
-		for _, part := range parts.Array() {
-			if text := part.Get("text"); text.Exists() {
-				textBuilder.WriteString(text.String())
-			}
-		}
-	}
+	appendWebSearchBufferedText(parts, &textBuilder)
 	return textBuilder.String()
 }
 
 func webSearchQueryFromGrounding(groundingMetadata gjson.Result) string {
-	if queries := groundingMetadata.Get("webSearchQueries"); queries.IsArray() && len(queries.Array()) > 0 {
-		return queries.Array()[0].String()
+	if queries := groundingMetadata.Get("webSearchQueries"); queries.IsArray() {
+		for _, query := range queries.Array() {
+			if text := strings.TrimSpace(query.Str); text != "" {
+				return text
+			}
+		}
 	}
 	return ""
 }
@@ -340,6 +349,11 @@ func parseWebSearchGroundingSupports(groundingMetadata gjson.Result) []webSearch
 		}
 		supports = append(supports, parsed)
 	}
+	slices.SortStableFunc(
+		supports, func(a, b webSearchGroundingSupport) int {
+			return cmp.Compare(a.StartIndex, b.StartIndex)
+		},
+	)
 	return supports
 }
 
@@ -354,52 +368,35 @@ func buildWebSearchCitedTextBlocks(
 		return []webSearchCitedTextBlock{{Text: textContent}}
 	}
 
-	textBytes := []byte(textContent)
 	blocks := make([]webSearchCitedTextBlock, 0, len(supports)+1)
-	lastEnd := int64(0)
+	lastEnd := 0
+	limit := int64(len(textContent))
 	for _, support := range supports {
-		if support.EndIndex <= lastEnd {
+		start := max(int(min(max(support.StartIndex, 0), limit)), lastEnd)
+		end := int(min(max(support.EndIndex, 0), limit))
+		if end <= start || !utf8.RuneStart(textContent[start]) ||
+			(end < len(textContent) && !utf8.RuneStart(textContent[end])) {
 			continue
 		}
-		if support.StartIndex > lastEnd {
-			start := int(lastEnd)
-			end := min(int(support.StartIndex), len(textBytes))
-			if start < end {
-				blocks = append(blocks, webSearchCitedTextBlock{Text: string(textBytes[start:end])})
-			}
+		if start > lastEnd {
+			blocks = append(blocks, webSearchCitedTextBlock{Text: textContent[lastEnd:start]})
 		}
-
-		citedStart := max(support.StartIndex, lastEnd)
-		citedText := ""
-		if citedStart < support.EndIndex {
-			start := min(int(citedStart), len(textBytes))
-			end := min(int(support.EndIndex), len(textBytes))
-			if start < end {
-				citedText = string(textBytes[start:end])
-			}
-		}
-		if citedText != "" && len(support.ChunkURLs) == 0 {
-			blocks = append(blocks, webSearchCitedTextBlock{Text: citedText})
-		} else if citedText != "" {
-			citation := map[string]any{
-				"type":       "web_search_result_location",
-				"cited_text": citedText,
-				"url":        support.ChunkURLs[0],
-				"title":      support.ChunkTitle,
-			}
-			blocks = append(
-				blocks, webSearchCitedTextBlock{
-					Text:      citedText,
-					Citations: []map[string]any{citation},
+		block := webSearchCitedTextBlock{Text: textContent[start:end]}
+		if len(support.ChunkURLs) > 0 {
+			block.Citations = []map[string]any{
+				{
+					"type":       "web_search_result_location",
+					"cited_text": block.Text,
+					"url":        support.ChunkURLs[0],
+					"title":      support.ChunkTitle,
 				},
-			)
+			}
 		}
-		if support.EndIndex > lastEnd {
-			lastEnd = support.EndIndex
-		}
+		blocks = append(blocks, block)
+		lastEnd = end
 	}
-	if int(lastEnd) < len(textBytes) {
-		blocks = append(blocks, webSearchCitedTextBlock{Text: string(textBytes[lastEnd:])})
+	if lastEnd < len(textContent) {
+		blocks = append(blocks, webSearchCitedTextBlock{Text: textContent[lastEnd:]})
 	}
 	return blocks
 }
@@ -533,5 +530,5 @@ func splitRunesForWebSearch(text string, chunkSize int) []string {
 }
 
 func newClaudeWebSearchToolUseID() string {
-	return fmt.Sprintf("srvtoolu_%d", time.Now().UnixNano())
+	return translatorcommon.ResponseID("", "srvtoolu_")
 }

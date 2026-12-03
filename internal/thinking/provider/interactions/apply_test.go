@@ -66,3 +66,19 @@ func TestApplyModeNoneFallbackLevelPreservesExplicitSummary(t *testing.T) {
 		t.Fatalf("thinking_summaries = %q, want auto; body=%s", got, out)
 	}
 }
+
+func TestInteractionsThinkingUsesCamelContainerSummary(t *testing.T) {
+	out, err := newApplier().Apply(
+		[]byte(
+			`{"generationConfig":{"thinking_config":{"includeThoughts":false}},`+
+				`"generation_config":{"temperature":0.3}}`,
+		),
+		thinking.Config{Mode: thinking.ModeLevel, Level: thinking.LevelHigh}, nil,
+	)
+	root := gjson.ParseBytes(out)
+	if err != nil || root.Get("generationConfig").Exists() ||
+		root.Get("generation_config.thinking_summaries").Str != "none" ||
+		root.Get("generation_config.temperature").Float() != 0.3 {
+		t.Fatalf("thinking aliases not normalized: %s, error=%v", out, err)
+	}
+}

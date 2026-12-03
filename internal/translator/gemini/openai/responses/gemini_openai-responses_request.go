@@ -58,6 +58,19 @@ func convertOpenAIResponsesRequestToGemini(
 	root := gjson.ParseBytes(rawJSON)
 	toolRegistry := newGeminiResponsesToolRegistry(rawJSON)
 	functionDeclarations := buildGeminiResponsesFunctionDeclarations(toolRegistry)
+	toolChoice := root.Get("tool_choice")
+	var allowedMode string
+	var allowedNames []string
+	if strings.EqualFold(strings.TrimSpace(toolChoice.Get("type").Str), "allowed_tools") {
+		allowedMode, allowedNames = geminiResponsesAllowedTools(toolChoice, toolRegistry)
+		if responsesAllowedToolsMode(toolChoice) != "none" {
+			functionDeclarations = slices.DeleteFunc(
+				functionDeclarations, func(declaration []byte) bool {
+					return !slices.Contains(allowedNames, gjson.GetBytes(declaration, "name").Str)
+				},
+			)
+		}
+	}
 	var toolBlocks [][]byte
 	if hasResponsesWebSearchTool(root) && modelSupportsResponsesWebSearch(
 		modelName, nativeWebSearch...,
@@ -82,15 +95,20 @@ func convertOpenAIResponsesRequestToGemini(
 	if len(toolBlocks) > 0 {
 		out, _ = sjson.SetRawBytes(out, "tools", translatorcommon.JoinRawArray(toolBlocks))
 	}
-	if len(functionDeclarations) > 0 {
-		if toolChoice := root.Get("tool_choice"); toolChoice.Exists() {
-			toolConfig, ok, errToolChoice := convertResponsesToolChoiceToGemini(toolChoice, toolRegistry)
-			if errToolChoice != nil {
-				return nil, errToolChoice
+	if allowedMode != "" {
+		if len(functionDeclarations) > 0 || len(toolBlocks) == 0 {
+			out, _ = sjson.SetBytes(out, "toolConfig.functionCallingConfig.mode", allowedMode)
+			if allowedMode == "ANY" {
+				out, _ = sjson.SetBytes(out, "toolConfig.functionCallingConfig.allowedFunctionNames", allowedNames)
 			}
-			if ok {
-				out, _ = sjson.SetRawBytes(out, "toolConfig.functionCallingConfig", toolConfig)
-			}
+		}
+	} else if len(functionDeclarations) > 0 && toolChoice.Exists() {
+		toolConfig, ok, errToolChoice := convertResponsesToolChoiceToGemini(toolChoice, toolRegistry)
+		if errToolChoice != nil {
+			return nil, errToolChoice
+		}
+		if ok {
+			out, _ = sjson.SetRawBytes(out, "toolConfig.functionCallingConfig", toolConfig)
 		}
 	}
 
@@ -100,7 +118,7 @@ func convertOpenAIResponsesRequestToGemini(
 
 	// Extract system instruction from OpenAI "instructions" field.
 	systemParts := make([][]byte, 0, 2)
-	if instructions := root.Get("instructions"); instructions.Exists() {
+	if instructions := root.Get("instructions"); instructions.Type == gjson.String && instructions.Str != "" {
 		part := []byte(`{"text":""}`)
 		part, _ = sjson.SetBytes(part, "text", instructions.String())
 		systemParts = append(systemParts, part)
@@ -486,9 +504,10 @@ func convertOpenAIResponsesRequestToGemini(
 				carrierTarget := geminiResponsesCarrierTarget(item)
 				if strings.TrimSpace(rawSignature) == "" && i+1 < len(normalized) {
 					nextReasoning := normalized[i+1]
-					if nextReasoning.Get("type").String() == "reasoning" && strings.Contains(
-						nextReasoning.Get("id").String(), "_detached_after_",
-					) &&
+					if nextReasoning.Get("type").String() == "reasoning" &&
+						translatorcommon.ResponsesDetachedReasoningMatches(
+							item.Get("id").Str, nextReasoning.Get("id").Str,
+						) &&
 						strings.TrimSpace(nextReasoning.Get("summary.0.text").String()) ==
 							"" &&
 						strings.TrimSpace(nextReasoning.Get("encrypted_content").String()) !=
@@ -567,7 +586,8 @@ func convertOpenAIResponsesRequestToGemini(
 	if config := root.Get("generationConfig"); config.IsObject() {
 		out, _ = sjson.SetRawBytes(out, "generationConfig", []byte(config.Raw))
 	}
-	if maxOutputTokens := root.Get("max_output_tokens"); maxOutputTokens.Exists() {
+	if maxOutputTokens := root.Get("max_output_tokens"); maxOutputTokens.Type == gjson.Number &&
+		maxOutputTokens.Int() > 0 {
 		out, _ = sjson.SetBytes(out, "generationConfig.maxOutputTokens", maxOutputTokens.Int())
 	}
 	if modalities := root.Get("modalities"); modalities.IsArray() {
@@ -584,25 +604,20 @@ func convertOpenAIResponsesRequestToGemini(
 	}
 
 	// Handle temperature if present
-	if temperature := root.Get("temperature"); temperature.Exists() {
+	if temperature := root.Get("temperature"); temperature.Type == gjson.Number {
 		out, _ = sjson.SetBytes(out, "generationConfig.temperature", temperature.Float())
 	}
 
 	// Handle top_p if present
-	if topP := root.Get("top_p"); topP.Exists() {
+	if topP := root.Get("top_p"); topP.Type == gjson.Number {
 		out, _ = sjson.SetBytes(out, "generationConfig.topP", topP.Float())
 	}
 
 	// Handle stop sequences
-	if stopSequences := root.Get("stop_sequences"); stopSequences.Exists() && stopSequences.IsArray() {
-		var sequences []string
-		stopSequences.ForEach(
-			func(_, seq gjson.Result) bool {
-				sequences = append(sequences, seq.String())
-				return true
-			},
-		)
-		out, _ = sjson.SetBytes(out, "generationConfig.stopSequences", sequences)
+	if stop := root.Get("stop_sequences"); stop.IsArray() {
+		if sequences := translatorcommon.OpenAIStopSequences(stop); len(sequences) > 0 {
+			out, _ = sjson.SetBytes(out, "generationConfig.stopSequences", sequences)
+		}
 	}
 
 	out = applyOpenAIResponsesTextFormatToGemini(out, root)
@@ -866,6 +881,72 @@ func openAIResponsesGeminiToolName(item gjson.Result) string {
 		return name
 	}
 	return util.SanitizeFunctionName(item.Get("name").String())
+}
+
+func responsesAllowedToolsMode(choice gjson.Result) string {
+	mode := strings.TrimSpace(choice.Get("mode").Str)
+	if mode == "" {
+		mode = strings.TrimSpace(choice.Get("allowed_tools.mode").Str)
+	}
+	return strings.ToLower(mode)
+}
+
+func geminiResponsesAllowedTools(choice gjson.Result, registry *geminiResponsesToolRegistry) (string, []string) {
+	mode := responsesAllowedToolsMode(choice)
+	switch mode {
+	case "", "auto", "required", "any":
+	default:
+		return "NONE", nil
+	}
+	tools := choice.Get("tools")
+	if !tools.IsArray() {
+		tools = choice.Get("allowed_tools.tools")
+	}
+	var names []string
+	for _, tool := range tools.Array() {
+		kind := strings.ToLower(strings.TrimSpace(tool.Get("type").Str))
+		switch kind {
+		case "", "tool", "function", "custom", string(translatorcommon.ResponsesClientToolSearch):
+		default:
+			continue
+		}
+		if kind == "" || kind == "tool" {
+			if tool.Get("custom").IsObject() && !tool.Get("function").IsObject() {
+				kind = "custom"
+			} else {
+				kind = "function"
+			}
+		}
+		if kind != string(translatorcommon.ResponsesClientToolSearch) {
+			name := strings.TrimSpace(tool.Get("name").Str)
+			if name == "" {
+				name = strings.TrimSpace(tool.Get(kind + ".name").Str)
+			}
+			namespace := strings.TrimSpace(tool.Get("namespace").Str)
+			if namespace == "" {
+				namespace = strings.TrimSpace(tool.Get(kind + ".namespace").Str)
+			}
+			declaration, err := registry.identity.ResolveDeclaration(name, namespace)
+			if err != nil || string(declaration.Kind) != kind || declaration.Namespace != namespace ||
+				declaration.Name != name {
+				continue
+			}
+		}
+		config, _, err := convertResponsesToolChoiceToGemini(tool, registry)
+		if err == nil {
+			name := gjson.GetBytes(config, "allowedFunctionNames.0").Str
+			if name != "" && !slices.Contains(names, name) {
+				names = append(names, name)
+			}
+		}
+	}
+	if len(names) == 0 {
+		return "NONE", nil
+	}
+	if mode == "required" || mode == "any" {
+		return "ANY", names
+	}
+	return "AUTO", names
 }
 
 func convertResponsesToolChoiceToGemini(
@@ -1388,15 +1469,17 @@ func buildOpenAIResponsesFunctionCallPart(item gjson.Result, signature string) [
 		return functionCall
 	}
 
-	arguments := item.Get("arguments").String()
-	if arguments == "" {
+	value := item.Get("arguments")
+	if item.Get("type").Str == "tool_search_call" && value.Type != gjson.String && !value.IsObject() {
 		return functionCall
 	}
-	argsResult := gjson.Parse(arguments)
-	if argsResult.IsObject() || argsResult.IsArray() {
-		functionCall, _ = sjson.SetRawBytes(functionCall, "functionCall.args", []byte(argsResult.Raw))
-	} else {
-		functionCall, _ = sjson.SetBytes(functionCall, "functionCall.args.arguments", arguments)
+	arguments := strings.TrimSpace(value.String())
+	if arguments != "" {
+		if gjson.Valid(arguments) && gjson.Parse(arguments).IsObject() {
+			functionCall, _ = sjson.SetRawBytes(functionCall, "functionCall.args", []byte(arguments))
+		} else {
+			functionCall, _ = sjson.SetBytes(functionCall, "functionCall.args.arguments", arguments)
+		}
 	}
 	return functionCall
 }

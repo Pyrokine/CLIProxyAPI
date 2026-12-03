@@ -115,6 +115,31 @@ func TestFinishReasonToolCallsNotOverwritten(t *testing.T) {
 	}
 }
 
+func TestAntigravityChatTerminalIgnoresInvalidFinishReason(t *testing.T) {
+	for _, invalid := range []string{`null`, `""`, `"   "`, `false`} {
+		t.Run(
+			invalid, func(t *testing.T) {
+				var state any
+				convert := func(payload string) [][]byte {
+					return convertAntigravityResponseToOpenAI(t.Context(), "model", nil, nil, []byte(payload), &state)
+				}
+				convert(`{"response":{"candidates":[{"finishReason":"MAX_TOKENS"}],"usageMetadata":null}}`)
+				out := convert(
+					`{"response":{"candidates":[{"finishReason":` + invalid + `}],"usageMetadata":` +
+						`{"candidatesTokenCount":4}}}`,
+				)
+				if len(out) != 1 || gjson.GetBytes(out[0], "choices.0.finish_reason").String() != "length" ||
+					gjson.GetBytes(out[0], "usage.completion_tokens").Int() != 4 {
+					t.Fatalf("terminal chunk = %q, want length and final usage", out)
+				}
+				if got := convert("[DONE]"); len(got) != 0 {
+					t.Fatalf("duplicate terminal chunk: %q", got)
+				}
+			},
+		)
+	}
+}
+
 func TestFinishReasonStopForNormalText(t *testing.T) {
 	ctx := context.Background()
 	var param any

@@ -102,17 +102,15 @@ func convertAntigravityResponseToOpenAI(
 	template = translatorcommon.SetWrappedGeminiChatIdentity(template, rawJSON, &params.UnixTimestamp)
 
 	// Cache the finish reason - do NOT set it in output yet (will be set on final chunk)
-	if finishReasonResult := gjson.GetBytes(
-		rawJSON, "response.candidates.0.finishReason",
-	); finishReasonResult.Exists() {
-		(*param).(*convertCliResponseToOpenAIChatParams).UpstreamFinishReason = strings.ToUpper(
-			finishReasonResult.String(),
-		)
+	if reason := gjson.GetBytes(rawJSON, "response.candidates.0.finishReason"); reason.Type == gjson.String {
+		if value := strings.TrimSpace(reason.Str); value != "" {
+			params.UpstreamFinishReason = strings.ToUpper(value)
+		}
 	}
 
 	// Extract and set usage metadata (token counts).
 	usageResult := gjson.GetBytes(rawJSON, "response.usageMetadata")
-	filteredUsage := !usageResult.Exists()
+	filteredUsage := !usageResult.IsObject()
 	if filteredUsage {
 		usageResult = gjson.GetBytes(rawJSON, "response.cpaUsageMetadata")
 	}

@@ -126,8 +126,9 @@ func (h *CLIAPIHandler) CLIHandler(c *gin.Context) {
 		h.handleInternalStreamGenerateContent(c, rawJSON)
 	} else {
 		reqBody := bytes.NewBuffer(rawJSON)
-		req, err := http.NewRequest(
-			"POST", fmt.Sprintf("https://cloudcode-pa.googleapis.com%s", c.Request.URL.RequestURI()), reqBody,
+		req, err := http.NewRequestWithContext(
+			c.Request.Context(), http.MethodPost,
+			fmt.Sprintf("https://cloudcode-pa.googleapis.com%s", c.Request.URL.RequestURI()), reqBody,
 		)
 		if err != nil {
 			c.JSON(
@@ -180,13 +181,21 @@ func (h *CLIAPIHandler) CLIHandler(c *gin.Context) {
 			_ = resp.Body.Close()
 		}()
 
-		for key, value := range resp.Header {
-			c.Header(key, value[0])
-		}
 		output, err := io.ReadAll(io.LimitReader(resp.Body, 50<<20))
 		if err != nil {
-			log.Errorf("Failed to read response body: %v", err)
+			if c.Request.Context().Err() == nil {
+				log.WithError(err).Warn("failed to read Gemini CLI upstream response")
+				h.WriteErrorResponse(
+					c, &handlers.ErrorMessage{
+						StatusCode: http.StatusBadGateway,
+						Error:      fmt.Errorf("failed to read Gemini CLI upstream response"),
+					},
+				)
+			}
 			return
+		}
+		for key, value := range resp.Header {
+			c.Header(key, value[0])
 		}
 		if h.BaseAPIHandler != nil && cfg.RequestLog {
 			c.Set("API_RESPONSE_TIMESTAMP", time.Now())

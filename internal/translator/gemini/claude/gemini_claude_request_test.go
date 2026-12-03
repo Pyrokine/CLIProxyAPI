@@ -367,6 +367,38 @@ func TestConvertClaudeRequestToGemini_ContainerUploadKeepsOtherText(t *testing.T
 	}
 }
 
+func requireGeminiMergedMessageInstructions(t *testing.T, output []byte, role, detail string) {
+	t.Helper()
+	if embedded := gjson.GetBytes(output, `contents.#(role=="`+role+`")`); embedded.Exists() {
+		t.Fatalf("%s role should not be emitted in contents: %s", role, embedded.Raw)
+	}
+	contents := gjson.GetBytes(output, "contents").Array()
+	if len(contents) != 1 {
+		t.Fatalf("expected one merged user turn for %s instructions: %s", role, output)
+	}
+	if got := contents[0].Get("role").String(); got != "user" {
+		t.Fatalf("expected first content role user, got %q", got)
+	}
+	parts := contents[0].Get("parts").Array()
+	if len(parts) != 3 {
+		t.Fatalf("expected 3 parts in merged user content: %s", contents[0].Raw)
+	}
+	want := []string{
+		"Hello",
+		"<system-reminder>\nString mid-conversation " + detail + "\n</system-reminder>",
+		"<system-reminder>\nArray mid-conversation " + detail + "\n</system-reminder>",
+	}
+	for i, text := range want {
+		if got := parts[i].Get("text").String(); got != text {
+			t.Fatalf("part %d text = %q, want %q", i, got, text)
+		}
+	}
+	systemParts := gjson.GetBytes(output, "systemInstruction.parts").Array()
+	if len(systemParts) != 1 || systemParts[0].Get("text").String() != "Top-level rules" {
+		t.Fatalf("expected only the original top-level instruction: %s", output)
+	}
+}
+
 func TestConvertClaudeRequestToGemini_ConvertsMessageSystemRoleToUserContent(t *testing.T) {
 	inputJSON := []byte(`{
 		"model": "gemini-3-flash-preview",
@@ -386,53 +418,7 @@ func TestConvertClaudeRequestToGemini_ConvertsMessageSystemRoleToUserContent(t *
 		false,
 	)
 
-	if systemContent := gjson.GetBytes(output, `contents.#(role=="system")`); systemContent.Exists() {
-		t.Fatalf("system role should not be emitted in contents: %s", systemContent.Raw)
-	}
-
-	contents := gjson.GetBytes(output, "contents").Array()
-	if len(contents) != 1 {
-		t.Fatalf(
-			"Expected consecutive user and message-level system turns to be merged into a single user turn, got %d: %s",
-			len(contents),
-			gjson.GetBytes(output, "contents").Raw,
-		)
-	}
-	if got := contents[0].Get("role").String(); got != "user" {
-		t.Fatalf("Expected first content role user, got %q", got)
-	}
-	parts := contents[0].Get("parts").Array()
-	if len(parts) != 3 {
-		t.Fatalf(
-			"Expected 3 parts in merged user content, got %d: %s",
-			len(parts),
-			contents[0].Get("parts").Raw,
-		)
-	}
-	if got := parts[0].Get("text").String(); got != "Hello" {
-		t.Fatalf("Unexpected initial user prompt text: %q", got)
-	}
-	if got := parts[1].Get("text").String(); got !=
-		("<system-reminder>\nString mid-conversation rule\n</" +
-			"system-reminder>") {
-		t.Fatalf("Unexpected string message-level system content text: %q", got)
-	}
-	if got := parts[2].Get("text").String(); got !=
-		("<system-reminder>\nArray mid-conversation rule\n</" +
-			"system-reminder>") {
-		t.Fatalf("Unexpected array message-level system content text: %q", got)
-	}
-
-	systemInstructionParts := gjson.GetBytes(output, "systemInstruction.parts").Array()
-	if len(systemInstructionParts) != 1 {
-		t.Fatalf(
-			"Expected only top-level system parts, got %d: %s", len(systemInstructionParts),
-			gjson.GetBytes(output, "systemInstruction.parts").Raw,
-		)
-	}
-	if got := systemInstructionParts[0].Get("text").String(); got != "Top-level rules" {
-		t.Fatalf("Unexpected first system part: %q", got)
-	}
+	requireGeminiMergedMessageInstructions(t, output, "system", "rule")
 }
 
 func TestConvertClaudeRequestToGemini_FunctionResponseJSONRef(t *testing.T) {
@@ -655,52 +641,7 @@ func TestConvertClaudeRequestToGemini_MessageLevelDeveloperInstructionsBecomeMer
 		false,
 	)
 
-	if devContent := gjson.GetBytes(output, `contents.#(role=="developer")`); devContent.Exists() {
-		t.Fatalf("developer role should not be emitted in contents: %s", devContent.Raw)
-	}
-
-	contents := gjson.GetBytes(output, "contents").Array()
-	if len(contents) != 1 {
-		t.Fatalf(
-			"Expected consecutive user and developer turns to be merged into a single user turn, got %d: %s",
-			len(contents), gjson.GetBytes(output, "contents").Raw,
-		)
-	}
-	if got := contents[0].Get("role").String(); got != "user" {
-		t.Fatalf("Expected first content role user, got %q", got)
-	}
-	parts := contents[0].Get("parts").Array()
-	if len(parts) != 3 {
-		t.Fatalf(
-			"Expected 3 parts in merged user content, got %d: %s",
-			len(parts),
-			contents[0].Get("parts").Raw,
-		)
-	}
-	if got := parts[0].Get("text").String(); got != "Hello" {
-		t.Fatalf("Unexpected initial user prompt text: %q", got)
-	}
-	if got := parts[1].Get("text").String(); got !=
-		("<system-reminder>\nString mid-conversation developer " +
-			"rule\n</system-reminder>") {
-		t.Fatalf("Unexpected string developer content text: %q", got)
-	}
-	if got := parts[2].Get("text").String(); got !=
-		("<system-reminder>\nArray mid-conversation developer " +
-			"rule\n</system-reminder>") {
-		t.Fatalf("Unexpected array developer content text: %q", got)
-	}
-
-	systemInstructionParts := gjson.GetBytes(output, "systemInstruction.parts").Array()
-	if len(systemInstructionParts) != 1 {
-		t.Fatalf(
-			"Expected only top-level system parts, got %d: %s", len(systemInstructionParts),
-			gjson.GetBytes(output, "systemInstruction.parts").Raw,
-		)
-	}
-	if got := systemInstructionParts[0].Get("text").String(); got != "Top-level rules" {
-		t.Fatalf("Unexpected first system part: %q", got)
-	}
+	requireGeminiMergedMessageInstructions(t, output, "developer", "developer rule")
 }
 
 func TestConvertClaudeRequestToGemini_ParametersJsonSchema_PreservesAdditionalPropertiesAndPattern_Issue5959(

@@ -68,7 +68,7 @@ func convertClaudeRequestToInteractionsChecked(
 }
 
 func claudeRequestStreamValue(root gjson.Result, stream bool) (bool, bool) {
-	if value := root.Get("stream"); value.Exists() {
+	if value := root.Get("stream"); value.Type == gjson.True || value.Type == gjson.False {
 		return value.Bool(), true
 	}
 	if stream {
@@ -90,8 +90,9 @@ func copyClaudeGenerationConfigToInteractions(out []byte, root gjson.Result) []b
 	if value := translatorcommon.ClaudeMaxTokensRaw(root.Get("max_tokens")); value != "" {
 		out, _ = sjson.SetRawBytes(out, "generation_config.max_output_tokens", []byte(value))
 	}
-	out = copyClaudeJSONField(out, root, "temperature", "generation_config.temperature")
-	out = copyClaudeJSONField(out, root, "top_p", "generation_config.top_p")
+	out = copyClaudeNumberField(out, root, "temperature", "generation_config.temperature")
+	out = copyClaudeNumberField(out, root, "top_p", "generation_config.top_p")
+	out = copyClaudeNumberField(out, root, "top_k", "generation_config.top_k")
 	if values := translatorcommon.ClaudeStopSequences(root.Get("stop_sequences")); len(values) > 0 {
 		out, _ = sjson.SetBytes(out, "generation_config.stop_sequences", values)
 	}
@@ -105,9 +106,9 @@ func copyClaudeGenerationConfigToInteractions(out []byte, root gjson.Result) []b
 	return copyClaudeToolChoiceToInteractions(out, root.Get("tool_choice"))
 }
 
-func copyClaudeJSONField(out []byte, root gjson.Result, from, to string) []byte {
+func copyClaudeNumberField(out []byte, root gjson.Result, from, to string) []byte {
 	value := root.Get(from)
-	if !value.Exists() {
+	if value.Type != gjson.Number {
 		return out
 	}
 	out, _ = sjson.SetRawBytes(out, to, []byte(value.Raw))
@@ -121,7 +122,7 @@ func copyClaudeThinkingToInteractions(out []byte, root gjson.Result) []byte {
 		case "disabled":
 			out, _ = sjson.SetBytes(out, "generation_config.thinking_level", "none")
 		case "enabled":
-			if budget := thinking.Get("budget_tokens"); budget.Exists() {
+			if budget := thinking.Get("budget_tokens"); budget.Type == gjson.Number {
 				out, _ = sjson.SetRawBytes(out, "generation_config.thinking_config.thinking_budget", []byte(budget.Raw))
 			} else {
 				out, _ = sjson.SetBytes(out, "generation_config.thinking_level", "high")
@@ -130,10 +131,13 @@ func copyClaudeThinkingToInteractions(out []byte, root gjson.Result) []byte {
 			out, _ = sjson.SetBytes(out, "generation_config.thinking_level", "auto")
 		}
 	}
-	if effort := root.Get("output_config.effort"); effort.Exists() && effort.Type == gjson.String {
-		out, _ = sjson.SetBytes(
-			out, "generation_config.thinking_level", strings.ToLower(strings.TrimSpace(effort.String())),
-		)
+	if effort := strings.ToLower(strings.TrimSpace(root.Get("output_config.effort").Str)); effort != "" {
+		const configPath = "generation_config.thinking_config"
+		out, _ = sjson.DeleteBytes(out, configPath+".thinking_budget")
+		if cfg := gjson.GetBytes(out, configPath); cfg.IsObject() && len(cfg.Map()) == 0 {
+			out, _ = sjson.DeleteBytes(out, configPath)
+		}
+		out, _ = sjson.SetBytes(out, "generation_config.thinking_level", effort)
 	}
 	return out
 }
@@ -146,17 +150,17 @@ func copyClaudeToolChoiceToInteractions(out []byte, toolChoice gjson.Result) []b
 	// noinspection GoSwitchMissingCasesForIotaConsts
 	switch toolChoice.Type {
 	case gjson.String:
-		switch strings.ToLower(strings.TrimSpace(toolChoice.String())) {
-		case "auto":
-			out, _ = sjson.SetBytes(out, "generation_config.tool_choice", "auto")
+		switch mode := strings.ToLower(strings.TrimSpace(toolChoice.Str)); mode {
+		case "none", "auto":
+			out, _ = sjson.SetBytes(out, "generation_config.tool_choice", mode)
 		case "any", "required":
 			out, _ = sjson.SetBytes(out, "generation_config.tool_choice", "required")
 		}
 	case gjson.JSON:
 		toolType := strings.ToLower(strings.TrimSpace(toolChoice.Get("type").String()))
 		switch toolType {
-		case "auto":
-			out, _ = sjson.SetBytes(out, "generation_config.tool_choice", "auto")
+		case "none", "auto":
+			out, _ = sjson.SetBytes(out, "generation_config.tool_choice", toolType)
 		case "any", "required":
 			out, _ = sjson.SetBytes(out, "generation_config.tool_choice", "required")
 		case "tool":
@@ -292,8 +296,11 @@ func appendClaudeMessageToInteractions(
 					gjson.GetBytes(out, "model").String(), interactionsSignature(part), false,
 				)
 				if text != "" || preserveEmptyThinkingBlocks || signature != "" {
-					step := []byte(`{"type":"thought","content":[{"type":"text","text":""}]}`)
-					step, _ = sjson.SetBytes(step, "content.0.text", text)
+					step := []byte(`{"type":"thought"}`)
+					if text != "" || preserveEmptyThinkingBlocks {
+						step, _ = sjson.SetBytes(step, "content.0.type", "text")
+						step, _ = sjson.SetBytes(step, "content.0.text", text)
+					}
 					if signature != "" {
 						step, _ = sjson.SetBytes(step, "signature", signature)
 					}
@@ -371,8 +378,13 @@ func appendClaudeToolUseToInteractions(out []byte, part gjson.Result) []byte {
 	if id := part.Get("id").String(); id != "" {
 		step, _ = sjson.SetBytes(step, "id", id)
 	}
+	if sig := translatorcommon.CompatibleInteractionsSignature(
+		gjson.GetBytes(out, "model").Str, interactionsSignature(part), true,
+	); sig != "" {
+		step, _ = sjson.SetBytes(step, "signature", sig)
+	}
 	input := part.Get("input")
-	if input.Exists() && input.IsObject() {
+	if input.IsObject() {
 		step, _ = sjson.SetRawBytes(step, "arguments", []byte(input.Raw))
 	}
 	out, _ = sjson.SetRawBytes(out, "input.-1", step)

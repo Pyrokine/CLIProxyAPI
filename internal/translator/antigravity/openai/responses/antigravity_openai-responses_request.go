@@ -100,8 +100,8 @@ func restoreOpenAIResponsesClaudeReasoning(geminiRequest, request []byte, model 
 		rawSignature := item.Get("encrypted_content").String()
 		if strings.TrimSpace(rawSignature) == "" && index+1 < len(items) {
 			next := items[index+1]
-			if next.Get("type").String() == "reasoning" && strings.Contains(
-				next.Get("id").String(), "_detached_after_",
+			if next.Get("type").String() == "reasoning" && translatorcommon.ResponsesDetachedReasoningMatches(
+				item.Get("id").String(), next.Get("id").String(),
 			) &&
 				strings.TrimSpace(next.Get("summary.0.text").String()) == "" {
 				rawSignature = next.Get("encrypted_content").String()

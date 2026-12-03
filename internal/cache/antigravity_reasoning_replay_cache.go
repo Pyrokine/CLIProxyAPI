@@ -807,14 +807,7 @@ func normalizeAntigravityThoughtSignatureReplayItem(itemResult gjson.Result) ([]
 	if targetHash := strings.TrimSpace(itemResult.Get("targetHash").String()); targetHash != "" {
 		normalized, _ = sjson.SetBytes(normalized, "targetHash", targetHash)
 	}
-	if targetOccurrence := itemResult.Get("targetOccurrence"); targetOccurrence.Type == gjson.Number &&
-		targetOccurrence.Int() >= 0 {
-		normalized, _ = sjson.SetBytes(normalized, "targetOccurrence", targetOccurrence.Int())
-	}
-	if contextHash := strings.TrimSpace(itemResult.Get("contextHash").String()); contextHash != "" {
-		normalized, _ = sjson.SetBytes(normalized, "contextHash", contextHash)
-	}
-	return normalized, true
+	return withAntigravityReplayTarget(normalized, itemResult), true
 }
 
 func normalizeAntigravityFunctionCallPartReplayItem(itemResult gjson.Result) ([]byte, bool) {
@@ -861,6 +854,10 @@ func normalizeAntigravityFunctionCallPartReplayItem(itemResult gjson.Result) ([]
 	if partIndex := itemResult.Get("partIndex"); partIndex.Type == gjson.Number {
 		normalized, _ = sjson.SetBytes(normalized, "partIndex", partIndex.Int())
 	}
+	return withAntigravityReplayTarget(normalized, itemResult), true
+}
+
+func withAntigravityReplayTarget(normalized []byte, itemResult gjson.Result) []byte {
 	if targetOccurrence := itemResult.Get("targetOccurrence"); targetOccurrence.Type == gjson.Number &&
 		targetOccurrence.Int() >= 0 {
 		normalized, _ = sjson.SetBytes(normalized, "targetOccurrence", targetOccurrence.Int())
@@ -868,7 +865,7 @@ func normalizeAntigravityFunctionCallPartReplayItem(itemResult gjson.Result) ([]
 	if contextHash := strings.TrimSpace(itemResult.Get("contextHash").String()); contextHash != "" {
 		normalized, _ = sjson.SetBytes(normalized, "contextHash", contextHash)
 	}
-	return normalized, true
+	return normalized
 }
 
 func cloneAntigravityReasoningReplayItems(items [][]byte) [][]byte {

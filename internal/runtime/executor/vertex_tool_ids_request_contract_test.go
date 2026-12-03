@@ -20,11 +20,11 @@ func TestVertexFinalRequestsNormalizeConfiguredToolIDs(t *testing.T) {
 	const contents = `[{"role":"user","parts":[{"text":"lookup"}]},{"role":"model","parts":[` +
 		`{"functionCall":{"id":"call_1","name":"lookup","args":{"id":9007199254` +
 		`740993}}}]},{"role":"user","parts":[{"functionResponse":{"id":"call_1"` +
-		`,"name":"lookup","response":{"id":"keep"}}}]}]`
+		`,"name":"lookup","response":{"id":"keep"}}},{"text":"follow-up"}]}]`
 	for _, credential := range []string{"API key", "service account"} {
 		for _, stream := range []bool{false, true} {
 			for _, source := range []sdktranslator.Format{
-				sdktranslator.FormatOpenAIResponse, sdktranslator.FormatGemini,
+				sdktranslator.FormatOpenAIResponse, sdktranslator.FormatOpenAI, sdktranslator.FormatGemini,
 			} {
 				t.Run(
 					fmt.Sprintf("%s/stream_%t/%s", credential, stream, source), func(t *testing.T) {
@@ -84,8 +84,11 @@ func TestVertexFinalRequestsNormalizeConfiguredToolIDs(t *testing.T) {
 							}
 						}
 						payload := []byte(`{"model":"gemini-2.5-flash","input":"lookup"}`)
-						if source == sdktranslator.FormatGemini {
+						switch source {
+						case sdktranslator.FormatGemini:
 							payload = []byte(`{"contents":[{"role":"user","parts":[{"text":"lookup"}]}]}`)
+						case sdktranslator.FormatOpenAI:
+							payload = []byte(`{"messages":[{"role":"user","content":"lookup"}]}`)
 						}
 						executor := NewGeminiVertexExecutor(cfg)
 						request := cliproxyexecutor.Request{Model: "gemini-2.5-flash", Payload: payload}
@@ -105,9 +108,19 @@ func TestVertexFinalRequestsNormalizeConfiguredToolIDs(t *testing.T) {
 						if err == nil || modelCalls != 1 || tokenCalls != wantTokenCalls {
 							t.Fatalf("captured model=%d token=%d error=%v", modelCalls, tokenCalls, err)
 						}
-						wantID := source != sdktranslator.FormatOpenAIResponse
+						wantID := source == sdktranslator.FormatGemini
 						call := gjson.GetBytes(outgoing, "contents.1.parts.0.functionCall")
-						result := gjson.GetBytes(outgoing, "contents.2.parts.0.functionResponse")
+						parts := gjson.GetBytes(outgoing, "contents.2.parts").Array()
+						if len(parts) != 2 {
+							t.Fatalf("missing merged user and tool parts: %s", outgoing)
+						}
+						followUp, result := parts[0], parts[1].Get("functionResponse")
+						if wantID {
+							followUp, result = parts[1], parts[0].Get("functionResponse")
+						}
+						if followUp.Get("text").Str != "follow-up" {
+							t.Fatalf("incorrect part order: %s", outgoing)
+						}
 						if call.Get("id").Exists() != wantID || result.Get("id").Exists() != wantID {
 							t.Errorf("final tool IDs differ from source format policy: %s", outgoing)
 						}

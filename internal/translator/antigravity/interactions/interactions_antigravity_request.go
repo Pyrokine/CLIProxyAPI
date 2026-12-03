@@ -67,7 +67,7 @@ func rewriteInteractionsFunctionNames(out []byte, functionNameMap map[string]str
 		partItems := make([][]byte, 0, len(content.Get("parts").Array()))
 		for _, part := range content.Get("parts").Array() {
 			partJSON := []byte(part.Raw)
-			for _, field := range []string{"functionCall", "functionResponse"} {
+			for _, field := range []string{"functionCall", "function_call", "functionResponse", "function_response"} {
 				nameResult := part.Get(field + ".name")
 				name := nameResult.String()
 				if name == "" {
@@ -115,32 +115,46 @@ func rewriteInteractionsFunctionNames(out []byte, functionNameMap map[string]str
 }
 
 func copyInteractionsSystemToAntigravity(out []byte, root gjson.Result) []byte {
-	sys := root.Get("system_instruction")
-	if !sys.Exists() {
+	system := root.Get("system_instruction")
+	if system.Type == gjson.Null {
+		system = root.Get("systemInstruction")
+	}
+	const path = "request.systemInstruction"
+	if system.Get("parts").IsArray() && system.Get("parts.#").Int() > 0 {
+		out, _ = sjson.SetRawBytes(out, path, []byte(system.Raw))
 		return out
 	}
-	if sys.Type == gjson.String {
-		instr := []byte(`{"parts":[{"text":""}]}`)
-		instr, _ = sjson.SetBytes(instr, "parts.0.text", sys.String())
-		out, _ = sjson.SetRawBytes(out, "request.systemInstruction", instr)
-		return out
+	var parts [][]byte
+	appendText := func(item gjson.Result) {
+		if item.IsObject() {
+			if kind := item.Get("type").Str; kind != "" && kind != "text" {
+				return
+			}
+			item = item.Get("text")
+		}
+		if item.Type == gjson.String && strings.TrimSpace(item.Str) != "" {
+			parts = append(parts, antigravityTextPartJSON(item.Str, false))
+		}
 	}
-	if text := sys.Get("text"); text.Exists() && !sys.Get("parts").Exists() {
-		instr := []byte(`{"parts":[{"text":""}]}`)
-		instr, _ = sjson.SetBytes(instr, "parts.0.text", text.String())
-		out, _ = sjson.SetRawBytes(out, "request.systemInstruction", instr)
-		return out
+	if system.IsArray() {
+		for _, item := range system.Array() {
+			appendText(item)
+		}
+	} else if !system.Get("parts").Exists() {
+		appendText(system)
 	}
-	out, _ = sjson.SetRawBytes(out, "request.systemInstruction", []byte(sys.Raw))
+	if len(parts) > 0 {
+		out = translatorcommon.SetRawArrayItems(out, path+".parts", parts)
+	}
 	return out
 }
 
 func copyInteractionsGenerationConfigToAntigravity(out []byte, root gjson.Result) []byte {
-	if cfg := root.Get("generation_config"); cfg.Exists() {
+	if cfg := root.Get("generation_config"); cfg.IsObject() {
 		out, _ = sjson.SetRawBytes(
 			out, "request.generationConfig", convertSnakeCaseKeysToCamelCaseForAntigravity([]byte(cfg.Raw)),
 		)
-	} else if cfg := root.Get("generationConfig"); cfg.Exists() {
+	} else if cfg := root.Get("generationConfig"); cfg.IsObject() {
 		out, _ = sjson.SetRawBytes(out, "request.generationConfig", []byte(cfg.Raw))
 	}
 	out = normalizeInteractionsGenerationConfigForAntigravity(out)

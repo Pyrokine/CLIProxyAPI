@@ -99,20 +99,60 @@ func convertGeminiRequestToInteractionsChecked(
 	}
 	root.Get("contents").ForEach(
 		func(_, content gjson.Result) bool {
-			role := content.Get("role").String()
-			stepType := "user_input"
-			if role == "model" {
-				stepType = "model_output"
-			}
+			role := interactionsGeminiContentRole(content.Get("role").Str, "user")
 			sendable := 0
+			var pendingThought [][]byte
+			flushThought := func(sig string) {
+				if len(pendingThought) == 0 && sig == "" {
+					return
+				}
+				step := []byte(`{"type":"thought"}`)
+				if len(pendingThought) > 0 {
+					step, _ = sjson.SetRawBytes(step, "summary", translatorcommon.JoinRawArray(pendingThought))
+				}
+				if sig != "" {
+					step, _ = sjson.SetBytes(step, "signature", sig)
+				}
+				out, _ = sjson.SetRawBytes(out, "input.-1", step)
+				pendingThought = nil
+			}
 			content.Get("parts").ForEach(
 				func(_, part gjson.Result) bool {
-					if role == "model" || part.Get("functionCall").Exists() ||
-						part.Get("functionResponse").Exists() {
-						step := geminiPartToInteractionsStep(part)
-						if len(step) > 0 {
+					if toolPart := normalizeInteractionsGeminiToolPart(part); len(toolPart) > 0 {
+						part = gjson.ParseBytes(toolPart)
+					}
+					call, result := part.Get("functionCall").IsObject(), part.Get("functionResponse").IsObject()
+					if call || result {
+						if len(pendingThought) > 0 {
+							flushThought(translatorcommon.GeminiInteractionsThoughtSignature(part))
+						}
+						out, _ = sjson.SetRawBytes(out, "input.-1", geminiPartToInteractionsStep(part))
+						sendable++
+						return true
+					}
+					if role == "model" {
+						sig := translatorcommon.GeminiInteractionsThoughtSignature(part)
+						item := geminiPartToInteractionsContent(part)
+						if part.Get("thought").Bool() || len(item) == 0 && sig != "" {
+							if len(item) > 0 {
+								pendingThought = append(pendingThought, item)
+							}
+							if sig != "" {
+								flushThought(sig)
+							}
+							return true
+						}
+						flushThought("")
+						if len(item) > 0 {
+							step, _ := sjson.SetRawBytes(
+								[]byte(`{"type":"model_output","content":[]}`),
+								"content.0",
+								item,
+							)
 							out, _ = sjson.SetRawBytes(out, "input.-1", step)
-							sendable++
+							if sig != "" {
+								flushThought(sig)
+							}
 						}
 						return true
 					}
@@ -124,12 +164,7 @@ func convertGeminiRequestToInteractionsChecked(
 						}
 						return true
 					}
-					currentStepType := stepType
-					if part.Get("thought").Bool() && role == "model" {
-						currentStepType = "thought"
-					}
-					step := []byte(`{"type":"","content":[]}`)
-					step, _ = sjson.SetBytes(step, "type", currentStepType)
+					step := []byte(`{"type":"user_input","content":[]}`)
 					step, _ = sjson.SetRawBytes(step, "content.-1", item)
 					out, _ = sjson.SetRawBytes(out, "input.-1", step)
 					if text := part.Get("text"); !text.Exists() || strings.TrimSpace(text.String()) != "" {
@@ -138,6 +173,7 @@ func convertGeminiRequestToInteractionsChecked(
 					return true
 				},
 			)
+			flushThought("")
 			if role != "model" {
 				drops.EndTurn(sendable)
 			}
@@ -668,30 +704,11 @@ func copyInteractionsServiceTier(out []byte, root gjson.Result) []byte {
 }
 
 func convertSnakeCaseKeysToCamelCase(raw []byte) []byte {
-	root := gjson.ParseBytes(raw)
-	if !root.Exists() {
-		return raw
-	}
-	out := []byte(`{}`)
-	out = copyGenerationConfigWithRenamedKeys(out, "", root, translatorcommon.InteractionsCamelCaseKey)
-	return out
-}
-
-func joinJSONPath(path, key string) string {
-	if path == "" {
-		return key
-	}
-	return path + "." + key
+	return renameInteractionsConfigKeys(gjson.ParseBytes(raw), translatorcommon.InteractionsCamelCaseKey)
 }
 
 func convertCamelCaseKeysToSnakeCase(raw []byte) []byte {
-	root := gjson.ParseBytes(raw)
-	if !root.Exists() {
-		return raw
-	}
-	out := []byte(`{}`)
-	out = copyGenerationConfigWithRenamedKeys(out, "", root, toSnakeCase)
-	return out
+	return renameInteractionsConfigKeys(gjson.ParseBytes(raw), toSnakeCase)
 }
 
 func toSnakeCase(s string) string {
@@ -793,7 +810,13 @@ func appendInteractionsInputItem(out []byte, item gjson.Result, defaultRole stri
 	case "model_output", "thought":
 		return appendInteractionsStepContent(out, "model", item, stepType == "thought")
 	case "function_call":
-		out, _ = sjson.SetRawBytes(out, "contents.-1", translatorcommon.GeminiContentFromInteractionsCall(item))
+		args := interactionsGeminiObjectArguments(firstExistingInteractionResult(item, "arguments", "args"))
+		if args == "" {
+			args = `{}`
+		}
+		itemBytes, _ := sjson.SetRawBytes([]byte(item.Raw), "arguments", []byte(args))
+		content := translatorcommon.GeminiContentFromInteractionsCall(gjson.ParseBytes(itemBytes))
+		out, _ = sjson.SetRawBytes(out, "contents.-1", content)
 		return out
 	case "function_result":
 		out, _ = sjson.SetRawBytes(out, "contents.-1", translatorcommon.GeminiContentFromInteractionsResult(item))
@@ -827,7 +850,10 @@ func appendInteractionsNativeContent(out []byte, item gjson.Result, defaultRole 
 	contentObj, _ = sjson.SetBytes(contentObj, "role", role)
 	parts.ForEach(
 		func(_, part gjson.Result) bool {
-			partJSON := translatorcommon.GeminiInteractionsNativePart(part)
+			partJSON := normalizeInteractionsGeminiToolPart(part)
+			if partJSON == nil {
+				partJSON = translatorcommon.GeminiInteractionsNativePart(part)
+			}
 			if len(partJSON) > 0 {
 				contentObj, _ = sjson.SetRawBytes(contentObj, "parts.-1", partJSON)
 			}
@@ -854,7 +880,29 @@ func interactionsGeminiContentRole(role, defaultRole string) string {
 	return "user"
 }
 
+func normalizeInteractionsGeminiToolPart(part gjson.Result) []byte {
+	if call := translatorcommon.GeminiFunctionCall(part); call.IsObject() {
+		args := interactionsGeminiObjectArguments(call.Get("args"))
+		if args == "" {
+			args = `{}`
+		}
+		normalizedCall, _ := sjson.SetRawBytes([]byte(call.Raw), "args", []byte(args))
+		out, _ := sjson.DeleteBytes([]byte(part.Raw), "function_call")
+		out, _ = sjson.SetRawBytes(out, "functionCall", normalizedCall)
+		return out
+	}
+	if response := translatorcommon.GeminiFunctionResponse(part); response.IsObject() {
+		out, _ := sjson.DeleteBytes([]byte(part.Raw), "function_response")
+		out, _ = sjson.SetRawBytes(out, "functionResponse", []byte(response.Raw))
+		return out
+	}
+	return nil
+}
+
 func interactionsContentPartToGeminiPart(part gjson.Result, thought bool) []byte {
+	if normalized := normalizeInteractionsGeminiToolPart(part); normalized != nil {
+		return normalized
+	}
 	if text := part.Get("text"); text.Exists() {
 		return geminiTextPartJSON(text.String(), thought)
 	}
@@ -1302,34 +1350,34 @@ func interactionsFunctionTool(tool gjson.Result, name string, protoParameters bo
 	return entry
 }
 
-func copyGenerationConfigWithRenamedKeys(
-	out []byte, path string, node gjson.Result, rename func(string) string,
-) []byte {
-	if node.IsObject() {
+func renameInteractionsConfigKeys(node gjson.Result, rename func(string) string) []byte {
+	switch {
+	case node.IsObject():
+		fields := make(map[string]json.RawMessage)
 		node.ForEach(
 			func(key, value gjson.Result) bool {
-				childPath := joinJSONPath(path, rename(key.String()))
-				switch key.String() {
+				name := key.String()
+				switch name {
 				case "response_schema", "response_json_schema", "responseSchema", "responseJsonSchema":
-					out, _ = sjson.SetRawBytes(out, childPath, []byte(value.Raw))
+					fields[rename(name)] = json.RawMessage(value.Raw)
 				default:
-					out = copyGenerationConfigWithRenamedKeys(out, childPath, value, rename)
+					fields[rename(name)] = renameInteractionsConfigKeys(value, rename)
 				}
 				return true
 			},
 		)
-		return out
-	}
-	if node.IsArray() {
+		if result, err := json.Marshal(fields); err == nil {
+			return result
+		}
+	case node.IsArray():
+		items := make([][]byte, 0, len(node.Array()))
 		node.ForEach(
 			func(_, value gjson.Result) bool {
-				childPath := path + ".-1"
-				out = copyGenerationConfigWithRenamedKeys(out, childPath, value, rename)
+				items = append(items, renameInteractionsConfigKeys(value, rename))
 				return true
 			},
 		)
-		return out
+		return translatorcommon.JoinRawArray(items)
 	}
-	out, _ = sjson.SetRawBytes(out, path, []byte(node.Raw))
-	return out
+	return []byte(node.Raw)
 }

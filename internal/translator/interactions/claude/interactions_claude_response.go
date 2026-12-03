@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"math"
 	"slices"
 	"strconv"
 	"strings"
@@ -94,7 +95,12 @@ func convertInteractionsResponseToClaudeNonStream(
 				signature := translatorcommon.CompatibleInteractionsSignature(
 					signatureModel, interactionsSignature(step), false,
 				)
-				texts := translatorcommon.InteractionsContentTexts(step.Get("content"))
+				var texts []string
+				for _, field := range []string{"content", "summary", "text"} {
+					if texts = translatorcommon.InteractionsContentTexts(step.Get(field)); len(texts) > 0 {
+						break
+					}
+				}
 				if len(texts) == 0 && signature != "" {
 					texts = []string{""}
 				}
@@ -194,8 +200,14 @@ func interactionsStepStartToClaude(index int, step gjson.Result, st *interaction
 	if _, known := st.ToolBlocks[index]; known {
 		return nil
 	}
+	stepType := step.Get("type").Str
+	switch stepType {
+	case "function_call", "thought", "model_output", "text":
+	default:
+		return nil
+	}
 	out := appendClaudeMessageStart(nil, st)
-	switch step.Get("type").String() {
+	switch stepType {
 	case "function_call":
 		return appendClaudeToolBlockStart(out, index, interactionsToolID(step), step, st)
 	case "thought":
@@ -225,10 +237,13 @@ func interactionsStepDeltaToClaude(index int, root gjson.Result, st *interaction
 		text := firstNonEmpty(delta.Get("content.text").String(), delta.Get("text").String())
 		return appendClaudeContentDelta(out, "thinking_delta", "thinking", text, st.ActiveBlockIndex)
 	case "thought_signature":
-		if st.ActiveBlockType == "thinking" && st.ActiveStepIndex == index {
-			signature := translatorcommon.CompatibleInteractionsSignature(st.Model, interactionsSignature(delta), false)
-			return appendClaudeContentDelta(nil, "signature_delta", "signature", signature, st.ActiveBlockIndex)
+		signature := translatorcommon.CompatibleInteractionsSignature(st.Model, interactionsSignature(delta), false)
+		if signature == "" {
+			return nil
 		}
+		out := appendClaudeMessageStart(nil, st)
+		out = appendClaudeContentBlockStart(out, "thinking", index, st)
+		return appendClaudeContentDelta(out, "signature_delta", "signature", signature, st.ActiveBlockIndex)
 	case "arguments_delta":
 		var out [][]byte
 		if !knownTool {
@@ -249,11 +264,14 @@ func interactionsStepDeltaToClaude(index int, root gjson.Result, st *interaction
 		fragment := firstExisting(delta, "arguments", "args").String()
 		return appendClaudeContentDelta(out, "input_json_delta", "partial_json", fragment, tool.Index)
 	default:
+		text := firstNonEmpty(delta.Get("text").Str, delta.Get("content.text").Str)
+		if text == "" {
+			return nil
+		}
 		out := appendClaudeMessageStart(nil, st)
 		out = appendClaudeContentBlockStart(out, "text", index, st)
-		return appendClaudeContentDelta(out, "text_delta", "text", delta.Get("text").String(), st.ActiveBlockIndex)
+		return appendClaudeContentDelta(out, "text_delta", "text", text, st.ActiveBlockIndex)
 	}
-	return nil
 }
 
 func appendClaudeMessageStart(out [][]byte, st *interactionsToClaudeStreamState) [][]byte {
@@ -451,8 +469,21 @@ func setClaudeUsageFromInteractions(out []byte, path string, usage gjson.Result)
 	if hasInput {
 		out, _ = sjson.SetBytes(out, path+".input_tokens", input)
 	}
-	if v, ok := firstUsageInt(usage, "output_tokens", "total_output_tokens"); ok {
-		out, _ = sjson.SetBytes(out, path+".output_tokens", v)
+	output, hasOutput := firstUsageInt(usage, "output_tokens", "total_output_tokens")
+	if thought, ok := firstUsageInt(usage, "reasoning_tokens", "total_thought_tokens"); ok && thought > 0 {
+		separate := !hasOutput || usage.Get("output_tokens").Type != gjson.Number
+		if total, hasTotal := firstUsageInt(usage, "total_tokens"); hasOutput && hasTotal && total >= output {
+			if rawInput, ok := firstUsageInt(usage, "total_input_tokens", "input_tokens", "prompt_tokens"); ok {
+				separate = total-output != rawInput
+			}
+		}
+		if separate && output <= math.MaxInt64-thought {
+			output += thought
+			hasOutput = true
+		}
+	}
+	if hasOutput {
+		out, _ = sjson.SetBytes(out, path+".output_tokens", output)
 	}
 	if hasCached {
 		out, _ = sjson.SetBytes(out, path+".cache_read_input_tokens", max(int64(0), cached))
@@ -489,7 +520,7 @@ func firstExisting(root gjson.Result, paths ...string) gjson.Result {
 
 func firstUsageInt(root gjson.Result, paths ...string) (int64, bool) {
 	for _, path := range paths {
-		if value := root.Get(path); value.Exists() {
+		if value := root.Get(path); value.Type == gjson.Number && value.Int() >= 0 {
 			return value.Int(), true
 		}
 	}

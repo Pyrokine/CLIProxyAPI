@@ -9,6 +9,7 @@ package gemini
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
@@ -19,6 +20,7 @@ import (
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/constant"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/registry"
 	"github.com/Pyrokine/CLIProxyAPI/v6/sdk/api/handlers"
+	coreauth "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/auth"
 	coreexecutor "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/executor"
 	"github.com/gin-gonic/gin"
 )
@@ -149,34 +151,37 @@ func (h *APIHandler) GeminiHandler(c *gin.Context) {
 		)
 		return
 	}
-	action := strings.Split(strings.TrimPrefix(request.Action, "/"), ":")
-	if len(action) != 2 {
-		c.JSON(
-			http.StatusNotFound, handlers.ErrorResponse{
-				Error: handlers.ErrorDetail{
-					Message: fmt.Sprintf("%s not found.", c.Request.URL.Path),
-					Type:    "invalid_request_error",
-				},
+	action := strings.TrimPrefix(request.Action, "/")
+	var execute func(*gin.Context, string, []byte)
+	if colon := strings.LastIndexByte(action, ':'); colon > 0 {
+		switch action[colon+1:] {
+		case "generateContent":
+			execute = h.handleGenerateContent
+		case "streamGenerateContent":
+			execute = h.handleStreamGenerateContent
+		case "countTokens":
+			execute = h.handleCountTokens
+		}
+		if execute != nil {
+			rawJSON, err := handlers.ReadRequestBody(c)
+			if err != nil {
+				h.WriteErrorResponse(
+					c,
+					&handlers.ErrorMessage{StatusCode: handlers.RequestBodyErrorStatus(err), Error: err},
+				)
+				return
+			}
+			execute(c, action[:colon], rawJSON)
+			return
+		}
+	}
+	c.JSON(
+		http.StatusNotFound, handlers.ErrorResponse{
+			Error: handlers.ErrorDetail{
+				Message: fmt.Sprintf("%s not found.", c.Request.URL.Path), Type: "invalid_request_error",
 			},
-		)
-		return
-	}
-
-	method := action[1]
-	rawJSON, err := handlers.ReadRequestBody(c)
-	if err != nil {
-		h.WriteErrorResponse(c, &handlers.ErrorMessage{StatusCode: handlers.RequestBodyErrorStatus(err), Error: err})
-		return
-	}
-
-	switch method {
-	case "generateContent":
-		h.handleGenerateContent(c, action[0], rawJSON)
-	case "streamGenerateContent":
-		h.handleStreamGenerateContent(c, action[0], rawJSON)
-	case "countTokens":
-		h.handleCountTokens(c, action[0], rawJSON)
-	}
+		},
+	)
 }
 
 // handleStreamGenerateContent handles streaming content generation requests for constant.Gemini models.
@@ -222,7 +227,7 @@ func (h *APIHandler) handleStreamGenerateContent(c *gin.Context, modelName strin
 		handlers.SetSSEHeaders(c)
 		if err := handlers.DeliverStreamResponse(
 			c.Writer, flusher, func() error {
-				return handlers.WriteStreamBytes(c.Writer, []byte(": keep-alive\n\n"))
+				return handlers.WriteStreamBytes(c.Writer, []byte("\n\n"))
 			},
 		); err != nil {
 			handlers.MarkStreamRequestFailure(c, err)
@@ -423,6 +428,11 @@ func forwardStream(
 		c, flusher, cancel, data, errs, handlers.StreamChunkForwardOptions{
 			KeepAliveInterval: keepAliveInterval,
 			WriteChunk:        writeChunk,
+			WriteKeepAlive: func() handlers.KeepAliveWriteResult {
+				// The Google Go SDK ignores empty frames and rejects SSE comments.
+				err := handlers.WriteStreamBytes(c.Writer, []byte("\n\n"))
+				return handlers.KeepAliveWriteResult{Written: err == nil, Bytes: 2, Err: err}
+			},
 			WriteTerminalError: func(errMsg *handlers.ErrorMessage) error {
 				return writeGeminiStreamError(c, alt, errMsg)
 			},
@@ -438,9 +448,79 @@ func writeGeminiStreamError(c *gin.Context, alt string, errMsg *handlers.ErrorMe
 	if errMsg.Error != nil {
 		errText = errMsg.Error.Error()
 	}
-	body := handlers.BuildErrorResponseBodyWithError(errMsg.StatusCode, errText, errMsg.Error)
-	if alt == "" {
+	status := errMsg.StatusCode
+	if status <= 0 {
+		status = http.StatusInternalServerError
+	}
+	body := handlers.BuildErrorResponseBodyWithError(status, errText, errMsg.Error)
+	if alt != "" {
+		return handlers.WriteStreamBytes(c.Writer, body)
+	}
+	// Preserve the proxy's structured credential remediation signal.
+	if coreauth.IsTerminalAuthError(errMsg.Error) {
 		return handlers.WriteStreamBytes(c.Writer, []byte("event: error\ndata: "), body, []byte("\n\n"))
 	}
-	return handlers.WriteStreamBytes(c.Writer, body)
+	var envelope struct {
+		Error struct {
+			Code    int               `json:"code"`
+			Message string            `json:"message"`
+			Status  string            `json:"status"`
+			Details []json.RawMessage `json:"details,omitempty"`
+		} `json:"error"`
+	}
+	// A Google response can carry either one error object or a list of errors.
+	if err := json.Unmarshal(body, &envelope); err != nil {
+		var list []struct {
+			Error json.RawMessage `json:"error"`
+		}
+		if json.Unmarshal(body, &list) == nil && len(list) > 0 {
+			_ = json.Unmarshal(list[0].Error, &envelope.Error)
+		}
+	}
+	if envelope.Error.Code == 0 {
+		envelope.Error.Code = status
+	}
+	if envelope.Error.Message == "" {
+		envelope.Error.Message = http.StatusText(status)
+	}
+	if envelope.Error.Status == "" {
+		envelope.Error.Status = geminiRPCStatus(envelope.Error.Code)
+	}
+	payload, err := json.Marshal(envelope)
+	if err != nil {
+		return err
+	}
+	return handlers.WriteStreamBytes(c.Writer, payload, []byte("\n\n"))
+}
+
+func geminiRPCStatus(status int) string {
+	switch status {
+	case http.StatusBadRequest, http.StatusUnprocessableEntity:
+		return "INVALID_ARGUMENT"
+	case http.StatusUnauthorized:
+		return "UNAUTHENTICATED"
+	case http.StatusForbidden:
+		return "PERMISSION_DENIED"
+	case http.StatusNotFound:
+		return "NOT_FOUND"
+	case http.StatusRequestTimeout, http.StatusGatewayTimeout:
+		return "DEADLINE_EXCEEDED"
+	case http.StatusConflict:
+		return "ABORTED"
+	case http.StatusTooManyRequests:
+		return "RESOURCE_EXHAUSTED"
+	case 499:
+		return "CANCELLED"
+	case http.StatusNotImplemented:
+		return "UNIMPLEMENTED"
+	case http.StatusBadGateway, http.StatusServiceUnavailable:
+		return "UNAVAILABLE"
+	}
+	if status >= http.StatusInternalServerError {
+		return "INTERNAL"
+	}
+	if status >= http.StatusBadRequest {
+		return "INVALID_ARGUMENT"
+	}
+	return "UNKNOWN"
 }

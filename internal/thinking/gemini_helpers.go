@@ -18,7 +18,8 @@ const (
 //
 //goland:noinspection GrazieInspection
 func ApplyGeminiLevelFormat(body []byte, config Config, prefix string) ([]byte, error) {
-	result, _ := sjson.DeleteBytes(body, prefix+".thinkingBudget")
+	result := stripGeminiThinkingAliases(body, prefix)
+	result, _ = sjson.DeleteBytes(result, prefix+".thinkingBudget")
 	result, _ = sjson.DeleteBytes(result, prefix+".thinking_budget")
 	result, _ = sjson.DeleteBytes(result, prefix+".thinking_level")
 	result, _ = sjson.DeleteBytes(result, prefix+".includeThoughts")
@@ -46,7 +47,8 @@ func ApplyGeminiLevelFormat(body []byte, config Config, prefix string) ([]byte, 
 // ApplyGeminiBudgetFormat applies budget-based thinking configuration using the given JSON path prefix.
 // The budget parameter allows callers to pre-process the budget before shared field normalization.
 func ApplyGeminiBudgetFormat(body []byte, config Config, budget int, prefix string) ([]byte, error) {
-	result, _ := sjson.DeleteBytes(body, prefix+".thinkingLevel")
+	result := stripGeminiThinkingAliases(body, prefix)
+	result, _ = sjson.DeleteBytes(result, prefix+".thinkingLevel")
 	result, _ = sjson.DeleteBytes(result, prefix+".thinking_level")
 	result, _ = sjson.DeleteBytes(result, prefix+".thinking_budget")
 	result, _ = sjson.DeleteBytes(result, prefix+".includeThoughts")
@@ -61,20 +63,33 @@ func ApplyGeminiBudgetFormat(body []byte, config Config, budget int, prefix stri
 	return applyGeminiSummaryBool(result, body, prefix), nil
 }
 
+func stripGeminiThinkingAliases(body []byte, prefix string) []byte {
+	root := strings.TrimSuffix(prefix, GeminiDirectPrefix)
+	body, _ = sjson.DeleteBytes(body, root+"generationConfig.thinking_config")
+	snake := root + "generation_config"
+	container := gjson.GetBytes(body, snake)
+	if container.Get("thinkingConfig").Exists() || container.Get("thinking_config").Exists() {
+		body, _ = sjson.DeleteBytes(body, snake+".thinkingConfig")
+		body, _ = sjson.DeleteBytes(body, snake+".thinking_config")
+		if len(gjson.GetBytes(body, snake).Map()) == 0 {
+			body, _ = sjson.DeleteBytes(body, snake)
+		}
+	}
+	return body
+}
+
 func applyGeminiSummaryBool(result, original []byte, prefix string) []byte {
-	for _, path := range []string{
-		prefix + ".includeThoughts",
-		prefix + ".include_thoughts",
+	root := strings.TrimSuffix(prefix, GeminiDirectPrefix)
+	for _, parent := range []string{
+		prefix, root + "generationConfig.thinking_config",
+		root + "generation_config.thinkingConfig", root + "generation_config.thinking_config",
 	} {
-		// Only JSON booleans have meaning for includeThoughts.
-		// noinspection GoSwitchMissingCasesForIotaConsts
-		switch value := gjson.GetBytes(original, path); value.Type {
-		case gjson.True:
-			result, _ = sjson.SetBytes(result, prefix+".includeThoughts", true)
-			return result
-		case gjson.False:
-			result, _ = sjson.SetBytes(result, prefix+".includeThoughts", false)
-			return result
+		for _, field := range []string{"includeThoughts", "include_thoughts"} {
+			value := gjson.GetBytes(original, parent+"."+field)
+			if value.Type == gjson.True || value.Type == gjson.False {
+				result, _ = sjson.SetBytes(result, prefix+".includeThoughts", value.Bool())
+				return result
+			}
 		}
 	}
 	return result

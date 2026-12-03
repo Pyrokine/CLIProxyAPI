@@ -245,6 +245,21 @@ func TestConvertGeminiRequestToAntigravity_PreserveValidSignature(t *testing.T) 
 	}
 }
 
+func requireSignatureFreeClaudeToolCall(t *testing.T, inputJSON []byte) {
+	t.Helper()
+	output := ConvertGeminiRequestToAntigravity("claude-sonnet-4-5", inputJSON, false)
+	parts := gjson.GetBytes(output, "request.contents.0.parts").Array()
+	if len(parts) != 1 {
+		t.Fatalf("parts len = %d, want 1; output: %s", len(parts), output)
+	}
+	if !parts[0].Get("functionCall").Exists() {
+		t.Fatalf("expected functionCall to remain; output: %s", output)
+	}
+	if parts[0].Get("thoughtSignature").Exists() {
+		t.Fatalf("thoughtSignature should be removed for Claude target; output: %s", output)
+	}
+}
+
 func TestConvertGeminiRequestToAntigravity_RemovesGeminiSignatureForClaudeTarget(t *testing.T) {
 	validSignature := validGeminiThoughtSignature()
 	inputJSON := []byte(fmt.Sprintf(
@@ -259,17 +274,7 @@ func TestConvertGeminiRequestToAntigravity_RemovesGeminiSignatureForClaudeTarget
 		}`, validSignature, validSignature,
 	))
 
-	output := ConvertGeminiRequestToAntigravity("claude-sonnet-4-5", inputJSON, false)
-	parts := gjson.GetBytes(output, "request.contents.0.parts").Array()
-	if len(parts) != 1 {
-		t.Fatalf("parts len = %d, want 1; output: %s", len(parts), output)
-	}
-	if !parts[0].Get("functionCall").Exists() {
-		t.Fatalf("expected functionCall to remain; output: %s", output)
-	}
-	if parts[0].Get("thoughtSignature").Exists() {
-		t.Fatalf("thoughtSignature should be removed for Claude target; output: %s", output)
-	}
+	requireSignatureFreeClaudeToolCall(t, inputJSON)
 	if signature.DetectProvider(validSignature) != signature.ProviderGemini {
 		t.Fatalf("test signature should be detected as Gemini")
 	}
@@ -290,17 +295,7 @@ func TestConvertGeminiRequestToAntigravity_DropsSignatureOnlyPartForClaudeTarget
 		}`, validSignature, validSignature, validSignature,
 	))
 
-	output := ConvertGeminiRequestToAntigravity("claude-sonnet-4-5", inputJSON, false)
-	parts := gjson.GetBytes(output, "request.contents.0.parts").Array()
-	if len(parts) != 1 {
-		t.Fatalf("parts len = %d, want 1; output: %s", len(parts), output)
-	}
-	if !parts[0].Get("functionCall").Exists() {
-		t.Fatalf("expected functionCall to remain; output: %s", output)
-	}
-	if parts[0].Get("thoughtSignature").Exists() {
-		t.Fatalf("thoughtSignature should be removed for Claude target; output: %s", output)
-	}
+	requireSignatureFreeClaudeToolCall(t, inputJSON)
 }
 
 func TestConvertGeminiRequestToAntigravity_AddSkipSentinelToFunctionCall(t *testing.T) {
@@ -513,6 +508,21 @@ func TestConvertGeminiRequestToAntigravityBoundsLargePayloadCopies(t *testing.T)
 	}
 }
 
+func requireCLIToolResponseContent(t *testing.T, input string) ([]byte, gjson.Result) {
+	t.Helper()
+	result, err := fixCLIToolResponse([]byte(input))
+	if err != nil {
+		t.Fatalf("fixCLIToolResponse failed: %v", err)
+	}
+	for _, content := range gjson.GetBytes(result, "request.contents").Array() {
+		if content.Get("role").String() == "function" {
+			return result, content
+		}
+	}
+	t.Fatal("function role content should exist in output")
+	return nil, gjson.Result{}
+}
+
 func TestFixCLIToolResponse_PreservesFunctionResponseParts(t *testing.T) {
 	// When functionResponse contains a "parts" field with inlineData (from Claude
 	// translator's image embedding), fixCLIToolResponse should preserve it as-is.
@@ -550,23 +560,7 @@ func TestFixCLIToolResponse_PreservesFunctionResponseParts(t *testing.T) {
 		}
 	}`
 
-	result, err := fixCLIToolResponse([]byte(input))
-	if err != nil {
-		t.Fatalf("fixCLIToolResponse failed: %v", err)
-	}
-
-	// Find the function response content (role=function)
-	contents := gjson.GetBytes(result, "request.contents").Array()
-	var funcContent gjson.Result
-	for _, c := range contents {
-		if c.Get("role").String() == "function" {
-			funcContent = c
-			break
-		}
-	}
-	if !funcContent.Exists() {
-		t.Fatal("function role content should exist in output")
-	}
+	_, funcContent := requireCLIToolResponseContent(t, input)
 
 	// The functionResponse should be preserved with its parts field
 	funcResp := funcContent.Get("parts.0.functionResponse")
@@ -620,22 +614,7 @@ func TestFixCLIToolResponse_BackfillsEmptyFunctionResponseName(t *testing.T) {
 		}
 	}`
 
-	result, err := fixCLIToolResponse([]byte(input))
-	if err != nil {
-		t.Fatalf("fixCLIToolResponse failed: %v", err)
-	}
-
-	contents := gjson.GetBytes(result, "request.contents").Array()
-	var funcContent gjson.Result
-	for _, c := range contents {
-		if c.Get("role").String() == "function" {
-			funcContent = c
-			break
-		}
-	}
-	if !funcContent.Exists() {
-		t.Fatal("function role content should exist in output")
-	}
+	_, funcContent := requireCLIToolResponseContent(t, input)
 
 	name := funcContent.Get("parts.0.functionResponse.name").String()
 	if name != "Bash" {
@@ -667,22 +646,7 @@ func TestFixCLIToolResponse_BackfillsMultipleEmptyNames(t *testing.T) {
 		}
 	}`
 
-	result, err := fixCLIToolResponse([]byte(input))
-	if err != nil {
-		t.Fatalf("fixCLIToolResponse failed: %v", err)
-	}
-
-	contents := gjson.GetBytes(result, "request.contents").Array()
-	var funcContent gjson.Result
-	for _, c := range contents {
-		if c.Get("role").String() == "function" {
-			funcContent = c
-			break
-		}
-	}
-	if !funcContent.Exists() {
-		t.Fatal("function role content should exist in output")
-	}
+	_, funcContent := requireCLIToolResponseContent(t, input)
 
 	parts := funcContent.Get("parts").Array()
 	if len(parts) != 2 {
@@ -721,22 +685,7 @@ func TestFixCLIToolResponse_PreservesExistingName(t *testing.T) {
 		}
 	}`
 
-	result, err := fixCLIToolResponse([]byte(input))
-	if err != nil {
-		t.Fatalf("fixCLIToolResponse failed: %v", err)
-	}
-
-	contents := gjson.GetBytes(result, "request.contents").Array()
-	var funcContent gjson.Result
-	for _, c := range contents {
-		if c.Get("role").String() == "function" {
-			funcContent = c
-			break
-		}
-	}
-	if !funcContent.Exists() {
-		t.Fatal("function role content should exist in output")
-	}
+	_, funcContent := requireCLIToolResponseContent(t, input)
 
 	name := funcContent.Get("parts.0.functionResponse.name").String()
 	if name != "Bash" {
@@ -767,22 +716,8 @@ func TestFixCLIToolResponse_MoreResponsesThanCalls(t *testing.T) {
 		}
 	}`
 
-	result, err := fixCLIToolResponse([]byte(input))
-	if err != nil {
-		t.Fatalf("fixCLIToolResponse failed: %v", err)
-	}
-
+	result, funcContent := requireCLIToolResponseContent(t, input)
 	contents := gjson.GetBytes(result, "request.contents").Array()
-	var funcContent gjson.Result
-	for _, c := range contents {
-		if c.Get("role").String() == "function" {
-			funcContent = c
-			break
-		}
-	}
-	if !funcContent.Exists() {
-		t.Fatal("function role content should exist in output")
-	}
 
 	if len(contents) != 2 || funcContent.Get("parts.#").Int() != 1 ||
 		funcContent.Get("parts.0.functionResponse.name").String() != "Bash" ||

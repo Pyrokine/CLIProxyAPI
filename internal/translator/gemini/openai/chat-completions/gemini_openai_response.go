@@ -186,8 +186,8 @@ func convertGeminiResponseToOpenAI(
 				}
 				template, _ := sjson.SetBytes(baseTemplate, "choices.0.index", candidateIndex)
 
-				if finishReasonResult := candidate.Get("finishReason"); finishReasonResult.Exists() {
-					p.UpstreamFinishReason[candidateIndex] = strings.ToUpper(finishReasonResult.String())
+				if reason := strings.TrimSpace(candidate.Get("finishReason").Str); reason != "" {
+					p.UpstreamFinishReason[candidateIndex] = strings.ToUpper(reason)
 				}
 				if stopReasonResult := root.Get("stop_reason"); stopReasonResult.Exists() &&
 					stopReasonResult.String() != "" {
@@ -208,15 +208,7 @@ func convertGeminiResponseToOpenAI(
 					partResults := partsResult.Array()
 					for i := range partResults {
 						partResult := partResults[i]
-						partTextResult := partResult.Get("text")
-						if !partTextResult.Exists() {
-							partTextResult = partResult.Get("audioTranscription.text")
-						}
-						functionCallResult := partResult.Get("functionCall")
-						inlineDataResult := partResult.Get("inlineData")
-						if !inlineDataResult.Exists() {
-							inlineDataResult = partResult.Get("inline_data")
-						}
+						partTextResult, functionCallResult, inlineDataResult := geminiChatPartPayloads(partResult)
 						thoughtSignatureResult := partResult.Get("thoughtSignature")
 						if !thoughtSignatureResult.Exists() {
 							thoughtSignatureResult = partResult.Get("thought_signature")
@@ -255,15 +247,21 @@ func convertGeminiResponseToOpenAI(
 							if native && (call == nil || !started && delta == "") {
 								continue
 							}
+							wireName, callID := functionCallResult.Get("name").Str,
+								translatorcommon.GeminiToolCallID(functionCallResult)
+							argsNode := functionCallResult.Get("args")
+							if !native && strings.TrimSpace(wireName) == "" && !argsNode.IsObject() {
+								continue
+							}
 							newCall := !native || started
 							functionCallIndex := p.FunctionIndex[candidateIndex]
 							if newCall {
 								p.FunctionIndex[candidateIndex]++
 							}
-							wireName, callID := functionCallResult.Get(
-								"name",
-							).String(), translatorcommon.GeminiToolCallID(functionCallResult)
-							args := functionCallResult.Get("args").Raw
+							args := ""
+							if argsNode.IsObject() {
+								args = argsNode.Raw
+							}
 							if native {
 								if started {
 									call.Index = functionCallIndex
@@ -460,15 +458,7 @@ func ConvertGeminiResponseToOpenAINonStream(
 					partsResults := partsResult.Array()
 					for i := range partsResults {
 						partResult := partsResults[i]
-						partTextResult := partResult.Get("text")
-						if !partTextResult.Exists() {
-							partTextResult = partResult.Get("audioTranscription.text")
-						}
-						functionCallResult := partResult.Get("functionCall")
-						inlineDataResult := partResult.Get("inlineData")
-						if !inlineDataResult.Exists() {
-							inlineDataResult = partResult.Get("inline_data")
-						}
+						partTextResult, functionCallResult, inlineDataResult := geminiChatPartPayloads(partResult)
 
 						if partTextResult.Exists() {
 							// Append text content, distinguishing between regular content and reasoning.
@@ -506,9 +496,9 @@ func ConvertGeminiResponseToOpenAINonStream(
 							functionCallItemTemplate, _ = sjson.SetBytes(
 								functionCallItemTemplate, "function.name", fcName,
 							)
-							args := functionCallResult.Get("args").Raw
-							if args == "" {
-								args = `{}`
+							args := `{}`
+							if value := functionCallResult.Get("args"); value.IsObject() {
+								args = value.Raw
 							}
 							functionCallItemTemplate, _ = sjson.SetBytes(
 								functionCallItemTemplate, "function.arguments", args,
@@ -532,7 +522,7 @@ func ConvertGeminiResponseToOpenAINonStream(
 					}
 				}
 
-				if reason := candidate.Get("finishReason").String(); reason != "" {
+				if reason := strings.TrimSpace(candidate.Get("finishReason").Str); reason != "" {
 					finishReason := GeminiChatFinishReason(reason, hasFunctionCall)
 					if hasFunctionCall && finishReason == "length" {
 						finishReason = "tool_calls"
@@ -576,4 +566,12 @@ func unwrapGeminiChatResponseRoot(root gjson.Result) gjson.Result {
 		return response
 	}
 	return root
+}
+
+func geminiChatPartPayloads(part gjson.Result) (gjson.Result, gjson.Result, gjson.Result) {
+	text := translatorcommon.GeminiField(
+		part, gjson.Result.Exists, "text", "audioTranscription.text", "audio_transcription.text",
+	)
+	inlineData := translatorcommon.GeminiField(part, gjson.Result.Exists, "inlineData", "inline_data")
+	return text, part.Get("functionCall"), inlineData
 }

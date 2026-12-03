@@ -1234,6 +1234,7 @@ func ValidateGeminiFunctionCallPairing(payload []byte) error {
 		return nil
 	}
 	var pending []geminiFunctionCallRef
+	var callContentIndex int
 	for contentIndex, content := range contents.Array() {
 		parts := content.Get("parts")
 		if !parts.IsArray() {
@@ -1251,7 +1252,7 @@ func ValidateGeminiFunctionCallPairing(payload []byte) error {
 		var responses []geminiFunctionResponseRef
 		for partIndex, part := range parts.Array() {
 			partPath := fmt.Sprintf("%s[%d].parts[%d]", contentsPath, contentIndex, partIndex)
-			if call := part.Get("functionCall"); call.Exists() {
+			if call := geminiToolPart(part, "functionCall", "function_call"); call.Exists() {
 				if call.Get("name").String() == "" {
 					return fmt.Errorf("%s: missing functionCall.name", partPath)
 				}
@@ -1264,8 +1265,8 @@ func ValidateGeminiFunctionCallPairing(payload []byte) error {
 					},
 				)
 			}
-			if part.Get("functionResponse").Exists() {
-				responses = append(responses, geminiFunctionResponseRef{part: part, path: partPath})
+			if response := geminiToolPart(part, "functionResponse", "function_response"); response.Exists() {
+				responses = append(responses, geminiFunctionResponseRef{part: response, path: partPath})
 			}
 		}
 		if len(calls) > 0 && len(responses) > 0 {
@@ -1282,6 +1283,7 @@ func ValidateGeminiFunctionCallPairing(payload []byte) error {
 				)
 			}
 			pending = calls
+			callContentIndex = contentIndex
 			continue
 		}
 		if len(responses) == 0 {
@@ -1308,8 +1310,12 @@ func ValidateGeminiFunctionCallPairing(payload []byte) error {
 				contentIndex, len(responses), len(pending),
 			)
 		}
+		if len(pending) > 1 && contentIndex == callContentIndex+1 && geminiToolResultsMatchByID(pending, responses) {
+			pending = nil
+			continue
+		}
 		for responseIndex, responseRef := range responses {
-			response := responseRef.part.Get("functionResponse")
+			response := responseRef.part
 			call := pending[responseIndex]
 			responseID := response.Get("id").String()
 			responseName := response.Get("name").String()
@@ -1338,6 +1344,32 @@ func ValidateGeminiFunctionCallPairing(payload []byte) error {
 		pending = nil
 	}
 	return nil
+}
+
+func geminiToolPart(part gjson.Result, canonical, alternate string) gjson.Result {
+	if result := part.Get(canonical); result.Exists() {
+		return result
+	}
+	return part.Get(alternate)
+}
+
+// Reordered parallel results are accepted when each call has a unique wire ID.
+func geminiToolResultsMatchByID(calls []geminiFunctionCallRef, results []geminiFunctionResponseRef) bool {
+	names := make(map[string]string, len(calls))
+	for _, call := range calls {
+		if _, duplicate := names[call.id]; call.id == "" || duplicate {
+			return false
+		}
+		names[call.id] = call.name
+	}
+	for _, result := range results {
+		id := result.part.Get("id").String()
+		if name, exists := names[id]; !exists || name != result.part.Get("name").String() {
+			return false
+		}
+		delete(names, id)
+	}
+	return len(names) == 0
 }
 
 func geminiContents(payload []byte) (gjson.Result, string) {
@@ -1374,6 +1406,8 @@ var geminiPartThoughtSignaturePaths = []string{
 	"thought_signature",
 	"functionCall.thoughtSignature",
 	"functionCall.thought_signature",
+	"function_call.thoughtSignature",
+	"function_call.thought_signature",
 	"functionResponse.thoughtSignature",
 	"functionResponse.thought_signature",
 	"function_response.thoughtSignature",
@@ -1423,6 +1457,7 @@ func hasNormalizedGeminiPartThoughtSignature(part gjson.Result, replaySignature 
 }
 
 func deleteGeminiPartThoughtSignatureFields(payload []byte) []byte {
+	removeEmptyCarrier := gjson.GetBytes(payload, "extra_content.google.thought_signature").Exists()
 	for _, path := range geminiPartThoughtSignaturePaths {
 		for gjson.GetBytes(payload, path).Exists() {
 			updated, err := sjson.DeleteBytes(payload, path)
@@ -1430,6 +1465,15 @@ func deleteGeminiPartThoughtSignatureFields(payload []byte) []byte {
 				break
 			}
 			payload = updated
+		}
+	}
+	if removeEmptyCarrier {
+		for _, path := range []string{"extra_content.google", "extra_content"} {
+			if node := gjson.GetBytes(payload, path); node.IsObject() && len(node.Map()) == 0 {
+				if updated, err := sjson.DeleteBytes(payload, path); err == nil {
+					payload = updated
+				}
+			}
 		}
 	}
 	return payload

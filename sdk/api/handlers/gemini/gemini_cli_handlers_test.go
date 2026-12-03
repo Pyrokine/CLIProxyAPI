@@ -1,16 +1,90 @@
 package gemini
 
 import (
+	"context"
+	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"testing/iotest"
 
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/access"
 	sdkconfig "github.com/Pyrokine/CLIProxyAPI/v6/internal/config"
 	"github.com/Pyrokine/CLIProxyAPI/v6/sdk/api/handlers"
 	"github.com/gin-gonic/gin"
 )
+
+type cliTestTransport func(*http.Request) (*http.Response, error)
+
+func (f cliTestTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
+}
+
+func TestGeminiCLIAuxiliaryRequestCancellationAndReadFailure(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	originalTransport := http.DefaultTransport
+	t.Cleanup(func() { http.DefaultTransport = originalTransport })
+	handler := NewCLIAPIHandler(
+		handlers.NewBaseAPIHandlers(
+			&sdkconfig.SDKConfig{EnableGeminiCLIEndpoint: true}, nil,
+		),
+	)
+
+	for _, name := range []string{"success", "cancellation", "incomplete response"} {
+		t.Run(
+			name, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				called := false
+				http.DefaultTransport = cliTestTransport(
+					func(req *http.Request) (*http.Response, error) {
+						called = true
+						if req.Method != http.MethodPost || req.URL.Path != "/v1internal:loadCodeAssist" {
+							t.Errorf("unexpected outbound method or path: %s %s", req.Method, req.URL.Path)
+						}
+						if name == "cancellation" {
+							cancel()
+							if !errors.Is(req.Context().Err(), context.Canceled) {
+								t.Error("outbound request did not inherit cancellation")
+							}
+							return nil, context.Canceled
+						}
+						var body io.Reader = strings.NewReader(`{"status":"ready"}`)
+						if name == "incomplete response" {
+							body = iotest.ErrReader(io.ErrUnexpectedEOF)
+						}
+						return &http.Response{
+							StatusCode: http.StatusOK,
+							Header:     http.Header{"Content-Type": {"application/json"}},
+							Body:       io.NopCloser(body),
+						}, nil
+					},
+				)
+				recorder := httptest.NewRecorder()
+				ginCtx, _ := gin.CreateTestContext(recorder)
+				ginCtx.Request = httptest.NewRequestWithContext(
+					ctx, http.MethodPost, "/v1internal:loadCodeAssist", strings.NewReader(`{}`),
+				)
+				ginCtx.Request.RemoteAddr, ginCtx.Request.Host = "127.0.0.1:12345", "localhost:8080"
+				handler.CLIHandler(ginCtx)
+				if !called {
+					t.Fatal("auxiliary request did not reach the synthetic transport")
+				}
+				status, body := recorder.Code, recorder.Body.String()
+				if name == "success" && (status != http.StatusOK || body != `{"status":"ready"}`) {
+					t.Fatalf("successful response = %d %s", status, body)
+				}
+				if name == "incomplete response" && (status != http.StatusBadGateway || !strings.Contains(
+					body, "failed to read Gemini CLI upstream response",
+				)) {
+					t.Fatalf("read error response = %d %s", status, body)
+				}
+			},
+		)
+	}
+}
 
 func TestGeminiCLIHandlerRequiresEndpointConfig(t *testing.T) {
 	gin.SetMode(gin.TestMode)

@@ -59,10 +59,22 @@ type antigravityReasoningReplayScope struct {
 	modelName     string
 	sessionKey    string
 	cacheSnapshot internalcache.AntigravityReasoningReplaySnapshot
+	readOnly      bool
 }
 
 func (s antigravityReasoningReplayScope) valid() bool {
 	return strings.TrimSpace(s.modelName) != "" && strings.TrimSpace(s.sessionKey) != ""
+}
+
+func antigravitySignatureStateReadOnly(ctx context.Context, opts cliproxyexecutor.Options) bool {
+	if opts.CountTokens {
+		return true
+	}
+	if ctx == nil {
+		return false
+	}
+	compaction, _ := ctx.Value(antigravityCompactionContextKey{}).(antigravityCompactionRequestContext)
+	return compaction.summary
 }
 
 func antigravityReasoningReplayScopeFromPayload(
@@ -279,7 +291,7 @@ func prepareAntigravityGeminiReasoningReplayPayload(
 	if errPairing := internalsignature.ValidateGeminiFunctionCallPairing(updated); errPairing != nil {
 		originalPairingValid := internalsignature.ValidateGeminiFunctionCallPairing(payload) == nil
 		if replayApplied && originalPairingValid && scope.valid() {
-			if !opts.CountTokens {
+			if !scope.readOnly {
 				snapshot,
 					deleted, errDelete := internalcache.DeleteAntigravityReasoningReplayItemsIfUnchangedWithSnapshot(
 					ctx, scope.modelName, scope.sessionKey, scope.cacheSnapshot,
@@ -333,7 +345,7 @@ func clearAntigravityReasoningReplayOnInvalidSignature(
 	statusCode int,
 	body []byte,
 ) error {
-	if !scope.valid() {
+	if !scope.valid() || scope.readOnly {
 		return nil
 	}
 	if statusCode != http.StatusBadRequest {
@@ -359,13 +371,14 @@ func applyAntigravityReasoningReplayCache(
 	payload []byte,
 ) ([]byte, antigravityReasoningReplayScope, bool, error) {
 	scope := antigravityReasoningReplayScopeFromRequest(ctx, modelName, req, opts, payload)
+	scope.readOnly = antigravitySignatureStateReadOnly(ctx, opts)
 	if !scope.valid() {
 		return payload, scope, false, nil
 	}
 	var items [][]byte
 	var ok bool
 	var err error
-	if opts.CountTokens {
+	if scope.readOnly {
 		items, ok, err = internalcache.GetAntigravityReasoningReplayItemsRequired(
 			ctx, scope.modelName, scope.sessionKey,
 		)
@@ -3060,7 +3073,8 @@ func (a *antigravityReasoningReplayAccumulator) recordReplayFunctionCall(fc gjso
 }
 
 func (a *antigravityReasoningReplayAccumulator) commit(ctx context.Context) {
-	if a == nil || !a.scope.valid() || !a.terminal || a.invalidToolArguments || a.toolArguments.CheckEnd() != nil {
+	if a == nil || a.scope.readOnly || !a.scope.valid() || !a.terminal || a.invalidToolArguments ||
+		a.toolArguments.CheckEnd() != nil {
 		return
 	}
 	if !a.overflow {

@@ -535,6 +535,23 @@ func repairSchemaNode(node map[string]any, options jsonSchemaCleanOptions, neste
 		modified = normalizeProtoSchemaNode(clone)
 	}
 
+	if required, ok := clone["required"].([]any); ok && len(required) > 1 {
+		if names := extractStringArray(required); len(names) == len(required) {
+			seen := make(map[string]struct{}, len(names))
+			unique := names[:0]
+			for _, name := range names {
+				if _, exists := seen[name]; !exists {
+					seen[name] = struct{}{}
+					unique = append(unique, name)
+				}
+			}
+			if len(unique) < len(required) {
+				clone["required"] = unique
+				modified = true
+			}
+		}
+	}
+
 	if !isNonObjectDeclaredType(clone["type"]) {
 		bareProperties := make(map[string]any)
 		for key, value := range clone {
@@ -911,21 +928,47 @@ func convertEnumValuesToStrings(jsonStr string, inferStringType bool) string {
 			continue
 		}
 
-		var stringVals []string
-		for _, item := range arr.Array() {
+		items := arr.Array()
+		if len(items) == 0 {
+			continue
+		}
+		parentPath := trimSuffix(p, ".enum")
+		var empty, nullable bool
+		stringVals := make([]string, 0, len(items))
+		for _, item := range items {
+			if item.Type == gjson.Null {
+				nullable = true
+				continue
+			}
 			value := item.String()
 			if item.Type == gjson.Number {
 				value = item.Raw
 			}
+			if strings.TrimSpace(value) == "" {
+				empty = true
+				continue
+			}
 			stringVals = append(stringVals, value)
 		}
-
-		updated, _ := sjson.SetBytes([]byte(jsonStr), p, stringVals)
-		jsonStr = string(updated)
-		parentPath := trimSuffix(p, ".enum")
-		if typePath := joinPath(parentPath, "type"); inferStringType && !gjson.Get(jsonStr, typePath).Exists() {
-			updated, _ = sjson.SetBytes([]byte(jsonStr), typePath, "string")
-			jsonStr = string(updated)
+		if typePath := joinPath(parentPath, "type"); inferStringType && !gjson.Get(jsonStr, typePath).Exists() &&
+			(len(stringVals) > 0 || empty) {
+			jsonStr, _ = sjson.Set(jsonStr, typePath, "string")
+		}
+		if len(stringVals) == 0 {
+			jsonStr, _ = sjson.Delete(jsonStr, p)
+		} else {
+			jsonStr, _ = sjson.Set(jsonStr, p, stringVals)
+		}
+		if empty {
+			hint := `Empty string "" allowed`
+			if len(stringVals) == 0 {
+				hint = `Allowed: ""`
+			}
+			jsonStr = appendHint(jsonStr, parentPath, hint)
+		}
+		if nullable {
+			jsonStr, _ = sjson.Set(jsonStr, joinPath(parentPath, "nullable"), true)
+			jsonStr = appendHint(jsonStr, parentPath, "(nullable)")
 		}
 	}
 	return jsonStr

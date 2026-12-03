@@ -7,10 +7,12 @@
 package antigravity
 
 import (
+	"encoding/json"
 	"strings"
 
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/registry"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/thinking"
+	log "github.com/sirupsen/logrus"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
 )
@@ -46,7 +48,7 @@ func (a *applier) Apply(body []byte, config thinking.Config, modelInfo *registry
 	if body, ok = thinking.ValidateGeminiPreconditions(body, config); !ok {
 		return body, nil
 	}
-	body = normalizeThinkingConfigAlias(body)
+	body = NormalizeRequestGenerationConfig(body)
 
 	isClaude := strings.Contains(strings.ToLower(modelInfo.ID), "claude")
 
@@ -71,7 +73,7 @@ func (a *applier) applyCompatible(body []byte, config thinking.Config, modelInfo
 	if body, ok = thinking.ValidateGeminiPreconditions(body, config); !ok {
 		return body, nil
 	}
-	body = normalizeThinkingConfigAlias(body)
+	body = NormalizeRequestGenerationConfig(body)
 
 	isClaude := false
 	if modelInfo != nil {
@@ -87,6 +89,95 @@ func (a *applier) applyCompatible(body []byte, config thinking.Config, modelInfo
 	}
 
 	return a.applyBudgetFormat(body, config, modelInfo, isClaude)
+}
+
+// NormalizeRequestGenerationConfig combines provider settings without moving native response schemas.
+func NormalizeRequestGenerationConfig(body []byte) []byte {
+	const canonical = "request.generationConfig"
+	const alternate = "request.generation_config"
+	const maxPath = canonical + ".maxOutputTokens"
+	var limit int64
+	for _, container := range []string{canonical, alternate} {
+		for _, field := range []string{"maxOutputTokens", "max_output_tokens"} {
+			value := gjson.GetBytes(body, container+"."+field)
+			if n := value.Int(); value.Type == gjson.Number && n > 0 && value.Float() == float64(n) &&
+				(limit == 0 || n < limit) {
+				limit = n
+			}
+		}
+	}
+	if alias := gjson.GetBytes(body, alternate); alias.Exists() {
+		var alternateSchemas map[string]json.RawMessage
+		var err error
+		updated := body
+		if alias.IsObject() {
+			fields := make(map[string]json.RawMessage)
+			seen := make(map[string]bool)
+			for i, group := range []gjson.Result{gjson.GetBytes(body, canonical), alias} {
+				if !group.IsObject() {
+					continue
+				}
+				group.ForEach(
+					func(key, value gjson.Result) bool {
+						name := key.Str
+						switch name {
+						case "responseSchema", "response_schema", "responseJsonSchema", "response_json_schema":
+							if i == 0 {
+								fields[name] = json.RawMessage(value.Raw)
+							} else {
+								if alternateSchemas == nil {
+									alternateSchemas = make(map[string]json.RawMessage)
+								}
+								alternateSchemas[name] = json.RawMessage(value.Raw)
+							}
+						case "maxOutputTokens":
+							if i == 0 && limit == 0 {
+								fields[name] = json.RawMessage(value.Raw)
+							}
+						case "thinkingConfig", "thinking_config":
+							if fields[name] == nil {
+								fields[name] = json.RawMessage(value.Raw)
+							} else if name == "thinkingConfig" && fields["thinking_config"] == nil {
+								fields["thinking_config"] = json.RawMessage(value.Raw)
+							}
+						default:
+							normalized := strings.ReplaceAll(strings.ToLower(name), "_", "")
+							if normalized != "maxoutputtokens" && !seen[normalized] {
+								fields[name] = json.RawMessage(value.Raw)
+								seen[normalized] = true
+							}
+						}
+						return true
+					},
+				)
+			}
+			if len(fields) == 0 && len(alternateSchemas) != 0 {
+				updated, err = sjson.DeleteBytes(updated, canonical)
+			} else {
+				updated, err = sjson.SetBytes(updated, canonical, fields)
+			}
+		}
+		if err == nil {
+			if len(alternateSchemas) == 0 {
+				updated, err = sjson.DeleteBytes(updated, alternate)
+			} else {
+				updated, err = sjson.SetBytes(updated, alternate, alternateSchemas)
+			}
+		}
+		if err != nil {
+			log.Debugf("antigravity: failed to normalize generation config: %v", err)
+			return body
+		}
+		body = updated
+	}
+	if gjson.GetBytes(body, canonical+".max_output_tokens").Exists() {
+		body, _ = sjson.DeleteBytes(body, canonical+".max_output_tokens")
+	}
+	if existing := gjson.GetBytes(body, maxPath); limit > 0 &&
+		(existing.Type != gjson.Number || existing.Int() != limit) {
+		body, _ = sjson.SetBytes(body, maxPath, limit)
+	}
+	return normalizeThinkingConfigAlias(body)
 }
 
 func normalizeThinkingConfigAlias(body []byte) []byte {
@@ -175,11 +266,14 @@ func (a *applier) normalizeClaudeBudget(budget int, payload []byte, modelInfo *r
 // effectiveMaxTokens returns the max tokens to cap thinking:
 // prefer request-provided maxOutputTokens; otherwise fall back to model default.
 // The boolean indicates whether the value came from the model default (and thus should be written back).
-func (a *applier) effectiveMaxTokens(payload []byte, modelInfo *registry.ModelInfo) (max int, fromModel bool) {
-	if maxTok := gjson.GetBytes(
-		payload, "request.generationConfig.maxOutputTokens",
-	); maxTok.Exists() && maxTok.Int() > 0 {
-		return int(maxTok.Int()), false
+func (a *applier) effectiveMaxTokens(payload []byte, modelInfo *registry.ModelInfo) (maximum int, fromModel bool) {
+	if maxTok := gjson.GetBytes(payload, "request.generationConfig.maxOutputTokens"); maxTok.Type == gjson.Number &&
+		maxTok.Int() > 0 {
+		maximum := maxTok.Int()
+		if modelInfo != nil && modelInfo.MaxCompletionTokens > 0 && maximum > int64(modelInfo.MaxCompletionTokens) {
+			maximum = int64(modelInfo.MaxCompletionTokens)
+		}
+		return int(maximum), false
 	}
 	if modelInfo != nil && modelInfo.MaxCompletionTokens > 0 {
 		return modelInfo.MaxCompletionTokens, true

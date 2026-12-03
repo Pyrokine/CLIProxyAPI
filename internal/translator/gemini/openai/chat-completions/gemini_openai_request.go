@@ -76,6 +76,10 @@ func convertOpenAIRequestToGeminiChecked(modelName string, inputRawJSON []byte, 
 		out, _ = sjson.SetBytes(out, "generationConfig.maxOutputTokens", mct.Num)
 	}
 
+	if stop := translatorcommon.OpenAIStopSequences(gjson.GetBytes(rawJSON, "stop")); len(stop) > 0 {
+		out, _ = sjson.SetBytes(out, "generationConfig.stopSequences", stop)
+	}
+
 	// Candidate count (OpenAI 'n' parameter)
 	if n := gjson.GetBytes(rawJSON, "n"); n.Exists() && n.Type == gjson.Number {
 		if val := n.Int(); val > 1 {
@@ -314,11 +318,25 @@ func convertOpenAIRequestToGeminiChecked(modelName string, inputRawJSON []byte, 
 						if functionName == "" {
 							continue
 						}
-						functionArguments := tc.Get("function.arguments").String()
-						node, _ = sjson.SetBytes(node, "parts."+itoa(p)+".functionCall.name", functionName)
-						node, _ = sjson.SetRawBytes(
-							node, "parts."+itoa(p)+".functionCall.args", []byte(functionArguments),
-						)
+						callPath := "parts." + itoa(p) + ".functionCall"
+						node, _ = sjson.SetBytes(node, callPath+".name", functionName)
+						id := tc.Get("id").Str
+						if strings.TrimSpace(id) != "" {
+							node, _ = sjson.SetBytes(node, callPath+".id", id)
+						}
+						args := tc.Get("function.arguments")
+						rawArgs := strings.TrimSpace(args.String())
+						if args.Type != gjson.String && !args.IsObject() {
+							rawArgs = ""
+						}
+						switch {
+						case rawArgs == "":
+							node, _ = sjson.SetRawBytes(node, callPath+".args", []byte(`{}`))
+						case gjson.Valid(rawArgs) && gjson.Parse(rawArgs).IsObject():
+							node, _ = sjson.SetRawBytes(node, callPath+".args", []byte(rawArgs))
+						default:
+							node, _ = sjson.SetBytes(node, callPath+".args.params", rawArgs)
+						}
 						rawSignature := tc.Get("extra_content.google.thought_signature").String()
 						if rawSignature == "" {
 							rawSignature = tc.Get("thought_signature").String()
@@ -331,7 +349,7 @@ func convertOpenAIRequestToGeminiChecked(modelName string, inputRawJSON []byte, 
 							),
 						)
 						p++
-						toolCalls = append(toolCalls, assistantToolCall{tc.Get("id").String(), functionName})
+						toolCalls = append(toolCalls, assistantToolCall{id, functionName})
 					}
 					if p > 0 {
 						out, _ = sjson.SetRawBytes(out, "contents.-1", node)
@@ -350,13 +368,14 @@ func convertOpenAIRequestToGeminiChecked(modelName string, inputRawJSON []byte, 
 						validResponses := len(responseByID) == len(toolCalls)
 						for index, call := range toolCalls {
 							response, found := responseByID[call.id]
-							if call.id == "" || seenIDs[call.id] || !found || !response.Exists() {
+							if strings.TrimSpace(call.id) == "" || seenIDs[call.id] || !found || !response.Exists() {
 								validResponses = false
 								break
 							}
 							seenIDs[call.id] = true
 							part := []byte(`{"functionResponse":{"name":"","response":{"result":""}}}`)
 							part, _ = sjson.SetBytes(part, "functionResponse.name", call.name)
+							part, _ = sjson.SetBytes(part, "functionResponse.id", call.id)
 							part = translatorcommon.SetGeminiFunctionResponseResult(
 								part, "functionResponse.response.result", response,
 							)

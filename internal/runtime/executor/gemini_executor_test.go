@@ -1773,3 +1773,178 @@ func TestGeminiInteractionsActionSnapshotTerminatesStream(t *testing.T) {
 		}
 	}
 }
+
+func TestGeminiInteractionsDoesNotEmitFrameOnUnterminatedWhitespaceAfterReadFailure(t *testing.T) {
+	for _, provider := range []string{"gemini-interactions", "vertex"} {
+		for _, truncated := range []bool{false, true} {
+			t.Run(
+				fmt.Sprintf("%s/truncated=%t", provider, truncated), func(t *testing.T) {
+					body := "event: interaction.created\r\ndata: " +
+						`{"event_type":"interaction.created","interaction":{"id":"fixture"}}` + "\r\n\r\n" +
+						"event: interaction.completed\r\ndata: " +
+						`{"event_type":"interaction.completed","interaction":{"id":"fixture",` +
+						`"steps":[],"status":"completed"}}` + "\r\n  "
+					ctx := util.WithRoundTripper(
+						t.Context(),
+						geminiInteractionsRoundTripper(
+							func(req *http.Request) (*http.Response, error) {
+								var reader io.Reader = strings.NewReader(body)
+								if truncated {
+									reader = &terminalErrorReader{data: []byte(body), err: io.ErrUnexpectedEOF}
+								}
+								return &http.Response{
+									StatusCode: http.StatusOK,
+									Header:     http.Header{"Content-Type": {"text/event-stream"}},
+									Body:       io.NopCloser(reader), Request: req,
+								}, nil
+							},
+						),
+					)
+					auth := &cliproxyauth.Auth{
+						Provider: provider, Attributes: map[string]string{
+							"api_key": "synthetic", "base_url": "https://fixture.invalid", "interactions": "true",
+						},
+					}
+					request := cliproxyexecutor.Request{Model: "gemini-2.5-pro", Payload: []byte(`{"input":"hello"}`)}
+					options := cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatInteractions, Stream: true}
+					execute := NewGeminiInteractionsExecutor(&config.Config{}).ExecuteStream
+					if provider == "vertex" {
+						execute = NewGeminiVertexExecutor(&config.Config{}).ExecuteStream
+					}
+					stream, err := execute(ctx, auth, request, options)
+					if err != nil {
+						t.Fatal(err)
+					}
+					var output bytes.Buffer
+					for chunk := range stream.Chunks {
+						output.Write(chunk.Payload)
+						if chunk.Err != nil {
+							err = chunk.Err
+						}
+					}
+					if !strings.Contains(output.String(), "interaction.created") ||
+						strings.Contains(output.String(), "interaction.completed") == truncated ||
+						truncated && !errors.Is(err, io.ErrUnexpectedEOF) || !truncated && err != nil {
+						t.Fatalf("stream error=%v, output=%s", err, output.String())
+					}
+				},
+			)
+		}
+	}
+}
+
+func TestGeminiAudioTranscriptionCountsAsVisibleOutput(t *testing.T) {
+	for _, name := range []string{"audioTranscription", "audio_transcription"} {
+		t.Run(
+			name, func(t *testing.T) {
+				frame := `{"candidates":[{"content":{"parts":[{"` + name + `":{"text":"spoken"}}]},` +
+					`"finishReason":"STOP"}]}`
+				ctx := util.WithRoundTripper(
+					t.Context(),
+					geminiInteractionsRoundTripper(
+						func(req *http.Request) (*http.Response, error) {
+							return &http.Response{
+								StatusCode: 200, Header: http.Header{"Content-Type": {"text/event-stream"}},
+								Body: io.NopCloser(strings.NewReader("data: " + frame + "\n\n")), Request: req,
+							}, nil
+						},
+					),
+				)
+				result, err := NewGeminiExecutor(&config.Config{}).ExecuteStream(
+					ctx,
+					&cliproxyauth.Auth{
+						Attributes: map[string]string{"api_key": "synthetic", "base_url": "https://fixture.invalid"},
+					},
+					cliproxyexecutor.Request{
+						Model:   "gemini-2.5-pro",
+						Payload: []byte(`{"contents":[{"role":"user","parts":[{"text":"transcribe"}]}]}`),
+					},
+					cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatGemini},
+				)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var transcript string
+				for chunk := range result.Chunks {
+					if chunk.Err != nil {
+						t.Fatal(chunk.Err)
+					}
+					transcript = gjson.GetBytes(chunk.Payload, "candidates.0.content.parts.0."+name+".text").Str
+				}
+				if transcript != "spoken" {
+					t.Fatalf("transcript = %q", transcript)
+				}
+			},
+		)
+	}
+}
+
+func TestVertexStreamKeepsFinalUsageWithoutTraceID(t *testing.T) {
+	const frames = "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"hello\"}]}}]," +
+		"\"usageMetadata\":{\"promptTokenCount\":10,\"candidatesTokenCount\":2,\"totalTokenCount\":12}}\n\n" +
+		"data: {\"candidates\":[{\"finishReason\":\"STOP\"}]}\n\n" +
+		"data: {\"usageMetadata\":{\"promptTokenCount\":10,\"candidatesTokenCount\":5,\"totalTokenCount\":15}}\n\n"
+	ctx := util.WithRoundTripper(
+		t.Context(),
+		geminiInteractionsRoundTripper(
+			func(req *http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode: 200, Header: http.Header{"Content-Type": {"text/event-stream"}},
+					Body: io.NopCloser(strings.NewReader(frames)), Request: req,
+				}, nil
+			},
+		),
+	)
+	stream, err := NewGeminiVertexExecutor(&config.Config{}).ExecuteStream(
+		ctx, &cliproxyauth.Auth{
+			Attributes: map[string]string{
+				"api_key":  "synthetic",
+				"base_url": "https://fixture.invalid",
+			},
+		},
+		cliproxyexecutor.Request{
+			Model:   "gemini-2.5-flash",
+			Payload: []byte(`{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}`),
+		},
+		cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatGemini},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var preview, finished, final bool
+	for chunk := range stream.Chunks {
+		if chunk.Err != nil {
+			t.Fatal(chunk.Err)
+		}
+		root := gjson.ParseBytes(chunk.Payload)
+		if root.Get("candidates.0.content.parts.0.text").Str == "hello" {
+			preview = !root.Get("usageMetadata").Exists() && root.Get("cpaUsageMetadata.totalTokenCount").Int() == 12
+		}
+		finished = finished || root.Get("candidates.0.finishReason").Str == "STOP"
+		if root.Get("usageMetadata.totalTokenCount").Int() == 15 {
+			final = finished && !root.Get("cpaUsageMetadata").Exists()
+		}
+	}
+	if !preview || !finished || !final {
+		t.Fatalf("preview=%t finish=%t final usage=%t", preview, finished, final)
+	}
+}
+
+func TestGeminiInteractionsNestedToolIDsRemainPaired(t *testing.T) {
+	out := gjson.ParseBytes(
+		sanitizeGeminiInteractionsUnsupportedInputIDs(
+			[]byte(`{"input":[{"type":"user_input","id":"noise","content":[
+		{"type":"function_call","id":" ","call_id":"nested","arguments":{"id":"business"}},
+		{"type":"function_result","id":"noise","call_id":"nested"},{"type":"text","id":"noise","text":"keep"}]},
+		{"type":"function_call","id":"top","call_id":"redundant"}]}`),
+		),
+	)
+	if out.Get("input.0.id").Exists() || out.Get("input.0.content.0.id").Str != "nested" ||
+		out.Get("input.0.content.0.call_id").Exists() || out.Get("input.0.content.0.arguments.id").Str != "business" ||
+		out.Get("input.0.content.1.id").Exists() || out.Get("input.0.content.1.call_id").Str != "nested" ||
+		out.Get("input.0.content.2.id").
+			Exists() ||
+		out.Get("input.1.id").Str != "top" || out.Get("input.1.call_id").Exists() {
+		t.Fatalf("incorrect nested tool identities: %s", out.Raw)
+	}
+}

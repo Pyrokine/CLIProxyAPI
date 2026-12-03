@@ -84,24 +84,22 @@ func applyInteractionsNone(
 
 func stripInteractionsThinkingFields(body []byte) []byte {
 	result := body
-	for _, path := range []string{
-		"generation_config.thinking_level",
-		"generation_config.thinkingLevel",
-		"generation_config.thinking_budget",
-		"generation_config.thinkingBudget",
-		"generation_config.thinking_summaries",
-		"generation_config.thinkingSummaries",
-		"generation_config.thinking_config",
-		"generation_config.thinkingConfig",
-		"generationConfig.thinkingLevel",
-		"generationConfig.thinking_level",
-		"generationConfig.thinkingBudget",
-		"generationConfig.thinking_budget",
-		"generationConfig.thinkingSummaries",
-		"generationConfig.thinking_summaries",
-		"generationConfig.thinkingConfig",
-	} {
-		result, _ = sjson.DeleteBytes(result, path)
+	for _, container := range []string{"generation_config", "generationConfig"} {
+		changed := false
+		for _, key := range []string{
+			"thinking_level", "thinkingLevel", "thinking_budget", "thinkingBudget",
+			"thinking_summaries", "thinkingSummaries", "thinking_config", "thinkingConfig",
+		} {
+			path := container + "." + key
+			if gjson.GetBytes(result, path).Exists() {
+				result, _ = sjson.DeleteBytes(result, path)
+				changed = true
+			}
+		}
+		if node := gjson.GetBytes(result, container); changed && container == "generationConfig" &&
+			node.IsObject() && len(node.Map()) == 0 {
+			result, _ = sjson.DeleteBytes(result, container)
+		}
 	}
 	return result
 }
@@ -125,6 +123,8 @@ func originalInteractionsThinkingSummaries(body []byte) (string, bool) {
 	for _, path := range []string{
 		"generation_config.thinking_summaries",
 		"generation_config.thinkingSummaries",
+		"generationConfig.thinking_summaries",
+		"generationConfig.thinkingSummaries",
 	} {
 		value := gjson.GetBytes(body, path)
 		if value.Type != gjson.String {
@@ -144,6 +144,10 @@ func originalInteractionsIncludeThoughts(body []byte) (bool, bool) {
 		"generation_config.thinking_config.includeThoughts",
 		"generation_config.thinkingConfig.include_thoughts",
 		"generation_config.thinkingConfig.includeThoughts",
+		"generationConfig.thinking_config.include_thoughts",
+		"generationConfig.thinking_config.includeThoughts",
+		"generationConfig.thinkingConfig.include_thoughts",
+		"generationConfig.thinkingConfig.includeThoughts",
 	} {
 		// Only JSON booleans have meaning for includeThoughts.
 		// noinspection GoSwitchMissingCasesForIotaConsts

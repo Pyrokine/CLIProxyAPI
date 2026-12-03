@@ -108,7 +108,7 @@ func convertInteractionsResponseToOpenAINonStream(
 	if reasoningBuilder.Len() > 0 {
 		out, _ = sjson.SetBytes(out, "choices.0.message.reasoning_content", reasoningBuilder.String())
 	}
-	if sawToolCall {
+	if sawToolCall && textBuilder.Len() == 0 {
 		out, _ = sjson.SetBytes(out, "choices.0.message.content", nil)
 	}
 	out, _ = sjson.SetBytes(out, "choices.0.finish_reason", interactionsChatFinishReason(root, sawToolCall))
