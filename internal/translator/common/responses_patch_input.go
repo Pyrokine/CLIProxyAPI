@@ -24,13 +24,13 @@ const (
 // ResponsesPatchInput 按调用解码 JSON 包装，只交付完整的 Unicode 字符
 // 参数仅允许一个 string 类型的 input 字段
 type ResponsesPatchInput struct {
-	phase     patchInputPhase
 	key       strings.Builder
 	input     strings.Builder
 	pending   []byte
-	high      uint16
-	completed bool
 	err       error
+	high      uint16
+	phase     patchInputPhase
+	completed bool
 }
 
 func (d *ResponsesPatchInput) fail() error {

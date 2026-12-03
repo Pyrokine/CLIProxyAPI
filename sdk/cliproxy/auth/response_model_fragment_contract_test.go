@@ -95,8 +95,8 @@ func TestStreamRewriterSplitFragmentAndSizeLimit(t *testing.T) {
 	if tail := rewriter.Finish(); len(tail) != 0 {
 		t.Fatalf("completed fragment was duplicated at EOF: %q", tail)
 	}
-	large := []byte(`data: {"model":"upstream-model","text":"` + strings.Repeat("x", maxPendingBufSize) + `"}`)
+	large := []byte(`data: {"model":"upstream-model","text":"` + strings.Repeat("x", maxPendingBufSize))
 	if got := rewriter.RewriteChunk(large); !bytes.Equal(got, large) || len(rewriter.pendingBuf) != 0 {
-		t.Fatal("oversized fragment changed or was retained")
+		t.Fatal("oversized incomplete fragment changed or was retained")
 	}
 }

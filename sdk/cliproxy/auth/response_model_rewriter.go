@@ -11,7 +11,14 @@ import (
 	"github.com/tidwall/sjson"
 )
 
-var modelFieldPaths = []string{"model", "modelVersion", "response.model", "response.modelVersion", "message.model"}
+var modelFieldPaths = [...]string{
+	"model",
+	"modelVersion",
+	"response.model",
+	"response.modelVersion",
+	"message.model",
+	"interaction.model",
+}
 
 const maxPendingBufSize = 1 << 20
 
@@ -170,105 +177,49 @@ func (r *StreamRewriter) RewriteChunk(chunk []byte) []byte {
 	}
 
 	if len(r.pendingBuf) > 0 {
-		if lastLine := r.pendingBuf[bytes.LastIndexByte(r.pendingBuf, '\n')+1:]; bytes.HasPrefix(
-			lastLine,
-			[]byte("event:"),
-		) &&
-			bytes.HasPrefix(chunk, []byte("data:")) {
+		lastLine := r.pendingBuf[bytes.LastIndexByte(r.pendingBuf, '\n')+1:]
+		if isSSEMetadataLine(lastLine) && (isSSEMetadataLine(chunk) || bytes.HasPrefix(chunk, []byte("data:"))) {
 			r.pendingBuf = append(r.pendingBuf, '\n')
 		}
 		chunk = append(r.pendingBuf, chunk...)
 		r.pendingBuf = nil
 	}
 
-	if len(chunk) > maxPendingBufSize {
-		return chunk
-	}
 	chunk = normalizeGluedSSEEvents(chunk)
-	if len(chunk) > maxPendingBufSize {
+	trimmed := bytes.TrimSpace(chunk)
+	if len(trimmed) == 0 {
 		return chunk
 	}
-
-	trimmed := bytes.TrimSpace(chunk)
-	if len(trimmed) > 0 && trimmed[0] == '{' && gjson.ValidBytes(trimmed) {
+	if trimmed[0] == '{' && gjson.ValidBytes(trimmed) {
 		return r.rewriteModel(trimmed)
 	}
 
-	lastDoubleNewline := bytes.LastIndex(chunk, []byte("\n\n"))
-
-	var processChunk []byte
-	if lastDoubleNewline >= 0 {
-		afterComplete := chunk[lastDoubleNewline+2:]
-		if len(afterComplete) > 0 && !bytes.Equal(afterComplete, []byte("\n")) {
-			processChunk = chunk[:lastDoubleNewline+2]
-			r.pendingBuf = bytes.Clone(afterComplete)
-		} else {
-			processChunk = chunk
+	// Limit retained fragments only; complete events can be rewritten at any size.
+	if boundary := bytes.LastIndex(chunk, []byte("\n\n")); boundary >= 0 {
+		end := boundary + 2
+		tail := chunk[end:]
+		if len(tail) <= maxPendingBufSize && len(bytes.TrimSpace(tail)) > 0 {
+			r.pendingBuf = bytes.Clone(tail)
+			chunk = chunk[:end]
 		}
-	} else if gjson.ValidBytes(extractLastDataPayload(chunk)) {
-		processChunk = chunk
-	} else if len(bytes.TrimSpace(chunk)) == 0 {
-		return chunk
-	} else if len(chunk) > 0 {
-		r.pendingBuf = bytes.Clone(chunk)
-		return nil
-	}
-	if processChunk == nil {
-		return chunk
-	}
-
-	lines := bytes.Split(processChunk, []byte("\n"))
-	result := make([][]byte, 0, len(lines))
-	var pendingEvent []byte
-
-	for _, line := range lines {
-		if bytes.HasPrefix(line, []byte("event:")) {
-			pendingEvent = line
-			continue
+	} else if len(chunk) <= maxPendingBufSize && !bytes.HasSuffix(chunk, []byte("\r\n\r\n")) {
+		lastData := extractLastDataPayload(chunk)
+		if !gjson.ValidBytes(lastData) && !bytes.Equal(bytes.TrimSpace(lastData), []byte("[DONE]")) {
+			r.pendingBuf = bytes.Clone(chunk)
+			return nil
 		}
-
-		dataPrefix, jsonData, found := extractSSEDataLine(line)
-		if found && len(jsonData) > 0 && jsonData[0] == '{' {
-			if !gjson.ValidBytes(jsonData) {
-				if pendingEvent != nil {
-					r.pendingBuf = append(pendingEvent, '\n')
-					r.pendingBuf = append(r.pendingBuf, line...)
-					pendingEvent = nil
-				} else {
-					r.pendingBuf = append(r.pendingBuf, line...)
-				}
-				continue
-			}
-
-			if pendingEvent != nil {
-				result = append(result, pendingEvent)
-				pendingEvent = nil
-			}
-
-			rewritten := r.rewriteModel(jsonData)
-			result = append(result, append(dataPrefix, rewritten...))
-			continue
-		}
-
-		if pendingEvent != nil {
-			result = append(result, pendingEvent)
-			pendingEvent = nil
-		}
-		result = append(result, line)
 	}
 
-	if pendingEvent != nil {
-		result = append(result, pendingEvent)
-	}
-
-	joined := bytes.Join(result, []byte("\n"))
-	if len(joined) == 0 && len(chunk) > 0 {
-		return r.rewriteSSEPayloadLines(chunk)
-	}
+	out := r.rewriteSSEPayloadLines(chunk)
 	if bytes.Contains(chunk, []byte("[DONE]")) {
 		r.logFinishedOnce()
 	}
-	return joined
+	return out
+}
+
+func isSSEMetadataLine(line []byte) bool {
+	return bytes.HasPrefix(line, []byte("event:")) || bytes.HasPrefix(line, []byte("id:")) ||
+		bytes.HasPrefix(line, []byte("retry:")) || bytes.HasPrefix(line, []byte(":"))
 }
 
 func extractLastDataPayload(chunk []byte) []byte {
@@ -346,13 +297,9 @@ func (r *StreamRewriter) Finish() []byte {
 		r.logFinishedOnce()
 		return nil
 	}
-	pending := append(bytes.Clone(r.pendingBuf), '\n', '\n')
+	pending := append(r.pendingBuf, '\n', '\n')
 	r.pendingBuf = nil
 	out := r.RewriteChunk(pending)
-	if len(r.pendingBuf) > 0 {
-		out = append(out, r.rewriteSSEPayloadLines(r.pendingBuf)...)
-		r.pendingBuf = nil
-	}
 	r.logFinishedOnce()
 	return out
 }

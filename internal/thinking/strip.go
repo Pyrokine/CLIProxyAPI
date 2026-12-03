@@ -2,9 +2,18 @@
 package thinking
 
 import (
+	"strings"
+
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
 )
+
+var geminiThinkingPaths = [...]string{
+	"generationConfig.thinkingConfig",
+	"generationConfig.thinking_config",
+	"generation_config.thinking_config",
+	"generation_config.thinkingConfig",
+}
 
 // stripThinkingConfig removes thinking configuration fields from request body.
 //
@@ -28,24 +37,28 @@ func stripThinkingConfig(body []byte, provider string) []byte {
 	}
 
 	var paths []string
+	var aliasContainer string
 	switch provider {
 	case "claude":
 		paths = []string{"thinking", "output_config.effort"}
 	case "gemini":
-		paths = []string{"generationConfig.thinkingConfig"}
+		paths = geminiThinkingPaths[:]
+		aliasContainer = "generation_config"
 	case "gemini-cli", "antigravity":
-		paths = []string{"request.generationConfig.thinkingConfig"}
-	case "interactions":
-		paths = []string{
-			"generation_config.thinking_level",
-			"generation_config.thinkingLevel",
-			"generation_config.thinking_budget",
-			"generation_config.thinkingBudget",
-			"generation_config.thinking_summaries",
-			"generation_config.thinkingSummaries",
-			"generation_config.thinking_config",
-			"generation_config.thinkingConfig",
+		for _, path := range geminiThinkingPaths {
+			paths = append(paths, "request."+path)
 		}
+		aliasContainer = "request.generation_config"
+	case "interactions":
+		for _, prefix := range []string{"generation_config.", "generationConfig."} {
+			for _, key := range []string{
+				"thinking_level", "thinkingLevel", "thinking_budget",
+				"thinkingBudget", "thinking_summaries", "thinkingSummaries", "thinking_config", "thinkingConfig",
+			} {
+				paths = append(paths, prefix+key)
+			}
+		}
+		aliasContainer = "generationConfig"
 	case "openai":
 		paths = []string{"reasoning_effort", "reasoning"}
 	case "kimi":
@@ -66,16 +79,26 @@ func stripThinkingConfig(body []byte, provider string) []byte {
 		return body
 	}
 
-	result := body
-	for _, path := range paths {
-		result, _ = sjson.DeleteBytes(result, path)
-	}
 	if provider == "claude" {
-		if outputConfig := gjson.GetBytes(
-			result, "output_config",
-		); outputConfig.IsObject() && len(outputConfig.Map()) == 0 {
-			result, _ = sjson.DeleteBytes(result, "output_config")
+		aliasContainer = "output_config"
+	}
+	result := body
+	aliasChanged := false
+	for _, path := range paths {
+		if gjson.GetBytes(result, path).Exists() {
+			result, _ = sjson.DeleteBytes(result, path)
+			aliasChanged = aliasChanged || (aliasContainer != "" && strings.HasPrefix(path, aliasContainer+"."))
 		}
 	}
+	if aliasChanged {
+		result = deleteEmptyThinkingContainer(result, aliasContainer)
+	}
 	return result
+}
+
+func deleteEmptyThinkingContainer(body []byte, path string) []byte {
+	if container := gjson.GetBytes(body, path); container.IsObject() && len(container.Map()) == 0 {
+		body, _ = sjson.DeleteBytes(body, path)
+	}
+	return body
 }

@@ -1181,87 +1181,109 @@ func capMaxTokens(body []byte, model string) []byte {
 	return out
 }
 
-// stripVertexOpenAIResponsesToolCallIDs removes functionCall.id and functionResponse.id
-// fields from Gemini Vertex payloads when the source format is openai-response.
-// Vertex AI rejects these IDs, which are injected by the OpenAI Responses API translator.
-func stripVertexOpenAIResponsesToolCallIDs(payload []byte, sourceFormat string) []byte {
-	if !strings.EqualFold(strings.TrimSpace(sourceFormat), "openai-response") {
+// normalizeVertexToolParts applies Vertex-specific ordering and ID rules to translated tool history.
+func normalizeVertexToolParts(payload []byte, sourceFormat string, reorderResults bool) []byte {
+	stripIDs := false
+	switch strings.ToLower(strings.TrimSpace(sourceFormat)) {
+	case "openai", "openai-response":
+		stripIDs = true
+	case "claude":
+	default:
+		return payload
+	}
+	if !stripIDs && !reorderResults {
 		return payload
 	}
 	contents := util.GetGJSONBytesNoCopy(payload, "contents")
-	if !contents.IsArray() || !vertexContentsHaveToolCallIDs(contents) {
+	if !contents.IsArray() {
 		return payload
 	}
-
-	contentsChanged := false
-	contentItems := make([][]byte, 0, int(contents.Get("#").Int()))
+	var contentItems [][]byte
 	contents.ForEach(
-		func(_, content gjson.Result) bool {
+		func(contentIndex, content gjson.Result) bool {
 			parts := content.Get("parts")
 			if !parts.IsArray() {
-				contentItems = append(contentItems, []byte(content.Raw))
+				if contentItems != nil {
+					contentItems = append(contentItems, []byte(content.Raw))
+				}
 				return true
 			}
-
-			partsChanged := false
-			partItems := make([][]byte, 0, int(parts.Get("#").Int()))
+			paths := [...]string{"functionCall.id", "functionResponse.id", "function_call.id", "function_response.id"}
+			checkOrder := reorderResults && content.Get("role").Str == "user"
+			hasIDs, sawResponse, hasLateUserPart := false, false, false
 			parts.ForEach(
 				func(_, part gjson.Result) bool {
-					partJSON := []byte(part.Raw)
-					for _, path := range []string{"functionCall.id", "functionResponse.id"} {
-						if !part.Get(path).Exists() {
-							continue
-						}
-						updated, errDelete := sjson.DeleteBytes(partJSON, path)
-						if errDelete == nil {
-							partJSON = updated
-							partsChanged = true
+					if stripIDs && !hasIDs {
+						for _, path := range paths {
+							if part.Get(path).Exists() {
+								hasIDs = true
+								break
+							}
 						}
 					}
-					partItems = append(partItems, partJSON)
-					return true
+					if checkOrder {
+						if part.Get("functionResponse").IsObject() || part.Get("function_response").IsObject() {
+							sawResponse = true
+						} else if sawResponse {
+							hasLateUserPart = true
+						}
+					}
+					return !(hasIDs && (!checkOrder || hasLateUserPart))
 				},
 			)
-
 			contentJSON := []byte(content.Raw)
-			if partsChanged {
-				updated, errSet := sjson.SetRawBytes(contentJSON, "parts", executorhelps.JoinRawJSONArray(partItems))
-				if errSet == nil {
-					contentJSON = updated
-					contentsChanged = true
+			if hasIDs || hasLateUserPart {
+				partItems := make([][]byte, 0, int(parts.Get("#").Int()))
+				var responseItems [][]byte
+				parts.ForEach(
+					func(_, part gjson.Result) bool {
+						partJSON := []byte(part.Raw)
+						if hasIDs {
+							for _, path := range paths {
+								if part.Get(path).Exists() {
+									partJSON, _ = sjson.DeleteBytes(partJSON, path)
+								}
+							}
+						}
+						if hasLateUserPart &&
+							(part.Get("functionResponse").IsObject() || part.Get("function_response").IsObject()) {
+							responseItems = append(responseItems, partJSON)
+						} else {
+							partItems = append(partItems, partJSON)
+						}
+						return true
+					},
+				)
+				contentJSON, _ = sjson.SetRawBytes(
+					contentJSON,
+					"parts",
+					executorhelps.JoinRawJSONArray(append(partItems, responseItems...)),
+				)
+				if contentItems == nil {
+					contentItems = make([][]byte, 0, int(contents.Get("#").Int()))
+					contents.ForEach(
+						func(index, preceding gjson.Result) bool {
+							if index.Int() >= contentIndex.Int() {
+								return false
+							}
+							contentItems = append(contentItems, []byte(preceding.Raw))
+							return true
+						},
+					)
 				}
 			}
-			contentItems = append(contentItems, contentJSON)
+			if contentItems != nil {
+				contentItems = append(contentItems, contentJSON)
+			}
 			return true
 		},
 	)
-	if !contentsChanged {
+	if contentItems == nil {
 		return payload
 	}
-
-	updated, errSet := sjson.SetRawBytes(payload, "contents", executorhelps.JoinRawJSONArray(contentItems))
-	if errSet != nil {
+	updated, err := sjson.SetRawBytes(payload, "contents", executorhelps.JoinRawJSONArray(contentItems))
+	if err != nil {
 		return payload
 	}
 	return updated
-}
-
-func vertexContentsHaveToolCallIDs(contents gjson.Result) bool {
-	hasIDs := false
-	contents.ForEach(
-		func(_, content gjson.Result) bool {
-			parts := content.Get("parts")
-			if !parts.IsArray() {
-				return true
-			}
-			parts.ForEach(
-				func(_, part gjson.Result) bool {
-					hasIDs = part.Get("functionCall.id").Exists() || part.Get("functionResponse.id").Exists()
-					return !hasIDs
-				},
-			)
-			return !hasIDs
-		},
-	)
-	return hasIDs
 }

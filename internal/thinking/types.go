@@ -76,6 +76,20 @@ type Config struct {
 	Level Level
 }
 
+// MergeModelThinkingSupport uses the configured capability and fills a missing
+// native disable type from the catalog. Treat the returned capability as read-only.
+func MergeModelThinkingSupport(catalog, configured *registry.ThinkingSupport) *registry.ThinkingSupport {
+	if configured == nil {
+		return catalog
+	}
+	if configured.DisableType != "" || catalog == nil || catalog.DisableType == "" {
+		return configured
+	}
+	merged := *configured
+	merged.DisableType = catalog.DisableType
+	return &merged
+}
+
 // SuffixResult represents the result of parsing a model name for thinking suffix.
 //
 // A thinking suffix is specified in the format model-name(value), where value

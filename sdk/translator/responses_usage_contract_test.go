@@ -12,8 +12,8 @@ import (
 type usageDetailsPluginHooks struct {
 	labeledPluginHooks
 	payload     []byte
-	takeover    bool
 	afterCalls  int
+	takeover    bool
 	replaceBody bool
 }
 

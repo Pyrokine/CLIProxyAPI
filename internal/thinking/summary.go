@@ -70,52 +70,21 @@ func ExtractSummaryConfig(body []byte, format string) SummaryConfig {
 			return config
 		}
 	case "gemini":
-		if config, ok := firstSummaryBoolConfig(
-			body, []string{
-				"generationConfig.thinkingConfig.includeThoughts",
-				"generationConfig.thinkingConfig.include_thoughts",
-				"generation_config.thinking_config.include_thoughts",
-				"generation_config.thinking_config.includeThoughts",
-			},
-		); ok {
-			return config
-		}
+		return extractGeminiSummary(body, "")
 	case "antigravity", "gemini-cli":
-		if config, ok := firstSummaryBoolConfig(
-			body, []string{
-				"request.generationConfig.thinkingConfig.includeThoughts",
-				"request.generationConfig.thinkingConfig.include_thoughts",
-				"request.generationConfig.thinking_config.includeThoughts",
-				"request.generationConfig.thinking_config.include_thoughts",
-			},
-		); ok {
-			return config
-		}
+		return extractGeminiSummary(body, "request.")
 	case "interactions":
-		for _, path := range []string{
-			"generation_config.thinking_summaries",
-			"generation_config.thinkingSummaries",
-		} {
-			if config, ok := interactionsSummaryConfig(body, path); ok {
-				return config
+		for _, generation := range []string{"generation_config", "generationConfig"} {
+			for _, key := range []string{".thinking_summaries", ".thinkingSummaries"} {
+				if config, ok := interactionsSummaryConfig(body, generation+key); ok {
+					return config
+				}
 			}
 		}
-		// Existing Interactions translators accept the OpenAI-style top-level
-		// compatibility object. Keep the official generation_config selector
-		// authoritative when both are present.
 		if config, ok := interactionsSummaryConfig(body, "reasoning.summary"); ok {
 			return config
 		}
-		if config, ok := firstSummaryBoolConfig(
-			body, []string{
-				"generation_config.thinking_config.include_thoughts",
-				"generation_config.thinking_config.includeThoughts",
-				"generation_config.thinkingConfig.include_thoughts",
-				"generation_config.thinkingConfig.includeThoughts",
-			},
-		); ok {
-			return config
-		}
+		return extractGeminiSummary(body, "")
 	}
 
 	return SummaryConfig{}
@@ -220,33 +189,29 @@ func applySummaryConfigForProvider(
 			}
 		}
 		body, _ = sjson.SetBytes(body, "thinking.display", value)
-	case "gemini":
-		body, _ = sjson.SetBytes(body, "generationConfig.thinkingConfig.includeThoughts", enabled)
-		for _, path := range []string{
-			"generationConfig.thinkingConfig.include_thoughts",
-			"generation_config.thinking_config.include_thoughts",
-			"generation_config.thinking_config.includeThoughts",
-		} {
-			body, _ = sjson.DeleteBytes(body, path)
+	case "gemini", "antigravity", "gemini-cli":
+		prefix := ""
+		if normalized != "gemini" {
+			prefix = "request."
 		}
-	case "antigravity", "gemini-cli":
-		body, _ = sjson.SetBytes(body, "request.generationConfig.thinkingConfig.includeThoughts", enabled)
-		for _, path := range []string{
-			"request.generationConfig.thinkingConfig.include_thoughts",
-			"request.generationConfig.thinking_config.include_thoughts",
-			"request.generationConfig.thinking_config.includeThoughts",
-		} {
-			body, _ = sjson.DeleteBytes(body, path)
-		}
+		const canonical = "generationConfig.thinkingConfig.includeThoughts"
+		body, _ = sjson.SetBytes(body, prefix+canonical, enabled)
+		body = removeGeminiSummaryAliases(body, prefix, canonical, "generation_config")
 	case "interactions":
-		// Google Interactions only accepts auto or none. OpenAI's concise and
-		// detailed selectors therefore collapse to the supported enabled value.
 		value := "none"
 		if enabled {
 			value = "auto"
 		}
 		body, _ = sjson.SetBytes(body, "generation_config.thinking_summaries", value)
 		body, _ = sjson.DeleteBytes(body, "generation_config.thinkingSummaries")
+		for _, key := range []string{"thinking_summaries", "thinkingSummaries"} {
+			path := "generationConfig." + key
+			if gjson.GetBytes(body, path).Exists() {
+				body, _ = sjson.DeleteBytes(body, path)
+				body = deleteEmptyThinkingContainer(body, "generationConfig")
+			}
+		}
+		body = removeGeminiSummaryAliases(body, "", "", "generationConfig")
 	case "openai-response", "codex":
 		if enabled {
 			body, _ = sjson.SetBytes(body, "reasoning.summary", normalizedSummaryDetail(config.Detail))
@@ -259,6 +224,34 @@ func applySummaryConfigForProvider(
 		body, _ = sjson.DeleteBytes(body, "reasoning.generate_summary")
 		if reasoning := gjson.GetBytes(body, "reasoning"); reasoning.IsObject() && len(reasoning.Map()) == 0 {
 			body, _ = sjson.DeleteBytes(body, "reasoning")
+		}
+	}
+	return body
+}
+
+func extractGeminiSummary(body []byte, prefix string) SummaryConfig {
+	for _, container := range geminiThinkingPaths {
+		for _, key := range []string{".includeThoughts", ".include_thoughts"} {
+			if config, ok := summaryBoolConfig(body, prefix+container+key); ok {
+				return config
+			}
+		}
+	}
+	return SummaryConfig{}
+}
+
+func removeGeminiSummaryAliases(body []byte, prefix, canonical, aliasGeneration string) []byte {
+	for _, container := range geminiThinkingPaths {
+		for _, key := range []string{".includeThoughts", ".include_thoughts"} {
+			path := container + key
+			if path == canonical || !gjson.GetBytes(body, prefix+path).Exists() {
+				continue
+			}
+			body, _ = sjson.DeleteBytes(body, prefix+path)
+			body = deleteEmptyThinkingContainer(body, prefix+container)
+			if strings.HasPrefix(container, aliasGeneration+".") {
+				body = deleteEmptyThinkingContainer(body, prefix+aliasGeneration)
+			}
 		}
 	}
 	return body
@@ -395,15 +388,6 @@ func extractOpenAIExplicitSummaryConfig(body []byte) (SummaryConfig, bool) {
 			return SummaryConfig{Mode: SummaryEnabled, Detail: "auto"}, true
 		}
 		return SummaryConfig{Mode: SummaryDisabled}, true
-	}
-	return SummaryConfig{}, false
-}
-
-func firstSummaryBoolConfig(body []byte, paths []string) (SummaryConfig, bool) {
-	for _, path := range paths {
-		if config, ok := summaryBoolConfig(body, path); ok {
-			return config, true
-		}
 	}
 	return SummaryConfig{}, false
 }

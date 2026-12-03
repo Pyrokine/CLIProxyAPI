@@ -5,9 +5,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"strings"
 
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/config"
 	cliproxyexecutor "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/executor"
+	"github.com/tidwall/gjson"
+	"github.com/tidwall/sjson"
 )
 
 func sendStreamChunk(
@@ -55,6 +59,11 @@ func scannerOrContextError(ctx context.Context, scanner *bufio.Scanner) error {
 		return markResponseStarted(ctx.Err())
 	}
 	return nil
+}
+
+func isStreamCancellation(ctx context.Context, err error) bool {
+	return errors.Is(err, context.Canceled) ||
+		(ctx != nil && errors.Is(ctx.Err(), context.Canceled) && errors.Is(err, context.Cause(ctx)))
 }
 
 func sseFrameLen(data []byte) int {
@@ -131,4 +140,57 @@ func encodeSSEDataFrame(payload []byte) []byte {
 	out = append(out, payload...)
 	out = append(out, '\n', '\n')
 	return out
+}
+
+// normalizeResponsesDone converts a legacy terminal event for translators that expect Responses types.
+func normalizeResponsesDone(payload []byte) []byte {
+	root := gjson.ParseBytes(payload)
+	if root.Get("type").String() != "response.done" {
+		return payload
+	}
+	kind := "response.completed"
+	switch strings.ToLower(strings.TrimSpace(root.Get("response.status").String())) {
+	case "incomplete":
+		kind = "response.incomplete"
+	case "failed":
+		kind = "response.failed"
+	}
+	updated, err := sjson.SetBytes(payload, "type", kind)
+	if err != nil {
+		return payload
+	}
+	return updated
+}
+
+func geminiTerminalFinish(reason gjson.Result) bool {
+	return reason.Type == gjson.String && strings.TrimSpace(reason.Str) != "" && !geminiContinuationFinish(reason.Str)
+}
+
+func geminiContinuationFinish(reason string) bool {
+	return strings.EqualFold(strings.TrimSpace(reason), "CONTINUATION")
+}
+
+func stripGeminiStreamContinuation(frame []byte) ([]byte, bool) {
+	payload := jsonPayload(frame)
+	root := gjson.ParseBytes(payload)
+	cleaned := payload
+	for _, path := range []string{"candidates", "response.candidates"} {
+		if candidates := root.Get(path); candidates.IsArray() {
+			candidates.ForEach(
+				func(index, candidate gjson.Result) bool {
+					if geminiContinuationFinish(candidate.Get("finishReason").Str) {
+						cleaned, _ = sjson.DeleteBytes(cleaned, path+"."+index.String()+".finishReason")
+					}
+					return true
+				},
+			)
+		}
+	}
+	if len(cleaned) == len(payload) {
+		return frame, false
+	}
+	if bytes.HasPrefix(bytes.TrimSpace(frame), dataTag) {
+		return append([]byte("data: "), cleaned...), true
+	}
+	return cleaned, true
 }

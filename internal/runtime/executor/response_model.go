@@ -119,7 +119,7 @@ func responseModelEvent(payload []byte, provider string) (string, bool) {
 		if !finish.Exists() {
 			finish = gjson.GetBytes(data, "response.candidates.0.finishReason")
 		}
-		terminal = finish.Exists() && finish.String() != ""
+		terminal = geminiTerminalFinish(finish)
 		if !terminal {
 			terminal = isInteractionsModelTerminal(data, kind)
 		}

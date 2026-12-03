@@ -237,6 +237,30 @@ func (h *BaseAPIHandler) ExecuteProtocolStreamWithAuthManager(
 	return ModelExecutionStream{StatusCode: http.StatusOK, Headers: cloneHeader(headers), Chunks: chunks}, nil
 }
 
+// ExecuteProtocolStreamChunksWithAuthManager retains transport acknowledgements for a protocol stream.
+// The transport must acknowledge chunks and terminal errors after delivery.
+func (h *BaseAPIHandler) ExecuteProtocolStreamChunksWithAuthManager(
+	ctx context.Context, req ProtocolExecutionRequest,
+) (<-chan coreexecutor.StreamChunk, http.Header, <-chan *ErrorMessage) {
+	ctx, errMsg := protocolExecutionContext(ctx, req)
+	if !req.Stream {
+		errMsg = modelExecutionModeError("ExecuteProtocolStreamChunksWithAuthManager requires Stream=true")
+	}
+	if errMsg != nil {
+		errs := make(chan *ErrorMessage, 1)
+		errs <- errMsg
+		close(errs)
+		return nil, nil, errs
+	}
+	return h.executeStreamChunksWithAuthManager(
+		coreexecutor.WithStreamDeliveryAcknowledgement(ctx),
+		req.EntryProtocol, modelExecutionResponseProtocol(req.EntryProtocol, req.ExitProtocol), req.Model,
+		cloneBytes(req.Body), req.Alt,
+		isModelExecutionImageProtocol(req.EntryProtocol) || isModelExecutionImageProtocol(req.ExitProtocol), false,
+		modelExecutionHeaders(ctx, req.Headers), cloneURLValues(req.Query), "",
+	)
+}
+
 func modelExecutionContext(ctx context.Context, req ModelExecutionRequest) (context.Context, *ErrorMessage) {
 	if errProxy := validateModelExecutionProxy(req.ProxyURL); errProxy != nil {
 		return nil, errProxy

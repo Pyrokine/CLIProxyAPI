@@ -3,6 +3,7 @@ package thinking
 
 import (
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -288,7 +289,7 @@ func applyThinking(
 			(modelInfo.Thinking != nil || modelInfo.UserDefined) {
 			if config := extractCodexUsageConfig(body); hasConfig(config) {
 				fields := log.Fields{
-					"provider": providerFormat, "model": modelInfo.ID,
+					"provider": providerKey, "model": modelInfo.ID,
 					"mode": config.Mode, "budget": config.Budget, "level": config.Level,
 				}
 				if baseline := extractCodexConfig(body); baseline.Mode == ModeLevel {
@@ -318,29 +319,23 @@ func applyThinking(
 		)
 	}
 	if modelInfo.Thinking == nil {
-		config := sourceConfig
-		if !hasConfig(config) {
-			config = extractConfig(body, providerFormat)
+		var err error
+		stripped := body
+		if responsesTarget {
+			stripped, err = stripResponsesEffort(body)
+		} else if hasConfig(sourceConfig) || hasConfig(extractConfig(body, providerFormat)) ||
+			summaryConfig.Mode != SummaryUnspecified ||
+			(providerFormat == "claude" && gjson.GetBytes(body, "thinking").Exists()) ||
+			(providerFormat == "openai" && gjson.GetBytes(body, "reasoning_effort").Exists()) ||
+			providerFormat == "gemini" || providerFormat == "gemini-cli" ||
+			providerFormat == "antigravity" || providerFormat == "interactions" {
+			stripped = stripThinkingConfig(body, providerFormat)
 		}
-		if hasConfig(config) || summaryConfig.Mode != SummaryUnspecified {
-			log.WithFields(
-				log.Fields{
-					"model":    baseModel,
-					"provider": providerFormat,
-				},
-			).Debug("thinking: model does not support thinking, stripping config |")
-			if responsesTarget {
-				return stripResponsesEffort(body)
-			}
-			return stripThinkingConfig(body, providerFormat), nil
+		if len(stripped) != len(body) {
+			log.WithFields(log.Fields{"model": baseModel, "provider": providerKey}).
+				Debug("thinking: model does not support thinking, stripping config |")
 		}
-		log.WithFields(
-			log.Fields{
-				"provider": providerFormat,
-				"model":    baseModel,
-			},
-		).Debug("thinking: model does not support thinking, passthrough |")
-		return body, nil
+		return stripped, err
 	}
 
 	// 4. Get config: suffix priority over body
@@ -349,7 +344,7 @@ func applyThinking(
 		config = parseSuffixToConfig(suffixResult.RawSuffix, providerFormat, model)
 		log.WithFields(
 			log.Fields{
-				"provider": providerFormat,
+				"provider": providerKey,
 				"model":    model,
 				"mode":     config.Mode,
 				"budget":   config.Budget,
@@ -371,7 +366,7 @@ func applyThinking(
 		if hasConfig(config) {
 			log.WithFields(
 				log.Fields{
-					"provider": providerFormat,
+					"provider": providerKey,
 					"model":    modelInfo.ID,
 					"mode":     config.Mode,
 					"budget":   config.Budget,
@@ -472,7 +467,7 @@ func applyThinking(
 
 	log.WithFields(
 		log.Fields{
-			"provider": providerFormat,
+			"provider": providerKey,
 			"model":    modelInfo.ID,
 			"mode":     validated.Mode,
 			"budget":   validated.Budget,
@@ -619,7 +614,7 @@ func applyUserDefinedModel(
 
 	log.WithFields(
 		log.Fields{
-			"provider": toFormat,
+			"provider": providerKey,
 			"model":    modelID,
 			"mode":     config.Mode,
 			"budget":   config.Budget,
@@ -693,26 +688,21 @@ func extractConfig(body []byte, provider string) Config {
 	case "openai":
 		return extractOpenAIConfig(body)
 	case "interactions":
-		if level := gjson.GetBytes(body, "generation_config.thinking_level"); level.Type == gjson.String {
-			switch value := strings.ToLower(strings.TrimSpace(level.String())); value {
-			case "none":
-				return Config{Mode: ModeNone}
-			case "auto":
-				return Config{Mode: ModeAuto, Budget: -1}
-			case "":
-			default:
-				return Config{Mode: ModeLevel, Level: Level(value)}
+		root := gjson.ParseBytes(body)
+		var budget Config
+		for _, generation := range []string{"generation_config", "generationConfig"} {
+			for _, key := range []string{"", ".thinking_config", ".thinkingConfig"} {
+				node := root.Get(generation + key)
+				if level := thinkingLevelFromNode(node, "thinking_level", "thinkingLevel"); hasConfig(level) {
+					return level
+				}
+				if !hasConfig(budget) {
+					budget = thinkingBudgetFromNode(node, true, "thinking_budget", "thinkingBudget")
+				}
 			}
 		}
-		if budget := gjson.GetBytes(body, "generation_config.thinking_budget"); budget.Type == gjson.Number {
-			switch value := int(budget.Int()); value {
-			case 0:
-				return Config{Mode: ModeNone}
-			case -1:
-				return Config{Mode: ModeAuto, Budget: -1}
-			default:
-				return Config{Mode: ModeBudget, Budget: value}
-			}
+		if hasConfig(budget) {
+			return budget
 		}
 		return extractCodexConfig(body)
 	case "codex", "xai":
@@ -843,8 +833,9 @@ func extractClaudeConfig(body []byte) Config {
 	if thinkingType == "disabled" {
 		return Config{Mode: ModeNone, Budget: 0}
 	}
+	budget := gjson.GetBytes(body, "thinking.budget_tokens")
 	if thinkingType == "adaptive" || thinkingType == "auto" ||
-		thinkingType == "enabled" && !gjson.GetBytes(body, "thinking.budget_tokens").Exists() {
+		thinkingType == "enabled" && budget.Type != gjson.Number {
 		effort := gjson.GetBytes(body, "output_config.effort")
 		if !effort.Exists() || effort.Type != gjson.String || strings.TrimSpace(effort.String()) == "" {
 			if thinkingType == "enabled" {
@@ -863,7 +854,7 @@ func extractClaudeConfig(body []byte) Config {
 	}
 
 	// Check budget_tokens
-	if budget := gjson.GetBytes(body, "thinking.budget_tokens"); budget.Exists() {
+	if budget.Type == gjson.Number && !strings.ContainsAny(budget.Raw, ".eE") {
 		value := int(budget.Int())
 		switch value {
 		case 0:
@@ -889,52 +880,68 @@ func extractClaudeConfig(body []byte) Config {
 // Priority: thinkingLevel is checked first (Gemini 3 format), then thinkingBudget (Gemini 2.5 format).
 // This allows newer Gemini 3 level-based configs to take precedence.
 func extractGeminiConfig(body []byte, provider string) Config {
-	prefix := "generationConfig.thinkingConfig"
+	prefix := ""
 	if provider == "gemini-cli" || provider == "antigravity" {
-		prefix = "request.generationConfig.thinkingConfig"
+		prefix = "request."
 	}
-
-	config := extractGeminiThinkingFields(gjson.GetBytes(body, prefix))
-	if provider == "antigravity" && !hasConfig(config) {
-		return extractGeminiThinkingFields(gjson.GetBytes(body, "request.generationConfig.thinking_config"))
-	}
-	return config
-}
-
-func extractGeminiThinkingFields(node gjson.Result) Config {
-	// Check thinkingLevel first (Gemini 3 format takes precedence)
-	level := node.Get("thinkingLevel")
-	if !level.Exists() {
-		level = node.Get("thinking_level")
-	}
-	if value := strings.ToLower(strings.TrimSpace(level.String())); level.Type == gjson.String && value != "" {
-		switch value {
-		case "none":
-			return Config{Mode: ModeNone, Budget: 0}
-		case "auto":
-			return Config{Mode: ModeAuto, Budget: -1}
-		default:
-			return Config{Mode: ModeLevel, Level: Level(value)}
+	root := gjson.ParseBytes(body)
+	var budget Config
+	for _, path := range geminiThinkingPaths {
+		node := root.Get(prefix + path)
+		if level := thinkingLevelFromNode(node, "thinkingLevel", "thinking_level"); hasConfig(level) {
+			return level
+		}
+		if !hasConfig(budget) {
+			budget = thinkingBudgetFromNode(node, false, "thinkingBudget", "thinking_budget")
 		}
 	}
+	return budget
+}
 
-	// Check thinkingBudget (Gemini 2.5 format)
-	budget := node.Get("thinkingBudget")
-	if !budget.Exists() {
-		budget = node.Get("thinking_budget")
+func thinkingLevelFromNode(node gjson.Result, keys ...string) Config {
+	for _, key := range keys {
+		if config := thinkingLevelConfig(node.Get(key)); hasConfig(config) {
+			return config
+		}
 	}
-	if budget.Type == gjson.Number && !strings.ContainsAny(budget.Raw, ".eE") {
-		value := int(budget.Int())
+	return Config{}
+}
+
+func thinkingLevelConfig(level gjson.Result) Config {
+	if level.Type != gjson.String {
+		return Config{}
+	}
+	switch value := strings.ToLower(strings.TrimSpace(level.String())); value {
+	case "":
+		return Config{}
+	case "none":
+		return Config{Mode: ModeNone}
+	case "auto":
+		return Config{Mode: ModeAuto, Budget: -1}
+	default:
+		return Config{Mode: ModeLevel, Level: Level(value)}
+	}
+}
+
+func thinkingBudgetFromNode(node gjson.Result, allowString bool, keys ...string) Config {
+	for _, key := range keys {
+		budget := node.Get(key)
+		if budget.Type != gjson.Number && !(allowString && budget.Type == gjson.String) {
+			continue
+		}
+		value, err := strconv.Atoi(strings.TrimSpace(budget.String()))
+		if err != nil {
+			continue
+		}
 		switch value {
 		case 0:
-			return Config{Mode: ModeNone, Budget: 0}
+			return Config{Mode: ModeNone}
 		case -1:
 			return Config{Mode: ModeAuto, Budget: -1}
 		default:
 			return Config{Mode: ModeBudget, Budget: value}
 		}
 	}
-
 	return Config{}
 }
 
@@ -946,18 +953,7 @@ func extractGeminiThinkingFields(node gjson.Result) Config {
 // OpenAI uses level-based thinking configuration only, no numeric budget support.
 // The "none" value is treated specially to return ModeNone.
 func extractOpenAIConfig(body []byte) Config {
-	// Check reasoning_effort (OpenAI Chat Completions format)
-	if effort := gjson.GetBytes(body, "reasoning_effort"); effort.Type == gjson.String {
-		switch value := strings.ToLower(strings.TrimSpace(effort.String())); value {
-		case "none":
-			return Config{Mode: ModeNone}
-		case "":
-		default:
-			return Config{Mode: ModeLevel, Level: Level(value)}
-		}
-	}
-
-	return Config{}
+	return thinkingLevelConfig(gjson.GetBytes(body, "reasoning_effort"))
 }
 
 // extractKimiConfig extracts Kimi's native thinking object while retaining
@@ -1002,16 +998,7 @@ func extractKimiConfig(body []byte) Config {
 //
 // This is similar to OpenAI but uses nested field "reasoning.effort" instead of "reasoning_effort".
 func extractCodexConfig(body []byte) Config {
-	// Check reasoning.effort (Codex / OpenAI Responses API format)
-	if effort := gjson.GetBytes(body, "reasoning.effort"); effort.Exists() {
-		value := effort.String()
-		if value == "none" {
-			return Config{Mode: ModeNone, Budget: 0}
-		}
-		return Config{Mode: ModeLevel, Level: Level(value)}
-	}
-
-	return Config{}
+	return thinkingLevelConfig(gjson.GetBytes(body, "reasoning.effort"))
 }
 
 // extractCodexUsageConfig reads the last applicable configuration_update

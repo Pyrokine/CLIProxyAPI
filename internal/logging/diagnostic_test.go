@@ -93,6 +93,14 @@ func TestSafeDiagnosticForLog(t *testing.T) {
 	}
 }
 
+func TestSafeDiagnosticForLogMasksBareCredentialNearLogBoundary(t *testing.T) {
+	message := strings.Repeat("x", diagnosticLogRuneLimit-12) + " ya29.synthetic-secret " + strings.Repeat("y", 650)
+	if got := SafeDiagnosticForLog(message); strings.Contains(got, "ya29.") ||
+		strings.Contains(got, "synthetic-secret") {
+		t.Fatalf("log contains a credential fragment: %q", got)
+	}
+}
+
 func TestSafeDiagnosticForLogBoundsAndRetainsSignal(t *testing.T) {
 	for _, message := range []string{
 		strings.Repeat("界", 900),

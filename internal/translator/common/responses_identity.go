@@ -18,6 +18,20 @@ func ResponseID(id, prefix string) string {
 	return prefix + strings.ToLower(rand.Text())
 }
 
+// ResponsesDetachedReasoningMatches compares canonical origins and preserves adjacency for legacy IDs.
+func ResponsesDetachedReasoningMatches(reasoningID, detachedID string) bool {
+	origin, _, detached := strings.Cut(strings.TrimSpace(detachedID), "_detached_after_")
+	if !detached {
+		return false
+	}
+	reasoningID = strings.TrimSpace(reasoningID)
+	if !strings.HasPrefix(reasoningID, "rs_") || !strings.HasPrefix(origin, "rs_") || reasoningID == origin {
+		return true
+	}
+	suffix, indexed := strings.CutPrefix(reasoningID, origin+"_")
+	return indexed && suffix != "" && strings.Trim(suffix, "0123456789") == ""
+}
+
 // ResponsesToolKind identifies the Responses tool family represented by a
 // provider-neutral declaration.
 //
@@ -50,8 +64,8 @@ type ResponsesToolDeclaration struct {
 	QualifiedName  string
 	Raw            string
 	SourcePriority int
-	Direct         bool
 	Order          int
+	Direct         bool
 	deferLoading   bool
 }
 

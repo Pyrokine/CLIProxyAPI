@@ -378,6 +378,31 @@ func geminiContentParts(content []byte) [][]byte {
 	return rawParts
 }
 
+// GeminiField selects the first alias with the expected wire type.
+func GeminiField(parent gjson.Result, accepts func(gjson.Result) bool, aliases ...string) gjson.Result {
+	for _, key := range aliases {
+		if key == "" {
+			continue
+		}
+		if value := parent.Get(key); accepts(value) {
+			return value
+		}
+	}
+	return gjson.Result{}
+}
+
+// GeminiFunctionArguments preserves raw numbers in valid argument objects.
+func GeminiFunctionArguments(value gjson.Result) string {
+	raw := value.Raw
+	if value.Type == gjson.String {
+		raw = strings.TrimSpace(value.String())
+	}
+	if gjson.Valid(raw) && gjson.Parse(raw).IsObject() {
+		return raw
+	}
+	return "{}"
+}
+
 // GeminiContentRole infers model turns from function calls when the wire omits its role.
 func GeminiContentRole(content gjson.Result) string {
 	if role := content.Get("role"); role.Type == gjson.String && strings.TrimSpace(role.String()) != "" {

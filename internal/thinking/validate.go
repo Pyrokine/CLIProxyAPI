@@ -82,6 +82,9 @@ func validateConfig(
 	strictBudget := !fromSuffix && fromFormat != "" &&
 		isSameProviderFamily(fromFormat, toFormat) && !modelFamilyMismatch
 	budgetDerivedFromLevel := false
+	if config.Mode == ModeLevel {
+		config.Level = Level(strings.ToLower(strings.TrimSpace(string(config.Level))))
+	}
 
 	capability := toCapability
 	// capabilityNone/capabilityUnknown are impossible here (support != nil guard above).

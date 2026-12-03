@@ -77,19 +77,7 @@ func TestApplyPayloadConfigProjectionOverrideWritesEveryMatch(t *testing.T) {
 			},
 		},
 	}
-	input := []byte(`{"items":[{"value":1},{"value":2}]}`)
-	output, touched := applyPayloadConfigWithRequestTracked(
-		cfg, "gpt-test", "openai", "", "", input, nil, "", "", nil, "openai-compat",
-		"items",
-	)
-	if !touched["items"] {
-		t.Fatal("projection override did not own items")
-	}
-	for _, path := range []string{"items.0.value", "items.1.value"} {
-		if got := gjson.GetBytes(output, path).Raw; got != `[1,2]` {
-			t.Fatalf("%s = %s, want [1,2]", path, got)
-		}
-	}
+	assertPayloadProjectionWritesEveryMatch(t, cfg)
 }
 
 func TestApplyPayloadConfigProjectionOverrideRawWritesEveryMatch(t *testing.T) {
@@ -103,6 +91,11 @@ func TestApplyPayloadConfigProjectionOverrideRawWritesEveryMatch(t *testing.T) {
 			},
 		},
 	}
+	assertPayloadProjectionWritesEveryMatch(t, cfg)
+}
+
+func assertPayloadProjectionWritesEveryMatch(t *testing.T, cfg *config.Config) {
+	t.Helper()
 	input := []byte(`{"items":[{"value":1},{"value":2}]}`)
 	output, touched := applyPayloadConfigWithRequestTracked(
 		cfg, "gpt-test", "openai", "", "", input, nil, "", "", nil, "openai-compat",
@@ -177,7 +170,7 @@ func TestStripVertexToolCallIDsReusesPayloadWithoutIDs(t *testing.T) {
 	input := []byte(
 		`{"contents":[{"role":"model","parts":[{"functionCall":{"name":"lookup","args":{"id":9007199254740993}}}]}]}`,
 	)
-	output := stripVertexOpenAIResponsesToolCallIDs(input, "openai-response")
+	output := normalizeVertexToolParts(input, "openai-response", true)
 	if &output[0] != &input[0] {
 		t.Fatal("payload without tool call IDs was copied")
 	}
@@ -188,7 +181,7 @@ func TestStripVertexToolCallIDsRebuildsContentsOnce(t *testing.T) {
 		`name":"lookup","args":{"id":9007199254740993}}}]},{"role":"user","part` +
 		`s":[{"functionResponse":{"id":"call_1","name":"lookup","response":{"id` +
 		`":"keep"}}}]}]}`))
-	output := stripVertexOpenAIResponsesToolCallIDs(input, "openai-response")
+	output := normalizeVertexToolParts(input, "openai-response", true)
 	if gjson.GetBytes(output, "contents.0.parts.0.functionCall.id").Exists() {
 		t.Fatal("functionCall.id was not removed")
 	}
@@ -212,6 +205,6 @@ func BenchmarkStripVertexToolCallIDsLargeNoopPayload(b *testing.B) {
 	b.SetBytes(int64(len(input)))
 	b.ResetTimer()
 	for b.Loop() {
-		benchmarkVertexPayloadOutput = stripVertexOpenAIResponsesToolCallIDs(input, "openai-response")
+		benchmarkVertexPayloadOutput = normalizeVertexToolParts(input, "openai-response", true)
 	}
 }

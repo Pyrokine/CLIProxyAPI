@@ -42,22 +42,20 @@ func EchoRequestFields(dest []byte, req gjson.Result, prefix string) []byte {
 	}
 	for _, f := range fields {
 		v := req.Get(f.key)
-		if !v.Exists() {
+		if v.Type == gjson.Null {
 			continue
 		}
-		target := prefix + f.key
-		switch f.kind {
-		case 's':
-			dest, _ = sjson.SetBytes(dest, target, v.String())
-		case 'i':
-			dest, _ = sjson.SetBytes(dest, target, v.Int())
-		case 'b':
-			dest, _ = sjson.SetBytes(dest, target, v.Bool())
-		case 'f':
-			dest, _ = sjson.SetBytes(dest, target, v.Float())
-		case 'v':
-			dest, _ = sjson.SetRawBytes(dest, target, []byte(gjson.Get(v.Raw, "@ugly").Raw))
+		if f.kind == 's' && v.Type != gjson.String ||
+			(f.kind == 'i' || f.kind == 'f') && v.Type != gjson.Number ||
+			f.kind == 'b' && v.Type != gjson.True && v.Type != gjson.False {
+			continue
 		}
+		// Keep exact JSON numbers and compact JSON values for single-line SSE.
+		raw := v.Raw
+		if v.Type == gjson.JSON {
+			raw = gjson.Get(raw, "@ugly").Raw
+		}
+		dest, _ = sjson.SetRawBytes(dest, prefix+f.key, []byte(raw))
 	}
 	return dest
 }

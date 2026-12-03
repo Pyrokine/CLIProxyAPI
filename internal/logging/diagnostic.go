@@ -89,6 +89,7 @@ func SafeDiagnosticForLog(message string) string {
 	}
 	masked.WriteString(excerpt[cursor:])
 	excerpt = diagnosticAuthorizationPattern.ReplaceAllString(masked.String(), "${1} [REDACTED]")
+	excerpt = util.RedactCredentialSecrets(excerpt)
 	output, outputTruncated := diagnosticPrefix(excerpt, diagnosticLogRuneLimit)
 	if !diagnosticExpiredPattern.MatchString(output) && diagnosticExpiredPattern.MatchString(message) {
 		const suffix = " ... access token expired"

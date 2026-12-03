@@ -87,14 +87,15 @@ func TestStreamRewriterOriginalGluedFrameContracts(t *testing.T) {
 }
 
 func TestStreamRewriterGluedFramesKeepPendingSizeLimit(t *testing.T) {
-	const frame = `data: {"model":"upstream-model"}`
+	const frame = `data: {"model":"upstream-model","text":"`
+	const end = `"}`
 	const partial = `data: {"model":"unfinished`
-	input := bytes.Repeat([]byte(frame), (maxPendingBufSize-len(partial))/len(frame))
-	input = append(input, partial...)
+	padding := strings.Repeat("x", maxPendingBufSize-len(frame+end+partial))
+	input := []byte(frame + padding + end + partial)
 	rewriter := NewStreamRewriter(StreamRewriteOptions{RewriteModel: "public-model"})
 	got := rewriter.RewriteChunk(input)
-	if len(got) == 0 || len(rewriter.pendingBuf) != 0 ||
-		!bytes.Contains(got, []byte("upstream-model")) || bytes.Contains(got, []byte("public-model")) {
+	want := strings.Replace(frame, "upstream-model", "public-model", 1) + padding + end + "\n" + partial
+	if string(got) != want || len(rewriter.pendingBuf) != 0 {
 		t.Fatalf("expanded frame output=%d pending=%d", len(got), len(rewriter.pendingBuf))
 	}
 }

@@ -220,6 +220,14 @@ func ClaudeStopSequences(input gjson.Result) []string {
 	return result
 }
 
+// OpenAIStopSequences accepts a single stop string or an array of stop strings.
+func OpenAIStopSequences(input gjson.Result) []string {
+	if input.Type == gjson.String && input.String() != "" {
+		return []string{input.String()}
+	}
+	return ClaudeStopSequences(input)
+}
+
 // ClaudeOutputJSONSchema selects the schema from a native JSON output format.
 func ClaudeOutputJSONSchema(format gjson.Result) gjson.Result {
 	if format.IsObject() && strings.EqualFold(strings.TrimSpace(format.Get("type").String()), "json_schema") {

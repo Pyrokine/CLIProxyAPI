@@ -2621,7 +2621,12 @@ func parseGeminiCLIStreamUsage(line []byte) (usage.Detail, bool) {
 func parseAntigravityUsage(data []byte) usage.Detail {
 	root := gjson.ParseBytes(data)
 	node := firstValidUsageObject(
-		root, geminiUsageTokenFieldsExist, "response.usageMetadata", "usageMetadata", "usage_metadata",
+		root,
+		geminiUsageTokenFieldsExist,
+		"response.usageMetadata",
+		"response.usage_metadata",
+		"usageMetadata",
+		"usage_metadata",
 	)
 	if !node.Exists() {
 		return usage.Detail{}
@@ -2714,7 +2719,7 @@ func stripUsageMetadataFromJSON(rawJSON []byte) ([]byte, bool) {
 	if !finishReason.Exists() {
 		finishReason = gjson.GetBytes(jsonBytes, "response.candidates.0.finishReason")
 	}
-	terminalReason := finishReason.Exists() && strings.TrimSpace(finishReason.String()) != ""
+	terminalReason := geminiTerminalFinish(finishReason)
 
 	usageMetadata := gjson.GetBytes(jsonBytes, "usageMetadata")
 	if !usageMetadata.Exists() {
@@ -2773,8 +2778,7 @@ func isStopChunkWithoutUsage(jsonBytes []byte) bool {
 	if !finishReason.Exists() {
 		finishReason = gjson.GetBytes(jsonBytes, "response.candidates.0.finishReason")
 	}
-	trimmed := strings.TrimSpace(finishReason.String())
-	if !finishReason.Exists() || trimmed == "" {
+	if !geminiTerminalFinish(finishReason) {
 		return false
 	}
 	return !hasUsageMetadata(jsonBytes)

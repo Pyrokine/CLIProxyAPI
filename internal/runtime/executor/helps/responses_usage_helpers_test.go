@@ -10,26 +10,7 @@ import (
 func TestEnsureResponsesUsageDetails_NonStreamJSON(t *testing.T) {
 	raw := []byte((`{"id":"resp_1","object":"response","status":"completed","usage":{"input_tokens":84,"` +
 		`output_tokens":16,"total_tokens":100}}`))
-	got := EnsureResponsesUsageDetails(raw)
-
-	if !gjson.GetBytes(got, "usage.output_tokens_details").Exists() {
-		t.Fatalf("expected usage.output_tokens_details to exist, got %s", string(got))
-	}
-	if gjson.GetBytes(got, "usage.output_tokens_details.reasoning_tokens").Int() != 0 {
-		t.Fatalf(
-			"expected usage.output_tokens_details.reasoning_tokens == 0, got %d",
-			gjson.GetBytes(got, "usage.output_tokens_details.reasoning_tokens").Int(),
-		)
-	}
-	if !gjson.GetBytes(got, "usage.input_tokens_details").Exists() {
-		t.Fatalf("expected usage.input_tokens_details to exist, got %s", string(got))
-	}
-	if gjson.GetBytes(got, "usage.input_tokens_details.cached_tokens").Int() != 0 {
-		t.Fatalf(
-			"expected usage.input_tokens_details.cached_tokens == 0, got %d",
-			gjson.GetBytes(got, "usage.input_tokens_details.cached_tokens").Int(),
-		)
-	}
+	assertNonStreamResponseUsageDefaults(t, raw)
 }
 
 func TestEnsureResponsesUsageDetails_NonStreamJSONWithDataSubstring(t *testing.T) {
@@ -37,6 +18,11 @@ func TestEnsureResponsesUsageDetails_NonStreamJSONWithDataSubstring(t *testing.T
 		`pe":"message","content":[{"type":"text","text":"data:image/png;base64,` +
 		`iVBORw0KGgoAAAANSUhEUg"}]}],"usage":{"input_tokens":84,"output_tokens"` +
 		`:16,"total_tokens":100}}`))
+	assertNonStreamResponseUsageDefaults(t, raw)
+}
+
+func assertNonStreamResponseUsageDefaults(t *testing.T, raw []byte) {
+	t.Helper()
 	got := EnsureResponsesUsageDetails(raw)
 
 	if !gjson.GetBytes(got, "usage.output_tokens_details").Exists() {

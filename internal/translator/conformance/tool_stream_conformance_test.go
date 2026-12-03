@@ -2530,7 +2530,9 @@ func TestResponsesToClaudePreservesSerialToolChoice(t *testing.T) {
 			"unavailable", tools + `,"parallel_tool_calls":false,"tool_choice":{"type":"function","name":"other"}`, "",
 			false,
 		},
-		{"none", tools + `,"parallel_tool_calls":false,"tool_choice":"none"`, "", false},
+		{"none", tools + `,"parallel_tool_calls":false,"tool_choice":"none"`, "none", false},
+		{"none object", tools + `,"parallel_tool_calls":false,"tool_choice":{"type":"none"}`, "none", false},
+		{"none without tools", `,"parallel_tool_calls":false,"tool_choice":"none"`, "", false},
 		{"no tools", `,"parallel_tool_calls":false`, "", false},
 		{"explicit parallel", tools + `,"parallel_tool_calls":true,"tool_choice":"auto"`, "auto", false},
 		{"unspecified parallel", tools, "", false},
@@ -2546,13 +2548,16 @@ func TestResponsesToClaudePreservesSerialToolChoice(t *testing.T) {
 					t.Fatal(err)
 				}
 				choice := gjson.GetBytes(out, "tool_choice")
-				if choice.Get("type").String() != tc.want ||
+				if choice.Exists() != (tc.want != "") || choice.Get("type").String() != tc.want ||
 					choice.Get("disable_parallel_tool_use").Exists() != tc.serial ||
 					choice.Get("disable_parallel_tool_use").Bool() != tc.serial {
 					t.Fatalf("expected choice %q with serial=%t: %s", tc.want, tc.serial, out)
 				}
 				if tc.want == "tool" && choice.Get("name").String() != "lookup" {
 					t.Fatalf("forced tool was changed: %s", out)
+				}
+				if tc.want == "none" && gjson.GetBytes(out, "tools.0.name").String() != "lookup" {
+					t.Fatalf("disabled tool declaration was lost: %s", out)
 				}
 			},
 		)

@@ -7,6 +7,16 @@ import (
 	"github.com/tidwall/gjson"
 )
 
+func TestEchoRequestFieldsPreservesDefaultsForNullAndWrongTypes(t *testing.T) {
+	input := gjson.Parse(`{"store":false,"top_p":0,"temperature":null,"reasoning":null,"max_output_tokens":"9"}`)
+	out := EchoRequestFields([]byte(`{"temperature":0.8,"max_output_tokens":32,"reasoning":{}}`), input, "")
+	if gjson.GetBytes(out, "store").Type != gjson.False || gjson.GetBytes(out, "top_p").Raw != "0" ||
+		gjson.GetBytes(out, "temperature").Raw != "0.8" || gjson.GetBytes(out, "max_output_tokens").Int() != 32 ||
+		!gjson.GetBytes(out, "reasoning").IsObject() {
+		t.Fatalf("unexpected response echo: %s", out)
+	}
+}
+
 func TestEchoRequestFieldsPreservesExactJSONNumbers(t *testing.T) {
 	request := gjson.Parse(
 		"{\"tools\":[{\n\"type\":\"function\",\"name\":\"lookup\",\"parameters" +
