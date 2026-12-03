@@ -73,6 +73,9 @@ func mutationFromContext(ctx context.Context) *mutationState {
 }
 
 func validMutationEffect(effect MutationEffect) bool {
+	if effect.Kind == configReplacedEffect {
+		return effect.Target == "configuration"
+	}
 	parts := strings.Split(effect.Kind, ".")
 	if len(parts) != 2 {
 		return false
@@ -157,6 +160,9 @@ func (state *mutationState) snapshotLocked() MutationResult {
 		return result
 	}
 	switch {
+	case slices.Contains(state.effects, MutationEffect{Kind: configReplacedEffect, Target: "configuration"}):
+		// A runtime acknowledgement cannot confirm directory durability.
+		result.Outcome = "partial"
 	case state.complete && result.ConfirmedEffect:
 		result.Outcome = "succeeded"
 	case (state.failed || state.rejected) && result.ConfirmedEffect:

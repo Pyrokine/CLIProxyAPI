@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Pyrokine/CLIProxyAPI/v6/internal/misc"
 	log "github.com/sirupsen/logrus"
 )
 
@@ -36,17 +37,8 @@ type OAuthServer struct {
 	config     ServerConfig
 }
 
-// OAuthResult contains the result of the OAuth callback.
-// It holds either the authorization code and state for successful authentication
-// or an error message if the authentication failed.
-type OAuthResult struct {
-	// Code is the authorization code received from the OAuth provider.
-	Code string
-	// State is the state parameter used to prevent CSRF attacks.
-	State string
-	// Error contains any error message if the OAuth flow failed.
-	Error string
-}
+// OAuthResult is the result of a browser or manual OAuth callback.
+type OAuthResult = misc.OAuthCallback
 
 // NewOAuthServer creates a new OAuth callback server with the given port and configuration.
 func NewOAuthServer(port int, cfg ServerConfig) *OAuthServer {
@@ -75,17 +67,17 @@ func (s *OAuthServer) Start() error {
 	mux.HandleFunc(s.config.CallbackPath, s.handleCallback)
 	mux.HandleFunc("/success", s.handleSuccess)
 
-	s.server = &http.Server{
+	server := &http.Server{
 		Addr:         fmt.Sprintf(":%d", s.port),
 		Handler:      mux,
 		ReadTimeout:  10 * time.Second,
 		WriteTimeout: 10 * time.Second,
 	}
-
+	s.server = server
 	s.running = true
 
 	go func() {
-		if err := s.server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		if err := server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			s.errorChan <- fmt.Errorf("server failed to start: %w", err)
 		}
 	}()
@@ -117,16 +109,9 @@ func (s *OAuthServer) Stop(ctx context.Context) error {
 	return err
 }
 
-// WaitForCallback waits for the OAuth callback with a timeout.
-func (s *OAuthServer) WaitForCallback(timeout time.Duration) (*OAuthResult, error) {
-	select {
-	case result := <-s.resultChan:
-		return result, nil
-	case err := <-s.errorChan:
-		return nil, err
-	case <-time.After(timeout):
-		return nil, fmt.Errorf("timeout waiting for OAuth callback")
-	}
+// WaitForCallback waits for an OAuth redirect or manual input until the login ends.
+func (s *OAuthServer) WaitForCallback(ctx context.Context, prompt func(string) (string, error)) (*OAuthResult, error) {
+	return misc.WaitForOAuthCallback(ctx, s.config.ProviderName, prompt, s.resultChan, s.errorChan)
 }
 
 // handleCallback handles the OAuth callback endpoint.

@@ -10,7 +10,10 @@ import (
 	log "github.com/sirupsen/logrus"
 )
 
-const oauthModelAliasesAttributeKey = "model_aliases"
+const (
+	oauthModelAliasesAttributeKey       = "model_aliases"
+	pluginOAuthModelAliasesAttributeKey = "plugin_model_aliases"
+)
 
 type modelAliasEntry interface {
 	GetName() string
@@ -144,9 +147,33 @@ func OAuthModelAliasesFromMetadata(metadata map[string]any) ([]config.OAuthModel
 	return clean, nil
 }
 
+// SavePluginOAuthModelAliasDefaults remembers the parser's aliases before a file override.
+func SavePluginOAuthModelAliasDefaults(auth *Auth) {
+	if auth == nil || auth.Attributes == nil {
+		return
+	}
+	if raw := auth.Attributes[oauthModelAliasesAttributeKey]; raw != "" {
+		auth.Attributes[pluginOAuthModelAliasesAttributeKey] = raw
+	} else {
+		delete(auth.Attributes, pluginOAuthModelAliasesAttributeKey)
+	}
+}
+
+// PluginOAuthModelAliasDefaults reads the parser aliases used after a file override is removed.
+func PluginOAuthModelAliasDefaults(auth *Auth) []config.OAuthModelAlias {
+	if auth == nil {
+		return nil
+	}
+	return decodeOAuthModelAliasesAttribute(auth.Attributes[pluginOAuthModelAliasesAttributeKey])
+}
+
 // OAuthModelAliasesFromAttributes reads the per-credential aliases for model publication.
 func OAuthModelAliasesFromAttributes(attributes map[string]string) []config.OAuthModelAlias {
-	raw := strings.TrimSpace(attributes[oauthModelAliasesAttributeKey])
+	return decodeOAuthModelAliasesAttribute(attributes[oauthModelAliasesAttributeKey])
+}
+
+func decodeOAuthModelAliasesAttribute(raw string) []config.OAuthModelAlias {
+	raw = strings.TrimSpace(raw)
 	if raw == "" {
 		return nil
 	}

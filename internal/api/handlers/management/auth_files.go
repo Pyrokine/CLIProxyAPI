@@ -785,7 +785,8 @@ func reconcileAuthFileCooldownState(
 		}
 		return false, status, statusMessage, time.Time{}
 	}
-	if hadCooldown && !activeModelCooldown || hadCooldown && hasModels && !allModelsBlocked {
+	if hadCooldown && (!activeModelCooldown || hasModels && !allModelsBlocked) ||
+		!activeModelCooldown && coreauth.IsOrphanedAuthUnavailable(auth, now) {
 		return false, coreauth.StatusActive, "", time.Time{}
 	}
 	if !nextRetry.After(now) {
@@ -2673,14 +2674,18 @@ func (h *Handler) PatchAuthFileStatus(c *gin.Context) {
 	}
 
 	expectedAuth := targetAuth.Clone()
-	// Update disabled state
 	targetAuth.Disabled = *req.Disabled
 	if *req.Disabled {
 		targetAuth.Status = coreauth.StatusDisabled
 		targetAuth.StatusMessage = "disabled via management API"
-	} else {
+	} else if expectedAuth.Disabled || expectedAuth.Status == coreauth.StatusDisabled {
 		targetAuth.Status = coreauth.StatusActive
 		targetAuth.StatusMessage = ""
+		if coreauth.IsOrphanedAuthUnavailable(targetAuth, time.Now()) {
+			targetAuth.Unavailable = false
+		}
+	} else if targetAuth.Status == "" {
+		targetAuth.Status = coreauth.StatusActive
 	}
 	targetAuth.UpdatedAt = time.Now()
 
@@ -3161,7 +3166,11 @@ func (h *Handler) PatchAuthFileFields(c *gin.Context) {
 			c.JSON(http.StatusBadRequest, gin.H{"error": errAliases.Error()})
 			return
 		}
-		if errAliases = coreauth.SetOAuthModelAliasesAttribute(targetAuth, aliases); errAliases != nil {
+		effectiveAliases := aliases
+		if len(effectiveAliases) == 0 {
+			effectiveAliases = coreauth.PluginOAuthModelAliasDefaults(targetAuth)
+		}
+		if errAliases = coreauth.SetOAuthModelAliasesAttribute(targetAuth, effectiveAliases); errAliases != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": errAliases.Error()})
 			return
 		}
@@ -3973,10 +3982,6 @@ func (h *Handler) RequestAnthropicToken(c *gin.Context) {
 		return
 	}
 
-	registerOAuthSessionForAuthDir(
-		state, "anthropic", oauthRequestNonce(c), flowCfg.AuthDir, c.Request.Context(),
-	)
-
 	forwarder, ok := h.setupOAuthForwarder(
 		c,
 		flowCfg,
@@ -3987,6 +3992,10 @@ func (h *Handler) RequestAnthropicToken(c *gin.Context) {
 	if !ok {
 		return
 	}
+
+	registerOAuthSessionForAuthDir(
+		state, "anthropic", oauthRequestNonce(c), flowCfg.AuthDir, c.Request.Context(),
+	)
 
 	go func() {
 		if forwarder != nil {
@@ -4418,14 +4427,14 @@ func (h *Handler) RequestCodexToken(c *gin.Context) {
 		return
 	}
 
-	registerOAuthSessionForAuthDir(
-		state, "codex", oauthRequestNonce(c), flowCfg.AuthDir, c.Request.Context(),
-	)
-
 	forwarder, ok := h.setupOAuthForwarder(c, flowCfg, "codex", codexCallbackPort, "/codex/callback")
 	if !ok {
 		return
 	}
+
+	registerOAuthSessionForAuthDir(
+		state, "codex", oauthRequestNonce(c), flowCfg.AuthDir, c.Request.Context(),
+	)
 
 	go func() {
 		if forwarder != nil {
@@ -4544,10 +4553,6 @@ func (h *Handler) RequestAntigravityToken(c *gin.Context) {
 	redirectURI := fmt.Sprintf("http://localhost:%d/oauth-callback", antigravity.CallbackPort)
 	authURL := authSvc.BuildAuthURL(state, redirectURI)
 
-	registerOAuthSessionForAuthDir(
-		state, "antigravity", oauthRequestNonce(c), flowCfg.AuthDir, c.Request.Context(),
-	)
-
 	forwarder, ok := h.setupOAuthForwarder(
 		c,
 		flowCfg,
@@ -4558,6 +4563,10 @@ func (h *Handler) RequestAntigravityToken(c *gin.Context) {
 	if !ok {
 		return
 	}
+
+	registerOAuthSessionForAuthDir(
+		state, "antigravity", oauthRequestNonce(c), flowCfg.AuthDir, c.Request.Context(),
+	)
 
 	go func() {
 		if forwarder != nil {
@@ -4916,14 +4925,14 @@ func (h *Handler) RequestIFlowToken(c *gin.Context) {
 	authSvc := iflowauth.NewAuth(flowCfg)
 	authURL, redirectURI := authSvc.AuthorizationURL(state, iflowauth.CallbackPort)
 
-	registerOAuthSessionForAuthDir(
-		state, "iflow", oauthRequestNonce(c), flowCfg.AuthDir, c.Request.Context(),
-	)
-
 	forwarder, ok := h.setupOAuthForwarder(c, flowCfg, "iflow", iflowauth.CallbackPort, "/iflow/callback")
 	if !ok {
 		return
 	}
+
+	registerOAuthSessionForAuthDir(
+		state, "iflow", oauthRequestNonce(c), flowCfg.AuthDir, c.Request.Context(),
+	)
 
 	go func() {
 		if forwarder != nil {

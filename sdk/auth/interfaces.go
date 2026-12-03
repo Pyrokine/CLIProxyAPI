@@ -19,7 +19,8 @@ type LoginOptions struct {
 	ProjectID    string
 	CallbackPort int
 	Metadata     map[string]string
-	Prompt       func(prompt string) (string, error)
+	// For browser login, Prompt may still be reading when the callback or cancellation completes.
+	Prompt func(prompt string) (string, error)
 	// ProxyURL overrides the configured proxy for this login and its saved credential.
 	ProxyURL string
 }

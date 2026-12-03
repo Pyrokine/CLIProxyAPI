@@ -1,11 +1,14 @@
 package misc
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"net/url"
 	"strings"
+	"time"
 )
 
 // GenerateRandomState generates a cryptographically secure random state parameter
@@ -35,16 +38,80 @@ type OAuthCallback struct {
 // AsyncPrompt runs an interactive prompt without blocking OAuth callback handling.
 func AsyncPrompt(prompt func(string) (string, error), message string) (<-chan string, <-chan error) {
 	input := make(chan string, 1)
-	errors := make(chan error, 1)
+	promptErrors := make(chan error, 1)
 	go func() {
 		value, err := prompt(message)
 		if err != nil {
-			errors <- err
+			promptErrors <- err
 			return
 		}
 		input <- value
 	}()
-	return input, errors
+	return input, promptErrors
+}
+
+// ErrOAuthCallbackTimeout indicates that neither callback source completed in time.
+var ErrOAuthCallbackTimeout = errors.New("timeout waiting for OAuth callback")
+
+// WaitForOAuthCallback waits for a browser redirect or a manually pasted callback URL.
+func WaitForOAuthCallback(
+	ctx context.Context,
+	provider string,
+	prompt func(string) (string, error),
+	results <-chan *OAuthCallback,
+	callbackErrors <-chan error,
+) (*OAuthCallback, error) {
+	timeout := time.NewTimer(5 * time.Minute)
+	defer timeout.Stop()
+	var promptDelay <-chan time.Time
+	if prompt != nil {
+		timer := time.NewTimer(15 * time.Second)
+		defer timer.Stop()
+		promptDelay = timer.C
+	}
+	var manualInput <-chan string
+	var manualErrors <-chan error
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-timeout.C:
+			return nil, ErrOAuthCallbackTimeout
+		case result := <-results:
+			return result, ctx.Err()
+		case err := <-callbackErrors:
+			return nil, err
+		case <-promptDelay:
+			promptDelay = nil
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case result := <-results:
+				return result, ctx.Err()
+			case err := <-callbackErrors:
+				return nil, err
+			default:
+			}
+			manualInput, manualErrors = AsyncPrompt(
+				prompt,
+				fmt.Sprintf("Paste the %s callback URL (or press Enter to keep waiting): ", provider),
+			)
+		case input := <-manualInput:
+			manualInput = nil
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			parsed, err := ParseOAuthCallback(input)
+			if parsed != nil || err != nil {
+				return parsed, err
+			}
+		case err := <-manualErrors:
+			return nil, err
+		}
+	}
 }
 
 // ParseOAuthCallback extracts OAuth parameters from a callback URL.

@@ -10,17 +10,14 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Pyrokine/CLIProxyAPI/v6/internal/misc"
 	log "github.com/sirupsen/logrus"
 )
 
 const errorRedirectURL = "https://iflow.cn/oauth/error"
 
 // OAuthResult captures the outcome of the local OAuth callback.
-type OAuthResult struct {
-	Code  string
-	State string
-	Error string
-}
+type OAuthResult = misc.OAuthCallback
 
 // OAuthServer provides a minimal HTTP server for handling the iFlow OAuth callback.
 type OAuthServer struct {
@@ -55,17 +52,17 @@ func (s *OAuthServer) Start() error {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/oauth2callback", s.handleCallback)
 
-	s.server = &http.Server{
+	server := &http.Server{
 		Addr:         fmt.Sprintf(":%d", s.port),
 		Handler:      mux,
 		ReadTimeout:  10 * time.Second,
 		WriteTimeout: 10 * time.Second,
 	}
-
+	s.server = server
 	s.running = true
 
 	go func() {
-		if err := s.server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		if err := server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			s.errChan <- err
 		}
 	}()
@@ -88,16 +85,9 @@ func (s *OAuthServer) Stop(ctx context.Context) error {
 	return s.server.Shutdown(ctx)
 }
 
-// WaitForCallback blocks until a callback result, server error, or timeout occurs.
-func (s *OAuthServer) WaitForCallback(timeout time.Duration) (*OAuthResult, error) {
-	select {
-	case res := <-s.result:
-		return res, nil
-	case err := <-s.errChan:
-		return nil, err
-	case <-time.After(timeout):
-		return nil, fmt.Errorf("timeout waiting for OAuth callback")
-	}
+// WaitForCallback waits for an OAuth redirect or manual input until the login ends.
+func (s *OAuthServer) WaitForCallback(ctx context.Context, prompt func(string) (string, error)) (*OAuthResult, error) {
+	return misc.WaitForOAuthCallback(ctx, "iFlow", prompt, s.result, s.errChan)
 }
 
 func (s *OAuthServer) handleCallback(w http.ResponseWriter, r *http.Request) {

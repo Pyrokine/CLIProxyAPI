@@ -48,6 +48,13 @@ func TestFetchGeminiQuotaPreservesUsageWhenCodeAssistIsInvalid(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if result.Enrich == nil || result.Completeness != quota.FetchComplete || result.PartialError != "" {
+		t.Fatalf("initial quota observation = %#v", result)
+	}
+	result, err = result.Enrich(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
 	if result.Completeness != quota.FetchPartial || result.PartialError != "gemini code assist returned invalid JSON" {
 		t.Fatalf("quota observation = %#v", result)
 	}
@@ -57,6 +64,46 @@ func TestFetchGeminiQuotaPreservesUsageWhenCodeAssistIsInvalid(t *testing.T) {
 	}
 	if string(payload["quota"]) != usage || payload["codeAssist"] != nil {
 		t.Fatalf("quota payload = %s", result.Data)
+	}
+}
+
+func TestGeminiQuotaPublishesBucketsBeforeOptionalCodeAssist(t *testing.T) {
+	const usage = `{"buckets":[{"remainingFraction":0.5}]}`
+	const details = `{"paidTier":{"id":"sample-tier"}}`
+	key := quota.EntryKey(quota.TypeGeminiCli, "gemini-fixture.json")
+	var beforeDetails *quota.Entry
+	var scheduler *quota.Scheduler
+	scheduler = quota.NewSchedulerWithResult(
+		quota.DefaultConfig(), func(ctx context.Context, entry *quota.Entry) (quota.FetchResult, error) {
+			return fetchGeminiQuotaResultContext(
+				ctx, func(_ context.Context, req quota.APICallRequest) (*quota.APICallResponse, error) {
+					switch req.URL {
+					case geminiQuotaURL:
+						return &quota.APICallResponse{StatusCode: http.StatusOK, Body: json.RawMessage(usage)}, nil
+					case geminiCodeAssistURL:
+						beforeDetails = scheduler.GetStatus().Credentials[key]
+						return &quota.APICallResponse{StatusCode: http.StatusOK, Body: json.RawMessage(details)}, nil
+					default:
+						return nil, errors.New("unexpected Gemini quota URL")
+					}
+				}, entry.AuthIndex,
+			)
+		},
+	)
+	scheduler.Register("gemini-fixture.json", quota.TypeGeminiCli, "gemini-fixture")
+	scheduler.RefreshNow([]string{"gemini-fixture.json"})
+	wantBefore := `{"quota":` + usage + `}`
+	if beforeDetails == nil || beforeDetails.Status != quota.StatusSuccess || string(beforeDetails.Data) != wantBefore {
+		t.Fatalf("buckets were not published before requesting details: %+v", beforeDetails)
+	}
+	afterDetails := scheduler.GetStatus().Credentials[key]
+	wantAfter := `{"codeAssist":` + details + `,"quota":` + usage + `}`
+	if afterDetails == nil || afterDetails.Status != quota.StatusSuccess || string(afterDetails.Data) != wantAfter {
+		t.Fatalf("optional details did not accompany the same buckets: %+v", afterDetails)
+	}
+	before, after := beforeDetails.ObservedAt, afterDetails.ObservedAt
+	if before == nil || after == nil || !before.Equal(*after) {
+		t.Fatal("optional details changed the original quota observation time")
 	}
 }
 

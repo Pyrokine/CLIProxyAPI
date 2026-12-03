@@ -12,6 +12,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/auth/gemini"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/config"
@@ -136,10 +137,10 @@ func DoLogin(cfg *config.Config, projectID string, options *LoginOptions) {
 			fmt.Printf("Which project ID would you like to use?\n")
 			fmt.Printf("  [1] Backend (recommended): %s\n", returnedProject)
 			fmt.Printf("  [2] Frontend: %s\n\n", requestedProject)
-			fmt.Printf("Enter choice [1]: ")
-
-			reader := bufio.NewReader(os.Stdin)
-			choice, _ := reader.ReadString('\n')
+			choice, errPrompt := promptFn("Enter choice [1]: ")
+			if errPrompt != nil {
+				log.WithError(errPrompt).Warn("Could not read project choice; using the backend project")
+			}
 			choice = strings.TrimSpace(choice)
 
 			if choice == "2" {
@@ -352,17 +353,42 @@ func resolveProjectSelections(selection string, projects []interfaces.GCPProject
 }
 
 func defaultProjectPrompt() func(string) (string, error) {
-	reader := bufio.NewReader(os.Stdin)
+	return projectPrompt(os.Stdin, os.Stdout)
+}
+
+func projectPrompt(input io.Reader, output io.Writer) func(string) (string, error) {
+	type pendingLine struct {
+		done chan struct{}
+		line string
+		err  error
+	}
+	reader := bufio.NewReader(input)
+	var mu sync.Mutex
+	var pending *pendingLine
 	return func(prompt string) (string, error) {
-		fmt.Print(prompt)
-		line, errRead := reader.ReadString('\n')
-		if errRead != nil {
-			if errors.Is(errRead, io.EOF) {
-				return strings.TrimSpace(line), nil
-			}
-			return "", errRead
+		mu.Lock()
+		_, _ = fmt.Fprint(output, prompt)
+		// A browser callback may finish while the terminal is still reading a line.
+		if read := pending; read != nil {
+			mu.Unlock()
+			<-read.done
+			return read.line, read.err
 		}
-		return strings.TrimSpace(line), nil
+		read := &pendingLine{done: make(chan struct{})}
+		pending = read
+		mu.Unlock()
+
+		line, err := reader.ReadString('\n')
+		if err != nil && !errors.Is(err, io.EOF) {
+			read.err = err
+		} else {
+			read.line = strings.TrimSpace(line)
+		}
+		mu.Lock()
+		pending = nil
+		close(read.done)
+		mu.Unlock()
+		return read.line, read.err
 	}
 }
 

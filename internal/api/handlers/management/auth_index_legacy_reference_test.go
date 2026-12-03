@@ -112,8 +112,9 @@ func TestManagementLegacyIndexCollisionsRequireExactIdentity(t *testing.T) {
 		t.Run(
 			name, func(t *testing.T) {
 				manager := coreauth.NewManager(nil, nil, nil)
-				var auths []*coreauth.Auth
-				for _, id := range []string{"first", "second"} {
+				ids := [...]string{"first", "second"}
+				var auths [len(ids)]*coreauth.Auth
+				for i, id := range ids {
 					baseURL, key := "https://synthetic.invalid/v1", "synthetic-key"
 					if delimiterCollision {
 						baseURL, key = "https://synthetic.invalid/v1+", "synthetic-key"
@@ -133,10 +134,8 @@ func TestManagementLegacyIndexCollisionsRequireExactIdentity(t *testing.T) {
 					if err != nil {
 						t.Fatal(err)
 					}
-					auths = append(auths, auth)
+					auths[i] = auth
 				}
-				// The loop appends both entries or stops the test.
-				//goland:noinspection GoNilness
 				if auths[0].Index == auths[1].Index {
 					t.Fatal("current indexes must preserve source and tuple boundaries")
 				}
@@ -166,10 +165,10 @@ func TestManagementLegacyIndexCollisionsRequireExactIdentity(t *testing.T) {
 						t.Fatalf("identity disambiguation: status=%d body=%s", rec.Code, rec.Body.String())
 					}
 				}
-				first, _ := manager.GetByID("first")
-				second, _ := manager.GetByID("second")
-				if !first.Disabled || second.Disabled || first.Index != auths[0].Index ||
-					second.Index != auths[1].Index {
+				first, firstFound := manager.GetByID("first")
+				second, secondFound := manager.GetByID("second")
+				if !firstFound || !secondFound || !first.Disabled || second.Disabled ||
+					first.Index != auths[0].Index || second.Index != auths[1].Index {
 					t.Fatalf("legacy reference changed the wrong identity: first=%+v second=%+v", first, second)
 				}
 				for _, auth := range auths {

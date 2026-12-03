@@ -39,9 +39,9 @@ func (*reentrantUpdateHook) OnResult(context.Context, Result) {}
 type blockingAuthStore struct {
 	mu      sync.Mutex
 	last    *Auth
-	block   bool
 	entered chan struct{}
 	release chan struct{}
+	block   bool
 	deletes atomic.Int32
 }
 

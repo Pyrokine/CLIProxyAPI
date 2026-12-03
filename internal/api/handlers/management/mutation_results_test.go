@@ -66,6 +66,10 @@ func TestMutationResultsUseConfirmedEffectsAndPreserveResponses(t *testing.T) {
 		{name: "validation rejection", status: 422, reject: true, outcome: "rejected"},
 		{name: "committed", status: 200, effect: "configuration.persisted", complete: true, outcome: "succeeded"},
 		{name: "partial failure", status: 503, effect: "configuration.persisted", fail: true, outcome: "partial"},
+		{
+			name: "directory sync failed", status: 200, effect: "configuration.replaced", complete: true,
+			outcome: "partial",
+		},
 		{name: "late validation", status: 409, effect: "configuration.persisted", reject: true, outcome: "partial"},
 		{name: "effect with unknown remainder", status: 200, effect: "configuration.persisted", outcome: "uncertain"},
 		{name: "queued asynchronous command", status: 202, effect: "task.queued", complete: true, outcome: "succeeded"},

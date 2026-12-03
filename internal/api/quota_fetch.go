@@ -390,37 +390,48 @@ func fetchGeminiQuotaResultContext(
 		return quota.FetchResult{}, fmt.Errorf("gemini quota returned status %d", quotaResp.StatusCode)
 	}
 
-	codeAssistResp, codeAssistErr := apiCall(
-		ctx,
-		quota.APICallRequest{
-			URL:       geminiCodeAssistURL,
-			Method:    "POST",
-			Header:    geminiHeaders,
-			AuthIndex: authIndex,
-			Data:      "{}",
-		},
-	)
-
-	payload := map[string]any{
-		"quota": quotaResp.Body,
-	}
-	partialError := ""
-	if codeAssistErr != nil {
-		partialError = "gemini code assist request failed"
-	} else if codeAssistResp == nil {
-		partialError = "gemini code assist returned empty response"
-	} else if codeAssistResp.StatusCode < 200 || codeAssistResp.StatusCode >= 300 {
-		partialError = fmt.Sprintf("gemini code assist returned status %d", codeAssistResp.StatusCode)
-	} else if !json.Valid(codeAssistResp.Body) {
-		partialError = "gemini code assist returned invalid JSON"
-	} else {
-		payload["codeAssist"] = codeAssistResp.Body
-	}
-	data, err := json.Marshal(payload)
+	data, err := json.Marshal(map[string]json.RawMessage{"quota": quotaResp.Body})
 	if err != nil {
 		return quota.FetchResult{}, err
 	}
-	return newQuotaFetchResult(data, "gemini_quota", observedAt, partialError), nil
+	result := newQuotaFetchResult(data, "gemini_quota", observedAt, "")
+	result.Enrich = func(ctx context.Context) (quota.FetchResult, error) {
+		detailsCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+		defer cancel()
+		codeAssistResp, codeAssistErr := apiCall(
+			detailsCtx, quota.APICallRequest{
+				URL:       geminiCodeAssistURL,
+				Method:    "POST",
+				Header:    geminiHeaders,
+				AuthIndex: authIndex,
+				Data:      "{}",
+			},
+		)
+		partialError := ""
+		switch {
+		case codeAssistErr != nil:
+			partialError = "gemini code assist request failed"
+		case codeAssistResp == nil:
+			partialError = "gemini code assist returned empty response"
+		case codeAssistResp.StatusCode < 200 || codeAssistResp.StatusCode >= 300:
+			partialError = fmt.Sprintf("gemini code assist returned status %d", codeAssistResp.StatusCode)
+		case !json.Valid(codeAssistResp.Body):
+			partialError = "gemini code assist returned invalid JSON"
+		default:
+			encoded, err := json.Marshal(
+				map[string]json.RawMessage{
+					"quota":      quotaResp.Body,
+					"codeAssist": codeAssistResp.Body,
+				},
+			)
+			if err != nil {
+				return quota.FetchResult{}, err
+			}
+			return newQuotaFetchResult(encoded, "gemini_quota", observedAt, ""), nil
+		}
+		return newQuotaFetchResult(data, "gemini_quota", observedAt, partialError), nil
+	}
+	return result, nil
 }
 
 func responseServerTimeOffsetMilliseconds(header map[string][]string, observedAt time.Time) (int64, bool) {
