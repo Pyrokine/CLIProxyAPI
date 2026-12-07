@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/runtime/executor/helps"
+	translatorcommon "github.com/Pyrokine/CLIProxyAPI/v6/internal/translator/common"
 	"github.com/Pyrokine/CLIProxyAPI/v6/sdk/pluginabi"
 	"github.com/Pyrokine/CLIProxyAPI/v6/sdk/pluginapi"
 	sdktranslator "github.com/Pyrokine/CLIProxyAPI/v6/sdk/translator"
@@ -25,18 +26,29 @@ func executorSSEStart(raw []byte, partial bool) bool {
 			return true
 		}
 	}
-	return false
+	line := raw
+	if end := bytes.IndexAny(raw, "\r\n"); end >= 0 {
+		line = raw[:end]
+	}
+	return len(line) > 0 && line[0] >= ' ' && len(line) < len(raw) &&
+		!bytes.ContainsAny(line, "{}[]\"") &&
+		(bytes.ContainsRune(line, ':') || bytes.Equal(line, []byte("data")) || bytes.Equal(
+			line, []byte("event"),
+		) || bytes.Equal(line, []byte("id")) || bytes.Equal(line, []byte("retry")))
 }
 
 func executorSSEData(raw []byte) ([]byte, bool) {
 	if !executorSSEStart(raw, false) {
 		return nil, false
 	}
+	raw = bytes.ReplaceAll(raw, []byte("\r\n"), []byte{'\n'})
+	raw = bytes.ReplaceAll(raw, []byte{'\r'}, []byte{'\n'})
 	var lines [][]byte
 	for line := range bytes.SplitSeq(raw, []byte{'\n'}) {
-		line = bytes.TrimSuffix(line, []byte{'\r'})
 		if data, ok := bytes.CutPrefix(line, []byte("data:")); ok {
 			lines = append(lines, bytes.TrimPrefix(data, []byte{' '}))
+		} else if bytes.Equal(line, []byte("data")) {
+			lines = append(lines, nil)
 		}
 	}
 	return bytes.Join(lines, []byte{'\n'}), true
@@ -49,6 +61,7 @@ func executorStreamTerminal(data []byte) bool {
 	record := gjson.ParseBytes(data)
 	switch record.Get("type").String() {
 	case "response.completed",
+		"response.done",
 		"response.failed",
 		"response.incomplete",
 		"response.cancelled",
@@ -57,7 +70,10 @@ func executorStreamTerminal(data []byte) bool {
 		"error":
 		return true
 	}
-	for _, field := range []string{"choices", "candidates"} {
+	if translatorcommon.GeminiTerminalFinish(record) != "" {
+		return true
+	}
+	for _, field := range []string{"choices"} {
 		items := record.Get(field).Array()
 		if len(items) == 0 {
 			continue
@@ -102,9 +118,15 @@ func executorStreamHasOutput(data []byte) bool {
 			return true
 		}
 	}
-	for _, candidate := range record.Get("candidates").Array() {
+	for _, candidate := range translatorcommon.GeminiField(
+		record, gjson.Result.IsArray, "response.candidates", "candidates",
+	).Array() {
 		for _, part := range candidate.Get("content.parts").Array() {
-			if part.Get("text").String() != "" || part.Get("functionCall").Exists() || part.Get("inlineData").Exists() {
+			if part.Get("text").String() != "" || part.Get("thoughtText").String() != "" ||
+				translatorcommon.GeminiFunctionCall(part).Get("name").String() != "" ||
+				translatorcommon.GeminiField(
+					part, gjson.Result.IsObject, "inlineData", "inline_data",
+				).Get("data").String() != "" {
 				return true
 			}
 		}
@@ -119,7 +141,7 @@ func deframeExecutorStream(
 	go func() {
 		defer close(out)
 		var pending []byte
-		var sawData, terminal bool
+		var sawData, terminal, skipLF, framing bool
 		scan, line := 0, 0
 		truncated := func(message string) {
 			if ctx.Err() == nil {
@@ -134,9 +156,13 @@ func deframeExecutorStream(
 			}
 		}
 		emit := func(payload []byte) bool {
-			if data, framed := executorSSEData(payload); framed && len(data) != 0 {
-				sawData = true
-				terminal = terminal || executorStreamTerminal(data)
+			if data, framed := executorSSEData(payload); framed {
+				payload = bytes.ReplaceAll(payload, []byte("\r\n"), []byte{'\n'})
+				payload = bytes.ReplaceAll(payload, []byte{'\r'}, []byte{'\n'})
+				if len(data) != 0 {
+					sawData = true
+					terminal = terminal || executorStreamTerminal(data)
+				}
 			}
 			return sendExecutorPluginStreamChunk(ctx, out, pluginapi.ExecutorStreamChunk{Payload: payload})
 		}
@@ -158,7 +184,7 @@ func deframeExecutorStream(
 						format == sdktranslator.FormatCodex ||
 						format == sdktranslator.FormatClaude
 					if len(pending) != 0 {
-						if !executorSSEStart(pending, false) || legacyDataLine(pending) {
+						if legacyDataLine(pending) {
 							if !emit(pending) {
 								return
 							}
@@ -175,24 +201,39 @@ func deframeExecutorStream(
 					return
 				}
 				payload := chunk.Payload
-				if len(pending) == 0 && !executorSSEStart(payload, true) {
+				if skipLF && len(payload) > 0 {
+					payload = bytes.TrimPrefix(payload, []byte{'\n'})
+					skipLF = false
+					if len(payload) == 0 {
+						continue
+					}
+				}
+				if !framing && len(pending) == 0 && !executorSSEStart(payload, true) {
 					if !emit(payload) {
 						return
 					}
 					continue
 				}
+				framing = true
 				for len(payload) > 0 {
 					n := min(len(payload), maxPluginSSEEventBytes-len(pending))
 					pending = append(pending, payload[:n]...)
 					payload = payload[n:]
 					for scan < len(pending) {
-						remaining := bytes.IndexByte(pending[scan:], '\n')
+						remaining := bytes.IndexAny(pending[scan:], "\r\n")
 						if remaining < 0 {
 							scan = len(pending)
 							break
 						}
 						end := scan + remaining
 						scan = end + 1
+						if pending[end] == '\r' {
+							if scan < len(pending) && pending[scan] == '\n' {
+								scan++
+							} else if scan == len(pending) {
+								skipLF = true
+							}
+						}
 						legacyBoundary := line == 0 && bytes.HasPrefix(
 							pending[scan:], []byte("data:"),
 						) && legacyDataLine(pending[:scan])

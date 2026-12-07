@@ -335,6 +335,48 @@ func TestHostSchedulerTerminalRejection(t *testing.T) {
 	}
 }
 
+func TestHostSchedulerRejectDetailsNormalization(t *testing.T) {
+	body := []byte(`{"error":{"code":"quota"}}`)
+	for _, test := range []struct {
+		name          string
+		response      pluginapi.SchedulerPickResponse
+		status, retry int
+		body          string
+	}{
+		{
+			"explicit", pluginapi.SchedulerPickResponse{
+				Handled: true, Reject: true, RejectHTTPStatus: 503, RejectRetryAfterSeconds: 12, RejectBody: body,
+			}, 503, 12, string(body),
+		},
+		{
+			"invalid", pluginapi.SchedulerPickResponse{
+				Handled: true, Reject: true, RejectHTTPStatus: 399, RejectRetryAfterSeconds: -1, RejectBody: []byte(`[]`),
+			}, 0, 0, "",
+		},
+		{
+			"selected", pluginapi.SchedulerPickResponse{
+				Handled: true, AuthID: "auth-a", RejectHTTPStatus: 429, RejectRetryAfterSeconds: 12, RejectBody: body,
+			}, 0, 0, "",
+		},
+	} {
+		t.Run(
+			test.name, func(t *testing.T) {
+				response, valid, reason := normalizeSchedulerResponse(test.response, schedulerRequest("auth-a"))
+				if !valid || reason != "" || response.RejectHTTPStatus != test.status ||
+					response.RejectRetryAfterSeconds != test.retry || string(response.RejectBody) != test.body {
+					t.Fatalf("normalized = %#v, %v, %q", response, valid, reason)
+				}
+				if len(response.RejectBody) > 0 {
+					response.RejectBody[0] = 'x'
+					if body[0] != '{' {
+						t.Fatal("normalized body aliases plugin memory")
+					}
+				}
+			},
+		)
+	}
+}
+
 func TestHostSchedulerAcrossPrioritiesOptIn(t *testing.T) {
 	scheduler := schedulerFunc(
 		func(context.Context, pluginapi.SchedulerPickRequest) (pluginapi.SchedulerPickResponse, error) {

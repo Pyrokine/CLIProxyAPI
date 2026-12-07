@@ -66,12 +66,32 @@ func TestLegacyStreamDeliveryProducerReferences(t *testing.T) {
 }
 
 func TestLegacyStreamDeliveryUntracked(t *testing.T) {
-	ctx := context.Background()
-	if usage.StreamDeliveryTracked(ctx) || usage.StreamDeliverySupported(ctx) {
-		t.Fatal("untracked context gained delivery ownership")
-	}
-	if err, tracked := usage.WaitStreamDelivery(ctx); err != nil || tracked {
-		t.Fatalf("untracked delivery result=%v tracked=%t", err, tracked)
+	for _, tc := range []struct {
+		name string
+		ctx  context.Context
+	}{
+		{name: "background", ctx: context.Background()},
+		{name: "nil"},
+	} {
+		t.Run(
+			tc.name, func(t *testing.T) {
+				if usage.StreamDeliveryTracked(tc.ctx) || usage.StreamDeliverySupported(tc.ctx) {
+					t.Fatal("untracked context gained delivery ownership")
+				}
+				if err, tracked := usage.WaitStreamDelivery(tc.ctx); err != nil || tracked {
+					t.Fatalf("untracked delivery result=%v tracked=%t", err, tracked)
+				}
+				release := usage.SupportStreamDelivery(tc.ctx)
+				if release == nil {
+					t.Fatal("untracked producer registration returned no release function")
+				}
+				release()
+				release()
+				if usage.StreamDeliverySupported(tc.ctx) {
+					t.Fatal("untracked producer registration retained support")
+				}
+			},
+		)
 	}
 }
 

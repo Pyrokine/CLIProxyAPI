@@ -542,7 +542,7 @@ func payloadModelCandidates(model, requestedModel string) []string {
 		if base != "" {
 			addCandidate(base)
 		}
-		if parsed.HasSuffix {
+		if parsed.HasSuffix || thinking.HasContext1MTag(requestedModel) {
 			addCandidate(requestedModel)
 		}
 	}

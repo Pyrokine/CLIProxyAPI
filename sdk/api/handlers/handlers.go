@@ -400,6 +400,18 @@ func BuildErrorResponseBodyWithError(status int, errText string, cause error) []
 		errText = http.StatusText(status)
 	}
 
+	var rejected interface {
+		IsSchedulerRejection() bool
+		ResponseBody() []byte
+	}
+	if errors.As(cause, &rejected) && rejected.IsSchedulerRejection() {
+		if body := rejected.ResponseBody(); len(body) > 0 {
+			var compact bytes.Buffer
+			if json.Compact(&compact, body) == nil {
+				return compact.Bytes()
+			}
+		}
+	}
 	terminal := coreauth.IsTerminalAuthError(cause)
 	if terminal {
 		errText = "Upstream credentials require reauthentication: [REDACTED]"
@@ -1593,6 +1605,91 @@ func prepareExecutorRequest(
 	return coreexecutor.Request{Model: normalizedModel, Payload: payload}
 }
 
+type executionTargetObserverContextKey struct{}
+
+// ExecutionTarget holds the dispatch inputs used by request-scoped pool probes.
+type ExecutionTarget struct {
+	ctx       context.Context
+	providers []string
+	model     string
+	opts      coreexecutor.Options
+}
+
+// WithExecutionTargetObserver observes the prepared dispatch without repeating routing or interceptors.
+func WithExecutionTargetObserver(ctx context.Context, observe func(ExecutionTarget)) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, executionTargetObserverContextKey{}, observe)
+}
+
+// UsesProvider reports whether a provider belongs to this dispatch target.
+func (target ExecutionTarget) UsesProvider(provider string) bool {
+	for _, current := range target.providers {
+		if strings.EqualFold(current, provider) {
+			return true
+		}
+	}
+	return false
+}
+
+// AnnotatePoolRetryAfter applies the Manager's retry timing to this execution target.
+func (target ExecutionTarget) AnnotatePoolRetryAfter(manager *coreauth.Manager, err error) error {
+	if target.ctx == nil || manager == nil {
+		return err
+	}
+	return manager.AnnotatePoolRetryAfter(target.ctx, target.opts, target.providers, target.model, err)
+}
+
+// ReplayPoolRetryAfter probes alternatives only for a known, replayable rejection.
+func (target ExecutionTarget) ReplayPoolRetryAfter(manager *coreauth.Manager, failedAuthID string, err error) error {
+	if target.ctx == nil || manager == nil || strings.TrimSpace(failedAuthID) == "" {
+		return err
+	}
+	var rejected coreexecutor.ExecutionDispositionError
+	if !errors.As(
+		err, &rejected,
+	) || rejected.ExecutionDisposition().Outcome != coreexecutor.ExecutionOutcomeRejectedBeforeProcessing {
+		return err
+	}
+	switch rejected.ExecutionDisposition().RetryDirective {
+	case coreexecutor.RetryDirectiveSameAuthAfterRefresh, coreexecutor.RetryDirectiveNextAuth,
+		coreexecutor.RetryDirectiveNextProvider, coreexecutor.RetryDirectiveRetryAfter:
+	default:
+		return err
+	}
+	opts := target.opts
+	opts.Metadata = maps.Clone(opts.Metadata)
+	delete(opts.Metadata, coreexecutor.PinnedAuthMetadataKey)
+	delete(opts.Metadata, coreexecutor.PinSelectedAuthMetadataKey)
+	return manager.AnnotatePoolRetryAfter(target.ctx, opts, target.providers, target.model, err, failedAuthID)
+}
+
+func observeExecutionTarget(
+	ctx context.Context,
+	providers []string,
+	req coreexecutor.Request,
+	opts coreexecutor.Options,
+) {
+	observe, _ := ctx.Value(executionTargetObserverContextKey{}).(func(ExecutionTarget))
+	if observe == nil {
+		return
+	}
+	opts.Headers = cloneHeader(opts.Headers)
+	opts.Query = cloneURLValues(opts.Query)
+	opts.OriginalRequest = cloneBytes(opts.OriginalRequest)
+	opts.Metadata = pluginExecutionMetadata(opts.Metadata)
+	opts.RequestAfterAuthInterceptor = nil
+	opts.WebSocketResponseObserver = nil
+	opts.ExecutionLifecycle = nil
+	// Background pool probes use copied request inputs rather than the live Gin context.
+	observe(
+		ExecutionTarget{
+			ctx: util.WithGinContext(ctx, struct{}{}), providers: slices.Clone(providers), model: req.Model, opts: opts,
+		},
+	)
+}
+
 func (h *BaseAPIHandler) prepareExecutionDispatch(
 	ctx context.Context,
 	handlerType, modelName string,
@@ -1863,6 +1960,7 @@ func (h *BaseAPIHandler) executeStreamChunksWithAuthManager(
 		close(errChan)
 		return nil, nil, errChan
 	}
+	observeExecutionTarget(ctx, providers, req, opts)
 	streamResult, err := h.AuthManager.ExecuteStream(ctx, providers, req, opts)
 	if err != nil {
 		err = imageCredentialSelectionError(err, opts)
@@ -2048,11 +2146,16 @@ func (h *BaseAPIHandler) executeStreamChunksWithAuthManager(
 			deliveryFailureMu.Unlock()
 		}
 		trackAcknowledgement := func(acknowledge func(error)) func(error) {
+			var once sync.Once
 			return func(err error) {
-				recordDeliveryFailure(err)
-				if acknowledge != nil {
-					acknowledge(err)
-				}
+				once.Do(
+					func() {
+						recordDeliveryFailure(err)
+						if acknowledge != nil {
+							acknowledge(err)
+						}
+					},
+				)
 			}
 		}
 		completeCancellation := func() {
@@ -2288,6 +2391,10 @@ func (h *BaseAPIHandler) executeStreamChunksWithAuthManager(
 					} else {
 						chunkIndex++
 					}
+					var historyPayload []byte
+					if streamInterceptorsActive {
+						historyPayload = cloneBytes(payload)
+					}
 					sentPayload = true
 					streamHeadersCommitted = true
 					if okSendData := sendData(
@@ -2300,7 +2407,7 @@ func (h *BaseAPIHandler) executeStreamChunksWithAuthManager(
 						return
 					}
 					if streamInterceptorsActive {
-						historyChunks = appendStreamInterceptorHistory(historyChunks, payload)
+						historyChunks = appendStreamInterceptorHistory(historyChunks, historyPayload)
 					}
 				} else if chunk.Acknowledge != nil {
 					chunk.Acknowledge(nil)
@@ -3285,8 +3392,10 @@ func (h *BaseAPIHandler) WriteErrorResponseWithError(c *gin.Context, msg *ErrorM
 				}
 			}
 		}
-		if retryAfter := coreauth.SafeResponseHeaders(msg.Error).Get("Retry-After"); retryAfter != "" {
-			c.Writer.Header().Set("Retry-After", retryAfter)
+		if headers := coreauth.SafeResponseHeaders(msg.Error); headers != nil {
+			c.Writer.Header().Del("Retry-After")
+			c.Writer.Header().Del("Retry-After-Ms")
+			WriteUpstreamHeaders(c.Writer.Header(), headers)
 		}
 	}
 
@@ -3338,8 +3447,10 @@ func (h *BaseAPIHandler) writeDirectErrorResponse(c *gin.Context, status int, ms
 		WriteUpstreamHeaders(c.Writer.Header(), FilterUpstreamHeaders(msg.Addon))
 	}
 	if !c.Writer.Written() {
-		if retryAfter := coreauth.SafeResponseHeaders(msg.Error).Get("Retry-After"); retryAfter != "" {
-			c.Writer.Header().Set("Retry-After", retryAfter)
+		if headers := coreauth.SafeResponseHeaders(msg.Error); headers != nil {
+			c.Writer.Header().Del("Retry-After")
+			c.Writer.Header().Del("Retry-After-Ms")
+			WriteUpstreamHeaders(c.Writer.Header(), headers)
 		}
 	}
 	body := cloneBytes(msg.Body)

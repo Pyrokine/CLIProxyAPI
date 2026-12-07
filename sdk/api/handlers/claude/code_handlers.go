@@ -1019,7 +1019,7 @@ func (h *CodeAPIHandler) toClaudeError(msg *handlers.ErrorMessage) claudeErrorRe
 				if seconds <= (1<<63-1)/int64(time.Second) {
 					delay = (time.Duration(seconds) * time.Second).String()
 				}
-				message += " (reset after " + delay + ")"
+				message += " (retry after " + delay + ")"
 			}
 		}
 	}

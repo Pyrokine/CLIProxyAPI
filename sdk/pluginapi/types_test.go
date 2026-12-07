@@ -567,6 +567,43 @@ func TestSchedulerPickResponseAcceptsLegacyAndSnakeCase(t *testing.T) {
 	}
 }
 
+func TestSchedulerRejectDetailsJSON(t *testing.T) {
+	for _, raw := range []string{
+		`{"Handled":true,"Reject":true,"RejectHTTPStatus":429,"RejectRetryAfterSeconds":17,"RejectBody": { "error": {"code":"quota","resets_at":9007199254740993} }}`,
+		`{"handled":true,"reject":true,"reject_http_status":429,"reject_retry_after_seconds":17,"reject_body": { "error": {"code":"quota","resets_at":9007199254740993} }}`,
+	} {
+		var response SchedulerPickResponse
+		if err := json.Unmarshal([]byte(raw), &response); err != nil {
+			t.Fatal(err)
+		}
+		if response.RejectHTTPStatus != 429 || response.RejectRetryAfterSeconds != 17 ||
+			string(response.RejectBody) != `{"error":{"code":"quota","resets_at":9007199254740993}}` {
+			t.Fatalf("reject details = %#v", response)
+		}
+		encoded, err := json.Marshal(response)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var decoded SchedulerPickResponse
+		if err := json.Unmarshal(encoded, &decoded); err != nil || !reflect.DeepEqual(response, decoded) {
+			t.Fatalf("round trip = %#v, %v", decoded, err)
+		}
+		if err := json.Unmarshal([]byte(`{}`), &decoded); err != nil || !reflect.DeepEqual(response, decoded) {
+			t.Fatalf("omitted details = %#v, %v", decoded, err)
+		}
+		for _, clear := range []string{
+			`{"RejectHTTPStatus":0,"RejectRetryAfterSeconds":0,"RejectBody":null}`,
+			`{"reject_http_status":null,"reject_retry_after_seconds":null,"reject_body":[]}`,
+		} {
+			decoded = response
+			if err := json.Unmarshal([]byte(clear), &decoded); err != nil || decoded.RejectHTTPStatus != 0 ||
+				decoded.RejectRetryAfterSeconds != 0 || decoded.RejectBody != nil || !decoded.Reject {
+				t.Fatalf("cleared details = %#v, %v", decoded, err)
+			}
+		}
+	}
+}
+
 func TestQuotaPayloadAcceptsCamelAndSnakeCase(t *testing.T) {
 	for _, testCase := range []struct {
 		name string

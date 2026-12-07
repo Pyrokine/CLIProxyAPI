@@ -145,6 +145,69 @@ func TestPendingRequestReceivesBufferedTerminalMessageAfterSessionClose(t *testi
 	}
 }
 
+func TestPendingCancellationKeepsAcceptedTerminalAndOriginalFailure(t *testing.T) {
+	for _, terminal := range []bool{false, true} {
+		ctx, cancel := context.WithCancel(t.Context())
+		pending := newPendingRequest(ctx, make(chan struct{}))
+		if err := pending.deliver(
+			message{
+				Type: MessageTypeStreamChunk, Payload: map[string]any{"data": "accepted"},
+			},
+		); err != nil {
+			t.Fatal(err)
+		}
+		failure := errors.New("synthetic failure accepted before cancellation")
+		if terminal {
+			if err := pending.deliver(
+				message{
+					Type: MessageTypeHTTPResp, Payload: map[string]any{"body": "terminal usage"},
+				},
+			); err != nil {
+				t.Fatal(err)
+			}
+		} else {
+			pending.fail(failure)
+		}
+		cancel()
+		first, err := pending.receive()
+		if err != nil || first.Payload["data"] != "accepted" {
+			t.Fatalf("accepted chunk=%+v err=%v", first, err)
+		}
+		last, err := pending.receive()
+		if terminal {
+			if err != nil || last.Type != MessageTypeHTTPResp || last.Payload["body"] != "terminal usage" {
+				t.Fatalf("terminal=%+v err=%v", last, err)
+			}
+		} else if !errors.Is(err, failure) || !errors.Is(err, context.Canceled) {
+			t.Fatalf("failure identity was lost: %v", err)
+		}
+	}
+}
+
+func TestPendingCancellationDrainsAcceptedChunksBeforeError(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	pending := newPendingRequest(ctx, make(chan struct{}))
+	for index := range pendingMessageBuffer {
+		if err := pending.deliver(
+			message{
+				ID: "accepted", Type: MessageTypeStreamChunk, Payload: map[string]any{"data": index},
+			},
+		); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cancel()
+	for index := range pendingMessageBuffer {
+		msg, err := pending.receive()
+		if err != nil || msg.Payload["data"] != index {
+			t.Fatalf("accepted chunk %d = %+v, %v", index, msg, err)
+		}
+	}
+	if _, err := pending.receive(); !errors.Is(err, context.Canceled) {
+		t.Fatalf("terminal error = %v", err)
+	}
+}
+
 func TestSessionDispatchDeliversTerminalAfterRegularBufferIsFull(t *testing.T) {
 	s := &session{closed: make(chan struct{})}
 	req := newPendingRequest(context.Background(), s.closed)

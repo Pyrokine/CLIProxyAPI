@@ -2735,6 +2735,7 @@ func (a *executorAdapter) Execute(
 		prepared.outputFormat.String(),
 		pluginResp.Payload,
 	)
+	reporter.ObserveResponse(pluginResp.Payload)
 	var param any
 	payload := a.translateExecutorResponse(ctx, prepared, pluginResp.Payload, false, &param)
 	if errTranslate := sdktranslator.ResponseTranslationError(&param); errTranslate != nil {
@@ -2882,6 +2883,12 @@ func (a *executorAdapter) observeAndTranslateExecutorStream(
 					if len(bytes.TrimSpace(data)) > 0 {
 						internallogging.MarkFirstResponseByte(ctx)
 						usage.ObserveLine(data)
+						reporter.ObserveResponse(data)
+						if executorStreamTerminal(data) && !deliveredPluginTerminal(data) {
+							streamErr = coreauth.NewRequestScopedError(
+								"plugin response did not complete successfully", http.StatusBadGateway,
+							)
+						}
 						if internallogging.GetFirstResponseTokenAt(ctx).IsZero() && executorStreamHasOutput(data) {
 							internallogging.MarkFirstResponseToken(ctx)
 						}
@@ -2899,7 +2906,9 @@ func (a *executorAdapter) observeAndTranslateExecutorStream(
 		}
 	}()
 
-	mapped := mapExecutorStreamChunks(ctx, a.translateExecutorStreamChunks(ctx, prepared, observed))
+	mapped := mapExecutorStreamChunks(
+		observationCtx, a.translateExecutorStreamChunks(observationCtx, prepared, observed),
+	)
 	out := make(chan coreexecutor.StreamChunk)
 	deliveryAware := coreexecutor.StreamDeliveryAcknowledgement(ctx)
 	legacyDelivery := !deliveryAware && coreusage.StreamDeliveryTracked(ctx)
@@ -2908,12 +2917,42 @@ func (a *executorAdapter) observeAndTranslateExecutorStream(
 		stopDelivery = coreusage.SupportStreamDelivery(ctx)
 	}
 	go func() {
-		defer stopDelivery()
 		closeOutput := sync.OnceFunc(func() { close(out) })
 		defer closeOutput()
 		var hasPayload, terminalDelivered bool
 		var mappedErr error
+		var terminalWait <-chan time.Time
+		var terminalTimer *time.Timer
 		defer func() {
+			if terminalTimer != nil {
+				terminalTimer.Stop()
+			}
+			stopDelivery()
+			var legacyErr error
+			if legacyDelivery {
+				closeOutput()
+				legacyErr, _ = coreusage.WaitStreamDelivery(ctx)
+				cancelStream()
+				if mappedErr == nil && legacyErr == nil && ctx.Err() == nil {
+					timer := time.NewTimer(time.Second)
+				drain:
+					for {
+						select {
+						case chunk, ok := <-mapped:
+							if !ok {
+								break drain
+							}
+							if chunk.Err != nil {
+								mappedErr = chunk.Err
+							}
+						case <-timer.C:
+							mappedErr = errors.New("plugin stream did not stop after its delivery receipt")
+							break drain
+						}
+					}
+					timer.Stop()
+				}
+			}
 			cancelObservation()
 			cancelStream()
 			<-observedDone
@@ -2928,13 +2967,15 @@ func (a *executorAdapter) observeAndTranslateExecutorStream(
 				finalErr = context.Cause(ctx)
 			}
 			if legacyDelivery {
-				closeOutput()
-				if err, _ := coreusage.WaitStreamDelivery(ctx); finalErr == nil ||
-					errors.Is(finalErr, context.Canceled) {
-					finalErr = err
+				if finalErr == nil || pluginStreamCancellation(finalErr) {
+					finalErr = legacyErr
 				}
-			} else if !deliveryAware && terminalDelivered && errors.Is(finalErr, context.Canceled) {
+			} else if terminalDelivered && pluginStreamCancellation(finalErr) {
 				finalErr = nil
+			}
+			publishCtx := ctx
+			if (deliveryAware && terminalDelivered) || (legacyDelivery && legacyErr == nil) {
+				publishCtx = context.WithoutCancel(ctx)
 			}
 			detail, found := usage.Detail()
 			switch {
@@ -2947,9 +2988,9 @@ func (a *executorAdapter) observeAndTranslateExecutorStream(
 					fmt.Errorf("plugin executor %s stream closed before first payload", a.Identifier()),
 				)
 			case found:
-				reporter.Publish(ctx, detail)
+				reporter.Publish(publishCtx, detail)
 			default:
-				reporter.EnsurePublished(ctx)
+				reporter.EnsurePublished(publishCtx)
 			}
 		}()
 
@@ -2957,28 +2998,91 @@ func (a *executorAdapter) observeAndTranslateExecutorStream(
 			select {
 			case <-ctx.Done():
 				return
+			case <-terminalWait:
+				mappedErr = errors.New("plugin stream did not stop after its delivery receipt")
+				select {
+				case out <- coreexecutor.StreamChunk{Err: mappedErr}:
+				case <-ctx.Done():
+				}
+				return
 			case chunk, ok := <-mapped:
 				if !ok {
 					return
 				}
 				mappedErr = chunk.Err
 				hasChunkPayload := len(chunk.Payload) > 0
-				terminal := !legacyDelivery && !deliveryAware && !terminalDelivered &&
-					hasChunkPayload && chunk.Err == nil && deliveredPluginTerminal(chunk.Payload)
+				terminal := !terminalDelivered && hasChunkPayload && chunk.Err == nil && deliveredPluginTerminal(chunk.Payload)
+				var delivered chan error
+				if deliveryAware && terminal {
+					delivered = make(chan error, 1)
+					original := chunk.Acknowledge
+					var once sync.Once
+					chunk.Acknowledge = func(err error) {
+						once.Do(
+							func() {
+								if original != nil {
+									original(err)
+								}
+								delivered <- err
+							},
+						)
+					}
+				}
+				if mappedErr != nil {
+					stopDelivery()
+				}
 				select {
 				case out <- chunk:
 					hasPayload = hasPayload || hasChunkPayload
-					terminalDelivered = terminalDelivered || terminal
 				case <-ctx.Done():
 					return
 				}
-				if mappedErr != nil {
+				if delivered != nil {
+					select {
+					case mappedErr = <-delivered:
+					case <-ctx.Done():
+						chunk.Acknowledge(ctx.Err())
+						mappedErr = <-delivered
+					}
+					terminalDelivered = mappedErr == nil
+					if !terminalDelivered {
+						return
+					}
+					cancelStream()
+					terminalTimer = time.NewTimer(time.Second)
+					terminalWait = terminalTimer.C
+					continue
+				}
+				terminalDelivered = terminalDelivered || (!legacyDelivery && terminal)
+				if terminal && legacyDelivery || mappedErr != nil {
 					return
 				}
 			}
 		}
 	}()
 	return out
+}
+
+func pluginStreamCancellation(err error) bool {
+	if err == context.Canceled {
+		return true
+	}
+	if joined, ok := err.(interface{ Unwrap() []error }); ok {
+		causes := joined.Unwrap()
+		if len(causes) == 0 {
+			return false
+		}
+		for _, cause := range causes {
+			if !pluginStreamCancellation(cause) {
+				return false
+			}
+		}
+		return true
+	}
+	if cause := errors.Unwrap(err); cause != nil {
+		return pluginStreamCancellation(cause)
+	}
+	return false
 }
 
 func deliveredPluginTerminal(payload []byte) bool {

@@ -115,11 +115,7 @@ func responseModelEvent(payload []byte, provider string) (string, bool) {
 		if model.Type != gjson.String {
 			model = gjson.GetBytes(data, "model")
 		}
-		finish := gjson.GetBytes(data, "candidates.0.finishReason")
-		if !finish.Exists() {
-			finish = gjson.GetBytes(data, "response.candidates.0.finishReason")
-		}
-		terminal = geminiTerminalFinish(finish)
+		terminal = translatorcommon.GeminiTerminalFinish(gjson.ParseBytes(data)) != ""
 		if !terminal {
 			terminal = isInteractionsModelTerminal(data, kind)
 		}
@@ -138,9 +134,9 @@ func responseModelEvent(payload []byte, provider string) (string, bool) {
 			model = gjson.GetBytes(data, "model")
 		}
 		terminal = kind == "response.completed" || kind == "response.incomplete" || kind == "response.done" ||
-			isInteractionsModelTerminal(
-				data, kind,
-			)
+			translatorcommon.GeminiTerminalFinish(gjson.ParseBytes(data)) != "" || isInteractionsModelTerminal(
+			data, kind,
+		)
 		status := gjson.GetBytes(data, "status").String()
 		if gjson.GetBytes(data, "object").String() == "chat.completion" ||
 			gjson.GetBytes(data, "choices.0.finish_reason").String() != "" ||

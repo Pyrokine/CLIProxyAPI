@@ -45,6 +45,81 @@ func registerTestUsagePlugin(t *testing.T, plugin usage.Plugin) {
 	)
 }
 
+func TestGeminiUsageAliasesReachRuntimeAccounting(t *testing.T) {
+	payload := []byte(`{"usageMetadata":null,"usage_metadata":{"prompt_token_count":7,"candidates_token_count":3,"total_token_count":10,"cached_content_token_count":2,"promptTokensDetails":[{"modality":"TEXT","tokenCount":7}],"cacheTokensDetails":[{"modality":"TEXT","tokenCount":2}]}}`)
+	for name, parse := range map[string]func([]byte) usage.Detail{
+		"gemini": parseGeminiUsage, "cli": parseGeminiCLIUsage, "antigravity": parseAntigravityUsage,
+	} {
+		t.Run(
+			name, func(t *testing.T) {
+				detail := parse(payload)
+				if detail.InputTokens != 7 || detail.OutputTokens != 3 || detail.TotalTokens != 10 || detail.CacheReadTokens != 2 || !detail.CacheReadReported || detail.CacheWriteReported == nil || *detail.CacheWriteReported || detail.BillingMetadata == nil || detail.BillingMetadata.ContextInputTokens == nil || *detail.BillingMetadata.ContextInputTokens != 7 || len(detail.BillingMetadata.Modalities) != 2 {
+					t.Fatalf("usage=%+v billing=%+v", detail, detail.BillingMetadata)
+				}
+			},
+		)
+	}
+	for _, test := range []struct {
+		body  string
+		input int64
+	}{
+		{`{"promptTokenCount":0,"prompt_token_count":7,"totalTokenCount":0}`, 0},
+		{`{"promptTokenCount":null,"prompt_token_count":7}`, 7},
+		{`{"promptTokenCount":1.5,"prompt_token_count":7}`, 7},
+		{`{"prompt_token_count":1.5,"candidates_token_count":3}`, 0},
+		{`{"prompt_token_count":"7","candidates_token_count":3}`, 0},
+	} {
+		if detail := parseGeminiUsage([]byte(`{"usage_metadata":` + test.body + `}`)); detail.InputTokens != test.input {
+			t.Fatalf("body=%s detail=%+v", test.body, detail)
+		}
+	}
+	var buffer streamUsageBuffer
+	buffer.observeGeminiStream([]byte(`data: {"usage_metadata":{"prompt_token_count":7,"cached_content_token_count":2}}`))
+	buffer.observeGeminiStream([]byte(`data: {"response":{"usage_metadata":{"candidates_token_count":3,"total_token_count":10}}}`))
+	detail, _ := buffer.detailValue()
+	if detail.InputTokens != 7 || detail.OutputTokens != 3 || detail.TotalTokens != 10 || detail.CacheReadTokens != 2 || !detail.CacheReadReported || detail.BillingMetadata == nil || detail.BillingMetadata.ContextInputTokens == nil || *detail.BillingMetadata.ContextInputTokens != 7 {
+		t.Fatalf("partial aliases detail=%+v", detail)
+	}
+	buffer.observeGeminiStream([]byte(`data: {"usage_metadata":{"prompt_token_count":0,"candidates_token_count":0,"total_token_count":0}}`))
+	if zero, _ := buffer.detailValue(); zero.InputTokens != 7 || zero.OutputTokens != 3 || zero.TotalTokens != 10 {
+		t.Fatalf("zero placeholder replaced received usage: %+v", zero)
+	}
+}
+
+func TestGeminiUsageTerminalAcrossCandidatesAndWireSpellings(t *testing.T) {
+	for _, wrapped := range []bool{false, true} {
+		for _, spelling := range []string{"finishReason", "finish_reason"} {
+			for _, reason := range []string{
+				"STOP", "MAX_TOKENS", "CONTINUATION", "UNSPECIFIED", "FINISH_REASON_UNSPECIFIED",
+			} {
+				body := `{"modelVersion":"served-model","candidates":[{}, {"` + spelling + `":"` + reason + `"}],"usageMetadata":{"totalTokenCount":10}}`
+				if wrapped {
+					body = `{"response":` + body + `}`
+				}
+				terminal := reason == "STOP" || reason == "MAX_TOKENS"
+				filtered, changed := stripUsageMetadataFromJSON([]byte(body))
+				if changed == terminal || hasUsageMetadata(filtered) != terminal {
+					t.Fatalf("body=%s filtered=%s changed=%t", body, filtered, changed)
+				}
+				withoutUsage := strings.Replace(body, `,"usageMetadata":{"totalTokenCount":10}`, "", 1)
+				if isStopChunkWithoutUsage([]byte(withoutUsage)) != terminal {
+					t.Fatalf("stop classification: %s", withoutUsage)
+				}
+				model, final := responseModelEvent([]byte(body), "antigravity")
+				if model != "served-model" || final != terminal {
+					t.Fatalf("response model=%q final=%t: %s", model, final, body)
+				}
+			}
+		}
+	}
+	trace := `data: {"traceId":"terminal-test-tail","candidates":[{}, {"finish_reason":"STOP"}]}` + "\n\n"
+	filterSSEUsageMetadata([]byte(trace))
+	tail := []byte(`data: {"traceId":"terminal-test-tail","usageMetadata":{"totalTokenCount":10}}`)
+	if got := filterSSEUsageMetadata(tail); !bytes.Equal(got, tail) {
+		t.Fatalf("usage tail changed: %s", got)
+	}
+}
+
 func TestResponseTimingStartsAtBodyChunk(t *testing.T) {
 	ctx := logging.WithResponseTimingHolder(context.Background())
 	recordAPIResponseMetadata(ctx, nil, http.StatusOK, http.Header{"X-Test": []string{"1"}})

@@ -362,17 +362,30 @@ func receiveInitialModelExecutionChunk(
 ) ([]ModelExecutionChunk, <-chan []byte, <-chan *ErrorMessage, *ErrorMessage) {
 	var done <-chan struct{}
 	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, dataChan, errChan, executionErrorMessage(err)
+		}
 		done = ctx.Done()
 	}
 	for dataChan != nil || errChan != nil {
 		select {
 		case payload, ok := <-dataChan:
+			if ctx != nil {
+				if err := ctx.Err(); err != nil {
+					return nil, dataChan, errChan, executionErrorMessage(err)
+				}
+			}
 			if !ok {
 				dataChan = nil
 				continue
 			}
 			return []ModelExecutionChunk{{Payload: cloneBytes(payload)}}, dataChan, errChan, nil
 		case errMsg, ok := <-errChan:
+			if ctx != nil {
+				if err := ctx.Err(); err != nil {
+					return nil, dataChan, errChan, executionErrorMessage(err)
+				}
+			}
 			if !ok {
 				errChan = nil
 				continue
@@ -381,7 +394,12 @@ func receiveInitialModelExecutionChunk(
 				return nil, dataChan, errChan, errMsg
 			}
 		case <-done:
-			return nil, dataChan, errChan, nil
+			return nil, dataChan, errChan, executionErrorMessage(ctx.Err())
+		}
+	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, dataChan, errChan, executionErrorMessage(err)
 		}
 	}
 	return nil, dataChan, errChan, nil

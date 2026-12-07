@@ -1327,6 +1327,10 @@ func queryToLowerMap(query url.Values) map[string]string {
 	}
 	out := make(map[string]string, len(query))
 	for key, values := range query {
+		if key == "client_version" {
+			out[key] = query.Get(key)
+			continue
+		}
 		k := strings.ToLower(strings.TrimSpace(key))
 		if k == "" {
 			continue

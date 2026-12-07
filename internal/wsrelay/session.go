@@ -126,13 +126,20 @@ func (pr *pendingRequest) receive() (message, error) {
 	if pr == nil {
 		return message{}, errClosed
 	}
-	if err := pr.ctx.Err(); err != nil {
-		return message{}, err
-	}
 	select {
 	case msg := <-pr.ch:
 		return msg, nil
 	default:
+	}
+	if err := pr.ctx.Err(); err != nil {
+		select {
+		case terminal := <-pr.terminal:
+			return terminal, nil
+		case failure := <-pr.failed:
+			return message{}, errors.Join(failure, err)
+		default:
+			return message{}, err
+		}
 	}
 	var terminal message
 	select {
@@ -140,9 +147,15 @@ func (pr *pendingRequest) receive() (message, error) {
 		return msg, nil
 	case terminal = <-pr.terminal:
 	case err := <-pr.failed:
-		return message{}, err
+		select {
+		case msg := <-pr.ch:
+			pr.fail(err)
+			return msg, nil
+		default:
+			return message{}, err
+		}
 	case <-pr.ctx.Done():
-		return message{}, pr.ctx.Err()
+		return pr.receive()
 	case <-pr.sessionClosed:
 		select {
 		case msg := <-pr.ch:

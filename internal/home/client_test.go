@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -33,6 +34,24 @@ func (c *testNetConnWrapper) Close() error {
 
 func (c *testNetConnWrapper) NetConn() net.Conn {
 	return c.Conn
+}
+
+func TestModelsRequestUsesFirstClientVersion(t *testing.T) {
+	query := url.Values{"client_version": {"pi", "cpa"}, "key": {"synthetic-key"}, "other": {"a", "b"}}
+	req := modelsRequest{
+		Type: "models", Headers: headersToLowerMap(http.Header{"Authorization": {"Bearer synthetic"}}),
+		Query: queryToLowerMap(query),
+	}
+	if req.Query["client_version"] != "pi" || req.Query["other"] != "a, b" || req.Query["key"] != "synthetic-key" || req.Headers["authorization"] != "Bearer synthetic" {
+		t.Fatalf("models request = %+v", req)
+	}
+	query["client_version"] = []string{"", "cpa"}
+	if got := queryToLowerMap(query)["client_version"]; got != "" {
+		t.Fatalf("empty first version = %q", got)
+	}
+	if queryToLowerMap(nil) != nil {
+		t.Fatal("empty query gained fields")
+	}
 }
 
 func TestAuthDispatchRequestIncludesCount(t *testing.T) {

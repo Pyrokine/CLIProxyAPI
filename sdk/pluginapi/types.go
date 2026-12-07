@@ -628,6 +628,12 @@ type SchedulerPickResponse struct {
 	RejectReason string
 	// RejectCode identifies the rejection; empty defaults to auth_unavailable.
 	RejectCode string
+	// RejectHTTPStatus optionally sets the rejection status (400-599).
+	RejectHTTPStatus int
+	// RejectRetryAfterSeconds optionally sets the rejection retry delay.
+	RejectRetryAfterSeconds int
+	// RejectBody optionally carries a structured JSON object error body.
+	RejectBody json.RawMessage
 	// ExcludeCandidates filters this selection pass without changing credential state.
 	ExcludeCandidates []string `json:",omitzero"`
 }
@@ -635,20 +641,26 @@ type SchedulerPickResponse struct {
 // UnmarshalJSON accepts the existing Go-style fields and snake_case plugin responses.
 func (r *SchedulerPickResponse) UnmarshalJSON(data []byte) error {
 	var raw struct {
-		AuthID               *string         `json:"AuthID"`
-		AltAuthID            *string         `json:"auth_id"`
-		DelegateBuiltin      *string         `json:"DelegateBuiltin"`
-		AltDelegate          *string         `json:"delegate_builtin"`
-		Handled              *bool           `json:"Handled"`
-		AltHandled           *bool           `json:"handled"`
-		Reject               *bool           `json:"Reject"`
-		AltReject            *bool           `json:"reject"`
-		RejectReason         *string         `json:"RejectReason"`
-		AltRejectReason      *string         `json:"reject_reason"`
-		RejectCode           *string         `json:"RejectCode"`
-		AltRejectCode        *string         `json:"reject_code"`
-		ExcludeCandidates    json.RawMessage `json:"ExcludeCandidates"`
-		AltExcludeCandidates json.RawMessage `json:"exclude_candidates"`
+		AuthID                     *string         `json:"AuthID"`
+		AltAuthID                  *string         `json:"auth_id"`
+		DelegateBuiltin            *string         `json:"DelegateBuiltin"`
+		AltDelegate                *string         `json:"delegate_builtin"`
+		Handled                    *bool           `json:"Handled"`
+		AltHandled                 *bool           `json:"handled"`
+		Reject                     *bool           `json:"Reject"`
+		AltReject                  *bool           `json:"reject"`
+		RejectReason               *string         `json:"RejectReason"`
+		AltRejectReason            *string         `json:"reject_reason"`
+		RejectCode                 *string         `json:"RejectCode"`
+		AltRejectCode              *string         `json:"reject_code"`
+		RejectHTTPStatus           json.RawMessage `json:"RejectHTTPStatus"`
+		AltRejectHTTPStatus        json.RawMessage `json:"reject_http_status"`
+		RejectRetryAfterSeconds    json.RawMessage `json:"RejectRetryAfterSeconds"`
+		AltRejectRetryAfterSeconds json.RawMessage `json:"reject_retry_after_seconds"`
+		RejectBody                 json.RawMessage `json:"RejectBody"`
+		AltRejectBody              json.RawMessage `json:"reject_body"`
+		ExcludeCandidates          json.RawMessage `json:"ExcludeCandidates"`
+		AltExcludeCandidates       json.RawMessage `json:"exclude_candidates"`
 	}
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return err
@@ -682,6 +694,39 @@ func (r *SchedulerPickResponse) UnmarshalJSON(data []byte) error {
 		r.RejectCode = *raw.RejectCode
 	} else if raw.AltRejectCode != nil {
 		r.RejectCode = *raw.AltRejectCode
+	}
+	for _, field := range []struct {
+		primary json.RawMessage
+		alias   json.RawMessage
+		target  *int
+	}{
+		{raw.RejectHTTPStatus, raw.AltRejectHTTPStatus, &r.RejectHTTPStatus},
+		{raw.RejectRetryAfterSeconds, raw.AltRejectRetryAfterSeconds, &r.RejectRetryAfterSeconds},
+	} {
+		value := field.primary
+		if len(value) == 0 {
+			value = field.alias
+		}
+		if len(value) != 0 {
+			var number int
+			if err := json.Unmarshal(value, &number); err != nil {
+				return err
+			}
+			*field.target = number
+		}
+	}
+	body := raw.RejectBody
+	if len(body) == 0 {
+		body = raw.AltRejectBody
+	}
+	if len(body) != 0 {
+		r.RejectBody = nil
+		if trimmed := bytes.TrimSpace(body); len(trimmed) > 0 && trimmed[0] == '{' {
+			var compact bytes.Buffer
+			if err := json.Compact(&compact, trimmed); err == nil {
+				r.RejectBody = compact.Bytes()
+			}
+		}
 	}
 	excluded := raw.ExcludeCandidates
 	if len(excluded) == 0 {

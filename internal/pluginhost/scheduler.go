@@ -1,7 +1,9 @@
 package pluginhost
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"slices"
 	"strings"
@@ -51,6 +53,11 @@ func (h *Host) PickAuth(ctx context.Context, req pluginapi.SchedulerPickRequest)
 		}
 		if !called {
 			continue
+		}
+		if !resp.Handled || !resp.Reject {
+			resp.RejectHTTPStatus = 0
+			resp.RejectRetryAfterSeconds = 0
+			resp.RejectBody = nil
 		}
 		if resp.Handled {
 			var valid bool
@@ -212,7 +219,19 @@ func normalizeSchedulerResponse(
 	resp.DelegateBuiltin = strings.TrimSpace(resp.DelegateBuiltin)
 	resp.RejectCode = strings.TrimSpace(resp.RejectCode)
 	resp.RejectReason = strings.TrimSpace(resp.RejectReason)
-	if resp.Reject {
+	if resp.Handled && resp.Reject {
+		if resp.RejectHTTPStatus < 400 || resp.RejectHTTPStatus > 599 {
+			resp.RejectHTTPStatus = 0
+		}
+		if resp.RejectRetryAfterSeconds < 0 {
+			resp.RejectRetryAfterSeconds = 0
+		}
+		body := bytes.TrimSpace(resp.RejectBody)
+		if len(body) == 0 || body[0] != '{' || !json.Valid(body) {
+			resp.RejectBody = nil
+		} else {
+			resp.RejectBody = bytes.Clone(body)
+		}
 		if resp.RejectCode == "" {
 			resp.RejectCode = "auth_unavailable"
 		}
@@ -222,6 +241,9 @@ func normalizeSchedulerResponse(
 		return resp, true, ""
 	}
 
+	resp.RejectHTTPStatus = 0
+	resp.RejectRetryAfterSeconds = 0
+	resp.RejectBody = nil
 	hasAuthID := resp.AuthID != ""
 	hasDelegate := resp.DelegateBuiltin != ""
 	if !hasAuthID && !hasDelegate {

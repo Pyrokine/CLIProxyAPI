@@ -2,7 +2,9 @@ package wsrelay
 
 import (
 	"bytes"
+	"context"
 	"errors"
+	"net/http"
 	"testing"
 )
 
@@ -17,6 +19,146 @@ func TestStreamPendingEventsPropagatesPendingFailure(t *testing.T) {
 	}
 	if event.Type != MessageTypeError || !errors.Is(event.Err, errPendingBufferFull) {
 		t.Fatalf("stream event = %+v, want pending buffer error", event)
+	}
+}
+
+func TestNonStreamReturnsPartialResponseWithOriginalFailure(t *testing.T) {
+	for _, kind := range []string{"error", "closed", "canceled", "terminal body", "no chunks"} {
+		t.Run(
+			kind, func(t *testing.T) {
+				s, client := newSessionTestPair(t)
+				manager := NewManager(Options{})
+				manager.sessions["fixture"] = s
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				failure := errors.New("synthetic bridge failure")
+				done := make(chan error, 1)
+				go func() {
+					var request message
+					if err := client.ReadJSON(&request); err != nil {
+						done <- err
+						return
+					}
+					value, ok := s.pending.Load(request.ID)
+					if !ok {
+						done <- errors.New("pending request missing")
+						return
+					}
+					pending := value.(*pendingRequest)
+					if kind != "no chunks" {
+						if err := pending.deliver(
+							message{
+								Type: MessageTypeStreamStart, Payload: map[string]any{
+									"status": float64(200), "headers": map[string]any{"X-Test": "start"},
+									"final_url": "https://bridge.example.test/final",
+								},
+							},
+						); err != nil {
+							done <- err
+							return
+						}
+						if err := pending.deliver(
+							message{
+								Type:    MessageTypeStreamChunk,
+								Payload: map[string]any{"data": `{"usageMetadata":{"promptTokenCount":7,"candidatesTokenCount":3,"totalTokenCount":10}}`},
+							},
+						); err != nil {
+							done <- err
+							return
+						}
+					}
+					switch kind {
+					case "closed":
+						s.cleanup(errClosed)
+					case "canceled":
+						cancel()
+					case "terminal body":
+						if err := pending.deliver(
+							message{
+								Type: MessageTypeHTTPResp, Payload: map[string]any{
+									"status": float64(503), "body": `{"error":"rejected"}`,
+									"headers": map[string]any{"X-Test": "terminal"},
+								},
+							},
+						); err != nil {
+							done <- err
+							return
+						}
+					default:
+						pending.fail(failure)
+					}
+					done <- nil
+				}()
+				response, err := manager.NonStream(
+					ctx, "fixture", &HTTPRequest{URL: "https://synthetic.invalid/request"},
+				)
+				if workerErr := <-done; workerErr != nil {
+					t.Fatal(workerErr)
+				}
+				if kind == "no chunks" {
+					if response != nil || !errors.Is(err, failure) {
+						t.Fatalf("response=%+v, error=%v", response, err)
+					}
+					return
+				}
+				if response == nil || response.FinalURL != "https://bridge.example.test/final" {
+					t.Fatalf("response=%+v, error=%v", response, err)
+				}
+				if kind == "terminal body" {
+					if err != nil || response.Status != http.StatusServiceUnavailable || string(response.Body) != `{"error":"rejected"}` || len(response.StreamBody) == 0 || response.Headers.Get("X-Test") != "terminal" {
+						t.Fatalf("response=%+v, error=%v", response, err)
+					}
+				} else {
+					want := failure
+					if kind == "closed" {
+						want = errClosed
+					}
+					if kind == "canceled" {
+						want = context.Canceled
+					}
+					if !errors.Is(
+						err, want,
+					) || len(response.Body) == 0 || response.Status != 200 || response.Headers.Get("X-Test") != "start" {
+						t.Fatalf("response=%+v, error=%v", response, err)
+					}
+				}
+			},
+		)
+	}
+}
+
+func TestCanceledStreamKeepsAcceptedPartialAndOriginalError(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	pending := newPendingRequest(ctx, make(chan struct{}))
+	body := `data: {"usageMetadata":{"promptTokenCount":7,"candidatesTokenCount":3,"totalTokenCount":10}}` + "\n\n"
+	if err := pending.deliver(
+		message{
+			Type:    MessageTypeStreamStart,
+			Payload: map[string]any{"status": float64(200), "final_url": "https://bridge.example.test/final"},
+		},
+	); err != nil {
+		t.Fatal(err)
+	}
+	for _, chunk := range []string{body[:len(body)/2], body[len(body)/2:]} {
+		if err := pending.deliver(
+			message{
+				Type: MessageTypeStreamChunk, Payload: map[string]any{"data": chunk},
+			},
+		); err != nil {
+			t.Fatal(err)
+		}
+	}
+	failure := errors.New("synthetic bridge failure")
+	pending.fail(failure)
+	cancel()
+	var received []byte
+	var streamErr error
+	for event := range streamPendingEvents(ctx, pending) {
+		received = append(received, event.Payload...)
+		streamErr = errors.Join(streamErr, event.Err)
+	}
+	if string(received) != body || !errors.Is(streamErr, context.Canceled) || !errors.Is(streamErr, failure) {
+		t.Fatalf("body=%q, error=%v", received, streamErr)
 	}
 }
 

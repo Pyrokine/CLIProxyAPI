@@ -20,6 +20,7 @@ import (
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/logging"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/runtime/executor/helps"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/thinking"
+	translatorcommon "github.com/Pyrokine/CLIProxyAPI/v6/internal/translator/common"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/util"
 	cliproxyauth "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/auth"
 	"github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/usage"
@@ -451,6 +452,13 @@ func (r *PluginExecutorUsageReporter) WithContext(ctx context.Context) context.C
 	return r.reporter.withContext(ctx)
 }
 
+// ObserveResponse records one complete plugin response event.
+func (r *PluginExecutorUsageReporter) ObserveResponse(payload []byte) {
+	if r != nil {
+		r.reporter.observeResponseModel(payload)
+	}
+}
+
 func (r *PluginExecutorUsageReporter) MarkStream() {
 	if r != nil {
 		r.reporter.markStream()
@@ -595,11 +603,7 @@ func (r *usageReporter) observeBillingResponse(payload []byte) {
 	if kind == "response.completed" || kind == "response.done" || kind == "message_stop" ||
 		(kind == "message" &&
 			root.Get("stop_reason").String() != "") || root.Get("choices.0.finish_reason").String() != "" ||
-		root.Get("candidates.0.finishReason").
-			String() !=
-			"" || root.Get(
-		"response.candidates.0.finishReason",
-	).String() != "" || root.Get("status").String() == "completed" {
+		translatorcommon.GeminiTerminalFinish(root) != "" || root.Get("status").String() == "completed" {
 		status := root.Get("response.status").String()
 		if status != "incomplete" && status != "failed" && status != "cancelled" {
 			r.billingComplete = true
@@ -1452,6 +1456,7 @@ func (b *streamUsageBuffer) observeGeminiStream(line []byte) {
 	if !node.Exists() {
 		return
 	}
+	node = translatorcommon.NormalizeGeminiUsage(node)
 	incoming := parseGeminiFamilyUsageDetail(node)
 	if b.hasUsage && node.Get("promptTokenCount").Exists() && node.Get("candidatesTokenCount").Exists() &&
 		node.Get("totalTokenCount").Exists() && !hasNonZeroTokenUsage(incoming) {
@@ -2303,6 +2308,7 @@ func parseGeminiBillingMetadata(
 }
 
 func parseGeminiFamilyUsageDetail(node gjson.Result) usage.Detail {
+	node = translatorcommon.NormalizeGeminiUsage(node)
 	cached := firstExistingUsageNode(node, "cachedContentTokenCount")
 	cachedTokens := cached.Int()
 	detail := usage.Detail{
@@ -2489,6 +2495,7 @@ func interactionsUsageNode(root gjson.Result) gjson.Result {
 }
 
 func geminiUsageTokenFieldsExist(node gjson.Result) bool {
+	node = translatorcommon.NormalizeGeminiUsage(node)
 	if !node.Exists() || !node.IsObject() {
 		return false
 	}
@@ -2641,9 +2648,8 @@ func rememberStopWithoutUsage(traceID string) {
 	time.AfterFunc(10*time.Minute, func() { stopChunkWithoutUsage.Delete(traceID) })
 }
 
-// filterSSEUsageMetadata removes usageMetadata from SSE events that are not
-// terminal (finishReason != "stop"). Stop chunks are left untouched. This
-// function is shared between aistudio and antigravity executors.
+// filterSSEUsageMetadata renames nonterminal Gemini usage fields to cpaUsageMetadata.
+// Terminal events and usage tails following a terminal trace remain unchanged.
 func filterSSEUsageMetadata(payload []byte) []byte {
 	if len(payload) == 0 {
 		return payload
@@ -2704,68 +2710,43 @@ func filterSSEUsageMetadata(payload []byte) []byte {
 	return bytes.Join(lines, []byte("\n"))
 }
 
-// stripUsageMetadataFromJSON drops usageMetadata unless finishReason is present (terminal).
-// It handles both formats:
-// - Aistudio: candidates.0.finishReason
-// - Antigravity: response.candidates.0.finishReason
+// stripUsageMetadataFromJSON renames camelCase and snake_case usage in nonterminal
+// top-level or response-wrapped Gemini payloads, checking every candidate.
 func stripUsageMetadataFromJSON(rawJSON []byte) ([]byte, bool) {
 	jsonBytes := bytes.TrimSpace(rawJSON)
 	if len(jsonBytes) == 0 || !gjson.ValidBytes(jsonBytes) {
 		return rawJSON, false
 	}
 
-	// Check for finishReason in both aistudio and antigravity formats
-	finishReason := gjson.GetBytes(jsonBytes, "candidates.0.finishReason")
-	if !finishReason.Exists() {
-		finishReason = gjson.GetBytes(jsonBytes, "response.candidates.0.finishReason")
-	}
-	terminalReason := geminiTerminalFinish(finishReason)
+	terminalReason := translatorcommon.GeminiTerminalFinish(gjson.ParseBytes(jsonBytes)) != ""
 
-	usageMetadata := gjson.GetBytes(jsonBytes, "usageMetadata")
-	if !usageMetadata.Exists() {
-		usageMetadata = gjson.GetBytes(jsonBytes, "response.usageMetadata")
-	}
-
-	// Terminal chunk: keep as-is.
-	if terminalReason {
+	if terminalReason || !hasUsageMetadata(jsonBytes) {
 		return rawJSON, false
 	}
-
-	// Nothing to strip
-	if !usageMetadata.Exists() {
-		return rawJSON, false
-	}
-
-	// Remove usageMetadata from both possible locations
 	cleaned := jsonBytes
-	var changed bool
-
-	if usageMetadata = gjson.GetBytes(cleaned, "usageMetadata"); usageMetadata.Exists() {
-		// Rename usageMetadata to cpaUsageMetadata in the message_start event of Claude
-		cleaned, _ = sjson.SetRawBytes(cleaned, "cpaUsageMetadata", []byte(usageMetadata.Raw))
-		cleaned, _ = sjson.DeleteBytes(cleaned, "usageMetadata")
-		changed = true
+	for _, prefix := range []string{"", "response."} {
+		if node := translatorcommon.GeminiField(
+			gjson.ParseBytes(jsonBytes), gjson.Result.IsObject, prefix+"usageMetadata", prefix+"usage_metadata",
+		); node.Exists() {
+			// Claude's message_start keeps the observed usage under the CPA field.
+			cleaned, _ = sjson.SetRawBytes(cleaned, prefix+"cpaUsageMetadata", []byte(node.Raw))
+		}
+		cleaned, _ = sjson.DeleteBytes(cleaned, prefix+"usageMetadata")
+		cleaned, _ = sjson.DeleteBytes(cleaned, prefix+"usage_metadata")
 	}
-
-	if usageMetadata = gjson.GetBytes(cleaned, "response.usageMetadata"); usageMetadata.Exists() {
-		// Rename usageMetadata to cpaUsageMetadata in the message_start event of Claude
-		cleaned, _ = sjson.SetRawBytes(cleaned, "response.cpaUsageMetadata", []byte(usageMetadata.Raw))
-		cleaned, _ = sjson.DeleteBytes(cleaned, "response.usageMetadata")
-		changed = true
-	}
-
-	return cleaned, changed
+	return cleaned, true
 }
 
 func hasUsageMetadata(jsonBytes []byte) bool {
 	if len(jsonBytes) == 0 || !gjson.ValidBytes(jsonBytes) {
 		return false
 	}
-	if gjson.GetBytes(jsonBytes, "usageMetadata").Exists() {
-		return true
-	}
-	if gjson.GetBytes(jsonBytes, "response.usageMetadata").Exists() {
-		return true
+	for _, path := range []string{
+		"usageMetadata", "usage_metadata", "response.usageMetadata", "response.usage_metadata",
+	} {
+		if gjson.GetBytes(jsonBytes, path).Exists() {
+			return true
+		}
 	}
 	return false
 }
@@ -2774,11 +2755,7 @@ func isStopChunkWithoutUsage(jsonBytes []byte) bool {
 	if len(jsonBytes) == 0 || !gjson.ValidBytes(jsonBytes) {
 		return false
 	}
-	finishReason := gjson.GetBytes(jsonBytes, "candidates.0.finishReason")
-	if !finishReason.Exists() {
-		finishReason = gjson.GetBytes(jsonBytes, "response.candidates.0.finishReason")
-	}
-	if !geminiTerminalFinish(finishReason) {
+	if translatorcommon.GeminiTerminalFinish(gjson.ParseBytes(jsonBytes)) == "" {
 		return false
 	}
 	return !hasUsageMetadata(jsonBytes)

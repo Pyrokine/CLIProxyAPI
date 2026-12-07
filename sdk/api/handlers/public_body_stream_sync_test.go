@@ -103,7 +103,8 @@ func TestPublicErrorTrustedRetryAfterWinsWithPassthrough(t *testing.T) {
 					StatusCode: http.StatusTooManyRequests, Error: upstream, DirectResponse: direct,
 					Body: []byte(`{"error":"synthetic busy"}`), Headers: http.Header{"Retry-After": {"999"}},
 					Addon: http.Header{
-						"Retry-After": {"999"}, "X-Request-Id": {"synthetic-id"}, "Set-Cookie": {"fixture=private"},
+						"Retry-After": {"999"}, "Retry-After-Ms": {"999000"}, "X-Request-Id": {"synthetic-id"},
+						"Set-Cookie": {"fixture=private"},
 					},
 				}
 				if err := h.WriteErrorResponseWithError(c, msg); err != nil {
@@ -112,7 +113,7 @@ func TestPublicErrorTrustedRetryAfterWinsWithPassthrough(t *testing.T) {
 				if got := rec.Header().Values("Retry-After"); len(got) != 1 || got[0] != "2" ||
 					rec.Header().
 						Get("X-Request-Id") !=
-						"synthetic-id" || rec.Header().Get("Set-Cookie") != "" || rec.Code != 429 {
+						"synthetic-id" || rec.Header().Get("Retry-After-Ms") != "" || rec.Header().Get("Set-Cookie") != "" || rec.Code != 429 {
 					t.Fatalf("status = %d, headers = %v", rec.Code, rec.Header())
 				}
 			},

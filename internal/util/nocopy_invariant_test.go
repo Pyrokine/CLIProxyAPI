@@ -124,8 +124,8 @@ var reviewedInPlaceByteWrites = map[string]reviewedInPlaceByteWrite{
 		"copies an independently hex-decoded digest into a fresh PersistedVersion SHA256 array",
 	},
 	"sdk/cliproxy/auth/conductor.go": {
-		1,
-		"copies a decoded persisted digest into a new version value",
+		2,
+		"copies a decoded digest into a new version array and reorders local credits candidate structs, not JSON bytes",
 	},
 	"sdk/cliproxy/auth/durable_delete.go": {1, "copies a decoded journal digest into a new version value"},
 }

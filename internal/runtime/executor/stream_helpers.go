@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/config"
+	"github.com/Pyrokine/CLIProxyAPI/v6/internal/translator/common"
 	cliproxyexecutor "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/executor"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
@@ -163,11 +164,10 @@ func normalizeResponsesDone(payload []byte) []byte {
 }
 
 func geminiTerminalFinish(reason gjson.Result) bool {
-	return reason.Type == gjson.String && strings.TrimSpace(reason.Str) != "" && !geminiContinuationFinish(reason.Str)
-}
-
-func geminiContinuationFinish(reason string) bool {
-	return strings.EqualFold(strings.TrimSpace(reason), "CONTINUATION")
+	if !reason.Exists() {
+		return false
+	}
+	return common.GeminiFinishReason(gjson.Parse(`{"finishReason":`+reason.Raw+`}`)) != ""
 }
 
 func stripGeminiStreamContinuation(frame []byte) ([]byte, bool) {
@@ -178,8 +178,12 @@ func stripGeminiStreamContinuation(frame []byte) ([]byte, bool) {
 		if candidates := root.Get(path); candidates.IsArray() {
 			candidates.ForEach(
 				func(index, candidate gjson.Result) bool {
-					if geminiContinuationFinish(candidate.Get("finishReason").Str) {
-						cleaned, _ = sjson.DeleteBytes(cleaned, path+"."+index.String()+".finishReason")
+					if candidate.IsObject() {
+						for _, field := range []string{"finishReason", "finish_reason"} {
+							if value := candidate.Get(field); value.Exists() && !geminiTerminalFinish(value) {
+								cleaned, _ = sjson.DeleteBytes(cleaned, path+"."+index.String()+"."+field)
+							}
+						}
 					}
 					return true
 				},
