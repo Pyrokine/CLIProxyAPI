@@ -83,8 +83,9 @@ func NewTransportCache[K comparable](capacity int) *TransportCache[K] {
 	}
 }
 
-// Get returns the transport cached under key, calling build on the first use of
-// that key. The cache owns the transport returned by build.
+// Get returns the transport cached under key, calling build outside the cache lock
+// on a miss. Concurrent builds for one key share the winning cached instance.
+// The cache owns the transport returned by build.
 func (c *TransportCache[K]) Get(key K, build func() (*http.Transport, error)) (*CachedTransport, error) {
 	if c == nil {
 		return nil, errors.New("transport cache: nil cache")
@@ -100,17 +101,26 @@ func (c *TransportCache[K]) Get(key K, build func() (*http.Transport, error)) (*
 		c.mu.Unlock()
 		return transport, nil
 	}
+	c.mu.Unlock()
 
 	transport, errBuild := build()
 	if errBuild != nil {
-		c.mu.Unlock()
 		return nil, errBuild
 	}
 	if transport == nil {
-		c.mu.Unlock()
 		return nil, errors.New("transport cache: build returned no transport")
 	}
 
+	c.mu.Lock()
+	if element, ok := c.items[key]; ok {
+		c.order.MoveToFront(element)
+		cached := element.Value.(*transportCacheEntry[K]).transport
+		c.mu.Unlock()
+		if transport != cached.Transport {
+			transport.CloseIdleConnections()
+		}
+		return cached, nil
+	}
 	cached := &CachedTransport{
 		Transport: transport,
 		late: sync.OnceValue(

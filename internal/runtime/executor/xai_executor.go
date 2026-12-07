@@ -142,7 +142,7 @@ func (e *XAIExecutor) HttpRequest(ctx context.Context, auth *cliproxyauth.Auth, 
 	if errPrepare := e.PrepareRequest(httpReq, auth); errPrepare != nil {
 		return nil, errPrepare
 	}
-	httpClient := newProxyAwareHTTPClient(ctx, e.cfg, auth, 0)
+	httpClient := newOriginBoundHTTPClient(ctx, e.cfg, auth)
 	return httpClient.Do(httpReq)
 }
 
@@ -188,7 +188,7 @@ func (e *XAIExecutor) Execute(
 	applyXAIChatHeaders(httpReq, auth, token, true, prepared.sessionID, opts.Headers)
 	e.recordXAIRequest(ctx, auth, upstreamURL, httpReq.Header.Clone(), prepared.body)
 
-	httpClient := reporter.trackHTTPClient(newProxyAwareHTTPClient(ctx, e.cfg, auth, 0))
+	httpClient := reporter.trackHTTPClient(newOriginBoundHTTPClient(ctx, e.cfg, auth))
 	httpResp, err := httpClient.Do(httpReq)
 	if err != nil {
 		recordAPIResponseError(ctx, e.cfg, err, httpResp)
@@ -433,7 +433,7 @@ func (e *XAIExecutor) executeCompactRequest(
 	applyXAIHeaders(httpReq, auth, token, false, prepared.sessionID, opts.Headers)
 	e.recordXAIRequest(ctx, auth, requestURL, httpReq.Header.Clone(), prepared.body)
 
-	httpClient := reporter.trackHTTPClient(newProxyAwareHTTPClient(ctx, e.cfg, auth, 0))
+	httpClient := reporter.trackHTTPClient(newOriginBoundHTTPClient(ctx, e.cfg, auth))
 	httpResp, err := httpClient.Do(httpReq)
 	if err != nil {
 		recordAPIResponseError(ctx, e.cfg, err, httpResp)
@@ -758,7 +758,7 @@ func (e *XAIExecutor) executeImages(
 	applyXAIHeaders(httpReq, auth, token, false, "", opts.Headers)
 	e.recordXAIRequest(ctx, auth, upstreamURL, httpReq.Header.Clone(), payload)
 
-	httpClient := reporter.trackHTTPClient(newProxyAwareHTTPClient(ctx, e.cfg, auth, 0))
+	httpClient := reporter.trackHTTPClient(newOriginBoundHTTPClient(ctx, e.cfg, auth))
 	httpResp, err := httpClient.Do(httpReq)
 	if err != nil {
 		recordAPIResponseError(ctx, e.cfg, err, httpResp)
@@ -970,7 +970,7 @@ func (e *XAIExecutor) executeVideos(
 	}
 	e.recordXAIRequest(ctx, auth, requestURL, httpReq.Header.Clone(), payload)
 
-	httpClient := reporter.trackHTTPClient(newProxyAwareHTTPClient(ctx, e.cfg, auth, 0))
+	httpClient := reporter.trackHTTPClient(newOriginBoundHTTPClient(ctx, e.cfg, auth))
 	httpResp, err := httpClient.Do(httpReq)
 	if err != nil {
 		recordAPIResponseError(ctx, e.cfg, err, httpResp)
@@ -1032,7 +1032,7 @@ func (e *XAIExecutor) ExecuteStream(
 	applyXAIChatHeaders(httpReq, auth, token, true, prepared.sessionID, opts.Headers)
 	e.recordXAIRequest(ctx, auth, upstreamURL, httpReq.Header.Clone(), prepared.body)
 
-	httpClient := reporter.trackHTTPClient(newProxyAwareHTTPClient(ctx, e.cfg, auth, 0))
+	httpClient := reporter.trackHTTPClient(newOriginBoundHTTPClient(ctx, e.cfg, auth))
 	httpResp, err := httpClient.Do(httpReq)
 	if err != nil {
 		recordAPIResponseError(ctx, e.cfg, err, httpResp)

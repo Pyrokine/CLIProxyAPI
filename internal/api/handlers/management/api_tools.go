@@ -23,6 +23,7 @@ import (
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/config"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/runtime/executor"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/runtime/geminicli"
+	"github.com/Pyrokine/CLIProxyAPI/v6/internal/watcher/synthesizer"
 	coreauth "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/auth"
 	"github.com/Pyrokine/CLIProxyAPI/v6/sdk/proxyutil"
 	"github.com/gin-gonic/gin"
@@ -183,8 +184,7 @@ func (h *Handler) APICall(c *gin.Context) {
 		return
 	}
 
-	// Requests carrying a credential placeholder are limited to known provider
-	// endpoints so the selected credential cannot be sent to an arbitrary host.
+	// Credential placeholders require a known provider or a bound Claude discovery/connectivity probe.
 	headerHasTokenPlaceholder := false
 	for _, value := range reqHeaders {
 		if strings.Contains(value, "$TOKEN$") {
@@ -198,14 +198,23 @@ func (h *Handler) APICall(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "draft token requires a $TOKEN$ header or body placeholder"})
 		return
 	}
+	customClaudeProbe := false
 	if hasTokenPlaceholder {
 		if errTransport := validateTokenTransportURL(parsedURL); errTransport != nil {
 			c.JSON(http.StatusBadRequest, gin.H{"error": errTransport.Error()})
 			return
 		}
 		if !isAllowedTokenTargetURL(parsedURL) {
-			c.JSON(http.StatusForbidden, gin.H{"error": "$TOKEN$ can only be used with known provider domains"})
-			return
+			body.Data, customClaudeProbe = prepareClaudeAPICall(
+				method, parsedURL, reqHeaders, body.Data, auth, draftToken,
+			)
+			if !customClaudeProbe {
+				c.JSON(
+					http.StatusForbidden,
+					gin.H{"error": "$TOKEN$ can only be used with known provider domains or a bound Claude discovery/connectivity probe"},
+				)
+				return
+			}
 		}
 		if authIndex != "" && auth == nil && draftToken == "" {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "auth credential not found for auth_index"})
@@ -232,6 +241,9 @@ func (h *Handler) APICall(c *gin.Context) {
 		reqHeaders,
 		body.Data,
 		func() (string, error) {
+			if customClaudeProbe && draftToken == "" {
+				return strings.TrimSpace(auth.Attributes[coreauth.AttributeAPIKey]), nil
+			}
 			return h.resolveAPICallTokenWithProxy(
 				c.Request.Context(), cfg, auth, draftToken, proxyURL,
 			)
@@ -288,6 +300,12 @@ func (h *Handler) APICall(c *gin.Context) {
 		if hasTokenPlaceholder {
 			if errTransport := validateTokenTransportURL(redirectReq.URL); errTransport != nil {
 				return errTransport
+			}
+			if customClaudeProbe {
+				if !sameAPICallHTTPSOrigin(parsedURL, redirectReq.URL) {
+					return fmt.Errorf("cross-origin redirect blocked for Claude discovery/connectivity probe")
+				}
+				return nil
 			}
 			if bodyHasTokenPlaceholder && !strings.EqualFold(parsedURL.Hostname(), redirectReq.URL.Hostname()) {
 				return fmt.Errorf("cross-host redirect blocked for token-bearing request body")
@@ -1420,6 +1438,131 @@ func publicHostTransport(base http.RoundTripper) http.RoundTripper {
 
 func pinnedTransport(base http.RoundTripper, hostname string, pinnedAddr string) http.RoundTripper {
 	return proxyutil.PinnedTransport(base, hostname, pinnedAddr)
+}
+
+func prepareClaudeAPICall(
+	method string,
+	target *url.URL,
+	headers map[string]string,
+	data string,
+	auth *coreauth.Auth,
+	draftToken string,
+) (string, bool) {
+	if target == nil || target.User != nil || isAllowedTokenTarget(target.Hostname()) ||
+		target.RawQuery != "" || target.ForceQuery || target.Fragment != "" {
+		return "", false
+	}
+	endpoint := "/v1/models"
+	switch method {
+	case http.MethodGet:
+		if data != "" {
+			return "", false
+		}
+	case http.MethodPost:
+		endpoint = "/v1/messages"
+		var payload map[string]any
+		if strings.Contains(data, "$TOKEN$") || json.Unmarshal([]byte(data), &payload) != nil || len(payload) != 3 {
+			return "", false
+		}
+		model, ok := payload["model"].(string)
+		if !ok || model == "" || model != strings.TrimSpace(model) || strings.Contains(
+			model, "$TOKEN$",
+		) || payload["max_tokens"] != float64(8) {
+			return "", false
+		}
+		messages, ok := payload["messages"].([]any)
+		if !ok || len(messages) != 1 {
+			return "", false
+		}
+		message, ok := messages[0].(map[string]any)
+		if !ok || len(message) != 2 || message["role"] != "user" || message["content"] != "Hi" {
+			return "", false
+		}
+		// Forward the validated values so duplicate JSON keys cannot change the probe at the provider.
+		normalized, err := json.Marshal(payload)
+		if err != nil {
+			return "", false
+		}
+		data = string(normalized)
+	default:
+		return "", false
+	}
+	if !strings.HasSuffix(target.EscapedPath(), endpoint) {
+		return "", false
+	}
+	hasAPIKey, hasVersion, hasJSON := false, false, false
+	for name, value := range headers {
+		switch {
+		case strings.EqualFold(name, "x-api-key"):
+			if value != "$TOKEN$" {
+				return "", false
+			}
+			hasAPIKey = true
+		case strings.EqualFold(name, "anthropic-version"):
+			hasVersion = strings.TrimSpace(value) != ""
+		case strings.EqualFold(name, "Content-Type"):
+			if method == http.MethodPost && !strings.EqualFold(strings.TrimSpace(value), "application/json") {
+				return "", false
+			}
+			hasJSON = true
+		}
+		if strings.Contains(value, "$TOKEN$") && !strings.EqualFold(name, "x-api-key") {
+			return "", false
+		}
+	}
+	if !hasAPIKey || !hasVersion || (method == http.MethodPost && !hasJSON) {
+		return "", false
+	}
+	if draftToken != "" {
+		return data, true
+	}
+	if !coreauth.IsConfigAPIKeyAuth(auth) || !synthesizer.IsSynthesizedConfigAuth(auth) ||
+		!strings.EqualFold(strings.TrimSpace(auth.Provider), "claude") ||
+		strings.TrimSpace(auth.Attributes[coreauth.AttributeAPIKey]) == "" {
+		return "", false
+	}
+	baseURL, err := url.Parse(strings.TrimSpace(auth.Attributes["base_url"]))
+	if err != nil || baseURL.RawQuery != "" || baseURL.ForceQuery || baseURL.Fragment != "" ||
+		!sameAPICallHTTPSOrigin(baseURL, target) {
+		return "", false
+	}
+	basePath := strings.TrimRight(baseURL.EscapedPath(), "/")
+	if method == http.MethodPost {
+		// Match buildClaudeMessagesEndpoint in the Claude editor.
+		switch {
+		case strings.HasSuffix(basePath, endpoint):
+		case strings.HasSuffix(basePath, "/v1"):
+			basePath += "/messages"
+		default:
+			basePath += endpoint
+		}
+		return data, target.EscapedPath() == basePath
+	}
+	// Match the model endpoint built by the Claude editor, including its configured prefix.
+	parts := strings.Split(basePath, "/")
+	for i, part := range parts {
+		if strings.EqualFold(part, "v1") {
+			parts = parts[:i]
+			break
+		}
+	}
+	return data, target.EscapedPath() == strings.Join(parts, "/")+endpoint
+}
+
+func sameAPICallHTTPSOrigin(left, right *url.URL) bool {
+	if left == nil || right == nil || left.User != nil || right.User != nil ||
+		!strings.EqualFold(left.Scheme, "https") || !strings.EqualFold(right.Scheme, "https") ||
+		left.Hostname() == "" || !strings.EqualFold(left.Hostname(), right.Hostname()) {
+		return false
+	}
+	leftPort, rightPort := left.Port(), right.Port()
+	if leftPort == "" {
+		leftPort = "443"
+	}
+	if rightPort == "" {
+		rightPort = "443"
+	}
+	return leftPort == rightPort
 }
 
 func shouldStripTokenRedirectHeaders(originalHostname string, redirectHostname string) bool {

@@ -968,6 +968,7 @@ func TestValidateTokenTransportURLRejectsDowngrade(t *testing.T) {
 }
 
 func TestAPICallRejectsDraftTokenForUnknownTarget(t *testing.T) {
+	installAPICallTestResolver(t)
 	h := newConfigListTestHandler(t, &config.Config{})
 	recorder := runConfigListRequest(
 		h.APICall,
@@ -1134,6 +1135,7 @@ func TestAPICallBlocksCrossHostRedirectForBodyToken(t *testing.T) {
 }
 
 func TestAPICallRejectsUnsafeDeepSeekTargets(t *testing.T) {
+	installAPICallTestResolver(t)
 	tests := []struct {
 		name      string
 		targetURL string

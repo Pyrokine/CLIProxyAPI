@@ -10,6 +10,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strconv"
 	"strings"
@@ -177,9 +178,9 @@ func ResolvePublicHost(hostname string) (string, bool) {
 	if hostname == "" {
 		return "", true
 	}
-	ip := net.ParseIP(hostname)
-	if ip != nil {
-		if isPrivateIP(ip) {
+	ip, errParse := netip.ParseAddr(hostname)
+	if errParse == nil {
+		if isPrivateIP(net.IP(ip.WithZone("").Unmap().AsSlice())) {
 			return "", true
 		}
 		return hostname, false
@@ -189,7 +190,8 @@ func ResolvePublicHost(hostname string) (string, bool) {
 		return "", true
 	}
 	for _, addr := range addrs {
-		if parsed := net.ParseIP(addr); parsed != nil && isPrivateIP(parsed) {
+		parsed, errParse := netip.ParseAddr(addr)
+		if errParse != nil || isPrivateIP(net.IP(parsed.WithZone("").Unmap().AsSlice())) {
 			return "", true
 		}
 	}

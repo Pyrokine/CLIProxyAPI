@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httptrace"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -14,6 +15,7 @@ import (
 )
 
 type idleTransportFixture struct {
+	url       string
 	transport *http.Transport
 	closed    <-chan struct{}
 	cleanup   func()
@@ -67,6 +69,7 @@ func newIdleTransportFixture(t *testing.T) idleTransportFixture {
 	}
 
 	return idleTransportFixture{
+		url:       server.URL,
 		transport: transport,
 		closed:    closed,
 		cleanup: func() {
@@ -131,15 +134,21 @@ func TestTransportCacheBoundedLRUClosesEvictedTransport(t *testing.T) {
 
 func TestTransportCacheConcurrentSameKeyReuse(t *testing.T) {
 	cache := NewTransportCache[string](4)
+	defer cache.Purge()
 	want := &http.Transport{}
 	var builds atomic.Int32
 
 	const callers = 32
 	start := make(chan struct{})
+	entered := make(chan struct{}, callers)
+	release := make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
 	results := make(chan *CachedTransport, callers)
 	errorsCh := make(chan error, callers)
 	var wg sync.WaitGroup
 	wg.Add(callers)
+	defer wg.Wait()
+	defer unblock()
 	for range callers {
 		go func() {
 			defer wg.Done()
@@ -147,7 +156,8 @@ func TestTransportCacheConcurrentSameKeyReuse(t *testing.T) {
 			transport, err := cache.Get(
 				"shared", func() (*http.Transport, error) {
 					builds.Add(1)
-					time.Sleep(time.Millisecond)
+					entered <- struct{}{}
+					<-release
 					return want, nil
 				},
 			)
@@ -156,6 +166,14 @@ func TestTransportCacheConcurrentSameKeyReuse(t *testing.T) {
 		}()
 	}
 	close(start)
+	for range callers {
+		select {
+		case <-entered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("concurrent builders did not all enter before release")
+		}
+	}
+	unblock()
 	wg.Wait()
 	close(results)
 	close(errorsCh)
@@ -172,8 +190,186 @@ func TestTransportCacheConcurrentSameKeyReuse(t *testing.T) {
 		}
 		shared = transport
 	}
-	if builds.Load() != 1 {
-		t.Fatalf("build count = %d, want 1", builds.Load())
+	if builds.Load() != callers {
+		t.Fatalf("build count = %d, want %d", builds.Load(), callers)
+	}
+}
+
+func TestTransportCacheBuildDoesNotBlockOtherOperations(t *testing.T) {
+	for _, operation := range []string{"hit", "miss", "contains", "len", "close key", "close matching", "purge"} {
+		t.Run(
+			operation, func(t *testing.T) {
+				cache := NewTransportCache[string](4)
+				defer cache.Purge()
+				build := func() (*http.Transport, error) { return &http.Transport{}, nil }
+				existing, err := cache.Get("existing", build)
+				if err != nil {
+					t.Fatal(err)
+				}
+				entered, release, built := make(chan struct{}), make(chan struct{}), make(chan struct{})
+				unblock := sync.OnceFunc(func() { close(release) })
+				defer func() { <-built }()
+				defer unblock()
+				go func() {
+					defer close(built)
+					if _, err := cache.Get(
+						"slow", func() (*http.Transport, error) {
+							close(entered)
+							<-release
+							return build()
+						},
+					); err != nil {
+						t.Error(err)
+					}
+				}()
+				<-entered
+				completed := make(chan bool, 1)
+				go func() {
+					switch operation {
+					case "hit":
+						got, err := cache.Get(
+							"existing", func() (*http.Transport, error) {
+								return nil, errors.New("cache hit rebuilt the transport")
+							},
+						)
+						completed <- err == nil && got == existing
+					case "miss":
+						got, err := cache.Get("other", build)
+						completed <- err == nil && got != nil
+					case "contains":
+						completed <- cache.Contains("existing")
+					case "len":
+						completed <- cache.Len() == 1
+					case "close key":
+						completed <- cache.CloseKey("existing")
+					case "close matching":
+						completed <- cache.CloseMatching(func(key string) bool { return key == "existing" }) == 1
+					case "purge":
+						cache.Purge()
+						completed <- cache.Len() == 0
+					}
+				}()
+				select {
+				case ok := <-completed:
+					if !ok {
+						t.Fatalf("%s returned an unexpected result during build", operation)
+					}
+				case <-time.After(2 * time.Second):
+					t.Fatalf("%s waited for an unrelated build", operation)
+				}
+			},
+		)
+	}
+}
+
+func TestTransportCacheConcurrentBuildRetainsWinnerAndClosesDuplicate(t *testing.T) {
+	for _, sameTransport := range []bool{false, true} {
+		t.Run(
+			fmt.Sprint(sameTransport), func(t *testing.T) {
+				winner := newIdleTransportFixture(t)
+				defer winner.cleanup()
+				duplicate := winner
+				if !sameTransport {
+					duplicate = newIdleTransportFixture(t)
+					defer duplicate.cleanup()
+				}
+				cache := NewTransportCache[string](2)
+				defer cache.Purge()
+				entered, release := make(chan struct{}), make(chan struct{})
+				unblock := sync.OnceFunc(func() { close(release) })
+				result := make(chan *CachedTransport, 1)
+				finished := make(chan struct{})
+				defer func() { <-finished }()
+				defer unblock()
+				go func() {
+					defer close(finished)
+					got, err := cache.Get(
+						"shared", func() (*http.Transport, error) {
+							close(entered)
+							<-release
+							return duplicate.transport, nil
+						},
+					)
+					if err != nil {
+						t.Error(err)
+					}
+					result <- got
+				}()
+				<-entered
+				cached, err := cache.Get("shared", func() (*http.Transport, error) { return winner.transport, nil })
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := cache.Get(
+					"other", func() (*http.Transport, error) { return &http.Transport{}, nil },
+				); err != nil {
+					t.Fatal(err)
+				}
+				unblock()
+				if got := <-result; got != cached {
+					t.Fatalf("duplicate build returned %p, want winner %p", got, cached)
+				}
+				if !sameTransport {
+					waitForIdleTransportClose(t, duplicate.closed)
+				}
+				reused := make(chan bool, 1)
+				ctx := httptrace.WithClientTrace(
+					t.Context(), &httptrace.ClientTrace{
+						GotConn: func(info httptrace.GotConnInfo) { reused <- info.Reused },
+					},
+				)
+				req, err := http.NewRequestWithContext(ctx, http.MethodGet, winner.url, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				resp, err := cached.RoundTrip(req)
+				if err != nil {
+					t.Fatal(err)
+				}
+				_, readErr := io.Copy(io.Discard, resp.Body)
+				closeErr := resp.Body.Close()
+				if readErr != nil || closeErr != nil || !<-reused {
+					t.Fatalf("winner's idle connection was not retained: read=%v close=%v", readErr, closeErr)
+				}
+				if _, err := cache.Get(
+					"new", func() (*http.Transport, error) { return &http.Transport{}, nil },
+				); err != nil {
+					t.Fatal(err)
+				}
+				if !cache.Contains("shared") || cache.Contains("other") || cache.Len() != 2 {
+					t.Fatal("concurrent cache hit did not update LRU or preserve capacity")
+				}
+			},
+		)
+	}
+}
+
+func TestTransportCacheBuildPanicReleasesLock(t *testing.T) {
+	cache := NewTransportCache[string](1)
+	func() {
+		defer func() {
+			if got := recover(); got != "build panic" {
+				t.Errorf("recovered %v, want build panic", got)
+			}
+		}()
+		_, _ = cache.Get("panic", func() (*http.Transport, error) { panic("build panic") })
+	}()
+	finished := make(chan error, 1)
+	go func() {
+		if cache.Len() != 0 {
+			finished <- errors.New("panicking build was cached")
+			return
+		}
+		_, err := cache.Get("panic", func() (*http.Transport, error) { return &http.Transport{}, nil })
+		finished <- err
+	}()
+	select {
+	case err := <-finished:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("build panic left the cache locked")
 	}
 }
 

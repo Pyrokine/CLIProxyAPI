@@ -150,7 +150,7 @@ func (e *GeminiExecutor) HttpRequest(ctx context.Context, auth *cliproxyauth.Aut
 	if err := e.PrepareRequest(httpReq, auth); err != nil {
 		return nil, err
 	}
-	httpClient := newProxyAwareHTTPClient(ctx, e.cfg, auth, 0)
+	httpClient := newOriginBoundHTTPClient(ctx, e.cfg, auth)
 	return httpClient.Do(httpReq)
 }
 
@@ -272,7 +272,7 @@ func (e *GeminiExecutor) Execute(
 	ctx = prepared.reporter.withContext(ctx)
 	defer prepared.reporter.trackFailure(ctx, &err)
 
-	httpClient := newProxyAwareHTTPClient(ctx, e.cfg, auth, 0)
+	httpClient := newOriginBoundHTTPClient(ctx, e.cfg, auth)
 	httpResp, err := httpClient.Do(prepared.httpReq)
 	if err != nil {
 		recordAPIResponseError(ctx, e.cfg, err, httpResp)
@@ -337,7 +337,7 @@ func (e *GeminiExecutor) ExecuteStream(
 	defer prepared.reporter.trackFailure(ctx, &err)
 
 	return handleGeminiStreamResponse(
-		ctx, e.cfg, e.Identifier(), newProxyAwareHTTPClient(ctx, e.cfg, auth, 0), prepared.httpReq,
+		ctx, e.cfg, e.Identifier(), newOriginBoundHTTPClient(ctx, e.cfg, auth), prepared.httpReq,
 		prepared.to, prepared.responseFormat, req, opts, prepared.body, prepared.reporter,
 	)
 }
@@ -860,7 +860,7 @@ func (e *GeminiExecutor) sendGeminiInteractionsRequest(
 	}
 	recordUpstreamRequest(ctx, e.cfg, httpReq.URL.String(), httpReq.Header.Clone(), body, e.Identifier(), auth)
 
-	httpClient := newProxyAwareHTTPClient(ctx, e.cfg, auth, 0)
+	httpClient := newOriginBoundHTTPClient(ctx, e.cfg, auth)
 	httpResp, errDo := httpClient.Do(httpReq)
 	if errDo != nil {
 		recordAPIResponseError(ctx, e.cfg, errDo, httpResp)
@@ -1221,7 +1221,7 @@ func (e *GeminiExecutor) CountTokens(
 	applyGeminiHeaders(httpReq, auth, opts.Headers)
 	recordUpstreamRequest(ctx, e.cfg, endpointURL, httpReq.Header.Clone(), translatedReq, e.Identifier(), auth)
 
-	httpClient := newProxyAwareHTTPClient(ctx, e.cfg, auth, 0)
+	httpClient := newOriginBoundHTTPClient(ctx, e.cfg, auth)
 	resp, err := httpClient.Do(httpReq)
 	if err != nil {
 		recordAPIResponseError(ctx, e.cfg, err, resp)

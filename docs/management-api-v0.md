@@ -34,6 +34,38 @@ cancellations before dispatch do not spend a turn. Session affinity remains cont
 Home selects its own credentials. CPA uses the dispatch selection reported by Home when one is supplied; it does not use
 the local weighted scheduler to adjust Home's balance.
 
+## Claude-compatible discovery and connectivity probes
+
+The panel uses `POST /api-call` for custom Claude-compatible model discovery and connectivity tests. For hostnames
+outside the known-provider list, both operations require HTTPS, `x-api-key: $TOKEN$`, a non-empty `anthropic-version`,
+and a URL without a query, fragment, or embedded user credentials. `$TOKEN$` belongs only in `x-api-key`.
+
+Model discovery sends `GET` with an empty body to a URL ending in `/v1/models`. Connectivity tests send `POST` with
+`Content-Type: application/json` to a URL ending in `/v1/messages`. The test body contains exactly `model`,
+`max_tokens: 8`, and `messages: [{"role":"user","content":"Hi"}]`. The model is a non-empty, trimmed upstream ID;
+the provider determines whether it is available, so a model can be tested before it is saved. Extra request fields,
+custom messages, tools, streaming, and body token placeholders are rejected. CPA re-encodes the validated JSON before
+sending it, including when the input contained duplicate keys.
+
+For a saved credential, supply its `authIndex`. CPA checks that it is a configuration-backed Claude API key and binds
+the request to the credential's configured `base_url` origin and complete endpoint path. The origin includes the
+scheme, host, and effective port. The model path preserves the configured prefix before any `v1` segment and appends
+`/v1/models`. The messages path uses an existing `/v1/messages` suffix, appends `/messages` to a `/v1` suffix, or appends
+`/v1/messages` to the configured prefix. CPA sends that configuration API key even when the record also contains
+unrelated token metadata.
+
+For a new or edited key, supply `draftToken`. The explicit draft key takes precedence over `authIndex` and is used
+for this discovery or fixed connectivity request without being saved or refreshing another credential.
+
+Custom discovery and connectivity tests follow redirects within the initial HTTPS origin. Each hop retains the
+public-address and DNS checks; a change of host or effective port, a downgrade, or a private target ends the request
+with an error. Proxy selection keeps the request override, selected credential, and deployment-default precedence.
+The response keeps the existing API-call envelope: `status_code`, `header`, and a string `body` containing the upstream
+response, including provider errors.
+
+Stored OAuth grants and other API-call uses retain the existing known-provider policy. Inference through CPA's
+client-facing routes continues to use the client's API key and model permissions.
+
 ## Credential inspection and sign-in
 
 | Request                                | Behavior                                                                                                                                                     | Follow-up                                                                                                                                                        |

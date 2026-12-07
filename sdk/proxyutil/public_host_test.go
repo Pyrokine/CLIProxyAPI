@@ -1,7 +1,9 @@
 package proxyutil
 
 import (
+	"net"
 	"net/http"
+	"net/url"
 	"testing"
 )
 
@@ -65,6 +67,69 @@ func TestPublicHostTransportBlocksPrivateHost(t *testing.T) {
 	}
 	if called {
 		t.Fatal("base transport should not be called")
+	}
+}
+
+func TestPublicHostValidationClassifiesZonedAddresses(t *testing.T) {
+	t.Parallel()
+
+	for _, tt := range []struct {
+		host    string
+		private bool
+	}{
+		{host: "8.8.8.8"},
+		{host: "2606:4700:4700::1111"},
+		{host: "2606:4700:4700::1111%eth0"},
+		{host: "::ffff:8.8.8.8"},
+		{host: "::ffff:8.8.8.8%eth0"},
+		{host: "127.0.0.1", private: true},
+		{host: "::1", private: true},
+		{host: "::1%lo", private: true},
+		{host: "::%lo", private: true},
+		{host: "ff02::1%eth0", private: true},
+		{host: "fd00::1%eth0", private: true},
+		{host: "fe80::1%eth0", private: true},
+		{host: "::ffff:127.0.0.1%lo", private: true},
+		{host: "::ffff:169.254.169.254%eth0", private: true},
+		{host: "::ffff:10.1.2.3%eth0", private: true},
+		{host: "2001:db8::1%eth0", private: true},
+	} {
+		t.Run(
+			tt.host, func(t *testing.T) {
+				t.Parallel()
+				pinnedAddr, private := ResolvePublicHost(tt.host)
+				wantAddr := tt.host
+				if tt.private {
+					wantAddr = ""
+				}
+				if private != tt.private || pinnedAddr != wantAddr {
+					t.Errorf(
+						"ResolvePublicHost(%q) = (%q, %t), want (%q, %t)", tt.host, pinnedAddr, private, wantAddr,
+						tt.private,
+					)
+				}
+				target := (&url.URL{Scheme: "http", Host: net.JoinHostPort(tt.host, "80")}).String()
+				if err := ValidatePublicHTTPURL(target); (err != nil) != tt.private {
+					t.Errorf("ValidatePublicHTTPURL(%q) = %v, want private=%t", target, err, tt.private)
+				}
+				called := false
+				transport := PublicHostTransport(
+					publicHostTestRoundTripper(
+						func(*http.Request) (*http.Response, error) {
+							called = true
+							return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
+						},
+					),
+				)
+				request, err := http.NewRequest(http.MethodGet, target, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := transport.RoundTrip(request); (err != nil) != tt.private || called == tt.private {
+					t.Errorf("RoundTrip(%q): error=%v called=%t, want private=%t", target, err, called, tt.private)
+				}
+			},
+		)
 	}
 }
 
