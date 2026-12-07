@@ -12,7 +12,6 @@ import (
 
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/config"
 	"github.com/Pyrokine/CLIProxyAPI/v6/sdk/pluginstore"
-	"gopkg.in/yaml.v3"
 )
 
 type configYAMLFieldError struct {
@@ -59,9 +58,12 @@ func (h *Handler) previewConfigYAML(body []byte) ([]string, error) {
 // These checks use the submitted YAML before the loader normalizes or discards rules.
 func validateConfigYAMLRules(next *config.Config, previous []byte) ([]string, error) {
 	var original config.Config
-	if len(previous) > 0 && yaml.Unmarshal(previous, &original) != nil {
-		// An unreadable old document cannot identify an unchanged rule.
-		original = config.Config{}
+	if len(previous) > 0 {
+		document, err := decodeConfigYAML(previous)
+		if err != nil || document.Decode(&original) != nil {
+			// An unreadable old document cannot identify an unchanged rule.
+			original = config.Config{}
+		}
 	}
 	var warnings []string
 	for _, section := range []struct {

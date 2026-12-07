@@ -870,11 +870,7 @@ func configYAMLWithManagementSecret(body []byte, secret string) ([]byte, error) 
 	secretNode.Value = secret
 	secretNode.Content = nil
 	secretNode.Alias = nil
-	encoded, err := encodeConfigYAML(document)
-	if err != nil {
-		return nil, err
-	}
-	return config.PreserveConfigYAMLBOM(body, encoded), nil
+	return config.RewriteConfigYAML(body, document)
 }
 
 // ValidateConfigYAML validates a YAML config body without saving.
@@ -935,8 +931,12 @@ func (h *Handler) ValidateConfigYAML(c *gin.Context) {
 
 // validateConfigBody validates a YAML config body and returns the parsed config, warnings, and any error.
 func (h *Handler) validateConfigBody(body []byte, baseline ...[]byte) (*config.Config, []string, error) {
+	document, errDecode := decodeConfigYAML(body)
+	if errDecode != nil {
+		return nil, nil, errDecode
+	}
 	var cfg config.Config
-	if err := yaml.Unmarshal(body, &cfg); err != nil {
+	if err := document.Decode(&cfg); err != nil {
 		return nil, nil, fmt.Errorf("YAML parse error: %w", err)
 	}
 	var warnings []string
@@ -983,7 +983,7 @@ func (h *Handler) GetConfigYAML(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "redaction_failed", "message": err.Error()})
 		return
 	}
-	c.Header("Content-Type", "application/yaml; charset=utf-8")
+	c.Header("Content-Type", "application/yaml")
 	c.Header("ETag", configYAMLETag(data, placeholderKey))
 	c.Header("Cache-Control", "no-store")
 	c.Header("X-Content-Type-Options", "nosniff")

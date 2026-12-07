@@ -45,7 +45,7 @@ func TestFusionConfigYAMLConditionalWritePreservesEncodingAndRejectedBytes(t *te
 		t.Fatalf("readback did not retain BOM and strong revision: %d", current.Code)
 	}
 	for _, invalid := range []string{
-		"port: 8318\n---\nport: 8319\n", "\xff\xfep\x00o\x00r\x00t\x00:\x00 8\x00",
+		"port: 8318\n---\ninvalid: [\n", "\xff\xfep\x00o\x00r\x00t\x00:\x00 8\x00",
 		"port: 8318\nport: 8319\n",
 		"port: 8318\nremote-management:\n  secret-key: 'fixture-malformed-hash'\n# fixture-malformed-hash\n",
 	} {

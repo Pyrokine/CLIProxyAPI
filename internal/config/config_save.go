@@ -84,6 +84,12 @@ func saveConfigPreserveComments(configFile string, cfg *Config, includeDefaults 
 	if cfg == nil {
 		return "", errors.New("config is required")
 	}
+	if err := cfg.ValidateCatalogSources(); err != nil {
+		return "", err
+	}
+	if err := cfg.ValidateClaudeCacheTTL(); err != nil {
+		return "", err
+	}
 	if err := validateStorageSizeConfig(cfg); err != nil {
 		return "", err
 	}
@@ -137,8 +143,8 @@ func saveConfigPreserveComments(configFile string, cfg *Config, includeDefaults 
 	if err != nil {
 		return "", err
 	}
-	var original yaml.Node
-	if err = yaml.Unmarshal(data, &original); err != nil {
+	original, err := decodeConfigYAMLStream(data, true)
+	if err != nil {
 		return "", err
 	}
 	if original.Kind != yaml.DocumentNode || len(original.Content) == 0 {
@@ -409,8 +415,8 @@ func updateConfigNestedScalar(configFile string, path []string, value string, ba
 	if err != nil {
 		return err
 	}
-	var root yaml.Node
-	if err = yaml.Unmarshal(data, &root); err != nil {
+	root, err := decodeConfigYAMLStream(data, true)
+	if err != nil {
 		return err
 	}
 	if root.Kind != yaml.DocumentNode || len(root.Content) == 0 {
@@ -434,17 +440,26 @@ func updateConfigNestedScalar(configFile string, path []string, value string, ba
 }
 
 func writeYAMLNodeWithDigest(filePath string, node *yaml.Node, base *FileSnapshot) (string, error) {
-	var buf bytes.Buffer
-	enc := yaml.NewEncoder(&buf)
-	enc.SetIndent(2)
-	if err := enc.Encode(node); err != nil {
-		_ = enc.Close()
-		return "", err
+	var data []byte
+	if base.Exists() {
+		var errRewrite error
+		data, errRewrite = RewriteConfigYAML(base.Data, node)
+		if errRewrite != nil {
+			return "", errRewrite
+		}
+	} else {
+		var buf bytes.Buffer
+		enc := yaml.NewEncoder(&buf)
+		enc.SetIndent(2)
+		if err := enc.Encode(node); err != nil {
+			_ = enc.Close()
+			return "", err
+		}
+		if err := enc.Close(); err != nil {
+			return "", err
+		}
+		data = buf.Bytes()
 	}
-	if err := enc.Close(); err != nil {
-		return "", err
-	}
-	data := PreserveConfigYAMLBOM(base.Data, buf.Bytes())
 	written, err := WriteConfigFile(filePath, data, base)
 	if !written.Exists() {
 		return "", err

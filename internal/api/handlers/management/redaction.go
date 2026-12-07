@@ -157,7 +157,7 @@ func redactConfigYAML(data []byte) ([]byte, error) {
 }
 
 func redactConfigYAMLWithKey(data []byte, placeholderKey [32]byte) ([]byte, error) {
-	document, err := decodeConfigYAML(data)
+	document, err := decodeConfigYAMLRedactionStream(data)
 	if err != nil {
 		return nil, err
 	}
@@ -173,11 +173,7 @@ func redactConfigYAMLWithKey(data []byte, placeholderKey [32]byte) ([]byte, erro
 		anchor.node.Anchor = anchor.placeholder
 	}
 	syncConfigYAMLAliasValues(document, make(map[*yaml.Node]struct{}))
-	encoded, err := encodeConfigYAML(document)
-	if err != nil {
-		return nil, err
-	}
-	return config.PreserveConfigYAMLBOM(data, encoded), nil
+	return rewriteConfigYAMLRedactionStream(data, document)
 }
 
 func restoreConfigYAMLPlaceholders(data []byte, source []byte) ([]byte, error) {
@@ -189,7 +185,7 @@ func restoreConfigYAMLPlaceholdersWithKey(
 	source []byte,
 	placeholderKey [32]byte,
 ) ([]byte, error) {
-	sourceDocument, err := decodeConfigYAML(source)
+	sourceDocument, err := decodeConfigYAMLRedactionStream(source)
 	if err != nil {
 		return nil, fmt.Errorf("decode current config YAML: %w", err)
 	}
@@ -197,7 +193,7 @@ func restoreConfigYAMLPlaceholdersWithKey(
 	if err != nil {
 		return nil, err
 	}
-	document, err := decodeConfigYAML(data)
+	document, err := decodeConfigYAMLRedactionStream(data)
 	if err != nil {
 		return nil, err
 	}
@@ -282,20 +278,20 @@ func restoreConfigYAMLPlaceholdersWithKey(
 		return nil, err
 	}
 
+	scalarSource := config.ConfigYAMLScalarSource{
+		Data: source, Root: sourceDocument, Nodes: make(map[*yaml.Node]*yaml.Node, len(restoreNodes)),
+	}
 	for node, secret := range restoreNodes {
 		node.Value = secret.value
 		node.Tag = secret.tag
 		node.Style = secret.style
+		scalarSource.Nodes[node] = secret.node
 	}
 	for node, anchor := range restoreAnchors {
 		node.Anchor = anchor.value
 	}
 	syncConfigYAMLAliasValues(document, make(map[*yaml.Node]struct{}))
-	encoded, err := encodeConfigYAML(document)
-	if err != nil {
-		return nil, err
-	}
-	return config.PreserveConfigYAMLBOM(data, encoded), nil
+	return rewriteConfigYAMLRedactionStream(data, document, scalarSource)
 }
 
 func configYAMLClientKeyLocation(path string) string {
@@ -374,7 +370,7 @@ func configYAMLSemanticLocation(path string) string {
 }
 
 func configYAMLContainsPlaceholder(data []byte) (bool, error) {
-	document, err := decodeConfigYAML(data)
+	document, err := decodeConfigYAMLRedactionStream(data)
 	if err != nil {
 		return false, err
 	}
@@ -390,22 +386,38 @@ func configYAMLContainsPlaceholder(data []byte) (bool, error) {
 }
 
 func decodeConfigYAML(data []byte) (*yaml.Node, error) {
-	if !config.YAMLWritableEncoding(data) {
-		return nil, errors.New("config YAML requires UTF-8 without NUL bytes")
-	}
-	var document yaml.Node
-	decoder := yaml.NewDecoder(bytes.NewReader(data))
-	if err := decoder.Decode(&document); err != nil {
+	documents, err := config.DecodeConfigYAMLDocuments(data)
+	if err != nil {
 		return nil, fmt.Errorf("decode config YAML: %w", err)
 	}
-	var extra yaml.Node
-	if err := decoder.Decode(&extra); err != io.EOF {
-		if err == nil {
-			err = errors.New("unexpected trailing YAML document")
-		}
-		return nil, fmt.Errorf("decode config YAML: %w", err)
+	if len(documents) == 0 {
+		return nil, errors.New("config YAML has no document")
 	}
-	return &document, nil
+	return documents[0], nil
+}
+
+func decodeConfigYAMLRedactionStream(data []byte) (*yaml.Node, error) {
+	documents, err := config.DecodeConfigYAMLDocuments(data)
+	if err != nil {
+		return nil, err
+	}
+	stream := &yaml.Node{Kind: yaml.DocumentNode}
+	for _, document := range documents {
+		stream.Content = append(stream.Content, document.Content...)
+	}
+	return stream, nil
+}
+
+func rewriteConfigYAMLRedactionStream(
+	data []byte,
+	stream *yaml.Node,
+	restored ...config.ConfigYAMLScalarSource,
+) ([]byte, error) {
+	documents := make([]*yaml.Node, len(stream.Content))
+	for i, root := range stream.Content {
+		documents[i] = &yaml.Node{Kind: yaml.DocumentNode, Content: []*yaml.Node{root}}
+	}
+	return config.RewriteConfigYAMLDocuments(data, documents, restored...)
 }
 
 func encodeConfigYAML(document *yaml.Node) ([]byte, error) {

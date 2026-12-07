@@ -1,7 +1,6 @@
 package config
 
 import (
-	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -181,17 +180,7 @@ func MigrateRoutingSessionAffinityYAML(data []byte) ([]byte, error) {
 	destination := getOrCreateMapValue(root, "routing")
 	normalized.Anchor = destination.Anchor
 	*destination = *normalized
-	var output bytes.Buffer
-	encoder := yaml.NewEncoder(&output)
-	encoder.SetIndent(2)
-	if err := encoder.Encode(&document); err != nil {
-		_ = encoder.Close()
-		return nil, err
-	}
-	if err := encoder.Close(); err != nil {
-		return nil, err
-	}
-	return PreserveConfigYAMLBOM(data, output.Bytes()), nil
+	return RewriteConfigYAML(data, &document)
 }
 
 func validateDeploymentByteLimits(node *yaml.Node) error {
@@ -260,6 +249,12 @@ func (cfg *Config) UnmarshalYAML(node *yaml.Node) error {
 	}
 	type configFields Config
 	if err = node.Decode((*configFields)(cfg)); err != nil {
+		return err
+	}
+	cfg.ModelsCatalogSource = strings.TrimSpace(cfg.ModelsCatalogSource)
+	cfg.CodexModelsCatalogSource = strings.TrimSpace(cfg.CodexModelsCatalogSource)
+	cfg.DevinModelsCatalogSource = strings.TrimSpace(cfg.DevinModelsCatalogSource)
+	if err := cfg.ValidateCatalogSources(); err != nil {
 		return err
 	}
 	cfg.CodexSIWCClientID = strings.TrimSpace(cfg.CodexSIWCClientID)

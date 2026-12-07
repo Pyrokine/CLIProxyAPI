@@ -22,16 +22,16 @@ func TestConfigStreamReadsFirstDocumentAndRejectsLossySaves(t *testing.T) {
 		t.Fatalf("load first document: config=%v error=%v", cfg != nil, err)
 	}
 	cfg.Port = 8319
-	if err = SaveConfigPreserveComments(path, cfg); err == nil {
-		t.Fatal("typed save must preserve the multi-document original")
+	if err = SaveConfigPreserveComments(path, cfg); err != nil {
+		t.Fatal(err)
 	}
 	if err = SaveConfigPreserveCommentsUpdateNestedScalar(
 		path, []string{"remote-management", "secret-key"}, "fixture",
-	); err == nil {
-		t.Fatal("nested scalar save must preserve the multi-document original")
+	); err != nil {
+		t.Fatal(err)
 	}
-	if got, err := os.ReadFile(path); err != nil || !bytes.Equal(got, valid) {
-		t.Fatalf("rejected save changed the original: %v", err)
+	if got, err := os.ReadFile(path); err != nil || !bytes.HasSuffix(got, []byte("---\nport: 8318\n# archive\n")) {
+		t.Fatalf("save changed archived documents: %v", err)
 	}
 	if _, err = ParseConfigBytes([]byte("port: 8317\n---\nunknown: [\n")); err == nil {
 		t.Fatal("parse accepted an incomplete trailing document")
@@ -59,8 +59,9 @@ func TestConfigStreamKeepsBOMAndAliases(t *testing.T) {
 		!bytes.Contains(got, []byte("*label")) {
 		t.Fatalf("UTF-8 BOM, comment or alias was lost: %v", err)
 	}
-	if _, err = MigrateRoutingSessionAffinityYAML([]byte{0xff, 0xfe, 'x', 0, ':', 0, ' ', 0, '1', 0}); err == nil {
-		t.Fatal("rewrite accepted YAML encoded in UTF-16")
+	utf16 := []byte{0xff, 0xfe, 'x', 0, ':', 0, ' ', 0, '1', 0}
+	if got, err := MigrateRoutingSessionAffinityYAML(utf16); err != nil || !bytes.Equal(got, utf16) {
+		t.Fatalf("UTF-16 no-op changed encoding: %v", err)
 	}
 }
 

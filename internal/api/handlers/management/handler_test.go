@@ -2789,12 +2789,12 @@ func TestPutConfigYAMLWithoutCurrentFileOnlyRejectsValidPlaceholders(t *testing.
 	)
 }
 
-func TestConfigYAMLRejectsMultipleDocuments(t *testing.T) {
+func TestConfigYAMLRejectsInvalidArchivedDocument(t *testing.T) {
 	t.Setenv("MANAGEMENT_PASSWORD", "")
 	cfg := &config.Config{APIKeys: []string{"sk-yaml-multi-doc-secret"}}
 	tmpDir := t.TempDir()
 	configPath := filepath.Join(tmpDir, "config.yaml")
-	multipleDocuments := "api-keys:\n  - sk-yaml-multi-doc-secret\n---\nport: 8317\n"
+	multipleDocuments := "api-keys:\n  - sk-yaml-multi-doc-secret\n---\nport: [\n"
 	if err := os.WriteFile(configPath, []byte(multipleDocuments), 0o600); err != nil {
 		t.Fatal(err)
 	}

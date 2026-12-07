@@ -145,6 +145,7 @@ func validateTransientErrorCooldownYAML(data []byte) error {
 // defaultConfigForYAML supplies defaults for keys absent from the YAML document.
 func defaultConfigForYAML() Config {
 	var cfg Config
+	cfg.Routing.SessionAffinityRebindOnModels = []string{}
 	cfg.Host = "127.0.0.1" // Default to loopback only; explicit config required for network exposure.
 	cfg.ErrorLogsMaxFiles = defaultErrorLogsMaxFiles
 	cfg.RedisUsageQueueRetentionSeconds = 60
@@ -183,7 +184,10 @@ func LoadConfigOptional(configFile string, optional bool) (*Config, error) {
 		return nil, fmt.Errorf("failed to read config file: %w", err)
 	}
 
-	data := base.Data
+	data, err := ConfigYAMLParsingBytes(base.Data)
+	if err != nil {
+		return nil, fmt.Errorf("failed to decode config file: %w", err)
+	}
 	// In cloud deploy mode (optional=true), if file is empty or contains only whitespace, return empty config.
 	if optional && len(data) == 0 {
 		return &Config{CredentialInFlight: DefaultCredentialInFlightConfig()}, nil
@@ -382,9 +386,8 @@ var ErrInvalidLastGoodSnapshot = errors.New("current configuration is invalid; l
 
 // SaveLastGoodSnapshot backs up a valid revision without re-reading the source file.
 func SaveLastGoodSnapshot(configFilePath string, data []byte) error {
-	var document yaml.Node
-	if err := yaml.Unmarshal(data, &document); err != nil || len(document.Content) != 1 ||
-		document.Content[0].Kind != yaml.MappingNode {
+	document, errDecode := decodeConfigYAMLStream(data, false)
+	if errDecode != nil || len(document.Content) != 1 || document.Content[0].Kind != yaml.MappingNode {
 		return ErrInvalidLastGoodSnapshot
 	}
 	if _, err := ParseConfigBytes(data); err != nil {
