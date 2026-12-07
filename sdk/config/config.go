@@ -20,6 +20,9 @@ type ClaudeClientConfig = internalconfig.ClaudeClientConfig
 type Config = internalconfig.Config
 
 type StreamingConfig = internalconfig.StreamingConfig
+type ClaudeConfig = internalconfig.ClaudeConfig
+type CloakConfig = internalconfig.CloakConfig
+type DevinConfig = internalconfig.DevinConfig
 type ClaudeCodeConfig = internalconfig.ClaudeCodeConfig
 type ModelCatalogConfig = internalconfig.ModelCatalogConfig
 type ModelCatalogModel = internalconfig.ModelCatalogModel

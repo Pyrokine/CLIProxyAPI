@@ -2308,6 +2308,14 @@ func (s *Service) applyConfigUpdateRuntimeGenerationOptions(
 		s.endConfigPublication()
 		return false, fmt.Errorf("cliproxy: invalid credential weight: %w", errValidate)
 	}
+	if err := newCfg.ValidateCatalogSources(); err != nil {
+		s.endConfigPublication()
+		return false, err
+	}
+	if err := newCfg.ValidateClaudeCacheTTL(); err != nil {
+		s.endConfigPublication()
+		return false, err
+	}
 	if err := newCfg.Routing.ValidateSessionAffinityRebindOn(); err != nil {
 		s.endConfigPublication()
 		return false, fmt.Errorf("cliproxy: %w", err)
@@ -3546,6 +3554,7 @@ func (s *Service) publishConfig(cfg *config.Config, auths ...*coreauth.Auth) {
 	s.cancelAllModelRefreshesLocked(false)
 	s.cfgMu.Lock()
 	s.cfg = cfg
+	registry.SetCatalogSources(cfg.CatalogSources())
 	// A catalog-only publication leaves credential positions unchanged.
 	if auths != nil {
 		s.configAuthIndices = make(map[string]string, len(auths))

@@ -70,7 +70,11 @@ func TestCatalogFetchRejectsPrivateInitialAndRedirectTargets(t *testing.T) {
 						}, nil
 					},
 				)
-				if response, err := catalogHTTPClient().Get(target); err == nil {
+				client, err := catalogHTTPClient("")
+				if err != nil {
+					t.Fatal(err)
+				}
+				if response, err := client.Get(target); err == nil {
 					_ = response.Body.Close()
 					t.Fatalf("private initial target accepted: %s", target)
 				}
@@ -80,13 +84,13 @@ func TestCatalogFetchRejectsPrivateInitialAndRedirectTargets(t *testing.T) {
 				modelsURLs = []string{"http://8.8.8.8/models"}
 				devinModelsURLs = []string{"http://8.8.8.8/devin"}
 				codexClientModelsURLs = []string{"http://8.8.8.8/codex"}
-				if data, _ := fetchModelsFromRemote(context.Background(), getModels()); data != nil {
+				if data, _, _ := fetchModelsFromRemote(context.Background(), getModels()); data != nil {
 					t.Fatal("model catalog followed private redirect")
 				}
 				if data, _, err := fetchDevinModelsFromRemote(context.Background()); err == nil || data != nil {
 					t.Fatal("Devin catalog followed private redirect")
 				}
-				if data, _ := fetchCodexClientModelsFromRemote(context.Background()); data != nil {
+				if data, _, _ := fetchCodexClientModelsFromRemote(context.Background()); data != nil {
 					t.Fatal("Codex catalog followed private redirect")
 				}
 				if calls != 3 {

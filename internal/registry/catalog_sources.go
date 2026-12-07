@@ -3,8 +3,136 @@ package registry
 import (
 	"context"
 	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
 	"sync"
+
+	"github.com/Pyrokine/CLIProxyAPI/v6/sdk/proxyutil"
 )
+
+// CatalogSources binds a refresh to one configuration snapshot.
+type CatalogSources struct {
+	Models   string
+	Codex    string
+	Devin    string
+	ProxyURL string
+}
+
+type catalogSourcesKey struct{}
+
+var catalogSourceConfig struct {
+	sync.RWMutex
+	value CatalogSources
+}
+
+func SetCatalogSources(sources CatalogSources) {
+	catalogSourceConfig.Lock()
+	catalogSourceConfig.value = sources
+	catalogSourceConfig.Unlock()
+}
+
+func catalogSourcesSnapshot(ctx context.Context) CatalogSources {
+	if sources, ok := ctx.Value(catalogSourcesKey{}).(CatalogSources); ok {
+		return sources
+	}
+	catalogSourceConfig.RLock()
+	defer catalogSourceConfig.RUnlock()
+	return catalogSourceConfig.value
+}
+
+func catalogSourceURLs(source string, defaults []string) []string {
+	if source = strings.TrimSpace(source); source != "" {
+		return []string{source}
+	}
+	return defaults
+}
+
+// ValidateCatalogSource validates syntax without accessing the configured resource.
+func ValidateCatalogSource(source string) error {
+	source = strings.TrimSpace(source)
+	if source == "" || filepath.IsAbs(source) {
+		return nil
+	}
+	parsed, err := url.Parse(source)
+	if err != nil || parsed.User != nil || parsed.Fragment != "" {
+		return errors.New("catalog source must be an HTTP(S) URL or an absolute file path")
+	}
+	if err := proxyutil.ValidateHTTPURL(source); err != nil {
+		return errors.New("catalog source must be an HTTP(S) URL or an absolute file path")
+	}
+	return nil
+}
+
+func readCatalogSource(ctx context.Context, source, proxyURL string, limit int64) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err := ValidateCatalogSource(source); err != nil {
+		return nil, err
+	}
+	var reader io.ReadCloser
+	readContext := ctx
+	if filepath.IsAbs(source) {
+		if info, err := os.Stat(source); err != nil || !info.Mode().IsRegular() {
+			return nil, errors.New("catalog source must be a readable regular file")
+		}
+		file, err := os.Open(source)
+		if err != nil {
+			return nil, errors.New("cannot open catalog source file")
+		}
+		info, err := file.Stat()
+		if err != nil || !info.Mode().IsRegular() {
+			_ = file.Close()
+			return nil, errors.New("catalog source must be a regular file")
+		}
+		reader = file
+	} else {
+		client, err := catalogHTTPClient(proxyURL)
+		if err != nil {
+			return nil, err
+		}
+		requestCtx, cancel := context.WithTimeout(ctx, modelsFetchTimeout)
+		defer cancel()
+		readContext = requestCtx
+		request, err := http.NewRequestWithContext(requestCtx, http.MethodGet, source, nil)
+		if err != nil {
+			return nil, errors.New("cannot create catalog request")
+		}
+		response, err := client.Do(request)
+		if err != nil {
+			if requestCtx.Err() != nil {
+				return nil, requestCtx.Err()
+			}
+			return nil, errors.New("catalog request failed")
+		}
+		if response.StatusCode != http.StatusOK {
+			_ = response.Body.Close()
+			return nil, fmt.Errorf("catalog source returned status %d", response.StatusCode)
+		}
+		if response.ContentLength > limit {
+			_ = response.Body.Close()
+			return nil, fmt.Errorf("catalog source payload exceeds %d bytes", limit)
+		}
+		reader = response.Body
+	}
+	data, err := io.ReadAll(io.LimitReader(reader, limit+1))
+	closeErr := reader.Close()
+	if err != nil || closeErr != nil {
+		if readContext.Err() != nil {
+			return nil, readContext.Err()
+		}
+		return nil, errors.New("cannot read catalog source")
+	}
+	if int64(len(data)) > limit {
+		return nil, fmt.Errorf("catalog source payload exceeds %d bytes", limit)
+	}
+	return data, readContext.Err()
+}
 
 // CatalogSourceStatus 记录一次单独的目录刷新结果。
 type CatalogSourceStatus struct {
@@ -36,7 +164,16 @@ func (g catalogRefreshGate) lock(ctx context.Context) (func(), error) {
 }
 
 // RefreshModelCatalogs 使用现有发布入口分别刷新主目录、Codex 客户端目录和 Devin 目录。
-func RefreshModelCatalogs(ctx context.Context) (CatalogMeta, map[string]CatalogSourceStatus, error) {
+func RefreshModelCatalogs(ctx context.Context, configured ...CatalogSources) (
+	CatalogMeta,
+	map[string]CatalogSourceStatus,
+	error,
+) {
+	sources := catalogSourcesSnapshot(ctx)
+	if len(configured) > 0 {
+		sources = configured[0]
+	}
+	ctx = context.WithValue(ctx, catalogSourcesKey{}, sources)
 	catalogs, err := refreshCatalogSources(
 		ctx, map[string]func(context.Context) (string, error){
 			"catalog": func(ctx context.Context) (string, error) {

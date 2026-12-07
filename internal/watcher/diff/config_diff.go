@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net/url"
 	"reflect"
+	"slices"
 	"strings"
 
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/config"
@@ -17,6 +18,36 @@ func BuildConfigChangeDetails(oldCfg, newCfg *config.Config) []string {
 		return changes
 	}
 
+	for _, field := range []struct{ name, old, next string }{
+		{"models-catalog-source", oldCfg.ModelsCatalogSource, newCfg.ModelsCatalogSource},
+		{"codex-models-catalog-source", oldCfg.CodexModelsCatalogSource, newCfg.CodexModelsCatalogSource},
+		{"devin-models-catalog-source", oldCfg.DevinModelsCatalogSource, newCfg.DevinModelsCatalogSource},
+	} {
+		if field.old != field.next {
+			changes = append(changes, field.name+": updated")
+		}
+	}
+	if oldCfg.Claude.CloakCacheTTL != newCfg.Claude.CloakCacheTTL {
+		changes = append(
+			changes,
+			fmt.Sprintf("claude.cloak-cache-ttl: %q -> %q", oldCfg.Claude.CloakCacheTTL, newCfg.Claude.CloakCacheTTL),
+		)
+	}
+	if oldCfg.Devin.ModelLevelCooling != newCfg.Devin.ModelLevelCooling {
+		changes = append(
+			changes, fmt.Sprintf(
+				"devin.model-level-cooling: %t -> %t", oldCfg.Devin.ModelLevelCooling, newCfg.Devin.ModelLevelCooling,
+			),
+		)
+	}
+	if !slices.Equal(oldCfg.Routing.SessionAffinityRebindOnModels, newCfg.Routing.SessionAffinityRebindOnModels) {
+		changes = append(
+			changes, fmt.Sprintf(
+				"routing.session-affinity-rebind-on-models: updated (%d -> %d entries)",
+				len(oldCfg.Routing.SessionAffinityRebindOnModels), len(newCfg.Routing.SessionAffinityRebindOnModels),
+			),
+		)
+	}
 	// Simple scalars
 	if oldCfg.Port != newCfg.Port {
 		changes = append(changes, fmt.Sprintf("port: %d -> %d", oldCfg.Port, newCfg.Port))
@@ -631,6 +662,12 @@ func BuildConfigChangeDetails(oldCfg, newCfg *config.Config) []string {
 				changes = append(changes, fmt.Sprintf("claude[%d].cloak: deleted", i))
 			}
 			if o.Cloak != nil && n.Cloak != nil {
+				if o.Cloak.CacheTTL != n.Cloak.CacheTTL {
+					changes = append(
+						changes,
+						fmt.Sprintf("claude[%d].cloak.cache-ttl: %q -> %q", i, o.Cloak.CacheTTL, n.Cloak.CacheTTL),
+					)
+				}
 				if strings.TrimSpace(o.Cloak.Mode) != strings.TrimSpace(n.Cloak.Mode) {
 					changes = append(
 						changes, fmt.Sprintf("claude[%d].cloak.mode: %s -> %s", i, o.Cloak.Mode, n.Cloak.Mode),

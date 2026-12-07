@@ -254,6 +254,8 @@ routing:
     # never retains the binding while the credential remains eligible for the request.
     # Home manages its own credential selection.
     session-affinity-rebind-on: 'any'
+    # Matching models retain their credential binding (never policy).
+    session-affinity-rebind-on-models: []
     # Expire inactive session bindings after this duration.
     session-affinity-ttl: '1h'
     # Subagents inherit the parent credential by default across Claude, Codex, Antigravity, Gemini,
@@ -277,6 +279,13 @@ auto-refresh-interval: 3
 # Interval (hours) for fetching the upstream model catalog.
 # Set to 0 to disable periodic model refresh. Default: 3.
 model-refresh-interval: 3
+# Optional HTTP(S) URL or absolute server file path for each catalog. Empty restores built-in sources.
+models-catalog-source: ''
+codex-models-catalog-source: ''
+devin-models-catalog-source: ''
+# Limit Devin daily and weekly quota cooldowns to the requested model when enabled.
+devin:
+    model-level-cooling: false
 # When > 0, emit blank lines every N seconds for non-streaming responses to prevent idle timeouts.
 nonstream-keepalive-interval: 0
 # Base model used by the legacy hosted image_generation tool path for GPT Image 2 and 2.5 requests
@@ -291,6 +300,9 @@ quota-refresh:
     max-interval: 1800
 # Claude provider behavior.
 claude:
+    # Lifetime of CPA-created cache markers: empty (existing defaults), 5m, or 1h.
+    # Per-key cloak.cache-ttl and OAuth cloak_cache_ttl override this value.
+    cloak-cache-ttl: ''
     # Cool down only the rejected model on a shared 429. Default false cools the credential.
     model-level-cooling: false
     # Enable Codex tool search on Claude routes that support deferred tools.

@@ -3,8 +3,7 @@ package registry
 import (
 	"context"
 	"errors"
-	"io"
-	"net/http"
+	"strings"
 	"sync"
 	"time"
 
@@ -65,13 +64,13 @@ func tryRefreshCodexClientModels(ctx context.Context, label string) (string, err
 		return "", err
 	}
 	defer unlock()
-	data, sourceURL := fetchCodexClientModelsFromRemote(ctx)
+	data, sourceURL, errFetch := fetchCodexClientModelsFromRemote(ctx)
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
-	if data == nil {
-		log.Warnf("%s: fetch failed from all URLs, keeping current data", label)
-		return "", errors.New("the Codex client model catalog unavailable")
+	if errFetch != nil {
+		log.Warnf("%s: %v; keeping current data", label, errFetch)
+		return sourceURL, errFetch
 	}
 
 	changed, err := loadCodexClientModelsFromBytes(data, sourceURL)
@@ -80,59 +79,30 @@ func tryRefreshCodexClientModels(ctx context.Context, label string) (string, err
 		return "", err
 	}
 	if !changed {
-		log.Infof("%s completed from %s, no changes detected", label, sourceURL)
+		log.Infof("%s completed, no changes detected", label)
 		return sourceURL, nil
 	}
-	log.Infof("%s completed from %s, catalog updated", label, sourceURL)
+	log.Infof("%s completed, catalog updated", label)
 	return sourceURL, nil
 }
 
-func fetchCodexClientModelsFromRemote(ctx context.Context) ([]byte, string) {
-	client := catalogHTTPClient()
-	for _, sourceURL := range codexClientModelsURLs {
-		reqCtx, cancel := context.WithTimeout(ctx, modelsFetchTimeout)
-		req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, sourceURL, nil)
+func fetchCodexClientModelsFromRemote(ctx context.Context) ([]byte, string, error) {
+	sources := catalogSourcesSnapshot(ctx)
+	var lastErr error
+	for _, source := range catalogSourceURLs(sources.Codex, codexClientModelsURLs) {
+		data, err := readCatalogSource(ctx, source, sources.ProxyURL, maxCodexClientModelsSize)
 		if err != nil {
-			cancel()
-			log.Debugf("Codex client models fetch request creation failed for %s: %v", sourceURL, err)
-			continue
-		}
-
-		resp, err := client.Do(req)
-		if err != nil {
-			cancel()
-			log.Debugf("Codex client models fetch failed from %s: %v", sourceURL, err)
-			continue
-		}
-		if resp.StatusCode != http.StatusOK {
-			if errClose := resp.Body.Close(); errClose != nil {
-				log.Debugf("Codex client models response close failed for %s: %v", sourceURL, errClose)
-			}
-			cancel()
-			log.Debugf("Codex client models fetch returned %d from %s", resp.StatusCode, sourceURL)
-			continue
-		}
-
-		data, errRead := io.ReadAll(io.LimitReader(resp.Body, maxCodexClientModelsSize+1))
-		errClose := resp.Body.Close()
-		cancel()
-		if errRead != nil {
-			log.Debugf("Codex client models fetch read error from %s: %v", sourceURL, errRead)
-			continue
-		}
-		if errClose != nil {
-			log.Debugf("Codex client models response close failed for %s: %v", sourceURL, errClose)
-			continue
-		}
-		if len(data) > maxCodexClientModelsSize {
-			log.Warnf("Codex client models fetch from %s exceeded %d bytes", sourceURL, maxCodexClientModelsSize)
+			lastErr = err
 			continue
 		}
 		if err := ValidateCodexClientModelsJSON(data); err != nil {
-			log.Warnf("Codex client models validate failed from %s: %v", sourceURL, err)
+			lastErr = errors.New("invalid Codex client models catalog")
 			continue
 		}
-		return data, sourceURL
+		return data, source, nil
 	}
-	return nil, ""
+	if lastErr == nil {
+		lastErr = errors.New("no Codex client model catalog sources configured")
+	}
+	return nil, strings.TrimSpace(sources.Codex), lastErr
 }

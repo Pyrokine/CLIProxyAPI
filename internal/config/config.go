@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"time"
 
@@ -228,8 +229,39 @@ type Config struct {
 	// Set to 0 to disable auto-refresh. Default: 3.
 	ModelRefreshInterval int `yaml:"model-refresh-interval" json:"model-refresh-interval"`
 
+	// External catalog sources accept an HTTP(S) URL or an absolute server file path.
+	// Empty values use the built-in sources.
+	ModelsCatalogSource      string `yaml:"models-catalog-source" json:"models-catalog-source"`
+	CodexModelsCatalogSource string `yaml:"codex-models-catalog-source" json:"codex-models-catalog-source"`
+	DevinModelsCatalogSource string `yaml:"devin-models-catalog-source" json:"devin-models-catalog-source"`
+
 	// Payload defines default and override rules for provider payload parameters.
 	Payload PayloadConfig `yaml:"payload" json:"payload"`
+}
+
+// CatalogSources returns the source and proxy settings used for one catalog refresh.
+func (cfg *Config) CatalogSources() registry.CatalogSources {
+	if cfg == nil {
+		return registry.CatalogSources{}
+	}
+	return registry.CatalogSources{
+		Models: cfg.ModelsCatalogSource, Codex: cfg.CodexModelsCatalogSource,
+		Devin: cfg.DevinModelsCatalogSource, ProxyURL: cfg.ProxyURL,
+	}
+}
+
+// ValidateCatalogSources checks sources supplied by SDK callers before saving or publication.
+func (cfg *Config) ValidateCatalogSources() error {
+	for _, source := range []struct{ name, value string }{
+		{"models-catalog-source", cfg.ModelsCatalogSource},
+		{"codex-models-catalog-source", cfg.CodexModelsCatalogSource},
+		{"devin-models-catalog-source", cfg.DevinModelsCatalogSource},
+	} {
+		if err := registry.ValidateCatalogSource(source.value); err != nil {
+			return fmt.Errorf("%s: %w", source.name, err)
+		}
+	}
+	return nil
 }
 
 // PluginsConfig holds dynamic plugin system settings.
@@ -392,6 +424,9 @@ type AntigravityConnectionPoolConfig struct {
 
 // DevinConfig configures provider-wide Devin request behavior.
 type DevinConfig struct {
+	// ModelLevelCooling limits daily and weekly quota cooldowns to the requested model.
+	ModelLevelCooling bool `yaml:"model-level-cooling" json:"model-level-cooling"`
+
 	// SensitiveWords lists words whose matching system-prompt lines are removed before obfuscation.
 	SensitiveWords []string `yaml:"sensitive-words,omitempty" json:"sensitive-words,omitempty"`
 }
@@ -404,6 +439,9 @@ type XAIConfig struct {
 
 // ClaudeConfig configures provider-wide Claude request behavior.
 type ClaudeConfig struct {
+	// CloakCacheTTL sets the lifetime of cache markers created by CPA: empty, 5m, or 1h.
+	CloakCacheTTL string `yaml:"cloak-cache-ttl" json:"cloak-cache-ttl,omitempty"`
+
 	// ModelLevelCooling limits Claude quota cooldowns to the requested model.
 	ModelLevelCooling bool `yaml:"model-level-cooling" json:"model-level-cooling"`
 
@@ -636,6 +674,9 @@ type routingConfig struct {
 
 	// SessionAffinityRebindOn controls rebinding after an unavailable credential: any (default), quota, or never.
 	SessionAffinityRebindOn string `yaml:"session-affinity-rebind-on,omitempty" json:"session-affinity-rebind-on,omitempty"`
+
+	// SessionAffinityRebindOnModels applies the never policy to matching models.
+	SessionAffinityRebindOnModels []string `yaml:"session-affinity-rebind-on-models" json:"session-affinity-rebind-on-models"`
 }
 
 // ValidateSessionAffinityRebindOn checks a programmatically supplied routing policy.
@@ -783,6 +824,65 @@ type CloakConfig struct {
 	// CacheUserID controls whether Claude user_id values are cached per API key.
 	// When false, a fresh random user_id is generated for every request.
 	CacheUserID *bool `yaml:"cache-user-id,omitempty" json:"cache-user-id,omitempty"`
+
+	// CacheTTL overrides the global lifetime of CPA-created cache markers.
+	CacheTTL string `yaml:"cache-ttl,omitempty" json:"cache-ttl,omitempty"`
+}
+
+// NormalizeClaudeCacheTTL validates and normalizes a configured cache marker lifetime.
+func NormalizeClaudeCacheTTL(value string) (string, error) {
+	value = strings.ToLower(strings.TrimSpace(value))
+	switch value {
+	case "", "5m", "1h":
+		return value, nil
+	default:
+		return "", errors.New("cache TTL must be empty, 5m, or 1h")
+	}
+}
+
+func (c *ClaudeConfig) UnmarshalYAML(node *yaml.Node) error {
+	type fields ClaudeConfig
+	decoded := fields(*c)
+	if err := node.Decode(&decoded); err != nil {
+		return err
+	}
+	value, err := NormalizeClaudeCacheTTL(decoded.CloakCacheTTL)
+	if err != nil {
+		return errors.New("claude.cloak-cache-ttl: " + err.Error())
+	}
+	decoded.CloakCacheTTL = value
+	*c = ClaudeConfig(decoded)
+	return nil
+}
+
+func (c *CloakConfig) UnmarshalYAML(node *yaml.Node) error {
+	type fields CloakConfig
+	decoded := fields(*c)
+	if err := node.Decode(&decoded); err != nil {
+		return err
+	}
+	value, err := NormalizeClaudeCacheTTL(decoded.CacheTTL)
+	if err != nil {
+		return errors.New("cloak.cache-ttl: " + err.Error())
+	}
+	decoded.CacheTTL = value
+	*c = CloakConfig(decoded)
+	return nil
+}
+
+func (c *CloakConfig) UnmarshalJSON(data []byte) error {
+	type fields CloakConfig
+	decoded := fields(*c)
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		return err
+	}
+	value, err := NormalizeClaudeCacheTTL(decoded.CacheTTL)
+	if err != nil {
+		return errors.New("cloak.cache-ttl: " + err.Error())
+	}
+	decoded.CacheTTL = value
+	*c = CloakConfig(decoded)
+	return nil
 }
 
 // ClaudeKey represents the configuration for a Claude API key,

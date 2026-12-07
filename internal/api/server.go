@@ -533,6 +533,7 @@ func NewServer(
 	configFilePath string,
 	opts ...ServerOption,
 ) *Server {
+	registry.SetCatalogSources(cfg.CatalogSources())
 	optionState := &serverOptionConfig{
 		requestLoggerFactory: defaultRequestLoggerFactory,
 	}
@@ -3544,6 +3545,7 @@ func (s *Server) setConfig(cfg *config.Config) {
 	}
 	s.cfgMu.Lock()
 	s.cfg = cfg
+	registry.SetCatalogSources(cfg.CatalogSources())
 	s.cfgMu.Unlock()
 }
 

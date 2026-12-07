@@ -3,6 +3,7 @@ package config
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"maps"
 	"slices"
 	"sort"
@@ -362,6 +363,7 @@ func NormalizeCloakConfig(cloak *CloakConfig) *CloakConfig {
 		return nil
 	}
 	cloak.Mode = strings.TrimSpace(cloak.Mode)
+	cloak.CacheTTL = strings.ToLower(strings.TrimSpace(cloak.CacheTTL))
 	cloak.SensitiveWords = trimNonEmptyStrings(cloak.SensitiveWords)
 	return cloak
 }
@@ -548,4 +550,19 @@ func NormalizeOAuthExcludedModels(entries map[string][]string) map[string][]stri
 		return nil
 	}
 	return out
+}
+
+// ValidateClaudeCacheTTL checks cache lifetimes supplied by SDK callers before publication.
+func (cfg *Config) ValidateClaudeCacheTTL() error {
+	if _, err := NormalizeClaudeCacheTTL(cfg.Claude.CloakCacheTTL); err != nil {
+		return fmt.Errorf("claude.cloak-cache-ttl: %w", err)
+	}
+	for i, key := range cfg.ClaudeKey {
+		if key.Cloak != nil {
+			if _, err := NormalizeClaudeCacheTTL(key.Cloak.CacheTTL); err != nil {
+				return fmt.Errorf("claude-api-key[%d].cloak.cache-ttl: %w", i, err)
+			}
+		}
+	}
+	return nil
 }

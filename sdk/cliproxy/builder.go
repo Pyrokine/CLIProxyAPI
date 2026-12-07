@@ -305,6 +305,12 @@ func (b *Builder) Build() (*Service, error) {
 	if errValidate := b.cfg.ValidateCredentialWeights(); errValidate != nil {
 		return nil, fmt.Errorf("cliproxy: invalid credential weight: %w", errValidate)
 	}
+	if err := b.cfg.ValidateCatalogSources(); err != nil {
+		return nil, err
+	}
+	if err := b.cfg.ValidateClaudeCacheTTL(); err != nil {
+		return nil, err
+	}
 	if err := b.cfg.Routing.ValidateSessionAffinityRebindOn(); err != nil {
 		return nil, fmt.Errorf("cliproxy: %w", err)
 	}

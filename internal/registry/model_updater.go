@@ -5,7 +5,6 @@ import (
 	_ "embed"
 	"encoding/json"
 	"fmt"
-	"io"
 	"maps"
 	"net/http"
 	"reflect"
@@ -217,16 +216,17 @@ func tryRefreshModels(ctx context.Context, label string) (string, error) {
 			notifyModelRefresh(changed)
 		}
 	}()
+	ctx = context.WithValue(ctx, catalogSourcesKey{}, catalogSourcesSnapshot(ctx))
 	oldData := getModels()
 
-	parsed, url := fetchModelsFromRemote(ctx, oldData)
+	parsed, url, errFetch := fetchModelsFromRemote(ctx, oldData)
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
-	if parsed == nil {
-		log.Warnf("%s: fetch failed from all URLs, keeping current data", label)
-		updateCatalogMetaAfterRefresh("", "fetch failed from all URLs")
-		return "", fmt.Errorf("fetch failed from all URLs")
+	if errFetch != nil {
+		log.Warnf("%s: %v; keeping current data", label, errFetch)
+		updateCatalogMetaAfterRefresh(ctx, "", errFetch.Error())
+		return url, errFetch
 	}
 
 	// Detect changes before updating store.
@@ -237,17 +237,17 @@ func tryRefreshModels(ctx context.Context, label string) (string, error) {
 	modelsCatalogStore.data = parsed
 	modelsCatalogStore.mu.Unlock()
 
-	updateCatalogMetaAfterRefresh(url, "")
+	updateCatalogMetaAfterRefresh(ctx, url, "")
 
 	if len(changed) == 0 {
-		log.Infof("%s completed from %s, no changes detected", label, url)
+		log.Infof("%s completed, no changes detected", label)
 	} else {
-		log.Infof("%s completed from %s, changes detected for providers: %v", label, url, changed)
+		log.Infof("%s completed, changes detected for providers: %v", label, changed)
 	}
 	return url, nil
 }
 
-func updateCatalogMetaAfterRefresh(source, errMsg string) {
+func updateCatalogMetaAfterRefresh(ctx context.Context, source, errMsg string) {
 	now := time.Now()
 	interval := configuredRefreshInterval
 	modelsCatalogMetaStore.mu.Lock()
@@ -263,7 +263,9 @@ func updateCatalogMetaAfterRefresh(source, errMsg string) {
 		modelsCatalogMetaStore.meta.Source = source
 	}
 	modelsCatalogMetaStore.meta.LastError = errMsg
-	modelsCatalogMetaStore.meta.Sources = append(modelsCatalogMetaStore.meta.Sources[:0], modelsURLs...)
+	modelsCatalogMetaStore.meta.Sources = append(
+		modelsCatalogMetaStore.meta.Sources[:0], catalogSourceURLs(catalogSourcesSnapshot(ctx).Models, modelsURLs)...,
+	)
 	modelsCatalogMetaStore.mu.Unlock()
 }
 
@@ -282,63 +284,49 @@ func triggerCatalogRefresh(ctx context.Context) (CatalogMeta, error) {
 	return GetCatalogMeta(), err
 }
 
-func catalogHTTPClient() *http.Client {
+func catalogHTTPClient(proxyURL string) (*http.Client, error) {
+	transport := http.DefaultTransport
+	configured, _, err := proxyutil.BuildHTTPTransport(proxyURL)
+	if err != nil {
+		return nil, fmt.Errorf("invalid catalog proxy configuration")
+	}
+	if configured != nil {
+		transport = configured
+	}
 	return &http.Client{
 		Timeout:   modelsFetchTimeout,
-		Transport: proxyutil.PublicHostTransport(http.DefaultTransport),
+		Transport: proxyutil.PublicHostTransport(transport),
 		CheckRedirect: func(request *http.Request, via []*http.Request) error {
 			if len(via) >= 10 {
 				return fmt.Errorf("stopped after 10 catalog redirects")
 			}
 			return proxyutil.ValidatePublicHTTPURL(request.URL.String())
 		},
-	}
+	}, nil
 }
 
 // fetchModelsFromRemote tries all remote URLs and returns the parsed model catalog
-// along with the URL it was fetched from. Returns (nil, "") if all fetches fail.
-func fetchModelsFromRemote(ctx context.Context, current *staticModelsJSON) (*staticModelsJSON, string) {
-	client := catalogHTTPClient()
-	for _, url := range modelsURLs {
-		reqCtx, cancel := context.WithTimeout(ctx, modelsFetchTimeout)
-		req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, url, nil)
+// along with the source and a sanitized failure if no source succeeds.
+func fetchModelsFromRemote(ctx context.Context, current *staticModelsJSON) (*staticModelsJSON, string, error) {
+	sources := catalogSourcesSnapshot(ctx)
+	var lastErr error
+	for _, source := range catalogSourceURLs(sources.Models, modelsURLs) {
+		data, err := readCatalogSource(ctx, source, sources.ProxyURL, 10<<20)
 		if err != nil {
-			cancel()
-			log.Debugf("models fetch request creation failed for %s: %v", url, err)
+			lastErr = err
 			continue
 		}
-
-		resp, err := client.Do(req)
-		if err != nil {
-			cancel()
-			log.Debugf("models fetch failed from %s: %v", url, err)
-			continue
-		}
-
-		if resp.StatusCode != http.StatusOK {
-			_ = resp.Body.Close()
-			cancel()
-			log.Debugf("models fetch returned %d from %s", resp.StatusCode, url)
-			continue
-		}
-
-		data, err := io.ReadAll(io.LimitReader(resp.Body, 10<<20))
-		_ = resp.Body.Close()
-		cancel()
-
-		if err != nil {
-			log.Debugf("models fetch read error from %s: %v", url, err)
-			continue
-		}
-
 		parsed, err := mergeRemoteModelsCatalog(data, current)
 		if err != nil {
-			log.Warnf("models catalog rejected from %s: %v", url, err)
+			lastErr = fmt.Errorf("models catalog rejected: %w", err)
 			continue
 		}
-		return parsed, url
+		return parsed, source, nil
 	}
-	return nil, ""
+	if lastErr == nil {
+		lastErr = fmt.Errorf("no model catalog sources configured")
+	}
+	return nil, strings.TrimSpace(sources.Models), lastErr
 }
 
 var modelCatalogSectionNames = []string{

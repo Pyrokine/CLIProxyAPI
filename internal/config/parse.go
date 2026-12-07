@@ -15,6 +15,11 @@ func ParseConfigBytes(data []byte) (*Config, error) {
 		return nil, fmt.Errorf("config payload is empty")
 	}
 
+	view, errView := ConfigYAMLParsingBytes(data)
+	if errView != nil {
+		return nil, errView
+	}
+	data = view
 	if _, err := decodeConfigYAMLStream(data, false); err != nil {
 		return nil, fmt.Errorf("parse config payload: %w", err)
 	}

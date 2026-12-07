@@ -394,7 +394,7 @@ func main() {
 	if tuiMode {
 		if standalone {
 			managementasset.StartAutoUpdater(context.Background(), configFilePath)
-			startModelCatalogUpdaters(localModel, cfg.Home.Enabled, cfg.ModelRefreshInterval)
+			startModelCatalogUpdaters(localModel, cfg.Home.Enabled, cfg.ModelRefreshInterval, cfg)
 		}
 		if errRun := runTUIMode(
 			cfg, configFilePath, password, standalone, pluginHost, serverOptions...,
@@ -404,7 +404,7 @@ func main() {
 		}
 	} else {
 		managementasset.StartAutoUpdater(context.Background(), configFilePath)
-		startModelCatalogUpdaters(localModel, cfg.Home.Enabled, cfg.ModelRefreshInterval)
+		startModelCatalogUpdaters(localModel, cfg.Home.Enabled, cfg.ModelRefreshInterval, cfg)
 		if errStart := cmd.StartServiceWithPluginHost(
 			cfg, configFilePath, password, pluginHost, serverOptions...,
 		); errStart != nil {
@@ -423,7 +423,10 @@ func modelCatalogUpdaterPlan(localModel, homeEnabled bool) (startModels, startCo
 	return !homeEnabled, true, true
 }
 
-func startModelCatalogUpdaters(localModel, homeEnabled bool, refreshHours int) {
+func startModelCatalogUpdaters(localModel, homeEnabled bool, refreshHours int, configured ...*config.Config) {
+	if len(configured) > 0 {
+		registry.SetCatalogSources(configured[0].CatalogSources())
+	}
 	startModels, startCodexClient, startDevin := modelCatalogUpdaterPlan(localModel, homeEnabled)
 	if startCodexClient {
 		registry.StartCodexClientModelsUpdater(context.Background(), refreshHours)

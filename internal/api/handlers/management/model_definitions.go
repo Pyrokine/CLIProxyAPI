@@ -63,7 +63,7 @@ func (h *Handler) GetModelsCatalogMeta(c *gin.Context) {
 // PostModelsCatalogRefresh triggers an immediate model catalog refresh.
 func (h *Handler) PostModelsCatalogRefresh(c *gin.Context) {
 	ctx := c.Request.Context()
-	meta, catalogs, err := registry.RefreshModelCatalogs(ctx)
+	meta, catalogs, err := registry.RefreshModelCatalogs(ctx, h.configSnapshot().CatalogSources())
 	published := false
 	for _, status := range catalogs {
 		if status.Refreshed {

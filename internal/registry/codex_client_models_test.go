@@ -89,7 +89,10 @@ func TestFetchCodexClientModelsFallsBackToNextURL(t *testing.T) {
 	codexClientModelsURLs = []string{invalidServer.URL, validServer.URL}
 	t.Cleanup(func() { codexClientModelsURLs = previousURLs })
 
-	data, sourceURL := fetchCodexClientModelsFromRemote(context.Background())
+	data, sourceURL, err := fetchCodexClientModelsFromRemote(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
 	if sourceURL != validServer.URL {
 		t.Fatalf("source URL = %q, want %q", sourceURL, validServer.URL)
 	}
