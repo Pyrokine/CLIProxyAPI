@@ -876,15 +876,15 @@ func managementKeyFromRequest(c *gin.Context) string {
 	return c.GetHeader("X-Management-Key")
 }
 
-func abortManagementRateLimit(c *gin.Context, now time.Time, remaining time.Duration) {
-	retryAfterSeconds := managementRetryAfterSeconds(remaining)
+func abortManagementRateLimit(c *gin.Context, retryAfter time.Duration, bannedUntil time.Time) {
+	retryAfterSeconds := managementRetryAfterSeconds(retryAfter)
 	c.Header("Retry-After", fmt.Sprintf("%d", retryAfterSeconds))
 	c.AbortWithStatusJSON(
 		http.StatusTooManyRequests, gin.H{
 			"error":               managementRateLimitMessage,
 			"code":                managementRateLimitCode,
 			"retry_after_seconds": retryAfterSeconds,
-			"banned_until":        now.Add(time.Duration(retryAfterSeconds) * time.Second).UTC(),
+			"banned_until":        bannedUntil.UTC(),
 		},
 	)
 }
@@ -895,7 +895,7 @@ func (h *Handler) AuthenticateManagementKey(
 	localClient bool,
 	provided string,
 ) (bool, int, string) {
-	actor, retryAfter := h.authenticateManagementKey(
+	actor, retryAfter, _ := h.authenticateManagementKey(
 		clientIP, localClient, provided, h.configSnapshot(), h.localPasswordSnapshot(), true,
 	)
 	if actor != "" {
@@ -909,7 +909,7 @@ func (h *Handler) AuthenticateManagementKey(
 
 func (h *Handler) authenticateManagementKey(
 	clientIP string, localClient bool, provided string, cfg *config.Config, localPassword string, allowInternal bool,
-) (string, time.Duration) {
+) (string, time.Duration, time.Time) {
 	var allowRemote bool
 	var secretHash string
 	if cfg != nil {
@@ -918,6 +918,7 @@ func (h *Handler) authenticateManagementKey(
 	}
 	now := time.Now()
 	remaining, banned := h.currentRateLimitBan(clientIP, now)
+	retryAt := now.Add(remaining)
 	actor, failure := "", "invalid-credential"
 	switch {
 	case !localClient && !allowRemote:
@@ -934,52 +935,67 @@ func (h *Handler) authenticateManagementKey(
 		actor = managementMutationActorInternal
 	case h.envSecret != "" && subtle.ConstantTimeCompare([]byte(provided), []byte(h.envSecret)) == 1:
 		actor = managementMutationActorKey
-	case secretHash != "" && h.verifyManagementBcryptKey(secretHash, provided, clientIP, now, banned):
-		actor = managementMutationActorKey
+	case secretHash != "":
+		verified, recoveryAt := h.verifyManagementBcryptKey(secretHash, provided, clientIP, now, banned)
+		if verified {
+			actor = managementMutationActorKey
+		} else if !recoveryAt.IsZero() && recoveryAt.Before(retryAt) {
+			retryAt = recoveryAt
+		}
 	}
 	if actor != "" {
 		h.recordManagementAuthSuccess(clientIP, time.Now())
-		return actor, 0
+		return actor, 0, time.Time{}
 	}
 	if banned {
-		return "", remaining
+		return "", max(time.Second, time.Until(retryAt)), now.Add(remaining)
 	}
 	h.recordFailedManagementAttempt(clientIP, managementFailureFingerprint(failure, provided), time.Now())
-	return "", 0
+	return "", 0, time.Time{}
 }
 
-func (h *Handler) verifyManagementBcryptKey(secretHash, provided, clientIP string, now time.Time, banned bool) bool {
+func (h *Handler) verifyManagementBcryptKey(
+	secretHash, provided, clientIP string, now time.Time, banned bool,
+) (bool, time.Time) {
 	proof := managementKeyProof{secretHash: secretHash}
 	if h.managementProofKey != "" {
 		mac := hmac.New(sha256.New, []byte(h.managementProofKey))
 		_, _ = mac.Write([]byte(provided))
 		proof.fingerprint = mac.Sum(nil)
 	}
+	var retryAt time.Time
 	if banned {
 		h.mu.RLock()
 		remembered := h.managementProof
 		h.mu.RUnlock()
 		if h.managementProofKey != "" && remembered.secretHash == secretHash &&
 			subtle.ConstantTimeCompare(remembered.fingerprint[:], proof.fingerprint[:]) == 1 {
-			return true
+			return true, time.Time{}
 		}
 
 		// Allow a paced recovery check while keeping expensive verifications bounded.
-		if !h.bcryptRetryMu.TryLock() {
-			return false
-		}
-		defer h.bcryptRetryMu.Unlock()
 		h.attemptsMu.Lock()
 		attempt := h.failedAttempts[clientIP]
-		if attempt == nil || !now.Before(attempt.blockedUntil) || now.Before(attempt.bcryptRetryAfter) {
+		if attempt == nil || !now.Before(attempt.blockedUntil) {
 			h.attemptsMu.Unlock()
-			return false
+			return false, time.Time{}
 		}
-		attempt.bcryptRetryAfter = now.Add(managementFailureWindow / managementMaxFailures)
+		retryAt = attempt.bcryptRetryAfter
+		if now.Before(retryAt) {
+			h.attemptsMu.Unlock()
+			return false, retryAt
+		}
+		if !h.bcryptRetryMu.TryLock() {
+			h.attemptsMu.Unlock()
+			return false, now.Add(time.Second)
+		}
+		defer h.bcryptRetryMu.Unlock()
+		retryAt = now.Add(managementFailureWindow / managementMaxFailures)
+		attempt.bcryptRetryAfter = retryAt
 		h.attemptsMu.Unlock()
 	}
 	if bcrypt.CompareHashAndPassword([]byte(secretHash), []byte(provided)) != nil {
-		return false
+		return false, retryAt
 	}
 	if h.managementProofKey != "" {
 		h.mu.Lock()
@@ -988,7 +1004,7 @@ func (h *Handler) verifyManagementBcryptKey(secretHash, provided, clientIP strin
 		}
 		h.mu.Unlock()
 	}
-	return true
+	return true, time.Time{}
 }
 
 // SessionID returns the ID of the browser session authenticating the request.
@@ -1161,10 +1177,12 @@ func (h *Handler) MiddlewareWithConfig(configSnapshot func(*gin.Context) *config
 			}
 		}
 
-		actor, retryAfter := h.authenticateManagementKey(client.ip, client.local, provided, cfg, localPassword, false)
+		actor, retryAfter, bannedUntil := h.authenticateManagementKey(
+			client.ip, client.local, provided, cfg, localPassword, false,
+		)
 		if actor == "" {
 			if retryAfter > 0 {
-				abortManagementRateLimit(c, time.Now(), retryAfter)
+				abortManagementRateLimit(c, retryAfter, bannedUntil)
 			} else {
 				c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": managementAuthFailureMessage})
 			}

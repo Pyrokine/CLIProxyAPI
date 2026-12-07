@@ -5,6 +5,15 @@ existing management key for routes that accept it. When a request supplies `X-CP
 or expired session is rejected even if a management key is also present. The inference API key does not grant management
 access.
 
+## Management login retries
+
+With `session-ttl-seconds: 0`, management sessions have no time-based expiry. Logout revokes the corresponding session;
+management authorization changes and a process restart invalidate existing sessions.
+
+When a sign-in returns HTTP 429, use `Retry-After` or `retry_after_seconds` to wait until the next credential verification
+is available. The wait is rounded up to whole seconds, with a minimum of one second. `banned_until` retains the actual
+source-IP ban deadline. A successful recovery sign-in leaves that source ban in place for unverified credentials.
+
 ## Server identity
 
 `GET /server-id` returns `server-id` and `persistent` in its JSON body with `Cache-Control: no-store`. The ID is an
