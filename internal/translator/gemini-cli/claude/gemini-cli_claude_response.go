@@ -62,6 +62,7 @@ func convertGeminiCLIResponseToClaude(
 	originalRequestRawJSON, _, rawJSON []byte,
 	param *any,
 ) [][]byte {
+	rawJSON = translatorcommon.SSEFramePayload(rawJSON)
 	if *param == nil {
 		*param = &params{
 			HasFirstResponse: false,

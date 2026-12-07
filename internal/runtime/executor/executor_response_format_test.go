@@ -24,6 +24,45 @@ import (
 	"google.golang.org/protobuf/encoding/protowire"
 )
 
+func TestGeminiCLIStreamTransportPreservesContentAndUsage(t *testing.T) {
+	const response = `{"response":{"responseId":"synthetic-stream","modelVersion":"gemini-test",` +
+		`"candidates":[{"content":{"role":"model","parts":[{"text":"transport-answer"}]},"finishReason":"STOP"}],` +
+		`"usageMetadata":{"promptTokenCount":7,"candidatesTokenCount":2,"totalTokenCount":9}}}`
+	for _, target := range []struct {
+		format sdktranslator.Format
+		usage  string
+	}{
+		{sdktranslator.FormatClaude, `"input_tokens":7`},
+		{sdktranslator.FormatOpenAI, `"prompt_tokens":7`},
+		{sdktranslator.FormatOpenAIResponse, `"input_tokens":7`},
+	} {
+		for _, transport := range []struct{ name, prefix string }{
+			{"JSON", ""}, {"data", "data: "}, {"event", "event: message\r\ndata: "},
+		} {
+			t.Run(target.format.String()+"/"+transport.name, func(t *testing.T) {
+				var state any
+				var output strings.Builder
+				for _, payload := range []string{response, "[DONE]"} {
+					chunks := sdktranslator.TranslateStream(
+						t.Context(), sdktranslator.FormatGeminiCLI, target.format, "gemini-test", nil, nil,
+						[]byte(transport.prefix+payload+"\r\n\r\n"), &state,
+					)
+					for _, chunk := range chunks {
+						output.Write(chunk)
+					}
+				}
+				if err := sdktranslator.ResponseTranslationError(&state); err != nil {
+					t.Fatal(err)
+				}
+				if text := output.String(); !strings.Contains(text, "transport-answer") ||
+					!strings.Contains(text, target.usage) {
+					t.Fatalf("stream content or usage changed: %s", text)
+				}
+			})
+		}
+	}
+}
+
 func TestExecutorResponseFormatIndependentFromRequest(t *testing.T) {
 	const prompt = "offline-format-prompt"
 	const answer = "offline-format-answer"
