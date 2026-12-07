@@ -293,6 +293,65 @@ func TestManagerConfigDisableClearsRuntimeAndPersistedCooldown(t *testing.T) {
 	}
 }
 
+func TestManagerPersistentPublicationAppliesCooldownPolicy(t *testing.T) {
+	for _, method := range []string{"update", "conditional", "mutate"} {
+		for _, policy := range []string{"preserve", "disabled", "disable_cooling"} {
+			t.Run(
+				method+"/"+policy, func(t *testing.T) {
+					store := &recordingCooldownStateStore{}
+					manager := NewManager(nil, nil, nil)
+					manager.SetCooldownStateStore(store)
+					registered := registerCooldownTestAuth(t, manager)
+					markQuotaCooldown(manager, registered, "gpt-test")
+					expected, _ := manager.GetByID(registered.ID)
+					next := expected.Clone()
+					if policy == "disabled" {
+						next.Disabled, next.Status = true, StatusDisabled
+					} else if policy == "disable_cooling" {
+						next.Metadata = map[string]any{"disable_cooling": true}
+					}
+					var published *Auth
+					var err error
+					switch method {
+					case "update":
+						published, err = manager.Update(t.Context(), next)
+					case "conditional":
+						published, err = manager.MergePersistentUpdateConditional(t.Context(), expected, next, nil)
+					case "mutate":
+						published, err = manager.MutatePersistentAuth(
+							t.Context(), next.ID, func(context.Context) (*Auth, error) {
+								return next, nil
+							},
+						)
+					}
+					if err != nil || published == nil {
+						t.Fatalf("publication failed: %v", err)
+					}
+					current, exists := manager.GetByID(next.ID)
+					if !exists {
+						t.Fatal("published credential missing")
+					}
+					wantCooldown := policy == "preserve"
+					for _, auth := range []*Auth{published, current} {
+						state := auth.ModelStates["gpt-test"]
+						if auth.Disabled != (policy == "disabled") || state == nil ||
+							state.Unavailable != wantCooldown || state.Quota.Exceeded != wantCooldown ||
+							state.NextRetryAfter.IsZero() == wantCooldown {
+							t.Fatalf("published cooldown policy mismatch: disabled=%t model=%+v", auth.Disabled, state)
+						}
+					}
+					store.mu.Lock()
+					count := len(store.records)
+					store.mu.Unlock()
+					if (count > 0) != wantCooldown {
+						t.Fatalf("persisted cooldown records=%d, want present=%t", count, wantCooldown)
+					}
+				},
+			)
+		}
+	}
+}
+
 func TestManagerFailedStoreTransitionDoesNotApplyConfigOrClearCooldown(t *testing.T) {
 	manager := NewManager(nil, nil, nil)
 	manager.SetConfig(&internalconfig.Config{})

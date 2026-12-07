@@ -13,6 +13,7 @@ import (
 
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/logging"
 	cliproxyexecutor "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/executor"
+	"github.com/Pyrokine/CLIProxyAPI/v6/sdk/pluginapi"
 )
 
 // ErrorCodeRequestScoped identifies failures tied to the current request.
@@ -236,6 +237,56 @@ func (e *Error) ExecutionDisposition() cliproxyexecutor.ExecutionDisposition {
 	return disposition
 }
 
+func (antigravityTOSViolation) IsAntigravityTOSViolation() bool { return true }
+
+type schedulerRejectionError struct {
+	base       *Error
+	body       json.RawMessage
+	retryAfter time.Duration
+}
+
+func newSchedulerRejectionError(code, message string, response pluginapi.SchedulerPickResponse) error {
+	status := response.RejectHTTPStatus
+	if status < http.StatusBadRequest || status > 599 {
+		status = http.StatusServiceUnavailable
+	}
+	base := (&Error{Code: code, Message: message, HTTPStatus: status}).WithExecutionDisposition(
+		cliproxyexecutor.ExecutionDisposition{
+			DispatchPhase:  cliproxyexecutor.DispatchPhaseNotSent,
+			Outcome:        cliproxyexecutor.ExecutionOutcomeRejectedBeforeProcessing,
+			RetryDirective: cliproxyexecutor.RetryDirectiveNoRetry,
+			EffectScope:    cliproxyexecutor.StateEffectScopeRequest,
+		}, 0,
+	)
+	result := &schedulerRejectionError{base: base}
+	var body map[string]json.RawMessage
+	if json.Unmarshal(response.RejectBody, &body) == nil && body != nil {
+		result.body = append(json.RawMessage(nil), response.RejectBody...)
+	}
+	if seconds := response.RejectRetryAfterSeconds; seconds > 0 {
+		const maxSeconds = int64((1<<63 - 1) / time.Second)
+		result.retryAfter = time.Duration(min(int64(seconds), maxSeconds)) * time.Second
+	}
+	return result
+}
+
+func (e *schedulerRejectionError) Error() string   { return e.base.Error() }
+func (e *schedulerRejectionError) Unwrap() error   { return e.base }
+func (e *schedulerRejectionError) StatusCode() int { return e.base.HTTPStatus }
+func (e *schedulerRejectionError) ExecutionDisposition() cliproxyexecutor.ExecutionDisposition {
+	return e.base.ExecutionDisposition()
+}
+func (*schedulerRejectionError) IsRequestStop() bool        { return true }
+func (*schedulerRejectionError) IsSchedulerRejection() bool { return true }
+func (e *schedulerRejectionError) ResponseBody() []byte     { return append([]byte(nil), e.body...) }
+func (e *schedulerRejectionError) RetryAfter() *time.Duration {
+	if e.retryAfter <= 0 {
+		return nil
+	}
+	wait := e.retryAfter
+	return &wait
+}
+
 type errorWithCause struct {
 	base  *Error
 	cause error
@@ -333,6 +384,19 @@ func (e *errorWithCause) MarshalJSON() ([]byte, error) {
 		return []byte("null"), nil
 	}
 	return json.Marshal(e.base)
+}
+
+func isRevokedRefreshGrantError(err error) bool {
+	var terminal interface{ OAuthRefreshTerminalCode() string }
+	if !errors.As(err, &terminal) {
+		return false
+	}
+	switch terminal.OAuthRefreshTerminalCode() {
+	case "invalid_grant", "refresh_token_expired":
+		return true
+	default:
+		return false
+	}
 }
 
 type terminalAuthError struct {

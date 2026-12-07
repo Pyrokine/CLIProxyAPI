@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -13,13 +14,14 @@ import (
 )
 
 type poolCooldownTerminalError struct {
-	cause      error
-	retryAfter time.Duration
+	cause         error
+	retryAfter    time.Duration
+	modelCooldown bool
 }
 
-func (e *poolCooldownTerminalError) Error() string       { return e.cause.Error() }
-func (e *poolCooldownTerminalError) Unwrap() error       { return e.cause }
-func (*poolCooldownTerminalError) IsModelCooldown() bool { return true }
+func (e *poolCooldownTerminalError) Error() string         { return e.cause.Error() }
+func (e *poolCooldownTerminalError) Unwrap() error         { return e.cause }
+func (e *poolCooldownTerminalError) IsModelCooldown() bool { return e.modelCooldown }
 
 func (e *poolCooldownTerminalError) RetryAfter() *time.Duration {
 	wait := e.retryAfter
@@ -40,7 +42,15 @@ func isModelCapacityError(err error) bool {
 func (m *Manager) annotatePoolCooldownTerminalError(
 	ctx context.Context, opts cliproxyexecutor.Options, providers []string, model string, err error,
 ) error {
-	if m.HomeEnabled() || statusCodeFromError(err) != http.StatusTooManyRequests ||
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	status := statusCodeFromError(err)
+	overload := (status == http.StatusBadGateway || status == http.StatusServiceUnavailable) &&
+		retryAfterFromError(err) != nil
+	failedID, _ := ctx.Value(poolFailedAuthKey{}).(string)
+	unauthorizedProbe := status == http.StatusUnauthorized && failedID != ""
+	if m == nil || m.HomeEnabled() || (status != http.StatusTooManyRequests && !overload && !unauthorizedProbe) ||
 		isRequestStopError(err) || isRequestScopedError(err) || isRequestInvalidError(err) {
 		return err
 	}
@@ -57,6 +67,15 @@ func (m *Manager) annotatePoolCooldownTerminalError(
 	m.visitCooldownCandidates(
 		ctx, opts, providers, model, func(auth *Auth, stateModel string) bool {
 			blocked, reason, next := isAuthBlockedForModel(auth, stateModel, now)
+			if (overload || unauthorizedProbe) && failedID != "" && auth.ID == failedID {
+				if wait := retryAfterFromError(err); wait != nil && *wait > 0 && (!blocked || !next.IsZero()) {
+					deadline := now.Add(*wait)
+					if deadline.After(next) {
+						next = deadline
+					}
+				}
+				blocked = true
+			}
 			if !blocked {
 				ready = true
 				return false
@@ -74,10 +93,72 @@ func (m *Manager) annotatePoolCooldownTerminalError(
 			return true
 		},
 	)
+	if unauthorizedProbe {
+		if ready {
+			return &poolCooldownTerminalError{cause: err}
+		}
+		return err
+	}
+	if overload {
+		if ready {
+			return &poolCooldownTerminalError{cause: err}
+		}
+		if !earliest.IsZero() {
+			return &poolCooldownTerminalError{cause: err, retryAfter: earliest.Sub(now)}
+		}
+		return err
+	}
 	if ready || !timed429 || earliest.IsZero() {
 		return err
 	}
-	return &poolCooldownTerminalError{cause: err, retryAfter: earliest.Sub(now)}
+	return &poolCooldownTerminalError{cause: err, retryAfter: earliest.Sub(now), modelCooldown: true}
+}
+
+// AnnotatePoolRetryAfter applies pool timing to the execution target captured by the caller.
+func (m *Manager) AnnotatePoolRetryAfter(
+	ctx context.Context,
+	opts cliproxyexecutor.Options,
+	providers []string,
+	model string,
+	err error,
+	failedAuthID ...string,
+) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if len(failedAuthID) > 0 && failedAuthID[0] != "" {
+		ctx = context.WithValue(ctx, poolFailedAuthKey{}, failedAuthID[0])
+	}
+	return m.annotatePoolCooldownTerminalError(ctx, opts, providers, model, err)
+}
+
+type poolFailedAuthKey struct{}
+type poolRouteProvidersKey struct{}
+
+func retryAfterFromHeaders(headers http.Header, now time.Time) *time.Duration {
+	for _, entry := range []struct {
+		name string
+		unit time.Duration
+	}{{"Retry-After", time.Second}, {"Retry-After-Ms", time.Millisecond}} {
+		for name, values := range headers {
+			if !strings.EqualFold(name, entry.name) {
+				continue
+			}
+			for _, raw := range values {
+				raw = strings.TrimSpace(raw)
+				if value, err := strconv.ParseFloat(raw, 64); err == nil && value >= 0 &&
+					value < float64(int64(1<<63-1))/float64(entry.unit) {
+					return new(time.Duration(value * float64(entry.unit)))
+				}
+				if entry.unit == time.Second {
+					if deadline, err := http.ParseTime(raw); err == nil {
+						return new(max(deadline.Sub(now), 0))
+					}
+				}
+			}
+		}
+	}
+	return nil
 }
 
 type retryRoundContextKey struct{}
@@ -86,6 +167,7 @@ type retryRoundContextKey struct{}
 type retryRoundState struct {
 	round, defaultRetry, maxCredentials int
 	attempted                           map[string]struct{}
+	creditsEligible                     map[string]struct{}
 	refused                             map[string]struct{}
 	homeLimit                           int
 	homeWait                            time.Duration
@@ -235,6 +317,9 @@ func homeDispatchConstraints(ctx context.Context, opts cliproxyexecutor.Options)
 	excluded := excludedAuthIDs(opts)
 	constraints := home.AuthDispatchConstraints{
 		PinnedAuthID: pinnedAuthIDFromMetadata(opts.Metadata), CredentialPolicy: credentialPolicyFromContext(ctx),
+	}
+	if ownerID := requestOwnerAuthID(ctx); ownerID != "" {
+		constraints.PinnedAuthID = ownerID
 	}
 	if state := retryRoundFromContext(ctx); state != nil {
 		constraints.RetryRound = state.round

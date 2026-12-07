@@ -53,7 +53,7 @@ func TestInvalidGrantBackoffRetainsValidAccessTokenAndReschedules(t *testing.T) 
 		time.Minute, 2 * time.Minute, 4 * time.Minute, 8 * time.Minute, 16 * time.Minute, 30 * time.Minute,
 		30 * time.Minute,
 	} {
-		if _, errRefresh := manager.refreshAuthForRequest(context.Background(), registered.ID, ""); errRefresh == nil {
+		if _, errRefresh := manager.ForceRefreshAuth(context.Background(), registered.ID); errRefresh == nil {
 			t.Fatalf("attempt %d: expected invalid_grant", index+1)
 		}
 		current, _ := manager.GetByID(registered.ID)
@@ -71,7 +71,7 @@ func TestInvalidGrantBackoffRetainsValidAccessTokenAndReschedules(t *testing.T) 
 		}
 	}
 	executor.refreshErr = context.DeadlineExceeded
-	if _, errRefresh := manager.refreshAuthForRequest(context.Background(), registered.ID, ""); errRefresh == nil {
+	if _, errRefresh := manager.ForceRefreshAuth(context.Background(), registered.ID); errRefresh == nil {
 		t.Fatal("expected non-invalid-grant refresh error")
 	}
 	current, _ := manager.GetByID(registered.ID)
@@ -79,11 +79,11 @@ func TestInvalidGrantBackoffRetainsValidAccessTokenAndReschedules(t *testing.T) 
 		t.Fatalf("non-invalid-grant failure did not reset backoff: %+v", current)
 	}
 	executor.refreshErr = &Error{HTTPStatus: http.StatusUnauthorized, Message: "invalid_grant"}
-	if _, errRefresh := manager.refreshAuthForRequest(context.Background(), registered.ID, ""); errRefresh == nil {
+	if _, errRefresh := manager.ForceRefreshAuth(context.Background(), registered.ID); errRefresh == nil {
 		t.Fatal("expected invalid_grant after reset")
 	}
 	executor.succeed = true
-	if _, errRefresh := manager.refreshAuthForRequest(context.Background(), registered.ID, ""); errRefresh != nil {
+	if _, errRefresh := manager.ForceRefreshAuth(context.Background(), registered.ID); errRefresh != nil {
 		t.Fatalf("refresh success: %v", errRefresh)
 	}
 	current, _ = manager.GetByID(registered.ID)
@@ -146,7 +146,7 @@ func TestInvalidGrantRefreshDoesNotScheduleDisabledCredential(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, errRefresh := manager.refreshAuthForRequest(context.Background(), registered.ID, ""); errRefresh == nil {
+	if _, errRefresh := manager.ForceRefreshAuth(context.Background(), registered.ID); errRefresh == nil {
 		t.Fatal("expected invalid_grant for disabled credential")
 	}
 	current, _ := manager.GetByID(registered.ID)

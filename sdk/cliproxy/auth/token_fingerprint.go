@@ -8,7 +8,14 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
+	"reflect"
 	"strings"
+	"sync"
+
+	"github.com/Pyrokine/CLIProxyAPI/v6/internal/signature"
+	"github.com/Pyrokine/CLIProxyAPI/v6/internal/util"
+	cliproxyexecutor "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/executor"
+	"github.com/tidwall/gjson"
 )
 
 // AccessTokenSHA256 returns the normalized OAuth access-token fingerprint without exposing the token.
@@ -44,6 +51,18 @@ func NotifyAccessTokenFingerprint(ctx context.Context, auth *Auth) {
 	}
 }
 
+func refreshGrantFingerprint(auth *Auth) string {
+	if token := authRefreshOwnerToken(auth); token != "" {
+		return credentialBindingMaterialSHA256(map[string]any{"provider": auth.Provider, "refresh_token": token})
+	}
+	return ""
+}
+
+func (a *Auth) hasRejectedRefreshGrant() bool {
+	return a != nil && a.rejectedRefreshTokenSHA256 != "" &&
+		a.rejectedRefreshTokenSHA256 == refreshGrantFingerprint(a)
+}
+
 func accessTokenForFingerprint(auth *Auth) string {
 	if auth == nil || auth.Metadata == nil {
 		return ""
@@ -70,6 +89,196 @@ func accessTokenForFingerprint(auth *Auth) string {
 		}
 	}
 	return ""
+}
+
+type requestCredentialOwnerKey struct{}
+
+type requestCredentialOwner struct {
+	mu       sync.Mutex
+	auth     *Auth
+	upstream error
+}
+
+type requestCredentialChangedError struct{ error }
+
+func (e *requestCredentialChangedError) Unwrap() error     { return e.error }
+func (*requestCredentialChangedError) IsRequestStop() bool { return true }
+
+func requestOwnerFromContext(ctx context.Context) *requestCredentialOwner {
+	if ctx == nil {
+		return nil
+	}
+	owner, _ := ctx.Value(requestCredentialOwnerKey{}).(*requestCredentialOwner)
+	return owner
+}
+
+func withRequestCredentialOwner(
+	ctx context.Context,
+	req cliproxyexecutor.Request,
+	opts cliproxyexecutor.Options,
+) context.Context {
+	if requestOwnerFromContext(ctx) != nil || (!hasBoundRequestMaterial(req.Payload) && !hasBoundRequestMaterial(opts.OriginalRequest)) {
+		return ctx
+	}
+	return context.WithValue(ctx, requestCredentialOwnerKey{}, &requestCredentialOwner{})
+}
+
+func hasBoundRequestMaterial(payload []byte) bool {
+	root := util.ParseGJSONBytesNoCopy(payload)
+	for _, path := range []string{"labels", "request.labels"} {
+		labels := root.Get(path)
+		if strings.EqualFold(strings.TrimSpace(labels.Get("prompt_cache_keep_alive").String()), "true") ||
+			strings.Contains(labels.Get("request_id").String(), "-keepalive-") {
+			return true
+		}
+	}
+	var scan func(gjson.Result) bool
+	scan = func(node gjson.Result) bool {
+		found := false
+		node.ForEach(
+			func(key, value gjson.Result) bool {
+				if node.IsArray() {
+					found = scan(value)
+				} else {
+					switch key.String() {
+					case "thoughtSignature", "thought_signature", "signature", "encrypted_content", "continuationToken", "continuation_token":
+						text := strings.TrimSpace(value.String())
+						found = text != "" && !signature.IsGeminiBypass(signature.PayloadWithoutProviderPrefix(text))
+					case "request", "contents", "parts", "systemInstruction", "system_instruction", "messages", "content", "input", "reasoning", "reasoning_details", "tool_calls", "functionCall", "function_call", "functionResponse", "function_response", "extraContent", "extra_content", "google":
+						found = scan(value)
+					}
+				}
+				return !found
+			},
+		)
+		return found
+	}
+	return scan(root)
+}
+
+func requestOwnerAuthID(ctx context.Context) string {
+	if owner := requestOwnerFromContext(ctx); owner != nil {
+		owner.mu.Lock()
+		defer owner.mu.Unlock()
+		if owner.auth != nil {
+			return owner.auth.ID
+		}
+	}
+	return ""
+}
+
+func bindRequestCredential(ctx context.Context, auth *Auth) error {
+	owner := requestOwnerFromContext(ctx)
+	if owner == nil || auth == nil {
+		return nil
+	}
+	owner.mu.Lock()
+	defer owner.mu.Unlock()
+	if owner.auth == nil {
+		if !strings.EqualFold(auth.Provider, "antigravity") {
+			return nil
+		}
+		owner.auth = auth.Clone()
+		return nil
+	}
+	if sameRequestCredential(owner.auth, auth) {
+		return nil
+	}
+	cause := owner.upstream
+	if cause == nil {
+		cause = NewRequestScopedError("request-bound credential or permissions changed", 503)
+	}
+	return &requestCredentialChangedError{cause}
+}
+
+func rememberRequestOwnerFailure(ctx context.Context, authID string, err error) {
+	if owner := requestOwnerFromContext(ctx); owner != nil && err != nil {
+		owner.mu.Lock()
+		defer owner.mu.Unlock()
+		if owner.auth != nil && owner.auth.ID == authID {
+			owner.upstream = err
+		}
+	}
+}
+
+func oauthRequestGrant(auth *Auth) string {
+	return AccessTokenSHA256(auth) + ":" + refreshGrantFingerprint(auth)
+}
+
+func oauthRequestOrigin(auth *Auth) string {
+	if grant := oauthRequestGrant(auth); auth.oauthRefreshOrigin != "" && auth.oauthRefreshGrant == grant {
+		return auth.oauthRefreshOrigin
+	}
+	return oauthRequestGrant(auth)
+}
+
+func sameRequestCredential(before, after *Auth) bool {
+	if before.ID != after.ID || before.registrationGeneration != after.registrationGeneration ||
+		before.ProxyURL != after.ProxyURL || before.Prefix != after.Prefix ||
+		before.Disabled != after.Disabled || persistentAuthEndpointChanged(before, after) {
+		return false
+	}
+	beforeGrant, afterGrant := oauthRequestGrant(before), oauthRequestGrant(after)
+	verifiedRotation := beforeGrant != ":" && after.oauthRefreshOrigin != "" &&
+		after.oauthRefreshGrant == afterGrant && oauthRequestOrigin(before) == after.oauthRefreshOrigin
+	if beforeGrant != afterGrant && !verifiedRotation {
+		return false
+	}
+	verified := credentialBindingSHA256(before) != "" && credentialBindingSHA256(before) == credentialBindingSHA256(after) || verifiedRotation
+	for _, key := range []string{
+		"base_url", "baseUrl", "base_urls", "baseUrls", "auth_mode", "authMode", "account_id", "project_id", "user_id",
+	} {
+		if before.Attributes[key] != after.Attributes[key] || !reflect.DeepEqual(
+			before.Metadata[key], after.Metadata[key],
+		) {
+			return false
+		}
+	}
+	for _, source := range []struct{ before, after any }{
+		{before.Metadata["scope"], after.Metadata["scope"]},
+		{before.Attributes["scope"], after.Attributes["scope"]},
+	} {
+		left, leftOK := source.before.(string)
+		right, rightOK := source.after.(string)
+		if source.before != nil && !leftOK || source.after != nil && !rightOK {
+			return false
+		}
+		leftSet, rightSet := make(map[string]bool), make(map[string]bool)
+		for _, scope := range strings.Fields(left) {
+			leftSet[scope] = true
+		}
+		for _, scope := range strings.Fields(right) {
+			rightSet[scope] = true
+		}
+		if !reflect.DeepEqual(leftSet, rightSet) {
+			return false
+		}
+	}
+	var email string
+	for _, value := range []any{
+		before.Metadata["email"], before.Attributes["email"], after.Metadata["email"], after.Attributes["email"],
+	} {
+		if value == nil {
+			continue
+		}
+		text, valid := value.(string)
+		if !valid {
+			return false
+		}
+		text = strings.ToLower(strings.TrimSpace(text))
+		if text == "" {
+			continue
+		}
+		if email != "" && email != text {
+			return false
+		}
+		email = text
+	}
+	if !verified && before.Metadata["email"] == nil && before.Attributes["email"] == "" && email != "" {
+		return false
+	}
+	return reflect.DeepEqual(before.Metadata["aicode_scope_granted"], after.Metadata["aicode_scope_granted"]) &&
+		before.Attributes["aicode_scope_granted"] == after.Attributes["aicode_scope_granted"]
 }
 
 func credentialBindingSHA256(auth *Auth) string {

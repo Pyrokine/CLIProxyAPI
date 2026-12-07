@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -25,8 +26,11 @@ func (a *Auth) retainRefreshTokenExpiry(previous *Auth) {
 }
 
 func authAutoRefreshRestricted(auth *Auth) bool {
-	if auth == nil || auth.Disabled || auth.Status == StatusDisabled || auth.refreshTokenExpired ||
-		hasUnauthorizedAuthFailure(auth) || hasQuotaCooldownState(auth.Quota, auth.LastError) {
+	if auth == nil || auth.Disabled || auth.Status == StatusDisabled || auth.refreshTokenExpired || auth.hasRejectedRefreshGrant() ||
+		hasUnauthorizedAuthFailure(auth) {
+		return true
+	}
+	if hasQuotaCooldownState(auth.Quota, auth.LastError) && !devinQuotaStatusRefreshAllowed(auth) {
 		return true
 	}
 	if auth.LastError == nil {
@@ -41,6 +45,60 @@ func authAutoRefreshRestricted(auth *Auth) bool {
 	}
 	return auth.LastError.HTTPStatus == http.StatusPaymentRequired ||
 		auth.LastError.HTTPStatus == http.StatusForbidden
+}
+
+func devinQuotaStatusRefreshAllowed(auth *Auth) bool {
+	return auth != nil && strings.EqualFold(
+		auth.Provider, "devin",
+	) && !auth.Disabled && auth.Status != StatusDisabled &&
+		!auth.hasRejectedAccessToken() && !auth.hasRejectedRefreshGrant() && !auth.refreshTokenExpired &&
+		auth.ResetAuthority != StateResetAuthorityOperator &&
+		(auth.LastError == nil || auth.LastError.HTTPStatus == http.StatusTooManyRequests && auth.LastError.Code != ErrorCodeForceCooldown)
+}
+
+func applyDevinQuotaObservation(auth *Auth, observation QuotaState, now time.Time) bool {
+	if !devinQuotaStatusRefreshAllowed(auth) || observation.ObservedAt.IsZero() || observation.ObservedAt.After(now) ||
+		observation.ObservedAt.Before(auth.Quota.ObservedAt) {
+		return false
+	}
+	hasWindow := false
+	available := true
+	for _, window := range []string{"daily", "weekly"} {
+		if observation.Signals[window+"_quota_present"] != "true" {
+			continue
+		}
+		hasWindow = true
+		remaining, err := strconv.ParseFloat(
+			strings.TrimSuffix(
+				observation.Signals[window+"_quota_remaining_percent"], "%",
+			), 64,
+		)
+		if err != nil || !(remaining > 0) {
+			available = false
+		}
+	}
+	changed := false
+	if hasWindow && available {
+		for _, state := range auth.ModelStates {
+			if state == nil || state.UpdatedAt.After(observation.ObservedAt) ||
+				!hasQuotaCooldownState(state.Quota, state.LastError) || state.LastError != nil &&
+				(state.LastError.HTTPStatus != http.StatusTooManyRequests || state.LastError.Code == ErrorCodeForceCooldown) {
+				continue
+			}
+			if clearModelState(state, now, StateResetAuthoritySuccess) {
+				state.QuotaEpoch++
+				changed = true
+			}
+		}
+		if hasCredentialQuotaCooldownState(auth) && !auth.UpdatedAt.After(observation.ObservedAt) {
+			changed = clearAuthState(auth, now, StateResetAuthoritySuccess) || changed
+		}
+		if changed {
+			refreshAuthFromModelStates(auth, now)
+		}
+	}
+	auth.Quota.ObservedAt, auth.Quota.Signals = observation.ObservedAt, observation.Clone().Signals
+	return changed
 }
 
 // SetCooldownStateStore swaps the independent runtime cooldown state store.

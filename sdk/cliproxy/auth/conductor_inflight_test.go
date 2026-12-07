@@ -137,7 +137,7 @@ func TestStandaloneInFlightSpansCooldownAndAntigravitySelection(t *testing.T) {
 			const model = "claude-in-flight-retry-model"
 			m := NewManager(nil, nil, nil)
 			m.SetConfig(&config.Config{QuotaExceeded: config.QuotaExceeded{AntigravityCredits: true}})
-			m.SetRetryConfig(1, time.Minute, 1)
+			m.SetRetryConfig(1, time.Minute, 2)
 			recorder := &routeTraceTestRecorder{}
 			var attempts []InFlightSnapshot
 			primary := &routeTraceTestExecutor{
@@ -164,6 +164,7 @@ func TestStandaloneInFlightSpansCooldownAndAntigravitySelection(t *testing.T) {
 					ModelStates: map[string]*ModelState{
 						model: {
 							Status: StatusError, Unavailable: true, NextRetryAfter: time.Now().Add(time.Hour),
+							Quota: QuotaState{Exceeded: true, NextRecoverAt: time.Now().Add(time.Hour)},
 						},
 					},
 				},

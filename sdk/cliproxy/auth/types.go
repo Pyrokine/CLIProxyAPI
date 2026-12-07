@@ -144,20 +144,24 @@ type Auth struct {
 	Success     int64 `json:"-"`
 	Failed      int64 `json:"-"`
 
-	recentRequests            recentRequestRing
-	indexAssigned             bool
-	credentialGeneration      uint64
-	registrationGeneration    uint64
-	homeRuntimeOwner          *HomeDispatchSelection
-	quotaUpdateBase           *QuotaState
-	creditsHintManager        *Manager
-	creditsHintRemovalEpoch   uint64
-	creditsHintGeneration     uint64
-	creditsRetryAfter         time.Time
-	rejectedAccessTokenSHA256 string
-	refreshTokenExpired       bool
-	quotaPersistedRevision    string
-	quotaPersistedSHA256      string
+	recentRequests             recentRequestRing
+	indexAssigned              bool
+	credentialGeneration       uint64
+	registrationGeneration     uint64
+	homeRuntimeOwner           *HomeDispatchSelection
+	quotaUpdateBase            *QuotaState
+	creditsHintManager         *Manager
+	creditsHintRemovalEpoch    uint64
+	creditsHintGeneration      uint64
+	creditsRetryAfter          time.Time
+	rejectedAccessTokenSHA256  string
+	rejectedRefreshTokenSHA256 string
+	refreshError               *Error
+	oauthRefreshOrigin         string
+	oauthRefreshGrant          string
+	refreshTokenExpired        bool
+	quotaPersistedRevision     string
+	quotaPersistedSHA256       string
 }
 
 var authSnapshotMu sync.Mutex
@@ -399,6 +403,7 @@ func (a *Auth) Clone() *Auth {
 	copyAuth.recentRequests.cachedSnapshot = nil
 	authSnapshotMu.Unlock()
 	copyAuth.Quota = a.Quota.Clone()
+	copyAuth.refreshError = cloneError(a.refreshError)
 	copyAuth.ProxyConnectionPool = a.ProxyConnectionPool.Clone()
 	if a.quotaUpdateBase != nil {
 		base := a.quotaUpdateBase.Clone()

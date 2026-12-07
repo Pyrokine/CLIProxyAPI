@@ -141,7 +141,8 @@ func executionDispositionForError(
 		disposition.Outcome = cliproxyexecutor.ExecutionOutcomeRejectedBeforeProcessing
 		disposition.RetryDirective = cliproxyexecutor.RetryDirectiveNextProvider
 		disposition.EffectScope = cliproxyexecutor.StateEffectScopeProvider
-	case isInvalidGrantError(err):
+	case isInvalidGrantError(err) && status != 0 &&
+		(dispositionErr == nil || authErr != nil && authErr.ExplicitExecutionDisposition() == (cliproxyexecutor.ExecutionDisposition{})):
 		disposition.Outcome = cliproxyexecutor.ExecutionOutcomeRejectedBeforeProcessing
 		disposition.RetryDirective = cliproxyexecutor.RetryDirectiveNextAuth
 		disposition.EffectScope = cliproxyexecutor.StateEffectScopeCredential

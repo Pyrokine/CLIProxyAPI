@@ -102,6 +102,7 @@ type SessionAffinitySelector struct {
 	matcher          *cliproxysession.MerklePrefixMatcher
 	subagentAffinity bool
 	rebindOn         atomic.Uint32
+	rebindOnModels   atomic.Pointer[map[string]struct{}]
 }
 
 func NewSessionAffinitySelector(fallback Selector) *SessionAffinitySelector {
@@ -139,6 +140,25 @@ func (s *SessionAffinitySelector) SetRebindOn(policy string) {
 		mode = affinityRebindNever
 	}
 	s.rebindOn.Store(mode)
+}
+
+func (s *SessionAffinitySelector) setRebindOnModels(models []string) {
+	values := make(map[string]struct{}, len(models))
+	for _, model := range models {
+		if key := canonicalModelKey(model); key != "" {
+			values[key] = struct{}{}
+		}
+	}
+	s.rebindOnModels.Store(&values)
+}
+
+func (s *SessionAffinitySelector) rebindModeForModel(model string) uint32 {
+	if values := s.rebindOnModels.Load(); values != nil {
+		if _, found := (*values)[canonicalModelKey(model)]; found {
+			return affinityRebindNever
+		}
+	}
+	return s.rebindOn.Load()
 }
 
 func (s *SessionAffinitySelector) FallbackSelector() Selector {
@@ -182,7 +202,7 @@ func (s *SessionAffinitySelector) pickStickyForModelWithRule(
 	if s == nil {
 		return nil, "", nil
 	}
-	attempt := affinityAttempt{selector: s, mode: s.rebindOn.Load()}
+	attempt := affinityAttempt{selector: s, mode: s.rebindModeForModel(model)}
 	if opts.Metadata != nil {
 		defer func() { opts.Metadata[affinityAttemptMetadataKey] = attempt }()
 	}
@@ -462,8 +482,8 @@ func (s *SessionAffinitySelector) RecordResult(
 				}
 			} else {
 				generation := metadataUint64(opts.Metadata, cliproxyexecutor.LCPAccessGenerationMetadataKey)
-				if !s.matcher.RemoveFingerprintsBefore(namespace, fingerprints, authID, generation) &&
-					!metadataBool(opts.Metadata, cliproxyexecutor.IsForkMetadataKey) {
+				s.matcher.RemoveFingerprintsBefore(namespace, fingerprints, authID, generation)
+				if !metadataBool(opts.Metadata, cliproxyexecutor.IsForkMetadataKey) {
 					sessionID := sessionMetadataString(opts.Metadata, cliproxyexecutor.LCPAffinitySessionIDMetadataKey)
 					s.matcher.UnbindSessionBefore(namespace, sessionID, authID, generation)
 				}
@@ -500,7 +520,11 @@ func (s *SessionAffinitySelector) RecordResult(
 //goland:noinspection GoUnnecessarilyExportedIdentifiers
 func (s *SessionAffinitySelector) OnResult(result Result) {
 	if s != nil {
-		s.onResult(result, s.rebindOn.Load())
+		model := sessionMetadataString(result.Options.Metadata, cliproxyexecutor.SessionAffinityModelMetadataKey)
+		if model == "" {
+			model = result.Model
+		}
+		s.onResult(result, s.rebindModeForModel(model))
 	}
 }
 
@@ -1861,36 +1885,23 @@ func isAuthBlockedForModel(auth *Auth, model string, now time.Time) (bool, block
 	if expiresAt, ok := auth.AccessTokenExpirationTime(); ok && !expiresAt.IsZero() && !expiresAt.After(now) {
 		return true, blockReasonOther, time.Time{}
 	}
-	credentialScoped := auth.StateEffectScope == cliproxyexecutor.StateEffectScopeCredential
-	if !credentialScoped && auth.LastError != nil {
-		credentialScoped = auth.LastError.executionState().EffectScope == cliproxyexecutor.StateEffectScopeCredential
-	}
-	if credentialScoped {
-		if blocked, reason, next := unavailableRoutingBlock(
-			auth.Unavailable,
-			auth.Quota.Exceeded,
-			auth.NextRetryAfter,
-			auth.Quota.NextRecoverAt,
-			now,
-		); blocked {
-			return true, reason, next
-		}
-	}
+	credentialBlocked, credentialReason, credentialNext := credentialRoutingBlock(auth, now)
 	if model != "" && len(auth.ModelStates) > 0 {
 		state, _ := findModelState(auth, model)
 		if state == nil {
-			return false, blockReasonNone, time.Time{}
+			return credentialBlocked, credentialReason, credentialNext
 		}
 		if state.Status == StatusDisabled {
 			return true, blockReasonDisabled, time.Time{}
 		}
-		return unavailableRoutingBlock(
-			state.Unavailable,
-			state.Quota.Exceeded,
-			state.NextRetryAfter,
-			state.Quota.NextRecoverAt,
-			now,
+		blocked, reason, next := unavailableRoutingBlock(
+			state.Unavailable, state.Quota.Exceeded, state.NextRetryAfter, state.Quota.NextRecoverAt, now,
 		)
+		if credentialBlocked && (!blocked || !credentialNext.After(now) ||
+			(!next.IsZero() && !next.After(credentialNext))) {
+			return true, credentialReason, credentialNext
+		}
+		return blocked, reason, next
 	}
 	return unavailableRoutingBlock(
 		auth.Unavailable && !IsOrphanedAuthUnavailable(auth, now),
@@ -1898,6 +1909,19 @@ func isAuthBlockedForModel(auth *Auth, model string, now time.Time) (bool, block
 		auth.NextRetryAfter,
 		auth.Quota.NextRecoverAt,
 		now,
+	)
+}
+
+func credentialRoutingBlock(auth *Auth, now time.Time) (bool, blockReason, time.Time) {
+	credentialScoped := auth.StateEffectScope == cliproxyexecutor.StateEffectScopeCredential
+	if !credentialScoped && auth.LastError != nil {
+		credentialScoped = auth.LastError.executionState().EffectScope == cliproxyexecutor.StateEffectScopeCredential
+	}
+	if !credentialScoped {
+		return false, blockReasonNone, time.Time{}
+	}
+	return unavailableRoutingBlock(
+		auth.Unavailable, auth.Quota.Exceeded, auth.NextRetryAfter, auth.Quota.NextRecoverAt, now,
 	)
 }
 

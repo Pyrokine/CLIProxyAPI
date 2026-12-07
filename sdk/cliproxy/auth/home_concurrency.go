@@ -300,11 +300,14 @@ func verifyAccountedHomeConcurrencyIdentity(tuple homeConcurrencyTuple, auth *Au
 
 // SafeResponseHeaders returns trusted, locally computed retry headers.
 func SafeResponseHeaders(err error) http.Header {
+	if rejected, ok := errors.AsType[*schedulerRejectionError](err); ok {
+		return trustedRetryAfterOverride(rejected.retryAfter)
+	}
 	if cooldown, ok := errors.AsType[*poolCooldownTerminalError](err); ok {
-		return safeRetryAfterHeader(cooldown.retryAfter)
+		return trustedRetryAfterOverride(cooldown.retryAfter)
 	}
 	if cooldown, ok := errors.AsType[*homeDispatchRetryAfterError](err); ok {
-		return safeRetryAfterHeader(cooldown.retryAfter)
+		return trustedRetryAfterOverride(cooldown.retryAfter)
 	}
 	var busy *HomeConcurrencyBusyError
 	if errors.As(err, &busy) && busy != nil {
@@ -319,6 +322,13 @@ func SafeResponseHeaders(err error) http.Header {
 		return safeRetryAfterHeader(unavailable.retryAfter)
 	}
 	return nil
+}
+
+func trustedRetryAfterOverride(retryAfter time.Duration) http.Header {
+	if headers := safeRetryAfterHeader(retryAfter); headers != nil {
+		return headers
+	}
+	return make(http.Header)
 }
 
 func safeRetryAfterHeader(retryAfter time.Duration) http.Header {

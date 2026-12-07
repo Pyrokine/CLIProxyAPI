@@ -146,7 +146,7 @@ func inferCanonicalFormat(root gjson.Result) sdktranslator.Format {
 func appendMessagesTurns(turns *[]CanonicalTurn, root gjson.Result, includeTopLevelSystem bool) {
 	if includeTopLevelSystem {
 		if system := root.Get("system"); system.Exists() {
-			appendTurn(turns, "system", canonicalPartsFromJSON(system))
+			appendTurn(turns, "system", canonicalPartsFromJSON(system, true))
 		}
 	}
 	root.Get("messages").ForEach(
@@ -159,14 +159,14 @@ func appendMessagesTurns(turns *[]CanonicalTurn, root gjson.Result, includeTopLe
 				role = "unknown"
 			}
 			content := message.Get("content")
-			parts := canonicalPartsFromJSON(content)
+			parts := canonicalPartsFromJSON(content, role == "system")
 			for _, key := range []string{"tool_calls", "tool_call", "function_call", "tool_use"} {
 				if value := message.Get(key); value.Exists() {
-					parts = append(parts, canonicalPartsFromJSON(value)...)
+					parts = append(parts, canonicalPartsFromJSON(value, role == "system")...)
 				}
 			}
 			if len(parts) == 0 && !content.Exists() {
-				parts = canonicalPartsFromJSON(message)
+				parts = canonicalPartsFromJSON(message, role == "system")
 			}
 			appendTurn(turns, role, parts)
 			return true
@@ -176,14 +176,14 @@ func appendMessagesTurns(turns *[]CanonicalTurn, root gjson.Result, includeTopLe
 
 func appendResponsesTurns(turns *[]CanonicalTurn, root gjson.Result) {
 	if instructions := root.Get("instructions"); instructions.Exists() {
-		appendTurn(turns, "system", canonicalPartsFromJSON(instructions))
+		appendTurn(turns, "system", canonicalPartsFromJSON(instructions, true))
 	}
 	input := root.Get("input")
 	if !input.Exists() || !hasCanonicalTurnCapacity(turns) {
 		return
 	}
 	if input.Type == gjson.String {
-		appendTurn(turns, "user", canonicalPartsFromJSON(input))
+		appendTurn(turns, "user", canonicalPartsFromJSON(input, false))
 		return
 	}
 	input.ForEach(
@@ -208,9 +208,9 @@ func appendResponsesTurns(turns *[]CanonicalTurn, root gjson.Result) {
 				role = "unknown"
 			}
 			content := item.Get("content")
-			parts := canonicalPartsFromJSON(content)
+			parts := canonicalPartsFromJSON(content, role == "system")
 			if len(parts) == 0 && !content.Exists() {
-				parts = canonicalPartsFromJSON(item)
+				parts = canonicalPartsFromJSON(item, role == "system")
 			}
 			appendTurn(turns, role, parts)
 			return true
@@ -230,9 +230,9 @@ func appendGeminiTurns(turns *[]CanonicalTurn, root gjson.Result) {
 		appendTurn(turns, "system", []CanonicalPart{canonicalResourcePart(cached)})
 	}
 	if system := root.Get("systemInstruction"); system.Exists() {
-		appendTurn(turns, "system", canonicalPartsFromJSON(system))
+		appendTurn(turns, "system", canonicalPartsFromJSON(system, true))
 	} else if system := root.Get("system_instruction"); system.Exists() {
-		appendTurn(turns, "system", canonicalPartsFromJSON(system))
+		appendTurn(turns, "system", canonicalPartsFromJSON(system, true))
 	}
 	root.Get("contents").ForEach(
 		func(_, content gjson.Result) bool {
@@ -244,9 +244,9 @@ func appendGeminiTurns(turns *[]CanonicalTurn, root gjson.Result) {
 				role = "unknown"
 			}
 			contentParts := content.Get("parts")
-			parts := canonicalPartsFromJSON(contentParts)
+			parts := canonicalPartsFromJSON(contentParts, role == "system")
 			if len(parts) == 0 && !contentParts.Exists() {
-				parts = canonicalPartsFromJSON(content)
+				parts = canonicalPartsFromJSON(content, role == "system")
 			}
 			appendTurn(turns, role, parts)
 			return true
@@ -256,9 +256,9 @@ func appendGeminiTurns(turns *[]CanonicalTurn, root gjson.Result) {
 
 func appendInteractionTurns(turns *[]CanonicalTurn, root gjson.Result) {
 	if system := root.Get("system_instruction"); system.Exists() {
-		appendTurn(turns, "system", canonicalPartsFromJSON(system))
+		appendTurn(turns, "system", canonicalPartsFromJSON(system, true))
 	} else if system := root.Get("systemInstruction"); system.Exists() {
-		appendTurn(turns, "system", canonicalPartsFromJSON(system))
+		appendTurn(turns, "system", canonicalPartsFromJSON(system, true))
 	}
 	appendInteractionValue(turns, root.Get("input"), "")
 }
@@ -276,7 +276,10 @@ func appendInteractionValue(turns *[]CanonicalTurn, value gjson.Result, inherite
 		return hasCanonicalTurnCapacity(turns)
 	}
 	if value.Type != gjson.JSON {
-		appendTurn(turns, defaultInteractionRole(inheritedRole), canonicalPartsFromJSON(value))
+		appendTurn(
+			turns, defaultInteractionRole(inheritedRole),
+			canonicalPartsFromJSON(value, defaultInteractionRole(inheritedRole) == "system"),
+		)
 		return hasCanonicalTurnCapacity(turns)
 	}
 	if steps := value.Get("steps"); steps.IsArray() {
@@ -308,9 +311,9 @@ func appendInteractionValue(turns *[]CanonicalTurn, value gjson.Result, inherite
 		}
 	}
 	content := value.Get("content")
-	parts := canonicalPartsFromJSON(content)
+	parts := canonicalPartsFromJSON(content, role == "system")
 	if len(parts) == 0 && !content.Exists() {
-		parts = canonicalPartsFromJSON(value)
+		parts = canonicalPartsFromJSON(value, role == "system")
 	}
 	appendTurn(turns, role, parts)
 	return hasCanonicalTurnCapacity(turns)
@@ -334,13 +337,13 @@ func hasCanonicalTurnCapacity(turns *[]CanonicalTurn) bool {
 	return turns != nil && len(*turns) < maxCanonicalTurns
 }
 
-func canonicalPartsFromJSON(value gjson.Result) []CanonicalPart {
+func canonicalPartsFromJSON(value gjson.Result, system bool) []CanonicalPart {
 	if !value.Exists() {
 		return nil
 	}
 	switch value.Type {
 	case gjson.String:
-		return []CanonicalPart{canonicalTextPart(value)}
+		return []CanonicalPart{canonicalTextPart(value, system)}
 	case gjson.Number, gjson.True, gjson.False:
 		return []CanonicalPart{{Kind: "value", Value: value.Raw, OriginalSize: len(value.Raw)}}
 	case gjson.JSON:
@@ -356,32 +359,37 @@ func canonicalPartsFromJSON(value gjson.Result) []CanonicalPart {
 						dropped++
 						return true
 					}
-					parts = limitCanonicalParts(parts, canonicalPartsFromJSON(child))
+					parts = limitCanonicalParts(parts, canonicalPartsFromJSON(child, system))
 					return true
 				},
 			)
 			return limitCanonicalPartsCount(parts, dropped)
 		}
-		if text := value.Get("text"); text.Type == gjson.String {
-			return []CanonicalPart{canonicalTextPart(text)}
+		kind := strings.ToLower(strings.TrimSpace(value.Get("type").String()))
+		toolKind := geminiToolPartKind(value)
+		if toolKind == "" && isToolPartType(kind) {
+			toolKind = "tool:" + kind
+		}
+		if toolKind != "" {
+			parts := make([]CanonicalPart, 0, 2)
+			if text := value.Get("text"); text.Type == gjson.String && text.String() != "" {
+				parts = append(parts, canonicalTextPart(text, system))
+			}
+			return append(parts, canonicalJSONPart(toolKind, value))
+		}
+		if text := value.Get("text"); text.Type == gjson.String && text.String() != "" {
+			return []CanonicalPart{canonicalTextPart(text, system)}
 		}
 		if content := value.Get("content"); content.Exists() {
-			return canonicalPartsFromJSON(content)
+			return canonicalPartsFromJSON(content, system)
 		}
 		if parts := value.Get("parts"); parts.Exists() {
-			return canonicalPartsFromJSON(parts)
+			return canonicalPartsFromJSON(parts, system)
 		}
-		kind := strings.ToLower(strings.TrimSpace(value.Get("type").String()))
 		if kind == "input_text" || kind == "output_text" || kind == "text" {
 			if text := value.Get("text"); text.Exists() {
-				return []CanonicalPart{canonicalTextPart(text)}
+				return []CanonicalPart{canonicalTextPart(text, system)}
 			}
-		}
-		if isToolPartType(kind) {
-			return []CanonicalPart{canonicalJSONPart("tool:"+kind, value)}
-		}
-		if toolKind := geminiToolPartKind(value); toolKind != "" {
-			return []CanonicalPart{canonicalJSONPart(toolKind, value)}
 		}
 		if value.Get("image_url").Exists() || value.Get("inlineData").Exists() ||
 			value.Get("inline_data").Exists() || value.Get("fileData").Exists() ||
@@ -394,8 +402,8 @@ func canonicalPartsFromJSON(value gjson.Result) []CanonicalPart {
 	}
 }
 
-func canonicalTextPart(value gjson.Result) CanonicalPart {
-	text := normalizeText(value.String(), false)
+func canonicalTextPart(value gjson.Result, system bool) CanonicalPart {
+	text := normalizeText(value.String(), system)
 	if len(text) > largePartThreshold {
 		return CanonicalPart{
 			Kind:         "text",
@@ -409,28 +417,42 @@ func canonicalTextPart(value gjson.Result) CanonicalPart {
 }
 
 func canonicalResourcePart(value gjson.Result) CanonicalPart {
-	part := canonicalTextPart(value)
+	part := canonicalTextPart(value, false)
 	part.Kind = "resource"
 	return part
 }
 
 func canonicalJSONPart(kind string, value gjson.Result) CanonicalPart {
 	raw := value.Raw
-	if len(raw) > largePartThreshold {
-		return CanonicalPart{
-			Kind:         kind,
-			Value:        sparseSample(raw, sparseFingerprintBytes),
-			Digest:       computeHexSHA256(raw),
-			OriginalSize: len(raw),
-			Sampled:      true,
-		}
-	}
 	var decoded any
 	decoder := json.NewDecoder(strings.NewReader(raw))
 	decoder.UseNumber()
 	if json.Valid([]byte(raw)) && decoder.Decode(&decoded) == nil {
+		if carrier, ok := decoded.(map[string]any); ok && strings.HasPrefix(kind, "tool:") {
+			delete(carrier, "text")
+			delete(carrier, "thoughtSignature")
+			delete(carrier, "thought_signature")
+			if extra, ok := carrier["extra_content"].(map[string]any); ok {
+				if google, ok := extra["google"].(map[string]any); ok {
+					delete(google, "thoughtSignature")
+					delete(google, "thought_signature")
+					if len(google) == 0 {
+						delete(extra, "google")
+					}
+				}
+				if len(extra) == 0 {
+					delete(carrier, "extra_content")
+				}
+			}
+		}
 		if encoded, err := json.Marshal(decoded); err == nil {
 			raw = string(encoded)
+		}
+	}
+	if len(raw) > largePartThreshold {
+		return CanonicalPart{
+			Kind: kind, Value: sparseSample(raw, sparseFingerprintBytes),
+			Digest: computeHexSHA256(raw), OriginalSize: len(raw), Sampled: true,
 		}
 	}
 	return CanonicalPart{Kind: kind, Value: raw, OriginalSize: len(raw)}
@@ -497,12 +519,12 @@ func isToolPartType(value string) bool {
 
 func geminiToolPartKind(value gjson.Result) string {
 	for _, field := range []string{"functionCall", "function_call"} {
-		if value.Get(field).Exists() {
+		if value.Get(field).IsObject() {
 			return "tool:function_call"
 		}
 	}
 	for _, field := range []string{"functionResponse", "function_response"} {
-		if value.Get(field).Exists() {
+		if value.Get(field).IsObject() {
 			return "tool:function_response"
 		}
 	}
