@@ -176,6 +176,11 @@ func (h *Handler) ExportUsageStatistics(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid speed parameter"})
 		return
 	}
+	requestedSpeeds, errRequestedSpeed := usage.ParseRequestSpeedFilters(c.QueryArray("requested_speed"))
+	if errRequestedSpeed != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid requested_speed parameter"})
+		return
+	}
 	from, errFrom := parseTimeParam(c.Query("from"), time.Time{})
 	to, errTo := parseTimeParam(c.Query("to"), time.Time{})
 	if errFrom != nil || errTo != nil {
@@ -197,6 +202,7 @@ func (h *Handler) ExportUsageStatistics(c *gin.Context) {
 		CanonicalAPIKeys: canonicalAPIKeys,
 		Source:           c.Query("credential"),
 		Speeds:           speeds,
+		RequestedSpeeds:  requestedSpeeds,
 	}
 	events, err := h.usagePersister.QueryBackupEventsContext(c.Request.Context(), from, to, filters)
 	if err != nil {
@@ -221,8 +227,15 @@ func (h *Handler) ExportUsageStatistics(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to encrypt usage export"})
 		return
 	}
-	if len(speeds) > 0 {
-		filter, err := json.Marshal(appliedUsageSpeeds(speeds))
+	if len(speeds) > 0 || len(requestedSpeeds) > 0 {
+		echo := struct {
+			usageSpeedFilterResponse
+			usageRequestedSpeedFilterResponse
+		}{
+			usageSpeedFilterResponse:          appliedUsageSpeeds(speeds),
+			usageRequestedSpeedFilterResponse: appliedUsageRequestedSpeeds(requestedSpeeds),
+		}
+		filter, err := json.Marshal(echo)
 		if err != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to encode usage export"})
 			return

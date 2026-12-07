@@ -454,10 +454,9 @@ func (p *Persister) repriceCostRecalculationPage(
 		`SELECT e.id, e.ts_ns, e.model_id, e.credential_id, e.api_key_id, e.provider_id, m.name, COALESCE(p.name, ''),
 		        e.input_tokens, e.output_tokens, e.reasoning_tokens, e.cached_tokens,
 		        e.cache_read_tokens, e.cache_write_tokens, e.total_tokens,
-		        `+eventPricingMetadataReadSQL("e.", "fields.")+`, e.pricing_receipt,
+		        e.metadata, e.pricing_receipt,
 		        e.cost_micro, e.cost_status, e.cost_reason
 		   FROM events e
-		   LEFT JOIN event_fields fields ON fields.id = e.id
 		   JOIN dim_model m ON m.id = e.model_id
 		   LEFT JOIN dim_provider p ON p.id = e.provider_id
 		  WHERE e.id > ? AND e.id <= ?

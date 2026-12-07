@@ -1806,12 +1806,31 @@ func observedSpeedClause(speeds []string) (string, []any) {
 	if len(speeds) == 0 {
 		return "", nil
 	}
+	expression := "events.observed_speed"
+	for _, speed := range speeds {
+		if speed == "standard" || speed == "unknown" {
+			expression = effectiveObservedSpeedSQL("events.")
+			break
+		}
+	}
 	placeholders := strings.TrimSuffix(strings.Repeat("?,", len(speeds)), ",")
 	args := make([]any, len(speeds))
 	for i, speed := range speeds {
 		args[i] = speed
 	}
-	return " AND events.observed_speed IN (" + placeholders + ")", args
+	return " AND " + expression + " IN (" + placeholders + ")", args
+}
+
+func requestedSpeedClause(speeds []string) (string, []any) {
+	if len(speeds) == 0 {
+		return "", nil
+	}
+	placeholders := strings.TrimSuffix(strings.Repeat("?,", len(speeds)), ",")
+	args := make([]any, len(speeds))
+	for i, speed := range speeds {
+		args[i] = speed
+	}
+	return " AND " + requestedSpeedColumnsSQL("events.") + " IN (" + placeholders + ")", args
 }
 
 func prepareEventsPageQuery(
@@ -1823,6 +1842,10 @@ func prepareEventsPageQuery(
 	desc bool,
 ) (eventsPageQuery, error) {
 	speeds, err := ParseRequestSpeedFilters(filters.Speeds)
+	if err != nil {
+		return eventsPageQuery{}, err
+	}
+	requestedSpeeds, err := ParseRequestSpeedFilters(filters.RequestedSpeeds)
 	if err != nil {
 		return eventsPageQuery{}, err
 	}
@@ -1861,6 +1884,9 @@ func prepareEventsPageQuery(
 	speedSQL, speedArgs := observedSpeedClause(speeds)
 	filterSQL += speedSQL
 	filterArgs = append(filterArgs, speedArgs...)
+	requestedSQL, requestedArgs := requestedSpeedClause(requestedSpeeds)
+	filterSQL += requestedSQL
+	filterArgs = append(filterArgs, requestedArgs...)
 	if filters.RequestID != "" {
 		filterSQL += " AND events.request_id = ?"
 		filterArgs = append(filterArgs, filters.RequestID)
@@ -2385,6 +2411,10 @@ func (s *sqliteStore) queryBackupEvents(
 	if err != nil {
 		return nil, err
 	}
+	requestedSpeeds, err := ParseRequestSpeedFilters(filters.RequestedSpeeds)
+	if err != nil {
+		return nil, err
+	}
 	if maxPlaintextBytes <= 0 || maxPlaintextBytes > maxPortableBackupPlaintextBytes {
 		maxPlaintextBytes = maxPortableBackupPlaintextBytes
 	}
@@ -2435,13 +2465,24 @@ func (s *sqliteStore) queryBackupEvents(
 	}
 
 	whereSQL, args := buildFilterClause(from, to, "ts_ns", "", modelF, apiKeyF, credF)
-	if speedSQL, speedArgs := observedSpeedClause(speeds); speedSQL != "" {
-		if whereSQL == "" {
-			whereSQL = " WHERE " + strings.TrimPrefix(speedSQL, " AND ")
-		} else {
-			whereSQL += speedSQL
+	speedSQL, speedArgs := observedSpeedClause(speeds)
+	requestedSQL, requestedArgs := requestedSpeedClause(requestedSpeeds)
+	for _, clause := range []struct {
+		sql  string
+		args []any
+	}{
+		{speedSQL, speedArgs},
+		{requestedSQL, requestedArgs},
+	} {
+		if clause.sql == "" {
+			continue
 		}
-		args = append(args, speedArgs...)
+		if whereSQL == "" {
+			whereSQL = " WHERE " + strings.TrimPrefix(clause.sql, " AND ")
+		} else {
+			whereSQL += clause.sql
+		}
+		args = append(args, clause.args...)
 	}
 	source, err := eventFieldsSource(ctx, tx)
 	if err != nil {

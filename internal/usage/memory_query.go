@@ -91,6 +91,12 @@ func (s *RequestStatistics) queryDetails(ctx context.Context, from, to time.Time
 		if len(speeds) > 0 && !slices.Contains(speeds, speed) {
 			continue
 		}
+		if len(filters.RequestedSpeeds) > 0 {
+			requested, _ := requestedRequestSpeed(&detail)
+			if !slices.Contains(filters.RequestedSpeeds, requested) {
+				continue
+			}
+		}
 		if search := strings.TrimSpace(filters.Search); search != "" && !strings.Contains(
 			strings.ToLower(
 				strings.Join(

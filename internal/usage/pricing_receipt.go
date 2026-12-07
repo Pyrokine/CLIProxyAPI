@@ -79,33 +79,35 @@ type pricingAdditionalLineItem struct {
 }
 
 type PricingReceipt struct {
-	SchemaVersion       int                         `json:"schema_version"`
-	CapturedAt          time.Time                   `json:"captured_at"`
-	PricedAt            time.Time                   `json:"priced_at"`
-	Provider            string                      `json:"provider"`
-	Model               string                      `json:"model"`
-	CanonicalModel      string                      `json:"canonical_model"`
-	PriceRevision       string                      `json:"price_revision,omitempty"`
-	Source              string                      `json:"source"`
-	Currency            string                      `json:"currency"`
-	EffectiveFrom       string                      `json:"effective_from,omitempty"`
-	EffectiveUntil      string                      `json:"effective_until,omitempty"`
-	Speed               string                      `json:"speed,omitempty"`
-	SpeedSource         string                      `json:"speed_source,omitempty"`
-	SpeedMultiplier     *float64                    `json:"speed_multiplier,omitempty"`
-	SpeedRateSource     string                      `json:"speed_rate_source,omitempty"`
-	SpeedEffectiveFrom  string                      `json:"speed_effective_from,omitempty"`
-	SpeedEffectiveUntil string                      `json:"speed_effective_until,omitempty"`
-	CostMicro           int64                       `json:"cost_micro,string"`
-	CostStatus          CostStatus                  `json:"cost_status"`
-	CostReason          string                      `json:"cost_reason,omitempty"`
-	Coverage            pricingCoverage             `json:"coverage"`
-	LineItems           []pricingLineItem           `json:"line_items"`
-	BillingMetadata     *coreusage.BillingMetadata  `json:"billing_metadata,omitempty"`
-	CacheReadReported   *bool                       `json:"cache_read_reported,omitempty"`
-	CacheWriteReported  *bool                       `json:"cache_write_reported,omitempty"`
-	ConditionIDs        []string                    `json:"condition_ids,omitempty"`
-	AdditionalLineItems []pricingAdditionalLineItem `json:"additional_line_items,omitempty"`
+	SchemaVersion        int                         `json:"schema_version"`
+	CapturedAt           time.Time                   `json:"captured_at"`
+	PricedAt             time.Time                   `json:"priced_at"`
+	Provider             string                      `json:"provider"`
+	Model                string                      `json:"model"`
+	CanonicalModel       string                      `json:"canonical_model"`
+	PriceRevision        string                      `json:"price_revision,omitempty"`
+	Source               string                      `json:"source"`
+	Currency             string                      `json:"currency"`
+	EffectiveFrom        string                      `json:"effective_from,omitempty"`
+	EffectiveUntil       string                      `json:"effective_until,omitempty"`
+	Speed                string                      `json:"speed,omitempty"`
+	SpeedSource          string                      `json:"speed_source,omitempty"`
+	SpeedMultiplier      *float64                    `json:"speed_multiplier,omitempty"`
+	SpeedRateSource      string                      `json:"speed_rate_source,omitempty"`
+	SpeedEffectiveFrom   string                      `json:"speed_effective_from,omitempty"`
+	SpeedEffectiveUntil  string                      `json:"speed_effective_until,omitempty"`
+	ReferenceSpeed       string                      `json:"reference_speed,omitempty"`
+	ReferenceSpeedSource string                      `json:"reference_speed_source,omitempty"`
+	CostMicro            int64                       `json:"cost_micro,string"`
+	CostStatus           CostStatus                  `json:"cost_status"`
+	CostReason           string                      `json:"cost_reason,omitempty"`
+	Coverage             pricingCoverage             `json:"coverage"`
+	LineItems            []pricingLineItem           `json:"line_items"`
+	BillingMetadata      *coreusage.BillingMetadata  `json:"billing_metadata,omitempty"`
+	CacheReadReported    *bool                       `json:"cache_read_reported,omitempty"`
+	CacheWriteReported   *bool                       `json:"cache_write_reported,omitempty"`
+	ConditionIDs         []string                    `json:"condition_ids,omitempty"`
+	AdditionalLineItems  []pricingAdditionalLineItem `json:"additional_line_items,omitempty"`
 }
 
 type pricingTokenAmounts struct {
@@ -178,32 +180,52 @@ func buildPricingReceipt(
 	provider := strings.TrimSpace(detail.Provider)
 	speed, speedSource := ObservedRequestSpeed(detail)
 	if original := detail.PricingReceipt; original != nil && original.Speed != "" && speed == "unknown" {
-		if err := validatePricingReceipt(original); err != nil {
-			return costResult{}, nil, err
+		// Keep an older classification only when the stored request has no
+		// request-side tier evidence for the current rule to re-derive it.
+		if candidate, _ := requestedRequestSpeed(detail); candidate == "unknown" {
+			if err := validatePricingReceipt(original); err != nil {
+				return costResult{}, nil, err
+			}
+			speed, speedSource = original.Speed, original.SpeedSource
 		}
-		speed, speedSource = original.Speed, original.SpeedSource
+	}
+	referenceSpeed, referenceSpeedSource := "", ""
+	if speed == "unknown" && strings.EqualFold(provider, "codex") {
+		if candidate, candidateSource := requestedRequestSpeed(detail); candidate != "unknown" {
+			referenceSpeed, referenceSpeedSource = candidate, candidateSource
+		}
+	}
+	pricingSpeed := speed
+	if referenceSpeed != "" {
+		pricingSpeed = referenceSpeed
 	}
 	price, found := lookupDetailedPrice(pricing, model, pricedAt)
-	speedRule, hasSpeedRule, speedReason := selectSpeedPrice(price, speed, provider, pricedAt)
+	speedRule, hasSpeedRule, speedReason := selectSpeedPrice(price, pricingSpeed, provider, pricedAt)
 	if speed == "unknown" {
-		speedReason = unconfirmedRequestSpeedReason
+		if referenceSpeed != "" {
+			speedReason = fmt.Sprintf("actual request speed is unknown; using %s reference rates", referenceSpeed)
+		} else {
+			speedReason = unconfirmedRequestSpeedReason
+		}
 	}
 	receipt := &PricingReceipt{
-		SchemaVersion:      PricingReceiptSchemaVersion,
-		CapturedAt:         capturedAt,
-		PricedAt:           pricedAt,
-		Provider:           provider,
-		Speed:              speed,
-		SpeedSource:        speedSource,
-		Model:              model,
-		CanonicalModel:     model,
-		PriceRevision:      strings.TrimSpace(pricing.revision),
-		Source:             "unconfigured",
-		Currency:           "USD",
-		CostStatus:         CostStatusUnpriced,
-		Coverage:           pricingCoverageFromAmounts(amounts),
-		BillingMetadata:    coreusage.CloneBillingMetadata(detail.BillingMetadata),
-		CacheWriteReported: coreusage.NormalizeCacheWriteReported(detail.CacheWriteReported, tokens.CacheWriteTokens),
+		SchemaVersion:        PricingReceiptSchemaVersion,
+		CapturedAt:           capturedAt,
+		PricedAt:             pricedAt,
+		Provider:             provider,
+		Speed:                speed,
+		SpeedSource:          speedSource,
+		ReferenceSpeed:       referenceSpeed,
+		ReferenceSpeedSource: referenceSpeedSource,
+		Model:                model,
+		CanonicalModel:       model,
+		PriceRevision:        strings.TrimSpace(pricing.revision),
+		Source:               "unconfigured",
+		Currency:             "USD",
+		CostStatus:           CostStatusUnpriced,
+		Coverage:             pricingCoverageFromAmounts(amounts),
+		BillingMetadata:      coreusage.CloneBillingMetadata(detail.BillingMetadata),
+		CacheWriteReported:   coreusage.NormalizeCacheWriteReported(detail.CacheWriteReported, tokens.CacheWriteTokens),
 	}
 	if detail.CacheReadReported || detail.BillingMetadata != nil {
 		reported := detail.CacheReadReported
@@ -484,6 +506,10 @@ func computeCurrentCatalogEventCost(
 			metadataReason = "stored response metadata could not be decoded"
 		} else {
 			var observed struct {
+				ServiceTier         string                     `json:"service_tier"`
+				RequestServiceTier  string                     `json:"request_service_tier"`
+				ClientTierObserved  bool                       `json:"request_service_tier_observed"`
+				SentServiceTier     string                     `json:"sent_service_tier"`
 				RequestSpeed        string                     `json:"request_speed"`
 				ResponseSpeed       string                     `json:"response_speed"`
 				ResponseServiceTier string                     `json:"response_service_tier"`
@@ -495,6 +521,11 @@ func computeCurrentCatalogEventCost(
 			if err := json.Unmarshal(raw, &observed); err != nil {
 				metadataReason = "stored response speed metadata could not be decoded"
 			} else {
+				detail.ServiceTier, detail.RequestServiceTier = observed.ServiceTier, observed.RequestServiceTier
+				detail.SentServiceTier = observed.SentServiceTier
+				if observed.ClientTierObserved && observed.RequestServiceTier != "" {
+					detail.RequestedServiceTier = observed.RequestServiceTier
+				}
 				detail.RequestSpeed, detail.ResponseSpeed = observed.RequestSpeed, observed.ResponseSpeed
 				detail.ResponseServiceTier, detail.ExecutorType = observed.ResponseServiceTier, observed.ExecutorType
 				detail.BillingMetadata, detail.CacheReadReported = observed.BillingMetadata, observed.CacheReadReported
@@ -574,15 +605,19 @@ func computeCurrentCatalogCostFromPricingReceipt(
 		provider = observations.Provider
 	}
 	detail := FlatDetail{
-		Timestamp:           at,
-		Model:               receipt.Model,
-		Provider:            provider,
-		RequestSpeed:        observations.RequestSpeed,
-		ResponseSpeed:       observations.ResponseSpeed,
-		ResponseServiceTier: observations.ResponseServiceTier,
-		ExecutorType:        observations.ExecutorType,
-		PricingReceipt:      receipt,
-		AccountingVersion:   coreusage.TokenAccountingSchemaVersion,
+		Timestamp:            at,
+		Model:                receipt.Model,
+		Provider:             provider,
+		ServiceTier:          observations.ServiceTier,
+		RequestServiceTier:   observations.RequestServiceTier,
+		RequestedServiceTier: observations.RequestedServiceTier,
+		SentServiceTier:      observations.SentServiceTier,
+		RequestSpeed:         observations.RequestSpeed,
+		ResponseSpeed:        observations.ResponseSpeed,
+		ResponseServiceTier:  observations.ResponseServiceTier,
+		ExecutorType:         observations.ExecutorType,
+		PricingReceipt:       receipt,
+		AccountingVersion:    coreusage.TokenAccountingSchemaVersion,
 		TokenBreakdown: coreusage.TokenBreakdown{
 			SchemaVersion: coreusage.TokenAccountingSchemaVersion,
 			Quality:       quality,
@@ -1085,6 +1120,8 @@ func validatePricingReceipt(receipt *PricingReceipt) error {
 		{name: "speed_rate_source", value: receipt.SpeedRateSource, limit: maxPricingReceiptStringBytes},
 		{name: "speed_effective_from", value: receipt.SpeedEffectiveFrom, limit: maxPricingReceiptStringBytes},
 		{name: "speed_effective_until", value: receipt.SpeedEffectiveUntil, limit: maxPricingReceiptStringBytes},
+		{name: "reference_speed", value: receipt.ReferenceSpeed, limit: maxPricingReceiptStringBytes},
+		{name: "reference_speed_source", value: receipt.ReferenceSpeedSource, limit: maxPricingReceiptStringBytes},
 		{name: "cost_reason", value: receipt.CostReason, limit: maxPricingReceiptReasonBytes},
 	} {
 		if field.required && strings.TrimSpace(field.value) == "" {
@@ -1099,14 +1136,34 @@ func validatePricingReceipt(receipt *PricingReceipt) error {
 	}
 	switch receipt.Speed {
 	case "":
-		if receipt.SpeedSource != "" || receipt.SpeedMultiplier != nil {
+		if receipt.SpeedSource != "" || receipt.SpeedMultiplier != nil ||
+			receipt.ReferenceSpeed != "" || receipt.ReferenceSpeedSource != "" {
 			return errors.New("usage: pricing receipt speed evidence is incomplete")
 		}
 	case "unknown":
-		if receipt.SpeedSource != "unknown" || receipt.SpeedMultiplier != nil {
-			return errors.New("usage: pricing receipt unknown speed cannot have a multiplier")
+		if receipt.SpeedSource != "unknown" {
+			return errors.New("usage: pricing receipt unknown speed cannot have response evidence")
+		}
+		if receipt.ReferenceSpeed == "" {
+			if receipt.ReferenceSpeedSource != "" || receipt.SpeedMultiplier != nil {
+				return errors.New("usage: pricing receipt unknown speed cannot have a multiplier")
+			}
+			break
+		}
+		switch receipt.ReferenceSpeed {
+		case "standard", "fast", "ultrafast", "flex", "batch":
+		default:
+			return errors.New("usage: pricing receipt reference speed is invalid")
+		}
+		switch receipt.ReferenceSpeedSource {
+		case "request_speed", "sent_service_tier", "requested_service_tier":
+		default:
+			return errors.New("usage: pricing receipt reference speed source is invalid")
 		}
 	case "standard", "fast", "ultrafast", "flex", "batch":
+		if receipt.ReferenceSpeed != "" || receipt.ReferenceSpeedSource != "" {
+			return errors.New("usage: pricing receipt reference speed requires unknown actual speed")
+		}
 		if receipt.SpeedSource != "response_speed" && receipt.SpeedSource != "response_service_tier" {
 			return errors.New("usage: pricing receipt speed requires response evidence")
 		}
@@ -1303,7 +1360,7 @@ func requiresExtendedPricingReceipt(receipt *PricingReceipt) bool {
 		return false
 	}
 	if receipt.SchemaVersion == extendedPricingReceiptSchemaVersion || len(receipt.LineItems) > 8 ||
-		len(receipt.AdditionalLineItems) > 0 {
+		len(receipt.AdditionalLineItems) > 0 || receipt.ReferenceSpeed != "" || receipt.ReferenceSpeedSource != "" {
 		return true
 	}
 	for _, item := range receipt.LineItems {

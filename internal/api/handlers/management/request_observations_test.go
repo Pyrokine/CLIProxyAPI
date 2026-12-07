@@ -27,7 +27,7 @@ func TestRequestObservationsTierProjection(t *testing.T) {
 		replySpeed string
 		actual     string
 	}{
-		{"explicit-rewritten-and-downgraded", "codex", "priority", "flex", "priority", "default", "", "standard"},
+		{"explicit-rewritten-and-downgraded", "codex", "priority", "flex", "priority", "default", "", "unknown"},
 		{
 			"default-rewritten", "codex", "priority", coreusage.ServiceTierFromContext(t.Context()), "priority", "", "",
 			"unknown",

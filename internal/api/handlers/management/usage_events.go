@@ -80,6 +80,18 @@ func appliedUsageSpeeds(speeds []string) usageSpeedFilterResponse {
 	return usageSpeedFilterResponse{SpeedFilters: speeds}
 }
 
+type usageRequestedSpeedFilterResponse struct {
+	RequestedSpeedFilter  string   `json:"requested_speed_filter,omitempty"`
+	RequestedSpeedFilters []string `json:"requested_speed_filters,omitempty"`
+}
+
+func appliedUsageRequestedSpeeds(speeds []string) usageRequestedSpeedFilterResponse {
+	if len(speeds) == 1 {
+		return usageRequestedSpeedFilterResponse{RequestedSpeedFilter: speeds[0]}
+	}
+	return usageRequestedSpeedFilterResponse{RequestedSpeedFilters: speeds}
+}
+
 type eventsPagination struct {
 	Total           int    `json:"total"`
 	Page            int    `json:"page"`
@@ -88,6 +100,7 @@ type eventsPagination struct {
 	AccessiblePages int    `json:"accessible_pages"`
 	RequestIDFilter string `json:"request_id_filter,omitempty"`
 	usageSpeedFilterResponse
+	usageRequestedSpeedFilterResponse
 }
 
 // eventsResponse is the paginated response for GET /usage/events.
@@ -199,6 +212,11 @@ func (h *Handler) GetUsageEvents(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid speed parameter"})
 		return
 	}
+	requestedSpeeds, errRequestedSpeed := usage.ParseRequestSpeedFilters(c.QueryArray("requested_speed"))
+	if errRequestedSpeed != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid requested_speed parameter"})
+		return
+	}
 
 	now := time.Now().UTC()
 	from, errFrom := parseTimeParam(c.Query("from"), now.Truncate(24*time.Hour))
@@ -240,6 +258,7 @@ func (h *Handler) GetUsageEvents(c *gin.Context) {
 		CanonicalAPIKeys: canonicalAPIKeys,
 		Status:           c.Query("status"),
 		Speeds:           speeds,
+		RequestedSpeeds:  requestedSpeeds,
 		Search:           c.Query("search"),
 		RequestID:        c.Query("request_id"),
 	}
@@ -296,13 +315,14 @@ func (h *Handler) GetUsageEvents(c *gin.Context) {
 	}
 	totalPages := (total + pageSize - 1) / pageSize
 	pagination := eventsPagination{
-		Total:                    total,
-		Page:                     page,
-		PageSize:                 pageSize,
-		TotalPages:               totalPages,
-		AccessiblePages:          min(totalPages, usage.MaxEventsPage(pageSize)),
-		RequestIDFilter:          filters.RequestID,
-		usageSpeedFilterResponse: appliedUsageSpeeds(speeds),
+		Total:                             total,
+		Page:                              page,
+		PageSize:                          pageSize,
+		TotalPages:                        totalPages,
+		AccessiblePages:                   min(totalPages, usage.MaxEventsPage(pageSize)),
+		RequestIDFilter:                   filters.RequestID,
+		usageSpeedFilterResponse:          appliedUsageSpeeds(speeds),
+		usageRequestedSpeedFilterResponse: appliedUsageRequestedSpeeds(requestedSpeeds),
 	}
 	credentialMasker := newUsageCredentialMasker(h.configSnapshot())
 	if compact {

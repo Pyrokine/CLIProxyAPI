@@ -32,6 +32,7 @@ func roundtripRouter(p *usage.Persister) *gin.Engine {
 	r.GET("/usage/export", h.ExportUsageStatistics)
 	r.GET("/usage/db-size", h.GetUsageDBSize)
 	r.GET("/usage/summary", h.GetUsageSummary)
+	r.GET("/usage/performance", h.GetUsagePerformance)
 	r.POST("/usage/import", h.ImportUsageStatistics)
 	return r
 }

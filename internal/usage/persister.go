@@ -71,6 +71,9 @@ type Persister struct {
 	lifecycleMu  sync.Mutex
 	pricingMu    sync.RWMutex
 	costRecalcMu sync.RWMutex
+	// performanceMu guards the short-lived performance result cache.
+	performanceMu    sync.Mutex
+	performanceCache map[string]performanceCacheEntry
 
 	store             *sqliteStore
 	writer            *sqliteWriter
@@ -1933,10 +1936,9 @@ func repriceModelEvents(
 			`SELECT e.id, e.ts_ns, COALESCE(p.name, ''),
 			        e.input_tokens, e.output_tokens, e.reasoning_tokens, e.cached_tokens,
 			        e.cache_read_tokens, e.cache_write_tokens, e.total_tokens,
-			        `+eventPricingMetadataReadSQL("e.", "fields.")+`,
+			        e.metadata,
 			        e.pricing_receipt, e.cost_micro, e.cost_status, e.cost_reason
 			   FROM events e
-			   LEFT JOIN event_fields fields ON fields.id = e.id
 			   LEFT JOIN dim_provider p ON p.id = e.provider_id
 			  WHERE e.model_id = ? AND e.id > ?
 			  ORDER BY e.id

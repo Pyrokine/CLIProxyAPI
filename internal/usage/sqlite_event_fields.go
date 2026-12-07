@@ -227,14 +227,6 @@ func eventPricingMetadataSQL(prefix string) string {
 		metadata + " END ELSE " + metadata + " END"
 }
 
-// Old projections lack billing evidence; read their canonical metadata only within the selected page.
-func eventPricingMetadataReadSQL(eventPrefix, fieldsPrefix string) string {
-	projected := fieldsPrefix + "pricing_metadata"
-	return "CASE WHEN " + fieldsPrefix + "id IS NOT NULL AND substr(" + projected + ",1," +
-		strconv.Itoa(len(pricingMetadataProjectionPrefix)) + ")='" + pricingMetadataProjectionPrefix + "' THEN " +
-		projected + " ELSE " + eventPrefix + "metadata END"
-}
-
 func ensureEventFields(ctx context.Context, db *sql.DB) error {
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
@@ -292,6 +284,14 @@ func ensureEventFields(ctx context.Context, db *sql.DB) error {
 			"response_service_tier,request_speed,response_speed,observed_speed,failed,provider_id)",
 	); err != nil {
 		return fmt.Errorf("create event search index: %w", err)
+	}
+	// 性能曲线只需时间范围、筛选维度和四个数值列，覆盖索引避免读取宽表行
+	if _, err := tx.ExecContext(
+		ctx, "CREATE INDEX IF NOT EXISTS idx_event_fields_perf_ts ON event_fields("+
+			"failed,ts_ns,output_tokens,total_duration_ms,time_to_first_byte_ms,"+
+			"model_id,credential_id,source_id,api_key_id,provider_id,observed_speed)",
+	); err != nil {
+		return fmt.Errorf("create event performance index: %w", err)
 	}
 	insert := "INSERT INTO event_fields(" + strings.Join(
 		eventFieldsColumns(), ",",
