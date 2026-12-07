@@ -75,7 +75,7 @@ type codexClaudeFunctionBlock struct {
 	Index                  int
 	CallID                 string
 	Name                   string
-	Arguments              string
+	Arguments              strings.Builder
 	EmittedArgumentsLength int
 	Started                bool
 	Done                   bool
@@ -744,14 +744,14 @@ func updateCodexClaudeFunctionArguments(block *codexClaudeFunctionBlock, argumen
 		if block.ArgumentsDone || block.Done || block.Stopped {
 			return fmt.Errorf("codex tool call %d received input after completion", block.Index)
 		}
-		block.Arguments += arguments
+		block.Arguments.WriteString(arguments)
 		return nil
 	}
-	if !strings.HasPrefix(arguments, block.Arguments) ||
-		((block.ArgumentsDone || block.Stopped) && arguments != block.Arguments) {
+	if !strings.HasPrefix(arguments, block.Arguments.String()) ||
+		((block.ArgumentsDone || block.Stopped) && arguments != block.Arguments.String()) {
 		return fmt.Errorf("codex tool call %d conflicts with delivered input", block.Index)
 	}
-	block.Arguments = arguments
+	block.Arguments.WriteString(arguments[block.Arguments.Len():])
 	block.ArgumentsDone = true
 	return nil
 }
@@ -903,11 +903,11 @@ func startCodexClaudeFunctionBlock(
 }
 
 func flushCodexClaudeFunctionArguments(block *codexClaudeFunctionBlock) []byte {
-	if block == nil || !block.Started || block.Stopped || block.EmittedArgumentsLength >= len(block.Arguments) {
+	if block == nil || !block.Started || block.Stopped || block.EmittedArgumentsLength >= block.Arguments.Len() {
 		return nil
 	}
-	arguments := block.Arguments[block.EmittedArgumentsLength:]
-	block.EmittedArgumentsLength = len(block.Arguments)
+	arguments := block.Arguments.String()[block.EmittedArgumentsLength:]
+	block.EmittedArgumentsLength = block.Arguments.Len()
 	delta := []byte(
 		`{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":""}}`,
 	)

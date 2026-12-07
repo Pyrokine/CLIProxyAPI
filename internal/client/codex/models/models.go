@@ -323,6 +323,7 @@ func loadCodexClientModelTemplatesSnapshot(
 	if err == nil {
 		templates = make(map[string]map[string]any, len(payload.Models))
 		for _, model := range payload.Models {
+			delete(model, "supports_decisions")
 			slug := strings.TrimSpace(stringModelValue(model, "slug"))
 			if slug == "" {
 				continue
@@ -335,6 +336,7 @@ func loadCodexClientModelTemplatesSnapshot(
 		if defaultTemplate == nil {
 			defaultTemplate = registry.EmbeddedCodexClientDefaultTemplate()
 		}
+		delete(defaultTemplate, "supports_decisions")
 	}
 
 	codexClientModelTemplatesLoaded = true

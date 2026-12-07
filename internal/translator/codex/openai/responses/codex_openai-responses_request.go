@@ -42,12 +42,8 @@ func ConvertOpenAIResponsesRequestToCodex(_ string, inputRawJSON []byte, _ bool)
 	rawJSON = deleteCodexRequestFields(rawJSON, "max_completion_tokens", "max_tokens", "temperature", "top_p")
 	rawJSON = translatorcommon.NormalizeCodexStreamOptions(rawJSON)
 	if serviceTier := gjson.GetBytes(rawJSON, "service_tier"); serviceTier.Exists() {
-		tier := strings.ToLower(strings.TrimSpace(serviceTier.String()))
-		if tier == "fast" {
-			tier = "priority"
-		}
-		if serviceTier.Type == gjson.String && (tier == "priority" || tier == "ultrafast") {
-			if serviceTier.String() != tier {
+		if tier := translatorcommon.CodexServiceTier(serviceTier); tier != "" {
+			if serviceTier.Str != tier {
 				rawJSON, _ = sjson.SetBytes(rawJSON, "service_tier", tier)
 			}
 		} else {

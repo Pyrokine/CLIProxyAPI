@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/Pyrokine/CLIProxyAPI/v6/internal/util"
 	"github.com/tidwall/gjson"
 )
 
@@ -423,5 +424,59 @@ func TestConvertCodexResponseToClaude_StreamTerminalHydratesInterleavedFunctionC
 				assertParallelCodexClaudeToolCalls(t, blocks)
 			},
 		)
+	}
+}
+
+func TestCodexClaudeArgumentsOwnBufferAndRejectConflicts(t *testing.T) {
+	block := &codexClaudeFunctionBlock{}
+	raw := []byte(`{"text":"first"}`)
+	if err := updateCodexClaudeFunctionArguments(block, util.ParseGJSONBytesNoCopy(raw).Raw, false); err != nil {
+		t.Fatal(err)
+	}
+	for i := range raw {
+		raw[i] = 'x'
+	}
+	if block.Arguments.String() != `{"text":"first"}` {
+		t.Fatal("argument snapshot retained caller memory")
+	}
+	if err := updateCodexClaudeFunctionArguments(block, `{"text":"other"}`, false); err == nil {
+		t.Fatal("conflicting snapshot accepted")
+	}
+	if err := updateCodexClaudeFunctionArguments(block, "x", true); err == nil {
+		t.Fatal("post-completion delta accepted")
+	}
+	pending := &codexClaudeFunctionBlock{}
+	for i := 0; i < 10000; i++ {
+		if err := updateCodexClaudeFunctionArguments(pending, "a", true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if pending.Arguments.Len() != 10000 {
+		t.Fatal("delta buffer lost input")
+	}
+	if err := updateCodexClaudeFunctionArguments(pending, strings.Repeat("a", 10000)+"b", false); err != nil {
+		t.Fatal(err)
+	}
+	if pending.Arguments.Len() != 10001 {
+		t.Fatal("completion suffix lost")
+	}
+	small := testing.AllocsPerRun(
+		2, func() {
+			b := &codexClaudeFunctionBlock{}
+			for i := 0; i < 1000; i++ {
+				_ = updateCodexClaudeFunctionArguments(b, "abcdefgh", true)
+			}
+		},
+	)
+	large := testing.AllocsPerRun(
+		2, func() {
+			b := &codexClaudeFunctionBlock{}
+			for i := 0; i < 10000; i++ {
+				_ = updateCodexClaudeFunctionArguments(b, "abcdefgh", true)
+			}
+		},
+	)
+	if large > small*4+8 {
+		t.Fatalf("buffer allocation growth: 1000=%v,10000=%v", small, large)
 	}
 }

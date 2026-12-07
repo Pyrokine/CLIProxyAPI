@@ -329,6 +329,9 @@ func convertGeminiRequestToCodexChecked(modelName string, inputRawJSON []byte, _
 		out, _ = sjson.SetBytes(out, fullPath, normalizedType)
 	}
 
+	if tier := translatorcommon.CodexServiceTier(root.Get("service_tier")); tier != "" {
+		out, _ = sjson.SetBytes(out, "service_tier", tier)
+	}
 	return out, drops.Err()
 }
 

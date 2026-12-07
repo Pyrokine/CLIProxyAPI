@@ -50,9 +50,11 @@ func TestReadCodexResponseBodyRequiresEOFWithinLimit(t *testing.T) {
 
 func TestCodexFinalOutputBudgetUsesActualEndpoint(t *testing.T) {
 	for _, tt := range []struct {
-		name, value, baseURL, alt string
-		siwc, reject              bool
+		name, value, want, baseURL, alt string
+		from                            sdktranslator.Format
+		siwc, reject                    bool
 	}{
+		{name: "official probe", value: "1", reject: true},
 		{name: "official small", value: "15", reject: true},
 		{name: "official minimum", value: "16"},
 		{name: "official null", value: "null"},
@@ -61,6 +63,30 @@ func TestCodexFinalOutputBudgetUsesActualEndpoint(t *testing.T) {
 		{name: "explicit compact", value: "8", alt: "responses/compact"},
 		{name: "custom endpoint", value: "8", baseURL: "https://synthetic.invalid/v1"},
 		{name: "SIWC endpoint", value: "8", siwc: true},
+		{name: "Claude probe", from: sdktranslator.FormatClaude, value: "1", want: "16"},
+		{name: "Claude small", from: sdktranslator.FormatClaude, value: "15", want: "16"},
+		{name: "Claude minimum", from: sdktranslator.FormatClaude, value: "16"},
+		{name: "Claude larger", from: sdktranslator.FormatClaude, value: "24"},
+		{name: "Claude null", from: sdktranslator.FormatClaude, value: "null"},
+		{name: "Claude zero", from: sdktranslator.FormatClaude, value: "0"},
+		{name: "Claude negative", from: sdktranslator.FormatClaude, value: "-1"},
+		{name: "Claude fraction", from: sdktranslator.FormatClaude, value: "2.5"},
+		{name: "Claude string", from: sdktranslator.FormatClaude, value: `"8"`},
+		{name: "Claude compact", from: sdktranslator.FormatClaude, value: "8", alt: "responses/compact"},
+		{
+			name: "Claude custom endpoint", from: sdktranslator.FormatClaude, value: "8",
+			baseURL: "https://synthetic.invalid/v1",
+		},
+		{name: "Claude SIWC", from: sdktranslator.FormatClaude, value: "8", siwc: true},
+		{
+			name: "Claude platform endpoint", from: sdktranslator.FormatClaude, value: "8",
+			baseURL: codexauth.SIWCResource,
+		},
+		{
+			name: "Claude explicit default", from: sdktranslator.FormatClaude, value: "8", want: "16",
+			baseURL: codexDefaultBaseURL + "/",
+		},
+		{name: "normalized Claude source", from: sdktranslator.Format(" ClAuDe "), value: "8", want: "16"},
 	} {
 		t.Run(
 			tt.name, func(t *testing.T) {
@@ -69,7 +95,11 @@ func TestCodexFinalOutputBudgetUsesActualEndpoint(t *testing.T) {
 					ctx = context.WithValue(ctx, codexSIWCContextKey{}, true)
 				}
 				const model = "gpt-5.5"
-				opts := cliproxyexecutor.Options{Alt: tt.alt, SourceFormat: sdktranslator.FormatCodex}
+				from := tt.from
+				if from == "" {
+					from = sdktranslator.FormatCodex
+				}
+				opts := cliproxyexecutor.Options{Alt: tt.alt, SourceFormat: from}
 				prepared := codexResponsesBodyResult{
 					auth:      &cliproxyauth.Auth{Attributes: map[string]string{"base_url": tt.baseURL}},
 					baseModel: model, from: opts.SourceFormat,
@@ -86,8 +116,12 @@ func TestCodexFinalOutputBudgetUsesActualEndpoint(t *testing.T) {
 					}
 					return
 				}
-				if got := gjson.GetBytes(body, "max_output_tokens").Raw; err != nil || got != tt.value {
-					t.Fatalf("output budget %q, want %q, error %v", got, tt.value, err)
+				want := tt.want
+				if want == "" {
+					want = tt.value
+				}
+				if got := gjson.GetBytes(body, "max_output_tokens").Raw; err != nil || got != want {
+					t.Fatalf("output budget %q, want %q, error %v", got, want, err)
 				}
 			},
 		)
@@ -112,20 +146,191 @@ func TestCodexOutputBudgetSurvivesRegisteredTranslation(t *testing.T) {
 		{sdktranslator.FormatInteractions, `{"input":"synthetic","max_output_tokens":%d}`},
 		{sdktranslator.FormatCodex, `{"input":"synthetic","max_output_tokens":%d}`},
 	} {
-		for _, budget := range []int{8, 24} {
+		for _, budget := range []int{1, 2, 8, 15, 16, 24} {
+			for _, stream := range []bool{false, true} {
+				t.Run(
+					fmt.Sprintf("%s/%d/stream=%t", tt.format, budget, stream), func(t *testing.T) {
+						want := budget
+						if tt.format == sdktranslator.FormatClaude && budget < 16 {
+							want = 16
+						}
+						calls := 0
+						ctx := util.WithRoundTripper(
+							t.Context(), proxyTestRoundTripper(
+								func(r *http.Request) (*http.Response, error) {
+									calls++
+									if r.URL.String() != codexDefaultBaseURL+"/responses" {
+										t.Errorf("unexpected target: %s", r.URL)
+									}
+									body, err := io.ReadAll(r.Body)
+									if err != nil {
+										return nil, err
+									}
+									if got := gjson.GetBytes(body, "max_output_tokens").Raw; got != strconv.Itoa(want) {
+										t.Errorf("wire budget %q, want %d", got, want)
+									}
+									return &http.Response{
+										StatusCode: http.StatusOK,
+										Header:     http.Header{"Content-Type": {"text/event-stream"}}, Request: r,
+										Body: io.NopCloser(strings.NewReader("data: " + runtimeCodexCompleted + "\n\n")),
+									}, nil
+								},
+							),
+						)
+						exec := NewCodexAutoExecutor(&config.Config{})
+						auth := &cliproxyauth.Auth{
+							Provider: "codex", Metadata: map[string]any{"access_token": "synthetic"},
+						}
+						payload := []byte(fmt.Sprintf(tt.body, budget))
+						req := cliproxyexecutor.Request{Model: "gpt-5.5", Payload: payload}
+						opts := cliproxyexecutor.Options{SourceFormat: tt.format, Stream: stream}
+						var err error
+						if stream {
+							var result *cliproxyexecutor.StreamResult
+							result, err = exec.ExecuteStream(ctx, auth, req, opts)
+							if err == nil {
+								for chunk := range result.Chunks {
+									if chunk.Err != nil {
+										err = chunk.Err
+									}
+								}
+							}
+						} else {
+							_, err = exec.Execute(ctx, auth, req, opts)
+						}
+						if budget < 16 && tt.format != sdktranslator.FormatClaude {
+							if statusErrCode(err) != http.StatusBadRequest || calls != 0 {
+								t.Fatalf("small budget reached upstream: calls=%d, err=%v", calls, err)
+							}
+						} else if err != nil || calls != 1 {
+							t.Fatalf("synthetic request failed: calls=%d, err=%v", calls, err)
+						}
+					},
+				)
+			}
+		}
+	}
+}
+
+func TestCodexClaudeOutputBudgetHonorsPayloadRules(t *testing.T) {
+	for _, tt := range []struct {
+		name, mode, want string
+		budget, match    int
+		value            any
+		reject           bool
+	}{
+		{name: "default retains request", mode: "default", budget: 8, value: 64, want: "16"},
+		{name: "raw default retains request", mode: "default-raw", budget: 8, value: "64", want: "16"},
+		{name: "same value override", mode: "override", budget: 8, value: 8, reject: true},
+		{name: "lower override", mode: "override", budget: 24, value: 1, reject: true},
+		{name: "raw small override", mode: "override-raw", budget: 8, value: "8", reject: true},
+		{name: "default supplies small budget", mode: "default", value: 8, reject: true},
+		{name: "raw default supplies small budget", mode: "default-raw", value: "8", reject: true},
+		{name: "minimum override", mode: "override", budget: 8, value: 16, want: "16"},
+		{name: "larger override", mode: "override", budget: 8, value: 64, want: "64"},
+		{
+			name: "conditional override sees original budget", mode: "override", budget: 8, match: 8, value: 24,
+			want: "24",
+		},
+		{name: "unmatched override", mode: "override", budget: 8, match: 15, value: 8, want: "16"},
+		{name: "null override", mode: "override", budget: 8, value: nil, want: "null"},
+		{name: "zero override", mode: "override", budget: 8, value: 0, want: "0"},
+		{name: "fraction override", mode: "override-raw", budget: 8, value: "2.5", want: "2.5"},
+		{name: "filter removes budget", mode: "filter", budget: 8},
+	} {
+		t.Run(
+			tt.name, func(t *testing.T) {
+				models := []config.PayloadModelRule{{Name: "gpt-5.5", Protocol: "codex", FromProtocol: "claude"}}
+				if tt.match != 0 {
+					models[0].Match = []map[string]any{{"max_output_tokens": tt.match}}
+				}
+				rules := []config.PayloadRule{{Models: models, Params: map[string]any{"max_output_tokens": tt.value}}}
+				cfg := &config.Config{}
+				switch tt.mode {
+				case "default":
+					cfg.Payload.Default = rules
+				case "default-raw":
+					cfg.Payload.DefaultRaw = rules
+				case "override":
+					cfg.Payload.Override = rules
+				case "override-raw":
+					cfg.Payload.OverrideRaw = rules
+				case "filter":
+					cfg.Payload.Filter = []config.PayloadFilterRule{
+						{
+							Models: models, Params: []string{"max_output_tokens"},
+						},
+					}
+				}
+				payload := `{"messages":[{"role":"user","content":"synthetic"}]`
+				if tt.budget != 0 {
+					payload += fmt.Sprintf(`,"max_tokens":%d`, tt.budget)
+				}
+				req := cliproxyexecutor.Request{Model: "gpt-5.5", Payload: []byte(payload + "}")}
+				opts := cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatClaude}
+				prepared, err := codexResponsesBody(
+					t.Context(), cfg, nil, req.Model, req.Model, "codex", opts.SourceFormat, opts, req, false, true,
+				)
+				if err != nil {
+					t.Fatal(err)
+				}
+				finish := codexPayloadFinalizer(t.Context(), cfg, &prepared, &req, opts, "codex")
+				body, err := finish(prepared.Body)
+				if tt.reject {
+					classified, ok := errors.AsType[cliproxyexecutor.ExecutionDispositionError](err)
+					if statusErrCode(err) != http.StatusBadRequest || !ok ||
+						classified.ExecutionDisposition().DispatchPhase != cliproxyexecutor.DispatchPhaseNotSent ||
+						classified.ExecutionDisposition().RetryDirective != cliproxyexecutor.RetryDirectiveNoRetry {
+						t.Fatalf("expected explicit small budget rejection before dispatch, got %v", err)
+					}
+					return
+				}
+				if got := gjson.GetBytes(body, "max_output_tokens").Raw; err != nil || got != tt.want {
+					t.Fatalf("final budget %q, want %q, err=%v", got, tt.want, err)
+				}
+			},
+		)
+	}
+}
+
+func TestCodexClaudeOutputBudgetAcrossRoutes(t *testing.T) {
+	for _, tt := range []struct {
+		name, baseURL, alt, wantURL string
+		siwc                        bool
+		wantBudget                  int
+	}{
+		{name: "default", wantURL: codexDefaultBaseURL + "/responses", wantBudget: 16},
+		{
+			name: "explicit default", baseURL: codexDefaultBaseURL + "/", wantURL: codexDefaultBaseURL + "/responses",
+			wantBudget: 16,
+		},
+		{
+			name: "custom", baseURL: "https://synthetic.invalid/v1", wantURL: "https://synthetic.invalid/v1/responses",
+			wantBudget: 8,
+		},
+		{name: "compact", alt: "responses/compact", wantURL: codexDefaultBaseURL + "/responses/compact", wantBudget: 8},
+		{name: "SIWC", siwc: true, wantURL: codexauth.SIWCResource + "/responses", wantBudget: 8},
+	} {
+		for _, stream := range []bool{false, true} {
 			t.Run(
-				fmt.Sprintf("%s/%d", tt.format, budget), func(t *testing.T) {
+				fmt.Sprintf("%s/stream=%t", tt.name, stream), func(t *testing.T) {
 					calls := 0
 					ctx := util.WithRoundTripper(
 						t.Context(), proxyTestRoundTripper(
 							func(r *http.Request) (*http.Response, error) {
 								calls++
+								if r.URL.String() != tt.wantURL {
+									t.Errorf("target = %s, want %s", r.URL, tt.wantURL)
+								}
 								body, err := io.ReadAll(r.Body)
 								if err != nil {
 									return nil, err
 								}
-								if got := gjson.GetBytes(body, "max_output_tokens").Raw; got != strconv.Itoa(budget) {
-									t.Errorf("wire budget %q, want %d", got, budget)
+								if got := gjson.GetBytes(body, "max_output_tokens").Int(); got != int64(tt.wantBudget) {
+									t.Errorf("wire budget = %d, want %d", got, tt.wantBudget)
+								}
+								if tt.alt == "responses/compact" && gjson.GetBytes(body, "stream").Exists() {
+									t.Error("compact request enabled streaming")
 								}
 								return &http.Response{
 									StatusCode: http.StatusTeapot, Header: http.Header{}, Request: r,
@@ -134,19 +339,39 @@ func TestCodexOutputBudgetSurvivesRegisteredTranslation(t *testing.T) {
 							},
 						),
 					)
-					exec := newCodexExecutor(&config.Config{})
-					auth := &cliproxyauth.Auth{Provider: "codex", Metadata: map[string]any{"access_token": "synthetic"}}
-					payload := []byte(fmt.Sprintf(tt.body, budget))
-					_, err := exec.Execute(
-						ctx, auth, cliproxyexecutor.Request{Model: "gpt-5.5", Payload: payload},
-						cliproxyexecutor.Options{SourceFormat: tt.format},
-					)
-					if budget < 16 {
-						if statusErrCode(err) != http.StatusBadRequest || calls != 0 {
-							t.Fatalf("small budget reached upstream: calls=%d, err=%v", calls, err)
+					cfg := &config.Config{}
+					auth := &cliproxyauth.Auth{
+						Provider: "codex", Attributes: map[string]string{"base_url": tt.baseURL},
+						Metadata: map[string]any{"access_token": "synthetic"},
+					}
+					if tt.siwc {
+						cfg.CodexSIWCClientID = "oaiapp_fixture"
+						auth = syntheticSIWCAuth(time.Now().Add(time.Hour))
+					}
+					exec := NewCodexAutoExecutor(cfg)
+					req := cliproxyexecutor.Request{
+						Model:   "gpt-5.5",
+						Payload: []byte(`{"messages":[{"role":"user","content":"synthetic"}],"max_tokens":8}`),
+					}
+					opts := cliproxyexecutor.Options{
+						SourceFormat: sdktranslator.FormatClaude, Alt: tt.alt, Stream: stream,
+					}
+					if tt.alt == "responses/compact" {
+						opts.SourceFormat = sdktranslator.FormatOpenAIResponse
+						req.Payload = []byte(`{"input":"synthetic","max_output_tokens":8}`)
+					}
+					var err error
+					if stream {
+						_, err = exec.ExecuteStream(ctx, auth, req, opts)
+					} else {
+						_, err = exec.Execute(ctx, auth, req, opts)
+					}
+					if stream && tt.alt == "responses/compact" {
+						if calls != 0 || statusErrCode(err) != http.StatusBadRequest {
+							t.Fatalf("streaming compact reached upstream: calls=%d, err=%v", calls, err)
 						}
-					} else if statusErrCode(err) != http.StatusTeapot || calls != 1 {
-						t.Fatalf("request did not reach its synthetic backend: calls=%d, err=%v", calls, err)
+					} else if calls != 1 || statusErrCode(err) != http.StatusTeapot {
+						t.Fatalf("synthetic route not dispatched: calls=%d, err=%v", calls, err)
 					}
 				},
 			)

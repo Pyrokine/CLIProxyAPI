@@ -750,15 +750,15 @@ func TestConvertOpenAIRequestToCodexFunctionToolStrictDefaultsToFalse(t *testing
 	}
 }
 
-func TestConvertOpenAIRequestToCodexPreservesStringServiceTier(t *testing.T) {
+func TestConvertOpenAIRequestToCodexDropsUnsupportedServiceTier(t *testing.T) {
 	out := ConvertOpenAIRequestToCodex(
 		"gpt-5.4",
 		[]byte(`{"messages":[{"role":"user","content":"hello"}],"service_tier":" flex "}`),
 		true,
 	)
 
-	if got := gjson.GetBytes(out, "service_tier").String(); got != "flex" {
-		t.Fatalf("service_tier = %q, want flex; output=%s", got, out)
+	if got := gjson.GetBytes(out, "service_tier"); got.Exists() {
+		t.Fatalf("unsupported service_tier retained: %s; output=%s", got.Raw, out)
 	}
 }
 

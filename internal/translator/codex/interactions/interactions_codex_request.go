@@ -119,8 +119,6 @@ func copyInteractionsGenerationConfigToCodex(out []byte, root gjson.Result) []by
 		{"truncation", "truncation"},
 		{"tool_choice", "tool_choice"},
 		{"toolChoice", "tool_choice"},
-		{"service_tier", "service_tier"},
-		{"serviceTier", "service_tier"},
 	} {
 		source, target := mapping[0], mapping[1]
 		if value := cfg.Get(source); value.Exists() && !gjson.GetBytes(out, target).Exists() {
@@ -383,11 +381,12 @@ func copyInteractionsCodexTopLevel(out []byte, root gjson.Result) []byte {
 			}
 		}
 	}
-	if serviceTier := normalizeInteractionsCodexServiceTier(root.Get("service_tier")); serviceTier != "" {
-		current := gjson.GetBytes(out, "service_tier")
-		if current.Type != gjson.String || current.String() != serviceTier {
-			out, _ = sjson.SetBytes(out, "service_tier", serviceTier)
-		}
+	if serviceTier := translatorcommon.CodexServiceTier(
+		root.Get("service_tier"), root.Get("serviceTier"),
+		root.Get("generation_config.service_tier"), root.Get("generation_config.serviceTier"),
+		root.Get("generationConfig.service_tier"), root.Get("generationConfig.serviceTier"),
+	); serviceTier != "" {
+		out, _ = sjson.SetBytes(out, "service_tier", serviceTier)
 	}
 	if toolChoice := root.Get("tool_choice"); toolChoice.Exists() {
 		out = setInteractionsCodexRawIfDifferent(out, "tool_choice", toolChoice)
@@ -704,17 +703,6 @@ func interactionsCodexDefaultRole(step gjson.Result, fallback string) string {
 		return fallback
 	}
 	return "user"
-}
-
-func normalizeInteractionsCodexServiceTier(serviceTier gjson.Result) string {
-	if !serviceTier.Exists() || serviceTier.Type != gjson.String {
-		return ""
-	}
-	switch strings.ToLower(strings.TrimSpace(serviceTier.String())) {
-	case "priority", "fast":
-		return "priority"
-	}
-	return ""
 }
 
 func codexInputAudioFormatFromMIME(mimeType string) string {

@@ -74,13 +74,8 @@ func convertOpenAIRequestToCodexChecked(modelName string, inputRawJSON []byte, s
 
 	// Model
 	out, _ = sjson.SetBytes(out, "model", modelName)
-	if value := gjson.GetBytes(rawJSON, "service_tier"); value.Type == gjson.String {
-		if tier := strings.ToLower(strings.TrimSpace(value.String())); tier != "" {
-			if tier == "fast" {
-				tier = "priority"
-			}
-			out, _ = sjson.SetBytes(out, "service_tier", tier)
-		}
+	if tier := translatorcommon.CodexServiceTier(gjson.GetBytes(rawJSON, "service_tier")); tier != "" {
+		out, _ = sjson.SetBytes(out, "service_tier", tier)
 	}
 
 	// Build request-local tool metadata and name shortening map.

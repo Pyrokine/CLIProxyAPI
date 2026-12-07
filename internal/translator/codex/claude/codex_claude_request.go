@@ -470,7 +470,7 @@ func convertClaudeRequestToCodexWithContext(
 		}
 	}
 
-	serviceTier := normalizeCodexServiceTier(rootResult.Get("service_tier"))
+	serviceTier := translatorcommon.CodexServiceTier(rootResult.Get("service_tier"))
 	if speed := rootResult.Get("speed"); speed.Type == gjson.String && speed.String() == "fast" {
 		serviceTier = "priority"
 	}
@@ -586,19 +586,6 @@ func mapClaudeOutputFormatToCodex(format gjson.Result) []byte {
 	translated, _ = sjson.SetBytes(translated, "strict", strict)
 	translated, _ = sjson.SetRawBytes(translated, "schema", normalizedSchema)
 	return translated
-}
-
-func normalizeCodexServiceTier(result gjson.Result) string {
-	if !result.Exists() || result.Type != gjson.String {
-		return ""
-	}
-
-	switch strings.ToLower(strings.TrimSpace(result.String())) {
-	case "fast", "priority":
-		return "priority"
-	default:
-		return ""
-	}
 }
 
 func appendJSONString(dst []byte, value string) []byte {

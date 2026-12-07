@@ -9,7 +9,7 @@ import (
 
 func TestCodexChatCanonicalServiceTier(t *testing.T) {
 	for tier, want := range map[string]string{
-		"fast": "priority", " PRIORITY ": "priority", " ULTRAFAST ": "ultrafast", "flex": "flex", "scale": "scale",
+		"fast": "priority", " PRIORITY ": "priority", " ULTRAFAST ": "ultrafast", "flex": "", "scale": "",
 	} {
 		t.Run(
 			tier, func(t *testing.T) {
