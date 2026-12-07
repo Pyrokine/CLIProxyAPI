@@ -130,23 +130,32 @@ func convertGeminiResponseToOpenAI(
 		p.VertexArguments = translatorcommon.VertexToolArguments{}
 		return [][]byte{[]byte(root.Raw)}
 	}
-	if modelVersionResult := root.Get("modelVersion"); modelVersionResult.Type == gjson.String &&
+	if modelVersionResult := translatorcommon.GeminiField(
+		root, func(v gjson.Result) bool { return v.Type == gjson.String && strings.TrimSpace(v.Str) != "" },
+		"modelVersion", "model_version",
+	); modelVersionResult.Type == gjson.String &&
 		modelVersionResult.String() != "" {
-		p.Model = modelVersionResult.String()
+		p.Model = strings.Clone(modelVersionResult.Str)
 	} else if p.Model == "" {
 		p.Model = modelName
 	}
-	if responseIDResult := root.Get("responseId"); responseIDResult.Type == gjson.String &&
+	if responseIDResult := translatorcommon.GeminiField(
+		root, func(v gjson.Result) bool { return v.Type == gjson.String && strings.TrimSpace(v.Str) != "" },
+		"responseId", "response_id",
+	); responseIDResult.Type == gjson.String &&
 		responseIDResult.String() != "" {
-		p.ResponseID = responseIDResult.String()
+		p.ResponseID = strings.Clone(responseIDResult.Str)
 	}
-	if createTimeResult := root.Get("createTime"); createTimeResult.Type == gjson.String {
+	if createTimeResult := translatorcommon.GeminiField(
+		root, func(v gjson.Result) bool { return v.Type == gjson.String && strings.TrimSpace(v.Str) != "" },
+		"createTime", "create_time",
+	); createTimeResult.Type == gjson.String {
 		if parsedTime, errParse := time.Parse(time.RFC3339Nano, createTimeResult.String()); errParse == nil {
 			p.UnixTimestamp = parsedTime.Unix()
 		}
 	}
-	usageMetadata := root.Get("usageMetadata")
-	p.Usage.Update(root.Get("cpaUsageMetadata"))
+	usageMetadata := translatorcommon.GeminiField(root, gjson.Result.IsObject, "usageMetadata", "usage_metadata")
+	p.Usage.Update(translatorcommon.GeminiField(root, gjson.Result.IsObject, "cpaUsageMetadata", "cpa_usage_metadata"))
 	p.Usage.Update(usageMetadata)
 
 	// Initialize the OpenAI SSE base template.
@@ -186,8 +195,8 @@ func convertGeminiResponseToOpenAI(
 				}
 				template, _ := sjson.SetBytes(baseTemplate, "choices.0.index", candidateIndex)
 
-				if reason := strings.TrimSpace(candidate.Get("finishReason").Str); reason != "" {
-					p.UpstreamFinishReason[candidateIndex] = strings.ToUpper(reason)
+				if reason := translatorcommon.GeminiFinishReason(candidate); reason != "" {
+					p.UpstreamFinishReason[candidateIndex] = strings.Clone(reason)
 				}
 				if stopReasonResult := root.Get("stop_reason"); stopReasonResult.Exists() &&
 					stopReasonResult.String() != "" {
@@ -404,25 +413,35 @@ func ConvertGeminiResponseToOpenAINonStream(
 	template := []byte(`{"id":"","object":"chat.completion","created":0,"model":"","choices":[]}`)
 
 	model := modelName
-	if modelVersionResult := root.Get("modelVersion"); modelVersionResult.Type == gjson.String &&
+	if modelVersionResult := translatorcommon.GeminiField(
+		root, func(v gjson.Result) bool { return v.Type == gjson.String && strings.TrimSpace(v.Str) != "" },
+		"modelVersion", "model_version",
+	); modelVersionResult.Type == gjson.String &&
 		modelVersionResult.String() != "" {
 		model = modelVersionResult.String()
 	}
 	template, _ = sjson.SetBytes(template, "model", model)
 
-	if createTimeResult := root.Get("createTime"); createTimeResult.Type == gjson.String {
+	if createTimeResult := translatorcommon.GeminiField(
+		root, func(v gjson.Result) bool { return v.Type == gjson.String && strings.TrimSpace(v.Str) != "" },
+		"createTime", "create_time",
+	); createTimeResult.Type == gjson.String {
 		if parsedTime, errParse := time.Parse(time.RFC3339Nano, createTimeResult.String()); errParse == nil {
 			unixTimestamp = parsedTime.Unix()
 		}
 	}
 	template, _ = sjson.SetBytes(template, "created", unixTimestamp)
 
-	if responseIDResult := root.Get("responseId"); responseIDResult.Type == gjson.String {
+	if responseIDResult := translatorcommon.GeminiField(
+		root, func(v gjson.Result) bool { return v.Type == gjson.String && strings.TrimSpace(v.Str) != "" },
+		"responseId", "response_id",
+	); responseIDResult.Type == gjson.String {
 		template, _ = sjson.SetBytes(template, "id", responseIDResult.String())
 	}
 
 	var usage geminiopenai.GeminiUsage
-	usage.Update(root.Get("usageMetadata"))
+	usage.Update(translatorcommon.GeminiField(root, gjson.Result.IsObject, "cpaUsageMetadata", "cpa_usage_metadata"))
+	usage.Update(translatorcommon.GeminiField(root, gjson.Result.IsObject, "usageMetadata", "usage_metadata"))
 	if usage.Seen {
 		template, _ = sjson.SetBytes(template, "usage.completion_tokens", usage.OutputTokens())
 		template, _ = sjson.SetBytes(
@@ -522,11 +541,9 @@ func ConvertGeminiResponseToOpenAINonStream(
 					}
 				}
 
-				if reason := strings.TrimSpace(candidate.Get("finishReason").Str); reason != "" {
+				if reason := translatorcommon.GeminiFinishReason(candidate); reason != "" {
 					finishReason := GeminiChatFinishReason(reason, hasFunctionCall)
-					if hasFunctionCall && finishReason == "length" {
-						finishReason = "tool_calls"
-					}
+
 					choiceTemplate, _ = sjson.SetBytes(choiceTemplate, "finish_reason", finishReason)
 					choiceTemplate, _ = sjson.SetBytes(choiceTemplate, "native_finish_reason", strings.ToLower(reason))
 				} else if hasFunctionCall {
@@ -549,7 +566,7 @@ func GeminiChatFinishReason(reason string, sawTool bool) string {
 	switch strings.ToUpper(strings.TrimSpace(reason)) {
 	case "MAX_TOKENS":
 		return "length"
-	case "SAFETY", "RECITATION", "PROHIBITED_CONTENT", "SPII", "BLOCKLIST", "IMAGE_SAFETY",
+	case "SAFETY", "RECITATION", "PROHIBITED_CONTENT", "SPII", "BLOCKLIST", "IMAGE_SAFETY", "IMAGE_PROHIBITED_CONTENT",
 		"MALFORMED_RESPONSE", "MALFORMED_FUNCTION_CALL":
 		return "content_filter"
 	}
@@ -561,8 +578,11 @@ func GeminiChatFinishReason(reason string, sawTool bool) string {
 
 func unwrapGeminiChatResponseRoot(root gjson.Result) gjson.Result {
 	response := root.Get("response")
-	if response.IsObject() && (response.Get("candidates").Exists() || response.Get("responseId").Exists() ||
-		response.Get("usageMetadata").Exists() || response.Get("error").Exists()) {
+	if response.IsObject() && (response.Get("candidates").IsArray() || response.Get("error").IsObject() ||
+		translatorcommon.GeminiField(
+			response, gjson.Result.IsObject, "usageMetadata", "usage_metadata", "cpaUsageMetadata",
+			"cpa_usage_metadata",
+		).Exists()) {
 		return response
 	}
 	return root
@@ -570,8 +590,9 @@ func unwrapGeminiChatResponseRoot(root gjson.Result) gjson.Result {
 
 func geminiChatPartPayloads(part gjson.Result) (gjson.Result, gjson.Result, gjson.Result) {
 	text := translatorcommon.GeminiField(
-		part, gjson.Result.Exists, "text", "audioTranscription.text", "audio_transcription.text",
+		part, func(v gjson.Result) bool { return v.Type == gjson.String }, "text", "audioTranscription.text",
+		"audio_transcription.text",
 	)
-	inlineData := translatorcommon.GeminiField(part, gjson.Result.Exists, "inlineData", "inline_data")
-	return text, part.Get("functionCall"), inlineData
+	inlineData := translatorcommon.GeminiField(part, gjson.Result.IsObject, "inlineData", "inline_data")
+	return text, translatorcommon.GeminiFunctionCall(part), inlineData
 }

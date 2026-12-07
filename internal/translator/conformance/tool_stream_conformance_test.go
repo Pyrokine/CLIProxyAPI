@@ -2009,12 +2009,9 @@ func TestGoogleChatFinalImagesAndNativeFinishReasons(t *testing.T) {
 							t.Fatalf("only the final image belongs in the payload: %s", result.Raw)
 						}
 					}
-					assertFinish := func(choice gjson.Result, completeToolPriority bool) {
+					assertFinish := func(choice gjson.Result) {
 						t.Helper()
 						want := finish.chat
-						if completeToolPriority && finish.native == "MAX_TOKENS" {
-							want = "tool_calls"
-						}
 						if choice.Get("finish_reason").String() != want ||
 							choice.Get("native_finish_reason").String() != strings.ToLower(finish.native) {
 							t.Fatalf("lost native or Chat finish reason: %s", choice.Raw)
@@ -2031,12 +2028,12 @@ func TestGoogleChatFinalImagesAndNativeFinishReasons(t *testing.T) {
 						t.Fatalf("payload and terminal must remain separate: %q", frames)
 					}
 					assertImage(gjson.GetBytes(frames[0], "choices.0.delta.images"))
-					assertFinish(gjson.GetBytes(frames[1], "choices.0"), from == sdktranslator.FormatAntigravity)
+					assertFinish(gjson.GetBytes(frames[1], "choices.0"))
 					out := sdktranslator.TranslateNonStream(
 						t.Context(), from, sdktranslator.FormatOpenAI, "synthetic", nil, nil, []byte(body), nil,
 					)
 					assertImage(gjson.GetBytes(out, "choices.0.message.images"))
-					assertFinish(gjson.GetBytes(out, "choices.0"), true)
+					assertFinish(gjson.GetBytes(out, "choices.0"))
 				},
 			)
 		}

@@ -7,6 +7,7 @@
 package gemini
 
 import (
+	"encoding/json"
 	"fmt"
 	"slices"
 	"strings"
@@ -136,18 +137,71 @@ func convertGeminiRequestToGemini(_ string, inputRawJSON []byte, _ bool) []byte 
 	out = groupGeminiFunctionResponses(out)
 	out = signature.SanitizeGeminiRequestThoughtSignatures(out, "contents")
 
-	if schema := gjson.GetBytes(out, "generationConfig.responseSchema"); schema.Exists() {
-		if !gjson.GetBytes(out, "generationConfig.responseJsonSchema").Exists() {
-			out, _ = sjson.SetRawBytes(
-				out, "generationConfig.responseJsonSchema", translatorcommon.NormalizeGeminiSchema(schema, true),
-			)
+	root := util.ParseGJSONBytesNoCopy(out)
+	hasSchema := false
+	for _, container := range []string{"generationConfig", "generation_config"} {
+		for _, field := range []string{
+			"responseSchema", "response_schema", "responseJsonSchema", "response_json_schema",
+		} {
+			hasSchema = hasSchema || root.Get(container+"."+field).Exists()
 		}
-		out, _ = sjson.DeleteBytes(out, "generationConfig.responseSchema")
+	}
+	if hasSchema {
+		jsonSchema := translatorcommon.GeminiField(
+			root, func(v gjson.Result) bool { return v.IsObject() || v.IsBool() },
+			"generationConfig.responseJsonSchema", "generationConfig.response_json_schema",
+			"generation_config.responseJsonSchema", "generation_config.response_json_schema",
+		)
+		protoSchema := translatorcommon.GeminiField(
+			root, gjson.Result.IsObject,
+			"generationConfig.responseSchema", "generationConfig.response_schema",
+			"generation_config.responseSchema", "generation_config.response_schema",
+		)
+		fields := make(map[string]json.RawMessage)
+		seen := make(map[string]bool)
+		for _, container := range []string{"generationConfig", "generation_config"} {
+			if node := root.Get(container); node.IsObject() {
+				node.ForEach(
+					func(key, value gjson.Result) bool {
+						name := strings.ReplaceAll(strings.ToLower(key.Str), "_", "")
+						if name != "responseschema" && name != "responsejsonschema" && !seen[name] {
+							fields[key.Str] = json.RawMessage(value.Raw)
+							seen[name] = true
+						}
+						return true
+					},
+				)
+			}
+		}
+		if jsonSchema.Exists() {
+			fields["responseJsonSchema"] = json.RawMessage(jsonSchema.Raw)
+		} else if protoSchema.IsObject() {
+			fields["responseJsonSchema"] = translatorcommon.NormalizeGeminiSchema(protoSchema, true)
+		}
+		updated, err := sjson.SetBytes(out, "generationConfig", fields)
+		if err == nil {
+			updated, err = sjson.DeleteBytes(updated, "generation_config")
+		}
+		if err != nil {
+			log.WithError(err).Warn("Gemini response schema aliases could not be normalized")
+		} else {
+			out = updated
+		}
 	}
 
 	// Backfill empty functionResponse.name from the preceding functionCall.name.
 	// Amp may send function responses with empty names; the Gemini API rejects these.
 	out = backfillEmptyFunctionResponseNames(out)
+	for contentIndex, content := range translatorcommon.GeminiField(
+		util.ParseGJSONBytesNoCopy(out), gjson.Result.IsArray, "contents",
+	).Array() {
+		for partIndex, part := range translatorcommon.GeminiField(content, gjson.Result.IsArray, "parts").Array() {
+			if field := geminiFunctionResponseField(part); field != "" {
+				path := fmt.Sprintf("contents.%d.parts.%d.%s.response", contentIndex, partIndex, field)
+				out = translatorcommon.SetGeminiFunctionResponseResult(out, path, part.Get(field+".response"))
+			}
+		}
+	}
 	out = common.CleanToolSchemas(out)
 
 	out = common.AttachDefaultSafetySettings(out, "safetySettings")
@@ -169,7 +223,7 @@ func groupGeminiFunctionResponses(body []byte) []byte {
 			continue
 		}
 		var calls []gjson.Result
-		for _, part := range model.Get("parts").Array() {
+		for _, part := range translatorcommon.GeminiField(model, gjson.Result.IsArray, "parts").Array() {
 			if call := translatorcommon.GeminiFunctionCall(part); call.IsObject() {
 				calls = append(calls, call)
 			}
@@ -333,7 +387,7 @@ func orderGeminiFunctionResponses(parts, calls []gjson.Result) [][]byte {
 // parts, any empty name is replaced with the corresponding call name.
 func backfillEmptyFunctionResponseNames(data []byte) []byte {
 	contents := util.GetGJSONBytesNoCopy(data, "contents")
-	if !contents.Exists() {
+	if !contents.IsArray() {
 		return data
 	}
 	canBatch := contents.IsArray()
@@ -366,7 +420,7 @@ func backfillEmptyFunctionResponseNames(data []byte) []byte {
 	var pendingCallNamesByID map[string]string
 	contents.ForEach(
 		func(contentIdx, content gjson.Result) bool {
-			role := content.Get("role").String()
+			role := translatorcommon.GeminiContentRole(content)
 			contentRaw := []byte(content.Raw)
 			if role == "model" {
 				pendingCallNames, pendingCallNamesByID = geminiFunctionCallNames(content.Get("parts"))
@@ -378,7 +432,7 @@ func backfillEmptyFunctionResponseNames(data []byte) []byte {
 				responseIndex := 0
 				partsChanged := false
 				partItems := make([][]byte, 0, 4)
-				content.Get("parts").ForEach(
+				translatorcommon.GeminiField(content, gjson.Result.IsArray, "parts").ForEach(
 					func(_, part gjson.Result) bool {
 						partRaw := []byte(part.Raw)
 						if field := geminiFunctionResponseField(part); field != "" {
@@ -445,9 +499,9 @@ func geminiFunctionResponseNamesNeedBackfill(contents gjson.Result) (bool, []int
 	needsBackfill := false
 	contents.ForEach(
 		func(contentIdx, content gjson.Result) bool {
-			if content.Get("role").String() == "model" {
+			if translatorcommon.GeminiContentRole(content) == "model" {
 				var names []string
-				content.Get("parts").ForEach(
+				translatorcommon.GeminiField(content, gjson.Result.IsArray, "parts").ForEach(
 					func(_, part gjson.Result) bool {
 						if call := translatorcommon.GeminiFunctionCall(part); call.IsObject() {
 							names = append(names, call.Get("name").Str)
@@ -462,7 +516,7 @@ func geminiFunctionResponseNamesNeedBackfill(contents gjson.Result) (bool, []int
 				return true
 			}
 			responseIndex := 0
-			content.Get("parts").ForEach(
+			translatorcommon.GeminiField(content, gjson.Result.IsArray, "parts").ForEach(
 				func(_, part gjson.Result) bool {
 					if field := geminiFunctionResponseField(part); field != "" {
 						if strings.TrimSpace(part.Get(field+".name").String()) == "" {
@@ -490,13 +544,13 @@ func backfillEmptyFunctionResponseNamesLegacy(data []byte, contents gjson.Result
 	var pendingCallNamesByID map[string]string
 	contents.ForEach(
 		func(contentIdx, content gjson.Result) bool {
-			if content.Get("role").String() == "model" {
+			if translatorcommon.GeminiContentRole(content) == "model" {
 				pendingCallNames, pendingCallNamesByID = geminiFunctionCallNames(content.Get("parts"))
 				return true
 			}
 			if len(pendingCallNames) > 0 {
 				responseIndex := 0
-				content.Get("parts").ForEach(
+				translatorcommon.GeminiField(content, gjson.Result.IsArray, "parts").ForEach(
 					func(partIdx, part gjson.Result) bool {
 						if field := geminiFunctionResponseField(part); field != "" {
 							if strings.TrimSpace(part.Get(field+".name").String()) == "" {
@@ -535,7 +589,7 @@ func backfillEmptyFunctionResponseNamesLegacy(data []byte, contents gjson.Result
 }
 
 func normalizedGeminiContentRole(content gjson.Result, previousRole string) string {
-	switch role := content.Get("role").Str; role {
+	switch role := strings.ToLower(strings.TrimSpace(content.Get("role").Str)); role {
 	case "assistant":
 		return "model"
 	case "user", "model":
@@ -557,6 +611,9 @@ func geminiFunctionResponseField(part gjson.Result) string {
 }
 
 func geminiFunctionCallNames(parts gjson.Result) ([]string, map[string]string) {
+	if !parts.IsArray() {
+		return nil, nil
+	}
 	var names []string
 	byID := make(map[string]string)
 	parts.ForEach(

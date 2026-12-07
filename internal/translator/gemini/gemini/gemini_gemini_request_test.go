@@ -420,3 +420,26 @@ func TestGeminiToolResultsGroupAndAlignByIdentity(t *testing.T) {
 		t.Fatalf("misaligned tool history: %s", out.Raw)
 	}
 }
+
+func TestGeminiSchemaTypedAliases(t *testing.T) {
+	for _, config := range []string{
+		`"generationConfig":{"responseSchema":null,"response_schema":{"type":"OBJECT","properties":{"n":{"type":"INTEGER","minimum":9007199254740993}}},"responseJsonSchema":null}`,
+		`"generationConfig":null,"generation_config":{"response_schema":{"type":"OBJECT","properties":{"n":{"type":"INTEGER","minimum":9007199254740993}}}}`,
+	} {
+		out := convertGeminiRequestToGemini("fixture", []byte(`{"contents":[],`+config+`}`), false)
+		schema := gjson.GetBytes(out, "generationConfig.responseJsonSchema")
+		if schema.Get("type").Str != "object" || schema.Get("properties.n.minimum").Raw != "9007199254740993" || gjson.GetBytes(
+			out, "generation_config",
+		).Exists() || gjson.GetBytes(out, "generationConfig.response_schema").Exists() {
+			t.Fatalf("schema aliases: %s", out)
+		}
+	}
+	out := convertGeminiRequestToGemini(
+		"fixture",
+		[]byte(`{"contents":[],"generationConfig":{"responseSchema":"bad","responseJsonSchema":{"const":9007199254740993}},"generation_config":{"response_schema":{"type":"OBJECT"}}}`),
+		false,
+	)
+	if gjson.GetBytes(out, "generationConfig.responseJsonSchema.const").Raw != "9007199254740993" {
+		t.Fatalf("native JSON schema changed: %s", out)
+	}
+}

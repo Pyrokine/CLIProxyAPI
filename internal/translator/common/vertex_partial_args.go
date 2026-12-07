@@ -67,7 +67,11 @@ func (s *VertexToolArguments) CheckEnd(index ...int) error {
 	return errVertexUnclosed
 }
 
-func vertexField(node gjson.Result, names ...string) gjson.Result {
+func vertexField(node gjson.Result, accepts func(gjson.Result) bool, names ...string) gjson.Result {
+	if field := GeminiField(node, accepts, names...); field.Exists() {
+		return field
+	}
+	// Retain malformed fields so their existing validation still reports an error.
 	for _, name := range names {
 		if field := node.Get(name); field.Exists() {
 			return field
@@ -85,13 +89,13 @@ func (s *VertexToolArguments) Push(candidate int, part gjson.Result) (
 	handled bool,
 	err error,
 ) {
-	fc := part.Get("functionCall")
+	fc := GeminiFunctionCall(part)
 	if !fc.IsObject() {
 		return nil, false, "", false, nil
 	}
 	args := fc.Get("args")
-	fragments := vertexField(fc, "partialArgs", "partial_args")
-	flag := vertexField(fc, "willContinue", "will_continue")
+	fragments := vertexField(fc, gjson.Result.IsArray, "partialArgs", "partial_args")
+	flag := vertexField(fc, gjson.Result.IsBool, "willContinue", "will_continue")
 	native := (fragments.Exists() && (!fragments.IsArray() || fragments.Get("#").Int() > 0)) ||
 		(flag.Exists() && (flag.Type != gjson.False || !args.Exists())) || (fragments.Exists() && !args.Exists())
 
@@ -99,7 +103,7 @@ func (s *VertexToolArguments) Push(candidate int, part gjson.Result) (
 	id := GeminiToolCallID(fc)
 	partIndex := int64(-1)
 	if p := vertexField(
-		part, "partIndex", "index",
+		part, func(value gjson.Result) bool { return value.Type == gjson.Number }, "partIndex", "index",
 	); p.Type == gjson.Number && p.Int() >= 0 && float64(p.Int()) == p.Float() {
 		partIndex = p.Int()
 	}
@@ -268,7 +272,9 @@ func parseVertexFragment(fragment gjson.Result) (vertexFragment, error) {
 	if !fragment.IsObject() {
 		return f, errVertexArguments
 	}
-	if field := vertexField(fragment, "jsonPath", "json_path"); field.Exists() {
+	if field := vertexField(
+		fragment, func(value gjson.Result) bool { return value.Type == gjson.String }, "jsonPath", "json_path",
+	); field.Exists() {
 		var ok bool
 		if field.Type != gjson.String {
 			return f, errVertexArguments
@@ -277,15 +283,28 @@ func parseVertexFragment(fragment gjson.Result) (vertexFragment, error) {
 			return f, errVertexArguments
 		}
 	}
-	if flag := vertexField(fragment, "willContinue", "will_continue"); flag.Exists() {
+	if flag := vertexField(fragment, gjson.Result.IsBool, "willContinue", "will_continue"); flag.Exists() {
 		if flag.Type != gjson.True && flag.Type != gjson.False {
 			return f, errVertexArguments
 		}
 		f.more = flag.Bool()
 	}
 	for i, value := range []gjson.Result{
-		vertexField(fragment, "stringValue", "string_value"), vertexField(fragment, "numberValue", "number_value"),
-		vertexField(fragment, "boolValue", "bool_value"), vertexField(fragment, "nullValue", "null_value"),
+		vertexField(
+			fragment, func(value gjson.Result) bool { return value.Type == gjson.String }, "stringValue",
+			"string_value",
+		),
+		vertexField(
+			fragment, func(value gjson.Result) bool {
+				return value.Type == gjson.Number || value.Type == gjson.String
+			}, "numberValue", "number_value",
+		),
+		vertexField(fragment, gjson.Result.IsBool, "boolValue", "bool_value"),
+		vertexField(
+			fragment, func(value gjson.Result) bool {
+				return value.Exists() && (value.Type == gjson.Null || value.Raw == "0" || value.String() == "NULL_VALUE")
+			}, "nullValue", "null_value",
+		),
 	} {
 		if !value.Exists() || value.Type == gjson.Null && i != 3 {
 			continue

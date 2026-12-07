@@ -625,13 +625,9 @@ func interactionsGeminiObjectArguments(value gjson.Result) string {
 }
 
 func setInteractionsGeminiFunctionResponse(out []byte, path string, value gjson.Result) []byte {
-	if !value.Exists() {
-		out, _ = sjson.SetRawBytes(out, path, []byte(`{}`))
-		return out
-	}
 	if value.Type == gjson.String {
 		raw := strings.TrimSpace(value.String())
-		if raw != "" && gjson.Valid(raw) {
+		if raw != "" && gjson.Valid(raw) && gjson.Parse(raw).IsObject() {
 			return translatorcommon.SetGeminiFunctionResponseRaw(out, path, raw)
 		}
 	}

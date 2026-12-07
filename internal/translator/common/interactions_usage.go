@@ -2,6 +2,7 @@ package common
 
 import (
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/tidwall/gjson"
@@ -27,21 +28,46 @@ func InteractionsUsage(root gjson.Result) gjson.Result {
 // GeminiInteractionsResponse creates the completed non-streaming interaction from a Gemini response.
 func GeminiInteractionsResponse(root gjson.Result, model string, convertPart func(gjson.Result) []byte) []byte {
 	out := []byte(`{"id":"","object":"interaction","status":"completed","model":"","steps":[]}`)
-	id := root.Get("responseId").String()
+	if response := root.Get("response"); response.IsObject() && (response.Get("candidates").IsArray() || !root.Get("candidates").IsArray()) {
+		root = response
+	}
+	id := GeminiField(
+		root, func(v gjson.Result) bool { return v.Type == gjson.String && strings.TrimSpace(v.Str) != "" },
+		"responseId", "response_id",
+	).Str
 	if id == "" {
 		id = fmt.Sprintf("interaction_%d", time.Now().UnixNano())
 	}
 	out, _ = sjson.SetBytes(out, "id", id)
 	out, _ = sjson.SetBytes(out, "model", model)
-	root.Get("candidates.0.content.parts").ForEach(
+	hasFunctionCall := false
+	GeminiField(root, gjson.Result.IsArray, "candidates.0.content.parts").ForEach(
 		func(_, part gjson.Result) bool {
 			if step := convertPart(part); len(step) > 0 {
+				hasFunctionCall = hasFunctionCall || gjson.GetBytes(step, "type").Str == "function_call"
 				out, _ = sjson.SetRawBytes(out, "steps.-1", step)
 			}
 			return true
 		},
 	)
+	out, _ = sjson.SetBytes(out, "status", GeminiInteractionsStatus(GeminiTerminalFinish(root), hasFunctionCall))
 	return out
+}
+
+// GeminiInteractionsStatus preserves provider failures and incomplete results ahead of tool actions.
+func GeminiInteractionsStatus(reason string, hasFunctionCall bool) string {
+	switch strings.ToUpper(strings.TrimSpace(reason)) {
+	case "MAX_TOKENS":
+		return "incomplete"
+	case "SAFETY", "RECITATION", "BLOCKLIST", "PROHIBITED_CONTENT", "SPII", "IMAGE_SAFETY", "IMAGE_PROHIBITED_CONTENT",
+		"MALFORMED_FUNCTION_CALL", "MALFORMED_RESPONSE", "UNEXPECTED_TOOL_CALL":
+		return "failed"
+	case "", "STOP":
+		if hasFunctionCall {
+			return "requires_action"
+		}
+	}
+	return "completed"
 }
 
 // NewInteractionsCompletion builds the common interaction.completed body without advancing stream state.

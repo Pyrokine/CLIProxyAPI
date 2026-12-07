@@ -234,3 +234,27 @@ func TestConvertOpenAIResponseToClaudeStreamStartsToolWhenIDArrivesAfterName(t *
 		t.Fatalf("stop_reason = %q, want tool_use", got)
 	}
 }
+
+func TestOpenAIClaudeMidstreamUsageWaitsForFinish(t *testing.T) {
+	var state any
+	chunks := []string{
+		`{"choices":[{"delta":{"content":"before"}}]}`,
+		`{"choices":[],"usage":{"prompt_tokens":5,"completion_tokens":1}}`,
+		`{"choices":[{"delta":{"content":"after"}}]}`, `{"choices":[{"delta":{},"finish_reason":"stop"}]}`,
+		`{"choices":[],"usage":{"prompt_tokens":6,"completion_tokens":2,"prompt_tokens_details":{"cached_tokens":1}}}`,
+	}
+	var output []byte
+	for index, chunk := range chunks {
+		frames := convertOpenAIResponseToClaude(
+			context.Background(), "fixture", []byte(`{"stream":true}`), nil, []byte("data: "+chunk), &state,
+		)
+		joined := bytes.Join(frames, nil)
+		if index < 4 && bytes.Contains(joined, []byte("event: message_stop")) {
+			t.Fatalf("early stop at %d: %s", index, joined)
+		}
+		output = append(output, joined...)
+	}
+	if !bytes.Contains(output, []byte("after")) || bytes.Count(output, []byte("event: message_stop")) != 1 {
+		t.Fatalf("stream content/lifecycle: %s", output)
+	}
+}

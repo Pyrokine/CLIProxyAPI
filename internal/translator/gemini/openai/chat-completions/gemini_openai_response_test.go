@@ -227,3 +227,20 @@ func TestGeminiFinishReasonOnlyOnFinalChunk(t *testing.T) {
 		t.Fatalf("native_finish_reason = %q, want stop; chunk: %s", got, final[0])
 	}
 }
+
+func TestGeminiChatTypedAliasesKeepLengthAndUsage(t *testing.T) {
+	body := []byte(`{"response_id":"upstream","candidates":[{"content":{"parts":[{"functionCall":null,"function_call":{"name":"lookup","args":{"n":9007199254740993}}}]},"finishReason":null,"finish_reason":"MAX_TOKENS"}],"usageMetadata":null,"usage_metadata":{"prompt_token_count":3,"candidates_token_count":2,"total_token_count":5}}`)
+	out := ConvertGeminiResponseToOpenAINonStream(context.Background(), "fixture", nil, nil, body, nil)
+	if gjson.GetBytes(out, "id").Str != "upstream" || gjson.GetBytes(
+		out, "choices.0.finish_reason",
+	).Str != "length" || gjson.GetBytes(out, "usage.total_tokens").Int() != 5 || gjson.GetBytes(
+		out, "choices.0.message.tool_calls.0.function.arguments",
+	).Str != `{"n":9007199254740993}` {
+		t.Fatalf("nonstream aliases: %s", out)
+	}
+	var state any
+	frames := convertGeminiResponseToOpenAI(context.Background(), "fixture", nil, nil, body, &state)
+	if len(frames) != 2 || gjson.GetBytes(frames[1], "choices.0.finish_reason").Str != "length" {
+		t.Fatalf("stream aliases: %q", frames)
+	}
+}

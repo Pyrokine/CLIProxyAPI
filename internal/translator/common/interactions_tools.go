@@ -175,11 +175,12 @@ func CopyInteractionsResponseModalities(out []byte, root gjson.Result, path stri
 // GeminiInteractionsThoughtSignature chooses the first compatible Gemini signature alias.
 func GeminiInteractionsThoughtSignature(part gjson.Result) string {
 	blockKind := sigcompat.BlockKindGeminiModelPart
-	if part.Get("functionCall").Exists() {
+	if GeminiFunctionCall(part).IsObject() {
 		blockKind = sigcompat.BlockKindGeminiFunctionCall
 	}
 	for _, path := range []string{
-		"thoughtSignature", "thought_signature", "extra_content.google.thought_signature", "signature",
+		"thoughtSignature", "thought_signature", "extra_content.google.thought_signature",
+		"extra_content.google.thoughtSignature", "signature",
 	} {
 		rawSignature := strings.TrimSpace(part.Get(path).String())
 		if rawSignature == "" {
@@ -266,9 +267,11 @@ func GeminiContentFromInteractionsResult(item gjson.Result) []byte {
 	} else if id := item.Get("id"); id.Exists() {
 		part, _ = sjson.SetBytes(part, "functionResponse.id", id.String())
 	}
-	if result := item.Get("result"); result.Exists() {
-		part = SetGeminiFunctionResponseResult(part, "functionResponse.response", result)
+	result := item.Get("result")
+	if result.Type == gjson.String && gjson.Valid(result.Str) && gjson.Parse(result.Str).IsObject() {
+		result = gjson.Parse(result.Str)
 	}
+	part = SetGeminiFunctionResponseResult(part, "functionResponse.response", result)
 	contentObj := []byte(`{"role":"user","parts":[]}`)
 	contentObj, _ = sjson.SetRawBytes(contentObj, "parts.-1", part)
 	return contentObj
@@ -276,7 +279,7 @@ func GeminiContentFromInteractionsResult(item gjson.Result) []byte {
 
 // GeminiInteractionsToolStep converts tool parts while preserving explicit wire IDs and raw values.
 func GeminiInteractionsToolStep(part gjson.Result) []byte {
-	if fc := part.Get("functionCall"); fc.Exists() {
+	if fc := GeminiFunctionCall(part); fc.IsObject() && strings.TrimSpace(fc.Get("name").Str) != "" {
 		step := []byte(`{"type":"function_call","name":"","arguments":{}}`)
 		step, _ = sjson.SetBytes(step, "name", fc.Get("name").String())
 		if id := fc.Get("id"); id.Exists() {
@@ -292,7 +295,7 @@ func GeminiInteractionsToolStep(part gjson.Result) []byte {
 		}
 		return step
 	}
-	if fr := part.Get("functionResponse"); fr.Exists() {
+	if fr := GeminiFunctionResponse(part); fr.IsObject() {
 		step := []byte(`{"type":"function_result","name":"","result":{}}`)
 		step, _ = sjson.SetBytes(step, "name", fr.Get("name").String())
 		if id := fr.Get("id"); id.Exists() {

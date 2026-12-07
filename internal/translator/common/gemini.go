@@ -101,20 +101,17 @@ func GeminiClaudeTerminalError(root gjson.Result, emitted bool) []byte {
 	if !reported.IsObject() {
 		reported = root.Get("response.error")
 	}
-	candidate := root.Get("candidates.0")
-	if !candidate.Exists() {
-		candidate = root.Get("response.candidates.0")
-	}
+	candidate := GeminiField(root, gjson.Result.IsArray, "response.candidates", "candidates").Get("0")
 	message := reported.Get("message").String()
 	if reported.IsObject() {
 		if message == "" {
 			message = "Upstream Gemini request failed"
 		}
 	} else {
-		if emitted || !strings.EqualFold(candidate.Get("finishReason").String(), "MALFORMED_FUNCTION_CALL") {
+		if emitted || GeminiTerminalFinish(root) != "MALFORMED_FUNCTION_CALL" {
 			return nil
 		}
-		for _, part := range candidate.Get("content.parts").Array() {
+		for _, part := range GeminiField(candidate, gjson.Result.IsArray, "content.parts").Array() {
 			if strings.TrimSpace(part.Get("text").String()) != "" {
 				return nil
 			}
@@ -130,7 +127,7 @@ func GeminiClaudeStopReason(reason string, sawToolCall bool) string {
 	switch strings.ToUpper(strings.TrimSpace(reason)) {
 	case "MAX_TOKENS":
 		return "max_tokens"
-	case "SAFETY", "RECITATION", "PROHIBITED_CONTENT", "SPII", "BLOCKLIST", "IMAGE_SAFETY":
+	case "SAFETY", "RECITATION", "PROHIBITED_CONTENT", "SPII", "BLOCKLIST", "IMAGE_SAFETY", "IMAGE_PROHIBITED_CONTENT":
 		return "refusal"
 	}
 	if sawToolCall {
@@ -141,12 +138,15 @@ func GeminiClaudeStopReason(reason string, sawToolCall bool) string {
 
 // HasAntigravityResponsePayload detects generated content and output accounting in an unwrapped response.
 func HasAntigravityResponsePayload(root gjson.Result) bool {
-	if slices.ContainsFunc(root.Get("candidates").Array(), AntigravityCandidateHasOutput) {
+	if slices.ContainsFunc(
+		GeminiField(root, gjson.Result.IsArray, "candidates").Array(), AntigravityCandidateHasOutput,
+	) {
 		return true
 	}
-	for _, key := range []string{"usageMetadata", "cpaUsageMetadata"} {
-		usage := root.Get(key)
-		if usage.Get("candidatesTokenCount").Int() > 0 || usage.Get("thoughtsTokenCount").Int() > 0 {
+	for _, keys := range [][2]string{{"usageMetadata", "usage_metadata"}, {"cpaUsageMetadata", "cpa_usage_metadata"}} {
+		usage := GeminiField(root, gjson.Result.IsObject, keys[:]...)
+		if GeminiField(usage, numericGeminiField, "candidatesTokenCount", "candidates_token_count").Int() > 0 ||
+			GeminiField(usage, numericGeminiField, "thoughtsTokenCount", "thoughts_token_count").Int() > 0 {
 			return true
 		}
 	}
@@ -155,10 +155,11 @@ func HasAntigravityResponsePayload(root gjson.Result) bool {
 
 // AntigravityCandidateHasOutput distinguishes generated parts from blank placeholders.
 func AntigravityCandidateHasOutput(candidate gjson.Result) bool {
-	if len(candidate.Get("groundingMetadata.groundingChunks").Array()) > 0 {
+	grounding := GeminiField(candidate, gjson.Result.IsObject, "groundingMetadata", "grounding_metadata")
+	if len(GeminiField(grounding, gjson.Result.IsArray, "groundingChunks", "grounding_chunks").Array()) > 0 {
 		return true
 	}
-	for _, part := range candidate.Get("content.parts").Array() {
+	for _, part := range GeminiField(candidate, gjson.Result.IsArray, "content.parts").Array() {
 		if strings.TrimSpace(part.Get("text").Str) != "" || GeminiFunctionCall(part).Get("name").Str != "" {
 			return true
 		}
@@ -185,7 +186,7 @@ func NormalizeAntigravityMedia(body []byte) []byte {
 			snake, camel := container[0], container[1]
 			media := part.Get(camel)
 			if alias := part.Get(snake); alias.IsObject() {
-				if !media.Exists() {
+				if !media.IsObject() {
 					media = alias
 					body, _ = sjson.SetRawBytes(body, path+"."+camel, []byte(alias.Raw))
 				}
@@ -196,7 +197,7 @@ func NormalizeAntigravityMedia(body []byte) []byte {
 					continue
 				}
 				if alias := media.Get(field[0]); alias.Exists() {
-					if !media.Get(field[1]).Exists() {
+					if media.Get(field[1]).Type != gjson.String || media.Get(field[1]).Str == "" {
 						body, _ = sjson.SetRawBytes(body, path+"."+camel+"."+field[1], []byte(alias.Raw))
 					}
 					body, _ = sjson.DeleteBytes(body, path+"."+camel+"."+field[0])
@@ -298,7 +299,7 @@ func AppendInteractionsGeminiContent(contents [][]byte, content gjson.Result, me
 		return append(contents, []byte(content.Raw))
 	}
 	parts := geminiContentParts(previous)
-	for _, part := range content.Get("parts").Array() {
+	for _, part := range GeminiField(content, gjson.Result.IsArray, "parts").Array() {
 		parts = append(parts, []byte(part.Raw))
 	}
 	contents[last], _ = sjson.SetRawBytes(previous, "parts", JoinRawArray(parts))
@@ -328,14 +329,14 @@ func mergeAdjacentGeminiContents(contents [][]byte, preserveFunctionResponseBoun
 		if !validGeminiContent(content) {
 			continue
 		}
-		if len(merged) == 0 || gjson.GetBytes(content, "role").String() != "user" {
+		if len(merged) == 0 || GeminiContentRole(gjson.ParseBytes(content)) != "user" {
 			merged = append(merged, content)
 			continue
 		}
 
 		lastIndex := len(merged) - 1
 		last := merged[lastIndex]
-		if gjson.GetBytes(last, "role").String() != "user" ||
+		if GeminiContentRole(gjson.ParseBytes(last)) != "user" ||
 			preserveFunctionResponseBoundary &&
 				(ContentHasGeminiFunctionResponse(last) || ContentHasGeminiFunctionResponse(content)) {
 			merged = append(merged, content)
@@ -357,8 +358,7 @@ func mergeAdjacentGeminiContents(contents [][]byte, preserveFunctionResponseBoun
 }
 
 func geminiFunctionResponsePart(part []byte) bool {
-	return gjson.GetBytes(part, "functionResponse").Exists() ||
-		gjson.GetBytes(part, "function_response").Exists()
+	return GeminiFunctionResponse(gjson.ParseBytes(part)).IsObject()
 }
 
 func validGeminiContent(content []byte) bool {
@@ -370,7 +370,7 @@ func validGeminiContent(content []byte) bool {
 }
 
 func geminiContentParts(content []byte) [][]byte {
-	parts := gjson.GetBytes(content, "parts").Array()
+	parts := GeminiField(gjson.ParseBytes(content), gjson.Result.IsArray, "parts").Array()
 	rawParts := make([][]byte, 0, len(parts))
 	for _, part := range parts {
 		rawParts = append(rawParts, []byte(part.Raw))
@@ -391,6 +391,37 @@ func GeminiField(parent gjson.Result, accepts func(gjson.Result) bool, aliases .
 	return gjson.Result{}
 }
 
+func numericGeminiField(value gjson.Result) bool {
+	number, ok := util.GJSONInt64(value)
+	return value.Type == gjson.Number && ok && number >= 0
+}
+
+// NormalizeGeminiUsage exposes typed canonical counters while preserving unrelated metadata.
+func NormalizeGeminiUsage(metadata gjson.Result) gjson.Result {
+	if !metadata.IsObject() {
+		return gjson.Result{}
+	}
+	out := []byte(metadata.Raw)
+	changed := false
+	for _, names := range [][2]string{
+		{"promptTokenCount", "prompt_token_count"}, {"candidatesTokenCount", "candidates_token_count"},
+		{"thoughtsTokenCount", "thoughts_token_count"}, {"totalTokenCount", "total_token_count"},
+		{"cachedContentTokenCount", "cached_content_token_count"},
+	} {
+		value := GeminiField(metadata, numericGeminiField, names[:]...)
+		if n, ok := util.GJSONInt64(value); ok && (metadata.Get(names[0]).Type != gjson.Number || metadata.Get(names[0]).Raw != strconv.FormatInt(
+			n, 10,
+		)) {
+			out, _ = sjson.SetBytes(out, names[0], n)
+			changed = true
+		}
+	}
+	if !changed {
+		return metadata
+	}
+	return gjson.ParseBytes(out)
+}
+
 // GeminiFunctionArguments preserves raw numbers in valid argument objects.
 func GeminiFunctionArguments(value gjson.Result) string {
 	raw := value.Raw
@@ -406,9 +437,13 @@ func GeminiFunctionArguments(value gjson.Result) string {
 // GeminiContentRole infers model turns from function calls when the wire omits its role.
 func GeminiContentRole(content gjson.Result) string {
 	if role := content.Get("role"); role.Type == gjson.String && strings.TrimSpace(role.String()) != "" {
-		return role.String()
+		normalized := strings.ToLower(strings.TrimSpace(role.String()))
+		if normalized == "assistant" {
+			return "model"
+		}
+		return normalized
 	}
-	for _, part := range content.Get("parts").Array() {
+	for _, part := range GeminiField(content, gjson.Result.IsArray, "parts").Array() {
 		if GeminiFunctionCall(part).IsObject() {
 			return "model"
 		}
@@ -416,26 +451,62 @@ func GeminiContentRole(content gjson.Result) string {
 	return "user"
 }
 
-// GeminiFunctionCall recognizes both Gemini wire field spellings.
+// GeminiFunctionCall recognizes object-valued Gemini wire field spellings.
 func GeminiFunctionCall(part gjson.Result) gjson.Result {
-	if call := part.Get("functionCall"); call.Exists() {
-		return call
+	if !part.IsObject() {
+		return gjson.Result{}
 	}
-	return part.Get("function_call")
+	return GeminiField(part, gjson.Result.IsObject, "functionCall", "function_call")
 }
 
-// GeminiFunctionResponse recognizes both Gemini wire field spellings.
+// GeminiFunctionResponse recognizes object-valued Gemini wire field spellings.
 func GeminiFunctionResponse(part gjson.Result) gjson.Result {
-	if result := part.Get("functionResponse"); result.Exists() {
-		return result
+	if !part.IsObject() {
+		return gjson.Result{}
 	}
-	return part.Get("function_response")
+	return GeminiField(part, gjson.Result.IsObject, "functionResponse", "function_response")
+}
+
+// GeminiFinishReason returns a real candidate terminal, ignoring continuation and unspecified values.
+func GeminiFinishReason(candidate gjson.Result) string {
+	if !candidate.IsObject() {
+		return ""
+	}
+	for _, field := range []string{"finishReason", "finish_reason"} {
+		value := candidate.Get(field)
+		if value.Type != gjson.String && value.Type != gjson.Number {
+			continue
+		}
+		reason := strings.ToUpper(strings.TrimSpace(value.String()))
+		if number, ok := util.GJSONInt64(value); ok {
+			if number == 0 {
+				continue
+			}
+
+		}
+		switch reason {
+		case "", "0", "UNSPECIFIED", "FINISH_REASON_UNSPECIFIED", "CONTINUATION":
+			continue
+		}
+		return reason
+	}
+	return ""
+}
+
+// GeminiTerminalFinish scans all candidates; an explicit nested empty array retains priority.
+func GeminiTerminalFinish(root gjson.Result) string {
+	for _, candidate := range GeminiField(root, gjson.Result.IsArray, "response.candidates", "candidates").Array() {
+		if reason := GeminiFinishReason(candidate); reason != "" {
+			return reason
+		}
+	}
+	return ""
 }
 
 // contentHasGeminiFunctionCall reports whether a content turn contains a tool call.
 func contentHasGeminiFunctionCall(content []byte) bool {
-	for _, part := range gjson.GetBytes(content, "parts").Array() {
-		if part.Get("functionCall").Exists() || part.Get("function_call").Exists() {
+	for _, part := range GeminiField(gjson.ParseBytes(content), gjson.Result.IsArray, "parts").Array() {
+		if GeminiFunctionCall(part).IsObject() {
 			return true
 		}
 	}
@@ -450,13 +521,13 @@ func SplitGeminiFunctionResponseTurns(contents [][]byte) [][]byte {
 
 	split := make([][]byte, 0, len(contents))
 	for _, content := range contents {
-		if gjson.GetBytes(content, "role").String() != "user" || !ContentHasGeminiFunctionResponse(content) {
+		if GeminiContentRole(gjson.ParseBytes(content)) != "user" || !ContentHasGeminiFunctionResponse(content) {
 			split = append(split, content)
 			continue
 		}
 		var responses, other [][]byte
-		for _, part := range gjson.GetBytes(content, "parts").Array() {
-			if part.Get("functionResponse").Exists() || part.Get("function_response").Exists() {
+		for _, part := range GeminiField(gjson.ParseBytes(content), gjson.Result.IsArray, "parts").Array() {
+			if GeminiFunctionResponse(part).IsObject() {
 				responses = append(responses, []byte(part.Raw))
 			} else {
 				other = append(other, []byte(part.Raw))
@@ -482,16 +553,16 @@ func SplitGeminiFunctionResponseTurns(contents [][]byte) [][]byte {
 
 	ordered := make([][]byte, 0, len(split))
 	for index := 0; index < len(split); {
-		if gjson.GetBytes(split[index], "role").String() != "user" {
+		if GeminiContentRole(gjson.ParseBytes(split[index])) != "user" {
 			ordered = append(ordered, split[index])
 			index++
 			continue
 		}
 		previousModelCalledTool := len(ordered) > 0 &&
-			gjson.GetBytes(ordered[len(ordered)-1], "role").String() == "model" &&
+			GeminiContentRole(gjson.ParseBytes(ordered[len(ordered)-1])) == "model" &&
 			contentHasGeminiFunctionCall(ordered[len(ordered)-1])
 		end := index
-		for end < len(split) && gjson.GetBytes(split[end], "role").String() == "user" {
+		for end < len(split) && GeminiContentRole(gjson.ParseBytes(split[end])) == "user" {
 			end++
 		}
 		if !previousModelCalledTool {
@@ -550,29 +621,81 @@ func containsJSONRef(value gjson.Result) bool {
 	return found
 }
 
-// SetGeminiFunctionResponseResult keeps JSON Schema references opaque to Gemini's media parser.
+// SetGeminiFunctionResponseResult keeps tool responses object-valued and schema references opaque.
 func SetGeminiFunctionResponseResult(part []byte, path string, result gjson.Result) []byte {
+	responseObject := path == "response" || strings.HasSuffix(path, ".functionResponse.response") ||
+		strings.HasSuffix(path, ".function_response.response") || path == "functionResponse.response" ||
+		path == "function_response.response"
+	raw := result.Raw
 	if !result.Exists() {
-		part, _ = sjson.SetBytes(part, path, "")
+		raw = `""`
+	}
+	if containsJSONRef(result) && !geminiResultMediaReferences(part, path, result) {
+		text, _ := json.Marshal(result.Raw)
+		raw = string(text)
+	}
+	if responseObject && !gjson.Parse(raw).IsObject() {
+		raw = `{"result":` + raw + `}`
+	}
+	updated, err := sjson.SetRawBytes(part, path, []byte(raw))
+	if err != nil {
+		log.WithError(err).Warn("Gemini function response could not be normalized")
 		return part
 	}
-	if containsJSONRef(result) {
-		target := path
-		if strings.HasSuffix(path, "response") {
-			target += ".result"
+	return updated
+}
+
+// geminiResultMediaReferences accepts only references to attachments in this function response.
+func geminiResultMediaReferences(part []byte, path string, result gjson.Result) bool {
+	partsPath := "parts"
+	if path != "response" {
+		partsPath = strings.TrimSuffix(path, ".response") + ".parts"
+	}
+	attachments := gjson.GetBytes(part, partsPath)
+	names := make(map[string]bool)
+	for _, attachment := range attachments.Array() {
+		for _, fields := range [][2]string{{"inlineData", "inline_data"}, {"fileData", "file_data"}} {
+			media := GeminiField(attachment, gjson.Result.IsObject, fields[:]...)
+			if media.Get("data").Str != "" || GeminiField(
+				media, func(v gjson.Result) bool { return v.Type == gjson.String && v.Str != "" }, "fileUri",
+				"file_uri",
+			).Exists() {
+				name := GeminiField(
+					media, func(v gjson.Result) bool { return v.Type == gjson.String && v.Str != "" }, "displayName",
+					"display_name",
+				).Str
+				if name != "" {
+					names[name] = true
+				}
+			}
 		}
-		part, _ = sjson.SetBytes(part, target, result.Raw)
-		return part
 	}
-	part, _ = sjson.SetRawBytes(part, path, []byte(result.Raw))
-	return part
+	var valid func(gjson.Result) bool
+	valid = func(node gjson.Result) bool {
+		if !node.IsObject() && !node.IsArray() {
+			return true
+		}
+		ok := true
+		node.ForEach(
+			func(key, value gjson.Result) bool {
+				if node.IsObject() && key.Str == "$ref" && value.Type == gjson.String {
+					ok = names[value.Str]
+				} else {
+					ok = valid(value)
+				}
+				return ok
+			},
+		)
+		return ok
+	}
+	return valid(result)
 }
 
 // SetGeminiFunctionResponseRaw converts a raw tool result using the same reference handling.
 func SetGeminiFunctionResponseRaw(part []byte, path string, rawJSON string) []byte {
-	if strings.TrimSpace(rawJSON) == "" {
-		part, _ = sjson.SetBytes(part, path, "")
-		return part
+	if !gjson.Valid(rawJSON) {
+		text, _ := json.Marshal(rawJSON)
+		return SetGeminiFunctionResponseResult(part, path, gjson.ParseBytes(text))
 	}
 	return SetGeminiFunctionResponseResult(part, path, gjson.Parse(rawJSON))
 }
@@ -737,14 +860,18 @@ func UnwrapGeminiCLIRequest(input []byte, model string) []byte {
 func ReplayGeminiCLIModelSignatures(out []byte, contentsPath string) []byte {
 	gjson.GetBytes(out, contentsPath).ForEach(
 		func(key, content gjson.Result) bool {
-			if content.Get("role").String() != "model" {
+			if GeminiContentRole(content) != "model" {
 				return true
 			}
-			content.Get("parts").ForEach(
+			GeminiField(content, gjson.Result.IsArray, "parts").ForEach(
 				func(partKey, part gjson.Result) bool {
-					rawSignature := part.Get("thoughtSignature")
+					rawSignature := GeminiField(
+						part,
+						func(value gjson.Result) bool { return value.Type == gjson.String && strings.TrimSpace(value.Str) != "" },
+						"thoughtSignature", "thought_signature",
+					)
 					kind := signature.BlockKindGeminiModelPart
-					if part.Get("functionCall").Exists() {
+					if GeminiFunctionCall(part).IsObject() {
 						kind = signature.BlockKindGeminiFunctionCall
 					} else if !rawSignature.Exists() {
 						return true
@@ -774,23 +901,29 @@ func SetGeminiClaudeUsage(out []byte, prompt, output, cached int64, hasCached bo
 
 // SetWrappedGeminiChatIdentity copies response identity and remembers the last valid timestamp.
 func SetWrappedGeminiChatIdentity(out, response []byte, created *int64) []byte {
-	if model := gjson.GetBytes(response, "response.modelVersion"); model.Exists() {
-		out, _ = sjson.SetBytes(out, "model", model.String())
+	root := gjson.ParseBytes(response)
+	if wrapped := root.Get("response"); wrapped.IsObject() {
+		root = wrapped
 	}
-	if value := gjson.GetBytes(response, "response.createTime"); value.Exists() {
-		if stamp, err := time.Parse(time.RFC3339Nano, value.String()); err == nil {
+	nonEmptyString := func(v gjson.Result) bool { return v.Type == gjson.String && strings.TrimSpace(v.Str) != "" }
+	if model := GeminiField(root, nonEmptyString, "modelVersion", "model_version"); model.Exists() {
+		out, _ = sjson.SetBytes(out, "model", model.Str)
+	}
+	if value := GeminiField(root, nonEmptyString, "createTime", "create_time"); value.Exists() {
+		if stamp, err := time.Parse(time.RFC3339Nano, value.Str); err == nil {
 			*created = stamp.Unix()
 		}
 	}
 	out, _ = sjson.SetBytes(out, "created", *created)
-	if id := gjson.GetBytes(response, "response.responseId"); id.Exists() {
-		out, _ = sjson.SetBytes(out, "id", id.String())
+	if id := GeminiField(root, nonEmptyString, "responseId", "response_id"); id.Exists() {
+		out, _ = sjson.SetBytes(out, "id", id.Str)
 	}
 	return out
 }
 
 // SetGeminiChatUsageDetails copies the common counters for wrapped Gemini responses.
 func SetGeminiChatUsageDetails(out []byte, usage gjson.Result) []byte {
+	usage = NormalizeGeminiUsage(usage)
 	if total := usage.Get("totalTokenCount"); total.Exists() {
 		out, _ = sjson.SetBytes(out, "usage.total_tokens", total.Int())
 	}

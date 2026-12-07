@@ -42,6 +42,133 @@ func TestVertexPartialArgumentsReassembleByPath(t *testing.T) {
 	}
 }
 
+func TestVertexPartialArgumentsWireAliases(t *testing.T) {
+	for _, tc := range []struct {
+		name, prefix, fragments, flag, partIndex string
+	}{
+		{"snake", `"function_call":`, `"partial_args":`, `"will_continue":`, `"index":2`},
+		{"null-call", `"functionCall":null,"function_call":`, `"partial_args":`, `"will_continue":`, `"index":2`},
+		{"wrong-call-type", `"functionCall":[],"function_call":`, `"partial_args":`, `"will_continue":`, `"index":2`},
+		{"null-fragments", `"functionCall":`, `"partialArgs":null,"partial_args":`, `"willContinue":`, `"partIndex":2`},
+		{"null-flag", `"functionCall":`, `"partialArgs":`, `"willContinue":null,"will_continue":`, `"partIndex":2`},
+		{"null-index", `"functionCall":`, `"partialArgs":`, `"willContinue":`, `"partIndex":null,"index":2`},
+	} {
+		t.Run(
+			tc.name, func(t *testing.T) {
+				var state VertexToolArguments
+				var deltas strings.Builder
+				for frame, tail := range []string{
+					`"id":"call","name":"lookup",` + tc.fragments +
+						`[{"json_path":"$.q","string_value":"start-","will_continue":true}],` + tc.flag + `true`,
+					tc.fragments + `[{"json_path":"$.q","string_value":"end"}],` + tc.flag + `false`,
+				} {
+					state.NextFrame()
+					part := gjson.Parse(`{` + tc.partIndex + `,` + tc.prefix + `{` + tail + `}}`)
+					call, started, delta, handled, err := state.Push(0, part)
+					if err != nil || !handled || call == nil || started != (frame == 0) ||
+						call.Complete != (frame == 1) || call.ID != "call" || call.Name != "lookup" || call.partIndex != 2 {
+						t.Fatalf(
+							"frame %d: call=%+v, started=%t, handled=%t, err=%v", frame, call, started, handled, err,
+						)
+					}
+					deltas.WriteString(delta)
+					if call.Arguments() != deltas.String() {
+						t.Fatalf("frame %d: deltas=%q, full=%q", frame, deltas.String(), call.Arguments())
+					}
+				}
+				if deltas.String() != `{"q":"start-end"}` || state.CheckEnd() != nil || state.open != 0 || state.bytes != 0 {
+					t.Fatalf(
+						"arguments=%q, check=%v, open=%d, bytes=%d", deltas.String(), state.CheckEnd(), state.open,
+						state.bytes,
+					)
+				}
+			},
+		)
+	}
+}
+
+func TestVertexPartialArgumentsFragmentAliases(t *testing.T) {
+	for _, tc := range []struct {
+		name, raw, want string
+	}{
+		{"path", `{"jsonPath":null,"json_path":"$.q","string_value":"ok"}`, `{"q":"ok"}`},
+		{"flag", `{"json_path":"$.q","string_value":"ok","willContinue":null,"will_continue":false}`, `{"q":"ok"}`},
+		{"string", `{"json_path":"$.q","stringValue":null,"string_value":"ok"}`, `{"q":"ok"}`},
+		{
+			"number", `{"json_path":"$.q","numberValue":null,"number_value":"9007199254740993"}`,
+			`{"q":9007199254740993}`,
+		},
+		{"bool", `{"json_path":"$.q","boolValue":null,"bool_value":false}`, `{"q":false}`},
+		{"null", `{"json_path":"$.q","nullValue":null,"null_value":"invalid"}`, `{"q":null}`},
+		{"false-priority", `{"json_path":"$.q","boolValue":false,"bool_value":true}`, `{"q":false}`},
+		{"empty-string-priority", `{"json_path":"$.q","stringValue":"","string_value":"other"}`, `{"q":""}`},
+	} {
+		t.Run(
+			tc.name, func(t *testing.T) {
+				var state VertexToolArguments
+				part := gjson.Parse(`{"function_call":{"name":"lookup","partial_args":[` + tc.raw + `]}}`)
+				call, started, delta, handled, err := state.Push(0, part)
+				if err != nil || !handled || !started || call == nil || !call.Complete || delta != tc.want || state.CheckEnd() != nil {
+					t.Fatalf(
+						"call=%+v, started=%t, handled=%t, delta=%q, err=%v; want %s", call, started, handled, delta,
+						err, tc.want,
+					)
+				}
+			},
+		)
+	}
+}
+
+func TestVertexPartialArgumentsAliasPriorityAndErrors(t *testing.T) {
+	for _, tc := range []struct {
+		name, raw string
+		err       error
+		handled   bool
+	}{
+		{
+			"empty-call-priority", `{"functionCall":{},"function_call":{"name":"ignored","will_continue":true}}`, nil,
+			true,
+		},
+		{
+			"empty-array-false-priority",
+			`{"function_call":{"name":"lookup","args":{},"partialArgs":[],"partial_args":[{}],"willContinue":false,"will_continue":true}}`,
+			nil, false,
+		},
+		{
+			"invalid-fragments", `{"function_call":{"name":"lookup","partialArgs":null,"partial_args":{}}}`,
+			errVertexArguments, true,
+		},
+		{
+			"invalid-flag", `{"function_call":{"name":"lookup","willContinue":null,"will_continue":"false"}}`,
+			errVertexArguments, true,
+		},
+		{
+			"invalid-path",
+			`{"function_call":{"name":"lookup","partial_args":[{"jsonPath":null,"json_path":0,"string_value":"x"}]}}`,
+			errVertexArguments, true,
+		},
+		{
+			"invalid-number",
+			`{"function_call":{"name":"lookup","partial_args":[{"json_path":"$.q","numberValue":"bad","number_value":1}]}}`,
+			errVertexArguments, true,
+		},
+		{"non-object-calls", `{"functionCall":null,"function_call":[]}`, nil, false},
+	} {
+		t.Run(
+			tc.name, func(t *testing.T) {
+				var state VertexToolArguments
+				call, started, delta, handled, err := state.Push(0, gjson.Parse(tc.raw))
+				if !errors.Is(err, tc.err) || call != nil || started || delta != "" || handled != tc.handled {
+					t.Fatalf(
+						"call=%+v, started=%t, delta=%q, handled=%t, err=%v; want handled=%t, err=%v", call, started,
+						delta, handled, err, tc.handled, tc.err,
+					)
+				}
+			},
+		)
+	}
+}
+
 func TestVertexPartialArgumentsIdentityAndBounds(t *testing.T) {
 	for _, tc := range []struct {
 		name, raw string

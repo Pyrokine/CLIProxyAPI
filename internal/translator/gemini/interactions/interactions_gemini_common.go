@@ -16,6 +16,8 @@ import (
 
 type streamState struct {
 	Started         bool
+	FinishReason    string
+	HasFunctionCall bool
 	Finished        bool
 	Completed       bool
 	Done            bool
@@ -97,7 +99,7 @@ func convertGeminiRequestToInteractionsChecked(
 	if err != nil {
 		return nil, err
 	}
-	root.Get("contents").ForEach(
+	translatorcommon.GeminiField(root, gjson.Result.IsArray, "contents").ForEach(
 		func(_, content gjson.Result) bool {
 			role := interactionsGeminiContentRole(content.Get("role").Str, "user")
 			sendable := 0
@@ -116,7 +118,7 @@ func convertGeminiRequestToInteractionsChecked(
 				out, _ = sjson.SetRawBytes(out, "input.-1", step)
 				pendingThought = nil
 			}
-			content.Get("parts").ForEach(
+			translatorcommon.GeminiField(content, gjson.Result.IsArray, "parts").ForEach(
 				func(_, part gjson.Result) bool {
 					if toolPart := normalizeInteractionsGeminiToolPart(part); len(toolPart) > 0 {
 						part = gjson.ParseBytes(toolPart)
@@ -186,7 +188,7 @@ func convertGeminiRequestToInteractionsChecked(
 
 func copyGeminiSystemInstructionToInteractions(out []byte, root gjson.Result) []byte {
 	sys := root.Get("systemInstruction")
-	if !sys.Exists() {
+	if sys.Type == gjson.Null {
 		sys = root.Get("system_instruction")
 	}
 	text := geminiSystemInstructionText(sys)
@@ -361,23 +363,27 @@ func geminiPartToInteractionsContent(part gjson.Result) []byte {
 		item, _ = sjson.SetBytes(item, "text", text.String())
 		return item
 	}
-	if inline := part.Get("inlineData"); inline.Exists() {
+	if inline := translatorcommon.GeminiField(
+		part, gjson.Result.IsObject, "inlineData", "inline_data",
+	); inline.IsObject() {
 		mimeType := inline.Get("mimeType").String()
 		if mimeType == "" {
 			mimeType = inline.Get("mime_type").String()
 		}
 		return geminiInlineDataToInteractionsContent(mimeType, inline.Get("data").String())
 	}
-	if inline := part.Get("inline_data"); inline.Exists() {
+	if inline := part.Get("inline_data"); inline.IsObject() {
 		return geminiInlineDataToInteractionsContent(
 			inline.Get("mime_type").String(),
 			inline.Get("data").String(),
 		)
 	}
-	if fileData := part.Get("fileData"); fileData.Exists() {
+	if fileData := translatorcommon.GeminiField(
+		part, gjson.Result.IsObject, "fileData", "file_data",
+	); fileData.IsObject() {
 		return geminiFileDataToInteractionsContent(fileData)
 	}
-	if fileData := part.Get("file_data"); fileData.Exists() {
+	if fileData := part.Get("file_data"); fileData.IsObject() {
 		return geminiFileDataToInteractionsContent(fileData)
 	}
 	return nil
@@ -412,11 +418,20 @@ func convertGeminiResponseToInteractionsStream(
 		return nil
 	}
 	root := gjson.ParseBytes(rawJSON)
+	if response := root.Get("response"); response.IsObject() && (response.Get("candidates").IsArray() || !root.Get("candidates").IsArray()) {
+		root = response
+	}
 	if !root.IsObject() {
 		return nil
 	}
 	var out [][]byte
 	if !st.Started {
+		if id := translatorcommon.GeminiField(
+			root, func(v gjson.Result) bool { return v.Type == gjson.String && strings.TrimSpace(v.Str) != "" },
+			"responseId", "response_id",
+		); id.Exists() {
+			st.ID = strings.Clone(id.Str)
+		}
 		out = appendInteractionsCreated(out, st, modelName)
 		out = appendInteractionsStatusUpdate(out, st)
 		st.Started = true
@@ -426,26 +441,24 @@ func convertGeminiResponseToInteractionsStream(
 		st.Completed = true
 		return append(out, translatorcommon.GeminiInteractionsError(errNode, st.ID))
 	}
-	root.Get("candidates.0.content.parts").ForEach(
+	translatorcommon.GeminiField(root, gjson.Result.IsArray, "candidates.0.content.parts").ForEach(
 		func(_, part gjson.Result) bool {
 			out = appendGeminiPartToInteractionsStream(out, st, part)
 			return true
 		},
 	)
-	finish := root.Get("candidates.0.finishReason")
-	hasFinish := finish.Type == gjson.String && strings.TrimSpace(finish.String()) != ""
+	finish := translatorcommon.GeminiTerminalFinish(root)
+	hasFinish := finish != ""
 	hasUsage := hasInteractionsGeminiStreamUsage(root)
 	if hasUsage {
-		usage := root.Get("usageMetadata")
-		if !usage.Exists() {
-			usage = root.Get("usage_metadata")
-		}
+		usage := translatorcommon.GeminiField(root, gjson.Result.IsObject, "usageMetadata", "usage_metadata")
 		wire, _ := sjson.SetRawBytes([]byte(`{}`), "usageMetadata", []byte(usage.Raw))
 		st.Usage = gjson.ParseBytes(wire)
 	}
 	if hasFinish && !st.Finished {
 		out = appendInteractionsStepStop(out, st)
 		st.Finished = true
+		st.FinishReason = strings.Clone(finish)
 	}
 	if hasUsage && st.Finished && !st.Completed {
 		out = appendInteractionsCompleted(out, st, modelName, st.Usage)
@@ -454,10 +467,7 @@ func convertGeminiResponseToInteractionsStream(
 }
 
 func hasInteractionsGeminiStreamUsage(root gjson.Result) bool {
-	usage := root.Get("usageMetadata")
-	if !usage.Exists() {
-		usage = root.Get("usage_metadata")
-	}
+	usage := translatorcommon.GeminiField(root, gjson.Result.IsObject, "usageMetadata", "usage_metadata")
 	if !usage.Exists() {
 		return false
 	}
@@ -501,6 +511,9 @@ func appendInteractionsStatusUpdate(out [][]byte, st *streamState) [][]byte {
 
 func appendInteractionsCompleted(out [][]byte, st *streamState, modelName string, root gjson.Result) [][]byte {
 	completed := translatorcommon.NewInteractionsCompletion(st.ID, modelName)
+	completed, _ = sjson.SetBytes(
+		completed, "interaction.status", translatorcommon.GeminiInteractionsStatus(st.FinishReason, st.HasFunctionCall),
+	)
 	if root.Exists() {
 		completed = setInteractionsStreamUsageFromGemini(completed, "interaction.usage", root)
 	}
@@ -523,6 +536,9 @@ func convertGeminiResponseToInteractionsNonStreamDirect(
 	_, _, rawJSON []byte,
 ) []byte {
 	root := gjson.ParseBytes(rawJSON)
+	if response := root.Get("response"); response.IsObject() && (response.Get("candidates").IsArray() || !root.Get("candidates").IsArray()) {
+		root = response
+	}
 	out := translatorcommon.GeminiInteractionsResponse(root, modelName, geminiPartToInteractionsStep)
 	out = setInteractionsUsageFromGemini(out, "usage", root)
 	return out
@@ -894,7 +910,9 @@ func normalizeInteractionsGeminiToolPart(part gjson.Result) []byte {
 	if response := translatorcommon.GeminiFunctionResponse(part); response.IsObject() {
 		out, _ := sjson.DeleteBytes([]byte(part.Raw), "function_response")
 		out, _ = sjson.SetRawBytes(out, "functionResponse", []byte(response.Raw))
-		return out
+		return translatorcommon.SetGeminiFunctionResponseResult(
+			out, "functionResponse.response", response.Get("response"),
+		)
 	}
 	return nil
 }
@@ -906,10 +924,12 @@ func interactionsContentPartToGeminiPart(part gjson.Result, thought bool) []byte
 	if text := part.Get("text"); text.Exists() {
 		return geminiTextPartJSON(text.String(), thought)
 	}
-	if inline := part.Get("inline_data"); inline.Exists() {
+	if inline := part.Get("inline_data"); inline.IsObject() {
 		return translatorcommon.GeminiInteractionsInlineDataPart(inline)
 	}
-	if inline := part.Get("inlineData"); inline.Exists() {
+	if inline := translatorcommon.GeminiField(
+		part, gjson.Result.IsObject, "inlineData", "inline_data",
+	); inline.IsObject() {
 		return translatorcommon.GeminiInteractionsInlineDataPart(inline)
 	}
 	partType := strings.ToLower(strings.TrimSpace(part.Get("type").String()))
@@ -1123,69 +1143,36 @@ func appendGeminiTextContent(out []byte, role, text string) []byte {
 	return out
 }
 
-func firstInteractionsGeminiUsage(usage gjson.Result, paths ...string) gjson.Result {
-	for _, path := range paths {
-		if value := usage.Get(path); value.Exists() {
-			return value
-		}
-	}
-	return gjson.Result{}
-}
-
 func setInteractionsUsageFromGemini(out []byte, path string, root gjson.Result) []byte {
-	usage := root.Get("usageMetadata")
-	if !usage.Exists() {
-		usage = root.Get("usage_metadata")
-	}
+	usage := translatorcommon.NormalizeGeminiUsage(
+		translatorcommon.GeminiField(root, gjson.Result.IsObject, "usageMetadata", "usage_metadata"),
+	)
 	if !usage.Exists() {
 		return out
 	}
-	out, _ = sjson.SetBytes(
-		out,
-		path+".input_tokens",
-		firstInteractionsGeminiUsage(usage, "promptTokenCount", "prompt_token_count").Int(),
-	)
-	out, _ = sjson.SetBytes(
-		out, path+".output_tokens",
-		firstInteractionsGeminiUsage(usage, "candidatesTokenCount", "candidates_token_count").Int(),
-	)
-	if reasoning := firstInteractionsGeminiUsage(
-		usage, "thoughtsTokenCount", "thoughts_token_count",
-	); reasoning.Exists() {
+	out, _ = sjson.SetBytes(out, path+".input_tokens", usage.Get("promptTokenCount").Int())
+	out, _ = sjson.SetBytes(out, path+".output_tokens", usage.Get("candidatesTokenCount").Int())
+	if reasoning := usage.Get("thoughtsTokenCount"); reasoning.Exists() {
 		out, _ = sjson.SetBytes(out, path+".reasoning_tokens", reasoning.Int())
 	}
-	out, _ = sjson.SetBytes(
-		out,
-		path+".total_tokens",
-		firstInteractionsGeminiUsage(usage, "totalTokenCount", "total_token_count").Int(),
-	)
-	if cached := firstInteractionsGeminiUsage(
-		usage, "cachedContentTokenCount", "cached_content_token_count",
-	); cached.Exists() {
+	out, _ = sjson.SetBytes(out, path+".total_tokens", usage.Get("totalTokenCount").Int())
+	if cached := usage.Get("cachedContentTokenCount"); cached.Exists() {
 		out, _ = sjson.SetBytes(out, path+".cached_tokens", cached.Int())
 	}
 	return out
 }
 
 func setInteractionsStreamUsageFromGemini(out []byte, path string, root gjson.Result) []byte {
-	usage := root.Get("usageMetadata")
-	if !usage.Exists() {
-		usage = root.Get("usage_metadata")
-	}
+	usage := translatorcommon.NormalizeGeminiUsage(
+		translatorcommon.GeminiField(root, gjson.Result.IsObject, "usageMetadata", "usage_metadata"),
+	)
 	if !usage.Exists() {
 		return out
 	}
-	inputTokens := firstInteractionsGeminiUsage(usage, "promptTokenCount", "prompt_token_count").Int()
-	outputTokens := firstInteractionsGeminiUsage(usage, "candidatesTokenCount", "candidates_token_count").Int()
-	totalTokens := firstInteractionsGeminiUsage(usage, "totalTokenCount", "total_token_count").Int()
-	thoughtTokens := firstInteractionsGeminiUsage(usage, "thoughtsTokenCount", "thoughts_token_count").Int()
-	cachedTokens := firstInteractionsGeminiUsage(
-		usage,
-		"cachedContentTokenCount",
-		"cached_content_token_count",
-	).Int()
 	return translatorcommon.SetInteractionsStreamUsage(
-		out, path, inputTokens, outputTokens, totalTokens, cachedTokens, thoughtTokens,
+		out, path, usage.Get("promptTokenCount").Int(), usage.Get("candidatesTokenCount").Int(),
+		usage.Get("totalTokenCount").Int(), usage.Get("cachedContentTokenCount").Int(),
+		usage.Get("thoughtsTokenCount").Int(),
 	)
 }
 
@@ -1252,7 +1239,8 @@ func appendGeminiPartToInteractionsStream(out [][]byte, st *streamState, part gj
 		out = append(out, translatorcommon.SSEEventData("step.delta", delta))
 		return appendInteractionsThoughtSignature(out, st, part)
 	}
-	if fc := part.Get("functionCall"); fc.Exists() {
+	if fc := translatorcommon.GeminiFunctionCall(part); fc.IsObject() && strings.TrimSpace(fc.Get("name").Str) != "" {
+		st.HasFunctionCall = true
 		out = appendInteractionsThoughtSignature(out, st, part)
 		out = ensureInteractionsStep(out, st, "function_call", fc)
 		delta := []byte(
@@ -1267,7 +1255,7 @@ func appendGeminiPartToInteractionsStream(out [][]byte, st *streamState, part gj
 		out = append(out, translatorcommon.SSEEventData("step.delta", delta))
 		return appendInteractionsStepStop(out, st)
 	}
-	if fr := part.Get("functionResponse"); fr.Exists() {
+	if fr := translatorcommon.GeminiFunctionResponse(part); fr.IsObject() {
 		out = ensureInteractionsStep(out, st, "function_result", fr)
 		delta := []byte(
 			`{"index":0,"delta":{"type":"function_result","name":"","result":{}},"event_type":"step.delta"}`,

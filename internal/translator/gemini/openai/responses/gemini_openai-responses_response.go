@@ -188,13 +188,12 @@ func geminiResponsesFunctionSnapshot(
 	candidateIndex int,
 ) (bool, error) {
 	var keys []string
-	if id := translatorcommon.GeminiToolCallID(part.Get("functionCall")); id != "" {
+	if id := translatorcommon.GeminiToolCallID(translatorcommon.GeminiFunctionCall(part)); id != "" {
 		keys = append(keys, fmt.Sprintf("candidate:%d:id:%s", candidateIndex, id))
 	}
-	index := part.Get("partIndex")
-	if !index.Exists() {
-		index = part.Get("index")
-	}
+	index := translatorcommon.GeminiField(
+		part, func(value gjson.Result) bool { return value.Type == gjson.Number }, "partIndex", "index",
+	)
 	if index.Type == gjson.Number && index.Int() >= 0 && index.Float() == float64(index.Int()) {
 		keys = append(keys, fmt.Sprintf("candidate:%d:part:%d", candidateIndex, index.Int()))
 	}
@@ -435,8 +434,8 @@ func geminiResponsesTerminalFromRoot(
 	hasMaxTokens := false
 	hasContentFilter := false
 	for _, candidate := range candidates.Array() {
-		finishReason := candidate.Get("finishReason")
-		if finishReason.Type != gjson.String || strings.TrimSpace(finishReason.String()) == "" {
+		reason := translatorcommon.GeminiFinishReason(candidate)
+		if reason == "" {
 			if !streamDone {
 				return geminiResponsesTerminal{}, false
 			}
@@ -445,7 +444,6 @@ func geminiResponsesTerminalFromRoot(
 				"Gemini response ended without a finish reason",
 			), true
 		}
-		reason := strings.ToUpper(strings.TrimSpace(finishReason.String()))
 		switch reason {
 		case "STOP":
 		case "MAX_TOKENS":
@@ -558,8 +556,8 @@ func ConvertGeminiResponseToOpenAIResponses(
 		if _, known := st.CandidateFinishReasons[index]; !known {
 			st.CandidateFinishReasons[index] = ""
 		}
-		if reason := candidate.Get("finishReason"); reason.Type == gjson.String && reason.String() != "" {
-			st.CandidateFinishReasons[index] = reason.String()
+		if reason := translatorcommon.GeminiFinishReason(candidate); reason != "" {
+			st.CandidateFinishReasons[index] = reason
 		}
 	}
 	if responseID := root.Get("responseId"); st.ResponseID == "" && responseID.Type == gjson.String &&
@@ -1171,7 +1169,7 @@ func ConvertGeminiResponseToOpenAIResponses(
 			}
 			parts.ForEach(
 				func(key, part gjson.Result) bool {
-					functionCall := part.Get("functionCall")
+					functionCall := translatorcommon.GeminiFunctionCall(part)
 					text := geminiResponsesPartText(part)
 					isThought := part.Get("thought").Bool()
 					var vertexCall *translatorcommon.VertexToolCall
@@ -1193,7 +1191,7 @@ func ConvertGeminiResponseToOpenAIResponses(
 							return false
 						}
 						if native && !vertexStarted {
-							reason := candidate.Get("finishReason").String()
+							reason := translatorcommon.GeminiFinishReason(candidate)
 							emitTool(
 								functionCall, vertexCall, false, vertexDelta,
 								reason != "" && !strings.EqualFold(reason, "STOP"),
@@ -1239,11 +1237,10 @@ func ConvertGeminiResponseToOpenAIResponses(
 					case text.Exists():
 						partKind = "text"
 					}
-					explicitIndex := part.Get("partIndex")
-					if !explicitIndex.Exists() {
-						explicitIndex = part.Get("index")
-					}
-					if explicitIndex.Exists() {
+					explicitIndex := translatorcommon.GeminiField(
+						part, func(value gjson.Result) bool { return value.Type == gjson.Number }, "partIndex", "index",
+					)
+					if explicitIndex.Type == gjson.Number && explicitIndex.Int() >= 0 && explicitIndex.Float() == float64(explicitIndex.Int()) {
 						st.CurrentPartIndex = int(explicitIndex.Int())
 					} else if st.HasSeenPart && (key.Int() > 0 || partKind != st.CurrentPartKind ||
 						partKind == "function" || (partKind == "text" && !st.TextPartRunActive)) {
@@ -1456,13 +1453,13 @@ func ConvertGeminiResponseToOpenAIResponses(
 					}
 
 					// Function call
-					if fc := part.Get("functionCall"); fc.Exists() {
+					if fc := translatorcommon.GeminiFunctionCall(part); fc.Exists() {
 						// Before emitting function-call outputs, finalize reasoning and the message (if open).
 						// Responses streaming requires message done events before the next output_item.added.
 						finalizeReasoning()
 						finalizeMessage()
 						st.LastSemanticKind = geminiResponsesCarrierFunction
-						reason := strings.TrimSpace(candidate.Get("finishReason").String())
+						reason := translatorcommon.GeminiFinishReason(candidate)
 						emitTool(
 							fc, vertexCall, vertexStarted, vertexDelta,
 							reason != "" && !strings.EqualFold(reason, "STOP"),
@@ -1474,7 +1471,7 @@ func ConvertGeminiResponseToOpenAIResponses(
 					return true
 				},
 			)
-			if vertexArgsErr == nil && candidate.Get("finishReason").String() != "" {
+			if vertexArgsErr == nil && translatorcommon.GeminiFinishReason(candidate) != "" {
 				vertexArgsErr = st.VertexArguments.CheckEnd(candidateIndex)
 			}
 			if vertexArgsErr != nil || st.ResponseError != nil {
@@ -1838,7 +1835,7 @@ func ConvertGeminiResponseToOpenAIResponsesNonStream(
 		parts.ForEach(
 			func(_, part gjson.Result) bool {
 				if !part.Get("thought").Bool() {
-					if id := translatorcommon.GeminiToolCallID(part.Get("functionCall")); id != "" {
+					if id := translatorcommon.GeminiToolCallID(translatorcommon.GeminiFunctionCall(part)); id != "" {
 						reservedCallIDs[id] = struct{}{}
 					}
 				}
@@ -1856,9 +1853,9 @@ func ConvertGeminiResponseToOpenAIResponsesNonStream(
 		parts.ForEach(
 			func(key, p gjson.Result) bool {
 				partIndex := int(key.Int())
-				if explicitIndex := p.Get("partIndex"); explicitIndex.Exists() {
-					partIndex = int(explicitIndex.Int())
-				} else if explicitIndex := p.Get("index"); explicitIndex.Exists() {
+				if explicitIndex := translatorcommon.GeminiField(
+					p, func(value gjson.Result) bool { return value.Type == gjson.Number }, "partIndex", "index",
+				); explicitIndex.Type == gjson.Number && explicitIndex.Int() >= 0 && explicitIndex.Float() == float64(explicitIndex.Int()) {
 					partIndex = int(explicitIndex.Int())
 				}
 				signature := strings.TrimSpace(p.Get("thoughtSignature").String())
@@ -1933,7 +1930,7 @@ func ConvertGeminiResponseToOpenAIResponsesNonStream(
 					}
 					return true
 				}
-				if fc := p.Get("functionCall"); fc.Exists() {
+				if fc := translatorcommon.GeminiFunctionCall(p); fc.IsObject() {
 					if !gjson.ValidBytes(rawJSON) {
 						snapshotError = fmt.Errorf("invalid Gemini function-call snapshot")
 						return false

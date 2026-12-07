@@ -307,3 +307,33 @@ func TestConvertOpenAIResponsesRequestToOpenAIChatCompletionsReplacesUnavailable
 		t.Fatalf("reasoning_content = %q, want real reasoning; output=%s", got, out)
 	}
 }
+
+func TestResponsesStringifiedImagesRequireCompleteValidMedia(t *testing.T) {
+	for _, text := range []string{
+		`[{"type":"input_image","image_url":"filename.png"}]`,
+		`[{"type":"input_image","image_url":"https:/image.png"}]`,
+		`[{"type":"input_image","image_url":"data:text/plain;base64,YQ=="}]`,
+		`[{"type":"input_image","image_url":"data:image/png;base64,"}]`,
+		`[{"type":"input_image","image_url":"https://example.test/image.png","detail":"bad"}]`,
+		`[{"type":"input_image","image_url":" https://example.test/image.png"}]`,
+		`[{"type":"input_image","image_url":"https://example.test/ image.png"}]`,
+		`[{"type":"input_image","image_url":"https://example.test/image.png"},{"type":"file","text":"other"}]`,
+	} {
+		value := gjson.Result{Type: gjson.String, Str: text}
+		out := setResponsesToolOutputContent([]byte(`{}`), value)
+		if got := gjson.GetBytes(out, "content"); got.Type != gjson.String || got.Str != text {
+			t.Fatalf("text was unpacked: %s", out)
+		}
+	}
+	valid := `[{"type":"input_text","text":"caption"},{"type":"input_image","image_url":"https://example.test/image.png","detail":"original"}]`
+	out := setResponsesToolOutputContent([]byte(`{}`), gjson.Result{Type: gjson.String, Str: valid})
+	if !gjson.GetBytes(out, "content").IsArray() || gjson.GetBytes(out, "content.1.image_url.detail").Str != "high" {
+		t.Fatalf("valid image array lost: %s", out)
+	}
+	native := setResponsesToolOutputContent(
+		[]byte(`{}`), gjson.Parse(`[{"type":"input_image","image_url":"filename.png"}]`),
+	)
+	if !gjson.GetBytes(native, "content").IsArray() {
+		t.Fatalf("native media contract changed: %s", native)
+	}
+}

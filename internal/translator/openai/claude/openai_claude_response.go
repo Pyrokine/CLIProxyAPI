@@ -361,10 +361,7 @@ func convertOpenAIStreamingChunkToAnthropic(
 		param.UsageInputTokens, param.UsageOutputTokens, param.UsageCachedTokens, param.UsageCacheWriteTokens =
 			extractOpenAIUsage(usage)
 	}
-	trailingUsage := hasUsage && !root.Get("choices.0").Exists() &&
-		(param.FinishReason != "" || param.SawToolCall || param.TextContentBlockStarted ||
-			param.ThinkingContentBlockStarted || param.ContentAccumulator.Len() > 0 ||
-			len(param.InterleavedContentChunks) > 0)
+	trailingUsage := hasUsage && !root.Get("choices.0").Exists() && param.FinishReason != ""
 	if !param.MessageDeltaSent && trailingUsage {
 		finalizeOpenAIAnthropicContentBlocks(param, &results)
 		emitAnthropicMessageDelta(param, &results)

@@ -2,7 +2,9 @@ package responses
 
 import (
 	"fmt"
+	"net/url"
 	"strings"
+	"unicode"
 
 	translatorcommon "github.com/Pyrokine/CLIProxyAPI/v6/internal/translator/common"
 	log "github.com/sirupsen/logrus"
@@ -635,7 +637,7 @@ func setResponsesToolOutputContent(toolMessage []byte, output gjson.Result) []by
 		structured = gjson.Parse(output.String())
 	}
 
-	if !responsesToolOutputHasImage(structured) {
+	if !responsesToolOutputHasImage(structured) || output.Type == gjson.String && !responsesStringifiedToolOutputHasImage(structured) {
 		toolMessage, _ = sjson.SetBytes(
 			toolMessage,
 			"content",
@@ -649,6 +651,53 @@ func setResponsesToolOutputContent(toolMessage []byte, output gjson.Result) []by
 		toolMessage, _ = sjson.SetRawBytes(toolMessage, "content.-1", responsesChatToolOutputPart(part))
 	}
 	return toolMessage
+}
+
+func responsesStringifiedToolOutputHasImage(output gjson.Result) bool {
+	if !output.IsArray() {
+		return false
+	}
+	for _, part := range output.Array() {
+		if !part.IsObject() {
+			return false
+		}
+		switch part.Get("type").Str {
+		case "image_url", "input_image":
+			image := part.Get("image_url.url")
+			detail := part.Get("image_url.detail")
+			if part.Get("type").Str == "input_image" {
+				image, detail = part.Get("image_url"), part.Get("detail")
+			}
+			if image.Type != gjson.String || strings.IndexFunc(image.Str, unicode.IsSpace) >= 0 {
+				return false
+			}
+			if strings.HasPrefix(image.Str, "data:") {
+				header, data, ok := strings.Cut(image.Str[5:], ",")
+				mediaType, _, _ := strings.Cut(header, ";")
+				if !ok || !strings.HasPrefix(
+					strings.ToLower(mediaType), "image/",
+				) || len(mediaType) <= len("image/") || data == "" {
+					return false
+				}
+			} else {
+				u, err := url.Parse(image.Str)
+				if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
+					return false
+				}
+			}
+			if detail.Exists() {
+				if detail.Type != gjson.String {
+					return false
+				}
+				switch detail.Str {
+				case "", "auto", "low", "high", "original":
+				default:
+					return false
+				}
+			}
+		}
+	}
+	return true
 }
 
 func responsesToolOutputHasImage(output gjson.Result) bool {

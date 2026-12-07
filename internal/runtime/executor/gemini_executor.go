@@ -19,6 +19,7 @@ import (
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/runtime/executor/helps"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/signature"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/thinking"
+	"github.com/Pyrokine/CLIProxyAPI/v6/internal/translator/common"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/translator/gemini/interactions"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/util"
 	cliproxyauth "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/auth"
@@ -596,38 +597,35 @@ func checkedGeminiTokenCount(ctx context.Context, cfg *config.Config, body []byt
 }
 
 func geminiFilterReason(payload []byte) string {
-	for _, prefix := range []string{"", "response."} {
-		if reason := strings.TrimSpace(
-			gjson.GetBytes(
-				payload, prefix+"promptFeedback.blockReason",
-			).Str,
-		); reason != "" && reason != "BLOCK_REASON_UNSPECIFIED" {
-			// The enum, not the provider's free-form explanation, is safe for public errors.
-			return "prompt_blocked"
-		}
-		for _, candidate := range gjson.GetBytes(payload, prefix+"candidates").Array() {
-			switch reason := candidate.Get("finishReason").Str; reason {
-			case "SAFETY",
-				"RECITATION",
-				"BLOCKLIST",
-				"PROHIBITED_CONTENT",
-				"SPII",
-				"IMAGE_SAFETY",
-				"IMAGE_PROHIBITED_CONTENT":
-				return reason
+	root := gjson.ParseBytes(payload)
+	for _, prefix := range []string{"response.", ""} {
+		feedback := common.GeminiField(root, gjson.Result.IsObject, prefix+"promptFeedback", prefix+"prompt_feedback")
+		for _, field := range []string{"blockReason", "block_reason"} {
+			if reason := strings.ToUpper(strings.TrimSpace(feedback.Get(field).Str)); reason != "" && reason != "0" && reason != "BLOCK_REASON_UNSPECIFIED" {
+				// The enum, not the provider's free-form explanation, is safe for public errors.
+				return "prompt_blocked"
 			}
+		}
+	}
+	for _, candidate := range common.GeminiField(
+		root, gjson.Result.IsArray, "response.candidates", "candidates",
+	).Array() {
+		switch reason := common.GeminiFinishReason(candidate); reason {
+		case "SAFETY", "RECITATION", "BLOCKLIST", "PROHIBITED_CONTENT", "SPII", "IMAGE_SAFETY", "IMAGE_PROHIBITED_CONTENT":
+			return reason
 		}
 	}
 	return ""
 }
 
 func geminiHasThoughtText(payload []byte) bool {
-	for _, path := range []string{"candidates", "response.candidates"} {
-		for _, candidate := range gjson.GetBytes(payload, path).Array() {
-			for _, part := range candidate.Get("content.parts").Array() {
-				if part.Get("thought").Bool() && strings.TrimSpace(part.Get("text").Str) != "" {
-					return true
-				}
+	root := gjson.ParseBytes(payload)
+	for _, candidate := range common.GeminiField(
+		root, gjson.Result.IsArray, "response.candidates", "candidates",
+	).Array() {
+		for _, part := range candidate.Get("content.parts").Array() {
+			if part.Get("thought").Bool() && strings.TrimSpace(part.Get("text").Str) != "" {
+				return true
 			}
 		}
 	}
@@ -644,29 +642,31 @@ func geminiPromptBlocked() error {
 
 func inspectGeminiOutput(payload []byte) (visible bool, abnormalFinish string) {
 	root := gjson.ParseBytes(payload)
-	for _, path := range []string{"candidates", "response.candidates"} {
-		for _, candidate := range root.Get(path).Array() {
-			switch reason := candidate.Get("finishReason").String(); reason {
-			case "MALFORMED_FUNCTION_CALL", "UNEXPECTED_TOOL_CALL", "MALFORMED_RESPONSE":
-				abnormalFinish = reason
+	for _, candidate := range common.GeminiField(
+		root, gjson.Result.IsArray, "response.candidates", "candidates",
+	).Array() {
+		switch reason := common.GeminiFinishReason(candidate); reason {
+		case "MALFORMED_FUNCTION_CALL", "UNEXPECTED_TOOL_CALL", "MALFORMED_RESPONSE":
+			abnormalFinish = reason
+		}
+		if grounding := common.GeminiField(
+			candidate, gjson.Result.IsObject, "groundingMetadata", "grounding_metadata",
+		); len(common.GeminiField(grounding, gjson.Result.IsArray, "groundingChunks", "grounding_chunks").Array()) > 0 {
+			visible = true
+		}
+		for _, part := range candidate.Get("content.parts").Array() {
+			if part.Get("thought").Bool() {
+				continue
 			}
-			if len(candidate.Get("groundingMetadata.groundingChunks").Array()) > 0 {
-				visible = true
-			}
-			for _, part := range candidate.Get("content.parts").Array() {
-				if part.Get("thought").Bool() {
-					continue
-				}
-				for _, field := range []string{
-					"text", "functionCall.name", "function_call.name", "inlineData.data", "inline_data.data",
-					"fileData.fileUri", "file_data.file_uri", "executableCode.code", "executable_code.code",
-					"codeExecutionResult.outcome", "codeExecutionResult.output", "code_execution_result.outcome",
-					"code_execution_result.output", "audioTranscription.text", "audio_transcription.text",
-				} {
-					if value := part.Get(field); value.Type == gjson.String && strings.TrimSpace(value.String()) != "" {
-						visible = true
-						break
-					}
+			for _, field := range []string{
+				"text", "functionCall.name", "function_call.name", "inlineData.data", "inline_data.data",
+				"fileData.fileUri", "file_data.file_uri", "executableCode.code", "executable_code.code",
+				"codeExecutionResult.outcome", "codeExecutionResult.output", "code_execution_result.outcome",
+				"code_execution_result.output", "audioTranscription.text", "audio_transcription.text",
+			} {
+				if value := part.Get(field); value.Type == gjson.String && strings.TrimSpace(value.String()) != "" {
+					visible = true
+					break
 				}
 			}
 		}

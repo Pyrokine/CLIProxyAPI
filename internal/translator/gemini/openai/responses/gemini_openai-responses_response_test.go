@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	sdktranslator "github.com/Pyrokine/CLIProxyAPI/v6/sdk/translator"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
 )
@@ -2470,6 +2471,243 @@ func TestGeminiResponsesEchoDoesNotCoerceNullOrWrongTypes(t *testing.T) {
 		}
 	}
 	t.Fatal("missing completed event")
+}
+
+func TestRegisteredGeminiResponsesFinishReasonAliases(t *testing.T) {
+	original := []byte(`{"model":"gemini-3-pro","input":[]}`)
+	for _, tc := range []struct {
+		reason, status, detail string
+	}{
+		{`"finishReason":"STOP"`, "completed", ""},
+		{`"finish_reason":"STOP"`, "completed", ""},
+		{`"finishReason":null,"finish_reason":"STOP"`, "completed", ""},
+		{`"finishReason":"STOP","finish_reason":"MAX_TOKENS"`, "completed", ""},
+		{`"finish_reason":"MAX_TOKENS"`, "incomplete", "max_output_tokens"},
+		{`"finishReason":null,"finish_reason":"SAFETY"`, "incomplete", "content_filter"},
+	} {
+		t.Run(
+			tc.reason, func(t *testing.T) {
+				body := []byte(`{"candidates":[{"content":{"parts":[{"text":"answer"}]},` + tc.reason + `}],"usageMetadata":{"promptTokenCount":1,"candidatesTokenCount":1,"totalTokenCount":2}}`)
+				responses := []gjson.Result{
+					gjson.ParseBytes(
+						sdktranslator.TranslateNonStream(
+							t.Context(), sdktranslator.FormatGemini, sdktranslator.FormatOpenAIResponse, "gemini-3-pro",
+							original, nil, body, nil,
+						),
+					),
+				}
+				var state any
+				var terminal gjson.Result
+				terminals := 0
+				for _, input := range [][]byte{body, []byte("[DONE]")} {
+					for _, chunk := range sdktranslator.TranslateStream(
+						t.Context(), sdktranslator.FormatGemini, sdktranslator.FormatOpenAIResponse, "gemini-3-pro",
+						original, nil, input, &state,
+					) {
+						event, data := parseSSEEvent(t, chunk)
+						if event == "response.completed" || event == "response.incomplete" || event == "response.failed" {
+							terminal = data.Get("response")
+							terminals++
+						}
+					}
+				}
+				if terminals != 1 {
+					t.Fatalf("terminal count=%d", terminals)
+				}
+				responses = append(responses, terminal)
+				for i, response := range responses {
+					if response.Get("status").Str != tc.status || response.Get("incomplete_details.reason").Str != tc.detail ||
+						response.Get("output.0.content.0.text").Str != "answer" || response.Get("usage.total_tokens").Int() != 2 {
+						t.Errorf("result %d changed terminal, content, or usage: %s", i, response.Raw)
+					}
+				}
+			},
+		)
+	}
+
+	t.Run(
+		"all candidates finish independently", func(t *testing.T) {
+			first := []byte(`{"candidates":[{"index":0,"finish_reason":"STOP","content":{"parts":[{"text":"first"}]}},{"index":1,"content":{"parts":[{"text":"second"}]}}],"usageMetadata":{"promptTokenCount":1,"candidatesTokenCount":2,"totalTokenCount":3}}`)
+			nonstream := sdktranslator.TranslateNonStream(
+				t.Context(), sdktranslator.FormatGemini, sdktranslator.FormatOpenAIResponse, "gemini-3-pro", original,
+				nil, first, nil,
+			)
+			if gjson.GetBytes(nonstream, "status").Str != "failed" || gjson.GetBytes(
+				nonstream, "error.code",
+			).Str != "provider_finish_reason_missing" {
+				t.Fatalf("unfinished candidate completed: %s", nonstream)
+			}
+			var state any
+			for _, chunk := range sdktranslator.TranslateStream(
+				t.Context(), sdktranslator.FormatGemini, sdktranslator.FormatOpenAIResponse, "gemini-3-pro", original,
+				nil, first, &state,
+			) {
+				if event, _ := parseSSEEvent(
+					t, chunk,
+				); event == "response.completed" || event == "response.incomplete" || event == "response.failed" {
+					t.Fatalf("stream terminated before the second candidate: %s", chunk)
+				}
+			}
+			last := []byte(`{"candidates":[{"index":1,"finishReason":null,"finish_reason":"MAX_TOKENS"}],"usageMetadata":{"promptTokenCount":1,"candidatesTokenCount":2,"totalTokenCount":3}}`)
+			for _, chunk := range sdktranslator.TranslateStream(
+				t.Context(), sdktranslator.FormatGemini, sdktranslator.FormatOpenAIResponse, "gemini-3-pro", original,
+				nil, last, &state,
+			) {
+				if event, data := parseSSEEvent(t, chunk); event == "response.incomplete" {
+					if data.Get("response.incomplete_details.reason").Str != "max_output_tokens" || data.Get("response.output.#").Int() != 2 {
+						t.Fatalf("candidate finish or output changed: %s", chunk)
+					}
+					return
+				}
+			}
+			t.Fatal("missing final candidate terminal")
+		},
+	)
+}
+
+func TestRegisteredGeminiResponsesPartIndexAliases(t *testing.T) {
+	original := []byte(`{"model":"gemini-3-pro","tools":[{"type":"function","name":"lookup","parameters":{"type":"object"}}],"input":[]}`)
+	for _, tc := range []struct {
+		index string
+		want  int
+	}{
+		{`"partIndex":2`, 2},
+		{`"index":2`, 2},
+		{`"partIndex":null,"index":2`, 2},
+		{`"partIndex":0,"index":2`, 0},
+		{`"partIndex":null,"index":0`, 0},
+	} {
+		t.Run(
+			tc.index, func(t *testing.T) {
+				part := `{` + tc.index + `,"function_call":{"name":"lookup","args":{"n":7}}}`
+				body := []byte(`{"candidates":[{"content":{"parts":[` + part + `,` + part + `]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":1,"candidatesTokenCount":1,"totalTokenCount":2}}`)
+				responses := []gjson.Result{
+					gjson.ParseBytes(
+						sdktranslator.TranslateNonStream(
+							t.Context(), sdktranslator.FormatGemini, sdktranslator.FormatOpenAIResponse, "gemini-3-pro",
+							original, nil, body, nil,
+						),
+					),
+				}
+				var state any
+				frame := []byte(`{"candidates":[{"content":{"parts":[` + part + `]}}]}`)
+				for i := 0; i < 2; i++ {
+					sdktranslator.TranslateStream(
+						t.Context(), sdktranslator.FormatGemini, sdktranslator.FormatOpenAIResponse, "gemini-3-pro",
+						original, nil, frame, &state,
+					)
+					if got := state.(*geminiToResponsesState).CurrentPartIndex; got != tc.want {
+						t.Fatalf("part index=%d, want %d", got, tc.want)
+					}
+				}
+				finish := []byte(`{"candidates":[{"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":1,"candidatesTokenCount":1,"totalTokenCount":2}}`)
+				var terminal gjson.Result
+				for _, input := range [][]byte{finish, []byte("[DONE]")} {
+					for _, chunk := range sdktranslator.TranslateStream(
+						t.Context(), sdktranslator.FormatGemini, sdktranslator.FormatOpenAIResponse, "gemini-3-pro",
+						original, nil, input, &state,
+					) {
+						if event, data := parseSSEEvent(
+							t, chunk,
+						); event == "response.completed" || event == "response.incomplete" || event == "response.failed" {
+							terminal = data.Get("response")
+						}
+					}
+				}
+				responses = append(responses, terminal)
+				for i, response := range responses {
+					if response.Get("status").Str != "completed" || response.Get("output.#").Int() != 1 ||
+						response.Get("output.0.type").Str != "function_call" || response.Get("output.0.name").Str != "lookup" ||
+						response.Get("output.0.arguments").Str != `{"n":7}` || response.Get("output.0.call_id").Str == "" {
+						t.Errorf("result %d duplicated or changed the indexed snapshot: %s", i, response.Raw)
+					}
+				}
+			},
+		)
+	}
+}
+
+func TestRegisteredGeminiResponsesToolAliases(t *testing.T) {
+	original := []byte(`{"model":"gemini-3-pro","tools":[{"type":"function","name":"lookup","parameters":{"type":"object"}}]}`)
+	for _, prefix := range []string{
+		`"functionCall":`, `"function_call":`, `"functionCall":null,"function_call":`,
+		`"functionCall":[],"function_call":`,
+	} {
+		t.Run(
+			prefix, func(t *testing.T) {
+				const want = `{"q":"start-end"}`
+				body := []byte(`{"candidates":[{"finishReason":"STOP","content":{"parts":[{` + prefix + `{"id":"wire-id","name":"lookup","args":` + want + `}}]}}]}`)
+				nonstream := sdktranslator.TranslateNonStream(
+					t.Context(), sdktranslator.FormatGemini, sdktranslator.FormatOpenAIResponse, "gemini-3-pro",
+					original, nil, body, nil,
+				)
+				item := gjson.GetBytes(nonstream, "output.0")
+				if item.Get("type").Str != "function_call" || item.Get("name").Str != "lookup" || item.Get("call_id").Str != "wire-id" || item.Get("arguments").Str != want {
+					t.Fatalf("nonstream tool changed: %s", nonstream)
+				}
+				var state any
+				var frames [][]byte
+				for i, call := range []string{
+					`{"id":"wire-id","name":"lookup","partial_args":[{"json_path":"$.q","string_value":"start-","will_continue":true}],"will_continue":true}`,
+					`{"partial_args":[{"json_path":"$.q","string_value":"end"}],"will_continue":false}`,
+				} {
+					finish := ""
+					if i == 1 {
+						finish = `,"finishReason":"STOP"`
+					}
+					body := []byte(`{"responseId":"fixture","candidates":[{"content":{"parts":[{` + prefix + call + `}]}` + finish + `}]}`)
+					frames = append(
+						frames, sdktranslator.TranslateStream(
+							t.Context(), sdktranslator.FormatGemini, sdktranslator.FormatOpenAIResponse, "gemini-3-pro",
+							original, nil, body, &state,
+						)...,
+					)
+					st, ok := state.(*geminiToResponsesState)
+					if !ok {
+						t.Fatalf("unexpected state %T", state)
+					}
+					if err := st.VertexArguments.CheckEnd(); (err == nil) != (i == 1) || st.ResponseTranslationError() != nil {
+						t.Fatalf(
+							"frame %d did not track native arguments: end=%v, translation=%v", i, err,
+							st.ResponseTranslationError(),
+						)
+					}
+				}
+				frames = append(
+					frames, sdktranslator.TranslateStream(
+						t.Context(), sdktranslator.FormatGemini, sdktranslator.FormatOpenAIResponse, "gemini-3-pro",
+						original, nil, []byte("[DONE]"), &state,
+					)...,
+				)
+				var deltas strings.Builder
+				completed, added := 0, 0
+				for _, frame := range frames {
+					event, data := parseSSEEvent(t, frame)
+					switch event {
+					case "response.failed", "response.incomplete":
+						t.Fatalf("unexpected terminal %s: %s", event, data.Raw)
+					case "response.function_call_arguments.delta":
+						deltas.WriteString(data.Get("delta").Str)
+					case "response.output_item.added":
+						if data.Get("item.type").Str == "function_call" {
+							added++
+							if data.Get("item.call_id").Str != "wire-id" || data.Get("item.name").Str != "lookup" {
+								t.Fatalf("stream tool identity changed: %s", data.Raw)
+							}
+						}
+					case "response.completed":
+						completed++
+						if data.Get("response.output.0.arguments").Str != want {
+							t.Fatalf("completed arguments changed: %s", data.Raw)
+						}
+					}
+				}
+				if deltas.String() != want || completed != 1 || added != 1 {
+					t.Fatalf("deltas=%q, completed=%d, added=%d", deltas.String(), completed, added)
+				}
+			},
+		)
+	}
 }
 
 func TestGeminiResponsesDistinctCandidatesDoNotShareCallIDs(t *testing.T) {

@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"testing"
 
+	translatorcommon "github.com/Pyrokine/CLIProxyAPI/v6/internal/translator/common"
 	"github.com/tidwall/gjson"
 	"google.golang.org/protobuf/encoding/protowire"
 )
@@ -100,6 +101,7 @@ func TestConvertGeminiResponseToInteractionsStreamSnakeCaseUsage(t *testing.T) {
 
 func assertInteractionsUsage(t *testing.T, payload []byte, prefix string, want map[string]int64) {
 	t.Helper()
+	payload = translatorcommon.SSEFramePayload(payload)
 	for field, expected := range want {
 		path := prefix + "." + field
 		value := gjson.GetBytes(payload, path)

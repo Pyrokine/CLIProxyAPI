@@ -35,9 +35,9 @@ func IsGeminiThoughtPart(part gjson.Result) bool {
 // function response in either supported field spelling.
 func ContentHasGeminiFunctionResponse(content []byte) bool {
 	hasFunctionResponse := false
-	gjson.GetBytes(content, "parts").ForEach(
+	GeminiField(gjson.ParseBytes(content), gjson.Result.IsArray, "parts").ForEach(
 		func(_, part gjson.Result) bool {
-			if part.Get("functionResponse").Exists() || part.Get("function_response").Exists() {
+			if GeminiFunctionResponse(part).IsObject() {
 				hasFunctionResponse = true
 				return false
 			}

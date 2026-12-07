@@ -22,6 +22,7 @@ import (
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/runtime/executor/helps"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/signature"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/thinking"
+	"github.com/Pyrokine/CLIProxyAPI/v6/internal/translator/common"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/util"
 	cliproxyauth "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/executor"
@@ -117,10 +118,10 @@ func isGeminiStreamTerminalChunk(chunk []byte) bool {
 		case "response.completed", "response.incomplete", "response.done", "message_stop":
 			return true
 		}
-		for _, path := range []string{
-			"choices.0.finish_reason", "response.choices.0.finish_reason",
-			"candidates.0.finishReason", "response.candidates.0.finishReason",
-		} {
+		if common.GeminiTerminalFinish(gjson.ParseBytes(payload)) != "" {
+			return true
+		}
+		for _, path := range []string{"choices.0.finish_reason", "response.choices.0.finish_reason"} {
 			if geminiTerminalFinish(gjson.GetBytes(payload, path)) {
 				return true
 			}

@@ -5,6 +5,7 @@ import (
 	"strconv"
 	"strings"
 
+	translatorcommon "github.com/Pyrokine/CLIProxyAPI/v6/internal/translator/common"
 	"github.com/tidwall/gjson"
 )
 
@@ -25,6 +26,7 @@ func (usage *GeminiUsage) Update(metadata gjson.Result) bool {
 	if usage == nil || !metadata.IsObject() {
 		return false
 	}
+	metadata = translatorcommon.NormalizeGeminiUsage(metadata)
 	usage.Seen = true
 	hasPrompt := updateGeminiTokenCount(metadata.Get("promptTokenCount"), &usage.PromptTokens)
 	hasCandidates := updateGeminiTokenCount(metadata.Get("candidatesTokenCount"), &usage.CandidateTokens)

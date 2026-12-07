@@ -96,7 +96,7 @@ func TestGeminiInteractionsStubPreservesExplicitEmptyToolFields(t *testing.T) {
 	}
 	const result = `{"name":"lookup","call_id":null,"id":"fallback","result":null}`
 	out = GeminiContentFromInteractionsResult(gjson.Parse(result))
-	const wantResult = `{"role":"user","parts":[{"functionResponse":{"name":"lookup","response":null,"id":""}}]}`
+	const wantResult = `{"role":"user","parts":[{"functionResponse":{"name":"lookup","response":{"result":null},"id":""}}]}`
 	if string(out) != wantResult {
 		t.Fatalf("result = %s, want %s", out, wantResult)
 	}

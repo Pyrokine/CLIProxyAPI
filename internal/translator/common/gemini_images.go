@@ -94,17 +94,36 @@ func GeminiChatImage(part gjson.Result, url string, index int) []byte {
 
 // GeminiInteractionsNativePart passes native tool and text parts through and normalizes attachments.
 func GeminiInteractionsNativePart(part gjson.Result) []byte {
-	switch {
-	case part.Get("text").Exists(), part.Get("functionCall").Exists(), part.Get("functionResponse").Exists():
+	if !part.IsObject() {
+		return nil
+	}
+	if response := GeminiFunctionResponse(part); response.IsObject() {
+		out, _ := sjson.DeleteBytes([]byte(part.Raw), "function_response")
+		out, _ = sjson.SetRawBytes(out, "functionResponse", []byte(response.Raw))
+		return SetGeminiFunctionResponseResult(out, "functionResponse.response", response.Get("response"))
+	}
+	if call := GeminiFunctionCall(part); call.IsObject() {
+		out, _ := sjson.DeleteBytes([]byte(part.Raw), "function_call")
+		out, _ = sjson.SetRawBytes(out, "functionCall", []byte(call.Raw))
+		return out
+	}
+	if part.Get("text").Type == gjson.String {
 		return []byte(part.Raw)
-	case part.Get("inlineData").Exists():
-		return GeminiInteractionsInlineDataPart(part.Get("inlineData"))
-	case part.Get("fileData").Exists():
-		return GeminiInteractionsFileDataPart(part.Get("fileData"))
-	case part.Get("inline_data").Exists():
-		return GeminiInteractionsInlineDataPart(part.Get("inline_data"))
-	case part.Get("file_data").Exists():
-		return GeminiInteractionsFileDataPart(part.Get("file_data"))
+	}
+	for _, fields := range [][2]string{{"inlineData", "inline_data"}, {"fileData", "file_data"}} {
+		media := GeminiField(part, gjson.Result.IsObject, fields[:]...)
+		var normalized []byte
+		if fields[0] == "inlineData" {
+			normalized = GeminiInteractionsInlineDataPart(media)
+		} else {
+			normalized = GeminiInteractionsFileDataPart(media)
+		}
+		if len(normalized) == 0 {
+			continue
+		}
+		out, _ := sjson.DeleteBytes([]byte(part.Raw), fields[1])
+		out, _ = sjson.SetRawBytes(out, fields[0], []byte(gjson.GetBytes(normalized, fields[0]).Raw))
+		return out
 	}
 	return nil
 }
@@ -119,7 +138,8 @@ func GeminiInteractionsInlineDataPart(inline gjson.Result) []byte {
 	if mimeType == "" || data == "" {
 		return nil
 	}
-	partJSON := []byte(`{"inlineData":{"mimeType":"","data":""}}`)
+	partJSON, _ := sjson.SetRawBytes([]byte(`{}`), "inlineData", []byte(inline.Raw))
+	partJSON, _ = sjson.DeleteBytes(partJSON, "inlineData.mime_type")
 	partJSON, _ = sjson.SetBytes(partJSON, "inlineData.mimeType", mimeType)
 	partJSON, _ = sjson.SetBytes(partJSON, "inlineData.data", data)
 	return partJSON
@@ -138,7 +158,9 @@ func GeminiInteractionsFileDataPart(fileData gjson.Result) []byte {
 	if mimeType == "" || fileURI == "" {
 		return nil
 	}
-	partJSON := []byte(`{"fileData":{"mimeType":"","fileUri":""}}`)
+	partJSON, _ := sjson.SetRawBytes([]byte(`{}`), "fileData", []byte(fileData.Raw))
+	partJSON, _ = sjson.DeleteBytes(partJSON, "fileData.mime_type")
+	partJSON, _ = sjson.DeleteBytes(partJSON, "fileData.file_uri")
 	partJSON, _ = sjson.SetBytes(partJSON, "fileData.mimeType", mimeType)
 	partJSON, _ = sjson.SetBytes(partJSON, "fileData.fileUri", fileURI)
 	return partJSON

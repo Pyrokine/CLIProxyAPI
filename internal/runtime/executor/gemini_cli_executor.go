@@ -17,6 +17,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Pyrokine/CLIProxyAPI/v6/internal/auth/antigravity"
 	geminiauth "github.com/Pyrokine/CLIProxyAPI/v6/internal/auth/gemini"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/config"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/misc"
@@ -1013,10 +1014,18 @@ func cleanGeminiCLIRequestSchemas(body []byte) []byte {
 	return body
 }
 
+func incompleteGoogleRPC(body []byte) bool {
+	trimmed := bytes.TrimSpace(body)
+	return len(trimmed) > 0 && (trimmed[0] == '{' || trimmed[0] == '[') && !gjson.ValidBytes(trimmed)
+}
+
 func newGeminiStatusErr(statusCode int, body []byte, headers ...http.Header) statusErr {
 	err := statusErr{code: statusCode, msg: string(body)}
 	if len(headers) > 0 {
 		err = err.withUpstreamResponse(headers[0])
+	}
+	if statusCode == http.StatusTooManyRequests && incompleteGoogleRPC(body) {
+		return err.asRequestRejection()
 	}
 	if statusCode == http.StatusTooManyRequests {
 		if retryAfter := parseGeminiStructuredRetryDelay(body); retryAfter != nil {
@@ -1024,7 +1033,7 @@ func newGeminiStatusErr(statusCode int, body []byte, headers ...http.Header) sta
 		} else if err.retryAfter == nil {
 			err.retryAfter = parseGeminiMessageRetryDelay(body)
 		}
-		for _, detail := range gjson.GetBytes(body, "error.details").Array() {
+		for _, detail := range antigravity.RPCError(body).Get("details").Array() {
 			if detail.Get("@type").String() == "type.googleapis.com/google.rpc.ErrorInfo" &&
 				detail.Get("reason").String() == "MODEL_CAPACITY_EXHAUSTED" {
 				err.requestScoped = true
@@ -1051,17 +1060,23 @@ func parseRetryDelay(errorBody []byte) (*time.Duration, error) {
 }
 
 func parseGeminiStructuredRetryDelay(errorBody []byte) *time.Duration {
-	details := gjson.GetBytes(errorBody, "error.details").Array()
-	for _, key := range []struct{ kind, field string }{
-		{"type.googleapis.com/google.rpc.RetryInfo", "retryDelay"},
-		{"type.googleapis.com/google.rpc.ErrorInfo", "metadata.quotaResetDelay"},
+	details := antigravity.RPCError(errorBody).Get("details").Array()
+	for _, key := range []struct{ kind, canonical, alias string }{
+		{"type.googleapis.com/google.rpc.RetryInfo", "retryDelay", "retry_delay"},
+		{"type.googleapis.com/google.rpc.ErrorInfo", "metadata.quotaResetDelay", "metadata.quota_reset_delay"},
 	} {
 		for _, detail := range details {
-			if detail.Get("@type").String() != key.kind {
+			if !detail.IsObject() || detail.Get("@type").Str != key.kind {
 				continue
 			}
-			if delay, err := time.ParseDuration(detail.Get(key.field).String()); err == nil && delay >= 0 {
-				return &delay
+			for _, field := range []string{key.canonical, key.alias} {
+				value := detail.Get(field)
+				if value.Type != gjson.String {
+					continue
+				}
+				if delay, err := time.ParseDuration(strings.TrimSpace(value.Str)); err == nil && delay >= 0 {
+					return &delay
+				}
 			}
 		}
 	}
@@ -1069,7 +1084,7 @@ func parseGeminiStructuredRetryDelay(errorBody []byte) *time.Duration {
 }
 
 func parseGeminiMessageRetryDelay(errorBody []byte) *time.Duration {
-	message := gjson.GetBytes(errorBody, "error.message").String()
+	message := antigravity.RPCError(errorBody).Get("message").Str
 	for _, matches := range geminiRetryDelayPattern.FindAllStringSubmatch(message, -1) {
 		if delay, err := time.ParseDuration(strings.TrimRight(matches[1], ".,;")); err == nil && delay >= 0 {
 			return &delay
