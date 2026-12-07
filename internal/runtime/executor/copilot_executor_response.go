@@ -55,6 +55,13 @@ func (e *CopilotExecutor) Execute(
 	}
 	observeResponseTokenEvent(ctx, body)
 	reporter.observeResponseModel(body)
+	if p.grok != nil {
+		converted, errRestore := p.grok.restore(body)
+		if errRestore != nil {
+			return fail(statusErr{code: http.StatusBadGateway, msg: errRestore.Error()})
+		}
+		body = converted[len(converted)-1]
+	}
 	visible := body
 	if p.upstream != p.downstream {
 		visible, err = copilotVisibleResponse(body, p.upstream)
@@ -63,7 +70,9 @@ func (e *CopilotExecutor) Execute(
 		}
 	}
 	var state any
-	out := p.responses.TranslateNonStream(ctx, p.upstream, p.downstream, req.Model, p.original, p.body, visible, &state)
+	out := p.responses.TranslateNonStream(
+		ctx, p.upstream, p.downstream, req.Model, p.original, p.conversationBody(), visible, &state,
+	)
 	if errTranslate := translator.ResponseTranslationError(&state); errTranslate != nil {
 		return fail(errTranslate)
 	}
@@ -121,7 +130,9 @@ func (e *CopilotExecutor) readCopilotStream(
 		_ = sendStreamChunk(ctx, out, cliproxyexecutor.StreamChunk{Err: cause})
 	}
 	translate := func(frame []byte) bool {
-		chunks := p.responses.TranslateStream(ctx, p.upstream, p.downstream, model, p.original, p.body, frame, &state)
+		chunks := p.responses.TranslateStream(
+			ctx, p.upstream, p.downstream, model, p.original, p.conversationBody(), frame, &state,
+		)
 		if errTranslate := translator.ResponseTranslationError(&state); errTranslate != nil {
 			fail(errTranslate)
 			return false
@@ -187,23 +198,38 @@ func (e *CopilotExecutor) readCopilotStream(
 					return
 				}
 			}
-			capture.observe(p, data, root)
 		}
 		terminal = terminal || done
-		input := frame
-		if p.upstream != p.downstream {
-			if !done {
-				visible, err := copilotVisibleResponse(data, p.upstream)
-				if err != nil {
-					fail(err)
-					return
-				}
-				data = visible
+		payloads := [][]byte{data}
+		if !done && p.grok != nil {
+			var errRestore error
+			payloads, errRestore = p.grok.restore(data)
+			if errRestore != nil {
+				fail(statusErr{code: http.StatusBadGateway, msg: errRestore.Error()})
+				return
 			}
-			input = encodeSSEDataFrame(data)
 		}
-		if !translate(input) {
-			return
+		for _, payload := range payloads {
+			if !done {
+				capture.observe(p, payload, gjson.ParseBytes(payload))
+			}
+			input := frame
+			if p.upstream != p.downstream {
+				if !done {
+					visible, err := copilotVisibleResponse(payload, p.upstream)
+					if err != nil {
+						fail(err)
+						return
+					}
+					payload = visible
+				}
+				input = encodeSSEDataFrame(payload)
+			} else if p.grok != nil {
+				input = copilotGrokSSEFrame(payload)
+			}
+			if !translate(input) {
+				return
+			}
 		}
 		if terminal {
 			break

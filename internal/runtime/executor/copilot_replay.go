@@ -35,14 +35,17 @@ type copilotReplayCache struct {
 }
 
 type copilotReplayTurn struct {
-	responseID  string
-	started     time.Time
-	prefix      [32]byte
-	prefixLen   int
-	visible     [32]byte
-	visibleLen  int
-	items       []json.RawMessage
-	storedItems []copilotStoredItem
+	responseID          string
+	started             time.Time
+	prefix              [32]byte
+	prefixLen           int
+	visible             [32]byte
+	visibleLen          int
+	items               []json.RawMessage
+	storedItems         []copilotStoredItem
+	grokReasoning       map[string]json.RawMessage
+	grokReasoningExpiry map[string]time.Time
+	grokAmbiguous       map[string]bool
 }
 
 type copilotStoredItem struct {
@@ -51,7 +54,7 @@ type copilotStoredItem struct {
 }
 
 func (t copilotReplayTurn) empty() bool {
-	return t.responseID == "" && len(t.items) == 0 && len(t.storedItems) == 0
+	return t.responseID == "" && len(t.items) == 0 && len(t.storedItems) == 0 && len(t.grokReasoning) == 0 && len(t.grokAmbiguous) == 0
 }
 
 func (p copilotPrepared) storesNativeResponse() bool {
@@ -132,6 +135,45 @@ func (c *copilotReplayCache) save(key [32]byte, entry copilotReplayTurn) {
 			}
 		}
 		entry.storedItems = refs
+	}
+	if len(current.grokReasoning) > 0 || len(current.grokAmbiguous) > 0 {
+		if entry.grokReasoning == nil {
+			entry.grokReasoning = make(map[string]json.RawMessage)
+		}
+		if entry.grokReasoningExpiry == nil {
+			entry.grokReasoningExpiry = make(map[string]time.Time)
+		}
+		if entry.grokAmbiguous == nil {
+			entry.grokAmbiguous = make(map[string]bool)
+		}
+		budget := copilotReplaySize
+		for cipher, item := range entry.grokReasoning {
+			budget -= len(cipher) + len(item)
+		}
+		for cipher, expires := range current.grokReasoningExpiry {
+			if !now.Before(expires) {
+				continue
+			}
+			prior := current.grokReasoning[cipher]
+			if next, exists := entry.grokReasoning[cipher]; exists {
+				if current.grokAmbiguous[cipher] || !bytes.Equal(next, prior) {
+					delete(entry.grokReasoning, cipher)
+					entry.grokAmbiguous[cipher] = true
+				}
+				entry.grokReasoningExpiry[cipher] = expires
+				continue
+			}
+			if len(entry.grokReasoning)+len(entry.grokAmbiguous) >= copilotStoredItemCapacity || len(cipher)+len(prior) > budget {
+				continue
+			}
+			if current.grokAmbiguous[cipher] {
+				entry.grokAmbiguous[cipher] = true
+			} else {
+				entry.grokReasoning[cipher] = prior
+			}
+			entry.grokReasoningExpiry[cipher] = expires
+			budget -= len(cipher) + len(prior)
+		}
 	}
 	if c.entries == nil {
 		c.entries = make(map[[32]byte]copilotReplayTurn)
@@ -375,6 +417,16 @@ func buildCopilotReplayTurn(p copilotPrepared, response []byte) copilotReplayTur
 		return turn
 	}
 	root := gjson.ParseBytes(response)
+	if p.route.Grok {
+		turn.grokReasoning, turn.grokAmbiguous = copilotGrokReasoningEntries(p.grok, response)
+		turn.grokReasoningExpiry = make(map[string]time.Time, len(turn.grokReasoning)+len(turn.grokAmbiguous))
+		for cipher := range turn.grokAmbiguous {
+			turn.grokReasoningExpiry[cipher] = p.started.Add(copilotReplayTTL)
+		}
+		for cipher := range turn.grokReasoning {
+			turn.grokReasoningExpiry[cipher] = p.started.Add(copilotReplayTTL)
+		}
+	}
 	var assistant []gjson.Result
 	switch p.upstream {
 	case translator.FormatOpenAIResponse:
@@ -409,7 +461,11 @@ func buildCopilotReplayTurn(p copilotPrepared, response []byte) copilotReplayTur
 	if err != nil || len(visible) == 0 {
 		return turn
 	}
-	input, err := copilotVisibleItems(gjson.GetBytes(p.body, copilotConversationField(p.upstream)).Array(), p.upstream)
+	input, err := copilotVisibleItems(
+		gjson.GetBytes(
+			p.conversationBody(), copilotConversationField(p.upstream),
+		).Array(), p.upstream,
+	)
 	if err != nil {
 		return turn
 	}
@@ -442,7 +498,7 @@ func buildCopilotReplayTurn(p copilotPrepared, response []byte) copilotReplayTur
 		turn.items = nil
 		return turn
 	}
-	turn.prefix, turn.prefixLen = copilotReplayPrefix(p.body, p.upstream, input), len(input)
+	turn.prefix, turn.prefixLen = copilotReplayPrefix(p.conversationBody(), p.upstream, input), len(input)
 	turn.visible, turn.visibleLen = copilotCanonicalDigest(visible, p.upstream), len(visible)
 	return turn
 }

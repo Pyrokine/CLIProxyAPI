@@ -56,6 +56,10 @@ func normalizeCopilotPayload(
 		}
 	case translator.FormatOpenAIResponse:
 		if from != to {
+			if tier := gjson.GetBytes(body, "service_tier"); tier.Type == gjson.String &&
+				strings.EqualFold(strings.TrimSpace(tier.String()), "ultrafast") {
+				body, err = sjson.DeleteBytes(body, "service_tier")
+			}
 			for _, path := range []string{"temperature", "top_p", "max_output_tokens", "store", "parallel_tool_calls"} {
 				if value := gjson.GetBytes(source, path); value.Exists() {
 					set(path, value.Value())

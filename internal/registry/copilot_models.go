@@ -15,6 +15,7 @@ type CopilotRoute struct {
 	Binding           [32]byte
 	ExpiresAt         time.Time
 	NoTools           bool
+	Grok              bool
 	Adaptive          string
 	DefaultEffort     string
 	DefaultBudget     int
@@ -72,6 +73,7 @@ var copilotProfiles = func() map[string]copilotModelProfile {
 	)
 	responses.DefaultVerbosity = ""
 	add(responses, "low medium high", "mai-code-1.1-flash")
+	responses.Grok = true
 	add(responses, "low medium high xhigh", "grok-4.6")
 	responses.DefaultEffort = "high"
 	add(responses, "low medium high xhigh", "grok-4.7")

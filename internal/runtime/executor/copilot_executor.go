@@ -178,6 +178,8 @@ type copilotPrepared struct {
 	responses  *translator.Registry
 	original   []byte
 	body       []byte
+	replayBody []byte
+	grok       *copilotGrok
 	replayKey  [32]byte
 	started    time.Time
 }
@@ -289,6 +291,7 @@ func (e *CopilotExecutor) prepare(
 			return copilotPrepared{}, err
 		}
 	}
+	beforePrivate := bytes.Clone(body)
 	body, err = stripCopilotPrivate(body, to)
 	if err != nil {
 		return copilotPrepared{}, err
@@ -331,7 +334,27 @@ func (e *CopilotExecutor) prepare(
 			return copilotPrepared{}, err
 		}
 	}
+	if route.Grok {
+		if !countOnly && !touched[conversationField] && !touched["system"] && !touched["instructions"] {
+			p.body, err = copilotGrokReasoning(p.body, beforePrivate, turn)
+			if err != nil {
+				return copilotPrepared{}, err
+			}
+		}
+		p.replayBody = bytes.Clone(p.body)
+		p.body, p.grok, err = prepareCopilotGrok(p.body)
+		if err != nil {
+			return copilotPrepared{}, err
+		}
+	}
 	return p, nil
+}
+
+func (p copilotPrepared) conversationBody() []byte {
+	if p.replayBody != nil {
+		return p.replayBody
+	}
+	return p.body
 }
 
 func copilotJSONObject(body []byte) bool {
