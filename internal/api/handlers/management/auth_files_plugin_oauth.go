@@ -14,6 +14,7 @@ import (
 
 	authfile "github.com/Pyrokine/CLIProxyAPI/v6/internal/auth"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/pluginhost"
+	"github.com/Pyrokine/CLIProxyAPI/v6/internal/store"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/util"
 	coreauth "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/auth"
 	"github.com/Pyrokine/CLIProxyAPI/v6/sdk/pluginapi"
@@ -301,7 +302,11 @@ func (h *Handler) pollPluginOAuthSession(
 			}
 		}
 		if errSave := h.saveClaimedPluginLoginRecords(saveCtx, session.AuthDir, records); errSave != nil {
-			sessions.setError(state, "Failed to save authentication tokens", session.CreatedAt)
+			message := "Failed to save authentication tokens"
+			if errors.Is(errSave, errPluginLoginCleanup) {
+				message = "Credentials saved; legacy credential cleanup did not complete"
+			}
+			sessions.setError(state, message, session.CreatedAt)
 			log.WithError(oauthErrorForDiagnostics(ctx, errSave)).WithField(
 				"provider", session.Provider,
 			).Error("failed to save plugin OAuth credentials")
@@ -382,6 +387,7 @@ type pluginLoginTargetSnapshot struct {
 	runtimeAfter []*coreauth.Auth
 	written      *coreauth.Auth
 	version      *coreauth.PersistedVersion
+	legacy       *pluginLoginTargetSnapshot
 }
 
 type pluginLoginPersistedStorage []byte
@@ -403,6 +409,7 @@ func (h *Handler) saveClaimedPluginLoginRecords(
 	if len(records) == 0 {
 		return fmt.Errorf("plugin OAuth returned no auth records")
 	}
+	ctx, cleanupLegacyFiles := coreauth.DeferAuthFileCleanup(coreauth.WithAuthCreationIntent(ctx))
 	snapshots := make([]pluginLoginTargetSnapshot, 0, len(records))
 	seenPaths := make(map[string]struct{}, len(records))
 	for index, record := range records {
@@ -418,6 +425,20 @@ func (h *Handler) saveClaimedPluginLoginRecords(
 		snapshot, errSnapshot := h.capturePluginLoginTarget(path)
 		if errSnapshot != nil {
 			return fmt.Errorf("capture plugin OAuth auth record %d: %w", index, errSnapshot)
+		}
+		if _, atomicMigration := h.tokenStoreSnapshot().(*store.GitTokenStore); atomicMigration {
+			migration, err := coreauth.PrepareAuthFileMigration(record, path, authDir, record.FileName)
+			if err != nil {
+				return err
+			}
+			if migration != nil {
+				legacy, err := h.capturePluginLoginTarget(migration.Version.Path)
+				if err != nil {
+					return err
+				}
+				legacy.version = &migration.Version
+				snapshot.legacy = &legacy
+			}
 		}
 		snapshots = append(snapshots, snapshot)
 	}
@@ -436,8 +457,13 @@ func (h *Handler) saveClaimedPluginLoginRecords(
 			return errors.Join(errSave, errVersion, errRollback)
 		}
 	}
+	if err := cleanupLegacyFiles(ctx); err != nil {
+		return errors.Join(errPluginLoginCleanup, err)
+	}
 	return nil
 }
+
+var errPluginLoginCleanup = errors.New("credentials saved; legacy credential cleanup failed")
 
 func preparePluginLoginRecordPath(authDir string, record *coreauth.Auth) (string, error) {
 	if record == nil {
@@ -447,9 +473,12 @@ func preparePluginLoginRecordPath(authDir string, record *coreauth.Auth) (string
 	if authDir == "" {
 		return "", fmt.Errorf("auth directory not configured")
 	}
-	fileName := strings.TrimSpace(record.FileName)
+	if errName := coreauth.NormalizePluginPersistFileName(authDir, record); errName != nil {
+		return "", errName
+	}
+	fileName := coreauth.EnsureAuthJSONFileName(record.FileName)
 	if fileName == "" {
-		fileName = strings.TrimSpace(record.ID)
+		fileName = coreauth.EnsureAuthJSONFileName(record.ID)
 	}
 	if fileName == "" || fileName == "." || strings.ContainsAny(fileName, "/\\") || strings.Contains(fileName, "..") {
 		return "", fmt.Errorf("invalid auth file name")
@@ -467,7 +496,7 @@ func preparePluginLoginRecordPath(authDir string, record *coreauth.Auth) (string
 
 func (h *Handler) capturePluginLoginTarget(path string) (pluginLoginTargetSnapshot, error) {
 	snapshot := pluginLoginTargetSnapshot{path: path}
-	persisted, errRead := os.ReadFile(path)
+	persisted, errRead := authfile.ReadTokenFile(path)
 	switch {
 	case errRead == nil:
 		snapshot.existed = true
@@ -561,7 +590,7 @@ func (h *Handler) rollbackPluginLoginTargets(
 			if snapshot.existed {
 				errRestore = h.restorePluginLoginPersisted(ctx, authDir, snapshot)
 			} else {
-				errRestore = h.deleteTokenRecord(context.WithoutCancel(ctx), snapshot.path)
+				errRestore = h.deleteTokenRecord(context.WithoutCancel(ctx), snapshot.path, *snapshot.version)
 			}
 			if errRestore != nil {
 				return nil, errors.Join(errRestore, captured.Rollback())
@@ -602,6 +631,24 @@ func (h *Handler) rollbackPluginLoginTargets(
 				rollbackError, fmt.Errorf("rollback %s: %w", filepath.Base(snapshot.path), errRestore),
 			)
 			continue
+		}
+		if legacy := snapshot.legacy; legacy != nil {
+			lockedCtx, unlock, errLock := authfile.LockTokenFileMutation(context.WithoutCancel(ctx), legacy.path)
+			if errLock != nil {
+				rollbackError = errors.Join(rollbackError, errLock)
+			} else {
+				current, errRead := coreauth.ReadPersistedVersion(legacy.path)
+				if errors.Is(errRead, os.ErrNotExist) {
+					rollbackError = errors.Join(
+						rollbackError, h.restorePluginLoginPersisted(lockedCtx, authDir, *legacy),
+					)
+				} else if errRead != nil {
+					rollbackError = errors.Join(rollbackError, errRead)
+				} else if current.SHA256 != legacy.version.SHA256 {
+					rollbackError = errors.Join(rollbackError, coreauth.ErrAuthGenerationConflict)
+				}
+				unlock()
+			}
 		}
 		rollbackError = errors.Join(rollbackError, h.restorePluginLoginRuntime(runtimeCtx, snapshot))
 		if restored != nil {

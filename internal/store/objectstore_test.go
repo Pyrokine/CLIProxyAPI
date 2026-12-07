@@ -219,89 +219,108 @@ func TestObjectTokenStoreSameLocalContentStillChecksRemote(t *testing.T) {
 }
 
 func TestObjectTokenStoreDeleteIfVersionPublishesConditionalTombstone(t *testing.T) {
-	authRaw := []byte(`{"type":"codex","token":"old"}`)
-	var tombstoneRaw []byte
-	var path string
-	var deletionStarted atomic.Bool
-	var localMissingAtRemote atomic.Bool
-	store := newObjectStoreForTest(
-		t, http.HandlerFunc(
-			func(w http.ResponseWriter, r *http.Request) {
-				if deletionStarted.Load() {
-					_, errStat := os.Stat(path)
-					localMissingAtRemote.Store(errors.Is(errStat, os.ErrNotExist))
+	for _, capturedMirror := range []bool{false, true} {
+		t.Run(
+			fmt.Sprint(capturedMirror), func(t *testing.T) {
+				authRaw := []byte(`{"type":"codex","token":"old"}`)
+				var tombstoneRaw []byte
+				var path string
+				var deletionStarted atomic.Bool
+				var localMissingAtRemote atomic.Bool
+				store := newObjectStoreForTest(
+					t, http.HandlerFunc(
+						func(w http.ResponseWriter, r *http.Request) {
+							if deletionStarted.Load() {
+								_, errStat := os.Stat(path)
+								localMissingAtRemote.Store(errors.Is(errStat, os.ErrNotExist))
+							}
+							if writeObjectStoreLocation(w, r) {
+								return
+							}
+							switch {
+							case r.Method == http.MethodGet && r.URL.Query().Has("versioning"):
+								w.Header().Set("Content-Type", "application/xml")
+								//goland:noinspection HttpUrlsUsage
+								_, _ = io.WriteString(
+									w,
+									`<VersioningConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01`+
+										`/"><Status>Enabled</Status></VersioningConfiguration>`,
+								)
+							case r.Method == http.MethodHead:
+								w.Header().Set("ETag", `"credential-etag"`)
+								w.Header().Set("Last-Modified", time.Now().UTC().Format(http.TimeFormat))
+								w.Header().Set("X-Amz-Version-Id", "version-1")
+								w.Header().Set("Content-Length", fmt.Sprint(len(authRaw)))
+								w.WriteHeader(http.StatusOK)
+							case r.Method == http.MethodGet && r.URL.Query().Get("versionId") == "version-1":
+								w.Header().Set("Content-Type", "application/json")
+								w.Header().Set("ETag", `"credential-etag"`)
+								w.Header().Set("Last-Modified", time.Now().UTC().Format(http.TimeFormat))
+								w.Header().Set("X-Amz-Version-Id", "version-1")
+								w.Header().Set("Content-Length", fmt.Sprint(len(authRaw)))
+								_, _ = w.Write(authRaw)
+							case r.Method == http.MethodPut:
+								if got := r.Header.Get("If-Match"); got != `"credential-etag"` {
+									http.Error(w, "missing conditional ETag", http.StatusPreconditionFailed)
+									return
+								}
+								tombstoneRaw, _ = io.ReadAll(r.Body)
+								w.Header().Set("ETag", `"tombstone-etag"`)
+								w.Header().Set("X-Amz-Version-Id", "version-2")
+								w.WriteHeader(http.StatusOK)
+							case r.Method == http.MethodDelete && r.URL.Query().Get("versionId") == "version-1":
+								w.WriteHeader(http.StatusNoContent)
+							default:
+								http.Error(w, "unexpected request", http.StatusBadRequest)
+							}
+						},
+					),
+				)
+				path = filepath.Join(store.AuthDir(), "versioned.json")
+				if errWrite := os.WriteFile(path, authRaw, 0o600); errWrite != nil {
+					t.Fatalf("write mirrored auth: %v", errWrite)
 				}
-				if writeObjectStoreLocation(w, r) {
-					return
+				version, errVersion := cliproxyauth.ReadPersistedVersion(path)
+				if errVersion != nil {
+					t.Fatalf("ReadPersistedVersion() error = %v", errVersion)
 				}
-				switch {
-				case r.Method == http.MethodGet && r.URL.Query().Has("versioning"):
-					w.Header().Set("Content-Type", "application/xml")
-					//goland:noinspection HttpUrlsUsage
-					_, _ = io.WriteString(
-						w,
-						`<VersioningConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01`+
-							`/"><Status>Enabled</Status></VersioningConfiguration>`,
-					)
-				case r.Method == http.MethodHead:
-					w.Header().Set("ETag", `"credential-etag"`)
-					w.Header().Set("Last-Modified", time.Now().UTC().Format(http.TimeFormat))
-					w.Header().Set("X-Amz-Version-Id", "version-1")
-					w.Header().Set("Content-Length", fmt.Sprint(len(authRaw)))
-					w.WriteHeader(http.StatusOK)
-				case r.Method == http.MethodGet && r.URL.Query().Get("versionId") == "version-1":
-					w.Header().Set("Content-Type", "application/json")
-					w.Header().Set("ETag", `"credential-etag"`)
-					w.Header().Set("Last-Modified", time.Now().UTC().Format(http.TimeFormat))
-					w.Header().Set("X-Amz-Version-Id", "version-1")
-					w.Header().Set("Content-Length", fmt.Sprint(len(authRaw)))
-					_, _ = w.Write(authRaw)
-				case r.Method == http.MethodPut:
-					if got := r.Header.Get("If-Match"); got != `"credential-etag"` {
-						http.Error(w, "missing conditional ETag", http.StatusPreconditionFailed)
-						return
+				if capturedMirror {
+					captured, matched, err := cliproxyauth.CaptureFileIfVersion(path, version)
+					if err != nil || !matched {
+						t.Fatalf("capture plugin rollback mirror = %v, %v", matched, err)
 					}
-					tombstoneRaw, _ = io.ReadAll(r.Body)
-					w.Header().Set("ETag", `"tombstone-etag"`)
-					w.Header().Set("X-Amz-Version-Id", "version-2")
-					w.WriteHeader(http.StatusOK)
-				case r.Method == http.MethodDelete && r.URL.Query().Get("versionId") == "version-1":
-					w.WriteHeader(http.StatusNoContent)
-				default:
-					http.Error(w, "unexpected request", http.StatusBadRequest)
+					t.Cleanup(
+						func() {
+							if err := captured.Commit(); err != nil {
+								t.Error(err)
+							}
+						},
+					)
+				}
+				deletionStarted.Store(true)
+				deleted, errDelete := store.DeleteIfVersion(context.Background(), path, version)
+				if errDelete != nil || !deleted {
+					t.Fatalf("DeleteIfVersion() = (%t, %v), want deleted", deleted, errDelete)
+				}
+				tombstoneStart := bytes.IndexByte(tombstoneRaw, '{')
+				tombstoneEnd := bytes.LastIndexByte(tombstoneRaw, '}')
+				if tombstoneStart < 0 || tombstoneEnd < tombstoneStart {
+					t.Fatalf("conditional tombstone request body is not JSON: %q", tombstoneRaw)
+				}
+				tombstone, ok := parseObjectStoreAuthTombstone(tombstoneRaw[tombstoneStart : tombstoneEnd+1])
+				if !ok || tombstone.DeletedVersionID != "version-1" || tombstone.DeletedSHA256 != fmt.Sprintf(
+					"%x", version.SHA256,
+				) {
+					t.Fatalf("published tombstone = %#v, raw=%s", tombstone, tombstoneRaw)
+				}
+				if !localMissingAtRemote.Load() {
+					t.Fatal("remote mutation started before the expected local version was captured")
+				}
+				if _, errStat := os.Stat(path); !os.IsNotExist(errStat) {
+					t.Fatalf("mirrored credential remains after deletion: %v", errStat)
 				}
 			},
-		),
-	)
-	path = filepath.Join(store.AuthDir(), "versioned.json")
-	if errWrite := os.WriteFile(path, authRaw, 0o600); errWrite != nil {
-		t.Fatalf("write mirrored auth: %v", errWrite)
-	}
-	version, errVersion := cliproxyauth.ReadPersistedVersion(path)
-	if errVersion != nil {
-		t.Fatalf("ReadPersistedVersion() error = %v", errVersion)
-	}
-	deletionStarted.Store(true)
-	deleted, errDelete := store.DeleteIfVersion(context.Background(), path, version)
-	if errDelete != nil || !deleted {
-		t.Fatalf("DeleteIfVersion() = (%t, %v), want deleted", deleted, errDelete)
-	}
-	tombstoneStart := bytes.IndexByte(tombstoneRaw, '{')
-	tombstoneEnd := bytes.LastIndexByte(tombstoneRaw, '}')
-	if tombstoneStart < 0 || tombstoneEnd < tombstoneStart {
-		t.Fatalf("conditional tombstone request body is not JSON: %q", tombstoneRaw)
-	}
-	tombstone, ok := parseObjectStoreAuthTombstone(tombstoneRaw[tombstoneStart : tombstoneEnd+1])
-	if !ok || tombstone.DeletedVersionID != "version-1" || tombstone.DeletedSHA256 != fmt.Sprintf(
-		"%x", version.SHA256,
-	) {
-		t.Fatalf("published tombstone = %#v, raw=%s", tombstone, tombstoneRaw)
-	}
-	if !localMissingAtRemote.Load() {
-		t.Fatal("remote mutation started before the expected local version was captured")
-	}
-	if _, errStat := os.Stat(path); !os.IsNotExist(errStat) {
-		t.Fatalf("mirrored credential remains after deletion: %v", errStat)
+		)
 	}
 }
 

@@ -321,6 +321,15 @@ func (s *PostgresStore) SetBaseDir(_ string) {}
 
 // Save persists authentication metadata to disk and PostgreSQL.
 func (s *PostgresStore) Save(ctx context.Context, auth *cliproxyauth.Auth) (savedPath string, err error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	var migration *cliproxyauth.AuthFileMigration
+	defer func() {
+		if err == nil && savedPath != "" && migration != nil {
+			err = cliproxyauth.FinishAuthFileMigration(ctx, s, migration)
+		}
+	}()
 	if auth == nil {
 		return "", fmt.Errorf("postgres store: auth is nil")
 	}
@@ -342,7 +351,11 @@ func (s *PostgresStore) Save(ctx context.Context, auth *cliproxyauth.Auth) (save
 		return "", err
 	}
 
-	if auth.Disabled && !cliproxyauth.HasAuthCreationIntent(ctx) {
+	migration, err = s.prepareAuthFileMigration(ctx, auth, path, auth.FileName)
+	if err != nil {
+		return "", err
+	}
+	if auth.Disabled && !cliproxyauth.HasAuthCreationIntent(ctx) && migration == nil {
 		if _, errStat := os.Stat(path); errors.Is(errStat, fs.ErrNotExist) {
 			return "", nil
 		} else if errStat != nil {
@@ -416,9 +429,7 @@ func (s *PostgresStore) Save(ctx context.Context, auth *cliproxyauth.Auth) (save
 		auth.Attributes = make(map[string]string)
 	}
 	auth.Attributes["path"] = path
-	if strings.TrimSpace(auth.FileName) == "" {
-		auth.FileName = auth.ID
-	}
+	auth.FileName = cliproxyauth.ResolvePersistedAuthFileName(path, s.authDir)
 
 	relID, err := s.relativeAuthID(path)
 	if err != nil {
@@ -467,9 +478,9 @@ func (s *PostgresStore) List(ctx context.Context) ([]*cliproxyauth.Auth, error) 
 			log.WithError(errPath).Warnf("postgres store: skipping auth %s outside spool", id)
 			continue
 		}
-		metadata := make(map[string]any)
-		if err = json.Unmarshal([]byte(payload), &metadata); err != nil {
-			log.WithError(err).Warnf("postgres store: skipping auth %s with invalid json", id)
+		metadata, errDecode := cliproxyauth.DecodeCredentialMetadata([]byte(payload))
+		if errDecode != nil {
+			log.WithError(errDecode).Warnf("postgres store: skipping auth %s with invalid json", id)
 			continue
 		}
 		cliproxyauth.NormalizeCredentialMetadata(metadata)
@@ -559,8 +570,8 @@ func (s *PostgresStore) DeleteIfVersion(
 	if id == "" {
 		return false, fmt.Errorf("postgres store: id is empty")
 	}
-	path, err := s.resolveDeletePath(id)
-	if err != nil {
+	path, err := cliproxyauth.VersionedAuthDeletePath(id, s.authDir, version)
+	if err != nil || path == "" {
 		return false, err
 	}
 	s.mu.Lock()
@@ -630,13 +641,30 @@ func (s *PostgresStore) Delete(ctx context.Context, id string) error {
 	if id == "" {
 		return fmt.Errorf("postgres store: id is empty")
 	}
-	path, err := s.resolveDeletePath(id)
+	exact, fallback, err := cliproxyauth.ResolveDeleteAuthPath(id, s.authDir)
 	if err != nil {
 		return err
 	}
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	path := exact
+	if _, errStat := os.Lstat(exact); errors.Is(errStat, fs.ErrNotExist) && fallback != "" {
+		relative, errRel := s.relativeAuthID(exact)
+		if errRel != nil {
+			return errRel
+		}
+		count, errDelete := s.deleteAuthRecordAffected(ctx, relative)
+		if errDelete != nil {
+			return errors.Join(cliproxyauth.ErrAuthDurableStateUncertain, errDelete)
+		}
+		if count > 0 {
+			return nil
+		}
+		path = fallback
+	} else if errStat != nil && !errors.Is(errStat, fs.ErrNotExist) {
+		return errStat
+	}
 
 	fileSnapshot, errSnapshot := captureFileMutationSnapshot(path)
 	if errSnapshot != nil {
@@ -840,11 +868,21 @@ func (s *PostgresStore) persistAuth(ctx context.Context, relID string, data []by
 }
 
 func (s *PostgresStore) deleteAuthRecord(ctx context.Context, relID string) error {
+	_, err := s.deleteAuthRecordAffected(ctx, relID)
+	return err
+}
+
+func (s *PostgresStore) deleteAuthRecordAffected(ctx context.Context, relID string) (int64, error) {
 	query := fmt.Sprintf("DELETE FROM %s WHERE id = $1", s.fullTableName(s.cfg.AuthTable))
-	if _, err := s.db.ExecContext(ctx, query, relID); err != nil {
-		return fmt.Errorf("postgres store: delete auth record: %w", err)
+	result, err := s.db.ExecContext(ctx, query, relID)
+	if err != nil {
+		return 0, fmt.Errorf("postgres store: delete auth record: %w", err)
 	}
-	return nil
+	count, err := result.RowsAffected()
+	if err != nil {
+		return 0, fmt.Errorf("postgres store: confirm auth deletion: %w", err)
+	}
+	return count, nil
 }
 
 func (s *PostgresStore) persistConfig(ctx context.Context, content string, previous *string) error {
@@ -877,35 +915,82 @@ func (s *PostgresStore) persistConfig(ctx context.Context, content string, previ
 	return nil
 }
 
+func (s *PostgresStore) prepareAuthFileMigration(
+	ctx context.Context, record *cliproxyauth.Auth, path, originalName string,
+) (*cliproxyauth.AuthFileMigration, error) {
+	migration, err := cliproxyauth.PrepareAuthFileMigration(record, path, s.authDir, originalName)
+	if err != nil || migration != nil {
+		return migration, err
+	}
+	for _, legacyPath := range cliproxyauth.LegacyAuthFileCandidatePaths(record, path, s.authDir, originalName) {
+		if _, errStat := os.Lstat(legacyPath); errStat == nil {
+			continue
+		} else if !errors.Is(errStat, fs.ErrNotExist) {
+			return nil, errStat
+		}
+		relative, errRel := s.relativeAuthID(legacyPath)
+		if errRel != nil {
+			return nil, errRel
+		}
+		var payload string
+		query := fmt.Sprintf("SELECT content FROM %s WHERE id = $1", s.fullTableName(s.cfg.AuthTable))
+		if errQuery := s.db.QueryRowContext(ctx, query, relative).Scan(&payload); errors.Is(errQuery, sql.ErrNoRows) {
+			continue
+		} else if errQuery != nil {
+			return nil, fmt.Errorf("postgres store: read legacy credential: %w", errQuery)
+		}
+		metadata, errDecode := cliproxyauth.DecodeCredentialMetadata([]byte(payload))
+		if errDecode != nil {
+			return nil, errDecode
+		}
+		matches, errMatch := cliproxyauth.AuthFileIdentityMatches(record, metadata, true)
+		if errMatch != nil {
+			return nil, errMatch
+		}
+		if !matches {
+			continue
+		}
+		if migration != nil {
+			return nil, fmt.Errorf("postgres store: multiple legacy credentials match the provider and account")
+		}
+		digest, errDigest := cliproxyauth.DigestPersistedJSON([]byte(payload))
+		if errDigest != nil {
+			return nil, errDigest
+		}
+		migration = &cliproxyauth.AuthFileMigration{
+			Version: cliproxyauth.PersistedVersion{Path: legacyPath, SHA256: digest}, Metadata: metadata,
+		}
+	}
+	if migration != nil {
+		if errMerge := migration.MergeMetadata(record, path); errMerge != nil {
+			return nil, errMerge
+		}
+	}
+	return migration, nil
+}
+
 func (s *PostgresStore) resolveAuthPath(auth *cliproxyauth.Auth) (string, error) {
 	if auth == nil {
 		return "", fmt.Errorf("postgres store: auth is nil")
 	}
-	if auth.Attributes != nil {
-		if p := strings.TrimSpace(auth.Attributes["path"]); p != "" {
-			return p, nil
-		}
+	if path := strings.TrimSpace(auth.Attributes["path"]); path != "" {
+		return path, nil
 	}
-	if fileName := strings.TrimSpace(auth.FileName); fileName != "" {
-		if filepath.IsAbs(fileName) {
-			return fileName, nil
-		}
-		return filepath.Join(s.authDir, fileName), nil
+	name := auth.FileName
+	if strings.TrimSpace(name) == "" {
+		name = auth.ID
 	}
-	if auth.ID == "" {
+	name = cliproxyauth.EnsureAuthJSONFileName(name)
+	if name == "" {
 		return "", fmt.Errorf("postgres store: missing id")
 	}
-	if filepath.IsAbs(auth.ID) {
-		return auth.ID, nil
+	if filepath.IsAbs(name) {
+		return name, nil
 	}
-	return filepath.Join(s.authDir, filepath.FromSlash(auth.ID)), nil
-}
-
-func (s *PostgresStore) resolveDeletePath(id string) (string, error) {
-	if strings.ContainsRune(id, os.PathSeparator) || filepath.IsAbs(id) {
-		return id, nil
+	if !filepath.IsLocal(name) || strings.Contains(name, "\\") {
+		return "", fmt.Errorf("postgres store: invalid id")
 	}
-	return filepath.Join(s.authDir, filepath.FromSlash(id)), nil
+	return filepath.Join(s.authDir, name), nil
 }
 
 func (s *PostgresStore) relativeAuthID(path string) (string, error) {

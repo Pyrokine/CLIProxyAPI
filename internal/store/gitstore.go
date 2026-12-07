@@ -656,12 +656,16 @@ func (s *GitTokenStore) save(ctx context.Context, auth *cliproxyauth.Auth) (save
 	}
 	if auth.Disabled && !cliproxyauth.HasAuthCreationIntent(ctx) {
 		if _, errStat := os.Stat(path); errors.Is(errStat, os.ErrNotExist) {
-			return "", nil
+			migration, errPrepare := cliproxyauth.PrepareAuthFileMigration(
+				auth, path, s.baseDirSnapshot(), auth.FileName,
+			)
+			if errPrepare != nil || migration == nil {
+				return "", errPrepare
+			}
 		} else if errStat != nil {
 			return "", fmt.Errorf("auth filestore: stat disabled credential: %w", errStat)
 		}
 	}
-
 	if ctx != nil {
 		if err = ctx.Err(); err != nil {
 			return "", err
@@ -685,6 +689,17 @@ func (s *GitTokenStore) save(ctx context.Context, auth *cliproxyauth.Auth) (save
 		}
 	}
 
+	migration, err := cliproxyauth.PrepareAuthFileMigration(auth, path, s.baseDirSnapshot(), auth.FileName)
+	if err != nil {
+		return "", err
+	}
+	if auth.Disabled && !cliproxyauth.HasAuthCreationIntent(ctx) && migration == nil {
+		if _, errStat := os.Stat(path); errors.Is(errStat, os.ErrNotExist) {
+			return "", nil
+		} else if errStat != nil {
+			return "", fmt.Errorf("auth filestore: stat disabled credential: %w", errStat)
+		}
+	}
 	if err = secureAuthDirectory(filepath.Dir(path)); err != nil {
 		return "", fmt.Errorf("auth filestore: secure dir failed: %w", err)
 	}
@@ -704,6 +719,7 @@ func (s *GitTokenStore) save(ctx context.Context, auth *cliproxyauth.Auth) (save
 	previousFileName := auth.FileName
 	fileMutated := false
 	mutationComplete := false
+	var legacyFile *cliproxyauth.CapturedPersistedFile
 	rollbackMutation := func() error {
 		if auth.Attributes != nil {
 			if hadPreviousPath {
@@ -713,14 +729,15 @@ func (s *GitTokenStore) save(ctx context.Context, auth *cliproxyauth.Auth) (save
 			}
 		}
 		auth.FileName = previousFileName
+		legacyError := legacyFile.Rollback()
 		if !fileMutated {
-			return nil
+			return legacyError
 		}
 		fileMutated = false
 		if s.beforeRollback != nil {
 			s.beforeRollback(path)
 		}
-		return restoreFileMutationSnapshot(path, fileSnapshot)
+		return errors.Join(legacyError, restoreFileMutationSnapshot(path, fileSnapshot))
 	}
 	defer func() {
 		if mutationComplete {
@@ -791,9 +808,7 @@ func (s *GitTokenStore) save(ctx context.Context, auth *cliproxyauth.Auth) (save
 	}
 	auth.Attributes["path"] = path
 
-	if strings.TrimSpace(auth.FileName) == "" {
-		auth.FileName = auth.ID
-	}
+	auth.FileName = cliproxyauth.ResolvePersistedAuthFileName(path, s.baseDirSnapshot())
 
 	relPath, errRel := s.relativeToRepo(path)
 	if errRel != nil {
@@ -803,15 +818,34 @@ func (s *GitTokenStore) save(ctx context.Context, auth *cliproxyauth.Auth) (save
 	if strings.TrimSpace(messageID) == "" {
 		messageID = filepath.Base(path)
 	}
+	paths := []string{relPath}
+	if migration != nil {
+		var matched bool
+		legacyFile, matched, err = cliproxyauth.CaptureFileIfVersion(migration.Version.Path, migration.Version)
+		if err != nil {
+			return "", err
+		}
+		if !matched {
+			return "", fmt.Errorf("legacy credential changed before migration")
+		}
+		legacyRelative, errRel := s.relativeToRepo(migration.Version.Path)
+		if errRel != nil {
+			return "", errRel
+		}
+		paths = append(paths, legacyRelative)
+	}
 	if errCommit := s.commitAndPushWithRollbackLocked(
 		ctx,
 		fmt.Sprintf("Update auth %s", strings.TrimSpace(messageID)),
 		rollbackMutation,
-		relPath,
+		paths...,
 	); errCommit != nil {
 		return "", errCommit
 	}
 	mutationComplete = true
+	if errCommit := legacyFile.Commit(); errCommit != nil {
+		return path, fmt.Errorf("credential saved; legacy capture cleanup failed: %w", errCommit)
+	}
 	cliproxyauth.RecordPersistedAuthVersion(ctx, path)
 	return path, nil
 }
@@ -870,8 +904,8 @@ func (s *GitTokenStore) DeleteIfVersion(
 	if id == "" {
 		return false, fmt.Errorf("auth filestore: id is empty")
 	}
-	path, err := s.resolveDeletePath(id)
-	if err != nil {
+	path, err := cliproxyauth.VersionedAuthDeletePath(id, s.baseDirSnapshot(), version)
+	if err != nil || path == "" {
 		return false, err
 	}
 	if err = s.ensureRepository(ctx, false); err != nil {
@@ -1007,14 +1041,7 @@ func (s *GitTokenStore) PersistAuthFiles(ctx context.Context, message string, pa
 }
 
 func (s *GitTokenStore) resolveDeletePath(id string) (string, error) {
-	if strings.ContainsRune(id, os.PathSeparator) || filepath.IsAbs(id) {
-		return id, nil
-	}
-	dir := s.baseDirSnapshot()
-	if dir == "" {
-		return "", fmt.Errorf("auth filestore: directory not configured")
-	}
-	return filepath.Join(dir, id), nil
+	return cliproxyauth.ExistingAuthDeletePath(id, s.baseDirSnapshot())
 }
 
 func (s *GitTokenStore) readAuthFiles(ctx context.Context, path, baseDir string) ([]*cliproxyauth.Auth, error) {
@@ -1084,26 +1111,37 @@ func (s *GitTokenStore) resolveAuthPath(auth *cliproxyauth.Auth) (string, error)
 			return p, nil
 		}
 	}
-	if fileName := strings.TrimSpace(auth.FileName); fileName != "" {
+	if strings.TrimSpace(auth.FileName) != "" {
+		fileName := cliproxyauth.EnsureAuthJSONFileName(auth.FileName)
+		if fileName == "" {
+			return "", fmt.Errorf("auth filestore: invalid file name")
+		}
 		if filepath.IsAbs(fileName) {
 			return fileName, nil
+		}
+		if !filepath.IsLocal(fileName) || strings.Contains(fileName, "\\") {
+			return "", fmt.Errorf("auth filestore: invalid file name")
 		}
 		if dir := s.baseDirSnapshot(); dir != "" {
 			return filepath.Join(dir, fileName), nil
 		}
 		return fileName, nil
 	}
-	if auth.ID == "" {
+	id := cliproxyauth.EnsureAuthJSONFileName(auth.ID)
+	if id == "" {
 		return "", fmt.Errorf("auth filestore: missing id")
 	}
-	if filepath.IsAbs(auth.ID) {
-		return auth.ID, nil
+	if filepath.IsAbs(id) {
+		return id, nil
+	}
+	if !filepath.IsLocal(id) || strings.Contains(id, "\\") {
+		return "", fmt.Errorf("auth filestore: invalid id")
 	}
 	dir := s.baseDirSnapshot()
 	if dir == "" {
 		return "", fmt.Errorf("auth filestore: directory not configured")
 	}
-	return filepath.Join(dir, auth.ID), nil
+	return filepath.Join(dir, id), nil
 }
 
 func (s *GitTokenStore) baseDirSnapshot() string {

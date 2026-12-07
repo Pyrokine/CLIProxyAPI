@@ -413,6 +413,10 @@ func (h *Host) persistCommandLineAuths(ctx context.Context, auths []pluginapi.Au
 		if record == nil {
 			return savedPaths, fmt.Errorf("pluginhost: command-line auth %d is invalid", index+1)
 		}
+		if errName := coreauth.NormalizePluginPersistFileName(summary.AuthDir, record); errName != nil {
+			return savedPaths, fmt.Errorf("pluginhost: command-line auth %d: %w", index+1, errName)
+		}
+		ctx := coreauth.WithAuthCreationIntent(ctx)
 		var savedPath string
 		var errSave error
 		if summary.AuthDir != "" {
@@ -426,11 +430,14 @@ func (h *Host) persistCommandLineAuths(ctx context.Context, auths []pluginapi.Au
 		} else {
 			savedPath, errSave = store.Save(ctx, record)
 		}
+		if strings.TrimSpace(savedPath) != "" {
+			savedPaths = append(savedPaths, savedPath)
+		}
 		if errSave != nil {
 			return savedPaths, fmt.Errorf("pluginhost: save command-line auth %s: %w", record.ID, errSave)
 		}
-		if strings.TrimSpace(savedPath) != "" {
-			savedPaths = append(savedPaths, savedPath)
+		if strings.TrimSpace(savedPath) == "" {
+			return savedPaths, fmt.Errorf("pluginhost: command-line auth %s was not persisted", record.ID)
 		}
 	}
 	return savedPaths, nil

@@ -17,6 +17,453 @@ import (
 	"github.com/Pyrokine/CLIProxyAPI/v6/sdk/pluginapi"
 )
 
+func TestFileTokenStoreMigratesScopedRelativeDirectory(t *testing.T) {
+	t.Chdir(t.TempDir())
+	if err := os.Mkdir("scoped", 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(
+		filepath.Join("scoped", "7"), []byte(`{"type":"provider","account_id":"7","note":"keep"}`), 0o600,
+	); err != nil {
+		t.Fatal(err)
+	}
+	store := NewFileTokenStore()
+	store.SetBaseDir(t.TempDir())
+	record := &cliproxyauth.Auth{
+		ID: "7", Provider: "provider",
+		Metadata: map[string]any{"type": "provider", "account_id": "7", "access_token": "new"},
+	}
+	path, err := store.SaveWithBaseDir(t.Context(), "scoped", record)
+	if err != nil || path != filepath.Join(
+		"scoped", "7.json",
+	) || record.FileName != "7.json" || record.Metadata["note"] != "keep" {
+		t.Fatalf("scoped relative migration = %q, %#v, %v", path, record, err)
+	}
+	if _, err := os.Stat(filepath.Join("scoped", "7")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("scoped legacy credential remains: %v", err)
+	}
+	for _, name := range []string{".", "..", "nested/", "../escape"} {
+		if _, err := store.SaveWithBaseDir(
+			t.Context(), "scoped",
+			&cliproxyauth.Auth{ID: "valid", FileName: name, Metadata: map[string]any{"type": "provider"}},
+		); err == nil {
+			t.Fatalf("invalid explicit file name %q accepted", name)
+		}
+	}
+}
+
+func TestFileTokenStoreCanonicalNameAndLegacyMigration(t *testing.T) {
+	for _, name := range []string{"7", "step-4dfe33e3", "team/account", "mixed.JSON"} {
+		t.Run(
+			name, func(t *testing.T) {
+				dir := t.TempDir()
+				store := NewFileTokenStore()
+				store.SetBaseDir(dir)
+				record := &cliproxyauth.Auth{
+					ID: name, Provider: "provider",
+					Metadata: map[string]any{"type": "provider", "account_id": "7", "access_token": "new"},
+				}
+				path, err := store.Save(t.Context(), record)
+				wantName := cliproxyauth.EnsureAuthJSONFileName(name)
+				if err != nil || path != filepath.Join(
+					dir, wantName,
+				) || record.FileName != wantName || record.ID != name {
+					t.Fatalf("saved path/record/error = %q/%#v/%v", path, record, err)
+				}
+				listed, err := store.List(WithPluginAuthParser(t.Context(), nil))
+				if err != nil || len(listed) != 1 || listed[0].FileName != wantName {
+					t.Fatalf("reload = %#v, %v", listed, err)
+				}
+				deleteID := name
+				if filepath.Dir(name) != "." {
+					deleteID = path
+				}
+				if err := store.Delete(t.Context(), deleteID); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("canonical delete = %v", err)
+				}
+			},
+		)
+	}
+	dir := t.TempDir()
+	store := NewFileTokenStore()
+	store.SetBaseDir(dir)
+	legacy := filepath.Join(dir, "7")
+	if err := os.WriteFile(
+		legacy, []byte(`{"type":"provider","account_id":"7","note":"keep","access_token":"old"}`), 0o600,
+	); err != nil {
+		t.Fatal(err)
+	}
+	record := &cliproxyauth.Auth{
+		ID: "7", Provider: "provider",
+		Metadata: map[string]any{"type": "provider", "account_id": "7", "access_token": "new"},
+	}
+	ctx, cleanup := cliproxyauth.DeferAuthFileCleanup(t.Context())
+	path, err := store.Save(ctx, record)
+	if err != nil || path != legacy+".json" || record.Metadata["note"] != "keep" || record.Metadata["access_token"] != "new" {
+		t.Fatalf("migration = %q, %#v, %v", path, record.Metadata, err)
+	}
+	if _, err := os.Stat(legacy); err != nil {
+		t.Fatalf("legacy removed before runtime publication: %v", err)
+	}
+	if err := os.WriteFile(
+		legacy, []byte(`{"type":"provider","account_id":"7","access_token":"concurrent"}`), 0o600,
+	); err != nil {
+		t.Fatal(err)
+	}
+	if err := cleanup(t.Context()); err == nil {
+		t.Fatal("concurrent legacy replacement was not reported")
+	}
+	if _, err := os.Stat(path); err != nil {
+		t.Fatalf("new credential lost on cleanup conflict: %v", err)
+	}
+	if _, err := os.Stat(legacy); err != nil {
+		t.Fatalf("newer legacy credential lost: %v", err)
+	}
+}
+
+type fileTokenStorageWithChannel struct {
+	Completion chan struct{}
+}
+
+func (*fileTokenStorageWithChannel) SaveTokenToFile(path string) error {
+	return os.WriteFile(
+		path, []byte(`{"type":"provider","account_id":"same-account","access_token":"synthetic"}`), 0o600,
+	)
+}
+
+func TestFileTokenStoreOrdinarySaveDoesNotRequireJSONStorage(t *testing.T) {
+	for _, mode := range []string{"derived-path", "explicit-path", "replace-canonical", "invalid-legacy"} {
+		t.Run(
+			mode, func(t *testing.T) {
+				dir := t.TempDir()
+				store := NewFileTokenStore()
+				store.SetBaseDir(dir)
+				record := &cliproxyauth.Auth{
+					ID: "account", Provider: "provider",
+					Storage:  &fileTokenStorageWithChannel{Completion: make(chan struct{})},
+					Metadata: map[string]any{"type": "provider", "account_id": "same-account"},
+				}
+				path := filepath.Join(dir, "account.json")
+				if mode != "derived-path" {
+					path = filepath.Join(dir, "chosen.json")
+					record.Attributes = map[string]string{cliproxyauth.AttributePath: path}
+				}
+				if mode == "replace-canonical" {
+					if err := os.WriteFile(
+						path, []byte(`{"type":"provider","account_id":"old-account","note":"replace-me"}`), 0o600,
+					); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if mode == "invalid-legacy" {
+					if err := os.WriteFile(
+						filepath.Join(dir, "account"), []byte("unrelated contents"), 0o600,
+					); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if saved, err := store.Save(t.Context(), record); err != nil || saved != path {
+					t.Fatalf("caller-owned TokenStorage Save = %q, %v", saved, err)
+				}
+				raw, err := os.ReadFile(path)
+				if err != nil || string(raw) != `{"type":"provider","account_id":"same-account","access_token":"synthetic"}` {
+					t.Fatalf("TokenStorage output = %s, %v", raw, err)
+				}
+			},
+		)
+	}
+}
+
+func TestFileTokenStoreOrdinarySaveIgnoresUnrelatedLegacy(t *testing.T) {
+	for _, legacy := range []struct{ name, payload string }{
+		{"other-provider", `{"type":"other-provider","account_id":"same-account"}`},
+		{"other-account", `{"type":"provider","account_id":"other-account"}`},
+		{
+			"other-organization",
+			`{"type":"provider","account_id":"same-account","organization_uuid":"other-organization"}`,
+		},
+		{"other-email", `{"type":"provider","email":"other@example.invalid"}`},
+		{"missing-provider", `{"account_id":"same-account"}`},
+		{"unidentified", `{"type":"provider","note":"unidentified"}`},
+		{"organization-only", `{"type":"provider","organization_uuid":"same-organization"}`},
+	} {
+		for _, replace := range []bool{false, true} {
+			mode := "create"
+			if replace {
+				mode = "replace"
+			}
+			t.Run(
+				legacy.name+"/"+mode, func(t *testing.T) {
+					dir := t.TempDir()
+					legacyPath := filepath.Join(dir, "account")
+					if err := os.WriteFile(legacyPath, []byte(legacy.payload), 0o600); err != nil {
+						t.Fatal(err)
+					}
+					path := filepath.Join(dir, "chosen.json")
+					if replace {
+						if err := os.WriteFile(
+							path, []byte(`{"type":"provider","account_id":"previous-account","note":"replace-me"}`),
+							0o600,
+						); err != nil {
+							t.Fatal(err)
+						}
+					}
+					store := NewFileTokenStore()
+					store.SetBaseDir(dir)
+					record := &cliproxyauth.Auth{
+						ID: "account", Provider: "provider",
+						Attributes: map[string]string{cliproxyauth.AttributePath: path},
+						Storage:    &fileTokenStorageWithChannel{Completion: make(chan struct{})},
+						Metadata: map[string]any{
+							"type": "provider", "account_id": "same-account", "organization_uuid": "same-organization",
+							"email": "same@example.invalid",
+						},
+					}
+					if saved, err := store.Save(t.Context(), record); err != nil || saved != path {
+						t.Fatalf("unrelated legacy blocked ordinary Save: %q, %v", saved, err)
+					}
+					if raw, err := os.ReadFile(path); err != nil || string(raw) != `{"type":"provider","account_id":"same-account","access_token":"synthetic"}` {
+						t.Fatalf("saved Storage content = %s, %v", raw, err)
+					}
+					if raw, err := os.ReadFile(legacyPath); err != nil || string(raw) != legacy.payload {
+						t.Fatalf("unrelated legacy changed: %s, %v", raw, err)
+					}
+				},
+			)
+		}
+	}
+}
+
+func TestFileTokenStoreMigrationPropagatesStorageIdentityError(t *testing.T) {
+	dir := t.TempDir()
+	legacyPath := filepath.Join(dir, "account")
+	legacy := `{"type":"provider","account_id":"same-account","note":"keep"}`
+	if err := os.WriteFile(legacyPath, []byte(legacy), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	store := NewFileTokenStore()
+	store.SetBaseDir(dir)
+	path := filepath.Join(dir, "chosen.json")
+	record := &cliproxyauth.Auth{
+		ID: "account", Provider: "provider", Attributes: map[string]string{cliproxyauth.AttributePath: path},
+		Storage:  &fileTokenStorageWithChannel{Completion: make(chan struct{})},
+		Metadata: map[string]any{"account_id": "same-account"},
+	}
+	saved, err := store.Save(t.Context(), record)
+	var unsupported *json.UnsupportedTypeError
+	if saved != "" || !errors.As(err, &unsupported) {
+		t.Fatalf("matching migration lost Storage identity error: %q, %v", saved, err)
+	}
+	if raw, err := os.ReadFile(legacyPath); err != nil || string(raw) != legacy {
+		t.Fatalf("failed migration changed legacy: %s, %v", raw, err)
+	}
+	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("failed migration published canonical file: %v", err)
+	}
+}
+
+func TestAuthFileIdentityMatchesPrechecksKnownConflicts(t *testing.T) {
+	type identityConflict struct {
+		name       string
+		provider   string
+		metadata   map[string]any
+		attributes map[string]string
+		existing   map[string]any
+	}
+	tests := []identityConflict{
+		{"provider", "provider", nil, nil, map[string]any{"type": "other-provider"}},
+		{"metadata-provider", "", map[string]any{"type": "provider"}, nil, map[string]any{"type": "other-provider"}},
+		{"empty-provider", "", map[string]any{"type": nil}, nil, map[string]any{"type": "provider"}},
+		{"missing-provider", "provider", nil, nil, map[string]any{"account_id": "same-account"}},
+		{
+			"email", "provider", map[string]any{"email": "same@example.invalid"}, nil,
+			map[string]any{"type": "provider", "email": "other@example.invalid"},
+		},
+		{
+			"explicit-attributes-email", "provider", map[string]any{"email": ""},
+			map[string]string{"email": "same@example.invalid"},
+			map[string]any{"type": "provider", "email": "other@example.invalid"},
+		},
+	}
+	for _, key := range []string{
+		"account_id", "account_uuid", "sub", "user_id", "uid", "user_name", "organization_uuid", "organization_id",
+	} {
+		tests = append(
+			tests, identityConflict{
+				key, "provider", map[string]any{key: "same"}, nil, map[string]any{"type": "provider", key: "other"},
+			},
+		)
+	}
+	for _, test := range tests {
+		t.Run(
+			test.name, func(t *testing.T) {
+				record := &cliproxyauth.Auth{
+					ID: "account", Provider: test.provider, Metadata: test.metadata, Attributes: test.attributes,
+					Storage: &fileTokenStorageWithChannel{Completion: make(chan struct{})},
+				}
+				for _, requireIdentity := range []bool{false, true} {
+					if matched, err := cliproxyauth.AuthFileIdentityMatches(
+						record, test.existing, requireIdentity,
+					); err != nil || matched {
+						t.Fatalf("known identity conflict = %t, %v", matched, err)
+					}
+				}
+			},
+		)
+	}
+	storage := &struct {
+		cliproxyauth.TokenStorage `json:"-"`
+		Type                      string `json:"type"`
+		Account                   string `json:"account_id"`
+		Email                     string `json:"email"`
+	}{
+		TokenStorage: &fileTokenStorageWithChannel{}, Type: "provider", Account: "same-account",
+		Email: "storage@example.invalid",
+	}
+	record := &cliproxyauth.Auth{
+		ID: "account", Storage: storage, Attributes: map[string]string{"email": "attribute@example.invalid"},
+	}
+	existing := map[string]any{"type": "provider", "account_id": "same-account", "email": "STORAGE@example.invalid"}
+	if matched, err := cliproxyauth.AuthFileIdentityMatches(record, existing, true); err != nil || !matched {
+		t.Fatalf("Storage identity was rejected by non-authoritative attributes: %t, %v", matched, err)
+	}
+}
+
+func TestFileTokenStoreExplicitCanonicalReplacement(t *testing.T) {
+	for _, account := range []string{"old-account", "new-account"} {
+		t.Run(
+			account, func(t *testing.T) {
+				dir := t.TempDir()
+				path := filepath.Join(dir, "chosen.json")
+				if err := os.WriteFile(
+					path,
+					[]byte(`{"type":"provider","account_id":"old-account","note":"remove-me","cloak_cache_ttl":"1h"}`),
+					0o600,
+				); err != nil {
+					t.Fatal(err)
+				}
+				store := NewFileTokenStore()
+				store.SetBaseDir(dir)
+				record := &cliproxyauth.Auth{
+					ID: "account", Provider: "provider",
+					Attributes: map[string]string{cliproxyauth.AttributePath: path},
+					Metadata: map[string]any{
+						"type": "provider", "account_id": account, "access_token": "new-synthetic",
+					},
+				}
+				if saved, err := store.Save(t.Context(), record); err != nil || saved != path {
+					t.Fatalf("explicit replacement = %q, %v", saved, err)
+				}
+				raw, err := os.ReadFile(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				metadata, err := cliproxyauth.DecodeCredentialMetadata(raw)
+				if err != nil || metadata["account_id"] != account || metadata["access_token"] != "new-synthetic" {
+					t.Fatalf("replacement metadata = %#v, %v", metadata, err)
+				}
+				for _, field := range []string{"note", "cloak_cache_ttl"} {
+					if _, exists := metadata[field]; exists {
+						t.Fatalf("ordinary Save restored omitted field %s", field)
+					}
+				}
+			},
+		)
+	}
+}
+
+func TestFileTokenStoreDeleteReturnedPath(t *testing.T) {
+	for _, mode := range []string{
+		"relative-base", "absolute-base", "relative-explicit", "absolute-explicit", "relative-scoped",
+		"absolute-scoped",
+	} {
+		for _, deletion := range []string{"ordinary", "conditional", "absolute-version"} {
+			t.Run(
+				mode+"/"+deletion, func(t *testing.T) {
+					t.Chdir(t.TempDir())
+					dir := "auths"
+					if mode == "absolute-base" {
+						dir = t.TempDir()
+					}
+					store := NewFileTokenStore()
+					store.SetBaseDir(dir)
+					record := &cliproxyauth.Auth{
+						ID: "account.json", Provider: "provider", Metadata: map[string]any{"type": "provider"},
+					}
+					if mode == "relative-explicit" || mode == "absolute-explicit" {
+						path := filepath.Join("explicit", "chosen.json")
+						if mode == "absolute-explicit" {
+							path = filepath.Join(t.TempDir(), "chosen.json")
+						}
+						record.Attributes = map[string]string{cliproxyauth.AttributePath: path}
+					}
+					var path string
+					var err error
+					if mode == "relative-scoped" || mode == "absolute-scoped" {
+						scoped := "scoped"
+						if mode == "absolute-scoped" {
+							scoped = t.TempDir()
+						}
+						path, err = store.SaveWithBaseDir(t.Context(), scoped, record)
+					} else {
+						path, err = store.Save(t.Context(), record)
+					}
+					if err != nil {
+						t.Fatal(err)
+					}
+					if deletion == "ordinary" {
+						if err := store.Delete(t.Context(), path); err != nil {
+							t.Fatal(err)
+						}
+					} else {
+						version, err := cliproxyauth.ReadPersistedVersion(path)
+						if err != nil {
+							t.Fatal(err)
+						}
+						if deletion == "absolute-version" {
+							version.Path, err = filepath.Abs(version.Path)
+							if err != nil {
+								t.Fatal(err)
+							}
+						}
+						if deleted, err := store.DeleteIfVersion(t.Context(), path, version); err != nil || !deleted {
+							t.Fatalf("DeleteIfVersion(%q) = %v, %v", path, deleted, err)
+						}
+					}
+					if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+						t.Fatalf("saved credential remains after deletion: %v", err)
+					}
+				},
+			)
+		}
+	}
+}
+
+func TestFileTokenStorePreservesExplicitPathAndExactDelete(t *testing.T) {
+	dir := t.TempDir()
+	store := NewFileTokenStore()
+	store.SetBaseDir(dir)
+	path := filepath.Join(dir, "explicit")
+	record := &cliproxyauth.Auth{
+		ID: "7", Attributes: map[string]string{"path": path}, Metadata: map[string]any{"type": "provider"},
+	}
+	if saved, err := store.Save(t.Context(), record); err != nil || saved != path || record.FileName != "explicit" {
+		t.Fatalf("explicit path = %q, %q, %v", saved, record.FileName, err)
+	}
+	if err := os.WriteFile(path+".json", []byte(`{"type":"provider"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Delete(t.Context(), "explicit"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(path + ".json"); err != nil {
+		t.Fatalf("exact delete removed canonical sibling: %v", err)
+	}
+}
+
 func TestFileTokenStorePersistsAdjacentLargeIntegerReplacement(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "codex-number.json")

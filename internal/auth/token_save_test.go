@@ -3,8 +3,43 @@ package auth
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
+
+func TestTokenFileAtomicLongestName(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, strings.Repeat("a", 250)+".json")
+	original := []byte(`{"access_token":"old"}`)
+	if err := WriteTokenFileAtomic(path, original); err != nil {
+		t.Fatal(err)
+	}
+	if err := PublishTokenFile(
+		path, func(candidate string) error {
+			if strings.Contains(filepath.Base(candidate), strings.Repeat("a", 32)) {
+				t.Fatalf("temporary file includes the target basename: %q", candidate)
+			}
+			return os.WriteFile(candidate, []byte(`{"access_token":"new"}`), 0o600)
+		},
+	); err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteTokenFileAtomic(path, original); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil || string(raw) != string(original) {
+		t.Fatalf("restored credential = %q, %v", raw, err)
+	}
+	info, err := os.Stat(path)
+	if err != nil || info.Mode().Perm() != 0o600 {
+		t.Fatalf("credential mode = %v, %v", info, err)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil || len(entries) != 1 || entries[0].Name() != filepath.Base(path) {
+		t.Fatalf("temporary files remain: %v, %v", entries, err)
+	}
+}
 
 func TestSaveTokenJSONFailurePreservesExistingCredential(t *testing.T) {
 	filePath := filepath.Join(t.TempDir(), "token.json")

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -18,8 +19,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Pyrokine/CLIProxyAPI/v6/internal/auth/claude"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/config"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/pluginhost"
+	tokenstore "github.com/Pyrokine/CLIProxyAPI/v6/internal/store"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/watcher/synthesizer"
 	sdkAuth "github.com/Pyrokine/CLIProxyAPI/v6/sdk/auth"
 	coreauth "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/auth"
@@ -160,6 +163,391 @@ func (s *pluginOAuthFileStore) Delete(_ context.Context, id string) error {
 	delete(s.persisted, id)
 	s.mu.Unlock()
 	return nil
+}
+
+type versionedPluginOAuthStore struct {
+	*pluginOAuthFileStore
+	deleteVersion func(context.Context, string, coreauth.PersistedVersion) (bool, error)
+}
+
+func (s *versionedPluginOAuthStore) DeleteIfVersion(
+	ctx context.Context,
+	path string,
+	version coreauth.PersistedVersion,
+) (bool, error) {
+	return s.deleteVersion(ctx, path, version)
+}
+
+func TestPluginOAuthRollbackDeletesCapturedRemoteVersion(t *testing.T) {
+	for _, withManager := range []bool{false, true} {
+		for _, mode := range []string{"success", "version-conflict", "uncertain"} {
+			t.Run(
+				fmt.Sprintf("runtime-%t/%s", withManager, mode), func(t *testing.T) {
+					dir := t.TempDir()
+					path := filepath.Join(dir, "account.json")
+					store := &versionedPluginOAuthStore{pluginOAuthFileStore: &pluginOAuthFileStore{persisted: make(map[string][]byte)}}
+					calls := 0
+					store.deleteVersion = func(_ context.Context, id string, version coreauth.PersistedVersion) (
+						bool,
+						error,
+					) {
+						calls++
+						if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+							t.Fatalf("local file was not captured before remote deletion: %v", err)
+						}
+						digest, err := coreauth.DigestPersistedJSON(store.persisted[path])
+						if err != nil || id != path || version.Path != path || digest != version.SHA256 {
+							t.Fatalf("remote deletion did not use saved version: %q, %#v, %v", id, version, err)
+						}
+						switch mode {
+						case "version-conflict":
+							store.persisted[path] = []byte(`{"type":"provider","access_token":"concurrent-synthetic"}`)
+							return false, nil
+						case "uncertain":
+							delete(store.persisted, path)
+							return false, errors.Join(coreauth.ErrAuthDurableStateUncertain, io.ErrUnexpectedEOF)
+						default:
+							delete(store.persisted, path)
+							return true, nil
+						}
+					}
+					h := &Handler{cfg: &config.Config{AuthDir: dir}, tokenStore: store}
+					if withManager {
+						h.authManager = coreauth.NewManager(store, nil, nil)
+					}
+					publicationErr := errors.New("synthetic runtime publication failure")
+					h.postAuthPersistHook = func(context.Context, *coreauth.Auth) error { return publicationErr }
+					err := h.saveClaimedPluginLoginRecords(
+						t.Context(), dir, []*coreauth.Auth{
+							{
+								ID: "account", Provider: "provider",
+								Metadata: map[string]any{"type": "provider", "access_token": "new-synthetic"},
+							},
+						},
+					)
+					if calls != 1 || !errors.Is(err, publicationErr) {
+						t.Fatalf("remote deletion calls = %d, result = %v", calls, err)
+					}
+					if mode == "uncertain" && (!errors.Is(err, coreauth.ErrAuthDurableStateUncertain) || !errors.Is(
+						err, io.ErrUnexpectedEOF,
+					)) {
+						t.Fatalf("rollback lost uncertain durable error: %v", err)
+					}
+					_, localErr := os.Stat(path)
+					if mode == "success" {
+						if !errors.Is(localErr, os.ErrNotExist) || len(store.persisted) != 0 {
+							t.Fatalf("rolled back canonical remains locally or remotely: %v", localErr)
+						}
+					} else if localErr != nil {
+						t.Fatalf("failed remote deletion lost captured local credential: %v", localErr)
+					}
+					if mode == "version-conflict" && !bytes.Contains(
+						store.persisted[path], []byte("concurrent-synthetic"),
+					) {
+						t.Fatal("rollback removed concurrently replaced remote credential")
+					}
+				},
+			)
+		}
+	}
+}
+
+type emptyPluginOAuthStore struct{ coreauth.Store }
+
+func (*emptyPluginOAuthStore) Save(context.Context, *coreauth.Auth) (string, error) {
+	return "", nil
+}
+
+func TestPluginOAuthPublicationFailureNeverReportsSuccess(t *testing.T) {
+	for _, mode := range []string{"empty-save", "cleanup-conflict"} {
+		t.Run(
+			mode, func(t *testing.T) {
+				previous := oauthSessions
+				oauthSessions = newOAuthSessionStore(time.Minute)
+				t.Cleanup(func() { oauthSessions = previous })
+				dir := t.TempDir()
+				legacy := filepath.Join(dir, "7")
+				if err := os.WriteFile(
+					legacy, []byte(`{"type":"provider","account_id":"7","access_token":"old"}`), 0o600,
+				); err != nil {
+					t.Fatal(err)
+				}
+				fileStore := sdkAuth.NewFileTokenStore()
+				fileStore.SetBaseDir(dir)
+				var store coreauth.Store = fileStore
+				if mode == "empty-save" {
+					store = &emptyPluginOAuthStore{Store: fileStore}
+				}
+				host := &managementPluginOAuthHost{provider: "provider"}
+				host.poll = func(context.Context, string, string, map[string]any) (
+					pluginapi.AuthLoginPollResponse,
+					error,
+				) {
+					return pluginapi.AuthLoginPollResponse{
+						Status: pluginapi.AuthLoginStatusSuccess, Auth: pluginapi.AuthData{
+							ID: "7", Provider: "provider",
+							StorageJSON: []byte(`{"type":"provider","account_id":"7","access_token":"new"}`),
+						},
+					}, nil
+				}
+				h := &Handler{cfg: &config.Config{AuthDir: dir}, tokenStore: store, pluginHost: host}
+				if mode == "cleanup-conflict" {
+					h.postAuthPersistHook = func(context.Context, *coreauth.Auth) error {
+						return os.WriteFile(
+							legacy, []byte(`{"type":"provider","account_id":"7","access_token":"concurrent"}`), 0o600,
+						)
+					}
+				}
+				state := "publication-" + mode
+				var session oauthSession
+				if err := oauthSessions.registerPlugin(
+					state, "provider", "", dir, nil, SessionID(t.Context()), false, nil, &session,
+				); err != nil {
+					t.Fatal(err)
+				}
+				ctx := withOAuthSessionContext(t.Context(), state, "provider")
+				if h.pollPluginOAuthSession(ctx, state, session, oauthSessions) {
+					t.Fatal("completed poll remained pending")
+				}
+				request, response := newArtifactCacheTestContext(
+					http.MethodGet, "/v0/management/get-auth-status?state="+state, "",
+				)
+				h.GetAuthStatus(request)
+				var payload map[string]any
+				if err := json.Unmarshal(
+					response.Body.Bytes(), &payload,
+				); err != nil || payload["status"] != "error" || payload["phase"] != "error" {
+					t.Fatalf("failed publication response = %s, %v", response.Body, err)
+				}
+				if mode == "cleanup-conflict" {
+					if !strings.Contains(fmt.Sprint(payload["error"]), "Credentials saved") {
+						t.Fatalf("partial publication receipt = %#v", payload)
+					}
+					if _, err := os.Stat(legacy + ".json"); err != nil {
+						t.Fatalf("published credential lost: %v", err)
+					}
+				}
+				if _, err := os.Stat(legacy); err != nil {
+					t.Fatalf("failed publication removed legacy credential: %v", err)
+				}
+			},
+		)
+	}
+}
+
+func TestPluginOAuthClaudeBatchDefersLegacyCleanup(t *testing.T) {
+	for _, withManager := range []bool{false, true} {
+		for _, mode := range []string{"success", "publication-failure", "version-conflict"} {
+			t.Run(
+				fmt.Sprintf("runtime-%t/%s", withManager, mode), func(t *testing.T) {
+					dir := t.TempDir()
+					legacy := filepath.Join(dir, claude.CredentialFileName("synthetic@example.invalid", "", ""))
+					old := []byte(`{"type":"claude","email":"synthetic@example.invalid","organization_uuid":"org-a","account_uuid":"account-a","access_token":"old-synthetic"}`)
+					concurrent := []byte(`{"type":"claude","email":"synthetic@example.invalid","organization_uuid":"org-a","account_uuid":"account-a","access_token":"concurrent-synthetic"}`)
+					if err := os.WriteFile(legacy, old, 0o600); err != nil {
+						t.Fatal(err)
+					}
+					store := sdkAuth.NewFileTokenStore()
+					store.SetBaseDir(dir)
+					h := &Handler{cfg: &config.Config{AuthDir: dir}, tokenStore: store}
+					if withManager {
+						h.authManager = coreauth.NewManager(store, nil, nil)
+						previous, _, err := authFromFile(dir, legacy, old)
+						if err != nil {
+							t.Fatal(err)
+						}
+						if _, err := h.authManager.Register(
+							coreauth.WithSkipPersist(t.Context()), previous,
+						); err != nil {
+							t.Fatal(err)
+						}
+					}
+					h.postAuthPersistHook = func(_ context.Context, auth *coreauth.Auth) error {
+						if _, err := os.Stat(legacy); err != nil {
+							t.Fatalf("Claude legacy removed before the whole batch was published: %v", err)
+						}
+						if auth.FileName == "second.json" {
+							if mode == "publication-failure" {
+								return errors.New("synthetic second credential publication failure")
+							}
+							if mode == "version-conflict" {
+								return os.WriteFile(legacy, concurrent, 0o600)
+							}
+						}
+						return nil
+					}
+					name := claude.CredentialFileName("synthetic@example.invalid", "org-a", "account-a")
+					err := h.saveClaimedPluginLoginRecords(
+						t.Context(), dir, []*coreauth.Auth{
+							{
+								ID: name, FileName: name, Provider: "claude", Metadata: map[string]any{
+									"type": "claude", "email": "synthetic@example.invalid", "organization_uuid": "org-a",
+									"account_uuid": "account-a", "access_token": "new-synthetic",
+								},
+							},
+							{
+								ID: "second.json", FileName: "second.json", Provider: "provider",
+								Metadata: map[string]any{
+									"type": "provider", "account_id": "second", "access_token": "second-synthetic",
+								},
+							},
+						},
+					)
+					if (err != nil) != (mode != "success") {
+						t.Fatalf("batch result = %v", err)
+					}
+					_, canonicalErr := os.Stat(filepath.Join(dir, name))
+					if mode == "publication-failure" {
+						if !errors.Is(canonicalErr, os.ErrNotExist) {
+							t.Fatalf("failed batch canonical remains: %v", canonicalErr)
+						}
+					} else if canonicalErr != nil {
+						t.Fatalf("published canonical missing: %v", canonicalErr)
+					}
+					raw, legacyErr := os.ReadFile(legacy)
+					if mode == "success" {
+						if !errors.Is(legacyErr, os.ErrNotExist) {
+							t.Fatalf("legacy remains after batch success: %v", legacyErr)
+						}
+					} else {
+						want := old
+						if mode == "version-conflict" {
+							want = concurrent
+						}
+						if legacyErr != nil || !bytes.Equal(raw, want) {
+							t.Fatalf("batch lost legacy credential: %s, %v", raw, legacyErr)
+						}
+					}
+					if withManager {
+						_, exists := h.authManager.GetByID(filepath.Base(legacy))
+						if exists != (mode != "success") {
+							t.Fatalf("legacy runtime exists = %t", exists)
+						}
+					}
+				},
+			)
+		}
+	}
+}
+
+func TestPluginOAuthGitBatchFailureRestoresLegacyWorkingFile(t *testing.T) {
+	remote := filepath.Join(t.TempDir(), "remote.git")
+	if output, err := exec.Command("git", "init", "--bare", remote).CombinedOutput(); err != nil {
+		t.Fatalf("initialize synthetic Git remote: %s, %v", output, err)
+	}
+	dir := filepath.Join(t.TempDir(), "auths")
+	store := tokenstore.NewGitTokenStore(remote, "", "", "")
+	store.SetBaseDir(dir)
+	legacy := filepath.Join(dir, "7")
+	if _, err := store.Save(
+		t.Context(), &coreauth.Auth{
+			ID: "7", Provider: "provider", Attributes: map[string]string{"path": legacy},
+			Metadata: map[string]any{"type": "provider", "account_id": "7", "access_token": "old", "note": "committed"},
+		},
+	); err != nil {
+		t.Fatal(err)
+	}
+	working := []byte(`{"type":"provider","account_id":"7","access_token":"old","note":"working-copy"}`)
+	if err := os.WriteFile(legacy, working, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	h := &Handler{cfg: &config.Config{AuthDir: dir}, tokenStore: store}
+	err := h.saveClaimedPluginLoginRecords(
+		t.Context(), dir, []*coreauth.Auth{
+			{
+				ID: "7", Provider: "provider",
+				Metadata: map[string]any{"type": "provider", "account_id": "7", "access_token": "new"},
+			},
+			{
+				ID: "other", Provider: "provider",
+				Metadata: map[string]any{"type": "provider", "account_id": "8", "unsupported": make(chan int)},
+			},
+		},
+	)
+	if err == nil {
+		t.Fatal("injected batch failure was not reported")
+	}
+	raw, err := os.ReadFile(legacy)
+	if err != nil || string(raw) != string(working) {
+		t.Fatalf("working legacy rollback = %s, %v", raw, err)
+	}
+	if _, err := os.Stat(legacy + ".json"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("canonical file remains after failed batch: %v", err)
+	}
+	output, err := exec.Command("git", "--git-dir", remote, "show", "HEAD:auths/7").Output()
+	if err != nil || string(output) != string(working) {
+		t.Fatalf("remote rollback = %s, %v", output, err)
+	}
+	if output, err := exec.Command(
+		"git", "--git-dir", remote, "ls-tree", "--name-only", "HEAD", "auths/7.json",
+	).Output(); err != nil || len(output) != 0 {
+		t.Fatalf("new canonical remains in remote after rollback: %s, %v", output, err)
+	}
+}
+
+func TestPluginOAuthCanonicalFileNameAndLegacyRollback(t *testing.T) {
+	for _, failSecond := range []bool{false, true} {
+		t.Run(
+			fmt.Sprint(failSecond), func(t *testing.T) {
+				dir := t.TempDir()
+				legacy := filepath.Join(dir, "7")
+				legacyRaw := []byte(`{"type":"provider","account_id":"7","access_token":"old","note":"legacy","prefix":"team"}`)
+				canonical := filepath.Join(dir, "provider-7.json")
+				canonicalRaw := []byte(`{"type":"provider","account_id":"7","access_token":"stale","note":"canonical"}`)
+				for path, raw := range map[string][]byte{legacy: legacyRaw, canonical: canonicalRaw} {
+					if err := os.WriteFile(path, raw, 0o600); err != nil {
+						t.Fatal(err)
+					}
+				}
+				store := sdkAuth.NewFileTokenStore()
+				store.SetBaseDir(dir)
+				h := &Handler{cfg: &config.Config{AuthDir: dir}, tokenStore: store}
+				record := &coreauth.Auth{
+					ID: "7", Provider: "provider",
+					Metadata: map[string]any{"type": "provider", "account_id": "7", "access_token": "new"},
+				}
+				records := []*coreauth.Auth{record}
+				if failSecond {
+					records = append(
+						records, &coreauth.Auth{
+							ID: "other", Provider: "provider", Metadata: map[string]any{
+								"type": "provider", "account_id": "8", "unsupported": make(chan int),
+							},
+						},
+					)
+				}
+				err := h.saveClaimedPluginLoginRecords(t.Context(), dir, records)
+				if (err != nil) != failSecond {
+					t.Fatalf("batch result = %v, failSecond=%v", err, failSecond)
+				}
+				raw, errRead := os.ReadFile(canonical)
+				if errRead != nil {
+					t.Fatal(errRead)
+				}
+				if failSecond {
+					if string(raw) != string(canonicalRaw) {
+						t.Fatalf("canonical rollback = %s", raw)
+					}
+					legacyAfter, err := os.ReadFile(legacy)
+					if err != nil || string(legacyAfter) != string(legacyRaw) {
+						t.Fatalf("legacy rollback = %s, %v", legacyAfter, err)
+					}
+					return
+				}
+				metadata, err := coreauth.DecodeCredentialMetadata(raw)
+				if err != nil || metadata["access_token"] != "new" || metadata["note"] != "canonical" || metadata["prefix"] != "team" || record.ID != "7" || record.FileName != "provider-7.json" {
+					t.Fatalf("canonical batch = %#v, %#v, %v", metadata, record, err)
+				}
+				if _, err := os.Stat(legacy); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("legacy remains after completed batch: %v", err)
+				}
+				listed, err := store.List(sdkAuth.WithPluginAuthParser(t.Context(), nil))
+				if err != nil || len(listed) != 1 || listed[0].FileName != "provider-7.json" {
+					t.Fatalf("reloaded plugin login = %#v, %v", listed, err)
+				}
+			},
+		)
+	}
 }
 
 func TestServePluginAuthURLPreservesQueryMetadataAndSessionNonce(t *testing.T) {

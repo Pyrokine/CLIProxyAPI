@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"flag"
+	"os"
 	"path/filepath"
 	"testing"
 
@@ -119,6 +120,47 @@ func TestExecuteCommandLinePassesAllArgsAndTriggeredFlags(t *testing.T) {
 	}
 	if got := req.TriggeredFlags["plugin-command"]; !got.Set || got.Value != "true" {
 		t.Fatalf("TriggeredFlags[plugin-command] = %#v, want set true", got)
+	}
+}
+
+func TestPersistCommandLineAuthsCanonicalFileName(t *testing.T) {
+	dir := t.TempDir()
+	store := sdkAuth.NewFileTokenStore()
+	defaultDir := t.TempDir()
+	store.SetBaseDir(defaultDir)
+	previous := sdkAuth.GetTokenStore()
+	sdkAuth.RegisterTokenStore(store)
+	defer sdkAuth.RegisterTokenStore(previous)
+	host := New()
+	host.runtimeConfig = &config.Config{AuthDir: dir}
+	paths, err := host.persistCommandLineAuths(
+		t.Context(), []pluginapi.AuthData{
+			{
+				ID: "step-4dfe33e3", Provider: "provider",
+				StorageJSON: []byte(`{"type":"provider","account_id":"7","access_token":"synthetic"}`),
+			},
+		},
+	)
+	if err != nil || len(paths) != 1 || paths[0] != filepath.Join(dir, "step-4dfe33e3.json") {
+		t.Fatalf("saved paths = %v, %v", paths, err)
+	}
+	reopened := sdkAuth.NewFileTokenStore()
+	reopened.SetBaseDir(dir)
+	listed, err := reopened.List(sdkAuth.WithPluginAuthParser(t.Context(), nil))
+	if err != nil || len(listed) != 1 || listed[0].FileName != "step-4dfe33e3.json" {
+		t.Fatalf("reloaded command-line auth = %#v, %v", listed, err)
+	}
+	entries, err := os.ReadDir(defaultDir)
+	if err != nil || len(entries) != 0 {
+		t.Fatalf("shared base directory changed: %v, %v", entries, err)
+	}
+	for _, id := range []string{"../escape", filepath.Join(t.TempDir(), "absolute-id")} {
+		if _, err := host.persistCommandLineAuths(
+			t.Context(),
+			[]pluginapi.AuthData{{ID: id, Provider: "provider", StorageJSON: []byte(`{"type":"provider"}`)}},
+		); err == nil {
+			t.Fatalf("invalid plugin account id %q accepted", id)
+		}
 	}
 }
 

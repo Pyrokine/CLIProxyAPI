@@ -876,11 +876,22 @@ func (h *Handler) buildAuthFileEntry(auth *coreauth.Auth) gin.H {
 			entry["oauth_provider"] = canonical
 		}
 	}
+	if strings.EqualFold(strings.TrimSpace(auth.Provider), "claude") {
+		for _, key := range []string{"organization_type", "rate_limit_tier"} {
+			if value := strings.TrimSpace(claude.ReadMetadataString(&auth.Metadata, key)); value != "" {
+				entry[key] = value
+			}
+		}
+	}
+	if !runtimeOnly && auth.AuthKind() == coreauth.AuthKindOAuth {
+		entry["requires_sign_in"] = false
+	}
 	if !runtimeOnly && auth.AuthKind() == coreauth.AuthKindOAuth && auth.LastError != nil &&
 		(auth.LastError.Code == "refresh_token_expired" || coreauth.HasDisabledInvalidGrantFailure(auth) ||
 			coreauth.HasUnauthorizedAuthFailure(auth) && auth.LastError.Message == "invalid_grant") {
 		entry["requires_sign_in"] = true
 		entry["renewal_state"] = "sign_in_required"
+		entry["next_action"] = "sign_in"
 		if statusMessage == "" {
 			entry["status_message"] = "Sign in again to renew this credential"
 		}
@@ -3475,7 +3486,7 @@ func (h *Handler) removeAuth(ctx context.Context, authDir, id string) error {
 	return errRemove
 }
 
-func (h *Handler) deleteTokenRecord(ctx context.Context, path string) error {
+func (h *Handler) deleteTokenRecord(ctx context.Context, path string, version coreauth.PersistedVersion) error {
 	if strings.TrimSpace(path) == "" {
 		return fmt.Errorf("auth path is empty")
 	}
@@ -3490,13 +3501,6 @@ func (h *Handler) deleteTokenRecord(ctx context.Context, path string) error {
 		}
 		RecordMutationEffect(ctx, "credential.deleted", "credential")
 		return nil
-	}
-	version, errVersion := coreauth.ReadPersistedVersion(path)
-	if errVersion != nil {
-		if errors.Is(errVersion, os.ErrNotExist) {
-			return nil
-		}
-		return fmt.Errorf("read auth version before deletion: %w", errVersion)
 	}
 	deleted, errDelete := versionedStore.DeleteIfVersion(ctx, path, version)
 	if errDelete != nil {
@@ -3528,6 +3532,10 @@ func (h *Handler) saveTokenRecord(
 	if record == nil {
 		return "", fmt.Errorf("token record is nil")
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	ctx, cleanupLegacyFiles := coreauth.DeferAuthFileCleanup(ctx)
 	authDir = strings.TrimSpace(authDir)
 	if authDir == "" {
 		return "", fmt.Errorf("auth directory not configured")
@@ -3572,6 +3580,8 @@ func (h *Handler) saveTokenRecord(
 		if fileName == "." || fileName == "" {
 			return "", fmt.Errorf("token record file name is empty")
 		}
+		fileName = coreauth.EnsureAuthJSONFileName(fileName)
+		record.FileName = fileName
 		record.Attributes["path"] = filepath.Join(authDir, fileName)
 	}
 	targetPath := strings.TrimSpace(record.Attributes["path"])
@@ -3607,12 +3617,9 @@ func (h *Handler) saveTokenRecord(
 	var legacyClaude *coreauth.Auth
 	var legacyClaudeVersion coreauth.PersistedVersion
 	var legacyClaudeAuths []*coreauth.Auth
-	cleanupLegacyClaude := func(savedPath string) error {
+	cleanupLegacyClaude := func(ctx context.Context) error {
 		if legacyClaude == nil {
 			return nil
-		}
-		if strings.TrimSpace(savedPath) == "" {
-			return fmt.Errorf("canonical Claude credential was not persisted; legacy retained")
 		}
 		versionedStore, ok := store.(coreauth.VersionedStore)
 		if !ok {
@@ -3763,6 +3770,16 @@ func (h *Handler) saveTokenRecord(
 				if errMerge := coreauth.MergeExistingAuthMetadata(record, legacyClaude.Metadata); errMerge != nil {
 					return "", fmt.Errorf("preserve Claude legacy settings: %w", errMerge)
 				}
+				if errCleanup := coreauth.FinishAuthFileCleanup(
+					saveCtx, func(cleanupCtx context.Context) error {
+						if err := cleanupLegacyClaude(cleanupCtx); err != nil {
+							return fmt.Errorf("canonical Claude credential saved but legacy cleanup failed: %w", err)
+						}
+						return nil
+					},
+				); errCleanup != nil {
+					return "", errCleanup
+				}
 			}
 		}
 		var path string
@@ -3775,8 +3792,8 @@ func (h *Handler) saveTokenRecord(
 			path, err = store.Save(saveCtx, record)
 		}
 		if err == nil {
-			if xaiLogin && strings.TrimSpace(path) == "" {
-				return "", fmt.Errorf("xAI credential was not persisted")
+			if coreauth.HasAuthCreationIntent(saveCtx) && strings.TrimSpace(path) == "" {
+				return "", fmt.Errorf("credential was not persisted")
 			}
 			if strings.TrimSpace(path) != "" {
 				RecordMutationEffect(saveCtx, "credential.persisted", "credential")
@@ -3839,13 +3856,7 @@ func (h *Handler) saveTokenRecord(
 				return savedPath, fmt.Errorf("failed to synchronize auth runtime: %w", errHook)
 			}
 		}
-		if errCleanup := cleanupLegacyClaude(savedPath); errCleanup != nil {
-			return savedPath, fmt.Errorf(
-				"canonical Claude credential saved but legacy cleanup failed: %w",
-				errCleanup,
-			)
-		}
-		return savedPath, nil
+		return savedPath, cleanupLegacyFiles(ctx)
 	}
 
 	var savedPath string
@@ -3879,10 +3890,10 @@ func (h *Handler) saveTokenRecord(
 		},
 	)
 	if errMutate != nil {
-		return "", errMutate
+		return savedPath, errMutate
 	}
 	if updated == nil {
-		return "", fmt.Errorf("persisted auth mutation was superseded")
+		return savedPath, fmt.Errorf("persisted auth mutation was superseded")
 	}
 
 	RecordMutationEffect(ctx, "credential.published", "credential")
@@ -3890,7 +3901,7 @@ func (h *Handler) saveTokenRecord(
 		*saved[0] = updated.Clone()
 	}
 	if errSync := h.disableSupersededFileAuths(mutationCtx, targetPath, updated); errSync != nil {
-		return "", errSync
+		return savedPath, errSync
 	}
 	h.syncQuotaSchedulerForAuth(updated)
 	if h.postAuthPersistHook != nil {
@@ -3898,13 +3909,7 @@ func (h *Handler) saveTokenRecord(
 			return savedPath, fmt.Errorf("failed to synchronize auth runtime: %w", errHook)
 		}
 	}
-	if errCleanup := cleanupLegacyClaude(savedPath); errCleanup != nil {
-		return savedPath, fmt.Errorf(
-			"canonical Claude credential saved but legacy cleanup failed: %w",
-			errCleanup,
-		)
-	}
-	return savedPath, nil
+	return savedPath, cleanupLegacyFiles(ctx)
 }
 
 func (h *Handler) saveOAuthTokenRecord(

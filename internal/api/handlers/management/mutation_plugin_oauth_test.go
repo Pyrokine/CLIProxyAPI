@@ -63,7 +63,7 @@ func TestMutationPluginOAuthCreationRunsWorkerAndKeepsStatusReadOnly(t *testing.
 				sessions := oauthSessions
 				dir := t.TempDir()
 				oldPath := filepath.Join(dir, "first.json")
-				old := []byte(`{"type":"custom-sso","value":"old"}`)
+				old := []byte(`{"type":"custom-sso","value":"old","note":"keep","prefix":"team"}`)
 				if err := os.WriteFile(oldPath, old, 0o600); err != nil {
 					t.Fatal(err)
 				}
@@ -218,9 +218,25 @@ func TestMutationPluginOAuthCreationRunsWorkerAndKeepsStatusReadOnly(t *testing.
 					t.Fatalf("terminal=%+v failSave=%t", session, failSave)
 				}
 				current, exists := manager.GetByID(previous.ID)
-				if !exists ||
-					current.Metadata["value"] != map[bool]string{false: "new", true: "old"}[failSave] {
-					t.Fatalf("runtime restoration/publication changed: exists=%t", exists)
+				wantValue := map[bool]string{false: "new", true: "old"}[failSave]
+				if !exists || current.Metadata["value"] != wantValue ||
+					current.Metadata["note"] != "keep" || current.Prefix != "team" {
+					t.Fatalf("runtime restoration/publication changed: exists=%t credential=%+v", exists, current)
+				}
+				raw, err := os.ReadFile(oldPath)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var disk map[string]any
+				if err := json.Unmarshal(raw, &disk); err != nil || disk["value"] != wantValue ||
+					disk["note"] != "keep" || disk["prefix"] != "team" {
+					t.Fatalf("persisted credential=%v, want value=%s with saved settings: %v", disk, wantValue, err)
+				}
+				store.mu.Lock()
+				matchesDurable := reflect.DeepEqual(store.persisted[oldPath], raw)
+				store.mu.Unlock()
+				if !matchesDurable {
+					t.Fatal("local credential and durable store differ")
 				}
 				_, secondErr := os.Stat(filepath.Join(dir, "second.json"))
 				if failSave && !errors.Is(secondErr, os.ErrNotExist) || !failSave && secondErr != nil {

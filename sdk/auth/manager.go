@@ -121,6 +121,16 @@ func (m *Manager) Login(ctx context.Context, provider string, cfg *config.Config
 			return record, "", fmt.Errorf("cliproxy auth: %w", err)
 		}
 	}
+	if authDir == "" {
+		if localStore, ok := m.store.(*FileTokenStore); ok {
+			authDir = localStore.baseDirSnapshot()
+		}
+	}
+	if record.FileName == "" && !filepath.IsAbs(record.ID) && !strings.ContainsAny(record.ID, "/\\") {
+		if errName := coreauth.NormalizePluginPersistFileName(authDir, record); errName != nil {
+			return record, "", errName
+		}
+	}
 	if strings.EqualFold(strings.TrimSpace(record.Provider), "meta") && authDir != "" {
 		fileName, errFind := findExistingMetaCredential(ctx, authDir, record)
 		if errFind != nil {
@@ -225,10 +235,10 @@ func (m *Manager) Login(ctx context.Context, provider string, cfg *config.Config
 		savedPath, err = m.store.Save(persistCtx, record)
 	}
 	if err != nil {
-		return record, "", err
+		return record, savedPath, err
 	}
-	if xaiLogin && strings.TrimSpace(savedPath) == "" {
-		return record, "", fmt.Errorf("xAI credential was not persisted")
+	if strings.TrimSpace(savedPath) == "" {
+		return record, "", fmt.Errorf("cliproxy auth: credential was not persisted")
 	}
 
 	if legacyClaudeCredential != nil {
@@ -280,11 +290,17 @@ func readExistingCredentialMetadata(authDir string, record *coreauth.Auth) (map[
 	if fileName == "" {
 		return nil, nil
 	}
-	path := fileName
-	if !filepath.IsAbs(path) {
-		path = filepath.Join(authDir, path)
+	path := strings.TrimSpace(record.Attributes[coreauth.AttributePath])
+	if path == "" {
+		path = coreauth.EnsureAuthJSONFileName(fileName)
+		if !filepath.IsAbs(path) {
+			if !filepath.IsLocal(path) {
+				return nil, fmt.Errorf("cliproxy auth: invalid credential path")
+			}
+			path = filepath.Join(authDir, path)
+		}
 	}
-	raw, errRead := os.ReadFile(path)
+	raw, errRead := internalauth.ReadTokenFile(path)
 	if errors.Is(errRead, os.ErrNotExist) {
 		return nil, nil
 	}

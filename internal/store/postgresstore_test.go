@@ -296,42 +296,68 @@ func TestPostgresStoreDeleteFailureRestoresLocalFile(t *testing.T) {
 }
 
 func TestPostgresStoreDeleteIfVersionCapturesLocalBeforeDatabaseMutation(t *testing.T) {
-	store, state := newPostgresStoreForTest(t)
-	auth := &cliproxyauth.Auth{
-		ID:       "versioned.json",
-		FileName: "versioned.json",
-		Metadata: map[string]any{"type": "codex", "token": "old"},
-	}
-	path, errSave := store.Save(context.Background(), auth)
-	if errSave != nil {
-		t.Fatalf("Save() error = %v", errSave)
-	}
-	version, errVersion := cliproxyauth.ReadPersistedVersion(path)
-	if errVersion != nil {
-		t.Fatalf("ReadPersistedVersion() error = %v", errVersion)
-	}
-	state.mu.Lock()
-	state.localPath = path
-	state.mu.Unlock()
+	for _, capturedMirror := range []bool{false, true} {
+		t.Run(
+			fmt.Sprint(capturedMirror), func(t *testing.T) {
+				store, state := newPostgresStoreForTest(t)
+				auth := &cliproxyauth.Auth{
+					ID:       "versioned.json",
+					FileName: "versioned.json",
+					Metadata: map[string]any{"type": "codex", "token": "old"},
+				}
+				path, errSave := store.Save(context.Background(), auth)
+				if errSave != nil {
+					t.Fatalf("Save() error = %v", errSave)
+				}
+				version, errVersion := cliproxyauth.ReadPersistedVersion(path)
+				if errVersion != nil {
+					t.Fatalf("ReadPersistedVersion() error = %v", errVersion)
+				}
+				if capturedMirror {
+					captured, matched, err := cliproxyauth.CaptureFileIfVersion(path, version)
+					if err != nil || !matched {
+						t.Fatalf("capture plugin rollback mirror = %v, %v", matched, err)
+					}
+					t.Cleanup(
+						func() {
+							if err := captured.Commit(); err != nil {
+								t.Error(err)
+							}
+						},
+					)
+				}
+				state.mu.Lock()
+				state.localPath = path
+				state.mu.Unlock()
 
-	deleted, errDelete := store.DeleteIfVersion(context.Background(), path, version)
-	if errDelete != nil || !deleted {
-		t.Fatalf("DeleteIfVersion() = (%t, %v), want deleted", deleted, errDelete)
-	}
-	state.mu.Lock()
-	localMissingAtQuery := state.localMissingAtQuery
-	beginCalls := state.beginCalls
-	queryCalls := state.queryCalls
-	commitCalls := state.commitCalls
-	state.mu.Unlock()
-	if !localMissingAtQuery {
-		t.Fatal("database mutation started before the expected local version was captured")
-	}
-	if beginCalls != 1 || queryCalls != 1 || commitCalls != 1 {
-		t.Fatalf("database calls = begin:%d query:%d commit:%d, want 1 each", beginCalls, queryCalls, commitCalls)
-	}
-	if _, errStat := os.Stat(path); !errors.Is(errStat, os.ErrNotExist) {
-		t.Fatalf("local credential remains after committed deletion: %v", errStat)
+				deleted, errDelete := store.DeleteIfVersion(context.Background(), path, version)
+				if errDelete != nil || !deleted {
+					t.Fatalf("DeleteIfVersion() = (%t, %v), want deleted", deleted, errDelete)
+				}
+				state.mu.Lock()
+				localMissingAtQuery := state.localMissingAtQuery
+				beginCalls := state.beginCalls
+				queryCalls := state.queryCalls
+				commitCalls := state.commitCalls
+				persistedID, persistedPayload := state.id, state.payload
+				state.mu.Unlock()
+				if persistedID != "" || persistedPayload != "" {
+					t.Fatal("database still contains the rolled back credential")
+				}
+				if !localMissingAtQuery {
+					t.Fatal("database mutation started before the expected local version was captured")
+				}
+				if beginCalls != 1 || queryCalls != 1 || commitCalls != 1 {
+					t.Fatalf(
+						"database calls = begin:%d query:%d commit:%d, want 1 each", beginCalls, queryCalls,
+						commitCalls,
+					)
+				}
+				if _, errStat := os.Stat(path); !errors.Is(errStat, os.ErrNotExist) {
+					t.Fatalf("local credential remains after committed deletion: %v", errStat)
+				}
+			},
+		)
 	}
 }
 

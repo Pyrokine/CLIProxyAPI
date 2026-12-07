@@ -238,6 +238,39 @@ func (s *emptyPathManagerStore) Delete(context.Context, string) error {
 	return nil
 }
 
+func TestManagerLoginCanonicalAndLegacySettings(t *testing.T) {
+	dir := t.TempDir()
+	writeManagerCredential(
+		t, filepath.Join(dir, "7"),
+		map[string]any{
+			"type": "provider", "account_id": "7", "access_token": "old", "note": "legacy", "prefix": "team",
+		},
+	)
+	canonical := filepath.Join(dir, "provider-7.json")
+	writeManagerCredential(
+		t, canonical, map[string]any{
+			"type": "provider", "account_id": "7", "access_token": "stale", "note": "canonical",
+			"proxy_url": "http://proxy.example.invalid",
+		},
+	)
+	record := &coreauth.Auth{
+		ID: "7", Provider: "provider",
+		Metadata: map[string]any{"type": "provider", "account_id": "7", "access_token": "new"},
+	}
+	manager := NewManager(NewFileTokenStore(), recordManagerAuthenticator{provider: "provider", record: record})
+	actual, path, err := manager.Login(t.Context(), "provider", &config.Config{AuthDir: dir}, nil)
+	if err != nil || path != canonical || actual.ID != "7" || actual.FileName != "provider-7.json" {
+		t.Fatalf("canonical login = %q, %#v, %v", path, actual, err)
+	}
+	saved := readManagerCredential(t, path)
+	if saved["access_token"] != "new" || saved["note"] != "canonical" || saved["prefix"] != "team" || actual.ProxyURL != "http://proxy.example.invalid" {
+		t.Fatalf("canonical/legacy precedence = %#v", saved)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "7")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("legacy credential remains: %v", err)
+	}
+}
+
 func TestManagerLoginPreservesExistingCredentialMetadata(t *testing.T) {
 	authDir := t.TempDir()
 	fileName := "demo.json"

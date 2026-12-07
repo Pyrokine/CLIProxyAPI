@@ -1,7 +1,6 @@
 package store
 
 import (
-	"encoding/json"
 	"fmt"
 	"io/fs"
 	"os"
@@ -54,8 +53,8 @@ func readStoredAuthMetadata(path string) ([]byte, map[string]any, error) {
 	if len(data) == 0 {
 		return nil, nil, nil
 	}
-	metadata := make(map[string]any)
-	if err := json.Unmarshal(data, &metadata); err != nil {
+	metadata, err := cliproxyauth.DecodeCredentialMetadata(data)
+	if err != nil {
 		return nil, nil, fmt.Errorf("unmarshal auth json: %w", err)
 	}
 	cliproxyauth.NormalizeCredentialMetadata(metadata)

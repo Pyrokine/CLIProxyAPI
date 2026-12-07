@@ -294,6 +294,59 @@ func TestFusionRPCAuthPortalAndDataProviderRemainSeparate(t *testing.T) {
 	}
 }
 
+func TestPluginSSEFramingKeepsFieldsAcrossChunkBoundaries(t *testing.T) {
+	for _, newline := range []string{"\n", "\r\n", "\r"} {
+		wire := ": heartbeat" + newline + newline + "extension: value" + newline + "id: 7" + newline + "retry: 10" + newline + "data" + newline + `data: {"type":"response.output_text.delta",` + newline + `data: "delta":"answer"}` + newline + newline + `data: {"type":"response.completed"}` + newline + newline
+		for _, fragmented := range []bool{false, true} {
+			in := make(chan pluginapi.ExecutorStreamChunk, len(wire))
+			if fragmented {
+				for i := range len(wire) {
+					in <- pluginapi.ExecutorStreamChunk{Payload: []byte(wire[i : i+1])}
+				}
+			} else {
+				in <- pluginapi.ExecutorStreamChunk{Payload: []byte(wire)}
+			}
+			close(in)
+			var chunks []pluginapi.ExecutorStreamChunk
+			for chunk := range deframeExecutorStream(t.Context(), in, sdktranslator.FormatOpenAIResponse, true) {
+				if chunk.Err != nil {
+					t.Fatal(chunk.Err)
+				}
+				chunks = append(chunks, chunk)
+			}
+			if len(chunks) != 3 {
+				t.Fatalf("newline=%q fragmented=%t chunks=%q", newline, fragmented, chunks)
+			}
+			data, framed := executorSSEData(chunks[1].Payload)
+			if !framed || string(data) != "\n{\"type\":\"response.output_text.delta\",\n\"delta\":\"answer\"}" || !executorStreamHasOutput(data) || !bytes.Contains(
+				chunks[1].Payload, []byte("extension: value\n"),
+			) {
+				t.Fatalf("newline=%q fragmented=%t data=%q event=%q", newline, fragmented, data, chunks[1].Payload)
+			}
+		}
+	}
+	for _, strict := range []bool{false, true} {
+		in := make(chan pluginapi.ExecutorStreamChunk, 1)
+		in <- pluginapi.ExecutorStreamChunk{Payload: []byte(`data: {"type":"response.completed"}`)}
+		close(in)
+		chunk := <-deframeExecutorStream(t.Context(), in, sdktranslator.FormatOpenAIResponse, strict)
+		if (chunk.Err != nil) != strict {
+			t.Fatalf("strict=%t chunk=%+v", strict, chunk)
+		}
+	}
+	in := make(chan pluginapi.ExecutorStreamChunk, 1)
+	in <- pluginapi.ExecutorStreamChunk{
+		Payload: append(
+			[]byte("data: "), bytes.Repeat([]byte{'x'}, maxPluginSSEEventBytes)...,
+		),
+	}
+	close(in)
+	chunk := <-deframeExecutorStream(t.Context(), in, sdktranslator.FormatOpenAIResponse, true)
+	if chunk.Err == nil || len(chunk.Payload) != 0 {
+		t.Fatal("oversized event escaped the framing limit")
+	}
+}
+
 func TestFusionStreamDeframesAndRejectsUnconfirmedEnd(t *testing.T) {
 	for _, complete := range []bool{false, true} {
 		in := make(chan pluginapi.ExecutorStreamChunk, 4)
