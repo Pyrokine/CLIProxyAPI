@@ -13,6 +13,7 @@ import (
 	authfile "github.com/Pyrokine/CLIProxyAPI/v6/internal/auth"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/auth/codex"
 	kimiauth "github.com/Pyrokine/CLIProxyAPI/v6/internal/auth/kimi"
+	"github.com/Pyrokine/CLIProxyAPI/v6/internal/config"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/runtime/geminicli"
 	coreauth "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/auth"
 	"github.com/Pyrokine/CLIProxyAPI/v6/sdk/pluginapi"
@@ -145,6 +146,19 @@ func synthesizeFileAuthsRaw(ctx *SynthesisContext, fullPath string, data []byte)
 	}
 	t, _ := metadata["type"].(string)
 	provider := strings.ToLower(strings.TrimSpace(t))
+	if provider == "claude" {
+		if rawTTL, exists := metadata["cloak_cache_ttl"]; exists {
+			ttl, ok := rawTTL.(string)
+			if !ok {
+				return nil, fmt.Errorf("cloak_cache_ttl must be a string")
+			}
+			normalized, err := config.NormalizeClaudeCacheTTL(ttl)
+			if err != nil {
+				return nil, fmt.Errorf("cloak_cache_ttl: %w", err)
+			}
+			metadata["cloak_cache_ttl"] = normalized
+		}
+	}
 	if ctx.PluginAuthParser != nil {
 		parseCtx := ctx.Context
 		if parseCtx == nil {
@@ -225,6 +239,14 @@ func synthesizeFileAuthsRaw(ctx *SynthesisContext, fullPath string, data []byte)
 				if _, inherited := auth.Attributes[coreauth.AttributeFilePriority]; inherited {
 					if setter, ok := auth.Storage.(interface{ SetMetadata(map[string]any) }); ok {
 						setter.SetMetadata(auth.Metadata)
+					}
+				}
+				if provider == "claude" && strings.EqualFold(strings.TrimSpace(auth.Provider), "claude") {
+					if ttl, specified := metadata["cloak_cache_ttl"]; specified {
+						if auth.Metadata == nil {
+							auth.Metadata = make(map[string]any)
+						}
+						auth.Metadata["cloak_cache_ttl"] = ttl
 					}
 				}
 				if errHeaders := coreauth.ApplyCustomHeadersFromMetadata(auth); errHeaders != nil {

@@ -140,6 +140,12 @@ func (a *ClaudeAuthenticator) Login(ctx context.Context, cfg *config.Config, opt
 	if tokenStorage.OrganizationName != "" {
 		metadata["organization_name"] = tokenStorage.OrganizationName
 	}
+	if tokenStorage.OrganizationType != "" {
+		metadata["organization_type"] = tokenStorage.OrganizationType
+	}
+	if tokenStorage.RateLimitTier != "" {
+		metadata["rate_limit_tier"] = tokenStorage.RateLimitTier
+	}
 	if len(tokenStorage.DeviceIDs) > 0 {
 		metadata[claude.DeviceIDsMetadataKey] = append([]string(nil), tokenStorage.DeviceIDs...)
 	}

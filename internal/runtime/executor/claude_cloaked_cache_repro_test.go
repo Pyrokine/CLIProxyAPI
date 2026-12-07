@@ -859,7 +859,7 @@ func TestClaudeCloakedRequestKeepsPinnedDateAfterCalendarChange(t *testing.T) {
 		SourceFormat: sdktranslator.FormatClaude,
 		Headers:      http.Header{"X-Session-ID": {"date-pin-session"}},
 	}
-	sessionID := helps.ClaudeAgentSessionUUIDForRequest(options.Headers, payload, payload, false)
+	sessionID := helps.ClaudeAgentSessionUUIDForRequest(options.Headers, payload, payload, false, "")
 	key, _, _, _, _ := helps.BeginClaudeContinuity(
 		claudeDiagnosticsCredentialIdentity(auth),
 		sessionID,

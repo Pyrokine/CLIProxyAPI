@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -35,6 +36,10 @@ type claudeDiagnosticsEntry struct {
 	previousMessageID string
 	previousRequestID string
 	promptID          string
+	promptIndex       int
+	turnIndex         int
+	hasPrompt         bool
+	billingInput      [32]byte
 	pinnedDate        string
 	minimumSequence   uint64
 	committedSequence uint64
@@ -125,8 +130,62 @@ func BeginClaudeContinuity(
 	return key, sequence, entry.previousMessageID, entry.previousRequestID, activePromptID
 }
 
+type ClaudeBillingTurn struct {
+	PromptIndex int
+	TurnIndex   int
+	Origin      string
+	input       [32]byte
+}
+
+func NextClaudeBillingTurn(key string, newPrompt bool, entrypoint string, payloads ...[]byte) ClaudeBillingTurn {
+	claudeDiagnosticsState.Lock()
+	entry := claudeDiagnosticsState.entries[key]
+	claudeDiagnosticsState.Unlock()
+	turn := ClaudeBillingTurn{PromptIndex: entry.promptIndex, TurnIndex: entry.turnIndex + 1, Origin: "human"}
+	if !entry.hasPrompt {
+		turn.PromptIndex, turn.TurnIndex = 0, 1
+	} else if newPrompt {
+		turn.PromptIndex++
+		turn.TurnIndex = 1
+	}
+	if len(payloads) > 0 {
+		if messages := gjson.GetBytes(payloads[0], "messages"); messages.IsArray() {
+			turn.input = sha256.Sum256([]byte(messages.Raw))
+			if entry.hasPrompt && turn.input == entry.billingInput {
+				turn.PromptIndex, turn.TurnIndex = entry.promptIndex, entry.turnIndex
+			}
+		}
+		billing := gjson.GetBytes(payloads[0], "system")
+		text := billing.String()
+		if billing.IsArray() {
+			text = billing.Get("0.text").String()
+		}
+		if strings.HasPrefix(text, "x-anthropic-billing-header:") {
+			for _, field := range []struct {
+				name    string
+				target  *int
+				minimum int
+			}{{"cc_prompt_index=", &turn.PromptIndex, 0}, {"cc_turn_index=", &turn.TurnIndex, 1}} {
+				if _, rest, found := strings.Cut(text, field.name); found {
+					value, _, _ := strings.Cut(rest, ";")
+					if parsed, err := strconv.Atoi(strings.TrimSpace(value)); err == nil && parsed >= field.minimum {
+						*field.target = parsed
+					}
+				}
+			}
+		}
+	}
+	switch entrypoint {
+	case "sdk-cli":
+		turn.Origin = "sdk"
+	case "sdk-ts", "sdk-py":
+		turn.Origin = "sdk"
+	}
+	return turn
+}
+
 // PinClaudeSessionDate keeps the first calendar date for a live continuity session.
-func PinClaudeSessionDate(key, date string) string {
+func PinClaudeSessionDate(key, date string, legacyKeys ...string) string {
 	key = strings.TrimSpace(key)
 	date = strings.TrimSpace(date)
 	if key == "" || date == "" {
@@ -139,6 +198,13 @@ func PinClaudeSessionDate(key, date string) string {
 		return date
 	}
 	if entry.pinnedDate == "" {
+		for _, legacyKey := range legacyKeys {
+			legacy, found := claudeDiagnosticsState.entries[legacyKey]
+			if found && legacy.pinnedDate != "" && time.Now().Before(legacy.expiresAt) {
+				date = legacy.pinnedDate
+				break
+			}
+		}
 		entry.pinnedDate = date
 		claudeDiagnosticsState.entries[key] = entry
 	}
@@ -163,10 +229,26 @@ func BeginClaudeDiagnostics(credentialIdentity, sessionID string) (
 // It commits the upstream message ID (msg_01...), request ID (req_01...), and prompt ID (cc_prompt_id).
 // A non-empty messageID is required so incomplete/truncated streams do not advance sequence.
 func CommitClaudeContinuity(key string, sequence uint64, messageID, requestID string, promptIDs ...string) {
+	promptID := ""
+	if len(promptIDs) > 0 {
+		promptID = promptIDs[0]
+	}
+	if strings.TrimSpace(messageID) == "" {
+		return
+	}
+	CommitClaudeContinuityTurn(key, sequence, messageID, requestID, promptID, ClaudeBillingTurn{PromptIndex: -1})
+}
+
+func CommitClaudeContinuityTurn(
+	key string,
+	sequence uint64,
+	messageID, requestID, promptID string,
+	turn ClaudeBillingTurn,
+) {
 	key = strings.TrimSpace(key)
 	messageID = strings.TrimSpace(messageID)
 	requestID = strings.TrimSpace(requestID)
-	if key == "" || sequence == 0 || messageID == "" {
+	if key == "" || sequence == 0 || messageID == "" && !isValidClaudePromptID(promptID) {
 		return
 	}
 	now := time.Now()
@@ -179,16 +261,20 @@ func CommitClaudeContinuity(key string, sequence uint64, messageID, requestID st
 		return
 	}
 	claudeDiagnosticsState.nextAccess++
-	entry.previousMessageID = messageID
+	if messageID != "" {
+		entry.previousMessageID = messageID
+	}
 	if requestID != "" && claudeRequestIDPattern.MatchString(requestID) {
 		entry.previousRequestID = requestID
 	} else {
 		entry.previousRequestID = ""
 	}
-	if len(promptIDs) > 0 {
-		if pID := strings.TrimSpace(promptIDs[0]); pID != "" && isValidClaudePromptID(pID) {
-			entry.promptID = strings.ToLower(pID)
-		}
+	if isValidClaudePromptID(promptID) {
+		entry.promptID = strings.ToLower(strings.TrimSpace(promptID))
+	}
+	if turn.PromptIndex >= 0 && turn.TurnIndex > 0 {
+		entry.promptIndex, entry.turnIndex, entry.hasPrompt = turn.PromptIndex, turn.TurnIndex, true
+		entry.billingInput = turn.input
 	}
 	entry.committedSequence = sequence
 	entry.lastAccess = claudeDiagnosticsState.nextAccess
@@ -287,6 +373,7 @@ func IsClaudeNewPromptTurn(body []byte) bool {
 var (
 	claudePrevReqBillingPattern  = regexp.MustCompile(`\s*cc_prev_req=[^;]+;`)
 	claudePromptIDBillingPattern = regexp.MustCompile(`\s*cc_prompt_id=[^;]+;`)
+	claudeTurnBillingPattern     = regexp.MustCompile(`\s*cc_(?:turn_origin|prompt_index|turn_index)=[^;]+;`)
 )
 
 func isClaudeProbeRequest(body []byte) bool {
@@ -537,9 +624,10 @@ func claudeBillingTextWithoutRequestTags(body []byte) (original, cleaned string)
 	return billingText, claudePromptIDBillingPattern.ReplaceAllString(cleaned, "")
 }
 
-// StripClaudeBillingTags removes cc_prev_req and cc_prompt_id from the billing header in body.
+// StripClaudeBillingTags removes request continuity and turn tags from the billing header.
 func StripClaudeBillingTags(body []byte) []byte {
 	billingText, cleaned := claudeBillingTextWithoutRequestTags(body)
+	cleaned = claudeTurnBillingPattern.ReplaceAllString(cleaned, "")
 	if cleaned != billingText {
 		updated, err := sjson.SetBytes(body, "system.0.text", cleaned)
 		if err == nil {
@@ -550,7 +638,7 @@ func StripClaudeBillingTags(body []byte) []byte {
 }
 
 // InjectClaudeBillingTags 向已有 billing header 写入连续请求和主会话来源标签
-func InjectClaudeBillingTags(body []byte, prevReq, promptID string) []byte {
+func InjectClaudeBillingTags(body []byte, prevReq, promptID string, turns ...ClaudeBillingTurn) []byte {
 	billingText, cleaned := claudeBillingTextWithoutRequestTags(body)
 	if billingText == "" {
 		return body
@@ -565,9 +653,22 @@ func InjectClaudeBillingTags(body []byte, prevReq, promptID string) []byte {
 	if promptID != "" {
 		cleaned += " cc_prompt_id=" + promptID + ";"
 	}
-	if !IsClaudeSubagentRequest(nil, body) && !IsClaudeProbeOrHelperRequest(body) &&
-		!strings.Contains(cleaned, "cc_turn_origin=") {
-		cleaned += " cc_turn_origin=human;"
+	if !IsClaudeSubagentRequest(nil, body) && !IsClaudeProbeOrHelperRequest(body) {
+		origin := "human"
+		if len(turns) > 0 && turns[0].Origin == "sdk" {
+			origin = "sdk"
+		}
+		if !strings.Contains(cleaned, "cc_turn_origin=") {
+			cleaned += " cc_turn_origin=" + origin + ";"
+		}
+		if len(turns) > 0 && promptID != "" {
+			if !strings.Contains(cleaned, "cc_prompt_index=") {
+				cleaned += fmt.Sprintf(" cc_prompt_index=%d;", turns[0].PromptIndex)
+			}
+			if !strings.Contains(cleaned, "cc_turn_index=") {
+				cleaned += fmt.Sprintf(" cc_turn_index=%d;", turns[0].TurnIndex)
+			}
+		}
 	}
 	updated, err := sjson.SetBytes(body, "system.0.text", cleaned)
 	if err == nil {

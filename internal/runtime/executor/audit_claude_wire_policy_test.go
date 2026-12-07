@@ -103,6 +103,42 @@ func TestAuditClaudeExplicitLegacyCloakSettingsReachTransport(t *testing.T) {
 	}
 }
 
+func TestAuditClaudeBillingSystemOverrideKeepsExplicitIdentity(t *testing.T) {
+	const promptID = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+	const billing = "x-anthropic-billing-header: cc_version=2.1.280.abc; cc_entrypoint=cli; " +
+		"cch=00000; cc_prompt_id=" + promptID + "; cc_prev_req=req_operator;"
+	cfg := &config.Config{}
+	cfg.Payload.Override = []config.PayloadRule{{
+		Models: []config.PayloadModelRule{{Name: "claude-opus-4-7", Protocol: "claude"}},
+		Params: map[string]any{"system": []any{
+			map[string]any{"type": "text", "text": billing},
+			map[string]any{"type": "text", "text": "Operator-owned guidance"},
+		}},
+	}}
+	credential := fingerprintAuth("claude-code-cli", "https://api.anthropic.com")
+	credential.ID = t.Name()
+	opts := fingerprintOptions()
+	opts.Metadata[core.ExecutionSessionMetadataKey] = uuid.NewString()
+	prepared, err := NewClaudeExecutor(cfg).prepareClaudeRequest(
+		t.Context(), credential, fingerprintRequest(fingerprintPayload), opts, false,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := io.ReadAll(prepared.httpReq.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := gjson.GetBytes(body, "system.0.text").String()
+	if extractTag(got, "cc_prompt_id=") != promptID || extractTag(got, "cc_prev_req=") != "req_operator" ||
+		gjson.GetBytes(body, "system.1.text").String() != "Operator-owned guidance" {
+		t.Fatalf("explicit system identity changed: %s", body)
+	}
+	if signed, err := signAnthropicMessagesBody(body); err != nil || !bytes.Equal(signed, body) {
+		t.Fatalf("final CCH mismatch: %v body=%s", err, body)
+	}
+}
+
 func TestAuditClaudeBillingSurvivesFinalRulesAndSensitiveWords(t *testing.T) {
 	for _, system := range []string{"control", "string", "array"} {
 		for _, sensitive := range []bool{false, true} {

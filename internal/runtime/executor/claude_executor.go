@@ -7,6 +7,7 @@ import (
 	"compress/gzip"
 	"compress/zlib"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -50,6 +51,8 @@ type ClaudeExecutor struct {
 	oauthProfileFetcher claudeOAuthProfileFetcher
 	webSearchResults    *cache.ClaudeSearchReplayCache
 }
+
+type claudeDeviceProfileContextKey struct{}
 
 const claudeFingerprintSalt = "59cf53e54c78"
 
@@ -711,6 +714,13 @@ func (e *ClaudeExecutor) prepareClaudeRequest(
 		e.cfg,
 	)
 	confirmedClaudeCode := claudeCodeDetection.Confirmed
+	if helps.ClaudeDeviceProfileStabilizationEnabled(e.cfg) && confirmedClaudeCode {
+		profile, errProfile := helps.ResolveClaudeDeviceProfileRequired(ctx, auth, apiKey, incomingHeaders, e.cfg)
+		if errProfile != nil {
+			return nil, errProfile
+		}
+		ctx = context.WithValue(ctx, claudeDeviceProfileContextKey{}, profile)
+	}
 	claudeSessionID := ""
 	if fingerprint.ProfileClaudeCodeCLI {
 		claudeSessionID = helps.ClaudeAgentSessionUUIDForRequest(
@@ -718,6 +728,7 @@ func (e *ClaudeExecutor) prepareClaudeRequest(
 			originalPayload,
 			req.Payload,
 			confirmedClaudeCode,
+			claudeDiagnosticsCredentialIdentity(auth),
 			opts.Metadata,
 			req.Metadata,
 		)
@@ -930,6 +941,17 @@ func (e *ClaudeExecutor) prepareClaudeRequest(
 		cloaked,
 		confirmedClaudeCode,
 	)
+	cacheRuleSource := []byte(`{}`)
+	for _, section := range []string{"system", "messages", "tools"} {
+		if touchedPayloadPaths[section] {
+			if value := gjson.GetBytes(body, section); value.Exists() {
+				cacheRuleSource, err = sjson.SetRawBytes(cacheRuleSource, section, []byte(value.Raw))
+				if err != nil {
+					return nil, fmt.Errorf("preserve Claude payload cache controls: %w", err)
+				}
+			}
+		}
+	}
 	if cpaOwnsCacheControl {
 		body = ensureCacheControl(body, touchedPayloadPaths["system"])
 	}
@@ -939,6 +961,7 @@ func (e *ClaudeExecutor) prepareClaudeRequest(
 	// (e.g. Amp CLI) already sends multiple cache_control blocks.
 	body = enforceCacheControlLimit(body, 4)
 
+	billingFallbackAdded := false
 	if !threadContinuation && cloaked && fingerprint.ProfileClaudeCodeCLI && !isProbeOrHelper &&
 		claudeCCHSigningEnabled(
 			apiKey, fingerprint.ProfileClaudeCodeCLI, baseURL,
@@ -954,6 +977,7 @@ func (e *ClaudeExecutor) prepareClaudeRequest(
 			if err != nil {
 				return nil, err
 			}
+			billingFallbackAdded = true
 		}
 	}
 	isSubagent := helps.IsClaudeSubagentRequest(incomingHeaders, body)
@@ -961,19 +985,12 @@ func (e *ClaudeExecutor) prepareClaudeRequest(
 		body = injectClaudeSubagentBillingTag(body)
 	}
 	subagent1h := isSubagent && helps.ClaudeSubagentRequests1h(incomingHeaders, body)
-	if cpaOwnsCacheControl &&
-		fingerprint.ProfileClaudeCodeCLI &&
-		(!isSubagent || subagent1h) &&
-		!isProbeOrHelper {
-		body = upgradeClaudeCacheControlTTL(body, claudeCacheControlTTL1h)
-	} else if !explicitCacheMode && (isProbeOrHelper || (isSubagent && !subagent1h)) {
-		body = stripClaudeCacheControlTTL(body)
-	}
-
-	// Normalize TTL values to prevent ordering violations under prompt-caching-scope-2026-01-05.
-	// A 1h-TTL block must not appear after a 5m-TTL block in evaluation order (tools→system→messages).
-	if !explicitCacheMode {
-		body = normalizeCacheControlTTL(body)
+	if cpaOwnsCacheControl {
+		ttl := "5m"
+		if fingerprint.ProfileClaudeCodeCLI && (!isSubagent || subagent1h) && !isProbeOrHelper {
+			ttl = claudeCloakCacheTTL(e.cfg, auth)
+		}
+		body = upgradeClaudeCacheControlTTL(body, ttl, bodyBeforeCloaking, cacheRuleSource)
 	}
 	// Payload rules may rewrite stream. Keep the request body, transport headers,
 	// response parser, and downstream response format on one authority.
@@ -991,7 +1008,16 @@ func (e *ClaudeExecutor) prepareClaudeRequest(
 		logClaudeSignatureSanitizeReport(ctx, baseModel, report)
 	}
 
-	if cloaked {
+	wirePolicy, _ := resolveClaudeWirePolicy(e.cfg, auth, apiKey, confirmedClaudeCode)
+	if profile, resolved := ctx.Value(claudeDeviceProfileContextKey{}).(helps.ClaudeDeviceProfile); resolved &&
+		isAnthropicUpstreamBase(baseURL) && !wirePolicy.ExplicitNever && !touchedPayloadPaths["system"] {
+		body, err = stabilizeClaudeBillingVersion(body, originalPayload, profile)
+		if err != nil {
+			return nil, fmt.Errorf("stabilize Claude billing version: %w", err)
+		}
+	}
+	if cloaked || confirmedClaudeCode && fingerprint.ProfileClaudeCodeCLI && isAnthropicUpstreamBase(baseURL) &&
+		!claudeCodeDetection.HelperProfile && !wirePolicy.ExplicitNever {
 		hasExecutionMetadata := false
 		for _, metadata := range []map[string]any{opts.Metadata, req.Metadata} {
 			if value, ok := metadata[cliproxyexecutor.ExecutionSessionMetadataKey].(string); ok &&
@@ -1009,13 +1035,22 @@ func (e *ClaudeExecutor) prepareClaudeRequest(
 			}
 			body, diagnosticsState = prepareClaudeContinuity(
 				body, continuityBody, auth, claudeSessionID, hasExecutionMetadata,
-				claudeCCHSigningEnabled(apiKey, fingerprint.ProfileClaudeCodeCLI, baseURL),
+				claudeCCHSigningEnabled(
+					apiKey, fingerprint.ProfileClaudeCodeCLI, baseURL,
+				) && (!touchedPayloadPaths["system"] || billingFallbackAdded),
 				isAnthropicUpstreamBase(baseURL), touchedPayloadPaths["diagnostics"],
 			)
 			if diagnosticsState.key != "" {
 				current := claudeCodeCurrentTime(e.cfg, auth)
 				currentDate := current.Format("2006-01-02")
-				pinnedDate := helps.PinClaudeSessionDate(diagnosticsState.key, currentDate)
+				dateSessionID := helps.ClaudeAgentSessionUUIDForRequest(
+					incomingHeaders, originalPayload, req.Payload, confirmedClaudeCode, "", opts.Metadata, req.Metadata,
+				)
+				legacyKey, _, _ := helps.BeginClaudeDiagnostics(
+					claudeDiagnosticsCredentialIdentity(auth), dateSessionID,
+				)
+				dateKey, _, _ := helps.BeginClaudeDiagnostics("calendar", dateSessionID)
+				pinnedDate := helps.PinClaudeSessionDate(dateKey, currentDate, legacyKey)
 				if pinnedDate != currentDate && !touchedPayloadPaths["messages"] {
 					pinnedTime, errDate := time.ParseInLocation("2006-01-02", pinnedDate, current.Location())
 					if errDate != nil {
@@ -1026,7 +1061,7 @@ func (e *ClaudeExecutor) prepareClaudeRequest(
 			}
 		}
 		_, settings := resolveClaudeWirePolicy(e.cfg, auth, apiKey, confirmedClaudeCode)
-		if len(settings.sensitiveWords) > 0 {
+		if cloaked && len(settings.sensitiveWords) > 0 {
 			body = obfuscateSensitiveWords(body, buildSensitiveWordMatcher(settings.sensitiveWords))
 		}
 	}
@@ -1660,7 +1695,7 @@ func (e *ClaudeExecutor) CountTokens(
 	if err != nil {
 		return cliproxyexecutor.Response{}, err
 	}
-	if errValidate := validateClaudeTokenCountRequest(body, false); errValidate != nil {
+	if errValidate := validateClaudeTokenCountRequest(body, !isAnthropicUpstreamBase(baseURL)); errValidate != nil {
 		return cliproxyexecutor.Response{}, errValidate
 	}
 	count, err := countClaudeInputTokens(body)
@@ -1764,6 +1799,7 @@ func (e *ClaudeExecutor) countTokensUpstream(
 			originalPayload,
 			req.Payload,
 			confirmedClaudeCode,
+			claudeDiagnosticsCredentialIdentity(auth),
 			opts.Metadata,
 			req.Metadata,
 		)
@@ -1861,7 +1897,7 @@ func (e *ClaudeExecutor) countTokensUpstream(
 	}
 	body = enforceCacheControlLimit(body, 4)
 	if !explicitCacheMode {
-		body = normalizeCacheControlTTL(body)
+		body = normalizeCacheControlTTL(body, originalPayload)
 	}
 
 	// Extract betas from body and convert to header (for count_tokens too)
@@ -2052,16 +2088,7 @@ func (e *ClaudeExecutor) Refresh(ctx context.Context, auth *cliproxyauth.Auth) (
 	if err != nil {
 		return nil, err
 	}
-	claudeauth.EnsureMetadataMap(&auth.Metadata)
-	claudeauth.StoreMetadataValue(&auth.Metadata, "access_token", td.AccessToken)
-	claudeauth.StoreMetadataString(&auth.Metadata, "refresh_token", td.RefreshToken)
-	claudeauth.StoreMetadataString(&auth.Metadata, "email", td.Email)
-	claudeauth.StoreMetadataString(&auth.Metadata, "account_uuid", td.AccountUUID)
-	claudeauth.StoreMetadataString(&auth.Metadata, "organization_uuid", td.OrganizationUUID)
-	claudeauth.StoreMetadataString(&auth.Metadata, "organization_name", td.OrganizationName)
-	claudeauth.StoreMetadataValue(&auth.Metadata, "expired", td.Expire)
-	claudeauth.StoreMetadataValue(&auth.Metadata, "type", "claude")
-	claudeauth.StoreMetadataValue(&auth.Metadata, "last_refresh", time.Now().Format(time.RFC3339))
+	claudeauth.ApplyTokenData(auth, td)
 	return auth, nil
 }
 
@@ -2636,12 +2663,16 @@ func applyClaudeHeadersWithNativeProfile(
 	stabilizeDeviceProfile := helps.ClaudeDeviceProfileStabilizationEnabled(cfg)
 	var deviceProfile helps.ClaudeDeviceProfile
 	if stabilizeDeviceProfile && confirmedClaudeCode {
-		var errDeviceProfile error
-		deviceProfile, errDeviceProfile = helps.ResolveClaudeDeviceProfileRequired(
-			r.Context(), auth, apiKey, incomingHeaders, cfg,
-		)
-		if errDeviceProfile != nil {
-			return errDeviceProfile
+		var resolved bool
+		deviceProfile, resolved = r.Context().Value(claudeDeviceProfileContextKey{}).(helps.ClaudeDeviceProfile)
+		if !resolved {
+			var errDeviceProfile error
+			deviceProfile, errDeviceProfile = helps.ResolveClaudeDeviceProfileRequired(
+				r.Context(), auth, apiKey, incomingHeaders, cfg,
+			)
+			if errDeviceProfile != nil {
+				return errDeviceProfile
+			}
 		}
 	}
 
@@ -2678,14 +2709,17 @@ func applyClaudeHeadersWithNativeProfile(
 				isProbeOrHelper := helps.IsClaudeProbeOrHelperRequest(body)
 				subagent1h := isSubagent &&
 					helps.ClaudeSubagentRequests1h(incomingHeaders, body)
-				includeExtendedCacheTTL := (!isSubagent || subagent1h) &&
-					!isProbeOrHelper
+				includeExtendedCacheTTL := (!isSubagent || subagent1h) && !isProbeOrHelper &&
+					(requestedBetas[claudeExtendedCacheTTLBeta] || helps.ClaudePayloadHas1hTTL(body))
 				baseBetas = withClaudeOAuthCredentialBetas(
 					baseBetas,
 					includeExtendedCacheTTL,
 				)
 			}
 		}
+	}
+	if isAnthropicBase && confirmedClaudeCode && !countTokens && !helperProfile && !wirePolicy.ExplicitNever {
+		baseBetas = mergeClaudeFirstPartyBetas(baseBetas, claudeCodeCLIBetas(body, requestedBetas, useOAuthBetas))
 	}
 	if preserveCallerFingerprint && advisorNeeded {
 		baseBetas = withClaudeAdvisorToolBeta(baseBetas)
@@ -2908,6 +2942,8 @@ func applyClaudeHeadersWithNativeProfile(
 	if confirmedClaudeCode {
 		for _, header := range []string{
 			"X-Claude-Code-Request-Class",
+			"X-Claude-Code-Prompt-Id",
+			"X-Claude-Code-Sandy-Plover",
 			"X-Claude-Code-Agent-Type",
 			"X-Claude-Code-Prev-Tool-Durations",
 			"X-Claude-Code-Compaction",
@@ -2916,6 +2952,21 @@ func applyClaudeHeadersWithNativeProfile(
 			if value := helps.HeaderValueCaseInsensitive(incomingHeaders, header); value != "" {
 				r.Header.Set(header, value)
 			}
+		}
+	}
+	if isAnthropicBase && !countTokens && !helperProfile && !wirePolicy.ExplicitNever &&
+		!helps.IsClaudeProbeOrHelperRequest(body) {
+		if !helps.IsClaudeSubagentRequest(incomingHeaders, body) && r.Header.Get("X-Claude-Code-Request-Class") == "" {
+			r.Header.Set("X-Claude-Code-Request-Class", "main")
+		}
+		_, promptID := helps.ExtractClaudeBillingTags(body)
+		if promptID != "" {
+			r.Header.Set("X-Claude-Code-Prompt-Id", promptID)
+		} else if r.Header.Get("X-Claude-Code-Prompt-Id") == "" {
+			r.Header.Set("X-Claude-Code-Prompt-Id", uuid.NewString())
+		}
+		if r.Header.Get("X-Claude-Code-Sandy-Plover") == "" {
+			r.Header.Set("X-Claude-Code-Sandy-Plover", "[]")
 		}
 	}
 	if isAnthropicBase ||
@@ -3510,50 +3561,141 @@ func materializeClaudeRootCacheControl(payload []byte, systemOwned bool) ([]byte
 
 const claudeCacheControlTTL1h = "1h"
 
-func upgradeClaudeCacheControlTTL(payload []byte, ttl string) []byte {
+func claudeCloakCacheTTL(cfg *config.Config, auth *cliproxyauth.Auth) string {
+	value := ""
+	if key := resolveClaudeKeyCloakConfig(cfg, auth); key != nil {
+		value = key.CacheTTL
+	}
+	if auth != nil && strings.TrimSpace(value) == "" {
+		value = auth.Attributes["cloak_cache_ttl"]
+		if strings.TrimSpace(value) == "" {
+			value = claudeauth.ReadMetadataString(&auth.Metadata, "cloak_cache_ttl")
+		}
+		if strings.TrimSpace(value) == "" {
+			if raw, found := util.ReadClaudeMetadataValue(&auth.Metadata, "credential_options"); found {
+				if options, ok := raw.(map[string]any); ok {
+					if cloak, ok := options["cloak"].(map[string]any); ok {
+						value, _ = cloak["cache-ttl"].(string)
+					}
+				}
+			}
+		}
+	}
+	value = strings.ToLower(strings.TrimSpace(value))
+	if value != "" && value != "5m" && value != "1h" {
+		log.Warn("Claude credential cloak_cache_ttl must be empty, 5m, or 1h; using the configured default")
+		value = ""
+	}
+	if value == "" && cfg != nil {
+		value = strings.ToLower(strings.TrimSpace(cfg.Claude.CloakCacheTTL))
+	}
+	if value == "" {
+		return claudeCacheControlTTL1h
+	}
+	return value
+}
+
+func claudeCacheMarkerIdentity(block gjson.Result) string {
+	var object map[string]any
+	if json.Unmarshal([]byte(block.Raw), &object) != nil {
+		return ""
+	}
+	delete(object, "cache_control")
+	if text, ok := object["text"].(string); ok {
+		text = strings.TrimPrefix(text, "<system-reminder>\n")
+		text = strings.TrimSuffix(text, "</system-reminder>")
+		object["text"] = strings.TrimSpace(text)
+	}
+	encoded, err := json.Marshal(object)
+	if err != nil {
+		return ""
+	}
+	return string(encoded)
+}
+
+func upgradeClaudeCacheControlTTL(payload []byte, ttl string, callerPayloads ...[]byte) []byte {
 	if ttl == "" || len(payload) == 0 || !gjson.ValidBytes(payload) {
 		return payload
 	}
-	forEachClaudeCacheControlBlock(
-		payload, func(path string, block gjson.Result) {
-			cacheControl := block.Get("cache_control")
-			if !claudeCacheMarker(block) || cacheControl.Get("ttl").Exists() {
+	explicit := make(map[string]bool)
+	has5m, has1h := false, false
+	for _, caller := range callerPayloads {
+		record := func(_ string, block gjson.Result) {
+			if !claudeCacheMarker(block) {
 				return
 			}
-			var marker strings.Builder
-			marker.WriteString(`{"type":` + cacheControl.Get("type").Raw + `,"ttl":` + marshalClaudeJSONString(ttl))
-			cacheControl.ForEach(
-				func(key, value gjson.Result) bool {
-					if name := key.Str; name != "type" && name != "ttl" {
-						marker.WriteString("," + key.Raw + ":" + value.Raw)
-					}
-					return true
-				},
-			)
-			marker.WriteByte('}')
-			if updated, err := sjson.SetRawBytes(payload, path+".cache_control", []byte(marker.String())); err == nil {
-				payload = updated
+			explicit[claudeCacheMarkerIdentity(block)] = true
+			if block.Get("cache_control.ttl").String() == "1h" {
+				has1h = true
+			} else {
+				has5m = true
 			}
-		},
-	)
-	return payload
-}
-
-func stripClaudeCacheControlTTL(payload []byte) []byte {
-	if len(payload) == 0 || !gjson.ValidBytes(payload) {
-		return payload
+		}
+		forEachClaudeCacheControlBlock(caller, record)
+		if root := gjson.GetBytes(caller, "cache_control"); root.Get("type").Str == "ephemeral" {
+			has1h = has1h || root.Get("ttl").Str == "1h"
+			has5m = has5m || root.Get("ttl").Str != "1h"
+		}
 	}
+	if has5m && !has1h {
+		ttl = "5m"
+	}
+	type marker struct {
+		path   string
+		block  gjson.Result
+		caller bool
+	}
+	var markers []marker
+	last1h := -1
 	forEachClaudeCacheControlBlock(
 		payload, func(path string, block gjson.Result) {
-			cacheControl := block.Get("cache_control")
-			if !claudeCacheMarker(block) || !cacheControl.Get("ttl").Exists() {
+			if !claudeCacheMarker(block) {
 				return
 			}
-			if updated, err := sjson.DeleteBytes(payload, path+".cache_control.ttl"); err == nil {
-				payload = updated
+			caller := explicit[claudeCacheMarkerIdentity(block)] || block.Get("cache_control.ttl").Exists()
+			markers = append(markers, marker{path: path, block: block, caller: caller})
+			if block.Get("cache_control.ttl").Str == "1h" {
+				last1h = len(markers) - 1
 			}
 		},
 	)
+	seen5m := false
+	for index, item := range markers {
+		if item.caller {
+			seen5m = seen5m || item.block.Get("cache_control.ttl").Str != "1h"
+			continue
+		}
+		value := ttl
+		if index < last1h {
+			value = "1h"
+		} else if seen5m {
+			value = "5m"
+		}
+		if value == "5m" {
+			continue
+		}
+		var cacheControl strings.Builder
+		cacheControl.WriteString(`{"type":"ephemeral","ttl":`)
+		cacheControl.WriteString(marshalClaudeJSONString(value))
+		item.block.Get("cache_control").ForEach(
+			func(key, field gjson.Result) bool {
+				if key.Str != "type" && key.Str != "ttl" {
+					cacheControl.WriteByte(',')
+					cacheControl.WriteString(marshalClaudeJSONString(key.Str))
+					cacheControl.WriteByte(':')
+					cacheControl.WriteString(field.Raw)
+				}
+				return true
+			},
+		)
+		cacheControl.WriteByte('}')
+		updated, err := sjson.SetRawBytes(payload, item.path+".cache_control", []byte(cacheControl.String()))
+		if err != nil {
+			log.Warnf("set Claude cache TTL: %v", err)
+			return payload
+		}
+		payload = updated
+	}
 	return payload
 }
 
@@ -3603,39 +3745,9 @@ func forEachClaudeCacheControlBlock(payload []byte, visit func(path string, bloc
 	}
 }
 
-// normalizeCacheControlTTL ensures cache_control TTL values don't violate the
-// prompt-caching-scope-2026-01-05 ordering constraint: a 1h-TTL block must not
-// appear after a 5m-TTL block anywhere in the evaluation order.
-//
-// Anthropic evaluates blocks in order: tools → system (indexes 0 through N) → messages.
-// Within each section, blocks are evaluated in array order. A 5m (default) block
-// followed by a 1h block at ANY later position is an error — including within
-// the same section (e.g. system[1]=5m then system[3]=1h).
-//
-// Strategy: walk all cache_control blocks in evaluation order. Once a 5m block
-// is seen, strip ttl from ALL subsequent 1h blocks (downgrading them to 5m).
-func normalizeCacheControlTTL(payload []byte) []byte {
-	if len(payload) == 0 || !gjson.ValidBytes(payload) {
-		return payload
-	}
-	seen5m := false
-	forEachClaudeCacheControlBlock(
-		payload, func(path string, block gjson.Result) {
-			if !claudeCacheMarker(block) {
-				return
-			}
-			if block.Get("cache_control.ttl").Str != claudeCacheControlTTL1h {
-				seen5m = true
-				return
-			}
-			if seen5m {
-				if updated, err := sjson.DeleteBytes(payload, path+".cache_control.ttl"); err == nil {
-					payload = updated
-				}
-			}
-		},
-	)
-	return payload
+// normalizeCacheControlTTL promotes generated markers before a caller's one-hour marker.
+func normalizeCacheControlTTL(payload []byte, callerPayloads ...[]byte) []byte {
+	return upgradeClaudeCacheControlTTL(payload, "5m", callerPayloads...)
 }
 
 // enforceCacheControlLimit removes excess cache_control blocks from a payload

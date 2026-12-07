@@ -61,11 +61,10 @@ func TestUtlsRoundTripperBoundsTLSHandshake(t *testing.T) {
 func TestClaudeOAuthTLSClientHelloSpecMatchesNative220Capture(t *testing.T) {
 	t.Parallel()
 
-	const wantJA3 = "771,4865-4866-4867-49195-49199-49196-49200-52393-52392-49161-49171-491" +
-		"62-49172-156-157-47-53,0-23-65281-10-11-35-13-51-45-43,29-23-24,0"
-	const wantJA3MD5 = "203503b7023848ab87b9836c336b8e81"
+	const wantJA3 = "771,4865-4866-4867-49199-49195-49200-49196-49191-52393-52392-49161-49171-49162-49172-156-157-47-53,0-23-65281-10-11-35-13-51-45-43,4588-29-23-24,0"
+	const wantJA3MD5 = "5355e3851d76d069ab8a98fdb51cf1b4"
 	wantCipherSuites := []uint16{
-		4865, 4866, 4867, 49195, 49199, 49196, 49200, 52393, 52392, 49161, 49171, 49162, 49172, 156, 157, 47, 53,
+		4865, 4866, 4867, 49199, 49195, 49200, 49196, 49191, 52393, 52392, 49161, 49171, 49162, 49172, 156, 157, 47, 53,
 	}
 	wantExtensions := []uint16{0, 23, 65281, 10, 11, 35, 13, 51, 45, 43}
 
@@ -94,8 +93,8 @@ func TestClaudeOAuthTLSClientHelloSpecMatchesNative220Capture(t *testing.T) {
 	}
 
 	record := captureClaudeOAuthClientHello(t)
-	if got := len(record) - 9; got != 245 {
-		t.Fatalf("ClientHello length = %d, want 245", got)
+	if got := len(record) - 9; got != 1473 {
+		t.Fatalf("ClientHello length = %d, want 1473", got)
 	}
 }
 
@@ -261,6 +260,15 @@ func captureClaudeOAuthClientHello(t *testing.T) []byte {
 	tlsConn := tls.UClient(clientConn, cfg, tls.HelloCustom)
 	if errPreset := tlsConn.ApplyPreset(claudeOAuthTLSClientHelloSpec()); errPreset != nil {
 		t.Fatal(errPreset)
+	}
+	if err := tlsConn.BuildHandshakeState(); err != nil {
+		t.Fatal(err)
+	}
+	shares := tlsConn.HandshakeState.Hello.KeyShares
+	if len(shares) != 2 || len(shares[0].Data) != 1216 || len(shares[1].Data) != 32 || reflect.DeepEqual(
+		shares[0].Data[1184:], shares[1].Data,
+	) {
+		t.Fatal("hybrid and standalone X25519 key shares must carry independent public keys")
 	}
 	handshakeDone := make(chan error, 1)
 	go func() { handshakeDone <- tlsConn.Handshake() }()

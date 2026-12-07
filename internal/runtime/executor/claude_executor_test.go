@@ -2022,7 +2022,7 @@ func TestClaudeRootCacheControlTargetsLastEligibleContent(t *testing.T) {
 	}
 }
 
-func TestNormalizeCacheControlTTL_DowngradesLaterOneHourBlocks(t *testing.T) {
+func TestNormalizeCacheControlTTL_PromotesGeneratedBeforeExplicitOneHour(t *testing.T) {
 	payload := []byte(("{\n\t\t\"tools\": [{\"name\":\"t1\",\"cache_control\":{\"type\":\"ephemeral\",\"ttl\":" +
 		"\"1h\"}}],\n\t\t\"system\": [{\"type\":\"text\",\"text\":\"s1\",\"cache_control\":{\"type\":\"" +
 		"ephemeral\"}}],\n\t\t\"messages\": [{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"" +
@@ -2033,8 +2033,11 @@ func TestNormalizeCacheControlTTL_DowngradesLaterOneHourBlocks(t *testing.T) {
 	if got := gjson.GetBytes(out, "tools.0.cache_control.ttl").String(); got != "1h" {
 		t.Fatalf("tools.0.cache_control.ttl = %q, want %q", got, "1h")
 	}
-	if gjson.GetBytes(out, "messages.0.content.0.cache_control.ttl").Exists() {
-		t.Fatalf("messages.0.content.0.cache_control.ttl should be removed after a default-5m block")
+	if gjson.GetBytes(out, "messages.0.content.0.cache_control.ttl").String() != "1h" {
+		t.Fatalf("caller one-hour marker changed: %s", out)
+	}
+	if gjson.GetBytes(out, "system.0.cache_control.ttl").String() != "1h" {
+		t.Fatalf("generated marker before one-hour caller marker was not promoted: %s", out)
 	}
 }
 
@@ -2046,8 +2049,11 @@ func TestNormalizeCacheControlTTL_PreservesKeyOrderWhenModified(t *testing.T) {
 
 	out := normalizeCacheControlTTL(payload)
 
-	if gjson.GetBytes(out, "messages.0.content.0.cache_control.ttl").Exists() {
-		t.Fatalf("messages.0.content.0.cache_control.ttl should be removed after a default-5m block")
+	if gjson.GetBytes(out, "messages.0.content.0.cache_control.ttl").String() != "1h" {
+		t.Fatalf("caller one-hour marker changed: %s", out)
+	}
+	if gjson.GetBytes(out, "system.0.cache_control.ttl").String() != "1h" {
+		t.Fatalf("generated marker before one-hour caller marker was not promoted: %s", out)
 	}
 
 	outStr := string(out)

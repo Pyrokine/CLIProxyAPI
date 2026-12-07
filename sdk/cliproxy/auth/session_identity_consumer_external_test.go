@@ -61,14 +61,14 @@ func TestPublicSessionIdentityReachesStableCredentialIdentity(t *testing.T) {
 				); got != session.BoundSessionIdentity(tc.want) {
 					t.Errorf("reporting identity=%q, want %q", got, tc.want)
 				}
-				first := helps.ClaudeAgentSessionUUIDForRequest(tc.headers, payload, nil, true, tc.metadata)
-				second := helps.ClaudeAgentSessionUUIDForRequest(tc.headers, payload, nil, true, tc.metadata)
+				first := helps.ClaudeAgentSessionUUIDForRequest(tc.headers, payload, nil, true, "", tc.metadata)
+				second := helps.ClaudeAgentSessionUUIDForRequest(tc.headers, payload, nil, true, "", tc.metadata)
 				if first == "" || first != second {
 					t.Fatalf("credential session is not stable: %q/%q", first, second)
 				}
 				if tc.want == "session:root:agent:worker" {
 					parent := helps.ClaudeAgentSessionUUIDForRequest(
-						nil, []byte(`{"request":{"sessionId":"root"}}`), nil, true,
+						nil, []byte(`{"request":{"sessionId":"root"}}`), nil, true, "",
 					)
 					if first == parent {
 						t.Fatal("child credential session merged with parent")

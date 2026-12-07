@@ -30,25 +30,23 @@ func (f claudeWireRoundTripFunc) RoundTrip(req *http.Request) (*http.Response, e
 
 func TestClaudeCodeTLSClientHelloSpecMatches220Capture(t *testing.T) {
 	fixture := claudeCodeTLSFingerprintFixture{
-		clientHelloLength: 508,
-		ja3: "771,4865-4866-4867-49195-49199-49196-49200-52393-52392-49161-49171-491" +
-			"62-49172-156-157-47-53,0-23-65281-10-11-35-16-5-13-18-51-45-43-21,29-2" +
-			"3-24,0",
-		ja3MD5: "d871d02cecbde59abbf8f4806134addf",
-		alpn:   []string{"http/1.1"},
+		clientHelloLength: 1499,
+		ja3:               "771,4865-4866-4867-49195-49199-49196-49200-52393-52392-49161-49171-49162-49172-156-157-47-53,0-23-65281-10-11-35-16-5-13-18-51-45-43,4588-29-23-24,0",
+		ja3MD5:            "1523504b38f0fae0d881d4b6554aac1b",
+		alpn:              []string{"http/1.1"},
 		cipherSuites: []uint16{
 			4865, 4866, 4867, 49195, 49199, 49196, 49200, 52393, 52392, 49161, 49171, 49162, 49172, 156, 157, 47, 53,
 		},
-		extensionTypes: []uint16{0, 23, 65281, 10, 11, 35, 16, 5, 13, 18, 51, 45, 43, 21},
+		extensionTypes: []uint16{0, 23, 65281, 10, 11, 35, 16, 5, 13, 18, 51, 45, 43},
 		extensionLengths: [][2]int{
-			{0, 22}, {23, 0}, {65281, 1}, {10, 8}, {11, 2}, {35, 0}, {16, 11},
-			{5, 5}, {13, 20}, {18, 0}, {51, 38}, {45, 2}, {43, 5}, {21, 231},
+			{0, 22}, {23, 0}, {65281, 1}, {10, 10}, {11, 2}, {35, 0}, {16, 11},
+			{5, 5}, {13, 24}, {18, 0}, {51, 1258}, {45, 2}, {43, 5},
 		},
-		supportedGroups:     []uint16{29, 23, 24},
+		supportedGroups:     []uint16{4588, 29, 23, 24},
 		pointFormats:        []uint8{0},
-		signatureAlgorithms: []uint16{1027, 2052, 1025, 1283, 2053, 1281, 2054, 1537, 513},
+		signatureAlgorithms: []uint16{1027, 2052, 1025, 1283, 2053, 1281, 2054, 1537, 2055, 1539, 513},
 		supportedVersions:   []uint16{772, 771},
-		keyShareGroups:      []uint16{29},
+		keyShareGroups:      []uint16{4588, 29},
 	}
 
 	record := captureClaudeCodeClientHello(t)
@@ -243,6 +241,15 @@ func captureClaudeCodeClientHello(t *testing.T) []byte {
 	tlsConn := tls.UClient(clientConn, cfg, tls.HelloCustom)
 	if errPreset := tlsConn.ApplyPreset(claudeCodeTLSClientHelloSpec()); errPreset != nil {
 		t.Fatal(errPreset)
+	}
+	if err := tlsConn.BuildHandshakeState(); err != nil {
+		t.Fatal(err)
+	}
+	shares := tlsConn.HandshakeState.Hello.KeyShares
+	if len(shares) != 2 || len(shares[0].Data) != 1216 || len(shares[1].Data) != 32 || reflect.DeepEqual(
+		shares[0].Data[1184:], shares[1].Data,
+	) {
+		t.Fatal("hybrid and standalone X25519 key shares must carry independent public keys")
 	}
 	handshakeDone := make(chan error, 1)
 	go func() { handshakeDone <- tlsConn.Handshake() }()

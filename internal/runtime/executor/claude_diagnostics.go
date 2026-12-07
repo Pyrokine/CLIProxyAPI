@@ -2,6 +2,8 @@ package executor
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"strings"
 
 	claudeauth "github.com/Pyrokine/CLIProxyAPI/v6/internal/auth/claude"
@@ -17,6 +19,8 @@ type claudeDiagnosticsRequestState struct {
 	promptID          string
 	requestID         string
 	previousMessageID string
+	billingTurn       helps.ClaudeBillingTurn
+	diagnostics       bool
 }
 
 func injectClaudeDiagnostics(
@@ -45,7 +49,7 @@ func injectClaudeDiagnostics(
 	if diagnostics := gjson.GetBytes(body, "diagnostics"); diagnostics.Exists() {
 		updated, errSet := sjson.SetRawBytes(body, "diagnostics", []byte(value))
 		if errSet == nil {
-			return updated, claudeDiagnosticsRequestState{key: key, sequence: sequence}
+			return updated, claudeDiagnosticsRequestState{key: key, sequence: sequence, diagnostics: true}
 		}
 	}
 	if contextManagement := gjson.GetBytes(body, "context_management"); contextManagement.Exists() {
@@ -58,14 +62,14 @@ func injectClaudeDiagnostics(
 			updated = append(updated, `,"diagnostics":`...)
 			updated = append(updated, value...)
 			updated = append(updated, body[insertAt:]...)
-			return updated, claudeDiagnosticsRequestState{key: key, sequence: sequence}
+			return updated, claudeDiagnosticsRequestState{key: key, sequence: sequence, diagnostics: true}
 		}
 	}
 	updated, errSet := sjson.SetRawBytes(body, "diagnostics", []byte(value))
 	if errSet != nil {
 		return body, claudeDiagnosticsRequestState{}
 	}
-	return updated, claudeDiagnosticsRequestState{key: key, sequence: sequence}
+	return updated, claudeDiagnosticsRequestState{key: key, sequence: sequence, diagnostics: true}
 }
 
 func prepareClaudeContinuity(
@@ -99,11 +103,18 @@ func prepareClaudeContinuity(
 	} else {
 		previousMessage = ""
 	}
+	entrypoint := "cli"
+	if billing := gjson.GetBytes(body, "system.0.text").String(); strings.Contains(billing, "cc_entrypoint=") {
+		_, value, _ := strings.Cut(billing, "cc_entrypoint=")
+		entrypoint, _, _ = strings.Cut(value, ";")
+	}
+	turn := helps.NextClaudeBillingTurn(key, helps.IsClaudeNewPromptTurn(continuityBody), entrypoint, continuityBody)
 	state := claudeDiagnosticsRequestState{
 		key: key, sequence: sequence, promptID: prompt, previousMessageID: previousMessage,
+		billingTurn: turn, diagnostics: !diagnosticsTouched,
 	}
 	if signing {
-		body = helps.InjectClaudeBillingTags(body, previousRequest, prompt)
+		body = helps.InjectClaudeBillingTags(body, previousRequest, prompt, turn)
 	}
 	if diagnosticsAllowed && !diagnosticsTouched && !gjson.GetBytes(body, "diagnostics").Exists() {
 		body, _ = injectClaudeDiagnostics(body, auth, sessionID, state)
@@ -128,14 +139,23 @@ func claudeDiagnosticsCredentialIdentity(auth *cliproxyauth.Auth) string {
 	if accountUUID := helps.ClaudeCredentialAccountUUID(auth); accountUUID != "" {
 		return "account:" + accountUUID
 	}
+	if filename := strings.TrimSpace(auth.FileName); filename != "" {
+		return "file:" + filename
+	}
 	if apiKey, _ := claudeCreds(auth); strings.TrimSpace(apiKey) != "" {
-		return "key:" + apiKey
+		digest := sha256.Sum256([]byte(apiKey))
+		return "key:" + hex.EncodeToString(digest[:])
 	}
 	return ""
 }
 
 func commitClaudeDiagnostics(state claudeDiagnosticsRequestState, messageID string) {
-	helps.CommitClaudeContinuity(state.key, state.sequence, messageID, state.requestID, state.promptID)
+	if !state.diagnostics {
+		messageID = ""
+	}
+	helps.CommitClaudeContinuityTurn(
+		state.key, state.sequence, messageID, state.requestID, state.promptID, state.billingTurn,
+	)
 }
 
 func claudeMessageIDFromResponse(data []byte) string {

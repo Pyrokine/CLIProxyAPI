@@ -246,7 +246,7 @@ func extractClaudeDeviceProfile(headers http.Header, cfg *config.Config) (Claude
 		return ClaudeDeviceProfile{}, false
 	}
 
-	userAgent := strings.TrimSpace(headers.Get("User-Agent"))
+	userAgent := strings.TrimSpace(HeaderValueCaseInsensitive(headers, "User-Agent"))
 	version, ok := parseClaudeCLIVersion(userAgent)
 	if !ok || !claudeCodeNativeUserAgentPattern.MatchString(userAgent) {
 		return ClaudeDeviceProfile{}, false
@@ -277,7 +277,7 @@ func firstNonEmptyHeader(headers http.Header, name, fallback string) string {
 	if headers == nil {
 		return fallback
 	}
-	if value := strings.TrimSpace(headers.Get(name)); value != "" {
+	if value := strings.TrimSpace(HeaderValueCaseInsensitive(headers, name)); value != "" {
 		return value
 	}
 	return fallback
@@ -359,13 +359,29 @@ func ResolveClaudeDeviceProfileRequired(
 	cfg *config.Config,
 ) (ClaudeDeviceProfile, error) {
 	client, homeMode, errClient := currentClaudeDeviceProfileKVClient(ctx)
+	var profile ClaudeDeviceProfile
+	var err error
 	if homeMode {
 		if errClient != nil {
 			return ClaudeDeviceProfile{}, errClient
 		}
-		return resolveClaudeDeviceProfileHome(ctx, client, auth, apiKey, headers, cfg)
+		profile, err = resolveClaudeDeviceProfileHome(ctx, client, auth, apiKey, headers, cfg)
+	} else {
+		profile = resolveClaudeDeviceProfileLocal(ctx, auth, apiKey, headers, cfg)
 	}
-	return resolveClaudeDeviceProfileLocal(ctx, auth, apiKey, headers, cfg), nil
+	if err != nil {
+		return ClaudeDeviceProfile{}, err
+	}
+	incoming := strings.TrimSpace(HeaderValueCaseInsensitive(headers, "User-Agent"))
+	if entrypoint, _ := parseClaudeCodeUserAgentDetails(incoming); nativeClaudeEntrypoints[entrypoint] {
+		if _, ok := parseClaudeCLIVersion(incoming); ok {
+			if _, suffix, found := strings.Cut(incoming, " "); found {
+				version, _, _ := strings.Cut(profile.UserAgent, " ")
+				profile.UserAgent = version + " " + suffix
+			}
+		}
+	}
+	return profile, nil
 }
 
 func resolveClaudeDeviceProfileLocal(
@@ -386,10 +402,7 @@ func resolveClaudeDeviceProfileLocal(
 	if hasCandidate && !meetsClaudeDeviceProfileBaseline(candidate, baseline) {
 		hasCandidate = false
 	}
-	cacheProfile := ClaudeDeviceProfile{}
-	if hasCandidate {
-		cacheProfile = candidate
-	}
+	cacheProfile := candidate
 	cacheKey := claudeLocalCacheKey(ctx, claudeDeviceProfileCacheKey(auth, apiKey, cacheProfile))
 
 	claudeDeviceProfileCacheMu.RLock()
@@ -456,10 +469,7 @@ func resolveClaudeDeviceProfileHome(
 		hasCandidate = false
 	}
 
-	cacheProfile := ClaudeDeviceProfile{}
-	if hasCandidate {
-		cacheProfile = candidate
-	}
+	cacheProfile := candidate
 	valueKey := claudeDeviceProfileKVKey(auth, apiKey, cacheProfile)
 	if !hasCandidate {
 		return readClaudeDeviceProfileFromHome(ctx, client, valueKey, baseline)

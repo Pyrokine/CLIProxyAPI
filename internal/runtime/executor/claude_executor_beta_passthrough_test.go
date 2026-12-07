@@ -41,7 +41,7 @@ func TestApplyClaudeHeaders_ForwardsUnmanagedCallerBetas(t *testing.T) {
 		t.Fatalf("Anthropic-Beta = %q, want unknown caller beta forwarded", betas)
 	}
 	wantOrder := claudeMidConvSystemBeta + "," + claudePerTurnControlBeta + "," +
-		claudeMidConvToolChangesBeta + "," + claudeMidConvSystemClearAtBeta + "," + claudeEffortBeta
+		claudeMidConvToolChangesBeta + ",thinking-token-count-2026-05-13," + claudeToolProvenanceBeta + "," + claudeMidConvSystemClearAtBeta + "," + claudeEffortBeta
 	if !strings.Contains(betas, wantOrder) {
 		t.Fatalf("Anthropic-Beta = %q, want feature beta order %q", betas, wantOrder)
 	}
@@ -79,8 +79,14 @@ func TestApplyClaudeHeadersPreservesNativeGatewayHintsOnly(t *testing.T) {
 				}
 				for header, values := range incoming {
 					got := req.Header.Get(header)
-					if test.confirmed && got != values[0] || !test.confirmed && got != "" {
-						t.Errorf("confirmed=%t: %s = %q", test.confirmed, header, got)
+					want := ""
+					if test.confirmed {
+						want = values[0]
+					} else if strings.EqualFold(header, "X-Claude-Code-Request-Class") {
+						want = "main"
+					}
+					if got != want {
+						t.Errorf("confirmed=%t: %s = %q, want %q", test.confirmed, header, got, want)
 					}
 				}
 			},

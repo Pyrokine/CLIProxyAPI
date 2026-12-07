@@ -28,9 +28,7 @@ func claudeOAuthAuthForBetaPolicy() *cliproxyauth.Auth {
 	}
 }
 
-// A confirmed native client authenticates to CPA with the user's configured key
-// and cannot know CPA will pick an OAuth credential upstream, so its header never
-// carries the credential-scoped OAuth and extended-cache betas.
+// Credential OAuth is added for native callers; extended caching follows the final payload.
 func TestApplyClaudeHeaders_ConfirmedClientKeepsOAuthCredentialBetas(t *testing.T) {
 	incoming := http.Header{}
 	incoming.Set("Anthropic-Beta", claudeCodeBeta+",interleaved-thinking-2025-05-14,"+claudeEffortBeta)
@@ -48,8 +46,8 @@ func TestApplyClaudeHeaders_ConfirmedClientKeepsOAuthCredentialBetas(t *testing.
 	if len(parts) < 2 || parts[0] != claudeCodeBeta || parts[1] != claudeOAuthBeta {
 		t.Fatalf("Anthropic-Beta = %q, want %s at position 2", got, claudeOAuthBeta)
 	}
-	if parts[len(parts)-1] != claudeExtendedCacheTTLBeta {
-		t.Fatalf("Anthropic-Beta = %q, want OAuth cache trailer %s", got, claudeExtendedCacheTTLBeta)
+	if strings.Contains(got, claudeExtendedCacheTTLBeta) {
+		t.Fatalf("Anthropic-Beta = %q, want no one-hour cache beta without a one-hour marker", got)
 	}
 	if strings.Contains(got, "advisor-tool-2026-03-01") {
 		t.Fatalf("Anthropic-Beta = %q, contains unrequested advisor tool beta", got)
@@ -116,7 +114,9 @@ func TestClaudeCodeCLIBetasSonnetToolChanges(t *testing.T) {
 
 func TestClaudeCodeCLIBetas280FeatureGates(t *testing.T) {
 	const common = "claude-code-20250219,interleaved-thinking-2025-05-14,redact-thinking-2026-02-12," +
-		"thinking-token-count-2026-05-13,context-management-2025-06-27,prompt-caching-scope-2026-01-05"
+		"context-management-2025-06-27,prompt-caching-scope-2026-01-05"
+	const toolBetas = ",thinking-token-count-2026-05-13,tool-provenance-2026-10-26"
+	const binding = ",thinking-binding-controls-2026-08-01"
 	for _, test := range []struct {
 		name      string
 		body      string
@@ -127,93 +127,65 @@ func TestClaudeCodeCLIBetas280FeatureGates(t *testing.T) {
 		{
 			name: "opus 5.5 advertises model capabilities",
 			body: `{"model":"claude-opus-5-5","thinking":{"type":"adaptive"}}`,
-			want: common + ",mid-conversation-system-2026-04-07,per-turn-control-2026-07-01," +
-				"mid-conversation-tool-changes-2026-07-01,mid-conversation-system-clear-at-2026-08-21," +
-				"effort-2025-11-24,thinking-binding-controls-2026-08-01",
+			want: common + ",mid-conversation-system-2026-04-07,per-turn-control-2026-07-01,mid-conversation-tool-changes-2026-07-01" + toolBetas + ",mid-conversation-system-clear-at-2026-08-21,effort-2025-11-24" + binding,
 		},
 		{
 			name: "fable has control but no unrequested timing",
 			body: `{"model":"claude-fable-5-1"}`,
-			want: common + ",mid-conversation-system-2026-04-07,per-turn-control-2026-07-01," +
-				("mid-conversation-tool-changes-2026-07-01," +
-					"mid-conversation-system-clear-at-2026-08-21," +
-					"effort-2025-11-24"),
+			want: common + ",mid-conversation-system-2026-04-07,per-turn-control-2026-07-01,mid-conversation-tool-changes-2026-07-01" + toolBetas + ",mid-conversation-system-clear-at-2026-08-21,effort-2025-11-24" + binding,
 		},
 		{
 			name: "Sonnet 5 omits tool changes",
 			body: `{"model":"claude-sonnet-5"}`,
-			want: common +
-				(",mid-conversation-system-2026-04-07," +
-					"mid-conversation-system-clear-at-2026-08-21," +
-					"effort-2025-11-24"),
+			want: common + ",mid-conversation-system-2026-04-07" + toolBetas + ",mid-conversation-system-clear-at-2026-08-21,effort-2025-11-24" + binding,
 		},
 		{
 			name: "Sonnet 5.5 keeps tool changes",
 			body: `{"model":"claude-sonnet-5-5"}`,
-			want: common + ",mid-conversation-system-2026-04-07,mid-conversation-tool-changes-2026-07-01," +
-				"mid-conversation-system-clear-at-2026-08-21,effort-2025-11-24",
+			want: common + ",mid-conversation-system-2026-04-07,mid-conversation-tool-changes-2026-07-01" + toolBetas + ",mid-conversation-system-clear-at-2026-08-21,effort-2025-11-24" + binding,
 		},
 		{
-			name: "all body-gated features keep wire order",
-			body: `{"model":"claude-opus-5-5","safeguards":[{}],"thinking":{"type":"adapt` +
-				`ive","block_binding":{"prefix_mismatch_behavior":"omit"}},"messages":[` +
-				`{"role":"system","clear_at":"next_user_message","content":[{"type":"to` +
-				`ol_addition","tool":{"definition":{"name":"bash"}}}]},{"role":"user","` +
-				`content":"x","output_config":{"timing":{"now":"2026-09-23T00:00:00Z"}}` +
-				`}],"cache_control":{"type":"ephemeral","evict_on_complete":true}}`,
+			name:      "all body-gated features keep wire order",
+			body:      `{"model":"claude-opus-5-5","safeguards":[{}],"thinking":{"type":"adaptive","block_binding":{"prefix_mismatch_behavior":"omit"}},"messages":[{"role":"system","clear_at":"next_user_message","content":[{"type":"tool_addition","tool":{"definition":{"name":"bash"}}}]},{"role":"user","content":"x","output_config":{"timing":{"now":"2026-09-23T00:00:00Z"}}}],"cache_control":{"type":"ephemeral","evict_on_complete":true}}`,
 			requested: map[string]bool{claudeThinkingResumptionBeta: true},
-			want: common + ",mid-conversation-system-2026-04-07,per-turn-control-2026-07-01,timing-2026-09-09," +
-				"mid-conversation-tool-changes-2026-07-01,inline-tools-2026-09-15," +
-				"mid-conversation-system-clear-at-2026-08-21,dangerous-tool-use-2026-09-03,effort-2025-11-24," +
-				"thinking-binding-controls-2026-08-01,thinking-resumption-2026-07-17,prompt-caching-evict-2026-05-12",
+			want:      common + ",mid-conversation-system-2026-04-07,per-turn-control-2026-07-01,timing-2026-09-09,mid-conversation-tool-changes-2026-07-01,inline-tools-2026-09-15" + toolBetas + ",mid-conversation-system-clear-at-2026-08-21,dangerous-tool-use-2026-09-03,effort-2025-11-24" + binding + ",thinking-resumption-2026-07-17,prompt-caching-evict-2026-05-12",
 		},
 		{
-			name: "legacy model keeps only explicitly requested per-turn betas",
-			body: `{"model":"claude-opus-4-6","messages":[{"role":"user","clear_at":"next` +
-				`_user_message","content":[{"type":"tool_addition","tool":{"definition"` +
-				`:{"name":"bash"}}}]}]}`,
+			name:      "legacy model keeps only explicitly requested per-turn betas",
+			body:      `{"model":"claude-opus-4-6","messages":[{"role":"user","clear_at":"next_user_message","content":[{"type":"tool_addition","tool":{"definition":{"name":"bash"}}}]}]}`,
 			requested: map[string]bool{claudePerTurnControlBeta: true, claudePerTurnTimingBeta: true},
-			want:      common + ",per-turn-control-2026-07-01,timing-2026-09-09,effort-2025-11-24",
+			want:      common + ",per-turn-control-2026-07-01,timing-2026-09-09" + toolBetas + ",effort-2025-11-24",
 		},
 		{
 			name: "unsupported model timing is not inferred from body",
 			body: `{"model":"claude-opus-5","output_config":{"timing":{"now":"2026-09-23T00:00:00Z"}}}`,
-			want: common +
-				(",mid-conversation-system-2026-04-07," +
-					"mid-conversation-tool-changes-2026-07-01," +
-					"effort-2025-11-24"),
+			want: common + ",mid-conversation-system-2026-04-07,mid-conversation-tool-changes-2026-07-01" + toolBetas + ",effort-2025-11-24",
 		},
 		{
 			name: "incomplete inline tool does not enable beta",
-			body: `{"model":"claude-opus-5","messages":[{"role":"system","content":` +
-				`[{"type":"tool_addition","tool":{"name":` +
-				`"bash"}}]}]}`,
-			want: common +
-				(",mid-conversation-system-2026-04-07," +
-					"mid-conversation-tool-changes-2026-07-01," +
-					"effort-2025-11-24"),
+			body: `{"model":"claude-opus-5","messages":[{"role":"system","content":[{"type":"tool_addition","tool":{"name":"bash"}}]}]}`,
+			want: common + ",mid-conversation-system-2026-04-07,mid-conversation-tool-changes-2026-07-01" + toolBetas + ",effort-2025-11-24",
 		},
 		{
 			name:  "OAuth alone does not enable fallback credit",
 			body:  `{"model":"claude-opus-4-6"}`,
 			oauth: true,
-			want: "claude-code-20250219,oauth-2025-04-20," + strings.TrimPrefix(common, "claude-code-20250219,") +
-				",effort-2025-11-24,extended-cache-ttl-2025-04-11",
+			want: "claude-code-20250219,oauth-2025-04-20," + strings.TrimPrefix(
+				common, "claude-code-20250219,",
+			) + toolBetas + ",effort-2025-11-24",
 		},
 		{
 			name: "fallback credit token enables beta without OAuth",
 			body: `{"model":"claude-opus-4-6","fallback_credit_token":"synthetic"}`,
-			want: common + ",effort-2025-11-24,fallback-credit-2026-06-01",
+			want: common + toolBetas + ",effort-2025-11-24,fallback-credit-2026-06-01",
 		},
 		{
 			name:  "OAuth fallback enables both fallback betas",
 			body:  `{"model":"claude-fable-5-1","fallbacks":[{"model":"claude-opus-5"}]}`,
 			oauth: true,
-			want: "claude-code-20250219,oauth-2025-04-20," + strings.TrimPrefix(common, "claude-code-20250219,") +
-				(",mid-conversation-system-2026-04-07,per-turn-control-2026-07-01," +
-					"mid-conversation-tool-changes-2026-07-01,") +
-				"mid-conversation-system-clear-at-2026-08-21,effort-2025-11-24," +
-				"server-side-fallback-2026-06-01,fallback-credit-2026-06-01,extended-cache-ttl-2025-04-11",
+			want: "claude-code-20250219,oauth-2025-04-20," + strings.TrimPrefix(
+				common, "claude-code-20250219,",
+			) + ",mid-conversation-system-2026-04-07,per-turn-control-2026-07-01,mid-conversation-tool-changes-2026-07-01" + toolBetas + ",mid-conversation-system-clear-at-2026-08-21,effort-2025-11-24,server-side-fallback-2026-06-01,fallback-credit-2026-06-01" + binding,
 		},
 	} {
 		t.Run(
@@ -348,8 +320,8 @@ func TestApplyClaudeHeaders_ConfirmedAPIKeyClientKeepsPurePassthrough(t *testing
 	); err != nil {
 		t.Fatalf("applyClaudeHeaders() error = %v", err)
 	}
-	if got, want := req.Header.Get("Anthropic-Beta"), claudeCodeBeta+","+claudeEffortBeta; got != want {
-		t.Fatalf("Anthropic-Beta = %q, want untouched passthrough %q", got, want)
+	if got, want := req.Header.Get("Anthropic-Beta"), claudeCodeBeta+",prompt-caching-scope-2026-01-05,"+claudeToolProvenanceBeta+","+claudeEffortBeta; got != want {
+		t.Fatalf("Anthropic-Beta = %q, want caller betas with first-party defaults %q", got, want)
 	}
 }
 
@@ -504,7 +476,8 @@ func TestApplyClaudeHeaders_FastModePrecedesOAuthTrailer(t *testing.T) {
 	req := newClaudeHeaderTestRequest(t, nil)
 	if err := applyClaudeHeaders(
 		req, claudeOAuthAuthForBetaPolicy(), claudeRaceProbeOAuthKey, true, nil,
-		[]byte(`{"model":"claude-opus-5","speed":"fast"}`), nil, nil, false,
+		[]byte(`{"model":"claude-opus-5","speed":"fast","cache_control":{"type":"ephemeral","ttl":"1h"}}`), nil, nil,
+		false,
 	); err != nil {
 		t.Fatalf("applyClaudeHeaders() error = %v", err)
 	}
@@ -524,7 +497,7 @@ func TestApplyClaudeHeaders_FastModePrecedesOAuthTrailer(t *testing.T) {
 func TestApplyClaudeHeaders_DiagnosticsBetaFollowsBodyInNativeOrder(t *testing.T) {
 	for _, stream := range []bool{false, true} {
 		req := newClaudeHeaderTestRequest(t, nil)
-		body := []byte(`{"model":"claude-opus-5","diagnostics":{"previous_message_id":null}}`)
+		body := []byte(`{"model":"claude-opus-5","diagnostics":{"previous_message_id":null},"cache_control":{"type":"ephemeral","ttl":"1h"}}`)
 		if err := applyClaudeHeaders(
 			req, claudeOAuthAuthForBetaPolicy(), claudeRaceProbeOAuthKey, stream, nil,
 			body, nil, nil, false,

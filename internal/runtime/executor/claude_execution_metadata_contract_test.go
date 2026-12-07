@@ -30,7 +30,8 @@ func TestClaudeExecutionMetadataUsesFirstNonEmptySource(t *testing.T) {
 				opts.Metadata = map[string]any{core.ExecutionSessionMetadataKey: test.option}
 				wantSession := helps.ClaudeAgentSessionUUIDForRequest(
 					nil, request.Payload, request.Payload,
-					false, map[string]any{core.ExecutionSessionMetadataKey: test.want},
+					false, claudeDiagnosticsCredentialIdentity(credential),
+					map[string]any{core.ExecutionSessionMetadataKey: test.want},
 				)
 				var headers []http.Header
 				var bodies [][]byte

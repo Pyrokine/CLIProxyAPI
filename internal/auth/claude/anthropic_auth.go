@@ -143,8 +143,10 @@ type tokenResponse struct {
 	TokenType    string `json:"token_type"`
 	ExpiresIn    int    `json:"expires_in"`
 	Organization struct {
-		UUID string `json:"uuid"`
-		Name string `json:"name"`
+		UUID             string `json:"uuid"`
+		Name             string `json:"name"`
+		OrganizationType string `json:"organization_type"`
+		RateLimitTier    string `json:"rate_limit_tier"`
 	} `json:"organization"`
 	Account struct {
 		UUID         string `json:"uuid"`
@@ -171,8 +173,10 @@ type OAuthProfile struct {
 		Email string `json:"email"`
 	} `json:"account"`
 	Organization struct {
-		UUID string `json:"uuid"`
-		Name string `json:"name"`
+		UUID             string `json:"uuid"`
+		Name             string `json:"name"`
+		OrganizationType string `json:"organization_type"`
+		RateLimitTier    string `json:"rate_limit_tier"`
 	} `json:"organization"`
 }
 
@@ -460,6 +464,8 @@ func (o *Auth) ExchangeCodeForTokens(ctx context.Context, code, state string, pk
 		AccountUUID:      tokenResp.Account.UUID,
 		OrganizationUUID: tokenResp.Organization.UUID,
 		OrganizationName: tokenResp.Organization.Name,
+		OrganizationType: strings.TrimSpace(tokenResp.Organization.OrganizationType),
+		RateLimitTier:    strings.TrimSpace(tokenResp.Organization.RateLimitTier),
 		Expire:           time.Now().Add(time.Duration(tokenResp.ExpiresIn) * time.Second).Format(time.RFC3339),
 	}
 
@@ -478,6 +484,9 @@ func (o *Auth) ExchangeCodeForTokens(ctx context.Context, code, state string, pk
 		if value := strings.TrimSpace(profile.Organization.Name); value != "" {
 			TokenData.OrganizationName = value
 		}
+		TokenData.ProfileResolved = true
+		TokenData.OrganizationType = strings.TrimSpace(profile.Organization.OrganizationType)
+		TokenData.RateLimitTier = strings.TrimSpace(profile.Organization.RateLimitTier)
 	}
 
 	// Create auth bundle.
@@ -633,21 +642,38 @@ func (o *Auth) refreshTokensSingleFlight(ctx context.Context, refreshToken strin
 	if strings.TrimSpace(tokenResp.RefreshToken) == "" {
 		tokenResp.RefreshToken = refreshToken
 	}
-	TokenData := &TokenData{
-		AccessToken:  tokenResp.AccessToken,
-		RefreshToken: tokenResp.RefreshToken,
-		Expire:       time.Now().Add(time.Duration(tokenResp.ExpiresIn) * time.Second).Format(time.RFC3339),
+	data := &TokenData{
+		AccessToken:      tokenResp.AccessToken,
+		RefreshToken:     tokenResp.RefreshToken,
+		Email:            tokenResp.Account.EmailAddress,
+		AccountUUID:      tokenResp.Account.UUID,
+		OrganizationUUID: tokenResp.Organization.UUID,
+		OrganizationName: tokenResp.Organization.Name,
+		OrganizationType: strings.TrimSpace(tokenResp.Organization.OrganizationType),
+		RateLimitTier:    strings.TrimSpace(tokenResp.Organization.RateLimitTier),
+		Expire:           time.Now().Add(time.Duration(tokenResp.ExpiresIn) * time.Second).Format(time.RFC3339),
 	}
 	profile, errProfile := o.FetchOAuthProfile(ctx, tokenResp.AccessToken)
 	if errProfile != nil {
 		log.Warnf("fetch Claude OAuth profile after refresh: %v", errProfile)
-		return TokenData, nil
+		return data, nil
 	}
-	TokenData.Email = profile.Account.Email
-	TokenData.AccountUUID = profile.Account.UUID
-	TokenData.OrganizationUUID = profile.Organization.UUID
-	TokenData.OrganizationName = profile.Organization.Name
-	return TokenData, nil
+	if value := strings.TrimSpace(profile.Account.Email); value != "" {
+		data.Email = value
+	}
+	if value := strings.TrimSpace(profile.Account.UUID); value != "" {
+		data.AccountUUID = value
+	}
+	if value := strings.TrimSpace(profile.Organization.UUID); value != "" {
+		data.OrganizationUUID = value
+	}
+	if value := strings.TrimSpace(profile.Organization.Name); value != "" {
+		data.OrganizationName = value
+	}
+	data.ProfileResolved = true
+	data.OrganizationType = strings.TrimSpace(profile.Organization.OrganizationType)
+	data.RateLimitTier = strings.TrimSpace(profile.Organization.RateLimitTier)
+	return data, nil
 }
 
 // CreateTokenStorage creates a new TokenStorage from auth bundle and user info.
@@ -668,6 +694,9 @@ func (o *Auth) CreateTokenStorage(bundle *AuthBundle) *TokenStorage {
 		AccountUUID:      bundle.TokenData.AccountUUID,
 		OrganizationUUID: bundle.TokenData.OrganizationUUID,
 		OrganizationName: bundle.TokenData.OrganizationName,
+		OrganizationType: strings.TrimSpace(bundle.TokenData.OrganizationType),
+		RateLimitTier:    strings.TrimSpace(bundle.TokenData.RateLimitTier),
+		ProfileResolved:  bundle.TokenData.ProfileResolved,
 		DeviceIDs:        append([]string(nil), bundle.DeviceIDs...),
 		Expire:           bundle.TokenData.Expire,
 	}

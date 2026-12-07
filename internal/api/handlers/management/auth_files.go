@@ -551,6 +551,14 @@ func (h *Handler) listAuthFilesFromDisk(c *gin.Context, authDir string, paginati
 		if data, errRead := os.ReadFile(full); errRead == nil {
 			fileData["type"] = gjson.GetBytes(data, "type").String()
 			fileData["email"] = gjson.GetBytes(data, "email").String()
+			if strings.EqualFold(strings.TrimSpace(fileData["type"].(string)), "claude") {
+				for _, key := range []string{"organization_type", "rate_limit_tier"} {
+					value := gjson.GetBytes(data, key)
+					if value.Type == gjson.String && strings.TrimSpace(value.String()) != "" {
+						fileData[key] = strings.TrimSpace(value.String())
+					}
+				}
+			}
 			if projectID := strings.TrimSpace(gjson.GetBytes(data, "project_id").String()); projectID != "" {
 				fileData["project_id"] = projectID
 			}
@@ -2854,6 +2862,7 @@ func (h *Handler) PatchAuthFileFields(c *gin.Context) {
 		RequestErrorsLegacy  json.RawMessage   `json:"request-scoped-errors"`
 		FingerprintProfile   json.RawMessage   `json:"fingerprint_profile"`
 		FingerprintLegacy    json.RawMessage   `json:"fingerprint-profile"`
+		CloakCacheTTL        json.RawMessage   `json:"cloak_cache_ttl"`
 	}
 	decoder := json.NewDecoder(c.Request.Body)
 	decoder.DisallowUnknownFields()
@@ -2920,6 +2929,31 @@ func (h *Handler) PatchAuthFileFields(c *gin.Context) {
 	original := targetAuth.Clone()
 
 	changed := false
+	if len(req.CloakCacheTTL) > 0 {
+		if !strings.EqualFold(strings.TrimSpace(targetAuth.Provider), "claude") {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "cloak_cache_ttl requires a Claude credential"})
+			return
+		}
+		var value string
+		if string(req.CloakCacheTTL) == "null" || json.Unmarshal(req.CloakCacheTTL, &value) != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "cloak_cache_ttl must be a string"})
+			return
+		}
+		normalized, err := config.NormalizeClaudeCacheTTL(value)
+		if err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			return
+		}
+		if targetAuth.Metadata == nil {
+			targetAuth.Metadata = make(map[string]any)
+		}
+		if normalized == "" {
+			delete(targetAuth.Metadata, "cloak_cache_ttl")
+		} else {
+			targetAuth.Metadata["cloak_cache_ttl"] = normalized
+		}
+		changed = true
+	}
 	profileRaw := req.FingerprintProfile
 	if len(profileRaw) == 0 {
 		profileRaw = req.FingerprintLegacy
@@ -4054,6 +4088,12 @@ func (h *Handler) RequestAnthropicToken(c *gin.Context) {
 		}
 		if tokenStorage.OrganizationName != "" {
 			metadata["organization_name"] = tokenStorage.OrganizationName
+		}
+		if tokenStorage.OrganizationType != "" {
+			metadata["organization_type"] = tokenStorage.OrganizationType
+		}
+		if tokenStorage.RateLimitTier != "" {
+			metadata["rate_limit_tier"] = tokenStorage.RateLimitTier
 		}
 		if len(tokenStorage.DeviceIDs) > 0 {
 			metadata[claude.DeviceIDsMetadataKey] = append([]string(nil), tokenStorage.DeviceIDs...)

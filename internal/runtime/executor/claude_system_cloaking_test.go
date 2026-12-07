@@ -165,7 +165,11 @@ func TestClaudeSystemCloakingPreservesCallerBlockBoundaries(t *testing.T) {
 								claudeCallerSystemReminder(want),
 							)
 						}
-						if block.Get("cache_control").Exists() {
+						if index == 0 {
+							if block.Get("cache_control.ttl").Str != "1h" {
+								t.Fatalf("caller reminder lost explicit TTL: %s", block.Raw)
+							}
+						} else if block.Get("cache_control").Exists() {
 							t.Fatalf("caller reminder %d unexpectedly has cache_control: %s", index, block.Raw)
 						}
 					}

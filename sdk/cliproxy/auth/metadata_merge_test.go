@@ -81,6 +81,49 @@ func TestMergeExistingAuthMetadataPreservesCredentialSettings(t *testing.T) {
 	}
 }
 
+type metadataRawStorage struct {
+	metadataSetterStorage
+	raw []byte
+}
+
+func (s *metadataRawStorage) RawJSON() []byte { return s.raw }
+
+func TestMergeExistingAuthMetadataPreservesRawStorageAuthority(t *testing.T) {
+	for _, raw := range []string{
+		`{"type":"custom-sso","value":"new","portal":"new-portal","account_id":9007199254740993}`,
+		``, `{`, `[]`,
+	} {
+		t.Run(
+			raw, func(t *testing.T) {
+				storage := &metadataRawStorage{raw: []byte(raw)}
+				target := &Auth{Provider: "custom-sso", Storage: storage}
+				err := MergeExistingAuthMetadata(
+					target, map[string]any{
+						"value": "old", "portal": "old-portal", "account_id": "old-account", "note": "keep",
+					},
+				)
+				if raw == "" || raw == "{" || raw == "[]" {
+					if err == nil || storage.metadata != nil {
+						t.Fatalf("invalid raw storage accepted: err=%v metadata=%v", err, storage.metadata)
+					}
+					return
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, key := range []string{"value", "portal", "account_id"} {
+					if _, exists := target.Metadata[key]; exists {
+						t.Fatalf("previous storage field %s was restored: %v", key, target.Metadata[key])
+					}
+				}
+				if target.Metadata["note"] != "keep" || storage.metadata["note"] != "keep" || string(storage.raw) != raw {
+					t.Fatal("user settings or newly authenticated storage changed")
+				}
+			},
+		)
+	}
+}
+
 func TestMergeExistingAuthMetadataDoesNotRestoreMetaDCA(t *testing.T) {
 	for _, tc := range []struct {
 		metadata map[string]any

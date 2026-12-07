@@ -68,6 +68,9 @@ func MergeExistingAuthMetadata(target *Auth, existingMap map[string]any) error {
 	authoritativeStorageKeys := make(map[string]struct{})
 	if target.Storage != nil {
 		rawStorage, errMarshal := json.Marshal(target.Storage)
+		if storage, ok := target.Storage.(interface{ RawJSON() []byte }); ok {
+			rawStorage, errMarshal = storage.RawJSON(), nil
+		}
 		if errMarshal != nil {
 			return fmt.Errorf("marshal newly authenticated storage: %w", errMarshal)
 		}
@@ -80,10 +83,34 @@ func MergeExistingAuthMetadata(target *Auth, existingMap map[string]any) error {
 			portalExplicit = portalExplicit || isLegacyOAuthPortalKey(key)
 		}
 	}
+	claudeProfileResolved := false
+	if profile, ok := target.Storage.(interface{ ClaudeProfileResolved() bool }); ok {
+		claudeProfileResolved = profile.ClaudeProfileResolved()
+	}
 	_, disabledExplicit := target.Metadata["disabled"]
 	for key, value := range existing {
 		if IsAuthTokenPayloadKey(key) || (portalExplicit && isLegacyOAuthPortalKey(key)) {
 			continue
+		}
+		if strings.EqualFold(strings.TrimSpace(target.Provider), "claude") {
+			switch strings.ToLower(strings.TrimSpace(key)) {
+			case "organization_type", "rate_limit_tier":
+				if claudeProfileResolved {
+					continue
+				}
+				old, valid := value.(string)
+				if !valid || strings.TrimSpace(old) == "" {
+					continue
+				}
+				if strings.EqualFold(strings.TrimSpace(key), "rate_limit_tier") {
+					organization, _ := target.Metadata["organization_type"].(string)
+					previousOrganization, _ := existing["organization_type"].(string)
+					if strings.TrimSpace(organization) != "" && strings.TrimSpace(organization) != strings.TrimSpace(previousOrganization) {
+						continue
+					}
+				}
+				value = strings.TrimSpace(old)
+			}
 		}
 		if strings.EqualFold(strings.TrimSpace(target.Provider), "meta") {
 			switch CanonicalCredentialMetadataKey(key) {

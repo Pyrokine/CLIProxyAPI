@@ -226,6 +226,7 @@ func patchClaudeCloak(raw json.RawMessage, dst **config.CloakConfig) error {
 		StrictMode     *bool           `json:"strict-mode"`
 		SensitiveWords *[]string       `json:"sensitive-words"`
 		CacheUserID    json.RawMessage `json:"cache-user-id"`
+		CacheTTL       json.RawMessage `json:"cache-ttl"`
 	}
 	if err := json.Unmarshal(raw, &patch); err != nil {
 		return err
@@ -251,6 +252,17 @@ func patchClaudeCloak(raw json.RawMessage, dst **config.CloakConfig) error {
 			return fmt.Errorf("cache-user-id must be a boolean or null")
 		}
 		next.CacheUserID = cacheUserID
+	}
+	if len(patch.CacheTTL) > 0 {
+		var rawTTL string
+		if err := json.Unmarshal(patch.CacheTTL, &rawTTL); err != nil {
+			return fmt.Errorf("cloak.cache-ttl must be a string or null")
+		}
+		value, err := config.NormalizeClaudeCacheTTL(rawTTL)
+		if err != nil {
+			return fmt.Errorf("cloak.cache-ttl: %w", err)
+		}
+		next.CacheTTL = value
 	}
 	*dst = &next
 	return nil

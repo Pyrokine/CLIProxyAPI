@@ -117,6 +117,40 @@ func generateClaudeBillingHeader(cchSigning bool, version, messageText, entrypoi
 	)
 }
 
+func stabilizeClaudeBillingVersion(body, original []byte, profile helps.ClaudeDeviceProfile) ([]byte, error) {
+	targetVersion, _, _ := strings.Cut(strings.TrimPrefix(profile.UserAgent, "claude-cli/"), " ")
+	system := gjson.GetBytes(body, "system")
+	billing := system.String()
+	if system.IsArray() {
+		billing = system.Get("0.text").String()
+	}
+	if !strings.HasPrefix(billing, "x-anthropic-billing-header:") || targetVersion == "" {
+		return body, nil
+	}
+	_, value, found := strings.Cut(billing, "cc_version=")
+	if !found {
+		return body, nil
+	}
+	value, _, _ = strings.Cut(value, ";")
+	separator := strings.LastIndexByte(value, '.')
+	if separator < 0 {
+		return body, nil
+	}
+	version, fingerprint := value[:separator], value[separator+1:]
+	message := claudeBillingFingerprintMessageText(original)
+	if fingerprint != computeClaudeFingerprint(message, version) || version == targetVersion {
+		return body, nil
+	}
+	updated := strings.Replace(
+		billing, "cc_version="+value+";", "cc_version="+targetVersion+"."+
+			computeClaudeFingerprint(message, targetVersion)+";", 1,
+	)
+	if system.Type == gjson.String {
+		return sjson.SetRawBytes(body, "system", []byte("["+buildClaudeTextBlock(updated, nil)+"]"))
+	}
+	return sjson.SetBytes(body, "system.0.text", updated)
+}
+
 func injectClaudeSubagentBillingTag(body []byte) []byte {
 	system := gjson.GetBytes(body, "system")
 	if !system.IsArray() || len(system.Array()) == 0 {
@@ -472,8 +506,8 @@ func collectForwardedClaudeSystemPromptBlocks(
 					injectedIdentity := strings.TrimSpace(text) == claudeCodeCLIIdentity &&
 						part.Get("cache_control.type").String() == "ephemeral"
 					cacheControl := ""
-					if len(explicitCacheMode) > 0 && explicitCacheMode[0] {
-						cacheControl = part.Get("cache_control").Raw
+					if control := part.Get("cache_control"); control.IsObject() {
+						cacheControl = control.Raw
 					}
 					appendText(text, injectedIdentity, cacheControl)
 				}
@@ -629,6 +663,16 @@ func insertClaudeMidConversationSystemMessages(
 		return payload
 	}
 	messageBlocks := messages.Array()
+	for _, block := range texts {
+		if gjson.Get(block.cacheControl, "ttl").Str != "1h" {
+			continue
+		}
+		for _, part := range messageBlocks[firstUserIdx].Get("content").Array() {
+			if claudeCacheMarker(part) && part.Get("cache_control.ttl").Str != "1h" {
+				return prependClaudeSystemRemindersToFirstUserMessage(payload, texts)
+			}
+		}
+	}
 	insertAt := claudeLeadingUserRunEnd(messageBlocks, firstUserIdx)
 	if len(messageBlocks)-insertAt >= len(texts) {
 		matches := true
@@ -1119,8 +1163,9 @@ func reconcileClaudeCodeContextManagement(
 }
 
 type claudeWirePolicy struct {
-	Cloak bool
-	OAuth bool
+	Cloak         bool
+	OAuth         bool
+	ExplicitNever bool
 }
 
 type claudeCloakSettings struct {
@@ -1165,8 +1210,9 @@ func resolveClaudeWirePolicy(
 	}
 	fingerprint := resolveClaudeFingerprintPolicy(cfg, auth, apiKey)
 	policy := claudeWirePolicy{
-		Cloak: !confirmedClaudeCode && fingerprint.ProfileClaudeCodeCLI,
-		OAuth: fingerprint.AuthIsOAuthToken,
+		Cloak:         !confirmedClaudeCode && fingerprint.ProfileClaudeCodeCLI,
+		OAuth:         fingerprint.AuthIsOAuthToken,
+		ExplicitNever: strings.EqualFold(strings.TrimSpace(cloakMode), "never"),
 	}
 	if confirmedClaudeCode {
 		return policy, settings

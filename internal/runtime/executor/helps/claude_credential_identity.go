@@ -22,6 +22,7 @@ func ClaudeAgentSessionUUIDForRequest(
 	headers http.Header,
 	originalPayload, translatedPayload []byte,
 	confirmedClaudeCode bool,
+	credentialIdentity string,
 	metadataSets ...map[string]any,
 ) string {
 	if !confirmedClaudeCode {
@@ -34,7 +35,20 @@ func ClaudeAgentSessionUUIDForRequest(
 		originalPayload = withoutClaudeMetadataUserID(originalPayload)
 		translatedPayload = withoutClaudeMetadataUserID(translatedPayload)
 	}
-	return claudeAgentSessionUUID(headers, originalPayload, translatedPayload, metadataSets...)
+	sessionID := claudeAgentSessionUUID(headers, originalPayload, translatedPayload, metadataSets...)
+	if strings.TrimSpace(credentialIdentity) == "" {
+		return sessionID
+	}
+	metadata := mergeClaudeSessionMetadata(metadataSets...)
+	if confirmedClaudeCode {
+		identity := cliproxyauth.CanonicalSessionID(headers, originalPayload, metadata)
+		identity = strings.TrimPrefix(identity, "claude:")
+		if parsed, err := uuid.Parse(identity); err == nil {
+			return parsed.String()
+		}
+	}
+	caller, _ := metadata["caller_scope"].(string)
+	return ClaudeDeterministicPromptID("cpa:claude:session\x00" + caller + "\x00" + credentialIdentity + "\x00" + sessionID)
 }
 
 func claudeAgentSessionUUID(

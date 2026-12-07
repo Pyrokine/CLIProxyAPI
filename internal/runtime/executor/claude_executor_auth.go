@@ -131,10 +131,14 @@ func (e *ClaudeExecutor) PrepareRequestAuth(
 		storeClaudeFallbackAccountIdentity(auth, apiKey, "claude-oauth-fallback")
 		return auth, nil
 	}
-	claudeauth.StoreMetadataString(&auth.Metadata, "account_uuid", profile.Account.UUID)
-	claudeauth.StoreMetadataString(&auth.Metadata, "email", profile.Account.Email)
-	claudeauth.StoreMetadataString(&auth.Metadata, "organization_uuid", profile.Organization.UUID)
-	claudeauth.StoreMetadataString(&auth.Metadata, "organization_name", profile.Organization.Name)
+	claudeauth.ApplyTokenData(
+		auth, &claudeauth.TokenData{
+			AccountUUID: profile.Account.UUID, Email: profile.Account.Email,
+			OrganizationUUID: profile.Organization.UUID, OrganizationName: profile.Organization.Name,
+			OrganizationType: profile.Organization.OrganizationType, RateLimitTier: profile.Organization.RateLimitTier,
+			ProfileResolved: true,
+		},
+	)
 	claudeauth.StoreMetadataString(
 		&auth.Metadata, claudeAccountProfileCheckedAtKey, time.Now().UTC().Format(time.RFC3339),
 	)

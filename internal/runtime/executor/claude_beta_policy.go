@@ -27,6 +27,7 @@ const (
 	claudeDangerousToolUseBeta       = "dangerous-tool-use-2026-09-03"
 	claudeAdvisorToolBeta            = "advisor-tool-2026-03-01"
 	claudeAdvancedToolUseBeta        = "advanced-tool-use-2025-11-20"
+	claudeToolProvenanceBeta         = "tool-provenance-2026-10-26"
 	claudeEffortBeta                 = "effort-2025-11-24"
 	claudeServerSideFallbackBeta     = "server-side-fallback-2026-06-01"
 	claudeDefaultFallbackBeta        = "server-side-fallback-2026-07-01"
@@ -45,7 +46,6 @@ const (
 var claudeCodeCLIConstantBetas = []string{
 	"interleaved-thinking-2025-05-14",
 	claudeRedactThinkingBeta,
-	"thinking-token-count-2026-05-13",
 	"context-management-2025-06-27",
 	"prompt-caching-scope-2026-01-05",
 }
@@ -59,6 +59,7 @@ var claudeCodeTrailingBetas = []string{
 var claudeManagedBetaSet = func() map[string]bool {
 	managed := []string{
 		claudeTokenCountingBeta,
+		"thinking-token-count-2026-05-13",
 		claudeFastModeBeta,
 		claudeOAuthBeta,
 		claudeCodeBeta,
@@ -72,6 +73,7 @@ var claudeManagedBetaSet = func() map[string]bool {
 		claudeDangerousToolUseBeta,
 		claudeAdvisorToolBeta,
 		claudeAdvancedToolUseBeta,
+		claudeToolProvenanceBeta,
 		claudeEffortBeta,
 		claudeServerSideFallbackBeta,
 		claudeFallbackCreditBeta,
@@ -138,8 +140,12 @@ func claudeCodeCLIBetas(body []byte, requested map[string]bool, oauthToken bool)
 	if requested[claudeAdvisorToolBeta] || claudeBodyHasAdvisorTool(body) {
 		betas = append(betas, claudeAdvisorToolBeta)
 	}
+	betas = append(betas, "thinking-token-count-2026-05-13")
 	if requested[claudeAdvancedToolUseBeta] || claudeBodyUsesAdvancedToolUse(body) {
 		betas = append(betas, claudeAdvancedToolUseBeta)
+	}
+	if !helps.IsClaudeProbeOrHelperRequest(body) || requested[claudeToolProvenanceBeta] {
+		betas = append(betas, claudeToolProvenanceBeta)
 	}
 	if !claudeUsesLegacySystemReminder(body) && claudeIncludeMidConvClearAt(body, requested) {
 		betas = append(betas, claudeMidConvSystemClearAtBeta)
@@ -163,7 +169,11 @@ func claudeCodeCLIBetas(body []byte, requested map[string]bool, oauthToken bool)
 	}
 	thinkingType := strings.ToLower(strings.TrimSpace(gjson.GetBytes(body, "thinking.type").String()))
 	if requested[claudeThinkingBindingBeta] || gjson.GetBytes(body, "thinking.block_binding").Exists() ||
-		(claudeModelUsesProgressDisplay(gjson.GetBytes(body, "model").String()) && thinkingType == "adaptive") {
+		(!probeOrHelper && claudeModelUsesProgressDisplay(
+			gjson.GetBytes(
+				body, "model",
+			).String(),
+		) && thinkingType != "disabled") {
 		betas = append(betas, claudeThinkingBindingBeta)
 	}
 	if !probeOrHelper && thinkingType != "disabled" &&
@@ -180,8 +190,7 @@ func claudeCodeCLIBetas(body []byte, requested map[string]bool, oauthToken bool)
 		betas = append(betas, claudeAFKModeBeta)
 	}
 	if !probeOrHelper {
-		includeExtended := (oauthToken && !helps.IsClaudeSubagentRequest(nil, body)) ||
-			requested[claudeExtendedCacheTTLBeta] || helps.ClaudePayloadHas1hTTL(body)
+		includeExtended := requested[claudeExtendedCacheTTLBeta] || helps.ClaudePayloadHas1hTTL(body)
 		if includeExtended {
 			betas = append(betas, claudeExtendedCacheTTLBeta)
 		}
@@ -193,6 +202,51 @@ func claudeCodeCLIBetas(body []byte, requested map[string]bool, oauthToken bool)
 		betas = append(betas, claudeCacheDiagnosisBeta)
 	}
 	return strings.Join(betas, ",")
+}
+
+func mergeClaudeFirstPartyBetas(incoming, baseline string) string {
+	parts := make([]string, 0, 24)
+	seen := make(map[string]bool)
+	for beta := range strings.SplitSeq(incoming, ",") {
+		if beta = strings.TrimSpace(beta); beta != "" && !seen[beta] {
+			parts = append(parts, beta)
+			seen[beta] = true
+		}
+	}
+	order := []string{
+		claudeCodeBeta, claudeOAuthBeta, claudeContext1MBeta, "interleaved-thinking-2025-05-14",
+		claudeRedactThinkingBeta,
+		"context-management-2025-06-27", "prompt-caching-scope-2026-01-05", claudeMidConvSystemBeta,
+		claudePerTurnControlBeta, claudePerTurnTimingBeta, claudeMidConvToolChangesBeta, claudeInlineToolsBeta,
+		claudeAdvisorToolBeta, "thinking-token-count-2026-05-13", claudeAdvancedToolUseBeta, claudeToolProvenanceBeta,
+		claudeMidConvSystemClearAtBeta, claudeEffortBeta, claudeDangerousToolUseBeta, claudeServerSideFallbackBeta,
+		claudeFallbackCreditBeta, claudeStructuredOutputsBeta, claudeThinkingBindingBeta,
+		claudeThinkingDisplayUpdatesBeta,
+		claudeThinkingResumptionBeta, claudeFastModeBeta, claudeAFKModeBeta, claudeExtendedCacheTTLBeta,
+		claudePromptCachingEvictBeta, claudeCacheDiagnosisBeta,
+	}
+	for beta := range strings.SplitSeq(baseline, ",") {
+		if seen[beta] {
+			continue
+		}
+		switch beta {
+		case claudeOAuthBeta, "prompt-caching-scope-2026-01-05", claudeToolProvenanceBeta,
+			claudeMidConvSystemClearAtBeta, claudeThinkingBindingBeta, claudeCacheDiagnosisBeta, claudeExtendedCacheTTLBeta:
+		default:
+			continue
+		}
+		rank := slices.Index(order, beta)
+		insertAt := len(parts)
+		for index, existing := range parts {
+			if existingRank := slices.Index(order, existing); existingRank > rank {
+				insertAt = index
+				break
+			}
+		}
+		parts = slices.Insert(parts, insertAt, beta)
+		seen[beta] = true
+	}
+	return strings.Join(parts, ",")
 }
 
 func claudeThinkingDisplaySet(body []byte) bool {
@@ -516,6 +570,28 @@ func (claudeEntitlementError) ExecutionDisposition() cliproxyexecutor.ExecutionD
 type claudeRateLimitError struct {
 	statusErr
 	effectScope cliproxyexecutor.StateEffectScope
+	headers     http.Header
+}
+
+func (e *claudeRateLimitError) Headers() http.Header {
+	if e == nil {
+		return nil
+	}
+	return e.headers.Clone()
+}
+
+func claudeRateLimitHeaders(headers http.Header) http.Header {
+	var result http.Header
+	for key, values := range headers {
+		if strings.HasPrefix(strings.ToLower(key), "anthropic-ratelimit-") {
+			if result == nil {
+				result = make(http.Header)
+			}
+			canonical := http.CanonicalHeaderKey(key)
+			result[canonical] = append(result[canonical], values...)
+		}
+	}
+	return result
 }
 
 func (e *claudeRateLimitError) IsRequestScoped() bool {
@@ -569,6 +645,7 @@ func classifyClaudeUpstreamError(statusCode int, body []byte, modelLevelCooling 
 		return &claudeRateLimitError{
 			statusErr:   err,
 			effectScope: scope,
+			headers:     claudeRateLimitHeaders(responseHeaders),
 		}
 	}
 	if claudeBodyIndicatesFastModeCredits(body) {
@@ -578,6 +655,7 @@ func classifyClaudeUpstreamError(statusCode int, body []byte, modelLevelCooling 
 	return &claudeRateLimitError{
 		statusErr:   err,
 		effectScope: cliproxyexecutor.StateEffectScopeExactModel,
+		headers:     claudeRateLimitHeaders(responseHeaders),
 	}
 }
 

@@ -16,6 +16,10 @@ type TokenData struct {
 	OrganizationUUID string `json:"organization_uuid"`
 	// OrganizationName is the display name returned by OAuth.
 	OrganizationName string `json:"organization_name"`
+	OrganizationType string `json:"organization_type,omitempty"`
+	RateLimitTier    string `json:"rate_limit_tier,omitempty"`
+	// ProfileResolved makes a successful profile authoritative even when it omits plan fields.
+	ProfileResolved bool `json:"-"`
 	// Expire is the timestamp of the token expire
 	Expire string `json:"expired"`
 }
