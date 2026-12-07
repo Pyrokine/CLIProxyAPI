@@ -183,8 +183,8 @@ func TestAIStudioStreamCancellationWinsOverBufferedUsage(t *testing.T) {
 		if !record.Failed || record.Fail.StatusCode != 499 {
 			t.Fatalf("usage record = %#v, want canceled failure", record)
 		}
-		if record.Detail.InputTokens != 0 || record.Detail.OutputTokens != 0 || record.Detail.TotalTokens != 0 {
-			t.Fatalf("failure usage detail = %+v, want zero", record.Detail)
+		if record.Detail.InputTokens != 3 || record.Detail.OutputTokens != 4 || record.Detail.TotalTokens != 7 {
+			t.Fatalf("failure usage detail = %+v, want observed 3/4/7", record.Detail)
 		}
 	case <-time.After(time.Second):
 		t.Fatal("timed out waiting for canceled usage record")
@@ -283,8 +283,8 @@ func TestAIStudioHTTPResponseCancellationWinsOverBufferedUsage(t *testing.T) {
 		if !record.Failed || record.Fail.StatusCode != 499 {
 			t.Fatalf("usage record = %#v, want canceled failure", record)
 		}
-		if record.Detail.InputTokens != 0 || record.Detail.OutputTokens != 0 || record.Detail.TotalTokens != 0 {
-			t.Fatalf("failure usage detail = %+v, want zero", record.Detail)
+		if record.Detail.InputTokens != 3 || record.Detail.OutputTokens != 4 || record.Detail.TotalTokens != 7 {
+			t.Fatalf("failure usage detail = %+v, want observed 3/4/7", record.Detail)
 		}
 	case <-time.After(time.Second):
 		t.Fatal("timed out waiting for canceled usage record")

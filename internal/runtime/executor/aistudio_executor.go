@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"maps"
@@ -223,22 +224,31 @@ func (e *AIStudioExecutor) Execute(
 	defer p.reporter.trackFailure(ctx, &err)
 
 	wsResp, err := e.relay.NonStream(ctx, p.authID, p.wsReq)
+	var observed streamUsageBuffer
+	if wsResp != nil {
+		recordAIStudioResponseMetadata(ctx, e.cfg, wsResp.Status, wsResp.Headers.Clone(), wsResp.FinalURL)
+		observeAIStudioReceivedData(ctx, p.reporter, &observed, wsResp.StreamBody)
+		observeAIStudioReceivedData(ctx, p.reporter, &observed, wsResp.Body)
+		if len(wsResp.Body) > 0 {
+			appendAPIResponseChunk(ctx, e.cfg, wsResp.Body)
+		}
+	}
 	if err != nil {
 		recordAPIResponseError(ctx, e.cfg, err)
+		p.reporter.publishFailureWithDetail(ctx, observed.detail, err)
 		return resp, err
 	}
-	recordAIStudioResponseMetadata(ctx, e.cfg, wsResp.Status, wsResp.Headers.Clone(), wsResp.FinalURL)
-	if len(wsResp.Body) > 0 {
-		appendAPIResponseChunk(ctx, e.cfg, wsResp.Body)
+	if wsResp == nil {
+		return resp, fmt.Errorf("aistudio executor: ws response is nil")
 	}
 	if wsResp.Status < 200 || wsResp.Status >= 300 {
-		return resp, newUpstreamStatusErr(wsResp.Status, wsResp.Body, wsResp.Headers)
+		err = newUpstreamStatusErr(wsResp.Status, wsResp.Body, wsResp.Headers)
+		p.reporter.publishFailureWithDetail(ctx, observed.detail, err)
+		return resp, err
 	}
-	observeResponseTokenEvent(ctx, wsResp.Body)
-	p.reporter.observeResponseModel(wsResp.Body)
 	if errOutput := checkGeminiAbnormalOutput(wsResp.Body); errOutput != nil {
 		recordAPIResponseError(ctx, e.cfg, errOutput)
-		p.reporter.publishFailureWithDetail(ctx, parseGeminiUsage(wsResp.Body), errOutput)
+		p.reporter.publishFailureWithDetail(ctx, observed.detail, errOutput)
 		return resp, errOutput
 	}
 	var param any
@@ -248,10 +258,10 @@ func (e *AIStudioExecutor) Execute(
 	)
 	if errTranslate := geminiResponseError(&param, wsResp.Body, out); errTranslate != nil {
 		recordAPIResponseError(ctx, e.cfg, errTranslate)
-		p.reporter.publishFailureWithDetail(ctx, parseGeminiUsage(wsResp.Body), errTranslate)
+		p.reporter.publishFailureWithDetail(ctx, observed.detail, errTranslate)
 		return resp, errTranslate
 	}
-	p.reporter.publish(ctx, parseGeminiUsage(wsResp.Body))
+	p.reporter.publish(ctx, observed.detail)
 	resp = cliproxyexecutor.Response{Payload: ensureColonSpacedJSON(out), Headers: wsResp.Headers.Clone()}
 	return resp, nil
 }
@@ -296,62 +306,76 @@ func (e *AIStudioExecutor) ExecuteStream(
 		return nil, err
 	}
 	if firstEvent.Status > 0 && (firstEvent.Status < http.StatusOK || firstEvent.Status >= http.StatusMultipleChoices) {
-		metadataLogged := false
-		if firstEvent.Status > 0 {
-			recordAIStudioResponseMetadata(
-				ctx, e.cfg, firstEvent.Status, firstEvent.Headers.Clone(), firstEvent.FinalURL,
-			)
-			metadataLogged = true
-		}
+		recordAIStudioResponseMetadata(ctx, e.cfg, firstEvent.Status, firstEvent.Headers.Clone(), firstEvent.FinalURL)
 		const maxErrorBody = 64 << 10
 		var body bytes.Buffer
+		var observed streamUsageBuffer
+		var frames aiStudioRelayFrames
+		observe := func(frame []byte) bool {
+			observeAIStudioReceivedData(ctx, p.reporter, &observed, frame)
+			return true
+		}
 		appendErrorBody := func(data []byte) {
 			appendAPIResponseChunk(ctx, e.cfg, data)
 			body.Write(data[:min(len(data), maxErrorBody-body.Len())])
+			frames.feed(data, observe, func(error) bool { return false })
 		}
-		if len(firstEvent.Payload) > 0 {
-			appendErrorBody(firstEvent.Payload)
-		}
-		if firstEvent.Type == wsrelay.MessageTypeStreamEnd {
-			return nil, newUpstreamStatusErrMessage(firstEvent.Status, body.String(), firstEvent.Headers)
-		}
-		for event := range wsStream {
-			if event.Err != nil {
-				recordAPIResponseError(ctx, e.cfg, event.Err)
-				if body.Len() == 0 {
-					appendErrorBody([]byte(event.Err.Error()))
-				}
-				break
-			}
-			if !metadataLogged && event.Status > 0 {
-				recordAIStudioResponseMetadata(ctx, e.cfg, event.Status, event.Headers.Clone(), event.FinalURL)
-				metadataLogged = true
-			}
-			if len(event.Payload) > 0 {
+		appendErrorBody(firstEvent.Payload)
+		relayErr := firstEvent.Err
+		if firstEvent.Type != wsrelay.MessageTypeStreamEnd && relayErr == nil {
+			for event := range wsStream {
 				appendErrorBody(event.Payload)
-			}
-			if event.Type == wsrelay.MessageTypeStreamEnd {
-				break
+				if event.Err != nil {
+					relayErr = event.Err
+					break
+				}
+				if event.Type == wsrelay.MessageTypeStreamEnd {
+					break
+				}
 			}
 		}
-		return nil, newUpstreamStatusErrMessage(firstEvent.Status, body.String(), firstEvent.Headers)
+		observeAIStudioReceivedData(ctx, p.reporter, &observed, frames.pending)
+		if relayErr == nil {
+			relayErr = scannerOrContextError(ctx, nil)
+		}
+		if relayErr == nil {
+			relayErr = newUpstreamStatusErrMessage(firstEvent.Status, body.String(), firstEvent.Headers)
+		}
+		p.reporter.publishFailureWithDetail(ctx, observed.detail, relayErr)
+		return nil, relayErr
 	}
 	out := make(chan cliproxyexecutor.StreamChunk)
 	go func(first wsrelay.StreamEvent) {
 		defer close(out)
 		defer cancelStream()
 		var streamUsage streamUsageBuffer
+		var frames aiStudioRelayFrames
+		var streamFailure error
 		defer func() {
-			if errStream := scannerOrContextError(ctx, nil); errStream != nil {
-				recordAPIResponseError(ctx, e.cfg, errStream)
-				p.reporter.publishFailure(ctx, errStream)
+			if streamFailure == nil {
+				streamFailure = scannerOrContextError(ctx, nil)
+			}
+			if streamFailure != nil {
+				cancelStream()
+				observe := func(frame []byte) bool {
+					observeAIStudioReceivedData(ctx, p.reporter, &streamUsage, frame)
+					return true
+				}
+				for event := range wsStream {
+					frames.feed(event.Payload, observe, func(error) bool { return false })
+					if event.Err != nil && errors.Is(streamFailure, context.Canceled) {
+						streamFailure = errors.Join(streamFailure, event.Err)
+					}
+				}
+				observeAIStudioReceivedData(ctx, p.reporter, &streamUsage, frames.pending)
+				recordAPIResponseError(ctx, e.cfg, streamFailure)
+				p.reporter.publishFailureWithDetail(ctx, streamUsage.detail, streamFailure)
 				return
 			}
 			streamUsage.publish(ctx, p.reporter)
 			p.reporter.ensurePublished(ctx)
 		}()
 		var param any
-		var frames aiStudioRelayFrames
 		inputTokensHandled := opts.SourceFormat != sdktranslator.FormatClaude ||
 			cliproxyexecutor.ResponseFormatOrSource(opts) != sdktranslator.FormatClaude
 		metadataLogged, done := false, false
@@ -361,12 +385,7 @@ func (e *AIStudioExecutor) ExecuteStream(
 			return sawCandidate && !visibleOutput && !thoughtOutput && !filtered
 		}
 		failStream := func(errStream error) bool {
-			recordAPIResponseError(ctx, e.cfg, errStream)
-			if ctx.Err() != nil {
-				p.reporter.publishFailure(ctx, errStream)
-			} else {
-				p.reporter.publishFailureWithDetail(ctx, streamUsage.detail, errStream)
-			}
+			streamFailure = errStream
 			_ = sendStreamChunk(ctx, out, cliproxyexecutor.StreamChunk{Err: errStream})
 			return false
 		}
@@ -448,13 +467,13 @@ func (e *AIStudioExecutor) ExecuteStream(
 			return false
 		}
 		processEvent := func(event wsrelay.StreamEvent) bool {
-			accepted := metadataLogged || frames.seenData
-			if event.Err != nil {
-				wrapped := fmt.Errorf("wsrelay: %w", event.Err)
-				if accepted {
-					wrapped = markResponseStarted(wrapped)
+			accepted := metadataLogged || frames.seenData || event.Status >= http.StatusOK && event.Status < http.StatusMultipleChoices
+			if event.Err != nil || event.Status > 0 && (event.Status < http.StatusOK || event.Status >= http.StatusMultipleChoices) {
+				observe := func(frame []byte) bool {
+					observeAIStudioReceivedData(ctx, p.reporter, &streamUsage, frame)
+					return true
 				}
-				return failStream(wrapped)
+				frames.feed(event.Payload, observe, func(error) bool { return false })
 			}
 			if event.FinalURL != "" {
 				p.reporter.observeResponseURL(event.FinalURL, "bridge_final_url", "not_provided")
@@ -466,6 +485,13 @@ func (e *AIStudioExecutor) ExecuteStream(
 			}
 			if len(event.Payload) > 0 {
 				appendAPIResponseChunk(ctx, e.cfg, event.Payload)
+			}
+			if event.Err != nil {
+				wrapped := fmt.Errorf("wsrelay: %w", event.Err)
+				if accepted {
+					wrapped = markResponseStarted(wrapped)
+				}
+				return failStream(wrapped)
 			}
 			if event.Status > 0 && (event.Status < http.StatusOK || event.Status >= http.StatusMultipleChoices) {
 				upstreamErr := newGeminiStatusErr(event.Status, event.Payload, event.Headers)
@@ -507,6 +533,41 @@ func (e *AIStudioExecutor) ExecuteStream(
 	return &cliproxyexecutor.StreamResult{Headers: firstEvent.Headers.Clone(), Chunks: out}, nil
 }
 
+func observeAIStudioReceivedData(
+	ctx context.Context,
+	reporter *usageReporter,
+	observed *streamUsageBuffer,
+	data []byte,
+) {
+	observe := func(frame []byte) bool {
+		payload := bytes.TrimSpace(frame)
+		if !json.Valid(payload) {
+			var present, valid bool
+			payload, present, valid = sseDataPayload(frame)
+			if !present || !valid || !json.Valid(payload) {
+				return true
+			}
+		}
+		root := gjson.ParseBytes(payload)
+		items := []gjson.Result{root}
+		if root.IsArray() {
+			items = root.Array()
+		}
+		for _, item := range items {
+			value := []byte(item.Raw)
+			observeResponseTokenEvent(ctx, value)
+			reporter.observeResponseModel(value)
+			observed.observeGeminiStream(value)
+		}
+		return true
+	}
+	var frames aiStudioRelayFrames
+	frames.feed(data, observe, func(error) bool { return false })
+	if len(frames.pending) > 0 {
+		observe(frames.pending)
+	}
+}
+
 type aiStudioRelayFrames struct {
 	pending  []byte
 	seenData bool
@@ -540,10 +601,11 @@ func (b *aiStudioRelayFrames) feed(chunk []byte, emit func([]byte) bool, fail fu
 	}
 	for length := sseFrameLen(b.pending[offset:]); length > 0; length = sseFrameLen(b.pending) {
 		length += offset
-		if !emit(b.pending[:length]) {
+		frame := b.pending[:length]
+		b.pending = b.pending[length:]
+		if !emit(frame) {
 			return false
 		}
-		b.pending = b.pending[length:]
 		offset = 0
 	}
 	if len(b.pending) == 0 {

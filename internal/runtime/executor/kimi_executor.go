@@ -849,6 +849,22 @@ func (e *KimiExecutor) executeResponsesStream(
 			payload, hasData, valid := sseDataPayload(frame)
 			root := gjson.ParseBytes(payload)
 			event := root.Get("type").String()
+			if event == "" {
+				for line := range bytes.SplitSeq(frame, []byte("\n")) {
+					if value, ok := bytes.CutPrefix(bytes.TrimSpace(line), []byte("event:")); ok {
+						event = strings.TrimSpace(string(value))
+					}
+				}
+				if event != "" && valid && root.IsObject() {
+					var errNormalize error
+					payload, errNormalize = sjson.SetBytes(payload, "type", event)
+					if errNormalize != nil {
+						reportError(markResponseStarted(errNormalize))
+						return
+					}
+					root = gjson.ParseBytes(payload)
+				}
+			}
 			if hasData && valid {
 				observeResponseTokenEvent(ctx, payload)
 				reporter.observeResponseModel(payload)
@@ -876,7 +892,7 @@ func (e *KimiExecutor) executeResponsesStream(
 				}
 				return
 			}
-			terminal := event == "response.completed" || event == "response.incomplete" || event == "response.done"
+			terminal := hasData && (event == "response.completed" || event == "response.incomplete" || event == "response.done")
 			if responseFormat == sdktranslator.FormatOpenAIResponse {
 				delivered := bytes.Clone(frame)
 				if terminal && !isCompleteSSEFrame(frame) {

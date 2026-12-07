@@ -984,7 +984,7 @@ func (e *DevinExecutor) streamDevinFrames(
 					classifyDevinRequestRejection(
 						newUpstreamStatusErrMessage(statusCode, trailerErr.Error(), nil), payload,
 					),
-					auth, time.Now(), true,
+					auth, time.Now(), true, e.cfg != nil && e.cfg.Devin.ModelLevelCooling,
 				)
 				if _, scoped := errors.AsType[devinQuotaError](failure); !scoped &&
 					(state.createdSent || state.receivedToolFrame) {

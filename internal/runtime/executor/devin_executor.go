@@ -150,6 +150,7 @@ func (e *DevinExecutor) Execute(
 			auth,
 			time.Now(),
 			false,
+			e.cfg != nil && e.cfg.Devin.ModelLevelCooling,
 		)
 		return resp, err
 	}
@@ -188,7 +189,9 @@ func (e *DevinExecutor) Execute(
 		}
 	}
 	if consumeErr != nil {
-		consumeErr = devinQuotaScopedError(consumeErr, auth, time.Now(), true)
+		consumeErr = devinQuotaScopedError(
+			consumeErr, auth, time.Now(), true, e.cfg != nil && e.cfg.Devin.ModelLevelCooling,
+		)
 		recordAPIResponseError(ctx, e.cfg, consumeErr)
 		prepared.reporter.publishFailureWithDetail(ctx, devinUsageDetail(observedUsage), consumeErr)
 		return resp, consumeErr
@@ -277,6 +280,7 @@ func (e *DevinExecutor) ExecuteStream(
 			auth,
 			time.Now(),
 			false,
+			e.cfg != nil && e.cfg.Devin.ModelLevelCooling,
 		)
 	}
 
@@ -896,14 +900,20 @@ func applyDevinQuotaStatus(
 
 type devinQuotaError struct {
 	statusErr
-	accepted bool
+	accepted    bool
+	effectScope cliproxyexecutor.StateEffectScope
 }
 
 func (e devinQuotaError) Unwrap() error { return e.statusErr }
 
+func (e devinQuotaError) IsDevinQuotaExhausted() bool { return true }
+
 func (e devinQuotaError) ExecutionDisposition() cliproxyexecutor.ExecutionDisposition {
 	disposition := e.statusErr.ExecutionDisposition()
-	disposition.EffectScope = cliproxyexecutor.StateEffectScopeCredential
+	disposition.EffectScope = e.effectScope
+	if disposition.EffectScope == "" {
+		disposition.EffectScope = cliproxyexecutor.StateEffectScopeCredential
+	}
 	if e.accepted {
 		disposition.Outcome = cliproxyexecutor.ExecutionOutcomeUnknown
 		disposition.RetryDirective = cliproxyexecutor.RetryDirectiveNoRetry
@@ -919,7 +929,13 @@ func classifyDevinRequestRejection(err statusErr, body []byte) statusErr {
 	return err
 }
 
-func devinQuotaScopedError(cause error, auth *cliproxyauth.Auth, now time.Time, accepted bool) error {
+func devinQuotaScopedError(
+	cause error,
+	auth *cliproxyauth.Auth,
+	now time.Time,
+	accepted bool,
+	modelLevelCooling ...bool,
+) error {
 	var upstream statusErr
 	if !errors.As(cause, &upstream) || upstream.IsRequestScoped() || upstream.code != http.StatusTooManyRequests {
 		return cause
@@ -956,7 +972,11 @@ func devinQuotaScopedError(cause error, auth *cliproxyauth.Auth, now time.Time, 
 			}
 		}
 	}
-	return devinQuotaError{statusErr: upstream, accepted: accepted}
+	scope := cliproxyexecutor.StateEffectScopeCredential
+	if len(modelLevelCooling) > 0 && modelLevelCooling[0] {
+		scope = cliproxyexecutor.StateEffectScopeExactModel
+	}
+	return devinQuotaError{statusErr: upstream, accepted: accepted, effectScope: scope}
 }
 
 func (e *DevinExecutor) sensitiveWordMatcher() *helps.SensitiveWordMatcher {
