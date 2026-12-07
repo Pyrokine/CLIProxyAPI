@@ -14,6 +14,7 @@ import (
 	"github.com/Pyrokine/CLIProxyAPI/v6/sdk/api/handlers"
 	coreauth "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/auth"
 	clipexec "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/executor"
+	coreusage "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/usage"
 	sdkconfig "github.com/Pyrokine/CLIProxyAPI/v6/sdk/config"
 	"github.com/gin-gonic/gin"
 	"github.com/gorilla/websocket"
@@ -260,14 +261,16 @@ func TestResponsesWebsocketLegacySessionAndCompleteCallsReachExecutor(t *testing
 		call := scenario.call
 		t.Run(
 			fmt.Sprintf("%s/reject_%t", gjson.Get(call, "type").String(), scenario.reject), func(t *testing.T) {
+				identity := coreusage.HashAPIKeyIdentity("synthetic-continuation-key")
+				cacheKey := fmt.Sprintf("api-key:%d:%s%s", len(identity), identity, t.Name())
 				retained := false
 				if scenario.reject {
-					retainResponsesWebsocketToolCaches(t.Name())
+					retainResponsesWebsocketToolCaches(cacheKey)
 					retained = true
 					t.Cleanup(
 						func() {
 							if retained {
-								releaseResponsesWebsocketToolCaches(t.Name())
+								releaseResponsesWebsocketToolCaches(cacheKey)
 							}
 						},
 					)
@@ -290,6 +293,7 @@ func TestResponsesWebsocketLegacySessionAndCompleteCallsReachExecutor(t *testing
 				router := gin.New()
 				router.GET(
 					"/v1/responses", func(c *gin.Context) {
+						c.Request = c.Request.WithContext(coreusage.WithAPIKeyIdentity(c.Request.Context(), identity))
 						handler.ResponsesWebsocket(c)
 						close(finished)
 					},
@@ -361,7 +365,7 @@ func TestResponsesWebsocketLegacySessionAndCompleteCallsReachExecutor(t *testing
 						third[0].Get("call_id").String() != "call-1" {
 						t.Fatalf("native continuation gained an unnecessary cached companion: %s", payloads[2])
 					}
-					if cached, found := defaultWebsocketToolCallCache.get(t.Name(), "call-1"); !found ||
+					if cached, found := defaultWebsocketToolCallCache.get(cacheKey, "call-1"); !found ||
 						string(cached) != call {
 						t.Fatalf("native continuation changed the delivered call cache: %s", cached)
 					}
@@ -375,24 +379,24 @@ func TestResponsesWebsocketLegacySessionAndCompleteCallsReachExecutor(t *testing
 					t.Fatal("websocket handler did not release its session")
 				}
 				if scenario.reject {
-					if _, found := defaultWebsocketToolCallCache.get(t.Name(), "call-1"); found {
+					if _, found := defaultWebsocketToolCallCache.get(cacheKey, "call-1"); found {
 						t.Fatal("failed continuation published its pending tool call")
 					}
 					for _, cache := range []*websocketToolOutputCache{
 						defaultWebsocketToolCallCache, defaultWebsocketToolOutputCache,
 					} {
-						if _, found := cache.get(t.Name(), "seed-call"); !found {
+						if _, found := cache.get(cacheKey, "seed-call"); !found {
 							t.Fatal("failed continuation removed the previously committed turn")
 						}
 					}
-					releaseResponsesWebsocketToolCaches(t.Name())
+					releaseResponsesWebsocketToolCaches(cacheKey)
 					retained = false
 				}
 				for _, cache := range []*websocketToolOutputCache{
 					defaultWebsocketToolCallCache, defaultWebsocketToolOutputCache,
 				} {
 					for _, id := range []string{"call-1", "seed-call"} {
-						if _, found := cache.get(t.Name(), id); found {
+						if _, found := cache.get(cacheKey, id); found {
 							t.Fatal("last session release retained the tool cache")
 						}
 					}

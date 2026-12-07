@@ -189,8 +189,12 @@ Responses 请求保持独立，缓存保留 1 h 滑动有效期与独立字节�
 typed mutation 方法和预期 generation 更新托管凭据，管理器拒绝旧结果对已替换凭据或较新状态的写入，请求代理用于执行，凭据刷新继续使用自身的传输规则
 
 Responses WebSocket 依次采用 `X-Client-Request-Id`、`X-Codex-Turn-Metadata` 中的 `session_id`、`Session-Id` 和
-`Session_id` 识别下游会话，带 `previous_response_id` 的请求保留完整的 `function_call` 和 `custom_tool_call`
-，工具缓存在响应成功交付后提交，失败请求保留上一回合的缓存，最后一个同会话连接结束时清除缓存，合并历史与缓存值保留独立的字节缓冲区
+`Session_id` 识别下游会话，工具缓存和连接引用按已认证调用方及该会话隔离，同一调用方、同一会话的连接共享缓存，发送给执行器的会话请求头保留原值
+
+HTTP 认证中间件提供调用方身份，直接使用 SDK 时，宿主在调用 handler 前通过 `sdk/cliproxy/usage` 的
+`WithAPIKeyIdentity` 传入已验证的调用方身份，handler 通过 `APIKeyIdentityFromContext` 读取；缺少身份时，缓存按连接隔离，空会话标识关闭工具缓存修复
+
+带 `previous_response_id` 的请求保留完整的 `function_call` 和 `custom_tool_call`，工具缓存在响应成功交付后提交，失败请求保留上一回合的缓存，最后一个相同缓存范围的连接结束时清除缓存，合并历史与缓存值保留独立的字节缓冲区
 
 错误帧保留 JSON 错误节点及嵌套扩展字段中数字的原始值与写法，包括大整数、小数和指数形式
 

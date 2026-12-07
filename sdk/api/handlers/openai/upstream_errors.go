@@ -138,11 +138,58 @@ func sanitizeOpenAIUpstreamErrorFrame(frame []byte) ([]byte, error) {
 func sanitizeOpenAIWebsocketErrorFrame(payload []byte) ([]byte, error) {
 	decoder := json.NewDecoder(bytes.NewReader(payload))
 	decoder.UseNumber()
-	var root map[string]any
+	var root any
 	if err := decoder.Decode(&root); err != nil {
 		return nil, err
 	}
 	cleaned := sanitizeOpenAIUpstreamErrorNode(root)
+	if items, ok := cleaned.([]any); ok && len(items) == 1 {
+		if object, ok := items[0].(map[string]any); ok {
+			cleaned = object
+		}
+	}
+	fields, object := cleaned.(map[string]any)
+	if !object {
+		fields = map[string]any{"error": cleaned}
+		cleaned = fields
+	}
+	inner, hasError := fields["error"]
+	if items, ok := inner.([]any); ok && len(items) == 1 {
+		inner = items[0]
+	}
+	errorObject, valid := inner.(map[string]any)
+	if !hasError && fields["type"] != wsEventTypeError {
+		errorObject, valid = fields, true
+	}
+	if !valid {
+		raw, err := json.Marshal(cleaned)
+		if err != nil {
+			return nil, err
+		}
+		errorObject = map[string]any{
+			"type": "server_error", "message": redactOpenAIUpstreamErrorText(string(raw)), "code": nil,
+		}
+	}
+	if hasError || !valid || !object {
+		fields["error"] = errorObject
+	}
+	if code, exists := errorObject["code"]; exists {
+		switch typed := code.(type) {
+		case nil, string:
+		case json.Number, bool:
+			if status, ok := errorObject["status"].(string); ok && strings.TrimSpace(status) != "" {
+				errorObject["code"] = status
+			} else if number, ok := typed.(json.Number); ok {
+				errorObject["code"] = number.String()
+			} else if typed == true {
+				errorObject["code"] = "true"
+			} else {
+				errorObject["code"] = "false"
+			}
+		default:
+			delete(errorObject, "code")
+		}
+	}
 	if reflect.DeepEqual(root, cleaned) {
 		return payload, nil
 	}

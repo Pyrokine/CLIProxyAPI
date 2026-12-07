@@ -8,6 +8,25 @@ import (
 	"github.com/tidwall/gjson"
 )
 
+func TestResponsesWebsocketTransportReceiptRejectsUnsuccessfulCompletion(t *testing.T) {
+	for _, field := range []string{
+		`"error":null`, `"error":{"message":"failed"}`, `"error":"failed"`, `"error":false`,
+		`"incomplete_details":null`, `"incomplete_details":{"reason":"limit"}`, `"incomplete_details":"limit"`,
+		`"status":"incomplete"`, `"status":"failed"`, `"status":"cancelled"`, `"status":"canceled"`,
+	} {
+		t.Run(
+			field, func(t *testing.T) {
+				payload := []byte(`{"type":"response.completed","response":{"id":"first-response","output":[],` + field + `}}`)
+				frames, result, _ := runResponsesWebsocketForwardError(t, payload, nil, false, true)
+				wantFailure := !strings.HasSuffix(field, ":null")
+				if len(frames) != 1 || result.ackCount != 1 || (result.ackErr != nil) != wantFailure {
+					t.Fatalf("field=%s frames=%q delivery=%+v", field, frames, result)
+				}
+			},
+		)
+	}
+}
+
 func TestResponsesWebsocketStopsAtFirstProtocolTerminal(t *testing.T) {
 	for _, terminal := range []string{"response.completed", "response.done", "response.incomplete"} {
 		for _, suffix := range []struct{ name, payload string }{
@@ -38,8 +57,9 @@ func TestResponsesWebsocketStopsAtFirstProtocolTerminal(t *testing.T) {
 						frames, result, _ := runResponsesWebsocketForwardError(
 							t, []byte(payload), nil, false, transportTerminal,
 						)
+						wantFailedAck := terminal == "response.incomplete" && transportTerminal
 						if result.errMsg != nil || result.forward != nil || result.ackCount != 1 ||
-							result.ackErr != nil {
+							(result.ackErr != nil) != wantFailedAck {
 							t.Fatalf("terminal delivery=%+v", result)
 						}
 						wantType := terminal

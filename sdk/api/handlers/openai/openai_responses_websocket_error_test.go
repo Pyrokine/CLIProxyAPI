@@ -623,8 +623,13 @@ func TestResponsesWebsocketErrorsPreserveOriginalJSONNumbers(t *testing.T) {
 							if err := json.Unmarshal(payload, &got); err != nil {
 								t.Fatal(err)
 							}
-							if string(got.Error) != test.errorJSON {
-								t.Fatalf("error JSON=%s, want exact %s", got.Error, test.errorJSON)
+							if strings.HasPrefix(test.errorJSON, "{") {
+								if string(got.Error) != test.errorJSON {
+									t.Fatalf("error JSON=%s, want exact %s", got.Error, test.errorJSON)
+								}
+							} else if !gjson.ParseBytes(got.Error).IsObject() ||
+								!strings.Contains(gjson.GetBytes(got.Error, "message").String(), test.errorJSON) {
+								t.Fatalf("error JSON lost original error in message: %s", got.Error)
 							}
 							if got.Type != wsEventTypeError || got.Status != http.StatusBadRequest ||
 								len(got.Headers) != 1 ||

@@ -26,6 +26,7 @@ import (
 	coreauth "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/auth"
 	"github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/executionregistry"
 	cliproxyexecutor "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/executor"
+	coreusage "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/usage"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 	"github.com/gorilla/websocket"
@@ -150,26 +151,45 @@ func websocketClosePayloadForUpstreamError(err error) (bool, []byte) {
 }
 
 type responsesWebsocketWriter struct {
-	conn         *websocket.Conn
-	writeTimeout time.Duration
-	writeMu      sync.Mutex
-	closing      atomic.Bool
+	conn            *websocket.Conn
+	writeTimeout    time.Duration
+	writeMu         sync.Mutex
+	closing         atomic.Bool
+	pingActive      atomic.Bool
+	terminalPending atomic.Bool
+	closeDone       chan struct{}
 }
 
 func newResponsesWebsocketWriter(conn *websocket.Conn) *responsesWebsocketWriter {
-	return &responsesWebsocketWriter{conn: conn, writeTimeout: responsesWebsocketWriteTimeout}
+	return &responsesWebsocketWriter{
+		conn: conn, writeTimeout: responsesWebsocketWriteTimeout, closeDone: make(chan struct{}),
+	}
 }
 
-func (w *responsesWebsocketWriter) writeText(payload []byte) error {
+func (w *responsesWebsocketWriter) writeText(payload []byte, onDelivered ...func()) error {
 	if w == nil || w.conn == nil {
 		return fmt.Errorf("responses websocket: writer is nil")
+	}
+	var delivered func()
+	if len(onDelivered) > 0 {
+		delivered = onDelivered[0]
+	}
+	if delivered != nil {
+		w.terminalPending.Store(true)
+		defer w.terminalPending.Store(false)
 	}
 	w.writeMu.Lock()
 	defer w.writeMu.Unlock()
 	if w.closing.Load() {
 		return websocket.ErrCloseSent
 	}
-	return w.writeMessageLocked(websocket.TextMessage, payload)
+	if err := w.writeMessageLocked(websocket.TextMessage, payload); err != nil {
+		return err
+	}
+	if delivered != nil {
+		delivered()
+	}
+	return nil
 }
 
 func (w *responsesWebsocketWriter) writeMessageLocked(messageType int, payload []byte) (err error) {
@@ -199,6 +219,7 @@ func (w *responsesWebsocketWriter) closeForUpstreamError(err error) (bool, bool,
 	if !w.closing.CompareAndSwap(false, true) {
 		return true, false, nil
 	}
+	defer w.finishClose()
 	if !w.writeMu.TryLock() {
 		return true, false, w.conn.Close()
 	}
@@ -223,6 +244,7 @@ func (w *responsesWebsocketWriter) closeWithoutError() (bool, error) {
 	if !w.closing.CompareAndSwap(false, true) {
 		return false, nil
 	}
+	defer w.finishClose()
 	return true, w.conn.Close()
 }
 
@@ -234,6 +256,8 @@ func (w *responsesWebsocketWriter) writePing() error {
 		return nil
 	}
 	defer w.writeMu.Unlock()
+	w.pingActive.Store(true)
+	defer w.pingActive.Store(false)
 	if w.closing.Load() {
 		return websocket.ErrCloseSent
 	}
@@ -251,6 +275,7 @@ func (w *responsesWebsocketWriter) closeWithPayload(payload []byte) (bool, error
 	if !w.closing.CompareAndSwap(false, true) {
 		return false, nil
 	}
+	defer w.finishClose()
 	if !w.writeMu.TryLock() {
 		return false, w.conn.Close()
 	}
@@ -262,6 +287,48 @@ func (w *responsesWebsocketWriter) closeWithPayload(payload []byte) (bool, error
 		return false, errWrite
 	}
 	return true, errClose
+}
+
+func (w *responsesWebsocketWriter) finishClose() {
+	if w.closeDone != nil {
+		close(w.closeDone)
+	}
+}
+
+func (w *responsesWebsocketWriter) waitForClose() {
+	if w != nil && w.closing.Load() && w.closeDone != nil {
+		<-w.closeDone
+	}
+}
+
+func (w *responsesWebsocketWriter) closeWithPayloadAndCloseFrame(payload []byte, code int, reason string) (
+	bool,
+	error,
+) {
+	if w == nil || w.conn == nil || !w.closing.CompareAndSwap(false, true) {
+		return false, nil
+	}
+	defer w.finishClose()
+	if w.pingActive.Load() {
+		_ = w.conn.NetConn().SetWriteDeadline(time.Now())
+	}
+	// Data writes retain their deadline; the terminal owner follows them on the same writer.
+	w.writeMu.Lock()
+	defer w.writeMu.Unlock()
+	errWrite := w.writeMessageLocked(websocket.TextMessage, payload)
+	var errControl error
+	if errWrite == nil {
+		deadline := time.Now().Add(w.writeTimeout)
+		if w.writeTimeout <= 0 {
+			deadline = time.Now().Add(responsesWebsocketWriteTimeout)
+		}
+		errControl = w.conn.WriteControl(
+			websocket.CloseMessage,
+			websocket.FormatCloseMessage(code, truncateWebsocketCloseReason(reason, wsCloseReasonMaxBytes)), deadline,
+		)
+	}
+	errClose := w.conn.Close()
+	return errWrite == nil, errors.Join(errWrite, errControl, errClose)
 }
 
 func isWebsocketConnectionClosedError(err error) bool {
@@ -322,16 +389,42 @@ func (h *ResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 	}
 	conn.SetReadLimit(wsMaxMessageBytes)
 	writer := newResponsesWebsocketWriter(conn)
-	downstreamSessionKey := websocketDownstreamSessionKey(c.Request)
-	retainResponsesWebsocketToolCaches(downstreamSessionKey)
 	passthroughSessionID := uuid.NewString()
+	downstreamSessionKey := websocketDownstreamSessionKey(c.Request)
+	if downstreamSessionKey != "" {
+		if identity := coreusage.APIKeyIdentityFromContext(c.Request.Context()); identity != "" {
+			downstreamSessionKey = "api-key:" + strconv.Itoa(len(identity)) + ":" + identity + downstreamSessionKey
+		} else {
+			downstreamSessionKey = "connection:" + passthroughSessionID
+		}
+	}
+	retainResponsesWebsocketToolCaches(downstreamSessionKey)
 	socketCtx, cancelSocket := context.WithCancelCause(c.Request.Context())
 	defer cancelSocket(nil)
 	c.Request = c.Request.WithContext(socketCtx)
 	localInterrupt := newResponsesLocalInterrupt()
+	var terminalWritten, clientDisconnected, requestActive atomic.Bool
+	var executionTarget atomic.Pointer[handlers.ExecutionTarget]
+	var disconnectWg sync.WaitGroup
+	upstreamErrors := make(chan responsesWebsocketDisconnect, 2)
 	wsTimelineLog := newWebsocketTimelineRecorder(c)
+	onClientDisconnect := func(err error) {
+		if writer.terminalPending.Load() {
+			writer.writeMu.Lock()
+			//lint:ignore SA2001 Wait for terminal frame delivery and its callback before inspecting terminalWritten.
+			writer.writeMu.Unlock()
+		}
+		if writer.closing.Load() {
+			return
+		}
+		if terminalWritten.Load() {
+			clientDisconnected.Store(true)
+			return
+		}
+		cancelSocket(errors.Join(context.Canceled, err))
+	}
 	input, readerDone := readResponsesWebsocketInput(
-		socketCtx, cancelSocket, conn, func(payload []byte) error {
+		socketCtx, onClientDisconnect, conn, func(payload []byte) error {
 			return h.forwardResponsesWebsocketInterrupt(socketCtx, passthroughSessionID, payload)
 		}, localInterrupt, writer, wsTimelineLog,
 	)
@@ -341,6 +434,9 @@ func (h *ResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 	var pingDone <-chan struct{}
 	defer func() {
 		cancelSocket(nil)
+		_, _ = writer.closeWithoutError()
+		writer.waitForClose()
+		disconnectWg.Wait()
 		if errClose := conn.Close(); errClose != nil && !isWebsocketConnectionClosedError(errClose) {
 			log.Warnf("responses websocket: close connection error: %v", errClose)
 		}
@@ -376,7 +472,10 @@ func (h *ResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 					return
 				case <-ticker.C:
 					if err := writer.writePing(); err != nil {
-						cancelSocket(err)
+						if writer.closing.Load() {
+							return
+						}
+						onClientDisconnect(err)
 						_ = conn.Close()
 						return
 					}
@@ -404,18 +503,44 @@ func (h *ResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 			if disconnect == nil {
 				continue
 			}
-			go func() {
-				select {
-				case <-socketCtx.Done():
-				case err, ok := <-disconnect:
-					if !ok || err == nil {
-						return
+			disconnectWg.Go(
+				func() {
+					select {
+					case <-socketCtx.Done():
+					case err, ok := <-disconnect:
+						if !ok || err == nil || writer.closing.Load() {
+							return
+						}
+						target := executionTarget.Load()
+						if target != nil && !target.UsesProvider(provider) {
+							return
+						}
+						if requestActive.Load() {
+							select {
+							case upstreamErrors <- responsesWebsocketDisconnect{target: target, err: err}:
+							case <-socketCtx.Done():
+							}
+							return
+						}
+						if target != nil {
+							err = target.AnnotatePoolRetryAfter(h.AuthManager, err)
+						}
+						if matched, _, _ := writer.closeForUpstreamError(err); matched {
+							cancelSocket(err)
+							return
+						}
+						message := &handlers.ErrorMessage{
+							StatusCode: clienterror.HTTPStatusFromErrorOr(
+								err, http.StatusBadGateway,
+							), Error: err,
+						}
+						if isResponsesWebsocketOverloadError(message) {
+							_, _, _ = writeResponsesWebsocketTerminalError(writer, wsTimelineLog, message, nil)
+							cancelSocket(err)
+						}
 					}
-					if matched, _, _ := writer.closeForUpstreamError(err); matched {
-						cancelSocket(err)
-					}
-				}
-			}()
+				},
+			)
 		}
 	}
 	watchUpstreamDisconnects()
@@ -455,7 +580,7 @@ func (h *ResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 		if wsTerminateErr == nil {
 			wsTerminateErr = context.Cause(socketCtx)
 		}
-		if errors.Is(wsTerminateErr, context.Canceled) {
+		if wsTerminateErr == context.Canceled {
 			wsTerminateErr = nil
 			return
 		}
@@ -474,6 +599,10 @@ func (h *ResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 			}
 			return
 		}
+		if clientDisconnected.Load() {
+			return
+		}
+		terminalWritten.Store(false)
 		appendWebsocketEvent(wsTimelineLog, "request", payload)
 
 		framePinnedAuthID := pinnedAuthID
@@ -777,6 +906,12 @@ func (h *ResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 		} else if requestHasContinuationOwner {
 			cliCtx = handlers.WithPinSelectedAuth(cliCtx)
 		}
+		cliCtx = handlers.WithExecutionTargetObserver(
+			cliCtx, func(target handlers.ExecutionTarget) {
+				executionTarget.Store(&target)
+				requestActive.Store(true)
+			},
+		)
 		dataChan, _, errChan := h.ExecuteStreamChunksWithAuthManager(
 			cliCtx, h.HandlerType(), modelName, requestJSON, "",
 		)
@@ -796,14 +931,28 @@ func (h *ResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 				preserveCompletionOutput: preserveNativeOutput.Load,
 				toolCacheTurn:            toolCacheTurn,
 				suppressError: func(errMsg *handlers.ErrorMessage) bool {
-					replayPinnedAuthFailure = nativeWebsocketContinuation && requestRequiresCurrentUpstreamWebsocket &&
-						shouldReplayResponsesWebsocketPinnedAuthFailure(errMsg)
+					if !nativeWebsocketContinuation || !requestRequiresCurrentUpstreamWebsocket ||
+						!shouldReplayResponsesWebsocketPinnedAuthFailure(errMsg) {
+						return false
+					}
+					target := executionTarget.Load()
+					if target == nil {
+						return false
+					}
+					probe := target.ReplayPoolRetryAfter(h.AuthManager, selectedAuthIDForRequest, errMsg.Error)
+					headers := coreauth.SafeResponseHeaders(probe)
+					replayPinnedAuthFailure = headers != nil && len(headers) == 0
 					return replayPinnedAuthFailure
 				},
-				keepSocketOnEarlyReject: true,
-				localInterrupt:          localInterrupt,
+				keepSocketOnEarlyReject:  true,
+				localInterrupt:           localInterrupt,
+				executionTarget:          executionTarget.Load(),
+				upstreamErrors:           upstreamErrors,
+				onSuccessfulTerminal:     func() { terminalWritten.Store(true) },
+				requireTransportTerminal: true,
 			},
 		)
+		requestActive.Store(false)
 		rememberResponsesWebsocketResponseOwner(
 			responseOwners,
 			requestPreviousResponseID,
@@ -1147,13 +1296,103 @@ func responsesWebsocketErrorStatus(errMsg *handlers.ErrorMessage) int {
 	return clienterror.HTTPStatusFromError(errMsg.Error)
 }
 
-// shouldExposeResponsesUpstreamError reports whether a terminal upstream error
-// is caused by the request and can therefore be acted on by the client.
+func isResponsesSchedulerRejection(err error) bool {
+	var rejected interface{ IsSchedulerRejection() bool }
+	return errors.As(err, &rejected) && rejected.IsSchedulerRejection()
+}
+
+func responsesWebsocketErrorBody(err error) []byte {
+	var response interface{ ResponseBody() []byte }
+	if errors.As(err, &response) {
+		if body := response.ResponseBody(); len(body) > 0 {
+			return body
+		}
+	}
+	for current := err; current != nil; current = errors.Unwrap(current) {
+		body := []byte(strings.TrimSpace(current.Error()))
+		if json.Valid(body) {
+			return body
+		}
+	}
+	return nil
+}
+
+func responsesWebsocketUpstreamRetryHeaders(errMsg *handlers.ErrorMessage) http.Header {
+	if errMsg == nil {
+		return nil
+	}
+	headers := make(http.Header)
+	copyRetryHeaders := func(source http.Header) {
+		for key, values := range source {
+			if strings.EqualFold(key, "Retry-After") || strings.EqualFold(key, "Retry-After-Ms") {
+				headers[http.CanonicalHeaderKey(key)] = slices.Clone(values)
+			}
+		}
+	}
+	var upstream interface{ Headers() http.Header }
+	if errors.As(errMsg.Error, &upstream) {
+		copyRetryHeaders(upstream.Headers())
+	}
+	body := responsesWebsocketErrorBody(errMsg.Error)
+	gjson.GetBytes(body, "headers").ForEach(
+		func(key, value gjson.Result) bool {
+			name := key.String()
+			if (strings.EqualFold(name, "Retry-After") || strings.EqualFold(name, "Retry-After-Ms")) &&
+				(value.Type == gjson.String || value.Type == gjson.Number) {
+				headers.Set(name, value.String())
+			}
+			return true
+		},
+	)
+	copyRetryHeaders(errMsg.Addon)
+	return headers
+}
+
+func responsesWebsocketRetryHeaders(errMsg *handlers.ErrorMessage) http.Header {
+	if errMsg == nil {
+		return nil
+	}
+	headers := responsesWebsocketUpstreamRetryHeaders(errMsg)
+	if trusted := coreauth.SafeResponseHeaders(errMsg.Error); trusted != nil {
+		headers.Del("Retry-After")
+		headers.Del("Retry-After-Ms")
+		for key, values := range trusted {
+			if strings.EqualFold(key, "Retry-After") || strings.EqualFold(key, "Retry-After-Ms") {
+				headers[http.CanonicalHeaderKey(key)] = slices.Clone(values)
+			}
+		}
+	}
+	return headers
+}
+
+func isResponsesWebsocketOverloadError(errMsg *handlers.ErrorMessage) bool {
+	if errMsg == nil || errMsg.Error == nil || isResponsesSchedulerRejection(errMsg.Error) {
+		return false
+	}
+	body := responsesWebsocketErrorBody(errMsg.Error)
+	for _, path := range []string{
+		"error.type", "error.code", "response.error.type", "response.error.code", "type", "code",
+	} {
+		switch strings.ToLower(strings.TrimSpace(gjson.GetBytes(body, path).String())) {
+		case "service_unavailable_error", "server_is_overloaded", "overloaded_error":
+			return true
+		}
+	}
+	status := responsesWebsocketErrorStatus(errMsg)
+	if status != http.StatusBadGateway && status != http.StatusServiceUnavailable {
+		return false
+	}
+	headers := responsesWebsocketUpstreamRetryHeaders(errMsg)
+	return headers.Get("Retry-After") != "" || headers.Get("Retry-After-Ms") != ""
+}
+
+// shouldExposeResponsesUpstreamError includes actionable request faults and explicit host decisions.
 func shouldExposeResponsesUpstreamError(errMsg *handlers.ErrorMessage) bool {
 	if errMsg == nil {
 		return false
 	}
 	return errors.Is(errMsg.Error, executionregistry.ErrInferencePaused) ||
+		isResponsesSchedulerRejection(errMsg.Error) || isResponsesWebsocketOverloadError(errMsg) ||
 		clienterror.IsRequestFault(responsesWebsocketErrorStatus(errMsg), errMsg.Error)
 }
 
@@ -1169,7 +1408,7 @@ func shouldReplayResponsesWebsocketPinnedAuthFailure(errMsg *handlers.ErrorMessa
 	case cliproxyexecutor.RetryDirectiveSameAuthAfterRefresh, cliproxyexecutor.RetryDirectiveNextAuth,
 		cliproxyexecutor.RetryDirectiveRetryAfter:
 		status := responsesWebsocketErrorStatus(errMsg)
-		return status == http.StatusUnauthorized || status == http.StatusTooManyRequests
+		return status == http.StatusUnauthorized || status == http.StatusTooManyRequests || isResponsesWebsocketOverloadError(errMsg)
 	default:
 		return false
 	}
@@ -1758,7 +1997,16 @@ func (h *ResponsesAPIHandler) sendWebsocketError(
 	return errorPayload, errWrite
 }
 
+type responsesWebsocketDisconnect struct {
+	target *handlers.ExecutionTarget
+	err    error
+}
+
 type responsesWebsocketForwardOptions struct {
+	executionTarget          *handlers.ExecutionTarget
+	upstreamErrors           <-chan responsesWebsocketDisconnect
+	onSuccessfulTerminal     func()
+	requireTransportTerminal bool
 	preserveCompletionOutput func() bool
 	toolCacheTurn            *responsesWebsocketToolCacheTurn
 	suppressError            func(*handlers.ErrorMessage) bool
@@ -1783,6 +2031,27 @@ func (h *ResponsesAPIHandler) forwardResponsesWebsocket(
 		opts = options[0]
 	}
 	completed := false
+	transportCompleted := false
+	var incomplete *handlers.ErrorMessage
+	var terminalTimer *time.Timer
+	var terminalWait <-chan time.Time
+	defer func() {
+		if terminalTimer != nil {
+			terminalTimer.Stop()
+		}
+	}()
+	armTerminalWait := func() {
+		wait := writer.writeTimeout
+		if wait <= 0 {
+			wait = responsesWebsocketWriteTimeout
+		}
+		if terminalTimer == nil {
+			terminalTimer = time.NewTimer(wait)
+			terminalWait = terminalTimer.C
+		} else {
+			terminalTimer.Reset(wait)
+		}
+	}
 	wrotePayload := false
 	codexClient := isCodexResponsesClientRequest(c)
 	completedOutput := []byte("[]")
@@ -1799,6 +2068,11 @@ func (h *ResponsesAPIHandler) forwardResponsesWebsocket(
 		if !wrotePayload && opts.suppressError != nil && opts.suppressError(errMsg) {
 			return true, false, nil
 		}
+		if opts.executionTarget != nil && errMsg.Error != nil {
+			annotated := *errMsg
+			annotated.Error = opts.executionTarget.AnnotatePoolRetryAfter(h.AuthManager, errMsg.Error)
+			errMsg = &annotated
+		}
 		markAPIResponseTimestamp(c)
 		if matched, wrote, errClose := writer.closeForUpstreamError(errMsg.Error); matched {
 			if errClose != nil && !isWebsocketConnectionClosedError(errClose) {
@@ -1807,7 +2081,7 @@ func (h *ResponsesAPIHandler) forwardResponsesWebsocket(
 			return false, wrote, websocket.ErrCloseSent
 		}
 		if opts.keepSocketOnEarlyReject && !wrotePayload && isResponsesWebsocketEarlyRejection(errMsg.Error) &&
-			shouldExposeResponsesUpstreamError(errMsg) {
+			shouldExposeResponsesUpstreamError(errMsg) && !isResponsesWebsocketOverloadError(errMsg) {
 			errorPayload, err := writeResponsesWebsocketError(writer, sanitizeOpenAIUpstreamError(errMsg))
 			appendWebsocketEvent(wsTimelineLog, "response", errorPayload)
 			return false, err == nil, err
@@ -1874,6 +2148,23 @@ func (h *ResponsesAPIHandler) forwardResponsesWebsocket(
 
 	for {
 		select {
+		case <-terminalWait:
+			message := &handlers.ErrorMessage{
+				StatusCode: http.StatusBadGateway,
+				Error:      errors.New("responses stream timed out waiting for transport completion"),
+			}
+			return forwardFailure(message, nil)
+		case disconnected := <-opts.upstreamErrors:
+			if disconnected.target != opts.executionTarget {
+				continue
+			}
+			return forwardFailure(
+				&handlers.ErrorMessage{
+					StatusCode: clienterror.HTTPStatusFromErrorOr(
+						disconnected.err, http.StatusBadGateway,
+					), Error: disconnected.err,
+				}, nil,
+			)
 		case interruptPayload := <-localFrames:
 			return completeResponsesWebsocketLocalInterrupt(
 				c, writer, wsTimelineLog, cancel, interruptPayload,
@@ -1915,6 +2206,17 @@ func (h *ResponsesAPIHandler) forwardResponsesWebsocket(
 						pendingToolCallIDs,
 					), errMsg, errTerminate
 				}
+				if incomplete != nil {
+					cancel(incomplete.Error)
+					return completedOutput, completedResponseID, sortedStringSet(pendingToolCallIDs), nil, nil
+				}
+				if opts.requireTransportTerminal && !transportCompleted {
+					message := &handlers.ErrorMessage{
+						StatusCode: http.StatusBadGateway,
+						Error:      errors.New("responses stream closed before transport completion"),
+					}
+					return forwardFailure(message, nil)
+				}
 				cancel(nil)
 				return completedOutput, completedResponseID, sortedStringSet(pendingToolCallIDs), nil, nil
 			}
@@ -1926,7 +2228,14 @@ func (h *ResponsesAPIHandler) forwardResponsesWebsocket(
 					}, nil,
 				)
 			}
-			if keepAliveTicker != nil {
+			if transportCompleted && (len(chunk.Payload) > 0 || chunk.Terminal) {
+				err := errors.New("responses stream emitted data after transport completion")
+				if chunk.Acknowledge != nil {
+					chunk.Acknowledge(err)
+				}
+				return forwardFailure(&handlers.ErrorMessage{StatusCode: http.StatusBadGateway, Error: err}, nil)
+			}
+			if keepAliveTicker != nil && !completed {
 				keepAliveTicker.Reset(keepAliveInterval)
 			}
 
@@ -1960,16 +2269,23 @@ func (h *ResponsesAPIHandler) forwardResponsesWebsocket(
 					payloadErrMsg.Acknowledge = chunk.Acknowledge
 					return forwardFailure(payloadErrMsg, payloads[i])
 				}
-				if isResponsesWebsocketCompletionEvent(eventType) || eventType == "response.incomplete" {
-					completed = true
-					completedOutput = responseCompletedOutputFromPayload(
-						payloads[i], outputItemsByIndex, outputItemsFallback,
-					)
-					completedResponseID = responseCompletedIDFromPayload(payloads[i])
-				}
+				isTerminal := isResponsesWebsocketCompletionEvent(eventType) || eventType == "response.incomplete"
 				markAPIResponseTimestamp(c)
 				appendWebsocketEvent(wsTimelineLog, "response", payloads[i])
-				if errWrite := writer.writeText(payloads[i]); errWrite != nil {
+				status := gjson.GetBytes(payloads[i], "response.status").String()
+				successfulTerminal := isTerminal && eventType != "response.incomplete" && status != "incomplete" && status != "failed" && status != "cancelled" && status != "canceled"
+				for _, path := range []string{
+					"error", "response.error", "incomplete_details", "response.incomplete_details",
+				} {
+					if field := gjson.GetBytes(payloads[i], path); field.Exists() && field.Type != gjson.Null {
+						successfulTerminal = false
+					}
+				}
+				var onDelivered func()
+				if successfulTerminal {
+					onDelivered = opts.onSuccessfulTerminal
+				}
+				if errWrite := writer.writeText(payloads[i], onDelivered); errWrite != nil {
 					if chunk.Acknowledge != nil {
 						chunk.Acknowledge(errWrite)
 					}
@@ -1985,6 +2301,22 @@ func (h *ResponsesAPIHandler) forwardResponsesWebsocket(
 					), nil, errWrite
 				}
 				wrotePayload = true
+				if isTerminal {
+					completed = true
+					completedOutput = responseCompletedOutputFromPayload(
+						payloads[i], outputItemsByIndex, outputItemsFallback,
+					)
+					completedResponseID = responseCompletedIDFromPayload(payloads[i])
+					if !successfulTerminal {
+						incomplete = &handlers.ErrorMessage{
+							StatusCode: http.StatusBadGateway, Error: &responsesWebsocketPayloadError{
+								status: http.StatusBadGateway, payload: bytes.Clone(payloads[i]),
+							},
+						}
+					}
+					keepAliveC = nil
+					armTerminalWait()
+				}
 				if completed && localFrames != nil {
 					opts.localInterrupt.end()
 					localFrames = nil
@@ -2010,8 +2342,16 @@ func (h *ResponsesAPIHandler) forwardResponsesWebsocket(
 					pendingToolCallIDs,
 				), errMsg, errTerminate
 			}
+			if chunk.Terminal {
+				transportCompleted = true
+				armTerminalWait()
+			}
 			if chunk.Acknowledge != nil {
-				chunk.Acknowledge(nil)
+				if chunk.Terminal && incomplete != nil {
+					chunk.Acknowledge(incomplete.Error)
+				} else {
+					chunk.Acknowledge(nil)
+				}
 			}
 		}
 	}
@@ -2402,6 +2742,17 @@ func writeResponsesWebsocketTerminalError(
 		payload = nil
 	}
 
+	overload := isResponsesWebsocketOverloadError(errMsg)
+	if overload {
+		cleaned := *errMsg
+		cleaned.Error = &openAIUpstreamClientError{
+			message: `{"error":{"type":"service_unavailable_error","code":"server_is_overloaded","message":"Upstream server is overloaded"}}`,
+			cause:   errMsg.Error,
+		}
+		cleaned.Addon = responsesWebsocketRetryHeaders(errMsg)
+		errMsg = &cleaned
+		payload = nil
+	}
 	if len(payload) != 0 {
 		var err error
 		payload, err = sanitizeOpenAIWebsocketErrorFrame(payload)
@@ -2418,7 +2769,15 @@ func writeResponsesWebsocketTerminalError(
 		}
 	}
 
-	wrote, errClose := writer.closeWithPayload(payload)
+	var wrote bool
+	var errClose error
+	if overload {
+		wrote, errClose = writer.closeWithPayloadAndCloseFrame(
+			payload, websocket.CloseTryAgainLater, "upstream overloaded",
+		)
+	} else {
+		wrote, errClose = writer.closeWithPayload(payload)
+	}
 	if wrote {
 		appendWebsocketEvent(wsTimelineLog, "response", payload)
 	}
@@ -2450,16 +2809,20 @@ func buildResponsesWebsocketErrorPayload(errMsg *handlers.ErrorMessage) ([]byte,
 
 	if errMsg != nil {
 		publicHeaders := map[string]string{}
-		retryAfter := coreauth.SafeResponseHeaders(errMsg.Error).Get("Retry-After")
+		trusted := coreauth.SafeResponseHeaders(errMsg.Error)
 		for key, values := range handlers.FilterUpstreamHeaders(errMsg.Addon) {
 			if len(values) == 0 || util.IsSensitiveFieldName(key) || strings.EqualFold(key, "Cookie") ||
-				(retryAfter != "" && strings.EqualFold(key, "Retry-After")) {
+				(trusted != nil && (strings.EqualFold(key, "Retry-After") || strings.EqualFold(
+					key, "Retry-After-Ms",
+				))) {
 				continue
 			}
 			publicHeaders[key] = values[0]
 		}
-		if retryAfter != "" {
-			publicHeaders["Retry-After"] = retryAfter
+		for key, values := range responsesWebsocketRetryHeaders(errMsg) {
+			if len(values) > 0 {
+				publicHeaders[key] = values[0]
+			}
 		}
 		if len(publicHeaders) > 0 {
 			payload["headers"] = publicHeaders

@@ -247,13 +247,18 @@ while
 credential refresh keeps its own transport policy
 
 Responses WebSocket identifies a downstream session using `X-Client-Request-Id`, the `session_id` in
-`X-Codex-Turn-Metadata`, `Session-Id`, then `Session_id`, in that order. Requests with `previous_response_id` retain
-complete
-`function_call` and `custom_tool_call` items. Tool caches commit after successful response delivery; failed requests
-retain
-the previous turn's cache. The last connection for that session clears the caches when it ends. Merged history and
-cached
-values use independent byte buffers.
+`X-Codex-Turn-Metadata`, `Session-Id`, then `Session_id`, in that order. Tool caches and connection references are isolated
+by the authenticated caller and that session. Connections from the same caller and session share their caches; session
+headers passed to the executor retain their original values.
+
+The HTTP authentication middleware supplies the caller identity. Direct SDK hosts attach a verified caller identity with
+`WithAPIKeyIdentity` from `sdk/cliproxy/usage` before invoking the handler, which reads it through
+`APIKeyIdentityFromContext`. Without a caller identity, caches are scoped to one connection. An empty session identifier
+disables tool-cache repair.
+
+Requests with `previous_response_id` retain complete `function_call` and `custom_tool_call` items. Tool caches commit
+after successful response delivery; failed requests retain the previous turn's cache. The last connection in that cache
+scope clears the caches when it ends. Merged history and cached values use independent byte buffers.
 
 Error frames preserve JSON number values and notation, including large integers, decimals and exponents, in the error
 node and its nested extension fields.
