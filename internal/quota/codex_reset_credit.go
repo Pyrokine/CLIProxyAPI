@@ -83,6 +83,74 @@ func CodexResetCreditAvailability(data []byte, now time.Time) (string, error) {
 	return "available", nil
 }
 
+// ValidateCodexResetCredit requires a real, available, unexpired credit with the selected ID.
+func ValidateCodexResetCredit(data []byte, creditID string, now time.Time) error {
+	availability, err := CodexResetCreditAvailability(data, now)
+	if err != nil || availability != "available" {
+		return fmt.Errorf("reset credits are not available for Codex")
+	}
+	var payload map[string]json.RawMessage
+	if err := json.Unmarshal(data, &payload); err != nil {
+		return err
+	}
+	found := false
+	for _, fields := range [][2]string{
+		{"rate_limit_reset_credits", "rateLimitResetCredits"},
+		{"rate_limit_reset_credits_details", "rateLimitResetCreditsDetails"},
+	} {
+		raw := bytes.TrimSpace(codexResetCreditField(payload, fields[0], fields[1]))
+		if len(raw) == 0 || bytes.Equal(raw, []byte("null")) {
+			continue
+		}
+		if raw[0] == '"' {
+			var encoded string
+			if err := json.Unmarshal(raw, &encoded); err != nil {
+				return fmt.Errorf("invalid reset credit details")
+			}
+			raw = []byte(encoded)
+		}
+		var details struct {
+			Credits []map[string]json.RawMessage `json:"credits"`
+		}
+		if err := json.Unmarshal(raw, &details); err != nil {
+			return fmt.Errorf("invalid reset credit details")
+		}
+		seen := make(map[string]struct{})
+		for _, credit := range details.Credits {
+			var id string
+			for _, field := range []string{"id", "credit_id", "creditId"} {
+				if rawID, exists := credit[field]; exists {
+					var value string
+					if json.Unmarshal(rawID, &value) != nil || value == "" || id != "" && id != value {
+						return fmt.Errorf("invalid reset credit ID")
+					}
+					id = value
+				}
+			}
+			if id != creditID {
+				continue
+			}
+			if _, duplicate := seen[id]; duplicate {
+				return fmt.Errorf("selected reset credit ID is ambiguous")
+			}
+			seen[id] = struct{}{}
+			resetType, validType := codexResetCreditTextAliases(credit, "reset_type", "resetType")
+			status, validStatus := codexResetCreditTextAliases(credit, "status", "status")
+			expiry, validExpiry := codexResetCreditTextAliases(credit, "expires_at", "expiresAt")
+			expiresAt, err := time.Parse(time.RFC3339Nano, expiry)
+			if !validType || resetType != "codex_rate_limits" || !validStatus || status != "available" ||
+				!validExpiry || err != nil || !expiresAt.After(now) {
+				return fmt.Errorf("selected reset credit is unavailable or expired")
+			}
+			found = true
+		}
+	}
+	if !found {
+		return fmt.Errorf("selected reset credit was not returned by the provider")
+	}
+	return nil
+}
+
 func codexResetCreditField(record map[string]json.RawMessage, snake, camel string) json.RawMessage {
 	value := bytes.TrimSpace(record[snake])
 	if len(value) == 0 || string(value) == "null" {

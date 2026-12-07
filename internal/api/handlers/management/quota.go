@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -24,6 +25,18 @@ const codexRateLimitResetCreditsConsumeDefaultURL = "https://chatgpt.com/backend
 	"consume"
 
 var codexRateLimitResetCreditsConsumeURL = codexRateLimitResetCreditsConsumeDefaultURL
+
+type codexResetSelection struct {
+	CreditID  string
+	RequestID string
+	Target    quota.RefreshTarget
+}
+
+type codexResetAttemptKey struct{ AuthID, RequestID string }
+type codexResetAttempt struct{ CreditID, Phase string }
+type codexResetSubmissionError struct{ error }
+
+func (e *codexResetSubmissionError) Unwrap() error { return e.error }
 
 // Quota exceeded toggles
 
@@ -64,13 +77,29 @@ func (h *Handler) resetQuota(c *gin.Context, consumeCodexCredit bool) {
 	}
 
 	var req struct {
-		AuthIndex string `json:"auth_index"`
+		AuthIndex string          `json:"auth_index"`
+		CreditID  json.RawMessage `json:"credit_id"`
+		RequestID json.RawMessage `json:"redeem_request_id"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(managementBodyErrorStatus(c, err), gin.H{"error": "invalid request body"})
 		return
 	}
 
+	selected := len(req.CreditID) > 0 || len(req.RequestID) > 0
+	var creditID, requestID string
+	if selected && (json.Unmarshal(req.CreditID, &creditID) != nil || json.Unmarshal(
+		req.RequestID, &requestID,
+	) != nil ||
+		strings.TrimSpace(creditID) == "" || strings.TrimSpace(requestID) == "" || len(creditID) > 256 || len(requestID) > 256 ||
+		strings.IndexFunc(creditID, unicode.IsControl) >= 0 || strings.IndexFunc(requestID, unicode.IsControl) >= 0) {
+		rejectMutation(c.Request.Context())
+		c.JSON(
+			http.StatusBadRequest,
+			gin.H{"error": "credit_id and redeem_request_id must be supplied together as non-empty identifiers"},
+		)
+		return
+	}
 	authIndex := strings.TrimSpace(req.AuthIndex)
 	if authIndex == "" {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "auth_index is required"})
@@ -83,6 +112,12 @@ func (h *Handler) resetQuota(c *gin.Context, consumeCodexCredit bool) {
 		return
 	}
 
+	if selected && (!consumeCodexCredit || !strings.EqualFold(strings.TrimSpace(auth.Provider), "codex")) {
+		rejectMutation(c.Request.Context())
+		c.JSON(http.StatusBadRequest, gin.H{"error": "credit selection requires a Codex quota reset"})
+		return
+	}
+	var attemptKey codexResetAttemptKey
 	resetContext := c.Request.Context()
 	consumed := false
 	respondError := func(status int, message string) {
@@ -102,6 +137,32 @@ func (h *Handler) resetQuota(c *gin.Context, consumeCodexCredit bool) {
 			return
 		}
 		defer h.quotaResetInFlight.Delete(auth.ID)
+		if selected {
+			attemptKey = codexResetAttemptKey{auth.ID, requestID}
+			if value, exists := h.quotaResetInFlight.Load(attemptKey); exists {
+				attempt := value.(codexResetAttempt)
+				if attempt.CreditID != creditID {
+					c.JSON(
+						http.StatusConflict,
+						gin.H{"error": "redeem_request_id was already used for a different credit"},
+					)
+				} else if attempt.Phase == "completed" {
+					c.JSON(
+						http.StatusOK,
+						gin.H{"status": "ok", "auth_index": authIndex, "consumed": true, "phase": "completed"},
+					)
+				} else {
+					c.JSON(
+						http.StatusConflict, gin.H{
+							"error":      "the previous redemption must be reconciled without replay",
+							"auth_index": authIndex, "phase": attempt.Phase,
+							"consumed": attempt.Phase == "local_cleanup", "uncertain": attempt.Phase == "uncertain",
+						},
+					)
+				}
+				return
+			}
+		}
 		expected = auth.Clone()
 		cfg := h.configSnapshot()
 		ctx, cancel := context.WithTimeout(resetContext, defaultAPICallTimeout)
@@ -119,14 +180,31 @@ func (h *Handler) resetQuota(c *gin.Context, consumeCodexCredit bool) {
 			c.JSON(http.StatusConflict, gin.H{"error": "Codex reset credits are " + probe.Availability})
 			return
 		}
-		if err := h.consumeCodexResetCredit(ctx, cfg, expected, probe.Data); err != nil {
-			c.JSON(
-				http.StatusBadGateway,
-				gin.H{"error": fmt.Sprintf("failed to consume Codex reset credit: %v", err)},
-			)
+		var selection []codexResetSelection
+		if selected {
+			if err := quota.ValidateCodexResetCredit(probe.Data, creditID, time.Now().UTC()); err != nil {
+				rejectMutation(c.Request.Context())
+				c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
+				return
+			}
+			selection = []codexResetSelection{{CreditID: creditID, RequestID: requestID, Target: probe.target}}
+		}
+		if err := h.consumeCodexResetCredit(ctx, cfg, expected, probe.Data, selection...); err != nil {
+			response := gin.H{"error": fmt.Sprintf("failed to consume Codex reset credit: %v", err)}
+			if _, uncertain := errors.AsType[*codexResetSubmissionError](err); uncertain {
+				response["phase"], response["uncertain"] = "uncertain", true
+				if selected {
+					h.quotaResetInFlight.Store(attemptKey, codexResetAttempt{creditID, "uncertain"})
+				}
+			}
+			c.JSON(http.StatusBadGateway, response)
 			return
 		}
 		consumed = true
+		// Terminal request records remain for this Handler's lifetime; duplicates never redeem again.
+		if selected {
+			h.quotaResetInFlight.Store(attemptKey, codexResetAttempt{creditID, "local_cleanup"})
+		}
 		if !h.codexResetBindingCurrent(expected, cfg) {
 			respondError(
 				http.StatusConflict,
@@ -168,6 +246,9 @@ func (h *Handler) resetQuota(c *gin.Context, consumeCodexCredit bool) {
 		response["consumed"] = true
 		response["phase"] = "completed"
 	}
+	if selected && consumed {
+		h.quotaResetInFlight.Store(attemptKey, codexResetAttempt{creditID, "completed"})
+	}
 	CompleteMutation(c.Request.Context())
 	c.JSON(http.StatusOK, response)
 }
@@ -177,7 +258,14 @@ func (h *Handler) consumeCodexResetCredit(
 	cfg *config.Config,
 	auth *coreauth.Auth,
 	creditData json.RawMessage,
-) error {
+	selected ...codexResetSelection,
+) (retErr error) {
+	submitted := false
+	defer func() {
+		if submitted && retErr != nil {
+			retErr = &codexResetSubmissionError{retErr}
+		}
+	}()
 	token, err := h.resolveTokenForAuth(ctx, cfg, auth)
 	if err != nil {
 		return err
@@ -199,11 +287,18 @@ func (h *Handler) consumeCodexResetCredit(
 		return fmt.Errorf("codex reset eligibility changed before submission: %s", availability)
 	}
 
-	body, err := json.Marshal(
-		map[string]string{
-			"redeem_request_id": uuid.NewString(),
-		},
-	)
+	payload := map[string]string{"redeem_request_id": uuid.NewString()}
+	if len(selected) > 0 {
+		selection := selected[0]
+		if !h.codexResetQuotaTargetCurrent(selection.Target) {
+			return fmt.Errorf("quota binding changed before Codex reset")
+		}
+		if err := quota.ValidateCodexResetCredit(creditData, selection.CreditID, time.Now().UTC()); err != nil {
+			return err
+		}
+		payload["credit_id"], payload["redeem_request_id"] = selection.CreditID, selection.RequestID
+	}
+	body, err := json.Marshal(payload)
 	if err != nil {
 		return fmt.Errorf("encode reset request: %w", err)
 	}
@@ -226,6 +321,7 @@ func (h *Handler) consumeCodexResetCredit(
 	)
 
 	client := &http.Client{Timeout: defaultAPICallTimeout, Transport: h.apiCallTransport(cfg, auth, "")}
+	submitted = true
 	resp, err := client.Do(req)
 	if err != nil {
 		return fmt.Errorf("request reset credit: %w", err)
@@ -264,6 +360,7 @@ type codexResetCreditProbe struct {
 	CheckedAt    time.Time       `json:"checked_at"`
 	Availability string          `json:"availability"`
 	Data         json.RawMessage `json:"data"`
+	target       quota.RefreshTarget
 }
 
 func (h *Handler) probeCodexResetCredits(
@@ -330,8 +427,16 @@ func (h *Handler) probeCodexResetCredits(
 	}
 	return codexResetCreditProbe{
 		Purpose: quota.CodexResetCreditProbePurpose, AuthIndex: auth.Index,
-		Generation: target.Generation, CheckedAt: checkedAt, Availability: availability, Data: encoded,
+		Generation: target.Generation, CheckedAt: checkedAt, Availability: availability, Data: encoded, target: target,
 	}, nil
+}
+
+func (h *Handler) codexResetQuotaTargetCurrent(expected quota.RefreshTarget) bool {
+	if h.quotaScheduler == nil {
+		return false
+	}
+	targets, _ := h.quotaScheduler.ResolveRefreshTargets([]string{expected.EntryKey})
+	return len(targets) == 1 && targets[0].EntryKey == expected.EntryKey && targets[0].Generation == expected.Generation && targets[0].AuthIndex == expected.AuthIndex && !targets[0].Disabled
 }
 
 func (h *Handler) codexResetBindingCurrent(expected *coreauth.Auth, cfg *config.Config) bool {
