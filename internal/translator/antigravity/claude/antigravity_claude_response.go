@@ -153,6 +153,7 @@ func convertAntigravityResponseToClaude(
 	originalRequestRawJSON, requestRawJSON, rawJSON []byte,
 	param *any,
 ) [][]byte {
+	rawJSON = bytes.TrimSpace(bytes.TrimPrefix(bytes.TrimSpace(rawJSON), []byte("data:")))
 	if *param == nil {
 		tools, nameMap := antigravityClaudeToolProjections(originalRequestRawJSON, requestRawJSON)
 		*param = &params{Tools: tools, ToolNameMap: nameMap}
@@ -167,8 +168,16 @@ func convertAntigravityResponseToClaude(
 	}
 	failure := translatorcommon.GeminiClaudeTerminalError(gjson.ParseBytes(rawJSON), params.HasContent)
 	previousUsage := params.Usage
-	params.Usage.Update(gjson.GetBytes(rawJSON, "response.cpaUsageMetadata"))
-	params.Usage.Update(gjson.GetBytes(rawJSON, "response.usageMetadata"))
+	params.Usage.Update(
+		translatorcommon.GeminiField(
+			gjson.GetBytes(rawJSON, "response"), gjson.Result.IsObject, "cpaUsageMetadata", "cpa_usage_metadata",
+		),
+	)
+	params.Usage.Update(
+		translatorcommon.GeminiField(
+			gjson.GetBytes(rawJSON, "response"), gjson.Result.IsObject, "usageMetadata", "usage_metadata",
+		),
+	)
 	if failure == nil && params.HasSentFinalEvents && !bytes.Equal(rawJSON, []byte("[DONE]")) {
 		if params.Usage != previousUsage {
 			var output []byte
@@ -291,6 +300,9 @@ func convertAntigravityResponseToClaude(
 		return [][]byte{append(output, translatorcommon.SSEEventData("error", failure)...)}
 	}
 	if bytes.Equal(rawJSON, []byte("[DONE]")) {
+		if !params.HasFinishReason {
+			return nil
+		}
 		if params.HasFirstResponse && !params.HasContent {
 			appendEvent(
 				"content_block_start", fmt.Sprintf(
@@ -401,7 +413,7 @@ func convertAntigravityResponseToClaude(
 
 			// Extract the different types of content from each part
 			partTextResult := partResult.Get("text")
-			functionCallResult := partResult.Get("functionCall")
+			functionCallResult := translatorcommon.GeminiFunctionCall(partResult)
 			thoughtSignatureResult := partResult.Get("thoughtSignature")
 			if !thoughtSignatureResult.Exists() {
 				thoughtSignatureResult = partResult.Get("thought_signature")
@@ -595,9 +607,9 @@ func convertAntigravityResponseToClaude(
 		}
 	}
 
-	if reason := strings.TrimSpace(gjson.GetBytes(rawJSON, "response.candidates.0.finishReason").Str); reason != "" {
+	if reason := translatorcommon.GeminiTerminalFinish(gjson.ParseBytes(rawJSON)); reason != "" {
 		params.HasFinishReason = true
-		params.FinishReason = reason
+		params.FinishReason = strings.Clone(reason)
 	}
 
 	if webSearchStreamMode && !params.HasWebSearchTool && params.HasFinishReason &&
@@ -739,8 +751,16 @@ func convertAntigravityResponseToClaudeNonStream(
 		return failure
 	}
 	var tokenUsage geminiopenai.GeminiUsage
-	tokenUsage.Update(root.Get("response.cpaUsageMetadata"))
-	tokenUsage.Update(root.Get("response.usageMetadata"))
+	tokenUsage.Update(
+		translatorcommon.GeminiField(
+			root.Get("response"), gjson.Result.IsObject, "cpaUsageMetadata", "cpa_usage_metadata",
+		),
+	)
+	tokenUsage.Update(
+		translatorcommon.GeminiField(
+			root.Get("response"), gjson.Result.IsObject, "usageMetadata", "usage_metadata",
+		),
+	)
 	outputTokens := claudeOutputTokens(&tokenUsage)
 
 	responseJSON := []byte((`{"id":"","type":"message","role":"assistant","model":"","content":[],"` +
@@ -862,7 +882,7 @@ func convertAntigravityResponseToClaudeNonStream(
 				rawSignature = sig.String()
 			}
 
-			if functionCall := part.Get("functionCall"); functionCall.Exists() {
+			if functionCall := translatorcommon.GeminiFunctionCall(part); functionCall.IsObject() {
 				wireName := functionCall.Get("name").Str
 				if strings.TrimSpace(wireName) == "" {
 					if rawSignature != "" && functionCall.IsObject() && len(functionCall.Map()) == 0 {
@@ -1006,7 +1026,7 @@ func convertAntigravityResponseToClaudeNonStream(
 	flushText()
 
 	stopReason := translatorcommon.GeminiClaudeStopReason(
-		root.Get("response.candidates.0.finishReason").String(), hasToolCall,
+		translatorcommon.GeminiTerminalFinish(root), hasToolCall,
 	)
 	responseJSON, _ = sjson.SetBytes(responseJSON, "stop_reason", stopReason)
 

@@ -12,6 +12,7 @@ import (
 
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/registry"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/thinking"
+	"github.com/Pyrokine/CLIProxyAPI/v6/internal/util"
 	log "github.com/sirupsen/logrus"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
@@ -50,7 +51,7 @@ func (a *applier) Apply(body []byte, config thinking.Config, modelInfo *registry
 	}
 	body = NormalizeRequestGenerationConfig(body)
 
-	isClaude := strings.Contains(strings.ToLower(modelInfo.ID), "claude")
+	isClaude := util.IsClaudeModel(modelInfo.ID)
 
 	// ModeAuto/ModeBudget: Always use Budget format
 	if config.Mode == thinking.ModeAuto || config.Mode == thinking.ModeBudget {
@@ -77,7 +78,7 @@ func (a *applier) applyCompatible(body []byte, config thinking.Config, modelInfo
 
 	isClaude := false
 	if modelInfo != nil {
-		isClaude = strings.Contains(strings.ToLower(modelInfo.ID), "claude")
+		isClaude = util.IsClaudeModel(modelInfo.ID)
 	}
 
 	if config.Mode == thinking.ModeAuto {
@@ -105,6 +106,14 @@ func NormalizeRequestGenerationConfig(body []byte) []byte {
 				limit = n
 			}
 		}
+	}
+	if existing := gjson.GetBytes(body, canonical); existing.Exists() && !existing.IsObject() {
+		updated, err := sjson.SetRawBytes(body, canonical, []byte(`{}`))
+		if err != nil {
+			log.WithError(err).Warn("Antigravity generation configuration could not be normalized")
+			return body
+		}
+		body = updated
 	}
 	if alias := gjson.GetBytes(body, alternate); alias.Exists() {
 		var alternateSchemas map[string]json.RawMessage

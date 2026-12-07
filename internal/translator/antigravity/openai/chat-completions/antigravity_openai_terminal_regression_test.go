@@ -87,7 +87,12 @@ func TestRegisteredAntigravityTerminalPreservesUsageAndIdentity(t *testing.T) {
 				if tc.usage != "" {
 					translate(`{"response":{` + tc.usage + `}}`)
 				}
-				terminal := translate("data: [DONE]")
+				if premature := translate("data: [DONE]"); len(premature) != 0 {
+					t.Fatalf("missing upstream terminal became success: %q", premature)
+				}
+				translate(`{"response":{"candidates":[{"finishReason":"STOP"}]}}`)
+				var terminal [][]byte
+				terminal = append(terminal, translate("data: [DONE]")...)
 				if len(terminal) != 1 {
 					t.Fatalf("terminal count = %d, want 1: %q", len(terminal), terminal)
 				}

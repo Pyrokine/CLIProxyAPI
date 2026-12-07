@@ -57,7 +57,7 @@ func ConvertGeminiRequestToAntigravity(modelName string, inputRawJSON []byte, _ 
 
 	canonicalSystem := util.GetGJSONBytesNoCopy(rawJSON, "request.systemInstruction")
 	if alternate := util.GetGJSONBytesNoCopy(rawJSON, "request.system_instruction"); alternate.Exists() {
-		if canonicalSystem.Type == gjson.Null && alternate.Type != gjson.Null {
+		if !canonicalSystem.IsObject() && alternate.IsObject() {
 			rawJSON, _ = sjson.SetRawBytes(rawJSON, "request.systemInstruction", []byte(alternate.Raw))
 			canonicalSystem = alternate
 		}
@@ -78,7 +78,10 @@ func ConvertGeminiRequestToAntigravity(modelName string, inputRawJSON []byte, _ 
 		previousRole := ""
 		contents.ForEach(
 			func(_, value gjson.Result) bool {
-				role := value.Get("role").String()
+				role := strings.ToLower(strings.TrimSpace(value.Get("role").String()))
+				if role == "assistant" {
+					role = "model"
+				}
 				content := []byte(value.Raw)
 				if role != "user" && role != "model" {
 					if translatorcommon.ContentHasGeminiFunctionResponse(content) {
@@ -88,6 +91,8 @@ func ConvertGeminiRequestToAntigravity(modelName string, inputRawJSON []byte, _ 
 					} else {
 						role = "model"
 					}
+				}
+				if role != value.Get("role").String() {
 					content, _ = sjson.SetBytes(content, "role", role)
 				}
 				previousRole = role
@@ -308,7 +313,7 @@ func geminiFunctionNamesNeedRewrite(contents gjson.Result, functionNameMap map[s
 	needsRewrite := false
 	contents.ForEach(
 		func(_, content gjson.Result) bool {
-			content.Get("parts").ForEach(
+			translatorcommon.GeminiField(content, gjson.Result.IsArray, "parts").ForEach(
 				func(_, part gjson.Result) bool {
 					for _, field := range geminiFunctionNameFields {
 						nameResult := part.Get(field + ".name")
@@ -355,7 +360,7 @@ func rewriteGeminiFunctionNames(rawJSON []byte, functionNameMap map[string]strin
 				contentJSON := []byte(content.Raw)
 				partsChanged := false
 				partItems := make([][]byte, 0, 4)
-				content.Get("parts").ForEach(
+				translatorcommon.GeminiField(content, gjson.Result.IsArray, "parts").ForEach(
 					func(_, part gjson.Result) bool {
 						partJSON := []byte(part.Raw)
 						for _, field := range geminiFunctionNameFields {
@@ -393,7 +398,7 @@ func rewriteGeminiFunctionNames(rawJSON []byte, functionNameMap map[string]strin
 		)
 	} else if !canBatchContents {
 		for contentIndex, content := range contents.Array() {
-			for partIndex, part := range content.Get("parts").Array() {
+			for partIndex, part := range translatorcommon.GeminiField(content, gjson.Result.IsArray, "parts").Array() {
 				for _, field := range geminiFunctionNameFields {
 					nameResult := part.Get(field + ".name")
 					name := nameResult.String()
@@ -465,6 +470,7 @@ func SanitizeAntigravityClaudeGeminiRequestSignatures(modelName string, rawJSON 
 	}
 
 	contentsChanged := false
+	droppedModel := false
 	contentItems := translatorcommon.NewRawArrayItems(contents.Get("#").Int())
 	contents.ForEach(
 		func(_, content gjson.Result) bool {
@@ -474,14 +480,14 @@ func SanitizeAntigravityClaudeGeminiRequestSignatures(modelName string, rawJSON 
 				return true
 			}
 
-			isModelTurn := content.Get("role").String() == "model"
+			isModelTurn := translatorcommon.GeminiContentRole(content) == "model"
 			partsChanged := false
 			partItems := translatorcommon.NewRawArrayItems(parts.Get("#").Int())
 			parts.ForEach(
 				func(_, part gjson.Result) bool {
 					partJSON := []byte(part.Raw)
 					rawSignature, _ := antigravityGeminiSignatureField(part)
-					if part.Get("functionResponse").Exists() || part.Get("function_response").Exists() || !isModelTurn {
+					if translatorcommon.GeminiFunctionResponse(part).IsObject() || !isModelTurn {
 						partJSON = deleteAntigravityGeminiSignatureFields(partJSON)
 						partsChanged = partsChanged || string(partJSON) != part.Raw
 						partItems = append(partItems, partJSON)
@@ -516,6 +522,7 @@ func SanitizeAntigravityClaudeGeminiRequestSignatures(modelName string, rawJSON 
 
 			if len(partItems) == 0 {
 				contentsChanged = true
+				droppedModel = droppedModel || isModelTurn
 				return true
 			}
 			contentJSON := []byte(content.Raw)
@@ -523,6 +530,31 @@ func SanitizeAntigravityClaudeGeminiRequestSignatures(modelName string, rawJSON 
 				contentJSON, _ = sjson.SetRawBytes(contentJSON, "parts", translatorcommon.JoinRawArray(partItems))
 				contentsChanged = true
 			}
+			if droppedModel && len(contentItems) > 0 && translatorcommon.GeminiContentRole(content) == "user" &&
+				!translatorcommon.ContentHasGeminiFunctionResponse(contentJSON) {
+				previous := gjson.ParseBytes(contentItems[len(contentItems)-1])
+				plain := true
+				content.ForEach(
+					func(key, _ gjson.Result) bool {
+						plain = plain && (key.Str == "role" || key.Str == "parts")
+						return plain
+					},
+				)
+				if plain && translatorcommon.GeminiContentRole(previous) == "user" && previous.Get("parts").IsArray() &&
+					!translatorcommon.ContentHasGeminiFunctionResponse([]byte(previous.Raw)) {
+					merged := translatorcommon.MergeAdjacentGeminiUserContents(
+						[][]byte{
+							[]byte(previous.Raw), contentJSON,
+						},
+					)
+					if len(merged) == 1 {
+						contentItems[len(contentItems)-1] = merged[0]
+						droppedModel = false
+						return true
+					}
+				}
+			}
+			droppedModel = false
 			contentItems = append(contentItems, contentJSON)
 			return true
 		},
@@ -550,16 +582,26 @@ var antigravityGeminiSignaturePaths = []string{
 	"function_response.thoughtSignature",
 	"function_response.thought_signature",
 	"extra_content.google.thought_signature",
+	"extra_content.google.thoughtSignature",
 }
 
 func antigravityGeminiSignatureField(part gjson.Result) (string, bool) {
+	hasField := false
+	first := ""
 	for _, path := range antigravityGeminiSignaturePaths {
 		value := part.Get(path)
-		if value.Exists() {
-			return value.String(), true
+		hasField = hasField || value.Exists()
+		if value.Type != gjson.String || strings.TrimSpace(value.Str) == "" {
+			continue
+		}
+		if first == "" {
+			first = value.Str
+		}
+		if _, compatible := signature.CompatibleAntigravityClaudeThinkingSignature(value.Str); compatible {
+			return value.Str, true
 		}
 	}
-	return "", false
+	return first, hasField
 }
 
 func hasNormalizedAntigravityGeminiSignature(part gjson.Result, signatureValue string) bool {
@@ -669,10 +711,7 @@ type functionCallRef struct {
 }
 
 func normalizeAntigravityInlineDataPart(part gjson.Result) ([]byte, bool) {
-	inlineData := part.Get("inlineData")
-	if !inlineData.Exists() {
-		inlineData = part.Get("inline_data")
-	}
+	inlineData := translatorcommon.GeminiField(part, gjson.Result.IsObject, "inlineData", "inline_data")
 	if !inlineData.Exists() {
 		return nil, false
 	}
@@ -698,7 +737,7 @@ func attachInlineDataToFunctionResponse(response gjson.Result, images [][]byte) 
 		return response
 	}
 	path := "functionResponse.parts.-1"
-	if !response.Get("functionResponse").Exists() {
+	if !response.Get("functionResponse").IsObject() {
 		path = "function_response.parts.-1"
 	}
 	target := []byte(response.Raw)
@@ -782,7 +821,7 @@ func selectFunctionResponses(calls []functionCallRef, responses []gjson.Result) 
 func parseFunctionResponseRaw(response gjson.Result, fallbackName string) string {
 	field := "functionResponse"
 	funcResp := response.Get(field)
-	if !funcResp.Exists() {
+	if !funcResp.IsObject() {
 		field = "function_response"
 		funcResp = response.Get(field)
 	}
@@ -792,7 +831,11 @@ func parseFunctionResponseRaw(response gjson.Result, fallbackName string) string
 			updated, _ := sjson.SetBytes([]byte(raw), field+".name", fallbackName)
 			raw = string(updated)
 		}
-		return raw
+		return string(
+			translatorcommon.SetGeminiFunctionResponseResult(
+				[]byte(raw), field+".response", funcResp.Get("response"),
+			),
+		)
 	}
 
 	log.Debugf("parse function response failed, using fallback")
@@ -821,14 +864,22 @@ func parseFunctionResponseRaw(response gjson.Result, fallbackName string) string
 }
 
 func hasFunctionResponseParts(parts gjson.Result) bool {
-	return parts.Get("#(functionResponse)").Exists() || parts.Get("#(function_response)").Exists()
+	if !parts.IsArray() {
+		return false
+	}
+	for _, part := range parts.Array() {
+		if translatorcommon.GeminiFunctionResponse(part).IsObject() {
+			return true
+		}
+	}
+	return false
 }
 
 // fixCLIToolResponse groups each model turn's results before its ordinary user parts.
 func fixCLIToolResponse(input []byte) ([]byte, error) {
 	contents := util.GetGJSONBytesNoCopy(input, "request.contents")
-	if !contents.Exists() {
-		return input, fmt.Errorf("contents not found in input")
+	if !contents.IsArray() {
+		return input, fmt.Errorf("contents must be an array")
 	}
 
 	needsGrouping := false
@@ -871,7 +922,7 @@ func fixCLIToolResponse(input []byte) ([]byte, error) {
 				log.Warn("failed to parse content")
 				return true
 			}
-			role := value.Get("role").String()
+			role := translatorcommon.GeminiContentRole(value)
 			parts := value.Get("parts")
 			content := []byte(value.Raw)
 			if hasFunctionResponseParts(parts) {

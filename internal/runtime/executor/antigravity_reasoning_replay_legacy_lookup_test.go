@@ -342,14 +342,7 @@ func legacyAntigravityReplayContextFingerprint(payload []byte, beforeContentInde
 		}
 		parts.ForEach(
 			func(_, part gjson.Result) bool {
-				normalized := []byte(part.Raw)
-				for _, signaturePath := range []string{
-					"thoughtSignature",
-					"thought_signature",
-					"extra_content.google.thought_signature",
-				} {
-					normalized, _ = sjson.DeleteBytes(normalized, signaturePath)
-				}
+				normalized := antigravityRemovePartSignatures([]byte(part.Raw), "")
 				context.Write(antigravityCanonicalReplayJSON(normalized))
 				context.WriteByte('\x00')
 				return true

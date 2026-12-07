@@ -20,10 +20,31 @@ func resolveClaudeModelIDPrefix(id string) string {
 // that requires the interleaved-thinking beta header.
 func IsClaudeThinkingModel(model string) bool {
 	lower := strings.ToLower(model)
-	return strings.Contains(lower, "claude") && strings.Contains(lower, "thinking")
+	return IsClaudeModel(model) && strings.Contains(lower, "thinking")
 }
 
 // IsClaudeModel reports whether a model ID identifies a Claude model.
 func IsClaudeModel(model string) bool {
-	return strings.Contains(strings.ToLower(model), "claude")
+	lower := strings.ToLower(strings.TrimSpace(model))
+	if strings.HasSuffix(lower, ")") {
+		if index := strings.LastIndexByte(lower, '('); index >= 0 {
+			lower = strings.TrimSpace(lower[:index])
+		}
+	}
+	if strings.Contains(lower, "claude") {
+		return true
+	}
+	parts := strings.Split(lower, "/")
+	for _, namespace := range parts[:len(parts)-1] {
+		if namespace == "anthropic" {
+			return true
+		}
+	}
+	name := parts[len(parts)-1]
+	for _, prefix := range []string{"fable-", "opus-", "sonnet-", "haiku-"} {
+		if strings.HasPrefix(name, prefix) {
+			return true
+		}
+	}
+	return false
 }

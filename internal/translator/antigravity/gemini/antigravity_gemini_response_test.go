@@ -252,11 +252,11 @@ func TestRegisteredAntigravityGeminiOnlyCompletesSubstantiveResponses(t *testing
 		{
 			"output usage",
 			`{"response":{"cpaUsageMetadata":{"promptTokenCount":3,"candidatesTokenCount":2},"responseId":"resp-a"}}`,
-			true,
+			false,
 		},
 		{
 			"visible text",
-			`{"response":{"candidates":[{"content":{"parts":[{"text":"hello"}]}}],"responseId":"resp-a"}}`, true,
+			`{"response":{"candidates":[{"content":{"parts":[{"text":"hello"}]}}],"responseId":"resp-a"}}`, false,
 		},
 		{"real filter", `{"response":{"candidates":[{"finishReason":"SAFETY"}],"responseId":"resp-a"}}`, false},
 		{
@@ -306,7 +306,7 @@ func TestRegisteredAntigravityGeminiOnlyCompletesSubstantiveResponses(t *testing
 		),
 		nil,
 	)
-	for path, want := range map[string]string{"0": "STOP", "1": "MAX_TOKENS", "2": "STOP", "3": ""} {
+	for path, want := range map[string]string{"0": "", "1": "MAX_TOKENS", "2": "", "3": ""} {
 		if got := gjson.GetBytes(nonStream, "candidates."+path+".finishReason").String(); got != want {
 			t.Fatalf("candidate %s terminal = %q, want %q: %s", path, got, want, nonStream)
 		}

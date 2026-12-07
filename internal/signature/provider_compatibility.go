@@ -99,7 +99,7 @@ type SanitizeReport struct {
 func ProviderFromModelName(modelName string) Provider {
 	lower := strings.ToLower(strings.TrimSpace(modelName))
 	switch {
-	case strings.Contains(lower, "claude"):
+	case util.IsClaudeModel(modelName):
 		return ProviderClaude
 	case strings.Contains(lower, "gemini"):
 		return ProviderGemini
@@ -936,7 +936,7 @@ func SanitizeGeminiRequestThoughtSignatures(
 				return true
 			}
 
-			isModelTurn := content.Get("role").String() == "model"
+			isModelTurn := strings.EqualFold(strings.TrimSpace(content.Get("role").String()), "model")
 			firstFunctionCallSeen := false
 			partsChanged := false
 			partItems := make([][]byte, 0, int(parts.Get("#").Int()))
@@ -971,7 +971,7 @@ func SanitizeGeminiRequestThoughtSignatures(
 						return true
 					}
 
-					hasFunctionCall := part.Get("functionCall").Exists()
+					hasFunctionCall := geminiToolPart(part, "functionCall", "function_call").IsObject()
 					isFirstFunctionCall := hasFunctionCall && !firstFunctionCallSeen
 					if hasFunctionCall {
 						firstFunctionCallSeen = true
@@ -1061,7 +1061,7 @@ func SanitizeGeminiRequestThoughtSignatures(
 }
 
 func geminiFunctionResponsePart(part gjson.Result) bool {
-	return part.Get("functionResponse").Exists() || part.Get("function_response").Exists()
+	return geminiToolPart(part, "functionResponse", "function_response").IsObject()
 }
 
 func stripEmptyGeminiSystemParts(payload []byte, contentsPath string) []byte {
@@ -1106,7 +1106,7 @@ func geminiContentsThoughtSignaturesNeedSanitize(contents gjson.Result) bool {
 			if !parts.IsArray() {
 				return true
 			}
-			isModelTurn := content.Get("role").String() == "model"
+			isModelTurn := strings.EqualFold(strings.TrimSpace(content.Get("role").String()), "model")
 			firstFunctionCallSeen := false
 			parts.ForEach(
 				func(_, part gjson.Result) bool {
@@ -1121,7 +1121,7 @@ func geminiContentsThoughtSignaturesNeedSanitize(contents gjson.Result) bool {
 					if isGeminiServerToolPart(part) {
 						return true
 					}
-					hasFunctionCall := part.Get("functionCall").Exists()
+					hasFunctionCall := geminiToolPart(part, "functionCall", "function_call").IsObject()
 					isFirstFunctionCall := hasFunctionCall && !firstFunctionCallSeen
 					if hasFunctionCall {
 						firstFunctionCallSeen = true
@@ -1170,7 +1170,7 @@ func validateGeminiThoughtSignatures(payload []byte, allowBypass bool) error {
 		isModelTurn := strings.EqualFold(strings.TrimSpace(content.Get("role").String()), "model")
 		firstFunctionCallSeen := false
 		for partIndex, part := range parts.Array() {
-			hasFunctionCall := part.Get("functionCall").Exists() || !allowBypass && part.Get("function_call").Exists()
+			hasFunctionCall := geminiToolPart(part, "functionCall", "function_call").IsObject()
 			isFirstFunctionCall := isModelTurn && hasFunctionCall && !firstFunctionCallSeen
 			if isModelTurn {
 				if hasFunctionCall {
@@ -1238,7 +1238,7 @@ func ValidateGeminiFunctionCallPairing(payload []byte) error {
 	for contentIndex, content := range contents.Array() {
 		parts := content.Get("parts")
 		if !parts.IsArray() {
-			if len(pending) > 0 && content.Get("role").String() == "model" {
+			if len(pending) > 0 && strings.EqualFold(strings.TrimSpace(content.Get("role").String()), "model") {
 				return fmt.Errorf(
 					"%s[%d]: content appears before %d pending functionResponse part(s)",
 					contentsPath,
@@ -1287,7 +1287,7 @@ func ValidateGeminiFunctionCallPairing(payload []byte) error {
 			continue
 		}
 		if len(responses) == 0 {
-			if len(pending) > 0 && content.Get("role").String() == "model" {
+			if len(pending) > 0 && strings.EqualFold(strings.TrimSpace(content.Get("role").String()), "model") {
 				return fmt.Errorf(
 					"%s[%d]: content appears before %d pending functionResponse part(s)",
 					contentsPath,
@@ -1347,10 +1347,15 @@ func ValidateGeminiFunctionCallPairing(payload []byte) error {
 }
 
 func geminiToolPart(part gjson.Result, canonical, alternate string) gjson.Result {
-	if result := part.Get(canonical); result.Exists() {
-		return result
+	if !part.IsObject() {
+		return gjson.Result{}
 	}
-	return part.Get(alternate)
+	for _, field := range []string{canonical, alternate} {
+		if result := part.Get(field); result.IsObject() {
+			return result
+		}
+	}
+	return gjson.Result{}
 }
 
 // Reordered parallel results are accepted when each call has a unique wire ID.
@@ -1373,7 +1378,7 @@ func geminiToolResultsMatchByID(calls []geminiFunctionCallRef, results []geminiF
 }
 
 func geminiContents(payload []byte) (gjson.Result, string) {
-	if contents := util.GetGJSONBytesNoCopy(payload, "contents"); contents.Exists() {
+	if contents := util.GetGJSONBytesNoCopy(payload, "contents"); contents.IsArray() {
 		return contents, "contents"
 	}
 	return util.GetGJSONBytesNoCopy(payload, "request.contents"), "request.contents"
@@ -1413,11 +1418,12 @@ var geminiPartThoughtSignaturePaths = []string{
 	"function_response.thoughtSignature",
 	"function_response.thought_signature",
 	"extra_content.google.thought_signature",
+	"extra_content.google.thoughtSignature",
 }
 
 func isGeminiServerToolPart(part gjson.Result) bool {
 	for _, path := range []string{"toolCall", "tool_call", "toolResponse", "tool_response"} {
-		if part.Get(path).Exists() {
+		if part.Get(path).IsObject() {
 			return true
 		}
 	}
@@ -1425,13 +1431,26 @@ func isGeminiServerToolPart(part gjson.Result) bool {
 }
 
 func geminiPartThoughtSignature(part gjson.Result) (string, bool) {
+	hasField := false
+	first := ""
+	kind := BlockKindGeminiModelPart
+	if geminiToolPart(part, "functionCall", "function_call").IsObject() {
+		kind = BlockKindGeminiFunctionCall
+	}
 	for _, path := range geminiPartThoughtSignaturePaths {
 		result := part.Get(path)
-		if result.Exists() {
-			return result.String(), true
+		hasField = hasField || result.Exists()
+		if result.Type != gjson.String || strings.TrimSpace(result.Str) == "" {
+			continue
+		}
+		if first == "" {
+			first = result.Str
+		}
+		if _, compatible := CompatibleSignatureForProvider(ProviderGemini, result.Str, kind); compatible {
+			return result.Str, true
 		}
 	}
-	return "", false
+	return first, hasField
 }
 
 func hasNormalizedGeminiPartThoughtSignature(part gjson.Result, replaySignature string) bool {
@@ -1457,7 +1476,9 @@ func hasNormalizedGeminiPartThoughtSignature(part gjson.Result, replaySignature 
 }
 
 func deleteGeminiPartThoughtSignatureFields(payload []byte) []byte {
-	removeEmptyCarrier := gjson.GetBytes(payload, "extra_content.google.thought_signature").Exists()
+	removeEmptyCarrier := gjson.GetBytes(
+		payload, "extra_content.google.thought_signature",
+	).Exists() || gjson.GetBytes(payload, "extra_content.google.thoughtSignature").Exists()
 	for _, path := range geminiPartThoughtSignaturePaths {
 		for gjson.GetBytes(payload, path).Exists() {
 			updated, err := sjson.DeleteBytes(payload, path)

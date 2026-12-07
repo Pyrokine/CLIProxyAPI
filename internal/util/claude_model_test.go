@@ -84,3 +84,22 @@ func TestIsClaudeThinkingModel(t *testing.T) {
 		)
 	}
 }
+
+func TestAnthropicProtocolModelAliases(t *testing.T) {
+	for _, model := range []string{
+		"fable-5", "opus-4-6", "sonnet-4-6-thinking", "haiku-4-5", "ANTHROPIC/opus-4-6(high)",
+		"gateway/anthropic/alias", "provider/opus-4-6",
+	} {
+		if !IsClaudeModel(model) {
+			t.Errorf("Anthropic alias not recognized: %q", model)
+		}
+	}
+	for _, model := range []string{"provider:opus-4-6", "foo(claude)", "gpt-6(high)", "gemini-3-thinking", ""} {
+		if IsClaudeModel(model) {
+			t.Errorf("unrelated model classified as Claude: %q", model)
+		}
+	}
+	if !IsClaudeThinkingModel("anthropic/sonnet-4-6-thinking(high)") {
+		t.Fatal("thinking alias not recognized")
+	}
+}

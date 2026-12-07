@@ -18,6 +18,7 @@ import (
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/misc"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/util"
 	log "github.com/sirupsen/logrus"
+	"github.com/tidwall/gjson"
 )
 
 // TokenResponse represents OAuth token response from Google
@@ -26,6 +27,7 @@ type TokenResponse struct {
 	RefreshToken string `json:"refresh_token"`
 	ExpiresIn    int64  `json:"expires_in"`
 	TokenType    string `json:"token_type"`
+	Scope        string `json:"scope"`
 }
 
 // BuildMetadata constructs the standard metadata map for an antigravity token response.
@@ -38,6 +40,9 @@ func BuildMetadata(tokenResp *TokenResponse, email, projectID string) map[string
 		"expires_in":    tokenResp.ExpiresIn,
 		"timestamp":     now.UnixMilli(),
 		"expired":       now.Add(time.Duration(tokenResp.ExpiresIn) * time.Second).Format(time.RFC3339),
+	}
+	if scope := strings.TrimSpace(tokenResp.Scope); scope != "" {
+		metadata["scope"] = scope
 	}
 	if email != "" {
 		metadata["email"] = email
@@ -100,20 +105,79 @@ func (e *HTTPStatusError) AccountActionReason() string {
 	return e.accountAction
 }
 
-func (e *HTTPStatusError) setAccountAction(details any) {
-	if e.StatusCodeValue != http.StatusForbidden {
-		return
+// RPCError selects the first non-placeholder error in a Google RPC response.
+func RPCError(payload []byte) gjson.Result {
+	root := gjson.ParseBytes(payload)
+	items := []gjson.Result{root}
+	if root.IsArray() {
+		items = root.Array()
 	}
-	entries, _ := details.([]any)
-	for _, entry := range entries {
-		fields, ok := entry.(map[string]any)
-		if !ok || fields["@type"] != "type.googleapis.com/google.rpc.ErrorInfo" {
+	for _, item := range items {
+		if !item.IsObject() || !gjson.Valid(item.Raw) {
 			continue
 		}
-		if reason, _ := fields["reason"].(string); reason == "VALIDATION_REQUIRED" || reason == "TOS_VIOLATION" {
+		for _, value := range []gjson.Result{item.Get("error"), item.Get("response.error"), item} {
+			if value.Type == gjson.String && strings.TrimSpace(value.Str) != "" {
+				return value
+			}
+			if !value.IsObject() {
+				continue
+			}
+			code, coded := util.GJSONInt64(value.Get("code"))
+			status := strings.ToUpper(strings.TrimSpace(value.Get("status").Str))
+			if coded && code != 0 || status != "" && status != "OK" && status != "0" ||
+				strings.TrimSpace(value.Get("message").Str) != "" || len(value.Get("details").Array()) > 0 {
+				return value
+			}
+		}
+	}
+	return gjson.Result{}
+}
+
+// AccountActionReason identifies documented actions and whether a typed issuer detail supplied them.
+func AccountActionReason(payload []byte) (reason string, trusted bool) {
+	if !gjson.ValidBytes(payload) {
+		return "", false
+	}
+	root := gjson.ParseBytes(payload)
+	items := []gjson.Result{root}
+	if root.IsArray() {
+		items = root.Array()
+	}
+	for _, item := range items {
+		if !item.IsObject() {
+			continue
+		}
+		for _, path := range []string{"error.details", "response.error.details", "details"} {
+			for _, detail := range item.Get(path).Array() {
+				if !detail.IsObject() {
+					continue
+				}
+				typed := detail.Get("@type").Str == "type.googleapis.com/google.rpc.ErrorInfo"
+				switch strings.ToUpper(strings.TrimSpace(detail.Get("reason").Str)) {
+				case "TOS_VIOLATION", "TOS_VIOLATION_CONTACT_SUPPORT", "WORKSPACE_TOS_VIOLATION_CONTACT_SUPPORT":
+					if typed {
+						return "TOS_VIOLATION", true
+					}
+					if !trusted {
+						reason = "TOS_VIOLATION"
+					}
+				case "VALIDATION_REQUIRED":
+					if typed || reason == "" {
+						reason, trusted = "VALIDATION_REQUIRED", typed
+					}
+				}
+			}
+		}
+	}
+	return reason, trusted
+}
+
+func (e *HTTPStatusError) setAccountAction(payload []byte) {
+	if e.StatusCodeValue == http.StatusForbidden {
+		if reason, trusted := AccountActionReason(payload); trusted {
 			e.accountAction = reason
 			e.Message += ": " + reason
-			return
 		}
 	}
 }
@@ -126,12 +190,7 @@ func antigravityProjectHTTPError(operation string, resp *http.Response) *HTTPSta
 			failure.Message += " (error details unavailable)"
 			return failure
 		}
-		var response struct {
-			Error struct{ Details []any } `json:"error"`
-		}
-		if json.Unmarshal(body, &response) == nil {
-			failure.setAccountAction(response.Error.Details)
-		}
+		failure.setAccountAction(body)
 	}
 	return failure
 }
@@ -176,6 +235,7 @@ func antigravityProjectOperationError(value any, headers http.Header) error {
 		}
 		code, _ := object["code"].(float64)
 		status, _ := object["status"].(string)
+		status = strings.ToUpper(strings.TrimSpace(status))
 		var httpCode int
 		switch {
 		case code == 7 || code == http.StatusForbidden || status == "PERMISSION_DENIED":
@@ -191,7 +251,9 @@ func antigravityProjectOperationError(value any, headers http.Header) error {
 		}
 		if httpCode != 0 {
 			failure := antigravityAuthHTTPError("project discovery", httpCode, headers)
-			failure.setAccountAction(object["details"])
+			if raw, err := json.Marshal(object); err == nil {
+				failure.setAccountAction(raw)
+			}
 			return failure
 		}
 	}
@@ -418,12 +480,14 @@ func (o *Auth) FetchProjectID(ctx context.Context, accessToken string) (string, 
 	if errRead != nil {
 		return "", fmt.Errorf("read response: %w", errRead)
 	}
+	if rpc := RPCError(bodyBytes); rpc.Exists() {
+		if errOperation := antigravityProjectOperationError(rpc.Value(), resp.Header); errOperation != nil {
+			return "", errOperation
+		}
+	}
 	var loadResp map[string]any
 	if errDecode := json.Unmarshal(bodyBytes, &loadResp); errDecode != nil {
 		return "", fmt.Errorf("decode response: %w", errDecode)
-	}
-	if errOperation := antigravityProjectOperationError(loadResp["error"], resp.Header); errOperation != nil {
-		return "", errOperation
 	}
 
 	projectID := extractCloudaicompanionProject(loadResp)
@@ -508,12 +572,14 @@ func (o *Auth) onboardUser(ctx context.Context, accessToken, tierID string) (str
 			return "", fmt.Errorf("read response: %w", errRead)
 		}
 
+		if rpc := RPCError(bodyBytes); rpc.Exists() {
+			if errOperation := antigravityProjectOperationError(rpc.Value(), resp.Header); errOperation != nil {
+				return "", errOperation
+			}
+		}
 		var data map[string]any
 		if errDecode := json.Unmarshal(bodyBytes, &data); errDecode != nil {
 			return "", fmt.Errorf("decode response: %w", errDecode)
-		}
-		if errOperation := antigravityProjectOperationError(data["error"], resp.Header); errOperation != nil {
-			return "", errOperation
 		}
 		if done, _ := data["done"].(bool); done {
 			responseData, _ := data["response"].(map[string]any)

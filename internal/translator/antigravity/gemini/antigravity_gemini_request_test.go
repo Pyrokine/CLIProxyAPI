@@ -462,15 +462,11 @@ func TestFixCLIToolResponseReusesHistoryWithoutFunctionResponses(t *testing.T) {
 	}
 }
 
-func TestFixCLIToolResponsePreservesObjectNormalization(t *testing.T) {
+func TestFixCLIToolResponseRejectsNonArrayHistory(t *testing.T) {
 	input := []byte(`{"request":{"contents":{"first":{"role":"user","parts":[{"text":"hello"}]}}}}`)
-
-	output, errFix := fixCLIToolResponse(input)
-	if errFix != nil {
-		t.Fatalf("fixCLIToolResponse returned an error: %v", errFix)
-	}
-	if !gjson.GetBytes(output, "request.contents").IsArray() {
-		t.Fatalf("contents should be normalized to an array: %s", output)
+	output, err := fixCLIToolResponse(input)
+	if err == nil || string(output) != string(input) {
+		t.Fatalf("non-array history: output=%s, err=%v", output, err)
 	}
 }
 
@@ -1275,5 +1271,21 @@ func TestConvertGeminiRequestToAntigravityMapsExternalToolNameChains(t *testing.
 				t.Fatalf("%s = %q, want %q; output=%s", path, got, expected, out)
 			}
 		}
+	}
+}
+
+func TestAntigravitySanitizerMergesOnlyDeletedModelBoundary(t *testing.T) {
+	body := []byte(`{"request":{"contents":[{"role":"user","parts":[{"text":"a"}]},{"role":"user","parts":[{"functionResponse":{"name":"lookup","response":{}}}]},{"role":"model","parts":[{"thought":true,"text":"unsigned"}]},{"role":"user","parts":[{"text":"b"}]},{"role":"model","parts":[{"thought":true,"text":"unsigned"}]},{"role":"user","parts":[{"text":"c"}]}]}}`)
+	out := SanitizeAntigravityClaudeGeminiRequestSignatures("anthropic/opus-4-6(high)", body)
+	contents := gjson.GetBytes(out, "request.contents").Array()
+	if len(contents) != 3 || contents[0].Get("parts.0.text").Str != "a" || !contents[1].Get("parts.0.functionResponse").IsObject() || contents[2].Get("parts.0.text").Str != "b" || contents[2].Get("parts.1.text").Str != "c" {
+		t.Fatalf("user/tool boundaries changed: %s", out)
+	}
+	alias := []byte(`{"contents":[{"role":"user","parts":[{"inlineData":null,"inline_data":{"mime_type":"image/png","data":"AQID"}}]}],"systemInstruction":null,"system_instruction":{"parts":[{"text":"system"}]}}`)
+	translated := ConvertGeminiRequestToAntigravity("gemini-3-flash", alias, false)
+	if gjson.GetBytes(
+		translated, "request.contents.0.parts.0.inlineData.data",
+	).Str != "AQID" || gjson.GetBytes(translated, "request.systemInstruction.parts.0.text").Str != "system" {
+		t.Fatalf("media/system aliases: %s", translated)
 	}
 }

@@ -858,22 +858,25 @@ func TestConvertAntigravityResponseToClaudeNonStreamRestoresDisambiguatedName(t 
 		{"name":"` + second + `","input_schema":{"type":"object"}}
 	]}`)
 	mapped := util.SanitizedFunctionNameMap(original)[second]
-	responseJSON := []byte(`{"response":{
-		"responseId":"response-id",
-		"modelVersion":"gemini-3-flash",
-		"candidates":[{"content":{"parts":[{"functionCall":{"name":"` + mapped + `","args":{}}}]}}]
-	}}`)
-
-	output := convertAntigravityResponseToClaudeNonStream(
-		context.Background(),
-		"gemini-3-flash",
-		original,
-		original,
-		responseJSON,
-		nil,
-	)
-	if got := gjson.GetBytes(output, "content.0.name").String(); got != second {
-		t.Fatalf("tool name = %q, want %q. Output: %s", got, second, output)
+	for _, prefix := range []string{
+		`"functionCall":`, `"function_call":`, `"functionCall":null,"function_call":`,
+		`"functionCall":[],"function_call":`,
+	} {
+		t.Run(
+			prefix, func(t *testing.T) {
+				responseJSON := []byte(`{"response":{"responseId":"response-id","modelVersion":"claude-opus-4-6","candidates":[{"finishReason":"STOP","content":{"parts":[{"thoughtSignature":"fixture-signature",` + prefix + `{"id":"wire-id","name":"` + mapped + `","args":{"n":9007199254740993}}}]}}]}}`)
+				output := sdktranslator.TranslateNonStream(
+					t.Context(), sdktranslator.FormatAntigravity, sdktranslator.FormatClaude, "claude-opus-4-6",
+					original, []byte(`{"model":"claude-opus-4-6"}`), responseJSON, nil,
+				)
+				tool := gjson.GetBytes(output, "content.0")
+				if tool.Get("type").Str != "tool_use" || tool.Get("name").Str != second || tool.Get("id").Str != "wire-id" ||
+					tool.Get("input.n").Raw != "9007199254740993" || tool.Get("signature").Str != "claude#fixture-signature" ||
+					gjson.GetBytes(output, "stop_reason").Str != "tool_use" {
+					t.Fatalf("tool identity, signature, or input changed: %s", output)
+				}
+			},
+		)
 	}
 }
 

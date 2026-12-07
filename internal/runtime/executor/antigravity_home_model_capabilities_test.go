@@ -142,8 +142,8 @@ func TestAntigravityHomeModelThinkingLevelRemainsLevel(t *testing.T) {
 				select {
 				case upstreamBody := <-requestBodies:
 					thinkingConfig := gjson.GetBytes(upstreamBody, "request.generationConfig.thinkingConfig")
-					if got := thinkingConfig.Get("thinkingLevel").String(); got != "medium" {
-						t.Fatalf("thinkingLevel = %q, want medium; body=%s", got, upstreamBody)
+					if got := thinkingConfig.Get("thinkingLevel").String(); got != "MEDIUM" {
+						t.Fatalf("thinkingLevel = %q, want MEDIUM; body=%s", got, upstreamBody)
 					}
 					if budget := thinkingConfig.Get("thinkingBudget"); budget.Exists() {
 						t.Fatalf("thinkingBudget should be absent, got %s; body=%s", budget.Raw, upstreamBody)

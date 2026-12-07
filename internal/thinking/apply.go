@@ -8,6 +8,7 @@ import (
 	"sync"
 
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/registry"
+	"github.com/Pyrokine/CLIProxyAPI/v6/internal/util"
 	log "github.com/sirupsen/logrus"
 	"github.com/tidwall/gjson"
 )
@@ -485,7 +486,7 @@ func applyThinking(
 		return applied, nil
 	}
 	if providerFormat == "antigravity" && validated.Mode == ModeBudget &&
-		strings.Contains(strings.ToLower(modelInfo.ID), "claude") && !gjson.GetBytes(
+		util.IsClaudeModel(modelInfo.ID) && !gjson.GetBytes(
 		applied, GeminiCLIPrefix,
 	).Exists() {
 		return applied, nil
@@ -900,11 +901,43 @@ func extractGeminiConfig(body []byte, provider string) Config {
 
 func thinkingLevelFromNode(node gjson.Result, keys ...string) Config {
 	for _, key := range keys {
-		if config := thinkingLevelConfig(node.Get(key)); hasConfig(config) {
+		if config := GeminiThinkingLevel(node.Get(key)); hasConfig(config) {
 			return config
 		}
 	}
 	return Config{}
+}
+
+// GeminiThinkingLevel parses a Gemini wire enum or text effort without changing other provider formats.
+func GeminiThinkingLevel(level gjson.Result) Config {
+	if number, ok := util.GJSONInt64(level); ok {
+		var value Level
+		switch number {
+		case 1:
+			value = "low"
+		case 2:
+			value = "medium"
+		case 3:
+			value = "high"
+		case 4:
+			value = "minimal"
+		case 5, 7, 100:
+			value = "xhigh"
+		case 6:
+			value = "max"
+		default:
+			return Config{}
+		}
+		return Config{Mode: ModeLevel, Level: value}
+	}
+	if level.Type == gjson.Number || level.Type == gjson.String &&
+		gjson.Valid(strings.TrimSpace(level.Str)) && gjson.Parse(strings.TrimSpace(level.Str)).Type == gjson.Number {
+		return Config{}
+	}
+	if strings.EqualFold(strings.TrimSpace(level.Str), "THINKING_LEVEL_UNSPECIFIED") {
+		return Config{}
+	}
+	return thinkingLevelConfig(level)
 }
 
 func thinkingLevelConfig(level gjson.Result) Config {

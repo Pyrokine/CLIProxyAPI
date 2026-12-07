@@ -1,7 +1,10 @@
 package thinking
 
 import (
+	"encoding/json"
 	"strings"
+
+	log "github.com/sirupsen/logrus"
 
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
@@ -65,16 +68,49 @@ func ApplyGeminiBudgetFormat(body []byte, config Config, budget int, prefix stri
 
 func stripGeminiThinkingAliases(body []byte, prefix string) []byte {
 	root := strings.TrimSuffix(prefix, GeminiDirectPrefix)
-	body, _ = sjson.DeleteBytes(body, root+"generationConfig.thinking_config")
-	snake := root + "generation_config"
-	container := gjson.GetBytes(body, snake)
-	if container.Get("thinkingConfig").Exists() || container.Get("thinking_config").Exists() {
-		body, _ = sjson.DeleteBytes(body, snake+".thinkingConfig")
-		body, _ = sjson.DeleteBytes(body, snake+".thinking_config")
-		if len(gjson.GetBytes(body, snake).Map()) == 0 {
-			body, _ = sjson.DeleteBytes(body, snake)
+	canonical, snake := root+"generationConfig", root+"generation_config"
+	alias := gjson.GetBytes(body, snake)
+	if alias.IsObject() {
+		fields := make(map[string]json.RawMessage)
+		seen := make(map[string]bool)
+		alternateSchemas := make(map[string]json.RawMessage)
+		for index, container := range []gjson.Result{gjson.GetBytes(body, canonical), alias} {
+			if !container.IsObject() {
+				continue
+			}
+			container.ForEach(
+				func(key, value gjson.Result) bool {
+					name := strings.ReplaceAll(strings.ToLower(key.Str), "_", "")
+					if root == "request." && index == 1 && (name == "responseschema" || name == "responsejsonschema") {
+						alternateSchemas[key.Str] = json.RawMessage(value.Raw)
+						return true
+					}
+					if name != "thinkingconfig" && !seen[name] {
+						fields[key.Str] = json.RawMessage(value.Raw)
+						seen[name] = true
+					}
+					return true
+				},
+			)
 		}
+		if thinking := gjson.GetBytes(body, prefix); thinking.IsObject() {
+			fields["thinkingConfig"] = json.RawMessage(thinking.Raw)
+		}
+		updated, err := sjson.SetBytes(body, canonical, fields)
+		if err == nil {
+			if len(alternateSchemas) == 0 {
+				updated, err = sjson.DeleteBytes(updated, snake)
+			} else {
+				updated, err = sjson.SetBytes(updated, snake, alternateSchemas)
+			}
+		}
+		if err != nil {
+			log.WithError(err).Warn("Gemini thinking configuration aliases could not be normalized")
+			return body
+		}
+		body = updated
 	}
+	body, _ = sjson.DeleteBytes(body, canonical+".thinking_config")
 	return body
 }
 
@@ -139,10 +175,10 @@ func ApplyGoogleChatThinkingFallback(out, source []byte, prefix string) []byte {
 	); effort.Type == gjson.String && strings.TrimSpace(effort.String()) != "" {
 		return out
 	}
-	for _, suffix := range []string{"thinkingLevel", "thinking_level", "thinkingBudget", "thinking_budget"} {
-		if gjson.GetBytes(out, prefix+"."+suffix).Exists() {
-			return out
-		}
+	existing := gjson.GetBytes(out, prefix)
+	if hasConfig(thinkingLevelFromNode(existing, "thinkingLevel", "thinking_level")) ||
+		hasConfig(thinkingBudgetFromNode(existing, false, "thinkingBudget", "thinking_budget")) {
+		return out
 	}
 	for _, parent := range []string{
 		"generationConfig", "generation_config", "extra_body.google", "extra_body.extra_body.google",
@@ -153,10 +189,21 @@ func ApplyGoogleChatThinkingFallback(out, source []byte, prefix string) []byte {
 				continue
 			}
 			for _, key := range []string{"thinkingLevel", "thinking_level"} {
-				if level := config.Get(key); level.Type == gjson.String && strings.TrimSpace(level.String()) != "" {
-					out, _ = sjson.SetBytes(
-						out, prefix+".thinkingLevel", strings.ToLower(strings.TrimSpace(level.String())),
-					)
+				if level := GeminiThinkingLevel(config.Get(key)); hasConfig(level) {
+					switch level.Mode {
+					case ModeAuto:
+						out, _ = sjson.SetBytes(out, prefix+".thinkingBudget", -1)
+					case ModeNone:
+						out, _ = sjson.SetBytes(out, prefix+".thinkingBudget", 0)
+					default:
+						out, _ = sjson.SetBytes(out, prefix+".thinkingLevel", string(level.Level))
+					}
+					for _, field := range []string{"includeThoughts", "include_thoughts"} {
+						if value := config.Get(field); value.IsBool() {
+							out, _ = sjson.SetBytes(out, prefix+".includeThoughts", value.Bool())
+							break
+						}
+					}
 					return out
 				}
 			}

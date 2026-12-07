@@ -109,9 +109,22 @@ func TestGeminiThinkingAliasesKeepExplicitFalseAndSampling(t *testing.T) {
 	root := gjson.ParseBytes(out)
 	if err != nil || root.Get(GeminiCLIPrefix+".includeThoughts").Type != gjson.False ||
 		root.Get(GeminiCLIPrefix+".thinkingLevel").Str != "high" ||
-		root.Get("request.generation_config.temperature").Float() != 0.2 ||
+		root.Get("request.generationConfig.temperature").Float() != 0.2 ||
 		root.Get("request.generation_config.thinking_config").Exists() ||
 		root.Get("request.generationConfig.thinking_config").Exists() {
 		t.Fatalf("thinking aliases not normalized: %s, error=%v", out, err)
+	}
+}
+
+func TestGoogleChatThinkingNullDoesNotHideNumericAlias(t *testing.T) {
+	out := ApplyGoogleChatThinkingFallback(
+		[]byte(`{"generationConfig":{"thinkingConfig":{"thinkingLevel":null}}}`),
+		[]byte(`{"generation_config":{"thinking_config":{"thinking_level":100,"include_thoughts":false}}}`),
+		GeminiDirectPrefix,
+	)
+	if gjson.GetBytes(out, GeminiDirectPrefix+".thinkingLevel").Str != "xhigh" || gjson.GetBytes(
+		out, GeminiDirectPrefix+".includeThoughts",
+	).Type != gjson.False {
+		t.Fatalf("null thinking field hid valid source alias: %s", out)
 	}
 }

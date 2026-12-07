@@ -405,16 +405,20 @@ func TestConvertOpenAIRequestToAntigravity_ClaudeModelDropsEmptyAssistantTurnAft
 		]
 	}`
 
-	result := ConvertOpenAIRequestToAntigravity("claude-sonnet-4-6", []byte(inputJSON), false)
-	contents := gjson.GetBytes(result, "request.contents").Array()
-	if len(contents) != 2 {
-		t.Fatalf("contents length = %d, want 2 (empty model turn dropped). Output: %s", len(contents), result)
-	}
-	if got := contents[0].Get("role").String(); got != "user" {
-		t.Fatalf("contents[0].role = %q, want user. Output: %s", got, result)
-	}
-	if got := contents[1].Get("role").String(); got != "user" {
-		t.Fatalf("contents[1].role = %q, want user. Output: %s", got, result)
+	for _, model := range []string{"claude-sonnet-4-6", "sonnet-4-6", "anthropic/sonnet-4-6"} {
+		t.Run(
+			model, func(t *testing.T) {
+				for _, stream := range []bool{false, true} {
+					result := ConvertOpenAIRequestToAntigravity(model, []byte(inputJSON), stream)
+					contents := gjson.GetBytes(result, "request.contents").Array()
+					if len(contents) != 2 || contents[0].Get("role").Str != "user" || contents[1].Get("role").Str != "user" ||
+						contents[0].Get("parts.#").Int() != 1 || contents[1].Get("parts.#").Int() != 1 ||
+						contents[0].Get("parts.0.text").Str != "hi" || contents[1].Get("parts.0.text").Str != "say ok" {
+						t.Fatalf("empty reasoning assistant changed user history, stream=%t: %s", stream, result)
+					}
+				}
+			},
+		)
 	}
 }
 

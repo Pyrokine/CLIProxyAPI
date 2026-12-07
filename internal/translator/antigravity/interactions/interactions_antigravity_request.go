@@ -64,8 +64,10 @@ func rewriteInteractionsFunctionNames(out []byte, functionNameMap map[string]str
 	for _, content := range contents.Array() {
 		contentJSON := []byte(content.Raw)
 		partsChanged := false
-		partItems := make([][]byte, 0, len(content.Get("parts").Array()))
-		for _, part := range content.Get("parts").Array() {
+		partItems := make(
+			[][]byte, 0, len(translatorcommon.GeminiField(content, gjson.Result.IsArray, "parts").Array()),
+		)
+		for _, part := range translatorcommon.GeminiField(content, gjson.Result.IsArray, "parts").Array() {
 			partJSON := []byte(part.Raw)
 			for _, field := range []string{"functionCall", "function_call", "functionResponse", "function_response"} {
 				nameResult := part.Get(field + ".name")

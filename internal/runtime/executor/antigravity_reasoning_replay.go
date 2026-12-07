@@ -45,8 +45,10 @@ func antigravityCountClaudeToolProvenanceIDs(payload []byte) int {
 	}
 	for _, content := range contents.Array() {
 		for _, part := range content.Get("parts").Array() {
-			for _, path := range []string{"functionCall.id", "functionResponse.id"} {
-				if util.IsGeminiClaudeToolUseID(part.Get(path).String()) {
+			for _, tool := range []gjson.Result{
+				translatorcommon.GeminiFunctionCall(part), translatorcommon.GeminiFunctionResponse(part),
+			} {
+				if util.IsGeminiClaudeToolUseID(tool.Get("id").String()) {
 					count++
 				}
 			}
@@ -579,11 +581,7 @@ func (b *antigravityReplayBatch) removeThoughtSignatureFromOtherParts(
 			continue
 		}
 		updated := []byte(part.Raw)
-		for _, field := range []string{
-			"thoughtSignature", "thought_signature", "extra_content.google.thought_signature",
-		} {
-			updated, _ = sjson.DeleteBytes(updated, field)
-		}
+		updated = antigravityRemovePartSignatures(updated, "")
 		changed = b.setPart(key, updated) || changed
 	}
 	return changed
@@ -606,10 +604,12 @@ func (b *antigravityReplayBatch) applyThoughtSignature(itemResult gjson.Result) 
 	if !ok {
 		return false
 	}
-	if antigravityHasNativeThoughtSignature(part.Get("thoughtSignature").String()) {
+	if antigravityHasNativeThoughtSignature(antigravityNativePartThoughtSignature(part)) {
 		return true
 	}
-	updated, errSet := sjson.SetBytes([]byte(part.Raw), "thoughtSignature", signature)
+	updated, errSet := sjson.SetBytes(
+		antigravityRemovePartSignatures([]byte(part.Raw), ""), "thoughtSignature", signature,
+	)
 	if errSet != nil {
 		return false
 	}
@@ -635,7 +635,7 @@ func (b *antigravityReplayBatch) applyFunctionCallSignature(
 	if !ok {
 		return false
 	}
-	functionCall := part.Get("functionCall")
+	functionCall := translatorcommon.GeminiFunctionCall(part)
 	nativeID := strings.TrimSpace(itemResult.Get("call_id").String())
 	name := strings.TrimSpace(itemResult.Get("name").String())
 	currentID := strings.TrimSpace(functionCall.Get("id").String())
@@ -655,12 +655,15 @@ func (b *antigravityReplayBatch) applyFunctionCallSignature(
 	if restoreStableID && b.index.functionCallCountsByID[currentID] != 1 {
 		return false
 	}
-	signature := ""
-	if b.index.contextMatches(itemResult, location.contentIndex) {
-		signature = strings.TrimSpace(itemResult.Get("thoughtSignature").String())
+	signature := antigravityNativePartThoughtSignature(part)
+	if !antigravityHasNativeThoughtSignature(signature) {
+		signature = ""
+		if b.index.contextMatches(itemResult, location.contentIndex) {
+			signature = strings.TrimSpace(itemResult.Get("thoughtSignature").String())
+		}
 	}
 	if sameNativeCall &&
-		(signature == "" || antigravityHasNativeThoughtSignature(part.Get("thoughtSignature").String())) {
+		(signature == "" || antigravityHasNativeThoughtSignature(antigravityNativePartThoughtSignature(part))) {
 		return true
 	}
 	if b.identityChanged && currentID == nativeID {
@@ -673,11 +676,8 @@ func (b *antigravityReplayBatch) applyFunctionCallSignature(
 	if errSet != nil {
 		return false
 	}
-	for _, field := range []string{
-		"thoughtSignature", "thought_signature", "extra_content.google.thought_signature",
-	} {
-		updated, _ = sjson.DeleteBytes(updated, field)
-	}
+	updated, _ = sjson.DeleteBytes(updated, "function_call")
+	updated = antigravityRemovePartSignatures(updated, "")
 	if signature != "" {
 		updated, errSet = sjson.SetBytes(updated, "thoughtSignature", signature)
 		if errSet != nil {
@@ -697,11 +697,7 @@ func (b *antigravityReplayBatch) applyFunctionCallSignature(
 				continue
 			}
 			otherUpdated := []byte(otherPart.Raw)
-			for _, field := range []string{
-				"thoughtSignature", "thought_signature", "extra_content.google.thought_signature",
-			} {
-				otherUpdated, _ = sjson.DeleteBytes(otherUpdated, field)
-			}
+			otherUpdated = antigravityRemovePartSignatures(otherUpdated, "")
 			pending[otherKey] = otherUpdated
 		}
 	}
@@ -740,7 +736,7 @@ func (b *antigravityReplayBatch) functionResponsesCanRestoreID(currentID, native
 		if !ok {
 			return false
 		}
-		response := part.Get("functionResponse")
+		response := translatorcommon.GeminiFunctionResponse(part)
 		if !response.Exists() || strings.TrimSpace(response.Get("id").String()) != currentID {
 			return false
 		}
@@ -768,15 +764,19 @@ func (b *antigravityReplayBatch) stageFunctionResponseIDRestores(
 		if !ok {
 			return false
 		}
-		response := part.Get("functionResponse")
+		response := translatorcommon.GeminiFunctionResponse(part)
 		if !response.Exists() || strings.TrimSpace(response.Get("id").String()) != currentID {
 			return false
 		}
-		updated, errSet := sjson.SetBytes([]byte(part.Raw), "functionResponse.id", nativeID)
+		field := "functionResponse"
+		if !part.Get(field).IsObject() {
+			field = "function_response"
+		}
+		updated, errSet := sjson.SetBytes([]byte(part.Raw), field+".id", nativeID)
 		if errSet != nil {
 			return false
 		}
-		updated, errSet = sjson.SetBytes(updated, "functionResponse.name", nativeName)
+		updated, errSet = sjson.SetBytes(updated, field+".name", nativeName)
 		if errSet != nil {
 			return false
 		}
@@ -868,7 +868,7 @@ func filterAntigravityReasoningReplayItemsForRequestWithIndex(
 				if !needsNativeRestore &&
 					(signature ==
 						"" ||
-						antigravityHasNativeThoughtSignature(location.part.Get("thoughtSignature").String())) {
+						antigravityHasNativeThoughtSignature(antigravityNativePartThoughtSignature(location.part))) {
 					continue
 				}
 				break
@@ -985,7 +985,7 @@ func antigravityFunctionResponseContentIndex(payload []byte, callID string) (int
 			continue
 		}
 		for _, part := range parts.Array() {
-			fr := part.Get("functionResponse")
+			fr := translatorcommon.GeminiFunctionResponse(part)
 			if fr.Exists() && strings.TrimSpace(fr.Get("id").String()) == callID {
 				return i, true
 			}
@@ -1018,12 +1018,16 @@ func restoreAntigravityFunctionResponseReplayIdentity(
 			}
 			content.Get("parts").ForEach(
 				func(partKey, part gjson.Result) bool {
-					response := part.Get("functionResponse")
+					response := translatorcommon.GeminiFunctionResponse(part)
 					if !response.Exists() || strings.TrimSpace(response.Get("id").String()) != currentID {
 						return true
 					}
+					field := "functionResponse"
+					if !part.Get(field).IsObject() {
+						field = "function_response"
+					}
 					responsePath := fmt.Sprintf(
-						"request.contents.%d.parts.%d.functionResponse", contentKey.Int(), partKey.Int(),
+						"request.contents.%d.parts.%d.%s", contentKey.Int(), partKey.Int(), field,
 					)
 					out, _ = sjson.SetBytes(out, responsePath+".id", nativeID)
 					out, _ = sjson.SetBytes(out, responsePath+".name", nativeName)
@@ -1059,7 +1063,7 @@ func antigravityFunctionCallPartLocation(
 			continue
 		}
 		for pi, part := range parts.Array() {
-			fc := part.Get("functionCall")
+			fc := translatorcommon.GeminiFunctionCall(part)
 			if fc.Exists() && strings.TrimSpace(fc.Get("id").String()) == callID {
 				return ci, pi, true
 			}
@@ -1101,7 +1105,11 @@ func antigravityFunctionCallProvenanceLocation(
 	if !found {
 		return -1, -1, false
 	}
-	functionCall := gjson.GetBytes(payload, fmt.Sprintf("request.contents.%d.parts.%d.functionCall", ci, pi))
+	functionCall := translatorcommon.GeminiFunctionCall(
+		gjson.GetBytes(
+			payload, fmt.Sprintf("request.contents.%d.parts.%d", ci, pi),
+		),
+	)
 	if !antigravityFunctionCallMatchesReplayItem(functionCall, itemResult, toolSchemas) {
 		return -1, -1, false
 	}
@@ -1177,7 +1185,7 @@ func appendAntigravityFunctionCallToModelContent(
 		hasFunctionCall := false
 		gjson.GetBytes(payload, contentPath+".parts").ForEach(
 			func(_, existingPart gjson.Result) bool {
-				hasFunctionCall = existingPart.Get("functionCall").Exists()
+				hasFunctionCall = translatorcommon.GeminiFunctionCall(existingPart).Exists()
 				return !hasFunctionCall
 			},
 		)
@@ -1212,22 +1220,44 @@ func antigravityRemoveThoughtSignatureFromOtherParts(
 		if partPath == keepPartPath || antigravityNativePartThoughtSignature(part) != signature {
 			continue
 		}
-		for _, field := range []string{
-			"thoughtSignature", "thought_signature", "extra_content.google.thought_signature",
-		} {
-			out, _ = sjson.DeleteBytes(out, partPath+"."+field)
-		}
+		out = antigravityRemovePartSignatures(out, partPath)
 	}
 	return out
 }
 
+func antigravityRemovePartSignatures(payload []byte, partPath string) []byte {
+	prefix := partPath
+	if prefix != "" {
+		prefix += "."
+	}
+	for _, field := range []string{
+		"thoughtSignature", "thought_signature", "extra_content.google.thoughtSignature",
+		"extra_content.google.thought_signature",
+	} {
+		path := prefix + field
+		for gjson.GetBytes(payload, path).Exists() {
+			updated, err := sjson.DeleteBytes(payload, path)
+			if err != nil || bytes.Equal(updated, payload) {
+				break
+			}
+			payload = updated
+		}
+	}
+	for _, shell := range []string{"extra_content.google", "extra_content"} {
+		if node := gjson.GetBytes(payload, prefix+shell); node.IsObject() && len(node.Map()) == 0 {
+			payload, _ = sjson.DeleteBytes(payload, prefix+shell)
+		}
+	}
+	return payload
+}
+
 func antigravityHasNativeThoughtSignature(signature string) bool {
 	signature = strings.TrimSpace(signature)
-	return signature != "" && signature != "skip_thought_signature_validator"
+	return signature != "" && !internalsignature.IsGeminiBypass(signature)
 }
 
 func antigravityReplayPartFingerprint(part gjson.Result) (kind, fingerprint string) {
-	if part.Get("functionCall").Exists() || part.Get("functionResponse").Exists() {
+	if translatorcommon.GeminiFunctionCall(part).Exists() || translatorcommon.GeminiFunctionResponse(part).Exists() {
 		return "", ""
 	}
 	text := part.Get("text")
@@ -1304,7 +1334,7 @@ func newAntigravityReplayRequestIndex(payload []byte) *antigravityReplayRequestI
 			}
 			index.contents[contentIndex] = indexedContent
 			for partIndex, part := range indexedContent.parts {
-				if functionCall := part.Get("functionCall"); functionCall.Exists() {
+				if functionCall := translatorcommon.GeminiFunctionCall(part); functionCall.Exists() {
 					callID := strings.TrimSpace(functionCall.Get("id").String())
 					if callID != "" {
 						index.functionCallCountsByID[callID]++
@@ -1318,7 +1348,7 @@ func newAntigravityReplayRequestIndex(payload []byte) *antigravityReplayRequestI
 						}
 					}
 				}
-				if functionResponse := part.Get("functionResponse"); functionResponse.Exists() {
+				if functionResponse := translatorcommon.GeminiFunctionResponse(part); functionResponse.Exists() {
 					callID := strings.TrimSpace(functionResponse.Get("id").String())
 					if _, exists := index.functionResponseContentByID[callID]; callID != "" && !exists {
 						index.functionResponseContentByID[callID] = contentIndex
@@ -1391,7 +1421,7 @@ func (i *antigravityReplayRequestIndex) pendingModelContentIndex() (contentIndex
 	last := i.contents[lastIndex]
 	if strings.EqualFold(strings.TrimSpace(last.content.Get("role").String()), "model") {
 		for _, part := range last.parts {
-			if part.Get("functionResponse").Exists() {
+			if translatorcommon.GeminiFunctionResponse(part).Exists() {
 				return len(i.contents), 0
 			}
 		}
@@ -1479,7 +1509,7 @@ func (i *antigravityReplayRequestIndex) hasThoughtSignatureAt(itemResult gjson.R
 		return false
 	}
 	return antigravityHasNativeThoughtSignature(
-		i.contents[contentIndex].parts[partIndex].Get("thoughtSignature").String(),
+		antigravityNativePartThoughtSignature(i.contents[contentIndex].parts[partIndex]),
 	)
 }
 
@@ -1517,7 +1547,7 @@ func (i *antigravityReplayRequestIndex) functionCallPartLocationForReplayWithSch
 			}
 			found = false
 			for pi, part := range i.contents[ci].parts {
-				functionCall := part.Get("functionCall")
+				functionCall := translatorcommon.GeminiFunctionCall(part)
 				if strings.TrimSpace(functionCall.Get("id").String()) != candidateID {
 					continue
 				}
@@ -1549,7 +1579,7 @@ func (i *antigravityReplayRequestIndex) functionCallPartLocationForReplayWithSch
 		wantedOccurrence := int(targetOccurrence.Int())
 		occurrence := 0
 		for partIndex, part := range i.contents[cachedContentIndex].parts {
-			functionCall := part.Get("functionCall")
+			functionCall := translatorcommon.GeminiFunctionCall(part)
 			functionCallID := functionCall.Get("id").String()
 			mismatchedOpaqueID := util.IsGeminiClaudeToolUseID(functionCallID) && functionCallID != stableID
 			if !functionCall.Exists() || mismatchedOpaqueID ||
@@ -1575,7 +1605,7 @@ func (i *antigravityReplayRequestIndex) functionCallPartLocationForReplayWithSch
 			continue
 		}
 		for partIndex, part := range content.parts {
-			functionCall := part.Get("functionCall")
+			functionCall := translatorcommon.GeminiFunctionCall(part)
 			functionCallID := functionCall.Get("id").String()
 			mismatchedOpaqueID := util.IsGeminiClaudeToolUseID(functionCallID) && functionCallID != stableID
 			if !functionCall.Exists() || mismatchedOpaqueID {
@@ -1698,11 +1728,7 @@ func (f *antigravityReplayContextFingerprints) at(beforeContentIndex int) string
 			}]; ok {
 				normalized = replacement
 			}
-			for _, signaturePath := range []string{
-				"thoughtSignature", "thought_signature", "extra_content.google.thought_signature",
-			} {
-				normalized, _ = sjson.DeleteBytes(normalized, signaturePath)
-			}
+			normalized = antigravityRemovePartSignatures(normalized, "")
 			f.write(antigravityCanonicalReplayJSON(normalized))
 			f.writeByte(0)
 		}
@@ -1740,11 +1766,7 @@ func antigravityReplayContextFingerprint(payload []byte, beforeContentIndex int)
 		parts.ForEach(
 			func(_, part gjson.Result) bool {
 				normalized := []byte(part.Raw)
-				for _, signaturePath := range []string{
-					"thoughtSignature", "thought_signature", "extra_content.google.thought_signature",
-				} {
-					normalized, _ = sjson.DeleteBytes(normalized, signaturePath)
-				}
+				normalized = antigravityRemovePartSignatures(normalized, "")
 				builder.Write(antigravityCanonicalReplayJSON(normalized))
 				builder.WriteByte('\x00')
 				return true
@@ -1918,26 +1940,26 @@ func degradeAntigravityClaudeToolProvenanceIDs(payload []byte) ([]byte, int) {
 		}
 		seenFunctionCallInTurn := false
 		for _, part := range parts.Array() {
-			if functionCall := part.Get("functionCall"); functionCall.Exists() {
+			if functionCall := translatorcommon.GeminiFunctionCall(part); functionCall.Exists() {
 				isFirstFunctionCall := !seenFunctionCallInTurn
 				seenFunctionCallInTurn = true
 				id := strings.TrimSpace(functionCall.Get("id").String())
 				if !util.IsGeminiClaudeToolUseID(id) {
 					continue
 				}
+				field := "functionCall"
+				if !part.Get(field).IsObject() {
+					field = "function_call"
+				}
 				updatedPart, errSet := sjson.SetBytes(
-					[]byte(part.Raw), "functionCall.id", antigravitySyntheticToolCallID(id),
+					[]byte(part.Raw), field+".id", antigravitySyntheticToolCallID(id),
 				)
 				if errSet != nil {
 					return payload, 0
 				}
 				signature := antigravityNativePartThoughtSignature(part)
 				if !isFirstFunctionCall || !antigravityHasNativeThoughtSignature(signature) {
-					for _, field := range []string{
-						"thoughtSignature", "thought_signature", "extra_content.google.thought_signature",
-					} {
-						updatedPart, _ = sjson.DeleteBytes(updatedPart, field)
-					}
+					updatedPart = antigravityRemovePartSignatures(updatedPart, "")
 					if isFirstFunctionCall {
 						updatedPart, errSet = sjson.SetBytes(
 							updatedPart,
@@ -1959,13 +1981,17 @@ func degradeAntigravityClaudeToolProvenanceIDs(payload []byte) ([]byte, int) {
 				)
 				continue
 			}
-			if functionResponse := part.Get("functionResponse"); functionResponse.Exists() {
+			if functionResponse := translatorcommon.GeminiFunctionResponse(part); functionResponse.Exists() {
 				id := strings.TrimSpace(functionResponse.Get("id").String())
 				if !util.IsGeminiClaudeToolUseID(id) {
 					continue
 				}
+				field := "functionResponse"
+				if !part.Get(field).IsObject() {
+					field = "function_response"
+				}
 				updatedPart, errSet := sjson.SetBytes(
-					[]byte(part.Raw), "functionResponse.id", antigravitySyntheticToolCallID(id),
+					[]byte(part.Raw), field+".id", antigravitySyntheticToolCallID(id),
 				)
 				if errSet != nil {
 					return payload, 0
@@ -2029,7 +2055,7 @@ func antigravityRepairUnsignedFirstFunctionCalls(payload []byte) []byte {
 			continue
 		}
 		for pi, part := range parts.Array() {
-			if !part.Get("functionCall").Exists() {
+			if !translatorcommon.GeminiFunctionCall(part).Exists() {
 				continue
 			}
 			if antigravityNativePartThoughtSignature(part) == "" {
@@ -2203,7 +2229,7 @@ func insertAntigravityReasoningReplayItemsWithSchemas(
 			}
 			ci := int(itemResult.Get("contentIndex").Int())
 			out = antigravityRemoveThoughtSignatureFromOtherParts(out, ci, sig, partPath)
-			updated, err := sjson.SetBytes(out, path, sig)
+			updated, err := sjson.SetBytes(antigravityRemovePartSignatures(out, partPath), path, sig)
 			if err != nil {
 				continue
 			}
@@ -2260,7 +2286,7 @@ func antigravityFunctionResponsesCanRestoreID(payload []byte, currentID, nativeN
 		func(_, content gjson.Result) bool {
 			content.Get("parts").ForEach(
 				func(_, part gjson.Result) bool {
-					response := part.Get("functionResponse")
+					response := translatorcommon.GeminiFunctionResponse(part)
 					if !response.Exists() || strings.TrimSpace(response.Get("id").String()) != currentID {
 						return true
 					}
@@ -2284,7 +2310,7 @@ func restoreAntigravityNativeFunctionCallReplay(
 	allowSignature bool,
 ) ([]byte, bool) {
 	partPath := fmt.Sprintf("request.contents.%d.parts.%d", contentIndex, partIndex)
-	currentCall := gjson.GetBytes(payload, partPath+".functionCall")
+	currentCall := translatorcommon.GeminiFunctionCall(gjson.GetBytes(payload, partPath))
 	if !currentCall.Exists() {
 		return payload, false
 	}
@@ -2304,7 +2330,7 @@ func restoreAntigravityNativeFunctionCallReplay(
 			}
 			callsInContent := 0
 			for _, part := range index.contents[contentIndex].parts {
-				if strings.TrimSpace(part.Get("functionCall.id").String()) == currentID {
+				if strings.TrimSpace(translatorcommon.GeminiFunctionCall(part).Get("id").String()) == currentID {
 					callsInContent++
 				}
 			}
@@ -2314,7 +2340,7 @@ func restoreAntigravityNativeFunctionCallReplay(
 			responseStart = contentIndex
 			for ci := contentIndex + 1; ci < len(index.contents) && responseEnd < 0; ci++ {
 				for _, part := range index.contents[ci].parts {
-					if strings.TrimSpace(part.Get("functionCall.id").String()) == currentID {
+					if strings.TrimSpace(translatorcommon.GeminiFunctionCall(part).Get("id").String()) == currentID {
 						responseEnd = ci
 						break
 					}
@@ -2326,14 +2352,14 @@ func restoreAntigravityNativeFunctionCallReplay(
 	if !restoreIdentity {
 		signature := strings.TrimSpace(itemResult.Get("thoughtSignature").String())
 		if !allowSignature || signature == "" || antigravityHasNativeThoughtSignature(
-			gjson.GetBytes(
-				payload, partPath+".thoughtSignature",
-			).String(),
+			antigravityNativePartThoughtSignature(gjson.GetBytes(payload, partPath)),
 		) {
 			return payload, false
 		}
 		payload = antigravityRemoveThoughtSignatureFromOtherParts(payload, contentIndex, signature, partPath)
-		updated, errSet := sjson.SetBytes(payload, partPath+".thoughtSignature", signature)
+		updated, errSet := sjson.SetBytes(
+			antigravityRemovePartSignatures(payload, partPath), partPath+".thoughtSignature", signature,
+		)
 		return updated, errSet == nil
 	}
 	if currentID != nativeID && !antigravityFunctionResponsesCanRestoreID(payload, currentID, nativeName) {
@@ -2347,11 +2373,16 @@ func restoreAntigravityNativeFunctionCallReplay(
 	if errSet != nil {
 		return payload, false
 	}
-	for _, field := range []string{"thoughtSignature", "thought_signature", "extra_content.google.thought_signature"} {
-		out, _ = sjson.DeleteBytes(out, partPath+"."+field)
+	out, _ = sjson.DeleteBytes(out, partPath+".function_call")
+	signature := antigravityNativePartThoughtSignature(gjson.GetBytes(payload, partPath))
+	if !antigravityHasNativeThoughtSignature(signature) {
+		signature = ""
+		if allowSignature {
+			signature = strings.TrimSpace(itemResult.Get("thoughtSignature").String())
+		}
 	}
-	if signature := strings.TrimSpace(itemResult.Get("thoughtSignature").String()); allowSignature &&
-		signature != "" {
+	out = antigravityRemovePartSignatures(out, partPath)
+	if signature != "" {
 		out = antigravityRemoveThoughtSignatureFromOtherParts(out, contentIndex, signature, partPath)
 		out, _ = sjson.SetBytes(out, partPath+".thoughtSignature", signature)
 	}
@@ -2463,15 +2494,21 @@ func mergeAntigravityFunctionCallPartReplayWithSchemas(
 	}
 
 	pathSig := partPath + ".thoughtSignature"
-	if sig != "" && !antigravityHasNativeThoughtSignature(gjson.GetBytes(out, pathSig).String()) {
+	if sig != "" && !antigravityHasNativeThoughtSignature(
+		antigravityNativePartThoughtSignature(
+			gjson.GetBytes(
+				out, partPath,
+			),
+		),
+	) {
 		out = antigravityRemoveThoughtSignatureFromOtherParts(out, ci, sig, partPath)
-		if updated, err := sjson.SetBytes(out, pathSig, sig); err == nil {
+		if updated, err := sjson.SetBytes(antigravityRemovePartSignatures(out, partPath), pathSig, sig); err == nil {
 			out = updated
 			changed = true
 		}
 	}
 	pathFC := partPath + ".functionCall"
-	if !gjson.GetBytes(out, pathFC).Exists() {
+	if !translatorcommon.GeminiFunctionCall(gjson.GetBytes(out, partPath)).Exists() {
 		fc := map[string]any{"name": name, "id": callID}
 		if args.Type == gjson.String {
 			fc["args"] = args.String()
@@ -2548,7 +2585,7 @@ func newAntigravityReasoningReplayAccumulator(
 	functionCallOccurrences := make(map[string]int)
 	if contentIndex >= 0 && contentIndex < len(index.contents) {
 		for _, part := range index.contents[contentIndex].parts {
-			if functionCall := part.Get("functionCall"); functionCall.Exists() {
+			if functionCall := translatorcommon.GeminiFunctionCall(part); functionCall.Exists() {
 				key := antigravityFunctionCallKey(
 					functionCall.Get("name").String(), functionCall.Get("args").Raw, "",
 				)
@@ -2600,7 +2637,7 @@ func (i *antigravityReplayRequestIndex) reasoningReplayItemsFromRequest() [][]by
 			if !antigravityHasNativeThoughtSignature(signature) {
 				signature = ""
 			}
-			if functionCall := part.Get("functionCall"); functionCall.Exists() {
+			if functionCall := translatorcommon.GeminiFunctionCall(part); functionCall.Exists() {
 				key := antigravityFunctionCallKey(
 					functionCall.Get("name").String(), functionCall.Get("args").Raw, "",
 				)
@@ -2619,7 +2656,7 @@ func (i *antigravityReplayRequestIndex) reasoningReplayItemsFromRequest() [][]by
 				}
 				continue
 			}
-			if signature == "" {
+			if signature == "" || translatorcommon.GeminiFunctionResponse(part).Exists() {
 				continue
 			}
 			targetPartIndex := partIndex
@@ -2707,14 +2744,13 @@ func (a *antigravityReasoningReplayAccumulator) observeResponsePayload(payload [
 			a.invalidToolArguments = true
 		}
 	}()
-	if finishReason := strings.TrimSpace(
-		gjson.GetBytes(
-			payload, "response.candidates.0.finishReason",
-		).String(),
-	); finishReason != "" {
+	root := gjson.ParseBytes(payload)
+	if translatorcommon.GeminiTerminalFinish(root) != "" {
 		a.terminal = true
 	}
-	parts := gjson.GetBytes(payload, "response.candidates.0.content.parts")
+	parts := translatorcommon.GeminiField(
+		root, gjson.Result.IsArray, "response.candidates", "candidates",
+	).Get("0.content.parts")
 	if !parts.IsArray() {
 		return
 	}
@@ -2726,7 +2762,7 @@ func (a *antigravityReasoningReplayAccumulator) observeResponsePayload(payload [
 			if !antigravityHasNativeThoughtSignature(signature) {
 				signature = ""
 			}
-			if fc := part.Get("functionCall"); fc.Exists() {
+			if fc := translatorcommon.GeminiFunctionCall(part); fc.Exists() {
 				if a.lastResponseKind == "text" || a.lastResponseKind == "thought" {
 					a.flushPendingThoughtSignaturesForKind(a.lastResponseKind)
 				}
@@ -2758,6 +2794,10 @@ func (a *antigravityReasoningReplayAccumulator) observeResponsePayload(payload [
 				return true
 			}
 
+			if translatorcommon.GeminiFunctionResponse(part).Exists() {
+				a.lastResponseKind = ""
+				return true
+			}
 			targetKind := ""
 			if part.Get("thought").Bool() {
 				targetKind = "thought"
@@ -3120,7 +3160,7 @@ func applyAntigravityNativeSignatureReplayIfNeeded(modelName string, payload []b
 
 func antigravityUsesReasoningReplayCache(modelName string) bool {
 	modelName = strings.ToLower(modelName)
-	if strings.Contains(modelName, "claude") {
+	if util.IsClaudeModel(modelName) {
 		return false
 	}
 	return strings.Contains(modelName, "gemini") || strings.Contains(modelName, "flash") || strings.Contains(
@@ -3129,10 +3169,18 @@ func antigravityUsesReasoningReplayCache(modelName string) bool {
 }
 
 func antigravityNativePartThoughtSignature(part gjson.Result) string {
-	for _, path := range []string{"thoughtSignature", "thought_signature", "extra_content.google.thought_signature"} {
-		if signature := strings.TrimSpace(part.Get(path).String()); signature != "" {
-			return signature
+	bypass := ""
+	for _, path := range []string{
+		"thoughtSignature", "thought_signature", "extra_content.google.thoughtSignature",
+		"extra_content.google.thought_signature",
+	} {
+		if value := part.Get(path); value.Type == gjson.String && strings.TrimSpace(value.Str) != "" {
+			signature := strings.TrimSpace(value.Str)
+			if !internalsignature.IsGeminiBypass(signature) {
+				return signature
+			}
+			bypass = signature
 		}
 	}
-	return ""
+	return bypass
 }

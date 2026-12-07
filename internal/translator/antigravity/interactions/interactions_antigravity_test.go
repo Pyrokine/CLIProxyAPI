@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"strings"
 	"testing"
 
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/util"
+	sdktranslator "github.com/Pyrokine/CLIProxyAPI/v6/sdk/translator"
 	"github.com/tidwall/gjson"
 	"google.golang.org/protobuf/encoding/protowire"
 )
@@ -327,4 +329,72 @@ func antigravityClaudeSignatureForTest() string {
 	payload := protowire.AppendTag(nil, 2, protowire.BytesType)
 	payload = protowire.AppendBytes(payload, container)
 	return base64.StdEncoding.EncodeToString(payload)
+}
+
+func TestAntigravityInteractionsToolArgumentsTypedAliases(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		calls []string
+	}{
+		{
+			"native", []string{
+				`{"name":"lookup","id":"wire-id","partialArgs":null,"partial_args":[{"json_path":"$.q","string_value":"start-","will_continue":true}],"willContinue":null,"will_continue":true}`,
+				`{"id":"wire-id","partialArgs":null,"partial_args":[{"json_path":"$.q","string_value":"end"}],"willContinue":null,"will_continue":false}`,
+			},
+		},
+		{
+			"whole",
+			[]string{`{"name":"lookup","id":"wire-id","args":{"q":"start-end"},"partialArgs":null,"partial_args":[],"willContinue":null,"will_continue":false}`},
+		},
+	} {
+		t.Run(
+			tc.name, func(t *testing.T) {
+				var state any
+				var arguments strings.Builder
+				for _, call := range tc.calls {
+					body := []byte(`{"candidates":[{"content":{"parts":[{"functionCall":null,"function_call":` + call + `}]}}]}`)
+					frames := sdktranslator.TranslateStream(
+						t.Context(), sdktranslator.FormatAntigravity, sdktranslator.FormatInteractions, "fixture", nil,
+						nil, body, &state,
+					)
+					if err := sdktranslator.ResponseTranslationError(&state); err != nil {
+						t.Fatal(err)
+					}
+					for _, frame := range frames {
+						_, data, _ := strings.Cut(string(frame), "data: ")
+						arguments.WriteString(gjson.Get(data, "delta.arguments").Str)
+					}
+				}
+				if arguments.String() != `{"q":"start-end"}` {
+					t.Fatalf("arguments=%q", arguments.String())
+				}
+			},
+		)
+	}
+}
+
+func TestAntigravityInteractionsTerminalAliasesAndStatus(t *testing.T) {
+	for _, tc := range []struct{ reason, call, status string }{
+		{
+			"STOP", `{"functionCall":null,"function_call":{"name":"lookup","args":{"n":9007199254740993}}}`,
+			"requires_action",
+		},
+		{"MAX_TOKENS", `{"functionCall":{"name":"lookup","args":{}}}`, "incomplete"},
+		{"IMAGE_PROHIBITED_CONTENT", `{"functionCall":{"name":"lookup","args":{}}}`, "failed"},
+		{"STOP", `{"functionCall":{"args":{"n":1}}}`, "completed"},
+	} {
+		body := []byte(`{"response":{"response_id":"upstream-owned","candidates":[{"content":{"parts":[` + tc.call + `]}},{"finish_reason":"` + tc.reason + `"}],"usage_metadata":{"prompt_token_count":3,"candidates_token_count":2,"total_token_count":5}}}`)
+		out := convertAntigravityResponseToInteractionsNonStream(t.Context(), "fixture", nil, nil, body, nil)
+		if gjson.GetBytes(out, "id").Str != "upstream-owned" || gjson.GetBytes(out, "status").Str != tc.status {
+			t.Fatalf("nonstream: %s", out)
+		}
+		var state any
+		frames := convertAntigravityResponseToInteractions(t.Context(), "fixture", nil, nil, body, &state)
+		stream := bytes.Join(frames, nil)
+		if !bytes.Contains(stream, []byte(`"id":"upstream-owned"`)) || !bytes.Contains(
+			stream, []byte(`"status":"`+tc.status+`"`),
+		) {
+			t.Fatalf("stream: %s", stream)
+		}
+	}
 }

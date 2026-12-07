@@ -8,6 +8,7 @@ import (
 
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/runtime/executor/helps"
 	internalsignature "github.com/Pyrokine/CLIProxyAPI/v6/internal/signature"
+	"github.com/Pyrokine/CLIProxyAPI/v6/internal/translator/common"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/util"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
@@ -22,14 +23,14 @@ func sanitizeAntigravityGeminiRequestSignatures(modelName string, payload []byte
 }
 
 func ensureAntigravityGeminiLeadingUserContent(modelName string, payload []byte) []byte {
-	if strings.Contains(strings.ToLower(modelName), "claude") {
+	if util.IsClaudeModel(modelName) {
 		return payload
 	}
 	return helps.EnsureGeminiLeadingUserContent(payload, "request.contents")
 }
 
 func ensureAntigravityGeminiTrailingUserContent(modelName string, payload []byte) []byte {
-	if strings.Contains(strings.ToLower(modelName), "claude") {
+	if util.IsClaudeModel(modelName) {
 		return payload
 	}
 	payload = helps.DropGeminiTrailingThoughtOnlyContent(payload, "request.contents")
@@ -81,18 +82,18 @@ func normalizeAntigravityGeminiFunctionResponseRoles(rawJSON []byte) []byte {
 				func(_, part gjson.Result) bool {
 					partCount++
 					switch {
-					case part.Get("functionCall").Exists():
+					case common.GeminiFunctionCall(part).Exists():
 						calls = append(
 							calls, functionRef{
-								id:   part.Get("functionCall.id").String(),
-								name: part.Get("functionCall.name").String(),
+								id:   common.GeminiFunctionCall(part).Get("id").String(),
+								name: common.GeminiFunctionCall(part).Get("name").String(),
 							},
 						)
-					case part.Get("functionResponse").Exists():
+					case common.GeminiFunctionResponse(part).Exists():
 						responses = append(
 							responses, functionRef{
-								id:   part.Get("functionResponse.id").String(),
-								name: part.Get("functionResponse.name").String(),
+								id:   common.GeminiFunctionResponse(part).Get("id").String(),
+								name: common.GeminiFunctionResponse(part).Get("name").String(),
 							},
 						)
 						responseParts = append(responseParts, json.RawMessage(part.Raw))
@@ -254,7 +255,7 @@ func repairAntigravityGeminiFunctionResponseNames(rawJSON []byte) []byte {
 			}
 			parts.ForEach(
 				func(partIndex, part gjson.Result) bool {
-					if call := part.Get("functionCall"); call.Exists() {
+					if call := common.GeminiFunctionCall(part); call.Exists() {
 						id := strings.TrimSpace(call.Get("id").String())
 						name := strings.TrimSpace(call.Get("name").String())
 						if id != "" {
@@ -264,7 +265,7 @@ func repairAntigravityGeminiFunctionResponseNames(rawJSON []byte) []byte {
 							}
 						}
 					}
-					response := part.Get("functionResponse")
+					response := common.GeminiFunctionResponse(part)
 					if !response.Exists() {
 						return true
 					}
@@ -277,7 +278,11 @@ func repairAntigravityGeminiFunctionResponseNames(rawJSON []byte) []byte {
 					if !ok {
 						return true
 					}
-					updatedPart, errSet := sjson.SetBytes([]byte(part.Raw), "functionResponse.name", realName)
+					field := "functionResponse"
+					if !part.Get(field).IsObject() {
+						field = "function_response"
+					}
+					updatedPart, errSet := sjson.SetBytes([]byte(part.Raw), field+".name", realName)
 					if errSet != nil {
 						return true
 					}

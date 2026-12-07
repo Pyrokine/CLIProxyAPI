@@ -64,6 +64,7 @@ func convertAntigravityResponseToOpenAI(
 	rawJSON []byte,
 	param *any,
 ) [][]byte {
+	rawJSON = bytes.TrimSpace(bytes.TrimPrefix(bytes.TrimSpace(rawJSON), []byte("data:")))
 	if *param == nil {
 		*param = &convertCliResponseToOpenAIChatParams{
 			UnixTimestamp:    0,
@@ -81,7 +82,7 @@ func convertAntigravityResponseToOpenAI(
 		return nil
 	}
 	if bytes.Equal(bytes.TrimSpace(bytes.TrimPrefix(rawJSON, []byte("data:"))), []byte("[DONE]")) {
-		if len(params.LastChunk) == 0 {
+		if len(params.LastChunk) == 0 || params.UpstreamFinishReason == "" {
 			return nil
 		}
 		terminal := append([]byte(nil), params.LastChunk...)
@@ -102,18 +103,20 @@ func convertAntigravityResponseToOpenAI(
 	template = translatorcommon.SetWrappedGeminiChatIdentity(template, rawJSON, &params.UnixTimestamp)
 
 	// Cache the finish reason - do NOT set it in output yet (will be set on final chunk)
-	if reason := gjson.GetBytes(rawJSON, "response.candidates.0.finishReason"); reason.Type == gjson.String {
-		if value := strings.TrimSpace(reason.Str); value != "" {
-			params.UpstreamFinishReason = strings.ToUpper(value)
-		}
+	if reason := translatorcommon.GeminiTerminalFinish(gjson.ParseBytes(rawJSON)); reason != "" {
+		params.UpstreamFinishReason = strings.Clone(reason)
 	}
 
 	// Extract and set usage metadata (token counts).
-	usageResult := gjson.GetBytes(rawJSON, "response.usageMetadata")
+	responseRoot := gjson.GetBytes(rawJSON, "response")
+	usageResult := translatorcommon.GeminiField(responseRoot, gjson.Result.IsObject, "usageMetadata", "usage_metadata")
 	filteredUsage := !usageResult.IsObject()
 	if filteredUsage {
-		usageResult = gjson.GetBytes(rawJSON, "response.cpaUsageMetadata")
+		usageResult = translatorcommon.GeminiField(
+			responseRoot, gjson.Result.IsObject, "cpaUsageMetadata", "cpa_usage_metadata",
+		)
 	}
+	usageResult = translatorcommon.NormalizeGeminiUsage(usageResult)
 	if usageResult.Exists() {
 		cachedTokenCount := usageResult.Get("cachedContentTokenCount").Int()
 		template, _ = sjson.SetBytes(
@@ -155,15 +158,14 @@ func convertAntigravityResponseToOpenAI(
 			if !partTextResult.Exists() {
 				partTextResult = partResult.Get("audioTranscription.text")
 			}
-			functionCallResult := partResult.Get("functionCall")
+			functionCallResult := translatorcommon.GeminiFunctionCall(partResult)
 			thoughtSignatureResult := partResult.Get("thoughtSignature")
 			if !thoughtSignatureResult.Exists() {
 				thoughtSignatureResult = partResult.Get("thought_signature")
 			}
-			inlineDataResult := partResult.Get("inlineData")
-			if !inlineDataResult.Exists() {
-				inlineDataResult = partResult.Get("inline_data")
-			}
+			inlineDataResult := translatorcommon.GeminiField(
+				partResult, gjson.Result.IsObject, "inlineData", "inline_data",
+			)
 
 			hasThoughtSignature := thoughtSignatureResult.Exists() && thoughtSignatureResult.String() != ""
 			hasContentPayload := partTextResult.Exists() || functionCallResult.Exists() ||
@@ -235,9 +237,6 @@ func convertAntigravityResponseToOpenAI(
 
 func finishAntigravityOpenAIChunk(template []byte, params *convertCliResponseToOpenAIChatParams) []byte {
 	finishReason := geminichat.GeminiChatFinishReason(params.UpstreamFinishReason, params.SawToolCall)
-	if params.SawToolCall && finishReason == "length" {
-		finishReason = "tool_calls"
-	}
 	template, _ = sjson.SetRawBytes(template, "choices.0.delta", []byte(`{}`))
 	template, _ = sjson.SetBytes(template, "choices.0.finish_reason", finishReason)
 	if params.UpstreamFinishReason != "" {
@@ -295,9 +294,15 @@ func convertAntigravityResponseToOpenAINonStream(
 func restoreAntigravityOpenAIFunctionNames(rawJSON, originalRequestRawJSON []byte) []byte {
 	nameMap := util.DisambiguatedToolNameMap(originalRequestRawJSON)
 	for candidateIndex, candidate := range gjson.GetBytes(rawJSON, "candidates").Array() {
-		for partIndex, part := range candidate.Get("content.parts").Array() {
-			for _, field := range []string{"functionCall", "functionResponse"} {
-				nameResult := part.Get(field + ".name")
+		for partIndex, part := range translatorcommon.GeminiField(
+			candidate, gjson.Result.IsArray, "content.parts",
+		).Array() {
+			for _, field := range []string{"functionCall", "function_call", "functionResponse", "function_response"} {
+				tool := part.Get(field)
+				if !tool.IsObject() {
+					continue
+				}
+				nameResult := tool.Get("name")
 				name := nameResult.String()
 				if name == "" {
 					continue

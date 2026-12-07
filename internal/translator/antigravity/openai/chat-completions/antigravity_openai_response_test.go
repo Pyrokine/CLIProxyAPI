@@ -182,7 +182,7 @@ func TestFinishReasonMaxTokens(t *testing.T) {
 	}
 }
 
-func TestToolCallTakesPriorityOverMaxTokens(t *testing.T) {
+func TestMaxTokensPreservesLengthAfterToolCall(t *testing.T) {
 	ctx := context.Background()
 	var param any
 
@@ -192,15 +192,15 @@ func TestToolCallTakesPriorityOverMaxTokens(t *testing.T) {
 	)
 	convertAntigravityResponseToOpenAI(ctx, "model", nil, nil, chunk1, &param)
 
-	// Chunk 2: Final chunk with MAX_TOKENS (but we had a tool call, so tool_calls should win)
+	// MAX_TOKENS remains length even when the response contains a tool call.
 	chunk2 := []byte((`{"response":{"candidates":[{"finishReason":"MAX_TOKENS"}],"usageMetadata":{"` +
 		`promptTokenCount":10,"candidatesTokenCount":100,"totalTokenCount":110}}}`))
 	result2 := convertAntigravityResponseToOpenAI(ctx, "model", nil, nil, chunk2, &param)
 
-	// Verify finish_reason is "tool_calls" (takes priority over max_tokens)
+	// Preserve the upstream incomplete outcome.
 	fr := gjson.GetBytes(result2[0], "choices.0.finish_reason").String()
-	if fr != "tool_calls" {
-		t.Errorf("Expected finish_reason 'tool_calls', got: %s", fr)
+	if fr != "length" {
+		t.Errorf("Expected finish_reason 'length', got: %s", fr)
 	}
 }
 
@@ -265,19 +265,46 @@ func TestConvertAntigravityResponseToOpenAINonStreamRestoresDisambiguatedName(t 
 		{"type":"function","function":{"name":"` + first + `"}},
 		{"type":"function","function":{"name":"` + second + `"}}
 	]}`)
-	mapped := util.SanitizedFunctionNameMap(original)[second]
-	responseJSON := []byte(
-		`{"response":{"candidates":[{"content":{"parts":[{"functionCall":{"name":"` +
-			mapped + `","id":"wire-id","args":{}}}]}}]}}`,
-	)
-	output := sdktranslator.TranslateNonStream(
-		t.Context(), sdktranslator.FormatAntigravity, sdktranslator.FormatOpenAI, "gemini-3-flash", original, nil,
-		responseJSON, nil,
-	)
-	call := gjson.GetBytes(output, "choices.0.message.tool_calls.0")
-	if call.Get("id").String() != "wire-id" || call.Get("function.name").String() != second ||
-		call.Get("function.arguments").String() != `{}` {
-		t.Fatalf("tool identity changed during name restoration: %s", output)
+	mappedNames := util.SanitizedFunctionNameMap(original)
+	mapped := mappedNames[second]
+	if mapped == "" || mapped == second {
+		t.Fatalf("expected a mapped tool name, got %q", mapped)
+	}
+	for _, tc := range []struct {
+		name, prefix, want string
+	}{
+		{"camel", `"functionCall":`, second},
+		{"snake", `"function_call":`, second},
+		{"null-canonical", `"functionCall":null,"function_call":`, second},
+		{"wrong-canonical-type", `"functionCall":[],"function_call":`, second},
+		{
+			"canonical-priority",
+			`"functionCall":{"name":"` + mappedNames[first] + `","id":"wire-id","args":{}},"function_call":`, first,
+		},
+	} {
+		t.Run(
+			tc.name, func(t *testing.T) {
+				responseJSON := []byte(`{"response":{"candidates":[{"content":{"parts":[{` + tc.prefix + `{"name":"` + mapped + `","id":"wire-id","args":{}}}]}}]}}`)
+				output := sdktranslator.TranslateNonStream(
+					t.Context(), sdktranslator.FormatAntigravity, sdktranslator.FormatOpenAI, "gemini-3-flash",
+					original, nil, responseJSON, nil,
+				)
+				call := gjson.GetBytes(output, "choices.0.message.tool_calls.0")
+				if call.Get("id").String() != "wire-id" || call.Get("function.name").String() != tc.want || call.Get("function.arguments").String() != `{}` {
+					t.Fatalf("tool identity changed during name restoration: %s", output)
+				}
+				var state any
+				frames := sdktranslator.TranslateStream(
+					t.Context(), sdktranslator.FormatAntigravity, sdktranslator.FormatOpenAI, "gemini-3-flash",
+					original, nil, responseJSON, &state,
+				)
+				if len(frames) == 0 || gjson.GetBytes(
+					frames[0], "choices.0.delta.tool_calls.0.function.name",
+				).Str != tc.want {
+					t.Fatalf("stream tool name changed: %q", frames)
+				}
+			},
+		)
 	}
 }
 

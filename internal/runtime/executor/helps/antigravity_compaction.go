@@ -381,7 +381,7 @@ func ExtractAntigravitySummaryText(respPayload []byte) (string, error) {
 
 	// 2. Antigravity Gemini format: response.candidates.0.content.parts or candidates.0.content.parts
 	candidates := gjson.GetBytes(respPayload, "response.candidates")
-	if !candidates.Exists() {
+	if !candidates.IsArray() {
 		candidates = gjson.GetBytes(respPayload, "candidates")
 	}
 	if candidates.IsArray() && len(candidates.Array()) > 0 {

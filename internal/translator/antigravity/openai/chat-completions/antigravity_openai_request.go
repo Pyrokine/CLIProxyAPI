@@ -248,7 +248,11 @@ func convertOpenAIRequestToAntigravityChecked(
 				}
 			} else if role == "assistant" {
 				hasEncounteredConversation = true
-				node, p := translatorcommon.GeminiChatModelContent(m.Get("reasoning_content"))
+				reasoning := m.Get("reasoning_content")
+				if modelProvider == sigcompat.ProviderClaude {
+					reasoning = gjson.Result{}
+				}
+				node, p := translatorcommon.GeminiChatModelContent(reasoning)
 				if content.Type == gjson.String && content.String() != "" {
 					node, _ = sjson.SetBytes(node, "parts.-1.text", content.String())
 					p++

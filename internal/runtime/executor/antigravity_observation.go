@@ -8,28 +8,15 @@ import (
 	"net/url"
 	"strings"
 
+	"github.com/Pyrokine/CLIProxyAPI/v6/internal/auth/antigravity"
 	cliproxyauth "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/executor"
-	"github.com/tidwall/gjson"
 )
 
 // Only documented account-action reasons promote a 403 to a credential-wide result.
 func antigravityAccountDenial(body []byte) string {
-	if !gjson.ValidBytes(body) {
-		return ""
-	}
-	details := gjson.GetBytes(body, "error.details")
-	if !details.IsArray() {
-		return ""
-	}
-	for _, detail := range details.Array() {
-		if !detail.IsObject() || detail.Get("@type").Str != "type.googleapis.com/google.rpc.ErrorInfo" {
-			continue
-		}
-		switch reason := detail.Get("reason").Str; reason {
-		case "VALIDATION_REQUIRED", "TOS_VIOLATION":
-			return reason
-		}
+	if reason, trusted := antigravity.AccountActionReason(body); trusted {
+		return reason
 	}
 	return ""
 }
@@ -53,7 +40,10 @@ func (e antigravityDeniedError) ExecutionDisposition() cliproxyexecutor.Executio
 
 func antigravityVisibleErrorBody(status int, body []byte) []byte {
 	if status == http.StatusForbidden {
-		if reason := antigravityAccountDenial(body); reason != "" {
+		if incompleteGoogleRPC(body) {
+			return []byte(`{"error":{"code":403,"message":"Antigravity returned an incomplete HTTP 403 response"}}`)
+		}
+		if reason, _ := antigravity.AccountActionReason(body); reason != "" {
 			return []byte(
 				`{"error":{"code":403,"status":"PERMISSION_DENIED","message":"Antigravity account action required: ` +
 					reason + `","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"` +
@@ -92,7 +82,7 @@ func antigravityNativeTOSRequest(req *http.Request) bool {
 	}
 	switch req.URL.EscapedPath() {
 	case antigravityGeneratePath, antigravityStreamPath, antigravityCountTokensPath, antigravityLoadCodeAssistPath,
-		antigravityModelsPath, "/v1internal:retrieveUserQuota", "/v1internal:retrieveUserQuotaSummary":
+		antigravityModelsPath, "/v1internal:onboardUser", "/v1internal:retrieveUserQuota", "/v1internal:retrieveUserQuotaSummary":
 		return true
 	default:
 		return false
@@ -166,24 +156,25 @@ func ObserveAntigravityTOSResponse(
 
 // observeAntigravityDirectDenial keeps the SDK's raw HTTP response contract, including unrelated 403 bodies.
 func observeAntigravityDirectDenial(
-	ctx context.Context,
 	auth *cliproxyauth.Auth,
 	req *http.Request,
 	resp *http.Response,
 	generation uint64,
-) {
+) error {
 	if resp.Body == nil || !isAntigravityTOSResponseTarget(auth, req, resp) {
-		return
+		return nil
 	}
 	original := resp.Body
 	body, readErr := io.ReadAll(io.LimitReader(original, maxAntigravityTOSProbeBytes+1))
-	if readErr == nil {
-		if visible, denied := ObserveAntigravityTOSResponse(ctx, auth, req, resp, body, generation); denied {
+	if readErr == nil && len(body) <= maxAntigravityTOSProbeBytes {
+		if denied := antigravityTerminalTOSError(auth, req, resp, body, generation); denied != nil {
 			_ = original.Close()
+			visible := antigravityVisibleErrorBody(resp.StatusCode, body)
 			resp.Body = io.NopCloser(bytes.NewReader(visible))
 			resp.ContentLength = int64(len(visible))
 			resp.Header.Del("Content-Length")
-			return
+			CloseAntigravityAuthIdleTransports(auth)
+			return denied
 		}
 	}
 	var remaining io.Reader = original
@@ -194,6 +185,7 @@ func observeAntigravityDirectDenial(
 		io.Reader
 		io.Closer
 	}{io.MultiReader(bytes.NewReader(body), remaining), original}
+	return nil
 }
 
 type antigravityReadError struct{ err error }
