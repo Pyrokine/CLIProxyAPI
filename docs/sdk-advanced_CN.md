@@ -202,6 +202,17 @@ Responses 流从已接纳的 `response.output_item.done` 事件重建缺失或�
 ，已有的非空输出保持优先；流开始后发生内部失败时，普通客户端和 Codex 客户端收到通用 `Bad Gateway`
 事件，请求错误保留脱敏后的具体信息，WebSocket 在关闭连接前使用相同的错误反馈规则
 
+### 客户端上下文提示
+
+Claude Code 选择模型时保留 `[1m]` 标签，并使用带标签的完整名称匹配显式 payload 规则，例如
+`gpt-6.2-sol[1m](high)`；向原生 Codex 发送请求时使用上游基础模型 ID
+
+默认 Codex OAuth 通道接受当前套餐目录中已知模型的客户端提示，模型需有正值上下文元数据，使用原始目录能力且未配置显式最大上下文覆盖、自定义或兼容标记、Home 选定模型绑定
+原生 Claude、API key 通道、自定义端点、显式最大上下文设置和 Home 选定能力继续执行数值型 1M 校验；最终 payload 改写模型时，按所选凭据重新校验目标
+
+目录窗口数值保持原值，所选窗口低于 1000000 Token 时，CPA 在日志中提示继续使用供应商公布的上下文上限
+请求预算按供应商实际窗口安排，上游上下文错误沿既有错误路径返回，提交的输入内容保持完整
+
 ## Home 凭据请求与订阅
 
 `RPopAuth` 和 `RPopAuthWithPolicy` 保留原有的 `count`，省略 `retry_round`；`RPopAuthWithConstraints` 每次请求一个凭据，并显式发送从

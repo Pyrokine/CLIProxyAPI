@@ -3035,6 +3035,12 @@ func supportsContext1M(modelName string, providers []string) bool {
 }
 
 func requiresContext1MCapabilityValidation(providers []string) bool {
+	for _, provider := range providers {
+		if strings.EqualFold(strings.TrimSpace(provider), "codex") {
+			// Codex client context hints are checked against the selected credential and final model.
+			return false
+		}
+	}
 	return len(providers) > 0
 }
 

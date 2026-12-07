@@ -13,8 +13,10 @@ func TestRequiresContext1MCapabilityValidation_RequiresKnownProvider(t *testing.
 	if !requiresContext1MCapabilityValidation([]string{"openai"}) {
 		t.Fatal("expected openai provider to require [1m] capability validation")
 	}
-	if requiresContext1MCapabilityValidation(nil) {
-		t.Fatal("expected empty providers to skip [1m] capability validation")
+	for _, providers := range [][]string{nil, {"codex"}, {"claude", " CODEX "}} {
+		if requiresContext1MCapabilityValidation(providers) {
+			t.Fatalf("expected %v to defer [1m] validation to credential selection", providers)
+		}
 	}
 }
 

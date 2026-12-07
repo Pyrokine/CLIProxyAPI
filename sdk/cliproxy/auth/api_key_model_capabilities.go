@@ -241,7 +241,12 @@ func (m *Manager) configuredPoolModelInfo(auth *Auth, routeModel, upstreamModel 
 
 func (m *Manager) executionModelSupportsContext1M(auth *Auth, routeModel, upstreamModel string) bool {
 	if info, configured := m.configuredPoolModelInfo(auth, routeModel, upstreamModel); configured {
-		return ModelSupportsContext1M(info)
+		return modelAcceptsContext1MTag(auth, info)
+	}
+	if thinking.HasContext1MTag(routeModel) {
+		if info := authModelInfo(auth, routeModel); configuredModelMatchesUpstream(info, upstreamModel) {
+			return modelAcceptsContext1MTag(auth, info)
+		}
 	}
 	return authSupportsContext1MModel(auth, upstreamModel)
 }
@@ -252,7 +257,7 @@ func (m *Manager) attachExecutionModelInfo(
 	routeModel string,
 ) (cliproxyexecutor.Request, error) {
 	if info, configured := m.configuredPoolModelInfo(auth, routeModel, req.Model); configured {
-		if thinking.HasContext1MTag(routeModel) && !ModelSupportsContext1M(info) {
+		if thinking.HasContext1MTag(routeModel) && !modelAcceptsContext1MTag(auth, info) {
 			return req, context1MModelSupportError(routeModel)
 		}
 		return attachResolvedModelInfo(req, resolvedAPIKeyModelInfoMetadataKey, info), nil
@@ -268,7 +273,7 @@ func attachResolvedAPIKeyModelInfo(
 ) (cliproxyexecutor.Request, error) {
 	if thinking.HasContext1MTag(routeModel) {
 		modelInfo := authModelInfo(auth, routeModel)
-		if !ModelSupportsContext1M(modelInfo) {
+		if !modelAcceptsContext1MTag(auth, modelInfo) {
 			return req, context1MModelSupportError(routeModel)
 		}
 		if configuredAPIKeyModelAuth(auth) {
@@ -281,8 +286,8 @@ func attachResolvedAPIKeyModelInfo(
 		if auth != nil && auth.AuthKind() == AuthKindOAuth && strings.EqualFold(
 			strings.TrimSpace(auth.Provider), "codex",
 		) {
-			resolved, ok := lookupCodexOAuthModelInfo(auth, upstreamModel)
-			if !ok || !ModelSupportsContext1M(resolved) {
+			resolved, ok := lookupCodexOAuthModelInfo(auth, upstreamModel, modelInfo)
+			if !ok || !modelAcceptsContext1MTag(auth, resolved) {
 				return req, context1MModelSupportError(routeModel)
 			}
 			return attachResolvedModelInfo(req, resolvedCodexOAuthModelInfoMetadataKey, resolved), nil
@@ -292,7 +297,7 @@ func attachResolvedAPIKeyModelInfo(
 		if modelInfo, ok := lookupAPIKeyModelInfo(auth, routeModel, upstreamModel); ok {
 			return attachResolvedModelInfo(req, resolvedAPIKeyModelInfoMetadataKey, modelInfo), nil
 		}
-		if modelInfo, ok := lookupCodexOAuthModelInfo(auth, upstreamModel); ok {
+		if modelInfo, ok := lookupCodexOAuthModelInfo(auth, upstreamModel, authModelInfo(auth, routeModel)); ok {
 			return attachResolvedModelInfo(req, resolvedCodexOAuthModelInfoMetadataKey, modelInfo), nil
 		}
 		if auth.AuthKind() == AuthKindOAuth {
@@ -358,7 +363,7 @@ func BindFinalModelContext(
 	finalModel = strings.TrimSpace(thinking.ParseSuffix(finalModel).ModelName)
 	selected, bound := ResolvedModelInfo(req)
 	if bound && strings.EqualFold(strings.TrimSpace(thinking.ParseSuffix(selected.ID).ModelName), finalModel) {
-		if ModelSupportsContext1M(selected) {
+		if modelAcceptsContext1MTag(auth, selected) {
 			return req, nil
 		}
 		return req, context1MModelSupportError(requestedModel)
@@ -372,7 +377,7 @@ func BindFinalModelContext(
 		return req, context1MModelSupportError(requestedModel)
 	}
 	if auth.AuthKind() == AuthKindOAuth && strings.EqualFold(strings.TrimSpace(auth.Provider), "codex") {
-		if info, ok := lookupCodexOAuthModelInfo(auth, finalModel); ok && ModelSupportsContext1M(info) {
+		if info, ok := lookupCodexOAuthModelInfo(auth, finalModel, nil); ok && modelAcceptsContext1MTag(auth, info) {
 			return attachResolvedModelInfo(req, resolvedCodexOAuthModelInfoMetadataKey, info), nil
 		}
 		return req, context1MModelSupportError(requestedModel)
@@ -392,7 +397,9 @@ func BindFinalModelContext(
 	return req, context1MModelSupportError(requestedModel)
 }
 
-func lookupCodexOAuthModelInfo(auth *Auth, upstreamModel string) (*registry.ModelInfo, bool) {
+func lookupCodexOAuthModelInfo(
+	auth *Auth, upstreamModel string, modelInfo *registry.ModelInfo,
+) (*registry.ModelInfo, bool) {
 	if auth == nil || auth.AuthKind() != AuthKindOAuth || !strings.EqualFold(
 		strings.TrimSpace(auth.Provider), "codex",
 	) {
@@ -402,6 +409,17 @@ func lookupCodexOAuthModelInfo(auth *Auth, upstreamModel string) (*registry.Mode
 	selected := strings.TrimSpace(thinking.ParseSuffix(upstreamModel).ModelName)
 	for _, model := range models {
 		if model != nil && strings.EqualFold(model.ID, selected) {
+			if !configuredModelMatchesUpstream(modelInfo, selected) {
+				modelInfo = authModelInfo(auth, selected)
+			}
+			if modelInfo != nil {
+				if !configuredModelMatchesUpstream(modelInfo, selected) {
+					return nil, false
+				}
+				modelInfo.ID = selected
+				return modelInfo, true
+			}
+			// Plan defaults apply only when this credential has no registered target snapshot.
 			return model, true
 		}
 	}
@@ -423,7 +441,7 @@ func authSupportsContext1MModel(auth *Auth, model string) bool {
 	if auth == nil || !thinking.HasContext1MTag(model) {
 		return auth != nil
 	}
-	return ModelSupportsContext1M(authModelInfo(auth, model))
+	return modelAcceptsContext1MTag(auth, authModelInfo(auth, model))
 }
 
 func authModelInfo(auth *Auth, model string) *registry.ModelInfo {
@@ -453,6 +471,30 @@ func authModelInfo(auth *Auth, model string) *registry.ModelInfo {
 func ModelSupportsContext1M(modelInfo *registry.ModelInfo) bool {
 	return modelInfo != nil &&
 		max(modelInfo.ContextLength, modelInfo.MaxContextLength) >= context1MMinimumTokens
+}
+
+func modelAcceptsContext1MTag(auth *Auth, info *registry.ModelInfo) bool {
+	if ModelSupportsContext1M(info) {
+		return true
+	}
+	if info == nil || info.ContextLength <= 0 || info.MaxContextLength > 0 || info.UserDefined || info.IsCompat ||
+		auth == nil || auth.AuthKind() != AuthKindOAuth || !strings.EqualFold(
+		strings.TrimSpace(auth.Provider), "codex",
+	) ||
+		strings.TrimSpace(auth.Attributes[homeUpstreamModelAttributeKey]) != "" {
+		return false
+	}
+	if endpoint := strings.TrimRight(strings.TrimSpace(auth.Attributes["base_url"]), "/"); endpoint != "" &&
+		endpoint != "https://chatgpt.com/backend-api/codex" {
+		return false
+	}
+	model := info.CatalogName
+	if strings.TrimSpace(model) == "" {
+		model = info.ID
+	}
+	// Native Codex accepts the client's context hint; its catalog and upstream limits stay authoritative.
+	_, known := lookupCodexOAuthModelInfo(auth, model, nil)
+	return known
 }
 
 func (m *Manager) context1MSelectionPredicate(model string) func(*Auth) bool {

@@ -268,6 +268,21 @@ A non-empty upstream output remains authoritative. After streaming begins, inter
 `Bad Gateway` event for standard and Codex clients; actionable request errors retain their sanitized details.
 WebSocket failures use the same policy before the connection closes.
 
+### Client context hints
+
+Keep `[1m]` in a Claude Code model selection and in exact payload-rule matching, including combinations such as
+`gpt-6.2-sol[1m](high)`. Native Codex requests use the upstream base model ID.
+
+The default Codex OAuth route accepts this client hint for a known model in the current plan catalog with positive
+context metadata. This compatibility path uses the original catalog capabilities, with no explicit maximum-context
+override, user-defined or compatibility model flag, or Home-selected model binding. Native Claude, API-key routes,
+custom endpoints, explicit maximum-context settings and Home-selected capabilities retain their numeric 1M checks.
+A final payload model rewrite is checked again against the selected credential.
+
+The catalog window values remain unchanged. When the selected window is below one million tokens, CPA logs a warning
+that the provider's advertised limit still applies. Budget prompts against the provider's actual window. Upstream context errors follow
+the existing error path, and CPA keeps the submitted input intact.
+
 ## Home dispatch and subscriptions
 
 `RPopAuth` and `RPopAuthWithPolicy` preserve the supplied `count` and omit `retry_round`. `RPopAuthWithConstraints`

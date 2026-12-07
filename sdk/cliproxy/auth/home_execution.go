@@ -42,6 +42,9 @@ func (m *Manager) prepareHomeAttempt(
 			Action:   "attempt.prepare_started",
 		},
 	)
+	if errOwner := bindRequestCredential(ctx, auth); errOwner != nil {
+		return homePreparedAttempt{ctx: ctx, auth: auth, options: opts}, errOwner
+	}
 	ctx, errThread := bindClaudeThreadSelection(ctx, auth)
 	if errThread != nil {
 		return homePreparedAttempt{}, errThread
@@ -78,6 +81,9 @@ func (m *Manager) prepareHomeAttempt(
 		return homePreparedAttempt{ctx: attemptCtx, auth: auth, options: opts}, errPrepare
 	}
 	preserveHomeRoutingAttributes(preparedAuth, auth)
+	if errOwner := bindRequestCredential(attemptCtx, preparedAuth); errOwner != nil {
+		return homePreparedAttempt{ctx: attemptCtx, auth: auth, options: opts}, errOwner
+	}
 	if rt := m.roundTripperFor(preparedAuth); rt != nil {
 		attemptCtx = util.WithRoundTripper(attemptCtx, rt)
 	}
@@ -268,6 +274,9 @@ func (m *Manager) recordHomePrepareFailure(
 		auth, provider, routeModel, errPrepare, cliproxyexecutor.DispatchPhaseNotSent,
 	)
 	result.Options = cloneExecutorOptions(attemptOpts)
+	if _, ownerChanged := errPrepare.(*requestCredentialChangedError); ownerChanged {
+		return result
+	}
 	m.recordHomeExecutionResult(attemptCtx, result, countTokens)
 	resultCode, httpStatus, retryAfterMS := routeTraceError(metadata, errPrepare, "prepare_failed")
 	recordedEvent := cliproxyexecutor.RouteTraceEvent{
@@ -590,6 +599,9 @@ func (m *Manager) executeHome(
 }
 
 func (m *Manager) recordHomeExecutionResult(ctx context.Context, result Result, countTokens bool) {
+	if result.Error != nil && result.Disposition.DispatchPhase != cliproxyexecutor.DispatchPhaseNotSent {
+		rememberRequestOwnerFailure(ctx, result.AuthID, result.Error)
+	}
 	if result.AuthID == "" {
 		return
 	}

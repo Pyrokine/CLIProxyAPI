@@ -20,6 +20,7 @@ import (
 	cliproxysession "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/session"
 	sdktranslator "github.com/Pyrokine/CLIProxyAPI/v6/sdk/translator"
 	"github.com/google/uuid"
+	log "github.com/sirupsen/logrus"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
 )
@@ -310,6 +311,7 @@ func (p *codexResponsesBodyResult) finalize(
 		cfg, p.baseModel, to.String(), p.from.String(), "", helps.SanitizeCodexInputItemIDs(p.Body, native),
 		p.originalTranslated,
 		p.requestedModel, requestPath, opts.Headers, executorID, "tools", "prompt_cache_key", "reasoning.effort",
+		"max_output_tokens",
 	)
 	policy := translatorcommon.CodexCommentaryFromContext(ctx)
 	if policy.CanReplay() && gjson.GetBytes(body, "model").Str != p.baseModel &&
@@ -327,6 +329,14 @@ func (p *codexResponsesBodyResult) finalize(
 	}
 	if err := bindFinalModelContext(&req, p.auth, opts, gjson.GetBytes(body, "model").String()); err != nil {
 		return err
+	}
+	if info, ok := cliproxyauth.ResolvedModelInfo(req); ok && thinking.HasContext1MTag(p.requestedModel) &&
+		!cliproxyauth.ModelSupportsContext1M(info) {
+		log.WithFields(
+			log.Fields{
+				"requested_model": p.requestedModel, "model": info.ID, "context_length": info.ContextLength,
+			},
+		).Warn("Codex accepts [1m] as a client context hint; the advertised upstream context limit still applies")
 	}
 	if req.Metadata != nil {
 		req.Metadata[codexConfiguredPromptCacheMetadataKey] = touched["prompt_cache_key"]
@@ -378,6 +388,17 @@ func (p *codexResponsesBodyResult) finalize(
 	codexSchemaLimits := opts.Alt != "responses/compact" && !codexSIWCSelected(ctx) && strings.TrimRight(
 		upstream, "/",
 	) == codexDefaultBaseURL
+	if codexSchemaLimits && sourceFormatEqual(p.from, sdktranslator.FormatClaude) && !touched["max_output_tokens"] {
+		budget := gjson.GetBytes(body, "max_output_tokens")
+		if tokens := budget.Float(); budget.Type == gjson.Number && tokens >= 1 && tokens < 16 && tokens == math.Trunc(tokens) {
+			// Claude permits smaller probes; explicit payload rules retain their final budget.
+			var err error
+			body, err = sjson.SetBytes(body, "max_output_tokens", 16)
+			if err != nil {
+				return fmt.Errorf("codex executor: adapt Claude output budget: %w", err)
+			}
+		}
+	}
 	body = helps.NormalizeCodexToolSchemas(body, codexSchemaLimits)
 	body = normalizeCodexParallelToolCalls(body, opts.Headers)
 	conflict := helps.HasCodexMultiAgentV2NamespaceConflict(body)

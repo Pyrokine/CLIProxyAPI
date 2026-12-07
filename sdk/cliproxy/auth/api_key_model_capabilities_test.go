@@ -393,27 +393,35 @@ func TestCodexOAuthModelInfoUsesSelectedPlanAndUpstream(t *testing.T) {
 	}
 }
 
-func TestCodexOAuthModelInfoRejectsUnsupportedContext1M(t *testing.T) {
+func TestCodexOAuthModelInfoAcceptsKnownContext1MHints(t *testing.T) {
 	const authID = "codex-oauth-context-1m"
 	models := registry.GetGlobalRegistry()
 	models.RegisterClient(
 		authID, "codex", []*registry.ModelInfo{
-			{ID: "gpt-6-luna", ContextLength: context1MMinimumTokens},
-			{ID: "gpt-6-astra", ContextLength: context1MMinimumTokens},
+			{ID: "gpt-6-luna", ContextLength: 272_000},
+			{ID: "gpt-6-astra", ContextLength: 272_000},
 		},
 	)
 	t.Cleanup(func() { models.UnregisterClient(authID) })
 
 	for _, tc := range []struct {
 		name, plan, route, upstream string
+		reject                      bool
 	}{
 		{name: "free model", plan: "free", route: "gpt-6-luna[1m]", upstream: "gpt-6-luna[1m]"},
 		{name: "pro model", plan: "pro", route: "gpt-6-astra[1m]", upstream: "gpt-6-astra[1m]"},
-		{name: "intercepted model", plan: "free", route: "gpt-6-luna[1m]", upstream: "unlisted-model[1m]"},
+		{
+			name: "intercepted model", plan: "free", route: "gpt-6-luna[1m]", upstream: "unlisted-model[1m]",
+			reject: true,
+		},
+		{
+			name: "unavailable plan model", plan: "free", route: "gpt-6-luna[1m]", upstream: "gpt-6.2-sol[1m]",
+			reject: true,
+		},
 	} {
 		t.Run(
 			tc.name, func(t *testing.T) {
-				_, err := attachResolvedAPIKeyModelInfo(
+				req, err := attachResolvedAPIKeyModelInfo(
 					cliproxyexecutor.Request{},
 					&Auth{
 						ID: authID, Provider: "codex",
@@ -421,7 +429,14 @@ func TestCodexOAuthModelInfoRejectsUnsupportedContext1M(t *testing.T) {
 					},
 					tc.route, tc.upstream,
 				)
-				requireContext1MModelSupportError(t, err)
+				if tc.reject {
+					requireContext1MModelSupportError(t, err)
+					return
+				}
+				info, ok := ResolvedModelInfo(req)
+				if err != nil || !ok || info == nil || ModelSupportsContext1M(info) {
+					t.Fatalf("native context hint: info=%+v bound=%t error=%v", info, ok, err)
+				}
 			},
 		)
 	}
