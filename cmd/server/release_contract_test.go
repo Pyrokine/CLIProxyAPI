@@ -168,9 +168,12 @@ func TestContainerDefaultsMatchPublishedImageAndLocalPorts(t *testing.T) {
 			}
 		}
 	}
-	for _, name := range []string{"scripts/prepare-management-panel.sh", "scripts/prepare-management-panel.ps1"} {
+	for _, name := range []string{
+		"scripts/prepare-management-panel.sh", "scripts/prepare-management-panel.ps1", ".github/workflows/docker-image.yml",
+	} {
 		data := string(readReleaseSource(t, name))
-		if !strings.Contains(data, "v1.29.3-aug.1") || strings.Contains(data, "v1.23.1-aug.1") {
+		if !strings.Contains(data, "v1.29.5-aug.1") || strings.Contains(data, "v1.29.3-aug.1") ||
+			strings.Contains(data, "v1.23.1-aug.1") {
 			t.Fatalf("%s does not select the current management panel by default", name)
 		}
 	}

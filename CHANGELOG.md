@@ -1,5 +1,50 @@
 # Changelog
 
+## v8.1.15-aug.1
+
+### Release basis
+
+- Previous fork release: v8.1.11-aug.1 (`237df052aac533df6eeef663a517dbca2fb5b988`)
+- Upstream comparison: [v8.1.11 through v8.1.15](https://github.com/router-for-me/CLIProxyAPI/compare/v8.1.11...v8.1.15), ending at `720de54a1f26acd9dc50b08ae7132ba5ba2fbc80`
+- Fork point: `09fec34e1cdfd99ac79be458fff29f94b834dbcc`
+- Commit attribution: selected upstream authentication, provider, tool, configuration, and stream-delivery changes were adapted to this fork's existing APIs. Management recovery, custom Claude-compatible probes, caller-scoped WebSocket caches, request performance and billing corrections, `[1m]` compatibility, dependency updates, and release preparation are fork changes.
+- Dependency basis: the existing Go modules retain Go 1.27.4 and adopt the compatible dependency releases available on 2026-12-07, including GJSON 1.21.2, SJSON 1.2.12, x/crypto 0.60.0, and modernc libc 1.83.0. Prettier is 3.10.2.
+- Paired panel / 配套面板: CPAM v1.29.5-aug.1
+
+### English
+
+- Configure the general, Codex client, and Devin model catalogs independently with a URL or server-local absolute path. Startup, configuration reload, and manual refresh use the same source and proxy settings; failed reads retain the last valid catalog.
+- Edit YAML without losing its original encoding, BOM, line endings, scalar spelling, or archived documents. Conditional saves still reject a changed file before replacing it.
+- Discover models and test connectivity for a custom Claude-compatible API key, including an unsaved draft. Saved keys stay bound to their configured origin and path; redirects retain the same HTTPS origin and public-address checks.
+- Management sign-in reports the next available verification time separately from the source-IP ban deadline. A successful recovery sign-in preserves the ban for unverified credentials.
+- Plugin sign-in migrates credentials to `.json` names only for the matching provider, account, and file version. Targeted sign-in completes after persistence and publication; failures preserve the previous credential.
+- Claude retains account plan information, caller-selected cache TTLs, credential-scoped device and session identity, rate-limit response headers, and billing continuity after payload rules rewrite the system prompt.
+- Antigravity retains refreshed tokens and scopes before publishing a terminal account state. Reasoning replay, signature aliases, numeric thinking levels, and tool results preserve the credential and request that own them.
+- Copilot Grok supports fixed model routes and Responses tool conversion, including custom tools and client tool search. Malformed or truncated calls report a failure. Codex service tiers share one normalization rule; GPT-6 local token estimation is updated.
+- Gemini and Vertex preserve response identity, tool arguments, usage, and finish reasons across protocol conversions. Kimi recognizes event-only terminal responses; AI Studio retains received content and usage when its relay fails. Gemini CLI streams retain text and usage with the updated JSON parser.
+- Scheduler rejections retain the upstream status, body, and trusted retry delay. Safe redispatch uses the same eligible-pool snapshot; pool-wide overload closes a Responses WebSocket with code 1013. Plugin and WebSocket completion wait for delivery confirmation.
+- Responses WebSocket tool caches are isolated by authenticated caller and session, or by connection when caller identity is absent. `[1m]` hints retain the selected model snapshot through final target validation; provider-advertised context limits still apply.
+- Request history filters client-requested modes separately from observed processing modes. Performance queries return throughput, first-response time, and total-duration statistics. Billing and historical recalculation read canonical accounting evidence when recorded tiers conflict.
+- Explicit Codex reset-credit selection preserves the selected credit and operation IDs and validates current eligibility. Unknown operation outcomes retain the existing no-replay behavior.
+- Docker images pair both architectures with CPAM v1.29.5-aug.1. Publish the panel before the server image build; when installing this pair, upgrade CPA before the panel.
+
+### 简体中文
+
+- 通用、Codex 客户端与 Devin 模型目录可分别使用 URL 或服务器上的绝对文件路径；启动、配置热更新与手动刷新共用来源和代理设置，读取失败时保留最近有效目录
+- YAML 编辑保留原编码、BOM、行尾、标量原文与归档文档；条件保存仍在替换前拒绝已变化的文件
+- 自定义 Claude 兼容渠道支持模型发现和连通性测试，也可测试尚未保存的密钥草稿；已保存凭证限定到配置的来源与路径，重定向保留同一 HTTPS 来源和公开地址检查
+- 管理登录分别报告下次可验证时间和来源 IP 的真实封禁期限；恢复登录成功后，未验证凭证仍受原封禁约束
+- 插件登录按供应商、账号和文件版本将旧凭证迁移为 `.json` 文件名；指定账号重登在持久化和发布完成后才成功，失败时保留原凭证
+- Claude 保留账号套餐、调用方指定的缓存 TTL、凭证作用域的设备与会话身份、限流响应头，以及规则重写 system 后的账单连续信息
+- Antigravity 先保存轮换 token 与 Scope，再发布账号终态；推理回放、签名别名、数值 thinkingLevel 和工具结果保持原凭证与请求归属
+- Copilot Grok 支持固定模型和 Responses 工具转换，包括自定义工具与客户端工具搜索；工具调用无效或截断时明确失败；Codex 共用档位规范化规则，并更新 GPT-6 本地 Token 估算
+- Gemini 与 Vertex 在协议转换中保留响应身份、工具参数、用量和结束原因；Kimi 识别仅含事件的终态，AI Studio 在中继失败时保留已收内容与用量；Gemini CLI 在 JSON 解析器更新后继续保留流式文本和用量
+- 调度拒绝保留原状态、正文与可信等待期限；安全重派共用同资格池快照，全池过载时 Responses WebSocket 以 1013 关闭；插件和 WebSocket 等待实际交付后确认完成
+- Responses WebSocket 工具缓存按已认证调用方与会话隔离，缺少调用方身份时限定到单连接；`[1m]` 提示在最终模型校验前保留已选快照，上游公告的上下文限制继续生效
+- 请求明细分别筛选客户端申请模式与实际处理模式；性能查询提供输出吞吐、首响应和总耗时统计；档位冲突时，计价与历史重算读取原始账单证据
+- 显式选择 Codex 重置券时保留原券 ID 和操作 ID，并检查当前资格；结果未知时继续停止自动重放
+- 两种架构的 Docker 镜像均配套 CPAM v1.29.5-aug.1；构建服务器镜像前先发布面板，安装这组版本时先升级 CPA，再升级面板
+
 ## v8.1.11-aug.1
 
 ### Release basis
