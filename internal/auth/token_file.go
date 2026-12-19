@@ -126,7 +126,7 @@ func PublishTokenFile(path string, writeCandidate func(string) error) error {
 		return fmt.Errorf("token file writer is nil")
 	}
 	dir := filepath.Dir(path)
-	root, errRoot := util.OpenOrCreateDirectoryRoot(dir, 0o700)
+	root, errRoot := OpenTokenDirectory(dir)
 	if errRoot != nil {
 		return fmt.Errorf("secure token directory: %w", errRoot)
 	}

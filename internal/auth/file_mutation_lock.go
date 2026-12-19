@@ -145,7 +145,7 @@ func LockTokenFile(ctx context.Context, path string) (context.Context, func(), e
 
 func openTokenFileLock(ctx context.Context, dir, name string) (*os.File, error) {
 	// Keeping the basename in a directory also preserves the filesystem's case and name-length rules.
-	root, err := util.OpenOrCreateDirectoryRoot(filepath.Join(dir, ".auth-file-locks", name), 0o700)
+	root, err := OpenTokenDirectory(filepath.Join(dir, ".auth-file-locks", name))
 	if err != nil {
 		return nil, err
 	}

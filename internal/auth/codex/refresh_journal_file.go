@@ -29,7 +29,7 @@ func (j FileRefreshJournal) open(ctx context.Context, key string) (*os.Root, str
 		return nil, "", errors.New("refresh journal requires an absolute credential directory")
 	}
 	dir := filepath.Join(j.Dir, ".codex-refresh")
-	root, err := util.OpenOrCreateDirectoryRoot(dir, 0o700)
+	root, err := auth.OpenTokenDirectory(dir)
 	return root, dir, err
 }
 
@@ -55,11 +55,14 @@ func (j FileRefreshJournal) RefreshClaim(ctx context.Context, key string) (bool,
 	}
 	err = errors.Join(err, file.Close())
 	// A crash must preserve the claim before any bytes can reach the issuer.
-	for directory := dir; err == nil; directory = filepath.Dir(directory) {
-		err = syncJournalDirectory(directory)
-		if err == nil && filepath.Dir(directory) == directory {
-			return true, nil
-		}
+	if err == nil {
+		err = syncJournalDirectory(dir)
+	}
+	if err == nil {
+		err = syncJournalParents(filepath.Dir(dir))
+	}
+	if err == nil {
+		return true, nil
 	}
 	if errRemove := root.Remove(key); errRemove != nil && !errors.Is(errRemove, os.ErrNotExist) {
 		return false, errors.Join(err, errRemove)

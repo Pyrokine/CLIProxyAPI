@@ -10,8 +10,6 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
-
-	"golang.org/x/sync/singleflight"
 )
 
 type roundTripFunc func(*http.Request) (*http.Response, error)
@@ -24,8 +22,6 @@ func TestRefreshTokensDetachedRequestHasTimeout(t *testing.T) {
 	originalTimeout := codexRefreshTimeout
 	codexRefreshTimeout = 20 * time.Millisecond
 	defer func() { codexRefreshTimeout = originalTimeout }()
-	codexRefreshGroup = singleflight.Group{}
-	defer func() { codexRefreshGroup = singleflight.Group{} }()
 	auth := &Auth{
 		httpClient: &http.Client{
 			Transport: roundTripFunc(
@@ -126,7 +122,21 @@ func TestRefreshTokensSingleflightDeduplicatesConcurrentCalls(t *testing.T) {
 		close(release)
 		t.Fatal("refresh request did not start")
 	}
-	time.Sleep(50 * time.Millisecond)
+	ctx, cancel := context.WithTimeout(t.Context(), 25*time.Millisecond)
+	defer cancel()
+	waiter := make(chan error, 1)
+	go func() {
+		_, err := auth.refreshTokens(ctx, "shared_codex_refresh_token")
+		waiter <- err
+	}()
+	select {
+	case err := <-waiter:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("cancelled waiter got %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Error("cancelled waiter is still blocked on the owner")
+	}
 	close(release)
 	wg.Wait()
 	close(errs)

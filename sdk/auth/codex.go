@@ -57,7 +57,7 @@ func (s *FileTokenStore) WithCodexRefreshJournal(ctx context.Context, auth *core
 	if err != nil || !filepath.IsLocal(relative) {
 		return ctx
 	}
-	return codex.WithFileRefreshJournal(ctx, absolute)
+	return codex.WithFileRefreshJournal(ctx, absolute, auth.Metadata)
 }
 
 func (a *CodexAuthenticator) Login(ctx context.Context, cfg *config.Config, opts *LoginOptions) (

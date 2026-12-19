@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptrace"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -34,11 +35,23 @@ func WithRefreshJournal(ctx context.Context, journal RefreshJournal) context.Con
 	return context.WithValue(ctx, refreshJournalKey{}, journal)
 }
 
-func WithFileRefreshJournal(ctx context.Context, dir string) context.Context {
-	if journal, _ := ctx.Value(refreshJournalKey{}).(RefreshJournal); journal != nil {
-		return ctx
+type legacyGrantKey struct{}
+
+func WithFileRefreshJournal(ctx context.Context, dir string, metadata map[string]any) context.Context {
+	if journal, _ := ctx.Value(refreshJournalKey{}).(RefreshJournal); journal == nil {
+		ctx = WithRefreshJournal(ctx, FileRefreshJournal{Dir: dir})
 	}
-	return WithRefreshJournal(ctx, FileRefreshJournal{Dir: dir})
+	outcomes, _ := metadata["codex_refresh_outcomes"].(map[string]any)
+	outer, _ := outcomes["outer"].(map[string]any)
+	stage, _ := outer["stage"].(string)
+	grant, _ := metadata["refresh_token"].(string)
+	if grant = strings.TrimSpace(grant); stage != "" && grant != "" {
+		key := refreshGrantKey(ClientID, grant)
+		if outer["grant_sha256"] == key {
+			ctx = context.WithValue(ctx, legacyGrantKey{}, key)
+		}
+	}
+	return ctx
 }
 
 func refreshJournalFromContext(ctx context.Context) RefreshJournal {
@@ -108,48 +121,65 @@ func isRefreshReadinessError(err error) bool {
 	return !IsRefreshOutcomeUnknown(err) && errors.As(err, &preSend) && preSend.Stage == macOSReadinessStage
 }
 
+var pendingGrants sync.Map
+
+type grantAttempt[T any] struct {
+	done  chan struct{}
+	value *T
+	err   error
+}
+
 func renewGrant[T any](
 	ctx context.Context, clientID, grant string, exchange func(context.Context) (*T, error),
 	rotation func(*T) (nextGrant, expiry string),
 ) (*T, error) {
 	readiness := auth.MacOSRefreshReadiness(ctx)
 	key := refreshGrantKey(clientID, grant)
+	attempt := &grantAttempt[T]{done: make(chan struct{})}
 	for {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		result, err, _ := codexRefreshGroup.Do(
-			key, func() (any, error) {
-				refreshCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), codexRefreshTimeout)
-				defer cancel()
-				return journalRefresh(
-					refreshCtx, clientID, grant, func() (*T, error) {
-						if readiness != nil {
-							if err := readiness(ctx); err != nil {
-								return nil, &refreshPreSendError{Stage: macOSReadinessStage, Cause: err}
-							}
-							if err := ctx.Err(); err != nil {
-								return nil, &refreshPreSendError{Stage: macOSReadinessStage, Cause: err}
-							}
-						}
-						return exchange(refreshCtx)
-					}, rotation,
-				)
-			},
-		)
-		if err != nil {
-			if readiness == nil && isRefreshReadinessError(err) {
-				// The background worker returned before dispatch and released its claim.
-				continue
-			}
+		active, joined := pendingGrants.LoadOrStore(key, attempt)
+		if !joined {
+			break
+		}
+		other, ok := active.(*grantAttempt[T])
+		if !ok {
+			return nil, errors.New("conflicting credential refresh partitions")
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-other.done:
+		}
+		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		value, ok := result.(*T)
-		if !ok || value == nil {
-			return nil, errors.New("token refresh failed: invalid single-flight result")
+		if readiness == nil && isRefreshReadinessError(other.err) {
+			// The background worker released its claim without dispatching.
+			continue
 		}
-		return value, nil
+		return other.value, other.err
 	}
+	defer close(attempt.done)
+	defer pendingGrants.Delete(key)
+	refreshCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), codexRefreshTimeout)
+	defer cancel()
+	attempt.value, attempt.err = journalRefresh(
+		refreshCtx, clientID, grant, func() (*T, error) {
+			if readiness != nil {
+				if err := readiness(ctx); err != nil {
+					return nil, &refreshPreSendError{Stage: macOSReadinessStage, Cause: err}
+				}
+				if err := ctx.Err(); err != nil {
+					return nil, &refreshPreSendError{Stage: macOSReadinessStage, Cause: err}
+				}
+			}
+			return exchange(refreshCtx)
+		}, rotation,
+	)
+	return attempt.value, attempt.err
 }
 
 func journalRefresh[T any](
@@ -159,6 +189,10 @@ func journalRefresh[T any](
 	journal := refreshJournalFromContext(ctx)
 	key := refreshGrantKey(clientID, grant)
 	claimed, err := journal.RefreshClaim(ctx, key)
+	if ctx.Value(legacyGrantKey{}) == key && (claimed || err != nil) {
+		// An imported unknown outcome reserves this grant; a completed local receipt still wins.
+		return nil, &refreshOutcomeUnknownError{Stage: "legacy-claim", Cause: err}
+	}
 	if err != nil {
 		if IsRefreshPreSendError(err) {
 			return nil, err

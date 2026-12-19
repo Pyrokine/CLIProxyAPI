@@ -20,7 +20,6 @@ import (
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/misc"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/util"
 	log "github.com/sirupsen/logrus"
-	"golang.org/x/sync/singleflight"
 )
 
 // OAuth configuration constants for OpenAI Codex
@@ -31,7 +30,6 @@ const (
 	redirectURI = "http://localhost:1455/auth/callback"
 )
 
-var codexRefreshGroup singleflight.Group
 var codexRefreshTimeout = 30 * time.Second
 var errMissingAccessToken = errors.New("token response is missing access_token")
 
@@ -192,6 +190,7 @@ func (o *Auth) ExchangeCodeForTokensWithRedirect(
 // This method is called when an access token has expired. It makes a request to the
 // token endpoint to obtain a new set of tokens.
 func (o *Auth) refreshTokens(ctx context.Context, refreshToken string) (*TokenData, error) {
+	refreshToken = strings.TrimSpace(refreshToken)
 	if refreshToken == "" {
 		return nil, fmt.Errorf("refresh token is required")
 	}

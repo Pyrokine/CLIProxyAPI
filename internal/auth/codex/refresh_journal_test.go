@@ -211,6 +211,46 @@ func TestCodexRefreshReadsLatestRotationAndRejectsExpiredReceipt(t *testing.T) {
 	}
 }
 
+func TestCodexRefreshHonorsImportedOutcomeForExactGrant(t *testing.T) {
+	dir := t.TempDir()
+	outer := map[string]any{"stage": "transport", "grant_sha256": refreshGrantKey(ClientID, "first")}
+	metadata := map[string]any{"refresh_token": " first ", "codex_refresh_outcomes": map[string]any{"outer": outer}}
+	calls := 0
+	client := NewAuth(
+		nil, &http.Client{
+			Transport: roundTripFunc(
+				func(r *http.Request) (*http.Response, error) {
+					calls++
+					return &http.Response{
+						StatusCode: http.StatusOK, Request: r, Header: make(http.Header),
+						Body: io.NopCloser(strings.NewReader(`{"access_token":"renewed","expires_in":3600}`)),
+					}, nil
+				},
+			),
+		},
+	)
+	refresh := func(ctx context.Context, grant string) error {
+		_, err := client.RefreshTokensWithRetry(ctx, grant, 1)
+		return err
+	}
+	ctx := WithFileRefreshJournal(t.Context(), dir, metadata)
+	if err := refresh(ctx, " first "); !IsRefreshOutcomeUnknown(err) || calls != 0 {
+		t.Fatalf("imported outcome: calls=%d err=%v", calls, err)
+	}
+	restart := WithFileRefreshJournal(t.Context(), dir, nil)
+	if err := refresh(restart, "first"); !IsRefreshOutcomeUnknown(err) || calls != 0 {
+		t.Fatalf("restarted journal: calls=%d err=%v", calls, err)
+	}
+	metadata["refresh_token"] = "replacement"
+	if err := refresh(WithFileRefreshJournal(t.Context(), dir, metadata), "replacement"); err != nil || calls != 1 {
+		t.Fatalf("stale marker: calls=%d err=%v", calls, err)
+	}
+	outer["grant_sha256"] = refreshGrantKey(ClientID, "replacement")
+	if err := refresh(WithFileRefreshJournal(t.Context(), dir, metadata), "replacement"); err != nil || calls != 1 {
+		t.Fatalf("existing receipt: calls=%d err=%v", calls, err)
+	}
+}
+
 func TestCodexRefreshPreSendFailureReleasesClaim(t *testing.T) {
 	journal := FileRefreshJournal{Dir: filepath.Join(t.TempDir(), "new", "credentials")}
 	ctx := WithRefreshJournal(t.Context(), journal)

@@ -31,6 +31,10 @@ directory. Protect it like the credential files: successful receipts can contain
 Preserve the directory when moving or restoring the credential store, and keep one active renewal owner for any shared
 grant. Do not delete a pending claim to force another request.
 
+On Linux, CPA needs read and search access to the credential directory. Its parent directories can grant search
+access alone. If a parent on the same filesystem cannot be opened for reading, CPA synchronizes the filesystem
+through the credential directory before the exchange. A synchronization failure stops renewal.
+
 The file-backed path retains claims across restarts. The in-process journal used outside that path does not provide
 cross-process or restart coordination. Home manages the refreshes that it owns; recovery for those credentials follows
 the Home deployment's rules.
