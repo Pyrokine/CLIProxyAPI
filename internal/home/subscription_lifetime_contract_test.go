@@ -9,6 +9,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/Pyrokine/CLIProxyAPI/v6/internal/config"
 )
 
 func TestHomeSubscriptionACKsKeepOriginalMultiChannelMatrix(t *testing.T) {
@@ -81,6 +83,142 @@ func TestHomeSubscriberRejectsInvalidACKBeforeCommandProbe(t *testing.T) {
 				}
 			},
 		)
+	}
+}
+
+func TestHomeSubscriberNegotiatesHeartbeatBeforeCommandProbeCompletes(t *testing.T) {
+	const payload = "home-heartbeat-protocol: 1\n---\nhome-heartbeat-protocol: 0\n"
+	const marker = "home-heartbeat/1"
+	const timeout = 300 * time.Millisecond
+	for _, mode := range []string{"success", "missing heartbeat", "cancel"} {
+		t.Run(
+			mode, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				probe := make(chan struct{}, 1)
+				release := make(chan struct{}, 1)
+				defer close(release)
+				ready := make(chan struct{})
+				renewed := make(chan struct{}, 8)
+				var wrongPong atomic.Bool
+				client, commands := newC08RedisCommandClient(
+					t, func(args []string) string {
+						switch strings.ToUpper(args[0]) {
+						case "GET":
+							return fmt.Sprintf("$%d\r\n%s\r\n", len(payload), payload)
+						case "SUBSCRIBE":
+							return "*3\r\n$9\r\nsubscribe\r\n$6\r\nconfig\r\n:1\r\n"
+						case "PING":
+							if len(args) == 1 {
+								probe <- struct{}{}
+								<-release
+								return "+PONG\r\n"
+							}
+							select {
+							case renewed <- struct{}{}:
+							default:
+							}
+							if wrongPong.Load() {
+								return "*2\r\n$4\r\npong\r\n$0\r\n\r\n"
+							}
+							return fmt.Sprintf("*2\r\n$4\r\npong\r\n$%d\r\n%s\r\n", len(marker), marker)
+						}
+						return "-ERR unknown command\r\n"
+					},
+				)
+				client.testOperationTimeout = 3 * time.Second
+				client.reconnectFailures = 2
+				if err := client.SetLifecycleConfig(
+					config.CredentialConcurrencyConfig{
+						LifecycleConfigRevision: 4, CPAHeartbeatTimeout: timeout,
+					},
+				); err != nil {
+					t.Fatal(err)
+				}
+				done := make(chan error, 1)
+				go func() {
+					done <- client.RunConfigSubscriberLifetime(
+						ctx, func([]byte) error { return nil }, func() { close(ready) },
+					)
+				}()
+				await := func(signal <-chan struct{}) {
+					t.Helper()
+					select {
+					case <-signal:
+					case err := <-done:
+						t.Fatalf("subscriber stopped early: %v", err)
+					case <-time.After(time.Second):
+						t.Fatal("subscriber did not make progress")
+					}
+				}
+				await(probe)
+				for range 5 {
+					await(renewed)
+				}
+				client.mu.Lock()
+				premature := client.releaseReady || client.heartbeatOK.Load() || client.reconnectFailures != 2
+				client.mu.Unlock()
+				if premature || commands.count("PING", marker) < 5 {
+					t.Fatal("membership was promoted early or heartbeat PING was missing")
+				}
+				commands.mu.Lock()
+				for _, args := range commands.commands {
+					if strings.EqualFold(args[0], "SUBSCRIBE") &&
+						strings.Join(args[1:], " ") != "config 4 "+client.membershipInstanceID()+" "+marker {
+						t.Errorf("unexpected membership: %v", args)
+					}
+				}
+				commands.mu.Unlock()
+				switch mode {
+				case "success":
+					release <- struct{}{}
+					await(ready)
+					if !client.HeartbeatOK() {
+						t.Fatal("fresh command pool did not enable dispatch")
+					}
+					wrongPong.Store(true)
+				case "missing heartbeat":
+					wrongPong.Store(true)
+				case "cancel":
+					cancel()
+				}
+				select {
+				case err := <-done:
+					if mode == "cancel" && !errors.Is(
+						err, context.Canceled,
+					) || mode != "cancel" && !isTimeoutError(err) {
+						t.Fatalf("subscriber error: %v", err)
+					}
+				case <-time.After(time.Second):
+					t.Fatal("heartbeat loss or cancellation waited for pending work")
+				}
+				if client.HeartbeatOK() || !client.dispatchFenced.Load() ||
+					recoveryState(client.recoveryState.Load()) != recoveryStateTakeoverEligible {
+					t.Fatal("lost membership or left the disconnected client available")
+				}
+			},
+		)
+	}
+}
+
+func TestDiscoveryPreservesHomeFailoverAndFailureCount(t *testing.T) {
+	const nodes = `{"ok":true,"nodes":[{"ip":"old.example","port":8327}]}`
+	client, _ := newC08RedisCommandClient(
+		t, func(args []string) string {
+			if strings.EqualFold(args[0], "CLUSTER") {
+				return fmt.Sprintf("$%d\r\n%s\r\n", len(nodes), nodes)
+			}
+			return "-ERR unknown command\r\n"
+		},
+	)
+	client.homeCfg.DisableClusterDiscovery = false
+	client.recoveryState.Store(uint32(recoveryStateSwitchingTakeover))
+	client.reconnectFailures = 2
+	if switched, err := client.refreshClusterNodes(t.Context()); err != nil || switched {
+		t.Fatalf("discovery changed the failover target: switched=%t err=%v", switched, err)
+	}
+	if client.reconnectFailures != 2 || len(client.clusterNodes) != 1 || client.clusterNodes[0].IP != "old.example" {
+		t.Fatal("discovery did not update membership independently of probe results")
 	}
 }
 

@@ -85,13 +85,14 @@ func TestFusionHomeHeartbeatOnlyEmptyPongExtendsDeadline(t *testing.T) {
 							first = sample.pong
 						}
 						sub := &timedHomeSubscription{events: []any{first, message, message}}
-						count := 0
-						err := client.consumeConfigSubscription(
-							t.Context(), sub, time.Now().Add(10*time.Millisecond), func([]byte) error {
-								count++
-								return nil
-							},
-						)
+						messages := make(chan *redis.Message, len(sub.events))
+						timeout := client.testOperationTimeout
+						heartbeat := &subscriptionHeartbeat{
+							timeout: timeout, deadline: time.Now().Add(timeout), watchdog: time.NewTimer(timeout),
+						}
+						defer heartbeat.watchdog.Stop()
+						err := client.consumeConfigSubscription(t.Context(), sub, heartbeat, messages)
+						count := len(messages)
 						if !errors.Is(err, os.ErrDeadlineExceeded) || count != sample.wantConfigs {
 							t.Fatalf("subscription error=%v configs=%d, want %d", err, count, sample.wantConfigs)
 						}

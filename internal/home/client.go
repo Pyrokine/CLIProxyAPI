@@ -840,7 +840,11 @@ func (c *Client) refreshClusterNodes(ctx context.Context) (bool, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.clusterNodes = nodes
-	c.reconnectFailures = 0
+	// A failed node can look idle until the replacement subscription is ready.
+	state := recoveryState(c.recoveryState.Load())
+	if state == recoveryStateSwitching || state == recoveryStateSwitchingTakeover || c.heartbeatOK.Load() {
+		return false, nil
+	}
 	return c.switchToNodeLocked(nodes[0]), nil
 }
 
@@ -984,15 +988,6 @@ func (c *Client) markSubscriptionTimeout() {
 	if switched {
 		log.Warnf("home subscription heartbeat timeout; switching to %s", addr)
 	}
-}
-
-func (c *Client) resetReconnectFailures() {
-	if c == nil {
-		return
-	}
-	c.mu.Lock()
-	c.reconnectFailures = 0
-	c.mu.Unlock()
 }
 
 func (c *Client) GetConfig(ctx context.Context) ([]byte, error) {
@@ -1806,20 +1801,53 @@ func (c *Client) markMembershipTakeoverEligible() {
 	}
 }
 
-func (c *Client) rebuildCommandPoolAndProbe(ctx context.Context) error {
+type subscriptionHeartbeat struct {
+	payload  string
+	timeout  time.Duration
+	deadline time.Time
+	watchdog *time.Timer
+}
+
+func homeHeartbeatPayload(raw []byte) (string, error) {
+	docs, err := config.DecodeConfigYAMLDocuments(raw)
+	if err != nil || len(docs) == 0 {
+		return "", err
+	}
+	var features struct {
+		Protocol int `yaml:"home-heartbeat-protocol"`
+	}
+	if err := docs[0].Decode(&features); err != nil {
+		return "", fmt.Errorf("home: decode heartbeat protocol: %w", err)
+	}
+	if features.Protocol == 1 {
+		return "home-heartbeat/1", nil
+	}
+	return "", nil
+}
+
+func (c *Client) rebuildCommandPoolAndProbe(
+	ctx context.Context, sub *redis.Client, heartbeat *subscriptionHeartbeat,
+) error {
 	c.promoteSubscription()
 	command, err := c.commandClient()
 	if err != nil {
 		return err
 	}
-	if err = command.Ping(ctx).Err(); err != nil {
+	stop := context.AfterFunc(ctx, func() { _ = command.Close() })
+	err = command.Ping(ctx).Err()
+	stop()
+	if err != nil {
 		return err
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.dispatchFenced.Load() || command != c.cmd {
-		return ErrNotConnected
+	if ctx.Err() != nil || c.dispatchFenced.Load() || command != c.cmd || sub != c.sub {
+		return errDispatchFenced
 	}
+	if !time.Now().Before(heartbeat.deadline) {
+		return os.ErrDeadlineExceeded
+	}
+	c.reconnectFailures = 0
 	c.recoveryState.Store(uint32(recoveryStateStable))
 	c.releaseReady = true
 	c.heartbeatOK.Store(true)
@@ -1918,6 +1946,10 @@ func (c *Client) RunConfigSubscriberLifetime(
 		}
 		return c.endConfigSubscriberLifetime(errGet)
 	}
+	payload, errProtocol := homeHeartbeatPayload(raw)
+	if errProtocol != nil {
+		return c.endConfigSubscriberLifetime(errProtocol)
+	}
 	if errApply := onConfig(raw); errApply != nil {
 		return c.endConfigSubscriberLifetime(errApply)
 	}
@@ -1930,6 +1962,10 @@ func (c *Client) RunConfigSubscriberLifetime(
 		return c.endConfigSubscriberLifetime(errSubClient)
 	}
 	args, receiveTimeout := c.subscriptionParameters()
+	membership := len(args) > 1
+	if payload != "" {
+		args = append(args, payload)
+	}
 	pubsub := sub.Subscribe(ctx, args...)
 	if pubsub == nil {
 		if ctx.Err() == nil {
@@ -1938,8 +1974,26 @@ func (c *Client) RunConfigSubscriberLifetime(
 		return c.endConfigSubscriberLifetime(ErrNotConnected)
 	}
 
-	closer := subscriptionCloseFunc(sync.OnceValue(pubsub.Close))
-	stopCancel := context.AfterFunc(ctx, func() { _ = closer.Close() })
+	listenCtx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	closer := subscriptionCloseFunc(
+		sync.OnceValue(
+			func() error {
+				// A blocked PING holds the PubSub lock. Interrupt its socket before closing PubSub.
+				c.mu.Lock()
+				owned := c.sub == sub
+				if owned {
+					c.sub = nil
+				}
+				c.mu.Unlock()
+				if owned {
+					_ = sub.Close()
+				}
+				return pubsub.Close()
+			},
+		),
+	)
+	stopCancel := context.AfterFunc(listenCtx, func() { _ = closer.Close() })
 	defer stopCancel()
 
 	if errACK := receiveSubscriptionACKs(ctx, pubsub, receiveTimeout, args[:1]); errACK != nil {
@@ -1951,72 +2005,134 @@ func (c *Client) RunConfigSubscriberLifetime(
 		return c.endConfigSubscriberLifetimeWithSubscription(errACK, closer, "failed ACK")
 	}
 	// A protocol-one ACK means Home already committed this membership. Preserve it if the command probe fails.
-	if len(args) > 1 {
+	if membership {
 		c.markMembershipTakeoverEligible()
 	}
 
-	if errProbe := c.rebuildCommandPoolAndProbe(ctx); errProbe != nil {
-		if ctx.Err() == nil {
-			c.markReconnectFailure("command probe")
+	heartbeat := &subscriptionHeartbeat{
+		payload: payload, timeout: receiveTimeout,
+		deadline: time.Now().Add(receiveTimeout), watchdog: time.NewTimer(receiveTimeout),
+	}
+	defer heartbeat.watchdog.Stop()
+	fail := func(err error) {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if listenCtx.Err() != nil {
+			return
 		}
-		return c.endConfigSubscriberLifetimeWithSubscription(errProbe, closer, "fresh command probe failure")
-	}
-	c.resetReconnectFailures()
-	deadline := time.Now().Add(receiveTimeout)
-	if onReady != nil {
-		onReady()
-	}
-	errReceive := c.consumeConfigSubscription(ctx, pubsub, deadline, onConfig)
-	if errContext := ctx.Err(); errContext != nil {
-		errReceive = errContext
-	} else {
-		if c.heartbeatOK.Load() {
+		if c.heartbeatOK.Swap(false) && membership {
 			c.markMembershipTakeoverEligible()
 		}
-		if isTimeoutError(errReceive) {
-			c.markSubscriptionTimeout()
-		} else {
-			c.markReconnectFailure("subscription")
+		c.dispatchFenced.Store(true)
+		c.releaseReady = false
+		cancel(err)
+	}
+	// Subscription liveness starts at ACK, independently of the command probe and config callbacks.
+	messages := make(chan *redis.Message, 16)
+	var workers sync.WaitGroup
+	workers.Go(
+		func() {
+			select {
+			case <-listenCtx.Done():
+			case <-heartbeat.watchdog.C:
+				fail(os.ErrDeadlineExceeded)
+			}
+		},
+	)
+	workers.Go(func() { fail(c.consumeConfigSubscription(listenCtx, pubsub, heartbeat, messages)) })
+	if payload != "" {
+		workers.Go(func() { fail(heartbeat.ping(listenCtx, pubsub)) })
+	}
+	defer func() {
+		cancel(nil)
+		_ = closer.Close()
+		workers.Wait()
+	}()
+
+	errProbe := c.rebuildCommandPoolAndProbe(listenCtx, sub, heartbeat)
+	if errProbe != nil {
+		fail(errProbe)
+	} else if onReady != nil && listenCtx.Err() == nil {
+		onReady()
+	}
+	for listenCtx.Err() == nil {
+		select {
+		case <-listenCtx.Done():
+		case msg := <-messages:
+			if listenCtx.Err() == nil {
+				if err := c.handleSubscriptionPayload(listenCtx, msg.Channel, msg.Payload, onConfig); err != nil {
+					log.Warnf("failed to apply %s update from home control center, ignoring", msg.Channel)
+				}
+			}
 		}
 	}
-	return c.endConfigSubscriberLifetimeWithSubscription(errReceive, closer, "heartbeat loss")
+	errReceive := context.Cause(listenCtx)
+	if ctx.Err() != nil {
+		errReceive = ctx.Err()
+	} else if isTimeoutError(errReceive) {
+		c.markSubscriptionTimeout()
+	} else if errProbe != nil {
+		c.markReconnectFailure("command probe")
+	} else {
+		c.markReconnectFailure("subscription")
+	}
+	return c.endConfigSubscriberLifetimeWithSubscription(errReceive, closer, "subscription ended")
+}
+
+func (h *subscriptionHeartbeat) ping(ctx context.Context, sub homeSubscription) error {
+	ticker := time.NewTicker(min(time.Second, max(time.Millisecond, h.timeout/3)))
+	defer ticker.Stop()
+	for ctx.Err() == nil {
+		if err := sub.Ping(ctx, h.payload); err != nil {
+			return fmt.Errorf("home heartbeat PING: %w", err)
+		}
+		select {
+		case <-ctx.Done():
+		case <-ticker.C:
+		}
+	}
+	return ctx.Err()
 }
 
 func (c *Client) consumeConfigSubscription(
 	ctx context.Context,
 	sub homeSubscription,
-	deadline time.Time,
-	onConfig func([]byte) error,
+	heartbeat *subscriptionHeartbeat,
+	messages chan<- *redis.Message,
 ) error {
-	for {
-		event, err := receiveSubscriptionBefore(ctx, sub, deadline)
+	for ctx.Err() == nil {
+		event, err := receiveSubscriptionBefore(ctx, sub, heartbeat.deadline)
 		if err != nil {
 			return err
 		}
 		switch msg := event.(type) {
 		case *redis.Message:
-			if msg == nil {
-				continue
-			}
-			if errApply := c.handleSubscriptionPayload(ctx, msg.Channel, msg.Payload, onConfig); errApply != nil {
-				if strings.EqualFold(strings.TrimSpace(msg.Channel), redisChannelCluster) {
-					log.Warn("failed to apply cluster update from home control center, ignoring")
-				} else {
-					log.Warn("failed to apply config update from home control center, ignoring")
+			if msg != nil {
+				select {
+				case messages <- msg:
+				case <-ctx.Done():
+					return ctx.Err()
 				}
 			}
 		case *redis.Pong:
-			if msg != nil && msg.Payload == "" {
-				_, receiveTimeout := c.subscriptionParameters()
-				deadline = time.Now().Add(receiveTimeout)
-				c.resetReconnectFailures()
+			if msg == nil || msg.Payload != heartbeat.payload {
+				continue
 			}
+			c.mu.Lock()
+			now := time.Now()
+			if !now.Before(heartbeat.deadline) || !heartbeat.watchdog.Reset(heartbeat.timeout) {
+				c.mu.Unlock()
+				return os.ErrDeadlineExceeded
+			}
+			heartbeat.deadline = now.Add(heartbeat.timeout)
+			c.mu.Unlock()
 		case *redis.Subscription:
 			continue
 		default:
 			log.Debugf("home subscription returned unsupported message type %T", event)
 		}
 	}
+	return ctx.Err()
 }
 
 func receiveSubscriptionBefore(ctx context.Context, sub homeSubscription, deadline time.Time) (any, error) {

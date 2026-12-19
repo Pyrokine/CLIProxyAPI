@@ -42,7 +42,8 @@ func TestModelsRequestUsesFirstClientVersion(t *testing.T) {
 		Type: "models", Headers: headersToLowerMap(http.Header{"Authorization": {"Bearer synthetic"}}),
 		Query: queryToLowerMap(query),
 	}
-	if req.Query["client_version"] != "pi" || req.Query["other"] != "a, b" || req.Query["key"] != "synthetic-key" || req.Headers["authorization"] != "Bearer synthetic" {
+	if req.Query["client_version"] != "pi" || req.Query["other"] != "a, b" ||
+		req.Query["key"] != "synthetic-key" || req.Headers["authorization"] != "Bearer synthetic" {
 		t.Fatalf("models request = %+v", req)
 	}
 	query["client_version"] = []string{"", "cpa"}

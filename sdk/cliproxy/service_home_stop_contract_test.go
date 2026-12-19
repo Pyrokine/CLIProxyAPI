@@ -231,6 +231,7 @@ func TestServiceOriginalHomeSubscriberRecoveryInputs(t *testing.T) {
 }
 
 func TestServiceHeartbeatLossCancelsBlockedConfigFinalizationWithoutDrainingRegistry(t *testing.T) {
+	t.Chdir(t.TempDir())
 	const initial = "credential-concurrency:\n  lifecycle-config-revision: 1\n  " +
 		"cpa-heartbeat-timeout: 100ms\n  cpa-cancel-bound: " +
 		"100ms\n"
