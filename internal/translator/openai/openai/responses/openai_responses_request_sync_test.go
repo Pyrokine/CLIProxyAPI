@@ -470,8 +470,9 @@ func TestResponsesChatImageDetailAndToolOutputTypes(t *testing.T) {
 					body := convertResponsesRequestToChatCompletions("offline", request, false)
 					content := gjson.GetBytes(body, "messages.1.content")
 					if invalidField == "" {
-						if content.Get("0.image_url.detail").String() != "high" ||
-							content.Get("0.image_url.url").String() != "data:image/png;base64,AA==" {
+						image := gjson.GetBytes(body, "messages.2.content.1.image_url")
+						if content.Type != gjson.String || gjson.GetBytes(body, "messages.2.role").Str != "user" ||
+							image.Get("detail").Str != "high" || image.Get("url").Str != "data:image/png;base64,AA==" {
 							t.Fatalf("image output changed: %s", body)
 						}
 					} else if content.Type != gjson.String || content.String() != output {

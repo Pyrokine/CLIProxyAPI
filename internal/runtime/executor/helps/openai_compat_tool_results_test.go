@@ -112,6 +112,37 @@ func TestNormalizeOpenAIToolImageRelaysTextOnly(t *testing.T) {
 	}
 }
 
+func TestNormalizeOpenAIToolMediaGrouping(t *testing.T) {
+	body := []byte(`{"messages":[
+		{"role":"tool","tool_call_id":"first","content":"tool answer"},
+		{"role":"tool","tool_call_id":"second","content":"` + claudeToolResultDocumentPlaceholder + `"},
+		{"role":"user","content":[{"type":"text","text":"` + claudeToolResultMediaRelayNotice + `"},
+		{"type":"text","text":"Tool call first:"},{"type":"image_url","image_url":{"url":"data:image/png;base64,AA=="}},
+		{"type":"text","text":"Tool call second:"},{"type":"file","file":{"file_id":"doc"}},
+		{"type":"text","text":"my prompt"},{"type":"image_url","image_url":{"url":"https://example.invalid/user"}}]}]}`)
+	got := NormalizeOpenAIToolResultsTextOnly(body)
+	messages := gjson.GetBytes(got, "messages")
+	if messages.Get("0.content").Str != "tool answer\n\n"+openAIToolResultImageOmittedText ||
+		messages.Get("1.content").Str != claudeToolResultDocumentPlaceholder ||
+		messages.Get("2.content.0.text").Str != claudeToolResultDocumentRelayNotice ||
+		messages.Get("2.content.1.text").Str != "Tool call second:" ||
+		messages.Get("2.content.2.file.file_id").Str != "doc" ||
+		messages.Get("2.content.3.text").Str != "my prompt" || messages.Get("2.content.4.image_url.url").Str == "" ||
+		string(NormalizeOpenAIToolResultsTextOnly(got)) != string(got) {
+		t.Fatalf("wrong tool attribution or user content: %s", got)
+	}
+	quoted := strings.Replace(string(body), `"text":"my prompt"`, `"text":"Tool call first:"`, 1)
+	got = NormalizeOpenAIToolResultsTextOnly([]byte(quoted))
+	if gjson.GetBytes(got, "messages.2.content.3.text").Str != "Tool call first:" ||
+		gjson.GetBytes(got, "messages.2.content.4.image_url.url").Str != "https://example.invalid/user" {
+		t.Fatalf("consumed user media after a repeated label: %s", got)
+	}
+	ordinary := strings.Replace(string(body), `"content":[`, `"content":[{"type":"text","text":"my prompt"},`, 1)
+	if got := NormalizeOpenAIToolResultsTextOnly([]byte(ordinary)); string(got) != ordinary {
+		t.Fatalf("treated a quoted notice as a relay: %s", got)
+	}
+}
+
 func TestNormalizeOpenAIToolResultsTextOnlyRelayedImages(t *testing.T) {
 	for _, test := range []struct {
 		name  string

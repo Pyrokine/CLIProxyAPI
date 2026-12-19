@@ -529,6 +529,7 @@ func convertOpenAIResponsesRequestToOpenAIChatCompletions(modelName string, inpu
 			ambiguous = append(ambiguous, id)
 		}
 		messages = translatorcommon.AlignOpenAIToolCallMessages(messages, ambiguous...)
+		messages = relayResponsesToolMedia(messages)
 		out = translatorcommon.SetRawArrayItems(out, "messages", messages)
 	}
 
@@ -637,7 +638,8 @@ func setResponsesToolOutputContent(toolMessage []byte, output gjson.Result) []by
 		structured = gjson.Parse(output.String())
 	}
 
-	if !responsesToolOutputHasImage(structured) || output.Type == gjson.String && !responsesStringifiedToolOutputHasImage(structured) {
+	if !responsesToolOutputHasMedia(structured) ||
+		output.Type == gjson.String && !responsesValidStringifiedMedia(structured) {
 		toolMessage, _ = sjson.SetBytes(
 			toolMessage,
 			"content",
@@ -653,7 +655,7 @@ func setResponsesToolOutputContent(toolMessage []byte, output gjson.Result) []by
 	return toolMessage
 }
 
-func responsesStringifiedToolOutputHasImage(output gjson.Result) bool {
+func responsesValidStringifiedMedia(output gjson.Result) bool {
 	if !output.IsArray() {
 		return false
 	}
@@ -662,6 +664,9 @@ func responsesStringifiedToolOutputHasImage(output gjson.Result) bool {
 			return false
 		}
 		switch part.Get("type").Str {
+		case "input_file", "file":
+			// A stringified file reference stays text; it is not an explicit attachment.
+			return false
 		case "image_url", "input_image":
 			image := part.Get("image_url.url")
 			detail := part.Get("image_url.detail")
@@ -700,17 +705,22 @@ func responsesStringifiedToolOutputHasImage(output gjson.Result) bool {
 	return true
 }
 
-func responsesToolOutputHasImage(output gjson.Result) bool {
+func responsesToolOutputHasMedia(output gjson.Result) bool {
 	if !output.IsArray() {
 		return false
 	}
-	hasImage := false
+	hasMedia := false
 	for _, part := range output.Array() {
 		switch part.Get("type").String() {
 		case "text", "input_text", "output_text":
 			if part.Get("text").Type != gjson.String {
 				return false
 			}
+		case "input_file", "file":
+			if len(responsesToolFile(part)) == 0 {
+				return false
+			}
+			hasMedia = true
 		case "image_url", "input_image":
 			if responsesToolOutputImageURL(part) == "" {
 				return false
@@ -722,12 +732,12 @@ func responsesToolOutputHasImage(output gjson.Result) bool {
 			if detail.Exists() && detail.Type != gjson.String {
 				return false
 			}
-			hasImage = true
+			hasMedia = true
 		default:
 			return false
 		}
 	}
-	return hasImage
+	return hasMedia
 }
 
 func responsesChatToolOutputPart(part gjson.Result) []byte {
@@ -736,6 +746,8 @@ func responsesChatToolOutputPart(part gjson.Result) []byte {
 		content := []byte(`{"type":"text","text":""}`)
 		content, _ = sjson.SetBytes(content, "text", part.Get("text").String())
 		return content
+	case "file", "input_file":
+		return responsesToolFile(part)
 	case "image_url", "input_image":
 		content := []byte(`{"type":"image_url","image_url":{"url":""}}`)
 		content, _ = sjson.SetBytes(content, "image_url.url", responsesToolOutputImageURL(part))
@@ -751,14 +763,14 @@ func responsesChatToolOutputPart(part gjson.Result) []byte {
 }
 
 func responsesToolOutputImageURL(part gjson.Result) string {
-	url := part.Get("image_url.url")
+	imageURL := part.Get("image_url.url")
 	if part.Get("type").String() == "input_image" {
-		url = part.Get("image_url")
+		imageURL = part.Get("image_url")
 	}
-	if url.Type != gjson.String {
+	if imageURL.Type != gjson.String {
 		return ""
 	}
-	return strings.TrimSpace(url.String())
+	return strings.TrimSpace(imageURL.String())
 }
 
 func responsesToolOutputImageDetail(part gjson.Result) string {
@@ -823,4 +835,116 @@ func combineOpenAIResponsesReasoning(existing, incoming string) string {
 func isUsableResponsesReasoning(reasoning string) bool {
 	trimmed := strings.TrimSpace(reasoning)
 	return trimmed != "" && trimmed != "[reasoning unavailable]"
+}
+
+func responsesToolFile(part gjson.Result) []byte {
+	if part.Get("type").Str == "file" {
+		part = part.Get("file")
+	}
+	if strings.TrimSpace(part.Get("file_id").Str) == "" && strings.TrimSpace(part.Get("file_data").Str) == "" {
+		return nil
+	}
+	out := []byte(`{"type":"file","file":{}}`)
+	for _, key := range []string{"file_id", "file_data", "filename"} {
+		if value := part.Get(key).Str; value != "" {
+			out, _ = sjson.SetBytes(out, "file."+key, value)
+		}
+	}
+	return out
+}
+
+func responsesTextPart(text string) []byte {
+	part, _ := sjson.SetBytes([]byte(`{"type":"text"}`), "text", text)
+	return part
+}
+
+func followingUserText(message []byte) [][]byte {
+	if gjson.GetBytes(message, "role").Str != "user" {
+		return nil
+	}
+	content := gjson.GetBytes(message, "content")
+	if content.Type == gjson.String && strings.TrimSpace(content.Str) != "" {
+		return [][]byte{responsesTextPart(content.Str)}
+	}
+	var parts [][]byte
+	hasText := false
+	for _, part := range content.Array() {
+		if part.Get("type").Str != "text" {
+			return nil
+		}
+		hasText = hasText || strings.TrimSpace(part.Get("text").Str) != ""
+		parts = append(parts, []byte(part.Raw))
+	}
+	if !hasText {
+		return nil
+	}
+	return parts
+}
+
+// Chat tool messages carry text. Move their attachments only after parallel results have been aligned.
+func relayResponsesToolMedia(messages [][]byte) [][]byte {
+	var out [][]byte
+	start := 0
+	for i := 0; i < len(messages); {
+		if gjson.GetBytes(messages[i], "role").Str != "tool" {
+			i++
+			continue
+		}
+		end := i + 1
+		for end < len(messages) && gjson.GetBytes(messages[end], "role").Str == "tool" {
+			end++
+		}
+		var relay [][]byte
+		for j := i; j < end; j++ {
+			content := gjson.GetBytes(messages[j], "content")
+			if !content.IsArray() {
+				continue
+			}
+			var media [][]byte
+			var texts []string
+			for _, part := range content.Array() {
+				switch part.Get("type").Str {
+				case "image_url", "file":
+					media = append(media, []byte(part.Raw))
+				case "text":
+					texts = append(texts, part.Get("text").Str)
+				}
+			}
+			if len(media) == 0 {
+				continue
+			}
+			text := strings.Join(texts, "\n")
+			if strings.TrimSpace(text) == "" {
+				text = "[Tool attachments follow in the next user message.]"
+			}
+			messages[j], _ = sjson.SetBytes(messages[j], "content", text)
+			if len(relay) == 0 {
+				relay = append(relay, responsesTextPart("Attachments returned by the preceding tool calls:"))
+			}
+			if end-i > 1 {
+				id := gjson.GetBytes(messages[j], "tool_call_id").Str
+				relay = append(relay, responsesTextPart("Tool call "+id+":"))
+			}
+			relay = append(relay, media...)
+		}
+		i = end
+		if len(relay) == 0 {
+			continue
+		}
+		out = append(out, messages[start:end]...)
+		user := []byte(`{"role":"user"}`)
+		if end < len(messages) {
+			if parts := followingUserText(messages[end]); len(parts) > 0 {
+				user = messages[end]
+				relay = append(relay, parts...)
+				i++
+			}
+		}
+		out = append(out, translatorcommon.SetRawArrayItems(user, "content", relay))
+		start = i
+	}
+	if out == nil {
+		return messages
+	}
+	return append(out, messages[start:]...)
 }

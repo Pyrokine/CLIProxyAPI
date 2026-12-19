@@ -135,6 +135,44 @@ func TestOpenAICompatResponsesStreamFinalizesOnlyAfterFinishOrDone(t *testing.T)
 	}
 }
 
+func TestOpenAICompatResponsesTextOnlyRelay(t *testing.T) {
+	ex := NewOpenAICompatExecutor(
+		"openai-compatibility", &config.Config{
+			OpenAICompatibility: []config.OpenAICompatibility{
+				{
+					Name:   "compat",
+					Models: []config.OpenAICompatibilityModel{{Name: "text", InputModalities: []string{"text"}}},
+				},
+			},
+		},
+	)
+	auth := &cliproxyauth.Auth{
+		Provider: "openai-compatibility", Attributes: map[string]string{
+			"compat_name": "compat", "provider_key": "compat",
+		},
+	}
+	const body = `{"input":[{"role":"user","content":"q"},
+		{"type":"function_call","name":"one","call_id":"a","arguments":"{}"},
+		{"type":"function_call","name":"two","call_id":"b","arguments":"{}"},
+		{"type":"function_call_output","call_id":"a","output":[
+		{"type":"input_image","image_url":"data:image/png;base64,AA=="}]},
+		{"type":"function_call_output","call_id":"b","output":"answer"},{"role":"user","content":"follow"}]}`
+	req := cliproxyexecutor.Request{Model: "text", Payload: []byte(body)}
+	opts := cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatOpenAIResponse}
+	out, _, err := ex.prepareOpenAICompatPayload(
+		t.Context(), auth, &req, opts, sdktranslator.FormatOpenAI,
+		"text", nil, false, false,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gjson.GetBytes(out, "messages.2.content").Str != "[image omitted: unsupported by upstream]" ||
+		gjson.GetBytes(out, "messages.3.content").Str != "answer" || !strings.Contains(string(out), "follow") ||
+		strings.Contains(string(out), "image_url") {
+		t.Fatalf("unexpected image relay: %s", out)
+	}
+}
+
 func TestOpenAICompatExecutorToolResultContentByInputModalities(t *testing.T) {
 	tests := []struct {
 		name            string

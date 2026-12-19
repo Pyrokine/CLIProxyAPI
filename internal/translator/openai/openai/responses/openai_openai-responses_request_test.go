@@ -325,7 +325,8 @@ func TestResponsesStringifiedImagesRequireCompleteValidMedia(t *testing.T) {
 			t.Fatalf("text was unpacked: %s", out)
 		}
 	}
-	valid := `[{"type":"input_text","text":"caption"},{"type":"input_image","image_url":"https://example.test/image.png","detail":"original"}]`
+	valid := `[{"type":"input_text","text":"caption"},` +
+		`{"type":"input_image","image_url":"https://example.test/image.png","detail":"original"}]`
 	out := setResponsesToolOutputContent([]byte(`{}`), gjson.Result{Type: gjson.String, Str: valid})
 	if !gjson.GetBytes(out, "content").IsArray() || gjson.GetBytes(out, "content.1.image_url.detail").Str != "high" {
 		t.Fatalf("valid image array lost: %s", out)

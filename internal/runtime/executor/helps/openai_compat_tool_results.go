@@ -12,9 +12,17 @@ import (
 )
 
 const (
-	openAIToolResultImageOmittedText = "[image omitted: unsupported by upstream]"
-	claudeToolResultImageRelayNotice = "Images returned by the preceding tool call(s):"
-	claudeToolResultImagePlaceholder = "[Tool returned image content; the images follow in the next user message.]"
+	openAIToolResultImageOmittedText    = "[image omitted: unsupported by upstream]"
+	claudeToolResultImageRelayNotice    = "Images returned by the preceding tool call(s):"
+	claudeToolResultImagePlaceholder    = "[Tool returned image content; the images follow in the next user message.]"
+	claudeToolResultMediaRelayNotice    = "Media returned by the preceding tool call(s):"
+	claudeToolResultDocumentRelayNotice = "Documents returned by the preceding tool call(s):"
+	claudeToolResultMediaPlaceholder    = "[Tool returned media content; " +
+		"the attachments follow in the next user message.]"
+	claudeToolResultDocumentPlaceholder = "[Tool returned document content; " +
+		"the documents follow in the next user message.]"
+	responsesRelayPlaceholder = "[Tool attachments follow in the next user message.]"
+	responsesRelayNotice      = "Attachments returned by the preceding tool calls:"
 )
 
 // ShouldNormalizeOpenAIToolResultsForModel reports whether the selected model
@@ -70,27 +78,44 @@ func NormalizeOpenAIToolResultsTextOnly(payload []byte) []byte {
 			lastTool = len(result)
 		case "user":
 			if lastTool >= 0 && content.IsArray() {
-				parts := make([]string, 0)
-				notice, images := false, false
-				for _, part := range content.Array() {
-					if part.Get("type").String() == "text" &&
-						part.Get("text").String() == claudeToolResultImageRelayNotice {
-						notice = true
-					} else if isOpenAIImageToolResultPart(part) {
-						images = true
-					} else {
-						parts = append(parts, part.Raw)
+				owners := make(map[string]int)
+				first := lastTool
+				for i := lastTool; i >= 0 && gjson.Get(result[i], "role").Str == "tool"; i-- {
+					first = i
+					if id := gjson.Get(result[i], "tool_call_id").Str; id != "" {
+						owners["Tool call "+id+":"] = i
 					}
 				}
-				if notice && images {
-					if !marked {
-						text := gjson.Get(result[lastTool], "content").String()
-						if !strings.Contains(text, openAIToolResultImageOmittedText) {
-							if text != "" {
-								text += "\n\n"
+				parts, omitted := stripOpenAIToolRelayImages(content.Array(), owners, first < lastTool)
+				if len(omitted) != 0 {
+					if file, unlabelled := omitted[-1]; unlabelled && !marked {
+						owner := lastTool
+						for i := first; i <= lastTool; i++ {
+							if gjson.Get(result[i], "content").Str == claudeToolResultMediaPlaceholder {
+								owner = i
+								break
 							}
-							result[lastTool] = setText(result[lastTool], text+openAIToolResultImageOmittedText)
 						}
+						omitted[owner] = file
+					}
+					delete(omitted, -1)
+					for owner, hasFile := range omitted {
+						text := gjson.Get(result[owner], "content").Str
+						if strings.Contains(text, openAIToolResultImageOmittedText) {
+							continue
+						}
+						switch text {
+						case claudeToolResultMediaPlaceholder, responsesRelayPlaceholder,
+							"[Tool returned attachments; they follow in the next user message.]":
+							text = ""
+							if hasFile {
+								text = claudeToolResultDocumentPlaceholder
+							}
+						}
+						if text != "" {
+							text += "\n\n"
+						}
+						result[owner] = setText(result[owner], text+openAIToolResultImageOmittedText)
 					}
 					lastTool, marked = -1, false
 					if len(parts) == 0 {
@@ -121,6 +146,64 @@ func NormalizeOpenAIToolResultsTextOnly(payload []byte) []byte {
 		return payload
 	}
 	return updated
+}
+
+// Only consume the generated prefix. A user can append unrelated files and images to the same message.
+func stripOpenAIToolRelayImages(parts []gjson.Result, owners map[string]int, parallel bool) ([]string, map[int]bool) {
+	if len(parts) < 2 || parts[0].Get("type").Str != "text" {
+		return nil, nil
+	}
+	label := parts[0].Get("text").Str
+	mixed := label == claudeToolResultMediaRelayNotice || label == responsesRelayNotice ||
+		label == "Attachments returned by the preceding tool call(s):"
+	if !mixed && label != claudeToolResultImageRelayNotice {
+		return nil, nil
+	}
+	omitted := make(map[int]bool)
+	var documents []string
+	i := 1
+	for i < len(parts) {
+		owner, start := -1, i
+		label := parts[i].Get("text").Str
+		if index, ok := owners[label]; parallel && ok && parts[i].Get("type").Str == "text" {
+			owner = index
+			delete(owners, label)
+			i++
+		}
+		firstMedia := i
+		var file, image bool
+		for i < len(parts) {
+			part := parts[i]
+			if isOpenAIImageToolResultPart(part) {
+				image = true
+			} else if mixed && part.Get("type").Str == "file" {
+				if !file && owner >= 0 {
+					documents = append(documents, parts[start].Raw)
+				}
+				file = true
+				documents = append(documents, part.Raw)
+			} else {
+				break
+			}
+			i++
+		}
+		if i == firstMedia {
+			i = start
+			break
+		}
+		if image {
+			omitted[owner] = file
+		}
+	}
+	var kept []string
+	if len(documents) > 0 {
+		kept = append(kept, `{"type":"text","text":"`+claudeToolResultDocumentRelayNotice+`"}`)
+		kept = append(kept, documents...)
+	}
+	for _, part := range parts[i:] {
+		kept = append(kept, part.Raw)
+	}
+	return kept, omitted
 }
 
 // NormalizeClaudeToolResultsTextOnly removes image parts before Claude requests

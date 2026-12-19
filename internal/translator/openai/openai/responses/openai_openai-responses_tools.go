@@ -54,7 +54,7 @@ func convertResponsesDeclarationToOpenAIChat(declaration translatorcommon.Respon
 			`:{"type":"object","properties":{"input":{"type":"string"}},"required":` +
 			`["input"]}}}`))
 		chatTool, _ = sjson.SetBytes(chatTool, "function.name", declaration.QualifiedName)
-		if description := responsesToolDescription(tool); description != "" {
+		if description := util.ResponsesCustomToolDescription(tool); description != "" {
 			chatTool, _ = sjson.SetBytes(chatTool, "function.description", description)
 		}
 		return chatTool, true

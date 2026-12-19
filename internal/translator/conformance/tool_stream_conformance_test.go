@@ -2474,7 +2474,7 @@ func TestResponsesToClaudePreservesToolResultStatusAndMedia(t *testing.T) {
 	}
 }
 
-func TestRegisteredResponsesChatKeepsPDFAndExistingToolMediaPlacement(t *testing.T) {
+func TestRegisteredResponsesChatKeepsPDFAndRelaysToolImageAfterResult(t *testing.T) {
 	const pdfURL = "data:application/pdf;base64,JVBERi0xLjQK"
 	const imageURL = "data:image/png;base64,YQ=="
 	for _, model := range []string{"chat-fixture", "copilot/fixture"} {
@@ -2496,10 +2496,12 @@ func TestRegisteredResponsesChatKeepsPDFAndExistingToolMediaPlacement(t *testing
 				}
 				messages := gjson.GetBytes(out, "messages")
 				for path, want := range map[string]string{
-					"#": "3", "0.role": "user", "0.content.0.type": "file", "0.content.0.file.filename": "report.pdf",
+					"#": "4", "0.role": "user", "0.content.0.type": "file", "0.content.0.file.filename": "report.pdf",
 					"0.content.0.file.file_data": pdfURL,
-					"1.tool_calls.0.id":          "image", "2.role": "tool", "2.tool_call_id": "image",
-					"2.content.0.text": "found", "2.content.1.image_url.url": imageURL,
+					"1.role":                     "assistant", "1.tool_calls.0.id": "image",
+					"2.role": "tool", "2.tool_call_id": "image", "2.content": "found",
+					"3.role": "user", "3.content.#": "2", "3.content.0.type": "text",
+					"3.content.1.type": "image_url", "3.content.1.image_url.url": imageURL,
 				} {
 					if got := messages.Get(path).String(); got != want {
 						t.Errorf("messages.%s = %q, want %q: %s", path, got, want, out)

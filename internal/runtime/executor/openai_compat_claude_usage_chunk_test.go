@@ -20,11 +20,13 @@ func TestOpenAICompatClaudeUpstreamMidstreamUsageDoesNotStopContent(t *testing.T
 			map[bool]string{false: "truncated", true: "complete"}[finished], func(t *testing.T) {
 				plugin := &captureUsagePlugin{records: make(chan usage.Record, 2)}
 				registerTestUsagePlugin(t, plugin)
-				wire := "data: {\"id\":\"synthetic\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"first\"},\"finish_reason\":null}]}\n\n" +
-					"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":2,\"total_tokens\":7}}\n\n" +
-					"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"after usage\"},\"finish_reason\":null}]}\n\n"
+				wire := `data: {"id":"synthetic","choices":[{"index":0,` +
+					`"delta":{"role":"assistant","content":"first"},"finish_reason":null}]}` + "\n\n" +
+					`data: {"choices":[],"usage":{"prompt_tokens":5,"completion_tokens":2,"total_tokens":7}}` + "\n\n" +
+					`data: {"choices":[{"index":0,"delta":{"content":"after usage"},"finish_reason":null}]}` + "\n\n"
 				if finished {
-					wire += "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":3,\"total_tokens\":8}}\n\ndata: [DONE]\n\n"
+					wire += `data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}],` +
+						`"usage":{"prompt_tokens":5,"completion_tokens":3,"total_tokens":8}}` + "\n\ndata: [DONE]\n\n"
 				}
 				ctx := usage.WithRequestedModelAlias(t.Context(), t.Name())
 				ctx = util.WithRoundTripper(
@@ -43,8 +45,9 @@ func TestOpenAICompatClaudeUpstreamMidstreamUsageDoesNotStopContent(t *testing.T
 							"api_key": "synthetic-token", "base_url": "https://compat.example.invalid/v1",
 						},
 					}, cliproxyexecutor.Request{
-						Model:   "synthetic-model",
-						Payload: []byte(`{"model":"synthetic-model","max_tokens":100,"messages":[{"role":"user","content":"hello"}]}`),
+						Model: "synthetic-model",
+						Payload: []byte(`{"model":"synthetic-model","max_tokens":100,` +
+							`"messages":[{"role":"user","content":"hello"}]}`),
 					}, cliproxyexecutor.Options{
 						SourceFormat: translator.FormatClaude, ResponseFormat: translator.FormatClaude,
 					},

@@ -52,13 +52,16 @@ func TestResponsesIdentityRequestAdditionalToolsStructuredOutputAndBatching(t *t
 	if got := messages[1].Get("content").String(); got != "applied" {
 		t.Fatalf("custom output = %q, want applied", got)
 	}
-	if got := messages[2].Get("content.0.type").String(); got != "text" {
-		t.Fatalf("structured output text type = %q, want text", got)
+	if got := messages[2].Get("content").String(); got != "preview" {
+		t.Fatalf("tool text = %q, want preview", got)
 	}
-	if got := messages[2].Get("content.1.image_url.url").String(); got != "data:image/png;base64,AAAA" {
+	if got := messages[3].Get("content.2.image_url.url").String(); got != "data:image/png;base64,AAAA" {
 		t.Fatalf("structured output image URL = %q", got)
 	}
-	if got := messages[3].Get("content").String(); got != "continue" {
+	if messages[3].Get("role").Str != "user" || messages[3].Get("content.1.text").Str != "Tool call call_inspect:" {
+		t.Fatalf("tool result lost its attribution: %s", messages[3].Raw)
+	}
+	if got := messages[3].Get("content.3.text").String(); got != "continue" {
 		t.Fatalf("deferred message = %q, want continue", got)
 	}
 }
