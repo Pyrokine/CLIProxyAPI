@@ -16,7 +16,9 @@ func TestResponsesWebsocketTransportReceiptRejectsUnsuccessfulCompletion(t *test
 	} {
 		t.Run(
 			field, func(t *testing.T) {
-				payload := []byte(`{"type":"response.completed","response":{"id":"first-response","output":[],` + field + `}}`)
+				payload := []byte(
+					`{"type":"response.completed","response":{"id":"first-response","output":[],` + field + `}}`,
+				)
 				frames, result, _ := runResponsesWebsocketForwardError(t, payload, nil, false, true)
 				wantFailure := !strings.HasSuffix(field, ":null")
 				if len(frames) != 1 || result.ackCount != 1 || (result.ackErr != nil) != wantFailure {

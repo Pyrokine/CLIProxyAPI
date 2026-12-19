@@ -81,7 +81,10 @@ func TestResponsesWebsocketErrorNormalizesMalformedNodes(t *testing.T) {
 			t.Fatalf("normalized = %s", payload)
 		}
 	}
-	payload, err := sanitizeOpenAIWebsocketErrorFrame([]byte(`{"type":"error","error":{"code":503,"status":"UNAVAILABLE","api_key":"synthetic-secret","message":"https://internal.example.invalid/private"}}`))
+	payload, err := sanitizeOpenAIWebsocketErrorFrame(
+		[]byte(`{"type":"error","error":{"code":503,"status":"UNAVAILABLE",` +
+			`"api_key":"synthetic-secret","message":"https://internal.example.invalid/private"}}`),
+	)
 	if err != nil {
 		t.Fatal(err)
 	}

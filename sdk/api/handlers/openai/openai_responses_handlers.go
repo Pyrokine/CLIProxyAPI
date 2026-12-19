@@ -78,6 +78,7 @@ type responsesStreamFrameWriter struct {
 	holding       bool
 	deferTerminal bool
 	failedWritten bool
+	codexClient   bool
 	err           error
 }
 
@@ -87,15 +88,21 @@ func (w *responsesStreamFrameWriter) writeFrames(frames [][]byte) {
 	}
 	for _, frame := range frames {
 		if !w.deferTerminal || (!w.holding && !isResponsesTerminalSSEFrame(frame)) {
+			failed := false
+			if payload, hasData, valid := responsesSSEDataPayload(frame); hasData && valid {
+				kind := responsesSSEType(frame, payload)
+				failed = kind == "response.failed" || kind == "error"
+				if w.codexClient && kind == "error" {
+					status := responsesPayloadErrorStatus(payload, http.StatusBadGateway)
+					chunk := handlers.BuildOpenAIResponsesStreamFailedChunk(status, string(payload), 0)
+					frame = fmt.Appendf(nil, "event: response.failed\ndata: %s\n\n", chunk)
+				}
+			}
 			if err := writeResponsesSSEChunk(w.writer, frame); err != nil {
 				w.err = err
 				return
 			}
-			if payload, hasData, valid := responsesSSEDataPayload(frame); hasData && valid && gjson.GetBytes(
-				payload, "type",
-			).String() == "response.failed" {
-				w.failedWritten = true
-			}
+			w.failedWritten = w.failedWritten || failed
 			continue
 		}
 		w.holding = true
@@ -146,20 +153,14 @@ func isResponsesTerminalSSEFrame(frame []byte) bool {
 	}
 }
 
-func writeResponsesStreamError(c *gin.Context, errMsg *handlers.ErrorMessage) error {
+func writeResponsesStreamError(h *handlers.BaseAPIHandler, c *gin.Context, errMsg *handlers.ErrorMessage) error {
 	errMsg = sanitizeOpenAIUpstreamError(errMsg)
 	if c == nil || c.Writer == nil || errMsg == nil {
 		return nil
 	}
-	status := http.StatusInternalServerError
-	if errMsg.StatusCode > 0 {
-		status = errMsg.StatusCode
-	}
-	errText := http.StatusText(status)
-	if errMsg.Error != nil && errMsg.Error.Error() != "" {
-		errText = errMsg.Error.Error()
-	}
-	if isCodexResponsesClientRequest(c) {
+	status, body := h.ClientErrorResponse(errMsg)
+	errText := safeOpenAIUpstreamErrorText(string(body))
+	if isCodexResponsesClientRequest(c, h) {
 		chunk := handlers.BuildOpenAIResponsesStreamFailedChunk(status, errText, 0)
 		return handlers.WriteStreamBytes(
 			c.Writer, []byte("\nevent: response.failed\ndata: "), chunk, []byte("\n\n"),
@@ -169,15 +170,17 @@ func writeResponsesStreamError(c *gin.Context, errMsg *handlers.ErrorMessage) er
 	return handlers.WriteStreamBytes(c.Writer, []byte("\nevent: error\ndata: "), chunk, []byte("\n\n"))
 }
 
-func writeResponsesStreamTerminalError(c *gin.Context, errMsg *handlers.ErrorMessage) error {
+func writeResponsesStreamTerminalError(
+	h *handlers.BaseAPIHandler, c *gin.Context, errMsg *handlers.ErrorMessage,
+) error {
 	if c == nil || errMsg == nil {
 		return nil
 	}
 	if shouldExposeResponsesUpstreamError(errMsg) {
-		return writeResponsesStreamError(c, errMsg)
+		return writeResponsesStreamError(h, c, errMsg)
 	}
 	return writeResponsesStreamError(
-		c, &handlers.ErrorMessage{
+		h, c, &handlers.ErrorMessage{
 			StatusCode: http.StatusBadGateway,
 			Error:      errors.New(http.StatusText(http.StatusBadGateway)),
 		},
@@ -195,10 +198,10 @@ func (h *ResponsesAPIHandler) writeInitialResponsesStreamError(
 		c.Writer, flusher, func() error {
 			switch {
 			case c.Writer.Written():
-				return writeResponsesStreamTerminalError(c, errMsg)
-			case isResponsesEmptyStreamError(errMsg.Error) && !isCodexResponsesClientRequest(c):
+				return writeResponsesStreamTerminalError(h.BaseAPIHandler, c, errMsg)
+			case isResponsesEmptyStreamError(errMsg.Error) && !isCodexResponsesClientRequest(c, h.BaseAPIHandler):
 				setSSEHeaders()
-				return writeResponsesStreamTerminalError(c, errMsg)
+				return writeResponsesStreamTerminalError(h.BaseAPIHandler, c, errMsg)
 			default:
 				return h.WriteErrorResponseWithError(c, errMsg)
 			}
@@ -208,11 +211,24 @@ func (h *ResponsesAPIHandler) writeInitialResponsesStreamError(
 	return errWrite
 }
 
-func isCodexResponsesClientRequest(c *gin.Context) bool {
+func isCodexResponsesClientRequest(c *gin.Context, h *handlers.BaseAPIHandler) bool {
 	if c == nil || c.Request == nil {
 		return false
 	}
-	if multiagentv2.IsCodexClientUserAgent(c.GetHeader("User-Agent")) {
+	if value, ok := c.Get(codexResponseClientKey); ok {
+		return value == true
+	}
+	var extra []string
+	if cfg := h.ConfigSnapshot(); cfg != nil {
+		extra = cfg.Client.Codex.ExtraUserAgents
+	}
+	return codexResponseClient(c, extra)
+}
+
+const codexResponseClientKey = "responses.codex_client"
+
+func codexResponseClient(c *gin.Context, extra []string) bool {
+	if multiagentv2.IsCodexClientUserAgent(c.GetHeader("User-Agent"), extra...) {
 		return true
 	}
 
@@ -221,6 +237,12 @@ func isCodexResponsesClientRequest(c *gin.Context) bool {
 	switch application {
 	case "codex desktop", "codex-tui", "codex_cli_rs":
 		return true
+	}
+	for _, raw := range extra {
+		product := strings.TrimRight(strings.ToLower(strings.TrimSpace(raw)), "/")
+		if product != "" && (originator == product || strings.HasPrefix(originator, product+"/")) {
+			return true
+		}
 	}
 	return strings.TrimSpace(c.GetHeader("X-Codex-Window-Id")) != "" ||
 		strings.TrimSpace(c.GetHeader("X-Codex-Turn-Metadata")) != ""
@@ -284,29 +306,27 @@ func (h *ResponsesAPIHandler) OpenAIResponsesModels(c *gin.Context) {
 }
 
 func (h *ResponsesAPIHandler) prepareCodexMultiAgentV2Tools(c *gin.Context, payload []byte) []byte {
-	cfg := h.ConfigSnapshot()
-	if cfg == nil {
-		return payload
+	var extra []string
+	var enabled bool
+	if cfg := h.ConfigSnapshot(); cfg != nil {
+		extra = cfg.Client.Codex.ExtraUserAgents
+		enabled = cfg.CodexOptimizeMultiAgentV2
 	}
-
 	requestCtx := context.Background()
 	var requestHeaders http.Header
 	if c != nil && c.Request != nil {
 		requestCtx = c.Request.Context()
 		requestHeaders = c.Request.Header
+		c.Set(codexResponseClientKey, codexResponseClient(c, extra))
 	}
 	requestCtx = util.WithGinContext(requestCtx, c)
 
-	homeEnabled := h.AuthManager != nil && h.AuthManager.HomeEnabled()
+	homeEnabled := h.BaseAPIHandler != nil && h.AuthManager.HomeEnabled()
 	updated, prepared := multiagentv2.PrepareCodexMultiAgentV2Tools(
-		requestCtx,
-		requestHeaders,
-		payload,
-		cfg.CodexOptimizeMultiAgentV2,
-		homeEnabled,
+		requestCtx, requestHeaders, payload, enabled, homeEnabled, extra...,
 	)
-	if prepared && c != nil {
-		c.Set(multiagentv2.CodexMultiAgentV2ToolsPreparedContextKey, true)
+	if c != nil {
+		c.Set(multiagentv2.CodexMultiAgentV2ToolsPreparedContextKey, prepared)
 	}
 	return updated
 }
@@ -378,7 +398,7 @@ func (h *ResponsesAPIHandler) Compact(c *gin.Context) {
 
 	c.Header("Content-Type", "application/json")
 	modelName := gjson.GetBytes(rawJSON, "model").String()
-	cliCtx, cliCancel := h.GetContextWithCancel(h, c, context.Background())
+	cliCtx, cliCancel := h.GetContextWithCancel(h, c, c.Request.Context())
 	cliCtx = withResponsesContinuationAuthPin(cliCtx, rawJSON)
 	stopKeepAlive := h.StartNonStreamingKeepAlive(c, cliCtx)
 	resp, upstreamHeaders, errMsg := h.ExecuteWithAuthManager(
@@ -406,7 +426,7 @@ func (h *ResponsesAPIHandler) handleNonStreamingResponse(c *gin.Context, rawJSON
 	c.Header("Content-Type", "application/json")
 
 	modelName := gjson.GetBytes(rawJSON, "model").String()
-	cliCtx, cliCancel := h.GetContextWithCancel(h, c, context.Background())
+	cliCtx, cliCancel := h.GetContextWithCancel(h, c, c.Request.Context())
 	cliCtx = withResponsesContinuationAuthPin(cliCtx, rawJSON)
 	stopKeepAlive := h.StartNonStreamingKeepAlive(c, cliCtx)
 
@@ -520,7 +540,7 @@ func (h *ResponsesAPIHandler) handleStreamingResponse(c *gin.Context, rawJSON []
 
 	// New core execution path
 	modelName := gjson.GetBytes(rawJSON, "model").String()
-	cliCtx, cliCancel := h.GetContextWithCancel(h, c, context.Background())
+	cliCtx, cliCancel := h.GetContextWithCancel(h, c, c.Request.Context())
 	cliCtx = withResponsesContinuationAuthPin(cliCtx, rawJSON)
 
 	var upstreamHeaders http.Header
@@ -693,8 +713,10 @@ func (h *ResponsesAPIHandler) forwardResponsesStreamChunksWithMode(
 	if acc == nil {
 		acc = newResponsesSSEFrameAccumulator()
 	}
-	acc.isCodexClient = isCodexResponsesClientRequest(c)
-	frameWriter := &responsesStreamFrameWriter{writer: c.Writer, deferTerminal: deferTerminal}
+	acc.isCodexClient = isCodexResponsesClientRequest(c, h.BaseAPIHandler)
+	frameWriter := &responsesStreamFrameWriter{
+		writer: c.Writer, deferTerminal: deferTerminal, codexClient: acc.isCodexClient,
+	}
 	doneError := func() error {
 		if err := acc.Err(); err != nil {
 			return err
@@ -706,10 +728,7 @@ func (h *ResponsesAPIHandler) forwardResponsesStreamChunksWithMode(
 			return err
 		}
 		writeErr := writeResponsesStreamTerminalError(
-			c, &handlers.ErrorMessage{
-				StatusCode: http.StatusBadGateway,
-				Error:      err,
-			},
+			h.BaseAPIHandler, c, &handlers.ErrorMessage{StatusCode: http.StatusBadGateway, Error: err},
 		)
 		if writeErr == nil {
 			writeErr = handlers.FlushStreamResponse(c.Writer, flusher)
@@ -746,7 +765,7 @@ func (h *ResponsesAPIHandler) forwardResponsesStreamChunksWithMode(
 				if acc.failure != nil || frameWriter.failedWritten {
 					return nil
 				}
-				return writeResponsesStreamTerminalError(c, errMsg)
+				return writeResponsesStreamTerminalError(h.BaseAPIHandler, c, errMsg)
 			},
 			WriteDone: func() error {
 				frameWriter.writeFrames(acc.Finalize())

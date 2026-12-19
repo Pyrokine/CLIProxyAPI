@@ -300,7 +300,7 @@ func (h *APIHandler) handleStreamGenerateContent(c *gin.Context, modelName strin
 				handlers.MarkStreamRequestFailure(c, errMsg.Error)
 				errWrite = handlers.DeliverTerminalStreamResponse(
 					c.Writer, flusher, func() error {
-						return writeGeminiStreamError(c, alt, errMsg)
+						return writeGeminiStreamError(h.BaseAPIHandler, c, alt, errMsg)
 					},
 				)
 				handlers.AcknowledgeStreamError(errMsg, errWrite)
@@ -434,25 +434,19 @@ func forwardStream(
 				return handlers.KeepAliveWriteResult{Written: err == nil, Bytes: 2, Err: err}
 			},
 			WriteTerminalError: func(errMsg *handlers.ErrorMessage) error {
-				return writeGeminiStreamError(c, alt, errMsg)
+				return writeGeminiStreamError(h, c, alt, errMsg)
 			},
 		},
 		initial...,
 	)
 }
-func writeGeminiStreamError(c *gin.Context, alt string, errMsg *handlers.ErrorMessage) error {
+func writeGeminiStreamError(
+	h *handlers.BaseAPIHandler, c *gin.Context, alt string, errMsg *handlers.ErrorMessage,
+) error {
 	if errMsg == nil {
 		return nil
 	}
-	var errText string
-	if errMsg.Error != nil {
-		errText = errMsg.Error.Error()
-	}
-	status := errMsg.StatusCode
-	if status <= 0 {
-		status = http.StatusInternalServerError
-	}
-	body := handlers.BuildErrorResponseBodyWithError(status, errText, errMsg.Error)
+	status, body := h.ClientErrorResponse(errMsg)
 	if alt != "" {
 		return handlers.WriteStreamBytes(c.Writer, body)
 	}

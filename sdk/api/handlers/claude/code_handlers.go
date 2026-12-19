@@ -964,6 +964,11 @@ type claudeErrorResponse struct {
 }
 
 func (h *CodeAPIHandler) toClaudeError(msg *handlers.ErrorMessage) claudeErrorResponse {
+	response, _ := h.claudeErrorResponse(msg)
+	return response
+}
+
+func (h *CodeAPIHandler) claudeErrorResponse(msg *handlers.ErrorMessage) (claudeErrorResponse, int) {
 	status := http.StatusInternalServerError
 	message := http.StatusText(status)
 	var originalError error
@@ -975,9 +980,14 @@ func (h *CodeAPIHandler) toClaudeError(msg *handlers.ErrorMessage) claudeErrorRe
 		}
 		if msg.Error != nil {
 			var text string
-			if coreauth.IsTerminalAuthError(msg.Error) {
+			switch {
+			case coreauth.IsTerminalAuthError(msg.Error), handlers.IsTerminalTOS(status, msg.Error):
 				text = string(handlers.BuildErrorResponseBodyWithError(status, "", msg.Error))
-			} else {
+			case clienterror.IsUnauthorizedClient(status, msg.Error, ""):
+				text = string(handlers.BuildErrorResponseBodyWithError(status, claudeErrorText(msg.Error), msg.Error))
+			case msg.DirectResponse && len(bytes.TrimSpace(msg.Body)) != 0:
+				text = string(msg.Body)
+			default:
 				text = claudeErrorText(msg.Error)
 			}
 			if text = strings.TrimSpace(text); text != "" {
@@ -1010,17 +1020,19 @@ func (h *CodeAPIHandler) toClaudeError(msg *handlers.ErrorMessage) claudeErrorRe
 		}
 	}
 
-	if status == http.StatusTooManyRequests {
-		var cooldown interface{ IsModelCooldown() bool }
-		if errors.As(originalError, &cooldown) && cooldown.IsModelCooldown() {
-			retryAfter := coreauth.SafeResponseHeaders(originalError).Get("Retry-After")
-			if seconds, err := strconv.ParseInt(retryAfter, 10, 64); err == nil && seconds > 0 {
-				delay := retryAfter + "s"
-				if seconds <= (1<<63-1)/int64(time.Second) {
-					delay = (time.Duration(seconds) * time.Second).String()
-				}
-				message += " (retry after " + delay + ")"
+	resolved, changed := h.ResolveCooldownStatusCode(status, originalError)
+	if changed {
+		errType = claudeErrorTypeFromStatus(resolved)
+		upstreamFields = nil
+	}
+	if status == http.StatusTooManyRequests && handlers.IsModelCooldown(originalError) {
+		retryAfter := coreauth.SafeResponseHeaders(originalError).Get("Retry-After")
+		if seconds, err := strconv.ParseInt(retryAfter, 10, 64); err == nil && seconds > 0 {
+			delay := retryAfter + "s"
+			if seconds <= (1<<63-1)/int64(time.Second) {
+				delay = (time.Duration(seconds) * time.Second).String()
 			}
+			message += " (retry after " + delay + ")"
 		}
 	}
 	response := claudeErrorResponse{
@@ -1031,7 +1043,7 @@ func (h *CodeAPIHandler) toClaudeError(msg *handlers.ErrorMessage) claudeErrorRe
 	if clienterror.IsClaudeThreadNotFound(status, originalError) {
 		response.Error.Details = &claudeErrorDetails{ErrorCode: "thread_not_found"}
 	}
-	return response
+	return response, resolved
 }
 
 func claudeErrorText(err error) string {
@@ -1051,22 +1063,12 @@ func (h *CodeAPIHandler) WriteErrorResponse(c *gin.Context, msg *handlers.ErrorM
 
 //goland:noinspection GoUnnecessarilyExportedIdentifiers
 func (h *CodeAPIHandler) WriteErrorResponseWithError(c *gin.Context, msg *handlers.ErrorMessage) error {
-	status := http.StatusInternalServerError
-	if msg != nil && msg.StatusCode > 0 {
-		status = msg.StatusCode
-	}
-	if msg != nil && msg.DirectResponse {
-		if !clienterror.IsClaudeThreadNotFound(status, errors.New(string(msg.Body))) {
+	if msg != nil && msg.DirectResponse && !handlers.IsModelCooldown(msg.Error) {
+		cause := errors.New(string(msg.Body))
+		if !clienterror.IsClaudeThreadNotFound(msg.StatusCode, cause) {
 			return h.BaseAPIHandler.WriteErrorResponseWithError(c, msg)
 		}
-		body, err := json.Marshal(
-			h.toClaudeError(
-				&handlers.ErrorMessage{
-					StatusCode: status,
-					Error:      errors.New(string(msg.Body)),
-				},
-			),
-		)
+		body, err := json.Marshal(h.toClaudeError(&handlers.ErrorMessage{StatusCode: msg.StatusCode, Error: cause}))
 		if err != nil {
 			return err
 		}
@@ -1075,22 +1077,31 @@ func (h *CodeAPIHandler) WriteErrorResponseWithError(c *gin.Context, msg *handle
 		return h.BaseAPIHandler.WriteErrorResponseWithError(c, &marked)
 	}
 
-	body, err := json.Marshal(h.toClaudeError(msg))
+	response, status := h.claudeErrorResponse(msg)
+	body, err := json.Marshal(response)
 	if err != nil {
 		return err
 	}
 	encoded := handlers.ErrorMessage{StatusCode: status, Error: errors.New(string(body))}
 	if msg != nil {
 		encoded.Addon = msg.Addon
-		if retryAfter := coreauth.SafeResponseHeaders(msg.Error).Get("Retry-After"); retryAfter != "" &&
-			!c.Writer.Written() {
-			c.Writer.Header().Set("Retry-After", retryAfter)
+		if msg.DirectResponse {
+			if status == msg.StatusCode {
+				encoded.DirectResponse, encoded.Body = true, msg.Body
+			}
+			encoded.Headers = msg.Headers
+		}
+		if trusted := coreauth.SafeResponseHeaders(msg.Error); trusted != nil && !c.Writer.Written() {
 			encoded.Addon = msg.Addon.Clone()
-			for key := range encoded.Addon {
-				if strings.EqualFold(key, "Retry-After") {
-					delete(encoded.Addon, key)
+			encoded.Headers = msg.Headers.Clone()
+			for _, headers := range []http.Header{encoded.Addon, encoded.Headers, c.Writer.Header()} {
+				for key := range headers {
+					if strings.EqualFold(key, "Retry-After") || strings.EqualFold(key, "Retry-After-Ms") {
+						delete(headers, key)
+					}
 				}
 			}
+			handlers.WriteUpstreamHeaders(c.Writer.Header(), trusted)
 		}
 	}
 	return h.BaseAPIHandler.WriteErrorResponseWithError(c, &encoded)

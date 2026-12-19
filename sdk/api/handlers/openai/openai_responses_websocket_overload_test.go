@@ -79,6 +79,13 @@ func (e *responsesPoolReplayExecutor) ExecuteStream(
 	return &coreexecutor.StreamResult{Chunks: chunks}, nil
 }
 
+func closeTestWebsocket(t *testing.T, conn *websocket.Conn) {
+	t.Helper()
+	if err := conn.Close(); err != nil && !isWebsocketConnectionClosedError(err) {
+		t.Errorf("close websocket: %v", err)
+	}
+}
+
 func TestResponsesWebsocketPinnedReplayUsesActualPoolForEitherErrorOrder(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	for _, disconnectFirst := range []bool{false, true} {
@@ -101,9 +108,8 @@ func TestResponsesWebsocketPinnedReplayUsesActualPoolForEitherErrorOrder(t *test
 						},
 					}
 					executor := &responsesPoolReplayExecutor{
-						websocketUpstreamDisconnectExecutor: websocketUpstreamDisconnectExecutor{
-							provider: "codex", subscribed: make(chan string, 4), closed: make(chan string, 1),
-						}, failure: failure, disconnectFirst: disconnectFirst,
+						provider: "codex", subscribed: make(chan string, 4), closed: make(chan string, 1),
+						failure: failure, disconnectFirst: disconnectFirst,
 					}
 					manager := coreauth.NewManager(nil, nil, nil)
 					manager.RegisterExecutor(executor)
@@ -141,13 +147,14 @@ func TestResponsesWebsocketPinnedReplayUsesActualPoolForEitherErrorOrder(t *test
 					if err != nil {
 						t.Fatal(err)
 					}
-					defer client.Close()
+					defer closeTestWebsocket(t, client)
 					if err := client.SetReadDeadline(time.Now().Add(3 * time.Second)); err != nil {
 						t.Fatal(err)
 					}
 					if err := client.WriteMessage(
 						websocket.TextMessage,
-						[]byte(`{"type":"response.create","model":"delivery-websocket-pool-model","input":[{"role":"user","content":"hello"}]}`),
+						[]byte(`{"type":"response.create","model":"delivery-websocket-pool-model",`+
+							`"input":[{"role":"user","content":"hello"}]}`),
 					); err != nil {
 						t.Fatal(err)
 					}
@@ -169,7 +176,8 @@ func TestResponsesWebsocketPinnedReplayUsesActualPoolForEitherErrorOrder(t *test
 					register(alternative)
 					if err := client.WriteMessage(
 						websocket.TextMessage,
-						[]byte(`{"type":"response.create","previous_response_id":"generated-1","input":[{"role":"user","content":"continue"}]}`),
+						[]byte(`{"type":"response.create","previous_response_id":"generated-1",`+
+							`"input":[{"role":"user","content":"continue"}]}`),
 					); err != nil {
 						t.Fatal(err)
 					}
@@ -213,7 +221,9 @@ func TestResponsesWebsocketOverloadClosesAfterSanitizedError(t *testing.T) {
 	}{
 		{
 			"structured",
-			`{"error":{"type":"service_unavailable_error","code":"server_is_overloaded","message":"https://private.example.invalid/secret","request_id":"previous-caller","param":"private-param"}}`,
+			`{"error":{"type":"service_unavailable_error","code":"server_is_overloaded",` +
+				`"message":"https://private.example.invalid/secret","request_id":"previous-caller",` +
+				`"param":"private-param"}}`,
 			nil,
 		},
 		{"header only", `upstream unavailable`, http.Header{"Retry-After": {"4"}}},
@@ -329,7 +339,7 @@ func TestResponsesWebsocketOverloadInterruptsBlockedPing(t *testing.T) {
 					result <- err
 					return
 				}
-				defer conn.Close()
+				defer closeTestWebsocket(t, conn)
 				writer := newResponsesWebsocketWriter(conn)
 				writer.writeTimeout = time.Second
 				pingDone := make(chan error, 1)
@@ -359,7 +369,7 @@ func TestResponsesWebsocketOverloadInterruptsBlockedPing(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer client.Close()
+	defer closeTestWebsocket(t, client)
 	if err := client.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
 		t.Fatal(err)
 	}
@@ -432,7 +442,7 @@ func TestResponsesWebsocketOverloadTerminalWaitsForDataWriter(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer conn.Close()
+	defer closeTestWebsocket(t, conn)
 	if err := conn.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
 		t.Fatal(err)
 	}
@@ -462,7 +472,7 @@ func TestResponsesWebsocketDisconnectUsesForwardErrorDecision(t *testing.T) {
 					result <- err
 					return
 				}
-				defer conn.Close()
+				defer closeTestWebsocket(t, conn)
 				c, _ := gin.CreateTestContext(httptest.NewRecorder())
 				c.Request = r
 				disconnected := make(chan responsesWebsocketDisconnect, 1)
@@ -489,7 +499,7 @@ func TestResponsesWebsocketDisconnectUsesForwardErrorDecision(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer conn.Close()
+	defer closeTestWebsocket(t, conn)
 	if err := conn.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
 		t.Fatal(err)
 	}

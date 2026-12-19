@@ -209,7 +209,8 @@ func executionErrorMessage(err error) *ErrorMessage {
 	if errors.As(err, &upstream) {
 		addon = FilterUpstreamHeaders(upstream.Headers()).Clone()
 	}
-	if body, direct := clienterror.ResponseBodyFromError(err); direct && !coreauth.IsTerminalAuthError(err) {
+	if body, direct := clienterror.ResponseBodyFromError(err); direct && !coreauth.IsTerminalAuthError(err) &&
+		!IsTerminalTOS(status, err) && !clienterror.IsUnauthorizedClient(status, err, "") {
 		contentType := http.DetectContentType(body)
 		if json.Valid(body) {
 			contentType = "application/json"

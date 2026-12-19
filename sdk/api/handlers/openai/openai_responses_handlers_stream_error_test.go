@@ -499,7 +499,7 @@ func TestResponsesStreamUsesGenericFailureForCodexServerError(t *testing.T) {
 	c.Request.Header.Set("Originator", "Codex Desktop")
 
 	if errWrite := writeResponsesStreamTerminalError(
-		c, &handlers.ErrorMessage{
+		nil, c, &handlers.ErrorMessage{
 			StatusCode: http.StatusInternalServerError,
 			Error:      errors.New("upstream transport secret"),
 		},

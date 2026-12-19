@@ -17,6 +17,8 @@ import (
 )
 
 func TestPublicClaudeCooldownRetryUsesTrustedTiming(t *testing.T) {
+	const quotaBody = `{"error":{"type":"rate_limit_error","message":"quota will reset after 2h",` +
+		`"provider_detail":"synthetic"}}`
 	h := NewCodeAPIHandler(handlers.NewBaseAPIHandlers(&config.SDKConfig{PassthroughHeaders: true}, nil))
 	for _, tc := range []struct {
 		name       string
@@ -63,7 +65,7 @@ func TestPublicClaudeCooldownRetryUsesTrustedTiming(t *testing.T) {
 		{
 			name: "upstream quota reset with local cooldown",
 			cause: errors.Join(
-				claudeResponseBodyError{body: []byte(`{"error":{"type":"rate_limit_error","message":"quota will reset after 2h","provider_detail":"synthetic"}}`)},
+				claudeResponseBodyError{body: []byte(quotaBody)},
 				coreauth.NewModelCooldownError("synthetic", "claude", 2*time.Second),
 			),
 			wantRetry: "2", wantSuffix: " (retry after 2s)", wantText: "quota will reset after 2h",
@@ -77,7 +79,7 @@ func TestPublicClaudeCooldownRetryUsesTrustedTiming(t *testing.T) {
 		},
 		{
 			name:      "upstream quota reset without local cooldown",
-			cause:     claudeResponseBodyError{body: []byte(`{"error":{"type":"rate_limit_error","message":"quota will reset after 2h","provider_detail":"synthetic"}}`)},
+			cause:     claudeResponseBodyError{body: []byte(quotaBody)},
 			wantRetry: "999", wantText: "quota will reset after 2h",
 		},
 		{
@@ -146,6 +148,59 @@ func TestPublicClaudeCooldownRetryUsesTrustedTiming(t *testing.T) {
 				}
 			},
 		)
+	}
+}
+
+func TestClaudeKeepsClientRefusalsDistinctFromQuota(t *testing.T) {
+	h := NewCodeAPIHandler(handlers.NewBaseAPIHandlers(&config.SDKConfig{}, nil))
+	rec := httptest.NewRecorder()
+	ctx, _ := gin.CreateTestContext(rec)
+	ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+	msg := &handlers.ErrorMessage{StatusCode: 403, Error: errors.New("error code: 1010")}
+	h.WriteErrorResponse(ctx, msg)
+	if rec.Code != 403 || gjson.GetBytes(rec.Body.Bytes(), "error.code").Str != "unauthorized_client" ||
+		gjson.GetBytes(rec.Body.Bytes(), "error.type").Str != "permission_error" {
+		t.Fatalf("Claude refusal: HTTP %d %s", rec.Code, rec.Body)
+	}
+}
+
+func TestClaudeMappedCooldownKeepsTrustedDelayAndOrdinary429(t *testing.T) {
+	h := NewCodeAPIHandler(
+		handlers.NewBaseAPIHandlers(
+			&config.SDKConfig{
+				CooldownStatusCode: 529, PassthroughHeaders: true,
+			}, nil,
+		),
+	)
+	for _, direct := range []bool{false, true} {
+		msg := &handlers.ErrorMessage{
+			StatusCode: 429, DirectResponse: direct,
+			Error:   coreauth.NewModelCooldownError("fixture", "claude", 2*time.Minute),
+			Body:    []byte(`{"error":{"type":"rate_limit_error","message":"quota exhausted"}}`),
+			Headers: http.Header{"Retry-After": {"900"}, "Retry-After-Ms": {"900000"}},
+			Addon:   http.Header{"Retry-After": {"800"}, "Retry-After-Ms": {"800000"}},
+		}
+		rec := httptest.NewRecorder()
+		ctx, _ := gin.CreateTestContext(rec)
+		ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+		h.WriteErrorResponse(ctx, msg)
+		if rec.Code != 529 || rec.Header().Get("Retry-After") != "120" || rec.Header().Get("Retry-After-Ms") != "" ||
+			gjson.GetBytes(rec.Body.Bytes(), "error.type").Str != "overloaded_error" ||
+			!strings.Contains(rec.Body.String(), "retry after 2m0s") {
+			t.Fatalf("direct=%t HTTP %d headers=%v body=%s", direct, rec.Code, rec.Header(), rec.Body)
+		}
+		event := string(h.claudeStreamErrorEvents(newClaudeStreamLifecycle(), msg))
+		if !strings.Contains(event, "overloaded_error") || !strings.Contains(event, "retry after 2m0s") {
+			t.Fatalf("stream terminal = %s", event)
+		}
+		msg.Error = errors.New(string(msg.Body))
+		rec = httptest.NewRecorder()
+		ctx, _ = gin.CreateTestContext(rec)
+		ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+		h.WriteErrorResponse(ctx, msg)
+		if rec.Code != 429 || !strings.Contains(rec.Body.String(), "rate_limit_error") {
+			t.Fatalf("ordinary 429 was rewritten: %d %s", rec.Code, rec.Body)
+		}
 	}
 }
 

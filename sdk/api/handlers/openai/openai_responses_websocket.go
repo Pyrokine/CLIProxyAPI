@@ -445,6 +445,7 @@ func (h *ResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 			<-pingDone
 		}
 		releaseResponsesWebsocketToolCaches(downstreamSessionKey)
+		wsTerminateErr = handlers.ResponseErrorForLog(0, wsTerminateErr)
 		markResponsesWebsocketTransportFailure(c, wsTerminateErr)
 		if wsTerminateErr != nil {
 			appendWebsocketEvent(wsTimelineLog, "disconnect", []byte(wsTerminateErr.Error()))
@@ -534,7 +535,7 @@ func (h *ResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 								err, http.StatusBadGateway,
 							), Error: err,
 						}
-						if isResponsesWebsocketOverloadError(message) {
+						if isResponsesWebsocketOverloadError(message) || isResponsesTerminalRejection(message) {
 							_, _, _ = writeResponsesWebsocketTerminalError(writer, wsTimelineLog, message, nil)
 							cancelSocket(err)
 						}
@@ -545,6 +546,14 @@ func (h *ResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 	}
 	watchUpstreamDisconnects()
 
+	sessionAuth := func(id string) (*coreauth.Auth, bool) {
+		if h.AuthManager.HomeEnabled() {
+			if auth, ok := h.AuthManager.GetExecutionSessionAuthByID(passthroughSessionID, id); ok {
+				return auth, true
+			}
+		}
+		return h.AuthManager.GetByID(id)
+	}
 	var lastRequest []byte
 	lastResponseOutput := []byte("[]")
 	lastResponseID := ""
@@ -609,8 +618,9 @@ func (h *ResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 		framePinnedAuthSupportsContinuation := pinnedAuthSupportsContinuation
 		framePinnedResponseID := pinnedResponseID
 		frameForceTranscriptReplay := forceTranscriptReplayNextRequest
-		frameReplayRequest := bytes.Clone(replayRequest)
-		frameReplacementRetryRequest := bytes.Clone(replacementRetryRequest)
+		// Committed transcripts are immutable until the next turn replaces them.
+		frameReplayRequest := replayRequest
+		frameReplacementRetryRequest := replacementRetryRequest
 		frameReplacementRetryOwnerID := replacementRetryOwnerID
 		frameReplacementRetryOwnerSupportsContinuation := replacementRetryOwnerSupportsContinuation
 
@@ -655,7 +665,7 @@ func (h *ResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 			replayRequest = nil
 		}
 
-		replacementRetryBaseline := bytes.Clone(replacementRetryRequest)
+		replacementRetryBaseline := replacementRetryRequest
 		retryingTranscriptReplacement := len(replacementRetryBaseline) > 0
 		input := gjson.GetBytes(payload, "input")
 		resumeCommittedContinuation := retryingTranscriptReplacement &&
@@ -680,8 +690,8 @@ func (h *ResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 		}
 
 		var toolCacheTurn *responsesWebsocketToolCacheTurn
-		previousLastRequest := bytes.Clone(lastRequest)
-		previousLastResponseOutput := bytes.Clone(lastResponseOutput)
+		previousLastRequest := lastRequest
+		previousLastResponseOutput := lastResponseOutput
 		previousLastResponseID := lastResponseID
 		previousLastResponsePendingToolCallIDs := append([]string(nil), lastResponsePendingToolCallIDs...)
 		forceTranscriptReplacement := !retryingTranscriptReplacement && forceTranscriptReplayNextRequest &&
@@ -693,14 +703,14 @@ func (h *ResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 		forcedTranscriptReplay := forceTranscriptReplayNextRequest && !forceTranscriptReplacement
 		normalizationPreviousRequest := previousLastRequest
 		if forcedTranscriptReplay && len(replayRequest) > 0 {
-			normalizationPreviousRequest = bytes.Clone(replayRequest)
+			normalizationPreviousRequest = replayRequest
 		}
 
 		requestRequiresCurrentUpstreamWebsocket := responsesWebsocketRequestRequiresCurrentUpstream(payload)
 		nativeWebsocketContinuation := false
 		if upstreamMode == responsesWebsocketUpstreamModeWS && pinnedAuthID != "" &&
 			pinnedAuthID == upstreamWebsocketAuthID && h != nil && h.AuthManager != nil {
-			if pinnedAuth, ok := h.AuthManager.GetByID(pinnedAuthID); ok {
+			if pinnedAuth, ok := sessionAuth(pinnedAuthID); ok {
 				nativeWebsocketContinuation = responsesWebsocketAuthUsesUpstreamWebsocket(pinnedAuth)
 			}
 		}
@@ -864,7 +874,7 @@ func (h *ResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 		nativeRequest := isCodexResponsesLiteRequest(payload, c.Request.Header)
 		var preserveNativeOutput atomic.Bool
 		modelName := gjson.GetBytes(requestJSON, "model").String()
-		cliCtx, cliCancel := h.GetContextWithCancel(h, c, context.Background())
+		cliCtx, cliCancel := h.GetContextWithCancel(h, c, socketCtx)
 		cliCtx = cliproxyexecutor.WithDownstreamWebsocket(cliCtx)
 		if nativeWebsocketContinuation && requestRequiresCurrentUpstreamWebsocket {
 			cliCtx = cliproxyexecutor.WithRequiredUpstreamWebsocket(cliCtx)
@@ -883,13 +893,7 @@ func (h *ResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 				selectedAuthSupportsWebsocketForRequest = selectedAuthID != "" &&
 					selectedAuth.SupportsIncrementalResponsesWebsocket
 				if nativeRequest && selectedAuthID != "" && h != nil && h.AuthManager != nil {
-					auth, ok := h.AuthManager.GetByID(selectedAuthID)
-					if !ok {
-						auth, ok = h.AuthManager.GetExecutionSessionAuthByID(
-							passthroughSessionID,
-							selectedAuthID,
-						)
-					}
+					auth, ok := sessionAuth(selectedAuthID)
 					if ok && auth != nil {
 						preserveNativeOutput.Store(strings.EqualFold(strings.TrimSpace(auth.Provider), "codex"))
 					}
@@ -962,7 +966,7 @@ func (h *ResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 		if errForward != nil {
 			wsTerminateErr = errForward
 			if forwardErrMsg != nil && forwardErrMsg.Error != nil {
-				wsTerminateErr = forwardErrMsg.Error
+				wsTerminateErr = handlers.ResponseErrorForLog(forwardErrMsg.StatusCode, forwardErrMsg.Error)
 			}
 			switch {
 			case errors.Is(errForward, websocket.ErrCloseSent):
@@ -1037,11 +1041,12 @@ func (h *ResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 		toolCacheTurn.commit()
 		pendingPrewarmID = ""
 
+		committedRequest := bytes.Clone(requestJSON)
 		var nextReplayRequest []byte
 		var errReplay error
 		switch requestLineage {
 		case responsesWebsocketLineageFullTranscript, responsesWebsocketLineageReplacement:
-			nextReplayRequest = bytes.Clone(requestJSON)
+			nextReplayRequest = committedRequest
 		case responsesWebsocketLineageExternal:
 			nextReplayRequest = nil
 		default:
@@ -1074,7 +1079,7 @@ func (h *ResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 			upstreamMode = responsesWebsocketUpstreamModeHTTP
 			upstreamWebsocketAuthID = ""
 		}
-		lastRequest = bytes.Clone(requestJSON)
+		lastRequest = committedRequest
 		lastResponseOutput = completedOutput
 		lastResponseID = completedResponseID
 		lastResponseOwnerAuthID = selectedAuthIDForRequest
@@ -1148,7 +1153,7 @@ func buildResponsesWebsocketReplayRequest(
 	if errSet != nil {
 		return nil, fmt.Errorf("set replay input: %w", errSet)
 	}
-	return bytes.Clone(normalized), nil
+	return normalized, nil
 }
 
 func responsesWebsocketClientIP(c *gin.Context) string {
@@ -1313,6 +1318,13 @@ func responsesWebsocketErrorBody(err error) []byte {
 		if json.Valid(body) {
 			return body
 		}
+		if group, ok := current.(interface{ Unwrap() []error }); ok {
+			for _, cause := range group.Unwrap() {
+				if nested := responsesWebsocketErrorBody(cause); len(nested) != 0 {
+					return nested
+				}
+			}
+		}
 	}
 	return nil
 }
@@ -1334,16 +1346,18 @@ func responsesWebsocketUpstreamRetryHeaders(errMsg *handlers.ErrorMessage) http.
 		copyRetryHeaders(upstream.Headers())
 	}
 	body := responsesWebsocketErrorBody(errMsg.Error)
-	gjson.GetBytes(body, "headers").ForEach(
-		func(key, value gjson.Result) bool {
-			name := key.String()
-			if (strings.EqualFold(name, "Retry-After") || strings.EqualFold(name, "Retry-After-Ms")) &&
-				(value.Type == gjson.String || value.Type == gjson.Number) {
-				headers.Set(name, value.String())
-			}
-			return true
-		},
-	)
+	for _, path := range []string{"response.error.headers", "error.headers", "headers"} {
+		gjson.GetBytes(body, path).ForEach(
+			func(key, value gjson.Result) bool {
+				name := strings.TrimSpace(key.String())
+				if (strings.EqualFold(name, "Retry-After") || strings.EqualFold(name, "Retry-After-Ms")) &&
+					(value.Type == gjson.String || value.Type == gjson.Number) {
+					headers.Set(name, value.String())
+				}
+				return true
+			},
+		)
+	}
 	copyRetryHeaders(errMsg.Addon)
 	return headers
 }
@@ -1391,13 +1405,46 @@ func shouldExposeResponsesUpstreamError(errMsg *handlers.ErrorMessage) bool {
 	if errMsg == nil {
 		return false
 	}
+	status := responsesWebsocketErrorStatus(errMsg)
 	return errors.Is(errMsg.Error, executionregistry.ErrInferencePaused) ||
 		isResponsesSchedulerRejection(errMsg.Error) || isResponsesWebsocketOverloadError(errMsg) ||
-		clienterror.IsRequestFault(responsesWebsocketErrorStatus(errMsg), errMsg.Error)
+		isResponsesTerminalRejection(errMsg) || clienterror.IsRequestFault(status, errMsg.Error)
+}
+
+func isResponsesTerminalRejection(msg *handlers.ErrorMessage) bool {
+	if msg == nil {
+		return false
+	}
+	status := responsesWebsocketErrorStatus(msg)
+	if coreauth.IsTerminalAuthError(msg.Error) || handlers.IsTerminalTOS(status, msg.Error) {
+		return true
+	}
+	if status != http.StatusTooManyRequests {
+		return false
+	}
+	if handlers.IsModelCooldown(msg.Error) {
+		return true
+	}
+	return responsesQuotaCode(responsesWebsocketErrorBody(msg.Error)) != ""
+}
+
+func responsesQuotaCode(body []byte) string {
+	for _, path := range []string{
+		"error.code", "response.error.code", "body.error.code", "code",
+		"error.type", "response.error.type", "body.error.type", "type",
+	} {
+		value := strings.ToLower(strings.TrimSpace(gjson.GetBytes(body, path).Str))
+		switch value {
+		case "usage_limit_reached", "model_cooldown", "subscription_sharing_usage_limit_exceeded":
+			return value
+		}
+	}
+	return ""
 }
 
 func shouldReplayResponsesWebsocketPinnedAuthFailure(errMsg *handlers.ErrorMessage) bool {
-	if errMsg == nil || !isResponsesWebsocketEarlyRejection(errMsg.Error) {
+	if errMsg == nil || handlers.IsNonReplayableError(errMsg.Error) ||
+		!isResponsesWebsocketEarlyRejection(errMsg.Error) {
 		return false
 	}
 	var failure cliproxyexecutor.ExecutionDispositionError
@@ -1408,7 +1455,8 @@ func shouldReplayResponsesWebsocketPinnedAuthFailure(errMsg *handlers.ErrorMessa
 	case cliproxyexecutor.RetryDirectiveSameAuthAfterRefresh, cliproxyexecutor.RetryDirectiveNextAuth,
 		cliproxyexecutor.RetryDirectiveRetryAfter:
 		status := responsesWebsocketErrorStatus(errMsg)
-		return status == http.StatusUnauthorized || status == http.StatusTooManyRequests || isResponsesWebsocketOverloadError(errMsg)
+		return status == http.StatusUnauthorized || status == http.StatusTooManyRequests ||
+			isResponsesWebsocketOverloadError(errMsg)
 	default:
 		return false
 	}
@@ -1575,21 +1623,16 @@ func normalizeResponseSubsequentRequest(
 		}
 	}
 
-	normalized, errDelete := sjson.DeleteBytes(rawJSON, "type")
-	if errDelete != nil {
-		normalized = bytes.Clone(rawJSON)
-	}
-	normalized, _ = sjson.DeleteBytes(normalized, "previous_response_id")
-	var errSet error
-	normalized, errSet = sjson.SetRawBytes(normalized, "input", mergedInput)
+	// Apply defaults before inserting the large transcript so each field edit stays small.
+	normalized := normalizeResponseTranscriptReplacement(rawJSON, lastRequest)
+	normalized, errSet := sjson.SetRawBytes(normalized, "input", mergedInput)
 	if errSet != nil {
 		return nil, lastRequest, &handlers.ErrorMessage{
 			StatusCode: http.StatusBadRequest,
 			Error:      fmt.Errorf("failed to merge websocket input: %w", errSet),
 		}
 	}
-	normalized = applyResponsesWebsocketContinuationDefaults(normalized, lastRequest)
-	return normalized, bytes.Clone(normalized), nil
+	return normalized, normalized, nil
 }
 
 type responsesWebsocketItem[Raw json.RawMessage | string] struct {
@@ -2053,7 +2096,7 @@ func (h *ResponsesAPIHandler) forwardResponsesWebsocket(
 		}
 	}
 	wrotePayload := false
-	codexClient := isCodexResponsesClientRequest(c)
+	codexClient := isCodexResponsesClientRequest(c, h.BaseAPIHandler)
 	completedOutput := []byte("[]")
 	completedResponseID := ""
 	outputItemsByIndex := make(map[int64][]byte)
@@ -2081,7 +2124,8 @@ func (h *ResponsesAPIHandler) forwardResponsesWebsocket(
 			return false, wrote, websocket.ErrCloseSent
 		}
 		if opts.keepSocketOnEarlyReject && !wrotePayload && isResponsesWebsocketEarlyRejection(errMsg.Error) &&
-			shouldExposeResponsesUpstreamError(errMsg) && !isResponsesWebsocketOverloadError(errMsg) {
+			shouldExposeResponsesUpstreamError(errMsg) && !isResponsesWebsocketOverloadError(errMsg) &&
+			!isResponsesTerminalRejection(errMsg) {
 			errorPayload, err := writeResponsesWebsocketError(writer, sanitizeOpenAIUpstreamError(errMsg))
 			appendWebsocketEvent(wsTimelineLog, "response", errorPayload)
 			return false, err == nil, err
@@ -2245,7 +2289,7 @@ func (h *ResponsesAPIHandler) forwardResponsesWebsocket(
 					break
 				}
 				eventType := gjson.GetBytes(payloads[i], "type").String()
-				if eventType == "response.subscription_usage" || (eventType == "response.metadata" && !codexClient) {
+				if shouldFilterPrivateResponsesSSEEvent(eventType, codexClient) {
 					continue
 				}
 				collectResponsesWebsocketOutputItem(payloads[i], outputItemsByIndex, &outputItemsFallback)
@@ -2273,7 +2317,8 @@ func (h *ResponsesAPIHandler) forwardResponsesWebsocket(
 				markAPIResponseTimestamp(c)
 				appendWebsocketEvent(wsTimelineLog, "response", payloads[i])
 				status := gjson.GetBytes(payloads[i], "response.status").String()
-				successfulTerminal := isTerminal && eventType != "response.incomplete" && status != "incomplete" && status != "failed" && status != "cancelled" && status != "canceled"
+				successfulTerminal := isTerminal && eventType != "response.incomplete" && status != "incomplete" &&
+					status != "failed" && status != "cancelled" && status != "canceled"
 				for _, path := range []string{
 					"error", "response.error", "incomplete_details", "response.incomplete_details",
 				} {
@@ -2382,6 +2427,9 @@ func (e *responsesWebsocketPayloadError) StatusCode() int {
 
 func responsesWebsocketErrorMessageFromPayload(payload []byte) *handlers.ErrorMessage {
 	status := responsesPayloadErrorStatus(payload, http.StatusInternalServerError)
+	if responsesQuotaCode(payload) == "subscription_sharing_usage_limit_exceeded" {
+		status = http.StatusTooManyRequests
+	}
 
 	trimmedPayload := bytes.TrimSpace(payload)
 	if len(trimmedPayload) > 0 {
@@ -2415,6 +2463,9 @@ func pendingResponsesWebsocketError(errs <-chan *handlers.ErrorMessage) (*handle
 
 func shouldReleaseResponsesWebsocketPinnedAuth(errMsg *handlers.ErrorMessage) bool {
 	if errMsg == nil {
+		return false
+	}
+	if clienterror.IsRequestFault(responsesWebsocketErrorStatus(errMsg), errMsg.Error) {
 		return false
 	}
 	if errMsg.Error != nil {
@@ -2743,11 +2794,17 @@ func writeResponsesWebsocketTerminalError(
 	}
 
 	overload := isResponsesWebsocketOverloadError(errMsg)
+	if isResponsesTerminalRejection(errMsg) ||
+		clienterror.IsUnauthorizedClient(responsesWebsocketErrorStatus(errMsg), errMsg.Error, "") {
+		payload = nil
+		overload = false
+	}
 	if overload {
 		cleaned := *errMsg
 		cleaned.Error = &openAIUpstreamClientError{
-			message: `{"error":{"type":"service_unavailable_error","code":"server_is_overloaded","message":"Upstream server is overloaded"}}`,
-			cause:   errMsg.Error,
+			message: `{"error":{"type":"service_unavailable_error","code":"server_is_overloaded",` +
+				`"message":"Upstream server is overloaded"}}`,
+			cause: errMsg.Error,
 		}
 		cleaned.Addon = responsesWebsocketRetryHeaders(errMsg)
 		errMsg = &cleaned
@@ -2800,8 +2857,16 @@ func buildResponsesWebsocketErrorPayload(errMsg *handlers.ErrorMessage) ([]byte,
 	var cause error
 	if errMsg != nil {
 		cause = errMsg.Error
+		if handlers.IsModelCooldown(cause) {
+			if raw := responsesWebsocketErrorBody(cause); json.Valid(raw) {
+				errText = string(raw)
+			}
+		}
 	}
 	body := handlers.BuildErrorResponseBodyWithError(status, errText, cause)
+	if nested := gjson.GetBytes(body, "response.error"); nested.IsObject() && !gjson.GetBytes(body, "error").Exists() {
+		body = []byte(`{"error":` + nested.Raw + `}`)
+	}
 	payload := map[string]any{
 		"type":   wsEventTypeError,
 		"status": status,

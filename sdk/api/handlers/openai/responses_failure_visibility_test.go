@@ -44,7 +44,7 @@ func TestResponsesTerminalFailureIsVisibleWithoutPrivateDetails(t *testing.T) {
 					if client == "Codex SSE" {
 						ctx.Request.Header.Set("Originator", "Codex Desktop")
 					}
-					if err := writeResponsesStreamTerminalError(ctx, failure); err != nil {
+					if err := writeResponsesStreamTerminalError(nil, ctx, failure); err != nil {
 						t.Fatal(err)
 					}
 					body = recorder.Body.String()

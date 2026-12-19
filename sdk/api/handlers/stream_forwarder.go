@@ -32,7 +32,7 @@ func MarkStreamRequestFailure(c *gin.Context, err error) {
 	}
 	reason := ""
 	if err != nil {
-		reason = err.Error()
+		reason = ResponseErrorForLog(0, err).Error()
 	}
 	internallogging.MarkRequestOutcomeFailure(
 		c.Request.Context(),

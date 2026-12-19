@@ -101,7 +101,9 @@ func TestFilterUpstreamHeaders_ReturnsNilWhenAllHeadersBlocked(t *testing.T) {
 	src := http.Header{}
 	src.Add("Connection", "x-hop-a")
 	src.Set("X-Hop-A", "a")
-	src.Set("Set-Cookie", "session=secret")
+	for _, key := range []string{"Set-Cookie", "Cookie", "Authorization", "X-API-Key", "X-Goog-API-Key"} {
+		src.Set(key, "synthetic")
+	}
 
 	filtered := FilterUpstreamHeaders(src)
 	if filtered != nil {

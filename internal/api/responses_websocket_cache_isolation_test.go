@@ -247,11 +247,13 @@ func TestResponsesWebsocketCacheIsolatesAuthenticatedCallers(t *testing.T) {
 			b1, closeB1 := fixture.connect(websocketCacheKeyB, t.Name())
 			fixture.exchange(
 				a1,
-				`[`+websocketCacheCall+`,{"type":"function_call_output","call_id":"shared-call","output":"owner-result"}]`,
+				`[`+websocketCacheCall+
+					`,{"type":"function_call_output","call_id":"shared-call","output":"owner-result"}]`,
 			)
 			fixture.exchange(
 				b1,
-				`[`+websocketCacheCall+`,{"type":"function_call_output","call_id":"shared-call","output":"other-result"}]`,
+				`[`+websocketCacheCall+
+					`,{"type":"function_call_output","call_id":"shared-call","output":"other-result"}]`,
 			)
 			a2, _ := fixture.connect(websocketCacheKeyA, t.Name())
 			b2, closeB2 := fixture.connect(websocketCacheKeyB, t.Name())
@@ -304,7 +306,8 @@ func TestResponsesWebsocketCacheEmptySessionDisablesRepair(t *testing.T) {
 				conn, _ := fixture.connect(websocketCacheKeyA, "")
 				fixture.exchange(
 					conn,
-					`[`+websocketCacheCall+`,{"type":"function_call_output","call_id":"shared-call","output":"uncached"}]`,
+					`[`+websocketCacheCall+
+						`,{"type":"function_call_output","call_id":"shared-call","output":"uncached"}]`,
 				)
 				orphan := fixture.exchange(
 					conn, `[{"type":"function_call_output","call_id":"shared-call","output":"next"}]`,

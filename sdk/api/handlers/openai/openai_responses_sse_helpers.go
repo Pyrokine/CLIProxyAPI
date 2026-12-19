@@ -203,7 +203,8 @@ func recoverResponsesSSEFrame(frame []byte, insertions []sseFragmentInsertion) [
 
 func responsesPayloadErrorStatus(payload []byte, fallback int) int {
 	for _, path := range []string{
-		"status_code", "status", "error.status_code", "response.status_code", "response.error.status_code",
+		"status_code", "status", "error.status_code", "error.status", "response.status_code",
+		"response.error.status_code", "response.error.status",
 	} {
 		if status := gjson.GetBytes(payload, path).Int(); status >= 400 && status <= 599 {
 			return int(status)

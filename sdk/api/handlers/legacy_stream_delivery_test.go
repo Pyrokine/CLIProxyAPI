@@ -101,16 +101,20 @@ func TestExecutionTargetCapturesPreparedDispatchOnce(t *testing.T) {
 		}
 	}
 	_, reservations, _ := store.snapshot()
-	if observations != 1 || beforeCalls != 1 || afterCalls != 1 || reservations != 1 || target.model != canonical || !target.UsesProvider("CODEX") || target.UsesProvider("gemini") {
+	if observations != 1 || beforeCalls != 1 || afterCalls != 1 || reservations != 1 ||
+		target.model != canonical || !target.UsesProvider("CODEX") || target.UsesProvider("gemini") {
 		t.Fatalf(
 			"observations=%d interceptors=%d/%d reservations=%d target=%+v", observations, beforeCalls, afterCalls,
 			reservations, target,
 		)
 	}
-	if coreusage.APIKeyIdentityFromContext(target.ctx) != coreusage.HashAPIKeyIdentity(key) || coreusage.APIKeyReservationFromContext(target.ctx) == "" {
+	if coreusage.APIKeyIdentityFromContext(target.ctx) != coreusage.HashAPIKeyIdentity(key) ||
+		coreusage.APIKeyReservationFromContext(target.ctx) == "" {
 		t.Fatal("prepared identity or reservation was lost")
 	}
-	if _, live := util.GinContextValue(target.ctx).(*gin.Context); live || target.opts.RequestAfterAuthInterceptor != nil || target.opts.WebSocketResponseObserver != nil || target.opts.ExecutionLifecycle != nil {
+	if _, live := util.GinContextValue(target.ctx).(*gin.Context); live ||
+		target.opts.RequestAfterAuthInterceptor != nil || target.opts.WebSocketResponseObserver != nil ||
+		target.opts.ExecutionLifecycle != nil {
 		t.Fatal("background snapshot retained live request callbacks")
 	}
 	executed.Headers.Set("X-Prepared", "mutated")
@@ -120,9 +124,10 @@ func TestExecutionTargetCapturesPreparedDispatchOnce(t *testing.T) {
 		executed.OriginalRequest[i] = 'x'
 	}
 	ginCtx.Request.Header.Set("X-Original", "mutated")
-	if target.opts.Headers.Get("X-Prepared") != "before-auth" || target.opts.Headers.Get("X-Original") != "original" || target.opts.Query.Get("trace") != "original" || target.opts.Metadata[coreexecutor.RequestedModelMetadataKey] != canonical || !gjson.GetBytes(
-		target.opts.OriginalRequest, "prepared",
-	).Bool() {
+	if target.opts.Headers.Get("X-Prepared") != "before-auth" || target.opts.Headers.Get("X-Original") != "original" ||
+		target.opts.Query.Get("trace") != "original" ||
+		target.opts.Metadata[coreexecutor.RequestedModelMetadataKey] != canonical ||
+		!gjson.GetBytes(target.opts.OriginalRequest, "prepared").Bool() {
 		t.Fatalf("snapshot changed with execution inputs: %+v", target.opts)
 	}
 }
@@ -204,7 +209,8 @@ func TestExecutionTargetPoolProbePreservesPinAndReplayEligibility(t *testing.T) 
 		t.Fatal("healthy alternative did not explicitly clear wait headers")
 	}
 	checkWait(target.AnnotatePoolRetryAfter(manager, failure), "5")
-	if target.opts.Metadata[coreexecutor.PinnedAuthMetadataKey] != failed.ID || target.opts.Metadata[coreexecutor.PinSelectedAuthMetadataKey] != true {
+	if target.opts.Metadata[coreexecutor.PinnedAuthMetadataKey] != failed.ID ||
+		target.opts.Metadata[coreexecutor.PinSelectedAuthMetadataKey] != true {
 		t.Fatal("replay probe mutated the default pin")
 	}
 	for _, status := range []int{401, 503} {

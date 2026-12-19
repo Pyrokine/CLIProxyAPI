@@ -111,9 +111,8 @@ func TestPublicErrorTrustedRetryAfterWinsWithPassthrough(t *testing.T) {
 					t.Fatal(err)
 				}
 				if got := rec.Header().Values("Retry-After"); len(got) != 1 || got[0] != "2" ||
-					rec.Header().
-						Get("X-Request-Id") !=
-						"synthetic-id" || rec.Header().Get("Retry-After-Ms") != "" || rec.Header().Get("Set-Cookie") != "" || rec.Code != 429 {
+					rec.Header().Get("X-Request-Id") != "synthetic-id" || rec.Header().Get("Retry-After-Ms") != "" ||
+					rec.Header().Get("Set-Cookie") != "" || rec.Code != 429 {
 					t.Fatalf("status = %d, headers = %v", rec.Code, rec.Header())
 				}
 			},

@@ -59,8 +59,11 @@ func TestNonStreamReturnsPartialResponseWithOriginalFailure(t *testing.T) {
 						}
 						if err := pending.deliver(
 							message{
-								Type:    MessageTypeStreamChunk,
-								Payload: map[string]any{"data": `{"usageMetadata":{"promptTokenCount":7,"candidatesTokenCount":3,"totalTokenCount":10}}`},
+								Type: MessageTypeStreamChunk,
+								Payload: map[string]any{
+									"data": `{"usageMetadata":{"promptTokenCount":7,` +
+										`"candidatesTokenCount":3,"totalTokenCount":10}}`,
+								},
 							},
 						); err != nil {
 							done <- err
@@ -105,7 +108,9 @@ func TestNonStreamReturnsPartialResponseWithOriginalFailure(t *testing.T) {
 					t.Fatalf("response=%+v, error=%v", response, err)
 				}
 				if kind == "terminal body" {
-					if err != nil || response.Status != http.StatusServiceUnavailable || string(response.Body) != `{"error":"rejected"}` || len(response.StreamBody) == 0 || response.Headers.Get("X-Test") != "terminal" {
+					if err != nil || response.Status != http.StatusServiceUnavailable ||
+						string(response.Body) != `{"error":"rejected"}` || len(response.StreamBody) == 0 ||
+						response.Headers.Get("X-Test") != "terminal" {
 						t.Fatalf("response=%+v, error=%v", response, err)
 					}
 				} else {
@@ -116,9 +121,8 @@ func TestNonStreamReturnsPartialResponseWithOriginalFailure(t *testing.T) {
 					if kind == "canceled" {
 						want = context.Canceled
 					}
-					if !errors.Is(
-						err, want,
-					) || len(response.Body) == 0 || response.Status != 200 || response.Headers.Get("X-Test") != "start" {
+					if !errors.Is(err, want) || len(response.Body) == 0 ||
+						response.Status != http.StatusOK || response.Headers.Get("X-Test") != "start" {
 						t.Fatalf("response=%+v, error=%v", response, err)
 					}
 				}

@@ -93,9 +93,7 @@ func (h *APIHandler) MetaAudioTranscribe(c *gin.Context) {
 				if !c.Writer.Written() {
 					return h.WriteErrorResponseWithError(c, sanitizeOpenAIUpstreamError(errMsg))
 				}
-				return writeResponsesStreamError(
-					c, &handlers.ErrorMessage{StatusCode: errMsg.StatusCode, Error: errMsg.Error},
-				)
+				return writeResponsesStreamError(h.BaseAPIHandler, c, errMsg)
 			},
 			WriteDone: func() error {
 				setStreamHeaders()

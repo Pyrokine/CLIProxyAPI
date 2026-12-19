@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+
+	"github.com/Pyrokine/CLIProxyAPI/v6/internal/clienterror"
 )
 
 type openAIResponsesStreamErrorChunk struct {
@@ -107,6 +109,9 @@ func BuildOpenAIResponsesStreamErrorChunk(status int, errText string, sequenceNu
 		}
 	}
 
+	if clienterror.IsUnauthorizedClient(status, nil, errText) {
+		code = "unauthorized_client"
+	}
 	if strings.TrimSpace(code) == "" {
 		code = "unknown_error"
 	}
@@ -139,6 +144,9 @@ func BuildOpenAIResponsesStreamErrorChunk(status int, errText string, sequenceNu
 }
 
 func openAIResponsesStreamFailedErrorDetail(status int, errText, code, message string) map[string]any {
+	if code == "unauthorized_client" && status == http.StatusForbidden {
+		return map[string]any{"type": "permission_error", "code": code, "message": message}
+	}
 	var payload map[string]any
 	decoder := json.NewDecoder(strings.NewReader(strings.TrimSpace(errText)))
 	decoder.UseNumber()

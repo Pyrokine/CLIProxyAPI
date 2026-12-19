@@ -178,7 +178,8 @@ func TestModelExecutionStreamCancellationBeforeFirstChunk(t *testing.T) {
 								}{stream: stream, err: errMsg}
 							}()
 							nested := <-entered
-							if coreexecutor.StreamDeliveryAcknowledgement(nested) || coreusage.StreamDeliveryTracked(nested) ||
+							if coreexecutor.StreamDeliveryAcknowledgement(nested) ||
+								coreusage.StreamDeliveryTracked(nested) ||
 								coreusage.StreamDeliverySupported(nested) {
 								t.Fatal("SDK execution inherited the parent delivery ownership")
 							}
@@ -202,8 +203,8 @@ func TestModelExecutionStreamCancellationBeforeFirstChunk(t *testing.T) {
 							}
 							<-producerExited
 							completion := <-completed
-							if completion.Outcome != pluginapi.RequestCompletionCanceled || completion.StatusCode != 0 ||
-								completion.Error != wantErr.Error() {
+							if completion.Outcome != pluginapi.RequestCompletionCanceled ||
+								completion.StatusCode != 0 || completion.Error != wantErr.Error() {
 								t.Fatalf("startup completion=%+v, want canceled/%v", completion, wantErr)
 							}
 							synctest.Wait()
@@ -212,7 +213,8 @@ func TestModelExecutionStreamCancellationBeforeFirstChunk(t *testing.T) {
 								t.Fatalf("duplicate completion: %+v", completion)
 							default:
 							}
-							if !coreexecutor.StreamDeliveryAcknowledgement(outer) || !coreusage.StreamDeliveryTracked(outer) ||
+							if !coreexecutor.StreamDeliveryAcknowledgement(outer) ||
+								!coreusage.StreamDeliveryTracked(outer) ||
 								!coreusage.StreamDeliverySupported(outer) {
 								t.Fatal("SDK execution changed the parent delivery ownership")
 							}

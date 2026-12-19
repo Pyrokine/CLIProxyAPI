@@ -21,6 +21,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Pyrokine/CLIProxyAPI/v6/internal/auth/antigravity"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/clienterror"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/httpwire"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/logging"
@@ -219,6 +220,7 @@ type selectedAuthCallbackContextKey struct{}
 type selectedAuthInfoCallbackContextKey struct{}
 type executionSessionContextKey struct{}
 type disallowFreeAuthContextKey struct{}
+type imageGenerationEligibilityKey struct{}
 type requireResponsesContinuationContextKey struct{}
 
 // PluginInterceptorHost applies plugin interceptors around handler execution.
@@ -251,11 +253,17 @@ type pluginInterceptorSkipHost interface {
 		pluginapi.RequestInterceptRequest,
 		string,
 	) pluginapi.RequestInterceptResponse
+}
+
+type responseInterceptorSkipHost interface {
 	InterceptResponseExcept(
 		context.Context,
 		pluginapi.ResponseInterceptRequest,
 		string,
 	) pluginapi.ResponseInterceptResponse
+}
+
+type streamInterceptorSkipHost interface {
 	InterceptStreamChunkExcept(
 		context.Context,
 		pluginapi.StreamChunkInterceptRequest,
@@ -377,6 +385,14 @@ func WithDisallowFreeAuth(ctx context.Context) context.Context {
 	return context.WithValue(ctx, disallowFreeAuthContextKey{}, true)
 }
 
+// WithImageGenerationEligibility records the image endpoint and its global disable policy.
+func WithImageGenerationEligibility(ctx context.Context, globalDisabledAll bool) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, imageGenerationEligibilityKey{}, globalDisabledAll)
+}
+
 func disallowFreeAuthFromContext(ctx context.Context) bool {
 	if ctx == nil {
 		return false
@@ -391,13 +407,122 @@ func BuildErrorResponseBody(status int, errText string) []byte {
 	return BuildErrorResponseBodyWithError(status, errText, nil)
 }
 
+// IsModelCooldown requires an explicit decision from the selector or Home.
+func IsModelCooldown(err error) bool {
+	var marker interface{ IsModelCooldown() bool }
+	if errors.As(err, &marker) {
+		return marker.IsModelCooldown()
+	}
+	var authErr *coreauth.Error
+	return errors.As(err, &authErr) && authErr != nil &&
+		strings.EqualFold(strings.TrimSpace(authErr.Code), "model_cooldown")
+}
+
+// ResolveCooldownStatusCode changes only the status presented to the client.
+func (h *BaseAPIHandler) ResolveCooldownStatusCode(status int, err error) (int, bool) {
+	if status != http.StatusTooManyRequests || !IsModelCooldown(err) {
+		return status, false
+	}
+	resolved := h.ConfigSnapshot().EffectiveCooldownStatusCode()
+	return resolved, resolved != status
+}
+
+// IsTerminalTOS recognizes an explicit denial without inferring one from message text.
+func IsTerminalTOS(status int, err error) bool {
+	if status != http.StatusForbidden || err == nil {
+		return false
+	}
+	var denied interface{ IsAntigravityTOSViolation() bool }
+	var terminal interface{ IsTerminalTOSViolation() bool }
+	var code interface{ ErrorCode() string }
+	var action interface{ AccountActionReason() string }
+	if errors.As(err, &denied) && denied.IsAntigravityTOSViolation() ||
+		errors.As(err, &terminal) && terminal.IsTerminalTOSViolation() ||
+		errors.As(err, &code) && strings.EqualFold(strings.TrimSpace(code.ErrorCode()), "tos_violation") ||
+		errors.As(err, &action) && action.AccountActionReason() == "TOS_VIOLATION" {
+		return true
+	}
+	var authErr *coreauth.Error
+	if errors.As(err, &authErr) && authErr != nil {
+		switch strings.ToLower(strings.TrimSpace(authErr.Code)) {
+		case "antigravity_tos_violation", "tos_violation":
+			return true
+		}
+	}
+	var upstream interface{ ResponseBody() []byte }
+	var body []byte
+	if errors.As(err, &upstream) {
+		body = upstream.ResponseBody()
+	}
+	if len(body) == 0 {
+		body = []byte(err.Error())
+	}
+	if !gjson.ValidBytes(body) {
+		return false
+	}
+	for _, path := range []string{"error.code", "response.error.code", "body.error.code", "code"} {
+		if strings.EqualFold(strings.TrimSpace(gjson.GetBytes(body, path).Str), "tos_violation") {
+			return true
+		}
+	}
+	reason, typed := antigravity.AccountActionReason(body)
+	return typed && reason == "TOS_VIOLATION"
+}
+
+// ClientErrorResponse builds the HTTP or committed stream error without changing execution state.
+func (h *BaseAPIHandler) ClientErrorResponse(msg *ErrorMessage) (int, []byte) {
+	status := http.StatusInternalServerError
+	var cause error
+	if msg != nil {
+		if msg.StatusCode > 0 {
+			status = msg.StatusCode
+		}
+		cause = msg.Error
+	}
+	status, changed := h.ResolveCooldownStatusCode(status, cause)
+	if msg != nil && msg.DirectResponse && !changed {
+		return status, msg.Body
+	}
+	var text string
+	if cause != nil {
+		text = cause.Error()
+	}
+	if msg != nil && msg.DirectResponse && len(bytes.TrimSpace(msg.Body)) > 0 {
+		text = string(msg.Body)
+	}
+	return status, buildErrorResponse(status, text, cause, changed)
+}
+
 // BuildErrorResponseBodyWithError 保留已分类的上游认证失败及其重试标记
 func BuildErrorResponseBodyWithError(status int, errText string, cause error) []byte {
+	return buildErrorResponse(status, errText, cause, false)
+}
+
+func buildErrorResponse(status int, errText string, cause error, rebuild bool) []byte {
 	if status <= 0 {
 		status = http.StatusInternalServerError
 	}
+	var authErr *coreauth.Error
+	hasAuthError := errors.As(cause, &authErr) && authErr != nil
+	unauthorizedClient := clienterror.IsUnauthorizedClient(status, cause, errText)
+	if status == http.StatusForbidden && hasAuthError && !unauthorizedClient {
+		unauthorizedClient = clienterror.IsUnauthorizedClient(status, nil, authErr.Message)
+	}
+	if (rebuild || unauthorizedClient) && gjson.Valid(errText) {
+		root := gjson.Parse(errText)
+		errText = root.Get("error.message").Str
+		if errText == "" {
+			errText = root.Get("response.error.message").Str
+		}
+		if errText == "" {
+			errText = root.Get("message").Str
+		}
+	}
 	if strings.TrimSpace(errText) == "" {
 		errText = http.StatusText(status)
+		if errText == "" {
+			errText = fmt.Sprintf("HTTP %d", status)
+		}
 	}
 
 	var rejected interface {
@@ -413,14 +538,16 @@ func BuildErrorResponseBodyWithError(status int, errText string, cause error) []
 		}
 	}
 	terminal := coreauth.IsTerminalAuthError(cause)
+	tos := IsTerminalTOS(status, cause)
+	sessionUnavailable := hasAuthError && authErr.Code == "session_auth_unavailable"
 	if terminal {
 		errText = "Upstream credentials require reauthentication: [REDACTED]"
 		if diagnostic := logging.SafeErrorDiagnostic(cause); diagnostic != "" {
 			errText += " (" + diagnostic + ")"
 		}
-	} else if trimmed := strings.TrimSpace(errText); trimmed != "" {
+	} else if !rebuild && !unauthorizedClient && !tos && !sessionUnavailable {
 		var compact bytes.Buffer
-		if err := json.Compact(&compact, []byte(trimmed)); err == nil {
+		if err := json.Compact(&compact, []byte(errText)); err == nil {
 			return compact.Bytes()
 		}
 	}
@@ -434,6 +561,9 @@ func BuildErrorResponseBodyWithError(status int, errText string, cause error) []
 	case http.StatusForbidden:
 		errType = "permission_error"
 		code = "insufficient_quota"
+		if unauthorizedClient {
+			code = "unauthorized_client"
+		}
 	case http.StatusTooManyRequests:
 		errType = "rate_limit_error"
 		code = "rate_limit_exceeded"
@@ -451,9 +581,17 @@ func BuildErrorResponseBodyWithError(status int, errText string, cause error) []
 	}
 
 	var retryable *bool
-	if terminal {
+	switch {
+	case terminal:
 		errType, code = "authentication_error", "upstream_authentication_required"
 		retryable = new(false)
+	case tos:
+		errType, code = "permission_error", "tos_violation"
+		errText = "Upstream account suspended for a terms-of-service violation"
+		retryable = new(false)
+	case sessionUnavailable:
+		errType, code = "server_error", authErr.Code
+		retryable = new(authErr.Retryable)
 	}
 	payload, err := json.Marshal(
 		ErrorResponse{
@@ -650,6 +788,12 @@ func requestExecutionMetadata(ctx context.Context) map[string]any {
 
 	meta := make(map[string]any)
 	if ctx != nil {
+		if disabled, required := ctx.Value(imageGenerationEligibilityKey{}).(bool); required {
+			meta[coreexecutor.RequireImageGenerationMetadataKey] = true
+			if disabled {
+				meta[coreexecutor.GlobalDisableImageGenerationAllMetadataKey] = true
+			}
+		}
 		if selectionModel, _ := ctx.Value(protocolAuthSelectionModelContextKey{}).(string); selectionModel != "" {
 			meta[coreexecutor.AuthSelectionModelMetadataKey] = selectionModel
 		}
@@ -1331,7 +1475,9 @@ func (h *BaseAPIHandler) GetContextWithCancel(
 	newCtx = logging.WithResponseHeadersHolder(newCtx)
 	newCtx = logging.WithResponseTimingHolder(newCtx)
 	cancelCtx := newCtx
-	if requestCtx != nil && requestCtx != parentCtx {
+	if requestCtx != nil && requestCtx.Err() != nil {
+		cancel(context.Cause(requestCtx))
+	} else if requestCtx != nil && requestCtx.Done() != parentCtx.Done() {
 		watchCtx := newCtx
 		go func() {
 			select {
@@ -1380,7 +1526,7 @@ func (h *BaseAPIHandler) GetContextWithCancel(
 				payload = data
 			case error:
 				if data != nil && !logging.ResponseLogCaptureFromContext(cancelCtx).HasDiagnostics() {
-					payload = []byte(data.Error())
+					payload = []byte(ResponseErrorForLog(0, data).Error())
 				}
 			case string:
 				payload = []byte(data)
@@ -1984,7 +2130,15 @@ func (h *BaseAPIHandler) executeStreamChunksWithAuthManager(
 	)
 	passthroughHeadersEnabled := internalExecution || PassthroughHeadersEnabled(h.ConfigSnapshot())
 	interceptorHost := h.interceptorHost()
-	streamInterceptorsActive := streamInterceptorsEnabled(interceptorHost)
+	skipStreamID := strings.TrimSpace(skipPluginID)
+	if _, ok := interceptorHost.(streamInterceptorSkipHost); !ok {
+		skipStreamID = ""
+	}
+	streamInterceptorsActive := streamInterceptorsEnabled(interceptorHost, skipStreamID)
+	isolatesBodies := hostIsolatesRequestBodies(interceptorHost)
+	historyPolicy, hasHistoryPolicy := interceptorHost.(interface{ StreamChunkPayloadIncludesHistory() bool })
+	streamPayloadCtx := ctx
+	var streamRequest pluginapi.StreamChunkInterceptRequest
 	rawStreamHeaders := cloneHeader(streamResult.Headers)
 	baseStreamHeaders := cloneHeader(streamResult.Headers)
 	upstreamHeaders := downstreamHeadersFromExecutor(rawStreamHeaders, passthroughHeadersEnabled)
@@ -2013,20 +2167,33 @@ func (h *BaseAPIHandler) executeStreamChunksWithAuthManager(
 			return
 		}
 		executedReq, executedOpts := executedRequest()
-		intercepted := interceptStreamChunk(
-			ctx, interceptorHost, pluginapi.StreamChunkInterceptRequest{
-				RequestID:       lifecycle.requestID(),
-				SourceFormat:    responseType,
-				Model:           normalizedModel,
-				RequestedModel:  modelName,
-				RequestHeaders:  cloneHeader(executedOpts.Headers),
-				ResponseHeaders: cloneHeader(rawStreamHeaders),
-				OriginalRequest: cloneBytes(executedOpts.OriginalRequest),
-				RequestBody:     cloneBytes(executedReq.Payload),
-				ChunkIndex:      pluginapi.StreamChunkHeaderInitIndex,
-				Metadata:        pluginExecutionMetadata(executedOpts.Metadata),
-			}, skipPluginID,
-		)
+		streamRequest = pluginapi.StreamChunkInterceptRequest{
+			RequestID:      lifecycle.requestID(),
+			SourceFormat:   responseType,
+			Model:          normalizedModel,
+			RequestedModel: modelName,
+			RequestHeaders: cloneHeader(executedOpts.Headers),
+			Metadata:       pluginExecutionMetadata(executedOpts.Metadata),
+		}
+		header := streamRequest
+		header.ChunkIndex = pluginapi.StreamChunkHeaderInitIndex
+		header.RequestHeaders = cloneHeader(streamRequest.RequestHeaders)
+		header.ResponseHeaders = cloneHeader(rawStreamHeaders)
+		header.Metadata = maps.Clone(streamRequest.Metadata)
+		if isolatesBodies {
+			header.OriginalRequest, header.RequestBody = executedOpts.OriginalRequest, executedReq.Payload
+		} else if streamIncludesRequestBody(interceptorHost, skipStreamID, true) {
+			header.OriginalRequest = cloneBytes(executedOpts.OriginalRequest)
+			header.RequestBody = cloneBytes(executedReq.Payload)
+		}
+		intercepted := interceptStreamChunk(ctx, interceptorHost, header, skipStreamID)
+		// Capture after header callbacks and before the caller can reuse its request buffers.
+		includeBodies := streamIncludesRequestBody(interceptorHost, skipStreamID, false)
+		if includeBodies {
+			streamRequest.OriginalRequest = cloneBytes(executedOpts.OriginalRequest)
+			streamRequest.RequestBody = cloneBytes(executedReq.Payload)
+		}
+		streamPayloadCtx = context.WithValue(ctx, streamBodiesUnavailableKey{}, !includeBodies)
 		applyStreamHeaders(intercepted.Headers, intercepted.ClearHeaders)
 		streamHeaderInitialized = true
 	}
@@ -2217,7 +2384,7 @@ func (h *BaseAPIHandler) executeStreamChunksWithAuthManager(
 		}
 
 		bootstrapEligible := func(err error) bool {
-			if isRequestTerminatedExecutionError(err) {
+			if isRequestTerminatedExecutionError(err) || IsNonReplayableError(err) {
 				return false
 			}
 			var dispositionErr coreexecutor.ExecutionDispositionError
@@ -2303,6 +2470,11 @@ func (h *BaseAPIHandler) executeStreamChunksWithAuthManager(
 								completionErr = errDrain
 								return
 							}
+							if ctx.Err() != nil {
+								reservation.markUnknown(ctx)
+								completeCancellation()
+								return
+							}
 							chunk.Acknowledge = nil
 							retryResult, retryErr := h.AuthManager.ExecuteStream(ctx, providers, req, opts)
 							if retryErr == nil {
@@ -2348,23 +2520,24 @@ func (h *BaseAPIHandler) executeStreamChunksWithAuthManager(
 					applyStreamHeaderInit()
 					payload := cloneBytes(chunk.Payload)
 					if streamInterceptorsActive {
-						executedReq, executedOpts := executedRequest()
-						intercepted := interceptStreamChunk(
-							ctx, interceptorHost, pluginapi.StreamChunkInterceptRequest{
-								RequestID:       lifecycle.requestID(),
-								SourceFormat:    responseType,
-								Model:           normalizedModel,
-								RequestedModel:  modelName,
-								RequestHeaders:  cloneHeader(executedOpts.Headers),
-								ResponseHeaders: cloneHeader(rawStreamHeaders),
-								OriginalRequest: cloneBytes(executedOpts.OriginalRequest),
-								RequestBody:     cloneBytes(executedReq.Payload),
-								Body:            payload,
-								HistoryChunks:   cloneByteSlices(historyChunks),
-								ChunkIndex:      chunkIndex,
-								Metadata:        pluginExecutionMetadata(executedOpts.Metadata),
-							}, skipPluginID,
-						)
+						chunkReq := streamRequest
+						chunkReq.ChunkIndex = chunkIndex
+						chunkReq.RequestHeaders = cloneHeader(streamRequest.RequestHeaders)
+						chunkReq.ResponseHeaders = cloneHeader(rawStreamHeaders)
+						chunkReq.Metadata = maps.Clone(streamRequest.Metadata)
+						chunkReq.Body = payload
+						if !hasHistoryPolicy || historyPolicy.StreamChunkPayloadIncludesHistory() {
+							chunkReq.HistoryChunks = cloneByteSlices(historyChunks)
+						}
+						if !isolatesBodies {
+							if streamIncludesRequestBody(interceptorHost, skipStreamID, false) {
+								chunkReq.OriginalRequest = cloneBytes(streamRequest.OriginalRequest)
+								chunkReq.RequestBody = cloneBytes(streamRequest.RequestBody)
+							} else {
+								chunkReq.OriginalRequest, chunkReq.RequestBody = nil, nil
+							}
+						}
+						intercepted := interceptStreamChunk(streamPayloadCtx, interceptorHost, chunkReq, skipStreamID)
 						applyStreamHeaders(intercepted.Headers, intercepted.ClearHeaders)
 						if len(intercepted.Body) > 0 {
 							payload = cloneBytes(intercepted.Body)
@@ -2391,9 +2564,8 @@ func (h *BaseAPIHandler) executeStreamChunksWithAuthManager(
 					} else {
 						chunkIndex++
 					}
-					var historyPayload []byte
 					if streamInterceptorsActive {
-						historyPayload = cloneBytes(payload)
+						historyChunks = appendStreamInterceptorHistory(historyChunks, payload)
 					}
 					sentPayload = true
 					streamHeadersCommitted = true
@@ -2405,9 +2577,6 @@ func (h *BaseAPIHandler) executeStreamChunksWithAuthManager(
 					); !okSendData {
 						completeCancellation()
 						return
-					}
-					if streamInterceptorsActive {
-						historyChunks = appendStreamInterceptorHistory(historyChunks, historyPayload)
 					}
 				} else if chunk.Acknowledge != nil {
 					chunk.Acknowledge(nil)
@@ -2470,6 +2639,37 @@ func nextStreamChunk(
 		*closed = true
 	}
 	return chunk, ok, false
+}
+
+// IsNonReplayableError takes precedence over a retry hint inherited from an inner error.
+func IsNonReplayableError(err error) bool {
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) ||
+		coreauth.IsTerminalAuthError(err) {
+		return true
+	}
+	if IsTerminalTOS(clienterror.HTTPStatusFromError(err), err) {
+		return true
+	}
+	var stop interface{ IsRequestStop() bool }
+	var truncated interface{ IsStreamTruncated() bool }
+	var tos interface{ IsAntigravityTOSViolation() bool }
+	var paused interface{ IsAntigravityTOSPoolPaused() bool }
+	var unauthorized interface{ IsUnclassifiedUnauthorized() bool }
+	if errors.As(err, &stop) && stop.IsRequestStop() || errors.As(err, &truncated) && truncated.IsStreamTruncated() ||
+		errors.As(err, &tos) && tos.IsAntigravityTOSViolation() ||
+		errors.As(err, &paused) && paused.IsAntigravityTOSPoolPaused() ||
+		errors.As(err, &unauthorized) && unauthorized.IsUnclassifiedUnauthorized() {
+		return true
+	}
+	var authErr *coreauth.Error
+	if errors.As(err, &authErr) && authErr != nil {
+		switch authErr.Code {
+		case coreusage.FailureStreamTruncatedCode, "antigravity_tos_pause", "antigravity_tos_violation",
+			"tos_violation", "antigravity_tos_pool_paused", "unclassified_unauthorized":
+			return true
+		}
+	}
+	return false
 }
 
 func acknowledgeAndDrainBootstrapAttempt(
@@ -2575,14 +2775,63 @@ func (h *BaseAPIHandler) interceptorHost() PluginInterceptorHost {
 	return h.PluginHost
 }
 
-func streamInterceptorsEnabled(host PluginInterceptorHost) bool {
-	if host == nil {
+type streamBodiesUnavailableKey struct{}
+
+// StreamChunkPayloadRequestBodiesUnavailable lets a newly loaded legacy interceptor wait for the next stream.
+func StreamChunkPayloadRequestBodiesUnavailable(ctx context.Context) bool {
+	if ctx == nil {
 		return false
+	}
+	missing, _ := ctx.Value(streamBodiesUnavailableKey{}).(bool)
+	return missing
+}
+
+func streamInterceptorsEnabled(host PluginInterceptorHost, skip string) bool {
+	if detector, ok := host.(interface{ HasStreamInterceptorsExcept(string) bool }); ok {
+		return detector.HasStreamInterceptorsExcept(skip)
 	}
 	if detector, ok := host.(streamInterceptorDetector); ok {
 		return detector.HasStreamInterceptors()
 	}
-	return true
+	return host != nil
+}
+
+func streamIncludesRequestBody(host PluginInterceptorHost, skip string, header bool) bool {
+	if header {
+		if policy, ok := host.(interface{ StreamChunkHeaderInitIncludesRequestBodyExcept(string) bool }); ok {
+			return policy.StreamChunkHeaderInitIncludesRequestBodyExcept(skip)
+		}
+		policy, ok := host.(interface{ StreamChunkHeaderInitIncludesRequestBody() bool })
+		return !ok || policy.StreamChunkHeaderInitIncludesRequestBody()
+	}
+	if policy, ok := host.(interface{ StreamChunkPayloadIncludesRequestBodyExcept(string) bool }); ok {
+		return policy.StreamChunkPayloadIncludesRequestBodyExcept(skip)
+	}
+	policy, ok := host.(interface{ StreamChunkPayloadIncludesRequestBody() bool })
+	return !ok || policy.StreamChunkPayloadIncludesRequestBody()
+}
+
+func hostIsolatesRequestBodies(host PluginInterceptorHost) bool {
+	policy, ok := host.(interface{ IsolatesInterceptorRequestBodies() bool })
+	return ok && policy.IsolatesInterceptorRequestBodies()
+}
+
+func responseInterceptorsEnabled(host PluginInterceptorHost, skip string) bool {
+	if detector, ok := host.(interface{ HasResponseInterceptorsExcept(string) bool }); ok {
+		return detector.HasResponseInterceptorsExcept(skip)
+	}
+	if detector, ok := host.(interface{ HasResponseInterceptors() bool }); ok {
+		return detector.HasResponseInterceptors()
+	}
+	return host != nil
+}
+
+func responseIncludesRequestBody(host PluginInterceptorHost, skip string) bool {
+	if policy, ok := host.(interface{ ResponseInterceptorIncludesRequestBodyExcept(string) bool }); ok {
+		return policy.ResponseInterceptorIncludesRequestBodyExcept(skip)
+	}
+	policy, ok := host.(interface{ ResponseInterceptorIncludesRequestBody() bool })
+	return !ok || policy.ResponseInterceptorIncludesRequestBody()
 }
 
 func requestInterceptorsEnabled(host PluginInterceptorHost) bool {
@@ -2706,7 +2955,7 @@ func interceptResponse(
 	skipPluginID string,
 ) pluginapi.ResponseInterceptResponse {
 	if skipPluginID != "" {
-		if skipper, ok := host.(pluginInterceptorSkipHost); ok {
+		if skipper, ok := host.(responseInterceptorSkipHost); ok {
 			return skipper.InterceptResponseExcept(ctx, req, skipPluginID)
 		}
 	}
@@ -2720,7 +2969,7 @@ func interceptStreamChunk(
 	skipPluginID string,
 ) pluginapi.StreamChunkInterceptResponse {
 	if skipPluginID != "" {
-		if skipper, ok := host.(pluginInterceptorSkipHost); ok {
+		if skipper, ok := host.(streamInterceptorSkipHost); ok {
 			return skipper.InterceptStreamChunkExcept(ctx, req, skipPluginID)
 		}
 	}
@@ -2979,8 +3228,19 @@ func (h *BaseAPIHandler) applyResponseInterceptors(
 	internalExecution bool,
 ) ([]byte, http.Header) {
 	host := h.interceptorHost()
-	if host == nil {
+	skipPluginID = strings.TrimSpace(skipPluginID)
+	if _, ok := host.(responseInterceptorSkipHost); !ok {
+		skipPluginID = ""
+	}
+	if !responseInterceptorsEnabled(host, skipPluginID) {
 		return body, responseHeaders
+	}
+	if !hostIsolatesRequestBodies(host) {
+		if responseIncludesRequestBody(host, skipPluginID) {
+			originalRequest, requestBody = cloneBytes(originalRequest), cloneBytes(requestBody)
+		} else {
+			originalRequest, requestBody = nil, nil
+		}
 	}
 	resp := interceptResponse(
 		ctx, host, pluginapi.ResponseInterceptRequest{
@@ -2992,8 +3252,8 @@ func (h *BaseAPIHandler) applyResponseInterceptors(
 			Stream:          false,
 			RequestHeaders:  cloneHeader(opts.Headers),
 			ResponseHeaders: cloneHeader(rawResponseHeaders),
-			OriginalRequest: cloneBytes(originalRequest),
-			RequestBody:     cloneBytes(requestBody),
+			OriginalRequest: originalRequest,
+			RequestBody:     requestBody,
 			Body:            cloneBytes(body),
 			StatusCode:      statusCode,
 			Metadata:        pluginExecutionMetadata(opts.Metadata),
@@ -3071,15 +3331,12 @@ func (h *BaseAPIHandler) getRequestDetailsWithOptions(
 ) {
 	resolvedModelName := modelName
 	initialSuffix := thinking.ParseSuffix(modelName)
-	if initialSuffix.ModelName == "auto" {
-		resolvedBase := util.ResolveAutoModel(initialSuffix.ModelName)
+	if initialSuffix.ModelName == "auto" && !h.AuthManager.HomeEnabled() &&
+		(!initialSuffix.HasSuffix || len(util.GetProviderName(modelName)) == 0) {
+		resolvedModelName = util.ResolveAutoModel("auto")
 		if initialSuffix.HasSuffix {
-			resolvedModelName = fmt.Sprintf("%s(%s)", resolvedBase, initialSuffix.RawSuffix)
-		} else {
-			resolvedModelName = resolvedBase
+			resolvedModelName += "(" + initialSuffix.RawSuffix + ")"
 		}
-	} else {
-		resolvedModelName = util.ResolveAutoModel(modelName)
 	}
 
 	parsed := thinking.ParseSuffix(resolvedModelName)
@@ -3383,18 +3640,17 @@ func (h *BaseAPIHandler) WriteAcknowledgedStreamError(
 
 // WriteErrorResponseWithError writes an error response and reports downstream write failures.
 func (h *BaseAPIHandler) WriteErrorResponseWithError(c *gin.Context, msg *ErrorMessage) error {
-	status := http.StatusInternalServerError
-	if msg != nil && msg.StatusCode > 0 {
-		status = msg.StatusCode
-	}
-	if msg != nil && msg.DirectResponse {
+	status, body := h.ClientErrorResponse(msg)
+	if msg != nil && msg.DirectResponse && (status == msg.StatusCode || msg.StatusCode <= 0) {
 		return h.writeDirectErrorResponse(c, status, msg)
 	}
 	if msg != nil && !c.Writer.Written() {
 		if PassthroughHeadersEnabled(h.ConfigSnapshot()) {
-			for key, values := range FilterUpstreamHeaders(msg.Addon) {
-				if len(values) != 0 {
-					c.Writer.Header()[http.CanonicalHeaderKey(key)] = slices.Clone(values)
+			for _, src := range []http.Header{msg.Addon, msg.Headers} {
+				for key, values := range FilterUpstreamHeaders(src) {
+					if len(values) != 0 {
+						c.Writer.Header()[http.CanonicalHeaderKey(key)] = slices.Clone(values)
+					}
 				}
 			}
 		}
@@ -3404,24 +3660,14 @@ func (h *BaseAPIHandler) WriteErrorResponseWithError(c *gin.Context, msg *ErrorM
 			WriteUpstreamHeaders(c.Writer.Header(), headers)
 		}
 	}
-
-	errText := http.StatusText(status)
-	if msg != nil && msg.Error != nil {
-		if v := strings.TrimSpace(msg.Error.Error()); v != "" {
-			errText = v
-		}
-	}
-
-	var cause error
-	if msg != nil {
-		cause = msg.Error
-	}
-	body := BuildErrorResponseBodyWithError(status, errText, cause)
 	if h.requestLoggingEnabled() && !logging.ResponseLogCaptureFromContext(c.Request.Context()).HasDiagnostics() {
 		captured, existsCaptured := c.Get(logging.APIResponseCapturedContextKey)
 		if !existsCaptured || captured != true {
 			previous := requestLogContextBytes(c, "API_RESPONSE")
-			trimmedErrText := strings.TrimSpace(errText)
+			trimmedErrText := ""
+			if msg != nil && msg.Error != nil {
+				trimmedErrText = strings.TrimSpace(msg.Error.Error())
+			}
 			trimmedBody := bytes.TrimSpace(body)
 			alreadyCaptured := len(previous) > 0 &&
 				((trimmedErrText != "" && bytes.Contains(previous, []byte(trimmedErrText))) ||
@@ -3473,10 +3719,27 @@ func (h *BaseAPIHandler) writeDirectErrorResponse(c *gin.Context, status int, ms
 	return WriteStreamBytes(c.Writer, body)
 }
 
+// ResponseErrorForLog omits private account diagnostics without replacing the execution cause.
+func ResponseErrorForLog(status int, err error) error {
+	if err == nil {
+		return nil
+	}
+	if status <= 0 {
+		status = clienterror.HTTPStatusFromError(err)
+	}
+	if IsTerminalTOS(status, err) || coreauth.IsTerminalAuthError(err) {
+		return errors.New(string(BuildErrorResponseBodyWithError(status, "", err)))
+	}
+	return err
+}
+
 func (h *BaseAPIHandler) LoggingAPIResponseError(ctx context.Context, err *ErrorMessage) {
 	ginContext, ok := util.GinContextValue(ctx).(*gin.Context)
 	if !ok || ginContext == nil {
 		return
+	}
+	if err != nil {
+		err = &ErrorMessage{StatusCode: err.StatusCode, Error: ResponseErrorForLog(err.StatusCode, err.Error)}
 	}
 	if apiResponseErrors, exists := ginContext.Get("API_RESPONSE_ERROR"); exists {
 		if errorsList, valid := apiResponseErrors.([]*ErrorMessage); valid {

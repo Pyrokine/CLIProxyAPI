@@ -353,6 +353,35 @@ func TestGetRequestDetails_PreservesSuffix(t *testing.T) {
 	}
 }
 
+func TestAutoRoutePrefersRegisteredAliasesAndRespectsHome(t *testing.T) {
+	catalog := registry.GetGlobalRegistry()
+	register := func(provider, model string) {
+		id := t.Name() + provider
+		catalog.RegisterClient(id, provider, []*registry.ModelInfo{{ID: model}})
+		t.Cleanup(func() { catalog.UnregisterClient(id) })
+	}
+	register("fallback", "other-model")
+	manager := coreauth.NewManager(nil, nil, nil)
+	h := NewBaseAPIHandlers(nil, manager)
+	manager.SetConfig(&internalconfig.Config{Home: internalconfig.HomeConfig{Enabled: true}})
+	if _, model, err := h.getRequestDetails("auto(high)"); err == nil || model != "" {
+		t.Fatalf("unregistered Home alias was sent to a local model: %q", model)
+	}
+	manager.SetConfig(&internalconfig.Config{})
+	register("exact", "auto(high)")
+	check := func(requested, provider string) {
+		t.Helper()
+		providers, model, err := h.getRequestDetails(requested)
+		if err != nil || model != requested || !reflect.DeepEqual(providers, []string{provider}) {
+			t.Fatalf("requested=%s providers=%v model=%s error=%v", requested, providers, model, err)
+		}
+	}
+	check("auto(high)", "exact")
+	register("alias", "auto")
+	check("auto", "alias")
+	check("auto(low)", "alias")
+}
+
 func TestGetRequestDetailsUnknownModelErrorResistsJSONInjection(t *testing.T) {
 	handler := NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, coreauth.NewManager(nil, nil, nil))
 

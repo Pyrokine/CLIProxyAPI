@@ -107,7 +107,9 @@ func TestResponsesErrorsPreserveClassificationWithoutUpstreamSecrets(t *testing.
 						if !acknowledged || recorder.Code != http.StatusBadRequest {
 							t.Fatalf("HTTP error status/acknowledgement = %d/%v", recorder.Code, acknowledged)
 						}
-					} else if err := writeResponsesStreamTerminalError(ctx, message); err != nil {
+					} else if err := writeResponsesStreamTerminalError(
+						handler.BaseAPIHandler, ctx, message,
+					); err != nil {
 						t.Fatal(err)
 					}
 					body := recorder.Body.String()

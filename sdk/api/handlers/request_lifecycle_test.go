@@ -1178,6 +1178,30 @@ func TestHandlerStreamBootstrapReplayBoundary(t *testing.T) {
 			wantCalls: 2,
 		},
 		{
+			name: "terminal authentication with an inner retry directive",
+			firstErr: coreauth.NewTerminalAuthError(
+				(&coreauth.Error{Code: "auth_unavailable", HTTPStatus: 503}).WithExecutionDisposition(
+					coreexecutor.ExecutionDisposition{
+						DispatchPhase:  coreexecutor.DispatchPhaseNotSent,
+						Outcome:        coreexecutor.ExecutionOutcomeRejectedBeforeProcessing,
+						RetryDirective: coreexecutor.RetryDirectiveNextAuth,
+					}, 0,
+				), errors.New("refresh denied"),
+			),
+			wantCalls: 1,
+		},
+		{
+			name: "TOS pool paused with an inner retry directive",
+			firstErr: (&coreauth.Error{Code: "antigravity_tos_pause", HTTPStatus: 503}).WithExecutionDisposition(
+				coreexecutor.ExecutionDisposition{
+					DispatchPhase:  coreexecutor.DispatchPhaseNotSent,
+					Outcome:        coreexecutor.ExecutionOutcomeRejectedBeforeProcessing,
+					RetryDirective: coreexecutor.RetryDirectiveRetryAfter,
+				}, 0,
+			),
+			wantCalls: 1,
+		},
+		{
 			name:      "unclassified bootstrap outcome unknown",
 			firstErr:  errors.New("unclassified bootstrap failure"),
 			wantCalls: 1,

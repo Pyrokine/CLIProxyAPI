@@ -226,6 +226,23 @@ func TestMergeResponsesWebsocketInputBoundsLargeTranscriptAllocations(t *testing
 	}
 }
 
+func BenchmarkResponsesWebsocketNormalizeTranscript(b *testing.B) {
+	last := []byte(`{"model":"fixture","instructions":"preserve","input":[{"type":"message","content":"` +
+		strings.Repeat("x", responsesWebsocketLargeTranscriptSize) + `"}]}`)
+	output := []byte(`[{"type":"function_call","name":"lookup","call_id":"tool","arguments":"{}"}]`)
+	next := []byte(`{"type":"response.append","input":[` +
+		`{"type":"function_call_output","call_id":"tool","output":"ok"}]}`)
+	b.ReportAllocs()
+	b.SetBytes(int64(len(last)))
+	for b.Loop() {
+		payload, _, err := normalizeResponseSubsequentRequest(next, last, output, "", nil, false)
+		if err != nil || len(payload) < len(last) {
+			b.Fatalf("merged bytes=%d error=%v", len(payload), err)
+		}
+		runtime.KeepAlive(payload)
+	}
+}
+
 func TestPrepareResponsesWebsocketFallbackTurnBoundsAllocations(t *testing.T) {
 	content := strings.Repeat("x", 1024)
 	var input strings.Builder

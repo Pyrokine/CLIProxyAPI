@@ -3,11 +3,14 @@ package openai
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"net"
+	"net/http"
 	"reflect"
 	"regexp"
 	"strings"
 
+	"github.com/Pyrokine/CLIProxyAPI/v6/internal/clienterror"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/util"
 	"github.com/Pyrokine/CLIProxyAPI/v6/sdk/api/handlers"
 	log "github.com/sirupsen/logrus"
@@ -127,6 +130,29 @@ func sanitizeOpenAIUpstreamErrorFrame(frame []byte) ([]byte, error) {
 	var root any
 	if err := decoder.Decode(&root); err != nil {
 		return nil, err
+	}
+	if status := responsesPayloadErrorStatus(payload, 0); status == http.StatusForbidden {
+		cause := errors.New(string(payload))
+		if handlers.IsTerminalTOS(status, cause) || clienterror.IsUnauthorizedClient(status, cause, "") {
+			var safe map[string]any
+			body := handlers.BuildErrorResponseBodyWithError(status, cause.Error(), cause)
+			if err := json.Unmarshal(body, &safe); err != nil {
+				return nil, err
+			}
+			kind := responsesSSEType(frame, payload)
+			fields := map[string]any{"type": kind, "status": status}
+			if original, ok := root.(map[string]any); ok {
+				if seq, ok := original["sequence_number"].(json.Number); ok {
+					fields["sequence_number"] = seq
+				}
+			}
+			if kind == "response.failed" {
+				fields["response"] = map[string]any{"status": "failed", "error": safe["error"]}
+			} else {
+				fields["error"] = safe["error"]
+			}
+			root = fields
+		}
 	}
 	cleaned, err := json.Marshal(sanitizeOpenAIUpstreamErrorNode(root))
 	if err != nil {

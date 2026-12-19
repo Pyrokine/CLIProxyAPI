@@ -13,6 +13,21 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
+func TestGeminiCommittedCooldownUsesMappedStatus(t *testing.T) {
+	rec := httptest.NewRecorder()
+	ctx, _ := gin.CreateTestContext(rec)
+	ctx.Request = httptest.NewRequest(http.MethodPost, "/v1beta/models/model:streamGenerateContent", nil)
+	ctx.Writer.WriteHeaderNow()
+	base := handlers.NewBaseAPIHandlers(&config.SDKConfig{CooldownStatusCode: 503}, nil)
+	errs := make(chan *handlers.ErrorMessage, 1)
+	errs <- &handlers.ErrorMessage{StatusCode: 429, Error: auth.NewModelCooldownError("model", "gemini", 0)}
+	forwardStream(base, ctx, ctx.Writer, "", func(error) {}, nil, errs, func([]byte) error { return nil })
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"code":503`) ||
+		!strings.Contains(rec.Body.String(), `"status":"UNAVAILABLE"`) {
+		t.Fatalf("status=%d body=%s", rec.Code, rec.Body)
+	}
+}
+
 func TestGeminiTerminalAuthenticationClassificationReachesStreamError(t *testing.T) {
 	for _, alt := range []string{"", "json"} {
 		t.Run(

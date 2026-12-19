@@ -692,11 +692,7 @@ func (h *APIHandler) handleStreamResult(
 		if errMsg == nil {
 			return nil
 		}
-		var errText string
-		if errMsg.Error != nil {
-			errText = errMsg.Error.Error()
-		}
-		body := handlers.BuildErrorResponseBodyWithError(errMsg.StatusCode, errText, errMsg.Error)
+		_, body := h.ClientErrorResponse(errMsg)
 		return handlers.WriteStreamBytes(
 			c.Writer, []byte("data: "), body, []byte("\n\n"),
 		)
@@ -716,7 +712,7 @@ func (h *APIHandler) handleStreamResult(
 				if (event == "error" || (event == "" && root.Get("error").IsObject())) && json.Valid(chunk) {
 					status := responsesPayloadErrorStatus(chunk, http.StatusBadGateway)
 					streamFailure = errors.New(string(chunk))
-					handlers.MarkStreamRequestFailure(c, streamFailure)
+					handlers.MarkStreamRequestFailure(c, handlers.ResponseErrorForLog(status, streamFailure))
 					if !c.Writer.Written() {
 						c.Status(status)
 					}
