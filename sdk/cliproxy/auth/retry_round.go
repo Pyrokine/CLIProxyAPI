@@ -345,9 +345,14 @@ type homeConstraintsDispatcher interface {
 }
 
 type homeDispatchRetryAfterError struct {
-	cause        error
-	requestRetry *int
-	retryAfter   time.Duration
+	modelCooldown bool
+	cause         error
+	requestRetry  *int
+	retryAfter    time.Duration
+}
+
+func (e *homeDispatchRetryAfterError) IsModelCooldown() bool {
+	return e != nil && e.modelCooldown && statusCodeFromError(e.cause) == http.StatusTooManyRequests
 }
 
 func (e *homeDispatchRetryAfterError) Error() string { return e.cause.Error() }

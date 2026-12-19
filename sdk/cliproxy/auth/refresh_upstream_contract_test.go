@@ -112,7 +112,8 @@ func TestUpstreamRejectedGrantStopsUntilCredentialChanges(t *testing.T) {
 					}
 				}
 				current, _ := m.GetByID(a.ID)
-				if e.refreshes != 1 || !current.hasRejectedRefreshGrant() || !current.NextRefreshAfter.IsZero() || current.Unavailable == valid {
+				if e.refreshes != 1 || !current.hasRejectedRefreshGrant() ||
+					!current.NextRefreshAfter.IsZero() || current.Unavailable == valid {
 					t.Fatalf(
 						"grant state requests=%d unavailable=%t stopped=%t", e.refreshes, current.Unavailable,
 						current.hasRejectedRefreshGrant(),
@@ -242,7 +243,8 @@ func TestUpstreamRefreshSaveCannotReplaceRuntimeState(t *testing.T) {
 		t.Fatal(err)
 	}
 	current, _ := m.GetByID(a.ID)
-	if current.Success != 0 || current.Unavailable || current.Quota.Exceeded || len(current.ModelStates) != 0 || current.hasRejectedAccessToken() ||
+	if current.Success != 0 || current.Unavailable || current.Quota.Exceeded ||
+		len(current.ModelStates) != 0 || current.hasRejectedAccessToken() ||
 		current.Metadata["saved"] != true || current.Label != "saved-label" {
 		t.Fatalf("store changed runtime or lost persistent fields: %+v", current)
 	}
@@ -261,7 +263,7 @@ func TestUpstreamRefreshRotatedTokenAndTOSPublication(t *testing.T) {
 			mode, func(t *testing.T) {
 				store := &callbackAuthStore{}
 				m := NewManager(store, nil, nil)
-				e := &upstreamRefreshExecutor{roundExecutor: roundExecutor{provider: "antigravity"}}
+				e := &upstreamRefreshExecutor{provider: "antigravity"}
 				a := registerUpstreamRefreshAuth(t, m, e, false)
 				ctx, cancel := context.WithCancel(t.Context())
 				defer cancel()
@@ -354,7 +356,7 @@ func TestUpstreamFailedRefreshPreservesIndependentRoutingState(t *testing.T) {
 						if hold == "forbidden" {
 							failure.HTTPStatus, failure.Message = 403, "independent account refusal"
 						}
-						failure.WithExecutionDisposition(
+						failure = failure.WithExecutionDisposition(
 							core.ExecutionDisposition{
 								DispatchPhase:  core.DispatchPhaseResponseStarted,
 								Outcome:        core.ExecutionOutcomeRejectedBeforeProcessing,
@@ -376,10 +378,13 @@ func TestUpstreamFailedRefreshPreservesIndependentRoutingState(t *testing.T) {
 						t.Fatal("refresh failure was not returned")
 					}
 					current, _ := m.GetByID(a.ID)
-					if before == nil || current.Status != before.Status || current.StatusMessage != before.StatusMessage ||
-						current.Unavailable != before.Unavailable || !current.NextRetryAfter.Equal(before.NextRetryAfter) ||
-						current.Quota.Exceeded != before.Quota.Exceeded || current.ResetAuthority != before.ResetAuthority ||
-						current.LastError == nil || current.LastError.Message != before.LastError.Message || current.refreshError == nil {
+					if before == nil || current == nil || before.LastError == nil || current.LastError == nil ||
+						current.Status != before.Status || current.StatusMessage != before.StatusMessage ||
+						current.Unavailable != before.Unavailable ||
+						!current.NextRetryAfter.Equal(before.NextRetryAfter) ||
+						current.Quota.Exceeded != before.Quota.Exceeded ||
+						current.ResetAuthority != before.ResetAuthority ||
+						current.LastError.Message != before.LastError.Message || current.refreshError == nil {
 						t.Fatalf("failed refresh replaced independent %s: before=%+v after=%+v", hold, before, current)
 					}
 				},
@@ -399,7 +404,8 @@ func TestUpstreamInvalidGrantTextKeepsExplicitReplayBoundary(t *testing.T) {
 		),
 	} {
 		got := executionDispositionForError(err, core.DispatchPhaseMaybeSent)
-		if retryDirectiveAllowsRedispatch(got) || got.Outcome != core.ExecutionOutcomeUnknown || got.RetryDirective != core.RetryDirectiveNoRetry {
+		if retryDirectiveAllowsRedispatch(got) || got.Outcome != core.ExecutionOutcomeUnknown ||
+			got.RetryDirective != core.RetryDirectiveNoRetry {
 			t.Fatalf("plain grant text expanded retry: %+v (%s)", got, strings.TrimSpace(err.Error()))
 		}
 	}

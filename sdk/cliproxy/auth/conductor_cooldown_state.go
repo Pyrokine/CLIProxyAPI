@@ -17,7 +17,8 @@ const cooldownStatePersistenceTimeout = 5 * time.Second
 
 func (a *Auth) retainRefreshTokenExpiry(previous *Auth) {
 	a.refreshTokenExpired = false
-	if previous == nil || !previous.refreshTokenExpired || !strings.EqualFold(previous.Provider, a.Provider) {
+	if a.AuthKind() == AuthKindAPIKey || previous == nil || !previous.refreshTokenExpired ||
+		!strings.EqualFold(previous.Provider, a.Provider) {
 		return
 	}
 	oldToken, _ := previous.Metadata["refresh_token"].(string)
@@ -26,7 +27,8 @@ func (a *Auth) retainRefreshTokenExpiry(previous *Auth) {
 }
 
 func authAutoRefreshRestricted(auth *Auth) bool {
-	if auth == nil || auth.Disabled || auth.Status == StatusDisabled || auth.refreshTokenExpired || auth.hasRejectedRefreshGrant() ||
+	if auth == nil || auth.Disabled || auth.Status == StatusDisabled || auth.AuthKind() == AuthKindAPIKey ||
+		auth.refreshTokenExpired || auth.hasRejectedRefreshGrant() ||
 		hasUnauthorizedAuthFailure(auth) {
 		return true
 	}
@@ -50,10 +52,11 @@ func authAutoRefreshRestricted(auth *Auth) bool {
 func devinQuotaStatusRefreshAllowed(auth *Auth) bool {
 	return auth != nil && strings.EqualFold(
 		auth.Provider, "devin",
-	) && !auth.Disabled && auth.Status != StatusDisabled &&
+	) && !auth.Disabled && auth.Status != StatusDisabled && auth.AuthKind() != AuthKindAPIKey &&
 		!auth.hasRejectedAccessToken() && !auth.hasRejectedRefreshGrant() && !auth.refreshTokenExpired &&
 		auth.ResetAuthority != StateResetAuthorityOperator &&
-		(auth.LastError == nil || auth.LastError.HTTPStatus == http.StatusTooManyRequests && auth.LastError.Code != ErrorCodeForceCooldown)
+		(auth.LastError == nil || auth.LastError.HTTPStatus == http.StatusTooManyRequests &&
+			auth.LastError.Code != ErrorCodeForceCooldown)
 }
 
 func applyDevinQuotaObservation(auth *Auth, observation QuotaState, now time.Time) bool {
@@ -82,7 +85,8 @@ func applyDevinQuotaObservation(auth *Auth, observation QuotaState, now time.Tim
 		for _, state := range auth.ModelStates {
 			if state == nil || state.UpdatedAt.After(observation.ObservedAt) ||
 				!hasQuotaCooldownState(state.Quota, state.LastError) || state.LastError != nil &&
-				(state.LastError.HTTPStatus != http.StatusTooManyRequests || state.LastError.Code == ErrorCodeForceCooldown) {
+				(state.LastError.HTTPStatus != http.StatusTooManyRequests ||
+					state.LastError.Code == ErrorCodeForceCooldown) {
 				continue
 			}
 			if clearModelState(state, now, StateResetAuthoritySuccess) {
@@ -332,14 +336,16 @@ func (m *Manager) RestoreCooldownStates(ctx context.Context) error {
 
 func (m *Manager) restoreCooldownRecordLocked(record CooldownStateRecord, now time.Time) bool {
 	authID := strings.TrimSpace(record.AuthID)
-	if authID == "" || (!record.NextRetryAfter.IsZero() && !record.NextRetryAfter.After(now)) {
+	if authID == "" || !record.NextRetryAfter.IsZero() && !record.NextRetryAfter.After(now) &&
+		!(record.Quota.Exceeded && record.Quota.NextRecoverAt.After(now)) {
 		return false
 	}
 	auth := m.auths[authID]
 	terminalRecord := strings.TrimSpace(record.Model) == "" && record.NextRetryAfter.IsZero() &&
 		record.LastError != nil && record.LastError.StatusCode() == http.StatusUnauthorized &&
 		isInvalidGrantResultError(record.LastError)
-	if auth == nil || hasTerminalUnauthorizedAuthFailure(auth) || HasAntigravityTOSViolation(auth) ||
+	if auth == nil || claudeAccountHeld(auth) || hasTerminalUnauthorizedAuthFailure(auth) ||
+		HasAntigravityTOSViolation(auth) ||
 		((auth.Disabled || auth.Status == StatusDisabled || m.cooldownDisabledForAuth(auth)) && !terminalRecord) {
 		return false
 	}
@@ -364,6 +370,18 @@ func (m *Manager) restoreCooldownRecordLocked(record CooldownStateRecord, now ti
 	stateGeneration := normalizedStateGeneration(record.StateGeneration)
 
 	if model == "" {
+		// Legacy files also stored the summary of model blocks. A summary must not block unrelated models.
+		modelSummary := quota.Exceeded && quota.Family != "" && quota.Family == auth.Quota.Family
+		if record.LastError != nil {
+			modelSummary = modelSummary || resultScopeUsesModelQuotaEpoch(record.LastError.executionState().EffectScope)
+		}
+		if modelSummary && record.EffectScope == "" && len(auth.ModelStates) > 0 && !terminalRecord &&
+			auth.Unavailable && auth.Quota.Exceeded == quota.Exceeded &&
+			quota.Reason == auth.Quota.Reason && quota.Family == auth.Quota.Family &&
+			(auth.NextRetryAfter.Equal(record.NextRetryAfter) || quota.Exceeded &&
+				!quota.NextRecoverAt.IsZero() && quota.NextRecoverAt.Equal(auth.Quota.NextRecoverAt)) {
+			return false
+		}
 		if normalizedStateGeneration(auth.StateGeneration) > stateGeneration {
 			return false
 		}
@@ -527,6 +545,7 @@ func (m *Manager) clearDisabledCooldownStates(cfg *internalconfig.Config) bool {
 	}
 	now := time.Now()
 	snapshots := make([]*Auth, 0)
+	var projectionGeneration uint64
 	m.mu.Lock()
 	for _, auth := range m.auths {
 		if auth == nil {
@@ -540,9 +559,13 @@ func (m *Manager) clearDisabledCooldownStates(cfg *internalconfig.Config) bool {
 			snapshots = append(snapshots, auth.Clone())
 		}
 	}
+	if len(snapshots) > 0 {
+		projectionGeneration = m.nextAuthGenerationLocked()
+	}
 	m.mu.Unlock()
-	if m.scheduler != nil {
-		for _, snapshot := range snapshots {
+	for _, snapshot := range snapshots {
+		m.publishClientModelProjections(snapshot, projectionGeneration, now)
+		if m.scheduler != nil {
 			m.scheduler.upsertAuth(snapshot)
 		}
 	}
@@ -550,7 +573,8 @@ func (m *Manager) clearDisabledCooldownStates(cfg *internalconfig.Config) bool {
 }
 
 func clearCooldownStateForAuth(auth *Auth, now time.Time) bool {
-	if auth == nil || hasTerminalUnauthorizedAuthFailure(auth) || HasAntigravityTOSViolation(auth) {
+	if auth == nil || claudeAccountHeld(auth) || hasTerminalUnauthorizedAuthFailure(auth) ||
+		HasAntigravityTOSViolation(auth) {
 		return false
 	}
 	changed := false
@@ -697,7 +721,8 @@ func cooldownErrorEqual(a, b *Error) bool {
 }
 
 func authCooldownStateRecord(auth *Auth, now time.Time) (CooldownStateRecord, bool) {
-	if auth == nil || !persistableUnavailableState(auth.Unavailable, auth.NextRetryAfter, now) {
+	if auth == nil || !persistableUnavailableState(auth.Unavailable, auth.NextRetryAfter, now) &&
+		!(auth.Quota.Exceeded && auth.Quota.NextRecoverAt.After(now)) {
 		return CooldownStateRecord{}, false
 	}
 	return CooldownStateRecord{
@@ -726,7 +751,8 @@ func modelCooldownStateRecord(
 ) (CooldownStateRecord, bool) {
 	model = strings.TrimSpace(model)
 	if auth == nil || state == nil || model == "" ||
-		!persistableUnavailableState(state.Unavailable, state.NextRetryAfter, now) {
+		!persistableUnavailableState(state.Unavailable, state.NextRetryAfter, now) &&
+			!(state.Quota.Exceeded && state.Quota.NextRecoverAt.After(now)) {
 		return CooldownStateRecord{}, false
 	}
 	stateGeneration := normalizedStateGeneration(state.Generation)

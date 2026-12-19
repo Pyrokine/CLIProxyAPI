@@ -46,6 +46,15 @@ func (e inFlightCountExecutor) CountTokens(
 	return e.Execute(ctx, auth, req, opts)
 }
 
+func TestStandaloneInFlightGoogleUltra(t *testing.T) {
+	m := NewManager(nil, nil, nil)
+	_, request := m.beginStandaloneInFlight(t.Context())
+	request.setProvider("google-ultra")
+	checkStandaloneInFlight(t, m, map[string]int64{"google-ultra": 1})
+	request.end()
+	checkStandaloneInFlight(t, m, nil)
+}
+
 func TestStandaloneInFlightConcurrentSelectionAndExecution(t *testing.T) {
 	synctest.Test(
 		t, func(t *testing.T) {

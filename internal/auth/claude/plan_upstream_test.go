@@ -21,7 +21,8 @@ func TestClaudeUpstreamProfilePlanAuthority(t *testing.T) {
 	}{
 		{
 			"resolved",
-			`{"account":{"uuid":"profile-account"},"organization":{"organization_type":"team","rate_limit_tier":"tier-team"}}`,
+			`{"account":{"uuid":"profile-account"},` +
+				`"organization":{"organization_type":"team","rate_limit_tier":"tier-team"}}`,
 			"team", "tier-team", 200, true,
 		},
 		{"omitted", `{"account":{"uuid":"new-account"},"organization":{}}`, "", "", 200, true},
@@ -33,7 +34,12 @@ func TestClaudeUpstreamProfilePlanAuthority(t *testing.T) {
 					httpClient: &http.Client{
 						Transport: roundTripFunc(
 							func(req *http.Request) (*http.Response, error) {
-								code, body := http.StatusOK, `{"access_token":"synthetic-access","refresh_token":"synthetic-refresh","expires_in":3600,"account":{"email_address":"fixture@example.invalid","uuid":"token-account"},"organization":{"uuid":"token-org","organization_type":"pro","rate_limit_tier":"tier-pro"}}`
+								code := http.StatusOK
+								body := `{"access_token":"synthetic-access","refresh_token":"synthetic-refresh",` +
+									`"expires_in":3600,` +
+									`"account":{"email_address":"fixture@example.invalid","uuid":"token-account"},` +
+									`"organization":{"uuid":"token-org","organization_type":"pro",` +
+									`"rate_limit_tier":"tier-pro"}}`
 								if req.URL.Path == "/api/oauth/profile" {
 									code, body = tc.profileStatus, tc.profile
 								}
@@ -66,7 +72,8 @@ func TestClaudeUpstreamProfilePlanAuthority(t *testing.T) {
 						}
 						data = &bundle.TokenData
 					}
-					if data.OrganizationType != tc.wantOrganization || data.RateLimitTier != tc.wantTier || data.ProfileResolved != tc.resolved {
+					if data.OrganizationType != tc.wantOrganization || data.RateLimitTier != tc.wantTier ||
+						data.ProfileResolved != tc.resolved {
 						t.Fatalf(
 							"refresh=%v plan=%q/%q resolved=%v", refresh, data.OrganizationType, data.RateLimitTier,
 							data.ProfileResolved,
@@ -108,7 +115,8 @@ func TestClaudeUpstreamApplyPlanAndPersistence(t *testing.T) {
 				if current == storage || storage.OrganizationType != "pro" || storage.RateLimitTier != "old-tier" {
 					t.Fatal("runtime mutated the storage snapshot")
 				}
-				if current.OrganizationType != tc.organization || current.RateLimitTier != tc.tier || current.Metadata["custom_note"] != "keep" {
+				if current.OrganizationType != tc.organization || current.RateLimitTier != tc.tier ||
+					current.Metadata["custom_note"] != "keep" {
 					t.Fatalf("storage=%+v", current)
 				}
 				path := filepath.Join(t.TempDir(), "credential.json")

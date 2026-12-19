@@ -51,6 +51,29 @@ func NotifyAccessTokenFingerprint(ctx context.Context, auth *Auth) {
 	}
 }
 
+// Only the executor can identify a refreshed credential actually used by this attempt.
+func activeAttemptAuth(ctx context.Context, selected *Auth) *Auth {
+	if ctx == nil || selected == nil || selected.Generation == 0 {
+		return selected
+	}
+	holder, ok := ctx.Value(upstreamResponseHeadersKey{}).(*upstreamResponseHeadersHolder)
+	if !ok || holder == nil {
+		return selected
+	}
+	holder.mu.RLock()
+	observed := holder.observedAuth
+	holder.mu.RUnlock()
+	if observed != nil && observed.ID == selected.ID && observed.Generation > selected.Generation &&
+		observed.registrationGeneration == selected.registrationGeneration &&
+		(observed.credentialGeneration == selected.credentialGeneration || sameRequestCredential(selected, observed)) &&
+		!observed.Disabled &&
+		observed.Status != StatusDisabled && !persistentAuthEndpointChanged(selected, observed) &&
+		AccessTokenSHA256(observed) != AccessTokenSHA256(selected) {
+		return observed
+	}
+	return selected
+}
+
 func refreshGrantFingerprint(auth *Auth) string {
 	if token := authRefreshOwnerToken(auth); token != "" {
 		return credentialBindingMaterialSHA256(map[string]any{"provider": auth.Provider, "refresh_token": token})
@@ -95,6 +118,7 @@ type requestCredentialOwnerKey struct{}
 
 type requestCredentialOwner struct {
 	mu       sync.Mutex
+	bound    bool
 	auth     *Auth
 	upstream error
 }
@@ -117,10 +141,14 @@ func withRequestCredentialOwner(
 	req cliproxyexecutor.Request,
 	opts cliproxyexecutor.Options,
 ) context.Context {
-	if requestOwnerFromContext(ctx) != nil || (!hasBoundRequestMaterial(req.Payload) && !hasBoundRequestMaterial(opts.OriginalRequest)) {
+	if requestOwnerFromContext(ctx) != nil {
 		return ctx
 	}
-	return context.WithValue(ctx, requestCredentialOwnerKey{}, &requestCredentialOwner{})
+	bound := hasBoundRequestMaterial(req.Payload) || hasBoundRequestMaterial(opts.OriginalRequest)
+	if !bound && opts.RequestAfterAuthInterceptor == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, requestCredentialOwnerKey{}, &requestCredentialOwner{bound: bound})
 }
 
 func hasBoundRequestMaterial(payload []byte) bool {
@@ -141,10 +169,17 @@ func hasBoundRequestMaterial(payload []byte) bool {
 					found = scan(value)
 				} else {
 					switch key.String() {
-					case "thoughtSignature", "thought_signature", "signature", "encrypted_content", "continuationToken", "continuation_token":
-						text := strings.TrimSpace(value.String())
-						found = text != "" && !signature.IsGeminiBypass(signature.PayloadWithoutProviderPrefix(text))
-					case "request", "contents", "parts", "systemInstruction", "system_instruction", "messages", "content", "input", "reasoning", "reasoning_details", "tool_calls", "functionCall", "function_call", "functionResponse", "function_response", "extraContent", "extra_content", "google":
+					case "thoughtSignature", "thought_signature", "signature", "encrypted_content",
+						"continuationToken", "continuation_token":
+						if value.Type == gjson.String {
+							text := strings.TrimSpace(value.String())
+							payload := signature.PayloadWithoutProviderPrefix(text)
+							found = text != "" && !signature.IsGeminiBypass(payload)
+						}
+					case "request", "contents", "parts", "systemInstruction", "system_instruction", "messages",
+						"content", "input", "reasoning", "reasoning_details", "tool_calls", "tool_call", "tool_use",
+						"tool_result", "toolResponse", "tool_response", "functionCall", "function_call",
+						"functionResponse", "function_response", "extraContent", "extra_content", "google":
 						found = scan(value)
 					}
 				}
@@ -175,7 +210,7 @@ func bindRequestCredential(ctx context.Context, auth *Auth) error {
 	owner.mu.Lock()
 	defer owner.mu.Unlock()
 	if owner.auth == nil {
-		if !strings.EqualFold(auth.Provider, "antigravity") {
+		if !owner.bound || !strings.EqualFold(strings.TrimSpace(auth.Provider), "antigravity") {
 			return nil
 		}
 		owner.auth = auth.Clone()
@@ -224,7 +259,8 @@ func sameRequestCredential(before, after *Auth) bool {
 	if beforeGrant != afterGrant && !verifiedRotation {
 		return false
 	}
-	verified := credentialBindingSHA256(before) != "" && credentialBindingSHA256(before) == credentialBindingSHA256(after) || verifiedRotation
+	binding := credentialBindingSHA256(before)
+	verified := binding != "" && binding == credentialBindingSHA256(after) || verifiedRotation
 	for _, key := range []string{
 		"base_url", "baseUrl", "base_urls", "baseUrls", "auth_mode", "authMode", "account_id", "project_id", "user_id",
 	} {
@@ -244,10 +280,10 @@ func sameRequestCredential(before, after *Auth) bool {
 			return false
 		}
 		leftSet, rightSet := make(map[string]bool), make(map[string]bool)
-		for _, scope := range strings.Fields(left) {
+		for scope := range strings.FieldsSeq(left) {
 			leftSet[scope] = true
 		}
-		for _, scope := range strings.Fields(right) {
+		for scope := range strings.FieldsSeq(right) {
 			rightSet[scope] = true
 		}
 		if !reflect.DeepEqual(leftSet, rightSet) {

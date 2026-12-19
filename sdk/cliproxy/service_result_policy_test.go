@@ -10,6 +10,7 @@ import (
 )
 
 func TestBuilderAndServiceResultPolicy(t *testing.T) {
+	t.Chdir(t.TempDir())
 	manager := coreauth.NewManager(nil, nil, nil)
 	policy := coreauth.ResultPolicyFunc(
 		func(_ context.Context, result coreauth.Result) coreauth.Result {

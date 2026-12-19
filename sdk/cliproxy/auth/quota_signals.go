@@ -22,8 +22,9 @@ const (
 type upstreamResponseHeadersKey struct{}
 
 type upstreamResponseHeadersHolder struct {
-	mu      sync.RWMutex
-	headers http.Header
+	mu           sync.RWMutex
+	observedAuth *Auth
+	headers      http.Header
 }
 
 func newUpstreamAttemptContext(ctx context.Context, stream bool) context.Context {
@@ -33,7 +34,17 @@ func newUpstreamAttemptContext(ctx context.Context, stream bool) context.Context
 	ctx = internallogging.WithResponseHeadersHolder(ctx)
 	ctx = internallogging.WithResponseLogAttempt(ctx)
 	ctx = coreusage.WithStream(ctx, stream)
-	return context.WithValue(ctx, upstreamResponseHeadersKey{}, &upstreamResponseHeadersHolder{})
+	holder := &upstreamResponseHeadersHolder{}
+	if stream {
+		ctx = withAccessTokenFingerprintObserver(
+			ctx, func(observed *Auth) {
+				holder.mu.Lock()
+				holder.observedAuth = observed
+				holder.mu.Unlock()
+			},
+		)
+	}
+	return context.WithValue(ctx, upstreamResponseHeadersKey{}, holder)
 }
 
 // RecordUpstreamResponseHeaders records response headers for the current

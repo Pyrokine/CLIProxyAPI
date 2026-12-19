@@ -2,6 +2,7 @@ package auth
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"strings"
 	"sync"
@@ -55,6 +56,9 @@ func (m *Manager) prepareHomeAttempt(
 	debugLogAuthSelection(logEntryWithRequestID(attemptCtx), auth, selection.Provider, routeModel)
 	prepareStarted := time.Now()
 	preparedAuth, errPrepare := m.prepareRequestAuth(attemptCtx, selection.Executor, auth)
+	if errPrepare != nil {
+		m.reportHomeFeedback(attemptCtx, auth, selection.Provider, routeModel, errPrepare)
+	}
 	var preparedExecutor ProviderExecutor
 	if errPrepare == nil {
 		if preparedAuth == nil {
@@ -246,7 +250,9 @@ func homeDispatchSelectionError(
 	) || (lastErr != nil && isHomeCooldownError(errSelection)) {
 		returnedErr = lastErr
 		if state := retryRoundFromContext(ctx); state != nil && state.hasHomeWait {
-			returnedErr = &homeDispatchRetryAfterError{cause: lastErr, retryAfter: state.homeWait}
+			returnedErr = &homeDispatchRetryAfterError{
+				cause: lastErr, retryAfter: state.homeWait, modelCooldown: isHomeCooldownError(errSelection),
+			}
 		}
 	}
 	resultCode, httpStatus, retryAfterMS := routeTraceError(metadata, returnedErr, "home_dispatch_failed")
@@ -274,7 +280,7 @@ func (m *Manager) recordHomePrepareFailure(
 		auth, provider, routeModel, errPrepare, cliproxyexecutor.DispatchPhaseNotSent,
 	)
 	result.Options = cloneExecutorOptions(attemptOpts)
-	if _, ownerChanged := errPrepare.(*requestCredentialChangedError); ownerChanged {
+	if _, ownerChanged := errors.AsType[*requestCredentialChangedError](errPrepare); ownerChanged {
 		return result
 	}
 	m.recordHomeExecutionResult(attemptCtx, result, countTokens)
@@ -470,9 +476,9 @@ func (m *Manager) executeHome(
 			if body, direct := clienterror.ResponseBodyFromError(errExecute); direct {
 				failureBody = string(body)
 			}
-			m.reportHomeUnauthorized(
-				attempt.ctx, failedAuth, selection.Provider, routeModel, AccessTokenSHA256(failedAuth), failureBody,
-			)
+			m.ReportHomeUnauthorized(attempt.ctx, failedAuth, selection.Provider, routeModel, []byte(failureBody))
+		} else if countTokens && errExecute != nil {
+			m.reportHomeFeedback(attempt.ctx, getEffectiveAuth(), selection.Provider, routeModel, errExecute)
 		}
 		phase := cliproxyexecutor.DispatchPhaseResponseStarted
 		if errExecute != nil {

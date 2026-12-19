@@ -766,6 +766,7 @@ func availableAffinityAuths(
 }
 
 func affinityCacheKeys(provider, model, primaryID, parentID string, isFork, isSubagent bool) (string, string, bool) {
+	provider = strings.ToLower(strings.TrimSpace(provider))
 	modelKey := canonicalModelKey(model)
 	primaryKey := provider + "::" + primaryID + "::" + modelKey
 	if parentID == "" || parentID == primaryID {
@@ -1328,7 +1329,14 @@ func getAvailableAuths(
 				}, latestSelectionCandidateError(auths, ""),
 			)
 		}
-		return nil, newAuthUnavailableErrorWithCause(earliest, now, lastCandidateErr)
+		var reasons blockingReasons
+		for _, candidate := range auths {
+			blocked, reason, until := isAuthBlockedForModel(candidate, model, now)
+			if blocked && reason != blockReasonDisabled {
+				reasons.record(candidate, model, reason == blockReasonCooldown, until, now)
+			}
+		}
+		return nil, newAuthUnavailableErrorWithCause(earliest, now, lastCandidateErr, reasons)
 	}
 
 	bestPriority := 0
@@ -1913,7 +1921,8 @@ func isAuthBlockedForModel(auth *Auth, model string, now time.Time) (bool, block
 }
 
 func credentialRoutingBlock(auth *Auth, now time.Time) (bool, blockReason, time.Time) {
-	credentialScoped := auth.StateEffectScope == cliproxyexecutor.StateEffectScopeCredential
+	credentialScoped := auth.StateEffectScope == cliproxyexecutor.StateEffectScopeCredential ||
+		auth.Quota.Exceeded && auth.Quota.Reason == "credential_quota"
 	if !credentialScoped && auth.LastError != nil {
 		credentialScoped = auth.LastError.executionState().EffectScope == cliproxyexecutor.StateEffectScopeCredential
 	}
@@ -1945,7 +1954,7 @@ func unavailableRoutingBlock(
 	if !next.After(now) {
 		return false, blockReasonNone, time.Time{}
 	}
-	if quotaExceeded {
+	if quotaExceeded && (nextRecoverAt.IsZero() || nextRecoverAt.After(now)) {
 		return true, blockReasonCooldown, next
 	}
 	return true, blockReasonOther, next

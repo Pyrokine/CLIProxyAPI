@@ -246,6 +246,9 @@ func TestProviderRejectionDistinguishesRequestAndCredential(t *testing.T) {
 	devin := []byte(
 		`{"error":{"code":"permission_denied","message":"Your request was blocked by our content policy."}}`,
 	)
+	if !IsUnauthorizedClient(0, statusError{status: 403, body: string(devin)}, "") {
+		t.Fatal("missing status was not read from the upstream error")
+	}
 	devinConfig := []byte(
 		(`{"error":{"code":"permission_denied","message":"Unable to process request due to an MCP configuration ` +
 			`issue."}}`),
@@ -299,6 +302,32 @@ func TestIsRequestFault(t *testing.T) {
 		want   bool
 	}{
 		{name: "bad request status", status: http.StatusBadRequest, err: errors.New("bad request"), want: true},
+		{name: "unsupported HTTP method", status: http.StatusMethodNotAllowed, want: true},
+		{name: "signature rejected", status: 403, err: errors.New("  Error Code: 1010\r\n"), want: true},
+		{
+			name: "signature in upstream body",
+			err: upstreamBodyError{
+				statusError: statusError{status: 403, body: "upstream error"}, responseBody: "error code: 1010",
+			},
+			want: true,
+		},
+		{
+			name: "wrapped signature rejection", status: 403,
+			err:  fmt.Errorf("stream: %w", errors.New("responses stream terminated after 7ms: error code: 1010")),
+			want: true,
+		},
+		{name: "other status", status: 502, err: errors.New("error code: 1010")},
+		{name: "different code", status: 403, err: errors.New("error code: 10100")},
+		{name: "quoted rejection", status: 403, err: errors.New(`{"error":{"message":"error code: 1010"}}`)},
+		{name: "unrelated text", status: 403, err: errors.New("access denied: error code: 1010")},
+		{
+			name: "Devin Connect refusal", status: 403,
+			err: errors.New(
+				"devin upstream error (permission_denied): " +
+					"Your request was blocked by our content policy.",
+			),
+			want: true,
+		},
 		{name: "conflict status", status: http.StatusConflict, err: errors.New("conflict"), want: true},
 		{
 			name: "entity too large status", status: http.StatusRequestEntityTooLarge, err: errors.New("too large"),

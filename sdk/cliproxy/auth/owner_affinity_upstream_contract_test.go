@@ -3,6 +3,7 @@ package auth
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"testing"
 	"time"
@@ -191,8 +192,17 @@ func TestUpstreamRequestOwnerPermissionAndVerifiedRotation(t *testing.T) {
 	rememberRequestOwnerFailure(ctx, base.ID, upstream)
 	changed := base.Clone()
 	changed.Metadata["scope"] = "changed"
-	if err := bindRequestCredential(ctx, changed); !isRequestStopError(err) || !errors.Is(err, upstream) {
+	err := bindRequestCredential(ctx, changed)
+	if !isRequestStopError(err) || !errors.Is(err, upstream) {
 		t.Fatalf("owner rejection lost upstream cause: %v", err)
+	}
+	hook := &resultCaptureHook{}
+	m := NewManager(nil, nil, hook)
+	m.recordHomePrepareFailure(
+		ctx, changed, changed.Provider, "target", fmt.Errorf("prepare: %w", err), nil, core.Options{}, false,
+	)
+	if len(hook.Results()) != 0 {
+		t.Fatal("Home attributed a wrapped owner rejection to the changed credential")
 	}
 }
 
@@ -216,7 +226,8 @@ func TestUpstreamAffinityModelConfigSetterOrderAndHotUpdate(t *testing.T) {
 					m.SetSelector(s)
 					m.SetConfigSnapshot(cfg)
 				}
-				if s.rebindModeForModel("target(low)") != affinityRebindNever || s.rebindModeForModel("other") != affinityRebindQuota {
+				if s.rebindModeForModel("target(low)") != affinityRebindNever ||
+					s.rebindModeForModel("other") != affinityRebindQuota {
 					t.Fatal("model policy was not propagated")
 				}
 				opts := core.Options{Headers: http.Header{"X-Session-Id": {"model-policy"}}, Metadata: map[string]any{}}
@@ -275,7 +286,8 @@ func TestUpstreamLCPFailureReleasesSessionWithGenerationAndForkGuards(t *testing
 				}
 				s.RecordResult("test", "model", opts, "auth", false)
 				bound, _, found := s.matcher.LookupSession(sessionID)
-				if mode == "current" && found || mode != "current" && (!found || len(bound) != 1 || bound[0] != "auth") {
+				if mode == "current" && found ||
+					mode != "current" && (!found || len(bound) != 1 || bound[0] != "auth") {
 					t.Fatalf("session after %s failure: bound=%v found=%t", mode, bound, found)
 				}
 			},
@@ -312,7 +324,8 @@ func TestUpstreamCredentialQuotaProjectionUsesDominantDeadline(t *testing.T) {
 					if projection.SuspendReason == "credential_quota" || !projection.SuspendUntil.Equal(modelUntil) {
 						t.Fatalf("model dominant projection=%+v", projection)
 					}
-				} else if projection.SuspendReason != "credential_quota" || !projection.SuspendUntil.Equal(credentialUntil) {
+				} else if projection.SuspendReason != "credential_quota" ||
+					!projection.SuspendUntil.Equal(credentialUntil) {
 					t.Fatalf("credential dominant projection=%+v", projection)
 				}
 			},

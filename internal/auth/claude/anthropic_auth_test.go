@@ -150,6 +150,20 @@ func TestRefreshTokensRecognizesStructuredExpiry(t *testing.T) {
 			"explicit code", `{"error":"refresh_token_expired","echo":"synthetic-refresh-value"}`,
 			claudeRefreshExpiredCode,
 		},
+		{
+			"account hold",
+			`{"error":"invalid_grant","error_description":"account_on_hold","echo":"synthetic-refresh-value"}`,
+			AccountOnHoldCode,
+		},
+		{
+			"restriction URL", `{"error":"invalid_grant","error_uri":"https://CLAUDE.ai:443/restricted/help"}`,
+			AccountOnHoldCode,
+		},
+		{"other host", `{"error":"invalid_grant","error_uri":"https://claude.ai.invalid/restricted"}`, ""},
+		{"other port", `{"error":"invalid_grant","error_uri":"https://claude.ai:444/restricted"}`, ""},
+		{"other path", `{"error":"invalid_grant","error_uri":"https://claude.ai/restricted-info"}`, ""},
+		{"other grant", `{"error":"invalid_request","error_description":"account_on_hold"}`, ""},
+		{"free text", `{"error":"invalid_grant","message":"account_on_hold"}`, ""},
 		{"ordinary invalid grant", `{"error":"invalid_grant","error_description":"Refresh token no longer valid"}`, ""},
 		{"unstructured", `refresh_token_expired`, ""},
 	} {
@@ -170,12 +184,17 @@ func TestRefreshTokensRecognizesStructuredExpiry(t *testing.T) {
 					},
 				}
 				_, err := auth.RefreshTokensWithRetry(t.Context(), "synthetic-refresh-value", 3)
-				var coded interface{ OAuthRefreshTerminalCode() string }
-				if calls != 1 || !errors.As(err, &coded) || coded.OAuthRefreshTerminalCode() != tt.wantCode {
+				var coded *refreshHTTPError
+				if calls != 1 || !errors.As(err, &coded) || coded.OAuthRefreshTerminalCode() != tt.wantCode ||
+					coded.StatusCode() != http.StatusBadRequest || coded.ErrorCode() != tt.wantCode {
 					t.Fatalf("refresh calls=%d, error=%v, want terminal code %q", calls, err, tt.wantCode)
 				}
 				if tt.wantCode != "" && strings.Contains(err.Error(), "synthetic-refresh-value") {
-					t.Fatal("recognized expiry exposed the provider response")
+					t.Fatal("recognized error exposed the provider response")
+				}
+				if tt.wantCode == AccountOnHoldCode &&
+					refreshRejectionCode(http.StatusUnauthorized, []byte(tt.body)) != "" {
+					t.Fatal("a 401 response was treated as an account hold")
 				}
 			},
 		)

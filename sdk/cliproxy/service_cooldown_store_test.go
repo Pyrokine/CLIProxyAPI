@@ -52,6 +52,7 @@ func (s *serviceCooldownStateStore) Save(_ context.Context, records []coreauth.C
 }
 
 func TestResolveCooldownStateStoreUsesCapturedBackendProvider(t *testing.T) {
+	t.Chdir(t.TempDir())
 	originalStore := sdkAuth.GetTokenStore()
 	t.Cleanup(
 		func() {
@@ -81,6 +82,7 @@ func TestResolveCooldownStateStoreUsesCapturedBackendProvider(t *testing.T) {
 }
 
 func TestResolveCooldownStateStoreUsesExplicitOverride(t *testing.T) {
+	t.Chdir(t.TempDir())
 	originalStore := sdkAuth.GetTokenStore()
 	t.Cleanup(func() { sdkAuth.RegisterTokenStore(originalStore) })
 
@@ -102,6 +104,7 @@ func TestResolveCooldownStateStoreUsesExplicitOverride(t *testing.T) {
 }
 
 func TestResolveCooldownStateStoreUsesFileFallbackWithCustomManager(t *testing.T) {
+	t.Chdir(t.TempDir())
 	originalStore := sdkAuth.GetTokenStore()
 	t.Cleanup(func() { sdkAuth.RegisterTokenStore(originalStore) })
 

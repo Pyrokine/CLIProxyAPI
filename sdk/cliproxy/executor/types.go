@@ -15,6 +15,11 @@ const RequestedModelMetadataKey = "requested_model"
 // AuthSelectionModelMetadataKey 指定仅用于凭据选择的模型
 const AuthSelectionModelMetadataKey = "auth_selection_model"
 
+const (
+	RequireImageGenerationMetadataKey          = "require_image_generation"
+	GlobalDisableImageGenerationAllMetadataKey = "global_disable_image_generation_all"
+)
+
 // ReasoningEffortMetadataKey stores the client-requested reasoning effort for usage logs.
 const ReasoningEffortMetadataKey = "reasoning_effort"
 

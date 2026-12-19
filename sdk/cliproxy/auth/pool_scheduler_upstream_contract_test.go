@@ -38,14 +38,17 @@ func TestUpstreamSchedulerRejectionStopsAllEntryPoints(t *testing.T) {
 				m.SetPluginScheduler(s)
 				err := invokeRetryRound(m, entry, t.Context(), core.Options{})
 				rejection, found := errors.AsType[*schedulerRejectionError](err)
-				if !found || statusCodeFromError(err) != 409 || s.calls != 1 || len(e.calls) != 0 || !isRequestStopError(err) ||
-					SafeResponseHeaders(err).Get("Retry-After") != "7" || string(rejection.ResponseBody()) != string(body) {
+				if !found || statusCodeFromError(err) != 409 || s.calls != 1 || len(e.calls) != 0 ||
+					!isRequestStopError(err) || SafeResponseHeaders(err).Get("Retry-After") != "7" ||
+					string(rejection.ResponseBody()) != string(body) {
 					t.Fatalf(
 						"rejection=%v picks=%d upstream=%v headers=%v", err, s.calls, e.calls, SafeResponseHeaders(err),
 					)
 				}
 				got := executionDispositionForError(err, core.DispatchPhaseMaybeSent)
-				if got.DispatchPhase != core.DispatchPhaseNotSent || got.RetryDirective != core.RetryDirectiveNoRetry || got.EffectScope != core.StateEffectScopeRequest {
+				if got.DispatchPhase != core.DispatchPhaseNotSent ||
+					got.RetryDirective != core.RetryDirectiveNoRetry ||
+					got.EffectScope != core.StateEffectScopeRequest {
 					t.Fatalf("rejection disposition=%+v", got)
 				}
 				body[1] = 'x'
@@ -59,13 +62,14 @@ func TestUpstreamSchedulerRejectionStopsAllEntryPoints(t *testing.T) {
 
 func TestUpstreamSchedulerRejectionValidatesPublicFields(t *testing.T) {
 	for _, body := range []string{`[]`, `null`, `"text"`, `{invalid}`} {
-		err := newSchedulerRejectionError(
+		rejected := newSchedulerRejectionError(
 			"reject", "synthetic", pluginapi.SchedulerPickResponse{
 				RejectHTTPStatus: 200, RejectRetryAfterSeconds: -1, RejectBody: json.RawMessage(body),
 			},
 		)
-		rejected := err.(*schedulerRejectionError)
-		if rejected.StatusCode() != 503 || len(rejected.ResponseBody()) != 0 || rejected.RetryAfter() != nil || SafeResponseHeaders(err) == nil || len(SafeResponseHeaders(err)) != 0 {
+		headers := SafeResponseHeaders(rejected)
+		if rejected.StatusCode() != 503 || len(rejected.ResponseBody()) != 0 || rejected.RetryAfter() != nil ||
+			headers == nil || len(headers) != 0 {
 			t.Fatalf("invalid public fields body=%s result=%+v", body, rejected)
 		}
 	}

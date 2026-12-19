@@ -142,7 +142,8 @@ func executionDispositionForError(
 		disposition.RetryDirective = cliproxyexecutor.RetryDirectiveNextProvider
 		disposition.EffectScope = cliproxyexecutor.StateEffectScopeProvider
 	case isInvalidGrantError(err) && status != 0 &&
-		(dispositionErr == nil || authErr != nil && authErr.ExplicitExecutionDisposition() == (cliproxyexecutor.ExecutionDisposition{})):
+		(dispositionErr == nil || authErr != nil &&
+			authErr.ExplicitExecutionDisposition() == (cliproxyexecutor.ExecutionDisposition{})):
 		disposition.Outcome = cliproxyexecutor.ExecutionOutcomeRejectedBeforeProcessing
 		disposition.RetryDirective = cliproxyexecutor.RetryDirectiveNextAuth
 		disposition.EffectScope = cliproxyexecutor.StateEffectScopeCredential
@@ -728,6 +729,10 @@ func normalizeResultDisposition(result Result) cliproxyexecutor.ExecutionDisposi
 			disposition.EffectScope = cliproxyexecutor.StateEffectScopeCredential
 			disposition.EffectKey = result.AuthID
 		}
+	}
+	if !result.Success && isRequestScopedResultError(result.Error) {
+		disposition.EffectScope = cliproxyexecutor.StateEffectScopeRequest
+		disposition.EffectKey = ""
 	}
 	fallbackPhase := disposition.DispatchPhase
 	if fallbackPhase == "" {

@@ -96,7 +96,7 @@ func IsRequestFault(status int, err error) bool {
 	if status == http.StatusUnauthorized && hasAuthenticationErrorBody(body) {
 		return false
 	}
-	if IsClaudeThreadNotFound(status, err) {
+	if IsClaudeThreadNotFound(status, err) || IsUnauthorizedClient(status, err, "") {
 		return true
 	}
 	// Model-not-found describes the selected credential's model capability.
@@ -108,6 +108,7 @@ func IsRequestFault(status int, err error) bool {
 	}
 	switch status {
 	case http.StatusBadRequest,
+		http.StatusMethodNotAllowed,
 		http.StatusConflict,
 		http.StatusRequestEntityTooLarge,
 		http.StatusUnprocessableEntity:
@@ -115,6 +116,50 @@ func IsRequestFault(status int, err error) bool {
 	default:
 		return false
 	}
+}
+
+// IsUnauthorizedClient distinguishes a rejected client or prompt from exhausted account quota.
+func IsUnauthorizedClient(status int, err error, text string) bool {
+	if status <= 0 {
+		status = HTTPStatusFromError(err)
+	}
+	if status != http.StatusForbidden {
+		return false
+	}
+	var response interface{ ResponseBody() []byte }
+	if errors.As(err, &response) {
+		if body := response.ResponseBody(); len(body) > 0 {
+			return unauthorizedClientText(string(body))
+		}
+	}
+	for ; err != nil; err = errors.Unwrap(err) {
+		if unauthorizedClientText(err.Error()) {
+			return true
+		}
+	}
+	return unauthorizedClientText(text)
+}
+
+func unauthorizedClientText(text string) bool {
+	text = strings.TrimSpace(text)
+	if rest, ok := strings.CutPrefix(text, "responses stream terminated after "); ok {
+		if _, reason, found := strings.Cut(rest, ": "); found {
+			text = strings.TrimSpace(reason)
+		}
+	}
+	if strings.EqualFold(text, "error code: 1010") {
+		return true
+	}
+	const refusal = "your request was blocked by our content policy."
+	if payload := parseErrorObject(text); payload.Exists() {
+		detail := payload.Get("error")
+		if !detail.Exists() && payload.Get("type").Str == "response.failed" {
+			detail = payload.Get("response.error")
+		}
+		return errorField(detail, "code") == "permission_denied" &&
+			strings.HasPrefix(errorField(detail, "message"), refusal)
+	}
+	return strings.HasPrefix(strings.ToLower(text), "devin upstream error (permission_denied): "+refusal)
 }
 
 // IsItemNotPersisted reports an upstream item reference that cannot be resolved with store=false.

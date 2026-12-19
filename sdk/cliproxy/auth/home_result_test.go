@@ -161,6 +161,33 @@ func TestC08ReportHomeUnauthorizedPublishesZeroTokenFingerprint(t *testing.T) {
 	}
 }
 
+func TestReportHomeUnauthorizedHidesStoredAPIKey(t *testing.T) {
+	records := make(chan coreusage.Record, 8)
+	const name = "home-file-usage-source-test"
+	coreusage.RegisterNamedPlugin(name, c08HomeResultCapturePlugin{records: records})
+	t.Cleanup(func() { coreusage.RegisterNamedPlugin(name, c08HomeResultCapturePlugin{}) })
+	a := &Auth{
+		ID: "home-key-test", Index: "home-index", Provider: "codex",
+		Metadata: map[string]any{"auth_kind": "apikey", "api_key": "fixture-key", "access_token": "fixture-token"},
+	}
+	NewManager(nil, nil, nil).ReportHomeUnauthorized(t.Context(), a, "codex", "fixture")
+	deadline := time.After(time.Second)
+	for {
+		select {
+		case r := <-records:
+			if r.AuthID != a.ID {
+				continue
+			}
+			if r.Source != a.Index || r.SourceKind != coreusage.CredentialSourceKindIdentity {
+				t.Fatal("Home feedback must use the selected credential index")
+			}
+			return
+		case <-deadline:
+			t.Fatal("missing Home result")
+		}
+	}
+}
+
 func TestC08HomeCountTokensReportsEveryUnauthorizedAttempt(t *testing.T) {
 	records := make(chan coreusage.Record, 8)
 	const pluginName = "auth-home-count-unauthorized-c08-test"

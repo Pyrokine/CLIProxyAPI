@@ -245,7 +245,9 @@ type schedulerRejectionError struct {
 	retryAfter time.Duration
 }
 
-func newSchedulerRejectionError(code, message string, response pluginapi.SchedulerPickResponse) error {
+func newSchedulerRejectionError(
+	code, message string, response pluginapi.SchedulerPickResponse,
+) *schedulerRejectionError {
 	status := response.RejectHTTPStatus
 	if status < http.StatusBadRequest || status > 599 {
 		status = http.StatusServiceUnavailable
@@ -422,13 +424,93 @@ func NewTerminalAuthError(err *Error, cause error) error {
 	return &terminalAuthError{errorWithCause: &errorWithCause{base: err, cause: cause}}
 }
 
+type blockingReasons struct {
+	Overload     int `json:"temporary_overload"`
+	Quota        int `json:"quota_cooldown"`
+	Unauthorized int `json:"unauthorized"`
+	Other        int `json:"other"`
+}
+
+func (b *blockingReasons) record(auth *Auth, model string, quota bool, next, now time.Time) {
+	if auth == nil || auth.Disabled || auth.Status == StatusDisabled {
+		return
+	}
+	switch {
+	case hasUnauthorizedAuthFailure(auth) || auth.hasRejectedAccessToken():
+		b.Unauthorized++
+	case !next.After(now):
+		b.Other++
+	case quota:
+		b.Quota++
+	default:
+		cause := credentialCandidateError(auth).err
+		if blocked, _, until := credentialRoutingBlock(auth, now); !blocked || !until.Equal(next) {
+			if state, _ := findModelState(auth, model); state != nil {
+				cause = modelCandidateError(auth, model).err
+			}
+		}
+		if temporaryOverload(cause) {
+			b.Overload++
+		} else {
+			b.Other++
+		}
+	}
+}
+
+func temporaryOverload(err error) bool {
+	if err == nil {
+		return false
+	}
+	switch statusCodeFromError(err) {
+	case 529:
+		return true
+	case 0, 429, 500, 502, 503, 504:
+	default:
+		return false
+	}
+	if isModelCapacityError(err) {
+		return true
+	}
+	message := strings.ToLower(err.Error())
+	for _, hint := range []string{
+		"overloaded", "service_unavailable_error", "model_capacity_exhausted", "at capacity", "no capacity available",
+	} {
+		if strings.Contains(message, hint) {
+			return true
+		}
+	}
+	return false
+}
+
+func (b *blockingReasons) message(base string) string {
+	var parts []string
+	for _, reason := range []struct {
+		name  string
+		count int
+	}{
+		{"temporary overload", b.Overload}, {"quota cooldown", b.Quota},
+		{"unauthorized", b.Unauthorized}, {"other", b.Other},
+	} {
+		if reason.count > 0 {
+			parts = append(parts, fmt.Sprintf("%s (%d)", reason.name, reason.count))
+		}
+	}
+	if len(parts) < 2 || strings.Contains(base, "blocked:") {
+		return base
+	}
+	return base + " (blocked: " + strings.Join(parts, ", ") + ")"
+}
+
 type authUnavailableError struct {
 	*errorWithCause
 	retryAfter time.Duration
 }
 
-func newAuthUnavailableErrorWithCause(next, now time.Time, cause error) error {
+func newAuthUnavailableErrorWithCause(next, now time.Time, cause error, reasons ...blockingReasons) error {
 	base := &Error{Code: "auth_unavailable", Message: "no auth available"}
+	if len(reasons) > 0 {
+		base.Message = reasons[0].message(base.Message)
+	}
 	if !next.After(now) {
 		return WithCause(base, cause)
 	}

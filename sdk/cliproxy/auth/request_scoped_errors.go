@@ -262,6 +262,25 @@ func UsageFailureCodeForAttempt(ctx context.Context, err error) string {
 	return code
 }
 
+// UsageFailureForAttempt captures the upstream refusal before wrappers discard scope or timing.
+func UsageFailureForAttempt(ctx context.Context, err error) coreusage.Failure {
+	if err == nil {
+		return coreusage.Failure{}
+	}
+	failure := coreusage.Failure{
+		StatusCode: statusCodeFromError(err), Body: extractRequestScopedErrorBody(err),
+		Code: UsageFailureCodeForAttempt(ctx, err), RetryAfter: retryAfterFromError(err),
+	}
+	if failure.Code == "" && isRequestInvalidError(err) {
+		failure.Code = coreusage.FailureRequestScopedCode
+	}
+	if failure.Code != coreusage.FailureRequestScopedCode && failure.Code != coreusage.FailureStreamTruncatedCode {
+		disposition := executionDispositionForError(err, cliproxyexecutor.DispatchPhaseResponseStarted)
+		failure.CredentialScope = disposition.EffectScope == cliproxyexecutor.StateEffectScopeCredential
+	}
+	return failure
+}
+
 func matchRequestScopedErrorAction(
 	auth *Auth,
 	err error,
@@ -323,6 +342,9 @@ func (m *Manager) applyRequestScopedErrorRule(
 ) requestScopedActionDecision {
 	decision := requestScopedActionDecision{err: err}
 	if err == nil || result == nil || result.Error == nil {
+		return decision
+	}
+	if _, terminal := errors.AsType[antigravityTOSViolation](err); terminal {
 		return decision
 	}
 	var action string

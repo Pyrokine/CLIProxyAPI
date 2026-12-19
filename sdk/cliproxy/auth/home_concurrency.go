@@ -278,8 +278,14 @@ func decodeHomeDispatchError(raw []byte) error {
 		"auth_not_found", "auth_unavailable", "refresh_temporarily_unavailable", "home_unavailable":
 		result.HTTPStatus = http.StatusServiceUnavailable
 	}
-	if detail.RequestRetry != nil || code == "model_cooldown" {
-		return &homeDispatchRetryAfterError{cause: result, requestRetry: detail.RequestRetry, retryAfter: retryAfter}
+	cooldown := strings.EqualFold(code, "model_cooldown")
+	if cooldown || code == "auth_unavailable" || code == "auth_not_found" {
+		result.Message = detail.BlockingReasons.message(result.Message)
+	}
+	if detail.RequestRetry != nil || cooldown {
+		return &homeDispatchRetryAfterError{
+			cause: result, requestRetry: detail.RequestRetry, retryAfter: retryAfter, modelCooldown: cooldown,
+		}
 	}
 	return result
 }

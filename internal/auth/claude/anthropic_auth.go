@@ -48,20 +48,71 @@ var (
 	claudeRefreshHandshakeTimeout = 10 * time.Second
 )
 
-const claudeRefreshExpiredCode = "refresh_token_expired"
+const (
+	claudeRefreshExpiredCode = "refresh_token_expired"
+	AccountOnHoldCode        = "account_on_hold"
+)
 
 type refreshHTTPError struct {
-	status    int
-	message   string
-	retryable bool
-	expired   bool
+	status       int
+	message      string
+	retryable    bool
+	terminalCode string
 }
 
 func (e *refreshHTTPError) OAuthRefreshTerminalCode() string {
-	if e != nil && e.expired {
+	if e == nil {
+		return ""
+	}
+	return e.terminalCode
+}
+
+func (e *refreshHTTPError) ErrorCode() string { return e.OAuthRefreshTerminalCode() }
+
+func (e *refreshHTTPError) StatusCode() int {
+	if e == nil {
+		return 0
+	}
+	return e.status
+}
+
+func refreshRejectionCode(status int, body []byte) string {
+	if status != http.StatusBadRequest && status != http.StatusUnauthorized {
+		return ""
+	}
+	var response map[string]any
+	if json.Unmarshal(body, &response) != nil {
+		return ""
+	}
+	code, _ := response["error"].(string)
+	if code == claudeRefreshExpiredCode {
+		return code
+	}
+	if !strings.EqualFold(strings.TrimSpace(code), "invalid_grant") {
+		return ""
+	}
+	description, _ := response["error_description"].(string)
+	description = strings.TrimSpace(description)
+	if status == http.StatusBadRequest {
+		uri, _ := response["error_uri"].(string)
+		if strings.EqualFold(description, AccountOnHoldCode) || isRestrictedAccountURL(uri) {
+			return AccountOnHoldCode
+		}
+	}
+	if strings.EqualFold(description, "Refresh token expired") {
 		return claudeRefreshExpiredCode
 	}
 	return ""
+}
+
+func isRestrictedAccountURL(raw string) bool {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.User != nil || u.Scheme != "https" || !strings.EqualFold(u.Hostname(), "claude.ai") ||
+		u.Port() != "" && u.Port() != "443" {
+		return false
+	}
+	path := strings.ToLower(u.Path)
+	return path == "/restricted" || strings.HasPrefix(path, "/restricted/")
 }
 
 func (e *refreshHTTPError) Error() string {
@@ -603,17 +654,8 @@ func (o *Auth) refreshTokensSingleFlight(ctx context.Context, refreshToken strin
 	}
 
 	if resp.StatusCode != http.StatusOK {
-		if resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusUnauthorized {
-			var rejected struct {
-				Error       string `json:"error"`
-				Description string `json:"error_description"`
-			}
-			if json.Unmarshal(body, &rejected) == nil && (rejected.Error == claudeRefreshExpiredCode ||
-				rejected.Error == "invalid_grant" && strings.EqualFold(
-					strings.TrimSpace(rejected.Description), "Refresh token expired",
-				)) {
-				return nil, &refreshHTTPError{status: resp.StatusCode, message: claudeRefreshExpiredCode, expired: true}
-			}
+		if code := refreshRejectionCode(resp.StatusCode, body); code != "" {
+			return nil, &refreshHTTPError{status: resp.StatusCode, message: code, terminalCode: code}
 		}
 		message := string(body)
 		if resp.StatusCode == http.StatusTooManyRequests {

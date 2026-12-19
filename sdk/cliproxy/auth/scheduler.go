@@ -89,6 +89,7 @@ type modelScheduler struct {
 	readyByPriority        map[int]*readyBucket
 	cursorStatesByPriority map[int]readyBucketCursorState
 	blocked                cooldownQueue
+	nextTokenExpiry        time.Time
 }
 
 // scheduledAuth stores the runtime scheduling state for a single auth inside a model shard.
@@ -1082,6 +1083,7 @@ func (s *authScheduler) mixedUnavailableErrorLocked(
 	cooldownCount := 0
 	unauthorizedCount := 0
 	earliest := time.Time{}
+	var reasons blockingReasons
 	var (
 		latestModelTime   time.Time
 		latestModelAuthID string
@@ -1100,7 +1102,7 @@ func (s *authScheduler) mixedUnavailableErrorLocked(
 			continue
 		}
 		localTotal, localCooldownCount, localUnauthorizedCount, localEarliest := shard.availabilitySummaryLocked(
-			predicate,
+			predicate, &reasons, now,
 		)
 		total += localTotal
 		cooldownCount += localCooldownCount
@@ -1142,7 +1144,7 @@ func (s *authScheduler) mixedUnavailableErrorLocked(
 			}, latestAuthErr,
 		)
 	}
-	return newAuthUnavailableErrorWithCause(earliest, now, lastCandidateErr)
+	return newAuthUnavailableErrorWithCause(earliest, now, lastCandidateErr, reasons)
 }
 
 // normalizeProviderKeys lowercases, trims, and de-duplicates provider keys while preserving order.
@@ -1682,6 +1684,7 @@ func (m *modelScheduler) upsertEntryLocked(meta *scheduledAuthMeta, now time.Tim
 	switch {
 	case !blocked:
 		entry.state = scheduledStateReady
+		m.trackTokenExpiry(entry.auth)
 	case reason == blockReasonCooldown:
 		entry.state = scheduledStateCooldown
 		entry.nextRetryAt = next
@@ -1712,18 +1715,32 @@ func (m *modelScheduler) removeEntryLocked(authID string) {
 	m.rebuildIndexesLocked()
 }
 
+func (m *modelScheduler) trackTokenExpiry(auth *Auth) {
+	expiry, ok := auth.AccessTokenExpirationTime()
+	if ok && !expiry.IsZero() && (m.nextTokenExpiry.IsZero() || expiry.Before(m.nextTokenExpiry)) {
+		m.nextTokenExpiry = expiry
+	}
+}
+
 // demoteExpiredTokensLocked moves ready credentials with expired access tokens out of the ready set.
 func (m *modelScheduler) demoteExpiredTokensLocked(now time.Time) bool {
-	if m == nil || len(m.entries) == 0 {
+	if m == nil || m.nextTokenExpiry.IsZero() || now.Before(m.nextTokenExpiry) {
 		return false
 	}
+	m.nextTokenExpiry = time.Time{}
 	changed := false
 	for _, entry := range m.entries {
 		if entry == nil || entry.auth == nil || entry.state != scheduledStateReady {
 			continue
 		}
 		expiresAt, ok := entry.auth.AccessTokenExpirationTime()
-		if !ok || expiresAt.IsZero() || expiresAt.After(now) {
+		if !ok || expiresAt.IsZero() {
+			continue
+		}
+		if expiresAt.After(now) {
+			if m.nextTokenExpiry.IsZero() || expiresAt.Before(m.nextTokenExpiry) {
+				m.nextTokenExpiry = expiresAt
+			}
 			continue
 		}
 		blocked, reason, next := entry.meta.blockedForModel(m.modelKey, now)
@@ -1757,12 +1774,13 @@ func (m *modelScheduler) promoteExpiredLocked(now time.Time) {
 			continue
 		}
 		if entry.nextRetryAt.IsZero() || entry.nextRetryAt.After(now) {
-			continue
+			break
 		}
 		blocked, reason, next := entry.meta.blockedForModel(m.modelKey, now)
 		switch {
 		case !blocked:
 			entry.state = scheduledStateReady
+			m.trackTokenExpiry(entry.auth)
 			entry.nextRetryAt = time.Time{}
 		case reason == blockReasonCooldown:
 			entry.state = scheduledStateCooldown
@@ -1935,7 +1953,8 @@ func (m *modelScheduler) unavailableErrorLocked(
 	predicate func(*scheduledAuth) bool,
 ) error {
 	now := time.Now()
-	total, cooldownCount, unauthorizedCount, earliest := m.availabilitySummaryLocked(predicate)
+	var reasons blockingReasons
+	total, cooldownCount, unauthorizedCount, earliest := m.availabilitySummaryLocked(predicate, &reasons, now)
 	modelCandidate, authCandidate := m.candidateErrorsLocked(model, predicate)
 	lastCandidateErr := modelCandidate.err
 	if lastCandidateErr == nil {
@@ -1959,7 +1978,7 @@ func (m *modelScheduler) unavailableErrorLocked(
 			}, authCandidate.err,
 		)
 	}
-	return newAuthUnavailableErrorWithCause(earliest, now, lastCandidateErr)
+	return newAuthUnavailableErrorWithCause(earliest, now, lastCandidateErr, reasons)
 }
 
 type candidateErrorSnapshot struct {
@@ -2085,7 +2104,7 @@ func candidateErrorTime(primary, fallback time.Time) time.Time {
 
 // availabilitySummaryLocked 汇总候选、冷却、认证失效数量及最早重试时间
 func (m *modelScheduler) availabilitySummaryLocked(
-	predicate func(*scheduledAuth) bool,
+	predicate func(*scheduledAuth) bool, reasons *blockingReasons, now time.Time,
 ) (int, int, int, time.Time) {
 	if m == nil {
 		return 0, 0, 0, time.Time{}
@@ -2108,9 +2127,15 @@ func (m *modelScheduler) availabilitySummaryLocked(
 		if hasUnauthorizedAuthFailure(entry.auth) {
 			unauthorizedCount++
 		}
-		if (entry.state == scheduledStateCooldown || entry.state == scheduledStateBlocked) &&
-			!entry.nextRetryAt.IsZero() && (earliest.IsZero() || entry.nextRetryAt.Before(earliest)) {
-			earliest = entry.nextRetryAt
+		if entry.state == scheduledStateCooldown || entry.state == scheduledStateBlocked {
+			model := m.modelKey
+			if entry.meta != nil && entry.meta.modelResolver != nil {
+				model = entry.meta.modelResolver(entry.auth, model)
+			}
+			reasons.record(entry.auth, model, entry.state == scheduledStateCooldown, entry.nextRetryAt, now)
+			if !entry.nextRetryAt.IsZero() && (earliest.IsZero() || entry.nextRetryAt.Before(earliest)) {
+				earliest = entry.nextRetryAt
+			}
 		}
 	}
 	return total, cooldownCount, unauthorizedCount, earliest

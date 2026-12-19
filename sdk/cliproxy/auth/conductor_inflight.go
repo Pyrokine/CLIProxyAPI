@@ -69,7 +69,8 @@ func (r *standaloneInFlightRequest) setProvider(provider string) {
 	// Internal provider keys can contain private compatibility names or plugin identifiers.
 	switch provider {
 	case "aistudio", "antigravity", "claude", "codex", "copilot", "devin", "gemini", "gemini-cli",
-		"gemini-interactions", "iflow", "kimi", "kimi-ai", "meta", "openai-compatibility", "qwen", "vertex", "xai":
+		"gemini-interactions", "google-ultra", "iflow", "kimi", "kimi-ai", "meta", "openai-compatibility",
+		"qwen", "vertex", "xai":
 	default:
 		if strings.HasPrefix(provider, "openai-compatible-") {
 			provider = "openai-compatibility"

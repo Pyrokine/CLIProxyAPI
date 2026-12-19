@@ -76,7 +76,7 @@ func TestUpstreamCreditsRespectFreeFirstPaymentBudgetAndReplay(t *testing.T) {
 				m.SetHomeClientProvider(func() HomeClient { return nil })
 				m.SetConfig(&config.Config{QuotaExceeded: config.QuotaExceeded{AntigravityCredits: test.optIn}})
 				m.SetRetryConfig(0, 0, test.budget)
-				e := &upstreamCreditsExecutor{roundExecutor: roundExecutor{provider: "antigravity"}, mode: test.mode}
+				e := &upstreamCreditsExecutor{provider: "antigravity", mode: test.mode}
 				m.RegisterExecutor(e)
 				for _, id := range []string{"a", "b"} {
 					if _, err := m.Register(
@@ -163,7 +163,11 @@ func TestUpstreamCreditsCandidatesNeedTargetQuotaAndHonorExclusions(t *testing.T
 				if err != nil {
 					t.Fatal(err)
 				}
-				defer m.Remove(WithSkipPersist(t.Context()), registered.ID)
+				defer func() {
+					if err := m.Remove(WithSkipPersist(t.Context()), registered.ID); err != nil {
+						t.Errorf("remove test credential: %v", err)
+					}
+				}()
 				registerReservationContextModels(t, "antigravity", model, a.ID)
 				round := &retryRoundState{attempted: map[string]struct{}{}, maxCredentials: 1}
 				ctx := context.WithValue(t.Context(), retryRoundContextKey{}, round)
@@ -267,7 +271,8 @@ func TestUpstreamDevinModelCoolingDefaultAndInFlightHotUpdate(t *testing.T) {
 					t.Fatalf("enabled=%t paid blocked=%t free blocked=%t", enabled, paid, free)
 				}
 				got := normalizeResultDisposition(result)
-				if got.RetryDirective != core.RetryDirectiveNextAuth || got.Outcome != core.ExecutionOutcomeRejectedBeforeProcessing {
+				if got.RetryDirective != core.RetryDirectiveNextAuth ||
+					got.Outcome != core.ExecutionOutcomeRejectedBeforeProcessing {
 					t.Fatalf("replay semantics changed: %+v", got)
 				}
 			},
@@ -399,7 +404,8 @@ func TestUpstreamDevinLegacyCDSRestoresCredentialAuthority(t *testing.T) {
 		t.Fatal(err)
 	}
 	current, _ := m.GetByID(t.Name())
-	if !current.Unavailable || !current.Quota.Exceeded || current.StateEffectScope != core.StateEffectScopeCredential || len(current.ModelStates) != 0 {
+	if !current.Unavailable || !current.Quota.Exceeded ||
+		current.StateEffectScope != core.StateEffectScopeCredential || len(current.ModelStates) != 0 {
 		t.Fatalf("legacy CDS was reclassified: %+v", current)
 	}
 }
@@ -409,7 +415,7 @@ func TestUpstreamDevinStatusRefreshPublishesQuotaRecovery(t *testing.T) {
 	m := NewManager(nil, &FillFirstSelector{}, nil)
 	m.SetConfig(&config.Config{Devin: config.DevinConfig{ModelLevelCooling: true}})
 	m.SetCooldownStateStore(store)
-	e := &upstreamRefreshExecutor{roundExecutor: roundExecutor{provider: "devin"}}
+	e := &upstreamRefreshExecutor{provider: "devin"}
 	a := registerUpstreamRefreshAuth(t, m, e, true)
 	reg := registerProjectionTestClient(
 		t, a.ID, "devin", &registry.ModelInfo{ID: "paid"}, &registry.ModelInfo{ID: "free"},
@@ -436,9 +442,8 @@ func TestUpstreamDevinStatusRefreshPublishesQuotaRecovery(t *testing.T) {
 		t.Fatal(err)
 	}
 	current, _ := m.GetByID(a.ID)
-	if current.Unavailable || current.Quota.Exceeded || current.ModelStates["paid"].Unavailable || reg.IsModelSuspendedForClient(
-		a.ID, "paid",
-	) {
+	if current.Unavailable || current.Quota.Exceeded || current.ModelStates["paid"].Unavailable ||
+		reg.IsModelSuspendedForClient(a.ID, "paid") {
 		t.Fatalf("quota recovery did not publish: %+v", current)
 	}
 	if _, err := m.SelectAuth(t.Context(), "devin", "paid", core.Options{}); err != nil {

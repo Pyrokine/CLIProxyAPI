@@ -403,6 +403,7 @@ func (a *Auth) Clone() *Auth {
 	copyAuth.recentRequests.cachedSnapshot = nil
 	authSnapshotMu.Unlock()
 	copyAuth.Quota = a.Quota.Clone()
+	copyAuth.LastError = cloneError(a.LastError)
 	copyAuth.refreshError = cloneError(a.refreshError)
 	copyAuth.ProxyConnectionPool = a.ProxyConnectionPool.Clone()
 	if a.quotaUpdateBase != nil {

@@ -20,7 +20,8 @@ func TestUpstreamDeliveredTerminalCancellation(t *testing.T) {
 	}{
 		{
 			"responses",
-			"event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n",
+			"event: response.completed\ndata: " +
+				`{"type":"response.completed","response":{"status":"completed"}}` + "\n\n",
 			false, false, true,
 		},
 		{"responses-crlf", "data: {\"type\":\"response.completed\"}\r\n\r\n", false, false, true},

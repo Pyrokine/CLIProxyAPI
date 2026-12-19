@@ -392,6 +392,7 @@ func TestSchedulerDemotesExpiredAccessTokenAndRecoversAfterUpdate(t *testing.T) 
 		for _, shard := range providerState.modelShards {
 			if entry := shard.entries[authID]; entry != nil && entry.auth != nil {
 				entry.auth.Metadata["expired"] = past
+				shard.trackTokenExpiry(entry.auth)
 			}
 		}
 	}

@@ -2,12 +2,15 @@ package auth
 
 import (
 	"context"
+	"errors"
 	"maps"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/auth/copilot"
+	internalconfig "github.com/Pyrokine/CLIProxyAPI/v6/internal/config"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/registry"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/thinking"
 	cliproxyexecutor "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/executor"
@@ -35,6 +38,8 @@ type authSelectionEligibility struct {
 	disallowFreeAuth    bool
 	requireContinuation bool
 	requireAPIKey       bool
+	requireImage        bool
+	imagesDisabled      bool
 }
 
 func withRequiredAuthKind(ctx context.Context, requiredKind string) context.Context {
@@ -53,9 +58,62 @@ func credentialPolicyFromContext(ctx context.Context) string {
 	return policy
 }
 
+func imageGenerationDisabled(auth *Auth, global bool) bool {
+	if auth == nil || !strings.EqualFold(strings.TrimSpace(auth.Provider), "codex") {
+		return global
+	}
+	const key = "disable_image_generation"
+	value := authAttribute(auth, key)
+	if value == "" && auth.AuthKind() != AuthKindAPIKey {
+		switch override := auth.Metadata[key].(type) {
+		case bool:
+			return override
+		case string:
+			value = strings.TrimSpace(override)
+		}
+	}
+	if value == "" {
+		return global
+	}
+	var mode internalconfig.DisableImageGenerationMode
+	if err := mode.UnmarshalJSON([]byte(strconv.Quote(value))); err != nil {
+		return global
+	}
+	return mode == internalconfig.DisableImageGenerationAll
+}
+
+// HasImageGenerationEnabledOverride reports whether an active credential allows an otherwise disabled image endpoint.
+func (m *Manager) HasImageGenerationEnabledOverride() bool {
+	if m == nil {
+		return false
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	for _, auth := range m.auths {
+		if auth != nil && !auth.Disabled && auth.Status != StatusDisabled && !imageGenerationDisabled(auth, true) {
+			return true
+		}
+	}
+	return false
+}
+
+func (e authSelectionEligibility) excludesImages(auth *Auth) bool {
+	return e.requireImage && imageGenerationDisabled(auth, e.imagesDisabled)
+}
+
+func imageGenerationDisabledError() error {
+	return NewRequestScopedError("image generation is disabled for available credentials", http.StatusNotFound)
+}
+
 func authSelectionEligibilityForRequest(ctx context.Context, opts cliproxyexecutor.Options) authSelectionEligibility {
 	requireAPIKey, _ := opts.Metadata[cliproxyexecutor.RequireAPIKeyAuthMetadataKey].(bool)
+	requireImage, _ := opts.Metadata[cliproxyexecutor.RequireImageGenerationMetadataKey].(bool)
+	global, _ := opts.Metadata[cliproxyexecutor.GlobalDisableImageGenerationAllMetadataKey].(bool)
+	path := strings.TrimSpace(contextStringValue(opts.Metadata[cliproxyexecutor.RequestPathMetadataKey]))
 	eligibility := authSelectionEligibility{
+		requireImage: requireImage || opts.SourceFormat.String() == "openai-image" ||
+			strings.HasSuffix(path, "/v1/images/generations") || strings.HasSuffix(path, "/v1/images/edits"),
+		imagesDisabled:      global,
 		requireAPIKey:       requireAPIKey,
 		excluded:            excludedAuthIDs(opts),
 		disallowFreeAuth:    disallowFreeAuthFromMetadata(opts.Metadata),
@@ -75,11 +133,11 @@ func authSelectionEligibilityForRequest(ctx context.Context, opts cliproxyexecut
 func (e authSelectionEligibility) unrestricted() bool {
 	return e.retryRound == 0 && len(e.excluded) == 0 && e.requiredKind == "" && e.credentialPolicy == "" &&
 		!e.disallowFreeAuth &&
-		!e.requireContinuation && !e.requireAPIKey
+		!e.requireContinuation && !e.requireAPIKey && !e.requireImage
 }
 
 func (e authSelectionEligibility) allows(auth *Auth) bool {
-	if auth == nil {
+	if auth == nil || e.excludesImages(auth) {
 		return false
 	}
 	if _, excluded := e.excluded[auth.ID]; excluded {
@@ -249,6 +307,9 @@ func (m *Manager) authSupportsRouteModel(auth *Auth, routeModel string) bool {
 		return true
 	}
 	reg := registry.GetGlobalRegistry()
+	if exact := strings.TrimSpace(routeModel); exact != routeKey && reg.ClientSupportsModel(auth.ID, exact) {
+		return true
+	}
 	if reg.ClientSupportsModel(auth.ID, routeKey) {
 		return true
 	}
@@ -394,7 +455,7 @@ func (m *Manager) selectHomeAuthForExecution(
 	ctx context.Context, model string, opts cliproxyexecutor.Options,
 ) (*HomeDispatchSelection, error) {
 	eligibility := authSelectionEligibilityForRequest(ctx, opts)
-	if eligibility.requireAPIKey {
+	if eligibility.requireAPIKey || eligibility.requireImage {
 		return m.selectHomeAuth(ctx, "", model, ctx, opts, eligibility.allows)
 	}
 	return m.pickHomeDispatchSelection(ctx, model, opts)
@@ -414,18 +475,28 @@ func (m *Manager) selectHomeAuth(
 		}
 	}
 	homeAuthCount := homeAuthCountFromMetadata(opts.Metadata)
+	eligibility := authSelectionEligibilityForRequest(selectionCtx, opts)
+	imageExcluded := false
 	tried := make(map[string]struct{})
 	for {
 		selectionOpts := withHomeAuthCount(opts, homeAuthCount)
+		if imageExcluded {
+			selectionOpts.Metadata[ExcludedAuthIDsMetadataKey] = maps.Clone(eligibility.excluded)
+		}
 		selection, errSelection := m.pickHomeDispatchSelection(selectionCtx, model, selectionOpts)
 		if errSelection != nil {
+			if candidate, ok := errors.AsType[*Error](errSelection); imageExcluded && ok &&
+				(candidate.Code == "auth_not_found" || candidate.Code == "auth_unavailable") {
+				return nil, imageGenerationDisabledError()
+			}
 			return nil, errSelection
 		}
 		auth := selection.CloneAuth()
 		providerMatches := strings.TrimSpace(provider) == "" || strings.EqualFold(
 			strings.TrimSpace(selection.Provider), strings.TrimSpace(provider),
 		)
-		if providerMatches && allowed(auth) {
+		imageDisabled := eligibility.excludesImages(auth)
+		if providerMatches && !imageDisabled && allowed(auth) {
 			return selection, nil
 		}
 
@@ -436,6 +507,10 @@ func (m *Manager) selectHomeAuth(
 		reason := "credential_policy_mismatch"
 		if !providerMatches {
 			reason = "provider_mismatch"
+		} else if imageDisabled {
+			reason = "image_generation_disabled"
+			imageExcluded = true
+			eligibility.excluded[authID] = struct{}{}
 		}
 		if errEnd := m.endHomeSelectionBeforeRedispatch(ctx, selection, reason); errEnd != nil {
 			return nil, errEnd
@@ -444,6 +519,9 @@ func (m *Manager) selectHomeAuth(
 			return nil, &Error{Code: "auth_not_found", Message: "selected auth has no ID"}
 		}
 		if _, alreadyTried := tried[authID]; alreadyTried {
+			if imageDisabled {
+				return nil, imageGenerationDisabledError()
+			}
 			return nil, &Error{Code: "auth_not_found", Message: "selector repeatedly returned an ineligible auth"}
 		}
 		tried[authID] = struct{}{}

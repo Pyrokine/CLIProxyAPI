@@ -232,7 +232,7 @@ func (p *antigravityTOSPause) arm(generation uint64, now time.Time) {
 	}
 }
 
-func (m *Manager) persistAntigravityTOS(ctx context.Context, before, stopped *Auth) (bool, error) {
+func (m *Manager) persistTerminalAuth(ctx context.Context, before, stopped *Auth) (bool, error) {
 	if authPersistenceSkipped(ctx, stopped) {
 		return false, nil
 	}
