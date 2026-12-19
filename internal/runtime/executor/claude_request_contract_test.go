@@ -387,7 +387,7 @@ func TestClaudeExplicitCacheMetadataSurvivesRelocation(t *testing.T) {
 	after := checkClaudeSystemInstructionsWithSigningModeAt(
 		payload, false, false, "2.1.280", "cli", "", claudeSystemCloakingTestTime, true,
 	)
-	state := captureClaudeCodeSystemPlacement(payload, after, true, true)
+	state := captureClaudeCodeSystemPlacement(payload, after, true)
 	changed, err := sjson.SetBytes(after, "model", "claude-haiku-4-5")
 	if err != nil {
 		t.Fatal(err)

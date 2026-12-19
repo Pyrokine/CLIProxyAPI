@@ -48,7 +48,27 @@ func ClaudeAgentSessionUUIDForRequest(
 		}
 	}
 	caller, _ := metadata["caller_scope"].(string)
-	return ClaudeDeterministicPromptID("cpa:claude:session\x00" + caller + "\x00" + credentialIdentity + "\x00" + sessionID)
+	return ClaudeDeterministicPromptID("cpa:claude:session\x00" + caller + "\x00" +
+		credentialIdentity + "\x00" + sessionID)
+}
+
+// ClaudeCalendarSession isolates child dates without changing routing or upstream headers.
+func ClaudeCalendarSession(
+	headers http.Header, original, translated []byte, native bool, metadata ...map[string]any,
+) string {
+	if !native {
+		child := HeaderValueCaseInsensitive(headers, "X-Opencode-Session-Id")
+		key, parent := "X-Session-Id", HeaderValueCaseInsensitive(headers, "X-Session-Id")
+		if parent == "" {
+			if affinity := HeaderValueCaseInsensitive(headers, "X-Session-Affinity"); affinity != "" {
+				key, parent = "X-Session-Affinity", affinity
+			}
+		}
+		if child != "" && child != parent {
+			return claudeAgentSessionUUID(http.Header{key: {child}}, nil, nil)
+		}
+	}
+	return ClaudeAgentSessionUUIDForRequest(headers, original, translated, native, "", metadata...)
 }
 
 func claudeAgentSessionUUID(

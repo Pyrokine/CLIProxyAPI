@@ -258,7 +258,7 @@ func checkClaudeSystemInstructionsWithSigningModeAt(
 		return injectClaudeCodeCurrentDate(payload, now, explicitCacheMode)
 	}
 
-	forwardedSystemBlocks := collectForwardedClaudeSystemPromptBlocks(system, explicitCacheMode)
+	forwardedSystemBlocks := collectForwardedClaudeSystemPromptBlocks(system)
 	if len(forwardedSystemBlocks) == 0 {
 		return injectClaudeCodeCurrentDate(payload, now, explicitCacheMode)
 	}
@@ -299,7 +299,7 @@ func relocateClaudeSystemPromptForCountTokens(
 	}
 	var forwardedSystemBlocks []claudeForwardedSystemBlock
 	if !strictMode {
-		forwardedSystemBlocks = collectForwardedClaudeSystemPromptBlocks(system, explicitCacheMode)
+		forwardedSystemBlocks = collectForwardedClaudeSystemPromptBlocks(system)
 	}
 	if len(forwardedSystemBlocks) == 0 {
 		updated, _ := sjson.DeleteBytes(payload, "system")
@@ -487,10 +487,7 @@ func (block claudeForwardedSystemBlock) textBlock(text string, cacheControl map[
 	return `{"type":"text","text":` + marshalClaudeJSONString(text) + `,"cache_control":` + block.cacheControl + "}"
 }
 
-func collectForwardedClaudeSystemPromptBlocks(
-	system gjson.Result,
-	explicitCacheMode ...bool,
-) []claudeForwardedSystemBlock {
+func collectForwardedClaudeSystemPromptBlocks(system gjson.Result) []claudeForwardedSystemBlock {
 	var blocks []claudeForwardedSystemBlock
 	appendText := func(text string, injectedIdentity bool, cacheControl string) {
 		if strings.TrimSpace(text) == "" || util.IsClaudeCodeAttributionSystemText(text) || injectedIdentity {
@@ -646,7 +643,29 @@ func claudeMidConversationSystemMessagesAtEnd(payload []byte) bool {
 	}
 	items := messages.Array()
 	insertAt := claudeLeadingUserRunEnd(items, firstUser)
-	return insertAt == len(items) || insertAt > firstUser+1
+	if insertAt > firstUser+1 {
+		return true
+	}
+	// Appending tool declarations alone leaves the caller's cached system prefix in place.
+	for _, message := range items[insertAt:] {
+		switch message.Get("role").Str {
+		case "user":
+			return true
+		case "system":
+			content := message.Get("content")
+			if !content.IsArray() || len(content.Array()) == 0 && !message.Get("output_config").Exists() {
+				return false
+			}
+			for _, block := range content.Array() {
+				if kind := block.Get("type").Str; kind != "tool_addition" && kind != "tool_removal" {
+					return false
+				}
+			}
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 func insertClaudeMidConversationSystemMessages(
@@ -737,17 +756,11 @@ type claudeCodeSystemPlacementState struct {
 	blocks      []claudeForwardedSystemBlock
 }
 
-func captureClaudeCodeSystemPlacement(
-	before,
-	after []byte,
-	cloaked bool,
-	explicitCacheMode ...bool,
-) claudeCodeSystemPlacementState {
+func captureClaudeCodeSystemPlacement(before, after []byte, cloaked bool) claudeCodeSystemPlacementState {
 	if !cloaked || claudeUsesLegacySystemReminder(before) {
 		return claudeCodeSystemPlacementState{}
 	}
-	explicit := isExplicitPromptCacheMode(before, after) || (len(explicitCacheMode) > 0 && explicitCacheMode[0])
-	texts := collectForwardedClaudeSystemPromptBlocks(gjson.GetBytes(before, "system"), explicit)
+	texts := collectForwardedClaudeSystemPromptBlocks(gjson.GetBytes(before, "system"))
 	if len(texts) == 0 {
 		return claudeCodeSystemPlacementState{}
 	}

@@ -26,6 +26,7 @@ import (
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/runtime/executor/helps"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/signature"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/thinking"
+	chatclaude "github.com/Pyrokine/CLIProxyAPI/v6/internal/translator/claude/openai/chat-completions"
 	responsesclaude "github.com/Pyrokine/CLIProxyAPI/v6/internal/translator/claude/openai/responses"
 	translatorcommon "github.com/Pyrokine/CLIProxyAPI/v6/internal/translator/common"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/util"
@@ -181,7 +182,7 @@ func (e *ClaudeExecutor) HttpRequest(ctx context.Context, auth *cliproxyauth.Aut
 		return nil, err
 	}
 	httpClient := newClaudeUtlsHTTPClient(ctx, e.cfg, auth, 0)
-	return doClaudeUpstreamRequest(httpClient, httpReq)
+	return e.doClaudeUpstreamRequest(httpClient, httpReq, nil)
 }
 
 // claudeRequest holds the prepared artifacts from prepareClaudeRequest.
@@ -189,6 +190,7 @@ type claudeRequest struct {
 	apiKey                   string
 	to, responseFormat       sdktranslator.Format
 	translationStream        bool // whether the upstream response uses SSE
+	upstreamBody             []byte
 	bodyForTranslation       []byte
 	oauthToolNamesReverseMap map[string]string
 	thread                   *claudeThreadResponse
@@ -658,6 +660,21 @@ func claudePayloadRuleSource(from sdktranslator.Format, original, translated []b
 	return translated
 }
 
+func (e *ClaudeExecutor) claudeConversationContext(
+	ctx context.Context, from sdktranslator.Format, auth *cliproxyauth.Auth, model, apiKey string,
+	confirmed, enableTools bool,
+) context.Context {
+	policy, settings := resolveClaudeWirePolicy(e.cfg, auth, apiKey, confirmed)
+	_, legacy := claudeLegacySystemReminderModels[claudeCanonicalModel(model)]
+	if legacy || !policy.Cloak || settings.strictMode || rebuildMidSystemMessageEnabled(e.cfg, auth) {
+		return ctx
+	}
+	if from == sdktranslator.FormatOpenAI {
+		return chatclaude.WithMidSessionSystem(ctx)
+	}
+	return responsesclaude.WithMidConversation(ctx, enableTools && !isClaudeSonnet5Model(model))
+}
+
 // prepareClaudeRequest builds the translated, cloaked, and header-enriched HTTP request
 // shared by Execute and ExecuteStream. The downstream response format determines
 // whether Execute requests Claude SSE, while ExecuteStream always forces SSE.
@@ -736,7 +753,14 @@ func (e *ClaudeExecutor) prepareClaudeRequest(
 	if responseFormat == sdktranslator.FormatOpenAIResponse {
 		ctx = e.withNativeToolSearch(ctx, auth, req, opts)
 	}
-	translationCtx, outputFormat := e.claudeOutputFormatContext(ctx, from, baseModel, apiKey, baseURL, auth, isCompat)
+	translationCtx, outputFormat := e.claudeOutputFormatContext(
+		ctx, from, baseModel, apiKey, baseURL, auth, isCompat,
+	)
+	if outputFormat != nil {
+		translationCtx = e.claudeConversationContext(
+			translationCtx, from, auth, baseModel, apiKey, confirmedClaudeCode, true,
+		)
+	}
 	originalTranslated, body, err := helps.TranslateRequestPairWithAPIKeyModelCompatibilityChecked(
 		translationCtx, opts.Headers, e.cfg, from, to, baseModel, originalPayload, req.Payload, upstreamStream,
 		isCompat, &req,
@@ -790,12 +814,7 @@ func (e *ClaudeExecutor) prepareClaudeRequest(
 	if err != nil {
 		return nil, err
 	}
-	systemPlacementState := captureClaudeCodeSystemPlacement(
-		bodyBeforeCloaking,
-		body,
-		cloaked,
-		explicitCacheMode,
-	)
+	systemPlacementState := captureClaudeCodeSystemPlacement(bodyBeforeCloaking, body, cloaked)
 	fableState := captureClaudeCodeFableState(
 		bodyBeforeCloaking,
 		body,
@@ -992,6 +1011,12 @@ func (e *ClaudeExecutor) prepareClaudeRequest(
 		}
 		body = upgradeClaudeCacheControlTTL(body, ttl, bodyBeforeCloaking, cacheRuleSource)
 	}
+	if isAnthropicUpstreamBase(baseURL) {
+		body, err = normalizeClaudeCacheScope(body)
+		if err != nil {
+			return nil, err
+		}
+	}
 	// Payload rules may rewrite stream. Keep the request body, transport headers,
 	// response parser, and downstream response format on one authority.
 	streamField := gjson.GetBytes(body, "stream")
@@ -1043,8 +1068,8 @@ func (e *ClaudeExecutor) prepareClaudeRequest(
 			if diagnosticsState.key != "" {
 				current := claudeCodeCurrentTime(e.cfg, auth)
 				currentDate := current.Format("2006-01-02")
-				dateSessionID := helps.ClaudeAgentSessionUUIDForRequest(
-					incomingHeaders, originalPayload, req.Payload, confirmedClaudeCode, "", opts.Metadata, req.Metadata,
+				dateSessionID := helps.ClaudeCalendarSession(
+					incomingHeaders, originalPayload, req.Payload, confirmedClaudeCode, opts.Metadata, req.Metadata,
 				)
 				legacyKey, _, _ := helps.BeginClaudeDiagnostics(
 					claudeDiagnosticsCredentialIdentity(auth), dateSessionID,
@@ -1134,7 +1159,7 @@ func (e *ClaudeExecutor) prepareClaudeRequest(
 	reporter.setTranslatedReasoningEffort(bodyForUpstream, to.String())
 
 	url := fmt.Sprintf("%s/v1/messages?beta=true", baseURL)
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(bodyForUpstream))
+	httpReq, err := http.NewRequestWithContext(translationCtx, http.MethodPost, url, bytes.NewReader(bodyForUpstream))
 	if err != nil {
 		return nil, err
 	}
@@ -1181,6 +1206,7 @@ func (e *ClaudeExecutor) prepareClaudeRequest(
 		to:                       to,
 		responseFormat:           responseFormat,
 		translationStream:        upstreamStream,
+		upstreamBody:             bodyForUpstream,
 		bodyForTranslation:       bodyForTranslation,
 		oauthToolNamesReverseMap: oauthToolNamesReverseMap,
 		thread:                   threadResponse,
@@ -1220,7 +1246,7 @@ func (e *ClaudeExecutor) openClaudeResponse(
 	}
 	// The caller closes a successful body; this path closes error responses.
 	//goland:noinspection GoResourceLeak
-	httpResp, err := doClaudeUpstreamRequest(httpClient, request.httpReq)
+	httpResp, err := e.doClaudeUpstreamRequest(httpClient, request.httpReq, request.upstreamBody)
 	if err != nil {
 		recordAPIResponseError(ctx, e.cfg, err, httpResp)
 		return nil, nil, wrapClaudeFastRequestError(request.fastRequest, 0, err)
@@ -1811,7 +1837,14 @@ func (e *ClaudeExecutor) countTokensUpstream(
 	stream := from != to
 	isCompat := helps.APIKeyModelIsCompat(req)
 	ctx = e.withNativeToolSearch(ctx, auth, req, opts)
-	translationCtx, outputFormat := e.claudeOutputFormatContext(ctx, from, baseModel, apiKey, baseURL, auth, isCompat)
+	translationCtx, outputFormat := e.claudeOutputFormatContext(
+		ctx, from, baseModel, apiKey, baseURL, auth, isCompat,
+	)
+	if outputFormat != nil {
+		translationCtx = e.claudeConversationContext(
+			translationCtx, from, auth, baseModel, apiKey, confirmedClaudeCode, false,
+		)
+	}
 	originalTranslated, body, err := helps.TranslateRequestPairWithAPIKeyModelCompatibilityChecked(
 		translationCtx, opts.Headers, e.cfg, from, to, baseModel, originalPayload, req.Payload, stream, isCompat, &req,
 	)
@@ -1900,6 +1933,12 @@ func (e *ClaudeExecutor) countTokensUpstream(
 		body = normalizeCacheControlTTL(body, originalPayload)
 	}
 
+	if directAnthropic {
+		body, err = normalizeClaudeCacheScope(body)
+		if err != nil {
+			return cliproxyexecutor.Response{}, err
+		}
+	}
 	// Extract betas from body and convert to header (for count_tokens too)
 	var extraBetas []string
 	extraBetas, body = extractAndRemoveBetas(body)
@@ -1995,7 +2034,7 @@ func (e *ClaudeExecutor) countTokensUpstream(
 	}
 	// The response body is closed on both the success and error paths below.
 	//goland:noinspection GoResourceLeak
-	resp, err := doClaudeUpstreamRequest(httpClient, httpReq)
+	resp, err := e.doClaudeUpstreamRequest(httpClient, httpReq, body)
 	if err != nil {
 		recordAPIResponseError(ctx, e.cfg, err, resp)
 		return cliproxyexecutor.Response{}, err
@@ -3743,6 +3782,31 @@ func forEachClaudeCacheControlBlock(payload []byte, visit func(path string, bloc
 			},
 		)
 	}
+}
+
+// A global breakpoint cannot follow a private breakpoint in the same cache prefix.
+func normalizeClaudeCacheScope(body []byte) ([]byte, error) {
+	if !bytes.Contains(body, []byte(`"global"`)) {
+		return body, nil
+	}
+	private := false
+	var err error
+	visit := func(path string, block gjson.Result) {
+		if err != nil || !claudeCacheMarker(block) {
+			return
+		}
+		if block.Get("cache_control.scope").Str != "global" {
+			private = true
+		} else if private {
+			if path != "" {
+				path += "."
+			}
+			body, err = sjson.DeleteBytes(body, path+"cache_control.scope")
+		}
+	}
+	forEachClaudeCacheControlBlock(body, visit)
+	visit("", gjson.ParseBytes(body))
+	return body, err
 }
 
 // normalizeCacheControlTTL promotes generated markers before a caller's one-hour marker.

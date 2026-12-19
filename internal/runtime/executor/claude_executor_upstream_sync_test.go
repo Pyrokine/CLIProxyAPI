@@ -43,7 +43,8 @@ func TestClaudeUpstreamFirstPartyHeadersAndFinalCacheTTL(t *testing.T) {
 					var err error
 					payload, err = sjson.SetRawBytes(
 						payload, "messages.0.content",
-						[]byte(`[{"type":"text","text":"caller-cache","cache_control":{"type":"ephemeral","ttl":"`+tc.callerTTL+`"}}]`),
+						[]byte(`[{"type":"text","text":"caller-cache",`+
+							`"cache_control":{"type":"ephemeral","ttl":"`+tc.callerTTL+`"}}]`),
 					)
 					if err != nil {
 						t.Fatal(err)
@@ -65,7 +66,10 @@ func TestClaudeUpstreamFirstPartyHeadersAndFinalCacheTTL(t *testing.T) {
 				}
 				headers := p.httpReq.Header
 				if tc.firstParty {
-					if headers.Get("X-Claude-Code-Request-Class") != "main" || headers.Get("X-Claude-Code-Sandy-Plover") != "[]" || headers.Get("X-Claude-Code-Prompt-Id") == "" || headers.Get("X-Claude-Code-Prompt-Id") == "untrusted" {
+					if headers.Get("X-Claude-Code-Request-Class") != "main" ||
+						headers.Get("X-Claude-Code-Sandy-Plover") != "[]" ||
+						headers.Get("X-Claude-Code-Prompt-Id") == "" ||
+						headers.Get("X-Claude-Code-Prompt-Id") == "untrusted" {
 						t.Fatalf("first-party headers=%v", headers)
 					}
 					billing := gjson.GetBytes(body, "system.0.text").String()
@@ -115,20 +119,28 @@ func TestClaudeUpstreamFirstPartyHeadersAndFinalCacheTTL(t *testing.T) {
 }
 
 func TestClaudeUpstreamCachePreservesExplicitMarkersBeforeBudget(t *testing.T) {
-	original := []byte(`{"tools":[{"name":"caller","input_schema":{"type":"object"},"cache_control":{"type":"ephemeral","ttl":"5m"}}],"system":[{"type":"text","text":"generated","cache_control":{"type":"ephemeral"}}],"messages":[{"role":"user","content":[{"type":"text","text":"last","cache_control":{"type":"ephemeral"}}]}]}`)
-	source := []byte(`{"tools":[{"name":"caller","input_schema":{"type":"object"},"cache_control":{"type":"ephemeral","ttl":"5m"}}]}`)
+	original := []byte(`{"tools":[{"name":"caller","input_schema":{"type":"object"},` +
+		`"cache_control":{"type":"ephemeral","ttl":"5m"}}],` +
+		`"system":[{"type":"text","text":"generated","cache_control":{"type":"ephemeral"}}],` +
+		`"messages":[{"role":"user","content":[{"type":"text","text":"last",` +
+		`"cache_control":{"type":"ephemeral"}}]}]}`)
+	source := []byte(`{"tools":[{"name":"caller","input_schema":{"type":"object"},` +
+		`"cache_control":{"type":"ephemeral","ttl":"5m"}}]}`)
 	result := upgradeClaudeCacheControlTTL(original, "1h", source)
 	if gjson.GetBytes(result, "tools.0.cache_control.ttl").Str != "5m" || helps.ClaudePayloadHas1hTTL(result) {
 		t.Fatalf("5m choice lost: %s", result)
 	}
-	source = []byte(`{"tools":[{"name":"evicted","input_schema":{"type":"object"},"cache_control":{"type":"ephemeral","ttl":"5m"}}]}`)
+	source = []byte(`{"tools":[{"name":"evicted","input_schema":{"type":"object"},` +
+		`"cache_control":{"type":"ephemeral","ttl":"5m"}}]}`)
 	result = upgradeClaudeCacheControlTTL(
 		[]byte(`{"system":[{"type":"text","text":"generated","cache_control":{"type":"ephemeral"}}]}`), "1h", source,
 	)
 	if helps.ClaudePayloadHas1hTTL(result) {
 		t.Fatalf("evicted caller choice lost: %s", result)
 	}
-	mixed := []byte(`{"system":[{"type":"text","text":"generated","cache_control":{"type":"ephemeral"}}],"messages":[{"role":"user","content":[{"type":"text","text":"explicit","cache_control":{"type":"ephemeral","ttl":"1h"}}]}]}`)
+	mixed := []byte(`{"system":[{"type":"text","text":"generated","cache_control":{"type":"ephemeral"}}],` +
+		`"messages":[{"role":"user","content":[{"type":"text","text":"explicit",` +
+		`"cache_control":{"type":"ephemeral","ttl":"1h"}}]}]}`)
 	result = upgradeClaudeCacheControlTTL(mixed, "5m", mixed)
 	if gjson.GetBytes(result, "messages.0.content.0.cache_control.ttl").Str != "1h" {
 		t.Fatalf("explicit 1h removed: %s", result)
@@ -138,7 +150,8 @@ func TestClaudeUpstreamCachePreservesExplicitMarkersBeforeBudget(t *testing.T) {
 func TestClaudeUpstreamCountCustomMidConversationSystem(t *testing.T) {
 	for _, content := range []string{`"system reminder"`, `[{"type":"text","text":"system reminder"}]`} {
 		body := fmt.Sprintf(
-			`{"messages":[{"role":"user","content":"hello"},{"role":"system","content":%s},{"role":"assistant","content":"answer"}]}`,
+			`{"messages":[{"role":"user","content":"hello"},{"role":"system","content":%s},`+
+				`{"role":"assistant","content":"answer"}]}`,
 			content,
 		)
 		auth := fingerprintAuth("native", "https://claude.example.invalid")
@@ -146,8 +159,11 @@ func TestClaudeUpstreamCountCustomMidConversationSystem(t *testing.T) {
 			t.Context(), auth, cliproxyexecutor.Request{Model: "claude-opus-4-7", Payload: []byte(body)},
 			cliproxyexecutor.Options{SourceFormat: translator.FormatClaude},
 		)
-		if err != nil || gjson.GetBytes(result.Payload, "input_tokens").Int() <= 0 {
-			t.Fatalf("local count=%s err=%v", result.Payload, err)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if gjson.GetBytes(result.Payload, "input_tokens").Int() <= 0 {
+			t.Fatalf("local count=%s", result.Payload)
 		}
 	}
 }

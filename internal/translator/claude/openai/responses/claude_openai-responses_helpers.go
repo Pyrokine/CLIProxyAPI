@@ -146,10 +146,14 @@ func claudeResponsesFunctionNameMap(
 ) map[string]string {
 	declarations := identity.Declarations()
 	names := make([]string, 0, len(declarations))
-	for _, declaration := range declarations {
-		names = append(names, declaration.QualifiedName)
-	}
 	var historyNames []string
+	for _, declaration := range declarations {
+		if declaration.SourcePriority == 0 {
+			names = append(names, declaration.QualifiedName)
+		} else {
+			historyNames = append(historyNames, declaration.QualifiedName)
+		}
+	}
 	for _, item := range root.Get("input").Array() {
 		switch item.Get("type").String() {
 		case "function_call", "custom_tool_call":

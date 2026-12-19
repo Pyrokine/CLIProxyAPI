@@ -19,6 +19,12 @@ import (
 	"github.com/tidwall/sjson"
 )
 
+type midSessionSystemKey struct{}
+
+func WithMidSessionSystem(ctx context.Context) context.Context {
+	return context.WithValue(ctx, midSessionSystemKey{}, true)
+}
+
 type claudeRequestError string
 
 func (e claudeRequestError) Error() string       { return string(e) }
@@ -217,6 +223,25 @@ func convertOpenAIRequestToClaudeChecked(
 		messageAccumulator := translatorcommon.NewClaudeMessageAccumulator(
 			int(messages.Get("#").Int()),
 		)
+		midSession, _ := ctx.Value(midSessionSystemKey{}).(bool)
+		var queued [][][]byte
+		flushTurns := func() {
+			if len(queued) == 0 {
+				return
+			}
+			turns := messageAccumulator.Messages()
+			if len(turns) == 0 || gjson.GetBytes(turns[len(turns)-1], "role").Str != "user" {
+				return
+			}
+			messageBlocks = append(messageBlocks, turns...)
+			messageAccumulator = translatorcommon.NewClaudeMessageAccumulator(0)
+			for _, parts := range queued {
+				turn := translatorcommon.SetRawArrayItems([]byte(`{"role":"system"}`), "content", parts)
+				messageBlocks = append(messageBlocks, turn)
+			}
+			queued = nil
+		}
+		started := false
 		messages.ForEach(
 			func(_, message gjson.Result) bool {
 				role := message.Get("role").String()
@@ -253,7 +278,13 @@ func convertOpenAIRequestToClaudeChecked(
 							}
 						}
 					}
+					if midSession && started && len(systemBlocks) > systemStart {
+						queued = append(queued, systemBlocks[systemStart:])
+						systemBlocks = systemBlocks[:systemStart:systemStart]
+					}
 				case "user", "assistant":
+					started = true
+					flushTurns()
 					msg := []byte(`{"role":"","content":[]}`)
 					msg, _ = sjson.SetBytes(msg, "role", role)
 					if preserveThinkingBlocks && role == "assistant" {
@@ -389,7 +420,11 @@ func convertOpenAIRequestToClaudeChecked(
 			},
 		)
 
-		messageBlocks = messageAccumulator.Messages()
+		flushTurns()
+		messageBlocks = append(messageBlocks, messageAccumulator.Messages()...)
+		for _, parts := range queued {
+			systemBlocks = append(systemBlocks, parts...)
+		}
 	}
 
 	out, formatInstruction, err := translatorcommon.TranslateClaudeOutputFormat(ctx, out, root.Get("response_format"))

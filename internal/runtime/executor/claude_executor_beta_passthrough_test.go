@@ -41,7 +41,8 @@ func TestApplyClaudeHeaders_ForwardsUnmanagedCallerBetas(t *testing.T) {
 		t.Fatalf("Anthropic-Beta = %q, want unknown caller beta forwarded", betas)
 	}
 	wantOrder := claudeMidConvSystemBeta + "," + claudePerTurnControlBeta + "," +
-		claudeMidConvToolChangesBeta + ",thinking-token-count-2026-05-13," + claudeToolProvenanceBeta + "," + claudeMidConvSystemClearAtBeta + "," + claudeEffortBeta
+		claudeMidConvToolChangesBeta + ",thinking-token-count-2026-05-13," +
+		claudeToolProvenanceBeta + "," + claudeMidConvSystemClearAtBeta + "," + claudeEffortBeta
 	if !strings.Contains(betas, wantOrder) {
 		t.Fatalf("Anthropic-Beta = %q, want feature beta order %q", betas, wantOrder)
 	}

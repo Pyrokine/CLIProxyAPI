@@ -108,13 +108,17 @@ func TestAuditClaudeBillingSystemOverrideKeepsExplicitIdentity(t *testing.T) {
 	const billing = "x-anthropic-billing-header: cc_version=2.1.280.abc; cc_entrypoint=cli; " +
 		"cch=00000; cc_prompt_id=" + promptID + "; cc_prev_req=req_operator;"
 	cfg := &config.Config{}
-	cfg.Payload.Override = []config.PayloadRule{{
-		Models: []config.PayloadModelRule{{Name: "claude-opus-4-7", Protocol: "claude"}},
-		Params: map[string]any{"system": []any{
-			map[string]any{"type": "text", "text": billing},
-			map[string]any{"type": "text", "text": "Operator-owned guidance"},
-		}},
-	}}
+	cfg.Payload.Override = []config.PayloadRule{
+		{
+			Models: []config.PayloadModelRule{{Name: "claude-opus-4-7", Protocol: "claude"}},
+			Params: map[string]any{
+				"system": []any{
+					map[string]any{"type": "text", "text": billing},
+					map[string]any{"type": "text", "text": "Operator-owned guidance"},
+				},
+			},
+		},
+	}
 	credential := fingerprintAuth("claude-code-cli", "https://api.anthropic.com")
 	credential.ID = t.Name()
 	opts := fingerprintOptions()

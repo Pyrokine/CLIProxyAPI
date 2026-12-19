@@ -78,14 +78,18 @@ func TestClaudeUpstreamBillingCommitsOnlyCompletedGenerations(t *testing.T) {
 func TestClaudeUpstreamBillingPartialExplicitCounters(t *testing.T) {
 	ResetClaudeDiagnosticsForTest()
 	t.Cleanup(ResetClaudeDiagnosticsForTest)
-	body := []byte(`{"system":[{"type":"text","text":"x-anthropic-billing-header: cc_prompt_index=4; cc_turn_index=8;"}],"messages":[{"role":"user","content":"hello"}]}`)
+	body := []byte(`{"system":[{"type":"text","text":"x-anthropic-billing-header: ` +
+		`cc_prompt_index=4; cc_turn_index=8;"}],` +
+		`"messages":[{"role":"user","content":"hello"}]}`)
 	key, sequence, _, _, prompt := BeginClaudeContinuity("credential", "explicit-counter-session", true, "")
 	turn := NextClaudeBillingTurn(key, true, "cli", body)
 	if turn.PromptIndex != 4 || turn.TurnIndex != 8 {
 		t.Fatalf("explicit counters=%+v", turn)
 	}
 	CommitClaudeContinuityTurn(key, sequence, "msg_first", "req_first", prompt, turn)
-	continuation := []byte(`{"messages":[{"role":"user","content":"hello"},{"role":"assistant","content":"tool"},{"role":"user","content":[{"type":"tool_result","tool_use_id":"tool_1","content":"done"}]}]}`)
+	continuation := []byte(`{"messages":[{"role":"user","content":"hello"},` +
+		`{"role":"assistant","content":"tool"},` +
+		`{"role":"user","content":[{"type":"tool_result","tool_use_id":"tool_1","content":"done"}]}]}`)
 	turn = NextClaudeBillingTurn(key, false, "cli", continuation)
 	if turn.PromptIndex != 4 || turn.TurnIndex != 9 {
 		t.Fatalf("continuation counters=%+v", turn)
@@ -124,7 +128,9 @@ func TestClaudeUpstreamCalendarMigratesAcrossCredentialSessions(t *testing.T) {
 }
 
 func TestClaudeUpstreamBillingTagsPreserveExplicitAndStripHelpers(t *testing.T) {
-	body := []byte(`{"system":[{"type":"text","text":"x-anthropic-billing-header: cc_entrypoint=cli; cc_turn_origin=client; cc_prompt_index=4; cc_turn_index=8;"}],"messages":[{"role":"user","content":"hello"}]}`)
+	body := []byte(`{"system":[{"type":"text","text":"x-anthropic-billing-header: ` +
+		`cc_entrypoint=cli; cc_turn_origin=client; cc_prompt_index=4; cc_turn_index=8;"}],` +
+		`"messages":[{"role":"user","content":"hello"}]}`)
 	output := InjectClaudeBillingTags(
 		body, "req_a", uuid.NewString(), ClaudeBillingTurn{PromptIndex: 1, TurnIndex: 2, Origin: "sdk"},
 	)

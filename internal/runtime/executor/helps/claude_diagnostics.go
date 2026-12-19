@@ -225,10 +225,10 @@ func BeginClaudeDiagnostics(credentialIdentity, sessionID string) (
 	return key, sequence, prevMsg
 }
 
-// CommitClaudeContinuity advances continuity only after a response completes.
+// commitClaudeContinuity advances continuity only after a response completes.
 // It commits the upstream message ID (msg_01...), request ID (req_01...), and prompt ID (cc_prompt_id).
 // A non-empty messageID is required so incomplete/truncated streams do not advance sequence.
-func CommitClaudeContinuity(key string, sequence uint64, messageID, requestID string, promptIDs ...string) {
+func commitClaudeContinuity(key string, sequence uint64, messageID, requestID string, promptIDs ...string) {
 	promptID := ""
 	if len(promptIDs) > 0 {
 		promptID = promptIDs[0]
@@ -286,7 +286,7 @@ func CommitClaudeContinuityTurn(
 // A response from an older concurrently-started request cannot overwrite a
 // newer committed generation, including after TTL expiry or capacity eviction.
 func commitClaudeDiagnostics(key string, sequence uint64, messageID string) {
-	CommitClaudeContinuity(key, sequence, messageID, "")
+	commitClaudeContinuity(key, sequence, messageID, "")
 }
 
 func cleanupClaudeDiagnosticsLocked(now time.Time) {

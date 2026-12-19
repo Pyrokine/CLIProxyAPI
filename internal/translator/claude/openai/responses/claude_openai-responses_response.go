@@ -29,6 +29,7 @@ type claudeToResponsesState struct {
 	ToolIdentity         *translatorcommon.ResponsesToolIdentity
 	ToolNamesReverseMap  map[string]string
 	NativeToolSearchName string
+	inlineKinds          map[string]bool
 	// message text aggregation
 	TextBuf            strings.Builder
 	MessageAnnotations []any
@@ -396,7 +397,11 @@ func (st *claudeToResponsesState) emitFuncItem(
 		}
 	}
 	call.Patch = st.isPatch(call.Name)
-	call.Custom = st.ToolIdentity.IsCustom(call.Name) && !call.Patch
+	if custom, changed := st.inlineKinds[st.ToolIdentity.ResolveName(call.Name, "")]; changed {
+		call.Custom = custom && !call.Patch
+	} else {
+		call.Custom = st.ToolIdentity.IsCustom(call.Name) && !call.Patch
+	}
 	if err := call.validatePatchEvidence(); err != nil {
 		return st.failToolInput(err, nextSeq)
 	}
@@ -690,7 +695,14 @@ func convertClaudeResponseToOpenAIResponses(
 			identity = translatorcommon.NewResponsesToolIdentity(request)
 			names = claudeResponsesFunctionNameMap(identity, gjson.ParseBytes(request))
 		}
+		var inlineKinds map[string]bool
+		if ctx != nil {
+			if turns, ok := ctx.Value(midConversationKey{}).(*midConversation); ok {
+				inlineKinds = turns.custom
+			}
+		}
 		*param = &claudeToResponsesState{
+			inlineKinds:        inlineKinds,
 			MessageOutputIndex: -1, ReasoningIndex: -1, ReasoningBlockIndex: -1,
 			ToolCalls: make(map[int]*claudeResponsesToolCall), ToolIdentity: identity,
 			ToolNamesReverseMap:  util.ReverseToolNameMap(names),

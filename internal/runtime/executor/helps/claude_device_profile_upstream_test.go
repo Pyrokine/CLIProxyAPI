@@ -40,7 +40,9 @@ func TestClaudeUpstreamStableSoftwarePreservesRequestUAExtensions(t *testing.T) 
 				if err != nil {
 					t.Fatal(err)
 				}
-				if result.UserAgent != "claude-cli/2.1.280 (external, cli) trace/next" || result.PackageVersion != baseline.PackageVersion || result.RuntimeVersion != baseline.RuntimeVersion {
+				if result.UserAgent != "claude-cli/2.1.280 (external, cli) trace/next" ||
+					result.PackageVersion != baseline.PackageVersion ||
+					result.RuntimeVersion != baseline.RuntimeVersion {
 					t.Fatalf("stable software changed or request suffix lost: %+v baseline=%+v", result, baseline)
 				}
 				again, err := ResolveClaudeDeviceProfileRequired(

@@ -231,7 +231,8 @@ func mergeClaudeFirstPartyBetas(incoming, baseline string) string {
 		}
 		switch beta {
 		case claudeOAuthBeta, "prompt-caching-scope-2026-01-05", claudeToolProvenanceBeta,
-			claudeMidConvSystemClearAtBeta, claudeThinkingBindingBeta, claudeCacheDiagnosisBeta, claudeExtendedCacheTTLBeta:
+			claudeMidConvSystemClearAtBeta, claudeThinkingBindingBeta,
+			claudeCacheDiagnosisBeta, claudeExtendedCacheTTLBeta:
 		default:
 			continue
 		}

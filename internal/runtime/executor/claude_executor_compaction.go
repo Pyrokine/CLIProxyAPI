@@ -250,7 +250,7 @@ func finalizeClaudeCompactionSummaryBody(ctx context.Context, body []byte) []byt
 	if !ok || !compaction.summary {
 		return body
 	}
-	if tools := gjson.GetBytes(body, "tools"); tools.IsArray() && len(tools.Array()) > 0 {
+	if gjson.GetBytes(body, "tools.0").Exists() || claudeIncludeInlineTools(body, nil) {
 		body, _ = sjson.SetRawBytes(body, "tool_choice", []byte(`{"type":"none"}`))
 		return body
 	}
