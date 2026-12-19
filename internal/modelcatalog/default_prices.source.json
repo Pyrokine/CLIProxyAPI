@@ -12196,6 +12196,14 @@
             }
         ]
     },
+    "muse-ember-1.1": {
+        "status": "unpriced",
+        "auto_apply": false,
+        "unpriced_reason": "尚未核实 Muse Ember 1.1 的原厂 API 费率，1.0 的分段价格仅适用于 1.0",
+        "currency": "USD",
+        "checked_at": "2026-12-20",
+        "source": "https://dev.meta.ai/docs/pricing-rate-limits"
+    },
     "muse-ember-1.0": {
         "status": "partial",
         "currency": "USD",
@@ -12749,6 +12757,75 @@
         "region": "global",
         "unpriced_reason": "固定上游目录列出此型号，未提供该精确 ID 的价格",
         "source": "https://github.com/router-for-me/CLIProxyAPI/commit/c1842be2111065160ea7768ffb9a3f71b17b890d"
+    },
+    "gpt-6.3-astra": {
+        "prompt": 8.0,
+        "completion": 40.0,
+        "cache_read": 0.4,
+        "cache_write_30m": 10.0,
+        "cache_write_12h": 20.0,
+        "source": "https://developers.openai.com/api/docs/pricing",
+        "checked_at": "2026-12-13",
+        "currency": "USD",
+        "region": "global",
+        "service_tier": "standard",
+        "status": "partial",
+        "limitations": [
+            "USD / 1M tokens，OpenAI API 公开参考价",
+            "输入超过 272,000 tokens 时，整次请求按长上下文费率计价",
+            "API Fast 和 Batch 分别使用同档 Standard 的 2 倍和 0.5 倍",
+            "Codex Fast 的公开常规用量倍率为 2 倍；用量估算与订阅实际扣费分别记录"
+        ],
+        "conditional_rates": [
+            {
+                "id": "long-context",
+                "min_input_tokens": 272001,
+                "source": "https://developers.openai.com/api/docs/pricing",
+                "prompt": 16.0,
+                "completion": 60.0,
+                "cache_read": 0.8,
+                "cache_write_30m": 20.0,
+                "cache_write_12h": 40.0
+            }
+        ],
+        "speed_rates": [
+            {
+                "speed": "fast",
+                "provider": "openai",
+                "multiplier": 2,
+                "effective_from": "2026-12-12T00:00:00Z",
+                "source": "https://developers.openai.com/api/docs/pricing"
+            },
+            {
+                "speed": "batch",
+                "provider": "openai",
+                "multiplier": 0.5,
+                "effective_from": "2026-12-12T00:00:00Z",
+                "source": "https://developers.openai.com/api/docs/pricing"
+            },
+            {
+                "speed": "fast",
+                "provider": "codex",
+                "multiplier": 2,
+                "effective_from": "2026-12-12T00:00:00Z",
+                "source": "https://learn.chatgpt.com/docs/pricing"
+            }
+        ],
+        "request_scoped": true,
+        "coverage_gaps": [
+            {
+                "dimension": "tools",
+                "reason": "Additional billable operations were not fully reported for this request"
+            },
+            {
+                "dimension": "cache_write_ttl",
+                "reason": "Cache writes were reported without 30-minute or 12-hour retention counts"
+            },
+            {
+                "dimension": "region",
+                "reason": "The actual processing geography required for this model was not reported"
+            }
+        ]
     },
     "gpt-6.2-sol": {
         "prompt": 2.0,
@@ -15215,6 +15292,22 @@
                 "provider": "vertex"
             }
         ]
+    },
+    "gemini-4-neon": {
+        "status": "unpriced",
+        "auto_apply": false,
+        "unpriced_reason": "尚未核实 Gemini 4 Neon 的原厂 API 费率，订阅额度和渠道报价不参与费用估算",
+        "currency": "USD",
+        "checked_at": "2026-12-20",
+        "source": "https://aistudio.google.com/docs/pricing"
+    },
+    "gemini-nano-banana-3": {
+        "status": "unpriced",
+        "auto_apply": false,
+        "unpriced_reason": "尚未核实 Nano Banana 3 的图像输入、输出和分辨率计费条件",
+        "currency": "USD",
+        "checked_at": "2026-12-20",
+        "source": "https://aistudio.google.com/docs/pricing"
     },
     "gemini-nano-banana-2.1": {
         "status": "partial",

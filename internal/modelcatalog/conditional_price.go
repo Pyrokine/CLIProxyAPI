@@ -13,7 +13,7 @@ var tokenRateBuckets = []string{
 	"cache_write_30m", "cache_write_12h",
 }
 
-func (r RateOverrides) Rate(bucket string) *float64 {
+func (r rateOverrides) Rate(bucket string) *float64 {
 	switch bucket {
 	case "prompt":
 		return r.Prompt
@@ -36,7 +36,7 @@ func (r RateOverrides) Rate(bucket string) *float64 {
 	}
 }
 
-func (r RateOverrides) clone() RateOverrides {
+func (r rateOverrides) clone() rateOverrides {
 	r.Prompt = cloneFloat64(r.Prompt)
 	r.Completion = cloneFloat64(r.Completion)
 	r.CacheRead = cloneFloat64(r.CacheRead)
@@ -49,7 +49,7 @@ func (r RateOverrides) clone() RateOverrides {
 }
 
 func (r ConditionalRate) clone() ConditionalRate {
-	r.RateOverrides = r.RateOverrides.clone()
+	r.rateOverrides = r.rateOverrides.clone()
 	r.Multiplier = cloneFloat64(r.Multiplier)
 	if r.MinInputTokens != nil {
 		value := *r.MinInputTokens
@@ -88,7 +88,7 @@ func (r ConditionalRate) Specificity() int {
 	return value
 }
 
-func validateRateOverrides(r RateOverrides) error {
+func validateRateOverrides(r rateOverrides) error {
 	for _, bucket := range tokenRateBuckets {
 		if rate := r.Rate(bucket); rate != nil && (math.IsNaN(*rate) || math.IsInf(*rate, 0) || *rate < 0) {
 			return fmt.Errorf("invalid %s price", bucket)
@@ -118,7 +118,7 @@ func validateConditionalRates(rules []ConditionalRate) error {
 		) {
 			return fmt.Errorf("conditional_rates[%d]: invalid speed", index)
 		}
-		if err := validateRateOverrides(rule.RateOverrides); err != nil {
+		if err := validateRateOverrides(rule.rateOverrides); err != nil {
 			return fmt.Errorf("conditional_rates[%d]: %w", index, err)
 		}
 		from, hasFrom := parsePriceBoundary(rule.EffectiveFrom, false)
@@ -199,7 +199,7 @@ func (p Price) validateConditionalPricing() error {
 			return fmt.Errorf("modality_rates[%d]: duplicate modality", index)
 		}
 		modalities[rule.Modality] = struct{}{}
-		if err := validateRateOverrides(rule.RateOverrides); err != nil {
+		if err := validateRateOverrides(rule.rateOverrides); err != nil {
 			return fmt.Errorf("modality_rates[%d]: %w", index, err)
 		}
 	}

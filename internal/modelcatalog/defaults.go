@@ -33,6 +33,7 @@ var defaultChannels = []defaultChannel{
 	{Channel: "gemini-cli", Provider: "Gemini"},
 	{Channel: "aistudio", Provider: "Gemini"},
 	{Channel: "antigravity", Provider: "Gemini"},
+	{Channel: "google-ultra", Provider: "Gemini"},
 	{Channel: "qwen", Provider: "Qwen"},
 	{Channel: "kimi", Provider: "Kimi"},
 	{Channel: "xai", Provider: "Grok"},

@@ -73,6 +73,35 @@ func TestConditionalPublishedBoundaryAmounts(t *testing.T) {
 	}
 }
 
+func TestGPT63AstraPublishedAPIPrices(t *testing.T) {
+	pricing := defaultConditionalSnapshot()
+	for _, tt := range []struct {
+		name, speed, tier string
+		uncached, micro   int64
+	}{
+		{"short Standard", "standard", "default", 165000, 1510000},
+		{"long Standard", "standard", "default", 165001, 3000016},
+		{"short Fast", "fast", "priority", 165000, 3020000},
+		{"long Fast", "fast", "priority", 165001, 6000032},
+		{"short Batch", "batch", "batch", 165000, 755000},
+		{"long Batch", "batch", "batch", 165001, 1500008},
+	} {
+		t.Run(
+			tt.name, func(t *testing.T) {
+				detail := conditionalPricingDetail(
+					"gpt-6.3-astra", "openai", tt.uncached, 100000, 0, 0, 3000, 4000, 1000,
+				)
+				detail.Timestamp = time.Date(2026, 12, 13, 0, 0, 0, 0, time.UTC)
+				detail.ResponseSpeed, detail.ResponseServiceTier = tt.speed, tt.tier
+				cost, _, err := buildPricingReceipt(&detail, pricing, detail.Timestamp)
+				if err != nil || cost.Micro != tt.micro || cost.Status != costStatusComplete {
+					t.Fatalf("cost=%+v err=%v, want %d complete", cost, err, tt.micro)
+				}
+			},
+		)
+	}
+}
+
 func TestConditionalFourCacheTTLsAndUnknownRetention(t *testing.T) {
 	pricing := defaultConditionalSnapshot()
 	detail := conditionalPricingDetail("gpt-6.2-sol", "openai", 3000, 2000, 0, 0, 3000, 4000, 1000)

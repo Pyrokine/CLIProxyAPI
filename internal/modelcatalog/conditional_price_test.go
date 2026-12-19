@@ -12,6 +12,9 @@ import (
 func TestPriceJSONPreservesUnknownAndPublishedZeroRates(t *testing.T) {
 	for _, raw := range []string{
 		`{"prompt":1,"request_scoped":true}`, `{"prompt":0,"completion":0,"cache_read":0,"request_scoped":true}`,
+		`{"prompt":1,"completion":2,"request_scoped":true,` +
+			`"conditional_rates":[{"min_input_tokens":20,"prompt":0,"cache_write_30m":1.5}],` +
+			`"modality_rates":[{"modality":"image","completion":0}]}`,
 	} {
 		var price Price
 		if err := json.Unmarshal([]byte(raw), &price); err != nil {

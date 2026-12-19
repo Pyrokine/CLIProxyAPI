@@ -66,8 +66,8 @@ type SpeedRate struct {
 	Source         string             `json:"source,omitempty"`
 }
 
-// RateOverrides preserves the difference between an unknown rate and a published zero.
-type RateOverrides struct {
+// rateOverrides preserves the difference between an unknown rate and a published zero.
+type rateOverrides struct {
 	Prompt        *float64 `json:"prompt,omitempty"`
 	Completion    *float64 `json:"completion,omitempty"`
 	CacheRead     *float64 `json:"cache_read,omitempty"`
@@ -90,12 +90,12 @@ type ConditionalRate struct {
 	Multiplier      *float64 `json:"multiplier,omitempty"`
 	UnpricedBuckets []string `json:"unpriced_buckets,omitempty"`
 	Source          string   `json:"source,omitempty"`
-	RateOverrides
+	rateOverrides
 }
 
 type ModalityRate struct {
 	Modality string `json:"modality"`
-	RateOverrides
+	rateOverrides
 }
 
 type ChargeRate struct {
@@ -446,13 +446,13 @@ func oauthAliasChannelsForModel(provider, channel string) []string {
 	provider = strings.ToLower(strings.TrimSpace(provider))
 	channel = strings.ToLower(strings.TrimSpace(channel))
 	if channel == "gemini" || (provider == "gemini" && channel == "google") {
-		return []string{"gemini-cli", "vertex", "aistudio", "antigravity"}
+		return []string{"gemini-cli", "vertex", "aistudio", "antigravity", "google-ultra"}
 	}
 	if channel != "" && channel != "other" {
 		return []string{channel}
 	}
 	if provider == "gemini" {
-		return []string{"gemini-cli", "vertex", "aistudio", "antigravity"}
+		return []string{"gemini-cli", "vertex", "aistudio", "antigravity", "google-ultra"}
 	}
 	return nil
 }

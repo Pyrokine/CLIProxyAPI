@@ -153,7 +153,7 @@ func (p Price) Clone() Price {
 	}
 	p.ModalityRates = slices.Clone(p.ModalityRates)
 	for index := range p.ModalityRates {
-		p.ModalityRates[index].RateOverrides = p.ModalityRates[index].RateOverrides.clone()
+		p.ModalityRates[index].rateOverrides = p.ModalityRates[index].rateOverrides.clone()
 	}
 	p.ChargeRates = slices.Clone(p.ChargeRates)
 	p.CoverageGaps = slices.Clone(p.CoverageGaps)

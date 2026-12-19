@@ -21,7 +21,7 @@ func inferProvider(channel, name string) string {
 		return "Claude"
 	case "codex", "openai", "openai-compatibility":
 		return "GPT"
-	case "gemini", "vertex", "gemini-cli", "aistudio", "antigravity", "google":
+	case "gemini", "vertex", "gemini-cli", "aistudio", "antigravity", "google-ultra", "google":
 		return "Gemini"
 	case "qwen":
 		return "Qwen"
