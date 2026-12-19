@@ -139,6 +139,13 @@ func parseSchedulingWindow(
 	model string,
 	now time.Time,
 ) (quotaWindow, error) {
+	if credType == TypeGoogleUltra {
+		monthly, err := ParseGoogleUltraUsage(data)
+		if err != nil {
+			return quotaWindow{}, err
+		}
+		return quotaWindow{headroom: monthly.RemainingPercentage / 100, resetAt: monthly.ResetTime}, nil
+	}
 	value, errDecode := decodeQuotaJSON(data)
 	if errDecode != nil {
 		return quotaWindow{}, errDecode

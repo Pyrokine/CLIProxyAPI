@@ -35,15 +35,16 @@ var oauthProviders = []oauthProvider{
 
 // oauthTabModel handles OAuth login flows.
 type oauthTabModel struct {
-	client   *Client
-	viewport viewport.Model
-	cursor   int
-	state    oauthState
-	message  string
-	err      error
-	width    int
-	height   int
-	ready    bool
+	client    *Client
+	providers []oauthProvider
+	viewport  viewport.Model
+	cursor    int
+	state     oauthState
+	message   string
+	err       error
+	width     int
+	height    int
+	ready     bool
 
 	// Remote browser / device-code mode
 	authURL       string // auth URL to display
@@ -121,8 +122,30 @@ func newOAuthTabModel(client *Client) oauthTabModel {
 	ti.Prompt = "  回调 URL: "
 	return oauthTabModel{
 		client:        client,
+		providers:     oauthProviders,
 		callbackInput: ti,
 	}
+}
+
+func (m *oauthTabModel) setProviders(cfg map[string]any) {
+	if cfg == nil {
+		return
+	}
+	settings, _ := cfg["google-ultra"].(map[string]any)
+	enabled, _ := settings["configured"].(bool)
+	if enabled == (len(m.providers) > len(oauthProviders)) {
+		return
+	}
+	m.providers = oauthProviders
+	if enabled {
+		m.providers = append(
+			oauthProviders[:len(oauthProviders):len(oauthProviders)], oauthProvider{
+				name: "Google AI Ultra", key: "google-ultra", apiPath: "google-ultra-auth-url",
+			},
+		)
+	}
+	m.cursor = min(m.cursor, len(m.providers)-1)
+	m.viewport.SetContent(m.renderContent())
 }
 
 func (m *oauthTabModel) init() tea.Cmd {
@@ -320,14 +343,14 @@ func (m *oauthTabModel) update(msg tea.Msg) (oauthTabModel, tea.Cmd) {
 			}
 			return *m, nil
 		case "down", "j":
-			if m.cursor < len(oauthProviders)-1 {
+			if m.cursor < len(m.providers)-1 {
 				m.cursor++
 				m.viewport.SetContent(m.renderContent())
 			}
 			return *m, nil
 		case "enter":
-			if m.cursor >= 0 && m.cursor < len(oauthProviders) {
-				provider := oauthProviders[m.cursor]
+			if m.cursor >= 0 && m.cursor < len(m.providers) {
+				provider := m.providers[m.cursor]
 				m.pollGeneration++
 				m.state = oauthPending
 				m.message = warningStyle.Render(fmt.Sprintf(t("oauth_initiating"), provider.name))
@@ -626,7 +649,7 @@ func (m *oauthTabModel) renderContent() string {
 	sb.WriteString(helpStyle.Render(t("oauth_select")))
 	sb.WriteString("\n\n")
 
-	for i, p := range oauthProviders {
+	for i, p := range m.providers {
 		isSelected := i == m.cursor
 		prefix := "  "
 		if isSelected {

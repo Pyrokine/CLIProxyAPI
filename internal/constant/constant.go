@@ -25,6 +25,9 @@ const (
 	// Antigravity represents the Antigravity response format identifier.
 	Antigravity = "antigravity"
 
+	// GoogleUltra identifies the Google AI Ultra per-user quota provider.
+	GoogleUltra = "google-ultra"
+
 	// Interactions represents the Google Interactions API format identifier.
 	Interactions = "interactions"
 )

@@ -153,6 +153,7 @@ func (a *app) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		a.authError = ""
 		a.authenticated = true
+		a.oauth.setProviders(msg.cfg)
 		a.logsEnabled = a.standalone || isLogsEnabledFromConfig(msg.cfg)
 		a.refreshTabs()
 		a.initialized = [7]bool{}
@@ -259,12 +260,14 @@ func (a *app) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	}
 
 	// 异步结果始终交给所属标签，保留切换标签期间完成的请求
-	switch msg.(type) {
+	switch data := msg.(type) {
 	case dashboardDataMsg:
+		a.oauth.setProviders(data.config)
 		var cmd tea.Cmd
 		a.dashboard, cmd = a.dashboard.update(msg)
 		return a, cmd
 	case configDataMsg:
+		a.oauth.setProviders(data.config)
 		var cmd tea.Cmd
 		a.config, cmd = a.config.update(msg)
 		return a, cmd

@@ -141,6 +141,7 @@ func main() {
 		"Override OAuth callback port (defaults to provider-specific port)",
 	)
 	flag.BoolVar(&lf.antigravityLogin, "antigravity-login", false, "Login to Antigravity using OAuth")
+	flag.BoolVar(&lf.googleUltraLogin, "google-ultra-login", false, "Login to Google AI Ultra using OAuth")
 	flag.BoolVar(&lf.kimiLogin, "kimi-login", false, "Login to Kimi.com using OAuth")
 	flag.BoolVar(&lf.kimiAILogin, "kimi-ai-login", false, "Login to Kimi.ai using OAuth")
 	flag.BoolVar(&lf.metaLogin, "meta-login", false, "Login to Meta using OAuth device code flow")

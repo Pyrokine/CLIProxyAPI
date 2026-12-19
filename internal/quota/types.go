@@ -16,6 +16,7 @@ const (
 	TypeCodex       CredentialType = "codex"
 	TypeGeminiCli   CredentialType = "gemini-cli"
 	TypeAntigravity CredentialType = "antigravity"
+	TypeGoogleUltra CredentialType = "google-ultra"
 	TypeKimi        CredentialType = "kimi"
 	TypeXAI         CredentialType = "xai"
 	TypeDevin       CredentialType = "devin"

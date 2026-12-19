@@ -22,6 +22,7 @@ type loginFlags struct {
 	iflowLogin         bool
 	iflowCookie        bool
 	antigravityLogin   bool
+	googleUltraLogin   bool
 	kimiLogin          bool
 	kimiAILogin        bool
 	metaLogin          bool
@@ -51,7 +52,7 @@ func (f *loginFlags) supportsLoginProxy() bool {
 	switch {
 	case f.vertexImport != "", f.login:
 		return false
-	case f.antigravityLogin, f.codexLogin, f.codexDeviceLogin, f.claudeLogin:
+	case f.antigravityLogin, f.googleUltraLogin, f.codexLogin, f.codexDeviceLogin, f.claudeLogin:
 		return true
 	case f.qwenLogin, f.iflowLogin, f.iflowCookie:
 		return false
@@ -63,7 +64,7 @@ func (f *loginFlags) supportsLoginProxy() bool {
 // isLoginMode returns true when any login-related flag is set.
 func (f *loginFlags) isLoginMode() bool {
 	return f.vertexImport != "" ||
-		f.login || f.codexLogin || f.codexDeviceLogin || f.claudeLogin ||
+		f.login || f.googleUltraLogin || f.codexLogin || f.codexDeviceLogin || f.claudeLogin ||
 		f.qwenLogin || f.iflowLogin || f.iflowCookie || f.antigravityLogin || f.kimiLogin || f.kimiAILogin ||
 		f.metaLogin || f.xaiLogin || f.devinLogin || f.copilotLogin
 }
@@ -88,6 +89,8 @@ func runLoginMode(cfg *config.Config, flags *loginFlags) bool {
 		cmd.DoLogin(cfg, flags.projectID, options)
 	case flags.antigravityLogin:
 		cmd.DoAntigravityLogin(cfg, options)
+	case flags.googleUltraLogin:
+		cmd.DoGoogleUltraLogin(cfg, options)
 	case flags.codexLogin:
 		cmd.DoCodexLogin(cfg, options)
 	case flags.codexDeviceLogin:

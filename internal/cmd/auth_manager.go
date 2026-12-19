@@ -14,6 +14,7 @@ func newAuthManager() *sdkAuth.Manager {
 	manager := sdkAuth.NewManager(
 		store,
 		sdkAuth.NewGeminiAuthenticator(),
+		sdkAuth.NewGoogleUltraAuthenticator(),
 		sdkAuth.NewCodexAuthenticator(),
 		sdkAuth.NewClaudeAuthenticator(),
 		sdkAuth.NewQwenAuthenticator(),
