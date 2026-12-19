@@ -12,6 +12,7 @@ import (
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/clienterror"
 	internallogging "github.com/Pyrokine/CLIProxyAPI/v6/internal/logging"
 	coresession "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/session"
+	"github.com/Pyrokine/CLIProxyAPI/v6/sdk/pluginapi"
 	"github.com/google/uuid"
 	log "github.com/sirupsen/logrus"
 )
@@ -425,6 +426,17 @@ func prepareRecordForDelivery(ctx context.Context, record Record) Record {
 	} else {
 		record.SelectionID = strings.TrimSpace(record.SelectionID)
 	}
+	if record.Fail.StateOnly {
+		// Late feedback describes a credential outcome, not a new client request.
+		record.APIKey, record.Source = "", ""
+		record.ResponseHeaders = nil
+		record.Detail, record.BillingMetadata = Detail{}, nil
+		record.Generate, record.Failed = new(false), true
+		if record.ExecutionID == "" {
+			record.ExecutionID = ExecutionIDFromContext(ctx)
+		}
+		return record
+	}
 	record.CacheReadReported = record.CacheReadReported || record.Detail.CacheReadReported
 	if record.Detail.CacheWriteReported == nil {
 		record.Detail.CacheWriteReported = record.CacheWriteReported
@@ -487,6 +499,12 @@ func cloneRecord(record Record) Record {
 	record.Detail.CacheWriteReported = NormalizeCacheWriteReported(record.Detail.CacheWriteReported, 0)
 	record.BillingMetadata = CloneBillingMetadata(record.BillingMetadata)
 	record.Detail.BillingMetadata = CloneBillingMetadata(record.Detail.BillingMetadata)
+	if record.Detail.Measurements != nil {
+		record.Detail.Measurements = MeasurementsPtr(*record.Detail.Measurements)
+	}
+	if record.Fail.RetryAfter != nil {
+		record.Fail.RetryAfter = new(*record.Fail.RetryAfter)
+	}
 	record.ResponseHeaders = record.ResponseHeaders.Clone()
 	if record.Generate != nil {
 		generate := *record.Generate
@@ -523,9 +541,13 @@ const (
 
 // Failure holds HTTP failure metadata for an upstream request attempt.
 type Failure struct {
-	StatusCode int
-	Body       string
-	Code       string `json:",omitempty"`
+	StatusCode      int
+	Body            string
+	Code            string         `json:",omitempty"`
+	CredentialScope bool           `json:",omitempty"`
+	RetryAfter      *time.Duration `json:",omitempty"`
+	// StateOnly sends a late credential outcome to Home without counting another request.
+	StateOnly bool `json:",omitempty"`
 }
 
 // FailureCodeFromError reports typed failure information independently of the response body.
@@ -548,8 +570,23 @@ func FailureCodeFromError(err error) string {
 	return ""
 }
 
+// Measurement uses the plugin wire format independently of the billing schema.
+type Measurement = pluginapi.UsageMeasurement
+
+func MeasurementsPtr(items []Measurement) *[]Measurement {
+	return pluginapi.UsageMeasurementsPtr(items)
+}
+
+func (d Detail) MeasurementSlice() []Measurement {
+	if d.Measurements == nil {
+		return nil
+	}
+	return pluginapi.CloneUsageMeasurements(*d.Measurements)
+}
+
 // Detail holds the token usage breakdown.
 type Detail struct {
+	Measurements                *[]Measurement `json:",omitempty"`
 	InputTokens                 int64
 	OutputTokens                int64
 	ReasoningTokens             int64
@@ -1037,6 +1074,12 @@ func safeInvoke(plugin Plugin, ctx context.Context, record Record) {
 			log.Errorf("usage: plugin panic recovered: %v", r)
 		}
 	}()
+	if record.Fail.StateOnly {
+		if sink, ok := plugin.(interface{ HandleHomeFeedback(context.Context, Record) }); ok {
+			sink.HandleHomeFeedback(ctx, record)
+		}
+		return
+	}
 	plugin.HandleUsage(ctx, record)
 }
 
@@ -1087,7 +1130,9 @@ func markRequestOutcomeFromRecord(ctx context.Context, record Record) {
 // PublishRecord publishes a record using the manager assigned to ctx, or the
 // default manager when no instance manager is present.
 func PublishRecord(ctx context.Context, record Record) error {
-	markRequestOutcomeFromRecord(ctx, record)
+	if !record.Fail.StateOnly {
+		markRequestOutcomeFromRecord(ctx, record)
+	}
 	manager := ManagerFromContext(ctx)
 	if manager == nil {
 		manager = DefaultManager()

@@ -17,6 +17,66 @@ import (
 	"github.com/google/uuid"
 )
 
+func TestHomeFeedbackSkipsUsageConsumersAndSurvivesRetry(t *testing.T) {
+	queue := NewQueue()
+	queue.SetEnabled(true)
+	queue.SetUsageStatisticsEnabled(false)
+	t.Cleanup(queue.Close)
+	updates, unsubscribe := queue.SubscribeUsage()
+	defer unsubscribe()
+	<-updates
+	manager := coreusage.NewManager(4)
+	defer manager.Stop()
+	manager.RegisterNamed("cliproxy:redis-queue", NewUsagePluginForQueue(queue))
+	manager.Register(pluginFunc(func(context.Context, coreusage.Record) { t.Error("late feedback counted as usage") }))
+	outcome := internallogging.NewRequestOutcomeState()
+	ctx := internallogging.WithRequestOutcomeState(t.Context(), outcome)
+	ctx = internallogging.WithClientRequestMetadata(
+		ctx, internallogging.ClientRequestMetadata{
+			ClientIP: "203.0.113.10", SessionID: "slot:worker", UserAgent: "synthetic",
+		},
+	)
+	retry := time.Second
+	record := coreusage.Record{
+		AuthIndex: "test", SelectionID: "selection", Failed: true, Source: "synthetic", APIKey: "synthetic",
+		ResponseHeaders: http.Header{"X-Upstream-Request-Id": {"synthetic"}},
+		Detail: coreusage.Detail{
+			TotalTokens: 42, BillingMetadata: &coreusage.BillingMetadata{ChargesReported: true},
+			Measurements: coreusage.MeasurementsPtr([]coreusage.Measurement{{Name: "test:units", Value: new(2.5)}}),
+		},
+		Fail: coreusage.Failure{
+			StatusCode: http.StatusTooManyRequests, RetryAfter: &retry, CredentialScope: true, StateOnly: true,
+		},
+	}
+	if err := coreusage.PublishRecord(coreusage.WithManager(ctx, manager), record); err != nil {
+		t.Fatal(err)
+	}
+	retry = 0
+	manager.Stop()
+	if outcome.Snapshot().Failed {
+		t.Fatal("late feedback changed the completed request outcome")
+	}
+	items := queue.PopOldest(2)
+	if len(items) != 1 {
+		t.Fatalf("Home feedback count: %d", len(items))
+	}
+	var got queuedUsageDetail
+	if err := json.Unmarshal(items[0], &got); err != nil {
+		t.Fatal(err)
+	}
+	if !got.Fail.StateOnly || !got.Fail.CredentialScope || got.Fail.RetryAfter == nil ||
+		*got.Fail.RetryAfter != time.Second || got.SelectionID != "selection" || got.Tokens.TotalTokens != 0 ||
+		got.Generate || !got.Failed || got.Source != "" || got.APIKey != "" || got.ExecutionID != "" ||
+		got.ClientIP != "" || got.UserAgent != "" || got.SessionID != "" || len(got.ResponseHeaders) != 0 ||
+		len(got.Measurements) != 0 || got.BillingMetadata != nil {
+		t.Fatalf("unexpected feedback: %s", items[0])
+	}
+	queue.EnqueueForHome(items[0])
+	if len(queue.PopOldest(2)) != 1 || len(updates) != 0 {
+		t.Fatal("local subscription intercepted outbound feedback")
+	}
+}
+
 func TestUsageQueuePluginPayloadIncludesStableFieldsAndSuccess(t *testing.T) {
 	withEnabledQueue(
 		t, func() {

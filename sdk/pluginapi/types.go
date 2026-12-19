@@ -149,8 +149,12 @@ type Capabilities struct {
 	RequestLifecyclePlugin RequestLifecyclePlugin
 	// ResponseInterceptor rewrites successful non-streaming HTTP execution responses before downstream delivery.
 	ResponseInterceptor ResponseInterceptor
+	// Schema 13+: omit OriginalRequest and RequestBody from response callbacks.
+	ResponseInterceptorOmitRequestBodies bool
 	// StreamChunkInterceptor rewrites successful HTTP stream chunks before downstream delivery.
 	StreamChunkInterceptor StreamChunkInterceptor
+	// Schema 13+: omit both request bodies from the initial stream header callback.
+	StreamChunkOmitRequestBodiesOnHeaderInit bool
 	// WebSocketResponseObserver receives sanitized upstream WebSocket response events during execution.
 	WebSocketResponseObserver WebSocketResponseObserver
 	// ThinkingApplier applies validated thinking configuration to provider payloads.
@@ -1019,6 +1023,35 @@ type UsageAttribution struct {
 	Source    string `json:"source,omitempty"`
 }
 
+// UsageMeasurement reports a provider quantity separately from token counts and pricing.
+// Value distinguishes an explicit zero from an absent measurement.
+type UsageMeasurement struct {
+	Name  string   `json:"name"`
+	Value *float64 `json:"value"`
+	Unit  string   `json:"unit,omitempty"`
+}
+
+func CloneUsageMeasurements(items []UsageMeasurement) []UsageMeasurement {
+	if len(items) == 0 {
+		return nil
+	}
+	cloned := make([]UsageMeasurement, len(items))
+	for i, item := range items {
+		if item.Value != nil {
+			item.Value = new(*item.Value)
+		}
+		cloned[i] = item
+	}
+	return cloned
+}
+
+func UsageMeasurementsPtr(items []UsageMeasurement) *[]UsageMeasurement {
+	if len(items) == 0 {
+		return nil
+	}
+	return new(CloneUsageMeasurements(items))
+}
+
 // ExecutorResponse returns a non-streaming executor result.
 type ExecutorResponse struct {
 	// Payload contains the raw response body.
@@ -1026,8 +1059,9 @@ type ExecutorResponse struct {
 	// Headers contains response headers to forward or inspect.
 	Headers http.Header
 	// Metadata is an extension bag for executor-specific response data.
-	Metadata    map[string]any
-	Attribution *UsageAttribution `json:"attribution,omitempty"`
+	Metadata          map[string]any
+	Attribution       *UsageAttribution  `json:"attribution,omitempty"`
+	UsageMeasurements []UsageMeasurement `json:"usage_measurements,omitempty"`
 }
 
 // ExecutorStreamResponse returns a streaming executor result.
@@ -1035,12 +1069,14 @@ type ExecutorStreamResponse struct {
 	// Headers contains response headers available before stream chunks.
 	Headers http.Header
 	// Chunks yields streaming payload chunks until the channel closes.
-	Chunks      <-chan ExecutorStreamChunk
-	Attribution *UsageAttribution `json:"attribution,omitempty"`
+	Chunks            <-chan ExecutorStreamChunk
+	Attribution       *UsageAttribution  `json:"attribution,omitempty"`
+	UsageMeasurements []UsageMeasurement `json:"usage_measurements,omitempty"`
 }
 
 // ExecutorStreamChunk carries one streaming payload chunk or an error.
 type ExecutorStreamChunk struct {
+	UsageMeasurements []UsageMeasurement `json:"usage_measurements,omitempty"`
 	// Payload contains the raw stream chunk bytes.
 	Payload []byte
 	// Err reports a stream error associated with this chunk.
@@ -1256,7 +1292,7 @@ type StreamChunkInterceptRequest struct {
 	RequestHeaders  http.Header
 	ResponseHeaders http.Header
 	// OriginalRequest contains the raw client request body.
-	// It is always retained on header-init. On payload chunks schema 3 and newer omit it.
+	// Header-init includes it unless a schema 13+ plugin opts out. Schema 3+ omits it on payload chunks.
 	OriginalRequest []byte
 	// RequestBody contains the provider request body and follows the same schema rules as OriginalRequest.
 	RequestBody []byte
@@ -1577,6 +1613,7 @@ type UsageFailure struct {
 
 // UsageDetail contains token accounting counters.
 type UsageDetail struct {
+	Measurements *[]UsageMeasurement `json:"measurements,omitempty"`
 	// Cache creation windows and modality counts are omitted when the host lacks a measured value.
 	CacheCreation5mTokens *int64 `json:",omitempty"`
 	CacheCreation1hTokens *int64 `json:",omitempty"`
@@ -1607,6 +1644,13 @@ type UsageDetail struct {
 	TotalTokens int64
 	// ResponseServiceTier records the final tier reported by the upstream response.
 	ResponseServiceTier string
+}
+
+func (d UsageDetail) MeasurementSlice() []UsageMeasurement {
+	if d.Measurements == nil {
+		return nil
+	}
+	return CloneUsageMeasurements(*d.Measurements)
 }
 
 // ErrQuotaUnsupported lets a quota provider explicitly decline an operation so the host may try a declarative probe.

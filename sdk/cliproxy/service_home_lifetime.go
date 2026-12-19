@@ -506,7 +506,7 @@ func (s *Service) runHomeUsageForwarder(ctx context.Context, client *home.Client
 		for index := range items {
 			if errPush := client.LPushUsage(ctx, items[index]); errPush != nil {
 				for retryIndex := index; retryIndex < len(items); retryIndex++ {
-					s.usageQueue.Enqueue(items[retryIndex])
+					s.usageQueue.EnqueueForHome(items[retryIndex])
 				}
 				if !waitForHomeSubscriberRetry(ctx, time.Second) {
 					return

@@ -127,28 +127,33 @@ func (q *Queue) usageStatisticsOn() bool {
 }
 
 func (q *Queue) Enqueue(payload []byte) {
-	if q == nil || !q.Enabled() || len(payload) == 0 {
-		return
+	if q.acceptPayload(payload) && !q.publishToSubscribers(usageOutputChannel, payload) {
+		q.enqueue(payload)
+	}
+}
+
+// EnqueueForHome preserves outbound feedback and retries even with local subscribers.
+func (q *Queue) EnqueueForHome(payload []byte) {
+	if q.acceptPayload(payload) {
+		q.enqueue(payload)
+	}
+}
+
+func (q *Queue) acceptPayload(payload []byte) bool {
+	if !q.Enabled() || len(payload) == 0 {
+		return false
 	}
 	if len(payload) > maxQueueItemBytes {
 		q.dropped.Add(1)
-		return
+		return false
 	}
-	if q.publishToSubscribers(usageOutputChannel, payload) {
-		return
-	}
-	q.enqueue(payload)
+	return true
 }
 
 func (q *Queue) EnqueueError(payload []byte) {
-	if q == nil || !q.Enabled() || len(payload) == 0 {
-		return
+	if q.acceptPayload(payload) {
+		q.publishToSubscribers(errorOutputChannel, payload)
 	}
-	if len(payload) > maxQueueItemBytes {
-		q.dropped.Add(1)
-		return
-	}
-	q.publishToSubscribers(errorOutputChannel, payload)
 }
 
 func (q *Queue) PopOldest(count int) [][]byte {

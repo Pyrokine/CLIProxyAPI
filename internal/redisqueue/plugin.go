@@ -12,6 +12,7 @@ import (
 	coresession "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/session"
 	coreusage "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/usage"
 	"github.com/google/uuid"
+	log "github.com/sirupsen/logrus"
 	"github.com/tidwall/gjson"
 )
 
@@ -49,6 +50,10 @@ func cloneThinking(src *coreusage.Thinking) *coreusage.Thinking {
 	return &dst
 }
 
+func (p *usageQueuePlugin) HandleHomeFeedback(ctx context.Context, record coreusage.Record) {
+	p.HandleUsage(ctx, record)
+}
+
 func (p *usageQueuePlugin) HandleUsage(ctx context.Context, record coreusage.Record) {
 	if p == nil {
 		return
@@ -57,7 +62,7 @@ func (p *usageQueuePlugin) HandleUsage(ctx context.Context, record coreusage.Rec
 	if queue == nil {
 		queue = defaultQueue
 	}
-	if !queue.Enabled() || !queue.usageStatisticsOn() {
+	if !queue.Enabled() || (!record.Fail.StateOnly && !queue.usageStatisticsOn()) {
 		return
 	}
 
@@ -82,7 +87,10 @@ func (p *usageQueuePlugin) HandleUsage(ctx context.Context, record coreusage.Rec
 	if authType == "" {
 		authType = "unknown"
 	}
-	apiKey := util.HideAPIKey(strings.TrimSpace(record.APIKey))
+	var apiKey string
+	if !record.Fail.StateOnly {
+		apiKey = util.HideAPIKey(strings.TrimSpace(record.APIKey))
+	}
 	requestID := strings.TrimSpace(internallogging.GetRequestID(ctx))
 	traceID := strings.TrimSpace(record.RequestID)
 	if traceID == "" {
@@ -92,7 +100,7 @@ func (p *usageQueuePlugin) HandleUsage(ctx context.Context, record coreusage.Rec
 	if executionID == "" {
 		executionID = coreusage.ExecutionIDFromContext(ctx)
 	}
-	if executionID == "" {
+	if executionID == "" && !record.Fail.StateOnly {
 		executionID = uuid.NewString()
 	}
 	reasoningEffort := strings.TrimSpace(record.ReasoningEffort)
@@ -126,7 +134,10 @@ func (p *usageQueuePlugin) HandleUsage(ctx context.Context, record coreusage.Rec
 		CacheCreationTokens:    usageDetail.CacheCreationTokens,
 		TotalTokens:            usageDetail.TotalTokens,
 	}
-	clientMetadata := internallogging.GetClientRequestMetadata(ctx)
+	var clientMetadata internallogging.ClientRequestMetadata
+	if !record.Fail.StateOnly {
+		clientMetadata = internallogging.GetClientRequestMetadata(ctx)
+	}
 	sessionID := strings.TrimSpace(record.SessionID)
 	parentSessionID := strings.TrimSpace(record.ParentSessionID)
 	if sessionID == "" {
@@ -207,15 +218,22 @@ func (p *usageQueuePlugin) HandleUsage(ctx context.Context, record coreusage.Rec
 			ResponseProvider:     strings.TrimSpace(record.ResponseProvider),
 			EffectiveServiceTier: responseServiceTier,
 			BillingMetadata:      coreusage.CloneBillingMetadata(usageDetail.BillingMetadata),
+			Measurements:         usageDetail.MeasurementSlice(),
 		},
 	)
 	if err != nil {
+		log.WithError(err).Warn("redisqueue: failed to encode usage")
+		return
+	}
+	if record.Fail.StateOnly {
+		queue.EnqueueForHome(payload)
 		return
 	}
 	queue.Enqueue(payload)
 }
 
 type queuedUsageDetail struct {
+	Measurements []coreusage.Measurement `json:"measurements,omitempty"`
 	requestDetail
 	AccountingVersion    int                        `json:"accounting_version"`
 	TokenBreakdown       coreusage.TokenBreakdown   `json:"token_breakdown"`
@@ -281,15 +299,21 @@ type tokenStats struct {
 }
 
 type failDetail struct {
-	StatusCode int    `json:"status_code"`
-	Body       string `json:"body"`
-	Code       string `json:"code,omitempty"`
+	StatusCode      int            `json:"status_code"`
+	Body            string         `json:"body"`
+	Code            string         `json:"code,omitempty"`
+	CredentialScope bool           `json:"credential_scope,omitempty"`
+	RetryAfter      *time.Duration `json:"retry_after_ns,omitempty"`
+	StateOnly       bool           `json:"state_only,omitempty"`
 }
 
 func resolveFail(ctx context.Context, record coreusage.Record, failed bool) failDetail {
 	fail := failDetail{
-		StatusCode: record.Fail.StatusCode,
-		Body:       record.Fail.Body,
+		StatusCode:      record.Fail.StatusCode,
+		Body:            record.Fail.Body,
+		CredentialScope: record.Fail.CredentialScope,
+		RetryAfter:      record.Fail.RetryAfter,
+		StateOnly:       record.Fail.StateOnly,
 	}
 	if !failed {
 		return failDetail{StatusCode: 200}

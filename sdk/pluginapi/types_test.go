@@ -568,9 +568,12 @@ func TestSchedulerPickResponseAcceptsLegacyAndSnakeCase(t *testing.T) {
 }
 
 func TestSchedulerRejectDetailsJSON(t *testing.T) {
+	const rejectBody = `{ "error": {"code":"quota","resets_at":9007199254740993} }`
 	for _, raw := range []string{
-		`{"Handled":true,"Reject":true,"RejectHTTPStatus":429,"RejectRetryAfterSeconds":17,"RejectBody": { "error": {"code":"quota","resets_at":9007199254740993} }}`,
-		`{"handled":true,"reject":true,"reject_http_status":429,"reject_retry_after_seconds":17,"reject_body": { "error": {"code":"quota","resets_at":9007199254740993} }}`,
+		`{"Handled":true,"Reject":true,"RejectHTTPStatus":429,"RejectRetryAfterSeconds":17,` +
+			`"RejectBody": ` + rejectBody + `}`,
+		`{"handled":true,"reject":true,"reject_http_status":429,"reject_retry_after_seconds":17,` +
+			`"reject_body": ` + rejectBody + `}`,
 	} {
 		var response SchedulerPickResponse
 		if err := json.Unmarshal([]byte(raw), &response); err != nil {
@@ -591,12 +594,12 @@ func TestSchedulerRejectDetailsJSON(t *testing.T) {
 		if err := json.Unmarshal([]byte(`{}`), &decoded); err != nil || !reflect.DeepEqual(response, decoded) {
 			t.Fatalf("omitted details = %#v, %v", decoded, err)
 		}
-		for _, clear := range []string{
+		for _, resetPayload := range []string{
 			`{"RejectHTTPStatus":0,"RejectRetryAfterSeconds":0,"RejectBody":null}`,
 			`{"reject_http_status":null,"reject_retry_after_seconds":null,"reject_body":[]}`,
 		} {
 			decoded = response
-			if err := json.Unmarshal([]byte(clear), &decoded); err != nil || decoded.RejectHTTPStatus != 0 ||
+			if err := json.Unmarshal([]byte(resetPayload), &decoded); err != nil || decoded.RejectHTTPStatus != 0 ||
 				decoded.RejectRetryAfterSeconds != 0 || decoded.RejectBody != nil || !decoded.Reject {
 				t.Fatalf("cleared details = %#v, %v", decoded, err)
 			}
