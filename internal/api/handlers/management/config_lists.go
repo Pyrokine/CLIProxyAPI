@@ -1019,20 +1019,21 @@ func (h *Handler) PatchVertexCompatKey(c *gin.Context) {
 		h, c, vertexCompatKeyResource, func(entry *config.VertexCompatKey, raw json.RawMessage) error {
 			var p struct {
 				configCredentialOverridesPatch
-				APIKey              *string                          `json:"api-key"`
-				Priority            *int                             `json:"priority"`
-				Weight              json.RawMessage                  `json:"weight"`
-				Prefix              *string                          `json:"prefix"`
-				BaseURL             *string                          `json:"base-url"`
-				ClearBaseURL        bool                             `json:"clear-base-url"`
-				ProxyURL            *string                          `json:"proxy-url"`
-				Headers             *map[string]string               `json:"headers"`
-				Models              *[]config.VertexCompatModel      `json:"models"`
-				ExcludedModels      *[]string                        `json:"excluded-models"`
-				Interactions        json.RawMessage                  `json:"interactions"`
-				OpenAPI             json.RawMessage                  `json:"openapi"`
-				OpenAPILocation     *string                          `json:"openapi-location"`
-				RequestScopedErrors *[]config.RequestScopedErrorRule `json:"request-scoped-errors"`
+				APIKey                      *string                          `json:"api-key"`
+				Priority                    *int                             `json:"priority"`
+				Weight                      json.RawMessage                  `json:"weight"`
+				Prefix                      *string                          `json:"prefix"`
+				BaseURL                     *string                          `json:"base-url"`
+				ClearBaseURL                bool                             `json:"clear-base-url"`
+				ProxyURL                    *string                          `json:"proxy-url"`
+				Headers                     *map[string]string               `json:"headers"`
+				StreamFunctionCallArguments *bool                            `json:"stream-function-call-arguments"`
+				Models                      *[]config.VertexCompatModel      `json:"models"`
+				ExcludedModels              *[]string                        `json:"excluded-models"`
+				Interactions                json.RawMessage                  `json:"interactions"`
+				OpenAPI                     json.RawMessage                  `json:"openapi"`
+				OpenAPILocation             *string                          `json:"openapi-location"`
+				RequestScopedErrors         *[]config.RequestScopedErrorRule `json:"request-scoped-errors"`
 			}
 			if err := json.Unmarshal(raw, &p); err != nil {
 				return err
@@ -1066,6 +1067,9 @@ func (h *Handler) PatchVertexCompatKey(c *gin.Context) {
 			setHeaders(p.Headers, &entry.Headers)
 			if p.Models != nil {
 				entry.Models = append([]config.VertexCompatModel(nil), *p.Models...)
+			}
+			if p.StreamFunctionCallArguments != nil {
+				entry.StreamFunctionCallArguments = *p.StreamFunctionCallArguments
 			}
 			if len(p.Interactions) > 0 {
 				var value *bool
@@ -1516,10 +1520,22 @@ func patchCodexKey(entry *config.CodexKey, raw json.RawMessage) error {
 		return err
 	}
 	var patch struct {
-		DisableCodexCloaking json.RawMessage `json:"disable-codex-cloaking"`
+		HTTPToWebsockets       *bool           `json:"http-to-websockets"`
+		DisableImageGeneration json.RawMessage `json:"disable-image-generation"`
+		DisableCodexCloaking   json.RawMessage `json:"disable-codex-cloaking"`
 	}
 	if err := json.Unmarshal(raw, &patch); err != nil {
 		return err
+	}
+	if patch.HTTPToWebsockets != nil {
+		entry.HTTPToWebsockets = *patch.HTTPToWebsockets
+	}
+	if len(patch.DisableImageGeneration) > 0 {
+		var mode *config.DisableImageGenerationMode
+		if err := json.Unmarshal(patch.DisableImageGeneration, &mode); err != nil {
+			return fmt.Errorf("invalid disable-image-generation mode")
+		}
+		entry.DisableImageGeneration = mode
 	}
 	if len(patch.DisableCodexCloaking) > 0 {
 		var value *bool
@@ -1627,6 +1643,8 @@ func codexKeyRouteEqual(left, right *config.CodexKey) bool {
 		left.Priority == right.Priority &&
 		reflect.DeepEqual(left.Weight, right.Weight) &&
 		left.Prefix == right.Prefix &&
+		left.HTTPToWebsockets == right.HTTPToWebsockets &&
+		reflect.DeepEqual(left.DisableImageGeneration, right.DisableImageGeneration) &&
 		left.Websockets == right.Websockets &&
 		left.AlphaSearch == right.AlphaSearch &&
 		left.ProxyURL == right.ProxyURL &&

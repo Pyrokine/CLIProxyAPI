@@ -420,6 +420,12 @@ func (s *ConfigSynthesizer) synthesizeCodexStyleKeys(
 		}
 		idParts = appendCredentialOverrideIdentity(idParts, coolingIdentity, entry.RequestRetry)
 		if provider == "codex" {
+			if entry.HTTPToWebsockets {
+				idParts = append(idParts, "http-to-websockets=true")
+			}
+			if entry.DisableImageGeneration != nil {
+				idParts = append(idParts, "disable-image-generation="+entry.DisableImageGeneration.String())
+			}
 			if entry.AlphaSearch {
 				idParts = append(idParts, "alpha-search=true")
 			}
@@ -451,6 +457,12 @@ func (s *ConfigSynthesizer) synthesizeCodexStyleKeys(
 			attrs["websockets"] = "true"
 		}
 		if provider == "codex" {
+			if entry.HTTPToWebsockets {
+				attrs["http_to_websockets"] = "true"
+			}
+			if entry.DisableImageGeneration != nil {
+				attrs["disable_image_generation"] = entry.DisableImageGeneration.String()
+			}
 			if entry.AlphaSearch {
 				attrs[coreauth.AttributeCodexAlphaSearch] = "true"
 			}
@@ -672,6 +684,9 @@ func (s *ConfigSynthesizer) synthesizeVertexCompat(ctx *SynthesisContext) ([]*co
 				return nil, fmt.Errorf("encode Vertex model OpenAPI rules: %w", err)
 			}
 			attrs["vertex_model_openapi"] = string(encoded)
+		}
+		if compat.StreamFunctionCallArguments {
+			attrs["stream_function_call_arguments"] = "true"
 		}
 		if compat.Interactions != nil && *compat.Interactions {
 			attrs["interactions"] = "true"

@@ -65,6 +65,16 @@ func TestConfigStreamKeepsBOMAndAliases(t *testing.T) {
 	}
 }
 
+func TestManagementSecretMayMatchSchemaField(t *testing.T) {
+	for _, field := range []string{"port", "remote-management", "secret-key", "allow-remote"} {
+		data := []byte("port: 8317\nremote-management:\n  allow-remote: false\n  secret-key: " + field + "\n")
+		if _, cfg, err := PrepareRemoteConfig(data, false); err != nil || cfg == nil ||
+			!looksLikeBcrypt(cfg.RemoteManagement.SecretKey) {
+			t.Errorf("schema field %q was treated as a second plaintext value: %v", field, err)
+		}
+	}
+}
+
 func TestPrepareRemoteConfigRejectsRepeatedPlaintextAndTrailingDocuments(t *testing.T) {
 	for _, data := range []string{
 		"remote-management:\n  secret-key: fixture-config-key\n# fixture-config-key\n",

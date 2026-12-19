@@ -170,6 +170,9 @@ type Config struct {
 	// MetaKey defines native Meta Muse API key configurations.
 	MetaKey []MetaKey `yaml:"meta-api-key" json:"meta-api-key"`
 
+	Meta        MetaConfig        `yaml:"meta" json:"meta,omitzero"`
+	GoogleUltra GoogleUltraConfig `yaml:"google-ultra" json:"-"`
+
 	// Antigravity configures provider-wide Antigravity request behavior.
 	Antigravity AntigravityConfig `yaml:"antigravity" json:"antigravity"`
 
@@ -437,8 +440,22 @@ type XAIConfig struct {
 	InjectXSearch bool `yaml:"inject-x-search" json:"inject-x-search"`
 }
 
+type GoogleUltraConfig struct {
+	ClientID      string `yaml:"client-id" json:"-"`
+	ClientSecret  string `yaml:"client-secret" json:"-"`
+	ClientVersion string `yaml:"client-version" json:"client-version,omitempty"`
+}
+
+type MetaConnectionPoolConfig AntigravityConnectionPoolConfig
+
+type MetaConfig struct {
+	ConnectionPool MetaConnectionPoolConfig `yaml:"connection-pool" json:"connection-pool,omitzero"`
+}
+
 // ClaudeConfig configures provider-wide Claude request behavior.
 type ClaudeConfig struct {
+	UpstreamRequestCompression bool `yaml:"upstream-request-compression" json:"upstream-request-compression,omitempty"`
+
 	// CloakCacheTTL sets the lifetime of cache markers created by CPA: empty, 5m, or 1h.
 	CloakCacheTTL string `yaml:"cloak-cache-ttl" json:"cloak-cache-ttl,omitempty"`
 
@@ -675,7 +692,7 @@ type routingConfig struct {
 	// SessionAffinityRebindOn controls rebinding after an unavailable credential: any (default), quota, or never.
 	SessionAffinityRebindOn string `yaml:"session-affinity-rebind-on,omitempty" json:"session-affinity-rebind-on,omitempty"`
 
-	// SessionAffinityRebindOnModels applies the never policy to matching models.
+	// SessionAffinityRebindOnModels prevents rebinding for matching models.
 	SessionAffinityRebindOnModels []string `yaml:"session-affinity-rebind-on-models" json:"session-affinity-rebind-on-models"`
 }
 
@@ -1015,7 +1032,11 @@ type CodexKey struct {
 	BaseURL string `yaml:"base-url" json:"base-url"`
 
 	// Websockets enables the Responses API WebSocket transport for this credential.
-	Websockets bool `yaml:"websockets,omitempty" json:"websockets,omitempty"`
+	Websockets       bool `yaml:"websockets,omitempty" json:"websockets,omitempty"`
+	HTTPToWebsockets bool `yaml:"http-to-websockets,omitempty" json:"http-to-websockets,omitempty"`
+
+	// nil 继承全局设置，显式 false 只为当前凭证启用图像生成
+	DisableImageGeneration *DisableImageGenerationMode `yaml:"disable-image-generation,omitempty" json:"disable-image-generation,omitempty"`
 
 	// AlphaSearch allows this Codex API key to serve the Alpha Search endpoint.
 	AlphaSearch bool `yaml:"alpha-search,omitempty" json:"alpha-search,omitempty"`

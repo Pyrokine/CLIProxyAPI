@@ -184,7 +184,7 @@ func LoadConfigOptional(configFile string, optional bool) (*Config, error) {
 		return nil, fmt.Errorf("failed to read config file: %w", err)
 	}
 
-	data, err := ConfigYAMLParsingBytes(base.Data)
+	data, err := yamlParsingBytes(base.Data)
 	if err != nil {
 		return nil, fmt.Errorf("failed to decode config file: %w", err)
 	}
@@ -265,6 +265,9 @@ func LoadConfigOptional(configFile string, optional bool) (*Config, error) {
 			return &Config{CredentialInFlight: DefaultCredentialInFlightConfig()}, nil
 		}
 		return nil, errValidate
+	}
+	if errOptions := cfg.normalizeProviderOptions(); errOptions != nil {
+		return nil, errOptions
 	}
 	if errValidate := validateMetaKeys(cfg.MetaKey); errValidate != nil {
 		return nil, errValidate

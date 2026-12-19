@@ -15,7 +15,7 @@ func ParseConfigBytes(data []byte) (*Config, error) {
 		return nil, fmt.Errorf("config payload is empty")
 	}
 
-	view, errView := ConfigYAMLParsingBytes(data)
+	view, errView := yamlParsingBytes(data)
 	if errView != nil {
 		return nil, errView
 	}
@@ -55,6 +55,9 @@ func ParseConfigBytes(data []byte) (*Config, error) {
 	}
 	if errValidate := validateXAIKeys(cfg.XAIKey); errValidate != nil {
 		return nil, errValidate
+	}
+	if errOptions := cfg.normalizeProviderOptions(); errOptions != nil {
+		return nil, errOptions
 	}
 	if errValidate := validateMetaKeys(cfg.MetaKey); errValidate != nil {
 		return nil, errValidate

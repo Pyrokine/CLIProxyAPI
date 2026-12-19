@@ -300,6 +300,9 @@ func (b *Builder) Build() (*Service, error) {
 		accessManager = sdkaccess.NewManager()
 	}
 
+	if err := b.cfg.ValidateProviderOptions(); err != nil {
+		return nil, err
+	}
 	configaccess.Register(&b.cfg.SDKConfig)
 	accessManager.SetProviders(sdkaccess.RegisteredProviders())
 	if errValidate := b.cfg.ValidateCredentialWeights(); errValidate != nil {

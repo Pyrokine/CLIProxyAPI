@@ -82,6 +82,8 @@ api-key-rules: {}
 client:
     codex:
         enable-apply-patch: false
+        # Additional product names for Codex-compatible tool handling.
+        # extra-user-agents: ['example-editor']
         # 为同一调用方、会话和 Claude 凭证恢复缺失的搜索结果，仅在当前执行器内存保存
         # ttl 支持持续时间或整数秒，上限 24 小时；limit 上限 1024 条，每条最多 64 KiB
         web-search-result-cache:
@@ -200,6 +202,8 @@ request-retry: 3
 max-retry-credentials: 0
 # Maximum cooldown wait before a retry, in seconds. Omission defaults to 0 (no wait).
 max-retry-interval: 30
+# Client status when every eligible credential is cooling down (400–599, default 429).
+# cooldown-status-code: 429
 # When true, disable cooldown scheduling globally. An omitted per-credential setting inherits this value.
 disable-cooling: false
 # When true, persist runtime cooldown status independently of auth credentials.
@@ -298,8 +302,17 @@ quota-refresh:
     enabled: false
     interval: 600
     max-interval: 1800
+# Google AI Ultra local OAuth. Use your own application with the callback
+# http://127.0.0.1:8787/oauth2callback. Home execution needs only client-version.
+# google-ultra:
+#     client-id: ''
+#     client-secret: ''
+#     client-version: ''
+
 # Claude provider behavior.
 claude:
+    # Gzip large requests to the official endpoint only when compression saves space.
+    upstream-request-compression: false
     # Lifetime of CPA-created cache markers: empty (existing defaults), 5m, or 1h.
     # Per-key cloak.cache-ttl and OAuth cloak_cache_ttl override this value.
     cloak-cache-ttl: ''
@@ -451,6 +464,8 @@ streaming:
 #     disable-cooling: null # Inherit global cooldown scheduling.
 #     base-url: "https://codex.example.invalid" # Required for Codex API keys.
 #     websockets: false # Enable upstream Responses WebSockets explicitly.
+#     http-to-websockets: false # Convert eligible HTTP requests independently of websockets.
+#     disable-image-generation: null # Inherit by default; override with true, false, chat or passthrough.
 #     disable-codex-cloaking: null # Inherit codex.disable-codex-cloaking.
 #     alpha-search: false # optional: allow this key to serve /v1/alpha/search via base-url + /alpha/search
 #     headers:
@@ -530,6 +545,13 @@ streaming:
 #           levels: ["xhigh", "high", "medium", "low"]
 #     excluded-models:
 #       - "grok-3-*"
+
+# Meta HTTP connection reuse: omit enabled for the default transport, or set false for short connections.
+# meta:
+#     connection-pool:
+#         enabled: true
+#         idle-conn-timeout: '60s'
+#         max-idle-conns-per-host: 2
 
 # Meta Muse API keys. DCA OAuth tokens belong in auth files, not this setting.
 # meta-api-key:
@@ -666,6 +688,7 @@ streaming:
 #     request-retry: null # Inherit the global retry count.
 #     disable-cooling: null # Inherit global cooldown scheduling.
 #     interactions: false # Omission also uses the regular Vertex route.
+#     stream-function-call-arguments: false # Stream tool arguments on supported native routes.
 #     openapi: null # true 选 OpenAPI，false 选 Vertex 原生接口，省略时按发布者选择
 #     openapi-location: "" # 使用项目资源路径时，可为 OpenAPI 请求指定区域
 #     request-scoped-errors:
@@ -680,6 +703,7 @@ streaming:
 #       - name: "gemini-2.5-flash"                # upstream model name
 #         alias: "vertex-flash"                   # client-visible alias
 #         display-name: "Vertex Flash"            # optional catalog display name
+#         max-context-length: 1048576             # optional per-model limit
 #         thinking:                                # optional: exact thinking capability for this configured model
 #           levels: ["high", "medium", "low", "none", "auto"]
 #       - name: "gemini-2.5-pro"
@@ -690,7 +714,8 @@ streaming:
 # The Models page stores the catalog, OAuth aliases, and prices in models.json.
 # model-catalog.models is a legacy import path. Keep it unset for a catalog managed in models.json.
 # The OAuth alias YAML below is an import format; it renames model IDs for listing and routing.
-# Supported channels: gemini-cli, vertex, aistudio, antigravity, claude, codex, qwen, iflow, kimi, xai, meta.
+# Supported channels: gemini-cli, google-ultra, vertex, aistudio, antigravity, claude, codex, qwen,
+# iflow, kimi, xai, meta.
 # NOTE: Aliases do not apply to gemini-api-key, codex-api-key, claude-api-key,
 # openai-compatibility and vertex-api-key.
 # You can repeat the same name with different aliases to expose multiple client model names.

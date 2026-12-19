@@ -43,7 +43,7 @@ func TestConfigYAMLStreamEncodingAndRawEdits(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		decoded, err := ConfigYAMLText(written)
+		decoded, err := YAMLText(written)
 		if err != nil || !bytes.HasSuffix(decoded, []byte("...\r\n# archive\r---\r\nport: 8318\r\n")) {
 			t.Fatalf("archive changed: %v", err)
 		}
@@ -125,7 +125,7 @@ func TestConfigYAMLBlockScalarAtEndOfFile(t *testing.T) {
 		}
 		sourceValue := getOrCreateMapValue(sourceDocuments[0].Content[0], "value")
 		restored, err := RewriteConfigYAMLDocuments(
-			redacted, documents, ConfigYAMLScalarSource{
+			redacted, documents, YAMLScalarSource{
 				Data: input, Root: sourceDocuments[0], Nodes: map[*yaml.Node]*yaml.Node{value: sourceValue},
 			},
 		)
@@ -142,7 +142,8 @@ func TestConfigYAMLRoutingMigrationPreservesRawSurroundings(t *testing.T) {
 		"routing: *defaults\r\n",
 		"routing: &local\r\n  claude-code-session-affinity: false\r\n  session-affinity: true\r\n",
 	} {
-		prefix := "# 中文 😀\r\nport: 8317\rdefaults: &defaults {claude-code-session-affinity: false, session-affinity: true}\n"
+		prefix := "# 中文 😀\r\nport: 8317\r" +
+			"defaults: &defaults {claude-code-session-affinity: false, session-affinity: true}\n"
 		suffix := "host: '127.0.0.1'\r...\r\n# archive\r---\r\nport: 8318\r\n"
 		for _, bom := range [][]byte{nil, {0xef, 0xbb, 0xbf}, {0xff, 0xfe}, {0xfe, 0xff}} {
 			input := PreserveConfigYAMLBOM(bom, []byte(prefix+routing+suffix))
@@ -150,7 +151,7 @@ func TestConfigYAMLRoutingMigrationPreservesRawSurroundings(t *testing.T) {
 			if err != nil {
 				t.Fatalf("migrate %q: %v", routing, err)
 			}
-			text, err := ConfigYAMLText(migrated)
+			text, err := YAMLText(migrated)
 			if err != nil || !bytes.HasPrefix(text, []byte(prefix)) || !bytes.HasSuffix(text, []byte(suffix)) {
 				t.Fatalf("migration rewrote unrelated bytes: %v\n%s", err, text)
 			}
@@ -184,13 +185,19 @@ func TestConfigYAMLEmptyCollectionEditsPreserveFollowingFields(t *testing.T) {
 }
 
 func TestAdoptedConfigFieldsRoundTrip(t *testing.T) {
-	body := []byte("claude:\n  cloak-cache-ttl: ' 5M '\nclaude-api-key:\n  - api-key: fixture\n    cloak:\n      cache-ttl: ' 1H '\ndevin:\n  model-level-cooling: true\nrouting:\n  session-affinity-rebind-on-models: ['001', 'gpt-*', '001']\nmodels-catalog-source: /tmp/fixture-models.json\ncodex-models-catalog-source: https://8.8.8.8/codex.json\n")
+	body := []byte("claude:\n  cloak-cache-ttl: ' 5M '\n" +
+		"claude-api-key:\n  - api-key: fixture\n    cloak:\n      cache-ttl: ' 1H '\n" +
+		"devin:\n  model-level-cooling: true\n" +
+		"routing:\n  session-affinity-rebind-on-models: ['001', 'gpt-*', '001']\n" +
+		"models-catalog-source: /tmp/fixture-models.json\n" +
+		"codex-models-catalog-source: https://8.8.8.8/codex.json\n")
 	cfg, err := ParseConfigBytes(body)
 	if err != nil {
 		t.Fatal(err)
 	}
 	cloned, err := Clone(cfg)
-	if err != nil || cloned.Claude.CloakCacheTTL != "5m" || cloned.ClaudeKey[0].Cloak.CacheTTL != "1h" || !cloned.Devin.ModelLevelCooling || len(cloned.Routing.SessionAffinityRebindOnModels) != 3 {
+	if err != nil || cloned.Claude.CloakCacheTTL != "5m" || cloned.ClaudeKey[0].Cloak.CacheTTL != "1h" ||
+		!cloned.Devin.ModelLevelCooling || len(cloned.Routing.SessionAffinityRebindOnModels) != 3 {
 		t.Fatalf("configuration not propagated: %v", err)
 	}
 	path := filepath.Join(t.TempDir(), "fixture.yaml")
@@ -201,7 +208,8 @@ func TestAdoptedConfigFieldsRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 	loaded, err := LoadConfig(path)
-	if err != nil || loaded.Claude.CloakCacheTTL != "5m" || loaded.ClaudeKey[0].Cloak.CacheTTL != "1h" || loaded.ModelsCatalogSource != "/tmp/fixture-models.json" {
+	if err != nil || loaded.Claude.CloakCacheTTL != "5m" || loaded.ClaudeKey[0].Cloak.CacheTTL != "1h" ||
+		loaded.ModelsCatalogSource != "/tmp/fixture-models.json" {
 		t.Fatalf("saved config lost fields: %v", err)
 	}
 	loaded.ModelsCatalogSource, loaded.CodexModelsCatalogSource, loaded.DevinModelsCatalogSource = "", "", ""
@@ -212,7 +220,9 @@ func TestAdoptedConfigFieldsRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 	cleared, err := LoadConfig(path)
-	if err != nil || cleared.ModelsCatalogSource != "" || cleared.CodexModelsCatalogSource != "" || cleared.DevinModelsCatalogSource != "" || cleared.Claude.CloakCacheTTL != "" || len(cleared.Routing.SessionAffinityRebindOnModels) != 0 || cleared.Devin.ModelLevelCooling {
+	if err != nil || cleared.ModelsCatalogSource != "" || cleared.CodexModelsCatalogSource != "" ||
+		cleared.DevinModelsCatalogSource != "" || cleared.Claude.CloakCacheTTL != "" ||
+		len(cleared.Routing.SessionAffinityRebindOnModels) != 0 || cleared.Devin.ModelLevelCooling {
 		t.Fatalf("cleared config fields were restored from old YAML: %v", err)
 	}
 	if cloak := cleared.ClaudeKey[0].Cloak; cloak != nil && cloak.CacheTTL != "" {
@@ -234,7 +244,8 @@ func TestAdoptedConfigFieldsRoundTrip(t *testing.T) {
 		}
 	}
 	defaults, err := ParseConfigBytes([]byte("port: 8317\n"))
-	if err != nil || defaults.Claude.CloakCacheTTL != "" || defaults.Devin.ModelLevelCooling || len(defaults.Routing.SessionAffinityRebindOnModels) != 0 {
+	if err != nil || defaults.Claude.CloakCacheTTL != "" || defaults.Devin.ModelLevelCooling ||
+		len(defaults.Routing.SessionAffinityRebindOnModels) != 0 {
 		t.Fatalf("defaults changed: %v", err)
 	}
 }

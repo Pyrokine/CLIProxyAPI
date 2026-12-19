@@ -166,7 +166,7 @@ func mergeNodePreserve(dst, src *yaml.Node, includeDefaults bool, path ...[]stri
 			pruneMissingMapKeys(dst, src)
 		}
 		if depth := credentialPoolYAMLPath(currentPath); len(currentPath) == 2 && currentPath[0] == "api-key-rules" ||
-			depth > 0 && depth == len(currentPath) {
+			depth > 0 && depth == len(currentPath) || slices.Equal(currentPath, []string{"meta", "connection-pool"}) {
 			return pruneMissingConfigMapKeys(dst, src, currentPath)
 		}
 	case yaml.SequenceNode:
@@ -805,8 +805,9 @@ func isKnownDefaultValue(path []string, node *yaml.Node) bool {
 		return false
 	}
 
-	// Antigravity connection-pool pointer fields preserve explicit false and zero values.
-	if len(path) == 1 && path[0] == "antigravity" && node != nil && node.Kind == yaml.MappingNode {
+	// 两种连接池都区分缺省、显式 false 和零值
+	if len(path) == 1 && (path[0] == "antigravity" || path[0] == "meta") && node != nil &&
+		node.Kind == yaml.MappingNode {
 		if poolIndex := findMapKeyIndex(node, "connection-pool"); poolIndex >= 0 &&
 			poolIndex+1 < len(node.Content) {
 			poolNode := node.Content[poolIndex+1]
@@ -818,12 +819,12 @@ func isKnownDefaultValue(path []string, node *yaml.Node) bool {
 			}
 		}
 	}
-	if len(path) == 2 && path[0] == "antigravity" && path[1] == "connection-pool" &&
+	if len(path) == 2 && (path[0] == "antigravity" || path[0] == "meta") && path[1] == "connection-pool" &&
 		node != nil && node.Kind == yaml.MappingNode &&
 		(findMapKeyIndex(node, "enabled") >= 0 || findMapKeyIndex(node, "max-idle-conns-per-host") >= 0) {
 		return false
 	}
-	if len(path) == 3 && path[0] == "antigravity" && path[1] == "connection-pool" &&
+	if len(path) == 3 && (path[0] == "antigravity" || path[0] == "meta") && path[1] == "connection-pool" &&
 		node != nil && node.Kind == yaml.ScalarNode {
 		if (path[2] == "enabled" && node.Tag == "!!bool") ||
 			(path[2] == "max-idle-conns-per-host" && node.Tag == "!!int") {

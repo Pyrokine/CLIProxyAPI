@@ -8,6 +8,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"time"
 
 	log "github.com/sirupsen/logrus"
 )
@@ -272,6 +273,44 @@ func (cfg *Config) SanitizeOpenAICompatibility() {
 	cfg.OpenAICompatibility = out
 }
 
+func (cfg *Config) normalizeProviderOptions() error {
+	google := &cfg.GoogleUltra
+	google.ClientID = strings.TrimSpace(google.ClientID)
+	google.ClientSecret = strings.TrimSpace(google.ClientSecret)
+	google.ClientVersion = strings.TrimSpace(google.ClientVersion)
+	pool := &cfg.Meta.ConnectionPool
+	pool.IdleConnTimeout = strings.TrimSpace(pool.IdleConnTimeout)
+	var products []string
+	for _, raw := range cfg.Client.Codex.ExtraUserAgents {
+		product := strings.TrimSpace(raw)
+		if strings.TrimRight(product, "/") == "" || slices.ContainsFunc(
+			products, func(s string) bool {
+				return strings.EqualFold(s, product)
+			},
+		) {
+			continue
+		}
+		products = append(products, product)
+	}
+	cfg.Client.Codex.ExtraUserAgents = products
+	return cfg.ValidateProviderOptions()
+}
+
+// ValidateProviderOptions checks provider settings before saving or publishing an SDK configuration.
+func (cfg *Config) ValidateProviderOptions() error {
+	for _, c := range cfg.GoogleUltra.ClientVersion {
+		if c < 0x20 || c == 0x7f {
+			return fmt.Errorf("google-ultra.client-version contains a control character")
+		}
+	}
+	if raw := strings.TrimSpace(cfg.Meta.ConnectionPool.IdleConnTimeout); raw != "" {
+		if timeout, err := time.ParseDuration(raw); err != nil || timeout <= 0 {
+			return fmt.Errorf("meta.connection-pool.idle-conn-timeout must be a positive duration")
+		}
+	}
+	return nil
+}
+
 // SanitizeCodexHeaderDefaults trims whitespace from the default Codex headers.
 func (cfg *Config) SanitizeCodexHeaderDefaults() {
 	if cfg == nil {
@@ -330,6 +369,8 @@ func (cfg *Config) SanitizeMetaKeys() {
 		entry.Headers = NormalizeHeaders(entry.Headers)
 		entry.ExcludedModels = NormalizeExcludedModels(entry.ExcludedModels)
 		entry.Websockets = false
+		entry.HTTPToWebsockets = false
+		entry.DisableImageGeneration = nil
 		entry.AlphaSearch = false
 	}
 }
@@ -344,6 +385,8 @@ func (cfg *Config) SanitizeXAIKeys() {
 		e := cfg.XAIKey[i]
 		e.APIKey = strings.TrimSpace(e.APIKey)
 		e.AlphaSearch = false
+		e.HTTPToWebsockets = false
+		e.DisableImageGeneration = nil
 		e.Prefix = NormalizeModelPrefix(e.Prefix)
 		e.BaseURL = strings.TrimSpace(e.BaseURL)
 		e.ProxyURL = strings.TrimSpace(e.ProxyURL)

@@ -49,7 +49,7 @@ func ComputeVertexCompatModelsHash(models []config.VertexCompatModel) string {
 	return computeConfiguredModelsHash(
 		models,
 		func(model config.VertexCompatModel) (string, string, string, int, *registry.ThinkingSupport) {
-			return model.Name, model.Alias, model.DisplayName, 0, model.Thinking
+			return model.Name, model.Alias, model.DisplayName, model.MaxContextLength, model.Thinking
 		},
 	)
 }

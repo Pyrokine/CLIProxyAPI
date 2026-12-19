@@ -278,7 +278,7 @@ func restoreConfigYAMLPlaceholdersWithKey(
 		return nil, err
 	}
 
-	scalarSource := config.ConfigYAMLScalarSource{
+	scalarSource := config.YAMLScalarSource{
 		Data: source, Root: sourceDocument, Nodes: make(map[*yaml.Node]*yaml.Node, len(restoreNodes)),
 	}
 	for node, secret := range restoreNodes {
@@ -411,7 +411,7 @@ func decodeConfigYAMLRedactionStream(data []byte) (*yaml.Node, error) {
 func rewriteConfigYAMLRedactionStream(
 	data []byte,
 	stream *yaml.Node,
-	restored ...config.ConfigYAMLScalarSource,
+	restored ...config.YAMLScalarSource,
 ) ([]byte, error) {
 	documents := make([]*yaml.Node, len(stream.Content))
 	for i, root := range stream.Content {

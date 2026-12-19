@@ -183,7 +183,8 @@ func TestManagementBcryptRecoveryRetryRespectsBanAndBusyVerifier(t *testing.T) {
 							t.Fatal(err)
 						}
 						if rec.Code != http.StatusTooManyRequests || body.RetryAfterSeconds != test.wantSeconds ||
-							rec.Header().Get("Retry-After") != strconv.Itoa(test.wantSeconds) || !body.BannedUntil.Equal(bannedUntil) {
+							rec.Header().Get("Retry-After") != strconv.Itoa(test.wantSeconds) ||
+							!body.BannedUntil.Equal(bannedUntil) {
 							t.Errorf(
 								"retry contract: status=%d header=%s body=%s", rec.Code,
 								rec.Header().Get("Retry-After"), rec.Body.String(),

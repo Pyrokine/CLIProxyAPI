@@ -382,6 +382,46 @@ func TestConfigSynthesizer_ClaudeKeys_SkipsEmptyAndHeaders(t *testing.T) {
 	}
 }
 
+func TestCredentialExecutionOptionsReachRuntime(t *testing.T) {
+	cfg := &config.Config{
+		CodexKey: []config.CodexKey{{APIKey: "sample", BaseURL: "https://example.invalid"}},
+		VertexCompatAPIKey: []config.VertexCompatKey{
+			{
+				APIKey: "sample", BaseURL: "https://example.invalid",
+				Models: []config.VertexCompatModel{{Name: "model"}},
+			},
+		},
+	}
+	synthesize := func() map[string]*coreauth.Auth {
+		t.Helper()
+		entries, err := NewConfigSynthesizer().Synthesize(
+			&SynthesisContext{
+				Config: cfg, IDGenerator: NewStableIDGenerator(), Now: time.Now(),
+			},
+		)
+		if err != nil || len(entries) != 2 {
+			t.Fatalf("synthesis: %d entries, err=%v", len(entries), err)
+		}
+		return map[string]*coreauth.Auth{entries[0].Provider: entries[0], entries[1].Provider: entries[1]}
+	}
+	before := synthesize()
+	cfg.CodexKey[0].HTTPToWebsockets = true
+	cfg.CodexKey[0].DisableImageGeneration = new(config.DisableImageGenerationOff)
+	cfg.VertexCompatAPIKey[0].StreamFunctionCallArguments = true
+	cfg.VertexCompatAPIKey[0].Models[0].MaxContextLength = 72000
+	after := synthesize()
+	codex, vertex := after["codex"], after["vertex"]
+	if before["codex"].ID == codex.ID || codex.Attributes["http_to_websockets"] != "true" ||
+		codex.Attributes["websockets"] != "" || codex.Attributes["disable_image_generation"] != "off" ||
+		before["codex"].Attributes["disable_image_generation"] != "" {
+		t.Fatal("Codex transport and image overrides must be distinct from inherited values")
+	}
+	if vertex.Attributes["stream_function_call_arguments"] != "true" ||
+		vertex.Attributes["models_hash"] == before["vertex"].Attributes["models_hash"] {
+		t.Fatal("Vertex streaming or context change missing from the runtime snapshot")
+	}
+}
+
 func TestConfigSynthesizer_CodexKeys(t *testing.T) {
 	synth := NewConfigSynthesizer()
 	ctx := &SynthesisContext{

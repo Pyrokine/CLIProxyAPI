@@ -13,7 +13,9 @@ import (
 )
 
 func TestManagementYAMLStreamEncodingRedactionAndFullFileETag(t *testing.T) {
-	text := []byte("# 中文 😀\r\nport: 8317\rclaude-api-key:\n  - api-key: 'synthetic-active-secret'\r\n...\r\n# archive\r---\r\nclaude-api-key:\r\n  - api-key: 'synthetic-archived-secret'\r\nport: 8318\r\n")
+	text := []byte("# 中文 😀\r\nport: 8317\rclaude-api-key:\n" +
+		"  - api-key: 'synthetic-active-secret'\r\n...\r\n# archive\r---\r\n" +
+		"claude-api-key:\r\n  - api-key: 'synthetic-archived-secret'\r\nport: 8318\r\n")
 	for _, prefix := range [][]byte{nil, {0xef, 0xbb, 0xbf}, {0xff, 0xfe}, {0xfe, 0xff}} {
 		h := newConfigBasicTestHandler(t, &config.Config{Port: 8317})
 		original := config.PreserveConfigYAMLBOM(prefix, text)
@@ -31,7 +33,7 @@ func TestManagementYAMLStreamEncodingRedactionAndFullFileETag(t *testing.T) {
 			return recorder
 		}
 		current := request(h.GetConfigYAML, http.MethodGet, nil, "")
-		decoded, err := config.ConfigYAMLText(current.Body.Bytes())
+		decoded, err := config.YAMLText(current.Body.Bytes())
 		if current.Code != http.StatusOK || err != nil || bytes.Contains(
 			decoded, []byte("synthetic-active-secret"),
 		) || bytes.Contains(decoded, []byte("synthetic-archived-secret")) {
@@ -55,7 +57,7 @@ func TestManagementYAMLStreamEncodingRedactionAndFullFileETag(t *testing.T) {
 			t.Fatalf("archive-only edit bypassed ETag: %d %s", conflict.Code, conflict.Body)
 		}
 		current = request(h.GetConfigYAML, http.MethodGet, nil, "")
-		decoded, err = config.ConfigYAMLText(current.Body.Bytes())
+		decoded, err = config.YAMLText(current.Body.Bytes())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -88,7 +90,8 @@ func TestConfigYAMLRestoresOriginalScalarSpelling(t *testing.T) {
 		"api-keys:\r\n  - >\r\n    synthetic first\r    synthetic second\r\n",
 		"api-keys:\n  - !!str\n    'synthetic '' multiline\n    key'\r\n",
 		"api-keys:\n  - !<tag:example.invalid,2026:fixture> 'synthetic key'\r\n",
-		"plugins:\r\n  configs:\n    sample:\r      access-token: |+ # retained comment\r\n        synthetic first\r        synthetic second\n\n",
+		"plugins:\r\n  configs:\n    sample:\r      access-token: |+ # retained comment\r\n" +
+			"        synthetic first\r        synthetic second\n\n",
 	} {
 		text := []byte("# 中文 😀\r\nport: 8317\r" + secret)
 		for _, prefix := range [][]byte{nil, {0xef, 0xbb, 0xbf}, {0xff, 0xfe}, {0xfe, 0xff}} {
@@ -97,7 +100,7 @@ func TestConfigYAMLRestoresOriginalScalarSpelling(t *testing.T) {
 			if err != nil {
 				t.Fatalf("redact scalar spelling: %v", err)
 			}
-			view, err := config.ConfigYAMLText(redacted)
+			view, err := config.YAMLText(redacted)
 			if err != nil || bytes.Contains(view, []byte("synthetic")) {
 				t.Fatalf("secret was not redacted: %v", err)
 			}

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"net/http"
 	"sort"
 	"strings"
 	"time"
@@ -254,6 +255,8 @@ func matchAPIKeyModelPattern(pattern string, model string) bool {
 type SDKConfig struct {
 	Client ClientConfig `yaml:"client" json:"client"`
 
+	CooldownStatusCode int `yaml:"cooldown-status-code" json:"cooldown-status-code,omitempty"`
+
 	// ProxyURL is the URL of an optional proxy server to use for outbound requests.
 	ProxyURL string `yaml:"proxy-url" json:"proxy-url"`
 
@@ -312,7 +315,7 @@ type SDKConfig struct {
 	DisableImageGeneration DisableImageGenerationMode `yaml:"disable-image-generation" json:"disable-image-generation"`
 
 	// GPTImage2BaseModel sets the base model for the legacy hosted image_generation tool.
-	// When empty, that path uses gpt-5.4-mini. The direct Images API does not use this setting.
+	// The default model ID is "gpt-5.4-mini". The direct Images API does not use this setting.
 	GPTImage2BaseModel string `yaml:"gpt-image-2-base-model,omitempty" json:"gpt-image-2-base-model,omitempty"`
 
 	// VideoResultAuthCacheTTL controls how long video IDs stay pinned to the credential
@@ -366,6 +369,14 @@ func validateDurationSecondsYAML(root *yaml.Node, path ...string) error {
 	return nil
 }
 
+// EffectiveCooldownStatusCode 只影响所有可用凭证均在冷却的客户端响应
+func (cfg *SDKConfig) EffectiveCooldownStatusCode() int {
+	if cfg != nil && cfg.CooldownStatusCode >= http.StatusBadRequest && cfg.CooldownStatusCode < 600 {
+		return cfg.CooldownStatusCode
+	}
+	return http.StatusTooManyRequests
+}
+
 // ResponseCompressionConfig sets the opt-in encoder and JSON size threshold.
 type ResponseCompressionConfig struct {
 	Enabled  bool `yaml:"enabled" json:"enabled"`
@@ -383,6 +394,8 @@ type ClaudeClientConfig struct {
 }
 
 type CodexClientConfig struct {
+	ExtraUserAgents []string `yaml:"extra-user-agents" json:"extra-user-agents,omitempty"`
+
 	// EnableApplyPatch 仅为实际执行器支持的文本模型声明 freeform apply_patch
 	EnableApplyPatch     bool                            `yaml:"enable-apply-patch" json:"enable-apply-patch"`
 	WebSearchResultCache CodexWebSearchResultCacheConfig `yaml:"web-search-result-cache,omitempty" json:"web-search-result-cache,omitzero"`

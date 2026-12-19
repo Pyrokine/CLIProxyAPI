@@ -87,6 +87,9 @@ func saveConfigPreserveComments(configFile string, cfg *Config, includeDefaults 
 	if err := cfg.ValidateCatalogSources(); err != nil {
 		return "", err
 	}
+	if err := cfg.ValidateProviderOptions(); err != nil {
+		return "", err
+	}
 	if err := cfg.ValidateClaudeCacheTTL(); err != nil {
 		return "", err
 	}

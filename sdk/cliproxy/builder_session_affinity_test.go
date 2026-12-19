@@ -16,6 +16,7 @@ import (
 )
 
 func TestBuilderAppliesInitialSessionAffinitySubagentSetting(t *testing.T) {
+	t.Chdir(t.TempDir())
 	subagentAffinity := false
 	cfg := &config.Config{AuthDir: t.TempDir()}
 	cfg.Routing.Strategy = "round-robin"
@@ -58,6 +59,7 @@ func TestBuilderAppliesInitialSessionAffinitySubagentSetting(t *testing.T) {
 }
 
 func TestSessionAffinityRebindBuilderAndReload(t *testing.T) {
+	t.Chdir(t.TempDir())
 	cfg := &config.Config{AuthDir: t.TempDir()}
 	cfg.Routing.SessionAffinity = true
 	cfg.Routing.SessionAffinityRebindOn = "quota"

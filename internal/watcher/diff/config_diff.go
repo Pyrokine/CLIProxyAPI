@@ -27,6 +27,24 @@ func BuildConfigChangeDetails(oldCfg, newCfg *config.Config) []string {
 			changes = append(changes, field.name+": updated")
 		}
 	}
+	if oldCfg.GoogleUltra != newCfg.GoogleUltra {
+		changes = append(changes, "google-ultra: updated")
+	}
+	if !reflect.DeepEqual(oldCfg.Meta.ConnectionPool, newCfg.Meta.ConnectionPool) {
+		changes = append(changes, "meta.connection-pool: updated")
+	}
+	if oldCfg.CooldownStatusCode != newCfg.CooldownStatusCode {
+		changes = append(
+			changes,
+			fmt.Sprintf("cooldown-status-code: %d -> %d", oldCfg.CooldownStatusCode, newCfg.CooldownStatusCode),
+		)
+	}
+	if !slices.Equal(oldCfg.Client.Codex.ExtraUserAgents, newCfg.Client.Codex.ExtraUserAgents) {
+		changes = append(changes, "client.codex.extra-user-agents: updated")
+	}
+	if oldCfg.Claude.UpstreamRequestCompression != newCfg.Claude.UpstreamRequestCompression {
+		changes = append(changes, "claude.upstream-request-compression: updated")
+	}
 	if oldCfg.Claude.CloakCacheTTL != newCfg.Claude.CloakCacheTTL {
 		changes = append(
 			changes,
@@ -778,6 +796,12 @@ func BuildConfigChangeDetails(oldCfg, newCfg *config.Config) []string {
 			if o.Websockets != n.Websockets {
 				changes = append(changes, fmt.Sprintf("codex[%d].websockets: %t -> %t", i, o.Websockets, n.Websockets))
 			}
+			if o.HTTPToWebsockets != n.HTTPToWebsockets {
+				changes = append(changes, fmt.Sprintf("codex[%d].http-to-websockets: updated", i))
+			}
+			if !reflect.DeepEqual(o.DisableImageGeneration, n.DisableImageGeneration) {
+				changes = append(changes, fmt.Sprintf("codex[%d].disable-image-generation: updated", i))
+			}
 			if o.AlphaSearch != n.AlphaSearch {
 				changes = append(
 					changes, fmt.Sprintf("codex[%d].alpha-search: %t -> %t", i, o.AlphaSearch, n.AlphaSearch),
@@ -1099,6 +1123,9 @@ func BuildConfigChangeDetails(oldCfg, newCfg *config.Config) []string {
 			}
 			if strings.TrimSpace(o.APIKey) != strings.TrimSpace(n.APIKey) {
 				changes = append(changes, fmt.Sprintf("vertex[%d].api-key: updated", i))
+			}
+			if o.StreamFunctionCallArguments != n.StreamFunctionCallArguments {
+				changes = append(changes, fmt.Sprintf("vertex[%d].stream-function-call-arguments: updated", i))
 			}
 			if !reflect.DeepEqual(o.OpenAPI, n.OpenAPI) {
 				changes = append(

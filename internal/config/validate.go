@@ -43,6 +43,10 @@ func ValidateConfig(cfg *Config) []string {
 		}
 	}
 
+	if code := cfg.CooldownStatusCode; code != 0 && code != cfg.EffectiveCooldownStatusCode() {
+		warnings = append(warnings, "cooldown-status-code must be 0 or 400..599; using 429")
+	}
+
 	// Port
 	if cfg.Port < 0 || cfg.Port > 65535 {
 		warnings = append(warnings, fmt.Sprintf("port %d is out of range [0, 65535]", cfg.Port))

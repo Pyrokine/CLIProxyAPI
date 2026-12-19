@@ -109,7 +109,7 @@ func summarizeVertexModels(models []config.VertexCompatModel) modelsSummary {
 		names = append(
 			names, name+"|"+alias+
 				"|display-name="+strings.TrimSpace(model.DisplayName)+
-				fmt.Sprintf("|force-mapping=%t", model.ForceMapping)+
+				fmt.Sprintf("|max-context-length=%d|force-mapping=%t", model.MaxContextLength, model.ForceMapping)+
 				"|openapi="+formatOptionalConfigValue(model.OpenAPI)+thinkingHashSuffix(model.Thinking),
 		)
 	}

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"reflect"
 	"regexp"
 	"slices"
 	"strings"
@@ -55,7 +56,7 @@ func PrepareRemoteConfig(data []byte, optional bool) ([]byte, *Config, error) {
 	if len(data) > MaxRemoteConfigBytes {
 		return nil, nil, errors.New("remote config exceeds 10 MiB")
 	}
-	if !YAMLWritableEncoding(data) {
+	if !validYAMLUTF8(data) {
 		return nil, nil, errors.New("remote config must use UTF-8 without NUL bytes")
 	}
 	if bytes.Contains(data, []byte(RedactedConfigValuePrefix)) || bytes.Contains(
@@ -140,20 +141,41 @@ func containsRedactedRemoteConfigNode(node *yaml.Node) bool {
 func CheckManagementSecretCopies(document, secret *yaml.Node) error {
 	if secret.Kind == yaml.ScalarNode && secret.Tag == "!!str" && secret.Value != "" &&
 		!looksLikeBcrypt(secret.Value) &&
-		containsRemoteConfigSecret(document, secret, secret.Value) {
+		containsRemoteConfigSecret(document, secret, secret.Value, reflect.TypeFor[Config]()) {
 		return ErrRepeatedManagementSecret
 	}
 	return nil
 }
 
-func containsRemoteConfigSecret(node, secret *yaml.Node, plain string) bool {
-	if (node != secret && node.Value == plain) || (len(plain) >= 6 &&
-		strings.Contains(node.HeadComment+node.LineComment+node.FootComment+node.Anchor, plain)) ||
-		(node != secret && len(plain) >= 6 && strings.Contains(node.Value, plain)) {
+func containsRemoteConfigSecret(node, secret *yaml.Node, plain string, typ reflect.Type) bool {
+	if len(plain) >= 6 && strings.Contains(node.HeadComment+node.LineComment+node.FootComment+node.Anchor, plain) {
 		return true
 	}
+	if node != secret && (node.Value == plain || len(plain) >= 6 && strings.Contains(node.Value, plain)) {
+		return true
+	}
+	for typ != nil && (typ.Kind() == reflect.Pointer || typ.Kind() == reflect.Slice || typ.Kind() == reflect.Array) {
+		typ = typ.Elem()
+	}
+	if node.Kind == yaml.MappingNode {
+		for i := 0; i+1 < len(node.Content); i += 2 {
+			key, value := node.Content[i], node.Content[i+1]
+			field := configYAMLFieldType(typ, key.Value)
+			// 只排除结构体声明的固定键名，动态键、注释和锚点仍检查明文副本
+			if field != nil && typ.Kind() == reflect.Struct && key.Kind == yaml.ScalarNode {
+				copyKey := *key
+				copyKey.Value = ""
+				key = &copyKey
+			}
+			if containsRemoteConfigSecret(key, secret, plain, nil) ||
+				containsRemoteConfigSecret(value, secret, plain, field) {
+				return true
+			}
+		}
+		return false
+	}
 	for _, child := range node.Content {
-		if containsRemoteConfigSecret(child, secret, plain) {
+		if containsRemoteConfigSecret(child, secret, plain, typ) {
 			return true
 		}
 	}

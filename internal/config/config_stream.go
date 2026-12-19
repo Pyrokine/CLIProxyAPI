@@ -16,8 +16,8 @@ import (
 
 const configUTF8BOM = "\xef\xbb\xbf"
 
-// ConfigYAMLText decodes supported YAML encodings without changing line endings.
-func ConfigYAMLText(data []byte) ([]byte, error) {
+// YAMLText decodes supported YAML encodings without changing line endings.
+func YAMLText(data []byte) ([]byte, error) {
 	if bytes.HasPrefix(data, []byte{0xff, 0xfe}) || bytes.HasPrefix(data, []byte{0xfe, 0xff}) {
 		if len(data)%2 != 0 {
 			return nil, errors.New("config YAML has an incomplete UTF-16 code unit")
@@ -51,15 +51,15 @@ func ConfigYAMLText(data []byte) ([]byte, error) {
 		return []byte(text.String()), nil
 	}
 	data = bytes.TrimPrefix(data, []byte(configUTF8BOM))
-	if !utf8.Valid(data) || bytes.IndexByte(data, 0) >= 0 {
+	if !validYAMLUTF8(data) {
 		return nil, errors.New("config YAML requires UTF-8 or BOM-marked UTF-16 without NUL characters")
 	}
 	return data, nil
 }
 
-// ConfigYAMLParsingBytes normalizes line endings only in the parser's view.
-func ConfigYAMLParsingBytes(data []byte) ([]byte, error) {
-	text, err := ConfigYAMLText(data)
+// yamlParsingBytes normalizes line endings only in the parser's view.
+func yamlParsingBytes(data []byte) ([]byte, error) {
+	text, err := YAMLText(data)
 	if err != nil {
 		return nil, err
 	}
@@ -67,7 +67,7 @@ func ConfigYAMLParsingBytes(data []byte) ([]byte, error) {
 	return bytes.ReplaceAll(text, []byte("\r"), []byte("\n")), nil
 }
 
-func YAMLWritableEncoding(data []byte) bool {
+func validYAMLUTF8(data []byte) bool {
 	return utf8.Valid(data) && bytes.IndexByte(data, 0) < 0
 }
 
@@ -95,7 +95,7 @@ func PreserveConfigYAMLBOM(original, encoded []byte) []byte {
 
 // DecodeConfigYAMLDocuments validates the complete stream and returns its document nodes.
 func DecodeConfigYAMLDocuments(data []byte) ([]*yaml.Node, error) {
-	view, err := ConfigYAMLParsingBytes(data)
+	view, err := yamlParsingBytes(data)
 	if err != nil {
 		return nil, err
 	}
@@ -130,8 +130,8 @@ type configYAMLEdit struct {
 	text       string
 }
 
-// ConfigYAMLScalarSource provides original tokens for destination-to-source scalar nodes.
-type ConfigYAMLScalarSource struct {
+// YAMLScalarSource provides original tokens for destination-to-source scalar nodes.
+type YAMLScalarSource struct {
 	Data  []byte
 	Root  *yaml.Node
 	Nodes map[*yaml.Node]*yaml.Node
@@ -143,7 +143,7 @@ type configYAMLScalarToken struct {
 }
 
 // RewriteConfigYAMLDocuments changes scalar tokens in place and re-encodes structural edits.
-func RewriteConfigYAMLDocuments(original []byte, changed []*yaml.Node, restored ...ConfigYAMLScalarSource) (
+func RewriteConfigYAMLDocuments(original []byte, changed []*yaml.Node, restored ...YAMLScalarSource) (
 	[]byte,
 	error,
 ) {
@@ -151,7 +151,7 @@ func RewriteConfigYAMLDocuments(original []byte, changed []*yaml.Node, restored 
 	if err != nil || len(changed) > len(before) {
 		return nil, fmt.Errorf("decode config YAML for editing: %w", err)
 	}
-	raw, err := ConfigYAMLText(original)
+	raw, err := YAMLText(original)
 	if err != nil {
 		return nil, err
 	}
@@ -230,8 +230,8 @@ func RewriteConfigYAMLDocuments(original []byte, changed []*yaml.Node, restored 
 	return encoded, nil
 }
 
-func configYAMLSourceTokens(source ConfigYAMLScalarSource) (map[*yaml.Node]configYAMLScalarToken, error) {
-	data, err := ConfigYAMLText(source.Data)
+func configYAMLSourceTokens(source YAMLScalarSource) (map[*yaml.Node]configYAMLScalarToken, error) {
+	data, err := YAMLText(source.Data)
 	if err != nil {
 		return nil, err
 	}
@@ -333,12 +333,11 @@ func configYAMLNodeEnd(text string, starts []int, node *yaml.Node, indent int) i
 		line := text[offset:end]
 		trimmed := strings.TrimLeft(line, " ")
 		spaces := len(line) - len(trimmed)
-		sequenceEntry := strings.HasPrefix(
-			trimmed, "-",
-		) && (len(trimmed) == 1 || trimmed[1] == ' ' || trimmed[1] == '\t')
-		if strings.TrimSpace(line) != "" && (spaces < boundaryIndent || node.Kind == yaml.SequenceNode && spaces == boundaryIndent && !sequenceEntry && !strings.HasPrefix(
-			trimmed, "#",
-		)) {
+		sequenceEntry := strings.HasPrefix(trimmed, "-") &&
+			(len(trimmed) == 1 || trimmed[1] == ' ' || trimmed[1] == '\t')
+		endOfSequence := node.Kind == yaml.SequenceNode && spaces == boundaryIndent &&
+			!sequenceEntry && !strings.HasPrefix(trimmed, "#")
+		if strings.TrimSpace(line) != "" && (spaces < boundaryIndent || endOfSequence) {
 			return offset
 		}
 	}
@@ -396,7 +395,8 @@ func configYAMLCollectionEdit(
 		padding = indent + 2
 	}
 	rendered = strings.ReplaceAll(rendered, "\n", "\n"+strings.Repeat(" ", padding))
-	if len(value.Content) == 0 && before.Style&yaml.FlowStyle == 0 && before.Anchor == "" && before.Style&yaml.TaggedStyle == 0 && before.Line > 1 {
+	if len(value.Content) == 0 && before.Style&(yaml.FlowStyle|yaml.TaggedStyle) == 0 &&
+		before.Anchor == "" && before.Line > 1 {
 		headerStart := starts[before.Line-2]
 		header := strings.TrimRight(text[headerStart:starts[before.Line-1]], " \t\r\n")
 		if strings.HasSuffix(header, ":") {
@@ -425,7 +425,8 @@ func configYAMLNodesEqual(a, b *yaml.Node) bool {
 	if a == nil || b == nil {
 		return a == b
 	}
-	if a.Kind != b.Kind || a.Tag != b.Tag || a.Value != b.Value || a.Anchor != b.Anchor || len(a.Content) != len(b.Content) {
+	if a.Kind != b.Kind || a.Tag != b.Tag || a.Value != b.Value || a.Anchor != b.Anchor ||
+		len(a.Content) != len(b.Content) {
 		return false
 	}
 	for i := range a.Content {
@@ -465,7 +466,8 @@ func configYAMLTokenEdits(
 				for offset+spaces < len(rendered) && rendered[offset+spaces] == ' ' {
 					spaces++
 				}
-				if spaces >= token.indent && offset+spaces < len(rendered) && rendered[offset+spaces] != '\r' && rendered[offset+spaces] != '\n' {
+				if spaces >= token.indent && offset+spaces < len(rendered) &&
+					rendered[offset+spaces] != '\r' && rendered[offset+spaces] != '\n' {
 					rendered = rendered[:offset] + strings.Repeat(" ", indent) + rendered[offset+token.indent:]
 				}
 			}
