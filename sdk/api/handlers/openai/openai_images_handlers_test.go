@@ -28,6 +28,7 @@ import (
 )
 
 type imageCaptureExecutor struct {
+	authID       string
 	sourceFormat string
 	requestPath  string
 	serviceTier  string
@@ -86,6 +87,8 @@ func (s *testImageArtifactStore) PutBytes(
 		ext = ".webp"
 	case "image/gif":
 		ext = ".gif"
+	case "image/svg+xml":
+		ext = ".svg"
 	default:
 		return handlers.ImageArtifactRecord{}, errors.New("unsupported test image MIME")
 	}
@@ -143,10 +146,11 @@ func (e *imageCaptureExecutor) Identifier() string { return "test-openai-compat"
 
 func (e *imageCaptureExecutor) Execute(
 	_ context.Context,
-	_ *coreauth.Auth,
+	auth *coreauth.Auth,
 	req coreexecutor.Request,
 	opts coreexecutor.Options,
 ) (coreexecutor.Response, error) {
+	e.authID = auth.ID
 	e.sourceFormat = opts.SourceFormat.String()
 	e.model = req.Model
 	e.payload = append([]byte(nil), req.Payload...)
@@ -189,6 +193,17 @@ func (e *imageCaptureExecutor) HttpRequest(
 	*http.Request,
 ) (*http.Response, error) {
 	return nil, errors.New("not implemented")
+}
+
+func registerImageTestAuth(t *testing.T, manager *coreauth.Manager, auth *coreauth.Auth, model *registry.ModelInfo) {
+	t.Helper()
+	if _, err := manager.Register(coreauth.WithSkipPersist(t.Context()), auth); err != nil {
+		t.Fatal(err)
+	}
+	models := registry.GetGlobalRegistry()
+	models.RegisterClient(auth.ID, auth.Provider, []*registry.ModelInfo{model})
+	t.Cleanup(func() { models.UnregisterClient(auth.ID) })
+	manager.RefreshSchedulerEntry(auth.ID)
 }
 
 func newImageCaptureTestHandler(t *testing.T, authID, model string) (*APIHandler, *imageCaptureExecutor) {
@@ -1200,6 +1215,23 @@ func TestForwardRawImageStreamRequiresTerminalEvent(t *testing.T) {
 	}
 	if !strings.Contains(recorder.Body.String(), "event: error") {
 		t.Fatalf("response missing error event: %s", recorder.Body.String())
+	}
+}
+
+func TestInitialImageStreamErrorUsesClientCooldownStatus(t *testing.T) {
+	h, c, recorder := newImageStreamTestHandler(t)
+	h.UpdateClients(&sdkconfig.SDKConfig{CooldownStatusCode: 529})
+	c.Writer.WriteHeaderNow()
+	msg := &handlers.ErrorMessage{
+		StatusCode: http.StatusTooManyRequests,
+		Error:      coreauth.NewModelCooldownError("image", "codex", 0),
+	}
+	if err := h.writeInitialStreamError(c, c.Writer, msg); err != nil {
+		t.Fatal(err)
+	}
+	if recorder.Code != http.StatusOK || msg.StatusCode != http.StatusTooManyRequests ||
+		!strings.Contains(recorder.Body.String(), `"code":"internal_server_error"`) {
+		t.Fatalf("unexpected committed image response: %d %s", recorder.Code, recorder.Body)
 	}
 }
 

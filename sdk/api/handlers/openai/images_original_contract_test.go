@@ -69,7 +69,7 @@ func audit68OriginalAssertUnsupportedImagesModelResponse(
 			"g") +
 			"e-2.5-flare-2026-09-08, gpt-image-2.5-sunburst, gpt-image-2.5-sunburst" +
 			"-2026-09-08, grok-imagine-image, grok-imagine-image-2.0, grok-imagine-" +
-			"image-quality, or a configured openai-compatibility image model.")
+			"image-quality, a Gemini image model, or a configured openai-compatibility image model.")
 	if message != expectedMessage {
 		t.Fatalf("error message = %q, want %q", message, expectedMessage)
 	}
