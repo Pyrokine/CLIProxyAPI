@@ -64,8 +64,12 @@ func TestGeminiUsageAccumulatesAcrossChunks(t *testing.T) {
 
 func TestGeminiUsageTypedSnakeAliases(t *testing.T) {
 	var usage GeminiUsage
-	usage.Update(gjson.Parse(`{"promptTokenCount":null,"prompt_token_count":3,"candidatesTokenCount":false,"candidates_token_count":2,"thoughts_token_count":1,"total_token_count":6,"cachedContentTokenCount":0,"cached_content_token_count":2}`))
-	if usage.PromptTokens != 3 || usage.CandidateTokens != 2 || usage.ThoughtTokens != 1 || usage.TotalTokens != 6 || !usage.HasCachedTokens || usage.CachedTokens != 0 {
+	usage.Update(gjson.Parse(`{"promptTokenCount":null,"prompt_token_count":3,` +
+		`"candidatesTokenCount":false,"candidates_token_count":2,` +
+		`"thoughts_token_count":1,"total_token_count":6,` +
+		`"cachedContentTokenCount":0,"cached_content_token_count":2}`))
+	if usage.PromptTokens != 3 || usage.CandidateTokens != 2 || usage.ThoughtTokens != 1 ||
+		usage.TotalTokens != 6 || !usage.HasCachedTokens || usage.CachedTokens != 0 {
 		t.Fatalf("usage aliases: %#v", usage)
 	}
 	usage.Update(gjson.Parse(`{"candidatesTokenCount":"wrong","candidates_token_count":4}`))

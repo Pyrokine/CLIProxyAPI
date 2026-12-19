@@ -535,20 +535,18 @@ func repairSchemaNode(node map[string]any, options jsonSchemaCleanOptions, neste
 		modified = normalizeProtoSchemaNode(clone)
 	}
 
-	if required, ok := clone["required"].([]any); ok && len(required) > 1 {
-		if names := extractStringArray(required); len(names) == len(required) {
-			seen := make(map[string]struct{}, len(names))
-			unique := names[:0]
-			for _, name := range names {
-				if _, exists := seen[name]; !exists {
-					seen[name] = struct{}{}
-					unique = append(unique, name)
-				}
+	if required, ok := clone["required"].([]any); ok {
+		seen := make(map[string]bool, len(required))
+		names := make([]string, 0, len(required))
+		for _, item := range required {
+			if name, ok := item.(string); ok && !seen[name] {
+				seen[name] = true
+				names = append(names, name)
 			}
-			if len(unique) < len(required) {
-				clone["required"] = unique
-				modified = true
-			}
+		}
+		if len(names) != len(required) {
+			clone["required"] = names
+			modified = true
 		}
 	}
 
@@ -1118,7 +1116,7 @@ func mergeObjectUnions(jsonStr string, flattenAll bool) string {
 				continue
 			}
 			for _, branch := range branches {
-				if branch.Get("type").String() == "null" {
+				if schemaNullOnly(branch.Get("type")) {
 					hasNull = true
 				}
 				properties := branch.Get("properties")
@@ -1264,14 +1262,14 @@ func flattenAnyOfOneOf(jsonStr string, options jsonSchemaCleanOptions) string {
 			}
 			hasNull, nonNullCount, nonNullIndex := false, 0, -1
 			for index, item := range items {
-				if item.Get("type").String() == "null" {
+				if schemaNullOnly(item.Get("type")) {
 					hasNull = true
 				} else {
 					nonNullCount++
 					nonNullIndex = index
 				}
 			}
-			if !flattenAll && (len(items) != 2 || !hasNull || nonNullCount != 1 ||
+			if !flattenAll && (key == "oneOf" && len(items) != 2 || !hasNull || nonNullCount != 1 ||
 				items[nonNullIndex].Get("type").Type != gjson.String || items[nonNullIndex].Get("nullable").Bool()) {
 				if projectOneOf {
 					jsonStr = setRawAt(jsonStr, joinPath(parentPath, "anyOf"), arr.Raw)
@@ -1302,31 +1300,71 @@ func flattenAnyOfOneOf(jsonStr string, options jsonSchemaCleanOptions) string {
 	return jsonStr
 }
 
+func schemaNullOnly(kind gjson.Result) bool {
+	if kind.IsArray() {
+		if kind.Get("#").Int() == 0 {
+			return false
+		}
+		for _, item := range kind.Array() {
+			if item.Str != "null" {
+				return false
+			}
+		}
+		return true
+	}
+	return kind.Str == "null"
+}
+
 func selectBest(items []gjson.Result) (bestIdx int, types []string) {
 	bestScore := -1
 	for i, item := range items {
-		t := item.Get("type").String()
-		score := 0
-
-		switch {
-		case t == "object" || item.Get("properties").Exists():
-			score, t = 3, orDefault(t, "object")
-		case t == "array" || item.Get("items").Exists():
-			score, t = 2, orDefault(t, "array")
-		case t != "" && t != "null":
-			score = 1
-		default:
-			t = orDefault(t, "null")
+		var kinds []string
+		for _, kind := range item.Get("type").Array() {
+			if kind.Str != "" {
+				kinds = append(kinds, kind.Str)
+			}
 		}
-
-		if t != "" {
-			types = append(types, t)
+		if len(kinds) == 0 {
+			switch {
+			case item.Get("properties").IsObject():
+				kinds = []string{"object"}
+			case item.Get("items").Exists():
+				kinds = []string{"array"}
+			default:
+				kinds = []string{"null"}
+			}
+		}
+		types = mergeStringSlices(types, kinds)
+		projected := projectedSchemaType(kinds, item)
+		score := 1
+		switch projected {
+		case "object":
+			score = 3
+		case "array":
+			score = 2
+		case "null":
+			score = 0
 		}
 		if score > bestScore {
 			bestScore, bestIdx = score, i
 		}
 	}
 	return
+}
+
+func projectedSchemaType(kinds []string, node gjson.Result) string {
+	if slices.Contains(kinds, "array") && (node.Get("items").Exists() || node.Get("prefixItems").Exists()) {
+		return "array"
+	}
+	if slices.Contains(kinds, "object") && node.Get("properties").IsObject() {
+		return "object"
+	}
+	for _, kind := range kinds {
+		if kind != "null" {
+			return kind
+		}
+	}
+	return "null"
 }
 
 func flattenTypeArrays(jsonStr string) string {
@@ -1351,14 +1389,9 @@ func flattenTypeArrays(jsonStr string) string {
 		}
 
 		parentPath := trimSuffix(p, ".type")
-		firstType := "string"
-		if len(nonNullTypes) > 0 {
-			parent := schemaAt(jsonStr, parentPath)
-			if contains(nonNullTypes, "array") && (parent.Get("items").Exists() || parent.Get("prefixItems").Exists()) {
-				firstType = "array"
-			} else {
-				firstType = nonNullTypes[0]
-			}
+		firstType := projectedSchemaType(nonNullTypes, schemaAt(jsonStr, parentPath))
+		if !hasNull && len(nonNullTypes) == 0 {
+			firstType = "string"
 		}
 
 		updated, _ := sjson.SetBytes([]byte(jsonStr), p, firstType)
@@ -1453,7 +1486,7 @@ func cleanupRequiredFields(jsonStr string) string {
 		var valid []string
 		for _, r := range req.Array() {
 			key := r.String()
-			if props.Get(escapeGJSONPathKey(key)).Exists() {
+			if r.Type == gjson.String && props.Get(escapeGJSONPathKey(key)).Exists() && !slices.Contains(valid, key) {
 				valid = append(valid, key)
 			}
 		}
@@ -1673,17 +1706,6 @@ func getStrings(jsonStr, path string) []string {
 		}
 	}
 	return result
-}
-
-func contains(slice []string, item string) bool {
-	return slices.Contains(slice, item)
-}
-
-func orDefault(val, def string) string {
-	if val == "" {
-		return def
-	}
-	return val
 }
 
 func escapeGJSONPathKey(key string) string {

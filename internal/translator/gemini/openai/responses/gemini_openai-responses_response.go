@@ -51,6 +51,7 @@ type geminiToResponsesState struct {
 	Completed              bool
 	PendingTerminal        *geminiResponsesTerminal
 	CandidateFinishReasons map[int]string
+	ExpectedCandidates     int64
 
 	// message aggregation
 	MsgOpened    bool
@@ -547,6 +548,11 @@ func ConvertGeminiResponseToOpenAIResponses(
 	root = unwrapGeminiResponseRoot(root)
 	if st.CandidateFinishReasons == nil {
 		st.CandidateFinishReasons = make(map[int]string)
+		st.ExpectedCandidates = translatorcommon.GeminiField(
+			gjson.ParseBytes(requestRawJSON), func(v gjson.Result) bool { return v.Type == gjson.Number },
+			"generationConfig.candidateCount", "request.generationConfig.candidateCount",
+			"generation_config.candidate_count", "request.generation_config.candidate_count",
+		).Int()
 	}
 	for position, candidate := range root.Get("candidates").Array() {
 		index := position
@@ -1240,7 +1246,8 @@ func ConvertGeminiResponseToOpenAIResponses(
 					explicitIndex := translatorcommon.GeminiField(
 						part, func(value gjson.Result) bool { return value.Type == gjson.Number }, "partIndex", "index",
 					)
-					if explicitIndex.Type == gjson.Number && explicitIndex.Int() >= 0 && explicitIndex.Float() == float64(explicitIndex.Int()) {
+					if explicitIndex.Type == gjson.Number && explicitIndex.Int() >= 0 &&
+						explicitIndex.Float() == float64(explicitIndex.Int()) {
 						st.CurrentPartIndex = int(explicitIndex.Int())
 					} else if st.HasSeenPart && (key.Int() > 0 || partKind != st.CurrentPartKind ||
 						partKind == "function" || (partKind == "text" && !st.TextPartRunActive)) {
@@ -1511,7 +1518,24 @@ func ConvertGeminiResponseToOpenAIResponses(
 		raw, _ := sjson.SetRawBytes([]byte(root.Raw), "candidates", translatorcommon.JoinRawArray(candidates))
 		terminalRoot = gjson.ParseBytes(raw)
 	}
+	if st.ExpectedCandidates > 1 && len(st.Images) > 0 {
+		if primary := st.CandidateFinishReasons[0]; primary != "" {
+			raw, _ := sjson.SetBytes([]byte(root.Raw), "candidates", []map[string]string{{"finishReason": primary}})
+			terminalRoot = gjson.ParseBytes(raw)
+		}
+	}
 	terminal, terminalReady := geminiResponsesTerminalFromRoot(terminalRoot, streamDone)
+	if st.ExpectedCandidates > 1 && len(st.Images) > 0 && !streamDone && terminal.status != "failed" {
+		finished := int64(0)
+		for _, reason := range st.CandidateFinishReasons {
+			if reason != "" {
+				finished++
+			}
+		}
+		if finished < st.ExpectedCandidates {
+			return out
+		}
+	}
 	if st.PendingTerminal != nil && (streamDone || completeUsage) {
 		if _, failed := geminiResponsesProviderError(root); !failed {
 			terminal, terminalReady = *st.PendingTerminal, true
@@ -1853,9 +1877,11 @@ func ConvertGeminiResponseToOpenAIResponsesNonStream(
 		parts.ForEach(
 			func(key, p gjson.Result) bool {
 				partIndex := int(key.Int())
-				if explicitIndex := translatorcommon.GeminiField(
+				explicitIndex := translatorcommon.GeminiField(
 					p, func(value gjson.Result) bool { return value.Type == gjson.Number }, "partIndex", "index",
-				); explicitIndex.Type == gjson.Number && explicitIndex.Int() >= 0 && explicitIndex.Float() == float64(explicitIndex.Int()) {
+				)
+				if explicitIndex.Type == gjson.Number && explicitIndex.Int() >= 0 &&
+					explicitIndex.Float() == float64(explicitIndex.Int()) {
 					partIndex = int(explicitIndex.Int())
 				}
 				signature := strings.TrimSpace(p.Get("thoughtSignature").String())

@@ -1,6 +1,7 @@
 package util
 
 import (
+	"slices"
 	"strings"
 
 	claudemodels "github.com/Pyrokine/CLIProxyAPI/v6/internal/client/claude/models"
@@ -35,10 +36,8 @@ func IsClaudeModel(model string) bool {
 		return true
 	}
 	parts := strings.Split(lower, "/")
-	for _, namespace := range parts[:len(parts)-1] {
-		if namespace == "anthropic" {
-			return true
-		}
+	if slices.Contains(parts[:len(parts)-1], "anthropic") {
+		return true
 	}
 	name := parts[len(parts)-1]
 	for _, prefix := range []string{"fable-", "opus-", "sonnet-", "haiku-"} {

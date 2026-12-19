@@ -25,7 +25,10 @@ func TestGeminiInteractionsResponseIdentityAndStatus(t *testing.T) {
 			t.Run(
 				tc.reason+tc.status+fmt.Sprint(wrapped), func(t *testing.T) {
 					body := fmt.Sprintf(
-						`{"response_id":"upstream-owned","candidates":[{"content":{"parts":%s}},{"finish_reason":%q}],"usageMetadata":null,"usage_metadata":{"prompt_token_count":3,"candidates_token_count":2,"total_token_count":5}}`,
+						`{"response_id":"upstream-owned",`+
+							`"candidates":[{"content":{"parts":%s}},{"finish_reason":%q}],`+
+							`"usageMetadata":null,"usage_metadata":{"prompt_token_count":3,`+
+							`"candidates_token_count":2,"total_token_count":5}}`,
 						tc.parts, tc.reason,
 					)
 					if wrapped {
@@ -65,24 +68,34 @@ func TestGeminiInteractionsUsageTypedAliases(t *testing.T) {
 	}{
 		{
 			"null-canonical",
-			`"promptTokenCount":null,"prompt_token_count":7,"candidatesTokenCount":null,"candidates_token_count":3,"totalTokenCount":null,"total_token_count":10`,
+			`"promptTokenCount":null,"prompt_token_count":7,` +
+				`"candidatesTokenCount":null,"candidates_token_count":3,` +
+				`"totalTokenCount":null,"total_token_count":10`,
 			7, 3, 10,
 		},
 		{
 			"canonical-zero",
-			`"promptTokenCount":0,"prompt_token_count":7,"candidatesTokenCount":3,"candidates_token_count":9,"totalTokenCount":3,"total_token_count":10`,
+			`"promptTokenCount":0,"prompt_token_count":7,` +
+				`"candidatesTokenCount":3,"candidates_token_count":9,` +
+				`"totalTokenCount":3,"total_token_count":10`,
 			0, 3, 3,
 		},
 		{
 			"exact-exponent",
-			`"promptTokenCount":null,"prompt_token_count":9007199254740993e0,"candidatesTokenCount":null,"candidates_token_count":3,"totalTokenCount":null,"total_token_count":9007199254740996e0`,
+			`"promptTokenCount":null,"prompt_token_count":9007199254740993e0,` +
+				`"candidatesTokenCount":null,"candidates_token_count":3,` +
+				`"totalTokenCount":null,"total_token_count":9007199254740996e0`,
 			9007199254740993, 3, 9007199254740996,
 		},
 	} {
 		for _, wrapped := range []bool{false, true} {
 			t.Run(
 				tc.name+fmt.Sprint(wrapped), func(t *testing.T) {
-					body := `{"response_id":"fixture","candidates":[{"finish_reason":"STOP","content":{"parts":[{"text":"ok"}]}}],"usage_metadata":{` + tc.counts + `,"thoughtsTokenCount":null,"thoughts_token_count":2,"cachedContentTokenCount":null,"cached_content_token_count":4,"vendor":{"keep":9007199254740993}}}`
+					body := `{"response_id":"fixture","candidates":[{"finish_reason":"STOP",` +
+						`"content":{"parts":[{"text":"ok"}]}}],"usage_metadata":{` + tc.counts +
+						`,"thoughtsTokenCount":null,"thoughts_token_count":2,` +
+						`"cachedContentTokenCount":null,"cached_content_token_count":4,` +
+						`"vendor":{"keep":9007199254740993}}}`
 					if wrapped {
 						body = `{"response":` + body + `}`
 					}
@@ -121,7 +134,8 @@ func TestGeminiInteractionsUsageTypedAliases(t *testing.T) {
 func TestGeminiInteractionsUsageAndDoneCannotCompletePlaceholder(t *testing.T) {
 	for _, reason := range []string{`0`, `null`, `{}`, `"CONTINUATION"`, `"FINISH_REASON_UNSPECIFIED"`} {
 		var state any
-		body := []byte(`{"candidates":[{"finishReason":` + reason + `,"content":{"parts":[{"text":"partial"}]}}],"usage_metadata":{"candidates_token_count":3}}`)
+		body := []byte(`{"candidates":[{"finishReason":` + reason + `,"content":{"parts":[{"text":"partial"}]}}],` +
+			`"usage_metadata":{"candidates_token_count":3}}`)
 		frames := convertGeminiResponseToInteractionsStream(t.Context(), "fixture", nil, nil, body, &state)
 		frames = append(
 			frames,
@@ -135,16 +149,12 @@ func TestGeminiInteractionsUsageAndDoneCannotCompletePlaceholder(t *testing.T) {
 
 func TestGeminiInteractionsStringifiedResultsKeepScalarText(t *testing.T) {
 	for _, raw := range []string{`"[1]"`, `"true"`, `"null"`, `"42"`} {
-		out := setInteractionsGeminiFunctionResponse(
-			[]byte(`{"functionResponse":{"response":{"old":true}}}`), "functionResponse.response", gjson.Parse(raw),
-		)
+		out := interactionsFunctionResponseStepToGeminiPart(gjson.Parse(`{"result":` + raw + `}`))
 		if gjson.GetBytes(out, "functionResponse.response.result").Str != gjson.Parse(raw).Str {
 			t.Fatalf("stringified value changed: %s", out)
 		}
 	}
-	out := setInteractionsGeminiFunctionResponse(
-		[]byte(`{"functionResponse":{}}`), "functionResponse.response", gjson.Parse(`"{\"n\":9007199254740993}"`),
-	)
+	out := interactionsFunctionResponseStepToGeminiPart(gjson.Parse(`{"result":"{\"n\":9007199254740993}"}`))
 	if gjson.GetBytes(out, "functionResponse.response.n").Raw != "9007199254740993" {
 		t.Fatalf("stringified object lost: %s", out)
 	}

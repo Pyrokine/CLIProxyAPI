@@ -80,42 +80,14 @@ func convertOpenAIRequestToGeminiChecked(modelName string, inputRawJSON []byte, 
 		out, _ = sjson.SetBytes(out, "generationConfig.stopSequences", stop)
 	}
 
-	// Candidate count (OpenAI 'n' parameter)
-	if n := gjson.GetBytes(rawJSON, "n"); n.Exists() && n.Type == gjson.Number {
-		if val := n.Int(); val > 1 {
-			out, _ = sjson.SetBytes(out, "generationConfig.candidateCount", val)
-		}
-	}
-
 	out = applyOpenAIResponseFormatToGemini(out, rawJSON)
-
-	// Map OpenAI modalities -> Gemini generationConfig.responseModalities
-	// e.g. "modalities": ["image", "text"] -> ["IMAGE", "TEXT"]
-	if mods := gjson.GetBytes(rawJSON, "modalities"); mods.Exists() && mods.IsArray() {
-		var responseMods []string
-		for _, m := range mods.Array() {
-			switch strings.ToLower(m.String()) {
-			case "text":
-				responseMods = append(responseMods, "TEXT")
-			case "image":
-				responseMods = append(responseMods, "IMAGE")
-			}
-		}
-		if len(responseMods) > 0 {
-			out, _ = sjson.SetBytes(out, "generationConfig.responseModalities", responseMods)
-		}
-	}
-
-	// OpenRouter-style image_config support
-	// If the input uses top-level image_config.aspect_ratio, map it into generationConfig.imageConfig.aspectRatio.
-	if imgCfg := gjson.GetBytes(rawJSON, "image_config"); imgCfg.Exists() && imgCfg.IsObject() {
-		if ar := imgCfg.Get("aspect_ratio"); ar.Exists() && ar.Type == gjson.String {
-			out, _ = sjson.SetBytes(out, "generationConfig.imageConfig.aspectRatio", ar.Str)
-		}
-		if size := imgCfg.Get("image_size"); size.Exists() && size.Type == gjson.String {
-			out, _ = sjson.SetBytes(out, "generationConfig.imageConfig.imageSize", size.Str)
-		}
-	}
+	out = translatorcommon.CopyGeminiImageOptions(
+		out,
+		gjson.ParseBytes(rawJSON),
+		"generationConfig",
+		modelName,
+		gjson.Result{},
+	)
 
 	// messages -> systemInstruction + contents
 	messages := gjson.GetBytes(rawJSON, "messages")

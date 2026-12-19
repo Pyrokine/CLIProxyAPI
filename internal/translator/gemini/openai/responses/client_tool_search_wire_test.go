@@ -54,6 +54,22 @@ func searchWireEvents(t *testing.T, route sdk.Format, request, translated, raw [
 	return events
 }
 
+func TestGeminiCustomToolPreservesGrammar(t *testing.T) {
+	body := []byte(`{"input":"Hello","tools":[{"type":"custom","name":"query","description":"SQL",
+		"format":{"type":"grammar","syntax":"lark","definition":"start: QUERY"}},
+		{"type":"custom","name":"apply_patch","description":"patch",
+		"format":{"type":"grammar","definition":"start: PATCH"}}]}`)
+	_, wire := searchWireRequest(t, sdk.FormatGemini, body)
+	tools := wire.Get("tools.0.functionDeclarations")
+	description := tools.Get("0.description").String()
+	patch := tools.Get("1.description").String()
+	if !strings.Contains(description, "SQL") || !strings.Contains(description, "lark") ||
+		!strings.Contains(description, "start: QUERY") || !strings.HasPrefix(patch, "patch") ||
+		!strings.Contains(patch, "Original patch grammar:") || strings.Count(patch, "start: PATCH") != 1 {
+		t.Fatalf("wrong custom tool descriptions: %s", tools.Raw)
+	}
+}
+
 func TestRegisteredGeminiResponsesClientToolSearchRoundTrip(t *testing.T) {
 	const base = `{
 		"tools":[

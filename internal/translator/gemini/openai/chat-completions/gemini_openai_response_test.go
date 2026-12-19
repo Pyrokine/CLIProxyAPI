@@ -229,7 +229,10 @@ func TestGeminiFinishReasonOnlyOnFinalChunk(t *testing.T) {
 }
 
 func TestGeminiChatTypedAliasesKeepLengthAndUsage(t *testing.T) {
-	body := []byte(`{"response_id":"upstream","candidates":[{"content":{"parts":[{"functionCall":null,"function_call":{"name":"lookup","args":{"n":9007199254740993}}}]},"finishReason":null,"finish_reason":"MAX_TOKENS"}],"usageMetadata":null,"usage_metadata":{"prompt_token_count":3,"candidates_token_count":2,"total_token_count":5}}`)
+	body := []byte(`{"response_id":"upstream","candidates":[{"content":{"parts":[{"functionCall":null,` +
+		`"function_call":{"name":"lookup","args":{"n":9007199254740993}}}]},` +
+		`"finishReason":null,"finish_reason":"MAX_TOKENS"}],"usageMetadata":null,"usage_metadata":{` +
+		`"prompt_token_count":3,"candidates_token_count":2,"total_token_count":5}}`)
 	out := ConvertGeminiResponseToOpenAINonStream(context.Background(), "fixture", nil, nil, body, nil)
 	if gjson.GetBytes(out, "id").Str != "upstream" || gjson.GetBytes(
 		out, "choices.0.finish_reason",

@@ -41,7 +41,11 @@ func TestGeminiSanitizerPrunesOnlyEmptySignatureCarrier(t *testing.T) {
 }
 
 func TestGeminiTypedToolSignaturesAndContents(t *testing.T) {
-	input := []byte(`{"contents":[{"role":" MODEL ","parts":[{"text":"ordinary","functionCall":null,"functionResponse":null},{"functionCall":null,"function_call":{"name":"lookup","args":{"n":9007199254740993}}}]}]}`)
+	input := []byte(
+		`{"contents":[{"role":" MODEL ","parts":[` +
+			`{"text":"ordinary","functionCall":null,"functionResponse":null},` +
+			`{"functionCall":null,"function_call":{"name":"lookup","args":{"n":9007199254740993}}}]}]}`,
+	)
 	out := SanitizeGeminiRequestThoughtSignatures(input, "contents")
 	if gjson.GetBytes(out, "contents.0.parts.0.thoughtSignature").Exists() || gjson.GetBytes(
 		out, "contents.0.parts.1.thoughtSignature",
@@ -55,7 +59,10 @@ func TestGeminiTypedToolSignaturesAndContents(t *testing.T) {
 		t.Fatalf("argument precision changed: %s", out)
 	}
 	for _, shadow := range []string{"null", "{}", "true"} {
-		body := []byte(`{"contents":` + shadow + `,"request":{"contents":[{"role":"user","parts":[{"functionResponse":null,"function_response":{"name":"orphan"}}]}]}}`)
+		body := []byte(
+			`{"contents":` + shadow + `,"request":{"contents":[{"role":"user","parts":[` +
+				`{"functionResponse":null,"function_response":{"name":"orphan"}}]}]}}`,
+		)
 		if err := ValidateGeminiFunctionCallPairing(body); err == nil {
 			t.Fatalf("invalid top contents hid orphan tool result: %s", body)
 		}
@@ -64,7 +71,10 @@ func TestGeminiTypedToolSignaturesAndContents(t *testing.T) {
 	if err := ValidateGeminiFunctionCallPairing(body); err != nil {
 		t.Fatalf("explicit empty array priority changed: %v", err)
 	}
-	carrier := deleteGeminiPartThoughtSignatureFields([]byte(`{"text":"keep","extra_content":{"google":{"thoughtSignature":"remove","other":7}},"functionCall":{"args":{"thoughtSignature":"keep"}}}`))
+	carrier := deleteGeminiPartThoughtSignatureFields([]byte(
+		`{"text":"keep","extra_content":{"google":{"thoughtSignature":"remove","other":7}},` +
+			`"functionCall":{"args":{"thoughtSignature":"keep"}}}`,
+	))
 	if gjson.GetBytes(carrier, "extra_content.google.thoughtSignature").Exists() || gjson.GetBytes(
 		carrier, "extra_content.google.other",
 	).Int() != 7 || gjson.GetBytes(carrier, "functionCall.args.thoughtSignature").Str != "keep" {
@@ -74,7 +84,11 @@ func TestGeminiTypedToolSignaturesAndContents(t *testing.T) {
 
 func TestGeminiSignatureAliasPreservesValidNativeValue(t *testing.T) {
 	signature := validGeminiThoughtSignatureForTest()
-	body := []byte(`{"contents":[{"role":"model","parts":[{"functionCall":{"name":"lookup","args":{}},"thoughtSignature":"foreign","extra_content":{"google":{"thoughtSignature":"` + signature + `","unknown":true}}}]}]}`)
+	body := []byte(
+		`{"contents":[{"role":"model","parts":[{"functionCall":{"name":"lookup","args":{}},` +
+			`"thoughtSignature":"foreign","extra_content":{"google":{` +
+			`"thoughtSignature":"` + signature + `","unknown":true}}}]}]}`,
+	)
 	out := SanitizeGeminiRequestThoughtSignatures(body, "contents")
 	if gjson.GetBytes(out, "contents.0.parts.0.thoughtSignature").Str != signature || gjson.GetBytes(
 		out, "contents.0.parts.0.extra_content.google.thoughtSignature",

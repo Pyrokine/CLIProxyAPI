@@ -84,7 +84,13 @@ func convertOpenAIRequestToAntigravityChecked(
 	}
 	out = applyOpenAIResponseFormatToAntigravity(out, rawJSON)
 
-	out = translatorcommon.CopyWrappedOpenAIChatImageOptions(out, rawJSON)
+	out = translatorcommon.CopyGeminiImageOptions(
+		out,
+		gjson.ParseBytes(rawJSON),
+		"request.generationConfig",
+		modelName,
+		gjson.Result{},
+	)
 
 	// messages -> systemInstruction + contents
 	messages := gjson.GetBytes(rawJSON, "messages")
@@ -571,6 +577,31 @@ func antigravityOpenAIDataURLPart(dataURL, requiredMIMEPrefix string) ([]byte, b
 
 func setAntigravityOpenAIToolResponse(payload []byte, response gjson.Result) []byte {
 	const path = "functionResponse.response.result"
+	if response.IsArray() {
+		var media [][]byte
+		var text []string
+		for _, item := range response.Array() {
+			if item.Get("type").Str == "image_url" {
+				if part := translatorcommon.InlineGeminiToolMedia(item); len(part) > 0 {
+					media = append(media, part)
+					continue
+				}
+			}
+			switch {
+			case item.Type == gjson.String:
+				text = append(text, item.Str)
+			case item.Get("type").Str == "text" && item.Get("text").Type == gjson.String:
+				text = append(text, item.Get("text").Str)
+			default:
+				text = append(text, item.Raw)
+			}
+		}
+		if len(media) > 0 {
+			payload, _ = sjson.SetRawBytes(payload, "functionResponse.parts", translatorcommon.JoinRawArray(media))
+			payload, _ = sjson.SetBytes(payload, path, strings.Join(text, "\n"))
+			return payload
+		}
+	}
 	if !response.Exists() {
 		payload, _ = sjson.SetRawBytes(payload, path, []byte(`{}`))
 		return payload

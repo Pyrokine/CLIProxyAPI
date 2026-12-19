@@ -51,7 +51,13 @@ func convertOpenAIRequestToGeminiCLIChecked(modelName string, inputRawJSON []byt
 	// Temperature/top_p/top_k
 	out = translatorcommon.CopyGeminiSampling(out, rawJSON, "request.generationConfig")
 
-	out = translatorcommon.CopyWrappedOpenAIChatImageOptions(out, rawJSON)
+	out = translatorcommon.CopyGeminiImageOptions(
+		out,
+		gjson.ParseBytes(rawJSON),
+		"request.generationConfig",
+		modelName,
+		gjson.Result{},
+	)
 
 	// messages -> systemInstruction + contents
 	messages := gjson.GetBytes(rawJSON, "messages")

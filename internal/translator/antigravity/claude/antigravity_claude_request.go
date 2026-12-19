@@ -7,9 +7,6 @@ package claude
 
 import (
 	"context"
-	"encoding/base64"
-	"io"
-	"mime"
 	"strings"
 
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/cache"
@@ -626,7 +623,7 @@ func convertClaudeRequestToAntigravityChecked(
 						mimeType := sourceResult.Get("media_type").Str
 						data := sourceResult.Get("data").Str
 						if sourceResult.Get("type").Str == "base64" &&
-							validAntigravityClaudeAttachment(mimeType, data) {
+							translatorcommon.ValidGeminiAttachment(mimeType, data) {
 							partJSON := []byte(`{"inlineData":{"mimeType":"","data":""}}`)
 							partJSON, _ = sjson.SetBytes(partJSON, "inlineData.mimeType", mimeType)
 							partJSON, _ = sjson.SetBytes(partJSON, "inlineData.data", data)
@@ -874,20 +871,4 @@ func convertClaudeRequestToAntigravityChecked(
 		return nil, err
 	}
 	return out, nil
-}
-
-func validAntigravityClaudeAttachment(contentType, data string) bool {
-	mimeType, _, err := mime.ParseMediaType(contentType)
-	kind, subtype, ok := strings.Cut(mimeType, "/")
-	if err != nil || !ok || kind == "*" || subtype == "*" || mimeType == "application/octet-stream" ||
-		mimeType == "binary/octet-stream" {
-		return false
-	}
-	data = strings.TrimRight(data, "\r\n")
-	encoding := base64.RawStdEncoding
-	if strings.HasSuffix(data, "=") {
-		encoding = base64.StdEncoding
-	}
-	n, err := io.Copy(io.Discard, base64.NewDecoder(encoding, strings.NewReader(data)))
-	return err == nil && n > 0
 }

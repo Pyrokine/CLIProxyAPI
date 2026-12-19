@@ -411,7 +411,8 @@ func TestConvertOpenAIRequestToAntigravity_ClaudeModelDropsEmptyAssistantTurnAft
 				for _, stream := range []bool{false, true} {
 					result := ConvertOpenAIRequestToAntigravity(model, []byte(inputJSON), stream)
 					contents := gjson.GetBytes(result, "request.contents").Array()
-					if len(contents) != 2 || contents[0].Get("role").Str != "user" || contents[1].Get("role").Str != "user" ||
+					if len(contents) != 2 ||
+						contents[0].Get("role").Str != "user" || contents[1].Get("role").Str != "user" ||
 						contents[0].Get("parts.#").Int() != 1 || contents[1].Get("parts.#").Int() != 1 ||
 						contents[0].Get("parts.0.text").Str != "hi" || contents[1].Get("parts.0.text").Str != "say ok" {
 						t.Fatalf("empty reasoning assistant changed user history, stream=%t: %s", stream, result)

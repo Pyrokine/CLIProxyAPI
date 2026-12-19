@@ -106,6 +106,15 @@ func RejectDroppedInteractionsUserAttachments(
 			endTurn()
 			return
 		case "function_result", "function_call_output":
+			if preferNativeParts && stepType == "function_result" {
+				for _, item := range step.Get("result").Array() {
+					if mimeType, data, _ := geminiToolMediaFields(item); data != "" && !validGeminiMIME(mimeType) {
+						drops.Drop(interactionsAttachmentType(item))
+						drops.EndTurn(0)
+						return
+					}
+				}
+			}
 			if role == "user" {
 				sendable++
 			}
@@ -177,13 +186,15 @@ func RejectDroppedInteractionsUserAttachments(
 func GeminiPartIsSendable(part []byte) bool {
 	parsed := gjson.ParseBytes(part)
 	text := parsed.Get("text")
-	if !text.Exists() || strings.TrimSpace(text.String()) != "" {
+	if text.Type == gjson.String && strings.TrimSpace(text.Str) != "" {
 		return true
 	}
 	for _, key := range []string{
-		"functionCall", "functionResponse", "inlineData", "inline_data", "fileData", "file_data",
+		"functionCall", "function_call", "functionResponse", "function_response",
+		"inlineData", "inline_data", "fileData", "file_data", "executableCode", "executable_code",
+		"codeExecutionResult", "code_execution_result",
 	} {
-		if parsed.Get(key).Exists() {
+		if parsed.Get(key).IsObject() {
 			return true
 		}
 	}

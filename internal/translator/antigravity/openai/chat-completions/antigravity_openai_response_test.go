@@ -284,13 +284,15 @@ func TestConvertAntigravityResponseToOpenAINonStreamRestoresDisambiguatedName(t 
 	} {
 		t.Run(
 			tc.name, func(t *testing.T) {
-				responseJSON := []byte(`{"response":{"candidates":[{"content":{"parts":[{` + tc.prefix + `{"name":"` + mapped + `","id":"wire-id","args":{}}}]}}]}}`)
+				responseJSON := []byte(`{"response":{"candidates":[{"content":{"parts":[{` + tc.prefix +
+					`{"name":"` + mapped + `","id":"wire-id","args":{}}}]}}]}}`)
 				output := sdktranslator.TranslateNonStream(
 					t.Context(), sdktranslator.FormatAntigravity, sdktranslator.FormatOpenAI, "gemini-3-flash",
 					original, nil, responseJSON, nil,
 				)
 				call := gjson.GetBytes(output, "choices.0.message.tool_calls.0")
-				if call.Get("id").String() != "wire-id" || call.Get("function.name").String() != tc.want || call.Get("function.arguments").String() != `{}` {
+				if call.Get("id").String() != "wire-id" || call.Get("function.name").String() != tc.want ||
+					call.Get("function.arguments").String() != `{}` {
 					t.Fatalf("tool identity changed during name restoration: %s", output)
 				}
 				var state any

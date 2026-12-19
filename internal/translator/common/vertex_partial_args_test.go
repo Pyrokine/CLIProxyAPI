@@ -66,7 +66,8 @@ func TestVertexPartialArgumentsWireAliases(t *testing.T) {
 					part := gjson.Parse(`{` + tc.partIndex + `,` + tc.prefix + `{` + tail + `}}`)
 					call, started, delta, handled, err := state.Push(0, part)
 					if err != nil || !handled || call == nil || started != (frame == 0) ||
-						call.Complete != (frame == 1) || call.ID != "call" || call.Name != "lookup" || call.partIndex != 2 {
+						call.Complete != (frame == 1) ||
+						call.ID != "call" || call.Name != "lookup" || call.partIndex != 2 {
 						t.Fatalf(
 							"frame %d: call=%+v, started=%t, handled=%t, err=%v", frame, call, started, handled, err,
 						)
@@ -76,7 +77,8 @@ func TestVertexPartialArgumentsWireAliases(t *testing.T) {
 						t.Fatalf("frame %d: deltas=%q, full=%q", frame, deltas.String(), call.Arguments())
 					}
 				}
-				if deltas.String() != `{"q":"start-end"}` || state.CheckEnd() != nil || state.open != 0 || state.bytes != 0 {
+				if deltas.String() != `{"q":"start-end"}` || state.CheckEnd() != nil ||
+					state.open != 0 || state.bytes != 0 {
 					t.Fatalf(
 						"arguments=%q, check=%v, open=%d, bytes=%d", deltas.String(), state.CheckEnd(), state.open,
 						state.bytes,
@@ -108,7 +110,8 @@ func TestVertexPartialArgumentsFragmentAliases(t *testing.T) {
 				var state VertexToolArguments
 				part := gjson.Parse(`{"function_call":{"name":"lookup","partial_args":[` + tc.raw + `]}}`)
 				call, started, delta, handled, err := state.Push(0, part)
-				if err != nil || !handled || !started || call == nil || !call.Complete || delta != tc.want || state.CheckEnd() != nil {
+				if err != nil || !handled || !started || call == nil ||
+					!call.Complete || delta != tc.want || state.CheckEnd() != nil {
 					t.Fatalf(
 						"call=%+v, started=%t, handled=%t, delta=%q, err=%v; want %s", call, started, handled, delta,
 						err, tc.want,
@@ -131,7 +134,8 @@ func TestVertexPartialArgumentsAliasPriorityAndErrors(t *testing.T) {
 		},
 		{
 			"empty-array-false-priority",
-			`{"function_call":{"name":"lookup","args":{},"partialArgs":[],"partial_args":[{}],"willContinue":false,"will_continue":true}}`,
+			`{"function_call":{"name":"lookup","args":{},"partialArgs":[],"partial_args":[{}],` +
+				`"willContinue":false,"will_continue":true}}`,
 			nil, false,
 		},
 		{
@@ -149,7 +153,8 @@ func TestVertexPartialArgumentsAliasPriorityAndErrors(t *testing.T) {
 		},
 		{
 			"invalid-number",
-			`{"function_call":{"name":"lookup","partial_args":[{"json_path":"$.q","numberValue":"bad","number_value":1}]}}`,
+			`{"function_call":{"name":"lookup","partial_args":[{"json_path":"$.q",` +
+				`"numberValue":"bad","number_value":1}]}}`,
 			errVertexArguments, true,
 		},
 		{"non-object-calls", `{"functionCall":null,"function_call":[]}`, nil, false},

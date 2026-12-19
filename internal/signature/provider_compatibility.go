@@ -765,6 +765,12 @@ func isGeminiField1Envelope(decoded []byte) bool {
 	return offset == len(decoded) && recordCount > 0
 }
 
+// IsGeminiInteractionsSignature checks the native field-2 envelope, excluding prefixed and placeholder values.
+func IsGeminiInteractionsSignature(raw string) bool {
+	decoded, err := decodeGeminiThoughtSignature(strings.TrimSpace(raw))
+	return err == nil && isGeminiField2Envelope(decoded) && !isValidClaudeCAISSignature(raw)
+}
+
 func isGeminiField2Envelope(decoded []byte) bool {
 	value, ok := consumeGeminiField2Field1Value(decoded)
 	return ok && (isLikelyGeminiOpaquePayload(value) || isASCIIUUIDBytes(value) ||
@@ -1419,6 +1425,8 @@ var geminiPartThoughtSignaturePaths = []string{
 	"function_response.thought_signature",
 	"extra_content.google.thought_signature",
 	"extra_content.google.thoughtSignature",
+	"extraContent.google.thought_signature",
+	"extraContent.google.thoughtSignature",
 }
 
 func isGeminiServerToolPart(part gjson.Result) bool {
@@ -1476,9 +1484,14 @@ func hasNormalizedGeminiPartThoughtSignature(part gjson.Result, replaySignature 
 }
 
 func deleteGeminiPartThoughtSignatureFields(payload []byte) []byte {
-	removeEmptyCarrier := gjson.GetBytes(
-		payload, "extra_content.google.thought_signature",
-	).Exists() || gjson.GetBytes(payload, "extra_content.google.thoughtSignature").Exists()
+	carrier := func(key string) bool {
+		return gjson.GetBytes(payload, key+".google.thoughtSignature").Exists() ||
+			gjson.GetBytes(payload, key+".google.thought_signature").Exists()
+	}
+	removeEmptyCarrier := map[string]bool{
+		"extra_content": carrier("extra_content"),
+		"extraContent":  carrier("extraContent"),
+	}
 	for _, path := range geminiPartThoughtSignaturePaths {
 		for gjson.GetBytes(payload, path).Exists() {
 			updated, err := sjson.DeleteBytes(payload, path)
@@ -1488,8 +1501,11 @@ func deleteGeminiPartThoughtSignatureFields(payload []byte) []byte {
 			payload = updated
 		}
 	}
-	if removeEmptyCarrier {
-		for _, path := range []string{"extra_content.google", "extra_content"} {
+	for key, remove := range removeEmptyCarrier {
+		if !remove {
+			continue
+		}
+		for _, path := range []string{key + ".google", key} {
 			if node := gjson.GetBytes(payload, path); node.IsObject() && len(node.Map()) == 0 {
 				if updated, err := sjson.DeleteBytes(payload, path); err == nil {
 					payload = updated

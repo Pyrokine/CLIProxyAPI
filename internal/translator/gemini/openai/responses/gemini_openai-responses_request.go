@@ -10,7 +10,9 @@ import (
 	"strings"
 
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/misc"
+	modelregistry "github.com/Pyrokine/CLIProxyAPI/v6/internal/registry"
 	sigcompat "github.com/Pyrokine/CLIProxyAPI/v6/internal/signature"
+	"github.com/Pyrokine/CLIProxyAPI/v6/internal/thinking"
 	translatorcommon "github.com/Pyrokine/CLIProxyAPI/v6/internal/translator/common"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/translator/gemini/common"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/util"
@@ -590,18 +592,15 @@ func convertOpenAIResponsesRequestToGemini(
 		maxOutputTokens.Int() > 0 {
 		out, _ = sjson.SetBytes(out, "generationConfig.maxOutputTokens", maxOutputTokens.Int())
 	}
-	if modalities := root.Get("modalities"); modalities.IsArray() {
-		var values []string
-		for _, modality := range modalities.Array() {
-			values = append(values, strings.ToUpper(strings.TrimSpace(modality.String())))
-		}
-		out, _ = sjson.SetBytes(out, "generationConfig.responseModalities", values)
-	}
-	for source, target := range map[string]string{"aspect_ratio": "aspectRatio", "image_size": "imageSize"} {
-		if value := root.Get("image_config." + source); value.Type == gjson.String {
-			out, _ = sjson.SetBytes(out, "generationConfig.imageConfig."+target, value.String())
+	imageTool := responsesImageTool(root, modelName)
+	if mask := imageTool.Get("input_image_mask"); mask.Exists() && mask.Type != gjson.Null {
+		var err error
+		out, err = bindGeminiImageMask(out, mask)
+		if err != nil {
+			return nil, err
 		}
 	}
+	out = translatorcommon.CopyGeminiImageOptions(out, root, "generationConfig", modelName, imageTool)
 
 	// Handle temperature if present
 	if temperature := root.Get("temperature"); temperature.Type == gjson.Number {
@@ -653,6 +652,121 @@ type geminiResponsesToolRegistry struct {
 	reverse        map[string]string
 	searchName     string
 	searchDeclared bool
+}
+
+func responsesImageTool(root gjson.Result, model string) gjson.Result {
+	var tool gjson.Result
+	for _, item := range root.Get("tools").Array() {
+		if strings.EqualFold(strings.TrimSpace(item.Get("type").Str), "image_generation") {
+			tool = item
+			break
+		}
+	}
+	if !tool.Exists() {
+		return tool
+	}
+	choice := root.Get("tool_choice")
+	kind := choice.Str
+	if choice.IsObject() {
+		kind = choice.Get("type").Str
+	} else if choice.Type != gjson.String && choice.Type != gjson.Null {
+		return gjson.Result{}
+	}
+	switch strings.ToLower(strings.TrimSpace(kind)) {
+	case "", "auto", "required", "image_generation":
+	case "allowed_tools":
+		if responsesAllowedToolsMode(choice) == "none" ||
+			!slices.ContainsFunc(
+				choice.Get("tools").Array(), func(item gjson.Result) bool {
+					return strings.EqualFold(strings.TrimSpace(item.Get("type").Str), "image_generation")
+				},
+			) {
+			return gjson.Result{}
+		}
+	default:
+		return gjson.Result{}
+	}
+	base := thinking.ParseSuffix(strings.TrimSpace(model)).ModelName
+	info := modelregistry.LookupModelInfo(base)
+	if info == nil && strings.Contains(base, "/") {
+		info = modelregistry.LookupModelInfo(base[strings.LastIndexByte(base, '/')+1:])
+	}
+	if info == nil || strings.HasPrefix(strings.ToLower(info.ID), "imagen-") ||
+		!slices.ContainsFunc(
+			info.SupportedOutputModalities,
+			func(mode string) bool { return strings.EqualFold(strings.TrimSpace(mode), "image") },
+		) ||
+		len(info.SupportedGenerationMethods) > 0 &&
+			!slices.ContainsFunc(
+				info.SupportedGenerationMethods,
+				func(method string) bool { return strings.EqualFold(strings.TrimSpace(method), "generateContent") },
+			) {
+		return gjson.Result{}
+	}
+	return tool
+}
+
+func geminiImagePart(part gjson.Result) bool {
+	media := translatorcommon.GeminiField(
+		part,
+		gjson.Result.IsObject,
+		"inlineData",
+		"inline_data",
+		"fileData",
+		"file_data",
+	)
+	mime := firstNonEmptyMediaValue(media.Get("mimeType").Str, media.Get("mime_type").Str)
+	return media.Exists() && (mime == "" || strings.HasPrefix(strings.ToLower(mime), "image/"))
+}
+
+func bindGeminiImageMask(out []byte, mask gjson.Result) ([]byte, error) {
+	invalid := &translatorcommon.UnsupportedPartError{Type: "input_image_mask"}
+	if mask.Get("file_id").Exists() {
+		return nil, invalid
+	}
+	raw := firstNonEmptyMediaValue(mask.Str, mask.Get("image_url").Str, mask.Get("image_url.url").Str)
+	if raw == "" {
+		return nil, invalid
+	}
+	block, _ := sjson.SetBytes([]byte(`{"type":"input_image"}`), "image_url", raw)
+	if mime := mask.Get("mime_type").Str; mime != "" {
+		block, _ = sjson.SetBytes(block, "mime_type", mime)
+	}
+	part, err := openAIResponsesPartFromBlock(gjson.ParseBytes(block))
+	if err != nil || !geminiImagePart(gjson.ParseBytes(part)) {
+		return nil, invalid
+	}
+	if inline := gjson.GetBytes(part, "inline_data"); inline.IsObject() &&
+		!strings.EqualFold(raw[:min(len(raw), 5)], "data:") &&
+		!translatorcommon.ValidGeminiAttachment(inline.Get("mime_type").Str, inline.Get("data").Str) {
+		return nil, invalid
+	}
+	part, _ = sjson.SetBytes(part, "imageMetadata.referenceType", "MASK")
+	active := -1
+	for index, content := range slices.Backward(gjson.GetBytes(out, "contents").Array()) {
+		if content.Get("role").Str != "user" {
+			continue
+		}
+		if active < 0 {
+			active = index
+		}
+		for j, media := range content.Get("parts").Array() {
+			if !geminiImagePart(media) {
+				continue
+			}
+			base, _ := sjson.SetBytes([]byte(media.Raw), "imageMetadata.referenceType", "BASE_IMAGE")
+			path := fmt.Sprintf("contents.%d.parts", active)
+			if index != active {
+				j = -1
+			}
+			out, err = sjson.SetRawBytes(out, fmt.Sprintf("%s.%d", path, j), base)
+			if err != nil {
+				return nil, err
+			}
+			return sjson.SetRawBytes(out, path+".-1", part)
+		}
+	}
+	return nil, invalid
 }
 
 func newGeminiResponsesToolRegistry(rawJSON []byte) *geminiResponsesToolRegistry {
@@ -752,6 +866,7 @@ func buildGeminiResponsesFunctionDeclarations(registry *geminiResponsesToolRegis
 		functionDeclaration := []byte(`{"name":"","description":"","parametersJsonSchema":{}}`)
 		name := registry.geminiName(declaration.QualifiedName)
 		parameters := responsesToolParameters(tool)
+		description := responsesToolDescription(tool)
 		schema := ""
 		switch declaration.Kind {
 		case translatorcommon.ResponsesClientToolSearch:
@@ -763,6 +878,7 @@ func buildGeminiResponsesFunctionDeclarations(registry *geminiResponsesToolRegis
 					`"required":["query"],"additionalProperties":false}`
 			}
 		case translatorcommon.ResponsesCustomTool:
+			description = util.ResponsesCustomToolDescription(tool)
 			schema = `{"type":"object","properties":{"input":{"type":"string"}},"required":["input"]}`
 		default:
 			if parameters.Exists() {
@@ -770,7 +886,7 @@ func buildGeminiResponsesFunctionDeclarations(registry *geminiResponsesToolRegis
 			}
 		}
 		functionDeclaration, _ = sjson.SetBytes(functionDeclaration, "name", name)
-		if description := responsesToolDescription(tool); description != "" {
+		if description != "" {
 			functionDeclaration, _ = sjson.SetBytes(functionDeclaration, "description", description)
 		}
 		if schema != "" {

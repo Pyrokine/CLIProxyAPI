@@ -418,7 +418,8 @@ func convertGeminiResponseToInteractionsStream(
 		return nil
 	}
 	root := gjson.ParseBytes(rawJSON)
-	if response := root.Get("response"); response.IsObject() && (response.Get("candidates").IsArray() || !root.Get("candidates").IsArray()) {
+	if response := root.Get("response"); response.IsObject() &&
+		(response.Get("candidates").IsArray() || !root.Get("candidates").IsArray()) {
 		root = response
 	}
 	if !root.IsObject() {
@@ -536,7 +537,8 @@ func convertGeminiResponseToInteractionsNonStreamDirect(
 	_, _, rawJSON []byte,
 ) []byte {
 	root := gjson.ParseBytes(rawJSON)
-	if response := root.Get("response"); response.IsObject() && (response.Get("candidates").IsArray() || !root.Get("candidates").IsArray()) {
+	if response := root.Get("response"); response.IsObject() &&
+		(response.Get("candidates").IsArray() || !root.Get("candidates").IsArray()) {
 		root = response
 	}
 	out := translatorcommon.GeminiInteractionsResponse(root, modelName, geminiPartToInteractionsStep)

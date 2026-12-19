@@ -261,10 +261,11 @@ type vertexPathStep struct {
 }
 
 type vertexFragment struct {
-	path []vertexPathStep
-	raw  string
-	kind byte // double quote for strings, 'v' for other scalars, zero for an end marker
-	more bool
+	path       []vertexPathStep
+	raw        string
+	kind       byte // double quote for strings, 'v' for other scalars, zero for an end marker
+	more       bool
+	appendItem bool
 }
 
 func parseVertexFragment(fragment gjson.Result) (vertexFragment, error) {
@@ -279,7 +280,10 @@ func parseVertexFragment(fragment gjson.Result) (vertexFragment, error) {
 		if field.Type != gjson.String {
 			return f, errVertexArguments
 		}
-		if f.path, ok = parseVertexPath(field.String()); !ok {
+		path := strings.TrimSpace(field.Str)
+		path, f.appendItem = strings.CutSuffix(path, "[]")
+		f.path, ok = parseVertexPath(path)
+		if !ok || f.appendItem && (len(f.path) == 0 || len(f.path) >= vertexDepth) {
 			return f, errVertexArguments
 		}
 	}
@@ -302,7 +306,8 @@ func parseVertexFragment(fragment gjson.Result) (vertexFragment, error) {
 		vertexField(fragment, gjson.Result.IsBool, "boolValue", "bool_value"),
 		vertexField(
 			fragment, func(value gjson.Result) bool {
-				return value.Exists() && (value.Type == gjson.Null || value.Raw == "0" || value.String() == "NULL_VALUE")
+				return value.Exists() &&
+					(value.Type == gjson.Null || value.Raw == "0" || value.String() == "NULL_VALUE")
 			}, "nullValue", "null_value",
 		),
 	} {
@@ -488,6 +493,17 @@ func (c *VertexToolCall) lookup(path []vertexPathStep) *vertexArgument {
 	return arg
 }
 
+// Vertex addresses both the next array item and the unfinished last string with [].
+func (arg *vertexArgument) appendSlot() int {
+	if arg == nil {
+		return 0
+	}
+	if last := arg.children[vertexPathStep{index: arg.length - 1}]; last != nil && last.more {
+		return arg.length - 1
+	}
+	return arg.length
+}
+
 func (c *VertexToolCall) continuationScore(chunks []vertexFragment) int {
 	score := 0
 	for _, f := range chunks {
@@ -500,6 +516,12 @@ func (c *VertexToolCall) continuationScore(chunks []vertexFragment) int {
 				return -1
 			}
 			arg = arg.children[step]
+		}
+		if f.appendItem && arg != nil {
+			if arg.kind != '[' {
+				return -1
+			}
+			arg = arg.children[vertexPathStep{index: arg.appendSlot()}]
 		}
 		if len(f.path) == 0 {
 			arg = c.last
@@ -516,6 +538,17 @@ func (c *VertexToolCall) continuationScore(chunks []vertexFragment) int {
 }
 
 func (c *VertexToolCall) push(s *VertexToolArguments, f vertexFragment) error {
+	if f.appendItem {
+		array := c.lookup(f.path)
+		if array != nil && array.kind != '[' {
+			return errVertexArguments
+		}
+		slot := array.appendSlot()
+		if slot > vertexArrayIndex && f.kind != 0 {
+			return errVertexLimit
+		}
+		f.path = append(f.path, vertexPathStep{index: slot})
+	}
 	if f.kind == 0 {
 		arg := c.last
 		if len(f.path) > 0 {

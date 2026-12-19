@@ -28,7 +28,8 @@ func InteractionsUsage(root gjson.Result) gjson.Result {
 // GeminiInteractionsResponse creates the completed non-streaming interaction from a Gemini response.
 func GeminiInteractionsResponse(root gjson.Result, model string, convertPart func(gjson.Result) []byte) []byte {
 	out := []byte(`{"id":"","object":"interaction","status":"completed","model":"","steps":[]}`)
-	if response := root.Get("response"); response.IsObject() && (response.Get("candidates").IsArray() || !root.Get("candidates").IsArray()) {
+	if response := root.Get("response"); response.IsObject() &&
+		(response.Get("candidates").IsArray() || !root.Get("candidates").IsArray()) {
 		root = response
 	}
 	id := GeminiField(

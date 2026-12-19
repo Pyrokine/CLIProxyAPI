@@ -501,10 +501,10 @@ func interactionsFunctionResponseStepToGeminiPart(step gjson.Result) []byte {
 	if id := firstNonEmptyInteractionString(step.Get("call_id").String(), step.Get("id").String()); id != "" {
 		part, _ = sjson.SetBytes(part, "functionResponse.id", id)
 	}
-	part = setInteractionsGeminiFunctionResponse(
-		part, "functionResponse.response", firstExistingInteractionResult(step, "result", "response"),
+	return translatorcommon.SetGeminiInteractionsResult(
+		part,
+		firstExistingInteractionResult(step, "result", "response"),
 	)
-	return part
 }
 
 func buildInteractionsGeminiChunk(
@@ -622,16 +622,6 @@ func interactionsGeminiObjectArguments(value gjson.Result) string {
 		return raw
 	}
 	return ""
-}
-
-func setInteractionsGeminiFunctionResponse(out []byte, path string, value gjson.Result) []byte {
-	if value.Type == gjson.String {
-		raw := strings.TrimSpace(value.String())
-		if raw != "" && gjson.Valid(raw) && gjson.Parse(raw).IsObject() {
-			return translatorcommon.SetGeminiFunctionResponseRaw(out, path, raw)
-		}
-	}
-	return translatorcommon.SetGeminiFunctionResponseResult(out, path, value)
 }
 
 func firstNonEmptyInteractionString(values ...string) string {

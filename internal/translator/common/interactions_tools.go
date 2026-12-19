@@ -172,6 +172,83 @@ func CopyInteractionsResponseModalities(out []byte, root gjson.Result, path stri
 	return out
 }
 
+func IsGoogleInteraction(model string) bool {
+	model = strings.ToLower(strings.TrimSpace(model))
+	return !strings.Contains(model, "antigravity") && !strings.Contains(model, "devin") &&
+		sigcompat.ProviderFromModelName(model) == sigcompat.ProviderGemini
+}
+
+// GoogleInteractionSignature reads only signatures supplied by the current message or step.
+func GoogleInteractionSignature(model string, step gjson.Result) string {
+	if !IsGoogleInteraction(model) {
+		return ""
+	}
+	for _, path := range []string{
+		"signature", "thoughtSignature", "thought_signature", "encrypted_content",
+		"extra_content.google.thought_signature", "extra_content.google.thoughtSignature",
+		"extraContent.google.thoughtSignature", "extraContent.google.thought_signature",
+	} {
+		if sig := strings.TrimSpace(step.Get(path).Str); sig != "" && sigcompat.IsGeminiInteractionsSignature(sig) {
+			return sig
+		}
+	}
+	return ""
+}
+
+func GoogleInteractionThought(signature string, summary []string) []byte {
+	step, _ := sjson.SetBytes([]byte(`{"type":"thought"}`), "signature", signature)
+	for _, text := range summary {
+		if text == "" {
+			continue
+		}
+		part, _ := sjson.SetBytes([]byte(`{"type":"text"}`), "text", text)
+		step, _ = sjson.SetRawBytes(step, "summary.-1", part)
+	}
+	return step
+}
+
+func InteractionsThoughtTexts(step gjson.Result) []string {
+	for _, field := range []string{"summary", "content", "text"} {
+		if texts := InteractionsContentTexts(step.Get(field)); len(texts) > 0 {
+			return texts
+		}
+	}
+	return nil
+}
+
+// InteractionStepCursor keeps unindexed deltas with their start until the step stops.
+type InteractionStepCursor struct {
+	active, next int
+	open         bool
+}
+
+func InteractionStepIndex(step gjson.Result, fallback int) int {
+	value := step.Get("index")
+	if !value.Exists() {
+		return fallback
+	}
+	if value.Type != gjson.Number || value.Int() < 0 || float64(value.Int()) != value.Float() ||
+		value.Int() > 2147483646 {
+		return -1
+	}
+	return int(value.Int())
+}
+
+func (c *InteractionStepCursor) Index(event gjson.Result) int {
+	kind := event.Get("event_type").Str
+	index := c.active
+	if kind == "step.start" || !c.open {
+		index = c.next
+	}
+	index = InteractionStepIndex(event, InteractionStepIndex(event.Get("step"), index))
+	if index < 0 || index > 2147483646 {
+		return -1
+	}
+	c.active, c.next = index, max(c.next, index+1)
+	c.open = kind != "step.stop"
+	return index
+}
+
 // GeminiInteractionsThoughtSignature chooses the first compatible Gemini signature alias.
 func GeminiInteractionsThoughtSignature(part gjson.Result) string {
 	blockKind := sigcompat.BlockKindGeminiModelPart
@@ -180,7 +257,8 @@ func GeminiInteractionsThoughtSignature(part gjson.Result) string {
 	}
 	for _, path := range []string{
 		"thoughtSignature", "thought_signature", "extra_content.google.thought_signature",
-		"extra_content.google.thoughtSignature", "signature",
+		"extra_content.google.thoughtSignature", "extraContent.google.thoughtSignature",
+		"extraContent.google.thought_signature", "signature",
 	} {
 		rawSignature := strings.TrimSpace(part.Get(path).String())
 		if rawSignature == "" {
@@ -267,14 +345,44 @@ func GeminiContentFromInteractionsResult(item gjson.Result) []byte {
 	} else if id := item.Get("id"); id.Exists() {
 		part, _ = sjson.SetBytes(part, "functionResponse.id", id.String())
 	}
-	result := item.Get("result")
-	if result.Type == gjson.String && gjson.Valid(result.Str) && gjson.Parse(result.Str).IsObject() {
-		result = gjson.Parse(result.Str)
-	}
-	part = SetGeminiFunctionResponseResult(part, "functionResponse.response", result)
+	part = SetGeminiInteractionsResult(part, item.Get("result"))
 	contentObj := []byte(`{"role":"user","parts":[]}`)
 	contentObj, _ = sjson.SetRawBytes(contentObj, "parts.-1", part)
 	return contentObj
+}
+
+// SetGeminiInteractionsResult extracts attachments without converting business fields to floating point.
+func SetGeminiInteractionsResult(part []byte, result gjson.Result) []byte {
+	if result.Type == gjson.String && gjson.Valid(result.Str) && gjson.Parse(result.Str).IsObject() {
+		result = gjson.Parse(result.Str)
+	}
+	if result.IsObject() || result.IsArray() {
+		var media, values [][]byte
+		var texts []string
+		for _, entry := range result.Array() {
+			if attachment := InlineGeminiToolMedia(entry); len(attachment) > 0 {
+				media = append(media, attachment)
+				continue
+			}
+			values = append(values, []byte(entry.Raw))
+			if entry.Get("type").Str == "text" && entry.Get("text").Type == gjson.String && len(entry.Map()) == 2 {
+				texts = append(texts, entry.Get("text").Str)
+			}
+		}
+		if len(media) > 0 {
+			part, _ = sjson.SetRawBytes(part, "functionResponse.parts", JoinRawArray(media))
+			switch {
+			case len(texts) == len(values):
+				raw, _ := json.Marshal(strings.Join(texts, "\n"))
+				result = gjson.ParseBytes(raw)
+			case len(values) == 1:
+				result = gjson.ParseBytes(values[0])
+			default:
+				result = gjson.ParseBytes(JoinRawArray(values))
+			}
+		}
+	}
+	return SetGeminiFunctionResponseResult(part, "functionResponse.response", result)
 }
 
 // GeminiInteractionsToolStep converts tool parts while preserving explicit wire IDs and raw values.
