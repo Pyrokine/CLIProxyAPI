@@ -153,7 +153,7 @@ key 通过配置轮换撤销
 
 ## 开发检查
 
-根 module 要求 Go 1.27.4，包含 GO-2026-6809 的标准库证书校验修正；按 `go.mod` 安装依赖，并在提交 Pull Request 前执行基础检查：
+根 module 要求 Go 1.27.5，包含 GO-2026-6809 的标准库证书校验修正；按 `go.mod` 安装依赖，并在提交 Pull Request 前执行基础检查：
 
 ```bash
 go mod verify
@@ -183,8 +183,9 @@ npm run format:check -- config.example.yaml
 本地源码构建和 Docker 构建通过 `git describe --tags --always --dirty` 确定显示版本。正式构建通过 linker flags
 写入发布版本、完整 commit SHA 和 UTC 构建时间；没有发布元数据时，服务分别显示 `dev`、`none` 和 `unknown`
 
-本地增强版本使用 `v<upstream>-aug.N` tag；基于新上游版本的首个本地版本从 `aug.1` 开始。所有 tag 都会触发
-GoReleaser，`v*` tag 还会触发多架构 Docker 构建。发布资产前，`CHANGELOG.md` 必须存在与 tag 匹配的条目
+本地增强版本使用 `v<upstream>-aug.N` tag，基于新上游版本的首个本地版本从 `aug.1` 开始
+
+所有 tag 都会触发 GoReleaser，`v*` tag 还会触发多架构 Docker 构建；发布资产前，`CHANGELOG.md` 必须包含与 tag 匹配的条目
 
 ## 贡献
 

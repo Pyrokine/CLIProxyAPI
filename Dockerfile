@@ -1,4 +1,4 @@
-FROM golang:1.27.4-alpine3.24 AS builder
+FROM golang:1.27.5-alpine3.25 AS builder
 
 WORKDIR /app
 
@@ -27,7 +27,7 @@ RUN CGO_ENABLED=1 GOOS=linux go build \
       'github.com/Pyrokine/CLIProxyAPI/v6/internal/buildinfo.DataFormats=management=1:5:5;usage=1:9:9;postgres=1:1:1'" \
     -o ./CLIProxyAPI ./cmd/server/
 
-FROM alpine:3.24.4
+FROM alpine:3.25.1
 
 RUN apk add --no-cache tzdata
 

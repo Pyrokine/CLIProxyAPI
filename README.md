@@ -187,7 +187,7 @@ configuration changes preserve sessions. Revoke a static management key by rotat
 
 ## Development
 
-The root module requires Go 1.27.4, including the standard-library certificate verification fix for GO-2026-6809.
+The root module requires Go 1.27.5, including the standard-library certificate verification fix for GO-2026-6809.
 Install dependencies from `go.mod` and run the baseline checks before opening a pull
 request:
 

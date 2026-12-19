@@ -1,6 +1,6 @@
 module github.com/Pyrokine/CLIProxyAPI/v6/examples/plugin/codex-service-tier/go
 
-go 1.27.4
+go 1.27.5
 
 require (
 	github.com/Pyrokine/CLIProxyAPI/v6 v6.0.0
@@ -9,7 +9,7 @@ require (
 )
 
 require (
-	github.com/tidwall/gjson v1.21.2 // indirect
+	github.com/tidwall/gjson v1.21.3 // indirect
 	github.com/tidwall/match v1.2.0 // indirect
 	github.com/tidwall/pretty v1.3.1 // indirect
 )
