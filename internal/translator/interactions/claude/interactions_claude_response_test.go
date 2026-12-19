@@ -258,3 +258,28 @@ func TestInteractionsClaudeAddsSeparateThoughtTokensOnce(t *testing.T) {
 		}
 	}
 }
+
+func TestInteractionsClaudeGoogleSnapshot(t *testing.T) {
+	var state any
+	var chunks [][]byte
+	for _, frame := range []string{
+		`{"event_type":"step.start","step":{"type":"thought","summary":[{"text":"plan"}]}}`,
+		`{"event_type":"step.stop"}`,
+		`{"event_type":"interaction.completed","interaction":{"steps":[` +
+			`{"type":"thought","summary":[{"text":"plan"}],"signature":"EgYKBAECAwQ="},` +
+			`{"type":"model_output","content":[{"type":"text","text":"answer"}]},` +
+			`{"type":"function_call","id":"a","name":"lookup","arguments":{"n":1}}]}}`,
+	} {
+		chunks = append(
+			chunks, convertInteractionsResponseToClaude(
+				t.Context(), "gemini-test", nil, nil, []byte(frame), &state,
+			)...,
+		)
+	}
+	joined := bytes.Join(chunks, nil)
+	for _, field := range []string{`"thinking":"plan"`, `"text":"answer"`, `"name":"lookup"`, `EgYKBAECAwQ=`} {
+		if bytes.Count(joined, []byte(field)) != 1 {
+			t.Fatalf("expected one %s in %s", field, joined)
+		}
+	}
+}

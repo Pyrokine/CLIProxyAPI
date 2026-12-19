@@ -295,6 +295,16 @@ func appendClaudeMessageToInteractions(
 				signature := translatorcommon.CompatibleInteractionsSignature(
 					gjson.GetBytes(out, "model").String(), interactionsSignature(part), false,
 				)
+				if model := gjson.GetBytes(out, "model").Str; translatorcommon.IsGoogleInteraction(model) {
+					if sig := translatorcommon.GoogleInteractionSignature(model, part); sig != "" {
+						out, _ = sjson.SetRawBytes(
+							out,
+							"input.-1",
+							translatorcommon.GoogleInteractionThought(sig, []string{text}),
+						)
+						return true
+					}
+				}
 				if text != "" || preserveEmptyThinkingBlocks || signature != "" {
 					step := []byte(`{"type":"thought"}`)
 					if text != "" || preserveEmptyThinkingBlocks {
@@ -378,8 +388,16 @@ func appendClaudeToolUseToInteractions(out []byte, part gjson.Result) []byte {
 	if id := part.Get("id").String(); id != "" {
 		step, _ = sjson.SetBytes(step, "id", id)
 	}
-	if sig := translatorcommon.CompatibleInteractionsSignature(
-		gjson.GetBytes(out, "model").Str, interactionsSignature(part), true,
+	model := gjson.GetBytes(out, "model").Str
+	if translatorcommon.IsGoogleInteraction(model) {
+		if sig := translatorcommon.GoogleInteractionSignature(model, part); sig != "" {
+			steps := gjson.GetBytes(out, "input").Array()
+			if len(steps) == 0 || steps[len(steps)-1].Get("signature").Str != sig {
+				out, _ = sjson.SetRawBytes(out, "input.-1", translatorcommon.GoogleInteractionThought(sig, nil))
+			}
+		}
+	} else if sig := translatorcommon.CompatibleInteractionsSignature(
+		model, interactionsSignature(part), true,
 	); sig != "" {
 		step, _ = sjson.SetBytes(step, "signature", sig)
 	}

@@ -284,7 +284,55 @@ func setResponsesInputOnInteractions(
 	functionNamesByCallID := make(map[string]string)
 	items := translatorcommon.NewRawArrayItems(input.Get("#").Int())
 	var drops translatorcommon.UserTurnDrops
+	leading := true
+	model := gjson.GetBytes(out, "model").Str
+	instructions := gjson.GetBytes(out, "system_instruction").Str
 	appendItem := func(item gjson.Result) {
+		role := strings.ToLower(strings.TrimSpace(item.Get("role").Str))
+		kind := item.Get("type").Str
+		if leading && (kind == "message" || kind == "") && (role == "system" || role == "developer") {
+			var texts []string
+			var attachments [][]byte
+			for _, part := range item.Get("content").Array() {
+				if part.Type == gjson.String {
+					texts = append(texts, part.Str)
+					continue
+				}
+				if converted, ok := responsesContentPartToInteractions(part); ok {
+					if gjson.GetBytes(converted, "type").Str == "text" {
+						texts = append(texts, gjson.GetBytes(converted, "text").Str)
+					} else {
+						attachments = append(attachments, converted)
+					}
+				} else if dropped := unsupportedResponsesContentPart(part); dropped != "" {
+					drops.Drop(dropped)
+				}
+			}
+			if text := strings.Join(texts, "\n"); text != "" {
+				if instructions != "" {
+					instructions += "\n\n"
+				}
+				instructions += text
+			}
+			if len(attachments) > 0 {
+				items = append(
+					items,
+					translatorcommon.SetRawArrayItems([]byte(`{"type":"user_input"}`), "content", attachments),
+				)
+			}
+			drops.EndTurn(len(attachments) + len(texts))
+			return
+		}
+		leading = false
+		if kind == "reasoning" && replayType == nil && translatorcommon.IsGoogleInteraction(model) {
+			if sig := translatorcommon.GoogleInteractionSignature(model, item); sig != "" {
+				items = append(
+					items,
+					translatorcommon.GoogleInteractionThought(sig, translatorcommon.InteractionsThoughtTexts(item)),
+				)
+			}
+			return
+		}
 		converted := responsesInputItemToInteractions(item, functionNamesByCallID, forAntigravity, replayType)
 		if partType := unsupportedResponsesUserPart(item); partType != "" {
 			drops.Drop(partType)
@@ -308,6 +356,9 @@ func setResponsesInputOnInteractions(
 	}
 	if err := drops.Err(); err != nil {
 		return nil, err
+	}
+	if instructions != "" {
+		out, _ = sjson.SetBytes(out, "system_instruction", instructions)
 	}
 	if len(items) > 0 {
 		out = translatorcommon.SetRawArrayItems(out, "input", items)
@@ -392,6 +443,9 @@ func responsesInputItemToInteractions(
 	forAntigravity bool,
 	replayType func(string) string,
 ) []byte {
+	if item.Type == gjson.String {
+		return interactionsTextStep("user_input", item.Str)
+	}
 	switch item.Get("type").String() {
 	case "reasoning":
 		content := item.Get("encrypted_content")
@@ -413,14 +467,21 @@ func responsesInputItemToInteractions(
 		step, _ = sjson.SetBytes(step, "signature_type", kind)
 		step, _ = sjson.SetBytes(step, "signature", content.String())
 		return step
-	case "message":
+	case "message", "":
+		if !item.Get("content").Exists() {
+			return nil
+		}
 		stepType := "user_input"
 		if role := item.Get("role").String(); role == "assistant" || role == "model" {
 			stepType = "model_output"
 		}
 		step := []byte(`{"type":"","content":[]}`)
 		step, _ = sjson.SetBytes(step, "type", stepType)
-		return appendResponsesContentToInteractions(step, item.Get("content"), stepType)
+		step = appendResponsesContentToInteractions(step, item.Get("content"), stepType)
+		if stepType == "model_output" && sendableInteractionsParts(step) == 0 {
+			return nil
+		}
+		return step
 	case "function_call", "custom_tool_call":
 		callID := firstNonEmpty(item.Get("call_id").String(), item.Get("id").String())
 		if name := responsesQualifiedInputToolName(item); callID != "" && name != "" {
@@ -678,6 +739,15 @@ func appendResponsesToolsToInteractions(
 		if forDevin {
 			description = translatorcommon.SanitizeDevinToolDescription(declaration.QualifiedName, description)
 			description = translatorcommon.SanitizeDevinToolDescription(declaration.Name, description)
+		}
+		if declaration.Kind == translatorcommon.ResponsesCustomTool && tool.Get("format.type").Str == "grammar" {
+			if definition := tool.Get("format.definition").Str; definition != "" {
+				description = strings.TrimSpace(
+					description + "\nPass a JSON object with a string input field.\nInput grammar (" + tool.Get(
+						"format.syntax",
+					).Str + "):\n" + definition,
+				)
+			}
 		}
 		if description != "" {
 			item, _ = sjson.SetBytes(item, "description", description)

@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"math"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 
@@ -18,6 +17,9 @@ import (
 type interactionsToClaudeStreamState struct {
 	ID               string
 	Model            string
+	Steps            translatorcommon.InteractionStepCursor
+	Signatures       map[string]bool
+	TextSent         map[int]bool
 	ActiveBlockType  string
 	ActiveBlockIndex int
 	ActiveStepIndex  int
@@ -31,6 +33,7 @@ type interactionsToClaudeStreamState struct {
 }
 
 type interactionsClaudeToolBlock struct {
+	ID     string
 	Index  int
 	Inline bool
 	Closed bool
@@ -47,7 +50,7 @@ func convertInteractionsResponseToClaude(
 		param = &local
 	}
 	if *param == nil {
-		*param = &interactionsToClaudeStreamState{Model: modelName}
+		*param = &interactionsToClaudeStreamState{Model: modelName, TextSent: make(map[int]bool)}
 	}
 	st := (*param).(*interactionsToClaudeStreamState)
 	st.Model = firstNonEmpty(st.Model, modelName)
@@ -95,19 +98,14 @@ func convertInteractionsResponseToClaudeNonStream(
 				signature := translatorcommon.CompatibleInteractionsSignature(
 					signatureModel, interactionsSignature(step), false,
 				)
-				var texts []string
-				for _, field := range []string{"content", "summary", "text"} {
-					if texts = translatorcommon.InteractionsContentTexts(step.Get(field)); len(texts) > 0 {
-						break
-					}
-				}
+				texts := translatorcommon.InteractionsThoughtTexts(step)
 				if len(texts) == 0 && signature != "" {
 					texts = []string{""}
 				}
-				for _, text := range texts {
+				for n, text := range texts {
 					block := []byte(`{"type":"thinking","thinking":""}`)
 					block, _ = sjson.SetBytes(block, "thinking", text)
-					if signature != "" {
+					if signature != "" && n == len(texts)-1 {
 						block, _ = sjson.SetBytes(block, "signature", signature)
 					}
 					out, _ = sjson.SetRawBytes(out, "content.-1", block)
@@ -164,8 +162,8 @@ func convertInteractionsEventToClaude(modelName string, rawJSON []byte, st *inte
 		st.Model = firstNonEmpty(interaction.Get("model").String(), st.Model, modelName)
 		return appendClaudeMessageStart(nil, st)
 	case "step.start", "step.delta", "step.stop":
-		index, err := strconv.Atoi(root.Get("index").Raw)
-		if err != nil || index < 0 {
+		index := st.Steps.Index(root)
+		if index < 0 {
 			return nil
 		}
 		switch eventType {
@@ -174,26 +172,104 @@ func convertInteractionsEventToClaude(modelName string, rawJSON []byte, st *inte
 		case "step.delta":
 			return interactionsStepDeltaToClaude(index, root, st)
 		default: // step.stop
+			step := root.Get("step")
 			if block, known := st.ToolBlocks[index]; known {
 				if block.Closed {
 					return nil
 				}
 				block.Closed = true
 				st.ToolBlocks[index] = block
-				return appendClaudeIndexedBlockStop(nil, block.Index)
+				out := appendClaudeIndexedBlockStop(nil, block.Index)
+				if id := firstNonEmpty(step.Get("call_id").Str, step.Get("id").Str); id != "" && id != block.ID {
+					return out
+				}
+				return appendGoogleClaudeSignature(out, st, index, step)
 			}
+			out := appendGoogleClaudeSignature(nil, st, index, step)
 			if st.ActiveStepIndex == index {
-				return appendClaudeContentBlockStop(nil, st)
+				return appendClaudeContentBlockStop(out, st)
 			}
+			return out
 		}
 	case "interaction.completed", "finish":
-		return appendClaudeMessageDelta(nil, root, st)
+		var out [][]byte
+		if translatorcommon.IsGoogleInteraction(st.Model) {
+			out = appendGoogleClaudeSnapshot(root, st)
+		}
+		return appendClaudeMessageDelta(out, root, st)
 	case "response.failed", "interaction.failed":
 		return appendClaudeError(nil, root, st)
 	case "done":
 		return appendClaudeMessageStop(nil, st)
 	}
 	return nil
+}
+
+func appendGoogleClaudeSnapshot(root gjson.Result, st *interactionsToClaudeStreamState) [][]byte {
+	steps := translatorcommon.GeminiField(root, gjson.Result.IsArray, "interaction.steps", "steps")
+	var out [][]byte
+	byID := make(map[string]int, len(st.ToolBlocks))
+	for index, block := range st.ToolBlocks {
+		byID[block.ID] = index
+	}
+	for position, step := range steps.Array() {
+		index := translatorcommon.InteractionStepIndex(step, position)
+		if index < 0 {
+			continue
+		}
+		switch step.Get("type").Str {
+		case "function_call":
+			id := interactionsToolID(step)
+			if existing, ok := byID[id]; ok {
+				out = appendGoogleClaudeSignature(out, st, existing, step)
+				continue
+			}
+			if _, known := st.ToolBlocks[index]; known || step.Get("name").Str == "" {
+				continue
+			}
+			out = append(out, interactionsStepStartToClaude(index, step, st)...)
+			byID[id] = index
+		case "thought", "model_output":
+			thought := step.Get("type").Str == "thought"
+			if !st.TextSent[index] {
+				texts := translatorcommon.InteractionsThoughtTexts(step)
+				for _, text := range texts {
+					out = appendClaudeMessageStart(out, st)
+					if thought {
+						out = appendClaudeContentBlockStart(out, "thinking", index, st)
+						out = appendClaudeContentDelta(out, "thinking_delta", "thinking", text, st.ActiveBlockIndex)
+					} else {
+						out = appendClaudeContentBlockStart(out, "text", index, st)
+						out = appendClaudeContentDelta(out, "text_delta", "text", text, st.ActiveBlockIndex)
+					}
+				}
+			}
+			if thought {
+				out = appendGoogleClaudeSignature(out, st, index, step)
+			}
+		}
+	}
+	return out
+}
+
+func appendGoogleClaudeSignature(
+	out [][]byte,
+	st *interactionsToClaudeStreamState,
+	index int,
+	part gjson.Result,
+) [][]byte {
+	sig := translatorcommon.GoogleInteractionSignature(st.Model, part)
+	if sig == "" || st.Signatures[sig] {
+		return out
+	}
+	if st.Signatures == nil {
+		st.Signatures = make(map[string]bool)
+	}
+	st.Signatures[sig] = true
+	out = appendClaudeMessageStart(out, st)
+	out = appendClaudeContentBlockStart(out, "thinking", index, st)
+	out = appendClaudeContentDelta(out, "signature_delta", "signature", sig, st.ActiveBlockIndex)
+	return appendClaudeContentBlockStop(out, st)
 }
 
 func interactionsStepStartToClaude(index int, step gjson.Result, st *interactionsToClaudeStreamState) [][]byte {
@@ -212,6 +288,13 @@ func interactionsStepStartToClaude(index int, step gjson.Result, st *interaction
 		return appendClaudeToolBlockStart(out, index, interactionsToolID(step), step, st)
 	case "thought":
 		out = appendClaudeContentBlockStart(out, "thinking", index, st)
+		for _, text := range translatorcommon.InteractionsThoughtTexts(step) {
+			st.TextSent[index] = true
+			out = appendClaudeContentDelta(out, "thinking_delta", "thinking", text, st.ActiveBlockIndex)
+		}
+		if translatorcommon.IsGoogleInteraction(st.Model) {
+			return appendGoogleClaudeSignature(out, st, index, step)
+		}
 		if signature := translatorcommon.CompatibleInteractionsSignature(
 			st.Model, interactionsSignature(step), false,
 		); signature != "" {
@@ -227,6 +310,9 @@ func interactionsStepDeltaToClaude(index int, root gjson.Result, st *interaction
 	delta := root.Get("delta")
 	tool, knownTool := st.ToolBlocks[index]
 	deltaType := delta.Get("type").String()
+	if deltaType == "thought_signature" && translatorcommon.IsGoogleInteraction(st.Model) {
+		return appendGoogleClaudeSignature(nil, st, index, delta)
+	}
 	if knownTool && (tool.Closed || deltaType != "arguments_delta") {
 		return nil
 	}
@@ -235,6 +321,7 @@ func interactionsStepDeltaToClaude(index int, root gjson.Result, st *interaction
 		out := appendClaudeMessageStart(nil, st)
 		out = appendClaudeContentBlockStart(out, "thinking", index, st)
 		text := firstNonEmpty(delta.Get("content.text").String(), delta.Get("text").String())
+		st.TextSent[index] = text != "" || st.TextSent[index]
 		return appendClaudeContentDelta(out, "thinking_delta", "thinking", text, st.ActiveBlockIndex)
 	case "thought_signature":
 		signature := translatorcommon.CompatibleInteractionsSignature(st.Model, interactionsSignature(delta), false)
@@ -268,6 +355,7 @@ func interactionsStepDeltaToClaude(index int, root gjson.Result, st *interaction
 		if text == "" {
 			return nil
 		}
+		st.TextSent[index] = true
 		out := appendClaudeMessageStart(nil, st)
 		out = appendClaudeContentBlockStart(out, "text", index, st)
 		return appendClaudeContentDelta(out, "text_delta", "text", text, st.ActiveBlockIndex)
@@ -327,11 +415,15 @@ func appendClaudeToolBlockStart(
 	if signature := translatorcommon.CompatibleInteractionsSignature(
 		st.Model, interactionsSignature(step), true,
 	); signature != "" {
+		if st.Signatures == nil {
+			st.Signatures = make(map[string]bool)
+		}
+		st.Signatures[signature] = true
 		block, _ = sjson.SetBytes(block, "content_block.signature", signature)
 	}
 	out = append(out, translatorcommon.AppendSSEEventBytes(nil, "content_block_start", block, 3))
 	arguments := interactionsClaudeInlineArguments(step)
-	tool := interactionsClaudeToolBlock{Index: st.NextBlockIndex}
+	tool := interactionsClaudeToolBlock{Index: st.NextBlockIndex, ID: id}
 	// An empty object is often a placeholder for the argument deltas that follow.
 	if arguments != "" && strings.TrimSpace(arguments[1:len(arguments)-1]) != "" {
 		tool.Inline = true
@@ -506,6 +598,9 @@ func interactionsSignature(root gjson.Result) string {
 		root.Get("thought_signature").String(),
 		root.Get("thoughtSignature").String(),
 		root.Get("extra_content.google.thought_signature").String(),
+		root.Get("extra_content.google.thoughtSignature").Str,
+		root.Get("extraContent.google.thought_signature").Str,
+		root.Get("extraContent.google.thoughtSignature").Str,
 	)
 }
 

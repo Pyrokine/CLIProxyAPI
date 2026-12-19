@@ -31,6 +31,9 @@ type interactionsToResponsesStreamState struct {
 	ToolIdentity       *translatorcommon.ResponsesToolIdentity
 	PatchTools         map[string]bool
 	ReasoningDone      map[int]bool
+	Steps              translatorcommon.InteractionStepCursor
+	OutputSteps        map[int]int
+	NextOutput         int
 	DevinReasoning     translatorcommon.DevinResponsesReasoning
 	Err                error
 }
@@ -183,11 +186,32 @@ func convertInteractionsResponseToOpenAIResponsesNonStream(
 	}
 	forAntigravity := isAntigravityModel(model)
 	devinReasoning := translatorcommon.DevinResponsesReasoningFromContext(ctx)
+	previousSignature := ""
 	steps.ForEach(
-		func(_, step gjson.Result) bool {
+		func(position, step gjson.Result) bool {
+			sig := translatorcommon.GoogleInteractionSignature(signatureModel, step)
+			if step.Get("type").Str == "function_call" && sig != "" && sig != previousSignature &&
+				devinReasoning.Validate == nil {
+				thought, _ := sjson.SetBytes(
+					[]byte(`{"type":"reasoning","summary":[],"status":"completed"}`),
+					"encrypted_content",
+					sig,
+				)
+				thought, _ = sjson.SetBytes(thought, "id", fmt.Sprintf("rs_%d", position.Int()))
+				out, _ = sjson.SetRawBytes(out, "output.-1", thought)
+			}
+			previousSignature = ""
+			if step.Get("type").Str == "thought" {
+				previousSignature = sig
+			}
 			if item, ok := interactionsStepToResponsesOutput(
 				step, signatureModel, forAntigravity, devinReasoning.Validate,
 			); ok {
+				if step.Get("type").Str == "function_call" && gjson.GetBytes(item, "call_id").Str == "" {
+					id := fmt.Sprintf("call_%d", position.Int())
+					item, _ = sjson.SetBytes(item, "id", id)
+					item, _ = sjson.SetBytes(item, "call_id", id)
+				}
 				item = restoreInteractionsResponseTool(item, identity, "")
 				if devinReasoning.Remember != nil && interactionTerminalStatus(root) == "completed" {
 					if raw := gjson.GetBytes(item, "encrypted_content").String(); raw != "" {
@@ -497,6 +521,11 @@ func convertInteractionsEventToResponses(
 	if st.Completed && eventType != "done" {
 		return nil
 	}
+	google := translatorcommon.IsGoogleInteraction(st.Model) && st.DevinReasoning.Validate == nil &&
+		len(st.PatchTools) == 0
+	if google && strings.HasPrefix(eventType, "step.") {
+		return googleInteractionStep(modelName, root, st)
+	}
 	switch eventType {
 	case "interaction.created":
 		return [][]byte{
@@ -555,6 +584,9 @@ func convertInteractionsEventToResponses(
 				return nil
 			}
 		}
+		if google {
+			events = append(events, googleResponsesSnapshot(root, st)...)
+		}
 		if event := responsesCompletedEvent(modelName, root, st); len(event) > 0 {
 			events = append(events, event)
 		}
@@ -573,6 +605,189 @@ func convertInteractionsEventToResponses(
 		return [][]byte{[]byte("data: [DONE]\n\n")}
 	}
 	return nil
+}
+
+func googleResponsesSnapshot(root gjson.Result, st *interactionsToResponsesStreamState) [][]byte {
+	var events [][]byte
+	steps := translatorcommon.GeminiField(root, gjson.Result.IsArray, "interaction.steps", "steps")
+	byID := make(map[string]int, len(st.FunctionCalls))
+	for index, call := range st.FunctionCalls {
+		byID[call.CallID], byID[call.ID] = index, index
+	}
+	for position, step := range steps.Array() {
+		source := translatorcommon.InteractionStepIndex(step, position)
+		if source < 0 {
+			continue
+		}
+		kind := step.Get("type").Str
+		index, known := st.OutputSteps[source]
+		known = known && st.ItemTypes[index] == kind
+		sig := translatorcommon.GoogleInteractionSignature(st.Model, step)
+		switch kind {
+		case "function_call":
+			if id := firstNonEmpty(step.Get("call_id").Str, step.Get("id").Str); id != "" {
+				if !known || st.FunctionCalls[index] == nil ||
+					(st.FunctionCalls[index].CallID != id && st.FunctionCalls[index].ID != id) {
+					index, known = byID[id]
+				}
+			}
+			if sig != "" {
+				events = append(events, googleResponsesThought(st, sig, nil)...)
+			}
+		case "thought":
+			texts := translatorcommon.InteractionsThoughtTexts(step)
+			if !known {
+				if sig != "" || len(texts) > 0 {
+					events = append(events, googleResponsesThought(st, sig, texts)...)
+				}
+				continue
+			}
+			if sig != "" && st.ReasoningEncrypted[index] == "" {
+				if st.ReasoningDone[index] {
+					events = append(events, googleResponsesThought(st, sig, nil)...)
+				} else {
+					st.ReasoningEncrypted[index] = sig
+				}
+			}
+			if !st.ReasoningDone[index] && len(st.ReasoningSummaries[index]) == 0 {
+				for _, text := range texts {
+					recordResponsesReasoningSummary(st, index, text)
+					events = append(
+						events,
+						responsesReasoningSummaryEvent("response.reasoning_summary_text.delta", index, text, st),
+					)
+				}
+			}
+			continue
+		case "model_output":
+			if known && st.TextOutputs[index] != nil {
+				continue
+			}
+		default:
+			continue
+		}
+		if !known {
+			index = st.NextOutput
+			st.NextOutput++
+			event, _ := sjson.SetRawBytes([]byte(fmt.Sprintf(`{"index":%d}`, index)), "step", []byte(step.Raw))
+			events = append(events, interactionsStepStartToResponses(st.Model, gjson.ParseBytes(event), st)...)
+		}
+		if call := st.FunctionCalls[index]; call != nil {
+			byID[call.CallID], byID[call.ID] = index, index
+			if call.ItemDoneEmitted {
+				continue
+			}
+			if call.Arguments.Len() == 0 && step.Get("arguments").Exists() {
+				call.Snapshot = jsonStringValue(step.Get("arguments"), "{}")
+			}
+		} else if kind == "model_output" {
+			for _, text := range translatorcommon.InteractionsContentTexts(step.Get("content")) {
+				delta, _ := sjson.SetBytes([]byte(fmt.Sprintf(`{"index":%d}`, index)), "delta.text", text)
+				events = append(events, interactionsStepDeltaToResponses(gjson.ParseBytes(delta), st)...)
+			}
+		}
+		stop := gjson.Parse(fmt.Sprintf(`{"index":%d}`, index))
+		events = append(events, interactionsStepStopToResponses(stop, st)...)
+	}
+	for i := 0; i < st.NextOutput; i++ {
+		if st.ItemTypes[i] == "thought" && !st.ReasoningDone[i] {
+			events = append(events, interactionsStepStopToResponses(gjson.Parse(fmt.Sprintf(`{"index":%d}`, i)), st)...)
+		}
+	}
+	return events
+}
+
+func googleResponsesThought(st *interactionsToResponsesStreamState, sig string, texts []string) [][]byte {
+	for _, prior := range st.ReasoningEncrypted {
+		if sig != "" && prior == sig {
+			return nil
+		}
+	}
+	index := st.NextOutput
+	st.NextOutput++
+	raw, _ := sjson.SetBytes(
+		[]byte(fmt.Sprintf(`{"index":%d,"step":{"type":"thought"}}`, index)),
+		"step.signature",
+		sig,
+	)
+	root := gjson.ParseBytes(raw)
+	events := interactionsStepStartToResponses(st.Model, root, st)
+	for _, text := range texts {
+		recordResponsesReasoningSummary(st, index, text)
+		events = append(
+			events,
+			responsesReasoningSummaryEvent("response.reasoning_summary_text.delta", index, text, st),
+		)
+	}
+	return append(events, interactionsStepStopToResponses(root, st)...)
+}
+
+func googleInteractionStep(model string, root gjson.Result, st *interactionsToResponsesStreamState) [][]byte {
+	source := st.Steps.Index(root)
+	if source < 0 {
+		return nil
+	}
+	if st.OutputSteps == nil {
+		st.OutputSteps = make(map[int]int)
+	}
+	step := root.Get("step")
+	kind := root.Get("event_type").Str
+	sig := translatorcommon.GoogleInteractionSignature(st.Model, step)
+	if kind == "step.delta" {
+		sig = translatorcommon.GoogleInteractionSignature(st.Model, root.Get("delta"))
+	}
+	var events [][]byte
+	index, known := st.OutputSteps[source]
+	if known && st.FunctionCalls[index] != nil && kind != "step.start" {
+		call := st.FunctionCalls[index]
+		if id := firstNonEmpty(step.Get("call_id").Str, step.Get("id").Str); id != "" && id != call.ID &&
+			id != call.CallID {
+			return nil
+		}
+	}
+	if sig != "" && (step.Get("type").Str == "function_call" || known && st.ItemTypes[index] == "function_call") {
+		events = googleResponsesThought(st, sig, nil)
+	}
+	if !known {
+		if kind == "step.stop" && sig == "" {
+			return events
+		}
+		index = st.NextOutput
+		st.NextOutput++
+		st.OutputSteps[source] = index
+	}
+	indexed, _ := sjson.SetBytes([]byte(root.Raw), "index", index)
+	root = gjson.ParseBytes(indexed)
+	if !known && kind != "step.start" && (sig != "" || root.Get("delta.type").Str == "thought_summary") {
+		initial := gjson.Parse(fmt.Sprintf(`{"index":%d,"step":{"type":"thought"}}`, index))
+		events = append(events, interactionsStepStartToResponses(model, initial, st)...)
+	}
+	if sig != "" && st.ItemTypes[index] == "thought" {
+		if st.ReasoningDone[index] {
+			return append(events, googleResponsesThought(st, sig, nil)...)
+		}
+		st.ReasoningEncrypted[index] = sig
+	}
+	switch kind {
+	case "step.start":
+		events = append(events, interactionsStepStartToResponses(model, root, st)...)
+		if step.Get("type").Str == "thought" {
+			for _, text := range translatorcommon.InteractionsThoughtTexts(step) {
+				recordResponsesReasoningSummary(st, index, text)
+				events = append(
+					events,
+					responsesReasoningSummaryEvent("response.reasoning_summary_text.delta", index, text, st),
+				)
+			}
+		}
+	case "step.delta":
+		if root.Get("delta.type").Str != "thought_signature" {
+			events = append(events, interactionsStepDeltaToResponses(root, st)...)
+		}
+	case "step.stop":
+		events = append(events, interactionsStepStopToResponses(root, st)...)
+	}
+	return events
 }
 
 func interactionsStepToResponsesOutput(
@@ -608,7 +823,7 @@ func interactionsStepToResponsesOutput(
 		if signature := interactionsThoughtSignature(step, modelName, validateDevin); signature != "" {
 			item, _ = sjson.SetBytes(item, "encrypted_content", signature)
 		}
-		for _, text := range interactionsContentTexts(step.Get("content")) {
+		for _, text := range translatorcommon.InteractionsThoughtTexts(step) {
 			part := []byte(`{"type":"summary_text","text":""}`)
 			part, _ = sjson.SetBytes(part, "text", text)
 			item, _ = sjson.SetRawBytes(item, "summary.-1", part)

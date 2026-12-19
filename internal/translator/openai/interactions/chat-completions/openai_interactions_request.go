@@ -99,6 +99,15 @@ func appendOpenAIMessageToInteractions(
 			toolCalls.ForEach(
 				func(_, toolCall gjson.Result) bool {
 					if step, ok := openAIToolCallToInteractionsStep(toolCall, forAntigravity); ok {
+						if sig := translatorcommon.GoogleInteractionSignature(
+							gjson.GetBytes(out, "model").Str, toolCall,
+						); sig != "" {
+							out, _ = sjson.SetRawBytes(
+								out,
+								"input.-1",
+								translatorcommon.GoogleInteractionThought(sig, nil),
+							)
+						}
 						if id := toolCall.Get("id").String(); id != "" {
 							toolNamesByID[id] = gjson.GetBytes(step, "name").String()
 						}
