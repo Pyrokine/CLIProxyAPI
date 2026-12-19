@@ -1,46 +1,270 @@
 # Changelog
 
+## v8.1.31-aug.1
+
+### Release basis
+
+- Previous fork release: v8.1.15-aug.1 (`89aeed35b6b4c0ec663f0c27516f82e1fd24fd15`)
+- Upstream comparison:
+  [v8.1.15 through v8.1.31](https://github.com/router-for-me/CLIProxyAPI/compare/v8.1.15...v8.1.31), ending at
+  `4bcc50d0f164888104a1b64a79bb95dd3a459965`
+- Fork point: `09fec34e1cdfd99ac79be458fff29f94b834dbcc`
+- Commit attribution: this fork adapts selected upstream provider, model, routing, translation, Home and plugin changes.
+  Grouped performance metrics, cache hit samples, request pagination, Pro Max eligibility, pricing, dependency updates
+  and release packaging are fork changes.
+- Paired panel / 配套面板: CPAM v1.29.8-aug.1
+
+### English
+
+#### Features
+
+1. Use `/usage/performance` with `group_by` and a matching model, credential or API key filter to compare
+   throughput, time to first byte and duration. Without selected values, the group list is empty.
+2. Usage totals and charts pair input and cache reads in `tokens.cache_hit` for token-weighted cache hit rates.
+3. Codex adds GPT-6.3 Astra for Team, Business, Go, Plus, Pro and eligible Pro Max accounts. Free excludes it.
+4. Astra estimates use OpenAI API rates for Fast and Batch and the Codex multiplier for Fast. Above 272,000 input
+   tokens, long-context rates apply to the full request. Estimates do not measure subscription charges.
+5. Use your own OAuth app to sign in to Google AI Ultra via `--google-ultra-login`, the terminal UI or the panel.
+6. Stream with five built-in Ultra models, view monthly quota and reset time, or sign in again for one account.
+7. Nano Banana 3 supports generation, masked edits and mixed text and images on Gemini, AI Studio and Vertex.
+   Vertex routes this model to `global` even when a region is configured.
+8. Vertex can advertise `max-context-length` per model and stream function arguments on supported native routes.
+9. Devin adds GPT-6.3 Astra, Ergo 1.0 and SWE-2.1 Priority. Meta adds Muse Ember 1.1.
+10. Antigravity discovers Gemini variants per credential. Only variants in the same family can inherit search support.
+11. Codex shows Ultra and Persistent on supported clients and models. GPT-6.2 and GPT-6.3 Astra advertise native search.
+12. The Codex client catalog adds Ultrafast alongside Fast for GPT-6.2 Sol.
+13. Enable `http-to-websockets` per Codex credential independently of the native `websockets` setting.
+14. Override `disable-image-generation` per Codex key. Clear the override to inherit the global policy.
+15. Add client product names to `client.codex.extra-user-agents` for Codex tool handling without granting login access.
+16. Opt into gzip for official Claude requests of 4,096 bytes or more. CPA compresses only when it saves space.
+17. Configure Meta HTTP/1.1 pooling separately. When enabled, it defaults to 2 idle connections per host for 60 seconds.
+18. Set `cooldown-status-code` from 400 to 599 when all eligible credentials are cooling down. The default is 429.
+19. Plugins can report usage beyond token counts. Non-Responses executors can generate compaction summaries.
+
+#### Bug Fixes
+
+1. Cache hit rates include reported zero reads. Missing or invalid reads and cache writes do not count.
+2. Multi-credential history queries can use a time index for counts and paging when SQLite lacks index statistics.
+3. Repeated registrations count once per client. Model refreshes preserve active restrictions on retained routes.
+4. Registered `auto` and exact aliases take priority. Excluded Antigravity and OAuth plugin models remain editable.
+5. Codex refreshes reasoning settings by exact model and lists only input types shared by all routes for that model.
+6. Pi sees native grammar only on eligible Codex text routes. Home keeps its own model names, visibility and tools.
+7. Codex keeps commentary, answers and citations in order and matches late tool results by unambiguous call ID.
+8. Codex keeps feature headers over HTTP and WebSocket. Usage for follow-up turns retains the active reasoning effort.
+9. Codex retries over HTTP only for eligible handshake rejections before sending a request, never after cancellation.
+10. Codex scopes prompt caches by model. A failed WebSocket retry leaves the last completed turn intact.
+11. ChatGPT Codex accepts inline audio. Unsupported video fails before dispatch, and Muse gets no automatic image tool.
+12. Image requests use eligible credentials. Grok maps 1920x1080 and 1080x1920 to 16:9 and 9:16, defaulting to 2K.
+13. Responses to Chat conversion keeps text with each tool call ID and sends attachments with the next user message.
+14. Copilot Grok skips unsupported automation tools. Codex and Copilot OpenAI Responses keep numeric tool types.
+    Copilot Chat still converts selected fields to integers.
+15. Gemini and Antigravity accept field aliases, nulls and numeric enums for tool and thinking settings.
+16. Google tool results keep inline media and exact integers. Schema conversion retains shared constraints and `oneOf`.
+17. Google Interactions keeps late signatures and tool arguments with the right step, including snapshot-only replies.
+18. Google streams preserve error status and retry delays, accept a standalone `[DONE]` and still reject truncated JSON.
+19. Antigravity isolates replay by caller and credential, pairs Claude calls missing IDs and keeps valid request IDs.
+20. Antigravity honors retry delays for temporary limits and disables accounts on confirmed terms-of-service denials.
+21. With a Claude 5.5 output schema, Antigravity passes the schema as an instruction. It preserves `NONE`;
+    other tool modes use `AUTO` without an allowed-function list.
+22. Claude keeps mid-session system messages and supported tool additions in place, resolving only unique short names.
+23. Claude keeps TTLs and drops global scope after a private cache marker. OpenCode child sessions keep separate dates.
+24. Claude retries once without gzip on HTTP 415 or an HTTP 400 that explicitly rejects the request encoding.
+25. CPA disables a Claude credential on confirmed `account_on_hold` until re-enabled. Expired grants prompt sign-in.
+26. Devin waits for a complete thought signature before sending subsequent Claude content or tool calls.
+27. Meta and Kimi resolve local tool schema references and retain the original schema when expansion is unsafe.
+28. Final Gemini usage overrides previews. Codex replies in Gemini format separate cached, reasoning and visible tokens.
+29. Meta retains usage after successful stream delivery, even when the connection closes immediately afterward.
+30. Exhausted shared subscriptions return an account-level 429. A 503 lists mixed causes when no route is available.
+31. HTTP 405, Cloudflare 1010 and Devin content-policy refusals affect only the current request by default.
+32. Canceling before the first chunk avoids a false cooldown. Late confirmed limits update only the credential used.
+33. Quota recovery preserves unrelated failures. Renewals update expiry, and each model keeps its own cooldown.
+34. Concurrent Codex renewals share results and honor imported outcomes. ChatGPT sign-in uses the initiating session.
+35. Linux Codex renewal needs read and search access to the credential directory but only search access to its parents.
+36. Files and remote stores retain credential types, aliases and plugin prefixes. Stored API keys skip OAuth refresh.
+37. Usage identifies stored keys by index, separately from configured keys. xAI login uses the supplied HTTP client.
+38. YAML accepts management keys that match fixed field names while still checking for plaintext copies elsewhere.
+39. Home maintains heartbeats during command probes, follows failover and retries feedback without double counting.
+40. Plugin route changes during management requests return 409. Legacy plugins loaded mid-stream wait for the next call.
+41. Errors omit private account details and sensitive headers but retain the status and trusted retry delay.
+42. Home no longer attributes a failed request to a replacement credential when the ownership error is wrapped.
+
+#### Dependencies
+
+1. Building the server, SDK and four plugin examples requires Go 1.27.5. The Docker runtime uses Alpine 3.25.1.
+2. Updated Go dependencies include go-git 5.19.5, GJSON 1.21.3, x/crypto 0.62.0 and modernc libc 1.83.3.
+3. Release and quality tools now use GoReleaser 2.20.6, Govulncheck 1.11.0 and Prettier 3.10.3.
+
+#### Distribution and compatibility
+
+1. CPA supports CPAM v1.23.1-aug.1 or later. CPAM v1.29.8-aug.1 requires CPA v8.0.23-aug.7 or later.
+2. Docker bundles CPAM v1.29.8-aug.1 on both architectures. Publish CPAM before image builds; install CPA before CPAM.
+3. Management API `/v0`, SDK `/v6` and plugin ABI 1 remain in use. Schema 13 lets plugins omit request bodies by phase.
+4. SQLite rebuilds cache hit samples from retained requests on upgrade, preserving costs and the usage data format.
+5. Gemini 4 Neon, Nano Banana 3 and Muse Ember 1.1 have no default price until provider rates are verified.
+6. The Codex catalog hides GPT-5.6 Sol and Terra and suggests GPT-6.2 Sol and GPT-6.1 Terra, respectively.
+7. Google AI Ultra uses Gemini Interactions. Home handles login centrally. Only monthly exhaustion pauses all models.
+8. Existing streams report the configured cooldown code in an error event. The original 429 and retry delay stay intact.
+9. Codex hides Persistent below client 0.177.0. Models also need instructions and a positive time budget per turn.
+10. Google AI Ultra returns 501 for `countTokens` and `responses/compact`, which it does not support.
+11. CPA skips invalid plugin management routes and routes that conflict with built-in paths. Management callbacks
+    omit authentication headers and the resource session cookie.
+
+### 简体中文
+
+#### 功能
+
+1. `/usage/performance` 按 `group_by` 及相应筛选值比较各模型、凭证或 API Key 的吞吐量、首字节耗时和总耗时，未选择对应值时分组为空
+2. 用量汇总和图表通过 `tokens.cache_hit` 返回同一批请求的输入量与缓存读取量，可按 Token 加权计算命中率
+3. Codex 的 Team、Business、Go、Plus、Pro 和符合条件的 Pro Max 账号新增 GPT-6.3 Astra，Free 套餐不包含该模型
+4. Astra 按 OpenAI API 的 Fast 和 Batch 费率或 Codex Fast 倍率估算费用，输入超过 272,000 个 Token 时，整次请求按长上下文费率计价；估算值与订阅实际扣费分开记录
+5. 使用自有 OAuth 应用，通过 `--google-ultra-login`、终端界面或面板登录 Google AI Ultra
+6. Google AI Ultra 的五个内置模型支持流式推理，可查看月度剩余额度和重置时间，也可指定账号重新登录
+7. Gemini、AI Studio 和 Vertex 支持用 Nano Banana 3 生成和编辑图片，可使用蒙版并保留图文混合结果；Vertex 始终将该模型路由到 `global`，即使已指定区域
+8. Vertex 可按模型声明 `max-context-length`，支持的原生接口可开启流式函数参数
+9. Devin 新增 GPT-6.3 Astra、Ergo 1.0 和 SWE-2.1 Priority，Meta 新增 Muse Ember 1.1
+10. Antigravity 按凭证发现 Gemini 模型变体，搜索能力仅在同一模型组内继承
+11. Codex 按模型和客户端能力显示 Ultra 与 Persistent，GPT-6.2 和 GPT-6.3 Astra 声明支持原生搜索
+12. Codex 客户端目录为 GPT-6.2 Sol 增加 Ultrafast 档位，保留 Fast 档位
+13. Codex 可按凭证开启 `http-to-websockets`，与原生 `websockets` 开关独立
+14. Codex 可按密钥设置 `disable-image-generation`，清空后继承全局生图策略
+15. `client.codex.extra-user-agents` 可添加适用 Codex 工具规则的客户端产品名，登录权限保持不变
+16. Claude 官方接口可选 gzip，正文至少为 4,096 字节且压缩后更小时才启用
+17. Meta 可单独配置 HTTP/1.1 连接池，启用后每台主机默认保留 2 条空闲连接，空闲超时为 60 秒
+18. 所有可用凭证均在冷却时，`cooldown-status-code` 可指定客户端状态码，范围为 400 至 599，默认 429
+19. 插件可单独上报 Token 以外的计量数据，非 Responses 执行器也可生成上下文压缩摘要
+
+#### 修复
+
+1. 计算缓存命中率时，明确上报零读取的请求计入样本，忽略读取量缺失或无效的请求，缓存写入量不计入命中量
+2. SQLite 缺少索引统计时，多凭证请求明细可按时间索引计数和分页
+3. 同一客户端重复注册同一模型只计一次，刷新模型时保留仍适用于现有路由的限制
+4. 显式注册的 `auto` 和完整别名优先使用，已排除的 Antigravity 和 OAuth 插件模型仍可编辑
+5. Codex 按精确型号更新推理设置，同名模型只展示各条路由共同支持的输入类型
+6. Pi 仅在符合条件的 Codex 文本路由上显示原生语法支持，Home 保留自己的模型名称、可见性和工具能力
+7. Codex 按顺序保留说明、正文和引用，跨消息返回的工具结果按唯一调用 ID 匹配
+8. HTTP 和 WebSocket 请求保留 Codex 功能请求头，续接请求按当时的推理档位记录用量
+9. Codex 仅在请求尚未发出且握手拒绝符合重试条件时改用 HTTP，已取消的请求停止重试
+10. Codex 按模型隔离提示缓存，WebSocket 重试失败后仍保留上一次已完成的对话
+11. ChatGPT Codex 支持内联音频，发送前拒绝不支持的视频输入，Muse 不再自动添加生图工具
+12. 图片请求仅选用符合条件的凭证，Grok 将 1920x1080 和 1080x1920 映射为 16:9 和 9:16，默认使用 2K
+13. Responses 转 Chat 时，按调用 ID 匹配并行工具结果和原文，图片和文件随下一条用户消息发送
+14. Copilot Grok 过滤不支持的自动化工具，Codex 和 Copilot 的 OpenAI Responses 路由保留工具参数的数值类型，Copilot Chat 仍会把指定字段转为整数
+15. Gemini 和 Antigravity 的工具与思考设置兼容字段别名、空值和数字枚举
+16. Google 工具结果保留内联媒体和精确整数，Schema 转换保留共有约束及 `oneOf` 互斥语义
+17. Google Interactions 将延迟到达的签名和工具参数归入对应步骤，也能处理仅返回完整快照的响应
+18. Google 流式响应保留错误状态和重试时间，识别独立的 `[DONE]`，遇到截断的 JSON 仍会报错
+19. Antigravity 按调用方和凭证隔离历史回放，匹配缺少 ID 的 Claude 工具调用与结果，保留有效请求 ID
+20. Antigravity 遇到临时限额时遵守重试间隔，收到明确的服务条款拒绝后停用对应账号
+21. 通过 Antigravity 调用 Claude 5.5 并提供输出 Schema 时，CPA 将格式要求写入指令；工具模式为 `NONE` 时保留原值，其他模式改为 `AUTO` 并移除允许调用的函数名单
+22. Claude 保留会话中途的系统消息和受支持的新增工具，仅在短工具名唯一时解析对应工具
+23. Claude 保留缓存 TTL，私有缓存标记之后的内容不再标为全局缓存，OpenCode 子会话分别记录日期
+24. Claude 请求收到 HTTP 415，或收到明确拒绝正文编码的 HTTP 400 时，使用未压缩的原文重试一次
+25. CPA 确认 Claude 返回 `account_on_hold` 后停用对应凭证，直至手动重新启用；授权过期时提示重新登录
+26. Devin 转 Claude 时等待思考签名完整后再发送后续内容或工具调用
+27. Meta 和 Kimi 展开工具 Schema 中的本地引用，无法安全展开时保留原定义
+28. Gemini 正式用量优先于预览值，Codex 转 Gemini 时分别统计缓存、推理和可见输出 Token
+29. Meta 流式响应交付成功后，即使连接立即关闭也保留用量
+30. 共享订阅额度耗尽时返回账号级 429，多种原因同时导致无可用路由时通过 503 列出原因
+31. HTTP 405、Cloudflare 1010 和 Devin 内容策略拒绝默认仅影响当前请求
+32. 首块返回前取消请求不再误触发冷却，随后确认的限额只更新实际使用的凭证
+33. 额度恢复时保留其他独立故障，续期后更新到期时间，单个模型的冷却不再影响其他模型
+34. 同一份 Codex 授权的并发续期共用结果，保留导入的续期状态，ChatGPT 登录绑定发起会话
+35. 在 Linux 上续期 Codex 凭证时，凭证目录需要读和搜索权限，上级目录只需搜索权限
+36. 本地文件和远端存储保留认证类型、别名及插件前缀，存储的 API Key 跳过 OAuth 续期
+37. 存储密钥的用量以凭证索引标识，与配置密钥分开统计，xAI 登录沿用调用方提供的 HTTP 客户端
+38. YAML 允许管理密钥与固定字段同名，仍会检查其他位置的明文副本
+39. Home 在命令探测期间保持心跳，故障转移后使用当前目标，重试状态反馈时不重复计量
+40. 请求期间插件管理路由发生变化时返回 409，流中途加载的旧插件等待下一次完整请求
+41. 错误响应省略私有账号信息和敏感响应头，保留状态码与可信重试时间
+42. 凭证被替换后，即使归属错误经多层传递，Home 也不会把旧请求的失败记到新凭证上
+
+#### 依赖
+
+1. 编译服务端、SDK 及四个插件示例至少需要 Go 1.27.5，Docker 运行镜像使用 Alpine 3.25.1
+2. Go 依赖更新包括 go-git 5.19.5、GJSON 1.21.3、x/crypto 0.62.0 和 modernc libc 1.83.3
+3. 发布和检查工具更新至 GoReleaser 2.20.6、Govulncheck 1.11.0 和 Prettier 3.10.3
+
+#### 发行与兼容
+
+1. CPA 最低支持 CPAM v1.23.1-aug.1，配套面板 CPAM v1.29.8-aug.1 最低要求 CPA v8.0.23-aug.7
+2. 两种架构的 Docker 镜像均内置 CPAM v1.29.8-aug.1，构建镜像前先发布面板，安装时先升级 CPA，再升级面板
+3. 沿用管理 API `/v0`、SDK `/v6` 和插件 ABI 1，Schema 13 支持插件按回调阶段省略请求正文
+4. 升级时 SQLite 根据保留的请求明细重建缓存命中样本，原有费用和用量数据格式保持不变
+5. Gemini 4 Neon、Nano Banana 3 和 Muse Ember 1.1 的原厂费率尚未核实，暂列为未定价
+6. Codex 目录隐藏 GPT-5.6 Sol 和 Terra，分别推荐改用 GPT-6.2 Sol 和 GPT-6.1 Terra
+7. Google AI Ultra 使用 Gemini Interactions，Home 由控制面管理登录，仅在月额度耗尽时暂停该凭证的所有模型
+8. 已开始的流通过错误事件返回配置的冷却状态码，内部保留原始 429 和重试时间
+9. Codex 客户端版本低于 0.177.0 时隐藏 Persistent，模型还需提供该模式的指令与有效的单轮时间预算
+10. Google AI Ultra 暂不支持 `countTokens` 和 `responses/compact`，调用时返回 501
+11. 插件管理路由会跳过无效路径和与内置路由冲突的路径，管理回调不再传递认证请求头和资源会话 Cookie
+
 ## v8.1.15-aug.1
 
 ### Release basis
 
 - Previous fork release: v8.1.11-aug.1 (`237df052aac533df6eeef663a517dbca2fb5b988`)
-- Upstream comparison: [v8.1.11 through v8.1.15](https://github.com/router-for-me/CLIProxyAPI/compare/v8.1.11...v8.1.15), ending at `720de54a1f26acd9dc50b08ae7132ba5ba2fbc80`
+- Upstream comparison:
+  [v8.1.11 through v8.1.15](https://github.com/router-for-me/CLIProxyAPI/compare/v8.1.11...v8.1.15), ending at
+  `720de54a1f26acd9dc50b08ae7132ba5ba2fbc80`
 - Fork point: `09fec34e1cdfd99ac79be458fff29f94b834dbcc`
-- Commit attribution: selected upstream authentication, provider, tool, configuration, and stream-delivery changes were adapted to this fork's existing APIs. Management recovery, custom Claude-compatible probes, caller-scoped WebSocket caches, request performance and billing corrections, `[1m]` compatibility, dependency updates, and release preparation are fork changes.
+- Commit attribution: selected upstream authentication, provider, tool, configuration, and stream-delivery changes were
+  adapted to this fork's existing APIs. Management recovery, custom Claude-compatible probes, caller-scoped WebSocket
+  caches, request performance and billing corrections, `[1m]` compatibility, dependency updates, and release preparation
+  are fork changes.
 - Paired panel / 配套面板: CPAM v1.29.5-aug.1
 
 ### English
 
 #### Features
 
-1. Configure the general, Codex client, and Devin model catalogs independently with a URL or server-local absolute path. Startup, configuration reload, and manual refresh use the same source and proxy settings; failed reads retain the last valid catalog.
-2. Discover models and test connectivity for a custom Claude-compatible API key, including an unsaved draft. Saved keys stay bound to their configured origin and path; redirects retain the same HTTPS origin and public-address checks.
-3. Copilot Grok supports fixed model routes and Responses tool conversion, including custom tools and client tool search. Malformed or truncated calls report a failure.
-4. Request history filters client-requested modes separately from observed processing modes. Performance queries return throughput, first-response time, and total-duration statistics.
-5. Explicit Codex reset-credit selection preserves the selected credit and operation IDs and validates current eligibility. Unknown operation outcomes retain the existing no-replay behavior.
+1. Configure the general, Codex client, and Devin model catalogs independently with a URL or server-local absolute path.
+   Startup, configuration reload, and manual refresh use the same source and proxy settings;
+   failed reads retain the last valid catalog.
+2. Discover models and test connectivity for a custom Claude-compatible API key, including an unsaved draft.
+   Saved keys stay bound to their configured origin and path; redirects retain the same HTTPS origin and public-address
+   checks.
+3. Copilot Grok supports fixed model routes and Responses tool conversion, including custom tools and client tool
+   search. Malformed or truncated calls report a failure.
+4. Request history filters client-requested modes separately from observed processing modes.
+   Performance queries return throughput, first-response time, and total-duration statistics.
+5. Explicit Codex reset-credit selection preserves the selected credit and operation IDs and validates current
+   eligibility. Unknown operation outcomes retain the existing no-replay behavior.
 
 #### Bug Fixes
 
-1. Edit YAML without losing its original encoding, BOM, line endings, scalar spelling, or archived documents. Conditional saves still reject a changed file before replacing it.
-2. Management sign-in reports the next available verification time separately from the source-IP ban deadline. A successful recovery sign-in preserves the ban for unverified credentials.
-3. Plugin sign-in migrates credentials to `.json` names only for the matching provider, account, and file version. Targeted sign-in completes after persistence and publication; failures preserve the previous credential.
-4. Claude retains account plan information, caller-selected cache TTLs, credential-scoped device and session identity, rate-limit response headers, and billing continuity after payload rules rewrite the system prompt.
-5. Antigravity retains refreshed tokens and scopes before publishing a terminal account state. Reasoning replay, signature aliases, numeric thinking levels, and tool results preserve the credential and request that own them.
+1. Edit YAML without losing its original encoding, BOM, line endings, scalar spelling, or archived documents.
+   Conditional saves still reject a changed file before replacing it.
+2. Management sign-in reports the next available verification time separately from the source-IP ban deadline.
+   A successful recovery sign-in preserves the ban for unverified credentials.
+3. Plugin sign-in migrates credentials to `.json` names only for the matching provider, account, and file version.
+   Targeted sign-in completes after persistence and publication; failures preserve the previous credential.
+4. Claude retains account plan information, caller-selected cache TTLs, credential-scoped device and session identity,
+   rate-limit response headers, and billing continuity after payload rules rewrite the system prompt.
+5. Antigravity retains refreshed tokens and scopes before publishing a terminal account state.
+   Reasoning replay, signature aliases, numeric thinking levels, and tool results preserve the credential and request
+   that own them.
 6. Codex service tiers share one normalization rule; GPT-6 local token estimation is updated.
-7. Gemini and Vertex preserve response identity, tool arguments, usage, and finish reasons across protocol conversions. Kimi recognizes event-only terminal responses; AI Studio retains received content and usage when its relay fails. Gemini CLI streams retain text and usage with the updated JSON parser.
-8. Scheduler rejections retain the upstream status, body, and trusted retry delay. Safe redispatch uses the same eligible-pool snapshot; pool-wide overload closes a Responses WebSocket with code 1013. Plugin and WebSocket completion wait for delivery confirmation.
-9. Responses WebSocket tool caches are isolated by authenticated caller and session, or by connection when caller identity is absent.
-10. `[1m]` hints retain the selected model snapshot through final target validation; provider-advertised context limits still apply.
+7. Gemini and Vertex preserve response identity, tool arguments, usage, and finish reasons across protocol conversions.
+   Kimi recognizes event-only terminal responses; AI Studio retains received content and usage when its relay fails.
+   Gemini CLI streams retain text and usage with the updated JSON parser.
+8. Scheduler rejections retain the upstream status, body, and trusted retry delay.
+   Safe redispatch uses the same eligible-pool snapshot; pool-wide overload closes a Responses WebSocket with code 1013.
+   Plugin and WebSocket completion wait for delivery confirmation.
+9. Responses WebSocket tool caches are isolated by authenticated caller and session, or by connection when caller
+   identity is absent.
+10. `[1m]` hints retain the selected model snapshot through final target validation;
+    provider-advertised context limits still apply.
 11. Billing and historical recalculation read canonical accounting evidence when recorded tiers conflict.
 
 #### Dependencies
 
-1. The existing Go modules retain Go 1.27.4 and adopt the compatible dependency releases available on 2026-12-07, including GJSON 1.21.2, SJSON 1.2.12, x/crypto 0.60.0, and modernc libc 1.83.0. Prettier is 3.10.2.
+1. The existing Go modules retain Go 1.27.4 and adopt the compatible dependency releases available on 2026-12-07,
+   including GJSON 1.21.2, SJSON 1.2.12, x/crypto 0.60.0, and modernc libc 1.83.0. Prettier is 3.10.2.
 
 #### Distribution and compatibility
 
-1. Docker images pair both architectures with CPAM v1.29.5-aug.1. Publish the panel before the server image build; when installing this pair, upgrade CPA before the panel.
+1. Docker images pair both architectures with CPAM v1.29.5-aug.1. Publish the panel before the server image build;
+   when installing this pair, upgrade CPA before the panel.
 
 ### 简体中文
 
@@ -60,7 +284,8 @@
 4. Claude 保留账号套餐、调用方指定的缓存 TTL、凭证作用域的设备与会话身份、限流响应头，以及规则重写 system 后的账单连续信息
 5. Antigravity 先保存轮换 token 与 Scope，再发布账号终态；推理回放、签名别名、数值 thinkingLevel 和工具结果保持原凭证与请求归属
 6. Codex 共用档位规范化规则，并更新 GPT-6 本地 Token 估算
-7. Gemini 与 Vertex 在协议转换中保留响应身份、工具参数、用量和结束原因；Kimi 识别仅含事件的终态，AI Studio 在中继失败时保留已收内容与用量；Gemini CLI 在 JSON 解析器更新后继续保留流式文本和用量
+7. Gemini 与 Vertex 在协议转换中保留响应身份、工具参数、用量和结束原因；Kimi 识别仅含事件的终态，AI Studio 在中继失败时保留已收内容与用量；Gemini CLI 在 JSON
+   解析器更新后继续保留流式文本和用量
 8. 调度拒绝保留原状态、正文与可信等待期限；安全重派共用同资格池快照，全池过载时 Responses WebSocket 以 1013 关闭；插件和 WebSocket 等待实际交付后确认完成
 9. Responses WebSocket 工具缓存按已认证调用方与会话隔离，缺少调用方身份时限定到单连接
 10. `[1m]` 提示在最终模型校验前保留已选快照，上游公告的上下文限制继续生效
@@ -68,7 +293,8 @@
 
 #### 依赖
 
-1. 现有 Go 模块保留 Go 1.27.4，采用截至 2026-12-07 可用的兼容依赖版本，包括 GJSON 1.21.2、SJSON 1.2.12、x/crypto 0.60.0 和 modernc libc 1.83.0；Prettier 为 3.10.2
+1. 现有 Go 模块保留 Go 1.27.4，采用截至 2026-12-07 可用的兼容依赖版本，包括 GJSON 1.21.2、SJSON 1.2.12、x/crypto 0.60.0 和 modernc libc
+   1.83.0；Prettier 为 3.10.2
 
 #### 发行与兼容
 
@@ -79,18 +305,24 @@
 ### Release basis
 
 - Previous fork release: v8.1.3-aug.5 (`5585e05ae78e5caec1c3fe4044c895c6ac5f55c6`)
-- Upstream comparison: [v8.1.3 through v8.1.11](https://github.com/router-for-me/CLIProxyAPI/compare/v8.1.3...v8.1.11), ending at `52532d8f3d082d21360a192c6d76c8783847de97`
+- Upstream comparison: [v8.1.3 through v8.1.11](https://github.com/router-for-me/CLIProxyAPI/compare/v8.1.3...v8.1.11),
+  ending at `52532d8f3d082d21360a192c6d76c8783847de97`
 - Fork point: `09fec34e1cdfd99ac79be458fff29f94b834dbcc`
-- Commit attribution: selected upstream changes were adapted in this fork. The multi-mode request filter, dependency refresh, and release preparation are fork changes.
+- Commit attribution: selected upstream changes were adapted in this fork.
+  The multi-mode request filter, dependency refresh, and release preparation are fork changes.
 - Paired panel / 配套面板: CPAM v1.29.3-aug.1
 
 ### English
 
 - Filter request details by multiple processing modes. The detail list and CSV and JSON exports use the same selection.
-- Codex credential refresh distinguishes requests that were never sent from requests whose result is unknown. It stops replaying refreshes with an unknown outcome.
-- Codex and Copilot keep stream delivery and failure reporting consistent with the output sent to the client. Gemini and Vertex report a truncated response when a stream ends after a continuation marker without a final event.
-- Configuration and usage recovery retain the last usable data when a write or import fails. A partial YAML save reports its status so the panel can read back the current file.
-- Docker images include CPAM v1.29.3-aug.1 on both architectures. Keep CPA at or above the minimum required by the chosen panel; for this pair, upgrade CPA before upgrading the panel.
+- Codex credential refresh distinguishes requests that were never sent from requests whose result is unknown.
+  It stops replaying refreshes with an unknown outcome.
+- Codex and Copilot keep stream delivery and failure reporting consistent with the output sent to the client.
+  Gemini and Vertex report a truncated response when a stream ends after a continuation marker without a final event.
+- Configuration and usage recovery retain the last usable data when a write or import fails.
+  A partial YAML save reports its status so the panel can read back the current file.
+- Docker images include CPAM v1.29.3-aug.1 on both architectures. Keep CPA at or above the minimum required by the
+  chosen panel; for this pair, upgrade CPA before upgrading the panel.
 
 ### 简体中文
 
@@ -291,20 +523,30 @@ The changes below were adapted for this fork. 以下为当前 fork 的融合与�
 
 ### English
 
-- Upgrade CPA first, then check the installed panel version under System. Docker images include CPAM v1.29.2-aug.1. The minimum supported panel is `v1.23.1-aug.1`.
-- Official panel updates select the newest stable release compatible with the running server. If there is no compatible update, CPA keeps the installed panel.
-- Set `remote-management.session-ttl-seconds` to an integer from `0` to `9223372036`. Omit it or set it to `0` to disable time-based expiry. A positive value counts from sign-in; activity does not extend it. Changes apply to sessions that are still active. Sign-out, authorization changes, and server restarts still revoke sessions.
-- Use device sign-in for GitHub Copilot and reauthenticate a selected provider account without replacing another account's credentials. Codex has additional sign-in options.
-- Streaming responses preserve tool calls, finish reasons, upstream errors, and reported usage. Automatic retries stop once output has been delivered.
-- The YAML editor checks the saved revision before writing. Catalog refreshes show the result for each source and retain the last usable catalog when a source fails.
-- Plugins can expose multiple OAuth sign-in entries. The C ABI stays at version 1, and hosts and plugins negotiate new RPC features.
+- Upgrade CPA first, then check the installed panel version under System. Docker images include CPAM v1.29.2-aug.1.
+  The minimum supported panel is `v1.23.1-aug.1`.
+- Official panel updates select the newest stable release compatible with the running server.
+  If there is no compatible update, CPA keeps the installed panel.
+- Set `remote-management.session-ttl-seconds` to an integer from `0` to `9223372036`.
+  Omit it or set it to `0` to disable time-based expiry. A positive value counts from sign-in;
+  activity does not extend it. Changes apply to sessions that are still active.
+  Sign-out, authorization changes, and server restarts still revoke sessions.
+- Use device sign-in for GitHub Copilot and reauthenticate a selected provider account without replacing another
+  account's credentials. Codex has additional sign-in options.
+- Streaming responses preserve tool calls, finish reasons, upstream errors, and reported usage.
+  Automatic retries stop once output has been delivered.
+- The YAML editor checks the saved revision before writing. Catalog refreshes show the result for each source and retain
+  the last usable catalog when a source fails.
+- Plugins can expose multiple OAuth sign-in entries. The C ABI stays at version 1, and hosts and plugins negotiate new
+  RPC features.
 - Gemini quota checks keep the main quota data when the optional response is invalid and report a partial result.
 
 ### 简体中文
 
 - 先升级 CPA，再到系统页查看已安装的面板版本；Docker 镜像内置 CPAM v1.29.2-aug.1，最低支持的面板版本为 `v1.23.1-aug.1`
 - 官方面板自动更新会选择与当前服务器兼容的最高稳定版本，查不到兼容更新时保留已装面板
-- `remote-management.session-ttl-seconds` 可设为 `0` 至 `9223372036` 的整数，单位为秒；省略或设为 `0` 时，会话不按时间失效；正值从登录时起算，使用面板不会续期；设置变更适用于仍有效的会话，退出、授权变更和服务重启仍会使会话失效
+- `remote-management.session-ttl-seconds` 可设为 `0` 至 `9223372036` 的整数，单位为秒；省略或设为 `0`
+  时，会话不按时间失效；正值从登录时起算，使用面板不会续期；设置变更适用于仍有效的会话，退出、授权变更和服务重启仍会使会话失效
 - GitHub Copilot 支持设备登录，Codex 增加登录选项；可为选定的供应商账号重新授权，其他账号的凭证保持原样
 - 流式响应保留工具调用、结束原因、上游错误和已报告用量；开始交付输出后停止自动重试
 - YAML 编辑器保存前检查文件版本；模型目录按来源显示刷新结果，来源失败时保留上次可用目录
@@ -324,12 +566,18 @@ The changes below belong to this fork and follow the previous fork release
 
 ### English
 
-- Upgrade CPA before installing CPAM v1.26.0-aug.7, which signs in through the new management session API. Existing management key clients remain supported. The Docker image bundles the paired panel.
-- Issue revocable management sessions for the panel. Check authorization for OAuth operations, plugin resources, AI Studio relays, and xAI video tasks. Keep verified keys usable during the corresponding authentication cooldowns.
-- Validate Vertex service account settings, encode Gemini query values, and restrict authenticated upstream redirects to the configured origin. Update Gorilla WebSocket for GO-2026-6278.
-- Use a covering index for usage event searches while keeping exact counts and pagination. Return the time granularity used and distinguish missing metrics from zero values.
-- Target edits by credential identity, preserve model aliases, pricing, and unedited YAML, and report saved and applied outcomes for plugin changes, maintenance tasks, and data imports and exports.
-- Update SQLite, Redis, WebRTC, and the affected Go plugin modules. Run a shared release preflight and verify all native archives before publishing.
+- Upgrade CPA before installing CPAM v1.26.0-aug.7, which signs in through the new management session API.
+  Existing management key clients remain supported. The Docker image bundles the paired panel.
+- Issue revocable management sessions for the panel. Check authorization for OAuth operations, plugin resources, AI
+  Studio relays, and xAI video tasks. Keep verified keys usable during the corresponding authentication cooldowns.
+- Validate Vertex service account settings, encode Gemini query values, and restrict authenticated upstream redirects to
+  the configured origin. Update Gorilla WebSocket for GO-2026-6278.
+- Use a covering index for usage event searches while keeping exact counts and pagination.
+  Return the time granularity used and distinguish missing metrics from zero values.
+- Target edits by credential identity, preserve model aliases, pricing, and unedited YAML, and report saved and applied
+  outcomes for plugin changes, maintenance tasks, and data imports and exports.
+- Update SQLite, Redis, WebRTC, and the affected Go plugin modules. Run a shared release preflight and verify all native
+  archives before publishing.
 
 ### 简体中文
 
