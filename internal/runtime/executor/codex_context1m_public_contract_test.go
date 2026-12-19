@@ -39,15 +39,20 @@ func (s *codexContextHintTransport) RoundTrip(request *http.Request) (*http.Resp
 	s.mu.Unlock()
 	model := gjson.GetBytes(body, "model").String()
 	response := fmt.Sprintf(
-		`{"type":"response.completed","response":{"id":"synthetic-context-hint","model":%q,"status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"synthetic context hint"}]}],"usage":{"input_tokens":3,"output_tokens":2,"total_tokens":5}}}`,
+		`{"type":"response.completed","response":{"id":"synthetic-context-hint","model":%q,`+
+			`"status":"completed","output":[{"type":"message","role":"assistant",`+
+			`"content":[{"type":"output_text","text":"synthetic context hint"}]}],`+
+			`"usage":{"input_tokens":3,"output_tokens":2,"total_tokens":5}}}`,
 		model,
 	)
 	status := http.StatusOK
 	if s.failure {
 		status = http.StatusBadRequest
-		response = `{"error":{"code":"context_length_exceeded","type":"invalid_request_error","message":"synthetic upstream context limit"}}`
+		response = `{"error":{"code":"context_length_exceeded","type":"invalid_request_error",` +
+			`"message":"synthetic upstream context limit"}}`
 	} else {
-		response = "data: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"content_index\":0,\"delta\":\"synthetic context hint\"}\n\n" +
+		response = `data: {"type":"response.output_text.delta","output_index":0,"content_index":0,` +
+			`"delta":"synthetic context hint"}` + "\n\n" +
 			"data: " + response + "\n\n"
 	}
 	return &http.Response{
@@ -118,7 +123,8 @@ func TestCodexContext1MHintPublicRoutes(t *testing.T) {
 					if selection.limit > 0 {
 						wantContext = selection.limit
 					}
-					if len(models) != 1 || models[0].ContextLength != wantContext || coreauth.ModelSupportsContext1M(models[0]) != (selection.limit >= 1_000_000) {
+					if len(models) != 1 || models[0].ContextLength != wantContext ||
+						coreauth.ModelSupportsContext1M(models[0]) != (selection.limit >= 1_000_000) {
 						t.Fatalf("native model catalog changed: %+v", models)
 					}
 					if selection.limit > 0 {
@@ -144,7 +150,8 @@ func TestCodexContext1MHintPublicRoutes(t *testing.T) {
 					router.POST("/v1/responses", openai.NewResponsesAPIHandler(base).Responses)
 					path := "/v1/messages"
 					body := fmt.Sprintf(
-						`{"model":%q,"max_tokens":1,"messages":[{"role":"user","content":"synthetic hello"}],"stream":%t}`,
+						`{"model":%q,"max_tokens":1,`+
+							`"messages":[{"role":"user","content":"synthetic hello"}],"stream":%t}`,
 						requested, endpoint == "stream",
 					)
 					if endpoint == "count" {

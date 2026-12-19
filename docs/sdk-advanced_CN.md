@@ -59,7 +59,7 @@ func (Executor) HttpRequest(
 `HttpRequest` 执行原始 Provider 请求。调用方负责关闭非 nil 响应的 body。Provider 不支持 token count 接口时，
 `CountTokens` 应返回 request-scoped 错误，避免认证管理器把能力缺失误判为凭证故障。
 
-上游因 `store=false` 无法读取历史 item 时，原 404 和正文返回给调用方，凭据与模型保持可用，普通、计数和流式入口使用相同的请求范围，失败计数继续记录实际尝试
+上游因 `store=false` 无法读取历史 item 时，CPA 将原始 404 和正文返回给调用方，凭据与模型保持可用；普通请求、计数和流式请求均按请求级错误处理，失败计数仍按实际尝试记录
 
 凭据的 `request_retry` 只参与符合当前请求资格的重试，旧冷却记录中的 400／401／402／404 错误保留原有的重试限制，已记录的显式重试许可按当前
 phase 和 outcome 判断；结果未知的 500／502 保留原错误并结束本次调用，后续独立请求继续检查当前可用性
@@ -90,8 +90,9 @@ JSON 与整数原值保持
 按 chunk 消费时，对应内容的 write 和 flush 成功后调用 `StreamChunk.Acknowledge(nil)`，失败时传入实际交付错误，终态交付确认成功后，生产者保存
 replay 并发布成功用量
 
-Manager 等待上游 chunk 时，调用方取消会释放并发占用；逐帧 ACK 流记录请求范围的交付失败并关闭输出，普通 SDK 流最多等待 1
-s，收到源的终态错误或源关闭后结束等待并关闭输出，源错误保留执行结果回调，单独的请求取消不提交执行结果；请求取消保持凭据可用性
+Manager 等待上游 chunk 时，调用方取消请求会释放并发占用；逐帧 ACK 流记录本次请求的交付失败并关闭输出
+
+普通 SDK 流最多等待 1 s，收到上游终态错误或上游关闭时提前结束等待并关闭输出；上游返回错误时仍调用执行结果回调，只有请求取消时不提交执行结果，凭据保持可用
 
 原 byte 流调用方继续使用 `sdk/cliproxy/usage` 的整流确认 API，`WithStreamDelivery`
 返回独立交付上下文与完成函数，所有退出路径调用完成函数，第一次调用的结果生效；生产者关闭输出后再调用 `WaitStreamDelivery`
@@ -194,7 +195,9 @@ Responses WebSocket 依次采用 `X-Client-Request-Id`、`X-Codex-Turn-Metadata`
 HTTP 认证中间件提供调用方身份，直接使用 SDK 时，宿主在调用 handler 前通过 `sdk/cliproxy/usage` 的
 `WithAPIKeyIdentity` 传入已验证的调用方身份，handler 通过 `APIKeyIdentityFromContext` 读取；缺少身份时，缓存按连接隔离，空会话标识关闭工具缓存修复
 
-带 `previous_response_id` 的请求保留完整的 `function_call` 和 `custom_tool_call`，工具缓存在响应成功交付后提交，失败请求保留上一回合的缓存，最后一个相同缓存范围的连接结束时清除缓存，合并历史与缓存值保留独立的字节缓冲区
+请求带有 `previous_response_id` 时，保留完整的 `function_call` 和 `custom_tool_call`，合并后的历史与缓存各自使用独立的字节缓冲区
+
+响应成功交付后才更新工具缓存；请求失败时保留上一回合的缓存；同一缓存范围内的最后一个连接关闭时清除缓存
 
 错误帧保留 JSON 错误节点及嵌套扩展字段中数字的原始值与写法，包括大整数、小数和指数形式
 
@@ -288,8 +291,9 @@ context 沿用当前客户端兼容路径
 `KVTTL` 返回剩余时间、是否存在和错误，键不存在时 `found=false`，永久键返回零时间和 `found=true`；`KVMGet` 保留键的输入顺序，通过
 found 标记区分缺失值和空值；`KVMSet` 使用一次命令写入全部键值对，INCRBY 保留有符号 64 位整数
 
-内置思考签名缓存使用相同的请求作用域，Home 读取或延长有效期失败时在发送 Provider 请求前返回请求级 HTTP
-503，凭据保持可用；已完成响应的缓存写入失败会记录日志，已交付内容保持不变，本地签名缓存按服务隔离
+内置思考签名缓存沿用这一请求作用域；Home 读取缓存或延长有效期失败时，CPA 在向 Provider 发送请求前返回请求级 HTTP 503，凭据保持可用
+
+响应交付后写入缓存失败时，CPA 记录日志，已交付内容保持不变；各服务独立保存本地签名缓存
 
 Antigravity 启用积分功能后，普通请求的后台预热优先读取当前 Home 的提示和已有余额，通过 SET NX 协调 10 min 的查询间隔，查询结果使用
 30 min 有效期
@@ -301,7 +305,7 @@ Antigravity 启用积分功能后，普通请求的后台预热优先读取当�
 作用域读取当前 Home 的观察，保留已知可用、已知不可用和未知状态，读取失败返回原错误，空身份返回空值及 found=false
 
 自定义执行器通过 `auth.PublishAntigravityCreditsHintWithContext(ctx, hint)` 发布当前凭据的观察值，Home 发布使用 CAS
-保留较新的观察值，客户端缺少 CAS 或写入失败时记录日志并返回 false；原 `PublishAntigravityCreditsHint(hint)` 保持本地发布行为
+保留时间较晚的观察值，客户端缺少 CAS 或写入失败时记录日志并返回 false；原 `PublishAntigravityCreditsHint(hint)` 保持本地发布行为
 
 Antigravity 生成与流式请求读取 Home 的短冷却，期限内返回 HTTP 429 和剩余等待时间，过期后删除旧键；KV 读取、写入或删除失败时返回请求级
 HTTP 503，原错误原因保持可查，计数请求沿用独立端点，关闭冷却或显式使用积分时跳过生成请求的短冷却
@@ -455,12 +459,13 @@ min，正值保持传入时长，内置会话亲和选择器的默认时长保�
 ，保存成功后，返回值、Manager、scheduler 和 hook 使用同一已保存字段与 Manager 分配的发布代际；预期持久状态发生变化时，
 `MergePersistentUpdate` 返回空记录，调用方读取最新快照后再决定是否提交，`Register` 或 `Update` 保存失败时返回原存储错误，并保留已发布凭据
 
-`Register`、`Update`、`Load` 和 `RestoreCooldownStates`
-将思考后缀的模型状态归并到基础模型名，优先保留较新状态代际，同代际时保留更新时间较新的记录；配额独立保留自己的代际、期限和重置权限，恢复后按归并结果发布模型目录与调度状态，仅含历史退避次数的模型条目保留且不产生冷却，禁用凭据继续禁选
+`Register`、`Update`、`Load` 和 `RestoreCooldownStates` 将带思考后缀的模型状态归并到基础模型名，优先保留较新的状态代际，代际相同时保留最后更新的记录
 
-发送请求前使用 `PrepareRequestAuth(ctx, executor, selected)` 调用执行器的 `RequestAuthPreparer`，Manager
-将准备结果合并到当前记录并保留运行时限制；准备期间凭据已发生变化时，使用最新记录重新准备，`ForceRefreshAuth` 执行 Provider
-的刷新交换并返回下文所述的安全摘要；等待期间取消时，返回原 context 错误并释放准备、刷新与凭据修改锁
+配额单独保留代际、期限和重置权限，恢复后按归并结果发布模型目录与调度状态；仅含历史退避次数的模型条目继续保留，不触发冷却；禁用的凭据保持不可选
+
+发送请求前，`PrepareRequestAuth(ctx, executor, selected)` 调用执行器的 `RequestAuthPreparer`，Manager 将准备结果合并到当前记录并保留运行时限制
+
+若凭据在准备过程中发生变化，Manager 使用最新记录重新准备；`ForceRefreshAuth` 向 Provider 请求刷新并返回下文所述的安全摘要；等待时取消请求会返回原 context 错误，并释放准备、刷新与凭据修改锁
 
 Home 在普通、计数和流式请求中准备所选临时凭据，准备后的 metadata 与执行结果保持独立，同 ID
 的本地凭据、调度快照、模型目录和持久记录保持原值；本地凭据准备成功后保存缺失 metadata，后续请求复用已保存结果，准备阶段返回
@@ -493,8 +498,9 @@ Provider 已签发新 token 后保存失败时，返回 `ErrAuthDurableStateUnce
 `Manager.ForceRefreshAuth(ctx, id)` 返回 `(ForceRefreshResult, error)`，摘要包含下表的五个公开字段；刷新失败时，返回可取得的身份摘要和原错误，nil
 context 使用 `context.Background()`；完整 metadata 和模型状态通过 `GetByID` 或 `List` 读取，编辑这些独立快照时，管理器中的状态保持原值
 
-Provider 的刷新交换在凭据修改锁之外执行，结果保存和发布与 `Update` 串行提交；交换期间凭据已被替换时，刷新返回安全摘要和过期结果错误，仅修改用户设置时，合法刷新合并新
-token 并保留用户字段
+向 Provider 请求刷新时，Manager 释放凭据修改锁，保存和发布刷新结果时与 `Update` 串行提交
+
+若凭据在刷新过程中已被替换，Manager 返回安全摘要和结果过期错误；若仅用户设置发生变化，Manager 合并有效的新 token 并保留用户字段
 
 同一凭据身份下，刷新仍返回已拒绝的 access token 时继续禁选，仅更新到期时间或 refresh token 时保持该限制；有效 access token
 轮换后清除认证失败，活动配额保留自己的期限和重置权限

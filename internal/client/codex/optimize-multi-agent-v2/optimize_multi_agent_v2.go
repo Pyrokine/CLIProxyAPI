@@ -118,9 +118,9 @@ func PrepareCodexMultiAgentV2Tools(
 	ctx context.Context,
 	headers http.Header,
 	payload []byte,
-	enabled, homeEnabled bool,
+	enabled, homeEnabled bool, extraUserAgents ...string,
 ) ([]byte, bool) {
-	if !codexMultiAgentV2ClientEnabled(ctx, headers, enabled) {
+	if !codexMultiAgentV2ClientEnabled(ctx, headers, enabled, extraUserAgents...) {
 		return payload, false
 	}
 
@@ -155,6 +155,7 @@ func OptimizeCodexMultiAgentV2Request(
 	} else {
 		updated, _ = PrepareCodexMultiAgentV2Tools(
 			ctx, headers, updated, cfg.Codex.OptimizeMultiAgentV2, cfg.Home.Enabled,
+			cfg.Client.Codex.ExtraUserAgents...,
 		)
 	}
 	toolPaths := codexSpawnAgentToolPaths(updated)
@@ -165,11 +166,15 @@ func OptimizeCodexMultiAgentV2Request(
 }
 
 func codexMultiAgentV2Enabled(ctx context.Context, headers http.Header, cfg *config.Config) bool {
-	return cfg != nil && codexMultiAgentV2ClientEnabled(ctx, headers, cfg.Codex.OptimizeMultiAgentV2)
+	return cfg != nil && codexMultiAgentV2ClientEnabled(
+		ctx, headers, cfg.Codex.OptimizeMultiAgentV2, cfg.Client.Codex.ExtraUserAgents...,
+	)
 }
 
-func codexMultiAgentV2ClientEnabled(ctx context.Context, headers http.Header, enabled bool) bool {
-	return enabled && isCodexMultiAgentClient(codexClientUserAgent(ctx, headers))
+func codexMultiAgentV2ClientEnabled(
+	ctx context.Context, headers http.Header, enabled bool, extraUserAgents ...string,
+) bool {
+	return enabled && isCodexMultiAgentClient(codexClientUserAgent(ctx, headers), extraUserAgents...)
 }
 
 func codexMultiAgentV2ToolsPrepared(ctx context.Context) bool {
@@ -195,9 +200,20 @@ func codexClientUserAgent(ctx context.Context, headers http.Header) string {
 	return util.HeaderValueCaseInsensitive(headers, "User-Agent")
 }
 
-// IsCodexClientUserAgent reports whether a request uses an official Codex client identity.
-func IsCodexClientUserAgent(userAgent string) bool {
+// IsCodexClientUserAgent selects tool compatibility, never an authentication identity.
+func IsCodexClientUserAgent(userAgent string, extraUserAgents ...string) bool {
 	userAgent = strings.TrimSpace(userAgent)
+	for _, product := range extraUserAgents {
+		product = strings.TrimSpace(product)
+		if strings.TrimRight(product, "/") == "" || len(product) > len(userAgent) ||
+			!strings.EqualFold(userAgent[:len(product)], product) {
+			continue
+		}
+		if len(product) == len(userAgent) || strings.HasSuffix(product, "/") ||
+			strings.ContainsAny(userAgent[len(product):len(product)+1], "/ \t") {
+			return true
+		}
+	}
 	return strings.HasPrefix(userAgent, "Codex Desktop/") ||
 		strings.HasPrefix(userAgent, "codex-desktop/") ||
 		strings.HasPrefix(userAgent, "codex-tui/") ||
@@ -206,8 +222,8 @@ func IsCodexClientUserAgent(userAgent string) bool {
 		strings.HasPrefix(userAgent, "codex_exec/")
 }
 
-func isCodexMultiAgentClient(userAgent string) bool {
-	return IsCodexClientUserAgent(userAgent)
+func isCodexMultiAgentClient(userAgent string, extraUserAgents ...string) bool {
+	return IsCodexClientUserAgent(userAgent, extraUserAgents...)
 }
 
 var (

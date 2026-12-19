@@ -247,9 +247,9 @@ while
 credential refresh keeps its own transport policy
 
 Responses WebSocket identifies a downstream session using `X-Client-Request-Id`, the `session_id` in
-`X-Codex-Turn-Metadata`, `Session-Id`, then `Session_id`, in that order. Tool caches and connection references are isolated
-by the authenticated caller and that session. Connections from the same caller and session share their caches; session
-headers passed to the executor retain their original values.
+`X-Codex-Turn-Metadata`, `Session-Id`, then `Session_id`, in that order. Tool caches and connection references
+are isolated by the authenticated caller and that session. Connections from the same caller and session share their
+caches; session headers passed to the executor retain their original values.
 
 The HTTP authentication middleware supplies the caller identity. Direct SDK hosts attach a verified caller identity with
 `WithAPIKeyIdentity` from `sdk/cliproxy/usage` before invoking the handler, which reads it through
@@ -280,8 +280,8 @@ custom endpoints, explicit maximum-context settings and Home-selected capabiliti
 A final payload model rewrite is checked again against the selected credential.
 
 The catalog window values remain unchanged. When the selected window is below one million tokens, CPA logs a warning
-that the provider's advertised limit still applies. Budget prompts against the provider's actual window. Upstream context errors follow
-the existing error path, and CPA keeps the submitted input intact.
+that the provider's advertised limit still applies. Budget prompts against the provider's actual window. Upstream
+context errors follow the existing error path, and CPA keeps the submitted input intact.
 
 ## Home dispatch and subscriptions
 

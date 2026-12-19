@@ -17,6 +17,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Pyrokine/CLIProxyAPI/v6/internal/config"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/registry"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/runtime/executor/helps"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/thinking"
@@ -624,7 +625,7 @@ func (e *codexExecutor) requestWrappedOpenAIImage(
 	httpReq, upstreamBody, identityState, errCache := e.cacheHelper(
 		ctx, sdktranslator.FromString(codexOpenAIImageSourceFormat), url, auth, req, req.Payload, body,
 		func(rawJSON []byte) ([]byte, error) {
-			return e.finalizeCodexOpenAIImageBody(rawJSON, preparedBody, req, opts, mainModel), nil
+			return e.finalizeCodexOpenAIImageBody(rawJSON, preparedBody, auth, req, opts, mainModel), nil
 		}, opts.Headers,
 	)
 	if errCache != nil {
@@ -669,7 +670,8 @@ func (e *codexExecutor) requestDirectOpenAIImage(
 	if req.Metadata == nil {
 		req.Metadata = make(map[string]any)
 	}
-	body, err := e.applyDirectOpenAIImagePayloadConfig(nil, body, req, opts, model)
+	imageExecutor := newCodexExecutor(codexImageConfig(e.cfg, auth))
+	body, err := imageExecutor.applyDirectOpenAIImagePayloadConfig(nil, body, req, opts, model)
 	if err != nil {
 		return nil, codexIdentityConfuseState{}, err
 	}
@@ -974,6 +976,106 @@ func codexDirectOpenAIImageRouteModel(req cliproxyexecutor.Request, opts cliprox
 	return ""
 }
 
+func codexKeyEntry(cfg *config.Config, auth *cliproxyauth.Auth) *config.CodexKey {
+	if cfg == nil || auth == nil || auth.AuthKind() == cliproxyauth.AuthKindOAuth {
+		return nil
+	}
+	key, base := strings.TrimSpace(auth.Attributes["api_key"]), strings.TrimSpace(auth.Attributes["base_url"])
+	matches := func(entry *config.CodexKey) bool {
+		return strings.TrimSpace(entry.APIKey) == key && strings.TrimSpace(entry.BaseURL) == base
+	}
+	if raw, ok := auth.Attributes[cliproxyauth.AttributeConfigIndex]; ok {
+		i, err := strconv.Atoi(strings.TrimSpace(raw))
+		if err == nil && i >= 0 && i < len(cfg.CodexKey) && matches(&cfg.CodexKey[i]) {
+			return &cfg.CodexKey[i]
+		}
+		log.Warn("Codex config route identity no longer matches; skipping configured image options")
+		return nil
+	}
+	if key == "" && base == "" {
+		return nil
+	}
+	var selected *config.CodexKey
+	for i := range cfg.CodexKey {
+		if !matches(&cfg.CodexKey[i]) {
+			continue
+		}
+		if selected != nil {
+			log.Warn("ambiguous Codex config route without config_index; skipping configured image options")
+			return nil
+		}
+		selected = &cfg.CodexKey[i]
+	}
+	return selected
+}
+
+func codexCredentialImageMode(cfg *config.Config, auth *cliproxyauth.Auth) *config.DisableImageGenerationMode {
+	if auth == nil || auth.Provider != "" && !strings.EqualFold(strings.TrimSpace(auth.Provider), "codex") {
+		return nil
+	}
+	const key = "disable_image_generation"
+	value := strings.TrimSpace(auth.Attributes[key])
+	if value == "" && auth.AuthKind() != cliproxyauth.AuthKindAPIKey {
+		switch raw := auth.Metadata[key].(type) {
+		case bool:
+			value = strconv.FormatBool(raw)
+		case string:
+			value = strings.TrimSpace(raw)
+		}
+	}
+	if value != "" {
+		var mode config.DisableImageGenerationMode
+		if err := mode.UnmarshalJSON([]byte(strconv.Quote(value))); err == nil {
+			return &mode
+		}
+		log.Warn("Invalid Codex disable_image_generation; using configured image policy")
+	}
+	if auth.AuthKind() == cliproxyauth.AuthKindAPIKey &&
+		(auth.AuthSourceKind() == "" || cliproxyauth.IsConfigAPIKeyAuth(auth)) {
+		if entry := codexKeyEntry(cfg, auth); entry != nil {
+			return entry.DisableImageGeneration
+		}
+	}
+	return nil
+}
+
+// Keep payload rules on a request-local snapshot when a credential overrides the global policy.
+func codexImageConfig(cfg *config.Config, auth *cliproxyauth.Auth) *config.Config {
+	mode := codexCredentialImageMode(cfg, auth)
+	if mode == nil || cfg != nil && cfg.DisableImageGeneration == *mode {
+		return cfg
+	}
+	var local config.Config
+	if cfg != nil {
+		local = *cfg
+	}
+	local.DisableImageGeneration = *mode
+	return &local
+}
+
+func codexImageRouteError(
+	cfg *config.Config, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options,
+) error {
+	if !isCodexOpenAIImageRequest(opts) && !codexPublicImageResponsesRequest(req, opts) {
+		return nil
+	}
+	mode := codexCredentialImageMode(cfg, auth)
+	if mode == nil || !shouldStripImageGeneration(*mode, payloadRequestPath(opts)) {
+		return nil
+	}
+	return (&cliproxyauth.Error{
+		Code: "image_generation_disabled", HTTPStatus: http.StatusNotFound,
+		Message: "image generation is disabled for this credential",
+	}).WithExecutionDisposition(
+		cliproxyexecutor.ExecutionDisposition{
+			DispatchPhase:  cliproxyexecutor.DispatchPhaseNotSent,
+			Outcome:        cliproxyexecutor.ExecutionOutcomeRejectedBeforeProcessing,
+			RetryDirective: cliproxyexecutor.RetryDirectiveNextAuth,
+			EffectScope:    cliproxyexecutor.StateEffectScopeRequest,
+		}, 0,
+	)
+}
+
 func (e *codexExecutor) directOpenAIImageModel(
 	auth *cliproxyauth.Auth,
 	req cliproxyexecutor.Request,
@@ -995,44 +1097,17 @@ func (e *codexExecutor) directOpenAIImageModel(
 		fallbackModel = base
 	}
 
-	if e != nil && e.cfg != nil && auth != nil && auth.AuthKind() != cliproxyauth.AuthKindOAuth {
-		key := strings.TrimSpace(auth.Attributes["api_key"])
-		baseURL := strings.TrimSpace(auth.Attributes["base_url"])
-		index := -1
-		if rawIndex, exists := auth.Attributes[cliproxyauth.AttributeConfigIndex]; exists {
-			parsed, errParse := strconv.Atoi(strings.TrimSpace(rawIndex))
-			if errParse != nil || parsed < 0 || parsed >= len(e.cfg.CodexKey) {
-				log.Warn("Codex config route identity no longer matches; skipping configured image model")
-				return fallbackModel
+	if e == nil {
+		return fallbackModel
+	}
+	if entry := codexKeyEntry(e.cfg, auth); entry != nil {
+		for _, configured := range entry.Models {
+			name := strings.TrimSpace(configured.Name)
+			if name == "" {
+				name = strings.TrimSpace(configured.Alias)
 			}
-			index = parsed
-		} else if key != "" || baseURL != "" {
-			for i := range e.cfg.CodexKey {
-				entry := &e.cfg.CodexKey[i]
-				if strings.TrimSpace(entry.APIKey) != key || strings.TrimSpace(entry.BaseURL) != baseURL {
-					continue
-				}
-				if index >= 0 {
-					log.Warn("ambiguous Codex config route without config_index; skipping configured image model")
-					return fallbackModel
-				}
-				index = i
-			}
-		}
-		if index >= 0 {
-			entry := &e.cfg.CodexKey[index]
-			if strings.TrimSpace(entry.APIKey) == key && strings.TrimSpace(entry.BaseURL) == baseURL {
-				for _, configured := range entry.Models {
-					name := strings.TrimSpace(configured.Name)
-					if name == "" {
-						name = strings.TrimSpace(configured.Alias)
-					}
-					if strings.EqualFold(strings.TrimSpace(thinking.ParseSuffix(name).ModelName), model) {
-						return model
-					}
-				}
-			} else {
-				log.Warn("Codex config route identity no longer matches; skipping configured image model")
+			if strings.EqualFold(strings.TrimSpace(thinking.ParseSuffix(name).ModelName), model) {
+				return model
 			}
 		}
 	}
@@ -1074,13 +1149,14 @@ func codexPublicImageResponsesRequest(req cliproxyexecutor.Request, opts cliprox
 
 func (e *codexExecutor) finalizeCodexOpenAIImageBody(
 	body, original []byte,
+	auth *cliproxyauth.Auth,
 	req cliproxyexecutor.Request,
 	opts cliproxyexecutor.Options,
 	mainModel string,
 ) []byte {
 	var touched map[string]bool
 	body, touched = applyPayloadConfigWithRequestTracked(
-		e.cfg, mainModel, "codex", codexOpenAIImageSourceFormat, "", body, original,
+		codexImageConfig(e.cfg, auth), mainModel, "codex", codexOpenAIImageSourceFormat, "", body, original,
 		payloadRequestedModel(opts, req.Model), payloadRequestPath(opts), opts.Headers, e.Identifier(),
 		"prompt_cache_key",
 	)

@@ -958,6 +958,9 @@ func (e *codexExecutor) Execute(
 	if opts.Alt == "responses/compact" {
 		return e.executeCompact(ctx, auth, req, opts)
 	}
+	if err := codexImageRouteError(e.cfg, auth, req, opts); err != nil {
+		return resp, err
+	}
 	if isCodexOpenAIImageRequest(opts) {
 		return e.executeOpenAIImage(ctx, auth, req, opts)
 	}
@@ -1002,7 +1005,7 @@ func (e *codexExecutor) prepareCodexResponsesHTTPRequest(
 	e.applyResponseHeaders(httpReq, auth, apiKey, true, body, &identityState, opts)
 	if codexNativeResponsesRoute(ctx, auth, baseURL) {
 		if err := validateCodexHostedImages(
-			body, httpReq.Header, gjson.GetBytes(body, "model").Str, e.cfg,
+			body, httpReq.Header, gjson.GetBytes(body, "model").Str, codexImageConfig(e.cfg, auth),
 		); err != nil {
 			return nil, nil, codexIdentityConfuseState{}, err
 		}
@@ -1258,7 +1261,7 @@ func (e *codexExecutor) executeCompact(
 	body, _ = sjson.DeleteBytes(body, "stream")
 	body = normalizeCodexInstructions(body, helps.IsNativeCodexRequest(req.Payload, opts))
 	prepared := codexResponsesBodyResult{
-		Body: body, OriginalPayload: originalPayload, Native: helps.IsNativeCodexRequest(req.Payload, opts),
+		auth: auth, Body: body, OriginalPayload: originalPayload, Native: helps.IsNativeCodexRequest(req.Payload, opts),
 		baseModel: baseModel, requestedModel: requestedModel, from: from,
 		originalTranslated: bytes.Clone(originalTranslated),
 	}
@@ -1339,6 +1342,9 @@ func (e *codexExecutor) ExecuteStream(
 			code: http.StatusBadRequest,
 			msg:  "streaming not supported for /responses/compact",
 		}
+	}
+	if err := codexImageRouteError(e.cfg, auth, req, opts); err != nil {
+		return resp, err
 	}
 	if isCodexOpenAIImageRequest(opts) {
 		return e.executeOpenAIImageStream(ctx, auth, req, opts)
@@ -2226,6 +2232,11 @@ func isCodexResponsesLiteRequest(body []byte, headers http.Header) bool {
 	)
 }
 
+func codexSkipsHostedImageTool(model string) bool {
+	name := strings.ToLower(strings.TrimSpace(thinking.ParseSuffix(model).ModelName))
+	return strings.HasPrefix(name[strings.LastIndexByte(name, '/')+1:], "muse-")
+}
+
 func ensureImageGenerationTool(
 	body []byte,
 	baseModel string,
@@ -2235,7 +2246,8 @@ func ensureImageGenerationTool(
 	if isCodexResponsesLiteRequest(body, headers) {
 		return body
 	}
-	if strings.HasSuffix(baseModel, "spark") {
+	if strings.HasSuffix(baseModel, "spark") || codexSkipsHostedImageTool(baseModel) ||
+		codexSkipsHostedImageTool(gjson.GetBytes(body, "model").Str) {
 		return body
 	}
 	if isCodexFreePlanAuth(auth) {
@@ -2338,6 +2350,7 @@ func applyCodexHeadersFromSources(
 
 	cfgUserAgent, _ := codexHeaderDefaults(cfg, auth)
 	misc.EnsureHeader(r.Header, identityHeaders, "Version", "")
+	ensureCodexFeatureHeaders(r.Header, identityHeaders, "")
 	misc.EnsureHeader(r.Header, identityHeaders, "X-Codex-Turn-Metadata", "")
 	misc.EnsureHeader(r.Header, identityHeaders, "X-Codex-Turn-State", "")
 	misc.EnsureHeader(r.Header, identityHeaders, "X-Client-Request-Id", "")
@@ -2415,28 +2428,6 @@ func codexHeaderDefaults(cfg *config.Config, auth *cliproxyauth.Auth) (string, s
 		)
 }
 
-func ensureHeaderWithPriority(target http.Header, source http.Header, key, configValue, fallbackValue string) {
-	if target == nil {
-		return
-	}
-	if source != nil {
-		if val := strings.TrimSpace(source.Get(key)); val != "" {
-			target.Set(key, val)
-			return
-		}
-	}
-	if strings.TrimSpace(target.Get(key)) != "" {
-		return
-	}
-	if val := strings.TrimSpace(configValue); val != "" {
-		target.Set(key, val)
-		return
-	}
-	if val := strings.TrimSpace(fallbackValue); val != "" {
-		target.Set(key, val)
-	}
-}
-
 func ensureHeaderWithConfigPrecedence(
 	target http.Header,
 	source http.Header,
@@ -2460,6 +2451,36 @@ func ensureHeaderWithConfigPrecedence(
 	}
 	if val := strings.TrimSpace(fallbackValue); val != "" {
 		target.Set(key, val)
+	}
+}
+
+func ensureCodexFeatureHeaders(dst, src http.Header, defaultBeta string) {
+	const beta = "X-Codex-Beta-Features"
+	if feature := strings.TrimSpace(headerValueCaseInsensitive(src, beta)); feature != "" &&
+		!strings.ContainsAny(feature, "\r\n") {
+		dst.Set(beta, feature)
+	} else if dst.Get(beta) == "" && defaultBeta != "" {
+		dst.Set(beta, defaultBeta)
+	}
+	for _, canonical := range []string{"X-Codex-Exclude", "X-Codex-Exclude-Stream-Fields"} {
+		keys := []string{canonical}
+		for name := range src {
+			if name != canonical && strings.EqualFold(name, canonical) {
+				keys = append(keys, name)
+			}
+		}
+		slices.Sort(keys[1:])
+		var values []string
+		for _, name := range keys {
+			for _, raw := range src[name] {
+				if value := strings.TrimSpace(raw); value != "" && !strings.ContainsAny(value, "\r\n") {
+					values = append(values, value)
+				}
+			}
+		}
+		if len(values) != 0 {
+			dst[canonical] = values
+		}
 	}
 }
 
@@ -2495,7 +2516,8 @@ func isCodexOriginator(originator string) bool {
 }
 
 func newCodexStatusErr(statusCode int, body []byte, headers ...http.Header) statusErr {
-	if code, kind, classified := codexStatusErrorClassification(statusCode, body); classified {
+	code, kind, classified := codexStatusErrorClassification(statusCode, body)
+	if classified && !isCodexBillingQuotaError(body) {
 		message := gjson.GetBytes(body, "error.message").String()
 		if message == "" {
 			message = gjson.GetBytes(body, "message").String()
@@ -2749,7 +2771,7 @@ func parseCodexEventError(payload []byte, headers ...http.Header) (error, bool) 
 		}
 		body, _ = sjson.SetBytes(body, "error.type", errorType)
 		body, _ = sjson.SetBytes(body, "error.message", msg)
-		for _, field := range []string{"code", "param"} {
+		for _, field := range []string{"code", "param", "resets_at", "resets_in_seconds"} {
 			if value := root.Get(field); value.Exists() {
 				body, _ = sjson.SetRawBytes(body, "error."+field, []byte(value.Raw))
 			}
@@ -2875,7 +2897,7 @@ func isCodexBillingQuotaError(body []byte) bool {
 			return true
 		}
 		switch strings.ToLower(strings.TrimSpace(node.Get("code").String())) {
-		case "insufficient_quota", "credit_balance_exhausted":
+		case "insufficient_quota", "credit_balance_exhausted", "subscription_sharing_usage_limit_exceeded":
 			return true
 		}
 	}
@@ -2887,7 +2909,8 @@ func parseCodexRetryAfter(statusCode int, errorBody []byte, now time.Time) *time
 		return nil
 	}
 	for _, quota := range codexErrorNodes(errorBody) {
-		if !strings.EqualFold(strings.TrimSpace(quota.Get("type").String()), "usage_limit_reached") {
+		if !strings.EqualFold(strings.TrimSpace(quota.Get("type").String()), "usage_limit_reached") &&
+			!strings.EqualFold(strings.TrimSpace(quota.Get("code").Str), "subscription_sharing_usage_limit_exceeded") {
 			continue
 		}
 		if resetsAt := quota.Get("resets_at").Int(); resetsAt > 0 {

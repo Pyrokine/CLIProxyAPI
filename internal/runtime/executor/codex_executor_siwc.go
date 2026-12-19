@@ -139,6 +139,17 @@ func prepareCodexSIWCBody(body []byte, model string, opts cliproxyexecutor.Optio
 				switch effort := strings.ToLower(strings.TrimSpace(item.Get("reasoning.effort").String())); effort {
 				case "none", "minimal", "low", "medium", "high", "xhigh", "max":
 					lastEffort = effort
+				case "disabled", "ultra":
+					info := registry.LookupModelInfo(gjson.GetBytes(body, "model").Str, "codex")
+					if info == nil || info.Thinking == nil {
+						continue
+					}
+					modes := info.Thinking.Modes
+					if effort == "disabled" && thinking.HasLevel(modes, "persistent") ||
+						effort == "ultra" && (thinking.HasLevel(modes, effort) ||
+							thinking.HasLevel(info.Thinking.Levels, effort)) {
+						lastEffort = effort
+					}
 				}
 				continue
 			}

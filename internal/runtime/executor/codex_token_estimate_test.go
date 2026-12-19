@@ -24,7 +24,10 @@ func TestCodexUpstreamGPT6LocalTokenEstimate(t *testing.T) {
 		context.Background(), nil, cliproxyexecutor.Request{Model: "gpt-6.1-sol", Payload: []byte(`{"input":"hello"}`)},
 		cliproxyexecutor.Options{SourceFormat: translator.FormatOpenAIResponse},
 	)
-	if err != nil || gjson.GetBytes(result.Payload, "response.usage.input_tokens").Int() <= 0 {
-		t.Fatalf("CountTokens=%s err=%v", result.Payload, err)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gjson.GetBytes(result.Payload, "response.usage.input_tokens").Int() <= 0 {
+		t.Fatalf("CountTokens=%s", result.Payload)
 	}
 }

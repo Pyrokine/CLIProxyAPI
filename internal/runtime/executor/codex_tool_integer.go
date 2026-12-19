@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	multiagentv2 "github.com/Pyrokine/CLIProxyAPI/v6/internal/client/codex/optimize-multi-agent-v2"
+	"github.com/Pyrokine/CLIProxyAPI/v6/internal/config"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/runtime/executor/helps"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
@@ -49,8 +50,13 @@ var codexClientIntegerToolFields = map[string][]string{
 	},
 }
 
-func normalizeCodexToolIntegerTypes(body []byte, headers http.Header) []byte {
-	if len(body) == 0 || !multiagentv2.IsCodexClientUserAgent(headerValueCaseInsensitive(headers, "User-Agent")) {
+func normalizeCodexToolIntegerTypes(body []byte, headers http.Header, cfg ...*config.Config) []byte {
+	var extra []string
+	if len(cfg) != 0 && cfg[0] != nil {
+		extra = cfg[0].Client.Codex.ExtraUserAgents
+	}
+	userAgent := headerValueCaseInsensitive(headers, "User-Agent")
+	if len(body) == 0 || !multiagentv2.IsCodexClientUserAgent(userAgent, extra...) {
 		return body
 	}
 	if updated, changed := normalizeCodexIntegerToolList(gjson.GetBytes(body, "tools"), ""); changed {

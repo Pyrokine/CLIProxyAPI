@@ -93,8 +93,8 @@ func applyPayloadConfigWithRequestTracked(
 	if len(payload) == 0 {
 		return payload, nil
 	}
-	if targetExecutor != "codex" && targetExecutor != "codex-websockets" && targetExecutor != "codex_websockets" {
-		payload = normalizeCodexToolIntegerTypes(payload, headers)
+	if !preserveCodexToolNumbers(targetExecutor, protocol, model) {
+		payload = normalizeCodexToolIntegerTypes(payload, headers, cfg)
 	}
 	if cfg == nil {
 		return payload, nil
@@ -272,6 +272,25 @@ func applyPayloadConfigWithRequestTracked(
 		}
 	}
 	return out, touched
+}
+
+func preserveCodexToolNumbers(targetExecutor, protocol, model string) bool {
+	switch targetExecutor {
+	case "codex", "codex-websockets", "codex_websockets":
+		return true
+	case "copilot":
+		if protocol != sdktranslator.FormatOpenAIResponse.String() {
+			return false
+		}
+		// Copilot 会拒绝更换路由模型的规则，按已选中的原生模型判断
+		id := strings.TrimPrefix(
+			strings.ToLower(strings.TrimSpace(thinking.ParseSuffix(model).ModelName)), copilotModelPrefix,
+		)
+		return strings.HasPrefix(id, "gpt-") || id == "codex" || strings.HasPrefix(id, "codex-") ||
+			len(id) >= 2 && id[0] == 'o' && id[1] >= '1' && id[1] <= '9' &&
+				(len(id) == 2 || id[2] == '-' || id[2] == '.')
+	}
+	return false
 }
 
 func isImagesEndpointRequestPath(path string) bool {

@@ -112,6 +112,7 @@ type codexResponsesBodyResult struct {
 	MultiAgentV2Conflict   bool
 	Native                 bool
 	streaming              bool
+	converted              bool
 	imageGenerationEnabled bool
 }
 
@@ -187,17 +188,16 @@ func codexResponsesBody(
 		body, _ = sjson.SetBytes(body, "stream_options.reasoning_summary_delivery", reasoningSummaryDelivery.Value())
 	}
 	prepared := codexResponsesBodyResult{
-		auth:               auth,
-		Body:               body,
-		OriginalPayload:    originalPayload,
-		Native:             nativeRequest,
-		baseModel:          baseModel,
-		requestedModel:     requestedModel,
-		from:               from,
-		streaming:          streaming,
-		originalTranslated: bytes.Clone(originalTranslated),
-		imageGenerationEnabled: (cfg == nil || cfg.DisableImageGeneration == config.DisableImageGenerationOff) &&
-			!isCodexFreePlanAuth(auth) && !codexSIWCSelected(ctx),
+		auth:                   auth,
+		Body:                   body,
+		OriginalPayload:        originalPayload,
+		Native:                 nativeRequest,
+		baseModel:              baseModel,
+		requestedModel:         requestedModel,
+		from:                   from,
+		streaming:              streaming,
+		originalTranslated:     bytes.Clone(originalTranslated),
+		imageGenerationEnabled: !isCodexFreePlanAuth(auth) && !codexSIWCSelected(ctx),
 	}
 	if !deferPayloadRules {
 		if err := prepared.finalize(ctx, cfg, req, opts, executorID); err != nil {
@@ -307,8 +307,23 @@ func (p *codexResponsesBodyResult) finalize(
 		(sourceFormatEqual(p.from, sdktranslator.FormatCodex) || sourceFormatEqual(
 			p.from, sdktranslator.FormatOpenAIResponse,
 		))
+	cfg = codexImageConfig(cfg, p.auth)
+	input := helps.SanitizeCodexInputItemIDs(p.Body, native)
+	if cfg != nil && shouldStripImageGeneration(cfg.DisableImageGeneration, requestPath) {
+		input = stripCodexNestedImageTools(input)
+	}
+	if !cliproxyexecutor.DownstreamWebsocket(ctx) && opts.Alt != "responses/compact" {
+		input, _ = sjson.DeleteBytes(input, "generate")
+	}
+	if p.converted {
+		// A fresh HTTP upgrade has no previous WebSocket turn to continue.
+		input, _ = sjson.DeleteBytes(input, "previous_response_id")
+		if !p.streaming {
+			input, _ = sjson.DeleteBytes(input, "stream_options")
+		}
+	}
 	body, touched := applyPayloadConfigWithRequestTracked(
-		cfg, p.baseModel, to.String(), p.from.String(), "", helps.SanitizeCodexInputItemIDs(p.Body, native),
+		cfg, p.baseModel, to.String(), p.from.String(), "", input,
 		p.originalTranslated,
 		p.requestedModel, requestPath, opts.Headers, executorID, "tools", "prompt_cache_key", "reasoning.effort",
 		"max_output_tokens",
@@ -324,8 +339,15 @@ func (p *codexResponsesBodyResult) finalize(
 		if err != nil {
 			return err
 		}
+		prepared.converted = p.converted
 		*p = prepared
 		return p.finalize(ctx, cfg, req, opts, executorID)
+	}
+	normalizeAudio := !codexSIWCSelected(ctx) && strings.TrimRight(endpoint, "/") != codexauth.SIWCResource &&
+		(p.auth.AuthKind() == cliproxyauth.AuthKindOAuth || strings.TrimRight(endpoint, "/") == codexDefaultBaseURL)
+	body, err := normalizeCodexMediaInput(body, normalizeAudio)
+	if err != nil {
+		return err
 	}
 	if err := bindFinalModelContext(&req, p.auth, opts, gjson.GetBytes(body, "model").String()); err != nil {
 		return err
@@ -366,7 +388,8 @@ func (p *codexResponsesBodyResult) finalize(
 			}
 			lite = lite || codexRequestHasHostedImageReasoning(body, req.Model) && codexModelUsesResponsesLite(model)
 		}
-		if p.imageGenerationEnabled && !lite {
+		if p.imageGenerationEnabled && !lite &&
+			(cfg == nil || cfg.DisableImageGeneration == config.DisableImageGenerationOff) {
 			body = ensureImageGenerationTool(body, model, nil, opts.Headers)
 		}
 	}
@@ -378,10 +401,11 @@ func (p *codexResponsesBodyResult) finalize(
 		body, _ = sjson.SetBytes(body, "stream", true)
 		body, _ = sjson.DeleteBytes(body, "prompt_cache_retention")
 		body, _ = sjson.DeleteBytes(body, "safety_identifier")
-		var err error
-		body, err = preserveCodexPreviousResponseID(body, req.Payload)
-		if err != nil {
-			return err
+		if !p.converted {
+			body, err = preserveCodexPreviousResponseID(body, req.Payload)
+			if err != nil {
+				return err
+			}
 		}
 	}
 	_, _, upstream := codexResolveBase(p.auth, req.Model)
@@ -390,7 +414,8 @@ func (p *codexResponsesBodyResult) finalize(
 	) == codexDefaultBaseURL
 	if codexSchemaLimits && sourceFormatEqual(p.from, sdktranslator.FormatClaude) && !touched["max_output_tokens"] {
 		budget := gjson.GetBytes(body, "max_output_tokens")
-		if tokens := budget.Float(); budget.Type == gjson.Number && tokens >= 1 && tokens < 16 && tokens == math.Trunc(tokens) {
+		if tokens := budget.Float(); budget.Type == gjson.Number &&
+			tokens >= 1 && tokens < 16 && tokens == math.Trunc(tokens) {
 			// Claude permits smaller probes; explicit payload rules retain their final budget.
 			var err error
 			body, err = sjson.SetBytes(body, "max_output_tokens", 16)

@@ -169,10 +169,11 @@ func TestCodexOutputBudgetSurvivesRegisteredTranslation(t *testing.T) {
 									if got := gjson.GetBytes(body, "max_output_tokens").Raw; got != strconv.Itoa(want) {
 										t.Errorf("wire budget %q, want %d", got, want)
 									}
+									wire := "data: " + runtimeCodexCompleted + "\n\n"
 									return &http.Response{
 										StatusCode: http.StatusOK,
 										Header:     http.Header{"Content-Type": {"text/event-stream"}}, Request: r,
-										Body: io.NopCloser(strings.NewReader("data: " + runtimeCodexCompleted + "\n\n")),
+										Body: io.NopCloser(strings.NewReader(wire)),
 									}, nil
 								},
 							),

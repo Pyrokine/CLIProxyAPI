@@ -27,7 +27,7 @@ func TestCodexWebsocketNilCredentialRejectsCompactBeforeDial(t *testing.T) {
 
 func TestCodexInterruptIdlessFailureEndsOnlyCurrentResponse(t *testing.T) {
 	conn := &websocket.Conn{}
-	sess := &codexWebsocketSession{responseStateConn: conn, terminalResponseIDs: make(map[string]struct{})}
+	sess := &codexWebsocketSession{responseStateConn: conn, terminalResponseIDs: make(map[string]codexEffortUpdate)}
 	read := make(chan codexWebsocketRead)
 	sess.setActive(conn, read)
 	defer sess.clearActive(conn, read)
@@ -197,7 +197,7 @@ func TestCodexInterruptPreservesFrameAndIgnoresTerminalTurn(t *testing.T) {
 	completedDuringAuth := cliproxyexecutor.WithWebsocketAuthCheck(
 		context.Background(), func(string) bool {
 			sess.activeMu.Lock()
-			sess.terminalResponseIDs["r2"] = struct{}{}
+			sess.terminalResponseIDs["r2"] = codexEffortUpdate{}
 			sess.activeMu.Unlock()
 			return false
 		},
