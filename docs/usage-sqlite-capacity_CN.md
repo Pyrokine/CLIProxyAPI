@@ -23,7 +23,7 @@ CLIProxyAPI 使用 SQLite 保存使用量明细和聚合桶，本文面向需要
 原始事件继续使用 schema 9，原始 `metadata` 和不可变的 `pricing_receipt` 保持原值，`event_fields` 为每条保留事件保存一行轻量字段，供
 SQL 筛选、搜索、排序、实际速度和 compact 列表读取
 
-SQLite 触发器在实时写入、导入、重算和删除事务中同时维护两张表，费用更新会同步结构化金额，稳定的请求与响应字段沿用已保存值
+SQLite 触发器在实时写入、导入、重算和删除事务中同时维护两张表，费用更新会同步结构化金额，未变化的请求和响应字段沿用已保存值
 
 派生布局单独标识为 `event_fields_version=1`，原始数据格式声明继续为 `usage=1:9:9`，支持 schema 9
 的兼容旧候选可以继续读写当前数据库，持久触发器会维护旧候选写入的结构化行，现有 Python SQLite 3.31.1 运维读取工具可加载该
@@ -54,7 +54,7 @@ SELECT key, value FROM meta
 WHERE key IN ('schema_version', 'event_fields_version', 'event_fields_cursor');
 ```
 
-`event_fields_cursor=complete` 表示历史转换完成，整数值表示最后已提交的 event ID，空字符串表示首批历史转换尚未提交
+`event_fields_cursor=complete` 表示历史转换完成，值为整数时表示最后已提交的 event ID，空字符串表示首批历史转换尚未提交
 
 关闭时先取消升级，再排空已接收的使用量写入，重启后从已提交进度继续，升级报错时保留原始事件和已提交批次，未转换事件继续可读，按日志处理报错条件后重启同一数据库
 
@@ -105,8 +105,9 @@ max-db-size-mb >= ceil(estimated_sqlite_bytes * 1.2 / 1048576)
 达到上限后，新的使用量明细写入和导入会被拒绝，`/usage/db-size` 会返回 warning 和 capped 状态；数据库不会自动分成多个 SQLite
 文件
 
-可以使用 `usage-retention.days` 清理较早的请求明细，也可以在确认可用存储后提高上限，或把较早时间范围导出到 CLIProxyAPI
-之外归档；聚合计数和请求明细的保留行为可能不同，依赖清理达到特定容量目标前，需要核对所用 release 的配置行为
+可以用 `usage-retention.days` 清理超过保留期限的请求明细，也可以在确认可用存储后提高上限，或将历史数据导出到 CLIProxyAPI 之外归档
+
+不同版本对聚合计数和请求明细的保留规则可能不同，计划通过清理达到容量目标时，先核对所用版本的配置行为
 
 ## 备份与迁移
 

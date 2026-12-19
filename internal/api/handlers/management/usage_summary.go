@@ -15,13 +15,14 @@ import (
 
 // summaryTokens holds a token breakdown.
 type summaryTokens struct {
-	Input      int64 `json:"input"`
-	Output     int64 `json:"output"`
-	Cached     int64 `json:"cached"`
-	CacheRead  int64 `json:"cache_read"`
-	CacheWrite int64 `json:"cache_write"`
-	Reasoning  int64 `json:"reasoning"`
-	Total      int64 `json:"total"`
+	Input      int64                `json:"input"`
+	Output     int64                `json:"output"`
+	Cached     int64                `json:"cached"`
+	CacheRead  int64                `json:"cache_read"`
+	CacheWrite int64                `json:"cache_write"`
+	CacheHit   *usage.CacheHitStats `json:"cache_hit,omitempty"`
+	Reasoning  int64                `json:"reasoning"`
+	Total      int64                `json:"total"`
 }
 
 type summaryCostCoverageCount struct {
@@ -130,6 +131,7 @@ type summaryTimePointAccumulator struct {
 	Success  int64
 	Failure  int64
 	Tokens   summaryTokens
+	CacheHit usage.CacheHitStats
 	Cost     float64
 }
 
@@ -303,6 +305,7 @@ func buildSummaryResponse(
 				Cached:     qr.Totals.Tokens.CachedTokens,
 				CacheRead:  qr.Totals.Tokens.CacheReadTokens,
 				CacheWrite: qr.Totals.Tokens.CacheWriteTokens,
+				CacheHit:   cacheHitResponse(qr.Totals.CacheHit),
 				Reasoning:  qr.Totals.Tokens.ReasoningTokens,
 				Total:      qr.Totals.Tokens.TotalTokens,
 			},
@@ -499,6 +502,7 @@ func buildSummaryResponse(
 				Cached:     tp.Tokens.CachedTokens,
 				CacheRead:  tp.Tokens.CacheReadTokens,
 				CacheWrite: tp.Tokens.CacheWriteTokens,
+				CacheHit:   cacheHitResponse(tp.CacheHit),
 				Reasoning:  tp.Tokens.ReasoningTokens,
 				Total:      tp.Tokens.TotalTokens,
 			},
@@ -521,6 +525,7 @@ func buildSummaryResponse(
 					Cached:     tp.Tokens.CachedTokens,
 					CacheRead:  tp.Tokens.CacheReadTokens,
 					CacheWrite: tp.Tokens.CacheWriteTokens,
+					CacheHit:   cacheHitResponse(tp.CacheHit),
 					Reasoning:  tp.Tokens.ReasoningTokens,
 					Total:      tp.Tokens.TotalTokens,
 				},
@@ -561,6 +566,8 @@ func buildSummaryResponse(
 			accumulator.Tokens.CacheWrite += tp.Tokens.CacheWriteTokens
 			accumulator.Tokens.Reasoning += tp.Tokens.ReasoningTokens
 			accumulator.Tokens.Total += tp.Tokens.TotalTokens
+			accumulator.CacheHit.InputTokens += tp.CacheHit.InputTokens
+			accumulator.CacheHit.CacheReadTokens += tp.CacheHit.CacheReadTokens
 			accumulator.Cost += tp.Cost
 		}
 	}
@@ -595,6 +602,8 @@ func buildSummaryResponse(
 			accumulator.Tokens.CacheWrite += tp.Tokens.CacheWriteTokens
 			accumulator.Tokens.Reasoning += tp.Tokens.ReasoningTokens
 			accumulator.Tokens.Total += tp.Tokens.TotalTokens
+			accumulator.CacheHit.InputTokens += tp.CacheHit.InputTokens
+			accumulator.CacheHit.CacheReadTokens += tp.CacheHit.CacheReadTokens
 			accumulator.Cost += tp.Cost
 		}
 	}
@@ -616,6 +625,7 @@ func buildSummaryResponse(
 					Cached:     point.Tokens.CachedTokens,
 					CacheRead:  point.Tokens.CacheReadTokens,
 					CacheWrite: point.Tokens.CacheWriteTokens,
+					CacheHit:   cacheHitResponse(point.CacheHit),
 					Reasoning:  point.Tokens.ReasoningTokens,
 					Total:      point.Tokens.TotalTokens,
 				},
@@ -638,19 +648,28 @@ func summaryTimeSeriesFromAccumulator(byTime map[string]*summaryTimePointAccumul
 	converted := make([]summaryTimePoint, 0, len(times))
 	for _, pointTime := range times {
 		accumulator := byTime[pointTime]
+		tokens := accumulator.Tokens
+		tokens.CacheHit = cacheHitResponse(accumulator.CacheHit)
 		converted = append(
 			converted, summaryTimePoint{
 				Time:     pointTime,
 				Requests: accumulator.Requests,
 				Success:  accumulator.Success,
 				Failure:  accumulator.Failure,
-				Tokens:   accumulator.Tokens,
+				Tokens:   tokens,
 				Cost:     accumulator.Cost,
 				HasCost:  accumulator.Cost > 0,
 			},
 		)
 	}
 	return converted
+}
+
+func cacheHitResponse(samples usage.CacheHitStats) *usage.CacheHitStats {
+	if samples.InputTokens <= 0 {
+		return nil
+	}
+	return &samples
 }
 
 func summaryCredentialMapKey(provider, source string) string {

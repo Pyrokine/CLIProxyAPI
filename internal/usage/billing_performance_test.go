@@ -3,6 +3,7 @@ package usage
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"slices"
 	"testing"
@@ -233,27 +234,40 @@ func TestPerformanceCacheReuse(t *testing.T) {
 	seed("cache-1", base, 100)
 	persister := &Persister{store: store}
 	from, to := base.Add(-time.Minute), base.Add(10*time.Minute)
-	first, err := persister.QueryPerformanceContext(ctx, from, to, EventFilters{}, "hourly")
-	if err != nil {
-		t.Fatal(err)
+	filters := EventFilters{Model: "perf-cache-model"}
+	query := func(groupBy string) PerformanceResult {
+		t.Helper()
+		result, err := persister.QueryPerformanceContext(ctx, from, to, filters, "hourly", groupBy)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return result
 	}
-	if first.Summary.Throughput.Count != 1 {
-		t.Fatalf("first summary = %+v", first.Summary)
+	if first := query(""); first.Summary.Throughput.Count != 1 || first.Groups != nil {
+		t.Fatalf("first summary = %+v", first)
 	}
 	seed("cache-2", base.Add(time.Minute), 300)
-	cached, err := persister.QueryPerformanceContext(ctx, from, to, EventFilters{}, "hourly")
-	if err != nil {
-		t.Fatal(err)
+	if grouped := query("model"); grouped.Summary.Throughput.Count != 2 || len(grouped.Groups[filters.Model]) != 1 ||
+		grouped.Groups[filters.Model][0].Throughput.Count != 2 {
+		t.Fatalf("first model query = %+v", grouped)
 	}
-	if cached.Summary.Throughput.Count != 1 {
-		t.Fatalf("cached summary = %+v", cached.Summary)
+	seed("cache-3", base.Add(2*time.Minute), 500)
+	if cached := query(""); cached.Summary.Throughput.Count != 1 || cached.Groups != nil {
+		t.Fatalf("cached summary = %+v", cached)
 	}
-	direct, err := store.queryPerformance(ctx, from, to, EventFilters{}, "hourly")
-	if err != nil {
-		t.Fatal(err)
+	if cached := query("model"); cached.Summary.Throughput.Count != 2 || cached.GroupBy != "model" {
+		t.Fatalf("cached model query = %+v", cached)
 	}
-	if direct.Summary.Throughput.Count != 2 {
-		t.Fatalf("uncached summary = %+v", direct.Summary)
+	if other := query("credential"); other.Summary.Throughput.Count != 3 || other.GroupBy != "credential" ||
+		len(other.Groups) != 0 {
+		t.Fatalf("first credential query = %+v", other)
+	}
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err := persister.QueryPerformanceContext(canceled, from, to, filters, "hourly", "model"); !errors.Is(
+		err, context.Canceled,
+	) {
+		t.Fatalf("cached canceled request: %v", err)
 	}
 }
 
@@ -295,7 +309,7 @@ func TestQueryPerformanceBuckets(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	result, err := store.queryPerformance(ctx, base, base.Add(2*time.Hour), EventFilters{}, "hourly")
+	result, err := store.queryPerformance(ctx, base, base.Add(2*time.Hour), EventFilters{}, "hourly", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -329,7 +343,7 @@ func TestQueryPerformanceBuckets(t *testing.T) {
 		t.Fatalf("range summary = %+v", result.Summary)
 	}
 
-	partial, err := store.queryPerformance(ctx, base, base.Add(5*time.Minute), EventFilters{}, "hourly")
+	partial, err := store.queryPerformance(ctx, base, base.Add(5*time.Minute), EventFilters{}, "hourly", "")
 	if err != nil {
 		t.Fatal(err)
 	}

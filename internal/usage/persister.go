@@ -1806,7 +1806,7 @@ func rebuildUsageBucketsTx(ctx context.Context, tx *sql.Tx) error {
 		    cost_micro,
 			    complete_requests, partial_requests, unpriced_requests,
 			    complete_tokens, partial_tokens, unpriced_tokens,
-			    latency_ms_total, latency_samples
+			    latency_ms_total, latency_samples, cache_hit_input_tokens, cache_hit_read_tokens
 		)
 		SELECT
 		    %s AS bucket_ts_ns,
@@ -1823,10 +1823,11 @@ func rebuildUsageBucketsTx(ctx context.Context, tx *sql.Tx) error {
 			    SUM(CASE WHEN cost_status = 'complete' THEN total_tokens ELSE 0 END),
 			    SUM(CASE WHEN cost_status = 'partial' THEN total_tokens ELSE 0 END),
 			    SUM(CASE WHEN cost_status = 'unpriced' THEN total_tokens ELSE 0 END),
-			    0, 0
+			    0, 0, SUM(CASE WHEN %[2]s THEN input_tokens ELSE 0 END),
+			    SUM(CASE WHEN %[2]s THEN cache_read_tokens ELSE 0 END)
 		  FROM events
-		 GROUP BY %s, model_id, credential_id, api_key_id, provider_id
-	`, hourExpr, hourExpr,
+		 GROUP BY %[1]s, model_id, credential_id, api_key_id, provider_id
+	`, hourExpr, cacheHitSampleSQL(""),
 		),
 	); err != nil {
 		return fmt.Errorf("rebuild hour_bucket: %w", err)
@@ -1851,7 +1852,7 @@ func rebuildUsageBucketsTx(ctx context.Context, tx *sql.Tx) error {
 		    cost_micro,
 			    complete_requests, partial_requests, unpriced_requests,
 			    complete_tokens, partial_tokens, unpriced_tokens,
-			    latency_ms_total, latency_samples
+			    latency_ms_total, latency_samples, cache_hit_input_tokens, cache_hit_read_tokens
 		)
 		SELECT
 		    %s AS bucket_ts_ns,
@@ -1862,7 +1863,7 @@ func rebuildUsageBucketsTx(ctx context.Context, tx *sql.Tx) error {
 		    SUM(cost_micro),
 			    SUM(complete_requests), SUM(partial_requests), SUM(unpriced_requests),
 			    SUM(complete_tokens), SUM(partial_tokens), SUM(unpriced_tokens),
-			    SUM(latency_ms_total), SUM(latency_samples)
+			    SUM(latency_ms_total), SUM(latency_samples), SUM(cache_hit_input_tokens), SUM(cache_hit_read_tokens)
 		  FROM hour_bucket
 		 GROUP BY %s, model_id, credential_id, api_key_id, provider_id
 		`, dayExpr, dayExpr,

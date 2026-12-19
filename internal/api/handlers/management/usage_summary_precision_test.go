@@ -13,6 +13,67 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
+func TestUsageSummaryReturnsCacheHitSamplesInEverySeries(t *testing.T) {
+	p := usage.NewPersister(t.TempDir(), config.UsageRetention{Days: -1})
+	p.Start(t.Context())
+	defer p.Stop()
+	if !p.IsReady() {
+		t.Fatal("temporary persister did not start")
+	}
+	if _, err := p.Import(
+		[]byte(`[
+		{"timestamp":"2026-11-01T10:05:00Z","model":"m","provider":"p","source":"c","api_key":"k","auth_index":"a",
+		 "cache_read_reported":true,"tokens":{"input_tokens":100,"cache_read_tokens":80,"total_tokens":100}},
+		{"timestamp":"2026-11-01T11:10:00Z","model":"m","provider":"p","source":"c","api_key":"k","auth_index":"a",
+		 "cache_read_reported":true,"failed":true,` +
+			`"tokens":{"input_tokens":900,"cache_write_tokens":50,"total_tokens":900}},
+		{"timestamp":"2026-11-01T12:15:00Z","model":"m","provider":"p","source":"c","api_key":"k","auth_index":"a",
+		 "tokens":{"input_tokens":400,"total_tokens":400}}
+	]`),
+	); err != nil {
+		t.Fatal(err)
+	}
+	h := NewHandler(&config.Config{}, "", nil, withEnvSecret(""), withUsagePersister(p))
+	query := url.Values{
+		"from": {"2026-11-01T10:00:00Z"}, "to": {"2026-11-01T12:30:00Z"}, "auth_index_groups": {"true"},
+	}
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequest(http.MethodGet, "/usage/summary?"+query.Encode(), nil)
+	h.GetUsageSummary(c)
+	var summary summaryResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &summary); err != nil {
+		t.Fatal(err)
+	}
+	want := usage.CacheHitStats{InputTokens: 1000, CacheReadTokens: 80}
+	if rec.Code != http.StatusOK || summary.Totals.Tokens.CacheHit == nil || *summary.Totals.Tokens.CacheHit != want ||
+		summary.Totals.Tokens.Input != 1400 || summary.Totals.Success != 2 || summary.Totals.Failure != 1 {
+		t.Fatalf("status=%d totals=%+v body=%s", rec.Code, summary.Totals, rec.Body.String())
+	}
+	check := func(dimension string, points []summaryTimePoint) {
+		t.Helper()
+		if len(points) != 3 || points[0].Tokens.CacheHit == nil || *points[0].Tokens.CacheHit != (usage.CacheHitStats{
+			InputTokens: 100, CacheReadTokens: 80,
+		}) ||
+			points[1].Tokens.CacheHit == nil || *points[1].Tokens.CacheHit != (usage.CacheHitStats{InputTokens: 900}) ||
+			points[1].Failure != 1 || points[2].Tokens.CacheHit != nil {
+			t.Fatalf("%s points=%+v body=%s", dimension, points, rec.Body.String())
+		}
+	}
+	check("total", summary.TimeSeries)
+	for dimension, groups := range map[string]map[string][]summaryTimePoint{
+		"model": summary.TimeSeriesByModel, "credential": summary.TimeSeriesByCredential,
+		"api_key": summary.TimeSeriesByAPIKey, "auth_index": summary.TimeSeriesByAuthIndex,
+	} {
+		if len(groups) != 1 {
+			t.Fatalf("%s groups=%+v", dimension, groups)
+		}
+		for _, points := range groups {
+			check(dimension, points)
+		}
+	}
+}
+
 func TestUsageSummaryAndEventsShareExactHTTPRange(t *testing.T) {
 	dir := t.TempDir()
 	p := usage.NewPersister(dir, config.UsageRetention{Days: -1})

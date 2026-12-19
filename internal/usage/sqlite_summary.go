@@ -13,14 +13,142 @@ import (
 var ErrSummaryPrecisionUnavailable = errors.New("usage: detailed historical summary precision is unavailable")
 
 var summaryMetricColumns = strings.Fields(
-	"requests success failure input_tokens output_tokens reasoning_tokens c" +
-		"ached_tokens cache_read_tokens cache_write_tokens total_tokens cost_mi" +
-		"cro complete_requests partial_requests unpriced_requests complete_toke" +
-		"ns partial_tokens unpriced_tokens latency_ms_total latency_samples",
+	"requests success failure input_tokens output_tokens reasoning_tokens " +
+		"cached_tokens cache_read_tokens cache_write_tokens total_tokens cost_micro " +
+		"complete_requests partial_requests unpriced_requests complete_tokens partial_tokens unpriced_tokens " +
+		"latency_ms_total latency_samples cache_hit_input_tokens cache_hit_read_tokens",
 )
 
 const summaryGrainsSQL = "(SELECT 1 AS grain_ns UNION ALL SELECT 600000000000 UNION ALL SELECT 3600000000000)"
 const summaryGrainsMigrationKey = "summary_grains_v1"
+
+func cacheHitSampleSQL(prefix string) string {
+	return prefix + "input_tokens>0 AND " + prefix + "cache_read_tokens<=" + prefix + "input_tokens" +
+		" AND CASE WHEN json_valid(" + prefix + "metadata) THEN json_type(" + prefix +
+		"metadata,'$.cache_read_reported')='true' ELSE 0 END"
+}
+
+func addCacheHitBucketColumns(ctx context.Context, tx *sql.Tx, table string) error {
+	for _, column := range []string{"cache_hit_input_tokens", "cache_hit_read_tokens"} {
+		exists, err := columnExists(ctx, tx, table, column)
+		if err != nil {
+			return err
+		}
+		if !exists {
+			statement := fmt.Sprintf(
+				"ALTER TABLE %[1]s ADD COLUMN %[2]s INTEGER NOT NULL DEFAULT 0 "+
+					"CHECK(typeof(%[2]s)='integer' AND %[2]s>=0)", table, column,
+			)
+			if _, err := tx.ExecContext(ctx, statement); err != nil {
+				return fmt.Errorf("add %s.%s: %w", table, column, err)
+			}
+		}
+	}
+	return nil
+}
+
+func backfillCacheHitBucket(ctx context.Context, tx *sql.Tx, table string, grain int64) error {
+	source := "events e"
+	dimensions := "e.model_id,e.credential_id,e.api_key_id,e.provider_id"
+	match := "bucket.model_id=s.model_id AND bucket.credential_id IS s.credential_id AND " +
+		"bucket.api_key_id IS s.api_key_id AND bucket.provider_id IS s.provider_id"
+	grainSQL := strconv.FormatInt(grain, 10)
+	if grain == 0 {
+		source += " CROSS JOIN " + summaryGrainsSQL + " g"
+		dimensions += ",g.grain_ns,e.auth_index_id"
+		match += " AND bucket.grain_ns=s.grain_ns AND bucket.auth_index_id IS s.auth_index_id"
+		grainSQL = "g.grain_ns"
+	}
+	statement := fmt.Sprintf(
+		`
+		WITH samples AS (
+			SELECT %s AS bucket_ts_ns, %s, SUM(e.input_tokens) AS input, SUM(e.cache_read_tokens) AS hit
+			FROM %s WHERE %s GROUP BY bucket_ts_ns,%s
+		)
+		UPDATE %s AS bucket SET cache_hit_input_tokens=s.input,cache_hit_read_tokens=s.hit
+		FROM samples s WHERE bucket.bucket_ts_ns=s.bucket_ts_ns AND %s`,
+		summaryGrainFloor("e.ts_ns", grainSQL), dimensions, source, cacheHitSampleSQL("e."), dimensions, table, match,
+	)
+	if _, err := tx.ExecContext(ctx, statement); err != nil {
+		return fmt.Errorf("backfill %s cache-hit samples: %w", table, err)
+	}
+	return nil
+}
+
+func ensureSummaryCacheHit(ctx context.Context, db *sql.DB) error {
+	const versionKey = "summary_cache_hit_v1"
+	var current bool
+	// Older binaries replace these triggers at startup without maintaining the paired counts.
+	if err := db.QueryRowContext(
+		ctx, `SELECT
+		EXISTS(SELECT 1 FROM meta WHERE key=? AND value='complete') AND
+		NOT EXISTS(SELECT 1 FROM sqlite_master WHERE type='trigger' AND name='summary_bucket_event_insert'
+		           AND instr(sql, 'cache_hit_input_tokens')=0)`, versionKey,
+	).Scan(&current); err != nil {
+		return err
+	}
+	if current {
+		return nil
+	}
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	// Projections are rebuilt from the updated source buckets during initialization.
+	for _, table := range []string{"hour_bucket", "day_bucket"} {
+		for _, operation := range []string{"insert", "delete", "update"} {
+			if _, err := tx.ExecContext(
+				ctx, "DROP TRIGGER IF EXISTS summary_projection_"+table+"_"+operation,
+			); err != nil {
+				return err
+			}
+		}
+	}
+	for _, bucket := range []struct {
+		table string
+		grain int64
+	}{
+		{"hour_bucket", nsPerHour}, {"day_bucket", nsPerDay}, {"summary_bucket", 0}, {"summary_projection", 0},
+	} {
+		var exists bool
+		if err := tx.QueryRowContext(
+			ctx, "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?)",
+			bucket.table,
+		).Scan(&exists); err != nil {
+			return err
+		}
+		if !exists {
+			continue
+		}
+		if err := addCacheHitBucketColumns(ctx, tx, bucket.table); err != nil {
+			return err
+		}
+		if bucket.table != "summary_projection" {
+			if _, err := tx.ExecContext(
+				ctx, "UPDATE "+bucket.table+" SET cache_hit_input_tokens=0,cache_hit_read_tokens=0 "+
+					"WHERE cache_hit_input_tokens<>0 OR cache_hit_read_tokens<>0",
+			); err != nil {
+				return err
+			}
+			if err := backfillCacheHitBucket(ctx, tx, bucket.table, bucket.grain); err != nil {
+				return err
+			}
+		}
+	}
+	if _, err := tx.ExecContext(
+		ctx, "UPDATE meta SET value='pending' WHERE key=?", summaryProjectionMigrationKey,
+	); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(
+		ctx, "INSERT OR REPLACE INTO meta(key,value) VALUES(?,'complete')", versionKey,
+	); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
 
 func summaryGrainFloor(column, grain string) string {
 	return "(CASE WHEN " +
@@ -63,11 +191,13 @@ func summaryEventMetrics(prefix string) []string {
 		"metadata,'$.latency_ms')='integer' AND json_extract(" +
 		prefix +
 		"metadata,'$.latency_ms')>=0"
-	values = append(
+	cacheHitSample := cacheHitSampleSQL(prefix)
+	return append(
 		values, "CASE WHEN "+valid+" THEN json_extract("+prefix+"metadata,'$.latency_ms') ELSE 0 END",
 		"CASE WHEN "+valid+" THEN 1 ELSE 0 END",
+		"CASE WHEN "+cacheHitSample+" THEN "+prefix+"input_tokens ELSE 0 END",
+		"CASE WHEN "+cacheHitSample+" THEN "+prefix+"cache_read_tokens ELSE 0 END",
 	)
-	return values
 }
 func summaryInsertSQL(prefix, from string) string {
 	dimensions := []string{

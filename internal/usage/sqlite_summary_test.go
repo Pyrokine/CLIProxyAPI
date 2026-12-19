@@ -151,6 +151,117 @@ func TestSummaryGrainsBackfillPreservesLegacyAggregatesAndUnknownPrecision(t *te
 	}
 }
 
+func TestSummaryCacheHitMigratesRetainedSamplesAndPreservesHistory(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "events.db")
+	store, err := openStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	base := time.Date(2026, 11, 1, 10, 0, 0, 0, time.UTC)
+	if _, err := importBytes(
+		ctx, store, nil, []byte(`[
+		{"timestamp":"2026-11-01T10:05:00Z","model":"m","auth_index":"auth-a","cost":0.02,
+		 "cache_read_reported":true,"tokens":{"input_tokens":100,"cache_read_tokens":80,"total_tokens":100}},
+		{"timestamp":"2026-11-01T10:15:00Z","model":"m","auth_index":"auth-a",
+		 "cache_read_reported":true,"tokens":{"input_tokens":900,"cache_write_tokens":50,"total_tokens":900}},
+		{"timestamp":"2026-11-01T10:25:00Z","model":"m","auth_index":"auth-a",
+		 "tokens":{"input_tokens":500,"cache_read_tokens":50,"total_tokens":500}}
+	]`),
+	); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.rollupDirtyDays(ctx); err != nil {
+		t.Fatal(err)
+	}
+	oldDay := base.Truncate(24*time.Hour).AddDate(0, 0, -1)
+	if _, err := store.db.ExecContext(
+		ctx,
+		"INSERT INTO day_bucket(bucket_ts_ns,model_id,requests,success,input_tokens,cache_read_tokens,cost_micro) "+
+			"SELECT ?,id,1,1,100,10,320 FROM dim_model WHERE name='m'", oldDay.UnixNano(),
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	check := func() {
+		t.Helper()
+		day := base.Truncate(24 * time.Hour)
+		result, err := store.querySummary(
+			ctx, oldDay, day.Add(24*time.Hour-time.Nanosecond), EventFilters{}, "daily", true,
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := CacheHitStats{InputTokens: 1000, CacheReadTokens: 80}
+		totals := result.Totals
+		if totals.CacheHit != want || totals.Requests != 4 || totals.Tokens.CacheReadTokens != 140 {
+			t.Fatalf("unexpected retained totals: %+v", totals)
+		}
+		series := result.TimeSeries
+		if len(series) != 2 || series[0].CacheHit != (CacheHitStats{}) || series[1].CacheHit != want {
+			t.Fatalf("unexpected day series: %+v", series)
+		}
+		result, err = store.queryWithAuthIndexGranularity(
+			ctx, base.Add(5*time.Minute), base.Add(25*time.Minute),
+			EventFilters{}, "hourly", "10m", true,
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		groups := result.TimeSeriesByAuthIndex["auth-a"]
+		if result.Totals.CacheHit != want || len(groups) != 3 || groups[0].CacheHit.CacheReadTokens != 80 ||
+			groups[1].CacheHit != (CacheHitStats{InputTokens: 900}) || groups[2].CacheHit != (CacheHitStats{}) {
+			t.Fatalf("unexpected exact summary: %+v, %+v", result.Totals, groups)
+		}
+	}
+	check()
+	for _, operation := range []string{"insert", "update", "delete"} {
+		for _, prefix := range []string{
+			"summary_bucket_event_", "summary_projection_hour_bucket_", "summary_projection_day_bucket_",
+		} {
+			if _, err := store.db.ExecContext(ctx, "DROP TRIGGER "+prefix+operation); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	for _, table := range []string{"hour_bucket", "day_bucket", "summary_bucket", "summary_projection"} {
+		for _, column := range []string{"cache_hit_read_tokens", "cache_hit_input_tokens"} {
+			if _, err := store.db.ExecContext(ctx, "ALTER TABLE "+table+" DROP COLUMN "+column); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if _, err := store.db.ExecContext(ctx, "DELETE FROM meta WHERE key='summary_cache_hit_v1'"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	store, err = openStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check()
+	// A schema-9 binary replaces the insertion trigger and omits cache-hit counts on new writes.
+	if _, err := store.db.ExecContext(
+		ctx, `DROP TRIGGER summary_bucket_event_insert;
+		CREATE TRIGGER summary_bucket_event_insert AFTER INSERT ON events BEGIN SELECT 1; END;
+		UPDATE hour_bucket SET cache_hit_input_tokens=0,cache_hit_read_tokens=0;
+		UPDATE summary_bucket SET cache_hit_input_tokens=0,cache_hit_read_tokens=0;`,
+	); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	store, err = openStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check()
+}
+
 func TestSummaryGrainsMigrationFailureKeepsPendingAndRetries(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "events.db")
 	store, err := openStore(path)

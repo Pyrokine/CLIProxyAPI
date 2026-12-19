@@ -19,7 +19,7 @@ type performanceResponse struct {
 // GetUsagePerformance returns bucketed throughput, first-response and duration statistics.
 //
 //	GET /v0/management/usage/performance?from=...&to=...&granularity=hourly|daily
-//	    &model=...&credential=...&api_key=...&speed=fast&speed=ultrafast
+//	    &model=...&credential=...&api_key=...&speed=fast&speed=ultrafast&group_by=model|credential|api_key
 func (h *Handler) GetUsagePerformance(c *gin.Context) {
 	now := time.Now().UTC()
 	from, errFrom := parseTimeParam(c.Query("from"), now.Add(-24*time.Hour))
@@ -42,6 +42,14 @@ func (h *Handler) GetUsagePerformance(c *gin.Context) {
 		if to.Sub(from) > 7*24*time.Hour {
 			granularity = "daily"
 		}
+	}
+
+	groupBy := strings.TrimSpace(c.Query("group_by"))
+	switch groupBy {
+	case "", "model", "credential", "api_key":
+	default:
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid group_by parameter"})
+		return
 	}
 
 	apiKeyIdentity := strings.TrimSpace(c.Query("api_key_identity"))
@@ -77,19 +85,20 @@ func (h *Handler) GetUsagePerformance(c *gin.Context) {
 		Granularity: granularity,
 	}
 	if h.usagePersister == nil {
+		result := usage.PerformanceResult{Period: period, Buckets: []usage.PerformanceBucket{}, GroupBy: groupBy}
+		if groupBy != "" {
+			result.Groups = make(map[string][]usage.PerformanceBucket)
+		}
 		c.JSON(
 			http.StatusOK, performanceResponse{
-				PerformanceResult: usage.PerformanceResult{
-					Available: false,
-					Period:    period,
-					Buckets:   []usage.PerformanceBucket{},
-				},
-				usageSpeedFilterResponse: appliedUsageSpeeds(speeds),
+				PerformanceResult: result, usageSpeedFilterResponse: appliedUsageSpeeds(speeds),
 			},
 		)
 		return
 	}
-	result, err := h.usagePersister.QueryPerformanceContext(c.Request.Context(), from, to, filters, granularity)
+	result, err := h.usagePersister.QueryPerformanceContext(
+		c.Request.Context(), from, to, filters, granularity, groupBy,
+	)
 	if err != nil {
 		if errors.Is(err, usage.ErrPerformanceRangeTooLarge) {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "performance range is too large"})

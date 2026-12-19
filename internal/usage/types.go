@@ -214,14 +214,21 @@ type QueryResult struct {
 	TimeSeriesByAuthIndex  map[string][]timePoint
 }
 
+// CacheHitStats contains paired token totals for requests with a reported cache read count.
+type CacheHitStats struct {
+	InputTokens     int64 `json:"input_tokens"`
+	CacheReadTokens int64 `json:"cache_read_tokens"`
+}
+
 // timePoint is one bucket on a time series.
 type timePoint struct {
-	Time     string     `json:"time"`
-	Requests int64      `json:"requests"`
-	Success  int64      `json:"success"`
-	Failure  int64      `json:"failure"`
-	Tokens   tokenStats `json:"tokens"`
-	Cost     float64    `json:"cost"`
+	Time     string        `json:"time"`
+	Requests int64         `json:"requests"`
+	Success  int64         `json:"success"`
+	Failure  int64         `json:"failure"`
+	Tokens   tokenStats    `json:"tokens"`
+	CacheHit CacheHitStats `json:"-"`
+	Cost     float64       `json:"cost"`
 }
 
 type latencyStats struct {
@@ -231,13 +238,14 @@ type latencyStats struct {
 
 // summaryTotals is the global aggregation block.
 type summaryTotals struct {
-	Requests     int64        `json:"requests"`
-	Success      int64        `json:"success"`
-	Failure      int64        `json:"failure"`
-	Tokens       tokenStats   `json:"tokens"`
-	Cost         float64      `json:"cost"`
-	CostCoverage costCoverage `json:"cost_coverage"`
-	Latency      latencyStats `json:"latency"`
+	Requests     int64         `json:"requests"`
+	Success      int64         `json:"success"`
+	Failure      int64         `json:"failure"`
+	Tokens       tokenStats    `json:"tokens"`
+	CacheHit     CacheHitStats `json:"-"`
+	Cost         float64       `json:"cost"`
+	CostCoverage costCoverage  `json:"cost_coverage"`
+	Latency      latencyStats  `json:"latency"`
 }
 
 // summaryModelStats is the per-model aggregation block.

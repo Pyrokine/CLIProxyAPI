@@ -508,10 +508,10 @@ INSERT INTO hour_bucket (
     cache_read_tokens, cache_write_tokens, total_tokens, cost_micro,
     complete_requests, partial_requests, unpriced_requests,
     complete_tokens, partial_tokens, unpriced_tokens,
-    latency_ms_total, latency_samples
+    latency_ms_total, latency_samples, cache_hit_input_tokens, cache_hit_read_tokens
 ) VALUES (
     ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-    ?, ?, ?, ?, ?, ?, ?, ?
+    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
 )
 ON CONFLICT(bucket_ts_ns, model_id, ifnull(credential_id, 0), ifnull(api_key_id, 0), ifnull(provider_id, 0))
 DO UPDATE SET
@@ -533,7 +533,9 @@ DO UPDATE SET
     partial_tokens    = hour_bucket.partial_tokens    + excluded.partial_tokens,
     unpriced_tokens   = hour_bucket.unpriced_tokens   + excluded.unpriced_tokens,
     latency_ms_total  = hour_bucket.latency_ms_total  + excluded.latency_ms_total,
-    latency_samples   = hour_bucket.latency_samples   + excluded.latency_samples
+    latency_samples   = hour_bucket.latency_samples   + excluded.latency_samples,
+    cache_hit_input_tokens = hour_bucket.cache_hit_input_tokens + excluded.cache_hit_input_tokens,
+    cache_hit_read_tokens  = hour_bucket.cache_hit_read_tokens  + excluded.cache_hit_read_tokens
 WHERE hour_bucket.requests         <= 9223372036854775807 - excluded.requests
   AND hour_bucket.success          <= 9223372036854775807 - excluded.success
   AND hour_bucket.failure          <= 9223372036854775807 - excluded.failure
@@ -553,6 +555,8 @@ WHERE hour_bucket.requests         <= 9223372036854775807 - excluded.requests
   AND hour_bucket.unpriced_tokens   <= 9223372036854775807 - excluded.unpriced_tokens
   AND hour_bucket.latency_ms_total  <= 9223372036854775807 - excluded.latency_ms_total
   AND hour_bucket.latency_samples  <= 9223372036854775807 - excluded.latency_samples
+  AND hour_bucket.cache_hit_input_tokens <= 9223372036854775807 - excluded.cache_hit_input_tokens
+  AND hour_bucket.cache_hit_read_tokens  <= 9223372036854775807 - excluded.cache_hit_read_tokens
 `
 )
 
@@ -886,6 +890,10 @@ func persistEventWithPricing(
 		return false, nil
 	}
 
+	var cacheHit CacheHitStats
+	if d.CacheReadReported && tokens.InputTokens > 0 && tokens.CacheReadTokens <= tokens.InputTokens {
+		cacheHit = CacheHitStats{InputTokens: tokens.InputTokens, CacheReadTokens: tokens.CacheReadTokens}
+	}
 	bucketResult, err := execEventStatement(
 		ctx, tx, store.upsertHourBucketStmt, upsertHourBucketSQL,
 		hourNs,
@@ -899,7 +907,7 @@ func persistEventWithPricing(
 		cost.Micro,
 		coverage.completeRequests, coverage.partialRequests, coverage.unpricedRequests,
 		coverage.completeTokens, coverage.partialTokens, coverage.unpricedTokens,
-		latencyMs, latencySamples,
+		latencyMs, latencySamples, cacheHit.InputTokens, cacheHit.CacheReadTokens,
 	)
 	if err != nil {
 		return true, fmt.Errorf("upsert hour_bucket: %w", err)

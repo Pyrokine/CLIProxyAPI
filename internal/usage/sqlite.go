@@ -312,6 +312,10 @@ func openStore(dbPath string) (*sqliteStore, error) {
 		_ = db.Close()
 		return nil, fmt.Errorf("usage: unexpected schema_version=%s (want %s)", version, CurrentSchemaVersion)
 	}
+	if err := ensureSummaryCacheHit(ctx, db); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("usage: initialize cache hit aggregates: %w", err)
+	}
 	if err := ensureSummaryGrains(ctx, db); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("usage: initialize exact summary aggregates: %w", err)
@@ -809,6 +813,9 @@ func migrateV6ToV7(ctx context.Context, db *sql.DB) error {
 			if _, errColumn = tx.ExecContext(ctx, statement); errColumn != nil {
 				return fmt.Errorf("alter %s add %s: %w", table, column, errColumn)
 			}
+		}
+		if err = addCacheHitBucketColumns(ctx, tx, table); err != nil {
+			return err
 		}
 		for _, operation := range []string{"insert", "update"} {
 			if _, err = tx.ExecContext(

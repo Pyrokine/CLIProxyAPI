@@ -77,7 +77,10 @@ const summaryBucketValueColumns = "model_id, credential_id, api_key_id, provider
 	"requests, success, failure, input_tokens, output_tokens, reasoning_tokens, cached_tokens, " +
 	"cache_read_tokens, cache_write_tokens, total_tokens, cost_micro, " +
 	"complete_requests, partial_requests, unpriced_requests, " +
-	"complete_tokens, partial_tokens, unpriced_tokens, latency_ms_total, latency_samples"
+	"complete_tokens, partial_tokens, unpriced_tokens, latency_ms_total, latency_samples, " +
+	"cache_hit_input_tokens, cache_hit_read_tokens"
+
+const cacheHitSumsSQL = "SUM(cache_hit_input_tokens), SUM(cache_hit_read_tokens)"
 
 func daySummaryBucketSource(tables ...string) string {
 	dayTable, hourTable := "day_bucket", "hour_bucket"
@@ -1165,7 +1168,8 @@ func (s *sqliteStore) queryTotals(
 		"COALESCE(SUM(complete_requests),0), COALESCE(SUM(partial_requests),0), " +
 		"COALESCE(SUM(unpriced_requests),0), COALESCE(SUM(complete_tokens),0), " +
 		"COALESCE(SUM(partial_tokens),0), COALESCE(SUM(unpriced_tokens),0), " +
-		"COALESCE(SUM(latency_ms_total),0), COALESCE(SUM(latency_samples),0) " +
+		"COALESCE(SUM(latency_ms_total),0), COALESCE(SUM(latency_samples),0), " +
+		"COALESCE(SUM(cache_hit_input_tokens),0), COALESCE(SUM(cache_hit_read_tokens),0) " +
 		"FROM " + table + " WHERE bucket_ts_ns >= ? AND bucket_ts_ns <= ?" + filterSQL
 
 	args := append([]any{fromNs, toNs}, filterArgs...)
@@ -1186,6 +1190,7 @@ func (s *sqliteStore) queryTotals(
 		&totals.CostCoverage.Partial.Tokens,
 		&totals.CostCoverage.Unpriced.Tokens,
 		&totals.Latency.TotalMs, &totals.Latency.SampleCount,
+		&totals.CacheHit.InputTokens, &totals.CacheHit.CacheReadTokens,
 	); err != nil {
 		return fmt.Errorf("queryTotals: %w", err)
 	}
@@ -1429,7 +1434,7 @@ func (s *sqliteStore) queryTimeSeries(
 		"SUM(requests), SUM(success), SUM(failure), " +
 		"SUM(input_tokens), SUM(output_tokens), SUM(reasoning_tokens), SUM(cached_tokens), " +
 		"SUM(cache_read_tokens), SUM(cache_write_tokens), SUM(total_tokens), " +
-		"SUM(cost_micro) " +
+		"SUM(cost_micro), " + cacheHitSumsSQL + " " +
 		"FROM " + table + " WHERE bucket_ts_ns >= ? AND bucket_ts_ns <= ?" + filterSQL +
 		" GROUP BY ts ORDER BY ts"
 
@@ -1450,7 +1455,7 @@ func (s *sqliteStore) queryTimeSeries(
 			&tp.Tokens.InputTokens, &tp.Tokens.OutputTokens, &tp.Tokens.ReasoningTokens,
 			&tp.Tokens.CachedTokens, &tp.Tokens.CacheReadTokens, &tp.Tokens.CacheWriteTokens,
 			&tp.Tokens.TotalTokens,
-			&costMicro,
+			&costMicro, &tp.CacheHit.InputTokens, &tp.CacheHit.CacheReadTokens,
 		); err != nil {
 			return fmt.Errorf("queryTimeSeries scan: %w", err)
 		}
@@ -1478,7 +1483,7 @@ func (s *sqliteStore) queryTimeSeriesByModel(
 		"SUM(b.requests), SUM(b.success), SUM(b.failure), " +
 		"SUM(b.input_tokens), SUM(b.output_tokens), SUM(b.reasoning_tokens), SUM(b.cached_tokens), " +
 		"SUM(b.cache_read_tokens), SUM(b.cache_write_tokens), SUM(b.total_tokens), " +
-		"SUM(b.cost_micro) " +
+		"SUM(b.cost_micro), " + cacheHitSumsSQL + " " +
 		"FROM " + table + " b JOIN dim_model m ON m.id = b.model_id " +
 		"WHERE b.bucket_ts_ns >= ? AND b.bucket_ts_ns <= ?" + filterSQL +
 		" GROUP BY m.id, m.name, ts ORDER BY m.name, ts"
@@ -1501,7 +1506,7 @@ func (s *sqliteStore) queryTimeSeriesByModel(
 			&tp.Tokens.InputTokens, &tp.Tokens.OutputTokens, &tp.Tokens.ReasoningTokens,
 			&tp.Tokens.CachedTokens, &tp.Tokens.CacheReadTokens, &tp.Tokens.CacheWriteTokens,
 			&tp.Tokens.TotalTokens,
-			&costMicro,
+			&costMicro, &tp.CacheHit.InputTokens, &tp.CacheHit.CacheReadTokens,
 		); err != nil {
 			return fmt.Errorf("queryTimeSeriesByModel scan: %w", err)
 		}
@@ -1540,7 +1545,7 @@ func (s *sqliteStore) queryTimeSeriesByCredential(
 		"SUM(b.requests), SUM(b.success), SUM(b.failure), " +
 		"SUM(b.input_tokens), SUM(b.output_tokens), SUM(b.reasoning_tokens), SUM(b.cached_tokens), " +
 		"SUM(b.cache_read_tokens), SUM(b.cache_write_tokens), SUM(b.total_tokens), " +
-		"SUM(b.cost_micro) " +
+		"SUM(b.cost_micro), " + cacheHitSumsSQL + " " +
 		"FROM " + table + " b JOIN dim_credential c ON c.id = b.credential_id " +
 		"LEFT JOIN dim_provider p ON p.id = b.provider_id " +
 		"WHERE b.bucket_ts_ns >= ? AND b.bucket_ts_ns <= ? AND b.credential_id IS NOT NULL" + filterSQL +
@@ -1564,7 +1569,7 @@ func (s *sqliteStore) queryTimeSeriesByCredential(
 			&tp.Tokens.InputTokens, &tp.Tokens.OutputTokens, &tp.Tokens.ReasoningTokens,
 			&tp.Tokens.CachedTokens, &tp.Tokens.CacheReadTokens, &tp.Tokens.CacheWriteTokens,
 			&tp.Tokens.TotalTokens,
-			&costMicro,
+			&costMicro, &tp.CacheHit.InputTokens, &tp.CacheHit.CacheReadTokens,
 		); err != nil {
 			return fmt.Errorf("queryTimeSeriesByCredential scan: %w", err)
 		}
@@ -1599,7 +1604,7 @@ func (s *sqliteStore) queryTimeSeriesByAPIKey(
 		"SUM(b.requests), SUM(b.success), SUM(b.failure), " +
 		"SUM(b.input_tokens), SUM(b.output_tokens), SUM(b.reasoning_tokens), SUM(b.cached_tokens), " +
 		"SUM(b.cache_read_tokens), SUM(b.cache_write_tokens), SUM(b.total_tokens), " +
-		"SUM(b.cost_micro) " +
+		"SUM(b.cost_micro), " + cacheHitSumsSQL + " " +
 		"FROM " + table + " b LEFT JOIN dim_api_key k ON k.id = b.api_key_id " +
 		"WHERE b.bucket_ts_ns >= ? AND b.bucket_ts_ns <= ?" + filterSQL +
 		" GROUP BY api_key_name, ts ORDER BY api_key_name, ts"
@@ -1622,7 +1627,7 @@ func (s *sqliteStore) queryTimeSeriesByAPIKey(
 			&tp.Tokens.InputTokens, &tp.Tokens.OutputTokens, &tp.Tokens.ReasoningTokens,
 			&tp.Tokens.CachedTokens, &tp.Tokens.CacheReadTokens, &tp.Tokens.CacheWriteTokens,
 			&tp.Tokens.TotalTokens,
-			&costMicro,
+			&costMicro, &tp.CacheHit.InputTokens, &tp.CacheHit.CacheReadTokens,
 		); err != nil {
 			return fmt.Errorf("queryTimeSeriesByAPIKey scan: %w", err)
 		}
@@ -1652,8 +1657,8 @@ func (s *sqliteStore) queryTimeSeriesByAuthIndex(
 	q := "SELECT a.name, " + tsExpr + " AS ts, SUM(e.requests), " +
 		"SUM(e.success), SUM(e.failure), " +
 		"SUM(e.input_tokens), SUM(e.output_tokens), SUM(e.reasoning_tokens), SUM(e.cached_tokens), " +
-		"SUM(e.cache_read_tokens), SUM(e.cache_write_tokens), SUM(e.total_tokens), SUM(e.cost_micro) " +
-		"FROM " + table + " e JOIN dim_auth_index a ON a.id = e.auth_index_id " +
+		"SUM(e.cache_read_tokens), SUM(e.cache_write_tokens), SUM(e.total_tokens), SUM(e.cost_micro), " +
+		cacheHitSumsSQL + " FROM " + table + " e JOIN dim_auth_index a ON a.id = e.auth_index_id " +
 		"WHERE e.bucket_ts_ns >= ? AND e.bucket_ts_ns <= ?" + filterSQL +
 		" GROUP BY a.id, a.name, ts ORDER BY a.name, ts"
 
@@ -1674,7 +1679,7 @@ func (s *sqliteStore) queryTimeSeriesByAuthIndex(
 			&point.Requests, &point.Success, &point.Failure,
 			&point.Tokens.InputTokens, &point.Tokens.OutputTokens, &point.Tokens.ReasoningTokens,
 			&point.Tokens.CachedTokens, &point.Tokens.CacheReadTokens, &point.Tokens.CacheWriteTokens,
-			&point.Tokens.TotalTokens, &costMicro,
+			&point.Tokens.TotalTokens, &costMicro, &point.CacheHit.InputTokens, &point.CacheHit.CacheReadTokens,
 		); err != nil {
 			return fmt.Errorf("queryTimeSeriesByAuthIndex scan: %w", err)
 		}
@@ -1793,13 +1798,14 @@ func (s *sqliteStore) queryEventsPage(
 }
 
 type eventsPageQuery struct {
-	fromSQL   string
-	whereSQL  string
-	whereArgs []any
-	orderCol  string
-	orderDir  string
-	hasSearch bool
-	total     int
+	fromSQL     string
+	scanFromSQL string
+	whereSQL    string
+	whereArgs   []any
+	orderCol    string
+	orderDir    string
+	hasSearch   bool
+	total       int
 }
 
 func observedSpeedClause(speeds []string) (string, []any) {
@@ -1967,10 +1973,31 @@ func prepareEventsPageQuery(
 		result.orderDir = "DESC"
 	}
 
+	result.scanFromSQL = result.fromSQL
+	if source == "event_fields" && len(credF.pairs) > 1 && !modelF.active && !apiKeyF.active && !result.hasSearch &&
+		filters.Status == "" && filters.RequestID == "" && len(speeds) == 0 && len(requestedSpeeds) == 0 {
+		for _, pair := range credF.pairs {
+			if pair.providerID.Valid {
+				var hasIndexStats bool
+				if err := queryer.QueryRowContext(
+					ctx,
+					"SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='sqlite_stat1')",
+				).Scan(&hasIndexStats); err != nil {
+					return eventsPageQuery{}, fmt.Errorf("check event index statistics: %w", err)
+				}
+				// 无索引统计时，按时间读取覆盖索引，避免按渠道重复回表
+				if !hasIndexStats {
+					result.scanFromSQL += " INDEXED BY idx_event_fields_search_ts"
+				}
+				break
+			}
+		}
+	}
+
 	startedAt := time.Now()
 	if err = queryer.QueryRowContext(
 		ctx,
-		"SELECT COUNT(*) FROM "+result.fromSQL+" "+result.whereSQL,
+		"SELECT COUNT(*) FROM "+result.scanFromSQL+" "+result.whereSQL,
 		result.whereArgs...,
 	).Scan(&result.total); err != nil {
 		return eventsPageQuery{}, fmt.Errorf("count events: %w", err)
@@ -1980,12 +2007,16 @@ func prepareEventsPageQuery(
 }
 
 func (query eventsPageQuery) pageSQL() string {
-	if !query.hasSearch {
+	pageFromSQL := query.fromSQL
+	if query.orderCol == "events.ts_ns" {
+		pageFromSQL = query.scanFromSQL
+	}
+	if !query.hasSearch && pageFromSQL == query.fromSQL {
 		return "WITH event_page AS MATERIALIZED (SELECT events." + strings.Join(eventFieldsColumns(), ",events.") +
 			" FROM " + query.fromSQL + " " + query.whereSQL +
 			" ORDER BY " + query.orderCol + " " + query.orderDir + " LIMIT ? OFFSET ?) "
 	}
-	return "WITH event_ids AS MATERIALIZED (SELECT events.id FROM " + query.fromSQL + " " + query.whereSQL +
+	return "WITH event_ids AS MATERIALIZED (SELECT events.id FROM " + pageFromSQL + " " + query.whereSQL +
 		" ORDER BY " + query.orderCol + " " + query.orderDir + " LIMIT ? OFFSET ?), " +
 		"event_page AS MATERIALIZED (SELECT events." + strings.Join(eventFieldsColumns(), ",events.") +
 		" FROM event_ids JOIN " + query.fromSQL + " ON events.id=event_ids.id) "
@@ -2903,7 +2934,7 @@ SELECT model_id, credential_id, api_key_id, provider_id,
        SUM(cost_micro),
        SUM(complete_requests), SUM(partial_requests), SUM(unpriced_requests),
        SUM(complete_tokens), SUM(partial_tokens), SUM(unpriced_tokens),
-       SUM(latency_ms_total), SUM(latency_samples)
+       SUM(latency_ms_total), SUM(latency_samples), SUM(cache_hit_input_tokens), SUM(cache_hit_read_tokens)
   FROM hour_bucket
  WHERE bucket_ts_ns >= ? AND bucket_ts_ns < ?
  GROUP BY model_id, credential_id, api_key_id, provider_id
@@ -2921,6 +2952,7 @@ SELECT model_id, credential_id, api_key_id, provider_id,
 		completeRequests, partialRequests, unpricedRequests                       int64
 		completeTokens, partialTokens, unpricedTokens                             int64
 		latency, samples                                                          int64
+		cacheHit                                                                  CacheHitStats
 	}
 	var aggs []aggRow
 	for rows.Next() {
@@ -2932,7 +2964,7 @@ SELECT model_id, credential_id, api_key_id, provider_id,
 			&a.costMicro,
 			&a.completeRequests, &a.partialRequests, &a.unpricedRequests,
 			&a.completeTokens, &a.partialTokens, &a.unpricedTokens,
-			&a.latency, &a.samples,
+			&a.latency, &a.samples, &a.cacheHit.InputTokens, &a.cacheHit.CacheReadTokens,
 		); err != nil {
 			if errClose := rows.Close(); errClose != nil {
 				log.Warnf("usage: close aggregate rows after scan error: %v", errClose)
@@ -2964,10 +2996,10 @@ INSERT INTO day_bucket (
     cost_micro,
     complete_requests, partial_requests, unpriced_requests,
     complete_tokens, partial_tokens, unpriced_tokens,
-    latency_ms_total, latency_samples
+    latency_ms_total, latency_samples, cache_hit_input_tokens, cache_hit_read_tokens
 ) VALUES (
     ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-    ?, ?, ?, ?, ?, ?, ?, ?
+    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
 )
 ON CONFLICT(bucket_ts_ns, model_id, ifnull(credential_id, 0), ifnull(api_key_id, 0), ifnull(provider_id, 0))
 DO UPDATE SET
@@ -2989,7 +3021,9 @@ DO UPDATE SET
     partial_tokens    = excluded.partial_tokens,
     unpriced_tokens   = excluded.unpriced_tokens,
     latency_ms_total  = excluded.latency_ms_total,
-    latency_samples  = excluded.latency_samples
+    latency_samples  = excluded.latency_samples,
+    cache_hit_input_tokens = excluded.cache_hit_input_tokens,
+    cache_hit_read_tokens  = excluded.cache_hit_read_tokens
 `
 	for _, a := range aggs {
 		var credAny, apiKeyAny, providerAny any
@@ -3010,7 +3044,7 @@ DO UPDATE SET
 			a.costMicro,
 			a.completeRequests, a.partialRequests, a.unpricedRequests,
 			a.completeTokens, a.partialTokens, a.unpricedTokens,
-			a.latency, a.samples,
+			a.latency, a.samples, a.cacheHit.InputTokens, a.cacheHit.CacheReadTokens,
 		); err != nil {
 			return fmt.Errorf("upsert day_bucket: %w", err)
 		}

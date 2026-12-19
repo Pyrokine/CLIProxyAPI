@@ -10,8 +10,8 @@ access.
 With `session-ttl-seconds: 0`, management sessions have no time-based expiry. Logout revokes the corresponding session;
 management authorization changes and a process restart invalidate existing sessions.
 
-When a sign-in returns HTTP 429, use `Retry-After` or `retry_after_seconds` to wait until the next credential verification
-is available. The wait is rounded up to whole seconds, with a minimum of one second. `banned_until` retains the actual
+If sign-in returns HTTP 429, wait for the interval in `Retry-After` or `retry_after_seconds` before retrying.
+The wait is rounded up to whole seconds, with a minimum of one second. `banned_until` retains the actual
 source-IP ban deadline. A successful recovery sign-in leaves that source ban in place for unverified credentials.
 
 ## Server identity
@@ -24,6 +24,41 @@ CPA saves the ID in `management-state.db` alongside the configuration, or in
 the ID across restarts. If CPA cannot load or save the identity, it reports `persistent: false`; use that ID only for
 the current process. There is no YAML setting or management write route for this ID. Unauthenticated requests and CORS
 preflights do not expose it in a response header.
+
+## Usage summary
+
+`GET /usage/summary` returns request counts and token totals for the selected window. Each time bucket returns the same
+counts. Use `success / (success + failure)` for the success rate, and leave it unavailable when both counts are zero.
+
+`totals.tokens` and every chart series point can include `tokens.cache_hit`, with `input_tokens` and
+`cache_read_tokens`. These counts cover the same requests: those with a reported cache read count and a positive input
+count. Divide `cache_read_tokens` by `input_tokens` to get the token-weighted hit rate. A reported zero read count still
+contributes input. Cache writes are excluded from the read count. If no samples qualify, the object
+is omitted; older servers also omit it. `tokens.cache_read` remains the cache read volume for the whole bucket.
+
+The handler reads the existing summary buckets, including for filtered and grouped charts. CPA builds this pair from
+retained request records when it initializes the derived layout. It leaves stored costs, original usage counts, and the
+canonical database format unchanged.
+
+## Usage performance
+
+`GET /usage/performance` returns throughput (output tokens per second), time to first byte, and duration (milliseconds)
+for successful requests. `buckets` covers whole UTC hours or days. `summary` uses the exact `from` and `to` timestamps.
+Each metric reports its own `count`, `mean`, `p50`, `p95`, and `p99` from the samples that have a positive measurement.
+Throughput requires positive output tokens and duration. A metric with no samples has a count of zero and null values.
+
+Set `group_by` to `model`, `credential`, or `api_key` to include groups in the same response. Use the corresponding
+`model`, `credential`, or `api_key` filter to select the groups. Keep any other filters on the request to constrain
+both the aggregate and grouped statistics. The response includes `group_by` and a `groups` object keyed by the model
+name, the credential's `filter_key` from `/usage/summary`, or the canonical API key identity. Set
+`api_key_identity=canonical` to select a missing key with `(none)` and select a literal API key named `(none)` by its
+canonical identity.
+
+Each group's array contains the same fields as `buckets`, ordered by `start`. The server omits time buckets without
+samples for that group, so align the points to `buckets` by `start` and leave missing values empty. With no matching
+samples or no selected group, `groups` is `{}`. Each group's statistics come from its own request samples; the
+original `buckets` and `summary` remain the aggregate of the filtered requests. Omit `group_by` to get the original
+response fields only. An unsupported `group_by` or a query that exceeds the bucket limit returns HTTP 400.
 
 ## Local credential selection
 
@@ -50,9 +85,9 @@ sending it, including when the input contained duplicate keys.
 For a saved credential, supply its `authIndex`. CPA checks that it is a configuration-backed Claude API key and binds
 the request to the credential's configured `base_url` origin and complete endpoint path. The origin includes the
 scheme, host, and effective port. The model path preserves the configured prefix before any `v1` segment and appends
-`/v1/models`. The messages path uses an existing `/v1/messages` suffix, appends `/messages` to a `/v1` suffix, or appends
-`/v1/messages` to the configured prefix. CPA sends that configuration API key even when the record also contains
-unrelated token metadata.
+`/v1/models`. For messages, CPA keeps an existing `/v1/messages` suffix, appends `/messages` to a `/v1` suffix,
+or appends `/v1/messages` to the configured prefix. CPA sends that configuration API key even when the record
+also contains unrelated token metadata.
 
 For a new or edited key, supply `draftToken`. The explicit draft key takes precedence over `authIndex` and is used
 for this discovery or fixed connectivity request without being saved or refreshing another credential.
@@ -94,6 +129,13 @@ as `features.codex_siwc`.
 
 Codex and SIWC keep separate access tokens, renewal state and quotas. Native Codex and image routes retain their
 existing Codex authorization. A failed SIWC request does not switch to or penalize the Codex grant.
+
+### Google AI Ultra
+
+`GET /config` returns `google-ultra.configured` and `google-ultra.client-version`. Configure the OAuth application
+and callback in [Configuration files](../internal/config/README.md#configuration-files). When `GET /version` reports
+`features.google_ultra_oauth: true`, use `POST /oauth/start` with `provider: google-ultra`. The selected account's
+monthly allowance and reset time appear in `/quota/status`. Home manages sign-in on the control plane.
 
 ### GitHub Copilot
 

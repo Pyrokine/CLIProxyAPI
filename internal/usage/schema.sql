@@ -610,6 +610,18 @@ CREATE TABLE IF NOT EXISTS hour_bucket
     >=
     0
 ),
+    cache_hit_input_tokens INTEGER NOT NULL DEFAULT 0 CHECK
+(
+    typeof
+(
+    cache_hit_input_tokens
+) = 'integer' AND cache_hit_input_tokens >= 0),
+    cache_hit_read_tokens INTEGER NOT NULL DEFAULT 0 CHECK
+(
+    typeof
+(
+    cache_hit_read_tokens
+) = 'integer' AND cache_hit_read_tokens >= 0),
     CHECK
 (
     success
@@ -786,6 +798,18 @@ CREATE TABLE IF NOT EXISTS day_bucket
     >=
     0
 ),
+    cache_hit_input_tokens INTEGER NOT NULL DEFAULT 0 CHECK
+(
+    typeof
+(
+    cache_hit_input_tokens
+) = 'integer' AND cache_hit_input_tokens >= 0),
+    cache_hit_read_tokens INTEGER NOT NULL DEFAULT 0 CHECK
+(
+    typeof
+(
+    cache_hit_read_tokens
+) = 'integer' AND cache_hit_read_tokens >= 0),
     CHECK
 (
     success

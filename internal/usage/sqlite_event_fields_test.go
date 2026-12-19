@@ -1042,6 +1042,116 @@ func TestStorageUpgradeStatusReadOnlySnapshotUsesCountIndexes(t *testing.T) {
 	t.Log(plan.String())
 }
 
+func TestEventFieldsProviderCredentialPageUsesCoveringTimeIndex(t *testing.T) {
+	store := openTestStore(t)
+	ctx := t.Context()
+	base := time.Date(2026, 10, 20, 8, 53, 0, 0, time.UTC)
+	tx, err := store.db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rollbackTestTx(t, tx)
+	for i, sample := range []struct{ provider, source string }{
+		{"claude", "account-a"},
+		{"codex", "account-a"},
+		{"codex", "account-b"},
+		{"claude", "account-b"},
+		{"claude", "account-a"},
+		{"codex", "account-b"},
+	} {
+		detail := FlatDetail{
+			Timestamp: base.Add(time.Duration(i) * time.Second),
+			Model:     "fixture-model",
+			Source:    sample.source,
+			Provider:  sample.provider,
+			Failed:    i == 5,
+		}
+		if _, err := persistEvent(ctx, tx, store, &detail, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	filters := EventFilters{Source: "claude:account-a,codex:account-b"}
+	from, to := base.Add(-time.Second), base.Add(30*24*time.Hour)
+	q, err := prepareEventsPageQuery(ctx, store.db, from.UnixNano(), to.UnixNano(), filters, "timestamp", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if q.total != 4 {
+		t.Fatalf("matched requests = %d, want 4", q.total)
+	}
+	single, err := prepareEventsPageQuery(
+		ctx, store.db, from.UnixNano(), to.UnixNano(), EventFilters{Source: "claude:account-a"}, "timestamp", true,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if single.total != 2 || single.scanFromSQL != single.fromSQL {
+		t.Fatalf(
+			"single credential should keep its query plan: total=%d source=%q",
+			single.total, single.scanFromSQL,
+		)
+	}
+	checkPlan := func(statement string, args ...any) {
+		t.Helper()
+		rows, err := store.db.QueryContext(ctx, "EXPLAIN QUERY PLAN "+statement, args...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = rows.Close() }()
+		var plan strings.Builder
+		for rows.Next() {
+			var id, parent, aux int
+			var detail string
+			if err := rows.Scan(&id, &parent, &aux, &detail); err != nil {
+				t.Fatal(err)
+			}
+			plan.WriteString(detail + "\n")
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(plan.String(), "USING COVERING INDEX idx_event_fields_search_ts") ||
+			strings.Contains(plan.String(), "idx_event_fields_provider_id_ts") {
+			t.Fatalf("expected covering time scan, got:\n%s", plan.String())
+		}
+	}
+	checkPlan("SELECT COUNT(*) FROM "+q.scanFromSQL+" "+q.whereSQL, q.whereArgs...)
+	checkPlan(q.pageSQL()+"SELECT ts_ns FROM event_page", append(q.whereArgs, 2, 0)...)
+	for _, query := range []func(
+		context.Context, time.Time, time.Time, EventFilters, int, int, string, bool,
+	) ([]FlatDetail, int, error){
+		store.queryCompactEventDetails, store.queryEventDetails,
+	} {
+		for i, times := range [][]int{{5, 4}, {2, 0}} {
+			page, total, err := query(ctx, from, to, filters, i+1, 2, "timestamp", true)
+			if err != nil || total != 4 || len(page) != len(times) {
+				t.Fatalf("page %d: rows=%d total=%d error=%v", i+1, len(page), total, err)
+			}
+			for j, seconds := range times {
+				if want := base.Add(time.Duration(seconds) * time.Second); !page[j].Timestamp.Equal(want) {
+					t.Fatalf("page %d row %d: got %v, want %v", i+1, j, page[j].Timestamp, want)
+				}
+			}
+		}
+	}
+	if _, err := store.db.ExecContext(ctx, "ANALYZE"); err != nil {
+		t.Fatal(err)
+	}
+	analyzed, err := prepareEventsPageQuery(ctx, store.db, from.UnixNano(), to.UnixNano(), filters, "timestamp", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if analyzed.total != q.total || analyzed.scanFromSQL != analyzed.fromSQL {
+		t.Fatalf(
+			"analyzed database should choose its own query plan: total=%d source=%q",
+			analyzed.total, analyzed.scanFromSQL,
+		)
+	}
+}
+
 func TestEventFieldsPendingUpgradeKeepsCanonicalPageIndex(t *testing.T) {
 	store := openTestStore(t)
 	const events = 8192
