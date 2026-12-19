@@ -20,11 +20,13 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/Pyrokine/CLIProxyAPI/v6/internal/config"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/httpwire"
 	internallogging "github.com/Pyrokine/CLIProxyAPI/v6/internal/logging"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/pluginstore"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/registry"
 	runtimeexecutor "github.com/Pyrokine/CLIProxyAPI/v6/internal/runtime/executor"
+	"github.com/Pyrokine/CLIProxyAPI/v6/internal/runtime/executor/helps"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/thinking"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/util"
 	sdkaccess "github.com/Pyrokine/CLIProxyAPI/v6/sdk/access"
@@ -38,6 +40,7 @@ import (
 	_ "github.com/Pyrokine/CLIProxyAPI/v6/sdk/translator/builtin"
 	log "github.com/sirupsen/logrus"
 	"github.com/tidwall/gjson"
+	"github.com/tidwall/sjson"
 )
 
 type registryModelInfo = registry.ModelInfo
@@ -1023,8 +1026,13 @@ func (h *Host) InterceptResponseExcept(
 		nextReq := req
 		nextReq.RequestHeaders = cloneHeader(req.RequestHeaders)
 		nextReq.ResponseHeaders = cloneHeader(current.Headers)
-		nextReq.OriginalRequest = bytes.Clone(req.OriginalRequest)
-		nextReq.RequestBody = bytes.Clone(req.RequestBody)
+		if record.plugin.SchemaVersion >= pluginabi.SchemaVersionResponseInterceptorOmitRequestBodies &&
+			omitResponseRequestBodies(record.plugin.Capabilities) {
+			nextReq.OriginalRequest, nextReq.RequestBody = nil, nil
+		} else {
+			nextReq.OriginalRequest = bytes.Clone(req.OriginalRequest)
+			nextReq.RequestBody = bytes.Clone(req.RequestBody)
+		}
 		nextReq.Body = bytes.Clone(current.Body)
 		nextReq.Metadata = cloneInterceptorMetadata(req.Metadata)
 		if resp, ok := h.callResponseInterceptor(ctx, record.id, interceptor, nextReq); ok {
@@ -1063,8 +1071,15 @@ func (h *Host) InterceptStreamChunkExcept(
 		nextReq.RequestHeaders = cloneHeader(req.RequestHeaders)
 		nextReq.ResponseHeaders = cloneHeader(current.Headers)
 		schemaVersion := normalizedPluginSchemaVersion(record.plugin.SchemaVersion)
-		if req.ChunkIndex == pluginapi.StreamChunkHeaderInitIndex ||
-			schemaVersion < pluginabi.SchemaVersionStreamChunkOmitRequestBody {
+		includeBodies := schemaVersion < pluginabi.SchemaVersionStreamChunkOmitRequestBody
+		if req.ChunkIndex == pluginapi.StreamChunkHeaderInitIndex {
+			includeBodies = schemaVersion < pluginabi.SchemaVersionStreamChunkHeaderInitOmitRequestBodies ||
+				!omitStreamHeaderRequestBodies(record.plugin.Capabilities)
+		} else if includeBodies && handlers.StreamChunkPayloadRequestBodiesUnavailable(ctx) {
+			// A legacy plugin loaded after header initialization needs the next stream's body snapshot.
+			continue
+		}
+		if includeBodies {
 			nextReq.OriginalRequest = bytes.Clone(req.OriginalRequest)
 			nextReq.RequestBody = bytes.Clone(req.RequestBody)
 		} else {
@@ -1092,15 +1107,28 @@ func (h *Host) InterceptStreamChunkExcept(
 	return current
 }
 
-func (h *Host) HasStreamInterceptors() bool {
-	if h == nil {
-		return false
-	}
+// IsolatesInterceptorRequestBodies 表示宿主在每个插件回调前按其协议版本独立复制或省略请求正文
+func (*Host) IsolatesInterceptorRequestBodies() bool { return true }
+
+func (h *Host) HasResponseInterceptorsExcept(skip string) bool {
+	skip = strings.TrimSpace(skip)
 	for _, record := range h.activeRecords() {
-		if h.isPluginFused(record.id) {
-			continue
+		if record.id != skip && record.plugin.Capabilities.ResponseInterceptor != nil && !h.isPluginFused(record.id) {
+			return true
 		}
-		if record.plugin.Capabilities.StreamChunkInterceptor != nil {
+	}
+	return false
+}
+
+func (h *Host) HasStreamInterceptors() bool {
+	return h.HasStreamInterceptorsExcept("")
+}
+
+func (h *Host) HasStreamInterceptorsExcept(skip string) bool {
+	skip = strings.TrimSpace(skip)
+	for _, record := range h.activeRecords() {
+		if record.id != skip && record.plugin.Capabilities.StreamChunkInterceptor != nil &&
+			!h.isPluginFused(record.id) {
 			return true
 		}
 	}
@@ -1112,7 +1140,11 @@ func (h *Host) HasStreamInterceptors() bool {
 //
 //goland:noinspection GoUnnecessarilyExportedIdentifiers
 func (h *Host) StreamChunkPayloadIncludesRequestBody() bool {
-	return h.streamChunkPayloadRequiresSchemaBefore(pluginabi.SchemaVersionStreamChunkOmitRequestBody)
+	return h.StreamChunkPayloadIncludesRequestBodyExcept("")
+}
+
+func (h *Host) StreamChunkPayloadIncludesRequestBodyExcept(skip string) bool {
+	return h.streamChunkPayloadRequiresSchemaBefore(pluginabi.SchemaVersionStreamChunkOmitRequestBody, skip)
 }
 
 // StreamChunkPayloadIncludesHistory reports whether any active legacy interceptor
@@ -1120,15 +1152,13 @@ func (h *Host) StreamChunkPayloadIncludesRequestBody() bool {
 //
 //goland:noinspection GoUnnecessarilyExportedIdentifiers
 func (h *Host) StreamChunkPayloadIncludesHistory() bool {
-	return h.streamChunkPayloadRequiresSchemaBefore(pluginabi.SchemaVersionStreamChunkOmitHistory)
+	return h.streamChunkPayloadRequiresSchemaBefore(pluginabi.SchemaVersionStreamChunkOmitHistory, "")
 }
 
-func (h *Host) streamChunkPayloadRequiresSchemaBefore(schemaVersion uint32) bool {
-	if h == nil {
-		return false
-	}
+func (h *Host) streamChunkPayloadRequiresSchemaBefore(schemaVersion uint32, skip string) bool {
+	skip = strings.TrimSpace(skip)
 	for _, record := range h.activeRecords() {
-		if h.isPluginFused(record.id) || record.plugin.Capabilities.StreamChunkInterceptor == nil {
+		if record.id == skip || record.plugin.Capabilities.StreamChunkInterceptor == nil || h.isPluginFused(record.id) {
 			continue
 		}
 		if normalizedPluginSchemaVersion(record.plugin.SchemaVersion) < schemaVersion {
@@ -2045,6 +2075,10 @@ func (h *Host) callThinkingIdentifier(record capabilityRecord, applier pluginapi
 }
 
 func (h *Host) fusePlugin(id, method string, recovered any) {
+	h.fuseCurrentPlugin(id, method, recovered, nil)
+}
+
+func (h *Host) fuseCurrentPlugin(id, method string, recovered any, owner *pluginOperationLease) {
 	if h == nil {
 		return
 	}
@@ -2053,6 +2087,10 @@ func (h *Host) fusePlugin(id, method string, recovered any) {
 		return
 	}
 	h.mu.Lock()
+	if owner != nil && h.pluginOperationLeaseLocked(id) != owner {
+		h.mu.Unlock()
+		return
+	}
 	h.fused[id] = fmt.Sprintf("%s panic: %v", method, recovered)
 	h.advancePluginOperationLocked(id)
 	h.mu.Unlock()
@@ -2123,6 +2161,17 @@ func (a *accessAdapter) Identifier() (identifier string) {
 	return "plugin:" + pluginID + ":" + providerID
 }
 
+func (h *Host) imageRouteDisabled(path string) bool {
+	if h == nil || !strings.HasPrefix(path, "/v1/images/") {
+		return false
+	}
+	h.mu.Lock()
+	disabled := h.runtimeConfig != nil && h.runtimeConfig.DisableImageGeneration == config.DisableImageGenerationAll
+	manager, _ := h.executorManager.(interface{ HasImageGenerationEnabledOverride() bool })
+	h.mu.Unlock()
+	return disabled && (manager == nil || !manager.HasImageGenerationEnabledOverride())
+}
+
 func (a *accessAdapter) Authenticate(ctx context.Context, r *http.Request) (
 	result *sdkaccess.Result,
 	authErr *sdkaccess.AuthError,
@@ -2173,7 +2222,8 @@ func (a *accessAdapter) Authenticate(ctx context.Context, r *http.Request) (
 		}
 		req.Body = bytes.Clone(body)
 		encoding := strings.Join(r.Header.Values("Content-Encoding"), ",")
-		if negotiated && encoding != "" && !strings.EqualFold(strings.TrimSpace(encoding), "identity") {
+		if negotiated && encoding != "" && !strings.EqualFold(strings.TrimSpace(encoding), "identity") &&
+			!a.host.imageRouteDisabled(r.URL.Path) {
 			limit := int64(maxPluginRequestBodyBytes)
 			if configured := httpwire.RequestBodyLimit(r.Context()); configured > 0 {
 				limit = min(configured, limit)
@@ -2258,6 +2308,7 @@ func (a *executorAdapter) Identifier() string {
 }
 
 type preparedExecutorCall struct {
+	compaction      *helps.AntigravityCompactionScope
 	req             coreexecutor.Request
 	opts            coreexecutor.Options
 	inputRequested  sdktranslator.Format
@@ -2268,6 +2319,7 @@ type preparedExecutorCall struct {
 
 func (a *executorAdapter) prepareExecutorCall(
 	ctx context.Context,
+	auth *coreauth.Auth,
 	req coreexecutor.Request,
 	opts coreexecutor.Options,
 	countTokens bool,
@@ -2283,6 +2335,15 @@ func (a *executorAdapter) prepareExecutorCall(
 		return preparedExecutorCall{}, errOutput
 	}
 
+	var compaction *helps.AntigravityCompactionScope
+	if inputRequested == sdktranslator.FormatOpenAIResponse {
+		summary := !countTokens && a.needsCompactionSummary(req, opts)
+		var err error
+		compaction, err = a.prepareCompaction(ctx, auth, &req, &opts, summary, inputFormat)
+		if err != nil {
+			return preparedExecutorCall{}, err
+		}
+	}
 	nativeReq := req
 	nativeOpts := opts
 	if len(nativeOpts.OriginalRequest) == 0 {
@@ -2324,11 +2385,33 @@ func (a *executorAdapter) prepareExecutorCall(
 			opts.Headers, a.provider,
 		)
 	}
+	if compaction != nil {
+		if model := gjson.GetBytes(nativeReq.Payload, "model").String(); model != "" &&
+			model != compaction.Model && model != baseModel {
+			return preparedExecutorCall{}, coreauth.NewRequestScopedError("plugin compaction model changed", 400)
+		}
+		// Payload rules may change a budget, but a summary must remain text-only.
+		for _, field := range []string{
+			"tools", "tool_choice", "functions", "function_call", "parallel_tool_calls", "n",
+		} {
+			var err error
+			nativeReq.Payload, err = sjson.DeleteBytes(nativeReq.Payload, field)
+			if err != nil {
+				return preparedExecutorCall{}, err
+			}
+		}
+		var err error
+		nativeReq.Payload, err = sjson.SetBytes(nativeReq.Payload, "stream", false)
+		if err != nil {
+			return preparedExecutorCall{}, err
+		}
+	}
 	nativeReq.Format = outputFormat
 	nativeOpts.SourceFormat = inputFormat
 	nativeOpts.ResponseFormat = outputFormat
 
 	return preparedExecutorCall{
+		compaction:      compaction,
 		req:             nativeReq,
 		opts:            nativeOpts,
 		inputRequested:  inputRequested,
@@ -2718,7 +2801,7 @@ func (a *executorAdapter) Execute(
 	}
 	reporter = runtimeexecutor.NewPluginExecutorUsageReporter(ctx, a, modelName, auth)
 	ctx = reporter.WithContext(ctx)
-	prepared, errPrepare := a.prepareExecutorCall(ctx, req, opts, false)
+	prepared, errPrepare := a.prepareExecutorCall(ctx, auth, req, opts, false)
 	if errPrepare != nil {
 		return coreexecutor.Response{}, errPrepare
 	}
@@ -2726,7 +2809,10 @@ func (a *executorAdapter) Execute(
 	pluginResp, errExecute := a.executor.Execute(
 		withPluginAuthModels(ctx, auth), buildExecutorRequest(a.host, a.provider, auth, prepared.req, prepared.opts),
 	)
+	measurements := executorMeasurements{pluginID: a.pluginID}
+	measurements.observe(pluginResp.UsageMeasurements, false)
 	if errExecute != nil {
+		observedUsage.Measurements = measurements.finish()
 		return coreexecutor.Response{}, errExecute
 	}
 	reporter.ApplyPluginExecutorAttribution(a.pluginID, pluginResp.Attribution)
@@ -2735,6 +2821,7 @@ func (a *executorAdapter) Execute(
 		prepared.outputFormat.String(),
 		pluginResp.Payload,
 	)
+	observedUsage.Measurements = measurements.finish()
 	reporter.ObserveResponse(pluginResp.Payload)
 	var param any
 	payload := a.translateExecutorResponse(ctx, prepared, pluginResp.Payload, false, &param)
@@ -2748,6 +2835,17 @@ func (a *executorAdapter) Execute(
 		Payload:  payload,
 		Metadata: cloneAnyMap(pluginResp.Metadata),
 		Headers:  cloneHeader(pluginResp.Headers),
+	}
+	if prepared.compaction != nil {
+		if err := ctx.Err(); err != nil {
+			return coreexecutor.Response{}, err
+		}
+		resp.Payload, err = pluginSummaryResponse(prepared.compaction, payload, pluginResp.Payload)
+		if err != nil {
+			return coreexecutor.Response{}, err
+		}
+		resp.Headers.Del("Content-Encoding")
+		resp.Headers.Del("Content-Length")
 	}
 	if !delegatedUsage.Load() {
 		reporter.Publish(ctx, observedUsage)
@@ -2764,9 +2862,18 @@ func (a *executorAdapter) ExecuteStream(
 	if a == nil || a.executor == nil || a.host.isPluginFused(a.pluginID) {
 		return nil, fmt.Errorf("plugin executor %s is unavailable", a.Identifier())
 	}
+	if a.needsCompactionSummary(req, opts) {
+		opts.Stream = false
+		resp, err := a.Execute(coreusage.WithStream(ctx, true), auth, req, opts)
+		if err != nil {
+			return nil, err
+		}
+		return pluginSummaryStream(resp)
+	}
 	ctx, delegatedUsage := withExecutorUsageDelegation(internallogging.WithResponseTimingHolder(ctx))
 	var reporter *runtimeexecutor.PluginExecutorUsageReporter
 	var cancelStream context.CancelFunc
+	measurements := &executorMeasurements{pluginID: a.pluginID}
 	defer func() {
 		if recovered := recover(); recovered != nil {
 			a.host.fusePlugin(a.pluginID, "Executor.ExecuteStream", recovered)
@@ -2777,8 +2884,9 @@ func (a *executorAdapter) ExecuteStream(
 			if cancelStream != nil {
 				cancelStream()
 			}
+			detail := coreusage.Detail{Measurements: measurements.finish()}
 			if !delegatedUsage.Load() {
-				reporter.PublishFailure(ctx, err)
+				reporter.PublishFailureWithDetail(ctx, detail, err)
 			}
 		}
 	}()
@@ -2789,7 +2897,7 @@ func (a *executorAdapter) ExecuteStream(
 	}
 	reporter = runtimeexecutor.NewPluginExecutorUsageReporter(ctx, a, modelName, auth)
 	ctx = reporter.WithContext(ctx)
-	prepared, errPrepare := a.prepareExecutorCall(ctx, req, opts, false)
+	prepared, errPrepare := a.prepareExecutorCall(ctx, auth, req, opts, false)
 	if errPrepare != nil {
 		return nil, errPrepare
 	}
@@ -2798,11 +2906,13 @@ func (a *executorAdapter) ExecuteStream(
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	ctx = context.WithValue(ctx, executorMeasurementsKey{}, measurements)
 	streamCtx, cancelStream := context.WithCancel(ctx)
 	pluginResp, errExecuteStream := a.executor.ExecuteStream(
 		withPluginAuthModels(streamCtx, auth),
 		buildExecutorRequest(a.host, a.provider, auth, prepared.req, prepared.opts),
 	)
+	measurements.observe(pluginResp.UsageMeasurements, true)
 	if errExecuteStream != nil {
 		cancelStream()
 		return nil, errExecuteStream
@@ -2827,11 +2937,13 @@ func (a *executorAdapter) observeAndTranslateExecutorStream(
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	measurements := measurementsFromContext(ctx)
 	if in == nil {
 		cancelStream()
+		detail := coreusage.Detail{Measurements: measurements.finish()}
 		if !delegatedUsage.Load() {
-			reporter.PublishFailure(
-				ctx, fmt.Errorf("plugin executor %s stream closed before first payload", a.Identifier()),
+			reporter.PublishFailureWithDetail(
+				ctx, detail, fmt.Errorf("plugin executor %s stream closed before first payload", a.Identifier()),
 			)
 		}
 		return mapExecutorStreamChunks(ctx, nil)
@@ -2956,6 +3068,7 @@ func (a *executorAdapter) observeAndTranslateExecutorStream(
 			cancelObservation()
 			cancelStream()
 			<-observedDone
+			values := measurements.finish()
 			if delegatedUsage.Load() {
 				return
 			}
@@ -2978,6 +3091,7 @@ func (a *executorAdapter) observeAndTranslateExecutorStream(
 				publishCtx = context.WithoutCancel(ctx)
 			}
 			detail, found := usage.Detail()
+			detail.Measurements = values
 			switch {
 			case finalErr != nil:
 				reporter.PublishFailureWithDetail(ctx, detail, finalErr)
@@ -2987,7 +3101,7 @@ func (a *executorAdapter) observeAndTranslateExecutorStream(
 					detail,
 					fmt.Errorf("plugin executor %s stream closed before first payload", a.Identifier()),
 				)
-			case found:
+			case found || values != nil:
 				reporter.Publish(publishCtx, detail)
 			default:
 				reporter.EnsurePublished(publishCtx)
@@ -3011,7 +3125,8 @@ func (a *executorAdapter) observeAndTranslateExecutorStream(
 				}
 				mappedErr = chunk.Err
 				hasChunkPayload := len(chunk.Payload) > 0
-				terminal := !terminalDelivered && hasChunkPayload && chunk.Err == nil && deliveredPluginTerminal(chunk.Payload)
+				terminal := !terminalDelivered && hasChunkPayload && chunk.Err == nil &&
+					deliveredPluginTerminal(chunk.Payload)
 				var delivered chan error
 				if deliveryAware && terminal {
 					delivered = make(chan error, 1)
@@ -3160,7 +3275,7 @@ func (a *executorAdapter) CountTokens(
 		}
 	}()
 
-	prepared, errPrepare := a.prepareExecutorCall(ctx, req, opts, true)
+	prepared, errPrepare := a.prepareExecutorCall(ctx, auth, req, opts, true)
 	if errPrepare != nil {
 		return coreexecutor.Response{}, errPrepare
 	}

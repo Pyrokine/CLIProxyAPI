@@ -247,18 +247,16 @@ func TestPluginExecutorDelegatesUsageToNestedHostExecution(t *testing.T) {
 					if failure != failed {
 						t.Fatalf("nested outcome failed=%t, want %t", failure, failed)
 					}
+					// 流的首帧报错时，执行器可在调用方收到错误后才发布用量
+					record := readExecutorUsageRecord(t, records)
 					stopCtx, stop := context.WithTimeout(context.Background(), time.Second)
 					defer stop()
 					if err := usageManager.StopContext(stopCtx); err != nil {
 						t.Fatal(err)
 					}
-					if len(records) != 1 {
-						t.Fatalf(
-							"nested host execution published %d records, want one selected attempt",
-							len(records),
-						)
+					if extra := len(records); extra != 0 {
+						t.Fatalf("nested host execution published %d records, want one selected attempt", 1+extra)
 					}
-					record := <-records
 					expectedProvider, expectedModel := inner.provider, innerModel
 					if scenario.missing {
 						expectedProvider, expectedModel = outer.provider, outerModel

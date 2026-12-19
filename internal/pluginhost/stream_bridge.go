@@ -23,32 +23,35 @@ type streamInput struct {
 }
 
 type streamEntry struct {
-	pluginID   string
-	instanceID uintptr
-	input      chan streamInput
-	chunks     chan pluginapi.ExecutorStreamChunk
-	done       chan struct{}
-	abort      chan struct{}
-	finished   chan struct{}
-	closeOnce  sync.Once
-	abortOnce  sync.Once
-	onDone     func()
-	mu         sync.Mutex
-	closed     bool
-	closeErr   error
+	pluginID     string
+	instanceID   uintptr
+	owner        *hostCallbackInstance
+	input        chan streamInput
+	chunks       chan pluginapi.ExecutorStreamChunk
+	done         chan struct{}
+	abort        chan struct{}
+	finished     chan struct{}
+	measurements *executorMeasurements
+	abortOnce    sync.Once
+	onDone       func()
+	mu           sync.Mutex
+	closed       bool
+	closeErr     error
 }
 
 type rpcStreamEmitRequest struct {
-	StreamID    string           `json:"stream_id"`
-	Payload     []byte           `json:"payload,omitempty"`
-	Error       string           `json:"error,omitempty"`
-	ErrorDetail *pluginabi.Error `json:"error_detail,omitempty"`
+	StreamID          string                       `json:"stream_id"`
+	UsageMeasurements []pluginapi.UsageMeasurement `json:"usage_measurements,omitempty"`
+	Payload           []byte                       `json:"payload,omitempty"`
+	Error             string                       `json:"error,omitempty"`
+	ErrorDetail       *pluginabi.Error             `json:"error_detail,omitempty"`
 }
 
 type rpcStreamCloseRequest struct {
-	StreamID    string           `json:"stream_id"`
-	Error       string           `json:"error,omitempty"`
-	ErrorDetail *pluginabi.Error `json:"error_detail,omitempty"`
+	StreamID          string                       `json:"stream_id"`
+	UsageMeasurements []pluginapi.UsageMeasurement `json:"usage_measurements,omitempty"`
+	Error             string                       `json:"error,omitempty"`
+	ErrorDetail       *pluginabi.Error             `json:"error_detail,omitempty"`
 }
 
 func pluginStreamFailure(message string, detail *pluginabi.Error) error {
@@ -135,18 +138,27 @@ func (e *streamEntry) forward() {
 			closing = true
 		case request := <-input:
 			e.mu.Lock()
-			if e.closed {
+			if e.closed || (e.owner != nil && e.owner.closed.Load()) ||
+				!e.measurements.observe(request.chunk.UsageMeasurements, false) {
 				request.accepted <- false
 				e.mu.Unlock()
 				continue
 			}
-			pending = append(pending, request.chunk)
+			if len(request.chunk.UsageMeasurements) == 0 || len(request.chunk.Payload) > 0 || request.chunk.Err != nil {
+				request.chunk.UsageMeasurements = nil
+				pending = append(pending, request.chunk)
+			}
 			request.accepted <- true
 			e.mu.Unlock()
 		case output <- next:
 			pending = pending[1:]
 		}
 	}
+}
+
+func (e *streamEntry) ownedBy(ctx context.Context) bool {
+	pluginID, id := modelStreamOwner(ctx)
+	return e.pluginID == pluginID && e.instanceID == id && e.owner == hostCallbackInstanceFromContext(ctx)
 }
 
 func (e *streamEntry) emit(ctx context.Context, chunk pluginapi.ExecutorStreamChunk) error {
@@ -169,19 +181,21 @@ func (e *streamEntry) emit(ctx context.Context, chunk pluginapi.ExecutorStreamCh
 	return fmt.Errorf("stream is closed")
 }
 
-func (e *streamEntry) close(err error) {
-	if e == nil {
-		return
+func (e *streamEntry) close(err error, items []pluginapi.UsageMeasurement) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.owner != nil && e.owner.closed.Load() {
+		return fmt.Errorf("plugin stream owner is no longer active")
 	}
-	e.closeOnce.Do(
-		func() {
-			e.mu.Lock()
-			e.closed = true
-			e.closeErr = err
-			close(e.done)
-			e.mu.Unlock()
-		},
-	)
+	if len(items) > 0 && (e.closed || !e.measurements.observe(items, false)) {
+		return fmt.Errorf("stream measurements are no longer accepted")
+	}
+	if !e.closed {
+		e.closed = true
+		e.closeErr = err
+		close(e.done)
+	}
+	return nil
 }
 
 func (e *streamEntry) cancel() {
@@ -219,8 +233,10 @@ func (b *streamBridge) open(
 		},
 	)
 	entry.pluginID, entry.instanceID = modelStreamOwner(ctx)
+	entry.owner = hostCallbackInstanceFromContext(ctx)
+	entry.measurements = measurementsFromContext(ctx)
 	b.mu.Lock()
-	if instance := hostCallbackInstanceFromContext(ctx); instance != nil && instance.closed.Load() {
+	if entry.owner != nil && entry.owner.closed.Load() {
 		b.mu.Unlock()
 		entry.cancel()
 		return "", entry.chunks, func() {}
@@ -252,8 +268,7 @@ func (b *streamBridge) emit(ctx context.Context, id string, chunk pluginapi.Exec
 	if entry == nil {
 		return fmt.Errorf("stream %s is not open", id)
 	}
-	pluginID, instanceID := modelStreamOwner(ctx)
-	if entry.pluginID != pluginID || entry.instanceID != instanceID {
+	if !entry.ownedBy(ctx) {
 		return fmt.Errorf("stream does not belong to the calling plugin instance")
 	}
 	if err := entry.emit(ctx, chunk); err != nil {
@@ -269,25 +284,30 @@ func (b *streamBridge) close(id string, errorMessage string) {
 	b.mu.Lock()
 	entry := b.streams[id]
 	b.mu.Unlock()
-	entry.close(pluginStreamFailure(errorMessage, nil))
+	if entry != nil {
+		_ = entry.close(pluginStreamFailure(errorMessage, nil), nil)
+	}
 }
 
-func (b *streamBridge) closeOwned(ctx context.Context, id string, err error) error {
-	if b == nil || id == "" {
-		return nil
+func (b *streamBridge) closeOwned(
+	ctx context.Context, id string, err error, items []pluginapi.UsageMeasurement,
+) error {
+	var entry *streamEntry
+	if b != nil && id != "" {
+		b.mu.Lock()
+		entry = b.streams[id]
+		b.mu.Unlock()
 	}
-	b.mu.Lock()
-	entry := b.streams[id]
-	b.mu.Unlock()
 	if entry == nil {
+		if len(items) != 0 {
+			return fmt.Errorf("stream measurements are no longer accepted")
+		}
 		return nil
 	}
-	pluginID, instanceID := modelStreamOwner(ctx)
-	if entry.pluginID != pluginID || entry.instanceID != instanceID {
+	if !entry.ownedBy(ctx) {
 		return fmt.Errorf("stream does not belong to the calling plugin instance")
 	}
-	entry.close(err)
-	return nil
+	return entry.close(err, items)
 }
 
 func (b *streamBridge) closeInstance(pluginID string, instanceID uintptr) {

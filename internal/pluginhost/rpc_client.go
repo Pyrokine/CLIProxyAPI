@@ -136,6 +136,9 @@ func registerRPCPlugin(
 	if schemaVersion > pluginabi.SchemaVersion {
 		return pluginapi.Plugin{}, fmt.Errorf("plugin schema version %d is not supported", resp.SchemaVersion)
 	}
+	if resp.Capabilities.CompactionProvider {
+		return pluginapi.Plugin{}, fmt.Errorf("plugin requires unsupported compaction callbacks")
+	}
 	if resp.Capabilities.RequiresRawBodyBefore || resp.Capabilities.RequiresRawBodyAfter {
 		return pluginapi.Plugin{}, fmt.Errorf("plugin requires unsupported raw-body editing")
 	}
@@ -221,9 +224,15 @@ func registerRPCPlugin(
 	}
 	if resp.Capabilities.ResponseInterceptor {
 		plugin.Capabilities.ResponseInterceptor = adapter
+		plugin.Capabilities.ResponseInterceptorOmitRequestBodies =
+			schemaVersion >= pluginabi.SchemaVersionResponseInterceptorOmitRequestBodies &&
+				resp.Capabilities.ResponseInterceptorOmitRequestBodies
 	}
 	if resp.Capabilities.StreamChunkInterceptor {
 		plugin.Capabilities.StreamChunkInterceptor = adapter
+		plugin.Capabilities.StreamChunkOmitRequestBodiesOnHeaderInit =
+			schemaVersion >= pluginabi.SchemaVersionStreamChunkHeaderInitOmitRequestBodies &&
+				resp.Capabilities.StreamChunkOmitRequestBodiesOnHeaderInit
 	}
 	if resp.Capabilities.WebSocketResponseObserver &&
 		schemaVersion >= pluginabi.SchemaVersionWebSocketResponseObserver {
@@ -657,7 +666,10 @@ func (a *rpcPluginAdapter) ExecuteStream(
 		close(out)
 		chunks = out
 	}
-	return pluginapi.ExecutorStreamResponse{Headers: resp.Headers, Chunks: chunks, Attribution: resp.Attribution}, nil
+	return pluginapi.ExecutorStreamResponse{
+		Headers: resp.Headers, Chunks: chunks, Attribution: resp.Attribution,
+		UsageMeasurements: resp.UsageMeasurements,
+	}, nil
 }
 
 //goland:noinspection GoUnnecessarilyExportedIdentifiers

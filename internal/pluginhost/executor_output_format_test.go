@@ -50,7 +50,7 @@ func TestFusionExecutorUsesCountOnlyTranslator(t *testing.T) {
 				if (err == nil) != (test.want != "") || string(response.Payload) != test.want {
 					t.Fatalf("count returned %q, %v; want %q", response.Payload, err, test.want)
 				}
-				if _, err := adapter.prepareExecutorCall(t.Context(), req, opts, false); err == nil {
+				if _, err := adapter.prepareExecutorCall(t.Context(), nil, req, opts, false); err == nil {
 					t.Fatal("generation accepted a count-only response transformer")
 				}
 			},
@@ -104,7 +104,7 @@ func TestExecutorOutputFormatRequiresMatchingResponseTransformer(t *testing.T) {
 							inputFormats: []sdktranslator.Format{requested}, outputFormats: formats,
 						}
 						prepared, err := adapter.prepareExecutorCall(
-							context.Background(), coreexecutor.Request{
+							context.Background(), nil, coreexecutor.Request{
 								Model: "model", Payload: []byte(`{}`),
 							}, coreexecutor.Options{SourceFormat: requested, ResponseFormat: requested, Stream: stream},
 							false,

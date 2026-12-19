@@ -140,6 +140,7 @@ func deframeExecutorStream(
 	out := make(chan pluginapi.ExecutorStreamChunk)
 	go func() {
 		defer close(out)
+		measurements := measurementsFromContext(ctx)
 		var pending []byte
 		var sawData, terminal, skipLF, framing bool
 		scan, line := 0, 0
@@ -195,6 +196,15 @@ func deframeExecutorStream(
 						truncated("plugin stream ended before its final event")
 					}
 					return
+				}
+				if len(chunk.UsageMeasurements) > 0 {
+					if !measurements.observe(chunk.UsageMeasurements, false) {
+						truncated("plugin stream measurements arrived after completion")
+						return
+					}
+					if len(chunk.Payload) == 0 && chunk.Err == nil {
+						continue
+					}
 				}
 				if chunk.Err != nil {
 					_ = sendExecutorPluginStreamChunk(ctx, out, chunk)

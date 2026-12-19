@@ -8,8 +8,6 @@ import (
 	"time"
 
 	"github.com/Pyrokine/CLIProxyAPI/v6/sdk/api/handlers"
-
-	"github.com/Pyrokine/CLIProxyAPI/v6/sdk/pluginapi"
 )
 
 func TestHostModelStreamBootstrapCancelsWithRPCCallOrCallbackScope(t *testing.T) {
@@ -40,8 +38,8 @@ func TestHostModelStreamBootstrapCancelsWithRPCCallOrCallbackScope(t *testing.T)
 				rpcCtx, cancelRPC := context.WithCancel(t.Context())
 				defer cancelRPC()
 				request := rpcHostModelExecutionRequest{
-					HostModelExecutionRequest: pluginapi.HostModelExecutionRequest{Stream: true},
-					HostCallbackID:            callbackID,
+					Stream:         true,
+					HostCallbackID: callbackID,
 				}
 				req, err := json.Marshal(request)
 				if err != nil {

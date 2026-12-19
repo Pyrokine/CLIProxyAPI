@@ -12,6 +12,7 @@ import (
 )
 
 func TestBuilderBuildInjectsPluginHostScheduler(t *testing.T) {
+	t.Chdir(t.TempDir())
 	host := NewPluginHost()
 	internalHost := host.internal()
 	t.Cleanup(func() { _ = internalHost.ShutdownAllContext(context.Background()) })
@@ -29,6 +30,7 @@ func TestBuilderBuildInjectsPluginHostScheduler(t *testing.T) {
 }
 
 func TestServiceSyncPluginRuntimeConfigInjectsPluginHostScheduler(t *testing.T) {
+	t.Chdir(t.TempDir())
 	host := pluginhost.New()
 	t.Cleanup(func() { _ = host.ShutdownAllContext(context.Background()) })
 	service := &Service{

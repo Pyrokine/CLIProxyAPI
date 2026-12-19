@@ -61,7 +61,8 @@ func TestSchedulerRejectionDetailsReachHTTPStreamAndWebsocket(t *testing.T) {
 					if status == http.StatusServiceUnavailable {
 						retry, waitHeader = 0, ""
 					}
-					body := []byte(`{"error":{"type":"rate_limit_error","code":"usage_limit_reached","message":"selection rejected","resets_at":9007199254740993}}`)
+					body := []byte(`{"error":{"type":"rate_limit_error","code":"usage_limit_reached",` +
+						`"message":"selection rejected","resets_at":9007199254740993}}`)
 					plugin := pluginapi.Plugin{
 						Capabilities: pluginapi.Capabilities{
 							Scheduler: schedulerFunc(
@@ -91,7 +92,9 @@ func TestSchedulerRejectionDetailsReachHTTPStreamAndWebsocket(t *testing.T) {
 					}
 					host := newHostWithRecords(capabilityRecord{id: "scheduler", plugin: plugin})
 					manager := coreauth.NewManager(nil, &coreauth.RoundRobinSelector{}, nil)
-					executor := &schedulerRejectionExecutor{stubRefreshCompatExecutor: &stubRefreshCompatExecutor{id: "gemini"}}
+					executor := &schedulerRejectionExecutor{
+						stubRefreshCompatExecutor: &stubRefreshCompatExecutor{id: "gemini"},
+					}
 					manager.RegisterExecutor(executor)
 					id, model := "scheduler-details-"+t.Name(), "scheduler-details-model-"+t.Name()
 					if _, err := manager.Register(
@@ -129,9 +132,9 @@ func TestSchedulerRejectionDetailsReachHTTPStreamAndWebsocket(t *testing.T) {
 						if err := handler.WriteErrorResponseWithError(c, message); err != nil {
 							t.Fatal(err)
 						}
-						if recorder.Code != status || recorder.Header().Get("Retry-After") != waitHeader || recorder.Header().Get("Retry-After-Ms") != "" || gjson.Get(
-							recorder.Body.String(), "error.resets_at",
-						).Raw != "9007199254740993" {
+						if recorder.Code != status || recorder.Header().Get("Retry-After") != waitHeader ||
+							recorder.Header().Get("Retry-After-Ms") != "" ||
+							gjson.Get(recorder.Body.String(), "error.resets_at").Raw != "9007199254740993" {
 							t.Fatalf(
 								"HTTP status=%d headers=%v body=%s", recorder.Code, recorder.Header(), recorder.Body,
 							)
@@ -152,7 +155,11 @@ func TestSchedulerRejectionDetailsReachHTTPStreamAndWebsocket(t *testing.T) {
 					if err != nil {
 						t.Fatal(err)
 					}
-					defer conn.Close()
+					defer func() {
+						if err := conn.Close(); err != nil {
+							t.Errorf("close WebSocket: %v", err)
+						}
+					}()
 					if err := conn.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
 						t.Fatal(err)
 					}

@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Pyrokine/CLIProxyAPI/v6/internal/config"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/httpwire"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/registry"
 	coreauth "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/auth"
@@ -22,6 +23,83 @@ import (
 	"github.com/Pyrokine/CLIProxyAPI/v6/sdk/pluginapi"
 	sdktranslator "github.com/Pyrokine/CLIProxyAPI/v6/sdk/translator"
 )
+
+func TestInterceptorRequestBodyPolicyUsesEachPluginSchema(t *testing.T) {
+	for _, test := range []struct {
+		schema                   uint32
+		omitResponse, omitHeader bool
+	}{
+		{2, true, true}, {12, true, true}, {13, false, false},
+		{13, true, true}, {13, true, false}, {13, false, true},
+	} {
+		client := newTestSymbolLookup(&testPlugin{})
+		calls := 0
+		client.methodHandlers = map[string]func(context.Context, []byte) ([]byte, error){
+			pluginabi.MethodPluginRegister: func(context.Context, []byte) ([]byte, error) {
+				return marshalRPCResult(
+					rpcRegistration{
+						SchemaVersion: test.schema, Capabilities: rpcCapabilities{
+							ResponseInterceptor: true, StreamChunkInterceptor: true,
+							ResponseInterceptorOmitRequestBodies:     test.omitResponse,
+							StreamChunkOmitRequestBodiesOnHeaderInit: test.omitHeader,
+						},
+					},
+				)
+			},
+		}
+		for _, method := range []string{
+			pluginabi.MethodResponseInterceptAfter, pluginabi.MethodResponseInterceptStreamChunk,
+		} {
+			client.methodHandlers[method] = func(_ context.Context, raw []byte) ([]byte, error) {
+				calls++
+				var got pluginapi.StreamChunkInterceptRequest
+				if err := json.Unmarshal(raw, &got); err != nil {
+					t.Fatal(err)
+				}
+				omit := test.schema >= 13 && test.omitResponse
+				if method == pluginabi.MethodResponseInterceptStreamChunk {
+					omit = test.schema >= 3
+					if got.ChunkIndex == pluginapi.StreamChunkHeaderInitIndex {
+						omit = test.schema >= 13 && test.omitHeader
+					}
+				}
+				if (got.OriginalRequest == nil) != omit || (got.RequestBody == nil) != omit ||
+					got.RequestID != "request" || got.Metadata["test"] != "ok" {
+					t.Fatalf("schema %d %s omit=%t: %s", test.schema, method, omit, raw)
+				}
+				return marshalRPCResult(rpcEmptyResponse{})
+			}
+		}
+		plugin, err := registerRPCPlugin(t.Context(), nil, "test", client, pluginabi.MethodPluginRegister, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		host := newHostWithRecords(capabilityRecord{id: "test", plugin: plugin})
+		if !host.IsolatesInterceptorRequestBodies() || !host.HasResponseInterceptorsExcept("") ||
+			!host.HasStreamInterceptorsExcept("") || host.HasResponseInterceptorsExcept(" test ") ||
+			host.HasStreamInterceptorsExcept(" test ") {
+			t.Fatal("host did not report its active response and stream interceptors")
+		}
+		meta := map[string]any{"test": "ok"}
+		host.InterceptResponse(
+			t.Context(), pluginapi.ResponseInterceptRequest{
+				OriginalRequest: []byte("client"), RequestBody: []byte("provider"), RequestID: "request",
+				Metadata: meta,
+			},
+		)
+		for _, index := range []int{pluginapi.StreamChunkHeaderInitIndex, 0} {
+			host.InterceptStreamChunk(
+				t.Context(), pluginapi.StreamChunkInterceptRequest{
+					OriginalRequest: []byte("client"), RequestBody: []byte("provider"),
+					RequestID: "request", Metadata: meta, ChunkIndex: index,
+				},
+			)
+		}
+		if calls != 3 {
+			t.Fatalf("interceptor calls=%d", calls)
+		}
+	}
+}
 
 func TestFusionRPCBodyNegotiatesEachPhase(t *testing.T) {
 	for _, version := range []uint32{6, 7, 9, 10} {
@@ -34,7 +112,7 @@ func TestFusionRPCBodyNegotiatesEachPhase(t *testing.T) {
 						var req rpcLifecycleRequest
 						if err := json.Unmarshal(
 							raw, &req,
-						); err != nil || req.SchemaVersion != 10 || !req.MultiAuthProviders {
+						); err != nil || req.SchemaVersion != pluginabi.SchemaVersion || !req.MultiAuthProviders {
 							t.Fatalf("registration request = %#v, %v", req, err)
 						}
 						return marshalRPCResult(
@@ -101,6 +179,45 @@ func TestFusionRPCBodyNegotiatesEachPhase(t *testing.T) {
 	}
 	if _, err := registerRPCPlugin(t.Context(), nil, "raw", client, pluginabi.MethodPluginRegister, nil); err == nil {
 		t.Fatal("registration accepted unsupported raw-body editing")
+	}
+}
+
+func TestImageAuthDecodingUsesActiveOverrides(t *testing.T) {
+	for _, disabled := range []bool{true, false} {
+		manager := coreauth.NewManager(nil, nil, nil)
+		if _, err := manager.Register(
+			t.Context(), &coreauth.Auth{
+				ID: "fixture", Provider: "codex", Disabled: disabled,
+				Attributes: map[string]string{"disable_image_generation": "false"},
+			},
+		); err != nil {
+			t.Fatal(err)
+		}
+		host := New()
+		host.runtimeConfig = &config.Config{}
+		host.runtimeConfig.DisableImageGeneration = config.DisableImageGenerationAll
+		host.executorManager = manager
+		called := false
+		adapter := &accessAdapter{
+			host: host, pluginID: "fixture", schema: 13, provider: frontendAuthProviderFunc{
+				identifier: "fixture",
+				authenticate: func(
+					_ context.Context, req pluginapi.FrontendAuthRequest,
+				) (pluginapi.FrontendAuthResponse, error) {
+					called = true
+					if req.DecodedBody != nil || string(req.Body) != "invalid gzip" {
+						t.Error("unexpected image body")
+					}
+					return pluginapi.FrontendAuthResponse{Authenticated: true}, nil
+				},
+			},
+		}
+		req := httptest.NewRequest(http.MethodPost, "/v1/images/generations", strings.NewReader("invalid gzip"))
+		req.Header.Set("Content-Encoding", "gzip")
+		_, failure := adapter.Authenticate(t.Context(), req)
+		if called != disabled || (failure == nil) != disabled {
+			t.Fatalf("disabled=%t called=%t error=%v", disabled, called, failure)
+		}
 	}
 }
 
@@ -296,7 +413,11 @@ func TestFusionRPCAuthPortalAndDataProviderRemainSeparate(t *testing.T) {
 
 func TestPluginSSEFramingKeepsFieldsAcrossChunkBoundaries(t *testing.T) {
 	for _, newline := range []string{"\n", "\r\n", "\r"} {
-		wire := ": heartbeat" + newline + newline + "extension: value" + newline + "id: 7" + newline + "retry: 10" + newline + "data" + newline + `data: {"type":"response.output_text.delta",` + newline + `data: "delta":"answer"}` + newline + newline + `data: {"type":"response.completed"}` + newline + newline
+		wire := ": heartbeat" + newline + newline +
+			"extension: value" + newline + "id: 7" + newline + "retry: 10" + newline +
+			"data" + newline + `data: {"type":"response.output_text.delta",` + newline +
+			`data: "delta":"answer"}` + newline + newline +
+			`data: {"type":"response.completed"}` + newline + newline
 		for _, fragmented := range []bool{false, true} {
 			in := make(chan pluginapi.ExecutorStreamChunk, len(wire))
 			if fragmented {
@@ -315,12 +436,11 @@ func TestPluginSSEFramingKeepsFieldsAcrossChunkBoundaries(t *testing.T) {
 				chunks = append(chunks, chunk)
 			}
 			if len(chunks) != 3 {
-				t.Fatalf("newline=%q fragmented=%t chunks=%q", newline, fragmented, chunks)
+				t.Fatalf("newline=%q fragmented=%t chunks=%+v", newline, fragmented, chunks)
 			}
 			data, framed := executorSSEData(chunks[1].Payload)
-			if !framed || string(data) != "\n{\"type\":\"response.output_text.delta\",\n\"delta\":\"answer\"}" || !executorStreamHasOutput(data) || !bytes.Contains(
-				chunks[1].Payload, []byte("extension: value\n"),
-			) {
+			if !framed || string(data) != "\n{\"type\":\"response.output_text.delta\",\n\"delta\":\"answer\"}" ||
+				!executorStreamHasOutput(data) || !bytes.Contains(chunks[1].Payload, []byte("extension: value\n")) {
 				t.Fatalf("newline=%q fragmented=%t data=%q event=%q", newline, fragmented, data, chunks[1].Payload)
 			}
 		}

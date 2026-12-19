@@ -443,7 +443,9 @@ func (h *Host) callHostStreamEmit(ctx context.Context, request []byte) ([]byte, 
 	if errUnmarshal := json.Unmarshal(request, &req); errUnmarshal != nil {
 		return nil, fmt.Errorf("decode stream emit request: %w", errUnmarshal)
 	}
-	chunk := pluginapi.ExecutorStreamChunk{Payload: append([]byte(nil), req.Payload...)}
+	chunk := pluginapi.ExecutorStreamChunk{
+		Payload: req.Payload, UsageMeasurements: req.UsageMeasurements,
+	}
 	chunk.Err = pluginStreamFailure(req.Error, req.ErrorDetail)
 	if errEmit := h.streams.emit(ctx, req.StreamID, chunk); errEmit != nil {
 		return nil, errEmit
@@ -456,7 +458,8 @@ func (h *Host) callHostStreamCloseOwned(ctx context.Context, request []byte) ([]
 	if errUnmarshal := json.Unmarshal(request, &req); errUnmarshal != nil {
 		return nil, fmt.Errorf("decode stream close request: %w", errUnmarshal)
 	}
-	if err := h.streams.closeOwned(ctx, req.StreamID, pluginStreamFailure(req.Error, req.ErrorDetail)); err != nil {
+	failure := pluginStreamFailure(req.Error, req.ErrorDetail)
+	if err := h.streams.closeOwned(ctx, req.StreamID, failure, req.UsageMeasurements); err != nil {
 		return nil, err
 	}
 	return marshalRPCResult(rpcEmptyResponse{})

@@ -54,6 +54,10 @@ type rpcCapabilities struct {
 	CommandLinePlugin         bool `json:"command_line_plugin"`
 	ManagementAPI             bool `json:"management_api"`
 	QuotaProvider             bool `json:"quota_provider"`
+
+	ResponseInterceptorOmitRequestBodies     bool `json:"response_interceptor_omit_request_bodies,omitempty"`
+	StreamChunkOmitRequestBodiesOnHeaderInit bool `json:"stream_chunk_omit_request_bodies_on_header_init,omitempty"`
+	CompactionProvider                       bool `json:"compaction_provider,omitempty"`
 }
 
 type rpcIdentifierResponse struct {
@@ -64,9 +68,10 @@ type rpcIdentifierResponse struct {
 }
 
 type rpcExecutorStreamResponse struct {
-	Headers     http.Header                     `json:"headers,omitempty"`
-	Chunks      []pluginapi.ExecutorStreamChunk `json:"chunks,omitempty"`
-	Attribution *pluginapi.UsageAttribution     `json:"attribution,omitempty"`
+	Headers           http.Header                     `json:"headers,omitempty"`
+	Chunks            []pluginapi.ExecutorStreamChunk `json:"chunks,omitempty"`
+	Attribution       *pluginapi.UsageAttribution     `json:"attribution,omitempty"`
+	UsageMeasurements []pluginapi.UsageMeasurement    `json:"usage_measurements,omitempty"`
 }
 
 type rpcAuthLoginStartRequest struct {
@@ -178,13 +183,31 @@ func rpcCapabilitiesFromPlugin(plugin pluginapi.Plugin) rpcCapabilities {
 		ResponseAfterTranslator:          caps.ResponseAfterTranslator != nil,
 		ResponseInterceptor:              caps.ResponseInterceptor != nil,
 		StreamChunkInterceptor:           caps.StreamChunkInterceptor != nil,
-		WebSocketResponseObserver:        caps.WebSocketResponseObserver != nil,
-		ThinkingApplier:                  caps.ThinkingApplier != nil,
-		UsagePlugin:                      caps.UsagePlugin != nil,
-		CommandLinePlugin:                caps.CommandLinePlugin != nil,
-		ManagementAPI:                    caps.ManagementAPI != nil,
-		QuotaProvider:                    caps.QuotaProvider != nil,
+
+		ResponseInterceptorOmitRequestBodies:     omitResponseRequestBodies(caps),
+		StreamChunkOmitRequestBodiesOnHeaderInit: omitStreamHeaderRequestBodies(caps),
+
+		WebSocketResponseObserver: caps.WebSocketResponseObserver != nil,
+		ThinkingApplier:           caps.ThinkingApplier != nil,
+		UsagePlugin:               caps.UsagePlugin != nil,
+		CommandLinePlugin:         caps.CommandLinePlugin != nil,
+		ManagementAPI:             caps.ManagementAPI != nil,
+		QuotaProvider:             caps.QuotaProvider != nil,
 	}
+}
+
+func omitResponseRequestBodies(caps pluginapi.Capabilities) bool {
+	opt, ok := caps.ResponseInterceptor.(interface{ ResponseInterceptorWantsOmitRequestBodies() bool })
+	return caps.ResponseInterceptor != nil && (caps.ResponseInterceptorOmitRequestBodies ||
+		ok && opt.ResponseInterceptorWantsOmitRequestBodies())
+}
+
+func omitStreamHeaderRequestBodies(caps pluginapi.Capabilities) bool {
+	opt, ok := caps.StreamChunkInterceptor.(interface {
+		StreamChunkInterceptorWantsOmitRequestBodiesOnHeaderInit() bool
+	})
+	return caps.StreamChunkInterceptor != nil && (caps.StreamChunkOmitRequestBodiesOnHeaderInit ||
+		ok && opt.StreamChunkInterceptorWantsOmitRequestBodiesOnHeaderInit())
 }
 
 func schedulerWantsAcrossPriorities(caps pluginapi.Capabilities) bool {

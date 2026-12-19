@@ -328,6 +328,28 @@ func TestEmbeddedInterceptorServerKeepsAuthUsageAndReload(t *testing.T) {
 	checkCalls()
 }
 
+type scopedInterceptorFixture struct{ interceptorFixtureHost }
+
+func (*scopedInterceptorFixture) HasResponseInterceptorsExcept(skip string) bool {
+	return skip != "only"
+}
+func (*scopedInterceptorFixture) HasStreamInterceptorsExcept(skip string) bool   { return skip != "only" }
+func (*scopedInterceptorFixture) ResponseInterceptorIncludesRequestBody() bool   { return false }
+func (*scopedInterceptorFixture) StreamChunkHeaderInitIncludesRequestBody() bool { return false }
+func (*scopedInterceptorFixture) StreamChunkPayloadIncludesRequestBodyExcept(skip string) bool {
+	return skip != "legacy"
+}
+
+func TestEmbeddedInterceptorBodyPoliciesUsePrimary(t *testing.T) {
+	h := resolveInterceptorHost(pluginhost.New(), &scopedInterceptorFixture{}).(*embeddedInterceptorHost)
+	if h.IsolatesInterceptorRequestBodies() || !h.HasResponseInterceptors() || !h.HasStreamInterceptors() ||
+		h.HasResponseInterceptorsExcept("only") || h.HasStreamInterceptorsExcept("only") ||
+		h.ResponseInterceptorIncludesRequestBodyExcept("legacy") || h.StreamChunkHeaderInitIncludesRequestBody() ||
+		h.StreamChunkPayloadIncludesRequestBodyExcept("legacy") || !h.StreamChunkPayloadIncludesRequestBody() {
+		t.Fatal("embedded host used the built-in policy instead of the delegated interceptor policy")
+	}
+}
+
 func TestEmbeddedInterceptorTypedNilAndCapabilityFlags(t *testing.T) {
 	builtin := pluginhost.New()
 	var typedNil *interceptorFixtureHost

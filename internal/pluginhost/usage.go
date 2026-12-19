@@ -188,6 +188,9 @@ func (h *Host) deliverExternalUsage(
 	h.usageMu.Unlock()
 
 	usage.ResponseHeaders = cloneHeader(usage.ResponseHeaders)
+	if usage.Detail.Measurements != nil {
+		usage.Detail.Measurements = pluginapi.UsageMeasurementsPtr(*usage.Detail.Measurements)
+	}
 	for _, sample := range []**int64{
 		&usage.Detail.CacheCreation5mTokens, &usage.Detail.CacheCreation1hTokens,
 		&usage.Detail.TextInputTokens, &usage.Detail.ImageInputTokens, &usage.Detail.AudioInputTokens,
@@ -225,6 +228,9 @@ func pluginUsageDetail(record coreusage.Record, responseTier string) pluginapi.U
 		CachedTokens:    observed.CachedTokens, CacheReadTokens: observed.CacheReadTokens,
 		CacheCreationTokens: observed.CacheCreationTokens, TotalTokens: observed.TotalTokens,
 		ResponseServiceTier: responseTier,
+	}
+	if observed.Measurements != nil {
+		detail.Measurements = pluginapi.UsageMeasurementsPtr(*observed.Measurements)
 	}
 	if observed.CacheCreation5mInputTokens > 0 {
 		detail.CacheCreation5mTokens = new(observed.CacheCreation5mInputTokens)

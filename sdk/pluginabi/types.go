@@ -5,7 +5,11 @@ import "encoding/json"
 const (
 	ABIVersion uint32 = 1
 	// SchemaVersion is the newest plugin contract understood by the host.
-	SchemaVersion uint32 = 10
+	SchemaVersion uint32 = 13
+	// SchemaVersionResponseInterceptorOmitRequestBodies lets response interceptors decline request bodies.
+	SchemaVersionResponseInterceptorOmitRequestBodies uint32 = 13
+	// SchemaVersionStreamChunkHeaderInitOmitRequestBodies lets stream interceptors opt out independently.
+	SchemaVersionStreamChunkHeaderInitOmitRequestBodies uint32 = 13
 	// SchemaVersionStreamChunkOmitRequestBody is the first schema version that omits
 	// OriginalRequest and RequestBody from payload stream-chunk interceptor calls.
 	SchemaVersionStreamChunkOmitRequestBody uint32 = 3

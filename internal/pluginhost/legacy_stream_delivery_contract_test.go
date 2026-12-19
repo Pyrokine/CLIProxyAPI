@@ -45,6 +45,87 @@ func (h *deliveryContractLifecycleHost) CompleteRequestExcept(
 	h.CompleteRequest(ctx, result)
 }
 
+type reloadStreamExecutor struct{ fakeProviderExecutor }
+
+func (*reloadStreamExecutor) ExecuteStream(
+	context.Context, *coreauth.Auth, coreexecutor.Request, coreexecutor.Options,
+) (*coreexecutor.StreamResult, error) {
+	chunks := make(chan coreexecutor.StreamChunk, 2)
+	chunks <- coreexecutor.StreamChunk{Payload: []byte("first")}
+	chunks <- coreexecutor.StreamChunk{Payload: []byte("second")}
+	close(chunks)
+	return &coreexecutor.StreamResult{Chunks: chunks}, nil
+}
+
+func TestLateLegacyInterceptorWaitsForNextStream(t *testing.T) {
+	const model = "fixture-late-stream"
+	m := coreauth.NewManager(nil, nil, nil)
+	m.RegisterExecutor(&reloadStreamExecutor{fakeProviderExecutor{provider: "openai"}})
+	a := &coreauth.Auth{ID: t.Name(), Provider: "openai", Status: coreauth.StatusActive}
+	if _, err := m.Register(t.Context(), a); err != nil {
+		t.Fatal(err)
+	}
+	registry.GetGlobalRegistry().RegisterClient(a.ID, a.Provider, []*registry.ModelInfo{{ID: model}})
+	t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(a.ID) })
+	base := handlers.NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, m)
+	var calls atomic.Int32
+	legacy := responseInterceptorFunc{
+		interceptStreamChunk: func(
+			_ context.Context, r pluginapi.StreamChunkInterceptRequest,
+		) (pluginapi.StreamChunkInterceptResponse, error) {
+			if r.ChunkIndex != pluginapi.StreamChunkHeaderInitIndex {
+				calls.Add(1)
+				if len(r.RequestBody) == 0 {
+					t.Error("legacy callback without a retained body")
+				}
+			}
+			return pluginapi.StreamChunkInterceptResponse{}, nil
+		},
+	}
+	var host *Host
+	modern := responseInterceptorFunc{
+		interceptStreamChunk: func(
+			_ context.Context, r pluginapi.StreamChunkInterceptRequest,
+		) (pluginapi.StreamChunkInterceptResponse, error) {
+			if r.ChunkIndex == 0 {
+				host.snapshot.Store(
+					&Snapshot{
+						enabled: true, records: []capabilityRecord{
+							{
+								id: "legacy", plugin: pluginapi.Plugin{
+									SchemaVersion: 1,
+									Capabilities:  pluginapi.Capabilities{StreamChunkInterceptor: legacy},
+								},
+							},
+						},
+					},
+				)
+			}
+			return pluginapi.StreamChunkInterceptResponse{}, nil
+		},
+	}
+	host = newHostWithRecords(
+		capabilityRecord{
+			id: "modern", plugin: pluginapi.Plugin{
+				SchemaVersion: pluginabi.SchemaVersion,
+				Capabilities:  pluginapi.Capabilities{StreamChunkInterceptor: modern},
+			},
+		},
+	)
+	base.SetPluginHost(host)
+	for _, want := range []int32{0, 2} {
+		data, _, errs := base.ExecuteStreamWithAuthManager(t.Context(), "openai", model, []byte(`{"input":"hi"}`), "")
+		for range data {
+		}
+		for msg := range errs {
+			t.Fatal(msg)
+		}
+		if got := calls.Load(); got != want {
+			t.Fatalf("legacy payload calls = %d, want %d", got, want)
+		}
+	}
+}
+
 func TestLegacyDeliveryNestedRPCUsesOwnCompletion(t *testing.T) {
 	for _, mode := range []string{
 		"two-turns", "overlapping-turns", "cancel-partial", "cancel-before-eof", "cancel-completed",

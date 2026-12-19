@@ -96,6 +96,11 @@ func TestPluginExecutorAttributionReachesUsageQueueOnce(t *testing.T) {
 	const rawSource = "Bearer synthetic-only-credential"
 	const forgedIndex = "unselected-index"
 	attribution := pluginapi.UsageAttribution{AuthIndex: forgedIndex, AuthType: "apikey", Source: rawSource}
+	measurements := []pluginapi.UsageMeasurement{
+		{Name: "credits", Value: new(0.25), Unit: "units"},
+		{Name: pluginID + ":free", Value: new(0.0)},
+		{Name: "somebody:credits", Value: new(1.0)},
+	}
 	usageJSON := []byte(`{"usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5}}`)
 	content := []byte("data: {\"choices\":[{\"delta\":{\"content\":\"test\"}}]}\n\n")
 	usageEvent := append(append([]byte("data: "), usageJSON...), '\n', '\n')
@@ -173,6 +178,7 @@ func TestPluginExecutorAttributionReachesUsageQueueOnce(t *testing.T) {
 						response := pluginapi.ExecutorResponse{Payload: usageJSON}
 						if mode != "legacy" {
 							response.Attribution = &attribution
+							response.UsageMeasurements = measurements
 						}
 						return marshalRPCResult(response)
 					},
@@ -185,12 +191,27 @@ func TestPluginExecutorAttributionReachesUsageQueueOnce(t *testing.T) {
 						if request.AuthID != auth.ID {
 							t.Errorf("stream executor received credential %q", request.AuthID)
 						}
-						response := rpcExecutorStreamResponse{Attribution: &attribution}
+						response := rpcExecutorStreamResponse{
+							Attribution:       &attribution,
+							UsageMeasurements: []pluginapi.UsageMeasurement{{Name: "credits", Value: new(0.0)}},
+						}
 						if mode == "inline-stream" {
 							response.Chunks = []pluginapi.ExecutorStreamChunk{
-								{Payload: content}, {Payload: usageEvent}, {Payload: done},
+								{Payload: content}, {UsageMeasurements: measurements},
+								{Payload: usageEvent}, {Payload: done},
 							}
 							return marshalRPCResult(response)
+						}
+						emit, err := json.Marshal(
+							rpcStreamEmitRequest{
+								StreamID: request.StreamID, UsageMeasurements: measurements[1:],
+							},
+						)
+						if err != nil {
+							return nil, err
+						}
+						if _, err = host.callHostStreamEmit(ctx, emit); err != nil {
+							return nil, err
 						}
 						for _, payload := range [][]byte{content, usageEvent} {
 							if err := host.streams.emit(
@@ -199,16 +220,21 @@ func TestPluginExecutorAttributionReachesUsageQueueOnce(t *testing.T) {
 								return nil, err
 							}
 						}
+						finish := rpcStreamCloseRequest{StreamID: request.StreamID, UsageMeasurements: measurements[:1]}
 						if mode == "stream-error" {
-							host.streams.close(request.StreamID, "synthetic stream failure")
-							return marshalRPCResult(response)
-						}
-						if err := host.streams.emit(
+							finish.Error = "synthetic stream failure"
+						} else if err := host.streams.emit(
 							ctx, request.StreamID, pluginapi.ExecutorStreamChunk{Payload: done},
 						); err != nil {
 							return nil, err
 						}
-						host.streams.close(request.StreamID, "")
+						closeBody, err := json.Marshal(finish)
+						if err != nil {
+							return nil, err
+						}
+						if _, err = host.callHostStreamCloseOwned(ctx, closeBody); err != nil {
+							return nil, err
+						}
 						return marshalRPCResult(response)
 					},
 				}
@@ -278,6 +304,21 @@ func TestPluginExecutorAttributionReachesUsageQueueOnce(t *testing.T) {
 					[]byte(source), []byte("plugin-source:"),
 				) || !record.SourceRedacted {
 					t.Fatal("observed plugin executor/source did not reach the queue in redacted form")
+				}
+				if mode == "legacy" || mode == "execute-error" {
+					if item.Get("measurements").Exists() || record.Detail.Measurements != nil {
+						t.Fatal("execution without measurements published an extra field")
+					}
+				} else {
+					values := make(map[string]float64)
+					for _, measurement := range item.Get("measurements").Array() {
+						values[measurement.Get("name").String()] = measurement.Get("value").Float()
+					}
+					free, present := values[pluginID+":free"]
+					if !present || free != 0 || len(values) != 2 || values[pluginID+":credits"] != 0.25 ||
+						len(record.Detail.MeasurementSlice()) != 2 {
+						t.Fatalf("reported quantities: %v", values)
+					}
 				}
 				if mode != "execute-error" && item.Get("tokens.total_tokens").Int() != 5 {
 					t.Fatal("observed token counts were lost")

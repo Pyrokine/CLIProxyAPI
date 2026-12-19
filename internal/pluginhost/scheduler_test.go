@@ -350,7 +350,8 @@ func TestHostSchedulerRejectDetailsNormalization(t *testing.T) {
 		},
 		{
 			"invalid", pluginapi.SchedulerPickResponse{
-				Handled: true, Reject: true, RejectHTTPStatus: 399, RejectRetryAfterSeconds: -1, RejectBody: []byte(`[]`),
+				Handled: true, Reject: true, RejectHTTPStatus: 399,
+				RejectRetryAfterSeconds: -1, RejectBody: []byte(`[]`),
 			}, 0, 0, "",
 		},
 		{

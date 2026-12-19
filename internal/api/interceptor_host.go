@@ -68,21 +68,7 @@ func (h *embeddedInterceptorHost) InterceptStreamChunk(
 	ctx context.Context,
 	req pluginapi.StreamChunkInterceptRequest,
 ) pluginapi.StreamChunkInterceptResponse {
-	return h.primary.InterceptStreamChunk(ctx, h.streamRequest(req))
-}
-
-func (h *embeddedInterceptorHost) streamRequest(
-	req pluginapi.StreamChunkInterceptRequest,
-) pluginapi.StreamChunkInterceptRequest {
-	if req.ChunkIndex != pluginapi.StreamChunkHeaderInitIndex {
-		if !h.StreamChunkPayloadIncludesRequestBody() {
-			req.OriginalRequest, req.RequestBody = nil, nil
-		}
-		if !h.StreamChunkPayloadIncludesHistory() {
-			req.HistoryChunks = nil
-		}
-	}
-	return req
+	return h.primary.InterceptStreamChunk(ctx, req)
 }
 
 func (h *embeddedInterceptorHost) InterceptRequestBeforeAuthExcept(
@@ -119,21 +105,31 @@ func (h *embeddedInterceptorHost) InterceptRequestAfterAuthExcept(
 	return h.InterceptRequestAfterAuth(ctx, req)
 }
 
+type responseSkipHost interface {
+	InterceptResponseExcept(
+		context.Context,
+		pluginapi.ResponseInterceptRequest,
+		string,
+	) pluginapi.ResponseInterceptResponse
+}
+
 func (h *embeddedInterceptorHost) InterceptResponseExcept(
 	ctx context.Context,
 	req pluginapi.ResponseInterceptRequest,
 	skip string,
 ) pluginapi.ResponseInterceptResponse {
-	if host, ok := h.primary.(interface {
-		InterceptResponseExcept(
-			context.Context,
-			pluginapi.ResponseInterceptRequest,
-			string,
-		) pluginapi.ResponseInterceptResponse
-	}); ok {
+	if host, ok := h.primary.(responseSkipHost); ok {
 		return host.InterceptResponseExcept(ctx, req, skip)
 	}
 	return h.InterceptResponse(ctx, req)
+}
+
+type streamSkipHost interface {
+	InterceptStreamChunkExcept(
+		context.Context,
+		pluginapi.StreamChunkInterceptRequest,
+		string,
+	) pluginapi.StreamChunkInterceptResponse
 }
 
 func (h *embeddedInterceptorHost) InterceptStreamChunkExcept(
@@ -141,14 +137,8 @@ func (h *embeddedInterceptorHost) InterceptStreamChunkExcept(
 	req pluginapi.StreamChunkInterceptRequest,
 	skip string,
 ) pluginapi.StreamChunkInterceptResponse {
-	if host, ok := h.primary.(interface {
-		InterceptStreamChunkExcept(
-			context.Context,
-			pluginapi.StreamChunkInterceptRequest,
-			string,
-		) pluginapi.StreamChunkInterceptResponse
-	}); ok {
-		return host.InterceptStreamChunkExcept(ctx, h.streamRequest(req), skip)
+	if host, ok := h.primary.(streamSkipHost); ok {
+		return host.InterceptStreamChunkExcept(ctx, req, skip)
 	}
 	return h.InterceptStreamChunk(ctx, req)
 }
@@ -158,12 +148,82 @@ func (h *embeddedInterceptorHost) HasRequestInterceptors() bool {
 	return !ok || detector.HasRequestInterceptors()
 }
 
+func (h *embeddedInterceptorHost) IsolatesInterceptorRequestBodies() bool {
+	policy, ok := h.primary.(interface{ IsolatesInterceptorRequestBodies() bool })
+	return ok && policy.IsolatesInterceptorRequestBodies()
+}
+
+func (h *embeddedInterceptorHost) HasResponseInterceptors() bool {
+	return h.HasResponseInterceptorsExcept("")
+}
+
+func (h *embeddedInterceptorHost) HasResponseInterceptorsExcept(skip string) bool {
+	if scoped, ok := h.primary.(interface{ HasResponseInterceptorsExcept(string) bool }); ok {
+		if _, canSkip := h.primary.(responseSkipHost); !canSkip {
+			skip = ""
+		}
+		return scoped.HasResponseInterceptorsExcept(skip)
+	}
+	policy, ok := h.primary.(interface{ HasResponseInterceptors() bool })
+	return !ok || policy.HasResponseInterceptors()
+}
+
+func (h *embeddedInterceptorHost) ResponseInterceptorIncludesRequestBody() bool {
+	return h.ResponseInterceptorIncludesRequestBodyExcept("")
+}
+
+func (h *embeddedInterceptorHost) ResponseInterceptorIncludesRequestBodyExcept(skip string) bool {
+	if scoped, ok := h.primary.(interface{ ResponseInterceptorIncludesRequestBodyExcept(string) bool }); ok {
+		if _, canSkip := h.primary.(responseSkipHost); !canSkip {
+			skip = ""
+		}
+		return scoped.ResponseInterceptorIncludesRequestBodyExcept(skip)
+	}
+	policy, ok := h.primary.(interface{ ResponseInterceptorIncludesRequestBody() bool })
+	return !ok || policy.ResponseInterceptorIncludesRequestBody()
+}
+
 func (h *embeddedInterceptorHost) HasStreamInterceptors() bool {
-	detector, ok := h.primary.(interface{ HasStreamInterceptors() bool })
-	return !ok || detector.HasStreamInterceptors()
+	return h.HasStreamInterceptorsExcept("")
+}
+
+func (h *embeddedInterceptorHost) HasStreamInterceptorsExcept(skip string) bool {
+	if scoped, ok := h.primary.(interface{ HasStreamInterceptorsExcept(string) bool }); ok {
+		if _, canSkip := h.primary.(streamSkipHost); !canSkip {
+			skip = ""
+		}
+		return scoped.HasStreamInterceptorsExcept(skip)
+	}
+	policy, ok := h.primary.(interface{ HasStreamInterceptors() bool })
+	return !ok || policy.HasStreamInterceptors()
+}
+
+func (h *embeddedInterceptorHost) StreamChunkHeaderInitIncludesRequestBody() bool {
+	return h.StreamChunkHeaderInitIncludesRequestBodyExcept("")
+}
+
+func (h *embeddedInterceptorHost) StreamChunkHeaderInitIncludesRequestBodyExcept(skip string) bool {
+	if scoped, ok := h.primary.(interface{ StreamChunkHeaderInitIncludesRequestBodyExcept(string) bool }); ok {
+		if _, canSkip := h.primary.(streamSkipHost); !canSkip {
+			skip = ""
+		}
+		return scoped.StreamChunkHeaderInitIncludesRequestBodyExcept(skip)
+	}
+	policy, ok := h.primary.(interface{ StreamChunkHeaderInitIncludesRequestBody() bool })
+	return !ok || policy.StreamChunkHeaderInitIncludesRequestBody()
 }
 
 func (h *embeddedInterceptorHost) StreamChunkPayloadIncludesRequestBody() bool {
+	return h.StreamChunkPayloadIncludesRequestBodyExcept("")
+}
+
+func (h *embeddedInterceptorHost) StreamChunkPayloadIncludesRequestBodyExcept(skip string) bool {
+	if scoped, ok := h.primary.(interface{ StreamChunkPayloadIncludesRequestBodyExcept(string) bool }); ok {
+		if _, canSkip := h.primary.(streamSkipHost); !canSkip {
+			skip = ""
+		}
+		return scoped.StreamChunkPayloadIncludesRequestBodyExcept(skip)
+	}
 	policy, ok := h.primary.(interface{ StreamChunkPayloadIncludesRequestBody() bool })
 	return !ok || policy.StreamChunkPayloadIncludesRequestBody()
 }

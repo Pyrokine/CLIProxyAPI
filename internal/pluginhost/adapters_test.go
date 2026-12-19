@@ -3007,6 +3007,10 @@ func TestStreamChunkPayloadPolicyReflectsMixedPluginSchemas(t *testing.T) {
 	if !host.StreamChunkPayloadIncludesRequestBody() || !host.StreamChunkPayloadIncludesHistory() {
 		t.Fatal("mixed schemas must retain payload request bodies and history for legacy plugin")
 	}
+	if !host.HasStreamInterceptorsExcept("legacy") || host.StreamChunkPayloadIncludesRequestBodyExcept("legacy") ||
+		!host.StreamChunkPayloadIncludesRequestBodyExcept("modern") || host.HasResponseInterceptorsExcept("") {
+		t.Fatal("skipped plugins must not affect stream snapshots or activate response interception")
+	}
 	host.mu.Lock()
 	host.fused["legacy"] = "test"
 	host.mu.Unlock()

@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -47,8 +48,11 @@ func TestPluginResponsesWebsocketDeliveryAndClientClose(t *testing.T) {
 							go func() {
 								defer close(chunks)
 								defer close(stopped)
+								const created = `data: {"type":"response.created",` +
+									`"response":{"id":"fixture-response",` +
+									`"usage":{"input_tokens":7,"output_tokens":3,"total_tokens":10}}}` + "\n\n"
 								select {
-								case chunks <- pluginapi.ExecutorStreamChunk{Payload: []byte("data: {\"type\":\"response.created\",\"response\":{\"id\":\"fixture-response\",\"usage\":{\"input_tokens\":7,\"output_tokens\":3,\"total_tokens\":10}}}\n\n")}:
+								case chunks <- pluginapi.ExecutorStreamChunk{Payload: []byte(created)}:
 								case <-ctx.Done():
 									return
 								}
@@ -63,7 +67,9 @@ func TestPluginResponsesWebsocketDeliveryAndClientClose(t *testing.T) {
 									kind = "response.done"
 								}
 								terminal := fmt.Sprintf(
-									"data: {\"type\":%q,\"response\":{\"id\":\"fixture-response\",\"model\":\"served-model\",\"status\":%q,\"output\":[],\"usage\":{\"input_tokens\":7,\"output_tokens\":3,\"total_tokens\":10}}}\n\n",
+									`data: {"type":%q,"response":{"id":"fixture-response",`+
+										`"model":"served-model","status":%q,"output":[],`+
+										`"usage":{"input_tokens":7,"output_tokens":3,"total_tokens":10}}}`+"\n\n",
 									kind, status,
 								)
 								select {
@@ -112,7 +118,12 @@ func TestPluginResponsesWebsocketDeliveryAndClientClose(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				defer conn.Close()
+				closeClient := sync.OnceFunc(func() {
+					if err := conn.Close(); err != nil {
+						t.Errorf("close WebSocket: %v", err)
+					}
+				})
+				defer closeClient()
 				if err := conn.SetReadDeadline(time.Now().Add(3 * time.Second)); err != nil {
 					t.Fatal(err)
 				}
@@ -128,7 +139,8 @@ func TestPluginResponsesWebsocketDeliveryAndClientClose(t *testing.T) {
 						t.Fatal(err)
 					}
 					kind := gjson.GetBytes(payload, "type").String()
-					if scenario == "before terminal" || kind == "response.completed" || kind == "response.done" || kind == "response.incomplete" {
+					if scenario == "before terminal" || kind == "response.completed" ||
+						kind == "response.done" || kind == "response.incomplete" {
 						break
 					}
 				}
@@ -139,7 +151,7 @@ func TestPluginResponsesWebsocketDeliveryAndClientClose(t *testing.T) {
 					)
 				}
 				if scenario != "late upstream error" {
-					_ = conn.NetConn().Close()
+					closeClient()
 				}
 				select {
 				case <-stopped:
@@ -147,8 +159,11 @@ func TestPluginResponsesWebsocketDeliveryAndClientClose(t *testing.T) {
 					t.Fatal("plugin producer remained active")
 				}
 				record := readExecutorUsageRecord(t, records)
-				wantFailed := scenario == "before terminal" || scenario == "incomplete" || scenario == "late upstream error"
-				if record.Failed != wantFailed || record.Detail.InputTokens != 7 || record.Detail.OutputTokens != 3 || (scenario == "before terminal" && record.Fail.StatusCode != 499) {
+				wantFailed := scenario == "before terminal" || scenario == "incomplete" ||
+					scenario == "late upstream error"
+				if record.Failed != wantFailed || record.Detail.InputTokens != 7 ||
+					record.Detail.OutputTokens != 3 ||
+					(scenario == "before terminal" && record.Fail.StatusCode != 499) {
 					t.Fatalf("scenario=%s usage=%+v", scenario, record)
 				}
 				select {
@@ -261,13 +276,16 @@ func TestExecutorAdapterBoundsProducerShutdownAfterReceipt(t *testing.T) {
 	}
 }
 
+const completedUsageEvent = `data: {"type":"response.completed","response":{"model":"served-model",` +
+	`"usage":{"input_tokens":7,"output_tokens":3,"total_tokens":10}}}`
+
 func TestExecutorAdapterStopsProducerAfterConfirmedTerminal(t *testing.T) {
 	for _, tracked := range []bool{false, true} {
 		t.Run(
 			map[bool]string{false: "chunk receipt", true: "legacy receipt"}[tracked], func(t *testing.T) {
 				records := registerExecutorUsageCapture(t)
 				chunks := make(chan pluginapi.ExecutorStreamChunk, 1)
-				chunks <- pluginapi.ExecutorStreamChunk{Payload: []byte("data: {\"type\":\"response.completed\",\"response\":{\"model\":\"served-model\",\"usage\":{\"input_tokens\":7,\"output_tokens\":3,\"total_tokens\":10}}}\n\n")}
+				chunks <- pluginapi.ExecutorStreamChunk{Payload: []byte(completedUsageEvent + "\n\n")}
 				stopped := make(chan struct{})
 				adapter := &executorAdapter{
 					host: New(), pluginID: "terminal-fixture", provider: "fixture-provider", executor: &fakeExecutor{
@@ -331,7 +349,8 @@ func TestExecutorAdapterStopsProducerAfterConfirmedTerminal(t *testing.T) {
 					t.Fatal("confirmed terminal left producer active")
 				}
 				record := readExecutorUsageRecord(t, records)
-				if record.Failed || record.Detail.InputTokens != 7 || record.Detail.OutputTokens != 3 || record.ResponseModel != "served-model" {
+				if record.Failed || record.Detail.InputTokens != 7 || record.Detail.OutputTokens != 3 ||
+					record.ResponseModel != "served-model" {
 					t.Fatalf("usage = %+v", record)
 				}
 				assertNoSecondExecutorUsage(t, records)
@@ -365,13 +384,16 @@ func TestExecutorAdapterMergedEventsObserveTokenAndFinalModel(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		created := "event: response.created" + newline + `data: {"type":"response.created","response":{"model":"initial-model"}}` + newline + newline
+		created := "event: response.created" + newline +
+			`data: {"type":"response.created","response":{"model":"initial-model"}}` + newline + newline
 		chunks <- pluginapi.ExecutorStreamChunk{Payload: []byte(created)}
 		<-result.Chunks
-		if internallogging.GetFirstResponseByteAt(ctx).IsZero() || !internallogging.GetFirstResponseTokenAt(ctx).IsZero() {
+		if internallogging.GetFirstResponseByteAt(ctx).IsZero() ||
+			!internallogging.GetFirstResponseTokenAt(ctx).IsZero() {
 			t.Fatal("initialization counted as token or missed first byte")
 		}
-		merged := `data: {"type":"response.output_text.delta","delta":"answer"}` + newline + newline + `data: {"type":"response.completed","response":{"model":"served-model","usage":{"input_tokens":7,"output_tokens":3,"total_tokens":10}}}` + newline + newline
+		merged := `data: {"type":"response.output_text.delta","delta":"answer"}` + newline + newline +
+			completedUsageEvent + newline + newline
 		chunks <- pluginapi.ExecutorStreamChunk{Payload: []byte(merged)}
 		close(chunks)
 		for range result.Chunks {

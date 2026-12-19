@@ -33,7 +33,7 @@ func TestQuotaFetchHostHTTPUsesSelectedProxy(t *testing.T) {
 		t.Run(
 			mode, func(t *testing.T) {
 				host := newHostWithRecords()
-				host.runtimeConfig = &config.Config{SDKConfig: config.SDKConfig{ProxyURL: globalProxy}}
+				host.runtimeConfig = &config.Config{ProxyURL: globalProxy}
 				plugin := validTestPlugin(pluginID)
 				plugin.Capabilities.QuotaProvider = quotaProviderStub{
 					identifier: pluginID,

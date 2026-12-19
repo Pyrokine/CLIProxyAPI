@@ -471,12 +471,6 @@ func (r *PluginExecutorUsageReporter) Publish(ctx context.Context, detail usage.
 	}
 }
 
-func (r *PluginExecutorUsageReporter) PublishFailure(ctx context.Context, err error) {
-	if r != nil {
-		r.reporter.publishFailure(ctx, err)
-	}
-}
-
 func (r *PluginExecutorUsageReporter) PublishFailureWithDetail(ctx context.Context, detail usage.Detail, err error) {
 	if r != nil {
 		r.reporter.publishFailureWithDetail(ctx, detail, err)
@@ -1163,11 +1157,10 @@ func failFromErrors(ctx context.Context, errs ...error) usage.Failure {
 		if upstreamBody, direct := clienterror.ResponseBodyFromError(err); direct {
 			body = string(upstreamBody)
 		}
-		return usage.Failure{
-			StatusCode: clienterror.HTTPStatusFromError(err),
-			Body:       body,
-			Code:       cliproxyauth.UsageFailureCodeForAttempt(ctx, err),
-		}
+		failure := cliproxyauth.UsageFailureForAttempt(ctx, err)
+		failure.StatusCode = clienterror.HTTPStatusFromError(err)
+		failure.Body = body
+		return failure
 	}
 	return usage.Failure{}
 }
@@ -1210,6 +1203,11 @@ func resolveUsageSource(
 	ctxAPIKey string,
 ) (string, usage.CredentialSourceKind, bool) {
 	if auth != nil {
+		if source := auth.AuthSourceKind(); source != "" && source != cliproxyauth.AuthSourceConfig &&
+			auth.AuthKind() == cliproxyauth.AuthKindAPIKey {
+			// File and plugin labels can contain token material. Use the same opaque index as quota bindings.
+			return auth.EnsureIndex(), usage.CredentialSourceKindIdentity, false
+		}
 		provider := strings.TrimSpace(auth.Provider)
 		if strings.EqualFold(provider, "gemini-cli") {
 			if id := strings.TrimSpace(auth.ID); id != "" {
