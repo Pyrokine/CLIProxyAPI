@@ -892,7 +892,8 @@ func (e *KimiExecutor) executeResponsesStream(
 				}
 				return
 			}
-			terminal := hasData && (event == "response.completed" || event == "response.incomplete" || event == "response.done")
+			terminal := hasData && (event == "response.completed" ||
+				event == "response.incomplete" || event == "response.done")
 			if responseFormat == sdktranslator.FormatOpenAIResponse {
 				delivered := bytes.Clone(frame)
 				if terminal && !isCompleteSSEFrame(frame) {
@@ -1596,7 +1597,11 @@ func normalizeKimiParametersSchema(paramsRaw string) string {
 	if strings.TrimSpace(paramsRaw) == "" {
 		return paramsRaw
 	}
-	paramBytes := []byte(inlineKimiLocalRefs(paramsRaw))
+	resolved := inlineKimiLocalRefs(paramsRaw)
+	if strings.Contains(resolved, `"$ref"`) {
+		return resolved
+	}
+	paramBytes := []byte(resolved)
 	if gjson.GetBytes(paramBytes, "$defs").Exists() {
 		paramBytes, _ = sjson.DeleteBytes(paramBytes, "$defs")
 	}
@@ -1619,7 +1624,13 @@ func inlineKimiLocalRefs(schema string) string {
 	if err := decoder.Decode(&root); err != nil {
 		return schema
 	}
-	resolved := resolveKimiLocalRefs(root, root, make(map[string]bool))
+	// Bound repeated expansion independently of the number of references in the input.
+	remaining := 256 << 10
+	resolved := resolveKimiLocalRefs(root, root, make(map[string]bool), &remaining)
+	if remaining < 0 {
+		log.Warn("tool schema reference expansion exceeded its limit; preserving original schema")
+		return schema
+	}
 	out, err := json.Marshal(resolved)
 	if err != nil {
 		return schema
@@ -1627,23 +1638,32 @@ func inlineKimiLocalRefs(schema string) string {
 	return string(out)
 }
 
-func resolveKimiLocalRefs(root, value any, active map[string]bool) any {
+func resolveKimiLocalRefs(root, value any, active map[string]bool, remaining *int) any {
+	if *remaining < 0 {
+		return nil
+	}
 	switch node := value.(type) {
 	case []any:
 		out := make([]any, len(node))
 		for i, item := range node {
-			out[i] = resolveKimiLocalRefs(root, item, active)
+			out[i] = resolveKimiLocalRefs(root, item, active, remaining)
 		}
 		return out
 	case map[string]any:
 		ref, hasRef := node["$ref"].(string)
 		if hasRef && strings.HasPrefix(ref, "#/") {
 			if target, ok := resolveKimiJSONPointer(root, ref); ok {
+				raw, err := json.Marshal(target)
+				if err != nil || len(raw) > *remaining || len(active) >= 64 {
+					*remaining = -1
+					return nil
+				}
+				*remaining -= len(raw)
 				if active[ref] {
 					return cyclicKimiRefFallback(node, target, ref)
 				}
 				active[ref] = true
-				resolvedTarget := resolveKimiLocalRefs(root, target, active)
+				resolvedTarget := resolveKimiLocalRefs(root, target, active, remaining)
 				delete(active, ref)
 				if targetMap, okTarget := resolvedTarget.(map[string]any); okTarget {
 					out := make(map[string]any, len(targetMap)+len(node))
@@ -1652,7 +1672,7 @@ func resolveKimiLocalRefs(root, value any, active map[string]bool) any {
 						if key == "$ref" {
 							continue
 						}
-						out[key] = resolveKimiLocalRefs(root, item, active)
+						out[key] = resolveKimiLocalRefs(root, item, active, remaining)
 					}
 					return out
 				}
@@ -1660,7 +1680,7 @@ func resolveKimiLocalRefs(root, value any, active map[string]bool) any {
 		}
 		out := make(map[string]any, len(node))
 		for key, item := range node {
-			out[key] = resolveKimiLocalRefs(root, item, active)
+			out[key] = resolveKimiLocalRefs(root, item, active, remaining)
 		}
 		return out
 	default:

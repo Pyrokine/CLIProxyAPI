@@ -25,7 +25,9 @@ func TestKimiUpstreamEventOnlyTerminalAcrossResponseFormats(t *testing.T) {
 					plugin := &captureUsagePlugin{records: make(chan usage.Record, 2)}
 					registerTestUsagePlugin(t, plugin)
 					terminal := fmt.Sprintf(
-						"data: {\"response\": {\"id\":\"resp_fixture\",\n"+"data: \"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":5,\"output_tokens\":7,\"total_tokens\":12}}}\nevent: %s",
+						`data: {"response": {"id":"resp_fixture",`+"\n"+
+							`data: "status":"completed","output":[],`+
+							`"usage":{"input_tokens":5,"output_tokens":7,"total_tokens":12}}}`+"\nevent: %s",
 						kind,
 					)
 					ctx := usage.WithRequestedModelAlias(t.Context(), t.Name())
@@ -59,7 +61,8 @@ func TestKimiUpstreamEventOnlyTerminalAcrossResponseFormats(t *testing.T) {
 						t.Fatal("translated terminal not delivered")
 					}
 					record := waitForKimiUsageRecord(t, plugin.records, t.Name())
-					if record.Failed || !record.Completed || record.Detail.InputTokens != 5 || record.Detail.OutputTokens != 7 {
+					if record.Failed || !record.Completed ||
+						record.Detail.InputTokens != 5 || record.Detail.OutputTokens != 7 {
 						t.Fatalf("usage=%+v", record)
 					}
 					if format == translator.FormatOpenAIResponse && !strings.Contains(output.String(), "event: "+kind) {

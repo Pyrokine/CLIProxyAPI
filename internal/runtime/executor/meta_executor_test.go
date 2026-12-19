@@ -24,6 +24,31 @@ import (
 	"github.com/tidwall/gjson"
 )
 
+func TestMetaExplicitAPIKeyRejectsOAuthMaterial(t *testing.T) {
+	e := NewMetaExecutor(&config.Config{})
+	for _, auth := range []*cliproxyauth.Auth{
+		{
+			Provider: "meta", Attributes: map[string]string{
+				"auth_kind": "api-key", "access_token": "test-access",
+				"dca_token": "test-dca",
+			},
+		},
+		{
+			Provider: "meta", Metadata: map[string]any{
+				"auth_kind": "apikey", "api_key": "same-as-dca",
+				"dca_token": "same-as-dca",
+			},
+		},
+	} {
+		if e.ShouldPrepareRequestAuth(auth) {
+			t.Fatal("explicit key selected OAuth exchange")
+		}
+		if _, err := e.ensureAuth(t.Context(), auth); err == nil {
+			t.Fatal("explicit key accepted OAuth material")
+		}
+	}
+}
+
 func TestMetaCredentialsRejectsDCAToken(t *testing.T) {
 	cases := []struct {
 		name    string

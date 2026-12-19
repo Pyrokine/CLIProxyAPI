@@ -18,6 +18,7 @@ import (
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/util"
 	cliproxyauth "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/executor"
+	coreusage "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/usage"
 	sdktranslator "github.com/Pyrokine/CLIProxyAPI/v6/sdk/translator"
 	log "github.com/sirupsen/logrus"
 	"github.com/tidwall/gjson"
@@ -83,11 +84,20 @@ func (e *MetaExecutor) HttpRequest(ctx context.Context, auth *cliproxyauth.Auth,
 	if err = e.PrepareRequest(httpReq, preparedAuth); err != nil {
 		return nil, err
 	}
-	return newProxyAwareHTTPClient(ctx, e.cfg, preparedAuth, 0).Do(httpReq)
+	return e.httpClient(ctx, preparedAuth, "relay").Do(httpReq)
+}
+
+func metaAPIKeyOnly(auth *cliproxyauth.Auth) bool {
+	if auth == nil || auth.AuthKind() != cliproxyauth.AuthKindAPIKey {
+		return false
+	}
+	kind, _ := auth.Metadata[cliproxyauth.AttributeAuthKind].(string)
+	return auth.AuthSourceKind() == cliproxyauth.AuthSourceConfig || strings.TrimSpace(kind) != "" ||
+		strings.TrimSpace(auth.Attributes[cliproxyauth.AttributeAuthKind]) != ""
 }
 
 func (e *MetaExecutor) ShouldPrepareRequestAuth(auth *cliproxyauth.Auth) bool {
-	if auth == nil || cliproxyauth.IsConfigAPIKeyAuth(auth) {
+	if auth == nil || metaAPIKeyOnly(auth) {
 		return false
 	}
 	_, key := metaCredentials(auth)
@@ -105,6 +115,9 @@ func (e *MetaExecutor) PrepareRequestAuth(
 }
 
 func (e *MetaExecutor) Refresh(ctx context.Context, auth *cliproxyauth.Auth) (*cliproxyauth.Auth, error) {
+	if metaAPIKeyOnly(auth) {
+		return e.ensureAuth(ctx, auth)
+	}
 	if refreshed, handled, err := refreshAuthViaHome(ctx, e.cfg, auth); handled {
 		return refreshed, err
 	}
@@ -214,7 +227,7 @@ func usableMetaAPIKey(key string) bool {
 }
 
 func metaDCAToken(auth *cliproxyauth.Auth) string {
-	if auth == nil || cliproxyauth.IsConfigAPIKeyAuth(auth) {
+	if auth == nil {
 		return ""
 	}
 	if auth.Attributes != nil {
@@ -252,6 +265,7 @@ func metaCredentials(auth *cliproxyauth.Auth) (baseURL, key string) {
 		return baseURL, ""
 	}
 	dcaToken := metaDCAToken(auth)
+	apiKeyOnly := metaAPIKeyOnly(auth)
 	usableKey := func(value string) bool {
 		return usableMetaAPIKey(value) && strings.TrimSpace(value) != dcaToken
 	}
@@ -261,7 +275,7 @@ func metaCredentials(auth *cliproxyauth.Auth) (baseURL, key string) {
 		}
 		if value := strings.TrimSpace(auth.Attributes["api_key"]); usableKey(value) {
 			key = value
-		} else if value := strings.TrimSpace(auth.Attributes["access_token"]); !cliproxyauth.IsConfigAPIKeyAuth(auth) &&
+		} else if value := strings.TrimSpace(auth.Attributes["access_token"]); !apiKeyOnly &&
 			usableKey(value) {
 			key = value
 		}
@@ -278,7 +292,7 @@ func metaCredentials(auth *cliproxyauth.Auth) (baseURL, key string) {
 			if value, ok := auth.Metadata["api_key"].(string); ok && usableKey(value) {
 				key = strings.TrimSpace(value)
 			} else if value, ok := auth.Metadata["access_token"].(string); ok &&
-				!cliproxyauth.IsConfigAPIKeyAuth(auth) &&
+				!apiKeyOnly &&
 				usableKey(value) {
 				key = strings.TrimSpace(value)
 			}
@@ -291,7 +305,7 @@ func metaCredentials(auth *cliproxyauth.Auth) (baseURL, key string) {
 		if key == "" {
 			if usableKey(storage.APIKey) {
 				key = strings.TrimSpace(storage.APIKey)
-			} else if !cliproxyauth.IsConfigAPIKeyAuth(auth) && usableKey(storage.AccessToken) {
+			} else if !apiKeyOnly && usableKey(storage.AccessToken) {
 				key = strings.TrimSpace(storage.AccessToken)
 			}
 		}
@@ -393,7 +407,11 @@ func (e *MetaExecutor) prepareResponsesRequest(
 			}
 		}
 	}
-	if baseModel == "muse-ember-1.0" {
+	body, err = inlineMetaToolSchemas(body, gjson.GetBytes(body, "tools"), "tools")
+	if err != nil {
+		return nil, err
+	}
+	if baseModel == "muse-ember-1.0" || baseModel == "muse-ember-1.1" {
 		body, err = metaNormalizeInlineAudio(body)
 		if err != nil {
 			return nil, err
@@ -462,6 +480,60 @@ func metaNormalizeMuseTool(body []byte) ([]byte, error) {
 	return body, nil
 }
 
+func inlineMetaToolSchemas(body []byte, tools gjson.Result, path string) ([]byte, error) {
+	if !tools.IsArray() || !strings.Contains(tools.Raw, `"$ref"`) {
+		return body, nil
+	}
+	for i, tool := range tools.Array() {
+		var err error
+		switch tool.Get("type").Str {
+		case "namespace":
+			body, err = inlineMetaToolSchemas(body, tool.Get("tools"), fmt.Sprintf("%s.%d.tools", path, i))
+		case "function":
+			params := tool.Get("parameters")
+			if !params.IsObject() || !strings.Contains(params.Raw, `"$ref"`) || metaSchemaScoped(params, true) {
+				continue
+			}
+			raw := inlineKimiLocalRefs(params.Raw)
+			if !strings.Contains(raw, `"$ref"`) {
+				for _, field := range []string{"$defs", "definitions"} {
+					raw, err = sjson.Delete(raw, field)
+					if err != nil {
+						return nil, err
+					}
+				}
+			}
+			body, err = sjson.SetRawBytes(body, fmt.Sprintf("%s.%d.parameters", path, i), []byte(raw))
+		}
+		if err != nil {
+			return nil, fmt.Errorf("meta executor: expand tool schema %s.%d: %w", path, i, err)
+		}
+	}
+	return body, nil
+}
+
+// Moving a schema across a resource boundary changes the meaning of its references.
+func metaSchemaScoped(schema gjson.Result, root bool) bool {
+	var scoped bool
+	schema.ForEach(
+		func(k, v gjson.Result) bool {
+			switch k.Str {
+			case "$anchor", "$dynamicAnchor", "$recursiveAnchor", "$dynamicRef", "$recursiveRef":
+				scoped = true
+			case "$id":
+				scoped = !root && v.Type == gjson.String
+			case "$ref":
+				scoped = !strings.HasPrefix(v.Str, "#/")
+			}
+			if !scoped && (v.IsArray() || v.IsObject()) {
+				scoped = metaSchemaScoped(v, false)
+			}
+			return !scoped
+		},
+	)
+	return scoped
+}
+
 func sanitizeMetaWebSearchTools(body []byte) ([]byte, error) {
 	tools := gjson.GetBytes(body, "tools")
 	if !tools.IsArray() {
@@ -517,7 +589,7 @@ func (e *MetaExecutor) request(
 	}
 	util.ApplyCredentialHeader(httpReq, "Authorization", "Bearer "+key)
 	recordUpstreamRequest(ctx, e.cfg, url, httpReq.Header.Clone(), prepared.body, e.Identifier(), auth)
-	httpClient := reporter.trackHTTPClient(newProxyAwareHTTPClient(ctx, e.cfg, auth, 0))
+	httpClient := reporter.trackHTTPClient(e.httpClient(ctx, auth, "responses"))
 	return httpClient.Do(httpReq)
 }
 
@@ -841,8 +913,30 @@ func (e *MetaExecutor) ExecuteStream(
 		return nil, upstreamErr
 	}
 	chunks := make(chan cliproxyexecutor.StreamChunk)
+	ack := cliproxyexecutor.StreamDeliveryAcknowledgement(ctx)
+	legacy := !ack && coreusage.StreamDeliveryTracked(ctx)
+	release := func() {}
+	if legacy {
+		release = coreusage.SupportStreamDelivery(ctx)
+	}
 	go func() {
-		defer close(chunks)
+		defer release()
+		var observedUsage streamUsageBuffer
+		finish := func(deliveryErr error) {
+			if deliveryErr != nil {
+				reporter.publishFailureWithDetail(ctx, observedUsage.detail, deliveryErr)
+				return
+			}
+			reporter.publish(context.WithoutCancel(ctx), observedUsage.detail)
+		}
+		delivered := false
+		defer func() {
+			close(chunks)
+			if delivered && legacy {
+				deliveryErr, _ := coreusage.WaitStreamDelivery(ctx)
+				finish(deliveryErr)
+			}
+		}()
 		defer func() {
 			if closeErr := httpResp.Body.Close(); closeErr != nil {
 				log.Errorf("meta executor: close response body: %v", closeErr)
@@ -852,7 +946,6 @@ func (e *MetaExecutor) ExecuteStream(
 		scanner.Buffer(nil, 52_428_800)
 		scanner.Split(scanSSEFrame)
 		var param any
-		var observedUsage streamUsageBuffer
 		outputItems := make(map[int64][]byte)
 		var fallback [][]byte
 		var messages *helps.ResponsesTerminalMessages
@@ -966,7 +1059,17 @@ func (e *MetaExecutor) ExecuteStream(
 				return
 			}
 			if terminal {
-				reporter.publish(context.WithoutCancel(ctx), observedUsage.detail)
+				switch {
+				case ack:
+					end := cliproxyexecutor.StreamChunk{Terminal: true, Acknowledge: finish}
+					if !sendStreamChunk(ctx, chunks, end) {
+						finish(ctx.Err())
+					}
+				case legacy:
+					delivered = true
+				default:
+					finish(nil)
+				}
 				return
 			}
 		}

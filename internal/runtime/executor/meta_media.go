@@ -149,7 +149,7 @@ func (e *MetaExecutor) audioRequest(
 	}
 	httpReq.Header.Set("Accept", accept)
 	recordUpstreamRequest(ctx, e.cfg, endpoint, httpReq.Header.Clone(), req.Payload, e.Identifier(), auth)
-	response, err := reporter.trackHTTPClient(newProxyAwareHTTPClient(ctx, e.cfg, auth, 0)).Do(httpReq)
+	response, err := reporter.trackHTTPClient(e.httpClient(ctx, auth, "audio")).Do(httpReq)
 	if err != nil {
 		recordAPIResponseError(ctx, e.cfg, err, response)
 		return nil, err
