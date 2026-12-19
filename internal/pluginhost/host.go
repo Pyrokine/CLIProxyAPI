@@ -157,6 +157,7 @@ type Host struct {
 	externalUsageEvents          map[string]*externalUsageEvent
 	commandLineFlags             map[string]commandLineFlagRecord
 	commandLineHits              map[string]struct{}
+	managementRebuildSeq         uint64
 	managementRoutes             map[string]managementRouteRecord
 	resourceRoutes               map[string]resourceRouteRecord
 	applyGeneration              uint64

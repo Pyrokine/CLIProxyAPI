@@ -70,6 +70,18 @@ func TestCodexClientCatalogApplyPatchRouting(t *testing.T) {
 				if writer.Code != http.StatusOK || !entry.Exists() {
 					t.Fatalf("catalog status=%d body=%s", writer.Code, writer.Body.String())
 				}
+				if entry.Get("supports_openai_grammar_tools").Exists() {
+					t.Fatal("Pi grammar capability leaked to the standard catalog")
+				}
+				pi := httptest.NewRecorder()
+				piCtx, _ := gin.CreateTestContext(pi)
+				piCtx.Request = httptest.NewRequest(http.MethodGet, "/v1/models?client_version=pi", nil)
+				handler.OpenAIModels(piCtx)
+				grammar := gjson.Get(pi.Body.String(), `models.#(slug=="gpt-6-sol").supports_openai_grammar_tools`)
+				pureCodex := len(tc.providers) == 1 && tc.providers[0] == "codex"
+				if !grammar.Exists() || grammar.Bool() != pureCodex {
+					t.Fatalf("Pi grammar support = %s for %s", grammar.Raw, tc.name)
+				}
 				capability := entry.Get("apply_patch_tool_type")
 				if !capability.Exists() || capability.String() != tc.want ||
 					tc.want == "" && capability.Type != gjson.Null {

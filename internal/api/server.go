@@ -290,6 +290,7 @@ func effectiveSDKConfig(cfg *config.Config) *config.SDKConfig {
 		return nil
 	}
 	sdkCfg := cfg.SDKConfig
+	sdkCfg.Client.Codex.ExtraUserAgents = slices.Clone(cfg.Client.Codex.ExtraUserAgents)
 	sdkCfg.CodexOptimizeMultiAgentV2 = cfg.Codex.OptimizeMultiAgentV2
 	sdkCfg.CodexOrphanDelegationCompatibility = cfg.Codex.OrphanDelegationCompatibility
 	if cfg.CommercialMode {
@@ -831,6 +832,8 @@ func NewServer(
 				)
 			case quota.TypeGeminiCli:
 				return fetchGeminiQuotaResultContext(ctx, localAPICall, entry.AuthIndex)
+			case quota.TypeGoogleUltra:
+				return fetchGoogleUltraQuotaResultContext(ctx, s.configSnapshot(), authManager, entry.AuthIndex)
 			case quota.TypeAntigravity:
 				return fetchAntigravityQuotaResultContext(
 					ctx, localAPICall, entry.AuthIndex, antigravityQuotaProjectID(authManager, entry.AuthIndex),
@@ -1390,6 +1393,7 @@ func (s *Server) setupRoutes() {
 		{"/anthropic/callback", "anthropic"},
 		{"/codex/callback", "codex"},
 		{"/google/callback", "gemini"},
+		{"/google-ultra/callback", "google-ultra"},
 		{"/iflow/callback", "iflow"},
 		{"/antigravity/callback", "antigravity"},
 		{"/xai/callback", "xai"},
@@ -1755,6 +1759,7 @@ func (s *Server) registerManagementRoutes() {
 		mgmt.GET("/codex-auth-url", s.mgmt.RequestCodexToken)
 		mgmt.GET("/copilot-auth-url", s.mgmt.RequestCopilotToken)
 		mgmt.GET("/gemini-cli-auth-url", s.mgmt.RequestGeminiCLIToken)
+		mgmt.GET("/google-ultra-auth-url", s.mgmt.RequestGoogleUltraToken)
 		mgmt.GET("/antigravity-auth-url", s.mgmt.RequestAntigravityToken)
 		mgmt.GET("/qwen-auth-url", s.mgmt.RequestQwenToken)
 		mgmt.GET("/kimi-auth-url", s.mgmt.RequestKimiToken)
@@ -1820,8 +1825,8 @@ func (s *Server) pluginManagementNoRoute(c *gin.Context) {
 		return
 	}
 	pluginAuthRoute := s.mgmt.HasPluginAuthURL(c.Request.Method, path)
-	pluginManagementRoute := s.pluginHost.HasManagementRoute(c.Request.Method, path)
-	if !pluginAuthRoute && !pluginManagementRoute {
+	pluginManagementRoute := s.pluginHost.ResolveManagementRoute(c.Request.Method, path)
+	if !pluginAuthRoute && pluginManagementRoute == nil {
 		c.AbortWithStatus(http.StatusNotFound)
 		return
 	}
@@ -1853,14 +1858,11 @@ func (s *Server) pluginManagementNoRoute(c *gin.Context) {
 		c.Abort()
 		return
 	}
-	if pluginManagementRoute {
+	if pluginManagementRoute != nil {
 		s.mgmt.AuditMutation(
 			c, "/v0/management/plugins/:route", func() {
-				if s.pluginHost.ServeManagementHTTP(c.Writer, c.Request) {
-					c.Abort()
-					return
-				}
-				c.AbortWithStatus(http.StatusNotFound)
+				pluginManagementRoute(c.Writer, c.Request)
+				c.Abort()
 			},
 		)
 		return
@@ -2652,6 +2654,9 @@ func (s *Server) writeHomeCodexClientModels(c *gin.Context, catalog *modelcatalo
 	}
 	available := make([]map[string]any, 0, len(routes))
 	reasoningUpdates := make(map[string]bool, len(routes))
+	grammar := make(map[string]bool, len(routes))
+	providers := make(map[string][]string, len(routes))
+	version := c.Query("client_version")
 	for _, route := range routes {
 		model := route.Model
 		if id, ok := model["id"].(string); ok {
@@ -2665,6 +2670,10 @@ func (s *Server) writeHomeCodexClientModels(c *gin.Context, catalog *modelcatalo
 				supported = supported && previous
 			}
 			reasoningUpdates[id] = supported
+			if version == "pi" && (len(providers[id]) == 0 || grammar[id]) {
+				grammar[id] = route.Provider == "codex" && codexmodels.HomeGrammarRoute(model, route.CatalogName)
+			}
+			providers[id] = append(providers[id], route.Provider)
 		}
 		available = append(available, model)
 	}
@@ -2676,18 +2685,13 @@ func (s *Server) writeHomeCodexClientModels(c *gin.Context, catalog *modelcatalo
 		nil,
 		catalog.ResponsesWebSearchCapability,
 		optimizeMultiAgentV2,
-		c.Query("client_version"),
-		func(model string) bool {
-			if cfg == nil || !cfg.Client.Codex.EnableApplyPatch || s.handlers.AuthManager == nil {
-				return false
-			}
-			var providers []string
-			for _, route := range routes {
-				if id, _ := route.Model["id"].(string); strings.TrimSpace(id) == model {
-					providers = append(providers, route.Provider)
-				}
-			}
-			return s.handlers.AuthManager.SupportsApplyPatchForProviders(providers)
+		version,
+		codexmodels.ToolCapabilities{
+			HomeGrammar: grammar,
+			ApplyPatch: func(model string) bool {
+				return cfg != nil && cfg.Client.Codex.EnableApplyPatch && s.handlers.AuthManager != nil &&
+					s.handlers.AuthManager.SupportsApplyPatchForProviders(providers[model])
+			},
 		},
 	)
 	codexmodels.ApplyNativeToolSearch(
@@ -3580,6 +3584,9 @@ func (s *Server) updateClients(ctx context.Context, cfg *config.Config, _ uint64
 	}
 	if oldCfg != nil && !reflect.DeepEqual(oldCfg.Antigravity.ConnectionPool, cfg.Antigravity.ConnectionPool) {
 		executor.ResetAntigravityTransports()
+	}
+	if oldCfg != nil && !reflect.DeepEqual(oldCfg.Meta.ConnectionPool, cfg.Meta.ConnectionPool) {
+		executor.ResetMetaTransports()
 	}
 
 	// Update request logger enabled state if it has changed

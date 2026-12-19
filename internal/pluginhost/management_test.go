@@ -5,12 +5,26 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/Pyrokine/CLIProxyAPI/v6/sdk/pluginabi"
 	"github.com/Pyrokine/CLIProxyAPI/v6/sdk/pluginapi"
 )
+
+func (h *Host) serveManagementHTTP(w http.ResponseWriter, r *http.Request) bool {
+	if h == nil || w == nil || r == nil || r.URL == nil {
+		return false
+	}
+	handler := h.ResolveManagementRoute(r.Method, r.URL.Path)
+	if handler == nil {
+		return false
+	}
+	handler(w, r)
+	return true
+}
 
 func TestRegisterManagementRoutesSkipsReservedAndUsesPriority(t *testing.T) {
 	high := &managementPluginDouble{
@@ -67,17 +81,17 @@ func TestRegisterManagementRoutesSkipsReservedAndUsesPriority(t *testing.T) {
 		},
 	)
 
-	if !host.HasManagementRoute(http.MethodGet, "/v0/management/plugins/shared/status") {
-		t.Fatal("HasManagementRoute() = false for registered management route")
+	if host.ResolveManagementRoute(http.MethodGet, "/v0/management/plugins/shared/status") == nil {
+		t.Fatal("registered management route did not resolve")
 	}
-	if host.HasManagementRoute(http.MethodGet, "/v0/management/config") {
-		t.Fatal("HasManagementRoute() = true for reserved management route")
+	if host.ResolveManagementRoute(http.MethodGet, "/v0/management/config") != nil {
+		t.Fatal("reserved management route resolved to a plugin")
 	}
 
 	req := httptest.NewRequest(http.MethodGet, "/v0/management/plugins/shared/status", nil)
 	rec := httptest.NewRecorder()
-	if !host.ServeManagementHTTP(rec, req) {
-		t.Fatal("ServeManagementHTTP() = false, want true")
+	if !host.serveManagementHTTP(rec, req) {
+		t.Fatal("serveManagementHTTP() = false, want true")
 	}
 	if rec.Body.String() != "high" {
 		t.Fatalf("Body = %q, want high", rec.Body.String())
@@ -85,8 +99,8 @@ func TestRegisterManagementRoutesSkipsReservedAndUsesPriority(t *testing.T) {
 
 	req = httptest.NewRequest(http.MethodPost, "/v0/management/plugins/low/run", nil)
 	rec = httptest.NewRecorder()
-	if !host.ServeManagementHTTP(rec, req) {
-		t.Fatal("ServeManagementHTTP() for low route = false, want true")
+	if !host.serveManagementHTTP(rec, req) {
+		t.Fatal("serveManagementHTTP() for low route = false, want true")
 	}
 	if rec.Code != http.StatusAccepted || rec.Body.String() != "low-only" {
 		t.Fatalf("response = %d %q, want 202 low-only", rec.Code, rec.Body.String())
@@ -94,7 +108,7 @@ func TestRegisterManagementRoutesSkipsReservedAndUsesPriority(t *testing.T) {
 
 	req = httptest.NewRequest(http.MethodGet, "/v0/management/config", nil)
 	rec = httptest.NewRecorder()
-	if host.ServeManagementHTTP(rec, req) {
+	if host.serveManagementHTTP(rec, req) {
 		t.Fatal("reserved route was served by plugin")
 	}
 }
@@ -141,8 +155,8 @@ func TestServeManagementPreservesRawJSONForLegacyAndSchemaSix(t *testing.T) {
 				host.RegisterManagementRoutes(context.Background(), nil)
 				recorder := httptest.NewRecorder()
 				request := httptest.NewRequest(http.MethodGet, "/v0/management/plugins/raw-json/config", nil)
-				if !host.ServeManagementHTTP(recorder, request) {
-					t.Fatal("ServeManagementHTTP() = false, want true")
+				if !host.serveManagementHTTP(recorder, request) {
+					t.Fatal("serveManagementHTTP() = false, want true")
 				}
 				if recorder.Body.String() != rawJSON {
 					t.Fatalf("body = %q, want raw %q", recorder.Body.String(), rawJSON)
@@ -207,8 +221,162 @@ func TestRegisterManagementRoutesDropsResultsAfterRuntimeInvalidation(t *testing
 	case <-time.After(time.Second):
 		t.Fatal("management registration did not finish")
 	}
-	if host.HasManagementRoute(http.MethodGet, "/v0/management/plugins/stale/status") {
+	if host.ResolveManagementRoute(http.MethodGet, "/v0/management/plugins/stale/status") != nil {
 		t.Fatal("stale management route was published after runtime invalidation")
+	}
+}
+
+func TestManagementRouteRegistrationAndInvocationStayOnOneGeneration(t *testing.T) {
+	const path = "/v0/management/fixture"
+	var calls, builds atomic.Int32
+	started, release := make(chan struct{}), make(chan struct{})
+	plugin := &managementPluginDouble{
+		register: func(context.Context, pluginapi.ManagementRegistrationRequest) (
+			pluginapi.ManagementRegistrationResponse, error,
+		) {
+			build := builds.Add(1)
+			if build == 1 {
+				close(started)
+				<-release
+			}
+			return pluginapi.ManagementRegistrationResponse{
+				Routes: []pluginapi.ManagementRoute{
+					{
+						Method: "POST", Path: path,
+						Handler: managementHandlerFunc(
+							func(_ context.Context, request pluginapi.ManagementRequest) (
+								pluginapi.ManagementResponse, error,
+							) {
+								calls.Add(1)
+								if request.Headers.Get("Authorization") != "" ||
+									request.Headers.Get("X-Management-Key") != "" {
+									t.Error("management authentication was forwarded to plugin")
+								}
+								return pluginapi.ManagementResponse{Body: []byte(fmt.Sprint(build))}, nil
+							},
+						),
+					},
+				},
+			}, nil
+		},
+	}
+	host := newHostWithRecords(
+		capabilityRecord{
+			id: "fixture", plugin: pluginapi.Plugin{
+				Capabilities: pluginapi.Capabilities{ManagementAPI: plugin},
+			},
+		},
+	)
+	done := make(chan struct{})
+	go func() { defer close(done); host.RegisterManagementRoutes(t.Context(), nil) }()
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("first registration did not start")
+	}
+	host.RegisterManagementRoutes(t.Context(), nil)
+	close(release)
+	<-done
+	saved := host.ResolveManagementRoute("POST", path)
+	if saved == nil {
+		t.Fatal("missing route")
+	}
+	request := httptest.NewRequest("POST", path, nil)
+	request.Header.Set("Authorization", "Bearer fixture")
+	request.Header.Set("X-Management-Key", "fixture")
+	response := httptest.NewRecorder()
+	saved(response, request)
+	if response.Body.String() != "2" {
+		t.Fatal("older registration replaced the newer one")
+	}
+	request = httptest.NewRequest("POST", path, nil)
+	request.Body = &managementBodyReader{
+		Reader: strings.NewReader("fixture"), onRead: func() {
+			host.RegisterManagementRoutes(t.Context(), nil)
+		},
+	}
+	response = httptest.NewRecorder()
+	saved(response, request)
+	if response.Code != http.StatusConflict || calls.Load() != 1 {
+		t.Fatal("route changed during body read")
+	}
+	response = httptest.NewRecorder()
+	saved(response, httptest.NewRequest("POST", path, nil))
+	if response.Code != http.StatusConflict || calls.Load() != 1 {
+		t.Fatal("retired route executed")
+	}
+}
+
+type managementBodyReader struct {
+	*strings.Reader
+	onRead func()
+}
+
+func (r *managementBodyReader) Read(data []byte) (int, error) {
+	if r.onRead != nil {
+		r.onRead()
+		r.onRead = nil
+	}
+	return r.Reader.Read(data)
+}
+func (*managementBodyReader) Close() error { return nil }
+
+func TestManagementRouteRejectsInvalidAndReservedPaths(t *testing.T) {
+	handler := managementHandlerFunc(
+		func(context.Context, pluginapi.ManagementRequest) (
+			pluginapi.ManagementResponse, error,
+		) {
+			return pluginapi.ManagementResponse{}, nil
+		},
+	)
+	for _, path := range []string{"/a/./b", "/a//b", "/a/../b", "/a%2Fb", "/a?x", "/a#y", "/a\\b", "/a\x00b"} {
+		if _, _, ok := normalizeManagementRoute(pluginapi.ManagementRoute{Path: path, Handler: handler}); ok {
+			t.Fatalf("accepted path: %q", path)
+		}
+	}
+	reserved := map[string]struct{}{"POST /v0/management/plugins/:id/run": {}, "GET /v0/management/files/*rest": {}}
+	if !managementRouteReserved(reserved, "POST", "/v0/management/plugins/x/run") ||
+		!managementRouteReserved(reserved, "GET", "/v0/management/files/a/b") ||
+		managementRouteReserved(reserved, "GET", "/v0/management/plugins/x/run") ||
+		managementRouteReserved(reserved, "POST", "/v0/management/plugins/x/run/child") {
+		t.Fatal("reserved method or path matched incorrectly")
+	}
+}
+
+func TestRetiredManagementHandlerPanicLeavesReplacementActive(t *testing.T) {
+	host := New()
+	plugin := &managementPluginDouble{}
+	register := func(handler managementHandlerFunc) {
+		plugin.routes = []pluginapi.ManagementRoute{{Method: "GET", Path: "/status", Handler: handler}}
+		host.snapshot.Store(
+			&Snapshot{
+				enabled: true, records: []capabilityRecord{
+					{
+						id:     "fixture",
+						plugin: pluginapi.Plugin{Capabilities: pluginapi.Capabilities{ManagementAPI: plugin}},
+					},
+				},
+			},
+		)
+		host.RegisterManagementRoutes(t.Context(), nil)
+	}
+	register(
+		func(context.Context, pluginapi.ManagementRequest) (pluginapi.ManagementResponse, error) {
+			host.InvalidateRuntime()
+			register(
+				func(context.Context, pluginapi.ManagementRequest) (pluginapi.ManagementResponse, error) {
+					return pluginapi.ManagementResponse{Body: []byte("active")}, nil
+				},
+			)
+			panic("retired")
+		},
+	)
+	for _, status := range []int{http.StatusBadGateway, http.StatusOK} {
+		response := httptest.NewRecorder()
+		req := httptest.NewRequest("GET", "/v0/management/status", nil)
+		if !host.serveManagementHTTP(response, req) || response.Code != status || host.isPluginFused("fixture") {
+			t.Fatalf("retired panic affected replacement: %d", response.Code)
+		}
 	}
 }
 
@@ -242,8 +410,8 @@ func TestManagementHandlerPanicFusesPlugin(t *testing.T) {
 
 	req := httptest.NewRequest(http.MethodGet, "/v0/management/plugins/panic", nil)
 	rec := httptest.NewRecorder()
-	if !host.ServeManagementHTTP(rec, req) {
-		t.Fatal("ServeManagementHTTP() = false, want true")
+	if !host.serveManagementHTTP(rec, req) {
+		t.Fatal("serveManagementHTTP() = false, want true")
 	}
 	if rec.Code != http.StatusBadGateway {
 		t.Fatalf("status = %d, want 502", rec.Code)
@@ -355,7 +523,7 @@ func TestLegacyGETManagementMenuRegistersAsResource(t *testing.T) {
 
 	managementReq := httptest.NewRequest(http.MethodGet, "/v0/management/plugins/legacy/status", nil)
 	managementRec := httptest.NewRecorder()
-	if host.ServeManagementHTTP(managementRec, managementReq) {
+	if host.serveManagementHTTP(managementRec, managementReq) {
 		t.Fatal("legacy menu route was served as Management API route")
 	}
 

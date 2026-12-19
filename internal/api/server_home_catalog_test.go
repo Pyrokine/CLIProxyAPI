@@ -293,6 +293,49 @@ type homePatchExecutor struct {
 func (e *homePatchExecutor) Identifier() string       { return e.provider }
 func (e *homePatchExecutor) SupportsApplyPatch() bool { return e.supported }
 
+func TestHomeCodexGrammarUsesExactTextRoutes(t *testing.T) {
+	catalog, err := modelcatalog.DecodeHomeCatalog(
+		[]byte(`{
+		"codex": [
+			{"id":"team/gpt-6-sol"}, {"id":"gpt-6-sol"}, {"id":"gpt-6-luna"},
+			{"id":"gpt-6-astra","catalog_name":"gpt-image-2"},
+			{"id":"gpt-5.5","input_modalities":["image"]}, {"id":"unknown-text-model"}
+		],
+		"codex-plus": [{"id":"gpt-6-luna","output_modalities":["audio"]}],
+		"claude": [{"id":"gpt-6-sol"}]
+	}`),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reg := registry.GetGlobalRegistry()
+	const local = "local-grammar-shadow"
+	reg.RegisterClient(
+		local, "codex", []*registry.ModelInfo{
+			{ID: "team/gpt-6-sol", Type: registry.OpenAIImageModelType, SupportedOutputModalities: []string{"image"}},
+			{ID: "unknown-text-model", Type: registry.OpenAIImageModelType, OwnedBy: "cognition", DisplayName: "Local"},
+		},
+	)
+	t.Cleanup(func() { reg.UnregisterClient(local) })
+	server := newTestServer(t)
+	server.handlers.SetPluginHost(&homeCatalogInterceptorHost{})
+	for _, version := range []string{"pi", "cpa"} {
+		models := writeHomeCatalogResponse(t, server, catalog, version)
+		for _, id := range []string{
+			"team/gpt-6-sol", "gpt-6-sol", "gpt-6-luna", "gpt-6-astra", "gpt-5.5", "unknown-text-model",
+		} {
+			entry := uniqueHomeCodexModel(t, models, id)
+			if id == "unknown-text-model" && (entry["display_name"] != id || entry["visibility"] != "list") {
+				t.Errorf("%s inherited local metadata: %v, %v", version, entry["display_name"], entry["visibility"])
+			}
+			got, present := entry["supports_openai_grammar_tools"]
+			if present != (version == "pi") || present && got != (id == "team/gpt-6-sol") {
+				t.Errorf("%s %s grammar = %v (present=%v)", version, id, got, present)
+			}
+		}
+	}
+}
+
 func TestHomeCodexApplyPatchUsesCatalogRoutesAndCurrentConfig(t *testing.T) {
 	for _, tc := range []struct {
 		name    string

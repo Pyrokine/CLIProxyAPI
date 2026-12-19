@@ -51,7 +51,12 @@ func TestCodexClientApplyPatchCapabilityCoversCatalogPaths(t *testing.T) {
 			payload := BuildResponseForClientWithCPACapabilities(
 				[]map[string]any{{"id": id, "input_modalities": []string{"text"}}},
 				func(string) []string { return []string{"fixture-provider"} },
-				nil, false, "cpa", func(model string) bool { return enabled && model == id },
+				nil, false, "cpa", ToolCapabilities{
+					ApplyPatch: func(model string) bool {
+						return enabled &&
+							model == id
+					},
+				},
 			)
 			entries, ok := payload["models"].([]map[string]any)
 			if !ok || len(entries) != 1 {

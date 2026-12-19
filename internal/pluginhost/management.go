@@ -8,6 +8,8 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/Pyrokine/CLIProxyAPI/v6/sdk/pluginapi"
 	log "github.com/sirupsen/logrus"
@@ -21,11 +23,14 @@ const (
 )
 
 type managementRouteRecord struct {
-	pluginID string
-	route    pluginapi.ManagementRoute
+	registration uint64
+	owner        *pluginOperationLease
+	pluginID     string
+	route        pluginapi.ManagementRoute
 }
 
 type resourceRouteRecord struct {
+	owner    *pluginOperationLease
 	pluginID string
 	route    pluginapi.ResourceRoute
 }
@@ -36,6 +41,10 @@ func (h *Host) RegisterManagementRoutes(ctx context.Context, reserved map[string
 		return
 	}
 
+	h.mu.Lock()
+	h.managementRebuildSeq++
+	registration := h.managementRebuildSeq
+	h.mu.Unlock()
 	token := h.capturePublicationToken()
 	nextRoutes := make(map[string]managementRouteRecord)
 	nextResources := make(map[string]resourceRouteRecord)
@@ -44,7 +53,15 @@ func (h *Host) RegisterManagementRoutes(ctx context.Context, reserved map[string
 		if plugin == nil || h.isPluginFused(record.id) {
 			continue
 		}
-		resp, errRegister := h.callManagementRegistrar(ctx, record, plugin)
+		h.mu.Lock()
+		if h.managementRebuildSeq != registration || h.Snapshot() != token.snapshot ||
+			h.applyGeneration != token.applyGeneration {
+			h.mu.Unlock()
+			return
+		}
+		owner := h.pluginOperationLeaseLocked(record.id)
+		h.mu.Unlock()
+		resp, errRegister := h.callManagementRegistrar(ctx, record, plugin, owner)
 		if errRegister != nil {
 			log.Warnf("pluginhost: management registrar %s failed: %v", record.id, errRegister)
 			continue
@@ -59,13 +76,13 @@ func (h *Host) RegisterManagementRoutes(ctx context.Context, reserved map[string
 				continue
 			}
 			if routeDeclaresLegacyMenuResource(method, item) {
-				if !registerResourceRoute(nextResources, record.id, resourceRouteFromManagementRoute(item)) {
+				if !registerResourceRoute(nextResources, record.id, owner, resourceRouteFromManagementRoute(item)) {
 					log.Warnf("pluginhost: plugin %s declared invalid resource route %s", record.id, item.Path)
 				}
 				continue
 			}
 			key := managementRouteKey(method, path)
-			if _, exists := reserved[key]; exists {
+			if managementRouteReserved(reserved, method, path) {
 				log.Warnf(
 					"pluginhost: plugin %s management route %s conflicts with an existing route and was skipped",
 					record.id, key,
@@ -82,13 +99,14 @@ func (h *Host) RegisterManagementRoutes(ctx context.Context, reserved map[string
 			item.Method = method
 			item.Path = path
 			nextRoutes[key] = managementRouteRecord{
+				registration: registration, owner: owner,
 				pluginID: record.id,
 				route:    item,
 			}
 		}
 
 		for _, item := range resp.Resources {
-			if !registerResourceRoute(nextResources, record.id, item) {
+			if !registerResourceRoute(nextResources, record.id, owner, item) {
 				log.Warnf("pluginhost: plugin %s declared invalid resource route %s", record.id, item.Path)
 			}
 		}
@@ -96,7 +114,7 @@ func (h *Host) RegisterManagementRoutes(ctx context.Context, reserved map[string
 
 	h.publicationMu.Lock()
 	h.mu.Lock()
-	if !h.publicationTokenCurrentLocked(token) {
+	if h.managementRebuildSeq != registration || !h.publicationTokenCurrentLocked(token) {
 		h.mu.Unlock()
 		h.publicationMu.Unlock()
 		return
@@ -111,13 +129,14 @@ func (h *Host) callManagementRegistrar(
 	ctx context.Context,
 	record capabilityRecord,
 	plugin pluginapi.ManagementAPI,
+	owner *pluginOperationLease,
 ) (resp pluginapi.ManagementRegistrationResponse, err error) {
 	if h == nil || plugin == nil || h.isPluginFused(record.id) {
 		return pluginapi.ManagementRegistrationResponse{}, nil
 	}
 	defer func() {
 		if recovered := recover(); recovered != nil {
-			h.fusePlugin(record.id, "ManagementAPI.RegisterManagement", recovered)
+			h.fuseCurrentPlugin(record.id, "ManagementAPI.RegisterManagement", recovered, owner)
 			resp = pluginapi.ManagementRegistrationResponse{}
 			err = fmt.Errorf("management registrar panic: %v", recovered)
 		}
@@ -129,6 +148,34 @@ func (h *Host) callManagementRegistrar(
 			ResourceBasePath: resourcePluginBasePath + "/" + record.id,
 		},
 	)
+}
+
+func managementRouteReserved(reserved map[string]struct{}, method, path string) bool {
+	if _, ok := reserved[managementRouteKey(method, path)]; ok {
+		return true
+	}
+	for key := range reserved {
+		verb, pattern, ok := strings.Cut(key, " ")
+		if !ok || verb != method || !strings.ContainsAny(pattern, ":*") {
+			continue
+		}
+		remaining := path
+		for pattern != "" && remaining != "" {
+			part, rest, _ := strings.Cut(strings.TrimPrefix(pattern, "/"), "/")
+			value, restValue, _ := strings.Cut(strings.TrimPrefix(remaining, "/"), "/")
+			if strings.HasPrefix(part, "*") {
+				return true
+			}
+			if part != value && !strings.HasPrefix(part, ":") {
+				break
+			}
+			pattern, remaining = rest, restValue
+		}
+		if pattern == "" && remaining == "" {
+			return true
+		}
+	}
+	return false
 }
 
 func normalizeManagementRoute(item pluginapi.ManagementRoute) (string, string, bool) {
@@ -154,17 +201,12 @@ func normalizeManagementRoute(item pluginapi.ManagementRoute) (string, string, b
 		path = strings.TrimPrefix(path, managementBasePath)
 	}
 	path = strings.TrimRight(path, "/")
-	if path == "" {
+	if path == "" || !utf8.ValidString(path) || strings.ContainsAny(path, `:*%\;?#`) ||
+		strings.Contains(path, "..") || strings.Contains(path, "//") || strings.Contains(path+"/", "/./") ||
+		strings.ContainsFunc(path, unicode.IsSpace) || strings.ContainsFunc(path, unicode.IsControl) {
 		return "", "", false
 	}
-	fullPath := managementBasePath + path
-	if !strings.HasPrefix(fullPath, managementBasePath+"/") {
-		return "", "", false
-	}
-	if strings.ContainsAny(fullPath, " \t\r\n") || strings.Contains(fullPath, ":") || strings.Contains(fullPath, "*") {
-		return "", "", false
-	}
-	return method, fullPath, true
+	return method, managementBasePath + path, true
 }
 
 func routeDeclaresLegacyMenuResource(method string, item pluginapi.ManagementRoute) bool {
@@ -180,7 +222,9 @@ func resourceRouteFromManagementRoute(item pluginapi.ManagementRoute) pluginapi.
 	}
 }
 
-func registerResourceRoute(routes map[string]resourceRouteRecord, pluginID string, item pluginapi.ResourceRoute) bool {
+func registerResourceRoute(
+	routes map[string]resourceRouteRecord, pluginID string, owner *pluginOperationLease, item pluginapi.ResourceRoute,
+) bool {
 	path, okRoute := normalizeResourceRoute(pluginID, item)
 	if !okRoute {
 		return false
@@ -195,6 +239,7 @@ func registerResourceRoute(routes map[string]resourceRouteRecord, pluginID strin
 	}
 	item.Path = path
 	routes[key] = resourceRouteRecord{
+		owner:    owner,
 		pluginID: pluginID,
 		route:    item,
 	}
@@ -245,16 +290,26 @@ func managementRouteKey(method, path string) string {
 	return strings.ToUpper(strings.TrimSpace(method)) + " " + strings.TrimSpace(path)
 }
 
-// HasManagementRoute reports whether a plugin owns the exact Management API route.
-func (h *Host) HasManagementRoute(method, path string) bool {
+// ResolveManagementRoute pins the selected handler across authentication and request-body reads.
+func (h *Host) ResolveManagementRoute(method, path string) http.HandlerFunc {
 	if h == nil {
-		return false
+		return nil
 	}
 	key := managementRouteKey(method, path)
 	h.mu.Lock()
-	record, okRoute := h.managementRoutes[key]
+	record, ok := h.managementRoutes[key]
+	_, fused := h.fused[record.pluginID]
 	h.mu.Unlock()
-	return okRoute && record.route.Handler != nil && !h.isPluginFused(record.pluginID)
+	if !ok || fused || record.route.Handler == nil {
+		return nil
+	}
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != method || r.URL.Path != path {
+			http.NotFound(w, r)
+			return
+		}
+		h.serveManagementRoute(w, r, key, record)
+	}
 }
 
 // HasResourceRoute reports whether a plugin owns the exact browser resource route.
@@ -269,19 +324,7 @@ func (h *Host) HasResourceRoute(method, path string) bool {
 	return okRoute && record.route.Handler != nil && !h.isPluginFused(record.pluginID)
 }
 
-// ServeManagementHTTP dispatches an authenticated Management API request to a plugin route.
-func (h *Host) ServeManagementHTTP(w http.ResponseWriter, r *http.Request) bool {
-	if h == nil || w == nil || r == nil || r.URL == nil {
-		return false
-	}
-	key := managementRouteKey(r.Method, r.URL.Path)
-	h.mu.Lock()
-	record, okRoute := h.managementRoutes[key]
-	h.mu.Unlock()
-	if !okRoute || record.route.Handler == nil || h.isPluginFused(record.pluginID) {
-		return false
-	}
-
+func (h *Host) serveManagementRoute(w http.ResponseWriter, r *http.Request, key string, record managementRouteRecord) {
 	var body []byte
 	if r.Body != nil {
 		bounded := http.MaxBytesReader(w, r.Body, maxPluginRequestBodyBytes)
@@ -298,16 +341,26 @@ func (h *Host) ServeManagementHTTP(w http.ResponseWriter, r *http.Request) bool 
 			} else {
 				http.Error(w, "failed to read plugin management request body", http.StatusBadRequest)
 			}
-			return true
+			return
 		}
 	}
 	r.Body = io.NopCloser(bytes.NewReader(body))
 
+	h.mu.Lock()
+	current, ok := h.managementRoutes[key]
+	_, fused := h.fused[record.pluginID]
+	valid := ok && !fused && current.registration == record.registration &&
+		h.pluginOperationTokenCurrent(pluginOperationToken{pluginID: record.pluginID, lease: record.owner})
+	h.mu.Unlock()
+	if !valid {
+		http.Error(w, "plugin management route changed", http.StatusConflict)
+		return
+	}
 	resp, errHandle := h.callManagementHandler(
 		r.Context(), record, pluginapi.ManagementRequest{
 			Method:  r.Method,
 			Path:    r.URL.Path,
-			Headers: cloneHeader(r.Header),
+			Headers: resourceRequestHeaders(r.Header),
 			Query:   cloneValues(r.URL.Query()),
 			Body:    bytes.Clone(body),
 		},
@@ -315,7 +368,7 @@ func (h *Host) ServeManagementHTTP(w http.ResponseWriter, r *http.Request) bool 
 	if errHandle != nil {
 		log.Warnf("pluginhost: management handler %s failed: %v", record.pluginID, errHandle)
 		http.Error(w, "plugin management handler failed", http.StatusBadGateway)
-		return true
+		return
 	}
 
 	for keyHeader, values := range resp.Headers {
@@ -331,7 +384,6 @@ func (h *Host) ServeManagementHTTP(w http.ResponseWriter, r *http.Request) bool 
 	if _, errWrite := w.Write(resp.Body); errWrite != nil {
 		log.Warnf("pluginhost: failed to write plugin management response: %v", errWrite)
 	}
-	return true
 }
 
 func resourceRequestHeaders(headers http.Header) http.Header {
@@ -424,11 +476,11 @@ func (h *Host) callManagementHandler(
 	req pluginapi.ManagementRequest,
 ) (resp pluginapi.ManagementResponse, err error) {
 	if h == nil || record.route.Handler == nil || h.isPluginFused(record.pluginID) {
-		return pluginapi.ManagementResponse{}, nil
+		return pluginapi.ManagementResponse{}, errors.New("plugin route is no longer active")
 	}
 	defer func() {
 		if recovered := recover(); recovered != nil {
-			h.fusePlugin(record.pluginID, "ManagementHandler.HandleManagement", recovered)
+			h.fuseCurrentPlugin(record.pluginID, "ManagementHandler.HandleManagement", recovered, record.owner)
 			resp = pluginapi.ManagementResponse{}
 			err = fmt.Errorf("management handler panic: %v", recovered)
 		}
@@ -442,11 +494,11 @@ func (h *Host) callResourceHandler(
 	req pluginapi.ManagementRequest,
 ) (resp pluginapi.ManagementResponse, err error) {
 	if h == nil || record.route.Handler == nil || h.isPluginFused(record.pluginID) {
-		return pluginapi.ManagementResponse{}, nil
+		return pluginapi.ManagementResponse{}, errors.New("plugin route is no longer active")
 	}
 	defer func() {
 		if recovered := recover(); recovered != nil {
-			h.fusePlugin(record.pluginID, "ResourceHandler.HandleManagement", recovered)
+			h.fuseCurrentPlugin(record.pluginID, "ResourceHandler.HandleManagement", recovered, record.owner)
 			resp = pluginapi.ManagementResponse{}
 			err = fmt.Errorf("resource handler panic: %v", recovered)
 		}

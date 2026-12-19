@@ -195,7 +195,9 @@ func TestCodexClientModelsHidesSpeechModels(t *testing.T) {
 	for _, modelID := range append(modelIDs, "grok-4") {
 		input = append(input, map[string]any{"id": modelID, "supportedInputModalities": []string{"text"}})
 	}
-	response := BuildResponseForClientWithCPACapabilities(input, nil, nil, false, "", func(string) bool { return true })
+	response := BuildResponseForClientWithCPACapabilities(
+		input, nil, nil, false, "", ToolCapabilities{ApplyPatch: func(string) bool { return true }},
+	)
 	models, ok := response["models"].([]map[string]any)
 	if !ok || len(models) != len(input) {
 		t.Fatalf("models = %#v, want %d models", response["models"], len(input))

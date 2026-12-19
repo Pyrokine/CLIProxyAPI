@@ -116,8 +116,8 @@ func TestCodexClientModelsResponse_InputModalitiesFromRegistry(t *testing.T) {
 		t.Fatal("expected codex entry for mixed-modalities model")
 	}
 	mixedModalities, ok := mixedEntry["input_modalities"].([]any)
-	if !ok || len(mixedModalities) != 2 {
-		t.Fatalf("mixed input_modalities = %#v, want [text image]", mixedEntry["input_modalities"])
+	if !ok || len(mixedModalities) != 3 || mixedModalities[2] != "audio" {
+		t.Fatalf("mixed input_modalities = %#v, want [text image audio]", mixedEntry["input_modalities"])
 	}
 	if got, _ := mixedModalities[0].(string); got != "text" {
 		t.Fatalf("mixed input_modalities[0] = %q, want text", got)
@@ -400,12 +400,12 @@ func TestApplyCodexClientModelMetadataPreservesMultiAgentVersionWhenDisabled(t *
 	entry := map[string]any{"multi_agent_version": "v1"}
 	model := map[string]any{"id": "custom-model"}
 
-	applyCodexClientModelMetadata(entry, "custom-model", model, false, "")
+	applyCodexClientModelMetadata(entry, "custom-model", model, nil, nil, false, "")
 	if got := entry["multi_agent_version"]; got != "v1" {
 		t.Fatalf("disabled multi_agent_version = %#v, want preserved v1", got)
 	}
 
-	applyCodexClientModelMetadata(entry, "custom-model", model, true, "")
+	applyCodexClientModelMetadata(entry, "custom-model", model, nil, nil, true, "")
 	if got := entry["multi_agent_version"]; got != "v2" {
 		t.Fatalf("enabled multi_agent_version = %#v, want v2", got)
 	}
@@ -1307,8 +1307,8 @@ func TestCodexClientModelsResponse_AudioOnlyModalitiesDoesNotRestoreTemplate(t *
 
 	entry := models[0]
 	mods, okMods := entry["input_modalities"].([]any)
-	if !okMods || len(mods) != 0 {
-		t.Fatalf("audio-only input_modalities = %#v, want empty array []", entry["input_modalities"])
+	if !okMods || len(mods) != 1 || mods[0] != "audio" {
+		t.Fatalf("audio-only input_modalities = %#v, want [audio]", entry["input_modalities"])
 	}
 	if got, _ := entry["supports_image_detail_original"].(bool); got {
 		t.Errorf("supports_image_detail_original must be absent/false for audio-only model")

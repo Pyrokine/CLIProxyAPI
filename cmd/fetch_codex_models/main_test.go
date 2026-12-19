@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"slices"
 	"strings"
 	"testing"
 
@@ -129,7 +130,8 @@ func TestFetchModelsPreservesUpstreamModelIdentity(t *testing.T) {
 		`"supported_in_api":true,"service_tiers":[{"id":"priority"}],"tool_mode":"code_mode_only",` +
 		`"use_responses_lite":true,"supports_reasoning_effort_updates":true,"future_limit":9007199254740993` +
 		required + `}`
-	const hidden = `,{"slug":"gpt-5.5","visibility":"hide","display_name":"Original title"` + required + `}`
+	const hidden = `,{"slug":"gpt-5.5","visibility":"hide","display_name":"Original title",` +
+		`"input_modalities":["text","image","audio"]` + required + `}`
 	for _, baseline := range []string{"", hidden} {
 		fixture := `{"models":[` + reported + baseline + `],"unknown":{"enabled":true}}`
 		client := &http.Client{
@@ -159,6 +161,24 @@ func TestFetchModelsPreservesUpstreamModelIdentity(t *testing.T) {
 	public, ok := clientmodels.BuildResponse(available, nil, false)["models"].([]map[string]any)
 	if !ok || len(public) != 1 || public[0]["slug"] != localID {
 		t.Fatalf("public catalog did not preserve model availability: %v", public)
+	}
+}
+
+func TestServedCodexBaselineUsesItsOwnInputModalities(t *testing.T) {
+	const baseline = registry.CodexClientDefaultTemplateSlug
+	available := []map[string]any{{"id": baseline}}
+	models, ok := clientmodels.BuildResponse(available, nil, false)["models"].([]map[string]any)
+	if !ok || len(models) != 1 || models[0]["slug"] != baseline || models[0]["display_name"] != "GPT-5.5" {
+		t.Fatal("the served baseline changed identity")
+	}
+	modalities, ok := models[0]["input_modalities"].([]any)
+	if !ok || !slices.Equal(modalities, []any{"text", "image"}) {
+		t.Fatalf("baseline modalities = %v", modalities)
+	}
+	available[0]["supportedInputModalities"] = []string{"text"}
+	models = clientmodels.BuildResponse(available, nil, false)["models"].([]map[string]any)
+	if _, found := models[0]["supports_image_detail_original"]; found {
+		t.Fatal("text-only baseline advertised image detail")
 	}
 }
 

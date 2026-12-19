@@ -28,12 +28,16 @@ func codexClientModelsResponseWithCPACapabilities(
 	clientVersion string,
 	applyPatchCapabilityForModel ...codexmodels.ApplyPatchCapabilityForModelFunc,
 ) map[string]any {
+	var tools codexmodels.ToolCapabilities
+	if len(applyPatchCapabilityForModel) != 0 {
+		tools.ApplyPatch = applyPatchCapabilityForModel[0]
+	}
 	return codexmodels.BuildResponseForClientWithCPACapabilities(
 		models,
 		providersForModel,
 		webSearchCapabilityForModel,
 		optimizeMultiAgentV2,
 		clientVersion,
-		applyPatchCapabilityForModel...,
+		tools,
 	)
 }
