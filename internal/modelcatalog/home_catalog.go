@@ -17,6 +17,7 @@ import (
 type HomeModelRoute struct {
 	Section            string
 	Provider           string
+	CatalogName        string
 	Model              map[string]any
 	NativeCapabilities *registry.NativeCapabilities
 }
@@ -242,6 +243,7 @@ func buildHomeModelRoute(section, provider string, rawModel map[string]any) (Hom
 	return HomeModelRoute{
 		Section:            strings.TrimSpace(section),
 		Provider:           provider,
+		CatalogName:        catalogID,
 		Model:              model,
 		NativeCapabilities: nativeCapabilities,
 	}, true, nil
@@ -346,6 +348,7 @@ func cloneHomeModelRoute(route HomeModelRoute) HomeModelRoute {
 	return HomeModelRoute{
 		Section:            route.Section,
 		Provider:           route.Provider,
+		CatalogName:        route.CatalogName,
 		Model:              cloneHomeModelMap(route.Model),
 		NativeCapabilities: cloneHomeNativeCapabilities(route.NativeCapabilities),
 	}
@@ -387,6 +390,7 @@ func cloneHomeThinkingSupport(thinking *registry.ThinkingSupport) *registry.Thin
 	}
 	cloned := *thinking
 	cloned.Levels = append([]string(nil), thinking.Levels...)
+	cloned.Modes = append([]string(nil), thinking.Modes...)
 	return &cloned
 }
 

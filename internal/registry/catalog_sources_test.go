@@ -61,7 +61,10 @@ func TestCatalogRefreshGateRejectsCancelledWaitAndAllowsNextRequest(t *testing.T
 func TestCatalogSourcesFilesProxySnapshotsAndExplicitFailures(t *testing.T) {
 	original := catalogSourcesSnapshot(t.Context())
 	t.Cleanup(func() { SetCatalogSources(original) })
-	general := []byte(`{"claude":[{"id":"synthetic-catalog-model","object":"model","owned_by":"anthropic","context_length":4096,"max_completion_tokens":1024}]}`)
+	general := []byte(
+		`{"claude":[{"id":"synthetic-catalog-model","object":"model","owned_by":"anthropic",` +
+			`"context_length":4096,"max_completion_tokens":1024}]}`,
+	)
 	codex := testCodexClientCatalog(t, testCodexClientModel("synthetic-catalog-model", 1))
 	devin := []byte(`{"devin":[{"id":"synthetic-catalog-model","context_length":4096,"max_completion_tokens":1024}]}`)
 	dir := t.TempDir()
@@ -78,10 +81,12 @@ func TestCatalogSourcesFilesProxySnapshotsAndExplicitFailures(t *testing.T) {
 	if data, source, _ := fetchModelsFromRemote(t.Context(), getModels()); data == nil || source != sources.Models {
 		t.Fatalf("general file source = %s", source)
 	}
-	if data, source, _ := fetchCodexClientModelsFromRemote(t.Context()); string(data) != string(codex) || source != sources.Codex {
-		t.Fatalf("Codex file source = %s", source)
+	if data, source, err := fetchCodexClientModelsFromRemote(t.Context()); err != nil ||
+		string(data) != string(codex) || source != sources.Codex {
+		t.Fatalf("Codex file source = %s: %v", source, err)
 	}
-	if data, source, err := fetchDevinModelsFromRemote(t.Context()); err != nil || string(data) != string(devin) || source != sources.Devin {
+	if data, source, err := fetchDevinModelsFromRemote(t.Context()); err != nil ||
+		string(data) != string(devin) || source != sources.Devin {
 		t.Fatalf("Devin file source = %s: %v", source, err)
 	}
 	var requests atomic.Int32
@@ -159,7 +164,8 @@ func TestCatalogSourcesFilesProxySnapshotsAndExplicitFailures(t *testing.T) {
 	if data, source, _ := fetchCodexClientModelsFromRemote(t.Context()); data != nil || source != missing.Codex {
 		t.Fatal("explicit Codex source silently changed")
 	}
-	if data, source, err := fetchDevinModelsFromRemote(t.Context()); data != nil || source != missing.Devin || err == nil {
+	if data, source, err := fetchDevinModelsFromRemote(t.Context()); err == nil ||
+		data != nil || source != missing.Devin {
 		t.Fatal("explicit Devin source silently changed")
 	}
 	if len(catalogSourceURLs("", []string{"builtin"})) != 1 || catalogSourceURLs(

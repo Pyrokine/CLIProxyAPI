@@ -73,6 +73,65 @@ func TestGetStaticModelDefinitionsIncludesPluginAndRuntimeChannels(t *testing.T)
 	}
 }
 
+func TestGetStaticModelDefinitionsMergesNativeDiscoveryBeforeExclusions(t *testing.T) {
+	h := &Handler{pluginHost: modelDefinitionsPluginHost{}}
+	reg := registry.GetGlobalRegistry()
+	for _, channel := range []string{"antigravity", "fixture-portal", "fixture-dynamic"} {
+		t.Run(
+			channel, func(t *testing.T) {
+				client := t.Name()
+				base := registry.GetStaticModelDefinitionsByChannel(channel)
+				var routes []*registry.ModelInfo
+				if channel == "fixture-portal" {
+					base = modelDefinitionsPluginHost{}.ModelsForProvider(channel)
+				}
+				if channel == "fixture-dynamic" {
+					routes = []*registry.ModelInfo{{ID: "tenant/alias"}}
+				}
+				candidates := []*registry.ModelInfo{
+					{
+						ID:     "z-native",
+						Config: &registry.ModelConfig{OverrideHeader: map[string]string{"X-Test": "private"}},
+					},
+					{ID: "a-native"}, {ID: "A-NATIVE"},
+				}
+				if len(base) > 0 {
+					candidates = append(candidates, &registry.ModelInfo{ID: base[0].ID, DisplayName: "ignored"})
+				}
+				if _, ok := reg.ReplaceClientModelsWithCandidates(
+					client, channel, reg.ClientRegistrationEpoch(client), routes, candidates,
+				); !ok {
+					t.Fatal("registration failed")
+				}
+				t.Cleanup(func() { reg.UnregisterClient(client) })
+				w := httptest.NewRecorder()
+				c, _ := gin.CreateTestContext(w)
+				c.Params = gin.Params{{Key: "channel", Value: channel}}
+				c.Request = httptest.NewRequest(http.MethodGet, "/v0/management/model-definitions/"+channel, nil)
+				h.GetStaticModelDefinitions(c)
+				var body struct {
+					Channel string               `json:"channel"`
+					Models  []registry.ModelInfo `json:"models"`
+				}
+				if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil || w.Code != http.StatusOK ||
+					body.Channel != channel || len(body.Models) != len(base)+2 {
+					t.Fatalf("status=%d channel=%s count=%d err=%v", w.Code, body.Channel, len(body.Models), err)
+				}
+				for i, original := range base {
+					if body.Models[i].ID != original.ID || body.Models[i].DisplayName != original.DisplayName {
+						t.Fatalf("catalog entry %q was replaced", original.ID)
+					}
+				}
+				extra := body.Models[len(base):]
+				if extra[0].ID != "a-native" || extra[1].ID != "z-native" || extra[1].Config != nil ||
+					reg.ClientSupportsModel(client, "a-native") {
+					t.Fatalf("discovery mixed with runtime models: %+v", extra)
+				}
+			},
+		)
+	}
+}
+
 func TestGetRuntimeModelsReturnsUnfilteredRegistryModels(t *testing.T) {
 	const clientID = "test-runtime-models-client"
 	const modelID = "r600-runtime-visible"

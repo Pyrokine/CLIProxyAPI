@@ -18,7 +18,7 @@ func TestCatalogAvailableModelsReturnDetachedMutableFields(t *testing.T) {
 				ID: "detached-model", SupportedParameters: []string{"temperature"},
 				SupportedGenerationMethods: []string{"generateContent"},
 				SupportedInputModalities:   []string{"text"}, SupportedOutputModalities: []string{"text"},
-				Thinking:           &ThinkingSupport{Min: 1, Levels: []string{"high"}},
+				Thinking:           &ThinkingSupport{Min: 1, Levels: []string{"high"}, Modes: []string{"ultra"}},
 				NativeCapabilities: &NativeCapabilities{WebSearch: &search},
 				Config:             &ModelConfig{OverrideHeader: map[string]string{"X-Model": "original"}},
 			},
@@ -27,6 +27,7 @@ func TestCatalogAvailableModelsReturnDetachedMutableFields(t *testing.T) {
 	openAI := r.GetAvailableModels("openai")[0]
 	openAI["supported_parameters"].([]string)[0] = "mutated"
 	openAI["thinking"].(*ThinkingSupport).Levels[0] = "mutated"
+	openAI["thinking"].(*ThinkingSupport).Modes[0] = "mutated"
 	gemini := r.GetAvailableModels("gemini")[0]
 	for _, key := range []string{
 		"supportedGenerationMethods", "supportedInputModalities", "supportedOutputModalities",
@@ -39,7 +40,7 @@ func TestCatalogAvailableModelsReturnDetachedMutableFields(t *testing.T) {
 	*provider.NativeCapabilities.WebSearch = false
 	model := r.GetModelsForClient("detached")[0]
 	if model.ID != "detached-model" || model.SupportedParameters[0] != "temperature" ||
-		model.Thinking.Levels[0] != "high" ||
+		model.Thinking.Levels[0] != "high" || model.Thinking.Modes[0] != "ultra" ||
 		model.SupportedGenerationMethods[0] != "generateContent" ||
 		model.SupportedInputModalities[0] != "text" ||
 		model.SupportedOutputModalities[0] != "text" ||

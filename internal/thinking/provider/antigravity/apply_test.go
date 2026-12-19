@@ -33,7 +33,8 @@ func TestAntigravityModelAliasesPreserveRemovedThinking(t *testing.T) {
 			model, func(t *testing.T) {
 				for _, maximum := range []int{512, 4096} {
 					body := []byte(`{"request":{"generationConfig":{"maxOutputTokens":` +
-						fmt.Sprint(maximum) + `,"temperature":0.2,"thinkingConfig":{"thinkingBudget":2048,"includeThoughts":true}}}}`)
+						fmt.Sprint(maximum) + `,"temperature":0.2,` +
+						`"thinkingConfig":{"thinkingBudget":2048,"includeThoughts":true}}}}`)
 					info := &registry.ModelInfo{
 						ID: model, MaxCompletionTokens: 8192,
 						Thinking: &registry.ThinkingSupport{Min: 1024, Max: 32768},
@@ -48,7 +49,8 @@ func TestAntigravityModelAliasesPreserveRemovedThinking(t *testing.T) {
 						gjson.GetBytes(out, "request.generationConfig.temperature").Raw != "0.2" {
 						t.Fatalf("maximum=%d, output=%s, err=%v", maximum, out, err)
 					}
-					if maximum == 4096 && (config.Get("thinkingBudget").Int() != 2048 || !config.Get("includeThoughts").Bool()) {
+					if maximum == 4096 &&
+						(config.Get("thinkingBudget").Int() != 2048 || !config.Get("includeThoughts").Bool()) {
 						t.Fatalf("supported budget or summary changed: %s", out)
 					}
 				}
@@ -64,7 +66,8 @@ func TestAntigravityGenerationConfigRequiresObject(t *testing.T) {
 			t.Fatalf("non-object generation config retained: %s", out)
 		}
 	}
-	body := []byte(`{"request":{"generationConfig":{"01":9007199254740993,"responseSchema":{"type":"object"}},"generation_config":{"1":"keep","top_p":0.8}}}`)
+	body := []byte(`{"request":{"generationConfig":{"01":9007199254740993,"responseSchema":{"type":"object"}},` +
+		`"generation_config":{"1":"keep","top_p":0.8}}}`)
 	out := NormalizeRequestGenerationConfig(body)
 	if gjson.GetBytes(out, "request.generationConfig.01").Raw != "9007199254740993" || gjson.GetBytes(
 		out, "request.generationConfig.1",

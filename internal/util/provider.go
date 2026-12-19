@@ -87,16 +87,9 @@ func GetProviderName(modelName string) []string {
 	return providers
 }
 
-// ResolveAutoModel resolves the "auto" model name to an actual available model.
-// It uses an empty handler type to get any available model from the registry.
-//
-// Parameters:
-//   - modelName: The model name to check (should be "auto")
-//
-// Returns:
-//   - string: The resolved model name, or the original if not "auto" or resolution fails
+// ResolveAutoModel keeps registered aliases, including those temporarily on cooldown.
 func ResolveAutoModel(modelName string) string {
-	if modelName != "auto" {
+	if modelName != "auto" || len(GetProviderName(modelName)) != 0 {
 		return modelName
 	}
 

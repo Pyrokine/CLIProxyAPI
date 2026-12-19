@@ -83,6 +83,11 @@ func TestResolveResponsesWebSearchCapability(t *testing.T) {
 			}, want: true, present: true,
 		},
 		{
+			name: "Google Ultra plan has no Responses web search", routes: []NativeCapabilityRoute{
+				{Provider: "google-ultra", NativeCapabilities: testNativeCapabilities(&trueValue)},
+			}, want: false, present: true,
+		},
+		{
 			name: "unsupported provider path", routes: []NativeCapabilityRoute{
 				{
 					Provider: "openai", NativeCapabilities: testNativeCapabilities(&trueValue),

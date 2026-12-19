@@ -46,6 +46,7 @@ type staticModelsJSON struct {
 	Gemini      []*ModelInfo            `json:"gemini"`
 	Vertex      []*ModelInfo            `json:"vertex"`
 	GeminiCLI   []*ModelInfo            `json:"gemini-cli"`
+	GoogleUltra []*ModelInfo            `json:"google-ultra"`
 	AIStudio    []*ModelInfo            `json:"aistudio"`
 	CodexFree   []*ModelInfo            `json:"codex-free"`
 	CodexTeam   []*ModelInfo            `json:"codex-team"`
@@ -61,9 +62,13 @@ type staticModelsJSON struct {
 	Legacy      map[string][]*ModelInfo `json:"legacy,omitempty"`
 }
 
+// Both refresh paths publish plan capabilities and the client manifest under this lock.
 type modelStore struct {
-	mu   sync.RWMutex
-	data *staticModelsJSON
+	mu            sync.RWMutex
+	data          *staticModelsJSON
+	codexData     []byte
+	codexRevision uint64
+	effortUpdates map[string]bool
 }
 
 var modelsCatalogStore = &modelStore{}
@@ -130,6 +135,11 @@ var embeddedModelsCatalog = sync.OnceValue(
 			log.Warnf("registry: failed to parse embedded model catalog: %v", err)
 			return nil
 		}
+		updates, err := validateCodexClientModelsJSON(embeddedCodexClientModelsJSON)
+		if err != nil {
+			log.Warnf("registry: embedded Codex effort updates unavailable: %v", err)
+		}
+		parsed.applyCodexEffortUpdates(updates)
 		return &parsed
 	},
 )
@@ -229,13 +239,9 @@ func tryRefreshModels(ctx context.Context, label string) (string, error) {
 		return url, errFetch
 	}
 
-	// Detect changes before updating store.
-	changed = detectChangedProviders(oldData, parsed)
-
-	// Update store with new data regardless.
-	modelsCatalogStore.mu.Lock()
-	modelsCatalogStore.data = parsed
-	modelsCatalogStore.mu.Unlock()
+	// A concurrent client refresh may have changed the active Codex plans during the fetch.
+	previous := publishModels(parsed)
+	changed = detectChangedProviders(previous, parsed)
 
 	updateCatalogMetaAfterRefresh(ctx, url, "")
 
@@ -330,7 +336,7 @@ func fetchModelsFromRemote(ctx context.Context, current *staticModelsJSON) (*sta
 }
 
 var modelCatalogSectionNames = []string{
-	"claude", "gemini", "vertex", "gemini-cli", "aistudio",
+	"claude", "gemini", "vertex", "gemini-cli", "google-ultra", "aistudio",
 	"codex-free", "codex-team", "codex-plus", "codex-pro",
 	"qwen", "iflow", "kimi", "antigravity", "xai", "devin", "meta",
 }
@@ -356,7 +362,7 @@ func mergeRemoteModelsCatalog(data []byte, current *staticModelsJSON) (*staticMo
 	}
 	sections := map[string]*[]*ModelInfo{
 		"claude": &parsed.Claude, "gemini": &parsed.Gemini, "vertex": &parsed.Vertex,
-		"gemini-cli": &parsed.GeminiCLI, "aistudio": &parsed.AIStudio,
+		"gemini-cli": &parsed.GeminiCLI, "google-ultra": &parsed.GoogleUltra, "aistudio": &parsed.AIStudio,
 		"codex-free": &parsed.CodexFree, "codex-team": &parsed.CodexTeam,
 		"codex-plus": &parsed.CodexPlus, "codex-pro": &parsed.CodexPro,
 		"qwen": &parsed.Qwen, "iflow": &parsed.IFlow, "kimi": &parsed.Kimi,
@@ -419,6 +425,7 @@ func detectChangedProviders(oldData, newData *staticModelsJSON) []string {
 		{"gemini-interactions", oldData.Gemini, newData.Gemini},
 		{"vertex", oldData.Vertex, newData.Vertex},
 		{"gemini-cli", oldData.GeminiCLI, newData.GeminiCLI},
+		{"google-ultra", oldData.GoogleUltra, newData.GoogleUltra},
 		{"aistudio", oldData.AIStudio, newData.AIStudio},
 		{"codex", oldData.CodexFree, newData.CodexFree},
 		{"codex", oldData.CodexTeam, newData.CodexTeam},
@@ -530,10 +537,33 @@ func loadModelsFromBytes(data []byte, source string) error {
 		return fmt.Errorf("%s: validate models catalog: %w", source, err)
 	}
 
-	modelsCatalogStore.mu.Lock()
-	modelsCatalogStore.data = &parsed
-	modelsCatalogStore.mu.Unlock()
+	publishModels(&parsed)
 	return nil
+}
+
+func publishModels(parsed *staticModelsJSON) *staticModelsJSON {
+	// Include active fallback plans in client-driven capability changes and notifications.
+	if defaults := embeddedModelsCatalog(); defaults != nil {
+		if len(parsed.CodexFree) == 0 {
+			parsed.CodexFree = defaults.CodexFree
+		}
+		if len(parsed.CodexTeam) == 0 {
+			parsed.CodexTeam = defaults.CodexTeam
+		}
+		if len(parsed.CodexPlus) == 0 {
+			parsed.CodexPlus = defaults.CodexPlus
+		}
+		if len(parsed.CodexPro) == 0 {
+			parsed.CodexPro = defaults.CodexPro
+		}
+	}
+	store := modelsCatalogStore
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	previous := store.data
+	parsed.applyCodexEffortUpdates(store.effortUpdates)
+	store.data = parsed
+	return previous
 }
 
 func getModels() *staticModelsJSON {
@@ -555,6 +585,7 @@ func validateModelsCatalog(data *staticModelsJSON) error {
 		{name: "gemini", models: data.Gemini},
 		{name: "vertex", models: data.Vertex},
 		{name: "gemini-cli", models: data.GeminiCLI},
+		{name: "google-ultra", models: data.GoogleUltra},
 		{name: "aistudio", models: data.AIStudio},
 		{name: "codex-free", models: data.CodexFree},
 		{name: "codex-team", models: data.CodexTeam},

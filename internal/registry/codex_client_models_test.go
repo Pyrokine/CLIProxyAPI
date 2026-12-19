@@ -4,8 +4,148 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
 )
+
+func TestCodexClientEffortFlagsControlAllPlans(t *testing.T) {
+	preserveLookupTestCatalog(t)
+	original := GetCodexClientModelsJSON()
+	refreshCallbackMu.Lock()
+	previous, pending := refreshCallback, pendingRefreshChanges
+	var notifications []string
+	refreshCallback = func(providers []string) { notifications = append(notifications, providers...) }
+	pendingRefreshChanges = nil
+	refreshCallbackMu.Unlock()
+	t.Cleanup(
+		func() {
+			refreshCallbackMu.Lock()
+			refreshCallback, pendingRefreshChanges = previous, pending
+			refreshCallbackMu.Unlock()
+			if _, err := loadCodexClientModelsFromBytes(original, "restore"); err != nil {
+				t.Error(err)
+			}
+		},
+	)
+	plans := []byte(`{
+		"codex-free":[{"id":"sample","support_configuration_update":true}],
+		"codex-plus":[{"id":"sample","support_configuration_update":false}],
+		"codex-team":[{"id":"sample"}], "codex-pro":[{"id":"sample"}]
+	}`)
+	if err := loadModelsFromBytes(plans, "plans"); err != nil {
+		t.Fatal(err)
+	}
+	if getModels().CodexFree[0].SupportConfigurationUpdate {
+		t.Fatal("a legacy plan flag enabled updates without a client template")
+	}
+	file := filepath.Join(t.TempDir(), "client.json")
+	ctx := context.WithValue(t.Context(), catalogSourcesKey{}, CatalogSources{Codex: file})
+	for i, test := range []struct {
+		slug string
+		flag *bool
+		want bool
+	}{
+		{"sample", new(true), true}, {"sample", new(true), true}, {"sample", new(false), false},
+		{"sample", new(true), true}, {"sample", nil, false}, {"SAMPLE", new(true), false},
+		{"prefix/sample", new(true), false}, {"sample(high)", new(true), false},
+	} {
+		model := testCodexClientModel(test.slug, i)
+		if test.flag != nil {
+			model["supports_reasoning_effort_updates"] = *test.flag
+		}
+		if err := os.WriteFile(file, testCodexClientCatalog(t, model), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		before, rev := getModels(), GetCodexClientModelsRevision()
+		wasEnabled := before.CodexFree[0].SupportConfigurationUpdate
+		notifications = nil
+		if _, err := tryRefreshCodexClientModels(ctx, "synthetic client"); err != nil {
+			t.Fatal(err)
+		}
+		if GetCodexClientModelsRevision() != rev+1 || before.CodexFree[0].SupportConfigurationUpdate != wasEnabled {
+			t.Fatal("client refresh lost a revision or changed the old snapshot")
+		}
+		var wantNotifications []string
+		if wasEnabled != test.want {
+			wantNotifications = []string{"codex"}
+		}
+		if !slices.Equal(notifications, wantNotifications) {
+			t.Fatalf("refresh %d notified %v, want %v", i, notifications, wantNotifications)
+		}
+		if err := loadModelsFromBytes(plans, "reloaded plans"); err != nil {
+			t.Fatal(err)
+		}
+		for _, plan := range []string{"free", "plus", "team", "pro"} {
+			info := findModelByID(GetCodexModelsForPlan(plan, false), "sample")
+			if info == nil || info.SupportConfigurationUpdate != test.want {
+				t.Fatalf("refresh %d, %s plan: %+v", i, plan, info)
+			}
+		}
+	}
+}
+
+func TestCodexPlanFallbackUsesActiveClientWhileDefaultsStayVersioned(t *testing.T) {
+	preserveLookupTestCatalog(t)
+	original := GetCodexClientModelsJSON()
+	t.Cleanup(
+		func() {
+			if _, err := loadCodexClientModelsFromBytes(original, "restore"); err != nil {
+				t.Error(err)
+			}
+		},
+	)
+	if err := loadModelsFromBytes([]byte(`{"gemini":[{"id":"other"}]}`), "partial"); err != nil {
+		t.Fatal(err)
+	}
+	const id = "gpt-6.3-astra"
+	if active := LookupStaticModelInfoByChannel(id, "codex"); active == nil || !active.SupportConfigurationUpdate {
+		t.Fatal("the release client did not enable the fallback plan")
+	}
+	inFlight, err := mergeRemoteModelsCatalog([]byte(`{"gemini":[{"id":"updated"}]}`), getModels())
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := testCodexClientCatalog(t, testCodexClientModel(id, 1))
+	if changed, err := loadCodexClientModelsFromBytes(client, "missing flag"); err != nil || !changed {
+		t.Fatalf("fallback plan change = %v, err=%v", changed, err)
+	}
+	previous := publishModels(inFlight)
+	if slices.Contains(detectChangedProviders(previous, inFlight), "codex") {
+		t.Fatal("an in-flight general refresh overwrote the latest client capability")
+	}
+	active := LookupStaticModelInfoByChannel(id, "codex")
+	defaults := findModelByID(GetEmbeddedStaticModelDefinitionsByChannel("codex"), id)
+	if active == nil || active.SupportConfigurationUpdate || defaults == nil || !defaults.SupportConfigurationUpdate {
+		t.Fatal("a client refresh mixed the active and embedded catalogs")
+	}
+}
+
+func TestInvalidCodexClientEffortKeepsPriorCatalog(t *testing.T) {
+	const id = "gpt-6.3-astra"
+	const field = "supports_reasoning_effort_updates"
+	before, rev := GetCodexClientModelsSnapshot()
+	for _, bad := range []any{nil, "true", 1, []string{}, map[string]bool{}} {
+		model := testCodexClientModel(id, 1)
+		model[field] = bad
+		_, err := loadCodexClientModelsFromBytes(testCodexClientCatalog(t, model), "invalid")
+		if err == nil || !strings.Contains(err.Error(), field) || !strings.Contains(err.Error(), id) {
+			t.Fatalf("invalid %T flag: %v", bad, err)
+		}
+	}
+	after, current := GetCodexClientModelsSnapshot()
+	if !slices.Equal(before, after) || rev != current {
+		t.Fatal("invalid client data replaced a valid snapshot")
+	}
+	for _, provider := range []string{"codex", "xai", "openai-compatibility"} {
+		info := LookupModelInfo(id, provider)
+		if info == nil || info.Thinking == nil || info.SupportConfigurationUpdate != (provider == "codex") {
+			t.Fatalf("%s: incorrect configuration update support: %+v", provider, info)
+		}
+	}
+}
 
 func TestEmbeddedCodexClientModelsCatalogIsValid(t *testing.T) {
 	data, revision := GetCodexClientModelsSnapshot()

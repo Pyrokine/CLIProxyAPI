@@ -84,12 +84,10 @@ func TestModelCatalogRuntimeReadinessIgnoresCallerPolicy(t *testing.T) {
 			tc.name, func(t *testing.T) {
 				off := false
 				cfg := &config.Config{
-					SDKConfig: config.SDKConfig{
-						APIKeys:     []string{basicKey, ruledKey},
-						APIKeyRules: map[string]config.APIKeyRule{ruledKey: tc.rule},
-						ModelCatalog: config.ModelCatalogConfig{
-							Models: []config.ModelCatalogModel{{Name: disabled, Enabled: &off}},
-						},
+					APIKeys:     []string{basicKey, ruledKey},
+					APIKeyRules: map[string]config.APIKeyRule{ruledKey: tc.rule},
+					ModelCatalog: config.ModelCatalogConfig{
+						Models: []config.ModelCatalogModel{{Name: disabled, Enabled: &off}},
 					},
 				}
 				h := &Handler{cfg: cfg, configFilePath: path}

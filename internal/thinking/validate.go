@@ -84,6 +84,10 @@ func validateConfig(
 	budgetDerivedFromLevel := false
 	if config.Mode == ModeLevel {
 		config.Level = Level(strings.ToLower(strings.TrimSpace(string(config.Level))))
+		if !fromSuffix && (fromFormat == "codex" || fromFormat == "openai-response") && toFormat == "codex" &&
+			config.Level == "disabled" && HasLevel(support.Modes, "persistent") {
+			return &config, nil
+		}
 	}
 
 	capability := toCapability

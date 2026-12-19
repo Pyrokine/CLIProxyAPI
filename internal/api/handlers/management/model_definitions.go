@@ -24,25 +24,37 @@ func (h *Handler) GetStaticModelDefinitions(c *gin.Context) {
 
 	normalized := strings.ToLower(channel)
 	models := registry.GetStaticModelDefinitionsByChannel(normalized)
-	if models == nil {
-		if h != nil {
-			h.mu.RLock()
-			host, _ := h.pluginHost.(interface {
-				ModelsForProvider(string) []*registry.ModelInfo
-			})
-			h.mu.RUnlock()
-			if host != nil {
-				models = host.ModelsForProvider(normalized)
+	if models == nil && h != nil {
+		h.mu.RLock()
+		host, _ := h.pluginHost.(interface {
+			ModelsForProvider(string) []*registry.ModelInfo
+		})
+		h.mu.RUnlock()
+		if host != nil {
+			models = host.ModelsForProvider(normalized)
+		}
+	}
+	reg := registry.GetGlobalRegistry()
+	if candidates := reg.GetModelCandidatesByProvider(normalized); len(candidates) > 0 {
+		// Keep the catalog's metadata and append only newly discovered native IDs.
+		seen := make(map[string]bool, len(models))
+		for _, model := range models {
+			if model != nil {
+				seen[strings.ToLower(strings.TrimSpace(model.ID))] = true
 			}
 		}
-		if len(models) == 0 {
-			models = registry.GetGlobalRegistry().GetAvailableModelsByProvider(normalized)
-			slices.SortFunc(models, func(a, b *registry.ModelInfo) int { return cmp.Compare(a.ID, b.ID) })
+		for _, model := range candidates {
+			if !seen[strings.ToLower(model.ID)] {
+				models = append(models, model)
+			}
 		}
-		if len(models) == 0 {
-			c.JSON(http.StatusBadRequest, gin.H{"error": "unknown channel", "channel": channel})
-			return
-		}
+	} else if len(models) == 0 {
+		models = reg.GetAvailableModelsByProvider(normalized)
+		slices.SortFunc(models, func(a, b *registry.ModelInfo) int { return cmp.Compare(a.ID, b.ID) })
+	}
+	if len(models) == 0 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "unknown channel", "channel": channel})
+		return
 	}
 
 	c.JSON(http.StatusOK, gin.H{"channel": normalized, "models": models})

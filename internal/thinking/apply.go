@@ -934,8 +934,15 @@ func GeminiThinkingLevel(level gjson.Result) Config {
 		gjson.Valid(strings.TrimSpace(level.Str)) && gjson.Parse(strings.TrimSpace(level.Str)).Type == gjson.Number {
 		return Config{}
 	}
-	if strings.EqualFold(strings.TrimSpace(level.Str), "THINKING_LEVEL_UNSPECIFIED") {
-		return Config{}
+	if level.Type == gjson.String {
+		value := strings.TrimPrefix(strings.ToUpper(strings.TrimSpace(level.Str)), "THINKING_LEVEL_")
+		switch value {
+		case "UNSPECIFIED":
+			return Config{}
+		case "EXTRA_HIGH":
+			value = "XHIGH"
+		}
+		level.Str = value
 	}
 	return thinkingLevelConfig(level)
 }
@@ -1037,13 +1044,24 @@ func extractCodexConfig(body []byte) Config {
 // extractCodexUsageConfig reads the last applicable configuration_update
 // reasoning effort, falling back to the request-level value when no update sets it.
 func extractCodexUsageConfig(body []byte) Config {
+	config, _ := codexUsageConfigWithSource(body)
+	return config
+}
+
+// ExtractCodexUsageEffort distinguishes persistent updates from per-request defaults.
+func ExtractCodexUsageEffort(body []byte) (string, bool) {
+	config, updated := codexUsageConfigWithSource(body)
+	return reasoningEffortFromConfig(config), updated
+}
+
+func codexUsageConfigWithSource(body []byte) (Config, bool) {
 	if !gjson.ValidBytes(body) {
-		return Config{}
+		return Config{}, false
 	}
 	if config := extractConfigurationUpdateConfig(body); hasConfig(config) {
-		return config
+		return config, true
 	}
-	return extractCodexConfig(body)
+	return extractCodexConfig(body), false
 }
 
 func extractConfigurationUpdateConfig(body []byte) Config {
@@ -1069,8 +1087,8 @@ func extractConfigurationUpdateConfig(body []byte) Config {
 			return Config{Mode: ModeNone, Budget: 0}
 		case "auto":
 			return Config{Mode: ModeAuto, Budget: -1}
-		case "max":
-			return Config{Mode: ModeLevel, Level: LevelMax}
+		case "max", "disabled":
+			return Config{Mode: ModeLevel, Level: Level(value)}
 		default:
 			if level, ok := parseLevelSuffix(value); ok {
 				return Config{Mode: ModeLevel, Level: level}

@@ -220,6 +220,7 @@ func (m *Manager) configuredPoolModelInfo(auth *Auth, routeModel, upstreamModel 
 				if support := configured.GetThinking(); support != nil {
 					cloned := *thinking.MergeModelThinkingSupport(info.Thinking, support)
 					cloned.Levels = append([]string(nil), support.Levels...)
+					cloned.Modes = append([]string(nil), support.Modes...)
 					info.Thinking = &cloned
 				}
 			}

@@ -137,7 +137,8 @@ func TestCodexOAuthContext1MFinalTargetRetainsConfiguredSnapshot(t *testing.T) {
 					t.Fatal(err)
 				}
 				bound, err := BindFinalModelContext(original, credential, source+"[1m]", target)
-				if scenario.limit > 0 && scenario.limit < context1MMinimumTokens || scenario.userDefined || scenario.compat {
+				if scenario.limit > 0 && scenario.limit < context1MMinimumTokens ||
+					scenario.userDefined || scenario.compat {
 					requireContext1MModelSupportError(t, err)
 					return
 				}
@@ -146,7 +147,8 @@ func TestCodexOAuthContext1MFinalTargetRetainsConfiguredSnapshot(t *testing.T) {
 				if wantContext == 0 {
 					wantContext = 500_000
 				}
-				if err != nil || !ok || selected.ID != target || selected.ContextLength != wantContext || selected.MaxContextLength != scenario.limit {
+				if err != nil || !ok || selected.ID != target ||
+					selected.ContextLength != wantContext || selected.MaxContextLength != scenario.limit {
 					t.Fatalf(
 						"final snapshot=%+v error=%v want context=%d maximum=%d", selected, err, wantContext,
 						scenario.limit,

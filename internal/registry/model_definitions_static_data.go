@@ -93,14 +93,18 @@ func GetCodexModelsForPlan(plan string, apiKey bool) []*ModelInfo {
 		return GetCodexProModels()
 	case "promax":
 		if !apiKey {
-			// Preserve the baseline and add the Sol models verified for this plan.
-			var sol []*ModelInfo
+			// Pro Max keeps the baseline and its verified paid models.
+			var eligible []*ModelInfo
 			for _, model := range GetCodexProModels() {
-				if model != nil && (model.ID == "gpt-6.1-sol" || model.ID == "gpt-6.2-sol") {
-					sol = append(sol, model)
+				if model == nil {
+					continue
+				}
+				switch model.ID {
+				case "gpt-6.1-sol", "gpt-6.2-sol", "gpt-6.3-astra":
+					eligible = append(eligible, model)
 				}
 			}
-			return upsertModelInfos(GetCodexFreeModels(), sol...)
+			return upsertModelInfos(GetCodexFreeModels(), eligible...)
 		}
 	}
 	if apiKey {
@@ -879,6 +883,11 @@ func GetGeminiVertexModels() []*ModelInfo {
 		},
 	)
 	return models
+}
+
+// GetGoogleUltraModels falls back to the release catalog when the plan has no remote section.
+func GetGoogleUltraModels() []*ModelInfo {
+	return getCatalogModels(func(data *staticModelsJSON) []*ModelInfo { return data.GoogleUltra })
 }
 
 // GetGeminiCLIModels returns the standard Gemini model definitions

@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -135,6 +136,8 @@ type ThinkingSupport struct {
 	// Levels defines discrete reasoning effort levels (e.g., "low", "medium", "high").
 	// When set, the model uses level-based reasoning instead of token budgets.
 	Levels []string `json:"levels,omitempty" yaml:"levels,omitempty"`
+	// Modes names client work modes separately from ordered effort levels.
+	Modes []string `json:"modes,omitempty" yaml:"modes,omitempty"`
 }
 
 // ModelConfig 保存模型的运行时覆盖配置
@@ -203,8 +206,15 @@ type modelRegistryHook interface {
 	OnModelsUnregistered(ctx context.Context, provider, clientID string)
 }
 
+type discoveryCandidates struct {
+	provider string
+	models   []*ModelInfo
+}
+
 // ModelRegistry manages the global registry of available models
 type ModelRegistry struct {
+	// Unfiltered discovery results are visible to management only.
+	clientCandidates map[string]discoveryCandidates
 	// models maps model ID to registration information
 	models map[string]*modelRegistration
 	// clientModels maps client ID to the models it provides
@@ -278,7 +288,12 @@ func LookupModelInfo(modelID string, provider ...string) *ModelInfo {
 			return info
 		}
 	}
-	return LookupStaticModelInfo(modelID)
+	info := LookupStaticModelInfo(modelID)
+	if p != "" && info != nil {
+		// A shared model name does not grant another provider's Responses capability.
+		info.SupportConfigurationUpdate = false
+	}
+	return info
 }
 
 // NativeCapabilityRoute describes one registered route to a public model.
@@ -326,6 +341,7 @@ func responsesWebSearchProviderPathSupport(provider string) *bool {
 		return new(true)
 	case "openai",
 		"openai-compatibility",
+		"google-ultra",
 		"kimi",
 		"kimi-ai",
 		"kimi.ai",
@@ -441,6 +457,7 @@ func modelOverrideHeadersFromEmbeddedCatalog(modelID string) map[string]string {
 		catalog.Gemini,
 		catalog.Vertex,
 		catalog.GeminiCLI,
+		catalog.GoogleUltra,
 		catalog.AIStudio,
 		catalog.CodexFree,
 		catalog.CodexTeam,
@@ -555,40 +572,80 @@ func (r *ModelRegistry) ReplaceClientModels(
 	expectedEpoch uint64,
 	models []*ModelInfo,
 ) (uint64, bool) {
+	return r.ReplaceClientModelsWithCandidates(clientID, clientProvider, expectedEpoch, models, nil)
+}
+
+// ReplaceClientModelsWithCandidates publishes routes and native discovery results at the same epoch.
+// Excluding every route still leaves the native models available for editing exclusions.
+func (r *ModelRegistry) ReplaceClientModelsWithCandidates(
+	clientID, clientProvider string, expectedEpoch uint64, models, candidates []*ModelInfo,
+) (uint64, bool) {
 	r.mutex.Lock()
 	defer r.mutex.Unlock()
 	if r.clientEpochs[clientID] != expectedEpoch {
 		return 0, false
 	}
 	r.registerClientLocked(clientID, clientProvider, models, true)
+	if provider := strings.ToLower(strings.TrimSpace(clientProvider)); provider != "" && len(candidates) > 0 {
+		if r.clientCandidates == nil {
+			r.clientCandidates = make(map[string]discoveryCandidates)
+		}
+		catalog := cloneModelInfosUnique(candidates)
+		for _, candidate := range catalog {
+			candidate.ID = strings.TrimSpace(candidate.ID)
+			candidate.Config = nil // Runtime header overrides belong to the credential.
+		}
+		r.clientCandidates[clientID] = discoveryCandidates{provider: provider, models: catalog}
+	}
 	return r.clientEpochs[clientID], true
 }
 
+// GetModelCandidatesByProvider merges native IDs independently of aliases and route availability.
+func (r *ModelRegistry) GetModelCandidatesByProvider(provider string) []*ModelInfo {
+	provider = strings.ToLower(strings.TrimSpace(provider))
+	r.mutex.RLock()
+	defer r.mutex.RUnlock()
+	byID := make(map[string]*ModelInfo)
+	for _, client := range slices.Sorted(maps.Keys(r.clientCandidates)) {
+		entry := r.clientCandidates[client]
+		if entry.provider != provider {
+			continue
+		}
+		for _, model := range entry.models {
+			key := strings.ToLower(model.ID)
+			if key == "" {
+				continue
+			}
+			if known := byID[key]; known != nil {
+				known.SupportsWebSearch = known.SupportsWebSearch || model.SupportsWebSearch
+				continue
+			}
+			byID[key] = cloneModelInfo(model)
+		}
+	}
+	var result []*ModelInfo
+	for _, id := range slices.Sorted(maps.Keys(byID)) {
+		result = append(result, byID[id])
+	}
+	return result
+}
+
 func (r *ModelRegistry) registerClientLocked(clientID, clientProvider string, models []*ModelInfo, preserveState bool) {
-	provider := strings.ToLower(clientProvider)
+	delete(r.clientCandidates, clientID)
+	provider := strings.ToLower(strings.TrimSpace(clientProvider))
 	uniqueModelIDs := make([]string, 0, len(models))
-	rawModelIDs := make([]string, 0, len(models))
 	newModels := make(map[string]*ModelInfo, len(models))
-	newCounts := make(map[string]int, len(models))
 	for _, model := range models {
-		if model == nil || model.ID == "" {
+		if model == nil || model.ID == "" || newModels[model.ID] != nil {
 			continue
 		}
-		rawModelIDs = append(rawModelIDs, model.ID)
-		newCounts[model.ID]++
-		if _, exists := newModels[model.ID]; exists {
-			continue
-		}
-		newModels[model.ID] = model
+		newModels[model.ID] = cloneModelInfo(model)
 		uniqueModelIDs = append(uniqueModelIDs, model.ID)
 	}
 
 	if len(uniqueModelIDs) == 0 {
 		// No models supplied; unregister existing client state if present.
 		r.unregisterClientInternal(clientID)
-		delete(r.clientModels, clientID)
-		delete(r.clientModelInfos, clientID)
-		delete(r.clientProviders, clientID)
 		misc.LogCredentialSeparator()
 		return
 	}
@@ -604,156 +661,35 @@ func (r *ModelRegistry) registerClientLocked(clientID, clientProvider string, mo
 	r.generation++
 
 	now := time.Now()
-	if !hadExisting {
-		// Pure addition path.
-		for _, modelID := range rawModelIDs {
-			model := newModels[modelID]
-			r.addModelRegistration(modelID, provider, model, now)
-		}
-		r.clientModels[clientID] = append([]string(nil), rawModelIDs...)
-		// Store client's own model infos
-		clientInfos := make(map[string]*ModelInfo, len(newModels))
-		for id, m := range newModels {
-			clientInfos[id] = cloneModelInfo(m)
-		}
-		r.clientModelInfos[clientID] = clientInfos
-		if provider != "" {
-			r.clientProviders[clientID] = provider
-		} else {
-			delete(r.clientProviders, clientID)
-		}
-		r.triggerModelsRegistered(provider, clientID, models)
-		log.Debugf("Registered client %s from provider %s with %d models", clientID, clientProvider, len(rawModelIDs))
-		misc.LogCredentialSeparator()
-		return
-	}
-
-	oldCounts := make(map[string]int, len(oldModels))
+	// A client contributes one route per ID. A provider change replaces that route.
+	retained := make(map[string]bool, len(oldModels))
 	for _, id := range oldModels {
-		oldCounts[id]++
+		if providerChanged || newModels[id] == nil {
+			r.removeModelRegistration(clientID, id, oldProvider, now)
+			continue
+		}
+		retained[id] = true
 	}
-
-	added := make([]string, 0)
 	for _, id := range uniqueModelIDs {
-		if oldCounts[id] == 0 {
-			added = append(added, id)
-		}
-	}
-
-	removed := make([]string, 0)
-	for id := range oldCounts {
-		if newCounts[id] == 0 {
-			removed = append(removed, id)
-		}
-	}
-
-	// Handle provider change for overlapping models before modifications.
-	if providerChanged && oldProvider != "" {
-		for id, newCount := range newCounts {
-			if newCount == 0 {
-				continue
-			}
-			oldCount := oldCounts[id]
-			if oldCount == 0 {
-				continue
-			}
-			toRemove := min(oldCount, newCount)
-			if reg, ok := r.models[id]; ok && reg.Providers != nil {
-				if count, okProv := reg.Providers[oldProvider]; okProv {
-					if count <= toRemove {
-						delete(reg.Providers, oldProvider)
-						if reg.InfoByProvider != nil {
-							delete(reg.InfoByProvider, oldProvider)
-						}
-					} else {
-						reg.Providers[oldProvider] = count - toRemove
-					}
-				}
-			}
-		}
-	}
-
-	// Apply removals first to keep counters accurate.
-	for _, id := range removed {
-		oldCount := oldCounts[id]
-		for range oldCount {
-			r.removeModelRegistration(clientID, id, oldProvider, now, false)
-		}
-	}
-
-	for id, oldCount := range oldCounts {
-		newCount := newCounts[id]
-		if newCount == 0 || oldCount <= newCount {
-			continue
-		}
-		overage := oldCount - newCount
-		for range overage {
-			r.removeModelRegistration(clientID, id, oldProvider, now, preserveState && !providerChanged)
-		}
-	}
-
-	// Apply additions.
-	for id, newCount := range newCounts {
-		oldCount := oldCounts[id]
-		if newCount <= oldCount {
-			continue
-		}
 		model := newModels[id]
-		diff := newCount - oldCount
-		for range diff {
+		if !retained[id] {
 			r.addModelRegistration(id, provider, model, now)
-		}
-	}
-
-	// Update metadata for models that remain associated with the client.
-	addedSet := make(map[string]struct{}, len(added))
-	for _, id := range added {
-		addedSet[id] = struct{}{}
-	}
-	for _, id := range uniqueModelIDs {
-		model := newModels[id]
-		if reg, ok := r.models[id]; ok {
+		} else {
+			reg := r.models[id]
 			reg.Info = cloneModelInfo(model)
 			if provider != "" {
-				if reg.InfoByProvider == nil {
-					reg.InfoByProvider = make(map[string]*ModelInfo)
-				}
 				reg.InfoByProvider[provider] = cloneModelInfo(model)
 			}
 			reg.LastUpdated = now
-			if !preserveState || providerChanged || oldCounts[id] == 0 {
-				delete(reg.QuotaExceededClients, clientID)
-				delete(reg.SuspendedClients, clientID)
-			}
-			if providerChanged && provider != "" {
-				if _, newlyAdded := addedSet[id]; newlyAdded {
-					continue
-				}
-				overlapCount := newCounts[id]
-				if oldCount := oldCounts[id]; oldCount < overlapCount {
-					overlapCount = oldCount
-				}
-				if overlapCount <= 0 {
-					continue
-				}
-				if reg.Providers == nil {
-					reg.Providers = make(map[string]int)
-				}
-				reg.Providers[provider] += overlapCount
-			}
+		}
+		if !preserveState || !retained[id] {
+			delete(r.models[id].QuotaExceededClients, clientID)
+			delete(r.models[id].SuspendedClients, clientID)
 		}
 	}
 
-	// Update client bookkeeping.
-	if len(rawModelIDs) > 0 {
-		r.clientModels[clientID] = append([]string(nil), rawModelIDs...)
-	}
-	// Update client's own model infos
-	clientInfos := make(map[string]*ModelInfo, len(newModels))
-	for id, m := range newModels {
-		clientInfos[id] = cloneModelInfo(m)
-	}
-	r.clientModelInfos[clientID] = clientInfos
+	r.clientModels[clientID] = uniqueModelIDs
+	r.clientModelInfos[clientID] = newModels
 	if provider != "" {
 		r.clientProviders[clientID] = provider
 	} else {
@@ -761,12 +697,13 @@ func (r *ModelRegistry) registerClientLocked(clientID, clientProvider string, mo
 	}
 
 	r.triggerModelsRegistered(provider, clientID, models)
-	if len(added) == 0 && len(removed) == 0 && !providerChanged {
+	added, removed := len(uniqueModelIDs)-len(retained), len(oldModels)-len(retained)
+	if added == 0 && removed == 0 {
 		// Only metadata (e.g., display name) changed; skip separator when no log output.
 		return
 	}
 
-	log.Debugf("Reconciled client %s (provider %s) models: +%d, -%d", clientID, provider, len(added), len(removed))
+	log.Debugf("Reconciled client %s (provider %s) models: +%d, -%d", clientID, provider, added, removed)
 	misc.LogCredentialSeparator()
 }
 
@@ -811,17 +748,15 @@ func (r *ModelRegistry) addModelRegistration(modelID, provider string, model *Mo
 	log.Debugf("Registered new model %s from provider %s", modelID, provider)
 }
 
-func (r *ModelRegistry) removeModelRegistration(clientID, modelID, provider string, now time.Time, preserveState bool) {
+func (r *ModelRegistry) removeModelRegistration(clientID, modelID, provider string, now time.Time) {
 	registration, exists := r.models[modelID]
 	if !exists {
 		return
 	}
 	registration.Count--
 	registration.LastUpdated = now
-	if !preserveState {
-		delete(registration.QuotaExceededClients, clientID)
-		delete(registration.SuspendedClients, clientID)
-	}
+	delete(registration.QuotaExceededClients, clientID)
+	delete(registration.SuspendedClients, clientID)
 	if registration.Count < 0 {
 		registration.Count = 0
 	}
@@ -884,9 +819,8 @@ func cloneModelInfo(model *ModelInfo) *ModelInfo {
 	}
 	if model.Thinking != nil {
 		copyThinking := *model.Thinking
-		if len(model.Thinking.Levels) > 0 {
-			copyThinking.Levels = append([]string(nil), model.Thinking.Levels...)
-		}
+		copyThinking.Levels = slices.Clone(model.Thinking.Levels)
+		copyThinking.Modes = slices.Clone(model.Thinking.Modes)
 		copyModel.Thinking = &copyThinking
 	}
 	if model.Config != nil {
@@ -934,49 +868,19 @@ func (r *ModelRegistry) unregisterClientInternal(clientID string) {
 	r.clientEpochs[clientID]++
 	r.clientGenerations[clientID]++
 	r.generation++
+	delete(r.clientCandidates, clientID)
 
 	models, exists := r.clientModels[clientID]
 	provider, hasProvider := r.clientProviders[clientID]
 	if !exists {
-		if hasProvider {
-			delete(r.clientProviders, clientID)
-		}
+		delete(r.clientProviders, clientID)
+		delete(r.clientModelInfos, clientID)
 		return
 	}
 
 	now := time.Now()
 	for _, modelID := range models {
-		if registration, isExists := r.models[modelID]; isExists {
-			registration.Count--
-			registration.LastUpdated = now
-
-			// Remove quota tracking for this client
-			delete(registration.QuotaExceededClients, clientID)
-			if registration.SuspendedClients != nil {
-				delete(registration.SuspendedClients, clientID)
-			}
-
-			if hasProvider && registration.Providers != nil {
-				if count, ok := registration.Providers[provider]; ok {
-					if count <= 1 {
-						delete(registration.Providers, provider)
-						if registration.InfoByProvider != nil {
-							delete(registration.InfoByProvider, provider)
-						}
-					} else {
-						registration.Providers[provider] = count - 1
-					}
-				}
-			}
-
-			log.Debugf("Decremented count for model %s, now %d clients", modelID, registration.Count)
-
-			// Remove model if no clients remain
-			if registration.Count <= 0 {
-				delete(r.models, modelID)
-				log.Debugf("Removed model %s as no clients remain", modelID)
-			}
-		}
+		r.removeModelRegistration(clientID, modelID, provider, now)
 	}
 
 	delete(r.clientModels, clientID)

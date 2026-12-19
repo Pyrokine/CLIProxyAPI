@@ -10,8 +10,8 @@ import (
 
 func TestEmbeddedDevinModelsAreNamespacedAndUsable(t *testing.T) {
 	models := GetDevinModels()
-	if len(models) != 65 {
-		t.Fatalf("GetDevinModels() count = %d, want 65", len(models))
+	if len(models) != 68 {
+		t.Fatalf("GetDevinModels() count = %d, want 68", len(models))
 	}
 	for _, model := range models {
 		if model == nil || !strings.HasPrefix(model.ID, "devin/") {
@@ -29,6 +29,7 @@ func TestEmbeddedDevinModelsAreNamespacedAndUsable(t *testing.T) {
 		"deepseek-v4-1-flash-1017", "nemotron-3-5-super", "swe-1-6-slow",
 		"swe-2-1", "gpt-6-2-astra", "gpt-6-2-sol", "gemini-4-hydrogen", "gemini-4-neon",
 		"nemotron-3-5-lightning", "swe-2-flash-lightning", "swe-2-1-lightning",
+		"gpt-6-3-astra", "ergo-1-0", "swe-2-1-priority",
 	} {
 		if model := LookupDevinModel(id); model == nil || model.ID != "devin/"+id {
 			t.Fatalf("LookupDevinModel(%q) = %+v", id, model)
@@ -64,8 +65,8 @@ func TestEmbeddedDevinPublicModelsUseUpstreamCompletionCap(t *testing.T) {
 			t.Errorf("%s max completion tokens = %d, want 64000", model.ID, model.MaxCompletionTokens)
 		}
 	}
-	if checked != 60 {
-		t.Fatalf("checked %d upstream public models, want 60", checked)
+	if checked != 63 {
+		t.Fatalf("checked %d upstream public models, want 63", checked)
 	}
 }
 

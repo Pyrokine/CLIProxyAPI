@@ -6,8 +6,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"slices"
 	"strings"
-	"sync"
 
 	log "github.com/sirupsen/logrus"
 )
@@ -42,14 +42,6 @@ type codexClientModelsPayload struct {
 	Models []map[string]any `json:"models"`
 }
 
-type codexClientModelsStore struct {
-	mu       sync.RWMutex
-	data     []byte
-	revision uint64
-}
-
-var codexClientCatalogStore = &codexClientModelsStore{}
-
 func init() {
 	err := embeddedCodexClientModelsErr
 	if err == nil {
@@ -72,36 +64,78 @@ func GetCodexClientModelsJSON() []byte {
 // GetCodexClientModelsSnapshot returns a consistent catalog copy and revision.
 // The revision changes only when validated catalog content changes.
 func GetCodexClientModelsSnapshot() ([]byte, uint64) {
-	codexClientCatalogStore.mu.RLock()
-	defer codexClientCatalogStore.mu.RUnlock()
-	return append([]byte(nil), codexClientCatalogStore.data...), codexClientCatalogStore.revision
+	store := modelsCatalogStore
+	store.mu.RLock()
+	defer store.mu.RUnlock()
+	return bytes.Clone(store.codexData), store.codexRevision
 }
 
 // GetCodexClientModelsRevision returns the current validated catalog revision.
 func GetCodexClientModelsRevision() uint64 {
-	codexClientCatalogStore.mu.RLock()
-	defer codexClientCatalogStore.mu.RUnlock()
-	return codexClientCatalogStore.revision
+	store := modelsCatalogStore
+	store.mu.RLock()
+	defer store.mu.RUnlock()
+	return store.codexRevision
 }
 
+// The returned flag indicates a change to routable plans, not a template-only revision.
 func loadCodexClientModelsFromBytes(data []byte, source string) (bool, error) {
-	hasDefault, err := validateCodexClientModelsJSON(data)
+	updates, err := validateCodexClientModelsJSON(data)
 	if err != nil {
 		return false, fmt.Errorf("%s: %w", source, err)
 	}
 
-	cloned := append([]byte(nil), data...)
-	codexClientCatalogStore.mu.Lock()
-	defer codexClientCatalogStore.mu.Unlock()
-	if bytes.Equal(codexClientCatalogStore.data, cloned) {
+	store := modelsCatalogStore
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	if bytes.Equal(store.codexData, data) {
 		return false, nil
 	}
-	codexClientCatalogStore.data = cloned
-	codexClientCatalogStore.revision++
-	if !hasDefault {
+	store.codexData = bytes.Clone(data)
+	store.codexRevision++
+	store.effortUpdates = updates
+	if _, hasDefault := updates[CodexClientDefaultTemplateSlug]; !hasDefault {
 		log.Info("Codex client catalog uses the built-in template for custom model entries")
 	}
+	if store.data == nil {
+		return false, nil
+	}
+	next := *store.data
+	if !next.applyCodexEffortUpdates(updates) {
+		return false, nil
+	}
+	store.data = &next
 	return true, nil
+}
+
+// Readers retain prior snapshots after releasing the lock. Copy only changed plans and models.
+func (catalog *staticModelsJSON) applyCodexEffortUpdates(updates map[string]bool) bool {
+	changed := false
+	for _, plan := range []*[]*ModelInfo{
+		&catalog.CodexFree, &catalog.CodexTeam, &catalog.CodexPlus, &catalog.CodexPro,
+	} {
+		var next []*ModelInfo
+		for i, model := range *plan {
+			if model == nil {
+				continue
+			}
+			enabled := updates[strings.TrimSpace(model.ID)]
+			if model.SupportConfigurationUpdate == enabled {
+				continue
+			}
+			if next == nil {
+				next = slices.Clone(*plan)
+			}
+			entry := *model
+			entry.SupportConfigurationUpdate = enabled
+			next[i] = &entry
+		}
+		if next != nil {
+			*plan = next
+			changed = true
+		}
+	}
+	return changed
 }
 
 // ValidateCodexClientModelsJSON validates the fields required to serve a
@@ -111,32 +145,36 @@ func ValidateCodexClientModelsJSON(data []byte) error {
 	return err
 }
 
-func validateCodexClientModelsJSON(data []byte) (bool, error) {
+func validateCodexClientModelsJSON(data []byte) (map[string]bool, error) {
 	var payload codexClientModelsPayload
 	if err := json.Unmarshal(data, &payload); err != nil {
-		return false, fmt.Errorf("decode Codex client model catalog: %w", err)
+		return nil, fmt.Errorf("decode Codex client model catalog: %w", err)
 	}
 	if len(payload.Models) == 0 {
-		return false, fmt.Errorf("codex client model catalog has no models")
+		return nil, fmt.Errorf("codex client model catalog has no models")
 	}
 
-	seen := make(map[string]struct{}, len(payload.Models))
+	updates := make(map[string]bool, len(payload.Models))
 	for i, model := range payload.Models {
 		slug, err := requiredCodexClientModelString(model, "slug")
 		if err != nil {
-			return false, fmt.Errorf("codex client model catalog models[%d]: %w", i, err)
+			return nil, fmt.Errorf("codex client model catalog models[%d]: %w", i, err)
 		}
-		if _, exists := seen[slug]; exists {
-			return false, fmt.Errorf("codex client model catalog contains duplicate slug %q", slug)
+		if _, exists := updates[slug]; exists {
+			return nil, fmt.Errorf("codex client model catalog contains duplicate slug %q", slug)
 		}
-		seen[slug] = struct{}{}
-
 		if err = validateCodexClientModel(model); err != nil {
-			return false, fmt.Errorf("codex client model catalog model %q: %w", slug, err)
+			return nil, fmt.Errorf("codex client model catalog model %q: %w", slug, err)
 		}
+		const field = "supports_reasoning_effort_updates"
+		raw, present := model[field]
+		enabled, valid := raw.(bool)
+		if present && !valid {
+			return nil, fmt.Errorf("codex client model catalog model %q: field %q must be a boolean", slug, field)
+		}
+		updates[slug] = enabled
 	}
-	_, hasDefault := seen[CodexClientDefaultTemplateSlug]
-	return hasDefault, nil
+	return updates, nil
 }
 
 func validateCodexClientModel(model map[string]any) error {

@@ -127,6 +127,66 @@ func AntigravityWebSearchModelFor(modelID string) string {
 	return ""
 }
 
+// AntigravityStaticModelOrVariantSupportsWebSearch checks the exact model or a canonical thinking variant.
+func AntigravityStaticModelOrVariantSupportsWebSearch(modelID string) bool {
+	id := normalizeAntigravityCapabilityModelID(modelID)
+	if i := strings.LastIndexByte(id, '-'); i > 0 && antigravityThinkingLevel(id[i+1:]) {
+		return antigravityStaticWebSearch(id[:i], id, nil)
+	}
+	return antigravityStaticWebSearch("", id, nil)
+}
+
+func antigravityThinkingLevel(level string, memberLevels ...string) bool {
+	switch level {
+	case "":
+		return false
+	case "minimal", "low", "medium", "high", "xhigh", "max":
+		return true
+	}
+	for _, custom := range memberLevels {
+		if strings.EqualFold(level, strings.TrimSpace(custom)) {
+			return true
+		}
+	}
+	return false
+}
+
+func antigravityStaticWebSearch(group, target string, memberLevels []string) bool {
+	catalog := getModels()
+	if catalog == nil || len(catalog.Antigravity) == 0 {
+		catalog = embeddedModelsCatalog()
+	}
+	if catalog == nil || target == "" {
+		return false
+	}
+	inherited := false
+	for _, model := range catalog.Antigravity {
+		if model == nil {
+			continue
+		}
+		id := normalizeAntigravityCapabilityModelID(model.ID)
+		supported := model.SupportsWebSearch
+		if caps := model.NativeCapabilities; caps != nil && caps.WebSearch != nil {
+			if id == target {
+				return *caps.WebSearch
+			}
+			supported = *caps.WebSearch
+		}
+		if !supported {
+			continue
+		}
+		if id == target {
+			return true
+		}
+		if group == "" || inherited {
+			continue
+		}
+		level, member := strings.CutPrefix(id, group+"-")
+		inherited = id == group || member && antigravityThinkingLevel(level, memberLevels...)
+	}
+	return inherited
+}
+
 func normalizeAntigravityCapabilityModelID(modelID string) string {
 	modelID = strings.ToLower(strings.TrimSpace(modelID))
 	if open := strings.LastIndex(modelID, "("); open >= 0 && strings.HasSuffix(modelID, ")") {
@@ -377,6 +437,7 @@ func legacyStaticLookupModelsByChannel(channel string) []*ModelInfo {
 //   - gemini-interactions
 //   - vertex
 //   - gemini-cli
+//   - google-ultra
 //   - aistudio
 //   - codex
 //   - qwen
@@ -399,6 +460,8 @@ func GetStaticModelDefinitionsByChannel(channel string) []*ModelInfo {
 		return GetGeminiVertexModels()
 	case "gemini-cli":
 		return GetGeminiCLIModels()
+	case "google-ultra":
+		return GetGoogleUltraModels()
 	case "aistudio":
 		return GetAIStudioModels()
 	case "codex":
@@ -439,6 +502,8 @@ func GetEmbeddedStaticModelDefinitionsByChannel(channel string) []*ModelInfo {
 		return cloneModelInfos(catalog.Vertex)
 	case "gemini-cli":
 		return cloneModelInfos(catalog.GeminiCLI)
+	case "google-ultra":
+		return cloneModelInfos(catalog.GoogleUltra)
 	case "aistudio":
 		return cloneModelInfos(catalog.AIStudio)
 	case "codex":
@@ -519,6 +584,7 @@ func LookupStaticModelInfo(modelID string) *ModelInfo {
 		func() []*ModelInfo { return legacyStaticLookupModelsByChannel("codex") },
 		GetDevinModels,
 		GetMetaModels,
+		GetGoogleUltraModels,
 	}
 	for _, loadModels := range allModels {
 		for _, m := range loadModels() {

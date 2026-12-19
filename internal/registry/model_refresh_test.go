@@ -84,10 +84,14 @@ func TestCurrentCodexPaidModelsAndFreeMediaBoundary(t *testing.T) {
 				t.Fatalf("paid Codex %s = %+v", id, model)
 			}
 		}
+		astra := findModelByID(getter(), "gpt-6.3-astra")
+		if astra == nil || astra.ContextLength != 272000 || astra.MaxCompletionTokens != 128000 {
+			t.Fatalf("paid Codex GPT-6.3 Astra = %+v", astra)
+		}
 	}
 	for _, model := range GetCodexFreeModels() {
-		if IsCodexImageModel(model.ID) || model.ID == "gpt-6.2-astra" || model.ID == "gpt-6.2-sol" ||
-			model.ID == "gpt-6.1-terra" {
+		if IsCodexImageModel(model.ID) || model.ID == "gpt-6.3-astra" || model.ID == "gpt-6.2-astra" ||
+			model.ID == "gpt-6.2-sol" || model.ID == "gpt-6.1-terra" {
 			t.Errorf("paid capability exposed in Free catalog: %s", model.ID)
 		}
 	}

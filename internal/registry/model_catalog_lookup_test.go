@@ -132,6 +132,7 @@ func TestCatalogFallbackAndEmbeddedQueriesDetachMetadata(t *testing.T) {
 		{"claude", expected.Claude}, {"gemini", expected.Gemini},
 		{"gemini-interactions", expected.Gemini}, {"vertex", expected.Vertex},
 		{"gemini-cli", expected.GeminiCLI}, {"aistudio", expected.AIStudio},
+		{"google-ultra", expected.GoogleUltra},
 		{"codex", expected.CodexPro}, {"qwen", expected.Qwen}, {"iflow", expected.IFlow},
 		{"kimi", expected.Kimi}, {"kimi-ai", expected.Kimi},
 		{"kimi.ai", expected.Kimi}, {"kimi.com", expected.Kimi},
@@ -192,7 +193,7 @@ func TestStaticLookupPreservesProviderPrecedence(t *testing.T) {
 		{"vertex", &catalog.Vertex}, {"gemini-cli", &catalog.GeminiCLI},
 		{"aistudio", &catalog.AIStudio}, {"codex", &catalog.CodexPro},
 		{"qwen", &catalog.Qwen}, {"kimi", &catalog.Kimi},
-		{"xai", &catalog.XAI}, {"meta", &catalog.Meta},
+		{"xai", &catalog.XAI}, {"meta", &catalog.Meta}, {"google-ultra", &catalog.GoogleUltra},
 	}
 	for _, section := range sections {
 		*section.models = []*ModelInfo{nil, {ID: "registry-priority-fixture", DisplayName: section.name}}
@@ -235,6 +236,11 @@ func TestMergedCatalogDoesNotMutateEmbeddedMetadata(t *testing.T) {
 	if err := json.Unmarshal(embeddedModelsJSON, &expected); err != nil {
 		t.Fatal(err)
 	}
+	updates, err := validateCodexClientModelsJSON(embeddedCodexClientModelsJSON)
+	if err != nil {
+		t.Fatal(err)
+	}
+	expected.applyCodexEffortUpdates(updates)
 	merged, err := mergeRemoteModelsCatalog([]byte(`{"qwen":[{"id":"merged-qwen"}]}`), nil)
 	if err != nil {
 		t.Fatal(err)

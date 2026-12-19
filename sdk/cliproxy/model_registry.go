@@ -56,6 +56,7 @@ type ThinkingSupport struct {
 	DynamicAllowed bool     `json:"dynamic_allowed,omitempty"`
 	DisableType    string   `json:"disable_type,omitempty"`
 	Levels         []string `json:"levels,omitempty"`
+	Modes          []string `json:"modes,omitempty"`
 }
 
 // ClientModelProjection describes the desired availability state for one client model.
@@ -323,6 +324,7 @@ func toRegistryThinkingSupport(thinking *ThinkingSupport) *registry.ThinkingSupp
 		DynamicAllowed: thinking.DynamicAllowed,
 		DisableType:    thinking.DisableType,
 		Levels:         append([]string(nil), thinking.Levels...),
+		Modes:          append([]string(nil), thinking.Modes...),
 	}
 }
 
@@ -398,5 +400,6 @@ func fromRegistryThinkingSupport(thinking *registry.ThinkingSupport) *ThinkingSu
 		DynamicAllowed: thinking.DynamicAllowed,
 		DisableType:    thinking.DisableType,
 		Levels:         append([]string(nil), thinking.Levels...),
+		Modes:          append([]string(nil), thinking.Modes...),
 	}
 }

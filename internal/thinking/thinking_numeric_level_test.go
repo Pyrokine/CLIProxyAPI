@@ -57,7 +57,8 @@ func TestGeminiThinkingNumericAliasPriority(t *testing.T) {
 		{`{"generationConfig":{"thinkingConfig":{"thinkingLevel":null,"thinking_level":100}}}`, "xhigh"},
 		{`{"generationConfig":{"thinkingConfig":{"thinkingLevel":"low","thinking_level":100}}}`, "low"},
 		{
-			`{"generationConfig":{"thinkingConfig":{"thinkingLevel":99}},"generation_config":{"thinking_config":{"thinking_level":2}}}`,
+			`{"generationConfig":{"thinkingConfig":{"thinkingLevel":99}},` +
+				`"generation_config":{"thinking_config":{"thinking_level":2}}}`,
 			"medium",
 		},
 	} {
@@ -65,7 +66,9 @@ func TestGeminiThinkingNumericAliasPriority(t *testing.T) {
 			t.Fatalf("%s -> %+v, want %s", tc.body, got, tc.want)
 		}
 	}
-	body := []byte(`{"generationConfig":{"temperature":0.1234567890123456789,"thinkingConfig":{"includeThoughts":false}},"generation_config":{"top_p":0.8,"temperature":0.9,"thinking_config":{"include_thoughts":true}}}`)
+	body := []byte(`{"generationConfig":{"temperature":0.1234567890123456789,` +
+		`"thinkingConfig":{"includeThoughts":false}},` +
+		`"generation_config":{"top_p":0.8,"temperature":0.9,"thinking_config":{"include_thoughts":true}}}`)
 	out, err := ApplyGeminiLevelFormat(body, Config{Mode: ModeLevel, Level: "high"}, GeminiDirectPrefix)
 	if err != nil || gjson.GetBytes(out, "generation_config").Exists() || gjson.GetBytes(
 		out, "generationConfig.temperature",
@@ -77,7 +80,8 @@ func TestGeminiThinkingNumericAliasPriority(t *testing.T) {
 }
 
 func TestGeminiThinkingKeepsWrappedNativeSchemaPosition(t *testing.T) {
-	body := []byte(`{"request":{"generation_config":{"response_schema":{"type":"object"},"temperature":0.2,"thinking_config":{"include_thoughts":false}}}}`)
+	body := []byte(`{"request":{"generation_config":{"response_schema":{"type":"object"},` +
+		`"temperature":0.2,"thinking_config":{"include_thoughts":false}}}}`)
 	out, err := ApplyGeminiLevelFormat(body, Config{Mode: ModeLevel, Level: "high"}, GeminiCLIPrefix)
 	if err != nil || !gjson.GetBytes(out, "request.generation_config.response_schema").IsObject() || gjson.GetBytes(
 		out, "request.generationConfig.response_schema",

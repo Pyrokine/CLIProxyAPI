@@ -63,7 +63,13 @@ func tryRefreshCodexClientModels(ctx context.Context, label string) (string, err
 	if err != nil {
 		return "", err
 	}
-	defer unlock()
+	var effortChanged bool
+	defer func() {
+		unlock()
+		if effortChanged {
+			notifyModelRefresh([]string{"codex"})
+		}
+	}()
 	data, sourceURL, errFetch := fetchCodexClientModelsFromRemote(ctx)
 	if err := ctx.Err(); err != nil {
 		return "", err
@@ -73,16 +79,12 @@ func tryRefreshCodexClientModels(ctx context.Context, label string) (string, err
 		return sourceURL, errFetch
 	}
 
-	changed, err := loadCodexClientModelsFromBytes(data, sourceURL)
+	effortChanged, err = loadCodexClientModelsFromBytes(data, sourceURL)
 	if err != nil {
 		log.Warnf("%s: fetched catalog rejected, keeping current data: %v", label, err)
 		return "", err
 	}
-	if !changed {
-		log.Infof("%s completed, no changes detected", label)
-		return sourceURL, nil
-	}
-	log.Infof("%s completed, catalog updated", label)
+	log.Infof("%s completed, Codex plan capabilities changed: %t", label, effortChanged)
 	return sourceURL, nil
 }
 

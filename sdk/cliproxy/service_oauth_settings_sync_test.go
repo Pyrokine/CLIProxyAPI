@@ -97,6 +97,7 @@ func (e *codexPlanRefreshFixtureExecutor) Refresh(_ context.Context, auth *corea
 }
 
 func TestCodexRefreshReprojectsPlanEligibleModels(t *testing.T) {
+	t.Chdir(t.TempDir())
 	for _, tc := range []struct {
 		name, from, to, model string
 		before, after         bool
@@ -104,6 +105,7 @@ func TestCodexRefreshReprojectsPlanEligibleModels(t *testing.T) {
 		{name: "downgrade", from: "pro", to: "free", model: "gpt-6-astra", before: true},
 		{name: "upgrade", from: "free", to: "team", model: "gpt-6-astra", after: true},
 		{name: "upgrade to promax", from: "free", to: "promax", model: "gpt-6.2-sol", after: true},
+		{name: "promax Astra entitlement", from: "free", to: "promax", model: "gpt-6.3-astra", after: true},
 		{name: "stored pro correction", from: "pro", to: "promax", model: "gpt-6.1-sol", before: true, after: true},
 		{name: "promax does not inherit pro", from: "pro", to: "promax", model: "gpt-6-astra", before: true},
 	} {

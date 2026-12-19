@@ -2,6 +2,7 @@ package registry
 
 import (
 	"encoding/json"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -73,6 +74,35 @@ func TestCodexConfigurationUpdateCapability(t *testing.T) {
 				}
 			},
 		)
+	}
+}
+
+func TestCodexPlanModesAndWebSearch(t *testing.T) {
+	for _, plan := range []string{"team", "plus", "pro"} {
+		models := GetCodexModelsForPlan(plan, false)
+		for _, id := range []string{
+			"gpt-6.3-astra", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.1-sol", "gpt-6.1-terra",
+			"gpt-6-astra", "gpt-6-sol", "gpt-5.6-terra", "gpt-5.6-sol",
+		} {
+			info := findModelByID(models, id)
+			want := []string{"ultra"}
+			if id == "gpt-6.3-astra" {
+				want = append(want, "persistent")
+			}
+			if info == nil || info.Thinking == nil || !slices.Equal(info.Thinking.Modes, want) ||
+				slices.Contains(info.Thinking.Levels, "ultra") || slices.Contains(info.Thinking.Levels, "persistent") {
+				t.Fatalf("%s/%s: modes and effort levels mixed: %+v", plan, id, info)
+			}
+			if strings.HasPrefix(id, "gpt-6.2-") || id == "gpt-6.3-astra" {
+				if caps := info.NativeCapabilities; caps == nil || caps.WebSearch == nil || !*caps.WebSearch ||
+					!info.SupportConfigurationUpdate || !slices.Contains(info.SupportedParameters, "tools") {
+					t.Fatalf("%s/%s: missing model capabilities", plan, id)
+				}
+			}
+		}
+		if chat := findModelByID(models, "gpt-6-chat-thinking"); chat == nil || chat.SupportConfigurationUpdate {
+			t.Fatalf("%s: expected the local chat template without effort updates", plan)
+		}
 	}
 }
 
@@ -153,6 +183,83 @@ func TestAntigravityWebSearchModelForRequiresRequestedModelCapability(t *testing
 	}
 	if got := AntigravityWebSearchModelFor("unknown-model"); got != "" {
 		t.Fatalf("unknown model got Antigravity web search model %q", got)
+	}
+}
+
+func TestAntigravitySearchRequiresEvidenceInSameThinkingGroup(t *testing.T) {
+	preserveLookupTestCatalog(t)
+	data := []byte(`{"antigravity":[
+		{"id":"gemini-custom-xhigh","native_capabilities":{"web_search":true}},
+		{"id":"gemini-custom-low","supports_web_search":true,"native_capabilities":{"web_search":false}},
+		{"id":"gemini-other-ultra-turbo","supports_web_search":true},
+		{"id":"gemini-img-lite","supports_web_search":true}
+	]}`)
+	if err := loadModelsFromBytes(data, "synthetic"); err != nil {
+		t.Fatal(err)
+	}
+	for model, want := range map[string]bool{
+		"gemini-custom-high": true, " GEMINI-CUSTOM-medium(high) ": true, "gemini-img-lite": true,
+		"gemini-custom-low": false, "gemini-img-high": false, "gemini-custom-extra_high": false,
+		"gemini-other-low": false, "unknown-low": false,
+	} {
+		if got := AntigravityStaticModelOrVariantSupportsWebSearch(model); got != want {
+			t.Errorf("%s search = %v, want %v", model, got, want)
+		}
+	}
+	if !antigravityStaticWebSearch("gemini-other", "gemini-other-low", []string{" ULTRA-TURBO "}) ||
+		antigravityStaticWebSearch("gemini-custom", "gemini-custom-low", []string{"low"}) {
+		t.Fatal("declared member levels or an explicit denial were ignored")
+	}
+}
+
+func TestGoogleUltraCatalogAndFallback(t *testing.T) {
+	preserveLookupTestCatalog(t)
+	models := GetGoogleUltraModels()
+	if len(models) != 5 {
+		t.Fatalf("Google Ultra plans: %d", len(models))
+	}
+	for id, levels := range map[string][]string{
+		"gemini-4-hydrogen":        {"low", "medium", "high", "xhigh"},
+		"gemini-4-neon":            {"low", "medium", "high", "xhigh"},
+		"gemini-4-carbon":          {"low", "medium", "high"},
+		"gemini-3.5-flash-lite":    {"minimal", "low", "medium", "high"},
+		"gemini-flash-lite-latest": {"minimal", "low", "medium", "high"},
+	} {
+		model := LookupStaticModelInfoByChannel(id, "google-ultra")
+		if model == nil || model.Type != "google-ultra" || model.InputTokenLimit != 1048576 ||
+			model.MaxCompletionTokens != 65536 || model.Thinking == nil ||
+			!slices.Equal(model.Thinking.Levels, levels) {
+			t.Fatalf("Google Ultra: %s = %+v", id, model)
+		}
+	}
+	old := getModels()
+	updated, err := mergeRemoteModelsCatalog([]byte(`{"google-ultra":[{"id":"plan"}]}`), old)
+	if err != nil || !slices.Equal(detectChangedProviders(old, updated), []string{"google-ultra"}) {
+		t.Fatalf("plan change detection: %v", err)
+	}
+	if _, err = mergeRemoteModelsCatalog([]byte(`{"google-ultra":[{"id":""}]}`), updated); err == nil {
+		t.Fatal("invalid plan section accepted")
+	}
+	if err = loadModelsFromBytes([]byte(`{"gemini":[{"id":"other"}]}`), "missing plan"); err != nil {
+		t.Fatal(err)
+	}
+	models[0].ID = "changed"
+	if fallback := GetGoogleUltraModels(); len(fallback) != 5 || fallback[0].ID == "changed" {
+		t.Fatal("missing or mutable Google Ultra fallback")
+	}
+}
+
+func TestNanoBanana3GenerationCapabilities(t *testing.T) {
+	for _, channel := range []string{"gemini", "vertex", "aistudio"} {
+		model := LookupStaticModelInfoByChannel("gemini-nano-banana-3", channel)
+		if model == nil || model.InputTokenLimit != 131072 || model.OutputTokenLimit != 65536 ||
+			model.Name != "models/gemini-nano-banana-3" || !slices.Contains(model.SupportedInputModalities, "video") ||
+			!slices.Contains(model.SupportedOutputModalities, "image") || model.Thinking == nil ||
+			!slices.Equal(model.Thinking.Levels, []string{"minimal", "medium", "high"}) ||
+			model.NativeCapabilities == nil || model.NativeCapabilities.WebSearch == nil ||
+			!*model.NativeCapabilities.WebSearch {
+			t.Fatalf("%s Nano Banana 3: %+v", channel, model)
+		}
 	}
 }
 
