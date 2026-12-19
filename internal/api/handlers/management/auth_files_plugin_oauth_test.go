@@ -185,7 +185,9 @@ func TestPluginOAuthRollbackDeletesCapturedRemoteVersion(t *testing.T) {
 				fmt.Sprintf("runtime-%t/%s", withManager, mode), func(t *testing.T) {
 					dir := t.TempDir()
 					path := filepath.Join(dir, "account.json")
-					store := &versionedPluginOAuthStore{pluginOAuthFileStore: &pluginOAuthFileStore{persisted: make(map[string][]byte)}}
+					store := &versionedPluginOAuthStore{
+						pluginOAuthFileStore: &pluginOAuthFileStore{persisted: make(map[string][]byte)},
+					}
 					calls := 0
 					store.deleteVersion = func(_ context.Context, id string, version coreauth.PersistedVersion) (
 						bool,
@@ -342,8 +344,10 @@ func TestPluginOAuthClaudeBatchDefersLegacyCleanup(t *testing.T) {
 				fmt.Sprintf("runtime-%t/%s", withManager, mode), func(t *testing.T) {
 					dir := t.TempDir()
 					legacy := filepath.Join(dir, claude.CredentialFileName("synthetic@example.invalid", "", ""))
-					old := []byte(`{"type":"claude","email":"synthetic@example.invalid","organization_uuid":"org-a","account_uuid":"account-a","access_token":"old-synthetic"}`)
-					concurrent := []byte(`{"type":"claude","email":"synthetic@example.invalid","organization_uuid":"org-a","account_uuid":"account-a","access_token":"concurrent-synthetic"}`)
+					const identity = `{"type":"claude","email":"synthetic@example.invalid",` +
+						`"organization_uuid":"org-a","account_uuid":"account-a",`
+					old := []byte(identity + `"access_token":"old-synthetic"}`)
+					concurrent := []byte(identity + `"access_token":"concurrent-synthetic"}`)
 					if err := os.WriteFile(legacy, old, 0o600); err != nil {
 						t.Fatal(err)
 					}
@@ -381,8 +385,9 @@ func TestPluginOAuthClaudeBatchDefersLegacyCleanup(t *testing.T) {
 						t.Context(), dir, []*coreauth.Auth{
 							{
 								ID: name, FileName: name, Provider: "claude", Metadata: map[string]any{
-									"type": "claude", "email": "synthetic@example.invalid", "organization_uuid": "org-a",
-									"account_uuid": "account-a", "access_token": "new-synthetic",
+									"type": "claude", "email": "synthetic@example.invalid",
+									"organization_uuid": "org-a",
+									"account_uuid":      "account-a", "access_token": "new-synthetic",
 								},
 							},
 							{
@@ -491,7 +496,8 @@ func TestPluginOAuthCanonicalFileNameAndLegacyRollback(t *testing.T) {
 			fmt.Sprint(failSecond), func(t *testing.T) {
 				dir := t.TempDir()
 				legacy := filepath.Join(dir, "7")
-				legacyRaw := []byte(`{"type":"provider","account_id":"7","access_token":"old","note":"legacy","prefix":"team"}`)
+				legacyRaw := []byte(`{"type":"provider","account_id":"7","access_token":"old",` +
+					`"note":"legacy","prefix":"team"}`)
 				canonical := filepath.Join(dir, "provider-7.json")
 				canonicalRaw := []byte(`{"type":"provider","account_id":"7","access_token":"stale","note":"canonical"}`)
 				for path, raw := range map[string][]byte{legacy: legacyRaw, canonical: canonicalRaw} {
@@ -535,7 +541,9 @@ func TestPluginOAuthCanonicalFileNameAndLegacyRollback(t *testing.T) {
 					return
 				}
 				metadata, err := coreauth.DecodeCredentialMetadata(raw)
-				if err != nil || metadata["access_token"] != "new" || metadata["note"] != "canonical" || metadata["prefix"] != "team" || record.ID != "7" || record.FileName != "provider-7.json" {
+				if err != nil || metadata["access_token"] != "new" || metadata["note"] != "canonical" ||
+					metadata["prefix"] != "team" || record.ID != "7" ||
+					record.FileName != "provider-7.json" {
 					t.Fatalf("canonical batch = %#v, %#v, %v", metadata, record, err)
 				}
 				if _, err := os.Stat(legacy); !errors.Is(err, os.ErrNotExist) {

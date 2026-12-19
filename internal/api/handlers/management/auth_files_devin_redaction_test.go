@@ -11,11 +11,10 @@ import (
 func TestBuildAuthFileEntryNeverProjectsDevinAPIKeyAsAccount(t *testing.T) {
 	const secret = "devin-session-token$secret-value"
 	for _, test := range []struct {
-		name          string
-		auth          *coreauth.Auth
-		wantAccount   string
-		wantType      string
-		wantSecretOut bool
+		name        string
+		auth        *coreauth.Auth
+		wantAccount string
+		wantType    string
 	}{
 		{
 			name: "legacy Devin API key attribute",
@@ -45,7 +44,7 @@ func TestBuildAuthFileEntryNeverProjectsDevinAPIKeyAsAccount(t *testing.T) {
 			wantType:    "oauth",
 		},
 		{
-			name: "other provider API key account is unchanged",
+			name: "other provider API key exposes only the account type",
 			auth: &coreauth.Auth{
 				ID:       "custom-api-key",
 				Provider: "custom",
@@ -55,9 +54,7 @@ func TestBuildAuthFileEntryNeverProjectsDevinAPIKeyAsAccount(t *testing.T) {
 					"api_key":      secret,
 				},
 			},
-			wantAccount:   secret,
-			wantType:      "api_key",
-			wantSecretOut: true,
+			wantType: "api_key",
 		},
 	} {
 		t.Run(
@@ -75,8 +72,8 @@ func TestBuildAuthFileEntryNeverProjectsDevinAPIKeyAsAccount(t *testing.T) {
 				if errMarshal != nil {
 					t.Fatalf("marshal entry: %v", errMarshal)
 				}
-				if got := strings.Contains(string(encoded), secret); got != test.wantSecretOut {
-					t.Fatalf("secret visible = %t, want %t: %s", got, test.wantSecretOut, encoded)
+				if strings.Contains(string(encoded), secret) {
+					t.Fatal("credential list exposed the API key")
 				}
 			},
 		)

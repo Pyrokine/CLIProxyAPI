@@ -147,11 +147,14 @@ func TestAPICallClaudeModelsReturnsConfiguredAndDraftModels(t *testing.T) {
 					http.HandlerFunc(
 						func(w http.ResponseWriter, req *http.Request) {
 							requests.Add(1)
-							if req.Method != http.MethodGet || req.Header.Get("x-api-key") != wantToken || req.Header.Get("anthropic-version") != "2023-06-01" {
+							if req.Method != http.MethodGet ||
+								req.Header.Get("x-api-key") != wantToken ||
+								req.Header.Get("anthropic-version") != "2023-06-01" {
 								t.Error("model discovery did not preserve method, API key or Anthropic version")
 							}
 							w.Header().Set("Content-Type", "application/json")
-							_, _ = w.Write([]byte(`{"data":[{"id":"synthetic-claude-sonnet","display_name":"Synthetic Sonnet","type":"model"}]}`))
+							_, _ = w.Write([]byte(`{"data":[{"id":"synthetic-claude-sonnet",` +
+								`"display_name":"Synthetic Sonnet","type":"model"}]}`))
 						},
 					),
 				)
@@ -174,7 +177,8 @@ func TestAPICallClaudeModelsReturnsConfiguredAndDraftModels(t *testing.T) {
 					t.Fatalf("models response=%+v", response)
 				}
 				current, ok := h.authManager.GetByID(auth.ID)
-				if !ok || tokenValueFromMetadata(current.Metadata) != tokenValueFromMetadata(auth.Metadata) || !current.LastRefreshedAt.Equal(auth.LastRefreshedAt) {
+				if !ok || tokenValueFromMetadata(current.Metadata) != tokenValueFromMetadata(auth.Metadata) ||
+					!current.LastRefreshedAt.Equal(auth.LastRefreshedAt) {
 					t.Fatal("model discovery changed stored OAuth state")
 				}
 			},
@@ -279,8 +283,10 @@ func TestAPICallClaudeModelsLimitsDiscoveryPurpose(t *testing.T) {
 				status: http.StatusBadRequest,
 			},
 			{
-				name:   "literal secret header",
-				mutate: func(p map[string]any) { p["header"].(map[string]string)["Authorization"] = "Bearer synthetic-literal" },
+				name: "literal secret header",
+				mutate: func(p map[string]any) {
+					p["header"].(map[string]string)["Authorization"] = "Bearer synthetic-literal"
+				},
 				status: http.StatusBadRequest,
 			},
 			{

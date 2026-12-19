@@ -113,6 +113,35 @@ func TestAuthIDForPathMatchesRelativeAuthDirectory(t *testing.T) {
 	}
 }
 
+func TestAuthUploadRejectsMalformedAliasesBeforePlugin(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "plugin.json")
+	const original = `{"type":"plugin","prefix":"original"}`
+	if err := os.WriteFile(path, []byte(original), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	h := &Handler{authManager: coreauth.NewManager(nil, nil, nil)}
+	h.pluginHost = &uploadedPluginHost{
+		parse: func(context.Context, pluginapi.AuthParseRequest) (*coreauth.Auth, bool, error) {
+			t.Fatal("invalid model aliases reached the plugin parser")
+			return nil, false, nil
+		},
+	}
+	for _, invalid := range []string{
+		`"model_aliases":[{"name":"up","alias":"down","force-mapping":"true"}]`,
+		`"model-aliases":[{"name":"up","alias":"down"},{"name":"two","alias":"second","fork":1}]`,
+		`"model_aliases":[null]`,
+	} {
+		data := []byte(`{"type":"plugin",` + invalid + `}`)
+		if err := h.saveUploadedAuth(t.Context(), dir, path, data); !errors.Is(err, errInvalidAuthUpload) {
+			t.Fatalf("invalid model aliases error = %v", err)
+		}
+		if raw, err := os.ReadFile(path); err != nil || string(raw) != original || len(h.authManager.List()) != 0 {
+			t.Fatalf("rejected upload changed the credential: %v", err)
+		}
+	}
+}
+
 func TestAuthFromUploadedFileUsesPluginStableID(t *testing.T) {
 	parser := uploadedAuthParserFunc(
 		func(_ context.Context, req pluginapi.AuthParseRequest) (*coreauth.Auth, bool, error) {

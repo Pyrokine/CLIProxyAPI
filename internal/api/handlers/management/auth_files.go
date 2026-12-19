@@ -150,6 +150,32 @@ func isWebUIRequest(c *gin.Context) bool {
 	}
 }
 
+func callbackForwardHandler(provider, targetBase string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		if provider == "codex" {
+			for _, state := range r.URL.Query()["state"] {
+				if session, ok := oauthSessions.get(state); ok && session.Provider == siwcFlowProvider {
+					// SIWC requires the initiating management session and nonce on its dedicated POST.
+					w.Header().Set("Referrer-Policy", "no-referrer")
+					w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+					_, _ = io.WriteString(w, "Paste this tab’s full address into the ChatGPT authorization dialog.")
+					return
+				}
+			}
+		}
+		target := targetBase
+		if raw := r.URL.RawQuery; raw != "" {
+			if strings.Contains(target, "?") {
+				target += "&" + raw
+			} else {
+				target += "?" + raw
+			}
+		}
+		http.Redirect(w, r, target, http.StatusFound)
+	}
+}
+
 func startCallbackForwarder(port int, provider, targetBase string) (*callbackForwarder, error) {
 	callbackForwardersMu.Lock()
 	prev := callbackForwarders[port]
@@ -169,23 +195,8 @@ func startCallbackForwarder(port int, provider, targetBase string) (*callbackFor
 	}
 	actualPort := ln.Addr().(*net.TCPAddr).Port
 
-	handler := http.HandlerFunc(
-		func(w http.ResponseWriter, r *http.Request) {
-			target := targetBase
-			if raw := r.URL.RawQuery; raw != "" {
-				if strings.Contains(target, "?") {
-					target = target + "&" + raw
-				} else {
-					target = target + "?" + raw
-				}
-			}
-			w.Header().Set("Cache-Control", "no-store")
-			http.Redirect(w, r, target, http.StatusFound)
-		},
-	)
-
 	srv := &http.Server{
-		Handler:           handler,
+		Handler:           callbackForwardHandler(provider, targetBase),
 		ReadHeaderTimeout: 5 * time.Second,
 		WriteTimeout:      5 * time.Second,
 	}
@@ -546,12 +557,12 @@ func (h *Handler) listAuthFilesFromDisk(c *gin.Context, authDir string, paginati
 			"model_quotas": nil,
 		}
 
-		// Read file to get type field
 		full := filepath.Join(authDir, name)
 		if data, errRead := os.ReadFile(full); errRead == nil {
 			fileData["type"] = gjson.GetBytes(data, "type").String()
 			fileData["email"] = gjson.GetBytes(data, "email").String()
-			if strings.EqualFold(strings.TrimSpace(fileData["type"].(string)), "claude") {
+			provider := normalizeAuthProvider(fileData["type"].(string))
+			if provider == "claude" {
 				for _, key := range []string{"organization_type", "rate_limit_tier"} {
 					value := gjson.GetBytes(data, key)
 					if value.Type == gjson.String && strings.TrimSpace(value.String()) != "" {
@@ -562,8 +573,11 @@ func (h *Handler) listAuthFilesFromDisk(c *gin.Context, authDir string, paginati
 			if projectID := strings.TrimSpace(gjson.GetBytes(data, "project_id").String()); projectID != "" {
 				fileData["project_id"] = projectID
 			}
-			if websockets, ok := authFileBoolValueFromGJSON(gjson.GetBytes(data, "websockets")); ok {
-				fileData["websockets"] = websockets
+			if metadata, err := coreauth.DecodeCredentialMetadata(data); err == nil {
+				coreauth.NormalizeCredentialMetadata(metadata)
+				auth := &coreauth.Auth{Provider: provider, Metadata: metadata}
+				sdkAuth.ApplyFileAuthKind(auth, metadata)
+				addAuthFileTransport(fileData, auth)
 			}
 		}
 		files = append(files, fileData)
@@ -885,15 +899,26 @@ func (h *Handler) buildAuthFileEntry(auth *coreauth.Auth) gin.H {
 	}
 	if !runtimeOnly && auth.AuthKind() == coreauth.AuthKindOAuth {
 		entry["requires_sign_in"] = false
-	}
-	if !runtimeOnly && auth.AuthKind() == coreauth.AuthKindOAuth && auth.LastError != nil &&
-		(auth.LastError.Code == "refresh_token_expired" || coreauth.HasDisabledInvalidGrantFailure(auth) ||
-			coreauth.HasUnauthorizedAuthFailure(auth) && auth.LastError.Message == "invalid_grant") {
-		entry["requires_sign_in"] = true
-		entry["renewal_state"] = "sign_in_required"
-		entry["next_action"] = "sign_in"
-		if statusMessage == "" {
-			entry["status_message"] = "Sign in again to renew this credential"
+		switch {
+		case strings.EqualFold(strings.TrimSpace(auth.Provider), "claude") &&
+			(auth.Disabled || auth.Status == coreauth.StatusDisabled) &&
+			(auth.Metadata["disabled_reason"] == claude.AccountOnHoldCode ||
+				auth.LastError != nil && auth.LastError.Code == claude.AccountOnHoldCode):
+			entry["disabled"] = true
+			entry["status_message"] = claude.AccountOnHoldCode
+			entry["refresh_error"] = gin.H{
+				"code": claude.AccountOnHoldCode, "message": claude.AccountOnHoldCode,
+				"http_status": http.StatusBadRequest,
+			}
+		case auth.LastError != nil && (auth.LastError.Code == "refresh_token_expired" ||
+			coreauth.HasDisabledInvalidGrantFailure(auth) ||
+			coreauth.HasUnauthorizedAuthFailure(auth) && auth.LastError.Message == "invalid_grant"):
+			entry["requires_sign_in"] = true
+			entry["renewal_state"] = "sign_in_required"
+			entry["next_action"] = "sign_in"
+			if statusMessage == "" {
+				entry["status_message"] = "Sign in again to renew this credential"
+			}
 		}
 	}
 	entry["quota"] = quotaObservationPayloadForProvider(auth.Provider, auth.Quota)
@@ -908,7 +933,7 @@ func (h *Handler) buildAuthFileEntry(auth *coreauth.Auth) gin.H {
 		if accountType != "" {
 			entry["account_type"] = accountType
 		}
-		if account != "" {
+		if account != "" && accountType != "api_key" {
 			entry["account"] = account
 		}
 	}
@@ -978,17 +1003,12 @@ func (h *Handler) buildAuthFileEntry(auth *coreauth.Auth) gin.H {
 	if note := authNoteValue(auth); note != "" {
 		entry["note"] = note
 	}
-	if websockets, ok := authWebsocketsValue(auth); ok {
-		entry["websockets"] = websockets
-	}
+	addAuthFileTransport(entry, auth)
 	if disableCooling, ok := authMetadataBool(auth, "disable_cooling", "disable-cooling"); ok {
 		entry["disable_cooling"] = disableCooling
 	}
 	if retry, ok := auth.RequestRetryOverride(); ok {
 		entry["request_retry"] = retry
-	}
-	if usingAPI, ok := authMetadataBool(auth, "using_api"); ok {
-		entry["using_api"] = usingAPI
 	}
 	if excludedModels := authFileExcludedModels(auth); len(excludedModels) > 0 {
 		entry["excluded_models"] = excludedModels
@@ -1104,34 +1124,18 @@ func extractCodexIDTokenClaims(auth *coreauth.Auth) gin.H {
 	return result
 }
 
-func authWebsocketsValue(auth *coreauth.Auth) (bool, bool) {
-	if auth == nil {
-		return false, false
-	}
-	if auth.Attributes != nil {
-		if raw := strings.TrimSpace(auth.Attributes["websockets"]); raw != "" {
-			if parsed, errParse := strconv.ParseBool(raw); errParse == nil {
-				return parsed, true
-			}
+func addAuthFileTransport(entry gin.H, auth *coreauth.Auth) {
+	for _, key := range []string{"websockets", "using_api", "http_to_websockets"} {
+		if key == "http_to_websockets" && (!strings.EqualFold(auth.Provider, "codex") ||
+			auth.AuthKind() != coreauth.AuthKindOAuth) {
+			continue
+		}
+		if enabled, ok := sdkAuth.ParseCredentialBool(auth.Attributes[key]); ok {
+			entry[key] = enabled
+		} else if enabled, ok := sdkAuth.ParseCredentialBool(auth.Metadata[key]); ok {
+			entry[key] = enabled
 		}
 	}
-	if auth.Metadata == nil {
-		return false, false
-	}
-	return authFileBoolValue(auth.Metadata["websockets"])
-}
-
-func authFileBoolValue(value any) (bool, bool) {
-	switch typed := value.(type) {
-	case bool:
-		return typed, true
-	case string:
-		parsed, errParse := strconv.ParseBool(strings.TrimSpace(typed))
-		if errParse == nil {
-			return parsed, true
-		}
-	}
-	return false, false
 }
 
 func authMetadataBool(auth *coreauth.Auth, keys ...string) (bool, bool) {
@@ -1140,7 +1144,7 @@ func authMetadataBool(auth *coreauth.Auth, keys ...string) (bool, bool) {
 	}
 	for _, key := range keys {
 		if value, ok := auth.Metadata[key]; ok {
-			if parsed, valid := authFileBoolValue(value); valid {
+			if parsed, valid := sdkAuth.ParseCredentialBool(value); valid {
 				return parsed, true
 			}
 		}
@@ -1213,7 +1217,7 @@ func syncAuthFileExcludedModelsAttribute(auth *coreauth.Auth, cfg *config.Config
 		return
 	}
 	combined := authFileExcludedModels(auth)
-	if !strings.EqualFold(strings.TrimSpace(authAttribute(auth, "auth_kind")), "apikey") && cfg != nil {
+	if auth.AuthKind() != coreauth.AuthKindAPIKey && cfg != nil {
 		provider := strings.ToLower(strings.TrimSpace(auth.Provider))
 		combined = normalizeAuthFileExcludedModels(append(combined, cfg.OAuthExcludedModels[provider]...))
 	}
@@ -1243,39 +1247,15 @@ func authProjectID(auth *coreauth.Auth) string {
 	return strings.TrimSpace(authAttribute(auth, "project_id"))
 }
 
-func authFileBoolValueFromGJSON(value gjson.Result) (bool, bool) {
-	if !value.Exists() {
-		return false, false
-	}
-	switch value.Type {
-	case gjson.True:
-		return true, true
-	case gjson.False:
-		return false, true
-	case gjson.String:
-		parsed, errParse := strconv.ParseBool(strings.TrimSpace(value.String()))
-		if errParse == nil {
-			return parsed, true
-		}
-	case gjson.Null, gjson.Number, gjson.JSON:
-		return false, false
-	}
-	return false, false
-}
-
-func syncAuthFileWebsocketsAttribute(auth *coreauth.Auth) {
-	if auth == nil {
-		return
-	}
+func setAuthFileBool(auth *coreauth.Auth, key string, value bool) {
 	if auth.Attributes == nil {
 		auth.Attributes = make(map[string]string)
 	}
-	websockets, ok := authFileBoolValue(auth.Metadata["websockets"])
-	if !ok {
-		delete(auth.Attributes, "websockets")
-		return
+	if auth.Metadata == nil {
+		auth.Metadata = make(map[string]any)
 	}
-	auth.Attributes["websockets"] = strconv.FormatBool(websockets)
+	auth.Metadata[key] = value
+	auth.Attributes[key] = strconv.FormatBool(value)
 }
 
 func authFileAccountInfo(auth *coreauth.Auth) (string, string) {
@@ -1432,6 +1412,9 @@ func authsFromUploadedFile(
 	}
 	if parser != nil {
 		coreauth.NormalizeCredentialMetadata(metadata)
+		if _, errAliases := coreauth.OAuthModelAliasesFromMetadata(metadata); errAliases != nil {
+			return nil, false, false, fmt.Errorf("%w: %w", errInvalidAuthUpload, errAliases)
+		}
 		if _, _, errProfile := coreauth.ClaudeFingerprintProfile(&coreauth.Auth{Metadata: metadata}); errProfile !=
 			nil {
 			return nil, false, false, fmt.Errorf("%w: %w", errInvalidAuthUpload, errProfile)
@@ -2044,6 +2027,8 @@ func quotaCredentialTypeForProvider(provider string) (quota.CredentialType, bool
 		return quota.TypeCopilot, true
 	case string(quota.TypeGeminiCli):
 		return quota.TypeGeminiCli, true
+	case string(quota.TypeGoogleUltra):
+		return quota.TypeGoogleUltra, true
 	case string(quota.TypeAntigravity):
 		return quota.TypeAntigravity, true
 	case string(quota.TypeKimi):
@@ -2422,10 +2407,6 @@ func authFromFileMetadata(authDir, path string, data []byte, metadata map[string
 	if errWeight := coreauth.ValidateAuthWeight(&coreauth.Auth{Metadata: metadata}); errWeight != nil {
 		return nil, false, errWeight
 	}
-	aliases, errAliases := coreauth.OAuthModelAliasesFromMetadata(metadata)
-	if errAliases != nil {
-		return nil, false, errAliases
-	}
 	provider, _ := metadata["type"].(string)
 	provider = normalizeAuthProvider(provider)
 	if provider == "" {
@@ -2443,50 +2424,6 @@ func authFromFileMetadata(authDir, path string, data []byte, metadata map[string
 	attr := map[string]string{
 		"path":   path,
 		"source": path,
-	}
-	if rawPrefix, ok := metadata["prefix"].(string); ok {
-		trimmed := strings.Trim(strings.TrimSpace(rawPrefix), "/")
-		if trimmed != "" && !strings.Contains(trimmed, "/") {
-			attr["prefix"] = trimmed
-		}
-	}
-	if rawPriority, ok := metadata["priority"]; ok {
-		switch value := rawPriority.(type) {
-		case float64:
-			attr["priority"] = strconv.Itoa(int(value))
-		case json.Number:
-			if number, err := value.Float64(); err == nil {
-				attr["priority"] = strconv.Itoa(int(number))
-			}
-		case string:
-			priority := strings.TrimSpace(value)
-			if _, errPriority := strconv.Atoi(priority); errPriority == nil {
-				attr["priority"] = priority
-			}
-		}
-	}
-	if websockets, ok := authFileBoolValue(metadata["websockets"]); ok {
-		attr["websockets"] = strconv.FormatBool(websockets)
-	}
-	if provider == "codex" {
-		planType := codex.DefaultPlanType
-		if savedPlan, ok := metadata["plan_type"].(string); ok && strings.TrimSpace(savedPlan) != "" {
-			planType = strings.TrimSpace(savedPlan)
-		} else if idToken := stringValue(metadata, "id_token"); idToken != "" {
-			if claims, errParse := codex.ParseJWTToken(idToken); errParse == nil {
-				planType = claims.GetPlanType()
-			}
-		}
-		attr["plan_type"] = planType
-	}
-	proxyURL := ""
-	if rawProxyURL, ok := metadata["proxy_url"].(string); ok {
-		proxyURL = strings.TrimSpace(rawProxyURL)
-		if proxyURL != "" {
-			if errValidate := proxyutil.ValidateProxyURL(proxyURL); errValidate != nil {
-				return nil, false, fmt.Errorf("proxy URL rejected: %w", errValidate)
-			}
-		}
 	}
 	disabled, _ := metadata["disabled"].(bool)
 	status := coreauth.StatusActive
@@ -2510,27 +2447,19 @@ func authFromFileMetadata(authDir, path string, data []byte, metadata map[string
 		Provider:      provider,
 		FileName:      filepath.Base(path),
 		Label:         label,
-		Prefix:        attr["prefix"],
 		Status:        status,
 		StatusMessage: strings.TrimSpace(statusMessage),
 		Disabled:      disabled,
 		Attributes:    attr,
-		ProxyURL:      proxyURL,
 		Metadata:      metadata,
 		CreatedAt:     time.Now(),
 		UpdatedAt:     time.Now(),
 	}
-	if errHeaders := coreauth.ApplyCustomHeadersFromMetadata(auth); errHeaders != nil {
-		return nil, false, errHeaders
+	if err := sdkAuth.ApplyFileRouting(auth); err != nil {
+		return nil, false, err
 	}
-	if errWeight := coreauth.ApplyAuthWeightMetadata(auth, metadata); errWeight != nil {
-		return nil, false, errWeight
-	}
-	if errProfile := coreauth.ApplyClaudeFingerprintProfileMetadata(auth, metadata); errProfile != nil {
-		return nil, false, errProfile
-	}
-	if errAliases := coreauth.SetOAuthModelAliasesAttribute(auth, aliases); errAliases != nil {
-		return nil, false, errAliases
+	if err := proxyutil.ValidateProxyURL(auth.ProxyURL); err != nil {
+		return nil, false, fmt.Errorf("proxy URL rejected: %w", err)
 	}
 	if hasLastRefresh {
 		auth.LastRefreshedAt = lastRefresh
@@ -2849,31 +2778,34 @@ func (h *Handler) PatchAuthFileFields(c *gin.Context) {
 	}
 
 	var req struct {
-		Name                 string            `json:"name"`
-		AuthIndex            string            `json:"auth-index"`
-		Prefix               *string           `json:"prefix"`
-		ProxyURL             *string           `json:"proxy_url"`
-		Priority             *int              `json:"priority"`
-		Weight               json.RawMessage   `json:"weight"`
-		Headers              map[string]string `json:"headers"`
-		Note                 *string           `json:"note"`
-		DisableCooling       json.RawMessage   `json:"disable_cooling"`
-		DisableCoolingLegacy json.RawMessage   `json:"disable-cooling"`
-		RequestRetry         json.RawMessage   `json:"request_retry"`
-		RequestRetryLegacy   json.RawMessage   `json:"request-retry"`
-		Websockets           *bool             `json:"websockets"`
-		UsingAPI             *bool             `json:"using_api"`
-		UseSIWC              *bool             `json:"use_siwc"`
-		SIWCRevision         string            `json:"siwc_revision"`
-		ExcludedModels       json.RawMessage   `json:"excluded_models"`
-		ExcludedModelsLegacy json.RawMessage   `json:"excluded-models"`
-		ModelAliases         json.RawMessage   `json:"model_aliases"`
-		ModelAliasesLegacy   json.RawMessage   `json:"model-aliases"`
-		RequestScopedErrors  json.RawMessage   `json:"request_scoped_errors"`
-		RequestErrorsLegacy  json.RawMessage   `json:"request-scoped-errors"`
-		FingerprintProfile   json.RawMessage   `json:"fingerprint_profile"`
-		FingerprintLegacy    json.RawMessage   `json:"fingerprint-profile"`
-		CloakCacheTTL        json.RawMessage   `json:"cloak_cache_ttl"`
+		Name                   string            `json:"name"`
+		AuthIndex              string            `json:"auth-index"`
+		Prefix                 *string           `json:"prefix"`
+		ProxyURL               *string           `json:"proxy_url"`
+		Priority               *int              `json:"priority"`
+		Weight                 json.RawMessage   `json:"weight"`
+		Headers                map[string]string `json:"headers"`
+		Note                   *string           `json:"note"`
+		DisableCooling         json.RawMessage   `json:"disable_cooling"`
+		DisableCoolingLegacy   json.RawMessage   `json:"disable-cooling"`
+		RequestRetry           json.RawMessage   `json:"request_retry"`
+		RequestRetryLegacy     json.RawMessage   `json:"request-retry"`
+		Websockets             *bool             `json:"websockets"`
+		HTTPToWebsockets       *bool             `json:"http_to_websockets"`
+		HTTPToWebsocketsLegacy *bool             `json:"http-to-websockets"`
+		UsingAPI               *bool             `json:"using_api"`
+		UsingAPILegacy         *bool             `json:"using-api"`
+		UseSIWC                *bool             `json:"use_siwc"`
+		SIWCRevision           string            `json:"siwc_revision"`
+		ExcludedModels         json.RawMessage   `json:"excluded_models"`
+		ExcludedModelsLegacy   json.RawMessage   `json:"excluded-models"`
+		ModelAliases           json.RawMessage   `json:"model_aliases"`
+		ModelAliasesLegacy     json.RawMessage   `json:"model-aliases"`
+		RequestScopedErrors    json.RawMessage   `json:"request_scoped_errors"`
+		RequestErrorsLegacy    json.RawMessage   `json:"request-scoped-errors"`
+		FingerprintProfile     json.RawMessage   `json:"fingerprint_profile"`
+		FingerprintLegacy      json.RawMessage   `json:"fingerprint-profile"`
+		CloakCacheTTL          json.RawMessage   `json:"cloak_cache_ttl"`
 	}
 	decoder := json.NewDecoder(c.Request.Body)
 	decoder.DisallowUnknownFields()
@@ -2991,6 +2923,9 @@ func (h *Handler) PatchAuthFileFields(c *gin.Context) {
 		}
 		prefix := strings.Trim(strings.TrimSpace(*req.Prefix), "/")
 		targetAuth.Prefix = prefix
+		if strings.Contains(prefix, "/") && targetAuth.Attributes[sdkAuth.AttributePluginOwned] != "true" {
+			targetAuth.Prefix = ""
+		}
 		if prefix == "" {
 			delete(targetAuth.Metadata, "prefix")
 		} else {
@@ -3150,15 +3085,24 @@ func (h *Handler) PatchAuthFileFields(c *gin.Context) {
 		}
 		changed = true
 	}
+	if req.UsingAPI == nil {
+		req.UsingAPI = req.UsingAPILegacy
+	}
 	if req.UsingAPI != nil {
-		if targetAuth.Metadata == nil {
-			targetAuth.Metadata = make(map[string]any)
+		delete(targetAuth.Metadata, "using-api")
+		setAuthFileBool(targetAuth, "using_api", *req.UsingAPI)
+		changed = true
+	}
+	if req.HTTPToWebsockets == nil {
+		req.HTTPToWebsockets = req.HTTPToWebsocketsLegacy
+	}
+	if req.HTTPToWebsockets != nil {
+		if !strings.EqualFold(targetAuth.Provider, "codex") || targetAuth.AuthKind() != coreauth.AuthKindOAuth {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "http_to_websockets requires a Codex OAuth credential"})
+			return
 		}
-		if targetAuth.Attributes == nil {
-			targetAuth.Attributes = make(map[string]string)
-		}
-		targetAuth.Metadata["using_api"] = *req.UsingAPI
-		targetAuth.Attributes["using_api"] = strconv.FormatBool(*req.UsingAPI)
+		delete(targetAuth.Metadata, "http-to-websockets")
+		setAuthFileBool(targetAuth, "http_to_websockets", *req.HTTPToWebsockets)
 		changed = true
 	}
 	excludedModels := req.ExcludedModels
@@ -3185,11 +3129,7 @@ func (h *Handler) PatchAuthFileFields(c *gin.Context) {
 		changed = true
 	}
 	if req.Websockets != nil {
-		if targetAuth.Metadata == nil {
-			targetAuth.Metadata = make(map[string]any)
-		}
-		targetAuth.Metadata["websockets"] = *req.Websockets
-		syncAuthFileWebsocketsAttribute(targetAuth)
+		setAuthFileBool(targetAuth, "websockets", *req.Websockets)
 		changed = true
 	}
 	aliasesRaw := req.ModelAliases
@@ -3682,8 +3622,8 @@ func (h *Handler) saveTokenRecord(
 			}
 			defer unlock()
 		}
-		localCodex := local && strings.EqualFold(record.Provider, "codex")
-		if localCodex || localXAI {
+		lockSnapshot := local && (relogin || xaiLogin || strings.EqualFold(record.Provider, "codex"))
+		if lockSnapshot {
 			locked, unlock, err := authfile.LockTokenFile(saveCtx, targetPath)
 			if err != nil {
 				return "", err
@@ -3693,7 +3633,7 @@ func (h *Handler) saveTokenRecord(
 		}
 		readExisting := func() (*coreauth.Auth, error) {
 			var raw []byte
-			if localCodex || xaiLogin {
+			if lockSnapshot || xaiLogin {
 				var err error
 				raw, err = authfile.ReadTokenFile(targetPath)
 				if err != nil {
@@ -3797,12 +3737,9 @@ func (h *Handler) saveTokenRecord(
 			}
 			if strings.TrimSpace(path) != "" {
 				RecordMutationEffect(saveCtx, "credential.persisted", "credential")
-				if localCodex || localXAI {
+				if lockSnapshot {
 					if !authFilePathsEqual(path, targetPath) {
-						if localXAI {
-							return path, fmt.Errorf("saved xAI credential no longer matches the selected file")
-						}
-						return path, fmt.Errorf("saved Codex credential no longer matches the selected file")
+						return path, errors.New("saved credential no longer matches the selected file")
 					}
 					lockedSnapshot, err = readExisting()
 					if err != nil {
@@ -5030,12 +4967,14 @@ func (h *Handler) RequestIFlowToken(c *gin.Context) {
 			tokenStorage.Email = identifier
 		}
 		record := &coreauth.Auth{
-			ID:         fmt.Sprintf("iflow-%s.json", identifier),
-			Provider:   "iflow",
-			FileName:   fmt.Sprintf("iflow-%s.json", identifier),
-			Storage:    tokenStorage,
-			Metadata:   map[string]any{"email": identifier, "api_key": tokenStorage.APIKey},
-			Attributes: map[string]string{"api_key": tokenStorage.APIKey},
+			ID:       fmt.Sprintf("iflow-%s.json", identifier),
+			Provider: "iflow",
+			FileName: fmt.Sprintf("iflow-%s.json", identifier),
+			Storage:  tokenStorage,
+			Metadata: map[string]any{
+				"email": identifier, "api_key": tokenStorage.APIKey, "auth_kind": coreauth.AuthKindOAuth,
+			},
+			Attributes: map[string]string{"api_key": tokenStorage.APIKey, "auth_kind": coreauth.AuthKindOAuth},
 		}
 
 		savedPath, errSave := h.saveOAuthTokenRecord(ctx, flowCfg.AuthDir, state, "iflow", record)

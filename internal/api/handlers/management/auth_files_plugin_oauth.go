@@ -518,9 +518,9 @@ func (h *Handler) restorePluginLoginPersisted(
 	authDir string,
 	snapshot pluginLoginTargetSnapshot,
 ) error {
-	store := h.tokenStoreSnapshot()
+	tokenStore := h.tokenStoreSnapshot()
 	var persistError error
-	if store == nil {
+	if tokenStore == nil {
 		persistError = fmt.Errorf("token store unavailable")
 	} else {
 		record := &coreauth.Auth{
@@ -533,12 +533,12 @@ func (h *Handler) restorePluginLoginPersisted(
 			},
 		}
 		restoreCtx := context.WithoutCancel(ctx)
-		if scopedStore, ok := store.(interface {
+		if scopedStore, ok := tokenStore.(interface {
 			SaveWithBaseDir(context.Context, string, *coreauth.Auth) (string, error)
 		}); ok {
 			_, persistError = scopedStore.SaveWithBaseDir(restoreCtx, authDir, record)
 		} else {
-			_, persistError = store.Save(restoreCtx, record)
+			_, persistError = tokenStore.Save(restoreCtx, record)
 		}
 	}
 	localError := authfile.WriteTokenFileAtomic(snapshot.path, snapshot.persisted)

@@ -211,7 +211,8 @@ func (h *Handler) APICall(c *gin.Context) {
 			if !customClaudeProbe {
 				c.JSON(
 					http.StatusForbidden,
-					gin.H{"error": "$TOKEN$ can only be used with known provider domains or a bound Claude discovery/connectivity probe"},
+					gin.H{"error": "$TOKEN$ can only be used with known provider domains or " +
+						"a bound Claude discovery/connectivity probe"},
 				)
 				return
 			}
@@ -521,6 +522,9 @@ func (h *Handler) resolveAPICallTokenWithProxy(
 ) (string, error) {
 	if draftToken != "" {
 		return draftToken, nil
+	}
+	if auth != nil && strings.EqualFold(strings.TrimSpace(auth.Provider), "google-ultra") {
+		return "", errors.New("use the Google AI Ultra quota endpoint with a stored credential")
 	}
 	if auth != nil && strings.EqualFold(strings.TrimSpace(auth.Provider), "copilot") {
 		return "", errors.New("use the Copilot quota or model endpoint with a stored Copilot credential")
@@ -1074,6 +1078,9 @@ func (h *Handler) refreshXAIOAuthAccessToken(
 		return "", nil
 	}
 	current := xaiTokenValue(auth)
+	if auth.AuthKind() == coreauth.AuthKindAPIKey {
+		return current, nil
+	}
 	storage, _ := auth.Storage.(*xaiauth.TokenStorage)
 	if current != "" && !xaiTokenNeedsRefresh(auth) {
 		return current, nil
@@ -1091,7 +1098,8 @@ func (h *Handler) refreshXAIOAuthAccessToken(
 	if refreshToken == "" {
 		return current, nil
 	}
-	before := auth.Clone()
+	before := auth
+	auth = before.Clone()
 	svc := xaiauth.NewXAIAuthWithProxyURL(cfg, h.apiCallProxyURL(cfg, auth, requestProxyURL))
 	td, err := svc.RefreshTokens(ctx, refreshToken, tokenEndpoint)
 	if err != nil {

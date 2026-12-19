@@ -91,7 +91,8 @@ func (h *Handler) resetQuota(c *gin.Context, consumeCodexCredit bool) {
 	if selected && (json.Unmarshal(req.CreditID, &creditID) != nil || json.Unmarshal(
 		req.RequestID, &requestID,
 	) != nil ||
-		strings.TrimSpace(creditID) == "" || strings.TrimSpace(requestID) == "" || len(creditID) > 256 || len(requestID) > 256 ||
+		strings.TrimSpace(creditID) == "" || strings.TrimSpace(requestID) == "" ||
+		len(creditID) > 256 || len(requestID) > 256 ||
 		strings.IndexFunc(creditID, unicode.IsControl) >= 0 || strings.IndexFunc(requestID, unicode.IsControl) >= 0) {
 		rejectMutation(c.Request.Context())
 		c.JSON(
@@ -436,7 +437,9 @@ func (h *Handler) codexResetQuotaTargetCurrent(expected quota.RefreshTarget) boo
 		return false
 	}
 	targets, _ := h.quotaScheduler.ResolveRefreshTargets([]string{expected.EntryKey})
-	return len(targets) == 1 && targets[0].EntryKey == expected.EntryKey && targets[0].Generation == expected.Generation && targets[0].AuthIndex == expected.AuthIndex && !targets[0].Disabled
+	return len(targets) == 1 && targets[0].EntryKey == expected.EntryKey &&
+		targets[0].Generation == expected.Generation && targets[0].AuthIndex == expected.AuthIndex &&
+		!targets[0].Disabled
 }
 
 func (h *Handler) codexResetBindingCurrent(expected *coreauth.Auth, cfg *config.Config) bool {

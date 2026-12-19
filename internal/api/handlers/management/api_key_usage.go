@@ -60,7 +60,7 @@ func (h *Handler) GetAPIKeyUsage(c *gin.Context) {
 	now := time.Now()
 	groups := make(map[string]map[credentialKey]*usageGroup)
 	for _, auth := range manager.List() {
-		if auth == nil {
+		if source := auth.AuthSourceKind(); source != "" && source != coreauth.AuthSourceConfig {
 			continue
 		}
 		kind, apiKey := auth.AccountInfo()

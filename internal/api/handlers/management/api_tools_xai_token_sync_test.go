@@ -30,6 +30,19 @@ func TestResolveXAIAccessTokenDoesNotUseIDToken(t *testing.T) {
 	}
 }
 
+func TestResolveXAIFileKeyDoesNotRefreshAsOAuth(t *testing.T) {
+	auth := &coreauth.Auth{
+		Provider: "xai", FileName: "example.json",
+		Metadata: map[string]any{
+			"auth_kind": "api_key", "api_key": "example-key", "refresh_token": "unused",
+			"expired": "2020-01-01T00:00:00Z", "token_endpoint": "https://example.invalid/token",
+		},
+	}
+	if token, err := (&Handler{}).resolveTokenForAuth(t.Context(), nil, auth); err != nil || token != "example-key" {
+		t.Fatalf("file API key selected an OAuth refresh: %v", err)
+	}
+}
+
 func TestResolveXAIAccessTokenUsesValidStorageWithoutRefreshing(t *testing.T) {
 	future := time.Now().Add(time.Hour).UTC().Format(time.RFC3339)
 	auth := &coreauth.Auth{

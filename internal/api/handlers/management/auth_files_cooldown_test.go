@@ -50,6 +50,38 @@ func requestAuthFileList(t *testing.T, handler *Handler) []byte {
 	return response.Body.Bytes()
 }
 
+func TestListAuthFilesShowsPersistedClaudeHoldWithoutSignIn(t *testing.T) {
+	manager := coreauth.NewManager(nil, nil, nil)
+	registerCooldownTestAuth(
+		t, manager, &coreauth.Auth{
+			ID: "hold", Provider: "claude", Disabled: true, Status: coreauth.StatusDisabled,
+			Metadata: map[string]any{"auth_kind": "oauth", "disabled": true, "disabled_reason": "account_on_hold"},
+		},
+	)
+	data := requestAuthFileList(t, &Handler{authManager: manager})
+	var list struct {
+		Files []struct {
+			Disabled       bool   `json:"disabled"`
+			StatusMessage  string `json:"status_message"`
+			RequiresSignIn *bool  `json:"requires_sign_in"`
+			NextAction     string `json:"next_action"`
+			RefreshError   struct {
+				Code       string `json:"code"`
+				HTTPStatus int    `json:"http_status"`
+			} `json:"refresh_error"`
+		} `json:"files"`
+	}
+	if err := json.Unmarshal(data, &list); err != nil || len(list.Files) != 1 {
+		t.Fatalf("list held account: %v, entries=%d", err, len(list.Files))
+	}
+	entry := list.Files[0]
+	if !entry.Disabled || entry.StatusMessage != "account_on_hold" || entry.RequiresSignIn == nil ||
+		*entry.RequiresSignIn || entry.NextAction != "" || entry.RefreshError.Code != "account_on_hold" ||
+		entry.RefreshError.HTTPStatus != http.StatusBadRequest {
+		t.Fatalf("unexpected held account state: %+v", entry)
+	}
+}
+
 func TestListAuthFilesPublishesReadOnlyCooldownSnapshot(t *testing.T) {
 	manager := coreauth.NewManager(nil, nil, nil)
 	manager.SetConfig(&config.Config{})

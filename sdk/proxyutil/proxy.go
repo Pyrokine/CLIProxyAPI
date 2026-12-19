@@ -180,7 +180,7 @@ func ResolvePublicHost(hostname string) (string, bool) {
 	}
 	ip, errParse := netip.ParseAddr(hostname)
 	if errParse == nil {
-		if isPrivateIP(net.IP(ip.WithZone("").Unmap().AsSlice())) {
+		if isPrivateIP(ip.WithZone("").Unmap().AsSlice()) {
 			return "", true
 		}
 		return hostname, false
@@ -191,7 +191,7 @@ func ResolvePublicHost(hostname string) (string, bool) {
 	}
 	for _, addr := range addrs {
 		parsed, errParse := netip.ParseAddr(addr)
-		if errParse != nil || isPrivateIP(net.IP(parsed.WithZone("").Unmap().AsSlice())) {
+		if errParse != nil || isPrivateIP(parsed.WithZone("").Unmap().AsSlice()) {
 			return "", true
 		}
 	}

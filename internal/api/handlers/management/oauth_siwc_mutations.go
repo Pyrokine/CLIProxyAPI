@@ -15,6 +15,7 @@ import (
 	authfile "github.com/Pyrokine/CLIProxyAPI/v6/internal/auth"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/auth/codex"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/util"
+	sdkAuth "github.com/Pyrokine/CLIProxyAPI/v6/sdk/auth"
 	coreauth "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/auth"
 )
 
@@ -78,7 +79,7 @@ func readSIWCBindTarget(authDir string, target *coreauth.Auth) (
 		stringValue(metadata, "id_token") != stringValue(target.Metadata, "id_token") {
 		return dir, path, nil, nil, errors.New("the Codex OAuth target changed or is invalid")
 	}
-	if enabled, ok := authFileBoolValue(metadata["disabled"]); ok && enabled {
+	if enabled, ok := sdkAuth.ParseCredentialBool(metadata["disabled"]); ok && enabled {
 		return dir, path, nil, nil, errors.New("the Codex OAuth target is disabled")
 	}
 	return dir, path, raw, metadata, nil

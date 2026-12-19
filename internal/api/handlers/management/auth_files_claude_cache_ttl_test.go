@@ -77,7 +77,8 @@ func TestPatchClaudeOAuthCacheTTL(t *testing.T) {
 						t.Fatalf("cache TTL = %#v, want %q", got, test.want)
 					}
 				}
-				if test.status != http.StatusOK && (string(raw) != string(before) || current.Metadata["note"] != "original") {
+				if test.status != http.StatusOK &&
+					(string(raw) != string(before) || current.Metadata["note"] != "original") {
 					t.Fatal("rejected TTL changed credential settings")
 				}
 			},

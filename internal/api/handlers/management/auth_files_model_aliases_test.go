@@ -1,6 +1,7 @@
 package management
 
 import (
+	"context"
 	"net/http"
 	"path/filepath"
 	"testing"
@@ -8,7 +9,50 @@ import (
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/config"
 	sdkauth "github.com/Pyrokine/CLIProxyAPI/v6/sdk/auth"
 	coreauth "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/auth"
+	"github.com/Pyrokine/CLIProxyAPI/v6/sdk/pluginapi"
 )
+
+func TestCredentialPrefixMatchesFileReload(t *testing.T) {
+	for _, plugin := range []bool{false, true} {
+		dir := t.TempDir()
+		store := sdkauth.NewFileTokenStore()
+		store.SetBaseDir(dir)
+		manager := coreauth.NewManager(store, nil, nil)
+		h := &Handler{authManager: manager, tokenStore: store, cfg: &config.Config{AuthDir: dir}}
+		path := filepath.Join(dir, "sample.json")
+		ctx := t.Context()
+		want := ""
+		if plugin {
+			host := &uploadedPluginHost{}
+			host.parse = func(_ context.Context, r pluginapi.AuthParseRequest) (*coreauth.Auth, bool, error) {
+				return &coreauth.Auth{
+					ID: r.FileName, FileName: r.FileName, Provider: "sample",
+					Metadata: map[string]any{"type": "sample"},
+				}, true, nil
+			}
+			h.pluginHost = host
+			ctx = sdkauth.WithPluginAuthParser(ctx, host)
+			want = "team/project"
+		}
+		data := []byte(`{"type":"sample","auth_kind":"oauth","plugin_owned":true,"note":"retain"}`)
+		if err := h.saveUploadedAuth(ctx, dir, path, data); err != nil {
+			t.Fatal(err)
+		}
+		resp := runConfigListRequest(
+			h.PatchAuthFileFields, http.MethodPatch, "/auth-files/fields",
+			`{"name":"sample.json","prefix":"/team/project/"}`,
+		)
+		if resp.Code != http.StatusOK {
+			t.Fatalf("patch returned %d: %s", resp.Code, resp.Body.String())
+		}
+		current, ok := manager.GetByID("sample.json")
+		loaded, err := store.List(ctx)
+		if err != nil || !ok || len(loaded) != 1 || loaded[0].Prefix != want || current.Prefix != want ||
+			coreauth.IsPluginVirtualAuth(current) || loaded[0].Metadata["note"] != "retain" {
+			t.Fatalf("prefix did not survive reload: plugin=%t error=%v", plugin, err)
+		}
+	}
+}
 
 func TestAuthFileClearingAliasRestoresParserDefaultImmediately(t *testing.T) {
 	dir := t.TempDir()
@@ -33,6 +77,19 @@ func TestAuthFileClearingAliasRestoresParserDefaultImmediately(t *testing.T) {
 		t.Fatal(err)
 	}
 	h := &Handler{authManager: manager}
+	for _, raw := range []string{
+		`"model_aliases":[{"name":"model","alias":"invalid","force-mapping":"true"}]`,
+		`"model-aliases":[{"name":"model","alias":"one"},{"name":"bad","alias":"two","fork":1}]`,
+		`"model_aliases":[null]`,
+	} {
+		resp := runConfigListRequest(
+			h.PatchAuthFileFields, http.MethodPatch, "/auth-files/fields",
+			`{"name":"`+name+`",`+raw+`}`,
+		)
+		if resp.Code != http.StatusBadRequest {
+			t.Fatalf("malformed aliases returned %d", resp.Code)
+		}
+	}
 	for _, tc := range []struct{ aliases, want string }{
 		{`[{"name":"model","alias":"operator-override"}]`, "operator-override"},
 		{"null", "plugin-default"},

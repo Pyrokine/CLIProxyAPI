@@ -80,7 +80,8 @@ func TestClaudeManagementLoginKeepsProfileFailureDistinct(t *testing.T) {
 						t.Fatalf("saved %s = %#v, want %q", key, got, want)
 					}
 				}
-				if saved["note"] != "keep" || saved["prefix"] != "team" || saved["proxy_url"] != "http://proxy.example.invalid" || saved["access_token"] != "new" {
+				if saved["note"] != "keep" || saved["prefix"] != "team" ||
+					saved["proxy_url"] != "http://proxy.example.invalid" || saved["access_token"] != "new" {
 					t.Fatalf("login settings = %#v", saved)
 				}
 			},
@@ -161,7 +162,8 @@ func TestAuthFileRecoveryProjectionUsesBooleanAndAction(t *testing.T) {
 		Code: "refresh_token_expired", Message: "expired", HTTPStatus: http.StatusUnauthorized,
 	}
 	entry = h.buildAuthFileEntry(auth)
-	if entry["requires_sign_in"] != true || entry["renewal_state"] != "sign_in_required" || entry["next_action"] != "sign_in" {
+	if entry["requires_sign_in"] != true || entry["renewal_state"] != "sign_in_required" ||
+		entry["next_action"] != "sign_in" {
 		t.Fatalf("recovery projection = %#v", entry)
 	}
 }

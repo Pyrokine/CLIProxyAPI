@@ -271,10 +271,22 @@ func TestSIWCBindingRequiresConfiguredAppAndSession(t *testing.T) {
 				if err != nil || link.Query().Get("client_id") != clientID || start["nonce"] != proof {
 					t.Fatalf("unexpected bind result: %v", err)
 				}
-				callback := fmt.Sprintf(
-					`{"state":%q,"provider":"siwc","redirect_url":%q}`, state,
-					"http://127.0.0.1:1455/auth/callback?state="+state+"&code=synthetic-code",
-				)
+				redirect := "http://127.0.0.1:1455/auth/callback?state=" + state + "&code=synthetic-code"
+				forward := callbackForwardHandler("codex", "http://127.0.0.1:8317/codex/callback")
+				response := httptest.NewRecorder()
+				forward.ServeHTTP(response, httptest.NewRequest(http.MethodGet, redirect, nil))
+				if response.Code != http.StatusOK || response.Header().Get("Location") != "" ||
+					response.Header().Get("Cache-Control") != "no-store" ||
+					strings.Contains(response.Body.String(), "synthetic-code") {
+					t.Fatal("Codex forwarder redirected or exposed a pending SIWC callback")
+				}
+				response = httptest.NewRecorder()
+				forward.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/auth/callback?state=ordinary", nil))
+				if response.Code != http.StatusFound ||
+					!strings.HasSuffix(response.Header().Get("Location"), "?state=ordinary") {
+					t.Fatal("ordinary Codex redirect changed")
+				}
+				callback := fmt.Sprintf(`{"state":%q,"provider":"siwc","redirect_url":%q}`, state, redirect)
 				req(
 					h.PostOAuthCallback, http.MethodPost, "/oauth-callback", callback, owner, proof,
 					http.StatusBadRequest,

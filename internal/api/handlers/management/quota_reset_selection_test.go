@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -15,10 +16,15 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
+const selectedResetCreditsJSON = `{"rate_limit_reset_credits":{"available_count":2},` +
+	`"rate_limit_reset_credits_details":{"credits":[` +
+	`{"id":"selected+001","reset_type":"codex_rate_limits","status":"available","expires_at":%q},` +
+	`{"id":"other","reset_type":"codex_rate_limits","status":"available","expires_at":%q}]}}`
+
 func selectedResetFixture(t *testing.T) *codexResetProbeFixture {
 	t.Helper()
 	data := fmt.Sprintf(
-		`{"rate_limit_reset_credits":{"available_count":2},"rate_limit_reset_credits_details":{"credits":[{"id":"selected+001","reset_type":"codex_rate_limits","status":"available","expires_at":%q},{"id":"other","reset_type":"codex_rate_limits","status":"available","expires_at":%q}]}}`,
+		selectedResetCreditsJSON,
 		time.Now().Add(time.Hour).UTC().Format(time.RFC3339Nano),
 		time.Now().Add(2*time.Hour).UTC().Format(time.RFC3339Nano),
 	)
@@ -29,9 +35,7 @@ func selectedResetFixture(t *testing.T) *codexResetProbeFixture {
 
 func selectedResetRequest(h *Handler, authIndex string, fields map[string]string) *httptest.ResponseRecorder {
 	body := map[string]string{"auth_index": authIndex}
-	for key, value := range fields {
-		body[key] = value
-	}
+	maps.Copy(body, fields)
 	encoded, _ := json.Marshal(body)
 	response := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(response)
@@ -143,7 +147,7 @@ func TestSelectedCodexResetNullAndExpiredCreditAreRejected(t *testing.T) {
 		t.Fatalf("null selection consumed: %d %s", response.Code, response.Body)
 	}
 	expired := fmt.Sprintf(
-		`{"rate_limit_reset_credits":{"available_count":2},"rate_limit_reset_credits_details":{"credits":[{"id":"selected+001","reset_type":"codex_rate_limits","status":"available","expires_at":%q},{"id":"other","reset_type":"codex_rate_limits","status":"available","expires_at":%q}]}}`,
+		selectedResetCreditsJSON,
 		time.Now().Add(-time.Hour).UTC().Format(time.RFC3339Nano),
 		time.Now().Add(time.Hour).UTC().Format(time.RFC3339Nano),
 	)

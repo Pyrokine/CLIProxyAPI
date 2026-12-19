@@ -32,6 +32,23 @@ func TestRegisterAuthFromFileParsesCredentialOptions(t *testing.T) {
 			get:     func(auth *coreauth.Auth) string { return auth.Attributes["websockets"] },
 		},
 		{
+			name:    "HTTP to WebSocket alias",
+			payload: `{"type":"codex","auth_kind":"oauth2","http-to-websockets":"true"}`,
+			want:    "true",
+			get:     func(auth *coreauth.Auth) string { return auth.Attributes["http_to_websockets"] },
+		},
+		{
+			name:    "file API key ignores HTTP to WebSocket",
+			payload: `{"type":"codex","auth_kind":"api-key","http_to_websockets":true}`,
+			get:     func(auth *coreauth.Auth) string { return auth.Attributes["http_to_websockets"] },
+		},
+		{
+			name:    "file API key with legacy email",
+			payload: `{"type":"codex","email":"user@example.com","auth_kind":"api-key"}`,
+			want:    coreauth.AuthKindAPIKey,
+			get:     func(auth *coreauth.Auth) string { return auth.Attributes[coreauth.AttributeAuthKind] },
+		},
+		{
 			name:    "private proxy URL",
 			payload: `{"type":"codex","email":"user@example.com","proxy_url":"http://127.0.0.1:8080"}`,
 			want:    "http://127.0.0.1:8080",
@@ -398,6 +415,88 @@ func TestPatchAuthFileFieldsUpdatesWebsockets(t *testing.T) {
 	store.mu.Unlock()
 	if persisted == nil || persisted.Metadata["websockets"] != true {
 		t.Fatalf("persisted websockets = %#v", persisted)
+	}
+}
+
+func TestPatchAuthFileFieldsCodexHTTPToWebsockets(t *testing.T) {
+	dir := t.TempDir()
+	store := sdkauth.NewFileTokenStore()
+	store.SetBaseDir(dir)
+	manager := coreauth.NewManager(store, nil, nil)
+	h := &Handler{cfg: &config.Config{AuthDir: dir}, authManager: manager, tokenStore: store}
+	path := filepath.Join(dir, "codex.json")
+	source := []byte(`{"type":"codex","auth_kind":"oauth","websockets":false}`)
+	if err := h.saveUploadedAuth(t.Context(), dir, path, source); err != nil {
+		t.Fatal(err)
+	}
+	for _, patch := range []struct {
+		body string
+		want bool
+	}{
+		{`{"name":"codex.json","http-to-websockets":true}`, true},
+		{`{"name":"codex.json","http_to_websockets":false,"http-to-websockets":true}`, false},
+	} {
+		response := runConfigListRequest(h.PatchAuthFileFields, http.MethodPatch, "/auth-files/fields", patch.body)
+		if response.Code != http.StatusOK {
+			t.Fatalf("patch failed: %d %s", response.Code, response.Body.String())
+		}
+		current, _ := manager.GetByID("codex.json")
+		loaded, _, err := authFromFile(dir, path, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, credential := range []*coreauth.Auth{current, loaded} {
+			entry := h.buildAuthFileEntry(credential)
+			if entry["http_to_websockets"] != patch.want || entry["websockets"] != false ||
+				credential.Metadata["http-to-websockets"] != nil {
+				t.Fatal("transport preference changed the downstream WebSocket setting or failed to persist")
+			}
+		}
+	}
+}
+
+func TestAuthFileTransportDiskAndUpload(t *testing.T) {
+	for _, tc := range []struct {
+		provider, kind string
+		allow          bool
+	}{
+		{"codex", "oauth2", true}, {"codex", "api_key", false}, {"xai", "oauth", false},
+	} {
+		dir := t.TempDir()
+		store := sdkauth.NewFileTokenStore()
+		store.SetBaseDir(dir)
+		manager := coreauth.NewManager(store, nil, nil)
+		h := &Handler{cfg: &config.Config{AuthDir: dir}, authManager: manager, tokenStore: store}
+		source := fmt.Sprintf(
+			`{"type":%q,"auth_kind":%q,"http-to-websockets":true,"using-api":"false"}`,
+			tc.provider, tc.kind,
+		)
+		if err := h.saveUploadedAuth(t.Context(), dir, filepath.Join(dir, "test.json"), []byte(source)); err != nil {
+			t.Fatal(err)
+		}
+		for _, handler := range []*Handler{h, {cfg: h.cfg}} {
+			response := runConfigListRequest(handler.ListAuthFiles, http.MethodGet, "/auth-files", "")
+			var result struct {
+				Files []map[string]any `json:"files"`
+			}
+			if err := json.Unmarshal(response.Body.Bytes(), &result); err != nil || len(result.Files) != 1 {
+				t.Fatalf("list status=%d error=%v", response.Code, err)
+			}
+			file := result.Files[0]
+			enabled, present := file["http_to_websockets"]
+			if file["using_api"] != false || present != tc.allow || present && enabled != true {
+				t.Fatalf("wrong transport options: provider=%s kind=%s", tc.provider, tc.kind)
+			}
+		}
+		if !tc.allow {
+			resp := runConfigListRequest(
+				h.PatchAuthFileFields, http.MethodPatch, "/auth-files/fields",
+				`{"name":"test.json","http_to_websockets":true}`,
+			)
+			if resp.Code != http.StatusBadRequest {
+				t.Fatalf("patch accepted %s %s: %d", tc.provider, tc.kind, resp.Code)
+			}
+		}
 	}
 }
 

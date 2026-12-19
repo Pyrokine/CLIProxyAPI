@@ -60,6 +60,22 @@ func TestGetAPIKeyUsage_GroupsByProviderAndAPIKey(t *testing.T) {
 		t.Fatalf("register claude auth: %v", err)
 	}
 
+	for id, source := range map[string]map[string]string{
+		"file":    {"source": "example.json"},
+		"virtual": {"runtime_only": "true", "source_backend": "file"},
+		"mirror":  {"source_backend": "objectstore", "path": "mirror.json"},
+		"stored":  {"source_backend": "postgres"},
+	} {
+		source["auth_kind"], source["api_key"], source["base_url"] = "apikey", "codex-key", "https://codex.example.com"
+		if _, err := manager.Register(
+			t.Context(), &coreauth.Auth{ID: id, Provider: "codex", Attributes: source},
+		); err != nil {
+			t.Fatal(err)
+		}
+		manager.MarkResult(
+			t.Context(), coreauth.Result{AuthID: id, Provider: "codex", Model: "gpt-5", Success: true},
+		)
+	}
 	manager.MarkResult(
 		context.Background(), coreauth.Result{AuthID: "codex-auth", Provider: "codex", Model: "gpt-5", Success: true},
 	)

@@ -37,7 +37,10 @@ func TestValidateCodexSelectedResetCredit(t *testing.T) {
 	} {
 		t.Run(
 			tc.name, func(t *testing.T) {
-				payload := []byte(`{"rate_limit_reset_credits":{"available_count":2},"rate_limit_reset_credits_details":{"credits":[` + tc.credits + `]}}`)
+				payload := []byte(
+					`{"rate_limit_reset_credits":{"available_count":2},` +
+						`"rate_limit_reset_credits_details":{"credits":[` + tc.credits + `]}}`,
+				)
 				if err := ValidateCodexResetCredit(payload, tc.id, now); (err == nil) != tc.valid {
 					t.Fatalf("valid=%v error=%v", tc.valid, err)
 				}

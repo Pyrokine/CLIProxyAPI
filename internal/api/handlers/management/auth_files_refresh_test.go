@@ -329,6 +329,14 @@ func newBulkRefreshHandler(t *testing.T, executor *bulkRefreshExecutor, count in
 	); errRegister != nil {
 		t.Fatalf("register no-refresh auth: %v", errRegister)
 	}
+	if _, err := manager.Register(
+		t.Context(), &coreauth.Auth{
+			ID: "bulk-key", FileName: "bulk-key.json", Provider: executor.Identifier(), Status: coreauth.StatusActive,
+			Metadata: map[string]any{"auth_kind": "api-key", "refresh_token": "synthetic-stale"},
+		},
+	); err != nil {
+		t.Fatal(err)
+	}
 	cfg := &config.Config{AuthAutoRefreshWorkers: 2}
 	manager.SetConfig(cfg)
 	return NewHandlerWithoutConfigFilePath(cfg, manager), disabled
@@ -458,6 +466,10 @@ func TestMetaManualRefreshCapabilityDoesNotExposeTokens(t *testing.T) {
 		available  bool
 	}{
 		{name: "API key only", attributes: map[string]string{"api_key": "secret-api-key"}},
+		{
+			name:     "file API key with stale DCA",
+			metadata: map[string]any{"auth_kind": "api_key", "dca_token": "dca:secret-metadata"},
+		},
 		{
 			name: "DCA in attributes", attributes: map[string]string{"dca_token": "dca:secret-attribute"},
 			available: true,
@@ -599,6 +611,7 @@ func TestRefreshAllAuthFilesOnlyAttemptsMintableMeta(t *testing.T) {
 			metadata: map[string]any{"dca_token": "dca:fixture"},
 		},
 		{id: "meta-api-key", attributes: map[string]string{"auth_kind": "oauth", "api_key": "fixture-api-key"}},
+		{id: "meta-file-key", metadata: map[string]any{"auth_kind": "api-key", "dca_token": "dca:fixture"}},
 		{
 			id: "meta-config", attributes: map[string]string{
 				"auth_kind": "apikey", "source_backend": "config", "api_key": "fixture-api-key",

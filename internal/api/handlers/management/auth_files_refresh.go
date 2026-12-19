@@ -70,7 +70,8 @@ func (h *Handler) RefreshAuthFile(c *gin.Context) {
 		c.JSON(http.StatusNotFound, gin.H{"error": "auth_file_not_found"})
 		return
 	}
-	if isMetaAuthFile(targetAuth) && !metaManualRefreshAvailable(targetAuth) {
+	if targetAuth.AuthKind() == coreauth.AuthKindAPIKey ||
+		isMetaAuthFile(targetAuth) && !metaManualRefreshAvailable(targetAuth) {
 		c.JSON(http.StatusConflict, gin.H{"error": "credential_refresh_unavailable"})
 		return
 	}
@@ -160,7 +161,7 @@ func isMetaAuthFile(auth *coreauth.Auth) bool {
 }
 
 func metaManualRefreshAvailable(auth *coreauth.Auth) bool {
-	if auth == nil || coreauth.IsConfigAPIKeyAuth(auth) {
+	if auth == nil || auth.AuthKind() == coreauth.AuthKindAPIKey {
 		return false
 	}
 	if strings.TrimSpace(auth.Attributes["dca_token"]) != "" ||
@@ -184,7 +185,8 @@ func metaManualRefreshAvailable(auth *coreauth.Auth) bool {
 func refreshableAuthFiles(auths []*coreauth.Auth) []*coreauth.Auth {
 	targets := make([]*coreauth.Auth, 0, len(auths))
 	for _, auth := range auths {
-		if auth == nil || auth.Disabled || auth.Status == coreauth.StatusDisabled {
+		if auth == nil || auth.Disabled || auth.Status == coreauth.StatusDisabled ||
+			auth.AuthKind() == coreauth.AuthKindAPIKey {
 			continue
 		}
 		if isMetaAuthFile(auth) {

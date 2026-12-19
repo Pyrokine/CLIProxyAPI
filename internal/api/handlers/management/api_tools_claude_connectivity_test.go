@@ -12,7 +12,8 @@ import (
 	coreauth "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/auth"
 )
 
-const syntheticClaudeConnectivityData = `{"model":"synthetic-qwen-model","max_tokens":8,"messages":[{"role":"user","content":"Hi"}]}`
+const syntheticClaudeConnectivityData = `{"model":"synthetic-qwen-model","max_tokens":8,` +
+	`"messages":[{"role":"user","content":"Hi"}]}`
 
 func runAPICallClaudeConnectivity(
 	t *testing.T,
@@ -103,14 +104,20 @@ func TestAPICallClaudeConnectivityUsesConfiguredAndDraftAPIKeys(t *testing.T) {
 					http.HandlerFunc(
 						func(w http.ResponseWriter, req *http.Request) {
 							requests.Add(1)
-							if req.Method != http.MethodPost || req.Header.Get("x-api-key") != wantToken || req.Header.Get("anthropic-version") != "2023-06-01" || req.Header.Get("Content-Type") != "application/json" {
-								t.Error("connectivity probe did not preserve method, API key, version or JSON content type")
+							if req.Method != http.MethodPost ||
+								req.Header.Get("x-api-key") != wantToken ||
+								req.Header.Get("anthropic-version") != "2023-06-01" ||
+								req.Header.Get("Content-Type") != "application/json" {
+								t.Error(
+									"connectivity probe did not preserve method, API key, version or JSON content type",
+								)
 							}
 							var payload map[string]any
 							if err := json.NewDecoder(req.Body).Decode(&payload); err != nil {
 								t.Errorf("decode connectivity payload: %v", err)
 							}
-							if len(payload) != 3 || payload["model"] != "synthetic-qwen-model" || payload["max_tokens"] != float64(8) {
+							if len(payload) != 3 || payload["model"] != "synthetic-qwen-model" ||
+								payload["max_tokens"] != float64(8) {
 								t.Errorf("unexpected connectivity payload: %v", payload)
 							}
 							w.Header().Set("Content-Type", "application/json")
@@ -135,7 +142,8 @@ func TestAPICallClaudeConnectivityUsesConfiguredAndDraftAPIKeys(t *testing.T) {
 					t.Fatalf("connectivity response=%+v", response)
 				}
 				current, ok := h.authManager.GetByID(auth.ID)
-				if !ok || tokenValueFromMetadata(current.Metadata) != tokenValueFromMetadata(auth.Metadata) || !current.LastRefreshedAt.Equal(auth.LastRefreshedAt) {
+				if !ok || tokenValueFromMetadata(current.Metadata) != tokenValueFromMetadata(auth.Metadata) ||
+					!current.LastRefreshedAt.Equal(auth.LastRefreshedAt) {
 					t.Fatal("connectivity probe changed stored OAuth state")
 				}
 			},
@@ -243,7 +251,7 @@ func TestAPICallClaudeConnectivityLimitsProbeBody(t *testing.T) {
 			},
 			{
 				name: "escaped model placeholder", data: strings.Replace(
-					syntheticClaudeConnectivityData, "synthetic-qwen-model", string('\\')+"u0024TOKEN"+string('\\')+"u0024",
+					syntheticClaudeConnectivityData, "synthetic-qwen-model", `\u0024TOKEN\u0024`,
 					1,
 				),
 			},
@@ -380,8 +388,10 @@ func TestAPICallClaudeConnectivityLimitsMethodTargetAndHeaders(t *testing.T) {
 				status: http.StatusBadRequest,
 			},
 			{
-				name:   "literal secret header",
-				mutate: func(p map[string]any) { p["header"].(map[string]string)["Authorization"] = "Bearer synthetic-literal" },
+				name: "literal secret header",
+				mutate: func(p map[string]any) {
+					p["header"].(map[string]string)["Authorization"] = "Bearer synthetic-literal"
+				},
 				status: http.StatusBadRequest,
 			},
 			{
@@ -543,7 +553,8 @@ func TestAPICallClaudeConnectivityForwardsOnlyValidatedJSONValues(t *testing.T) 
 	for _, data := range []string{
 		` { "messages": [ { "content": "Hi", "role": "user" } ], "max_tokens": 8, "model": "synthetic-qwen-model" } `,
 		`{"model":"synthetic-qwen-model","max_tokens":8000,"max_tokens":8,"messages":[{"role":"user","content":"Hi"}]}`,
-		`{"model":"synthetic-qwen-model","max_tokens":8,"messages":[{"role":"user","content":"business request","content":"Hi"}]}`,
+		`{"model":"synthetic-qwen-model","max_tokens":8,` +
+			`"messages":[{"role":"user","content":"business request","content":"Hi"}]}`,
 	} {
 		t.Run(
 			data, func(t *testing.T) {
@@ -556,7 +567,8 @@ func TestAPICallClaudeConnectivityForwardsOnlyValidatedJSONValues(t *testing.T) 
 							if err != nil {
 								t.Errorf("read request: %v", err)
 							}
-							if string(forwarded) != `{"max_tokens":8,"messages":[{"content":"Hi","role":"user"}],"model":"synthetic-qwen-model"}` {
+							if string(forwarded) != `{"max_tokens":8,"messages":[{"content":"Hi","role":"user"}],`+
+								`"model":"synthetic-qwen-model"}` {
 								t.Errorf("unvalidated probe values were forwarded: %s", forwarded)
 							}
 							_, _ = w.Write([]byte(`{"type":"message"}`))
