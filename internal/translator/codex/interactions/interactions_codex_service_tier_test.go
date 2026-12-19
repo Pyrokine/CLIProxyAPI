@@ -12,7 +12,8 @@ func TestInteractionsCodexTierAliasPriority(t *testing.T) {
 		{`"service_tier":null,"generationConfig":{"serviceTier":" ULTRAFAST "}`, "ultrafast"},
 		{`"service_tier":3,"generation_config":{"service_tier":false,"serviceTier":"fast"}`, "priority"},
 		{
-			`"service_tier":"default","generation_config":{"service_tier":"bad"},"generationConfig":{"service_tier":"priority"}`,
+			`"service_tier":"default","generation_config":{"service_tier":"bad"},` +
+				`"generationConfig":{"service_tier":"priority"}`,
 			"priority",
 		},
 		{`"generation_config":{"service_tier":7}`, ""},

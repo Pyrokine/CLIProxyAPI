@@ -446,7 +446,7 @@ func TestCodexClaudeArgumentsOwnBufferAndRejectConflicts(t *testing.T) {
 		t.Fatal("post-completion delta accepted")
 	}
 	pending := &codexClaudeFunctionBlock{}
-	for i := 0; i < 10000; i++ {
+	for range 10000 {
 		if err := updateCodexClaudeFunctionArguments(pending, "a", true); err != nil {
 			t.Fatal(err)
 		}
@@ -463,7 +463,7 @@ func TestCodexClaudeArgumentsOwnBufferAndRejectConflicts(t *testing.T) {
 	small := testing.AllocsPerRun(
 		2, func() {
 			b := &codexClaudeFunctionBlock{}
-			for i := 0; i < 1000; i++ {
+			for range 1000 {
 				_ = updateCodexClaudeFunctionArguments(b, "abcdefgh", true)
 			}
 		},
@@ -471,7 +471,7 @@ func TestCodexClaudeArgumentsOwnBufferAndRejectConflicts(t *testing.T) {
 	large := testing.AllocsPerRun(
 		2, func() {
 			b := &codexClaudeFunctionBlock{}
-			for i := 0; i < 10000; i++ {
+			for range 10000 {
 				_ = updateCodexClaudeFunctionArguments(b, "abcdefgh", true)
 			}
 		},

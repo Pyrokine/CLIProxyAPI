@@ -62,8 +62,9 @@ type codexCommentaryWirePhases struct {
 }
 
 func codexCommentaryPhases(ctx context.Context, opts cliproxyexecutor.Options) *codexCommentaryWirePhases {
-	if translatorcommon.CodexCommentaryFromContext(ctx).Selected &&
-		cliproxyexecutor.ResponseFormatOrSource(opts) == sdktranslator.FormatClaude {
+	format := cliproxyexecutor.ResponseFormatOrSource(opts)
+	if format == sdktranslator.FormatOpenAI ||
+		(format == sdktranslator.FormatClaude && translatorcommon.CodexCommentaryFromContext(ctx).Selected) {
 		return &codexCommentaryWirePhases{
 			items: make(map[string]string), positions: make(map[int64]codexCommentaryPhase),
 		}

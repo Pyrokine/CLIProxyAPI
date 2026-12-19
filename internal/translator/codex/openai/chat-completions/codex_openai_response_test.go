@@ -116,8 +116,8 @@ func TestConvertCodexResponseToOpenAI_NonStreamMultiMessageEmptyTrailingKeepsCon
 		&param,
 	)
 
-	if got := gjson.GetBytes(out, "choices.0.message.content").String(); got != "answer one and two" {
-		t.Fatalf("content = %q, want concatenated non-empty text; output: %s", got, out)
+	if got := gjson.GetBytes(out, "choices.0.message.content").String(); got != "answer one\n\n and two" {
+		t.Fatalf("content = %q, want separated non-empty messages; output: %s", got, out)
 	}
 	if got := gjson.GetBytes(out, "choices.0.message.reasoning_content").String(); got != "think one and two" {
 		t.Fatalf("reasoning = %q, want concatenated non-empty text; output: %s", got, out)

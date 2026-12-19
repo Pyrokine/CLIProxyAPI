@@ -211,15 +211,7 @@ func ConvertCodexResponseToGemini(
 				emitImage(event, item, "result")
 			}
 		}
-		template, _ = sjson.SetBytes(
-			template, "usageMetadata.promptTokenCount", rootResult.Get("response.usage.input_tokens").Int(),
-		)
-		template, _ = sjson.SetBytes(
-			template, "usageMetadata.candidatesTokenCount", rootResult.Get("response.usage.output_tokens").Int(),
-		)
-		totalTokens := rootResult.Get("response.usage.input_tokens").Int() +
-			rootResult.Get("response.usage.output_tokens").Int()
-		template, _ = sjson.SetBytes(template, "usageMetadata.totalTokenCount", totalTokens)
+		template = setCodexGeminiUsage(template, rootResult.Get("response.usage"))
 		if typeStr == "response.incomplete" {
 			finish := codexGeminiIncompleteFinishReason(rootResult.Get("response.incomplete_details.reason").String())
 			template, _ = sjson.SetBytes(template, "candidates.0.finishReason", finish)
@@ -296,16 +288,7 @@ func ConvertCodexResponseToGeminiNonStream(
 			)
 		}
 
-		// Set usage metadata
-		if usage := responseData.Get("usage"); usage.Exists() {
-			inputTokens := usage.Get("input_tokens").Int()
-			outputTokens := usage.Get("output_tokens").Int()
-			totalTokens := inputTokens + outputTokens
-
-			template, _ = sjson.SetBytes(template, "usageMetadata.promptTokenCount", inputTokens)
-			template, _ = sjson.SetBytes(template, "usageMetadata.candidatesTokenCount", outputTokens)
-			template, _ = sjson.SetBytes(template, "usageMetadata.totalTokenCount", totalTokens)
-		}
+		template = setCodexGeminiUsage(template, responseData.Get("usage"))
 
 		// Process output content to build parts array
 		var pendingFunctionCalls [][]byte
@@ -469,4 +452,27 @@ func codexGeminiImage(item gjson.Result, field string) []byte {
 	part, _ = sjson.SetBytes(part, "inlineData.mimeType", mimeType)
 	part, _ = sjson.SetBytes(part, "inlineData.data", data)
 	return part
+}
+
+func setCodexGeminiUsage(body []byte, usage gjson.Result) []byte {
+	if !usage.IsObject() {
+		return body
+	}
+	input := usage.Get("input_tokens").Int()
+	thoughts := max(usage.Get("output_tokens_details.reasoning_tokens").Int(), 0)
+	visible := max(usage.Get("output_tokens").Int()-thoughts, 0)
+	total := usage.Get("total_tokens").Int()
+	if total <= 0 {
+		total = input + visible + thoughts
+	}
+	body, _ = sjson.SetBytes(body, "usageMetadata.promptTokenCount", input)
+	body, _ = sjson.SetBytes(body, "usageMetadata.candidatesTokenCount", visible)
+	body, _ = sjson.SetBytes(body, "usageMetadata.totalTokenCount", total)
+	if thoughts > 0 {
+		body, _ = sjson.SetBytes(body, "usageMetadata.thoughtsTokenCount", thoughts)
+	}
+	if cached := usage.Get("input_tokens_details.cached_tokens").Int(); cached > 0 {
+		body, _ = sjson.SetBytes(body, "usageMetadata.cachedContentTokenCount", cached)
+	}
+	return body
 }

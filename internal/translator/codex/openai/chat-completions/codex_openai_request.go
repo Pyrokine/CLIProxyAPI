@@ -126,13 +126,13 @@ func convertOpenAIRequestToCodexChecked(modelName string, inputRawJSON []byte, s
 	// Extract system instructions from first system message (string or text object)
 	messages := gjson.GetBytes(rawJSON, "messages")
 	type pendingToolCall struct {
-		callID       string
-		sourceCallID string
-		callType     string
-		consumed     bool
+		callID   string
+		callType string
+		consumed bool
 	}
-	var pendingToolCalls []pendingToolCall
-	ambiguousToolCallIDs := map[string]struct{}{}
+	var pendingToolCalls []*pendingToolCall
+	// Only unambiguous, explicit IDs can outlive their batch. A nil entry marks a collision.
+	unresolved := make(map[string]*pendingToolCall)
 	// if messages.IsArray() {
 	// 	arr := messages.Array()
 	// 	for i := 0; i < len(arr); i++ {
@@ -189,28 +189,25 @@ func convertOpenAIRequestToCodexChecked(modelName string, inputRawJSON []byte, s
 			switch role {
 			case "tool":
 				toolCallID := m.Get("tool_call_id").String()
-				if _, ambiguous := ambiguousToolCallIDs[toolCallID]; toolCallID != "" && ambiguous {
-					continue
+				if short := translatedIDs[toolCallID]; short != "" {
+					toolCallID = short
 				}
-
-				pendingIndex := -1
-				for index := range pendingToolCalls {
-					pendingCall := &pendingToolCalls[index]
-					if pendingCall.consumed {
-						continue
-					}
-					if toolCallID == "" || pendingCall.sourceCallID == toolCallID ||
-						(pendingCall.sourceCallID == "" && pendingCall.callID == toolCallID) {
-						pendingIndex = index
-						break
+				pendingCall := unresolved[toolCallID]
+				if pendingCall == nil {
+					for _, candidate := range pendingToolCalls {
+						if !candidate.consumed && (toolCallID == "" || candidate.callID == toolCallID) {
+							pendingCall = candidate
+							break
+						}
 					}
 				}
-				if pendingIndex < 0 {
+				if pendingCall == nil {
 					continue
 				}
-
-				pendingCall := &pendingToolCalls[pendingIndex]
 				pendingCall.consumed = true
+				if unresolved[pendingCall.callID] == pendingCall {
+					delete(unresolved, pendingCall.callID)
+				}
 				toolCallID = pendingCall.callID
 				outputType := "function_call_output"
 				if pendingCall.callType == "custom" {
@@ -226,7 +223,6 @@ func convertOpenAIRequestToCodexChecked(modelName string, inputRawJSON []byte, s
 			default:
 				// A new conversational message starts a new tool-call batch.
 				pendingToolCalls = nil
-				ambiguousToolCallIDs = map[string]struct{}{}
 
 				msg := []byte(`{}`)
 				msg, _ = sjson.SetBytes(msg, "type", "message")
@@ -299,7 +295,11 @@ func convertOpenAIRequestToCodexChecked(modelName string, inputRawJSON []byte, s
 									drops.Drop("input_audio")
 								}
 							}
-						case "audio", "input_file", "video", "video_url":
+						case "video_url", "video", "input_video":
+							if role == "user" {
+								return nil, &translatorcommon.UnsupportedPartError{Type: it.Get("type").String()}
+							}
+						case "audio", "input_file":
 							if role == "user" {
 								drops.Drop(it.Get("type").String())
 							}
@@ -308,6 +308,9 @@ func convertOpenAIRequestToCodexChecked(modelName string, inputRawJSON []byte, s
 				}
 				if role == "user" {
 					drops.EndTurn(len(gjson.GetBytes(msg, "content").Array()))
+					if err := drops.Err(); err != nil {
+						return nil, err
+					}
 				}
 
 				// Don't emit empty assistant messages when only tool_calls
@@ -331,7 +334,9 @@ func convertOpenAIRequestToCodexChecked(modelName string, inputRawJSON []byte, s
 						}
 						for callID, count := range callIDCounts {
 							if count > 1 {
-								ambiguousToolCallIDs[callID] = struct{}{}
+								if id := boundedID(callID); unresolved[id] != nil {
+									unresolved[id] = nil
+								}
 							}
 						}
 
@@ -341,7 +346,7 @@ func convertOpenAIRequestToCodexChecked(modelName string, inputRawJSON []byte, s
 								continue
 							}
 							sourceCallID := toolCall.Get("id").String()
-							if _, ambiguous := ambiguousToolCallIDs[sourceCallID]; sourceCallID != "" && ambiguous {
+							if callIDCounts[sourceCallID] > 1 {
 								continue
 							}
 							callID := boundedID(sourceCallID)
@@ -356,13 +361,15 @@ func convertOpenAIRequestToCodexChecked(modelName string, inputRawJSON []byte, s
 								}
 								shortIDs[callID] = struct{}{}
 							}
-							pendingToolCalls = append(
-								pendingToolCalls, pendingToolCall{
-									callID:       callID,
-									sourceCallID: sourceCallID,
-									callType:     toolCallType,
-								},
-							)
+							call := &pendingToolCall{callID: callID, callType: toolCallType}
+							pendingToolCalls = append(pendingToolCalls, call)
+							if sourceCallID != "" {
+								if _, exists := unresolved[callID]; exists {
+									unresolved[callID] = nil
+								} else {
+									unresolved[callID] = call
+								}
+							}
 
 							if short, ok := originalToolNameMap[toolCallName]; ok {
 								toolCallName = short
@@ -535,9 +542,6 @@ func convertOpenAIRequestToCodexChecked(modelName string, inputRawJSON []byte, s
 	}
 
 	out, _ = sjson.SetBytes(out, "store", false)
-	if err := drops.Err(); err != nil {
-		return nil, err
-	}
 	return out, nil
 }
 
