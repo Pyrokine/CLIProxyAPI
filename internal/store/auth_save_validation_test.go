@@ -12,6 +12,32 @@ import (
 	cliproxyauth "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/auth"
 )
 
+func TestRemoteStoresRestoreCredentialRouting(t *testing.T) {
+	db, state := newPostgresStoreForTest(t)
+	state.id = "sample.json"
+	state.payload = `{"type":"sample","auth_kind":"oauth2","api_key":"synthetic","prefix":"/team/",` +
+		`"model-aliases":[{"name":"upstream","alias":"public"}],"priority":2}`
+	path := db.AuthDir() + string(os.PathSeparator) + state.id
+	if err := os.WriteFile(path, []byte(state.payload), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	check := func(list []*cliproxyauth.Auth, err error) {
+		t.Helper()
+		if err != nil || len(list) != 1 {
+			t.Fatalf("load mirrored credential: %v, count=%d", err, len(list))
+		}
+		a := list[0]
+		aliases := cliproxyauth.OAuthModelAliasesFromAttributes(a.Attributes)
+		if a.Prefix != "team" || a.Attributes["auth_kind"] != "oauth" || a.Attributes["priority"] != "2" ||
+			len(aliases) != 1 || aliases[0].Alias != "public" {
+			t.Fatal("lost credential type or routing fields")
+		}
+	}
+	check(db.List(t.Context()))
+	check((&GitTokenStore{}).readAuthFiles(t.Context(), path, db.AuthDir()))
+	check((&ObjectTokenStore{authDir: db.AuthDir()}).List(t.Context()))
+}
+
 func TestRemoteStoresSaveDoesNotDeleteOnEmptyOrCancelledInput(t *testing.T) {
 	type authFileStore interface {
 		cliproxyauth.Store

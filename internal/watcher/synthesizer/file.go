@@ -11,10 +11,9 @@ import (
 	"time"
 
 	authfile "github.com/Pyrokine/CLIProxyAPI/v6/internal/auth"
-	"github.com/Pyrokine/CLIProxyAPI/v6/internal/auth/codex"
-	kimiauth "github.com/Pyrokine/CLIProxyAPI/v6/internal/auth/kimi"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/config"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/runtime/geminicli"
+	sdkauth "github.com/Pyrokine/CLIProxyAPI/v6/sdk/auth"
 	coreauth "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/auth"
 	"github.com/Pyrokine/CLIProxyAPI/v6/sdk/pluginapi"
 	log "github.com/sirupsen/logrus"
@@ -214,6 +213,7 @@ func synthesizeFileAuthsRaw(ctx *SynthesisContext, fullPath string, data []byte)
 				auth.Attributes[coreauth.AttributePath] = fullPath
 				auth.Attributes[coreauth.AttributeSource] = fullPath
 				auth.Attributes[coreauth.AttributeSourceBackend] = coreauth.AuthSourceFile
+				auth.Attributes[sdkauth.AttributePluginOwned] = "true"
 				if disabled {
 					auth.Disabled = true
 					auth.Status = coreauth.StatusDisabled
@@ -228,7 +228,8 @@ func synthesizeFileAuthsRaw(ctx *SynthesisContext, fullPath string, data []byte)
 				if prefix, ok := metadata["prefix"].(string); ok && strings.TrimSpace(auth.Prefix) == "" {
 					auth.Prefix = strings.Trim(strings.TrimSpace(prefix), "/")
 				}
-				ApplyAuthExcludedModelsMeta(auth, cfg, perAccountExcluded, "oauth")
+				sdkauth.ApplyFileAuthKind(auth, metadata)
+				ApplyAuthExcludedModelsMeta(auth, cfg, perAccountExcluded, auth.Attributes[coreauth.AttributeAuthKind])
 				if rules, specified := metadata["request_scoped_errors"]; specified {
 					if auth.Metadata == nil {
 						auth.Metadata = make(map[string]any)
@@ -286,20 +287,6 @@ func synthesizeFileAuthsRaw(ctx *SynthesisContext, fullPath string, data []byte)
 	// 使用 authDir 下的相对路径，并在大小写不敏感的平台统一文件标识
 	id := authfile.FileAuthID(fullPath, ctx.AuthDir)
 
-	proxyURL := ""
-	if p, ok := metadata["proxy_url"].(string); ok {
-		proxyURL = p
-	}
-
-	prefix := ""
-	if rawPrefix, ok := metadata["prefix"].(string); ok {
-		trimmed := strings.TrimSpace(rawPrefix)
-		trimmed = strings.Trim(trimmed, "/")
-		if trimmed != "" && !strings.Contains(trimmed, "/") {
-			prefix = trimmed
-		}
-	}
-
 	disabled, _ := metadata["disabled"].(bool)
 	status := coreauth.StatusActive
 	if disabled {
@@ -314,66 +301,25 @@ func synthesizeFileAuthsRaw(ctx *SynthesisContext, fullPath string, data []byte)
 		Provider: provider,
 		FileName: id,
 		Label:    label,
-		Prefix:   prefix,
 		Status:   status,
 		Disabled: disabled,
 		Attributes: map[string]string{
 			"source": fullPath,
 			"path":   fullPath,
 		},
-		ProxyURL:  proxyURL,
 		Metadata:  metadata,
 		CreatedAt: now,
 		UpdatedAt: now,
 	}
-	if provider == "kimi" || provider == "kimi-ai" || provider == "kimi.ai" || provider == "kimi.com" {
-		if baseURL, ok := metadata["base_url"].(string); ok {
-			a.Attributes["base_url"] = strings.TrimSpace(baseURL)
-		}
-		if domain, ok := metadata["domain"].(string); ok {
-			a.Attributes["domain"] = strings.TrimSpace(domain)
-		}
-		domain := kimiauth.ResolveKimiDomainFromAuth(a)
-		a.Attributes["domain"] = domain
-		if a.Attributes["base_url"] == "" {
-			a.Attributes["base_url"] = kimiauth.ResolveKimiAPIBaseURL(domain)
-		}
-		if domain == kimiauth.AIDomain {
-			a.Provider = "kimi-ai"
-		} else {
-			a.Provider = "kimi"
-		}
-	}
-	if err := coreauth.ApplyCustomHeadersFromMetadata(a); err != nil {
+	if err := sdkauth.ApplyFileRouting(a); err != nil {
 		return nil, err
 	}
-	if errWeight := coreauth.ApplyAuthWeightMetadata(a, metadata); errWeight != nil {
-		return nil, errWeight
-	}
-	if errProfile := coreauth.ApplyClaudeFingerprintProfileMetadata(a, metadata); errProfile != nil {
-		return nil, errProfile
-	}
-	coreauth.ApplyAuthPriorityMetadata(a, metadata)
-	ApplyAuthExcludedModelsMeta(a, cfg, perAccountExcluded, "oauth")
-	if errAliases := coreauth.SetOAuthModelAliasesAttribute(a, perAccountModelAliases); errAliases != nil {
-		return nil, errAliases
-	}
-	if provider == "codex" {
-		planType := codex.DefaultPlanType
-		if savedPlan, ok := metadata["plan_type"].(string); ok && strings.TrimSpace(savedPlan) != "" {
-			planType = strings.TrimSpace(savedPlan)
-		} else if idToken, ok := metadata["id_token"].(string); ok && strings.TrimSpace(idToken) != "" {
-			claims, errParse := codex.ParseJWTToken(idToken)
-			if errParse == nil {
-				planType = claims.GetPlanType()
-			}
-		}
-		a.Attributes["plan_type"] = planType
-	}
+	kind := a.Attributes[coreauth.AttributeAuthKind]
+	ApplyAuthExcludedModelsMeta(a, cfg, perAccountExcluded, kind)
 	if provider == "gemini-cli" {
 		if virtualAuths := synthesizeGeminiVirtualAuths(a, metadata, now); len(virtualAuths) > 0 {
 			for _, v := range virtualAuths {
-				ApplyAuthExcludedModelsMeta(v, cfg, perAccountExcluded, "oauth")
+				ApplyAuthExcludedModelsMeta(v, cfg, perAccountExcluded, kind)
 			}
 			out := make([]*coreauth.Auth, 0, 1+len(virtualAuths))
 			out = append(out, a)

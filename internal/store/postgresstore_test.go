@@ -245,12 +245,8 @@ func TestPostgresStorePersistsDisabledCredentialWithCreationIntent(t *testing.T)
 func TestPostgresStoreRemoteFailureRestoresNewLocalFile(t *testing.T) {
 	store, state := newPostgresStoreForTest(t)
 	state.failExec = true
-	auth := &cliproxyauth.Auth{
-		ID:       "rollback.json",
-		FileName: "rollback.json",
-		Metadata: map[string]any{"type": "xai"},
-	}
-	path := filepath.Join(store.AuthDir(), auth.FileName)
+	auth := &cliproxyauth.Auth{ID: "rollback.json", Metadata: map[string]any{"type": "xai"}}
+	path := filepath.Join(store.AuthDir(), auth.ID)
 	if _, errSave := store.Save(context.Background(), auth); !errors.Is(
 		errSave,
 		cliproxyauth.ErrAuthDurableStateUncertain,
@@ -259,6 +255,9 @@ func TestPostgresStoreRemoteFailureRestoresNewLocalFile(t *testing.T) {
 	}
 	if _, errStat := os.Stat(path); !os.IsNotExist(errStat) {
 		t.Fatalf("failed database save left local credential: %v", errStat)
+	}
+	if auth.Attributes["path"] != "" || auth.FileName != "" {
+		t.Fatal("failed database write published a credential path or file name")
 	}
 }
 

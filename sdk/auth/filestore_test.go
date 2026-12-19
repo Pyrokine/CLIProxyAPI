@@ -102,7 +102,8 @@ func TestFileTokenStoreCanonicalNameAndLegacyMigration(t *testing.T) {
 	}
 	ctx, cleanup := cliproxyauth.DeferAuthFileCleanup(t.Context())
 	path, err := store.Save(ctx, record)
-	if err != nil || path != legacy+".json" || record.Metadata["note"] != "keep" || record.Metadata["access_token"] != "new" {
+	if err != nil || path != legacy+".json" ||
+		record.Metadata["note"] != "keep" || record.Metadata["access_token"] != "new" {
 		t.Fatalf("migration = %q, %#v, %v", path, record.Metadata, err)
 	}
 	if _, err := os.Stat(legacy); err != nil {
@@ -124,13 +125,15 @@ func TestFileTokenStoreCanonicalNameAndLegacyMigration(t *testing.T) {
 	}
 }
 
+const fileTokenStoragePayload = `{"type":"provider","account_id":"same-account","access_token":"synthetic"}`
+
 type fileTokenStorageWithChannel struct {
 	Completion chan struct{}
 }
 
 func (*fileTokenStorageWithChannel) SaveTokenToFile(path string) error {
 	return os.WriteFile(
-		path, []byte(`{"type":"provider","account_id":"same-account","access_token":"synthetic"}`), 0o600,
+		path, []byte(fileTokenStoragePayload), 0o600,
 	)
 }
 
@@ -169,7 +172,7 @@ func TestFileTokenStoreOrdinarySaveDoesNotRequireJSONStorage(t *testing.T) {
 					t.Fatalf("caller-owned TokenStorage Save = %q, %v", saved, err)
 				}
 				raw, err := os.ReadFile(path)
-				if err != nil || string(raw) != `{"type":"provider","account_id":"same-account","access_token":"synthetic"}` {
+				if err != nil || string(raw) != fileTokenStoragePayload {
 					t.Fatalf("TokenStorage output = %s, %v", raw, err)
 				}
 			},
@@ -225,7 +228,7 @@ func TestFileTokenStoreOrdinarySaveIgnoresUnrelatedLegacy(t *testing.T) {
 					if saved, err := store.Save(t.Context(), record); err != nil || saved != path {
 						t.Fatalf("unrelated legacy blocked ordinary Save: %q, %v", saved, err)
 					}
-					if raw, err := os.ReadFile(path); err != nil || string(raw) != `{"type":"provider","account_id":"same-account","access_token":"synthetic"}` {
+					if raw, err := os.ReadFile(path); err != nil || string(raw) != fileTokenStoragePayload {
 						t.Fatalf("saved Storage content = %s, %v", raw, err)
 					}
 					if raw, err := os.ReadFile(legacyPath); err != nil || string(raw) != legacy.payload {
@@ -960,6 +963,130 @@ func (f fileStoreMultiAuthParserFunc) ParseAuths(
 	req pluginapi.AuthParseRequest,
 ) ([]*cliproxyauth.Auth, bool, error) {
 	return f(ctx, req)
+}
+
+func TestPrepareCodexFileRenewalRejectsFileKey(t *testing.T) {
+	store := NewFileTokenStore()
+	before := &cliproxyauth.Auth{Provider: "codex", Metadata: map[string]any{"access_token": "first"}}
+	after := before.Clone()
+	after.Metadata["access_token"] = "second"
+	for _, field := range []string{`"auth_kind":"api_key"`, `"api-key":"synthetic"`} {
+		raw := []byte(`{"type":"codex","access_token":"first",` + field + `}`)
+		_, _, err := store.PrepareCodexFileRenewal(raw, before, after)
+		if !errors.Is(err, cliproxyauth.ErrAuthGenerationConflict) {
+			t.Fatalf("file changed to an API key: %v", err)
+		}
+	}
+	raw := []byte(`{"type":"codex","access_token":"first","auth_kind":"oauth2","note":"keep"}`)
+	if _, next, err := store.PrepareCodexFileRenewal(raw, before, after); err != nil ||
+		next.Metadata["note"] != "keep" || next.Metadata["access_token"] != "second" {
+		t.Fatalf("OAuth renewal failed or discarded a field: %v", err)
+	}
+}
+
+func TestPrepareCodexFileRenewalKeepsLatestTransport(t *testing.T) {
+	before := &cliproxyauth.Auth{
+		Provider:   "codex",
+		Attributes: map[string]string{"websockets": "true", "http_to_websockets": "true"},
+		Metadata:   map[string]any{"access_token": "first", "websockets": true, "http_to_websockets": true},
+	}
+	after := before.Clone()
+	after.Metadata["access_token"] = "second"
+	raw := []byte(`{"type":"codex","access_token":"first","http-to-websockets":false}`)
+	payload, next, err := NewFileTokenStore().PrepareCodexFileRenewal(raw, before, after)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if next.Attributes["http_to_websockets"] != "false" || next.Metadata["http_to_websockets"] != false ||
+		next.Attributes["websockets"] != "" || next.Metadata["websockets"] != nil {
+		t.Fatal("old transport settings overrode changes made during renewal")
+	}
+	disk, err := cliproxyauth.DecodeCredentialMetadata(payload)
+	if err != nil || disk["http-to-websockets"] != false || disk["websockets"] != nil ||
+		disk["access_token"] != "second" {
+		t.Fatalf("renewal altered unrelated file fields: %v", err)
+	}
+}
+
+func TestIFlowDerivedKeyKeepsOAuthUnlessOverridden(t *testing.T) {
+	metadata := map[string]any{"api_key": "derived", "refresh_token": "fixture"}
+	for _, test := range []struct{ explicit, want string }{{"", "oauth"}, {"api-key", "apikey"}} {
+		metadata["auth_kind"] = test.explicit
+		a := &cliproxyauth.Auth{Provider: "iflow", Metadata: metadata}
+		ApplyFileAuthKind(a, metadata)
+		if a.AuthKind() != test.want {
+			t.Fatalf("iFlow kind=%q, want %q", a.AuthKind(), test.want)
+		}
+	}
+}
+
+func TestFileProviderRouting(t *testing.T) {
+	for _, tc := range []struct {
+		provider                 string
+		metadata                 map[string]any
+		wantProvider, key, value string
+	}{
+		{"kimi", map[string]any{"domain": "kimi.ai"}, "kimi-ai", "domain", "kimi.ai"},
+		{"kimi.com", map[string]any{"base_url": "https://api.kimi.ai"}, "kimi-ai", "domain", "kimi.ai"},
+		{"kimi-ai", map[string]any{"domain": "kimi.com"}, "kimi", "domain", "kimi.com"},
+		{"codex", map[string]any{"plan_type": " pro "}, "codex", "plan_type", "pro"},
+	} {
+		a := &cliproxyauth.Auth{Provider: tc.provider, Metadata: tc.metadata}
+		if err := ApplyFileRouting(a); err != nil || a.Provider != tc.wantProvider || a.Attributes[tc.key] != tc.value {
+			t.Fatalf("provider=%s, %s=%q, error=%v", a.Provider, tc.key, a.Attributes[tc.key], err)
+		}
+	}
+	a := &cliproxyauth.Auth{Provider: "copilot", Metadata: map[string]any{"username": "account"}}
+	if err := ApplyFileRouting(a); err != nil || a.Label != "account" {
+		t.Fatalf("Copilot label=%q, error=%v", a.Label, err)
+	}
+}
+
+func TestFileAuthKindAndRouting(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "sample.json")
+	data := []byte(`{"type":"sample","auth_kind":"API-KEY","prefix":"/a/b/","email":"test@example.invalid",` +
+		`"model-aliases":[{"name":"model","alias":"route"}]}`)
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, test := range []struct {
+		name, parserKind, want, prefix string
+	}{
+		{"native", "", "apikey", ""},
+		{"plugin", "", "apikey", "a/b"},
+		{"plugin override", "oauth2", "oauth", "a/b"},
+		{"plugin private kind", "setup_token", "setup_token", "a/b"},
+	} {
+		t.Run(
+			test.name, func(t *testing.T) {
+				parser := fileStoreMultiAuthParserFunc(
+					func(context.Context, pluginapi.AuthParseRequest) (
+						[]*cliproxyauth.Auth, bool, error,
+					) {
+						return []*cliproxyauth.Auth{
+							{
+								ID: "sample.json", Provider: "sample",
+								Attributes: map[string]string{"auth_kind": test.parserKind},
+							},
+						}, test.name != "native", nil
+					},
+				)
+				a, err := NewFileTokenStore().readAuthFile(WithPluginAuthParser(t.Context(), parser), path, dir)
+				if err != nil || a == nil {
+					t.Fatalf("load: %v", err)
+				}
+				if a.Attributes["auth_kind"] != test.want || a.Prefix != test.prefix ||
+					a.Metadata["auth_kind"] != "API-KEY" {
+					t.Fatalf("kind=%q, prefix=%q", a.Attributes["auth_kind"], a.Prefix)
+				}
+				aliases := cliproxyauth.OAuthModelAliasesFromAttributes(a.Attributes)
+				if len(aliases) != 1 || aliases[0].Alias != "route" {
+					t.Fatal("missing file routing override")
+				}
+			},
+		)
+	}
 }
 
 func TestParsePluginAuthFilesRejectsInvalidSourceWeightBeforeParser(t *testing.T) {

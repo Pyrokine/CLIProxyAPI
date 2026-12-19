@@ -16,14 +16,11 @@ import (
 
 const errorRedirectURL = "https://iflow.cn/oauth/error"
 
-// OAuthResult captures the outcome of the local OAuth callback.
-type OAuthResult = misc.OAuthCallback
-
 // OAuthServer provides a minimal HTTP server for handling the iFlow OAuth callback.
 type OAuthServer struct {
 	server  *http.Server
 	port    int
-	result  chan *OAuthResult
+	result  chan *misc.OAuthCallback
 	errChan chan error
 	mu      sync.Mutex
 	running bool
@@ -33,7 +30,7 @@ type OAuthServer struct {
 func NewOAuthServer(port int) *OAuthServer {
 	return &OAuthServer{
 		port:    port,
-		result:  make(chan *OAuthResult, 1),
+		result:  make(chan *misc.OAuthCallback, 1),
 		errChan: make(chan error, 1),
 	}
 }
@@ -86,7 +83,9 @@ func (s *OAuthServer) Stop(ctx context.Context) error {
 }
 
 // WaitForCallback waits for an OAuth redirect or manual input until the login ends.
-func (s *OAuthServer) WaitForCallback(ctx context.Context, prompt func(string) (string, error)) (*OAuthResult, error) {
+func (s *OAuthServer) WaitForCallback(
+	ctx context.Context, prompt func(string) (string, error),
+) (*misc.OAuthCallback, error) {
 	return misc.WaitForOAuthCallback(ctx, "iFlow", prompt, s.result, s.errChan)
 }
 
@@ -98,24 +97,24 @@ func (s *OAuthServer) handleCallback(w http.ResponseWriter, r *http.Request) {
 
 	query := r.URL.Query()
 	if errParam := strings.TrimSpace(query.Get("error")); errParam != "" {
-		s.sendResult(&OAuthResult{Error: errParam})
+		s.sendResult(&misc.OAuthCallback{Error: errParam})
 		http.Redirect(w, r, errorRedirectURL, http.StatusFound)
 		return
 	}
 
 	code := strings.TrimSpace(query.Get("code"))
 	if code == "" {
-		s.sendResult(&OAuthResult{Error: "missing_code"})
+		s.sendResult(&misc.OAuthCallback{Error: "missing_code"})
 		http.Redirect(w, r, errorRedirectURL, http.StatusFound)
 		return
 	}
 
 	state := query.Get("state")
-	s.sendResult(&OAuthResult{Code: code, State: state})
+	s.sendResult(&misc.OAuthCallback{Code: code, State: state})
 	http.Redirect(w, r, successRedirectURL, http.StatusFound)
 }
 
-func (s *OAuthServer) sendResult(res *OAuthResult) {
+func (s *OAuthServer) sendResult(res *misc.OAuthCallback) {
 	select {
 	case s.result <- res:
 	default:

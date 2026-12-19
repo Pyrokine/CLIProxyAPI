@@ -21,7 +21,7 @@ func TestGitTokenStoreScopedCommitSupportsDirectoryAndRoot(t *testing.T) {
 			scope, func(t *testing.T) {
 				ctx := context.Background()
 				remoteDir := filepath.Join(t.TempDir(), "remote.git")
-				remote, err := git.PlainInit(remoteDir, true)
+				remote, err := initBareTestRemote(remoteDir)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -116,7 +116,7 @@ func TestGitTokenStoreCommitsOnlyRequestedPaths(t *testing.T) {
 				operation+"/unrelated-"+staged, func(t *testing.T) {
 					ctx := context.Background()
 					remoteDir := filepath.Join(t.TempDir(), "remote.git")
-					remote, err := git.PlainInit(remoteDir, true)
+					remote, err := initBareTestRemote(remoteDir)
 					if err != nil {
 						t.Fatal(err)
 					}

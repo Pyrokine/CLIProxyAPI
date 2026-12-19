@@ -35,6 +35,24 @@ func (s *callbackTokenStorage) SaveTokenToFile(path string) error {
 	return s.save(path)
 }
 
+func initBareTestRemote(path string) (*git.Repository, error) {
+	repo, err := git.PlainInit(path, true)
+	if err != nil {
+		return nil, err
+	}
+	cfg, err := repo.Config()
+	if err == nil {
+		// A detached receive-pack maintenance job can repack objects during a test read.
+		cfg.Raw.Section("maintenance").SetOption("auto", "false")
+		cfg.Raw.Section("receive").SetOption("autogc", "false")
+		err = repo.SetConfig(cfg)
+	}
+	if err != nil {
+		return nil, errors.Join(err, closeGitRepository(repo, "close bare test remote"))
+	}
+	return repo, nil
+}
+
 func cleanupTestGitRepository(t *testing.T, repo *git.Repository) {
 	t.Helper()
 	t.Cleanup(
@@ -92,7 +110,7 @@ func (f *trackingGitPackFilesystem) Open(name string) (billy.File, error) {
 
 func TestCloseGitRepositoryReleasesPackedFilesystemHandles(t *testing.T) {
 	remoteDir := filepath.Join(t.TempDir(), "remote.git")
-	remote, err := git.PlainInit(remoteDir, true)
+	remote, err := initBareTestRemote(remoteDir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -218,7 +236,7 @@ func TestGitTokenStoreHTTPAuthReachesTransportAndPreservesError(t *testing.T) {
 				)
 				defer server.Close()
 				remoteDir := filepath.Join(t.TempDir(), "remote.git")
-				remote, err := git.PlainInit(remoteDir, true)
+				remote, err := initBareTestRemote(remoteDir)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -417,7 +435,7 @@ func TestGitTokenStoreEnsureRepositoryRejectsCancellationWhileWaitingForOperatio
 
 func TestGitTokenStoreSaveStopsWhenMetadataMarshalCancelsContext(t *testing.T) {
 	remoteDir := filepath.Join(t.TempDir(), "remote.git")
-	if _, err := git.PlainInit(remoteDir, true); err != nil {
+	if _, err := initBareTestRemote(remoteDir); err != nil {
 		t.Fatalf("initialize remote repository: %v", err)
 	}
 	authDir := filepath.Join(t.TempDir(), "auths")
@@ -454,7 +472,7 @@ func TestGitTokenStoreSaveStopsWhenMetadataMarshalCancelsContext(t *testing.T) {
 
 func TestGitTokenStoreSaveRollsBackFileWhenContextCancelsAfterWrite(t *testing.T) {
 	remoteDir := filepath.Join(t.TempDir(), "remote.git")
-	if _, err := git.PlainInit(remoteDir, true); err != nil {
+	if _, err := initBareTestRemote(remoteDir); err != nil {
 		t.Fatalf("initialize remote repository: %v", err)
 	}
 	repoDir := filepath.Join(t.TempDir(), "repo")
@@ -516,7 +534,7 @@ func TestGitTokenStoreSaveRollsBackFileWhenContextCancelsAfterWrite(t *testing.T
 
 func TestGitTokenStoreSaveReportsUncertaintyWhenRollbackFails(t *testing.T) {
 	remoteDir := filepath.Join(t.TempDir(), "remote.git")
-	if _, err := git.PlainInit(remoteDir, true); err != nil {
+	if _, err := initBareTestRemote(remoteDir); err != nil {
 		t.Fatalf("initialize remote repository: %v", err)
 	}
 	store := NewGitTokenStore(remoteDir, "", "", "")
@@ -558,7 +576,7 @@ func TestGitTokenStoreSaveReportsUncertaintyWhenRollbackFails(t *testing.T) {
 
 func TestGitTokenStoreSaveRollsBackLocalStateWhenPushIsUncertain(t *testing.T) {
 	remoteDir := filepath.Join(t.TempDir(), "remote.git")
-	if _, err := git.PlainInit(remoteDir, true); err != nil {
+	if _, err := initBareTestRemote(remoteDir); err != nil {
 		t.Fatalf("initialize remote repository: %v", err)
 	}
 	repoDir := filepath.Join(t.TempDir(), "repo")
@@ -621,7 +639,7 @@ func TestGitTokenStoreSaveRollsBackLocalStateWhenPushIsUncertain(t *testing.T) {
 
 func TestGitTokenStoreRequiresCreationIntentForMissingDisabledCredential(t *testing.T) {
 	remoteDir := filepath.Join(t.TempDir(), "remote.git")
-	if _, err := git.PlainInit(remoteDir, true); err != nil {
+	if _, err := initBareTestRemote(remoteDir); err != nil {
 		t.Fatalf("initialize remote repository: %v", err)
 	}
 	authDir := filepath.Join(t.TempDir(), "auths")
@@ -668,7 +686,7 @@ func TestGitTokenStoreRequiresCreationIntentForMissingDisabledCredential(t *test
 
 func TestGitTokenStoreSameLocalContentStillChecksRemote(t *testing.T) {
 	remoteDir := filepath.Join(t.TempDir(), "remote.git")
-	if _, err := git.PlainInit(remoteDir, true); err != nil {
+	if _, err := initBareTestRemote(remoteDir); err != nil {
 		t.Fatalf("initialize remote repository: %v", err)
 	}
 	store := NewGitTokenStore(remoteDir, "", "", "")
@@ -694,7 +712,7 @@ func TestGitTokenStoreSameLocalContentStillChecksRemote(t *testing.T) {
 
 func TestGitTokenStoreDeleteCommitsTrackedFileAlreadyMissingLocally(t *testing.T) {
 	remoteDir := filepath.Join(t.TempDir(), "remote.git")
-	if _, err := git.PlainInit(remoteDir, true); err != nil {
+	if _, err := initBareTestRemote(remoteDir); err != nil {
 		t.Fatalf("initialize remote repository: %v", err)
 	}
 	store := NewGitTokenStore(remoteDir, "", "", "")
@@ -727,7 +745,7 @@ func TestGitTokenStoreDeleteCommitsTrackedFileAlreadyMissingLocally(t *testing.T
 
 func TestGitTokenStoreRecoversInterruptedVersionedDeletionOnRepositoryOpen(t *testing.T) {
 	remoteDir := filepath.Join(t.TempDir(), "remote.git")
-	if _, err := git.PlainInit(remoteDir, true); err != nil {
+	if _, err := initBareTestRemote(remoteDir); err != nil {
 		t.Fatalf("initialize remote repository: %v", err)
 	}
 	repoDir := filepath.Join(t.TempDir(), "repo")
@@ -775,7 +793,7 @@ func TestGitTokenStoreRecoversInterruptedVersionedDeletionOnRepositoryOpen(t *te
 
 func TestGitTokenStoreRecoveryRejectsNewerRemoteCredential(t *testing.T) {
 	remoteDir := filepath.Join(t.TempDir(), "remote.git")
-	if _, err := git.PlainInit(remoteDir, true); err != nil {
+	if _, err := initBareTestRemote(remoteDir); err != nil {
 		t.Fatalf("initialize remote repository: %v", err)
 	}
 	repoDir := filepath.Join(t.TempDir(), "repo-a")
@@ -838,7 +856,7 @@ func TestGitTokenStoreRecoveryRejectsNewerRemoteCredential(t *testing.T) {
 
 func TestGitTokenStoreRejectsRemoteDivergenceBeforeLocalMutation(t *testing.T) {
 	remoteDir := filepath.Join(t.TempDir(), "remote.git")
-	if _, err := git.PlainInit(remoteDir, true); err != nil {
+	if _, err := initBareTestRemote(remoteDir); err != nil {
 		t.Fatalf("initialize remote repository: %v", err)
 	}
 	storeA := NewGitTokenStore(remoteDir, "", "", "")
@@ -894,7 +912,7 @@ func TestGitTokenStoreRejectsRemoteDivergenceBeforeLocalMutation(t *testing.T) {
 
 func TestGitTokenStoreLeaseConflictRestoresLocalMutation(t *testing.T) {
 	remoteDir := filepath.Join(t.TempDir(), "remote.git")
-	if _, err := git.PlainInit(remoteDir, true); err != nil {
+	if _, err := initBareTestRemote(remoteDir); err != nil {
 		t.Fatalf("initialize remote repository: %v", err)
 	}
 	repoDir := filepath.Join(t.TempDir(), "repo")
@@ -983,7 +1001,7 @@ func TestGitTokenStoreLeaseConflictRestoresLocalMutation(t *testing.T) {
 
 func TestGitTokenStoreSaveWithBaseDirRestoresDefaultDirectory(t *testing.T) {
 	remoteDir := filepath.Join(t.TempDir(), "remote.git")
-	if _, err := git.PlainInit(remoteDir, true); err != nil {
+	if _, err := initBareTestRemote(remoteDir); err != nil {
 		t.Fatalf("initialize remote repository: %v", err)
 	}
 

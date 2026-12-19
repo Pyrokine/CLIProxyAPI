@@ -1,4 +1,4 @@
-package auth
+package auth_test
 
 import (
 	"context"
@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/watcher/synthesizer"
+	"github.com/Pyrokine/CLIProxyAPI/v6/sdk/auth"
 	cliproxyauth "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/auth"
 	"golang.org/x/sys/windows"
 )
@@ -18,7 +19,7 @@ func TestFileTokenStoreSecuresUnchangedCredentialDACL(t *testing.T) {
 	if errWrite := os.WriteFile(path, []byte(`{"disabled":false,"type":"codex"}`), 0o600); errWrite != nil {
 		t.Fatal(errWrite)
 	}
-	store := NewFileTokenStore()
+	store := auth.NewFileTokenStore()
 	store.SetBaseDir(dir)
 	if _, errSave := store.Save(
 		context.Background(),
@@ -72,7 +73,7 @@ func TestFileTokenStoreListCanonicalizesWindowsCaseVariantID(t *testing.T) {
 	); errWrite != nil {
 		t.Fatal(errWrite)
 	}
-	store := NewFileTokenStore()
+	store := auth.NewFileTokenStore()
 	store.SetBaseDir(dir)
 	auths, errList := store.List(context.Background())
 	if errList != nil {

@@ -52,7 +52,7 @@ func writeManagementFixture(path, contents string) error {
 
 func TestGitBootstrapPublishesValidatedConfigSeed(t *testing.T) {
 	remoteDir := filepath.Join(t.TempDir(), "origin.git")
-	remote, err := git.PlainInit(remoteDir, true)
+	remote, err := initBareTestRemote(remoteDir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -382,7 +382,7 @@ func TestObjectBootstrapDistinguishesExistingObjectsAndFailures(t *testing.T) {
 
 func TestGitConfigKeepsBothEditsWhenTheRemoteChanges(t *testing.T) {
 	remoteDir := filepath.Join(t.TempDir(), "origin.git")
-	remote, err := git.PlainInit(remoteDir, true)
+	remote, err := initBareTestRemote(remoteDir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -433,7 +433,7 @@ func TestGitConfigKeepsBothEditsWhenTheRemoteChanges(t *testing.T) {
 
 func TestGitConfigKeepsManagementEditAfterRemoteWrite(t *testing.T) {
 	remoteDir := filepath.Join(t.TempDir(), "origin.git")
-	remote, err := git.PlainInit(remoteDir, true)
+	remote, err := initBareTestRemote(remoteDir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -474,7 +474,7 @@ func TestGitConfigKeepsManagementEditAfterRemoteWrite(t *testing.T) {
 
 func TestGitConfigWorktreeExcludesOnlyOwnedLockFiles(t *testing.T) {
 	remoteDir := filepath.Join(t.TempDir(), "origin.git")
-	remote, err := git.PlainInit(remoteDir, true)
+	remote, err := initBareTestRemote(remoteDir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -543,7 +543,7 @@ func TestGitConfigWorktreeExcludesOnlyOwnedLockFiles(t *testing.T) {
 
 func TestGitBootstrapPreservesOverlappingLocalFiles(t *testing.T) {
 	remoteDir := filepath.Join(t.TempDir(), "origin.git")
-	remote, err := git.PlainInit(remoteDir, true)
+	remote, err := initBareTestRemote(remoteDir)
 	if err != nil {
 		t.Fatal(err)
 	}

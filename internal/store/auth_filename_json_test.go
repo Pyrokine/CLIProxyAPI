@@ -29,7 +29,7 @@ func TestStoresReloadLargeIntegerIdentity(t *testing.T) {
 		{
 			"git", func(t *testing.T) cliproxyauth.Store {
 				remote := filepath.Join(t.TempDir(), "remote.git")
-				if _, err := git.PlainInit(remote, true); err != nil {
+				if _, err := initBareTestRemote(remote); err != nil {
 					t.Fatal(err)
 				}
 				store := NewGitTokenStore(remote, "", "", "")
@@ -61,7 +61,8 @@ func TestStoresReloadLargeIntegerIdentity(t *testing.T) {
 					t.Fatal(err)
 				}
 				listed, err := store.List(t.Context())
-				if err != nil || len(listed) != 1 || listed[0].Metadata["account_id"] != json.Number("9007199254740993") {
+				if err != nil || len(listed) != 1 ||
+					listed[0].Metadata["account_id"] != json.Number("9007199254740993") {
 					t.Fatalf("large integer reload = %#v, %v", listed, err)
 				}
 			},
@@ -129,7 +130,7 @@ func TestGitCanonicalMigrationPreservesWorkingFileAndRollsBack(t *testing.T) {
 		t.Run(
 			fmt.Sprint(failPush), func(t *testing.T) {
 				remoteDir := filepath.Join(t.TempDir(), "remote.git")
-				if _, err := git.PlainInit(remoteDir, true); err != nil {
+				if _, err := initBareTestRemote(remoteDir); err != nil {
 					t.Fatal(err)
 				}
 				store := NewGitTokenStore(remoteDir, "", "", "")
@@ -172,7 +173,8 @@ func TestGitCanonicalMigrationPreservesWorkingFileAndRollsBack(t *testing.T) {
 					}
 					return
 				}
-				if err != nil || path != legacy+".json" || record.ID != "7" || record.FileName != "7.json" || record.Metadata["note"] != "working-copy" {
+				if err != nil || path != legacy+".json" || record.ID != "7" ||
+					record.FileName != "7.json" || record.Metadata["note"] != "working-copy" {
 					t.Fatalf("migration = %q, %#v, %v", path, record, err)
 				}
 				if _, errStat := os.Stat(legacy); !errors.Is(errStat, os.ErrNotExist) {
@@ -286,9 +288,11 @@ func TestPostgresDBOnlyMigrationPreservesCanonicalIdentityAndSettings(t *testing
 		t.Run(
 			account, func(t *testing.T) {
 				store, state := filenamePostgresStore(t)
-				state.rows["account"] = `{"type":"provider","account_id":"same-account","note":"legacy","prefix":"team"}`
+				state.rows["account"] = `{"type":"provider","account_id":"same-account",` +
+					`"note":"legacy","prefix":"team"}`
 				canonical := filepath.Join(store.authDir, "account.json")
-				original := `{"type":"provider","account_id":"` + account + `","note":"canonical","access_token":"old-synthetic"}`
+				original := `{"type":"provider","account_id":"` + account + `",` +
+					`"note":"canonical","access_token":"old-synthetic"}`
 				if err := os.WriteFile(canonical, []byte(original), 0o600); err != nil {
 					t.Fatal(err)
 				}
@@ -300,12 +304,14 @@ func TestPostgresDBOnlyMigrationPreservesCanonicalIdentityAndSettings(t *testing
 				}
 				path, err := store.Save(t.Context(), record)
 				if account == "different-account" {
-					if err == nil || path != "" || state.rows["account.json"] != original || state.rows["account"] == "" {
+					if err == nil || path != "" || state.rows["account.json"] != original ||
+						state.rows["account"] == "" {
 						t.Fatalf("DB-only migration overwrote canonical identity: %q, %v", path, err)
 					}
 					return
 				}
-				if err != nil || path != canonical || record.Metadata["note"] != "canonical" || record.Metadata["prefix"] != "team" || record.Metadata["access_token"] != "new-synthetic" {
+				if err != nil || path != canonical || record.Metadata["note"] != "canonical" ||
+					record.Metadata["prefix"] != "team" || record.Metadata["access_token"] != "new-synthetic" {
 					t.Fatalf("DB-only migration lost canonical settings: %q, %#v, %v", path, record.Metadata, err)
 				}
 			},
@@ -335,9 +341,12 @@ func TestPostgresCanonicalMigrationAndDBOnlyExactDelete(t *testing.T) {
 		t.Run(
 			fmt.Sprint(failDelete), func(t *testing.T) {
 				store, state := filenamePostgresStore(t)
-				state.rows["7"] = `{"type":"provider","account_id":9007199254740993,"note":"db-only","access_token":"old"}`
+				state.rows["7"] = `{"type":"provider","account_id":9007199254740993,` +
+					`"note":"db-only","access_token":"old"}`
 				state.failDelete = failDelete
-				metadata, err := cliproxyauth.DecodeCredentialMetadata([]byte(`{"type":"provider","account_id":9007199254740993,"access_token":"new"}`))
+				metadata, err := cliproxyauth.DecodeCredentialMetadata(
+					[]byte(`{"type":"provider","account_id":9007199254740993,"access_token":"new"}`),
+				)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -440,7 +449,8 @@ func TestObjectCanonicalMigrationCleanupFailurePreservesLegacy(t *testing.T) {
 					Metadata: map[string]any{"type": "provider", "account_id": "7", "access_token": "new"},
 				}
 				path, err := store.Save(t.Context(), record)
-				if (err != nil) != failDelete || path != legacy+".json" || !published.Load() || deleted.Load() == failDelete || record.FileName != "7.json" {
+				if (err != nil) != failDelete || path != legacy+".json" || !published.Load() ||
+					deleted.Load() == failDelete || record.FileName != "7.json" {
 					t.Fatalf(
 						"object migration = %q, %v, published=%v deleted=%v", path, err, published.Load(),
 						deleted.Load(),

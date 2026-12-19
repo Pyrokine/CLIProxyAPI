@@ -116,7 +116,8 @@ func TestMergeExistingAuthMetadataPreservesRawStorageAuthority(t *testing.T) {
 						t.Fatalf("previous storage field %s was restored: %v", key, target.Metadata[key])
 					}
 				}
-				if target.Metadata["note"] != "keep" || storage.metadata["note"] != "keep" || string(storage.raw) != raw {
+				if target.Metadata["note"] != "keep" || storage.metadata["note"] != "keep" ||
+					string(storage.raw) != raw {
 					t.Fatal("user settings or newly authenticated storage changed")
 				}
 			},

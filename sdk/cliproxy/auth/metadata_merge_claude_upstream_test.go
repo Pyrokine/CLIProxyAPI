@@ -83,7 +83,8 @@ func TestClaudeUpstreamReloginPlanAuthority(t *testing.T) {
 				if err = json.Unmarshal(raw, &loaded); err != nil {
 					t.Fatal(err)
 				}
-				if loaded.OrganizationType != tc.organization || loaded.RateLimitTier != tc.tier || loaded.ClaudeProfileResolved() {
+				if loaded.OrganizationType != tc.organization || loaded.RateLimitTier != tc.tier ||
+					loaded.ClaudeProfileResolved() {
 					t.Fatalf("persisted plan=%+v", loaded)
 				}
 				if strings.Contains(string(raw), "ProfileResolved") {

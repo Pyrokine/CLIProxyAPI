@@ -705,8 +705,10 @@ func TestRefreshAuthKeepsPluginAttributesAndHostOwnedIdentity(t *testing.T) {
 							return pluginapi.AuthRefreshResponse{
 								Auth: pluginapi.AuthData{
 									StorageJSON: []byte(`{"access_token":"new"}`),
-									Metadata:    map[string]any{"access_token": "new"},
-									Attributes:  pluginAttributes,
+									Metadata: map[string]any{
+										"access_token": "new", "auth_kind": "apikey", "use_siwc": false,
+									},
+									Attributes: pluginAttributes,
 								},
 							}, nil
 						},
@@ -725,11 +727,16 @@ func TestRefreshAuthKeepsPluginAttributesAndHostOwnedIdentity(t *testing.T) {
 			"priority":                      "1",
 			"client_id":                     "original",
 		},
-		Metadata: map[string]any{"priority": float64(1), "access_token": "old"},
+		Metadata: map[string]any{
+			"priority": float64(1), "access_token": "old", "auth_kind": "oauth", "use_siwc": true,
+		},
 	}
 	refreshed, handled, errRefresh := host.refreshAuth(context.Background(), original)
 	if errRefresh != nil || !handled || refreshed == nil {
 		t.Fatalf("refreshAuth() = (%#v, %t, %v)", refreshed, handled, errRefresh)
+	}
+	if refreshed.Metadata["auth_kind"] != "oauth" || refreshed.Metadata["use_siwc"] != true {
+		t.Fatal("refresh replaced the credential's authentication mode")
 	}
 	if refreshed.Attributes["session"] != "new" || refreshed.Attributes["client_id"] != "rotated" {
 		t.Fatalf("plugin attribute updates lost: %#v", refreshed.Attributes)

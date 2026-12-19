@@ -263,7 +263,8 @@ func TestManagerLoginCanonicalAndLegacySettings(t *testing.T) {
 		t.Fatalf("canonical login = %q, %#v, %v", path, actual, err)
 	}
 	saved := readManagerCredential(t, path)
-	if saved["access_token"] != "new" || saved["note"] != "canonical" || saved["prefix"] != "team" || actual.ProxyURL != "http://proxy.example.invalid" {
+	if saved["access_token"] != "new" || saved["note"] != "canonical" ||
+		saved["prefix"] != "team" || actual.ProxyURL != "http://proxy.example.invalid" {
 		t.Fatalf("canonical/legacy precedence = %#v", saved)
 	}
 	if _, err := os.Stat(filepath.Join(dir, "7")); !errors.Is(err, os.ErrNotExist) {

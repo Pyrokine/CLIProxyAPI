@@ -39,6 +39,10 @@ func (a *Auth) AuthKind() string {
 	if kind := normalizeAuthKind(authMetadataString(a, AttributeAuthKind)); kind != "" {
 		return kind
 	}
+	if strings.EqualFold(strings.TrimSpace(a.Provider), "meta") && a.AuthSourceKind() != AuthSourceConfig &&
+		(authMetadataString(a, "dca_token") != "" || authAttribute(a, "dca_token") != "") {
+		return AuthKindOAuth
+	}
 	if authAttribute(a, AttributeAPIKey) != "" || authMetadataString(a, AttributeAPIKey) != "" {
 		return AuthKindAPIKey
 	}

@@ -8,8 +8,6 @@ import (
 	"strings"
 	"sync"
 	"testing"
-
-	"github.com/go-git/go-git/v5"
 )
 
 // Cancel after the worktree moves, while a replacement blocks restoration.
@@ -46,7 +44,7 @@ func (c *blockedWorktreeRestoreContext) Err() error {
 func TestGitRecoveryRetainsBackupWhenWorktreeRestoreFails(t *testing.T) {
 	root := t.TempDir()
 	remote := filepath.Join(root, "remote.git")
-	if _, err := git.PlainInit(remote, true); err != nil {
+	if _, err := initBareTestRemote(remote); err != nil {
 		t.Fatal(err)
 	}
 	workspace := filepath.Join(root, "workspace")

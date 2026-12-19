@@ -11,6 +11,28 @@ import (
 	"time"
 )
 
+func TestLoginClientEnforcesBothRedirectPolicies(t *testing.T) {
+	called := 0
+	client := &http.Client{
+		Timeout: time.Second, CheckRedirect: func(*http.Request, []*http.Request) error {
+			called++
+			return http.ErrUseLastResponse
+		},
+	}
+	login := NewXAIAuth(nil, client)
+	req, err := http.NewRequest(http.MethodGet, "https://auth.x.ai/token", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if login.httpClient.Timeout != time.Second || login.httpClient.CheckRedirect(req, nil) != http.ErrUseLastResponse {
+		t.Fatal("lost caller's redirect policy or timeout")
+	}
+	req.URL.Host = "invalid.example"
+	if login.httpClient.CheckRedirect(req, nil) == nil || called != 1 {
+		t.Fatal("caller client received an invalid redirect")
+	}
+}
+
 func TestRequestDeviceCodePostsClientIDAndScope(t *testing.T) {
 	var gotForm url.Values
 	auth := &Auth{

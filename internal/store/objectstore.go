@@ -313,17 +313,16 @@ func (s *ObjectTokenStore) Save(ctx context.Context, auth *cliproxyauth.Auth) (s
 		return "", err
 	}
 
-	if auth.Attributes == nil {
-		auth.Attributes = make(map[string]string)
-	}
-	auth.Attributes["path"] = path
-	auth.FileName = cliproxyauth.ResolvePersistedAuthFileName(path, s.authDir)
-
 	remoteAttempted = true
 	if err = s.uploadAuth(ctx, path, data); err != nil {
 		return "", err
 	}
 	mutationComplete = true
+	if auth.Attributes == nil {
+		auth.Attributes = make(map[string]string)
+	}
+	auth.Attributes["path"] = path
+	auth.FileName = cliproxyauth.ResolvePersistedAuthFileName(path, s.authDir)
 	cliproxyauth.RecordPersistedAuthVersion(ctx, path)
 	return path, nil
 }
@@ -915,7 +914,7 @@ func (s *ObjectTokenStore) readAuthFiles(ctx context.Context, path, baseDir stri
 		LastRefreshedAt:  time.Time{},
 		NextRefreshAfter: time.Time{},
 	}
-	if err := cliproxyauth.ApplyCustomHeadersFromMetadata(auth); err != nil {
+	if err := sdkauth.ApplyFileRouting(auth); err != nil {
 		return nil, err
 	}
 	return []*cliproxyauth.Auth{auth}, nil

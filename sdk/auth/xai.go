@@ -3,6 +3,7 @@ package auth
 import (
 	"context"
 	"fmt"
+	"net/http"
 	"strings"
 	"time"
 
@@ -11,6 +12,7 @@ import (
 	coreauth "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/auth"
 	"github.com/Pyrokine/CLIProxyAPI/v6/sdk/config"
 	log "github.com/sirupsen/logrus"
+	"golang.org/x/oauth2"
 )
 
 // XAIAuthenticator implements the xAI Grok OAuth device-code flow.
@@ -46,7 +48,8 @@ func (a XAIAuthenticator) Login(ctx context.Context, cfg *config.Config, opts *L
 		opts = &LoginOptions{}
 	}
 
-	authSvc := xaiauth.NewXAIAuth(cfg)
+	client, _ := ctx.Value(oauth2.HTTPClient).(*http.Client)
+	authSvc := xaiauth.NewXAIAuth(cfg, client)
 
 	fmt.Println("Starting xAI authentication...")
 	deviceCode, err := authSvc.StartDeviceFlow(ctx)

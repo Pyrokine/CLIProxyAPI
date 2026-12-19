@@ -17,6 +17,7 @@ import (
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/auth/xai"
 	coreauth "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/auth"
 	"github.com/Pyrokine/CLIProxyAPI/v6/sdk/config"
+	"golang.org/x/oauth2"
 )
 
 func TestXAIAuthenticatorProviderAndRefreshLead(t *testing.T) {
@@ -71,6 +72,26 @@ func useXAILoginTransport(t *testing.T) {
 			}, nil
 		},
 	)
+}
+
+func TestXAILoginUsesCallerHTTPClient(t *testing.T) {
+	useXAILoginTransport(t)
+	transport := http.DefaultTransport
+	http.DefaultTransport = discoveryRoundTripFunc(
+		func(*http.Request) (*http.Response, error) {
+			return nil, errors.New("login ignored the caller's HTTP client")
+		},
+	)
+	client := &http.Client{Transport: transport}
+	ctx := context.WithValue(t.Context(), oauth2.HTTPClient, client)
+	ctx = context.WithValue(ctx, xaiLoginFixtureKey{}, xaiLoginFixture{"fixture-id", "", "synthetic-access"})
+	record, err := NewXAIAuthenticator().Login(ctx, &config.Config{}, &LoginOptions{NoBrowser: true})
+	if err != nil || record.Metadata["sub"] != "fixture-id" {
+		t.Fatalf("device login with caller client failed: %v", err)
+	}
+	if client.CheckRedirect != nil || client.Timeout != 0 {
+		t.Fatal("login changed the shared caller client")
+	}
 }
 
 func TestXAILoginPersistence(t *testing.T) {

@@ -83,6 +83,7 @@ func CompleteCopilotDeviceLogin(
 	return &coreauth.Auth{
 		ID: name, FileName: name, Provider: copilot.Provider, Label: strings.TrimSpace(account.Login),
 		Status: coreauth.StatusActive, CreatedAt: now, UpdatedAt: now, LastRefreshedAt: now,
+		Attributes: map[string]string{coreauth.AttributeAuthKind: coreauth.AuthKindOAuth},
 		Metadata: map[string]any{
 			"type": copilot.Provider, "auth_kind": "oauth", "account_id": accountID, "username": account.Login,
 			"refresh_token": grant, "access_token": inference.AccessToken, "base_url": inference.BaseURL,

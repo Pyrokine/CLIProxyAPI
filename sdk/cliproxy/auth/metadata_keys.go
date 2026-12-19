@@ -6,6 +6,8 @@ var credentialMetadataAliases = map[string]string{
 	"disable-cooling":       "disable_cooling",
 	"excluded-models":       "excluded_models",
 	"fingerprint-profile":   "fingerprint_profile",
+	"http-to-websockets":    "http_to_websockets",
+	"using-api":             "using_api",
 	"model-aliases":         "model_aliases",
 	"proxy-url":             "proxy_url",
 	"request-retry":         "request_retry",

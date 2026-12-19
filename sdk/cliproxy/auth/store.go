@@ -132,13 +132,14 @@ func credentialIdentityValue(value any) string {
 	switch valueOf.Kind() {
 	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
 		reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
-		return fmt.Sprint(value)
 	case reflect.Float32, reflect.Float64:
-		if number := valueOf.Float(); number > -(1<<53) && number < 1<<53 {
-			return fmt.Sprint(value)
+		if number := valueOf.Float(); !(number > -(1<<53) && number < 1<<53) {
+			return ""
 		}
+	default:
+		return ""
 	}
-	return ""
+	return fmt.Sprint(value)
 }
 
 func persistenceMetadata(record *Auth) (map[string]any, error) {
@@ -192,9 +193,8 @@ func AuthFileIdentityMatches(record *Auth, existing map[string]any, requireIdent
 		if current != "" && previous != "" && current != previous {
 			return false, nil
 		}
-		if previous != "" && (key != "organization_uuid" && key != "organization_id" || previous == record.ID && !strings.ContainsAny(
-			record.ID, "/\\",
-		)) {
+		if previous != "" && (key != "organization_uuid" && key != "organization_id" ||
+			previous == record.ID && !strings.ContainsAny(record.ID, "/\\")) {
 			identityAvailable = true
 		}
 	}

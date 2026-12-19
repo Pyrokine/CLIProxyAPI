@@ -13,7 +13,7 @@ import (
 
 func TestGitTokenStoreInitializesConfiguredBranchOnEmptyRemote(t *testing.T) {
 	remoteDir := filepath.Join(t.TempDir(), "remote.git")
-	remote, err := git.PlainInit(remoteDir, true)
+	remote, err := initBareTestRemote(remoteDir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -58,7 +58,7 @@ func TestGitTokenStoreUnsetBranchFollowsRemoteDefaultOnReopen(t *testing.T) {
 		t.Run(
 			scenario, func(t *testing.T) {
 				remoteDir := filepath.Join(t.TempDir(), "remote.git")
-				remote, err := git.PlainInit(remoteDir, true)
+				remote, err := initBareTestRemote(remoteDir)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -136,7 +136,7 @@ func TestGitTokenStoreDefaultBranchChangePreservesPendingEdits(t *testing.T) {
 		t.Run(
 			name, func(t *testing.T) {
 				remoteDir := filepath.Join(t.TempDir(), "remote.git")
-				remote, err := git.PlainInit(remoteDir, true)
+				remote, err := initBareTestRemote(remoteDir)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -202,7 +202,7 @@ func TestGitTokenStoreDefaultBranchChangePreservesPendingEdits(t *testing.T) {
 
 func TestGitTokenStoreMissingConfiguredBranchPreservesLocalIdentity(t *testing.T) {
 	remoteDir := filepath.Join(t.TempDir(), "remote.git")
-	remote, err := git.PlainInit(remoteDir, true)
+	remote, err := initBareTestRemote(remoteDir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -234,7 +234,7 @@ func TestGitTokenStoreMissingConfiguredBranchPreservesLocalIdentity(t *testing.T
 
 func TestGitTokenStoreRepeatedDeleteAndWatcherRemovalAreIdempotent(t *testing.T) {
 	remoteDir := filepath.Join(t.TempDir(), "remote.git")
-	remote, err := git.PlainInit(remoteDir, true)
+	remote, err := initBareTestRemote(remoteDir)
 	if err != nil {
 		t.Fatal(err)
 	}

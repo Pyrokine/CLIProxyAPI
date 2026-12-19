@@ -10,13 +10,12 @@ import (
 	"testing"
 
 	cliproxyauth "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/auth"
-	"github.com/go-git/go-git/v5"
 	"golang.org/x/sys/windows"
 )
 
 func TestGitTokenStoreSaveProtectsAuthDirectoryAndFileDACL(t *testing.T) {
 	remoteDir := filepath.Join(t.TempDir(), "remote.git")
-	if _, errInit := git.PlainInit(remoteDir, true); errInit != nil {
+	if _, errInit := initBareTestRemote(remoteDir); errInit != nil {
 		t.Fatalf("initialize remote repository: %v", errInit)
 	}
 	authDir := filepath.Join(t.TempDir(), "auths")

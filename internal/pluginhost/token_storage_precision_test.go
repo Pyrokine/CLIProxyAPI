@@ -5,7 +5,38 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	sdkauth "github.com/Pyrokine/CLIProxyAPI/v6/sdk/auth"
+	coreauth "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/auth"
+	"github.com/Pyrokine/CLIProxyAPI/v6/sdk/pluginapi"
 )
+
+func TestPluginCredentialKeepsExplicitKindAndRemoval(t *testing.T) {
+	data := pluginapi.AuthData{
+		Provider: "fixture", Prefix: "parent/nested",
+		StorageJSON: []byte(`{"auth_kind":"oauth","use_siwc":true,"identity":9007199254740993}`),
+	}
+	auth := pluginAuthDataToCoreAuth(data, "fixture.json", "fixture.json", "")
+	if auth.AuthKind() != coreauth.AuthKindOAuth || auth.Attributes[sdkauth.AttributePluginOwned] != "true" ||
+		auth.Metadata["use_siwc"] != true || auth.Prefix != data.Prefix {
+		t.Fatal("single plugin credential lost its storage metadata or prefix")
+	}
+	delete(auth.Metadata, coreauth.AttributeAuthKind)
+	storage := auth.Storage.(*pluginTokenStorage)
+	storage.SetMetadata(auth.Metadata)
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(storage.RawJSON(), &raw); err != nil {
+		t.Fatal(err)
+	}
+	if raw[coreauth.AttributeAuthKind] != nil || string(raw["identity"]) != "9007199254740993" {
+		t.Fatal("removed kind was restored or unedited numeric value changed")
+	}
+	data.Metadata = map[string]any{coreauth.AttributeAuthKind: "apikey", "use_siwc": false}
+	updated := pluginAuthDataToCoreAuth(data, "fixture.json", "fixture.json", "")
+	if updated.AuthKind() != coreauth.AuthKindAPIKey || updated.Metadata["use_siwc"] != false {
+		t.Fatal("storage overrode explicit metadata")
+	}
+}
 
 func TestPluginTokenStoragePreservesExactJSONNumbers(t *testing.T) {
 	const integer = "9007199254740993"

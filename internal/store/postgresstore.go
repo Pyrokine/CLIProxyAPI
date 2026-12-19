@@ -425,12 +425,6 @@ func (s *PostgresStore) Save(ctx context.Context, auth *cliproxyauth.Auth) (save
 		return "", fmt.Errorf("postgres store: nothing to persist for %s", auth.ID)
 	}
 
-	if auth.Attributes == nil {
-		auth.Attributes = make(map[string]string)
-	}
-	auth.Attributes["path"] = path
-	auth.FileName = cliproxyauth.ResolvePersistedAuthFileName(path, s.authDir)
-
 	relID, err := s.relativeAuthID(path)
 	if err != nil {
 		return "", err
@@ -447,6 +441,11 @@ func (s *PostgresStore) Save(ctx context.Context, auth *cliproxyauth.Auth) (save
 		return "", err
 	}
 	mutationComplete = true
+	if auth.Attributes == nil {
+		auth.Attributes = make(map[string]string)
+	}
+	auth.Attributes["path"] = path
+	auth.FileName = cliproxyauth.ResolvePersistedAuthFileName(path, s.authDir)
 	cliproxyauth.RecordPersistedAuthVersion(ctx, path)
 	return path, nil
 }
@@ -529,6 +528,10 @@ func (s *PostgresStore) List(ctx context.Context) ([]*cliproxyauth.Auth, error) 
 			UpdatedAt:        updatedAt,
 			LastRefreshedAt:  time.Time{},
 			NextRefreshAfter: time.Time{},
+		}
+		if err := sdkauth.ApplyFileRouting(auth); err != nil {
+			log.WithError(err).Warnf("postgres store: skipping auth %s with invalid routing", id)
+			continue
 		}
 		auths = append(auths, auth)
 	}

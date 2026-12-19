@@ -17,6 +17,7 @@ import (
 
 	internalauth "github.com/Pyrokine/CLIProxyAPI/v6/internal/auth"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/config"
+	sdkauth "github.com/Pyrokine/CLIProxyAPI/v6/sdk/auth"
 	coreauth "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/auth"
 	"github.com/Pyrokine/CLIProxyAPI/v6/sdk/pluginabi"
 	"github.com/Pyrokine/CLIProxyAPI/v6/sdk/pluginapi"
@@ -750,9 +751,16 @@ func (h *Host) refreshAuth(
 	data.Attributes = attributes
 	if len(data.Metadata) == 0 {
 		data.Metadata = cloneAnyMap(auth.Metadata)
+	} else {
+		data.Metadata = cloneAnyMap(data.Metadata)
+		// Refresh may rotate tokens but cannot change the file's authentication mode.
+		for _, key := range []string{coreauth.AttributeAuthKind, "use_siwc"} {
+			if value, ok := auth.Metadata[key]; ok {
+				data.Metadata[key] = value
+			}
+		}
 	}
 	if record.plugin.SchemaVersion >= pluginabi.SchemaVersionMultiAuthProviders {
-		data.Metadata = cloneAnyMap(data.Metadata)
 		if portal == "" {
 			delete(data.Metadata, pluginOAuthPortalMetadataKey)
 		} else {
@@ -839,17 +847,26 @@ func (s *pluginTokenStorage) SetMetadata(meta map[string]any) {
 	if s == nil {
 		return
 	}
-	if _, hadPriority := s.meta["priority"]; hadPriority {
-		if _, hasPriority := meta["priority"]; !hasPriority && len(s.rawJSON) > 0 {
-			var raw map[string]any
-			if errUnmarshal := decodePluginStorageJSON(s.rawJSON, &raw); errUnmarshal != nil {
-				log.WithError(errUnmarshal).Warn("pluginhost: invalid token storage while clearing file priority")
-			} else {
+	_, hadPriority := s.meta["priority"]
+	_, hasPriority := meta["priority"]
+	_, hasKind := meta[coreauth.AttributeAuthKind]
+	if len(s.rawJSON) > 0 && (hadPriority && !hasPriority || !hasKind) {
+		var raw map[string]any
+		if err := decodePluginStorageJSON(s.rawJSON, &raw); err != nil {
+			log.WithError(err).Warn("pluginhost: invalid storage while clearing credential metadata")
+		} else {
+			size := len(raw)
+			if hadPriority && !hasPriority {
 				delete(raw, "priority")
-				if cleaned, errMarshal := json.Marshal(raw); errMarshal == nil {
+			}
+			if !hasKind {
+				delete(raw, coreauth.AttributeAuthKind)
+			}
+			if len(raw) != size {
+				if cleaned, err := json.Marshal(raw); err == nil {
 					s.rawJSON = cleaned
 				} else {
-					log.WithError(errMarshal).Warn("pluginhost: failed to clear file priority from token storage")
+					log.WithError(err).Warn("pluginhost: failed to clear stored credential metadata")
 				}
 			}
 		}
@@ -961,11 +978,31 @@ func pluginAuthDataToCoreAuth(data pluginapi.AuthData, path, fileName string, au
 		metadata = make(map[string]any)
 	}
 	coreauth.NormalizeCredentialMetadata(metadata)
+	if len(data.StorageJSON) != 0 {
+		var stored map[string]any
+		if err := decodePluginStorageJSON(data.StorageJSON, &stored); err == nil {
+			kind, _ := metadata[coreauth.AttributeAuthKind].(string)
+			if strings.TrimSpace(kind) == "" {
+				if explicit, _ := stored[coreauth.AttributeAuthKind].(string); strings.TrimSpace(explicit) != "" {
+					metadata[coreauth.AttributeAuthKind] = strings.TrimSpace(explicit)
+				}
+			}
+			if _, present := metadata["use_siwc"]; !present {
+				switch value := stored["use_siwc"].(type) {
+				case bool, string:
+					metadata["use_siwc"] = value
+				}
+			}
+		} else {
+			log.WithError(err).Warn("pluginhost: invalid credential storage metadata")
+		}
+	}
 	metadata["type"] = provider
 	attributes := cloneStringMap(data.Attributes)
 	if attributes == nil {
 		attributes = make(map[string]string)
 	}
+	attributes[sdkauth.AttributePluginOwned] = "true"
 	path = strings.TrimSpace(path)
 	if path != "" {
 		attributes[coreauth.AttributePath] = path
@@ -997,7 +1034,7 @@ func pluginAuthDataToCoreAuth(data pluginapi.AuthData, path, fileName string, au
 		Disabled: data.Disabled,
 		Status:   status,
 		Storage: &pluginTokenStorage{
-			provider: provider, rawJSON: bytes.Clone(data.StorageJSON), meta: metadata,
+			provider: provider, rawJSON: bytes.Clone(data.StorageJSON), meta: cloneAnyMap(metadata),
 		},
 		Metadata:         metadata,
 		Attributes:       attributes,

@@ -41,7 +41,7 @@ func IsAuthTokenPayloadKey(key string) bool {
 		"api_key", "token", "raw_token", "token_data", "cookie", "token_type", "scope",
 		"expires_in", "expires_at", "expired", "expiry", "last_refresh", "timestamp",
 		"client_id", "client_secret", "service_account", "device_id", "device_code",
-		"user_code", "verification_uri", "verification_uri_complete":
+		"user_code", "verification_uri", "verification_uri_complete", "refresh_expires_at", "dpop":
 		return true
 	default:
 		return false
@@ -88,8 +88,10 @@ func MergeExistingAuthMetadata(target *Auth, existingMap map[string]any) error {
 		claudeProfileResolved = profile.ClaudeProfileResolved()
 	}
 	_, disabledExplicit := target.Metadata["disabled"]
+	keepAPIKeyKind := target.AuthKind() == AuthKindAPIKey
 	for key, value := range existing {
-		if IsAuthTokenPayloadKey(key) || (portalExplicit && isLegacyOAuthPortalKey(key)) {
+		if IsAuthTokenPayloadKey(key) || (portalExplicit && isLegacyOAuthPortalKey(key)) ||
+			(strings.EqualFold(strings.TrimSpace(key), AttributeAuthKind) && !keepAPIKeyKind) {
 			continue
 		}
 		if strings.EqualFold(strings.TrimSpace(target.Provider), "claude") {
@@ -105,7 +107,8 @@ func MergeExistingAuthMetadata(target *Auth, existingMap map[string]any) error {
 				if strings.EqualFold(strings.TrimSpace(key), "rate_limit_tier") {
 					organization, _ := target.Metadata["organization_type"].(string)
 					previousOrganization, _ := existing["organization_type"].(string)
-					if strings.TrimSpace(organization) != "" && strings.TrimSpace(organization) != strings.TrimSpace(previousOrganization) {
+					organization = strings.TrimSpace(organization)
+					if organization != "" && organization != strings.TrimSpace(previousOrganization) {
 						continue
 					}
 				}

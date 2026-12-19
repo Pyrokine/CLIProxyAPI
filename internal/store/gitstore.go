@@ -1089,7 +1089,7 @@ func (s *GitTokenStore) readAuthFiles(ctx context.Context, path, baseDir string)
 		LastRefreshedAt:  time.Time{},
 		NextRefreshAfter: time.Time{},
 	}
-	if err := cliproxyauth.ApplyCustomHeadersFromMetadata(auth); err != nil {
+	if err := sdkauth.ApplyFileRouting(auth); err != nil {
 		return nil, err
 	}
 	if email, ok := metadata["email"].(string); ok && email != "" {

@@ -17,6 +17,8 @@ import (
 	"time"
 
 	cliproxyauth "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/auth"
+	"github.com/minio/minio-go/v7"
+	"github.com/minio/minio-go/v7/pkg/credentials"
 )
 
 func newObjectStoreForTest(t *testing.T, handler http.Handler) *ObjectTokenStore {
@@ -101,23 +103,32 @@ func TestObjectTokenStorePersistsDisabledCredentialWithCreationIntent(t *testing
 	}
 }
 
-func TestObjectTokenStoreRemoteFailureRestoresNewLocalFile(t *testing.T) {
-	store := newObjectStoreForTest(
-		t, http.HandlerFunc(
-			func(w http.ResponseWriter, r *http.Request) {
-				if writeObjectStoreLocation(w, r) {
-					return
-				}
-				http.Error(w, "remote failure", http.StatusInternalServerError)
-			},
-		),
-	)
-	auth := &cliproxyauth.Auth{
-		ID:       "rollback.json",
-		FileName: "rollback.json",
-		Metadata: map[string]any{"type": "xai"},
+type failingObjectUpload struct{ attempted atomic.Bool }
+
+func (f *failingObjectUpload) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.Body != nil {
+		defer func() { _ = req.Body.Close() }()
 	}
-	path := store.AuthDir() + string(os.PathSeparator) + auth.FileName
+	f.attempted.Store(req.Method == http.MethodPut)
+	rec := httptest.NewRecorder()
+	http.Error(rec, "remote failure", http.StatusInternalServerError)
+	return rec.Result(), nil
+}
+
+func TestObjectTokenStoreRemoteFailureRestoresNewLocalFile(t *testing.T) {
+	transport := &failingObjectUpload{}
+	client, err := minio.New(
+		"storage.invalid", &minio.Options{
+			Creds:  credentials.NewStaticV4("test-access", "test-secret", ""),
+			Region: "us-east-1", Transport: transport, MaxRetries: 1,
+		},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := &ObjectTokenStore{authDir: t.TempDir(), cfg: ObjectStoreConfig{Bucket: "test-bucket"}, client: client}
+	auth := &cliproxyauth.Auth{ID: "rollback.json", Metadata: map[string]any{"type": "xai"}}
+	path := filepath.Join(store.AuthDir(), auth.ID)
 	if _, errSave := store.Save(context.Background(), auth); !errors.Is(
 		errSave,
 		cliproxyauth.ErrAuthDurableStateUncertain,
@@ -126,6 +137,12 @@ func TestObjectTokenStoreRemoteFailureRestoresNewLocalFile(t *testing.T) {
 	}
 	if _, errStat := os.Stat(path); !os.IsNotExist(errStat) {
 		t.Fatalf("failed remote save left local credential: %v", errStat)
+	}
+	if !transport.attempted.Load() {
+		t.Fatal("save did not attempt to upload the credential")
+	}
+	if auth.Attributes["path"] != "" || auth.FileName != "" {
+		t.Fatal("failed upload published a credential path or file name")
 	}
 }
 

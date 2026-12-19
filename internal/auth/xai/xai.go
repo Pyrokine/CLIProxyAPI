@@ -28,9 +28,24 @@ type Auth struct {
 	maxPollDuration time.Duration
 }
 
-// NewXAIAuth creates an xAI OAuth helper using config proxy settings.
-func NewXAIAuth(cfg *config.Config) *Auth {
-	return NewXAIAuthWithProxyURL(cfg, "")
+// NewXAIAuth keeps the caller's transport and redirect policy within xAI's endpoint restrictions.
+func NewXAIAuth(cfg *config.Config, clients ...*http.Client) *Auth {
+	a := NewXAIAuthWithProxyURL(cfg, "")
+	if len(clients) == 0 || clients[0] == nil {
+		return a
+	}
+	client := *clients[0]
+	if client.Timeout == 0 {
+		client.Timeout = httpClientTimeout
+	}
+	validate, check := a.httpClient.CheckRedirect, client.CheckRedirect
+	client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if err := validate(req, via); err != nil || check == nil {
+			return err
+		}
+		return check(req, via)
+	}
+	return &Auth{httpClient: &client}
 }
 
 // NewXAIAuthWithProxyURL creates an xAI OAuth helper with an explicit proxy URL.

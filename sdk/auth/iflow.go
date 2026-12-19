@@ -100,6 +100,7 @@ func (a *IFlowAuthenticator) Login(ctx context.Context, cfg *config.Config, opts
 
 	fileName := fmt.Sprintf("iflow-%s-%d.json", email, time.Now().Unix())
 	metadata := map[string]any{
+		"auth_kind":     coreauth.AuthKindOAuth,
 		"email":         email,
 		"api_key":       tokenStorage.APIKey,
 		"access_token":  tokenStorage.AccessToken,
@@ -116,7 +117,7 @@ func (a *IFlowAuthenticator) Login(ctx context.Context, cfg *config.Config, opts
 		Storage:  tokenStorage,
 		Metadata: metadata,
 		Attributes: map[string]string{
-			"api_key": tokenStorage.APIKey,
+			"api_key": tokenStorage.APIKey, "auth_kind": coreauth.AuthKindOAuth,
 		},
 	}, nil
 }

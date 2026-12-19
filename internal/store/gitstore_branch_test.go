@@ -14,7 +14,7 @@ import (
 
 func TestGitTokenStoreRejectsMissingConfiguredRemoteBranch(t *testing.T) {
 	remote := filepath.Join(t.TempDir(), "remote.git")
-	bare, err := git.PlainInit(remote, true)
+	bare, err := initBareTestRemote(remote)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -9,6 +9,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -16,11 +17,15 @@ import (
 
 	internalauth "github.com/Pyrokine/CLIProxyAPI/v6/internal/auth"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/auth/codex"
+	"github.com/Pyrokine/CLIProxyAPI/v6/internal/auth/kimi"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/util"
 	cliproxyauth "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/auth"
 	"github.com/Pyrokine/CLIProxyAPI/v6/sdk/pluginapi"
 	log "github.com/sirupsen/logrus"
 )
+
+// AttributePluginOwned marks parsed plugin credentials, including a single non-virtual result.
+const AttributePluginOwned = "plugin_owned"
 
 type PluginAuthParser interface {
 	ParseAuth(context.Context, pluginapi.AuthParseRequest) (*cliproxyauth.Auth, bool, error)
@@ -74,6 +79,135 @@ func pluginAuthParserForContext(ctx context.Context) PluginAuthParser {
 	return currentPluginAuthParser()
 }
 
+// ApplyFileAuthKind keeps a parser's explicit classification and inherits missing file metadata.
+func ApplyFileAuthKind(a *cliproxyauth.Auth, fileMeta map[string]any) {
+	if a == nil {
+		return
+	}
+	const key = cliproxyauth.AttributeAuthKind
+	if kind, _ := fileMeta[key].(string); strings.TrimSpace(kind) != "" {
+		if existing, _ := a.Metadata[key].(string); strings.TrimSpace(existing) == "" {
+			if a.Metadata == nil {
+				a.Metadata = make(map[string]any)
+			}
+			a.Metadata[key] = kind
+		}
+	}
+	if a.Attributes == nil {
+		a.Attributes = make(map[string]string)
+	}
+	if raw := strings.TrimSpace(a.Attributes[key]); raw != "" &&
+		(&cliproxyauth.Auth{Attributes: map[string]string{key: raw}}).AuthKind() == "" {
+		return
+	}
+	// Legacy iFlow logins carry a derived API key alongside the renewable grant.
+	if strings.EqualFold(a.Provider, "iflow") && strings.TrimSpace(a.Attributes[key]) == "" {
+		declared, _ := a.Metadata[key].(string)
+		refresh, _ := a.Metadata["refresh_token"].(string)
+		if strings.TrimSpace(declared) == "" && strings.TrimSpace(refresh) != "" {
+			a.Attributes[key] = cliproxyauth.AuthKindOAuth
+			return
+		}
+	}
+	kind := a.AuthKind()
+	if kind == "" {
+		kind = cliproxyauth.AuthKindOAuth
+	}
+	a.Attributes[key] = kind
+}
+
+// ParseCredentialBool accepts JSON booleans and their string forms in credential files.
+func ParseCredentialBool(value any) (bool, bool) {
+	switch v := value.(type) {
+	case bool:
+		return v, true
+	case string:
+		parsed, err := strconv.ParseBool(strings.TrimSpace(v))
+		return parsed, err == nil
+	}
+	return false, false
+}
+
+func applyFileTransport(a *cliproxyauth.Auth, metadata map[string]any) {
+	for _, key := range []string{"websockets", "using_api", "http_to_websockets"} {
+		if key == "http_to_websockets" && (!strings.EqualFold(a.Provider, "codex") ||
+			a.AuthKind() != cliproxyauth.AuthKindOAuth) {
+			continue
+		}
+		if enabled, ok := ParseCredentialBool(metadata[key]); ok {
+			a.Attributes[key] = strconv.FormatBool(enabled)
+		} else if a.Attributes[AttributePluginOwned] != "true" {
+			delete(a.Attributes, key)
+		}
+	}
+}
+
+func applyFileProvider(a *cliproxyauth.Auth) {
+	switch strings.ToLower(strings.TrimSpace(a.Provider)) {
+	case "kimi", "kimi-ai", "kimi.ai", "kimi.com":
+		domain := kimi.ResolveKimiDomainFromAuth(a)
+		a.Provider = "kimi"
+		if domain == kimi.AIDomain {
+			a.Provider = "kimi-ai"
+		}
+		a.Attributes["domain"] = domain
+		base, _ := a.Metadata["base_url"].(string)
+		if base = strings.TrimSpace(base); base == "" {
+			base = kimi.ResolveKimiAPIBaseURL(domain)
+		}
+		a.Attributes["base_url"] = base
+	case "codex":
+		plan, _ := a.Metadata["plan_type"].(string)
+		if plan = strings.TrimSpace(plan); plan == "" {
+			plan = codex.DefaultPlanType
+			if token, _ := a.Metadata["id_token"].(string); strings.TrimSpace(token) != "" {
+				if claims, err := codex.ParseJWTToken(token); err == nil {
+					plan = claims.GetPlanType()
+				}
+			}
+		}
+		a.Attributes["plan_type"] = plan
+	case "copilot":
+		if a.Label == "" || a.Label == a.Provider {
+			if user, _ := a.Metadata["username"].(string); strings.TrimSpace(user) != "" {
+				a.Label = strings.TrimSpace(user)
+			}
+		}
+	}
+}
+
+// ApplyFileRouting restores native credential routing from a normalized file or store mirror.
+func ApplyFileRouting(a *cliproxyauth.Auth) error {
+	if a == nil {
+		return errors.New("missing file credential")
+	}
+	ApplyFileAuthKind(a, a.Metadata)
+	applyFileProvider(a)
+	applyFileTransport(a, a.Metadata)
+	proxy, _ := a.Metadata["proxy_url"].(string)
+	a.ProxyURL = strings.TrimSpace(proxy)
+	prefix, _ := a.Metadata["prefix"].(string)
+	a.Prefix = strings.Trim(strings.TrimSpace(prefix), "/")
+	if strings.Contains(a.Prefix, "/") {
+		a.Prefix = ""
+	}
+	if err := cliproxyauth.ApplyCustomHeadersFromMetadata(a); err != nil {
+		return err
+	}
+	if err := cliproxyauth.ApplyAuthWeightMetadata(a, a.Metadata); err != nil {
+		return err
+	}
+	cliproxyauth.ApplyAuthPriorityMetadata(a, a.Metadata)
+	if err := cliproxyauth.ApplyClaudeFingerprintProfileMetadata(a, a.Metadata); err != nil {
+		return err
+	}
+	aliases, err := cliproxyauth.OAuthModelAliasesFromMetadata(a.Metadata)
+	if err != nil {
+		return err
+	}
+	return cliproxyauth.SetOAuthModelAliasesAttribute(a, aliases)
+}
+
 // ParsePluginAuthFiles applies the registered plugin parser to file-backed auth material.
 func ParsePluginAuthFiles(
 	ctx context.Context,
@@ -97,6 +231,10 @@ func ParsePluginAuthFiles(
 	if errWeight := cliproxyauth.ValidateAuthWeight(&cliproxyauth.Auth{Metadata: metadata}); errWeight != nil {
 		return nil, true, errWeight
 	}
+	aliases, errAliases := cliproxyauth.OAuthModelAliasesFromMetadata(metadata)
+	if errAliases != nil {
+		return nil, true, errAliases
+	}
 	auths, handled, errParse := parsePluginAuthFile(
 		ctx,
 		parser,
@@ -110,6 +248,7 @@ func ParsePluginAuthFiles(
 	if errParse != nil || !handled {
 		return auths, handled, errParse
 	}
+	single := len(auths) == 1
 	auths = compactPluginAuths(auths)
 	if len(auths) == 0 {
 		return nil, true, nil
@@ -132,9 +271,24 @@ func ParsePluginAuthFiles(
 		seenIDs[auth.ID] = struct{}{}
 		if len(auths) > 1 {
 			cliproxyauth.MarkPluginVirtualAuth(auth, path, index)
+		} else if single && auth.Storage == nil {
+			// A metadata-only parser may omit file fields that must survive a later PATCH.
+			combined := maps.Clone(metadata)
+			maps.Copy(combined, auth.Metadata)
+			auth.Metadata = combined
 		}
-		if auth.Attributes == nil {
-			auth.Attributes = make(map[string]string)
+		ApplyFileAuthKind(auth, metadata)
+		auth.Attributes[AttributePluginOwned] = "true"
+		applyFileTransport(auth, metadata)
+		cliproxyauth.SavePluginOAuthModelAliasDefaults(auth)
+		if raw, specified := metadata["model_aliases"]; specified {
+			if err := cliproxyauth.SetOAuthModelAliasesAttribute(auth, aliases); err != nil {
+				return nil, true, err
+			}
+			if auth.Metadata == nil {
+				auth.Metadata = make(map[string]any)
+			}
+			auth.Metadata["model_aliases"] = raw
 		}
 		if path != "" {
 			auth.Attributes[cliproxyauth.AttributePath] = path
@@ -328,7 +482,7 @@ func (s *FileTokenStore) saveWithBaseDir(
 	if err = ctx.Err(); err != nil {
 		return "", err
 	}
-	root, errRoot := util.OpenOrCreateDirectoryRoot(filepath.Dir(path), 0o700)
+	root, errRoot := internalauth.OpenTokenDirectory(filepath.Dir(path))
 	if errRoot != nil {
 		return "", fmt.Errorf("auth filestore: secure dir failed: %w", errRoot)
 	}
@@ -437,7 +591,11 @@ func (s *FileTokenStore) PrepareCodexFileRenewal(raw []byte, before, after *clip
 	if err != nil {
 		return nil, nil, err
 	}
-	if (&cliproxyauth.Auth{Metadata: disk}).AuthKind() != cliproxyauth.AuthKindOAuth ||
+	classification := maps.Clone(disk)
+	cliproxyauth.NormalizeCredentialMetadata(classification)
+	if before == nil || after == nil || before.AuthKind() == cliproxyauth.AuthKindAPIKey ||
+		after.AuthKind() == cliproxyauth.AuthKindAPIKey ||
+		(&cliproxyauth.Auth{Provider: "codex", Metadata: classification}).AuthKind() != cliproxyauth.AuthKindOAuth ||
 		!codex.ApplyFileRenewal(disk, before.Metadata, after.Metadata) {
 		return nil, nil, cliproxyauth.ErrAuthGenerationConflict
 	}
@@ -473,6 +631,7 @@ func (s *FileTokenStore) PrepareCodexFileRenewal(raw []byte, before, after *clip
 	if next.Attributes == nil {
 		next.Attributes = make(map[string]string)
 	}
+	applyFileTransport(next, disk)
 	if !maps.Equal(
 		cliproxyauth.ExtractCustomHeadersFromMetadata(before.Metadata),
 		cliproxyauth.ExtractCustomHeadersFromMetadata(disk),
@@ -510,14 +669,7 @@ func (s *FileTokenStore) PrepareCodexFileRenewal(raw []byte, before, after *clip
 	} else if before.Metadata["email"] != nil {
 		delete(next.Attributes, "email")
 	}
-	if plan, _ := disk["plan_type"].(string); plan != "" {
-		next.Attributes["plan_type"] = plan
-	} else if id, _ := disk["id_token"].(string); id != "" && id != before.Metadata["id_token"] {
-		next.Attributes["plan_type"] = codex.DefaultPlanType
-		if claims, err := codex.ParseJWTToken(id); err == nil {
-			next.Attributes["plan_type"] = claims.GetPlanType()
-		}
-	}
+	applyFileProvider(next)
 	return candidate, next, nil
 }
 
@@ -741,13 +893,6 @@ func (s *FileTokenStore) readAuthFile(ctx context.Context, path, baseDir string)
 	if disabled {
 		status = cliproxyauth.StatusDisabled
 	}
-	proxyURL, _ := metadata["proxy_url"].(string)
-	proxyURL = strings.TrimSpace(proxyURL)
-	prefix, _ := metadata["prefix"].(string)
-	prefix = strings.Trim(strings.TrimSpace(prefix), "/")
-	if strings.Contains(prefix, "/") {
-		prefix = ""
-	}
 	auth := &cliproxyauth.Auth{
 		ID:               id,
 		Provider:         provider,
@@ -756,23 +901,14 @@ func (s *FileTokenStore) readAuthFile(ctx context.Context, path, baseDir string)
 		Status:           status,
 		Disabled:         disabled,
 		Attributes:       map[string]string{"path": path},
-		ProxyURL:         proxyURL,
-		Prefix:           prefix,
 		Metadata:         metadata,
 		CreatedAt:        info.ModTime(),
 		UpdatedAt:        info.ModTime(),
 		LastRefreshedAt:  time.Time{},
 		NextRefreshAfter: time.Time{},
 	}
-	if err := cliproxyauth.ApplyCustomHeadersFromMetadata(auth); err != nil {
+	if err := ApplyFileRouting(auth); err != nil {
 		return nil, err
-	}
-	if errWeight := cliproxyauth.ApplyAuthWeightMetadata(auth, metadata); errWeight != nil {
-		return nil, errWeight
-	}
-	cliproxyauth.ApplyAuthPriorityMetadata(auth, metadata)
-	if errProfile := cliproxyauth.ApplyClaudeFingerprintProfileMetadata(auth, metadata); errProfile != nil {
-		return nil, errProfile
 	}
 	if email, ok := metadata["email"].(string); ok && email != "" {
 		auth.Attributes["email"] = email

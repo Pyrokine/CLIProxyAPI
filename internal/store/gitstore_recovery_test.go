@@ -73,7 +73,7 @@ func TestInstallRecoveredGitDirectoryRestoresOriginalOnInstallFailure(t *testing
 func TestGitTokenStoreCorruptionRecoveryUsesLatestRemoteAndPreservesLocalChanges(t *testing.T) {
 	root := t.TempDir()
 	remoteDir := filepath.Join(root, "remote.git")
-	if _, errInit := git.PlainInit(remoteDir, true); errInit != nil {
+	if _, errInit := initBareTestRemote(remoteDir); errInit != nil {
 		t.Fatalf("initialize remote repository: %v", errInit)
 	}
 	owner := newRecoveryTestStore(t, remoteDir, filepath.Join(root, "owner"))
@@ -121,7 +121,7 @@ func TestGitTokenStoreCorruptionRecoveryUsesLatestRemoteAndPreservesLocalChanges
 func TestGitTokenStoreCorruptionRecoveryUsesLatestRemoteDeletion(t *testing.T) {
 	root := t.TempDir()
 	remoteDir := filepath.Join(root, "remote.git")
-	if _, errInit := git.PlainInit(remoteDir, true); errInit != nil {
+	if _, errInit := initBareTestRemote(remoteDir); errInit != nil {
 		t.Fatalf("initialize remote repository: %v", errInit)
 	}
 	owner := newRecoveryTestStore(t, remoteDir, filepath.Join(root, "owner"))
@@ -150,7 +150,7 @@ func TestGitTokenStoreCorruptionRecoveryUsesLatestRemoteDeletion(t *testing.T) {
 func TestGitTokenStoreCorruptionRecoveryPreservesLocalDeletion(t *testing.T) {
 	root := t.TempDir()
 	remoteDir := filepath.Join(root, "remote.git")
-	if _, errInit := git.PlainInit(remoteDir, true); errInit != nil {
+	if _, errInit := initBareTestRemote(remoteDir); errInit != nil {
 		t.Fatalf("initialize remote repository: %v", errInit)
 	}
 	owner := newRecoveryTestStore(t, remoteDir, filepath.Join(root, "owner"))
@@ -177,7 +177,7 @@ func TestGitTokenStoreCorruptionRecoveryPreservesLocalDeletion(t *testing.T) {
 func TestGitTokenStoreCorruptionRecoveryRejectsSamePathConflict(t *testing.T) {
 	root := t.TempDir()
 	remoteDir := filepath.Join(root, "remote.git")
-	if _, errInit := git.PlainInit(remoteDir, true); errInit != nil {
+	if _, errInit := initBareTestRemote(remoteDir); errInit != nil {
 		t.Fatalf("initialize remote repository: %v", errInit)
 	}
 	owner := newRecoveryTestStore(t, remoteDir, filepath.Join(root, "owner"))
@@ -205,7 +205,7 @@ func TestGitTokenStoreCorruptionRecoveryRejectsSamePathConflict(t *testing.T) {
 func TestGitTokenStoreFullObjectCorruptionFailsClosed(t *testing.T) {
 	root := t.TempDir()
 	remoteDir := filepath.Join(root, "remote.git")
-	if _, errInit := git.PlainInit(remoteDir, true); errInit != nil {
+	if _, errInit := initBareTestRemote(remoteDir); errInit != nil {
 		t.Fatalf("initialize remote repository: %v", errInit)
 	}
 	workspaceDir := filepath.Join(root, "workspace")
@@ -227,7 +227,7 @@ func TestGitTokenStoreFullObjectCorruptionFailsClosed(t *testing.T) {
 func TestGitTokenStoreRecoveryHonorsCancelledContext(t *testing.T) {
 	root := t.TempDir()
 	remoteDir := filepath.Join(root, "remote.git")
-	if _, errInit := git.PlainInit(remoteDir, true); errInit != nil {
+	if _, errInit := initBareTestRemote(remoteDir); errInit != nil {
 		t.Fatalf("initialize remote repository: %v", errInit)
 	}
 	workspaceDir := filepath.Join(root, "workspace")
@@ -256,7 +256,7 @@ func TestGitTokenStoreRecoveryHonorsCancelledContext(t *testing.T) {
 func TestGitTokenStoreRecoveryAbortsBeforeMutationWhenCallerCloseFails(t *testing.T) {
 	root := t.TempDir()
 	remoteDir := filepath.Join(root, "remote.git")
-	if _, errInit := git.PlainInit(remoteDir, true); errInit != nil {
+	if _, errInit := initBareTestRemote(remoteDir); errInit != nil {
 		t.Fatalf("initialize remote repository: %v", errInit)
 	}
 	workspaceDir := filepath.Join(root, "workspace")
@@ -297,7 +297,7 @@ func TestGitTokenStoreRecoveryAbortsBeforeMutationWhenCallerCloseFails(t *testin
 func TestGitTokenStoreRecoveryAbortsBeforeMutationWhenRecoveryHandlesCloseFail(t *testing.T) {
 	root := t.TempDir()
 	remoteDir := filepath.Join(root, "remote.git")
-	if _, errInit := git.PlainInit(remoteDir, true); errInit != nil {
+	if _, errInit := initBareTestRemote(remoteDir); errInit != nil {
 		t.Fatalf("initialize remote repository: %v", errInit)
 	}
 	workspaceDir := filepath.Join(root, "workspace")
@@ -360,7 +360,7 @@ func TestGitTokenStoreRecoveryAbortsBeforeMutationWhenRecoveryHandlesCloseFail(t
 func TestGitTokenStoreRecoveryRollsBackWhenRecoveredRepoCloseFails(t *testing.T) {
 	root := t.TempDir()
 	remoteDir := filepath.Join(root, "remote.git")
-	if _, errInit := git.PlainInit(remoteDir, true); errInit != nil {
+	if _, errInit := initBareTestRemote(remoteDir); errInit != nil {
 		t.Fatalf("initialize remote repository: %v", errInit)
 	}
 	workspaceDir := filepath.Join(root, "workspace")

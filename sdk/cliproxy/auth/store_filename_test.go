@@ -50,7 +50,8 @@ func TestNormalizePluginPersistFileNameIdentity(t *testing.T) {
 	dir := t.TempDir()
 	writeFilenameCredential(
 		t, filepath.Join(dir, "provider-7.json"),
-		`{"type":"provider","account_id":9007199254740993,"email":"USER@example.invalid","note":"canonical","access_token":"old"}`,
+		`{"type":"provider","account_id":9007199254740993,"email":"USER@example.invalid",`+
+			`"note":"canonical","access_token":"old"}`,
 	)
 	writeFilenameCredential(t, filepath.Join(dir, "other.json"), `{"type":"other","account_id":9007199254740993}`)
 	record := &Auth{
@@ -61,7 +62,8 @@ func TestNormalizePluginPersistFileNameIdentity(t *testing.T) {
 	if err := NormalizePluginPersistFileName(dir, record); err != nil {
 		t.Fatal(err)
 	}
-	if record.ID != "7" || record.FileName != "provider-7.json" || record.Metadata["note"] != "canonical" || record.Metadata["access_token"] != "new" {
+	if record.ID != "7" || record.FileName != "provider-7.json" ||
+		record.Metadata["note"] != "canonical" || record.Metadata["access_token"] != "new" {
 		t.Fatalf("canonical identity/settings = %#v", record)
 	}
 	conflict := &Auth{
@@ -110,7 +112,8 @@ func TestAuthFileMigrationRequiresMatchingLegacy(t *testing.T) {
 				path := filepath.Join(dir, "chosen.json")
 				writeFilenameCredential(
 					t, path,
-					`{"type":"provider","account_id":"`+test.canonicalAccount+`","note":"canonical","cloak_cache_ttl":"1h"}`,
+					`{"type":"provider","account_id":"`+test.canonicalAccount+
+						`","note":"canonical","cloak_cache_ttl":"1h"}`,
 				)
 				if test.legacy != "" {
 					writeFilenameCredential(t, filepath.Join(dir, "account"), test.legacy)
@@ -126,7 +129,8 @@ func TestAuthFileMigrationRequiresMatchingLegacy(t *testing.T) {
 					t.Fatalf("migration = %#v, %v", migration, err)
 				}
 				if test.migrates {
-					if record.Metadata["note"] != "canonical" || record.Metadata["prefix"] != "team" || record.Metadata["access_token"] != "new-synthetic" {
+					if record.Metadata["note"] != "canonical" || record.Metadata["prefix"] != "team" ||
+						record.Metadata["access_token"] != "new-synthetic" {
 						t.Fatalf("migration settings = %#v", record.Metadata)
 					}
 				} else if !test.fails {
