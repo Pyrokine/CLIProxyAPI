@@ -20,9 +20,14 @@ func TestCopilotGrokUpstreamSearchDiscoveredPatchKeepsCustomIdentity(t *testing.
 	for _, deferred := range []bool{false, true} {
 		tools := `[{"type":"tool_search","execution":"client"}]`
 		if deferred {
-			tools = `[{"type":"tool_search","execution":"client"},{"type":"namespace","name":"mcp__fs","tools":[{"type":"custom","name":"apply_patch","defer_loading":true}]}]`
+			tools = `[{"type":"tool_search","execution":"client"},` +
+				`{"type":"namespace","name":"mcp__fs",` +
+				`"tools":[{"type":"custom","name":"apply_patch","defer_loading":true}]}]`
 		}
-		body := []byte(`{"tools":` + tools + `,"input":[{"type":"tool_search_output","call_id":"search-1","tools":[{"type":"namespace","name":"mcp__fs","tools":[{"type":"custom","name":"apply_patch","format":{"type":"grammar","definition":"*** Begin Patch\n*** End Patch"}}]}]}],"tool_choice":{"type":"custom","namespace":"mcp__fs","name":"apply_patch"}}`)
+		body := []byte(`{"tools":` + tools + `,"input":[{"type":"tool_search_output","call_id":"search-1","tools":[` +
+			`{"type":"namespace","name":"mcp__fs","tools":[{"type":"custom","name":"apply_patch",` +
+			`"format":{"type":"grammar","definition":"*** Begin Patch\n*** End Patch"}}]}]}],` +
+			`"tool_choice":{"type":"custom","namespace":"mcp__fs","name":"apply_patch"}}`)
 		wire, g, err := prepareCopilotGrok(body)
 		if err != nil {
 			t.Fatal(err)
@@ -34,7 +39,8 @@ func TestCopilotGrokUpstreamSearchDiscoveredPatchKeepsCustomIdentity(t *testing.
 		) {
 			t.Fatalf("discovered patch unavailable: %s", wire)
 		}
-		response := []byte(`{"status":"completed","output":[{"type":"function_call","id":"fc_1","call_id":"call_1","name":"fs-apply_patch","arguments":"{\"input\":\"*** Begin Patch\\n*** End Patch\"}"}]}`)
+		response := []byte(`{"status":"completed","output":[{"type":"function_call","id":"fc_1","call_id":"call_1",` +
+			`"name":"fs-apply_patch","arguments":"{\"input\":\"*** Begin Patch\\n*** End Patch\"}"}]}`)
 		restored, err := g.restore(response)
 		if err != nil {
 			t.Fatal(err)
@@ -55,7 +61,8 @@ func TestCopilotGrokUpstreamReasoningAliasAmbiguity(t *testing.T) {
 	}
 	cipher := base64.RawStdEncoding.EncodeToString(raw)
 	response := []byte(fmt.Sprintf(
-		`{"output":[{"type":"reasoning","id":"first","encrypted_content":%q},{"type":"reasoning","id":"second","encrypted_content":%q}]}`,
+		`{"output":[{"type":"reasoning","id":"first","encrypted_content":%q},`+
+			`{"type":"reasoning","id":"second","encrypted_content":%q}]}`,
 		cipher, cipher,
 	))
 	entries, ambiguous := copilotGrokReasoningEntries(nil, response)
@@ -67,15 +74,19 @@ func TestCopilotGrokUpstreamReasoningAliasAmbiguity(t *testing.T) {
 	started := time.Now()
 	cache.save(
 		key, copilotReplayTurn{
-			started:             started,
-			grokReasoning:       map[string]json.RawMessage{cipher: json.RawMessage(`{"type":"reasoning","id":"first"}`)},
+			started: started,
+			grokReasoning: map[string]json.RawMessage{
+				cipher: json.RawMessage(`{"type":"reasoning","id":"first"}`),
+			},
 			grokReasoningExpiry: map[string]time.Time{cipher: started.Add(time.Minute)},
 		},
 	)
 	cache.save(
 		key, copilotReplayTurn{
-			started:             started.Add(time.Millisecond),
-			grokReasoning:       map[string]json.RawMessage{cipher: json.RawMessage(`{"type":"reasoning","id":"second"}`)},
+			started: started.Add(time.Millisecond),
+			grokReasoning: map[string]json.RawMessage{
+				cipher: json.RawMessage(`{"type":"reasoning","id":"second"}`),
+			},
 			grokReasoningExpiry: map[string]time.Time{cipher: started.Add(time.Hour)},
 		},
 	)
@@ -94,33 +105,38 @@ func TestCopilotGrokUpstreamRejectsMalformedToolsAndCalls(t *testing.T) {
 			t.Fatalf("invalid tool accepted: %s", body)
 		}
 	}
-	_, g, err := prepareCopilotGrok([]byte(`{"tools":[{"type":"custom","name":"patch"},{"type":"custom","name":"command"}]}`))
+	const tools = `{"tools":[{"type":"custom","name":"patch"},{"type":"custom","name":"command"}]}`
+	_, g, err := prepareCopilotGrok([]byte(tools))
 	if err != nil {
 		t.Fatal(err)
 	}
 	for _, body := range []string{
 		`{"status":"completed","output":[{"type":"function_call","name":"patch","call_id":"call_1","arguments":{}}]}`,
 		`{"status":"completed","output":[{"type":"function_call","call_id":"call_1","arguments":"{}"}]}`,
-		`{"status":"completed","output":[{"type":"function_call","name":"patch","call_id":"call_1","arguments":"{\"input\":1}"}]}`,
+		`{"status":"completed","output":[{"type":"function_call","name":"patch",` +
+			`"call_id":"call_1","arguments":"{\"input\":1}"}]}`,
 	} {
 		if _, err := g.restore([]byte(body)); err == nil {
 			t.Fatalf("malformed call accepted: %s", body)
 		}
 	}
-	_, g, err = prepareCopilotGrok([]byte(`{"tools":[{"type":"custom","name":"patch"},{"type":"custom","name":"command"}]}`))
+	_, g, err = prepareCopilotGrok([]byte(tools))
 	if err != nil {
 		t.Fatal(err)
 	}
 	for index, name := range []string{"patch", "command"} {
 		body := []byte(fmt.Sprintf(
-			`{"type":"response.output_item.added","output_index":%d,"item":{"type":"function_call","id":"fc_%d","call_id":"call_%d","name":%q,"arguments":""}}`,
+			`{"type":"response.output_item.added","output_index":%d,`+
+				`"item":{"type":"function_call","id":"fc_%d","call_id":"call_%d","name":%q,"arguments":""}}`,
 			index, index, index, name,
 		))
 		if _, err := g.restore(body); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if _, err := g.restore([]byte(`{"type":"response.function_call_arguments.delta","output_index":1,"item_id":"fc_0","delta":"{\"input\":\"wrong"}`)); err == nil {
+	const conflict = `{"type":"response.function_call_arguments.delta","output_index":1,` +
+		`"item_id":"fc_0","delta":"{\"input\":\"wrong"}`
+	if _, err := g.restore([]byte(conflict)); err == nil {
 		t.Fatal("conflicting item ID and output index accepted")
 	}
 }
@@ -131,14 +147,17 @@ func TestCopilotGrokUpstreamIncompleteTerminalMustConfirmPendingItem(t *testing.
 		t.Fatal(err)
 	}
 	for _, event := range []string{
-		`{"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","id":"fc_1","call_id":"call_1","name":"command","arguments":""}}`,
-		`{"type":"response.function_call_arguments.done","item_id":"fc_1","output_index":0,"arguments":"{\"input\":\"partial"}`,
+		`{"type":"response.output_item.added","output_index":0,` +
+			`"item":{"type":"function_call","id":"fc_1","call_id":"call_1","name":"command","arguments":""}}`,
+		`{"type":"response.function_call_arguments.done",` +
+			`"item_id":"fc_1","output_index":0,"arguments":"{\"input\":\"partial"}`,
 	} {
 		if _, err := g.restore([]byte(event)); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if _, err := g.restore([]byte(`{"type":"response.incomplete","response":{"status":"incomplete","output":[]}}`)); err == nil {
+	const terminal = `{"type":"response.incomplete","response":{"status":"incomplete","output":[]}}`
+	if _, err := g.restore([]byte(terminal)); err == nil {
 		t.Fatal("terminal omitted the pending custom item but reported success")
 	}
 }
@@ -160,15 +179,19 @@ func TestCopilotGrokUpstreamExecuteConvertsNativeCustomTools(t *testing.T) {
 				}
 				return copilotTestResponse(
 					req,
-					`{"id":"response_fixture","status":"completed","output":[{"type":"function_call","id":"fc_1","call_id":"call_1","name":"fs-command","arguments":"{\"input\":\"synthetic command\"}"}]}`,
+					`{"id":"response_fixture","status":"completed","output":[`+
+						`{"type":"function_call","id":"fc_1","call_id":"call_1","name":"fs-command",`+
+						`"arguments":"{\"input\":\"synthetic command\"}"}]}`,
 				), nil
 			},
 		),
 	)
 	result, err := NewCopilotExecutor(nil).Execute(
 		ctx, a, cliproxyexecutor.Request{
-			Model:   "grok-4.7",
-			Payload: []byte(`{"input":"hello","tools":[{"type":"namespace","name":"mcp__fs","tools":[{"type":"custom","name":"command"}]}],"tool_choice":{"type":"custom","namespace":"mcp__fs","name":"command"}}`),
+			Model: "grok-4.7",
+			Payload: []byte(`{"input":"hello","tools":[{"type":"namespace","name":"mcp__fs",` +
+				`"tools":[{"type":"custom","name":"command"}]}],` +
+				`"tool_choice":{"type":"custom","namespace":"mcp__fs","name":"command"}}`),
 		}, cliproxyexecutor.Options{SourceFormat: translator.FormatOpenAIResponse},
 	)
 	if err != nil {

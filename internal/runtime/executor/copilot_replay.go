@@ -54,7 +54,8 @@ type copilotStoredItem struct {
 }
 
 func (t copilotReplayTurn) empty() bool {
-	return t.responseID == "" && len(t.items) == 0 && len(t.storedItems) == 0 && len(t.grokReasoning) == 0 && len(t.grokAmbiguous) == 0
+	return t.responseID == "" && len(t.items) == 0 && len(t.storedItems) == 0 &&
+		len(t.grokReasoning) == 0 && len(t.grokAmbiguous) == 0
 }
 
 func (p copilotPrepared) storesNativeResponse() bool {
@@ -163,7 +164,8 @@ func (c *copilotReplayCache) save(key [32]byte, entry copilotReplayTurn) {
 				entry.grokReasoningExpiry[cipher] = expires
 				continue
 			}
-			if len(entry.grokReasoning)+len(entry.grokAmbiguous) >= copilotStoredItemCapacity || len(cipher)+len(prior) > budget {
+			if len(entry.grokReasoning)+len(entry.grokAmbiguous) >= copilotStoredItemCapacity ||
+				len(cipher)+len(prior) > budget {
 				continue
 			}
 			if current.grokAmbiguous[cipher] {

@@ -19,7 +19,23 @@ import (
 )
 
 func TestCopilotGrokUpstreamNamesSchemasAndDiscovery(t *testing.T) {
-	body := []byte(`{"input":[{"role":"user","content":"hello"},{"type":"tool_search_call","call_id":"search-1","arguments":{"query":"files"}},{"type":"tool_search_output","call_id":"search-1","tools":[{"type":"function","name":"discovered","parameters":{"type":"object"}}]},{"type":"custom_tool_call","call_id":"call-1","namespace":"mcp__server","name":"command","input":"echo hi"}],"additional_tools":[{"type":"function","name":"extra"}],"tools":[{"type":"function","name":"server-command","parameters":{"type":"object"}},{"type":"namespace","name":"mcp__server","tools":[{"type":"custom","name":"command","description":"shell"}]},{"type":"custom","name":"apply_patch","format":{"type":"grammar","definition":"*** Begin Patch\n*** End Patch"}},{"type":"function","name":"tool_search_tool"},{"type":"tool_search","execution":"client"},{"type":"function","name":"hidden","defer_loading":true},{"type":"function","name":"schema","parameters":{"type":"object","properties":{"minimum":{"type":"number","minimum":9007199254740993,"examples":[{"minimum":"literal","format":"literal"}]},"value":{"enum":["format","minLength"]}}}}]}`)
+	body := []byte(`{"input":[{"role":"user","content":"hello"},` +
+		`{"type":"tool_search_call","call_id":"search-1","arguments":{"query":"files"}},` +
+		`{"type":"tool_search_output","call_id":"search-1","tools":[` +
+		`{"type":"function","name":"discovered","parameters":{"type":"object"}}]},` +
+		`{"type":"custom_tool_call","call_id":"call-1","namespace":"mcp__server","name":"command",` +
+		`"input":"echo hi"}],"additional_tools":[{"type":"function","name":"extra"}],` +
+		`"tools":[{"type":"function","name":"server-command","parameters":{"type":"object"}},` +
+		`{"type":"namespace","name":"mcp__server",` +
+		`"tools":[{"type":"custom","name":"command","description":"shell"}]},` +
+		`{"type":"custom","name":"apply_patch","format":{"type":"grammar",` +
+		`"definition":"*** Begin Patch\n*** End Patch"}},` +
+		`{"type":"function","name":"tool_search_tool"},{"type":"tool_search","execution":"client"},` +
+		`{"type":"function","name":"hidden","defer_loading":true},` +
+		`{"type":"function","name":"schema","parameters":{"type":"object","properties":{` +
+		`"minimum":{"type":"number","minimum":9007199254740993,` +
+		`"examples":[{"minimum":"literal","format":"literal"}]},` +
+		`"value":{"enum":["format","minLength"]}}}}]}`)
 	wire, g, err := prepareCopilotGrok(body)
 	if err != nil {
 		t.Fatal(err)
@@ -64,7 +80,10 @@ func TestCopilotGrokUpstreamNamesSchemasAndDiscovery(t *testing.T) {
 	) || !names["apply_patch"].Get("parameters.properties.input").Exists() {
 		t.Fatal("apply_patch contract missing")
 	}
-	response := []byte(`{"status":"completed","output":[{"type":"function_call","id":"fc_1","call_id":"call-1","name":"server-command_1","arguments":"{\"input\":\"echo hi\"}"},{"type":"function_call","id":"fc_2","call_id":"search-2","name":"tool_search_tool_1","arguments":"{\"query\":\"next\"}"}]}`)
+	response := []byte(`{"status":"completed","output":[{"type":"function_call","id":"fc_1","call_id":"call-1",` +
+		`"name":"server-command_1","arguments":"{\"input\":\"echo hi\"}"},` +
+		`{"type":"function_call","id":"fc_2","call_id":"search-2","name":"tool_search_tool_1",` +
+		`"arguments":"{\"query\":\"next\"}"}]}`)
 	restored, err := g.restore(response)
 	if err != nil {
 		t.Fatal(err)
@@ -84,6 +103,25 @@ func TestCopilotGrokUpstreamNamesSchemasAndDiscovery(t *testing.T) {
 	}
 }
 
+func TestCopilotGrokFiltersUnsupportedAutomation(t *testing.T) {
+	const definition = `{"type":"namespace","name":"mcp__codex_app","tools":[` +
+		`{"type":"function","name":"automation_update"}]}`
+	const request = `{"tools":[` + definition + `,{"type":"function","name":"automation_update"}],"input":[
+		{"type":"tool_search_output","call_id":"s","tools":[` + definition + `]},
+		{"type":"function_call","namespace":"mcp__codex_app","name":"automation_update","call_id":"a","arguments":"{}"},
+		{"type":"function_call_output","call_id":"a","output":"done"}]`
+	wire, _, err := prepareCopilotGrok([]byte(request + `}`))
+	if err != nil || gjson.GetBytes(wire, "tools.#.name").Raw != `["automation_update"]` ||
+		strings.Contains(gjson.GetBytes(wire, "input.0.output").Str, "automation_update") ||
+		gjson.GetBytes(wire, "input.1.call_id").Str != "a" || gjson.GetBytes(wire, "input.2.output").Str != "done" {
+		t.Fatalf("%s %v", wire, err)
+	}
+	const choice = `,"tool_choice":{"type":"function","namespace":"mcp__codex_app","name":"automation_update"}}`
+	if _, _, err := prepareCopilotGrok([]byte(request + choice)); err == nil {
+		t.Fatal("accepted required unsupported namespaced tool")
+	}
+}
+
 func TestCopilotGrokUpstreamFinalToolChoice(t *testing.T) {
 	for _, tc := range []struct {
 		name, body string
@@ -99,12 +137,15 @@ func TestCopilotGrokUpstreamFinalToolChoice(t *testing.T) {
 		},
 		{
 			"allowed-filter",
-			`{"tools":[{"type":"function","name":"a"},{"type":"function","name":"b"}],"tool_choice":{"type":"allowed_tools","mode":"required","tools":[{"type":"function","name":"b"}]}}`,
+			`{"tools":[{"type":"function","name":"a"},{"type":"function","name":"b"}],` +
+				`"tool_choice":{"type":"allowed_tools","mode":"required","tools":[{"type":"function","name":"b"}]}}`,
 			false, "required", 1,
 		},
 		{
 			"allowed-empty",
-			`{"tools":[{"type":"function","name":"a"}],"tool_choice":{"type":"allowed_tools","mode":"required","tools":[{"type":"function","name":"missing"}]}}`,
+			`{"tools":[{"type":"function","name":"a"}],` +
+				`"tool_choice":{"type":"allowed_tools","mode":"required",` +
+				`"tools":[{"type":"function","name":"missing"}]}}`,
 			true, "", 0,
 		},
 		{
@@ -114,7 +155,8 @@ func TestCopilotGrokUpstreamFinalToolChoice(t *testing.T) {
 		{"separate-search", `{"tools":[{"type":"web_search"},{"type":"function","name":"web_search"}]}`, false, "", 2},
 		{
 			"allowed-search",
-			`{"tools":[{"type":"web_search"},{"type":"function","name":"web_search"}],"tool_choice":{"type":"allowed_tools","mode":"required","tools":[{"type":"web_search"}]}}`,
+			`{"tools":[{"type":"web_search"},{"type":"function","name":"web_search"}],` +
+				`"tool_choice":{"type":"allowed_tools","mode":"required","tools":[{"type":"web_search"}]}}`,
 			false, "required", 1,
 		},
 	} {
@@ -202,7 +244,8 @@ func TestCopilotGrokUpstreamCustomStreamUnicodeAndSnapshots(t *testing.T) {
 	if deltas.String() != "A😀tail" {
 		t.Fatalf("deltas=%q", deltas.String())
 	}
-	conflict := []byte(`{"type":"response.output_item.done","output_index":0,"item":{"type":"function_call","id":"fc_1","name":"apply_patch","arguments":"{\"input\":\"different\"}"}}`)
+	conflict := []byte(`{"type":"response.output_item.done","output_index":0,"item":{"type":"function_call",` +
+		`"id":"fc_1","name":"apply_patch","arguments":"{\"input\":\"different\"}"}}`)
 	if _, err = g.restore(conflict); err == nil {
 		t.Fatal("conflicting snapshot was accepted")
 	}
@@ -214,11 +257,13 @@ func TestCopilotGrokUpstreamPartialCustomRequiresIncompleteItem(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		_, err = g.restore([]byte(`{"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","id":"fc_1","call_id":"call_1","name":"command","arguments":""}}`))
+		_, err = g.restore([]byte(`{"type":"response.output_item.added","output_index":0,` +
+			`"item":{"type":"function_call","id":"fc_1","call_id":"call_1","name":"command","arguments":""}}`))
 		if err != nil {
 			t.Fatal(err)
 		}
-		_, err = g.restore([]byte(`{"type":"response.function_call_arguments.done","item_id":"fc_1","output_index":0,"arguments":"{\"input\":\"partial"}`))
+		_, err = g.restore([]byte(`{"type":"response.function_call_arguments.done",` +
+			`"item_id":"fc_1","output_index":0,"arguments":"{\"input\":\"partial"}`))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -258,11 +303,15 @@ func TestCopilotGrokUpstreamActualExecutionAndDeliveryScopedReasoning(t *testing
 	}
 	early, final := cipher(0), cipher(1)
 	terminal := fmt.Sprintf(
-		`{"id":"resp_1","status":"completed","output":[{"type":"reasoning","id":"rs_1","summary":[],"content":null,"encrypted_content":%q,"native_field":"keep"},{"type":"message","role":"assistant","content":[{"type":"output_text","text":"hello"}]}]}`,
+		`{"id":"resp_1","status":"completed","output":[{"type":"reasoning","id":"rs_1",`+
+			`"summary":[],"content":null,"encrypted_content":%q,"native_field":"keep"},`+
+			`{"type":"message","role":"assistant","content":[{"type":"output_text","text":"hello"}]}]}`,
 		final,
 	)
 	events := fmt.Sprintf(
-		"data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"reasoning\",\"id\":\"rs_1\",\"encrypted_content\":%q}}\n\ndata: {\"type\":\"response.completed\",\"response\":%s}\n\n",
+		`data: {"type":"response.output_item.done","output_index":0,`+
+			`"item":{"type":"reasoning","id":"rs_1","encrypted_content":%q}}`+"\n\n"+
+			`data: {"type":"response.completed","response":%s}`+"\n\n",
 		early, terminal,
 	)
 	ctx := usage.WithAPIKeyIdentity(t.Context(), "grok-caller")
@@ -304,7 +353,9 @@ func TestCopilotGrokUpstreamActualExecutionAndDeliveryScopedReasoning(t *testing
 	}
 	followup := cliproxyexecutor.Request{
 		Model: req.Model, Payload: []byte(fmt.Sprintf(
-			`{"input":[{"role":"user","content":"hello"},{"type":"reasoning","encrypted_content":%q},{"type":"message","role":"assistant","content":[{"type":"output_text","text":"hello"}]},{"role":"user","content":"next"}]}`,
+			`{"input":[{"role":"user","content":"hello"},{"type":"reasoning","encrypted_content":%q},`+
+				`{"type":"message","role":"assistant","content":[{"type":"output_text","text":"hello"}]},`+
+				`{"role":"user","content":"next"}]}`,
 			early,
 		)),
 	}
@@ -338,6 +389,31 @@ func TestCopilotGrokUpstreamActualExecutionAndDeliveryScopedReasoning(t *testing
 	e.replay.mu.Unlock()
 	if _, err = e.prepare(ctx, a, followup, opts, false, false); err == nil {
 		t.Fatal("expired reasoning reused")
+	}
+}
+
+func TestCopilotResponseSchemaUsesSelectedModel(t *testing.T) {
+	a := copilotTestAuth(t)
+	registerCopilotTestModels(t, a, CopilotPresetModels(a)...)
+	e := NewCopilotExecutor(nil)
+	const body = `{"input":"q","tools":[{"type":"function","name":"exec_command","parameters":{
+		"type":"object","properties":{"yield_time_ms":{"type":"number"},"ratio":{"type":"number"}}}}]}`
+	opts := cliproxyexecutor.Options{
+		SourceFormat: translator.FormatOpenAIResponse, Headers: http.Header{"User-Agent": {"codex_cli_rs/1.0.0"}},
+	}
+	for _, tc := range []struct{ model, want string }{{"gpt-6.2-sol", "number"}, {"grok-4.7", "integer"}} {
+		p, err := e.prepare(
+			t.Context(), a, cliproxyexecutor.Request{
+				Model: tc.model, Payload: []byte(body),
+			}, opts, false, false,
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		props := gjson.GetBytes(p.body, "tools.0.parameters.properties")
+		if props.Get("yield_time_ms.type").Str != tc.want || props.Get("ratio.type").Str != "number" {
+			t.Fatalf("model=%s, schema=%s", tc.model, props.Raw)
+		}
 	}
 }
 

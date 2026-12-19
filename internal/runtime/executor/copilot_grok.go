@@ -125,6 +125,17 @@ func validateCopilotGrokTools(tools gjson.Result, nested bool) error {
 	return nil
 }
 
+func copilotGrokUnsupportedTool(d common.ResponsesToolDeclaration) bool {
+	if d.Kind != common.ResponsesFunctionTool {
+		return false
+	}
+	ns := strings.TrimSuffix(strings.TrimPrefix(strings.ToLower(d.Namespace), "mcp__"), "__")
+	name := strings.ToLower(d.Name)
+	return common.IsDevinCodexAppAutomationUpdate(d.Namespace, d.Name) ||
+		ns == "codex_app" && name == "automation_update" ||
+		ns == "" && (name == "codex_app__automation_update" || name == "codex_app-automation_update")
+}
+
 func prepareCopilotGrok(body []byte) ([]byte, *copilotGrok, error) {
 	if err := validateCopilotGrokTools(gjson.GetBytes(body, "tools"), false); err != nil {
 		return nil, nil, err
@@ -222,6 +233,9 @@ func prepareCopilotGrok(body []byte) ([]byte, *copilotGrok, error) {
 	}
 	tools := append([]json.RawMessage{}, hosted...)
 	for _, declaration := range active {
+		if copilotGrokUnsupportedTool(declaration) {
+			continue
+		}
 		tool, err := g.function(declaration)
 		if err != nil {
 			return nil, nil, err
@@ -328,7 +342,8 @@ func prepareCopilotGrok(body []byte) ([]byte, *copilotGrok, error) {
 							identityBody, "input."+strconv.Itoa(index)+".tools",
 						),
 					) {
-						if declaration, lookupErr := g.declaration(name, ""); lookupErr == nil {
+						if declaration, lookupErr := g.declaration(name, ""); lookupErr == nil &&
+							!copilotGrokUnsupportedTool(declaration) {
 							names = append(names, g.bind(copilotGrokRef(declaration)))
 						}
 					}
@@ -380,7 +395,8 @@ func (g *copilotGrok) function(declaration common.ResponsesToolDeclaration) ([]b
 		description = raw.Get("function.description").String()
 	}
 	if declaration.Kind == common.ResponsesCustomTool {
-		parameters = gjson.Parse(`{"type":"object","properties":{"input":{"type":"string"}},"required":["input"],"additionalProperties":false}`)
+		parameters = gjson.Parse(`{"type":"object","properties":{"input":{"type":"string"}},` +
+			`"required":["input"],"additionalProperties":false}`)
 		if declaration.Name == "apply_patch" {
 			body, err := common.NormalizeResponsesPatchTools([]byte(`{"tools":[` + declaration.Raw + `]}`))
 			if err != nil {
@@ -395,7 +411,8 @@ func (g *copilotGrok) function(declaration common.ResponsesToolDeclaration) ([]b
 	if declaration.Kind == common.ResponsesClientToolSearch {
 		description = "Search the client tool registry for capabilities needed by the current task."
 		if !parameters.Exists() {
-			parameters = gjson.Parse(`{"type":"object","properties":{"query":{"type":"string","minLength":1},"limit":{"type":"integer","minimum":1,"maximum":20,"default":5}},"required":["query"]}`)
+			parameters = gjson.Parse(`{"type":"object","properties":{"query":{"type":"string","minLength":1},` +
+				`"limit":{"type":"integer","minimum":1,"maximum":20,"default":5}},"required":["query"]}`)
 		}
 	}
 	if !parameters.Exists() {
@@ -453,7 +470,8 @@ func copilotGrokSchema(value any) {
 					copilotGrokSchema(schema)
 				}
 			}
-		case "items", "prefixItems", "allOf", "anyOf", "oneOf", "additionalProperties", "contains", "not", "if", "then", "else":
+		case "items", "prefixItems", "allOf", "anyOf", "oneOf",
+			"additionalProperties", "contains", "not", "if", "then", "else":
 			if list, ok := child.([]any); ok {
 				for _, schema := range list {
 					copilotGrokSchema(schema)
@@ -487,7 +505,7 @@ func (g *copilotGrok) choice(body []byte) ([]byte, error) {
 			}
 		}
 		declaration, err := g.declaration(name, namespace)
-		if err != nil {
+		if err != nil || copilotGrokUnsupportedTool(declaration) {
 			return ""
 		}
 		return g.names[copilotGrokRef(declaration)]
@@ -532,7 +550,8 @@ func (g *copilotGrok) choice(body []byte) ([]byte, error) {
 	var tools []json.RawMessage
 	for _, tool := range gjson.GetBytes(body, "tools").Array() {
 		name := tool.Get("name").Str
-		if allowed[name] || namespaces[g.functions[name].namespace] || allowSearch && tool.Get("type").Str == "web_search" {
+		if allowed[name] || namespaces[g.functions[name].namespace] ||
+			allowSearch && tool.Get("type").Str == "web_search" {
 			tools = append(tools, json.RawMessage(tool.Raw))
 		}
 	}
@@ -673,7 +692,8 @@ func (g *copilotGrok) restore(data []byte) ([][]byte, error) {
 			return nil
 		}
 		ref, known := g.functions[item.Get("name").Str]
-		if item.Get("name").Type != gjson.String || item.Get("name").Str == "" || item.Get("arguments").Type != gjson.String || common.ExtractResponsesCallID(item) == "" {
+		if item.Get("name").Type != gjson.String || item.Get("name").Str == "" ||
+			item.Get("arguments").Type != gjson.String || common.ExtractResponsesCallID(item) == "" {
 			return fmt.Errorf("copilot: invalid Grok function call")
 		}
 		if !known {
@@ -822,7 +842,9 @@ func (g *copilotGrok) restore(data []byte) ([][]byte, error) {
 	case "response.output_item.added", "response.output_item.done":
 		item := root.Get("item")
 		if kind == "response.output_item.done" && item.Get("type").Str == "reasoning" {
-			if id, encrypted := item.Get("id").Str, item.Get("encrypted_content").Str; id != "" && encrypted != "" && len(g.earlyReasoning) < copilotStoredItemCapacity && g.reasoningBytes+len(id)+len(encrypted) <= copilotReplaySize {
+			id, encrypted := item.Get("id").Str, item.Get("encrypted_content").Str
+			if id != "" && encrypted != "" && len(g.earlyReasoning) < copilotStoredItemCapacity &&
+				g.reasoningBytes+len(id)+len(encrypted) <= copilotReplaySize {
 				g.reasoningBytes += len(id) + len(encrypted) - len(g.earlyReasoning[id])
 				g.earlyReasoning[strings.Clone(id)] = strings.Clone(encrypted)
 			}
@@ -872,7 +894,8 @@ func copilotGrokReasoning(body, source []byte, turn copilotReplayTurn) ([]byte, 
 		if cipher == "" {
 			continue
 		}
-		if turn.grokAmbiguous[cipher] || len(turn.grokReasoning[cipher]) == 0 || !time.Now().Before(turn.grokReasoningExpiry[cipher]) {
+		if turn.grokAmbiguous[cipher] || len(turn.grokReasoning[cipher]) == 0 ||
+			!time.Now().Before(turn.grokReasoningExpiry[cipher]) {
 			return nil, copilotRequestError(
 				http.StatusBadRequest, "copilot: Grok reasoning is unavailable for this account and session",
 			)
