@@ -22,7 +22,8 @@ func TestAntigravitySummaryCandidateArrayPriority(t *testing.T) {
 			t.Fatalf("missing/empty authoritative candidates produced summary: %q, %v", got, err)
 		}
 	}
-	body := []byte(`{"response":{"candidates":` + candidates + `},"candidates":[{"content":{"parts":[{"text":"hidden"}]}}]}`)
+	body := []byte(`{"response":{"candidates":` + candidates +
+		`},"candidates":[{"content":{"parts":[{"text":"hidden"}]}}]}`)
 	if got, err := ExtractAntigravitySummaryText(body); err != nil || got != "summary" {
 		t.Fatalf("nested candidate array lost priority: %q, %v", got, err)
 	}

@@ -39,26 +39,28 @@ func TestGeminiCLIStreamTransportPreservesContentAndUsage(t *testing.T) {
 		for _, transport := range []struct{ name, prefix string }{
 			{"JSON", ""}, {"data", "data: "}, {"event", "event: message\r\ndata: "},
 		} {
-			t.Run(target.format.String()+"/"+transport.name, func(t *testing.T) {
-				var state any
-				var output strings.Builder
-				for _, payload := range []string{response, "[DONE]"} {
-					chunks := sdktranslator.TranslateStream(
-						t.Context(), sdktranslator.FormatGeminiCLI, target.format, "gemini-test", nil, nil,
-						[]byte(transport.prefix+payload+"\r\n\r\n"), &state,
-					)
-					for _, chunk := range chunks {
-						output.Write(chunk)
+			t.Run(
+				target.format.String()+"/"+transport.name, func(t *testing.T) {
+					var state any
+					var output strings.Builder
+					for _, payload := range []string{response, "[DONE]"} {
+						chunks := sdktranslator.TranslateStream(
+							t.Context(), sdktranslator.FormatGeminiCLI, target.format, "gemini-test", nil, nil,
+							[]byte(transport.prefix+payload+"\r\n\r\n"), &state,
+						)
+						for _, chunk := range chunks {
+							output.Write(chunk)
+						}
 					}
-				}
-				if err := sdktranslator.ResponseTranslationError(&state); err != nil {
-					t.Fatal(err)
-				}
-				if text := output.String(); !strings.Contains(text, "transport-answer") ||
-					!strings.Contains(text, target.usage) {
-					t.Fatalf("stream content or usage changed: %s", text)
-				}
-			})
+					if err := sdktranslator.ResponseTranslationError(&state); err != nil {
+						t.Fatal(err)
+					}
+					if text := output.String(); !strings.Contains(text, "transport-answer") ||
+						!strings.Contains(text, target.usage) {
+						t.Fatalf("stream content or usage changed: %s", text)
+					}
+				},
+			)
 		}
 	}
 }

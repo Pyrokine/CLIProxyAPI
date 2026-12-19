@@ -389,9 +389,11 @@ func (e *AIStudioExecutor) ExecuteStream(
 			_ = sendStreamChunk(ctx, out, cliproxyexecutor.StreamChunk{Err: errStream})
 			return false
 		}
+		translationCtx := util.WithAlt(ctx, opts.Alt)
 		emitFrame := func(payload []byte) bool {
 			lines := sdktranslator.TranslateStream(
-				ctx, p.body.toFormat, cliproxyexecutor.ResponseFormatOrSource(opts), req.Model, opts.OriginalRequest,
+				translationCtx, p.body.toFormat, cliproxyexecutor.ResponseFormatOrSource(opts),
+				req.Model, opts.OriginalRequest,
 				p.translatedReq, payload, &param,
 			)
 			lines = estimateClaudeStreamInputTokens(ctx, lines, opts.OriginalRequest, &inputTokensHandled)
@@ -467,8 +469,9 @@ func (e *AIStudioExecutor) ExecuteStream(
 			return false
 		}
 		processEvent := func(event wsrelay.StreamEvent) bool {
-			accepted := metadataLogged || frames.seenData || event.Status >= http.StatusOK && event.Status < http.StatusMultipleChoices
-			if event.Err != nil || event.Status > 0 && (event.Status < http.StatusOK || event.Status >= http.StatusMultipleChoices) {
+			statusOK := event.Status >= http.StatusOK && event.Status < http.StatusMultipleChoices
+			accepted := metadataLogged || frames.seenData || statusOK
+			if event.Err != nil || event.Status > 0 && !statusOK {
 				observe := func(frame []byte) bool {
 					observeAIStudioReceivedData(ctx, p.reporter, &streamUsage, frame)
 					return true
@@ -478,8 +481,7 @@ func (e *AIStudioExecutor) ExecuteStream(
 			if event.FinalURL != "" {
 				p.reporter.observeResponseURL(event.FinalURL, "bridge_final_url", "not_provided")
 			}
-			if event.Status > 0 &&
-				(!metadataLogged || event.Status < http.StatusOK || event.Status >= http.StatusMultipleChoices) {
+			if event.Status > 0 && (!metadataLogged || !statusOK) {
 				recordAIStudioResponseMetadata(ctx, e.cfg, event.Status, event.Headers.Clone(), event.FinalURL)
 				metadataLogged = true
 			}
@@ -493,7 +495,7 @@ func (e *AIStudioExecutor) ExecuteStream(
 				}
 				return failStream(wrapped)
 			}
-			if event.Status > 0 && (event.Status < http.StatusOK || event.Status >= http.StatusMultipleChoices) {
+			if event.Status > 0 && !statusOK {
 				upstreamErr := newGeminiStatusErr(event.Status, event.Payload, event.Headers)
 				upstreamErr.requestScoped = upstreamErr.requestScoped || accepted
 				return failStream(upstreamErr)
@@ -696,6 +698,7 @@ func (e *AIStudioExecutor) translateRequest(
 
 	from := opts.SourceFormat
 	to := sdktranslator.FromString("gemini")
+	filterGeminiImageTool(e.cfg, &req, &opts)
 	originalPayloadSource := req.Payload
 	if len(opts.OriginalRequest) > 0 {
 		originalPayloadSource = opts.OriginalRequest

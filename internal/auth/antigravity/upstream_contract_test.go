@@ -15,7 +15,8 @@ func TestAntigravityRPCEnvelopeSelection(t *testing.T) {
 		body, want string
 	}{
 		{
-			`[{"error":null},{"error":{}},{"error":{"code":0,"message":""}},{"response":{"error":{"code":8,"message":"limit"}}}]`,
+			`[{"error":null},{"error":{}},{"error":{"code":0,"message":""}},` +
+				`{"response":{"error":{"code":8,"message":"limit"}}}]`,
 			"limit",
 		},
 		{`{"error":{"code":0},"response":{"error":{"code":7,"message":"denied"}}}`, "denied"},
@@ -57,9 +58,8 @@ func TestAntigravityAccountActionEnvelopePriority(t *testing.T) {
 						if typed {
 							detailType = `"@type":"type.googleapis.com/google.rpc.ErrorInfo",`
 						}
-						rpc := `{"code":403,"details":[{"reason":"VALIDATION_REQUIRED"},{` + detailType + `"reason":` + fmt.Sprintf(
-							"%q", reason,
-						) + `}]}`
+						rpc := `{"code":403,"details":[{"reason":"VALIDATION_REQUIRED"},{` +
+							detailType + `"reason":` + fmt.Sprintf("%q", reason) + `}]}`
 						body := `{"error":` + rpc + `}`
 						switch envelope {
 						case "response":
@@ -78,7 +78,10 @@ func TestAntigravityAccountActionEnvelopePriority(t *testing.T) {
 			}
 		}
 	}
-	body := []byte(`[{"error":{"details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"VALIDATION_REQUIRED"}]}},{"error":{"details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"WORKSPACE_TOS_VIOLATION_CONTACT_SUPPORT"}]}}]`)
+	body := []byte(`[{"error":{"details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo",` +
+		`"reason":"VALIDATION_REQUIRED"}]}},` +
+		`{"error":{"details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo",` +
+		`"reason":"WORKSPACE_TOS_VIOLATION_CONTACT_SUPPORT"}]}}]`)
 	if reason, trusted := AccountActionReason(body); reason != "TOS_VIOLATION" || !trusted {
 		t.Fatalf("earlier validation hid terminal TOS: %q %t", reason, trusted)
 	}
@@ -86,8 +89,12 @@ func TestAntigravityAccountActionEnvelopePriority(t *testing.T) {
 
 func TestAntigravityProjectDiscoveryFindsWrappedRPCErrors(t *testing.T) {
 	for _, body := range []string{
-		`[{"error":{"code":0}},{"response":{"error":{"code":7,"details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"TOS_VIOLATION_CONTACT_SUPPORT"}]}}}]`,
-		`{"response":{"error":{"status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"WORKSPACE_TOS_VIOLATION_CONTACT_SUPPORT"}]}}}`,
+		`[{"error":{"code":0}},{"response":{"error":{"code":7,"details":[{` +
+			`"@type":"type.googleapis.com/google.rpc.ErrorInfo",` +
+			`"reason":"TOS_VIOLATION_CONTACT_SUPPORT"}]}}}]`,
+		`{"response":{"error":{"status":"PERMISSION_DENIED","details":[{` +
+			`"@type":"type.googleapis.com/google.rpc.ErrorInfo",` +
+			`"reason":"WORKSPACE_TOS_VIOLATION_CONTACT_SUPPORT"}]}}}`,
 	} {
 		t.Run(
 			body, func(t *testing.T) {

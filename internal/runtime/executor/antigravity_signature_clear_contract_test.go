@@ -25,9 +25,6 @@ func TestAntigravityReasoningReplayClearsOnInvalidSignature400(t *testing.T) {
 		`"thoughtSignature":"INVALID_REPLAY_SIGNATURE_PR3900_XXXXXXXX` +
 		`X","contentIndex":1,` +
 		`"partIndex":0}`)
-	if !internalcache.AntigravityReasoningReplayItems(model, sessionKey, [][]byte{bad}) {
-		t.Fatal("failed to seed replay cache")
-	}
 
 	server := httptest.NewServer(
 		http.HandlerFunc(
@@ -64,14 +61,16 @@ func TestAntigravityReasoningReplayClearsOnInvalidSignature400(t *testing.T) {
 		`"name":"Bash","args":{}}}]},{"role":"model",` +
 		`"parts":[{"functionResponse":{"id":"id1","name":"Bash",` +
 		`"response":{"result":"ok"}}}]}]}}`)
+	opts := cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatAntigravity}
+	sessionKey = scopedReplayTestSession(t, auth, &opts, sessionKey)
+	if !internalcache.AntigravityReasoningReplayItems(model, sessionKey, [][]byte{bad}) {
+		t.Fatal("failed to seed replay cache")
+	}
 	_, err := exec.Execute(
 		context.Background(), auth, cliproxyexecutor.Request{
 			Model:   model,
 			Payload: payload,
-		}, cliproxyexecutor.Options{
-			SourceFormat: sdktranslator.FormatAntigravity,
-			Stream:       false,
-		},
+		}, opts,
 	)
 	if err == nil {
 		t.Fatal("expected upstream 400 error")

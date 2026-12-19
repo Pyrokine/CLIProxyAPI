@@ -373,6 +373,7 @@ func applyAntigravityReasoningReplayCache(
 	payload []byte,
 ) ([]byte, antigravityReasoningReplayScope, bool, error) {
 	scope := antigravityReasoningReplayScopeFromRequest(ctx, modelName, req, opts, payload)
+	scope.sessionKey = internalcache.AntigravityReplaySession(ctx, scope.sessionKey)
 	scope.readOnly = antigravitySignatureStateReadOnly(ctx, opts)
 	if !scope.valid() {
 		return payload, scope, false, nil
@@ -1232,7 +1233,8 @@ func antigravityRemovePartSignatures(payload []byte, partPath string) []byte {
 	}
 	for _, field := range []string{
 		"thoughtSignature", "thought_signature", "extra_content.google.thoughtSignature",
-		"extra_content.google.thought_signature",
+		"extra_content.google.thought_signature", "extraContent.google.thoughtSignature",
+		"extraContent.google.thought_signature",
 	} {
 		path := prefix + field
 		for gjson.GetBytes(payload, path).Exists() {
@@ -1243,7 +1245,7 @@ func antigravityRemovePartSignatures(payload []byte, partPath string) []byte {
 			payload = updated
 		}
 	}
-	for _, shell := range []string{"extra_content.google", "extra_content"} {
+	for _, shell := range []string{"extra_content.google", "extra_content", "extraContent.google", "extraContent"} {
 		if node := gjson.GetBytes(payload, prefix+shell); node.IsObject() && len(node.Map()) == 0 {
 			payload, _ = sjson.DeleteBytes(payload, prefix+shell)
 		}
@@ -1253,7 +1255,8 @@ func antigravityRemovePartSignatures(payload []byte, partPath string) []byte {
 
 func antigravityHasNativeThoughtSignature(signature string) bool {
 	signature = strings.TrimSpace(signature)
-	return signature != "" && !internalsignature.IsGeminiBypass(signature)
+	return signature != "" &&
+		!internalsignature.IsGeminiBypass(internalsignature.PayloadWithoutProviderPrefix(signature))
 }
 
 func antigravityReplayPartFingerprint(part gjson.Result) (kind, fingerprint string) {
@@ -3172,11 +3175,12 @@ func antigravityNativePartThoughtSignature(part gjson.Result) string {
 	bypass := ""
 	for _, path := range []string{
 		"thoughtSignature", "thought_signature", "extra_content.google.thoughtSignature",
-		"extra_content.google.thought_signature",
+		"extra_content.google.thought_signature", "extraContent.google.thoughtSignature",
+		"extraContent.google.thought_signature",
 	} {
 		if value := part.Get(path); value.Type == gjson.String && strings.TrimSpace(value.Str) != "" {
 			signature := strings.TrimSpace(value.Str)
-			if !internalsignature.IsGeminiBypass(signature) {
+			if !internalsignature.IsGeminiBypass(internalsignature.PayloadWithoutProviderPrefix(signature)) {
 				return signature
 			}
 			bypass = signature

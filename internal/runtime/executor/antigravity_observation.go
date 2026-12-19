@@ -82,7 +82,8 @@ func antigravityNativeTOSRequest(req *http.Request) bool {
 	}
 	switch req.URL.EscapedPath() {
 	case antigravityGeneratePath, antigravityStreamPath, antigravityCountTokensPath, antigravityLoadCodeAssistPath,
-		antigravityModelsPath, "/v1internal:onboardUser", "/v1internal:retrieveUserQuota", "/v1internal:retrieveUserQuotaSummary":
+		antigravityModelsPath, "/v1internal:onboardUser",
+		"/v1internal:retrieveUserQuota", "/v1internal:retrieveUserQuotaSummary":
 		return true
 	default:
 		return false

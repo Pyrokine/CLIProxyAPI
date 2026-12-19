@@ -42,6 +42,7 @@ type params struct {
 	Done             bool
 	FinishReason     string
 	Usage            geminiopenai.GeminiUsage
+	NativeUsage      bool
 
 	CandidateIndex  int64
 	HasCandidate    bool
@@ -186,8 +187,12 @@ func convertGeminiResponseToClaude(
 			template, _ = sjson.SetBytes(template, "delta.stop_sequence", nil)
 		}
 		usage := state.Usage
+		outputTokens := usage.OutputTokens()
+		if outputTokens == 0 && !usage.HasCandidateTokens && usage.TotalTokens > usage.PromptTokens {
+			outputTokens = usage.TotalTokens - usage.PromptTokens
+		}
 		template = translatorcommon.SetGeminiClaudeUsage(
-			template, usage.PromptTokens, usage.OutputTokens(), usage.CachedTokens, usage.HasCachedTokens,
+			template, usage.PromptTokens, outputTokens, usage.CachedTokens, usage.HasCachedTokens,
 		)
 		appendEvent("message_delta", string(template))
 	}
@@ -302,7 +307,8 @@ func convertGeminiResponseToClaude(
 	}
 	root := gjson.ParseBytes(rawJSON)
 	if response := root.Get("response"); response.Get("candidates").IsArray() ||
-		response.Get("usageMetadata").Exists() ||
+		response.Get("usageMetadata").Exists() || response.Get("usage_metadata").IsObject() ||
+		response.Get("cpaUsageMetadata").IsObject() || response.Get("cpa_usage_metadata").IsObject() ||
 		response.Get("error").IsObject() {
 		root = response
 	}
@@ -574,12 +580,11 @@ func convertGeminiResponseToClaude(
 		}
 	}
 
-	if finish := candidate.Get("finishReason"); finish.Exists() {
-		state.FinishReason = finish.String()
-		if state.FinishReason != "" {
-			if err := state.VertexArguments.CheckEnd(); err != nil {
-				return failArgs(err)
-			}
+	finish := translatorcommon.GeminiFinishReason(candidate)
+	if finish != "" {
+		state.FinishReason = finish
+		if err := state.VertexArguments.CheckEnd(); err != nil {
+			return failArgs(err)
 		}
 		if state.VertexSeen {
 			switch strings.ToUpper(state.FinishReason) {
@@ -588,10 +593,17 @@ func convertGeminiResponseToClaude(
 			}
 		}
 	}
-	usageResult := root.Get("usageMetadata")
+	usageResult := translatorcommon.GeminiField(root, gjson.Result.IsObject, "usageMetadata", "usage_metadata")
 	previousUsage := state.Usage
-	state.Usage.Update(root.Get("cpaUsageMetadata"))
-	state.Usage.Update(usageResult)
+	if !state.NativeUsage {
+		state.Usage.Update(
+			translatorcommon.GeminiField(root, gjson.Result.IsObject, "cpaUsageMetadata", "cpa_usage_metadata"),
+		)
+	}
+	if usageResult.Exists() {
+		state.NativeUsage = true
+		state.Usage.Update(usageResult)
+	}
 	if strings.EqualFold(state.FinishReason, "MALFORMED_FUNCTION_CALL") {
 		closeCurrentBlock()
 		if state.Usage.Seen {
@@ -604,8 +616,7 @@ func convertGeminiResponseToClaude(
 	if state.HasFinalEvents && state.Usage != previousUsage {
 		appendUsageDelta(false)
 	}
-	if usageResult.Exists() && candidate.Get("finishReason").Exists() && !state.HasFinalEvents &&
-		(!state.VertexSeen || state.FinishReason != "") {
+	if usageResult.Exists() && finish != "" && !state.HasFinalEvents {
 		finishMessage()
 	}
 	if state.VertexSeen && len(output) == 0 {

@@ -141,6 +141,7 @@ func (e *GeminiCLIExecutor) prepareGeminiCLIRequest(
 	reporter := newUsageReporter(ctx, e, baseModel, auth)
 	ctx = reporter.withContext(ctx)
 
+	filterGeminiImageTool(e.cfg, &req, &opts)
 	from := opts.SourceFormat
 	to := sdktranslator.FromString("gemini-cli")
 
@@ -552,6 +553,7 @@ func (e *GeminiCLIExecutor) CountTokens(
 	var tokenSource oauth2.TokenSource
 	var baseTokenData map[string]any
 
+	filterGeminiImageTool(e.cfg, &req, &opts)
 	from := opts.SourceFormat
 	to := sdktranslator.FromString("gemini-cli")
 
@@ -1044,7 +1046,9 @@ func newGeminiStatusErr(statusCode int, body []byte, headers ...http.Header) sta
 	return err
 }
 
-var geminiRetryDelayPattern = regexp.MustCompile(`(?i)\b(?:after|retry\s+in)\s+([0-9.]\S*)`)
+var geminiRetryDelayPattern = regexp.MustCompile(
+	`(?i)\b(?:after|retry\s+in|resets?\s+in)\s+([0-9.]+(?:ms|[hms])(?:[0-9.]+(?:ms|[hms]))*)\b`,
+)
 
 // parseRetryDelay extracts the retry delay from a Google API 429 error response.
 // The error response contains a RetryInfo.retryDelay field in the format "0.847655010s".
@@ -1084,11 +1088,21 @@ func parseGeminiStructuredRetryDelay(errorBody []byte) *time.Duration {
 }
 
 func parseGeminiMessageRetryDelay(errorBody []byte) *time.Duration {
-	message := antigravity.RPCError(errorBody).Get("message").Str
-	for _, matches := range geminiRetryDelayPattern.FindAllStringSubmatch(message, -1) {
-		if delay, err := time.ParseDuration(strings.TrimRight(matches[1], ".,;")); err == nil && delay >= 0 {
-			return &delay
+	rpc := antigravity.RPCError(errorBody)
+	var longest *time.Duration
+	observe := func(text string) {
+		for _, match := range geminiRetryDelayPattern.FindAllStringSubmatch(text, -1) {
+			delay, err := time.ParseDuration(strings.ToLower(match[1]))
+			if err == nil && delay >= 0 && (longest == nil || delay > *longest) {
+				longest = &delay
+			}
 		}
 	}
-	return nil
+	observe(rpc.Get("message").Str)
+	for _, detail := range rpc.Get("details").Array() {
+		if detail.Get("@type").Str == "type.googleapis.com/google.rpc.LocalizedMessage" {
+			observe(detail.Get("message").Str)
+		}
+	}
+	return longest
 }

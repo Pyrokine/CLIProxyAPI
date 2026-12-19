@@ -66,7 +66,8 @@ func TestAIStudioUpstreamPartialFailureRetainsReceivedUsage(t *testing.T) {
 						if scenario == "non-2xx" {
 							status = 503
 						}
-						data := `data: {"modelVersion":"reported-model","usageMetadata":{"promptTokenCount":5,"candidatesTokenCount":3,"totalTokenCount":8}}` + "\n\n"
+						data := `data: {"modelVersion":"reported-model","usageMetadata":{` +
+							`"promptTokenCount":5,"candidatesTokenCount":3,"totalTokenCount":8}}` + "\n\n"
 						if scenario == "truncated-json" {
 							data = `data: {"usageMetadata":{"promptTokenCount":5`
 						}
@@ -136,7 +137,8 @@ func TestAIStudioUpstreamPartialFailureRetainsReceivedUsage(t *testing.T) {
 					if scenario == "truncated-json" {
 						wantInput, wantOutput = 0, 0
 					}
-					if !record.Failed || record.Completed || record.Detail.InputTokens != wantInput || record.Detail.OutputTokens != wantOutput {
+					if !record.Failed || record.Completed ||
+						record.Detail.InputTokens != wantInput || record.Detail.OutputTokens != wantOutput {
 						t.Fatalf("usage=%+v failure=%v", record, failure)
 					}
 				},
@@ -222,7 +224,8 @@ func TestAIStudioUpstreamCancellationObservesBufferedFinalFrame(t *testing.T) {
 		t.Fatal(err)
 	}
 	record := testWaitForDevinUsageRecord(t, plugin.records)
-	if !record.Failed || record.Completed || record.Fail.StatusCode != 499 || record.Detail.InputTokens != 11 || record.Detail.OutputTokens != 7 {
+	if !record.Failed || record.Completed || record.Fail.StatusCode != 499 ||
+		record.Detail.InputTokens != 11 || record.Detail.OutputTokens != 7 {
 		t.Fatalf("canceled final frame usage=%+v", record)
 	}
 }

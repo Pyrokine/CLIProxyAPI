@@ -516,9 +516,10 @@ func TestAntigravityExecuteStreamCanceledAfterTerminalCommitsReplay(t *testing.T
 		},
 	}
 	ctx = util.WithRoundTripper(ctx, antigravityStreamRoundTripper{body: body})
+	opts := cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatAntigravity}
+	session := scopedReplayTestSession(t, auth, &opts, "session:terminal-cancel-replay")
 	stream, err := NewAntigravityExecutor(&config.Config{}).ExecuteStream(
-		ctx, auth, cliproxyexecutor.Request{Model: model, Payload: request},
-		cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatAntigravity},
+		ctx, auth, cliproxyexecutor.Request{Model: model, Payload: request}, opts,
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -534,7 +535,7 @@ func TestAntigravityExecuteStreamCanceledAfterTerminalCommitsReplay(t *testing.T
 					t.Fatal("terminal was not delivered")
 				}
 				items, exists := internalcache.GetAntigravityReasoningReplayItems(
-					model, "session:terminal-cancel-replay",
+					model, session,
 				)
 				if !exists || len(items) == 0 {
 					t.Fatalf(
@@ -633,7 +634,6 @@ func TestAntigravityReplayCommitsOnlyAfterTerminalDelivery(t *testing.T) {
 				internalcache.ClearAntigravityReasoningReplayCache()
 				t.Cleanup(internalcache.ClearAntigravityReasoningReplayCache)
 				const model = "gemini-3.6-flash-high"
-				const session = "session:terminal-delivery-replay"
 				request := []byte(
 					(`{"sessionId":"terminal-delivery-replay","request":{"contents":` +
 						`[{"role":"user","parts":[{"text":` +
@@ -667,9 +667,10 @@ func TestAntigravityReplayCommitsOnlyAfterTerminalDelivery(t *testing.T) {
 					}
 				}
 				ctx = util.WithRoundTripper(ctx, antigravityStreamRoundTripper{body: body})
+				opts := cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatAntigravity}
+				session := scopedReplayTestSession(t, auth, &opts, "session:terminal-delivery-replay")
 				stream, err := NewAntigravityExecutor(&config.Config{}).ExecuteStream(
-					ctx, auth, cliproxyexecutor.Request{Model: model, Payload: request},
-					cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatAntigravity},
+					ctx, auth, cliproxyexecutor.Request{Model: model, Payload: request}, opts,
 				)
 				if err != nil {
 					t.Fatal(err)

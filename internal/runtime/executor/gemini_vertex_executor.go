@@ -64,6 +64,21 @@ func getVertexAction(model string, isStream bool) string {
 	return "generateContent"
 }
 
+func vertexGlobalImageModel(model string) bool {
+	publisher, id := vertexOpenAPIModelParts(strings.ToLower(strings.TrimSpace(model)))
+	return publisher == "google" && id == "gemini-nano-banana-3"
+}
+
+func vertexServiceModelURL(project, location, model, action string) string {
+	if vertexGlobalImageModel(model) {
+		location, model = "global", "gemini-nano-banana-3"
+	}
+	return fmt.Sprintf(
+		"%s/%s/projects/%s/locations/%s/publishers/google/models/%s:%s",
+		vertexBaseURL(location), vertexAPIVersion, project, location, model, action,
+	)
+}
+
 func vertexAPIKeyModelsURL(baseURL, model, action string) (string, error) {
 	base := strings.TrimRight(strings.TrimSpace(baseURL), "/")
 	if base == "" {
@@ -73,6 +88,13 @@ func vertexAPIKeyModelsURL(baseURL, model, action string) (string, error) {
 	if err != nil || endpoint.Host == "" || (endpoint.Scheme != "https" && endpoint.Scheme != "http") ||
 		endpoint.User != nil || endpoint.RawQuery != "" || endpoint.Fragment != "" {
 		return "", fmt.Errorf("vertex executor: invalid API base URL")
+	}
+	global := vertexGlobalImageModel(model)
+	if global {
+		model = "gemini-nano-banana-3"
+		if isVertexGoogleHost(endpoint.Hostname()) {
+			endpoint.Scheme, endpoint.Host = "https", "aiplatform.googleapis.com"
+		}
 	}
 	publisher := "google"
 	if resources := strings.Split(
@@ -85,8 +107,17 @@ func vertexAPIKeyModelsURL(baseURL, model, action string) (string, error) {
 	) || model == "." || model == ".." || publisher == "." || publisher == ".." {
 		return "", fmt.Errorf("vertex executor: invalid model resource")
 	}
-	path := strings.TrimRight(endpoint.Path, "/")
+	path := strings.TrimRight(endpoint.EscapedPath(), "/")
 	parts := strings.Split(path, "/")
+	if global {
+		for i := 0; i+3 < len(parts); i++ {
+			if parts[i] == "projects" && parts[i+1] != "" && parts[i+2] == "locations" && parts[i+3] != "" {
+				parts[i+3] = "global"
+				path = strings.Join(parts, "/")
+				break
+			}
+		}
+	}
 	if len(parts) >= 3 && parts[len(parts)-3] == "publishers" && parts[len(parts)-1] == "models" {
 		if publisher != "google" && parts[len(parts)-2] != publisher {
 			return "", fmt.Errorf("vertex executor: model resource publisher does not match base URL")
@@ -95,12 +126,17 @@ func vertexAPIKeyModelsURL(baseURL, model, action string) (string, error) {
 		switch parts[len(parts)-1] {
 		case "v1", "v1beta", "v1beta1", "v1alpha1":
 		default:
-			path += "/" + vertexAPIVersion
+			if len(parts) < 4 || parts[len(parts)-4] != "projects" || parts[len(parts)-2] != "locations" {
+				path += "/" + vertexAPIVersion
+			}
 		}
 		path += "/publishers/" + publisher + "/models"
 	}
-	endpoint.Path = path + "/" + model + ":" + action
-	endpoint.RawPath = ""
+	endpoint.RawPath = path + "/" + url.PathEscape(model) + ":" + action
+	endpoint.Path, err = url.PathUnescape(endpoint.RawPath)
+	if err != nil {
+		return "", err
+	}
 	return endpoint.String(), nil
 }
 
@@ -362,6 +398,7 @@ func (e *GeminiVertexExecutor) prepareVertexGeminiBody(
 			responseFormat: cliproxyexecutor.ResponseFormatOrSource(opts), to: sdktranslator.FormatGemini, body: body,
 		}, nil
 	}
+	filterGeminiImageTool(e.cfg, &req, &opts)
 	from := opts.SourceFormat
 	to := sdktranslator.FromString("gemini")
 
@@ -497,6 +534,39 @@ func (e *GeminiVertexExecutor) Execute(
 	return e.executeGemini(ctx, auth, req, opts)
 }
 
+func vertexStreamArguments(body []byte, auth *cliproxyauth.Auth, format sdktranslator.Format) []byte {
+	if auth == nil || format != sdktranslator.FormatGemini && format != sdktranslator.FormatOpenAIResponse {
+		return body
+	}
+	enabled, _ := auth.Metadata["stream_function_call_arguments"].(bool)
+	if !enabled && auth.Attributes["stream_function_call_arguments"] != "true" {
+		return body
+	}
+	root := gjson.ParseBytes(body)
+	for _, tool := range root.Get("tools").Array() {
+		if !tool.Get("functionDeclarations.0").IsObject() && !tool.Get("function_declarations.0").IsObject() {
+			continue
+		}
+		path := "toolConfig"
+		if root.Get("tool_config").IsObject() && !root.Get(path).IsObject() {
+			path = "tool_config"
+		}
+		field := ".functionCallingConfig"
+		if root.Get(path+".function_calling_config").IsObject() && !root.Get(path+field).IsObject() {
+			field = ".function_calling_config"
+		}
+		path += field
+		key := ".streamFunctionCallArguments"
+		if !root.Get(path+key).Exists() &&
+			(field == ".function_calling_config" || root.Get(path+".stream_function_call_arguments").Exists()) {
+			key = ".stream_function_call_arguments"
+		}
+		body, _ = sjson.SetBytes(body, path+key, true)
+		break
+	}
+	return body
+}
+
 // ExecuteStream performs a streaming request to the Vertex AI API.
 func (e *GeminiVertexExecutor) ExecuteStream(
 	ctx context.Context,
@@ -544,14 +614,12 @@ func (e *GeminiVertexExecutor) ExecuteStream(
 			return nil, statusErr{code: http.StatusBadRequest, msg: err.Error(), requestScoped: true}
 		}
 	} else {
-		endpoint = fmt.Sprintf(
-			"%s/%s/projects/%s/locations/%s/publishers/google/models/%s:%s",
-			vertexBaseURL(location), vertexAPIVersion, projectID, location, baseModel, action,
-		)
+		endpoint = vertexServiceModelURL(projectID, location, baseModel, action)
 	}
 	// Imagen models don't support streaming, skip SSE params
 	if !isImagenModel(baseModel) {
 		endpoint += geminiAltQuery(opts.Alt, true)
+		prepared.body = vertexStreamArguments(prepared.body, auth, prepared.responseFormat)
 	}
 	reporter.setTranslatedReasoningEffort(prepared.body, prepared.to.String())
 
@@ -660,10 +728,7 @@ func (e *GeminiVertexExecutor) executeGemini(
 			return resp, statusErr{code: http.StatusBadRequest, msg: err.Error(), requestScoped: true}
 		}
 	} else {
-		endpoint = fmt.Sprintf(
-			"%s/%s/projects/%s/locations/%s/publishers/google/models/%s:%s",
-			vertexBaseURL(location), vertexAPIVersion, projectID, location, baseModel, action,
-		)
+		endpoint = vertexServiceModelURL(projectID, location, baseModel, action)
 	}
 	if action != "countTokens" {
 		endpoint += geminiAltQuery(opts.Alt, false)
@@ -762,11 +827,7 @@ func (e *GeminiVertexExecutor) countTokensWithServiceAccount(
 	translatedReq := prepared.body
 	respCtx := util.WithAlt(ctx, opts.Alt)
 
-	baseURL := vertexBaseURL(location)
-	endpoint := fmt.Sprintf(
-		"%s/%s/projects/%s/locations/%s/publishers/google/models/%s:%s", baseURL, vertexAPIVersion, projectID, location,
-		baseModel, "countTokens",
-	)
+	endpoint := vertexServiceModelURL(projectID, location, baseModel, "countTokens")
 
 	httpReq, errNewReq := http.NewRequestWithContext(respCtx, http.MethodPost, endpoint, bytes.NewReader(translatedReq))
 	if errNewReq != nil {

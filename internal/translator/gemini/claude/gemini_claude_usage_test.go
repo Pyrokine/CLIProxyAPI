@@ -15,6 +15,25 @@ func TestGeminiClaudeRetainsSplitAndLateUsage(t *testing.T) {
 		input, output, cached int64
 	}{
 		{
+			name: "filtered preview survives until a snake case finish",
+			frames: []string{
+				`{"candidates":[{"content":{"parts":[{"text":"answer"}]}}],"cpa_usage_metadata":` +
+					`{"prompt_token_count":10,"cached_content_token_count":3,"total_token_count":15}}`,
+				`{"candidates":[{"finish_reason":"STOP"}],"usageMetadata":null}`,
+			},
+			input: 7, output: 5, cached: 3,
+		},
+		{
+			name: "late previews cannot replace native usage",
+			frames: []string{
+				`{"candidates":[{"content":{"parts":[{"text":"answer"}]}}],"usage_metadata":` +
+					`{"promptTokenCount":10,"cachedContentTokenCount":3,"candidatesTokenCount":5}}`,
+				`{"candidates":[{"finishReason":"STOP"}],"cpaUsageMetadata":` +
+					`{"promptTokenCount":1,"cachedContentTokenCount":1,"candidatesTokenCount":1}}`,
+			},
+			input: 7, output: 5, cached: 3,
+		},
+		{
 			name: "split before finish",
 			frames: []string{
 				`{"candidates":[{"content":{"parts":[{"text":"answer"}]}}],"usageMetadata":{"` +

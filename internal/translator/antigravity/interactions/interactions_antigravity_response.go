@@ -192,7 +192,9 @@ func antigravityStreamPayloads(rawJSON []byte) [][]byte {
 }
 
 func unwrapAntigravityResponse(root gjson.Result) gjson.Result {
-	if response := root.Get("response"); response.IsObject() && (response.Get("candidates").IsArray() || response.Get("error").IsObject() || !root.Get("candidates").IsArray()) {
+	if response := root.Get("response"); response.IsObject() &&
+		(response.Get("candidates").IsArray() || response.Get("error").IsObject() ||
+			!root.Get("candidates").IsArray()) {
 		return response
 	}
 	return root

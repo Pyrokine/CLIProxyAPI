@@ -12,6 +12,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/config"
@@ -164,6 +165,25 @@ func geminiAltQuery(alt string, stream bool) string {
 	return ""
 }
 
+// Filter before translation turns a Responses tool into native Gemini generation settings.
+func filterGeminiImageTool(cfg *config.Config, req *cliproxyexecutor.Request, opts *cliproxyexecutor.Options) {
+	if cfg == nil || opts.SourceFormat != sdktranslator.FormatOpenAIResponse ||
+		!shouldStripImageGeneration(cfg.DisableImageGeneration, payloadRequestPath(*opts)) {
+		return
+	}
+	strip := func(body []byte) []byte {
+		tools := gjson.GetBytes(body, "tools").Array()
+		for index, tool := range slices.Backward(tools) {
+			if strings.EqualFold(strings.TrimSpace(tool.Get("type").Str), "image_generation") {
+				body, _ = sjson.DeleteBytes(body, fmt.Sprintf("tools.%d", index))
+			}
+		}
+		return removeToolChoiceFromPayloadWithRoot(body, "", "image_generation")
+	}
+	req.Payload = strip(req.Payload)
+	opts.OriginalRequest = strip(opts.OriginalRequest)
+}
+
 // prepareGeminiRequest builds the translated, config-applied HTTP request shared by Execute and ExecuteStream.
 func (e *GeminiExecutor) prepareGeminiRequest(
 	ctx context.Context,
@@ -181,6 +201,7 @@ func (e *GeminiExecutor) prepareGeminiRequest(
 
 	from := opts.SourceFormat
 	to := sdktranslator.FromString("gemini")
+	filterGeminiImageTool(e.cfg, &req, &opts)
 	isCompat := helps.APIKeyModelIsCompat(req)
 	originalTranslated, body, err := translateRequestPairWithThinking(
 		ctx, e.cfg, &req, opts, to, baseModel, e.Identifier(), isStream, isCompat,
@@ -435,9 +456,10 @@ func handleGeminiStreamResponse(
 			httpResp.Header.Get("Content-Type"), "text/event-stream",
 		)
 		preserveContinuation := from == sdktranslator.FormatGemini || from == sdktranslator.FormatGeminiCLI
+		translationCtx := util.WithAlt(ctx, opts.Alt)
 		emit := func(frame []byte) bool {
 			lines := sdktranslator.TranslateStream(
-				ctx, to, from, req.Model, opts.OriginalRequest, body, bytes.Clone(frame), &param,
+				translationCtx, to, from, req.Model, opts.OriginalRequest, body, bytes.Clone(frame), &param,
 			)
 			lines = estimateClaudeStreamInputTokens(ctx, lines, opts.OriginalRequest, &inputTokensHandled)
 			deliveredTerminal := false
@@ -460,30 +482,37 @@ func handleGeminiStreamResponse(
 			terminalDelivered = terminalDelivered || deliveredTerminal
 			return true
 		}
+		var assembler antigravityStreamPayloadAssembler
+		var frameErr error
 		for scanner.Scan() {
 			line := scanner.Bytes()
 			if !imagen {
 				appendAPIResponseChunk(ctx, cfg, line)
 			}
-			observeResponseTokenEvent(ctx, line)
-			reporter.observeResponseModel(line)
-			streamUsage.observeGeminiStream(line)
-			payload := jsonPayload(line)
-			if len(payload) == 0 {
-				continue
-			}
-			if bytes.Equal(bytes.TrimSpace(payload), []byte("[DONE]")) {
-				receivedTerminal = true
+			payload, errFrame := assembler.appendLine(line)
+			if errFrame != nil {
+				frameErr = errFrame
 				break
 			}
-			if errUpstream := geminiAcceptedResponseError(payload, httpResp.Header); errUpstream != nil {
+			if len(payload) == 0 || payload[0] != '{' {
+				continue
+			}
+			observeResponseTokenEvent(ctx, payload)
+			reporter.observeResponseModel(payload)
+			streamUsage.observeGeminiStream(payload)
+			if errUpstream := geminiAcceptedResponseError(payload, nil); errUpstream != nil {
 				recordAPIResponseError(ctx, cfg, errUpstream)
 				reporter.publishFailureWithDetail(ctx, streamUsage.detail, errUpstream)
 				_ = sendStreamChunk(ctx, out, cliproxyexecutor.StreamChunk{Err: errUpstream})
 				return
 			}
+			if bytes.Contains(payload, []byte(`"error"`)) {
+				// Candidate frames can carry a non-fatal diagnostic alongside the answer.
+				payload = deleteJSONField(payload, "error")
+				payload = deleteJSONField(payload, "response.error")
+			}
 			receivedResponse = true
-			frame := line
+			frame := payload
 			if !preserveContinuation || !requiresTerminal {
 				cleaned, continuation := stripGeminiStreamContinuation(frame)
 				requiresTerminal = requiresTerminal || continuation
@@ -515,11 +544,9 @@ func handleGeminiStreamResponse(
 				receivedTerminal = receivedTerminal || terminal
 				continue
 			}
-			if provider == "gemini" {
-				frame = jsonPayload(filterSSEUsageMetadata(frame))
-			} else if provider == "vertex" && !terminal && !(receivedTerminal && !visible && !thought) {
+			if !terminal && !(receivedTerminal && !visible && !thought) {
 				// Send preview counts as CPA metadata; the final usage-only frame can follow STOP without a trace ID.
-				frame, _ = stripUsageMetadataFromJSON(jsonPayload(frame))
+				frame, _ = stripUsageMetadataFromJSON(frame)
 			}
 			receivedTerminal = receivedTerminal || terminal
 			if !emit(frame) {
@@ -532,8 +559,13 @@ func handleGeminiStreamResponse(
 			_ = sendStreamChunk(ctx, out, cliproxyexecutor.StreamChunk{Err: errScan})
 			return
 		}
+		if frameErr == nil {
+			frameErr = assembler.finish()
+		}
 		var failure error
 		switch {
+		case frameErr != nil:
+			failure = markResponseStarted(frameErr)
 		case promptBlocked:
 			failure = geminiPromptBlocked()
 		case abnormalFinish != "" && filterFrame == nil:
@@ -552,9 +584,6 @@ func handleGeminiStreamResponse(
 			return
 		}
 		if filterFrame != nil {
-			if provider == "gemini" {
-				filterFrame = jsonPayload(filterSSEUsageMetadata(filterFrame))
-			}
 			if !emit(filterFrame) {
 				return
 			}
@@ -601,7 +630,8 @@ func geminiFilterReason(payload []byte) string {
 	for _, prefix := range []string{"response.", ""} {
 		feedback := common.GeminiField(root, gjson.Result.IsObject, prefix+"promptFeedback", prefix+"prompt_feedback")
 		for _, field := range []string{"blockReason", "block_reason"} {
-			if reason := strings.ToUpper(strings.TrimSpace(feedback.Get(field).Str)); reason != "" && reason != "0" && reason != "BLOCK_REASON_UNSPECIFIED" {
+			reason := strings.ToUpper(strings.TrimSpace(feedback.Get(field).Str))
+			if reason != "" && reason != "0" && reason != "BLOCK_REASON_UNSPECIFIED" {
 				// The enum, not the provider's free-form explanation, is safe for public errors.
 				return "prompt_blocked"
 			}
@@ -611,7 +641,8 @@ func geminiFilterReason(payload []byte) string {
 		root, gjson.Result.IsArray, "response.candidates", "candidates",
 	).Array() {
 		switch reason := common.GeminiFinishReason(candidate); reason {
-		case "SAFETY", "RECITATION", "BLOCKLIST", "PROHIBITED_CONTENT", "SPII", "IMAGE_SAFETY", "IMAGE_PROHIBITED_CONTENT":
+		case "SAFETY", "RECITATION", "BLOCKLIST", "PROHIBITED_CONTENT", "SPII",
+			"IMAGE_SAFETY", "IMAGE_PROHIBITED_CONTENT":
 			return reason
 		}
 	}
@@ -693,32 +724,23 @@ func geminiAbnormalOutputError(reason string) error {
 }
 
 func geminiAcceptedResponseError(payload []byte, headers http.Header) error {
-	upstream := gjson.GetBytes(payload, "error")
-	if !upstream.IsObject() {
+	if !bytes.Contains(payload, []byte(`"error"`)) || !gjson.ValidBytes(payload) {
 		return nil
 	}
-	status := int(upstream.Get("code").Int())
-	if status < 400 || status > 599 {
-		switch upstream.Get("status").String() {
-		case "UNAUTHENTICATED":
-			status = http.StatusUnauthorized
-		case "PERMISSION_DENIED":
-			status = http.StatusForbidden
-		case "RESOURCE_EXHAUSTED":
-			status = http.StatusTooManyRequests
-		case "UNAVAILABLE":
-			status = http.StatusServiceUnavailable
-		default:
-			return markResponseStarted(
-				statusErr{
-					code:          http.StatusBadGateway,
-					msg:           "gemini executor: accepted upstream response reported an error",
-					requestScoped: true,
-				},
-			)
-		}
+	payload = unwrapAntigravityRPCError(payload)
+	root := gjson.ParseBytes(payload)
+	if root.Get("candidates.#").Int() != 0 || root.Get("response.candidates.#").Int() != 0 {
+		return nil
 	}
-	err := newGeminiStatusErr(status, payload, headers)
+	upstream := common.GeminiField(
+		root, func(value gjson.Result) bool {
+			return value.IsObject() || value.Type == gjson.String && strings.TrimSpace(value.Str) != ""
+		}, "error", "response.error",
+	)
+	if !upstream.Exists() {
+		return nil
+	}
+	err := newGeminiStatusErr(antigravityRPCStatus(upstream), payload, headers)
 	// An in-band error follows HTTP acceptance and never authorizes replay across credentials.
 	err.requestScoped = true
 	return markResponseStarted(err)
@@ -1154,6 +1176,7 @@ func (e *GeminiExecutor) CountTokens(
 
 	apiKey, bearer := geminiCreds(auth)
 
+	filterGeminiImageTool(e.cfg, &req, &opts)
 	from := opts.SourceFormat
 	to := sdktranslator.FromString("gemini")
 	isCompat := helps.APIKeyModelIsCompat(req)

@@ -49,6 +49,7 @@ func ConvertGeminiRequestToAntigravity(modelName string, inputRawJSON []byte, _ 
 		rawJSON, _ = sjson.DeleteBytes(rawJSON, "request.model")
 	}
 
+	rawJSON = translatorcommon.EnsureClaudeToolIDs(modelName, rawJSON)
 	fixedJSON, errFixCLIToolResponse := fixCLIToolResponse(rawJSON)
 	if errFixCLIToolResponse != nil {
 		return []byte{}
@@ -142,7 +143,8 @@ func ConvertGeminiRequestToAntigravity(modelName string, inputRawJSON []byte, _ 
 								declarationJSON, _ = sjson.SetBytes(declarationJSON, "name", mappedName)
 								declarationsChanged = true
 							}
-							if parameters := declaration.Get("parameters"); parameters.Exists() {
+							if parameters := declaration.Get("parameters"); parameters.IsObject() {
+								declarationJSON, _ = sjson.DeleteBytes(declarationJSON, "parameters_json_schema")
 								declarationJSON, _ = sjson.SetRawBytes(
 									declarationJSON,
 									"parametersJsonSchema",
@@ -583,6 +585,8 @@ var antigravityGeminiSignaturePaths = []string{
 	"function_response.thought_signature",
 	"extra_content.google.thought_signature",
 	"extra_content.google.thoughtSignature",
+	"extraContent.google.thought_signature",
+	"extraContent.google.thoughtSignature",
 }
 
 func antigravityGeminiSignatureField(part gjson.Result) (string, bool) {
@@ -680,7 +684,8 @@ func deleteAntigravityGeminiSignatureFields(part []byte) []byte {
 					raw = strip(value, nested)
 					if string(raw) != value.Raw {
 						changed = true
-						if string(raw) == "{}" && (key.Str == "google" || key.Str == "extra_content") {
+						if string(raw) == "{}" &&
+							(key.Str == "google" || key.Str == "extra_content" || key.Str == "extraContent") {
 							return true
 						}
 					}

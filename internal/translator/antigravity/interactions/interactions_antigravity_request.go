@@ -52,6 +52,7 @@ func convertInteractionsRequestToAntigravityChecked(modelName string, inputRawJS
 		return nil, err
 	}
 	out = rewriteInteractionsFunctionNames(out, functionNameMap)
+	out = translatorcommon.EnsureClaudeToolIDs(modelName, out)
 	out = translatorcommon.NormalizeAntigravityMedia(out)
 	out = attachDefaultAntigravitySafetySettings(out)
 	return out, nil

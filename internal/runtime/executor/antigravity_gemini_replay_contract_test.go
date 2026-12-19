@@ -189,14 +189,6 @@ func TestAntigravityExecutorCountTokensReconstructsCompactedClaudeToolCall(t *te
 		`,"thoughtSignature":"` +
 		nativeSignature +
 		`"}`)
-	if !cache.AntigravityReasoningReplayItems(
-		"gemini-3.6-flash-high",
-		"responses:count-token-replay",
-		[][]byte{item},
-	) {
-		t.Fatal("failed to cache native tool provenance")
-	}
-
 	var upstreamBody []byte
 	server := httptest.NewServer(
 		http.HandlerFunc(
@@ -220,19 +212,16 @@ func TestAntigravityExecutorCountTokensReconstructsCompactedClaudeToolCall(t *te
 		`"input_schema":{"type":"object",` +
 		`"properties":{"command":{"type":"string"}}}}]}`)
 	exec := NewAntigravityExecutor(&config.Config{RequestRetry: 1})
-	_, errCount := exec.CountTokens(
-		context.Background(),
-		antigravityCountTokensAuth(server.URL, "original-count-token-replay"),
-		cliproxyexecutor.Request{
-			Model:   "gemini-3.6-flash-high",
-			Payload: payload,
-		},
-		cliproxyexecutor.Options{
-			SourceFormat:    sdktranslator.FormatClaude,
-			ResponseFormat:  sdktranslator.FormatClaude,
-			OriginalRequest: payload,
-		},
-	)
+	auth := antigravityCountTokensAuth(server.URL, "original-count-token-replay")
+	opts := cliproxyexecutor.Options{
+		SourceFormat: sdktranslator.FormatClaude, ResponseFormat: sdktranslator.FormatClaude, OriginalRequest: payload,
+	}
+	session := scopedReplayTestSession(t, auth, &opts, "responses:count-token-replay")
+	req := cliproxyexecutor.Request{Model: "gemini-3.6-flash-high", Payload: payload}
+	if !cache.AntigravityReasoningReplayItems(req.Model, session, [][]byte{item}) {
+		t.Fatal("failed to cache native tool provenance")
+	}
+	_, errCount := exec.CountTokens(context.Background(), auth, req, opts)
 	if errCount != nil {
 		t.Fatalf("CountTokens() error = %v", errCount)
 	}

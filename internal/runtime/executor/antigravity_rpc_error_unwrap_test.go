@@ -7,6 +7,22 @@ import (
 	"time"
 )
 
+func TestGoogleStreamDoneIsNotJSON(t *testing.T) {
+	for _, line := range []string{"data: [DONE]", "[DONE]"} {
+		var assembler antigravityStreamPayloadAssembler
+		payload, err := assembler.appendLine([]byte(line))
+		if err != nil || payload != nil || assembler.finish() != nil {
+			t.Fatalf("unexpected payload or pending data for %q: %q, %v", line, payload, err)
+		}
+		if _, err := assembler.appendLine([]byte(`data: {"candidates":`)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := assembler.appendLine([]byte(line)); err == nil {
+			t.Fatalf("%q masked an incomplete JSON frame", line)
+		}
+	}
+}
+
 func TestAntigravityRPCErrorArraySurvivesSSEAssembly(t *testing.T) {
 	var assembler antigravityStreamPayloadAssembler
 	payload, err := assembler.appendLine(

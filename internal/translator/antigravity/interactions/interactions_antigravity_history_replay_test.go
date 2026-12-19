@@ -228,3 +228,31 @@ func TestInteractionsAntigravityRejectsForeignAndOpaqueSignatures(t *testing.T) 
 		}
 	}
 }
+
+func TestInteractionsAntigravityClaudePartialIDs(t *testing.T) {
+	for _, last := range []string{``, `,"call_id":"result-b"`} {
+		input := []byte(`{"input":[{"type":"function_call","name":"run","arguments":{}},` +
+			`{"type":"function_call","name":"run","call_id":"call-a","arguments":{}},` +
+			`{"type":"function_result","result":{"first":true}},` +
+			`{"type":"function_result","name":"run","result":{"second":true}` + last + `}]}`)
+		for _, model := range []string{"gemini-4-test", "claude-opus-5-5"} {
+			out, err := convertInteractionsRequestToAntigravityChecked(model, input, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			turns := gjson.GetBytes(out, "request.contents")
+			first := turns.Get("0.parts.0.functionCall.id").Str
+			x, y := turns.Get("1.parts.0.functionResponse.id").Str, turns.Get("1.parts.1.functionResponse.id").Str
+			if model == "gemini-4-test" {
+				if first != "" || x != "" {
+					t.Fatal(string(out))
+				}
+				continue
+			}
+			if first == "" || first == "call-a" || last == "" && (first != x || y != "call-a") ||
+				last != "" && (first != "result-b" || first != y || x != "call-a") {
+				t.Fatal(string(out))
+			}
+		}
+	}
+}

@@ -1275,13 +1275,23 @@ func TestConvertGeminiRequestToAntigravityMapsExternalToolNameChains(t *testing.
 }
 
 func TestAntigravitySanitizerMergesOnlyDeletedModelBoundary(t *testing.T) {
-	body := []byte(`{"request":{"contents":[{"role":"user","parts":[{"text":"a"}]},{"role":"user","parts":[{"functionResponse":{"name":"lookup","response":{}}}]},{"role":"model","parts":[{"thought":true,"text":"unsigned"}]},{"role":"user","parts":[{"text":"b"}]},{"role":"model","parts":[{"thought":true,"text":"unsigned"}]},{"role":"user","parts":[{"text":"c"}]}]}}`)
+	body := []byte(`{"request":{"contents":[` +
+		`{"role":"user","parts":[{"text":"a"}]},` +
+		`{"role":"user","parts":[{"functionResponse":{"name":"lookup","response":{}}}]},` +
+		`{"role":"model","parts":[{"thought":true,"text":"unsigned"}]},` +
+		`{"role":"user","parts":[{"text":"b"}]},` +
+		`{"role":"model","parts":[{"thought":true,"text":"unsigned"}]},` +
+		`{"role":"user","parts":[{"text":"c"}]}]}}`)
 	out := SanitizeAntigravityClaudeGeminiRequestSignatures("anthropic/opus-4-6(high)", body)
 	contents := gjson.GetBytes(out, "request.contents").Array()
-	if len(contents) != 3 || contents[0].Get("parts.0.text").Str != "a" || !contents[1].Get("parts.0.functionResponse").IsObject() || contents[2].Get("parts.0.text").Str != "b" || contents[2].Get("parts.1.text").Str != "c" {
+	if len(contents) != 3 || contents[0].Get("parts.0.text").Str != "a" ||
+		!contents[1].Get("parts.0.functionResponse").IsObject() ||
+		contents[2].Get("parts.0.text").Str != "b" || contents[2].Get("parts.1.text").Str != "c" {
 		t.Fatalf("user/tool boundaries changed: %s", out)
 	}
-	alias := []byte(`{"contents":[{"role":"user","parts":[{"inlineData":null,"inline_data":{"mime_type":"image/png","data":"AQID"}}]}],"systemInstruction":null,"system_instruction":{"parts":[{"text":"system"}]}}`)
+	alias := []byte(`{"contents":[{"role":"user","parts":[{"inlineData":null,` +
+		`"inline_data":{"mime_type":"image/png","data":"AQID"}}]}],` +
+		`"systemInstruction":null,"system_instruction":{"parts":[{"text":"system"}]}}`)
 	translated := ConvertGeminiRequestToAntigravity("gemini-3-flash", alias, false)
 	if gjson.GetBytes(
 		translated, "request.contents.0.parts.0.inlineData.data",

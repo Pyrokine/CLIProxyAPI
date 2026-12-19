@@ -189,7 +189,10 @@ func TestAntigravityReplayInvalidationFailureKeepsActualManagerResult(t *testing
 							),
 						)
 						request := core.Request{Model: route.model, Payload: bytes.Clone(payload)}
-						opts := core.Options{Stream: route.stream, SourceFormat: translator.FormatAntigravity}
+						opts := core.Options{
+							Stream: route.stream, SourceFormat: translator.FormatAntigravity,
+							Metadata: map[string]any{core.CallerScopeMetadataKey: t.Name()},
+						}
 						var executeErr error
 						if route.stream {
 							var stream *core.StreamResult

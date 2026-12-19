@@ -11,7 +11,8 @@ func TestGeminiTypedAliasesAndTerminals(t *testing.T) {
 	for _, invalid := range []string{`null`, `true`, `3`, `"call"`, `[]`} {
 		part := gjson.Parse(
 			fmt.Sprintf(
-				`{"functionCall":%s,"function_call":{"name":"lookup"},"functionResponse":%s,"function_response":{"name":"lookup"}}`,
+				`{"functionCall":%s,"function_call":{"name":"lookup"},`+
+					`"functionResponse":%s,"function_response":{"name":"lookup"}}`,
 				invalid, invalid,
 			),
 		)
@@ -30,7 +31,8 @@ func TestGeminiTypedAliasesAndTerminals(t *testing.T) {
 		if got := GeminiTerminalFinish(root); got != "" {
 			t.Fatalf("placeholder %s -> %q", reason, got)
 		}
-		root = gjson.Parse(`{"response":{"candidates":[{"finishReason":` + reason + `,"finish_reason":" max_tokens "}]}}`)
+		root = gjson.Parse(`{"response":{"candidates":[{"finishReason":` + reason +
+			`,"finish_reason":" max_tokens "}]}}`)
 		if got := GeminiTerminalFinish(root); got != "MAX_TOKENS" {
 			t.Fatalf("alias %s -> %q", root.Raw, got)
 		}
@@ -78,7 +80,8 @@ func TestGeminiFunctionResponseObjectsAndReferences(t *testing.T) {
 	if gjson.GetBytes(out, "functionResponse.response.result").Str != `{"schema":{"$ref":"#/Item"}}` {
 		t.Fatalf("schema reference expanded: %s", out)
 	}
-	media := []byte(`{"functionResponse":{"parts":[{"inlineData":{"displayName":"image-one","mimeType":"image/png","data":"AQID"}}]}}`)
+	media := []byte(`{"functionResponse":{"parts":[{"inlineData":{"displayName":"image-one",` +
+		`"mimeType":"image/png","data":"AQID"}}]}}`)
 	out = SetGeminiFunctionResponseResult(
 		media, "functionResponse.response", gjson.Parse(`{"image":{"$ref":"image-one"}}`),
 	)
@@ -93,8 +96,11 @@ func TestGeminiFunctionResponseObjectsAndReferences(t *testing.T) {
 
 func TestGeminiNativePartPreservesSiblingAndObjectResults(t *testing.T) {
 	for _, raw := range []string{
-		`{"functionResponse":null,"function_response":{"name":"lookup","response":[1],"parts":[{"inlineData":{"displayName":"a","data":"AQID","mimeType":"image/png"}}]},"unknown":{"n":9007199254740993}}`,
-		`{"inlineData":null,"inline_data":{"mime_type":"image/png","data":"AQID","displayName":"a","unknown":7},"unknown":{"n":9007199254740993}}`,
+		`{"functionResponse":null,"function_response":{"name":"lookup","response":[1],` +
+			`"parts":[{"inlineData":{"displayName":"a","data":"AQID","mimeType":"image/png"}}]},` +
+			`"unknown":{"n":9007199254740993}}`,
+		`{"inlineData":null,"inline_data":{"mime_type":"image/png","data":"AQID",` +
+			`"displayName":"a","unknown":7},"unknown":{"n":9007199254740993}}`,
 	} {
 		out := GeminiInteractionsNativePart(gjson.Parse(raw))
 		if gjson.GetBytes(out, "unknown.n").Raw != "9007199254740993" {
@@ -114,7 +120,8 @@ func TestGeminiNativePartPreservesSiblingAndObjectResults(t *testing.T) {
 func TestGeminiRoleAndOutputAccounting(t *testing.T) {
 	parts := [][]byte{
 		[]byte(`{"role":" MODEL ","parts":[{"functionCall":{"name":"lookup"}}]}`),
-		[]byte(`{"role":" USER ","parts":[{"text":"later"},{"functionResponse":null,"function_response":{"name":"lookup","response":{}}}]}`),
+		[]byte(`{"role":" USER ","parts":[{"text":"later"},{"functionResponse":null,` +
+			`"function_response":{"name":"lookup","response":{}}}]}`),
 	}
 	out := SplitGeminiFunctionResponseTurns(parts)
 	if len(out) != 3 || !ContentHasGeminiFunctionResponse(out[1]) || gjson.GetBytes(
@@ -129,6 +136,10 @@ func TestGeminiRoleAndOutputAccounting(t *testing.T) {
 		{`{"usageMetadata":null,"usage_metadata":{"candidates_token_count":2}}`, true},
 		{`{"cpa_usage_metadata":{"thoughts_token_count":1}}`, true},
 		{`{"usage_metadata":{"prompt_token_count":5}}`, false},
+		{`{"response":{"cpaUsageMetadata":{"thoughtsTokenCount":2}}}`, true},
+		{`{"response":{"candidates":[]},"usageMetadata":{"candidatesTokenCount":1}}`, true},
+		{`{"response":{"candidates":[{"content":{"parts":[{"text":"answer"}]}}]}}`, true},
+		{`{"response":{"candidates":[]},"candidates":[{"content":{"parts":[{"text":"ignored"}]}}]}`, false},
 		{`{"candidates":[{"groundingMetadata":null,"grounding_metadata":{"grounding_chunks":[{}]}}]}`, true},
 		{`{"candidates":[{"content":{"parts":[{"functionCall":null,"functionResponse":null}]}}]}`, false},
 	} {
@@ -136,7 +147,8 @@ func TestGeminiRoleAndOutputAccounting(t *testing.T) {
 			t.Fatalf("output %s -> %v", tc.raw, got)
 		}
 	}
-	usage := NormalizeGeminiUsage(gjson.Parse(`{"candidatesTokenCount":null,"candidates_token_count":9007199254740993,"other":true}`))
+	usage := NormalizeGeminiUsage(gjson.Parse(`{"candidatesTokenCount":null,` +
+		`"candidates_token_count":9007199254740993,"other":true}`))
 	if usage.Get("candidatesTokenCount").Raw != "9007199254740993" || !usage.Get("other").Bool() {
 		t.Fatalf("usage changed: %s", usage.Raw)
 	}

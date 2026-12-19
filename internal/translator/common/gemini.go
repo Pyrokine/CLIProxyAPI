@@ -136,25 +136,27 @@ func GeminiClaudeStopReason(reason string, sawToolCall bool) string {
 	return "end_turn"
 }
 
-// HasAntigravityResponsePayload detects generated content and output accounting in an unwrapped response.
+// HasAntigravityResponsePayload 优先检查 response 内的候选，输出用量可来自外层或内层
 func HasAntigravityResponsePayload(root gjson.Result) bool {
-	if slices.ContainsFunc(
-		GeminiField(root, gjson.Result.IsArray, "candidates").Array(), AntigravityCandidateHasOutput,
-	) {
+	candidates := GeminiField(root, gjson.Result.IsArray, "response.candidates", "candidates")
+	if slices.ContainsFunc(candidates.Array(), antigravityCandidateHasOutput) {
 		return true
 	}
-	for _, keys := range [][2]string{{"usageMetadata", "usage_metadata"}, {"cpaUsageMetadata", "cpa_usage_metadata"}} {
-		usage := GeminiField(root, gjson.Result.IsObject, keys[:]...)
-		if GeminiField(usage, numericGeminiField, "candidatesTokenCount", "candidates_token_count").Int() > 0 ||
-			GeminiField(usage, numericGeminiField, "thoughtsTokenCount", "thoughts_token_count").Int() > 0 {
-			return true
+	for _, container := range []gjson.Result{root, root.Get("response")} {
+		for _, fields := range [][2]string{
+			{"usageMetadata", "usage_metadata"}, {"cpaUsageMetadata", "cpa_usage_metadata"},
+		} {
+			usage := NormalizeGeminiUsage(GeminiField(container, gjson.Result.IsObject, fields[:]...))
+			if usage.Get("candidatesTokenCount").Int() > 0 || usage.Get("thoughtsTokenCount").Int() > 0 {
+				return true
+			}
 		}
 	}
 	return false
 }
 
-// AntigravityCandidateHasOutput distinguishes generated parts from blank placeholders.
-func AntigravityCandidateHasOutput(candidate gjson.Result) bool {
+// antigravityCandidateHasOutput distinguishes generated parts from blank placeholders.
+func antigravityCandidateHasOutput(candidate gjson.Result) bool {
 	grounding := GeminiField(candidate, gjson.Result.IsObject, "groundingMetadata", "grounding_metadata")
 	if len(GeminiField(grounding, gjson.Result.IsArray, "groundingChunks", "grounding_chunks").Array()) > 0 {
 		return true
@@ -409,9 +411,12 @@ func NormalizeGeminiUsage(metadata gjson.Result) gjson.Result {
 		{"cachedContentTokenCount", "cached_content_token_count"},
 	} {
 		value := GeminiField(metadata, numericGeminiField, names[:]...)
-		if n, ok := util.GJSONInt64(value); ok && (metadata.Get(names[0]).Type != gjson.Number || metadata.Get(names[0]).Raw != strconv.FormatInt(
-			n, 10,
-		)) {
+		n, ok := util.GJSONInt64(value)
+		if !ok {
+			continue
+		}
+		current := metadata.Get(names[0])
+		if current.Type != gjson.Number || current.Raw != strconv.FormatInt(n, 10) {
 			out, _ = sjson.SetBytes(out, names[0], n)
 			changed = true
 		}
@@ -713,7 +718,7 @@ func CopyGeminiSampling(out, request []byte, path string) []byte {
 }
 
 // CopyWrappedClaudeThinking writes thinking controls for a Gemini CLI-style request.
-// ApplyThinking validates model support; an unspecified adaptive effort maps to high.
+// ApplyThinking validates model support. Adaptive thinking defaults to "high" effort.
 func CopyWrappedClaudeThinking(out, request []byte) []byte {
 	thinking := gjson.GetBytes(request, "thinking")
 	if !thinking.IsObject() {
@@ -867,7 +872,9 @@ func ReplayGeminiCLIModelSignatures(out []byte, contentsPath string) []byte {
 				func(partKey, part gjson.Result) bool {
 					rawSignature := GeminiField(
 						part,
-						func(value gjson.Result) bool { return value.Type == gjson.String && strings.TrimSpace(value.Str) != "" },
+						func(value gjson.Result) bool {
+							return value.Type == gjson.String && strings.TrimSpace(value.Str) != ""
+						},
 						"thoughtSignature", "thought_signature",
 					)
 					kind := signature.BlockKindGeminiModelPart
@@ -977,4 +984,172 @@ func DecodeGeminiCarrier(raw, prefix string, signatureLimit int) (value, directi
 		return "", "", "", true, false
 	}
 	return string(decoded), direction, target, true, true
+}
+
+type claudeToolRef struct {
+	turn, part      int
+	field, id, name string
+}
+
+type claudeToolExchange struct{ calls, results []claudeToolRef }
+
+// EnsureClaudeToolIDs pairs tool results within an exchange. Explicit IDs take priority over name and order.
+func EnsureClaudeToolIDs(model string, body []byte) []byte {
+	if !util.IsClaudeModel(model) {
+		return body
+	}
+	var groups []claudeToolExchange
+	used := make(map[string]bool)
+	missing, boundary := false, true
+	turns := util.GetGJSONBytesNoCopy(body, "request.contents").Array()
+	for i, turn := range turns {
+		role := GeminiContentRole(turn)
+		field, alias := "functionCall", "function_call"
+		if role == "user" || role == "function" {
+			field, alias = "functionResponse", "function_response"
+		} else if role != "model" {
+			boundary = true
+			continue
+		}
+		found := false
+		for j, part := range turn.Get("parts").Array() {
+			key := field
+			if !part.Get(key).IsObject() {
+				key = alias
+			}
+			object := part.Get(key)
+			if !object.IsObject() {
+				continue
+			}
+			if boundary || role == "model" && len(groups[len(groups)-1].results) > 0 {
+				groups = append(groups, claudeToolExchange{})
+				boundary = false
+			}
+			found = true
+			id := GeminiField(object, func(v gjson.Result) bool { return v.Str != "" }, "id", "call_id", "callId").Str
+			if id == "" {
+				missing = true
+			} else {
+				used[id] = true
+			}
+			ref := claudeToolRef{i, j, key, id, strings.TrimSpace(object.Get("name").Str)}
+			group := &groups[len(groups)-1]
+			if role == "model" {
+				group.calls = append(group.calls, ref)
+			} else {
+				group.results = append(group.results, ref)
+			}
+		}
+		boundary = !found
+	}
+	if !missing {
+		return body
+	}
+	sequence := 0
+	newID := func() string {
+		for {
+			sequence++
+			id := fmt.Sprintf("toolu_cpa_%d", sequence)
+			if !used[id] {
+				used[id] = true
+				return id
+			}
+		}
+	}
+	// Rebuild each affected turn once, even for a long parallel batch.
+	updates := make(map[int][][]byte)
+	setID := func(ref claudeToolRef, id string) {
+		parts := updates[ref.turn]
+		if parts == nil {
+			for _, part := range turns[ref.turn].Get("parts").Array() {
+				parts = append(parts, []byte(part.Raw))
+			}
+			updates[ref.turn] = parts
+		}
+		parts[ref.part], _ = sjson.SetBytes(parts[ref.part], ref.field+".id", id)
+	}
+	for _, group := range groups {
+		group.pairIDs(newID, setID)
+	}
+	contents := make([][]byte, len(turns))
+	for i, turn := range turns {
+		contents[i] = []byte(turn.Raw)
+		if parts := updates[i]; parts != nil {
+			contents[i] = SetRawArrayItems(contents[i], "parts", parts)
+		}
+	}
+	return SetRawArrayItems(body, "request.contents", contents)
+}
+
+func (group claudeToolExchange) pairIDs(newID func() string, setID func(claudeToolRef, string)) {
+	paired := make(map[string]bool)
+	needsID := make(map[string]int)
+	for _, call := range group.calls {
+		if call.id != "" {
+			paired[call.id] = false
+		} else {
+			needsID[call.name]++
+		}
+	}
+	// Keep two queues per name so a late explicit result cannot be stranded by an anonymous call.
+	anonymous, identified := make(map[string][]int), make(map[string][]int)
+	for j, result := range group.results {
+		if result.id == "" {
+			anonymous[result.name] = append(anonymous[result.name], j)
+			continue
+		}
+		if _, ok := paired[result.id]; !ok {
+			identified[result.name] = append(identified[result.name], j)
+		}
+		paired[result.id] = true
+	}
+	for _, call := range group.calls {
+		if paired[call.id] {
+			continue
+		}
+		name := call.name
+		pick := func(queue map[string][]int) int {
+			named, other := queue[name], queue[""]
+			if len(named) > 0 && (len(other) == 0 || named[0] <= other[0]) {
+				return named[0]
+			}
+			if len(other) > 0 {
+				return other[0]
+			}
+			return -1
+		}
+		match := pick(anonymous)
+		id := call.id
+		if id == "" {
+			n := pick(identified)
+			pending := len(identified[name])
+			if name != "" {
+				pending += len(identified[""])
+			}
+			if n >= 0 && (match < 0 || n < match || needsID[name] <= pending) {
+				match = n
+				result := group.results[n]
+				id = result.id
+				identified[result.name] = identified[result.name][1:]
+			} else {
+				id = newID()
+			}
+			needsID[name]--
+			setID(call, id)
+		}
+		if match >= 0 {
+			result := group.results[match]
+			if result.id == "" {
+				setID(result, id)
+				group.results[match].id = id
+				anonymous[result.name] = anonymous[result.name][1:]
+			}
+		}
+	}
+
+	for _, result := range group.results {
+		if result.id == "" {
+			setID(result, newID())
+		}
+	}
 }

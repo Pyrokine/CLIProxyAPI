@@ -36,7 +36,8 @@ func TestGoogleRuntimeProjectRefreshTOSPartialResult(t *testing.T) {
 							oauthCalls++
 							return googlePayloadResponse(
 								req,
-								`{"access_token":"rotated-access","refresh_token":"rotated-refresh","expires_in":3600,"scope":"rotated-scope"}`,
+								`{"access_token":"rotated-access","refresh_token":"rotated-refresh",`+
+									`"expires_in":3600,"scope":"rotated-scope"}`,
 							), nil
 						}
 						projectCalls++
@@ -79,10 +80,13 @@ func TestGoogleRuntimeProjectRefreshTOSPartialResult(t *testing.T) {
 					OAuthRefreshTOSViolation() bool
 				}](err)
 				wantPartial := scenario == "load" || scenario == "onboard"
-				if marked != wantPartial || marked && !partial.OAuthRefreshTOSViolation() || !wantPartial && err != nil {
+				if marked != wantPartial || marked && !partial.OAuthRefreshTOSViolation() ||
+					!wantPartial && err != nil {
 					t.Fatalf("partial=%t error=%v, want partial=%t", marked, err, wantPartial)
 				}
-				if updated == nil || updated.Metadata["access_token"] != "rotated-access" || updated.Metadata["refresh_token"] != "rotated-refresh" || updated.Metadata["scope"] != "rotated-scope" || oauthCalls != 1 {
+				if updated == nil || updated.Metadata["access_token"] != "rotated-access" ||
+					updated.Metadata["refresh_token"] != "rotated-refresh" ||
+					updated.Metadata["scope"] != "rotated-scope" || oauthCalls != 1 {
 					t.Fatalf("refresh lost issued metadata: updated=%v OAuth calls=%d", updated != nil, oauthCalls)
 				}
 				if wantPartial {
@@ -90,7 +94,8 @@ func TestGoogleRuntimeProjectRefreshTOSPartialResult(t *testing.T) {
 						error
 						IsAntigravityTOSViolation() bool
 					}](err)
-					if !trusted || !denied.IsAntigravityTOSViolation() || testExecutorStatusCode(err) != http.StatusForbidden || strings.Contains(
+					if !trusted || !denied.IsAntigravityTOSViolation() ||
+						testExecutorStatusCode(err) != http.StatusForbidden || strings.Contains(
 						err.Error(), "private",
 					) {
 						t.Fatalf("partial result lost the trusted, sanitized HTTP denial: %v", err)
@@ -104,7 +109,8 @@ func TestGoogleRuntimeProjectRefreshTOSPartialResult(t *testing.T) {
 					}
 				}
 				current, _ := manager.GetByID(credential.ID)
-				if coreauth.HasAntigravityTOSViolation(current) || current.Metadata["refresh_token"] != "synthetic-grant" {
+				if coreauth.HasAntigravityTOSViolation(current) ||
+					current.Metadata["refresh_token"] != "synthetic-grant" {
 					t.Fatal("runtime published a stop or rotated the stored grant before Manager commit")
 				}
 			},
@@ -141,7 +147,8 @@ func TestGoogleRuntimeProjectRefreshTOSManagerCommit(t *testing.T) {
 							}
 							return googlePayloadResponse(
 								req,
-								`{"access_token":"committed-access","refresh_token":"committed-refresh","expires_in":3600,"scope":"committed-scope"}`,
+								`{"access_token":"committed-access","refresh_token":"committed-refresh",`+
+									`"expires_in":3600,"scope":"committed-scope"}`,
 							), nil
 						}
 						projectCalls++
@@ -172,7 +179,9 @@ func TestGoogleRuntimeProjectRefreshTOSManagerCommit(t *testing.T) {
 				} else if wantTOS && testExecutorStatusCode(err) != http.StatusForbidden || !wantTOS && err != nil {
 					t.Fatalf("refresh outcome=%v, want TOS=%t", err, wantTOS)
 				}
-				if current == nil || current.Metadata["refresh_token"] != wantToken || coreauth.HasAntigravityTOSViolation(current) != wantTOS || wantTOS && current.Status != coreauth.StatusDisabled || oauthCalls != 1 {
+				if current == nil || current.Metadata["refresh_token"] != wantToken ||
+					coreauth.HasAntigravityTOSViolation(current) != wantTOS ||
+					wantTOS && current.Status != coreauth.StatusDisabled || oauthCalls != 1 {
 					t.Fatalf(
 						"committed state: current=%v TOS=%t OAuth=%d error=%v", current != nil,
 						coreauth.HasAntigravityTOSViolation(current), oauthCalls, err,
@@ -197,7 +206,8 @@ func TestGoogleRuntimeProjectRefreshTOSManagerCommit(t *testing.T) {
 						t.Fatal(errLoad)
 					}
 					restored, _ := reopened.GetByID(credential.ID)
-					if restored == nil || restored.Metadata["refresh_token"] != wantToken || !coreauth.HasAntigravityTOSViolation(restored) || restored.Status != coreauth.StatusDisabled {
+					if restored == nil || restored.Metadata["refresh_token"] != wantToken ||
+						!coreauth.HasAntigravityTOSViolation(restored) || restored.Status != coreauth.StatusDisabled {
 						t.Fatal("reload lost the rotated grant or its terminal stop")
 					}
 				}
@@ -232,7 +242,8 @@ func TestGoogleRuntimeProjectPrepareReportsTrustedTOS(t *testing.T) {
 		}, core.Options{SourceFormat: translator.FormatAntigravity},
 	)
 	current, _ := manager.GetByID(credential.ID)
-	if testExecutorStatusCode(err) != http.StatusForbidden || !coreauth.HasAntigravityTOSViolation(current) || calls != 1 {
+	if testExecutorStatusCode(err) != http.StatusForbidden ||
+		!coreauth.HasAntigravityTOSViolation(current) || calls != 1 {
 		t.Fatalf(
 			"request preparation lost native TOS: status=%d TOS=%t calls=%d", testExecutorStatusCode(err),
 			coreauth.HasAntigravityTOSViolation(current), calls,

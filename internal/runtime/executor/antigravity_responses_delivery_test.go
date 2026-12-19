@@ -87,6 +87,7 @@ func (e *antigravityDeliveryExecutor) ExecuteStream(
 	ctx = util.WithRoundTripper(
 		ctx, antigravityDeliveryRoundTripper(
 			func(request *http.Request) (*http.Response, error) {
+				e.ctx = request.Context()
 				payload, err := io.ReadAll(request.Body)
 				if err != nil {
 					return nil, err
@@ -109,7 +110,6 @@ func (e *antigravityDeliveryExecutor) ExecuteStream(
 			},
 		),
 	)
-	e.ctx = ctx
 	return e.AntigravityExecutor.ExecuteStream(ctx, auth, req, opts)
 }
 
@@ -281,6 +281,7 @@ func TestAntigravityResponsesHTTPCompletionWithoutUpstreamEOF(t *testing.T) {
 				c.Request = httptest.NewRequest(
 					http.MethodPost, "/v1/responses", bytes.NewReader(request),
 				).WithContext(ctx)
+				c.Set("apiKey", "synthetic-delivery-caller")
 				c.Request.Header.Set("Session-Id", session)
 				done := make(chan struct{})
 				go func() {
@@ -342,7 +343,7 @@ func TestAntigravityResponsesHTTPCompletionWithoutUpstreamEOF(t *testing.T) {
 				items, _, exists, errCache := internalcache.GetAntigravityReasoningReplayItemsWithSnapshotRequired(
 					executor.ctx,
 					model,
-					"responses:"+session,
+					internalcache.AntigravityReplaySession(executor.ctx, "responses:"+session),
 				)
 				if errCache != nil {
 					t.Fatal(errCache)
@@ -393,6 +394,7 @@ func TestAntigravityResponsesHTTPCompletionWithoutUpstreamEOF(t *testing.T) {
 					nextContext.Request = httptest.NewRequest(
 						http.MethodPost, "/v1/responses", bytes.NewReader(next),
 					).WithContext(ctx)
+					nextContext.Set("apiKey", "synthetic-delivery-caller")
 					nextContext.Request.Header.Set("Session-Id", session)
 					handler.Responses(nextContext)
 					<-executor.requests

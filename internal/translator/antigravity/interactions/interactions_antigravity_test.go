@@ -338,13 +338,20 @@ func TestAntigravityInteractionsToolArgumentsTypedAliases(t *testing.T) {
 	}{
 		{
 			"native", []string{
-				`{"name":"lookup","id":"wire-id","partialArgs":null,"partial_args":[{"json_path":"$.q","string_value":"start-","will_continue":true}],"willContinue":null,"will_continue":true}`,
-				`{"id":"wire-id","partialArgs":null,"partial_args":[{"json_path":"$.q","string_value":"end"}],"willContinue":null,"will_continue":false}`,
+				`{"name":"lookup","id":"wire-id","partialArgs":null,"partial_args":[` +
+					`{"json_path":"$.q","string_value":"start-","will_continue":true}],` +
+					`"willContinue":null,"will_continue":true}`,
+				`{"id":"wire-id","partialArgs":null,"partial_args":[` +
+					`{"json_path":"$.q","string_value":"end"}],` +
+					`"willContinue":null,"will_continue":false}`,
 			},
 		},
 		{
 			"whole",
-			[]string{`{"name":"lookup","id":"wire-id","args":{"q":"start-end"},"partialArgs":null,"partial_args":[],"willContinue":null,"will_continue":false}`},
+			[]string{
+				`{"name":"lookup","id":"wire-id","args":{"q":"start-end"},` +
+					`"partialArgs":null,"partial_args":[],"willContinue":null,"will_continue":false}`,
+			},
 		},
 	} {
 		t.Run(
@@ -352,7 +359,8 @@ func TestAntigravityInteractionsToolArgumentsTypedAliases(t *testing.T) {
 				var state any
 				var arguments strings.Builder
 				for _, call := range tc.calls {
-					body := []byte(`{"candidates":[{"content":{"parts":[{"functionCall":null,"function_call":` + call + `}]}}]}`)
+					body := []byte(`{"candidates":[{"content":{"parts":[{` +
+						`"functionCall":null,"function_call":` + call + `}]}}]}`)
 					frames := sdktranslator.TranslateStream(
 						t.Context(), sdktranslator.FormatAntigravity, sdktranslator.FormatInteractions, "fixture", nil,
 						nil, body, &state,
@@ -383,7 +391,9 @@ func TestAntigravityInteractionsTerminalAliasesAndStatus(t *testing.T) {
 		{"IMAGE_PROHIBITED_CONTENT", `{"functionCall":{"name":"lookup","args":{}}}`, "failed"},
 		{"STOP", `{"functionCall":{"args":{"n":1}}}`, "completed"},
 	} {
-		body := []byte(`{"response":{"response_id":"upstream-owned","candidates":[{"content":{"parts":[` + tc.call + `]}},{"finish_reason":"` + tc.reason + `"}],"usage_metadata":{"prompt_token_count":3,"candidates_token_count":2,"total_token_count":5}}}`)
+		body := []byte(`{"response":{"response_id":"upstream-owned","candidates":[` +
+			`{"content":{"parts":[` + tc.call + `]}},{"finish_reason":"` + tc.reason + `"}],` +
+			`"usage_metadata":{"prompt_token_count":3,"candidates_token_count":2,"total_token_count":5}}}`)
 		out := convertAntigravityResponseToInteractionsNonStream(t.Context(), "fixture", nil, nil, body, nil)
 		if gjson.GetBytes(out, "id").Str != "upstream-owned" || gjson.GetBytes(out, "status").Str != tc.status {
 			t.Fatalf("nonstream: %s", out)

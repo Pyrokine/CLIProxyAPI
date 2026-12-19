@@ -50,7 +50,9 @@ func TestGoogleRuntimeReplayNullToolsAndSignatureAliases(t *testing.T) {
 }
 
 func TestGoogleRuntimeReplayClearsOnlyPartSignatureCarriers(t *testing.T) {
-	payload := []byte(`{"thoughtSignature":null,"thoughtSignature":"old","thought_signature":"old","extra_content":{"google":{"thoughtSignature":"old","thought_signature":"old","retained":true}},"function_call":{"name":"tool","args":{"thoughtSignature":"argument-data"}}}`)
+	payload := []byte(`{"thoughtSignature":null,"thoughtSignature":"old","thought_signature":"old",` +
+		`"extra_content":{"google":{"thoughtSignature":"old","thought_signature":"old","retained":true}},` +
+		`"function_call":{"name":"tool","args":{"thoughtSignature":"argument-data"}}}`)
 	got := antigravityRemovePartSignatures(payload, "")
 	if gjson.GetBytes(got, "thoughtSignature").Exists() || gjson.GetBytes(got, "thought_signature").Exists() ||
 		gjson.GetBytes(got, "extra_content.google.thoughtSignature").Exists() || gjson.GetBytes(
@@ -74,17 +76,28 @@ func TestGoogleRuntimeReplayClearsOnlyPartSignatureCarriers(t *testing.T) {
 	}
 }
 
+func newGoogleRuntimeReplayAccumulator(t *testing.T) *antigravityReasoningReplayAccumulator {
+	t.Helper()
+	acc := newAntigravityReasoningReplayAccumulator(
+		antigravityReasoningReplayScope{modelName: "gemini-runtime-test", sessionKey: t.Name()}, nil,
+	)
+	if acc == nil {
+		t.Fatal("missing replay accumulator for a valid model and session")
+	}
+	return acc
+}
+
 func TestGoogleRuntimeReplayToolResultIsNotDetachedSignature(t *testing.T) {
-	payload := []byte(`{"request":{"contents":[{"role":"model","parts":[{"text":"before"},{"functionResponse":null,"function_response":{"id":"call","name":"tool","response":{"result":"value"}},"thought_signature":"result-signature"}]}]}}`)
+	payload := []byte(`{"request":{"contents":[{"role":"model","parts":[{"text":"before"},` +
+		`{"functionResponse":null,"function_response":{"id":"call","name":"tool","response":{"result":"value"}},` +
+		`"thought_signature":"result-signature"}]}]}}`)
 	if items := antigravityReasoningReplayItemsFromRequest(payload); len(items) != 0 {
 		t.Fatalf("tool result donated a text signature: %q", items)
 	}
-	acc := newAntigravityReasoningReplayAccumulator(
-		antigravityReasoningReplayScope{
-			modelName: "gemini-runtime-test", sessionKey: t.Name(),
-		}, nil,
-	)
-	acc.observeResponsePayload([]byte(`{"response":{"candidates":[{"content":{"parts":[{"text":"before"},{"function_response":{"name":"tool","response":{}},"thought_signature":"result-signature"}]},"finish_reason":"STOP"}]}}`))
+	acc := newGoogleRuntimeReplayAccumulator(t)
+	acc.observeResponsePayload([]byte(`{"response":{"candidates":[{"content":{"parts":[{"text":"before"},` +
+		`{"function_response":{"name":"tool","response":{}},` +
+		`"thought_signature":"result-signature"}]},"finish_reason":"STOP"}]}}`))
 	if !acc.terminal || len(acc.pendingSignatures) != 0 || acc.seenSignatures["result-signature"] {
 		t.Fatalf("response tool result became a text signature: %+v", acc.pendingSignatures)
 	}
@@ -114,11 +127,7 @@ func TestGoogleRuntimeReplayOnlyRecordsRealTerminal(t *testing.T) {
 		{`[{"finish_reason":"CONTINUATION"}]`, false},
 		{`[{}, {"finish_reason":"STOP"}]`, true},
 	} {
-		acc := newAntigravityReasoningReplayAccumulator(
-			antigravityReasoningReplayScope{
-				modelName: "gemini-runtime-test", sessionKey: t.Name(),
-			}, nil,
-		)
+		acc := newGoogleRuntimeReplayAccumulator(t)
 		acc.observeResponsePayload([]byte(`{"candidates":` + tc.candidates + `}`))
 		if acc.terminal != tc.terminal {
 			t.Fatalf("replay terminal=%t, want %t for %s", acc.terminal, tc.terminal, tc.candidates)
@@ -127,7 +136,10 @@ func TestGoogleRuntimeReplayOnlyRecordsRealTerminal(t *testing.T) {
 }
 
 func TestGoogleRuntimeHistoryObjectAliasesAndExactArguments(t *testing.T) {
-	const payload = `{"request":{"contents":[{"role":"model","parts":[{"functionCall":null,"function_call":{"id":"call","name":"actual","args":{"exact":9007199254740993}}}]},{"role":"user","parts":[{"functionResponse":null,"function_response":{"id":"call","name":"unknown","response":{"value":9007199254740993}}}]}]}}`
+	const payload = `{"request":{"contents":[{"role":"model","parts":[{"functionCall":null,` +
+		`"function_call":{"id":"call","name":"actual","args":{"exact":9007199254740993}}}]},` +
+		`{"role":"user","parts":[{"functionResponse":null,` +
+		`"function_response":{"id":"call","name":"unknown","response":{"value":9007199254740993}}}]}]}}`
 	got := normalizeAntigravityGeminiFunctionResponseRoles([]byte(payload))
 	if gjson.GetBytes(got, "request.contents.1.role").Str != "model" ||
 		gjson.GetBytes(got, "request.contents.1.parts.0.function_response.name").Str != "actual" ||
@@ -143,18 +155,18 @@ func TestGoogleRuntimeHistoryObjectAliasesAndExactArguments(t *testing.T) {
 }
 
 func TestGoogleRuntimeReplaySnakePartialArguments(t *testing.T) {
-	acc := newAntigravityReasoningReplayAccumulator(
-		antigravityReasoningReplayScope{
-			modelName: "gemini-runtime-test", sessionKey: t.Name(),
-		}, nil,
-	)
-	acc.observeResponsePayload([]byte(`{"response":{"candidates":[{"content":{"parts":[{"functionCall":null,"function_call":{"id":"call","name":"lookup","partial_args":[{"json_path":"$.query","string_value":"north ","will_continue":true}],"will_continue":true}}]}}]}}`))
+	acc := newGoogleRuntimeReplayAccumulator(t)
+	acc.observeResponsePayload([]byte(`{"response":{"candidates":[{"content":{"parts":[{"functionCall":null,` +
+		`"function_call":{"id":"call","name":"lookup","partial_args":[` +
+		`{"json_path":"$.query","string_value":"north ","will_continue":true}],"will_continue":true}}]}}]}}`))
 	if len(acc.items) != 0 || len(acc.pendingCalls) != 1 {
 		t.Fatalf(
 			"snake partial arguments bypassed accumulation: items=%d pending=%d", len(acc.items), len(acc.pendingCalls),
 		)
 	}
-	acc.observeResponsePayload([]byte(`{"response":{"candidates":[{"content":{"parts":[{"function_call":{"partial_args":[{"json_path":"$.query","string_value":"gate"}]}}]},"finish_reason":"STOP"}]}}`))
+	acc.observeResponsePayload([]byte(`{"response":{"candidates":[{"content":{"parts":[` +
+		`{"function_call":{"partial_args":[{"json_path":"$.query","string_value":"gate"}]}}]},` +
+		`"finish_reason":"STOP"}]}}`))
 	if acc.invalidToolArguments || len(acc.items) != 1 || gjson.GetBytes(
 		acc.items[0], "args.query",
 	).Str != "north gate" {
@@ -163,7 +175,8 @@ func TestGoogleRuntimeReplaySnakePartialArguments(t *testing.T) {
 }
 
 func TestGoogleRuntimeNativeSignatureOutranksBypassAlias(t *testing.T) {
-	part := gjson.Parse(`{"thoughtSignature":"skip_thought_signature_validator","thought_signature":"native-signature"}`)
+	part := gjson.Parse(`{"thoughtSignature":"skip_thought_signature_validator",` +
+		`"thought_signature":"native-signature"}`)
 	if got := antigravityNativePartThoughtSignature(part); got != "native-signature" {
 		t.Fatalf("bypass masked native alias: %q", got)
 	}

@@ -208,7 +208,8 @@ func TestAntigravityPrimaryErrorSurvivesReplayCleanupAtManager(t *testing.T) {
 							),
 						}
 						opts := core.Options{
-							Stream: entry.stream, SourceFormat: translator.FormatAntigravity,
+							Metadata: map[string]any{core.CallerScopeMetadataKey: t.Name()},
+							Stream:   entry.stream, SourceFormat: translator.FormatAntigravity,
 							Headers: http.Header{"Session-Id": {sensitive}},
 						}
 						if entry.stream {

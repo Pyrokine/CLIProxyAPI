@@ -209,9 +209,12 @@ func TestAntigravityCountTokensDoesNotReserveReplayOnMiss(t *testing.T) {
 		),
 	)
 	request := cliproxyexecutor.Request{
-		Model:    "gemini-2.5-flash",
-		Payload:  []byte(`{"request":{"contents":[{"role":"user","parts":[{"text":"fixture"}]}]}}`),
-		Metadata: map[string]any{cliproxyexecutor.ExecutionSessionMetadataKey: t.Name()},
+		Model:   "gemini-2.5-flash",
+		Payload: []byte(`{"request":{"contents":[{"role":"user","parts":[{"text":"fixture"}]}]}}`),
+		Metadata: map[string]any{
+			cliproxyexecutor.ExecutionSessionMetadataKey: t.Name(),
+			cliproxyexecutor.CallerScopeMetadataKey:      t.Name(),
+		},
 	}
 	response, err := NewAntigravityExecutor(&config.Config{}).CountTokens(
 		ctx, antigravityCountTokensAuth("https://antigravity.test", t.Name()), request,

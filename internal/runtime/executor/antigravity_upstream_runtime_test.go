@@ -66,7 +66,8 @@ func TestGoogleRuntimeRealTerminals(t *testing.T) {
 			t.Fatalf("non-authoritative terminal accepted: %s", body)
 		}
 	}
-	body := []byte(`{"response":{"candidates":[{"content":{"parts":[{"text":"retained"}]},"finishReason":"0","finish_reason":"CONTINUATION"}]}}`)
+	body := []byte(`{"response":{"candidates":[{"content":{"parts":[{"text":"retained"}]},` +
+		`"finishReason":"0","finish_reason":"CONTINUATION"}]}}`)
 	cleaned, changed := stripGeminiStreamContinuation(body)
 	if !changed || gjson.GetBytes(cleaned, "response.candidates.0.finishReason").Exists() ||
 		gjson.GetBytes(cleaned, "response.candidates.0.finish_reason").Exists() || !bytes.Contains(
@@ -77,7 +78,11 @@ func TestGoogleRuntimeRealTerminals(t *testing.T) {
 }
 
 func TestGoogleRuntimeAggregateAliasPrecedence(t *testing.T) {
-	payload := []byte(`{"response":{"candidates":null,"metadata":"retained"},"candidates":[{"content":{"parts":[{"text":"hello"}]},"finish_reason":"MAX_TOKENS","grounding_metadata":{"grounding_chunks":[{"web":{"uri":"https://synthetic.invalid"}}]}}],"usageMetadata":null,"usage_metadata":{"prompt_token_count":2,"candidates_token_count":1,"total_token_count":3}}`)
+	payload := []byte(`{"response":{"candidates":null,"metadata":"retained"},` +
+		`"candidates":[{"content":{"parts":[{"text":"hello"}]},"finish_reason":"MAX_TOKENS",` +
+		`"grounding_metadata":{"grounding_chunks":[{"web":{"uri":"https://synthetic.invalid"}}]}}],` +
+		`"usageMetadata":null,"usage_metadata":{"prompt_token_count":2,` +
+		`"candidates_token_count":1,"total_token_count":3}}`)
 	got, err := (&AntigravityExecutor{}).convertStreamToNonStream(payload)
 	if err != nil || gjson.GetBytes(got, "response.candidates.0.content.parts.0.text").Str != "hello" ||
 		gjson.GetBytes(got, "response.candidates.0.finishReason").Str != "MAX_TOKENS" ||
@@ -85,7 +90,8 @@ func TestGoogleRuntimeAggregateAliasPrecedence(t *testing.T) {
 		gjson.GetBytes(got, "response.metadata").Str != "retained" {
 		t.Fatalf("aggregate lost authoritative aliases: %s, %v", got, err)
 	}
-	got, err = (&AntigravityExecutor{}).convertStreamToNonStream([]byte(`{"response":{"candidates":[]},"candidates":[{"content":{"parts":[{"text":"hidden"}]},"finishReason":"STOP"}]}`))
+	got, err = (&AntigravityExecutor{}).convertStreamToNonStream([]byte(`{"response":{"candidates":[]},` +
+		`"candidates":[{"content":{"parts":[{"text":"hidden"}]},"finishReason":"STOP"}]}`))
 	if err != nil || bytes.Contains(got, []byte("hidden")) {
 		t.Fatalf("explicit empty array lost priority: %s, %v", got, err)
 	}
@@ -122,7 +128,8 @@ func TestGoogleRuntimeThinkingWireBeforeFinalRules(t *testing.T) {
 								},
 							}
 						}
-						body := []byte(`{"request":{"contents":[{"role":"user","parts":[{"text":"hello"}]}],"generationConfig":{"thinkingConfig":{"thinkingLevel":` + value + `}}}}`)
+						body := []byte(`{"request":{"contents":[{"role":"user","parts":[{"text":"hello"}]}],` +
+							`"generationConfig":{"thinkingConfig":{"thinkingLevel":` + value + `}}}}`)
 						got := googlePayloadCall(
 							t, "antigravity", route, model, cfg, body, core.Options{
 								SourceFormat:   translator.FormatAntigravity,
@@ -134,7 +141,8 @@ func TestGoogleRuntimeThinkingWireBeforeFinalRules(t *testing.T) {
 							if level.Str != "high" {
 								t.Fatalf("final override changed: %s", got)
 							}
-						} else if !(level.Type == gjson.String && (level.Str == "HIGH" || level.Str == "XHIGH") || level.Type == gjson.Number && level.Int() == 100) {
+						} else if !(level.Type == gjson.String && (level.Str == "HIGH" || level.Str == "XHIGH") ||
+							level.Type == gjson.Number && level.Int() == 100) {
 							t.Fatalf("wire level not normalized: %s", got)
 						}
 					},
@@ -247,7 +255,8 @@ func TestGoogleRuntimeCreditsKeepCallerTypesAndFinalRules(t *testing.T) {
 						},
 					}
 				}
-				body := injectEnabledCreditTypes([]byte(`{"enabledCreditTypes":[2],"request":{"contents":[{"role":"user","parts":[{"text":"hello"}]}]}}`))
+				body := injectEnabledCreditTypes([]byte(`{"enabledCreditTypes":[2],` +
+					`"request":{"contents":[{"role":"user","parts":[{"text":"hello"}]}]}}`))
 				request := core.Request{Model: "gemini-2.5-flash", Payload: body}
 				ginContext := &gin.Context{}
 				ctx := coreauth.WithAntigravityCredits(util.WithGinContext(t.Context(), ginContext))
@@ -287,13 +296,16 @@ func TestGoogleRuntimeCreditsKeepCallerTypesAndFinalRules(t *testing.T) {
 
 func TestGoogleRuntimeRefreshCancellationAndTerminalMarker(t *testing.T) {
 	for _, expired := range []bool{false, true} {
-		ctx, cancel := context.WithCancel(t.Context())
-		cancel()
+		var ctx context.Context
+		var cancel context.CancelFunc
+		wantErr := context.Canceled
 		if expired {
-			var deadlineCancel context.CancelFunc
-			ctx, deadlineCancel = context.WithDeadline(t.Context(), time.Unix(0, 0))
-			defer deadlineCancel()
+			ctx, cancel = context.WithDeadline(t.Context(), time.Unix(0, 0))
+			wantErr = context.DeadlineExceeded
+		} else {
+			ctx, cancel = context.WithCancel(t.Context())
 		}
+		cancel()
 		calls := 0
 		ctx = util.WithRoundTripper(
 			ctx, antigravityRoundTripFunc(
@@ -307,10 +319,10 @@ func TestGoogleRuntimeRefreshCancellationAndTerminalMarker(t *testing.T) {
 		auth.Metadata["refresh_token"] = "synthetic-refresh"
 		auth.Metadata["expired"] = time.Unix(0, 0).Format(time.RFC3339)
 		exec := NewAntigravityExecutor(&config.Config{})
-		if _, err := exec.Refresh(ctx, auth); !errors.Is(err, ctx.Err()) {
-			t.Fatalf("Refresh error=%v, want %v", err, ctx.Err())
+		if _, err := exec.Refresh(ctx, auth); !errors.Is(err, wantErr) {
+			t.Fatalf("Refresh error=%v, want %v", err, wantErr)
 		}
-		if _, _, err := exec.ensureAccessToken(ctx, auth); !errors.Is(err, ctx.Err()) || calls != 0 {
+		if _, _, err := exec.ensureAccessToken(ctx, auth); !errors.Is(err, wantErr) || calls != 0 {
 			t.Fatalf("ensureAccessToken error=%v calls=%d", err, calls)
 		}
 	}
@@ -353,7 +365,8 @@ func TestGoogleRuntimeRefreshCancellationAndTerminalMarker(t *testing.T) {
 					testExecutorStatusCode(err) != tc.status || err.Error() != tc.body {
 					t.Fatalf("OAuth error=%v (%T), terminal marker=%t", err, err, marked)
 				}
-				if disposition := err.(core.ExecutionDispositionError).ExecutionDisposition(); disposition.DispatchPhase != core.DispatchPhaseResponseStarted {
+				disposition := err.(core.ExecutionDispositionError).ExecutionDisposition()
+				if disposition.DispatchPhase != core.DispatchPhaseResponseStarted {
 					t.Fatalf("OAuth send phase=%v", disposition)
 				}
 			},
@@ -377,7 +390,8 @@ func TestGoogleRuntimeStartedRefreshKeepsRotatedScope(t *testing.T) {
 						}
 						return googlePayloadResponse(
 							req,
-							`{"access_token":"rotated-access","refresh_token":"rotated-refresh","expires_in":3600,"scope":"scope-a scope-b"}`,
+							`{"access_token":"rotated-access","refresh_token":"rotated-refresh",`+
+								`"expires_in":3600,"scope":"scope-a scope-b"}`,
 						), nil
 					}
 					return googlePayloadResponse(req, `{"paidTier":{"availableCredits":[]}}`), nil
@@ -398,7 +412,8 @@ func TestGoogleRuntimeStartedRefreshKeepsRotatedScope(t *testing.T) {
 			cancel()
 			close(release)
 			updated, err := <-result, <-errorsCh
-			if err != nil || oauthCalls != 1 || updated.Metadata["refresh_token"] != "rotated-refresh" || updated.Metadata["scope"] != "scope-a scope-b" {
+			if err != nil || oauthCalls != 1 || updated.Metadata["refresh_token"] != "rotated-refresh" ||
+				updated.Metadata["scope"] != "scope-a scope-b" {
 				t.Fatalf("started refresh lost rotated metadata: %v, %v", updated, err)
 			}
 			synctest.Wait()
@@ -423,7 +438,8 @@ func TestGoogleRuntimeInBand401ManagerRecovery(t *testing.T) {
 							oauthCalls++
 							return googlePayloadResponse(
 								req,
-								`{"access_token":"renewed-access","refresh_token":"renewed-refresh","scope":"scope-a scope-b","expires_in":3600}`,
+								`{"access_token":"renewed-access","refresh_token":"renewed-refresh",`+
+									`"scope":"scope-a scope-b","expires_in":3600}`,
 							), nil
 						case antigravityLoadCodeAssistPath:
 							return googlePayloadResponse(req, `{"paidTier":{"availableCredits":[]}}`), nil
@@ -431,7 +447,8 @@ func TestGoogleRuntimeInBand401ManagerRecovery(t *testing.T) {
 						inferenceCalls++
 						body := `{"error":{"code":16,"status":"UNAUTHENTICATED","message":"token expired"}}`
 						if route != "repeat count" && inferenceCalls > 1 {
-							body = `{"response":{"candidates":[{"content":{"parts":[{"text":"ok"}]},"finish_reason":"STOP"}]}}`
+							body = `{"response":{"candidates":[{"content":{"parts":[{"text":"ok"}]},` +
+								`"finish_reason":"STOP"}]}}`
 							if route == "count" {
 								body = `{"totalTokens":3}`
 							}
@@ -439,13 +456,16 @@ func TestGoogleRuntimeInBand401ManagerRecovery(t *testing.T) {
 						if strings.Contains(req.URL.Path, "streamGenerateContent") {
 							body = "data: " + body + "\n\n"
 							if inferenceCalls == 1 && route == "metadata stream" {
-								body = "data: {\"response\":{\"candidates\":[],\"response_id\":\"metadata-only\"}}\n\n" + body
+								body = `data: {"response":{"candidates":[],"response_id":"metadata-only"}}` +
+									"\n\n" + body
 							}
 							if route == "output usage stream" {
-								body = "data: {\"response\":{\"usage_metadata\":{\"candidates_token_count\":1}}}\n\n" + body
+								body = `data: {"response":{"usage_metadata":{"candidates_token_count":1}}}` +
+									"\n\n" + body
 							}
 							if route == "output stream" {
-								body = "data: {\"response\":{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"already processed\"}]}}]}}\n\n" + body
+								body = `data: {"response":{"candidates":[{"content":{"parts":[` +
+									`{"text":"already processed"}]}}]}}` + "\n\n" + body
 							}
 						}
 						return googlePayloadResponse(req, body), nil
@@ -501,7 +521,8 @@ func TestGoogleRuntimeInBand401ManagerRecovery(t *testing.T) {
 				}
 				if wantOAuth > 0 {
 					current, _ := manager.GetByID(credential.ID)
-					if current.Metadata["scope"] != "scope-a scope-b" || current.Metadata["refresh_token"] != "renewed-refresh" {
+					if current.Metadata["scope"] != "scope-a scope-b" ||
+						current.Metadata["refresh_token"] != "renewed-refresh" {
 						t.Fatalf("Manager lost refreshed metadata: %v", current.Metadata["scope"])
 					}
 				}
@@ -537,7 +558,8 @@ func TestGoogleRuntimeTOSHintTrustAndPriority(t *testing.T) {
 					if disposition.RetryDirective != core.RetryDirectiveNoRetry || strings.Contains(
 						err.Error(), "private",
 					) ||
-						typed && disposition.EffectScope != core.StateEffectScopeCredential || !typed && disposition.EffectScope != core.StateEffectScopeRequest {
+						typed && disposition.EffectScope != core.StateEffectScopeCredential ||
+						!typed && disposition.EffectScope != core.StateEffectScopeRequest {
 						t.Fatalf("TOS trust/state boundary changed: %v, %v", err, disposition)
 					}
 				},
@@ -558,7 +580,8 @@ func TestGoogleRuntimeIncompleteTOSDoesNotExposeAppeal(t *testing.T) {
 	disposition := err.(core.ExecutionDispositionError).ExecutionDisposition()
 	if testExecutorStatusCode(err) != http.StatusForbidden || strings.Contains(
 		err.Error(), "private",
-	) || disposition.Outcome != core.ExecutionOutcomeUnknown || disposition.RetryDirective != core.RetryDirectiveNoRetry || antigravityAccountDenial(body) != "" {
+	) || disposition.Outcome != core.ExecutionOutcomeUnknown ||
+		disposition.RetryDirective != core.RetryDirectiveNoRetry || antigravityAccountDenial(body) != "" {
 		t.Fatalf("incomplete denial changed trust or exposed material: %v, %v", err, disposition)
 	}
 }
@@ -573,7 +596,8 @@ func TestGoogleRuntimeContactSupportNativeState(t *testing.T) {
 					if typed {
 						detailType = `"@type":"type.googleapis.com/google.rpc.ErrorInfo",`
 					}
-					body := `[{"error":null},{"response":{"error":{"code":403,"details":[{` + detailType + `"reason":` + fmt.Sprintf(
+					body := `[{"error":null},{"response":{"error":{"code":403,"details":[{` +
+						detailType + `"reason":` + fmt.Sprintf(
 						"%q", reason,
 					) + `,"metadata":{"appeal_url":"https://synthetic.invalid/?private=proof"}}]}}}]`
 					calls := 0
@@ -593,7 +617,8 @@ func TestGoogleRuntimeContactSupportNativeState(t *testing.T) {
 						}, core.Options{SourceFormat: translator.FormatAntigravity},
 					)
 					current, _ := manager.GetByID(credential.ID)
-					if testExecutorStatusCode(err) != 403 || calls != 1 || coreauth.HasAntigravityTOSViolation(current) != typed ||
+					if testExecutorStatusCode(err) != 403 || calls != 1 ||
+						coreauth.HasAntigravityTOSViolation(current) != typed ||
 						strings.Contains(err.Error(), "private") || !typed && current.Status != coreauth.StatusActive {
 						t.Fatalf(
 							"native TOS marker=%t status=%s calls=%d error=%v",
