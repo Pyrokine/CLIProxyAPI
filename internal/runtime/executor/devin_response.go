@@ -3,6 +3,7 @@ package executor
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -13,7 +14,9 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/Pyrokine/CLIProxyAPI/v6/internal/clienterror"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/runtime/executor/helps"
+	"github.com/Pyrokine/CLIProxyAPI/v6/internal/signature"
 	translatorcommon "github.com/Pyrokine/CLIProxyAPI/v6/internal/translator/common"
 	cliproxyauth "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/executor"
@@ -22,6 +25,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
+	"google.golang.org/protobuf/encoding/protowire"
 )
 
 const (
@@ -783,7 +787,7 @@ func (state *devinResponseAccumulator) logBytes(status string) []byte {
 	remaining := maxDevinDecodedLogSource
 	content, contentTruncated := takeDevinLogValue(state.content.String(), &remaining)
 	thinking, thinkingTruncated := takeDevinLogValue(state.thinking.String(), &remaining)
-	signature, signatureTruncated := takeDevinLogValue(string(state.signature), &remaining)
+	loggedSignature, signatureTruncated := takeDevinLogValue(string(state.signature), &remaining)
 	toolCalls, toolsTruncated := state.toolCallsForLog(&remaining)
 	logValue := devinResponseLog{
 		Status: status,
@@ -792,7 +796,7 @@ func (state *devinResponseAccumulator) logBytes(status string) []byte {
 			signatureTruncated || toolsTruncated,
 		Content:       content,
 		Thinking:      thinking,
-		Signature:     signature,
+		Signature:     loggedSignature,
 		SignatureType: state.signatureType,
 		ToolCalls:     toolCalls,
 		Usage:         devinUsageForLog(state.usage),
@@ -1076,7 +1080,9 @@ func (state *devinStreamState) processFrame(frame helps.DevinFrameResult) error 
 		}
 	}
 	if len(frame.DeltaSignature) > 0 ||
-		(state.responseFormat == sdktranslator.FormatOpenAIResponse && frame.DeltaSignatureType != "") {
+		((state.responseFormat == sdktranslator.FormatOpenAIResponse ||
+			state.responseFormat == sdktranslator.FormatClaude) &&
+			frame.DeltaSignatureType != "") {
 		if state.validateThought == nil {
 			state.response.captureLogSignature(frame.DeltaSignature)
 		}
@@ -1086,6 +1092,16 @@ func (state *devinStreamState) processFrame(frame helps.DevinFrameResult) error 
 	}
 	if frame.DeltaSignatureType != "" {
 		state.response.signatureType = frame.DeltaSignatureType
+	}
+	if state.responseFormat == sdktranslator.FormatClaude && state.activeTextType == "thought" &&
+		(len(state.pendingActions) > 0 || len(frame.ToolCallDeltas) > 0 || frame.ContentText != "") &&
+		state.nextThoughtSignature.complete() {
+		if !state.stopText() {
+			return context.Canceled
+		}
+		if err := state.flushPendingActions(); err != nil {
+			return err
+		}
 	}
 	for _, delta := range frame.ToolCallDeltas {
 		if state.activeTextType == "thought" || len(state.deferredThoughtStops) > 0 {
@@ -1350,7 +1366,54 @@ func (state *devinStreamState) emitSignature(signature []byte, signatureType str
 		state.thoughtSignatures[state.thoughtStepIndex].add(signature, signatureType)
 		return true
 	}
+	if state.responseFormat == sdktranslator.FormatClaude {
+		state.nextThoughtSignature.add(signature, signatureType)
+		if len(signature) == 0 {
+			return true
+		}
+	}
 	return state.emitSignatureDelta(state.thoughtStepIndex, string(signature), signatureType)
+}
+
+func (s *devinThoughtSignature) complete() bool {
+	if s.invalid || len(s.raw) == 0 {
+		return false
+	}
+	raw := string(s.raw)
+	if s.kind == "gemini" {
+		return signature.DevinResponsesEncryptedContent(raw, s.kind, signature.ProviderGemini) != ""
+	}
+	if kind := signature.DevinResponsesSignatureType(raw); kind != "" {
+		return kind != "gemini" && (s.kind == "" || kind == s.kind)
+	}
+	if s.kind != "" && s.kind != "anthropic" {
+		return false
+	}
+	payload, ok := signature.CompatibleSignatureForProvider(
+		signature.ProviderClaude, raw, signature.BlockKindClaudeThinking,
+	)
+	if !ok {
+		return false
+	}
+	// A valid prefix can arrive without the final protobuf trailer.
+	data, err := base64.StdEncoding.DecodeString(payload)
+	if err != nil {
+		return false
+	}
+	trailer := false
+	for len(data) > 0 {
+		num, kind, n := protowire.ConsumeTag(data)
+		if n < 0 {
+			return false
+		}
+		size := protowire.ConsumeFieldValue(num, kind, data[n:])
+		if size < 0 {
+			return false
+		}
+		trailer = trailer || num == 3 && kind == protowire.VarintType
+		data = data[n+size:]
+	}
+	return trailer
 }
 
 func (state *devinStreamState) emitSignatureDelta(index int, raw, kind string) bool {
@@ -1394,6 +1457,10 @@ func (state *devinStreamState) stopText() bool {
 	}
 	if !state.stopStep(state.activeTextIndex) {
 		return false
+	}
+	if state.responseFormat == sdktranslator.FormatClaude && state.activeTextType == "thought" {
+		state.thoughtStepIndex = -1
+		state.nextThoughtSignature = devinThoughtSignature{}
 	}
 	state.activeTextType = ""
 	state.activeTextIndex = -1
@@ -1574,6 +1641,11 @@ func (state *devinStreamState) fail(err error, code string) {
 		`}},"error":{"type":"api_error","code":"","message":""}}`))
 	failed, _ = sjson.SetBytes(failed, "interaction_id", state.interactionID)
 	failed, _ = sjson.SetBytes(failed, "response.id", state.interactionID)
+	if clienterror.IsUnauthorizedClient(statusCode, err, err.Error()) {
+		code = "unauthorized_client"
+		failed, _ = sjson.SetBytes(failed, "response.error.type", "permission_error")
+		failed, _ = sjson.SetBytes(failed, "error.type", "permission_error")
+	}
 	failed, _ = sjson.SetBytes(failed, "response.error.code", code)
 	failed, _ = sjson.SetBytes(failed, "response.error.message", err.Error())
 	failed, _ = sjson.SetBytes(failed, "response.status_code", statusCode)

@@ -49,6 +49,13 @@ func TestSanitizeDevinSystemPromptRemovesCodexCLIIdentityDirectives(t *testing.T
 	}
 }
 
+func TestSanitizeDevinPreservesCallerPolicy(t *testing.T) {
+	const text = "Only authorized security testing is allowed.\nReject destructive techniques, DoS attacks."
+	if got := SanitizeDevinSystemPrompt(text, nil); got != text {
+		t.Fatalf("lost caller constraints: %q", got)
+	}
+}
+
 func TestSanitizeDevinSystemPromptLeavesUnconfiguredContentUnchanged(t *testing.T) {
 	const prompt = "ordinary user-defined system text\nwith tool guidance"
 	if got := SanitizeDevinSystemPrompt(prompt, nil); got != prompt {

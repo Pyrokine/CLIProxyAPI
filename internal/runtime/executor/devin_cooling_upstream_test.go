@@ -37,7 +37,9 @@ func TestDevinUpstreamCoolingOnlyRecognizedQuota(t *testing.T) {
 					if enabled {
 						want = cliproxyexecutor.StateEffectScopeExactModel
 					}
-					if disposition.EffectScope != want || accepted && (disposition.Outcome != cliproxyexecutor.ExecutionOutcomeUnknown || disposition.RetryDirective != cliproxyexecutor.RetryDirectiveNoRetry) {
+					if disposition.EffectScope != want ||
+						accepted && (disposition.Outcome != cliproxyexecutor.ExecutionOutcomeUnknown ||
+							disposition.RetryDirective != cliproxyexecutor.RetryDirectiveNoRetry) {
 						t.Fatalf("%q disposition=%+v", message, disposition)
 					}
 				}
@@ -67,7 +69,8 @@ func TestDevinUpstreamCoolingReachesHTTPAndConnectConsumers(t *testing.T) {
 										status = 200
 										body = helps.WrapConnectEnvelopeWithFlag(
 											helps.ConnectFlagEndStream,
-											[]byte(`{"error":{"code":"resource_exhausted","message":"daily usage quota has been exhausted"}}`),
+											[]byte(`{"error":{"code":"resource_exhausted",`+
+												`"message":"daily usage quota has been exhausted"}}`),
 										)
 									}
 									return &http.Response{
@@ -117,7 +120,8 @@ func TestDevinUpstreamCoolingReachesHTTPAndConnectConsumers(t *testing.T) {
 							want = cliproxyexecutor.StateEffectScopeExactModel
 						}
 						actual := disposition.ExecutionDisposition()
-						if actual.EffectScope != want || connect && actual.RetryDirective != cliproxyexecutor.RetryDirectiveNoRetry {
+						if actual.EffectScope != want ||
+							connect && actual.RetryDirective != cliproxyexecutor.RetryDirectiveNoRetry {
 							t.Fatalf("cooling=%v connect=%v disposition=%+v", enabled, connect, actual)
 						}
 					}

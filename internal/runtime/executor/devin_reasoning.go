@@ -156,18 +156,18 @@ type devinThoughtSignature struct {
 	invalid bool
 }
 
-func (signatureState *devinThoughtSignature) add(raw []byte, kind string) {
-	if signatureState.invalid {
+func (s *devinThoughtSignature) add(raw []byte, kind string) {
+	if s.invalid {
 		return
 	}
-	if len(raw) > signature.MaxDevinResponsesSignatureLen-len(signatureState.raw) ||
-		(kind != "" && signatureState.kind != "" && signatureState.kind != kind) {
-		signatureState.raw = nil
-		signatureState.invalid = true
+	if len(raw) > signature.MaxDevinResponsesSignatureLen-len(s.raw) ||
+		(kind != "" && s.kind != "" && s.kind != kind) {
+		s.raw = nil
+		s.invalid = true
 		return
 	}
-	signatureState.raw = append(signatureState.raw, raw...)
+	s.raw = append(s.raw, raw...)
 	if kind != "" {
-		signatureState.kind = kind
+		s.kind = kind
 	}
 }

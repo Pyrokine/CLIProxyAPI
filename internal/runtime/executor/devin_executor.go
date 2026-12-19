@@ -922,6 +922,29 @@ func (e devinQuotaError) ExecutionDisposition() cliproxyexecutor.ExecutionDispos
 }
 
 func classifyDevinRequestRejection(err statusErr, body []byte) statusErr {
+	if err.StatusCode() == http.StatusForbidden {
+		const prefix = "devin upstream error (permission_denied)"
+		var msg string
+		if gjson.ValidBytes(body) {
+			root := gjson.ParseBytes(body)
+			if nested := root.Get("error"); nested.IsObject() {
+				root = nested
+			}
+			if strings.EqualFold(strings.TrimSpace(root.Get("code").Str), "permission_denied") {
+				msg = strings.TrimSpace(root.Get("message").Str)
+			}
+		} else if code, text, ok := strings.Cut(strings.TrimSpace(string(body)), ":"); ok &&
+			(strings.EqualFold(code, "permission_denied") || strings.EqualFold(code, prefix)) {
+			msg = strings.TrimSpace(text)
+		}
+		if strings.Contains(strings.ToLower(msg), "blocked by our content policy") {
+			err.msg = prefix + ": " + msg
+			if !clienterror.IsUnauthorizedClient(err.code, err, "") {
+				err.msg = prefix + ": Your request was blocked by our content policy."
+			}
+			return err.asRequestRejection()
+		}
+	}
 	if clienterror.IsDevinRequestPermissionDenied(err.StatusCode(), body) ||
 		clienterror.IsContentPolicyError(statusErr{msg: string(body)}) {
 		return err.asRequestRejection()

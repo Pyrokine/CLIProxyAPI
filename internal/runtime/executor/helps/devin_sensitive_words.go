@@ -80,13 +80,21 @@ func SanitizeDevinSystemPrompt(prompt string, matcher *SensitiveWordMatcher) str
 	}
 
 	lines := strings.Split(strings.ReplaceAll(prompt, "\r\n", "\n"), "\n")
+	claudePrompt := false
+	for _, line := range lines {
+		text := strings.TrimSpace(line)
+		if util.IsClaudeCodeAttributionSystemText(text) || strings.HasPrefix(text, "You are Claude Code") {
+			claudePrompt = true
+			break
+		}
+	}
 	kept := make([]string, 0, len(lines))
 	for _, line := range lines {
 		trimmed := strings.TrimSpace(line)
 		if util.IsClaudeCodeAttributionSystemText(trimmed) ||
 			strings.HasPrefix(trimmed, "You are Claude Code") ||
-			strings.Contains(trimmed, "authorized security testing") ||
-			strings.Contains(trimmed, "destructive techniques, DoS attacks") ||
+			claudePrompt && (strings.Contains(trimmed, "authorized security testing") ||
+				strings.Contains(trimmed, "destructive techniques, DoS attacks")) ||
 			strings.Contains(trimmed, "Claude Code is available as a CLI") ||
 			strings.Contains(trimmed, "Fast mode for Claude Code") ||
 			strings.Contains(trimmed, "Codex refers to the open-source agentic coding interface") ||
