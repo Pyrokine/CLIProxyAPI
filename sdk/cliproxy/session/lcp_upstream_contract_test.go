@@ -25,6 +25,7 @@ func TestCanonicalGeminiToolsIgnoreCarrierSignatures(t *testing.T) {
 			`"text":"","thoughtSignature":"one","thoughtSignature":"two"`,
 			`"text":"","thought_signature":"three"`,
 			`"extra_content":{"google":{"thoughtSignature":"four","thought_signature":"five"}}`,
+			`"extraContent":{"google":{"thoughtSignature":"six"}}`,
 		} {
 			if got := fingerprint(strings.TrimSuffix(base, "}") + "," + carrier + "}"); got != want {
 				t.Fatalf("%s signature changed fingerprint", field)
@@ -36,12 +37,42 @@ func TestCanonicalGeminiToolsIgnoreCarrierSignatures(t *testing.T) {
 	}
 }
 
+func TestGeminiProtoJSONSessionEquivalence(t *testing.T) {
+	base := []byte(`{"system_instruction":{"parts":[{"text":"system"}]},
+		"contents":[{"role":"user","parts":[{"text":"hi"}]}]}`)
+	wrapped := []byte(`{"contents":null,"request":{
+		"systemInstruction":null,"system_instruction":{"content":null,"parts":[{"text":"system"}]},
+		"contents":[{"parts":null},{"content":null,"parts":[null,{"text":"hi"}]}]}}`)
+	format := translator.FormatGemini
+	if id := DeriveID(format, base, "scope"); id == "" || id != DeriveID(format, wrapped, "scope") {
+		t.Fatal("nullable ProtoJSON fields changed session identity")
+	}
+	plain, nested := ExtractCanonicalTurns(format, base), ExtractCanonicalTurns("", wrapped)
+	if len(plain) != 2 || len(nested) != 2 || nested[1].Role != "user" {
+		t.Fatalf("unexpected turns: %v / %v", plain, nested)
+	}
+	for i := range plain {
+		if FastTurnFingerprint(plain[i]) != FastTurnFingerprint(nested[i]) {
+			t.Fatalf("turn %d differs", i)
+		}
+	}
+	media := func(extra string) string {
+		body := `{"contents":[{"parts":[{"fileData":{"fileUri":"resource"}` + extra + `}]}]}`
+		return FastTurnFingerprint(ExtractCanonicalTurns(format, []byte(body))[0])
+	}
+	if media("") != media(`,"extraContent":{"google":{"thoughtSignature":"volatile"}}`) ||
+		media("") == media(`,"extraContent":{"google":{"other":1}}`) {
+		t.Fatal("media fingerprint did not distinguish volatile and persistent fields")
+	}
+}
+
 func TestCanonicalGeminiToolAndTextBothSurvive(t *testing.T) {
 	turns := ExtractCanonicalTurns(
 		translator.FormatGemini,
 		[]byte(`{"contents":[{"role":"model","parts":[{"text":"visible","functionCall":{"name":"tool","args":{}}}]}]}`),
 	)
-	if len(turns) != 1 || len(turns[0].Parts) != 2 || turns[0].Parts[0].Value != "visible" || turns[0].Parts[1].Kind != "tool:function_call" {
+	if len(turns) != 1 || len(turns[0].Parts) != 2 ||
+		turns[0].Parts[0].Value != "visible" || turns[0].Parts[1].Kind != "tool:function_call" {
 		t.Fatalf("text/tool = %+v", turns)
 	}
 }
@@ -62,7 +93,9 @@ func TestCanonicalLargeSystemMasksBeforeSampling(t *testing.T) {
 			case translator.FormatOpenAIResponse:
 				body = map[string]any{"instructions": text}
 			default:
-				body = map[string]any{"system_instruction": map[string]any{"parts": []any{map[string]any{"text": text}}}}
+				body = map[string]any{
+					"system_instruction": map[string]any{"parts": []any{map[string]any{"text": text}}},
+				}
 			}
 			raw, err := json.Marshal(body)
 			if err != nil {

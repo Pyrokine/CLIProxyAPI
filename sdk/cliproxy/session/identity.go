@@ -130,7 +130,7 @@ func ClaudeMetadataIdentities(payload []byte) (sessionID, parentSessionID, agent
 	userID := strings.TrimSpace(root.Get("metadata.user_id").String())
 	if userID == "" {
 		request := root.Get("request")
-		if request.Exists() && !root.Get("contents").Exists() {
+		if request.IsObject() && root.Get("contents").Type == gjson.Null {
 			root = request
 			userID = strings.TrimSpace(root.Get("metadata.user_id").String())
 		}
@@ -337,7 +337,7 @@ func hasExplicitSession(headers map[string][]string, payload []byte) bool {
 	root := newSessionObject(util.ParseGJSONBytesNoCopy(payload))
 	requestRoot := root
 	request := root.Get("request")
-	hasNestedRequest := request.Exists() && !root.Get("contents").Exists()
+	hasNestedRequest := request.IsObject() && root.Get("contents").Type == gjson.Null
 	if hasNestedRequest {
 		requestRoot = newSessionObject(request)
 	}
@@ -419,7 +419,7 @@ func DeriveID(format sdktranslator.Format, payload []byte, callerScope string) s
 		format, sdktranslator.FormatAntigravity,
 	) {
 		resourceBody := body
-		if nested, ok := body["request"].(map[string]any); ok {
+		if nested, ok := body["request"].(map[string]any); ok && body["contents"] == nil {
 			resourceBody = nested
 		}
 		root.Resource = stringField(resourceBody, "cachedContent", "cached_content")
@@ -505,7 +505,7 @@ func responsesRoot(body map[string]any) ([]string, []canonicalPart) {
 }
 
 func geminiRoot(body map[string]any) ([]string, []canonicalPart) {
-	if nested, ok := body["request"].(map[string]any); ok {
+	if nested, ok := body["request"].(map[string]any); ok && body["contents"] == nil {
 		body = nested
 	}
 	instructions := make([]string, 0)
@@ -515,7 +515,9 @@ func geminiRoot(body map[string]any) ([]string, []canonicalPart) {
 	contents, _ := body["contents"].([]any)
 	for _, rawContent := range contents {
 		content, okContent := rawContent.(map[string]any)
-		if !okContent || normalizedString(content["role"]) != "user" {
+		role, isString := content["role"].(string)
+		if !okContent || content["role"] != nil && !isString ||
+			strings.TrimSpace(role) != "" && normalizedString(role) != "user" {
 			continue
 		}
 		if parts := canonicalParts(contentValue(content)); len(parts) > 0 {
@@ -635,15 +637,11 @@ func appendCanonicalParts(parts *[]canonicalPart, value any) {
 			appendCanonicalParts(parts, text)
 			return
 		}
-		if nested, ok := typed["content"]; ok {
+		if nested, ok := firstField(typed, "content", "parts"); ok {
 			appendCanonicalParts(parts, nested)
 			return
 		}
-		if nested, ok := typed["parts"]; ok {
-			appendCanonicalParts(parts, nested)
-			return
-		}
-		if imageURL, ok := typed["image_url"]; ok {
+		if imageURL := typed["image_url"]; imageURL != nil {
 			appendMediaPart(parts, "image", imageURL, "")
 			return
 		}
@@ -655,9 +653,16 @@ func appendCanonicalParts(parts *[]canonicalPart, value any) {
 			appendMediaPart(parts, "file", fileData, "")
 			return
 		}
-		if source, ok := typed["source"]; ok {
+		if source := typed["source"]; source != nil {
 			appendMediaPart(parts, normalizedString(typed["type"]), source, normalizedString(typed["media_type"]))
 			return
+		}
+		for _, key := range []string{
+			"content", "parts", "image_url", "inlineData", "inline_data", "fileData", "file_data", "source",
+		} {
+			if _, present := typed[key]; present {
+				return
+			}
 		}
 		normalized := normalizeJSONValue(typed)
 		encoded, errMarshal := json.Marshal(normalized)
@@ -701,16 +706,16 @@ func contentValue(value any) any {
 	if !ok {
 		return value
 	}
-	if content, exists := object["content"]; exists {
-		return content
+	var fallback any = object
+	for _, key := range []string{"content", "parts", "text"} {
+		if field, present := object[key]; present {
+			if field != nil {
+				return field
+			}
+			fallback = nil
+		}
 	}
-	if parts, exists := object["parts"]; exists {
-		return parts
-	}
-	if text, exists := object["text"]; exists {
-		return text
-	}
-	return object
+	return fallback
 }
 
 func normalizeJSONValue(value any) any {
@@ -808,7 +813,7 @@ func metadataString(metadata map[string]any, key string) string {
 
 func firstField(object map[string]any, keys ...string) (any, bool) {
 	for _, key := range keys {
-		if value, ok := object[key]; ok {
+		if value := object[key]; value != nil {
 			return value, true
 		}
 	}

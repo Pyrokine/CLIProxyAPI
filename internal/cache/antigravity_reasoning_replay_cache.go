@@ -14,6 +14,7 @@ import (
 	"time"
 
 	homekv "github.com/Pyrokine/CLIProxyAPI/v6/internal/home"
+	"github.com/Pyrokine/CLIProxyAPI/v6/internal/signature"
 	log "github.com/sirupsen/logrus"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
@@ -363,8 +364,6 @@ func getAntigravityReasoningReplayItems(
 		}
 		return nil, writeAntigravityReasoningReplayTombstoneLocked(key, now), false, nil
 	}
-	entry.Timestamp = now
-	antigravityReasoningReplayEntries[key] = entry
 	snapshot := AntigravityReasoningReplaySnapshot{
 		loaded: true, found: true, revision: entry.Revision, branch: entry.Branch,
 		evictionEpoch: antigravityReasoningReplayEvictionEpoch,
@@ -372,6 +371,8 @@ func getAntigravityReasoningReplayItems(
 	if entry.Deleted || len(entry.Items) == 0 {
 		return nil, snapshot, false, nil
 	}
+	entry.Timestamp = now
+	antigravityReasoningReplayEntries[key] = entry
 	snapshot.items = cloneAntigravityReasoningReplayItems(entry.Items)
 	return cloneAntigravityReasoningReplayItems(entry.Items), snapshot, true, nil
 }
@@ -720,14 +721,25 @@ func ClearAntigravityReasoningReplayCache() {
 	antigravityReasoningReplayMu.Unlock()
 }
 
+// AntigravityReplaySession separates the same downstream session across credential and caller scopes.
+func AntigravityReplaySession(ctx context.Context, session string) string {
+	if ctx != nil && session != "" {
+		if scope, ok := ctx.Value(signatureCacheScopeKey{}).(signatureCacheScope); ok {
+			if scope.identity == "" {
+				return ""
+			}
+			return scope.identity + "\x00" + session
+		}
+	}
+	return session
+}
+
 func antigravityReasoningReplayCacheKey(modelName, sessionKey string) string {
 	modelName = strings.TrimSpace(modelName)
 	sessionKey = strings.TrimSpace(sessionKey)
 	if modelName == "" || sessionKey == "" {
 		return ""
 	}
-	// The session key is the continuity boundary. Keep this independent of
-	// the selected upstream Codex credential so auth failover can preserve replay.
 	return strings.Join([]string{"antigravity-reasoning-replay", modelName, sessionKey}, "\x00")
 }
 
@@ -760,20 +772,21 @@ func normalizeAntigravityReasoningReplayItems(items [][]byte) ([][]byte, bool) {
 	totalBytes := 0
 	for _, item := range items {
 		normalizedItem, ok := normalizeAntigravityReasoningReplayItem(item)
-		if ok {
-			totalBytes += len(normalizedItem)
-			if totalBytes > AntigravityReasoningReplayCacheMaxBytesPerEntry {
-				return nil, false
-			}
-			normalized = append(normalized, normalizedItem)
+		if !ok || len(normalizedItem) > AntigravityReasoningReplayCacheMaxBytesPerEntry-totalBytes {
+			return nil, false
 		}
+		totalBytes += len(normalizedItem)
+		normalized = append(normalized, normalizedItem)
 	}
 	return normalized, len(normalized) > 0
 }
 
 func normalizeAntigravityReasoningReplayItem(item []byte) ([]byte, bool) {
+	if !gjson.ValidBytes(item) {
+		return nil, false
+	}
 	itemResult := gjson.ParseBytes(item)
-	switch strings.TrimSpace(itemResult.Get("type").String()) {
+	switch strings.TrimSpace(itemResult.Get("type").Str) {
 	case "thought_signature":
 		return normalizeAntigravityThoughtSignatureReplayItem(itemResult)
 	case "function_call_part":
@@ -784,11 +797,11 @@ func normalizeAntigravityReasoningReplayItem(item []byte) ([]byte, bool) {
 }
 
 func normalizeAntigravityThoughtSignatureReplayItem(itemResult gjson.Result) ([]byte, bool) {
-	sig := strings.TrimSpace(itemResult.Get("thoughtSignature").String())
+	sig := strings.TrimSpace(itemResult.Get("thoughtSignature").Str)
 	if sig == "" {
-		sig = strings.TrimSpace(itemResult.Get("thought_signature").String())
+		sig = strings.TrimSpace(itemResult.Get("thought_signature").Str)
 	}
-	if sig == "" || sig == "skip_thought_signature_validator" ||
+	if sig == "" || signature.IsGeminiBypass(signature.PayloadWithoutProviderPrefix(sig)) ||
 		len(sig) < minAntigravityThoughtSignatureReplayLen {
 		return nil, false
 	}
@@ -844,8 +857,8 @@ func normalizeAntigravityFunctionCallPartReplayItem(itemResult gjson.Result) ([]
 	} else {
 		normalized, _ = sjson.SetRawBytes(normalized, "args", []byte(args.Raw))
 	}
-	sig := strings.TrimSpace(itemResult.Get("thoughtSignature").String())
-	if sig != "" && sig != "skip_thought_signature_validator" {
+	sig := strings.TrimSpace(itemResult.Get("thoughtSignature").Str)
+	if sig != "" && !signature.IsGeminiBypass(signature.PayloadWithoutProviderPrefix(sig)) {
 		normalized, _ = sjson.SetBytes(normalized, "thoughtSignature", sig)
 	}
 	if contentIndex := itemResult.Get("contentIndex"); contentIndex.Type == gjson.Number {
