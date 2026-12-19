@@ -17,6 +17,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Pyrokine/CLIProxyAPI/v6/internal/auth/googleultra"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/buildinfo"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/config"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/util"
@@ -160,6 +161,10 @@ func (h *Handler) GetConfig(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to redact management response"})
 		return
 	}
+	response["google-ultra"] = gin.H{
+		"configured":     !cfg.Home.Enabled && googleultra.IsConfigured(cfg),
+		"client-version": cfg.GoogleUltra.ClientVersion,
+	}
 	addProviderKeyAliasReferences(response, cfg)
 	c.JSON(http.StatusOK, response)
 }
@@ -254,6 +259,7 @@ func (h *Handler) GetVersion(c *gin.Context) {
 	}
 	targetedOAuth := localOAuth && h.authManager != nil
 	copilotAvailable := localOAuth && sdkAuth.CopilotOAuthAvailable()
+	googleUltraAvailable := localOAuth && googleultra.IsConfigured(cfg)
 	response := gin.H{
 		"version":           buildinfo.Version,
 		"build_time":        buildinfo.BuildDate,
@@ -273,15 +279,19 @@ func (h *Handler) GetVersion(c *gin.Context) {
 			"antigravity_tos_pause":              localRouting,
 			"claude_native_tool_search_override": true,
 			"vertex_openapi":                     true,
+			"vertex_max_context_length":          true,
 			"vertex_oauth_openapi":               localOAuth,
 			"oauth_targeted_relogin":             targetedOAuth,
 			"oauth_session_proxy":                localOAuth,
 			"copilot_oauth":                      copilotAvailable,
+			"google_ultra_oauth":                 googleUltraAvailable,
 			"codex_siwc":                         h.supportsCodexSIWC(),
 		},
 	}
 	if targetedOAuth {
-		response["oauth_targeted_relogin_providers"] = oauthTargetedProviderNames(copilotAvailable)
+		response["oauth_targeted_relogin_providers"] = oauthTargetedProviderNames(
+			copilotAvailable, googleUltraAvailable,
+		)
 	}
 	c.JSON(http.StatusOK, response)
 }

@@ -104,7 +104,7 @@ func responseModelEvent(payload []byte, provider string) (string, bool) {
 		default:
 			return "", false
 		}
-	case "gemini", "gemini-cli", "gemini-interactions", "vertex", "aistudio", "antigravity":
+	case "gemini", "gemini-cli", "gemini-interactions", "google-ultra", "vertex", "aistudio", "antigravity":
 		model = gjson.GetBytes(data, "response.modelVersion")
 		if model.Type != gjson.String {
 			model = gjson.GetBytes(data, "modelVersion")

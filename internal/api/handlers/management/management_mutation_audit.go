@@ -332,6 +332,7 @@ func isManagementMutationMethod(method string, route ...string) bool {
 		switch route[0] {
 		case pluginOAuthMutationRoute,
 			"/v0/management/anthropic-auth-url", "/v0/management/codex-auth-url",
+			"/v0/management/google-ultra-auth-url",
 			"/v0/management/gemini-cli-auth-url", "/v0/management/antigravity-auth-url",
 			"/v0/management/qwen-auth-url", "/v0/management/kimi-auth-url",
 			"/v0/management/kimi-ai-auth-url", "/v0/management/xai-auth-url",

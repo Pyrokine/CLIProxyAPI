@@ -1128,6 +1128,8 @@ func quotaCredentialTypeForProvider(provider string) (quota.CredentialType, bool
 		return quota.TypeGeminiCli, true
 	case "antigravity":
 		return quota.TypeAntigravity, true
+	case "google-ultra":
+		return quota.TypeGoogleUltra, true
 	case "kimi", "kimi-ai", "kimi.ai", "kimi.com":
 		return quota.TypeKimi, true
 	case "xai", "x-ai", "grok":
@@ -1151,6 +1153,8 @@ func quotaCredentialTypeForFileName(nameLower string) (quota.CredentialType, boo
 		return quota.TypeAntigravity, true
 	case strings.HasPrefix(nameLower, "gemini"):
 		return quota.TypeGeminiCli, true
+	case strings.HasPrefix(nameLower, "google-ultra-"):
+		return quota.TypeGoogleUltra, true
 	case strings.HasPrefix(nameLower, "kimi"):
 		return quota.TypeKimi, true
 	case strings.HasPrefix(nameLower, "xai"), strings.HasPrefix(nameLower, "x-ai"), strings.HasPrefix(

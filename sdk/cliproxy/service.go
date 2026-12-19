@@ -26,6 +26,7 @@ import (
 	managementHandlers "github.com/Pyrokine/CLIProxyAPI/v6/internal/api/handlers/management"
 	internalauth "github.com/Pyrokine/CLIProxyAPI/v6/internal/auth"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/auth/copilot"
+	"github.com/Pyrokine/CLIProxyAPI/v6/internal/auth/googleultra"
 	kimiauth "github.com/Pyrokine/CLIProxyAPI/v6/internal/auth/kimi"
 	internalconfig "github.com/Pyrokine/CLIProxyAPI/v6/internal/config"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/home"
@@ -621,6 +622,7 @@ func newDefaultAuthManager() *sdkAuth.Manager {
 	return sdkAuth.NewManager(
 		sdkAuth.GetTokenStore(),
 		sdkAuth.NewGeminiAuthenticator(),
+		sdkAuth.NewGoogleUltraAuthenticator(),
 		sdkAuth.NewCodexAuthenticator(),
 		&sdkAuth.CopilotAuthenticator{},
 		sdkAuth.NewClaudeAuthenticator(),
@@ -867,9 +869,7 @@ func (s *Service) applyFileAuthRemovalLocked(
 	}
 	if _, present := s.coreManager.GetByID(id); !present {
 		s.cancelModelRefresh(id)
-		if isAntigravityAuth(current) {
-			executor.CloseAntigravityAuthIdleTransports(current)
-		}
+		closeAuthIdleTransports(current, nil)
 		GlobalModelRegistry().UnregisterClient(id)
 	}
 	return nil
@@ -1048,6 +1048,15 @@ func (s *Service) lockAuthApply(ctx context.Context, id string) (func(), error) 
 	return unlock, nil
 }
 
+func closeAuthIdleTransports(previous, current *coreauth.Auth) {
+	if isAntigravityAuth(previous) || isAntigravityAuth(current) {
+		executor.CloseAntigravityAuthIdleTransports(previous)
+	}
+	if previous != nil && strings.EqualFold(strings.TrimSpace(previous.Provider), "meta") {
+		executor.CloseMetaAuthIdleTransports(previous)
+	}
+}
+
 func isAntigravityAuth(auth *coreauth.Auth) bool {
 	return auth != nil && strings.EqualFold(strings.TrimSpace(auth.Provider), "antigravity")
 }
@@ -1167,8 +1176,8 @@ func (s *Service) applyCoreAuthAddOrUpdateLocked(ctx context.Context, auth *core
 		}
 		return auth.Generation == 0, nil
 	}
-	if hadExisting && (isAntigravityAuth(existing) || isAntigravityAuth(updated)) {
-		executor.CloseAntigravityAuthIdleTransports(existing)
+	if hadExisting {
+		closeAuthIdleTransports(existing, updated)
 	}
 	return false, s.publishCoreAuthRuntime(ctx, updated)
 }
@@ -1279,8 +1288,8 @@ func (s *Service) applyCoreAuthRemovalLocked(ctx context.Context, id string) err
 	}
 	s.cancelModelRefresh(id)
 	errRemove := s.coreManager.Remove(ctx, id)
-	if _, stillRegistered := s.coreManager.GetByID(id); !stillRegistered && isAntigravityAuth(current) {
-		executor.CloseAntigravityAuthIdleTransports(current)
+	if _, stillRegistered := s.coreManager.GetByID(id); !stillRegistered {
+		closeAuthIdleTransports(current, nil)
 	}
 	GlobalModelRegistry().UnregisterClient(id)
 	if runtimeOnly {
@@ -1351,9 +1360,8 @@ func (s *Service) registerSynthesizedConfigAPIKeyAuths(ctx context.Context, auth
 		if exists {
 			var updated *coreauth.Auth
 			updated, errApply = s.coreManager.Update(ctx, auth)
-			if errApply == nil && updated != nil &&
-				(isAntigravityAuth(existing) || isAntigravityAuth(updated)) {
-				executor.CloseAntigravityAuthIdleTransports(existing)
+			if errApply == nil && updated != nil {
+				closeAuthIdleTransports(existing, updated)
 			}
 		} else {
 			_, errApply = s.coreManager.Register(ctx, auth)
@@ -1497,6 +1505,8 @@ func (s *Service) ensureExecutorsForAuthWithConfigContext(
 		return publish(executor.NewGeminiExecutor(cfg))
 	case "gemini-interactions":
 		return publish(executor.NewGeminiInteractionsExecutor(cfg))
+	case "google-ultra":
+		return publish(executor.NewGoogleUltraExecutor(cfg))
 	case "vertex":
 		return publish(executor.NewGeminiVertexExecutor(cfg))
 	case "gemini-cli":
@@ -1790,6 +1800,7 @@ func (s *Service) registerHomeExecutors() {
 	register(executor.NewClaudeExecutor(cfg))
 	register(executor.NewGeminiExecutor(cfg))
 	register(executor.NewGeminiInteractionsExecutor(cfg))
+	register(executor.NewGoogleUltraExecutor(cfg))
 	register(executor.NewGeminiVertexExecutor(cfg))
 	register(executor.NewGeminiCLIExecutor(cfg))
 	if s.wsGateway != nil {
@@ -2309,6 +2320,10 @@ func (s *Service) applyConfigUpdateRuntimeGenerationOptions(
 		return false, fmt.Errorf("cliproxy: invalid credential weight: %w", errValidate)
 	}
 	if err := newCfg.ValidateCatalogSources(); err != nil {
+		s.endConfigPublication()
+		return false, err
+	}
+	if err := newCfg.ValidateProviderOptions(); err != nil {
 		s.endConfigPublication()
 		return false, err
 	}
@@ -3038,6 +3053,7 @@ func (s *Service) shutdown(ctx context.Context) error {
 		}
 		cancel()
 	}
+	executor.ResetMetaTransports()
 	if s.coreManager != nil {
 		if errCheckpoint := s.coreManager.StopSchedulerCheckpoint(ctx); errCheckpoint != nil {
 			log.Errorf("failed to stop scheduler checkpoint: %v", errCheckpoint)
@@ -3405,6 +3421,7 @@ func (s *Service) registerDiscoveredModels(
 			authKind = coreauth.AuthKindAPIKey
 		}
 	}
+	candidates := toRegistryModelInfos(models)
 	excluded := oauthExcludedModelsForConfig(cfg, providerKey, authKind)
 	if a.Attributes != nil {
 		if value := strings.TrimSpace(a.Attributes["excluded_models"]); value != "" {
@@ -3417,7 +3434,9 @@ func (s *Service) registerDiscoveredModels(
 	models = catalogEnabledModelsForConfig(cfg, models)
 	models = applyOAuthSettings(cfg, providerKey, authKind, models)
 	models = applyModelPrefixes(models, a.Prefix, cfg.ForceModelPrefix)
-	_, applied := GlobalModelRegistry().ReplaceClientModels(a.ID, providerKey, expectedEpoch, models)
+	_, applied := registry.GetGlobalRegistry().ReplaceClientModelsWithCandidates(
+		a.ID, providerKey, expectedEpoch, toRegistryModelInfos(models), candidates,
+	)
 	return applied
 }
 
@@ -4487,6 +4506,7 @@ func (s *Service) registerAntigravityModels(
 			authKind = coreauth.AuthKindAPIKey
 		}
 	}
+	candidates := toRegistryModelInfos(models)
 	excluded := oauthExcludedModelsForConfig(cfg, "antigravity", authKind)
 	if a.Attributes != nil {
 		if value := strings.TrimSpace(a.Attributes["excluded_models"]); value != "" {
@@ -4500,7 +4520,9 @@ func (s *Service) registerAntigravityModels(
 	models = catalogEnabledModelsForConfig(cfg, models)
 	models = applyOAuthSettings(cfg, "antigravity", authKind, models)
 	models = applyModelPrefixes(models, a.Prefix, cfg.ForceModelPrefix)
-	_, applied := GlobalModelRegistry().ReplaceClientModels(a.ID, "antigravity", expectedEpoch, models)
+	_, applied := registry.GetGlobalRegistry().ReplaceClientModelsWithCandidates(
+		a.ID, "antigravity", expectedEpoch, toRegistryModelInfos(models), candidates,
+	)
 	return applied
 }
 
@@ -4654,6 +4676,12 @@ func (s *Service) registerModelsForAuthWithConfig(a *coreauth.Auth, cfg *config.
 			models = appendVertexOAuthOpenAPIModels(cfg, a, models)
 		}
 		models = applyExcludedModels(models, excluded)
+	case "google-ultra":
+		if !googleultra.ExecutionConfigured(cfg) {
+			GlobalModelRegistry().UnregisterClient(a.ID)
+			return
+		}
+		models = applyExcludedModels(fromRegistryModelInfos(registry.GetGoogleUltraModels()), excluded)
 	case "gemini-cli":
 		models = fromRegistryModelInfos(registry.GetGeminiCLIModels())
 		models = applyExcludedModels(models, excluded)
@@ -4789,15 +4817,17 @@ func (s *Service) registerModelsForAuthWithConfig(a *coreauth.Auth, cfg *config.
 				}
 				return true
 			}
-			if indexed := configEntryForAuthIndex(
-				a, cfg.OpenAICompatibility,
-			); indexed != nil && registerCompat(indexed) {
-				return
-			}
-			for i := range cfg.OpenAICompatibility {
-				compat := &cfg.OpenAICompatibility[i]
-				if strings.EqualFold(compat.Name, compatName) && registerCompat(compat) {
+			if authKind != coreauth.AuthKindAPIKey || usesConfigCatalog(a) {
+				if indexed := configEntryForAuthIndex(
+					a, cfg.OpenAICompatibility,
+				); indexed != nil && registerCompat(indexed) {
 					return
+				}
+				for i := range cfg.OpenAICompatibility {
+					compat := &cfg.OpenAICompatibility[i]
+					if strings.EqualFold(compat.Name, compatName) && registerCompat(compat) {
+						return
+					}
 				}
 			}
 			if isCompatAuth {
@@ -4848,8 +4878,17 @@ func configEntryForAuthIndex[T any](auth *coreauth.Auth, entries []T) *T {
 	return &entries[index]
 }
 
+// 旧 SDK 调用方可省略来源，文件或远端凭据只使用各自的模型配置
+func usesConfigCatalog(auth *coreauth.Auth) bool {
+	if auth == nil {
+		return false
+	}
+	source := auth.AuthSourceKind()
+	return source == "" || source == coreauth.AuthSourceConfig
+}
+
 func resolveConfigClaudeKey(cfg *config.Config, auth *coreauth.Auth) *config.ClaudeKey {
-	if auth == nil || cfg == nil {
+	if cfg == nil || !usesConfigCatalog(auth) {
 		return nil
 	}
 	if entry := configEntryForAuthIndex(auth, cfg.ClaudeKey); entry != nil {
@@ -4922,7 +4961,7 @@ func resolveConfigKey[T keyEntry](entries []T, attrKey, attrBase string) *T {
 }
 
 func resolveConfigGeminiKey(cfg *config.Config, auth *coreauth.Auth) *config.GeminiKey {
-	if auth == nil || cfg == nil {
+	if cfg == nil || !usesConfigCatalog(auth) {
 		return nil
 	}
 	if entry := configEntryForAuthIndex(auth, cfg.GeminiKey); entry != nil {
@@ -4937,7 +4976,7 @@ func resolveConfigGeminiKey(cfg *config.Config, auth *coreauth.Auth) *config.Gem
 }
 
 func resolveConfigInteractionsKey(cfg *config.Config, auth *coreauth.Auth) *config.GeminiKey {
-	if auth == nil || cfg == nil {
+	if cfg == nil || !usesConfigCatalog(auth) {
 		return nil
 	}
 	if entry := configEntryForAuthIndex(auth, cfg.InteractionsKey); entry != nil {
@@ -4952,7 +4991,7 @@ func resolveConfigInteractionsKey(cfg *config.Config, auth *coreauth.Auth) *conf
 }
 
 func resolveConfigVertexCompatKey(cfg *config.Config, auth *coreauth.Auth) *config.VertexCompatKey {
-	if auth == nil || cfg == nil {
+	if cfg == nil || !usesConfigCatalog(auth) {
 		return nil
 	}
 	if entry := configEntryForAuthIndex(auth, cfg.VertexCompatAPIKey); entry != nil {
@@ -4978,7 +5017,7 @@ func resolveConfigVertexCompatKey(cfg *config.Config, auth *coreauth.Auth) *conf
 }
 
 func resolveConfigCodexKey(cfg *config.Config, auth *coreauth.Auth) *config.CodexKey {
-	if auth == nil || cfg == nil {
+	if cfg == nil || !usesConfigCatalog(auth) {
 		return nil
 	}
 	attrKey := strings.TrimSpace(auth.Attributes["api_key"])
@@ -5004,7 +5043,7 @@ func resolveConfigCodexKey(cfg *config.Config, auth *coreauth.Auth) *config.Code
 }
 
 func resolveConfigXAIKey(cfg *config.Config, auth *coreauth.Auth) *config.XAIKey {
-	if auth == nil || cfg == nil {
+	if cfg == nil || !usesConfigCatalog(auth) {
 		return nil
 	}
 	if entry := configEntryForAuthIndex(auth, cfg.XAIKey); entry != nil {
@@ -5216,24 +5255,24 @@ func normalizeConfiguredThinkingSupport(raw *registry.ThinkingSupport) *registry
 		return nil
 	}
 	normalized := *raw
-	normalized.Levels = nil
-	seen := make(map[string]struct{}, len(raw.Levels))
-	for _, value := range raw.Levels {
-		level := strings.ToLower(strings.TrimSpace(value))
-		if level == "" {
-			continue
+	normalize := func(values []string) []string {
+		var out []string
+		for _, value := range values {
+			if v := strings.ToLower(strings.TrimSpace(value)); v != "" && !slices.Contains(out, v) {
+				out = append(out, v)
+			}
 		}
+		return out
+	}
+	normalized.Levels = normalize(raw.Levels)
+	normalized.Modes = normalize(raw.Modes)
+	for _, level := range normalized.Levels {
 		switch level {
 		case "none":
 			normalized.ZeroAllowed = true
 		case "auto":
 			normalized.DynamicAllowed = true
 		}
-		if _, exists := seen[level]; exists {
-			continue
-		}
-		seen[level] = struct{}{}
-		normalized.Levels = append(normalized.Levels, level)
 	}
 	return &normalized
 }

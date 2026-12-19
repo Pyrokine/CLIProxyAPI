@@ -295,7 +295,8 @@ func TestAuthenticatedExecutorsKeepRedirectsOnConfiguredOrigin(t *testing.T) {
 									if req.URL.Path != tc.path {
 										t.Errorf("initial path = %q, want %q", req.URL.Path, tc.path)
 									}
-									initialMethod, initialBody, initialCredentials = req.Method, body, req.Header.Clone()
+									initialMethod, initialBody = req.Method, body
+									initialCredentials = req.Header.Clone()
 									if req.Header.Get("X-Goog-Api-Key") == "" && req.Header.Get("Authorization") == "" {
 										t.Error("initial request is missing synthetic credentials")
 									}
@@ -330,7 +331,8 @@ func TestAuthenticatedExecutorsKeepRedirectsOnConfiguredOrigin(t *testing.T) {
 									return nil, fmt.Errorf("rejected redirect target reached transport")
 								}
 								wantMethod, wantBody := initialMethod, initialBody
-								if scenario.status == http.StatusFound && wantMethod != http.MethodGet && wantMethod != http.MethodHead {
+								if scenario.status == http.StatusFound &&
+									wantMethod != http.MethodGet && wantMethod != http.MethodHead {
 									wantMethod, wantBody = http.MethodGet, nil
 								}
 								if req.Method != wantMethod || req.URL.Path != "/final" || !bytes.Equal(

@@ -40,6 +40,7 @@ openai-compatibility:
 `
 
 func TestCredentialConnectionPoolServiceLifecycle(t *testing.T) {
+	t.Chdir(t.TempDir())
 	release := make(chan struct{})
 	released := false
 	t.Cleanup(
@@ -149,6 +150,7 @@ func TestCredentialConnectionPoolServiceLifecycle(t *testing.T) {
 }
 
 func TestCredentialConnectionPoolYAMLCommitRejection(t *testing.T) {
+	t.Chdir(t.TempDir())
 	installCredentialPoolPipe(t, nil)
 	cfg, err := config.ParseConfigBytes([]byte(poolRuntimeYAML))
 	if err != nil {

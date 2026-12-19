@@ -10,6 +10,30 @@ import (
 	coreauth "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/auth"
 )
 
+func TestGoogleUltraConfigControlsModelVisibility(t *testing.T) {
+	cfg := &internalconfig.Config{}
+	a := &coreauth.Auth{
+		ID: "ultra-model-visibility", Provider: "google-ultra", Attributes: map[string]string{"auth_kind": "oauth"},
+	}
+	service := &Service{cfg: cfg}
+	catalog := registry.GetGlobalRegistry()
+	t.Cleanup(func() { catalog.UnregisterClient(a.ID) })
+	check := func(want bool) {
+		t.Helper()
+		service.registerModelsForAuthWithConfig(a, cfg)
+		if got := catalog.GetModelInfoForClient(a.ID, "gemini-4-neon"); (got != nil) != want {
+			t.Fatalf("Google Ultra visibility = %t, want %t", got != nil, want)
+		}
+	}
+	check(false)
+	cfg.GoogleUltra = internalconfig.GoogleUltraConfig{
+		ClientID: "demo", ClientSecret: "synthetic", ClientVersion: "1.0",
+	}
+	check(true)
+	cfg.GoogleUltra.ClientSecret = ""
+	check(false)
+}
+
 func TestRegisterVertexOpenAPICatalogUsesCredentialSettings(t *testing.T) {
 	cfg := &internalconfig.Config{
 		VertexCompatAPIKey: []internalconfig.VertexCompatKey{
@@ -247,13 +271,14 @@ func TestBuildConfiguredModelsAppliesDisplayNameAndMaxContextLength(t *testing.T
 		},
 		{
 			name:              "vertex",
-			wantContextLength: 0,
+			wantContextLength: want,
 			got: func() []*ModelInfo {
 				return buildVertexCompatConfigModels(
 					&internalconfig.VertexCompatKey{
 						Models: []internalconfig.VertexCompatModel{
 							{
 								Name: "vertex-upstream", Alias: "vertex-alias", DisplayName: "Configured Model",
+								MaxContextLength: want,
 							},
 						},
 					},
@@ -745,6 +770,34 @@ func TestConfigResolversUseExactConfigIndex(t *testing.T) {
 				}
 			},
 		)
+	}
+}
+
+func TestFileKeyDoesNotUseConfigCatalog(t *testing.T) {
+	cfg := &internalconfig.Config{
+		ClaudeKey:          []internalconfig.ClaudeKey{{APIKey: "shared"}},
+		CodexKey:           []internalconfig.CodexKey{{APIKey: "shared"}},
+		GeminiKey:          []internalconfig.GeminiKey{{APIKey: "shared"}},
+		InteractionsKey:    []internalconfig.GeminiKey{{APIKey: "shared"}},
+		VertexCompatAPIKey: []internalconfig.VertexCompatKey{{APIKey: "shared"}},
+		XAIKey:             []internalconfig.XAIKey{{APIKey: "shared"}},
+		MetaKey:            []internalconfig.MetaKey{{APIKey: "shared"}},
+	}
+	for _, source := range []string{
+		coreauth.AuthSourceFile, coreauth.AuthSourceObjectStore, coreauth.AuthSourcePostgres,
+	} {
+		a := &coreauth.Auth{
+			Attributes: map[string]string{
+				coreauth.AttributeAPIKey: "shared", coreauth.AttributeConfigIndex: "0",
+				coreauth.AttributeSourceBackend: source,
+			},
+		}
+		if resolveConfigClaudeKey(cfg, a) != nil || resolveConfigCodexKey(cfg, a) != nil ||
+			resolveConfigGeminiKey(cfg, a) != nil || resolveConfigInteractionsKey(cfg, a) != nil ||
+			resolveConfigVertexCompatKey(cfg, a) != nil || resolveConfigXAIKey(cfg, a) != nil ||
+			resolveConfigMetaKey(cfg, a) != nil {
+			t.Fatalf("%s credential matched a configuration entry", source)
+		}
 	}
 }
 

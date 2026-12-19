@@ -24,13 +24,13 @@ import (
 )
 
 var oauthTargetedProviders = []string{
-	"anthropic", "antigravity", "codex", "copilot", "devin", "gemini", "iflow", "meta", "xai",
+	"anthropic", "antigravity", "codex", "copilot", "devin", "gemini", "google-ultra", "iflow", "meta", "xai",
 }
 
-func oauthTargetedProviderNames(copilotAvailable bool) []string {
+func oauthTargetedProviderNames(copilotAvailable, googleUltraAvailable bool) []string {
 	providers := make([]string, 0, len(oauthTargetedProviders))
 	for _, provider := range oauthTargetedProviders {
-		if provider == "copilot" && !copilotAvailable {
+		if provider == "copilot" && !copilotAvailable || provider == "google-ultra" && !googleUltraAvailable {
 			continue
 		}
 		providers = append(providers, normalizeAuthProvider(provider))
@@ -235,6 +235,8 @@ func (h *Handler) StartOAuth(c *gin.Context) {
 		h.RequestDevinToken(c)
 	case "gemini":
 		h.RequestGeminiCLIToken(c)
+	case "google-ultra":
+		h.RequestGoogleUltraToken(c)
 	case "iflow":
 		h.RequestIFlowToken(c)
 	case "kimi", "kimi-ai":
@@ -370,7 +372,7 @@ func oauthIdentityForAuth(provider string, auth *coreauth.Auth) oauthAccountIden
 				identity.tenant = strings.TrimSpace(claims.GetAccountID())
 			}
 		}
-	case "copilot":
+	case "copilot", "google-ultra":
 		identity.principal = firstMetadataString(metadata, "account_id")
 		identity.email = ""
 	case "devin":

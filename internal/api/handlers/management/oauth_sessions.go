@@ -716,6 +716,8 @@ func normalizeOAuthProvider(provider string) (string, error) {
 		return "copilot", nil
 	case "gemini", "google":
 		return "gemini", nil
+	case "google-ultra":
+		return "google-ultra", nil
 	case "iflow", "i-flow":
 		return "iflow", nil
 	case "antigravity", "anti-gravity":

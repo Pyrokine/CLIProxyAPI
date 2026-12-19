@@ -714,6 +714,9 @@ func decodeCapturedZstdRequestBodyWithLimit(raw []byte, limit int64) ([]byte, bo
 
 // shouldLogRequest excludes management paths that can carry credentials.
 func shouldLogRequest(path string) bool {
+	if path == "/google-ultra/callback" {
+		return false
+	}
 	if strings.HasPrefix(path, "/v0/management") || strings.HasPrefix(path, "/v8/management") || strings.HasPrefix(
 		path, "/management",
 	) {

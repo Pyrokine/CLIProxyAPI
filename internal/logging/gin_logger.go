@@ -38,8 +38,8 @@ func GinLogrusLogger() gin.HandlerFunc {
 		start := time.Now()
 		path := c.Request.URL.Path
 		var raw string
-		// SIWC queries can contain callback capabilities or credential identifiers.
-		if !strings.HasPrefix(path, "/v0/management/oauth/siwc/") {
+		// OAuth 回调参数只交给登录流程处理
+		if !strings.HasPrefix(path, "/v0/management/oauth/siwc/") && path != "/google-ultra/callback" {
 			raw = util.MaskSensitiveRequestQuery(c.Request)
 		}
 

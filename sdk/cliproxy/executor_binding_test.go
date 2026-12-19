@@ -64,6 +64,7 @@ func (*embeddingHost) HasStreamInterceptors() bool  { return false }
 
 func TestSDKExecutorWrapperConsumesStartupAndConfigCommit(t *testing.T) {
 	root := t.TempDir()
+	t.Chdir(root)
 	t.Setenv("WRITABLE_PATH", root)
 	const (
 		model = "embedding-codex-model"

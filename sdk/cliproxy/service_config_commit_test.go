@@ -18,6 +18,29 @@ import (
 	"github.com/Pyrokine/CLIProxyAPI/v6/sdk/config"
 )
 
+func TestProviderOptionsValidatedBeforePublication(t *testing.T) {
+	s := newConfigCommitSequenceService(t)
+	for _, cfg := range []*config.Config{
+		{Meta: config.MetaConfig{ConnectionPool: config.MetaConnectionPoolConfig{IdleConnTimeout: "-2s"}}},
+		{GoogleUltra: config.GoogleUltraConfig{ClientVersion: "v1\nextra"}},
+	} {
+		cfg.AuthDir = s.cfg.AuthDir
+		if _, err := NewBuilder().WithConfig(cfg).WithConfigPath(s.configPath).Build(); err == nil {
+			t.Fatal("builder accepted invalid provider settings")
+		}
+		if err := internalconfig.SaveConfigPreserveComments(s.configPath, cfg); err == nil {
+			t.Fatal("invalid provider settings were saved")
+		}
+		before := s.cfg
+		err := s.applyManagementConfigCommit(
+			t.Context(), internalapi.ManagementConfigCommit{Config: cfg, Generation: 1},
+		)
+		if err == nil || s.cfg != before {
+			t.Fatal("invalid update changed the active configuration")
+		}
+	}
+}
+
 func TestNewRoutingSelectorSupportsQuotaAware(t *testing.T) {
 	for _, strategy := range []string{"quota-aware", "quotaaware", "qa"} {
 		if _, ok := newRoutingSelector(strategy).(*coreauth.QuotaAwareSelector); !ok {
@@ -229,6 +252,7 @@ func TestApplyManagementConfigCommitDoesNotMutatePublishedSnapshot(t *testing.T)
 }
 
 func TestConfigAppliedHookFollowsRuntimeCommits(t *testing.T) {
+	t.Chdir(t.TempDir())
 	fixture := newConfigCommitSequenceService(t)
 	manager := coreauth.NewManager(nil, nil, nil)
 	credential, err := manager.Register(

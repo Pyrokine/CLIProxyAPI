@@ -69,7 +69,8 @@ func TestGetVersionIncludesFeatureCapabilities(t *testing.T) {
 					!body.Features["management_session_ttl"] || !body.Features["tls_handshake_timeout"] ||
 					body.Features["session_affinity_rebind"] != wantRouting ||
 					body.Features["session_affinity_rebind_on_models"] != wantRouting ||
-					!body.Features["external_model_catalog_sources"] || !body.Features["codex_quota_reset_credit_selection"] ||
+					!body.Features["external_model_catalog_sources"] ||
+					!body.Features["codex_quota_reset_credit_selection"] ||
 					body.Features["streaming_keepalive_before_ft"] ||
 					body.Features["antigravity_tos_pause"] != wantRouting ||
 					!body.Features["claude_native_tool_search_override"] ||
