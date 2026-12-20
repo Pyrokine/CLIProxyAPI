@@ -184,6 +184,32 @@ func TestContainerDefaultsMatchPublishedImageAndLocalPorts(t *testing.T) {
 	}
 }
 
+type releaseWorkflow struct {
+	On   map[string]yaml.Node `yaml:"on"`
+	Jobs map[string]struct {
+		Needs   yaml.Node         `yaml:"needs"`
+		Uses    string            `yaml:"uses"`
+		Outputs map[string]string `yaml:"outputs"`
+		Steps   []struct {
+			ID   string            `yaml:"id"`
+			Name string            `yaml:"name"`
+			Run  string            `yaml:"run"`
+			Uses string            `yaml:"uses"`
+			With map[string]string `yaml:"with"`
+			Env  map[string]string `yaml:"env"`
+		} `yaml:"steps"`
+	} `yaml:"jobs"`
+}
+
+func readReleaseWorkflow(t *testing.T, file string) releaseWorkflow {
+	t.Helper()
+	var workflow releaseWorkflow
+	if err := yaml.Unmarshal(readReleaseSource(t, ".github/workflows/"+file), &workflow); err != nil {
+		t.Fatal(err)
+	}
+	return workflow
+}
+
 func TestReleaseWorkflowsKeepPreflightAndPublicationGates(t *testing.T) {
 	toolVersions := make(map[string]string)
 	for _, tc := range []struct {
@@ -208,21 +234,7 @@ func TestReleaseWorkflowsKeepPreflightAndPublicationGates(t *testing.T) {
 	} {
 		t.Run(
 			tc.file, func(t *testing.T) {
-				var workflow struct {
-					On   map[string]yaml.Node `yaml:"on"`
-					Jobs map[string]struct {
-						Needs yaml.Node `yaml:"needs"`
-						Uses  string    `yaml:"uses"`
-						Steps []struct {
-							Run  string            `yaml:"run"`
-							Uses string            `yaml:"uses"`
-							With map[string]string `yaml:"with"`
-						} `yaml:"steps"`
-					} `yaml:"jobs"`
-				}
-				if err := yaml.Unmarshal(readReleaseSource(t, ".github/workflows/"+tc.file), &workflow); err != nil {
-					t.Fatal(err)
-				}
+				workflow := readReleaseWorkflow(t, tc.file)
 				trigger, ok := workflow.On[tc.event]
 				if !ok {
 					t.Fatalf("workflow lost its %s entry point", tc.event)
@@ -288,21 +300,73 @@ func TestReleaseWorkflowsKeepPreflightAndPublicationGates(t *testing.T) {
 	}
 }
 
+func TestDockerReleasePublishesByDigest(t *testing.T) {
+	workflow := readReleaseWorkflow(t, "docker-image.yml")
+	for _, arch := range []string{"amd64", "arm64"} {
+		job := workflow.Jobs["docker_"+arch]
+		builds := 0
+		for _, step := range job.Steps {
+			if !strings.HasPrefix(step.Uses, "docker/build-push-action@") {
+				continue
+			}
+			builds++
+			if step.ID == "" || job.Outputs["digest"] != "${{ steps."+step.ID+".outputs.digest }}" {
+				t.Errorf("%s must export the build digest", arch)
+			}
+			const exporter = "type=image,name=${{ env.DOCKERHUB_REPO }},push-by-digest=true,name-canonical=true,push=true"
+			if step.With["platforms"] != "linux/"+arch || step.With["outputs"] != exporter ||
+				step.With["tags"] != "" || step.With["push"] == "true" {
+				t.Errorf("%s must push only its untagged platform image", arch)
+			}
+		}
+		if builds != 1 {
+			t.Errorf("%s build count = %d, want 1", arch, builds)
+		}
+	}
+	var recipe string
+	for _, step := range workflow.Jobs["docker_manifest"].Steps {
+		if strings.Contains(step.Run, "hub.docker.com") {
+			t.Error("publishing the image must not require Docker Hub tag deletion")
+		}
+		if strings.Contains(step.Run, "imagetools create") {
+			if recipe != "" || step.Env["AMD64_DIGEST"] != "${{ needs.docker_amd64.outputs.digest }}" ||
+				step.Env["ARM64_DIGEST"] != "${{ needs.docker_arm64.outputs.digest }}" {
+				t.Fatal("manifest must use both digests from this run in a single step")
+			}
+			recipe = step.Run
+		}
+	}
+	if recipe == "" {
+		t.Fatal("missing manifest publication")
+	}
+	if runtime.GOOS != "linux" {
+		return
+	}
+	const stub = `docker() { printf '%s\n' docker "$@"; }` + "\n"
+	amd, arm := "sha256:"+strings.Repeat("a", 64), "sha256:"+strings.Repeat("b", 64)
+	want := strings.Join([]string{
+		"docker", "buildx", "imagetools", "create", "--tag", "example/app:v1.2.3-aug.1", "--tag", "example/app:latest",
+		"example/app@" + amd, "example/app@" + arm,
+	}, "\n") + "\n"
+	for _, tc := range []struct{ amd64, arm64, want string }{
+		{amd, arm, want}, {"", arm, ""}, {amd, "", ""}, {amd, "not-a-digest", ""}, {amd, amd, ""},
+	} {
+		cmd := exec.CommandContext(t.Context(), "bash", "-e", "-c", stub+recipe)
+		cmd.Dir = t.TempDir()
+		cmd.Env = []string{"PATH=/nonexistent", "DOCKERHUB_REPO=example/app", "GITHUB_REF_NAME=v1.2.3-aug.1",
+			"AMD64_DIGEST=" + tc.amd64, "ARM64_DIGEST=" + tc.arm64}
+		out, err := cmd.Output()
+		if string(out) != tc.want || (err == nil) != (tc.want != "") {
+			t.Errorf("digests %q, %q: command = %q, error %v; want %q", tc.amd64, tc.arm64, out, err, tc.want)
+		}
+	}
+}
+
 func TestReleaseWorkflowValidatesCompleteArchiveInventory(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skip("the release publisher runs on Linux")
 	}
-	var workflow struct {
-		Jobs map[string]struct {
-			Steps []struct {
-				Name string `yaml:"name"`
-				Run  string `yaml:"run"`
-			} `yaml:"steps"`
-		} `yaml:"jobs"`
-	}
-	if err := yaml.Unmarshal(readReleaseSource(t, ".github/workflows/release.yaml"), &workflow); err != nil {
-		t.Fatal(err)
-	}
+	workflow := readReleaseWorkflow(t, "release.yaml")
 	var recipe string
 	for _, step := range workflow.Jobs["publish"].Steps {
 		if step.Name == "Validate release inventory and prepare notes" {

@@ -6,7 +6,6 @@ on:
             - v*
 
 env:
-    APP_NAME: CLIProxyAPI
     DOCKERHUB_REPO: pyrokine/cli-proxy-api
 
 jobs:
@@ -24,6 +23,8 @@ jobs:
     docker_amd64:
         needs: deep-quality
         runs-on: ubuntu-latest
+        outputs:
+            digest: ${{ steps.build.outputs.digest }}
         steps:
             - name: Checkout
               # noinspection UndefinedAction
@@ -41,9 +42,8 @@ jobs:
                   password: ${{ secrets.DOCKERHUB_TOKEN }}
             - name: Generate Build Metadata
               run: |
-                  echo VERSION=`git describe --tags --always --dirty` >> $GITHUB_ENV
-                  echo COMMIT=`git rev-parse HEAD` >> $GITHUB_ENV
-                  echo BUILD_DATE=`date -u +%Y-%m-%dT%H:%M:%SZ` >> $GITHUB_ENV
+                  git log -1 --format='COMMIT=%H' >> "$GITHUB_ENV"
+                  date -u '+BUILD_DATE=%Y-%m-%dT%H:%M:%SZ' >> "$GITHUB_ENV"
             - name: Prepare management panel asset
               env:
                   PANEL_REPO: Pyrokine/Cli-Proxy-API-Management-Center
@@ -52,6 +52,7 @@ jobs:
                   GH_TOKEN: ${{ github.token }}
               run: ./scripts/prepare-management-panel.sh
             - name: Build and push (amd64)
+              id: build
               # noinspection UndefinedAction
               uses: docker/build-push-action@v7.4.0
               with:
@@ -60,20 +61,18 @@ jobs:
                   # noinspection UndefinedParamsPresent
                   platforms: linux/amd64
                   # noinspection UndefinedParamsPresent
-                  push: true
+                  outputs: type=image,name=${{ env.DOCKERHUB_REPO }},push-by-digest=true,name-canonical=true,push=true
                   # noinspection UndefinedParamsPresent
                   build-args: |
-                      VERSION=${{ env.VERSION }}
+                      VERSION=${{ github.ref_name }}
                       COMMIT=${{ env.COMMIT }}
                       BUILD_DATE=${{ env.BUILD_DATE }}
-                  # noinspection UndefinedParamsPresent
-                  tags: |
-                      ${{ env.DOCKERHUB_REPO }}:latest-amd64
-                      ${{ env.DOCKERHUB_REPO }}:${{ env.VERSION }}-amd64
 
     docker_arm64:
         needs: deep-quality
         runs-on: ubuntu-24.04-arm
+        outputs:
+            digest: ${{ steps.build.outputs.digest }}
         steps:
             - name: Checkout
               # noinspection UndefinedAction
@@ -91,9 +90,8 @@ jobs:
                   password: ${{ secrets.DOCKERHUB_TOKEN }}
             - name: Generate Build Metadata
               run: |
-                  echo VERSION=`git describe --tags --always --dirty` >> $GITHUB_ENV
-                  echo COMMIT=`git rev-parse HEAD` >> $GITHUB_ENV
-                  echo BUILD_DATE=`date -u +%Y-%m-%dT%H:%M:%SZ` >> $GITHUB_ENV
+                  git log -1 --format='COMMIT=%H' >> "$GITHUB_ENV"
+                  date -u '+BUILD_DATE=%Y-%m-%dT%H:%M:%SZ' >> "$GITHUB_ENV"
             - name: Prepare management panel asset
               env:
                   PANEL_REPO: Pyrokine/Cli-Proxy-API-Management-Center
@@ -102,6 +100,7 @@ jobs:
                   GH_TOKEN: ${{ github.token }}
               run: ./scripts/prepare-management-panel.sh
             - name: Build and push (arm64)
+              id: build
               # noinspection UndefinedAction
               uses: docker/build-push-action@v7.4.0
               with:
@@ -110,16 +109,12 @@ jobs:
                   # noinspection UndefinedParamsPresent
                   platforms: linux/arm64
                   # noinspection UndefinedParamsPresent
-                  push: true
+                  outputs: type=image,name=${{ env.DOCKERHUB_REPO }},push-by-digest=true,name-canonical=true,push=true
                   # noinspection UndefinedParamsPresent
                   build-args: |
-                      VERSION=${{ env.VERSION }}
+                      VERSION=${{ github.ref_name }}
                       COMMIT=${{ env.COMMIT }}
                       BUILD_DATE=${{ env.BUILD_DATE }}
-                  # noinspection UndefinedParamsPresent
-                  tags: |
-                      ${{ env.DOCKERHUB_REPO }}:latest-arm64
-                      ${{ env.DOCKERHUB_REPO }}:${{ env.VERSION }}-arm64
 
     docker_manifest:
         runs-on: ubuntu-latest
@@ -127,9 +122,6 @@ jobs:
             - docker_amd64
             - docker_arm64
         steps:
-            - name: Checkout
-              # noinspection UndefinedAction
-              uses: actions/checkout@v7.0.1
             - name: Set up Docker Buildx
               # noinspection UndefinedAction
               uses: docker/setup-buildx-action@v4.4.1
@@ -141,54 +133,21 @@ jobs:
                   username: ${{ secrets.DOCKERHUB_USERNAME }}
                   # noinspection UndefinedParamsPresent
                   password: ${{ secrets.DOCKERHUB_TOKEN }}
-            - name: Generate Build Metadata
-              run: |
-                  echo VERSION=`git describe --tags --always --dirty` >> $GITHUB_ENV
-                  echo COMMIT=`git rev-parse HEAD` >> $GITHUB_ENV
-                  echo BUILD_DATE=`date -u +%Y-%m-%dT%H:%M:%SZ` >> $GITHUB_ENV
-            - name: Create and push multi-arch manifests
-              run: |
-                  docker buildx imagetools create \
-                    --tag "${DOCKERHUB_REPO}:latest" \
-                    "${DOCKERHUB_REPO}:latest-amd64" \
-                    "${DOCKERHUB_REPO}:latest-arm64"
-                  docker buildx imagetools create \
-                    --tag "${DOCKERHUB_REPO}:${VERSION}" \
-                    "${DOCKERHUB_REPO}:${VERSION}-amd64" \
-                    "${DOCKERHUB_REPO}:${VERSION}-arm64"
-            - name: Cleanup temporary tags
-              continue-on-error: true
+            - name: Publish multi-arch image
               env:
-                  DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
-                  DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+                  AMD64_DIGEST: ${{ needs.docker_amd64.outputs.digest }}
+                  ARM64_DIGEST: ${{ needs.docker_arm64.outputs.digest }}
+              shell: bash
               run: |
                   set -euo pipefail
-                  namespace="${DOCKERHUB_REPO%%/*}"
-                  repo_name="${DOCKERHUB_REPO#*/}"
-
-                  token="$(
-                    curl -fsSL \
-                      -H 'Content-Type: application/json' \
-                      -d "{\"username\":\"${DOCKERHUB_USERNAME}\",\"password\":\"${DOCKERHUB_TOKEN}\"}" \
-                      'https://hub.docker.com/v2/users/login/' \
-                      | python3 -c 'import json,sys; print(json.load(sys.stdin)["token"])'
-                  )"
-
-                  delete_tag() {
-                    local tag="$1"
-                    local url="https://hub.docker.com/v2/repositories/${namespace}/${repo_name}/tags/${tag}/"
-                    local http_code
-                    http_code="$(curl -sS -o /dev/null -w "%{http_code}" -X DELETE \
-                      -H "Authorization: JWT ${token}" "${url}" || true)"
-                    if [ "${http_code}" = "204" ] || [ "${http_code}" = "404" ]; then
-                      echo "Docker Hub tag removed (or missing): ${DOCKERHUB_REPO}:${tag} (HTTP ${http_code})"
-                      return 0
-                    fi
-                    echo "Docker Hub tag delete failed: ${DOCKERHUB_REPO}:${tag} (HTTP ${http_code})"
-                    return 0
-                  }
-
-                  delete_tag "latest-amd64"
-                  delete_tag "latest-arm64"
-                  delete_tag "${VERSION}-amd64"
-                  delete_tag "${VERSION}-arm64"
+                  digest_pattern='^sha256:[0-9a-f]{64}$'
+                  if [[ ! $AMD64_DIGEST =~ $digest_pattern || ! $ARM64_DIGEST =~ $digest_pattern ||
+                        $AMD64_DIGEST == "$ARM64_DIGEST" ]]; then
+                    echo '::error::Expected two distinct SHA-256 image digests for amd64 and arm64' >&2
+                    exit 1
+                  fi
+                  docker buildx imagetools create \
+                    --tag "${DOCKERHUB_REPO}:${GITHUB_REF_NAME}" \
+                    --tag "${DOCKERHUB_REPO}:latest" \
+                    "${DOCKERHUB_REPO}@${AMD64_DIGEST}" \
+                    "${DOCKERHUB_REPO}@${ARM64_DIGEST}"
