@@ -1,5 +1,39 @@
 # Changelog
 
+## v8.1.31-aug.2
+
+### Release basis
+
+- Previous fork release: v8.1.31-aug.1 (`27ff532170637bf38473a98a36da5c4da63cb13b`)
+- Upstream base: v8.1.31 (`4bcc50d0f164888104a1b64a79bb95dd3a459965`)
+- Fork point: `09fec34e1cdfd99ac79be458fff29f94b834dbcc`
+- Commit attribution: this fork changes Docker publishing and the bundled panel version.
+- Paired panel / 配套面板: CPAM v1.29.8-aug.3
+
+### English
+
+#### Bug Fixes
+
+1. Docker releases now combine the AMD64 and ARM64 images from the same build by digest. This prevents leftover
+   architecture tags and removes the need for tag deletion permissions.
+
+#### Distribution and compatibility
+
+1. The version tag and `latest` share one image index. Missing, invalid or duplicate digests stop publication.
+2. Docker images and local builds now default to CPAM v1.29.8-aug.3. The panel requires CPA v8.0.23-aug.7 or later.
+   Server behavior and data formats are unchanged.
+
+### 简体中文
+
+#### 修复
+
+1. Docker 发布时按摘要合并同一次构建的 AMD64 和 ARM64 镜像，解决临时架构标签残留问题，发布账号无需删除标签的权限
+
+#### 发行与兼容
+
+1. 版本标签和 `latest` 共用同一份多架构镜像清单，任一摘要缺失、格式错误或两个摘要相同时停止发布
+2. Docker 镜像和本地构建默认配套 CPAM v1.29.8-aug.3，面板要求 CPA v8.0.23-aug.7 或更高版本，后端功能和数据格式保持不变
+
 ## v8.1.31-aug.1
 
 ### Release basis
