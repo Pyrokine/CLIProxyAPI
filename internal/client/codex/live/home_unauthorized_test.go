@@ -58,8 +58,7 @@ func assertLiveFailureLog(t *testing.T, hook *logtest.Hook, prefix, body string,
 type liveUnauthorizedUsage struct{ records chan coreusage.Record }
 
 func (p liveUnauthorizedUsage) HandleUsage(_ context.Context, record coreusage.Record) {
-	if p.records != nil && record.AuthID == "home-codex-live" &&
-		record.Fail.StatusCode == http.StatusUnauthorized {
+	if record.AuthID == "home-codex-live" && record.Fail.StatusCode == http.StatusUnauthorized {
 		p.records <- record
 	}
 }
@@ -69,7 +68,7 @@ func captureLiveUnauthorizedUsage(t *testing.T) chan coreusage.Record {
 	records := make(chan coreusage.Record, 8)
 	const name = "live-unauthorized-test"
 	coreusage.RegisterNamedPlugin(name, liveUnauthorizedUsage{records: records})
-	t.Cleanup(func() { coreusage.RegisterNamedPlugin(name, liveUnauthorizedUsage{}) })
+	t.Cleanup(func() { coreusage.UnregisterNamedPlugin(name).Wait() })
 	return records
 }
 

@@ -26,7 +26,7 @@ type codexContractUsageCapture struct {
 }
 
 func (capture *codexContractUsageCapture) HandleUsage(_ context.Context, record usage.Record) {
-	if capture.records != nil && record.AuthID == capture.authID {
+	if record.AuthID == capture.authID {
 		capture.records <- record
 	}
 }
@@ -34,8 +34,7 @@ func (capture *codexContractUsageCapture) HandleUsage(_ context.Context, record 
 func newCodexContractUsageCapture(t *testing.T) *codexContractUsageCapture {
 	t.Helper()
 	capture := &codexContractUsageCapture{authID: t.Name(), records: make(chan usage.Record, 16)}
-	usage.RegisterNamedPlugin(t.Name(), capture)
-	t.Cleanup(func() { usage.RegisterNamedPlugin(t.Name(), &codexContractUsageCapture{}) })
+	registerTestUsagePlugin(t, capture)
 	return capture
 }
 

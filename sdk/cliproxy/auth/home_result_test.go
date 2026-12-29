@@ -20,9 +20,7 @@ type c08HomeResultCapturePlugin struct {
 }
 
 func (p c08HomeResultCapturePlugin) HandleUsage(_ context.Context, record coreusage.Record) {
-	if p.records != nil {
-		p.records <- record
-	}
+	p.records <- record
 }
 
 type c08HomeResponseError struct{ body []byte }
@@ -111,11 +109,7 @@ func TestC08ReportHomeUnauthorizedPublishesZeroTokenFingerprint(t *testing.T) {
 	records := make(chan coreusage.Record, 8)
 	const pluginName = "auth-home-result-c08-test"
 	coreusage.RegisterNamedPlugin(pluginName, c08HomeResultCapturePlugin{records: records})
-	t.Cleanup(
-		func() {
-			coreusage.RegisterNamedPlugin(pluginName, c08HomeResultCapturePlugin{})
-		},
-	)
+	t.Cleanup(func() { coreusage.UnregisterNamedPlugin(pluginName).Wait() })
 
 	auth := &Auth{
 		ID:         "home-result-auth",
@@ -165,7 +159,7 @@ func TestReportHomeUnauthorizedHidesStoredAPIKey(t *testing.T) {
 	records := make(chan coreusage.Record, 8)
 	const name = "home-file-usage-source-test"
 	coreusage.RegisterNamedPlugin(name, c08HomeResultCapturePlugin{records: records})
-	t.Cleanup(func() { coreusage.RegisterNamedPlugin(name, c08HomeResultCapturePlugin{}) })
+	t.Cleanup(func() { coreusage.UnregisterNamedPlugin(name).Wait() })
 	a := &Auth{
 		ID: "home-key-test", Index: "home-index", Provider: "codex",
 		Metadata: map[string]any{"auth_kind": "apikey", "api_key": "fixture-key", "access_token": "fixture-token"},
@@ -192,11 +186,7 @@ func TestC08HomeCountTokensReportsEveryUnauthorizedAttempt(t *testing.T) {
 	records := make(chan coreusage.Record, 8)
 	const pluginName = "auth-home-count-unauthorized-c08-test"
 	coreusage.RegisterNamedPlugin(pluginName, c08HomeResultCapturePlugin{records: records})
-	t.Cleanup(
-		func() {
-			coreusage.RegisterNamedPlugin(pluginName, c08HomeResultCapturePlugin{})
-		},
-	)
+	t.Cleanup(func() { coreusage.UnregisterNamedPlugin(pluginName).Wait() })
 
 	executor := &c08HomeCountTokensExecutor{
 		failure: fmt.Errorf("synthetic wrapper: %w", c08HomeResponseError{body: []byte(c08UnauthorizedBody)}),
@@ -295,11 +285,7 @@ func TestC08ReportHomeUnauthorizedRequiresTokenFingerprint(t *testing.T) {
 	records := make(chan coreusage.Record, 1)
 	const pluginName = "auth-home-result-empty-token-c08-test"
 	coreusage.RegisterNamedPlugin(pluginName, c08HomeResultCapturePlugin{records: records})
-	t.Cleanup(
-		func() {
-			coreusage.RegisterNamedPlugin(pluginName, c08HomeResultCapturePlugin{})
-		},
-	)
+	t.Cleanup(func() { coreusage.UnregisterNamedPlugin(pluginName).Wait() })
 
 	NewManager(nil, nil, nil).ReportHomeUnauthorized(
 		context.Background(), &Auth{

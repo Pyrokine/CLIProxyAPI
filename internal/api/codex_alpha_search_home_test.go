@@ -87,7 +87,7 @@ func (e *homeSearchExecutor) Refresh(_ context.Context, current *auth.Auth) (*au
 type homeSearchUsageCapture struct{ records chan coreusage.Record }
 
 func (p homeSearchUsageCapture) HandleUsage(_ context.Context, record coreusage.Record) {
-	if p.records != nil && record.AuthID == "synthetic-search-auth" {
+	if record.AuthID == "synthetic-search-auth" {
 		p.records <- record
 	}
 }
@@ -208,7 +208,7 @@ func TestCodexAlphaSearchHomeUnauthorizedPreservesBody(t *testing.T) {
 				usage := make(chan coreusage.Record, 8)
 				const pluginName = "home-search-unauthorized-test"
 				coreusage.RegisterNamedPlugin(pluginName, homeSearchUsageCapture{records: usage})
-				t.Cleanup(func() { coreusage.RegisterNamedPlugin(pluginName, homeSearchUsageCapture{}) })
+				t.Cleanup(func() { coreusage.UnregisterNamedPlugin(pluginName).Wait() })
 
 				request := httptest.NewRequest(
 					http.MethodPost, "/v1/alpha/search",
