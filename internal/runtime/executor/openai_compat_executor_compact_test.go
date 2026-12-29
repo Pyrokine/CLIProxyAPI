@@ -210,28 +210,7 @@ func TestOpenAICompatExecutorStreamRejectsPlainJSONAfterBlankLines(t *testing.T)
 		),
 	)
 	defer server.Close()
-
-	executor := NewOpenAICompatExecutor("openai-compatibility", &config.Config{})
-	auth := &cliproxyauth.Auth{
-		Attributes: map[string]string{
-			"base_url": server.URL + "/v1",
-			"api_key":  "test",
-		},
-	}
-	result, err := executor.ExecuteStream(
-		context.Background(), auth, cliproxyexecutor.Request{
-			Model: "openrouter-model",
-			Payload: []byte(
-				`{"model":"openrouter-model","messages":[{"role":"user","content":"hi"}],"stream":true}`,
-			),
-		}, cliproxyexecutor.Options{
-			SourceFormat: sdktranslator.FromString("openai"),
-			Stream:       true,
-		},
-	)
-	if err != nil {
-		t.Fatalf("ExecuteStream error: %v", err)
-	}
+	result := openAICompatChatStream(t, server)
 
 	var gotErr error
 	for chunk := range result.Chunks {
@@ -266,7 +245,22 @@ func TestOpenAICompatExecutorStreamSkipsKeepAliveUntilDataLine(t *testing.T) {
 		),
 	)
 	defer server.Close()
+	result := openAICompatChatStream(t, server)
 
+	var got strings.Builder
+	for chunk := range result.Chunks {
+		if chunk.Err != nil {
+			t.Fatalf("unexpected stream error: %v", chunk.Err)
+		}
+		got.Write(chunk.Payload)
+	}
+	if gjson.Get(got.String(), "choices.0.delta.content").String() != "hello" {
+		t.Fatalf("stream payload = %s", got.String())
+	}
+}
+
+func openAICompatChatStream(t *testing.T, server *httptest.Server) *cliproxyexecutor.StreamResult {
+	t.Helper()
 	executor := NewOpenAICompatExecutor("openai-compatibility", &config.Config{})
 	auth := &cliproxyauth.Auth{
 		Attributes: map[string]string{
@@ -288,15 +282,5 @@ func TestOpenAICompatExecutorStreamSkipsKeepAliveUntilDataLine(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ExecuteStream error: %v", err)
 	}
-
-	var got strings.Builder
-	for chunk := range result.Chunks {
-		if chunk.Err != nil {
-			t.Fatalf("unexpected stream error: %v", chunk.Err)
-		}
-		got.Write(chunk.Payload)
-	}
-	if gjson.Get(got.String(), "choices.0.delta.content").String() != "hello" {
-		t.Fatalf("stream payload = %s", got.String())
-	}
+	return result
 }

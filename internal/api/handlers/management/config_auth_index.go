@@ -93,6 +93,7 @@ type openAICompatibilityWithAuthIndex struct {
 	APIKeyEntries         []openAICompatibilityAPIKeyWithAuthIndex `json:"api-key-entries,omitempty"`
 	Models                []config.OpenAICompatibilityModel        `json:"models,omitempty"`
 	Headers               map[string]string                        `json:"headers,omitempty"`
+	APIFormat             config.OpenAIAPIFormat                   `json:"api-format,omitempty"`
 	SupportPromptCacheKey bool                                     `json:"support-prompt-cache-key,omitempty"`
 	DisableCooling        *bool                                    `json:"disable-cooling,omitempty"`
 	RequestRetry          *int                                     `json:"request-retry,omitempty"`
@@ -327,6 +328,7 @@ func (h *Handler) openAICompatibilityWithAuthIndex() []openAICompatibilityWithAu
 			BaseURL:               entry.BaseURL,
 			Models:                entry.Models,
 			Headers:               entry.Headers,
+			APIFormat:             entry.APIFormat,
 			SupportPromptCacheKey: entry.SupportPromptCacheKey,
 			DisableCooling:        entry.DisableCooling,
 			RequestRetry:          entry.RequestRetry,

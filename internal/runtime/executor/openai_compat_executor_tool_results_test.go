@@ -277,19 +277,7 @@ func TestOpenAICompatExecutorToolResultContentByInputModalities(t *testing.T) {
 					Stream:         tt.stream,
 				}
 
-				if tt.stream {
-					result, errExecute := executor.ExecuteStream(context.Background(), auth, req, opts)
-					if errExecute != nil {
-						t.Fatalf("ExecuteStream error: %v", errExecute)
-					}
-					for chunk := range result.Chunks {
-						if chunk.Err != nil {
-							t.Fatalf("stream chunk error: %v", chunk.Err)
-						}
-					}
-				} else if _, errExecute := executor.Execute(context.Background(), auth, req, opts); errExecute != nil {
-					t.Fatalf("Execute error: %v", errExecute)
-				}
+				requireExecutorPayload(t, context.Background(), executor, auth, req, opts, opts.Stream)
 
 				toolContent := gjson.GetBytes(gotBody, "messages.1.content")
 				if toolContent.Type != gjson.String {

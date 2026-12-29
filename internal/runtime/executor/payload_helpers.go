@@ -132,6 +132,10 @@ func applyPayloadConfigWithRequestTracked(
 		return out, nil
 	}
 	candidates := payloadModelCandidates(model, requestedModel)
+	provider := strings.TrimSpace(targetExecutor)
+	matches := func(models []config.PayloadModelRule) bool {
+		return payloadModelRulesMatch(models, provider, protocol, fromProtocol, headers, out, root, candidates)
+	}
 	source := original
 	if len(source) == 0 {
 		source = payload
@@ -140,7 +144,7 @@ func applyPayloadConfigWithRequestTracked(
 	// Apply default rules: first write wins per field across all matching rules.
 	for i := range rules.Default {
 		rule := &rules.Default[i]
-		if !payloadModelRulesMatch(rule.Models, protocol, fromProtocol, headers, out, root, candidates) {
+		if !matches(rule.Models) {
 			continue
 		}
 		for path, value := range rule.Params {
@@ -168,7 +172,7 @@ func applyPayloadConfigWithRequestTracked(
 	// Apply default raw rules: first write wins per field across all matching rules.
 	for i := range rules.DefaultRaw {
 		rule := &rules.DefaultRaw[i]
-		if !payloadModelRulesMatch(rule.Models, protocol, fromProtocol, headers, out, root, candidates) {
+		if !matches(rule.Models) {
 			continue
 		}
 		for path, value := range rule.Params {
@@ -200,7 +204,7 @@ func applyPayloadConfigWithRequestTracked(
 	// Apply override rules: last write wins per field across all matching rules.
 	for i := range rules.Override {
 		rule := &rules.Override[i]
-		if !payloadModelRulesMatch(rule.Models, protocol, fromProtocol, headers, out, root, candidates) {
+		if !matches(rule.Models) {
 			continue
 		}
 		for path, value := range rule.Params {
@@ -220,7 +224,7 @@ func applyPayloadConfigWithRequestTracked(
 	// Apply override raw rules: last write wins per field across all matching rules.
 	for i := range rules.OverrideRaw {
 		rule := &rules.OverrideRaw[i]
-		if !payloadModelRulesMatch(rule.Models, protocol, fromProtocol, headers, out, root, candidates) {
+		if !matches(rule.Models) {
 			continue
 		}
 		for path, value := range rule.Params {
@@ -243,14 +247,14 @@ func applyPayloadConfigWithRequestTracked(
 	}
 	for i := range rules.Replace {
 		rule := &rules.Replace[i]
-		if payloadModelRulesMatch(rule.Models, protocol, fromProtocol, headers, out, root, candidates) {
+		if matches(rule.Models) {
 			out = replacePayloadText(out, protocol, root, rule, i, markTouched)
 		}
 	}
 	// Apply filter rules: remove matching paths from payload.
 	for i := range rules.Filter {
 		rule := &rules.Filter[i]
-		if !payloadModelRulesMatch(rule.Models, protocol, fromProtocol, headers, out, root, candidates) {
+		if !matches(rule.Models) {
 			continue
 		}
 		for _, path := range rule.Params {
@@ -323,7 +327,7 @@ func shouldStripImageGeneration(mode config.DisableImageGenerationMode, requestP
 
 func payloadModelRulesMatch(
 	rules []config.PayloadModelRule,
-	protocol, fromProtocol string,
+	provider, protocol, fromProtocol string,
 	headers http.Header,
 	payload []byte,
 	root string,
@@ -336,6 +340,10 @@ func payloadModelRulesMatch(
 		for _, entry := range rules {
 			name := strings.TrimSpace(entry.Name)
 			if name == "" {
+				continue
+			}
+			if target := strings.TrimSpace(entry.Provider); target != "" && !strings.EqualFold(target, provider) &&
+				!strings.EqualFold(util.OpenAICompatibleProviderKey(target), provider) {
 				continue
 			}
 			if ep := strings.TrimSpace(entry.Protocol); ep != "" && protocol != "" && !strings.EqualFold(ep, protocol) {

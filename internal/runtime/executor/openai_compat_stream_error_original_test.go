@@ -29,43 +29,12 @@ func TestOpenAICompatExecutorResponsesStreamFailsOnEOFWithoutDone(t *testing.T) 
 		),
 	)
 	defer server.Close()
-
-	executor := NewOpenAICompatExecutor("openai-compatibility", &config.Config{})
-	auth := &cliproxyauth.Auth{
-		Attributes: map[string]string{
-			"base_url": server.URL + "/v1",
-			"api_key":  "test",
-		},
+	streamed, streamErr := readOpenAICompatResponsesStream(t, server)
+	if !strings.Contains(streamed, "response.output_text.delta") {
+		t.Fatalf("stream did not forward partial assistant output: %q", streamed)
 	}
-	request := []byte(`{"model":"deepseek-v4-flash","input":"hi","stream":true}`)
-	result, err := executor.ExecuteStream(
-		context.Background(), auth, cliproxyexecutor.Request{
-			Model:   "deepseek-v4-flash",
-			Payload: request,
-		}, cliproxyexecutor.Options{
-			SourceFormat:    sdktranslator.FormatOpenAIResponse,
-			ResponseFormat:  sdktranslator.FormatOpenAIResponse,
-			OriginalRequest: request,
-			Stream:          true,
-		},
-	)
-	if err != nil {
-		t.Fatalf("ExecuteStream error: %v", err)
-	}
-
-	var streamed strings.Builder
-	var streamErr error
-	for chunk := range result.Chunks {
-		streamed.Write(chunk.Payload)
-		if chunk.Err != nil {
-			streamErr = chunk.Err
-		}
-	}
-	if !strings.Contains(streamed.String(), "response.output_text.delta") {
-		t.Fatalf("stream did not forward partial assistant output: %q", streamed.String())
-	}
-	if strings.Contains(streamed.String(), "response.completed") {
-		t.Fatalf("clean EOF without [DONE] was finalized as response.completed: %q", streamed.String())
+	if strings.Contains(streamed, "response.completed") {
+		t.Fatalf("clean EOF without [DONE] was finalized as response.completed: %q", streamed)
 	}
 	if streamErr == nil {
 		t.Fatal("clean EOF without [DONE] did not produce a terminal stream error")
@@ -109,40 +78,9 @@ func TestOpenAICompatExecutorResponsesStreamPreservesUpstreamDataError(t *testin
 					),
 				)
 				defer server.Close()
-
-				executor := NewOpenAICompatExecutor("openai-compatibility", &config.Config{})
-				auth := &cliproxyauth.Auth{
-					Attributes: map[string]string{
-						"base_url": server.URL + "/v1",
-						"api_key":  "test",
-					},
-				}
-				request := []byte(`{"model":"deepseek-v4-flash","input":"hi","stream":true}`)
-				result, err := executor.ExecuteStream(
-					context.Background(), auth, cliproxyexecutor.Request{
-						Model:   "deepseek-v4-flash",
-						Payload: request,
-					}, cliproxyexecutor.Options{
-						SourceFormat:    sdktranslator.FormatOpenAIResponse,
-						ResponseFormat:  sdktranslator.FormatOpenAIResponse,
-						OriginalRequest: request,
-						Stream:          true,
-					},
-				)
-				if err != nil {
-					t.Fatalf("ExecuteStream error: %v", err)
-				}
-
-				var streamed strings.Builder
-				var streamErr error
-				for chunk := range result.Chunks {
-					streamed.Write(chunk.Payload)
-					if chunk.Err != nil {
-						streamErr = chunk.Err
-					}
-				}
-				if strings.Contains(streamed.String(), "response.completed") {
-					t.Fatalf("upstream data error was finalized as response.completed: %q", streamed.String())
+				streamed, streamErr := readOpenAICompatResponsesStream(t, server)
+				if strings.Contains(streamed, "response.completed") {
+					t.Fatalf("upstream data error was finalized as response.completed: %q", streamed)
 				}
 				if streamErr == nil || !strings.Contains(streamErr.Error(), "upstream failed") {
 					t.Fatalf("terminal stream error = %v, want original upstream failure", streamErr)
@@ -170,40 +108,9 @@ func TestOpenAICompatExecutorResponsesStreamPreservesNamedErrorEvent(t *testing.
 		),
 	)
 	defer server.Close()
-
-	executor := NewOpenAICompatExecutor("openai-compatibility", &config.Config{})
-	auth := &cliproxyauth.Auth{
-		Attributes: map[string]string{
-			"base_url": server.URL + "/v1",
-			"api_key":  "test",
-		},
-	}
-	request := []byte(`{"model":"deepseek-v4-flash","input":"hi","stream":true}`)
-	result, err := executor.ExecuteStream(
-		context.Background(), auth, cliproxyexecutor.Request{
-			Model:   "deepseek-v4-flash",
-			Payload: request,
-		}, cliproxyexecutor.Options{
-			SourceFormat:    sdktranslator.FormatOpenAIResponse,
-			ResponseFormat:  sdktranslator.FormatOpenAIResponse,
-			OriginalRequest: request,
-			Stream:          true,
-		},
-	)
-	if err != nil {
-		t.Fatalf("ExecuteStream error: %v", err)
-	}
-
-	var streamed strings.Builder
-	var streamErr error
-	for chunk := range result.Chunks {
-		streamed.Write(chunk.Payload)
-		if chunk.Err != nil {
-			streamErr = chunk.Err
-		}
-	}
-	if strings.Contains(streamed.String(), "response.completed") {
-		t.Fatalf("named upstream error event was finalized as response.completed: %q", streamed.String())
+	streamed, streamErr := readOpenAICompatResponsesStream(t, server)
+	if strings.Contains(streamed, "response.completed") {
+		t.Fatalf("named upstream error event was finalized as response.completed: %q", streamed)
 	}
 	if streamErr == nil || !strings.Contains(streamErr.Error(), "upstream failed") {
 		t.Fatalf("terminal stream error = %v, want named upstream failure", streamErr)
@@ -283,37 +190,9 @@ func TestOpenAICompatExecutorResponsesStreamHandlesAdditionalErrorShapes(t *test
 					),
 				)
 				defer server.Close()
-
-				executor := NewOpenAICompatExecutor("openai-compatibility", &config.Config{})
-				auth := &cliproxyauth.Auth{
-					Attributes: map[string]string{
-						"base_url": server.URL + "/v1", "api_key": "test",
-					},
-				}
-				request := []byte(`{"model":"deepseek-v4-flash","input":"hi","stream":true}`)
-				result, err := executor.ExecuteStream(
-					context.Background(),
-					auth,
-					cliproxyexecutor.Request{Model: "deepseek-v4-flash", Payload: request},
-					cliproxyexecutor.Options{
-						SourceFormat:   sdktranslator.FormatOpenAIResponse,
-						ResponseFormat: sdktranslator.FormatOpenAIResponse, OriginalRequest: request, Stream: true,
-					},
-				)
-				if err != nil {
-					t.Fatalf("ExecuteStream error: %v", err)
-				}
-
-				var streamed strings.Builder
-				var streamErr error
-				for chunk := range result.Chunks {
-					streamed.Write(chunk.Payload)
-					if chunk.Err != nil {
-						streamErr = chunk.Err
-					}
-				}
-				if strings.Contains(streamed.String(), "response.completed") {
-					t.Fatalf("upstream error was finalized as response.completed: %q", streamed.String())
+				streamed, streamErr := readOpenAICompatResponsesStream(t, server)
+				if strings.Contains(streamed, "response.completed") {
+					t.Fatalf("upstream error was finalized as response.completed: %q", streamed)
 				}
 				if streamErr == nil || !strings.Contains(streamErr.Error(), tc.wantErr) {
 					t.Fatalf("terminal stream error = %v, want %q", streamErr, tc.wantErr)
@@ -405,4 +284,40 @@ func TestOpenAICompatExecutorStreamDropsChunksAfterDone(t *testing.T) {
 	if gjson.Get(payloads[1], "choices.0.finish_reason").String() != "stop" {
 		t.Fatalf("second chunk = %s", payloads[1])
 	}
+}
+
+func readOpenAICompatResponsesStream(t *testing.T, server *httptest.Server) (string, error) {
+	t.Helper()
+	executor := NewOpenAICompatExecutor("openai-compatibility", &config.Config{})
+	auth := &cliproxyauth.Auth{
+		Attributes: map[string]string{
+			"base_url": server.URL + "/v1",
+			"api_key":  "test",
+		},
+	}
+	request := []byte(`{"model":"deepseek-v4-flash","input":"hi","stream":true}`)
+	result, err := executor.ExecuteStream(
+		context.Background(), auth, cliproxyexecutor.Request{
+			Model:   "deepseek-v4-flash",
+			Payload: request,
+		}, cliproxyexecutor.Options{
+			SourceFormat:    sdktranslator.FormatOpenAIResponse,
+			ResponseFormat:  sdktranslator.FormatOpenAIResponse,
+			OriginalRequest: request,
+			Stream:          true,
+		},
+	)
+	if err != nil {
+		t.Fatalf("ExecuteStream error: %v", err)
+	}
+
+	var streamed strings.Builder
+	var streamErr error
+	for chunk := range result.Chunks {
+		streamed.Write(chunk.Payload)
+		if chunk.Err != nil {
+			streamErr = chunk.Err
+		}
+	}
+	return streamed.String(), streamErr
 }

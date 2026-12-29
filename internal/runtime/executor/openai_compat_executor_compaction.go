@@ -45,11 +45,11 @@ func (e *OpenAICompatExecutor) prepareCompaction(
 	req *cliproxyexecutor.Request,
 	opts *cliproxyexecutor.Options,
 	baseModel string,
+	native bool,
 ) (*openAICompatCompaction, error) {
 	if opts.SourceFormat != sdktranslator.FormatOpenAIResponse {
 		return nil, nil
 	}
-	native := opts.Alt == "responses/compact"
 	summary := openAICompatCompactionTrigger(*req, *opts)
 	var foundCapsule, foreignOnChat bool
 	for _, payload := range [][]byte{req.Payload, opts.OriginalRequest} {

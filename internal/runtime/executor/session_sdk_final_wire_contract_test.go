@@ -220,20 +220,7 @@ func TestResponsesReasoningHistoryReachesFinalOpenAICompatWire(t *testing.T) {
 						Stream: stream,
 					}
 					implementation := NewOpenAICompatExecutor("openai", cfg)
-					var err error
-					if stream {
-						var result *core.StreamResult
-						result, err = implementation.ExecuteStream(ctx, credential, request, opts)
-						if err == nil {
-							for chunk := range result.Chunks {
-								if chunk.Err != nil {
-									err = chunk.Err
-								}
-							}
-						}
-					} else {
-						_, err = implementation.Execute(ctx, credential, request, opts)
-					}
+					err := drainExecutorRequest(ctx, implementation, credential, request, opts, stream)
 					if err != nil || calls != 1 || !bytes.Equal(payload, original) || len(
 						gjson.GetBytes(
 							wire, "messages",

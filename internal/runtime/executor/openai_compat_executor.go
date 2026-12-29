@@ -120,17 +120,12 @@ func (e *OpenAICompatExecutor) Execute(
 	if opts.Stream {
 		reporter.markStream()
 	}
-	compaction, err := e.prepareCompaction(ctx, auth, &req, &opts, baseModel)
+	to, endpoint := e.textEndpoint(auth, req, opts, baseModel)
+	compaction, err := e.prepareCompaction(ctx, auth, &req, &opts, baseModel, to == sdktranslator.FormatOpenAIResponse)
 	if err != nil {
 		return resp, err
 	}
 
-	to := sdktranslator.FormatOpenAI
-	endpoint := "/chat/completions"
-	if opts.Alt == "responses/compact" {
-		to = sdktranslator.FromString("openai-response")
-		endpoint = "/responses/compact"
-	}
 	clineNonstream := endpoint == "/chat/completions" && isClineCompatEndpoint(baseURL)
 	translated, finalModel, err := e.prepareOpenAICompatPayload(
 		ctx, auth, &req, opts, to, baseModel, compaction, false, clineNonstream,
@@ -199,6 +194,9 @@ func (e *OpenAICompatExecutor) Execute(
 		body, err = e.readResponseBody(ctx, httpResp)
 		if err == nil {
 			err = openAICompatJSONError(body, httpResp.Header)
+			if err == nil && endpoint == "/responses" {
+				err = openAICompatResponsesStatus(body)
+			}
 			if err != nil {
 				recordAPIResponseError(ctx, e.cfg, err)
 			}
@@ -214,8 +212,18 @@ func (e *OpenAICompatExecutor) Execute(
 	reporter.observeResponseModel(body)
 	// 将响应转换为调用方指定的格式
 	var param any
+	downstream := cliproxyexecutor.ResponseFormatOrSource(opts)
+	responseBody := body
+	if endpoint == "/responses" && !isResponsesWireFormat(downstream) {
+		kind := "response.completed"
+		if gjson.GetBytes(body, "status").String() == "incomplete" {
+			kind = "response.incomplete"
+		}
+		responseBody = append(append([]byte(`{"type":"`+kind+`","response":`), body...), '}')
+		to = sdktranslator.FormatCodex
+	}
 	out := sdktranslator.TranslateNonStream(
-		ctx, to, cliproxyexecutor.ResponseFormatOrSource(opts), req.Model, opts.OriginalRequest, translated, body,
+		ctx, to, downstream, req.Model, opts.OriginalRequest, translated, responseBody,
 		&param,
 	)
 	if errTranslate := sdktranslator.ResponseTranslationError(&param); errTranslate != nil || len(out) == 0 {
@@ -232,7 +240,11 @@ func (e *OpenAICompatExecutor) Execute(
 	}
 	localSummary := compaction != nil && compaction.summary
 	if localSummary {
-		out, err = compaction.buildResponse(out, body)
+		if endpoint == "/responses" {
+			out, err = compaction.buildResponsesSummary(out)
+		} else {
+			out, err = compaction.buildResponse(out, body)
+		}
 		if err != nil {
 			err = openAICompatResponseFailure(
 				statusErr{code: http.StatusBadGateway, msg: err.Error()}, cliproxyexecutor.ExecutionOutcomeFailed,
@@ -244,7 +256,7 @@ func (e *OpenAICompatExecutor) Execute(
 	}
 	reporter.publish(ctx, parseOpenAIUsage(body))
 	responseHeaders := httpResp.Header.Clone()
-	if clineNonstream || localSummary {
+	if clineNonstream || localSummary || endpoint == "/responses" {
 		if responseHeaders == nil {
 			responseHeaders = make(http.Header)
 		}
@@ -403,12 +415,18 @@ func (e *OpenAICompatExecutor) ExecuteStream(
 		err = statusErr{code: http.StatusUnauthorized, msg: "missing provider baseURL"}
 		return nil, err
 	}
-	compaction, err := e.prepareCompaction(ctx, auth, &req, &opts, baseModel)
+	to, endpoint := e.textEndpoint(auth, req, opts, baseModel)
+	if endpoint == "/responses/compact" {
+		if opts.SourceFormat != sdktranslator.FormatOpenAI {
+			return nil, openAICompatCompactionRequestError("streaming not supported for /responses/compact")
+		}
+		// SDK 传入的 Chat 流仍走原协议，压缩标记仅禁止注入缓存键
+		to, endpoint = sdktranslator.FormatOpenAI, "/chat/completions"
+	}
+	compaction, err := e.prepareCompaction(ctx, auth, &req, &opts, baseModel, to == sdktranslator.FormatOpenAIResponse)
 	if err != nil {
 		return nil, err
 	}
-
-	to := sdktranslator.FormatOpenAI
 	translated, _, err := e.prepareOpenAICompatPayload(ctx, auth, &req, opts, to, baseModel, compaction, true, false)
 	if err != nil {
 		return nil, err
@@ -416,7 +434,7 @@ func (e *OpenAICompatExecutor) ExecuteStream(
 
 	reporter.setTranslatedReasoningEffort(translated, to.String())
 
-	url := strings.TrimSuffix(baseURL, "/") + "/chat/completions"
+	url := strings.TrimSuffix(baseURL, "/") + endpoint
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(translated))
 	if err != nil {
 		return nil, err
@@ -449,7 +467,11 @@ func (e *OpenAICompatExecutor) ExecuteStream(
 		return nil, e.readHTTPError(ctx, httpResp)
 	}
 	out := make(chan cliproxyexecutor.StreamChunk)
-	go forwardOpenAIChatStream(ctx, e.cfg, httpResp, out, req, opts, translated, reporter, false)
+	if to == sdktranslator.FormatOpenAIResponse {
+		go e.forwardResponsesStream(ctx, httpResp, out, req, opts, translated, reporter)
+	} else {
+		go forwardOpenAIChatStream(ctx, e.cfg, httpResp, out, req, opts, translated, reporter, false)
+	}
 	return &cliproxyexecutor.StreamResult{Headers: httpResp.Header.Clone(), Chunks: out}, nil
 }
 
@@ -476,21 +498,56 @@ func (e *OpenAICompatExecutor) prepareOpenAICompatPayload(
 		originalPayload = helps.NormalizeClaudeToolResultsTextOnly(originalPayload)
 		translatedPayload = helps.NormalizeClaudeToolResultsTextOnly(translatedPayload)
 	}
+	native := to == sdktranslator.FormatOpenAIResponse && opts.Alt != "responses/compact"
+	translationTarget := to
+	if native {
+		if !isResponsesWireFormat(from) {
+			translationTarget = sdktranslator.FormatCodex
+			if !sdktranslator.HasRequestTransformer(from, translationTarget) {
+				return nil, "", openAICompatCompactionRequestError("unsupported request format for Responses")
+			}
+		}
+		downstream := cliproxyexecutor.ResponseFormatOrSource(opts)
+		canTranslate := sdktranslator.HasNonStreamResponseTransformer
+		if stream {
+			canTranslate = sdktranslator.HasStreamResponseTransformer
+		}
+		if !isResponsesWireFormat(downstream) && !canTranslate(downstream, sdktranslator.FormatCodex) {
+			return nil, "", openAICompatCompactionRequestError("unsupported response format for Responses")
+		}
+	}
 	originalTranslated, translated, err := helps.TranslateRequestPairWithAPIKeyModelCompatibilityChecked(
-		ctx, opts.Headers, e.cfg, from, to, baseModel, originalPayload, translatedPayload,
+		ctx, opts.Headers, e.cfg, from, translationTarget, baseModel, originalPayload, translatedPayload,
 		stream || opts.Stream, isCompat, req,
 	)
 	if err != nil {
 		return nil, "", err
 	}
-	if stream {
+	if native {
+		translated, err = prepareOpenAIResponsesBody(translated, translatedPayload, from, baseModel, stream)
+		if err != nil {
+			return nil, "", err
+		}
+		if !isResponsesWireFormat(from) {
+			if bytes.Equal(originalPayload, translatedPayload) {
+				originalTranslated = bytes.Clone(translated)
+			} else if len(originalTranslated) > 0 {
+				originalTranslated, err = prepareOpenAIResponsesBody(
+					originalTranslated, originalPayload, from, baseModel, stream,
+				)
+				if err != nil {
+					return nil, "", err
+				}
+			}
+		}
+	} else if stream {
 		// Request usage by default; explicit payload rules retain final control.
 		translated = helps.SetBoolIfDifferent(translated, "stream_options.include_usage", true)
 	}
 	if normalizeToolResults {
 		translated = helps.NormalizeOpenAIToolResultsTextOnly(translated)
 	}
-	if stream || opts.Alt != "responses/compact" {
+	if to == sdktranslator.FormatOpenAI {
 		translated, err = helps.NormalizeOpenAIMaxTokens(
 			translated,
 			helps.ShouldUseMaxCompletionTokensForModel(e.resolveCompatConfig(auth, *req), baseModel, requestedModel),
@@ -525,6 +582,12 @@ func (e *OpenAICompatExecutor) prepareOpenAICompatPayload(
 	translated, err = compaction.finalizeRequest(translated, clineNonstream)
 	if err != nil {
 		return nil, "", err
+	}
+	if native {
+		translated = sanitizeOpenAIResponsesReasoningEncryptedContent(
+			ctx, "openai-compatible responses", translated, isCompat && strings.EqualFold(finalModel, baseModel),
+		)
+		translated = helps.SetBoolIfDifferent(translated, "stream", stream)
 	}
 	if opts.Alt != "responses/compact" && !touched["prompt_cache_key"] {
 		translated = e.applyPromptCacheKey(auth, from, finalModel, *req, opts, translated, ctx)
@@ -673,44 +736,18 @@ func (e *OpenAICompatExecutor) CountTokens(
 ) (cliproxyexecutor.Response, error) {
 	baseModel := thinking.ParseSuffix(req.Model).ModelName
 	opts.OriginalRequest = originalRequestPayload(req, opts)
-	compaction, err := e.prepareCompaction(ctx, auth, &req, &opts, baseModel)
+	to, endpoint := e.textEndpoint(auth, req, opts, baseModel)
+	compaction, err := e.prepareCompaction(ctx, auth, &req, &opts, baseModel, to == sdktranslator.FormatOpenAIResponse)
 	if err != nil {
 		return cliproxyexecutor.Response{}, err
 	}
 
-	from := opts.SourceFormat
-	to := sdktranslator.FormatOpenAI
-	originalPayloadSource := opts.OriginalRequest
-	originalTranslated, translated, err := helps.TranslateRequestPairWithAPIKeyModelCompatibilityChecked(
-		ctx, opts.Headers, e.cfg, from, to, baseModel, originalPayloadSource, req.Payload, false,
-		helps.APIKeyModelIsCompat(req), &req,
-	)
-	if err != nil {
-		return cliproxyexecutor.Response{}, err
+	if endpoint == "/responses/compact" {
+		to = sdktranslator.FormatOpenAI
 	}
-
-	translated, err = helps.ApplyThinkingWithSourcePayload(
-		translated, req.Payload, originalPayloadSource, req.Model, from.String(), to.String(), e.Identifier(), req,
+	translated, modelForCounting, err := e.prepareOpenAICompatPayload(
+		ctx, auth, &req, opts, to, baseModel, compaction, false, false,
 	)
-	if err != nil {
-		return cliproxyexecutor.Response{}, err
-	}
-
-	claudeToolReasoning := openAICompatClaudeToolReasoningPaths(translated, from, to, helps.APIKeyModelIsCompat(req))
-	translated, touched := applyPayloadConfigWithRequestTracked(
-		e.cfg, baseModel, to.String(), from.String(), "", translated, originalTranslated,
-		payloadRequestedModel(opts, req.Model), payloadRequestPath(opts), opts.Headers, e.Identifier(),
-		claudeToolReasoning...,
-	)
-
-	modelForCounting := gjson.GetBytes(translated, "model").String()
-	translated = fillOpenAICompatClaudeToolReasoning(
-		translated, claudeToolReasoning, touched, baseModel, modelForCounting,
-	)
-	if err := bindFinalModelContext(&req, auth, opts, modelForCounting); err != nil {
-		return cliproxyexecutor.Response{}, err
-	}
-	translated, err = compaction.finalizeRequest(translated, false)
 	if err != nil {
 		return cliproxyexecutor.Response{}, err
 	}
@@ -719,7 +756,12 @@ func (e *OpenAICompatExecutor) CountTokens(
 		return cliproxyexecutor.Response{}, fmt.Errorf("openai compat executor: tokenizer init failed: %w", err)
 	}
 
-	count, err := countOpenAIChatTokens(enc, translated)
+	countTokens := countOpenAIChatTokens
+	if to == sdktranslator.FormatOpenAIResponse {
+		countTokens = countCodexInputTokens
+		to = sdktranslator.FormatCodex
+	}
+	count, err := countTokens(enc, translated)
 	if err != nil {
 		return cliproxyexecutor.Response{}, fmt.Errorf("openai compat executor: token counting failed: %w", err)
 	}
@@ -990,6 +1032,7 @@ func (e *OpenAICompatExecutor) resolveCompatConfig(
 	}
 	if e.cfg.Home.Enabled {
 		var options struct {
+			APIFormat             config.OpenAIAPIFormat            `json:"api-format"`
 			SupportPromptCacheKey bool                              `json:"support-prompt-cache-key"`
 			Models                []config.OpenAICompatibilityModel `json:"models"`
 		}
@@ -1014,6 +1057,7 @@ func (e *OpenAICompatExecutor) resolveCompatConfig(
 		}
 		return &config.OpenAICompatibility{
 			Name:                  auth.Attributes["compat_name"],
+			APIFormat:             options.APIFormat,
 			SupportPromptCacheKey: options.SupportPromptCacheKey,
 			Models:                options.Models,
 		}
@@ -1042,13 +1086,17 @@ func (e *OpenAICompatExecutor) resolveCompatConfig(
 	if value := strings.TrimSpace(auth.Provider); value != "" {
 		candidates = append(candidates, value)
 	}
+	if len(candidates) == 0 && e.Identifier() != "" {
+		candidates = append(candidates, strings.TrimSpace(e.Identifier()))
+	}
 	for i := range e.cfg.OpenAICompatibility {
 		compat := &e.cfg.OpenAICompatibility[i]
 		if compat.Disabled {
 			continue
 		}
 		for _, candidate := range candidates {
-			if strings.EqualFold(strings.TrimSpace(compat.Name), candidate) {
+			if strings.EqualFold(strings.TrimSpace(compat.Name), candidate) ||
+				strings.EqualFold(util.OpenAICompatibleProviderKey(compat.Name), candidate) {
 				return compat
 			}
 		}

@@ -66,6 +66,7 @@ type VertexCompatKey = internalconfig.VertexCompatKey
 
 //goland:noinspection GoUnnecessarilyExportedIdentifiers
 type VertexCompatModel = internalconfig.VertexCompatModel
+type OpenAIAPIFormat = internalconfig.OpenAIAPIFormat
 type OpenAICompatibility = internalconfig.OpenAICompatibility
 type OpenAICompatibilityAPIKey = internalconfig.OpenAICompatibilityAPIKey
 type OpenAICompatibilityModel = internalconfig.OpenAICompatibilityModel

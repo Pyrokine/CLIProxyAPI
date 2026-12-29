@@ -804,6 +804,8 @@ type PayloadRule struct {
 type PayloadModelRule struct {
 	// Name is the model name or wildcard pattern (e.g., "gpt-*", "*-5", "gemini-*-pro").
 	Name string `yaml:"name" json:"name"`
+	// Provider restricts this rule to the selected upstream, including named compatible channels.
+	Provider string `yaml:"provider,omitempty" json:"provider,omitempty"`
 	// Protocol restricts the rule to a specific translator format (e.g., "gemini", "responses").
 	Protocol string `yaml:"protocol" json:"protocol"`
 	// Headers restricts the rule to requests whose headers match all configured wildcard patterns.
@@ -1212,6 +1214,20 @@ func (m GeminiModel) GetThinking() *registry.ThinkingSupport {
 	return m.Thinking
 }
 
+// OpenAIAPIFormat selects the text endpoint. An unset model inherits its channel, which defaults to Chat.
+type OpenAIAPIFormat string
+
+func (f *OpenAIAPIFormat) UnmarshalText(text []byte) error {
+	value := strings.ToLower(strings.TrimSpace(string(text)))
+	switch value {
+	case "", "chat", "responses":
+		*f = OpenAIAPIFormat(value)
+		return nil
+	default:
+		return errors.New("api-format must be chat or responses")
+	}
+}
+
 // OpenAICompatibility represents the configuration for OpenAI API compatibility
 // with external providers, allowing model aliases to be routed through OpenAI API format.
 //
@@ -1232,6 +1248,8 @@ type OpenAICompatibility struct {
 
 	// BaseURL is the base URL for the external OpenAI-compatible API endpoint.
 	BaseURL string `yaml:"base-url" json:"base-url"`
+
+	APIFormat OpenAIAPIFormat `yaml:"api-format,omitempty" json:"api-format,omitempty"`
 
 	// APIKeyEntries defines API keys with optional per-key proxy configuration.
 	APIKeyEntries []OpenAICompatibilityAPIKey `yaml:"api-key-entries,omitempty" json:"api-key-entries,omitempty"`
@@ -1290,6 +1308,8 @@ type OpenAICompatibilityModel struct {
 
 	// MaxContextLength overrides the context window advertised to Codex clients.
 	MaxContextLength int `yaml:"max-context-length,omitempty" json:"max-context-length,omitempty"`
+
+	APIFormat OpenAIAPIFormat `yaml:"api-format,omitempty" json:"api-format,omitempty"`
 
 	// UseMaxCompletionTokens selects max_completion_tokens for this upstream model.
 	UseMaxCompletionTokens bool `yaml:"use-max-completion-tokens" json:"use-max-completion-tokens,omitempty"`

@@ -133,6 +133,9 @@ func describeOpenAICompatibilityUpdate(oldEntry, newEntry config.OpenAICompatibi
 	if oldEntry.Disabled != newEntry.Disabled {
 		details = append(details, fmt.Sprintf("disabled %t -> %t", oldEntry.Disabled, newEntry.Disabled))
 	}
+	if oldEntry.APIFormat != newEntry.APIFormat {
+		details = append(details, fmt.Sprintf("api-format %q -> %q", oldEntry.APIFormat, newEntry.APIFormat))
+	}
 	if oldEntry.SupportPromptCacheKey != newEntry.SupportPromptCacheKey {
 		details = append(
 			details,

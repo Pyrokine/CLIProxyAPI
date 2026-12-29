@@ -643,6 +643,7 @@ streaming:
 #   - name: "openrouter" # The name of the provider; it will be used in the user agent and other places.
 #     prefix: "test" # optional: require calls like "test/kimi-k2" to target this provider's credentials
 #     base-url: "https://openrouter.ai/api/v1" # The base URL of the provider.
+#     api-format: "chat" # Use "responses" for native Responses. Each model can override this setting.
 #     support-prompt-cache-key: false # Derive prompt_cache_key for requests with session identity when true.
 #     disabled: false # When true, exclude this provider from routing.
 #     priority: 0
@@ -820,6 +821,7 @@ streaming:
 #           # restricts the rule to a specific protocol,
 #           # options: `openai`, `gemini`, `claude`, `codex`, `antigravity`
 #           protocol: "gemini"
+#           provider: "gemini" # Optional: match the selected provider or named compatibility channel.
 #           from-protocol: "responses" # 仅匹配该源协议
 #           headers: # 所有请求头都必须匹配，支持 * 通配符
 #             X-Client-Tier: "tenant-*-region-*"

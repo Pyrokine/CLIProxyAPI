@@ -258,21 +258,7 @@ func TestOpenAICompatImagesPayloadRules(t *testing.T) {
 								},
 								Metadata: map[string]any{cliproxyexecutor.RequestPathMetadataKey: endpoint},
 							}
-							if stream {
-								result, err := exec.ExecuteStream(ctx, auth, req, opts)
-								if err != nil {
-									t.Fatal(err)
-								}
-								for chunk := range result.Chunks {
-									if chunk.Err != nil {
-										t.Fatal(chunk.Err)
-									}
-								}
-							} else {
-								if _, err := exec.Execute(ctx, auth, req, opts); err != nil {
-									t.Fatal(err)
-								}
-							}
+							requireExecutorPayload(t, ctx, exec, auth, req, opts, stream)
 							if calls != 1 {
 								t.Fatalf("dispatches = %d, want 1", calls)
 							}
@@ -486,19 +472,7 @@ func TestOpenAICompatPayloadRulesRemainFinalForThinking(t *testing.T) {
 					before := bytes.Clone(payload)
 					req := cliproxyexecutor.Request{Model: "external-model(high)", Payload: payload}
 					opts := cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatOpenAI, Stream: stream}
-					if stream {
-						result, err := executor.ExecuteStream(ctx, auth, req, opts)
-						if err != nil {
-							t.Fatal(err)
-						}
-						for chunk := range result.Chunks {
-							if chunk.Err != nil {
-								t.Fatal(chunk.Err)
-							}
-						}
-					} else if _, err := executor.Execute(ctx, auth, req, opts); err != nil {
-						t.Fatal(err)
-					}
+					requireExecutorPayload(t, ctx, executor, auth, req, opts, stream)
 					if calls != 1 {
 						t.Fatalf("dispatches=%d, want one", calls)
 					}
@@ -667,19 +641,7 @@ func TestOpenAICompatFinalPayloadUsesSourceAndHeaderGates(t *testing.T) {
 							`{"model":"external-model","messages":[{"role":"user","content":"hi"}]}`,
 						),
 					}
-					if stream {
-						result, err := executor.ExecuteStream(ctx, auth, req, opts)
-						if err != nil {
-							t.Fatal(err)
-						}
-						for chunk := range result.Chunks {
-							if chunk.Err != nil {
-								t.Fatal(chunk.Err)
-							}
-						}
-					} else if _, err := executor.Execute(ctx, auth, req, opts); err != nil {
-						t.Fatal(err)
-					}
+					requireExecutorPayload(t, ctx, executor, auth, req, opts, stream)
 					if got := gjson.GetBytes(body, "configured_marker").Bool(); got != enabled {
 						t.Errorf("configured marker=%t, want %t for source/header gate", got, enabled)
 					}

@@ -501,17 +501,7 @@ func TestOpenAICompatExecutorFinalServiceTierAndModel(t *testing.T) {
 						),
 					}
 					opts := cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatOpenAI, Stream: stream}
-					if stream {
-						res, err := exec.ExecuteStream(ctx, auth, req, opts)
-						if err != nil {
-							t.Fatal(err)
-						}
-						if _, err = collectOpenAICompatFusionStream(t, res); err != nil {
-							t.Fatal(err)
-						}
-					} else if _, err := exec.Execute(ctx, auth, req, opts); err != nil {
-						t.Fatal(err)
-					}
+					requireOpenAICompatFusionRequest(t, ctx, exec, auth, req, opts)
 					if model, tier := gjson.GetBytes(sent, "model").String(), gjson.GetBytes(
 						sent, "service_tier",
 					); model != "sent-model" || tier.String() != wantSent || tier.Exists() != !filter {
@@ -692,17 +682,7 @@ func TestOpenAICompatExecutorFinalClaudeToolReasoning(t *testing.T) {
 						Stream: stream,
 					}
 					exec := NewOpenAICompatExecutor("compat", cfg)
-					if stream {
-						result, err := exec.ExecuteStream(ctx, auth, req, opts)
-						if err != nil {
-							t.Fatal(err)
-						}
-						if _, err = collectOpenAICompatFusionStream(t, result); err != nil {
-							t.Fatal(err)
-						}
-					} else if _, err := exec.Execute(ctx, auth, req, opts); err != nil {
-						t.Fatal(err)
-					}
+					requireOpenAICompatFusionRequest(t, ctx, exec, auth, req, opts)
 					reason, effort := gjson.GetBytes(sent, reasonPath), gjson.GetBytes(
 						sent, "reasoning_effort",
 					).String()
@@ -976,5 +956,23 @@ func TestOpenAICompatExecutorResponsesRolesAndAttachments(t *testing.T) {
 		if err := execute(invalid); err == nil || sent != nil {
 			t.Fatalf("stream=%t rejected attachment reached provider: %s; %v", stream, sent, err)
 		}
+	}
+}
+
+func requireOpenAICompatFusionRequest(
+	t *testing.T, ctx context.Context, exec *OpenAICompatExecutor, auth *cliproxyauth.Auth,
+	req cliproxyexecutor.Request, opts cliproxyexecutor.Options,
+) {
+	t.Helper()
+	if opts.Stream {
+		res, err := exec.ExecuteStream(ctx, auth, req, opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err = collectOpenAICompatFusionStream(t, res); err != nil {
+			t.Fatal(err)
+		}
+	} else if _, err := exec.Execute(ctx, auth, req, opts); err != nil {
+		t.Fatal(err)
 	}
 }

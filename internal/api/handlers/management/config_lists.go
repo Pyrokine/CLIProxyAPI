@@ -972,6 +972,7 @@ func (h *Handler) PatchOpenAICompat(c *gin.Context) {
 				APIKeyEntries         *[]config.OpenAICompatibilityAPIKey `json:"api-key-entries"`
 				Models                *[]config.OpenAICompatibilityModel  `json:"models"`
 				Headers               *map[string]string                  `json:"headers"`
+				APIFormat             *config.OpenAIAPIFormat             `json:"api-format"`
 				SupportPromptCacheKey *bool                               `json:"support-prompt-cache-key"`
 				RequestScopedErrors   *[]config.RequestScopedErrorRule    `json:"request-scoped-errors"`
 				configCredentialOverridesPatch
@@ -997,6 +998,9 @@ func (h *Handler) PatchOpenAICompat(c *gin.Context) {
 				entry.Models = append([]config.OpenAICompatibilityModel(nil), *p.Models...)
 			}
 			setHeaders(p.Headers, &entry.Headers)
+			if p.APIFormat != nil {
+				entry.APIFormat = *p.APIFormat
+			}
 			if p.SupportPromptCacheKey != nil {
 				entry.SupportPromptCacheKey = *p.SupportPromptCacheKey
 			}

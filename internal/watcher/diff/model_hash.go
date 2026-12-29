@@ -35,6 +35,7 @@ func ComputeOpenAICompatModelsHash(models []config.OpenAICompatibilityModel) str
 						normalizeModelModalitiesForHash(model.OutputModalities), ",",
 					) +
 						"|is-compat=" + strconv.FormatBool(model.IsCompat) +
+						"|api-format=" + string(model.APIFormat) +
 						"|use-max-completion-tokens=" + strconv.FormatBool(model.UseMaxCompletionTokens) +
 						thinkingHashSuffix(model.Thinking),
 				)

@@ -514,6 +514,9 @@ func TestOpenAICompatExecutorPromptCacheKeyStreamCompactSkipped(t *testing.T) {
 	server := httptest.NewServer(
 		http.HandlerFunc(
 			func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/v1/chat/completions" {
+					t.Errorf("Chat 流的请求路径为 %s", r.URL.Path)
+				}
 				gotBody, _ = io.ReadAll(r.Body)
 				w.Header().Set("Content-Type", "text/event-stream")
 				_, _ = w.Write(

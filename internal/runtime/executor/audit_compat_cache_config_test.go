@@ -77,20 +77,7 @@ func TestAuditOpenAICompatCacheConfigurationRetainsFinalControl(t *testing.T) {
 			}
 			opts := core.Options{SourceFormat: translator.FormatOpenAI}
 			execute := NewOpenAICompatExecutor("audit-compatible", cfg)
-			var err error
-			if stream {
-				var result *core.StreamResult
-				result, err = execute.ExecuteStream(t.Context(), credential, req, opts)
-				if err == nil {
-					for chunk := range result.Chunks {
-						if chunk.Err != nil {
-							err = chunk.Err
-						}
-					}
-				}
-			} else {
-				_, err = execute.Execute(t.Context(), credential, req, opts)
-			}
+			err := drainExecutorRequest(t.Context(), execute, credential, req, opts, stream)
 			server.Close()
 			if err != nil {
 				t.Fatal(err)

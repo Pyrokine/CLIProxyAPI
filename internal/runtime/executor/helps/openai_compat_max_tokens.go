@@ -14,35 +14,37 @@ func ShouldUseMaxCompletionTokensForModel(
 	compat *config.OpenAICompatibility,
 	upstreamModel, requestedModel string,
 ) bool {
-	if compat == nil {
-		return false
-	}
-	if enabled, found := openAICompatibilityModelUsesMaxCompletionTokens(compat.Models, upstreamModel); found {
-		return enabled
-	}
-	enabled, _ := openAICompatibilityModelUsesMaxCompletionTokens(compat.Models, requestedModel)
-	return enabled
+	model := OpenAICompatibilityModelFor(compat, upstreamModel, requestedModel)
+	return model != nil && model.UseMaxCompletionTokens
 }
 
-func openAICompatibilityModelUsesMaxCompletionTokens(
-	models []config.OpenAICompatibilityModel,
-	model string,
-) (bool, bool) {
-	model = normalizeOpenAICompatibilityModelName(model)
-	if model == "" {
-		return false, false
+// OpenAICompatibilityModelFor resolves options from the selected upstream before the client alias.
+func OpenAICompatibilityModelFor(
+	compat *config.OpenAICompatibility, upstreamModel, requestedModel string,
+) *config.OpenAICompatibilityModel {
+	if compat == nil {
+		return nil
 	}
-	for i := range models {
-		if strings.EqualFold(model, normalizeOpenAICompatibilityModelName(models[i].Name)) {
-			return models[i].UseMaxCompletionTokens, true
+	for _, candidate := range []string{upstreamModel, requestedModel} {
+		model := normalizeOpenAICompatibilityModelName(candidate)
+		if model == "" {
+			continue
+		}
+		var alias *config.OpenAICompatibilityModel
+		for i := range compat.Models {
+			entry := &compat.Models[i]
+			if strings.EqualFold(model, normalizeOpenAICompatibilityModelName(entry.Name)) {
+				return entry
+			}
+			if alias == nil && strings.EqualFold(model, normalizeOpenAICompatibilityModelName(entry.Alias)) {
+				alias = entry
+			}
+		}
+		if alias != nil {
+			return alias
 		}
 	}
-	for i := range models {
-		if strings.EqualFold(model, normalizeOpenAICompatibilityModelName(models[i].Alias)) {
-			return models[i].UseMaxCompletionTokens, true
-		}
-	}
-	return false, false
+	return nil
 }
 
 // NormalizeOpenAIMaxTokens selects the token limit field accepted by the upstream model.
