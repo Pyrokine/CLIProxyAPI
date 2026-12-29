@@ -173,8 +173,9 @@ func TestContainerDefaultsMatchPublishedImageAndLocalPorts(t *testing.T) {
 		".github/workflows/docker-image.yml",
 	} {
 		data := string(readReleaseSource(t, name))
-		if !strings.Contains(data, "v1.29.8-aug.3") || strings.Contains(data, "v1.29.8-aug.1") ||
-			strings.Contains(data, "v1.29.5-aug.1") || strings.Contains(data, "v1.23.1-aug.1") {
+		if !strings.Contains(data, "v1.29.9-aug.1") || strings.Contains(data, "v1.29.8-aug.3") ||
+			strings.Contains(data, "v1.29.8-aug.1") || strings.Contains(data, "v1.29.5-aug.1") ||
+			strings.Contains(data, "v1.23.1-aug.1") {
 			t.Fatalf("%s does not select the current management panel by default", name)
 		}
 	}
@@ -313,7 +314,8 @@ func TestDockerReleasePublishesByDigest(t *testing.T) {
 			if step.ID == "" || job.Outputs["digest"] != "${{ steps."+step.ID+".outputs.digest }}" {
 				t.Errorf("%s must export the build digest", arch)
 			}
-			const exporter = "type=image,name=${{ env.DOCKERHUB_REPO }},push-by-digest=true,name-canonical=true,push=true"
+			const exporter = "type=image,name=${{ env.DOCKERHUB_REPO }}," +
+				"push-by-digest=true,name-canonical=true,push=true"
 			if step.With["platforms"] != "linux/"+arch || step.With["outputs"] != exporter ||
 				step.With["tags"] != "" || step.With["push"] == "true" {
 				t.Errorf("%s must push only its untagged platform image", arch)
@@ -344,17 +346,22 @@ func TestDockerReleasePublishesByDigest(t *testing.T) {
 	}
 	const stub = `docker() { printf '%s\n' docker "$@"; }` + "\n"
 	amd, arm := "sha256:"+strings.Repeat("a", 64), "sha256:"+strings.Repeat("b", 64)
-	want := strings.Join([]string{
-		"docker", "buildx", "imagetools", "create", "--tag", "example/app:v1.2.3-aug.1", "--tag", "example/app:latest",
-		"example/app@" + amd, "example/app@" + arm,
-	}, "\n") + "\n"
+	want := strings.Join(
+		[]string{
+			"docker", "buildx", "imagetools", "create", "--tag", "example/app:v1.2.3-aug.1", "--tag",
+			"example/app:latest",
+			"example/app@" + amd, "example/app@" + arm,
+		}, "\n",
+	) + "\n"
 	for _, tc := range []struct{ amd64, arm64, want string }{
 		{amd, arm, want}, {"", arm, ""}, {amd, "", ""}, {amd, "not-a-digest", ""}, {amd, amd, ""},
 	} {
 		cmd := exec.CommandContext(t.Context(), "bash", "-e", "-c", stub+recipe)
 		cmd.Dir = t.TempDir()
-		cmd.Env = []string{"PATH=/nonexistent", "DOCKERHUB_REPO=example/app", "GITHUB_REF_NAME=v1.2.3-aug.1",
-			"AMD64_DIGEST=" + tc.amd64, "ARM64_DIGEST=" + tc.arm64}
+		cmd.Env = []string{
+			"PATH=/nonexistent", "DOCKERHUB_REPO=example/app", "GITHUB_REF_NAME=v1.2.3-aug.1",
+			"AMD64_DIGEST=" + tc.amd64, "ARM64_DIGEST=" + tc.arm64,
+		}
 		out, err := cmd.Output()
 		if string(out) != tc.want || (err == nil) != (tc.want != "") {
 			t.Errorf("digests %q, %q: command = %q, error %v; want %q", tc.amd64, tc.arm64, out, err, tc.want)

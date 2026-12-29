@@ -1,5 +1,131 @@
 # Changelog
 
+## v8.1.38-aug.1
+
+### Release basis
+
+- Previous fork release: v8.1.31-aug.2 (`2585496a8c5e251949487772cc8753de86b0ba7f`)
+- Upstream comparison:
+  [v8.1.31 through v8.1.38](https://github.com/router-for-me/CLIProxyAPI/compare/v8.1.31...v8.1.38), ending at
+  `41c5a700726273757b3b754fea054f6ebc31e68d`
+- Fork point: `09fec34e1cdfd99ac79be458fff29f94b834dbcc`
+- Commit attribution: this fork adapts selected upstream changes to model discovery, authorization, image routing,
+  tool calls and streaming. Selected follow-ups through `987252cfc0cb326c882aeb04547779ab6d41ffbe` cover refresh,
+  connection cleanup and event ordering. Native auto-compaction, quota reserves, routing previews, usage diagnostics,
+  cost reviews, panel compatibility and release packaging are fork changes.
+- Paired panel / 配套面板: CPAM v1.29.9-aug.1
+
+### English
+
+#### Features
+
+1. Set `routing.quota-reserve-percent` to stop assigning requests at a chosen remaining percentage. A value of 0
+   disables it. If all eligible accounts are reserved, CPA returns HTTP 429 with `quota_reserved`.
+2. Preview routing for a saved API key, model and protocol with `POST /v0/management/routing/preview`. Inspect matches,
+   limits and exclusions without running inference, reserving budget or advancing round-robin selection.
+3. Quota status separates the last success, last attempt and next retry. Consumption estimates use up to 32 successful
+   readings per credential and exclude readings from a previous account.
+4. Inspect up to 16 recent attempts per request, including transport, destination, response source and waits. First
+   output timing excludes empty frames, role announcements and errors.
+5. Compare requested and returned speed tiers by model and provider over the last 24 hours. Observations cover
+   successful, completed generation requests.
+6. Enable or disable models in batches. Update a discovered model's price by billing name without changing its
+   definition. Review a cost recalculation for a model or time range before applying it to historical usage.
+7. For locally routed Claude Code sessions on supported GPT models with official Codex OAuth, enable
+   `claude-code.gpt-native-compaction` and set `CLAUDE_CODE_GATEWAY_HINT_HEADERS=1` in the client. It is off by default.
+8. Compatible channels can use `api-format: responses` instead of the default `chat`. Model settings override the
+   channel. Payload rules can now target a provider or named channel.
+9. Updated default models and rates include Claude Opus and Sonnet 5.6, Gemini Neon and Helium, Kimi K3.2 Flash and
+   Muse Image 2.0. Missing prices remain distinct from zero rates.
+10. Copilot lists models available to the connected account and retries failed discovery. Devin refreshes model
+    capabilities while retaining local compatibility entries.
+11. Use `-check-config` for a read-only JSON report of errors and warnings. Warnings alone permit success, while `-t`
+    still fails on warnings. Both commands report output failures.
+
+#### Bug Fixes
+
+1. Batch quota refresh checks the current account and restrictions again before dispatch. A rate limit or a denied
+   quota lookup no longer marks an account as banned.
+2. Sign-in status distinguishes authorization, saving and activation for Claude, Antigravity and Devin. A skipped
+   renewal no longer reports a successful refresh or clears a previous failure.
+3. A request that retries counts once against the request budget. Each attempt with reported usage contributes its
+   own tokens and cost, including failed attempts that consumed tokens.
+4. Manual cleanup affects only the previewed records. Late arrivals are kept. An expired or changed preview returns
+   HTTP 409. Multipage exports use a fixed snapshot and stop if it expires.
+5. Cost recalculation excludes new events after review. A changed price, catalog or reviewed event invalidates the
+   confirmation with HTTP 412.
+6. Native auto-compaction returns the record in the summary format Claude Code expects, avoiding a second request.
+   Custom `PreCompact` instructions and unrecognized templates are preserved.
+7. Image generation and editing select the format for the actual route on each attempt, including retries.
+8. Streaming preserves output preceding a refusal and reports truncated tool arguments. Tool results stay with their
+   calls even when tools share a name. Gemini Interactions counts separately reported reasoning tokens once.
+9. Codex Persistent turns keep their original deadline on follow-up requests. Switching from WebSocket to HTTP
+   releases the old connection.
+10. Built-in SDK stream translators accept an omitted state pointer. Gemini CLI handles split frames and empty arrays.
+11. Saving a configuration reports directory sync failures even when the target file has already been replaced.
+    Route diagnostics keep independent snapshots of quota and reset information.
+12. Official panel installation checks the server's minimum panel version for explicit tags as well as automatic
+    selection. An incompatible choice leaves the installed file intact.
+
+#### Dependencies
+
+1. Updated Gin to 1.13.0, GJSON to 1.22.2, pgx to 5.14.1 and WebRTC to 4.2.32. Refreshed the JavaScript handler and
+   Codex service tier plugin dependencies.
+2. Release checks and native builds now use GoReleaser 2.20.7.
+
+#### Compatibility and installation
+
+1. Upgrade CPA first, reconnect and install CPAM v1.29.9-aug.1 or later. Docker images include that panel.
+   Database formats and the update protocol are unchanged.
+2. Finish both upgrades before cleaning up usage, exporting multiple pages or recalculating historical costs.
+   Cleanup clients must pass the `preview_id` returned by the preview.
+3. Before changing a model, account or caller key, use `/compact` in the original session to create a text summary.
+   Native records last up to 30 days and need the original scope and the same CPA management key. Without a configured
+   management key, restarting CPA invalidates them.
+
+### 简体中文
+
+#### 功能
+
+1. `routing.quota-reserve-percent` 可指定剩余额度达到多少时暂停分配，设为 0 即关闭，所有可用账号均达到预留线时返回 HTTP 429 和 `quota_reserved`
+2. 通过 `POST /v0/management/routing/preview` 预览已保存的 API Key、模型和协议对应的路由，查看匹配结果、限制及排除原因，预览不发送推理请求、不占用预算、不改变轮询顺序
+3. 额度状态分别显示上次成功、最近尝试和下次重试时间，消耗估算使用每个凭证最近 32 次成功观测，更换账号后排除原账号的记录
+4. 每条请求可查看最近 16 次尝试的传输方式、目标、响应来源和等待时间，首个有效输出计时排除空帧、角色声明和错误事件
+5. 可按模型和渠道对比最近 24 小时请求的速度档位与上游返回的档位，统计范围为成功完成的生成请求
+6. 支持批量启停模型，可按计费名单独为运行时发现的模型更新价格并保留原定义，按模型或时间范围试算后再确认历史费用重算
+7. Claude Code 经本地调度、使用官方 Codex OAuth 和支持的 GPT 型号时，可启用默认关闭的 `claude-code.gpt-native-compaction`
+   并在客户端设置 `CLAUDE_CODE_GATEWAY_HINT_HEADERS=1`
+8. 兼容渠道可用 `api-format: responses` 替代默认的 `chat`，单个模型的设置优先于渠道设置，请求参数规则可限定供应商或指定渠道
+9. 默认模型和费率更新涉及 Claude Opus 与 Sonnet 5.6、Gemini Neon 与 Helium、Kimi K3.2 Flash 和 Muse Image 2.0，缺价与零价分别记录
+10. Copilot 按当前账号可用范围展示模型，发现失败后重试，Devin 更新模型能力并保留本地兼容型号
+11. 使用 `-check-config` 只读检查配置并输出包含错误和警告的 JSON 报告，仅有警告时返回成功，`-t` 仍将警告视为失败，两个命令都会报告输出失败
+
+#### 修复
+
+1. 批量刷新额度在发出请求前重新检查当前账号和限制状态，限流或额度查询被拒时不再把账号标记为封禁
+2. Claude、Antigravity 和 Devin 分别报告授权、保存和生效状态，跳过续期时保留上次错误及原成功时间
+3. 同一请求重试时只占用一次请求预算，各次尝试按上游返回的用量分别计入 Token 和费用，包括已消耗 Token 的失败尝试
+4. 手动清理仅处理预览时选中的记录，迟到记录会保留，预览过期或范围变化时返回 HTTP 409，跨页导出使用固定快照，快照失效时停止导出
+5. 历史重算排除试算后新增的事件，价格、模型目录或已审阅的事件变化时，确认请求返回 HTTP 412
+6. 原生自动压缩按 Claude Code 要求的摘要格式返回记录，避免重复请求，保留自定义 `PreCompact` 指令和未识别的模板
+7. 图片生成和编辑按每次实际选中的路由确定格式，重试时重新判断
+8. 流式响应保留拒绝前的输出，工具参数截断时明确报错，同名工具的结果只归给对应调用，Gemini Interactions 单独上报的思考 Token 只计一次
+9. Codex Persistent 续轮沿用原截止时间，从 WebSocket 改用 HTTP 时释放原连接
+10. 内置 SDK 流式转换器支持省略状态指针，Gemini CLI 可处理分段到达的数据帧和空数组
+11. 保存配置时，即使已替换目标文件也会报告目录同步失败，路由诊断中的额度和重置时间各自保留独立快照
+12. 指定标签安装和自动选版均检查官方面板的最低支持版本，目标版本不兼容时保留已安装的文件
+
+#### 依赖
+
+1. Gin 更新至 1.13.0，GJSON 更新至 1.22.2，pgx 更新至 5.14.1，WebRTC 更新至 4.2.32，同时更新 JavaScript 处理器和 Codex 服务档位插件依赖
+2. 发布预检与原生构建统一使用 GoReleaser 2.20.7
+
+#### 兼容性与安装
+
+1. 先升级 CPA，重新连接后安装 CPAM v1.29.9-aug.1 或更高版本，Docker 镜像内置该版面板，数据库格式和更新协议保持不变
+2. 两端升级完成后再清理用量、跨页导出或重算历史费用，调用清理接口时必须提交预览返回的 `preview_id`
+3. 更换模型、账号或调用方 Key 前，在原会话执行 `/compact` 生成文字摘要，原生记录最长保留 30 天，恢复时需沿用原作用域和 CPA 管理密钥，未配置管理密钥时重启 CPA 会使记录失效
+
 ## v8.1.31-aug.2
 
 ### Release basis
@@ -31,7 +157,7 @@
 
 #### 发行与兼容
 
-1. 版本标签和 `latest` 共用同一份多架构镜像清单，任一摘要缺失、格式错误或两个摘要相同时停止发布
+1. 版本标签和 `latest` 共用同一份多架构镜像清单，任意一个摘要缺失、格式错误或两个摘要相同时停止发布
 2. Docker 镜像和本地构建默认配套 CPAM v1.29.8-aug.3，面板要求 CPA v8.0.23-aug.7 或更高版本，后端功能和数据格式保持不变
 
 ## v8.1.31-aug.1
@@ -108,7 +234,7 @@
 27. Meta and Kimi resolve local tool schema references and retain the original schema when expansion is unsafe.
 28. Final Gemini usage overrides previews. Codex replies in Gemini format separate cached, reasoning and visible tokens.
 29. Meta retains usage after successful stream delivery, even when the connection closes immediately afterward.
-30. Exhausted shared subscriptions return an account-level 429. A 503 lists mixed causes when no route is available.
+30. Exhausted shared subscriptions return an account-level 429. HTTP 503 lists mixed causes when no route is available.
 31. HTTP 405, Cloudflare 1010 and Devin content-policy refusals affect only the current request by default.
 32. Canceling before the first chunk avoids a false cooldown. Late confirmed limits update only the credential used.
 33. Quota recovery preserves unrelated failures. Renewals update expiry, and each model keeps its own cooldown.
@@ -343,7 +469,7 @@
   ending at `52532d8f3d082d21360a192c6d76c8783847de97`
 - Fork point: `09fec34e1cdfd99ac79be458fff29f94b834dbcc`
 - Commit attribution: selected upstream changes were adapted in this fork.
-  The multi-mode request filter, dependency refresh, and release preparation are fork changes.
+  The multimode request filter, dependency refresh, and release preparation are fork changes.
 - Paired panel / 配套面板: CPAM v1.29.3-aug.1
 
 ### English
@@ -881,7 +1007,7 @@ Full changelog: https://github.com/Pyrokine/CLIProxyAPI/compare/v8.0.23-aug.4...
 - Go SDK module 保持 `/v6`，管理 API 保持 `/v0/management`
 - core 与 Linux AMD64 native-plugin 安装包分别提供
 - 从旧后端升级时先更新管理面板，首次升级仍由旧后端的守护程序执行
-- 缺少当前更新协议的旧发布物可作为上一版本恢复备份，作为新安装候选时会被拒绝
+- 缺少当前更新协议的旧发布物可用于恢复上一个版本，安装新版本时会被拒绝
 
 Full changelog: https://github.com/Pyrokine/CLIProxyAPI/compare/v8.0.23-aug.3...v8.0.23-aug.4
 
