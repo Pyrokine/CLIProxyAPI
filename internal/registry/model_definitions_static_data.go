@@ -1554,6 +1554,11 @@ func withMetaBuiltins(models []*ModelInfo) []*ModelInfo {
 			SupportedInputModalities: []string{"text", "image"}, SupportedOutputModalities: []string{"image"},
 		},
 		&ModelInfo{
+			ID: "muse-image-2.0", Object: "model", OwnedBy: "meta", Type: "meta",
+			DisplayName: "Muse Image 2.0", Name: "muse-image-2.0",
+			SupportedInputModalities: []string{"text", "image"}, SupportedOutputModalities: []string{"image"},
+		},
+		&ModelInfo{
 			ID: "muse-voice-transcribe-1.0", Object: "model", OwnedBy: "meta", Type: "meta",
 			DisplayName: "Muse Voice Transcribe 1.0", Name: "muse-voice-transcribe-1.0",
 			SupportedInputModalities: []string{"audio"}, SupportedOutputModalities: []string{"text"},

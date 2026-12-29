@@ -65,8 +65,8 @@ func TestEmbeddedXAIModelsIncludeGrok47(t *testing.T) {
 	}
 }
 
-func TestEmbeddedGrokBuildThinkingLevels(t *testing.T) {
-	model := findModelByID(GetEmbeddedXAIModels(), "grok-build-0.1")
+func TestHistoricalGrokBuildThinkingLevels(t *testing.T) {
+	model := LookupStaticModelInfoByChannel("grok-build-0.1", "xai")
 	if model == nil || model.ContextLength != 256000 || model.MaxCompletionTokens != 256000 {
 		t.Fatalf("Grok Build limits = %+v", model)
 	}

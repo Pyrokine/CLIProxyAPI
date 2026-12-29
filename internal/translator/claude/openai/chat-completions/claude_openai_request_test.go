@@ -472,6 +472,24 @@ func TestConvertOpenAIRequestToClaude_ToolResultURLImageOnly(t *testing.T) {
 	}
 }
 
+func requireClaudeMessageContent(t *testing.T, result []byte, wantTypes ...string) []gjson.Result {
+	t.Helper()
+	messages := gjson.GetBytes(result, "messages").Array()
+	if len(messages) != 1 {
+		t.Fatalf("message count = %d, want 1. Output: %s", len(messages), string(result))
+	}
+	content := messages[0].Get("content").Array()
+	if len(content) != len(wantTypes) {
+		t.Fatalf("content count = %d, want %d. Output: %s", len(content), len(wantTypes), string(result))
+	}
+	for index, wantType := range wantTypes {
+		if got := content[index].Get("type").String(); got != wantType {
+			t.Fatalf("content[%d].type = %q, want %q", index, got, wantType)
+		}
+	}
+	return content
+}
+
 func TestConvertOpenAIRequestToClaudeGroupsConsecutiveAssistantMessages(t *testing.T) {
 	inputJSON := `{
 		"messages": [
@@ -496,20 +514,7 @@ func TestConvertOpenAIRequestToClaudeGroupsConsecutiveAssistantMessages(t *testi
 	}`
 
 	result := convertOpenAIRequestToClaudeDefault("claude-sonnet-5", []byte(inputJSON), false)
-	messages := gjson.GetBytes(result, "messages").Array()
-	if len(messages) != 1 {
-		t.Fatalf("message count = %d, want 1. Output: %s", len(messages), string(result))
-	}
-	content := messages[0].Get("content").Array()
-	wantTypes := []string{"text", "tool_use", "tool_use"}
-	if len(content) != len(wantTypes) {
-		t.Fatalf("content count = %d, want %d. Output: %s", len(content), len(wantTypes), string(result))
-	}
-	for index, wantType := range wantTypes {
-		if got := content[index].Get("type").String(); got != wantType {
-			t.Fatalf("content[%d].type = %q, want %q", index, got, wantType)
-		}
-	}
+	content := requireClaudeMessageContent(t, result, "text", "tool_use", "tool_use")
 	if got := content[1].Get("id").String(); got != "call_1" {
 		t.Fatalf("first tool_use id = %q, want call_1", got)
 	}
@@ -563,20 +568,7 @@ func TestConvertOpenAIRequestToClaudeWithCompatGroupsThinkingTextAndTools(t *tes
 	}`)
 
 	out := convertOpenAIRequestToClaudeWithCompat("claude-test", inputJSON, false)
-	messages := gjson.GetBytes(out, "messages").Array()
-	if len(messages) != 1 {
-		t.Fatalf("message count = %d, want 1. Output: %s", len(messages), string(out))
-	}
-	content := messages[0].Get("content").Array()
-	wantTypes := []string{"thinking", "text", "tool_use", "tool_use"}
-	if len(content) != len(wantTypes) {
-		t.Fatalf("content count = %d, want %d. Output: %s", len(content), len(wantTypes), string(out))
-	}
-	for index, wantType := range wantTypes {
-		if got := content[index].Get("type").String(); got != wantType {
-			t.Fatalf("content[%d].type = %q, want %q", index, got, wantType)
-		}
-	}
+	requireClaudeMessageContent(t, out, "thinking", "text", "tool_use", "tool_use")
 }
 
 func TestConvertOpenAIRequestToClaudeMergesToolResultWithAdjacentUserContent(t *testing.T) {

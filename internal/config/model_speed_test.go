@@ -10,6 +10,10 @@ func TestModelSpeedOptionsKeepModelAndChannelBoundaries(t *testing.T) {
 		model, channel string
 		fast, ultra    bool
 	}{
+		{"gpt-6.3-astra", "codex", true, false},
+		{"gpt-6.3-astra", "openai-compatibility", true, false},
+		{"claude-opus-5-6", "claude", false, false},
+		{"claude-sonnet-5-6", "claude", false, false},
 		{"gpt-6.2-astra", "codex", true, true},
 		{"gpt-6.1-sol", "openai-compatibility", true, true},
 		{"gpt-6.1-terra", "codex", true, false},

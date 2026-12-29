@@ -855,7 +855,8 @@ func (e *ClaudeExecutor) prepareClaudeRequest(
 		requestedModel,
 		payloadRequestPath(opts), opts.Headers, e.Identifier(),
 		"context_management", "diagnostics", "system", "messages", "max_tokens", "output_config", "tools",
-		"betas", "fallbacks", "thinking.type", "thinking.display", "thinking", translatorcommon.ClaudeOutputFormatPath,
+		"betas", "fallbacks", "thinking.type", "thinking.budget_tokens", "thinking.display", "thinking",
+		translatorcommon.ClaudeOutputFormatPath,
 	)
 
 	if err := bindFinalModelContext(&req, auth, opts, gjson.GetBytes(body, "model").String()); err != nil {
@@ -914,6 +915,12 @@ func (e *ClaudeExecutor) prepareClaudeRequest(
 	}
 	if err := e.validateNativeToolSearchModel(ctx, baseModel, req, body); err != nil {
 		return nil, err
+	}
+	// 通用思考转换会将显式禁用和手动预算改为 effort，原生请求按最终型号校验调用方的设置
+	if !isCompat && isClaude56Model(finalModel) && sourceFormatEqual(from, sdktranslator.FormatClaude) {
+		if err := claude56ThinkingError(finalModel, req.Payload, touchedPayloadPaths); err != nil {
+			return nil, err
+		}
 	}
 	if (isClaudeSonnet55Model(finalModel) || isClaudeFableModel(finalModel) || isClaudeHaiku55Model(finalModel)) &&
 		!touchedPayloadPaths["thinking.type"] && preThinkingErr != nil {
@@ -1881,10 +1888,17 @@ func (e *ClaudeExecutor) countTokensUpstream(
 	if err != nil {
 		return cliproxyexecutor.Response{}, err
 	}
-	if isClaudeSonnet55Model(finalModel) || isClaudeFableModel(finalModel) || isClaudeHaiku55Model(finalModel) {
-		body, err = normalizeClaudeThinkingRequest(body, isCompat)
-		if err != nil {
-			return cliproxyexecutor.Response{}, err
+	native56 := !isCompat && isClaude56Model(finalModel)
+	if native56 {
+		body = normalizeClaudeSamplingForUpstream(body, confirmedClaudeCode, isCompat)
+	}
+	if native56 || isClaudeSonnet55Model(finalModel) ||
+		isClaudeFableModel(finalModel) || isClaudeHaiku55Model(finalModel) {
+		if !native56 || sourceFormatEqual(from, sdktranslator.FormatClaude) {
+			body, err = normalizeClaudeThinkingRequest(body, isCompat)
+			if err != nil {
+				return cliproxyexecutor.Response{}, err
+			}
 		}
 		thinkingModel := thinking.PreserveRequestModelDecorations(finalModel, req.Model)
 		thinkingRequest := []cliproxyexecutor.Request{req}
@@ -2194,7 +2208,7 @@ func applyClaudePreservedThinkingBinding(body []byte) ([]byte, error) {
 	root := gjson.ParseBytes(body)
 	model := claudeCanonicalModel(root.Get("model").String())
 	haiku, sonnet := isClaudeHaiku55Model(model), isClaudeSonnet55Model(model)
-	preservesThinking := haiku || sonnet || isClaudeOpus55Model(model)
+	preservesThinking := haiku || sonnet || isClaudeOpus55Model(model) || isClaude56Model(model)
 	if !preservesThinking {
 		for _, fable := range []string{"claude-fable-5-1", "claude-fable-5-2", "claude-fable-5.1", "claude-fable-5.2"} {
 			if suffix, ok := strings.CutPrefix(
@@ -2251,18 +2265,33 @@ func applyClaudePreservedThinkingBinding(body []byte) ([]byte, error) {
 	return sjson.SetBytes(body, "thinking.block_binding.prefix_mismatch_behavior", "drop_block")
 }
 
+func claude56ThinkingError(model string, body []byte, touched map[string]bool) error {
+	mode := gjson.GetBytes(body, "thinking.type")
+	if !touched["thinking.type"] && mode.Exists() && mode.Str != "adaptive" {
+		return newClaudeModelRequestError(model + " requires adaptive thinking")
+	}
+	if !touched["thinking.budget_tokens"] && gjson.GetBytes(body, "thinking.budget_tokens").Exists() {
+		return newClaudeModelRequestError(model + " does not support manual thinking budgets")
+	}
+	return nil
+}
+
 func normalizeClaudeThinkingRequest(body []byte, isCompat bool) ([]byte, error) {
 	model := gjson.GetBytes(body, "model").String()
 	strictFable := isClaudeFableModel(model) && (strings.Contains(model, "-5-2") || strings.Contains(model, "-5.2"))
-	if !isCompat && (strictFable || isClaudeHaiku55Model(model)) {
+	claude56 := isClaude56Model(model)
+	if !isCompat && (claude56 || strictFable || isClaudeHaiku55Model(model)) {
 		thinkingType := gjson.GetBytes(body, "thinking.type").String()
 		if thinkingType == "enabled" || (strictFable && thinkingType == "disabled") {
 			return body, newClaudeModelRequestError(model + " requires adaptive thinking")
 		}
-		if strictFable {
+		if strictFable || claude56 {
 			if choice := gjson.GetBytes(body, "tool_choice.type").String(); choice == "any" || choice == "tool" {
 				return body, newClaudeModelRequestError(model + " does not support forced tool_choice")
 			}
+		}
+		if claude56 {
+			return body, claude56ThinkingError(model, body, nil)
 		}
 		if isClaudeHaiku55Model(model) && thinkingType == "disabled" {
 			if effort := gjson.GetBytes(body, "output_config.effort").String(); effort == "xhigh" || effort == "max" {
@@ -2330,7 +2359,7 @@ func disableThinkingIfToolChoiceForced(body []byte) []byte {
 
 func normalizeClaudeSamplingForUpstream(body []byte, nativeOwned, isCompat bool) []byte {
 	model := gjson.GetBytes(body, "model").String()
-	if !isCompat && (isClaudeFableModel(model) || isClaudeHaiku55Model(model)) {
+	if !isCompat && (isClaude56Model(model) || isClaudeFableModel(model) || isClaudeHaiku55Model(model)) {
 		for _, field := range []string{"temperature", "top_p", "top_k"} {
 			body, _ = sjson.DeleteBytes(body, field)
 		}

@@ -21,7 +21,7 @@ func TestPublicImage26CatalogKeepsCodexOAuthSeparate(t *testing.T) {
 			}
 		}
 	}
-	for _, id := range []string{"muse-image-1.0", "muse-voice-transcribe-1.0"} {
+	for _, id := range []string{"muse-image-1.0", "muse-image-2.0", "muse-voice-transcribe-1.0"} {
 		info := LookupStaticModelInfo(id)
 		if info == nil || info.Type != "meta" || len(info.SupportedInputModalities) == 0 ||
 			len(info.SupportedOutputModalities) == 0 {

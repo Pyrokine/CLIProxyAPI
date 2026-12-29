@@ -16,6 +16,9 @@ func TestModelCatalogSpeedReachesFinalProviderPayload(t *testing.T) {
 	for _, test := range []struct {
 		model, channel, mode, protocol, field, expected string
 	}{
+		{"gpt-6.3-astra", "codex", "fast", "codex", "service_tier", "priority"},
+		{"gpt-6.3-astra", "openai-compatibility", "fast", "openai-response", "service_tier", "priority"},
+		{"gpt-6.3-astra", "codex", "ultrafast", "codex", "service_tier", "original"},
 		{"gpt-6.2-astra", "codex", "ultrafast", "codex", "service_tier", "ultrafast"},
 		{"gpt-6.2-sol", "codex", "fast", "codex", "service_tier", "priority"},
 		{"gpt-6.2-astra", "openai-compatibility", "ultrafast", "openai-response", "service_tier", "ultrafast"},

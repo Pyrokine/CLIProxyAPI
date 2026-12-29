@@ -372,10 +372,8 @@ func TestGeminiResponsesWebSearchMappedRoutes(t *testing.T) {
 										body,
 									)
 								}
-								if wantSearch &&
-									searches[0].Get(
-										"includedDomains",
-									).Raw != `["example.com","docs.example.com"]` {
+								if len(searches) == 1 && searches[0].Get("includedDomains").Raw !=
+									`["example.com","docs.example.com"]` {
 									t.Fatalf("domain restriction missing or changed: %s", searches[0].Raw)
 								}
 								if strings.Contains(string(body), `"model":"`+public+`"`) {

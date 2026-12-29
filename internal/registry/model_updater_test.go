@@ -142,7 +142,7 @@ func TestKimiAIHasSeparateProviderWithSharedCatalog(t *testing.T) {
 
 func TestMetaModelCatalogAndProviderLookup(t *testing.T) {
 	models := GetMetaModels()
-	if len(models) != 10 || models[0].ID != "muse-spark-1.3" || models[0].OwnedBy != "meta" {
+	if len(models) != 9 || models[0].ID != "muse-spark-1.3" || models[0].OwnedBy != "meta" {
 		t.Fatalf("Meta model catalog = %#v", models)
 	}
 	models[0].ID = "mutated"

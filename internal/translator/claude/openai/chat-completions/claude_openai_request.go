@@ -109,11 +109,8 @@ func convertOpenAIRequestToClaudeChecked(
 			if mi == nil {
 				mi = registry.LookupModelInfo(modelName, "claude")
 			}
-			supportsAdaptive := mi != nil && mi.Thinking != nil && len(mi.Thinking.Levels) > 0
-			supportsMax := supportsAdaptive && thinking.HasLevel(mi.Thinking.Levels, string(thinking.LevelMax))
-
 			// Keep an effort the target declares before applying compatibility mappings.
-			if supportsAdaptive {
+			if mi != nil && mi.Thinking != nil && len(mi.Thinking.Levels) > 0 {
 				switch effort {
 				case "none":
 					out, _ = sjson.SetBytes(out, "thinking.type", "disabled")
@@ -125,6 +122,7 @@ func convertOpenAIRequestToClaudeChecked(
 					out, _ = sjson.DeleteBytes(out, "output_config.effort")
 				default:
 					if !thinking.HasLevel(mi.Thinking.Levels, effort) {
+						supportsMax := thinking.HasLevel(mi.Thinking.Levels, string(thinking.LevelMax))
 						if mapped, ok := thinking.MapToClaudeEffort(effort, supportsMax); ok {
 							effort = mapped
 						}

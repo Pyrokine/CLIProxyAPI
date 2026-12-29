@@ -1007,6 +1007,7 @@ func isCodexClientNonTextModel(id string) bool {
 		"grok-imagine-video-1.5-preview",
 		"grok-imagine-video-1.5-lite",
 		"muse-image-1.0",
+		"muse-image-2.0",
 		"muse-voice-transcribe-1.0",
 		"grok-tts",
 		"grok-voice-tts-1.0":

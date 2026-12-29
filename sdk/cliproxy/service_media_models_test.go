@@ -17,7 +17,7 @@ func TestMediaModelsReachOnlyEligibleCredentialCatalogs(t *testing.T) {
 	}{
 		{"codex", "apikey", []string{"gpt-image-2.6-flare", "gpt-image-2.6-sunburst"}, true},
 		{"codex", "oauth", []string{"gpt-image-2.6-flare", "gpt-image-2.6-sunburst"}, false},
-		{"meta", "apikey", []string{"muse-image-1.0", "muse-voice-transcribe-1.0"}, true},
+		{"meta", "apikey", []string{"muse-image-1.0", "muse-image-2.0", "muse-voice-transcribe-1.0"}, true},
 		{"xai", "apikey", []string{"grok-imagine-video-1.5-lite"}, true},
 	} {
 		t.Run(

@@ -108,6 +108,9 @@ func TestClaudeStructuredOutputActualRoutes(t *testing.T) {
 	}{
 		{"api-key", "claude-sonnet-5-5", key, true},
 		{"oauth", "claude-sonnet-5-5", oauth, true},
+		{"opus-5.6", "claude-opus-5-6", key, true},
+		{"sonnet-5.6", "claude-sonnet-5-6", key, true},
+		{"compatible-5.6", "claude-opus-5-6", gateway, false},
 		{"legacy", "claude-sonnet-4-20250514", key, false},
 		{"unknown", "claude-sonnet-5-5-custom", key, false},
 		{"compatible-gateway", "claude-sonnet-5-5", gateway, false},

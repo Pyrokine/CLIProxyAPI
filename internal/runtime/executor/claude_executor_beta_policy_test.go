@@ -470,8 +470,8 @@ func TestApplyClaudeHeaders_FastModeBetaMatchesAcrossStreamModes(t *testing.T) {
 	auth := &cliproxyauth.Auth{Attributes: map[string]string{"api_key": "key-fast-parity"}}
 	body := []byte(`{"model":"claude-opus-5","speed":"fast"}`)
 
-	var seen []string
-	for _, stream := range []bool{false, true} {
+	var seen [2]string
+	for index, stream := range []bool{false, true} {
 		req := newClaudeHeaderTestRequest(t, nil)
 		if err := applyClaudeHeaders(req, auth, "key-fast-parity", stream, nil, body, nil, nil, false); err != nil {
 			t.Fatalf("applyClaudeHeaders(stream=%v) error = %v", stream, err)
@@ -480,7 +480,7 @@ func TestApplyClaudeHeaders_FastModeBetaMatchesAcrossStreamModes(t *testing.T) {
 		if !strings.Contains(got, claudeFastModeBeta) {
 			t.Fatalf("stream=%v: Anthropic-Beta = %q, want %s", stream, got, claudeFastModeBeta)
 		}
-		seen = append(seen, got)
+		seen[index] = got
 	}
 	if seen[0] != seen[1] {
 		t.Fatalf("stream and non-stream disagree:\n non-stream %q\n stream     %q", seen[0], seen[1])

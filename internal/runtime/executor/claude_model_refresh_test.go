@@ -2,7 +2,10 @@ package executor
 
 import (
 	"context"
+	"errors"
 	"io"
+	"net/http"
+	"strings"
 	"testing"
 
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/config"
@@ -21,6 +24,8 @@ func TestCurrentClaudeModelsPrepareValidRequests(t *testing.T) {
 		},
 	}
 	for _, test := range []struct{ model, options, wantThinking, wantEffort string }{
+		{"claude-opus-5-6", `"thinking":{"type":"adaptive"},"output_config":{"effort":"xhigh"}`, "adaptive", "xhigh"},
+		{"claude-sonnet-5-6", `"thinking":{"type":"adaptive"},"output_config":{"effort":"max"}`, "adaptive", "max"},
 		{"claude-fable-5-2", `"thinking":{"type":"adaptive"},"output_config":{"effort":"high"}`, "adaptive", "high"},
 		{"claude-haiku-5-5", `"thinking":{"type":"adaptive"},"output_config":{"effort":"max"}`, "adaptive", "max"},
 		{"claude-haiku-5-5", `"thinking":{"type":"disabled"},"output_config":{"effort":"high"}`, "disabled", "high"},
@@ -84,9 +89,79 @@ func TestCurrentClaudeModelsRejectUnsupportedNativeSettings(t *testing.T) {
 	}
 }
 
+func TestClaude56NativeThinkingContracts(t *testing.T) {
+	e := NewClaudeExecutor(&config.Config{Claude: config.ClaudeConfig{ServerSideFallback: true}})
+	auth := &cliproxyauth.Auth{
+		Provider: "claude", Attributes: map[string]string{"api_key": "synthetic-key", "cloak_mode": "always"},
+	}
+	opts := cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatClaude}
+	const base = `{"max_tokens":4096,"messages":[{"role":"user","content":"hi"}],`
+	for _, model := range []string{"claude-opus-5-6", "claude-sonnet-5-6"} {
+		if isClaudeSonnet5Model(model) || !claudeModelUsesProgressDisplay(model) ||
+			!claudeModelHasPerTurnEffort(model) {
+			t.Fatalf("incorrect conversation features for %s", model)
+		}
+		req := cliproxyexecutor.Request{Model: model, Payload: []byte(base + `"temperature":1,"top_k":1,"top_p":1}`)}
+		for _, operation := range []string{"messages", "count"} {
+			body := captureClaudeOutputSchemaRequest(t, e, auth, req, opts, operation)
+			for _, key := range []string{"fallbacks", "temperature", "top_p", "top_k"} {
+				if gjson.GetBytes(body, key).Exists() {
+					t.Errorf("%s %s retained %s", model, operation, key)
+				}
+			}
+		}
+		for _, fields := range []string{
+			`"thinking":{"type":"disabled"}`, `"thinking":{"type":"between_tools"}`,
+			`"thinking":{"type":"enabled","budget_tokens":2048}`, `"thinking":{"type":"adaptive","budget_tokens":1}`,
+			`"tool_choice":{"type":"any"}`, `"tool_choice":{"type":"tool","name":"lookup"}`,
+		} {
+			req.Payload = []byte(base + fields + `}`)
+			_, messageErr := e.prepareClaudeRequest(t.Context(), auth, req, opts, false)
+			_, countErr := e.countTokensUpstream(
+				t.Context(), auth, req, opts, func([]byte, *http.Request) error {
+					return errors.New("invalid request reached count_tokens transport")
+				},
+			)
+			for _, err := range []error{messageErr, countErr} {
+				var scoped interface{ IsRequestScoped() bool }
+				if !errors.As(err, &scoped) || !scoped.IsRequestScoped() || statusErrCode(err) != 400 ||
+					!strings.Contains(err.Error(), model) {
+					t.Errorf("%s %s: expected model-specific 400, got %v", model, fields, err)
+				}
+			}
+		}
+	}
+}
+
+func TestClaude56ThinkingUsesPayloadRuleTarget(t *testing.T) {
+	cfg := &config.Config{}
+	cfg.Payload.Override = []config.PayloadRule{
+		{
+			Models: []config.PayloadModelRule{{Name: "*"}},
+			Params: map[string]any{"model": "claude-sonnet-5-6", "thinking": map[string]any{"type": "adaptive"}},
+		},
+	}
+	auth := &cliproxyauth.Auth{Provider: "claude", Attributes: map[string]string{"api_key": "synthetic-key"}}
+	req := cliproxyexecutor.Request{
+		Model: "claude-sonnet-5-5",
+		Payload: []byte(`{"messages":[{"role":"user","content":"hi"}],"max_tokens":4096,` +
+			`"thinking":{"type":"enabled","budget_tokens":2048}}`),
+	}
+	opts := cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatClaude}
+	for _, operation := range []string{"messages", "count"} {
+		body := captureClaudeOutputSchemaRequest(t, NewClaudeExecutor(cfg), auth, req, opts, operation)
+		wire := gjson.ParseBytes(body)
+		if wire.Get("model").Str != "claude-sonnet-5-6" || wire.Get("thinking.type").Str != "adaptive" ||
+			wire.Get("thinking.budget_tokens").Exists() {
+			t.Fatalf("%s ignored payload rule: %s", operation, body)
+		}
+	}
+}
+
 func TestCurrentGeminiThinkingReachesGenerateContent(t *testing.T) {
 	for _, test := range []struct{ model, level string }{
 		{"gemini-4-carbon", "high"}, {"gemini-4-argon", "low"}, {"gemini-4-hydrogen", "xhigh"},
+		{"gemini-4-neon", "xhigh"}, {"gemini-helium", "minimal"},
 	} {
 		out, err := thinking.ApplyThinking(
 			[]byte(`{"contents":[{"role":"user","parts":[{"text":"hello"}]}]}`),
@@ -100,13 +175,15 @@ func TestCurrentGeminiThinkingReachesGenerateContent(t *testing.T) {
 }
 
 func TestCurrentClaudeNativeLimitsPreserveCompatibilityOptOut(t *testing.T) {
-	body := []byte(`{"model":"claude-fable-5-2","thinking":{"type":"disabled"},"temperature":1,"top_k":20}`)
-	out, err := normalizeClaudeThinkingRequest(body, true)
-	if err != nil || string(out) != string(body) {
-		t.Fatalf("compatibility request changed: %s, error=%v", out, err)
-	}
-	out = normalizeClaudeSamplingForUpstream(body, true, true)
-	if string(out) != string(body) {
-		t.Fatalf("compatibility sampling changed: %s", out)
+	for _, model := range []string{"claude-fable-5-2", "claude-opus-5-6", "claude-sonnet-5-6"} {
+		body := []byte(`{"model":"` + model + `","thinking":{"type":"disabled"},"temperature":1,"top_k":20}`)
+		out, err := normalizeClaudeThinkingRequest(body, true)
+		if err != nil || string(out) != string(body) {
+			t.Fatalf("compatibility request changed: %s, error=%v", out, err)
+		}
+		out = normalizeClaudeSamplingForUpstream(body, true, true)
+		if string(out) != string(body) {
+			t.Fatalf("compatibility sampling changed: %s", out)
+		}
 	}
 }

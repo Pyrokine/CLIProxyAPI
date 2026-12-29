@@ -6,7 +6,7 @@ func TestLatestMediaModelsStayOutOfCodexTextSelection(t *testing.T) {
 	ids := []string{
 		"gpt-image-2.6-flare", "gpt-image-2.6-sunburst", "openai/gpt-image-2.6-flare",
 		"grok-imagine-video-1.5-lite", "xai/grok-imagine-video-1.5-lite",
-		"muse-image-1.0", "meta/muse-image-1.0", "muse-voice-transcribe-1.0",
+		"muse-image-1.0", "meta/muse-image-1.0", "muse-image-2.0", "meta/muse-image-2.0", "muse-voice-transcribe-1.0",
 	}
 	input := []map[string]any{{"id": "gpt-6.1-sol"}}
 	for _, id := range ids {

@@ -1466,6 +1466,8 @@ func TestNormalizeKimiUpstreamModel(t *testing.T) {
 		{"kimi-k2.7-code[1m](high)", "kimi-for-coding(high)"},
 		{"k2.7-code", "kimi-for-coding"},
 		{"k2.7-code-highspeed", "kimi-for-coding-highspeed"},
+		{"kimi-k3.2-flash", "k3.2-flash"},
+		{"kimi-k3.2-flash[1m](high)", "k3.2-flash(high)"},
 		{"kimi-k2.8", "kimi-for-coding"},
 		{"kimi-k2.8-code", "kimi-for-coding"},
 		{"Kimi-K2.8", "kimi-for-coding"},

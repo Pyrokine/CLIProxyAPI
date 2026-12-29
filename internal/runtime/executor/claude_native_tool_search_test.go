@@ -29,6 +29,9 @@ func TestClaudeNativeToolSearchExecutorEntries(t *testing.T) {
 	}{
 		{name: "default-off", model: nativeClaudeSearchModel},
 		{name: "first-party", model: nativeClaudeSearchModel, enabled: true, want: true},
+		{name: "opus-5.6", model: "claude-opus-5-6", enabled: true, want: true},
+		{name: "sonnet-5.6", model: "claude-sonnet-5-6", enabled: true, want: true},
+		{name: "lookalike", model: "claude-opus-5-6-custom", enabled: true},
 		{name: "first-party-explicit-off", model: nativeClaudeSearchModel, enabled: true, optIn: new(false)},
 		{name: "legacy", model: "claude-sonnet-4-20250514", enabled: true},
 		{name: "unknown", model: "claude-sonnet-5-5-custom", enabled: true},
@@ -78,6 +81,11 @@ func TestClaudeNativeToolSearchExecutorEntries(t *testing.T) {
 											), claudeAdvancedToolUseBeta,
 										) {
 											t.Error("native tool search beta was not included")
+										}
+										if (route.model == "claude-opus-5-6" || route.model == "claude-sonnet-5-6") &&
+											(wire.Get("thinking.type").Str != "adaptive" ||
+												wire.Get("output_config.effort").Str != "low") {
+											t.Errorf("5.6 minimum effort = %s", body)
 										}
 										if route.model == nativeClaudeSearchModel &&
 											wire.Get("thinking.type").String() != "between_tools" {

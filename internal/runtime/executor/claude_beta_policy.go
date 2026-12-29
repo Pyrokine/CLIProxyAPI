@@ -285,9 +285,14 @@ func isClaudeSonnet55Model(model string) bool {
 	)
 }
 
+func isClaude56Model(model string) bool {
+	model = strings.TrimSuffix(claudeCanonicalModel(model), "[1m]")
+	return model == "claude-opus-5-6" || model == "claude-sonnet-5-6"
+}
+
 func isClaudeSonnet5Model(model string) bool {
 	model = claudeCanonicalModel(model)
-	if isClaudeSonnet55Model(model) {
+	if isClaudeSonnet55Model(model) || isClaude56Model(model) {
 		return false
 	}
 	return model == "claude-sonnet-5" || strings.HasPrefix(model, "claude-sonnet-5-") || strings.HasPrefix(
@@ -301,13 +306,14 @@ func isClaudeOpus55Model(model string) bool {
 }
 
 func claudeModelUsesProgressDisplay(model string) bool {
-	return isClaudeOpus55Model(model) || isClaudeFableModel(model) ||
+	return isClaude56Model(model) || isClaudeOpus55Model(model) || isClaudeFableModel(model) ||
 		isClaudeSonnet5Model(model) || isClaudeSonnet55Model(model)
 }
 
 func claudeModelHasPerTurnEffort(model string) bool {
 	model = claudeCanonicalModel(model)
-	return isClaudeOpus55Model(model) || isClaudeFableModel(model) || isClaudeHaiku55Model(model)
+	return isClaude56Model(model) || isClaudeOpus55Model(model) ||
+		isClaudeFableModel(model) || isClaudeHaiku55Model(model)
 }
 
 func claudeIncludePerTurnControl(body []byte, requested map[string]bool) bool {

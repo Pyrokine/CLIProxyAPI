@@ -55,7 +55,10 @@ func TestServiceGeminiNativeSearchModelRegistration(t *testing.T) {
 		for _, prefix := range []string{"", "tenant"} {
 			t.Run(
 				provider+"/prefix="+prefix, func(t *testing.T) {
-					const upstream = "gemini-2.5-flash"
+					upstream := "gemini-2.5-flash"
+					if provider == "aistudio" {
+						upstream = "gemini-4-neon"
+					}
 					const alias = "gemini-native-service-fixture"
 					cfg := &config.Config{
 						ForceModelPrefix: true,

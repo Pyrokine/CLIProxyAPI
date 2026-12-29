@@ -1,6 +1,6 @@
 # Model catalog sources
 
-Checked on 2026-11-18
+Catalog update: 2026-12-24
 
 ## Catalog boundaries
 
@@ -26,7 +26,15 @@ or historical metadata first, then the global model reference.
 - [Fable 5.2 migration](https://platform.claude.com/docs/en/models/fable-5-2/migration-guide)
 - [Haiku 5.5 migration](https://platform.claude.com/docs/en/models/haiku-5-5/migration-guide)
 
-Current additions are `claude-fable-5-2` and `claude-haiku-5-5`, each with a 1,000,000-token context and a
+[Opus 5.6](https://platform.claude.com/docs/en/models/opus-5-6/migration-guide) and
+[Sonnet 5.6](https://platform.claude.com/docs/en/models/sonnet-5-6/migration-guide) use `claude-opus-5-6` and
+`claude-sonnet-5-6`. Both have a 1,000,000-token window and 128,000-token synchronous output limit. Native requests
+support [tool search](https://platform.claude.com/docs/en/agents-and-tools/tool-use/tool-search-tool) and
+[structured output](https://platform.claude.com/docs/en/build-with-claude/structured-outputs). Thinking stays adaptive.
+Choose low, medium, high, xhigh, or max effort. Manual budgets, disabled or between-tools thinking, and forced tool
+choices are invalid. CPA omits sampling parameters. Opus 5.6 has a 30-day retention requirement unless exempted.
+
+`claude-fable-5-2` and `claude-haiku-5-5` each have a 1,000,000-token context and a
 128,000-token output limit. Both use adaptive thinking and five effort levels. Fable 5.2 keeps thinking enabled and
 rejects manual thinking budgets and forced tool choices. Haiku 5.5 permits disabled thinking through high effort and
 accepts forced tool choices. Both omit temperature, top_p, and top_k.
@@ -35,8 +43,8 @@ Fable 5.1 and Fable 5.2 share the existing progress-update path. Haiku 5.5 has p
 outside that progress classification. Sonnet 5.5 retains the `none` to `between_tools` conversion. New requests and
 history must follow the model's thinking-block, prefill, toolset, and account-binding rules in the migration guides.
 
-Retired Opus 4, Opus 4.1, Sonnet 4, Sonnet 3.7, and Haiku 3.5 snapshots remain lookup-only. Fable and Mythos restricted
-access requirements continue to apply to each account; restricted models are not added from a family name alone.
+Retired Opus 4, Opus 4.1, Sonnet 4.5, Sonnet 4, Sonnet 3.7, and Haiku 3.5 snapshots remain lookup-only.
+Fable and Mythos require account-specific access to the exact model.
 
 ## OpenAI and Codex
 
@@ -47,7 +55,10 @@ access requirements continue to apply to each account; restricted models are not
 - [Runtime provider catalog](https://raw.githubusercontent.com/router-for-me/models/refs/heads/main/models.json)
 - [Runtime client mirror][codex-mirror]
 
-Paid Codex sections add `gpt-6.2-astra`, `gpt-6.2-sol`, and `gpt-6.1-terra`. Their default client context limits are
+The paid plans include `gpt-6.3-astra` with Standard and Fast options. The Free and paid sections keep their
+respective account-based inventories. Cyber, Law, Healthcare, and Rosalind prices are independent of plan access.
+
+Paid Codex sections include `gpt-6.2-astra`, `gpt-6.2-sol`, and `gpt-6.1-terra`. Their default client context limits are
 272,000, 500,000, and 500,000 tokens. GPT-6.1 Sol also uses 500,000. GPT-5.6 client routes retain their current
 272,000-token defaults. The client manifest's maximum context and minimum client version remain separate fields.
 The new dedicated client rows use the official templates and retain `base_instructions` for CPA's existing client
@@ -77,8 +88,9 @@ OpenAI and Codex Fast sends `service_tier=priority` for exact models with publis
 Codex Responses. Standard explicitly sends `service_tier=default`; omitting the field would inherit the upstream
 project setting. Account and plan access are checked by the upstream service.
 
-Claude Fast sends `speed=fast` for Fable 5.2, Mythos 5.2, Opus 5.5, Opus 5, and Opus 4.8. Standard sends
-`speed=standard`. Opus 5 and Opus 4.8 retain the required Fast beta header; Opus 4.8 Fast retires on 2026-11-30.
+Claude Fast sends `speed=fast` for Fable 5.2, Mythos 5.2, Opus 5.5, and Opus 5. Standard sends `speed=standard`.
+Opus 4.8 Fast retired on 2026-11-30; older saved selections remain readable. Cloud-specific Fast access for Opus 5.6
+does not enable Fast on the direct Claude API.
 Foundry's separate `-fast` deployment IDs keep their own routing contract.
 
 Explicit payload overrides and filters retain priority over the model selection. Token counting and Responses compact
@@ -114,8 +126,16 @@ unverified. Modality and per-image billing conditions are recorded in the price 
 - [Nano Banana 2.1](https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/gemini/nano-banana-2-1)
 - [Antigravity models](https://antigravity.google/docs/models)
 
-Gemini API, AI Studio, and Vertex add the documented GenerateContent models `gemini-4-carbon`, `gemini-4-argon`,
-`gemini-4-hydrogen`, and `gemini-nano-banana-2.1`. Carbon and Argon use low/medium/high effort; Hydrogen also supports
+Gemini API, AI Studio, and Vertex list [Neon](https://aistudio.google.com/docs/models/gemini-4-neon) and
+[Helium](https://aistudio.google.com/docs/models/gemini-helium). Both support search and 65,536 tokens in a single
+output segment within a 1,048,576-token window. Neon takes low through xhigh effort; Helium also accepts minimal.
+[Google AI Ultra](https://aistudio.google.com/docs/google-ai-plan-in-other-apps) adds Helium to its separate plan
+inventory. Search on the Developer API does not establish a plan entitlement.
+
+[Nano Banana 3](https://aistudio.google.com/docs/models/gemini-nano-banana-3) accepts text, images and video, and
+returns text or images. It does not advertise explicit cache creation. Vertex serves it at the global endpoint.
+
+Carbon and Argon use low/medium/high effort; Hydrogen also supports
 xhigh. Their catalog thinking metadata is level-only, so the existing applier sends `thinkingLevel` rather than a
 numeric thinking budget.
 
@@ -128,14 +148,16 @@ history support replay; stream image indices remain distinct across frames. Gemi
 AI Studio relay preparation have offline contract coverage when the exact model is routed through those channels.
 Actual channel entitlement and the AI Studio relay round trip remain unverified.
 
-Vertex 2.5 Pro, Flash, and Flash-Lite retired on 2026-10-20. The five retained Imagen exact endpoints retired on
-2026-06-30. They are lookup-only in those channels. Vertex 3.6 Flash remains listed on the check date and is scheduled
-for retirement on 2026-11-19. Developer API lifecycle dates remain independent of Vertex dates.
+Vertex 2.5 Pro, Flash, and Flash-Lite retired on 2026-10-20. The five retained Imagen endpoints retired on
+2026-06-30. Those IDs remain available for historical lookup. The
+[Vertex lifecycle table](https://docs.cloud.google.com/gemini/platform/models/model-versions) lists 2027-01-28 for
+3.6 and 3.7 Flash. AI Studio no longer offers 2.5 Pro, 2.5 Flash, 3.5 Flash, 3.7 Flash or 4 Argon in its picker.
+The Developer API retains its own documented redirects for these IDs.
 
-Closed previews leave their affected default sections and retain historical lookup. Existing API routing aliases and
-CLI compatibility entries keep their channel identity. Public API IDs are not copied into Gemini CLI or Antigravity
-without exact channel evidence. The new Antigravity CLI slugs have no verified Cloud Code wire mapping and remain
-outside automatic expansion. Live, TTS, Omni, embeddings, and transcription keep their dedicated endpoint contracts.
+Closed previews remain available for historical lookup. Gemini CLI and Antigravity retain their own model IDs.
+The [channel catalog][channels] lists five Antigravity variants: 3.8 Flash tiered, Argon and Carbon high, Hydrogen
+and Neon xhigh. Search remains unknown until the credential supplies capability data. Live, TTS, Omni, embeddings,
+and transcription use dedicated endpoints.
 
 ## DeepSeek
 
@@ -144,11 +166,10 @@ outside automatic expansion. Live, TTS, Omni, embeddings, and transcription keep
 - [Anthropic-compatible API](https://api-docs.deepseek.com/guides/anthropic_api/)
 - [Change history](https://api-docs.deepseek.com/updates/)
 
-Defaults use `deepseek-flash` and `deepseek-v4-pro`. Flash currently serves DeepSeek V4.1 Flash 1017 and accepts text
-and
-images. Pro accepts text. Both keep the existing 1,048,576 context value and the documented 393,216 output maximum.
-The source labels the context as 1M without expanding its integer value. Anthropic effort aliases remain distinct from
-the narrower OpenAI-compatible effort list; manual thinking budgets are ignored by the DeepSeek endpoint.
+Defaults use `deepseek-flash` and `deepseek-v4-pro`. Since 2026-12-14, Flash serves DeepSeek V4.1 Flash 1214 and
+accepts text and images. Pro accepts text. Both have a documented output limit of 393,216 tokens. The provider
+lists the context as 1M; CPA retains 1,048,576 tokens. The Anthropic endpoint accepts more effort aliases than the
+OpenAI-compatible endpoint. DeepSeek ignores manual thinking budgets.
 
 `deepseek-v4-flash` and `deepseek-v4-flash-vision-exp` are temporary compatibility redirects to Flash. They retain
 lookup and price-only records. Their final alias removal date is unknown. Runtime discovery uses the existing
@@ -161,9 +182,9 @@ account-authenticated `/models` path when the user invokes it.
 - [Kimi Coding models](https://www.kimi.com/code/docs/kimi-code/models.html)
 - [Coding release history](https://www.kimi.com/code/docs/en/kimi-code/whats-new.html)
 
-Coding adds `kimi-k3.1-pro` and `kimi-k3.1-pro-highspeed`; the existing normalizer sends `k3.1-pro` and
-`k3.1-pro-highspeed`. These routes have a 1,048,576-token context and low/high/max effort. The Coding documentation does
-not publish a separate output maximum, so the new records omit it.
+Kimi Code routes `kimi-k3.2-flash`, `kimi-k3.1-pro`, and `kimi-k3.1-pro-highspeed` to `k3.2-flash`, `k3.1-pro`,
+and `k3.1-pro-highspeed`, respectively. Each has a 1,048,576-token context and low/high/max effort. Kimi Code
+publishes no separate output limit for these routes.
 
 The fixed `kimi-k2.8`, `kimi-k2.8-code`, and `kimi-k3-256k` entries remain. The two K2.8 names and the regular K2.7 Code
 compatibility name select `kimi-for-coding`, currently K2.8 Preview. Disabling thinking selects the documented
@@ -181,10 +202,12 @@ membership and quota consumption.
 Qwen OAuth currently lists `coder-model`, described as Qwen 3.7 Max with vision. Its current context and output maxima
 are unspecified by those constants. The previous coder-plus, coder-flash, and vision OAuth entries remain lookup-only.
 
-Model Studio compatibility defaults add Qwen4 Max, current Qwen 3.8 variants, Coder Flash, and VL Plus. Qwen4 has a
-1,000,000-token context, a 131,072 non-thinking output maximum, and a 262,144 thinking output maximum. These API model
-names require a configured compatible endpoint. Coder Next and the affected legacy hosted Qwen3 models retired on
-2026-10-10. Their historical prices do not restore OAuth or hosted-API availability.
+Model Studio compatibility defaults include
+[Qwen4 35B A3B](https://www.alibabacloud.com/help/en/model-studio/qwen4-35b-a3b),
+[Qwen3.7 Plus](https://www.alibabacloud.com/help/en/model-studio/qwen3-7-plus), Qwen4 Max, Qwen 3.8 variants,
+Coder Flash, and VL Plus. Qwen4 has a 1,000,000-token context and allows 131,072 output tokens without thinking or
+262,144 with thinking. These models require a configured compatible endpoint. Coder Next and the affected legacy
+hosted Qwen3 models retired on 2026-10-10. Their price records remain available for historical requests.
 
 ## GLM and MiniMax
 
@@ -194,18 +217,21 @@ names require a configured compatible endpoint. Coder Next and the affected lega
 - [MiniMax current and retired models](https://platform.minimax.io/docs/faq/models)
 - [MiniMax OpenAI-compatible API](https://platform.minimax.io/docs/api-reference/text-chat-openai)
 
-GLM compatibility defaults include `glm-5.3-flashx` and `glm-5.3-flashx-legal`. API availability, Coding Plan access,
-and the mainland CNY and international USD price tables remain separate facts.
+GLM compatibility defaults include [`glm-5.4`](https://docs.z.ai/guides/llm/glm-5.4), `glm-5.3-flashx` and
+`glm-5.3-flashx-legal`. Coding Plan access is separate from API access. The catalog uses the international USD
+price table for API estimates and keeps mainland CNY pricing separate.
 
-MiniMax compatibility defaults use `MiniMax-M3` and `MiniMax-M3.1-Flash`. M3.1 Flash has mandatory adaptive thinking,
+[MiniMax M4](https://platform.minimax.io/docs/guides/text-generation) and `MiniMax-M4-Highspeed` are separate
+compatible API IDs, each with adaptive thinking. Highspeed is a pay-as-you-go model, not a `service_tier` setting.
+MiniMax also retains `MiniMax-M3` and `MiniMax-M3.1-Flash`. M3.1 Flash has mandatory adaptive thinking,
 five effort levels, and no Priority tier. M2.7 and M2.5 pay-as-you-go endpoints retired on 2026-11-18. M Plan and Token
 Plan aliases have forwarded their old names to M3.1 Flash since 2026-10-19. Existing user routes and historical IDs
 remain independently configured.
 
 ## xAI and Meta
 
-- [xAI models](https://docs.x.ai/developers/models)
-- [xAI pricing](https://docs.x.ai/developers/pricing)
+- [xAI models](https://docs.grok.com/developers/models)
+- [xAI pricing](https://docs.grok.com/developers/pricing)
 - [Meta models](https://dev.meta.ai/docs/models)
 - [Meta image generation](https://dev.meta.ai/docs/image-generation)
 - [Meta file transcription](https://dev.meta.ai/docs/speech-to-text)

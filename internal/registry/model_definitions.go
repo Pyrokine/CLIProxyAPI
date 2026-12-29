@@ -372,11 +372,15 @@ func upsertModelInfos(models []*ModelInfo, extras ...*ModelInfo) []*ModelInfo {
 
 func legacyStaticLookupModelsByChannel(channel string) []*ModelInfo {
 	channel = strings.ToLower(strings.TrimSpace(channel))
-	if channel == "gemini-interactions" {
+	switch channel {
+	case "gemini-interactions":
 		channel = "gemini"
-	}
-	if channel == "kimi-ai" || channel == "kimi.ai" || channel == "kimi.com" {
+	case "kimi-ai", "kimi.ai", "kimi.com":
 		channel = "kimi"
+	case "x-ai", "grok":
+		channel = "xai"
+	case "muse":
+		channel = "meta"
 	}
 	var models []*ModelInfo
 	if catalog := embeddedModelsCatalog(); catalog != nil {

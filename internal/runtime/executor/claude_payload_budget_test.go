@@ -84,6 +84,8 @@ func TestClaudePreservedThinkingBindingUsesWireModelAndPayloadRules(t *testing.T
 		filter                                             bool
 	}{
 		{name: "Fable 5.2 default", model: "claude-fable-5-2", wantMode: "adaptive", wantBinding: "drop_block"},
+		{name: "Opus 5.6 default", model: "claude-opus-5-6", wantMode: "adaptive", wantBinding: "drop_block"},
+		{name: "Sonnet 5.6 default", model: "claude-sonnet-5-6", wantMode: "adaptive", wantBinding: "drop_block"},
 		{
 			name: "native policy", model: "claude-opus-5-5",
 			thinking: `,"thinking":{"type":"adaptive","block_binding":{"prefix_mismatch_behavior":"error"}}`,

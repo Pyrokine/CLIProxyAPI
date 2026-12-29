@@ -137,6 +137,9 @@ func inferGroup(provider, name string) string {
 		}
 		return "GPT Other"
 	case "Gemini":
+		if lower == "gemini-helium" {
+			return "Gemini Helium"
+		}
 		if strings.HasPrefix(lower, "imagen-") {
 			return "Imagen"
 		}

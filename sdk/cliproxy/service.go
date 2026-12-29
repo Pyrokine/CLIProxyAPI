@@ -5424,6 +5424,11 @@ func buildConfigModels[T modelEntry](models []T, ownedBy, modelType string) []*M
 		var catalogThinking *registry.ThinkingSupport
 		if name != "" {
 			upstream := registry.LookupStaticModelInfoByChannel(name, channel)
+			if upstream != nil && (channel == "gemini" || channel == "vertex" || channel == "aistudio") {
+				info.SupportedInputModalities = append([]string(nil), upstream.SupportedInputModalities...)
+				info.SupportedOutputModalities = append([]string(nil), upstream.SupportedOutputModalities...)
+				info.SupportedGenerationMethods = append([]string(nil), upstream.SupportedGenerationMethods...)
+			}
 			// 显式配置允许跨 Provider 型号，渠道内的历史能力优先
 			if upstream == nil {
 				upstream = registry.LookupStaticModelInfo(name)

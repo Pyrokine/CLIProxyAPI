@@ -815,13 +815,18 @@ func TestModelCatalogDocumentedCompatibilityModelsRequireRuntime(t *testing.T) {
 		provider string
 		channel  string
 	}{
-		"qwen3.8-max":        {provider: "Qwen", channel: "openai-compatibility"},
-		"qwen3.8-max-0902":   {provider: "Qwen", channel: "openai-compatibility"},
-		"qwen3.8-flash":      {provider: "Qwen", channel: "openai-compatibility"},
-		"qwen4-max":          {provider: "Qwen", channel: "openai-compatibility"},
-		"MiniMax-M3":         {provider: "MiniMax", channel: "openai-compatibility"},
-		"MiniMax-M3.1-Flash": {provider: "MiniMax", channel: "openai-compatibility"},
-		"glm-5.3-flashx":     {provider: "GLM", channel: "openai-compatibility"},
+		"qwen3.8-max":          {provider: "Qwen", channel: "openai-compatibility"},
+		"qwen3.8-max-0902":     {provider: "Qwen", channel: "openai-compatibility"},
+		"qwen3.8-flash":        {provider: "Qwen", channel: "openai-compatibility"},
+		"qwen4-max":            {provider: "Qwen", channel: "openai-compatibility"},
+		"qwen4-35b-a3b":        {provider: "Qwen", channel: "openai-compatibility"},
+		"qwen3.7-plus":         {provider: "Qwen", channel: "openai-compatibility"},
+		"glm-5.4":              {provider: "GLM", channel: "openai-compatibility"},
+		"MiniMax-M4":           {provider: "MiniMax", channel: "openai-compatibility"},
+		"MiniMax-M4-Highspeed": {provider: "MiniMax", channel: "openai-compatibility"},
+		"MiniMax-M3":           {provider: "MiniMax", channel: "openai-compatibility"},
+		"MiniMax-M3.1-Flash":   {provider: "MiniMax", channel: "openai-compatibility"},
+		"glm-5.3-flashx":       {provider: "GLM", channel: "openai-compatibility"},
 	}
 	for modelID, want := range models {
 		row, ok := findModelCatalogResponseRow(response.Models, modelID)

@@ -215,12 +215,13 @@ func TestAntigravitySearchRequiresEvidenceInSameThinkingGroup(t *testing.T) {
 func TestGoogleUltraCatalogAndFallback(t *testing.T) {
 	preserveLookupTestCatalog(t)
 	models := GetGoogleUltraModels()
-	if len(models) != 5 {
+	if len(models) != 6 {
 		t.Fatalf("Google Ultra plans: %d", len(models))
 	}
 	for id, levels := range map[string][]string{
 		"gemini-4-hydrogen":        {"low", "medium", "high", "xhigh"},
 		"gemini-4-neon":            {"low", "medium", "high", "xhigh"},
+		"gemini-helium":            {"minimal", "low", "medium", "high", "xhigh"},
 		"gemini-4-carbon":          {"low", "medium", "high"},
 		"gemini-3.5-flash-lite":    {"minimal", "low", "medium", "high"},
 		"gemini-flash-lite-latest": {"minimal", "low", "medium", "high"},
@@ -244,7 +245,7 @@ func TestGoogleUltraCatalogAndFallback(t *testing.T) {
 		t.Fatal(err)
 	}
 	models[0].ID = "changed"
-	if fallback := GetGoogleUltraModels(); len(fallback) != 5 || fallback[0].ID == "changed" {
+	if fallback := GetGoogleUltraModels(); len(fallback) != 6 || fallback[0].ID == "changed" {
 		t.Fatal("missing or mutable Google Ultra fallback")
 	}
 }
@@ -253,6 +254,7 @@ func TestNanoBanana3GenerationCapabilities(t *testing.T) {
 	for _, channel := range []string{"gemini", "vertex", "aistudio"} {
 		model := LookupStaticModelInfoByChannel("gemini-nano-banana-3", channel)
 		if model == nil || model.InputTokenLimit != 131072 || model.OutputTokenLimit != 65536 ||
+			slices.Contains(model.SupportedGenerationMethods, "createCachedContent") ||
 			model.Name != "models/gemini-nano-banana-3" || !slices.Contains(model.SupportedInputModalities, "video") ||
 			!slices.Contains(model.SupportedOutputModalities, "image") || model.Thinking == nil ||
 			!slices.Equal(model.Thinking.Levels, []string{"minimal", "medium", "high"}) ||

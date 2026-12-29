@@ -29,8 +29,11 @@ func TestGeminiResponsesWebSearchUsesCatalogMetadata(t *testing.T) {
 			t.Run(
 				provider.name+"/"+map[bool]string{true: "native", false: "explicit-false"}[search], func(t *testing.T) {
 					modelID := "gemini-2.5-flash"
-					if provider.name == "vertex" {
+					switch provider.name {
+					case "vertex":
 						modelID = "gemini-3.8-flash"
+					case "aistudio":
+						modelID = "gemini-helium"
 					}
 					var info *registry.ModelInfo
 					for _, model := range provider.models() {
