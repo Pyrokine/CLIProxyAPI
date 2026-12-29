@@ -205,6 +205,38 @@ type tokenResponse struct {
 	} `json:"account"`
 }
 
+func (tokenResp *tokenResponse) tokenData() TokenData {
+	return TokenData{
+		AccessToken:      tokenResp.AccessToken,
+		RefreshToken:     tokenResp.RefreshToken,
+		Email:            tokenResp.Account.EmailAddress,
+		AccountUUID:      tokenResp.Account.UUID,
+		OrganizationUUID: tokenResp.Organization.UUID,
+		OrganizationName: tokenResp.Organization.Name,
+		OrganizationType: strings.TrimSpace(tokenResp.Organization.OrganizationType),
+		RateLimitTier:    strings.TrimSpace(tokenResp.Organization.RateLimitTier),
+		Expire:           time.Now().Add(time.Duration(tokenResp.ExpiresIn) * time.Second).Format(time.RFC3339),
+	}
+}
+
+func (data *TokenData) applyProfile(profile *OAuthProfile) {
+	if value := strings.TrimSpace(profile.Account.Email); value != "" {
+		data.Email = value
+	}
+	if value := strings.TrimSpace(profile.Account.UUID); value != "" {
+		data.AccountUUID = value
+	}
+	if value := strings.TrimSpace(profile.Organization.UUID); value != "" {
+		data.OrganizationUUID = value
+	}
+	if value := strings.TrimSpace(profile.Organization.Name); value != "" {
+		data.OrganizationName = value
+	}
+	data.ProfileResolved = true
+	data.OrganizationType = strings.TrimSpace(profile.Organization.OrganizationType)
+	data.RateLimitTier = strings.TrimSpace(profile.Organization.RateLimitTier)
+}
+
 // authorizationCodeExchangeRequest is the authorization-code exchange body.
 // Field order is significant: it mirrors the key order observed in native
 // Claude Code 2.1.220 traffic to platform.claude.com/v1/oauth/token.
@@ -507,42 +539,17 @@ func (o *Auth) ExchangeCodeForTokens(ctx context.Context, code, state string, pk
 		return nil, errDeviceIDs
 	}
 
-	// Create token data.
-	TokenData := TokenData{
-		AccessToken:      tokenResp.AccessToken,
-		RefreshToken:     tokenResp.RefreshToken,
-		Email:            tokenResp.Account.EmailAddress,
-		AccountUUID:      tokenResp.Account.UUID,
-		OrganizationUUID: tokenResp.Organization.UUID,
-		OrganizationName: tokenResp.Organization.Name,
-		OrganizationType: strings.TrimSpace(tokenResp.Organization.OrganizationType),
-		RateLimitTier:    strings.TrimSpace(tokenResp.Organization.RateLimitTier),
-		Expire:           time.Now().Add(time.Duration(tokenResp.ExpiresIn) * time.Second).Format(time.RFC3339),
-	}
+	data := tokenResp.tokenData()
 
 	// Replay the native login companion lookups and let the profile response win
 	// where it carries identity the token response omitted.
 	if profile := o.inspectOAuthAccount(ctx, tokenResp.AccessToken); profile != nil {
-		if value := strings.TrimSpace(profile.Account.UUID); value != "" {
-			TokenData.AccountUUID = value
-		}
-		if value := strings.TrimSpace(profile.Account.Email); value != "" {
-			TokenData.Email = value
-		}
-		if value := strings.TrimSpace(profile.Organization.UUID); value != "" {
-			TokenData.OrganizationUUID = value
-		}
-		if value := strings.TrimSpace(profile.Organization.Name); value != "" {
-			TokenData.OrganizationName = value
-		}
-		TokenData.ProfileResolved = true
-		TokenData.OrganizationType = strings.TrimSpace(profile.Organization.OrganizationType)
-		TokenData.RateLimitTier = strings.TrimSpace(profile.Organization.RateLimitTier)
+		data.applyProfile(profile)
 	}
 
 	// Create auth bundle.
 	bundle := &AuthBundle{
-		TokenData:   TokenData,
+		TokenData:   data,
 		DeviceIDs:   deviceIDs,
 		LastRefresh: time.Now().Format(time.RFC3339),
 	}
@@ -684,38 +691,14 @@ func (o *Auth) refreshTokensSingleFlight(ctx context.Context, refreshToken strin
 	if strings.TrimSpace(tokenResp.RefreshToken) == "" {
 		tokenResp.RefreshToken = refreshToken
 	}
-	data := &TokenData{
-		AccessToken:      tokenResp.AccessToken,
-		RefreshToken:     tokenResp.RefreshToken,
-		Email:            tokenResp.Account.EmailAddress,
-		AccountUUID:      tokenResp.Account.UUID,
-		OrganizationUUID: tokenResp.Organization.UUID,
-		OrganizationName: tokenResp.Organization.Name,
-		OrganizationType: strings.TrimSpace(tokenResp.Organization.OrganizationType),
-		RateLimitTier:    strings.TrimSpace(tokenResp.Organization.RateLimitTier),
-		Expire:           time.Now().Add(time.Duration(tokenResp.ExpiresIn) * time.Second).Format(time.RFC3339),
-	}
+	data := tokenResp.tokenData()
 	profile, errProfile := o.FetchOAuthProfile(ctx, tokenResp.AccessToken)
 	if errProfile != nil {
 		log.Warnf("fetch Claude OAuth profile after refresh: %v", errProfile)
-		return data, nil
+		return &data, nil
 	}
-	if value := strings.TrimSpace(profile.Account.Email); value != "" {
-		data.Email = value
-	}
-	if value := strings.TrimSpace(profile.Account.UUID); value != "" {
-		data.AccountUUID = value
-	}
-	if value := strings.TrimSpace(profile.Organization.UUID); value != "" {
-		data.OrganizationUUID = value
-	}
-	if value := strings.TrimSpace(profile.Organization.Name); value != "" {
-		data.OrganizationName = value
-	}
-	data.ProfileResolved = true
-	data.OrganizationType = strings.TrimSpace(profile.Organization.OrganizationType)
-	data.RateLimitTier = strings.TrimSpace(profile.Organization.RateLimitTier)
-	return data, nil
+	data.applyProfile(profile)
+	return &data, nil
 }
 
 // CreateTokenStorage creates a new TokenStorage from auth bundle and user info.

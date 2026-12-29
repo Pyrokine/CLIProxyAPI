@@ -12872,9 +12872,13 @@ func (m *Manager) refreshAuthWithLimit(ctx context.Context, job *autoRefreshJob)
 		if canDefer && errors.Is(err, authfile.ErrRefreshDeferred) {
 			job.retryAt = time.Now().Add(refreshCheckInterval)
 			log.Debugf("background refresh for %s: %v", job.id, err)
+		} else if errors.Is(err, errRefreshUnchanged) {
+			job.retryAt = m.unchangedRefreshRetryAt(ctx, job.id, time.Now())
 		}
 	}
 }
+
+var errRefreshUnchanged = errors.New("credential refresh returned unchanged credentials")
 
 func supportsRefreshDeferral(auth *Auth) bool {
 	switch strings.ToLower(strings.TrimSpace(auth.Provider)) {
@@ -12897,8 +12901,23 @@ func (m *Manager) snapshotAuths() []*Auth {
 	return out
 }
 
+// ErrCredentialRefreshUnavailable indicates that local renewal needs a new login.
+var ErrCredentialRefreshUnavailable = errors.New("auth does not support token refresh")
+
+// ClaudeRefreshUnavailable reports a local Claude credential that needs a new grant for renewal.
+func (m *Manager) ClaudeRefreshUnavailable(a *Auth) bool {
+	if a == nil || !strings.EqualFold(strings.TrimSpace(a.Provider), "claude") || executorKeyFromAuth(a) != "claude" ||
+		m.HomeEnabled() || IsPluginVirtualAuth(a) {
+		return false
+	}
+	if evaluator, ok := a.Runtime.(RefreshEvaluator); ok && evaluator != nil {
+		return false
+	}
+	return credentialStringValue(a.Metadata, "refresh_token", "refreshToken") == ""
+}
+
 func (m *Manager) shouldRefresh(a *Auth, now time.Time) bool {
-	if authAutoRefreshRestricted(a) {
+	if authAutoRefreshRestricted(a) || m.ClaudeRefreshUnavailable(a) {
 		return false
 	}
 	if !a.NextRefreshAfter.IsZero() && now.Before(a.NextRefreshAfter) {
@@ -12914,56 +12933,74 @@ func (m *Manager) shouldRefresh(a *Auth, now time.Time) bool {
 	if evaluator, ok := a.Runtime.(RefreshEvaluator); ok && evaluator != nil {
 		return evaluator.ShouldRefresh(now, a)
 	}
-	if strings.EqualFold(strings.TrimSpace(a.Provider), "codex") && executorKeyFromAuth(a) == "codex" &&
-		!m.HomeEnabled() && !IsPluginVirtualAuth(a) {
+	local := !m.HomeEnabled() && !IsPluginVirtualAuth(a)
+	codex := local && strings.EqualFold(strings.TrimSpace(a.Provider), "codex") && executorKeyFromAuth(a) == "codex"
+	if codex {
 		token, _ := a.Metadata["refresh_token"].(string)
 		if strings.TrimSpace(token) == "" {
 			return false // Only the executor can decide whether supplemental SIWC renewal is due.
 		}
-	}
-
-	lastRefresh := a.LastRefreshedAt
-	if lastRefresh.IsZero() {
-		if ts, ok := authLastRefreshTimestamp(a); ok {
-			lastRefresh = ts
-		}
-	}
-
-	expiry, hasExpiry := a.ExpirationTime()
-
-	if interval := authPreferredInterval(a); interval > 0 {
-		if hasExpiry && !expiry.IsZero() {
-			if !expiry.After(now) {
-				return true
-			}
-			if expiry.Sub(now) <= interval {
-				return true
-			}
-		}
-		if lastRefresh.IsZero() {
+		if authAccessToken(a) == "" {
 			return true
 		}
-		return now.Sub(lastRefresh) >= interval
 	}
 
-	provider := strings.ToLower(a.Provider)
-	lead := ProviderRefreshLead(provider, a.Runtime)
-	if lead == nil {
+	lead, preferred := authRefreshLead(a)
+	if lead <= 0 {
 		return false
 	}
-	if *lead <= 0 {
-		if hasExpiry && !expiry.IsZero() {
-			return now.After(expiry)
-		}
-		return false
+	last := a.LastRefreshedAt
+	stamp, _ := authLastRefreshTimestamp(a)
+	// A supplemental SIWC renewal also updates LastRefreshedAt, but not the outer grant's timestamp.
+	if siwc, _ := a.Metadata["siwc"].(map[string]any); (codex && len(siwc) > 0) || stamp.After(last) {
+		last = stamp
 	}
-	if hasExpiry && !expiry.IsZero() {
-		return expiry.Sub(now) <= *lead
+	expiry, _ := a.ExpirationTime()
+	intervalElapsed := last.IsZero() || now.Sub(last) >= lead
+	if expiry.IsZero() {
+		return intervalElapsed
 	}
-	if !lastRefresh.IsZero() {
-		return now.Sub(lastRefresh) >= *lead
+	if preferred && intervalElapsed {
+		return true
 	}
-	return true
+	due := expiry.Add(-lead)
+	if local && !last.IsZero() && !due.After(last) && expiry.After(last) && !a.hasRejectedAccessToken() {
+		due = last.Add(ineffectiveRefreshDelay(expiry.Sub(last), lead))
+	}
+	return !now.Before(due)
+}
+
+func authRefreshLead(a *Auth) (time.Duration, bool) {
+	if interval := authPreferredInterval(a); interval > 0 {
+		return interval, true
+	}
+	if lead := ProviderRefreshLead(a.Provider, a.Runtime); lead != nil {
+		return *lead, false
+	}
+	return 0, false
+}
+
+func (m *Manager) unchangedRefreshRetryAt(ctx context.Context, id string, now time.Time) time.Time {
+	a, ok := m.GetByID(id)
+	if !ok || m.HomeEnabled() || IsPluginVirtualAuth(a) {
+		return time.Time{}
+	}
+	if _, external := a.Runtime.(RefreshEvaluator); external {
+		return time.Time{}
+	}
+	if IsSupplementalAuthRefresh(ctx) || a.hasRejectedAccessToken() {
+		return now.Add(refreshIneffectiveBackoff)
+	}
+	lead, _ := authRefreshLead(a)
+	expiry, _ := a.ExpirationTime()
+	return now.Add(ineffectiveRefreshDelay(expiry.Sub(now), lead))
+}
+
+func ineffectiveRefreshDelay(remaining, lead time.Duration) time.Duration {
+	if remaining <= 0 || lead <= 0 || remaining > lead {
+		return refreshIneffectiveBackoff
+	}
+	return min(remaining, max(remaining/2, refreshIneffectiveBackoff))
 }
 
 func authPreferredInterval(a *Auth) time.Duration {
@@ -13133,7 +13170,7 @@ func (m *Manager) markRefreshPending(id string, generation uint64, now time.Time
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	auth := m.auths[id]
-	if authAutoRefreshRestricted(auth) || auth.Generation != generation {
+	if authAutoRefreshRestricted(auth) || auth.Generation != generation || m.ClaudeRefreshUnavailable(auth) {
 		return nil
 	}
 	if m.autoRefreshJobs[id] != nil || !auth.NextRefreshAfter.IsZero() && now.Before(auth.NextRefreshAfter) {
@@ -13323,7 +13360,8 @@ func (m *Manager) tryRefreshAfterUnauthorized(
 	if !isUnauthorizedError(execErr) {
 		return auth, false
 	}
-	if auth.Generation == 0 || auth.AuthKind() == AuthKindAPIKey || hasTerminalUnauthorizedAuthFailure(auth) {
+	if auth.Generation == 0 || auth.AuthKind() == AuthKindAPIKey || hasTerminalUnauthorizedAuthFailure(auth) ||
+		m.ClaudeRefreshUnavailable(auth) {
 		return auth, false
 	}
 	if evaluator, ok := ExecutorCapability[UnauthorizedRefreshEvaluator](executor); ok {
@@ -13672,6 +13710,9 @@ func (m *Manager) refreshAuthForRequest(
 		}
 	}
 
+	if m.ClaudeRefreshUnavailable(auth) {
+		return nil, ErrCredentialRefreshUnavailable
+	}
 	if refreshReason != authRefreshManual && !pendingRefresh && auth.refreshError != nil &&
 		auth.NextRefreshAfter.After(time.Now()) {
 		return nil, auth.refreshError
@@ -13814,7 +13855,7 @@ func (m *Manager) refreshAuthForRequest(
 	}
 	if updated == nil || runtimeAuthCredentialsEqual(updated, auth) &&
 		!(strings.EqualFold(auth.Provider, "devin") && updated.Quota.ObservedAt.After(auth.Quota.ObservedAt)) {
-		return nil, errors.New("credential refresh returned unchanged credentials")
+		return nil, errRefreshUnchanged
 	}
 	var refreshVersionError error
 	var fileRenewal *codexFileRenewal

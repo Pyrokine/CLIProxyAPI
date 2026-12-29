@@ -43,9 +43,11 @@ var (
 )
 
 func validVersion(version string) bool {
-	return strings.TrimSpace(version) != "" && !strings.ContainsFunc(version, func(r rune) bool {
-		return r < 32 || r == 127
-	})
+	return strings.TrimSpace(version) != "" && !strings.ContainsFunc(
+		version, func(r rune) bool {
+			return r < 32 || r == 127
+		},
+	)
 }
 
 func IsConfigured(cfg *config.Config) bool {

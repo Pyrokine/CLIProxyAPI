@@ -412,7 +412,9 @@ func isolateRefreshTransport(base http.RoundTripper) *http.Transport {
 		return nil
 	}
 	isolated := transport.Clone()
-	isolated.DisableKeepAlives = true
+	// Some proxies truncate a response when the request advertises Connection: close.
+	isolated.DisableKeepAlives = false
+	isolated.MaxIdleConnsPerHost = -1
 	//lint:ignore SA1019 Caller-provided transports may still use the legacy DialTLS callback.
 	if isolated.DialTLSContext != nil || isolated.DialTLS != nil ||
 		isolated.Protocols != nil && isolated.Protocols.UnencryptedHTTP2() {
@@ -437,6 +439,17 @@ func isolateRefreshTransport(base http.RoundTripper) *http.Transport {
 		return &refreshWriteProbe{Conn: conn}, nil
 	}
 	return isolated
+}
+
+type refreshResponseBody struct {
+	io.ReadCloser
+	transport *http.Transport
+}
+
+func (b refreshResponseBody) Close() error {
+	err := b.ReadCloser.Close()
+	b.transport.CloseIdleConnections()
+	return err
 }
 
 func (o *Auth) sendRefresh(req *http.Request) (*http.Response, error) {
@@ -476,14 +489,20 @@ func (o *Auth) sendRefresh(req *http.Request) (*http.Response, error) {
 	}
 	req = req.WithContext(httptrace.WithClientTrace(req.Context(), trace))
 	client := *o.httpClient
-	if isolated := isolateRefreshTransport(client.Transport); isolated != nil {
+	isolated := isolateRefreshTransport(client.Transport)
+	if isolated != nil {
 		client.Transport = isolated
-		defer isolated.CloseIdleConnections()
 	}
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	resp, err := client.Do(req)
 	if err == nil {
+		if isolated != nil {
+			resp.Body = refreshResponseBody{ReadCloser: resp.Body, transport: isolated}
+		}
 		return resp, nil
+	}
+	if isolated != nil {
+		isolated.CloseIdleConnections()
 	}
 	var dns *net.DNSError
 	var conn *net.OpError

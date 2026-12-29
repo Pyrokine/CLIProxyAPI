@@ -97,10 +97,12 @@ func (h *Handler) RefreshAuthFile(c *gin.Context) {
 	).Warn("explicit credential refresh failed")
 
 	status := http.StatusBadGateway
-	errorCode := "credential_refresh_failed"
-	if errors.Is(errRefresh, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
+	errorCode := refreshErrorCode(ctx, errRefresh)
+	switch errorCode {
+	case "credential_refresh_timeout":
 		status = http.StatusGatewayTimeout
-		errorCode = "credential_refresh_timeout"
+	case "credential_refresh_unavailable":
+		status = http.StatusConflict
 	}
 	c.JSON(
 		status, authFileRefreshResponse{
@@ -278,6 +280,8 @@ func (h *Handler) refreshAuthFileJob(ctx context.Context, auth *coreauth.Auth) a
 
 func refreshErrorCode(ctx context.Context, err error) string {
 	switch {
+	case errors.Is(err, coreauth.ErrCredentialRefreshUnavailable):
+		return "credential_refresh_unavailable"
 	case errors.Is(err, context.DeadlineExceeded), errors.Is(ctx.Err(), context.DeadlineExceeded):
 		return "credential_refresh_timeout"
 	case errors.Is(err, context.Canceled), errors.Is(ctx.Err(), context.Canceled):

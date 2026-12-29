@@ -733,60 +733,9 @@ func TestTryRefreshAfterUnauthorizedSkipsRuntimeAuthWithIndex(t *testing.T) {
 	}
 }
 
-func TestTryRefreshAfterUnauthorizedSkipsHomeRefreshForRuntimeAuth(t *testing.T) {
-	payload, errMarshal := json.Marshal(
-		homeAuthDispatchResponse{
-			AuthIndex: "returned-index",
-			Auth: Auth{
-				ID:       "ignored-id",
-				Provider: "plugin-provider",
-				Metadata: map[string]any{"access_token": "refreshed"},
-			},
-		},
-	)
-	if errMarshal != nil {
-		t.Fatalf("marshal Home refresh payload: %v", errMarshal)
-	}
-	client := &testHomeRuntimeRefreshClient{heartbeat: true, payload: payload}
-	previous := currentHomeRuntimeRefreshClient
-	currentHomeRuntimeRefreshClient = func() homeRuntimeRefreshClient { return client }
-	t.Cleanup(func() { currentHomeRuntimeRefreshClient = previous })
-
-	manager := NewManager(nil, nil, nil)
-	executor := &unchangedRuntimeRefreshExecutor{}
-	manager.RegisterExecutor(executor)
-	auth := &Auth{
-		ID:         "home-auth",
-		Index:      "home-index",
-		Provider:   "plugin-provider",
-		Generation: 0,
-		Metadata:   map[string]any{"access_token": "expired"},
-	}
-	refreshed, ok := manager.tryRefreshAfterUnauthorized(
-		context.Background(),
-		auth,
-		executor,
-		&Error{HTTPStatus: http.StatusUnauthorized, Message: "unauthorized"},
-		false,
-	)
-	if ok || refreshed != auth || executor.called || client.index != "" {
-		t.Fatalf(
-			"runtime refresh: ok=%v changed=%v executor=%v home index=%q", ok, refreshed != auth, executor.called,
-			client.index,
-		)
-	}
-}
-
-func TestTryRefreshAfterUnauthorizedRejectsUnchangedHomeCredential(t *testing.T) {
-	payload, errMarshal := json.Marshal(
-		homeAuthDispatchResponse{
-			AuthIndex: "home-index",
-			Auth: Auth{
-				Provider: "plugin-provider",
-				Metadata: map[string]any{"access_token": "expired"},
-			},
-		},
-	)
+func checkHomeRefreshSkipped(t *testing.T, reply homeAuthDispatchResponse) *testHomeRuntimeRefreshClient {
+	t.Helper()
+	payload, errMarshal := json.Marshal(reply)
 	if errMarshal != nil {
 		t.Fatalf("marshal Home refresh payload: %v", errMarshal)
 	}
@@ -815,6 +764,35 @@ func TestTryRefreshAfterUnauthorizedRejectsUnchangedHomeCredential(t *testing.T)
 	if ok || refreshed != auth || executor.called {
 		t.Fatalf("tryRefreshAfterUnauthorized() = (%#v, %v), refresh called = %v", refreshed, ok, executor.called)
 	}
+	return client
+}
+
+func TestTryRefreshAfterUnauthorizedSkipsHomeRefreshForRuntimeAuth(t *testing.T) {
+	client := checkHomeRefreshSkipped(t,
+		homeAuthDispatchResponse{
+			AuthIndex: "returned-index",
+			Auth: Auth{
+				ID:       "ignored-id",
+				Provider: "plugin-provider",
+				Metadata: map[string]any{"access_token": "refreshed"},
+			},
+		},
+	)
+	if client.index != "" {
+		t.Fatalf("runtime credential requested Home refresh for index %q", client.index)
+	}
+}
+
+func TestTryRefreshAfterUnauthorizedRejectsUnchangedHomeCredential(t *testing.T) {
+	checkHomeRefreshSkipped(t,
+		homeAuthDispatchResponse{
+			AuthIndex: "home-index",
+			Auth: Auth{
+				Provider: "plugin-provider",
+				Metadata: map[string]any{"access_token": "expired"},
+			},
+		},
+	)
 }
 
 func TestTryRefreshAfterUnauthorizedRejectsUnchangedRuntimeCredential(t *testing.T) {
@@ -1269,7 +1247,8 @@ func TestRefreshRollbackTimeoutReleasesPersistenceLock(t *testing.T) {
 	}
 }
 
-func TestRemoveDuringRefreshRollbackDefersDurableDeletion(t *testing.T) {
+func startBlockedRefreshRollback(t *testing.T, id string) (*Manager, *Auth, *blockingRefreshRollbackStore) {
+	t.Helper()
 	previousTimeout := swapRefreshPersistenceRollbackTimeout(20 * time.Millisecond)
 	t.Cleanup(func() { swapRefreshPersistenceRollbackTimeout(previousTimeout) })
 
@@ -1282,7 +1261,7 @@ func TestRemoveDuringRefreshRollbackDefersDurableDeletion(t *testing.T) {
 	registered, errRegister := manager.Register(
 		context.Background(),
 		&Auth{
-			ID:       "plugin-auth-remove",
+			ID:       id,
 			Provider: "plugin-provider",
 			Metadata: map[string]any{"access_token": "old"},
 		},
@@ -1302,6 +1281,11 @@ func TestRemoveDuringRefreshRollbackDefersDurableDeletion(t *testing.T) {
 	if !errors.Is(errRefresh, errAuthDurableStateUncertain) {
 		t.Fatalf("refreshAuthForRequest() error = %v, want durable state uncertainty", errRefresh)
 	}
+	return manager, registered, store
+}
+
+func TestRemoveDuringRefreshRollbackDefersDurableDeletion(t *testing.T) {
+	manager, registered, store := startBlockedRefreshRollback(t, "plugin-auth-remove")
 	select {
 	case <-store.rollbackEntered:
 	default:
@@ -1420,38 +1404,7 @@ func TestRecreateDuringRefreshRollbackSupersedesDeferredDeletion(t *testing.T) {
 }
 
 func TestDeleteSupersedesQueuedRecreationDuringRollback(t *testing.T) {
-	previousTimeout := swapRefreshPersistenceRollbackTimeout(20 * time.Millisecond)
-	t.Cleanup(func() { swapRefreshPersistenceRollbackTimeout(previousTimeout) })
-
-	manager := NewManager(nil, nil, nil)
-	executor := &guardedRefreshExecutor{
-		id:    "plugin-provider",
-		guard: rejectingAfterCommitGuard{},
-	}
-	manager.RegisterExecutor(executor)
-	registered, errRegister := manager.Register(
-		context.Background(),
-		&Auth{
-			ID:       "plugin-auth-delete-wins",
-			Provider: "plugin-provider",
-			Metadata: map[string]any{"access_token": "old"},
-		},
-	)
-	if errRegister != nil {
-		t.Fatalf("Register() error = %v", errRegister)
-	}
-	store := &blockingRefreshRollbackStore{
-		rollbackEntered: make(chan struct{}),
-		rollbackRelease: make(chan struct{}),
-		deleted:         make(chan struct{}),
-	}
-	manager.SetStore(store)
-	_, errRefresh := manager.refreshAuthForRequest(
-		context.Background(), registered.ID, "old", registered.Generation,
-	)
-	if !errors.Is(errRefresh, errAuthDurableStateUncertain) {
-		t.Fatalf("refreshAuthForRequest() error = %v, want durable state uncertainty", errRefresh)
-	}
+	manager, registered, store := startBlockedRefreshRollback(t, "plugin-auth-delete-wins")
 
 	recreated := &Auth{
 		ID:       registered.ID,
@@ -2136,57 +2089,15 @@ func TestRegisterExecutorIfAuthCurrentRejectsStaleGeneration(t *testing.T) {
 	}
 }
 
-func TestRefreshAuthForRequestRejectsReplacedExecutorResult(t *testing.T) {
-	manager := NewManager(nil, nil, nil)
-	started := make(chan struct{})
-	release := make(chan struct{})
-	previous := &opaqueUnauthorizedRefreshExecutor{
-		id:      "plugin-provider",
-		started: started,
-		release: release,
-	}
-	replacement := &opaqueUnauthorizedRefreshExecutor{
-		id: "plugin-provider",
-	}
-	manager.RegisterExecutor(previous)
-	registered, errRegister := manager.Register(
-		context.Background(),
-		&Auth{
-			ID:       "plugin-auth",
-			Provider: "plugin-provider",
-			Metadata: map[string]any{"provider_refresh_state": "old"},
-		},
-	)
-	if errRegister != nil {
-		t.Fatalf("register auth: %v", errRegister)
-	}
-	result := make(chan error, 1)
-	go func() {
-		_, errRefresh := manager.refreshAuthForRequest(
-			context.Background(), registered.ID, "", registered.Generation,
-		)
-		result <- errRefresh
-	}()
-	<-started
-	manager.RegisterExecutor(replacement)
-	close(release)
-	if errRefresh := <-result; errRefresh == nil || !strings.Contains(errRefresh.Error(), "stale") {
-		t.Fatalf("refresh error = %v, want stale result", errRefresh)
-	}
-	current, ok := manager.GetByID(registered.ID)
-	if !ok || contextStringValue(current.Metadata["provider_refresh_state"]) != "old" {
-		t.Fatalf("current auth = %#v", current)
-	}
-}
-
-func TestRefreshAuthForRequestRejectsReplacedExecutorError(t *testing.T) {
+func refreshWithReplacedExecutor(t *testing.T, refreshErr error) *Auth {
+	t.Helper()
 	manager := NewManager(nil, nil, nil)
 	started := make(chan struct{})
 	release := make(chan struct{})
 	previous := &opaqueUnauthorizedRefreshExecutor{
 		id:         "plugin-provider",
-		refreshErr: testStatusError{status: http.StatusUnauthorized, message: "unauthorized"},
 		started:    started,
+		refreshErr: refreshErr,
 		release:    release,
 	}
 	replacement := &opaqueUnauthorizedRefreshExecutor{
@@ -2218,7 +2129,22 @@ func TestRefreshAuthForRequestRejectsReplacedExecutorError(t *testing.T) {
 		t.Fatalf("refresh error = %v, want stale result", errRefresh)
 	}
 	current, ok := manager.GetByID(registered.ID)
-	if !ok || current.Unavailable || current.LastError != nil || current.Status == StatusError {
+	if !ok || current == nil {
+		t.Fatal("replacement credential missing")
+	}
+	return current
+}
+
+func TestRefreshAuthForRequestRejectsReplacedExecutorResult(t *testing.T) {
+	current := refreshWithReplacedExecutor(t, nil)
+	if contextStringValue(current.Metadata["provider_refresh_state"]) != "old" {
+		t.Fatalf("current auth = %#v", current)
+	}
+}
+
+func TestRefreshAuthForRequestRejectsReplacedExecutorError(t *testing.T) {
+	current := refreshWithReplacedExecutor(t, testStatusError{status: http.StatusUnauthorized, message: "unauthorized"})
+	if current.Unavailable || current.LastError != nil || current.Status == StatusError {
 		t.Fatalf("replacement auth was polluted by stale refresh error: %#v", current)
 	}
 }

@@ -48,6 +48,39 @@ func (b *cancellationBody) Read([]byte) (int, error) {
 
 func (*cancellationBody) Close() error { return nil }
 
+func checkCancelledPoll(t *testing.T, poll func() error) {
+	t.Helper()
+	originalStdout := os.Stdout
+	reader, writer, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("create stdout pipe: %v", err)
+	}
+	defer func() {
+		if err := reader.Close(); err != nil {
+			t.Errorf("close stdout reader: %v", err)
+		}
+	}()
+	func() {
+		defer func() {
+			os.Stdout = originalStdout
+			if err := writer.Close(); err != nil {
+				t.Fatalf("close stdout writer: %v", err)
+			}
+		}()
+		os.Stdout = writer
+		if err := poll(); !errors.Is(err, context.Canceled) {
+			t.Fatalf("PollForToken() error = %v", err)
+		}
+	}()
+	output, err := io.ReadAll(reader)
+	if err != nil {
+		t.Fatalf("read captured stdout: %v", err)
+	}
+	if strings.Contains(string(output), "Polling attempt") {
+		t.Fatalf("cancellation logged polling failure: %q", output)
+	}
+}
+
 func TestPollForTokenCancellationWinsCompletedErrorResponse(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	auth := &Auth{
@@ -62,35 +95,10 @@ func TestPollForTokenCancellationWinsCompletedErrorResponse(t *testing.T) {
 			),
 		},
 	}
-	originalStdout := os.Stdout
-	reader, writer, err := os.Pipe()
-	if err != nil {
-		t.Fatalf("create stdout pipe: %v", err)
-	}
-	os.Stdout = writer
-	t.Cleanup(
-		func() {
-			os.Stdout = originalStdout
-			_ = reader.Close()
-			_ = writer.Close()
-		},
-	)
-
-	_, err = auth.PollForToken(ctx, "device-code", "code-verifier")
-	if !errors.Is(err, context.Canceled) {
-		t.Fatalf("PollForToken() error = %v", err)
-	}
-	if err = writer.Close(); err != nil {
-		t.Fatalf("close stdout writer: %v", err)
-	}
-	os.Stdout = originalStdout
-	output, err := io.ReadAll(reader)
-	if err != nil {
-		t.Fatalf("read captured stdout: %v", err)
-	}
-	if strings.Contains(string(output), "Polling attempt") {
-		t.Fatalf("cancellation logged polling failure: %q", output)
-	}
+	checkCancelledPoll(t, func() error {
+		_, err := auth.PollForToken(ctx, "device-code", "code-verifier")
+		return err
+	})
 }
 
 func TestPollForTokenCancellationDuringBodyReadDoesNotLogFailure(t *testing.T) {
@@ -110,48 +118,22 @@ func TestPollForTokenCancellationDuringBodyReadDoesNotLogFailure(t *testing.T) {
 			),
 		},
 	}
-	originalStdout := os.Stdout
-	reader, writer, err := os.Pipe()
-	if err != nil {
-		t.Fatalf("create stdout pipe: %v", err)
-	}
-	os.Stdout = writer
-	t.Cleanup(
-		func() {
-			os.Stdout = originalStdout
-			_ = reader.Close()
-			_ = writer.Close()
-		},
-	)
-
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan error, 1)
-	go func() {
-		_, errPoll := auth.PollForToken(ctx, "device-code", "code-verifier")
-		done <- errPoll
-	}()
-	select {
-	case <-entered:
-	case <-time.After(time.Second):
+	checkCancelledPoll(t, func() error {
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() {
+			_, errPoll := auth.PollForToken(ctx, "device-code", "code-verifier")
+			done <- errPoll
+		}()
+		select {
+		case <-entered:
+		case <-time.After(time.Second):
+			cancel()
+			t.Fatal("response body read did not start")
+		}
 		cancel()
-		t.Fatal("response body read did not start")
-	}
-	cancel()
-	err = <-done
-	if !errors.Is(err, context.Canceled) {
-		t.Fatalf("PollForToken() error = %v", err)
-	}
-	if err = writer.Close(); err != nil {
-		t.Fatalf("close stdout writer: %v", err)
-	}
-	os.Stdout = originalStdout
-	output, err := io.ReadAll(reader)
-	if err != nil {
-		t.Fatalf("read captured stdout: %v", err)
-	}
-	if strings.Contains(string(output), "Polling attempt") {
-		t.Fatalf("cancellation logged polling failure: %q", output)
-	}
+		return <-done
+	})
 }
 
 func TestPollForTokenStopsWhenContextIsCancelled(t *testing.T) {

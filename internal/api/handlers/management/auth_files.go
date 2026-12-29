@@ -910,6 +910,13 @@ func (h *Handler) buildAuthFileEntry(auth *coreauth.Auth) gin.H {
 				"code": claude.AccountOnHoldCode, "message": claude.AccountOnHoldCode,
 				"http_status": http.StatusBadRequest,
 			}
+		case !auth.Disabled && auth.Status != coreauth.StatusDisabled && h.authManager.ClaudeRefreshUnavailable(auth):
+			entry["requires_sign_in"] = true
+			entry["next_action"] = "sign_in"
+			entry["renewal_state"] = "sign_in_required"
+			if expiry, known := auth.AccessTokenExpirationTime(); known && !expiry.After(time.Now()) {
+				entry["renewal_state"] = "expired_sign_in_required"
+			}
 		case auth.LastError != nil && (auth.LastError.Code == "refresh_token_expired" ||
 			coreauth.HasDisabledInvalidGrantFailure(auth) ||
 			coreauth.HasUnauthorizedAuthFailure(auth) && auth.LastError.Message == "invalid_grant"):

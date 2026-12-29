@@ -119,6 +119,45 @@ func newSafeRefreshHandler(t *testing.T, executor *safeRefreshExecutor) (*Handle
 	return NewHandlerWithoutConfigFilePath(&config.Config{}, manager), first, second
 }
 
+type claudeManualRefreshExecutor struct{ safeRefreshExecutor }
+
+func (*claudeManualRefreshExecutor) Identifier() string { return "claude" }
+
+func TestRefreshAuthFileClaudeWithoutRenewalGrant(t *testing.T) {
+	manager := coreauth.NewManager(nil, nil, nil)
+	executor := &claudeManualRefreshExecutor{}
+	manager.RegisterExecutor(executor)
+	file := "local-claude.json"
+	auth, err := manager.Register(
+		coreauth.WithSkipPersist(t.Context()), &coreauth.Auth{
+			ID: file, FileName: file, Provider: "claude", Status: coreauth.StatusActive,
+			Attributes: map[string]string{"path": t.TempDir() + "/" + file},
+			Metadata: map[string]any{
+				"auth_kind": "oauth", "access_token": "synthetic",
+				"expired": time.Now().Add(-time.Hour).Format(time.RFC3339),
+			},
+		},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := &Handler{authManager: manager}
+	entry := h.buildAuthFileEntry(auth)
+	if entry["requires_sign_in"] != true || entry["renewal_state"] != "expired_sign_in_required" ||
+		entry["next_action"] != "sign_in" {
+		t.Fatalf("renewal state = %v", entry["renewal_state"])
+	}
+	body := `{"name":"` + file + `","auth_index":"` + auth.EnsureIndex() + `"}`
+	rr := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rr)
+	c.Request = httptest.NewRequest(http.MethodPost, "/auth-files/refresh", strings.NewReader(body))
+	h.RefreshAuthFile(c)
+	if rr.Code != http.StatusConflict || !strings.Contains(rr.Body.String(), "credential_refresh_unavailable") ||
+		executor.lastAuthID != "" || strings.Contains(rr.Body.String(), "synthetic") {
+		t.Fatalf("renewal response: %d %s", rr.Code, rr.Body.String())
+	}
+}
+
 func TestRefreshAuthFileReturnsOnlyExactIdentityAndRefreshOutcome(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	executor := &safeRefreshExecutor{}

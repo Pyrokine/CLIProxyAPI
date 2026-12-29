@@ -2104,10 +2104,12 @@ func claudeRefreshToken(auth *cliproxyauth.Auth) string {
 	if auth == nil {
 		return ""
 	}
-	if refreshToken := claudeauth.ReadMetadataString(&auth.Metadata, "refresh_token"); refreshToken != "" {
-		return refreshToken
+	for _, key := range []string{"refresh_token", "refreshToken"} {
+		if token := strings.TrimSpace(claudeauth.ReadMetadataString(&auth.Metadata, key)); token != "" {
+			return token
+		}
 	}
-	return claudeauth.ReadMetadataString(&auth.Metadata, "refreshToken")
+	return ""
 }
 
 func (e *ClaudeExecutor) Refresh(ctx context.Context, auth *cliproxyauth.Auth) (*cliproxyauth.Auth, error) {
@@ -2120,7 +2122,7 @@ func (e *ClaudeExecutor) Refresh(ctx context.Context, auth *cliproxyauth.Auth) (
 	}
 	refreshToken := claudeRefreshToken(auth)
 	if refreshToken == "" {
-		return auth, nil
+		return nil, cliproxyauth.ErrCredentialRefreshUnavailable
 	}
 	svc := claudeauth.NewAuthWithProxyURL(e.cfg, auth.ProxyURL)
 	td, err := svc.RefreshTokensWithRetry(ctx, refreshToken, 3)

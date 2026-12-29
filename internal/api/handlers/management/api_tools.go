@@ -1109,65 +1109,42 @@ func (h *Handler) refreshXAIOAuthAccessToken(
 		auth.Metadata = make(map[string]any)
 	}
 	now := time.Now().UTC()
-	auth.Metadata["access_token"] = strings.TrimSpace(td.AccessToken)
-	if strings.TrimSpace(td.RefreshToken) != "" {
-		auth.Metadata["refresh_token"] = strings.TrimSpace(td.RefreshToken)
+	accessToken := strings.TrimSpace(td.AccessToken)
+	lastRefresh := now.Format(time.RFC3339)
+	auth.Metadata["access_token"] = accessToken
+	auth.Metadata["type"] = "xai"
+	auth.Metadata["auth_kind"] = "oauth"
+	auth.Metadata["last_refresh"] = lastRefresh
+	var updated xaiauth.TokenStorage
+	if storage != nil {
+		updated = *storage
+		updated.Type = "xai"
+		updated.AuthKind = "oauth"
+		updated.AccessToken = accessToken
+		updated.LastRefresh = lastRefresh
+		auth.Storage = &updated
 	}
-	if strings.TrimSpace(td.IDToken) != "" {
-		auth.Metadata["id_token"] = strings.TrimSpace(td.IDToken)
+	setOptional := func(key, value string, field *string) {
+		if value = strings.TrimSpace(value); value != "" {
+			auth.Metadata[key] = value
+			*field = value
+		}
 	}
-	if strings.TrimSpace(td.TokenType) != "" {
-		auth.Metadata["token_type"] = strings.TrimSpace(td.TokenType)
-	}
+	setOptional("refresh_token", td.RefreshToken, &updated.RefreshToken)
+	setOptional("id_token", td.IDToken, &updated.IDToken)
+	setOptional("token_type", td.TokenType, &updated.TokenType)
+	setOptional("expired", td.Expire, &updated.Expire)
+	setOptional("email", td.Email, &updated.Email)
+	setOptional("sub", td.Subject, &updated.Subject)
 	if td.ExpiresIn > 0 {
 		auth.Metadata["expires_in"] = td.ExpiresIn
 		auth.Metadata["timestamp"] = now.UnixMilli()
-	}
-	if strings.TrimSpace(td.Expire) != "" {
-		auth.Metadata["expired"] = strings.TrimSpace(td.Expire)
-	}
-	if strings.TrimSpace(td.Email) != "" {
-		auth.Metadata["email"] = strings.TrimSpace(td.Email)
-	}
-	if strings.TrimSpace(td.Subject) != "" {
-		auth.Metadata["sub"] = strings.TrimSpace(td.Subject)
-	}
-	auth.Metadata["type"] = "xai"
-	auth.Metadata["auth_kind"] = "oauth"
-	auth.Metadata["last_refresh"] = now.Format(time.RFC3339)
-	if storage != nil {
-		updatedStorage := *storage
-		updatedStorage.Type = "xai"
-		updatedStorage.AuthKind = "oauth"
-		updatedStorage.AccessToken = strings.TrimSpace(td.AccessToken)
-		if strings.TrimSpace(td.RefreshToken) != "" {
-			updatedStorage.RefreshToken = strings.TrimSpace(td.RefreshToken)
-		}
-		if strings.TrimSpace(td.IDToken) != "" {
-			updatedStorage.IDToken = strings.TrimSpace(td.IDToken)
-		}
-		if strings.TrimSpace(td.TokenType) != "" {
-			updatedStorage.TokenType = strings.TrimSpace(td.TokenType)
-		}
-		if td.ExpiresIn > 0 {
-			updatedStorage.ExpiresIn = td.ExpiresIn
-		}
-		if strings.TrimSpace(td.Expire) != "" {
-			updatedStorage.Expire = strings.TrimSpace(td.Expire)
-		}
-		if strings.TrimSpace(td.Email) != "" {
-			updatedStorage.Email = strings.TrimSpace(td.Email)
-		}
-		if strings.TrimSpace(td.Subject) != "" {
-			updatedStorage.Subject = strings.TrimSpace(td.Subject)
-		}
-		updatedStorage.LastRefresh = now.Format(time.RFC3339)
-		auth.Storage = &updatedStorage
+		updated.ExpiresIn = td.ExpiresIn
 	}
 	if errPersist := h.persistRefreshedAuth(ctx, before, auth); errPersist != nil {
 		return "", errPersist
 	}
-	return strings.TrimSpace(td.AccessToken), nil
+	return accessToken, nil
 }
 
 func xaiTokenNeedsRefresh(auth *coreauth.Auth) bool {

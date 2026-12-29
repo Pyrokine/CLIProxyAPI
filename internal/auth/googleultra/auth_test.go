@@ -41,10 +41,14 @@ func TestGoogleUltraResponseCloseFailurePreservesResult(t *testing.T) {
 	previous := log.StandardLogger().Out
 	log.SetOutput(&output)
 	t.Cleanup(func() { log.SetOutput(previous) })
-	client := &http.Client{Transport: syntheticTransport(func(*http.Request) *http.Response {
-		body := closeErrorBody{strings.NewReader(`{"refresh_token":"rotated"}`)}
-		return &http.Response{StatusCode: http.StatusOK, Body: body}
-	})}
+	client := &http.Client{
+		Transport: syntheticTransport(
+			func(*http.Request) *http.Response {
+				body := closeErrorBody{strings.NewReader(`{"refresh_token":"rotated"}`)}
+				return &http.Response{StatusCode: http.StatusOK, Body: body}
+			},
+		),
+	}
 	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, tokenURL, nil)
 	if err != nil {
 		t.Fatal(err)

@@ -255,12 +255,12 @@ func TestBuildHTTPTransportHTTPSProxyUsesHTTP1TLS(t *testing.T) {
 	}
 }
 
-func TestBuildHTTPTransportHTTPSProxyHandshakeTimeoutClosesConnection(t *testing.T) {
+func stalledTLSProxy(t *testing.T) (net.Listener, <-chan struct{}, <-chan error) {
+	t.Helper()
 	listener, errListen := net.Listen("tcp", "127.0.0.1:0")
 	if errListen != nil {
 		t.Fatalf("listen failed: %v", errListen)
 	}
-	defer func() { _ = listener.Close() }()
 
 	clientHelloRead := make(chan struct{})
 	serverDone := make(chan error, 1)
@@ -290,6 +290,16 @@ func TestBuildHTTPTransportHTTPSProxyHandshakeTimeoutClosesConnection(t *testing
 		var buffer [1]byte
 		_, errRead := connection.Read(buffer[:])
 		serverDone <- errRead
+	}()
+	return listener, clientHelloRead, serverDone
+}
+
+func TestBuildHTTPTransportHTTPSProxyHandshakeTimeoutClosesConnection(t *testing.T) {
+	listener, clientHelloRead, serverDone := stalledTLSProxy(t)
+	defer func() {
+		if err := listener.Close(); err != nil {
+			t.Error(err)
+		}
 	}()
 
 	transport, mode, errBuild := BuildHTTPTransport("https://" + listener.Addr().String())
@@ -618,40 +628,11 @@ func TestBuildDialerHTTPSProxyUsesHTTP1TLS(t *testing.T) {
 }
 
 func TestBuildDialerHTTPSProxyHandshakeTimeoutClosesConnection(t *testing.T) {
-	listener, errListen := net.Listen("tcp", "127.0.0.1:0")
-	if errListen != nil {
-		t.Fatalf("listen failed: %v", errListen)
-	}
-	defer func() { _ = listener.Close() }()
-
-	clientHelloRead := make(chan struct{})
-	serverDone := make(chan error, 1)
-	go func() {
-		connection, errAccept := listener.Accept()
-		if errAccept != nil {
-			serverDone <- errAccept
-			return
+	listener, clientHelloRead, serverDone := stalledTLSProxy(t)
+	defer func() {
+		if err := listener.Close(); err != nil {
+			t.Error(err)
 		}
-		defer func() { _ = connection.Close() }()
-		var header [5]byte
-		if _, errRead := io.ReadFull(connection, header[:]); errRead != nil {
-			serverDone <- errRead
-			return
-		}
-		length := int(header[3])<<8 | int(header[4])
-		payload := make([]byte, length)
-		if _, errRead := io.ReadFull(connection, payload); errRead != nil {
-			serverDone <- errRead
-			return
-		}
-		close(clientHelloRead)
-		if errDeadline := connection.SetReadDeadline(time.Now().Add(time.Second)); errDeadline != nil {
-			serverDone <- errDeadline
-			return
-		}
-		var buffer [1]byte
-		_, errRead := connection.Read(buffer[:])
-		serverDone <- errRead
 	}()
 
 	dialer, mode, errBuild := BuildDialer("https://" + listener.Addr().String())

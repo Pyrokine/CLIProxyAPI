@@ -203,6 +203,32 @@ func (o *Auth) refreshTokens(ctx context.Context, refreshToken string) (*TokenDa
 	)
 }
 
+// A code exchange, like a rotation, sends one-use material only to the issuer.
+func (o *Auth) sendTokenForm(req *http.Request, readStage string) ([]byte, error) {
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Accept", "application/json")
+
+	resp, err := o.sendRefresh(req)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		if err := resp.Body.Close(); err != nil {
+			log.WithError(err).Debug("close token response body")
+		}
+	}()
+
+	const maxResponseSize = 1 << 20
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseSize+1))
+	if err != nil || len(body) > maxResponseSize {
+		return nil, &refreshOutcomeUnknownError{Stage: readStage, Cause: err}
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, refreshHTTPError(resp.StatusCode, body)
+	}
+	return body, nil
+}
+
 func (o *Auth) refreshTokensSingleFlight(ctx context.Context, refreshToken string) (*TokenData, error) {
 	data := url.Values{
 		"client_id":     {ClientID},
@@ -216,22 +242,9 @@ func (o *Auth) refreshTokensSingleFlight(ctx context.Context, refreshToken strin
 		return nil, &refreshPreSendError{Stage: "request", Cause: err}
 	}
 
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	req.Header.Set("Accept", "application/json")
-
-	resp, err := o.sendRefresh(req)
+	body, err := o.sendTokenForm(req, "response-read")
 	if err != nil {
 		return nil, err
-	}
-	defer func() { _ = resp.Body.Close() }()
-
-	const maxResponseSize = 1 << 20
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseSize+1))
-	if err != nil || len(body) > maxResponseSize {
-		return nil, &refreshOutcomeUnknownError{Stage: "response-read", Cause: err}
-	}
-	if resp.StatusCode != http.StatusOK {
-		return nil, refreshHTTPError(resp.StatusCode, body)
 	}
 
 	var tokenResp struct {

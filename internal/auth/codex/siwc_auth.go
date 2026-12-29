@@ -5,7 +5,6 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
-	"io"
 	"net/http"
 	"net/url"
 	"slices"
@@ -185,21 +184,9 @@ func (o *Auth) requestSIWCToken(
 	if err != nil {
 		return nil, &refreshPreSendError{Stage: "siwc-request", Cause: err}
 	}
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	req.Header.Set("Accept", "application/json")
-	// A code exchange, like a rotation, sends one-use material only to the issuer.
-	resp, err := o.sendRefresh(req)
+	raw, err := o.sendTokenForm(req, "siwc-response-read")
 	if err != nil {
 		return nil, err
-	}
-	defer func() { _ = resp.Body.Close() }()
-	const maxResponseSize = 1 << 20
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseSize+1))
-	if err != nil || len(raw) > maxResponseSize {
-		return nil, &refreshOutcomeUnknownError{Stage: "siwc-response-read", Cause: err}
-	}
-	if resp.StatusCode != http.StatusOK {
-		return nil, refreshHTTPError(resp.StatusCode, raw)
 	}
 	data, err := decodeSIWCResponse(raw, prior, nonce)
 	if err != nil {

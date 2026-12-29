@@ -175,7 +175,7 @@ func TestAutoRefreshOriginalQueueCapacityAndRecovery(t *testing.T) {
 						manager.RegisterExecutor(executor)
 						now := time.Now()
 						capacity := cap(manager.refreshSemaphore)
-						var queued []*autoRefreshJob
+						var firstJob *autoRefreshJob
 						var first, overflow *Auth
 						for i := 0; i <= capacity; i++ {
 							id := fmt.Sprintf("%s-%02d", sample.prefix, i)
@@ -201,13 +201,15 @@ func TestAutoRefreshOriginalQueueCapacityAndRecovery(t *testing.T) {
 							if job == nil {
 								t.Fatal("original queued credential lost its pending slot")
 							}
-							queued = append(queued, job)
 							// 待处理槽位需保留至队列容量和恢复行为检查完成
 							// noinspection GoDeferInLoop
 							defer manager.finishAutoRefreshJob(job)
 							if first == nil {
-								first = credential
+								first, firstJob = credential, job
 							}
+						}
+						if first == nil || firstJob == nil || overflow == nil {
+							t.Fatalf("missing pending or overflow credential, capacity=%d", capacity)
 						}
 						done := make(chan struct{})
 						go func() {
@@ -229,7 +231,7 @@ func TestAutoRefreshOriginalQueueCapacityAndRecovery(t *testing.T) {
 								executor.calls.Load(),
 							)
 						}
-						manager.finishAutoRefreshJob(queued[0])
+						manager.finishAutoRefreshJob(firstJob)
 						first.LastRefreshedAt = now
 						first.Metadata["expires_at"] = now.Add(time.Hour).Format(time.RFC3339)
 						if _, err := manager.Update(t.Context(), first); err != nil {
