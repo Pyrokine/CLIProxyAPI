@@ -1,32 +1,32 @@
 name: translator-path-guard
 
 on:
-  pull_request:
-    types:
-      - opened
-      - synchronize
-      - reopened
+    pull_request:
+        types:
+            - opened
+            - synchronize
+            - reopened
 
 jobs:
-  ensure-no-translator-changes:
-    runs-on: ubuntu-latest
-    steps:
-      - # noinspection UndefinedAction
-        uses: actions/checkout@v7.0.1
-        with:
-          # noinspection UndefinedParamsPresent
-          fetch-depth: 0
-      - name: Detect internal/translator changes
-        id: changed-files
-        # noinspection UndefinedAction
-        uses: tj-actions/changed-files@v47.0.6
-        with:
-          # noinspection UndefinedParamsPresent
-          files: |
-            internal/translator/**
-      - name: Fail when restricted paths change
-        if: steps.changed-files.outputs.any_changed == 'true'
-        run: |
-          echo "Changes under internal/translator are not allowed in pull requests."
-          echo "You need to create an issue for our maintenance team to make the necessary changes."
-          exit 1
+    ensure-no-translator-changes:
+        runs-on: ubuntu-latest
+        steps:
+            - # noinspection UndefinedAction
+              uses: actions/checkout@v7.0.1
+              with:
+                  # noinspection UndefinedParamsPresent
+                  fetch-depth: 0
+            - name: Detect internal/translator changes
+              id: changed-files
+              # noinspection UndefinedAction
+              uses: tj-actions/changed-files@v47.0.6
+              with:
+                  # noinspection UndefinedParamsPresent
+                  files: |
+                      internal/translator/**
+            - name: Fail when restricted paths change
+              if: steps.changed-files.outputs.any_changed == 'true'
+              run: |
+                  echo "Changes under internal/translator are not allowed in pull requests."
+                  echo "You need to create an issue for our maintenance team to make the necessary changes."
+                  exit 1

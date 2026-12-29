@@ -4,12 +4,12 @@ about: Create a report to help us improve
 title: ''
 labels: ''
 assignees: ''
-
 ---
 
 **Is it a request payload issue?**
+
 - [ ] Yes, this is a request payload issue. I am using a client/cURL to send a request payload, but I received an
-  unexpected error.
+      unexpected error.
 - [ ] No, it's another issue.
 
 **If it's a request payload issue, you MUST know**
@@ -38,8 +38,9 @@ A clear and concise description of what you expected to happen.
 If applicable, add screenshots to help explain your problem.
 
 **OS Type**
- - OS: e.g. macOS
- - Version: e.g. 15.6.0
+
+- OS: e.g. macOS
+- Version: e.g. 15.6.0
 
 **Additional context**
 Add any other context about the problem here.
