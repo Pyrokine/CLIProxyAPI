@@ -1016,8 +1016,8 @@ func TestOptimizeCodexMultiAgentV2RequestRemovesEncryptionWithoutSpawnAgent(t *t
 	cfg := &config.Config{Codex: config.CodexConfig{OptimizeMultiAgentV2: true}}
 	got, optimized := OptimizeCodexMultiAgentV2Request(context.Background(), headers, payload, cfg)
 
-	if optimized {
-		t.Fatal("namespace was unexpectedly optimized without spawn_agent")
+	if !optimized || gjson.GetBytes(got, "tools.0.name").Str != codexOptimizedCollaborationNamespace {
+		t.Fatal("message-only collaboration tools kept their client namespace")
 	}
 	for _, path := range []string{"tools.0.tools.0", "tools.0.tools.1"} {
 		if encrypted := gjson.GetBytes(got, path+".parameters.properties.message.encrypted"); encrypted.Exists() {
@@ -1037,12 +1037,53 @@ func TestOptimizeCodexMultiAgentV2RequestRemovesEncryptionInAdditionalTools(t *t
 		",\"encrypted\":true}}}}\n\t\t\t\t]}\n\t\t\t]}\n\t\t]\n\t}"))
 	headers := http.Header{"User-Agent": []string{"codex-tui/0.145.0"}}
 	cfg := &config.Config{Codex: config.CodexConfig{OptimizeMultiAgentV2: true}}
-	got, _ := OptimizeCodexMultiAgentV2Request(context.Background(), headers, payload, cfg)
+	got, optimized := OptimizeCodexMultiAgentV2Request(context.Background(), headers, payload, cfg)
+	if !optimized || gjson.GetBytes(got, "input.0.tools.0.name").Str != codexOptimizedCollaborationNamespace {
+		t.Fatal("additional collaboration tools did not use the same namespace as the initial tools")
+	}
 
 	for _, path := range []string{"input.0.tools.0.tools.0", "input.0.tools.0.tools.1"} {
 		if encrypted := gjson.GetBytes(got, path+".parameters.properties.message.encrypted"); encrypted.Exists() {
 			t.Fatalf("%s.parameters.properties.message.encrypted was not removed: %s", path, encrypted.Raw)
 		}
+	}
+}
+
+func TestIncrementalCollaborationNamespaces(t *testing.T) {
+	cfg := &config.Config{Codex: config.CodexConfig{OptimizeMultiAgentV2: true}}
+	headers := http.Header{"User-Agent": {"codex-tui/0.145.0"}}
+	const wait = `{"type":"namespace","name":"collaboration","tools":[{"type":"function","name":"wait_agent"}]}`
+	const send = `{"type":"function","name":"send_message","parameters":{"properties":{"message":{"encrypted":true}}}}`
+	const group = `{"type":"namespace","name":"collaboration","tools":[` + send + `]}`
+	const increment = `{"type":"additional_tools","tools":[` + group + `]}`
+	for _, test := range []struct{ name, payload string }{
+		{"flat function", `{"tools":[` + send + `,` + wait + `]}`},
+		{"wait only", `{"tools":[` + wait + `]}`},
+		{"reserved", `{"tools":[{"type":"namespace","name":"collaboration-optimize"}],"input":[` + increment + `]}`},
+	} {
+		t.Run(
+			test.name, func(t *testing.T) {
+				prepared, _ := PrepareCodexMultiAgentV2Tools(t.Context(), headers, []byte(test.payload), true, false)
+				got, optimized := OptimizeCodexMultiAgentV2Request(t.Context(), headers, prepared, cfg)
+				if optimized || (test.name == "reserved" && string(got) != test.payload) {
+					t.Fatalf("unexpected collaboration rewrite: %s", got)
+				}
+			},
+		)
+	}
+	payload := []byte(`{"tools":[` + wait + `],"input":[` + increment +
+		`,{"type":"additional_tools","tools":[` + wait + `]}]}`)
+	got, optimized := OptimizeCodexMultiAgentV2Request(t.Context(), headers, payload, cfg)
+	for _, path := range []string{"tools.0.name", "input.0.tools.0.name", "input.1.tools.0.name"} {
+		if !optimized || gjson.GetBytes(got, path).Str != codexOptimizedCollaborationNamespace {
+			t.Fatalf("inconsistent namespace at %s: %s", path, got)
+		}
+	}
+	response := []byte(`{"type":"function_call","name":"collaboration-optimize.followup_task"}`)
+	restored := RestoreCodexMultiAgentV2Response(response, optimized)
+	if gjson.GetBytes(restored, "namespace").Str != "collaboration" ||
+		gjson.GetBytes(restored, "name").Str != "followup_task" {
+		t.Fatalf("client received an internal name: %s", restored)
 	}
 }
 

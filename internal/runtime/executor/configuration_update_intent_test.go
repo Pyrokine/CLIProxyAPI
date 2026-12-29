@@ -119,8 +119,8 @@ func TestResponsesExecutorsPreserveConfigurationUpdateNormalizerIntent(t *testin
 }
 
 type claudeThinkingNormalizerHooks struct {
+	effort string
 	executorTranslatorHooks
-	effort    string
 	sawClaude bool
 }
 

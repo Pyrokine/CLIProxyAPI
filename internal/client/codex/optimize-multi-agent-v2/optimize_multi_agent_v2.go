@@ -124,18 +124,33 @@ func PrepareCodexMultiAgentV2Tools(
 		return payload, false
 	}
 
-	updated := removeCodexCollaborationMessageEncryption(payload, codexCollaborationMessageToolPaths(payload))
-	toolPaths := codexSpawnAgentToolPaths(updated)
-	if len(toolPaths) == 0 || hasCodexOptimizedCollaborationConflict(updated) {
-		return updated, true
+	paths := codexCollaborationMessageToolPaths(payload)
+	if len(paths) == 0 || hasCodexOptimizedCollaborationConflict(payload) {
+		return payload, true
 	}
-
-	_, modelList := codexSpawnAgentModelsAndMarkdownForRequest(ctx, headers, homeEnabled)
-	updated = rewriteCodexSpawnAgentToolsWithModelList(updated, toolPaths, modelList)
-	return updated, true
+	return prepareCollaborationTools(ctx, headers, payload, paths, homeEnabled), true
 }
 
-// OptimizeCodexMultiAgentV2Request rewrites an eligible spawn_agent request and
+func prepareCollaborationTools(
+	ctx context.Context, headers http.Header, payload []byte, paths []string, homeEnabled bool,
+) []byte {
+	var spawn, messages []string
+	for _, path := range paths {
+		if strings.TrimSpace(gjson.GetBytes(payload, path+".name").Str) == "spawn_agent" {
+			spawn = append(spawn, path)
+		} else {
+			messages = append(messages, path)
+		}
+	}
+	updated := removeCodexCollaborationMessageEncryption(payload, messages)
+	if len(spawn) == 0 {
+		return updated
+	}
+	_, modelList := codexSpawnAgentModelsAndMarkdownForRequest(ctx, headers, homeEnabled)
+	return rewriteCodexSpawnAgentToolsWithModelList(updated, spawn, modelList)
+}
+
+// OptimizeCodexMultiAgentV2Request rewrites an eligible collaboration request and
 // reports whether the collaboration namespace was renamed for upstream use.
 func OptimizeCodexMultiAgentV2Request(
 	ctx context.Context,
@@ -147,22 +162,16 @@ func OptimizeCodexMultiAgentV2Request(
 		return payload, false
 	}
 	updated := rewriteCodexAgentMessageContent(payload)
-	if codexMultiAgentV2ToolsPrepared(ctx) {
-		updated = removeCodexCollaborationMessageEncryption(
-			updated,
-			codexCollaborationMessageToolPaths(updated),
-		)
-	} else {
-		updated, _ = PrepareCodexMultiAgentV2Tools(
-			ctx, headers, updated, cfg.Codex.OptimizeMultiAgentV2, cfg.Home.Enabled,
-			cfg.Client.Codex.ExtraUserAgents...,
-		)
-	}
-	toolPaths := codexSpawnAgentToolPaths(updated)
-	if len(toolPaths) == 0 || hasCodexOptimizedCollaborationConflict(updated) {
+	paths := codexCollaborationMessageToolPaths(updated)
+	if len(paths) == 0 || hasCodexOptimizedCollaborationConflict(updated) {
 		return updated, false
 	}
-	return optimizeCodexCollaborationNamespace(updated, toolPaths)
+	if codexMultiAgentV2ToolsPrepared(ctx) {
+		updated = removeCodexCollaborationMessageEncryption(updated, paths)
+	} else {
+		updated = prepareCollaborationTools(ctx, headers, updated, paths, cfg.Home.Enabled)
+	}
+	return optimizeCodexCollaborationNamespace(updated, paths)
 }
 
 func codexMultiAgentV2Enabled(ctx context.Context, headers http.Header, cfg *config.Config) bool {
@@ -636,27 +645,29 @@ func codexToolsHaveOptimizedCollaborationConflict(tools gjson.Result) bool {
 }
 
 func optimizeCodexCollaborationNamespace(payload []byte, toolPaths []string) ([]byte, bool) {
-	updated := payload
-	optimized := false
-	for _, toolPath := range toolPaths {
-		separatorIndex := strings.LastIndex(toolPath, ".tools.")
-		if separatorIndex < 0 {
+	for _, path := range toolPaths {
+		separator := strings.LastIndex(path, ".tools.")
+		if separator < 0 {
 			continue
 		}
-		namespacePath := toolPath[:separatorIndex]
-		namespace := gjson.GetBytes(updated, namespacePath)
-		if strings.TrimSpace(namespace.Get("type").String()) != "namespace" ||
-			strings.TrimSpace(namespace.Get("name").String()) != codexCollaborationNamespace {
+		parent := gjson.GetBytes(payload, path[:separator])
+		if strings.TrimSpace(parent.Get("type").Str) != "namespace" ||
+			strings.TrimSpace(parent.Get("name").Str) != codexCollaborationNamespace {
 			continue
 		}
-		var errSet error
-		updated, errSet = sjson.SetBytes(updated, namespacePath+".name", codexOptimizedCollaborationNamespace)
-		if errSet != nil {
-			return payload, false
+		// Incremental declarations can also contain only wait_agent or other non-message tools.
+		names := map[string]struct{}{codexCollaborationNamespace: {}}
+		updated := payload
+		for _, namespace := range codexToolPathsByNames(payload, "namespace", names) {
+			var err error
+			updated, err = sjson.SetBytes(updated, namespace+".name", codexOptimizedCollaborationNamespace)
+			if err != nil {
+				return payload, false
+			}
 		}
-		optimized = true
+		return updated, true
 	}
-	return updated, optimized
+	return payload, false
 }
 
 // RestoreCodexMultiAgentV2Response restores optimized collaboration namespace
@@ -809,48 +820,43 @@ func rewriteCodexAgentMessageContent(payload []byte) []byte {
 }
 
 func codexSpawnAgentToolPaths(payload []byte) []string {
-	return codexToolPathsByNames(payload, map[string]struct{}{"spawn_agent": {}})
+	return codexToolPathsByNames(payload, "function", map[string]struct{}{"spawn_agent": {}})
 }
 
 // codexCollaborationMessageToolPaths discovers function tools named
 // spawn_agent, send_message, or followup_task inside top-level tools arrays and
 // input[].additional_tools arrays, including nested namespace tools.
 func codexCollaborationMessageToolPaths(payload []byte) []string {
-	return codexToolPathsByNames(payload, codexCollaborationMessageTools)
+	return codexToolPathsByNames(payload, "function", codexCollaborationMessageTools)
 }
 
-func codexToolPathsByNames(payload []byte, names map[string]struct{}) []string {
-	paths := make([]string, 0, len(names))
-	collectCodexToolPathsByNames(gjson.GetBytes(payload, "tools"), "tools", &paths, names)
-
-	input := gjson.GetBytes(payload, "input")
-	if input.IsArray() {
-		for index, item := range input.Array() {
-			if strings.TrimSpace(item.Get("type").String()) != "additional_tools" {
-				continue
+func codexToolPathsByNames(payload []byte, kind string, names map[string]struct{}) []string {
+	var paths []string
+	var collect func(gjson.Result, string)
+	collect = func(tools gjson.Result, path string) {
+		if !tools.IsArray() {
+			return
+		}
+		for index, tool := range tools.Array() {
+			toolPath := fmt.Sprintf("%s.%d", path, index)
+			toolType := strings.TrimSpace(tool.Get("type").Str)
+			if _, match := names[strings.TrimSpace(tool.Get("name").Str)]; match && toolType == kind {
+				paths = append(paths, toolPath)
 			}
-			collectCodexToolPathsByNames(item.Get("tools"), fmt.Sprintf("input.%d.tools", index), &paths, names)
+			if toolType == "namespace" {
+				collect(tool.Get("tools"), toolPath+".tools")
+			}
+		}
+	}
+	collect(gjson.GetBytes(payload, "tools"), "tools")
+	if input := gjson.GetBytes(payload, "input"); input.IsArray() {
+		for index, item := range input.Array() {
+			if strings.TrimSpace(item.Get("type").Str) == "additional_tools" {
+				collect(item.Get("tools"), fmt.Sprintf("input.%d.tools", index))
+			}
 		}
 	}
 	return paths
-}
-
-func collectCodexToolPathsByNames(tools gjson.Result, path string, paths *[]string, names map[string]struct{}) {
-	if !tools.IsArray() {
-		return
-	}
-	for index, tool := range tools.Array() {
-		toolPath := fmt.Sprintf("%s.%d", path, index)
-		toolType := strings.TrimSpace(tool.Get("type").String())
-		if toolType == "function" {
-			if _, ok := names[strings.TrimSpace(tool.Get("name").String())]; ok {
-				*paths = append(*paths, toolPath)
-			}
-		}
-		if toolType == "namespace" {
-			collectCodexToolPathsByNames(tool.Get("tools"), toolPath+".tools", paths, names)
-		}
-	}
 }
 
 // removeCodexCollaborationMessageEncryption deletes the

@@ -159,7 +159,7 @@ func TestCodexMultiAgentOriginalExecutionContracts(t *testing.T) {
 					manager := auth.NewManager(nil, nil, nil)
 					manager.SetConfig(cfg)
 					manager.RegisterExecutor(execute)
-					var homeDispatcher *auditWebsocketHomeDispatcher
+					var homeDispatcher auditWebsocketHomeDispatcher
 					if sample.home {
 						envelope, err := json.Marshal(
 							map[string]any{
@@ -169,8 +169,8 @@ func TestCodexMultiAgentOriginalExecutionContracts(t *testing.T) {
 						if err != nil {
 							t.Fatal(err)
 						}
-						homeDispatcher = &auditWebsocketHomeDispatcher{payload: envelope}
-						manager.PublishHomeDispatch(homeDispatcher, executionregistry.New(), 1)
+						homeDispatcher.payload = envelope
+						manager.PublishHomeDispatch(&homeDispatcher, executionregistry.New(), 1)
 						defer manager.CloseExecutionSession(t.Name())
 					}
 					ctx, cancel := context.WithTimeout(codexSpawnAgentTestContext(t), 5*time.Second)
@@ -249,10 +249,10 @@ func TestCodexMultiAgentOriginalExecutionContracts(t *testing.T) {
 					if !bytes.Equal(request.Payload, before) {
 						t.Fatal("executor changed caller-owned request bytes")
 					}
-					if sample.home && homeDispatcher.calls.Load() != 1 {
-						t.Fatalf("Home dispatches=%d, want 1", homeDispatcher.calls.Load())
-					}
 					if sample.home {
+						if calls := homeDispatcher.calls.Load(); calls != 1 {
+							t.Fatalf("Home dispatches=%d, want 1", calls)
+						}
 						if gjson.GetBytes(wire, "input.0.tools.0.name").String() != "collaboration-optimize" ||
 							gjson.GetBytes(
 								wire, "input.0.tools.0.tools.0.parameters.properties.message.encrypted",
