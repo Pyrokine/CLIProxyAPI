@@ -103,9 +103,10 @@ func TestOfficialPanelRecommendationAndExplicitCompatibility(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("MANAGEMENT_STATIC_PATH", dir)
 	previousVersion := buildinfo.Version
-	buildinfo.Version = "8.1.3-aug.1"
+	const minimum = "8.1.38-aug.1"
+	buildinfo.Version = minimum
 	t.Cleanup(func() { buildinfo.Version = previousVersion })
-	const newer, supported = "v1.30.0-aug.1", "v1.29.2-aug.10"
+	const newer, supported = "v1.30.0-aug.1", "v1.29.9-aug.1"
 	release := func(tag, minimum string) string {
 		return fmt.Sprintf(
 			`{"tag_name":%q,"body":%q,"assets":[{"name":"management.html",`+
@@ -131,7 +132,7 @@ func TestOfficialPanelRecommendationAndExplicitCompatibility(t *testing.T) {
 					"Link", `<https://api.github.com/repositories/100001/releases?per_page=100&page=2>; rel="next"`,
 				)
 			case source.String() + "?page=2&per_page=100":
-				body = "[" + release(supported, "8.0.23-aug.7") + "]"
+				body = "[" + release(supported, minimum) + "]"
 			case source.String() + "/tags/" + newer:
 				body = release(newer, "8.2.0")
 			default:
@@ -158,7 +159,7 @@ func TestOfficialPanelRecommendationAndExplicitCompatibility(t *testing.T) {
 		t.Fatalf("release list = %d: %s; decode error=%v", listed.Code, listed.Body.String(), err)
 	}
 
-	buildinfo.Version = "8.0.23-aug.6"
+	buildinfo.Version = "8.1.31-aug.2"
 	listed = runConfigListRequest(h.GetReleases, http.MethodGet, list, "")
 	if listed.Code != http.StatusOK || !strings.Contains(listed.Body.String(), `"compatible_release":null`) {
 		t.Fatalf("empty recommendation = %d: %s", listed.Code, listed.Body.String())

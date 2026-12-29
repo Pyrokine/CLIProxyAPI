@@ -42,16 +42,17 @@ func setPanelTestServerVersion(t *testing.T, version string) {
 }
 
 func TestOfficialPanelUsesCompatibleVersionsForInstallAndReadback(t *testing.T) {
-	setPanelTestServerVersion(t, "v8.1.3-aug.1")
-	const minimum, lowerTag, selectedTag = "8.0.23-aug.7", "v1.29.2-aug.2", "v1.29.2-aug.10"
+	const minimum, lowerTag, selectedTag = "8.1.38-aug.1", "v1.29.9-aug.1", "v1.29.9-aug.10"
+	setPanelTestServerVersion(t, minimum)
 	lower, selected := testPanelHTML(lowerTag, minimum), testPanelHTML(selectedTag, minimum)
 	catalog := []Release{
 		testOfficialPanelRelease("v1.30.0", "8.2.0", "incompatible"),
-		testOfficialPanelRelease("v1.29.3", minimum, "prerelease"),
-		testOfficialPanelRelease("v1.29.2-aug.15", minimum, "undeclared"),
-		testOfficialPanelRelease("v1.29.2-aug.14", minimum, "missing digest"),
+		testOfficialPanelRelease("v1.30.1", minimum, "prerelease"),
+		testOfficialPanelRelease("v1.29.9-aug.15", minimum, "undeclared"),
+		testOfficialPanelRelease("v1.29.9-aug.14", minimum, "missing digest"),
 		testOfficialPanelRelease(lowerTag, minimum, lower),
 		testOfficialPanelRelease(selectedTag, minimum, selected),
+		testOfficialPanelRelease("v1.29.8-aug.3", "8.0.23-aug.7", "legacy"),
 	}
 	catalog[1].Prerelease = true
 	catalog[2].Body = ""
@@ -114,6 +115,14 @@ func TestOfficialPanelUsesCompatibleVersionsForInstallAndReadback(t *testing.T) 
 	state, err := ReadManagementHTMLState(t.Context(), dir, "", "", "")
 	if err != nil || !state.MatchesTarget {
 		t.Fatalf("automatic readback = %+v, %v", state, err)
+	}
+	if updated, err := UpdateManagementHTMLWithResult(
+		t.Context(), dir, "", "", "v1.29.8-aug.3",
+	); updated || !errors.Is(err, ErrIncompatiblePanel) {
+		t.Fatalf("explicit panel below the floor = %t, %v", updated, err)
+	}
+	if body, err := os.ReadFile(path); err != nil || string(body) != selected || downloads != 1 {
+		t.Fatalf("incompatible release changed the installation: downloads=%d, error=%v", downloads, err)
 	}
 	if updated, err := UpdateManagementHTMLWithResult(t.Context(), dir, "", "", lowerTag); !updated || err != nil {
 		t.Fatalf("explicit downgrade = %t, %v", updated, err)
@@ -188,9 +197,13 @@ func TestPanelBuildMetadataMustMatchRelease(t *testing.T) {
 		{TagName: "v1.26.0-aug.7", Assets: release.Assets},
 		{TagName: "v1.26.0-aug.6", Assets: release.Assets},
 	}
-	choice := SelectCompatiblePanelRelease(source, legacy, "8.0.23-aug.6")
-	if choice == nil || choice.TagName != "v1.26.0-aug.6" {
-		t.Fatalf("legacy choice = %+v", choice)
+	for i, want := range []string{"8.0.23-aug.7", "8.0.23-aug.1"} {
+		if got, err := releaseMinimumServer(legacy[i], true); err != nil || got != want {
+			t.Fatalf("legacy minimum for %s = %s, %v", legacy[i].TagName, got, err)
+		}
+	}
+	if choice := SelectCompatiblePanelRelease(source, legacy, "8.1.38-aug.1"); choice != nil {
+		t.Fatalf("recommended an unsupported legacy build: %s", choice.TagName)
 	}
 }
 
@@ -199,18 +212,17 @@ func TestOfficialPanelSelectionUsesVerifiedFloor(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	const server = "8.0.23-aug.7"
-	older := testOfficialPanelRelease("v1.22.2-aug.1", "7.2.67-aug.2", "legacy dashboard")
+	const server = "8.1.38-aug.1"
+	older := testOfficialPanelRelease("v1.29.8-aug.3", "8.0.23-aug.7", "cleanup without a preview ID")
 	if choice := SelectCompatiblePanelRelease(source, []Release{older}, server); choice != nil {
 		t.Fatalf("recommended a panel below the server's minimum: %s", choice.TagName)
 	}
-	floor := testOfficialPanelRelease("v1.23.1-aug.1", "7.3.2-aug.1", "dashboard using management models")
-	floor.Body = "- Paired server release and minimum compatible server: CLIProxyAPI v7.3.2-aug.1"
+	floor := testOfficialPanelRelease("v1.29.9-aug.1", server, "cleanup with a preview ID")
 	choice := SelectCompatiblePanelRelease(source, []Release{older, floor}, server)
 	if choice == nil || choice.TagName != floor.TagName {
 		t.Fatalf("selection at the server's minimum = %+v, want %s", choice, floor.TagName)
 	}
-	if choice := SelectCompatiblePanelRelease(source, []Release{floor}, "7.2.67-aug.2"); choice != nil {
+	if choice := SelectCompatiblePanelRelease(source, []Release{floor}, "8.1.31-aug.2"); choice != nil {
 		t.Fatalf("recommended a panel whose backend requirement is unmet: %s", choice.TagName)
 	}
 }

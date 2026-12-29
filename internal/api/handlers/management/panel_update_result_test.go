@@ -17,7 +17,7 @@ func TestPostPanelUpdateSeparatesEmptyAndInvalidRequests(t *testing.T) {
 		{name: "whitespace", body: " \t\n"},
 		{name: "empty object", body: `{}`},
 		{name: "empty version", body: `{"version":""}`},
-		{name: "explicit version", body: `{"version":"v1.2.3"}`},
+		{name: "explicit version", body: `{"version":"v1.29.9-aug.1"}`},
 		{"truncated object", `{"version":`, "invalid_request"},
 		{"wrong type", `{"version":123}`, "invalid_request"},
 		{"null field", `{"version":null}`, "invalid_request"},
@@ -60,7 +60,7 @@ func TestPostPanelUpdateSeparatesEmptyAndInvalidRequests(t *testing.T) {
 }
 
 func TestPostPanelUpdateReturnsFailureWhenReleaseFailsWithOldPanel(t *testing.T) {
-	for _, version := range []string{"", "v1.2.3"} {
+	for _, version := range []string{"", "v1.29.9-aug.1"} {
 		t.Run(
 			"version_"+version, func(t *testing.T) {
 				dir := t.TempDir()

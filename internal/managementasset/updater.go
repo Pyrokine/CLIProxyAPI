@@ -566,6 +566,13 @@ func resolveManagementRelease(
 		}
 		return Release{}, nil, fmt.Errorf("%w: no compatible stable release was found", ErrIncompatiblePanel)
 	}
+	if official {
+		if order, ok := buildinfo.CompareUpdateVersions(version, buildinfo.MinimumPanelVersion); !ok || order < 0 {
+			return Release{}, nil, fmt.Errorf(
+				"%w: requires CPAM %s or newer", ErrIncompatiblePanel, buildinfo.MinimumPanelVersion,
+			)
+		}
+	}
 	release, err := fetchManagementRelease(ctx, client, releaseURLForVersion(source, version), version)
 	if err != nil {
 		return Release{}, nil, err

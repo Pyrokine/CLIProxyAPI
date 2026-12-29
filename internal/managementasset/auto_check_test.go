@@ -15,8 +15,10 @@ import (
 )
 
 func TestPrepareManagementHTMLOnlyInstallsMissingPanel(t *testing.T) {
-	setPanelTestServerVersion(t, "8.0.23-aug.7")
-	data, err := json.Marshal([]Release{testOfficialPanelRelease("v1.26.0-aug.7", "8.0.23-aug.7", "new panel")})
+	const tag, minimum = "v1.29.9-aug.1", "8.1.38-aug.1"
+	setPanelTestServerVersion(t, minimum)
+	panel := testPanelHTML(tag, minimum)
+	data, err := json.Marshal([]Release{testOfficialPanelRelease(tag, minimum, panel)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -27,11 +29,11 @@ func TestPrepareManagementHTMLOnlyInstallsMissingPanel(t *testing.T) {
 		cancel, restart       bool
 		wantRequests          int
 	}{
-		{name: "first install with periodic checks disabled", after: "new panel", wantRequests: 2},
+		{name: "first install with periodic checks disabled", after: panel, wantRequests: 2},
 		{name: "operator installed during download", during: "manual panel", after: "manual panel", wantRequests: 2},
 		{name: "already installed", before: "old panel", after: "old panel"},
 		{name: "canceled startup", cancel: true},
-		{name: "restart after canceled download", restart: true, after: "new panel", wantRequests: 4},
+		{name: "restart after canceled download", restart: true, after: panel, wantRequests: 4},
 		{name: "cluster mode", cfg: config.Config{Home: config.HomeConfig{Enabled: true}}},
 		{
 			name: "panel disabled",
@@ -76,7 +78,7 @@ func TestPrepareManagementHTMLOnlyInstallsMissingPanel(t *testing.T) {
 										return nil, err
 									}
 								}
-								return managementTestResponse(req, http.StatusOK, "new panel"), nil
+								return managementTestResponse(req, http.StatusOK, panel), nil
 							default:
 								return nil, fmt.Errorf("unexpected fixture host %q", req.URL.Hostname())
 							}

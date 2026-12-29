@@ -29,7 +29,7 @@ func TestManagementPanelReadbackRouteReconcilesNoPublication(t *testing.T) {
 	t.Setenv("MANAGEMENT_PASSWORD", "test-management-password")
 	t.Setenv("GITHUB_TOKEN", "")
 	previousVersion := buildinfo.Version
-	buildinfo.Version = "8.0.23-aug.7"
+	buildinfo.Version = "8.1.38-aug.1"
 	t.Cleanup(func() { buildinfo.Version = previousVersion })
 	dir := t.TempDir()
 	t.Setenv("MANAGEMENT_STATIC_PATH", dir)
@@ -52,8 +52,9 @@ func TestManagementPanelReadbackRouteReconcilesNoPublication(t *testing.T) {
 			}
 			releaseRequests.Add(1)
 			body := fmt.Sprintf(
-				`[{"tag_name":"v1.26.0-aug.7","assets":[{"name":"management.html","browser_download_url":`+
-					`"https://github.com/synthetic/panel/releases/download/v1.26.0-aug.7/management.html",`+
+				`[{"tag_name":"v1.29.9-aug.1","body":"- Required server: CLIProxyAPI v8.1.38-aug.1",`+
+					`"assets":[{"name":"management.html","browser_download_url":`+
+					`"https://github.com/synthetic/panel/releases/download/v1.29.9-aug.1/management.html",`+
 					`"digest":%q}]}]`,
 				digest,
 			)

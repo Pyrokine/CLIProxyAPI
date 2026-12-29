@@ -2,8 +2,8 @@
 package buildinfo
 
 // MinimumPanelVersion 声明当前后端管理 API 支持的最低面板版本
-// CPAM v1.23.1-aug.1 的仪表盘与系统页均通过管理接口读取运行模型
-const MinimumPanelVersion = "1.23.1-aug.1"
+// 手动清理用量时，面板必须提交用户已确认的预览标识
+const MinimumPanelVersion = "1.29.9-aug.1"
 
 // The following variables are overridden via ldflags during release builds.
 // Defaults cover local development builds.
