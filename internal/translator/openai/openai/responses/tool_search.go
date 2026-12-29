@@ -81,7 +81,7 @@ func (search responsesChatToolSearch) history(
 		return items
 	}
 	var out []gjson.Result
-	var calls map[string]bool
+	calls := make(map[string]bool)
 	var callCounts map[string]int
 	for index, item := range items {
 		if !translatorcommon.IsResponsesClientToolSearchHistory(item) {
@@ -93,7 +93,6 @@ func (search responsesChatToolSearch) history(
 		if out == nil {
 			out = make([]gjson.Result, 0, len(items))
 			out = append(out, items[:index]...)
-			calls = make(map[string]bool)
 			callCounts = make(map[string]int)
 			for _, candidate := range items {
 				kind := candidate.Get("type").String()
@@ -144,8 +143,8 @@ func (search responsesChatToolSearch) history(
 	return out
 }
 
-func (st *oaiToResponsesState) isToolSearch(key string) bool {
-	return st.ToolSearchName != "" && st.FuncNames[key] == st.ToolSearchName
+func (st *oaiToResponsesState) isToolSearch(name string) bool {
+	return st.ToolSearchName != "" && name == st.ToolSearchName
 }
 
 func responsesToolSearchCall(callID, args, status string) []byte {

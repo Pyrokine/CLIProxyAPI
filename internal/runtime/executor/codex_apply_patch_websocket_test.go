@@ -222,25 +222,14 @@ func TestNativeCodexApplyPatchWebsocketFailure(t *testing.T) {
 				server := httptest.NewServer(
 					http.HandlerFunc(
 						func(w http.ResponseWriter, r *http.Request) {
-							conn,
-								err :=
-								(&websocket.Upgrader{
-									CheckOrigin: func(*http.Request) bool { return true },
-								}).Upgrade(
-									w,
-									r,
-									nil,
-								)
-							if err != nil {
-								t.Errorf("upgrade: %v", err)
+							conn := readWebsocketCreate(t, w, r, websocket.Upgrader{
+								CheckOrigin: func(*http.Request) bool { return true },
+							})
+							if conn == nil {
 								return
 							}
 							defer func() { _ = conn.Close() }()
-							if _, _, err = conn.ReadMessage(); err != nil {
-								t.Errorf("read: %v", err)
-								return
-							}
-							if err = conn.WriteMessage(
+							if err := conn.WriteMessage(
 								websocket.TextMessage,
 								[]byte(`{"type":"error","status":400,"error":{"code":"invalid_tool_schema",`+
 									`"message":"patch tool is `+

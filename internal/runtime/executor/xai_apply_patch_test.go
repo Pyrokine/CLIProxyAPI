@@ -262,38 +262,7 @@ func TestXAIApplyPatchInvalidUpstream(t *testing.T) {
 func TestXAIApplyPatchFoldedNamespace(t *testing.T) {
 	tools := make([]map[string]any, 0, xaiMaxTools+1)
 	tools = append(tools, map[string]any{"type": "custom", "name": "apply_patch", "description": "patch"})
-	for index := range xaiMaxTools {
-		tools = append(
-			tools, map[string]any{
-				"type": "function", "name": fmt.Sprintf("tool_%d", index),
-				"parameters": map[string]any{"type": "object"},
-			},
-		)
-	}
-	payload, err := json.Marshal(
-		map[string]any{
-			"tools": []any{
-				map[string]any{
-					"type": "namespace", "name": "editor", "tools": tools,
-				},
-			}, "input": "patch",
-		},
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	prepared, err := newXAIExecutor(&config.Config{}).prepareResponsesRequest(
-		cliproxyexecutor.Request{
-			Model: "grok-4.7", Payload: payload,
-		}, cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatOpenAIResponse}, true,
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if gjson.GetBytes(prepared.body, "tools.0.name").String() != "editor" {
-		t.Fatalf("namespace was not folded: %s", prepared.body)
-	}
-	normalizer := prepared.newResponseNormalizer()
+	normalizer := foldedXAIPatchNormalizer(t, tools)
 	if events := normalizer.normalize(
 		[]byte((`{"type":"response.output_item.added","output_index":0,"item":{"` +
 			`id":"item-1","call_id":"call-patch","type":"function_call","name":"editor","arguments":""}}`)),

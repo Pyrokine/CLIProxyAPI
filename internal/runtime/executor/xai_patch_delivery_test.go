@@ -29,24 +29,13 @@ func TestXAIWebsocketPatchReplayRequiresDeliveryAcknowledgement(t *testing.T) {
 				server := httptest.NewServer(
 					http.HandlerFunc(
 						func(w http.ResponseWriter, r *http.Request) {
-							conn,
-								err :=
-								(&websocket.Upgrader{
-									CheckOrigin: func(*http.Request) bool { return true },
-								}).Upgrade(
-									w,
-									r,
-									nil,
-								)
-							if err != nil {
-								t.Errorf("upgrade: %v", err)
+							conn := readWebsocketCreate(t, w, r, websocket.Upgrader{
+								CheckOrigin: func(*http.Request) bool { return true },
+							})
+							if conn == nil {
 								return
 							}
 							defer func() { _ = conn.Close() }()
-							if _, _, err = conn.ReadMessage(); err != nil {
-								t.Errorf("read: %v", err)
-								return
-							}
 							_ = conn.WriteMessage(
 								websocket.TextMessage,
 								[]byte(

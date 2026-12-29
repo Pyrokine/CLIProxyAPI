@@ -12,7 +12,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/http/httptest"
 	"reflect"
 	"strings"
 	"sync/atomic"
@@ -27,7 +26,6 @@ import (
 	cliproxyexecutor "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/executor"
 	"github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/usage"
 	sdktranslator "github.com/Pyrokine/CLIProxyAPI/v6/sdk/translator"
-	"github.com/gorilla/websocket"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
 )
@@ -170,31 +168,7 @@ func patchRelay(
 	transport http.RoundTripper,
 ) *wsrelay.Manager {
 	t.Helper()
-	connected := make(chan struct{})
-	manager := wsrelay.NewManager(
-		wsrelay.Options{
-			ProviderFactory: func(*http.Request) (
-				string,
-				error,
-			) {
-				return authID, nil
-			},
-			OnConnected: func(string) { close(connected) },
-		},
-	)
-	server := httptest.NewServer(manager.Handler())
-	t.Cleanup(server.Close)
-	t.Cleanup(func() { _ = manager.Stop(context.Background()) })
-	client, response, err := websocket.DefaultDialer.Dial(
-		"ws"+strings.TrimPrefix(server.URL, "http")+manager.Path(), nil,
-	)
-	if response != nil && response.Body != nil {
-		_ = response.Body.Close()
-	}
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = client.Close() })
+	manager, client, connected := newAIStudioTestRelay(t, authID)
 	select {
 	case <-connected:
 	case <-ctx.Done():

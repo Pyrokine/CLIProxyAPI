@@ -76,32 +76,8 @@ func TestXAIApplyPatchWebsocket(t *testing.T) {
 						},
 					),
 				)
-				t.Cleanup(server.Close)
-				exec := newXAIWebsocketsExecutor(&config.Config{})
-				sessionID := t.Name()
-				t.Cleanup(func() { exec.CloseExecutionSession(sessionID) })
-				ctx, cancel := context.WithTimeout(
-					cliproxyexecutor.WithDownstreamWebsocket(context.Background()), 5*time.Second,
-				)
-				defer cancel()
-				auth := &cliproxyauth.Auth{
-					ID: sessionID, Provider: "xai",
-					Attributes: map[string]string{"base_url": server.URL, "websockets": "true"},
-					Metadata:   map[string]any{"access_token": "test"},
-				}
-				opts := cliproxyexecutor.Options{
-					SourceFormat:   sdktranslator.FormatOpenAIResponse,
-					ResponseFormat: sdktranslator.FormatOpenAIResponse,
-					Metadata:       map[string]any{cliproxyexecutor.ExecutionSessionMetadataKey: sessionID},
-				}
-				req := cliproxyexecutor.Request{
-					Model:   "grok-4.7",
-					Payload: []byte(`{"input":"patch","tools":[{"type":"custom","name":"apply_patch"}]}`),
-				}
-				stream, err := exec.ExecuteStream(ctx, auth, req, opts)
-				if err != nil {
-					t.Fatal(err)
-				}
+				_, execute := xaiPatchWebsocketStream(t, server)
+				stream := execute()
 				var deltas strings.Builder
 				var done, terminal string
 				var streamErr error
@@ -209,5 +185,41 @@ func TestXAIApplyPatchSourceFormats(t *testing.T) {
 				}
 			},
 		)
+	}
+}
+
+func xaiPatchWebsocketStream(t *testing.T, server *httptest.Server) (
+	context.Context, func() *cliproxyexecutor.StreamResult,
+) {
+	t.Helper()
+	t.Cleanup(server.Close)
+	exec := newXAIWebsocketsExecutor(&config.Config{})
+	sessionID := t.Name()
+	t.Cleanup(func() { exec.CloseExecutionSession(sessionID) })
+	ctx, cancel := context.WithTimeout(
+		cliproxyexecutor.WithDownstreamWebsocket(context.Background()), 5*time.Second,
+	)
+	t.Cleanup(cancel)
+	auth := &cliproxyauth.Auth{
+		ID: sessionID, Provider: "xai",
+		Attributes: map[string]string{"base_url": server.URL, "websockets": "true"},
+		Metadata:   map[string]any{"access_token": "test"},
+	}
+	opts := cliproxyexecutor.Options{
+		SourceFormat:   sdktranslator.FormatOpenAIResponse,
+		ResponseFormat: sdktranslator.FormatOpenAIResponse,
+		Metadata:       map[string]any{cliproxyexecutor.ExecutionSessionMetadataKey: sessionID},
+	}
+	req := cliproxyexecutor.Request{
+		Model:   "grok-4.7",
+		Payload: []byte(`{"input":"patch","tools":[{"type":"custom","name":"apply_patch"}]}`),
+	}
+	return ctx, func() *cliproxyexecutor.StreamResult {
+		t.Helper()
+		stream, err := exec.ExecuteStream(ctx, auth, req, opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return stream
 	}
 }

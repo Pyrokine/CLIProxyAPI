@@ -17,6 +17,12 @@ func xaiPatchNamespaceNormalizer(t *testing.T) *xaiPreparedResponseNormalizer {
 		{"type": "custom", "name": "apply_patch"},
 		{"type": "function", "name": "lookup", "parameters": map[string]any{"type": "object"}},
 	}
+	return foldedXAIPatchNormalizer(t, tools)
+}
+
+func foldedXAIPatchNormalizer(t *testing.T, tools []map[string]any) *xaiPreparedResponseNormalizer {
+	t.Helper()
+
 	for index := range xaiMaxTools {
 		tools = append(
 			tools, map[string]any{

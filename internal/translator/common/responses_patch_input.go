@@ -212,3 +212,68 @@ func (d *ResponsesPatchInput) Finish(arguments string) (string, error) {
 func (d *ResponsesPatchInput) Input() string {
 	return d.input.String()
 }
+
+// ValidBareResponsesPatch checks unwrapped input before it can become a tool call.
+func ValidBareResponsesPatch(patch string) bool {
+	first, rest, found := strings.Cut(strings.TrimSpace(patch), "\n")
+	if !found || strings.TrimSuffix(first, "\r") != "*** Begin Patch" || !utf8.ValidString(patch) {
+		return false
+	}
+	body, found := strings.CutSuffix(rest, "\n*** End Patch")
+	if !found {
+		return false
+	}
+	var mode string
+	var bodyStarted, hunkStarted, moved, eof, environment bool
+	sectionComplete := func() bool { return mode == "" || mode == "*** Delete File" || bodyStarted }
+	for raw := range strings.SplitSeq(body, "\n") {
+		line := strings.TrimSuffix(raw, "\r")
+		if label, value, ok := strings.Cut(line, ": "); ok && strings.HasPrefix(label, "*** ") {
+			if strings.TrimSpace(value) == "" {
+				return false
+			}
+			switch label {
+			case "*** Environment ID":
+				if mode != "" || environment {
+					return false
+				}
+				environment = true
+			case "*** Move to":
+				if mode != "*** Update File" || moved || hunkStarted {
+					return false
+				}
+				moved = true
+			case "*** Add File", "*** Delete File", "*** Update File":
+				if !sectionComplete() {
+					return false
+				}
+				mode = label
+				bodyStarted, hunkStarted, moved, eof = false, false, false, false
+			default:
+				return false
+			}
+			continue
+		}
+		if mode == "*** Update File" && !eof {
+			switch {
+			case line == "*** End of File" && bodyStarted:
+				eof = true
+			case line == "@@" || strings.HasPrefix(line, "@@ "):
+				if hunkStarted && !bodyStarted {
+					return false
+				}
+				hunkStarted, bodyStarted = true, false
+			case len(line) > 0 && strings.ContainsRune(" +-", rune(line[0])):
+				hunkStarted, bodyStarted = true, true
+			default:
+				return false
+			}
+			continue
+		}
+		if mode != "*** Add File" || !strings.HasPrefix(line, "+") {
+			return false
+		}
+		bodyStarted = true
+	}
+	return mode != "" && sectionComplete()
+}

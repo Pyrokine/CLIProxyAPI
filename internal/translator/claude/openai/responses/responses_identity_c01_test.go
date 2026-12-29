@@ -540,7 +540,7 @@ func TestResponsesIdentityClaudeRegisteredHistoryNamesAreReversible(t *testing.T
 					}
 				}
 				inputs := gjson.GetBytes(request, "input").Array()
-				if len(toolNames) != len(inputs) {
+				if len(toolNames) == 0 || len(toolNames) != len(inputs) {
 					t.Fatalf("history calls changed: %s", out)
 				}
 				if tc.name == "declaration precedes history" && (gjson.GetBytes(

@@ -3,6 +3,7 @@ package responses
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
@@ -625,13 +626,8 @@ func TestConvertOpenAIChatCompletionsResponseToOpenAIResponsesReasoningPrecedesS
 		{"response.output_item.added", "message", 1},
 		{"response.output_item.done", "message", 1},
 	}
-	if len(events) != len(want) {
+	if !slices.Equal(events, want) {
 		t.Fatalf("events = %#v, want %#v", events, want)
-	}
-	for i := range want {
-		if events[i] != want[i] {
-			t.Fatalf("events[%d] = %#v, want %#v", i, events[i], want[i])
-		}
 	}
 }
 
@@ -665,11 +661,258 @@ func TestConvertOpenAIChatCompletionsResponseToOpenAIResponsesMultipleReasoningI
 		}
 	}
 
-	if len(reasoningIndices) != 2 || reasoningIndices[0] != 0 || reasoningIndices[1] != 2 {
+	if !slices.Equal(reasoningIndices, []int64{0, 2}) {
 		t.Fatalf("reasoning output indexes = %v, want [0 2]", reasoningIndices)
 	}
-	if reasoningIDs[0] == reasoningIDs[1] {
+	if len(reasoningIDs) != 2 || reasoningIDs[0] == reasoningIDs[1] {
 		t.Fatalf("reasoning item IDs must be distinct: %v", reasoningIDs)
+	}
+}
+
+func chatToolFrame(choice, index int, id, name, args, finish string) string {
+	return fmt.Sprintf(
+		`{"id":"r","choices":[{"index":%d,"delta":{"tool_calls":[{"index":%d,"id":%q,`+
+			`"function":{"name":%q,"arguments":%q}}]},"finish_reason":%q}]}`, choice, index, id, name, args, finish,
+	)
+}
+
+func TestResponsesChatLateArgumentsAndChoiceStatus(t *testing.T) {
+	for _, finish := range []string{"", "tool_calls"} {
+		var state any
+		var snapshot gjson.Result
+		var deltas string
+		done := map[string]string{}
+		terminal := 0
+		for i, chunk := range []string{
+			chatToolFrame(0, 0, "a", "read", `{"name":`, "tool_calls"),
+			chatToolFrame(1, 0, "b", "write", `{"path":`, "length"),
+			chatToolFrame(2, 0, "c", "noop", "", "stop"),
+			chatToolFrame(2, 0, "changed", "other", `{"late":true}`, ""),
+			chatToolFrame(0, 0, "", "", `"ok"}`, finish),
+			`{"choices":[{"index":3,"delta":{"phase":"commentary"}}]}`,
+			`{"choices":[{"index":3,"delta":{"content":"progress"}}]}`,
+			chatToolFrame(1, 0, "b", "write", "late", "stop"),
+			`{"choices":[{"index":3,"delta":{"content":"final","phase":"final_answer"},"finish_reason":"stop"}]}`,
+			`{"choices":[],"usage":{"completion_tokens":9}}`, "[DONE]", "[DONE]",
+		} {
+			frames := sdktranslator.TranslateStream(
+				t.Context(),
+				sdktranslator.FormatOpenAI,
+				sdktranslator.FormatOpenAIResponse,
+				"test",
+				[]byte(`{}`),
+				nil,
+				[]byte(chunk),
+				&state,
+			)
+			if i == 0 && state.(interface{ CanFinalizeResponseStream() bool }).CanFinalizeResponseStream() {
+				t.Fatal("partial arguments allowed EOF completion")
+			}
+			for _, frame := range frames {
+				kind, data := openAIResponsesSSEData(t, frame)
+				switch kind {
+				case "response.function_call_arguments.delta":
+					if data.Get("item_id").Str == "fc_a" {
+						deltas += data.Get("delta").Str
+					} else if strings.Contains(data.Get("delta").Str, "late") {
+						t.Fatalf("post-completion delta: %s", frame)
+					}
+				case "response.output_item.done":
+					id := data.Get("item.id").Str
+					if done[id] != "" || id == "fc_a" && i < 4 {
+						t.Fatalf("premature or duplicate completion: %s", frame)
+					}
+					done[id] = data.Get("item").Raw
+				case "response.incomplete":
+					terminal++
+					snapshot = data.Get("response")
+				case "response.completed", "response.failed":
+					t.Fatalf("unexpected terminal: %s", frame)
+				}
+			}
+		}
+		if terminal != 1 || len(done) != 5 || snapshot.Get("output.#").Int() != 5 || deltas != `{"name":"ok"}` ||
+			snapshot.Get("output.0.arguments").Str != deltas || snapshot.Get("output.0.status").Str != "completed" ||
+			snapshot.Get("output.1.status").Str != "incomplete" || snapshot.Get("output.2.arguments").Str != "{}" ||
+			snapshot.Get(
+				"output.3.phase",
+			).Str != "commentary" || snapshot.Get("output.4.phase").Str != "final_answer" ||
+			snapshot.Get(
+				"incomplete_details.reason",
+			).Str != "max_output_tokens" || snapshot.Get("usage.output_tokens").Int() != 9 {
+			t.Fatalf("finish=%q done=%v deltas=%s snapshot=%s", finish, done, deltas, snapshot.Raw)
+		}
+		for _, item := range snapshot.Get("output").Array() {
+			if done[item.Get("id").Str] != item.Raw {
+				t.Fatalf("terminal item diverges from completed item: %s", item.Raw)
+			}
+		}
+	}
+}
+
+func TestResponsesChatPatchCompletionAndTruncation(t *testing.T) {
+	const patch = "*** Begin Patch\n*** Add File: fixture.txt\n+sample\n*** End Patch"
+	const request = `{"tools":[{"type":"custom","name":"apply_patch"},{"type":"function","name":"read"}]}`
+	const finish = `{"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}`
+	first := chatToolFrame(0, 0, "c", "apply_patch", patch, "tool_calls")
+	for _, tc := range []struct {
+		name   string
+		frames []string
+		want   string
+	}{
+		{
+			"bare", []string{
+				chatToolFrame(0, 0, "c", "", "  *** Beg", ""),
+				chatToolFrame(0, 0, "", "apply_patch", patch[7:]+"\n", "stop"),
+			}, patch,
+		},
+		{
+			"delayed JSON", []string{
+				chatToolFrame(0, 0, "c", "apply_patch", `{"input":"part`, "tool_calls"),
+				chatToolFrame(0, 0, "", "", `ial"}`, ""),
+			}, "partial",
+		},
+		{"missing name", []string{chatToolFrame(0, 0, "c", "", patch, "stop")}, ""},
+		{"truncated", []string{chatToolFrame(0, 0, "c", "apply_patch", patch[:len(patch)-4], "stop")}, ""},
+		{"missing finish", []string{chatToolFrame(0, 0, "c", "apply_patch", patch, "")}, ""},
+		{"length", []string{chatToolFrame(0, 0, "c", "apply_patch", patch, "length")}, ""},
+		{"extra fragment", []string{first, chatToolFrame(0, 0, "", "", "extra", "")}, ""},
+		{"duplicate ID", []string{first, chatToolFrame(0, 1, "c", "read", `{}`, ""), finish}, ""},
+		{"nonterminal JSON", []string{chatToolFrame(0, 0, "c", "read", `{"id":`, "stop")}, ""},
+	} {
+		t.Run(
+			tc.name, func(t *testing.T) {
+				var state any
+				var delta, done, snapshot string
+				var failed, completed int
+				for _, chunk := range append(tc.frames, "[DONE]", "[DONE]") {
+					frames := sdktranslator.TranslateStream(
+						t.Context(),
+						sdktranslator.FormatOpenAI,
+						sdktranslator.FormatOpenAIResponse,
+						"test",
+						[]byte(request),
+						nil,
+						[]byte(chunk),
+						&state,
+					)
+					if tc.name == "bare" && chunk != "[DONE]" &&
+						state.(interface{ CanFinalizeResponseStream() bool }).CanFinalizeResponseStream() {
+						t.Fatal("synthetic EOF would recover a bare patch")
+					}
+					for _, frame := range frames {
+						kind, event := openAIResponsesSSEData(t, frame)
+						if strings.Contains(string(frame), "fixture.txt") && (chunk != "[DONE]" || tc.want == "") {
+							t.Fatalf("unconfirmed patch published: %s", frame)
+						}
+						switch kind {
+						case "response.custom_tool_call_input.delta":
+							delta += event.Get("delta").Str
+						case "response.custom_tool_call_input.done":
+							done += event.Get("input").Str
+						case "response.failed":
+							failed++
+						case "response.completed":
+							completed++
+							snapshot = event.Get("response.output.0.input").Str
+						}
+					}
+				}
+				err := sdktranslator.ResponseTranslationError(&state)
+				if failed+completed != 1 || (tc.want == "") != (failed == 1 && err != nil) || delta != tc.want ||
+					done != tc.want ||
+					snapshot != tc.want {
+					t.Fatalf(
+						"terminals=%d/%d error=%v delta=%q done=%q snapshot=%q",
+						failed,
+						completed,
+						err,
+						delta,
+						done,
+						snapshot,
+					)
+				}
+			},
+		)
+	}
+}
+
+func TestResponsesChatNonStreamBarePatch(t *testing.T) {
+	const patch = "*** Begin Patch\n*** Delete File: old.txt\n*** End Patch"
+	const request = `{"tools":[{"type":"namespace","name":"files","tools":[{"type":"custom","name":"apply_patch"}]}]}`
+	for _, tc := range []struct {
+		reason, args, sibling string
+		valid                 bool
+	}{
+		{"tool_calls", patch, "", true}, {"stop", patch, "", true},
+		{"length", patch, "", false}, {"content_filter", patch, "", false}, {"", patch, "", false},
+		{"stop", patch + "extra", "", false},
+		{"stop", patch, `,{"id":"call_r_0_0","function":{"name":"read","arguments":"{}"}}`, false},
+	} {
+		var state any
+		input := fmt.Sprintf(
+			`{"id":"r","choices":[{"index":0,"finish_reason":%q,"message":{"tool_calls":[`+
+				`{"function":{"name":"files__apply_patch","arguments":%q}}%s]}}]}`, tc.reason, tc.args, tc.sibling,
+		)
+		result := sdktranslator.TranslateNonStream(
+			t.Context(),
+			sdktranslator.FormatOpenAI,
+			sdktranslator.FormatOpenAIResponse,
+			"test",
+			[]byte(request),
+			nil,
+			[]byte(input),
+			&state,
+		)
+		err := sdktranslator.ResponseTranslationError(&state)
+		item := gjson.GetBytes(result, "output.0")
+		if tc.valid &&
+			(err != nil || item.Get("namespace").Str != "files" ||
+				item.Get("input").Str != patch || item.Get("type").Str != "custom_tool_call") ||
+			!tc.valid && (err == nil || strings.Contains(string(result), "old.txt")) {
+			t.Fatalf("reason=%q result=%s err=%v", tc.reason, result, err)
+		}
+	}
+}
+
+func TestResponsesChatBarePatchCannotClaimEarlierUnknownID(t *testing.T) {
+	const patch = "*** Begin Patch\n*** Delete File: old.txt\n*** End Patch"
+	request := []byte(`{"tools":[{"type":"custom","name":"apply_patch"}]}`)
+	var state any
+	input := fmt.Sprintf(
+		`{"id":"r","choices":[{"index":0,"finish_reason":"stop","message":{"tool_calls":[`+
+			`{"id":"call_r_0_1","function":{"name":"unknown","arguments":"{}"}},`+
+			`{"function":{"name":"apply_patch","arguments":%q}}]}}]}`, patch,
+	)
+	result := sdktranslator.TranslateNonStream(
+		t.Context(),
+		sdktranslator.FormatOpenAI,
+		sdktranslator.FormatOpenAIResponse,
+		"test",
+		request,
+		nil,
+		[]byte(input),
+		&state,
+	)
+	if sdktranslator.ResponseTranslationError(&state) == nil || strings.Contains(string(result), "old.txt") {
+		t.Errorf("accepted nonstream call with duplicate synthesized ID: %s", result)
+	}
+	state = nil
+	for _, frame := range []string{
+		chatToolFrame(0, 0, "call_r_0_1", "unknown", "{}", ""),
+		chatToolFrame(0, 1, "", "apply_patch", patch, "tool_calls"), "[DONE]",
+	} {
+		for _, event := range sdktranslator.TranslateStream(
+			t.Context(), sdktranslator.FormatOpenAI,
+			sdktranslator.FormatOpenAIResponse, "test", request, nil, []byte(frame), &state,
+		) {
+			if strings.Contains(string(event), "old.txt") {
+				t.Errorf("published ambiguous input: %s", event)
+			}
+		}
+	}
+	if sdktranslator.ResponseTranslationError(&state) == nil {
+		t.Error("accepted stream call with duplicate synthesized ID")
 	}
 }
 

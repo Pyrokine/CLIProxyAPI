@@ -31,6 +31,19 @@ func (key chatResponsesMessageKey) id(responseID string) string {
 	return fmt.Sprintf("msg_%s_%d_%d", responseID, key.choice, key.segment)
 }
 
+type chatResponsesToolKey struct {
+	choice, index int
+}
+
+type chatResponsesToolCall struct {
+	chatResponsesToolKey
+	outputIndex, sent          int
+	id, name                   string
+	args                       strings.Builder
+	added, custom, barePending bool
+	done                       []byte
+}
+
 type oaiToResponsesState struct {
 	Seq             int
 	ResponseID      string
@@ -44,29 +57,23 @@ type oaiToResponsesState struct {
 	MsgTextBuf   map[chatResponsesMessageKey]*strings.Builder
 	ReasoningBuf strings.Builder
 	Reasonings   []oaiToResponsesStateReasoning
-	FuncArgsBuf  map[string]*strings.Builder
-	FuncNames    map[string]string
-	FuncCallIDs  map[string]string
-	FuncOutputIx map[string]int
-	FuncArgsSent map[string]int
 	MsgOutputIx  map[chatResponsesMessageKey]int
+	MsgPhase     map[chatResponsesMessageKey]string
 	NextOutputIx int
 	// message item state per output index
 	MsgItemAdded    map[chatResponsesMessageKey]bool // whether response.output_item.added emitted for message
 	MsgContentAdded map[chatResponsesMessageKey]bool // whether response.content_part.added emitted for message
-	MsgItemDone     map[chatResponsesMessageKey]bool // whether message done events were emitted
+	MsgItemDone     map[chatResponsesMessageKey][]byte
 	// function item state
-	FuncItemAdded         map[string]bool
-	FuncItemCustom        map[string]bool
-	FuncArgsDone          map[string]bool
-	FuncItemDone          map[string]bool
-	FuncIdentityConflicts map[string]string
+	Calls                 map[chatResponsesToolKey]*chatResponsesToolCall
+	FuncIdentityConflicts map[*chatResponsesToolCall]string
 	ToolIdentity          *translatorcommon.ResponsesToolIdentity
 	ToolNames             map[string]string
 	LocalShell            responsesLocalShell
 	ToolSearchName        string
-	ToolSearchItems       map[string][]byte
+	ChoiceFinish          map[int]string
 	FinishReason          string
+	err                   error
 	// usage aggregation
 	PromptTokens     int64
 	CachedTokens     int64
@@ -106,6 +113,51 @@ func incompleteByFinishReason(reason string) ([]byte, bool) {
 	}
 }
 
+func (key chatResponsesToolKey) callID(responseID, supplied string) string {
+	if supplied != "" {
+		return supplied
+	}
+	return fmt.Sprintf("call_%s_%d_%d", responseID, key.choice, key.index)
+}
+
+func isChatPatch(identity *translatorcommon.ResponsesToolIdentity, name string) bool {
+	decl, err := identity.ResolveDeclaration(name, "")
+	return err == nil && decl.Kind == translatorcommon.ResponsesCustomTool && decl.Name == "apply_patch"
+}
+
+func bareChatPatch(args string) bool {
+	return strings.HasPrefix(strings.TrimLeft(args, " \t\r\n"), "*")
+}
+
+func validBareChatPrefix(args string) bool {
+	const marker = "*** Begin Patch"
+	prefix := strings.TrimLeft(args, " \t\r\n")
+	if len(prefix) <= len(marker) {
+		return strings.HasPrefix(marker, prefix)
+	}
+	return strings.HasPrefix(prefix, marker+"\n") || strings.HasPrefix(prefix, marker+"\r")
+}
+
+func wrapBareChatPatch(args string) string {
+	return translatorcommon.WrapResponsesCustomToolInput(gjson.Result{Type: gjson.String, Str: strings.TrimSpace(args)})
+}
+
+func (st *oaiToResponsesState) ResponseTranslationError() error { return st.err }
+
+// CanAcceptResponseDone lets the translator validate delayed tool arguments only on a real [DONE].
+func (st *oaiToResponsesState) CanAcceptResponseDone() bool {
+	if st == nil || st.CompletedEmitted || st.FinishReason == "" || len(st.Calls) == 0 ||
+		st.ReasoningID != "" || len(st.MsgItemDone) != len(st.MsgItemAdded) {
+		return false
+	}
+	for _, call := range st.Calls {
+		if st.ChoiceFinish[call.choice] == "" {
+			return false
+		}
+	}
+	return true
+}
+
 func buildResponsesCompletedEvent(st *oaiToResponsesState, requestRawJSON []byte, nextSeq func() int) []byte {
 	eventType := "response.completed"
 	status := "completed"
@@ -132,97 +184,22 @@ func buildResponsesCompletedEvent(st *oaiToResponsesState, requestRawJSON []byte
 		)
 	}
 
-	outputsWrapper := []byte(`{"arr":[]}`)
-	type completedOutputItem struct {
-		index int
-		raw   []byte
+	// Reuse the items actually announced to the client, including their original status and arguments.
+	items := make([][]byte, st.NextOutputIx)
+	for _, r := range st.Reasonings {
+		item := []byte(`{"id":"","type":"reasoning","summary":[{"type":"summary_text","text":""}]}`)
+		item, _ = sjson.SetBytes(item, "id", r.ReasoningID)
+		item, _ = sjson.SetBytes(item, "summary.0.text", r.ReasoningData)
+		items[r.OutputIndex] = item
 	}
-	outputItems := make([]completedOutputItem, 0, len(st.Reasonings)+len(st.MsgItemAdded)+len(st.FuncArgsBuf))
-	if len(st.Reasonings) > 0 {
-		for _, r := range st.Reasonings {
-			item := []byte(`{"id":"","type":"reasoning","summary":[{"type":"summary_text","text":""}]}`)
-			item, _ = sjson.SetBytes(item, "id", r.ReasoningID)
-			item, _ = sjson.SetBytes(item, "summary.0.text", r.ReasoningData)
-			outputItems = append(outputItems, completedOutputItem{index: r.OutputIndex, raw: item})
-		}
+	for key, item := range st.MsgItemDone {
+		items[st.MsgOutputIx[key]] = item
 	}
-	if len(st.MsgItemAdded) > 0 {
-		for i := range st.MsgItemAdded {
-			txt := ""
-			if b := st.MsgTextBuf[i]; b != nil {
-				txt = b.String()
-			}
-			msgStatus := "completed"
-			if isIncomplete {
-				msgStatus = "incomplete"
-			}
-			item := []byte((`{"id":"","type":"message","status":"completed","content":[{"type":"out` +
-				`put_text","annotations":[],"logprobs":[],"text":""}],"role":"assistant` +
-				`"}`))
-			item, _ = sjson.SetBytes(item, "id", i.id(st.ResponseID))
-			item, _ = sjson.SetBytes(item, "status", msgStatus)
-			item, _ = sjson.SetBytes(item, "content.0.text", txt)
-			outputItems = append(outputItems, completedOutputItem{index: st.MsgOutputIx[i], raw: item})
-		}
+	for _, call := range st.Calls {
+		items[call.outputIndex] = call.done
 	}
-	if len(st.FuncArgsBuf) > 0 {
-		for key := range st.FuncArgsBuf {
-			if !st.FuncItemDone[key] {
-				continue
-			}
-			args := ""
-			if b := st.FuncArgsBuf[key]; b != nil {
-				args = b.String()
-			}
-			callID := st.FuncCallIDs[key]
-			name := util.RestoreSanitizedToolName(st.ToolNames, st.FuncNames[key])
-			toolStatus := "completed"
-			if isIncomplete {
-				toolStatus = "incomplete"
-			}
-			if search := st.ToolSearchItems[key]; search != nil {
-				outputItems = append(outputItems, completedOutputItem{index: st.FuncOutputIx[key], raw: search})
-				continue
-			}
-			if st.LocalShell.matches(name) {
-				item, err := shellCallItem(callID, args, toolStatus)
-				if err != nil {
-					return responsesShellFailureEvent(st.ResponseID, nextSeq(), err)
-				}
-				outputItems = append(outputItems, completedOutputItem{index: st.FuncOutputIx[key], raw: item})
-				continue
-			}
-			if st.FuncItemCustom[key] {
-				item := []byte(
-					`{"id":"","type":"custom_tool_call","status":"completed","input":"","call_id":"","name":""}`,
-				)
-				item, _ = sjson.SetBytes(item, "id", fmt.Sprintf("ctc_%s", callID))
-				item, _ = sjson.SetBytes(item, "status", toolStatus)
-				item, _ = sjson.SetBytes(item, "input", translatorcommon.UnwrapResponsesCustomToolInput(args))
-				item, _ = sjson.SetBytes(item, "call_id", callID)
-				item = st.ToolIdentity.SetToolCallIdentity(item, name, "")
-				outputItems = append(outputItems, completedOutputItem{index: st.FuncOutputIx[key], raw: item})
-				continue
-			}
-			item := []byte(
-				`{"id":"","type":"function_call","status":"completed","arguments":"","call_id":"","name":""}`,
-			)
-			item, _ = sjson.SetBytes(item, "id", fmt.Sprintf("fc_%s", callID))
-			item, _ = sjson.SetBytes(item, "status", toolStatus)
-			item, _ = translatorcommon.SetStringWithoutHTMLEscape(item, "arguments", args)
-			item, _ = sjson.SetBytes(item, "call_id", callID)
-			item = st.ToolIdentity.SetToolCallIdentity(item, name, "")
-			outputItems = append(outputItems, completedOutputItem{index: st.FuncOutputIx[key], raw: item})
-		}
-	}
-	sort.Slice(outputItems, func(i, j int) bool { return outputItems[i].index < outputItems[j].index })
-	for _, item := range outputItems {
-		outputsWrapper, _ = sjson.SetRawBytes(outputsWrapper, "arr.-1", item.raw)
-	}
-	if gjson.GetBytes(outputsWrapper, "arr.#").Int() > 0 {
-		completed, _ = sjson.SetRawBytes(
-			completed, "response.output", []byte(gjson.GetBytes(outputsWrapper, "arr").Raw),
-		)
+	if len(items) > 0 {
+		completed, _ = sjson.SetRawBytes(completed, "response.output", translatorcommon.JoinRawArray(items))
 	}
 	if st.UsageSeen {
 		completed, _ = sjson.SetBytes(completed, "response.usage.input_tokens", st.PromptTokens)
@@ -247,29 +224,14 @@ func buildResponsesCompletedEvent(st *oaiToResponsesState, requestRawJSON []byte
 // convertOpenAIChatCompletionsResponseToOpenAIResponses converts OpenAI Chat Completions streaming chunks
 // to OpenAI Responses SSE events (response.*).
 func convertOpenAIChatCompletionsResponseToOpenAIResponses(
-	_ context.Context,
+	ctx context.Context,
 	modelName string,
 	originalRequestRawJSON, requestRawJSON, rawJSON []byte,
 	param *any,
 ) [][]byte {
+	param = translatorcommon.StreamState(param)
 	if *param == nil {
-		*param = &oaiToResponsesState{
-			FuncArgsBuf:     make(map[string]*strings.Builder),
-			FuncNames:       make(map[string]string),
-			FuncCallIDs:     make(map[string]string),
-			FuncOutputIx:    make(map[string]int),
-			FuncArgsSent:    make(map[string]int),
-			MsgOutputIx:     make(map[chatResponsesMessageKey]int),
-			MsgTextBuf:      make(map[chatResponsesMessageKey]*strings.Builder),
-			MsgItemAdded:    make(map[chatResponsesMessageKey]bool),
-			MsgContentAdded: make(map[chatResponsesMessageKey]bool),
-			MsgItemDone:     make(map[chatResponsesMessageKey]bool),
-			FuncItemAdded:   make(map[string]bool),
-			FuncItemCustom:  make(map[string]bool),
-			FuncArgsDone:    make(map[string]bool),
-			FuncItemDone:    make(map[string]bool),
-			Reasonings:      make([]oaiToResponsesStateReasoning, 0),
-		}
+		*param = &oaiToResponsesState{}
 	}
 	st := (*param).(*oaiToResponsesState)
 	requestForNamespace := pickRequestJSON(originalRequestRawJSON, requestRawJSON)
@@ -317,34 +279,38 @@ func convertOpenAIChatCompletionsResponseToOpenAIResponses(
 		st.NextOutputIx++
 		return ix
 	}
-	toolStateKey := func(outputIndex, toolIndex int) string { return fmt.Sprintf("%d:%d", outputIndex, toolIndex) }
 	var out [][]byte
-	emitToolItem := func(key string, force bool) {
-		if st.FuncItemAdded[key] {
+	failTool := func(err error) {
+		st.err = err
+		st.CompletedEmitted = true
+		out = append(out, responsesToolFailureEvent(st.ResponseID, nextSeq(), err))
+	}
+	emitToolItem := func(call *chatResponsesToolCall, force bool) {
+		if call.added {
 			return
 		}
-		callID := st.FuncCallIDs[key]
-		name := util.RestoreSanitizedToolName(st.ToolNames, st.FuncNames[key])
+		callID := call.id
+		name := util.RestoreSanitizedToolName(st.ToolNames, call.name)
 		if !force && (callID == "" || name == "") {
 			return
 		}
 		if name == "" {
 			if customToolName, ok := st.ToolIdentity.SingleCustomName(); ok {
 				name = customToolName
-				st.FuncNames[key] = customToolName
+				call.name = customToolName
 			}
 		}
 		if callID == "" {
-			callID = fmt.Sprintf("call_%s_%s", st.ResponseID, strings.ReplaceAll(key, ":", "_"))
-			st.FuncCallIDs[key] = callID
+			callID = call.callID(st.ResponseID, call.id)
+			call.id = callID
 		}
 
-		outputIndex := st.FuncOutputIx[key]
-		isCustomTool := st.ToolIdentity.IsCustom(name)
-		st.FuncItemCustom[key] = isCustomTool
-		if st.LocalShell.matches(name) || st.isToolSearch(key) {
+		outputIndex := call.outputIndex
+		// The SDK patch bridge consumes function arguments and restores the declared custom tool.
+		call.custom = st.ToolIdentity.IsCustom(name) && !isChatPatch(st.ToolIdentity, name)
+		if st.LocalShell.matches(name) || st.isToolSearch(call.name) {
 			var item []byte
-			if st.isToolSearch(key) {
+			if st.isToolSearch(call.name) {
 				item = responsesToolSearchCall(callID, "", "in_progress")
 			} else {
 				item = shellCallPlaceholder(callID)
@@ -354,7 +320,7 @@ func convertOpenAIChatCompletionsResponseToOpenAIResponses(
 			o, _ = sjson.SetBytes(o, "output_index", outputIndex)
 			o, _ = sjson.SetRawBytes(o, "item", item)
 			out = append(out, emitRespEvent("response.output_item.added", o))
-		} else if isCustomTool {
+		} else if call.custom {
 			o := []byte((`{"type":"response.output_item.added","sequence_number":0,"output_index` +
 				`":0,"item":{"id":"","type":"custom_tool_call","status":"in_progress","` +
 				`input":"","call_id":"","name":""}}`))
@@ -374,18 +340,17 @@ func convertOpenAIChatCompletionsResponseToOpenAIResponses(
 			o = st.ToolIdentity.SetToolCallIdentity(o, name, "item")
 			out = append(out, emitRespEvent("response.output_item.added", o))
 		}
-		st.FuncItemAdded[key] = true
+		call.added = true
 	}
-	emitPendingFunctionArgs := func(key string, final bool) {
-		if !st.FuncItemAdded[key] || st.LocalShell.matches(st.FuncNames[key]) || st.isToolSearch(key) {
+	emitPendingFunctionArgs := func(call *chatResponsesToolCall, final bool) {
+		if !call.added || call.done != nil || st.LocalShell.matches(call.name) || st.isToolSearch(call.name) {
 			return
 		}
-		argsBuf := st.FuncArgsBuf[key]
-		if argsBuf == nil {
+		args := call.args.String()
+		if !call.custom && bareChatPatch(args) {
 			return
 		}
-		args := argsBuf.String()
-		if st.FuncItemCustom[key] {
+		if call.custom {
 			input, ok := translatorcommon.ParseResponsesCustomToolInput(args)
 			if !ok {
 				if !final {
@@ -393,7 +358,7 @@ func convertOpenAIChatCompletionsResponseToOpenAIResponses(
 				}
 				input = translatorcommon.UnwrapResponsesCustomToolInput(args)
 			}
-			sent := st.FuncArgsSent[key]
+			sent := call.sent
 			if sent < 0 || sent > len(input) {
 				sent = 0
 			}
@@ -406,28 +371,28 @@ func convertOpenAIChatCompletionsResponseToOpenAIResponses(
 					`""}`),
 			)
 			delta, _ = sjson.SetBytes(delta, "sequence_number", nextSeq())
-			delta, _ = sjson.SetBytes(delta, "item_id", fmt.Sprintf("ctc_%s", st.FuncCallIDs[key]))
-			delta, _ = sjson.SetBytes(delta, "output_index", st.FuncOutputIx[key])
+			delta, _ = sjson.SetBytes(delta, "item_id", fmt.Sprintf("ctc_%s", call.id))
+			delta, _ = sjson.SetBytes(delta, "output_index", call.outputIndex)
 			delta, _ = sjson.SetBytes(delta, "delta", input[sent:])
 			out = append(out, emitRespEvent("response.custom_tool_call_input.delta", delta))
-			st.FuncArgsSent[key] = len(input)
+			call.sent = len(input)
 			return
 		}
-		if len(args) <= st.FuncArgsSent[key] {
+		if len(args) <= call.sent {
 			return
 		}
-		deltaText := args[st.FuncArgsSent[key]:]
+		deltaText := args[call.sent:]
 		ad := []byte(
 			(`{"type":"response.function_call_arguments.delta","sequence_number":0,` +
 				`"item_id":"","output_index":0,"delta":` +
 				`""}`),
 		)
 		ad, _ = sjson.SetBytes(ad, "sequence_number", nextSeq())
-		ad, _ = sjson.SetBytes(ad, "item_id", fmt.Sprintf("fc_%s", st.FuncCallIDs[key]))
-		ad, _ = sjson.SetBytes(ad, "output_index", st.FuncOutputIx[key])
+		ad, _ = sjson.SetBytes(ad, "item_id", fmt.Sprintf("fc_%s", call.id))
+		ad, _ = sjson.SetBytes(ad, "output_index", call.outputIndex)
 		ad, _ = translatorcommon.SetStringWithoutHTMLEscape(ad, "delta", deltaText)
 		out = append(out, emitRespEvent("response.function_call_arguments.delta", ad))
-		st.FuncArgsSent[key] = len(args)
+		call.sent = len(args)
 	}
 
 	if !st.Started {
@@ -438,21 +403,15 @@ func convertOpenAIChatCompletionsResponseToOpenAIResponses(
 		st.ReasoningBuf.Reset()
 		st.ReasoningID = ""
 		st.ReasoningIndex = 0
-		st.FuncArgsBuf = make(map[string]*strings.Builder)
-		st.FuncNames = make(map[string]string)
-		st.FuncCallIDs = make(map[string]string)
-		st.FuncOutputIx = make(map[string]int)
-		st.FuncArgsSent = make(map[string]int)
+		st.Calls = make(map[chatResponsesToolKey]*chatResponsesToolCall)
+		st.ChoiceFinish = make(map[int]string)
+		st.MsgPhase = make(map[chatResponsesMessageKey]string)
 		st.MsgOutputIx = make(map[chatResponsesMessageKey]int)
 		st.NextOutputIx = 0
 		st.MsgItemAdded = make(map[chatResponsesMessageKey]bool)
 		st.MsgContentAdded = make(map[chatResponsesMessageKey]bool)
-		st.MsgItemDone = make(map[chatResponsesMessageKey]bool)
+		st.MsgItemDone = make(map[chatResponsesMessageKey][]byte)
 		st.MsgSegment = make(map[int]int)
-		st.FuncItemAdded = make(map[string]bool)
-		st.FuncItemCustom = make(map[string]bool)
-		st.FuncArgsDone = make(map[string]bool)
-		st.FuncItemDone = make(map[string]bool)
 		st.FuncIdentityConflicts = nil
 		st.PromptTokens = 0
 		st.CachedTokens = 0
@@ -554,7 +513,7 @@ func convertOpenAIChatCompletionsResponseToOpenAIResponses(
 	}
 
 	emitMessageItemDone := func(idx chatResponsesMessageKey) {
-		if !st.MsgItemAdded[idx] || st.MsgItemDone[idx] {
+		if !st.MsgItemAdded[idx] || st.MsgItemDone[idx] != nil {
 			return
 		}
 		msgOutputIndex := st.MsgOutputIx[idx]
@@ -582,7 +541,7 @@ func convertOpenAIChatCompletionsResponseToOpenAIResponses(
 		out = append(out, emitRespEvent("response.content_part.done", partDone))
 
 		msgStatus := "completed"
-		if _, isIncomplete := incompleteByFinishReason(st.FinishReason); isIncomplete {
+		if _, isIncomplete := incompleteByFinishReason(st.ChoiceFinish[idx.choice]); isIncomplete {
 			msgStatus = "incomplete"
 		}
 		itemDone := []byte((`{"type":"response.output_item.done","sequence_number":0,"output_index"` +
@@ -594,15 +553,21 @@ func convertOpenAIChatCompletionsResponseToOpenAIResponses(
 		itemDone, _ = sjson.SetBytes(itemDone, "item.id", idx.id(st.ResponseID))
 		itemDone, _ = sjson.SetBytes(itemDone, "item.status", msgStatus)
 		itemDone, _ = sjson.SetBytes(itemDone, "item.content.0.text", fullText)
+		if phase := st.MsgPhase[idx]; phase != "" {
+			itemDone, _ = sjson.SetBytes(itemDone, "item.phase", phase)
+		}
 		out = append(out, emitRespEvent("response.output_item.done", itemDone))
-		st.MsgItemDone[idx] = true
+		st.MsgItemDone[idx] = []byte(gjson.GetBytes(itemDone, "item").Raw)
+		delete(st.MsgTextBuf, idx)
 	}
 
-	finalizeOpenItems := func() {
+	finalizeOpenItems := func(choice int) {
 		if len(st.MsgItemAdded) > 0 {
 			indices := make([]chatResponsesMessageKey, 0, len(st.MsgItemAdded))
 			for idx := range st.MsgItemAdded {
-				indices = append(indices, idx)
+				if isDone || idx.choice == choice {
+					indices = append(indices, idx)
+				}
 			}
 			sort.Slice(
 				indices,
@@ -613,78 +578,81 @@ func convertOpenAIChatCompletionsResponseToOpenAIResponses(
 			}
 		}
 
-		if st.ReasoningID != "" {
+		if st.ReasoningID != "" && (isDone || choice == st.ReasoningChoice) {
 			stopReasoning(st.ReasoningBuf.String())
 			st.ReasoningBuf.Reset()
 		}
 
-		if len(st.FuncArgsBuf) == 0 {
-			return
+		var pending []*chatResponsesToolCall
+		var counts map[string]int
+		for _, call := range st.Calls {
+			if call.done == nil && (isDone || call.choice == choice) {
+				pending = append(pending, call)
+			}
 		}
-		keys := make([]string, 0, len(st.FuncArgsBuf))
-		for key := range st.FuncArgsBuf {
-			keys = append(keys, key)
-		}
-		sort.Slice(
-			keys, func(i, j int) bool {
-				left := st.FuncOutputIx[keys[i]]
-				right := st.FuncOutputIx[keys[j]]
-				return left < right || (left == right && keys[i] < keys[j])
-			},
-		)
-		for _, key := range keys {
-			if st.FuncItemDone[key] {
-				continue
+		sort.Slice(pending, func(i, j int) bool { return pending[i].outputIndex < pending[j].outputIndex })
+		for _, call := range pending {
+			reason := st.ChoiceFinish[call.choice]
+			_, isIncomplete := incompleteByFinishReason(reason)
+			explicit := reason == "tool_calls" || reason == "stop"
+			args := call.args.String()
+			name := util.RestoreSanitizedToolName(st.ToolNames, call.name)
+			if bareChatPatch(args) && (name == "" || isChatPatch(st.ToolIdentity, name)) {
+				if !explicit || name == "" || (ctx != nil && ctx.Err() != nil) {
+					failTool(fmt.Errorf("invalid or incomplete bare apply_patch"))
+					return
+				}
+				if !isDone {
+					call.barePending = true
+					continue
+				}
+				if counts == nil {
+					counts = make(map[string]int, len(st.Calls))
+					for key, other := range st.Calls {
+						counts[key.callID(st.ResponseID, other.id)]++
+					}
+				}
+				if !call.barePending || counts[call.callID(st.ResponseID, call.id)] != 1 ||
+					!translatorcommon.ValidBareResponsesPatch(args) {
+					failTool(fmt.Errorf("ambiguous or unfinished bare apply_patch"))
+					return
+				}
+				args = wrapBareChatPatch(args)
+				call.args.Reset()
+				call.args.WriteString(args)
+				call.sent = 0
 			}
-			argsBuf := st.FuncArgsBuf[key]
-			hasArgs := argsBuf != nil && argsBuf.Len() > 0
-			_, isIncomplete := incompleteByFinishReason(st.FinishReason)
-			isExplicitToolFinish := st.FinishReason == "tool_calls" || st.FinishReason == "stop"
-
-			// Without a protocol finish reason, partial or absent arguments do not
-			// prove that an in-flight tool call completed successfully.
-			if st.FinishReason == "" && (!hasArgs || !gjson.Valid(argsBuf.String())) {
-				continue
+			if !isIncomplete && (args != "" && !gjson.Valid(args) || args == "" && !explicit) {
+				if !isDone {
+					continue
+				}
+				if !st.isToolSearch(call.name) && !st.LocalShell.matches(name) && !st.ToolIdentity.IsCustom(name) {
+					failTool(fmt.Errorf("invalid or incomplete function arguments"))
+					return
+				}
 			}
-
-			emitToolItem(key, true)
-			emitPendingFunctionArgs(key, true)
-			callID := st.FuncCallIDs[key]
-			if callID == "" || st.FuncItemDone[key] {
-				continue
-			}
-			outputIndex := st.FuncOutputIx[key]
+			emitToolItem(call, true)
+			emitPendingFunctionArgs(call, true)
+			callID := call.id
+			outputIndex := call.outputIndex
 			toolStatus := "completed"
-			args := "{}"
-			if hasArgs {
-				args = argsBuf.String()
-			} else if isIncomplete || !isExplicitToolFinish {
-				args = ""
-			}
 			if isIncomplete {
 				toolStatus = "incomplete"
+			} else if args == "" && explicit && !st.isToolSearch(call.name) {
+				args = "{}"
 			}
-			if st.LocalShell.matches(st.FuncNames[key]) || st.isToolSearch(key) {
+			if st.LocalShell.matches(call.name) || st.isToolSearch(call.name) {
 				var item []byte
-				if st.isToolSearch(key) {
-					var searchArgs string
-					if hasArgs {
-						searchArgs = argsBuf.String()
-					}
-					if _, conflict := st.FuncIdentityConflicts[key]; conflict {
+				if st.isToolSearch(call.name) {
+					if _, conflict := st.FuncIdentityConflicts[call]; conflict {
 						toolStatus = "incomplete"
 					}
-					item = responsesToolSearchCall(callID, searchArgs, toolStatus)
-					if st.ToolSearchItems == nil {
-						st.ToolSearchItems = make(map[string][]byte)
-					}
-					st.ToolSearchItems[key] = item
+					item = responsesToolSearchCall(callID, args, toolStatus)
 				} else {
 					var err error
 					item, err = shellCallItem(callID, args, toolStatus)
 					if err != nil {
-						st.CompletedEmitted = true
-						out = append(out, responsesShellFailureEvent(st.ResponseID, nextSeq(), err))
+						failTool(err)
 						return
 					}
 				}
@@ -695,11 +663,11 @@ func convertOpenAIChatCompletionsResponseToOpenAIResponses(
 				event, _ = sjson.SetBytes(event, "output_index", outputIndex)
 				event, _ = sjson.SetRawBytes(event, "item", item)
 				out = append(out, emitRespEvent("response.output_item.done", event))
-				st.FuncItemDone[key] = true
-				st.FuncArgsDone[key] = true
+				call.done = item
+				call.args.Reset()
 				continue
 			}
-			if st.FuncItemCustom[key] {
+			if call.custom {
 				input := translatorcommon.UnwrapResponsesCustomToolInput(args)
 				inputDone := []byte(
 					(`{"type":"response.custom_tool_call_input.done","sequence_number":0,` +
@@ -722,11 +690,11 @@ func convertOpenAIChatCompletionsResponseToOpenAIResponses(
 				itemDone, _ = sjson.SetBytes(itemDone, "item.input", input)
 				itemDone, _ = sjson.SetBytes(itemDone, "item.call_id", callID)
 				itemDone = st.ToolIdentity.SetToolCallIdentity(
-					itemDone, util.RestoreSanitizedToolName(st.ToolNames, st.FuncNames[key]), "item",
+					itemDone, util.RestoreSanitizedToolName(st.ToolNames, call.name), "item",
 				)
 				out = append(out, emitRespEvent("response.output_item.done", itemDone))
-				st.FuncItemDone[key] = true
-				st.FuncArgsDone[key] = true
+				call.done = []byte(gjson.GetBytes(itemDone, "item").Raw)
+				call.args.Reset()
 				continue
 			}
 			fcDone := []byte(
@@ -750,26 +718,21 @@ func convertOpenAIChatCompletionsResponseToOpenAIResponses(
 			itemDone, _ = translatorcommon.SetStringWithoutHTMLEscape(itemDone, "item.arguments", args)
 			itemDone, _ = sjson.SetBytes(itemDone, "item.call_id", callID)
 			itemDone = st.ToolIdentity.SetToolCallIdentity(
-				itemDone, util.RestoreSanitizedToolName(st.ToolNames, st.FuncNames[key]), "item",
+				itemDone, util.RestoreSanitizedToolName(st.ToolNames, call.name), "item",
 			)
 			out = append(out, emitRespEvent("response.output_item.done", itemDone))
-			st.FuncItemDone[key] = true
-			st.FuncArgsDone[key] = true
+			call.done = []byte(gjson.GetBytes(itemDone, "item").Raw)
+			call.args.Reset()
 		}
 	}
 
 	if isDone {
-		if st.FinishReason == "" && len(st.MsgItemAdded)+len(st.FuncArgsBuf) == 0 {
+		if st.FinishReason == "" && len(st.MsgItemAdded)+len(st.Calls) == 0 {
 			return out
 		}
-		finalizeOpenItems()
+		finalizeOpenItems(-1)
 		if st.CompletedEmitted {
 			return out
-		}
-		for key := range st.FuncArgsBuf {
-			if !st.FuncItemDone[key] {
-				return out
-			}
 		}
 		st.CompletedEmitted = true
 		out = append(out, buildResponsesCompletedEvent(st, requestForNamespace, nextSeq))
@@ -786,6 +749,18 @@ func convertOpenAIChatCompletionsResponseToOpenAIResponses(
 				idx := int(choice.Get("index").Int())
 				delta := choice.Get("delta")
 				if delta.Exists() {
+					phase := delta.Get("phase").Str
+					if phase != "" {
+						key := chatResponsesMessageKey{idx, st.MsgSegment[idx]}
+						if old := st.MsgPhase[key]; old != "" && old != phase {
+							emitMessageItemDone(key)
+						}
+						if st.MsgItemDone[key] != nil {
+							st.MsgSegment[idx]++
+							key.segment = st.MsgSegment[idx]
+						}
+						st.MsgPhase[key] = phase
+					}
 					for _, segment := range chatResponseSegments(delta) {
 						key := chatResponsesMessageKey{idx, st.MsgSegment[idx]}
 						text := segment.text
@@ -832,9 +807,12 @@ func convertOpenAIChatCompletionsResponseToOpenAIResponses(
 							out = append(out, emitRespEvent("response.reasoning_summary_text.delta", msg))
 							continue
 						}
-						if st.MsgItemDone[key] {
+						if st.MsgItemDone[key] != nil {
 							st.MsgSegment[idx]++
 							key.segment = st.MsgSegment[idx]
+							if phase != "" {
+								st.MsgPhase[key] = phase
+							}
 						}
 						// Ensure the message item and its first content part are announced before any text deltas
 						if st.ReasoningID != "" {
@@ -858,6 +836,9 @@ func convertOpenAIChatCompletionsResponseToOpenAIResponses(
 								"item.id",
 								key.id(st.ResponseID),
 							)
+							if phase := st.MsgPhase[key]; phase != "" {
+								item, _ = sjson.SetBytes(item, "item.phase", phase)
+							}
 							out = append(out, emitRespEvent("response.output_item.added", item))
 							st.MsgItemAdded[key] = true
 						}
@@ -898,64 +879,91 @@ func convertOpenAIChatCompletionsResponseToOpenAIResponses(
 
 					// tool calls
 					if tcs := delta.Get("tool_calls"); tcs.Exists() && tcs.IsArray() && len(tcs.Array()) > 0 {
-						if st.ReasoningID != "" {
-							stopReasoning(st.ReasoningBuf.String())
-							st.ReasoningBuf.Reset()
-						}
-						// Before emitting any function events, if a message is open for this index,
-						// close its text/content to match Codex expected ordering.
-						emitMessageItemDone(chatResponsesMessageKey{idx, st.MsgSegment[idx]})
-
 						tcs.ForEach(
 							func(_, tc gjson.Result) bool {
-								toolIndex := int(tc.Get("index").Int())
-								key := toolStateKey(idx, toolIndex)
-								if st.FuncItemDone[key] && st.isToolSearch(key) {
+								key := chatResponsesToolKey{idx, int(tc.Get("index").Int())}
+								call := st.Calls[key]
+								if call == nil {
+									call = &chatResponsesToolCall{
+										chatResponsesToolKey: key,
+										outputIndex:          allocOutputIndex(),
+									}
+									st.Calls[key] = call
+								}
+								if call.done != nil {
 									return true
 								}
-								if st.FuncArgsBuf[key] == nil {
-									st.FuncArgsBuf[key] = &strings.Builder{}
-									st.FuncOutputIx[key] = allocOutputIndex()
+								if st.ReasoningID != "" && st.ReasoningChoice == idx {
+									stopReasoning(st.ReasoningBuf.String())
+									st.ReasoningBuf.Reset()
 								}
+								emitMessageItemDone(chatResponsesMessageKey{idx, st.MsgSegment[idx]})
 								newCallID := tc.Get("id").String()
 								nameChunk := tc.Get("function.name").String()
-								previousName := st.FuncNames[key]
-								idChanged := newCallID != "" && st.FuncCallIDs[key] != "" &&
-									newCallID != st.FuncCallIDs[key]
+								previousName := call.name
+								idChanged := newCallID != "" && call.id != "" &&
+									newCallID != call.id
 								nameChanged := nameChunk != "" && previousName != "" &&
 									nameChunk != previousName
+								if nameChanged && isChatPatch(
+									st.ToolIdentity, util.RestoreSanitizedToolName(st.ToolNames, nameChunk),
+								) {
+									failTool(fmt.Errorf("apply_patch tool identity changed during streaming"))
+									return false
+								}
 								if idChanged || nameChanged {
 									if st.FuncIdentityConflicts == nil {
-										st.FuncIdentityConflicts = make(map[string]string)
+										st.FuncIdentityConflicts = make(map[*chatResponsesToolCall]string)
 									}
-									if st.FuncIdentityConflicts[key] == "" {
-										st.FuncIdentityConflicts[key] = previousName
+									if st.FuncIdentityConflicts[call] == "" {
+										st.FuncIdentityConflicts[call] = previousName
 									}
 								}
-								if newCallID != "" && st.FuncCallIDs[key] == "" {
-									st.FuncCallIDs[key] = newCallID
+								if newCallID != "" && call.id == "" {
+									call.id = newCallID
 								}
-								if nameChunk != "" && !st.FuncItemAdded[key] {
-									st.FuncNames[key] = nameChunk
+								if nameChunk != "" && !call.added {
+									call.name = nameChunk
 								}
 
-								if args := tc.Get("function.arguments"); args.Exists() && args.String() != "" {
-									st.FuncArgsBuf[key].WriteString(args.String())
+								if args := tc.Get("function.arguments").String(); args != "" {
+									if call.barePending {
+										failTool(fmt.Errorf("bare apply_patch continued after finish"))
+										return false
+									}
+									call.args.WriteString(args)
 								}
-								emitToolItem(key, false)
-								emitPendingFunctionArgs(key, false)
+								args := call.args.String()
+								if bareChatPatch(args) && !validBareChatPrefix(args) &&
+									isChatPatch(
+										st.ToolIdentity,
+										util.RestoreSanitizedToolName(st.ToolNames, call.name),
+									) {
+									failTool(fmt.Errorf("invalid bare apply_patch prefix"))
+									return false
+								}
+								emitToolItem(call, false)
+								emitPendingFunctionArgs(call, false)
 								return true
 							},
 						)
 					}
 				}
 
+				if st.CompletedEmitted {
+					return false
+				}
 				// finish_reason triggers item-level finalization. response.completed is
 				// deferred until the terminal [DONE] marker so late usage-only chunks can
 				// still populate response.usage.
 				if fr := choice.Get("finish_reason"); fr.Type == gjson.String && fr.String() != "" {
-					st.FinishReason = fr.String()
-					finalizeOpenItems()
+					if _, incomplete := incompleteByFinishReason(st.ChoiceFinish[idx]); !incomplete {
+						st.ChoiceFinish[idx] = fr.String()
+					}
+					if _, incomplete := incompleteByFinishReason(st.FinishReason); !incomplete {
+						st.FinishReason = fr.String()
+					}
+					finalizeOpenItems(idx)
 				}
 
 				return true
@@ -974,11 +982,11 @@ func (st *oaiToResponsesState) ValidateResponseToolIdentity(request []byte) erro
 		return nil
 	}
 	identity := translatorcommon.NewResponsesToolIdentity(request)
-	for key, previousName := range st.FuncIdentityConflicts {
-		for _, name := range []string{previousName, st.FuncNames[key]} {
+	for call, previousName := range st.FuncIdentityConflicts {
+		for _, name := range []string{previousName, call.name} {
 			name = util.RestoreSanitizedToolName(st.ToolNames, name)
 			if name == "" {
-				if st.FinishReason == "" || st.FuncNames[key] != "" {
+				if st.ChoiceFinish[call.choice] == "" || call.name != "" {
 					continue
 				}
 				name, _ = identity.SingleCustomName()
@@ -998,16 +1006,14 @@ func (st *oaiToResponsesState) ValidateResponseToolIdentity(request []byte) erro
 //goland:noinspection GoUnnecessarilyExportedIdentifiers
 func (st *oaiToResponsesState) CanFinalizeResponseStream() bool {
 	if st == nil || !st.Started || st.CompletedEmitted || st.FinishReason == "" ||
-		len(st.MsgItemAdded)+len(st.FuncItemAdded) == 0 || st.ReasoningID != "" {
+		len(st.MsgItemAdded)+len(st.Calls) == 0 || st.ReasoningID != "" {
 		return false
 	}
-	for index := range st.MsgItemAdded {
-		if !st.MsgItemDone[index] {
-			return false
-		}
+	if len(st.MsgItemDone) != len(st.MsgItemAdded) {
+		return false
 	}
-	for key := range st.FuncItemAdded {
-		if !st.FuncItemDone[key] {
+	for _, call := range st.Calls {
+		if call.done == nil {
 			return false
 		}
 	}
@@ -1072,13 +1078,25 @@ func chatReasoningText(node gjson.Result) string {
 	return ""
 }
 
+// Include undeclared siblings: a synthesized patch ID must not take over their tool result.
+func chatResponseCallCounts(responseID string, choices gjson.Result) map[string]int {
+	counts := make(map[string]int)
+	for _, choice := range choices.Array() {
+		for i, call := range choice.Get("message.tool_calls").Array() {
+			key := chatResponsesToolKey{int(choice.Get("index").Int()), i}
+			counts[key.callID(responseID, call.Get("id").String())]++
+		}
+	}
+	return counts
+}
+
 // convertOpenAIChatCompletionsResponseToOpenAIResponsesNonStream builds a single Responses JSON
 // from a non-streaming OpenAI Chat Completions response.
 func convertOpenAIChatCompletionsResponseToOpenAIResponsesNonStream(
-	_ context.Context,
+	ctx context.Context,
 	_ string,
 	originalRequestRawJSON, requestRawJSON, rawJSON []byte,
-	_ *any,
+	param *any,
 ) []byte {
 	root := gjson.ParseBytes(rawJSON)
 	requestForNamespace := pickRequestJSON(originalRequestRawJSON, requestRawJSON)
@@ -1090,21 +1108,13 @@ func convertOpenAIChatCompletionsResponseToOpenAIResponsesNonStream(
 	searchName := newResponsesChatToolSearch(
 		toolIdentity, forwardNames, original.Get("input").Array(),
 	).wireName(requestRawJSON)
-	var shellError error
-	finishReason := root.Get("choices.0.finish_reason").String()
-	incompleteDetails, isIncomplete := incompleteByFinishReason(finishReason)
-	responseStatus := "completed"
-	if isIncomplete {
-		responseStatus = "incomplete"
-	}
+	var toolError error
+	var callCounts map[string]int
+	var incompleteDetails []byte
 
 	// Basic response scaffold
 	resp := []byte((`{"id":"","object":"response","created_at":0,"status":"completed","back` +
 		`ground":false,"error":null,"incomplete_details":null}`))
-	resp, _ = sjson.SetBytes(resp, "status", responseStatus)
-	if isIncomplete {
-		resp, _ = sjson.SetRawBytes(resp, "incomplete_details", incompleteDetails)
-	}
 
 	// id: use provider id if present, otherwise synthesize
 	id := root.Get("id").String()
@@ -1160,6 +1170,14 @@ func convertOpenAIChatCompletionsResponseToOpenAIResponsesNonStream(
 	if choices := root.Get("choices"); choices.Exists() && choices.IsArray() {
 		choices.ForEach(
 			func(choicePosition, choice gjson.Result) bool {
+				finish := choice.Get("finish_reason").String()
+				responseStatus := "completed"
+				if details, incomplete := incompleteByFinishReason(finish); incomplete {
+					responseStatus = "incomplete"
+					if incompleteDetails == nil {
+						incompleteDetails = details
+					}
+				}
 				msg := choice.Get("message")
 				if msg.Exists() {
 					segments := chatResponseSegments(msg)
@@ -1192,6 +1210,9 @@ func convertOpenAIChatCompletionsResponseToOpenAIResponsesNonStream(
 						)
 						item, _ = sjson.SetBytes(item, "id", key.id(id))
 						item, _ = sjson.SetBytes(item, "status", responseStatus)
+						if phase := msg.Get("phase").Str; phase != "" {
+							item, _ = sjson.SetBytes(item, "phase", phase)
+						}
 						item, _ = sjson.SetBytes(item, "content.0.text", text.String())
 						outputsWrapper, _ = sjson.SetRawBytes(outputsWrapper, "arr.-1", item)
 						key.segment++
@@ -1201,17 +1222,8 @@ func convertOpenAIChatCompletionsResponseToOpenAIResponsesNonStream(
 					if tcs := msg.Get("tool_calls"); tcs.Exists() && tcs.IsArray() {
 						tcs.ForEach(
 							func(tcIndex, tc gjson.Result) bool {
-								callID := tc.Get("id").String()
-								if callID == "" {
-									// Providers may omit tool_call ids; synthesize one so the
-									// function_call item stays usable for Codex round-trips.
-									callID = fmt.Sprintf(
-										"call_%s_%d_%d",
-										id,
-										choice.Get("index").Int(),
-										tcIndex.Int(),
-									)
-								}
+								toolKey := chatResponsesToolKey{int(choice.Get("index").Int()), int(tcIndex.Int())}
+								callID := toolKey.callID(id, tc.Get("id").String())
 								name := util.RestoreSanitizedToolName(
 									toolNames,
 									tc.Get("function.name").String(),
@@ -1226,13 +1238,30 @@ func convertOpenAIChatCompletionsResponseToOpenAIResponsesNonStream(
 								if localShell.matches(name) {
 									item, err := shellCallItem(callID, args, responseStatus)
 									if err != nil {
-										shellError = err
+										toolError = err
 										return false
 									}
 									outputsWrapper, _ = sjson.SetRawBytes(outputsWrapper, "arr.-1", item)
 									return true
 								}
-								if toolIdentity.IsCustom(name) {
+								patch := isChatPatch(toolIdentity, name)
+								if patch && bareChatPatch(args) {
+									if callCounts == nil {
+										if !gjson.ValidBytes(rawJSON) {
+											toolError = fmt.Errorf("incomplete apply_patch response")
+											return false
+										}
+										callCounts = chatResponseCallCounts(id, choices)
+									}
+									if (finish != "tool_calls" && finish != "stop") ||
+										(ctx != nil && ctx.Err() != nil) ||
+										callCounts[callID] != 1 || !translatorcommon.ValidBareResponsesPatch(args) {
+										toolError = fmt.Errorf("invalid or incomplete bare apply_patch")
+										return false
+									}
+									args = wrapBareChatPatch(args)
+								}
+								if !patch && toolIdentity.IsCustom(name) {
 									item := []byte(
 										(`{"id":"","type":"custom_tool_call","status":"completed","input":"",` +
 											`"call_id":"","name":` +
@@ -1247,6 +1276,10 @@ func convertOpenAIChatCompletionsResponseToOpenAIResponsesNonStream(
 									item = toolIdentity.SetToolCallIdentity(item, name, "")
 									outputsWrapper, _ = sjson.SetRawBytes(outputsWrapper, "arr.-1", item)
 									return true
+								}
+								if !patch && responseStatus == "completed" && args != "" && !gjson.Valid(args) {
+									toolError = fmt.Errorf("invalid or incomplete function arguments")
+									return false
 								}
 								item := []byte(
 									(`{"id":"","type":"function_call","status":"completed","arguments":"",` +
@@ -1264,12 +1297,19 @@ func convertOpenAIChatCompletionsResponseToOpenAIResponsesNonStream(
 						)
 					}
 				}
-				return true
+				return toolError == nil
 			},
 		)
 	}
-	if shellError != nil {
-		return responsesShellFailure(id, shellError)
+	if toolError != nil {
+		if param != nil {
+			*param = &oaiToResponsesState{err: toolError}
+		}
+		return responsesToolFailure(id, toolError)
+	}
+	if incompleteDetails != nil {
+		resp, _ = sjson.SetBytes(resp, "status", "incomplete")
+		resp, _ = sjson.SetRawBytes(resp, "incomplete_details", incompleteDetails)
 	}
 	if gjson.GetBytes(outputsWrapper, "arr.#").Int() > 0 {
 		resp, _ = sjson.SetRawBytes(resp, "output", []byte(gjson.GetBytes(outputsWrapper, "arr").Raw))

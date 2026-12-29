@@ -22,6 +22,24 @@ import (
 	"github.com/tidwall/sjson"
 )
 
+func newPatchTestHandler(t *testing.T, server *httptest.Server, model string) *handlers.BaseAPIHandler {
+	t.Helper()
+	exec := executor.NewOpenAICompatExecutor(model, &config.Config{})
+	manager := coreauth.NewManager(nil, nil, nil)
+	manager.RegisterExecutor(exec)
+	auth := &coreauth.Auth{
+		ID: t.Name(), Provider: exec.Identifier(), Status: coreauth.StatusActive,
+		Attributes: map[string]string{"base_url": server.URL + "/v1", "api_key": "synthetic-key"},
+	}
+	if _, err := manager.Register(context.Background(), auth); err != nil {
+		t.Fatal(err)
+	}
+	models := registry.GetGlobalRegistry()
+	models.RegisterClient(auth.ID, auth.Provider, []*registry.ModelInfo{{ID: model}})
+	t.Cleanup(func() { models.UnregisterClient(auth.ID) })
+	return handlers.NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, manager)
+}
+
 func TestResponsesHandlerConsumesPatchTranslationFailures(t *testing.T) {
 	for _, stream := range []bool{false, true} {
 		for _, invalid := range []bool{false, true} {
@@ -98,27 +116,7 @@ func TestResponsesHandlerConsumesPatchTranslationFailures(t *testing.T) {
 						),
 					)
 					t.Cleanup(server.Close)
-					exec := executor.NewOpenAICompatExecutor("offline-patch-handler", &config.Config{})
-					manager := coreauth.NewManager(nil, nil, nil)
-					manager.RegisterExecutor(exec)
-					auth := &coreauth.Auth{
-						ID: t.Name(), Provider: exec.Identifier(), Status: coreauth.StatusActive,
-						Attributes: map[string]string{
-							"base_url": server.URL + "/v1",
-							"api_key":  "synthetic-key",
-						},
-					}
-					if _, errRegister := manager.Register(context.Background(), auth); errRegister != nil {
-						t.Fatal(errRegister)
-					}
-					models := registry.GetGlobalRegistry()
-					models.RegisterClient(auth.ID, auth.Provider, []*registry.ModelInfo{{ID: model}})
-					t.Cleanup(func() { models.UnregisterClient(auth.ID) })
-					handler := openai.NewResponsesAPIHandler(
-						handlers.NewBaseAPIHandlers(
-							&sdkconfig.SDKConfig{}, manager,
-						),
-					)
+					handler := openai.NewResponsesAPIHandler(newPatchTestHandler(t, server, model))
 					payload := `{"model":"` +
 						model +
 						(`","tools":[{"type":"custom","name":"apply_patch"}],"input":[{"role":"u` +
@@ -199,23 +197,7 @@ func TestOpenAIHandlersRejectEmptiedResponsesAttachments(t *testing.T) {
 							),
 						)
 						t.Cleanup(server.Close)
-						exec := executor.NewOpenAICompatExecutor("offline-attachment-handler", &config.Config{})
-						manager := coreauth.NewManager(nil, nil, nil)
-						manager.RegisterExecutor(exec)
-						auth := &coreauth.Auth{
-							ID: t.Name(), Provider: exec.Identifier(), Status: coreauth.StatusActive,
-							Attributes: map[string]string{
-								"base_url": server.URL + "/v1",
-								"api_key":  "synthetic-key",
-							},
-						}
-						if _, err := manager.Register(context.Background(), auth); err != nil {
-							t.Fatal(err)
-						}
-						models := registry.GetGlobalRegistry()
-						models.RegisterClient(auth.ID, auth.Provider, []*registry.ModelInfo{{ID: model}})
-						t.Cleanup(func() { models.UnregisterClient(auth.ID) })
-						base := handlers.NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, manager)
+						base := newPatchTestHandler(t, server, model)
 						writer := httptest.NewRecorder()
 						ctx, _ := gin.CreateTestContext(writer)
 						payload := fmt.Sprintf(
@@ -270,20 +252,7 @@ func TestResponsesHandlerConsumesDeferredPatchIdentityFailure(t *testing.T) {
 		),
 	)
 	t.Cleanup(server.Close)
-	exec := executor.NewOpenAICompatExecutor("offline-patch-identity-handler", &config.Config{})
-	manager := coreauth.NewManager(nil, nil, nil)
-	manager.RegisterExecutor(exec)
-	auth := &coreauth.Auth{
-		ID: t.Name(), Provider: exec.Identifier(), Status: coreauth.StatusActive,
-		Attributes: map[string]string{"base_url": server.URL + "/v1", "api_key": "synthetic-key"},
-	}
-	if _, err := manager.Register(context.Background(), auth); err != nil {
-		t.Fatal(err)
-	}
-	models := registry.GetGlobalRegistry()
-	models.RegisterClient(auth.ID, auth.Provider, []*registry.ModelInfo{{ID: model}})
-	t.Cleanup(func() { models.UnregisterClient(auth.ID) })
-	handler := openai.NewResponsesAPIHandler(handlers.NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, manager))
+	handler := openai.NewResponsesAPIHandler(newPatchTestHandler(t, server, model))
 	writer := httptest.NewRecorder()
 	ctx, _ := gin.CreateTestContext(writer)
 	ctx.Request = httptest.NewRequest(

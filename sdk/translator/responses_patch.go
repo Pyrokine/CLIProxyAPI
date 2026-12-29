@@ -84,7 +84,7 @@ func prepareResponsesPatchResponse(from, to Format, original []byte, param *any)
 	}
 	state := &responsesPatchTranslation{client: original, bridge: bridge}
 	state.original, state.err = bridge.NormalizeRequest(original)
-	if from == FormatClaude || from == FormatInteractions {
+	if from == FormatClaude || from == FormatInteractions || from == FormatOpenAI {
 		state.original = original
 	}
 	if state.err != nil {
@@ -112,6 +112,9 @@ func (s *responsesPatchTranslation) validateStreamEnd(from Format, body []byte) 
 	}
 	payload := bytes.TrimSpace(bytes.TrimPrefix(bytes.TrimSpace(body), []byte("data:")))
 	if bytes.Equal(payload, []byte("[DONE]")) && !s.CanFinalizeResponseStream() {
+		if state, ok := s.inner.(interface{ CanAcceptResponseDone() bool }); ok && state.CanAcceptResponseDone() {
+			return
+		}
 		s.err = &responseTranslationError{err: fmt.Errorf("apply_patch upstream stream ended before finish_reason")}
 	}
 }

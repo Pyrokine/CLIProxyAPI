@@ -4,6 +4,7 @@ import (
 	"context"
 	"testing"
 
+	sdktranslator "github.com/Pyrokine/CLIProxyAPI/v6/sdk/translator"
 	"github.com/tidwall/gjson"
 )
 
@@ -87,8 +88,9 @@ func TestResponsesIdentityOpenAIStreamCustomItemDeltaDoneRoundTrip(t *testing.T)
 	var events [][]byte
 	for _, chunk := range chunks {
 		events = append(
-			events, convertOpenAIChatCompletionsResponseToOpenAIResponses(
-				context.Background(), "gpt-test", request, request, chunk, &param,
+			events, sdktranslator.TranslateStream(
+				context.Background(), sdktranslator.FormatOpenAI, sdktranslator.FormatOpenAIResponse,
+				"gpt-test", request, request, chunk, &param,
 			)...,
 		)
 	}

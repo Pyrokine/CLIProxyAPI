@@ -149,7 +149,7 @@ func shellCallPlaceholder(callID string) []byte {
 	return item
 }
 
-func responsesShellFailure(responseID string, err error) []byte {
+func responsesToolFailure(responseID string, err error) []byte {
 	response := []byte((`{"id":"","object":"response","status":"failed","error":{"type":"server_error","code":` +
 		`"invalid_tool_arguments","message":"","param":null},"output":[]}`))
 	response, _ = sjson.SetBytes(response, "id", responseID)
@@ -157,9 +157,9 @@ func responsesShellFailure(responseID string, err error) []byte {
 	return response
 }
 
-func responsesShellFailureEvent(responseID string, sequence int, err error) []byte {
+func responsesToolFailureEvent(responseID string, sequence int, err error) []byte {
 	event := []byte(`{"type":"response.failed","sequence_number":0,"response":{}}`)
 	event, _ = sjson.SetBytes(event, "sequence_number", sequence)
-	event, _ = sjson.SetRawBytes(event, "response", responsesShellFailure(responseID, err))
+	event, _ = sjson.SetRawBytes(event, "response", responsesToolFailure(responseID, err))
 	return emitRespEvent("response.failed", event)
 }

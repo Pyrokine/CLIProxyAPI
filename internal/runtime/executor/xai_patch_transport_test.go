@@ -472,33 +472,9 @@ func TestXAIApplyPatchWebsocketCompletionKeepsConnection(t *testing.T) {
 						},
 					),
 				)
-				t.Cleanup(server.Close)
-				exec := newXAIWebsocketsExecutor(&config.Config{})
-				sessionID := t.Name()
-				t.Cleanup(func() { exec.CloseExecutionSession(sessionID) })
-				ctx, cancel := context.WithTimeout(
-					cliproxyexecutor.WithDownstreamWebsocket(context.Background()), 5*time.Second,
-				)
-				defer cancel()
-				auth := &cliproxyauth.Auth{
-					ID: sessionID, Provider: "xai",
-					Attributes: map[string]string{"base_url": server.URL, "websockets": "true"},
-					Metadata:   map[string]any{"access_token": "test"},
-				}
-				req := cliproxyexecutor.Request{
-					Model:   "grok-4.7",
-					Payload: []byte(`{"input":"patch","tools":[{"type":"custom","name":"apply_patch"}]}`),
-				}
-				opts := cliproxyexecutor.Options{
-					SourceFormat:   sdktranslator.FormatOpenAIResponse,
-					ResponseFormat: sdktranslator.FormatOpenAIResponse,
-					Metadata:       map[string]any{cliproxyexecutor.ExecutionSessionMetadataKey: sessionID},
-				}
+				ctx, execute := xaiPatchWebsocketStream(t, server)
 				for range 2 {
-					stream, err := exec.ExecuteStream(ctx, auth, req, opts)
-					if err != nil {
-						t.Fatal(err)
-					}
+					stream := execute()
 					completed := 0
 					for chunk := range stream.Chunks {
 						if chunk.Err != nil {

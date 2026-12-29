@@ -6,6 +6,40 @@ import (
 	"testing"
 )
 
+func TestValidBareResponsesPatch(t *testing.T) {
+	for _, tc := range []struct {
+		body  string
+		valid bool
+	}{
+		{"*** Add File: notes.txt\n+内容", true},
+		{"*** Delete File: notes.txt", true},
+		{
+			"*** Environment ID: demo\n*** Update File: a\n*** Move to: b\n@@\n" +
+				" context\n-old\n+new\n*** End of File\n*** Delete File: c",
+			true,
+		},
+		{"*** Add File: notes.txt\nwrong prefix", false},
+		{"*** Add File: notes.txt\n*** Delete File: other.txt", false},
+		{"*** Update File: a\n@@\n-old\n@@", false},
+		{"*** Update File: a\n@@\n*** Move to: b\n+new", false},
+		{"*** Update File: a\n context\n*** End of File\n+new", false},
+		{"*** Delete File: ", false},
+		{"*** Environment ID: demo", false},
+		{"*** Add File: notes.txt\n+\xff", false},
+	} {
+		patch := "*** Begin Patch\n" + tc.body + "\n*** End Patch"
+		for _, input := range []string{patch, strings.ReplaceAll(patch, "\n", "\r\n")} {
+			if ValidBareResponsesPatch(input) != tc.valid {
+				t.Errorf("unexpected validation result for %q", input)
+			}
+		}
+		if ValidBareResponsesPatch(patch+" unexpected") ||
+			ValidBareResponsesPatch(strings.TrimSuffix(patch, "*** End Patch")) {
+			t.Errorf("accepted truncated or mixed patch %q", patch)
+		}
+	}
+}
+
 func TestResponsesPatchInputFragments(t *testing.T) {
 	const patch = "*** Begin Patch\n*** Update File: 中文.txt\n@@\n-旧\\\"\n+新 😀\n*** End Patch\n"
 	encoded, err := json.Marshal(map[string]string{"input": patch})

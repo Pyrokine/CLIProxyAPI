@@ -504,79 +504,13 @@ func validateDevinPatch(arguments string) (string, bool) {
 		}
 		patch = input.Input()
 	}
-	first, rest, found := strings.Cut(strings.TrimSpace(patch), "\n")
-	if !found || strings.TrimSuffix(first, "\r") != "*** Begin Patch" {
-		return "", false
-	}
-	if wrapped && rest == "*** End Patch" {
+	if wrapped && strings.ReplaceAll(strings.TrimSpace(patch), "\r\n", "\n") == "*** Begin Patch\n*** End Patch" {
 		return patch, true
 	}
-	body, found := strings.CutSuffix(rest, "\n*** End Patch")
-	if !found {
+	if !translatorcommon.ValidBareResponsesPatch(patch) {
 		return "", false
 	}
-	var mode byte
-	var bodyStarted, hunkStarted, moved, eof, environment bool
-	sectionComplete := func() bool { return mode == 0 || mode == 'd' || bodyStarted }
-	for raw := range strings.SplitSeq(body, "\n") {
-		line := strings.TrimSuffix(raw, "\r")
-		if label, value, ok := strings.Cut(line, ": "); ok && strings.HasPrefix(label, "*** ") {
-			if strings.TrimSpace(value) == "" {
-				return "", false
-			}
-			switch label {
-			case "*** Environment ID":
-				if mode != 0 || environment {
-					return "", false
-				}
-				environment = true
-				continue
-			case "*** Move to":
-				if mode != 'u' || moved || hunkStarted || eof {
-					return "", false
-				}
-				moved = true
-				continue
-			default:
-				if !sectionComplete() {
-					return "", false
-				}
-			}
-			switch label {
-			case "*** Add File":
-				mode = 'a'
-			case "*** Delete File":
-				mode = 'd'
-			case "*** Update File":
-				mode = 'u'
-			default:
-				return "", false
-			}
-			bodyStarted, hunkStarted, moved, eof = false, false, false, false
-			continue
-		}
-		if mode == 'u' && !eof {
-			switch {
-			case line == "*** End of File" && bodyStarted:
-				eof = true
-				continue
-			case line == "@@" || strings.HasPrefix(line, "@@ "):
-				if hunkStarted && !bodyStarted {
-					return "", false
-				}
-				hunkStarted, bodyStarted = true, false
-				continue
-			case len(line) > 0 && strings.ContainsRune(" +-", rune(line[0])):
-				hunkStarted, bodyStarted = true, true
-				continue
-			}
-		}
-		if mode != 'a' || !strings.HasPrefix(line, "+") {
-			return "", false
-		}
-		bodyStarted = true
-	}
-	return patch, mode != 0 && sectionComplete()
+	return patch, true
 }
 
 func devinCustomToolArguments(name, arguments string, opts cliproxyexecutor.Options) (string, error) {
