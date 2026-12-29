@@ -214,6 +214,12 @@ func loadDevinModelsFromBytes(data []byte, source string) (bool, error) {
 	return true, nil
 }
 
+// ValidateDevinModelsJSON checks a candidate catalog without publishing it.
+func ValidateDevinModelsJSON(data []byte) error {
+	_, err := validateDevinModelsJSON(data)
+	return err
+}
+
 // validateDevinModelsJSON validates and normalizes a Devin model catalog.
 func validateDevinModelsJSON(data []byte) ([]*ModelInfo, error) {
 	if len(bytes.TrimSpace(data)) == 0 {
@@ -427,7 +433,7 @@ func sanitizeAndValidateDevinModels(candidates []*ModelInfo) ([]*ModelInfo, erro
 		model.Object = "model"
 		model.InputTokenLimit = model.ContextLength
 		model.OutputTokenLimit = model.MaxCompletionTokens
-		if len(model.SupportedInputModalities) == 0 {
+		if len(model.SupportedInputModalities) == 0 || modelID == "swe-1-6" || modelID == "swe-1-6-fast" {
 			model.SupportedInputModalities = []string{"text"}
 		}
 		if len(model.SupportedOutputModalities) == 0 {

@@ -126,7 +126,7 @@ func ResolveDevinChatModel(rawModel string, thinkingLevel string, budgetTokens i
 
 	rawEffort := strings.ToLower(strings.TrimSpace(thinkingLevel))
 	fast := rawEffort == "fast"
-	if canonicalBase == "claude-opus-5-5" || canonicalBase == "swe-2-lightning" {
+	if canonicalBase == "claude-opus-5-5" || strings.HasSuffix(canonicalBase, "-lightning") {
 		if level, ok := strings.CutSuffix(rawEffort, "-fast"); ok && devinLevelIndex(level) >= 0 {
 			rawEffort, fast = level, true
 		}
@@ -205,8 +205,7 @@ func ResolveDevinChatModel(rawModel string, thinkingLevel string, budgetTokens i
 		effort = clampDevinEffort(effort, allowedLevels, selectDefaultDevinEffort(canonicalBase, allowedLevels))
 	}
 
-	switch canonicalBase {
-	case "swe-2-lightning":
+	if stem, lightning := strings.CutSuffix(canonicalBase, "-lightning"); lightning {
 		if uidEffort != "" && strings.HasSuffix(strings.ToLower(manualUID), "-lightning") {
 			if !containsDevinLevel(allowedLevels, uidEffort) {
 				return "", nil, fmt.Errorf("unknown Devin model %q", rawModel)
@@ -214,9 +213,17 @@ func ResolveDevinChatModel(rawModel string, thinkingLevel string, budgetTokens i
 			effort = uidEffort
 		}
 		if len(allowedLevels) != 0 {
-			level := clampDevinEffort(effort, allowedLevels, selectDefaultDevinEffort(canonicalBase, allowedLevels))
-			return "swe-2-" + level + "-lightning", modelInfo, nil
+			level := clampDevinEffort(effort, allowedLevels, selectDefaultDevinEffort(stem, allowedLevels))
+			return stem + "-" + level + "-lightning", modelInfo, nil
 		}
+	}
+	switch canonicalBase {
+	case "swe-1-7":
+		// The bare UID selects Max; only Medium has a separate UID.
+		if effort != "" && clampDevinEffort(effort, allowedLevels, "max") == "medium" {
+			return canonicalBase + "-medium", modelInfo, nil
+		}
+		return canonicalBase, modelInfo, nil
 	case "swe-1-6":
 		if effort == "fast" {
 			return canonicalBase + "-fast", modelInfo, nil
@@ -264,10 +271,17 @@ func ResolveDevinChatModel(rawModel string, thinkingLevel string, budgetTokens i
 func splitDevinModelSuffix(model string) (string, string, bool, bool) {
 	trimmed := strings.TrimSpace(model)
 	lower := strings.ToLower(trimmed)
-	if middle, ok := strings.CutPrefix(lower, "swe-2-"); ok {
-		if level, ok := strings.CutSuffix(middle, "-lightning"); ok &&
-			(devinLevelIndex(level) >= 0 || level == "none") {
-			return "swe-2-lightning", level, false, true
+	if stem, ok := strings.CutSuffix(lower, "-lightning"); ok {
+		if i := strings.LastIndexByte(stem, '-'); i > 0 {
+			if level := stem[i+1:]; devinLevelIndex(level) >= 0 || level == "none" {
+				return stem[:i] + "-lightning", level, false, true
+			}
+		}
+	}
+	if strings.HasSuffix(lower, "-priority") {
+		id := strings.ReplaceAll(lower, ".", "-")
+		if info := registry.LookupDevinModel(id); info != nil && info.ID == "devin/"+id {
+			return trimmed, "", false, false
 		}
 	}
 	if suffix, ok := strings.CutPrefix(lower, "claude-opus-5-5-"); ok {

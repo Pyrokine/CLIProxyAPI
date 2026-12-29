@@ -48,8 +48,8 @@ type DevinUserStatus struct {
 	PlanEnd                     time.Time `json:"plan_end"`
 }
 
-// generateDeviceFingerprint creates the fixed-width Devin device identifier.
-func generateDeviceFingerprint(seed string) string {
+// DeviceFingerprint creates the fixed-width Devin device identifier.
+func DeviceFingerprint(seed string) string {
 	if seed == "" {
 		var random [devinFingerprintHexLen / 2]byte
 		if _, err := rand.Read(random[:]); err == nil {
@@ -73,7 +73,7 @@ func appendDevinStatusString(dst []byte, number protowire.Number, value string) 
 // buildGetUserStatusRequest encodes a unary GetUserStatus protobuf request.
 func buildGetUserStatusRequest(sessionToken, deviceFingerprint string) []byte {
 	if deviceFingerprint == "" {
-		deviceFingerprint = generateDeviceFingerprint(sessionToken)
+		deviceFingerprint = DeviceFingerprint(sessionToken)
 	}
 	metadata := appendDevinStatusString(nil, 1, devinClientName)
 	metadata = appendDevinStatusString(metadata, 2, devinClientVersion)
@@ -363,7 +363,7 @@ func (service *DevinAuthService) FetchUserStatus(
 	if sessionToken == "" {
 		return nil, errors.New("devin session token is required")
 	}
-	requestBody := buildGetUserStatusRequest(sessionToken, generateDeviceFingerprint(deviceSeed))
+	requestBody := buildGetUserStatusRequest(sessionToken, DeviceFingerprint(deviceSeed))
 	request, err := http.NewRequestWithContext(
 		ctx,
 		http.MethodPost,

@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"compress/gzip"
 	"crypto/rand"
-	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
@@ -17,6 +16,7 @@ import (
 	"sync/atomic"
 	"unicode/utf8"
 
+	"github.com/Pyrokine/CLIProxyAPI/v6/internal/auth/devin"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/cache"
 	translatorcommon "github.com/Pyrokine/CLIProxyAPI/v6/internal/translator/common"
 	"github.com/google/uuid"
@@ -31,7 +31,6 @@ const (
 	DevinChatPath             = "/exa.api_server_pb.ApiServerService/GetChatMessage"
 	devinDefaultClientName    = "chisel"
 	devinDefaultClientVersion = "3000.10.21"
-	devinFingerprintHexLen    = 732
 	DevinDefaultMaxTokens     = 128000
 
 	maxConnectFrameSize      = 16 * 1024 * 1024
@@ -102,24 +101,6 @@ type DevinFrameResult struct {
 }
 
 var devinSessionTurns = cache.NewBoundedLRU[string, *atomic.Uint64](defaultDevinTurnCounters, nil)
-
-// generateDevinDeviceFingerprint returns the 732-character device fingerprint used by Devin CLI metadata.
-func generateDevinDeviceFingerprint(seed string) string {
-	if seed == "" {
-		var random [devinFingerprintHexLen / 2]byte
-		if _, err := rand.Read(random[:]); err == nil {
-			return hex.EncodeToString(random[:])
-		}
-		seed = uuid.NewString()
-	}
-
-	var result strings.Builder
-	for counter := 0; result.Len() < devinFingerprintHexLen; counter++ {
-		digest := sha256.Sum256([]byte(fmt.Sprintf("%s-%d", seed, counter)))
-		result.WriteString(hex.EncodeToString(digest[:]))
-	}
-	return result.String()[:devinFingerprintHexLen]
-}
 
 // GenerateDevinSentryTrace returns a Sentry trace header compatible with the native CLI.
 func GenerateDevinSentryTrace() string {
@@ -234,7 +215,7 @@ func BuildDevinClientMetadataBytes(sessionToken, deviceSeed, osName string) []by
 	if osName == "" {
 		osName = runtime.GOOS
 	}
-	fingerprint := generateDevinDeviceFingerprint(deviceSeed)
+	fingerprint := devin.DeviceFingerprint(deviceSeed)
 	metadata := make([]byte, 0, 1024)
 	metadata = appendDevinStringField(metadata, 1, devinDefaultClientName)
 	metadata = appendDevinStringField(metadata, 2, devinDefaultClientVersion)

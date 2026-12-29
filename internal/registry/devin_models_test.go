@@ -10,8 +10,8 @@ import (
 
 func TestEmbeddedDevinModelsAreNamespacedAndUsable(t *testing.T) {
 	models := GetDevinModels()
-	if len(models) != 68 {
-		t.Fatalf("GetDevinModels() count = %d, want 68", len(models))
+	if len(models) != 72 {
+		t.Fatalf("GetDevinModels() count = %d, want 72", len(models))
 	}
 	for _, model := range models {
 		if model == nil || !strings.HasPrefix(model.ID, "devin/") {
@@ -30,6 +30,7 @@ func TestEmbeddedDevinModelsAreNamespacedAndUsable(t *testing.T) {
 		"swe-2-1", "gpt-6-2-astra", "gpt-6-2-sol", "gemini-4-hydrogen", "gemini-4-neon",
 		"nemotron-3-5-lightning", "swe-2-flash-lightning", "swe-2-1-lightning",
 		"gpt-6-3-astra", "ergo-1-0", "swe-2-1-priority",
+		"claude-opus-5-6", "claude-sonnet-5-6", "gemini-helium", "deepseek-v4-1-flash-1214",
 	} {
 		if model := LookupDevinModel(id); model == nil || model.ID != "devin/"+id {
 			t.Fatalf("LookupDevinModel(%q) = %+v", id, model)
@@ -55,18 +56,60 @@ func TestEmbeddedDevinPublicModelsUseUpstreamCompletionCap(t *testing.T) {
 		"devin/claude-haiku-4-5": true, "devin/claude-sonnet-4-5": true,
 		"devin/gpt-4-1": true, "devin/gemini-3-flash": true,
 	}
+	channelCaps := map[string]int{
+		"devin/kimi-k2-6": 8192, "devin/kimi-k2-7": 16000, "devin/nemotron-3-ultra": 32768,
+		"devin/gemini-3-5-flash": 65535, "devin/gemini-3-6-flash": 65535,
+		"devin/gemini-3-7-flash": 65535, "devin/gemini-3-8-flash": 65535,
+		"devin/swe-2-1": 65536, "devin/swe-2-1-priority": 65536, "devin/swe-2-1-lightning": 65536,
+		"devin/nemotron-3-5-super": 65536, "devin/nemotron-3-5-lightning": 65536,
+		"devin/grok-4-6": 100000, "devin/grok-4-7": 100000,
+		"devin/swe-2-flash": 131072, "devin/swe-2-flash-lightning": 131072, "devin/kimi-k3": 131072,
+		"devin/kimi-k3-1-pro": 131072, "devin/ergo-1-0": 131072, "devin/muse-wonder-1-0": 131072,
+		"devin/glm-5-3-flash":     131072,
+		"devin/deepseek-v4-flash": 384000, "devin/deepseek-v4-pro": 384000,
+		"devin/deepseek-v4-1-flash-1017": 384000, "devin/deepseek-v4-1-flash-1214": 384000,
+		"devin/gemini-4-argon": 1000000, "devin/gemini-4-hydrogen": 1000000,
+		"devin/gemini-4-carbon": 1000000, "devin/gemini-4-neon": 1000000, "devin/gemini-helium": 1000000,
+	}
 	checked := 0
 	for _, model := range models {
 		if legacyAliases[model.ID] {
 			continue
 		}
 		checked++
-		if model.MaxCompletionTokens != 64000 {
-			t.Errorf("%s max completion tokens = %d, want 64000", model.ID, model.MaxCompletionTokens)
+		limit := channelCaps[model.ID]
+		if limit == 0 {
+			limit = 128000
+		}
+		if model.MaxCompletionTokens != limit || model.OutputTokenLimit != limit {
+			t.Errorf(
+				"%s completion/output = %d/%d, want %d",
+				model.ID,
+				model.MaxCompletionTokens,
+				model.OutputTokenLimit,
+				limit,
+			)
 		}
 	}
-	if checked != 63 {
-		t.Fatalf("checked %d upstream public models, want 63", checked)
+	if checked != 67 {
+		t.Fatalf("checked %d upstream public models, want 67", checked)
+	}
+}
+
+func TestDevinReportedInputAndEffortTiers(t *testing.T) {
+	if model := LookupDevinModel("swe-1-6"); model == nil ||
+		strings.Join(model.SupportedInputModalities, ",") != "text" {
+		t.Fatalf("SWE-1.6 input capabilities = %+v", model)
+	}
+	for id, want := range map[string]string{
+		"swe-1-7": "medium,max", "glm-5-2": "none,high,max", "glm-5-2-1m": "none,high,max",
+		"claude-sonnet-4-6": "none,high", "claude-sonnet-4-6-1m": "none,high",
+		"claude-opus-4-6": "none,high", "claude-opus-4-6-1m": "none,high",
+	} {
+		model := LookupDevinModel(id)
+		if model == nil || model.Thinking == nil || strings.Join(model.Thinking.Levels, ",") != want {
+			t.Errorf("%s model = %+v, want efforts %s", id, model, want)
+		}
 	}
 }
 
@@ -159,6 +202,11 @@ func TestLoadDevinModelsUpdatesRevisionAndReturnsCopies(t *testing.T) {
 	}
 	if got := LookupDevinModel("swe-1-6-slow"); got == nil || got.ContextLength != 200000 {
 		t.Fatalf("built-in model missing after dynamic update: %+v", got)
+	}
+	for _, id := range []string{"claude-haiku-4-5", "claude-sonnet-4-5", "gpt-4-1", "gemini-3-flash"} {
+		if got := LookupDevinModel(id); got == nil || got.ID != "devin/"+id || got.MaxCompletionTokens != 128000 {
+			t.Fatalf("missing local alias %s after dynamic update: %+v", id, got)
+		}
 	}
 }
 

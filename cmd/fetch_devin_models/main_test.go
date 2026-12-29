@@ -11,6 +11,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/Pyrokine/CLIProxyAPI/v6/internal/registry"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/runtime/executor/helps"
 	coreauth "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/auth"
 	"google.golang.org/protobuf/encoding/protowire"
@@ -179,6 +180,16 @@ func TestFetchAllRawDevinModelsAggregatesEnabledCredentialsWithFakeTransport(t *
 	}
 }
 
+func TestCatalogModelDefaultsLeaveRawLimitsUnchanged(t *testing.T) {
+	source := rawDevinModel{UID: "test", Multimodal: true, ContextLength: -1}
+	before := source
+	entry := source.catalogModel()
+	if source != before || entry.ContextLength != 200000 || entry.MaxCompletionTokens != helps.DevinDefaultMaxTokens ||
+		!reflect.DeepEqual(entry.SupportedInputModalities, []string{"text", "image"}) {
+		t.Fatalf("source = %+v, catalog entry = %+v", source, entry)
+	}
+}
+
 func TestAggregateDevinModelsPreservesEffortsAndGrokOwner(t *testing.T) {
 	raw := []rawDevinModel{
 		{UID: "grok-test-9-low-fast", Label: "Grok Test 9 Low Thinking Fast", ContextLength: 100000},
@@ -225,6 +236,7 @@ func TestAggregateDevinModelsPreservesEffortsAndGrokOwner(t *testing.T) {
 }
 
 func TestDevinLightningCatalogRoundTrip(t *testing.T) {
+	const devinLightningID = "swe-2-lightning"
 	levels := []string{"medium", "high", "max"}
 	labels := []string{"SWE-2 Medium Lightning", "SWE-2 Lightning High", "SWE-2 Max Thinking Lightning"}
 	sources := []rawDevinModel{{UID: "swe-2-flash-medium", Label: "SWE-2 Flash Medium", VendorID: 1}}
@@ -254,6 +266,29 @@ func TestDevinLightningCatalogRoundTrip(t *testing.T) {
 				wantAuth := "Basic " + fixtureSession + "-" + fixtureSession
 				if request.URL.Path != devinGetCliModelConfigsPath || request.Header.Get("Authorization") != wantAuth {
 					t.Fatal("unexpected catalog request")
+				}
+				body, err := io.ReadAll(request.Body)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var displays []byte
+				err = scanCatalogFields(
+					body, func(field catalogField) error {
+						if field.number != 1 {
+							return nil
+						}
+						return scanCatalogFields(
+							field.data, func(meta catalogField) error {
+								if meta.number == 30 {
+									displays = meta.data
+								}
+								return nil
+							},
+						)
+					},
+				)
+				if err != nil || !reflect.DeepEqual(displays, []byte{3, 4, 6, 7, 8}) {
+					t.Fatalf("catalog display options %v: %v", displays, err)
 				}
 				return response(http.StatusOK, devinFixture(sources...)), nil
 			},
@@ -340,6 +375,107 @@ func TestFetchAllRawDevinModelsPreservesSafeCredentialErrors(t *testing.T) {
 	}
 	if strings.Contains(message, tokenA) || strings.Contains(message, tokenB) {
 		t.Fatalf("error leaked credential: %q", message)
+	}
+}
+
+func TestDevinCatalogCapabilitiesFromNestedFields(t *testing.T) {
+	info := appendVarintField(nil, 4, 1048576)
+	info = appendVarintField(info, 13, 384000)
+	info = appendStringField(info, 6, string(appendVarintField(nil, 11, 1)))
+	entry := appendStringField(nil, 23, string(info))
+	entry = appendStringField(entry, 22, "  deepseek-v4-1-flash-1214-high  ")
+	entry = appendVarintField(entry, 5, 0)
+	payload := appendStringField(nil, 1, string(entry))
+	raw, err := parseRawDevinModelsProto(payload)
+	if err != nil || len(raw) != 1 {
+		t.Fatalf("nested catalog: %v, count=%d", err, len(raw))
+	}
+	for _, models := range [][]devinModelJSON{formatRawModels(raw), aggregateModels(raw)} {
+		if len(models) != 1 || models[0].MaxCompletionTokens != 384000 || models[0].ContextLength != 1048576 ||
+			strings.Join(models[0].SupportedInputModalities, ",") != "text,image" {
+			t.Fatalf("discovered limits and inputs: %+v", models)
+		}
+	}
+	models := aggregateModels(raw)
+	data, err := json.Marshal(devinCatalogOutput{Devin: models})
+	if err != nil || models[0].ID != "deepseek-v4-1-flash-1214" || registry.ValidateDevinModelsJSON(data) != nil {
+		t.Fatalf("catalog rejected: %s, error=%v", data, err)
+	}
+	legacy := appendVarintField(nil, 5, 1)
+	legacy = appendVarintField(legacy, 18, 262144)
+	info = appendStringField(appendVarintField(nil, 4, 1000000), 6, "")
+	nested := appendStringField(nil, 23, string(info))
+	for _, fields := range [][]byte{append(legacy, nested...), append(nested, legacy...)} {
+		model, err := parseSingleModelConfig(fields)
+		if err != nil || model.ContextLength != 262144 || model.Multimodal {
+			t.Fatalf("nested features and top-level context must take precedence: %+v %v", model, err)
+		}
+	}
+	for _, malformed := range [][]byte{
+		appendStringField(nil, 23, "\x68\x80"), appendStringField(nil, 30, "\x12\x01\x80"),
+		appendStringField(nil, 23, string(appendStringField(nil, 6, "\x58\x80"))),
+	} {
+		partial, err := parseRawDevinModelsProto(appendStringField(payload, 1, string(malformed)))
+		if err == nil || len(partial) != 0 {
+			t.Fatalf("truncated nested message produced %d entries: %v", len(partial), err)
+		}
+	}
+}
+
+func TestDevinCatalogFamilyVariants(t *testing.T) {
+	option := func(dst []byte, key, label string, order uint64) []byte {
+		value := appendVarintField(appendStringField(nil, 2, label), 1, order)
+		pair := appendStringField(appendStringField(nil, 1, key), 2, string(value))
+		return appendStringField(dst, 2, string(pair))
+	}
+	family := option(nil, "Reasoning Effort", "High", 2)
+	family = option(family, "1M Context", "On", 1)
+	entry := appendStringField(appendStringField(nil, 1, "Example High 1M"), 22, "example-1m")
+	base, err := parseSingleModelConfig(appendStringField(entry, 30, string(family)))
+	if err != nil || !base.OneMillionContext || base.EffortTier != "high" {
+		t.Fatalf("family: %+v, %v", base, err)
+	}
+	disabled := option(nil, "Thinking", "Off", 0)
+	model, err := parseSingleModelConfig(appendStringField(entry, 30, string(append(disabled, family...))))
+	if err != nil || model.EffortTier != "none" {
+		t.Fatalf("thinking off: %+v, %v", model, err)
+	}
+	models := aggregateModels(
+		[]rawDevinModel{
+			base, {UID: "example-max-1m", ContextLength: 1000000, MaxCompletionTokens: 8192},
+		},
+	)
+	if len(models) != 1 || models[0].DisplayName != "Example 1M" || models[0].MaxCompletionTokens != 8192 ||
+		models[0].Thinking == nil || strings.Join(models[0].Thinking.Levels, ",") != "high,max" {
+		t.Fatalf("family variants: %+v", models)
+	}
+}
+
+func TestDevinCatalogSkipsNonChatAndDeduplicates(t *testing.T) {
+	info := appendVarintField(nil, 25, 1)
+	info = appendStringField(info, 20, "chat")
+	info = appendVarintField(info, 22, 3)
+	entry := appendStringField(appendStringField(nil, 22, "fusion-sidekick-example"), 23, string(info))
+	withHarness, err := parseSingleModelConfig(entry)
+	if err != nil || !withHarness.IsRouter || !withHarness.HasHarness || withHarness.DisplayOption != 3 {
+		t.Fatalf("router with harness: %+v, %v", withHarness, err)
+	}
+	raw := []rawDevinModel{
+		{UID: "disabled", Disabled: true}, {UID: "quick-review", DisplayOption: 4}, {UID: "internal", DisplayOption: 6},
+		{UID: "adaptive", DisplayOption: 3}, {UID: "router", IsRouter: true}, {UID: "fusion-lead-sidekick-second"},
+		{UID: "MODEL_PRIVATE_11"}, withHarness, {UID: withHarness.UID, Multimodal: true},
+		{UID: "swe-1-6", Multimodal: true}, {UID: "swe-2-1-priority", EffortTier: "high", Label: "SWE-2.1 Priority"},
+		{UID: "swe-2-1-high-lightning", Label: "SWE-2.1 High Ultrafast Lightning"},
+	}
+	models := aggregateModels(raw)
+	if len(models) != 4 || models[0].ID != withHarness.UID || models[1].ID != "swe-1-6" ||
+		len(models[0].SupportedInputModalities) != 1 || len(models[1].SupportedInputModalities) != 1 ||
+		models[2].ID != "swe-2-1-lightning" || models[2].DisplayName != "SWE-2.1 Lightning" ||
+		models[3].DisplayName != "SWE-2.1 Priority" || models[3].Thinking != nil {
+		t.Fatalf("public chat models: %+v", models)
+	}
+	if got := formatRawModels(raw); len(got) != len(raw) {
+		t.Fatalf("raw export kept %d/%d configurations", len(got), len(raw))
 	}
 }
 

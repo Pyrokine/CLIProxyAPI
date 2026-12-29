@@ -8,6 +8,7 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -17,6 +18,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -39,7 +41,6 @@ import (
 const (
 	devinGetCliModelConfigsPath = "/exa.api_server_pb.ApiServerService/GetCliModelConfigs"
 	devinDefaultUserAgent       = "connect-go/1.19.1 (go1.25.0)"
-	devinLightningID            = "swe-2-lightning"
 )
 
 func init() {
@@ -69,11 +70,19 @@ type devinThinkingJSON struct {
 }
 
 type rawDevinModel struct {
-	UID           string
-	Label         string
-	ContextLength int
-	Multimodal    bool
-	VendorID      uint64
+	UID                 string
+	Label               string
+	EffortTier          string
+	ContextLength       int
+	MaxCompletionTokens int
+	VendorID            uint64
+	DisplayOption       uint64
+	Multimodal          bool
+	Disabled            bool
+	IsRouter            bool
+	HasHarness          bool
+	OneMillionContext   bool
+	hasFeatures         bool
 }
 
 type devinCredential struct {
@@ -198,6 +207,16 @@ func main() {
 		_, _ = fmt.Fprintln(os.Stderr, "error: encoded model catalog contains credential material")
 		os.Exit(1)
 	}
+	if len(output.Devin) == 0 {
+		_, _ = fmt.Fprintln(os.Stderr, "error: no Devin models to export")
+		os.Exit(1)
+	}
+	if !rawOutput {
+		if err = registry.ValidateDevinModelsJSON(encoded); err != nil {
+			_, _ = fmt.Fprintf(os.Stderr, "error: invalid Devin catalog: %v\n", err)
+			os.Exit(1)
+		}
+	}
 	if err = os.MkdirAll(filepath.Dir(outputPath), 0o755); err != nil {
 		_, _ = fmt.Fprintf(os.Stderr, "error: failed to create output directory: %v\n", err)
 		os.Exit(1)
@@ -241,14 +260,9 @@ func enabledDevinCredentials(auths []*coreauth.Auth) ([]devinCredential, error) 
 	if len(credentialErrors) > 0 {
 		return nil, errors.Join(credentialErrors...)
 	}
-	sort.Slice(
-		credentials, func(i, j int) bool {
-			if credentials[i].authIndex == credentials[j].authIndex {
-				return credentials[i].identity < credentials[j].identity
-			}
-			return credentials[i].authIndex < credentials[j].authIndex
-		},
-	)
+	slices.SortFunc(credentials, func(a, b devinCredential) int {
+		return cmp.Or(cmp.Compare(a.authIndex, b.authIndex), cmp.Compare(a.identity, b.identity))
+	})
 	return credentials, nil
 }
 
@@ -281,14 +295,9 @@ func fetchAllRawDevinModels(
 	if len(fetchErrors) > 0 {
 		return nil, errors.Join(fetchErrors...)
 	}
-	sort.SliceStable(
-		allModels, func(i, j int) bool {
-			if allModels[i].UID == allModels[j].UID {
-				return allModels[i].Label < allModels[j].Label
-			}
-			return allModels[i].UID < allModels[j].UID
-		},
-	)
+	slices.SortStableFunc(allModels, func(a, b rawDevinModel) int {
+		return cmp.Or(cmp.Compare(a.UID, b.UID), cmp.Compare(a.Label, b.Label))
+	})
 	return allModels, nil
 }
 
@@ -305,6 +314,9 @@ func fetchRawDevinModels(
 		return nil, err
 	}
 	metadata := helps.BuildDevinClientMetadataBytes(credential.token, credential.deviceSeed, "")
+	// Field 30 lists the model display options understood by the catalog reader.
+	metadata = protowire.AppendTag(metadata, 30, protowire.BytesType)
+	metadata = protowire.AppendBytes(metadata, []byte{3, 4, 6, 7, 8})
 	requestBody := make([]byte, 0, len(metadata)+16)
 	requestBody = protowire.AppendTag(requestBody, 1, protowire.BytesType)
 	requestBody = protowire.AppendBytes(requestBody, metadata)
@@ -360,107 +372,198 @@ func devinModelsURL(baseURL string) (string, error) {
 	return u.String(), nil
 }
 
-func parseRawDevinModelsProto(data []byte) ([]rawDevinModel, error) {
-	models := make([]rawDevinModel, 0)
-	for len(data) > 0 {
-		number, wireType, consumed := protowire.ConsumeTag(data)
-		if consumed < 0 {
-			return nil, errors.New("malformed protobuf tag")
+type catalogField struct {
+	number protowire.Number
+	kind   protowire.Type
+	value  uint64
+	data   []byte
+}
+
+func scanCatalogFields(data []byte, consume func(catalogField) error) error {
+	for len(data) != 0 {
+		number, kind, size := protowire.ConsumeTag(data)
+		if size < 0 {
+			return protowire.ParseError(size)
 		}
-		data = data[consumed:]
-		if number == 1 && wireType == protowire.BytesType {
-			submessage, size := protowire.ConsumeBytes(data)
-			if size < 0 {
-				return nil, errors.New("malformed protobuf model submessage")
+		data = data[size:]
+		field := catalogField{number: number, kind: kind}
+		switch kind {
+		case protowire.BytesType:
+			field.data, size = protowire.ConsumeBytes(data)
+		case protowire.VarintType:
+			field.value, size = protowire.ConsumeVarint(data)
+		default:
+			size = protowire.ConsumeFieldValue(number, kind, data)
+		}
+		if size < 0 {
+			return fmt.Errorf("model catalog field %d: %w", number, protowire.ParseError(size))
+		}
+		if kind == protowire.BytesType || kind == protowire.VarintType {
+			if err := consume(field); err != nil {
+				return err
 			}
-			data = data[size:]
-			model, err := parseSingleModelConfig(submessage)
+		}
+		data = data[size:]
+	}
+	return nil
+}
+
+func parseRawDevinModelsProto(data []byte) ([]rawDevinModel, error) {
+	var models []rawDevinModel
+	err := scanCatalogFields(
+		data, func(field catalogField) error {
+			if field.number != 1 || field.kind != protowire.BytesType {
+				return nil
+			}
+			model, err := parseSingleModelConfig(field.data)
 			if err != nil {
-				return nil, err
+				return fmt.Errorf("model %d: %w", len(models), err)
 			}
 			if model.UID != "" {
 				models = append(models, model)
 			}
-			continue
-		}
-		skipped := protowire.ConsumeFieldValue(number, wireType, data)
-		if skipped < 0 {
-			return nil, errors.New("failed to skip protobuf field")
-		}
-		data = data[skipped:]
+			return nil
+		},
+	)
+	if err != nil {
+		return nil, err
 	}
 	return models, nil
 }
 
 func parseSingleModelConfig(data []byte) (rawDevinModel, error) {
 	var model rawDevinModel
-	for len(data) > 0 {
-		number, wireType, consumed := protowire.ConsumeTag(data)
-		if consumed < 0 {
-			return rawDevinModel{}, errors.New("malformed model protobuf tag")
-		}
-		data = data[consumed:]
-
-		switch number {
-		case 1:
-			if wireType == protowire.BytesType {
-				value, size := protowire.ConsumeString(data)
-				if size < 0 {
-					return rawDevinModel{}, errors.New("malformed model label")
+	var legacyImages bool
+	var contextLimit int
+	err := scanCatalogFields(
+		data, func(field catalogField) error {
+			if field.kind == protowire.VarintType {
+				switch field.number {
+				case 4:
+					model.Disabled = field.value != 0
+				case 5:
+					legacyImages = field.value != 0
+				case 10:
+					model.VendorID = field.value
+				case 18:
+					contextLimit = int(int32(field.value))
 				}
-				model.Label = value
-				data = data[size:]
-				continue
+				return nil
 			}
-		case 5:
-			if wireType == protowire.VarintType {
-				value, size := protowire.ConsumeVarint(data)
-				if size < 0 {
-					return rawDevinModel{}, errors.New("malformed model multimodal flag")
-				}
-				model.Multimodal = value == 1
-				data = data[size:]
-				continue
+			switch field.number {
+			case 1:
+				model.Label = strings.TrimSpace(string(field.data))
+			case 22:
+				model.UID = strings.TrimSpace(string(field.data))
+			case 23:
+				return model.readCapabilities(field.data)
+			case 30:
+				return model.readFamily(field.data)
 			}
-		case 10:
-			if wireType == protowire.VarintType {
-				value, size := protowire.ConsumeVarint(data)
-				if size < 0 {
-					return rawDevinModel{}, errors.New("malformed model vendor")
-				}
-				model.VendorID = value
-				data = data[size:]
-				continue
-			}
-		case 18:
-			if wireType == protowire.VarintType {
-				value, size := protowire.ConsumeVarint(data)
-				if size < 0 {
-					return rawDevinModel{}, errors.New("malformed model context length")
-				}
-				model.ContextLength = int(value)
-				data = data[size:]
-				continue
-			}
-		case 22:
-			if wireType == protowire.BytesType {
-				value, size := protowire.ConsumeString(data)
-				if size < 0 {
-					return rawDevinModel{}, errors.New("malformed model UID")
-				}
-				model.UID = value
-				data = data[size:]
-				continue
-			}
-		}
-
-		skipped := protowire.ConsumeFieldValue(number, wireType, data)
-		if skipped < 0 {
-			return rawDevinModel{}, errors.New("failed to skip model protobuf field")
-		}
-		data = data[skipped:]
+			return nil
+		},
+	)
+	if err != nil {
+		return rawDevinModel{}, err
+	}
+	if contextLimit > 0 {
+		model.ContextLength = contextLimit
+	}
+	if !model.hasFeatures {
+		model.Multimodal = legacyImages
 	}
 	return model, nil
+}
+
+func (model *rawDevinModel) readCapabilities(data []byte) error {
+	return scanCatalogFields(
+		data, func(field catalogField) error {
+			if field.kind == protowire.VarintType {
+				switch field.number {
+				case 4:
+					model.ContextLength = int(int32(field.value))
+				case 13:
+					model.MaxCompletionTokens = int(int32(field.value))
+				case 22:
+					model.DisplayOption = field.value
+				case 25:
+					model.IsRouter = field.value != 0
+				}
+				return nil
+			}
+			switch field.number {
+			case 6:
+				// A present feature list supersedes the legacy image flag, even if empty.
+				model.hasFeatures = true
+				return scanCatalogFields(
+					field.data, func(feature catalogField) error {
+						if feature.number == 11 && feature.kind == protowire.VarintType {
+							model.Multimodal = feature.value != 0
+						}
+						return nil
+					},
+				)
+			case 20:
+				model.HasHarness = model.HasHarness || len(field.data) != 0
+			}
+			return nil
+		},
+	)
+}
+
+func (model *rawDevinModel) readFamily(data []byte) error {
+	var thinkingOff bool
+	err := scanCatalogFields(
+		data, func(field catalogField) error {
+			if field.number != 2 || field.kind != protowire.BytesType {
+				return nil
+			}
+			var key, name string
+			var order uint64
+			err := scanCatalogFields(
+				field.data, func(entry catalogField) error {
+					switch entry.number {
+					case 1:
+						key = strings.ToLower(strings.TrimSpace(string(entry.data)))
+					case 2:
+						return scanCatalogFields(
+							entry.data, func(option catalogField) error {
+								switch option.number {
+								case 1:
+									order = option.value
+								case 2:
+									name = strings.ToLower(strings.Join(strings.Fields(string(option.data)), ""))
+								}
+								return nil
+							},
+						)
+					}
+					return nil
+				},
+			)
+			if err != nil {
+				return err
+			}
+			switch key {
+			case "1m context":
+				model.OneMillionContext = order == 1
+			case "thinking":
+				thinkingOff = order == 0
+			case "effort", "reasoning effort":
+				switch name {
+				case "nothinking", "none":
+					model.EffortTier = "none"
+				case "minimal", "low", "medium", "high", "xhigh", "max":
+					model.EffortTier = name
+				}
+			}
+			return nil
+		},
+	)
+	if thinkingOff {
+		model.EffortTier = "none"
+	}
+	return err
 }
 
 func vendorName(id uint64, uid string) string {
@@ -489,44 +592,42 @@ func vendorName(id uint64, uid string) string {
 	}
 }
 
+func (model *rawDevinModel) catalogModel() devinModelJSON {
+	entry := devinModelJSON{
+		ID: model.UID, Object: "model", Type: "devin", OwnedBy: vendorName(model.VendorID, model.UID),
+		DisplayName: model.Label, ContextLength: model.ContextLength, MaxCompletionTokens: model.MaxCompletionTokens,
+		SupportedInputModalities: []string{"text"}, SupportedOutputModalities: []string{"text"},
+	}
+	if model.Multimodal {
+		entry.SupportedInputModalities = append(entry.SupportedInputModalities, "image")
+	}
+	if entry.ContextLength <= 0 {
+		entry.ContextLength = 200000
+	}
+	if entry.MaxCompletionTokens <= 0 {
+		entry.MaxCompletionTokens = helps.DevinDefaultMaxTokens
+	}
+	return entry
+}
+
 func formatRawModels(raw []rawDevinModel) []devinModelJSON {
 	models := make([]devinModelJSON, 0, len(raw))
-	for _, source := range raw {
-		modalities := []string{"text"}
-		if source.Multimodal {
-			modalities = append(modalities, "image")
-		}
-		models = append(
-			models, devinModelJSON{
-				ID:                        source.UID,
-				Object:                    "model",
-				Type:                      "devin",
-				OwnedBy:                   vendorName(source.VendorID, source.UID),
-				DisplayName:               source.Label,
-				ContextLength:             source.ContextLength,
-				MaxCompletionTokens:       helps.DevinDefaultMaxTokens,
-				SupportedInputModalities:  modalities,
-				SupportedOutputModalities: []string{"text"},
-			},
-		)
+	for i := range raw {
+		models = append(models, raw[i].catalogModel())
 	}
-	sort.SliceStable(
-		models, func(i, j int) bool {
-			if models[i].ID == models[j].ID {
-				return models[i].DisplayName < models[j].DisplayName
-			}
-			return models[i].ID < models[j].ID
-		},
-	)
+	slices.SortStableFunc(models, func(a, b devinModelJSON) int {
+		return cmp.Or(cmp.Compare(a.ID, b.ID), cmp.Compare(a.DisplayName, b.DisplayName))
+	})
 	return models
 }
 
 func splitDevinUID(uid string) (string, string) {
-	if middle, ok := strings.CutPrefix(strings.ToLower(uid), "swe-2-"); ok {
-		if level, ok := strings.CutSuffix(middle, "-lightning"); ok {
+	if stem, ok := strings.CutSuffix(strings.ToLower(uid), "-lightning"); ok {
+		if i := strings.LastIndexByte(stem, '-'); i > 0 {
+			base := stem[:i] + "-lightning"
 			wireUID, model, err := helps.ResolveDevinChatModel(uid, "", 0)
-			if err == nil && model != nil && model.ID == "devin/"+devinLightningID && strings.EqualFold(wireUID, uid) {
-				return devinLightningID, level
+			if err == nil && model != nil && model.ID == "devin/"+base && strings.EqualFold(wireUID, uid) {
+				return base, stem[i+1:]
 			}
 		}
 	}
@@ -575,108 +676,94 @@ func splitDevinUID(uid string) (string, string) {
 	return uid, ""
 }
 
+func (model *rawDevinModel) selectable() bool {
+	if model.UID == "" || model.Disabled || model.DisplayOption == 4 || model.DisplayOption == 6 ||
+		strings.HasPrefix(strings.ToLower(model.UID), "model_") {
+		return false
+	}
+	if (model.IsRouter || model.DisplayOption == 3) && !model.HasHarness {
+		return false
+	}
+	// Paired Fusion entries do not have a single chat UID.
+	lead, paired := strings.CutPrefix(model.UID, "fusion-")
+	return !paired || !strings.Contains(lead, "-sidekick-")
+}
+
 func aggregateModels(raw []rawDevinModel) []devinModelJSON {
 	type aggregateEntry struct {
-		baseID        string
-		displayName   string
-		vendorID      uint64
-		contextLength int
-		multimodal    bool
-		levels        map[string]struct{}
+		rawDevinModel
+		levels map[string]struct{}
 	}
-
 	grouped := make(map[string]*aggregateEntry)
+	seen := make(map[string]bool, len(raw))
 	for _, source := range raw {
+		if !source.selectable() || seen[source.UID] {
+			continue
+		}
+		seen[source.UID] = true
 		baseID, level := splitDevinUID(source.UID)
 		if baseID == "" {
 			baseID = source.UID
 		}
+		if level == "" && !strings.HasSuffix(baseID, "-priority") {
+			level = source.EffortTier
+		}
 		entry := grouped[baseID]
 		if entry == nil {
-			levels := make(map[string]struct{})
+			entry = &aggregateEntry{levels: make(map[string]struct{})}
+			entry.UID = baseID
 			if known := registry.LookupDevinModel(baseID); known != nil && known.Thinking != nil {
 				for _, knownLevel := range known.Thinking.Levels {
 					if knownLevel != "" && knownLevel != "priority" {
-						levels[knownLevel] = struct{}{}
+						entry.levels[knownLevel] = struct{}{}
 					}
 				}
 			}
-			entry = &aggregateEntry{
-				baseID:        baseID,
-				displayName:   cleanDisplayName(baseID, source.Label),
-				vendorID:      source.VendorID,
-				contextLength: source.ContextLength,
-				multimodal:    source.Multimodal,
-				levels:        levels,
-			}
 			grouped[baseID] = entry
 		}
-		if baseID == source.UID {
-			if source.Label != "" {
-				entry.displayName = cleanDisplayName(baseID, source.Label)
-			}
-			if source.VendorID != 0 {
-				entry.vendorID = source.VendorID
-			}
+		if source.Label != "" && (entry.Label == "" || baseID == source.UID) {
+			entry.Label = source.Label
 		}
-		if entry.displayName == "" {
-			entry.displayName = cleanDisplayName(baseID, source.Label)
+		if source.VendorID != 0 && (entry.VendorID == 0 || baseID == source.UID) {
+			entry.VendorID = source.VendorID
 		}
-		if entry.vendorID == 0 && source.VendorID != 0 {
-			entry.vendorID = source.VendorID
-		}
-		entry.multimodal = entry.multimodal || source.Multimodal
-		if source.ContextLength > entry.contextLength {
-			entry.contextLength = source.ContextLength
-		}
+		entry.Multimodal = entry.Multimodal || source.Multimodal
+		entry.OneMillionContext = entry.OneMillionContext || source.OneMillionContext
+		entry.ContextLength = max(entry.ContextLength, source.ContextLength)
+		entry.MaxCompletionTokens = max(entry.MaxCompletionTokens, source.MaxCompletionTokens)
 		if level != "" && level != "priority" {
 			entry.levels[level] = struct{}{}
 		}
 	}
 
-	ids := make([]string, 0, len(grouped))
-	for id := range grouped {
-		ids = append(ids, id)
-	}
-	sort.Strings(ids)
-
-	models := make([]devinModelJSON, 0, len(ids))
-	for _, id := range ids {
-		entry := grouped[id]
-		modalities := []string{"text"}
-		if entry.multimodal {
-			modalities = append(modalities, "image")
+	models := make([]devinModelJSON, 0, len(grouped))
+	for id, entry := range grouped {
+		// SWE-1.6 discards images despite its legacy multimodal flag.
+		if id == "swe-1-6" {
+			entry.Multimodal = false
 		}
-		var thinking *devinThinkingJSON
+		model := entry.catalogModel()
+		model.DisplayName = cleanDisplayName(id, entry.Label)
+		if entry.OneMillionContext && model.DisplayName != "" && !strings.HasSuffix(model.DisplayName, " 1M") {
+			model.DisplayName += " 1M"
+		}
 		if len(entry.levels) > 0 {
 			levels := make([]string, 0, len(entry.levels))
 			for level := range entry.levels {
 				levels = append(levels, level)
 			}
 			sortLevels(levels)
-			thinking = &devinThinkingJSON{Levels: levels}
+			model.Thinking = &devinThinkingJSON{Levels: levels}
 		}
-		models = append(
-			models, devinModelJSON{
-				ID:                        entry.baseID,
-				Object:                    "model",
-				Type:                      "devin",
-				OwnedBy:                   vendorName(entry.vendorID, entry.baseID),
-				DisplayName:               entry.displayName,
-				ContextLength:             entry.contextLength,
-				MaxCompletionTokens:       helps.DevinDefaultMaxTokens,
-				SupportedInputModalities:  modalities,
-				SupportedOutputModalities: []string{"text"},
-				Thinking:                  thinking,
-			},
-		)
+		models = append(models, model)
 	}
+	sort.Slice(models, func(i, j int) bool { return models[i].ID < models[j].ID })
 	return models
 }
 
 func cleanDisplayName(id, label string) string {
-	name := strings.TrimSpace(label)
-	lightning := id == devinLightningID
+	name, million := strings.CutSuffix(strings.TrimSpace(label), " 1M")
+	lightning := strings.HasSuffix(id, "-lightning")
 	for {
 		if lightning && strings.HasSuffix(strings.ToLower(name), " lightning") {
 			name = strings.TrimSpace(name[:len(name)-len(" Lightning")])
@@ -690,7 +777,7 @@ func cleanDisplayName(id, label string) string {
 			" Low Thinking", " Medium Thinking", " High Thinking",
 			" XHigh Thinking", " Max Thinking", " No Thinking",
 			" Low", " Medium", " High", " XHigh", " Max", " None", " Minimal",
-			" Thinking", " Fast", " Priority",
+			" Thinking", " Fast", " Ultrafast",
 		} {
 			if strings.HasSuffix(strings.ToLower(name), strings.ToLower(suffix)) {
 				name = strings.TrimSpace(name[:len(name)-len(suffix)])
@@ -699,6 +786,13 @@ func cleanDisplayName(id, label string) string {
 			}
 		}
 		if !changed {
+			if !strings.HasSuffix(id, "-priority") && strings.HasSuffix(strings.ToLower(name), " priority") {
+				name = strings.TrimSpace(name[:len(name)-len(" Priority")])
+				continue
+			}
+			if million && name != "" {
+				name += " 1M"
+			}
 			if lightning && name != "" {
 				return name + " Lightning"
 			}

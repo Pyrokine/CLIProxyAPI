@@ -99,8 +99,8 @@ func TestFetchUserStatusUsesUnaryConnectHeaders(t *testing.T) {
 }
 
 func TestGenerateDeviceFingerprint(t *testing.T) {
-	first := generateDeviceFingerprint("seed")
-	second := generateDeviceFingerprint("seed")
+	first := DeviceFingerprint("seed")
+	second := DeviceFingerprint("seed")
 	if first != second || len(first) != devinFingerprintHexLen {
 		t.Fatalf("fingerprint equality/length = %t/%d", first == second, len(first))
 	}

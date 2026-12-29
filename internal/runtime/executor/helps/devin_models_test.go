@@ -1,6 +1,9 @@
 package helps
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestResolveDevinChatModelUsesCatalogCapabilities(t *testing.T) {
 	tests := []struct {
@@ -13,6 +16,22 @@ func TestResolveDevinChatModelUsesCatalogCapabilities(t *testing.T) {
 	}{
 		{name: "default", wantUID: "swe-2", wantBase: "devin/swe-2"},
 		{name: "namespace", model: "devin/swe-2", wantUID: "swe-2", wantBase: "devin/swe-2"},
+		{
+			name: "priority UID has no effort suffix", model: "devin/swe-2-1-priority", level: "high",
+			wantUID: "swe-2-1-priority", wantBase: "devin/swe-2-1-priority",
+		},
+		{
+			name: "2.1 Lightning", model: "devin/swe-2-1-lightning(xhigh)",
+			wantUID: "swe-2-1-xhigh-lightning", wantBase: "devin/swe-2-1-lightning",
+		},
+		{
+			name: "Flash Lightning UID", model: "devin/swe-2-flash-max-lightning", level: "medium",
+			wantUID: "swe-2-flash-max-lightning", wantBase: "devin/swe-2-flash-lightning",
+		},
+		{
+			name: "Nemotron Lightning", model: "devin/nemotron-3-5-lightning(none)",
+			wantUID: "nemotron-3-5-none-lightning", wantBase: "devin/nemotron-3-5-lightning",
+		},
 		{name: "SWE 1.7 bare default", model: "devin/swe-1-7", wantUID: "swe-1-7", wantBase: "devin/swe-1-7"},
 		{
 			name: "SWE lightning default", model: "devin/swe-2-lightning", wantUID: "swe-2-high-lightning",
@@ -233,7 +252,7 @@ func TestResolveDevinMillionContextModel(t *testing.T) {
 						err, test.want,
 					)
 				}
-				if info == nil || info.ID != "devin/glm-5-2-1m" || info.MaxCompletionTokens != 64000 ||
+				if info == nil || info.ID != "devin/glm-5-2-1m" || info.MaxCompletionTokens != 128000 ||
 					info.ContextLength != 1000000 {
 					t.Fatalf("million-context metadata = %#v", info)
 				}
@@ -263,6 +282,12 @@ func TestResolveDevinPublishedUIDCompatibility(t *testing.T) {
 		want   string
 	}{
 		{name: "GLM high bare", model: "devin/glm-5-2", level: "high", want: "glm-5-2"},
+		{name: "GLM 1M automatic", model: "devin/glm-5-2-1m(auto)", want: "glm-5-2-1m"},
+		{name: "GLM automatic", model: "devin/glm-5-2(auto)", want: "glm-5-2"},
+		{name: "SWE 1.7 max", model: "devin/swe-1-7(max)", want: "swe-1-7"},
+		{name: "SWE 1.7 automatic", model: "devin/swe-1-7(auto)", want: "swe-1-7-medium"},
+		{name: "Sonnet automatic", model: "devin/claude-sonnet-4-6(auto)", want: "claude-sonnet-4-6-thinking"},
+		{name: "Opus 1M disabled", model: "devin/claude-opus-4-6-1m(none)", want: "claude-opus-4-6-1m"},
 		{name: "SWE 1.7 default", model: "devin/swe-1-7", want: "swe-1-7"},
 		{name: "SWE 1.6 fast", model: "devin/swe-1-6:fast", want: "swe-1-6-fast"},
 		{name: "Opus thinking", model: "devin/claude-opus-4-6", level: "high", want: "claude-opus-4-6-thinking"},
@@ -341,8 +366,12 @@ func TestResolveDevinPublishedUIDCompatibility(t *testing.T) {
 						err, test.want,
 					)
 				}
-				if info == nil || info.ContextLength <= 0 || info.MaxCompletionTokens != 64000 {
-					t.Fatalf("published model capabilities = %#v", info)
+				wantLimit := 128000
+				if strings.HasPrefix(test.model, "devin/MODEL_") {
+					wantLimit = 64000
+				}
+				if info == nil || info.ContextLength <= 0 || info.MaxCompletionTokens != wantLimit {
+					t.Fatalf("published model capabilities = %#v, want output limit %d", info, wantLimit)
 				}
 				again, _, err := ResolveDevinChatModel(uid, "", 0)
 				if err != nil || again != uid {

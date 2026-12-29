@@ -11,6 +11,7 @@ import (
 	"testing"
 	"unicode/utf8"
 
+	"github.com/Pyrokine/CLIProxyAPI/v6/internal/auth/devin"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
 	"google.golang.org/protobuf/encoding/protowire"
@@ -498,9 +499,9 @@ func TestUTF8SplitBufferValidatesStreamText(t *testing.T) {
 }
 
 func TestGenerateDevinIdentityValues(t *testing.T) {
-	first := generateDevinDeviceFingerprint("stable-seed")
-	second := generateDevinDeviceFingerprint("stable-seed")
-	if first != second || len(first) != devinFingerprintHexLen {
+	first := devin.DeviceFingerprint("stable-seed")
+	second := devin.DeviceFingerprint("stable-seed")
+	if first != second || len(first) != 732 {
 		t.Fatalf("deterministic fingerprint lengths/equality = %d/%t", len(first), first == second)
 	}
 
@@ -590,7 +591,7 @@ func TestBuildDevinClientMetadataCurrentFieldLayout(t *testing.T) {
 				}
 				if values := testProtoBytesFields(
 					t, metadata, 31,
-				); len(values) != 1 || len(values[0]) != devinFingerprintHexLen {
+				); len(values) != 1 || len(values[0]) != 732 {
 					t.Errorf("device fingerprint changed: %q", values)
 				}
 			},

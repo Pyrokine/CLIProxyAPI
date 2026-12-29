@@ -277,8 +277,8 @@ func TestPrepareDevinRequestConsumesSensitiveWordsOnlyInSystemPrompt(t *testing.
 		t.Fatalf("tool schema = %q", got)
 	}
 	completion := firstDevinBytesField(t, protoBody, 8)
-	if got := firstDevinVarintField(t, completion, 2); got != 64000 {
-		t.Fatalf("max output tokens = %d, want 64000", got)
+	if got := firstDevinVarintField(t, completion, 2); got != 128000 {
+		t.Fatalf("max output tokens = %d, want 128000", got)
 	}
 	if got := string(firstDevinBytesField(t, protoBody, 21)); got != "swe-2" {
 		t.Fatalf("chat model uid = %q, want swe-2", got)
@@ -933,6 +933,45 @@ func TestPrepareDevinNativeRulesPreserveCallerAliasesAndWire(t *testing.T) {
 	}
 }
 
+func TestDevinCatalogCompletionLimitsAtRequestBuilder(t *testing.T) {
+	exec := NewDevinExecutor(&config.Config{})
+	a := &cliproxyauth.Auth{
+		ID: t.Name(), Provider: "devin", Attributes: map[string]string{
+			"api_key": "synthetic-session", "base_url": "https://example.invalid",
+		},
+	}
+	for _, test := range []struct {
+		model           string
+		requested, want uint64
+	}{
+		{"devin/swe-2-1", 200000, 65536},
+		{"devin/swe-2-1-priority", 1024, 1024},
+		{"devin/kimi-k2-6", 64000, 8192},
+		{"devin/deepseek-v4-1-flash-1214", 500000, 384000},
+	} {
+		payload := fmt.Appendf(
+			nil, `{"generation_config":{"max_output_tokens":%d},`+
+				`"input":[{"type":"user_input","content":[{"type":"text","text":"hello"}]}]}`, test.requested,
+		)
+		prepared, err := exec.prepareDevinRequest(
+			t.Context(), a,
+			cliproxyexecutor.Request{Model: test.model, Payload: payload},
+			cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatInteractions}, false, nil,
+		)
+		if err != nil {
+			t.Fatalf("%s: %v", test.model, err)
+		}
+		_, frame, err := helps.ReadConnectFrame(prepared.httpReq.Body)
+		_ = prepared.httpReq.Body.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := firstDevinVarintField(t, firstDevinBytesField(t, frame, 8), 2); got != test.want {
+			t.Fatalf("%s output limit = %d, want %d", test.model, got, test.want)
+		}
+	}
+}
+
 func TestDevinMillionContextModelUIDAtRequestBuilder(t *testing.T) {
 	for _, stream := range []bool{false, true} {
 		for _, level := range []string{"none", "max"} {
@@ -973,8 +1012,8 @@ func TestDevinMillionContextModelUIDAtRequestBuilder(t *testing.T) {
 						t.Fatalf("wire chat_model_uid = %q, want %q", got, want)
 					}
 					completion := firstDevinBytesField(t, protoBody, 8)
-					if limit := firstDevinVarintField(t, completion, 2); limit != 64000 {
-						t.Fatalf("wire max tokens = %d, want catalog limit 64000", limit)
+					if limit := firstDevinVarintField(t, completion, 2); limit != 128000 {
+						t.Fatalf("wire max tokens = %d, want catalog limit 128000", limit)
 					}
 				},
 			)
