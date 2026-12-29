@@ -4,9 +4,50 @@ import (
 	"context"
 	"testing"
 
+	"github.com/Pyrokine/CLIProxyAPI/v6/internal/util"
 	sdktranslator "github.com/Pyrokine/CLIProxyAPI/v6/sdk/translator"
 	"github.com/tidwall/gjson"
 )
+
+func TestGeminiCLISDKUnwrapsArrayResponses(t *testing.T) {
+	frames := sdktranslator.TranslateStream(
+		util.WithAlt(t.Context(), "json"), sdktranslator.FormatGeminiCLI, sdktranslator.FormatGemini, "fixture",
+		nil, nil, []byte(`data: [{"response":{"text":"one"}},{},{"response":{"text":"two"}}]`), nil,
+	)
+	if len(frames) != 1 || string(frames[0]) != `[{"text":"one"},{"text":"two"}]` {
+		t.Fatalf("unexpected array response: %q", frames)
+	}
+}
+
+func TestGeminiCLISDKJoinsSplitJSONResponses(t *testing.T) {
+	for _, tc := range []struct {
+		chunks []string
+		want   string
+	}{
+		{nil, `[]`},
+		{[]string{`{"response":{"text":"one"}}`}, `[{"text":"one"}]`},
+		{
+			[]string{`{"response":{"text":"one"}}`, `{}`, `{"response":{"text":"two"}}`},
+			`[{"text":"one"},{"text":"two"}]`,
+		},
+		{[]string{`[{"response":{"text":"one"}}]`}, `[{"text":"one"}]`},
+	} {
+		var state any
+		var out []byte
+		for _, body := range append(tc.chunks, "[DONE]", "[DONE]") {
+			frames := sdktranslator.TranslateStream(
+				util.WithAlt(t.Context(), "json"), sdktranslator.FormatGeminiCLI, sdktranslator.FormatGemini,
+				"fixture", nil, nil, []byte(body), &state,
+			)
+			for _, frame := range frames {
+				out = append(out, frame...)
+			}
+		}
+		if string(out) != tc.want {
+			t.Errorf("chunks %q produced %q, want %q", tc.chunks, out, tc.want)
+		}
+	}
+}
 
 func TestGeminiCLISDKPreservesMixedToolResultParts(t *testing.T) {
 	request := []byte((`{"model":"fixture","contents":[{"role":"model","parts":[{"functionCall":{"id":"call-a"` +

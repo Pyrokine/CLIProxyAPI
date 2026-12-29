@@ -105,6 +105,7 @@ func ConvertCodexResponseToClaude(
 	originalRequestRawJSON, requestRawJSON, rawJSON []byte,
 	param *any,
 ) [][]byte {
+	param = translatorcommon.StreamState(param)
 	if *param == nil {
 		*param = &convertCodexResponseToClaudeParams{
 			CommentaryPolicy: translatorcommon.CodexCommentaryFromContext(ctx),

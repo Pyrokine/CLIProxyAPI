@@ -107,6 +107,10 @@ func TestConvertOpenAIRequestToGemini_MidSessionTransientSystemInstructionPreser
 	contentsWith := gjson.GetBytes(outWith, "contents").Array()
 	contentsWithout := gjson.GetBytes(outWithout, "contents").Array()
 
+	if len(contentsWithout) < 3 {
+		t.Fatalf("missing baseline turns: %s", outWithout)
+	}
+
 	// Ensure demoted system instruction is standalone and not merged into adjacent user turn
 	if len(contentsWith) != 4 {
 		t.Fatalf(

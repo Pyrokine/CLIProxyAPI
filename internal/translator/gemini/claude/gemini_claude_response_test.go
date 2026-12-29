@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"slices"
 	"strings"
 	"testing"
 
@@ -465,11 +466,11 @@ func TestConvertGeminiResponseToClaudePreservesSignedToolContinuation(t *testing
 						arguments = append(arguments, event.Get("delta.partial_json").String())
 					}
 				}
-				if len(arguments) != 1 || arguments[0] != `{"query":"status"}` {
+				if !slices.Equal(arguments, []string{`{"query":"status"}`}) {
 					t.Fatalf("continuation arguments = %q; output = %s", arguments, text)
 				}
 				if tc.wantSignature {
-					if len(signatures) != 1 || signatures[0] != tc.signature {
+					if !slices.Equal(signatures, []string{tc.signature}) {
 						t.Fatalf(
 							"continuation signatures = %q, want %q; output = %s",
 							signatures,
@@ -579,8 +580,7 @@ func TestConvertGeminiResponseToClaudePreservesConsecutiveSignatureCarriers(t *t
 						signatures = append(signatures, event.Get("delta.signature").String())
 					}
 				}
-				if starts != 2 || stops != 2 || len(signatures) != 2 || signatures[0] != firstSignature ||
-					signatures[1] != secondSignature {
+				if starts != 2 || stops != 2 || !slices.Equal(signatures, []string{firstSignature, secondSignature}) {
 					t.Errorf(
 						"stream carriers starts=%d stops=%d signatures=%q; output=%s",
 						starts,
@@ -909,8 +909,37 @@ func TestConvertGeminiResponseToClaudeNonStream_UsageWithCachedContentTokenCount
 	}
 }
 
+func geminiClaudeTestStream(model string, chunks ...[]byte) string {
+	request := []byte(`{"model":"` + model + `","messages":[{"role":"user","content":"hi"}]}`)
+	var state any
+	var output strings.Builder
+	for _, chunk := range append(chunks, []byte("[DONE]")) {
+		frames := convertGeminiResponseToClaude(context.Background(), model, request, request, chunk, &state)
+		for _, frame := range frames {
+			output.Write(frame)
+		}
+	}
+	return output.String()
+}
+
+func requireGeminiClaudeMessageOrder(t *testing.T, outputText string) {
+	t.Helper()
+	lastIndex := -1
+	for _, eventName := range []string{
+		"message_start", "content_block_start", "content_block_stop", "message_delta", "message_stop",
+	} {
+		index := strings.Index(outputText, "event: "+eventName+"\n")
+		if index < 0 {
+			t.Fatalf("event %q not found in output:\n%s", eventName, outputText)
+		}
+		if index <= lastIndex {
+			t.Fatalf("event %q is out of order in output:\n%s", eventName, outputText)
+		}
+		lastIndex = index
+	}
+}
+
 func TestConvertGeminiResponseToClaudeStream_PartlessSafetyClosesMessageWithRefusal(t *testing.T) {
-	requestJSON := []byte(`{"model":"claude-opus-5-5","messages":[{"role":"user","content":"hi"}]}`)
 	chunk := []byte(`{
 		"candidates": [{
 			"content": {"role": "model", "parts": []},
@@ -925,33 +954,9 @@ func TestConvertGeminiResponseToClaudeStream_PartlessSafetyClosesMessageWithRefu
 		}
 	}`)
 
-	var param any
-	ctx := context.Background()
-	output := bytes.Join(
-		convertGeminiResponseToClaude(ctx, "claude-opus-5-5", requestJSON, requestJSON, chunk, &param), nil,
-	)
-	output = append(
-		output, bytes.Join(
-			convertGeminiResponseToClaude(
-				ctx, "claude-opus-5-5", requestJSON, requestJSON, []byte("[DONE]"), &param,
-			), nil,
-		)...,
-	)
-	outputText := string(output)
+	outputText := geminiClaudeTestStream("claude-opus-5-5", chunk)
 
-	lastIndex := -1
-	for _, eventName := range []string{
-		"message_start", "content_block_start", "content_block_stop", "message_delta", "message_stop",
-	} {
-		index := strings.Index(outputText, "event: "+eventName+"\n")
-		if index < 0 {
-			t.Fatalf("event %q not found in output:\n%s", eventName, outputText)
-		}
-		if index <= lastIndex {
-			t.Fatalf("event %q is out of order in output:\n%s", eventName, outputText)
-		}
-		lastIndex = index
-	}
+	requireGeminiClaudeMessageOrder(t, outputText)
 
 	var foundDelta bool
 	for line := range strings.SplitSeq(outputText, "\n") {
@@ -975,7 +980,6 @@ func TestConvertGeminiResponseToClaudeStream_PartlessSafetyClosesMessageWithRefu
 }
 
 func TestConvertGeminiResponseToClaudeStream_PartlessMalformedFunctionCallReportsError(t *testing.T) {
-	requestJSON := []byte(`{"model":"claude-opus-5-5","messages":[{"role":"user","content":"hi"}]}`)
 	chunk := []byte(`{
 		"candidates": [{
 			"content": {"role": "model", "parts": []},
@@ -990,19 +994,7 @@ func TestConvertGeminiResponseToClaudeStream_PartlessMalformedFunctionCallReport
 		}
 	}`)
 
-	var param any
-	ctx := context.Background()
-	output := bytes.Join(
-		convertGeminiResponseToClaude(ctx, "claude-opus-5-5", requestJSON, requestJSON, chunk, &param), nil,
-	)
-	output = append(
-		output, bytes.Join(
-			convertGeminiResponseToClaude(
-				ctx, "claude-opus-5-5", requestJSON, requestJSON, []byte("[DONE]"), &param,
-			), nil,
-		)...,
-	)
-	outputText := string(output)
+	outputText := geminiClaudeTestStream("claude-opus-5-5", chunk)
 
 	if !strings.Contains(outputText, `"type":"api_error"`) || strings.Contains(outputText, `"type":"message_stop"`) {
 		t.Fatalf("malformed function call completed as a normal message: %s", outputText)
@@ -1010,7 +1002,6 @@ func TestConvertGeminiResponseToClaudeStream_PartlessMalformedFunctionCallReport
 }
 
 func TestConvertGeminiResponseToClaudeStream_PartlessStopClosesMessageWithEndTurn(t *testing.T) {
-	requestJSON := []byte(`{"model":"claude-opus-5-5","messages":[{"role":"user","content":"hi"}]}`)
 	chunk := []byte(`{
 		"candidates": [{
 			"content": {"role": "model", "parts": [{"text": ""}]},
@@ -1025,33 +1016,9 @@ func TestConvertGeminiResponseToClaudeStream_PartlessStopClosesMessageWithEndTur
 		}
 	}`)
 
-	var param any
-	ctx := context.Background()
-	output := bytes.Join(
-		convertGeminiResponseToClaude(ctx, "claude-opus-5-5", requestJSON, requestJSON, chunk, &param), nil,
-	)
-	output = append(
-		output, bytes.Join(
-			convertGeminiResponseToClaude(
-				ctx, "claude-opus-5-5", requestJSON, requestJSON, []byte("[DONE]"), &param,
-			), nil,
-		)...,
-	)
-	outputText := string(output)
+	outputText := geminiClaudeTestStream("claude-opus-5-5", chunk)
 
-	lastIndex := -1
-	for _, eventName := range []string{
-		"message_start", "content_block_start", "content_block_stop", "message_delta", "message_stop",
-	} {
-		index := strings.Index(outputText, "event: "+eventName+"\n")
-		if index < 0 {
-			t.Fatalf("event %q not found in output:\n%s", eventName, outputText)
-		}
-		if index <= lastIndex {
-			t.Fatalf("event %q is out of order in output:\n%s", eventName, outputText)
-		}
-		lastIndex = index
-	}
+	requireGeminiClaudeMessageOrder(t, outputText)
 
 	var foundDelta bool
 	for line := range strings.SplitSeq(outputText, "\n") {
@@ -1261,7 +1228,6 @@ func TestConvertGeminiResponseToClaudeNonStream_Issue6409_ConsecutiveSignedVisib
 }
 
 func TestConvertGeminiResponseToClaudeStream_Issue6409_SignedVisibleText(t *testing.T) {
-	requestJSON := []byte(`{"model":"gemini-3.5-flash-lite","messages":[{"role":"user","content":"hi"}]}`)
 	//goland:noinspection SpellCheckingInspection
 	chunk := []byte(`{
 		"candidates": [{
@@ -1282,21 +1248,7 @@ func TestConvertGeminiResponseToClaudeStream_Issue6409_SignedVisibleText(t *test
 		"responseId": "resp-s1"
 	}`)
 
-	var param any
-	ctx := context.Background()
-	output := bytes.Join(
-		convertGeminiResponseToClaude(
-			ctx, "gemini-3.5-flash-lite", requestJSON, requestJSON, chunk, &param,
-		), nil,
-	)
-	output = append(
-		output, bytes.Join(
-			convertGeminiResponseToClaude(
-				ctx, "gemini-3.5-flash-lite", requestJSON, requestJSON, []byte("[DONE]"), &param,
-			), nil,
-		)...,
-	)
-	outputText := string(output)
+	outputText := geminiClaudeTestStream("gemini-3.5-flash-lite", chunk)
 
 	if strings.Contains(outputText, `"thinking_delta"`) {
 		t.Fatalf("signed visible text must not emit thinking_delta, got: %s", outputText)
@@ -1337,7 +1289,6 @@ func TestConvertGeminiResponseToClaudeStream_Issue6409_SignedVisibleText(t *test
 }
 
 func TestConvertGeminiResponseToClaudeStream_Issue6409_SplitTrailingSignature(t *testing.T) {
-	requestJSON := []byte(`{"model":"gemini-3.5-flash-lite","messages":[{"role":"user","content":"hi"}]}`)
 	textChunk := []byte(`{
 		"candidates": [{
 			"content": {
@@ -1363,28 +1314,7 @@ func TestConvertGeminiResponseToClaudeStream_Issue6409_SplitTrailingSignature(t 
 		"responseId": "resp-s2"
 	}`)
 
-	var param any
-	ctx := context.Background()
-	output := bytes.Join(
-		convertGeminiResponseToClaude(
-			ctx, "gemini-3.5-flash-lite", requestJSON, requestJSON, textChunk, &param,
-		), nil,
-	)
-	output = append(
-		output, bytes.Join(
-			convertGeminiResponseToClaude(
-				ctx, "gemini-3.5-flash-lite", requestJSON, requestJSON, sigChunk, &param,
-			), nil,
-		)...,
-	)
-	output = append(
-		output, bytes.Join(
-			convertGeminiResponseToClaude(
-				ctx, "gemini-3.5-flash-lite", requestJSON, requestJSON, []byte("[DONE]"), &param,
-			), nil,
-		)...,
-	)
-	outputText := string(output)
+	outputText := geminiClaudeTestStream("gemini-3.5-flash-lite", textChunk, sigChunk)
 
 	if strings.Contains(outputText, `"thinking_delta"`) {
 		t.Fatalf("unexpected thinking_delta in stream: %s", outputText)
@@ -1425,7 +1355,6 @@ func TestConvertGeminiResponseToClaudeStream_Issue6409_SplitTrailingSignature(t 
 }
 
 func TestConvertGeminiResponseToClaudeStream_Issue6409_FunctionCallContinuationSignature(t *testing.T) {
-	requestJSON := []byte(`{"model":"gemini-3.5-flash-lite","messages":[{"role":"user","content":"hi"}]}`)
 	chunk1 := []byte(`{
 		"candidates": [{
 			"content": {
@@ -1451,28 +1380,7 @@ func TestConvertGeminiResponseToClaudeStream_Issue6409_FunctionCallContinuationS
 		"responseId": "resp-fc-cont"
 	}`)
 
-	var param any
-	ctx := context.Background()
-	output := bytes.Join(
-		convertGeminiResponseToClaude(
-			ctx, "gemini-3.5-flash-lite", requestJSON, requestJSON, chunk1, &param,
-		), nil,
-	)
-	output = append(
-		output, bytes.Join(
-			convertGeminiResponseToClaude(
-				ctx, "gemini-3.5-flash-lite", requestJSON, requestJSON, chunk2, &param,
-			), nil,
-		)...,
-	)
-	output = append(
-		output, bytes.Join(
-			convertGeminiResponseToClaude(
-				ctx, "gemini-3.5-flash-lite", requestJSON, requestJSON, []byte("[DONE]"), &param,
-			), nil,
-		)...,
-	)
-	outputText := string(output)
+	outputText := geminiClaudeTestStream("gemini-3.5-flash-lite", chunk1, chunk2)
 
 	if !strings.Contains(outputText, `"type":"input_json_delta"`) {
 		t.Fatalf("expected input_json_delta, got: %s", outputText)
@@ -1485,7 +1393,6 @@ func TestConvertGeminiResponseToClaudeStream_Issue6409_FunctionCallContinuationS
 }
 
 func TestConvertGeminiResponseToClaudeStream_Issue6409_ThinkingFollowedBySignedVisibleText(t *testing.T) {
-	requestJSON := []byte(`{"model":"gemini-3.5-flash-lite","messages":[{"role":"user","content":"hi"}]}`)
 	//goland:noinspection SpellCheckingInspection
 	chunk1 := []byte(`{
 		"candidates": [{
@@ -1512,28 +1419,7 @@ func TestConvertGeminiResponseToClaudeStream_Issue6409_ThinkingFollowedBySignedV
 		"responseId": "resp-mixed-stream"
 	}`)
 
-	var param any
-	ctx := context.Background()
-	output := bytes.Join(
-		convertGeminiResponseToClaude(
-			ctx, "gemini-3.5-flash-lite", requestJSON, requestJSON, chunk1, &param,
-		), nil,
-	)
-	output = append(
-		output, bytes.Join(
-			convertGeminiResponseToClaude(
-				ctx, "gemini-3.5-flash-lite", requestJSON, requestJSON, chunk2, &param,
-			), nil,
-		)...,
-	)
-	output = append(
-		output, bytes.Join(
-			convertGeminiResponseToClaude(
-				ctx, "gemini-3.5-flash-lite", requestJSON, requestJSON, []byte("[DONE]"), &param,
-			), nil,
-		)...,
-	)
-	outputText := string(output)
+	outputText := geminiClaudeTestStream("gemini-3.5-flash-lite", chunk1, chunk2)
 
 	//goland:noinspection SpellCheckingInspection
 	// Block 0: thinking signed with the first encoded test signature

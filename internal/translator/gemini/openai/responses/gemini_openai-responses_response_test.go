@@ -3,6 +3,7 @@ package responses
 import (
 	"context"
 	"encoding/base64"
+	"slices"
 	"strings"
 	"testing"
 
@@ -301,19 +302,25 @@ func TestConvertGeminiResponseToOpenAIResponses_ConsecutiveSignedVisibleTextPres
 		t.Fatalf("completed signatures = %v, want both", seen)
 	}
 
-	request := []byte(`{"model":"gemini-3.6-flash-high","input":[]}`)
-	request, _ = sjson.SetRawBytes(request, "input", []byte(completed.Raw))
+	requireSignedGeminiTextReplay(t, []byte(completed.Raw), signature2)
+}
+
+func requireSignedGeminiTextReplay(t *testing.T, input []byte, secondSignature string) {
+	t.Helper()
+	request, err := sjson.SetRawBytes([]byte(`{"model":"gemini-3.6-flash-high","input":[]}`), "input", input)
+	if err != nil {
+		t.Fatal(err)
+	}
 	translated := ConvertOpenAIResponsesRequestToGemini("gemini-3.6-flash-high", request, false)
-	var visibleParts []gjson.Result
+	var texts, signatures []string
 	for _, part := range gjson.GetBytes(translated, "contents.0.parts").Array() {
-		if !part.Get("thought").Bool() && part.Get("text").String() != "" {
-			visibleParts = append(visibleParts, part)
+		if text := part.Get("text").String(); !part.Get("thought").Bool() && text != "" {
+			texts = append(texts, text)
+			signatures = append(signatures, part.Get("thoughtSignature").String())
 		}
 	}
-	if len(visibleParts) != 2 || visibleParts[0].Get("text").String() != "ab" ||
-		visibleParts[0].Get("thoughtSignature").String() != testResponsesGeminiThoughtSignature ||
-		visibleParts[1].Get("text").String() != "c" ||
-		visibleParts[1].Get("thoughtSignature").String() != signature2 {
+	if !slices.Equal(texts, []string{"ab", "c"}) ||
+		!slices.Equal(signatures, []string{testResponsesGeminiThoughtSignature, secondSignature}) {
 		t.Fatalf("signed visible text did not round-trip by segment: %s", translated)
 	}
 }
@@ -350,20 +357,7 @@ func TestConvertGeminiResponseToOpenAIResponsesNonStream_ConsecutiveSignedVisibl
 	outputWithoutIDs := []byte(output.Raw)
 	outputWithoutIDs, _ = sjson.DeleteBytes(outputWithoutIDs, "0.id")
 	outputWithoutIDs, _ = sjson.DeleteBytes(outputWithoutIDs, "2.id")
-	request := []byte(`{"model":"gemini-3.6-flash-high","input":[]}`)
-	request, _ = sjson.SetRawBytes(request, "input", outputWithoutIDs)
-	translated := ConvertOpenAIResponsesRequestToGemini("gemini-3.6-flash-high", request, false)
-	var visibleParts []gjson.Result
-	for _, part := range gjson.GetBytes(translated, "contents.0.parts").Array() {
-		if !part.Get("thought").Bool() && part.Get("text").String() != "" {
-			visibleParts = append(visibleParts, part)
-		}
-	}
-	if len(visibleParts) != 2 ||
-		visibleParts[0].Get("thoughtSignature").String() != testResponsesGeminiThoughtSignature ||
-		visibleParts[1].Get("thoughtSignature").String() != signature2 {
-		t.Fatalf("non-stream signatures did not round-trip after client stripped reasoning IDs: %s", translated)
-	}
+	requireSignedGeminiTextReplay(t, outputWithoutIDs, signature2)
 }
 
 func TestConvertGeminiResponseToOpenAIResponses_SignedVisibleThenUnsignedPreservesBoundary(t *testing.T) {
@@ -750,8 +744,7 @@ func TestConvertGeminiResponseToOpenAIResponses_FunctionAndTrailingSignaturesRou
 			}
 		}
 	}
-	if len(signatures) != 2 || signatures[0] != testResponsesGeminiThoughtSignature ||
-		signatures[1] != signature2 {
+	if !slices.Equal(signatures, []string{testResponsesGeminiThoughtSignature, signature2}) {
 		t.Fatalf(
 			"function/trailing signatures = %v; completed=%s translated=%s",
 			signatures,
@@ -997,7 +990,7 @@ func TestConvertGeminiResponseToOpenAIResponses_LeadingEmptyAndSignedTextRoundTr
 			}
 		}
 	}
-	if len(signatures) != 2 || signatures[0] != testResponsesGeminiThoughtSignature ||
+	if !slices.Equal(signatures, []string{testResponsesGeminiThoughtSignature, signature2}) ||
 		visibleSignature != signature2 {
 		t.Fatalf(
 			"leading empty/signed text signatures=%v visible=%q translated=%s", signatures, visibleSignature,
@@ -1048,8 +1041,7 @@ func TestConvertGeminiResponseToOpenAIResponses_SignedTextAndTrailingSignatureRo
 			signatures = append(signatures, signature)
 		}
 	}
-	if len(signatures) != 2 || signatures[0] != testResponsesGeminiThoughtSignature ||
-		signatures[1] != signature2 {
+	if !slices.Equal(signatures, []string{testResponsesGeminiThoughtSignature, signature2}) {
 		t.Fatalf("signed text/trailing signatures = %v; translated=%s", signatures, translated)
 	}
 }

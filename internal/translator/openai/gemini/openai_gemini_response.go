@@ -1,10 +1,3 @@
-// Package gemini provides response translation functionality for OpenAI to Gemini API.
-// This package handles the conversion of OpenAI Chat Completions API responses into Gemini API-compatible
-// JSON format, transforming streaming events and non-streaming responses into the format
-// expected by Gemini API clients. It supports both streaming and non-streaming modes,
-// handling text content, tool calls, and usage metadata appropriately.
-//
-//goland:noinspection GrazieInspection
 package gemini
 
 import (
@@ -46,6 +39,7 @@ type toolCallAccumulator struct {
 // Returns:
 //   - [][]byte: A slice of Gemini-compatible JSON responses.
 func ConvertOpenAIResponseToGemini(_ context.Context, _ string, _, _, rawJSON []byte, param *any) [][]byte {
+	param = translatorcommon.StreamState(param)
 	if *param == nil {
 		*param = &convertOpenAIResponseToGeminiParams{toolCalls: make(map[int]map[int]*toolCallAccumulator)}
 	}

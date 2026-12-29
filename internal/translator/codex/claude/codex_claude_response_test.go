@@ -2,6 +2,7 @@ package claude
 
 import (
 	"context"
+	"slices"
 	"strings"
 	"testing"
 
@@ -874,7 +875,7 @@ func TestConvertCodexResponseToClaudeAggregatesReasoningSummaryParts(t *testing.
 	if got := thinking.String(); got != "first\n\nsecond" {
 		t.Fatalf("thinking = %q, want multipart summary", got)
 	}
-	if len(signatures) != 1 || signatures[0] != finalSignature {
+	if !slices.Equal(signatures, []string{finalSignature}) {
 		t.Fatalf("signatures = %v, want final signature only", signatures)
 	}
 	if strings.Contains(
@@ -995,7 +996,7 @@ func TestConvertCodexResponseToClaudeEmitsSignatureOnlyReasoning(t *testing.T) {
 	if thinkingDeltaCount != 0 {
 		t.Fatalf("thinking delta count = %d, want 0", thinkingDeltaCount)
 	}
-	if len(signatures) != 1 || signatures[0] != "final-signature" {
+	if !slices.Equal(signatures, []string{"final-signature"}) {
 		t.Fatalf("signatures = %v, want final-signature", signatures)
 	}
 }

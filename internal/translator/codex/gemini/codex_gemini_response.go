@@ -1,9 +1,3 @@
-// Package gemini provides response translation functionality for Codex to Gemini API compatibility.
-// This package handles the conversion of Codex API responses into Gemini-compatible
-// JSON format, transforming streaming events and non-streaming responses into the format
-// expected by Gemini API clients.
-//
-//goland:noinspection GrazieInspection
 package gemini
 
 import (
@@ -52,6 +46,7 @@ func ConvertCodexResponseToGemini(
 	originalRequestRawJSON, _, rawJSON []byte,
 	param *any,
 ) [][]byte {
+	param = translatorcommon.StreamState(param)
 	if *param == nil {
 		*param = &convertCodexResponseToGeminiParams{
 			Model:              modelName,

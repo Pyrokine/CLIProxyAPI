@@ -110,6 +110,7 @@ func convertClaudeResponseToOpenAI(
 	originalRequestRawJSON, requestRawJSON, rawJSON []byte,
 	param *any,
 ) [][]byte {
+	param = translatorcommon.StreamState(param)
 	if *param == nil {
 		if !gjson.ValidBytes(originalRequestRawJSON) {
 			originalRequestRawJSON = requestRawJSON

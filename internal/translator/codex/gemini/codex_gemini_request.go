@@ -1,10 +1,5 @@
-// Package gemini provides request translation functionality for Codex to Gemini API compatibility.
-// It handles parsing and transforming Codex API requests into Gemini API format,
-// extracting model information, system instructions, message contents, and tool declarations.
-// The package performs JSON data transformation to ensure compatibility
-// between Codex API format and Gemini API's expected format.
-//
-//goland:noinspection GrazieInspection
+// Package gemini maps Gemini instructions, messages and tools to Codex requests.
+// It translates both streamed events and complete Codex responses back to Gemini.
 package gemini
 
 import (

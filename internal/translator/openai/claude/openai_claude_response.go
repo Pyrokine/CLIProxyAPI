@@ -97,6 +97,7 @@ func convertOpenAIResponseToClaude(
 	originalRequestRawJSON, requestRawJSON, rawJSON []byte,
 	param *any,
 ) [][]byte {
+	param = translatorcommon.StreamState(param)
 	if *param == nil {
 		*param = &convertOpenAIResponseToAnthropicParams{
 			MessageID:                   "",

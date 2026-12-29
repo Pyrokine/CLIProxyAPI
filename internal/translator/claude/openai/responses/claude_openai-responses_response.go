@@ -681,9 +681,7 @@ func convertClaudeResponseToOpenAIResponses(
 	originalRequestRawJSON, requestRawJSON, rawJSON []byte,
 	param *any,
 ) [][]byte {
-	if param == nil {
-		param = new(any)
-	}
+	param = translatorcommon.StreamState(param)
 	if *param == nil {
 		var identity *translatorcommon.ResponsesToolIdentity
 		var names map[string]string

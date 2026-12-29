@@ -63,6 +63,7 @@ func convertGeminiResponseToOpenAI(
 	param *any,
 ) [][]byte {
 	// Initialize parameters if nil.
+	param = translatorcommon.StreamState(param)
 	if *param == nil {
 		*param = &convertGeminiResponseToOpenAIChatParams{
 			UnixTimestamp:        0,

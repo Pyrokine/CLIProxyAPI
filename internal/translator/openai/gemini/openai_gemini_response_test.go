@@ -8,6 +8,16 @@ import (
 	"github.com/tidwall/gjson"
 )
 
+func TestOpenAIGeminiStreamOptionalState(t *testing.T) {
+	chunk := []byte(`data: {"choices":[{"index":0,"delta":{"content":"sample"}}]}`)
+	out := sdktranslator.TranslateStream(
+		t.Context(), sdktranslator.FormatOpenAI, sdktranslator.FormatGemini, "test-model", nil, nil, chunk, nil,
+	)
+	if len(out) != 1 || gjson.GetBytes(out[0], "candidates.0.content.parts.0.text").String() != "sample" {
+		t.Fatalf("unexpected single chunk without state: %q", out)
+	}
+}
+
 func TestRegisteredOpenAIGeminiPreservesSameFrameTextToolsAndFinish(t *testing.T) {
 	var state any
 	chunk := func(input string) [][]byte {

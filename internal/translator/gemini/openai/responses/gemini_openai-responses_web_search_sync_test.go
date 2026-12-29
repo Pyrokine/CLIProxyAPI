@@ -2,6 +2,7 @@ package responses
 
 import (
 	"context"
+	"slices"
 	"testing"
 
 	"github.com/tidwall/gjson"
@@ -260,7 +261,7 @@ func TestResponsesSyncStreamCitationAcrossMessages(t *testing.T) {
 			completed = event.data.Get("response")
 		}
 	}
-	if len(citedMessages) != 2 || citedMessages[0] != 1 || citedMessages[1] != 3 ||
+	if !slices.Equal(citedMessages, []int64{1, 3}) ||
 		completed.Get("output.1.content.0.annotations.0.url").String() != "https://example.com/two" ||
 		completed.Get("output.3.content.0.annotations.0.url").String() != "https://example.com/two" {
 		t.Fatalf("citation span not split at message boundary: %+v", events)
@@ -290,7 +291,7 @@ func TestResponsesSyncStreamInterleavedFunctionWithoutGrounding(t *testing.T) {
 			t.Fatal("no grounding metadata was returned, search must not be claimed")
 		}
 	}
-	if len(deltas) != 2 || deltas[0] != "first" || deltas[1] != "second" ||
+	if !slices.Equal(deltas, []string{"first", "second"}) ||
 		completed.Get("output.0.content.0.text").String() != "first" ||
 		completed.Get("output.1.type").String() != "function_call" ||
 		completed.Get("output.2.content.0.text").String() != "second" {

@@ -65,6 +65,7 @@ func convertAntigravityResponseToOpenAI(
 	param *any,
 ) [][]byte {
 	rawJSON = bytes.TrimSpace(bytes.TrimPrefix(bytes.TrimSpace(rawJSON), []byte("data:")))
+	param = translatorcommon.StreamState(param)
 	if *param == nil {
 		*param = &convertCliResponseToOpenAIChatParams{
 			UnixTimestamp:    0,

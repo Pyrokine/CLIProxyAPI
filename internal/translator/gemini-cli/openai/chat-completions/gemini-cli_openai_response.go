@@ -48,6 +48,7 @@ var functionCallIDCounter atomic.Uint64
 //   - [][]byte: A slice of OpenAI-compatible JSON responses
 func convertCliResponseToOpenAI(_ context.Context, _ string, _, _, rawJSON []byte, param *any) [][]byte {
 	rawJSON = translatorcommon.SSEFramePayload(rawJSON)
+	param = translatorcommon.StreamState(param)
 	if *param == nil {
 		*param = &convertCliResponseToOpenAIChatParams{
 			UnixTimestamp: 0,

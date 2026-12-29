@@ -60,6 +60,14 @@ func EchoRequestFields(dest []byte, req gjson.Result, prefix string) []byte {
 	return dest
 }
 
+// StreamState keeps the caller's state across chunks or gives a single call its own storage.
+func StreamState(param *any) *any {
+	if param == nil {
+		return new(any)
+	}
+	return param
+}
+
 // ClaudeBlockState tracks the state machine for streaming Claude-format
 // content blocks (thinking / text). Callers should persist this across chunks.
 type ClaudeBlockState struct {

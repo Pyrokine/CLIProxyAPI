@@ -487,6 +487,7 @@ func ConvertGeminiResponseToOpenAIResponses(
 	param *any,
 ) [][]byte {
 	reqJSON := pickRequestJSON(originalRequestRawJSON, requestRawJSON)
+	param = translatorcommon.StreamState(param)
 	if *param == nil {
 		*param = &geminiToResponsesState{
 			FuncDone:                make(map[int]bool),

@@ -98,6 +98,7 @@ func ConvertCodexResponseToOpenAI(
 	originalRequestRawJSON, _, rawJSON []byte,
 	param *any,
 ) [][]byte {
+	param = translatorcommon.StreamState(param)
 	if *param == nil {
 		*param = &convertCliToOpenAIParams{
 			Model:             modelName,

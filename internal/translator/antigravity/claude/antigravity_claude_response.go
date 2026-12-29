@@ -154,6 +154,7 @@ func convertAntigravityResponseToClaude(
 	param *any,
 ) [][]byte {
 	rawJSON = bytes.TrimSpace(bytes.TrimPrefix(bytes.TrimSpace(rawJSON), []byte("data:")))
+	param = translatorcommon.StreamState(param)
 	if *param == nil {
 		tools, nameMap := antigravityClaudeToolProjections(originalRequestRawJSON, requestRawJSON)
 		*param = &params{Tools: tools, ToolNameMap: nameMap}

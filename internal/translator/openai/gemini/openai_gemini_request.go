@@ -1,10 +1,5 @@
-// Package gemini provides request translation functionality for Gemini to OpenAI API.
-// It handles parsing and transforming Gemini API requests into OpenAI Chat Completions API format,
-// extracting model information, generation config, message contents, and tool declarations.
-// The package performs JSON data transformation to ensure compatibility
-// between Gemini API format and OpenAI API's expected format.
-//
-//goland:noinspection GrazieInspection
+// Package gemini maps Gemini messages, settings and tools to OpenAI Chat Completions.
+// It converts text, tool calls and usage in streamed or complete responses back to Gemini.
 package gemini
 
 import (

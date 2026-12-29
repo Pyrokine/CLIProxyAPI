@@ -158,6 +158,7 @@ func convertGeminiResponseToClaude(
 	originalRequestRawJSON, requestRawJSON, rawJSON []byte,
 	param *any,
 ) [][]byte {
+	param = translatorcommon.StreamState(param)
 	if *param == nil {
 		*param = &params{
 			IsGlAPIKey:       false,
