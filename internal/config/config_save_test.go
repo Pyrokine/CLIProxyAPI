@@ -1,6 +1,8 @@
 package config
 
 import (
+	"crypto/sha256"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -115,7 +117,8 @@ func TestSaveConfigPreserveCommentsReplacesFileAtomically(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err = SaveConfigPreserveComments(configPath, &Config{Host: "127.0.0.1", Port: 9090}); err != nil {
+	digest, err := SaveConfigPreserveCommentsWithDigest(configPath, &Config{Host: "127.0.0.1", Port: 9090})
+	if err != nil {
 		t.Fatal(err)
 	}
 	after, err := os.Stat(configPath)
@@ -134,6 +137,9 @@ func TestSaveConfigPreserveCommentsReplacesFileAtomically(t *testing.T) {
 	}
 	if !strings.Contains(string(written), "port: 9090") {
 		t.Fatalf("config missing updated port:\n%s", written)
+	}
+	if digest != fmt.Sprintf("%x", sha256.Sum256(written)) {
+		t.Fatal("saved digest does not match the published configuration")
 	}
 }
 
@@ -327,8 +333,9 @@ func TestSaveConfigPreserveCommentsFailureKeepsOriginal(t *testing.T) {
 		}
 	}()
 
-	if err := SaveConfigPreserveComments(configPath, &Config{Host: "127.0.0.1", Port: 9090}); err == nil {
-		t.Fatal("SaveConfigPreserveComments succeeded in a non-writable directory")
+	digest, err := SaveConfigPreserveCommentsWithDigest(configPath, &Config{Host: "127.0.0.1", Port: 9090})
+	if err == nil || digest != "" {
+		t.Fatalf("save in a read-only directory returned digest=%q, error=%v", digest, err)
 	}
 	written, err := os.ReadFile(configPath)
 	if err != nil {

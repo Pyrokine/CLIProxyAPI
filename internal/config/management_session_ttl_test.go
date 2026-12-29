@@ -50,8 +50,11 @@ func TestManagementSessionTTLYAML(t *testing.T) {
 					}
 					return
 				}
-				if err != nil || cfg.ManagementSessionTTL() != tc.want {
-					t.Fatalf("session TTL = %s, want %s, error = %v", cfg.ManagementSessionTTL(), tc.want, err)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got := cfg.ManagementSessionTTL(); got != tc.want {
+					t.Fatalf("session TTL = %s, want %s", got, tc.want)
 				}
 			},
 		)

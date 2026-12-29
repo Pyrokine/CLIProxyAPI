@@ -81,52 +81,11 @@ oauth-model-alias:
 		t.Fatalf("LoadConfig() after save error = %v", err)
 	}
 
-	models := []struct {
-		name             string
-		displayName      string
-		maxContextLength int
-	}{
-		{
-			name: "gemini", displayName: reloaded.GeminiKey[0].Models[0].DisplayName,
-			maxContextLength: reloaded.GeminiKey[0].Models[0].MaxContextLength,
-		},
-		{
-			name: "interactions", displayName: reloaded.InteractionsKey[0].Models[0].DisplayName,
-			maxContextLength: reloaded.InteractionsKey[0].Models[0].MaxContextLength,
-		},
-		{
-			name: "claude", displayName: reloaded.ClaudeKey[0].Models[0].DisplayName,
-			maxContextLength: reloaded.ClaudeKey[0].Models[0].MaxContextLength,
-		},
-		{
-			name: "codex", displayName: reloaded.CodexKey[0].Models[0].DisplayName,
-			maxContextLength: reloaded.CodexKey[0].Models[0].MaxContextLength,
-		},
-		{name: "vertex", displayName: reloaded.VertexCompatAPIKey[0].Models[0].DisplayName},
-		{
-			name: "openai compatibility", displayName: reloaded.OpenAICompatibility[0].Models[0].DisplayName,
-			maxContextLength: reloaded.OpenAICompatibility[0].Models[0].MaxContextLength,
-		},
-	}
-	for _, model := range models {
-		if model.displayName == "" {
-			t.Errorf("%s display name is empty", model.name)
-		}
-		if model.name != "vertex" && model.maxContextLength != 262144 {
-			t.Errorf("%s max context length = %d", model.name, model.maxContextLength)
-		}
-	}
-	if !reloaded.OpenAICompatibility[0].SupportPromptCacheKey {
-		t.Fatal("support-prompt-cache-key was not preserved")
-	}
+	checkC05ModelFields(t, reloaded)
 	thinking := reloaded.GeminiKey[0].Models[0].Thinking
 	if thinking == nil || len(thinking.Levels) != 3 || thinking.Levels[0] != "high" ||
 		!thinking.ZeroAllowed || !thinking.DynamicAllowed {
 		t.Fatalf("thinking support round trip = %+v", thinking)
-	}
-	aliases := reloaded.OAuthModelAlias["codex"]
-	if len(aliases) != 1 || aliases[0].DisplayName != "OAuth GPT" {
-		t.Fatalf("OAuth aliases round trip = %+v", aliases)
 	}
 }
 
@@ -193,6 +152,11 @@ func TestC05ConfigurationContractSanitizerPreservesFields(t *testing.T) {
 	cfg.SanitizeOpenAICompatibility()
 	cfg.SanitizeOAuthModelAlias()
 
+	checkC05ModelFields(t, cfg)
+}
+
+func checkC05ModelFields(t *testing.T, cfg *Config) {
+	t.Helper()
 	models := []struct {
 		name             string
 		displayName      string
@@ -222,17 +186,17 @@ func TestC05ConfigurationContractSanitizerPreservesFields(t *testing.T) {
 	}
 	for _, model := range models {
 		if model.displayName == "" {
-			t.Errorf("sanitized %s display name is empty", model.name)
+			t.Errorf("%s display name is empty", model.name)
 		}
 		if model.name != "vertex" && model.maxContextLength != 262144 {
-			t.Errorf("sanitized %s max context length = %d", model.name, model.maxContextLength)
+			t.Errorf("%s max context length = %d", model.name, model.maxContextLength)
 		}
 	}
 	if !cfg.OpenAICompatibility[0].SupportPromptCacheKey {
-		t.Fatal("sanitizer dropped support-prompt-cache-key")
+		t.Fatal("support-prompt-cache-key was not preserved")
 	}
-	alias := cfg.OAuthModelAlias["codex"][0]
-	if alias.DisplayName != "OAuth GPT" {
-		t.Fatalf("OAuth display name = %q, want OAuth GPT", alias.DisplayName)
+	aliases := cfg.OAuthModelAlias["codex"]
+	if len(aliases) != 1 || aliases[0].DisplayName != "OAuth GPT" {
+		t.Fatalf("OAuth aliases = %+v, want one OAuth GPT alias", aliases)
 	}
 }

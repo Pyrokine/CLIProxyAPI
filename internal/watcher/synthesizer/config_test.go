@@ -356,30 +356,29 @@ func TestConfigSynthesizer_ClaudeKeys_ToolSearchReloadPreservesIdentity(t *testi
 	}
 }
 
-func TestConfigSynthesizer_ClaudeKeys_SkipsEmptyAndHeaders(t *testing.T) {
-	synth := NewConfigSynthesizer()
-	ctx := &SynthesisContext{
-		Config: &config.Config{
-			ClaudeKey: []config.ClaudeKey{
-				{APIKey: ""},    // empty, should be skipped
-				{APIKey: "   "}, // whitespace, should be skipped
-				{APIKey: "valid-key", Headers: map[string]string{"X-Custom": "value"}},
-			},
-		},
-		Now:         time.Now(),
-		IDGenerator: NewStableIDGenerator(),
-	}
-
-	auths, err := synth.Synthesize(ctx)
+func assertSingleKeyWithHeader(t *testing.T, cfg *config.Config) {
+	t.Helper()
+	ctx := &SynthesisContext{Config: cfg, Now: time.Now(), IDGenerator: NewStableIDGenerator()}
+	auths, err := NewConfigSynthesizer().Synthesize(ctx)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if len(auths) != 1 {
-		t.Fatalf("expected 1 auth (empty keys skipped), got %d", len(auths))
+	if len(auths) != 1 || auths[0] == nil {
+		t.Fatalf("expected 1 non-nil auth (empty keys skipped), got %#v", auths)
 	}
 	if auths[0].Attributes["header:X-Custom"] != "value" {
 		t.Errorf("expected header:X-Custom=value, got %s", auths[0].Attributes["header:X-Custom"])
 	}
+}
+
+func TestConfigSynthesizer_ClaudeKeys_SkipsEmptyAndHeaders(t *testing.T) {
+	assertSingleKeyWithHeader(t, &config.Config{
+		ClaudeKey: []config.ClaudeKey{
+			{APIKey: ""},    // empty, should be skipped
+			{APIKey: "   "}, // whitespace, should be skipped
+			{APIKey: "valid-key", Headers: map[string]string{"X-Custom": "value"}},
+		},
+	})
 }
 
 func TestCredentialExecutionOptionsReachRuntime(t *testing.T) {
@@ -584,29 +583,13 @@ func TestConfigSynthesizer_CodexKeys_PreservesSourceConfigIndex(t *testing.T) {
 }
 
 func TestConfigSynthesizer_CodexKeys_SkipsEmptyAndHeaders(t *testing.T) {
-	synth := NewConfigSynthesizer()
-	ctx := &SynthesisContext{
-		Config: &config.Config{
-			CodexKey: []config.CodexKey{
-				{APIKey: ""},   // empty, should be skipped
-				{APIKey: "  "}, // whitespace, should be skipped
-				{APIKey: "valid-key", Headers: map[string]string{"X-Custom": "value"}},
-			},
+	assertSingleKeyWithHeader(t, &config.Config{
+		CodexKey: []config.CodexKey{
+			{APIKey: ""},   // empty, should be skipped
+			{APIKey: "  "}, // whitespace, should be skipped
+			{APIKey: "valid-key", Headers: map[string]string{"X-Custom": "value"}},
 		},
-		Now:         time.Now(),
-		IDGenerator: NewStableIDGenerator(),
-	}
-
-	auths, err := synth.Synthesize(ctx)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if len(auths) != 1 {
-		t.Fatalf("expected 1 auth (empty keys skipped), got %d", len(auths))
-	}
-	if auths[0].Attributes["header:X-Custom"] != "value" {
-		t.Errorf("expected header:X-Custom=value, got %s", auths[0].Attributes["header:X-Custom"])
-	}
+	})
 }
 
 func TestConfigSynthesizer_CodexKeys_RejectsRestrictedHeaders(t *testing.T) {

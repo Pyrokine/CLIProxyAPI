@@ -552,80 +552,76 @@ func patchStructEntry[T any](
 
 // --- Resource descriptors ---
 
-var geminiKeyResource = structListResource[config.GeminiKey]{
-	configKey:                "gemini-api-key",
-	getList:                  func(cfg *config.Config) []config.GeminiKey { return cfg.GeminiKey },
-	setList:                  func(cfg *config.Config, list []config.GeminiKey) { cfg.GeminiKey = list },
-	sanitize:                 func(cfg *config.Config) { cfg.SanitizeGeminiKeys() },
-	validate:                 validateGeminiKey,
-	matchKey:                 func(e *config.GeminiKey) string { return e.APIKey },
-	secondaryMatchKey:        func(e *config.GeminiKey) string { return e.BaseURL },
-	matchQueryParam:          "api-key",
-	secondaryMatchQueryParam: "base-url",
-	stableMatchBodyField:     "auth-index",
-	stableMatchIndex: func(h *Handler, cfg *config.Config, value string) int {
-		views := h.buildConfigAuthIndexViews(cfg)
-		return slices.Index(views.gemini, value)
-	},
-	postEntryEqual:        geminiKeyRouteEqual,
-	rejectPatchDuplicates: true,
-	trimMatch:             true,
-	trimSecondaryMatch:    true,
-	strictDelete:          true,
+func apiKeyResource[T interface {
+	GetAPIKey() string
+	GetBaseURL() string
+}](r structListResource[T], indexes func(configAuthIndexViews) []string) structListResource[T] {
+	r.matchKey = func(entry *T) string { return (*entry).GetAPIKey() }
+	r.secondaryMatchKey = func(entry *T) string { return (*entry).GetBaseURL() }
+	r.matchQueryParam = "api-key"
+	r.secondaryMatchQueryParam = "base-url"
+	r.stableMatchBodyField = "auth-index"
+	r.stableMatchIndex = func(h *Handler, cfg *config.Config, value string) int {
+		return slices.Index(indexes(h.buildConfigAuthIndexViews(cfg)), value)
+	}
+	r.trimSecondaryMatch = true
+	return r
 }
 
-var interactionsKeyResource = structListResource[config.GeminiKey]{
-	configKey:                "interactions-api-key",
-	getList:                  func(cfg *config.Config) []config.GeminiKey { return cfg.InteractionsKey },
-	setList:                  func(cfg *config.Config, list []config.GeminiKey) { cfg.InteractionsKey = list },
-	sanitize:                 func(cfg *config.Config) { cfg.SanitizeInteractionsKeys() },
-	validate:                 validateGeminiKey,
-	matchKey:                 func(e *config.GeminiKey) string { return e.APIKey },
-	secondaryMatchKey:        func(e *config.GeminiKey) string { return e.BaseURL },
-	matchQueryParam:          "api-key",
-	secondaryMatchQueryParam: "base-url",
-	stableMatchBodyField:     "auth-index",
-	stableMatchIndex: func(h *Handler, cfg *config.Config, value string) int {
-		views := h.buildConfigAuthIndexViews(cfg)
-		return slices.Index(views.interactions, value)
-	},
-	postEntryEqual:        geminiKeyRouteEqual,
-	rejectPatchDuplicates: true,
-	trimMatch:             true,
-	trimSecondaryMatch:    true,
-	strictDelete:          true,
-}
+var geminiKeyResource = apiKeyResource(
+	structListResource[config.GeminiKey]{
+		configKey:             "gemini-api-key",
+		getList:               func(cfg *config.Config) []config.GeminiKey { return cfg.GeminiKey },
+		setList:               func(cfg *config.Config, list []config.GeminiKey) { cfg.GeminiKey = list },
+		sanitize:              (*config.Config).SanitizeGeminiKeys,
+		validate:              validateGeminiKey,
+		postEntryEqual:        geminiKeyRouteEqual,
+		rejectPatchDuplicates: true,
+		trimMatch:             true,
+		strictDelete:          true,
+	}, func(views configAuthIndexViews) []string { return views.gemini },
+)
 
-var claudeKeyResource = structListResource[config.ClaudeKey]{
-	configKey:                "claude-api-key",
-	getList:                  func(cfg *config.Config) []config.ClaudeKey { return cfg.ClaudeKey },
-	setList:                  func(cfg *config.Config, list []config.ClaudeKey) { cfg.ClaudeKey = list },
-	sanitize:                 func(cfg *config.Config) { cfg.SanitizeClaudeKeys() },
-	normalize:                normalizeClaudeKey,
-	validate:                 validateClaudeKey,
-	matchKey:                 func(e *config.ClaudeKey) string { return e.APIKey },
-	secondaryMatchKey:        func(e *config.ClaudeKey) string { return e.BaseURL },
-	matchQueryParam:          "api-key",
-	secondaryMatchQueryParam: "base-url",
-	stableMatchBodyField:     "auth-index",
-	stableMatchIndex: func(h *Handler, cfg *config.Config, value string) int {
-		views := h.buildConfigAuthIndexViews(cfg)
-		return slices.Index(views.claude, value)
-	},
-	postEntryEqual:     claudeKeyRouteEqual,
-	reconcilePut:       preserveClaudeCloakMode,
-	reconcilePatch:     reconcileClaudeCloakPatch,
-	trimSecondaryMatch: true,
+var interactionsKeyResource = apiKeyResource(
+	structListResource[config.GeminiKey]{
+		configKey:             "interactions-api-key",
+		getList:               func(cfg *config.Config) []config.GeminiKey { return cfg.InteractionsKey },
+		setList:               func(cfg *config.Config, list []config.GeminiKey) { cfg.InteractionsKey = list },
+		sanitize:              (*config.Config).SanitizeInteractionsKeys,
+		validate:              validateGeminiKey,
+		postEntryEqual:        geminiKeyRouteEqual,
+		rejectPatchDuplicates: true,
+		trimMatch:             true,
+		strictDelete:          true,
+	}, func(views configAuthIndexViews) []string { return views.interactions },
+)
+
+var claudeKeyResource = apiKeyResource(
+	structListResource[config.ClaudeKey]{
+		configKey:      "claude-api-key",
+		getList:        func(cfg *config.Config) []config.ClaudeKey { return cfg.ClaudeKey },
+		setList:        func(cfg *config.Config, list []config.ClaudeKey) { cfg.ClaudeKey = list },
+		sanitize:       (*config.Config).SanitizeClaudeKeys,
+		normalize:      normalizeClaudeKey,
+		validate:       validateClaudeKey,
+		postEntryEqual: claudeKeyRouteEqual,
+		reconcilePut:   preserveClaudeCloakMode,
+		reconcilePatch: reconcileClaudeCloakPatch,
+	}, func(views configAuthIndexViews) []string { return views.claude },
+)
+
+func sameClaudeCloakRoute(entry, previous *config.ClaudeKey) bool {
+	return strings.TrimSpace(entry.APIKey) == strings.TrimSpace(previous.APIKey) &&
+		strings.TrimSpace(entry.BaseURL) == strings.TrimSpace(previous.BaseURL) &&
+		strings.TrimSpace(entry.Prefix) == strings.TrimSpace(previous.Prefix) &&
+		strings.TrimSpace(entry.ProxyURL) == strings.TrimSpace(previous.ProxyURL)
 }
 
 func reconcileClaudeCloakPatch(entry, previous *config.ClaudeKey, raw json.RawMessage) error {
 	if entry == nil || previous == nil || entry.Cloak == nil {
 		return nil
 	}
-	if strings.TrimSpace(entry.APIKey) == strings.TrimSpace(previous.APIKey) &&
-		strings.TrimSpace(entry.BaseURL) == strings.TrimSpace(previous.BaseURL) &&
-		strings.TrimSpace(entry.Prefix) == strings.TrimSpace(previous.Prefix) &&
-		strings.TrimSpace(entry.ProxyURL) == strings.TrimSpace(previous.ProxyURL) {
+	if sameClaudeCloakRoute(entry, previous) {
 		return nil
 	}
 	var patch struct {
@@ -658,10 +654,7 @@ func preserveClaudeCloakMode(entry *config.ClaudeKey, existing []config.ClaudeKe
 	var previous *config.ClaudeKey
 	for i := range existing {
 		candidate := &existing[i]
-		if strings.TrimSpace(candidate.APIKey) != strings.TrimSpace(entry.APIKey) ||
-			strings.TrimSpace(candidate.BaseURL) != strings.TrimSpace(entry.BaseURL) ||
-			strings.TrimSpace(candidate.Prefix) != strings.TrimSpace(entry.Prefix) ||
-			strings.TrimSpace(candidate.ProxyURL) != strings.TrimSpace(entry.ProxyURL) {
+		if !sameClaudeCloakRoute(entry, candidate) {
 			continue
 		}
 		if previous != nil {
@@ -699,92 +692,60 @@ var openAICompatResource = structListResource[config.OpenAICompatibility]{
 	prepareGet:               normalizedOpenAICompatibilityEntries,
 }
 
-var vertexCompatKeyResource = structListResource[config.VertexCompatKey]{
-	configKey:                "vertex-api-key",
-	getList:                  func(cfg *config.Config) []config.VertexCompatKey { return cfg.VertexCompatAPIKey },
-	setList:                  func(cfg *config.Config, list []config.VertexCompatKey) { cfg.VertexCompatAPIKey = list },
-	sanitize:                 func(cfg *config.Config) { cfg.SanitizeVertexCompatKeys() },
-	normalize:                normalizeVertexCompatKey,
-	validate:                 validateVertexCompatKey,
-	matchKey:                 func(e *config.VertexCompatKey) string { return e.APIKey },
-	secondaryMatchKey:        func(e *config.VertexCompatKey) string { return e.BaseURL },
-	matchQueryParam:          "api-key",
-	secondaryMatchQueryParam: "base-url",
-	stableMatchBodyField:     "auth-index",
-	stableMatchIndex: func(h *Handler, cfg *config.Config, value string) int {
-		views := h.buildConfigAuthIndexViews(cfg)
-		return slices.Index(views.vertex, value)
-	},
-	postMatchSecondary: true,
-	postEntryEqual: func(left, right *config.VertexCompatKey) bool {
-		return left.DedupKey() == right.DedupKey()
-	},
-	rejectPatchDuplicates: true,
-	trimMatch:             true,
-	trimSecondaryMatch:    true,
-}
+var vertexCompatKeyResource = apiKeyResource(
+	structListResource[config.VertexCompatKey]{
+		configKey:          "vertex-api-key",
+		getList:            func(cfg *config.Config) []config.VertexCompatKey { return cfg.VertexCompatAPIKey },
+		setList:            func(cfg *config.Config, list []config.VertexCompatKey) { cfg.VertexCompatAPIKey = list },
+		sanitize:           (*config.Config).SanitizeVertexCompatKeys,
+		normalize:          normalizeVertexCompatKey,
+		validate:           validateVertexCompatKey,
+		postMatchSecondary: true,
+		postEntryEqual: func(left, right *config.VertexCompatKey) bool {
+			return left.DedupKey() == right.DedupKey()
+		},
+		rejectPatchDuplicates: true,
+		trimMatch:             true,
+	}, func(views configAuthIndexViews) []string { return views.vertex },
+)
 
-var codexKeyResource = structListResource[config.CodexKey]{
-	configKey:                "codex-api-key",
-	getList:                  func(cfg *config.Config) []config.CodexKey { return cfg.CodexKey },
-	setList:                  func(cfg *config.Config, list []config.CodexKey) { cfg.CodexKey = list },
-	sanitize:                 func(cfg *config.Config) { cfg.SanitizeCodexKeys() },
-	normalize:                normalizeCodexKey,
-	validate:                 validateCodexKey,
-	matchKey:                 func(e *config.CodexKey) string { return e.APIKey },
-	secondaryMatchKey:        func(e *config.CodexKey) string { return e.BaseURL },
-	matchQueryParam:          "api-key",
-	secondaryMatchQueryParam: "base-url",
-	stableMatchBodyField:     "auth-index",
-	stableMatchIndex: func(h *Handler, cfg *config.Config, value string) int {
-		views := h.buildConfigAuthIndexViews(cfg)
-		return slices.Index(views.codex, value)
-	},
-	postEntryEqual:     codexKeyRouteEqual,
-	trimSecondaryMatch: true,
-	filter:             func(e *config.CodexKey) bool { return e.BaseURL != "" },
-}
+var codexKeyResource = apiKeyResource(
+	structListResource[config.CodexKey]{
+		configKey:      "codex-api-key",
+		getList:        func(cfg *config.Config) []config.CodexKey { return cfg.CodexKey },
+		setList:        func(cfg *config.Config, list []config.CodexKey) { cfg.CodexKey = list },
+		sanitize:       (*config.Config).SanitizeCodexKeys,
+		normalize:      normalizeCodexKey,
+		validate:       validateCodexKey,
+		postEntryEqual: codexKeyRouteEqual,
+		filter:         func(e *config.CodexKey) bool { return e.BaseURL != "" },
+	}, func(views configAuthIndexViews) []string { return views.codex },
+)
 
-var metaKeyResource = structListResource[config.MetaKey]{
-	configKey:                "meta-api-key",
-	getList:                  func(cfg *config.Config) []config.MetaKey { return cfg.MetaKey },
-	setList:                  func(cfg *config.Config, list []config.MetaKey) { cfg.MetaKey = list },
-	sanitize:                 func(cfg *config.Config) { cfg.SanitizeMetaKeys() },
-	normalize:                normalizeMetaKey,
-	validate:                 validateMetaKey,
-	matchKey:                 func(entry *config.MetaKey) string { return entry.APIKey },
-	secondaryMatchKey:        func(entry *config.MetaKey) string { return entry.BaseURL },
-	matchQueryParam:          "api-key",
-	secondaryMatchQueryParam: "base-url",
-	stableMatchBodyField:     "auth-index",
-	stableMatchIndex: func(h *Handler, cfg *config.Config, value string) int {
-		views := h.buildConfigAuthIndexViews(cfg)
-		return slices.Index(views.meta, value)
-	},
-	postEntryEqual:     codexKeyRouteEqual,
-	trimSecondaryMatch: true,
-}
+var metaKeyResource = apiKeyResource(
+	structListResource[config.MetaKey]{
+		configKey:      "meta-api-key",
+		getList:        func(cfg *config.Config) []config.MetaKey { return cfg.MetaKey },
+		setList:        func(cfg *config.Config, list []config.MetaKey) { cfg.MetaKey = list },
+		sanitize:       (*config.Config).SanitizeMetaKeys,
+		normalize:      normalizeMetaKey,
+		validate:       validateMetaKey,
+		postEntryEqual: codexKeyRouteEqual,
+	}, func(views configAuthIndexViews) []string { return views.meta },
+)
 
-var xaiKeyResource = structListResource[config.XAIKey]{
-	configKey:                "xai-api-key",
-	getList:                  func(cfg *config.Config) []config.XAIKey { return cfg.XAIKey },
-	setList:                  func(cfg *config.Config, list []config.XAIKey) { cfg.XAIKey = list },
-	sanitize:                 func(cfg *config.Config) { cfg.SanitizeXAIKeys() },
-	normalize:                normalizeXAIKey,
-	validate:                 validateXAIKey,
-	matchKey:                 func(e *config.XAIKey) string { return e.APIKey },
-	secondaryMatchKey:        func(e *config.XAIKey) string { return e.BaseURL },
-	matchQueryParam:          "api-key",
-	secondaryMatchQueryParam: "base-url",
-	stableMatchBodyField:     "auth-index",
-	stableMatchIndex: func(h *Handler, cfg *config.Config, value string) int {
-		views := h.buildConfigAuthIndexViews(cfg)
-		return slices.Index(views.xai, value)
-	},
-	postEntryEqual:     xaiKeyRouteEqual,
-	trimMatch:          true,
-	trimSecondaryMatch: true,
-	filter: func(e *config.XAIKey) bool {
-		return strings.TrimSpace(e.APIKey) != "" && strings.TrimSpace(e.BaseURL) != ""
-	},
-}
+var xaiKeyResource = apiKeyResource(
+	structListResource[config.XAIKey]{
+		configKey:      "xai-api-key",
+		getList:        func(cfg *config.Config) []config.XAIKey { return cfg.XAIKey },
+		setList:        func(cfg *config.Config, list []config.XAIKey) { cfg.XAIKey = list },
+		sanitize:       (*config.Config).SanitizeXAIKeys,
+		normalize:      normalizeXAIKey,
+		validate:       validateXAIKey,
+		postEntryEqual: xaiKeyRouteEqual,
+		trimMatch:      true,
+		filter: func(e *config.XAIKey) bool {
+			return strings.TrimSpace(e.APIKey) != "" && strings.TrimSpace(e.BaseURL) != ""
+		},
+	}, func(views configAuthIndexViews) []string { return views.xai },
+)

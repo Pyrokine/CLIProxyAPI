@@ -86,8 +86,8 @@ func PrepareRemoteConfig(data []byte, optional bool) ([]byte, *Config, error) {
 	if err := validateManagementSecretYAML(data); err != nil {
 		return nil, nil, err
 	}
-	management := yamlMappingValue(root, "remote-management")
-	secret := yamlMappingValue(management, "secret-key")
+	management := YAMLMappingValue(root, "remote-management")
+	secret := YAMLMappingValue(management, "secret-key")
 	if secret != nil &&
 		(secret.Kind != yaml.ScalarNode || secret.Tag != "!!str" && secret.Tag != "!!null" || secret.Anchor != "") {
 		return nil, nil, errors.New("remote-management.secret-key must be a string without an anchor")

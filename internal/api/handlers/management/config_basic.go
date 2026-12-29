@@ -1018,7 +1018,7 @@ func (h *Handler) GetDebug(c *gin.Context) {
 	c.JSON(200, gin.H{"debug": cfg != nil && cfg.Debug})
 }
 func (h *Handler) PutDebug(c *gin.Context) {
-	h.updateBoolField(c, func(cfg *config.Config, v bool) { cfg.Debug = v })
+	updateConfigField(h, c, func(cfg *config.Config, v bool) { cfg.Debug = v })
 }
 
 // GetUsageStatisticsEnabled returns the usage statistics enabled flag.
@@ -1029,7 +1029,7 @@ func (h *Handler) GetUsageStatisticsEnabled(c *gin.Context) {
 	c.JSON(200, gin.H{"usage-statistics-enabled": cfg != nil && cfg.UsageStatisticsEnabled})
 }
 func (h *Handler) PutUsageStatisticsEnabled(c *gin.Context) {
-	h.updateBoolField(c, func(cfg *config.Config, v bool) { cfg.UsageStatisticsEnabled = v })
+	updateConfigField(h, c, func(cfg *config.Config, v bool) { cfg.UsageStatisticsEnabled = v })
 }
 
 // GetLoggingToFile returns the logging-to-file flag.
@@ -1040,7 +1040,7 @@ func (h *Handler) GetLoggingToFile(c *gin.Context) {
 	c.JSON(200, gin.H{"logging-to-file": cfg != nil && cfg.LoggingToFile})
 }
 func (h *Handler) PutLoggingToFile(c *gin.Context) {
-	h.updateBoolField(c, func(cfg *config.Config, v bool) { cfg.LoggingToFile = v })
+	updateConfigField(h, c, func(cfg *config.Config, v bool) { cfg.LoggingToFile = v })
 }
 
 // GetLogsMaxTotalSizeMB returns the logs max total size in MB.
@@ -1119,7 +1119,7 @@ func (h *Handler) GetRequestLog(c *gin.Context) {
 	c.JSON(200, gin.H{"request-log": cfg != nil && cfg.RequestLog})
 }
 func (h *Handler) PutRequestLog(c *gin.Context) {
-	h.updateBoolField(c, func(cfg *config.Config, v bool) { cfg.RequestLog = v })
+	updateConfigField(h, c, func(cfg *config.Config, v bool) { cfg.RequestLog = v })
 }
 
 // GetWebsocketAuth returns the WebSocket auth flag.
@@ -1130,7 +1130,7 @@ func (h *Handler) GetWebsocketAuth(c *gin.Context) {
 	c.JSON(200, gin.H{"ws-auth": cfg != nil && cfg.WebsocketAuth})
 }
 func (h *Handler) PutWebsocketAuth(c *gin.Context) {
-	h.updateBoolField(c, func(cfg *config.Config, v bool) { cfg.WebsocketAuth = v })
+	updateConfigField(h, c, func(cfg *config.Config, v bool) { cfg.WebsocketAuth = v })
 }
 
 // GetRequestRetry returns the request retry count.
@@ -1143,7 +1143,7 @@ func (h *Handler) GetRequestRetry(c *gin.Context) {
 	c.JSON(200, gin.H{"request-retry": value})
 }
 func (h *Handler) PutRequestRetry(c *gin.Context) {
-	h.updateIntField(c, func(cfg *config.Config, v int) { cfg.RequestRetry = v })
+	updateConfigField(h, c, func(cfg *config.Config, v int) { cfg.RequestRetry = v })
 }
 
 // GetMaxRetryCredentials 返回每次请求最多尝试的凭证数，非正数表示尝试全部可用凭证
@@ -1157,7 +1157,7 @@ func (h *Handler) GetMaxRetryCredentials(c *gin.Context) {
 }
 
 func (h *Handler) PutMaxRetryCredentials(c *gin.Context) {
-	h.updateIntField(c, func(cfg *config.Config, value int) { cfg.MaxRetryCredentials = value })
+	updateConfigField(h, c, func(cfg *config.Config, value int) { cfg.MaxRetryCredentials = value })
 }
 
 // GetMaxRetryInterval returns the max retry interval.
@@ -1170,7 +1170,7 @@ func (h *Handler) GetMaxRetryInterval(c *gin.Context) {
 	c.JSON(200, gin.H{"max-retry-interval": value})
 }
 func (h *Handler) PutMaxRetryInterval(c *gin.Context) {
-	h.updateIntField(c, func(cfg *config.Config, v int) { cfg.MaxRetryInterval = v })
+	updateConfigField(h, c, func(cfg *config.Config, v int) { cfg.MaxRetryInterval = v })
 }
 
 // GetForceModelPrefix returns the force model prefix flag.
@@ -1181,7 +1181,7 @@ func (h *Handler) GetForceModelPrefix(c *gin.Context) {
 	c.JSON(200, gin.H{"force-model-prefix": cfg != nil && cfg.ForceModelPrefix})
 }
 func (h *Handler) PutForceModelPrefix(c *gin.Context) {
-	h.updateBoolField(c, func(cfg *config.Config, v bool) { cfg.ForceModelPrefix = v })
+	updateConfigField(h, c, func(cfg *config.Config, v bool) { cfg.ForceModelPrefix = v })
 }
 
 func normalizeRoutingStrategy(strategy string) (string, bool) {

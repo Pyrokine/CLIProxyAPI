@@ -47,10 +47,11 @@ func TestTLSHandshakeTimeoutYAML(t *testing.T) {
 					}
 					return
 				}
-				if err != nil || cfg.TLSHandshakeTimeout() != test.want {
-					t.Fatalf(
-						"TLS handshake timeout = %s, want %s, error = %v", cfg.TLSHandshakeTimeout(), test.want, err,
-					)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got := cfg.TLSHandshakeTimeout(); got != test.want {
+					t.Fatalf("TLS handshake timeout = %s, want %s", got, test.want)
 				}
 			},
 		)

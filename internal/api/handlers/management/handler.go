@@ -103,10 +103,10 @@ type ConfigCommit struct {
 	Config                 *config.Config
 	Generation             uint64
 	ConfigFileHash         string
-	DeferPluginRuntimeSync bool
-	ModelCatalogPrepared   bool
 	yamlCatalog            *configYAMLCatalogTransaction
 	publicationComplete    *func(bool)
+	DeferPluginRuntimeSync bool
+	ModelCatalogPrepared   bool
 	directorySyncFailed    bool
 }
 
@@ -1550,30 +1550,9 @@ func completeConfigMutation(ctx context.Context) {
 	}
 }
 
-// Helper methods for simple types
-func (h *Handler) updateBoolField(c *gin.Context, set func(*config.Config, bool)) {
+func updateConfigField[T bool | int](h *Handler, c *gin.Context, set func(*config.Config, T)) {
 	var body struct {
-		Value *bool `json:"value"`
-	}
-	if err := c.ShouldBindJSON(&body); err != nil || body.Value == nil {
-		rejectMutation(mutationRequestContext(c))
-		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid body"})
-		return
-	}
-	if _, ok := h.mutateConfig(
-		c, func(next *config.Config) error {
-			set(next, *body.Value)
-			return nil
-		},
-	); ok {
-		completeConfigMutation(mutationRequestContext(c))
-		c.JSON(http.StatusOK, gin.H{"status": "ok"})
-	}
-}
-
-func (h *Handler) updateIntField(c *gin.Context, set func(*config.Config, int)) {
-	var body struct {
-		Value *int `json:"value"`
+		Value *T `json:"value"`
 	}
 	if err := c.ShouldBindJSON(&body); err != nil || body.Value == nil {
 		rejectMutation(mutationRequestContext(c))

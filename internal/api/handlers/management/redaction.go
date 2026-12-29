@@ -113,10 +113,10 @@ type configYAMLSecret struct {
 	node        *yaml.Node
 	value       string
 	tag         string
-	style       yaml.Style
 	placeholder string
 	firstPath   string
 	paths       map[string]struct{}
+	style       yaml.Style
 	clientKey   bool
 }
 

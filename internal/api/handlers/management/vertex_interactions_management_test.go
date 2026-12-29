@@ -47,6 +47,23 @@ func TestVertexConfigRequestScopedErrorsManagementPatch(t *testing.T) {
 	}
 }
 
+func checkVertexInteractions(t *testing.T, h *Handler, want string) {
+	t.Helper()
+	response := runConfigListRequest(h.GetVertexCompatKeys, http.MethodGet, "/vertex-api-key", "")
+	if response.Code != http.StatusOK {
+		t.Fatalf("GET status = %d", response.Code)
+	}
+	var body struct {
+		Keys []map[string]json.RawMessage `json:"vertex-api-key"`
+	}
+	if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil || len(body.Keys) != 1 {
+		t.Fatalf("GET entries = %d, error = %v", len(body.Keys), err)
+	}
+	if got := string(body.Keys[0]["interactions"]); got != want {
+		t.Fatalf("GET interactions = %q, want %q", got, want)
+	}
+}
+
 func TestVertexConfigInteractionsManagementPatch(t *testing.T) {
 	h := newConfigListTestHandler(
 		t, &config.Config{
@@ -80,19 +97,7 @@ func TestVertexConfigInteractionsManagementPatch(t *testing.T) {
 				if response.Code != tc.status {
 					t.Fatalf("PATCH status = %d, want %d", response.Code, tc.status)
 				}
-				response = runConfigListRequest(h.GetVertexCompatKeys, http.MethodGet, "/vertex-api-key", "")
-				if response.Code != http.StatusOK {
-					t.Fatalf("GET status = %d", response.Code)
-				}
-				var body struct {
-					Keys []map[string]json.RawMessage `json:"vertex-api-key"`
-				}
-				if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil || len(body.Keys) != 1 {
-					t.Fatalf("GET entries = %d, error = %v", len(body.Keys), err)
-				}
-				if got := string(body.Keys[0]["interactions"]); got != tc.want {
-					t.Fatalf("GET interactions = %q, want %q", got, tc.want)
-				}
+				checkVertexInteractions(t, h, tc.want)
 			},
 		)
 	}
@@ -131,16 +136,7 @@ func TestVertexConfigInteractionsManagementCreateReplace(t *testing.T) {
 				if response.Code != http.StatusOK {
 					t.Fatalf("PUT status = %d", response.Code)
 				}
-				response = runConfigListRequest(h.GetVertexCompatKeys, http.MethodGet, "/vertex-api-key", "")
-				var body struct {
-					Keys []map[string]json.RawMessage `json:"vertex-api-key"`
-				}
-				if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil || len(body.Keys) != 1 {
-					t.Fatalf("GET entries = %d, error = %v", len(body.Keys), err)
-				}
-				if got := string(body.Keys[0]["interactions"]); got != tc.flag {
-					t.Fatalf("GET interactions = %q, want %q", got, tc.flag)
-				}
+				checkVertexInteractions(t, h, tc.flag)
 			},
 		)
 	}

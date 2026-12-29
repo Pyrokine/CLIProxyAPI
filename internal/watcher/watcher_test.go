@@ -1713,8 +1713,8 @@ func TestReloadConfigTriggersCallbackForMaxRetryCredentialsChange(t *testing.T) 
 	}
 }
 
-func TestReloadConfigRollsBackWhenReloadCallbackRejects(t *testing.T) {
-	tmpDir := t.TempDir()
+func writeReloadCandidate(t *testing.T, tmpDir string) (string, *config.Config) {
+	t.Helper()
 	authDir := filepath.Join(tmpDir, "auth")
 	if err := os.MkdirAll(authDir, 0o755); err != nil {
 		t.Fatalf("failed to create auth dir: %v", err)
@@ -1729,13 +1729,18 @@ func TestReloadConfigRollsBackWhenReloadCallbackRejects(t *testing.T) {
 	if errWrite := os.WriteFile(configPath, data, 0o644); errWrite != nil {
 		t.Fatalf("failed to write config file: %v", errWrite)
 	}
+	return configPath, oldCfg
+}
+
+func TestReloadConfigRollsBackWhenReloadCallbackRejects(t *testing.T) {
+	configPath, oldCfg := writeReloadCandidate(t, t.TempDir())
 
 	callbackCalls := 0
 	callbackSawPublishedConfig := false
 	var w *Watcher
 	w = &Watcher{
 		configPath:     configPath,
-		authDir:        authDir,
+		authDir:        oldCfg.AuthDir,
 		lastAuthHashes: make(map[string]string),
 		reloadCallback: func(*config.Config) bool {
 			callbackCalls++
@@ -1773,20 +1778,7 @@ func TestReloadConfigRollsBackWhenReloadCallbackRejects(t *testing.T) {
 
 func TestReloadConfigRejectsInvalidModelCatalog(t *testing.T) {
 	tmpDir := t.TempDir()
-	authDir := filepath.Join(tmpDir, "auth")
-	if err := os.MkdirAll(authDir, 0o755); err != nil {
-		t.Fatalf("failed to create auth dir: %v", err)
-	}
-	configPath := filepath.Join(tmpDir, "config.yaml")
-	oldCfg := &config.Config{AuthDir: authDir, MaxRetryCredentials: 1}
-	newCfg := &config.Config{AuthDir: authDir, MaxRetryCredentials: 2}
-	data, errMarshal := yaml.Marshal(newCfg)
-	if errMarshal != nil {
-		t.Fatalf("failed to marshal config: %v", errMarshal)
-	}
-	if errWrite := os.WriteFile(configPath, data, 0o644); errWrite != nil {
-		t.Fatalf("failed to write config file: %v", errWrite)
-	}
+	configPath, oldCfg := writeReloadCandidate(t, tmpDir)
 	if errWrite := os.WriteFile(filepath.Join(tmpDir, "models.json"), []byte(`{invalid`), 0o600); errWrite != nil {
 		t.Fatalf("failed to write invalid models.json: %v", errWrite)
 	}
@@ -1794,7 +1786,7 @@ func TestReloadConfigRejectsInvalidModelCatalog(t *testing.T) {
 	callbackCalls := 0
 	w := &Watcher{
 		configPath:     configPath,
-		authDir:        authDir,
+		authDir:        oldCfg.AuthDir,
 		lastAuthHashes: make(map[string]string),
 		reloadCallback: func(*config.Config) bool { callbackCalls++; return true },
 	}

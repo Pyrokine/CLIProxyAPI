@@ -16,6 +16,27 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
+func configAuthIndexManager(t *testing.T, cfg *config.Config) *coreauth.Manager {
+	t.Helper()
+	auths, err := synthesizer.NewConfigSynthesizer().Synthesize(
+		&synthesizer.SynthesisContext{
+			Config:      cfg,
+			Now:         time.Unix(1_700_000_000, 0),
+			IDGenerator: synthesizer.NewStableIDGenerator(),
+		},
+	)
+	if err != nil {
+		t.Fatalf("synthesize auths: %v", err)
+	}
+	manager := coreauth.NewManager(nil, nil, nil)
+	for _, auth := range auths {
+		if _, err = manager.Register(context.Background(), auth); err != nil {
+			t.Fatalf("register %s auth: %v", auth.Provider, err)
+		}
+	}
+	return manager
+}
+
 func TestBuildConfigAuthIndexViewsDoesNotShiftAfterInteractionsKeys(t *testing.T) {
 	cfg := &config.Config{
 		GeminiKey: []config.GeminiKey{{APIKey: "gemini-key"}},
@@ -56,22 +77,7 @@ func TestBuildConfigAuthIndexViewsDoesNotShiftAfterInteractionsKeys(t *testing.T
 			},
 		},
 	}
-	auths, err := synthesizer.NewConfigSynthesizer().Synthesize(
-		&synthesizer.SynthesisContext{
-			Config:      cfg,
-			Now:         time.Unix(1_700_000_000, 0),
-			IDGenerator: synthesizer.NewStableIDGenerator(),
-		},
-	)
-	if err != nil {
-		t.Fatalf("synthesize auths: %v", err)
-	}
-	manager := coreauth.NewManager(nil, nil, nil)
-	for _, auth := range auths {
-		if _, err = manager.Register(context.Background(), auth); err != nil {
-			t.Fatalf("register %s auth: %v", auth.Provider, err)
-		}
-	}
+	manager := configAuthIndexManager(t, cfg)
 
 	expected := make(map[string]string)
 	for _, auth := range manager.List() {
@@ -217,22 +223,7 @@ func TestGetConfigIncludesAuthIndexes(t *testing.T) {
 			},
 		},
 	}
-	auths, err := synthesizer.NewConfigSynthesizer().Synthesize(
-		&synthesizer.SynthesisContext{
-			Config:      cfg,
-			Now:         time.Unix(1_700_000_000, 0),
-			IDGenerator: synthesizer.NewStableIDGenerator(),
-		},
-	)
-	if err != nil {
-		t.Fatalf("synthesize auths: %v", err)
-	}
-	manager := coreauth.NewManager(nil, nil, nil)
-	for _, auth := range auths {
-		if _, err = manager.Register(context.Background(), auth); err != nil {
-			t.Fatalf("register %s auth: %v", auth.Provider, err)
-		}
-	}
+	manager := configAuthIndexManager(t, cfg)
 
 	handler := NewHandler(cfg, "", manager, withEnvSecret(""))
 	expected := handler.buildConfigAuthIndexViews(cfg).response()
@@ -247,7 +238,7 @@ func TestGetConfigIncludesAuthIndexes(t *testing.T) {
 	var response struct {
 		AuthIndexes configAuthIndexResponse `json:"auth-indexes"`
 	}
-	if err = json.Unmarshal(recorder.Body.Bytes(), &response); err != nil {
+	if err := json.Unmarshal(recorder.Body.Bytes(), &response); err != nil {
 		t.Fatalf("decode GetConfig response: %v", err)
 	}
 	if !reflect.DeepEqual(response.AuthIndexes, expected) {

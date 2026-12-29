@@ -102,6 +102,19 @@ func cloneRequestScopedErrorRules(rules []config.RequestScopedErrorRule) []confi
 	return cloned
 }
 
+func addKeyAttributes(attrs map[string]string, key, base string, priority int, weight *int) {
+	if key != "" {
+		attrs["api_key"] = key
+	}
+	if priority != 0 {
+		attrs["priority"] = strconv.Itoa(priority)
+	}
+	addWeightToAttrs(weight, attrs)
+	if base != "" {
+		attrs["base_url"] = base
+	}
+}
+
 func addWeightToAttrs(weight *int, attrs map[string]string) {
 	if weight == nil {
 		return
@@ -219,16 +232,7 @@ func (s *ConfigSynthesizer) synthesizeGeminiKeyEntries(
 			"source":                      fmt.Sprintf("config:%s[%s]", sourceName, token),
 			coreauth.AttributeConfigIndex: strconv.Itoa(i),
 		}
-		if key != "" {
-			attrs["api_key"] = key
-		}
-		if entry.Priority != 0 {
-			attrs["priority"] = strconv.Itoa(entry.Priority)
-		}
-		addWeightToAttrs(entry.Weight, attrs)
-		if base != "" {
-			attrs["base_url"] = base
-		}
+		addKeyAttributes(attrs, key, base, entry.Priority, entry.Weight)
 		if hash := diff.ComputeGeminiModelsHash(entry.Models); hash != "" {
 			attrs["models_hash"] = hash
 		}
@@ -315,16 +319,7 @@ func (s *ConfigSynthesizer) synthesizeClaudeKeys(ctx *SynthesisContext) ([]*core
 			"fingerprint_profile":         profile,
 			coreauth.AttributeConfigIndex: strconv.Itoa(i),
 		}
-		if key != "" {
-			attrs["api_key"] = key
-		}
-		if ck.Priority != 0 {
-			attrs["priority"] = strconv.Itoa(ck.Priority)
-		}
-		addWeightToAttrs(ck.Weight, attrs)
-		if base != "" {
-			attrs["base_url"] = base
-		}
+		addKeyAttributes(attrs, key, base, ck.Priority, ck.Weight)
 		if ck.RebuildMidSystemMessage {
 			attrs["rebuild_mid_system_message"] = "true"
 		}
@@ -443,16 +438,7 @@ func (s *ConfigSynthesizer) synthesizeCodexStyleKeys(
 			"source":                      fmt.Sprintf("config:%s[%s]", provider, token),
 			coreauth.AttributeConfigIndex: strconv.Itoa(i),
 		}
-		if key != "" {
-			attrs["api_key"] = key
-		}
-		if entry.Priority != 0 {
-			attrs["priority"] = strconv.Itoa(entry.Priority)
-		}
-		addWeightToAttrs(entry.Weight, attrs)
-		if base != "" {
-			attrs["base_url"] = base
-		}
+		addKeyAttributes(attrs, key, base, entry.Priority, entry.Weight)
 		if entry.Websockets {
 			attrs["websockets"] = "true"
 		}

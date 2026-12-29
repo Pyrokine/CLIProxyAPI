@@ -1182,7 +1182,8 @@ func TestImageArtifactContentRejectsInvalidAndMissingIDs(t *testing.T) {
 	}
 }
 
-func TestPutConfigYAMLReportsArtifactCleanupFailureAfterCommit(t *testing.T) {
+func serverWithBlockedArtifactRoot(t *testing.T) *Server {
+	t.Helper()
 	server := newTestServer(t)
 	server.imageArtifacts.StopCleaner()
 	t.Cleanup(server.imageArtifacts.CloseCleaner)
@@ -1196,6 +1197,11 @@ func TestPutConfigYAMLReportsArtifactCleanupFailureAfterCommit(t *testing.T) {
 	if err := os.WriteFile(root, []byte("not a directory"), 0o600); err != nil {
 		t.Fatalf("WriteFile artifact root blocker: %v", err)
 	}
+	return server
+}
+
+func TestPutConfigYAMLReportsArtifactCleanupFailureAfterCommit(t *testing.T) {
+	server := serverWithBlockedArtifactRoot(t)
 
 	next, err := proxyconfig.Clone(server.cfg)
 	if err != nil {
@@ -1212,12 +1218,7 @@ func TestPutConfigYAMLReportsArtifactCleanupFailureAfterCommit(t *testing.T) {
 	ginCtx.Request.Header.Set("Content-Type", "application/yaml")
 	server.mgmt.PutConfigYAML(ginCtx)
 
-	if recorder.Code != http.StatusOK {
-		t.Fatalf("status = %d, body = %s", recorder.Code, recorder.Body.String())
-	}
-	if cleanupError := gjson.GetBytes(recorder.Body.Bytes(), "cleanup_error").String(); cleanupError == "" {
-		t.Fatalf("response missing cleanup_error: %s", recorder.Body.String())
-	}
+	checkCommittedCleanupFailure(t, recorder)
 	if server.cfg.ImageArtifactCache.RetentionDays != next.ImageArtifactCache.RetentionDays {
 		t.Fatalf(
 			"runtime config retention_days = %d, want %d", server.cfg.ImageArtifactCache.RetentionDays,
@@ -1226,20 +1227,18 @@ func TestPutConfigYAMLReportsArtifactCleanupFailureAfterCommit(t *testing.T) {
 	}
 }
 
+func checkCommittedCleanupFailure(t *testing.T, recorder *httptest.ResponseRecorder) {
+	t.Helper()
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("status = %d, body = %s", recorder.Code, recorder.Body.String())
+	}
+	if cleanupError := gjson.GetBytes(recorder.Body.Bytes(), "cleanup_error").String(); cleanupError == "" {
+		t.Fatalf("response missing cleanup_error: %s", recorder.Body.String())
+	}
+}
+
 func TestPutImageArtifactCacheReportsCallbackCleanupFailure(t *testing.T) {
-	server := newTestServer(t)
-	server.imageArtifacts.StopCleaner()
-	t.Cleanup(server.imageArtifacts.CloseCleaner)
-	root := server.imageArtifacts.Root()
-	if err := os.RemoveAll(root); err != nil {
-		t.Fatalf("RemoveAll artifact root: %v", err)
-	}
-	if err := os.MkdirAll(filepath.Dir(root), 0o700); err != nil {
-		t.Fatalf("MkdirAll artifact parent: %v", err)
-	}
-	if err := os.WriteFile(root, []byte("not a directory"), 0o600); err != nil {
-		t.Fatalf("WriteFile artifact root blocker: %v", err)
-	}
+	server := serverWithBlockedArtifactRoot(t)
 
 	recorder := httptest.NewRecorder()
 	ginCtx, _ := gin.CreateTestContext(recorder)
@@ -1251,12 +1250,7 @@ func TestPutImageArtifactCacheReportsCallbackCleanupFailure(t *testing.T) {
 	ginCtx.Request.Header.Set("Content-Type", "application/json")
 	server.mgmt.PutImageArtifactCache(ginCtx)
 
-	if recorder.Code != http.StatusOK {
-		t.Fatalf("status = %d, body = %s", recorder.Code, recorder.Body.String())
-	}
-	if cleanupError := gjson.GetBytes(recorder.Body.Bytes(), "cleanup_error").String(); cleanupError == "" {
-		t.Fatalf("response missing cleanup_error: %s", recorder.Body.String())
-	}
+	checkCommittedCleanupFailure(t, recorder)
 	if server.cfg.ImageArtifactCache.RetentionDays != 5 || server.cfg.ImageArtifactCache.MaxTotalSizeMB != 1 {
 		t.Fatalf("runtime config cache = %#v", server.cfg.ImageArtifactCache)
 	}

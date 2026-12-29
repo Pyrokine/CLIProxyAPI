@@ -68,7 +68,7 @@ func mergeMappingPreserve(dst, src *yaml.Node, includeDefaults bool, path ...[]s
 		copyNodeShallow(dst, src)
 		return nil
 	}
-	hasMerge := yamlMappingValue(dst, "<<") != nil
+	hasMerge := YAMLMappingValue(dst, "<<") != nil
 	for i := 0; i+1 < len(src.Content); i += 2 {
 		sk := src.Content[i]
 		sv := src.Content[i+1]
@@ -313,7 +313,7 @@ func matchSequenceElement(original []*yaml.Node, used []bool, target *yaml.Node,
 		id := sequenceElementIdentity(target)
 		if id != "" {
 			first := -1
-			targetPool := yamlMappingValue(target, "connection-pool")
+			targetPool := YAMLMappingValue(target, "connection-pool")
 			for i := range original {
 				if used[i] || original[i] == nil || original[i].Kind != yaml.MappingNode {
 					continue
@@ -321,7 +321,7 @@ func matchSequenceElement(original []*yaml.Node, used []bool, target *yaml.Node,
 				if sequenceElementIdentity(original[i]) != id {
 					continue
 				}
-				if !matchPool || nodesStructurallyEqual(yamlMappingValue(original[i], "connection-pool"), targetPool) {
+				if !matchPool || nodesStructurallyEqual(YAMLMappingValue(original[i], "connection-pool"), targetPool) {
 					return i
 				}
 				if first < 0 {
@@ -762,7 +762,7 @@ func isKnownDefaultValue(path []string, node *yaml.Node) bool {
 		return false
 	}
 	// 显式关闭 WebSocket 压缩会停用协商，缺省仍接收压缩帧
-	if len(path) == 1 && path[0] == "codex" && yamlMappingValue(node, "websocket-compression") != nil {
+	if len(path) == 1 && path[0] == "codex" && YAMLMappingValue(node, "websocket-compression") != nil {
 		return false
 	}
 	// 凭证覆盖项的 false 和零带有明确语义，不能按全局默认值省略
@@ -957,7 +957,7 @@ func pruneMissingConfigMapKeys(dst, src *yaml.Node, path []string) error {
 	}
 	const toolSearch = "native-tool-search"
 	if len(path) == 1 && path[0] == "claude-api-key" && findMapKeyIndex(src, toolSearch) < 0 {
-		if node := yamlMappingValue(dst, toolSearch); node != nil && node.Anchor != "" && node.ShortTag() != "!!null" {
+		if node := YAMLMappingValue(dst, toolSearch); node != nil && node.Anchor != "" && node.ShortTag() != "!!null" {
 			return errors.New("edit the anchored Claude native-tool-search value in YAML source")
 		}
 		if index := findMapKeyIndex(dst, "<<"); index >= 0 && dst.Content[index].ShortTag() == "!!merge" {

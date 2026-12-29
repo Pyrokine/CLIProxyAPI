@@ -122,10 +122,10 @@ func TestConfigYAMLStructuredClientReferencesThroughAccessProvider(t *testing.T)
 						t.Fatal(err)
 					}
 					root := document.Content[0]
-					provider := yamlMappingValue(
-						yamlMappingValue(yamlMappingValue(root, "auth"), "providers"), "config-api-key",
+					provider := config.YAMLMappingValue(
+						config.YAMLMappingValue(config.YAMLMappingValue(root, "auth"), "providers"), "config-api-key",
 					)
-					entries := yamlMappingValue(provider, schema.field)
+					entries := config.YAMLMappingValue(provider, schema.field)
 					reference := func(entry *yaml.Node) string {
 						t.Helper()
 						if entry == nil {
@@ -134,7 +134,7 @@ func TestConfigYAMLStructuredClientReferencesThroughAccessProvider(t *testing.T)
 						if entry.Kind == yaml.ScalarNode {
 							return entry.Value
 						}
-						key := yamlMappingValue(entry, "api-key")
+						key := config.YAMLMappingValue(entry, "api-key")
 						if key == nil {
 							t.Fatal("client key value is missing")
 						}
@@ -145,20 +145,20 @@ func TestConfigYAMLStructuredClientReferencesThroughAccessProvider(t *testing.T)
 						firstRef == secondRef {
 						t.Fatal("structured client keys lack distinct opaque references")
 					}
-					aliases, rules := yamlMappingValue(
+					aliases, rules := config.YAMLMappingValue(
 						root,
 						"api-key-aliases",
-					), yamlMappingValue(
+					), config.YAMLMappingValue(
 						root,
 						"api-key-rules",
 					)
 					if aliases.Content[0].Value != firstRef || rules.Content[0].Value != firstRef {
 						t.Fatal("nested client key does not share its alias and rule identity")
 					}
-					if withRoot && yamlMappingValue(root, "api-keys").Content[0].Value != firstRef {
+					if withRoot && config.YAMLMappingValue(root, "api-keys").Content[0].Value != firstRef {
 						t.Fatal("root and nested occurrences of the same client key differ")
 					}
-					upstream := yamlMappingValue(root, "gemini-api-key").Content[0]
+					upstream := config.YAMLMappingValue(root, "gemini-api-key").Content[0]
 					upstreamRef := reference(upstream)
 					if upstreamRef == firstRef {
 						t.Fatal("upstream and client keys share a secret type")
@@ -173,7 +173,7 @@ func TestConfigYAMLStructuredClientReferencesThroughAccessProvider(t *testing.T)
 					}
 					setYAMLMappingValue(rules, secondRef, newRule)
 					if entries.Content[1].Kind == yaml.MappingNode {
-						label := yamlMappingValue(entries.Content[1], "label")
+						label := config.YAMLMappingValue(entries.Content[1], "label")
 						if label == nil {
 							t.Fatal("second client key label is missing")
 						}
@@ -210,12 +210,12 @@ func TestConfigYAMLStructuredClientReferencesThroughAccessProvider(t *testing.T)
 						t.Fatal(err)
 					}
 					storedRoot := storedDocument.Content[0]
-					storedProvider := yamlMappingValue(
-						yamlMappingValue(
-							yamlMappingValue(storedRoot, "auth"), "providers",
+					storedProvider := config.YAMLMappingValue(
+						config.YAMLMappingValue(
+							config.YAMLMappingValue(storedRoot, "auth"), "providers",
 						), "config-api-key",
 					)
-					storedEntries := yamlMappingValue(storedProvider, schema.field)
+					storedEntries := config.YAMLMappingValue(storedProvider, schema.field)
 					if storedEntries == nil || storedEntries.Kind != yaml.SequenceNode ||
 						reference(storedEntries.Content[0]) != second ||
 						reference(storedEntries.Content[1]) != first ||
@@ -223,7 +223,7 @@ func TestConfigYAMLStructuredClientReferencesThroughAccessProvider(t *testing.T)
 						storedEntries.Content[1].Kind != entries.Content[1].Kind {
 						t.Fatal("save changed the client key schema, order or scalar/object types")
 					}
-					if (yamlMappingValue(storedRoot, "api-keys") != nil) != withRoot || strings.Contains(
+					if (config.YAMLMappingValue(storedRoot, "api-keys") != nil) != withRoot || strings.Contains(
 						string(stored), configYAMLPlaceholderPrefix,
 					) {
 						t.Fatal("save migrated the original root/nested format or retained a placeholder")
@@ -234,7 +234,7 @@ func TestConfigYAMLStructuredClientReferencesThroughAccessProvider(t *testing.T)
 						}
 					}
 					if entries.Content[0].Kind == yaml.MappingNode {
-						if label := yamlMappingValue(storedEntries.Content[0], "label"); label == nil ||
+						if label := config.YAMLMappingValue(storedEntries.Content[0], "label"); label == nil ||
 							label.Value != "edited second" {
 							t.Fatal("object metadata edit was lost")
 						}
@@ -242,14 +242,14 @@ func TestConfigYAMLStructuredClientReferencesThroughAccessProvider(t *testing.T)
 					metadataEntry := storedEntries.Content[0]
 					if schema.name == "object" {
 						metadataEntry = storedEntries.Content[1]
-						if priority := yamlMappingValue(metadataEntry, "priority"); priority == nil ||
+						if priority := config.YAMLMappingValue(metadataEntry, "priority"); priority == nil ||
 							priority.Value != "7" {
 							t.Fatal("object priority was lost")
 						}
 					}
 					if schema.name == "object" || schema.name == "mixed" {
-						metadata := yamlMappingValue(metadataEntry, "metadata")
-						if region := yamlMappingValue(metadata, "region"); region == nil ||
+						metadata := config.YAMLMappingValue(metadataEntry, "metadata")
+						if region := config.YAMLMappingValue(metadata, "region"); region == nil ||
 							region.Value != "test" {
 							t.Fatal("structured metadata was lost")
 						}
@@ -300,11 +300,12 @@ func TestConfigYAMLStructuredClientReferencesThroughAccessProvider(t *testing.T)
 									t.Fatal(errDecode)
 								}
 								badRoot := rejected.Content[0]
-								badProviders := yamlMappingValue(yamlMappingValue(badRoot, "auth"), "providers")
-								badProvider := yamlMappingValue(badProviders, "config-api-key")
-								badEntries := yamlMappingValue(badProvider, schema.field)
-								badUpstream := yamlMappingValue(
-									yamlMappingValue(badRoot, "gemini-api-key").Content[0], "api-key",
+								badAuth := config.YAMLMappingValue(badRoot, "auth")
+								badProviders := config.YAMLMappingValue(badAuth, "providers")
+								badProvider := config.YAMLMappingValue(badProviders, "config-api-key")
+								badEntries := config.YAMLMappingValue(badProvider, schema.field)
+								badUpstream := config.YAMLMappingValue(
+									config.YAMLMappingValue(badRoot, "gemini-api-key").Content[0], "api-key",
 								)
 								switch invalid {
 								case "upstream":
@@ -335,7 +336,7 @@ func TestConfigYAMLStructuredClientReferencesThroughAccessProvider(t *testing.T)
 									if badEntries.Content[0].Kind == yaml.ScalarNode {
 										badEntries.Content[0].Value = badUpstream.Value
 									} else {
-										key := yamlMappingValue(badEntries.Content[0], "api-key")
+										key := config.YAMLMappingValue(badEntries.Content[0], "api-key")
 										if key == nil {
 											t.Fatal("client key value is missing")
 										}

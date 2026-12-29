@@ -125,7 +125,7 @@ func saveConfigPreserveComments(configFile string, cfg *Config, includeDefaults 
 	}
 	if persistCfg.CredentialConcurrency.LifecycleConfigRevision == 0 {
 		// A lifecycle revision is assigned by Home and must be positive when supplied.
-		removeMapKey(yamlMappingValue(generated.Content[0], "credential-concurrency"), "lifecycle-config-revision")
+		removeMapKey(YAMLMappingValue(generated.Content[0], "credential-concurrency"), "lifecycle-config-revision")
 	}
 
 	// Load original YAML as a node tree to preserve comments and ordering.
@@ -158,14 +158,14 @@ func saveConfigPreserveComments(configFile string, cfg *Config, includeDefaults 
 	}
 	const rebindKey = "session-affinity-rebind-on"
 	if persistCfg.Routing.SessionAffinityRebindOn == "" {
-		routing := yamlMappingValue(original.Content[0], "routing")
+		routing := YAMLMappingValue(original.Content[0], "routing")
 		existing, _, err := configYAMLEffectiveMappingValue(routing, rebindKey, nil)
 		if err != nil {
 			return "", err
 		}
 		if existing != nil {
 			// Override inherited policies as well as values written directly in routing.
-			*getOrCreateMapValue(yamlMappingValue(generated.Content[0], "routing"), rebindKey) = yaml.Node{
+			*getOrCreateMapValue(YAMLMappingValue(generated.Content[0], "routing"), rebindKey) = yaml.Node{
 				Kind: yaml.ScalarNode, Tag: "!!str", Value: "any",
 			}
 		}
@@ -206,7 +206,8 @@ type yamlDefault struct {
 	key, tag, value string
 }
 
-func yamlMappingValue(mapping *yaml.Node, key string) *yaml.Node {
+// YAMLMappingValue 返回映射中直接声明的值，不展开合并键或别名
+func YAMLMappingValue(mapping *yaml.Node, key string) *yaml.Node {
 	if idx := findMapKeyIndex(mapping, key); idx >= 0 {
 		return mapping.Content[idx+1]
 	}
@@ -255,7 +256,7 @@ func writeConfigYAML(
 }
 
 func materializeYAMLDefaults(root *yaml.Node, cfg *Config, includeDefaults bool) error {
-	routing := yamlMappingValue(root, "routing")
+	routing := YAMLMappingValue(root, "routing")
 	if includeDefaults {
 		if err := errors.Join(
 			addMissingYAMLDefaults(routing, yamlDefault{"strategy", "!!str", "round-robin"}),
@@ -279,14 +280,14 @@ func materializeYAMLDefaults(root *yaml.Node, cfg *Config, includeDefaults bool)
 	}
 	if cfg.RemoteManagement.AutoCheckUpdate {
 		if err := addMissingYAMLDefaults(
-			yamlMappingValue(root, "remote-management"),
+			YAMLMappingValue(root, "remote-management"),
 			yamlDefault{"check-interval", "!!int", "180"},
 		); err != nil {
 			return err
 		}
 	}
 	if enabled := cfg.Antigravity.ConnectionPool.Enabled; enabled != nil && *enabled {
-		pool := yamlMappingValue(yamlMappingValue(root, "antigravity"), "connection-pool")
+		pool := YAMLMappingValue(YAMLMappingValue(root, "antigravity"), "connection-pool")
 		if err := addMissingYAMLDefaults(pool, yamlDefault{"max-idle-conns-per-host", "!!int", "2"}); err != nil {
 			return err
 		}
@@ -342,7 +343,7 @@ func materializeYAMLRecordDefaults(root *yaml.Node) error {
 		providerDefaults := yamlRecordDefaults([]string{family})
 		modelDefaults := yamlRecordDefaults([]string{family, "models"})
 		keyDefaults := yamlRecordDefaults([]string{family, "api-key-entries"})
-		for _, entry := range yamlSequenceItems(yamlMappingValue(root, family)) {
+		for _, entry := range yamlSequenceItems(YAMLMappingValue(root, family)) {
 			if family == "codex-api-key" && isInactiveCodexYAMLRow(entry) ||
 				family == "claude-api-key" && mappingScalarValue(entry, "api-key") == "" && mappingScalarValue(
 					entry, "base-url",
@@ -352,12 +353,12 @@ func materializeYAMLRecordDefaults(root *yaml.Node) error {
 			if err := addMissingYAMLDefaults(entry, providerDefaults...); err != nil {
 				return err
 			}
-			for _, model := range yamlSequenceItems(yamlMappingValue(entry, "models")) {
+			for _, model := range yamlSequenceItems(YAMLMappingValue(entry, "models")) {
 				if err := addMissingYAMLDefaults(model, modelDefaults...); err != nil {
 					return err
 				}
 			}
-			for _, key := range yamlSequenceItems(yamlMappingValue(entry, "api-key-entries")) {
+			for _, key := range yamlSequenceItems(YAMLMappingValue(entry, "api-key-entries")) {
 				if err := addMissingYAMLDefaults(key, keyDefaults...); err != nil {
 					return err
 				}
@@ -367,17 +368,17 @@ func materializeYAMLRecordDefaults(root *yaml.Node) error {
 	storeAuthPath := []string{"plugins", "store-auth"}
 	inactiveStoreRule := inactiveConfigYAMLRow(storeAuthPath)
 	storeAuthDefaults := yamlRecordDefaults(storeAuthPath)
-	for _, rule := range yamlSequenceItems(yamlMappingValue(yamlMappingValue(root, "plugins"), "store-auth")) {
+	for _, rule := range yamlSequenceItems(YAMLMappingValue(YAMLMappingValue(root, "plugins"), "store-auth")) {
 		if !inactiveStoreRule(rule) {
 			if err := addMissingYAMLDefaults(rule, storeAuthDefaults...); err != nil {
 				return err
 			}
 		}
 	}
-	if rules := yamlMappingValue(root, "api-key-rules"); rules != nil && rules.Kind == yaml.MappingNode {
+	if rules := YAMLMappingValue(root, "api-key-rules"); rules != nil && rules.Kind == yaml.MappingNode {
 		for i := 0; i+1 < len(rules.Content); i += 2 {
 			rule := rules.Content[i+1]
-			limits := yamlSequenceItems(yamlMappingValue(rule, "limits"))
+			limits := yamlSequenceItems(YAMLMappingValue(rule, "limits"))
 			if len(limits) == 0 {
 				continue
 			}
@@ -463,11 +464,11 @@ func writeYAMLNodeWithDigest(filePath string, node *yaml.Node, base *FileSnapsho
 		}
 		data = buf.Bytes()
 	}
-	written, err := WriteConfigFile(filePath, data, base)
-	if !written.Exists() {
+	_, err := WriteConfigFile(filePath, data, base)
+	if err != nil && !errors.Is(err, ErrConfigDirectorySync) {
 		return "", err
 	}
-	digest := sha256.Sum256(written.Data)
+	digest := sha256.Sum256(data)
 	return hex.EncodeToString(digest[:]), err
 }
 

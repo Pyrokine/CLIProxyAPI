@@ -236,9 +236,9 @@ func TestPatchConfigAPIKeyStatusPersistsAcrossSynthesis(t *testing.T) {
 	}
 }
 
-func TestPatchConfigAPIKeyStatusDoesNotGuessWhenConfigHasChanged(t *testing.T) {
-	cfg := &config.Config{ClaudeKey: []config.ClaudeKey{{APIKey: "old-secret"}}}
-	original, err := synthesizer.NewConfigSynthesizer().Synthesize(
+func registerFirstConfigAuth(t *testing.T, cfg *config.Config) (*coreauth.Manager, *coreauth.Auth) {
+	t.Helper()
+	auths, err := synthesizer.NewConfigSynthesizer().Synthesize(
 		&synthesizer.SynthesisContext{
 			Config: cfg, Now: time.Now(), IDGenerator: synthesizer.NewStableIDGenerator(),
 		},
@@ -246,29 +246,38 @@ func TestPatchConfigAPIKeyStatusDoesNotGuessWhenConfigHasChanged(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if len(auths) == 0 {
+		t.Fatal("no configuration credentials")
+	}
 	manager := coreauth.NewManager(nil, nil, nil)
-	if _, err = manager.Register(t.Context(), original[0]); err != nil {
+	if _, err = manager.Register(t.Context(), auths[0]); err != nil {
 		t.Fatal(err)
 	}
+	return manager, auths[0]
+}
+
+func TestPatchConfigAPIKeyStatusDoesNotGuessWhenConfigHasChanged(t *testing.T) {
+	cfg := &config.Config{ClaudeKey: []config.ClaudeKey{{APIKey: "old-secret"}}}
+	manager, auth := registerFirstConfigAuth(t, cfg)
 	handler := newConfigListTestHandler(
 		t,
 		&config.Config{ClaudeKey: []config.ClaudeKey{{APIKey: "new-secret"}}},
 	)
 	handler.authManager = manager
-	body := `{"name":"` + original[0].ID + `","disabled":true}`
+	body := `{"name":"` + auth.ID + `","disabled":true}`
 	recorder := runConfigListRequest(handler.PatchAuthFileStatus, http.MethodPatch, "/auth-files/status", body)
 	if recorder.Code != http.StatusConflict {
 		t.Fatalf("status=%d body=%s, want conflict", recorder.Code, recorder.Body.String())
 	}
-	current, _ := manager.GetByID(original[0].ID)
+	current, _ := manager.GetByID(auth.ID)
 	if handler.configSnapshot().ClaudeKey[0].APIKey != "new-secret" || current == nil || current.Disabled {
 		t.Fatal("stale auth ID changed the configuration or runtime auth")
 	}
 	bulk := runConfigListRequest(
 		handler.PatchAuthFilesBulkDisable, http.MethodPatch,
-		"/auth-files/bulk-disable", `{"names":["`+original[0].ID+`"]}`,
+		"/auth-files/bulk-disable", `{"names":["`+auth.ID+`"]}`,
 	)
-	current, _ = manager.GetByID(original[0].ID)
+	current, _ = manager.GetByID(auth.ID)
 	if bulk.Code != http.StatusUnprocessableEntity || handler.configSnapshot().ClaudeKey[0].APIKey != "new-secret" ||
 		current == nil ||
 		current.Disabled {
@@ -284,28 +293,17 @@ func TestPatchConfigAPIKeyStatusRejectsUnsupportedConfigAuth(t *testing.T) {
 			},
 		},
 	}
-	auths, err := synthesizer.NewConfigSynthesizer().Synthesize(
-		&synthesizer.SynthesisContext{
-			Config: cfg, Now: time.Now(), IDGenerator: synthesizer.NewStableIDGenerator(),
-		},
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	manager := coreauth.NewManager(nil, nil, nil)
-	if _, err = manager.Register(t.Context(), auths[0]); err != nil {
-		t.Fatal(err)
-	}
+	manager, auth := registerFirstConfigAuth(t, cfg)
 	handler := newConfigListTestHandler(t, cfg)
 	handler.authManager = manager
 	recorder := runConfigListRequest(
 		handler.PatchAuthFileStatus, http.MethodPatch, "/auth-files/status",
-		`{"name":"`+auths[0].ID+`","disabled":true}`,
+		`{"name":"`+auth.ID+`","disabled":true}`,
 	)
 	if recorder.Code != http.StatusConflict {
 		t.Fatalf("status=%d body=%s, want conflict", recorder.Code, recorder.Body.String())
 	}
-	if cfg.OpenAICompatibility[0].Disabled || auths[0].Disabled {
+	if cfg.OpenAICompatibility[0].Disabled || auth.Disabled {
 		t.Fatal("unsupported config auth changed")
 	}
 }
@@ -353,33 +351,22 @@ func TestPatchConfigAPIKeyStatusTargetsReorderedClaudeKey(t *testing.T) {
 
 func TestPatchConfigAPIKeyStatusKeepsRuntimeOnSaveFailure(t *testing.T) {
 	cfg := &config.Config{GeminiKey: []config.GeminiKey{{APIKey: "key-1"}}}
-	auths, err := synthesizer.NewConfigSynthesizer().Synthesize(
-		&synthesizer.SynthesisContext{
-			Config: cfg, Now: time.Now(), IDGenerator: synthesizer.NewStableIDGenerator(),
-		},
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	manager := coreauth.NewManager(nil, nil, nil)
-	if _, err = manager.Register(t.Context(), auths[0]); err != nil {
-		t.Fatal(err)
-	}
+	manager, auth := registerFirstConfigAuth(t, cfg)
 	handler := newConfigListTestHandler(t, cfg)
 	handler.authManager = manager
 	blocked := filepath.Join(t.TempDir(), "not-a-directory")
-	if err = os.WriteFile(blocked, []byte("blocked"), 0o600); err != nil {
+	if err := os.WriteFile(blocked, []byte("blocked"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	handler.configFilePath = filepath.Join(blocked, "config.yaml")
 	recorder := runConfigListRequest(
 		handler.PatchAuthFileStatus, http.MethodPatch, "/auth-files/status",
-		`{"name":"`+auths[0].ID+`","disabled":true}`,
+		`{"name":"`+auth.ID+`","disabled":true}`,
 	)
 	if recorder.Code != http.StatusInternalServerError {
 		t.Fatalf("save failure status=%d body=%s", recorder.Code, recorder.Body.String())
 	}
-	current, _ := manager.GetByID(auths[0].ID)
+	current, _ := manager.GetByID(auth.ID)
 	if current == nil || current.Disabled || len(handler.configSnapshot().GeminiKey[0].ExcludedModels) != 0 {
 		t.Fatal("failed config save changed credential status")
 	}

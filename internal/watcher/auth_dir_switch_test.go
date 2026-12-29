@@ -20,41 +20,8 @@ func cleanupTestWatcher(t *testing.T, watcher *Watcher) {
 	)
 }
 
-func TestAcknowledgeConfigFileSwitchesAuthDirectoryWatch(t *testing.T) {
-	root := t.TempDir()
-	oldDir := filepath.Join(root, "old-auth")
-	newDir := filepath.Join(root, "new-auth")
-	for _, dir := range []string{oldDir, newDir} {
-		if err := os.MkdirAll(dir, 0o700); err != nil {
-			t.Fatal(err)
-		}
-	}
-	configPath := filepath.Join(root, "config.yaml")
-	oldCfg := &config.Config{AuthDir: oldDir, Port: 8317}
-	newCfg := &config.Config{AuthDir: newDir, Port: 8317}
-	data, errMarshal := yaml.Marshal(newCfg)
-	if errMarshal != nil {
-		t.Fatal(errMarshal)
-	}
-	if errWrite := os.WriteFile(configPath, data, 0o600); errWrite != nil {
-		t.Fatal(errWrite)
-	}
-	watcher, errNew := NewWatcher(configPath, oldDir, nil)
-	if errNew != nil {
-		t.Fatal(errNew)
-	}
-	cleanupTestWatcher(t, watcher)
-	watcher.SetConfig(oldCfg)
-	if errAdd := watcher.watcher.Add(filepath.Dir(configPath)); errAdd != nil {
-		t.Fatal(errAdd)
-	}
-	if errAdd := watcher.watcher.Add(oldDir); errAdd != nil {
-		t.Fatal(errAdd)
-	}
-
-	if !watcher.AcknowledgeConfigFile(newCfg, configDataHash(data)) {
-		t.Fatal("AcknowledgeConfigFile() rejected committed config")
-	}
+func assertAuthDirChange(t *testing.T, watcher *Watcher, oldDir, newDir string) {
+	t.Helper()
 	watcher.clientsMutex.RLock()
 	activeDir := watcher.authDir
 	watcher.clientsMutex.RUnlock()
@@ -73,16 +40,17 @@ func TestAcknowledgeConfigFileSwitchesAuthDirectoryWatch(t *testing.T) {
 	}
 }
 
-func TestReloadConfigPreparesAuthWatchBeforeRuntimeCallback(t *testing.T) {
-	root := t.TempDir()
-	oldDir := filepath.Join(root, "old-auth")
-	newDir := filepath.Join(root, "new-auth")
+func prepareAuthDirChange(
+	t *testing.T, oldDir, newDir string, reload func(*config.Config) bool,
+) (*Watcher, *config.Config, string) {
+	t.Helper()
 	for _, dir := range []string{oldDir, newDir} {
 		if err := os.MkdirAll(dir, 0o700); err != nil {
 			t.Fatal(err)
 		}
 	}
-	configPath := filepath.Join(root, "config.yaml")
+	configPath := filepath.Join(filepath.Dir(oldDir), "config.yaml")
+	oldCfg := &config.Config{AuthDir: oldDir, Port: 8317}
 	newCfg := &config.Config{AuthDir: newDir, Port: 8317}
 	data, errMarshal := yaml.Marshal(newCfg)
 	if errMarshal != nil {
@@ -91,11 +59,40 @@ func TestReloadConfigPreparesAuthWatchBeforeRuntimeCallback(t *testing.T) {
 	if errWrite := os.WriteFile(configPath, data, 0o600); errWrite != nil {
 		t.Fatal(errWrite)
 	}
+	watcher, errNew := NewWatcher(configPath, oldDir, reload)
+	if errNew != nil {
+		t.Fatal(errNew)
+	}
+	cleanupTestWatcher(t, watcher)
+	watcher.SetConfig(oldCfg)
+	if errAdd := watcher.watcher.Add(filepath.Dir(configPath)); errAdd != nil {
+		t.Fatal(errAdd)
+	}
+	if errAdd := watcher.watcher.Add(oldDir); errAdd != nil {
+		t.Fatal(errAdd)
+	}
+	return watcher, newCfg, configDataHash(data)
+}
+
+func TestAcknowledgeConfigFileSwitchesAuthDirectoryWatch(t *testing.T) {
+	root := t.TempDir()
+	oldDir := filepath.Join(root, "old-auth")
+	newDir := filepath.Join(root, "new-auth")
+	watcher, newCfg, hash := prepareAuthDirChange(t, oldDir, newDir, nil)
+
+	if !watcher.AcknowledgeConfigFile(newCfg, hash) {
+		t.Fatal("AcknowledgeConfigFile() rejected committed config")
+	}
+	assertAuthDirChange(t, watcher, oldDir, newDir)
+}
+
+func TestReloadConfigPreparesAuthWatchBeforeRuntimeCallback(t *testing.T) {
+	root := t.TempDir()
+	oldDir := filepath.Join(root, "old-auth")
+	newDir := filepath.Join(root, "new-auth")
 	var watcher *Watcher
 	watchPrepared := false
-	watcher, errNew := NewWatcher(
-		configPath,
-		oldDir,
+	watcher, _, _ = prepareAuthDirChange(t, oldDir, newDir,
 		func(*config.Config) bool {
 			for _, path := range watcher.watcher.WatchList() {
 				if watcher.normalizeAuthPath(path) == watcher.normalizeAuthPath(newDir) {
@@ -110,17 +107,6 @@ func TestReloadConfigPreparesAuthWatchBeforeRuntimeCallback(t *testing.T) {
 			return true
 		},
 	)
-	if errNew != nil {
-		t.Fatal(errNew)
-	}
-	cleanupTestWatcher(t, watcher)
-	watcher.SetConfig(&config.Config{AuthDir: oldDir, Port: 8317})
-	if errAdd := watcher.watcher.Add(filepath.Dir(configPath)); errAdd != nil {
-		t.Fatal(errAdd)
-	}
-	if errAdd := watcher.watcher.Add(oldDir); errAdd != nil {
-		t.Fatal(errAdd)
-	}
 
 	watcher.reloadConfigIfChanged()
 	if !watchPrepared {
@@ -132,49 +118,8 @@ func TestReloadConfigSwitchesAuthDirectoryWatch(t *testing.T) {
 	root := t.TempDir()
 	oldDir := filepath.Join(root, "old-auth")
 	newDir := filepath.Join(root, "new-auth")
-	for _, dir := range []string{oldDir, newDir} {
-		if err := os.MkdirAll(dir, 0o700); err != nil {
-			t.Fatal(err)
-		}
-	}
-	configPath := filepath.Join(root, "config.yaml")
-	oldCfg := &config.Config{AuthDir: oldDir, Port: 8317}
-	newCfg := &config.Config{AuthDir: newDir, Port: 8317}
-	data, err := yaml.Marshal(newCfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err = os.WriteFile(configPath, data, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	watcher, err := NewWatcher(configPath, oldDir, func(*config.Config) bool { return true })
-	if err != nil {
-		t.Fatal(err)
-	}
-	cleanupTestWatcher(t, watcher)
-	watcher.SetConfig(oldCfg)
-	if err = watcher.watcher.Add(filepath.Dir(configPath)); err != nil {
-		t.Fatal(err)
-	}
-	if err = watcher.watcher.Add(oldDir); err != nil {
-		t.Fatal(err)
-	}
+	watcher, _, _ := prepareAuthDirChange(t, oldDir, newDir, func(*config.Config) bool { return true })
 
 	watcher.reloadConfigIfChanged()
-	watcher.clientsMutex.RLock()
-	activeDir := watcher.authDir
-	watcher.clientsMutex.RUnlock()
-	if watcher.normalizeAuthPath(activeDir) != watcher.normalizeAuthPath(newDir) {
-		t.Fatalf("active auth dir = %q, want %q", activeDir, newDir)
-	}
-	watched := make(map[string]bool)
-	for _, path := range watcher.watcher.WatchList() {
-		watched[watcher.normalizeAuthPath(path)] = true
-	}
-	if !watched[watcher.normalizeAuthPath(newDir)] {
-		t.Fatalf("new auth directory is not watched: %#v", watcher.watcher.WatchList())
-	}
-	if watched[watcher.normalizeAuthPath(oldDir)] {
-		t.Fatalf("old auth directory is still watched: %#v", watcher.watcher.WatchList())
-	}
+	assertAuthDirChange(t, watcher, oldDir, newDir)
 }

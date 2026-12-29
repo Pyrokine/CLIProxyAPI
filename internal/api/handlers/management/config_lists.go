@@ -193,6 +193,18 @@ func (p configCredentialOverridesPatch) apply(
 	return nil
 }
 
+type credentialPriorityPatch struct {
+	Priority *int            `json:"priority"`
+	Weight   json.RawMessage `json:"weight"`
+}
+
+func (p credentialPriorityPatch) applyPriority(priority *int, weight **int) error {
+	if p.Priority != nil {
+		*priority = *p.Priority
+	}
+	return setCredentialWeight(p.Weight, weight)
+}
+
 func setCredentialWeight(raw json.RawMessage, dst **int) error {
 	if len(raw) == 0 {
 		return nil
@@ -824,9 +836,8 @@ func patchGeminiKeyResource(h *Handler, c *gin.Context, resource structListResou
 		h, c, resource, func(entry *config.GeminiKey, raw json.RawMessage) error {
 			var p struct {
 				configCredentialOverridesPatch
-				APIKey              *string                          `json:"api-key"`
-				Priority            *int                             `json:"priority"`
-				Weight              json.RawMessage                  `json:"weight"`
+				APIKey *string `json:"api-key"`
+				credentialPriorityPatch
 				Prefix              *string                          `json:"prefix"`
 				BaseURL             *string                          `json:"base-url"`
 				ProxyURL            *string                          `json:"proxy-url"`
@@ -841,10 +852,7 @@ func patchGeminiKeyResource(h *Handler, c *gin.Context, resource structListResou
 			if err := setRequiredTrimmed(p.APIKey, &entry.APIKey); err != nil {
 				return err
 			}
-			if p.Priority != nil {
-				entry.Priority = *p.Priority
-			}
-			if err := setCredentialWeight(p.Weight, &entry.Weight); err != nil {
+			if err := p.applyPriority(&entry.Priority, &entry.Weight); err != nil {
 				return err
 			}
 			if err := p.configCredentialOverridesPatch.apply(
@@ -881,9 +889,8 @@ func (h *Handler) PatchClaudeKey(c *gin.Context) {
 		h, c, claudeKeyResource, func(entry *config.ClaudeKey, raw json.RawMessage) error {
 			var p struct {
 				configCredentialOverridesPatch
-				APIKey                  *string                          `json:"api-key"`
-				Priority                *int                             `json:"priority"`
-				Weight                  json.RawMessage                  `json:"weight"`
+				APIKey *string `json:"api-key"`
+				credentialPriorityPatch
 				Prefix                  *string                          `json:"prefix"`
 				BaseURL                 *string                          `json:"base-url"`
 				ProxyURL                *string                          `json:"proxy-url"`
@@ -900,10 +907,7 @@ func (h *Handler) PatchClaudeKey(c *gin.Context) {
 				return err
 			}
 			setTrimmed(p.APIKey, &entry.APIKey)
-			if p.Priority != nil {
-				entry.Priority = *p.Priority
-			}
-			if err := setCredentialWeight(p.Weight, &entry.Weight); err != nil {
+			if err := p.applyPriority(&entry.Priority, &entry.Weight); err != nil {
 				return err
 			}
 			if err := p.configCredentialOverridesPatch.apply(
@@ -1019,9 +1023,8 @@ func (h *Handler) PatchVertexCompatKey(c *gin.Context) {
 		h, c, vertexCompatKeyResource, func(entry *config.VertexCompatKey, raw json.RawMessage) error {
 			var p struct {
 				configCredentialOverridesPatch
-				APIKey                      *string                          `json:"api-key"`
-				Priority                    *int                             `json:"priority"`
-				Weight                      json.RawMessage                  `json:"weight"`
+				APIKey *string `json:"api-key"`
+				credentialPriorityPatch
 				Prefix                      *string                          `json:"prefix"`
 				BaseURL                     *string                          `json:"base-url"`
 				ClearBaseURL                bool                             `json:"clear-base-url"`
@@ -1041,10 +1044,7 @@ func (h *Handler) PatchVertexCompatKey(c *gin.Context) {
 			if err := setRequiredTrimmed(p.APIKey, &entry.APIKey); err != nil {
 				return err
 			}
-			if p.Priority != nil {
-				entry.Priority = *p.Priority
-			}
-			if err := setCredentialWeight(p.Weight, &entry.Weight); err != nil {
+			if err := p.applyPriority(&entry.Priority, &entry.Weight); err != nil {
 				return err
 			}
 			if err := p.configCredentialOverridesPatch.apply(
@@ -1549,9 +1549,8 @@ func patchCodexKey(entry *config.CodexKey, raw json.RawMessage) error {
 
 func patchCodexStyleKey(entry *config.CodexKey, raw json.RawMessage) error {
 	var p struct {
-		APIKey              *string                          `json:"api-key"`
-		Priority            *int                             `json:"priority"`
-		Weight              json.RawMessage                  `json:"weight"`
+		APIKey *string `json:"api-key"`
+		credentialPriorityPatch
 		Prefix              *string                          `json:"prefix"`
 		BaseURL             *string                          `json:"base-url"`
 		Websockets          *bool                            `json:"websockets"`
@@ -1567,10 +1566,7 @@ func patchCodexStyleKey(entry *config.CodexKey, raw json.RawMessage) error {
 		return err
 	}
 	setTrimmed(p.APIKey, &entry.APIKey)
-	if p.Priority != nil {
-		entry.Priority = *p.Priority
-	}
-	if err := setCredentialWeight(p.Weight, &entry.Weight); err != nil {
+	if err := p.applyPriority(&entry.Priority, &entry.Weight); err != nil {
 		return err
 	}
 	setTrimmed(p.Prefix, &entry.Prefix)
@@ -1666,24 +1662,28 @@ func xaiKeyRouteEqual(left, right *config.XAIKey) bool {
 	return codexKeyRouteEqual(left, right)
 }
 
+func validateCredentialKey(apiKey, baseURL string, weight *int, headers, existingHeaders map[string]string) error {
+	if err := validateResolvedAPIKeyPlaceholder(apiKey); err != nil {
+		return err
+	}
+	if err := validateBaseURL(baseURL); err != nil {
+		return err
+	}
+	if err := config.ValidateCredentialWeight(weight); err != nil {
+		return err
+	}
+	return validateConfigHeaders(headers, existingHeaders)
+}
+
 func validateGeminiKey(entry *config.GeminiKey, existing *config.GeminiKey) error {
 	if entry == nil {
 		return nil
-	}
-	if err := validateResolvedAPIKeyPlaceholder(entry.APIKey); err != nil {
-		return err
-	}
-	if err := validateBaseURL(entry.BaseURL); err != nil {
-		return err
-	}
-	if err := config.ValidateCredentialWeight(entry.Weight); err != nil {
-		return err
 	}
 	var existingHeaders map[string]string
 	if existing != nil {
 		existingHeaders = existing.Headers
 	}
-	return validateConfigHeaders(entry.Headers, existingHeaders)
+	return validateCredentialKey(entry.APIKey, entry.BaseURL, entry.Weight, entry.Headers, existingHeaders)
 }
 
 func validateClaudeKey(entry *config.ClaudeKey, existing *config.ClaudeKey) error {
@@ -1693,20 +1693,11 @@ func validateClaudeKey(entry *config.ClaudeKey, existing *config.ClaudeKey) erro
 	if err := config.ValidateClaudeFingerprintProfile(entry.FingerprintProfile); err != nil {
 		return err
 	}
-	if err := validateResolvedAPIKeyPlaceholder(entry.APIKey); err != nil {
-		return err
-	}
-	if err := validateBaseURL(entry.BaseURL); err != nil {
-		return err
-	}
-	if err := config.ValidateCredentialWeight(entry.Weight); err != nil {
-		return err
-	}
 	var existingHeaders map[string]string
 	if existing != nil {
 		existingHeaders = existing.Headers
 	}
-	return validateConfigHeaders(entry.Headers, existingHeaders)
+	return validateCredentialKey(entry.APIKey, entry.BaseURL, entry.Weight, entry.Headers, existingHeaders)
 }
 
 func validateOpenAICompatibilityEntry(
@@ -1763,20 +1754,11 @@ func validateCodexKey(entry *config.CodexKey, existing *config.CodexKey) error {
 	if entry == nil {
 		return nil
 	}
-	if err := validateResolvedAPIKeyPlaceholder(entry.APIKey); err != nil {
-		return err
-	}
-	if err := validateBaseURL(entry.BaseURL); err != nil {
-		return err
-	}
-	if err := config.ValidateCredentialWeight(entry.Weight); err != nil {
-		return err
-	}
 	var existingHeaders map[string]string
 	if existing != nil {
 		existingHeaders = existing.Headers
 	}
-	return validateConfigHeaders(entry.Headers, existingHeaders)
+	return validateCredentialKey(entry.APIKey, entry.BaseURL, entry.Weight, entry.Headers, existingHeaders)
 }
 
 func validateMetaKey(entry *config.MetaKey, existing *config.MetaKey) error {

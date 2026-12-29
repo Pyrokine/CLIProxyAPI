@@ -14,21 +14,27 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
+func newMutationTestState(t *testing.T) (string, *managementStateStore) {
+	t.Helper()
+	t.Setenv("WRITABLE_PATH", "")
+	root := t.TempDir()
+	path := filepath.Join(root, "config.yaml")
+	if err := os.WriteFile(path, []byte("port: 8317\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	store, err := openManagementStateStorePath(filepath.Join(root, "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	return path, store
+}
+
 func TestMutationYAMLCatalogFieldsRemainUncertainUntilCatalogTransaction(t *testing.T) {
 	for _, field := range []string{"oauth-model-alias: {}\n", "oauth-model-alias: null\n", "model-catalog: {}\n"} {
 		t.Run(
 			strings.TrimSpace(field), func(t *testing.T) {
-				t.Setenv("WRITABLE_PATH", "")
-				root := t.TempDir()
-				path := filepath.Join(root, "config.yaml")
-				if err := os.WriteFile(path, []byte("port: 8317\n"), 0600); err != nil {
-					t.Fatal(err)
-				}
-				store, err := openManagementStateStorePath(filepath.Join(root, "state.db"))
-				if err != nil {
-					t.Fatal(err)
-				}
-				t.Cleanup(func() { _ = store.Close() })
+				path, store := newMutationTestState(t)
 				h := &Handler{cfg: &config.Config{Port: 8317}, configFilePath: path, stateStore: store}
 				engine := gin.New()
 				engine.Use(fakeManagementAuditIdentity(), h.MutationAuditMiddleware())
@@ -62,17 +68,7 @@ func TestMutationEffectsFollowActualConfigurationAndPluginCommits(t *testing.T) 
 			}
 			t.Run(
 				name, func(t *testing.T) {
-					t.Setenv("WRITABLE_PATH", "")
-					root := t.TempDir()
-					path := filepath.Join(root, "config.yaml")
-					if err := os.WriteFile(path, []byte("port: 8317\n"), 0600); err != nil {
-						t.Fatal(err)
-					}
-					store, err := openManagementStateStorePath(filepath.Join(root, "state.db"))
-					if err != nil {
-						t.Fatal(err)
-					}
-					t.Cleanup(func() { _ = store.Close() })
+					path, store := newMutationTestState(t)
 					cfg := &config.Config{
 						Port: 8317, Plugins: config.PluginsConfig{
 							Dir: t.TempDir(), Configs: map[string]config.PluginInstanceConfig{
