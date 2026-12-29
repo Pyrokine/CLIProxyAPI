@@ -53,6 +53,8 @@ type usageReporter struct {
 	requestedTier            string
 	sentTier                 string
 	modelMu                  sync.RWMutex
+	attempt                  usage.RequestAttempt
+	previous                 usage.RequestDiagnosis
 	responseModel            string
 	upstreamModel            string
 	upstreamURL              string
@@ -125,6 +127,10 @@ func (r *usageReporter) observeUpstreamRequest(info upstreamRequestLog) {
 	r.observationMu.Unlock()
 	r.modelMu.Lock()
 	defer r.modelMu.Unlock()
+	r.beginTransport(info.URL)
+	if info.Method != "" {
+		r.attempt.Method = info.Method
+	}
 	r.upstreamURL = util.SanitizeUpstreamURL(info.URL)
 	r.responseURL = ""
 	r.responseURLSource = ""
@@ -183,11 +189,15 @@ func (r *usageReporter) observeUpstreamRequest(info upstreamRequestLog) {
 	r.responseProvider = ""
 	r.responseProviderSource = ""
 	r.modelFinal = false
-	if r.provider != "claude" {
-		r.requestSpeed = ""
+	// Claude 的 request_speed 保留客户端原值，最终请求按每次尝试记录
+	if r.billingRequestKnown {
+		r.attempt.SentSpeed = ""
 		if speed := gjson.GetBytes(info.Body, "speed"); speed.Type == gjson.String {
-			r.requestSpeed = strings.TrimSpace(speed.String())
+			r.attempt.SentSpeed = strings.ToLower(strings.TrimSpace(speed.String()))
 		}
+	}
+	if r.provider != "claude" {
+		r.requestSpeed = r.attempt.SentSpeed
 	}
 	tier := explicitServiceTierFromPayload(info.Body, "service_tier", "request.service_tier")
 	r.sentTier = ""
@@ -213,6 +223,9 @@ func (r *usageReporter) observeResponseURL(raw, source, missingStatus string) {
 	endpoint := util.SanitizeUpstreamURL(raw)
 	r.modelMu.Lock()
 	defer r.modelMu.Unlock()
+	if source == "bridge_final_url" {
+		r.attempt.Transport = "websocket_relay"
+	}
 	r.responseURL = endpoint
 	r.responseURLSource = ""
 	r.responseURLStatus = missingStatus
@@ -352,6 +365,7 @@ func newUsageReporter(
 			delegated.Store(true)
 		}
 	}
+	usage.RequestTrackerFromContext(ctx).ExpectReport()
 	provider, executorType := usageReporterProvider(providerOrExecutor)
 	rawAPIKey := apiKeyFromContext(ctx)
 	source, sourceKind, sourceRedacted := resolveUsageSource(auth, rawAPIKey)
@@ -567,6 +581,7 @@ func (r *usageReporter) observeResponseModel(payload []byte) {
 		}
 	}
 	r.observeBillingResponse(payload)
+	r.observeOutput(gjson.ParseBytes(payload))
 	if r.modelFinal {
 		return
 	}
@@ -1080,6 +1095,7 @@ func (r *usageReporter) publishRecord(ctx context.Context, record usage.Record) 
 	record.ResponseSpeed = r.responseSpeed
 	record.ResponseProvider = r.responseProvider
 	record.ResponseProviderSource = r.responseProviderSource
+	record.Diagnosis = r.requestDiagnosis(&record)
 	if r.responseModel != "" {
 		record.ResponseModel = r.responseModel
 	}
@@ -1160,6 +1176,7 @@ func failFromErrors(ctx context.Context, errs ...error) usage.Failure {
 			body = string(upstreamBody)
 		}
 		failure := cliproxyauth.UsageFailureForAttempt(ctx, err)
+		failure.Category = usage.FailureCategory(err, failure.StatusCode)
 		failure.StatusCode = clienterror.HTTPStatusFromError(err)
 		failure.Body = body
 		return failure

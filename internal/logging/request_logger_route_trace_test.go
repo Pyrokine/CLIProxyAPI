@@ -10,6 +10,26 @@ import (
 	"time"
 )
 
+func closeHomeTimeline(
+	t *testing.T, writer *homeStreamingLogWriter, client *stubHomeRequestLogClient, requestTimeline []byte,
+) homeRequestLogPayload {
+	t.Helper()
+	if errTimeline := writer.WriteRequestTimeline(requestTimeline); errTimeline != nil {
+		t.Fatalf("WriteRequestTimeline() error = %v", errTimeline)
+	}
+	if errClose := writer.Close(); errClose != nil {
+		t.Fatalf("Close() error = %v", errClose)
+	}
+	if len(client.pushed) != 1 {
+		t.Fatalf("pushed logs = %d, want 1", len(client.pushed))
+	}
+	var payload homeRequestLogPayload
+	if errUnmarshal := json.Unmarshal(client.pushed[0], &payload); errUnmarshal != nil {
+		t.Fatalf("Unmarshal() error = %v", errUnmarshal)
+	}
+	return payload
+}
+
 func TestRequestLogWritersKeepRouteTraceInPreviewTail(t *testing.T) {
 	responseBody := []byte(strings.Repeat("response-line\n", 400))
 	requestTimeline := []byte(
@@ -90,19 +110,7 @@ func TestRequestLogWritersKeepRouteTraceInPreviewTail(t *testing.T) {
 				t.Fatalf("WriteStatus() error = %v", errStatus)
 			}
 			writer.WriteChunkAsync(responseBody)
-			if errTimeline := writer.WriteRequestTimeline(requestTimeline); errTimeline != nil {
-				t.Fatalf("WriteRequestTimeline() error = %v", errTimeline)
-			}
-			if errClose := writer.Close(); errClose != nil {
-				t.Fatalf("Close() error = %v", errClose)
-			}
-			if len(client.pushed) != 1 {
-				t.Fatalf("pushed logs = %d, want 1", len(client.pushed))
-			}
-			var payload homeRequestLogPayload
-			if errUnmarshal := json.Unmarshal(client.pushed[0], &payload); errUnmarshal != nil {
-				t.Fatalf("Unmarshal() error = %v", errUnmarshal)
-			}
+			payload := closeHomeTimeline(t, writer, client, requestTimeline)
 			assertRouteTraceInPreviewTail(t, payload.RequestLog, 300)
 		},
 	)
@@ -123,19 +131,7 @@ func TestRequestLogWritersKeepRouteTraceInPreviewTail(t *testing.T) {
 				t.Fatalf("WriteStatus() error = %v", errStatus)
 			}
 			writer.WriteChunkAsync(bytes.Repeat([]byte("x"), maxInMemoryRequestLogBytes+1))
-			if errTimeline := writer.WriteRequestTimeline(requestTimeline); errTimeline != nil {
-				t.Fatalf("WriteRequestTimeline() error = %v", errTimeline)
-			}
-			if errClose := writer.Close(); errClose != nil {
-				t.Fatalf("Close() error = %v", errClose)
-			}
-			if len(client.pushed) != 1 {
-				t.Fatalf("pushed logs = %d, want 1", len(client.pushed))
-			}
-			var payload homeRequestLogPayload
-			if errUnmarshal := json.Unmarshal(client.pushed[0], &payload); errUnmarshal != nil {
-				t.Fatalf("Unmarshal() error = %v", errUnmarshal)
-			}
+			payload := closeHomeTimeline(t, writer, client, requestTimeline)
 			if !strings.Contains(payload.RequestLog, string(truncatedInMemoryRequestLog)) {
 				t.Fatalf("bounded request log does not report truncation: %s", payload.RequestLog)
 			}

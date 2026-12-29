@@ -12,9 +12,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -2545,6 +2547,18 @@ func escapeLogField(value string) string {
 	return quoted[1 : len(quoted)-1]
 }
 
+func writeMaskedHeaders(w io.Writer, headers map[string][]string) error {
+	for _, key := range slices.Sorted(maps.Keys(headers)) {
+		for _, value := range headers[key] {
+			masked := util.MaskSensitiveHeaderValue(key, value)
+			if _, err := fmt.Fprintf(w, "%s: %s\n", escapeLogField(key), escapeLogField(masked)); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 func writeRequestInfoWithBody(
 	w io.Writer,
 	url, method string,
@@ -2576,15 +2590,8 @@ func writeRequestInfoWithBody(
 	if _, errWrite := io.WriteString(w, "=== HEADERS ===\n"); errWrite != nil {
 		return errWrite
 	}
-	for key, values := range headers {
-		for _, value := range values {
-			masked := util.MaskSensitiveHeaderValue(key, value)
-			if _, errWrite := io.WriteString(
-				w, fmt.Sprintf("%s: %s\n", escapeLogField(key), escapeLogField(masked)),
-			); errWrite != nil {
-				return errWrite
-			}
-		}
+	if err := writeMaskedHeaders(w, headers); err != nil {
+		return err
 	}
 	if _, errWrite := io.WriteString(w, "\n"); errWrite != nil {
 		return errWrite
@@ -2956,13 +2963,8 @@ func writeResponseSection(
 				return err
 			}
 		}
-		for key, values := range responseHeaders {
-			for _, value := range values {
-				masked := util.MaskSensitiveHeaderValue(key, value)
-				if _, err := fmt.Fprintf(w, "%s: %s\n", escapeLogField(key), escapeLogField(masked)); err != nil {
-					return err
-				}
-			}
+		if err := writeMaskedHeaders(w, responseHeaders); err != nil {
+			return err
 		}
 		if _, err := io.WriteString(w, "\nBody:\n"); err != nil {
 			return err

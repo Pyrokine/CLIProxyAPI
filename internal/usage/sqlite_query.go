@@ -1968,12 +1968,20 @@ func prepareEventsPageQuery(
 		result.orderCol = "(SELECT name FROM dim_model WHERE id = events.model_id)"
 	case "tokens":
 		result.orderCol = "events.total_tokens"
+	case "cost":
+		result.orderCol = "events.cost_micro"
+	case "latency_ms":
+		result.orderCol = "events.latency_ms"
 	}
 	if desc {
 		result.orderDir = "DESC"
 	}
 
 	result.scanFromSQL = result.fromSQL
+	if source == "event_fields" && result.hasSearch && filterSQL == "" && result.orderCol == "events.ts_ns" {
+		// 同一时刻按 ID 排序时，避免 SQLite 为省去排序而逐行读取宽表
+		result.scanFromSQL += " INDEXED BY idx_event_fields_search_ts"
+	}
 	if source == "event_fields" && len(credF.pairs) > 1 && !modelF.active && !apiKeyF.active && !result.hasSearch &&
 		filters.Status == "" && filters.RequestID == "" && len(speeds) == 0 && len(requestedSpeeds) == 0 {
 		for _, pair := range credF.pairs {
@@ -2006,6 +2014,11 @@ func prepareEventsPageQuery(
 	return result, nil
 }
 
+func (query eventsPageQuery) orderSQL(alias string) string {
+	column := strings.ReplaceAll(query.orderCol, "events.", alias+".")
+	return " ORDER BY " + column + " " + query.orderDir + ", " + alias + ".id " + query.orderDir
+}
+
 func (query eventsPageQuery) pageSQL() string {
 	pageFromSQL := query.fromSQL
 	if query.orderCol == "events.ts_ns" {
@@ -2014,10 +2027,10 @@ func (query eventsPageQuery) pageSQL() string {
 	if !query.hasSearch && pageFromSQL == query.fromSQL {
 		return "WITH event_page AS MATERIALIZED (SELECT events." + strings.Join(eventFieldsColumns(), ",events.") +
 			" FROM " + query.fromSQL + " " + query.whereSQL +
-			" ORDER BY " + query.orderCol + " " + query.orderDir + " LIMIT ? OFFSET ?) "
+			query.orderSQL("events") + " LIMIT ? OFFSET ?) "
 	}
 	return "WITH event_ids AS MATERIALIZED (SELECT events.id FROM " + pageFromSQL + " " + query.whereSQL +
-		" ORDER BY " + query.orderCol + " " + query.orderDir + " LIMIT ? OFFSET ?), " +
+		query.orderSQL("events") + " LIMIT ? OFFSET ?), " +
 		"event_page AS MATERIALIZED (SELECT events." + strings.Join(eventFieldsColumns(), ",events.") +
 		" FROM event_ids JOIN " + query.fromSQL + " ON events.id=event_ids.id) "
 }
@@ -2088,11 +2101,12 @@ func (s *sqliteStore) queryCompactEvents(
 		eventMetadataValueSQL("events.", "cache_read_reported") + ", " +
 		eventMetadataValueSQL("events.", "cache_write_reported") + ", " +
 		eventMetadataValueSQL("events.", "billing_metadata") + ", " +
+		eventMetadataValueSQL("events.", "diagnosis") + ", " +
 		eventMetadataValueSQL("events.", "pricing_receipt_v2") + ", " +
 		metadataValue("$.executor_type") + ", " +
 		"request_log.state, request_log.home_ip " +
 		"FROM event_page AS event_fields JOIN events ON events.id=event_fields.id" + requestLogArtifactJoinSQL +
-		" ORDER BY " + pageQuery.orderCol + " " + pageQuery.orderDir
+		pageQuery.orderSQL("event_fields")
 	dataArgs := append([]any{}, pageQuery.whereArgs...)
 	dataArgs = append(dataArgs, pageSize, offset)
 
@@ -2121,7 +2135,7 @@ func (s *sqliteStore) queryCompactEvents(
 		var executorType sql.NullString
 		var cacheReadReported sql.NullBool
 		var cacheWriteReported sql.NullBool
-		var billingMetadata sql.NullString
+		var billingMetadata, diagnosis sql.NullString
 		var pricingReceiptV2 sql.NullString
 		var failed int64
 		if err = rows.Scan(
@@ -2171,6 +2185,7 @@ func (s *sqliteStore) queryCompactEvents(
 			&cacheReadReported,
 			&cacheWriteReported,
 			&billingMetadata,
+			&diagnosis,
 			&pricingReceiptV2,
 			&executorType,
 			&artifactState,
@@ -2210,6 +2225,13 @@ func (s *sqliteStore) queryCompactEvents(
 			detail.latencyRecorded = true
 		}
 		detail.RequestID = strings.TrimSpace(requestID.String)
+		if diagnosis.Valid {
+			if err = json.Unmarshal([]byte(diagnosis.String), &detail.Diagnosis); err != nil {
+				_ = rows.Close()
+				return nil, 0, fmt.Errorf("decode compact event diagnosis at ts_ns=%d: %w", tsNs, err)
+			}
+			detail.Diagnosis = coreusage.CloneDiagnosis(detail.Diagnosis)
+		}
 		detail.ReasoningEffort = strings.TrimSpace(reasoningEffort.String)
 		detail.ServiceTier = serviceTier.String
 		detail.RequestServiceTier = requestServiceTier.String
@@ -2321,7 +2343,7 @@ func (s *sqliteStore) queryEvents(
 			"events.metadata") +
 		requestLogArtifactColumns +
 		"FROM event_page AS event_fields JOIN events ON events.id=event_fields.id" + requestLogArtifactJoinSQL +
-		" ORDER BY " + pageQuery.orderCol + " " + pageQuery.orderDir
+		pageQuery.orderSQL("event_fields")
 
 	dataArgs := append([]any{}, pageQuery.whereArgs...)
 	dataArgs = append(dataArgs, pageSize, offset)

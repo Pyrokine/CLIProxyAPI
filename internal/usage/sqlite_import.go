@@ -285,6 +285,12 @@ func (csvParser) Parse(data []byte) ([]FlatDetail, error) {
 				return nil, fmt.Errorf("invalid billing metadata in CSV row %d", lineNo)
 			}
 		}
+		var diagnosis *coreusage.RequestDiagnosis
+		if raw := get(row, "diagnosis"); raw != "" {
+			if err := json.Unmarshal([]byte(raw), &diagnosis); err != nil {
+				return nil, fmt.Errorf("invalid diagnosis in CSV row %d", lineNo)
+			}
+		}
 		requestedServiceTier := get(row, "requested_service_tier")
 		serviceTier, requestServiceTier := projectRequestServiceTiers(
 			get(row, "service_tier"), get(row, "request_service_tier"), requestedServiceTier,
@@ -298,6 +304,7 @@ func (csvParser) Parse(data []byte) ([]FlatDetail, error) {
 				Provider:               get(row, "provider"),
 				APIKey:                 apiKey,
 				RequestID:              get(row, "request_id"),
+				Diagnosis:              coreusage.CloneDiagnosis(diagnosis),
 				LatencyMs:              latencyMs,
 				latencyRecorded:        get(row, "latency_ms") != "",
 				ReasoningEffort:        get(row, "reasoning_effort"),
@@ -471,6 +478,7 @@ func flattenSnapshot(snap StatisticsSnapshot) []FlatDetail {
 						LatencyMs:              d.LatencyMs,
 						latencyRecorded:        d.latencyRecorded,
 						RequestID:              strings.TrimSpace(d.RequestID),
+						Diagnosis:              coreusage.CloneDiagnosis(d.Diagnosis),
 						TimeToFirstByteMs:      d.TimeToFirstByteMs,
 						TotalDurationMs:        d.TotalDurationMs,
 						Completed:              d.Completed,

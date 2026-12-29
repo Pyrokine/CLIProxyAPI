@@ -1,11 +1,15 @@
 package logging
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/Pyrokine/CLIProxyAPI/v6/internal/util"
+	"github.com/gin-gonic/gin"
 )
 
 const RequestTimelineGinKey = "REQUEST_TIMELINE"
@@ -26,6 +30,39 @@ func NewRequestTimeline() *RequestTimeline {
 	return &RequestTimeline{
 		seen: make(map[string]struct{}),
 	}
+}
+
+// RequestReceivedAt snapshots the inbound timestamp before the Gin context is released.
+func RequestReceivedAt(ctx context.Context) time.Time {
+	c, _ := util.GinContextValue(ctx).(*gin.Context)
+	if c == nil {
+		return time.Time{}
+	}
+	value, _ := c.Get(RequestTimelineGinKey)
+	timeline, _ := value.(*RequestTimeline)
+	if timeline == nil {
+		return time.Time{}
+	}
+	timeline.mu.Lock()
+	defer timeline.mu.Unlock()
+	if len(timeline.events) == 0 || timeline.events[0].Name != "request.received" {
+		return time.Time{}
+	}
+	first := timeline.events[0]
+	if raw, ok := strings.CutPrefix(first.Detail, "captured_at="); ok {
+		if captured, err := time.Parse(time.RFC3339Nano, raw); err == nil {
+			return captured
+		}
+	}
+	return first.Timestamp
+}
+
+// RouteIdentifier applies the same bounds and exclusions as the request log.
+func RouteIdentifier(value string, maxRunes int) string {
+	if util.RedactCredentialSecrets(value) != value {
+		return ""
+	}
+	return sanitizeRouteTraceIdentifier(value, maxRunes)
 }
 
 func (t *RequestTimeline) Add(name string, detail string) {

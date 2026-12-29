@@ -320,6 +320,18 @@ func TestDeferredRequestBodyCaptureDoesNotDrainUnreadBody(t *testing.T) {
 	}
 }
 
+func postLoggedResponse(t *testing.T, router *gin.Engine, payload []byte, want int) {
+	t.Helper()
+	request := httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewReader(payload))
+	request.Header.Set("Content-Type", "application/json")
+	response := httptest.NewRecorder()
+	router.ServeHTTP(response, request)
+
+	if response.Code != want {
+		t.Fatalf("response status = %d, want %d", response.Code, want)
+	}
+}
+
 func TestRequestLoggingMiddlewareCapturesLargeErrorRequestAndDeferredAPIRequest(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
@@ -355,14 +367,7 @@ func TestRequestLoggingMiddlewareCapturesLargeErrorRequestAndDeferredAPIRequest(
 		},
 	)
 
-	request := httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewReader(payload))
-	request.Header.Set("Content-Type", "application/json")
-	response := httptest.NewRecorder()
-	router.ServeHTTP(response, request)
-
-	if response.Code != http.StatusBadRequest {
-		t.Fatalf("response status = %d, want %d", response.Code, http.StatusBadRequest)
-	}
+	postLoggedResponse(t, router, payload, http.StatusBadRequest)
 	entries, errReadDir := os.ReadDir(logsDir)
 	if errReadDir != nil {
 		t.Fatalf("read logs dir: %v", errReadDir)
@@ -414,13 +419,7 @@ func TestRequestLoggingMiddlewareCleansDeferredCaptureAfterSuccess(t *testing.T)
 		},
 	)
 
-	request := httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewReader(payload))
-	request.Header.Set("Content-Type", "application/json")
-	response := httptest.NewRecorder()
-	router.ServeHTTP(response, request)
-	if response.Code != http.StatusOK {
-		t.Fatalf("response status = %d, want %d", response.Code, http.StatusOK)
-	}
+	postLoggedResponse(t, router, payload, http.StatusOK)
 	entries, errReadDir := os.ReadDir(logsDir)
 	if errReadDir != nil {
 		t.Fatalf("read logs dir: %v", errReadDir)
@@ -499,10 +498,8 @@ func TestDecodeCapturedRequestBodyForLogWithLimitReportsDecodeFailure(t *testing
 	}
 }
 
-func TestCaptureRequestInfoDecodesZstdRequestBodyForLog(t *testing.T) {
-	gin.SetMode(gin.TestMode)
-
-	payload := []byte(`{"model":"test-model","stream":true}`)
+func zstdLogPayload(t *testing.T, payload []byte) []byte {
+	t.Helper()
 	var compressed bytes.Buffer
 	encoder, errNewWriter := zstd.NewWriter(&compressed)
 	if errNewWriter != nil {
@@ -514,7 +511,14 @@ func TestCaptureRequestInfoDecodesZstdRequestBodyForLog(t *testing.T) {
 	if errClose := encoder.Close(); errClose != nil {
 		t.Fatalf("zstd close error = %v", errClose)
 	}
-	compressedBytes := compressed.Bytes()
+	return compressed.Bytes()
+}
+
+func TestCaptureRequestInfoDecodesZstdRequestBodyForLog(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	payload := []byte(`{"model":"test-model","stream":true}`)
+	compressedBytes := zstdLogPayload(t, payload)
 
 	recorder := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(recorder)
@@ -579,21 +583,10 @@ func TestCaptureRequestInfo_BodyLimited(t *testing.T) {
 
 func TestCaptureRequestInfoOmitsOversizedDecodedZstdBody(t *testing.T) {
 	payload := bytes.Repeat([]byte{'A'}, int(maxDecodedRequestLogBodyBytes)+1)
-	var compressed bytes.Buffer
-	encoder, errNewWriter := zstd.NewWriter(&compressed)
-	if errNewWriter != nil {
-		t.Fatalf("zstd.NewWriter error = %v", errNewWriter)
-	}
-	if _, errWrite := encoder.Write(payload); errWrite != nil {
-		t.Fatalf("zstd write error = %v", errWrite)
-	}
-	if errClose := encoder.Close(); errClose != nil {
-		t.Fatalf("zstd close error = %v", errClose)
-	}
+	compressedBytes := zstdLogPayload(t, payload)
 
 	recorder := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(recorder)
-	compressedBytes := compressed.Bytes()
 	req := httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewReader(compressedBytes))
 	req.Header.Set("Content-Encoding", "zstd")
 	c.Request = req

@@ -1499,6 +1499,7 @@ func (p *Persister) querySnapshotFilteredContext(
 		detail.latencyRecorded = flat.latencyRecorded
 		detail.RequestID = flat.RequestID
 		detail.TimeToFirstByteMs = flat.TimeToFirstByteMs
+		detail.Diagnosis = flat.Diagnosis
 		detail.TotalDurationMs = flat.TotalDurationMs
 		detail.Completed = flat.Completed
 		detail.Generate = flat.Generate

@@ -46,6 +46,55 @@ func TestRouteTraceBoundsAndSanitizesEvents(t *testing.T) {
 	}
 }
 
+func TestRouteTraceSnapshotIsolatesQuotaReset(t *testing.T) {
+	const index = "0123456789abcdef"
+	trace := NewRouteTrace()
+	trace.Add(cliproxyexecutor.RouteTraceEvent{
+		Action: "route.decision",
+		Decision: &cliproxyexecutor.RouteDecisionSnapshot{
+			Strategy:  "quota-aware",
+			Providers: []string{"codex"},
+			Selected:  &cliproxyexecutor.RouteDecisionSelection{AuthIndex: index},
+			Candidates: []cliproxyexecutor.RouteDecisionCandidate{{
+				AuthIndex: index, QuotaStatus: "fresh", QuotaResetAfterMS: new(int64(1200)),
+				Native: new(true), Converted: new(false), QuotaHeadroom: new(0.5), InFlight: new(int64(2)),
+				MatchedRules: []string{"quota_aware"}, ExcludedReasons: []string{"disabled"},
+			}},
+		},
+	})
+	snapshot := func() *cliproxyexecutor.RouteDecisionSnapshot {
+		t.Helper()
+		events := trace.Snapshot().Events
+		if len(events) != 1 || events[0].Decision == nil || len(events[0].Decision.Candidates) != 1 {
+			t.Fatalf("missing route candidate: %+v", events)
+		}
+		d := events[0].Decision
+		if d.Selected == nil || d.Selected.AuthIndex != index || len(d.Providers) != 1 || d.Providers[0] != "codex" {
+			t.Fatalf("unexpected selection: %+v", d)
+		}
+		c := d.Candidates[0]
+		if c.QuotaResetAfterMS == nil || *c.QuotaResetAfterMS != 1200 ||
+			c.QuotaHeadroom == nil || *c.QuotaHeadroom != 0.5 || c.InFlight == nil || *c.InFlight != 2 {
+			t.Fatalf("unexpected candidate measurements: %+v", c)
+		}
+		if c.Native == nil || !*c.Native || c.Converted == nil || *c.Converted {
+			t.Fatalf("unexpected candidate flags: %+v", c)
+		}
+		if len(c.MatchedRules) != 1 || c.MatchedRules[0] != "quota_aware" ||
+			len(c.ExcludedReasons) != 1 || c.ExcludedReasons[0] != "disabled" {
+			t.Fatalf("unexpected candidate rules: %+v", c)
+		}
+		return d
+	}
+	first := snapshot()
+	first.Selected.AuthIndex, first.Providers[0] = "", ""
+	candidate := &first.Candidates[0]
+	*candidate.QuotaResetAfterMS, *candidate.QuotaHeadroom, *candidate.InFlight = 0, 0, 0
+	*candidate.Native, *candidate.Converted = false, true
+	candidate.MatchedRules[0], candidate.ExcludedReasons[0] = "", ""
+	snapshot()
+}
+
 func TestRouteTraceRejectsSensitiveOrUnclassifiedFields(t *testing.T) {
 	trace := NewRouteTrace()
 	trace.Add(

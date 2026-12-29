@@ -153,7 +153,8 @@ func TestEventSearchPreservesLegacyLikeAndMetadataSemantics(t *testing.T) {
 								if err != nil {
 									t.Fatal(err)
 								}
-								order := " ORDER BY " + pageQuery.orderCol + " " + pageQuery.orderDir
+								order := " ORDER BY " + pageQuery.orderCol + " " + pageQuery.orderDir +
+									", events.id " + pageQuery.orderDir
 								for _, offset := range []int{0, 3} {
 									args := append(append([]any{}, pageQuery.whereArgs...), 3, offset)
 									want := readIDs(
@@ -296,8 +297,11 @@ func BenchmarkEventAuthIndexSearch(b *testing.B) {
 				query, err := prepareEventsPageQuery(
 					b.Context(), store.db, base.UnixNano(), to.UnixNano(), filters, "timestamp", true,
 				)
-				if err != nil || query.total != matched {
-					b.Fatalf("count=%d error=%v", query.total, err)
+				if err != nil {
+					b.Fatal(err)
+				}
+				if query.total != matched {
+					b.Fatalf("count=%d want=%d", query.total, matched)
 				}
 			}
 		},
@@ -356,29 +360,13 @@ func TestEventAuthIndexSearchKeepsLargeMetadataOutOfRepeatedPredicates(t *testin
 			querySQL = prepared.pageSQL() + "SELECT ts_ns FROM event_page"
 			args = append(args, 50, 0)
 		}
-		rows, err := store.db.Query("EXPLAIN QUERY PLAN "+querySQL, args...)
-		if err != nil {
-			t.Fatal(err)
-		}
-		var plan strings.Builder
-		for rows.Next() {
-			var id, parent, unused int
-			var detail string
-			if err := rows.Scan(&id, &parent, &unused, &detail); err != nil {
-				t.Fatal(err)
-			}
-			plan.WriteString(detail + "\n")
-		}
-		if err := rows.Err(); err != nil {
-			t.Fatal(err)
-		}
-		_ = rows.Close()
-		if strings.Count(plan.String(), "LIST SUBQUERY") != 1 ||
-			!strings.Contains(plan.String(), "USING COVERING INDEX idx_event_fields_search_ts") ||
-			strings.Contains(plan.String(), "CORRELATED SCALAR SUBQUERY") ||
-			strings.Contains(plan.String(), "SEARCH dim_provider") ||
+		plan := explainTestQuery(t, store, querySQL, args...)
+		if strings.Count(plan, "LIST SUBQUERY") != 1 ||
+			!strings.Contains(plan, "USING COVERING INDEX idx_event_fields_search_ts") ||
+			strings.Contains(plan, "CORRELATED SCALAR SUBQUERY") ||
+			strings.Contains(plan, "SEARCH dim_provider") ||
 			strings.Contains(prepared.fromSQL+prepared.whereSQL, "json_") {
-			t.Fatalf("identifier search reintroduced per-event dimension or impossible speed work:\n%s", plan.String())
+			t.Fatalf("identifier search reintroduced per-event dimension or impossible speed work:\n%s", plan)
 		}
 	}
 	for _, compact := range []bool{false, true} {

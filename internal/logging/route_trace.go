@@ -142,8 +142,11 @@ func (t *RouteTrace) Snapshot() RouteTraceSnapshot {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	events := make([]cliproxyexecutor.RouteTraceEvent, len(t.events))
-	for index := range t.events {
-		events[index] = cloneRouteTraceEvent(t.events[index])
+	for index, event := range t.events {
+		if event.Decision != nil {
+			event.Decision = CloneRouteDecisionSnapshot(*event.Decision)
+		}
+		events[index] = event
 	}
 	return RouteTraceSnapshot{
 		Events:          events,
@@ -393,32 +396,31 @@ func sanitizeRouteTraceEffectScope(
 	}
 }
 
-func cloneRouteTraceEvent(event cliproxyexecutor.RouteTraceEvent) cliproxyexecutor.RouteTraceEvent {
-	if event.Decision != nil {
-		decision := *event.Decision
-		decision.Providers = append([]string(nil), decision.Providers...)
-		decision.Candidates = append([]cliproxyexecutor.RouteDecisionCandidate(nil), decision.Candidates...)
-		for index := range decision.Candidates {
-			candidate := decision.Candidates[index]
-			candidate.Native = cloneRouteTraceBool(candidate.Native)
-			candidate.Converted = cloneRouteTraceBool(candidate.Converted)
-			candidate.MatchedRules = append([]string(nil), candidate.MatchedRules...)
-			candidate.ExcludedReasons = append([]string(nil), candidate.ExcludedReasons...)
-			if candidate.QuotaHeadroom != nil {
-				candidate.QuotaHeadroom = new(*candidate.QuotaHeadroom)
-			}
-			if candidate.InFlight != nil {
-				candidate.InFlight = new(*candidate.InFlight)
-			}
-			decision.Candidates[index] = candidate
-		}
-		if decision.Selected != nil {
-			selected := *decision.Selected
-			decision.Selected = &selected
-		}
-		event.Decision = &decision
+// CloneRouteDecisionSnapshot isolates the recorded decision from later scheduler and reader updates.
+func CloneRouteDecisionSnapshot(
+	snapshot cliproxyexecutor.RouteDecisionSnapshot,
+) *cliproxyexecutor.RouteDecisionSnapshot {
+	snapshot.Providers = append([]string(nil), snapshot.Providers...)
+	snapshot.Candidates = append([]cliproxyexecutor.RouteDecisionCandidate(nil), snapshot.Candidates...)
+	for index := range snapshot.Candidates {
+		snapshot.Candidates[index] = CloneRouteDecisionCandidate(snapshot.Candidates[index])
 	}
-	return event
+	snapshot.Selected = cloneRouteTraceValue(snapshot.Selected)
+	return &snapshot
+}
+
+// CloneRouteDecisionCandidate copies the candidate's optional measurements and rule lists.
+func CloneRouteDecisionCandidate(
+	candidate cliproxyexecutor.RouteDecisionCandidate,
+) cliproxyexecutor.RouteDecisionCandidate {
+	candidate.Native = cloneRouteTraceValue(candidate.Native)
+	candidate.Converted = cloneRouteTraceValue(candidate.Converted)
+	candidate.QuotaHeadroom = cloneRouteTraceValue(candidate.QuotaHeadroom)
+	candidate.QuotaResetAfterMS = cloneRouteTraceValue(candidate.QuotaResetAfterMS)
+	candidate.InFlight = cloneRouteTraceValue(candidate.InFlight)
+	candidate.MatchedRules = append([]string(nil), candidate.MatchedRules...)
+	candidate.ExcludedReasons = append([]string(nil), candidate.ExcludedReasons...)
+	return candidate
 }
 
 func sanitizeRouteDecisionSnapshot(
@@ -469,8 +471,8 @@ func sanitizeRouteDecisionCandidate(
 	if candidate.EffectiveWeight < 0 {
 		candidate.EffectiveWeight = 0
 	}
-	candidate.Native = cloneRouteTraceBool(candidate.Native)
-	candidate.Converted = cloneRouteTraceBool(candidate.Converted)
+	candidate.Native = cloneRouteTraceValue(candidate.Native)
+	candidate.Converted = cloneRouteTraceValue(candidate.Converted)
 	candidate.Affinity = sanitizeRouteDecisionAffinity(candidate.Affinity)
 	credentialEffectKnown := strings.TrimSpace(candidate.Cooldowns.Credential.EffectKey) != ""
 	candidate.Cooldowns = cliproxyexecutor.RouteDecisionCooldowns{
@@ -644,7 +646,7 @@ func sanitizeRouteDecisionResetAuthority(value string) string {
 	}
 }
 
-func cloneRouteTraceBool(value *bool) *bool {
+func cloneRouteTraceValue[T any](value *T) *T {
 	if value == nil {
 		return nil
 	}

@@ -798,6 +798,7 @@ func requestExecutionMetadata(ctx context.Context) map[string]any {
 			meta[coreexecutor.AuthSelectionModelMetadataKey] = selectionModel
 		}
 	}
+	coreauth.BindRequestTracker(ctx, meta)
 	meta[coreexecutor.ServiceTierMetadataKey] = coreusage.ServiceTierFromContext(ctx)
 	if key != "" {
 		meta[idempotencyKeyMetadataKey] = key
@@ -1880,7 +1881,11 @@ func (h *BaseAPIHandler) executeNonStream(
 	ctx, providers, normalizedModel, reservation, errMsg := h.prepareAPIKeyExecution(
 		ctx, handlerType, modelName, allowImageModel, executionID,
 	)
+	if !internalExecution && len(responseKinds) == 0 {
+		ctx = coreusage.WithRequestTracker(ctx, modelName, false)
+	}
 	if errMsg != nil {
+		coreauth.FinishRequestUsage(ctx, errMsg.Error, errMsg.StatusCode, errMsg.Addon)
 		return nil, nil, errMsg
 	}
 	opts := coreexecutor.Options{
@@ -1905,6 +1910,7 @@ func (h *BaseAPIHandler) executeNonStream(
 	)
 	if termination != nil {
 		reservation.release(ctx, "request terminated before dispatch")
+		coreauth.FinishRequestUsage(ctx, termination.Error, termination.StatusCode, termination.Addon)
 		lifecycle.completeError(ctx, termination)
 		return nil, nil, termination
 	}
@@ -1913,6 +1919,7 @@ func (h *BaseAPIHandler) executeNonStream(
 		err = imageCredentialSelectionError(err, opts)
 		reservation.settleError(ctx, err)
 		errMsg = executionErrorMessage(err)
+		coreauth.FinishRequestUsage(ctx, err, 0, errMsg.Addon)
 		lifecycle.completeError(ctx, errMsg)
 		return nil, nil, errMsg
 	}
@@ -1941,6 +1948,7 @@ func (h *BaseAPIHandler) executeNonStream(
 		executedOpts.OriginalRequest, executedReq.Payload, resp.Payload, http.StatusOK, lifecycle.requestID(),
 		skipPluginID, internalExecution,
 	)
+	coreauth.FinishRequestUsage(ctx, nil, 0, nil)
 	lifecycle.complete(pluginapi.RequestCompletionSucceeded, http.StatusOK, nil)
 	return body, responseHeaders, nil
 }
@@ -2075,7 +2083,11 @@ func (h *BaseAPIHandler) executeStreamChunksWithAuthManager(
 	ctx, providers, normalizedModel, reservation, errMsg := h.prepareAPIKeyExecution(
 		ctx, handlerType, modelName, allowImageModel, executionID,
 	)
+	if !internalExecution {
+		ctx = coreusage.WithRequestTracker(ctx, modelName, true)
+	}
 	if errMsg != nil {
+		coreauth.FinishRequestUsage(ctx, errMsg.Error, errMsg.StatusCode, errMsg.Addon)
 		errChan := make(chan *ErrorMessage, 1)
 		errChan <- errMsg
 		close(errChan)
@@ -2101,6 +2113,7 @@ func (h *BaseAPIHandler) executeStreamChunksWithAuthManager(
 	if termination != nil {
 		errChan := make(chan *ErrorMessage, 1)
 		reservation.release(ctx, "request terminated before dispatch")
+		coreauth.FinishRequestUsage(ctx, termination.Error, termination.StatusCode, termination.Addon)
 		lifecycle.completeError(ctx, termination)
 		errChan <- termination
 		close(errChan)
@@ -2113,6 +2126,7 @@ func (h *BaseAPIHandler) executeStreamChunksWithAuthManager(
 		errChan := make(chan *ErrorMessage, 1)
 		reservation.settleError(ctx, err)
 		errMsg = executionErrorMessage(err)
+		coreauth.FinishRequestUsage(ctx, err, 0, errMsg.Addon)
 		lifecycle.completeError(ctx, errMsg)
 		errChan <- errMsg
 		close(errChan)
@@ -2282,6 +2296,7 @@ func (h *BaseAPIHandler) executeStreamChunksWithAuthManager(
 					}
 				}
 			}
+			coreauth.FinishRequestUsage(ctx, completionErr, 0, nil)
 			lifecycle.complete(completionOutcome, completionStatus, completionErr)
 		}()
 		defer close(dataChan)

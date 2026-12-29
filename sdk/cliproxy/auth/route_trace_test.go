@@ -961,6 +961,35 @@ type routeTraceEquivalenceResult struct {
 	selectedIndexCallbacks []string
 }
 
+func newTraceEquivalenceManager(
+	t *testing.T, executor *routeTraceTestExecutor, model, authA, authB string,
+) *Manager {
+	t.Helper()
+	provider := executor.Identifier()
+	manager := NewManager(nil, &FillFirstSelector{}, nil)
+	manager.SetRetryConfig(0, 0, 0)
+	manager.RegisterExecutor(executor)
+	registerRouteTraceTestAuths(
+		t,
+		manager,
+		provider,
+		model,
+		&Auth{ID: authA, Provider: provider},
+		&Auth{ID: authB, Provider: provider},
+	)
+	return manager
+}
+
+func traceSelectionMetadata(model string, authIDs, indexes *[]string) map[string]any {
+	return map[string]any{
+		cliproxyexecutor.RequestedModelMetadataKey:       model,
+		cliproxyexecutor.SelectedAuthCallbackMetadataKey: func(id string) { *authIDs = append(*authIDs, id) },
+		cliproxyexecutor.SelectedAuthIndexCallbackMetadataKey: func(index string) {
+			*indexes = append(*indexes, index)
+		},
+	}
+}
+
 func runRouteTraceCallbackEquivalenceScenario(
 	t *testing.T,
 	mode string,
@@ -998,29 +1027,9 @@ func runRouteTraceCallbackEquivalenceScenario(
 			}
 		},
 	}
-	manager := NewManager(nil, &FillFirstSelector{}, nil)
-	manager.SetRetryConfig(0, 0, 0)
-	manager.RegisterExecutor(executor)
-	registerRouteTraceTestAuths(
-		t,
-		manager,
-		provider,
-		model,
-		&Auth{ID: authA, Provider: provider},
-		&Auth{ID: authB, Provider: provider},
-	)
-
-	var selectedAuthCallbacks []string
-	var selectedIndexCallbacks []string
-	metadata := map[string]any{
-		cliproxyexecutor.RequestedModelMetadataKey: model,
-		cliproxyexecutor.SelectedAuthCallbackMetadataKey: func(authID string) {
-			selectedAuthCallbacks = append(selectedAuthCallbacks, authID)
-		},
-		cliproxyexecutor.SelectedAuthIndexCallbackMetadataKey: func(authIndex string) {
-			selectedIndexCallbacks = append(selectedIndexCallbacks, authIndex)
-		},
-	}
+	manager := newTraceEquivalenceManager(t, executor, model, authA, authB)
+	var selectedAuthCallbacks, selectedIndexCallbacks []string
+	metadata := traceSelectionMetadata(model, &selectedAuthCallbacks, &selectedIndexCallbacks)
 	if pinSelected {
 		metadata[cliproxyexecutor.PinSelectedAuthMetadataKey] = true
 	}
@@ -1190,29 +1199,9 @@ func runRouteTraceStreamEquivalenceScenario(
 			}, nil
 		},
 	}
-	manager := NewManager(nil, &FillFirstSelector{}, nil)
-	manager.SetRetryConfig(0, 0, 0)
-	manager.RegisterExecutor(executor)
-	registerRouteTraceTestAuths(
-		t,
-		manager,
-		provider,
-		model,
-		&Auth{ID: authA, Provider: provider},
-		&Auth{ID: authB, Provider: provider},
-	)
-
-	var selectedAuthCallbacks []string
-	var selectedIndexCallbacks []string
-	metadata := map[string]any{
-		cliproxyexecutor.RequestedModelMetadataKey: model,
-		cliproxyexecutor.SelectedAuthCallbackMetadataKey: func(authID string) {
-			selectedAuthCallbacks = append(selectedAuthCallbacks, authID)
-		},
-		cliproxyexecutor.SelectedAuthIndexCallbackMetadataKey: func(authIndex string) {
-			selectedIndexCallbacks = append(selectedIndexCallbacks, authIndex)
-		},
-	}
+	manager := newTraceEquivalenceManager(t, executor, model, authA, authB)
+	var selectedAuthCallbacks, selectedIndexCallbacks []string
+	metadata := traceSelectionMetadata(model, &selectedAuthCallbacks, &selectedIndexCallbacks)
 	var recorder *routeTraceTestRecorder
 	var saturatedTrace *internallogging.RouteTrace
 	switch mode {

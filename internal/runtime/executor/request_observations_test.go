@@ -791,20 +791,7 @@ func TestRequestObservationsActualExecutors(t *testing.T) {
 							"api_key": "synthetic-key", "base_url": "https://upstream.example.test",
 						}, Metadata: map[string]any{"access_token": "synthetic-key"},
 					}
-					var executor interface {
-						Execute(
-							context.Context,
-							*cliproxyauth.Auth,
-							cliproxyexecutor.Request,
-							cliproxyexecutor.Options,
-						) (cliproxyexecutor.Response, error)
-						ExecuteStream(
-							context.Context,
-							*cliproxyauth.Auth,
-							cliproxyexecutor.Request,
-							cliproxyexecutor.Options,
-						) (*cliproxyexecutor.StreamResult, error)
-					}
+					var executor cliproxyauth.ProviderExecutor
 					executor = NewOpenAICompatExecutor("openai", &config.Config{})
 					format := sdktranslator.FormatOpenAI
 					switch provider {
@@ -840,21 +827,7 @@ func TestRequestObservationsActualExecutors(t *testing.T) {
 							)
 						}
 					}
-					if stream {
-						response, err := executor.ExecuteStream(ctx, auth, req, opts)
-						if err != nil {
-							t.Fatal(err)
-						}
-						for chunk := range response.Chunks {
-							if chunk.Err != nil {
-								t.Fatal(chunk.Err)
-							}
-						}
-					} else {
-						if _, err := executor.Execute(ctx, auth, req, opts); err != nil {
-							t.Fatal(err)
-						}
-					}
+					requireExecutorPayload(t, ctx, executor, auth, req, opts, stream)
 					got := requestObservationRecord(t, records)
 					if got.Model != "routed-model" || got.ClientModel != "client-alias" ||
 						got.UpstreamModel != sentModel ||
@@ -873,6 +846,8 @@ func TestRequestObservationsActualExecutors(t *testing.T) {
 					}
 					if provider == "claude" &&
 						(sentSpeed != "fast" || got.RequestSpeed != requestedSpeed ||
+							got.Diagnosis == nil || len(got.Diagnosis.Attempts) != 1 ||
+							got.Diagnosis.Attempts[0].SentSpeed != sentSpeed ||
 							got.ResponseSpeed != "standard" || got.ResponseServiceTier != "standard") {
 						t.Fatalf(
 							"Claude speeds: requested=%q (want %q), sent=%q, returned=%q, returned tier=%q",
@@ -1095,32 +1070,7 @@ func TestRequestObservationsAIStudioBridgeFinalURL(t *testing.T) {
 					ctx, records := requestObservationCapture(t)
 					ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 					defer cancel()
-					connected := make(chan struct{})
-					manager := wsrelay.NewManager(
-						wsrelay.Options{
-							ProviderFactory: func(*http.Request) (
-								string,
-								error,
-							) {
-								return "synthetic-bridge", nil
-							}, OnConnected: func(string) { close(connected) },
-						},
-					)
-					server := httptest.NewServer(manager.Handler())
-					t.Cleanup(server.Close)
-					t.Cleanup(func() { _ = manager.Stop(context.Background()) })
-					client, handshake, err := websocket.DefaultDialer.Dial(
-						"ws"+strings.TrimPrefix(
-							server.URL, "http",
-						)+manager.Path(), nil,
-					)
-					if handshake != nil && handshake.Body != nil {
-						_ = handshake.Body.Close()
-					}
-					if err != nil {
-						t.Fatal(err)
-					}
-					t.Cleanup(func() { _ = client.Close() })
+					manager, client, connected := newAIStudioTestRelay(t, "synthetic-bridge")
 					select {
 					case <-connected:
 					case <-ctx.Done():

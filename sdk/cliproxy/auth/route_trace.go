@@ -4,16 +4,20 @@ import (
 	"context"
 	"errors"
 	"maps"
+	"net/http"
 	"slices"
 	"sort"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/Pyrokine/CLIProxyAPI/v6/internal/logging"
 	cliproxyexecutor "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/executor"
+	coreusage "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/usage"
 )
 
 const (
+	requestTrackerMetadataKey            = "__route_trace_request_usage"
 	routeTraceAttemptStateMetadataKey    = "__route_trace_attempt_state"
 	routeTraceAttemptMetadataKey         = "__route_trace_attempt"
 	routeTracePreviousAttemptMetadataKey = "__route_trace_previous_attempt"
@@ -146,7 +150,7 @@ func externalRouteTraceOptions(opts cliproxyexecutor.Options) cliproxyexecutor.O
 }
 
 func restoreRouteTraceMetadata(metadata, original map[string]any) map[string]any {
-	if routeTraceCallback(original) == nil {
+	if routeTraceCallback(original) == nil && original[requestTrackerMetadataKey] == nil {
 		return metadata
 	}
 	if metadata == nil {
@@ -314,6 +318,8 @@ func publishReservedRouteTraceEvent(metadata map[string]any, event cliproxyexecu
 }
 
 func publishRouteTraceEvent(metadata map[string]any, event cliproxyexecutor.RouteTraceEvent) {
+	tracker, _ := metadata[requestTrackerMetadataKey].(*coreusage.RequestTracker)
+	tracker.ObserveRoute(event)
 	if !reserveRouteTraceEvent(metadata, event) {
 		flushRouteTraceTruncated(metadata)
 		return
@@ -383,6 +389,8 @@ func publishAuthRouteTraceEvent(
 	auth *Auth,
 	event cliproxyexecutor.RouteTraceEvent,
 ) {
+	tracker, _ := opts.Metadata[requestTrackerMetadataKey].(*coreusage.RequestTracker)
+	tracker.ObserveRoute(event)
 	if !reserveRouteTraceEvent(opts.Metadata, event) {
 		flushRouteTraceTruncated(opts.Metadata)
 		return
@@ -443,7 +451,7 @@ func routeTraceError(
 	err error,
 	fallback string,
 ) (code string, status int, retryAfterMS int64) {
-	if routeTraceCallback(metadata) == nil {
+	if routeTraceCallback(metadata) == nil && metadata[requestTrackerMetadataKey] == nil {
 		return "", 0, 0
 	}
 	code = normalizeRouteTraceCode(fallback)
@@ -460,6 +468,9 @@ func routeTraceError(
 		return "success", 0, 0
 	}
 	status = statusCodeFromError(err)
+	if status < 100 || status > 599 {
+		status = 0
+	}
 	switch {
 	case errors.Is(err, context.Canceled):
 		code = "context_canceled"
@@ -711,35 +722,9 @@ func snapshotRouteDecisionCandidates(
 		if !exists {
 			continue
 		}
-		candidates = append(candidates, cloneRouteDecisionCandidate(candidate))
+		candidates = append(candidates, logging.CloneRouteDecisionCandidate(candidate))
 	}
 	return candidates, collector.truncated
-}
-
-func cloneRouteDecisionCandidate(
-	candidate cliproxyexecutor.RouteDecisionCandidate,
-) cliproxyexecutor.RouteDecisionCandidate {
-	candidate.Native = cloneBool(candidate.Native)
-	candidate.Converted = cloneBool(candidate.Converted)
-	candidate.MatchedRules = append([]string(nil), candidate.MatchedRules...)
-	candidate.ExcludedReasons = append([]string(nil), candidate.ExcludedReasons...)
-	if candidate.QuotaHeadroom != nil {
-		candidate.QuotaHeadroom = new(*candidate.QuotaHeadroom)
-	}
-	if candidate.QuotaResetAfterMS != nil {
-		candidate.QuotaResetAfterMS = new(*candidate.QuotaResetAfterMS)
-	}
-	if candidate.InFlight != nil {
-		candidate.InFlight = new(*candidate.InFlight)
-	}
-	return candidate
-}
-
-func cloneBool(value *bool) *bool {
-	if value == nil {
-		return nil
-	}
-	return new(*value)
 }
 
 type routeDecisionDraft struct {
@@ -996,7 +981,7 @@ func (d *routeDecisionDraft) event(opts cliproxyexecutor.Options) cliproxyexecut
 		return cliproxyexecutor.RouteTraceEvent{}
 	}
 	attempt, previousAttempt := routeTraceAttempt(opts)
-	snapshot := cloneRouteDecisionSnapshot(d.snapshot)
+	snapshot := logging.CloneRouteDecisionSnapshot(d.snapshot)
 	provider := ""
 	switch len(snapshot.Providers) {
 	case 1:
@@ -1013,7 +998,7 @@ func (d *routeDecisionDraft) event(opts cliproxyexecutor.Options) cliproxyexecut
 		Model:           snapshot.RoutedModel,
 		Action:          "route.decision",
 		Reason:          snapshot.MatchedRule,
-		Decision:        &snapshot,
+		Decision:        snapshot,
 	}
 }
 
@@ -1086,21 +1071,6 @@ func publishObservedRouteDecisionWithScope(
 		}
 	}
 	publishRouteTraceEvent(opts.Metadata, draft.event(opts))
-}
-
-func cloneRouteDecisionSnapshot(
-	snapshot cliproxyexecutor.RouteDecisionSnapshot,
-) cliproxyexecutor.RouteDecisionSnapshot {
-	snapshot.Providers = append([]string(nil), snapshot.Providers...)
-	snapshot.Candidates = append([]cliproxyexecutor.RouteDecisionCandidate(nil), snapshot.Candidates...)
-	for index := range snapshot.Candidates {
-		snapshot.Candidates[index] = cloneRouteDecisionCandidate(snapshot.Candidates[index])
-	}
-	if snapshot.Selected != nil {
-		selected := *snapshot.Selected
-		snapshot.Selected = &selected
-	}
-	return snapshot
 }
 
 func routeDecisionCooldowns(auth *Auth, model string, now time.Time) cliproxyexecutor.RouteDecisionCooldowns {
@@ -1268,4 +1238,52 @@ func schedulerRouteTraceReason(strategy schedulerStrategy) string {
 	default:
 		return "custom"
 	}
+}
+
+// BindRequestTracker uses the dispatch events even when full route logging is disabled.
+func BindRequestTracker(ctx context.Context, metadata map[string]any) {
+	if tracker := coreusage.RequestTrackerFromContext(ctx); tracker != nil {
+		metadata[requestTrackerMetadataKey] = tracker
+	}
+}
+
+func diagnosisRetryAfter(err error, headers http.Header) *time.Duration {
+	if wait := routeTraceRetryAfter(err); wait != nil && *wait >= 0 {
+		return wait
+	}
+	if headers == nil {
+		var source interface{ Headers() http.Header }
+		if errors.As(err, &source) {
+			headers = source.Headers()
+		}
+	}
+	return retryAfterFromHeaders(headers, time.Now())
+}
+
+// ResponseRetryAfter reads only the retry headers observed for this attempt.
+func ResponseRetryAfter(headers http.Header, now time.Time) *time.Duration {
+	return retryAfterFromHeaders(headers, now)
+}
+
+// FinishRequestUsage records the final handler outcome, independently of the provider attempts.
+func FinishRequestUsage(ctx context.Context, err error, localStatus int, headers http.Header) {
+	tracker := coreusage.RequestTrackerFromContext(ctx)
+	if tracker == nil {
+		return
+	}
+	var failure coreusage.FailureSummary
+	if err != nil || localStatus >= 400 {
+		status := statusCodeFromError(err)
+		if localStatus >= 400 && localStatus <= 599 {
+			status = localStatus
+		}
+		failure.StatusCode = status
+		failure.Category = coreusage.FailureCategory(err, status)
+		failure.Stage = "delivery"
+		if failure.Category == "cooldown" {
+			failure.Stage = "routing"
+		}
+		failure.SetRetryAfter(diagnosisRetryAfter(err, headers), time.Now())
+	}
+	tracker.Finish(ctx, failure)
 }

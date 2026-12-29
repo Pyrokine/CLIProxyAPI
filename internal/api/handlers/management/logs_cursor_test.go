@@ -485,6 +485,11 @@ func TestGetLogsZeroOffsetCursorWithPartialLineReadsAcrossRotation(t *testing.T)
 func getEmptyMainLogCursor(t *testing.T, dir string) (string, logCursor) {
 	t.Helper()
 	writeMainLog(t, dir, "")
+	return readEmptyMainLogCursor(t, dir)
+}
+
+func readEmptyMainLogCursor(t *testing.T, dir string) (string, logCursor) {
+	t.Helper()
 	initial := performGetLogs(t, newLogsTestHandler(dir, true), "/v0/management/logs?limit=1")
 	if initial.NextCursor == "" {
 		t.Fatal("initial next-cursor is empty")
@@ -603,17 +608,7 @@ func TestGetLogsZeroOffsetCursorWithEmptyFileResetsWhenRotationModTimeAmbiguous(
 	if err := os.Chtimes(mainPath, fixedModTime, fixedModTime); err != nil {
 		t.Fatalf("set initial main mtime: %v", err)
 	}
-	initial := performGetLogs(t, newLogsTestHandler(dir, true), "/v0/management/logs?limit=1")
-	if initial.NextCursor == "" {
-		t.Fatal("initial next-cursor is empty")
-	}
-	cursor, errCursor := decodeLogCursor(initial.NextCursor)
-	if errCursor != nil {
-		t.Fatalf("decode initial cursor: %v", errCursor)
-	}
-	if cursor.Offset != 0 || cursor.Size != 0 {
-		t.Fatalf("cursor offset/size = %d/%d, want empty zero offset", cursor.Offset, cursor.Size)
-	}
+	initialCursor, _ := readEmptyMainLogCursor(t, dir)
 
 	first := "[2026-06-15 10:00:01] first"
 	second := "[2026-06-15 10:00:02] second"
@@ -630,7 +625,7 @@ func TestGetLogsZeroOffsetCursorWithEmptyFileResetsWhenRotationModTimeAmbiguous(
 	}
 
 	resp := performGetLogs(
-		t, newLogsTestHandler(dir, true), "/v0/management/logs?cursor="+url.QueryEscape(initial.NextCursor)+"&limit=2",
+		t, newLogsTestHandler(dir, true), "/v0/management/logs?cursor="+url.QueryEscape(initialCursor)+"&limit=2",
 	)
 	wantLines := []string{first, second}
 	if !reflect.DeepEqual(resp.Lines, utcLogLines(wantLines)) {

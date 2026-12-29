@@ -310,6 +310,7 @@ func recordAPIResponseMetadata(
 	headers http.Header,
 	responses ...*http.Response,
 ) {
+	usageReporterFromContext(ctx).observeResponseStatus(status, headers, "http")
 	usageReporterFromContext(ctx).observeHTTPResponseURL(responses, "http_response_request_url")
 	usageReporterFromContext(ctx).observeUpstreamHeaders(headers)
 	logging.SetResponseHeaders(ctx, headers)
@@ -352,6 +353,7 @@ func recordAPIResponseError(ctx context.Context, cfg *config.Config, err error, 
 		response := responses[0]
 		recordAPIResponseMetadata(ctx, cfg, response.StatusCode, response.Header.Clone(), response)
 	}
+	usageReporterFromContext(ctx).observeTransportError(err, "")
 	if cfg == nil || cfg.CommercialMode || err == nil {
 		return
 	}
@@ -468,6 +470,7 @@ func recordAPIWebsocketHandshake(
 	headers http.Header,
 	responses ...*http.Response,
 ) {
+	usageReporterFromContext(ctx).observeResponseStatus(status, headers, "websocket")
 	usageReporterFromContext(ctx).observeHTTPResponseURL(responses, "ws_handshake_request_url")
 	usageReporterFromContext(ctx).observeUpstreamHeaders(headers)
 	logging.SetResponseHeaders(ctx, headers)
@@ -505,6 +508,7 @@ func recordAPIWebsocketUpgradeRejection(
 ) {
 	defer func() {
 		reporter := usageReporterFromContext(ctx)
+		reporter.observeResponseStatus(status, headers, "websocket")
 		reporter.observeHTTPResponseURL(responses, "ws_handshake_request_url")
 		reporter.observeUpstreamHeaders(headers)
 	}()
@@ -569,6 +573,7 @@ func appendAPIWebsocketResponse(ctx context.Context, cfg *config.Config, payload
 }
 
 func recordAPIWebsocketError(ctx context.Context, cfg *config.Config, stage string, err error) {
+	usageReporterFromContext(ctx).observeTransportError(err, stage)
 	if !requestLogCaptureEnabled(cfg) || err == nil {
 		return
 	}
@@ -1134,9 +1139,10 @@ func isClaudeTokenEvent(root gjson.Result) bool {
 }
 
 func isGeminiTokenEvent(root gjson.Result) bool {
-	if root.Get("response.error").Exists() {
-		return true
-	}
+	return root.Get("response.error").Exists() || geminiOutputOrFinish(root, true)
+}
+
+func geminiOutputOrFinish(root gjson.Result, includeFinish bool) bool {
 	candidates := root.Get("candidates")
 	if !candidates.Exists() {
 		candidates = root.Get("response.candidates")
@@ -1151,7 +1157,7 @@ func isGeminiTokenEvent(root gjson.Result) bool {
 				return true
 			}
 		}
-		if candidate.Get("finishReason").String() != "" {
+		if includeFinish && candidate.Get("finishReason").String() != "" {
 			return true
 		}
 	}

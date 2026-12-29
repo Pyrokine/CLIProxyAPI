@@ -26,42 +26,43 @@ const (
 )
 
 type eventMetadata struct {
-	LatencyMs              *int64                     `json:"latency_ms,omitempty"`
-	RequestID              string                     `json:"request_id,omitempty"`
-	TimeToFirstByteMs      int64                      `json:"time_to_first_byte_ms,omitempty"`
-	TotalDurationMs        int64                      `json:"total_duration_ms,omitempty"`
-	Completed              bool                       `json:"completed"`
-	Generate               *bool                      `json:"generate,omitempty"`
-	ClientIP               string                     `json:"client_ip,omitempty"`
-	XForwardedFor          string                     `json:"x_forwarded_for,omitempty"`
-	UserAgent              string                     `json:"user_agent,omitempty"`
-	AccountingVersion      int                        `json:"accounting_version,omitempty"`
-	TokenBreakdown         *coreusage.TokenBreakdown  `json:"token_breakdown,omitempty"`
-	ReasoningEffort        string                     `json:"reasoning_effort,omitempty"`
-	ServiceTier            string                     `json:"service_tier,omitempty"`
-	RequestServiceTier     string                     `json:"request_service_tier,omitempty"`
-	ClientTierObserved     bool                       `json:"request_service_tier_observed,omitempty"`
-	SentServiceTier        string                     `json:"sent_service_tier,omitempty"`
-	ResponseServiceTier    string                     `json:"response_service_tier,omitempty"`
-	RequestSpeed           string                     `json:"request_speed,omitempty"`
-	ResponseSpeed          string                     `json:"response_speed,omitempty"`
-	CacheReadReported      bool                       `json:"cache_read_reported,omitempty"`
-	CacheWriteReported     *bool                      `json:"cache_write_reported,omitempty"`
-	BillingMetadata        *coreusage.BillingMetadata `json:"billing_metadata,omitempty"`
-	ClientModel            string                     `json:"client_model,omitempty"`
-	UpstreamURL            string                     `json:"upstream_url,omitempty"`
-	ResponseURL            string                     `json:"response_url,omitempty"`
-	ResponseURLSource      string                     `json:"response_url_source,omitempty"`
-	ResponseURLStatus      string                     `json:"response_url_status,omitempty"`
-	UpstreamNextHopStatus  string                     `json:"upstream_next_hop_status,omitempty"`
-	UpstreamModel          string                     `json:"upstream_model,omitempty"`
-	ResponseModel          string                     `json:"response_model,omitempty"`
-	ResponseProvider       string                     `json:"response_provider,omitempty"`
-	ResponseProviderSource string                     `json:"response_provider_source,omitempty"`
-	ExecutorType           string                     `json:"executor_type,omitempty"`
-	Thinking               *Thinking                  `json:"thinking,omitempty"`
-	ResponseHeaders        http.Header                `json:"response_headers,omitempty"`
-	Truncated              bool                       `json:"truncated,omitempty"`
+	LatencyMs              *int64                      `json:"latency_ms,omitempty"`
+	RequestID              string                      `json:"request_id,omitempty"`
+	Diagnosis              *coreusage.RequestDiagnosis `json:"diagnosis,omitempty"`
+	TimeToFirstByteMs      int64                       `json:"time_to_first_byte_ms,omitempty"`
+	TotalDurationMs        int64                       `json:"total_duration_ms,omitempty"`
+	Completed              bool                        `json:"completed"`
+	Generate               *bool                       `json:"generate,omitempty"`
+	ClientIP               string                      `json:"client_ip,omitempty"`
+	XForwardedFor          string                      `json:"x_forwarded_for,omitempty"`
+	UserAgent              string                      `json:"user_agent,omitempty"`
+	AccountingVersion      int                         `json:"accounting_version,omitempty"`
+	TokenBreakdown         *coreusage.TokenBreakdown   `json:"token_breakdown,omitempty"`
+	ReasoningEffort        string                      `json:"reasoning_effort,omitempty"`
+	ServiceTier            string                      `json:"service_tier,omitempty"`
+	RequestServiceTier     string                      `json:"request_service_tier,omitempty"`
+	ClientTierObserved     bool                        `json:"request_service_tier_observed,omitempty"`
+	SentServiceTier        string                      `json:"sent_service_tier,omitempty"`
+	ResponseServiceTier    string                      `json:"response_service_tier,omitempty"`
+	RequestSpeed           string                      `json:"request_speed,omitempty"`
+	ResponseSpeed          string                      `json:"response_speed,omitempty"`
+	CacheReadReported      bool                        `json:"cache_read_reported,omitempty"`
+	CacheWriteReported     *bool                       `json:"cache_write_reported,omitempty"`
+	BillingMetadata        *coreusage.BillingMetadata  `json:"billing_metadata,omitempty"`
+	ClientModel            string                      `json:"client_model,omitempty"`
+	UpstreamURL            string                      `json:"upstream_url,omitempty"`
+	ResponseURL            string                      `json:"response_url,omitempty"`
+	ResponseURLSource      string                      `json:"response_url_source,omitempty"`
+	ResponseURLStatus      string                      `json:"response_url_status,omitempty"`
+	UpstreamNextHopStatus  string                      `json:"upstream_next_hop_status,omitempty"`
+	UpstreamModel          string                      `json:"upstream_model,omitempty"`
+	ResponseModel          string                      `json:"response_model,omitempty"`
+	ResponseProvider       string                      `json:"response_provider,omitempty"`
+	ResponseProviderSource string                      `json:"response_provider_source,omitempty"`
+	ExecutorType           string                      `json:"executor_type,omitempty"`
+	Thinking               *Thinking                   `json:"thinking,omitempty"`
+	ResponseHeaders        http.Header                 `json:"response_headers,omitempty"`
+	Truncated              bool                        `json:"truncated,omitempty"`
 }
 
 func validEventTokenBreakdown(d *FlatDetail) (*coreusage.TokenBreakdown, error) {
@@ -106,6 +107,7 @@ func encodeEventMetadata(d *FlatDetail) (any, error) {
 	meta := eventMetadata{
 		LatencyMs:              recordedLatencyValue(d.LatencyMs, d.latencyRecorded),
 		RequestID:              strings.TrimSpace(d.RequestID),
+		Diagnosis:              coreusage.CloneDiagnosis(d.Diagnosis),
 		TimeToFirstByteMs:      d.TimeToFirstByteMs,
 		TotalDurationMs:        d.TotalDurationMs,
 		Completed:              d.Completed,
@@ -143,7 +145,7 @@ func encodeEventMetadata(d *FlatDetail) (any, error) {
 	}
 	boundEventMetadata(&meta)
 	if meta.LatencyMs == nil && meta.RequestID == "" && meta.TimeToFirstByteMs <= 0 && meta.TotalDurationMs <= 0 &&
-		!meta.Completed &&
+		meta.Diagnosis == nil && !meta.Completed &&
 		meta.Generate != nil &&
 		*meta.Generate &&
 		meta.ClientIP == "" &&
@@ -180,6 +182,15 @@ func encodeEventMetadata(d *FlatDetail) (any, error) {
 	raw, err := json.Marshal(meta)
 	if err != nil {
 		return nil, fmt.Errorf("encode event metadata: %w", err)
+	}
+	for len(raw) > maxEventMetadataBytes && meta.Diagnosis != nil && len(meta.Diagnosis.Attempts) > 1 {
+		meta.Diagnosis.Attempts = meta.Diagnosis.Attempts[1:]
+		meta.Diagnosis.Omitted++
+		meta.Truncated = true
+		raw, err = json.Marshal(meta)
+		if err != nil {
+			return nil, fmt.Errorf("encode bounded diagnosis: %w", err)
+		}
 	}
 	if len(raw) > maxEventMetadataBytes {
 		meta.ResponseHeaders = nil
@@ -351,6 +362,7 @@ func decodeEventMetadata(d *FlatDetail, raw sql.NullString) error {
 		return nil
 	}
 	d.Generate = true
+	d.Diagnosis = nil
 	d.generateRecorded = false
 	d.LatencyMs = 0
 	d.latencyRecorded = false
@@ -369,6 +381,7 @@ func decodeEventMetadata(d *FlatDetail, raw sql.NullString) error {
 		d.LatencyMs = *meta.LatencyMs
 	}
 	d.RequestID = strings.TrimSpace(meta.RequestID)
+	d.Diagnosis = coreusage.CloneDiagnosis(meta.Diagnosis)
 	d.TimeToFirstByteMs = meta.TimeToFirstByteMs
 	d.TotalDurationMs = meta.TotalDurationMs
 	d.Completed = meta.Completed
@@ -451,8 +464,7 @@ func cloneThinking(src *Thinking) *Thinking {
 	}
 	dst := *src
 	if src.Budget != nil {
-		dst.Budget = new(int)
-		*dst.Budget = *src.Budget
+		dst.Budget = new(*src.Budget)
 	}
 	if dst.Intensity == "" && dst.Mode == "" && dst.Level == "" && dst.Budget == nil {
 		return nil

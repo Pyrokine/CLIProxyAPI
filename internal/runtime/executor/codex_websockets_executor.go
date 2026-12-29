@@ -576,6 +576,7 @@ func (e *codexWebsocketsExecutor) Execute(
 		recordAPIWebsocketError(ctx, e.cfg, "dial", normalizedDialErr)
 		if converted && canRetryCodexHTTP(ctx, opts, respHS, normalizedDialErr, readErr) {
 			fallback = true
+			reporter.recordTransportRetry(ctx)
 			return e.codexExecutor.Execute(originalCtx, auth, originalReq, originalOpts)
 		}
 		return resp, normalizedDialErr
@@ -897,6 +898,7 @@ func (e *codexWebsocketsExecutor) ExecuteStream(
 		}
 		if converted && canRetryCodexHTTP(ctx, opts, respHS, normalizedDialErr, readErr) {
 			fallback = true
+			reporter.recordTransportRetry(ctx)
 			return e.codexExecutor.ExecuteStream(originalCtx, auth, originalReq, originalOpts)
 		}
 		return nil, normalizedDialErr

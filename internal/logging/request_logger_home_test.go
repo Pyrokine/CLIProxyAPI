@@ -400,6 +400,27 @@ func TestFileRequestLogger_HomeEnabled_ReturnsStreamingCloseErrorWhenHeartbeatUn
 	}
 }
 
+func readFirstRequestLog(t *testing.T, logsDir string) []byte {
+	t.Helper()
+	entries, errRead := os.ReadDir(logsDir)
+	if errRead != nil {
+		t.Fatalf("failed to read logs dir: %v", errRead)
+	}
+	var logContent []byte
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		content, errFile := os.ReadFile(logsDir + string(os.PathSeparator) + entry.Name())
+		if errFile != nil {
+			t.Fatalf("failed to read request log file: %v", errFile)
+		}
+		logContent = content
+		break
+	}
+	return logContent
+}
+
 func TestFileRequestLogger_HomeEnabled_DoesNotForwardForcedErrorLogsWhenRequestLogDisabled(t *testing.T) {
 	original := currentHomeRequestLogClient
 	defer func() {
@@ -441,22 +462,7 @@ func TestFileRequestLogger_HomeEnabled_DoesNotForwardForcedErrorLogsWhenRequestL
 		t.Fatalf("home pushed records = %d, want 0", len(stub.pushed))
 	}
 
-	entries, errRead := os.ReadDir(logsDir)
-	if errRead != nil {
-		t.Fatalf("failed to read logs dir: %v", errRead)
-	}
-	var logContent []byte
-	for _, entry := range entries {
-		if entry.IsDir() {
-			continue
-		}
-		content, errFile := os.ReadFile(logsDir + string(os.PathSeparator) + entry.Name())
-		if errFile != nil {
-			t.Fatalf("failed to read request log file: %v", errFile)
-		}
-		logContent = content
-		break
-	}
+	logContent := readFirstRequestLog(t, logsDir)
 	if len(logContent) == 0 {
 		t.Fatal("expected local forced error log file when request-log disabled")
 	}
@@ -467,6 +473,37 @@ func TestFileRequestLogger_HomeEnabled_DoesNotForwardForcedErrorLogsWhenRequestL
 	} {
 		if bytes.Contains(logContent, []byte(secret)) {
 			t.Fatalf("forced error log contains raw secret %q: %q", secret, string(logContent))
+		}
+	}
+}
+
+func closeStreamingWriterConcurrently(t *testing.T, writer StreamingLogWriter) {
+	t.Helper()
+	const closeCount = 8
+	start := make(chan struct{})
+	errs := make(chan error, closeCount)
+	var wg sync.WaitGroup
+	wg.Add(closeCount + 1)
+	go func() {
+		defer wg.Done()
+		<-start
+		for range 200 {
+			writer.WriteChunkAsync([]byte("data: concurrent\n\n"))
+		}
+	}()
+	for range closeCount {
+		go func() {
+			defer wg.Done()
+			<-start
+			errs <- writer.Close()
+		}()
+	}
+	close(start)
+	wg.Wait()
+	close(errs)
+	for errClose := range errs {
+		if errClose != nil {
+			t.Fatalf("Close error: %v", errClose)
 		}
 	}
 }
@@ -509,33 +546,7 @@ func TestFileStreamingLogWriterConcurrentCloseWritesAPIWebsocketTimelineSource(t
 		t.Fatalf("WriteStatus error: %v", errStatus)
 	}
 
-	const closeCount = 8
-	start := make(chan struct{})
-	errs := make(chan error, closeCount)
-	var wg sync.WaitGroup
-	wg.Add(closeCount + 1)
-	go func() {
-		defer wg.Done()
-		<-start
-		for range 200 {
-			writer.WriteChunkAsync([]byte("data: concurrent\n\n"))
-		}
-	}()
-	for range closeCount {
-		go func() {
-			defer wg.Done()
-			<-start
-			errs <- writer.Close()
-		}()
-	}
-	close(start)
-	wg.Wait()
-	close(errs)
-	for errClose := range errs {
-		if errClose != nil {
-			t.Fatalf("Close error: %v", errClose)
-		}
-	}
+	closeStreamingWriterConcurrently(t, writer)
 	writer.WriteChunkAsync([]byte("data: after-close\n\n"))
 
 	entries, errRead := os.ReadDir(logsDir)
@@ -615,33 +626,7 @@ func TestHomeStreamingLogWriterConcurrentCloseWritesAPIWebsocketTimelineSource(t
 	}
 	writer.WriteChunkAsync([]byte("data: {\"ok\":true}\n\n"))
 
-	const closeCount = 8
-	start := make(chan struct{})
-	errs := make(chan error, closeCount)
-	var wg sync.WaitGroup
-	wg.Add(closeCount + 1)
-	go func() {
-		defer wg.Done()
-		<-start
-		for range 200 {
-			writer.WriteChunkAsync([]byte("data: concurrent\n\n"))
-		}
-	}()
-	for range closeCount {
-		go func() {
-			defer wg.Done()
-			<-start
-			errs <- writer.Close()
-		}()
-	}
-	close(start)
-	wg.Wait()
-	close(errs)
-	for errClose := range errs {
-		if errClose != nil {
-			t.Fatalf("Close error: %v", errClose)
-		}
-	}
+	closeStreamingWriterConcurrently(t, writer)
 	if len(stub.pushed) != 1 {
 		t.Fatalf("home pushed records = %d, want 1", len(stub.pushed))
 	}
@@ -722,22 +707,7 @@ func TestFileRequestLogger_AllSourcesWritesAndCleansFileBackedSections(t *testin
 		t.Fatalf("LogRequestWithOptionsAndAllSources error: %v", errLog)
 	}
 
-	entries, errRead := os.ReadDir(logsDir)
-	if errRead != nil {
-		t.Fatalf("failed to read logs dir: %v", errRead)
-	}
-	var logContent []byte
-	for _, entry := range entries {
-		if entry.IsDir() {
-			continue
-		}
-		content, errFile := os.ReadFile(logsDir + string(os.PathSeparator) + entry.Name())
-		if errFile != nil {
-			t.Fatalf("failed to read request log file: %v", errFile)
-		}
-		logContent = content
-		break
-	}
+	logContent := readFirstRequestLog(t, logsDir)
 	if len(logContent) == 0 {
 		t.Fatal("expected request log file")
 	}

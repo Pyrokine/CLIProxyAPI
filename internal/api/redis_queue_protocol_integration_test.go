@@ -217,6 +217,22 @@ func readRESPArrayOfBulkStrings(r *bufio.Reader) ([][]byte, error) {
 	return out, nil
 }
 
+func dialRedisTestServer(t *testing.T, server *Server, timeout time.Duration) net.Conn {
+	t.Helper()
+	addr, stop := startRedisMuxListener(t, server)
+	t.Cleanup(stop)
+
+	conn, errDial := net.DialTimeout("tcp", addr, time.Second)
+	if errDial != nil {
+		t.Fatalf("failed to dial redis listener: %v", errDial)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	if err := conn.SetDeadline(time.Now().Add(timeout)); err != nil {
+		t.Fatal(err)
+	}
+	return conn
+}
+
 func TestRedisProtocol_ManagementDisabled_RejectsConnection(t *testing.T) {
 	t.Setenv("MANAGEMENT_PASSWORD", "")
 	redisqueue.SetEnabled(false)
@@ -226,16 +242,7 @@ func TestRedisProtocol_ManagementDisabled_RejectsConnection(t *testing.T) {
 		t.Fatalf("expected managementRoutesEnabled to be false")
 	}
 
-	addr, stop := startRedisMuxListener(t, server)
-	t.Cleanup(stop)
-
-	conn, errDial := net.DialTimeout("tcp", addr, time.Second)
-	if errDial != nil {
-		t.Fatalf("failed to dial redis listener: %v", errDial)
-	}
-	t.Cleanup(func() { _ = conn.Close() })
-
-	_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+	conn := dialRedisTestServer(t, server, 2*time.Second)
 	if errWrite := writeTestRESPCommand(conn, "PING"); errWrite != nil {
 		t.Fatalf("failed to write RESP command: %v", errWrite)
 	}
@@ -251,7 +258,8 @@ func TestRedisProtocol_ManagementDisabled_RejectsConnection(t *testing.T) {
 	}
 }
 
-func TestRedisProtocol_RejectsOversizedBulkStringBeforeAuth(t *testing.T) {
+func dialRedisBeforeAuth(t *testing.T) net.Conn {
+	t.Helper()
 	const managementPassword = "test-management-password"
 
 	t.Setenv("MANAGEMENT_PASSWORD", managementPassword)
@@ -259,17 +267,12 @@ func TestRedisProtocol_RejectsOversizedBulkStringBeforeAuth(t *testing.T) {
 	t.Cleanup(func() { redisqueue.SetEnabled(false) })
 
 	server := newTestServer(t)
-	addr, stop := startRedisMuxListener(t, server)
-	t.Cleanup(stop)
+	return dialRedisTestServer(t, server, 2*time.Second)
+}
 
-	conn, errDial := net.DialTimeout("tcp", addr, time.Second)
-	if errDial != nil {
-		t.Fatalf("failed to dial redis listener: %v", errDial)
-	}
-	t.Cleanup(func() { _ = conn.Close() })
-
+func TestRedisProtocol_RejectsOversizedBulkStringBeforeAuth(t *testing.T) {
+	conn := dialRedisBeforeAuth(t)
 	reader := bufio.NewReader(conn)
-	_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
 	if _, errWrite := fmt.Fprintf(conn, "*2\r\n$4\r\nAUTH\r\n$%d\r\n", redisMaxBulkStringSize+1); errWrite != nil {
 		t.Fatalf("failed to write oversized AUTH command: %v", errWrite)
 	}
@@ -282,24 +285,8 @@ func TestRedisProtocol_RejectsOversizedBulkStringBeforeAuth(t *testing.T) {
 }
 
 func TestRedisProtocol_RejectsOversizedLineBeforeAuth(t *testing.T) {
-	const managementPassword = "test-management-password"
-
-	t.Setenv("MANAGEMENT_PASSWORD", managementPassword)
-	redisqueue.SetEnabled(false)
-	t.Cleanup(func() { redisqueue.SetEnabled(false) })
-
-	server := newTestServer(t)
-	addr, stop := startRedisMuxListener(t, server)
-	t.Cleanup(stop)
-
-	conn, errDial := net.DialTimeout("tcp", addr, time.Second)
-	if errDial != nil {
-		t.Fatalf("failed to dial redis listener: %v", errDial)
-	}
-	t.Cleanup(func() { _ = conn.Close() })
-
+	conn := dialRedisBeforeAuth(t)
 	reader := bufio.NewReader(conn)
-	_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
 	line := strings.Repeat("1", redisMaxLineSize+1)
 	if _, errWrite := fmt.Fprintf(conn, "*%s\r\n", line); errWrite != nil {
 		t.Fatalf("failed to write oversized RESP line: %v", errWrite)
@@ -360,16 +347,7 @@ func TestRedisProtocol_HomeEnabled_DisablesConnection(t *testing.T) {
 	server.cfg.Home.Enabled = true
 	redisqueue.SetEnabled(true)
 
-	addr, stop := startRedisMuxListener(t, server)
-	t.Cleanup(stop)
-
-	conn, errDial := net.DialTimeout("tcp", addr, time.Second)
-	if errDial != nil {
-		t.Fatalf("failed to dial redis listener: %v", errDial)
-	}
-	t.Cleanup(func() { _ = conn.Close() })
-
-	_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+	conn := dialRedisTestServer(t, server, 2*time.Second)
 	_ = writeTestRESPCommand(conn, "PING")
 
 	if msg, err := readTestRESPError(bufio.NewReader(conn)); err != nil {
@@ -402,18 +380,8 @@ func TestRedisProtocol_AUTH_And_PopContracts(t *testing.T) {
 		t.Fatalf("expected managementRoutesEnabled to be true")
 	}
 
-	addr, stop := startRedisMuxListener(t, server)
-	t.Cleanup(stop)
-
-	conn, errDial := net.DialTimeout("tcp", addr, time.Second)
-	if errDial != nil {
-		t.Fatalf("failed to dial redis listener: %v", errDial)
-	}
-	t.Cleanup(func() { _ = conn.Close() })
-
+	conn := dialRedisTestServer(t, server, 5*time.Second)
 	reader := bufio.NewReader(conn)
-
-	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
 
 	if errWrite := writeTestRESPCommand(conn, "AUTH", managementPassword); errWrite != nil {
 		t.Fatalf("failed to write AUTH command: %v", errWrite)

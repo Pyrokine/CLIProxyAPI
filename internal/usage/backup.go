@@ -57,63 +57,64 @@ type usageBackupKeyDerivation struct {
 }
 
 type usageBackupEvent struct {
-	Fingerprint            string                     `json:"fingerprint,omitempty"`
-	Timestamp              time.Time                  `json:"timestamp"`
-	Model                  string                     `json:"model"`
-	Source                 string                     `json:"source"`
-	AuthIndex              string                     `json:"auth_index"`
-	APIKeyIdentity         string                     `json:"api_key_identity,omitempty"`
-	Provider               string                     `json:"provider"`
-	LatencyMs              *int64                     `json:"latency_ms,omitempty"`
-	RequestID              string                     `json:"request_id,omitempty"`
-	RequestLogState        logging.RequestLogState    `json:"request_log_state,omitempty"`
-	RequestLogLocation     logging.RequestLogLocation `json:"request_log_location,omitempty"`
-	RequestLogFileName     string                     `json:"request_log_file_name,omitempty"`
-	RequestLogHomeIP       string                     `json:"request_log_home_ip,omitempty"`
-	RequestLogReason       string                     `json:"request_log_reason,omitempty"`
-	RequestLogRevision     int64                      `json:"request_log_revision,omitempty"`
-	RequestLogUpdatedAt    time.Time                  `json:"request_log_updated_at,omitzero"`
-	TimeToFirstByteMs      int64                      `json:"time_to_first_byte_ms,omitempty"`
-	TotalDurationMs        int64                      `json:"total_duration_ms,omitempty"`
-	Completed              bool                       `json:"completed"`
-	Generate               *bool                      `json:"generate,omitempty"`
-	ClientIP               string                     `json:"client_ip,omitempty"`
-	XForwardedFor          string                     `json:"x_forwarded_for,omitempty"`
-	UserAgent              string                     `json:"user_agent,omitempty"`
-	AccountingVersion      int                        `json:"accounting_version,omitempty"`
-	TokenBreakdown         *coreusage.TokenBreakdown  `json:"token_breakdown,omitempty"`
-	MetadataRecorded       bool                       `json:"metadata_recorded,omitempty"`
-	MetadataTruncated      bool                       `json:"metadata_truncated,omitempty"`
-	ReasoningEffort        string                     `json:"reasoning_effort,omitempty"`
-	ServiceTier            string                     `json:"service_tier,omitempty"`
-	RequestServiceTier     string                     `json:"request_service_tier,omitempty"`
-	RequestedServiceTier   string                     `json:"requested_service_tier,omitempty"`
-	SentServiceTier        string                     `json:"sent_service_tier,omitempty"`
-	ResponseServiceTier    string                     `json:"response_service_tier,omitempty"`
-	RequestSpeed           string                     `json:"request_speed,omitempty"`
-	ResponseSpeed          string                     `json:"response_speed,omitempty"`
-	CacheReadReported      bool                       `json:"cache_read_reported,omitempty"`
-	CacheWriteReported     *bool                      `json:"cache_write_reported,omitempty"`
-	BillingMetadata        *coreusage.BillingMetadata `json:"billing_metadata,omitempty"`
-	ClientModel            string                     `json:"client_model,omitempty"`
-	UpstreamURL            string                     `json:"upstream_url,omitempty"`
-	ResponseURL            string                     `json:"response_url,omitempty"`
-	ResponseURLSource      string                     `json:"response_url_source,omitempty"`
-	ResponseURLStatus      string                     `json:"response_url_status,omitempty"`
-	UpstreamNextHopStatus  string                     `json:"upstream_next_hop_status,omitempty"`
-	UpstreamModel          string                     `json:"upstream_model,omitempty"`
-	ResponseModel          string                     `json:"response_model,omitempty"`
-	ResponseProvider       string                     `json:"response_provider,omitempty"`
-	ResponseProviderSource string                     `json:"response_provider_source,omitempty"`
-	ExecutorType           string                     `json:"executor_type,omitempty"`
-	Thinking               *Thinking                  `json:"thinking,omitempty"`
-	ResponseHeaders        http.Header                `json:"response_headers,omitempty"`
-	Tokens                 tokenStats                 `json:"tokens"`
-	CostMicro              int64                      `json:"cost_micro"`
-	CostStatus             CostStatus                 `json:"cost_status,omitempty"`
-	CostReason             string                     `json:"cost_reason,omitempty"`
-	PricingReceipt         *PricingReceipt            `json:"pricing_receipt,omitempty"`
-	Failed                 bool                       `json:"failed"`
+	Fingerprint            string                      `json:"fingerprint,omitempty"`
+	Timestamp              time.Time                   `json:"timestamp"`
+	Model                  string                      `json:"model"`
+	Source                 string                      `json:"source"`
+	AuthIndex              string                      `json:"auth_index"`
+	APIKeyIdentity         string                      `json:"api_key_identity,omitempty"`
+	Provider               string                      `json:"provider"`
+	LatencyMs              *int64                      `json:"latency_ms,omitempty"`
+	RequestID              string                      `json:"request_id,omitempty"`
+	Diagnosis              *coreusage.RequestDiagnosis `json:"diagnosis,omitempty"`
+	RequestLogState        logging.RequestLogState     `json:"request_log_state,omitempty"`
+	RequestLogLocation     logging.RequestLogLocation  `json:"request_log_location,omitempty"`
+	RequestLogFileName     string                      `json:"request_log_file_name,omitempty"`
+	RequestLogHomeIP       string                      `json:"request_log_home_ip,omitempty"`
+	RequestLogReason       string                      `json:"request_log_reason,omitempty"`
+	RequestLogRevision     int64                       `json:"request_log_revision,omitempty"`
+	RequestLogUpdatedAt    time.Time                   `json:"request_log_updated_at,omitzero"`
+	TimeToFirstByteMs      int64                       `json:"time_to_first_byte_ms,omitempty"`
+	TotalDurationMs        int64                       `json:"total_duration_ms,omitempty"`
+	Completed              bool                        `json:"completed"`
+	Generate               *bool                       `json:"generate,omitempty"`
+	ClientIP               string                      `json:"client_ip,omitempty"`
+	XForwardedFor          string                      `json:"x_forwarded_for,omitempty"`
+	UserAgent              string                      `json:"user_agent,omitempty"`
+	AccountingVersion      int                         `json:"accounting_version,omitempty"`
+	TokenBreakdown         *coreusage.TokenBreakdown   `json:"token_breakdown,omitempty"`
+	MetadataRecorded       bool                        `json:"metadata_recorded,omitempty"`
+	MetadataTruncated      bool                        `json:"metadata_truncated,omitempty"`
+	ReasoningEffort        string                      `json:"reasoning_effort,omitempty"`
+	ServiceTier            string                      `json:"service_tier,omitempty"`
+	RequestServiceTier     string                      `json:"request_service_tier,omitempty"`
+	RequestedServiceTier   string                      `json:"requested_service_tier,omitempty"`
+	SentServiceTier        string                      `json:"sent_service_tier,omitempty"`
+	ResponseServiceTier    string                      `json:"response_service_tier,omitempty"`
+	RequestSpeed           string                      `json:"request_speed,omitempty"`
+	ResponseSpeed          string                      `json:"response_speed,omitempty"`
+	CacheReadReported      bool                        `json:"cache_read_reported,omitempty"`
+	CacheWriteReported     *bool                       `json:"cache_write_reported,omitempty"`
+	BillingMetadata        *coreusage.BillingMetadata  `json:"billing_metadata,omitempty"`
+	ClientModel            string                      `json:"client_model,omitempty"`
+	UpstreamURL            string                      `json:"upstream_url,omitempty"`
+	ResponseURL            string                      `json:"response_url,omitempty"`
+	ResponseURLSource      string                      `json:"response_url_source,omitempty"`
+	ResponseURLStatus      string                      `json:"response_url_status,omitempty"`
+	UpstreamNextHopStatus  string                      `json:"upstream_next_hop_status,omitempty"`
+	UpstreamModel          string                      `json:"upstream_model,omitempty"`
+	ResponseModel          string                      `json:"response_model,omitempty"`
+	ResponseProvider       string                      `json:"response_provider,omitempty"`
+	ResponseProviderSource string                      `json:"response_provider_source,omitempty"`
+	ExecutorType           string                      `json:"executor_type,omitempty"`
+	Thinking               *Thinking                   `json:"thinking,omitempty"`
+	ResponseHeaders        http.Header                 `json:"response_headers,omitempty"`
+	Tokens                 tokenStats                  `json:"tokens"`
+	CostMicro              int64                       `json:"cost_micro"`
+	CostStatus             CostStatus                  `json:"cost_status,omitempty"`
+	CostReason             string                      `json:"cost_reason,omitempty"`
+	PricingReceipt         *PricingReceipt             `json:"pricing_receipt,omitempty"`
+	Failed                 bool                        `json:"failed"`
 }
 
 type usageBackupContent struct {
@@ -458,6 +459,7 @@ func usageBackupEventFromFlatDetail(detail FlatDetail, identity string) usageBac
 		Provider:               detail.Provider,
 		LatencyMs:              recordedLatencyValue(detail.LatencyMs, detail.latencyRecorded),
 		RequestID:              detail.RequestID,
+		Diagnosis:              coreusage.CloneDiagnosis(detail.Diagnosis),
 		RequestLogState:        detail.RequestLogState,
 		RequestLogLocation:     detail.RequestLogLocation,
 		RequestLogFileName:     detail.RequestLogFileName,
@@ -550,6 +552,7 @@ func (event usageBackupEvent) flatDetail(rawAPIKey string) (FlatDetail, error) {
 		LatencyMs:              latencyMs,
 		latencyRecorded:        event.LatencyMs != nil,
 		RequestID:              event.RequestID,
+		Diagnosis:              coreusage.CloneDiagnosis(event.Diagnosis),
 		RequestLogState:        event.RequestLogState,
 		RequestLogLocation:     event.RequestLogLocation,
 		RequestLogFileName:     event.RequestLogFileName,

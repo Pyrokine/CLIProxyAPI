@@ -41,8 +41,7 @@ func cloneThinking(src *coreusage.Thinking) *coreusage.Thinking {
 	}
 	dst := *src
 	if src.Budget != nil {
-		dst.Budget = new(int)
-		*dst.Budget = *src.Budget
+		dst.Budget = new(*src.Budget)
 	}
 	if dst.Intensity == "" && dst.Mode == "" && dst.Level == "" && dst.Budget == nil {
 		return nil
@@ -87,9 +86,18 @@ func (p *usageQueuePlugin) HandleUsage(ctx context.Context, record coreusage.Rec
 	if authType == "" {
 		authType = "unknown"
 	}
-	var apiKey string
+	var apiKey, source string
 	if !record.Fail.StateOnly {
 		apiKey = util.HideAPIKey(strings.TrimSpace(record.APIKey))
+		source = record.Source
+		if source != "" && !record.SourceRedacted {
+			switch {
+			case record.SourceKind == coreusage.CredentialSourceKindAPIKey:
+				source = util.HideAPIKey(source)
+			case record.SourceKind == coreusage.CredentialSourceKindIdentity || coreusage.IsSensitiveTarget(source):
+				source = record.AuthIndex
+			}
+		}
 	}
 	requestID := strings.TrimSpace(internallogging.GetRequestID(ctx))
 	traceID := strings.TrimSpace(record.RequestID)
@@ -170,7 +178,7 @@ func (p *usageQueuePlugin) HandleUsage(ctx context.Context, record coreusage.Rec
 		LatencyMs:        record.Latency.Milliseconds(),
 		TTFTMs:           record.TimeToFirstByteMs,
 		Thinking:         cloneThinking(record.Thinking),
-		Source:           record.Source,
+		Source:           source,
 		AuthIndex:        record.AuthIndex,
 		AccessTokenHash:  record.AccessTokenSHA256,
 		ClientIP:         strings.TrimSpace(clientMetadata.ClientIP),
@@ -190,7 +198,7 @@ func (p *usageQueuePlugin) HandleUsage(ctx context.Context, record coreusage.Rec
 			AccountingVersion:    coreusage.TokenAccountingSchemaVersion,
 			TokenBreakdown:       usageDetail.TokenBreakdown,
 			Provider:             provider,
-			BaseURL:              strings.TrimSpace(record.BaseURL),
+			queuedUpstream:       observedUpstream(&record),
 			ExecutorType:         executorType,
 			Model:                modelName,
 			Stream:               record.Stream,
@@ -232,13 +240,100 @@ func (p *usageQueuePlugin) HandleUsage(ctx context.Context, record coreusage.Rec
 	queue.Enqueue(payload)
 }
 
+type queuedUpstream struct {
+	BaseURL               string                      `json:"base_url,omitempty"`
+	UpstreamURL           string                      `json:"upstream_url,omitempty"`
+	UpstreamOrigin        string                      `json:"upstream_origin,omitempty"`
+	UpstreamEndpoint      string                      `json:"upstream_endpoint,omitempty"`
+	UpstreamTransport     string                      `json:"upstream_transport,omitempty"`
+	ResponseURL           string                      `json:"response_url,omitempty"`
+	ResponseURLSource     string                      `json:"response_url_source,omitempty"`
+	ResponseURLStatus     string                      `json:"response_url_status,omitempty"`
+	UpstreamNextHopStatus string                      `json:"upstream_next_hop_status,omitempty"`
+	Diagnosis             *coreusage.RequestDiagnosis `json:"diagnosis,omitempty"`
+}
+
+func observedUpstream(record *coreusage.Record) queuedUpstream {
+	if record.Fail.StateOnly {
+		return queuedUpstream{}
+	}
+	result := queuedUpstream{
+		BaseURL: coreusage.SafeTargetURL(record.BaseURL), Diagnosis: coreusage.CloneDiagnosis(record.Diagnosis),
+	}
+	if result.Diagnosis != nil && result.Diagnosis.NotDispatched {
+		return result
+	}
+	var attempts []coreusage.RequestAttempt
+	if result.Diagnosis != nil {
+		attempts = result.Diagnosis.Attempts
+	}
+	if len(attempts) == 0 {
+		attempts = []coreusage.RequestAttempt{
+			{
+				UpstreamURL: record.UpstreamURL, ResponseURL: record.ResponseURL,
+				ResponseURLSource: record.ResponseURLSource,
+			},
+		}
+	}
+	for i := range attempts {
+		sanitizeQueueAttempt(&attempts[i])
+	}
+	last := &attempts[len(attempts)-1]
+	result.UpstreamURL, result.UpstreamTransport = last.UpstreamURL, last.Transport
+	result.ResponseURL, result.ResponseURLSource = last.ResponseURL, last.ResponseURLSource
+	if last.ResponseURL != "" {
+		result.ResponseURLStatus = "observed"
+	} else {
+		switch record.ResponseURLStatus {
+		case "no_response", "unavailable", "not_provided", "connection_reused":
+			result.ResponseURLStatus = record.ResponseURLStatus
+		}
+	}
+	if record.UpstreamNextHopStatus == "not_reported" {
+		result.UpstreamNextHopStatus = record.UpstreamNextHopStatus
+	}
+	if last.UpstreamURL != "" {
+		scheme, address, _ := strings.Cut(last.UpstreamURL, "://")
+		host, path, _ := strings.Cut(address, "/")
+		result.UpstreamOrigin = scheme + "://" + host
+		result.UpstreamEndpoint = "/" + path
+		if last.Method != "" && last.Transport != "websocket" {
+			result.UpstreamEndpoint = last.Method + " " + result.UpstreamEndpoint
+		}
+	}
+	return result
+}
+
+func sanitizeQueueAttempt(a *coreusage.RequestAttempt) {
+	a.UpstreamURL = coreusage.SafeTargetURL(a.UpstreamURL)
+	a.ResponseURL = coreusage.SafeTargetURL(a.ResponseURL)
+	switch {
+	case a.UpstreamURL == "":
+		a.Transport = ""
+	case strings.HasPrefix(a.UpstreamURL, "ws:") || strings.HasPrefix(a.UpstreamURL, "wss:"):
+		a.Transport = "websocket"
+	case a.ResponseURLSource == "bridge_final_url" || a.Transport == "websocket_relay":
+		a.Transport = "websocket_relay"
+	case a.Transport == "":
+		a.Transport = "http"
+	}
+	switch a.ResponseURLSource {
+	case "http_response_request_url", "ws_handshake_request_url", "ws_connection_handshake_url", "bridge_final_url":
+		if a.ResponseURL == "" {
+			a.ResponseURLSource = ""
+		}
+	default:
+		a.ResponseURLSource = ""
+	}
+}
+
 type queuedUsageDetail struct {
 	Measurements []coreusage.Measurement `json:"measurements,omitempty"`
 	requestDetail
+	queuedUpstream
 	AccountingVersion    int                        `json:"accounting_version"`
 	TokenBreakdown       coreusage.TokenBreakdown   `json:"token_breakdown"`
 	Provider             string                     `json:"provider"`
-	BaseURL              string                     `json:"base_url,omitempty"`
 	ExecutorType         string                     `json:"executor_type"`
 	Model                string                     `json:"model"`
 	Stream               bool                       `json:"stream"`
@@ -351,7 +446,9 @@ func resolveSuccess(ctx context.Context) bool {
 }
 
 func resolveEndpoint(ctx context.Context) string {
-	return strings.TrimSpace(internallogging.GetEndpoint(ctx))
+	endpoint, _, _ := strings.Cut(internallogging.GetEndpoint(ctx), "?")
+	endpoint, _, _ = strings.Cut(endpoint, "#")
+	return strings.TrimSpace(endpoint)
 }
 
 const httpStatusBadRequest = 400

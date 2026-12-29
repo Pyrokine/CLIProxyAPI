@@ -120,51 +120,52 @@ type compactUsageEventTokens struct {
 }
 
 type compactUsageEventResponse struct {
-	Timestamp              time.Time                  `json:"timestamp"`
-	Model                  string                     `json:"model"`
-	Source                 string                     `json:"source"`
-	AuthIndex              string                     `json:"auth_index"`
-	APIKey                 string                     `json:"api_key"`
-	APIKeyAlias            string                     `json:"api_key_alias"`
-	Provider               string                     `json:"provider"`
-	LatencyMs              *int64                     `json:"latency_ms,omitempty"`
-	RequestID              string                     `json:"request_id,omitempty"`
-	RequestLogState        string                     `json:"request_log_state,omitempty"`
-	RequestLogHomeIP       string                     `json:"request_log_home_ip,omitempty"`
-	TimeToFirstByteMs      int64                      `json:"time_to_first_byte_ms,omitempty"`
-	TotalDurationMs        int64                      `json:"total_duration_ms,omitempty"`
-	Completed              bool                       `json:"completed"`
-	MetadataRecorded       bool                       `json:"metadata_recorded,omitempty"`
-	ReasoningEffort        string                     `json:"reasoning_effort,omitempty"`
-	ServiceTier            string                     `json:"service_tier,omitempty"`
-	RequestServiceTier     string                     `json:"request_service_tier,omitempty"`
-	RequestedServiceTier   string                     `json:"requested_service_tier,omitempty"`
-	SentServiceTier        string                     `json:"sent_service_tier,omitempty"`
-	ResponseServiceTier    string                     `json:"response_service_tier,omitempty"`
-	RequestSpeed           string                     `json:"request_speed,omitempty"`
-	ResponseSpeed          string                     `json:"response_speed,omitempty"`
-	CacheReadReported      bool                       `json:"cache_read_reported,omitempty"`
-	CacheWriteReported     *bool                      `json:"cache_write_reported,omitempty"`
-	BillingMetadata        *coreusage.BillingMetadata `json:"billing_metadata,omitempty"`
-	Speed                  string                     `json:"speed"`
-	ExecutorType           string                     `json:"executor_type,omitempty"`
-	ClientModel            string                     `json:"client_model,omitempty"`
-	UpstreamURL            string                     `json:"upstream_url,omitempty"`
-	ResponseURL            string                     `json:"response_url,omitempty"`
-	ResponseURLSource      string                     `json:"response_url_source,omitempty"`
-	ResponseURLStatus      string                     `json:"response_url_status,omitempty"`
-	UpstreamNextHopStatus  string                     `json:"upstream_next_hop_status,omitempty"`
-	UpstreamModel          string                     `json:"upstream_model,omitempty"`
-	ResponseModel          string                     `json:"response_model,omitempty"`
-	ResponseProvider       string                     `json:"response_provider,omitempty"`
-	ResponseProviderSource string                     `json:"response_provider_source,omitempty"`
-	Thinking               *usage.Thinking            `json:"thinking,omitempty"`
-	Tokens                 compactUsageEventTokens    `json:"tokens"`
-	Cost                   float64                    `json:"cost"`
-	CostStatus             usage.CostStatus           `json:"cost_status"`
-	CostReason             string                     `json:"cost_reason,omitempty"`
-	PricingReceipt         *usage.PricingReceipt      `json:"pricing_receipt,omitempty"`
-	Failed                 bool                       `json:"failed"`
+	Timestamp              time.Time                   `json:"timestamp"`
+	Model                  string                      `json:"model"`
+	Source                 string                      `json:"source"`
+	AuthIndex              string                      `json:"auth_index"`
+	APIKey                 string                      `json:"api_key"`
+	APIKeyAlias            string                      `json:"api_key_alias"`
+	Provider               string                      `json:"provider"`
+	LatencyMs              *int64                      `json:"latency_ms,omitempty"`
+	RequestID              string                      `json:"request_id,omitempty"`
+	Diagnosis              *coreusage.RequestDiagnosis `json:"diagnosis,omitempty"`
+	RequestLogState        string                      `json:"request_log_state,omitempty"`
+	RequestLogHomeIP       string                      `json:"request_log_home_ip,omitempty"`
+	TimeToFirstByteMs      int64                       `json:"time_to_first_byte_ms,omitempty"`
+	TotalDurationMs        int64                       `json:"total_duration_ms,omitempty"`
+	Completed              bool                        `json:"completed"`
+	MetadataRecorded       bool                        `json:"metadata_recorded,omitempty"`
+	ReasoningEffort        string                      `json:"reasoning_effort,omitempty"`
+	ServiceTier            string                      `json:"service_tier,omitempty"`
+	RequestServiceTier     string                      `json:"request_service_tier,omitempty"`
+	RequestedServiceTier   string                      `json:"requested_service_tier,omitempty"`
+	SentServiceTier        string                      `json:"sent_service_tier,omitempty"`
+	ResponseServiceTier    string                      `json:"response_service_tier,omitempty"`
+	RequestSpeed           string                      `json:"request_speed,omitempty"`
+	ResponseSpeed          string                      `json:"response_speed,omitempty"`
+	CacheReadReported      bool                        `json:"cache_read_reported,omitempty"`
+	CacheWriteReported     *bool                       `json:"cache_write_reported,omitempty"`
+	BillingMetadata        *coreusage.BillingMetadata  `json:"billing_metadata,omitempty"`
+	Speed                  string                      `json:"speed"`
+	ExecutorType           string                      `json:"executor_type,omitempty"`
+	ClientModel            string                      `json:"client_model,omitempty"`
+	UpstreamURL            string                      `json:"upstream_url,omitempty"`
+	ResponseURL            string                      `json:"response_url,omitempty"`
+	ResponseURLSource      string                      `json:"response_url_source,omitempty"`
+	ResponseURLStatus      string                      `json:"response_url_status,omitempty"`
+	UpstreamNextHopStatus  string                      `json:"upstream_next_hop_status,omitempty"`
+	UpstreamModel          string                      `json:"upstream_model,omitempty"`
+	ResponseModel          string                      `json:"response_model,omitempty"`
+	ResponseProvider       string                      `json:"response_provider,omitempty"`
+	ResponseProviderSource string                      `json:"response_provider_source,omitempty"`
+	Thinking               *usage.Thinking             `json:"thinking,omitempty"`
+	Tokens                 compactUsageEventTokens     `json:"tokens"`
+	Cost                   float64                     `json:"cost"`
+	CostStatus             usage.CostStatus            `json:"cost_status"`
+	CostReason             string                      `json:"cost_reason,omitempty"`
+	PricingReceipt         *usage.PricingReceipt       `json:"pricing_receipt,omitempty"`
+	Failed                 bool                        `json:"failed"`
 }
 
 type compactEventsResponse struct {
@@ -378,6 +379,7 @@ func compactUsageEventResponses(
 			Provider:               event.Provider,
 			LatencyMs:              event.RecordedLatencyMs(),
 			RequestID:              event.RequestID,
+			Diagnosis:              event.Diagnosis,
 			RequestLogState:        string(event.RequestLogState),
 			RequestLogHomeIP:       event.RequestLogHomeIP,
 			TimeToFirstByteMs:      event.TimeToFirstByteMs,

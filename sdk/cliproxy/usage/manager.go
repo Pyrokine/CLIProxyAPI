@@ -86,6 +86,8 @@ type Record struct {
 	TimeToFirstByteMs int64
 	TotalDurationMs   int64
 	Completed         bool
+	Diagnosis         *RequestDiagnosis `json:",omitempty"`
+	delivery          recordDelivery
 	Thinking          *Thinking
 	Failed            bool
 	Fail              Failure
@@ -132,6 +134,9 @@ func WithExecutionID(ctx context.Context, executionID string) context.Context {
 	if executionID = strings.TrimSpace(executionID); executionID == "" {
 		return ctx
 	}
+	if parent := ExecutionIDFromContext(ctx); parent != "" && parent != executionID {
+		ctx = context.WithValue(ctx, requestTrackerKey{}, (*RequestTracker)(nil))
+	}
 	return context.WithValue(ctx, executionIDContextKey{}, executionID)
 }
 
@@ -150,8 +155,8 @@ type DeferredRecord struct {
 	mu        sync.Mutex
 	record    *Record
 	ctx       context.Context
-	decided   bool
 	failure   error
+	decided   bool
 	published bool
 }
 
@@ -305,11 +310,12 @@ func WithDeferredRecord(ctx context.Context, deferred *DeferredRecord) context.C
 	return context.WithValue(ctx, deferredRecordContextKey{}, deferred)
 }
 
-// WithoutDeferredRecord prevents nested executions from claiming a parent request's deferred record.
+// WithoutDeferredRecord isolates a nested execution from the parent's delivery and diagnosis.
 func WithoutDeferredRecord(ctx context.Context) context.Context {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	ctx = context.WithValue(ctx, requestTrackerKey{}, (*RequestTracker)(nil))
 	return context.WithValue(ctx, deferredRecordContextKey{}, (*DeferredRecord)(nil))
 }
 
@@ -362,6 +368,7 @@ func (d *DeferredRecord) store(ctx context.Context, record Record) bool {
 		d.mu.Unlock()
 		return false
 	}
+	RequestTrackerFromContext(ctx).ExpectReport()
 	stored := cloneRecord(record)
 	d.record = &stored
 	if ctx != nil {
@@ -388,6 +395,13 @@ func deferredRecordWithOutcome(record Record, err error) Record {
 	}
 	record.Failed = true
 	record.Completed = false
+	if record.Diagnosis != nil && record.Diagnosis.Category == "" {
+		record.Diagnosis.Stage = "delivery"
+		record.Diagnosis.Category = FailureCategory(err, 0)
+		if record.Diagnosis.Category == "unknown" {
+			record.Diagnosis.Category = "delivery"
+		}
+	}
 	if strings.TrimSpace(record.Fail.Body) == "" {
 		record.Fail.Body = strings.TrimSpace(err.Error())
 	}
@@ -495,6 +509,7 @@ func prepareRecordForDelivery(ctx context.Context, record Record) Record {
 }
 
 func cloneRecord(record Record) Record {
+	record.Diagnosis = CloneDiagnosis(record.Diagnosis)
 	record.CacheWriteReported = NormalizeCacheWriteReported(record.CacheWriteReported, 0)
 	record.Detail.CacheWriteReported = NormalizeCacheWriteReported(record.Detail.CacheWriteReported, 0)
 	record.BillingMetadata = CloneBillingMetadata(record.BillingMetadata)
@@ -541,6 +556,7 @@ const (
 
 // Failure holds HTTP failure metadata for an upstream request attempt.
 type Failure struct {
+	Category        string `json:"-"`
 	StatusCode      int
 	Body            string
 	Code            string         `json:",omitempty"`
@@ -1080,6 +1096,12 @@ func safeInvoke(plugin Plugin, ctx context.Context, record Record) {
 		}
 		return
 	}
+	if record.delivery != 0 {
+		_, logical := plugin.(interface{ LogicalRequestUsage() })
+		if logical != (record.delivery != attemptDelivery) {
+			return
+		}
+	}
 	plugin.HandleUsage(ctx, record)
 }
 
@@ -1115,6 +1137,24 @@ func markRequestOutcomeFromRecord(ctx context.Context, record Record) {
 	}
 	kind := internallogging.RequestOutcomeUpstreamError
 	reason := strings.TrimSpace(record.Fail.Body)
+	if diagnosis := record.Diagnosis; diagnosis != nil {
+		stage := diagnosis.Stage
+		if stage == "" {
+			stage = "usage"
+		}
+		switch {
+		case diagnosis.Category == "canceled":
+			kind = internallogging.RequestOutcomeCanceled
+		case diagnosis.Category == "timeout":
+			kind = internallogging.RequestOutcomeDeadline
+		case diagnosis.NotDispatched:
+			kind = internallogging.RequestOutcomeServerError
+		case stage == "stream":
+			kind = internallogging.RequestOutcomeStreamError
+		}
+		internallogging.MarkRequestOutcomeFailure(ctx, kind, stage, diagnosis.Category)
+		return
+	}
 	switch {
 	case errors.Is(context.Cause(ctx), context.DeadlineExceeded) ||
 		strings.Contains(strings.ToLower(reason), context.DeadlineExceeded.Error()):
@@ -1130,7 +1170,14 @@ func markRequestOutcomeFromRecord(ctx context.Context, record Record) {
 // PublishRecord publishes a record using the manager assigned to ctx, or the
 // default manager when no instance manager is present.
 func PublishRecord(ctx context.Context, record Record) error {
-	if !record.Fail.StateOnly {
+	if !record.Fail.StateOnly && record.delivery == 0 {
+		if logical := RequestTrackerFromContext(ctx).capture(&record); logical != nil {
+			if err := PublishRecord(context.WithoutCancel(ctx), *logical); err != nil {
+				return err
+			}
+		}
+	}
+	if !record.Fail.StateOnly && (record.delivery == 0 || record.delivery == requestDelivery) {
 		markRequestOutcomeFromRecord(ctx, record)
 	}
 	manager := ManagerFromContext(ctx)

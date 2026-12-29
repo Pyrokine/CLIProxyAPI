@@ -740,6 +740,25 @@ func TestRequestLoggingMiddlewareCleansSourcesWhenFactoryPanics(t *testing.T) {
 	}
 }
 
+func retryBlockedSourceCleanup(t *testing.T, initialPending int, partPath, nestedPath string) {
+	t.Helper()
+	if pending := logging.PendingFileBodySourceCleanupCount(); pending != initialPending+1 {
+		t.Fatalf("pending cleanup count = %d, want %d", pending, initialPending+1)
+	}
+	if errRemove := os.Remove(nestedPath); errRemove != nil {
+		t.Fatalf("remove nested file: %v", errRemove)
+	}
+	if errRemove := os.Remove(partPath); errRemove != nil {
+		t.Fatalf("remove part directory: %v", errRemove)
+	}
+	if errCleanup := logging.RetryPendingFileBodySourceCleanup(); errCleanup != nil {
+		t.Fatalf("RetryPendingFileBodySourceCleanup: %v", errCleanup)
+	}
+	if pending := logging.PendingFileBodySourceCleanupCount(); pending != initialPending {
+		t.Fatalf("pending cleanup count after retry = %d, want %d", pending, initialPending)
+	}
+}
+
 func TestRequestLoggingMiddlewareRetainsFactoryRollbackCleanupFailure(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	initialPending := logging.PendingFileBodySourceCleanupCount()
@@ -799,21 +818,7 @@ func TestRequestLoggingMiddlewareRetainsFactoryRollbackCleanupFailure(t *testing
 	if recorder.Code != http.StatusOK {
 		t.Fatalf("status = %d, want %d", recorder.Code, http.StatusOK)
 	}
-	if pending := logging.PendingFileBodySourceCleanupCount(); pending != initialPending+1 {
-		t.Fatalf("pending cleanup count = %d, want %d", pending, initialPending+1)
-	}
-	if errRemove := os.Remove(nestedPath); errRemove != nil {
-		t.Fatalf("remove nested file: %v", errRemove)
-	}
-	if errRemove := os.Remove(partPath); errRemove != nil {
-		t.Fatalf("remove part directory: %v", errRemove)
-	}
-	if errCleanup := logging.RetryPendingFileBodySourceCleanup(); errCleanup != nil {
-		t.Fatalf("RetryPendingFileBodySourceCleanup: %v", errCleanup)
-	}
-	if pending := logging.PendingFileBodySourceCleanupCount(); pending != initialPending {
-		t.Fatalf("pending cleanup count after retry = %d, want %d", pending, initialPending)
-	}
+	retryBlockedSourceCleanup(t, initialPending, partPath, nestedPath)
 }
 
 func TestRequestLoggingMiddlewareUsesEntrySnapshot(t *testing.T) {
@@ -1053,11 +1058,9 @@ func TestRequestLoggingMiddlewareDoesNotRecheckEnabledStateDuringFinalize(t *tes
 	assertFilesRemoved(t, []string{partPath})
 }
 
-func TestResponseWriterFinalizeRetainsPersistentlyFailingSourceCleanup(t *testing.T) {
-	gin.SetMode(gin.TestMode)
-	initialPending := logging.PendingFileBodySourceCleanupCount()
-	baseDir := t.TempDir()
-	source, errSource := logging.NewFileBodySourceInDir(baseDir, "queued-cleanup")
+func blockedLogSource(t *testing.T, baseDir, prefix string) (*logging.FileBodySource, string, string) {
+	t.Helper()
+	source, errSource := logging.NewFileBodySourceInDir(baseDir, prefix)
 	if errSource != nil {
 		t.Fatalf("NewFileBodySourceInDir: %v", errSource)
 	}
@@ -1075,10 +1078,18 @@ func TestResponseWriterFinalizeRetainsPersistentlyFailingSourceCleanup(t *testin
 	if errMkdir := os.Mkdir(partPath, 0o700); errMkdir != nil {
 		t.Fatalf("create non-empty part directory: %v", errMkdir)
 	}
-	nestedPath := partPath + "/nested"
+	nestedPath := filepath.Join(partPath, "nested")
 	if errWrite := os.WriteFile(nestedPath, []byte("keep directory non-empty"), 0o600); errWrite != nil {
 		t.Fatalf("write nested file: %v", errWrite)
 	}
+	return source, partPath, nestedPath
+}
+
+func TestResponseWriterFinalizeRetainsPersistentlyFailingSourceCleanup(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	initialPending := logging.PendingFileBodySourceCleanupCount()
+	baseDir := t.TempDir()
+	source, partPath, nestedPath := blockedLogSource(t, baseDir, "queued-cleanup")
 	if errCleanup := source.Cleanup(); errCleanup == nil {
 		t.Fatal("Cleanup returned nil for non-empty part directory")
 	}
@@ -1098,21 +1109,7 @@ func TestResponseWriterFinalizeRetainsPersistentlyFailingSourceCleanup(t *testin
 	if errFinalize := wrapper.finalize(c); errFinalize == nil {
 		t.Fatal("finalize returned nil for persistent cleanup failure")
 	}
-	if pending := logging.PendingFileBodySourceCleanupCount(); pending != initialPending+1 {
-		t.Fatalf("pending cleanup count = %d, want %d", pending, initialPending+1)
-	}
-	if errRemove := os.Remove(nestedPath); errRemove != nil {
-		t.Fatalf("remove nested file: %v", errRemove)
-	}
-	if errRemove := os.Remove(partPath); errRemove != nil {
-		t.Fatalf("remove part directory: %v", errRemove)
-	}
-	if errCleanup := logging.RetryPendingFileBodySourceCleanup(); errCleanup != nil {
-		t.Fatalf("retry pending cleanup: %v", errCleanup)
-	}
-	if pending := logging.PendingFileBodySourceCleanupCount(); pending != initialPending {
-		t.Fatalf("pending cleanup count = %d, want %d", pending, initialPending)
-	}
+	retryBlockedSourceCleanup(t, initialPending, partPath, nestedPath)
 	entries, errRead := os.ReadDir(baseDir)
 	if errRead != nil {
 		t.Fatalf("read source base directory: %v", errRead)
@@ -1124,28 +1121,7 @@ func TestResponseWriterFinalizeRetainsPersistentlyFailingSourceCleanup(t *testin
 
 func TestRetryRequestLogCleanupContinuesGlobalCleanupAfterLoggerPanic(t *testing.T) {
 	initialPending := logging.PendingFileBodySourceCleanupCount()
-	source, errSource := logging.NewFileBodySourceInDir(t.TempDir(), "panic-cleanup")
-	if errSource != nil {
-		t.Fatalf("NewFileBodySourceInDir: %v", errSource)
-	}
-	if errAppend := source.AppendBytes([]byte("source payload")); errAppend != nil {
-		t.Fatalf("AppendBytes: %v", errAppend)
-	}
-	paths := source.Paths()
-	if len(paths) != 1 {
-		t.Fatalf("source paths = %v, want one path", paths)
-	}
-	partPath := paths[0]
-	if errRemove := os.Remove(partPath); errRemove != nil {
-		t.Fatalf("remove source part: %v", errRemove)
-	}
-	if errMkdir := os.Mkdir(partPath, 0o700); errMkdir != nil {
-		t.Fatalf("create source part directory: %v", errMkdir)
-	}
-	nestedPath := filepath.Join(partPath, "nested")
-	if errWrite := os.WriteFile(nestedPath, []byte("block cleanup"), 0o600); errWrite != nil {
-		t.Fatalf("write cleanup blocker: %v", errWrite)
-	}
+	source, partPath, nestedPath := blockedLogSource(t, t.TempDir(), "panic-cleanup")
 	if errCleanup := logging.CleanupFileBodySources(source); errCleanup == nil {
 		t.Fatal("CleanupFileBodySources returned nil")
 	}
