@@ -807,11 +807,7 @@ func (m *Manager) LookupSessionAffinity(provider, model, sessionID string) (*Aut
 	}
 	provider = strings.ToLower(strings.TrimSpace(provider))
 	m.mu.RLock()
-	if m.pluginScheduler != nil {
-		m.mu.RUnlock()
-		return nil, "unsupported"
-	}
-	selector := m.selector
+	selector, plugin := m.selector, m.pluginScheduler
 	authProviders := make(map[string]string, len(m.auths))
 	for authID, auth := range m.auths {
 		if auth != nil {
@@ -819,7 +815,7 @@ func (m *Manager) LookupSessionAffinity(provider, model, sessionID string) (*Aut
 		}
 	}
 	m.mu.RUnlock()
-	if selector == nil {
+	if selector == nil || pluginSchedulerActive(plugin) {
 		return nil, "unsupported"
 	}
 	authFilter := func(authID string) bool {
@@ -4858,6 +4854,13 @@ func (m *Manager) tryAntigravityCreditsExecute(
 		if errCtx := ctx.Err(); errCtx != nil {
 			return cliproxyexecutor.Response{}, errCtx, false
 		}
+		if m.quotaReservePercent() > 0 {
+			alias := m.antigravityCreditsModelAliasResult(req.Model, candidate.auth)
+			if err := m.checkExecutionQuota(candidate.auth, alias.UpstreamModel); err != nil {
+				preparationErr = err
+				continue
+			}
+		}
 		attempt, previousAttempt := nextRouteTraceAttempt(opts)
 		attemptOpts := withRouteTraceAttempt(opts, attempt, previousAttempt)
 		publishAuthRouteTraceEvent(
@@ -5076,6 +5079,13 @@ func (m *Manager) tryAntigravityCreditsExecuteStream(
 	) {
 		if errCtx := ctx.Err(); errCtx != nil {
 			return nil, errCtx, false
+		}
+		if m.quotaReservePercent() > 0 {
+			alias := m.antigravityCreditsModelAliasResult(req.Model, candidate.auth)
+			if err := m.checkExecutionQuota(candidate.auth, alias.UpstreamModel); err != nil {
+				preparationErr = err
+				continue
+			}
 		}
 		attempt, previousAttempt := nextRouteTraceAttempt(opts)
 		attemptOpts := withRouteTraceAttempt(opts, attempt, previousAttempt)
@@ -5390,10 +5400,14 @@ credentialLoop:
 				if lastErr != nil && blocked.authID == lastAuthID {
 					returnedErr = wrapRequestStopError(lastErr)
 				}
-			} else if shouldReturnLastErrorOnPickFailure(homeMode, lastErr, errPick) {
+			} else if !isQuotaReservedError(errPick) && shouldReturnLastErrorOnPickFailure(homeMode, lastErr, errPick) {
 				returnedErr = lastErr
 			}
 			resultCode, httpStatus, retryAfterMS := routeTraceError(opts.Metadata, returnedErr, "selection_failed")
+			reason := "no_selectable_credential"
+			if isQuotaReservedError(returnedErr) {
+				reason = quotaReserved
+			}
 			publishRouteTraceEvent(
 				opts.Metadata, cliproxyexecutor.RouteTraceEvent{
 					Attempt:         attempt,
@@ -5401,7 +5415,7 @@ credentialLoop:
 					Provider:        "mixed",
 					Model:           routeModel,
 					Action:          "route.selection_failed",
-					Reason:          "no_selectable_credential",
+					Reason:          reason,
 					ResultCode:      resultCode,
 					HTTPStatus:      httpStatus,
 					RetryAfterMS:    retryAfterMS,
@@ -5587,6 +5601,12 @@ credentialLoop:
 			}
 			execReq := req
 			execReq.Model = aliasResult.UpstreamModel
+			if !homeMode && (len(aliases) > 1 || routeModel != req.Model) {
+				if err := m.checkExecutionQuota(auth, execReq.Model); err != nil {
+					lastErr = err
+					continue
+				}
+			}
 			if runtimeOnly && aliasResult.ForceMapping {
 				aliasResult.OriginalAlias = requestedModelFromMetadata(opts.Metadata, routeModel)
 			}
@@ -5618,6 +5638,12 @@ credentialLoop:
 				return zero, errIntercept
 			}
 			if execReq.Model != aliasResult.UpstreamModel {
+				if !homeMode {
+					if err := m.checkExecutionQuota(auth, execReq.Model); err != nil {
+						lastErr = err
+						continue
+					}
+				}
 				for _, candidate := range aliases {
 					if candidate.UpstreamModel == execReq.Model {
 						aliasResult = candidate
@@ -6366,15 +6392,19 @@ func builtinSchedulerStrategy(delegate string) (schedulerStrategy, bool) {
 	}
 }
 
+func pluginSchedulerActive(scheduler PluginScheduler) bool {
+	if state, ok := scheduler.(pluginSchedulerState); ok {
+		return state.HasScheduler()
+	}
+	return scheduler != nil
+}
+
 func (m *Manager) pluginSchedulerCandidates(
 	scheduler PluginScheduler,
 	candidates []*Auth,
 	model string,
 ) []*Auth {
-	if scheduler == nil {
-		return nil
-	}
-	if state, ok := scheduler.(pluginSchedulerState); ok && !state.HasScheduler() {
+	if !pluginSchedulerActive(scheduler) {
 		return nil
 	}
 	across := false
@@ -11314,6 +11344,12 @@ func (m *Manager) PickNext(
 	}
 	m.mu.RUnlock()
 	flushRouteTraceEvents(opts.Metadata, traceEvents)
+	reserve, candidates, errReserve := m.applyQuotaReserve(candidates, selector, model, []string{provider}, opts)
+	if reserve != nil {
+		ctx = reserve.withContext(ctx)
+		requestPredicate = combineSelectionPredicates(requestPredicate, reserve.allows)
+		schedulerPredicate = combineSelectionPredicates(schedulerPredicate, reserve.allows)
+	}
 	allowedProviders := map[string]struct{}{strings.ToLower(strings.TrimSpace(provider)): {}}
 	stickySelector, _ := selector.(*SessionAffinitySelector)
 	var sticky *Auth
@@ -11331,11 +11367,14 @@ func (m *Manager) PickNext(
 		)
 		var errAffinity error
 		sticky, rule, errAffinity = stickySelector.pickStickyForModelWithRule(
-			provider, model, opts, candidates, m.selectionModelForAuth, affinityLookup,
+			provider, model, opts, candidates, m.selectionModelForAuth, affinityLookup, reserve,
 		)
 		if errAffinity != nil {
 			return nil, nil, errAffinity
 		}
+	}
+	if errReserve != nil {
+		return nil, nil, errReserve
 	}
 	if len(candidates) == 0 {
 		if imageExcluded && len(tried) == 0 {
@@ -11430,7 +11469,7 @@ func (m *Manager) PickNext(
 		if affinityLookup == nil {
 			var errAffinity error
 			sticky, rule, errAffinity = stickySelector.pickStickyForModelWithRule(
-				provider, model, opts, candidates, m.selectionModelForAuth, nil,
+				provider, model, opts, candidates, m.selectionModelForAuth, nil, reserve,
 			)
 			if errAffinity != nil {
 				return nil, nil, errAffinity
@@ -11468,7 +11507,7 @@ func (m *Manager) PickNext(
 			if affinityLookup == nil {
 				stickySelector.InvalidateAuth(sticky.ID)
 			} else if _, _, errAffinity := stickySelector.pickStickyForModelWithRule(
-				provider, model, opts, nil, m.selectionModelForAuth, affinityLookup,
+				provider, model, opts, nil, m.selectionModelForAuth, affinityLookup, reserve,
 			); errAffinity != nil {
 				return nil, nil, errAffinity
 			}
@@ -11707,6 +11746,12 @@ func (m *Manager) pickNextMixed(
 	}
 	m.mu.RUnlock()
 	flushRouteTraceEvents(opts.Metadata, traceEvents)
+	reserve, candidates, errReserve := m.applyQuotaReserve(candidates, selector, model, providers, opts)
+	if reserve != nil {
+		ctx = reserve.withContext(ctx)
+		requestPredicate = combineSelectionPredicates(requestPredicate, reserve.allows)
+		schedulerPredicate = combineSelectionPredicates(schedulerPredicate, reserve.allows)
+	}
 	stickySelector, _ := selector.(*SessionAffinitySelector)
 	var sticky *Auth
 	var rule string
@@ -11723,11 +11768,14 @@ func (m *Manager) pickNextMixed(
 		)
 		var errAffinity error
 		sticky, rule, errAffinity = stickySelector.pickStickyForModelWithRule(
-			"mixed", model, opts, candidates, m.selectionModelForAuth, affinityLookup,
+			"mixed", model, opts, candidates, m.selectionModelForAuth, affinityLookup, reserve,
 		)
 		if errAffinity != nil {
 			return nil, nil, "", errAffinity
 		}
+	}
+	if errReserve != nil {
+		return nil, nil, "", errReserve
 	}
 	if len(candidates) == 0 {
 		if imageExcluded && len(tried) == 0 {
@@ -11839,7 +11887,7 @@ func (m *Manager) pickNextMixed(
 		if affinityLookup == nil {
 			var errAffinity error
 			sticky, rule, errAffinity = stickySelector.pickStickyForModelWithRule(
-				"mixed", model, opts, candidates, m.selectionModelForAuth, nil,
+				"mixed", model, opts, candidates, m.selectionModelForAuth, nil, reserve,
 			)
 			if errAffinity != nil {
 				return nil, nil, "", errAffinity
@@ -11877,7 +11925,7 @@ func (m *Manager) pickNextMixed(
 			if affinityLookup == nil {
 				stickySelector.InvalidateAuth(sticky.ID)
 			} else if _, _, errAffinity := stickySelector.pickStickyForModelWithRule(
-				"mixed", model, opts, nil, m.selectionModelForAuth, affinityLookup,
+				"mixed", model, opts, nil, m.selectionModelForAuth, affinityLookup, reserve,
 			); errAffinity != nil {
 				return nil, nil, "", errAffinity
 			}

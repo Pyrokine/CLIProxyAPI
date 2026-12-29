@@ -3,6 +3,7 @@ package auth
 import (
 	"fmt"
 	"testing"
+	"time"
 
 	cliproxyexecutor "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/executor"
 	"github.com/Pyrokine/CLIProxyAPI/v6/sdk/pluginapi"
@@ -14,6 +15,16 @@ type pluginSchedulerWithState struct {
 }
 
 func (s *pluginSchedulerWithState) HasScheduler() bool { return s.active }
+
+func TestPreviewRouteCustomSelectorWithoutActivePlugin(t *testing.T) {
+	selector := &trackingSelector{}
+	manager := NewManager(nil, selector, nil)
+	manager.SetPluginScheduler(&inactivePluginScheduler{})
+	preview := manager.PreviewRoute("", "model", "model", nil, time.Now())
+	if !preview.External || preview.Strategy != "custom" || selector.calls != 0 {
+		t.Fatalf("custom preview=%+v, selector calls=%d", preview, selector.calls)
+	}
+}
 
 func TestPluginSchedulerOptionalStatePreservesNativeAndLegacySelection(t *testing.T) {
 	for _, mixed := range []bool{false, true} {
@@ -31,6 +42,10 @@ func TestPluginSchedulerOptionalStatePreservesNativeAndLegacySelection(t *testin
 						scheduler = &pluginSchedulerWithState{priorityPluginScheduler: base, active: state == "active"}
 					}
 					manager.SetPluginScheduler(scheduler)
+					preview := manager.PreviewRoute("", "model", "model", []string{"gemini"}, time.Now())
+					if preview.External != (state != "inactive") || len(base.selected) != 0 {
+						t.Errorf("preview external=%v, scheduler calls=%d", preview.External, len(base.selected))
+					}
 					var selected *Auth
 					var err error
 					if mixed {

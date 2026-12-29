@@ -2,7 +2,6 @@ package auth
 
 import (
 	"context"
-	"math"
 	"sort"
 	"strings"
 	"sync"
@@ -247,73 +246,47 @@ func (s *authScheduler) setQuotaSchedulingProvider(provider QuotaSchedulingProvi
 }
 
 func (s *authScheduler) quotaSignalsLocked(
+	ctx context.Context,
 	entries []*scheduledAuth,
 	model string,
 	now time.Time,
 ) (map[string]quotaAwareCandidateSignal, bool) {
-	signals := make(map[string]quotaAwareCandidateSignal, len(entries))
-	if len(entries) == 0 {
-		return signals, false
-	}
 	s.expireQuotaInFlightLocked(now)
-	byProvider := make(map[string]map[string]struct{})
-	for _, entry := range entries {
-		if entry == nil || entry.auth == nil || entry.meta == nil {
-			continue
-		}
-		provider := entry.meta.providerKey
-		authIndex := strings.TrimSpace(entry.auth.Index)
-		if authIndex == "" {
-			entry.auth.EnsureIndex()
-			authIndex = strings.TrimSpace(entry.auth.Index)
-		}
-		if provider == "" || authIndex == "" {
-			continue
-		}
-		indexes := byProvider[provider]
-		if indexes == nil {
-			indexes = make(map[string]struct{})
-			byProvider[provider] = indexes
-		}
-		indexes[authIndex] = struct{}{}
-	}
-
-	providerSnapshots := make(map[string]map[string]QuotaSchedulingSnapshot, len(byProvider))
-	if s.quotaProvider != nil {
-		for provider, indexSet := range byProvider {
-			indexes := make([]string, 0, len(indexSet))
-			for authIndex := range indexSet {
-				indexes = append(indexes, authIndex)
+	reserve := quotaReserveFromContext(ctx)
+	var batch []quotaTarget
+	if reserve == nil {
+		batch = make([]quotaTarget, len(entries))
+		for i, entry := range entries {
+			if entry == nil || entry.auth == nil || entry.meta == nil {
+				continue
 			}
-			sort.Strings(indexes)
-			providerSnapshots[provider] = s.quotaProvider.Snapshots(provider, model, indexes)
+			if entry.auth.Index == "" {
+				entry.auth.EnsureIndex()
+			}
+			batch[i] = quotaTarget{auth: entry.auth, model: model}
 		}
+		readQuotaTargets(s.quotaProvider, batch, 0, now)
 	}
-
-	allFresh := true
-	freshPools := make(map[string]bool)
-	for _, entry := range entries {
+	signals := make(map[string]quotaAwareCandidateSignal, len(entries))
+	allFresh := len(entries) > 0
+	for i, entry := range entries {
 		if entry == nil || entry.auth == nil || entry.meta == nil {
 			allFresh = false
 			continue
 		}
-		provider := entry.meta.providerKey
-		authIndex := strings.TrimSpace(entry.auth.Index)
-		poolKey := quotaPoolKey(entry.auth, provider)
-		snapshot, found := providerSnapshots[provider][authIndex]
-		status := QuotaSchedulingStatusUnknown
-		if found {
-			status = snapshot.Status
+		poolKey := quotaPoolKey(entry.auth, entry.meta.providerKey)
+		var snapshot QuotaSchedulingSnapshot
+		if batch != nil {
+			snapshot = batch[i].snapshot
+		} else {
+			snapshot = reserve[entry.auth.ID].snapshot
 		}
-		if status != QuotaSchedulingStatusFresh || math.IsNaN(snapshot.Headroom) ||
-			math.IsInf(snapshot.Headroom, 0) || snapshot.Headroom < 0 || snapshot.Headroom > 1 {
-			if status == QuotaSchedulingStatusFresh {
-				status = QuotaSchedulingStatusStale
-			}
-			allFresh = false
+		if snapshot.Status == "" {
+			snapshot.Status = QuotaSchedulingStatusUnknown
 		}
+		allFresh = allFresh && poolKey != "" && snapshot.Status == QuotaSchedulingStatusFresh
 		signal := quotaAwareCandidateSignal{
-			status:   status,
+			status:   snapshot.Status,
 			headroom: snapshot.Headroom,
 			resetAt:  cloneQuotaSchedulingTime(snapshot.ResetAt),
 			inFlight: s.quotaInFlightByPool[poolKey],
@@ -324,27 +297,8 @@ func (s *authScheduler) quotaSignalsLocked(
 			signal.resetAfterMS = &resetAfter
 		}
 		signals[entry.auth.ID] = signal
-		if status == QuotaSchedulingStatusFresh {
-			freshPools[poolKey] = true
-		}
-	}
-	if len(freshPools) != len(uniqueQuotaPools(entries)) {
-		allFresh = false
 	}
 	return signals, allFresh
-}
-
-func uniqueQuotaPools(entries []*scheduledAuth) map[string]struct{} {
-	pools := make(map[string]struct{})
-	for _, entry := range entries {
-		if entry == nil || entry.auth == nil || entry.meta == nil {
-			continue
-		}
-		if poolKey := quotaPoolKey(entry.auth, entry.meta.providerKey); poolKey != "" {
-			pools[poolKey] = struct{}{}
-		}
-	}
-	return pools
 }
 
 func (s *authScheduler) pickQuotaAwareLocked(

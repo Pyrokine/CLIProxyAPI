@@ -469,6 +469,32 @@ func appendSchedulerSelection(
 	)
 }
 
+func schedulerCandidatePredicate(
+	ctx context.Context, clientIdentity string, strategy schedulerStrategy,
+	tried map[string]struct{}, requestPredicate func(*Auth) bool, traceExclusion func(*scheduledAuth, string),
+) func(*scheduledAuth) bool {
+	return func(entry *scheduledAuth) bool {
+		if entry == nil || !entry.auth.allowsRelayOwner(clientIdentity) {
+			return false
+		}
+		if schedulerStrategyUsesWeights(strategy) && (entry.meta == nil || entry.meta.weight <= 0) {
+			traceExclusion(entry, "weight_non_positive")
+			return false
+		}
+		if requestPredicate != nil && !requestPredicate(entry.auth) {
+			if quotaReserveFromContext(ctx)[entry.auth.ID].percent == 0 {
+				traceExclusion(entry, "request_filter")
+			}
+			return false
+		}
+		if _, used := tried[entry.auth.ID]; used {
+			traceExclusion(entry, "already_tried")
+			return false
+		}
+		return true
+	}
+}
+
 func (s *authScheduler) pickSingleWithPredicate(
 	ctx context.Context,
 	provider, model string,
@@ -553,24 +579,9 @@ func (s *authScheduler) pickSingleWithPredicate(
 			},
 		)
 	}
-	accountingPredicate := func(entry *scheduledAuth) bool {
-		if entry == nil || !entry.auth.allowsRelayOwner(clientIdentity) {
-			return false
-		}
-		if schedulerStrategyUsesWeights(strategy) && (entry.meta == nil || entry.meta.weight <= 0) {
-			traceExclusion(entry, "weight_non_positive")
-			return false
-		}
-		if requestPredicate != nil && !requestPredicate(entry.auth) {
-			traceExclusion(entry, "request_filter")
-			return false
-		}
-		if _, used := tried[entry.auth.ID]; used {
-			traceExclusion(entry, "already_tried")
-			return false
-		}
-		return true
-	}
+	accountingPredicate := schedulerCandidatePredicate(
+		ctx, clientIdentity, strategy, tried, requestPredicate, traceExclusion,
+	)
 	predicate := func(entry *scheduledAuth) bool {
 		if pinnedAuthID != "" && entry != nil && entry.auth != nil && entry.auth.ID != pinnedAuthID {
 			traceExclusion(entry, "pinned_auth_mismatch")
@@ -602,7 +613,7 @@ func (s *authScheduler) pickSingleWithPredicate(
 		priority, okPriority := shard.highestReadyPriorityLocked(preferWebsocket, predicate)
 		if okPriority {
 			entries := shard.readyEntriesAtPriorityLocked(preferWebsocket, priority, predicate)
-			signals, allFresh := s.quotaSignalsLocked(entries, model, time.Now())
+			signals, allFresh := s.quotaSignalsLocked(ctx, entries, model, time.Now())
 			decision.mergeQuotaSignals(entries, signals)
 			view := shard.readyViewAtPriorityLocked(preferWebsocket, priority, predicate)
 			if view != nil {
@@ -744,26 +755,11 @@ func (s *authScheduler) pickMixedWithPredicate(
 				},
 			)
 		}
+		eligible := schedulerCandidatePredicate(
+			ctx, clientIdentity, strategy, tried, requestPredicate, traceExclusion,
+		)
 		predicate := func(entry *scheduledAuth) bool {
-			if entry == nil || !entry.auth.allowsRelayOwner(clientIdentity) || entry.auth.ID != pinnedAuthID {
-				return false
-			}
-			if schedulerStrategyUsesWeights(strategy) && (entry.meta == nil || entry.meta.weight <= 0) {
-				traceExclusion(entry, "weight_non_positive")
-				return false
-			}
-			if requestPredicate != nil && !requestPredicate(entry.auth) {
-				traceExclusion(entry, "request_filter")
-				return false
-			}
-			if len(tried) == 0 {
-				return true
-			}
-			_, ok := tried[pinnedAuthID]
-			if ok {
-				traceExclusion(entry, "already_tried")
-			}
-			return !ok
+			return entry != nil && entry.auth != nil && entry.auth.ID == pinnedAuthID && eligible(entry)
 		}
 		if strategy == schedulerStrategyWeightedRoundRobin {
 			if priority, ready := shard.highestReadyPriorityLocked(false, predicate); ready {
@@ -786,7 +782,7 @@ func (s *authScheduler) pickMixedWithPredicate(
 			priority, okPriority := shard.highestReadyPriorityLocked(false, predicate)
 			if okPriority {
 				entries := shard.readyEntriesAtPriorityLocked(false, priority, predicate)
-				signals, allFresh := s.quotaSignalsLocked(entries, model, time.Now())
+				signals, allFresh := s.quotaSignalsLocked(ctx, entries, model, time.Now())
 				decision.mergeQuotaSignals(entries, signals)
 				view := shard.readyViewAtPriorityLocked(false, priority, predicate)
 				if view != nil {
@@ -849,27 +845,9 @@ func (s *authScheduler) pickMixedWithPredicate(
 			},
 		)
 	}
-	predicate := func(entry *scheduledAuth) bool {
-		if entry == nil || !entry.auth.allowsRelayOwner(clientIdentity) {
-			return false
-		}
-		if schedulerStrategyUsesWeights(strategy) && (entry.meta == nil || entry.meta.weight <= 0) {
-			traceExclusion(entry, "weight_non_positive")
-			return false
-		}
-		if requestPredicate != nil && !requestPredicate(entry.auth) {
-			traceExclusion(entry, "request_filter")
-			return false
-		}
-		if len(tried) == 0 {
-			return true
-		}
-		_, ok := tried[entry.auth.ID]
-		if ok {
-			traceExclusion(entry, "already_tried")
-		}
-		return !ok
-	}
+	predicate := schedulerCandidatePredicate(
+		ctx, clientIdentity, strategy, tried, requestPredicate, traceExclusion,
+	)
 	candidateShards := make([]*modelScheduler, len(normalized))
 	preferWebsocketByProvider := make([]bool, len(normalized))
 	bestPriority := 0
@@ -967,7 +945,7 @@ func (s *authScheduler) pickMixedWithPredicate(
 				return entries[i].auth.ID < entries[j].auth.ID
 			},
 		)
-		signals, allFresh := s.quotaSignalsLocked(entries, model, now)
+		signals, allFresh := s.quotaSignalsLocked(ctx, entries, model, now)
 		decision.mergeQuotaSignals(entries, signals)
 		if s.mixedQuotaStates == nil {
 			s.mixedQuotaStates = make(map[string]*quotaAwareViewState)

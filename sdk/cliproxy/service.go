@@ -2331,7 +2331,7 @@ func (s *Service) applyConfigUpdateRuntimeGenerationOptions(
 		s.endConfigPublication()
 		return false, err
 	}
-	if err := newCfg.Routing.ValidateSessionAffinityRebindOn(); err != nil {
+	if err := newCfg.Routing.Validate(); err != nil {
 		s.endConfigPublication()
 		return false, fmt.Errorf("cliproxy: %w", err)
 	}

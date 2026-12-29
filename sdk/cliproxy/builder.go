@@ -314,7 +314,7 @@ func (b *Builder) Build() (*Service, error) {
 	if err := b.cfg.ValidateClaudeCacheTTL(); err != nil {
 		return nil, err
 	}
-	if err := b.cfg.Routing.ValidateSessionAffinityRebindOn(); err != nil {
+	if err := b.cfg.Routing.Validate(); err != nil {
 		return nil, fmt.Errorf("cliproxy: %w", err)
 	}
 

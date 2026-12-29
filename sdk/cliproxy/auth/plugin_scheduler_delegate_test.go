@@ -12,27 +12,27 @@ import (
 )
 
 func TestManagerPluginSchedulerDelegatesBuiltin(t *testing.T) {
+	newRoundRobinManager := func(t *testing.T) *Manager {
+		t.Helper()
+		manager := NewManager(nil, &FillFirstSelector{}, nil)
+		manager.executors["gemini"] = schedulerTestExecutor{}
+		for _, id := range []string{"auth-a", "auth-b"} {
+			if _, err := manager.Register(context.Background(), &Auth{ID: id, Provider: "gemini"}); err != nil {
+				t.Fatalf("Register(%s) error = %v", id, err)
+			}
+		}
+		manager.SetPluginScheduler(
+			&priorityPluginScheduler{
+				response: pluginapi.SchedulerPickResponse{
+					Handled: true, DelegateBuiltin: pluginapi.SchedulerBuiltinRoundRobin,
+				},
+			},
+		)
+		return manager
+	}
 	t.Run(
 		"round-robin", func(t *testing.T) {
-			manager := NewManager(nil, &FillFirstSelector{}, nil)
-			manager.executors["gemini"] = schedulerTestExecutor{}
-			if _, errRegister := manager.Register(
-				context.Background(), &Auth{ID: "auth-a", Provider: "gemini"},
-			); errRegister != nil {
-				t.Fatalf("Register(auth-a) error = %v", errRegister)
-			}
-			if _, errRegister := manager.Register(
-				context.Background(), &Auth{ID: "auth-b", Provider: "gemini"},
-			); errRegister != nil {
-				t.Fatalf("Register(auth-b) error = %v", errRegister)
-			}
-			manager.SetPluginScheduler(
-				&priorityPluginScheduler{
-					response: pluginapi.SchedulerPickResponse{
-						Handled: true, DelegateBuiltin: pluginapi.SchedulerBuiltinRoundRobin,
-					},
-				},
-			)
+			manager := newRoundRobinManager(t)
 
 			gotA, _, errPick := manager.PickNext(context.Background(), "gemini", "", cliproxyexecutor.Options{}, nil)
 			if errPick != nil {
@@ -64,25 +64,7 @@ func TestManagerPluginSchedulerDelegatesBuiltin(t *testing.T) {
 				)
 			}
 
-			manager := NewManager(nil, &FillFirstSelector{}, nil)
-			manager.executors["gemini"] = schedulerTestExecutor{}
-			if _, errRegister := manager.Register(
-				context.Background(), &Auth{ID: "auth-a", Provider: "gemini"},
-			); errRegister != nil {
-				t.Fatalf("Register(auth-a) error = %v", errRegister)
-			}
-			if _, errRegister := manager.Register(
-				context.Background(), &Auth{ID: "auth-b", Provider: "gemini"},
-			); errRegister != nil {
-				t.Fatalf("Register(auth-b) error = %v", errRegister)
-			}
-			manager.SetPluginScheduler(
-				&priorityPluginScheduler{
-					response: pluginapi.SchedulerPickResponse{
-						Handled: true, DelegateBuiltin: pluginapi.SchedulerBuiltinRoundRobin,
-					},
-				},
-			)
+			manager := newRoundRobinManager(t)
 
 			gotModelA, _, errPick := manager.PickNext(
 				context.Background(), "gemini", "model-a", cliproxyexecutor.Options{}, nil,

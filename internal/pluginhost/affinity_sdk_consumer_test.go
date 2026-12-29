@@ -38,6 +38,13 @@ func TestHostAffinityLookupConsumesPublishedSelectorAndManager(t *testing.T) {
 	}
 	host := New()
 	host.SetAffinityManager(manager)
+	for _, scheduler := range []*Host{nil, host} {
+		manager.SetPluginScheduler(scheduler)
+		preview := manager.PreviewRoute("", model, model, []string{"openai"}, time.Now())
+		if preview.External {
+			t.Error("未加载调度插件时应使用本地策略")
+		}
+	}
 	for _, credential := range credentials {
 		selector.Remember("openai", opts, credential)
 		if id, state := selector.LookupAffinity("openai", model, sessionID); state != "bound" || id != credential.ID {

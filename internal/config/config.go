@@ -675,6 +675,9 @@ type QuotaRefresh struct {
 //
 //goland:noinspection LongLine
 type routingConfig struct {
+	// 仅当已知额度仍在有效期内时预留，0 表示关闭
+	QuotaReservePercent int `yaml:"quota-reserve-percent,omitempty" json:"quota-reserve-percent,omitempty"`
+
 	// Strategy selects the credential selection strategy.
 	// Supported values: "round-robin" (default), "weighted-round-robin", "quota-aware", "fill-first".
 	Strategy string `yaml:"strategy,omitempty" json:"strategy,omitempty"`
@@ -694,6 +697,20 @@ type routingConfig struct {
 
 	// SessionAffinityRebindOnModels prevents rebinding for matching models.
 	SessionAffinityRebindOnModels []string `yaml:"session-affinity-rebind-on-models" json:"session-affinity-rebind-on-models"`
+}
+
+func (r routingConfig) validateQuotaReserve() error {
+	if r.QuotaReservePercent < 0 || r.QuotaReservePercent > 99 {
+		return errors.New("routing.quota-reserve-percent must be an integer from 0 to 99")
+	}
+	return nil
+}
+
+func (r routingConfig) Validate() error {
+	if err := r.validateQuotaReserve(); err != nil {
+		return err
+	}
+	return r.ValidateSessionAffinityRebindOn()
 }
 
 // ValidateSessionAffinityRebindOn checks a programmatically supplied routing policy.

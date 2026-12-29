@@ -96,7 +96,7 @@ func saveConfigPreserveComments(configFile string, cfg *Config, includeDefaults 
 	if err := validateStorageSizeConfig(cfg); err != nil {
 		return "", err
 	}
-	if err := cfg.Routing.ValidateSessionAffinityRebindOn(); err != nil {
+	if err := cfg.Routing.Validate(); err != nil {
 		return "", err
 	}
 	modelsExternal := modelsJSONExists(configFile)

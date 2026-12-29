@@ -250,6 +250,8 @@ quota-exceeded:
 # Routing strategy for selecting credentials when multiple match.
 routing:
     strategy: 'round-robin' # round-robin (default), weighted-round-robin, quota-aware, fill-first
+    # Pause assignment at or below this remaining percentage on fresh quota windows (0 disables, 1-99 enables).
+    quota-reserve-percent: 0
     # Keep requests from the same explicit or inferred session on one credential.
     # 旧 claude-code-session-affinity 在读取时迁移，新键显式值优先，成功保存后移除旧键
     session-affinity: false

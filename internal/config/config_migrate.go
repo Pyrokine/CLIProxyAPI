@@ -18,6 +18,9 @@ func (r *routingConfig) UnmarshalYAML(node *yaml.Node) error {
 	if err := node.Decode(&keys); err != nil {
 		return err
 	}
+	if reserve, exists := keys["quota-reserve-percent"]; exists && reserve.ShortTag() != "!!int" {
+		return errors.New("routing.quota-reserve-percent must be an integer from 0 to 99")
+	}
 	if policy, exists := keys["session-affinity-rebind-on"]; exists {
 		var value string
 		if err := policy.Decode(&value); err != nil {
@@ -39,6 +42,9 @@ func (r *routingConfig) UnmarshalYAML(node *yaml.Node) error {
 		log.Info(
 			"routing.claude-code-session-affinity is retired; configuration saves use routing.session-affinity",
 		)
+	}
+	if err := routingConfig(decoded).validateQuotaReserve(); err != nil {
+		return err
 	}
 	*r = routingConfig(decoded)
 	return nil
@@ -80,6 +86,9 @@ func (r *routingConfig) UnmarshalJSON(data []byte) error {
 		log.Info(
 			"routing.claude-code-session-affinity is retired; configuration saves use routing.session-affinity",
 		)
+	}
+	if err := routingConfig(decoded).validateQuotaReserve(); err != nil {
+		return err
 	}
 	*r = routingConfig(decoded)
 	return nil

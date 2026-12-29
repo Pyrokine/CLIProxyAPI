@@ -187,7 +187,7 @@ func (s *SessionAffinitySelector) pickStickyForModel(
 	opts cliproxyexecutor.Options,
 	auths []*Auth,
 ) *Auth {
-	auth, _, _ := s.pickStickyForModelWithRule(provider, model, opts, auths, nil, nil)
+	auth, _, _ := s.pickStickyForModelWithRule(provider, model, opts, auths, nil, nil, nil)
 	return auth
 }
 
@@ -198,6 +198,7 @@ func (s *SessionAffinitySelector) pickStickyForModelWithRule(
 	auths []*Auth,
 	resolveModel func(*Auth, string) string,
 	lookup func(string) (*Auth, bool),
+	reserve quotaReserve,
 ) (*Auth, string, error) {
 	if s == nil {
 		return nil, "", nil
@@ -222,6 +223,11 @@ func (s *SessionAffinitySelector) pickStickyForModelWithRule(
 	hold := func(authID string) bool {
 		if attempt.mode == affinityRebindAny {
 			return false
+		}
+		if entry := reserve[authID]; entry.percent > 0 && attempt.mode == affinityRebindNever {
+			attempt.held = true
+			blockedErr = newQuotaReservedError(entry.percent, entry.snapshot.ResetAt)
+			return true
 		}
 		candidate, tried := authByID(availabilityCandidates, authID), false
 		if lookup != nil {
@@ -1876,7 +1882,7 @@ func (s *SessionAffinitySelector) Pick(
 		return nil, ctx.Err()
 	}
 	if weighted == nil || pinnedAuthIDFromMetadata(opts.Metadata) == "" {
-		auth, _, err := s.pickStickyForModelWithRule(provider, model, opts, auths, nil, nil)
+		auth, _, err := s.pickStickyForModelWithRule(provider, model, opts, auths, nil, nil, nil)
 		if err != nil {
 			return nil, err
 		}

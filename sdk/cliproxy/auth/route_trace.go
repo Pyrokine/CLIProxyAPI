@@ -486,12 +486,14 @@ func routeTraceError(
 		code = "request_timeout"
 	case status == 409:
 		code = "conflict"
+	case isQuotaReservedError(err):
+		code = quotaReserved
 	case status == 429:
 		code = "rate_limited"
 	case status >= 500:
 		code = "upstream_error"
 	}
-	if retryAfter := routeTraceRetryAfter(err); retryAfter != nil && *retryAfter > 0 {
+	if retryAfter := diagnosisRetryAfter(err, nil); retryAfter != nil && *retryAfter > 0 {
 		retryAfterMS = retryAfter.Milliseconds()
 	}
 	return code, status, retryAfterMS
