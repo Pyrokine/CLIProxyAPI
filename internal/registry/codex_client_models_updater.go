@@ -4,8 +4,6 @@ import (
 	"context"
 	"errors"
 	"strings"
-	"sync"
-	"time"
 
 	log "github.com/sirupsen/logrus"
 )
@@ -17,45 +15,11 @@ var codexClientModelsURLs = []string{
 	"https://models.router-for.me/codex_client_models.json",
 }
 
-var codexClientModelsUpdaterOnce sync.Once
+var codexClientModelsUpdater catalogUpdater
 
-// StartCodexClientModelsUpdater starts a background updater that fetches the
-// Codex client model catalog immediately and then uses the configured refresh interval.
-// Safe to call multiple times; only one updater will run.
+// StartCodexClientModelsUpdater configures the Codex client model catalog refresh. Nonpositive hours stop it.
 func StartCodexClientModelsUpdater(ctx context.Context, refreshHours int) {
-	interval, enabled := modelRefreshInterval(refreshHours)
-	if !enabled {
-		return
-	}
-	codexClientModelsUpdaterOnce.Do(
-		func() {
-			go runCodexClientModelsUpdater(ctx, interval)
-		},
-	)
-}
-
-func runCodexClientModelsUpdater(ctx context.Context, interval time.Duration) {
-	if _, err := tryRefreshCodexClientModels(
-		ctx, "startup Codex client model refresh",
-	); err != nil && ctx.Err() != nil {
-		return
-	}
-
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
-	log.Infof("periodic Codex client model refresh started (interval=%s)", interval)
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			if _, err := tryRefreshCodexClientModels(
-				ctx, "periodic Codex client model refresh",
-			); err != nil && ctx.Err() != nil {
-				return
-			}
-		}
-	}
+	codexClientModelsUpdater.start(ctx, refreshHours, "Codex client model", tryRefreshCodexClientModels)
 }
 
 func tryRefreshCodexClientModels(ctx context.Context, label string) (string, error) {

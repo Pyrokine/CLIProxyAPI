@@ -16,15 +16,10 @@ import (
 	log "github.com/sirupsen/logrus"
 )
 
-const (
-	modelsFetchTimeout           = 30 * time.Second
-	defaultModelsRefreshInterval = 3 * time.Hour
-)
-
-var configuredRefreshInterval = defaultModelsRefreshInterval
+const modelsFetchTimeout = 30 * time.Second
 
 func modelRefreshInterval(refreshHours int) (time.Duration, bool) {
-	if refreshHours <= 0 {
+	if refreshHours <= 0 || refreshHours > int((1<<63-1)/time.Hour) {
 		return 0, false
 	}
 	return time.Duration(refreshHours) * time.Hour, true
@@ -93,7 +88,7 @@ var modelsCatalogMetaStore = &catalogMetaStore{
 	meta: CatalogMeta{Source: "embed"},
 }
 
-var updaterOnce sync.Once
+var modelsUpdater catalogUpdater
 
 // ModelRefreshCallback is invoked when startup or periodic model refresh detects changes.
 // changedProviders contains the provider names whose model definitions changed.
@@ -155,63 +150,80 @@ func init() {
 	}
 	modelsCatalogMetaStore.mu.Lock()
 	modelsCatalogMetaStore.meta.Sources = append([]string(nil), modelsURLs...)
-	modelsCatalogMetaStore.meta.IntervalHours = int(defaultModelsRefreshInterval / time.Hour)
 	modelsCatalogMetaStore.mu.Unlock()
 }
 
-// StartModelsUpdater starts a background updater that fetches models
-// immediately on startup and then refreshes the model catalog periodically.
-// refreshHours sets the interval in hours; 0 or negative disables periodic refresh.
-// Safe to call multiple times; only one updater will run.
+// StartModelsUpdater configures the general and Devin catalogs. Nonpositive hours stop both.
 func StartModelsUpdater(ctx context.Context, refreshHours int) {
-	interval, enabled := modelRefreshInterval(refreshHours)
-	if !enabled {
-		configuredRefreshInterval = 0
-		modelsCatalogMetaStore.mu.Lock()
-		modelsCatalogMetaStore.meta.NextRefreshAt = time.Time{}
-		modelsCatalogMetaStore.meta.IntervalHours = 0
-		modelsCatalogMetaStore.mu.Unlock()
+	StartDevinModelsUpdater(ctx, refreshHours)
+	modelsUpdater.start(ctx, refreshHours, "model", tryRefreshModels)
+}
+
+type catalogUpdater struct {
+	mu       sync.Mutex
+	active   context.Context
+	cancel   context.CancelFunc
+	interval time.Duration
+	next     time.Time
+}
+
+type catalogRefresh func(context.Context, string) (string, error)
+
+func (u *catalogUpdater) start(ctx context.Context, hours int, name string, refresh catalogRefresh) {
+	interval, enabled := modelRefreshInterval(hours)
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if u.active != nil && u.active.Err() == nil && u.interval == interval {
 		return
 	}
-	StartDevinModelsUpdater(ctx, refreshHours)
-	updaterOnce.Do(
-		func() {
-			configuredRefreshInterval = interval
-			go runModelsUpdater(ctx)
-		},
-	)
+	if u.cancel != nil {
+		u.cancel()
+	}
+	u.active, u.cancel, u.next = nil, nil, time.Time{}
+	u.interval = interval
+	if !enabled || ctx.Err() != nil {
+		return
+	}
+	u.active, u.cancel = context.WithCancel(ctx)
+	go u.run(u.active, interval, name, refresh)
 }
 
-func runModelsUpdater(ctx context.Context) {
-	tryStartupRefresh(ctx)
-	periodicRefresh(ctx)
-}
-
-func periodicRefresh(ctx context.Context) {
-	ticker := time.NewTicker(configuredRefreshInterval)
-	defer ticker.Stop()
-	log.Infof("periodic model refresh started (interval=%s)", configuredRefreshInterval)
-	for {
+func (u *catalogUpdater) run(ctx context.Context, interval time.Duration, name string, refresh catalogRefresh) {
+	defer func() {
+		u.mu.Lock()
+		if u.active == ctx {
+			u.active, u.cancel, u.next = nil, nil, time.Time{}
+		}
+		u.mu.Unlock()
+	}()
+	// A successful startup or an exhausted retry schedule ends the fast retries.
+	retries := []time.Duration{time.Minute, 5 * time.Minute, 15 * time.Minute}
+	label := "startup " + name + " refresh"
+	for ctx.Err() == nil {
+		_, err := refresh(ctx, label)
+		delay := interval
+		if err != nil && len(retries) != 0 {
+			delay, retries = retries[0], retries[1:]
+		} else {
+			retries = nil
+			label = "periodic " + name + " refresh"
+		}
+		u.mu.Lock()
+		if ctx.Err() != nil {
+			u.mu.Unlock()
+			return
+		}
+		u.next = time.Now().Add(delay)
+		u.mu.Unlock()
+		if err != nil {
+			log.Infof("next %s refresh in %s", name, delay)
+		}
 		select {
 		case <-ctx.Done():
 			return
-		case <-ticker.C:
-			tryPeriodicRefresh(ctx)
+		case <-time.After(delay):
 		}
 	}
-}
-
-// tryPeriodicRefresh fetches models from remote, compares with the current
-// catalog, and notifies the registered callback if any provider changed.
-func tryPeriodicRefresh(ctx context.Context) {
-	_, _ = tryRefreshModels(ctx, "periodic model refresh")
-}
-
-// tryStartupRefresh fetches models from remote in the background during
-// process startup. It uses the same change detection as periodic refresh so
-// existing auth registrations can be updated after the callback is registered.
-func tryStartupRefresh(ctx context.Context) {
-	_, _ = tryRefreshModels(ctx, "startup model refresh")
 }
 
 func tryRefreshModels(ctx context.Context, label string) (string, error) {
@@ -254,17 +266,8 @@ func tryRefreshModels(ctx context.Context, label string) (string, error) {
 }
 
 func updateCatalogMetaAfterRefresh(ctx context.Context, source, errMsg string) {
-	now := time.Now()
-	interval := configuredRefreshInterval
 	modelsCatalogMetaStore.mu.Lock()
-	modelsCatalogMetaStore.meta.LastRefreshAt = now
-	if interval > 0 {
-		modelsCatalogMetaStore.meta.NextRefreshAt = now.Add(interval)
-		modelsCatalogMetaStore.meta.IntervalHours = int(interval / time.Hour)
-	} else {
-		modelsCatalogMetaStore.meta.NextRefreshAt = time.Time{}
-		modelsCatalogMetaStore.meta.IntervalHours = 0
-	}
+	modelsCatalogMetaStore.meta.LastRefreshAt = time.Now()
 	if source != "" {
 		modelsCatalogMetaStore.meta.Source = source
 	}
@@ -278,9 +281,15 @@ func updateCatalogMetaAfterRefresh(ctx context.Context, source, errMsg string) {
 // GetCatalogMeta returns a snapshot of the current model catalog refresh state.
 func GetCatalogMeta() CatalogMeta {
 	modelsCatalogMetaStore.mu.RLock()
-	defer modelsCatalogMetaStore.mu.RUnlock()
 	snapshot := modelsCatalogMetaStore.meta
 	snapshot.Sources = append([]string(nil), modelsCatalogMetaStore.meta.Sources...)
+	modelsCatalogMetaStore.mu.RUnlock()
+	modelsUpdater.mu.Lock()
+	if modelsUpdater.active != nil && modelsUpdater.active.Err() == nil {
+		snapshot.IntervalHours = int(modelsUpdater.interval / time.Hour)
+		snapshot.NextRefreshAt = modelsUpdater.next
+	}
+	modelsUpdater.mu.Unlock()
 	return snapshot
 }
 

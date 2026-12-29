@@ -4,8 +4,6 @@ import (
 	"context"
 	"fmt"
 	"strings"
-	"sync"
-	"time"
 
 	log "github.com/sirupsen/logrus"
 )
@@ -17,38 +15,11 @@ var devinModelsURLs = []string{
 	"https://models.router-for.me/devin_models.json",
 }
 
-var devinModelsUpdaterOnce sync.Once
+var devinModelsUpdater catalogUpdater
 
-// StartDevinModelsUpdater starts the bounded periodic Devin catalog refresh.
+// StartDevinModelsUpdater configures the Devin model catalog refresh. Nonpositive hours stop it.
 func StartDevinModelsUpdater(ctx context.Context, refreshHours int) {
-	interval, enabled := modelRefreshInterval(refreshHours)
-	if !enabled {
-		return
-	}
-	devinModelsUpdaterOnce.Do(
-		func() {
-			go runDevinModelsUpdater(ctx, interval)
-		},
-	)
-}
-
-func runDevinModelsUpdater(ctx context.Context, interval time.Duration) {
-	if _, err := tryRefreshDevinModels(ctx, "startup Devin model refresh"); err != nil && ctx.Err() != nil {
-		return
-	}
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
-	log.Infof("periodic Devin model refresh started (interval=%s)", interval)
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			if _, err := tryRefreshDevinModels(ctx, "periodic Devin model refresh"); err != nil && ctx.Err() != nil {
-				return
-			}
-		}
-	}
+	devinModelsUpdater.start(ctx, refreshHours, "Devin model", tryRefreshDevinModels)
 }
 
 func tryRefreshDevinModels(ctx context.Context, label string) (string, error) {
@@ -93,7 +64,7 @@ func fetchDevinModelsFromRemote(ctx context.Context) ([]byte, string, error) {
 			lastErr = err
 			continue
 		}
-		if _, err := validateDevinModelsJSON(body); err != nil {
+		if err := ValidateDevinModelsJSON(body); err != nil {
 			lastErr = fmt.Errorf("validate Devin catalog: %w", err)
 			continue
 		}

@@ -3572,8 +3572,13 @@ func (s *Service) publishConfig(cfg *config.Config, auths ...*coreauth.Auth) {
 	defer s.modelRefreshMu.Unlock()
 	s.cancelAllModelRefreshesLocked(false)
 	s.cfgMu.Lock()
+	stopUpdates := s.cfg != nil && s.cfg.ModelRefreshInterval > 0 && cfg != nil && cfg.ModelRefreshInterval <= 0
 	s.cfg = cfg
 	registry.SetCatalogSources(cfg.CatalogSources())
+	if stopUpdates {
+		registry.StartModelsUpdater(context.Background(), 0)
+		registry.StartCodexClientModelsUpdater(context.Background(), 0)
+	}
 	// A catalog-only publication leaves credential positions unchanged.
 	if auths != nil {
 		s.configAuthIndices = make(map[string]string, len(auths))
