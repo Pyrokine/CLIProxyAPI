@@ -69,6 +69,7 @@ type Scheduler struct {
 	wake             chan struct{} // signal dispatcher to re-check heap
 	updatedAt        time.Time
 	refreshFinalizer refreshContextFinalizer
+	bulkRefreshGuard func(RefreshTarget) string
 	persistFn        persistFunc
 	deleteFn         deleteFunc
 	flightMu         sync.Mutex
@@ -518,10 +519,11 @@ func (s *Scheduler) refreshNow(
 	fileNames []string,
 	finalizer refreshContextFinalizer,
 ) {
-	targets, _ := s.ResolveRefreshTargets(fileNames)
-	isManual := len(fileNames) > 0
+	targets, unresolved := s.ResolveRefreshTargets(fileNames)
+	explicit := len(fileNames) > 0 && len(targets) == 1
 	for _, target := range targets {
-		if !isManual && shouldSkipAutoRefreshTarget(target) {
+		target.Bulk = !explicit || len(unresolved) != 0
+		if target.Bulk && target.SkipReason != "" {
 			continue
 		}
 		if finalizer == nil {
@@ -592,6 +594,7 @@ func refreshTargetSnapshot(key string, entry *Entry) RefreshTarget {
 		key = BindingEntryKey(entry.Type, entry.FileName, entry.AuthIndex)
 	}
 	return RefreshTarget{
+		SkipReason: entry.skipReasonLocked(true, time.Now()),
 		EntryKey:   key,
 		FileName:   entry.FileName,
 		Type:       entry.Type,
@@ -602,10 +605,6 @@ func refreshTargetSnapshot(key string, entry *Entry) RefreshTarget {
 	}
 }
 
-func shouldSkipAutoRefreshTarget(target RefreshTarget) bool {
-	return target.Disabled || target.Status == StatusBanned || target.Status == StatusQuotaExceeded
-}
-
 // ProbeTarget calls the configured provider quota endpoint without publishing
 // quota state or invoking the refresh finalizer.
 func (s *Scheduler) ProbeTarget(ctx context.Context, target RefreshTarget) ProbeResult {
@@ -614,11 +613,7 @@ func (s *Scheduler) ProbeTarget(ctx context.Context, target RefreshTarget) Probe
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if err := ctx.Err(); err != nil {
-		cause := context.Cause(ctx)
-		if cause == nil {
-			cause = err
-		}
+	if cause := context.Cause(ctx); cause != nil {
 		result.Outcome = ProbeOutcomeInconclusive
 		result.Error = cause.Error()
 		result.CompletedAt = time.Now().UTC()
@@ -640,6 +635,14 @@ func (s *Scheduler) ProbeTarget(ctx context.Context, target RefreshTarget) Probe
 		s.mu.RUnlock()
 		result.Outcome = ProbeOutcomeOutdated
 		result.Error = errRefreshTargetChanged.Error()
+		result.CompletedAt = time.Now().UTC()
+		return result
+	}
+	if reason := entry.skipReasonLocked(target.Bulk, startedAt); reason != "" && !IsCodexResetCreditProbe(ctx) {
+		entry.mu.RUnlock()
+		s.mu.RUnlock()
+		result.Outcome = ProbeOutcomeInconclusive
+		result.Error = reason
 		result.CompletedAt = time.Now().UTC()
 		return result
 	}
@@ -677,17 +680,14 @@ func (s *Scheduler) ProbeTarget(ctx context.Context, target RefreshTarget) Probe
 		result.Error = errRefreshTargetChanged.Error()
 		return result
 	}
-	if errContext := ctx.Err(); errContext != nil {
-		cause := context.Cause(ctx)
-		if cause == nil {
-			cause = errContext
-		}
+	if cause := context.Cause(ctx); cause != nil {
 		result.Outcome = ProbeOutcomeInconclusive
 		result.Error = cause.Error()
 		return result
 	}
 	if err != nil {
 		result.Outcome = ProbeOutcomeFailed
+		result.Restriction, result.QueryIssue, _ = classifyError(err)
 		result.Error = err.Error()
 		return result
 	}
@@ -806,6 +806,7 @@ func (s *Scheduler) GetStatus() StatusResponse {
 	for name, e := range s.entries {
 		e.mu.RLock()
 		cp := Entry{
+			QueryState:      e.QueryState.clone(),
 			FileName:        e.FileName,
 			Type:            e.Type,
 			AuthIndex:       e.AuthIndex,
@@ -893,7 +894,7 @@ func summarizeEntriesByProvider(entries map[string]*Entry) map[string]ProviderSt
 			latest := *entry.LastRefresh
 			summary.LatestRefreshAt = &latest
 		}
-		if entry.NextRefresh != nil &&
+		if entry.NextRefresh != nil && !entry.shouldSkipAutoRefresh() &&
 			(summary.NextRefreshAt == nil || entry.NextRefresh.Before(*summary.NextRefreshAt)) {
 			next := *entry.NextRefresh
 			summary.NextRefreshAt = &next
@@ -990,6 +991,7 @@ func (s *Scheduler) dispatchLoop(ctx context.Context) {
 			continue
 		}
 		target := refreshTargetSnapshot("", next)
+		target.Bulk = true
 		delay := time.Until(*nextRefresh)
 		if delay <= 0 {
 			_ = s.RefreshTarget(ctx, target)
@@ -1019,11 +1021,7 @@ func (s *Scheduler) executeRefresh(
 ) RefreshResult {
 	startedAt := time.Now().UTC()
 	result := RefreshResult{Target: target, StartedAt: startedAt}
-	if err := ctx.Err(); err != nil {
-		cause := context.Cause(ctx)
-		if cause == nil {
-			cause = err
-		}
+	if cause := context.Cause(ctx); cause != nil {
 		result.Outcome = RefreshOutcomeCancelled
 		result.Error = cause.Error()
 		result.CompletedAt = time.Now().UTC()
@@ -1048,6 +1046,15 @@ func (s *Scheduler) executeRefresh(
 		result.CompletedAt = time.Now().UTC()
 		return result
 	}
+	if reason := entry.skipReasonLocked(target.Bulk, startedAt); reason != "" {
+		entry.mu.Unlock()
+		s.mu.Unlock()
+		result.Outcome = RefreshOutcomeSkipped
+		result.Error = reason
+		result.CompletedAt = time.Now().UTC()
+		return result
+	}
+	guard := s.bulkRefreshGuard
 	previousState := entry.snapshotLocked()
 	attempt := RefreshAttempt{
 		EntryKey:       target.EntryKey,
@@ -1067,7 +1074,10 @@ func (s *Scheduler) executeRefresh(
 		Freshness:     entry.Freshness,
 		Disabled:      entry.Disabled,
 	}
-	entry.Status = statusLoading
+	// Preserve a verified restriction across a restart while its recovery check is in flight.
+	if entry.Status != StatusBanned && entry.Status != StatusQuotaExceeded {
+		entry.Status = statusLoading
+	}
 	entry.StateRevision++
 	loadingState := entry.snapshotLocked()
 	s.history[target.EntryKey] = cloneEntryState(loadingState)
@@ -1077,7 +1087,24 @@ func (s *Scheduler) executeRefresh(
 
 	var fetchResult FetchResult
 	var err error
-	if s.fetchFn == nil {
+	skip := ""
+	if target.Bulk && guard != nil {
+		skip = guard(target)
+	}
+	s.mu.RLock()
+	entry.mu.RLock()
+	if s.entries[target.EntryKey] != entry || !refreshTargetMatchesEntryLocked(target, entry) {
+		skip = errRefreshTargetChanged.Error()
+	} else if reason := entry.skipReasonLocked(target.Bulk, time.Now()); reason != "" {
+		skip = reason
+	}
+	entry.mu.RUnlock()
+	s.mu.RUnlock()
+	if skip != "" {
+		err = errors.New(skip)
+	} else if ctx.Err() != nil {
+		err = ctx.Err()
+	} else if s.fetchFn == nil {
 		err = errors.New("quota fetcher is not configured")
 	} else {
 		fetchResult, err = s.fetchFn(ctx, fetchEntry)
@@ -1122,22 +1149,32 @@ func (s *Scheduler) executeRefresh(
 		result.CompletedAt = time.Now().UTC()
 		return result
 	}
-	if errContext := ctx.Err(); errContext != nil && !refreshCommitted {
-		cause := context.Cause(ctx)
-		if cause == nil {
-			cause = errContext
-		}
+	if cause := context.Cause(ctx); skip != "" || cause != nil && !refreshCommitted {
 		disabled := entry.Disabled
 		disabledConfigured := entry.disabledConfigured
 		previousState.StateRevision = entry.StateRevision + 1
 		restoreEntryStateLocked(entry, previousState)
 		entry.Disabled = disabled
 		entry.disabledConfigured = disabledConfigured
+		if skip != "" && entry.NextRefresh != nil && !entry.NextRefresh.After(completedAt) {
+			interval := s.cfg.Interval
+			if interval <= 0 {
+				interval = DefaultConfig().Interval
+			}
+			next := completedAt.Add(time.Duration(interval) * time.Second)
+			entry.NextRefresh = &next
+		}
 		state := entry.snapshotLocked()
 		s.history[target.EntryKey] = cloneEntryState(state)
 		entry.mu.Unlock()
 		s.mu.Unlock()
 		s.persist(state)
+		if skip != "" && cause == nil {
+			result.Outcome = RefreshOutcomeSkipped
+			result.Error = skip
+			result.CompletedAt = completedAt
+			return result
+		}
 		result.Outcome = RefreshOutcomeCancelled
 		result.Freshness = state.Freshness
 		result.SuccessfulEmpty = state.SuccessfulEmpty
@@ -1156,6 +1193,7 @@ func (s *Scheduler) executeRefresh(
 			//goland:noinspection GoDfaErrorMayBeNotNil
 			entry.AntigravityVerification = fetchResult.AntigravityVerification
 		}
+		entry.Status = previousState.Status
 		applyRefreshFailureLocked(entry, err, completedAt, s.cfg)
 		log.Warnf(
 			"quota: refresh failed for %s [%s]: %v (next retry at %v)",
@@ -1177,7 +1215,7 @@ func (s *Scheduler) executeRefresh(
 	result.SuccessfulEmpty = state.SuccessfulEmpty
 	result.CompletedAt = completedAt
 	if result.Outcome == RefreshOutcomeSucceeded && fetchResult.Enrich != nil {
-		result = s.enrichRefresh(ctx, target, entry, state.StateRevision, fetchResult, result)
+		result = s.enrichRefresh(ctx, target, entry, state.StateRevision, previousState, fetchResult, result)
 	}
 	return result
 }
@@ -1187,6 +1225,7 @@ func (s *Scheduler) enrichRefresh(
 	target RefreshTarget,
 	entry *Entry,
 	revision uint64,
+	previous EntryState,
 	fetched FetchResult,
 	result RefreshResult,
 ) RefreshResult {
@@ -1224,6 +1263,9 @@ func (s *Scheduler) enrichRefresh(
 	}
 	entry.StateRevision++
 	applyRefreshSuccessLocked(entry, enriched, now, s.cfg)
+	if last := len(entry.History) - 1; last > 0 && entry.History[last].At.Equal(enriched.ObservedAt) {
+		entry.History[last].Break = previous.FailureCount > 0 || quotaPlan(previous.Data) != quotaPlan(enriched.Data)
+	}
 	state := entry.snapshotLocked()
 	s.history[target.EntryKey] = cloneEntryState(state)
 	s.updatedAt = now
@@ -1280,8 +1322,12 @@ func normalizeFetchResult(result FetchResult, completedAt time.Time) (FetchResul
 
 func applyRefreshFailureLocked(entry *Entry, err error, now time.Time, cfg Config) {
 	errMsg := err.Error()
-	status, backoffMultiplier := classifyError(errMsg)
-	entry.Status = status
+	status, issue, retryHint := classifyError(err)
+	if status == StatusBanned || entry.Status != StatusBanned && entry.Status != StatusQuotaExceeded {
+		entry.Status = status
+	}
+	entry.VerifiedRestriction = entry.Status == StatusBanned || entry.Status == StatusQuotaExceeded
+	entry.QueryIssue = issue
 	entry.Error = errMsg
 	entry.LastError = errMsg
 	entry.LastErrorAt = cloneTime(&now)
@@ -1301,18 +1347,34 @@ func applyRefreshFailureLocked(entry *Entry, err error, now time.Time, cfg Confi
 	}
 	maxInterval := time.Duration(maximum) * time.Second
 	base := time.Duration(interval) * time.Second
-	multiplier := time.Duration(backoffMultiplier) * (1 << min(entry.FailureCount, 5))
+	multiplier := time.Duration(1 << min(entry.FailureCount, 5))
 	backoff := maxInterval
 	if base <= maxInterval/multiplier {
 		backoff = base * multiplier
 	}
 	retryAt := now.Add(backoff)
+	if retryHint.After(now) {
+		retryAt = retryHint
+	}
 	entry.RetryAt = cloneTime(&retryAt)
 	entry.NextRefresh = cloneTime(&retryAt)
+	if restrictionReason(false, entry.Status, issue) != "" {
+		entry.NextRefresh = nil
+		if !retryHint.After(now) && issue != QueryRateLimited {
+			entry.RetryAt = nil
+		}
+	}
 }
 
 func applyRefreshSuccessLocked(entry *Entry, fetched FetchResult, now time.Time, cfg Config) {
-	entry.Status = StatusSuccess
+	entry.recordObservation(fetched)
+	entry.QueryIssue = ""
+	if exhausted, known := credentialExhaustion(entry.Type, fetched.Data, fetched.ObservedAt); exhausted {
+		entry.Status = StatusQuotaExceeded
+	} else if known || entry.Status != StatusQuotaExceeded && entry.Status != StatusBanned {
+		entry.Status = StatusSuccess
+	}
+	entry.VerifiedRestriction = entry.Status == StatusQuotaExceeded || entry.Status == StatusBanned
 	entry.Error = ""
 	if entry.Type == TypeAntigravity {
 		entry.AntigravityVerification = fetched.AntigravityVerification
@@ -1349,6 +1411,7 @@ func applyRefreshSuccessLocked(entry *Entry, fetched FetchResult, now time.Time,
 }
 
 func normalizeRestoredEntryState(state EntryState) EntryState {
+	restoreQueryIssue(&state)
 	if state.Generation == 0 {
 		state.Generation = 1
 	}
@@ -1373,7 +1436,8 @@ func normalizeRestoredEntryState(state EntryState) EntryState {
 	if state.LastErrorAt == nil && state.LastError != "" {
 		state.LastErrorAt = cloneTime(state.FetchedAt)
 	}
-	if state.RetryAt == nil && state.Status != StatusSuccess {
+	if state.RetryAt == nil && state.Status == StatusError && state.QueryIssue != QueryAccessDenied &&
+		state.QueryIssue != QueryUnauthorized {
 		state.RetryAt = cloneTime(state.NextRefresh)
 	}
 	if state.Freshness == "" {
@@ -1416,6 +1480,7 @@ func resetEntryForBindingLocked(entry *Entry, generation uint64) {
 	}
 	entry.Generation = generation
 	entry.StateRevision = 1
+	entry.QueryState = QueryState{}
 	entry.Status = StatusIdle
 	entry.Freshness = FreshnessOutdated
 	entry.Source = ""
@@ -1437,6 +1502,7 @@ func resetEntryForBindingLocked(entry *Entry, generation uint64) {
 
 func restoreEntryStateLocked(entry *Entry, state EntryState) {
 	state = normalizeRestoredEntryState(state)
+	entry.QueryState = state.QueryState.clone()
 	entry.Generation = state.Generation
 	entry.StateRevision = state.StateRevision
 	entry.Status = state.Status
@@ -1455,6 +1521,14 @@ func restoreEntryStateLocked(entry *Entry, state EntryState) {
 	entry.AntigravityVerification = state.antigravityVerification
 	entry.FailureCount = state.FailureCount
 	entry.Data = append(entry.Data[:0], state.Data...)
+	if len(entry.History) == 0 && entry.ObservedAt != nil && entry.LastSuccessAt != nil && len(entry.Data) > 0 {
+		entry.recordObservation(FetchResult{Data: entry.Data, ObservedAt: *entry.ObservedAt})
+		if entry.Status == StatusSuccess {
+			if exhausted, _ := credentialExhaustion(entry.Type, entry.Data, *entry.ObservedAt); exhausted {
+				entry.Status, entry.VerifiedRestriction = StatusQuotaExceeded, true
+			}
+		}
+	}
 	entry.Disabled = state.Disabled
 	if state.CredentialRevision != "" {
 		entry.credentialRevision = state.CredentialRevision
@@ -1494,6 +1568,7 @@ func entryGenerationPrecedes(candidate, current EntryState) bool {
 }
 
 func cloneEntryState(state EntryState) EntryState {
+	state.QueryState = state.QueryState.clone()
 	state.ObservedAt = cloneTime(state.ObservedAt)
 	state.FetchedAt = cloneTime(state.FetchedAt)
 	state.LastSuccessAt = cloneTime(state.LastSuccessAt)
@@ -1523,18 +1598,6 @@ func refreshTargetMatchesEntryLocked(target RefreshTarget, entry *Entry) bool {
 	return entry != nil && target.EntryKey == BindingEntryKey(entry.Type, entry.FileName, entry.AuthIndex) &&
 		target.FileName == entry.FileName && target.Type == entry.Type &&
 		target.AuthIndex == entry.AuthIndex && target.Generation == entry.Generation
-}
-
-// classifyError determines the error status and backoff multiplier from the error message.
-// Returns (status, backoffMultiplier) where multiplier scales the base exponential backoff.
-func classifyError(errMsg string) (Status, int) {
-	if strings.Contains(errMsg, "status 429") || strings.Contains(errMsg, "status 403") {
-		return StatusBanned, 4
-	}
-	if strings.Contains(errMsg, "status 402") {
-		return StatusQuotaExceeded, 1
-	}
-	return StatusError, 1
 }
 
 // buildHeap constructs a min-heap of entries sorted by NextRefresh. Must be called with s.mu held.

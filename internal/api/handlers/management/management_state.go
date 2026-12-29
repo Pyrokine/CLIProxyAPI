@@ -504,6 +504,12 @@ func (s *managementStateStore) saveRateLimitState(ctx context.Context, state rat
 	return nil
 }
 
+type persistedQuotaQuery struct {
+	Generation    uint64 `json:"generation"`
+	StateRevision uint64 `json:"state_revision"`
+	quota.QueryState
+}
+
 func (s *managementStateStore) loadQuotaEntries(ctx context.Context) (map[string]quota.EntryState, error) {
 	if s == nil || s.db == nil {
 		return nil, nil
@@ -514,7 +520,8 @@ func (s *managementStateStore) loadQuotaEntries(ctx context.Context) (map[string
 			generation, state_revision, tombstone, status, freshness, source,
 			observed_at, fetched_at, last_success_at, last_error, last_error_at,
 			retry_at, successful_empty, last_refresh, next_refresh, error,
-			failure_count, data, disabled
+			failure_count, data, disabled,
+			(SELECT value FROM state_items WHERE key = 'quota-query:' || entry_key)
 		 FROM quota_entries_v2`,
 	)
 	if err != nil {
@@ -526,6 +533,7 @@ func (s *managementStateStore) loadQuotaEntries(ctx context.Context) (map[string
 	for rows.Next() {
 		var (
 			entry           quota.EntryState
+			queryState      []byte
 			entryKey        string
 			generation      int64
 			stateRevision   int64
@@ -566,6 +574,7 @@ func (s *managementStateStore) loadQuotaEntries(ctx context.Context) (map[string
 			&entry.FailureCount,
 			&data,
 			&disabled,
+			&queryState,
 		); err != nil {
 			return nil, fmt.Errorf("management state: scan quota entry: %w", err)
 		}
@@ -578,6 +587,15 @@ func (s *managementStateStore) loadQuotaEntries(ctx context.Context) (map[string
 		entry.SuccessfulEmpty = successfulEmpty != 0
 		entry.Disabled = disabled != 0
 		entry.Data = append(entry.Data[:0], data...)
+		if len(queryState) > 0 && !entry.Tombstone {
+			var stored persistedQuotaQuery
+			if err := json.Unmarshal(queryState, &stored); err != nil {
+				return nil, fmt.Errorf("management state: decode quota query history: %w", err)
+			}
+			if stored.Generation == entry.Generation && stored.StateRevision == entry.StateRevision {
+				entry.QueryState = stored.QueryState
+			}
+		}
 		if entry.ObservedAt, err = parseOptionalQuotaTime("observed_at", observedAt); err != nil {
 			return nil, err
 		}
@@ -641,7 +659,12 @@ func (s *managementStateStore) saveQuotaEntry(ctx context.Context, entry quota.E
 		entry.FailureCount = 0
 		entry.Data = nil
 	}
-	_, err := s.db.ExecContext(
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("management state: begin quota update: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	result, err := tx.ExecContext(
 		ctx,
 		`INSERT INTO quota_entries_v2(
 			entry_key, file_name, type, auth_index, credential_revision,
@@ -707,7 +730,35 @@ func (s *managementStateStore) saveQuotaEntry(ctx context.Context, entry quota.E
 	if err != nil {
 		return fmt.Errorf("management state: save quota entry: %w", err)
 	}
-	return nil
+	changed, err := result.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("management state: quota update result: %w", err)
+	}
+	if changed == 0 {
+		return nil
+	}
+	key := "quota-query:" + entryKey
+	if entry.Tombstone || len(entry.History) == 0 && entry.QueryIssue == "" && !entry.VerifiedRestriction {
+		_, err = tx.ExecContext(ctx, `DELETE FROM state_items WHERE key = ?`, key)
+	} else {
+		raw, encodeErr := json.Marshal(
+			persistedQuotaQuery{
+				Generation: entry.Generation, StateRevision: entry.StateRevision, QueryState: entry.QueryState,
+			},
+		)
+		if encodeErr != nil {
+			return fmt.Errorf("management state: encode quota history: %w", encodeErr)
+		}
+		_, err = tx.ExecContext(
+			ctx, `INSERT INTO state_items(key, value, updated_at) VALUES(?, ?, ?)
+			ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at`,
+			key, raw, time.Now().UTC().Format(time.RFC3339Nano),
+		)
+	}
+	if err != nil {
+		return fmt.Errorf("management state: save quota query history: %w", err)
+	}
+	return tx.Commit()
 }
 
 func (s *managementStateStore) deleteQuotaEntry(ctx context.Context, entry quota.EntryState) error {

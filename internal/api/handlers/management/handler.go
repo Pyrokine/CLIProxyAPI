@@ -438,6 +438,7 @@ func (h *Handler) configureQuotaScheduler(s *quota.Scheduler) {
 		return
 	}
 	s.SetRefreshContextFinalizer(h.finalizeQuotaRefreshContext)
+	s.SetBulkRefreshGuard(h.quotaBulkRestriction)
 	if h.stateStore == nil {
 		return
 	}

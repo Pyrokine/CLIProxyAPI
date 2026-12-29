@@ -36,14 +36,7 @@ func TestManagementStatePersistsAuthScopedDevinQuotaEntries(t *testing.T) {
 			t.Fatalf("save %s: %v", entry.AuthIndex, err)
 		}
 	}
-	if err = store.Close(); err != nil {
-		t.Fatalf("close management state: %v", err)
-	}
-
-	store, err = openManagementStateStore(configPath)
-	if err != nil {
-		t.Fatalf("reopen management state: %v", err)
-	}
+	store = reopenManagementState(t, store, configPath)
 	defer func() { _ = store.Close() }()
 	loaded, err := store.loadQuotaEntries(context.Background())
 	if err != nil {

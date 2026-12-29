@@ -275,6 +275,19 @@ func TestManagementStateMigratesQuotaFreshnessFromV3(t *testing.T) {
 	}
 }
 
+func reopenManagementState(t *testing.T, store *managementStateStore, configPath string) *managementStateStore {
+	t.Helper()
+	if err := store.Close(); err != nil {
+		t.Fatalf("close management state: %v", err)
+	}
+
+	store, err := openManagementStateStore(configPath)
+	if err != nil {
+		t.Fatalf("reopen management state: %v", err)
+	}
+	return store
+}
+
 func TestQuotaTombstonePersistsAndRejectsOlderGeneration(t *testing.T) {
 	t.Setenv("WRITABLE_PATH", "")
 	t.Setenv("writable_path", "")
@@ -311,14 +324,7 @@ func TestQuotaTombstonePersistsAndRejectsOlderGeneration(t *testing.T) {
 	if err = store.saveQuotaEntry(context.Background(), stale); err != nil {
 		t.Fatalf("save stale quota state: %v", err)
 	}
-	if err = store.Close(); err != nil {
-		t.Fatalf("close management state: %v", err)
-	}
-
-	store, err = openManagementStateStore(configPath)
-	if err != nil {
-		t.Fatalf("reopen management state: %v", err)
-	}
+	store = reopenManagementState(t, store, configPath)
 	defer func() { _ = store.Close() }()
 	entries, err := store.loadQuotaEntries(context.Background())
 	if err != nil {

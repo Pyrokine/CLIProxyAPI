@@ -29,6 +29,7 @@ type xaiQuotaAuxiliaryError struct {
 }
 
 type xaiNormalizedBilling struct {
+	UnifiedBilling  bool                `json:"unified_billing,omitempty"`
 	PlanCode        *string             `json:"plan_code"`
 	PlanName        *string             `json:"plan_name"`
 	PlanTier        *string             `json:"plan_tier"`
@@ -92,6 +93,13 @@ func normalizeXAIBilling(body []byte, billingFormat string, syncedAt time.Time) 
 	sources = append(sources, xaiBillingValueSource{name: "billing_" + billingFormat, values: root})
 
 	valueSource := make(map[string]string)
+	unified := false
+	for _, source := range sources {
+		if source.values["isUnifiedBillingUser"] == true || source.values["is_unified_billing_user"] == true {
+			unified = true
+			break
+		}
+	}
 	planCode, planCodeSource := xaiBillingPlanValue(sources, false)
 	planName, planNameSource := xaiBillingPlanValue(sources, true)
 	planTier, planTierSource := xaiBillingString(sources, "subscriptionTier", "subscription_tier")
@@ -182,7 +190,7 @@ func normalizeXAIBilling(body []byte, billingFormat string, syncedAt time.Time) 
 	currency, currencySource := xaiBillingString(sources, "currency", "currencyCode", "currency_code")
 	currency = xaiBillingCurrency(currency)
 	productUsage := xaiBillingProductUsage(sources)
-	if planCode == nil && planName == nil && planTier == nil && monthlyLimit == nil && used == nil &&
+	if !unified && planCode == nil && planName == nil && planTier == nil && monthlyLimit == nil && used == nil &&
 		includedUsed == nil && remaining == nil && onDemandEnabled == nil && onDemandCap == nil &&
 		onDemandUsed == nil && prepaidBalance == nil && usagePercent == nil && currentPeriod == nil &&
 		billingStart == nil && billingEnd == nil && len(productUsage) == 0 {
@@ -241,6 +249,7 @@ func normalizeXAIBilling(body []byte, billingFormat string, syncedAt time.Time) 
 		ValueSource:   valueSource,
 		Billing:       append(json.RawMessage(nil), body...),
 		Normalized: xaiNormalizedBilling{
+			UnifiedBilling:  unified,
 			PlanCode:        planCode,
 			PlanName:        planName,
 			PlanTier:        planTier,
@@ -295,6 +304,11 @@ func (p *xaiQuotaPayload) applyMonthlyBilling(body []byte, syncedAt time.Time) e
 	monthly, err := normalizeXAIBilling(body, "legacy", syncedAt)
 	if err != nil {
 		return err
+	}
+	if p.Normalized.UnifiedBilling || monthly.Normalized.UnifiedBilling {
+		p.Normalized.UnifiedBilling = true
+		p.retainWeeklyBilling()
+		return nil
 	}
 	if monthly.Normalized.Monthly.PeriodType != "monthly" {
 		return fmt.Errorf("monthly billing response has no monthly fields")

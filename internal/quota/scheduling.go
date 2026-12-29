@@ -23,15 +23,17 @@ const (
 
 // schedulingSnapshot is the provider-neutral quota signal used by one routing decision.
 type schedulingSnapshot struct {
-	Status     schedulingStatus
-	Headroom   float64
-	ResetAt    *time.Time
-	EntryKey   string
-	ObservedAt *time.Time
+	Status             schedulingStatus
+	Headroom           float64
+	ResetAt            *time.Time
+	EntryKey           string
+	ObservedAt         *time.Time
+	CredentialRevision string `json:"-"`
 }
 
 type schedulingEntrySnapshot struct {
 	key        string
+	revision   string
 	status     Status
 	freshness  Freshness
 	disabled   bool
@@ -44,12 +46,9 @@ type quotaWindow struct {
 	resetAt  *time.Time
 }
 
-// SchedulingSnapshots returns immutable signals for the requested auth indexes.
-func (s *Scheduler) SchedulingSnapshots(
-	credType CredentialType,
-	authIndexes []string,
-	model string,
-	_ time.Time,
+// SchedulingSnapshotsWithReserve uses only live windows from the latest matching observation when floor is positive.
+func (s *Scheduler) SchedulingSnapshotsWithReserve(
+	credType CredentialType, authIndexes []string, model string, now time.Time, floor float64,
 ) map[string]schedulingSnapshot {
 	requested := make(map[string]struct{}, len(authIndexes))
 	for _, authIndex := range authIndexes {
@@ -77,10 +76,14 @@ func (s *Scheduler) SchedulingSnapshots(
 		}
 		snapshot := schedulingEntrySnapshot{
 			key:       key,
+			revision:  entry.credentialRevision,
 			status:    entry.Status,
 			freshness: entry.Freshness,
 			disabled:  entry.Disabled,
 			data:      append(json.RawMessage(nil), entry.Data...),
+		}
+		if entry.LastSuccessAt != nil && entry.NextRefresh != nil && !entry.NextRefresh.After(now) {
+			snapshot.freshness = freshnessStale
 		}
 		observedAt := entry.ObservedAt
 		if observedAt == nil {
@@ -104,7 +107,8 @@ func (s *Scheduler) SchedulingSnapshots(
 		result := schedulingSnapshot{Status: SchedulingStatusStale}
 		var selected *quotaWindow
 		for _, candidate := range candidates {
-			if candidate.status != StatusSuccess || candidate.freshness != FreshnessFresh ||
+			if candidate.status != StatusSuccess && candidate.status != StatusQuotaExceeded ||
+				candidate.freshness != FreshnessFresh ||
 				candidate.disabled || len(candidate.data) == 0 {
 				continue
 			}
@@ -112,13 +116,23 @@ func (s *Scheduler) SchedulingSnapshots(
 			if candidate.observedAt != nil {
 				observedAt = *candidate.observedAt
 			}
-			window, errParse := parseSchedulingWindow(credType, candidate.data, model, observedAt)
+			if floor > 0 && (observedAt.IsZero() || observedAt.After(now) ||
+				result.ObservedAt != nil && observedAt.Before(*result.ObservedAt)) {
+				continue
+			}
+			windows, errParse := parseSchedulingWindows(credType, candidate.data, model, observedAt, floor > 0)
 			if errParse != nil {
 				continue
 			}
-			if selected == nil || window.headroom < selected.headroom ||
+			window, errParse := strictestQuotaWindow(windows, now, floor)
+			if errParse != nil || candidate.status == StatusQuotaExceeded && window.headroom > floor {
+				continue
+			}
+			if selected == nil || floor > 0 && observedAt.After(*result.ObservedAt) ||
+				window.headroom < selected.headroom ||
 				(window.headroom == selected.headroom && resetBefore(window.resetAt, selected.resetAt)) {
 				selected = &window
+				result.CredentialRevision = candidate.revision
 				result.EntryKey = candidate.key
 				result.ObservedAt = cloneTime(candidate.observedAt)
 			}
@@ -139,32 +153,46 @@ func parseSchedulingWindow(
 	model string,
 	now time.Time,
 ) (quotaWindow, error) {
+	windows, err := parseSchedulingWindows(credType, data, model, now, false)
+	if err != nil {
+		return quotaWindow{}, err
+	}
+	return strictestQuotaWindow(windows, time.Time{}, 0)
+}
+
+func parseSchedulingWindows(
+	credType CredentialType,
+	data []byte,
+	model string,
+	now time.Time,
+	reserve bool,
+) ([]quotaWindow, error) {
 	if credType == TypeGoogleUltra {
 		monthly, err := ParseGoogleUltraUsage(data)
 		if err != nil {
-			return quotaWindow{}, err
+			return nil, err
 		}
-		return quotaWindow{headroom: monthly.RemainingPercentage / 100, resetAt: monthly.ResetTime}, nil
+		return []quotaWindow{{headroom: monthly.RemainingPercentage / 100, resetAt: monthly.ResetTime}}, nil
 	}
 	value, errDecode := decodeQuotaJSON(data)
 	if errDecode != nil {
-		return quotaWindow{}, errDecode
+		return nil, errDecode
 	}
 	switch credType {
 	case TypeClaude:
-		return parseClaudeSchedulingWindow(value, model)
+		return parseClaudeSchedulingWindows(value, model)
 	case TypeCodex:
-		return parseCodexSchedulingWindow(value, model, now)
+		return parseCodexSchedulingWindows(value, model, now, reserve)
 	case TypeGeminiCli, TypeAntigravity:
-		return parseGeminiSchedulingWindow(value, model)
+		return parseGeminiSchedulingWindows(value, model)
 	case TypeKimi:
-		return parseKimiSchedulingWindow(value, now)
+		return parseKimiSchedulingWindows(value, now)
 	case TypeXAI:
-		return parseXAISchedulingWindow(value, model)
+		return parseXAISchedulingWindows(value, model)
 	case TypeDevin:
-		return parseDevinSchedulingWindow(value)
+		return parseDevinSchedulingWindows(value)
 	default:
-		return quotaWindow{}, fmt.Errorf("quota scheduling is not supported for type %s", credType)
+		return nil, fmt.Errorf("quota scheduling is not supported for type %s", credType)
 	}
 }
 
@@ -203,11 +231,11 @@ func decodeSingleQuotaJSON(reader io.Reader) (any, error) {
 	return value, nil
 }
 
-func parseClaudeSchedulingWindow(value any, model string) (quotaWindow, error) {
+func parseClaudeSchedulingWindows(value any, model string) ([]quotaWindow, error) {
 	root := quotaMap(value)
 	usage := quotaMap(quotaNestedValue(root["usage"]))
 	if usage == nil {
-		return quotaWindow{}, errors.New("claude quota usage is missing")
+		return nil, errors.New("claude quota usage is missing")
 	}
 	windows := make([]quotaWindow, 0, 4)
 	appendClaudeWindow := func(key string) {
@@ -259,21 +287,21 @@ func parseClaudeSchedulingWindow(value any, model string) (quotaWindow, error) {
 			}
 		}
 	}
-	return strictestQuotaWindow(windows)
+	return windows, nil
 }
 
-func parseCodexSchedulingWindow(value any, model string, now time.Time) (quotaWindow, error) {
+func parseCodexSchedulingWindows(value any, model string, now time.Time, reserve bool) ([]quotaWindow, error) {
 	root := quotaMap(value)
 	windows := make([]quotaWindow, 0, 6)
-	appendCodexRateLimitWindows(&windows, quotaMap(firstQuotaValue(root, "rate_limit", "rateLimit")), now)
+	appendCodexRateLimitWindows(&windows, quotaMap(firstQuotaValue(root, "rate_limit", "rateLimit")), now, reserve)
 	additional := quotaSlice(firstQuotaValue(root, "additional_rate_limits", "additionalRateLimits"))
 	for _, raw := range additional {
 		entry := quotaMap(raw)
-		name := quotaString(firstQuotaValue(entry, "limit_name", "limitName", "metered_feature", "meteredFeature"))
+		name := codexMeterName(entry)
 		if name == "" || !ModelScopeMatches(name, model) {
 			continue
 		}
-		appendCodexRateLimitWindows(&windows, quotaMap(firstQuotaValue(entry, "rate_limit", "rateLimit")), now)
+		appendCodexRateLimitWindows(&windows, quotaMap(firstQuotaValue(entry, "rate_limit", "rateLimit")), now, reserve)
 	}
 	if len(windows) == 0 {
 		usage := quotaMap(root["completions_usage"])
@@ -287,32 +315,28 @@ func parseCodexSchedulingWindow(value any, model string, now time.Time) (quotaWi
 			}
 		}
 	}
-	return strictestQuotaWindow(windows)
+	return windows, nil
 }
 
-func appendCodexRateLimitWindows(dst *[]quotaWindow, limit map[string]any, now time.Time) {
+func appendCodexRateLimitWindows(dst *[]quotaWindow, limit map[string]any, now time.Time, reserve bool) {
 	if limit == nil {
 		return
 	}
 	allowed, allowedKnown := quotaBool(limit["allowed"])
 	limitReached, limitReachedKnown := quotaBool(firstQuotaValue(limit, "limit_reached", "limitReached"))
-	if allowedKnown && !allowed || limitReachedKnown && limitReached {
+	limited := allowedKnown && !allowed || limitReachedKnown && limitReached
+	if limited && !reserve {
 		*dst = append(*dst, quotaWindow{headroom: 0})
 		return
 	}
+	before := len(*dst)
 	for _, names := range [][2]string{{"primary_window", "primaryWindow"}, {"secondary_window", "secondaryWindow"}} {
 		window := quotaMap(firstQuotaValue(limit, names[0], names[1]))
 		if window == nil {
 			continue
 		}
 		windowAllowed, windowAllowedKnown := quotaBool(window["allowed"])
-		if !windowAllowedKnown {
-			windowAllowed, windowAllowedKnown = allowed, allowedKnown
-		}
 		windowReached, windowReachedKnown := quotaBool(firstQuotaValue(window, "limit_reached", "limitReached"))
-		if !windowReachedKnown {
-			windowReached, windowReachedKnown = limitReached, limitReachedKnown
-		}
 		headroom := 0.0
 		known := false
 		if windowAllowedKnown && !windowAllowed || windowReachedKnown && windowReached {
@@ -323,27 +347,36 @@ func appendCodexRateLimitWindows(dst *[]quotaWindow, limit map[string]any, now t
 		if !known {
 			continue
 		}
-		resetAt := quotaAbsoluteTime(firstQuotaValue(window, "reset_at", "resetAt"))
-		if resetAt == nil {
-			if seconds, okSeconds := quotaNumber(
-				firstQuotaValue(
-					window, "reset_after_seconds", "resetAfterSeconds",
-				),
-			); okSeconds && seconds >= 0 && seconds <= float64(MaxRefreshIntervalSeconds) && !now.IsZero() {
-				reset := now.Add(time.Duration(seconds * float64(time.Second)))
-				resetAt = &reset
+		*dst = append(*dst, quotaWindow{headroom: headroom, resetAt: codexWindowReset(window, now)})
+	}
+	if limited {
+		for _, window := range (*dst)[before:] {
+			if window.headroom == 0 {
+				return
 			}
 		}
-		*dst = append(*dst, quotaWindow{headroom: headroom, resetAt: resetAt})
+		*dst = append(*dst, quotaWindow{headroom: 0})
 	}
 }
 
-func parseGeminiSchedulingWindow(value any, model string) (quotaWindow, error) {
+func codexWindowReset(window map[string]any, at time.Time) *time.Time {
+	if reset := quotaAbsoluteTime(firstQuotaValue(window, "reset_at", "resetAt")); reset != nil {
+		return reset
+	}
+	seconds, ok := quotaNumber(firstQuotaValue(window, "reset_after_seconds", "resetAfterSeconds"))
+	if !ok || seconds < 0 || seconds > float64(MaxRefreshIntervalSeconds) || at.IsZero() {
+		return nil
+	}
+	reset := at.Add(time.Duration(seconds * float64(time.Second)))
+	return &reset
+}
+
+func parseGeminiSchedulingWindows(value any, model string) ([]quotaWindow, error) {
 	root := quotaMap(value)
 	quotaValue := quotaNestedValue(root["quota"])
 	quota := quotaMap(quotaValue)
 	if quota == nil {
-		return quotaWindow{}, errors.New("gemini quota is missing")
+		return nil, errors.New("gemini quota is missing")
 	}
 	windows := make([]quotaWindow, 0)
 	buckets := quotaSlice(quota["buckets"])
@@ -387,10 +420,10 @@ func parseGeminiSchedulingWindow(value any, model string) (quotaWindow, error) {
 			)
 		}
 	}
-	return strictestQuotaWindow(windows)
+	return windows, nil
 }
 
-func parseKimiSchedulingWindow(value any, now time.Time) (quotaWindow, error) {
+func parseKimiSchedulingWindows(value any, now time.Time) ([]quotaWindow, error) {
 	root := quotaMap(value)
 	windows := make([]quotaWindow, 0)
 	limits := quotaSlice(root["limits"])
@@ -420,7 +453,7 @@ func parseKimiSchedulingWindow(value any, now time.Time) (quotaWindow, error) {
 			}
 		}
 	}
-	return strictestQuotaWindow(windows)
+	return windows, nil
 }
 
 func kimiQuotaWindow(value map[string]any, now time.Time) (quotaWindow, bool) {
@@ -456,10 +489,10 @@ func kimiQuotaWindow(value map[string]any, now time.Time) (quotaWindow, bool) {
 	return quotaWindow{headroom: headroom, resetAt: resetAt}, true
 }
 
-func parseDevinSchedulingWindow(value any) (quotaWindow, error) {
+func parseDevinSchedulingWindows(value any) ([]quotaWindow, error) {
 	root := quotaMap(value)
 	if root == nil {
-		return quotaWindow{}, errors.New("devin quota status is missing")
+		return nil, errors.New("devin quota status is missing")
 	}
 	windows := make([]quotaWindow, 0, 2)
 	appendWindow := func(presentKey, remainingKey, resetKey string) {
@@ -480,14 +513,38 @@ func parseDevinSchedulingWindow(value any) (quotaWindow, error) {
 	}
 	appendWindow("daily_quota_present", "daily_quota_remaining_percent", "daily_quota_reset_at")
 	appendWindow("weekly_quota_present", "weekly_quota_remaining_percent", "weekly_quota_reset_at")
-	return strictestQuotaWindow(windows)
+	return windows, nil
 }
 
-func parseXAISchedulingWindow(value any, model string) (quotaWindow, error) {
+func unifiedXAI(root map[string]any) bool {
+	billing := quotaMap(root["billing"])
+	for _, source := range []map[string]any{quotaMap(root["normalized"]), quotaMap(billing["config"]), billing} {
+		if source["unified_billing"] == true || source["isUnifiedBillingUser"] == true ||
+			source["is_unified_billing_user"] == true {
+			return true
+		}
+	}
+	return false
+}
+
+func parseXAISchedulingWindows(value any, model string) ([]quotaWindow, error) {
 	root := quotaMap(value)
 	normalized := quotaMap(root["normalized"])
 	if normalized == nil {
-		return quotaWindow{}, errors.New("xai normalized quota is missing")
+		return nil, errors.New("xai normalized quota is missing")
+	}
+	if unifiedXAI(root) {
+		weekly := quotaMap(normalized["weekly"])
+		used, known := quotaNumber(firstQuotaValue(weekly, "usage_percent", "usagePercent"))
+		if !known || firstQuotaValue(weekly, "period_type", "periodType") != "weekly" || used < 0 {
+			return nil, errors.New("xai weekly usage is unavailable")
+		}
+		return []quotaWindow{
+			{
+				headroom: 1 - used/100,
+				resetAt:  quotaAbsoluteTime(firstQuotaValue(weekly, "period_end", "periodEnd")),
+			},
+		}, nil
 	}
 	windows := make([]quotaWindow, 0, 2)
 	if used, okUsed := quotaNumber(firstQuotaValue(normalized, "usage_percent", "usagePercent")); okUsed {
@@ -521,7 +578,7 @@ func parseXAISchedulingWindow(value any, model string) (quotaWindow, error) {
 			windows = append(windows, quotaWindow{headroom: headroom, resetAt: xaiQuotaResetAt(normalized)})
 		}
 	}
-	return strictestQuotaWindow(windows)
+	return windows, nil
 }
 
 func xaiQuotaResetAt(normalized map[string]any) *time.Time {
@@ -533,18 +590,36 @@ func xaiQuotaResetAt(normalized map[string]any) *time.Time {
 	return quotaAbsoluteTime(billingPeriod["end"])
 }
 
-func strictestQuotaWindow(windows []quotaWindow) (quotaWindow, error) {
-	if len(windows) == 0 {
-		return quotaWindow{}, errors.New("quota headroom is unavailable")
-	}
-	selected := windows[0]
-	for _, window := range windows[1:] {
-		if window.headroom < selected.headroom ||
-			(window.headroom == selected.headroom && resetBefore(window.resetAt, selected.resetAt)) {
-			selected = window
+func strictestQuotaWindow(windows []quotaWindow, now time.Time, floor float64) (quotaWindow, error) {
+	var selected *quotaWindow
+	var lastReset *time.Time
+	for i := range windows {
+		window := &windows[i]
+		if floor > 0 && (window.headroom < 0 || window.headroom > 1) {
+			continue
+		}
+		window.headroom = clampUnit(window.headroom)
+		if floor > 0 && window.resetAt != nil {
+			if !window.resetAt.After(now) {
+				continue
+			}
+			// Every window at the reserve must reopen before the account can be selected.
+			if window.headroom <= floor && (lastReset == nil || window.resetAt.After(*lastReset)) {
+				lastReset = window.resetAt
+			}
+		}
+		if selected == nil || window.headroom < selected.headroom ||
+			window.headroom == selected.headroom && resetBefore(window.resetAt, selected.resetAt) {
+			selected = &windows[i]
 		}
 	}
-	return selected, nil
+	if selected == nil {
+		return quotaWindow{}, errors.New("quota headroom is unavailable")
+	}
+	if lastReset != nil {
+		selected.resetAt = lastReset
+	}
+	return *selected, nil
 }
 
 func resetBefore(left, right *time.Time) bool {
@@ -558,14 +633,14 @@ func headroomFromPercent(used float64) (float64, bool) {
 	if math.IsNaN(used) || math.IsInf(used, 0) || used < 0 {
 		return 0, false
 	}
-	return clampUnit(1 - used/100), true
+	return 1 - used/100, true
 }
 
 func headroomFromAmounts(remaining, total float64) (float64, bool) {
 	if math.IsNaN(remaining) || math.IsNaN(total) || math.IsInf(remaining, 0) || math.IsInf(total, 0) || total <= 0 {
 		return 0, false
 	}
-	return clampUnit(remaining / total), true
+	return remaining / total, true
 }
 
 func clampUnit(value float64) float64 {

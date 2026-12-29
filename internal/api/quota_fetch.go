@@ -12,11 +12,13 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 	"unicode"
 
+	antigravityauth "github.com/Pyrokine/CLIProxyAPI/v6/internal/auth/antigravity"
 	codexauth "github.com/Pyrokine/CLIProxyAPI/v6/internal/auth/codex"
 	devinauth "github.com/Pyrokine/CLIProxyAPI/v6/internal/auth/devin"
 	kimiauth "github.com/Pyrokine/CLIProxyAPI/v6/internal/auth/kimi"
@@ -28,6 +30,7 @@ import (
 	coreauth "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/auth"
 	log "github.com/sirupsen/logrus"
 	"github.com/tidwall/gjson"
+	"github.com/tidwall/sjson"
 )
 
 const (
@@ -108,6 +111,39 @@ func backgroundQuotaAPICall(apiCall quota.InternalAPICallFunc) quota.InternalAPI
 	}
 }
 
+func quotaResponseError(operation string, response *quota.APICallResponse, observedAt time.Time) *quota.FetchError {
+	failure := response.Failure(operation, observedAt)
+	if response.StatusCode != http.StatusForbidden && response.StatusCode != http.StatusTooManyRequests ||
+		!gjson.ValidBytes(response.Body) {
+		return failure
+	}
+	if operation == "antigravity quota" && response.StatusCode == http.StatusForbidden {
+		if reason, trusted := antigravityauth.AccountActionReason(response.Body); trusted && reason == "TOS_VIOLATION" {
+			failure.Restriction = quota.StatusBanned
+		}
+	}
+	for _, path := range []string{
+		"error.model", "error.model_id", "error.quota_family", "error.limit_name",
+		"model", "model_id", "quota_family", "limit_name",
+	} {
+		if strings.TrimSpace(gjson.GetBytes(response.Body, path).Str) != "" {
+			return failure
+		}
+	}
+	for _, path := range []string{"error.code", "error.type", "code"} {
+		switch strings.ToLower(gjson.GetBytes(response.Body, path).Str) {
+		case "account_banned", "account_suspended", "account_deactivated", "account_disabled":
+			failure.Restriction = quota.StatusBanned
+		case "insufficient_quota", "credit_balance_exhausted", "subscription_sharing_usage_limit_exceeded",
+			"usage_limit_reached":
+			if failure.Restriction == "" {
+				failure.Restriction = quota.StatusQuotaExceeded
+			}
+		}
+	}
+	return failure
+}
+
 func fetchClaudeQuotaResultContext(
 	ctx context.Context,
 	apiCall quota.InternalAPICallContextFunc,
@@ -130,7 +166,7 @@ func fetchClaudeQuotaResultContext(
 		return quota.FetchResult{}, fmt.Errorf("claude usage returned empty response")
 	}
 	if usageResp.StatusCode < 200 || usageResp.StatusCode >= 300 {
-		return quota.FetchResult{}, fmt.Errorf("claude usage returned status %d", usageResp.StatusCode)
+		return quota.FetchResult{}, quotaResponseError("claude usage", usageResp, observedAt)
 	}
 
 	profileResp, profileErr := apiCall(
@@ -217,7 +253,7 @@ func fetchCodexQuotaResultContext(
 	case resp == nil:
 		usageError = errors.New("codex usage returned empty response")
 	case resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices:
-		usageError = fmt.Errorf("codex usage returned status %d", resp.StatusCode)
+		usageError = quotaResponseError("codex usage", resp, observedAt)
 	default:
 		if errDecode := json.Unmarshal(resp.Body, &payload); errDecode != nil {
 			usageError = fmt.Errorf("codex usage payload is invalid: %w", errDecode)
@@ -387,7 +423,7 @@ func fetchGeminiQuotaResultContext(
 		return quota.FetchResult{}, fmt.Errorf("gemini quota returned empty response")
 	}
 	if quotaResp.StatusCode < 200 || quotaResp.StatusCode >= 300 {
-		return quota.FetchResult{}, fmt.Errorf("gemini quota returned status %d", quotaResp.StatusCode)
+		return quota.FetchResult{}, quotaResponseError("gemini quota", quotaResp, observedAt)
 	}
 
 	data, err := json.Marshal(map[string]json.RawMessage{"quota": quotaResp.Body})
@@ -495,35 +531,108 @@ func antigravitySummaryHasQuota(body []byte) bool {
 		return false
 	}
 	hasQuota := func(buckets gjson.Result) bool {
-		if !buckets.IsArray() {
-			return false
-		}
-		for _, bucket := range buckets.Array() {
-			fraction := bucket.Get("remainingFraction")
-			if fraction.Type == gjson.Null {
-				fraction = bucket.Get("remaining_fraction")
-			}
-			if fraction.Type != gjson.Number && fraction.Type != gjson.String {
-				continue
-			}
-			if value, err := strconv.ParseFloat(
-				strings.TrimSpace(fraction.String()), 64,
-			); err == nil && value >= 0 && value <= 1 {
-				return true
-			}
-		}
-		return false
+		return buckets.IsArray() && slices.ContainsFunc(buckets.Array(), usableAntigravityBucket)
 	}
 	groups := gjson.GetBytes(body, "groups")
 	if !groups.IsArray() {
 		return hasQuota(gjson.GetBytes(body, "buckets"))
 	}
-	for _, group := range groups.Array() {
-		if hasQuota(group.Get("buckets")) {
-			return true
+	return slices.ContainsFunc(groups.Array(), func(group gjson.Result) bool {
+		return hasQuota(group.Get("buckets"))
+	})
+}
+
+func usableAntigravityBucket(bucket gjson.Result) bool {
+	fraction := bucket.Get("remainingFraction")
+	if fraction.Type == gjson.Null {
+		fraction = bucket.Get("remaining_fraction")
+	}
+	if fraction.Type != gjson.Number && fraction.Type != gjson.String {
+		return false
+	}
+	value, err := strconv.ParseFloat(strings.TrimSpace(fraction.String()), 64)
+	return err == nil && value >= 0 && value <= 1
+}
+
+type antigravityPool struct {
+	index   int
+	buckets map[string]gjson.Result
+}
+
+func antigravityField(item gjson.Result, keys ...string) string {
+	for _, key := range keys {
+		if text := strings.TrimSpace(item.Get(key).Str); text != "" {
+			return text
 		}
 	}
-	return false
+	return ""
+}
+
+// The Gemini pool has two windows. Other groups, including weekly-only plans, are independent.
+func antigravityGeminiWindows(body []byte) map[string]antigravityPool {
+	pools := make(map[string]antigravityPool)
+	for index, group := range gjson.GetBytes(body, "groups").Array() {
+		label := strings.ToLower(antigravityField(group, "displayName", "display_name"))
+		groupID := antigravityField(group, "groupId", "group_id", "id")
+		for _, bucket := range group.Get("buckets").Array() {
+			id := strings.ToLower(antigravityField(bucket, "bucketId", "bucket_id", "id"))
+			if label != "gemini models" && label != "gemini" && !strings.EqualFold(groupID, "gemini") &&
+				id != "gemini-weekly" && id != "gemini-5h" {
+				continue
+			}
+			period := strings.ToLower(antigravityField(bucket, "window"))
+			if period == "" {
+				period = strings.TrimPrefix(id, "gemini-")
+			}
+			switch period {
+			case "weekly", "week":
+				period = "weekly"
+			case "5h", "five_hour", "five-hour":
+				period = "5h"
+			default:
+				continue
+			}
+			key := groupID + "\x00" + antigravityField(bucket, "modelId", "model_id")
+			pool, ok := pools[key]
+			if !ok {
+				pool = antigravityPool{index: index, buckets: make(map[string]gjson.Result)}
+				pools[key] = pool
+			}
+			if usableAntigravityBucket(bucket) && !pool.buckets[period].Exists() {
+				pool.buckets[period] = bucket
+			}
+		}
+	}
+	return pools
+}
+
+func mergeAntigravityWindows(primary, additional []byte) ([]byte, []string, error) {
+	later := antigravityGeminiWindows(additional)
+	pools := antigravityGeminiWindows(primary)
+	var missing []string
+	for _, period := range []string{"5h", "weekly"} {
+		incomplete := false
+		for key, pool := range pools {
+			if pool.buckets[period].Exists() {
+				continue
+			}
+			bucket := later[key].buckets[period]
+			if !bucket.Exists() {
+				incomplete = true
+				continue
+			}
+			var err error
+			path := "groups." + strconv.Itoa(pool.index) + ".buckets.-1"
+			primary, err = sjson.SetRawBytes(primary, path, []byte(bucket.Raw))
+			if err != nil {
+				return nil, nil, err
+			}
+		}
+		if incomplete {
+			missing = append(missing, period)
+		}
+	}
+	return primary, missing, nil
 }
 
 func fetchAntigravityQuotaResultContext(
@@ -550,7 +659,8 @@ func fetchAntigravityQuotaResultContext(
 	var lastError error
 	var observedAt time.Time
 	var verification quota.AntigravityVerification
-	priorityStatus := 0
+	var priorityError *quota.FetchError
+	var missingWindows []string
 	for index, endpoint := range antigravityQuotaURLs {
 		if err := ctx.Err(); err != nil {
 			return quota.FetchResult{}, err
@@ -561,39 +671,53 @@ func fetchAntigravityQuotaResultContext(
 				AuthIndex: authIndex, Data: string(body),
 			},
 		)
-		observedAt = time.Now().UTC()
+		responseAt := time.Now().UTC()
 		switch {
 		case callError != nil:
 			lastError = fmt.Errorf("antigravity quota request failed: %w", callError)
 		case response == nil:
 			lastError = errors.New("antigravity quota returned empty response")
 		case response.StatusCode < http.StatusOK || response.StatusCode >= http.StatusMultipleChoices:
-			if priorityStatus == 0 &&
-				(response.StatusCode == http.StatusForbidden || response.StatusCode == http.StatusNotFound) {
-				priorityStatus = response.StatusCode
+			failure := quotaResponseError("antigravity quota", response, responseAt)
+			if failure.Restriction != "" || failure.HTTPStatus == http.StatusTooManyRequests {
+				return quota.FetchResult{}, failure
+			}
+			if priorityError == nil && (response.StatusCode == http.StatusForbidden ||
+				response.StatusCode == http.StatusNotFound) {
+				priorityError = failure
 			}
 			verification = max(verification, antigravityQuotaVerification(response))
-			lastError = fmt.Errorf("antigravity quota returned status %d", response.StatusCode)
+			lastError = failure
 		case !antigravitySummaryHasQuota(response.Body):
 			lastError = errors.New("antigravity quota summary contains no usable quota buckets")
 		default:
-			quotaResp = response
+			var additional []byte
+			if quotaResp == nil {
+				copyResponse := *response
+				quotaResp, observedAt = &copyResponse, responseAt
+			} else {
+				additional = response.Body
+			}
+			quotaResp.Body, missingWindows, err = mergeAntigravityWindows(quotaResp.Body, additional)
+			if err != nil {
+				return quota.FetchResult{}, err
+			}
 		}
-		if quotaResp != nil {
+		if quotaResp != nil && len(missingWindows) == 0 {
 			break
 		}
 		if index+1 < len(antigravityQuotaURLs) {
 			log.WithField(
 				"endpoint", endpoint,
-			).Debug("antigravity quota endpoint failed; trying the next summary endpoint")
+			).Debug("antigravity quota summary incomplete; trying the next summary endpoint")
 		}
 	}
 	if quotaResp == nil {
 		if err := ctx.Err(); err != nil {
 			return quota.FetchResult{}, err
 		}
-		if priorityStatus != 0 {
-			lastError = fmt.Errorf("antigravity quota returned status %d", priorityStatus)
+		if priorityError != nil {
+			lastError = priorityError
 		}
 		return quota.FetchResult{AntigravityVerification: verification}, lastError
 	}
@@ -622,6 +746,11 @@ func fetchAntigravityQuotaResultContext(
 		partialError = "antigravity code assist returned invalid JSON"
 	default:
 		payload["codeAssist"] = codeAssistResp.Body
+	}
+	if len(missingWindows) > 0 {
+		payload["missing_gemini_windows"] = missingWindows
+		missing := "antigravity Gemini quota windows missing: " + strings.Join(missingWindows, ", ")
+		partialError = strings.TrimSuffix(missing+"; "+partialError, "; ")
 	}
 	data, err := json.Marshal(payload)
 	if err != nil {
@@ -666,7 +795,7 @@ func fetchKimiQuotaResultContext(
 		return quota.FetchResult{}, fmt.Errorf("kimi usage returned empty response")
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return quota.FetchResult{}, fmt.Errorf("kimi usage returned status %d", resp.StatusCode)
+		return quota.FetchResult{}, quotaResponseError("kimi usage", resp, observedAt)
 	}
 	return newQuotaFetchResult(resp.Body, "kimi_usage", observedAt, ""), nil
 }
@@ -691,6 +820,12 @@ func fetchDevinQuotaResultContext(
 	status, err := service.FetchUserStatus(ctx, token, deviceSeed)
 	observedAt := time.Now().UTC()
 	if err != nil {
+		for _, code := range []int{http.StatusUnauthorized, http.StatusForbidden, http.StatusTooManyRequests} {
+			failure := &quota.FetchError{Operation: "devin user status", HTTPStatus: code}
+			if err.Error() == failure.Error() {
+				return quota.FetchResult{}, failure
+			}
+		}
 		return quota.FetchResult{}, fmt.Errorf("devin user status request failed: %w", err)
 	}
 	data, err := json.Marshal(status)
@@ -853,7 +988,7 @@ func fetchXAIBillingSnapshotsContext(
 		weeklyError, weeklyCode = "xai weekly credits returned empty response", "empty_response"
 	case creditsResp.StatusCode == http.StatusUnauthorized || creditsResp.StatusCode == http.StatusForbidden ||
 		creditsResp.StatusCode == http.StatusTooManyRequests:
-		return nil, nil, fmt.Errorf("xai weekly credits returned status %d", creditsResp.StatusCode)
+		return nil, nil, quotaResponseError("xai weekly credits", creditsResp, observedAt)
 	case creditsResp.StatusCode < http.StatusOK || creditsResp.StatusCode >= http.StatusMultipleChoices:
 		weeklyStatus = creditsResp.StatusCode
 		if xaiCreditsFormatUnsupported(creditsResp) {
@@ -863,13 +998,20 @@ func fetchXAIBillingSnapshotsContext(
 				"xai weekly credits returned status %d", weeklyStatus,
 			), fmt.Sprintf("status_%d", weeklyStatus)
 		} else {
-			return nil, nil, fmt.Errorf("xai weekly credits returned status %d", weeklyStatus)
+			return nil, nil, quotaResponseError("xai weekly credits", creditsResp, observedAt)
 		}
 	default:
 		var err error
 		weekly, err = normalizeXAIBilling(creditsResp.Body, "credits", observedAt)
 		if err != nil {
 			weeklyError, weeklyCode = "xai weekly credits payload is invalid", "invalid_payload"
+		} else if weekly.Normalized.UnifiedBilling {
+			weekly.retainWeeklyBilling()
+			if weekly.Normalized.Weekly.PeriodType != "weekly" || weekly.Normalized.Weekly.UsagePercent == nil {
+				weekly.addAuxiliaryError("weekly_billing", "usage_unavailable", 0)
+				return weekly, []string{"xai weekly usage unavailable"}, nil
+			}
+			return weekly, nil, nil
 		} else if weekly.Normalized.Weekly.PeriodType != "weekly" {
 			weeklyError, weeklyCode = "xai weekly billing period unavailable", "period_unavailable"
 			if weekly.Normalized.Weekly.UsagePercent == nil {
@@ -905,7 +1047,9 @@ func fetchXAIBillingSnapshotsContext(
 	default:
 		var err error
 		payload, err = normalizeXAIBilling(monthlyResp.Body, "legacy", observedAt)
-		if err != nil || payload.Normalized.Monthly.PeriodType != "monthly" {
+		if err == nil && payload.Normalized.UnifiedBilling {
+			payload.retainWeeklyBilling()
+		} else if err != nil || payload.Normalized.Monthly.PeriodType != "monthly" {
 			payload = nil
 			monthlyError, monthlyCode = "xai monthly billing payload is invalid", "invalid_payload"
 		} else {
@@ -917,6 +1061,10 @@ func fetchXAIBillingSnapshotsContext(
 		}
 	}
 	if payload == nil {
+		if monthlyStatus == http.StatusTooManyRequests || monthlyStatus == http.StatusForbidden ||
+			monthlyStatus == http.StatusUnauthorized {
+			return nil, nil, quotaResponseError("xai monthly billing", monthlyResp, time.Now().UTC())
+		}
 		return nil, nil, fmt.Errorf("xai billing has no usable window: %s; %s", weeklyError, monthlyError)
 	}
 	partialErrors := make([]string, 0, 2)
@@ -981,24 +1129,37 @@ func (p authQuotaSchedulingProvider) Snapshots(
 	model string,
 	authIndexes []string,
 ) map[string]coreauth.QuotaSchedulingSnapshot {
-	if p.scheduler == nil {
-		return nil
-	}
-	credType, ok := quotaCredentialTypeForProvider(provider)
-	if !ok {
-		return nil
-	}
 	now := time.Now()
 	if p.now != nil {
 		now = p.now()
 	}
-	snapshots := p.scheduler.SchedulingSnapshots(credType, authIndexes, model, now)
+	result, _ := p.ReserveSnapshots(provider, model, authIndexes, 0, now)
+	return result
+}
+
+func (p authQuotaSchedulingProvider) ReserveSnapshots(
+	provider, model string, authIndexes []string, floor float64, now time.Time,
+) (map[string]coreauth.QuotaSchedulingSnapshot, map[string]string) {
+	credType, ok := quotaCredentialTypeForProvider(provider)
+	if p.scheduler == nil || !ok {
+		return nil, nil
+	}
+	snapshots := p.scheduler.SchedulingSnapshotsWithReserve(credType, authIndexes, model, now, floor)
 	result := make(map[string]coreauth.QuotaSchedulingSnapshot, len(snapshots))
+	var revisions map[string]string
+	if floor > 0 {
+		revisions = make(map[string]string, len(snapshots))
+	}
 	for authIndex, snapshot := range snapshots {
+		if revisions != nil {
+			revisions[authIndex] = snapshot.CredentialRevision
+		}
 		status := coreauth.QuotaSchedulingStatusStale
 		switch snapshot.Status {
 		case quota.SchedulingStatusFresh:
-			status = coreauth.QuotaSchedulingStatusFresh
+			if snapshot.ResetAt == nil || snapshot.ResetAt.After(now) {
+				status = coreauth.QuotaSchedulingStatusFresh
+			}
 		case quota.SchedulingStatusUnknown:
 			status = coreauth.QuotaSchedulingStatusUnknown
 		case quota.SchedulingStatusStale:
@@ -1010,7 +1171,7 @@ func (p authQuotaSchedulingProvider) Snapshots(
 			ResetAt:  snapshot.ResetAt,
 		}
 	}
-	return result
+	return result, revisions
 }
 
 func registerAuthManagerForQuota(scheduler *quota.Scheduler, authManager *coreauth.Manager) int {

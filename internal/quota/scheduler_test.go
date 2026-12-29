@@ -806,7 +806,8 @@ func TestSchedulerFetchFailurePreservesLastKnownGood(t *testing.T) {
 	}
 }
 
-func TestSchedulerNonAuthoritativeEmptyPreservesLastKnownGood(t *testing.T) {
+func refreshWithEmptyQuota(t *testing.T, authoritative bool) (RefreshResult, *Entry) {
+	t.Helper()
 	calls := 0
 	scheduler := NewSchedulerWithResult(
 		DefaultConfig(), func(context.Context, *Entry) (FetchResult, error) {
@@ -814,7 +815,7 @@ func TestSchedulerNonAuthoritativeEmptyPreservesLastKnownGood(t *testing.T) {
 			if calls == 1 {
 				return FetchResult{Data: []byte(`{"remaining":5}`), Completeness: FetchComplete}, nil
 			}
-			return FetchResult{Completeness: FetchComplete}, nil
+			return FetchResult{Completeness: FetchComplete, AuthoritativeEmpty: authoritative}, nil
 		},
 	)
 	scheduler.Register("claude.json", TypeClaude, "auth-1")
@@ -822,10 +823,14 @@ func TestSchedulerNonAuthoritativeEmptyPreservesLastKnownGood(t *testing.T) {
 	targets, _ := scheduler.ResolveRefreshTargets([]string{key})
 	_ = scheduler.RefreshTarget(context.Background(), targets[0])
 	result := scheduler.RefreshTarget(context.Background(), targets[0])
+	return result, scheduler.GetStatus().Credentials[key]
+}
+
+func TestSchedulerNonAuthoritativeEmptyPreservesLastKnownGood(t *testing.T) {
+	result, entry := refreshWithEmptyQuota(t, false)
 	if result.Outcome != RefreshOutcomeFailed {
 		t.Fatalf("empty result = %#v", result)
 	}
-	entry := scheduler.GetStatus().Credentials[key]
 	if entry.Freshness != freshnessStale || string(entry.Data) != `{"remaining":5}` ||
 		entry.SuccessfulEmpty || entry.LastError != "quota fetch returned empty data without authority" {
 		t.Fatalf("non-authoritative empty state = %#v", entry)
@@ -833,25 +838,10 @@ func TestSchedulerNonAuthoritativeEmptyPreservesLastKnownGood(t *testing.T) {
 }
 
 func TestSchedulerAuthoritativeEmptyClearsLastKnownGood(t *testing.T) {
-	calls := 0
-	scheduler := NewSchedulerWithResult(
-		DefaultConfig(), func(context.Context, *Entry) (FetchResult, error) {
-			calls++
-			if calls == 1 {
-				return FetchResult{Data: []byte(`{"remaining":5}`), Completeness: FetchComplete}, nil
-			}
-			return FetchResult{Completeness: FetchComplete, AuthoritativeEmpty: true}, nil
-		},
-	)
-	scheduler.Register("claude.json", TypeClaude, "auth-1")
-	key := EntryKey(TypeClaude, "claude.json")
-	targets, _ := scheduler.ResolveRefreshTargets([]string{key})
-	_ = scheduler.RefreshTarget(context.Background(), targets[0])
-	result := scheduler.RefreshTarget(context.Background(), targets[0])
+	result, entry := refreshWithEmptyQuota(t, true)
 	if result.Outcome != RefreshOutcomeSucceeded {
 		t.Fatalf("empty result = %#v", result)
 	}
-	entry := scheduler.GetStatus().Credentials[key]
 	if entry.Status != StatusSuccess || entry.Freshness != FreshnessFresh ||
 		!entry.SuccessfulEmpty || len(entry.Data) != 0 || entry.LastSuccessAt == nil {
 		t.Fatalf("authoritative empty state = %#v", entry)

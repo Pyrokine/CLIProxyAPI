@@ -211,7 +211,9 @@ func TestQuotaRelativeResetsStayAtObservation(t *testing.T) {
 					entry.ObservedAt = &observed
 				}
 				for _, readAt := range []time.Time{observed, observed.Add(time.Hour)} {
-					got := s.SchedulingSnapshots(test.kind, []string{"relative-auth"}, "model", readAt)["relative-auth"]
+					got := s.SchedulingSnapshotsWithReserve(
+						test.kind, []string{"relative-auth"}, "model", readAt, 0,
+					)["relative-auth"]
 					if got.Status != SchedulingStatusFresh || math.Abs(got.Headroom-.75) > 1e-9 {
 						t.Fatalf("headroom/status changed: %+v", got)
 					}

@@ -144,11 +144,11 @@ func TestSchedulerSchedulingSnapshotsFreshStaleUnknown(t *testing.T) {
 	stale.mu.Unlock()
 	scheduler.mu.Unlock()
 
-	snapshots := scheduler.SchedulingSnapshots(
+	snapshots := scheduler.SchedulingSnapshotsWithReserve(
 		TypeCodex,
 		[]string{"fresh-index", "stale-index", "missing-index"},
 		"gpt-5-codex",
-		now,
+		now, 0,
 	)
 	freshSnapshot := snapshots["fresh-index"]
 	if freshSnapshot.Status != SchedulingStatusFresh || math.Abs(freshSnapshot.Headroom-0.7) > 1e-9 {
@@ -180,8 +180,8 @@ func TestSchedulerSchedulingSnapshotsDoesNotPublishRetainedDataAfterFailure(t *t
 	entry.mu.Unlock()
 	scheduler.mu.Unlock()
 
-	snapshot := scheduler.SchedulingSnapshots(
-		TypeClaude, []string{"claude-index"}, "claude-sonnet-4", time.Now(),
+	snapshot := scheduler.SchedulingSnapshotsWithReserve(
+		TypeClaude, []string{"claude-index"}, "claude-sonnet-4", time.Now(), 0,
 	)["claude-index"]
 	if snapshot.Status != SchedulingStatusStale || snapshot.Headroom != 0 {
 		t.Fatalf("snapshot = %#v", snapshot)

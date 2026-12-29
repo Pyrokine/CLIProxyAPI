@@ -795,7 +795,8 @@ func (s *accountInspectionService) inspectAuths(
 		if entry == nil {
 			entry = quotaStatus.Credentials[auth.FileName]
 		}
-		if !explicit && inspectionAuthRequiresExplicitProbe(auth, entry) {
+		probeTarget.Bulk = !explicit
+		if !explicit && (probeTarget.SkipReason != "" || inspectionAuthRequiresExplicitProbe(auth, entry)) {
 			continue
 		}
 		candidates = append(
@@ -859,6 +860,16 @@ func (s *accountInspectionService) inspectAccount(
 		return result
 	}
 
+	if !inspectionAuthBindingCurrent(s.handler.authManager, candidate.auth, result.CredentialDigest) {
+		applyInspectionProbeOutdated(&result)
+		return result
+	}
+	if candidate.probeTarget.Bulk {
+		if reason := s.handler.quotaBulkRestriction(candidate.probeTarget); reason != "" {
+			applyInspectionProbeInconclusive(&result, reason)
+			return result
+		}
+	}
 	probe := s.handler.quotaScheduler.ProbeTarget(ctx, candidate.probeTarget)
 	if probe.Outcome == quota.ProbeOutcomeOutdated ||
 		!inspectionAuthBindingCurrent(s.handler.authManager, candidate.auth, result.CredentialDigest) {
@@ -872,10 +883,14 @@ func (s *accountInspectionService) inspectAccount(
 			result.Advice = "none"
 		}
 	case quota.ProbeOutcomeFailed:
-		if inspectionProbeAuthRejected(probe.Error) {
+		if probe.QueryIssue == quota.QueryUnauthorized || probe.Restriction == quota.StatusBanned ||
+			inspectionProbeAuthRejected(probe.Error) {
 			applyInspectionProbeFailed(&result, probe.Error)
 		} else {
 			applyInspectionProbeInconclusive(&result, probe.Error)
+			if result.Status == accountHealthUnknown && probe.QueryIssue != "" {
+				result.Reason = "quota_" + probe.QueryIssue
+			}
 		}
 	case quota.ProbeOutcomeInconclusive:
 		applyInspectionProbeInconclusive(&result, probe.Error)
@@ -977,7 +992,7 @@ func (s *accountInspectionService) refreshSummaryLocked() accountInspectionRefre
 	}
 	if status.Enabled {
 		for _, entry := range status.Credentials {
-			if entry == nil || entry.NextRefresh == nil {
+			if entry == nil || entry.NextRefresh == nil || inspectionAuthRequiresExplicitProbe(nil, entry) {
 				continue
 			}
 			if summary.NextRefresh == nil || entry.NextRefresh.Before(*summary.NextRefresh) {
@@ -993,12 +1008,50 @@ func inspectionAuthDisabled(auth *coreauth.Auth) bool {
 	return auth != nil && (auth.Disabled || auth.Status == coreauth.StatusDisabled)
 }
 
+func (h *Handler) quotaBulkRestriction(target quota.RefreshTarget) string {
+	if h.authManager == nil || target.AuthIndex == "" {
+		return ""
+	}
+	return quotaRuntimeRestriction(h.authByIndex(target.AuthIndex))
+}
+
+func quotaRuntimeRestriction(auth *coreauth.Auth) string {
+	if auth == nil {
+		return ""
+	}
+	if inspectionAuthDisabled(auth) || coreauth.HasAntigravityTOSViolation(auth) {
+		return "disabled"
+	}
+	if auth.StateEffectScope != "" && auth.StateEffectScope != "credential" {
+		return ""
+	}
+	if auth.StateEffectScope == "" {
+		for _, state := range auth.ModelStates {
+			if state != nil && (state.Quota.Exceeded || state.LastError != nil &&
+				state.LastError.HTTPStatus == http.StatusTooManyRequests) {
+				return ""
+			}
+		}
+	}
+	if auth.Quota.Exceeded {
+		return string(quota.StatusQuotaExceeded)
+	}
+	if auth.LastError != nil {
+		switch auth.LastError.HTTPStatus {
+		case http.StatusPaymentRequired, http.StatusTooManyRequests, http.StatusForbidden, http.StatusUnauthorized:
+			return "credential_restricted"
+		}
+	}
+	return ""
+}
+
 func inspectionAuthRequiresExplicitProbe(auth *coreauth.Auth, quotaEntry *quota.Entry) bool {
-	if inspectionAuthDisabled(auth) || auth != nil && auth.Quota.Exceeded {
+	if quotaRuntimeRestriction(auth) != "" {
 		return true
 	}
-	return quotaEntry != nil &&
-		(quotaEntry.Status == quota.StatusBanned || quotaEntry.Status == quota.StatusQuotaExceeded)
+	return quotaEntry != nil && (quotaEntry.Disabled || quotaEntry.Status == quota.StatusBanned ||
+		quotaEntry.Status == quota.StatusQuotaExceeded || quotaEntry.QueryIssue == quota.QueryAccessDenied ||
+		quotaEntry.QueryIssue == quota.QueryUnauthorized)
 }
 
 func inspectionProbeBindingKey(fileName string, authIndex string) string {
@@ -1041,7 +1094,7 @@ func inspectionAuthBindingCurrent(
 
 func inspectionProbeAuthRejected(message string) bool {
 	message = strings.ToLower(strings.TrimSpace(message))
-	return strings.Contains(message, "status 401") || strings.Contains(message, "status 403")
+	return strings.HasSuffix(message, "status 401")
 }
 
 func applyInspectionProbeFailed(result *accountInspectionResult, message string) {
@@ -1117,12 +1170,6 @@ func buildInspectionResult(auth *coreauth.Auth, quotaEntry *quota.Entry) account
 			result.Advice = "check_provider_account"
 			result.AutoHandling = "banned_skip_auto_refresh"
 			return result
-		case quota.StatusError:
-			result.Status = accountHealthUnavailable
-			result.Reason = "refresh_failed"
-			result.Advice = "manual_refresh_token"
-			result.AutoHandling = "auto_refresh_will_retry"
-			return result
 		}
 	}
 	if tokenExpired(auth.Metadata) {
@@ -1132,7 +1179,7 @@ func buildInspectionResult(auth *coreauth.Auth, quotaEntry *quota.Entry) account
 		result.AutoHandling = "refresh_token_available_if_supported"
 		return result
 	}
-	if auth.Quota.Exceeded {
+	if auth.Quota.Exceeded && quotaRuntimeRestriction(auth) == string(quota.StatusQuotaExceeded) {
 		result.Status = accountHealthUnavailable
 		result.Reason = "quota_exceeded"
 		result.Advice = "wait_quota_recovery"
@@ -1144,6 +1191,20 @@ func buildInspectionResult(auth *coreauth.Auth, quotaEntry *quota.Entry) account
 		result.Reason = "provider_error"
 		result.Advice = "check_login_or_provider_status"
 		result.AutoHandling = "retry_depends_on_provider"
+		return result
+	}
+	if quotaEntry != nil && quotaEntry.Status == quota.StatusError {
+		result.Status = accountHealthUnknown
+		result.Reason = "refresh_failed"
+		result.Advice = "wait_or_check_login"
+		result.AutoHandling = "auto_refresh_will_retry"
+		switch quotaEntry.QueryIssue {
+		case quota.QueryAccessDenied, quota.QueryUnauthorized:
+			result.Reason = "quota_" + quotaEntry.QueryIssue
+			result.AutoHandling = "manual_inspection_available"
+		case quota.QueryRateLimited:
+			result.Reason = "quota_rate_limited"
+		}
 		return result
 	}
 	if auth.Status == coreauth.StatusUnknown || auth.Status == coreauth.StatusPending ||
@@ -1198,7 +1259,8 @@ func summarizeInspectionResults(results []accountInspectionResult) accountInspec
 		switch result.Reason {
 		case "token_expired":
 			summary.TokenInvalid++
-		case "refresh_failed", "provider_error", "probe_failed":
+		case "refresh_failed", "provider_error", "probe_failed",
+			"quota_access_denied", "quota_unauthorized", "quota_rate_limited":
 			summary.RefreshFailed++
 		case "disabled":
 			summary.Disabled++
@@ -1237,7 +1299,8 @@ func summarizeInspectionResultsByProvider(
 		switch result.Reason {
 		case "token_expired":
 			summary.TokenInvalid++
-		case "refresh_failed", "provider_error", "probe_failed":
+		case "refresh_failed", "provider_error", "probe_failed",
+			"quota_access_denied", "quota_unauthorized", "quota_rate_limited":
 			summary.RefreshFailed++
 		}
 		if summary.LastCheckedAt == nil || result.CheckedAt.After(*summary.LastCheckedAt) {

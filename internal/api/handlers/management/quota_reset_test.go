@@ -19,6 +19,26 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
+func requestQuotaResetByIndex(t *testing.T, h *Handler, authIndex string) *httptest.ResponseRecorder {
+	t.Helper()
+	recorder := httptest.NewRecorder()
+	ginCtx, _ := gin.CreateTestContext(recorder)
+	request := httptest.NewRequest(
+		http.MethodPost,
+		"/v0/management/reset-quota",
+		strings.NewReader(`{"auth_index":"`+authIndex+`"}`),
+	)
+	request.Header.Set("Content-Type", "application/json")
+	ginCtx.Request = request
+
+	h.ResetQuota(ginCtx)
+
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("status = %d, want %d body=%s", recorder.Code, http.StatusOK, recorder.Body.String())
+	}
+	return recorder
+}
+
 func TestResetQuotaUsesAuthIndex(t *testing.T) {
 	manager := coreauth.NewManager(nil, nil, nil)
 	next := time.Now().Add(time.Hour)
@@ -55,21 +75,7 @@ func TestResetQuotaUsesAuthIndex(t *testing.T) {
 
 	h := NewHandlerWithoutConfigFilePath(&config.Config{AuthDir: t.TempDir()}, manager)
 
-	recorder := httptest.NewRecorder()
-	ginCtx, _ := gin.CreateTestContext(recorder)
-	request := httptest.NewRequest(
-		http.MethodPost,
-		"/v0/management/reset-quota",
-		strings.NewReader(`{"auth_index":"`+authIndex+`"}`),
-	)
-	request.Header.Set("Content-Type", "application/json")
-	ginCtx.Request = request
-
-	h.ResetQuota(ginCtx)
-
-	if recorder.Code != http.StatusOK {
-		t.Fatalf("status = %d, want %d body=%s", recorder.Code, http.StatusOK, recorder.Body.String())
-	}
+	recorder := requestQuotaResetByIndex(t, h, authIndex)
 	var payload map[string]any
 	if err := json.Unmarshal(recorder.Body.Bytes(), &payload); err != nil {
 		t.Fatalf("decode response: %v", err)
@@ -78,20 +84,7 @@ func TestResetQuotaUsesAuthIndex(t *testing.T) {
 		t.Fatalf("auth_index = %#v, want %q", payload["auth_index"], authIndex)
 	}
 
-	updated, ok := manager.GetByID("reset-auth-id")
-	if !ok || updated == nil {
-		t.Fatalf("expected auth record to exist after reset")
-	}
-	if updated.Status != coreauth.StatusActive || updated.StatusMessage != "" || updated.Unavailable ||
-		!updated.NextRetryAfter.IsZero() {
-		t.Fatalf(
-			"updated auth state = status %q message %q unavailable %v next %v",
-			updated.Status,
-			updated.StatusMessage,
-			updated.Unavailable,
-			updated.NextRetryAfter,
-		)
-	}
+	updated := activeAuthAfterReset(t, manager, "reset-auth-id")
 	if updated.Quota.Exceeded || updated.Quota.Reason != "" || !updated.Quota.NextRecoverAt.IsZero() ||
 		updated.Quota.BackoffLevel != 0 {
 		t.Fatalf("updated auth quota = %+v, want cleared", updated.Quota)
@@ -114,6 +107,25 @@ func TestResetQuotaUsesAuthIndex(t *testing.T) {
 		state.Quota.BackoffLevel != 0 {
 		t.Fatalf("updated model quota = %+v, want cleared", state.Quota)
 	}
+}
+
+func activeAuthAfterReset(t *testing.T, manager *coreauth.Manager, id string) *coreauth.Auth {
+	t.Helper()
+	updated, ok := manager.GetByID(id)
+	if !ok || updated == nil {
+		t.Fatalf("expected auth record to exist after reset")
+	}
+	if updated.Status != coreauth.StatusActive || updated.StatusMessage != "" || updated.Unavailable ||
+		!updated.NextRetryAfter.IsZero() {
+		t.Fatalf(
+			"updated auth state = status %q message %q unavailable %v next %v",
+			updated.Status,
+			updated.StatusMessage,
+			updated.Unavailable,
+			updated.NextRetryAfter,
+		)
+	}
+	return updated
 }
 
 func TestResetQuotaConsumesCodexResetCredit(t *testing.T) {
@@ -179,38 +191,11 @@ func TestResetQuotaConsumesCodexResetCredit(t *testing.T) {
 
 	h := NewHandlerWithoutConfigFilePath(&config.Config{AuthDir: t.TempDir()}, manager)
 	attachCodexResetProbe(t, h, auth, nil)
-	recorder := httptest.NewRecorder()
-	ginCtx, _ := gin.CreateTestContext(recorder)
-	request := httptest.NewRequest(
-		http.MethodPost,
-		"/v0/management/reset-quota",
-		strings.NewReader(`{"auth_index":"`+authIndex+`"}`),
-	)
-	request.Header.Set("Content-Type", "application/json")
-	ginCtx.Request = request
-
-	h.ResetQuota(ginCtx)
-
-	if recorder.Code != http.StatusOK {
-		t.Fatalf("status = %d, want %d body=%s", recorder.Code, http.StatusOK, recorder.Body.String())
-	}
+	requestQuotaResetByIndex(t, h, authIndex)
 	if calls := consumeCalls.Load(); calls != 1 {
 		t.Fatalf("Codex reset credit endpoint calls = %d, want 1", calls)
 	}
-	updated, ok := manager.GetByID("codex-reset-auth-id")
-	if !ok || updated == nil {
-		t.Fatalf("expected auth record to exist after reset")
-	}
-	if updated.Status != coreauth.StatusActive || updated.StatusMessage != "" || updated.Unavailable ||
-		!updated.NextRetryAfter.IsZero() {
-		t.Fatalf(
-			"updated auth state = status %q message %q unavailable %v next %v",
-			updated.Status,
-			updated.StatusMessage,
-			updated.Unavailable,
-			updated.NextRetryAfter,
-		)
-	}
+	activeAuthAfterReset(t, manager, "codex-reset-auth-id")
 }
 
 func TestCodexResetRequiresConfirmedResponse(t *testing.T) {

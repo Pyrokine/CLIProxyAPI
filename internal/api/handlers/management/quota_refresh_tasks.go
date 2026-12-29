@@ -259,9 +259,10 @@ func (s *quotaRefreshTaskService) createTask(allowRecovery bool, identifiers []s
 			Provider:   string(target.Type),
 			Status:     quotaRefreshTargetStatusQueued,
 		}
-		if !explicit && quotaRefreshTargetSkippedByBulk(target) {
+		target.Bulk = !explicit
+		if !explicit && target.SkipReason != "" {
 			taskTarget.Status = quotaRefreshTargetStatusSkipped
-			taskTarget.Error = "credential requires explicit refresh"
+			taskTarget.Error = target.SkipReason
 			taskTarget.CompletedAt = cloneQuotaRefreshTaskTime(&now)
 		} else {
 			runtimeTargets[target.EntryKey] = target
@@ -337,10 +338,6 @@ func (s *quotaRefreshTaskService) createTask(allowRecovery bool, identifiers []s
 		cancel(context.Canceled)
 	}
 	return s.taskSnapshot(task.ID)
-}
-
-func quotaRefreshTargetSkippedByBulk(target quota.RefreshTarget) bool {
-	return target.Disabled || target.Status == quota.StatusBanned || target.Status == quota.StatusQuotaExceeded
 }
 
 func generateQuotaRefreshTaskID() (string, error) {
@@ -573,6 +570,8 @@ func (s *quotaRefreshTaskService) finishTarget(
 	switch result.Outcome {
 	case quota.RefreshOutcomeSucceeded:
 		target.Status = quotaRefreshTargetStatusSucceeded
+	case quota.RefreshOutcomeSkipped:
+		target.Status = quotaRefreshTargetStatusSkipped
 	case quota.RefreshOutcomeFailed:
 		target.Status = quotaRefreshTargetStatusFailed
 	case quota.RefreshOutcomeCancelled:

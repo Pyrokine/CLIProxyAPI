@@ -424,8 +424,8 @@ func TestAntigravityQuotaVerificationThroughManagementStatus(t *testing.T) {
 	}{
 		{"success", "success", "fresh", "", "", 2},
 		{"empty", "error", "stale", "", "", 3},
-		{"challenge", "banned", "stale", "VALIDATION_REQUIRED", "https://accounts.google.com/signin/continue", 3},
-		{"ordinary", "banned", "stale", "", "", 3},
+		{"challenge", "error", "stale", "VALIDATION_REQUIRED", "https://accounts.google.com/signin/continue", 3},
+		{"ordinary", "error", "stale", "", "", 3},
 		{"alternate", "success", "fresh", "", "", 3},
 		{"partial", "success", "partial", "VALIDATION_REQUIRED", "", 2},
 	} {

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"strconv"
 	"strings"
@@ -419,6 +420,9 @@ func inspectCodexRateLimit(limit gjson.Result) (available bool, known bool) {
 			limitReachedKnown,
 		)
 		if !currentKnown {
+			if firstGJSON(window, "used_percent", "usedPercent").Exists() {
+				return false, false
+			}
 			continue
 		}
 		windowKnown = true
@@ -458,7 +462,11 @@ func inspectCodexRateLimitWindow(
 	if (allowedKnown && !allowed) || (limitReachedKnown && limitReached) {
 		return false, true
 	}
-	usedPercent, usedKnown := gjsonPercent(firstGJSON(window, "used_percent", "usedPercent"))
+	rawPercent := firstGJSON(window, "used_percent", "usedPercent")
+	usedPercent, usedKnown := gjsonPercent(rawPercent)
+	if rawPercent.Exists() && !usedKnown {
+		return false, false
+	}
 	if usedKnown {
 		if usedPercent >= 100 {
 			return false, true
@@ -506,14 +514,9 @@ func gjsonPercent(value gjson.Result) (float64, bool) {
 		return 0, false
 	}
 	switch value.Type {
-	case gjson.Number:
-		return value.Float(), true
-	case gjson.String:
+	case gjson.Number, gjson.String:
 		parsed, err := strconv.ParseFloat(strings.TrimSpace(value.String()), 64)
-		if err != nil {
-			return 0, false
-		}
-		return parsed, true
+		return parsed, err == nil && parsed >= 0 && !math.IsInf(parsed, 0)
 	default:
 		return 0, false
 	}

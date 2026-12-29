@@ -91,8 +91,8 @@ type FetchResult struct {
 	ObservedAt         time.Time
 	FetchedAt          time.Time
 	Completeness       FetchCompleteness
-	AuthoritativeEmpty bool
 	PartialError       string
+	AuthoritativeEmpty bool
 	// AntigravityVerification can accompany a failed or partial observation without replacing cached data.
 	AntigravityVerification AntigravityVerification
 	// Enrich 在用量发布后查询可选详情，沿用同一次刷新及其取消范围
@@ -101,12 +101,14 @@ type FetchResult struct {
 
 // RefreshTarget identifies one provider credential binding for a refresh attempt.
 type RefreshTarget struct {
+	SkipReason string         `json:"-"`
 	EntryKey   string         `json:"entry_key"`
 	FileName   string         `json:"file_name"`
 	Type       CredentialType `json:"type"`
 	AuthIndex  string         `json:"auth_index,omitempty"`
 	Generation uint64         `json:"generation"`
 	Status     Status         `json:"status"`
+	Bulk       bool           `json:"-"`
 	Disabled   bool           `json:"disabled,omitempty"`
 }
 
@@ -115,6 +117,7 @@ type refreshOutcome string
 
 const (
 	RefreshOutcomeSucceeded    refreshOutcome = "succeeded"
+	RefreshOutcomeSkipped      refreshOutcome = "skipped"
 	RefreshOutcomeFailed       refreshOutcome = "failed"
 	RefreshOutcomeCancelled    refreshOutcome = "cancelled"
 	RefreshOutcomeInconclusive refreshOutcome = "inconclusive"
@@ -148,6 +151,8 @@ const (
 //
 //goland:noinspection GoUnnecessarilyExportedIdentifiers
 type ProbeResult struct {
+	QueryIssue  string          `json:"query_issue,omitempty"`
+	Restriction Status          `json:"-"`
 	Target      RefreshTarget   `json:"target"`
 	Outcome     ProbeOutcome    `json:"outcome"`
 	Error       string          `json:"error,omitempty"`
@@ -171,6 +176,7 @@ const (
 
 // Entry holds the cached quota state for a single credential.
 type Entry struct {
+	QueryState
 	mu                 sync.RWMutex
 	disabledConfigured bool
 	credentialRevision string
@@ -207,6 +213,7 @@ func (e *Entry) MatchesCredentialRevision(revision string) bool {
 }
 
 type EntryState struct {
+	QueryState
 	FileName           string          `json:"file_name"`
 	Type               CredentialType  `json:"type"`
 	AuthIndex          string          `json:"auth_index,omitempty"`
@@ -242,6 +249,7 @@ func (e *Entry) snapshot() EntryState {
 
 func (e *Entry) snapshotLocked() EntryState {
 	state := EntryState{
+		QueryState:         e.QueryState.clone(),
 		FileName:           e.FileName,
 		Type:               e.Type,
 		AuthIndex:          e.AuthIndex,
@@ -287,7 +295,7 @@ func cloneEntryTime(value *time.Time) *time.Time {
 func (e *Entry) shouldSkipAutoRefresh() bool {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
-	return e.Disabled || e.Status == StatusBanned || e.Status == StatusQuotaExceeded
+	return restrictionReason(e.Disabled, e.Status, e.QueryIssue) != ""
 }
 
 // Config holds the quota refresh scheduler configuration.
