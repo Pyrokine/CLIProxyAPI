@@ -329,6 +329,17 @@ func TestDynamicLibraryClientCallSurvivesReentrantCallbackStackGrowth(t *testing
 	}
 }
 
+func writeTestPluginResponse(response *windowsBuffer, raw []byte, status uintptr) uintptr {
+	mem, errAlloc := windows.LocalAlloc(windows.LMEM_FIXED, uint32(len(raw)))
+	if errAlloc != nil || mem == 0 {
+		return 1
+	}
+	response.ptr = (*byte)(unsafe.Pointer(mem))
+	copy(unsafe.Slice(response.ptr, len(raw)), raw)
+	response.len = uintptr(len(raw))
+	return status
+}
+
 func testReentrantPluginCall(method, request *byte, requestLen uintptr, response *windowsBuffer) uintptr {
 	if testReentrantHostCallback == 0 || method == nil || request == nil || response == nil {
 		return 1
@@ -339,14 +350,7 @@ func testReentrantPluginCall(method, request *byte, requestLen uintptr, response
 	}
 
 	raw := []byte(`{"ok":true,"result":{"Handled":true}}`)
-	mem, errAlloc := windows.LocalAlloc(windows.LMEM_FIXED, uint32(len(raw)))
-	if errAlloc != nil || mem == 0 {
-		return 1
-	}
-	response.ptr = (*byte)(unsafe.Pointer(mem))
-	copy(unsafe.Slice(response.ptr, len(raw)), raw)
-	response.len = uintptr(len(raw))
-	return 0
+	return writeTestPluginResponse(response, raw, 0)
 }
 
 func testReentrantPluginFree(ptr, _ uintptr) uintptr {
@@ -440,14 +444,7 @@ func testLivenessPluginCall(methodPtr, requestPtr *byte, requestLen uintptr, res
 		return 3
 	}
 	raw := []byte(`{"ok":true}`)
-	mem, errAlloc := windows.LocalAlloc(windows.LMEM_FIXED, uint32(len(raw)))
-	if errAlloc != nil || mem == 0 {
-		return 1
-	}
-	response.ptr = (*byte)(unsafe.Pointer(mem))
-	copy(unsafe.Slice(response.ptr, len(raw)), raw)
-	response.len = uintptr(len(raw))
-	return 0
+	return writeTestPluginResponse(response, raw, 0)
 }
 
 func TestDynamicLibraryClientCallPreservesPluginErrorEnvelope(t *testing.T) {
@@ -477,12 +474,5 @@ func testPluginErrorCall(_, _ *byte, _ uintptr, response *windowsBuffer) uintptr
 	if err != nil || response == nil {
 		return 1
 	}
-	mem, err := windows.LocalAlloc(windows.LMEM_FIXED, uint32(len(raw)))
-	if err != nil || mem == 0 {
-		return 1
-	}
-	response.ptr = (*byte)(unsafe.Pointer(mem))
-	copy(unsafe.Slice(response.ptr, len(raw)), raw)
-	response.len = uintptr(len(raw))
-	return 1
+	return writeTestPluginResponse(response, raw, 1)
 }

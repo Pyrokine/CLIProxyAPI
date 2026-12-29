@@ -128,6 +128,17 @@ func TestRPCCapabilitiesIncludeScheduler(t *testing.T) {
 	}
 }
 
+func checkSchedulerRequest(t *testing.T, gotReq, req pluginapi.SchedulerPickRequest) {
+	t.Helper()
+	if gotReq.Provider != req.Provider || !reflect.DeepEqual(gotReq.Providers, req.Providers) ||
+		gotReq.Model != req.Model || gotReq.Stream != req.Stream {
+		t.Fatalf("scheduler request main fields = %#v, want %#v", gotReq, req)
+	}
+	if !reflect.DeepEqual(gotReq.Options.Headers, req.Options.Headers) {
+		t.Fatalf("scheduler request headers = %#v, want %#v", gotReq.Options.Headers, req.Options.Headers)
+	}
+}
+
 func TestRPCSchedulerPickUsesAdapter(t *testing.T) {
 	var pickCalls int
 	var gotReq pluginapi.SchedulerPickRequest
@@ -204,13 +215,7 @@ func TestRPCSchedulerPickUsesAdapter(t *testing.T) {
 	if pickCalls != 1 {
 		t.Fatalf("scheduler pick calls = %d, want 1", pickCalls)
 	}
-	if gotReq.Provider != req.Provider || !reflect.DeepEqual(gotReq.Providers, req.Providers) ||
-		gotReq.Model != req.Model || gotReq.Stream != req.Stream {
-		t.Fatalf("scheduler request main fields = %#v, want %#v", gotReq, req)
-	}
-	if !reflect.DeepEqual(gotReq.Options.Headers, req.Options.Headers) {
-		t.Fatalf("scheduler request headers = %#v, want %#v", gotReq.Options.Headers, req.Options.Headers)
-	}
+	checkSchedulerRequest(t, gotReq, req)
 	if len(gotReq.Candidates) != len(req.Candidates) {
 		t.Fatalf("scheduler candidates len = %d, want %d", len(gotReq.Candidates), len(req.Candidates))
 	}
@@ -264,13 +269,7 @@ func TestSanitizePluginRequestScheduler(t *testing.T) {
 		t.Fatalf("Unmarshal(sanitized scheduler request) error = %v", errUnmarshal)
 	}
 
-	if decoded.Provider != req.Provider || !reflect.DeepEqual(decoded.Providers, req.Providers) ||
-		decoded.Model != req.Model || decoded.Stream != req.Stream {
-		t.Fatalf("scheduler request main fields = %#v, want %#v", decoded, req)
-	}
-	if !reflect.DeepEqual(decoded.Options.Headers, req.Options.Headers) {
-		t.Fatalf("scheduler request headers = %#v, want %#v", decoded.Options.Headers, req.Options.Headers)
-	}
+	checkSchedulerRequest(t, decoded, req)
 	if decoded.Options.Metadata["keep"] != "value" {
 		t.Fatalf("scheduler options metadata keep = %#v, want value", decoded.Options.Metadata["keep"])
 	}

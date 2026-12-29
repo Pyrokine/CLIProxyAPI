@@ -149,13 +149,13 @@ type runOptions struct {
 	EntryProtocol  string
 	ExitProtocol   string
 	Prompt         string
-	Stream         bool
 	Body           []byte
 	Headers        http.Header
 	Query          url.Values
 	Alt            string
-	ImplicitClose  bool
 	HostCallbackID string
+	Stream         bool
+	ImplicitClose  bool
 }
 
 type chatCompletionRequest struct {

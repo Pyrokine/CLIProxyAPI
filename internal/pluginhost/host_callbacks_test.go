@@ -462,6 +462,23 @@ func TestHostHTTPClientWireProfileRejectsCustomTLSHTTP2(t *testing.T) {
 	}
 }
 
+func checkProxyTunnel(t *testing.T, connection net.Conn, serverErr <-chan error) {
+	t.Helper()
+	if _, errWrite := connection.Write([]byte("ping")); errWrite != nil {
+		t.Fatalf("tunnel write error = %v", errWrite)
+	}
+	response := make([]byte, 4)
+	if _, errRead := io.ReadFull(connection, response); errRead != nil {
+		t.Fatalf("tunnel read error = %v", errRead)
+	}
+	if string(response) != "pong" {
+		t.Fatalf("tunnel response = %q", response)
+	}
+	if errServer := <-serverErr; errServer != nil {
+		t.Fatalf("proxy server error = %v", errServer)
+	}
+}
+
 func TestDialProxyTunnelHTTPConnectCarriesTraffic(t *testing.T) {
 	listener, errListen := net.Listen("tcp", "127.0.0.1:0")
 	if errListen != nil {
@@ -517,19 +534,7 @@ func TestDialProxyTunnelHTTPConnectCarriesTraffic(t *testing.T) {
 		t.Fatalf("dialProxyTunnel() error = %v", errTunnel)
 	}
 	defer func(closeResource func() error) { _ = closeResource() }(connection.Close)
-	if _, errWrite := connection.Write([]byte("ping")); errWrite != nil {
-		t.Fatalf("tunnel write error = %v", errWrite)
-	}
-	response := make([]byte, 4)
-	if _, errRead := io.ReadFull(connection, response); errRead != nil {
-		t.Fatalf("tunnel read error = %v", errRead)
-	}
-	if string(response) != "pong" {
-		t.Fatalf("tunnel response = %q", response)
-	}
-	if errServer := <-serverErr; errServer != nil {
-		t.Fatalf("proxy server error = %v", errServer)
-	}
+	checkProxyTunnel(t, connection, serverErr)
 }
 
 func TestDialProxyTunnelHTTPSConnectCarriesTraffic(t *testing.T) {
@@ -671,19 +676,7 @@ func TestDialProxyTunnelPreservesBufferedPayload(t *testing.T) {
 	if errDeadline := connection.SetDeadline(time.Now().Add(time.Second)); errDeadline != nil {
 		t.Fatalf("SetDeadline() error = %v", errDeadline)
 	}
-	if _, errWrite := connection.Write([]byte("ping")); errWrite != nil {
-		t.Fatalf("tunnel write error = %v", errWrite)
-	}
-	response := make([]byte, 4)
-	if _, errRead := io.ReadFull(connection, response); errRead != nil {
-		t.Fatalf("tunnel read error = %v", errRead)
-	}
-	if string(response) != "pong" {
-		t.Fatalf("tunnel response = %q", response)
-	}
-	if errServer := <-serverErr; errServer != nil {
-		t.Fatalf("proxy server error = %v", errServer)
-	}
+	checkProxyTunnel(t, connection, serverErr)
 }
 
 func TestDialProxyTunnelSOCKS5CarriesTraffic(t *testing.T) {

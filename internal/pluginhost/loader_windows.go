@@ -17,7 +17,6 @@ import (
 	"syscall"
 	"unsafe"
 
-	"github.com/Pyrokine/CLIProxyAPI/v6/internal/clienterror"
 	"golang.org/x/sys/windows"
 )
 
@@ -354,12 +353,7 @@ func windowsHostCall(
 		request = unsafe.Slice(requestPtr, requestLen)
 		request = append([]byte(nil), request...)
 	}
-	ctx := withHostCallbackPluginID(context.Background(), entry.pluginID)
-	ctx = withHostCallbackInstanceID(withHostCallbackInstance(ctx, entry.instance), hostCtx)
-	resp, errCall := entry.host.callFromPlugin(ctx, windows.BytePtrToString(methodPtr), request)
-	if errCall != nil {
-		resp = marshalRPCError("host_call_failed", errCall.Error(), clienterror.HTTPStatusFromError(errCall))
-	}
+	resp := entry.call(hostCtx, windows.BytePtrToString(methodPtr), request)
 	if len(resp) == 0 || response == nil {
 		return 0
 	}

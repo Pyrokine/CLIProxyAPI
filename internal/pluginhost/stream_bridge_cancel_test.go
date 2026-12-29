@@ -16,6 +16,29 @@ import (
 	sdktranslator "github.com/Pyrokine/CLIProxyAPI/v6/sdk/translator"
 )
 
+func blockedStreamEmitter(t *testing.T, bridge *streamBridge, id string) <-chan error {
+	t.Helper()
+	for index := range 17 {
+		if err := bridge.emit(
+			context.Background(), id, pluginapi.ExecutorStreamChunk{Payload: []byte{byte(index)}},
+		); err != nil {
+			t.Fatalf("emit %d: %v", index, err)
+		}
+	}
+	emitDone := make(chan error, 1)
+	go func() {
+		emitDone <- bridge.emit(
+			context.Background(), id, pluginapi.ExecutorStreamChunk{Payload: []byte("blocked")},
+		)
+	}()
+	select {
+	case err := <-emitDone:
+		t.Fatalf("full queue accepted another chunk: %v", err)
+	case <-time.After(20 * time.Millisecond):
+	}
+	return emitDone
+}
+
 func TestStreamBridgeCancelDropsUnreadAcceptedQueue(t *testing.T) {
 	for _, mode := range []string{"cleanup", "abort", "context"} {
 		t.Run(
@@ -32,24 +55,7 @@ func TestStreamBridgeCancelDropsUnreadAcceptedQueue(t *testing.T) {
 					},
 				)
 				defer cleanup()
-				for index := range 17 {
-					if err := bridge.emit(
-						context.Background(), id, pluginapi.ExecutorStreamChunk{Payload: []byte{byte(index)}},
-					); err != nil {
-						t.Fatalf("emit %d: %v", index, err)
-					}
-				}
-				emitDone := make(chan error, 1)
-				go func() {
-					emitDone <- bridge.emit(
-						context.Background(), id, pluginapi.ExecutorStreamChunk{Payload: []byte("blocked")},
-					)
-				}()
-				select {
-				case err := <-emitDone:
-					t.Fatalf("full queue accepted another chunk: %v", err)
-				case <-time.After(20 * time.Millisecond):
-				}
+				emitDone := blockedStreamEmitter(t, bridge, id)
 				switch mode {
 				case "cleanup":
 					cleanup()

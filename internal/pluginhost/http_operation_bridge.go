@@ -95,40 +95,16 @@ func (b *hostHTTPOperationBridge) claim(
 	return entry, true
 }
 
-func (b *hostHTTPOperationBridge) setScopeCleanup(
-	pluginID, operationID string, entry *hostHTTPOperation, stop func(),
+func (b *hostHTTPOperationBridge) setCleanup(
+	pluginID, operationID string, entry *hostHTTPOperation, slot *func(), cleanup func(),
 ) bool {
-	if b == nil || entry == nil || stop == nil {
-		if stop != nil {
-			stop()
-		}
+	if cleanup == nil {
 		return false
 	}
 	key := hostHTTPOperationKey{pluginID: strings.TrimSpace(pluginID), operationID: operationID}
 	b.mu.Lock()
-	if b.operations[key] == entry && entry.stopScopeCleanup == nil && entry.ctx.Err() == nil {
-		entry.stopScopeCleanup = stop
-		b.mu.Unlock()
-		return true
-	}
-	b.mu.Unlock()
-	stop()
-	return false
-}
-
-func (b *hostHTTPOperationBridge) setStreamCleanup(
-	pluginID, operationID string, entry *hostHTTPOperation, cleanup func(),
-) bool {
-	if b == nil || entry == nil || cleanup == nil {
-		if cleanup != nil {
-			cleanup()
-		}
-		return false
-	}
-	key := hostHTTPOperationKey{pluginID: strings.TrimSpace(pluginID), operationID: operationID}
-	b.mu.Lock()
-	if b.operations[key] == entry && entry.cleanupStream == nil && entry.ctx.Err() == nil {
-		entry.cleanupStream = cleanup
+	if b.operations[key] == entry && *slot == nil && entry.ctx.Err() == nil {
+		*slot = cleanup
 		b.mu.Unlock()
 		return true
 	}
@@ -285,7 +261,9 @@ func (h *Host) createHostHTTPOperation(
 				h.httpOperations.cancel(pluginID, instance, operationID)
 			},
 		)
-		if !attached || !h.httpOperations.setScopeCleanup(pluginID, operationID, entry, stopCleanup) {
+		if !attached || !h.httpOperations.setCleanup(
+			pluginID, operationID, entry, &entry.stopScopeCleanup, stopCleanup,
+		) {
 			h.httpOperations.cancel(pluginID, instance, operationID)
 			return "", nil, "", nil, fmt.Errorf("host callback context closed while opening HTTP operation")
 		}

@@ -14,30 +14,7 @@ func TestStreamBridgeCloseUnblocksEmitterWithoutPanic(t *testing.T) {
 	id, chunks, cleanup := bridge.open(context.Background())
 	defer cleanup()
 
-	for index := range 17 {
-		if err := bridge.emit(
-			context.Background(),
-			id,
-			pluginapi.ExecutorStreamChunk{Payload: []byte{byte(index)}},
-		); err != nil {
-			t.Fatalf("emit %d: %v", index, err)
-		}
-	}
-
-	emitDone := make(chan error, 1)
-	go func() {
-		emitDone <- bridge.emit(
-			context.Background(),
-			id,
-			pluginapi.ExecutorStreamChunk{Payload: []byte("blocked")},
-		)
-	}()
-
-	select {
-	case err := <-emitDone:
-		t.Fatalf("blocked emit returned before close: %v", err)
-	case <-time.After(20 * time.Millisecond):
-	}
+	emitDone := blockedStreamEmitter(t, bridge, id)
 
 	bridge.close(id, "canceled")
 	select {

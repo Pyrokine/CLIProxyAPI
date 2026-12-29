@@ -95,6 +95,16 @@ type dynamicHostCallbackEntry struct {
 	instance *hostCallbackInstance
 }
 
+func (entry dynamicHostCallbackEntry) call(id uintptr, method string, request []byte) []byte {
+	ctx := withHostCallbackPluginID(context.Background(), entry.pluginID)
+	ctx = withHostCallbackInstanceID(withHostCallbackInstance(ctx, entry.instance), id)
+	response, err := entry.host.callFromPlugin(ctx, method, request)
+	if err != nil {
+		return marshalRPCError("host_call_failed", err.Error(), clienterror.HTTPStatusFromError(err))
+	}
+	return response
+}
+
 type hostCallbackInstance struct {
 	id     uintptr
 	closed atomic.Bool
@@ -323,8 +333,8 @@ func (h *Host) callHostHTTPDoStream(ctx context.Context, request []byte) ([]byte
 	if errMarshal != nil {
 		return nil, errMarshal
 	}
-	if !h.httpOperations.setStreamCleanup(
-		operation.pluginID, operation.operationID, operation.entry, func() {
+	if !h.httpOperations.setCleanup(
+		operation.pluginID, operation.operationID, operation.entry, &operation.entry.cleanupStream, func() {
 			h.httpStreams.close(operation.pluginID, instanceID, streamID)
 		},
 	) {
@@ -465,6 +475,31 @@ func (h *Host) callHostStreamCloseOwned(ctx context.Context, request []byte) ([]
 	return marshalRPCResult(rpcEmptyResponse{})
 }
 
+func (h *Host) prepareHostModelExecution(
+	ctx context.Context, req *rpcHostModelExecutionRequest,
+) (context.Context, modelExecutor, string, error) {
+	if errProxy := validateHostModelProxy(req.ProxyURL); errProxy != nil {
+		return nil, nil, "", errProxy
+	}
+	executor := h.currentModelExecutor()
+	if executor == nil {
+		return nil, nil, "", fmt.Errorf("host model executor is unavailable")
+	}
+	skipPluginID := h.callbackCallerPluginID(ctx, req.HostCallbackID)
+	ctx, errResolve := h.resolvePluginCallbackContext(ctx, req.HostCallbackID)
+	if errResolve != nil {
+		return nil, nil, "", errResolve
+	}
+	confirmed, _ := ctx.Value(pluginCallerScopeKey{}).(string)
+	if scope := strings.TrimSpace(req.CallerScope); scope != "" && scope != confirmed {
+		return nil, nil, "", fmt.Errorf("caller scope does not belong to the active plugin request")
+	}
+	req.CallerScope = confirmed
+	ctx = withDelegatedExecutorUsage(ctx)
+	ctx = coreusage.WithoutDeferredRecord(ctx)
+	return ctx, executor, skipPluginID, nil
+}
+
 func (h *Host) callHostModelExecute(ctx context.Context, request []byte) ([]byte, error) {
 	var req rpcHostModelExecutionRequest
 	if errUnmarshal := json.Unmarshal(request, &req); errUnmarshal != nil {
@@ -473,25 +508,10 @@ func (h *Host) callHostModelExecute(ctx context.Context, request []byte) ([]byte
 	if req.Stream {
 		return nil, fmt.Errorf("host.model.execute requires stream=false")
 	}
-	if errProxy := validateHostModelProxy(req.ProxyURL); errProxy != nil {
-		return nil, errProxy
+	ctx, executor, skipPluginID, err := h.prepareHostModelExecution(ctx, &req)
+	if err != nil {
+		return nil, err
 	}
-	executor := h.currentModelExecutor()
-	if executor == nil {
-		return nil, fmt.Errorf("host model executor is unavailable")
-	}
-	skipPluginID := h.callbackCallerPluginID(ctx, req.HostCallbackID)
-	ctx, errResolve := h.resolvePluginCallbackContext(ctx, req.HostCallbackID)
-	if errResolve != nil {
-		return nil, errResolve
-	}
-	confirmed, _ := ctx.Value(pluginCallerScopeKey{}).(string)
-	if scope := strings.TrimSpace(req.CallerScope); scope != "" && scope != confirmed {
-		return nil, fmt.Errorf("caller scope does not belong to the active plugin request")
-	}
-	req.CallerScope = confirmed
-	ctx = withDelegatedExecutorUsage(ctx)
-	ctx = coreusage.WithoutDeferredRecord(ctx)
 	resp, errMsg := executor.ExecuteModel(
 		ctx, modelExecutionRequestFromPlugin(req.HostModelExecutionRequest, skipPluginID),
 	)
@@ -516,25 +536,10 @@ func (h *Host) callHostModelExecuteStream(ctx context.Context, request []byte) (
 	if !req.Stream {
 		return nil, fmt.Errorf("host.model.execute_stream requires stream=true")
 	}
-	if errProxy := validateHostModelProxy(req.ProxyURL); errProxy != nil {
-		return nil, errProxy
+	ctx, executor, skipPluginID, err := h.prepareHostModelExecution(ctx, &req)
+	if err != nil {
+		return nil, err
 	}
-	executor := h.currentModelExecutor()
-	if executor == nil {
-		return nil, fmt.Errorf("host model executor is unavailable")
-	}
-	skipPluginID := h.callbackCallerPluginID(ctx, req.HostCallbackID)
-	ctx, errResolve := h.resolvePluginCallbackContext(ctx, req.HostCallbackID)
-	if errResolve != nil {
-		return nil, errResolve
-	}
-	confirmed, _ := ctx.Value(pluginCallerScopeKey{}).(string)
-	if scope := strings.TrimSpace(req.CallerScope); scope != "" && scope != confirmed {
-		return nil, fmt.Errorf("caller scope does not belong to the active plugin request")
-	}
-	req.CallerScope = confirmed
-	ctx = withDelegatedExecutorUsage(ctx)
-	ctx = coreusage.WithoutDeferredRecord(ctx)
 	streamCtx, cancel := context.WithCancel(ctx)
 	defer func() {
 		if cancel != nil {
