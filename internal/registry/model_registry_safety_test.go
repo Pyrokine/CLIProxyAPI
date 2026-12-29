@@ -34,6 +34,19 @@ func TestGetModelInfoReturnsCorrectData(t *testing.T) {
 	}
 }
 
+func checkModelOne(t *testing.T, models []*ModelInfo) {
+	t.Helper()
+	if len(models) != 1 || models[0] == nil {
+		t.Fatalf("expected one model, got %+v", models)
+	}
+	if models[0].DisplayName != "Model One" {
+		t.Fatalf("expected display name %q, got %q", "Model One", models[0].DisplayName)
+	}
+	if models[0].Thinking == nil || len(models[0].Thinking.Levels) != 2 {
+		t.Fatalf("expected thinking levels, got %+v", models[0].Thinking)
+	}
+}
+
 func TestGetModelsForClientReturnsCorrectData(t *testing.T) {
 	r := newTestModelRegistry()
 	r.RegisterClient(
@@ -47,15 +60,7 @@ func TestGetModelsForClientReturnsCorrectData(t *testing.T) {
 	)
 
 	models := r.GetModelsForClient("client-1")
-	if len(models) != 1 || models[0] == nil {
-		t.Fatalf("expected one model, got %+v", models)
-	}
-	if models[0].DisplayName != "Model One" {
-		t.Fatalf("expected display name %q, got %q", "Model One", models[0].DisplayName)
-	}
-	if models[0].Thinking == nil || len(models[0].Thinking.Levels) != 2 {
-		t.Fatalf("expected thinking levels, got %+v", models[0].Thinking)
-	}
+	checkModelOne(t, models)
 }
 
 func TestGetAvailableModelsByProviderReturnsCorrectData(t *testing.T) {
@@ -71,15 +76,7 @@ func TestGetAvailableModelsByProviderReturnsCorrectData(t *testing.T) {
 	)
 
 	models := r.GetAvailableModelsByProvider("gemini")
-	if len(models) != 1 || models[0] == nil {
-		t.Fatalf("expected one model, got %+v", models)
-	}
-	if models[0].DisplayName != "Model One" {
-		t.Fatalf("expected display name %q, got %q", "Model One", models[0].DisplayName)
-	}
-	if models[0].Thinking == nil || len(models[0].Thinking.Levels) != 2 {
-		t.Fatalf("expected thinking levels, got %+v", models[0].Thinking)
-	}
+	checkModelOne(t, models)
 }
 
 func TestResolveModelIDCaseInsensitive(t *testing.T) {

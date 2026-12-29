@@ -4645,11 +4645,23 @@ func (s *Service) registerModelsForAuthWithConfig(a *coreauth.Auth, cfg *config.
 		}
 	}
 	var models []*ModelInfo
+	var targets map[string][]registry.ModelTarget
+	register := func(key string, models []*ModelInfo) {
+		entries := toRegistryModelInfos(applyModelPrefixes(models, a.Prefix, cfg != nil && cfg.ForceModelPrefix))
+		for _, entry := range entries {
+			if entry.UserDefined && len(targets) > 0 {
+				alias := strings.TrimPrefix(entry.ID, strings.TrimSpace(a.Prefix)+"/")
+				entry.AliasTargets = targets[strings.ToLower(alias)]
+			}
+		}
+		registry.GetGlobalRegistry().RegisterClient(a.ID, key, entries)
+	}
 	switch provider {
 	case "gemini":
 		models = fromRegistryModelInfos(registry.GetGeminiModels())
 		if entry := resolveConfigGeminiKey(cfg, a); entry != nil {
 			if len(entry.Models) > 0 {
+				targets = modelAliasTargets(entry.Models)
 				models = buildGeminiConfigModels(entry)
 			}
 			if authKind == "apikey" {
@@ -4661,6 +4673,7 @@ func (s *Service) registerModelsForAuthWithConfig(a *coreauth.Auth, cfg *config.
 		models = fromRegistryModelInfos(registry.GetGeminiModels())
 		if entry := resolveConfigInteractionsKey(cfg, a); entry != nil {
 			if len(entry.Models) > 0 {
+				targets = modelAliasTargets(entry.Models)
 				models = buildGeminiConfigModels(entry)
 			}
 			if authKind == "apikey" {
@@ -4673,6 +4686,7 @@ func (s *Service) registerModelsForAuthWithConfig(a *coreauth.Auth, cfg *config.
 		if authKind == "apikey" {
 			if entry := resolveConfigVertexCompatKey(cfg, a); entry != nil {
 				if len(entry.Models) > 0 {
+					targets = modelAliasTargets(entry.Models)
 					models = applyVertexOpenAPICatalog(nil, a, buildVertexCompatConfigModels(entry))
 				}
 				excluded = entry.ExcludedModels
@@ -4697,6 +4711,7 @@ func (s *Service) registerModelsForAuthWithConfig(a *coreauth.Auth, cfg *config.
 		models = fromRegistryModelInfos(registry.GetClaudeModels())
 		if entry := resolveConfigClaudeKey(cfg, a); entry != nil {
 			if len(entry.Models) > 0 {
+				targets = modelAliasTargets(entry.Models)
 				models = buildClaudeConfigModels(entry)
 			}
 			if authKind == "apikey" {
@@ -4717,6 +4732,7 @@ func (s *Service) registerModelsForAuthWithConfig(a *coreauth.Auth, cfg *config.
 		if authKind == "apikey" {
 			if entry := resolveConfigCodexKey(cfg, a); entry != nil {
 				if len(entry.Models) > 0 {
+					targets = modelAliasTargets(entry.Models)
 					models = buildCodexConfigModels(entry)
 				}
 				excluded = entry.ExcludedModels
@@ -4737,6 +4753,7 @@ func (s *Service) registerModelsForAuthWithConfig(a *coreauth.Auth, cfg *config.
 		if authKind == "apikey" {
 			if entry := resolveConfigMetaKey(cfg, a); entry != nil {
 				if len(entry.Models) > 0 {
+					targets = modelAliasTargets(entry.Models)
 					models = buildMetaConfigModels(entry)
 				}
 				excluded = entry.ExcludedModels
@@ -4747,14 +4764,14 @@ func (s *Service) registerModelsForAuthWithConfig(a *coreauth.Auth, cfg *config.
 		models = fromRegistryModelInfos(registry.GetDevinModels())
 		models = applyExcludedModels(models, excluded)
 	case copilot.Provider:
-		if cfg == nil || !cfg.Home.Enabled {
-			models = fromRegistryModelInfos(executor.CopilotPresetModels(a))
-		}
-		models = applyExcludedModels(models, excluded)
+		// 账号发现成功后才发布可用型号，静态预设只描述协议能力
+		GlobalModelRegistry().UnregisterClient(a.ID)
+		return
 	case "xai":
 		models = fromRegistryModelInfos(registry.GetXAIModels())
 		if entry := resolveConfigXAIKey(cfg, a); entry != nil {
 			if len(entry.Models) > 0 {
+				targets = modelAliasTargets(entry.Models)
 				models = buildXAIConfigModels(entry)
 			}
 			if authKind == "apikey" {
@@ -4814,9 +4831,8 @@ func (s *Service) registerModelsForAuthWithConfig(a *coreauth.Auth, cfg *config.
 				ms = applyExcludedModels(ms, excluded)
 				ms = catalogEnabledModelsForConfig(cfg, ms)
 				if len(ms) > 0 {
-					GlobalModelRegistry().RegisterClient(
-						a.ID, providerKey, applyModelPrefixes(ms, a.Prefix, cfg.ForceModelPrefix),
-					)
+					targets = modelAliasTargets(compat.Models)
+					register(providerKey, ms)
 				} else {
 					GlobalModelRegistry().UnregisterClient(a.ID)
 				}
@@ -4863,9 +4879,7 @@ func (s *Service) registerModelsForAuthWithConfig(a *coreauth.Auth, cfg *config.
 	models = catalogEnabledModelsForConfig(cfg, models)
 	models = applyOAuthSettings(cfg, provider, authKind, models)
 	if len(models) > 0 {
-		GlobalModelRegistry().RegisterClient(
-			a.ID, key, applyModelPrefixes(models, a.Prefix, cfg != nil && cfg.ForceModelPrefix),
-		)
+		register(key, models)
 		return
 	}
 
@@ -5103,7 +5117,7 @@ func applyExcludedModels(models []*ModelInfo, excluded []string) []*ModelInfo {
 		blocked := false
 		for _, pattern := range patterns {
 			for _, candidate := range candidates {
-				if matchWildcard(pattern, candidate) {
+				if internalconfig.MatchModelPattern(pattern, candidate) {
 					blocked = true
 					break
 				}
@@ -5193,50 +5207,6 @@ func applyModelPrefixes(models []*ModelInfo, prefix string, forceModelPrefix boo
 	return out
 }
 
-// matchWildcard performs case-insensitive wildcard matching where '*' matches any substring.
-func matchWildcard(pattern, value string) bool {
-	if pattern == "" {
-		return false
-	}
-
-	// Fast path for exact match (no wildcard present).
-	if !strings.Contains(pattern, "*") {
-		return pattern == value
-	}
-
-	parts := strings.Split(pattern, "*")
-	// Handle prefix.
-	if prefix := parts[0]; prefix != "" {
-		if !strings.HasPrefix(value, prefix) {
-			return false
-		}
-		value = value[len(prefix):]
-	}
-
-	// Handle suffix.
-	if suffix := parts[len(parts)-1]; suffix != "" {
-		if !strings.HasSuffix(value, suffix) {
-			return false
-		}
-		value = value[:len(value)-len(suffix)]
-	}
-
-	// Handle middle segments in order.
-	for i := 1; i < len(parts)-1; i++ {
-		segment := parts[i]
-		if segment == "" {
-			continue
-		}
-		idx := strings.Index(value, segment)
-		if idx < 0 {
-			return false
-		}
-		value = value[idx+len(segment):]
-	}
-
-	return true
-}
-
 type modelEntry interface {
 	GetName() string
 	GetAlias() string
@@ -5280,6 +5250,48 @@ func normalizeConfiguredThinkingSupport(raw *registry.ThinkingSupport) *registry
 		}
 	}
 	return &normalized
+}
+
+// A shared alias advertises one model but may rotate through multiple upstream limits.
+func modelAliasTargets[T modelEntry](models []T) map[string][]registry.ModelTarget {
+	if len(models) < 2 {
+		return nil
+	}
+	groups := make(map[string][]T)
+	for _, model := range models {
+		alias := strings.ToLower(strings.TrimSpace(model.GetAlias()))
+		if alias != "" && strings.TrimSpace(model.GetName()) != "" {
+			groups[alias] = append(groups[alias], model)
+		}
+	}
+	targets := make(map[string][]registry.ModelTarget)
+	for alias, group := range groups {
+		if len(group) < 2 {
+			continue
+		}
+		seen := make(map[string]bool)
+		for _, entry := range group {
+			name := strings.TrimSpace(entry.GetName())
+			key := strings.ToLower(name)
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
+			target := registry.ModelTarget{Name: name}
+			if model := registry.LookupStaticModelInfo(thinking.ParseSuffix(name).ModelName); model != nil {
+				target.ContextLength, target.MaxCompletionTokens = model.ContextLength, model.MaxCompletionTokens
+			}
+			if override, ok := any(entry).(modelMaxContextLengthEntry); ok && override.GetMaxContextLength() > 0 {
+				limit := override.GetMaxContextLength()
+				target.ContextLength, target.MaxContextLength = limit, limit
+			}
+			targets[alias] = append(targets[alias], target)
+		}
+		if len(targets[alias]) < 2 {
+			delete(targets, alias)
+		}
+	}
+	return targets
 }
 
 func buildOpenAICompatibilityConfigModels(compat *config.OpenAICompatibility) []*ModelInfo {

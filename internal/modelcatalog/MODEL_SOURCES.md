@@ -240,32 +240,40 @@ remain independently configured.
 Grok metadata includes the current context, image-input and reasoning-level distinctions. Grok Imagine Video 1.5 Lite
 is included through the existing video path. Video 1.5 accepts reference audio and native 1080p; its Lite variant has
 480p, 720p, and upscaled 1080p output. The legacy image-quality name redirects to Image 2.0 low quality from 2026-11-02.
-The xAI model and price values were available through official-site search excerpts; the full pages could not be
-retrieved during this check.
+[Grok Build 0.1](https://docs.grok.com/developers/release-notes) retired on 2026-11-19. Grok 4.7 Build Fast has a
+published Build rate and is excluded from the default public API list.
 
-Meta defaults contain seven text-output models: five Spark variants, `muse-wonder-1.0`, and `muse-ember-1.0`, plus
-`muse-image-1.0` and `muse-voice-transcribe-1.0` for dedicated media requests. Contributor is a separate exact ID with
-its
-own data-use conditions. Image generation and edits use the existing Images routes; Muse Image also keeps its native
-Responses tool contract. File transcription uses `POST /v1/asr/transcribe`, preserving the native request JSON and audio
+Meta lists Spark 1.1 through 1.3, Wonder 1.0 and Ember 1.0 and 1.1. The two Spark Contributor variants moved to
+historical lookup when Meta removed them from Model API on 2026-12-16.
+[Muse Image 2.0](https://dev.meta.ai/docs/muse-image) supports image generation and edits. The native Responses
+image tool remains specific to Muse Image 1.0.
+Muse Video 2.0 has a price record only; its asynchronous video endpoint is separate from the Images routes.
+File transcription uses `POST /v1/asr/transcribe`, preserving the native request JSON and audio
 multipart parts through the normal public authentication and execution policy. JSON, text, and SSE responses are
 supported. Realtime voice WebSocket support remains unimplemented, and real Meta account access is unverified.
 
-## iFlow, Devin, Home, and plugins
+## iFlow, Devin, Copilot, Home, and plugins
 
 - [iFlow shutdown announcement](https://vibex.iflow.cn/t/topic/4819)
-- [Devin public catalog mirror][devin-mirror]
 
 iFlow API, model library, and CLI service closed on 2026-04-17. Its default inventory is empty and its exact historical
 metadata remains queryable. First-party model fees are not assigned to the retired subscription channel.
 
-Devin embeds the current 52-model mirror plus the four existing public compatibility aliases. Runtime loading also
-retains the existing slow SWE builtin and `devin/` namespace. The mirror is a channel inventory source, not an official
-vendor price list; Devin subscription token rates remain unknown.
+The 67 Devin models from the [December 22 catalog][devin] use the capabilities in the [v8.1.38 catalog][devin-caps].
+SWE-2.1 supports 65,536 output tokens, GLM-5.2 offers `high` reasoning, and SWE-1.6 takes text input only.
+The local catalog keeps four compatibility aliases. The embedded fallback adds `devin/swe-1-6-slow`.
+Both Claude 5.6 models, Helium and DeepSeek Flash 1214 use the channel's output limits in the `devin/` namespace.
+Devin subscription token rates remain unknown.
+
+Copilot presets cover [Opus and Sonnet 5.6](https://github.com/router-for-me/CLIProxyAPI/pull/9248) and
+[Gemini Helium](https://github.com/router-for-me/CLIProxyAPI/pull/9267). Account discovery, endpoint support,
+and model exclusions determine which presets appear for a credential.
 
 Home keeps provider-bound same-ID routes and aggregates capabilities across requestable sources. Plugin and generic
 compatibility routes use their configured or discovered inventory. Actual account access and provider billing were not
 measured in this local update.
 
+[devin-caps]: https://github.com/router-for-me/CLIProxyAPI/blob/v8.1.38/internal/registry/models/devin_models.json
 [codex-mirror]: https://raw.githubusercontent.com/router-for-me/models/refs/heads/main/codex_client_models.json
-[devin-mirror]: https://raw.githubusercontent.com/router-for-me/models/refs/heads/main/devin_models.json
+[channels]: https://github.com/router-for-me/models/blob/2261ebd4ecc24848fea201af67a76f152286f3c1/models.json
+[devin]: https://github.com/router-for-me/models/blob/2261ebd4ecc24848fea201af67a76f152286f3c1/devin_models.json

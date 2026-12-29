@@ -395,8 +395,10 @@ func (g *copilotGrok) function(declaration common.ResponsesToolDeclaration) ([]b
 		description = raw.Get("function.description").String()
 	}
 	if declaration.Kind == common.ResponsesCustomTool {
-		parameters = gjson.Parse(`{"type":"object","properties":{"input":{"type":"string"}},` +
-			`"required":["input"],"additionalProperties":false}`)
+		parameters = gjson.Parse(
+			`{"type":"object","properties":{"input":{"type":"string"}},` +
+				`"required":["input"],"additionalProperties":false}`,
+		)
 		if declaration.Name == "apply_patch" {
 			body, err := common.NormalizeResponsesPatchTools([]byte(`{"tools":[` + declaration.Raw + `]}`))
 			if err != nil {
@@ -411,8 +413,10 @@ func (g *copilotGrok) function(declaration common.ResponsesToolDeclaration) ([]b
 	if declaration.Kind == common.ResponsesClientToolSearch {
 		description = "Search the client tool registry for capabilities needed by the current task."
 		if !parameters.Exists() {
-			parameters = gjson.Parse(`{"type":"object","properties":{"query":{"type":"string","minLength":1},` +
-				`"limit":{"type":"integer","minimum":1,"maximum":20,"default":5}},"required":["query"]}`)
+			parameters = gjson.Parse(
+				`{"type":"object","properties":{"query":{"type":"string","minLength":1},` +
+					`"limit":{"type":"integer","minimum":1,"maximum":20,"default":5}},"required":["query"]}`,
+			)
 		}
 	}
 	if !parameters.Exists() {

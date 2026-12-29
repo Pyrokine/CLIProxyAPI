@@ -992,6 +992,45 @@ func TestCodexClientModelsResponse_UnrelatedProviderCannotWidenSearchTool(t *tes
 	}
 }
 
+func mixedProviderModel(
+	t *testing.T, codexFirst bool, clientCodex, clientCompat, aliasName string,
+	registerCodex, registerCompat func(),
+) map[string]any {
+	t.Helper()
+	modelRegistry := registry.GetGlobalRegistry()
+	if codexFirst {
+		registerCodex()
+		registerCompat()
+	} else {
+		registerCompat()
+		registerCodex()
+	}
+
+	t.Cleanup(
+		func() {
+			modelRegistry.UnregisterClient(clientCodex)
+			modelRegistry.UnregisterClient(clientCompat)
+		},
+	)
+
+	availableModels := []map[string]any{
+		{"id": aliasName},
+	}
+
+	resp := BuildResponseForClient(
+		availableModels,
+		modelRegistry.GetModelProviders,
+		false,
+		"0.153.4",
+	)
+	models, ok := resp["models"].([]map[string]any)
+	if !ok || len(models) != 1 {
+		t.Fatalf("models = %#v, want one model", resp["models"])
+	}
+
+	return models[0]
+}
+
 func TestCodexClientModelsResponse_MixedProvidersRestrictProtocolCapabilities(t *testing.T) {
 	for _, tt := range []struct {
 		name       string
@@ -1033,37 +1072,9 @@ func TestCodexClientModelsResponse_MixedProvidersRestrictProtocolCapabilities(t 
 					)
 				}
 
-				if tt.codexFirst {
-					registerCodex()
-					registerCompat()
-				} else {
-					registerCompat()
-					registerCodex()
-				}
-
-				t.Cleanup(
-					func() {
-						modelRegistry.UnregisterClient(clientCodex)
-						modelRegistry.UnregisterClient(clientCompat)
-					},
+				entry := mixedProviderModel(
+					t, tt.codexFirst, clientCodex, clientCompat, aliasName, registerCodex, registerCompat,
 				)
-
-				availableModels := []map[string]any{
-					{"id": aliasName},
-				}
-
-				resp := BuildResponseForClient(
-					availableModels,
-					modelRegistry.GetModelProviders,
-					false,
-					"0.153.4",
-				)
-				models, ok := resp["models"].([]map[string]any)
-				if !ok || len(models) != 1 {
-					t.Fatalf("models = %#v, want one model", resp["models"])
-				}
-
-				entry := models[0]
 				// Inherited model metadata from canonical gpt-6-astra
 				if got := stringModelValue(entry, "comp_hash"); got != "3000" {
 					t.Errorf("comp_hash = %q, want 3000", got)
@@ -1158,37 +1169,9 @@ func TestCodexClientModelsResponse_MixedProvidersIntersectCodexExplicitRestricti
 					)
 				}
 
-				if tt.codexFirst {
-					registerCodex()
-					registerCompat()
-				} else {
-					registerCompat()
-					registerCodex()
-				}
-
-				t.Cleanup(
-					func() {
-						modelRegistry.UnregisterClient(clientCodex)
-						modelRegistry.UnregisterClient(clientCompat)
-					},
+				entry := mixedProviderModel(
+					t, tt.codexFirst, clientCodex, clientCompat, aliasName, registerCodex, registerCompat,
 				)
-
-				availableModels := []map[string]any{
-					{"id": aliasName},
-				}
-
-				resp := BuildResponseForClient(
-					availableModels,
-					modelRegistry.GetModelProviders,
-					false,
-					"0.153.4",
-				)
-				models, ok := resp["models"].([]map[string]any)
-				if !ok || len(models) != 1 {
-					t.Fatalf("models = %#v, want one model", resp["models"])
-				}
-
-				entry := models[0]
 				// The intersection of [low, high] and [low, medium, high] is exactly [low, high]
 				levels, okLevels := entry["supported_reasoning_levels"].([]any)
 				if !okLevels || len(levels) != 2 {
@@ -1355,37 +1338,9 @@ func TestCodexClientModelsResponse_MixedProviderWithoutThinkingRestrictsReasonin
 					)
 				}
 
-				if tt.codexFirst {
-					registerCodex()
-					registerCompat()
-				} else {
-					registerCompat()
-					registerCodex()
-				}
-
-				t.Cleanup(
-					func() {
-						modelRegistry.UnregisterClient(clientCodex)
-						modelRegistry.UnregisterClient(clientCompat)
-					},
+				entry := mixedProviderModel(
+					t, tt.codexFirst, clientCodex, clientCompat, aliasName, registerCodex, registerCompat,
 				)
-
-				availableModels := []map[string]any{
-					{"id": aliasName},
-				}
-
-				resp := BuildResponseForClient(
-					availableModels,
-					modelRegistry.GetModelProviders,
-					false,
-					"0.153.4",
-				)
-				models, ok := resp["models"].([]map[string]any)
-				if !ok || len(models) != 1 {
-					t.Fatalf("models = %#v, want one model", resp["models"])
-				}
-
-				entry := models[0]
 				// Because compat provider does not support thinking, mixed route must NOT advertise reasoning levels
 				levels, okLevels := entry["supported_reasoning_levels"].([]any)
 				if !okLevels || len(levels) != 0 {

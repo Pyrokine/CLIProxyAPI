@@ -22,8 +22,6 @@ type ModelInfo struct {
 	Type                       string              `json:"type"`
 	DisplayName                string              `json:"display_name,omitempty"`
 	CatalogName                string              `json:"-"`
-	ExplicitThinking           bool                `json:"-"`
-	ExplicitInputModalities    bool                `json:"-"`
 	Name                       string              `json:"name,omitempty"`
 	Version                    string              `json:"version,omitempty"`
 	Description                string              `json:"description,omitempty"`
@@ -38,10 +36,12 @@ type ModelInfo struct {
 	SupportedOutputModalities  []string            `json:"supportedOutputModalities,omitempty"`
 	SupportsWebSearch          bool                `json:"supports_web_search,omitempty"`
 	SupportConfigurationUpdate bool                `json:"-"`
-	NativeCapabilities         *NativeCapabilities `json:"-"`
-	Thinking                   *ThinkingSupport    `json:"thinking,omitempty"`
+	ExplicitThinking           bool                `json:"-"`
+	ExplicitInputModalities    bool                `json:"-"`
 	IsCompat                   bool                `json:"-"`
 	UserDefined                bool                `json:"-"`
+	NativeCapabilities         *NativeCapabilities `json:"-"`
+	Thinking                   *ThinkingSupport    `json:"thinking,omitempty"`
 
 	copilotRoute *registry.CopilotRoute
 }

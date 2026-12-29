@@ -10,6 +10,7 @@ import (
 
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/auth/copilot"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/registry"
+	"github.com/Pyrokine/CLIProxyAPI/v6/internal/translator/common"
 	"github.com/Pyrokine/CLIProxyAPI/v6/sdk/translator"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
@@ -35,6 +36,9 @@ func normalizeCopilotPayload(
 	set("stream", stream)
 	switch to {
 	case translator.FormatOpenAI:
+		if route.DefaultToolChoice != "" && gjson.GetBytes(body, "tools.0").Exists() {
+			setDefault("tool_choice", route.DefaultToolChoice)
+		}
 		if stream {
 			setDefault("stream_options.include_usage", true)
 		}
@@ -51,6 +55,10 @@ func normalizeCopilotPayload(
 			}
 		}
 	case translator.FormatClaude:
+		if route.AdaptiveBinding && gjson.GetBytes(body, "thinking.type").String() == "adaptive" &&
+			!gjson.GetBytes(body, "thinking.block_binding").Exists() {
+			set("thinking.block_binding.prefix_mismatch_behavior", "drop_block")
+		}
 		if err == nil {
 			body, err = stripPromptCacheOptions(body)
 		}
@@ -93,17 +101,43 @@ func normalizeCopilotPayload(
 	return body, nil
 }
 
+// Claude translators can supply max_tokens even when the caller omitted a limit.
+func copilotSourceHasLimit(from translator.Format, source []byte) bool {
+	switch from {
+	case translator.FormatOpenAI:
+		return common.CodexOutputTokenLimit(
+			gjson.GetBytes(source, "max_tokens"), gjson.GetBytes(source, "max_completion_tokens"),
+		) != ""
+	case translator.FormatOpenAIResponse:
+		return gjson.GetBytes(source, "max_output_tokens").Type == gjson.Number
+	case translator.FormatGemini, translator.FormatInteractions:
+		first, second := "generationConfig", "generation_config"
+		if from == translator.FormatInteractions {
+			first, second = second, first
+		}
+		cfg := common.GeminiField(gjson.ParseBytes(source), gjson.Result.IsObject, first, second)
+		return cfg.Get("maxOutputTokens").Exists() || cfg.Get("max_output_tokens").Exists()
+	default:
+		return gjson.GetBytes(source, "max_tokens").Exists()
+	}
+}
+
 func seedCopilotThinking(
-	route *registry.CopilotRoute, info *registry.ModelInfo, to translator.Format,
-	payload []byte, stream, explicitSuffix bool,
+	info *registry.ModelInfo, from, to translator.Format,
+	source, payload []byte, stream, explicitSuffix bool,
 ) ([]byte, error) {
+	route := info.CopilotRoute
 	set := func(path string, value any) error {
 		var err error
 		payload, err = sjson.SetBytes(payload, path, value)
 		return err
 	}
-	if to == translator.FormatClaude && !gjson.GetBytes(payload, "max_tokens").Exists() {
+	if to == translator.FormatClaude && (!gjson.GetBytes(payload, "max_tokens").Exists() ||
+		from != to && !copilotSourceHasLimit(from, source)) {
 		limit := route.DefaultMaxTokens
+		if limit <= 0 {
+			limit = int(gjson.GetBytes(payload, "max_tokens").Int())
+		}
 		if limit <= 0 {
 			limit = 4096
 		}

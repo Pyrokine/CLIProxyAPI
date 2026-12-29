@@ -14,9 +14,11 @@ type CopilotRoute struct {
 	Endpoint          string
 	Binding           [32]byte
 	ExpiresAt         time.Time
+	Adaptive          string
 	NoTools           bool
 	Grok              bool
-	Adaptive          string
+	AdaptiveBinding   bool
+	DefaultToolChoice string
 	DefaultEffort     string
 	DefaultBudget     int
 	DefaultMaxTokens  int
@@ -45,11 +47,11 @@ var copilotProfiles = func() map[string]copilotModelProfile {
 	messages.DefaultMaxTokens = 32000
 	add(messages, extended, "claude-fable-5 claude-fable-5.1")
 	messages.DefaultMaxTokens = 48000
-	add(messages, extended, "claude-fable-5.2 claude-opus-5.5")
+	add(messages, extended, "claude-fable-5.2 claude-opus-5.5 claude-opus-5.6")
 	messages.DefaultMaxTokens = 128000
 	add(messages, extended, "claude-haiku-5.5")
 	messages.DefaultMaxTokens = 64000
-	add(messages, extended, "claude-sonnet-5.5")
+	add(messages, extended, "claude-sonnet-5.5 claude-sonnet-5.6")
 	messages.Adaptive = "required"
 	add(messages, extended, "claude-sonnet-5")
 	messages.DefaultMaxTokens = 32000
@@ -61,6 +63,7 @@ var copilotProfiles = func() map[string]copilotModelProfile {
 
 	chat := CopilotRoute{Endpoint: copilot.ChatEndpoint, DefaultEffort: "medium"}
 	add(chat, "low medium high", "gemini-4-argon gemini-4-carbon gemini-4-hydrogen gemini-4-neon")
+	add(chat, "minimal low medium high xhigh", "gemini-helium")
 	chat.DefaultEffort = "high"
 	add(chat, "low high max", "kimi-k3")
 
@@ -116,6 +119,21 @@ func CopilotModelPreset(id string) *ModelInfo {
 	info := &ModelInfo{
 		ID: id, CatalogName: id, Object: "model", Type: copilot.Provider, OwnedBy: copilot.Provider,
 		SupportedInputModalities: []string{"TEXT", "IMAGE"}, CopilotRoute: &profile.CopilotRoute,
+	}
+	switch id {
+	case "claude-opus-5.6", "claude-sonnet-5.6":
+		info.CopilotRoute.AdaptiveBinding = true
+		info.ContextLength, info.InputTokenLimit = 1000000, 1000000
+		info.MaxCompletionTokens, info.OutputTokenLimit = 128000, 128000
+		info.DisplayName = "Claude Opus 5.6"
+		if id == "claude-sonnet-5.6" {
+			info.DisplayName, info.InputTokenLimit = "Claude Sonnet 5.6", 936000
+		}
+	case "gemini-helium":
+		info.CopilotRoute.DefaultToolChoice = "validated"
+		info.DisplayName = "Gemini Helium"
+		info.ContextLength, info.InputTokenLimit = 1048576, 983040
+		info.MaxCompletionTokens, info.OutputTokenLimit = 65536, 65536
 	}
 	if levels := strings.Fields(profile.levels); len(levels) > 0 {
 		info.Thinking = &ThinkingSupport{Levels: levels, ZeroAllowed: slices.Contains(levels, "none")}

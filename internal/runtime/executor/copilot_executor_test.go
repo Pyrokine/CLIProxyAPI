@@ -53,6 +53,27 @@ func copilotTestAuth(t *testing.T) *cliproxyauth.Auth {
 	}
 }
 
+// Test accounts opt into the full set of protocol fixtures.
+func CopilotPresetModels(a *cliproxyauth.Auth) []*registry.ModelInfo {
+	now := time.Now()
+	if _, _, ok := copilotInference(a, now); !ok {
+		return nil
+	}
+	binding := copilotCatalogBinding(a)
+	if binding == [32]byte{} {
+		return nil
+	}
+	expires, _ := a.AccessTokenExpirationTime()
+	if maxExpiry := now.Add(CopilotCatalogMaxAge); maxExpiry.Before(expires) {
+		expires = maxExpiry
+	}
+	models := registry.CopilotModelPresets()
+	for _, model := range models {
+		model.CopilotRoute.Binding, model.CopilotRoute.ExpiresAt = binding, expires
+	}
+	return models
+}
+
 func registerCopilotTestModels(t *testing.T, auth *cliproxyauth.Auth, models ...*registry.ModelInfo) {
 	t.Helper()
 	r := registry.GetGlobalRegistry()
@@ -107,6 +128,142 @@ func TestCopilotAccountCatalogIsolationAndExpiry(t *testing.T) {
 	registry.GetGlobalRegistry().RegisterClient(a.ID, copilot.Provider, models)
 	if exec.RequestToFormatForAuth(a, req, cliproxyexecutor.Options{}) != "" {
 		t.Fatal("expired model catalog was still selectable")
+	}
+}
+
+func TestCopilotAccountClaude56AndHelium(t *testing.T) {
+	a := copilotTestAuth(t)
+	exec := NewCopilotExecutor(nil)
+	ctx := util.WithRoundTripper(
+		t.Context(), copilotTestTransport(
+			func(req *http.Request) (*http.Response, error) {
+				if req.URL.Path == copilot.MessagesEndpoint {
+					const betas = "thinking-binding-controls-2026-08-01,mid-conversation-output-config-2026-07-01"
+					if got := req.Header.Get("Anthropic-Beta"); got != betas {
+						t.Fatalf("adaptive thinking beta header = %q", got)
+					}
+					return copilotTestResponse(
+						req, `{"type":"message","content":[{"type":"text","text":"fixture"}]}`,
+					), nil
+				}
+				if req.URL.Path != "/models" {
+					t.Fatalf("unexpected endpoint %s", req.URL.Path)
+				}
+				return copilotTestResponse(
+					req, `{"data":[
+			{"id":"claude-opus-5.6","supported_endpoints":["/v1/messages"]},
+			{"id":"claude-sonnet-5.6","supported_endpoints":["/v1/messages"]},
+			{"id":"gemini-helium","supported_endpoints":["/chat/completions"]},
+			{"id":"claude-opus-5.6(max)","model_picker_enabled":false,"supported_endpoints":["/v1/messages"]},
+			{"id":"gemini-helium(low)","supported_endpoints":["/unsupported"]}
+		]}`,
+				), nil
+			},
+		),
+	)
+	models, err := DiscoverCopilotModels(ctx, nil, a)
+	if err != nil || len(models) != 3 {
+		t.Fatalf("catalog size=%d error=%v", len(models), err)
+	}
+	registerCopilotTestModels(t, a, models...)
+	claude := cliproxyexecutor.Options{SourceFormat: translator.FormatClaude}
+	for id, limit := range map[string]int64{"claude-opus-5.6": 48000, "claude-sonnet-5.6": 64000} {
+		for _, stream := range []bool{true, false} {
+			want := limit
+			if !stream {
+				want = 16000
+			}
+			req := cliproxyexecutor.Request{
+				Model:   id,
+				Payload: []byte(`{"messages":[{"role":"user","content":"hello"}]}`),
+			}
+			p, err := exec.prepare(ctx, a, req, claude, stream, false)
+			if err != nil {
+				t.Fatalf("%s stream=%t: prepare: %v", id, stream, err)
+			}
+			if p.route.Endpoint != copilot.MessagesEndpoint ||
+				gjson.GetBytes(p.body, "max_tokens").Int() != want ||
+				gjson.GetBytes(p.body, "thinking.type").String() != "adaptive" ||
+				gjson.GetBytes(p.body, "thinking.block_binding.prefix_mismatch_behavior").String() != "drop_block" ||
+				gjson.GetBytes(p.body, "output_config.effort").String() != "medium" {
+				t.Fatalf("%s stream=%t: body=%s", id, stream, p.body)
+			}
+			if !stream {
+				if _, err := exec.Execute(ctx, a, req, claude); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+	}
+	req := cliproxyexecutor.Request{
+		Model: "gemini-helium(xhigh)", Payload: []byte(`{
+		"messages":[{"role":"user","content":"hello"}],
+		"tools":[{"type":"function","function":{"name":"sample"}}]
+	}`),
+	}
+	opts := cliproxyexecutor.Options{SourceFormat: translator.FormatOpenAI}
+	p, err := exec.prepare(ctx, a, req, opts, false, false)
+	if err != nil {
+		t.Fatalf("prepare Helium: %v", err)
+	}
+	if p.route.Endpoint != copilot.ChatEndpoint ||
+		gjson.GetBytes(p.body, "reasoning_effort").String() != "xhigh" ||
+		gjson.GetBytes(p.body, "tool_choice").String() != "validated" {
+		t.Fatalf("Helium payload = %s", p.body)
+	}
+	limited := copilot.Model{ID: "gemini-helium"}
+	limited.Capabilities.Supports.Effort = json.RawMessage(`["low","high"]`)
+	info := copilotAccountModel(limited, copilotCatalogBinding(a), time.Now().Add(time.Hour))
+	if info == nil || info.Thinking == nil || strings.Join(info.Thinking.Levels, ",") != "low,high" ||
+		info.CopilotRoute.DefaultEffort != "" {
+		t.Fatalf("account-specific levels were not preserved: %+v", info)
+	}
+}
+
+func TestCopilotClaudeOutputLimitAcrossTranslators(t *testing.T) {
+	a := copilotTestAuth(t)
+	model := copilotAccountModel(
+		copilot.Model{ID: "claude-opus-5.6"},
+		copilotCatalogBinding(a),
+		time.Now().Add(time.Hour),
+	)
+	if model == nil {
+		t.Fatal("missing Claude Opus 5.6 account model")
+	}
+	registerCopilotTestModels(t, a, model)
+	exec := NewCopilotExecutor(nil)
+	for _, test := range []struct {
+		format translator.Format
+		body   string
+		stream bool
+		limit  int64
+	}{
+		{translator.FormatOpenAI, `{"messages":[{"role":"user","content":"hello"}]}`, false, 16000},
+		{translator.FormatOpenAI, `{"messages":[{"role":"user","content":"hello"}]}`, true, 48000},
+		{
+			translator.FormatOpenAI, `{"messages":[{"role":"user","content":"hello"}],"max_completion_tokens":125}`,
+			false, 125,
+		},
+		{translator.FormatOpenAIResponse, `{"input":"hello"}`, false, 16000},
+		{translator.FormatOpenAIResponse, `{"input":"hello","max_output_tokens":123}`, false, 123},
+		{translator.FormatGemini, `{"contents":[{"role":"user","parts":[{"text":"hello"}]}]}`, false, 16000},
+		{
+			translator.FormatGemini, `{"contents":[{"role":"user","parts":[{"text":"hello"}]}],
+			"generationConfig":{"maxOutputTokens":207}}`, false, 207,
+		},
+		{translator.FormatInteractions, `{"input":"hello"}`, false, 16000},
+		{translator.FormatInteractions, `{"input":"hello","generation_config":{"max_output_tokens":117}}`, false, 117},
+	} {
+		req := cliproxyexecutor.Request{Model: model.ID, Payload: []byte(test.body)}
+		opts := cliproxyexecutor.Options{SourceFormat: test.format}
+		prepared, err := exec.prepare(t.Context(), a, req, opts, test.stream, false)
+		if err != nil {
+			t.Errorf("%s stream=%v prepare: %v", test.format, test.stream, err)
+			continue
+		}
+		if gjson.GetBytes(prepared.body, "max_tokens").Int() != test.limit {
+			t.Errorf("%s stream=%v want limit %d: body=%s", test.format, test.stream, test.limit, prepared.body)
+		}
 	}
 }
 

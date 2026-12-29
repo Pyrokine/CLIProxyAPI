@@ -65,10 +65,8 @@ type ModelInfo struct {
 	DisplayName string `json:"display_name,omitempty"`
 	// CatalogName is the backend model catalog entry controlling this model when ID is an exposed alias.
 	CatalogName string `json:"-"`
-	// ExplicitThinking indicates thinking/reasoning configuration was explicitly configured for this model.
-	ExplicitThinking bool `json:"-"`
-	// ExplicitInputModalities indicates input modalities were explicitly configured for this model.
-	ExplicitInputModalities bool `json:"-"`
+	// AliasTargets keeps the pool's display limits separate from the executor's selected model.
+	AliasTargets []ModelTarget `json:"-"`
 	// Name is used for Gemini-style model names
 	Name string `json:"name,omitempty"`
 	// Version is the model version
@@ -96,8 +94,18 @@ type ModelInfo struct {
 	// SupportsWebSearch indicates this Antigravity model can execute native googleSearch.
 	SupportsWebSearch bool `json:"supports_web_search,omitempty"`
 
+	// ExplicitThinking indicates thinking/reasoning configuration was explicitly configured for this model.
+	ExplicitThinking bool `json:"-"`
+	// ExplicitInputModalities indicates input modalities were explicitly configured for this model.
+	ExplicitInputModalities bool `json:"-"`
 	// SupportConfigurationUpdate reports internal support for configuration_update.
 	SupportConfigurationUpdate bool `json:"-"`
+	// IsCompat enables compatibility-only request translation for configured API-key models.
+	IsCompat bool `json:"-"`
+	// UserDefined indicates this model was defined through config file's models[]
+	// array (e.g., openai-compatibility.*.models[], *-api-key.models[]).
+	// UserDefined models have thinking configuration passed through without validation.
+	UserDefined bool `json:"-"`
 
 	// NativeCapabilities holds explicit per-model capabilities from catalog or discovery.
 	// Unlike SupportsWebSearch, nil preserves the absence of capability evidence.
@@ -109,16 +117,8 @@ type ModelInfo struct {
 	// Thinking holds provider-specific reasoning/thinking capabilities.
 	Thinking *ThinkingSupport `json:"thinking,omitempty"`
 
-	// IsCompat enables compatibility-only request translation for configured API-key models.
-	IsCompat bool `json:"-"`
-
 	// Config holds model-specific runtime overrides loaded from models.json.
 	Config *ModelConfig `json:"config,omitempty"`
-
-	// UserDefined indicates this model was defined through config file's models[]
-	// array (e.g., openai-compatibility.*.models[], *-api-key.models[]).
-	// UserDefined models have thinking configuration passed through without validation.
-	UserDefined bool `json:"-"`
 }
 
 // ThinkingSupport describes a model family's supported internal reasoning budget range.
@@ -171,6 +171,8 @@ type modelRegistration struct {
 	Info *ModelInfo
 	// InfoByProvider maps provider identifiers to specific ModelInfo to support differing capabilities.
 	InfoByProvider map[string]*ModelInfo
+	// Clients indexes the same immutable registrations as clientModelInfos by model.
+	Clients map[string]*ModelInfo
 	// Count is the number of active clients that can provide this model
 	Count int
 	// LastUpdated tracks when this registration was last modified
@@ -683,6 +685,7 @@ func (r *ModelRegistry) registerClientLocked(clientID, clientProvider string, mo
 			}
 			reg.LastUpdated = now
 		}
+		r.models[id].Clients[clientID] = model
 		if !preserveState || !retained[id] {
 			delete(r.models[id].QuotaExceededClients, clientID)
 			delete(r.models[id].SuspendedClients, clientID)
@@ -734,6 +737,7 @@ func (r *ModelRegistry) addModelRegistration(modelID, provider string, model *Mo
 	}
 
 	registration := &modelRegistration{
+		Clients:              make(map[string]*ModelInfo),
 		Info:                 cloneModelInfo(model),
 		InfoByProvider:       make(map[string]*ModelInfo),
 		Count:                1,
@@ -755,6 +759,7 @@ func (r *ModelRegistry) removeModelRegistration(clientID, modelID, provider stri
 		return
 	}
 	registration.Count--
+	delete(registration.Clients, clientID)
 	registration.LastUpdated = now
 	delete(registration.QuotaExceededClients, clientID)
 	delete(registration.SuspendedClients, clientID)
@@ -795,6 +800,7 @@ func cloneModelInfo(model *ModelInfo) *ModelInfo {
 	}
 	copyModel := *model
 	copyModel.CopilotRoute = model.CopilotRoute.Clone()
+	copyModel.AliasTargets = slices.Clone(model.AliasTargets)
 	if model.NativeCapabilities != nil {
 		copyCapabilities := *model.NativeCapabilities
 		if model.NativeCapabilities.WebSearch != nil {
@@ -1199,13 +1205,9 @@ func (r *ModelRegistry) GetAvailableModels(handlerType string) []map[string]any 
 	models := make([]map[string]any, 0)
 	now := time.Now()
 
-	for modelID, registration := range r.models {
-		quota, suspended := r.modelBlockCounts(modelID, "", registration, now)
-		if registration.Count > quota+suspended || quota > 0 && suspended == 0 {
-			model := r.convertModelToMap(registration.Info, handlerType)
-			if model != nil {
-				models = append(models, model)
-			}
+	for modelID := range r.models {
+		if model := r.modelForProvidersLocked(modelID, handlerType, nil, 0, now); model != nil {
+			models = append(models, model)
 		}
 	}
 

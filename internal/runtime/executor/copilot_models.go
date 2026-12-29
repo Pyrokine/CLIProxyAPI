@@ -60,26 +60,6 @@ func copilotCatalogBinding(a *cliproxyauth.Auth) [32]byte {
 	return sha256.Sum256(fmt.Appendf(nil, "%q:%d:%q:%q:%q", a.ID, id, strings.TrimSuffix(base, "/"), a.ProxyURL, grant))
 }
 
-func CopilotPresetModels(a *cliproxyauth.Auth) []*registry.ModelInfo {
-	now := time.Now()
-	if _, _, ok := copilotInference(a, now); !ok {
-		return nil
-	}
-	binding := copilotCatalogBinding(a)
-	if binding == [32]byte{} {
-		return nil
-	}
-	expires, _ := a.AccessTokenExpirationTime()
-	if maxExpiry := now.Add(CopilotCatalogMaxAge); maxExpiry.Before(expires) {
-		expires = maxExpiry
-	}
-	models := registry.CopilotModelPresets()
-	for _, model := range models {
-		model.CopilotRoute.Binding, model.CopilotRoute.ExpiresAt = binding, expires
-	}
-	return models
-}
-
 // DiscoverCopilotModels reads account eligibility without modifying the credential or registry.
 func DiscoverCopilotModels(ctx context.Context, cfg *config.Config, a *cliproxyauth.Auth) (
 	[]*registry.ModelInfo,
@@ -149,7 +129,9 @@ func copilotAccountModel(model copilot.Model, binding [32]byte, expires time.Tim
 		route.NonStreamingLimit = limits.NonStreaming
 	}
 	route.NoTools = supports.Tools != nil && !*supports.Tools
-	info.DisplayName = model.Name
+	if model.Name != "" {
+		info.DisplayName = model.Name
+	}
 	info.ContextLength, info.InputTokenLimit = max(0, limits.Context), max(0, limits.Input)
 	info.OutputTokenLimit, info.MaxCompletionTokens = max(0, limits.Output), max(0, limits.Output)
 	info.SupportedInputModalities = []string{"TEXT"}

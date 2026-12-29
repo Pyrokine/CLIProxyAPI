@@ -257,13 +257,17 @@ func TestCopilotGrokUpstreamPartialCustomRequiresIncompleteItem(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		_, err = g.restore([]byte(`{"type":"response.output_item.added","output_index":0,` +
-			`"item":{"type":"function_call","id":"fc_1","call_id":"call_1","name":"command","arguments":""}}`))
+		_, err = g.restore(
+			[]byte(`{"type":"response.output_item.added","output_index":0,` +
+				`"item":{"type":"function_call","id":"fc_1","call_id":"call_1","name":"command","arguments":""}}`),
+		)
 		if err != nil {
 			t.Fatal(err)
 		}
-		_, err = g.restore([]byte(`{"type":"response.function_call_arguments.done",` +
-			`"item_id":"fc_1","output_index":0,"arguments":"{\"input\":\"partial"}`))
+		_, err = g.restore(
+			[]byte(`{"type":"response.function_call_arguments.done",` +
+				`"item_id":"fc_1","output_index":0,"arguments":"{\"input\":\"partial"}`),
+		)
 		if err != nil {
 			t.Fatal(err)
 		}

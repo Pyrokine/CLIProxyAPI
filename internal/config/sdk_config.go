@@ -213,42 +213,35 @@ func modelMatchCandidates(model string) []string {
 func matchAPIKeyModelPattern(pattern string, model string) bool {
 	pattern = strings.ToLower(strings.TrimSpace(strings.TrimPrefix(pattern, "models/")))
 	model = strings.ToLower(strings.TrimSpace(strings.TrimPrefix(model, "models/")))
+	return MatchModelPattern(pattern, model)
+}
+
+// MatchModelPattern 比较已规范化的模型名，星号匹配任意长度的文本
+func MatchModelPattern(pattern, model string) bool {
 	if pattern == "" || model == "" {
 		return false
 	}
 	if pattern == "*" || pattern == model {
 		return true
 	}
-	parts := strings.Split(pattern, "*")
-	if len(parts) == 1 {
-		return pattern == model
+	if !strings.Contains(pattern, "*") {
+		return false
 	}
-	cursor := 0
-	if first := parts[0]; first != "" {
-		if !strings.HasPrefix(model, first) {
-			return false
-		}
-		cursor = len(first)
+	parts := strings.Split(pattern, "*")
+	remaining, ok := strings.CutPrefix(model, parts[0])
+	if !ok {
+		return false
 	}
 	for _, part := range parts[1 : len(parts)-1] {
 		if part == "" {
 			continue
 		}
-		idx := strings.Index(model[cursor:], part)
-		if idx < 0 {
+		_, remaining, ok = strings.Cut(remaining, part)
+		if !ok {
 			return false
 		}
-		cursor += idx + len(part)
 	}
-	last := parts[len(parts)-1]
-	if last == "" {
-		return true
-	}
-	idx := strings.Index(model[cursor:], last)
-	if idx < 0 {
-		return false
-	}
-	return strings.HasSuffix(model, last)
+	return strings.HasSuffix(remaining, parts[len(parts)-1])
 }
 
 //goland:noinspection LongLine

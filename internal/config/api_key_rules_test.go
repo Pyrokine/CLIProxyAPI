@@ -2,6 +2,22 @@ package config
 
 import "testing"
 
+func TestMatchModelPattern(t *testing.T) {
+	for _, tc := range []struct {
+		pattern, model string
+		want           bool
+	}{
+		{"*", "", false}, {"", "model", false}, {"*", "model", true},
+		{"prefix**mid*end", "prefix-mid-1-end", true}, {"a*b*c", "acb", false},
+		{"aa*aa", "aaa", false}, {"aa*aa", "aaaa", true}, {"a*b*bc", "abc", false},
+		{"ab", "abc", false}, {"a?c", "abc", false}, {"a?c", "a?c", true},
+	} {
+		if got := MatchModelPattern(tc.pattern, tc.model); got != tc.want {
+			t.Errorf("MatchModelPattern(%q, %q) = %t, want %t", tc.pattern, tc.model, got, tc.want)
+		}
+	}
+}
+
 func TestAPIKeyBlocksModel(t *testing.T) {
 	cfg := &SDKConfig{
 		APIKeyRules: map[string]APIKeyRule{

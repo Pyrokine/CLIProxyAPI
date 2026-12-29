@@ -266,7 +266,7 @@ func (e *CopilotExecutor) prepare(
 		thinkingModel += thinkingModelSuffix(requested)
 		explicitSuffix = thinking.ParseSuffix(requested).HasSuffix
 	}
-	body, err := seedCopilotThinking(route, info, to, working.Body, stream, explicitSuffix)
+	body, err := seedCopilotThinking(info, from, to, req.Payload, working.Body, stream, explicitSuffix)
 	if err != nil {
 		return copilotPrepared{}, err
 	}
@@ -393,6 +393,10 @@ func (e *CopilotExecutor) send(
 	wire, err := copilot.NewInferenceRequest(ctx, base, p.route.Endpoint, token, p.body, stream)
 	if err != nil {
 		return nil, err
+	}
+	if p.route.AdaptiveBinding && gjson.GetBytes(p.body, "thinking.type").String() == "adaptive" &&
+		gjson.GetBytes(p.body, "thinking.block_binding").IsObject() {
+		wire.Header.Set("Anthropic-Beta", claudeThinkingBindingBeta+",mid-conversation-output-config-2026-07-01")
 	}
 	reporter.setUpstreamModel(p.route.ModelID)
 	reporter.setTranslatedReasoningEffort(p.body, p.upstream.String())
