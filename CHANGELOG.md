@@ -1,6 +1,6 @@
 # Changelog
 
-## v8.1.38-aug.1
+## v8.1.38-aug.2
 
 ### Release basis
 
@@ -11,8 +11,8 @@
 - Fork point: `09fec34e1cdfd99ac79be458fff29f94b834dbcc`
 - Commit attribution: this fork adapts selected upstream changes to model discovery, authorization, image routing,
   tool calls and streaming. Selected follow-ups through `987252cfc0cb326c882aeb04547779ab6d41ffbe` cover refresh,
-  connection cleanup and event ordering. Native auto-compaction, quota reserves, routing previews, usage diagnostics,
-  cost reviews, panel compatibility and release packaging are fork changes.
+  connection cleanup and event ordering. This fork adds native auto-compaction, quota reserves, routing previews,
+  usage diagnostics and cost reviews. Panel version checks, test isolation and packaging are also fork changes.
 - Paired panel / 配套面板: CPAM v1.29.9-aug.1
 
 ### English
@@ -33,12 +33,12 @@
    definition. Review a cost recalculation for a model or time range before applying it to historical usage.
 7. For locally routed Claude Code sessions on supported GPT models with official Codex OAuth, enable
    `claude-code.gpt-native-compaction` and set `CLAUDE_CODE_GATEWAY_HINT_HEADERS=1` in the client. It is off by default.
-8. Compatible channels can use `api-format: responses` instead of the default `chat`. Model settings override the
-   channel. Payload rules can now target a provider or named channel.
+8. Compatible channels can use `api-format: responses` instead of the default `chat`.
+   Model settings override the channel. Payload rules can now target a provider or named channel.
 9. Updated default models and rates include Claude Opus and Sonnet 5.6, Gemini Neon and Helium, Kimi K3.2 Flash and
    Muse Image 2.0. Missing prices remain distinct from zero rates.
-10. Copilot lists models available to the connected account and retries failed discovery. Devin refreshes model
-    capabilities while retaining local compatibility entries.
+10. Copilot lists models available to the connected account and retries failed discovery.
+    Devin refreshes model capabilities while retaining local compatibility entries.
 11. Use `-check-config` for a read-only JSON report of errors and warnings. Warnings alone permit success, while `-t`
     still fails on warnings. Both commands report output failures.
 
@@ -64,8 +64,8 @@
 10. Built-in SDK stream translators accept an omitted state pointer. Gemini CLI handles split frames and empty arrays.
 11. Saving a configuration reports directory sync failures even when the target file has already been replaced.
     Route diagnostics keep independent snapshots of quota and reset information.
-12. Official panel installation checks the server's minimum panel version for explicit tags as well as automatic
-    selection. An incompatible choice leaves the installed file intact.
+12. Automatic and manual installations of official panels check the server's minimum panel version.
+    If a version fails the check, the installed file stays in place.
 
 #### Dependencies
 
@@ -75,7 +75,7 @@
 
 #### Compatibility and installation
 
-1. Upgrade CPA first, reconnect and install CPAM v1.29.9-aug.1 or later. Docker images include that panel.
+1. Upgrade CPA to v8.1.38-aug.2 first, reconnect and install CPAM v1.29.9-aug.1 or later. Docker includes that panel.
    Database formats and the update protocol are unchanged.
 2. Finish both upgrades before cleaning up usage, exporting multiple pages or recalculating historical costs.
    Cleanup clients must pass the `preview_id` returned by the preview.
@@ -113,7 +113,7 @@
 9. Codex Persistent 续轮沿用原截止时间，从 WebSocket 改用 HTTP 时释放原连接
 10. 内置 SDK 流式转换器支持省略状态指针，Gemini CLI 可处理分段到达的数据帧和空数组
 11. 保存配置时，即使已替换目标文件也会报告目录同步失败，路由诊断中的额度和重置时间各自保留独立快照
-12. 指定标签安装和自动选版均检查官方面板的最低支持版本，目标版本不兼容时保留已安装的文件
+12. 指定标签安装和自动选版均检查官方面板的最低支持版本，目标版本未通过检查时保留已安装的文件
 
 #### 依赖
 
@@ -122,7 +122,7 @@
 
 #### 兼容性与安装
 
-1. 先升级 CPA，重新连接后安装 CPAM v1.29.9-aug.1 或更高版本，Docker 镜像内置该版面板，数据库格式和更新协议保持不变
+1. 先升级 CPA 至 v8.1.38-aug.2，重新连接后安装 CPAM v1.29.9-aug.1 或更高版本，Docker 镜像内置该版面板，数据库格式和更新协议保持不变
 2. 两端升级完成后再清理用量、跨页导出或重算历史费用，调用清理接口时必须提交预览返回的 `preview_id`
 3. 更换模型、账号或调用方 Key 前，在原会话执行 `/compact` 生成文字摘要，原生记录最长保留 30 天，恢复时需沿用原作用域和 CPA 管理密钥，未配置管理密钥时重启 CPA 会使记录失效
 
