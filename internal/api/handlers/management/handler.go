@@ -204,6 +204,8 @@ type Handler struct {
 	authManager                    *coreauth.Manager
 	usageStats                     *usage.RequestStatistics
 	usagePersister                 *usage.Persister
+	usageExports                   []usageEventExport
+	usagePersistenceExpected       bool
 	usageQueue                     *redisqueue.Queue
 	homeClientProvider             func() *home.Client
 	imageArtifacts                 *artifact.Store
@@ -321,6 +323,7 @@ func NewHandler(cfg *config.Config, configFilePath string, manager *coreauth.Man
 		rateLimitPersistenceRetryDelay: defaultRateLimitPersistenceRetryDelay,
 		authManager:                    manager,
 		usageStats:                     usage.GetRequestStatistics(),
+		usagePersistenceExpected:       expectsUsagePersistence(cfg),
 		tokenStore:                     sdkAuth.GetTokenStore(),
 		envSecret:                      envSecret,
 		internalToken:                  generateInternalToken(),
@@ -796,6 +799,9 @@ func (h *Handler) setConfigLocked(cfg *config.Config) {
 	} else if h.cfg.ManagementSessionTTL() != cfg.ManagementSessionTTL() {
 		// Remove sessions expired under the old policy before applying the new lifetime.
 		h.purgeExpiredManagementSessionsLocked(time.Now())
+	}
+	if h.usagePersister != nil && cfg != nil && (h.cfg == nil || h.cfg.UsageRetention != cfg.UsageRetention) {
+		h.usagePersister.SetRetention(cfg.UsageRetention)
 	}
 	h.cfg = cfg
 	h.replaceAPIKeyAliasesSnapshot(configAPIKeyAliases(cfg))

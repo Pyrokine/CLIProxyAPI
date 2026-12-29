@@ -1,6 +1,7 @@
 package usage
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"slices"
@@ -40,6 +41,18 @@ func (s *RequestStatistics) queryDetails(ctx context.Context, from, to time.Time
 		return nil, err
 	}
 	details := flattenSnapshot(snapshot)
+	if scope := filters.Snapshot; scope != nil {
+		if !scope.started {
+			scope.maxID = snapshot.TotalRequests
+			scope.started = true
+		} else {
+			details = slices.DeleteFunc(
+				details, func(detail FlatDetail) bool {
+					return detail.sequence > scope.maxID
+				},
+			)
+		}
+	}
 	models := strings.Split(filters.Model, ",")
 	for _, detail := range details {
 		if detail.Model == strings.TrimSpace(filters.Model) {
@@ -172,25 +185,14 @@ func (s *RequestStatistics) QueryEventsContext(
 			case "model":
 				comparison = strings.Compare(a.Model, b.Model)
 			case "tokens":
-				comparison = 0
-				if a.Tokens.TotalTokens < b.Tokens.TotalTokens {
-					comparison = -1
-				} else if a.Tokens.TotalTokens > b.Tokens.TotalTokens {
-					comparison = 1
-				}
+				comparison = cmp.Compare(a.Tokens.TotalTokens, b.Tokens.TotalTokens)
 			case "latency_ms":
-				comparison = 0
-				if a.LatencyMs < b.LatencyMs {
-					comparison = -1
-				} else if a.LatencyMs > b.LatencyMs {
-					comparison = 1
-				}
+				comparison = cmp.Compare(a.LatencyMs, b.LatencyMs)
+			case "cost":
+				comparison = cmp.Compare(a.Cost, b.Cost)
 			}
 			if comparison == 0 {
-				comparison = strings.Compare(
-					a.APIKey+"\x00"+a.Model+"\x00"+a.Source+"\x00"+a.RequestID,
-					b.APIKey+"\x00"+b.Model+"\x00"+b.Source+"\x00"+b.RequestID,
-				)
+				comparison = cmp.Compare(a.sequence, b.sequence)
 			}
 			if descending {
 				return comparison > 0

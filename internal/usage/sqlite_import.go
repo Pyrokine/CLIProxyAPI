@@ -469,6 +469,7 @@ func flattenSnapshot(snap StatisticsSnapshot) []FlatDetail {
 				)
 				out = append(
 					out, FlatDetail{
+						sequence:               d.sequence,
 						Timestamp:              d.Timestamp,
 						Model:                  cleanModel,
 						Source:                 normaliseDimName(d.Source, ""),

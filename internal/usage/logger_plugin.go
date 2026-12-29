@@ -536,6 +536,7 @@ func (s *RequestStatistics) updateAPIStats(stats *apiStats, model string, detail
 	detailBytes := estimateRequestDetailBytes(detail)
 	if s.detailsCount < MaxLegacySnapshotEvents &&
 		detailBytes <= MaxLegacySnapshotDetailBytes-s.detailsBytes {
+		detail.sequence = s.totalRequests
 		modelStatsValue.Details = append(modelStatsValue.Details, detail)
 		s.detailsCount++
 		s.detailsBytes += detailBytes

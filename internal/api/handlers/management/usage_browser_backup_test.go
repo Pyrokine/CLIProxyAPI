@@ -159,7 +159,8 @@ func TestUsageTrimPreviewAndCommittedCount(t *testing.T) {
 		t.Fatalf("seed fixture: %+v err=%v", result, err)
 	}
 	p.SetRetention(config.UsageRetention{Days: 1})
-	if predicted := preview(); predicted.Code != http.StatusOK || !strings.Contains(
+	predicted := preview()
+	if predicted.Code != http.StatusOK || !strings.Contains(
 		predicted.Body.String(), `"files_count":1`,
 	) {
 		t.Fatalf("retention preview: %d %s", predicted.Code, predicted.Body.String())
@@ -167,7 +168,14 @@ func TestUsageTrimPreviewAndCommittedCount(t *testing.T) {
 	if count, _, err := p.QueryRequestCountsContext(t.Context()); err != nil || count != 2 {
 		t.Fatalf("preview modified records: count=%d err=%v", count, err)
 	}
-	trim := runConfigListRequest(h.TrimUsageStatistics, http.MethodPost, "/usage-retention/trim", "{}")
+	var plan usage.TrimPreviewResult
+	if err := json.Unmarshal(predicted.Body.Bytes(), &plan); err != nil || plan.PreviewID == "" ||
+		plan.EventCount != 1 {
+		t.Fatalf("missing trim preview: %s %v", predicted.Body, err)
+	}
+	trim := runConfigListRequest(
+		h.TrimUsageStatistics, http.MethodPost, "/usage-retention/trim", `{"preview_id":"`+plan.PreviewID+`"}`,
+	)
 	if trim.Code != http.StatusOK || !strings.Contains(trim.Body.String(), `"deleted":1`) {
 		t.Fatalf("trim result: %d %s", trim.Code, trim.Body.String())
 	}

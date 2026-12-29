@@ -1694,6 +1694,15 @@ func (s *sqliteStore) queryTimeSeriesByAuthIndex(
 	return rows.Err()
 }
 
+// EventSnapshot freezes the insert boundary without retaining a database transaction between pages.
+type EventSnapshot struct {
+	started  bool
+	maxID    int64
+	revision uint64
+}
+
+var ErrEventSnapshotChanged = errors.New("usage events changed; export again")
+
 // queryEventDetails serves /usage/events. Pagination is SQL-native (LIMIT/OFFSET) so
 // large windows don't pull every row into memory the way DetailStore.QueryRange
 // did — that "read everything then slice" pattern was the OOM accomplice in
@@ -1772,6 +1781,12 @@ func (s *sqliteStore) queryEventsPage(
 		}
 	}()
 
+	if scope := filters.Snapshot; scope != nil && !scope.started {
+		if err := tx.QueryRowContext(ctx, "SELECT COALESCE(MAX(id), 0) FROM events").Scan(&scope.maxID); err != nil {
+			return nil, 0, fmt.Errorf("usage: read export boundary: %w", err)
+		}
+		scope.started = true
+	}
 	queryPage := s.queryEvents
 	if compact {
 		queryPage = s.queryCompactEvents
@@ -1896,6 +1911,10 @@ func prepareEventsPageQuery(
 	if filters.RequestID != "" {
 		filterSQL += " AND events.request_id = ?"
 		filterArgs = append(filterArgs, filters.RequestID)
+	}
+	if scope := filters.Snapshot; scope != nil {
+		filterSQL += " AND events.id <= ?"
+		filterArgs = append(filterArgs, scope.maxID)
 	}
 
 	searchSQL := ""

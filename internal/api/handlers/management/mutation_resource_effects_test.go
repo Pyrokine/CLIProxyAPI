@@ -194,12 +194,19 @@ func TestMutationUsageEffectsRequireCommittedChangesAndQueueOnlyRepricing(t *tes
 		time.Sleep(time.Millisecond)
 	}
 	persister.SetRetention(config.UsageRetention{Days: 1})
-	callResourceMutation(t, engine, http.MethodPost, "/usage/trim", "", 200, "succeeded", "usage.deleted")
+	trimBody := func() string {
+		preview, err := persister.TrimPreview(t.Context())
+		if err != nil || preview.PreviewID == "" {
+			t.Fatalf("trim preview: %+v %v", preview, err)
+		}
+		return fmt.Sprintf(`{"preview_id":%q}`, preview.PreviewID)
+	}
+	callResourceMutation(t, engine, http.MethodPost, "/usage/trim", trimBody(), 200, "succeeded", "usage.deleted")
 	requests, _, err := persister.QueryRequestCountsContext(context.Background())
 	if err != nil || requests != 0 {
 		t.Fatalf("trim committed requests=%d err=%v", requests, err)
 	}
-	callResourceMutation(t, engine, http.MethodPost, "/usage/trim", "", 200, "uncertain")
+	callResourceMutation(t, engine, http.MethodPost, "/usage/trim", trimBody(), 200, "uncertain")
 	callResourceMutation(t, engine, http.MethodPost, "/usage/import", `{"invalid":`, 400, "rejected")
 }
 

@@ -187,6 +187,7 @@ type Thinking struct {
 // APIKeys carries repeated api_key query parameters so values containing commas
 // remain unambiguous; APIKey retains compatibility with older callers.
 type EventFilters struct {
+	Snapshot         *EventSnapshot `json:"-"`
 	Model            string
 	Source           string
 	APIKey           string

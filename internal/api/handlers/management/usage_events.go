@@ -1,6 +1,8 @@
 package management
 
 import (
+	"crypto/rand"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -92,7 +94,41 @@ func appliedUsageRequestedSpeeds(speeds []string) usageRequestedSpeedFilterRespo
 	return usageRequestedSpeedFilterResponse{RequestedSpeedFilters: speeds}
 }
 
+// Keep only the query fingerprint and insert boundary, never the events or backup password.
+type usageEventExport struct {
+	id      string
+	started time.Time
+	query   [sha256.Size]byte
+	scope   usage.EventSnapshot
+	total   int
+}
+
+func (h *Handler) findUsageEventExport(id string) (usageEventExport, bool) {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	for _, item := range h.usageExports {
+		if item.id == id && time.Since(item.started) < 30*time.Minute {
+			return item, true
+		}
+	}
+	return usageEventExport{}, false
+}
+
+func (h *Handler) rememberUsageEventExport(item usageEventExport) string {
+	const maxExports = 32
+	item.id = rand.Text()
+	h.mu.Lock()
+	h.usageExports = append([]usageEventExport{item}, h.usageExports[:min(len(h.usageExports), maxExports-1)]...)
+	h.mu.Unlock()
+	return item.id
+}
+
+func usageEventExportConflict(c *gin.Context) {
+	c.JSON(http.StatusConflict, gin.H{"error": "usage_export_snapshot_changed"})
+}
+
 type eventsPagination struct {
+	ExportSnapshot  string `json:"export_snapshot,omitempty"`
 	Total           int    `json:"total"`
 	Page            int    `json:"page"`
 	PageSize        int    `json:"page_size"`
@@ -219,7 +255,22 @@ func (h *Handler) GetUsageEvents(c *gin.Context) {
 		return
 	}
 
+	page := max(intParam(c, "page", 1), 1)
 	now := time.Now().UTC()
+	snapshot := usageEventExport{started: now}
+	if ids := c.QueryArray("export_snapshot"); len(ids) > 0 {
+		if !export || len(ids) != 1 {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid usage export snapshot"})
+			return
+		}
+		var found bool
+		snapshot, found = h.findUsageEventExport(ids[0])
+		if !found {
+			usageEventExportConflict(c)
+			return
+		}
+		now = snapshot.started
+	}
 	from, errFrom := parseTimeParam(c.Query("from"), now.Truncate(24*time.Hour))
 	to, errTo := parseTimeParam(c.Query("to"), now)
 	if errFrom != nil || errTo != nil {
@@ -230,7 +281,6 @@ func (h *Handler) GetUsageEvents(c *gin.Context) {
 		from, to = to, from
 	}
 
-	page := max(intParam(c, "page", 1), 1)
 	pageSize := intParam(c, "page_size", defaultEventsPageSize)
 	if pageSize < 1 {
 		pageSize = defaultEventsPageSize
@@ -264,6 +314,24 @@ func (h *Handler) GetUsageEvents(c *gin.Context) {
 		RequestID:        c.Query("request_id"),
 	}
 
+	if export {
+		query, err := json.Marshal(
+			[]any{
+				from.UTC(), to.UTC(), filters, pageSize, sortField, sortOrder, h.usagePersister != nil,
+			},
+		)
+		if err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid usage export parameters"})
+			return
+		}
+		fingerprint := sha256.Sum256(query)
+		if snapshot.id != "" && snapshot.query != fingerprint {
+			usageEventExportConflict(c)
+			return
+		}
+		snapshot.query = fingerprint
+		filters.Snapshot = &snapshot.scope
+	}
 	queryEvents := h.usageStats.QueryEventsContext
 	if h.usagePersister != nil {
 		queryEvents = h.usagePersister.QueryEventsContext
@@ -283,6 +351,10 @@ func (h *Handler) GetUsageEvents(c *gin.Context) {
 	)
 	if err != nil {
 		switch {
+		case errors.Is(err, usage.ErrEventSnapshotChanged),
+			snapshot.id != "" && errors.Is(err, usage.ErrSummaryPrecisionUnavailable):
+			usageEventExportConflict(c)
+			return
 		case errors.Is(err, usage.ErrSummaryPrecisionUnavailable):
 			c.JSON(
 				http.StatusConflict, gin.H{
@@ -344,10 +416,19 @@ func (h *Handler) GetUsageEvents(c *gin.Context) {
 	}
 
 	if export {
+		if snapshot.id != "" && total != snapshot.total {
+			usageEventExportConflict(c)
+			return
+		}
 		if err := usage.PrepareUsageEventExport(events, secret); err != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to seal usage event export"})
 			return
 		}
+		if snapshot.id == "" && total > pageSize {
+			snapshot.total = total
+			snapshot.id = h.rememberUsageEventExport(snapshot)
+		}
+		pagination.ExportSnapshot = snapshot.id
 	}
 	c.JSON(
 		http.StatusOK, eventsResponse{

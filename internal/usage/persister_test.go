@@ -9,6 +9,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -484,6 +485,27 @@ func TestComputeCostHonorsCanonicalAccountingQuality(t *testing.T) {
 	}
 }
 
+func querySinglePricedEvent(t *testing.T, store *sqliteStore, timestamp time.Time) FlatDetail {
+	t.Helper()
+	events, total, err := store.queryEventDetails(
+		context.Background(),
+		timestamp.Add(-time.Second),
+		timestamp.Add(time.Second),
+		EventFilters{},
+		1,
+		10,
+		"timestamp",
+		false,
+	)
+	if err != nil {
+		t.Fatalf("QueryEvents: %v", err)
+	}
+	if total != 1 || len(events) != 1 {
+		t.Fatalf("event count = %d/%d, want 1/1", total, len(events))
+	}
+	return events[0]
+}
+
 func TestDetailedPricingPersistsCanonicalCostAndCacheBuckets(t *testing.T) {
 	store := openTestStore(t)
 	cacheRead := 0.5
@@ -520,29 +542,13 @@ func TestDetailedPricingPersistsCanonicalCostAndCacheBuckets(t *testing.T) {
 		t.Fatalf("persist detailed price event: %v", err)
 	}
 
-	events, total, err := store.queryEventDetails(
-		context.Background(),
-		detail.Timestamp.Add(-time.Second),
-		detail.Timestamp.Add(time.Second),
-		EventFilters{},
-		1,
-		10,
-		"timestamp",
-		false,
-	)
-	if err != nil {
-		t.Fatalf("QueryEvents: %v", err)
-	}
-	if total != 1 || len(events) != 1 {
-		t.Fatalf("event count = %d/%d, want 1/1", total, len(events))
-	}
-	got := events[0]
+	got := querySinglePricedEvent(t, store, detail.Timestamp)
 	if got.Tokens.CacheReadTokens != 8 || got.Tokens.CacheWriteTokens != 2 ||
 		got.Cost != 0.0048 || got.CostStatus != costStatusComplete || got.CostReason != "" {
 		t.Fatalf("queried event = %+v", got)
 	}
 	var cacheReadTokens, cacheWriteTokens, costMicro int64
-	if err = store.db.QueryRow(
+	if err := store.db.QueryRow(
 		`
 		SELECT cache_read_tokens, cache_write_tokens, cost_micro
 		  FROM hour_bucket`,
@@ -586,23 +592,8 @@ func TestDetailedPricingPersistsReferenceCostWithoutCanonicalMetadata(t *testing
 		t.Fatalf("persist reference price event: %v", err)
 	}
 
-	events, total, err := store.queryEventDetails(
-		context.Background(),
-		detail.Timestamp.Add(-time.Second),
-		detail.Timestamp.Add(time.Second),
-		EventFilters{},
-		1,
-		10,
-		"timestamp",
-		false,
-	)
-	if err != nil {
-		t.Fatalf("QueryEvents: %v", err)
-	}
-	if total != 1 || len(events) != 1 {
-		t.Fatalf("event count = %d/%d, want 1/1", total, len(events))
-	}
-	if got := events[0]; got.Cost != 0.0047 || got.CostStatus != costStatusPartial ||
+	got := querySinglePricedEvent(t, store, detail.Timestamp)
+	if got.Cost != 0.0047 || got.CostStatus != costStatusPartial ||
 		got.CostReason !=
 			("legacy cache overlap is ambiguous; applied subset assumption; "+
 				"cache-write reference price uses prompt "+
@@ -610,7 +601,7 @@ func TestDetailedPricingPersistsReferenceCostWithoutCanonicalMetadata(t *testing
 		t.Fatalf("queried event = %+v", got)
 	}
 	var costMicro int64
-	if err = store.db.QueryRow("SELECT cost_micro FROM hour_bucket").Scan(&costMicro); err != nil {
+	if err := store.db.QueryRow("SELECT cost_micro FROM hour_bucket").Scan(&costMicro); err != nil {
 		t.Fatalf("query hour bucket: %v", err)
 	}
 	if costMicro != 4_700 {
@@ -786,13 +777,8 @@ func TestPersisterImportUsesOnePriceSnapshotPerOperation(t *testing.T) {
 		t.Fatalf("iterate imported costs: %v", err)
 	}
 	want := []int64{1, 1, 2, 2}
-	if len(costs) != len(want) {
+	if !slices.Equal(costs, want) {
 		t.Fatalf("imported costs = %v, want %v", costs, want)
-	}
-	for index := range want {
-		if costs[index] != want[index] {
-			t.Fatalf("imported costs = %v, want %v", costs, want)
-		}
 	}
 }
 
@@ -1919,6 +1905,20 @@ func TestRecalculateCostsDayOverflowPreservesExistingBuckets(t *testing.T) {
 	}
 }
 
+func insertTrimTestEvents(t *testing.T, ctx context.Context, store *sqliteStore, tx *sql.Tx, base time.Time) {
+	t.Helper()
+	for index, minute := range []int{10, 40} {
+		detail := FlatDetail{
+			Timestamp: base.Add(time.Duration(minute) * time.Minute),
+			Model:     "m",
+			Tokens:    tokenStats{TotalTokens: int64(index + 1)},
+		}
+		if _, err := persistEvent(ctx, tx, store, &detail, nil); err != nil {
+			t.Fatalf("persist[%d]: %v", index, err)
+		}
+	}
+}
+
 func TestTrimBeforeUsesExactCutoffAndRebuildsBuckets(t *testing.T) {
 	store := openTestStore(t)
 	ctx := context.Background()
@@ -1927,17 +1927,8 @@ func TestTrimBeforeUsesExactCutoffAndRebuildsBuckets(t *testing.T) {
 	if err != nil {
 		t.Fatalf("begin: %v", err)
 	}
-	for index, minute := range []int{10, 40} {
-		detail := FlatDetail{
-			Timestamp: base.Add(time.Duration(minute) * time.Minute),
-			Model:     "m",
-			Tokens:    tokenStats{TotalTokens: int64(index + 1)},
-		}
-		if _, err := persistEvent(ctx, tx, store, &detail, nil); err != nil {
-			_ = tx.Rollback()
-			t.Fatalf("persist[%d]: %v", index, err)
-		}
-	}
+	defer rollbackTestTx(t, tx)
+	insertTrimTestEvents(t, ctx, store, tx, base)
 	if err := tx.Commit(); err != nil {
 		t.Fatalf("commit: %v", err)
 	}
@@ -2040,19 +2031,9 @@ func TestTrimBeforeRollbackPreservesEventsAndBuckets(t *testing.T) {
 	if err != nil {
 		t.Fatalf("begin: %v", err)
 	}
-	for index, minute := range []int{10, 40} {
-		detail := FlatDetail{
-			Timestamp: base.Add(time.Duration(minute) * time.Minute),
-			Model:     "m",
-			Tokens:    tokenStats{TotalTokens: int64(index + 1)},
-		}
-		if _, err := persistEvent(ctx, tx, store, &detail, nil); err != nil {
-			_ = tx.Rollback()
-			t.Fatalf("persist[%d]: %v", index, err)
-		}
-	}
+	defer rollbackTestTx(t, tx)
+	insertTrimTestEvents(t, ctx, store, tx, base)
 	if err := rebuildUsageBucketsTx(ctx, tx); err != nil {
-		_ = tx.Rollback()
 		t.Fatalf("seed buckets: %v", err)
 	}
 	if err := tx.Commit(); err != nil {
@@ -2153,6 +2134,22 @@ func TestTrimBeforeWaitsForPricingMaintenanceGate(t *testing.T) {
 	}
 }
 
+func migrateAcrossTestDevices(t *testing.T, configPath, oldBaseDir, newBaseDir string) {
+	t.Helper()
+	previousRename := renameUsageDataDir
+	renameUsageDataDir = func(oldPath, newPath string) error {
+		if oldPath == oldBaseDir && newPath == newBaseDir {
+			return &os.LinkError{Op: "rename", Old: oldPath, New: newPath, Err: syscall.EXDEV}
+		}
+		return os.Rename(oldPath, newPath)
+	}
+	t.Cleanup(func() { renameUsageDataDir = previousRename })
+
+	if errMigrate := MigrateDataDirIfNeeded(configPath, newBaseDir); errMigrate != nil {
+		t.Fatalf("MigrateDataDirIfNeeded() error = %v", errMigrate)
+	}
+}
+
 func TestMigrateDataDirCrossDevicePublishesCompleteDirectory(t *testing.T) {
 	t.Setenv("WRITABLE_PATH", "")
 	root := t.TempDir()
@@ -2171,18 +2168,7 @@ func TestMigrateDataDirCrossDevicePublishesCompleteDirectory(t *testing.T) {
 		t.Fatal(errWrite)
 	}
 
-	previousRename := renameUsageDataDir
-	renameUsageDataDir = func(oldPath, newPath string) error {
-		if oldPath == oldBaseDir && newPath == newBaseDir {
-			return &os.LinkError{Op: "rename", Old: oldPath, New: newPath, Err: syscall.EXDEV}
-		}
-		return os.Rename(oldPath, newPath)
-	}
-	t.Cleanup(func() { renameUsageDataDir = previousRename })
-
-	if errMigrate := MigrateDataDirIfNeeded(configPath, newBaseDir); errMigrate != nil {
-		t.Fatalf("MigrateDataDirIfNeeded() error = %v", errMigrate)
-	}
+	migrateAcrossTestDevices(t, configPath, oldBaseDir, newBaseDir)
 	for path, want := range map[string]string{
 		filepath.Join(newBaseDir, "events.db"):          "database",
 		filepath.Join(newBaseDir, "detail", "day.json"): "detail",
@@ -2229,18 +2215,7 @@ func TestMigrateDataDirRecoversCompletedStagingDirectory(t *testing.T) {
 		t.Fatal(errMarker)
 	}
 
-	previousRename := renameUsageDataDir
-	renameUsageDataDir = func(oldPath, newPath string) error {
-		if oldPath == oldBaseDir && newPath == newBaseDir {
-			return &os.LinkError{Op: "rename", Old: oldPath, New: newPath, Err: syscall.EXDEV}
-		}
-		return os.Rename(oldPath, newPath)
-	}
-	t.Cleanup(func() { renameUsageDataDir = previousRename })
-
-	if errMigrate := MigrateDataDirIfNeeded(configPath, newBaseDir); errMigrate != nil {
-		t.Fatalf("MigrateDataDirIfNeeded() error = %v", errMigrate)
-	}
+	migrateAcrossTestDevices(t, configPath, oldBaseDir, newBaseDir)
 	raw, errRead := os.ReadFile(filepath.Join(newBaseDir, "events.db"))
 	if errRead != nil || string(raw) != "staged" {
 		t.Fatalf("recovered events.db = %q, error=%v", raw, errRead)

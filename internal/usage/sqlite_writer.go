@@ -50,6 +50,9 @@ type sqliteWriter struct {
 	eventAccepted     atomic.Uint64
 	eventCommitted    atomic.Uint64
 	eventRejected     atomic.Uint64
+	submitRefused     atomic.Uint64
+	lastWriteFailure  atomic.Int64
+	lastWriteSuccess  atomic.Int64
 	artifactAccepted  atomic.Uint64
 	artifactCommitted atomic.Uint64
 	artifactRejected  atomic.Uint64
@@ -359,6 +362,11 @@ func (w *sqliteWriter) loop(ctx context.Context) {
 		attempted := len(eventBatch)
 		result := w.flushEventBatchWithPricing(eventBatch, timeout, pricing)
 		releasePriceSnapshot()
+		if result.err != nil {
+			w.lastWriteFailure.Store(time.Now().UnixNano())
+		} else if result.committed > 0 {
+			w.lastWriteSuccess.Store(time.Now().UnixNano())
+		}
 		if result.committed > 0 {
 			w.eventCommitted.Add(uint64(result.committed))
 		}

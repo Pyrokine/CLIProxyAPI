@@ -3,6 +3,7 @@ package usage
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -86,12 +87,15 @@ type Persister struct {
 	maintenanceCancel context.CancelFunc
 	maintenance       chan struct{}
 
-	pricesFn      PriceFunc
-	priceProvider PriceProvider
-	baseDir       string
-	retention     config.UsageRetention
-	dbSizeCapped  atomic.Bool
-	stopRequested atomic.Bool
+	pricesFn       PriceFunc
+	priceProvider  PriceProvider
+	baseDir        string
+	retention      config.UsageRetention
+	trimPlans      []trimPlan
+	trimRevision   uint64
+	exportRevision atomic.Uint64
+	dbSizeCapped   atomic.Bool
+	stopRequested  atomic.Bool
 
 	costRecalcRunning atomic.Bool
 	costRecalcPending bool
@@ -625,14 +629,37 @@ func (p *Persister) acquireMaintenance(ctx context.Context) (func(), error) {
 	}
 }
 
+type WriteHealth struct {
+	Rejected    uint64 `json:"rejected_events"`
+	Pending     uint64 `json:"pending_events"`
+	LastFailure string `json:"last_write_failure,omitempty"`
+	Failed      bool   `json:"write_failed"`
+}
+
+// WriteHealth reports process-local delivery outcomes without exposing database errors or request data.
+func (p *Persister) WriteHealth() WriteHealth {
+	p.mu.RLock()
+	w := p.writer
+	p.mu.RUnlock()
+	if w == nil {
+		return WriteHealth{Failed: true}
+	}
+	stats := w.stats()
+	result := WriteHealth{Rejected: w.submitRefused.Load() + stats.EventRejected}
+	if settled := stats.EventCommitted + stats.EventRejected; stats.EventAccepted > settled {
+		result.Pending = stats.EventAccepted - settled
+	}
+	if ns := w.lastWriteFailure.Load(); ns != 0 {
+		result.LastFailure = time.Unix(0, ns).UTC().Format(time.RFC3339Nano)
+		result.Failed = ns >= w.lastWriteSuccess.Load()
+	}
+	return result
+}
+
 // Record submits a usage record and applies writer backpressure until it is
 // accepted or the persister stops.
 func (p *Persister) Record(detail FlatDetail) bool {
 	if p == nil {
-		return false
-	}
-	if p.dbSizeCapReached() {
-		log.Warn("usage: SQLite DB size cap reached, live usage record was not accepted")
 		return false
 	}
 	p.mu.RLock()
@@ -642,7 +669,14 @@ func (p *Persister) Record(detail FlatDetail) bool {
 		log.Warn("usage: writer unavailable, live usage record was not accepted")
 		return false
 	}
-	return w.submit(detail)
+	if p.dbSizeCapReached() {
+		log.Warn("usage: SQLite DB size cap reached, live usage record was not accepted")
+	} else if w.submit(detail) {
+		return true
+	}
+	w.submitRefused.Add(1)
+	w.lastWriteFailure.Store(time.Now().UnixNano())
+	return false
 }
 
 // SubmitRequestLogArtifact implements logging.RequestLogArtifactSink.
@@ -849,7 +883,25 @@ func (p *Persister) queryEventsContext(
 	if compact {
 		return s.queryCompactEventDetails(ctx, from, to, filters, page, pageSize, sortField, sortDesc)
 	}
-	return s.queryEventDetails(ctx, from, to, filters, page, pageSize, sortField, sortDesc)
+	if snapshot := filters.Snapshot; snapshot != nil {
+		if !snapshot.started {
+			snapshot.revision = p.exportRevision.Load()
+		}
+		if p.costRecalcRunning.Load() || snapshot.revision != p.exportRevision.Load() {
+			return nil, 0, ErrEventSnapshotChanged
+		}
+	}
+	events, total, err := s.queryEventDetails(ctx, from, to, filters, page, pageSize, sortField, sortDesc)
+	if snapshot := filters.Snapshot; snapshot != nil && err == nil {
+		// A trim can commit or repricing can start while the page is being read.
+		p.mu.RLock()
+		changed := p.costRecalcRunning.Load() || snapshot.revision != p.exportRevision.Load()
+		p.mu.RUnlock()
+		if changed {
+			return nil, 0, ErrEventSnapshotChanged
+		}
+	}
+	return events, total, err
 }
 
 // QueryBackupEventsContext reads a complete, transactionally consistent event
@@ -896,28 +948,24 @@ func (p *Persister) checkpointContext(parent context.Context, mode string) error
 //
 //goland:noinspection GoUnnecessarilyExportedIdentifiers
 func (p *Persister) Trim() error {
-	_, err := p.TrimWithCount()
-	return err
-}
-
-// TrimWithCount returns the number of expired events removed by a committed transaction.
-func (p *Persister) TrimWithCount() (int64, error) {
 	if p == nil {
-		return 0, errors.New("usage: nil persister")
+		return errors.New("usage: nil persister")
 	}
 	p.mu.RLock()
-	retention := p.retention
+	days, revision := p.retention.Days, p.trimRevision
 	p.mu.RUnlock()
-	if retention.Days <= 0 {
-		return 0, nil
+	if days <= 0 {
+		return nil
 	}
-	cutoff := retentionCutoff(time.Now(), retention.Days)
-	deleted, err := p.trimBeforeCount(cutoff)
+	_, err := p.trimBeforeCount(
+		context.Background(), trimPlan{
+			cutoff: retentionCutoff(time.Now(), days), revision: revision,
+		},
+	)
 	if err != nil {
 		log.Warnf("usage: trim: %v", err)
-		return 0, err
 	}
-	return deleted, nil
+	return err
 }
 
 func retentionCutoff(now time.Time, days int) time.Time {
@@ -930,21 +978,46 @@ func retentionCutoff(now time.Time, days int) time.Time {
 	return time.Unix(0, int64(uint64(now.UnixNano())-uint64(days)*dayNs)).UTC()
 }
 
+type trimPlan struct {
+	id              string
+	cutoff, expires time.Time
+	maxID, count    int64
+	revision        uint64
+}
+
+var ErrTrimPreviewChanged = errors.New("usage trim preview expired or changed; preview again")
+
+func (p *Persister) TrimPreviewed(ctx context.Context, id string) (int64, error) {
+	p.mu.RLock()
+	var plan trimPlan
+	for _, candidate := range p.trimPlans {
+		if candidate.id == id {
+			plan = candidate
+			break
+		}
+	}
+	p.mu.RUnlock()
+	if plan.id == "" {
+		return 0, ErrTrimPreviewChanged
+	}
+	return p.trimBeforeCount(ctx, plan)
+}
+
 func (p *Persister) trimBefore(cutoff time.Time) error {
-	_, err := p.trimBeforeCount(cutoff)
+	p.mu.RLock()
+	revision := p.trimRevision
+	p.mu.RUnlock()
+	_, err := p.trimBeforeCount(context.Background(), trimPlan{cutoff: cutoff, revision: revision})
 	return err
 }
 
-func (p *Persister) trimBeforeCount(cutoff time.Time) (int64, error) {
-	if p == nil {
-		return 0, errors.New("usage: nil persister")
-	}
-	cutoffNs, err := unixNanoUTC(cutoff)
+func (p *Persister) trimBeforeCount(parent context.Context, plan trimPlan) (int64, error) {
+	cutoffNs, err := unixNanoUTC(plan.cutoff)
 	if err != nil {
 		return 0, fmt.Errorf("invalid trim cutoff: %w", err)
 	}
 
-	ctx, cancel := p.maintenanceContext(context.Background(), 60*time.Second)
+	ctx, cancel := p.maintenanceContext(parent, 60*time.Second)
 	defer cancel()
 	unlockMaintenance, errLock := p.acquireMaintenance(ctx)
 	if errLock != nil {
@@ -956,24 +1029,27 @@ func (p *Persister) trimBeforeCount(cutoff time.Time) (int64, error) {
 	defer p.pricingMu.Unlock()
 
 	p.mu.RLock()
-	s := p.store
+	s, revision := p.store, p.trimRevision
 	p.mu.RUnlock()
 	if s == nil || s.db == nil {
 		return 0, errors.New("usage: store not initialized")
+	}
+	if revision != plan.revision || plan.id != "" && !time.Now().Before(plan.expires) {
+		return 0, ErrTrimPreviewChanged
 	}
 
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return 0, fmt.Errorf("begin trim tx: %w", err)
 	}
-	committed := false
-	defer func() {
-		if !committed {
-			_ = tx.Rollback()
-		}
-	}()
+	defer func() { _ = tx.Rollback() }()
 
-	deleteResult, err := tx.ExecContext(ctx, "DELETE FROM events WHERE ts_ns < ?", cutoffNs)
+	query, args := "DELETE FROM events WHERE ts_ns < ?", []any{cutoffNs}
+	if plan.id != "" {
+		query += " AND id <= ?"
+		args = append(args, plan.maxID)
+	}
+	deleteResult, err := tx.ExecContext(ctx, query, args...)
 	if err != nil {
 		return 0, fmt.Errorf("delete expired events: %w", err)
 	}
@@ -981,20 +1057,28 @@ func (p *Persister) trimBeforeCount(cutoff time.Time) (int64, error) {
 	if err != nil {
 		return 0, fmt.Errorf("count expired events: %w", err)
 	}
-	if deleted == 0 {
-		if err := tx.Commit(); err != nil {
-			return 0, fmt.Errorf("commit empty trim tx: %w", err)
-		}
-		committed = true
-		return 0, nil
+	if plan.id != "" && deleted != plan.count {
+		return 0, ErrTrimPreviewChanged
 	}
-	if err := rebuildUsageBucketsTx(ctx, tx); err != nil {
-		return 0, err
+	if deleted > 0 {
+		if err := rebuildUsageBucketsTx(ctx, tx); err != nil {
+			return 0, err
+		}
+	}
+	// Serialize only the commit with policy changes, not the aggregate rebuild.
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.trimRevision != plan.revision {
+		return 0, ErrTrimPreviewChanged
 	}
 	if err := tx.Commit(); err != nil {
 		return 0, fmt.Errorf("commit trim tx: %w", err)
 	}
-	committed = true
+	if deleted > 0 {
+		p.trimPlans = nil
+		p.trimRevision++
+		p.exportRevision.Add(1)
+	}
 	return deleted, nil
 }
 
@@ -1003,6 +1087,10 @@ func (p *Persister) trimBeforeCount(cutoff time.Time) (int64, error) {
 //
 //goland:noinspection GoUnnecessarilyExportedIdentifiers
 type TrimPreviewResult struct {
+	PreviewID      string             `json:"preview_id,omitempty"`
+	Cutoff         string             `json:"cutoff,omitempty"`
+	Days           int                `json:"days"`
+	EventCount     int64              `json:"event_count"`
 	FilesCount     int                `json:"files_count"`
 	TotalSizeBytes int64              `json:"total_size_bytes"`
 	DateRange      *trimDateRange     `json:"date_range,omitempty"`
@@ -1031,25 +1119,25 @@ func (p *Persister) TrimPreview(ctx context.Context) (TrimPreviewResult, error) 
 		return TrimPreviewResult{}, ErrTrimPreviewUnavailable
 	}
 	p.mu.RLock()
-	s := p.store
-	retention := p.retention
+	s, days, revision := p.store, p.retention.Days, p.trimRevision
 	p.mu.RUnlock()
-	if retention.Days <= 0 {
-		return TrimPreviewResult{}, nil
+	if days <= 0 {
+		return TrimPreviewResult{Days: days}, nil
 	}
 	if s == nil || s.db == nil {
 		return TrimPreviewResult{}, ErrTrimPreviewUnavailable
 	}
-	cutoff := retentionCutoff(time.Now(), retention.Days).UnixNano()
+	plan := trimPlan{cutoff: retentionCutoff(time.Now(), days), revision: revision}
 
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 
+	// The counts and high-water mark must use the same SQLite read snapshot.
 	rows, err := s.db.QueryContext(
 		ctx,
-		"SELECT strftime('%Y-%m-%d', ts_ns / 1000000000, 'unixepoch') AS day, COUNT(*) "+
-			"FROM events WHERE ts_ns < ? GROUP BY day ORDER BY day",
-		cutoff,
+		"SELECT strftime('%Y-%m-%d', ts_ns / 1000000000 - (ts_ns % 1000000000 < 0), 'unixepoch') AS day, "+
+			"COUNT(*), MAX(id) FROM events WHERE ts_ns < ? GROUP BY day ORDER BY day",
+		plan.cutoff.UnixNano(),
 	)
 	if err != nil {
 		return TrimPreviewResult{}, fmt.Errorf("query trim preview: %w", err)
@@ -1057,25 +1145,36 @@ func (p *Persister) TrimPreview(ctx context.Context) (TrimPreviewResult, error) 
 	defer func() { _ = rows.Close() }()
 
 	var details []cleanPreviewFile
-	var total int64
 	for rows.Next() {
 		var day string
-		var count int64
-		if err := rows.Scan(&day, &count); err != nil {
+		var count, maxID int64
+		if err := rows.Scan(&day, &count, &maxID); err != nil {
 			return TrimPreviewResult{}, fmt.Errorf("scan trim preview: %w", err)
 		}
 		// 256 bytes/row is a back-of-envelope estimate for the dashboard.
-		size := count * 256
-		details = append(details, cleanPreviewFile{Date: day, SizeBytes: size})
-		total += size
+		details = append(details, cleanPreviewFile{Date: day, SizeBytes: count * 256})
+		plan.count += count
+		plan.maxID = max(plan.maxID, maxID)
 	}
 	if err := rows.Err(); err != nil {
 		return TrimPreviewResult{}, fmt.Errorf("read trim preview rows: %w", err)
 	}
 
+	plan.id, plan.expires = rand.Text(), time.Now().Add(15*time.Minute)
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if plan.revision != p.trimRevision {
+		return TrimPreviewResult{}, ErrTrimPreviewChanged
+	}
+	const maxPreviews = 32
+	p.trimPlans = append([]trimPlan{plan}, p.trimPlans[:min(len(p.trimPlans), maxPreviews-1)]...)
 	result := TrimPreviewResult{
+		PreviewID:      plan.id,
+		Cutoff:         plan.cutoff.Format(time.RFC3339Nano),
+		Days:           days,
+		EventCount:     plan.count,
 		FilesCount:     len(details),
-		TotalSizeBytes: total,
+		TotalSizeBytes: plan.count * 256,
 		Details:        details,
 	}
 	if len(details) > 0 {
@@ -1102,8 +1201,18 @@ func (p *Persister) SetRetention(r config.UsageRetention) {
 	if p == nil {
 		return
 	}
+	if r.Days == 0 {
+		r.Days = defaultRetentionDays
+	}
+	if r.WarningThresholdPct == 0 {
+		r.WarningThresholdPct = 80
+	}
 	p.mu.Lock()
-	p.retention = r
+	if p.retention != r {
+		p.trimPlans = nil
+		p.trimRevision++
+		p.retention = r
+	}
 	store := p.store
 	p.mu.Unlock()
 	if store != nil {
@@ -1727,6 +1836,7 @@ func (p *Persister) beginCostRecalculation(queueIfRunning bool) bool {
 		return false
 	}
 	p.costRecalcRunning.Store(true)
+	p.exportRevision.Add(1)
 	p.costRecalcPending = false
 	p.costRecalcStatus = CostRecalculationStatus{Status: "running", Running: true}
 	return true

@@ -52,31 +52,9 @@ func (h *Handler) GetUsagePerformance(c *gin.Context) {
 		return
 	}
 
-	apiKeyIdentity := strings.TrimSpace(c.Query("api_key_identity"))
-	if apiKeyIdentity != "" && apiKeyIdentity != "canonical" {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid api_key_identity parameter"})
+	filters, ok := h.usageEventFilters(c)
+	if !ok {
 		return
-	}
-	canonicalAPIKeys := apiKeyIdentity == "canonical"
-
-	speeds, errSpeed := usage.ParseRequestSpeedFilters(c.QueryArray("speed"))
-	if errSpeed != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid speed parameter"})
-		return
-	}
-
-	apiKeyFilter, apiKeyFilters := newUsageAPIKeyPresenter(h.configSnapshot()).expandFilters(
-		c.Query("api_key"),
-		c.QueryArray("api_key"),
-		canonicalAPIKeys,
-	)
-	filters := usage.EventFilters{
-		Model:            c.Query("model"),
-		Source:           c.Query("credential"),
-		APIKey:           apiKeyFilter,
-		APIKeys:          apiKeyFilters,
-		CanonicalAPIKeys: canonicalAPIKeys,
-		Speeds:           speeds,
 	}
 
 	period := usage.PerformancePeriod{
@@ -91,7 +69,7 @@ func (h *Handler) GetUsagePerformance(c *gin.Context) {
 		}
 		c.JSON(
 			http.StatusOK, performanceResponse{
-				PerformanceResult: result, usageSpeedFilterResponse: appliedUsageSpeeds(speeds),
+				PerformanceResult: result, usageSpeedFilterResponse: appliedUsageSpeeds(filters.Speeds),
 			},
 		)
 		return
@@ -111,7 +89,7 @@ func (h *Handler) GetUsagePerformance(c *gin.Context) {
 	c.JSON(
 		http.StatusOK, performanceResponse{
 			PerformanceResult:        result,
-			usageSpeedFilterResponse: appliedUsageSpeeds(speeds),
+			usageSpeedFilterResponse: appliedUsageSpeeds(filters.Speeds),
 		},
 	)
 }

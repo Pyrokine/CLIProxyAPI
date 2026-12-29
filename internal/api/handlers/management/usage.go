@@ -155,6 +155,34 @@ func (h *Handler) getUsageStatistics(c *gin.Context, maxEvents int64) {
 	)
 }
 
+func (h *Handler) usageEventFilters(c *gin.Context) (usage.EventFilters, bool) {
+	apiKeyIdentity := strings.TrimSpace(c.Query("api_key_identity"))
+	if apiKeyIdentity != "" && apiKeyIdentity != "canonical" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid api_key_identity parameter"})
+		return usage.EventFilters{}, false
+	}
+	canonicalAPIKeys := apiKeyIdentity == "canonical"
+
+	speeds, errSpeed := usage.ParseRequestSpeedFilters(c.QueryArray("speed"))
+	if errSpeed != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid speed parameter"})
+		return usage.EventFilters{}, false
+	}
+	apiKeyFilter, apiKeyFilters := newUsageAPIKeyPresenter(h.configSnapshot()).expandFilters(
+		c.Query("api_key"),
+		c.QueryArray("api_key"),
+		canonicalAPIKeys,
+	)
+	return usage.EventFilters{
+		Model:            c.Query("model"),
+		Source:           c.Query("credential"),
+		APIKey:           apiKeyFilter,
+		APIKeys:          apiKeyFilters,
+		CanonicalAPIKeys: canonicalAPIKeys,
+		Speeds:           speeds,
+	}, true
+}
+
 // ExportUsageStatistics returns a versioned, reversible backup of canonical
 // SQLite events. Irreversible API key identities are encrypted with the authenticated
 // management credential, or with X-Usage-Backup-Key when the caller supplies a portable
@@ -164,16 +192,8 @@ func (h *Handler) ExportUsageStatistics(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "usage persister unavailable"})
 		return
 	}
-	apiKeyIdentity := strings.TrimSpace(c.Query("api_key_identity"))
-	if apiKeyIdentity != "" && apiKeyIdentity != "canonical" {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid api_key_identity parameter"})
-		return
-	}
-	canonicalAPIKeys := apiKeyIdentity == "canonical"
-
-	speeds, errSpeed := usage.ParseRequestSpeedFilters(c.QueryArray("speed"))
-	if errSpeed != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid speed parameter"})
+	filters, ok := h.usageEventFilters(c)
+	if !ok {
 		return
 	}
 	requestedSpeeds, errRequestedSpeed := usage.ParseRequestSpeedFilters(c.QueryArray("requested_speed"))
@@ -190,20 +210,7 @@ func (h *Handler) ExportUsageStatistics(c *gin.Context) {
 	if !from.IsZero() && !to.IsZero() && from.After(to) {
 		from, to = to, from
 	}
-	apiKeyFilter, apiKeyFilters := newUsageAPIKeyPresenter(h.configSnapshot()).expandFilters(
-		c.Query("api_key"),
-		c.QueryArray("api_key"),
-		canonicalAPIKeys,
-	)
-	filters := usage.EventFilters{
-		Model:            c.Query("model"),
-		APIKey:           apiKeyFilter,
-		APIKeys:          apiKeyFilters,
-		CanonicalAPIKeys: canonicalAPIKeys,
-		Source:           c.Query("credential"),
-		Speeds:           speeds,
-		RequestedSpeeds:  requestedSpeeds,
-	}
+	filters.RequestedSpeeds = requestedSpeeds
 	events, err := h.usagePersister.QueryBackupEventsContext(c.Request.Context(), from, to, filters)
 	if err != nil {
 		if errors.Is(err, usage.ErrPortableBackupTooLarge) {
@@ -227,12 +234,12 @@ func (h *Handler) ExportUsageStatistics(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to encrypt usage export"})
 		return
 	}
-	if len(speeds) > 0 || len(requestedSpeeds) > 0 {
+	if len(filters.Speeds) > 0 || len(requestedSpeeds) > 0 {
 		echo := struct {
 			usageSpeedFilterResponse
 			usageRequestedSpeedFilterResponse
 		}{
-			usageSpeedFilterResponse:          appliedUsageSpeeds(speeds),
+			usageSpeedFilterResponse:          appliedUsageSpeeds(filters.Speeds),
 			usageRequestedSpeedFilterResponse: appliedUsageRequestedSpeeds(requestedSpeeds),
 		}
 		filter, err := json.Marshal(echo)
@@ -414,28 +421,56 @@ func (h *Handler) GetUsageRetention(c *gin.Context) {
 	)
 }
 
-// GetUsageDBSize returns the on-disk size of the SQLite database (events.db +
-// WAL + SHM). Used by the retention card to surface real disk usage.
+type usageStorageStatus struct {
+	usage.WriteHealth
+	State             string `json:"state"`
+	StatisticsEnabled bool   `json:"statistics_enabled"`
+	Persistent        bool   `json:"persistent"`
+}
+
+func expectsUsagePersistence(cfg *config.Config) bool {
+	return cfg != nil && cfg.UsageStatisticsEnabled && !strings.EqualFold(cfg.UsageStatisticsFile, "disabled")
+}
+
+// GetUsageDBSize preserves the combined events.db, WAL and SHM size contract.
 func (h *Handler) GetUsageDBSize(c *gin.Context) {
+	cfg := h.configSnapshot()
+	storage := usageStorageStatus{State: "disabled", StatisticsEnabled: cfg != nil && cfg.UsageStatisticsEnabled}
 	if h == nil || h.usagePersister == nil {
+		if storage.StatisticsEnabled {
+			storage.State = "memory"
+			if h.usagePersistenceExpected {
+				storage.State = "error"
+			}
+		}
 		c.JSON(
-			http.StatusOK,
-			gin.H{"size_bytes": 0, "max_size_bytes": 0, "warning": false, "capped": false, "warning_threshold_pct": 80},
+			http.StatusOK, gin.H{
+				"size_bytes": 0, "max_size_bytes": 0, "warning": false, "capped": false,
+				"warning_threshold_pct": 80, "storage": storage,
+			},
 		)
 		return
 	}
-	sizeBytes, maxBytes, warningThresholdPct, warning, capped, err := h.usagePersister.DBSizeStatusWithError()
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to read usage database size"})
+	p := h.usagePersister
+	storage.Persistent = p.IsReady()
+	storage.WriteHealth = p.WriteHealth()
+	sizeBytes, maxBytes, warningThresholdPct, warning, capped, err := p.DBSizeStatusWithError()
+	switch {
+	case err != nil:
+		storage.State = "error"
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to read usage database size", "storage": storage})
 		return
+	case capped:
+		storage.State = "capped"
+	case !storage.Persistent || storage.Failed:
+		storage.State = "error"
+	case storage.StatisticsEnabled:
+		storage.State = "persistent"
 	}
 	c.JSON(
 		http.StatusOK, gin.H{
-			"size_bytes":            sizeBytes,
-			"max_size_bytes":        maxBytes,
-			"warning_threshold_pct": warningThresholdPct,
-			"warning":               warning,
-			"capped":                capped,
+			"size_bytes": sizeBytes, "max_size_bytes": maxBytes, "warning_threshold_pct": warningThresholdPct,
+			"warning": warning, "capped": capped, "storage": storage,
 		},
 	)
 }
@@ -511,7 +546,6 @@ func (h *Handler) PutUsageRetention(c *gin.Context) {
 		return
 	}
 	retention := committed.UsageRetention
-	h.usagePersister.SetRetention(retention)
 	RecordMutationEffect(c.Request.Context(), "usage.runtime_applied", "usage")
 	CompleteMutation(c.Request.Context())
 
@@ -529,15 +563,36 @@ func (h *Handler) PutUsageRetention(c *gin.Context) {
 	)
 }
 
-// TrimUsageStatistics triggers an immediate cleanup of expired details.
+// TrimUsageStatistics commits only the records covered by the confirmed preview.
 func (h *Handler) TrimUsageStatistics(c *gin.Context) {
 	if h == nil || h.usagePersister == nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "usage persister unavailable"})
 		return
 	}
-	deleted, err := h.usagePersister.TrimWithCount()
+	if !h.usagePersister.IsReady() {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "usage database is not ready"})
+		return
+	}
+	ctx := c.Request.Context()
+	var body struct {
+		PreviewID string `json:"preview_id"`
+	}
+	decoder := json.NewDecoder(c.Request.Body)
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&body); err != nil || decoder.Decode(new(any)) != io.EOF {
+		rejectMutation(ctx)
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid trim preview"})
+		return
+	}
+	deleted, err := h.usagePersister.TrimPreviewed(ctx, body.PreviewID)
+	if errors.Is(err, usage.ErrTrimPreviewChanged) {
+		rejectMutation(ctx)
+		c.JSON(http.StatusConflict, gin.H{"error": "usage_trim_preview_changed"})
+		return
+	}
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		log.WithError(err).Warn("failed to trim usage events")
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to trim usage events"})
 		return
 	}
 	if deleted > 0 {
@@ -557,6 +612,10 @@ func (h *Handler) TrimPreviewUsageStatistics(c *gin.Context) {
 	preview, err := h.usagePersister.TrimPreview(ctx)
 	if err != nil {
 		if ctx.Err() != nil {
+			return
+		}
+		if errors.Is(err, usage.ErrTrimPreviewChanged) {
+			c.JSON(http.StatusConflict, gin.H{"error": "usage_trim_preview_changed"})
 			return
 		}
 		if errors.Is(err, usage.ErrTrimPreviewUnavailable) {
