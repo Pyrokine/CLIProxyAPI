@@ -60,6 +60,60 @@ samples or no selected group, `groups` is `{}`. Each group's statistics come fro
 original `buckets` and `summary` remain the aggregate of the filtered requests. Omit `group_by` to get the original
 response fields only. An unsupported `group_by` or a query that exceeds the bucket limit returns HTTP 400.
 
+## Request history and maintenance
+
+`GET /usage/events` includes `diagnosis` when available, including in `view=compact`. A request rejected before
+upstream dispatch has `not_dispatched: true`. The latest 16 observed attempts are in chronological order; `omitted`
+counts earlier attempts. Missing timings mean that milestone was not observed. A response header or an empty stream
+frame does not count as model output. An unmetered rejection followed by success is one logical result. Independent
+metered executions retain their own accounting records. Queue consumers receive the credential index in `source` for
+account identities; a redacted plugin source keeps its existing form.
+
+For a paged export, request page 1 with `export=true` in the full view. Include the returned `export_snapshot` on
+subsequent pages and keep the same filters, ordering and page size. New arrivals are outside the snapshot. On HTTP 409,
+discard partial output and begin again. The complete backup endpoint remains separate.
+
+To remove old events, get `/usage-retention/trim-preview` and display `days`, `cutoff` and `event_count`. After the
+operator confirms, send `POST /usage-retention/trim` with `{"preview_id":"<id from preview>"}`. Only reviewed events
+are eligible. If the policy or reviewed set changes, HTTP 409 requires a fresh preview and confirmation. Upgrade the
+panel and backend together for this operation; clients that omit the preview cannot start cleanup.
+
+`GET /usage/db-size` includes a `storage` object. Read `statistics_enabled` and `persistent` independently of
+`state` (`disabled`, `memory`, `persistent`, `capped` or `error`). Check `write_failed` and `last_write_failure` when
+writes fail. A size of zero alone does not describe durability. Before an upgrade, use
+`GET /observability/requests/in-flight` for the active count, oldest start and per-provider counts. When `observable`
+is false the local count is unknown.
+
+## Model selection and prices
+
+Read `GET /api-keys` and pass its `revision` as `If-Match` on `POST /routing/preview`. Send a zero-based `key_index`
+from that list, a client model name and a protocol (`openai`, `openai-response`, `claude` or `gemini`):
+
+```json
+{ "key_index": 0, "model": "my-model", "protocol": "openai-response" }
+```
+
+The preview uses the saved policy and current availability. Inspect the mapping, allowed providers, candidate limits,
+exclusions and balance windows. `body_limit_bytes` and `body_limit_source` describe the local inference endpoint.
+`external` indicates that another scheduler selects the credential. The preview sends no inference, spends no budget
+and advances no turn. On HTTP 412, reload the key list and select again.
+
+`GET /usage/speed-observations?model=<exact-name>` groups completed successful generations from the preceding 24 hours
+by outgoing Fast or Ultrafast tier and provider. `from` is inclusive and `to` exclusive. `confirmed`, `different`,
+`missing` and `unrecognized` partition `sent`. `reference` and its multiplier range are estimates.
+Without a persistent usage store the response is `{"available":false}`.
+
+For a price-only edit, send `PATCH /model-catalog` with `name`, `price` and `recalculate_costs: false`. Omit definition
+fields to keep a discovered model runtime-only. For bulk enablement, send `names` and `enabled` to
+`PATCH /model-catalog/enabled` with `If-Match` set to `impact_revision`. Include only entries whose state changes.
+
+Use `POST /usage/recalculate-costs/preview` with a `scope` object (optional `model`, `from` and `to`). A candidate
+`price` or `clear_price` also requires the model and the current catalog revision in `If-Match`. Review the affected
+count, delta in microdollars and changes in unpriced or partial coverage. Save any candidate price before sending the
+returned `preview` and `confirm: true` to `POST /usage/recalculate-costs/confirm` with the current catalog revision.
+On HTTP 412 repeat the review. HTTP 202 starts a job; poll `GET /usage/recalculate-costs` for its outcome. Original
+pricing receipts remain available.
+
 ## Local credential selection
 
 `routing.strategy: weighted-round-robin` applies to eligible credentials for local dispatch. A request that uses a

@@ -502,6 +502,27 @@ func TestSpeedPricingLegacyCostSharesRulesAndPreservesAccounting(t *testing.T) {
 	}
 }
 
+func repriceTestModel(t *testing.T, ctx context.Context, store *sqliteStore, pricing pricingSnapshot) {
+	t.Helper()
+	var row modelRow
+	if err := store.db.QueryRow("SELECT id, name FROM dim_model").Scan(
+		&row.id, &row.name,
+	); err != nil {
+		t.Fatal(err)
+	}
+	tx, err := store.db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rollbackTestTx(t, tx)
+	if err := repriceModelEvents(ctx, tx, row, pricing); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestSpeedPricingReviewLegacyCacheWriteBase(t *testing.T) {
 	const model = "claude-sonnet-4-6"
 	at := time.Date(2026, 11, 19, 0, 0, 0, 0, time.UTC)
@@ -569,23 +590,7 @@ func TestSpeedPricingReviewLegacyCacheWriteBase(t *testing.T) {
 								t.Fatal(err)
 							}
 							if entry == "model" {
-								var row modelRow
-								if err := store.db.QueryRow("SELECT id, name FROM dim_model").Scan(
-									&row.id, &row.name,
-								); err != nil {
-									t.Fatal(err)
-								}
-								tx, err := store.db.BeginTx(ctx, nil)
-								if err != nil {
-									t.Fatal(err)
-								}
-								if err := repriceModelEvents(ctx, tx, row, pricing); err != nil {
-									_ = tx.Rollback()
-									t.Fatal(err)
-								}
-								if err := tx.Commit(); err != nil {
-									t.Fatal(err)
-								}
+								repriceTestModel(t, ctx, store, pricing)
 							} else {
 								p := &Persister{}
 								task, err := p.prepareCostRecalculationTask(ctx, store, pricing)
@@ -1204,23 +1209,7 @@ func TestSpeedPricingHistoricalEntriesUseStoredObservation(t *testing.T) {
 					price.SpeedRates[0].Provider, price.SpeedRates[0].Multiplier = "openai", 4
 					pricing := detailedPricingSnapshot(price, "recalculated")
 					if entry == "model" {
-						var model modelRow
-						if err := store.db.QueryRow("SELECT id, name FROM dim_model").Scan(
-							&model.id, &model.name,
-						); err != nil {
-							t.Fatal(err)
-						}
-						tx, err := store.db.BeginTx(ctx, nil)
-						if err != nil {
-							t.Fatal(err)
-						}
-						if err := repriceModelEvents(ctx, tx, model, pricing); err != nil {
-							_ = tx.Rollback()
-							t.Fatal(err)
-						}
-						if err := tx.Commit(); err != nil {
-							t.Fatal(err)
-						}
+						repriceTestModel(t, ctx, store, pricing)
 					} else {
 						p := &Persister{}
 						task, err := p.prepareCostRecalculationTask(ctx, store, pricing)

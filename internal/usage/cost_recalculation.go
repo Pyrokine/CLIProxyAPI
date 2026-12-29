@@ -20,25 +20,27 @@ const (
 )
 
 type costRecalculationTask struct {
-	ID               string  `json:"id"`
-	Status           string  `json:"status"`
-	Phase            string  `json:"phase"`
-	PriceRevision    string  `json:"price_revision,omitempty"`
-	MaxEventID       int64   `json:"max_event_id"`
-	EventCount       int64   `json:"event_count"`
-	CursorEventID    int64   `json:"cursor_event_id"`
-	ProcessedEvents  int64   `json:"processed_events"`
-	ChangedEvents    int64   `json:"changed_events"`
-	RollupDays       []int64 `json:"rollup_days,omitempty"`
-	RollupDoneDays   int     `json:"rollup_done_days"`
-	RecalculatedDays int     `json:"recalculated_days,omitempty"`
-	TotalCost        float64 `json:"total_cost,omitempty"`
-	LastError        string  `json:"last_error,omitempty"`
-	StartedAt        string  `json:"started_at"`
-	UpdatedAt        string  `json:"updated_at"`
-	CompletedAt      string  `json:"completed_at,omitempty"`
-	Resumed          bool    `json:"resumed,omitempty"`
-	RestartReason    string  `json:"restart_reason,omitempty"`
+	Scope            *CostRecalculationScope `json:"scope,omitempty"`
+	EventIdentity    string                  `json:"event_identity,omitempty"`
+	ID               string                  `json:"id"`
+	Status           string                  `json:"status"`
+	Phase            string                  `json:"phase"`
+	PriceRevision    string                  `json:"price_revision,omitempty"`
+	MaxEventID       int64                   `json:"max_event_id"`
+	EventCount       int64                   `json:"event_count"`
+	CursorEventID    int64                   `json:"cursor_event_id"`
+	ProcessedEvents  int64                   `json:"processed_events"`
+	ChangedEvents    int64                   `json:"changed_events"`
+	RollupDays       []int64                 `json:"rollup_days,omitempty"`
+	RollupDoneDays   int                     `json:"rollup_done_days"`
+	RecalculatedDays int                     `json:"recalculated_days,omitempty"`
+	TotalCost        float64                 `json:"total_cost,omitempty"`
+	LastError        string                  `json:"last_error,omitempty"`
+	StartedAt        string                  `json:"started_at"`
+	UpdatedAt        string                  `json:"updated_at"`
+	CompletedAt      string                  `json:"completed_at,omitempty"`
+	Resumed          bool                    `json:"resumed,omitempty"`
+	RestartReason    string                  `json:"restart_reason,omitempty"`
 }
 
 type costTaskExecer interface {
@@ -108,15 +110,28 @@ func (p *Persister) prepareCostRecalculationTask(
 	if err != nil {
 		return costRecalculationTask{}, err
 	}
-	if exists && (existing.Status == "interrupted" || existing.Status == "error") &&
-		pricing.revision != "" && existing.PriceRevision == pricing.revision {
+	if exists && (existing.Status == "interrupted" || existing.Status == "error") {
 		var count int64
-		if err := s.db.QueryRowContext(
-			ctx,
-			"SELECT COUNT(*) FROM events WHERE id <= ?",
-			existing.MaxEventID,
-		).Scan(&count); err != nil {
-			return costRecalculationTask{}, fmt.Errorf("validate cost recalculation boundary: %w", err)
+		if existing.Scope != nil {
+			if !existing.Scope.Valid() || pricing.revision == "" || existing.PriceRevision != pricing.revision {
+				return costRecalculationTask{}, ErrCostPreviewStale
+			}
+			version, err := readCostEventVersion(ctx, s.db, &existing)
+			if err != nil {
+				return costRecalculationTask{}, err
+			}
+			if version.count != existing.EventCount || version.identity() != existing.EventIdentity {
+				return costRecalculationTask{}, ErrCostPreviewStale
+			}
+			count = version.count
+		} else if pricing.revision != "" && existing.PriceRevision == pricing.revision {
+			if err := s.db.QueryRowContext(
+				ctx, "SELECT COUNT(*) FROM events WHERE id <= ?", existing.MaxEventID,
+			).Scan(&count); err != nil {
+				return costRecalculationTask{}, fmt.Errorf("validate cost recalculation boundary: %w", err)
+			}
+		} else {
+			count = -1
 		}
 		if count == existing.EventCount {
 			existing.Status = "running"
@@ -302,13 +317,14 @@ func (p *Persister) publishCostRecalculationTask(task costRecalculationTask) {
 
 type costRepriceEvent struct {
 	id                                 int64
+	fingerprint                        []byte
 	tsNs                               int64
 	modelID                            int64
 	credentialID, apiKeyID, providerID sql.NullInt64
 	model, provider                    string
 	tokens                             tokenStats
 	metadata                           sql.NullString
-	pricingReceipt                     *PricingReceipt
+	receiptRaw                         sql.NullString
 	current                            costResult
 	updated                            costResult
 }
@@ -430,6 +446,74 @@ func applyCostBucketDelta(ctx context.Context, tx *sql.Tx, key costBucketKey, de
 	return nil
 }
 
+func readCostRecalculationPage(
+	ctx context.Context, query dbQueryer, pricing pricingSnapshot, task *costRecalculationTask,
+) ([]costRepriceEvent, error) {
+	where, args := task.eventFilter()
+	// Scan by row ID so each page avoids sorting the remaining model/time index matches.
+	rows, err := query.QueryContext(
+		ctx,
+		`SELECT e.id, e.fingerprint, e.ts_ns, e.model_id, e.credential_id, e.api_key_id, e.provider_id,
+		        m.name, COALESCE(p.name, ''),
+		        e.input_tokens, e.output_tokens, e.reasoning_tokens, e.cached_tokens,
+		        e.cache_read_tokens, e.cache_write_tokens, e.total_tokens,
+		        e.metadata, e.pricing_receipt,
+		        e.cost_micro, e.cost_status, e.cost_reason
+		   FROM events e NOT INDEXED
+		   JOIN dim_model m ON m.id = e.model_id
+		   LEFT JOIN dim_provider p ON p.id = e.provider_id
+		  WHERE `+where+` ORDER BY e.id LIMIT ?`,
+		append(args, repriceEventPageSize)...,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("query cost recalculation page: %w", err)
+	}
+	batch := make([]costRepriceEvent, 0, repriceEventPageSize)
+	for rows.Next() {
+		var event costRepriceEvent
+		if err := rows.Scan(
+			&event.id, &event.fingerprint, &event.tsNs, &event.modelID,
+			&event.credentialID, &event.apiKeyID, &event.providerID,
+			&event.model, &event.provider,
+			&event.tokens.InputTokens, &event.tokens.OutputTokens, &event.tokens.ReasoningTokens,
+			&event.tokens.CachedTokens,
+			&event.tokens.CacheReadTokens, &event.tokens.CacheWriteTokens, &event.tokens.TotalTokens,
+			&event.metadata, &event.receiptRaw,
+			&event.current.Micro, &event.current.Status, &event.current.Reason,
+		); err != nil {
+			_ = rows.Close()
+			return nil, fmt.Errorf("scan cost recalculation page: %w", err)
+		}
+		event.tokens, err = validatedTokenStats(event.tokens)
+		if err != nil {
+			_ = rows.Close()
+			return nil, fmt.Errorf("validate cost recalculation event %d: %w", event.id, err)
+		}
+		receipt, err := decodePricingReceipt(event.receiptRaw, event.metadata)
+		if err != nil {
+			_ = rows.Close()
+			return nil, fmt.Errorf("decode pricing receipt for event %d: %w", event.id, err)
+		}
+		eventTime := time.Unix(0, event.tsNs).UTC()
+		event.updated, err = computeCurrentCatalogEventCost(
+			event.tokens, receipt, pricing, event.model, event.provider, eventTime, event.metadata,
+		)
+		if err != nil {
+			_ = rows.Close()
+			return nil, fmt.Errorf("recalculate event %d: %w", event.id, err)
+		}
+		batch = append(batch, event)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return nil, fmt.Errorf("iterate cost recalculation page: %w", err)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, fmt.Errorf("close cost recalculation page: %w", err)
+	}
+	return batch, nil
+}
+
 func (p *Persister) repriceCostRecalculationPage(
 	ctx context.Context,
 	s *sqliteStore,
@@ -449,68 +533,9 @@ func (p *Persister) repriceCostRecalculationPage(
 		}
 	}()
 
-	rows, err := tx.QueryContext(
-		ctx,
-		`SELECT e.id, e.ts_ns, e.model_id, e.credential_id, e.api_key_id, e.provider_id, m.name, COALESCE(p.name, ''),
-		        e.input_tokens, e.output_tokens, e.reasoning_tokens, e.cached_tokens,
-		        e.cache_read_tokens, e.cache_write_tokens, e.total_tokens,
-		        e.metadata, e.pricing_receipt,
-		        e.cost_micro, e.cost_status, e.cost_reason
-		   FROM events e
-		   JOIN dim_model m ON m.id = e.model_id
-		   LEFT JOIN dim_provider p ON p.id = e.provider_id
-		  WHERE e.id > ? AND e.id <= ?
-		  ORDER BY e.id
-		  LIMIT ?`,
-		task.CursorEventID,
-		task.MaxEventID,
-		repriceEventPageSize,
-	)
+	batch, err := readCostRecalculationPage(ctx, tx, pricing, task)
 	if err != nil {
-		return false, fmt.Errorf("query cost recalculation page: %w", err)
-	}
-	batch := make([]costRepriceEvent, 0, repriceEventPageSize)
-	for rows.Next() {
-		var event costRepriceEvent
-		var pricingReceipt sql.NullString
-		if err := rows.Scan(
-			&event.id, &event.tsNs, &event.modelID, &event.credentialID, &event.apiKeyID, &event.providerID,
-			&event.model, &event.provider,
-			&event.tokens.InputTokens, &event.tokens.OutputTokens, &event.tokens.ReasoningTokens,
-			&event.tokens.CachedTokens,
-			&event.tokens.CacheReadTokens, &event.tokens.CacheWriteTokens, &event.tokens.TotalTokens,
-			&event.metadata, &pricingReceipt,
-			&event.current.Micro, &event.current.Status, &event.current.Reason,
-		); err != nil {
-			_ = rows.Close()
-			return false, fmt.Errorf("scan cost recalculation page: %w", err)
-		}
-		event.tokens, err = validatedTokenStats(event.tokens)
-		if err != nil {
-			_ = rows.Close()
-			return false, fmt.Errorf("validate cost recalculation event %d: %w", event.id, err)
-		}
-		event.pricingReceipt, err = decodePricingReceipt(pricingReceipt, event.metadata)
-		if err != nil {
-			_ = rows.Close()
-			return false, fmt.Errorf("decode pricing receipt for event %d: %w", event.id, err)
-		}
-		eventTime := time.Unix(0, event.tsNs).UTC()
-		event.updated, err = computeCurrentCatalogEventCost(
-			event.tokens, event.pricingReceipt, pricing, event.model, event.provider, eventTime, event.metadata,
-		)
-		if err != nil {
-			_ = rows.Close()
-			return false, fmt.Errorf("recalculate event %d: %w", event.id, err)
-		}
-		batch = append(batch, event)
-	}
-	if err := rows.Err(); err != nil {
-		_ = rows.Close()
-		return false, fmt.Errorf("iterate cost recalculation page: %w", err)
-	}
-	if err := rows.Close(); err != nil {
-		return false, fmt.Errorf("close cost recalculation page: %w", err)
+		return false, err
 	}
 	if len(batch) == 0 {
 		return false, nil
@@ -683,6 +708,12 @@ func (p *Persister) recalculateCostsIncrementalContext(parent context.Context) (
 	); err != nil {
 		return result, err
 	}
+	return p.runCostTask(ctx, s, pricing, task)
+}
+
+func (p *Persister) runCostTask(
+	ctx context.Context, s *sqliteStore, pricing pricingSnapshot, task costRecalculationTask,
+) (result RecalculateCostsResult, returnErr error) {
 	result.TaskID = task.ID
 	p.publishCostRecalculationTask(task)
 	defer func() {
@@ -714,6 +745,9 @@ func (p *Persister) recalculateCostsIncrementalContext(parent context.Context) (
 			return result, err
 		}
 		if !processed {
+			if task.ProcessedEvents != task.EventCount {
+				return result, ErrCostPreviewStale
+			}
 			if err := appendDirtyCostRollupDays(ctx, s, &task); err != nil {
 				return result, err
 			}
@@ -761,14 +795,28 @@ func (p *Persister) recalculateCostsIncrementalContext(parent context.Context) (
 	}
 
 	var totalMicro int64
-	if err := s.db.QueryRowContext(
-		ctx, "SELECT COALESCE(SUM(cost_micro), 0) FROM hour_bucket",
-	).Scan(&totalMicro); err != nil {
-		return result, fmt.Errorf("total cost after recalculation: %w", err)
-	}
 	var days int
-	if err := s.db.QueryRowContext(ctx, "SELECT COUNT(DISTINCT bucket_ts_ns) FROM day_bucket").Scan(&days); err != nil {
-		return result, fmt.Errorf("count recalculated days: %w", err)
+	if task.Scope != nil {
+		boundary := task
+		boundary.CursorEventID = 0
+		where, args := boundary.eventFilter()
+		query := `SELECT COALESCE(SUM(e.cost_micro), 0), COUNT(DISTINCT ` + sqliteFloorBucketExpr("e.ts_ns", nsPerDay) +
+			`) FROM events e WHERE ` + where
+		if err := s.db.QueryRowContext(ctx, query, args...).Scan(&totalMicro, &days); err != nil {
+			return result, fmt.Errorf("total cost of reviewed requests: %w", err)
+		}
+	} else {
+		if err := s.db.QueryRowContext(
+			ctx, "SELECT COALESCE(SUM(cost_micro), 0) FROM hour_bucket",
+		).Scan(&totalMicro); err != nil {
+			return result, fmt.Errorf("total cost after recalculation: %w", err)
+		}
+		if err := s.db.QueryRowContext(
+			ctx,
+			"SELECT COUNT(DISTINCT bucket_ts_ns) FROM day_bucket",
+		).Scan(&days); err != nil {
+			return result, fmt.Errorf("count recalculated days: %w", err)
+		}
 	}
 	task.Status = "ok"
 	task.Phase = "complete"
