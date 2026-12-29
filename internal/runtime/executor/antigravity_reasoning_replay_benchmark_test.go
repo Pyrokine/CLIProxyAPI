@@ -112,27 +112,7 @@ func BenchmarkApplyAntigravityReasoningReplayItemsLargeBatch(b *testing.B) {
 		b.Fatalf("items = %d, want %d", len(items), turns)
 	}
 	payload := syntheticAntigravityReplayBenchmarkPayloadWithProvenanceIDs(inlineBytes, turns)
-	if _, changed := applyAntigravityReasoningReplayItems(payload, items, nil); !changed {
-		b.Fatal("benchmark payload applies nothing")
-	}
-
-	for _, algorithm := range []struct {
-		name  string
-		apply func([]byte, [][]byte, map[string]any) ([]byte, bool)
-	}{
-		{"sequential", legacyApplyAntigravityReasoningReplayItemsForTest},
-		{"batch", applyAntigravityReasoningReplayItems},
-	} {
-		b.Run(
-			algorithm.name, func(b *testing.B) {
-				b.ReportAllocs()
-				b.SetBytes(int64(len(payload)))
-				for b.Loop() {
-					antigravityReplayIndexBenchmarkOutput, _ = algorithm.apply(payload, items, nil)
-				}
-			},
-		)
-	}
+	benchmarkAntigravityReplay(b, payload, items, nil)
 }
 
 func BenchmarkApplyAntigravityReasoningReplayItemsLargeSegmentedFallback(b *testing.B) {
@@ -149,14 +129,18 @@ func BenchmarkApplyAntigravityReasoningReplayItemsLargeSegmentedFallback(b *test
 	if errSet != nil {
 		b.Fatalf("set legacy call ID: %v", errSet)
 	}
-	toolSchemas := map[string]any{"lookup": map[string]any{"type": "object"}}
-	if _, changed := applyAntigravityReasoningReplayItems(payload, items, toolSchemas); !changed {
+	toolSchemas := antigravityReplayToolSchemasFromRequests([]byte(`{"tools":[{"name":"lookup","input_schema":{}}]}`))
+	benchmarkAntigravityReplay(b, payload, items, toolSchemas)
+}
+
+func benchmarkAntigravityReplay(b *testing.B, payload []byte, items [][]byte, tools antigravityReplayTools) {
+	if _, changed := applyAntigravityReasoningReplayItems(payload, items, tools); !changed {
 		b.Fatal("benchmark payload applies nothing")
 	}
 
 	for _, algorithm := range []struct {
 		name  string
-		apply func([]byte, [][]byte, map[string]any) ([]byte, bool)
+		apply func([]byte, [][]byte, antigravityReplayTools) ([]byte, bool)
 	}{
 		{"sequential", legacyApplyAntigravityReasoningReplayItemsForTest},
 		{"batch", applyAntigravityReasoningReplayItems},
@@ -166,7 +150,7 @@ func BenchmarkApplyAntigravityReasoningReplayItemsLargeSegmentedFallback(b *test
 				b.ReportAllocs()
 				b.SetBytes(int64(len(payload)))
 				for b.Loop() {
-					antigravityReplayIndexBenchmarkOutput, _ = algorithm.apply(payload, items, toolSchemas)
+					antigravityReplayIndexBenchmarkOutput, _ = algorithm.apply(payload, items, tools)
 				}
 			},
 		)

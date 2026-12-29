@@ -48,8 +48,10 @@ func ClaudeAgentSessionUUIDForRequest(
 		}
 	}
 	caller, _ := metadata["caller_scope"].(string)
-	return ClaudeDeterministicPromptID("cpa:claude:session\x00" + caller + "\x00" +
-		credentialIdentity + "\x00" + sessionID)
+	return ClaudeDeterministicPromptID(
+		"cpa:claude:session\x00" + caller + "\x00" +
+			credentialIdentity + "\x00" + sessionID,
+	)
 }
 
 // ClaudeCalendarSession isolates child dates without changing routing or upstream headers.

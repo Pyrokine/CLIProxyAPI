@@ -5,13 +5,11 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"sort"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/tidwall/gjson"
 )
 
 const (
@@ -76,10 +74,10 @@ func GetClaudeThinkingReplayWithSnapshotRequired(
 		ctx = context.Background()
 	}
 	client, homeMode, scopeID, errClient := kimiThinkingReplayRuntime(ctx)
+	if errClient != nil {
+		return nil, ClaudeThinkingReplaySnapshot{}, false, errClient
+	}
 	if homeMode {
-		if errClient != nil {
-			return nil, ClaudeThinkingReplaySnapshot{}, false, errClient
-		}
 		kvKey := claudeThinkingReplayKVKey(modelFamily, sessionKey)
 		raw, errRead := readOrReserveClaudeThinkingReplayHomeValue(ctx, client, kvKey)
 		if errRead != nil {
@@ -95,22 +93,13 @@ func GetClaudeThinkingReplayWithSnapshotRequired(
 			return nil, ClaudeThinkingReplaySnapshot{}, false, fmt.Errorf("invalid Claude thinking replay content")
 		}
 		snapshot.generation = generation
-		refreshed, errExpire := client.KVExpire(ctx, kvKey, claudeThinkingReplayCacheTTL)
-		if errExpire != nil {
-			return nil, ClaudeThinkingReplaySnapshot{}, false, errExpire
-		}
-		if !refreshed {
-			return nil, ClaudeThinkingReplaySnapshot{}, false, fmt.Errorf(
-				"claude thinking replay state expired during read",
-			)
+		if err := refreshThinkingReplayTTL(ctx, client, kvKey, claudeThinkingReplayCacheTTL, "claude"); err != nil {
+			return nil, ClaudeThinkingReplaySnapshot{}, false, err
 		}
 		if deleted {
 			return nil, snapshot, false, nil
 		}
-		return cloneClaudeThinkingReplayContents(contents), snapshot, true, nil
-	}
-	if errClient != nil {
-		return nil, ClaudeThinkingReplaySnapshot{}, false, errClient
+		return cloneReplayItems(contents), snapshot, true, nil
 	}
 
 	key = kimiThinkingReplayLocalCacheKey(scopeID, key)
@@ -136,7 +125,7 @@ func GetClaudeThinkingReplayWithSnapshotRequired(
 	if entry.Deleted {
 		return nil, snapshot, false, nil
 	}
-	return cloneClaudeThinkingReplayContents(entry.Contents), snapshot, true, nil
+	return cloneReplayItems(entry.Contents), snapshot, true, nil
 }
 
 // ReplaceClaudeThinkingReplayIfUnchanged appends one completed assistant turn if the snapshot is current.
@@ -161,10 +150,10 @@ func ReplaceClaudeThinkingReplayIfUnchanged(
 		ctx = context.Background()
 	}
 	client, homeMode, scopeID, errClient := kimiThinkingReplayRuntime(ctx)
+	if errClient != nil {
+		return false, errClient
+	}
 	if homeMode {
-		if errClient != nil {
-			return false, errClient
-		}
 		contents, _, deleted, okDecode := decodeClaudeThinkingReplayHomeValue(snapshot.raw)
 		if !okDecode {
 			return false, fmt.Errorf("invalid Claude thinking replay snapshot")
@@ -177,17 +166,9 @@ func ReplaceClaudeThinkingReplayIfUnchanged(
 		if errMarshal != nil {
 			return false, errMarshal
 		}
-		return client.KVCompareAndSwap(
-			ctx,
-			claudeThinkingReplayKVKey(modelFamily, sessionKey),
-			snapshot.raw,
-			snapshot.found,
-			raw,
-			claudeThinkingReplayCacheTTL,
+		return snapshot.compareAndSwap(
+			ctx, client, claudeThinkingReplayKVKey(modelFamily, sessionKey), raw, claudeThinkingReplayCacheTTL,
 		)
-	}
-	if errClient != nil {
-		return false, errClient
 	}
 
 	key = kimiThinkingReplayLocalCacheKey(scopeID, key)
@@ -233,25 +214,17 @@ func DeleteClaudeThinkingReplayIfUnchanged(
 	}
 	generation := uuid.NewString()
 	client, homeMode, scopeID, errClient := kimiThinkingReplayRuntime(ctx)
+	if errClient != nil {
+		return false, errClient
+	}
 	if homeMode {
-		if errClient != nil {
-			return false, errClient
-		}
 		tombstone, errMarshal := marshalClaudeThinkingReplayHomeValue(generation, true, nil)
 		if errMarshal != nil {
 			return false, errMarshal
 		}
-		return client.KVCompareAndSwap(
-			ctx,
-			claudeThinkingReplayKVKey(modelFamily, sessionKey),
-			snapshot.raw,
-			snapshot.found,
-			tombstone,
-			claudeThinkingReplayCacheTTL,
+		return snapshot.compareAndSwap(
+			ctx, client, claudeThinkingReplayKVKey(modelFamily, sessionKey), tombstone, claudeThinkingReplayCacheTTL,
 		)
-	}
-	if errClient != nil {
-		return false, errClient
 	}
 
 	key = kimiThinkingReplayLocalCacheKey(scopeID, key)
@@ -333,11 +306,8 @@ func marshalClaudeThinkingReplayHomeValue(
 }
 
 func decodeClaudeThinkingReplayHomeValue(raw []byte) ([][]byte, string, bool, bool) {
-	if len(raw) == 0 || len(raw) > claudeThinkingReplayCacheMaxSerializedBytes || !gjson.ValidBytes(raw) {
-		return nil, "", false, false
-	}
 	var value claudeThinkingReplayHomeValue
-	if errUnmarshal := json.Unmarshal(raw, &value); errUnmarshal != nil ||
+	if !decodeThinkingReplayValue(raw, claudeThinkingReplayCacheMaxSerializedBytes, &value) ||
 		strings.TrimSpace(value.Generation) == "" {
 		return nil, "", false, false
 	}
@@ -373,7 +343,7 @@ func reserveClaudeThinkingReplayLocalLocked(key string, now time.Time) claudeThi
 }
 
 func appendClaudeThinkingReplayContent(contents [][]byte, content []byte) [][]byte {
-	cloned := cloneClaudeThinkingReplayContents(contents)
+	cloned := cloneReplayItems(contents)
 	for _, existing := range cloned {
 		if claudeThinkingReplayJSONEqual(existing, content) {
 			return cloned
@@ -383,14 +353,6 @@ func appendClaudeThinkingReplayContent(contents [][]byte, content []byte) [][]by
 	for len(cloned) > claudeThinkingReplayCacheMaxTurnsPerSession ||
 		claudeThinkingReplayEntryBytes(cloned) > claudeThinkingReplayCacheMaxBytesPerSession {
 		cloned = cloned[1:]
-	}
-	return cloned
-}
-
-func cloneClaudeThinkingReplayContents(contents [][]byte) [][]byte {
-	cloned := make([][]byte, 0, len(contents))
-	for _, content := range contents {
-		cloned = append(cloned, append([]byte(nil), content...))
 	}
 	return cloned
 }
@@ -419,25 +381,9 @@ func claudeThinkingReplayKVKey(modelFamily, sessionKey string) string {
 }
 
 func validClaudeThinkingReplayContent(content []byte) bool {
-	if len(content) == 0 || len(content) > claudeThinkingReplayCacheMaxBytesPerSession ||
-		!gjson.ValidBytes(content) {
-		return false
-	}
-	root := gjson.ParseBytes(content)
-	if !root.IsArray() {
-		return false
-	}
-	blocks := root.Array()
-	if len(blocks) == 0 || len(blocks) > claudeThinkingReplayCacheMaxBlocksPerTurn {
-		return false
-	}
-	for _, block := range blocks {
-		if !block.IsObject() || block.Get("type").Type != gjson.String ||
-			strings.TrimSpace(block.Get("type").String()) == "" {
-			return false
-		}
-	}
-	return true
+	return validThinkingReplayBlocks(
+		content, claudeThinkingReplayCacheMaxBytesPerSession, claudeThinkingReplayCacheMaxBlocksPerTurn,
+	)
 }
 
 func claudeThinkingReplayJSONEqual(left, right []byte) bool {
@@ -469,29 +415,14 @@ func enforceClaudeThinkingReplayLimitsLocked() {
 }
 
 func evictOldestClaudeThinkingReplayEntriesLocked(count int) {
-	if count <= 0 || len(claudeThinkingReplayEntries) == 0 {
-		return
-	}
-	type candidate struct {
-		key       string
-		timestamp time.Time
-	}
-	candidates := make([]candidate, 0, len(claudeThinkingReplayEntries))
-	for key, entry := range claudeThinkingReplayEntries {
-		candidates = append(candidates, candidate{key: key, timestamp: entry.Timestamp})
-	}
-	sort.Slice(
-		candidates, func(i, j int) bool {
-			return candidates[i].timestamp.Before(candidates[j].timestamp)
-		},
+	candidates := oldestReplayEntries(
+		claudeThinkingReplayEntries, count,
+		func(e claudeThinkingReplayEntry) time.Time { return e.Timestamp },
 	)
-	if count > len(candidates) {
-		count = len(candidates)
-	}
-	for i := 0; i < count; i++ {
-		entry := claudeThinkingReplayEntries[candidates[i].key]
+	for _, candidate := range candidates {
+		entry := claudeThinkingReplayEntries[candidate.key]
 		claudeThinkingReplayTotalBytes -= claudeThinkingReplayEntryBytes(entry.Contents)
-		delete(claudeThinkingReplayEntries, candidates[i].key)
+		delete(claudeThinkingReplayEntries, candidate.key)
 	}
 }
 

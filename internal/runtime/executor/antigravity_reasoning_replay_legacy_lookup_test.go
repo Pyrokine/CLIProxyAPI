@@ -94,7 +94,7 @@ func legacyAntigravityFunctionCallPartLocation(
 func legacyAntigravityFunctionCallPartLocationForReplayWithSchemas(
 	payload []byte,
 	itemResult gjson.Result,
-	toolSchemas map[string]any,
+	toolSchemas antigravityReplayTools,
 ) (contentIndex int, partIndex int, ok bool) {
 	name := strings.TrimSpace(itemResult.Get("name").String())
 	args := itemResult.Get("args")
@@ -209,7 +209,7 @@ func legacyAntigravityFunctionCallPartLocationForReplayWithSchemas(
 func legacyAntigravityFunctionCallProvenanceLocation(
 	payload []byte,
 	itemResult gjson.Result,
-	toolSchemas map[string]any,
+	toolSchemas antigravityReplayTools,
 ) (contentIndex int, partIndex int, ok bool) {
 	name := strings.TrimSpace(itemResult.Get("name").String())
 	args := itemResult.Get("args")

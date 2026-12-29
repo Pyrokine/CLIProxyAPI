@@ -353,7 +353,7 @@ func TestOriginalOverrideCredentialRejectionsAndSession(t *testing.T) {
 					if blocked, _, _ := isAuthBlockedForModel(failed, test.model, time.Now()); !blocked {
 						t.Fatal("rejected credential or model remained selectable")
 					}
-					if test.failure.HTTPStatus == http.StatusPaymentRequired {
+					if affinity != nil {
 						if failed.NextRetryAfter.Before(before.Add(29*time.Minute)) ||
 							failed.NextRetryAfter.After(before.Add(31*time.Minute)) {
 							t.Fatalf("credential balance cooldown=%v", failed.NextRetryAfter)

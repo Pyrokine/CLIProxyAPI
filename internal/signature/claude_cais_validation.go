@@ -15,7 +15,6 @@ const (
 )
 
 type claudeCAISSignatureInfo struct {
-	FirstByte            byte
 	EnvelopeVersion      uint64
 	Infrastructure       *uint64
 	ChannelID            uint64
@@ -23,6 +22,7 @@ type claudeCAISSignatureInfo struct {
 	BlockKind            string
 	ContextID            string
 	SignatureLen         int
+	FirstByte            byte
 	SignatureInContainer bool
 }
 

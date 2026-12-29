@@ -8,7 +8,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -98,45 +97,12 @@ type antigravityReasoningReplayCASClient interface {
 	) (bool, error)
 }
 
-var currentAntigravityReasoningReplayKVClient = func() (antigravityReasoningReplayKVClient, bool, error) {
-	client := homekv.Current()
-	if client == nil {
-		return nil, false, nil
-	}
-	if !client.Enabled() {
-		return nil, true, fmt.Errorf("home kv store unavailable: %w", homekv.ErrDisabled)
-	}
-	if !client.HeartbeatOK() {
-		return nil, true, fmt.Errorf("home kv store unavailable: %w", homekv.ErrNotConnected)
-	}
-	return client, true, nil
-}
+var currentAntigravityReasoningReplayKVClient = currentReplayClient[antigravityReasoningReplayKVClient]
 
 func antigravityReasoningReplayRuntime(
 	ctx context.Context,
 ) (client antigravityReasoningReplayKVClient, homeMode bool, scopeID string, err error) {
-	if scope, ok := homekv.ClientScopeFromContext(ctx); ok {
-		scopeID = strings.TrimSpace(scope.ID)
-		if !scope.Enabled {
-			return nil, false, scopeID, nil
-		}
-		if scope.Client == nil {
-			return nil, true, scopeID, fmt.Errorf("home kv store unavailable: %w", homekv.ErrNotConnected)
-		}
-		if !scope.Client.Enabled() {
-			return nil, true, scopeID, fmt.Errorf("home kv store unavailable: %w", homekv.ErrDisabled)
-		}
-		if !scope.Client.HeartbeatOK() {
-			return nil, true, scopeID, fmt.Errorf("home kv store unavailable: %w", homekv.ErrNotConnected)
-		}
-		return scope.Client, true, scopeID, nil
-	}
-
-	client, homeMode, err = currentAntigravityReasoningReplayKVClient()
-	if scoped, ok := client.(interface{ RuntimeScopeID() string }); ok {
-		scopeID = strings.TrimSpace(scoped.RuntimeScopeID())
-	}
-	return client, homeMode, scopeID, err
+	return replayRuntime(ctx, currentAntigravityReasoningReplayKVClient, homekv.ErrCompareAndSwapUnsupported)
 }
 
 // AntigravityReasoningReplayItems 保存下一回合所需的 Antigravity 回放内容
@@ -343,7 +309,7 @@ func getAntigravityReasoningReplayItems(
 		if _, errExpire := client.KVExpire(ctx, kvKey, antigravityReasoningReplayCacheTTL); errExpire != nil {
 			return nil, mutationBlocked, false, errExpire
 		}
-		snapshot.items = cloneAntigravityReasoningReplayItems(normalized)
+		snapshot.items = cloneReplayItems(normalized)
 		return normalized, snapshot, true, nil
 	}
 
@@ -373,8 +339,8 @@ func getAntigravityReasoningReplayItems(
 	}
 	entry.Timestamp = now
 	antigravityReasoningReplayEntries[key] = entry
-	snapshot.items = cloneAntigravityReasoningReplayItems(entry.Items)
-	return cloneAntigravityReasoningReplayItems(entry.Items), snapshot, true, nil
+	snapshot.items = cloneReplayItems(entry.Items)
+	return cloneReplayItems(entry.Items), snapshot, true, nil
 }
 
 // writeAntigravityReasoningReplayTombstoneLocked returns the version of the tombstone written under the cache lock.
@@ -881,37 +847,14 @@ func withAntigravityReplayTarget(normalized []byte, itemResult gjson.Result) []b
 	return normalized
 }
 
-func cloneAntigravityReasoningReplayItems(items [][]byte) [][]byte {
-	cloned := make([][]byte, 0, len(items))
-	for _, item := range items {
-		cloned = append(cloned, append([]byte(nil), item...))
-	}
-	return cloned
-}
-
 func evictOldestAntigravityReasoningReplayEntries(count int) {
-	if count <= 0 || len(antigravityReasoningReplayEntries) == 0 {
-		return
-	}
-	type candidate struct {
-		key       string
-		timestamp time.Time
-	}
-	candidates := make([]candidate, 0, len(antigravityReasoningReplayEntries))
-	for key, entry := range antigravityReasoningReplayEntries {
-		candidates = append(candidates, candidate{key: key, timestamp: entry.Timestamp})
-	}
-	sort.Slice(
-		candidates, func(i, j int) bool {
-			return candidates[i].timestamp.Before(candidates[j].timestamp)
-		},
+	candidates := oldestReplayEntries(
+		antigravityReasoningReplayEntries, count,
+		func(e antigravityReasoningReplayEntry) time.Time { return e.Timestamp },
 	)
-	if count > len(candidates) {
-		count = len(candidates)
-	}
-	for i := 0; i < count; i++ {
+	for _, candidate := range candidates {
 		antigravityReasoningReplayEvictionEpoch++
-		delete(antigravityReasoningReplayEntries, candidates[i].key)
+		delete(antigravityReasoningReplayEntries, candidate.key)
 	}
 }
 

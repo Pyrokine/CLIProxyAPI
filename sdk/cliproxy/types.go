@@ -95,9 +95,9 @@ type AuthUpdate struct {
 	ID                string
 	Auth              *coreauth.Auth
 	AllowAuthRecreate bool
-	fileDeletePath    string
 	fileRemoved       bool
 	fileReread        bool
+	fileDeletePath    string
 	revision          uint64
 }
 

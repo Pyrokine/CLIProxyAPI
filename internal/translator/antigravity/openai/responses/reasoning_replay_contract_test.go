@@ -9,6 +9,35 @@ import (
 	"google.golang.org/protobuf/encoding/protowire"
 )
 
+func requireSecondAntigravityThought(t *testing.T, out []byte, expectedSignature string) {
+	t.Helper()
+	var thought gjson.Result
+	for _, content := range gjson.GetBytes(out, "request.contents").Array() {
+		for _, part := range content.Get("parts").Array() {
+			if !part.Get("thought").Bool() {
+				continue
+			}
+			if thought.Exists() {
+				t.Fatalf("expected only the non-empty reasoning item: %s", out)
+			}
+			thought = part
+		}
+	}
+	if got := thought.Get("text").String(); got != "second reasoning" {
+		t.Fatalf("thought text = %q, want second reasoning. Output: %s", got, out)
+	}
+	if got := thought.Get("thoughtSignature").String(); got != expectedSignature {
+		t.Fatalf(
+			"later thought received the wrong signature prefix/len = %q/%d, want %q/%d. Output: %s",
+			firstByte(got),
+			len(got),
+			firstByte(expectedSignature),
+			len(expectedSignature),
+			out,
+		)
+	}
+}
+
 func TestConvertOpenAIResponsesRequestToAntigravity_EmptyClaudeReasoningDoesNotShiftLaterSignature(t *testing.T) {
 	rawSig1 := testAntigravityResponsesClaudeSignatureForModel(t, "claude-sonnet-4-6")
 	rawSig2 := testAntigravityResponsesClaudeSignatureForModel(t, "claude-opus-4-6")
@@ -30,30 +59,7 @@ func TestConvertOpenAIResponsesRequestToAntigravity_EmptyClaudeReasoningDoesNotS
 		]
 	}`)
 	out := convertOpenAIResponsesRequestToAntigravity("claude-opus-4-6-thinking", raw, false)
-	var thoughts []gjson.Result
-	for _, content := range gjson.GetBytes(out, "request.contents").Array() {
-		for _, part := range content.Get("parts").Array() {
-			if part.Get("thought").Bool() {
-				thoughts = append(thoughts, part)
-			}
-		}
-	}
-	if len(thoughts) != 1 {
-		t.Fatalf("thought count = %d, want only the non-empty reasoning item. Output: %s", len(thoughts), out)
-	}
-	if got := thoughts[0].Get("text").String(); got != "second reasoning" {
-		t.Fatalf("thought text = %q, want second reasoning. Output: %s", got, out)
-	}
-	if got := thoughts[0].Get("thoughtSignature").String(); got != expectedSig2 {
-		t.Fatalf(
-			"later thought received the wrong signature prefix/len = %q/%d, want %q/%d. Output: %s",
-			firstByte(got),
-			len(got),
-			firstByte(expectedSig2),
-			len(expectedSig2),
-			out,
-		)
-	}
+	requireSecondAntigravityThought(t, out, expectedSig2)
 }
 
 func TestConvertOpenAIResponsesRequestToAntigravity_EmptyClaudeReasoningBeforeFunctionDoesNotShiftLaterSignature(
@@ -81,27 +87,7 @@ func TestConvertOpenAIResponsesRequestToAntigravity_EmptyClaudeReasoningBeforeFu
 		]
 	}`)
 	out := convertOpenAIResponsesRequestToAntigravity("claude-opus-4-6-thinking", raw, false)
-	var thoughts []gjson.Result
-	for _, content := range gjson.GetBytes(out, "request.contents").Array() {
-		for _, part := range content.Get("parts").Array() {
-			if part.Get("thought").Bool() {
-				thoughts = append(thoughts, part)
-			}
-		}
-	}
-	if len(thoughts) != 1 || thoughts[0].Get("text").String() != "second reasoning" {
-		t.Fatalf("later reasoning placement malformed. Output: %s", out)
-	}
-	if got := thoughts[0].Get("thoughtSignature").String(); got != expectedSig2 {
-		t.Fatalf(
-			"later thought received the wrong signature prefix/len = %q/%d, want %q/%d. Output: %s",
-			firstByte(got),
-			len(got),
-			firstByte(expectedSig2),
-			len(expectedSig2),
-			out,
-		)
-	}
+	requireSecondAntigravityThought(t, out, expectedSig2)
 }
 
 func TestConvertOpenAIResponsesRequestToAntigravity_GeminiReasoningUsesNativeThoughtSignaturePlacement(t *testing.T) {

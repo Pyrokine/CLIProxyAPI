@@ -18,26 +18,26 @@ const observedClaudeCAISFable5Sample = "CAISqwIKiAEIEBgCKkBHRlRBsNiptQUWfPoOhuQK
 const observedClaudeCAISContextID = "d9743975-4bb0-4936-9e28-d5b0d21bdc48"
 
 type claudeCAISTestParts struct {
-	includeEnvelopeVersion    bool
 	envelopeVersion           uint64
+	containerSignatureLen     int
+	channelID                 uint64
+	infrastructure            uint64
+	signatureLen              int
+	modelText                 []byte
+	blockKind                 string
+	contextID                 string
+	includeEnvelopeVersion    bool
 	includeTrailer            bool
 	includeContainer          bool
 	includeChannelBlock       bool
 	includeContainerSignature bool
-	containerSignatureLen     int
 	includeChannelID          bool
-	channelID                 uint64
 	channelIDAsBytes          bool
 	includeInfrastructure     bool
-	infrastructure            uint64
 	includeChannelVersion     bool
 	includeSignature          bool
-	signatureLen              int
 	includeModelText          bool
-	modelText                 []byte
 	includeField7             bool
-	blockKind                 string
-	contextID                 string
 }
 
 func defaultClaudeCAISTestParts(model string) claudeCAISTestParts {

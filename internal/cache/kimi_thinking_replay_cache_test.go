@@ -16,11 +16,11 @@ import (
 type fakeKimiThinkingReplayKVClient struct {
 	mu            sync.Mutex
 	values        map[string][]byte
-	enabled       bool
-	heartbeatOK   bool
 	getErr        error
 	casErr        error
 	expireErr     error
+	enabled       bool
+	heartbeatOK   bool
 	expireOK      bool
 	expireCount   int
 	lastCASTTL    time.Duration

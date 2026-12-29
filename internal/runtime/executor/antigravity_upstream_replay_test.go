@@ -95,9 +95,11 @@ func TestGoogleRuntimeReplayToolResultIsNotDetachedSignature(t *testing.T) {
 		t.Fatalf("tool result donated a text signature: %q", items)
 	}
 	acc := newGoogleRuntimeReplayAccumulator(t)
-	acc.observeResponsePayload([]byte(`{"response":{"candidates":[{"content":{"parts":[{"text":"before"},` +
-		`{"function_response":{"name":"tool","response":{}},` +
-		`"thought_signature":"result-signature"}]},"finish_reason":"STOP"}]}}`))
+	acc.observeResponsePayload(
+		[]byte(`{"response":{"candidates":[{"content":{"parts":[{"text":"before"},` +
+			`{"function_response":{"name":"tool","response":{}},` +
+			`"thought_signature":"result-signature"}]},"finish_reason":"STOP"}]}}`),
+	)
 	if !acc.terminal || len(acc.pendingSignatures) != 0 || acc.seenSignatures["result-signature"] {
 		t.Fatalf("response tool result became a text signature: %+v", acc.pendingSignatures)
 	}
@@ -156,17 +158,21 @@ func TestGoogleRuntimeHistoryObjectAliasesAndExactArguments(t *testing.T) {
 
 func TestGoogleRuntimeReplaySnakePartialArguments(t *testing.T) {
 	acc := newGoogleRuntimeReplayAccumulator(t)
-	acc.observeResponsePayload([]byte(`{"response":{"candidates":[{"content":{"parts":[{"functionCall":null,` +
-		`"function_call":{"id":"call","name":"lookup","partial_args":[` +
-		`{"json_path":"$.query","string_value":"north ","will_continue":true}],"will_continue":true}}]}}]}}`))
+	acc.observeResponsePayload(
+		[]byte(`{"response":{"candidates":[{"content":{"parts":[{"functionCall":null,` +
+			`"function_call":{"id":"call","name":"lookup","partial_args":[` +
+			`{"json_path":"$.query","string_value":"north ","will_continue":true}],"will_continue":true}}]}}]}}`),
+	)
 	if len(acc.items) != 0 || len(acc.pendingCalls) != 1 {
 		t.Fatalf(
 			"snake partial arguments bypassed accumulation: items=%d pending=%d", len(acc.items), len(acc.pendingCalls),
 		)
 	}
-	acc.observeResponsePayload([]byte(`{"response":{"candidates":[{"content":{"parts":[` +
-		`{"function_call":{"partial_args":[{"json_path":"$.query","string_value":"gate"}]}}]},` +
-		`"finish_reason":"STOP"}]}}`))
+	acc.observeResponsePayload(
+		[]byte(`{"response":{"candidates":[{"content":{"parts":[` +
+			`{"function_call":{"partial_args":[{"json_path":"$.query","string_value":"gate"}]}}]},` +
+			`"finish_reason":"STOP"}]}}`),
+	)
 	if acc.invalidToolArguments || len(acc.items) != 1 || gjson.GetBytes(
 		acc.items[0], "args.query",
 	).Str != "north gate" {
@@ -175,8 +181,10 @@ func TestGoogleRuntimeReplaySnakePartialArguments(t *testing.T) {
 }
 
 func TestGoogleRuntimeNativeSignatureOutranksBypassAlias(t *testing.T) {
-	part := gjson.Parse(`{"thoughtSignature":"skip_thought_signature_validator",` +
-		`"thought_signature":"native-signature"}`)
+	part := gjson.Parse(
+		`{"thoughtSignature":"skip_thought_signature_validator",` +
+			`"thought_signature":"native-signature"}`,
+	)
 	if got := antigravityNativePartThoughtSignature(part); got != "native-signature" {
 		t.Fatalf("bypass masked native alias: %q", got)
 	}

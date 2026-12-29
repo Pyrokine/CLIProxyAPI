@@ -20,7 +20,7 @@ func antigravityReplayItemContextHashForTest(item, payload []byte, contentIndex 
 func filterAntigravityReasoningReplayItemsForRequestWithSchemas(
 	payload []byte,
 	items [][]byte,
-	toolSchemas map[string]any,
+	toolSchemas antigravityReplayTools,
 ) [][]byte {
 	return filterAntigravityReasoningReplayItemsForRequestWithIndex(
 		newAntigravityReplayRequestIndex(payload), items, toolSchemas,
@@ -31,7 +31,7 @@ func applyAntigravityReplayItemsBatch(
 	index *antigravityReplayRequestIndex,
 	payload []byte,
 	items [][]byte,
-	toolSchemas map[string]any,
+	toolSchemas antigravityReplayTools,
 ) ([]byte, bool, bool) {
 	batch := newAntigravityReplayBatch(index)
 	for _, item := range items {
@@ -397,7 +397,7 @@ func TestApplyAntigravityReasoningReplayItemsSegmentsLateStructuralFallback(t *t
 	if errSet != nil {
 		t.Fatalf("set legacy call ID: %v", errSet)
 	}
-	toolSchemas := map[string]any{"lookup": map[string]any{"type": "object"}}
+	toolSchemas := antigravityReplayToolSchemasFromRequests([]byte(`{"tools":[{"name":"lookup","input_schema":{}}]}`))
 
 	if _, _, handled := applyAntigravityReplayItemsBatch(
 		newAntigravityReplayRequestIndex(payload), payload, items, toolSchemas,

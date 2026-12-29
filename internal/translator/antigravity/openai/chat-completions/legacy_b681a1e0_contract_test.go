@@ -6,6 +6,24 @@ import (
 	"github.com/tidwall/gjson"
 )
 
+func requireAntigravityReminder(t *testing.T, contents []gjson.Result, reminder string) {
+	t.Helper()
+	want := []struct{ role, text string }{
+		{"user", "Turn 1 user"},
+		{"model", "Turn 1 assistant"},
+		{"user", "<system-reminder>\n" + reminder + "\n</system-reminder>"},
+		{"user", "Turn 2 user"},
+	}
+	if len(contents) != len(want) {
+		t.Fatalf("got %d turns, want %d: %v", len(contents), len(want), contents)
+	}
+	for i, turn := range contents {
+		if turn.Get("role").String() != want[i].role || turn.Get("parts.0.text").String() != want[i].text {
+			t.Fatalf("turn %d = %s, want %v", i, turn.Raw, want[i])
+		}
+	}
+}
+
 func TestConvertOpenAIRequestToAntigravity_MidSessionDeveloperMessageDoesNotMutateSystemInstruction(
 	t *testing.T,
 ) {
@@ -29,28 +47,10 @@ func TestConvertOpenAIRequestToAntigravity_MidSessionDeveloperMessageDoesNotMuta
 		t.Fatalf("systemInstruction text = %q, want %q", got, "You are a helpful assistant")
 	}
 
-	// contents must contain user, model, user (demoted dev message), user
-	contents := output.Get("request.contents").Array()
-	if len(contents) != 4 {
-		t.Fatalf("contents length = %d, want 4. Output: %s", len(contents), result)
-	}
-	if contents[0].Get("role").String() != "user" || contents[0].Get("parts.0.text").String() != "Turn 1 user" {
-		t.Fatalf("turn 0 mismatch: %s", contents[0].Raw)
-	}
-	if contents[1].Get("role").String() != "model" ||
-		contents[1].Get("parts.0.text").String() != "Turn 1 assistant" {
-		t.Fatalf("turn 1 mismatch: %s", contents[1].Raw)
-	}
-	expectedDevText := "<system-reminder>\n<image_resize_notice>Image 1 was resized to " +
-		"800x600</image_resize_notice>\n</" +
-		"system-reminder>"
-	if contents[2].Get("role").String() != "user" ||
-		contents[2].Get("parts.0.text").String() != expectedDevText {
-		t.Fatalf("turn 2 mismatch: %s", contents[2].Raw)
-	}
-	if contents[3].Get("role").String() != "user" || contents[3].Get("parts.0.text").String() != "Turn 2 user" {
-		t.Fatalf("turn 3 mismatch: %s", contents[3].Raw)
-	}
+	requireAntigravityReminder(
+		t, output.Get("request.contents").Array(),
+		"<image_resize_notice>Image 1 was resized to 800x600</image_resize_notice>",
+	)
 }
 
 func TestConvertOpenAIRequestToAntigravity_MidSessionSystemReminderEnvelope(t *testing.T) {
@@ -109,21 +109,9 @@ func TestConvertOpenAIRequestToAntigravity_MidSessionTransientSystemInstructionP
 	contentsWith := gjson.GetBytes(outWith, "request.contents").Array()
 	contentsWithout := gjson.GetBytes(outWithout, "request.contents").Array()
 
-	// Ensure demoted system instruction is standalone and not merged into adjacent user turn
-	if len(contentsWith) != 4 {
-		t.Fatalf(
-			"expected 4 standalone content items in request with transient instruction, got %d",
-			len(contentsWith),
-		)
-	}
-	expectedReminder := "<system-reminder>\nCall tool now\n</system-reminder>"
-	if contentsWith[2].Get("role").String() != "user" ||
-		contentsWith[2].Get("parts.0.text").String() != expectedReminder {
-		t.Fatalf("turn 2 mismatch: %s", contentsWith[2].Raw)
-	}
-	if contentsWith[3].Get("role").String() != "user" ||
-		contentsWith[3].Get("parts.0.text").String() != "Turn 2 user" {
-		t.Fatalf("turn 3 mismatch: %s", contentsWith[3].Raw)
+	requireAntigravityReminder(t, contentsWith, "Call tool now")
+	if len(contentsWithout) < 3 {
+		t.Fatalf("missing baseline turns: %s", outWithout)
 	}
 
 	// History entries from the prior turn (Turn 1 user, Turn 1 assistant) are byte-identical

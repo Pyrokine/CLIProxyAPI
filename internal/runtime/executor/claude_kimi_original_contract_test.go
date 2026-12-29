@@ -2,7 +2,6 @@ package executor
 
 import (
 	"bytes"
-	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -15,7 +14,6 @@ import (
 	"github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/auth"
 	core "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/executor"
 	"github.com/Pyrokine/CLIProxyAPI/v6/sdk/translator"
-	log "github.com/sirupsen/logrus"
 	"github.com/tidwall/gjson"
 )
 
@@ -133,22 +131,7 @@ func TestClaudeSignatureSanitizeKeepsSafeRequestDiagnostics(t *testing.T) {
 	for _, mode := range []string{"changed", "unchanged", "info-level"} {
 		t.Run(
 			mode, func(t *testing.T) {
-				logger := log.StandardLogger()
-				oldOutput, oldFormatter, oldLevel := logger.Out, logger.Formatter, logger.GetLevel()
-				var output bytes.Buffer
-				logger.SetOutput(&output)
-				logger.SetFormatter(&log.JSONFormatter{DisableTimestamp: true})
-				logger.SetLevel(log.DebugLevel)
-				if mode == "info-level" {
-					logger.SetLevel(log.InfoLevel)
-				}
-				t.Cleanup(
-					func() {
-						logger.SetOutput(oldOutput)
-						logger.SetFormatter(oldFormatter)
-						logger.SetLevel(oldLevel)
-					},
-				)
+				output := captureSignatureDiagnostics(t, mode)
 				messages := `[{"role":"user","content":"synthetic request"}]`
 				if mode != "unchanged" {
 					messages = `[{"role":"assistant","content":[` +
@@ -184,17 +167,7 @@ func TestClaudeSignatureSanitizeKeepsSafeRequestDiagnostics(t *testing.T) {
 					bytes.Contains(prepared.bodyForTranslation, []byte("synthetic-private-tool-signature"))) {
 					t.Fatalf("incompatible signatures remain in upstream body: %s", prepared.bodyForTranslation)
 				}
-				var entries []map[string]any
-				for line := range bytes.SplitSeq(bytes.TrimSpace(output.Bytes()), []byte("\n")) {
-					if gjson.GetBytes(line, "component").String() != "signature_sanitizer" {
-						continue
-					}
-					var entry map[string]any
-					if err := json.Unmarshal(line, &entry); err != nil {
-						t.Fatal(err)
-					}
-					entries = append(entries, entry)
-				}
+				entries := signatureDiagnostics(t, output)
 				if mode != "changed" {
 					if len(entries) != 0 {
 						t.Fatalf("unexpected diagnostics: %s", output.Bytes())

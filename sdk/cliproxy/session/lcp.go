@@ -1580,7 +1580,7 @@ func (matcher *MerklePrefixMatcher) matchCompactionLocked(
 	if overflow || len(candidates) == 0 {
 		return MerklePrefixMatch{}, false
 	}
-	var leaves []*lcpGroup
+	var best *lcpGroup
 	for _, candidate := range candidates {
 		ancestor := false
 		for _, other := range candidates {
@@ -1592,13 +1592,15 @@ func (matcher *MerklePrefixMatcher) matchCompactionLocked(
 			}
 		}
 		if !ancestor {
-			leaves = append(leaves, candidate)
+			if best != nil {
+				return MerklePrefixMatch{}, false
+			}
+			best = candidate
 		}
 	}
-	if len(leaves) != 1 {
+	if best == nil {
 		return MerklePrefixMatch{}, false
 	}
-	best := leaves[0]
 	best.expiresAt = now.Add(matcher.ttl)
 	best.lastAccessNumber = matcher.nextAccessNumberLocked()
 	if element := matcher.lruElements[best]; element != nil {

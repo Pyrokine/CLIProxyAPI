@@ -99,19 +99,7 @@ func TestCodexReasoningReplayFinalDoneKeepsCredentialBoundary(t *testing.T) {
 						opts := cliproxyexecutor.Options{
 							SourceFormat: sdktranslator.FormatClaude, Stream: stream && i == 0,
 						}
-						if opts.Stream {
-							result, err := executor.ExecuteStream(ctx, auth, req, opts)
-							if err != nil {
-								t.Fatal(err)
-							}
-							for chunk := range result.Chunks {
-								if chunk.Err != nil {
-									t.Fatal(chunk.Err)
-								}
-							}
-						} else if _, err := executor.Execute(ctx, auth, req, opts); err != nil {
-							t.Fatal(err)
-						}
+						requireExecutorPayload(t, ctx, executor, auth, req, opts, opts.Stream)
 						if i == 0 {
 							scope := codexReasoningReplayScopeFromRequest(
 								ctx, auth, opts.SourceFormat, req, opts, bodies[0],

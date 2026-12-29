@@ -314,6 +314,18 @@ func TestHandleSidebandDialErrorCopiesSafeHeaders(t *testing.T) {
 	}
 }
 
+func captureLiveResponse(apiResponse *string, evidence *logging.ResponseLogSnapshot) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		ctx := logging.StartResponseLogCapture(c.Request.Context(), false)
+		c.Request = c.Request.WithContext(ctx)
+		c.Next()
+		if raw, _ := c.Get("API_RESPONSE"); raw != nil {
+			*apiResponse = raw.(*logging.BoundedLogBuffer).String()
+		}
+		*evidence = logging.ResponseLogCaptureFromContext(ctx).Seal()
+	}
+}
+
 func TestHomeHangupUnauthorizedKeepsBodyAndReadFailure(t *testing.T) {
 	const upstreamBody = `{"error":{"message":"access token expired"}}`
 	for _, partial := range []bool{false, true} {
@@ -344,17 +356,7 @@ func TestHomeHangupUnauthorizedKeepsBodyAndReadFailure(t *testing.T) {
 				router := gin.New()
 				var apiResponse string
 				var evidence logging.ResponseLogSnapshot
-				router.Use(
-					func(c *gin.Context) {
-						ctx := logging.StartResponseLogCapture(c.Request.Context(), false)
-						c.Request = c.Request.WithContext(ctx)
-						c.Next()
-						if raw, _ := c.Get("API_RESPONSE"); raw != nil {
-							apiResponse = raw.(*logging.BoundedLogBuffer).String()
-						}
-						evidence = logging.ResponseLogCaptureFromContext(ctx).Seal()
-					},
-				)
+				router.Use(captureLiveResponse(&apiResponse, &evidence))
 				router.POST("/v1/realtime/calls/:call_id/hangup", handler.HandleHangup)
 				response := httptest.NewRecorder()
 				router.ServeHTTP(
@@ -418,17 +420,7 @@ func TestHandlerReportsUnauthorizedBeforeEarlyReturn(t *testing.T) {
 				router := gin.New()
 				var apiResponse string
 				var evidence logging.ResponseLogSnapshot
-				router.Use(
-					func(c *gin.Context) {
-						ctx := logging.StartResponseLogCapture(c.Request.Context(), false)
-						c.Request = c.Request.WithContext(ctx)
-						c.Next()
-						if raw, _ := c.Get("API_RESPONSE"); raw != nil {
-							apiResponse = raw.(*logging.BoundedLogBuffer).String()
-						}
-						evidence = logging.ResponseLogCaptureFromContext(ctx).Seal()
-					},
-				)
+				router.Use(captureLiveResponse(&apiResponse, &evidence))
 				router.POST("/v1/live", handler.Handle)
 				request := httptest.NewRequest(
 					http.MethodPost, "/v1/live", strings.NewReader(`{"model":"gpt-live-1-codex","sdp":"v=0"}`),

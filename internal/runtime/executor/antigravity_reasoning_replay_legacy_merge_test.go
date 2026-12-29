@@ -16,7 +16,7 @@ import (
 func legacyFilterAntigravityReasoningReplayItemsForRequestWithSchemas(
 	payload []byte,
 	items [][]byte,
-	toolSchemas map[string]any,
+	toolSchemas antigravityReplayTools,
 ) [][]byte {
 	filtered := make([][]byte, 0, len(items))
 	for _, item := range items {
@@ -81,7 +81,7 @@ func legacyFilterAntigravityReasoningReplayItemsForRequestWithSchemas(
 func legacyInsertAntigravityReasoningReplayItemsWithSchemas(
 	payload []byte,
 	items [][]byte,
-	toolSchemas map[string]any,
+	toolSchemas antigravityReplayTools,
 ) ([]byte, bool) {
 	out := payload
 	changed := false
@@ -124,7 +124,7 @@ func legacyInsertAntigravityReasoningReplayItemsWithSchemas(
 func legacyMergeAntigravityFunctionCallPartReplayWithSchemas(
 	payload []byte,
 	itemResult gjson.Result,
-	toolSchemas map[string]any,
+	toolSchemas antigravityReplayTools,
 ) ([]byte, bool) {
 	name := strings.TrimSpace(itemResult.Get("name").String())
 	args := itemResult.Get("args")
@@ -136,14 +136,13 @@ func legacyMergeAntigravityFunctionCallPartReplayWithSchemas(
 	if ci, pi, exists := legacyAntigravityFunctionCallPartLocationForReplayWithSchemas(
 		payload, itemResult, toolSchemas,
 	); exists {
-		_, allowLegacyIDRestore := toolSchemas[name]
-		return restoreAntigravityNativeFunctionCallReplay(payload, ci, pi, itemResult, allowLegacyIDRestore, true)
+		return restoreAntigravityNativeFunctionCallReplay(payload, ci, pi, itemResult, toolSchemas, true)
 	}
 	if ci, pi, exists := legacyAntigravityFunctionCallProvenanceLocation(
 		payload, itemResult, toolSchemas,
 	); exists {
 		return restoreAntigravityNativeFunctionCallReplay(
-			payload, ci, pi, itemResult, false, legacyAntigravityReplayItemContextMatches(payload, itemResult, ci),
+			payload, ci, pi, itemResult, nil, legacyAntigravityReplayItemContextMatches(payload, itemResult, ci),
 		)
 	}
 	if callID != "" {

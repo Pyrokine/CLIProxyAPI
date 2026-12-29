@@ -140,16 +140,7 @@ func TestAntigravityExecutorCountTokensSanitizesGeminiToolHistory(t *testing.T) 
 			OriginalRequest: payload,
 		},
 	)
-	if errCount != nil {
-		t.Fatalf("CountTokens() error = %v", errCount)
-	}
-	if len(upstreamBody) == 0 {
-		t.Fatal("countTokens upstream body was not captured")
-	}
-	if gjson.GetBytes(upstreamBody, "request.contents.#").Int() != 3 ||
-		gjson.GetBytes(upstreamBody, "request.contents.0.role").String() != "user" {
-		t.Fatalf("native leading user boundary is missing: %s", upstreamBody)
-	}
+	assertAntigravityCountHistory(t, upstreamBody, errCount)
 	if got := gjson.GetBytes(
 		upstreamBody, "request.contents.1.parts.0.thoughtSignature",
 	).String(); got != nativeSignature {
@@ -222,16 +213,7 @@ func TestAntigravityExecutorCountTokensReconstructsCompactedClaudeToolCall(t *te
 		t.Fatal("failed to cache native tool provenance")
 	}
 	_, errCount := exec.CountTokens(context.Background(), auth, req, opts)
-	if errCount != nil {
-		t.Fatalf("CountTokens() error = %v", errCount)
-	}
-	if len(upstreamBody) == 0 {
-		t.Fatal("countTokens upstream body was not captured")
-	}
-	if gjson.GetBytes(upstreamBody, "request.contents.#").Int() != 3 ||
-		gjson.GetBytes(upstreamBody, "request.contents.0.role").String() != "user" {
-		t.Fatalf("native leading user boundary is missing: %s", upstreamBody)
-	}
+	assertAntigravityCountHistory(t, upstreamBody, errCount)
 	call := gjson.GetBytes(upstreamBody, "request.contents.1.parts.0")
 	if call.Get("functionCall.id").String() != nativeID || call.Get("functionCall.name").String() != "Bash" ||
 		call.Get("thoughtSignature").String() != nativeSignature {
@@ -345,5 +327,19 @@ func TestAntigravityExecutor_GeminiTargetPreservesGeminiThinkingCarrier(t *testi
 	}
 	if got := content[1].Get("signature").String(); got != validSignature {
 		t.Fatalf("preserved signature = %q, want Gemini carrier", got)
+	}
+}
+
+func assertAntigravityCountHistory(t *testing.T, upstreamBody []byte, errCount error) {
+	t.Helper()
+	if errCount != nil {
+		t.Fatalf("CountTokens() error = %v", errCount)
+	}
+	if len(upstreamBody) == 0 {
+		t.Fatal("countTokens upstream body was not captured")
+	}
+	if gjson.GetBytes(upstreamBody, "request.contents.#").Int() != 3 ||
+		gjson.GetBytes(upstreamBody, "request.contents.0.role").String() != "user" {
+		t.Fatalf("native leading user boundary is missing: %s", upstreamBody)
 	}
 }

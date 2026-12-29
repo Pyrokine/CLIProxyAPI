@@ -71,10 +71,12 @@ func TestGeminiTypedToolSignaturesAndContents(t *testing.T) {
 	if err := ValidateGeminiFunctionCallPairing(body); err != nil {
 		t.Fatalf("explicit empty array priority changed: %v", err)
 	}
-	carrier := deleteGeminiPartThoughtSignatureFields([]byte(
-		`{"text":"keep","extra_content":{"google":{"thoughtSignature":"remove","other":7}},` +
-			`"functionCall":{"args":{"thoughtSignature":"keep"}}}`,
-	))
+	carrier := deleteGeminiPartThoughtSignatureFields(
+		[]byte(
+			`{"text":"keep","extra_content":{"google":{"thoughtSignature":"remove","other":7}},` +
+				`"functionCall":{"args":{"thoughtSignature":"keep"}}}`,
+		),
+	)
 	if gjson.GetBytes(carrier, "extra_content.google.thoughtSignature").Exists() || gjson.GetBytes(
 		carrier, "extra_content.google.other",
 	).Int() != 7 || gjson.GetBytes(carrier, "functionCall.args.thoughtSignature").Str != "keep" {

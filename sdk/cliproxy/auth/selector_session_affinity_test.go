@@ -27,6 +27,46 @@ func (affinityLastSelector) Pick(
 	return auths[len(auths)-1], nil
 }
 
+func TestSessionAffinityCallerScope(t *testing.T) {
+	s := NewSessionAffinitySelector(affinityLastSelector{})
+	defer s.Stop()
+	auths := []*Auth{{ID: "a"}, {ID: "b"}}
+	options := func(scope, body string) cliproxyexecutor.Options {
+		return cliproxyexecutor.Options{
+			OriginalRequest: []byte(body), Metadata: map[string]any{
+				cliproxyexecutor.CallerScopeMetadataKey:          scope,
+				cliproxyexecutor.SessionAffinityModelMetadataKey: "model",
+			},
+		}
+	}
+	const root = `{"session_id":"shared"}`
+	const child = `{"session_id":"child","parent_session_id":"shared"}`
+	for _, step := range []struct {
+		scope, body, want string
+		available         []*Auth
+	}{
+		{"A", root, "a", auths[:1]}, {"B", root, "b", auths},
+		{"B", root, "b", auths}, {"A", root, "a", auths},
+		{"A", child, "a", auths}, {"B", child, "b", auths},
+		{"", root, "b", auths},
+	} {
+		opts := options(step.scope, step.body)
+		got, err := s.Pick(t.Context(), "gemini", "model", opts, step.available)
+		if err != nil || got == nil || got.ID != step.want {
+			t.Fatalf("%s %s: got %v, %v; want %s", step.scope, step.body, got, err, step.want)
+		}
+		s.RecordResult("gemini", "model", opts, got.ID, true)
+	}
+	s.Remember("gemini", options("B", root), auths[0])
+	s.RecordResult("gemini", "model", options("B", root), "a", false)
+	for scope, want := range map[string]string{"A": "a", "B": "", "": "b"} {
+		got, state := s.lookupAffinity("gemini", "model", "shared", scope)
+		if got != want {
+			t.Fatalf("%q: %q, %s; want %q", scope, got, state, want)
+		}
+	}
+}
+
 func TestSessionAffinitySubagentInheritanceCanBeDisabled(t *testing.T) {
 	t.Parallel()
 

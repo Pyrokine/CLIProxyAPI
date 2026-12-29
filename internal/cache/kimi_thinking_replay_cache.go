@@ -7,14 +7,12 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"sort"
 	"strings"
 	"sync"
 	"time"
 
 	homekv "github.com/Pyrokine/CLIProxyAPI/v6/internal/home"
 	"github.com/google/uuid"
-	"github.com/tidwall/gjson"
 )
 
 const (
@@ -80,52 +78,13 @@ type kimiThinkingReplayKVClient interface {
 	KVExpire(ctx context.Context, key string, ttl time.Duration) (bool, error)
 }
 
-var currentKimiThinkingReplayKVClient = func() (kimiThinkingReplayKVClient, bool, error) {
-	client := homekv.Current()
-	if client == nil {
-		return nil, false, nil
-	}
-	if !client.Enabled() {
-		return nil, true, fmt.Errorf("home kv store unavailable: %w", homekv.ErrDisabled)
-	}
-	if !client.HeartbeatOK() {
-		return nil, true, fmt.Errorf("home kv store unavailable: %w", homekv.ErrNotConnected)
-	}
-	return client, true, nil
-}
+var currentKimiThinkingReplayKVClient = currentReplayClient[kimiThinkingReplayKVClient]
+var errKimiReplayCAS = fmt.Errorf("home kv store unavailable: %w", homekv.ErrCompareAndSwapUnsupported)
 
 func kimiThinkingReplayRuntime(
 	ctx context.Context,
 ) (client kimiThinkingReplayKVClient, homeMode bool, scopeID string, err error) {
-	if scope, ok := homekv.ClientScopeFromContext(ctx); ok {
-		scopeID = strings.TrimSpace(scope.ID)
-		if !scope.Enabled {
-			return nil, false, scopeID, nil
-		}
-		if scope.Client == nil {
-			return nil, true, scopeID, fmt.Errorf("home kv store unavailable: %w", homekv.ErrNotConnected)
-		}
-		if !scope.Client.Enabled() {
-			return nil, true, scopeID, fmt.Errorf("home kv store unavailable: %w", homekv.ErrDisabled)
-		}
-		if !scope.Client.HeartbeatOK() {
-			return nil, true, scopeID, fmt.Errorf("home kv store unavailable: %w", homekv.ErrNotConnected)
-		}
-		scopedClient, ok := scope.Client.(kimiThinkingReplayKVClient)
-		if !ok {
-			return nil, true, scopeID, fmt.Errorf(
-				"home kv store unavailable: %w",
-				homekv.ErrCompareAndSwapUnsupported,
-			)
-		}
-		return scopedClient, true, scopeID, nil
-	}
-
-	client, homeMode, err = currentKimiThinkingReplayKVClient()
-	if scoped, ok := client.(interface{ RuntimeScopeID() string }); ok {
-		scopeID = strings.TrimSpace(scoped.RuntimeScopeID())
-	}
-	return client, homeMode, scopeID, err
+	return replayRuntime(ctx, currentKimiThinkingReplayKVClient, errKimiReplayCAS)
 }
 
 // GetKimiThinkingReplayWithSnapshotRequired retrieves replay content and the exact cache state read.
@@ -142,10 +101,10 @@ func GetKimiThinkingReplayWithSnapshotRequired(
 		ctx = context.Background()
 	}
 	client, homeMode, scopeID, errClient := kimiThinkingReplayRuntime(ctx)
+	if errClient != nil {
+		return nil, KimiThinkingReplaySnapshot{}, false, errClient
+	}
 	if homeMode {
-		if errClient != nil {
-			return nil, KimiThinkingReplaySnapshot{}, false, errClient
-		}
 		kvKey := kimiThinkingReplayKVKey(modelFamily, sessionKey)
 		raw, errRead := readOrReserveKimiThinkingReplayHomeValue(ctx, client, kvKey)
 		if errRead != nil {
@@ -161,22 +120,13 @@ func GetKimiThinkingReplayWithSnapshotRequired(
 			return nil, KimiThinkingReplaySnapshot{}, false, fmt.Errorf("invalid kimi thinking replay content")
 		}
 		snapshot.generation = generation
-		refreshed, errExpire := client.KVExpire(ctx, kvKey, kimiThinkingReplayCacheTTL)
-		if errExpire != nil {
-			return nil, KimiThinkingReplaySnapshot{}, false, errExpire
-		}
-		if !refreshed {
-			return nil, KimiThinkingReplaySnapshot{}, false, fmt.Errorf(
-				"kimi thinking replay state expired during read",
-			)
+		if err := refreshThinkingReplayTTL(ctx, client, kvKey, kimiThinkingReplayCacheTTL, "kimi"); err != nil {
+			return nil, KimiThinkingReplaySnapshot{}, false, err
 		}
 		if deleted {
 			return nil, snapshot, false, nil
 		}
 		return content, snapshot, true, nil
-	}
-	if errClient != nil {
-		return nil, KimiThinkingReplaySnapshot{}, false, errClient
 	}
 
 	key = kimiThinkingReplayLocalCacheKey(scopeID, key)
@@ -229,25 +179,17 @@ func ReplaceKimiThinkingReplayIfUnchanged(
 	cloned := append([]byte(nil), content...)
 	generation := uuid.NewString()
 	client, homeMode, scopeID, errClient := kimiThinkingReplayRuntime(ctx)
+	if errClient != nil {
+		return false, errClient
+	}
 	if homeMode {
-		if errClient != nil {
-			return false, errClient
-		}
 		raw, errMarshal := marshalKimiThinkingReplayHomeValue(generation, false, cloned)
 		if errMarshal != nil {
 			return false, errMarshal
 		}
-		return client.KVCompareAndSwap(
-			ctx,
-			kimiThinkingReplayKVKey(modelFamily, sessionKey),
-			snapshot.raw,
-			snapshot.found,
-			raw,
-			kimiThinkingReplayCacheTTL,
+		return snapshot.compareAndSwap(
+			ctx, client, kimiThinkingReplayKVKey(modelFamily, sessionKey), raw, kimiThinkingReplayCacheTTL,
 		)
-	}
-	if errClient != nil {
-		return false, errClient
 	}
 
 	key = kimiThinkingReplayLocalCacheKey(scopeID, key)
@@ -288,25 +230,17 @@ func DeleteKimiThinkingReplayIfUnchanged(
 	}
 	generation := uuid.NewString()
 	client, homeMode, scopeID, errClient := kimiThinkingReplayRuntime(ctx)
+	if errClient != nil {
+		return false, errClient
+	}
 	if homeMode {
-		if errClient != nil {
-			return false, errClient
-		}
 		tombstone, errMarshal := marshalKimiThinkingReplayHomeValue(generation, true, nil)
 		if errMarshal != nil {
 			return false, errMarshal
 		}
-		return client.KVCompareAndSwap(
-			ctx,
-			kimiThinkingReplayKVKey(modelFamily, sessionKey),
-			snapshot.raw,
-			snapshot.found,
-			tombstone,
-			kimiThinkingReplayCacheTTL,
+		return snapshot.compareAndSwap(
+			ctx, client, kimiThinkingReplayKVKey(modelFamily, sessionKey), tombstone, kimiThinkingReplayCacheTTL,
 		)
-	}
-	if errClient != nil {
-		return false, errClient
 	}
 
 	key = kimiThinkingReplayLocalCacheKey(scopeID, key)
@@ -408,11 +342,9 @@ func marshalKimiThinkingReplayHomeValue(
 }
 
 func decodeKimiThinkingReplayHomeValue(raw []byte) ([]byte, string, bool, bool) {
-	if len(raw) == 0 || len(raw) > kimiThinkingReplayCacheMaxSerializedBytes || !gjson.ValidBytes(raw) {
-		return nil, "", false, false
-	}
 	var value kimiThinkingReplayHomeValue
-	if errUnmarshal := json.Unmarshal(raw, &value); errUnmarshal != nil || strings.TrimSpace(value.Generation) == "" {
+	if !decodeThinkingReplayValue(raw, kimiThinkingReplayCacheMaxSerializedBytes, &value) ||
+		strings.TrimSpace(value.Generation) == "" {
 		return nil, "", false, false
 	}
 	if value.Deleted {
@@ -467,24 +399,9 @@ func kimiThinkingReplayHashKeyPart(value string) string {
 }
 
 func validKimiThinkingReplayContent(content []byte) bool {
-	if len(content) == 0 || len(content) > KimiThinkingReplayCacheMaxBytesPerEntry || !gjson.ValidBytes(content) {
-		return false
-	}
-	root := gjson.ParseBytes(content)
-	if !root.IsArray() {
-		return false
-	}
-	blocks := root.Array()
-	if len(blocks) == 0 || len(blocks) > KimiThinkingReplayCacheMaxBlocksPerEntry {
-		return false
-	}
-	for _, block := range blocks {
-		if !block.IsObject() || block.Get("type").Type != gjson.String ||
-			strings.TrimSpace(block.Get("type").String()) == "" {
-			return false
-		}
-	}
-	return true
+	return validThinkingReplayBlocks(
+		content, KimiThinkingReplayCacheMaxBytesPerEntry, KimiThinkingReplayCacheMaxBlocksPerEntry,
+	)
 }
 
 func enforceKimiThinkingReplayLimitsLocked() {
@@ -499,29 +416,14 @@ func enforceKimiThinkingReplayLimitsLocked() {
 }
 
 func evictOldestKimiThinkingReplayEntriesLocked(count int) {
-	if count <= 0 || len(kimiThinkingReplayEntries) == 0 {
-		return
-	}
-	type candidate struct {
-		key       string
-		timestamp time.Time
-	}
-	candidates := make([]candidate, 0, len(kimiThinkingReplayEntries))
-	for key, entry := range kimiThinkingReplayEntries {
-		candidates = append(candidates, candidate{key: key, timestamp: entry.Timestamp})
-	}
-	sort.Slice(
-		candidates, func(i, j int) bool {
-			return candidates[i].timestamp.Before(candidates[j].timestamp)
-		},
+	candidates := oldestReplayEntries(
+		kimiThinkingReplayEntries, count,
+		func(e kimiThinkingReplayEntry) time.Time { return e.Timestamp },
 	)
-	if count > len(candidates) {
-		count = len(candidates)
-	}
-	for i := 0; i < count; i++ {
-		entry := kimiThinkingReplayEntries[candidates[i].key]
+	for _, candidate := range candidates {
+		entry := kimiThinkingReplayEntries[candidate.key]
 		kimiThinkingReplayTotalBytes -= len(entry.Content)
-		delete(kimiThinkingReplayEntries, candidates[i].key)
+		delete(kimiThinkingReplayEntries, candidate.key)
 	}
 }
 

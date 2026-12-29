@@ -79,10 +79,11 @@ func TestStaleClientSecretIssuancePreservesNewGenerationAcrossIssuers(t *testing
 	request := httptest.NewRequest(http.MethodPost, "/calls", nil)
 	request.Header.Set("Authorization", "Bearer "+issued.Value)
 	authorization, matched, err := handler.AuthenticateClientSecret(request)
-	if err != nil || !matched || authorization.IssuerGeneration != 2 || authorization.IssuerPrincipal != "new-issuer" {
-		t.Fatalf(
-			"new credential was removed: matched=%t generation=%d err=%v", matched, authorization.IssuerGeneration, err,
-		)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !matched || authorization.IssuerGeneration != 2 || authorization.IssuerPrincipal != "new-issuer" {
+		t.Fatalf("new credential was removed: matched=%t generation=%d", matched, authorization.IssuerGeneration)
 	}
 }
 

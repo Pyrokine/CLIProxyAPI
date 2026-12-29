@@ -1,6 +1,7 @@
 package chat_completions
 
 import (
+	"slices"
 	"testing"
 
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/signature"
@@ -130,35 +131,22 @@ func TestConvertOpenAIRequestToAntigravityScopesRepeatedToolIDs(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var calls, results []gjson.Result
+	var calls, names, results []string
 	for _, turn := range gjson.GetBytes(out, "request.contents").Array() {
 		for _, part := range turn.Get("parts").Array() {
 			if call := part.Get("functionCall"); call.Exists() {
-				calls = append(calls, call)
+				calls = append(calls, call.Get("name").String())
 			}
 			if result := part.Get("functionResponse"); result.Exists() {
-				results = append(results, result)
+				names = append(names, result.Get("name").String())
+				results = append(results, result.Get("response.result").String())
 			}
 		}
 	}
-	if len(calls) != 2 || len(results) != 2 {
-		t.Fatalf("function calls = %d, results = %d, want 2 each; output=%s", len(calls), len(results), out)
-	}
-	for index, want := range []struct{ name, result string }{
-		{name: "lookup", result: "first result"},
-		{name: "calculate", result: "second result"},
-	} {
-		if calls[index].Get("name").String() != want.name || results[index].Get("name").String() != want.name ||
-			results[index].Get("response.result").String() != want.result {
-			t.Fatalf(
-				"turn %d call = %s, result = %s; want %s / %s",
-				index,
-				calls[index].Raw,
-				results[index].Raw,
-				want.name,
-				want.result,
-			)
-		}
+	wantNames := []string{"lookup", "calculate"}
+	if !slices.Equal(calls, wantNames) || !slices.Equal(names, wantNames) ||
+		!slices.Equal(results, []string{"first result", "second result"}) {
+		t.Fatalf("reused tool ID crossed turns: calls=%q names=%q results=%q; output=%s", calls, names, results, out)
 	}
 }
 

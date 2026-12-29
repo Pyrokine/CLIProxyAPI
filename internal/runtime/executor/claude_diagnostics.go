@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
+	"fmt"
 	"strings"
 
 	claudeauth "github.com/Pyrokine/CLIProxyAPI/v6/internal/auth/claude"
@@ -75,7 +76,7 @@ func injectClaudeDiagnostics(
 func prepareClaudeContinuity(
 	body, continuityBody []byte,
 	auth *cliproxyauth.Auth,
-	sessionID string,
+	sessionID, callerScope string,
 	executionMetadata, signing, diagnosticsAllowed, diagnosticsTouched bool,
 ) ([]byte, claudeDiagnosticsRequestState) {
 	if helps.IsClaudeProbeOrHelperRequest(body) {
@@ -84,17 +85,23 @@ func prepareClaudeContinuity(
 	if len(continuityBody) == 0 {
 		continuityBody = body
 	}
+	identity := claudeDiagnosticsCredentialIdentity(auth)
+	if identity == "" {
+		return body, claudeDiagnosticsRequestState{}
+	}
+	owner := fmt.Sprintf("%q/%q/%q", callerScope, identity, helps.ClaudeCredentialAccountUUID(auth))
 	previousRequest, explicitPrompt := helps.ExtractClaudeBillingTags(continuityBody)
+	newPrompt := helps.IsClaudeNewPromptTurn(continuityBody)
 	key, sequence, previousMessage, storedRequest, prompt := helps.BeginClaudeContinuity(
-		claudeDiagnosticsCredentialIdentity(auth), sessionID, helps.IsClaudeNewPromptTurn(continuityBody),
-		explicitPrompt,
+		owner, sessionID, newPrompt, explicitPrompt,
 	)
 	if key == "" {
 		return body, claudeDiagnosticsRequestState{}
 	}
-	if explicitPrompt == "" && !executionMetadata &&
-		(previousMessage == "" || helps.IsClaudeNewPromptTurn(continuityBody)) {
-		prompt = helps.ClaudeDeterministicPromptID("cpa:prompt:" + claudeBillingFingerprintMessageText(continuityBody))
+	if explicitPrompt == "" && !executionMetadata && (previousMessage == "" || newPrompt) {
+		prompt = helps.ClaudeDeterministicPromptID(
+			"cpa:prompt:" + key + "\x00" + claudeBillingFingerprintMessageText(continuityBody),
+		)
 	}
 	if executionMetadata || previousRequest != "" {
 		if storedRequest != "" {
@@ -108,7 +115,7 @@ func prepareClaudeContinuity(
 		_, value, _ := strings.Cut(billing, "cc_entrypoint=")
 		entrypoint, _, _ = strings.Cut(value, ";")
 	}
-	turn := helps.NextClaudeBillingTurn(key, helps.IsClaudeNewPromptTurn(continuityBody), entrypoint, continuityBody)
+	turn := helps.NextClaudeBillingTurn(key, newPrompt, entrypoint, continuityBody)
 	state := claudeDiagnosticsRequestState{
 		key: key, sequence: sequence, promptID: prompt, previousMessageID: previousMessage,
 		billingTurn: turn, diagnostics: !diagnosticsTouched,

@@ -6,7 +6,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -26,14 +25,9 @@ const (
 	xaiReasoningReplayCacheMaxEntryBytes  = 1024 * 1024
 )
 
-type xaiReasoningReplayEntry struct {
-	Items     [][]byte
-	Timestamp time.Time
-}
-
 var (
 	xaiReasoningReplayMu      sync.Mutex
-	xaiReasoningReplayEntries = make(map[string]xaiReasoningReplayEntry)
+	xaiReasoningReplayEntries = make(map[string]reasoningReplayEntry)
 )
 
 type xaiReasoningReplayKVClient interface {
@@ -43,45 +37,12 @@ type xaiReasoningReplayKVClient interface {
 	KVExpire(ctx context.Context, key string, ttl time.Duration) (bool, error)
 }
 
-var currentXAIReasoningReplayKVClient = func() (xaiReasoningReplayKVClient, bool, error) {
-	client := home.Current()
-	if client == nil {
-		return nil, false, nil
-	}
-	if !client.Enabled() {
-		return nil, true, fmt.Errorf("home kv store unavailable: %w", home.ErrDisabled)
-	}
-	if !client.HeartbeatOK() {
-		return nil, true, fmt.Errorf("home kv store unavailable: %w", home.ErrNotConnected)
-	}
-	return client, true, nil
-}
+var currentXAIReasoningReplayKVClient = currentReplayClient[xaiReasoningReplayKVClient]
 
 func xaiReasoningReplayRuntime(
 	ctx context.Context,
 ) (client xaiReasoningReplayKVClient, homeMode bool, scopeID string, err error) {
-	if scope, ok := home.ClientScopeFromContext(ctx); ok {
-		scopeID = strings.TrimSpace(scope.ID)
-		if !scope.Enabled {
-			return nil, false, scopeID, nil
-		}
-		if scope.Client == nil {
-			return nil, true, scopeID, fmt.Errorf("home kv store unavailable: %w", home.ErrNotConnected)
-		}
-		if !scope.Client.Enabled() {
-			return nil, true, scopeID, fmt.Errorf("home kv store unavailable: %w", home.ErrDisabled)
-		}
-		if !scope.Client.HeartbeatOK() {
-			return nil, true, scopeID, fmt.Errorf("home kv store unavailable: %w", home.ErrNotConnected)
-		}
-		return scope.Client, true, scopeID, nil
-	}
-
-	client, homeMode, err = currentXAIReasoningReplayKVClient()
-	if scoped, ok := client.(interface{ RuntimeScopeID() string }); ok {
-		scopeID = strings.TrimSpace(scoped.RuntimeScopeID())
-	}
-	return client, homeMode, scopeID, err
+	return replayRuntime(ctx, currentXAIReasoningReplayKVClient, home.ErrCompareAndSwapUnsupported)
 }
 
 func XAIReasoningReplayItems(modelName, sessionKey string, items [][]byte) bool {
@@ -156,7 +117,7 @@ func StoreXAIReasoningReplayItems(
 	now := time.Now()
 	xaiReasoningReplayMu.Lock()
 	defer xaiReasoningReplayMu.Unlock()
-	xaiReasoningReplayEntries[key] = xaiReasoningReplayEntry{Items: normalized, Timestamp: now}
+	xaiReasoningReplayEntries[key] = reasoningReplayEntry{Items: normalized, Timestamp: now}
 	if len(xaiReasoningReplayEntries) > xaiReasoningReplayCacheMaxEntries {
 		evictOldestXAIReasoningReplayEntries(xaiReasoningReplayCacheEvictBatchSize)
 	}
@@ -216,17 +177,8 @@ func GetXAIReasoningReplayItemsRequired(
 	now := time.Now()
 	xaiReasoningReplayMu.Lock()
 	defer xaiReasoningReplayMu.Unlock()
-	entry, ok := xaiReasoningReplayEntries[key]
-	if !ok {
-		return nil, false, nil
-	}
-	if now.Sub(entry.Timestamp) > xaiReasoningReplayCacheTTL {
-		delete(xaiReasoningReplayEntries, key)
-		return nil, false, nil
-	}
-	entry.Timestamp = now
-	xaiReasoningReplayEntries[key] = entry
-	return cloneXAIReasoningReplayItems(entry.Items), true, nil
+	items, found := readReasoningReplayLocked(xaiReasoningReplayEntries, key, now, xaiReasoningReplayCacheTTL)
+	return items, found, nil
 }
 
 func DeleteXAIReasoningReplayItemRequired(ctx context.Context, modelName, sessionKey string) error {
@@ -254,7 +206,7 @@ func DeleteXAIReasoningReplayItemRequired(ctx context.Context, modelName, sessio
 
 func ClearXAIReasoningReplayCache() {
 	xaiReasoningReplayMu.Lock()
-	xaiReasoningReplayEntries = make(map[string]xaiReasoningReplayEntry)
+	xaiReasoningReplayEntries = make(map[string]reasoningReplayEntry)
 	xaiReasoningReplayMu.Unlock()
 }
 
@@ -318,7 +270,7 @@ func normalizeXAIReasoningReplayItem(item []byte) ([]byte, bool) {
 	case "message":
 		return normalizeXAIReasoningReplayMessageItem(itemResult)
 	case "function_call":
-		return normalizeXAIReasoningReplayFunctionCallItem(itemResult)
+		return normalizeReplayFunctionCall(itemResult, strings.TrimSpace(itemResult.Get("namespace").String()))
 	case "custom_tool_call":
 		return normalizeReasoningReplayCustomToolCallItem(itemResult)
 	default:
@@ -387,54 +339,13 @@ func normalizeXAIReasoningReplayMessageItem(itemResult gjson.Result) ([]byte, bo
 	return normalized, true
 }
 
-func normalizeXAIReasoningReplayFunctionCallItem(itemResult gjson.Result) ([]byte, bool) {
-	callID := strings.TrimSpace(itemResult.Get("call_id").String())
-	name := strings.TrimSpace(itemResult.Get("name").String())
-	arguments := itemResult.Get("arguments")
-	if callID == "" || name == "" || arguments.Type != gjson.String {
-		return nil, false
-	}
-
-	normalized := []byte(`{"type":"function_call"}`)
-	normalized, _ = sjson.SetBytes(normalized, "call_id", callID)
-	normalized, _ = sjson.SetBytes(normalized, "name", name)
-	if namespace := strings.TrimSpace(itemResult.Get("namespace").String()); namespace != "" {
-		normalized, _ = sjson.SetBytes(normalized, "namespace", namespace)
-	}
-	normalized, _ = sjson.SetBytes(normalized, "arguments", arguments.String())
-	return normalized, true
-}
-
-func cloneXAIReasoningReplayItems(items [][]byte) [][]byte {
-	cloned := make([][]byte, 0, len(items))
-	for _, item := range items {
-		cloned = append(cloned, append([]byte(nil), item...))
-	}
-	return cloned
-}
-
 func evictOldestXAIReasoningReplayEntries(count int) {
-	if count <= 0 || len(xaiReasoningReplayEntries) == 0 {
-		return
-	}
-	type candidate struct {
-		key       string
-		timestamp time.Time
-	}
-	candidates := make([]candidate, 0, len(xaiReasoningReplayEntries))
-	for key, entry := range xaiReasoningReplayEntries {
-		candidates = append(candidates, candidate{key: key, timestamp: entry.Timestamp})
-	}
-	sort.Slice(
-		candidates, func(i, j int) bool {
-			return candidates[i].timestamp.Before(candidates[j].timestamp)
-		},
+	candidates := oldestReplayEntries(
+		xaiReasoningReplayEntries, count,
+		func(e reasoningReplayEntry) time.Time { return e.Timestamp },
 	)
-	if count > len(candidates) {
-		count = len(candidates)
-	}
-	for i := 0; i < count; i++ {
-		delete(xaiReasoningReplayEntries, candidates[i].key)
+	for _, candidate := range candidates {
+		delete(xaiReasoningReplayEntries, candidate.key)
 	}
 }
 

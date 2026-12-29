@@ -51,19 +51,12 @@ func TestClaudeUtlsNegotiatedHTTPProtocolReusesHandshake(t *testing.T) {
 					defer server.Close()
 					ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 					defer cancel()
-					addr := server.Listener.Addr().String()
-					conn, err := (&net.Dialer{}).DialContext(ctx, "tcp", addr)
-					if err != nil {
-						t.Fatal(err)
-					}
-					tracked := &trackedClaudeNetConn{Conn: conn}
+					addr, tracked, roots := dialClaudeProtocolTest(t, ctx, server)
 					defer func(closeResource func() error) { _ = closeResource() }(tracked.Close)
-					roots := x509.NewCertPool()
-					roots.AddCert(server.Certificate())
 					tlsConn := utls.UClient(
 						tracked, &utls.Config{ServerName: "127.0.0.1", RootCAs: roots}, utls.HelloChrome_Auto,
 					)
-					if err = tlsConn.HandshakeContext(ctx); err != nil {
+					if err := tlsConn.HandshakeContext(ctx); err != nil {
 						t.Fatal(err)
 					}
 					if got := tlsConn.ConnectionState().NegotiatedProtocol; got != protocol {
@@ -127,20 +120,13 @@ func TestClaudeUtlsUnsupportedALPNClosesConnection(t *testing.T) {
 	defer server.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
-	addr := server.Listener.Addr().String()
-	conn, err := (&net.Dialer{}).DialContext(ctx, "tcp", addr)
-	if err != nil {
-		t.Fatal(err)
-	}
-	tracked := &trackedClaudeNetConn{Conn: conn}
+	addr, tracked, roots := dialClaudeProtocolTest(t, ctx, server)
 	defer func(closeResource func() error) { _ = closeResource() }(tracked.Close)
-	roots := x509.NewCertPool()
-	roots.AddCert(server.Certificate())
 	tlsConn := utls.UClient(
 		tracked, &utls.Config{ServerName: "127.0.0.1", RootCAs: roots, NextProtos: []string{"fixture-unsupported"}},
 		utls.HelloGolang,
 	)
-	if err = tlsConn.HandshakeContext(ctx); err != nil {
+	if err := tlsConn.HandshakeContext(ctx); err != nil {
 		t.Fatal(err)
 	}
 	clientConn, err := initializeClaudeHTTPClientConn(ctx, addr, tlsConn, nil)
@@ -150,4 +136,19 @@ func TestClaudeUtlsUnsupportedALPNClosesConnection(t *testing.T) {
 	if tracked.closeCount.Load() != 1 {
 		t.Fatalf("close count = %d, want 1", tracked.closeCount.Load())
 	}
+}
+
+func dialClaudeProtocolTest(t *testing.T, ctx context.Context, server *httptest.Server) (
+	string, *trackedClaudeNetConn, *x509.CertPool,
+) {
+	t.Helper()
+	addr := server.Listener.Addr().String()
+	conn, err := (&net.Dialer{}).DialContext(ctx, "tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tracked := &trackedClaudeNetConn{Conn: conn}
+	roots := x509.NewCertPool()
+	roots.AddCert(server.Certificate())
+	return addr, tracked, roots
 }

@@ -267,7 +267,9 @@ func (s *SessionAffinitySelector) pickStickyForModelWithRule(
 
 	isFork := metadataBool(opts.Metadata, cliproxyexecutor.IsForkMetadataKey)
 	isSubagent := !isFork && isSubagentSession(primaryID, parentID)
-	cacheKey, parentKey, aliasParent := affinityCacheKeys(provider, model, primaryID, parentID, isFork, isSubagent)
+	cacheKey, parentKey, aliasParent := affinityCacheKeys(
+		provider, model, primaryID, parentID, isFork, isSubagent, opts.Metadata,
+	)
 	bind := func(authID string) {
 		if aliasParent && parentKey != "" {
 			s.cache.SetAliases(authID, cacheKey, parentKey)
@@ -396,7 +398,9 @@ func (s *SessionAffinitySelector) Remember(provider string, opts cliproxyexecuto
 	setCanonicalSessionMetadata(opts.Metadata, primaryID, parentID)
 	isFork := metadataBool(opts.Metadata, cliproxyexecutor.IsForkMetadataKey)
 	isSubagent := !isFork && isSubagentSession(primaryID, parentID)
-	cacheKey, parentKey, aliasParent := affinityCacheKeys(provider, model, primaryID, parentID, isFork, isSubagent)
+	cacheKey, parentKey, aliasParent := affinityCacheKeys(
+		provider, model, primaryID, parentID, isFork, isSubagent, opts.Metadata,
+	)
 	if aliasParent && parentKey != "" {
 		s.cache.SetAliases(auth.ID, cacheKey, parentKey)
 		return
@@ -501,7 +505,9 @@ func (s *SessionAffinitySelector) RecordResult(
 	parentID = cliproxysession.BoundSessionIdentity(parentID)
 	isFork := metadataBool(opts.Metadata, cliproxyexecutor.IsForkMetadataKey)
 	isSubagent := !isFork && isSubagentSession(primaryID, parentID)
-	cacheKey, parentKey, aliasParent := affinityCacheKeys(provider, model, primaryID, parentID, isFork, isSubagent)
+	cacheKey, parentKey, aliasParent := affinityCacheKeys(
+		provider, model, primaryID, parentID, isFork, isSubagent, opts.Metadata,
+	)
 	if success {
 		s.cache.Touch(cacheKey, authID)
 		if aliasParent && parentKey != "" {
@@ -652,6 +658,13 @@ func (s *SessionAffinitySelector) LookupAffinity(
 	sessionID string,
 	authFilters ...func(string) bool,
 ) (string, string) {
+	return s.lookupAffinity(provider, model, sessionID, "", authFilters...)
+}
+
+func (s *SessionAffinitySelector) lookupAffinity(
+	provider, model, sessionID, scope string,
+	authFilters ...func(string) bool,
+) (string, string) {
 	if s == nil || s.cache == nil {
 		return "", "unsupported"
 	}
@@ -693,7 +706,7 @@ func (s *SessionAffinitySelector) LookupAffinity(
 	for _, candidateProvider := range providers {
 		for _, candidate := range candidates {
 			bounded := cliproxysession.BoundSessionIdentity(candidate)
-			key := candidateProvider + "::" + bounded + "::" + modelKey
+			key := affinityCacheKey(candidateProvider, modelKey, bounded, scope)
 			if authID, ok := s.cache.Get(key); ok && authID != "" &&
 				(authFilter == nil || authFilter(authID)) {
 				foundAuths[authID] = struct{}{}
@@ -706,7 +719,10 @@ func (s *SessionAffinitySelector) LookupAffinity(
 			if !ok || len(authIDs) == 0 {
 				continue
 			}
-			namespaceProvider, namespaceModel, _, parsed := parseLCPNamespace(namespace)
+			namespaceProvider, namespaceModel, caller, parsed := parseLCPNamespace(namespace)
+			if scope != "" && (!parsed || caller != scope) {
+				continue
+			}
 			if parsed && ((provider != "mixed" && namespaceProvider != "mixed" &&
 				canonicalLCPProvider(namespaceProvider) != canonicalLCPProvider(provider)) ||
 				namespaceModel != modelKey) {
@@ -765,14 +781,27 @@ func availableAffinityAuths(
 	return available
 }
 
-func affinityCacheKeys(provider, model, primaryID, parentID string, isFork, isSubagent bool) (string, string, bool) {
+func affinityCacheKey(provider, model, id, scope string) string {
+	if scope == "" {
+		return provider + "::" + id + "::" + model
+	}
+	// 会话名可以包含分隔符，带作用域的绑定按字段编码
+	return fmt.Sprintf("caller:%q:%q:%q:%q", scope, provider, id, model)
+}
+
+func affinityCacheKeys(
+	provider, model, primaryID, parentID string,
+	isFork, isSubagent bool,
+	metadata map[string]any,
+) (string, string, bool) {
+	scope := sessionMetadataString(metadata, cliproxyexecutor.CallerScopeMetadataKey)
 	provider = strings.ToLower(strings.TrimSpace(provider))
 	modelKey := canonicalModelKey(model)
-	primaryKey := provider + "::" + primaryID + "::" + modelKey
+	primaryKey := affinityCacheKey(provider, modelKey, primaryID, scope)
 	if parentID == "" || parentID == primaryID {
 		return primaryKey, "", false
 	}
-	parentKey := provider + "::" + parentID + "::" + modelKey
+	parentKey := affinityCacheKey(provider, modelKey, parentID, scope)
 	return primaryKey, parentKey, !isFork && !isSubagent
 }
 

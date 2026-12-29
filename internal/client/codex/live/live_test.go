@@ -765,6 +765,15 @@ func installFakeMediaRelay(handler *Handler, relay mediaRelayFactory) {
 	handler.mediaRelayMu.Unlock()
 }
 
+func postMediaOffer(router *gin.Engine, boundary string) *httptest.ResponseRecorder {
+	body := multipartBody(boundary, "v=0\r\no=desktop-offer\r\n", `{"model":"gpt-live-1-codex"}`)
+	req := httptest.NewRequest(http.MethodPost, "/v1/live", strings.NewReader(body))
+	req.Header.Set("Content-Type", "multipart/form-data; boundary="+boundary)
+	recorder := httptest.NewRecorder()
+	router.ServeHTTP(recorder, req)
+	return recorder
+}
+
 func TestHandlerRelaysWebRTCMediaSDP(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	responseBody := &trackedResponseBody{Reader: strings.NewReader("v=0\r\no=upstream-answer\r\n")}
@@ -794,11 +803,7 @@ func TestHandlerRelaysWebRTCMediaSDP(t *testing.T) {
 	router.POST("/v1/live", handler.Handle)
 
 	const boundary = "media-relay-boundary"
-	body := multipartBody(boundary, "v=0\r\no=desktop-offer\r\n", `{"model":"gpt-live-1-codex"}`)
-	req := httptest.NewRequest(http.MethodPost, "/v1/live", strings.NewReader(body))
-	req.Header.Set("Content-Type", "multipart/form-data; boundary="+boundary)
-	recorder := httptest.NewRecorder()
-	router.ServeHTTP(recorder, req)
+	recorder := postMediaOffer(router, boundary)
 
 	if recorder.Code != http.StatusCreated {
 		t.Fatalf("status = %d, want %d; body=%s", recorder.Code, http.StatusCreated, recorder.Body.String())
@@ -955,11 +960,7 @@ func TestHandlerReleasesHomeSelectionWhenMediaSetupFails(t *testing.T) {
 	router.POST("/v1/live", handler.Handle)
 
 	const boundary = "home-media-error-boundary"
-	body := multipartBody(boundary, "v=0\r\no=desktop-offer\r\n", `{"model":"gpt-live-1-codex"}`)
-	req := httptest.NewRequest(http.MethodPost, "/v1/live", strings.NewReader(body))
-	req.Header.Set("Content-Type", "multipart/form-data; boundary="+boundary)
-	recorder := httptest.NewRecorder()
-	router.ServeHTTP(recorder, req)
+	recorder := postMediaOffer(router, boundary)
 
 	if recorder.Code != http.StatusBadGateway {
 		t.Fatalf("status = %d, want %d; body=%s", recorder.Code, http.StatusBadGateway, recorder.Body.String())

@@ -55,16 +55,7 @@ func TestAntigravityOriginalCachedThinkingReachesEveryEntry(t *testing.T) {
 						`"content":"next"}]}`,
 				)
 				wire := antigravityCachedThinkingWire(t, model, payload, mode)
-				found := false
-				for _, content := range gjson.GetBytes(wire, "request.contents").Array() {
-					for _, part := range content.Get("parts").Array() {
-						if part.Get("thought").Bool() && part.Get("text").String() == thinkingText &&
-							part.Get("thoughtSignature").String() == want {
-							found = true
-						}
-					}
-				}
-				if !found {
+				if !hasAntigravityCachedThinking(wire, thinkingText, want) {
 					t.Fatalf("cached thinking did not reach the final wire: %s", wire)
 				}
 			},
@@ -182,16 +173,7 @@ func TestAntigravityCAQSCacheFinalConsumer(t *testing.T) {
 						mode = "stream"
 					}
 					upstream := antigravityCachedThinkingWire(t, model, body, mode)
-					found := false
-					for _, content := range gjson.GetBytes(upstream, "request.contents").Array() {
-						for _, part := range content.Get("parts").Array() {
-							if part.Get("thought").Bool() && part.Get("text").String() == text &&
-								part.Get("thoughtSignature").String() == sig {
-								found = true
-							}
-						}
-					}
-					if !found {
+					if !hasAntigravityCachedThinking(upstream, text, sig) {
 						t.Fatalf("cached CAQS was not recovered unchanged in actual request: %s", upstream)
 					}
 				},
@@ -379,22 +361,7 @@ func TestAntigravitySignatureSanitizeKeepsSafeRequestDiagnostics(t *testing.T) {
 		for _, mode := range []string{"invalid", "missing", "unchanged", "info-level", "other-source"} {
 			t.Run(
 				model+"/"+mode, func(t *testing.T) {
-					logger := log.StandardLogger()
-					oldOutput, oldFormatter, oldLevel := logger.Out, logger.Formatter, logger.GetLevel()
-					var output bytes.Buffer
-					logger.SetOutput(&output)
-					logger.SetFormatter(&log.JSONFormatter{DisableTimestamp: true})
-					logger.SetLevel(log.DebugLevel)
-					if mode == "info-level" {
-						logger.SetLevel(log.InfoLevel)
-					}
-					t.Cleanup(
-						func() {
-							logger.SetOutput(oldOutput)
-							logger.SetFormatter(oldFormatter)
-							logger.SetLevel(oldLevel)
-						},
-					)
+					output := captureSignatureDiagnostics(t, mode)
 					signatureValue := "synthetic-private-signature"
 					if mode == "missing" {
 						signatureValue = ""
@@ -437,17 +404,7 @@ func TestAntigravitySignatureSanitizeKeepsSafeRequestDiagnostics(t *testing.T) {
 						bytes.Contains(got, []byte(`"type":"thinking"`)) {
 						t.Fatalf("incompatible thinking remains: %s", got)
 					}
-					var entries []map[string]any
-					for line := range bytes.SplitSeq(bytes.TrimSpace(output.Bytes()), []byte("\n")) {
-						if gjson.GetBytes(line, "component").String() != "signature_sanitizer" {
-							continue
-						}
-						var entry map[string]any
-						if err := json.Unmarshal(line, &entry); err != nil {
-							t.Fatal(err)
-						}
-						entries = append(entries, entry)
-					}
+					entries := signatureDiagnostics(t, output)
 					if mode == "unchanged" || mode == "info-level" || mode == "other-source" || cachedBypass {
 						if len(entries) != 0 {
 							t.Fatalf("unexpected diagnostics: %s", output.Bytes())
@@ -483,4 +440,53 @@ func TestAntigravitySignatureSanitizeKeepsSafeRequestDiagnostics(t *testing.T) {
 			)
 		}
 	}
+}
+
+func hasAntigravityCachedThinking(wire []byte, text, signature string) bool {
+	for _, content := range gjson.GetBytes(wire, "request.contents").Array() {
+		for _, part := range content.Get("parts").Array() {
+			if part.Get("thought").Bool() && part.Get("text").String() == text &&
+				part.Get("thoughtSignature").String() == signature {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func captureSignatureDiagnostics(t *testing.T, mode string) *bytes.Buffer {
+	t.Helper()
+	logger := log.StandardLogger()
+	oldOutput, oldFormatter, oldLevel := logger.Out, logger.Formatter, logger.GetLevel()
+	var output bytes.Buffer
+	logger.SetOutput(&output)
+	logger.SetFormatter(&log.JSONFormatter{DisableTimestamp: true})
+	logger.SetLevel(log.DebugLevel)
+	if mode == "info-level" {
+		logger.SetLevel(log.InfoLevel)
+	}
+	t.Cleanup(
+		func() {
+			logger.SetOutput(oldOutput)
+			logger.SetFormatter(oldFormatter)
+			logger.SetLevel(oldLevel)
+		},
+	)
+	return &output
+}
+
+func signatureDiagnostics(t *testing.T, output *bytes.Buffer) []map[string]any {
+	t.Helper()
+	var entries []map[string]any
+	for line := range bytes.SplitSeq(bytes.TrimSpace(output.Bytes()), []byte("\n")) {
+		if gjson.GetBytes(line, "component").String() != "signature_sanitizer" {
+			continue
+		}
+		var entry map[string]any
+		if err := json.Unmarshal(line, &entry); err != nil {
+			t.Fatal(err)
+		}
+		entries = append(entries, entry)
+	}
+	return entries
 }

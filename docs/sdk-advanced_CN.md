@@ -167,6 +167,9 @@ context 和调用方请求头
 鉴权后拦截器清除派生会话时，移除对应请求头和会话 metadata，显式 context 的值继续保持；普通、计数和流式入口使用相同规则，会话亲和开关保持这些规则，
 `Authorization` 等凭据头继续由所选凭据提供
 
+同名会话供多个调用方使用时，在 `Options.Metadata` 的 `CallerScopeMetadataKey` 中传入可信的、不含密钥的调用方标识
+显式会话、父会话和派生会话按调用方分别绑定，未传该字段的 SDK 请求沿用原绑定方式
+
 `ExtractSessionID(headers, body, metadata)` 返回公开 v6 会话值，沿用原来源优先级；内部统计与路由需要带来源的身份时使用
 `CanonicalSessionID`，两个结果分别保存：
 

@@ -227,22 +227,7 @@ func TestCodexOriginalReplayStorageAndHistory(t *testing.T) {
 							}
 							selected.Payload = payload
 						}
-						if stream {
-							result, err := executor.ExecuteStream(ctx, auth, selected, options)
-							if err != nil {
-								t.Fatal(err)
-							}
-							for chunk := range result.Chunks {
-								if chunk.Err != nil {
-									t.Fatal(chunk.Err)
-								}
-								if chunk.Acknowledge != nil {
-									chunk.Acknowledge(nil)
-								}
-							}
-						} else if _, err := executor.Execute(ctx, auth, selected, options); err != nil {
-							t.Fatal(err)
-						}
+						requireCodexReplayDelivery(t, ctx, executor, auth, selected, options, stream)
 					}
 					if requestCount != attempts {
 						t.Fatalf("upstream request count = %d, want %d", requestCount, attempts)

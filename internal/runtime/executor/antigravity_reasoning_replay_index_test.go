@@ -87,7 +87,7 @@ func legacyAntigravityReasoningReplayItemsFromRequestForTest(payload []byte) [][
 func legacyApplyAntigravityReasoningReplayItemsForTest(
 	payload []byte,
 	items [][]byte,
-	toolSchemas map[string]any,
+	toolSchemas antigravityReplayTools,
 ) ([]byte, bool) {
 	updated := payload
 	changed := false

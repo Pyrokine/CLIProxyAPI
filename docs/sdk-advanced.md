@@ -213,6 +213,10 @@ To clear an inferred session after authentication, remove its header and session
 remains authoritative. Ordinary, token-count and streaming calls share these rules with session affinity enabled or
 disabled. The selected credential continues to supply protected headers such as `Authorization`.
 
+If callers can reuse session names, set `CallerScopeMetadataKey` in `Options.Metadata` to a trusted, opaque caller
+identifier. Keep credentials out of it. Explicit, parent and derived session bindings stay within that caller's scope.
+SDK requests without a scope retain the original binding behavior.
+
 `ExtractSessionID(headers, body, metadata)` returns the public v6 session value with its original source priority.
 Use `CanonicalSessionID` for internal reporting and routing that need a source-qualified identity. Keep the two values
 separate:

@@ -94,22 +94,7 @@ func TestCodexOriginalReplayCallerAndCredentialIsolation(t *testing.T) {
 							ginContext.Set("apiKey", "")
 							options.Metadata = map[string]any{core.CallerScopeMetadataKey: caller}
 						}
-						if stream {
-							result, err := executor.ExecuteStream(ctx, auth, request, options)
-							if err != nil {
-								t.Fatal(err)
-							}
-							for chunk := range result.Chunks {
-								if chunk.Err != nil {
-									t.Fatal(chunk.Err)
-								}
-								if chunk.Acknowledge != nil {
-									chunk.Acknowledge(nil)
-								}
-							}
-						} else if _, err := executor.Execute(ctx, auth, request, options); err != nil {
-							t.Fatal(err)
-						}
+						requireCodexReplayDelivery(t, ctx, executor, auth, request, options, stream)
 					}
 					if len(bodies) != 2 {
 						t.Fatalf("upstream requests = %d, want 2", len(bodies))

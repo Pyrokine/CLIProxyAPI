@@ -4698,8 +4698,9 @@ func (m *Manager) findAllAntigravityCreditsCandidateAuths(
 	preferredID := boundID
 	if affinity, ok := m.selector.(*SessionAffinitySelector); ok {
 		if preferredID == "" {
-			preferredID, _ = affinity.LookupAffinity(
+			preferredID, _ = affinity.lookupAffinity(
 				"antigravity", routeModel, CanonicalSessionID(opts.Headers, opts.OriginalRequest, opts.Metadata),
+				sessionMetadataString(opts.Metadata, cliproxyexecutor.CallerScopeMetadataKey),
 			)
 		}
 		if boundID == "" && affinity.rebindModeForModel(routeModel) == affinityRebindNever {

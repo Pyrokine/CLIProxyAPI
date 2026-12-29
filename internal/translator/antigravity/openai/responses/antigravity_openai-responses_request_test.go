@@ -2,6 +2,7 @@ package responses
 
 import (
 	"encoding/json"
+	"slices"
 	"strings"
 	"testing"
 
@@ -328,7 +329,7 @@ func TestConvertOpenAIResponsesRequestToAntigravityPreservesMidSessionDeveloperA
 		texts[len(texts)-1] != "keep user text" {
 		t.Fatalf("developer/user text order changed: %v; output=%s", texts, out)
 	}
-	if len(responseIDs) != 2 || responseIDs[0] != "call_a" || responseIDs[1] != "call_b" {
+	if !slices.Equal(responseIDs, []string{"call_a", "call_b"}) {
 		t.Fatalf("delayed result order = %v, want [call_a call_b]; output=%s", responseIDs, out)
 	}
 }

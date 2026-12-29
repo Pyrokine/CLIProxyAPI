@@ -1860,6 +1860,61 @@ func TestAfterAuthPatchPreservesOriginalSessionInputs(t *testing.T) {
 	}
 }
 
+func executeWithClearedSessionHeader(
+	t *testing.T, ctx context.Context, operation, model string,
+	capture func(context.Context, *coreauth.Auth, coreexecutor.Request, coreexecutor.Options) (
+		coreexecutor.Response, error,
+	),
+) {
+	t.Helper()
+	executor := &lifecycleCaptureExecutor{
+		execute: capture, executeCount: capture,
+		stream: func(
+			ctx context.Context,
+			auth *coreauth.Auth,
+			request coreexecutor.Request,
+			options coreexecutor.Options,
+		) (*coreexecutor.StreamResult, error) {
+			_, _ = capture(ctx, auth, request, options)
+			chunks := make(chan coreexecutor.StreamChunk, 1)
+			chunks <- coreexecutor.StreamChunk{Payload: []byte("data: [DONE]\n\n")}
+			close(chunks)
+			return &coreexecutor.StreamResult{Chunks: chunks}, nil
+		},
+	}
+	handler := newLifecycleHandler(t, model, executor)
+	handler.PluginHost = &lifecycleTestHost{
+		interceptRequestAfterAuth: func(
+			context.Context,
+			pluginapi.RequestInterceptRequest,
+		) pluginapi.RequestInterceptResponse {
+			return pluginapi.RequestInterceptResponse{ClearHeaders: []string{"X-Session-ID"}}
+		},
+	}
+	request := ModelExecutionRequest{
+		EntryProtocol: "openai", Model: model, Body: []byte(`{"model":"` + model + `"}`),
+		Headers: http.Header{"X-Session-ID": {"initial-session"}},
+	}
+	if operation == "stream" {
+		request.Stream = true
+		result, err := handler.ExecuteModelStream(ctx, request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for range result.Chunks {
+		}
+	} else if operation == "count" {
+		if _, _, err := handler.executeNonStream(
+			ctx, "openai", "openai", model, request.Body, "", false, false, request.Headers, nil, "",
+			handler.AuthManager.ExecuteCount,
+		); err != nil {
+			t.Fatal(err)
+		}
+	} else if _, err := handler.ExecuteModel(ctx, request); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestAfterAuthSessionClearingReachesExecutor(t *testing.T) {
 	for _, operation := range []string{"execute", "count", "stream"} {
 		t.Run(
@@ -1889,53 +1944,7 @@ func TestAfterAuthSessionClearingReachesExecutor(t *testing.T) {
 					}
 					return coreexecutor.Response{Payload: []byte(`{"ok":true}`)}, nil
 				}
-				executor := &lifecycleCaptureExecutor{
-					execute: capture, executeCount: capture,
-					stream: func(
-						ctx context.Context,
-						auth *coreauth.Auth,
-						request coreexecutor.Request,
-						options coreexecutor.Options,
-					) (*coreexecutor.StreamResult, error) {
-						_, _ = capture(ctx, auth, request, options)
-						chunks := make(chan coreexecutor.StreamChunk, 1)
-						chunks <- coreexecutor.StreamChunk{Payload: []byte("data: [DONE]\n\n")}
-						close(chunks)
-						return &coreexecutor.StreamResult{Chunks: chunks}, nil
-					},
-				}
-				handler := newLifecycleHandler(t, model, executor)
-				handler.PluginHost = &lifecycleTestHost{
-					interceptRequestAfterAuth: func(
-						context.Context,
-						pluginapi.RequestInterceptRequest,
-					) pluginapi.RequestInterceptResponse {
-						return pluginapi.RequestInterceptResponse{ClearHeaders: []string{"X-Session-ID"}}
-					},
-				}
-				ctx := context.Background()
-				request := ModelExecutionRequest{
-					EntryProtocol: "openai", Model: model, Body: []byte(`{"model":"` + model + `"}`),
-					Headers: http.Header{"X-Session-ID": {"initial-session"}},
-				}
-				if operation == "stream" {
-					request.Stream = true
-					result, err := handler.ExecuteModelStream(ctx, request)
-					if err != nil {
-						t.Fatal(err)
-					}
-					for range result.Chunks {
-					}
-				} else if operation == "count" {
-					if _, _, err := handler.executeNonStream(
-						ctx, "openai", "openai", model, request.Body, "", false, false, request.Headers, nil, "",
-						handler.AuthManager.ExecuteCount,
-					); err != nil {
-						t.Fatal(err)
-					}
-				} else if _, err := handler.ExecuteModel(ctx, request); err != nil {
-					t.Fatal(err)
-				}
+				executeWithClearedSessionHeader(t, context.Background(), operation, model, capture)
 				if called != 1 {
 					t.Fatalf("executor calls=%d, want 1", called)
 				}
@@ -1986,53 +1995,9 @@ func TestAfterAuthSessionClearingPreservesCallerAndExecutionSessions(t *testing.
 						}
 						return coreexecutor.Response{Payload: []byte(`{"ok":true}`)}, nil
 					}
-					executor := &lifecycleCaptureExecutor{
-						execute: capture, executeCount: capture, stream: func(
-							ctx context.Context,
-							auth *coreauth.Auth,
-							req coreexecutor.Request,
-							opts coreexecutor.Options,
-						) (*coreexecutor.StreamResult, error) {
-							_, _ = capture(ctx, auth, req, opts)
-							chunks := make(chan coreexecutor.StreamChunk, 1)
-							chunks <- coreexecutor.StreamChunk{Payload: []byte("data: [DONE]\n\n")}
-							close(chunks)
-							return &coreexecutor.StreamResult{Chunks: chunks}, nil
-						},
-					}
 					//goland:noinspection SpellCheckingInspection
 					model := "postauth-session-" + operation + "-" + session
-					handler := newLifecycleHandler(t, model, executor)
-					handler.PluginHost = &lifecycleTestHost{
-						interceptRequestAfterAuth: func(
-							context.Context,
-							pluginapi.RequestInterceptRequest,
-						) pluginapi.RequestInterceptResponse {
-							return pluginapi.RequestInterceptResponse{ClearHeaders: []string{"X-Session-ID"}}
-						},
-					}
-					req := ModelExecutionRequest{
-						EntryProtocol: "openai", Model: model, Body: []byte(`{"model":"` + model + `"}`),
-						Headers: http.Header{"X-Session-ID": {"initial-session"}},
-					}
-					if operation == "stream" {
-						req.Stream = true
-						result, err := handler.ExecuteModelStream(ctx, req)
-						if err != nil {
-							t.Fatal(err)
-						}
-						for range result.Chunks {
-						}
-					} else if operation == "count" {
-						if _, _, err := handler.executeNonStream(
-							ctx, "openai", "openai", model, req.Body, "", false, false, req.Headers, nil, "",
-							handler.AuthManager.ExecuteCount,
-						); err != nil {
-							t.Fatal(err)
-						}
-					} else if _, err := handler.ExecuteModel(ctx, req); err != nil {
-						t.Fatal(err)
-					}
+					executeWithClearedSessionHeader(t, ctx, operation, model, capture)
 					if calls != 1 {
 						t.Fatalf("executor calls=%d, want 1", calls)
 					}

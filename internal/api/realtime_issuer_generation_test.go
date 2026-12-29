@@ -91,12 +91,12 @@ func TestRealtimeAuthenticationGenerationProtectsNewIssuerFromLateCreation(t *te
 	use := httptest.NewRequest(http.MethodPost, "/v1/realtime", nil)
 	use.Header.Set("Authorization", "Bearer "+issued.Value)
 	authorization, matched, err := handler.AuthenticateClientSecret(use)
-	if err != nil || !matched || authorization.IssuerGeneration != manager.Generation() ||
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !matched || authorization.IssuerGeneration != manager.Generation() ||
 		authorization.IssuerPrincipal != "new-issuer" ||
 		authorization.IssuerProvider != "stub" {
-		t.Fatalf(
-			"new issuer credential changed: matched=%t generation=%d error=%v", matched, authorization.IssuerGeneration,
-			err,
-		)
+		t.Fatalf("new issuer credential changed: matched=%t generation=%d", matched, authorization.IssuerGeneration)
 	}
 }

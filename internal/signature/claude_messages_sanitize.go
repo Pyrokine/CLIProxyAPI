@@ -22,6 +22,26 @@ func StripCodexCommentaryMarkers(payload []byte) []byte {
 	if !bytes.Contains(payload, []byte(CodexCommentaryMarker)) && !bytes.Contains(payload, []byte(`\u`)) {
 		return payload
 	}
+	return stripClaudeMessageBlocks(
+		payload, func(part gjson.Result) bool {
+			return part.Get("type").Str == "thinking" && IsCodexCommentaryMarker(part.Get("signature").Str)
+		},
+	)
+}
+
+// StripEmptyClaudeTextBlocks leaves whitespace and nested tool data intact.
+func StripEmptyClaudeTextBlocks(payload []byte) []byte {
+	if !bytes.Contains(payload, []byte(`""`)) {
+		return payload
+	}
+	return stripClaudeMessageBlocks(
+		payload, func(part gjson.Result) bool {
+			return part.Get("type").Str == "text" && part.Get("text").Raw == `""`
+		},
+	)
+}
+
+func stripClaudeMessageBlocks(payload []byte, drop func(gjson.Result) bool) []byte {
 	messages := gjson.GetBytes(payload, "messages")
 	if !messages.IsArray() {
 		return payload
@@ -37,7 +57,7 @@ func StripCodexCommentaryMarkers(payload []byte) []byte {
 		parts := content.Array()
 		kept := make([]string, 0, len(parts))
 		for _, part := range parts {
-			if part.Get("type").Str != "thinking" || !IsCodexCommentaryMarker(part.Get("signature").Str) {
+			if !drop(part) {
 				kept = append(kept, part.Raw)
 			}
 		}

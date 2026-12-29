@@ -33,6 +33,7 @@ import (
 	cliproxyauth "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/executor"
 	cliproxysession "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/session"
+	"github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/usage"
 	sdktranslator "github.com/Pyrokine/CLIProxyAPI/v6/sdk/translator"
 	"github.com/andybalholm/brotli"
 	"github.com/google/uuid"
@@ -832,6 +833,9 @@ func (e *ClaudeExecutor) prepareClaudeRequest(
 
 	body = disableThinkingIfToolChoiceForced(body)
 	body = reconcileClaudeCodeContextManagement(body, contextManagementState)
+	if !isCompat && isAnthropicUpstreamBase(baseURL) {
+		body = signature.StripEmptyClaudeTextBlocks(body)
+	}
 
 	requestedModel := payloadRequestedModel(opts, req.Model)
 	originalTranslated = claudePayloadRuleSource(from, originalPayload, originalTranslated)
@@ -1065,8 +1069,15 @@ func (e *ClaudeExecutor) prepareClaudeRequest(
 			if initialProbeOrHelper {
 				continuityBody = body
 			}
+			caller := usage.APIKeyIdentityFromContext(ctx)
+			if caller == "" {
+				caller = metadataString(opts.Metadata, cliproxyexecutor.CallerScopeMetadataKey)
+			}
+			if caller == "" {
+				caller = metadataString(req.Metadata, cliproxyexecutor.CallerScopeMetadataKey)
+			}
 			body, diagnosticsState = prepareClaudeContinuity(
-				body, continuityBody, auth, claudeSessionID, hasExecutionMetadata,
+				body, continuityBody, auth, claudeSessionID, caller, hasExecutionMetadata,
 				claudeCCHSigningEnabled(
 					apiKey, fingerprint.ProfileClaudeCodeCLI, baseURL,
 				) && (!touchedPayloadPaths["system"] || billingFallbackAdded),
@@ -1692,6 +1703,9 @@ func (e *ClaudeExecutor) CountTokens(
 	}
 	body = helps.SetStringIfDifferent(body, "model", baseModel)
 	body = helps.NormalizeClaudeToolCallIDs(body)
+	if !isCompat && isAnthropicUpstreamBase(baseURL) {
+		body = signature.StripEmptyClaudeTextBlocks(body)
+	}
 	body = applyPayloadConfigWithRequest(
 		e.cfg, baseModel, to.String(), from.String(), "", body, originalTranslated,
 		payloadRequestedModel(opts, req.Model), "/v1/messages/count_tokens", opts.Headers, e.Identifier(),
@@ -1860,6 +1874,9 @@ func (e *ClaudeExecutor) countTokensUpstream(
 	}
 	body = helps.SetStringIfDifferent(body, "model", baseModel)
 	body = helps.NormalizeClaudeToolCallIDs(body)
+	if !isCompat && isAnthropicUpstreamBase(baseURL) {
+		body = signature.StripEmptyClaudeTextBlocks(body)
+	}
 	explicitCacheMode := isExplicitPromptCacheMode(originalPayload, req.Payload, body)
 	originalTranslated, err = stripPromptCacheOptions(originalTranslated)
 	if err != nil {

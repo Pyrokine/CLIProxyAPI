@@ -167,6 +167,17 @@ type codexAlphaSearchRequestRouter interface {
 	) pluginapi.RequestInterceptResponse
 }
 
+func codexAlphaSearchMetadata(c *gin.Context, model string) map[string]any {
+	metadata := map[string]any{coreexecutor.RequestedModelMetadataKey: strings.TrimSpace(model)}
+	if c.Request.URL != nil {
+		metadata[coreexecutor.RequestPathMetadataKey] = strings.TrimSpace(c.Request.URL.Path)
+	}
+	if scope := cliproxysession.CallerScope(c.GetString("apiKey")); scope != "" {
+		metadata[coreexecutor.CallerScopeMetadataKey] = scope
+	}
+	return metadata
+}
+
 func routeCodexAlphaSearchRequest(
 	router codexAlphaSearchRequestRouter,
 	ctx context.Context,
@@ -178,12 +189,6 @@ func routeCodexAlphaSearchRequest(
 	if router == nil || !router.HasRequestInterceptors() {
 		return body, headers, routing, nil
 	}
-	metadata := map[string]any{
-		coreexecutor.RequestedModelMetadataKey: strings.TrimSpace(routing.Model),
-	}
-	if c.Request.URL != nil {
-		metadata[coreexecutor.RequestPathMetadataKey] = strings.TrimSpace(c.Request.URL.Path)
-	}
 	response := router.InterceptRequestBeforeAuth(
 		ctx, pluginapi.RequestInterceptRequest{
 			SourceFormat:   codexAlphaSearchSourceFormat,
@@ -191,7 +196,7 @@ func routeCodexAlphaSearchRequest(
 			RequestedModel: strings.TrimSpace(routing.Model),
 			Headers:        headers,
 			Body:           body,
-			Metadata:       metadata,
+			Metadata:       codexAlphaSearchMetadata(c, routing.Model),
 		},
 	)
 	if errTerminate := codexAlphaSearchTerminationError(response); errTerminate != nil {
@@ -343,11 +348,9 @@ func (s *Server) codexAlphaSearchWithRouter(c *gin.Context, router codexAlphaSea
 	selectionOpts := coreexecutor.Options{
 		Headers:         selectionHeaders,
 		OriginalRequest: body,
-		Metadata: map[string]any{
-			coreexecutor.RequestedModelMetadataKey: selectionModel,
-			coreexecutor.RequestPathMetadataKey:    c.Request.URL.Path,
-		},
+		Metadata:        codexAlphaSearchMetadata(c, selectionModel),
 	}
+	ctx = handlers.EnrichContextWithSessionHierarchy(ctx, selectionHeaders, body, selectionOpts.Metadata)
 
 	policyError := s.handlers.ExecuteHTTPWithAPIKeyPolicy(
 		ctx, codexAlphaSearchSourceFormat, "codex", requestedModel, selectionModel,

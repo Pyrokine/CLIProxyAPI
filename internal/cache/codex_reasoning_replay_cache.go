@@ -7,7 +7,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -32,14 +31,9 @@ const (
 	maxGPTReasoningSignatureLen                 = 32 * 1024 * 1024
 )
 
-type codexReasoningReplayEntry struct {
-	Items     [][]byte
-	Timestamp time.Time
-}
-
 var (
 	codexReasoningReplayMu      sync.Mutex
-	codexReasoningReplayEntries = make(map[string]codexReasoningReplayEntry)
+	codexReasoningReplayEntries = make(map[string]reasoningReplayEntry)
 )
 
 type codexReasoningReplayKVClient interface {
@@ -57,49 +51,12 @@ type codexReasoningReplayKVClient interface {
 	KVExpire(ctx context.Context, key string, ttl time.Duration) (bool, error)
 }
 
-var currentCodexReasoningReplayKVClient = func() (codexReasoningReplayKVClient, bool, error) {
-	client := home.Current()
-	if client == nil {
-		return nil, false, nil
-	}
-	if !client.Enabled() {
-		return nil, true, fmt.Errorf("home kv store unavailable: %w", home.ErrDisabled)
-	}
-	if !client.HeartbeatOK() {
-		return nil, true, fmt.Errorf("home kv store unavailable: %w", home.ErrNotConnected)
-	}
-	return client, true, nil
-}
+var currentCodexReasoningReplayKVClient = currentReplayClient[codexReasoningReplayKVClient]
 
 func codexReasoningReplayRuntime(
 	ctx context.Context,
 ) (client codexReasoningReplayKVClient, homeMode bool, scopeID string, err error) {
-	if scope, ok := home.ClientScopeFromContext(ctx); ok {
-		scopeID = strings.TrimSpace(scope.ID)
-		if !scope.Enabled {
-			return nil, false, scopeID, nil
-		}
-		if scope.Client == nil {
-			return nil, true, scopeID, fmt.Errorf("home kv store unavailable: %w", home.ErrNotConnected)
-		}
-		if !scope.Client.Enabled() {
-			return nil, true, scopeID, fmt.Errorf("home kv store unavailable: %w", home.ErrDisabled)
-		}
-		if !scope.Client.HeartbeatOK() {
-			return nil, true, scopeID, fmt.Errorf("home kv store unavailable: %w", home.ErrNotConnected)
-		}
-		scopedClient, ok := scope.Client.(codexReasoningReplayKVClient)
-		if !ok {
-			return nil, true, scopeID, home.ErrCompareAndSwapUnsupported
-		}
-		return scopedClient, true, scopeID, nil
-	}
-
-	client, homeMode, err = currentCodexReasoningReplayKVClient()
-	if scoped, ok := client.(interface{ RuntimeScopeID() string }); ok {
-		scopeID = strings.TrimSpace(scoped.RuntimeScopeID())
-	}
-	return client, homeMode, scopeID, err
+	return replayRuntime(ctx, currentCodexReasoningReplayKVClient, home.ErrCompareAndSwapUnsupported)
 }
 
 func cacheCodexReasoningReplayItemsBestEffort(
@@ -154,7 +111,7 @@ func cacheCodexReasoningReplayItemsBestEffort(
 	now := time.Now()
 	codexReasoningReplayMu.Lock()
 	defer codexReasoningReplayMu.Unlock()
-	codexReasoningReplayEntries[key] = codexReasoningReplayEntry{Items: normalized, Timestamp: now}
+	codexReasoningReplayEntries[key] = reasoningReplayEntry{Items: normalized, Timestamp: now}
 	if len(codexReasoningReplayEntries) > codexReasoningReplayCacheMaxEntries {
 		evictOldestCodexReasoningReplayEntries(codexReasoningReplayCacheEvictBatchSize)
 	}
@@ -281,13 +238,13 @@ func appendCodexReasoningReplayTurn(existing, turn [][]byte) [][]byte {
 		for _, item := range existing {
 			if strings.TrimSpace(gjson.GetBytes(item, "type").String()) == CodexReasoningReplayTurnType &&
 				strings.TrimSpace(gjson.GetBytes(item, "id").String()) == turnID {
-				return trimCodexReasoningReplayItems(cloneCodexReasoningReplayItems(existing))
+				return trimCodexReasoningReplayItems(cloneReplayItems(existing))
 			}
 		}
 	}
 	combined := make([][]byte, 0, len(existing)+len(turn))
-	combined = append(combined, cloneCodexReasoningReplayItems(existing)...)
-	combined = append(combined, cloneCodexReasoningReplayItems(turn)...)
+	combined = append(combined, cloneReplayItems(existing)...)
+	combined = append(combined, cloneReplayItems(turn)...)
 	return trimCodexReasoningReplayItems(combined)
 }
 
@@ -350,17 +307,8 @@ func GetCodexReasoningReplayItemsRequired(
 	now := time.Now()
 	codexReasoningReplayMu.Lock()
 	defer codexReasoningReplayMu.Unlock()
-	entry, ok := codexReasoningReplayEntries[key]
-	if !ok {
-		return nil, false, nil
-	}
-	if now.Sub(entry.Timestamp) > codexReasoningReplayCacheTTL {
-		delete(codexReasoningReplayEntries, key)
-		return nil, false, nil
-	}
-	entry.Timestamp = now
-	codexReasoningReplayEntries[key] = entry
-	return cloneCodexReasoningReplayItems(entry.Items), true, nil
+	items, found := readReasoningReplayLocked(codexReasoningReplayEntries, key, now, codexReasoningReplayCacheTTL)
+	return items, found, nil
 }
 
 func decodeCodexReasoningReplayHomeItems(raw []byte) ([][]byte, error) {
@@ -403,7 +351,7 @@ func DeleteCodexReasoningReplayItemRequired(ctx context.Context, modelName, sess
 
 func ClearCodexReasoningReplayCache() {
 	codexReasoningReplayMu.Lock()
-	codexReasoningReplayEntries = make(map[string]codexReasoningReplayEntry)
+	codexReasoningReplayEntries = make(map[string]reasoningReplayEntry)
 	codexReasoningReplayMu.Unlock()
 }
 
@@ -454,7 +402,7 @@ func normalizeCodexReasoningReplayItem(item []byte) ([]byte, bool) {
 	case "reasoning":
 		return normalizeCodexReasoningReplayReasoningItem(itemResult)
 	case "function_call":
-		return normalizeCodexReasoningReplayFunctionCallItem(itemResult)
+		return normalizeReplayFunctionCall(itemResult, "")
 	case "custom_tool_call":
 		return normalizeReasoningReplayCustomToolCallItem(itemResult)
 	default:
@@ -500,21 +448,6 @@ func normalizeCodexReasoningReplayReasoningItem(itemResult gjson.Result) ([]byte
 
 	normalized := []byte(`{"type":"reasoning","summary":[],"content":null}`)
 	normalized, _ = sjson.SetBytes(normalized, "encrypted_content", encryptedContent)
-	return normalized, true
-}
-
-func normalizeCodexReasoningReplayFunctionCallItem(itemResult gjson.Result) ([]byte, bool) {
-	callID := strings.TrimSpace(itemResult.Get("call_id").String())
-	name := strings.TrimSpace(itemResult.Get("name").String())
-	arguments := itemResult.Get("arguments")
-	if callID == "" || name == "" || arguments.Type != gjson.String {
-		return nil, false
-	}
-
-	normalized := []byte(`{"type":"function_call"}`)
-	normalized, _ = sjson.SetBytes(normalized, "call_id", callID)
-	normalized, _ = sjson.SetBytes(normalized, "name", name)
-	normalized, _ = sjson.SetBytes(normalized, "arguments", arguments.String())
 	return normalized, true
 }
 
@@ -609,36 +542,13 @@ func firstInvalidGPTReasoningSignatureChar(sig string) (int, rune, bool) {
 	return 0, 0, false
 }
 
-func cloneCodexReasoningReplayItems(items [][]byte) [][]byte {
-	cloned := make([][]byte, 0, len(items))
-	for _, item := range items {
-		cloned = append(cloned, append([]byte(nil), item...))
-	}
-	return cloned
-}
-
 func evictOldestCodexReasoningReplayEntries(count int) {
-	if count <= 0 || len(codexReasoningReplayEntries) == 0 {
-		return
-	}
-	type candidate struct {
-		key       string
-		timestamp time.Time
-	}
-	candidates := make([]candidate, 0, len(codexReasoningReplayEntries))
-	for key, entry := range codexReasoningReplayEntries {
-		candidates = append(candidates, candidate{key: key, timestamp: entry.Timestamp})
-	}
-	sort.Slice(
-		candidates, func(i, j int) bool {
-			return candidates[i].timestamp.Before(candidates[j].timestamp)
-		},
+	candidates := oldestReplayEntries(
+		codexReasoningReplayEntries, count,
+		func(e reasoningReplayEntry) time.Time { return e.Timestamp },
 	)
-	if count > len(candidates) {
-		count = len(candidates)
-	}
-	for i := 0; i < count; i++ {
-		delete(codexReasoningReplayEntries, candidates[i].key)
+	for _, candidate := range candidates {
+		delete(codexReasoningReplayEntries, candidate.key)
 	}
 }
 

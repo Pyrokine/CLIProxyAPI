@@ -96,35 +96,6 @@ func TestClaudeBillingFingerprintEdgeCases(t *testing.T) {
 // (such as the repro in Issue #5730) produce identical upstream request bodies so that Anthropic
 // prompt caching hits rather than misses on every run.
 func TestClaudeCloakedSingleTurnPrefixStability(t *testing.T) {
-	var capturedBodies [][]byte
-	call := 0
-	transport := protectedUtlsRoundTripFunc(
-		func(req *http.Request) (*http.Response, error) {
-			body, errRead := io.ReadAll(req.Body)
-			if errRead != nil {
-				t.Fatal(errRead)
-			}
-			capturedBodies = append(capturedBodies, body)
-			call++
-			response := fmt.Sprintf(
-				`{"id":"msg_%d","type":"message","model":"claude-opus-5","role":"assist`+
-					`ant","content":[{"type":"text","text":"OK"}],"usage":{"input_tokens":1`+
-					`0,"output_tokens":2}}`,
-				call,
-			)
-			header := make(http.Header)
-			header.Set("Content-Type", "application/json")
-			header.Set("request-id", fmt.Sprintf("req_upstream_%d", call))
-			return &http.Response{
-				StatusCode: http.StatusOK,
-				Header:     header,
-				Body:       io.NopCloser(strings.NewReader(response)),
-				Request:    req,
-			}, nil
-		},
-	)
-
-	ctx := util.WithRoundTripper(context.Background(), transport)
 	auth := &cliproxyauth.Auth{
 		ID:         "test-cloaked-oauth",
 		Attributes: map[string]string{"api_key": "sk-ant-oat-test-oauth-key"},
@@ -135,38 +106,11 @@ func TestClaudeCloakedSingleTurnPrefixStability(t *testing.T) {
 			},
 		},
 	}
-	exec := NewClaudeExecutor(&config.Config{})
 	options := cliproxyexecutor.Options{
 		SourceFormat: sdktranslator.FormatClaude,
 	}
 
-	systemPrompt := "You are an expert software engineer with deep knowledge of distributed systems..."
-	payload1 := fmt.Sprintf(
-		`{
-		"model": "claude-opus-5",
-		"system": [{"type": "text", "text": %q, "cache_control": {"type": "ephemeral"}}],
-		"messages": [{"role": "user", "content": "Say OK."}],
-		"max_tokens": 100
-	}`, systemPrompt,
-	)
-
-	req1 := cliproxyexecutor.Request{Model: "claude-opus-5", Payload: []byte(payload1)}
-	if _, err := exec.Execute(ctx, auth, req1, options); err != nil {
-		t.Fatalf("request 1 failed: %v", err)
-	}
-
-	// Request 2: identical payload sent shortly after (reproducing Issue #5730)
-	req2 := cliproxyexecutor.Request{Model: "claude-opus-5", Payload: []byte(payload1)}
-	if _, err := exec.Execute(ctx, auth, req2, options); err != nil {
-		t.Fatalf("request 2 failed: %v", err)
-	}
-
-	if len(capturedBodies) != 2 {
-		t.Fatalf("expected 2 captured bodies, got %d", len(capturedBodies))
-	}
-
-	body1 := capturedBodies[0]
-	body2 := capturedBodies[1]
+	body1, body2 := repeatedCloakedClaudeBodies(t, auth, options)
 
 	if !bytes.Equal(body1, body2) {
 		t.Fatalf(
@@ -180,35 +124,6 @@ func TestClaudeCloakedSingleTurnPrefixStability(t *testing.T) {
 // a caller explicitly pins X-Session-ID on repeated identical single-turn requests,
 // the upstream request body remains 100% byte-for-byte identical across requests.
 func TestClaudeCloakedSingleTurnPrefixStabilityWithPinnedSession(t *testing.T) {
-	var capturedBodies [][]byte
-	call := 0
-	transport := protectedUtlsRoundTripFunc(
-		func(req *http.Request) (*http.Response, error) {
-			body, errRead := io.ReadAll(req.Body)
-			if errRead != nil {
-				t.Fatal(errRead)
-			}
-			capturedBodies = append(capturedBodies, body)
-			call++
-			response := fmt.Sprintf(
-				`{"id":"msg_%d","type":"message","model":"claude-opus-5","role":"assist`+
-					`ant","content":[{"type":"text","text":"OK"}],"usage":{"input_tokens":1`+
-					`0,"output_tokens":2}}`,
-				call,
-			)
-			header := make(http.Header)
-			header.Set("Content-Type", "application/json")
-			header.Set("request-id", fmt.Sprintf("req_upstream_%d", call))
-			return &http.Response{
-				StatusCode: http.StatusOK,
-				Header:     header,
-				Body:       io.NopCloser(strings.NewReader(response)),
-				Request:    req,
-			}, nil
-		},
-	)
-
-	ctx := util.WithRoundTripper(context.Background(), transport)
 	auth := &cliproxyauth.Auth{
 		ID:         "test-cloaked-oauth-pinned",
 		Attributes: map[string]string{"api_key": "sk-ant-oat-test-oauth-key-pinned"},
@@ -219,38 +134,12 @@ func TestClaudeCloakedSingleTurnPrefixStabilityWithPinnedSession(t *testing.T) {
 			},
 		},
 	}
-	exec := NewClaudeExecutor(&config.Config{})
 	options := cliproxyexecutor.Options{
 		SourceFormat: sdktranslator.FormatClaude,
 		Headers:      http.Header{"X-Session-ID": []string{"pinned-session-42"}},
 	}
 
-	systemPrompt := "You are an expert software engineer with deep knowledge of distributed systems..."
-	payload1 := fmt.Sprintf(
-		`{
-		"model": "claude-opus-5",
-		"system": [{"type": "text", "text": %q, "cache_control": {"type": "ephemeral"}}],
-		"messages": [{"role": "user", "content": "Say OK."}],
-		"max_tokens": 100
-	}`, systemPrompt,
-	)
-
-	req1 := cliproxyexecutor.Request{Model: "claude-opus-5", Payload: []byte(payload1)}
-	if _, err := exec.Execute(ctx, auth, req1, options); err != nil {
-		t.Fatalf("request 1 failed: %v", err)
-	}
-
-	req2 := cliproxyexecutor.Request{Model: "claude-opus-5", Payload: []byte(payload1)}
-	if _, err := exec.Execute(ctx, auth, req2, options); err != nil {
-		t.Fatalf("request 2 failed: %v", err)
-	}
-
-	if len(capturedBodies) != 2 {
-		t.Fatalf("expected 2 captured bodies, got %d", len(capturedBodies))
-	}
-
-	body1 := capturedBodies[0]
-	body2 := capturedBodies[1]
+	body1, body2 := repeatedCloakedClaudeBodies(t, auth, options)
 
 	if !bytes.Equal(body1, body2) {
 		t.Fatalf(
@@ -654,34 +543,7 @@ func TestClaudeCloakedOpenAIFormatPrefixStability(t *testing.T) {
 // billing tags preserve that exact explicit prompt ID from continuity state.
 func TestClaudeCloakedToolContinuationPreservesExplicitPromptID(t *testing.T) {
 	var capturedBodies [][]byte
-	call := 0
-	transport := protectedUtlsRoundTripFunc(
-		func(req *http.Request) (*http.Response, error) {
-			body, errRead := io.ReadAll(req.Body)
-			if errRead != nil {
-				t.Fatal(errRead)
-			}
-			capturedBodies = append(capturedBodies, body)
-			call++
-			response := fmt.Sprintf(
-				`{"id":"msg_%d","type":"message","model":"claude-opus-5","role":"assist`+
-					`ant","content":[{"type":"text","text":"OK"}],"usage":{"input_tokens":1`+
-					`0,"output_tokens":2}}`,
-				call,
-			)
-			header := make(http.Header)
-			header.Set("Content-Type", "application/json")
-			header.Set("request-id", fmt.Sprintf("req_upstream_%d", call))
-			return &http.Response{
-				StatusCode: http.StatusOK,
-				Header:     header,
-				Body:       io.NopCloser(strings.NewReader(response)),
-				Request:    req,
-			}, nil
-		},
-	)
-
-	ctx := util.WithRoundTripper(context.Background(), transport)
+	ctx := captureCloakedClaudeBodies(t, &capturedBodies)
 	auth := &cliproxyauth.Auth{
 		ID:         "test-cloaked-explicit-prompt-oauth",
 		Attributes: map[string]string{"api_key": "sk-ant-oat-test-explicit-prompt-key", "cloak_mode": "always"},
@@ -904,4 +766,70 @@ func TestComputeFingerprintUsesNativeUTF16Indices(t *testing.T) {
 			},
 		)
 	}
+}
+
+func captureCloakedClaudeBodies(t *testing.T, bodies *[][]byte) context.Context {
+	t.Helper()
+	transport := protectedUtlsRoundTripFunc(
+		func(req *http.Request) (*http.Response, error) {
+			body, errRead := io.ReadAll(req.Body)
+			if errRead != nil {
+				t.Fatal(errRead)
+			}
+			*bodies = append(*bodies, body)
+			call := len(*bodies)
+			response := fmt.Sprintf(
+				`{"id":"msg_%d","type":"message","model":"claude-opus-5","role":"assist`+
+					`ant","content":[{"type":"text","text":"OK"}],"usage":{"input_tokens":1`+
+					`0,"output_tokens":2}}`,
+				call,
+			)
+			header := make(http.Header)
+			header.Set("Content-Type", "application/json")
+			header.Set("request-id", fmt.Sprintf("req_upstream_%d", call))
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     header,
+				Body:       io.NopCloser(strings.NewReader(response)),
+				Request:    req,
+			}, nil
+		},
+	)
+
+	return util.WithRoundTripper(context.Background(), transport)
+}
+
+func repeatedCloakedClaudeBodies(
+	t *testing.T, auth *cliproxyauth.Auth, options cliproxyexecutor.Options,
+) ([]byte, []byte) {
+	t.Helper()
+	var capturedBodies [][]byte
+	ctx := captureCloakedClaudeBodies(t, &capturedBodies)
+	exec := NewClaudeExecutor(&config.Config{})
+	systemPrompt := "You are an expert software engineer with deep knowledge of distributed systems..."
+	payload1 := fmt.Sprintf(
+		`{
+		"model": "claude-opus-5",
+		"system": [{"type": "text", "text": %q, "cache_control": {"type": "ephemeral"}}],
+		"messages": [{"role": "user", "content": "Say OK."}],
+		"max_tokens": 100
+	}`, systemPrompt,
+	)
+
+	req1 := cliproxyexecutor.Request{Model: "claude-opus-5", Payload: []byte(payload1)}
+	if _, err := exec.Execute(ctx, auth, req1, options); err != nil {
+		t.Fatalf("request 1 failed: %v", err)
+	}
+
+	// Request 2: identical payload sent shortly after (reproducing Issue #5730)
+	req2 := cliproxyexecutor.Request{Model: "claude-opus-5", Payload: []byte(payload1)}
+	if _, err := exec.Execute(ctx, auth, req2, options); err != nil {
+		t.Fatalf("request 2 failed: %v", err)
+	}
+
+	if len(capturedBodies) != 2 {
+		t.Fatalf("expected 2 captured bodies, got %d", len(capturedBodies))
+	}
+
+	return capturedBodies[0], capturedBodies[1]
 }

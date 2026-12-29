@@ -412,7 +412,7 @@ func TestClaudeFingerprintCancellationAuthority(t *testing.T) {
 	out := make(chan cliproxyexecutor.StreamChunk, 1)
 	consumeClaudeStream(
 		ctx, nil, &fingerprintCanceledReader{}, out, nil, true, false, map[string]string{"alias": "original"}, false,
-		200, func(line []byte) ([][]byte, error) { return [][]byte{line}, nil }, nil,
+		200, false, func(line []byte) ([][]byte, error) { return [][]byte{line}, nil }, nil,
 	)
 	for len(out) > 0 {
 		if err := (<-out).Err; err != nil && !errors.Is(err, context.Canceled) {

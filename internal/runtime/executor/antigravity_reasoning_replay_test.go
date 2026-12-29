@@ -15,6 +15,7 @@ import (
 	internalsignature "github.com/Pyrokine/CLIProxyAPI/v6/internal/signature"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/util"
 	cliproxyexecutor "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/executor"
+	cliproxysession "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/session"
 	sdktranslator "github.com/Pyrokine/CLIProxyAPI/v6/sdk/translator"
 	"github.com/tidwall/gjson"
 )
@@ -1946,6 +1947,30 @@ func TestPrepareAntigravityGeminiReasoningReplayReplacesBypassSignature(t *testi
 	}
 }
 
+func TestAntigravityReasoningReplayScopeUsesGoogleConversation(t *testing.T) {
+	for _, id := range []string{"1234abcd-1234-4bcd-1234-123456789abc", "1234abcd-1234-4bcd-1234-123456789def"} {
+		body := []byte(`{"contents":[{"role":"user","parts":[{"text":"same"}]}],"systemInstruction":{"parts":[
+			{"text":"App Data Directory: /example\nConversation ID: ` + id +
+			`\nArtifact Directory Path: /example/brain/` + id + `"}]}}`)
+		req, opts := cliproxysession.Enrich(
+			cliproxyexecutor.Request{Payload: body}, cliproxyexecutor.Options{
+				SourceFormat: sdktranslator.FormatGemini,
+				Metadata:     map[string]any{cliproxyexecutor.ExecutionSessionMetadataKey: "socket"},
+			},
+		)
+		scope := antigravityReasoningReplayScopeFromRequest(
+			t.Context(),
+			"fixture",
+			req,
+			opts,
+			[]byte(`{"sessionId":"generated"}`),
+		)
+		if scope.sessionKey != "agy:"+id {
+			t.Fatalf("wrong replay scope for %s: %q", id, scope.sessionKey)
+		}
+	}
+}
+
 func TestAntigravityReasoningReplayScopePrefersExecutionSession(t *testing.T) {
 	req := cliproxyexecutor.Request{
 		Metadata: map[string]any{cliproxyexecutor.ExecutionSessionMetadataKey: "client-session"},
@@ -2412,12 +2437,11 @@ func TestPrepareAntigravityGeminiReasoningReplayRepairsParallelCompactedUnknownR
 
 func TestAntigravityFunctionCallMatchesReplayItemOnlyIgnoresDeclaredDefaults(t *testing.T) {
 	item := gjson.Parse(`{"name":"Edit","args":{"path":"/tmp/a"}}`)
-	schemas := map[string]any{
-		"Edit": map[string]any{
-			"type":       "object",
-			"properties": map[string]any{"replace_all": map[string]any{"type": "boolean", "default": false}},
-		},
-	}
+	schemas := antigravityReplayToolSchemasFromRequests(
+		[]byte(`{"tools":[{"name":"Edit","input_schema":{
+		"type":"object","properties":{"replace_all":{"type":"boolean","default":false}}
+	}}]}`),
+	)
 	declaredDefault := gjson.Parse(`{"name":"Edit","args":{"path":"/tmp/a","replace_all":false}}`)
 	if !antigravityFunctionCallMatchesReplayItem(declaredDefault, item, schemas) {
 		t.Fatal("declared schema default should be semantically equivalent")
@@ -2629,6 +2653,65 @@ func TestApplyAntigravityReasoningReplayCompletesFinalIdentityMutation(t *testin
 	}
 	if got := gjson.GetBytes(out, "request.contents.1.parts.0.functionResponse.id").String(); got != nativeID {
 		t.Fatalf("functionResponse.id = %q, want %q", got, nativeID)
+	}
+}
+
+func TestAntigravityReplayUsesClientIdentityForReservedNames(t *testing.T) {
+	schemas := antigravityReplayToolSchemasFromRequests(
+		[]byte(`{"tools":[
+		{"name":"external_read_file","input_schema":{}},
+		{"name":"read_file","input_schema":{"properties":{"mode":{"default":"text"}}}}
+	]}`),
+	)
+	const history = `{"request":{"contents":[{"role":"model","parts":[
+		{"functionCall":{"id":"CLIENT","name":"external_read_file","args":{"mode":"text"}}}]}]}}`
+	item := []byte(
+		`{"type":"function_call_part","contentIndex":0,"name":"external_read_file","args":{},"call_id":"original"}`,
+	)
+	for _, id := range []string{"read_file-1", "external_read_file-1"} {
+		body := []byte(strings.Replace(history, "CLIENT", id, 1))
+		out, changed := applyAntigravityReasoningReplayItems(body, [][]byte{item}, schemas)
+		if changed != (id == "read_file-1") ||
+			changed && gjson.GetBytes(out, "request.contents.0.parts.0.functionCall.id").Str != "original" {
+			t.Fatalf("reserved tool mapped to wrong client identity %q: %s", id, out)
+		}
+	}
+}
+
+func TestAntigravityReplayKeepsRetriesAndLegacyIDsSeparate(t *testing.T) {
+	schemas := antigravityReplayToolSchemasFromRequests(
+		[]byte(`{"tools":[{"name":"2read","input_schema":{
+		"type":"object","properties":{"all":{"type":"boolean","default":false}}
+	}}]}`),
+	)
+	const history = `{"request":{"contents":[{"role":"model","parts":[
+		{"functionCall":{"id":"CLIENT","name":"_2read","args":{"all":false,"n":9007199254740993}}},
+		{"functionCall":{"id":"sibling","name":"_2read","args":{"n":9007199254740993}}}]},
+		{"role":"user","parts":[{"functionResponse":{"id":"CLIENT","name":"_2read"}},
+		{"functionResponse":{"id":"sibling","name":"_2read"}}]}]}}`
+	stale := []byte(`{"type":"function_call_part","name":"_2read","contentIndex":0,"targetOccurrence":0,
+		"call_id":"native","args":{"n":9007199254740993},"thoughtSignature":"previous"}`)
+	current := []byte(`{"type":"function_call_part","name":"_2read","contentIndex":0,"targetOccurrence":1,
+		"call_id":"sibling","args":{"n":9007199254740993},"thoughtSignature":"current"}`)
+	for _, tc := range []struct{ id, want string }{
+		{"new-call", "new-call"}, {"_2read-client", "_2read-client"}, {"2read-", "2read-"}, {"2read-client", "native"},
+	} {
+		payload := []byte(strings.ReplaceAll(history, "CLIENT", tc.id))
+		out, _ := applyAntigravityReasoningReplayItems(payload, [][]byte{stale, current}, schemas)
+		parts := gjson.GetBytes(out, "request.contents.0.parts")
+		if parts.Get("0.functionCall.id").Str != tc.want ||
+			gjson.GetBytes(out, "request.contents.1.parts.0.functionResponse.id").Str != tc.want ||
+			parts.Get("1.functionCall.id").Str != "sibling" || parts.Get("1.thoughtSignature").Str != "current" ||
+			parts.Get("0.thoughtSignature").Exists() != (tc.want == "native") ||
+			parts.Get("0.functionCall.args.all").Exists() != (tc.want != "native") {
+			t.Fatalf("unexpected replay for %q: %s", tc.id, out)
+		}
+	}
+	payload := []byte(strings.ReplaceAll(history, "CLIENT", "2read-client"))
+	changedArgs := bytes.ReplaceAll(stale, []byte("9007199254740993"), []byte("9007199254740992"))
+	if out, changed := applyAntigravityReasoningReplayItems(payload, [][]byte{changedArgs}, schemas); changed ||
+		!bytes.Equal(payload, out) {
+		t.Fatalf("distinct integer arguments matched: %s", out)
 	}
 }
 

@@ -268,10 +268,13 @@ func ExtractSessionInfo(headers http.Header, payload []byte, metadata map[string
 		return finalizeSessionInfo(bodyInfo)
 	}
 
-	if promptCacheKey := firstSessionPath(
-		root, requestRoot, hasNestedRequest, "prompt_cache_key", "promptCacheKey",
-	); promptCacheKey != "" {
-		return finalizeSessionInfo(buildPrefixedInfo(info, "generic", "pck:", promptCacheKey, parentCandidate, "main"))
+	if cascade := googleSessionLabel(root, requestRoot, hasNestedRequest, "cascade_id"); cascade != "" {
+		bodyInfo := buildPrefixedInfo(info, "generic", "session:", cascade, parentCandidate, "main")
+		markBodyLineage(&bodyInfo, root, requestRoot, hasNestedRequest)
+		return finalizeSessionInfo(bodyInfo)
+	}
+	if conversation := googleSessionLabel(root, requestRoot, hasNestedRequest, "conversation_id"); conversation != "" {
+		return finalizeSessionInfo(buildPrefixedInfo(info, "conv", "conv:", conversation, parentCandidate, "main"))
 	}
 	conversation := root.Get("conversation")
 	if !conversation.Exists() && hasNestedRequest {
@@ -280,6 +283,31 @@ func ExtractSessionInfo(headers http.Header, payload []byte, metadata map[string
 	conversationID := normalizedSessionCandidate(conversation.Get("id").String())
 	if conversationID == "" && conversation.Type == gjson.String {
 		conversationID = normalizedSessionCandidate(conversation.String())
+	}
+	legacyConversationID := firstSessionPath(
+		root, requestRoot, hasNestedRequest,
+		"conversation_id", "conversationId", "chat_id", "chatId", "metadata.conversation_id",
+		"extra_body.conversation_id",
+	)
+	if conversationID == "" && legacyConversationID == "" {
+		if id := antigravityInstructionID(root, requestRoot, hasNestedRequest); id != "" {
+			parent := firstHeaderValue(headers, "X-Parent-Session-ID", "X-Parent-ID")
+			fromBody := parent == ""
+			if fromBody {
+				parent = parentCandidate
+			}
+			bodyInfo := buildPrefixedInfo(info, "agy", "agy:", id, parent, "main")
+			if fromBody && agentID == "" {
+				markBodyLineage(&bodyInfo, root, requestRoot, hasNestedRequest)
+			}
+			return finalizeSessionInfo(bodyInfo)
+		}
+	}
+
+	if promptCacheKey := firstSessionPath(
+		root, requestRoot, hasNestedRequest, "prompt_cache_key", "promptCacheKey",
+	); promptCacheKey != "" {
+		return finalizeSessionInfo(buildPrefixedInfo(info, "generic", "pck:", promptCacheKey, parentCandidate, "main"))
 	}
 	if conversationID != "" {
 		return finalizeSessionInfo(buildPrefixedInfo(info, "conv", "conv:", conversationID, parentCandidate, "main"))
@@ -290,12 +318,10 @@ func ExtractSessionInfo(headers http.Header, payload []byte, metadata map[string
 		info.AgentName = "main"
 		return finalizeSessionInfo(info)
 	}
-	if conversationID = firstSessionPath(
-		root, requestRoot, hasNestedRequest,
-		"conversation_id", "conversationId", "chat_id", "chatId", "metadata.conversation_id",
-		"extra_body.conversation_id",
-	); conversationID != "" {
-		return finalizeSessionInfo(buildPrefixedInfo(info, "conv", "conv:", conversationID, parentCandidate, "main"))
+	if legacyConversationID != "" {
+		return finalizeSessionInfo(
+			buildPrefixedInfo(info, "conv", "conv:", legacyConversationID, parentCandidate, "main"),
+		)
 	}
 
 	return extractMetadataSession(info, metadata)
@@ -308,7 +334,7 @@ func sessionRoots(payload []byte) (root, requestRoot sessionObject, hasNestedReq
 	root = newSessionObject(util.ParseGJSONBytesNoCopy(payload))
 	requestRoot = root
 	request := root.Get("request")
-	hasNestedRequest = request.Exists() && !root.Get("contents").Exists()
+	hasNestedRequest = request.IsObject() && root.Get("contents").Type == gjson.Null
 	if hasNestedRequest {
 		requestRoot = newSessionObject(request)
 	}

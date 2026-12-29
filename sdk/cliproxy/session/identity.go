@@ -334,13 +334,7 @@ func hasExplicitSession(headers map[string][]string, payload []byte) bool {
 	if len(payload) == 0 {
 		return false
 	}
-	root := newSessionObject(util.ParseGJSONBytesNoCopy(payload))
-	requestRoot := root
-	request := root.Get("request")
-	hasNestedRequest := request.IsObject() && root.Get("contents").Type == gjson.Null
-	if hasNestedRequest {
-		requestRoot = newSessionObject(request)
-	}
+	root, requestRoot, hasNestedRequest := sessionRoots(payload)
 	for _, path := range []string{
 		"session_id", "sessionId", "sessionID", "child_session_id", "childSessionId",
 		"task_id", "taskId", "taskID", "action_id", "actionId",
@@ -351,10 +345,11 @@ func hasExplicitSession(headers map[string][]string, payload []byte) bool {
 		"parent_task_id", "parentTaskId", "parent_action_id", "parentActionId",
 		"parent_session", "parentSession", "parent_subagent_id",
 		"forkSource.sessionId", "previousSessionId", "forked_from_thread_id", "forked_from_id",
-		"metadata.session_id", "metadata.sessionId", "metadata.task_id", "metadata.taskId",
-		"metadata.thread_id", "metadata.conversation_id", "metadata.parent_id",
+		"metadata.session_id", "metadata.sessionId", "metadata.sessionID", "metadata.child_session_id",
+		"metadata.task_id", "metadata.taskId", "metadata.thread_id", "metadata.conversation_id", "metadata.parent_id",
 		"metadata.parent_task_id", "metadata.parent_agent_id",
-		"extra_body.session_id", "extra_body.task_id", "extra_body.parent_id", "extra_body.parent_task_id",
+		"extra_body.session_id", "extra_body.sessionId", "extra_body.sessionID",
+		"extra_body.task_id", "extra_body.parent_id", "extra_body.parent_task_id", "extra_body.conversation_id",
 	} {
 		if NormalizeExplicitID(root.Get(path).String()) != "" ||
 			(hasNestedRequest && NormalizeExplicitID(requestRoot.Get(path).String()) != "") {
@@ -378,7 +373,10 @@ func hasExplicitSession(headers map[string][]string, payload []byte) bool {
 	if NormalizeExplicitID(conversation.Get("id").String()) != "" {
 		return true
 	}
-	return conversation.Type == gjson.String && NormalizeExplicitID(conversation.String()) != ""
+	return conversation.Type == gjson.String && NormalizeExplicitID(conversation.String()) != "" ||
+		googleSessionLabel(root, requestRoot, hasNestedRequest, "cascade_id") != "" ||
+		googleSessionLabel(root, requestRoot, hasNestedRequest, "conversation_id") != "" ||
+		antigravityInstructionID(root, requestRoot, hasNestedRequest) != ""
 }
 
 // ExplicitHeaderValue returns the first valid value for a case-insensitive session header.

@@ -90,8 +90,10 @@ func TestGoogleRuntimeAggregateAliasPrecedence(t *testing.T) {
 		gjson.GetBytes(got, "response.metadata").Str != "retained" {
 		t.Fatalf("aggregate lost authoritative aliases: %s, %v", got, err)
 	}
-	got, err = (&AntigravityExecutor{}).convertStreamToNonStream([]byte(`{"response":{"candidates":[]},` +
-		`"candidates":[{"content":{"parts":[{"text":"hidden"}]},"finishReason":"STOP"}]}`))
+	got, err = (&AntigravityExecutor{}).convertStreamToNonStream(
+		[]byte(`{"response":{"candidates":[]},` +
+			`"candidates":[{"content":{"parts":[{"text":"hidden"}]},"finishReason":"STOP"}]}`),
+	)
 	if err != nil || bytes.Contains(got, []byte("hidden")) {
 		t.Fatalf("explicit empty array lost priority: %s, %v", got, err)
 	}
@@ -255,8 +257,10 @@ func TestGoogleRuntimeCreditsKeepCallerTypesAndFinalRules(t *testing.T) {
 						},
 					}
 				}
-				body := injectEnabledCreditTypes([]byte(`{"enabledCreditTypes":[2],` +
-					`"request":{"contents":[{"role":"user","parts":[{"text":"hello"}]}]}}`))
+				body := injectEnabledCreditTypes(
+					[]byte(`{"enabledCreditTypes":[2],` +
+						`"request":{"contents":[{"role":"user","parts":[{"text":"hello"}]}]}}`),
+				)
 				request := core.Request{Model: "gemini-2.5-flash", Payload: body}
 				ginContext := &gin.Context{}
 				ctx := coreauth.WithAntigravityCredits(util.WithGinContext(t.Context(), ginContext))

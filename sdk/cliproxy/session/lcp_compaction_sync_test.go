@@ -231,16 +231,27 @@ func TestMerklePrefixMatcherCompactionTouchUpdatesEnvironment(t *testing.T) {
 func TestMerklePrefixMatcherConsecutiveCompactionChoosesLeaf(t *testing.T) {
 	t.Parallel()
 
-	matcher := NewMerklePrefixMatcher(time.Hour)
+	now := time.Now()
+	matcher := NewMerklePrefixMatcherWithConfig(MerklePrefixMatcherConfig{
+		TTL: time.Hour, NowFunc: func() time.Time { return now },
+	})
 	const namespace = "lcp:v1::provider::model::caller"
 	parent := matcher.BindWithResult(namespace, testTurns("a", "b", "c", "d"), "auth-a")
 	first := matcher.BindWithResult(namespace, testTurns("summary-one", "c", "d"), "auth-a")
 	if !first.IsCompaction || first.ParentSessionID != parent.SessionID {
 		t.Fatalf("first compaction = %+v, parent=%+v", first, parent)
 	}
+	now = now.Add(30 * time.Minute)
 	second, ok := matcher.Match(namespace, testTurns("summary-two", "c", "d", "e"))
 	if !ok || !second.IsCompaction || second.ParentSessionID != first.SessionID {
 		t.Fatalf("second compaction = %+v, ok=%v; first=%+v", second, ok, first)
+	}
+	now = now.Add(30 * time.Minute)
+	if _, _, found := matcher.LookupSession(first.SessionID); !found {
+		t.Fatal("matching the compacted session did not extend its lifetime")
+	}
+	if _, _, found := matcher.LookupSession(parent.SessionID); found {
+		t.Fatal("matching the leaf also extended the parent lifetime")
 	}
 }
 
