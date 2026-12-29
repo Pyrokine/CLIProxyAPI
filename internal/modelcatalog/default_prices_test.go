@@ -11,7 +11,7 @@ import (
 func TestDefaultPricesMatchCurrentPublishedRates(t *testing.T) {
 	t.Parallel()
 
-	cacheWriteSol := 5.0
+	cacheWriteSol := 6.25
 	cacheWriteTerra := 2.5
 	cacheWriteLuna := 0.25
 	cacheWriteAstra := 12.5
@@ -21,7 +21,7 @@ func TestDefaultPricesMatchCurrentPublishedRates(t *testing.T) {
 	cacheWriteGPT6Luna := 0.125
 	want := map[string]Price{
 		"gpt-5.6-sol": {
-			Prompt: 4, Completion: 20, Cache: 0.4, CacheWrite: &cacheWriteSol,
+			Prompt: 5, Completion: 30, Cache: 0.5, CacheWrite: &cacheWriteSol,
 			Status: PriceStatusPartial,
 		},
 		"gpt-5.6-terra": {
@@ -298,19 +298,12 @@ func TestDefaultPricesMatchCurrentPublishedRates(t *testing.T) {
 			},
 		},
 		"grok-4.7": {
-			source:    "https://docs.x.ai/developers/pricing",
-			checkedAt: "2026-11-18",
+			source:    "https://docs.grok.com/developers/pricing",
+			checkedAt: "2026-12-24",
 			limitations: []string{
-				"基础费率仅适用于总 prompt token 数小于 200000 的 xAI 第一方全局 Standard API 请求",
-				"总 prompt token 包含缓存命中 token；达到 200000 后整次请求所有 token 使用长上下文费率",
-				"US endpoint 的输入、缓存输入、输出费率乘以 1.1；第三方渠道和消费订阅费用独立",
-				"长上下文按公开的整次请求档位计价，未知计量保留具体未计价原因",
-				"Batch 表列出的七个 4.x ID 享 20% token 折扣；Build 不在折扣表中",
-				"Long-context reference (USD per million tokens): {\"trigger\":\"prompt_tokens >= 200000, " +
-					"including cached prompt tokens\",\"rates\":{\"prompt\":4.0,\"cache_read\":1.0," +
-					"\"completion\":12.0},\"applies_to\":\"all request input, cached input and output tokens\"}",
-				"Checked against official-site search-index excerpts on 2026-11-18; the full official page was " +
-					"unavailable during this review.",
+				"总输入含缓存，达到 200000 Token 后整次请求按长上下文计费",
+				"xAI 响应确认 Priority 时按标准档的两倍计费，Batch 按八折计费",
+				"美国区域端点加收 10%",
 			},
 		},
 		"gpt-6.2-astra": {
@@ -559,7 +552,10 @@ func TestDefaultCatalogKeepsPriceManifestSeparateFromInventory(t *testing.T) {
 
 	catalog := DefaultFile()
 	aliases := catalog.ToOAuthModelAlias()
-	for _, name := range []string{"gpt-5", "gpt-5.6-cyber"} {
+	for _, name := range []string{
+		"gpt-5", "gpt-5.6-cyber", "gpt-6.2-cyber", "chat-latest", "gpt-6.3-astra-law", "gpt-6.2-sol-healthcare",
+		"grok-4.7-build-fast", "muse-video-2.0", "claude-mythos-5-1", "deepseek-v4-1-flash-1214",
+	} {
 		if _, ok := catalog.Price(name); !ok {
 			t.Errorf("default price manifest missing %q", name)
 		}
@@ -609,7 +605,8 @@ func TestDefaultUpdateAppliesInventoryAndPriceManifestIndependently(t *testing.T
 	current := DefaultFile()
 	current.DefaultsVersion = previousDefaultsVersion
 	current.DeletePrice("gpt-5")
-	current.SetPrice("gpt-5.6-sol", Price{Prompt: 5, Completion: 30, Cache: 0.5})
+	current.DeletePrice("gpt-6.2-cyber")
+	current.SetPrice("gpt-5.6-sol", Price{Prompt: 4, Completion: 20, Cache: 0.4})
 	current.DeletePrice("gpt-6-astra")
 	current.SetPrice("gpt-5.6-cyber", Price{Prompt: 1, Completion: 2, Cache: 0.1})
 	models := current.Models[:0]
@@ -633,7 +630,10 @@ func TestDefaultUpdateAppliesInventoryAndPriceManifestIndependently(t *testing.T
 	for _, change := range preview.Changes {
 		changes[change.Name] = change
 	}
-	for _, name := range []string{"gpt-5", "gpt-5.6-sol", "gpt-6-astra", "gpt-5.6-cyber", "gemini-3.7-flash"} {
+	for _, name := range []string{
+		"gpt-5", "gpt-5.6-sol", "gpt-6-astra", "gpt-5.6-cyber",
+		"gpt-6.2-cyber", "gemini-3.7-flash",
+	} {
 		if _, ok := changes[name]; !ok {
 			t.Errorf("default update missing %q: %#v", name, preview.Changes)
 		}
@@ -658,7 +658,7 @@ func TestDefaultUpdateAppliesInventoryAndPriceManifestIndependently(t *testing.T
 		t.Fatalf("updated versions = (%d, %q)", updated.SchemaVersion, updated.DefaultsVersion)
 	}
 	defaults := DefaultFile()
-	for _, name := range []string{"gpt-5", "gpt-5.6-cyber"} {
+	for _, name := range []string{"gpt-5", "gpt-5.6-cyber", "gpt-6.2-cyber"} {
 		if _, ok := updated.Find(name); ok {
 			t.Fatalf("price-only default %q became inventory during update", name)
 		}
@@ -686,7 +686,7 @@ func TestDefaultUpdateAppliesInventoryAndPriceManifestIndependently(t *testing.T
 	if _, ok := updated.Find("gemini-3.7-flash"); !ok {
 		t.Fatal("new inventory model was not applied")
 	}
-	if price, ok := updated.Price("gpt-5.6-sol"); !ok || price.Prompt != 4 {
+	if price, ok := updated.Price("gpt-5.6-sol"); !ok || price.Prompt != 5 {
 		t.Fatalf("updated gpt-5.6-sol price = %+v, %v", price, ok)
 	}
 	backupData, err := os.ReadFile(result.BackupPath)
@@ -700,7 +700,7 @@ func TestDefaultUpdateAppliesInventoryAndPriceManifestIndependently(t *testing.T
 	if backup.DefaultsVersion != previousDefaultsVersion {
 		t.Fatalf("backup defaults version = %q", backup.DefaultsVersion)
 	}
-	if price, ok := backup.Price("gpt-5.6-sol"); !ok || price.Prompt != 5 {
+	if price, ok := backup.Price("gpt-5.6-sol"); !ok || price.Prompt != 4 {
 		t.Fatalf("backup gpt-5.6-sol price = %+v, %v", price, ok)
 	}
 }

@@ -86,20 +86,7 @@ func TestAntigravityAggregateRetainsSplitAndLateUsage(t *testing.T) {
 					finalUsage.Get(cachePath).Int() != 4 {
 					t.Errorf("aggregated usage=%s", finalUsage.Raw)
 				}
-				select {
-				case record := <-plugin.records:
-					if record.Failed || record.Detail.InputTokens != 10 || record.Detail.OutputTokens != 2 ||
-						record.Detail.ReasoningTokens !=
-							3 ||
-						record.Detail.CachedTokens !=
-							4 ||
-						record.Detail.TotalTokens !=
-							15 {
-						t.Errorf("recorded usage=%+v failed=%t", record.Detail, record.Failed)
-					}
-				case <-time.After(time.Second):
-					t.Fatal("timed out waiting for aggregate usage")
-				}
+				assertGeminiSplitUsage(t, plugin.records)
 			},
 		)
 	}
@@ -376,23 +363,22 @@ func TestGeminiFamilyStreamRetainsSplitAndLateUsage(t *testing.T) {
 						finalUsage.Get("output_tokens").Int() != 5 || finalUsage.Get(wantCache).Int() != 4 {
 						t.Errorf("terminal count=%d usage=%s", terminals, finalUsage.Raw)
 					}
-					select {
-					case record := <-plugin.records:
-						if record.Failed || record.Detail.InputTokens != 10 ||
-							record.Detail.OutputTokens != 2 ||
-							record.Detail.ReasoningTokens !=
-								3 ||
-							record.Detail.CachedTokens !=
-								4 ||
-							record.Detail.TotalTokens !=
-								15 {
-							t.Errorf("recorded usage=%+v failed=%t", record.Detail, record.Failed)
-						}
-					case <-time.After(time.Second):
-						t.Fatal("timed out waiting for recorded usage")
-					}
+					assertGeminiSplitUsage(t, plugin.records)
 				},
 			)
 		}
+	}
+}
+
+func assertGeminiSplitUsage(t *testing.T, records <-chan usage.Record) {
+	t.Helper()
+	select {
+	case record := <-records:
+		if record.Failed || record.Detail.InputTokens != 10 || record.Detail.OutputTokens != 2 ||
+			record.Detail.ReasoningTokens != 3 || record.Detail.CachedTokens != 4 || record.Detail.TotalTokens != 15 {
+			t.Errorf("recorded usage=%+v failed=%t", record.Detail, record.Failed)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for recorded usage")
 	}
 }

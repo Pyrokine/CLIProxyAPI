@@ -83,10 +83,14 @@ func TestGeminiUsageAliasesReachRuntimeAccounting(t *testing.T) {
 		}
 	}
 	var buffer streamUsageBuffer
-	buffer.observeGeminiStream([]byte(`data: {"usage_metadata":{"prompt_token_count":7,` +
-		`"cached_content_token_count":2}}`))
-	buffer.observeGeminiStream([]byte(`data: {"response":{"usage_metadata":{"candidates_token_count":3,` +
-		`"total_token_count":10}}}`))
+	buffer.observeGeminiStream(
+		[]byte(`data: {"usage_metadata":{"prompt_token_count":7,` +
+			`"cached_content_token_count":2}}`),
+	)
+	buffer.observeGeminiStream(
+		[]byte(`data: {"response":{"usage_metadata":{"candidates_token_count":3,` +
+			`"total_token_count":10}}}`),
+	)
 	detail, _ := buffer.detailValue()
 	if detail.InputTokens != 7 || detail.OutputTokens != 3 || detail.TotalTokens != 10 ||
 		detail.CacheReadTokens != 2 || !detail.CacheReadReported ||
@@ -94,8 +98,10 @@ func TestGeminiUsageAliasesReachRuntimeAccounting(t *testing.T) {
 		*detail.BillingMetadata.ContextInputTokens != 7 {
 		t.Fatalf("partial aliases detail=%+v", detail)
 	}
-	buffer.observeGeminiStream([]byte(`data: {"usage_metadata":{"prompt_token_count":0,` +
-		`"candidates_token_count":0,"total_token_count":0}}`))
+	buffer.observeGeminiStream(
+		[]byte(`data: {"usage_metadata":{"prompt_token_count":0,` +
+			`"candidates_token_count":0,"total_token_count":0}}`),
+	)
 	if zero, _ := buffer.detailValue(); zero.InputTokens != 7 || zero.OutputTokens != 3 || zero.TotalTokens != 10 {
 		t.Fatalf("zero placeholder replaced received usage: %+v", zero)
 	}
@@ -663,6 +669,14 @@ func TestPluginExecutorStreamUsageInteractionsMergesPartialReports(t *testing.T)
 						tokens: [5]int64{100, 20, 30, 10, 140}, quality: usage.TokenAccountingQualityComplete,
 					},
 					{
+						name: "mixed Gemini field spellings", frames: []string{
+							`{"service_tier":"flex","usageMetadata":{"promptTokenCount":100,` +
+								`"cached_content_token_count":20,"candidates_token_count":30,` +
+								`"thoughts_token_count":10,"total_token_count":140}}`,
+						},
+						tokens: [5]int64{100, 20, 30, 10, 140}, quality: usage.TokenAccountingQualityComplete,
+					},
+					{
 						name: "separate tool input and output", frames: []string{
 							(`{"service_tier":"flex","usageMetadata":{"promptTokenCount":100,` +
 								`"cachedContentTokenCount":20,`) +
@@ -726,6 +740,7 @@ func TestPluginExecutorStreamUsageInteractionsMergesPartialReports(t *testing.T)
 									{Category: "uncached_input", Modality: "text", Tokens: 83},
 									{Category: "cache_read", Modality: "text", Tokens: 20},
 									{Category: "output", Modality: "text", Tokens: 30},
+									{Category: "reasoning", Modality: "text", Tokens: 10},
 								}
 								if !reflect.DeepEqual(metadata.Modalities, want) {
 									t.Fatalf("observed modality quantities = %+v, want %+v", metadata.Modalities, want)

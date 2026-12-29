@@ -736,7 +736,7 @@
         "completion": 15.0,
         "cache": 0.3,
         "source": "https://platform.claude.com/docs/en/about-claude/pricing",
-        "checked_at": "2026-11-18",
+        "checked_at": "2026-12-24",
         "currency": "USD",
         "region": "global",
         "service_tier": "standard",
@@ -790,7 +790,8 @@
                 "per_units": 1,
                 "source": "https://platform.claude.com/docs/en/about-claude/pricing"
             }
-        ]
+        ],
+        "effective_until": "2026-11-29"
     },
     "claude-sonnet-4-20250514": {
         "prompt": 3.0,
@@ -1758,13 +1759,12 @@
         ]
     },
     "gpt-5.6-sol": {
-        "prompt": 4.0,
-        "completion": 20.0,
-        "cache_read": 0.4,
-        "cache_write": 5.0,
-        "cache": 0.4,
+        "prompt": 5,
+        "completion": 30,
+        "cache_read": 0.5,
+        "cache": 0.5,
         "source": "https://developers.openai.com/api/docs/pricing",
-        "checked_at": "2026-11-18",
+        "checked_at": "2026-12-24",
         "currency": "USD",
         "region": "global",
         "service_tier": "standard",
@@ -1773,7 +1773,7 @@
             "USD / 1M tokens，第一方 global Standard 参考价；工具费与区域附加费另计",
             "超过 272000 输入 tokens 时整次请求使用长上下文档",
             "30 分钟与 12 小时缓存写入使用各自公布的单价",
-            "API 官方促销有效至 2026-11-30；Codex 额度/credit 页另写至少至 2026-11-21，按不同产品分别使用"
+            "2026-12-01 起按标准价计费，11 月底以前的请求保留当时的优惠和速度费率"
         ],
         "speed_rates": [
             {
@@ -1813,21 +1813,31 @@
                 "reason": "The actual processing geography required for this model was not reported"
             }
         ],
-        "cache_write_30m": 5.0,
-        "cache_write_12h": 10.0,
         "conditional_rates": [
             {
-                "id": "long-context",
+                "id": "intro-short-context",
+                "max_input_tokens": 272000,
+                "source": "https://developers.openai.com/api/docs/pricing",
+                "prompt": 4,
+                "cache_read": 0.4,
+                "completion": 20,
+                "cache_write_30m": 5.0,
+                "cache_write_12h": 10.0,
+                "effective_until": "2026-12-01T00:00:00Z"
+            },
+            {
+                "id": "intro-long-context",
                 "min_input_tokens": 272001,
                 "source": "https://developers.openai.com/api/docs/pricing",
                 "prompt": 8.0,
                 "completion": 30.0,
                 "cache_read": 0.8,
                 "cache_write_30m": 10.0,
-                "cache_write_12h": 20.0
+                "cache_write_12h": 20.0,
+                "effective_until": "2026-12-01T00:00:00Z"
             },
             {
-                "id": "batch-short",
+                "id": "intro-batch-short",
                 "provider": "openai",
                 "speed": "batch",
                 "max_input_tokens": 272000,
@@ -1836,10 +1846,11 @@
                 "completion": 10.0,
                 "cache_read": 0.2,
                 "cache_write_30m": 2.5,
-                "cache_write_12h": 5.0
+                "cache_write_12h": 5.0,
+                "effective_until": "2026-12-01T00:00:00Z"
             },
             {
-                "id": "batch-long",
+                "id": "intro-batch-long",
                 "provider": "openai",
                 "speed": "batch",
                 "min_input_tokens": 272001,
@@ -1848,10 +1859,11 @@
                 "completion": 15.0,
                 "cache_read": 0.4,
                 "cache_write_30m": 5.0,
-                "cache_write_12h": 10.0
+                "cache_write_12h": 10.0,
+                "effective_until": "2026-12-01T00:00:00Z"
             },
             {
-                "id": "flex-short",
+                "id": "intro-flex-short",
                 "provider": "openai",
                 "speed": "flex",
                 "max_input_tokens": 272000,
@@ -1860,10 +1872,11 @@
                 "completion": 10.0,
                 "cache_read": 0.2,
                 "cache_write_30m": 2.5,
-                "cache_write_12h": 5.0
+                "cache_write_12h": 5.0,
+                "effective_until": "2026-12-01T00:00:00Z"
             },
             {
-                "id": "flex-long",
+                "id": "intro-flex-long",
                 "provider": "openai",
                 "speed": "flex",
                 "min_input_tokens": 272001,
@@ -1872,10 +1885,11 @@
                 "completion": 15.0,
                 "cache_read": 0.4,
                 "cache_write_30m": 5.0,
-                "cache_write_12h": 10.0
+                "cache_write_12h": 10.0,
+                "effective_until": "2026-12-01T00:00:00Z"
             },
             {
-                "id": "fast-short",
+                "id": "intro-fast-short",
                 "provider": "openai",
                 "speed": "fast",
                 "max_input_tokens": 272000,
@@ -1884,10 +1898,11 @@
                 "completion": 40.0,
                 "cache_read": 0.8,
                 "cache_write_30m": 10.0,
-                "cache_write_12h": 20.0
+                "cache_write_12h": 20.0,
+                "effective_until": "2026-12-01T00:00:00Z"
             },
             {
-                "id": "fast-long",
+                "id": "intro-fast-long",
                 "provider": "openai",
                 "speed": "fast",
                 "min_input_tokens": 272001,
@@ -1896,7 +1911,19 @@
                 "completion": 60.0,
                 "cache_read": 1.6,
                 "cache_write_30m": 20.0,
-                "cache_write_12h": 40.0
+                "cache_write_12h": 40.0,
+                "effective_until": "2026-12-01T00:00:00Z"
+            },
+            {
+                "id": "long-context",
+                "min_input_tokens": 272001,
+                "source": "https://developers.openai.com/api/docs/pricing",
+                "prompt": 10,
+                "cache_read": 1,
+                "completion": 45,
+                "cache_write_30m": 12.5,
+                "cache_write_12h": 25.0,
+                "effective_from": "2026-12-01T00:00:00Z"
             },
             {
                 "id": "us-processing",
@@ -1904,7 +1931,10 @@
                 "multiplier": 1.1,
                 "source": "https://developers.openai.com/api/docs/pricing"
             }
-        ]
+        ],
+        "cache_write_30m": 6.25,
+        "cache_write_12h": 12.5,
+        "cache_write": 6.25
     },
     "gpt-5.6-terra": {
         "prompt": 2.0,
@@ -4135,40 +4165,20 @@
         "limitations": ["当前价格页无该精确旧 ID 的独立费率；保留兼容 ID，价格状态明确标注未定价"]
     },
     "gemini-2.5-pro": {
-        "prompt": 1.25,
-        "completion": 10,
-        "cache": 0.125,
-        "cache_read": 0.125,
+        "prompt": 0.75,
+        "completion": 3.75,
+        "cache": 0.075,
+        "cache_read": 0.075,
         "currency": "USD",
         "service_tier": "standard",
         "region": "global",
         "status": "partial",
-        "effective_until": "2026-11-30",
-        "checked_at": "2026-11-18",
-        "source": "https://aistudio.google.com/docs/pricing#gemini-2.5-pro",
+        "checked_at": "2026-12-24",
+        "source": "https://aistudio.google.com/docs/deprecations",
         "auto_apply": true,
         "limitations": [
-            {
-                "$text": [
-                    "仅 Gemini Developer API Standard 付费档参考，Batch/Flex/Priority、工具和缓存存储按 ",
-                    "published_tables 的原始单位单列"
-                ]
-            },
-            {
-                "$text": [
-                    "prompt ≤ 200K 时采用 suggested_fields；prompt > 200K 时整次请求的输入、输出及缓存 token ",
-                    "采用长上下文档位；原始表保留确切费率"
-                ]
-            },
-            "2026-12-01 API 自动路由及计费目标发生变化；不将旧率延续到该日期以后",
-            "Input price: $1.25, prompts <= 200k tokens; $2.50, prompts > 200k tokens",
-            "Output price (including thinking tokens): $10.00, prompts <= 200k tokens; $15.00, prompts > 200k",
-            {
-                "$text": [
-                    "Context caching price: $0.125, prompts <= 200k tokens; $0.25, prompts > 200k; $4.50 / ",
-                    "1,000,000 tokens per hour (storage price)"
-                ]
-            }
+            "2026-12-01 起 Developer API 自动转至 gemini-3.8-flash 并按该型号计费；此前按原价计费",
+            "搜索按上报的原始计量单位匹配，旧版按提示计量，新版按查询计量"
         ],
         "request_scoped": true,
         "coverage_gaps": [
@@ -4185,7 +4195,8 @@
                 "prompt": 2.5,
                 "completion": 15.0,
                 "cache_read": 0.25,
-                "provider": "gemini"
+                "provider": "gemini",
+                "effective_until": "2026-12-01T00:00:00Z"
             },
             {
                 "id": "batch-short",
@@ -4195,7 +4206,8 @@
                 "prompt": 0.625,
                 "completion": 5.0,
                 "cache_read": 0.125,
-                "provider": "gemini"
+                "provider": "gemini",
+                "effective_until": "2026-12-01T00:00:00Z"
             },
             {
                 "id": "batch-long",
@@ -4205,7 +4217,8 @@
                 "prompt": 1.25,
                 "completion": 7.5,
                 "cache_read": 0.25,
-                "provider": "gemini"
+                "provider": "gemini",
+                "effective_until": "2026-12-01T00:00:00Z"
             },
             {
                 "id": "flex-short",
@@ -4215,7 +4228,8 @@
                 "prompt": 0.625,
                 "completion": 5.0,
                 "cache_read": 0.125,
-                "provider": "gemini"
+                "provider": "gemini",
+                "effective_until": "2026-12-01T00:00:00Z"
             },
             {
                 "id": "flex-long",
@@ -4225,7 +4239,8 @@
                 "prompt": 1.25,
                 "completion": 7.5,
                 "cache_read": 0.25,
-                "provider": "gemini"
+                "provider": "gemini",
+                "effective_until": "2026-12-01T00:00:00Z"
             },
             {
                 "id": "fast-short",
@@ -4235,7 +4250,8 @@
                 "prompt": 2.25,
                 "completion": 18.0,
                 "cache_read": 0.225,
-                "provider": "gemini"
+                "provider": "gemini",
+                "effective_until": "2026-12-01T00:00:00Z"
             },
             {
                 "id": "fast-long",
@@ -4245,7 +4261,8 @@
                 "prompt": 4.5,
                 "completion": 27.0,
                 "cache_read": 0.45,
-                "provider": "gemini"
+                "provider": "gemini",
+                "effective_until": "2026-12-01T00:00:00Z"
             },
             {
                 "id": "long-context-interactions",
@@ -4254,7 +4271,8 @@
                 "prompt": 2.5,
                 "completion": 15.0,
                 "cache_read": 0.25,
-                "provider": "gemini-interactions"
+                "provider": "gemini-interactions",
+                "effective_until": "2026-12-01T00:00:00Z"
             },
             {
                 "id": "batch-short-interactions",
@@ -4264,7 +4282,8 @@
                 "prompt": 0.625,
                 "completion": 5.0,
                 "cache_read": 0.125,
-                "provider": "gemini-interactions"
+                "provider": "gemini-interactions",
+                "effective_until": "2026-12-01T00:00:00Z"
             },
             {
                 "id": "batch-long-interactions",
@@ -4274,7 +4293,8 @@
                 "prompt": 1.25,
                 "completion": 7.5,
                 "cache_read": 0.25,
-                "provider": "gemini-interactions"
+                "provider": "gemini-interactions",
+                "effective_until": "2026-12-01T00:00:00Z"
             },
             {
                 "id": "flex-short-interactions",
@@ -4284,7 +4304,8 @@
                 "prompt": 0.625,
                 "completion": 5.0,
                 "cache_read": 0.125,
-                "provider": "gemini-interactions"
+                "provider": "gemini-interactions",
+                "effective_until": "2026-12-01T00:00:00Z"
             },
             {
                 "id": "flex-long-interactions",
@@ -4294,7 +4315,8 @@
                 "prompt": 1.25,
                 "completion": 7.5,
                 "cache_read": 0.25,
-                "provider": "gemini-interactions"
+                "provider": "gemini-interactions",
+                "effective_until": "2026-12-01T00:00:00Z"
             },
             {
                 "id": "fast-short-interactions",
@@ -4304,7 +4326,8 @@
                 "prompt": 2.25,
                 "completion": 18.0,
                 "cache_read": 0.225,
-                "provider": "gemini-interactions"
+                "provider": "gemini-interactions",
+                "effective_until": "2026-12-01T00:00:00Z"
             },
             {
                 "id": "fast-long-interactions",
@@ -4314,7 +4337,8 @@
                 "prompt": 4.5,
                 "completion": 27.0,
                 "cache_read": 0.45,
-                "provider": "gemini-interactions"
+                "provider": "gemini-interactions",
+                "effective_until": "2026-12-01T00:00:00Z"
             },
             {
                 "id": "antigravity-billing-contract-unknown",
@@ -4360,6 +4384,205 @@
                     "cache_write_30m",
                     "cache_write_12h"
                 ]
+            },
+            {
+                "id": "gemini-legacy-short",
+                "provider": "gemini",
+                "effective_until": "2026-12-01T00:00:00Z",
+                "max_input_tokens": 200000,
+                "source": "https://aistudio.google.com/docs/pricing#gemini-2.5-pro",
+                "prompt": 1.25,
+                "cache_read": 0.125,
+                "completion": 10
+            },
+            {
+                "id": "gemini-redirect",
+                "provider": "gemini",
+                "effective_from": "2026-12-01T00:00:00Z",
+                "source": "https://aistudio.google.com/docs/pricing#gemini-3.8-flash",
+                "prompt": 0.75,
+                "cache_read": 0.075,
+                "completion": 3.75,
+                "effective_until": "2027-01-01T00:00:00Z"
+            },
+            {
+                "id": "redirect-standard-from-2027-01-01",
+                "effective_from": "2027-01-01T00:00:00Z",
+                "source": "https://aistudio.google.com/docs/pricing#gemini-3.8-flash",
+                "prompt": 1.5,
+                "completion": 7.5,
+                "cache_read": 0.15,
+                "provider": "gemini"
+            },
+            {
+                "id": "redirect-batch-before-2027-01-01",
+                "speed": "batch",
+                "effective_until": "2027-01-01T00:00:00Z",
+                "source": "https://aistudio.google.com/docs/pricing#gemini-3.8-flash",
+                "prompt": 0.375,
+                "completion": 1.875,
+                "cache_read": 0.0375,
+                "provider": "gemini",
+                "effective_from": "2026-12-01T00:00:00Z"
+            },
+            {
+                "id": "redirect-batch-from-2027-01-01",
+                "speed": "batch",
+                "effective_from": "2027-01-01T00:00:00Z",
+                "source": "https://aistudio.google.com/docs/pricing#gemini-3.8-flash",
+                "prompt": 0.75,
+                "completion": 3.75,
+                "cache_read": 0.075,
+                "provider": "gemini"
+            },
+            {
+                "id": "redirect-flex-before-2027-01-01",
+                "speed": "flex",
+                "effective_until": "2027-01-01T00:00:00Z",
+                "source": "https://aistudio.google.com/docs/pricing#gemini-3.8-flash",
+                "prompt": 0.375,
+                "completion": 1.875,
+                "cache_read": 0.0375,
+                "provider": "gemini",
+                "effective_from": "2026-12-01T00:00:00Z"
+            },
+            {
+                "id": "redirect-flex-from-2027-01-01",
+                "speed": "flex",
+                "effective_from": "2027-01-01T00:00:00Z",
+                "source": "https://aistudio.google.com/docs/pricing#gemini-3.8-flash",
+                "prompt": 0.75,
+                "completion": 3.75,
+                "cache_read": 0.075,
+                "provider": "gemini"
+            },
+            {
+                "id": "redirect-fast-before-2027-01-01",
+                "speed": "fast",
+                "effective_until": "2027-01-01T00:00:00Z",
+                "source": "https://aistudio.google.com/docs/pricing#gemini-3.8-flash",
+                "prompt": 1.35,
+                "completion": 6.75,
+                "cache_read": 0.135,
+                "provider": "gemini",
+                "effective_from": "2026-12-01T00:00:00Z"
+            },
+            {
+                "id": "redirect-fast-from-2027-01-01",
+                "speed": "fast",
+                "effective_from": "2027-01-01T00:00:00Z",
+                "source": "https://aistudio.google.com/docs/pricing#gemini-3.8-flash",
+                "prompt": 2.7,
+                "completion": 13.5,
+                "cache_read": 0.27,
+                "provider": "gemini"
+            },
+            {
+                "id": "gemini-interactions-legacy-short",
+                "provider": "gemini-interactions",
+                "effective_until": "2026-12-01T00:00:00Z",
+                "max_input_tokens": 200000,
+                "source": "https://aistudio.google.com/docs/pricing#gemini-2.5-pro",
+                "prompt": 1.25,
+                "cache_read": 0.125,
+                "completion": 10
+            },
+            {
+                "id": "gemini-interactions-redirect",
+                "provider": "gemini-interactions",
+                "effective_from": "2026-12-01T00:00:00Z",
+                "source": "https://aistudio.google.com/docs/pricing#gemini-3.8-flash",
+                "prompt": 0.75,
+                "cache_read": 0.075,
+                "completion": 3.75,
+                "effective_until": "2027-01-01T00:00:00Z"
+            },
+            {
+                "id": "redirect-standard-from-2027-01-01-interactions",
+                "effective_from": "2027-01-01T00:00:00Z",
+                "source": "https://aistudio.google.com/docs/pricing#gemini-3.8-flash",
+                "prompt": 1.5,
+                "completion": 7.5,
+                "cache_read": 0.15,
+                "provider": "gemini-interactions"
+            },
+            {
+                "id": "redirect-batch-before-2027-01-01-interactions",
+                "speed": "batch",
+                "effective_until": "2027-01-01T00:00:00Z",
+                "source": "https://aistudio.google.com/docs/pricing#gemini-3.8-flash",
+                "prompt": 0.375,
+                "completion": 1.875,
+                "cache_read": 0.0375,
+                "provider": "gemini-interactions",
+                "effective_from": "2026-12-01T00:00:00Z"
+            },
+            {
+                "id": "redirect-batch-from-2027-01-01-interactions",
+                "speed": "batch",
+                "effective_from": "2027-01-01T00:00:00Z",
+                "source": "https://aistudio.google.com/docs/pricing#gemini-3.8-flash",
+                "prompt": 0.75,
+                "completion": 3.75,
+                "cache_read": 0.075,
+                "provider": "gemini-interactions"
+            },
+            {
+                "id": "redirect-flex-before-2027-01-01-interactions",
+                "speed": "flex",
+                "effective_until": "2027-01-01T00:00:00Z",
+                "source": "https://aistudio.google.com/docs/pricing#gemini-3.8-flash",
+                "prompt": 0.375,
+                "completion": 1.875,
+                "cache_read": 0.0375,
+                "provider": "gemini-interactions",
+                "effective_from": "2026-12-01T00:00:00Z"
+            },
+            {
+                "id": "redirect-flex-from-2027-01-01-interactions",
+                "speed": "flex",
+                "effective_from": "2027-01-01T00:00:00Z",
+                "source": "https://aistudio.google.com/docs/pricing#gemini-3.8-flash",
+                "prompt": 0.75,
+                "completion": 3.75,
+                "cache_read": 0.075,
+                "provider": "gemini-interactions"
+            },
+            {
+                "id": "redirect-fast-before-2027-01-01-interactions",
+                "speed": "fast",
+                "effective_until": "2027-01-01T00:00:00Z",
+                "source": "https://aistudio.google.com/docs/pricing#gemini-3.8-flash",
+                "prompt": 1.35,
+                "completion": 6.75,
+                "cache_read": 0.135,
+                "provider": "gemini-interactions",
+                "effective_from": "2026-12-01T00:00:00Z"
+            },
+            {
+                "id": "redirect-fast-from-2027-01-01-interactions",
+                "speed": "fast",
+                "effective_from": "2027-01-01T00:00:00Z",
+                "source": "https://aistudio.google.com/docs/pricing#gemini-3.8-flash",
+                "prompt": 2.7,
+                "completion": 13.5,
+                "cache_read": 0.27,
+                "provider": "gemini-interactions"
+            },
+            {
+                "id": "redirect-requires-developer-api",
+                "effective_from": "2026-12-01T00:00:00Z",
+                "source": "https://aistudio.google.com/docs/deprecations",
+                "unpriced_buckets": [
+                    "prompt",
+                    "completion",
+                    "cache_read",
+                    "cache_write",
+                    "cache_write_5m",
+                    "cache_write_1h",
+                    "cache_write_30m",
+                    "cache_write_12h"
+                ]
             }
         ],
         "charge_rates": [
@@ -4378,6 +4601,22 @@
                 "per_units": 1000,
                 "source": "https://aistudio.google.com/docs/pricing#gemini-2.5-pro",
                 "provider": "gemini-interactions"
+            },
+            {
+                "kind": "web_search",
+                "unit": "query",
+                "price": 14,
+                "per_units": 1000,
+                "source": "https://aistudio.google.com/docs/pricing#gemini-3.8-flash",
+                "provider": "gemini"
+            },
+            {
+                "kind": "web_search",
+                "unit": "query",
+                "price": 14,
+                "per_units": 1000,
+                "source": "https://aistudio.google.com/docs/pricing#gemini-3.8-flash",
+                "provider": "gemini-interactions"
             }
         ]
     },
@@ -4390,27 +4629,12 @@
         "service_tier": "standard",
         "region": "global",
         "status": "partial",
-        "effective_until": "2026-11-30",
-        "checked_at": "2026-11-18",
-        "source": "https://aistudio.google.com/docs/pricing#gemini-2.5-flash",
+        "checked_at": "2026-12-24",
+        "source": "https://aistudio.google.com/docs/deprecations",
         "auto_apply": true,
         "limitations": [
-            {
-                "$text": [
-                    "仅 Gemini Developer API Standard 付费档参考，Batch/Flex/Priority、工具和缓存存储按 ",
-                    "published_tables 的原始单位单列"
-                ]
-            },
-            "suggested_fields 的输入/缓存率针对 text/image/video；audio 费率在原始表单列",
-            "2026-12-01 API 自动路由及计费目标发生变化；不将旧率延续到该日期以后",
-            "Input price: $0.30 (text / image / video); $1.00 (audio)",
-            "Output price (including thinking tokens): $2.50",
-            {
-                "$text": [
-                    "Context caching price: $0.03 (text / image / video); $0.1 (audio); $1.00 / 1,000,000 ",
-                    "tokens per hour (storage price)"
-                ]
-            }
+            "2026-12-01 起 Developer API 自动转至 gemini-3.5-flash-lite 并按该型号计费；此前按原价计费",
+            "搜索按上报的原始计量单位匹配，旧版按提示计量，新版按查询计量"
         ],
         "request_scoped": true,
         "coverage_gaps": [
@@ -4458,7 +4682,8 @@
                 "effective_from": "2026-11-18T00:00:00Z",
                 "multipliers": {
                     "cache_read": 1.0
-                }
+                },
+                "effective_until": "2026-12-01T00:00:00Z"
             },
             {
                 "speed": "flex",
@@ -4468,7 +4693,8 @@
                 "effective_from": "2026-11-18T00:00:00Z",
                 "multipliers": {
                     "cache_read": 1.0
-                }
+                },
+                "effective_until": "2026-12-01T00:00:00Z"
             },
             {
                 "speed": "fast",
@@ -4478,7 +4704,8 @@
                 "effective_from": "2026-11-18T00:00:00Z",
                 "multipliers": {
                     "cache_read": 1.8
-                }
+                },
+                "effective_until": "2026-12-01T00:00:00Z"
             },
             {
                 "speed": "batch",
@@ -4488,7 +4715,8 @@
                 "effective_from": "2026-11-18T00:00:00Z",
                 "multipliers": {
                     "cache_read": 1.0
-                }
+                },
+                "effective_until": "2026-12-01T00:00:00Z"
             },
             {
                 "speed": "flex",
@@ -4498,7 +4726,8 @@
                 "effective_from": "2026-11-18T00:00:00Z",
                 "multipliers": {
                     "cache_read": 1.0
-                }
+                },
+                "effective_until": "2026-12-01T00:00:00Z"
             },
             {
                 "speed": "fast",
@@ -4508,7 +4737,8 @@
                 "effective_from": "2026-11-18T00:00:00Z",
                 "multipliers": {
                     "cache_read": 1.8
-                }
+                },
+                "effective_until": "2026-12-01T00:00:00Z"
             }
         ],
         "charge_rates": [
@@ -4526,6 +4756,22 @@
                 "price": 35,
                 "per_units": 1000,
                 "source": "https://aistudio.google.com/docs/pricing#gemini-2.5-flash",
+                "provider": "gemini-interactions"
+            },
+            {
+                "kind": "web_search",
+                "unit": "query",
+                "price": 14,
+                "per_units": 1000,
+                "source": "https://aistudio.google.com/docs/pricing#gemini-3.5-flash-lite",
+                "provider": "gemini"
+            },
+            {
+                "kind": "web_search",
+                "unit": "query",
+                "price": 14,
+                "per_units": 1000,
+                "source": "https://aistudio.google.com/docs/pricing#gemini-3.5-flash-lite",
                 "provider": "gemini-interactions"
             }
         ],
@@ -4564,6 +4810,99 @@
                 "id": "vertex-observation-required",
                 "provider": "vertex",
                 "source": "https://aistudio.google.com/docs/pricing#gemini-2.5-flash",
+                "unpriced_buckets": [
+                    "prompt",
+                    "completion",
+                    "cache_read",
+                    "cache_write",
+                    "cache_write_5m",
+                    "cache_write_1h",
+                    "cache_write_30m",
+                    "cache_write_12h"
+                ]
+            },
+            {
+                "id": "gemini-redirect",
+                "provider": "gemini",
+                "effective_from": "2026-12-01T00:00:00Z",
+                "source": "https://aistudio.google.com/docs/pricing#gemini-3.5-flash-lite",
+                "prompt": 0.3,
+                "cache_read": 0.03,
+                "completion": 2.5
+            },
+            {
+                "id": "redirect-batch-published",
+                "speed": "batch",
+                "source": "https://aistudio.google.com/docs/pricing#gemini-3.5-flash-lite",
+                "prompt": 0.15,
+                "completion": 1.25,
+                "cache_read": 0.015,
+                "provider": "gemini",
+                "effective_from": "2026-12-01T00:00:00Z"
+            },
+            {
+                "id": "redirect-flex-published",
+                "speed": "flex",
+                "source": "https://aistudio.google.com/docs/pricing#gemini-3.5-flash-lite",
+                "prompt": 0.15,
+                "completion": 1.25,
+                "cache_read": 0.02,
+                "provider": "gemini",
+                "effective_from": "2026-12-01T00:00:00Z"
+            },
+            {
+                "id": "redirect-fast-published",
+                "speed": "fast",
+                "source": "https://aistudio.google.com/docs/pricing#gemini-3.5-flash-lite",
+                "prompt": 0.54,
+                "completion": 4.5,
+                "cache_read": 0.05,
+                "provider": "gemini",
+                "effective_from": "2026-12-01T00:00:00Z"
+            },
+            {
+                "id": "gemini-interactions-redirect",
+                "provider": "gemini-interactions",
+                "effective_from": "2026-12-01T00:00:00Z",
+                "source": "https://aistudio.google.com/docs/pricing#gemini-3.5-flash-lite",
+                "prompt": 0.3,
+                "cache_read": 0.03,
+                "completion": 2.5
+            },
+            {
+                "id": "redirect-batch-published-interactions",
+                "speed": "batch",
+                "source": "https://aistudio.google.com/docs/pricing#gemini-3.5-flash-lite",
+                "prompt": 0.15,
+                "completion": 1.25,
+                "cache_read": 0.015,
+                "provider": "gemini-interactions",
+                "effective_from": "2026-12-01T00:00:00Z"
+            },
+            {
+                "id": "redirect-flex-published-interactions",
+                "speed": "flex",
+                "source": "https://aistudio.google.com/docs/pricing#gemini-3.5-flash-lite",
+                "prompt": 0.15,
+                "completion": 1.25,
+                "cache_read": 0.02,
+                "provider": "gemini-interactions",
+                "effective_from": "2026-12-01T00:00:00Z"
+            },
+            {
+                "id": "redirect-fast-published-interactions",
+                "speed": "fast",
+                "source": "https://aistudio.google.com/docs/pricing#gemini-3.5-flash-lite",
+                "prompt": 0.54,
+                "completion": 4.5,
+                "cache_read": 0.05,
+                "provider": "gemini-interactions",
+                "effective_from": "2026-12-01T00:00:00Z"
+            },
+            {
+                "id": "redirect-requires-developer-api",
+                "effective_from": "2026-12-01T00:00:00Z",
+                "source": "https://aistudio.google.com/docs/deprecations",
                 "unpriced_buckets": [
                     "prompt",
                     "completion",
@@ -5293,16 +5632,12 @@
         "region": "global",
         "currency": "USD",
         "source": "https://api-docs.deepseek.com/quick_start/pricing/",
-        "checked_at": "2026-11-18",
+        "checked_at": "2026-12-24",
         "service_tier": "standard",
         "limitations": [
-            {
-                "$text": [
-                    "高峰只适用于周一至周五且排除中国法定节假日；现有逐周 utc_rate_bands 不包含节假日日历，",
-                    "节假日工作日时段会高估"
-                ]
-            },
-            "官方未列单独缓存写入或按 TTL 的写入费率，cache_read 可核对，cache_write 保持未知"
+            "高峰为工作日 UTC 01:00–04:00 和 06:00–10:00，排除中国法定节假日",
+            "原厂未单列缓存写入价",
+            "2026-12-14 起 Flash 从 1017 更新至 1214，原厂价格不变"
         ],
         "auto_apply": false,
         "request_scoped": true,
@@ -5351,17 +5686,9 @@
         "region": "global",
         "currency": "USD",
         "source": "https://api-docs.deepseek.com/quick_start/pricing/",
-        "checked_at": "2026-11-18",
+        "checked_at": "2026-12-24",
         "service_tier": "standard",
-        "limitations": [
-            {
-                "$text": [
-                    "高峰只适用于周一至周五且排除中国法定节假日；现有逐周 utc_rate_bands 不包含节假日日历，",
-                    "节假日工作日时段会高估"
-                ]
-            },
-            "官方未列单独缓存写入或按 TTL 的写入费率，cache_read 可核对，cache_write 保持未知"
-        ],
+        "limitations": ["高峰为工作日 UTC 01:00–04:00 和 06:00–10:00，排除中国法定节假日", "原厂未单列缓存写入价"],
         "auto_apply": false,
         "request_scoped": true,
         "coverage_gaps": [
@@ -8355,8 +8682,8 @@
     "grok-4.20-0309-non-reasoning": {
         "status": "partial",
         "currency": "USD",
-        "source": "https://docs.x.ai/developers/pricing",
-        "checked_at": "2026-11-18",
+        "source": "https://docs.grok.com/developers/pricing",
+        "checked_at": "2026-12-24",
         "prompt": 1.25,
         "cache": 0.2,
         "cache_read": 0.2,
@@ -8364,24 +8691,8 @@
         "region": "global",
         "service_tier": "standard",
         "limitations": [
-            "基础费率仅适用于总 prompt token 数小于 200000 的 xAI 第一方全局 Standard API 请求",
-            "总 prompt token 包含缓存命中 token；达到 200000 后整次请求所有 token 使用长上下文费率",
-            "US endpoint 的输入、缓存输入、输出费率乘以 1.1；第三方渠道和消费订阅费用独立",
-            "长上下文按公开的整次请求档位计价，未知计量保留具体未计价原因",
-            "Batch 表列出的七个 4.x ID 享 20% token 折扣；Build 不在折扣表中",
-            {
-                "$text": [
-                    "Long-context reference (USD per million tokens): {\"trigger\":\"prompt_tokens >= ",
-                    "200000, including cached prompt tokens\",\"rates\":{\"prompt\":2.5,\"cache_read\":0.4,\"",
-                    "completion\":5.0},\"applies_to\":\"all request input, cached input and output tokens\"}"
-                ]
-            },
-            {
-                "$text": [
-                    "Checked against official-site search-index excerpts on 2026-11-18; the full official ",
-                    "page was unavailable during this review."
-                ]
-            }
+            "总输入含缓存，达到 200000 Token 后整次请求按长上下文计费",
+            "xAI 响应确认 Priority 时按标准档的两倍计费，Batch 按八折计费"
         ],
         "request_scoped": true,
         "coverage_gaps": [
@@ -8398,22 +8709,16 @@
             {
                 "id": "long-context",
                 "min_input_tokens": 200000,
-                "source": "https://docs.x.ai/developers/pricing",
+                "source": "https://docs.grok.com/developers/pricing",
                 "prompt": 2.5,
                 "cache_read": 0.4,
                 "completion": 5.0
             },
             {
-                "id": "us-processing",
-                "region": "us",
-                "multiplier": 1.1,
-                "source": "https://docs.x.ai/developers/pricing"
-            },
-            {
                 "id": "batch-short",
                 "speed": "batch",
                 "max_input_tokens": 199999,
-                "source": "https://docs.x.ai/developers/pricing",
+                "source": "https://docs.grok.com/developers/pricing",
                 "prompt": 1.0,
                 "cache_read": 0.16,
                 "completion": 2.0
@@ -8422,18 +8727,27 @@
                 "id": "batch-long",
                 "speed": "batch",
                 "min_input_tokens": 200000,
-                "source": "https://docs.x.ai/developers/pricing",
+                "source": "https://docs.grok.com/developers/pricing",
                 "prompt": 2.0,
                 "cache_read": 0.32,
                 "completion": 4.0
+            }
+        ],
+        "speed_rates": [
+            {
+                "speed": "fast",
+                "provider": "xai",
+                "multiplier": 2,
+                "effective_from": "2026-12-24T00:00:00Z",
+                "source": "https://docs.grok.com/developers/pricing"
             }
         ]
     },
     "grok-4.20-0309-reasoning": {
         "status": "partial",
         "currency": "USD",
-        "source": "https://docs.x.ai/developers/pricing",
-        "checked_at": "2026-11-18",
+        "source": "https://docs.grok.com/developers/pricing",
+        "checked_at": "2026-12-24",
         "prompt": 1.25,
         "cache": 0.2,
         "cache_read": 0.2,
@@ -8441,24 +8755,8 @@
         "region": "global",
         "service_tier": "standard",
         "limitations": [
-            "基础费率仅适用于总 prompt token 数小于 200000 的 xAI 第一方全局 Standard API 请求",
-            "总 prompt token 包含缓存命中 token；达到 200000 后整次请求所有 token 使用长上下文费率",
-            "US endpoint 的输入、缓存输入、输出费率乘以 1.1；第三方渠道和消费订阅费用独立",
-            "长上下文按公开的整次请求档位计价，未知计量保留具体未计价原因",
-            "Batch 表列出的七个 4.x ID 享 20% token 折扣；Build 不在折扣表中",
-            {
-                "$text": [
-                    "Long-context reference (USD per million tokens): {\"trigger\":\"prompt_tokens >= ",
-                    "200000, including cached prompt tokens\",\"rates\":{\"prompt\":2.5,\"cache_read\":0.4,\"",
-                    "completion\":5.0},\"applies_to\":\"all request input, cached input and output tokens\"}"
-                ]
-            },
-            {
-                "$text": [
-                    "Checked against official-site search-index excerpts on 2026-11-18; the full official ",
-                    "page was unavailable during this review."
-                ]
-            }
+            "总输入含缓存，达到 200000 Token 后整次请求按长上下文计费",
+            "xAI 响应确认 Priority 时按标准档的两倍计费，Batch 按八折计费"
         ],
         "request_scoped": true,
         "coverage_gaps": [
@@ -8475,22 +8773,16 @@
             {
                 "id": "long-context",
                 "min_input_tokens": 200000,
-                "source": "https://docs.x.ai/developers/pricing",
+                "source": "https://docs.grok.com/developers/pricing",
                 "prompt": 2.5,
                 "cache_read": 0.4,
                 "completion": 5.0
             },
             {
-                "id": "us-processing",
-                "region": "us",
-                "multiplier": 1.1,
-                "source": "https://docs.x.ai/developers/pricing"
-            },
-            {
                 "id": "batch-short",
                 "speed": "batch",
                 "max_input_tokens": 199999,
-                "source": "https://docs.x.ai/developers/pricing",
+                "source": "https://docs.grok.com/developers/pricing",
                 "prompt": 1.0,
                 "cache_read": 0.16,
                 "completion": 2.0
@@ -8499,18 +8791,27 @@
                 "id": "batch-long",
                 "speed": "batch",
                 "min_input_tokens": 200000,
-                "source": "https://docs.x.ai/developers/pricing",
+                "source": "https://docs.grok.com/developers/pricing",
                 "prompt": 2.0,
                 "cache_read": 0.32,
                 "completion": 4.0
+            }
+        ],
+        "speed_rates": [
+            {
+                "speed": "fast",
+                "provider": "xai",
+                "multiplier": 2,
+                "effective_from": "2026-12-24T00:00:00Z",
+                "source": "https://docs.grok.com/developers/pricing"
             }
         ]
     },
     "grok-4.20-multi-agent-0309": {
         "status": "partial",
         "currency": "USD",
-        "source": "https://docs.x.ai/developers/pricing",
-        "checked_at": "2026-11-18",
+        "source": "https://docs.grok.com/developers/pricing",
+        "checked_at": "2026-12-24",
         "prompt": 1.25,
         "cache": 0.2,
         "cache_read": 0.2,
@@ -8518,24 +8819,8 @@
         "region": "global",
         "service_tier": "standard",
         "limitations": [
-            "基础费率仅适用于总 prompt token 数小于 200000 的 xAI 第一方全局 Standard API 请求",
-            "总 prompt token 包含缓存命中 token；达到 200000 后整次请求所有 token 使用长上下文费率",
-            "US endpoint 的输入、缓存输入、输出费率乘以 1.1；第三方渠道和消费订阅费用独立",
-            "长上下文按公开的整次请求档位计价，未知计量保留具体未计价原因",
-            "Batch 表列出的七个 4.x ID 享 20% token 折扣；Build 不在折扣表中",
-            {
-                "$text": [
-                    "Long-context reference (USD per million tokens): {\"trigger\":\"prompt_tokens >= ",
-                    "200000, including cached prompt tokens\",\"rates\":{\"prompt\":2.5,\"cache_read\":0.4,\"",
-                    "completion\":5.0},\"applies_to\":\"all request input, cached input and output tokens\"}"
-                ]
-            },
-            {
-                "$text": [
-                    "Checked against official-site search-index excerpts on 2026-11-18; the full official ",
-                    "page was unavailable during this review."
-                ]
-            }
+            "总输入含缓存，达到 200000 Token 后整次请求按长上下文计费",
+            "xAI 响应确认 Priority 时按标准档的两倍计费，Batch 按八折计费"
         ],
         "request_scoped": true,
         "coverage_gaps": [
@@ -8552,22 +8837,16 @@
             {
                 "id": "long-context",
                 "min_input_tokens": 200000,
-                "source": "https://docs.x.ai/developers/pricing",
+                "source": "https://docs.grok.com/developers/pricing",
                 "prompt": 2.5,
                 "cache_read": 0.4,
                 "completion": 5.0
             },
             {
-                "id": "us-processing",
-                "region": "us",
-                "multiplier": 1.1,
-                "source": "https://docs.x.ai/developers/pricing"
-            },
-            {
                 "id": "batch-short",
                 "speed": "batch",
                 "max_input_tokens": 199999,
-                "source": "https://docs.x.ai/developers/pricing",
+                "source": "https://docs.grok.com/developers/pricing",
                 "prompt": 1.0,
                 "cache_read": 0.16,
                 "completion": 2.0
@@ -8576,18 +8855,27 @@
                 "id": "batch-long",
                 "speed": "batch",
                 "min_input_tokens": 200000,
-                "source": "https://docs.x.ai/developers/pricing",
+                "source": "https://docs.grok.com/developers/pricing",
                 "prompt": 2.0,
                 "cache_read": 0.32,
                 "completion": 4.0
+            }
+        ],
+        "speed_rates": [
+            {
+                "speed": "fast",
+                "provider": "xai",
+                "multiplier": 2,
+                "effective_from": "2026-12-24T00:00:00Z",
+                "source": "https://docs.grok.com/developers/pricing"
             }
         ]
     },
     "grok-4.6": {
         "status": "partial",
         "currency": "USD",
-        "source": "https://docs.x.ai/developers/pricing",
-        "checked_at": "2026-11-18",
+        "source": "https://docs.grok.com/developers/pricing",
+        "checked_at": "2026-12-24",
         "prompt": 2.0,
         "cache": 0.5,
         "cache_read": 0.5,
@@ -8595,24 +8883,9 @@
         "region": "global",
         "service_tier": "standard",
         "limitations": [
-            "基础费率仅适用于总 prompt token 数小于 200000 的 xAI 第一方全局 Standard API 请求",
-            "总 prompt token 包含缓存命中 token；达到 200000 后整次请求所有 token 使用长上下文费率",
-            "US endpoint 的输入、缓存输入、输出费率乘以 1.1；第三方渠道和消费订阅费用独立",
-            "长上下文按公开的整次请求档位计价，未知计量保留具体未计价原因",
-            "Batch 表列出的七个 4.x ID 享 20% token 折扣；Build 不在折扣表中",
-            {
-                "$text": [
-                    "Long-context reference (USD per million tokens): {\"trigger\":\"prompt_tokens >= ",
-                    "200000, including cached prompt tokens\",\"rates\":{\"prompt\":4.0,\"cache_read\":1.0,\"",
-                    "completion\":12.0},\"applies_to\":\"all request input, cached input and output tokens\"}"
-                ]
-            },
-            {
-                "$text": [
-                    "Checked against official-site search-index excerpts on 2026-11-18; the full official ",
-                    "page was unavailable during this review."
-                ]
-            }
+            "总输入含缓存，达到 200000 Token 后整次请求按长上下文计费",
+            "xAI 响应确认 Priority 时按标准档的两倍计费，Batch 按八折计费",
+            "美国区域端点加收 10%"
         ],
         "request_scoped": true,
         "coverage_gaps": [
@@ -8629,7 +8902,7 @@
             {
                 "id": "long-context",
                 "min_input_tokens": 200000,
-                "source": "https://docs.x.ai/developers/pricing",
+                "source": "https://docs.grok.com/developers/pricing",
                 "prompt": 4.0,
                 "cache_read": 1.0,
                 "completion": 12.0
@@ -8638,13 +8911,13 @@
                 "id": "us-processing",
                 "region": "us",
                 "multiplier": 1.1,
-                "source": "https://docs.x.ai/developers/pricing"
+                "source": "https://docs.grok.com/developers/pricing"
             },
             {
                 "id": "batch-short",
                 "speed": "batch",
                 "max_input_tokens": 199999,
-                "source": "https://docs.x.ai/developers/pricing",
+                "source": "https://docs.grok.com/developers/pricing",
                 "prompt": 1.6,
                 "cache_read": 0.4,
                 "completion": 4.8
@@ -8653,18 +8926,27 @@
                 "id": "batch-long",
                 "speed": "batch",
                 "min_input_tokens": 200000,
-                "source": "https://docs.x.ai/developers/pricing",
+                "source": "https://docs.grok.com/developers/pricing",
                 "prompt": 3.2,
                 "cache_read": 0.8,
                 "completion": 9.6
+            }
+        ],
+        "speed_rates": [
+            {
+                "speed": "fast",
+                "provider": "xai",
+                "multiplier": 2,
+                "effective_from": "2026-12-24T00:00:00Z",
+                "source": "https://docs.grok.com/developers/pricing"
             }
         ]
     },
     "grok-4.7": {
         "status": "partial",
         "currency": "USD",
-        "source": "https://docs.x.ai/developers/pricing",
-        "checked_at": "2026-11-18",
+        "source": "https://docs.grok.com/developers/pricing",
+        "checked_at": "2026-12-24",
         "prompt": 2.0,
         "cache": 0.5,
         "cache_read": 0.5,
@@ -8672,24 +8954,9 @@
         "region": "global",
         "service_tier": "standard",
         "limitations": [
-            "基础费率仅适用于总 prompt token 数小于 200000 的 xAI 第一方全局 Standard API 请求",
-            "总 prompt token 包含缓存命中 token；达到 200000 后整次请求所有 token 使用长上下文费率",
-            "US endpoint 的输入、缓存输入、输出费率乘以 1.1；第三方渠道和消费订阅费用独立",
-            "长上下文按公开的整次请求档位计价，未知计量保留具体未计价原因",
-            "Batch 表列出的七个 4.x ID 享 20% token 折扣；Build 不在折扣表中",
-            {
-                "$text": [
-                    "Long-context reference (USD per million tokens): {\"trigger\":\"prompt_tokens >= ",
-                    "200000, including cached prompt tokens\",\"rates\":{\"prompt\":4.0,\"cache_read\":1.0,\"",
-                    "completion\":12.0},\"applies_to\":\"all request input, cached input and output tokens\"}"
-                ]
-            },
-            {
-                "$text": [
-                    "Checked against official-site search-index excerpts on 2026-11-18; the full official ",
-                    "page was unavailable during this review."
-                ]
-            }
+            "总输入含缓存，达到 200000 Token 后整次请求按长上下文计费",
+            "xAI 响应确认 Priority 时按标准档的两倍计费，Batch 按八折计费",
+            "美国区域端点加收 10%"
         ],
         "request_scoped": true,
         "coverage_gaps": [
@@ -8706,7 +8973,7 @@
             {
                 "id": "long-context",
                 "min_input_tokens": 200000,
-                "source": "https://docs.x.ai/developers/pricing",
+                "source": "https://docs.grok.com/developers/pricing",
                 "prompt": 4.0,
                 "cache_read": 1.0,
                 "completion": 12.0
@@ -8715,13 +8982,13 @@
                 "id": "us-processing",
                 "region": "us",
                 "multiplier": 1.1,
-                "source": "https://docs.x.ai/developers/pricing"
+                "source": "https://docs.grok.com/developers/pricing"
             },
             {
                 "id": "batch-short",
                 "speed": "batch",
                 "max_input_tokens": 199999,
-                "source": "https://docs.x.ai/developers/pricing",
+                "source": "https://docs.grok.com/developers/pricing",
                 "prompt": 1.6,
                 "cache_read": 0.4,
                 "completion": 4.8
@@ -8730,18 +8997,27 @@
                 "id": "batch-long",
                 "speed": "batch",
                 "min_input_tokens": 200000,
-                "source": "https://docs.x.ai/developers/pricing",
+                "source": "https://docs.grok.com/developers/pricing",
                 "prompt": 3.2,
                 "cache_read": 0.8,
                 "completion": 9.6
+            }
+        ],
+        "speed_rates": [
+            {
+                "speed": "fast",
+                "provider": "xai",
+                "multiplier": 2,
+                "effective_from": "2026-12-24T00:00:00Z",
+                "source": "https://docs.grok.com/developers/pricing"
             }
         ]
     },
     "grok-4.5": {
         "status": "partial",
         "currency": "USD",
-        "source": "https://docs.x.ai/developers/pricing",
-        "checked_at": "2026-11-18",
+        "source": "https://docs.grok.com/developers/pricing",
+        "checked_at": "2026-12-24",
         "prompt": 2.0,
         "cache": 0.3,
         "cache_read": 0.3,
@@ -8749,24 +9025,8 @@
         "region": "global",
         "service_tier": "standard",
         "limitations": [
-            "基础费率仅适用于总 prompt token 数小于 200000 的 xAI 第一方全局 Standard API 请求",
-            "总 prompt token 包含缓存命中 token；达到 200000 后整次请求所有 token 使用长上下文费率",
-            "US endpoint 的输入、缓存输入、输出费率乘以 1.1；第三方渠道和消费订阅费用独立",
-            "长上下文按公开的整次请求档位计价，未知计量保留具体未计价原因",
-            "Batch 表列出的七个 4.x ID 享 20% token 折扣；Build 不在折扣表中",
-            {
-                "$text": [
-                    "Long-context reference (USD per million tokens): {\"trigger\":\"prompt_tokens >= ",
-                    "200000, including cached prompt tokens\",\"rates\":{\"prompt\":4.0,\"cache_read\":0.6,\"",
-                    "completion\":12.0},\"applies_to\":\"all request input, cached input and output tokens\"}"
-                ]
-            },
-            {
-                "$text": [
-                    "Checked against official-site search-index excerpts on 2026-11-18; the full official ",
-                    "page was unavailable during this review."
-                ]
-            }
+            "总输入含缓存，达到 200000 Token 后整次请求按长上下文计费",
+            "xAI 响应确认 Priority 时按标准档的两倍计费，Batch 按八折计费"
         ],
         "request_scoped": true,
         "coverage_gaps": [
@@ -8783,22 +9043,16 @@
             {
                 "id": "long-context",
                 "min_input_tokens": 200000,
-                "source": "https://docs.x.ai/developers/pricing",
+                "source": "https://docs.grok.com/developers/pricing",
                 "prompt": 4.0,
                 "cache_read": 0.6,
                 "completion": 12.0
             },
             {
-                "id": "us-processing",
-                "region": "us",
-                "multiplier": 1.1,
-                "source": "https://docs.x.ai/developers/pricing"
-            },
-            {
                 "id": "batch-short",
                 "speed": "batch",
                 "max_input_tokens": 199999,
-                "source": "https://docs.x.ai/developers/pricing",
+                "source": "https://docs.grok.com/developers/pricing",
                 "prompt": 1.6,
                 "cache_read": 0.24,
                 "completion": 4.8
@@ -8807,18 +9061,27 @@
                 "id": "batch-long",
                 "speed": "batch",
                 "min_input_tokens": 200000,
-                "source": "https://docs.x.ai/developers/pricing",
+                "source": "https://docs.grok.com/developers/pricing",
                 "prompt": 3.2,
                 "cache_read": 0.48,
                 "completion": 9.6
+            }
+        ],
+        "speed_rates": [
+            {
+                "speed": "fast",
+                "provider": "xai",
+                "multiplier": 2,
+                "effective_from": "2026-12-24T00:00:00Z",
+                "source": "https://docs.grok.com/developers/pricing"
             }
         ]
     },
     "grok-4.3": {
         "status": "partial",
         "currency": "USD",
-        "source": "https://docs.x.ai/developers/pricing",
-        "checked_at": "2026-11-18",
+        "source": "https://docs.grok.com/developers/pricing",
+        "checked_at": "2026-12-24",
         "prompt": 1.25,
         "cache": 0.2,
         "cache_read": 0.2,
@@ -8826,24 +9089,8 @@
         "region": "global",
         "service_tier": "standard",
         "limitations": [
-            "基础费率仅适用于总 prompt token 数小于 200000 的 xAI 第一方全局 Standard API 请求",
-            "总 prompt token 包含缓存命中 token；达到 200000 后整次请求所有 token 使用长上下文费率",
-            "US endpoint 的输入、缓存输入、输出费率乘以 1.1；第三方渠道和消费订阅费用独立",
-            "长上下文按公开的整次请求档位计价，未知计量保留具体未计价原因",
-            "Batch 表列出的七个 4.x ID 享 20% token 折扣；Build 不在折扣表中",
-            {
-                "$text": [
-                    "Long-context reference (USD per million tokens): {\"trigger\":\"prompt_tokens >= ",
-                    "200000, including cached prompt tokens\",\"rates\":{\"prompt\":2.5,\"cache_read\":0.4,\"",
-                    "completion\":5.0},\"applies_to\":\"all request input, cached input and output tokens\"}"
-                ]
-            },
-            {
-                "$text": [
-                    "Checked against official-site search-index excerpts on 2026-11-18; the full official ",
-                    "page was unavailable during this review."
-                ]
-            }
+            "总输入含缓存，达到 200000 Token 后整次请求按长上下文计费",
+            "xAI 响应确认 Priority 时按标准档的两倍计费，Batch 按八折计费"
         ],
         "request_scoped": true,
         "coverage_gaps": [
@@ -8860,22 +9107,16 @@
             {
                 "id": "long-context",
                 "min_input_tokens": 200000,
-                "source": "https://docs.x.ai/developers/pricing",
+                "source": "https://docs.grok.com/developers/pricing",
                 "prompt": 2.5,
                 "cache_read": 0.4,
                 "completion": 5.0
             },
             {
-                "id": "us-processing",
-                "region": "us",
-                "multiplier": 1.1,
-                "source": "https://docs.x.ai/developers/pricing"
-            },
-            {
                 "id": "batch-short",
                 "speed": "batch",
                 "max_input_tokens": 199999,
-                "source": "https://docs.x.ai/developers/pricing",
+                "source": "https://docs.grok.com/developers/pricing",
                 "prompt": 1.0,
                 "cache_read": 0.16,
                 "completion": 2.0
@@ -8884,10 +9125,19 @@
                 "id": "batch-long",
                 "speed": "batch",
                 "min_input_tokens": 200000,
-                "source": "https://docs.x.ai/developers/pricing",
+                "source": "https://docs.grok.com/developers/pricing",
                 "prompt": 2.0,
                 "cache_read": 0.32,
                 "completion": 4.0
+            }
+        ],
+        "speed_rates": [
+            {
+                "speed": "fast",
+                "provider": "xai",
+                "multiplier": 2,
+                "effective_from": "2026-12-24T00:00:00Z",
+                "source": "https://docs.grok.com/developers/pricing"
             }
         ]
     },
@@ -9319,7 +9569,7 @@
         "status": "partial",
         "currency": "USD",
         "source": "https://docs.x.ai/developers/pricing",
-        "checked_at": "2026-11-18",
+        "checked_at": "2026-12-24",
         "prompt": 1.0,
         "cache": 0.2,
         "cache_read": 0.2,
@@ -9372,7 +9622,8 @@
                 "multiplier": 1.1,
                 "source": "https://docs.x.ai/developers/pricing"
             }
-        ]
+        ],
+        "effective_until": "2026-11-18"
     },
     "grok-composer-2.5-fast": {
         "status": "unpriced",
@@ -9420,21 +9671,11 @@
         "region": "global",
         "currency": "USD",
         "source": "https://api-docs.deepseek.com/quick_start/pricing/",
-        "checked_at": "2026-11-18",
+        "checked_at": "2026-12-24",
         "limitations": [
-            {
-                "$text": [
-                    "高峰只适用于周一至周五且排除中国法定节假日；现有逐周 utc_rate_bands 不包含节假日日历，",
-                    "节假日工作日时段会高估"
-                ]
-            },
-            "官方未列单独缓存写入或按 TTL 的写入费率，cache_read 可核对，cache_write 保持未知",
-            {
-                "$text": [
-                    "原模型于 2026-09-10 退役，该兼容 ID 暂时转发至 Flash；2026-10-17 后当前版本为 ",
-                    "DeepSeek-V4.1-Flash-1017，兼容 ID 最终停止日期未知"
-                ]
-            }
+            "高峰为工作日 UTC 01:00–04:00 和 06:00–10:00，排除中国法定节假日",
+            "原厂未单列缓存写入价",
+            "2026-12-14 起 Flash 从 1017 更新至 1214，原厂价格不变"
         ],
         "service_tier": "standard",
         "auto_apply": false,
@@ -9484,21 +9725,11 @@
         "region": "global",
         "currency": "USD",
         "source": "https://api-docs.deepseek.com/quick_start/pricing/",
-        "checked_at": "2026-11-18",
+        "checked_at": "2026-12-24",
         "limitations": [
-            {
-                "$text": [
-                    "高峰只适用于周一至周五且排除中国法定节假日；现有逐周 utc_rate_bands 不包含节假日日历，",
-                    "节假日工作日时段会高估"
-                ]
-            },
-            "官方未列单独缓存写入或按 TTL 的写入费率，cache_read 可核对，cache_write 保持未知",
-            {
-                "$text": [
-                    "原模型于 2026-09-10 退役，该兼容 ID 暂时转发至 Flash；2026-10-17 后当前版本为 ",
-                    "DeepSeek-V4.1-Flash-1017，兼容 ID 最终停止日期未知"
-                ]
-            }
+            "高峰为工作日 UTC 01:00–04:00 和 06:00–10:00，排除中国法定节假日",
+            "原厂未单列缓存写入价",
+            "2026-12-14 起 Flash 从 1017 更新至 1214，原厂价格不变"
         ],
         "service_tier": "standard",
         "auto_apply": false,
@@ -11780,27 +12011,14 @@
         "auto_apply": false,
         "currency": "USD",
         "source": "https://www.alibabacloud.com/help/en/model-studio/model-pricing.md",
-        "checked_at": "2026-11-18",
+        "checked_at": "2026-12-24",
         "prompt": 0.15,
         "completion": 0.47,
-        "region": "Singapore",
+        "region": "International",
         "service_tier": "standard",
         "limitations": [
-            {
-                "$text": [
-                    "地域、部署范围和币种按官方各行分别使用；有数值的 USD 参考价使用 region 所列地域，",
-                    "当前计价器不按请求自动选择地域"
-                ]
-            },
-            "免费额度按来源列出的资格和有效期处理，付费标准价格保持原值",
-            "北京指定型号支持 Batch 50% 价格；Batch 与缓存折扣不叠加，其他地域按各模型能力表处理",
-            "基础费率适用于输入 0<Token≤1M",
-            {
-                "$text": [
-                    "Model Studio 按量 API 参考价，地域为 Singapore；其他地域、输入长度、Batch ",
-                    "和缓存方式按官方对应行计费，Qwen OAuth 订阅费率另计"
-                ]
-            }
+            "基础参考价按 International 部署范围计算，Global 和其他部署使用各自价表",
+            "同一地域有多个部署范围时，需明确部署范围才能计费"
         ],
         "request_scoped": true,
         "coverage_gaps": [
@@ -11818,19 +12036,46 @@
                 "id": "deployment-scope-unreported-Germany (Frankfurt)",
                 "region": "Germany (Frankfurt)",
                 "source": "https://www.alibabacloud.com/help/en/model-studio/model-pricing.md",
-                "unpriced_buckets": ["prompt", "completion", "cache_read"]
+                "unpriced_buckets": [
+                    "prompt",
+                    "completion",
+                    "cache_read",
+                    "cache_write",
+                    "cache_write_5m",
+                    "cache_write_1h",
+                    "cache_write_30m",
+                    "cache_write_12h"
+                ]
             },
             {
                 "id": "deployment-scope-unreported-Hong Kong (China)",
                 "region": "Hong Kong (China)",
                 "source": "https://www.alibabacloud.com/help/en/model-studio/model-pricing.md",
-                "unpriced_buckets": ["prompt", "completion", "cache_read"]
+                "unpriced_buckets": [
+                    "prompt",
+                    "completion",
+                    "cache_read",
+                    "cache_write",
+                    "cache_write_5m",
+                    "cache_write_1h",
+                    "cache_write_30m",
+                    "cache_write_12h"
+                ]
             },
             {
                 "id": "deployment-scope-unreported-US (Virginia)",
                 "region": "US (Virginia)",
                 "source": "https://www.alibabacloud.com/help/en/model-studio/model-pricing.md",
-                "unpriced_buckets": ["prompt", "completion", "cache_read"]
+                "unpriced_buckets": [
+                    "prompt",
+                    "completion",
+                    "cache_read",
+                    "cache_write",
+                    "cache_write_5m",
+                    "cache_write_1h",
+                    "cache_write_30m",
+                    "cache_write_12h"
+                ]
             },
             {
                 "id": "usd-region-0",
@@ -11839,7 +12084,10 @@
                 "max_input_tokens": 1000000,
                 "source": "https://www.alibabacloud.com/help/en/model-studio/model-pricing.md",
                 "prompt": 0.15,
-                "completion": 0.47
+                "completion": 0.47,
+                "effective_until": "2026-12-08T00:00:00Z",
+                "cache_read": 0.016,
+                "cache_write": 0.2
             },
             {
                 "id": "usd-region-1",
@@ -11848,7 +12096,9 @@
                 "max_input_tokens": 1000000,
                 "source": "https://www.alibabacloud.com/help/en/model-studio/model-pricing.md",
                 "prompt": 0.113,
-                "completion": 0.382
+                "completion": 0.382,
+                "cache_read": 0.014,
+                "cache_write": 0.177
             },
             {
                 "id": "usd-region-8",
@@ -11857,9 +12107,39 @@
                 "max_input_tokens": 1000000,
                 "source": "https://www.alibabacloud.com/help/en/model-studio/model-pricing.md",
                 "prompt": 0.113,
-                "completion": 0.382
+                "completion": 0.382,
+                "cache_read": 0.014,
+                "cache_write": 0.177
+            },
+            {
+                "id": "deployment-scope-unreported-Singapore",
+                "region": "Singapore",
+                "effective_from": "2026-12-08T00:00:00Z",
+                "unpriced_buckets": [
+                    "prompt",
+                    "completion",
+                    "cache_read",
+                    "cache_write",
+                    "cache_write_5m",
+                    "cache_write_1h",
+                    "cache_write_30m",
+                    "cache_write_12h"
+                ],
+                "source": "https://www.alibabacloud.com/help/en/model-studio/model-pricing.md"
+            },
+            {
+                "id": "global-scope",
+                "region": "Global",
+                "source": "https://www.alibabacloud.com/help/en/model-studio/model-pricing.md",
+                "prompt": 0.113,
+                "cache_read": 0.014,
+                "completion": 0.382,
+                "cache_write": 0.177
             }
-        ]
+        ],
+        "cache_read": 0.016,
+        "cache_write": 0.2,
+        "cache": 0.016
     },
     "qwen3-coder-next": {
         "status": "unpriced",
@@ -12031,19 +12311,14 @@
         "status": "complete",
         "currency": "USD",
         "source": "https://dev.meta.ai/docs/pricing-rate-limits",
-        "checked_at": "2026-11-18",
+        "checked_at": "2026-12-24",
         "prompt": 0.1,
         "cache": 0.002,
         "cache_read": 0.002,
         "completion": 0.2,
         "region": "unspecified",
         "service_tier": "contributor",
-        "limitations": [
-            "第一方 Meta Model API；无 Muse Spark 长上下文溢价；推理 token 按输出费率收费",
-            "Contributor 价格适用于允许 Meta 使用提交内容和响应训练模型的精确 contributor ID",
-            "搜索 grounding 另收 USD 2.50/1000 search queries，未并入基础 token 费率",
-            "本次没有独立 Batch 或地区价依据，保留当前公开模式价格适用范围"
-        ],
+        "limitations": ["Contributor 仅保留退役前的历史费率，Meta Model API 已于 2026-12-16 移除该型号"],
         "request_scoped": true,
         "coverage_gaps": [
             {
@@ -12059,7 +12334,8 @@
                 "per_units": 1000,
                 "source": "https://dev.meta.ai/docs/pricing-rate-limits"
             }
-        ]
+        ],
+        "effective_until": "2026-12-15"
     },
     "muse-spark-1.2": {
         "status": "complete",
@@ -12099,19 +12375,14 @@
         "status": "complete",
         "currency": "USD",
         "source": "https://dev.meta.ai/docs/pricing-rate-limits",
-        "checked_at": "2026-11-18",
+        "checked_at": "2026-12-24",
         "prompt": 0.1,
         "cache": 0.002,
         "cache_read": 0.002,
         "completion": 0.2,
         "region": "unspecified",
         "service_tier": "contributor",
-        "limitations": [
-            "第一方 Meta Model API；无 Muse Spark 长上下文溢价；推理 token 按输出费率收费",
-            "Contributor 价格适用于允许 Meta 使用提交内容和响应训练模型的精确 contributor ID",
-            "搜索 grounding 另收 USD 2.50/1000 search queries，未并入基础 token 费率",
-            "本次没有独立 Batch 或地区价依据，保留当前公开模式价格适用范围"
-        ],
+        "limitations": ["Contributor 仅保留退役前的历史费率，Meta Model API 已于 2026-12-16 移除该型号"],
         "request_scoped": true,
         "coverage_gaps": [
             {
@@ -12127,7 +12398,8 @@
                 "per_units": 1000,
                 "source": "https://dev.meta.ai/docs/pricing-rate-limits"
             }
-        ]
+        ],
+        "effective_until": "2026-12-15"
     },
     "muse-spark-1.1": {
         "status": "complete",
@@ -12197,12 +12469,47 @@
         ]
     },
     "muse-ember-1.1": {
-        "status": "unpriced",
-        "auto_apply": false,
-        "unpriced_reason": "尚未核实 Muse Ember 1.1 的原厂 API 费率，1.0 的分段价格仅适用于 1.0",
+        "status": "partial",
         "currency": "USD",
-        "checked_at": "2026-12-20",
-        "source": "https://dev.meta.ai/docs/pricing-rate-limits"
+        "source": "https://dev.meta.ai/docs/pricing-rate-limits",
+        "checked_at": "2026-12-24",
+        "prompt": 0.07,
+        "cache": 0.002,
+        "cache_read": 0.002,
+        "completion": 0.35,
+        "region": "unspecified",
+        "service_tier": "standard",
+        "limitations": [
+            "2026-12-15 前含当日为原厂免费期，按太平洋时间计；之后所有上下文长度使用统一价格",
+            "搜索另按每千次查询 2.50 美元计费"
+        ],
+        "request_scoped": true,
+        "coverage_gaps": [
+            {
+                "dimension": "tools",
+                "reason": "Additional billable operations were not fully reported for this request"
+            }
+        ],
+        "charge_rates": [
+            {
+                "kind": "web_search",
+                "unit": "query",
+                "price": 2.5,
+                "per_units": 1000,
+                "source": "https://dev.meta.ai/docs/pricing-rate-limits"
+            }
+        ],
+        "effective_from": "2026-12-08",
+        "conditional_rates": [
+            {
+                "id": "launch-week",
+                "effective_until": "2026-12-16T08:00:00Z",
+                "source": "https://research.meta.ai/blog/muse-ember-1-1",
+                "prompt": 0,
+                "cache_read": 0,
+                "completion": 0
+            }
+        ]
     },
     "muse-ember-1.0": {
         "status": "partial",
@@ -12765,7 +13072,7 @@
         "cache_write_30m": 10.0,
         "cache_write_12h": 20.0,
         "source": "https://developers.openai.com/api/docs/pricing",
-        "checked_at": "2026-12-13",
+        "checked_at": "2026-12-24",
         "currency": "USD",
         "region": "global",
         "service_tier": "standard",
@@ -12786,6 +13093,12 @@
                 "cache_read": 0.8,
                 "cache_write_30m": 20.0,
                 "cache_write_12h": 40.0
+            },
+            {
+                "id": "us-processing",
+                "region": "us",
+                "multiplier": 1.1,
+                "source": "https://developers.openai.com/api/docs/pricing"
             }
         ],
         "speed_rates": [
@@ -13250,13 +13563,12 @@
         ]
     },
     "gpt-6-cyber": {
-        "prompt": 20.0,
-        "completion": 100.0,
-        "cache_read": 2.0,
-        "cache_write": 25.0,
-        "cache": 2.0,
+        "prompt": 20,
+        "completion": 100,
+        "cache_read": 2,
+        "cache": 2,
         "source": "https://developers.openai.com/api/docs/pricing",
-        "checked_at": "2026-11-18",
+        "checked_at": "2026-12-24",
         "currency": "USD",
         "region": "global",
         "service_tier": "standard",
@@ -13265,7 +13577,7 @@
             "USD / 1M tokens，第一方 global Standard 参考价；工具费与区域附加费另计",
             "超过 272000 输入 tokens 时整次请求使用长上下文档",
             "30 分钟与 12 小时缓存写入使用各自公布的单价",
-            "受限或专用型号，只作为可配置候选；公开价格不建立普通 Codex 计划权限，目录完整规格或访问条件尚有缺项"
+            "仅限单独获批的 API 型号"
         ],
         "request_scoped": true,
         "coverage_gaps": [
@@ -13282,17 +13594,16 @@
                 "reason": "The actual processing geography required for this model was not reported"
             }
         ],
-        "cache_write_30m": 25.0,
-        "cache_write_12h": 50.0,
         "conditional_rates": [
             {
                 "id": "long-context",
                 "min_input_tokens": 272001,
                 "source": "https://developers.openai.com/api/docs/pricing",
-                "prompt": 40.0,
+                "prompt": 40,
+                "cache_read": 4,
                 "completion": 150.0,
-                "cache_read": 4.0,
-                "unpriced_buckets": ["cache_write_30m", "cache_write_12h"]
+                "cache_write_30m": 50.0,
+                "cache_write_12h": 100.0
             },
             {
                 "id": "us-processing",
@@ -13300,16 +13611,18 @@
                 "multiplier": 1.1,
                 "source": "https://developers.openai.com/api/docs/pricing"
             }
-        ]
+        ],
+        "cache_write_30m": 25.0,
+        "cache_write_12h": 50.0,
+        "cache_write": 25.0
     },
     "gpt-6-rosalind": {
-        "prompt": 10.0,
-        "completion": 50.0,
-        "cache_read": 1.0,
-        "cache_write": 12.5,
-        "cache": 1.0,
+        "prompt": 10,
+        "completion": 50,
+        "cache_read": 1,
+        "cache": 1,
         "source": "https://developers.openai.com/api/docs/pricing",
-        "checked_at": "2026-11-18",
+        "checked_at": "2026-12-24",
         "currency": "USD",
         "region": "global",
         "service_tier": "standard",
@@ -13318,7 +13631,8 @@
             "USD / 1M tokens，第一方 global Standard 参考价；工具费与区域附加费另计",
             "超过 272000 输入 tokens 时整次请求使用长上下文档",
             "30 分钟与 12 小时缓存写入使用各自公布的单价",
-            "受限或专用型号，只作为可配置候选；公开价格不建立普通 Codex 计划权限，目录完整规格或访问条件尚有缺项"
+            "仅限单独获批的 API 型号",
+            "公开优惠至少持续至 2026-12-31，之后的价格待核实"
         ],
         "request_scoped": true,
         "coverage_gaps": [
@@ -13335,16 +13649,14 @@
                 "reason": "The actual processing geography required for this model was not reported"
             }
         ],
-        "cache_write_30m": 12.5,
-        "cache_write_12h": 25.0,
         "conditional_rates": [
             {
                 "id": "long-context",
                 "min_input_tokens": 272001,
                 "source": "https://developers.openai.com/api/docs/pricing",
-                "prompt": 20.0,
+                "prompt": 20,
+                "cache_read": 2,
                 "completion": 75.0,
-                "cache_read": 2.0,
                 "cache_write_30m": 25.0,
                 "cache_write_12h": 50.0
             },
@@ -13353,28 +13665,31 @@
                 "region": "us",
                 "multiplier": 1.1,
                 "source": "https://developers.openai.com/api/docs/pricing"
+            },
+            {
+                "id": "fedramp",
+                "region": "fedramp",
+                "multiplier": 1.1,
+                "source": "https://developers.openai.com/api/docs/pricing"
             }
-        ]
+        ],
+        "cache_write_30m": 12.5,
+        "cache_write_12h": 25.0,
+        "cache_write": 12.5,
+        "effective_until": "2026-12-31"
     },
     "gpt-6.2-astra-law": {
-        "prompt": 8.0,
-        "completion": 40.0,
+        "prompt": 8,
+        "completion": 40,
         "cache_read": 0.4,
-        "cache_write": 10.0,
         "cache": 0.4,
         "source": "https://developers.openai.com/api/docs/pricing",
-        "checked_at": "2026-11-18",
+        "checked_at": "2026-12-24",
         "currency": "USD",
         "region": "global",
         "service_tier": "standard",
         "status": "partial",
-        "limitations": [
-            "USD / 1M tokens，第一方 global Standard 参考价；工具费与区域附加费另计",
-            "超过 272000 输入 tokens 时整次请求使用长上下文档",
-            "30 分钟与 12 小时缓存写入使用各自公布的单价",
-            "受限或专用型号，只作为可配置候选；公开价格不建立普通 Codex 计划权限，目录完整规格或访问条件尚有缺项",
-            "默认速度费率按非优惠标准维护，API 与 Codex 分别采用对应渠道的公开倍率；Flex 费率未公布"
-        ],
+        "limitations": ["专用 API 优惠价仅覆盖厂商已确认的日期，输入超过 272000 Token 时整次按长上下文计费"],
         "request_scoped": true,
         "coverage_gaps": [
             {
@@ -13390,16 +13705,14 @@
                 "reason": "The actual processing geography required for this model was not reported"
             }
         ],
-        "cache_write_30m": 10.0,
-        "cache_write_12h": 20.0,
         "conditional_rates": [
             {
                 "id": "long-context",
                 "min_input_tokens": 272001,
                 "source": "https://developers.openai.com/api/docs/pricing",
-                "prompt": 16.0,
-                "completion": 60.0,
+                "prompt": 16,
                 "cache_read": 0.8,
+                "completion": 60.0,
                 "cache_write_30m": 20.0,
                 "cache_write_12h": 40.0
             },
@@ -13409,7 +13722,11 @@
                 "multiplier": 1.1,
                 "source": "https://developers.openai.com/api/docs/pricing"
             }
-        ]
+        ],
+        "cache_write_30m": 10.0,
+        "cache_write_12h": 20.0,
+        "cache_write": 10.0,
+        "effective_until": "2026-12-31"
     },
     "qwen3.8-2.4t-a95b": {
         "status": "partial",
@@ -13528,21 +13845,82 @@
         ]
     },
     "qwen3.8-omni-flash": {
-        "status": "unpriced",
+        "status": "partial",
         "auto_apply": false,
         "currency": "USD",
         "source": "https://www.alibabacloud.com/help/en/model-studio/model-pricing.md",
-        "checked_at": "2026-11-18",
-        "unpriced_reason": "当前官方 USD 价格表缺少该精确 ID 与渠道的可用单价，已知 CNY 或历史费率保留为独立来源",
+        "checked_at": "2026-12-24",
+        "prompt": 0.15,
+        "completion": 0.47,
+        "region": "International",
+        "service_tier": "standard",
         "limitations": [
+            "按 Model Studio 美元价计算，International 与 Global 部署范围分别计费，缺少适用地区或部署范围时不套用其他区域价格",
+            "仅适用于文本输出版本，Realtime 单独计费"
+        ],
+        "request_scoped": true,
+        "coverage_gaps": [
             {
-                "$text": [
-                    "地域、部署范围和币种按官方各行分别使用；有数值的 USD 参考价使用 region 所列地域，",
-                    "当前计价器不按请求自动选择地域"
-                ]
+                "dimension": "tools",
+                "reason": "Additional billable operations were not fully reported for this request"
             },
-            "免费额度按来源列出的资格和有效期处理，付费标准价格保持原值"
-        ]
+            {
+                "dimension": "region",
+                "reason": "The observed deployment region is required to select the matching official USD table"
+            }
+        ],
+        "conditional_rates": [
+            {
+                "id": "global-Global",
+                "region": "Global",
+                "source": "https://www.alibabacloud.com/help/en/model-studio/model-pricing.md",
+                "prompt": 0.113,
+                "cache_read": 0.014,
+                "completion": 0.382
+            },
+            {
+                "id": "global-China (Beijing)",
+                "region": "China (Beijing)",
+                "source": "https://www.alibabacloud.com/help/en/model-studio/model-pricing.md",
+                "prompt": 0.113,
+                "cache_read": 0.014,
+                "completion": 0.382
+            },
+            {
+                "id": "global-Hong Kong (China)",
+                "region": "Hong Kong (China)",
+                "source": "https://www.alibabacloud.com/help/en/model-studio/model-pricing.md",
+                "prompt": 0.113,
+                "cache_read": 0.014,
+                "completion": 0.382
+            },
+            {
+                "id": "global-Germany (Frankfurt)",
+                "region": "Germany (Frankfurt)",
+                "source": "https://www.alibabacloud.com/help/en/model-studio/model-pricing.md",
+                "prompt": 0.113,
+                "cache_read": 0.014,
+                "completion": 0.382
+            },
+            {
+                "id": "global-US (Virginia)",
+                "region": "US (Virginia)",
+                "source": "https://www.alibabacloud.com/help/en/model-studio/model-pricing.md",
+                "prompt": 0.113,
+                "cache_read": 0.014,
+                "completion": 0.382
+            },
+            {
+                "id": "global-Japan (Tokyo)",
+                "region": "Japan (Tokyo)",
+                "source": "https://www.alibabacloud.com/help/en/model-studio/model-pricing.md",
+                "prompt": 0.113,
+                "cache_read": 0.014,
+                "completion": 0.382
+            }
+        ],
+        "cache_read": 0.016,
+        "cache": 0.016
     },
     "qwen3.8-omni-flash-realtime": {
         "status": "partial",
@@ -13614,49 +13992,20 @@
         "auto_apply": false,
         "currency": "USD",
         "source": "https://www.alibabacloud.com/help/en/model-studio/model-pricing.md",
-        "checked_at": "2026-11-18",
+        "checked_at": "2026-12-24",
         "prompt": 1.5,
         "completion": 4.5,
-        "region": "Singapore",
+        "region": "International",
         "service_tier": "standard",
         "limitations": [
-            {
-                "$text": [
-                    "地域、部署范围和币种按官方各行分别使用；有数值的 USD 参考价使用 region 所列地域，",
-                    "当前计价器不按请求自动选择地域"
-                ]
-            },
-            "免费额度按来源列出的资格和有效期处理，付费标准价格保持原值",
-            {
-                "$text": [
-                    "北京 Batch File：USD 输入0.707/输出2.12，CNY 输入5/输出15；Batch Chat 限时五折，原价 ",
-                    "USD 1.413/4.24、CNY10/30；促销结束日期未注明"
-                ]
-            },
-            "基础费率适用于输入 0<Token≤1M",
-            {
-                "$text": [
-                    "Model Studio 按量 API 参考价，地域为 Singapore；其他地域、输入长度、Batch ",
-                    "和缓存方式按官方对应行计费，Qwen OAuth 订阅费率另计"
-                ]
-            },
-            {
-                "$text": [
-                    "Qwen4 显式缓存写入、读取和存储条件见官方独立缓存文档：https://www.alibabacloud.com/help/",
-                    "en/model-studio/explicit-cache-qwen4"
-                ]
-            },
-            {
-                "$text": [
-                    "Singapore 显式缓存 5m 写入 1.875、1h 写入 3.00，显式及隐式缓存读取 0.075，单位 USD/1M ",
-                    "tokens；显式缓存至少 1024 tokens，命中按原 TTL 续期"
-                ]
-            }
+            "基础参考价按 International 部署范围计算，Global 和其他部署使用各自价表",
+            "同一地域有多个部署范围时，需明确部署范围才能计费",
+            "Virginia 本地部署仅确认输入和输出单价，缓存读写费率未核实"
         ],
         "cache": 0.075,
         "cache_read": 0.075,
         "cache_write_5m": 1.875,
-        "cache_write_1h": 3.0,
+        "cache_write_1h": 3,
         "request_scoped": true,
         "coverage_gaps": [
             {
@@ -13680,7 +14029,8 @@
                 "max_input_tokens": 1000000,
                 "source": "https://www.alibabacloud.com/help/en/model-studio/model-pricing.md",
                 "prompt": 1.5,
-                "completion": 4.5
+                "completion": 4.5,
+                "effective_until": "2026-12-07T00:00:00Z"
             },
             {
                 "id": "usd-region-1",
@@ -13716,7 +14066,8 @@
                 "max_input_tokens": 1000000,
                 "source": "https://www.alibabacloud.com/help/en/model-studio/model-pricing.md",
                 "prompt": 1.413,
-                "completion": 4.24
+                "completion": 4.24,
+                "effective_until": "2026-11-20T00:00:00Z"
             },
             {
                 "id": "usd-region-5",
@@ -13733,7 +14084,8 @@
                 "source": "https://www.alibabacloud.com/help/en/model-studio/model-pricing.md",
                 "cache_read": 0.075,
                 "cache_write_5m": 1.875,
-                "cache_write_1h": 3
+                "cache_write_1h": 3,
+                "effective_until": "2026-12-07T00:00:00Z"
             },
             {
                 "id": "cache-China (Beijing)",
@@ -13765,7 +14117,8 @@
                 "source": "https://www.alibabacloud.com/help/en/model-studio/model-pricing.md",
                 "cache_read": 0.071,
                 "cache_write_5m": 1.767,
-                "cache_write_1h": 2.827
+                "cache_write_1h": 2.827,
+                "effective_until": "2026-11-20T00:00:00Z"
             },
             {
                 "id": "cache-Japan (Tokyo)",
@@ -13774,6 +14127,57 @@
                 "cache_read": 0.071,
                 "cache_write_5m": 1.767,
                 "cache_write_1h": 2.827
+            },
+            {
+                "id": "deployment-scope-unreported-Singapore",
+                "region": "Singapore",
+                "effective_from": "2026-12-07T00:00:00Z",
+                "unpriced_buckets": [
+                    "prompt",
+                    "completion",
+                    "cache_read",
+                    "cache_write",
+                    "cache_write_5m",
+                    "cache_write_1h",
+                    "cache_write_30m",
+                    "cache_write_12h"
+                ],
+                "source": "https://www.alibabacloud.com/help/en/model-studio/model-pricing.md"
+            },
+            {
+                "id": "deployment-scope-unreported-US (Virginia)",
+                "region": "US (Virginia)",
+                "effective_from": "2026-11-20T00:00:00Z",
+                "unpriced_buckets": [
+                    "prompt",
+                    "completion",
+                    "cache_read",
+                    "cache_write",
+                    "cache_write_5m",
+                    "cache_write_1h",
+                    "cache_write_30m",
+                    "cache_write_12h"
+                ],
+                "source": "https://www.alibabacloud.com/help/en/model-studio/model-pricing.md"
+            },
+            {
+                "id": "global-scope",
+                "region": "Global",
+                "source": "https://www.alibabacloud.com/help/en/model-studio/model-pricing.md",
+                "prompt": 1.413,
+                "cache_read": 0.071,
+                "completion": 4.24,
+                "cache_write_5m": 1.767,
+                "cache_write_1h": 2.827
+            },
+            {
+                "id": "virginia-local",
+                "region": "Virginia",
+                "effective_from": "2026-11-20",
+                "source": "https://www.alibabacloud.com/help/en/model-studio/qwen4-max",
+                "prompt": 1.5,
+                "completion": 4.5,
+                "unpriced_buckets": ["cache_read", "cache_write_5m", "cache_write_1h"]
             }
         ]
     },
@@ -14239,38 +14643,22 @@
         ]
     },
     "gemini-4-argon": {
-        "prompt": 2,
-        "completion": 10,
-        "cache": 0.1,
-        "cache_read": 0.1,
+        "prompt": 4,
+        "completion": 20,
+        "cache": 0.2,
+        "cache_read": 0.2,
         "currency": "USD",
         "service_tier": "standard",
         "region": "global",
         "status": "partial",
-        "checked_at": "2026-11-18",
+        "checked_at": "2026-12-24",
         "source": "https://aistudio.google.com/docs/pricing#gemini-4-argon",
         "auto_apply": true,
         "limitations": [
-            {
-                "$text": [
-                    "仅 Gemini Developer API Standard 付费档参考，Batch/Flex/Priority、工具和缓存存储按 ",
-                    "published_tables 的原始单位单列"
-                ]
-            },
-            "仅隐式缓存；无显式缓存存储费率；当前促销到 2026-11-30，2026-12-01 恢复高价",
-            "Input price: $2.00 through November 30, 2026.; $4.00 starting December 1, 2026.",
-            {
-                "$text": [
-                    "Output price (including thinking tokens): $10.00 through November 30, 2026.; $20.00 ",
-                    "starting December 1, 2026."
-                ]
-            },
-            {
-                "$text": [
-                    "Context caching price: $0.10 through November 30, 2026.; $0.20 starting December 1, ",
-                    "2026.; Implicit caching only (explicit caching is not supported)."
-                ]
-            }
+            "标准价包含思考输出，Developer API 和 Vertex 分别按请求日期、档位与地域计算",
+            "2027-01-12 起 Developer API 非 Batch 请求的隐式缓存写入按对应输入价的 1.25 倍计费",
+            "截至 2026-11-30 的优惠按原始请求时间保留",
+            "2026-12-15 起 Developer API 仅保留旧项目，转至 Carbon 计费"
         ],
         "request_scoped": true,
         "coverage_gaps": [
@@ -14598,6 +14986,72 @@
                 "prompt": 2.2,
                 "completion": 11.0,
                 "cache_read": 0.11
+            },
+            {
+                "id": "gemini-intro",
+                "provider": "gemini",
+                "effective_until": "2026-12-01T00:00:00Z",
+                "source": "https://aistudio.google.com/docs/pricing#gemini-4-argon",
+                "prompt": 2,
+                "cache_read": 0.1,
+                "completion": 10
+            },
+            {
+                "id": "gemini-interactions-intro",
+                "provider": "gemini-interactions",
+                "effective_until": "2026-12-01T00:00:00Z",
+                "source": "https://aistudio.google.com/docs/pricing#gemini-4-argon",
+                "prompt": 2,
+                "cache_read": 0.1,
+                "completion": 10
+            },
+            {
+                "id": "gemini-standard-write",
+                "provider": "gemini",
+                "speed": "standard",
+                "effective_from": "2027-01-12T00:00:00Z",
+                "source": "https://aistudio.google.com/docs/caching#gemini-4-caching-pricing-changes",
+                "cache_write": 5.0
+            },
+            {
+                "id": "gemini-fast-write",
+                "provider": "gemini",
+                "speed": "fast",
+                "effective_from": "2027-01-12T00:00:00Z",
+                "source": "https://aistudio.google.com/docs/caching#gemini-4-caching-pricing-changes",
+                "cache_write": 9.0
+            },
+            {
+                "id": "gemini-flex-write",
+                "provider": "gemini",
+                "speed": "flex",
+                "effective_from": "2027-01-12T00:00:00Z",
+                "source": "https://aistudio.google.com/docs/caching#gemini-4-caching-pricing-changes",
+                "cache_write": 2.5
+            },
+            {
+                "id": "gemini-interactions-standard-write",
+                "provider": "gemini-interactions",
+                "speed": "standard",
+                "effective_from": "2027-01-12T00:00:00Z",
+                "source": "https://aistudio.google.com/docs/caching#gemini-4-caching-pricing-changes",
+                "cache_write": 5.0
+            },
+            {
+                "id": "gemini-interactions-fast-write",
+                "provider": "gemini-interactions",
+                "speed": "fast",
+                "effective_from": "2027-01-12T00:00:00Z",
+                "source": "https://aistudio.google.com/docs/caching#gemini-4-caching-pricing-changes",
+                "cache_write": 9.0
+            },
+            {
+                "id": "gemini-interactions-flex-write",
+                "provider": "gemini-interactions",
+                "speed": "flex",
+                "effective_from": "2027-01-12T00:00:00Z",
+                "source": "https://aistudio.google.com/docs/caching#gemini-4-caching-pricing-changes",
+                "cache_write": 2.5
             }
         ],
         "charge_rates": [
@@ -14628,38 +15082,21 @@
         ]
     },
     "gemini-4-carbon": {
-        "prompt": 2,
-        "completion": 10,
-        "cache": 0.1,
-        "cache_read": 0.1,
+        "prompt": 4,
+        "completion": 20,
+        "cache": 0.2,
+        "cache_read": 0.2,
         "currency": "USD",
         "service_tier": "standard",
         "region": "global",
         "status": "partial",
-        "checked_at": "2026-11-18",
+        "checked_at": "2026-12-24",
         "source": "https://aistudio.google.com/docs/pricing#gemini-4-carbon",
         "auto_apply": true,
         "limitations": [
-            {
-                "$text": [
-                    "仅 Gemini Developer API Standard 付费档参考，Batch/Flex/Priority、工具和缓存存储按 ",
-                    "published_tables 的原始单位单列"
-                ]
-            },
-            "仅隐式缓存；无显式缓存存储费率；当前促销到 2026-11-30，2026-12-01 恢复高价",
-            "Input price: $2.00 through November 30, 2026.; $4.00 starting December 1, 2026.",
-            {
-                "$text": [
-                    "Output price (including thinking tokens): $10.00 through November 30, 2026.; $20.00 ",
-                    "starting December 1, 2026."
-                ]
-            },
-            {
-                "$text": [
-                    "Context caching price: $0.10 through November 30, 2026.; $0.20 starting December 1, ",
-                    "2026.; Implicit caching only (explicit caching is not supported)."
-                ]
-            }
+            "标准价包含思考输出，Developer API 和 Vertex 分别按请求日期、档位与地域计算",
+            "2027-01-12 起 Developer API 非 Batch 请求的隐式缓存写入按对应输入价的 1.25 倍计费",
+            "截至 2026-11-30 的优惠按原始请求时间保留"
         ],
         "request_scoped": true,
         "coverage_gaps": [
@@ -14987,6 +15424,87 @@
                 "prompt": 2.2,
                 "completion": 11.0,
                 "cache_read": 0.11
+            },
+            {
+                "id": "gemini-intro",
+                "provider": "gemini",
+                "effective_until": "2026-12-01T00:00:00Z",
+                "source": "https://aistudio.google.com/docs/pricing#gemini-4-carbon",
+                "prompt": 2,
+                "cache_read": 0.1,
+                "completion": 10
+            },
+            {
+                "id": "gemini-interactions-intro",
+                "provider": "gemini-interactions",
+                "effective_until": "2026-12-01T00:00:00Z",
+                "source": "https://aistudio.google.com/docs/pricing#gemini-4-carbon",
+                "prompt": 2,
+                "cache_read": 0.1,
+                "completion": 10
+            },
+            {
+                "id": "google-ultra-billing-contract-unknown",
+                "provider": "google-ultra",
+                "source": "https://aistudio.google.com/docs/pricing#gemini-4-carbon",
+                "unpriced_buckets": [
+                    "prompt",
+                    "completion",
+                    "cache_read",
+                    "cache_write",
+                    "cache_write_5m",
+                    "cache_write_1h",
+                    "cache_write_30m",
+                    "cache_write_12h"
+                ]
+            },
+            {
+                "id": "gemini-standard-write",
+                "provider": "gemini",
+                "speed": "standard",
+                "effective_from": "2027-01-12T00:00:00Z",
+                "source": "https://aistudio.google.com/docs/caching#gemini-4-caching-pricing-changes",
+                "cache_write": 5.0
+            },
+            {
+                "id": "gemini-fast-write",
+                "provider": "gemini",
+                "speed": "fast",
+                "effective_from": "2027-01-12T00:00:00Z",
+                "source": "https://aistudio.google.com/docs/caching#gemini-4-caching-pricing-changes",
+                "cache_write": 9.0
+            },
+            {
+                "id": "gemini-flex-write",
+                "provider": "gemini",
+                "speed": "flex",
+                "effective_from": "2027-01-12T00:00:00Z",
+                "source": "https://aistudio.google.com/docs/caching#gemini-4-caching-pricing-changes",
+                "cache_write": 2.5
+            },
+            {
+                "id": "gemini-interactions-standard-write",
+                "provider": "gemini-interactions",
+                "speed": "standard",
+                "effective_from": "2027-01-12T00:00:00Z",
+                "source": "https://aistudio.google.com/docs/caching#gemini-4-caching-pricing-changes",
+                "cache_write": 5.0
+            },
+            {
+                "id": "gemini-interactions-fast-write",
+                "provider": "gemini-interactions",
+                "speed": "fast",
+                "effective_from": "2027-01-12T00:00:00Z",
+                "source": "https://aistudio.google.com/docs/caching#gemini-4-caching-pricing-changes",
+                "cache_write": 9.0
+            },
+            {
+                "id": "gemini-interactions-flex-write",
+                "provider": "gemini-interactions",
+                "speed": "flex",
+                "effective_from": "2027-01-12T00:00:00Z",
+                "source": "https://aistudio.google.com/docs/caching#gemini-4-caching-pricing-changes",
+                "cache_write": 2.5
             }
         ],
         "charge_rates": [
@@ -15025,20 +15543,12 @@
         "service_tier": "standard",
         "region": "global",
         "status": "partial",
-        "checked_at": "2026-11-18",
+        "checked_at": "2026-12-24",
         "source": "https://aistudio.google.com/docs/pricing#gemini-4-hydrogen",
         "auto_apply": true,
         "limitations": [
-            {
-                "$text": [
-                    "仅 Gemini Developer API Standard 付费档参考，Batch/Flex/Priority、工具和缓存存储按 ",
-                    "published_tables 的原始单位单列"
-                ]
-            },
-            "仅隐式缓存；无该型号促销截止日期公告",
-            "Input price: $1.50",
-            "Output price (including thinking tokens): $7.50",
-            "Context caching price: $0.075; Implicit caching only (explicit caching is not supported)."
+            "标准价包含思考输出，Developer API 和 Vertex 分别按请求日期、档位与地域计算",
+            "2027-01-12 起 Developer API 非 Batch 请求的隐式缓存写入按对应输入价的 1.25 倍计费"
         ],
         "request_scoped": true,
         "coverage_gaps": [
@@ -15264,6 +15774,69 @@
                 "effective_from": "2027-01-12T00:00:00Z",
                 "source": "https://cloud.google.com/model-garden/pricing",
                 "cache_write": 1.03125
+            },
+            {
+                "id": "google-ultra-billing-contract-unknown",
+                "provider": "google-ultra",
+                "source": "https://aistudio.google.com/docs/pricing#gemini-4-hydrogen",
+                "unpriced_buckets": [
+                    "prompt",
+                    "completion",
+                    "cache_read",
+                    "cache_write",
+                    "cache_write_5m",
+                    "cache_write_1h",
+                    "cache_write_30m",
+                    "cache_write_12h"
+                ]
+            },
+            {
+                "id": "gemini-standard-write",
+                "provider": "gemini",
+                "speed": "standard",
+                "effective_from": "2027-01-12T00:00:00Z",
+                "source": "https://aistudio.google.com/docs/caching#gemini-4-caching-pricing-changes",
+                "cache_write": 1.875
+            },
+            {
+                "id": "gemini-fast-write",
+                "provider": "gemini",
+                "speed": "fast",
+                "effective_from": "2027-01-12T00:00:00Z",
+                "source": "https://aistudio.google.com/docs/caching#gemini-4-caching-pricing-changes",
+                "cache_write": 3.375
+            },
+            {
+                "id": "gemini-flex-write",
+                "provider": "gemini",
+                "speed": "flex",
+                "effective_from": "2027-01-12T00:00:00Z",
+                "source": "https://aistudio.google.com/docs/caching#gemini-4-caching-pricing-changes",
+                "cache_write": 0.9375
+            },
+            {
+                "id": "gemini-interactions-standard-write",
+                "provider": "gemini-interactions",
+                "speed": "standard",
+                "effective_from": "2027-01-12T00:00:00Z",
+                "source": "https://aistudio.google.com/docs/caching#gemini-4-caching-pricing-changes",
+                "cache_write": 1.875
+            },
+            {
+                "id": "gemini-interactions-fast-write",
+                "provider": "gemini-interactions",
+                "speed": "fast",
+                "effective_from": "2027-01-12T00:00:00Z",
+                "source": "https://aistudio.google.com/docs/caching#gemini-4-caching-pricing-changes",
+                "cache_write": 3.375
+            },
+            {
+                "id": "gemini-interactions-flex-write",
+                "provider": "gemini-interactions",
+                "speed": "flex",
+                "effective_from": "2027-01-12T00:00:00Z",
+                "source": "https://aistudio.google.com/docs/caching#gemini-4-caching-pricing-changes",
+                "cache_write": 0.9375
             }
         ],
         "charge_rates": [
@@ -15294,20 +15867,508 @@
         ]
     },
     "gemini-4-neon": {
-        "status": "unpriced",
-        "auto_apply": false,
-        "unpriced_reason": "尚未核实 Gemini 4 Neon 的原厂 API 费率，订阅额度和渠道报价不参与费用估算",
+        "prompt": 3.0,
+        "completion": 15.0,
+        "cache": 0.15,
+        "cache_read": 0.15,
         "currency": "USD",
-        "checked_at": "2026-12-20",
-        "source": "https://aistudio.google.com/docs/pricing"
+        "service_tier": "standard",
+        "region": "global",
+        "status": "partial",
+        "checked_at": "2026-12-24",
+        "source": "https://aistudio.google.com/docs/pricing#gemini-4-neon",
+        "auto_apply": true,
+        "limitations": [
+            "标准价包含思考输出，仅支持隐式缓存；Vertex 区域和计费档位按实际请求区分",
+            "2027-01-12 起按服务档位计算缓存写入，Developer API 的 Batch 除外"
+        ],
+        "request_scoped": true,
+        "coverage_gaps": [
+            {
+                "dimension": "tools",
+                "reason": "Additional billable operations were not fully reported for this request"
+            },
+            {
+                "dimension": "region",
+                "reason": "The official Vertex location is required to select Global or Non-global billing rates"
+            }
+        ],
+        "conditional_rates": [
+            {
+                "id": "batch-published",
+                "speed": "batch",
+                "source": "https://aistudio.google.com/docs/pricing#gemini-4-neon",
+                "prompt": 1.5,
+                "completion": 7.5,
+                "cache_read": 0.075,
+                "provider": "gemini"
+            },
+            {
+                "id": "flex-published",
+                "speed": "flex",
+                "source": "https://aistudio.google.com/docs/pricing#gemini-4-neon",
+                "prompt": 1.5,
+                "completion": 7.5,
+                "cache_read": 0.075,
+                "provider": "gemini"
+            },
+            {
+                "id": "fast-published",
+                "speed": "fast",
+                "source": "https://aistudio.google.com/docs/pricing#gemini-4-neon",
+                "prompt": 5.4,
+                "completion": 27.0,
+                "cache_read": 0.27,
+                "provider": "gemini"
+            },
+            {
+                "id": "batch-published-interactions",
+                "speed": "batch",
+                "source": "https://aistudio.google.com/docs/pricing#gemini-4-neon",
+                "prompt": 1.5,
+                "completion": 7.5,
+                "cache_read": 0.075,
+                "provider": "gemini-interactions"
+            },
+            {
+                "id": "flex-published-interactions",
+                "speed": "flex",
+                "source": "https://aistudio.google.com/docs/pricing#gemini-4-neon",
+                "prompt": 1.5,
+                "completion": 7.5,
+                "cache_read": 0.075,
+                "provider": "gemini-interactions"
+            },
+            {
+                "id": "fast-published-interactions",
+                "speed": "fast",
+                "source": "https://aistudio.google.com/docs/pricing#gemini-4-neon",
+                "prompt": 5.4,
+                "completion": 27.0,
+                "cache_read": 0.27,
+                "provider": "gemini-interactions"
+            },
+            {
+                "id": "antigravity-billing-contract-unknown",
+                "provider": "antigravity",
+                "source": "https://aistudio.google.com/docs/pricing#gemini-4-neon",
+                "unpriced_buckets": [
+                    "prompt",
+                    "completion",
+                    "cache_read",
+                    "cache_write",
+                    "cache_write_5m",
+                    "cache_write_1h",
+                    "cache_write_30m",
+                    "cache_write_12h"
+                ]
+            },
+            {
+                "id": "aistudio-billing-contract-unknown",
+                "provider": "aistudio",
+                "source": "https://aistudio.google.com/docs/pricing#gemini-4-neon",
+                "unpriced_buckets": [
+                    "prompt",
+                    "completion",
+                    "cache_read",
+                    "cache_write",
+                    "cache_write_5m",
+                    "cache_write_1h",
+                    "cache_write_30m",
+                    "cache_write_12h"
+                ]
+            },
+            {
+                "id": "vertex-observation-required",
+                "provider": "vertex",
+                "source": "https://aistudio.google.com/docs/pricing#gemini-4-neon",
+                "unpriced_buckets": [
+                    "prompt",
+                    "completion",
+                    "cache_read",
+                    "cache_write",
+                    "cache_write_5m",
+                    "cache_write_1h",
+                    "cache_write_30m",
+                    "cache_write_12h"
+                ]
+            },
+            {
+                "id": "vertex-row-0",
+                "provider": "vertex",
+                "region": "global",
+                "speed": "standard",
+                "source": "https://cloud.google.com/model-garden/pricing",
+                "prompt": 3.0,
+                "completion": 15.0,
+                "cache_read": 0.15
+            },
+            {
+                "id": "vertex-write-from-2027-01-12-0",
+                "provider": "vertex",
+                "region": "global",
+                "speed": "standard",
+                "effective_from": "2027-01-12T00:00:00Z",
+                "source": "https://cloud.google.com/model-garden/pricing",
+                "cache_write": 3.75
+            },
+            {
+                "id": "vertex-row-1",
+                "provider": "vertex",
+                "region": "non-global",
+                "speed": "standard",
+                "source": "https://cloud.google.com/model-garden/pricing",
+                "prompt": 3.3,
+                "completion": 16.5,
+                "cache_read": 0.165
+            },
+            {
+                "id": "vertex-write-from-2027-01-12-1",
+                "provider": "vertex",
+                "region": "non-global",
+                "speed": "standard",
+                "effective_from": "2027-01-12T00:00:00Z",
+                "source": "https://cloud.google.com/model-garden/pricing",
+                "cache_write": 4.125
+            },
+            {
+                "id": "vertex-row-2",
+                "provider": "vertex",
+                "region": "global",
+                "speed": "fast",
+                "source": "https://cloud.google.com/model-garden/pricing",
+                "prompt": 5.4,
+                "completion": 27.0,
+                "cache_read": 0.27
+            },
+            {
+                "id": "vertex-write-from-2027-01-12-2",
+                "provider": "vertex",
+                "region": "global",
+                "speed": "fast",
+                "effective_from": "2027-01-12T00:00:00Z",
+                "source": "https://cloud.google.com/model-garden/pricing",
+                "cache_write": 6.75
+            },
+            {
+                "id": "vertex-row-3",
+                "provider": "vertex",
+                "region": "non-global",
+                "speed": "fast",
+                "source": "https://cloud.google.com/model-garden/pricing",
+                "prompt": 5.94,
+                "completion": 29.7,
+                "cache_read": 0.297
+            },
+            {
+                "id": "vertex-write-from-2027-01-12-3",
+                "provider": "vertex",
+                "region": "non-global",
+                "speed": "fast",
+                "effective_from": "2027-01-12T00:00:00Z",
+                "source": "https://cloud.google.com/model-garden/pricing",
+                "cache_write": 7.425
+            },
+            {
+                "id": "vertex-row-4",
+                "provider": "vertex",
+                "region": "global",
+                "speed": "batch",
+                "source": "https://cloud.google.com/model-garden/pricing",
+                "prompt": 1.5,
+                "completion": 7.5,
+                "cache_read": 0.075
+            },
+            {
+                "id": "vertex-write-from-2027-01-12-4",
+                "provider": "vertex",
+                "region": "global",
+                "speed": "batch",
+                "effective_from": "2027-01-12T00:00:00Z",
+                "source": "https://cloud.google.com/model-garden/pricing",
+                "cache_write": 1.875
+            },
+            {
+                "id": "vertex-row-5",
+                "provider": "vertex",
+                "region": "non-global",
+                "speed": "batch",
+                "source": "https://cloud.google.com/model-garden/pricing",
+                "prompt": 1.65,
+                "completion": 8.25,
+                "cache_read": 0.0825
+            },
+            {
+                "id": "vertex-write-from-2027-01-12-5",
+                "provider": "vertex",
+                "region": "non-global",
+                "speed": "batch",
+                "effective_from": "2027-01-12T00:00:00Z",
+                "source": "https://cloud.google.com/model-garden/pricing",
+                "cache_write": 2.0625
+            },
+            {
+                "id": "google-ultra-billing-contract-unknown",
+                "provider": "google-ultra",
+                "source": "https://aistudio.google.com/docs/pricing#gemini-4-neon",
+                "unpriced_buckets": [
+                    "prompt",
+                    "completion",
+                    "cache_read",
+                    "cache_write",
+                    "cache_write_5m",
+                    "cache_write_1h",
+                    "cache_write_30m",
+                    "cache_write_12h"
+                ]
+            },
+            {
+                "id": "gemini-standard-write",
+                "provider": "gemini",
+                "speed": "standard",
+                "effective_from": "2027-01-12T00:00:00Z",
+                "source": "https://aistudio.google.com/docs/caching#gemini-4-caching-pricing-changes",
+                "cache_write": 3.75
+            },
+            {
+                "id": "gemini-fast-write",
+                "provider": "gemini",
+                "speed": "fast",
+                "effective_from": "2027-01-12T00:00:00Z",
+                "source": "https://aistudio.google.com/docs/caching#gemini-4-caching-pricing-changes",
+                "cache_write": 6.75
+            },
+            {
+                "id": "gemini-flex-write",
+                "provider": "gemini",
+                "speed": "flex",
+                "effective_from": "2027-01-12T00:00:00Z",
+                "source": "https://aistudio.google.com/docs/caching#gemini-4-caching-pricing-changes",
+                "cache_write": 1.875
+            },
+            {
+                "id": "gemini-interactions-standard-write",
+                "provider": "gemini-interactions",
+                "speed": "standard",
+                "effective_from": "2027-01-12T00:00:00Z",
+                "source": "https://aistudio.google.com/docs/caching#gemini-4-caching-pricing-changes",
+                "cache_write": 3.75
+            },
+            {
+                "id": "gemini-interactions-fast-write",
+                "provider": "gemini-interactions",
+                "speed": "fast",
+                "effective_from": "2027-01-12T00:00:00Z",
+                "source": "https://aistudio.google.com/docs/caching#gemini-4-caching-pricing-changes",
+                "cache_write": 6.75
+            },
+            {
+                "id": "gemini-interactions-flex-write",
+                "provider": "gemini-interactions",
+                "speed": "flex",
+                "effective_from": "2027-01-12T00:00:00Z",
+                "source": "https://aistudio.google.com/docs/caching#gemini-4-caching-pricing-changes",
+                "cache_write": 1.875
+            }
+        ],
+        "charge_rates": [
+            {
+                "kind": "web_search",
+                "unit": "query",
+                "price": 14,
+                "per_units": 1000,
+                "source": "https://aistudio.google.com/docs/pricing#gemini-4-neon",
+                "provider": "gemini"
+            },
+            {
+                "kind": "web_search",
+                "unit": "query",
+                "price": 14,
+                "per_units": 1000,
+                "source": "https://aistudio.google.com/docs/pricing#gemini-4-neon",
+                "provider": "gemini-interactions"
+            },
+            {
+                "kind": "web_search",
+                "unit": "query",
+                "price": 14,
+                "per_units": 1000,
+                "source": "https://cloud.google.com/model-garden/pricing",
+                "provider": "vertex"
+            }
+        ],
+        "effective_from": "2026-11-18"
     },
     "gemini-nano-banana-3": {
-        "status": "unpriced",
+        "status": "partial",
         "auto_apply": false,
-        "unpriced_reason": "尚未核实 Nano Banana 3 的图像输入、输出和分辨率计费条件",
+        "unpriced_reason": {
+            "$text": [
+                "Published conditional or non-token reference rates are recorded; request coverage ",
+                "depends on the reported billing quantities"
+            ]
+        },
         "currency": "USD",
-        "checked_at": "2026-12-20",
-        "source": "https://aistudio.google.com/docs/pricing"
+        "checked_at": "2026-12-24",
+        "source": "https://aistudio.google.com/docs/pricing#gemini-nano-banana-3",
+        "limitations": [
+            "输入按文本、图片和视频 Token 计费，文本与思考输出每百万 7.5 美元，图片输出每百万 30 美元",
+            "图片按实际输出 Token 计费，分辨率示例价不重复叠加；仅 Vertex Global 有缓存读取价"
+        ],
+        "request_scoped": true,
+        "coverage_gaps": [
+            {
+                "dimension": "tools",
+                "reason": "Additional billable operations were not fully reported for this request"
+            },
+            {
+                "dimension": "modality",
+                "reason": "Separate input/output modality token counts were not fully reported"
+            },
+            {
+                "dimension": "region",
+                "reason": "The official Vertex location is required to select Global or Non-global billing rates"
+            }
+        ],
+        "modality_rates": [
+            {
+                "modality": "text",
+                "prompt": 1.5,
+                "completion": 7.5
+            },
+            {
+                "modality": "image",
+                "prompt": 1.5,
+                "completion": 30
+            },
+            {
+                "modality": "video",
+                "prompt": 1.5
+            }
+        ],
+        "charge_rates": [
+            {
+                "kind": "web_search",
+                "unit": "query",
+                "price": 14,
+                "per_units": 1000,
+                "source": "https://aistudio.google.com/docs/pricing#gemini-nano-banana-3",
+                "provider": "gemini"
+            },
+            {
+                "kind": "web_search",
+                "unit": "query",
+                "price": 14,
+                "per_units": 1000,
+                "source": "https://aistudio.google.com/docs/pricing#gemini-nano-banana-3",
+                "provider": "gemini-interactions"
+            },
+            {
+                "kind": "web_search",
+                "unit": "query",
+                "price": 14,
+                "per_units": 1000,
+                "source": "https://cloud.google.com/model-garden/pricing",
+                "provider": "vertex"
+            }
+        ],
+        "speed_rates": [
+            {
+                "speed": "batch",
+                "provider": "gemini",
+                "multiplier": 0.5,
+                "source": "https://aistudio.google.com/docs/pricing#gemini-nano-banana-3",
+                "effective_from": "2026-12-08T00:00:00Z"
+            },
+            {
+                "speed": "batch",
+                "provider": "gemini-interactions",
+                "multiplier": 0.5,
+                "source": "https://aistudio.google.com/docs/pricing#gemini-nano-banana-3",
+                "effective_from": "2026-12-08T00:00:00Z"
+            },
+            {
+                "speed": "fast",
+                "provider": "vertex",
+                "multiplier": 1.8,
+                "source": "https://cloud.google.com/model-garden/pricing",
+                "effective_from": "2026-12-08T00:00:00Z",
+                "multipliers": {
+                    "cache_read": 1.8
+                }
+            },
+            {
+                "speed": "batch",
+                "provider": "vertex",
+                "multiplier": 0.5,
+                "source": "https://cloud.google.com/model-garden/pricing",
+                "effective_from": "2026-12-08T00:00:00Z",
+                "multipliers": {
+                    "cache_read": 0.5
+                }
+            }
+        ],
+        "conditional_rates": [
+            {
+                "id": "antigravity-billing-contract-unknown",
+                "provider": "antigravity",
+                "source": "https://aistudio.google.com/docs/pricing#gemini-nano-banana-3",
+                "unpriced_buckets": [
+                    "prompt",
+                    "completion",
+                    "cache_read",
+                    "cache_write",
+                    "cache_write_5m",
+                    "cache_write_1h",
+                    "cache_write_30m",
+                    "cache_write_12h"
+                ]
+            },
+            {
+                "id": "aistudio-billing-contract-unknown",
+                "provider": "aistudio",
+                "source": "https://aistudio.google.com/docs/pricing#gemini-nano-banana-3",
+                "unpriced_buckets": [
+                    "prompt",
+                    "completion",
+                    "cache_read",
+                    "cache_write",
+                    "cache_write_5m",
+                    "cache_write_1h",
+                    "cache_write_30m",
+                    "cache_write_12h"
+                ]
+            },
+            {
+                "id": "vertex-row-0",
+                "provider": "vertex",
+                "region": "global",
+                "speed": "standard",
+                "source": "https://cloud.google.com/model-garden/pricing",
+                "prompt": 1.5,
+                "cache_read": 0.15
+            },
+            {
+                "id": "vertex-row-1",
+                "provider": "vertex",
+                "region": "global",
+                "speed": "fast",
+                "source": "https://cloud.google.com/model-garden/pricing",
+                "prompt": 2.7,
+                "cache_read": 0.27
+            },
+            {
+                "id": "vertex-row-2",
+                "provider": "vertex",
+                "region": "global",
+                "speed": "batch",
+                "source": "https://cloud.google.com/model-garden/pricing",
+                "prompt": 0.75,
+                "cache_read": 0.075
+            }
+        ],
+        "effective_from": "2026-12-08",
+        "region": "global"
     },
     "gemini-nano-banana-2.1": {
         "status": "partial",
@@ -15698,5 +16759,1811 @@
                 "reason": "Additional billable operations were not fully reported for this request"
             }
         ]
+    },
+    "claude-opus-5-6": {
+        "prompt": 4.0,
+        "cache_write_5m": 5.0,
+        "cache_write_1h": 8.0,
+        "cache_read": 0.2,
+        "completion": 20.0,
+        "cache": 0.2,
+        "source": "https://platform.claude.com/docs/en/about-claude/pricing",
+        "checked_at": "2026-12-24",
+        "currency": "USD",
+        "region": "global",
+        "service_tier": "standard",
+        "status": "complete",
+        "limitations": [
+            "Claude API 全球标准价，整个上下文统一计价；Batch 五折，指定美国推理加收 10%",
+            "缓存写入按 5 分钟和 1 小时区分，未公布直连 Fast 价"
+        ],
+        "request_scoped": true,
+        "coverage_gaps": [
+            {
+                "dimension": "tools",
+                "reason": "Additional billable operations were not fully reported for this request"
+            },
+            {
+                "dimension": "cache_write_ttl",
+                "reason": "Cache writes were reported without their billable retention duration"
+            },
+            {
+                "dimension": "region",
+                "reason": "The response did not report inference_geo, which can inherit a workspace-specific default"
+            }
+        ],
+        "conditional_rates": [
+            {
+                "id": "batch-base",
+                "provider": "claude",
+                "speed": "batch",
+                "source": "https://platform.claude.com/docs/en/about-claude/pricing",
+                "prompt": 2.0,
+                "cache_write_5m": 2.5,
+                "cache_write_1h": 4.0,
+                "cache_read": 0.1,
+                "completion": 10.0
+            },
+            {
+                "id": "us-inference",
+                "region": "us",
+                "multiplier": 1.1,
+                "source": "https://platform.claude.com/docs/en/about-claude/pricing"
+            }
+        ],
+        "charge_rates": [
+            {
+                "kind": "web_search",
+                "unit": "request",
+                "price": 10,
+                "per_units": 1000,
+                "source": "https://platform.claude.com/docs/en/about-claude/pricing"
+            },
+            {
+                "kind": "web_fetch",
+                "unit": "request",
+                "price": 0,
+                "per_units": 1,
+                "source": "https://platform.claude.com/docs/en/about-claude/pricing"
+            }
+        ],
+        "effective_from": "2026-12-21"
+    },
+    "claude-sonnet-5-6": {
+        "prompt": 2.0,
+        "cache_write_5m": 2.5,
+        "cache_write_1h": 4.0,
+        "cache_read": 0.1,
+        "completion": 10.0,
+        "cache": 0.1,
+        "source": "https://platform.claude.com/docs/en/about-claude/pricing",
+        "checked_at": "2026-12-24",
+        "currency": "USD",
+        "region": "global",
+        "service_tier": "standard",
+        "status": "complete",
+        "limitations": [
+            "Claude API 全球标准价，整个上下文统一计价；Batch 五折，指定美国推理加收 10%",
+            "缓存写入按 5 分钟和 1 小时区分，未公布直连 Fast 价"
+        ],
+        "request_scoped": true,
+        "coverage_gaps": [
+            {
+                "dimension": "tools",
+                "reason": "Additional billable operations were not fully reported for this request"
+            },
+            {
+                "dimension": "cache_write_ttl",
+                "reason": "Cache writes were reported without their billable retention duration"
+            },
+            {
+                "dimension": "region",
+                "reason": "The response did not report inference_geo, which can inherit a workspace-specific default"
+            }
+        ],
+        "conditional_rates": [
+            {
+                "id": "batch-base",
+                "provider": "claude",
+                "speed": "batch",
+                "source": "https://platform.claude.com/docs/en/about-claude/pricing",
+                "prompt": 1.0,
+                "cache_write_5m": 1.25,
+                "cache_write_1h": 2.0,
+                "cache_read": 0.05,
+                "completion": 5.0
+            },
+            {
+                "id": "us-inference",
+                "region": "us",
+                "multiplier": 1.1,
+                "source": "https://platform.claude.com/docs/en/about-claude/pricing"
+            }
+        ],
+        "charge_rates": [
+            {
+                "kind": "web_search",
+                "unit": "request",
+                "price": 10,
+                "per_units": 1000,
+                "source": "https://platform.claude.com/docs/en/about-claude/pricing"
+            },
+            {
+                "kind": "web_fetch",
+                "unit": "request",
+                "price": 0,
+                "per_units": 1,
+                "source": "https://platform.claude.com/docs/en/about-claude/pricing"
+            }
+        ],
+        "effective_from": "2026-12-21"
+    },
+    "claude-mythos-5": {
+        "prompt": 10,
+        "cache_write_5m": 12.5,
+        "cache_write_1h": 20,
+        "cache_read": 1,
+        "completion": 50,
+        "cache": 1,
+        "source": "https://platform.claude.com/docs/en/about-claude/pricing",
+        "checked_at": "2026-12-24",
+        "currency": "USD",
+        "region": "global",
+        "service_tier": "standard",
+        "status": "complete",
+        "limitations": ["仅限获准使用该型号的组织，缓存读取按精确版本计价"],
+        "request_scoped": true,
+        "coverage_gaps": [
+            {
+                "dimension": "tools",
+                "reason": "Additional billable operations were not fully reported for this request"
+            },
+            {
+                "dimension": "cache_write_ttl",
+                "reason": "Cache writes were reported without their billable retention duration"
+            },
+            {
+                "dimension": "region",
+                "reason": "The response did not report inference_geo, which can inherit a workspace-specific default"
+            }
+        ],
+        "conditional_rates": [
+            {
+                "id": "batch-base",
+                "provider": "claude",
+                "speed": "batch",
+                "source": "https://platform.claude.com/docs/en/about-claude/pricing",
+                "prompt": 5,
+                "cache_write_5m": 6.25,
+                "cache_write_1h": 10,
+                "cache_read": 0.5,
+                "completion": 25
+            },
+            {
+                "id": "us-inference",
+                "region": "us",
+                "multiplier": 1.1,
+                "source": "https://platform.claude.com/docs/en/about-claude/pricing"
+            }
+        ],
+        "charge_rates": [
+            {
+                "kind": "web_search",
+                "unit": "request",
+                "price": 10,
+                "per_units": 1000,
+                "source": "https://platform.claude.com/docs/en/about-claude/pricing"
+            },
+            {
+                "kind": "web_fetch",
+                "unit": "request",
+                "price": 0,
+                "per_units": 1,
+                "source": "https://platform.claude.com/docs/en/about-claude/pricing"
+            }
+        ]
+    },
+    "claude-mythos-5-1": {
+        "prompt": 10,
+        "cache_write_5m": 12.5,
+        "cache_write_1h": 20,
+        "cache_read": 0.25,
+        "completion": 50,
+        "cache": 0.25,
+        "source": "https://platform.claude.com/docs/en/about-claude/pricing",
+        "checked_at": "2026-12-24",
+        "currency": "USD",
+        "region": "global",
+        "service_tier": "standard",
+        "status": "complete",
+        "limitations": ["仅限获准使用该型号的组织，缓存读取按精确版本计价"],
+        "request_scoped": true,
+        "coverage_gaps": [
+            {
+                "dimension": "tools",
+                "reason": "Additional billable operations were not fully reported for this request"
+            },
+            {
+                "dimension": "cache_write_ttl",
+                "reason": "Cache writes were reported without their billable retention duration"
+            },
+            {
+                "dimension": "region",
+                "reason": "The response did not report inference_geo, which can inherit a workspace-specific default"
+            }
+        ],
+        "conditional_rates": [
+            {
+                "id": "batch-base",
+                "provider": "claude",
+                "speed": "batch",
+                "source": "https://platform.claude.com/docs/en/about-claude/pricing",
+                "prompt": 5,
+                "cache_write_5m": 6.25,
+                "cache_write_1h": 10,
+                "cache_read": 0.125,
+                "completion": 25
+            },
+            {
+                "id": "us-inference",
+                "region": "us",
+                "multiplier": 1.1,
+                "source": "https://platform.claude.com/docs/en/about-claude/pricing"
+            }
+        ],
+        "charge_rates": [
+            {
+                "kind": "web_search",
+                "unit": "request",
+                "price": 10,
+                "per_units": 1000,
+                "source": "https://platform.claude.com/docs/en/about-claude/pricing"
+            },
+            {
+                "kind": "web_fetch",
+                "unit": "request",
+                "price": 0,
+                "per_units": 1,
+                "source": "https://platform.claude.com/docs/en/about-claude/pricing"
+            }
+        ]
+    },
+    "gpt-6.2-cyber": {
+        "prompt": 40,
+        "completion": 200,
+        "cache_read": 2,
+        "cache": 2,
+        "source": "https://developers.openai.com/api/docs/pricing",
+        "checked_at": "2026-12-24",
+        "currency": "USD",
+        "region": "global",
+        "service_tier": "standard",
+        "status": "partial",
+        "limitations": [
+            "USD / 1M tokens，第一方 global Standard 参考价；工具费与区域附加费另计",
+            "超过 272000 输入 tokens 时整次请求使用长上下文档",
+            "30 分钟与 12 小时缓存写入使用各自公布的单价",
+            "仅限单独获批的 API 型号"
+        ],
+        "request_scoped": true,
+        "coverage_gaps": [
+            {
+                "dimension": "tools",
+                "reason": "Additional billable operations were not fully reported for this request"
+            },
+            {
+                "dimension": "cache_write_ttl",
+                "reason": "Cache writes were reported without 30-minute or 12-hour retention counts"
+            },
+            {
+                "dimension": "region",
+                "reason": "The actual processing geography required for this model was not reported"
+            }
+        ],
+        "conditional_rates": [
+            {
+                "id": "long-context",
+                "min_input_tokens": 272001,
+                "source": "https://developers.openai.com/api/docs/pricing",
+                "prompt": 80,
+                "cache_read": 4,
+                "completion": 300.0,
+                "cache_write_30m": 100.0,
+                "cache_write_12h": 200.0
+            },
+            {
+                "id": "us-processing",
+                "region": "us",
+                "multiplier": 1.1,
+                "source": "https://developers.openai.com/api/docs/pricing"
+            }
+        ],
+        "cache_write_30m": 50.0,
+        "cache_write_12h": 100.0,
+        "cache_write": 50.0
+    },
+    "gpt-6.3-astra-law": {
+        "prompt": 8,
+        "completion": 40,
+        "cache_read": 0.4,
+        "cache": 0.4,
+        "source": "https://developers.openai.com/api/docs/pricing",
+        "checked_at": "2026-12-24",
+        "currency": "USD",
+        "region": "global",
+        "service_tier": "standard",
+        "status": "partial",
+        "limitations": ["专用 API 优惠价仅覆盖厂商已确认的日期，输入超过 272000 Token 时整次按长上下文计费"],
+        "request_scoped": true,
+        "coverage_gaps": [
+            {
+                "dimension": "tools",
+                "reason": "Additional billable operations were not fully reported for this request"
+            },
+            {
+                "dimension": "cache_write_ttl",
+                "reason": "Cache writes were reported without 30-minute or 12-hour retention counts"
+            },
+            {
+                "dimension": "region",
+                "reason": "The actual processing geography required for this model was not reported"
+            }
+        ],
+        "conditional_rates": [
+            {
+                "id": "long-context",
+                "min_input_tokens": 272001,
+                "source": "https://developers.openai.com/api/docs/pricing",
+                "prompt": 16,
+                "cache_read": 0.8,
+                "completion": 60.0,
+                "cache_write_30m": 20.0,
+                "cache_write_12h": 40.0
+            },
+            {
+                "id": "us-processing",
+                "region": "us",
+                "multiplier": 1.1,
+                "source": "https://developers.openai.com/api/docs/pricing"
+            }
+        ],
+        "cache_write_30m": 10.0,
+        "cache_write_12h": 20.0,
+        "cache_write": 10.0,
+        "effective_until": "2027-03-31"
+    },
+    "gpt-6-astra-law": {
+        "prompt": 10,
+        "completion": 50,
+        "cache_read": 1,
+        "cache": 1,
+        "source": "https://developers.openai.com/api/docs/pricing",
+        "checked_at": "2026-12-24",
+        "currency": "USD",
+        "region": "global",
+        "service_tier": "standard",
+        "status": "partial",
+        "limitations": [
+            "专用 API 优惠价仅覆盖厂商已确认的日期，输入超过 272000 Token 时整次按长上下文计费",
+            "原厂未单列该型号的缓存写入价"
+        ],
+        "request_scoped": true,
+        "coverage_gaps": [
+            {
+                "dimension": "tools",
+                "reason": "Additional billable operations were not fully reported for this request"
+            },
+            {
+                "dimension": "cache_write_ttl",
+                "reason": "Cache writes were reported without 30-minute or 12-hour retention counts"
+            },
+            {
+                "dimension": "region",
+                "reason": "The actual processing geography required for this model was not reported"
+            }
+        ],
+        "conditional_rates": [
+            {
+                "id": "long-context",
+                "min_input_tokens": 272001,
+                "source": "https://developers.openai.com/api/docs/pricing",
+                "prompt": 20,
+                "cache_read": 2,
+                "completion": 75.0
+            },
+            {
+                "id": "us-processing",
+                "region": "us",
+                "multiplier": 1.1,
+                "source": "https://developers.openai.com/api/docs/pricing"
+            }
+        ],
+        "effective_until": "2026-12-31"
+    },
+    "gpt-6.3-astra-healthcare": {
+        "prompt": 8,
+        "completion": 40,
+        "cache_read": 0.4,
+        "cache": 0.4,
+        "source": "https://developers.openai.com/api/docs/pricing",
+        "checked_at": "2026-12-24",
+        "currency": "USD",
+        "region": "global",
+        "service_tier": "standard",
+        "status": "partial",
+        "limitations": ["专用 API 优惠价仅覆盖厂商已确认的日期，输入超过 272000 Token 时整次按长上下文计费"],
+        "request_scoped": true,
+        "coverage_gaps": [
+            {
+                "dimension": "tools",
+                "reason": "Additional billable operations were not fully reported for this request"
+            },
+            {
+                "dimension": "cache_write_ttl",
+                "reason": "Cache writes were reported without 30-minute or 12-hour retention counts"
+            },
+            {
+                "dimension": "region",
+                "reason": "The actual processing geography required for this model was not reported"
+            }
+        ],
+        "conditional_rates": [
+            {
+                "id": "long-context",
+                "min_input_tokens": 272001,
+                "source": "https://developers.openai.com/api/docs/pricing",
+                "prompt": 16,
+                "cache_read": 0.8,
+                "completion": 60.0,
+                "cache_write_30m": 20.0,
+                "cache_write_12h": 40.0
+            },
+            {
+                "id": "us-processing",
+                "region": "us",
+                "multiplier": 1.1,
+                "source": "https://developers.openai.com/api/docs/pricing"
+            }
+        ],
+        "cache_write_30m": 10.0,
+        "cache_write_12h": 20.0,
+        "cache_write": 10.0,
+        "effective_until": "2026-12-31"
+    },
+    "gpt-6.2-astra-healthcare": {
+        "prompt": 8,
+        "completion": 40,
+        "cache_read": 0.4,
+        "cache": 0.4,
+        "source": "https://developers.openai.com/api/docs/pricing",
+        "checked_at": "2026-12-24",
+        "currency": "USD",
+        "region": "global",
+        "service_tier": "standard",
+        "status": "partial",
+        "limitations": ["专用 API 优惠价仅覆盖厂商已确认的日期，输入超过 272000 Token 时整次按长上下文计费"],
+        "request_scoped": true,
+        "coverage_gaps": [
+            {
+                "dimension": "tools",
+                "reason": "Additional billable operations were not fully reported for this request"
+            },
+            {
+                "dimension": "cache_write_ttl",
+                "reason": "Cache writes were reported without 30-minute or 12-hour retention counts"
+            },
+            {
+                "dimension": "region",
+                "reason": "The actual processing geography required for this model was not reported"
+            }
+        ],
+        "conditional_rates": [
+            {
+                "id": "long-context",
+                "min_input_tokens": 272001,
+                "source": "https://developers.openai.com/api/docs/pricing",
+                "prompt": 16,
+                "cache_read": 0.8,
+                "completion": 60.0,
+                "cache_write_30m": 20.0,
+                "cache_write_12h": 40.0
+            },
+            {
+                "id": "us-processing",
+                "region": "us",
+                "multiplier": 1.1,
+                "source": "https://developers.openai.com/api/docs/pricing"
+            }
+        ],
+        "cache_write_30m": 10.0,
+        "cache_write_12h": 20.0,
+        "cache_write": 10.0,
+        "effective_until": "2026-12-31"
+    },
+    "gpt-6.2-sol-healthcare": {
+        "prompt": 2,
+        "completion": 10,
+        "cache_read": 0.1,
+        "cache": 0.1,
+        "source": "https://developers.openai.com/api/docs/pricing",
+        "checked_at": "2026-12-24",
+        "currency": "USD",
+        "region": "global",
+        "service_tier": "standard",
+        "status": "partial",
+        "limitations": ["专用 API 优惠价仅覆盖厂商已确认的日期，输入超过 272000 Token 时整次按长上下文计费"],
+        "request_scoped": true,
+        "coverage_gaps": [
+            {
+                "dimension": "tools",
+                "reason": "Additional billable operations were not fully reported for this request"
+            },
+            {
+                "dimension": "cache_write_ttl",
+                "reason": "Cache writes were reported without 30-minute or 12-hour retention counts"
+            },
+            {
+                "dimension": "region",
+                "reason": "The actual processing geography required for this model was not reported"
+            }
+        ],
+        "conditional_rates": [
+            {
+                "id": "long-context",
+                "min_input_tokens": 272001,
+                "source": "https://developers.openai.com/api/docs/pricing",
+                "prompt": 4,
+                "cache_read": 0.2,
+                "completion": 15.0,
+                "cache_write_30m": 5.0,
+                "cache_write_12h": 10.0
+            },
+            {
+                "id": "us-processing",
+                "region": "us",
+                "multiplier": 1.1,
+                "source": "https://developers.openai.com/api/docs/pricing"
+            }
+        ],
+        "cache_write_30m": 2.5,
+        "cache_write_12h": 5.0,
+        "cache_write": 2.5,
+        "effective_until": "2026-12-31"
+    },
+    "gpt-6-astra-healthcare": {
+        "prompt": 10,
+        "completion": 50,
+        "cache_read": 1,
+        "cache": 1,
+        "source": "https://developers.openai.com/api/docs/pricing",
+        "checked_at": "2026-12-24",
+        "currency": "USD",
+        "region": "global",
+        "service_tier": "standard",
+        "status": "partial",
+        "limitations": [
+            "专用 API 优惠价仅覆盖厂商已确认的日期，输入超过 272000 Token 时整次按长上下文计费",
+            "原厂未单列该型号的缓存写入价"
+        ],
+        "request_scoped": true,
+        "coverage_gaps": [
+            {
+                "dimension": "tools",
+                "reason": "Additional billable operations were not fully reported for this request"
+            },
+            {
+                "dimension": "cache_write_ttl",
+                "reason": "Cache writes were reported without 30-minute or 12-hour retention counts"
+            },
+            {
+                "dimension": "region",
+                "reason": "The actual processing geography required for this model was not reported"
+            }
+        ],
+        "conditional_rates": [
+            {
+                "id": "long-context",
+                "min_input_tokens": 272001,
+                "source": "https://developers.openai.com/api/docs/pricing",
+                "prompt": 20,
+                "cache_read": 2,
+                "completion": 75.0
+            },
+            {
+                "id": "us-processing",
+                "region": "us",
+                "multiplier": 1.1,
+                "source": "https://developers.openai.com/api/docs/pricing"
+            }
+        ],
+        "effective_until": "2026-12-31"
+    },
+    "gpt-6.1-sol-healthcare": {
+        "prompt": 2,
+        "completion": 10,
+        "cache_read": 0.1,
+        "cache": 0.1,
+        "source": "https://developers.openai.com/api/docs/pricing",
+        "checked_at": "2026-12-24",
+        "currency": "USD",
+        "region": "global",
+        "service_tier": "standard",
+        "status": "partial",
+        "limitations": [
+            "专用 API 优惠价仅覆盖厂商已确认的日期，输入超过 272000 Token 时整次按长上下文计费",
+            "原厂未单列该型号的缓存写入价"
+        ],
+        "request_scoped": true,
+        "coverage_gaps": [
+            {
+                "dimension": "tools",
+                "reason": "Additional billable operations were not fully reported for this request"
+            },
+            {
+                "dimension": "cache_write_ttl",
+                "reason": "Cache writes were reported without 30-minute or 12-hour retention counts"
+            },
+            {
+                "dimension": "region",
+                "reason": "The actual processing geography required for this model was not reported"
+            }
+        ],
+        "conditional_rates": [
+            {
+                "id": "long-context",
+                "min_input_tokens": 272001,
+                "source": "https://developers.openai.com/api/docs/pricing",
+                "prompt": 4,
+                "cache_read": 0.2,
+                "completion": 15.0
+            },
+            {
+                "id": "us-processing",
+                "region": "us",
+                "multiplier": 1.1,
+                "source": "https://developers.openai.com/api/docs/pricing"
+            }
+        ],
+        "effective_until": "2026-12-31"
+    },
+    "gpt-6.1-terra-healthcare": {
+        "prompt": 1,
+        "completion": 5,
+        "cache_read": 0.05,
+        "cache": 0.05,
+        "source": "https://developers.openai.com/api/docs/pricing",
+        "checked_at": "2026-12-24",
+        "currency": "USD",
+        "region": "global",
+        "service_tier": "standard",
+        "status": "partial",
+        "limitations": ["专用 API 优惠价仅覆盖厂商已确认的日期，输入超过 272000 Token 时整次按长上下文计费"],
+        "request_scoped": true,
+        "coverage_gaps": [
+            {
+                "dimension": "tools",
+                "reason": "Additional billable operations were not fully reported for this request"
+            },
+            {
+                "dimension": "cache_write_ttl",
+                "reason": "Cache writes were reported without 30-minute or 12-hour retention counts"
+            },
+            {
+                "dimension": "region",
+                "reason": "The actual processing geography required for this model was not reported"
+            }
+        ],
+        "conditional_rates": [
+            {
+                "id": "long-context",
+                "min_input_tokens": 272001,
+                "source": "https://developers.openai.com/api/docs/pricing",
+                "prompt": 2,
+                "cache_read": 0.1,
+                "completion": 7.5,
+                "cache_write_30m": 2.5,
+                "cache_write_12h": 5.0
+            },
+            {
+                "id": "us-processing",
+                "region": "us",
+                "multiplier": 1.1,
+                "source": "https://developers.openai.com/api/docs/pricing"
+            }
+        ],
+        "cache_write_30m": 1.25,
+        "cache_write_12h": 2.5,
+        "cache_write": 1.25,
+        "effective_until": "2026-12-31"
+    },
+    "gpt-6-luna-healthcare": {
+        "prompt": 0.1,
+        "completion": 0.5,
+        "cache_read": 0.01,
+        "cache": 0.01,
+        "source": "https://developers.openai.com/api/docs/pricing",
+        "checked_at": "2026-12-24",
+        "currency": "USD",
+        "region": "global",
+        "service_tier": "standard",
+        "status": "partial",
+        "limitations": ["专用 API 优惠价仅覆盖厂商已确认的日期，输入超过 272000 Token 时整次按长上下文计费"],
+        "request_scoped": true,
+        "coverage_gaps": [
+            {
+                "dimension": "tools",
+                "reason": "Additional billable operations were not fully reported for this request"
+            },
+            {
+                "dimension": "cache_write_ttl",
+                "reason": "Cache writes were reported without 30-minute or 12-hour retention counts"
+            },
+            {
+                "dimension": "region",
+                "reason": "The actual processing geography required for this model was not reported"
+            }
+        ],
+        "conditional_rates": [
+            {
+                "id": "long-context",
+                "min_input_tokens": 272001,
+                "source": "https://developers.openai.com/api/docs/pricing",
+                "prompt": 0.2,
+                "cache_read": 0.02,
+                "completion": 0.75,
+                "cache_write_30m": 0.25,
+                "cache_write_12h": 0.5
+            },
+            {
+                "id": "us-processing",
+                "region": "us",
+                "multiplier": 1.1,
+                "source": "https://developers.openai.com/api/docs/pricing"
+            }
+        ],
+        "cache_write_30m": 0.125,
+        "cache_write_12h": 0.25,
+        "cache_write": 0.125,
+        "effective_until": "2026-12-31"
+    },
+    "chat-latest": {
+        "prompt": 5,
+        "completion": 30,
+        "cache_read": 0.5,
+        "cache": 0.5,
+        "source": "https://developers.openai.com/api/docs/models/chat-latest",
+        "checked_at": "2026-12-24",
+        "currency": "USD",
+        "region": "global",
+        "service_tier": "standard",
+        "status": "partial",
+        "limitations": ["仅适用于 chat-latest，原厂未单列缓存写入价"],
+        "request_scoped": true,
+        "coverage_gaps": [
+            {
+                "dimension": "tools",
+                "reason": "Additional billable operations were not fully reported for this request"
+            },
+            {
+                "dimension": "region",
+                "reason": "The actual processing geography required for this model was not reported"
+            }
+        ],
+        "conditional_rates": [
+            {
+                "id": "us-processing",
+                "region": "us",
+                "multiplier": 1.1,
+                "source": "https://developers.openai.com/api/docs/pricing"
+            }
+        ]
+    },
+    "gemini-helium": {
+        "prompt": 1.5,
+        "completion": 7.5,
+        "cache": 0.075,
+        "cache_read": 0.075,
+        "currency": "USD",
+        "service_tier": "standard",
+        "region": "global",
+        "status": "partial",
+        "checked_at": "2026-12-24",
+        "source": "https://aistudio.google.com/docs/pricing#gemini-helium",
+        "auto_apply": true,
+        "limitations": [
+            "标准价包含思考输出，仅支持隐式缓存；Vertex 区域和计费档位按实际请求区分",
+            "2027-01-12 起按服务档位计算缓存写入，Developer API 的 Batch 除外"
+        ],
+        "request_scoped": true,
+        "coverage_gaps": [
+            {
+                "dimension": "tools",
+                "reason": "Additional billable operations were not fully reported for this request"
+            },
+            {
+                "dimension": "region",
+                "reason": "The official Vertex location is required to select Global or Non-global billing rates"
+            }
+        ],
+        "conditional_rates": [
+            {
+                "id": "batch-published",
+                "speed": "batch",
+                "source": "https://aistudio.google.com/docs/pricing#gemini-helium",
+                "prompt": 0.75,
+                "completion": 3.75,
+                "cache_read": 0.0375,
+                "provider": "gemini"
+            },
+            {
+                "id": "flex-published",
+                "speed": "flex",
+                "source": "https://aistudio.google.com/docs/pricing#gemini-helium",
+                "prompt": 0.75,
+                "completion": 3.75,
+                "cache_read": 0.0375,
+                "provider": "gemini"
+            },
+            {
+                "id": "fast-published",
+                "speed": "fast",
+                "source": "https://aistudio.google.com/docs/pricing#gemini-helium",
+                "prompt": 2.7,
+                "completion": 13.5,
+                "cache_read": 0.135,
+                "provider": "gemini"
+            },
+            {
+                "id": "batch-published-interactions",
+                "speed": "batch",
+                "source": "https://aistudio.google.com/docs/pricing#gemini-helium",
+                "prompt": 0.75,
+                "completion": 3.75,
+                "cache_read": 0.0375,
+                "provider": "gemini-interactions"
+            },
+            {
+                "id": "flex-published-interactions",
+                "speed": "flex",
+                "source": "https://aistudio.google.com/docs/pricing#gemini-helium",
+                "prompt": 0.75,
+                "completion": 3.75,
+                "cache_read": 0.0375,
+                "provider": "gemini-interactions"
+            },
+            {
+                "id": "fast-published-interactions",
+                "speed": "fast",
+                "source": "https://aistudio.google.com/docs/pricing#gemini-helium",
+                "prompt": 2.7,
+                "completion": 13.5,
+                "cache_read": 0.135,
+                "provider": "gemini-interactions"
+            },
+            {
+                "id": "antigravity-billing-contract-unknown",
+                "provider": "antigravity",
+                "source": "https://aistudio.google.com/docs/pricing#gemini-helium",
+                "unpriced_buckets": [
+                    "prompt",
+                    "completion",
+                    "cache_read",
+                    "cache_write",
+                    "cache_write_5m",
+                    "cache_write_1h",
+                    "cache_write_30m",
+                    "cache_write_12h"
+                ]
+            },
+            {
+                "id": "aistudio-billing-contract-unknown",
+                "provider": "aistudio",
+                "source": "https://aistudio.google.com/docs/pricing#gemini-helium",
+                "unpriced_buckets": [
+                    "prompt",
+                    "completion",
+                    "cache_read",
+                    "cache_write",
+                    "cache_write_5m",
+                    "cache_write_1h",
+                    "cache_write_30m",
+                    "cache_write_12h"
+                ]
+            },
+            {
+                "id": "vertex-observation-required",
+                "provider": "vertex",
+                "source": "https://aistudio.google.com/docs/pricing#gemini-helium",
+                "unpriced_buckets": [
+                    "prompt",
+                    "completion",
+                    "cache_read",
+                    "cache_write",
+                    "cache_write_5m",
+                    "cache_write_1h",
+                    "cache_write_30m",
+                    "cache_write_12h"
+                ]
+            },
+            {
+                "id": "vertex-row-0",
+                "provider": "vertex",
+                "region": "global",
+                "speed": "standard",
+                "source": "https://cloud.google.com/model-garden/pricing",
+                "prompt": 1.5,
+                "completion": 7.5,
+                "cache_read": 0.075
+            },
+            {
+                "id": "vertex-write-from-2027-01-12-0",
+                "provider": "vertex",
+                "region": "global",
+                "speed": "standard",
+                "effective_from": "2027-01-12T00:00:00Z",
+                "source": "https://cloud.google.com/model-garden/pricing",
+                "cache_write": 1.875
+            },
+            {
+                "id": "vertex-row-1",
+                "provider": "vertex",
+                "region": "non-global",
+                "speed": "standard",
+                "source": "https://cloud.google.com/model-garden/pricing",
+                "prompt": 1.65,
+                "completion": 8.25,
+                "cache_read": 0.0825
+            },
+            {
+                "id": "vertex-write-from-2027-01-12-1",
+                "provider": "vertex",
+                "region": "non-global",
+                "speed": "standard",
+                "effective_from": "2027-01-12T00:00:00Z",
+                "source": "https://cloud.google.com/model-garden/pricing",
+                "cache_write": 2.0625
+            },
+            {
+                "id": "vertex-row-2",
+                "provider": "vertex",
+                "region": "global",
+                "speed": "fast",
+                "source": "https://cloud.google.com/model-garden/pricing",
+                "prompt": 2.7,
+                "completion": 13.5,
+                "cache_read": 0.135
+            },
+            {
+                "id": "vertex-write-from-2027-01-12-2",
+                "provider": "vertex",
+                "region": "global",
+                "speed": "fast",
+                "effective_from": "2027-01-12T00:00:00Z",
+                "source": "https://cloud.google.com/model-garden/pricing",
+                "cache_write": 3.375
+            },
+            {
+                "id": "vertex-row-3",
+                "provider": "vertex",
+                "region": "non-global",
+                "speed": "fast",
+                "source": "https://cloud.google.com/model-garden/pricing",
+                "prompt": 2.97,
+                "completion": 14.85,
+                "cache_read": 0.1485
+            },
+            {
+                "id": "vertex-write-from-2027-01-12-3",
+                "provider": "vertex",
+                "region": "non-global",
+                "speed": "fast",
+                "effective_from": "2027-01-12T00:00:00Z",
+                "source": "https://cloud.google.com/model-garden/pricing",
+                "cache_write": 3.7125
+            },
+            {
+                "id": "vertex-row-4",
+                "provider": "vertex",
+                "region": "global",
+                "speed": "batch",
+                "source": "https://cloud.google.com/model-garden/pricing",
+                "prompt": 0.75,
+                "completion": 3.75,
+                "cache_read": 0.0375
+            },
+            {
+                "id": "vertex-write-from-2027-01-12-4",
+                "provider": "vertex",
+                "region": "global",
+                "speed": "batch",
+                "effective_from": "2027-01-12T00:00:00Z",
+                "source": "https://cloud.google.com/model-garden/pricing",
+                "cache_write": 0.9375
+            },
+            {
+                "id": "vertex-row-5",
+                "provider": "vertex",
+                "region": "non-global",
+                "speed": "batch",
+                "source": "https://cloud.google.com/model-garden/pricing",
+                "prompt": 0.825,
+                "completion": 4.125,
+                "cache_read": 0.04125
+            },
+            {
+                "id": "vertex-write-from-2027-01-12-5",
+                "provider": "vertex",
+                "region": "non-global",
+                "speed": "batch",
+                "effective_from": "2027-01-12T00:00:00Z",
+                "source": "https://cloud.google.com/model-garden/pricing",
+                "cache_write": 1.03125
+            },
+            {
+                "id": "google-ultra-billing-contract-unknown",
+                "provider": "google-ultra",
+                "source": "https://aistudio.google.com/docs/pricing#gemini-helium",
+                "unpriced_buckets": [
+                    "prompt",
+                    "completion",
+                    "cache_read",
+                    "cache_write",
+                    "cache_write_5m",
+                    "cache_write_1h",
+                    "cache_write_30m",
+                    "cache_write_12h"
+                ]
+            },
+            {
+                "id": "gemini-standard-write",
+                "provider": "gemini",
+                "speed": "standard",
+                "effective_from": "2027-01-12T00:00:00Z",
+                "source": "https://aistudio.google.com/docs/caching#gemini-4-caching-pricing-changes",
+                "cache_write": 1.875
+            },
+            {
+                "id": "gemini-fast-write",
+                "provider": "gemini",
+                "speed": "fast",
+                "effective_from": "2027-01-12T00:00:00Z",
+                "source": "https://aistudio.google.com/docs/caching#gemini-4-caching-pricing-changes",
+                "cache_write": 3.375
+            },
+            {
+                "id": "gemini-flex-write",
+                "provider": "gemini",
+                "speed": "flex",
+                "effective_from": "2027-01-12T00:00:00Z",
+                "source": "https://aistudio.google.com/docs/caching#gemini-4-caching-pricing-changes",
+                "cache_write": 0.9375
+            },
+            {
+                "id": "gemini-interactions-standard-write",
+                "provider": "gemini-interactions",
+                "speed": "standard",
+                "effective_from": "2027-01-12T00:00:00Z",
+                "source": "https://aistudio.google.com/docs/caching#gemini-4-caching-pricing-changes",
+                "cache_write": 1.875
+            },
+            {
+                "id": "gemini-interactions-fast-write",
+                "provider": "gemini-interactions",
+                "speed": "fast",
+                "effective_from": "2027-01-12T00:00:00Z",
+                "source": "https://aistudio.google.com/docs/caching#gemini-4-caching-pricing-changes",
+                "cache_write": 3.375
+            },
+            {
+                "id": "gemini-interactions-flex-write",
+                "provider": "gemini-interactions",
+                "speed": "flex",
+                "effective_from": "2027-01-12T00:00:00Z",
+                "source": "https://aistudio.google.com/docs/caching#gemini-4-caching-pricing-changes",
+                "cache_write": 0.9375
+            }
+        ],
+        "charge_rates": [
+            {
+                "kind": "web_search",
+                "unit": "query",
+                "price": 14,
+                "per_units": 1000,
+                "source": "https://aistudio.google.com/docs/pricing#gemini-helium",
+                "provider": "gemini"
+            },
+            {
+                "kind": "web_search",
+                "unit": "query",
+                "price": 14,
+                "per_units": 1000,
+                "source": "https://aistudio.google.com/docs/pricing#gemini-helium",
+                "provider": "gemini-interactions"
+            },
+            {
+                "kind": "web_search",
+                "unit": "query",
+                "price": 14,
+                "per_units": 1000,
+                "source": "https://cloud.google.com/model-garden/pricing",
+                "provider": "vertex"
+            }
+        ],
+        "effective_from": "2026-12-18"
+    },
+    "gemini-3.8-flash-tiered": {
+        "status": "unpriced",
+        "auto_apply": false,
+        "unpriced_reason": "Antigravity 渠道专用 ID，未公布该精确型号的独立美元费率",
+        "currency": "USD",
+        "checked_at": "2026-12-24",
+        "source": "https://antigravity.google/docs/models"
+    },
+    "gemini-4-argon-high": {
+        "status": "unpriced",
+        "auto_apply": false,
+        "unpriced_reason": "Antigravity 渠道专用 ID，未公布该精确型号的独立美元费率",
+        "currency": "USD",
+        "checked_at": "2026-12-24",
+        "source": "https://antigravity.google/docs/models"
+    },
+    "gemini-4-carbon-high": {
+        "status": "unpriced",
+        "auto_apply": false,
+        "unpriced_reason": "Antigravity 渠道专用 ID，未公布该精确型号的独立美元费率",
+        "currency": "USD",
+        "checked_at": "2026-12-24",
+        "source": "https://antigravity.google/docs/models"
+    },
+    "gemini-4-hydrogen-xhigh": {
+        "status": "unpriced",
+        "auto_apply": false,
+        "unpriced_reason": "Antigravity 渠道专用 ID，未公布该精确型号的独立美元费率",
+        "currency": "USD",
+        "checked_at": "2026-12-24",
+        "source": "https://antigravity.google/docs/models"
+    },
+    "gemini-4-neon-xhigh": {
+        "status": "unpriced",
+        "auto_apply": false,
+        "unpriced_reason": "Antigravity 渠道专用 ID，未公布该精确型号的独立美元费率",
+        "currency": "USD",
+        "checked_at": "2026-12-24",
+        "source": "https://antigravity.google/docs/models"
+    },
+    "muse-image-2.0": {
+        "status": "partial",
+        "currency": "USD",
+        "source": "https://dev.meta.ai/docs/pricing-rate-limits",
+        "checked_at": "2026-12-24",
+        "unpriced_reason": {
+            "$text": [
+                "Published conditional or non-token reference rates are recorded; request coverage ",
+                "depends on the reported billing quantities"
+            ]
+        },
+        "limitations": ["每张实际返回的图片 0.01 美元，失败或被过滤的图片不计费"],
+        "request_scoped": true,
+        "coverage_gaps": [
+            {
+                "dimension": "tools",
+                "reason": "Additional billable operations were not fully reported for this request"
+            }
+        ],
+        "charge_rates": [
+            {
+                "kind": "generated_image",
+                "unit": "image",
+                "price": 0.01,
+                "per_units": 1,
+                "source": "https://dev.meta.ai/docs/pricing-rate-limits"
+            }
+        ],
+        "effective_from": "2026-12-15"
+    },
+    "muse-video-2.0": {
+        "status": "partial",
+        "currency": "USD",
+        "source": "https://dev.meta.ai/docs/pricing-rate-limits",
+        "checked_at": "2026-12-24",
+        "unpriced_reason": {
+            "$text": [
+                "Published conditional or non-token reference rates are recorded; request coverage ",
+                "depends on the reported billing quantities"
+            ]
+        },
+        "limitations": ["输入和输出视频分别按秒计费，参考图片和音轨已包含在内"],
+        "request_scoped": true,
+        "coverage_gaps": [
+            {
+                "dimension": "tools",
+                "reason": "Additional billable operations were not fully reported for this request"
+            }
+        ],
+        "charge_rates": [
+            {
+                "kind": "video_input",
+                "unit": "second",
+                "price": 0.08,
+                "per_units": 1,
+                "source": "https://dev.meta.ai/docs/pricing-rate-limits"
+            },
+            {
+                "kind": "video_output",
+                "unit": "second",
+                "price": 0.08,
+                "per_units": 1,
+                "source": "https://dev.meta.ai/docs/pricing-rate-limits"
+            }
+        ],
+        "effective_from": "2026-12-15"
+    },
+    "grok-4.7-build-fast": {
+        "status": "partial",
+        "currency": "USD",
+        "source": "https://docs.grok.com/developers/pricing",
+        "checked_at": "2026-12-24",
+        "prompt": 4,
+        "cache": 1,
+        "cache_read": 1,
+        "completion": 12,
+        "region": "unspecified",
+        "service_tier": "Grok Build Fast",
+        "limitations": ["仅限 Grok Build，达到 200000 输入 Token 后整次请求按长上下文计费，价格已含加速费用"],
+        "request_scoped": true,
+        "coverage_gaps": [
+            {
+                "dimension": "tools",
+                "reason": "Additional billable operations were not fully reported for this request"
+            }
+        ],
+        "conditional_rates": [
+            {
+                "id": "long-context",
+                "min_input_tokens": 200000,
+                "source": "https://docs.grok.com/developers/pricing",
+                "prompt": 6,
+                "cache_read": 1.5,
+                "completion": 18
+            }
+        ]
+    },
+    "kimi-k3.2-flash": {
+        "prompt": 0.3,
+        "completion": 1.2,
+        "cache_read": 0.006,
+        "cache_write_5m": 0.3,
+        "cache_write_1h": 0.6,
+        "cache": 0.006,
+        "currency": "USD",
+        "region": "global",
+        "service_tier": "standard",
+        "source": "https://platform.kimi.ai/docs/pricing/chat",
+        "checked_at": "2026-12-24",
+        "status": "partial",
+        "limitations": [
+            "Kimi 开放平台按量参考价，需单独开通；Kimi Code 订阅用量单独统计",
+            "5 分钟和 1 小时缓存写入分别计费，同一 Token 不重复计入普通输入"
+        ],
+        "auto_apply": false,
+        "request_scoped": true,
+        "coverage_gaps": [
+            {
+                "dimension": "tools",
+                "reason": "Additional billable operations were not fully reported for this request"
+            },
+            {
+                "dimension": "cache_write_ttl",
+                "reason": "Cache writes were reported without their billable retention duration"
+            }
+        ],
+        "conditional_rates": [
+            {
+                "id": "kimi-coding-price-unpublished",
+                "provider": "kimi",
+                "source": "https://platform.kimi.ai/docs/pricing/chat",
+                "unpriced_buckets": [
+                    "prompt",
+                    "completion",
+                    "cache_read",
+                    "cache_write",
+                    "cache_write_5m",
+                    "cache_write_1h",
+                    "cache_write_30m",
+                    "cache_write_12h"
+                ]
+            },
+            {
+                "id": "kimi-ai-coding-price-unpublished",
+                "provider": "kimi-ai",
+                "source": "https://platform.kimi.ai/docs/pricing/chat",
+                "unpriced_buckets": [
+                    "prompt",
+                    "completion",
+                    "cache_read",
+                    "cache_write",
+                    "cache_write_5m",
+                    "cache_write_1h",
+                    "cache_write_30m",
+                    "cache_write_12h"
+                ]
+            }
+        ]
+    },
+    "glm-5.4": {
+        "status": "partial",
+        "auto_apply": false,
+        "currency": "USD",
+        "source": "https://docs.z.ai/guides/overview/pricing.md",
+        "checked_at": "2026-12-24",
+        "prompt": 1.4,
+        "completion": 4.4,
+        "cache_read": 0.26,
+        "cache": 0.26,
+        "region": "unspecified",
+        "service_tier": "unspecified",
+        "limitations": [
+            "适用于 Z.AI 国际站美元报价，国内 BigModel 人民币报价独立",
+            "原厂公布的是缓存存储限时优惠，未单列写入单价"
+        ],
+        "request_scoped": true,
+        "coverage_gaps": [
+            {
+                "dimension": "tools",
+                "reason": "Additional billable operations were not fully reported for this request"
+            }
+        ]
+    },
+    "MiniMax-M4": {
+        "status": "partial",
+        "auto_apply": false,
+        "currency": "USD",
+        "source": "https://platform.minimax.io/docs/pricing/overview.md",
+        "checked_at": "2026-12-24",
+        "prompt": 0.8,
+        "completion": 3.1,
+        "cache_read": 0.05,
+        "cache": 0.05,
+        "region": "global",
+        "service_tier": "standard",
+        "limitations": ["国际站与美国托管按各自端点计价，Highspeed 为独立型号；未公布独立缓存写入价"],
+        "request_scoped": true,
+        "coverage_gaps": [
+            {
+                "dimension": "tools",
+                "reason": "Additional billable operations were not fully reported for this request"
+            },
+            {
+                "dimension": "region",
+                "reason": "MiniMax hosting region was not reported"
+            }
+        ],
+        "effective_from": "2026-12-03",
+        "conditional_rates": [
+            {
+                "id": "us-hosting",
+                "region": "us",
+                "source": "https://platform.minimax.io/docs/pricing/overview.md",
+                "prompt": 1.2,
+                "cache_read": 0.075,
+                "completion": 4.65
+            }
+        ]
+    },
+    "MiniMax-M4-Highspeed": {
+        "status": "partial",
+        "auto_apply": false,
+        "currency": "USD",
+        "source": "https://platform.minimax.io/docs/pricing/overview.md",
+        "checked_at": "2026-12-24",
+        "prompt": 1.6,
+        "completion": 6.2,
+        "cache_read": 0.1,
+        "cache": 0.1,
+        "region": "global",
+        "service_tier": "standard",
+        "limitations": ["国际站与美国托管按各自端点计价，Highspeed 为独立型号；未公布独立缓存写入价"],
+        "request_scoped": true,
+        "coverage_gaps": [
+            {
+                "dimension": "tools",
+                "reason": "Additional billable operations were not fully reported for this request"
+            },
+            {
+                "dimension": "region",
+                "reason": "MiniMax hosting region was not reported"
+            }
+        ],
+        "effective_from": "2026-12-03",
+        "conditional_rates": [
+            {
+                "id": "us-hosting",
+                "region": "us",
+                "source": "https://platform.minimax.io/docs/pricing/overview.md",
+                "prompt": 2.4,
+                "cache_read": 0.15,
+                "completion": 9.3
+            }
+        ]
+    },
+    "deepseek-v4-1-flash": {
+        "prompt": 0.15,
+        "completion": 0.6,
+        "cache": 0.003,
+        "cache_read": 0.003,
+        "utc_rate_bands": [
+            {
+                "weekdays": ["monday", "tuesday", "wednesday", "thursday", "friday"],
+                "start": "01:00",
+                "end": "04:00",
+                "prompt": 0.3,
+                "completion": 1.2,
+                "cache": 0.006,
+                "cache_read": 0.006
+            },
+            {
+                "weekdays": ["monday", "tuesday", "wednesday", "thursday", "friday"],
+                "start": "06:00",
+                "end": "10:00",
+                "prompt": 0.3,
+                "completion": 1.2,
+                "cache": 0.006,
+                "cache_read": 0.006
+            }
+        ],
+        "status": "partial",
+        "region": "global",
+        "currency": "USD",
+        "source": "https://api-docs.deepseek.com/quick_start/pricing/",
+        "checked_at": "2026-12-24",
+        "service_tier": "standard",
+        "limitations": [
+            "高峰为工作日 UTC 01:00–04:00 和 06:00–10:00，排除中国法定节假日",
+            "原厂未单列缓存写入价",
+            "2026-12-14 起 Flash 从 1017 更新至 1214，原厂价格不变"
+        ],
+        "auto_apply": false,
+        "request_scoped": true,
+        "coverage_gaps": [
+            {
+                "dimension": "tools",
+                "reason": "Additional billable operations were not fully reported for this request"
+            },
+            {
+                "dimension": "calendar",
+                "reason": {
+                    "$text": [
+                        "Peak pricing excludes Chinese public holidays; the applicable holiday calendar is ",
+                        "unavailable"
+                    ]
+                }
+            }
+        ]
+    },
+    "deepseek-v4-1-flash-1017": {
+        "prompt": 0.15,
+        "completion": 0.6,
+        "cache": 0.003,
+        "cache_read": 0.003,
+        "utc_rate_bands": [
+            {
+                "weekdays": ["monday", "tuesday", "wednesday", "thursday", "friday"],
+                "start": "01:00",
+                "end": "04:00",
+                "prompt": 0.3,
+                "completion": 1.2,
+                "cache": 0.006,
+                "cache_read": 0.006
+            },
+            {
+                "weekdays": ["monday", "tuesday", "wednesday", "thursday", "friday"],
+                "start": "06:00",
+                "end": "10:00",
+                "prompt": 0.3,
+                "completion": 1.2,
+                "cache": 0.006,
+                "cache_read": 0.006
+            }
+        ],
+        "status": "partial",
+        "region": "global",
+        "currency": "USD",
+        "source": "https://api-docs.deepseek.com/quick_start/pricing/",
+        "checked_at": "2026-12-24",
+        "service_tier": "standard",
+        "limitations": [
+            "高峰为工作日 UTC 01:00–04:00 和 06:00–10:00，排除中国法定节假日",
+            "原厂未单列缓存写入价",
+            "2026-12-14 起 Flash 从 1017 更新至 1214，原厂价格不变"
+        ],
+        "auto_apply": false,
+        "request_scoped": true,
+        "coverage_gaps": [
+            {
+                "dimension": "tools",
+                "reason": "Additional billable operations were not fully reported for this request"
+            },
+            {
+                "dimension": "calendar",
+                "reason": {
+                    "$text": [
+                        "Peak pricing excludes Chinese public holidays; the applicable holiday calendar is ",
+                        "unavailable"
+                    ]
+                }
+            }
+        ]
+    },
+    "deepseek-v4-1-flash-1214": {
+        "prompt": 0.15,
+        "completion": 0.6,
+        "cache": 0.003,
+        "cache_read": 0.003,
+        "utc_rate_bands": [
+            {
+                "weekdays": ["monday", "tuesday", "wednesday", "thursday", "friday"],
+                "start": "01:00",
+                "end": "04:00",
+                "prompt": 0.3,
+                "completion": 1.2,
+                "cache": 0.006,
+                "cache_read": 0.006
+            },
+            {
+                "weekdays": ["monday", "tuesday", "wednesday", "thursday", "friday"],
+                "start": "06:00",
+                "end": "10:00",
+                "prompt": 0.3,
+                "completion": 1.2,
+                "cache": 0.006,
+                "cache_read": 0.006
+            }
+        ],
+        "status": "partial",
+        "region": "global",
+        "currency": "USD",
+        "source": "https://api-docs.deepseek.com/quick_start/pricing/",
+        "checked_at": "2026-12-24",
+        "service_tier": "standard",
+        "limitations": [
+            "高峰为工作日 UTC 01:00–04:00 和 06:00–10:00，排除中国法定节假日",
+            "原厂未单列缓存写入价",
+            "2026-12-14 起 Flash 从 1017 更新至 1214，原厂价格不变"
+        ],
+        "auto_apply": false,
+        "request_scoped": true,
+        "coverage_gaps": [
+            {
+                "dimension": "tools",
+                "reason": "Additional billable operations were not fully reported for this request"
+            },
+            {
+                "dimension": "calendar",
+                "reason": {
+                    "$text": [
+                        "Peak pricing excludes Chinese public holidays; the applicable holiday calendar is ",
+                        "unavailable"
+                    ]
+                }
+            }
+        ]
+    },
+    "qwen4-35b-a3b": {
+        "status": "partial",
+        "auto_apply": false,
+        "currency": "USD",
+        "source": "https://www.alibabacloud.com/help/en/model-studio/qwen4-35b-a3b.md",
+        "checked_at": "2026-12-24",
+        "prompt": 0.06,
+        "completion": 0.36,
+        "region": "Singapore",
+        "service_tier": "standard",
+        "limitations": [
+            "按 Model Studio 美元价计算，International 与 Global 部署范围分别计费，缺少适用地区或部署范围时不套用其他区域价格"
+        ],
+        "cache": 0.003,
+        "cache_read": 0.003,
+        "cache_write_5m": 0.075,
+        "cache_write_1h": 0.12,
+        "request_scoped": true,
+        "coverage_gaps": [
+            {
+                "dimension": "tools",
+                "reason": "Additional billable operations were not fully reported for this request"
+            },
+            {
+                "dimension": "cache_write_ttl",
+                "reason": "Cache writes were reported without their billable retention duration"
+            },
+            {
+                "dimension": "region",
+                "reason": "The observed deployment region is required to select the matching official USD table"
+            }
+        ],
+        "conditional_rates": [
+            {
+                "id": "global-Global",
+                "region": "Global",
+                "source": "https://www.alibabacloud.com/help/en/model-studio/qwen4-35b-a3b.md",
+                "prompt": 0.057,
+                "cache_read": 0.003,
+                "completion": 0.339,
+                "cache_write_5m": 0.071,
+                "cache_write_1h": 0.113
+            },
+            {
+                "id": "global-China (Beijing)",
+                "region": "China (Beijing)",
+                "source": "https://www.alibabacloud.com/help/en/model-studio/qwen4-35b-a3b.md",
+                "prompt": 0.057,
+                "cache_read": 0.003,
+                "completion": 0.339,
+                "cache_write_5m": 0.071,
+                "cache_write_1h": 0.113
+            },
+            {
+                "id": "global-Hong Kong (China)",
+                "region": "Hong Kong (China)",
+                "source": "https://www.alibabacloud.com/help/en/model-studio/qwen4-35b-a3b.md",
+                "prompt": 0.057,
+                "cache_read": 0.003,
+                "completion": 0.339,
+                "cache_write_5m": 0.071,
+                "cache_write_1h": 0.113
+            },
+            {
+                "id": "global-Germany (Frankfurt)",
+                "region": "Germany (Frankfurt)",
+                "source": "https://www.alibabacloud.com/help/en/model-studio/qwen4-35b-a3b.md",
+                "prompt": 0.057,
+                "cache_read": 0.003,
+                "completion": 0.339,
+                "cache_write_5m": 0.071,
+                "cache_write_1h": 0.113
+            },
+            {
+                "id": "global-US (Virginia)",
+                "region": "US (Virginia)",
+                "source": "https://www.alibabacloud.com/help/en/model-studio/qwen4-35b-a3b.md",
+                "prompt": 0.057,
+                "cache_read": 0.003,
+                "completion": 0.339,
+                "cache_write_5m": 0.071,
+                "cache_write_1h": 0.113
+            },
+            {
+                "id": "global-Japan (Tokyo)",
+                "region": "Japan (Tokyo)",
+                "source": "https://www.alibabacloud.com/help/en/model-studio/qwen4-35b-a3b.md",
+                "prompt": 0.057,
+                "cache_read": 0.003,
+                "completion": 0.339,
+                "cache_write_5m": 0.071,
+                "cache_write_1h": 0.113
+            },
+            {
+                "id": "international",
+                "region": "International",
+                "source": "https://www.alibabacloud.com/help/en/model-studio/qwen4-35b-a3b.md",
+                "prompt": 0.06,
+                "cache_read": 0.003,
+                "completion": 0.36,
+                "cache_write_5m": 0.075,
+                "cache_write_1h": 0.12
+            }
+        ],
+        "effective_from": "2026-12-04"
+    },
+    "qwen3.7-plus": {
+        "status": "partial",
+        "auto_apply": false,
+        "currency": "USD",
+        "source": "https://www.alibabacloud.com/help/en/model-studio/qwen3-7-plus.md",
+        "checked_at": "2026-12-24",
+        "prompt": 0.4,
+        "completion": 1.6,
+        "region": "International",
+        "service_tier": "standard",
+        "limitations": [
+            "按 Model Studio 美元价计算，International 与 Global 部署范围分别计费，缺少适用地区或部署范围时不套用其他区域价格",
+            "输入按 256000 Token 分档，长档上限为 1000000 Token",
+            "International 的隐式与显式缓存读取短档为 0.08 / 0.04，长档为 0.24 / 0.12",
+            "Global 的隐式与显式缓存读取短档为 0.056 / 0.028，长档为 0.166 / 0.083，未区分读取方式时保留缺价"
+        ],
+        "request_scoped": true,
+        "coverage_gaps": [
+            {
+                "dimension": "tools",
+                "reason": "Additional billable operations were not fully reported for this request"
+            },
+            {
+                "dimension": "region",
+                "reason": "The observed deployment region is required to select the matching official USD table"
+            }
+        ],
+        "conditional_rates": [
+            {
+                "id": "International-256000",
+                "region": "International",
+                "min_input_tokens": 1,
+                "max_input_tokens": 256000,
+                "source": "https://www.alibabacloud.com/help/en/model-studio/qwen3-7-plus.md",
+                "prompt": 0.4,
+                "completion": 1.6,
+                "cache_write": 0.5,
+                "unpriced_buckets": ["cache_read"]
+            },
+            {
+                "id": "International-1000000",
+                "region": "International",
+                "min_input_tokens": 256001,
+                "max_input_tokens": 1000000,
+                "source": "https://www.alibabacloud.com/help/en/model-studio/qwen3-7-plus.md",
+                "prompt": 1.2,
+                "completion": 4.8,
+                "cache_write": 1.5,
+                "unpriced_buckets": ["cache_read"]
+            },
+            {
+                "id": "Global-256000",
+                "region": "Global",
+                "min_input_tokens": 1,
+                "max_input_tokens": 256000,
+                "source": "https://www.alibabacloud.com/help/en/model-studio/qwen3-7-plus.md",
+                "prompt": 0.276,
+                "completion": 1.101,
+                "cache_write": 0.344,
+                "unpriced_buckets": ["cache_read"]
+            },
+            {
+                "id": "Global-1000000",
+                "region": "Global",
+                "min_input_tokens": 256001,
+                "max_input_tokens": 1000000,
+                "source": "https://www.alibabacloud.com/help/en/model-studio/qwen3-7-plus.md",
+                "prompt": 0.826,
+                "completion": 3.301,
+                "cache_write": 1.032,
+                "unpriced_buckets": ["cache_read"]
+            },
+            {
+                "id": "China (Beijing)-256000",
+                "region": "China (Beijing)",
+                "min_input_tokens": 1,
+                "max_input_tokens": 256000,
+                "source": "https://www.alibabacloud.com/help/en/model-studio/qwen3-7-plus.md",
+                "prompt": 0.276,
+                "completion": 1.101,
+                "cache_write": 0.344,
+                "unpriced_buckets": ["cache_read"]
+            },
+            {
+                "id": "China (Beijing)-1000000",
+                "region": "China (Beijing)",
+                "min_input_tokens": 256001,
+                "max_input_tokens": 1000000,
+                "source": "https://www.alibabacloud.com/help/en/model-studio/qwen3-7-plus.md",
+                "prompt": 0.826,
+                "completion": 3.301,
+                "cache_write": 1.032,
+                "unpriced_buckets": ["cache_read"]
+            },
+            {
+                "id": "out-of-range",
+                "min_input_tokens": 1000001,
+                "source": "https://www.alibabacloud.com/help/en/model-studio/qwen3-7-plus.md",
+                "unpriced_buckets": [
+                    "prompt",
+                    "completion",
+                    "cache_read",
+                    "cache_write",
+                    "cache_write_5m",
+                    "cache_write_1h",
+                    "cache_write_30m",
+                    "cache_write_12h"
+                ]
+            }
+        ],
+        "cache_write": 0.5
     }
 }

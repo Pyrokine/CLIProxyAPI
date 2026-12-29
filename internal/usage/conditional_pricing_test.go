@@ -102,6 +102,34 @@ func TestGPT63AstraPublishedAPIPrices(t *testing.T) {
 	}
 }
 
+func TestReferencePricesIncludeCachedInputAndPublishedWriteTTLs(t *testing.T) {
+	pricing := defaultConditionalSnapshot()
+	for _, test := range []struct {
+		model, date, speed string
+		input, micro       int64
+	}{
+		{"gpt-5.6-sol", "2026-11-30", "standard", 165000, 775000},
+		{"gpt-5.6-sol", "2026-11-30", "fast", 165001, 3080016},
+		{"gpt-5.6-sol", "2026-12-01", "standard", 165000, 973750},
+		{"gpt-5.6-sol", "2026-12-01", "fast", 165001, 3865020},
+		{"gpt-5.6-sol", "2026-12-01", "flex", 165001, 966255},
+		{"gpt-5.6-sol", "2026-12-01", "batch", 165000, 486875},
+		{"gpt-6-cyber", "2026-12-24", "standard", 165001, 7700040},
+		{"gpt-6.2-cyber", "2026-12-24", "standard", 165001, 15000080},
+	} {
+		detail := conditionalPricingDetail(test.model, "openai", test.input, 100000, 0, 0, 3000, 4000, 1000)
+		at, err := time.Parse(time.DateOnly, test.date)
+		if err != nil {
+			t.Fatal(err)
+		}
+		detail.Timestamp, detail.ResponseSpeed = at, test.speed
+		cost, _, err := buildPricingReceipt(&detail, pricing, at)
+		if err != nil || cost.Status != costStatusComplete || cost.Micro != test.micro {
+			t.Errorf("%s %s %s: %+v, %v; want %d", test.model, test.date, test.speed, cost, err, test.micro)
+		}
+	}
+}
+
 func TestConditionalFourCacheTTLsAndUnknownRetention(t *testing.T) {
 	pricing := defaultConditionalSnapshot()
 	detail := conditionalPricingDetail("gpt-6.2-sol", "openai", 3000, 2000, 0, 0, 3000, 4000, 1000)
@@ -671,6 +699,38 @@ func TestConditionalPublishedGoogleModesRegionsAndCalendar(t *testing.T) {
 			"response", 200000, 100000, 1000, 1544400, costStatusComplete,
 		},
 		{
+			"Neon exact model on compatible route", "gemini-4-neon", "claude", "standard", "2026-12-24T00:00:00Z",
+			"global", "response", 1000, 1000, 1000, 18150, costStatusComplete,
+		},
+		{
+			"Neon Priority", "gemini-4-neon", "gemini", "fast", "2026-12-24T00:00:00Z", "global",
+			"response", 1000, 1000, 1000, 32670, costStatusComplete,
+		},
+		{
+			"Neon regional Batch", "gemini-4-neon", "vertex", "batch", "2026-12-24T00:00:00Z", "eu",
+			"endpoint.locations", 1000, 2000, 1000, 10065, costStatusComplete,
+		},
+		{
+			"Helium Flex", "gemini-helium", "gemini-interactions", "flex", "2026-12-24T00:00:00Z", "global",
+			"response", 1000, 2000, 1000, 4575, costStatusComplete,
+		},
+		{
+			"Ultra has separate quota", "gemini-helium", "google-ultra", "standard", "2026-12-24T00:00:00Z",
+			"global", "response", 1000, 1000, 1000, 0, CostStatusUnpriced,
+		},
+		{
+			"Pro redirected long input", "gemini-2.5-pro", "gemini", "standard", "2026-12-01T00:00:00Z", "global",
+			"response", 200000, 1000, 1000, 153825, costStatusComplete,
+		},
+		{
+			"Pro redirect paid rate", "gemini-2.5-pro", "gemini-interactions", "batch", "2027-01-01T00:00:00Z",
+			"global", "response", 1000, 1000, 1000, 4575, costStatusComplete,
+		},
+		{
+			"Pro redirect not for Vertex", "gemini-2.5-pro", "vertex", "standard", "2026-12-24T00:00:00Z", "global",
+			"endpoint.locations", 1000, 1000, 1000, 0, CostStatusUnpriced,
+		},
+		{
 			"Developer 2.5 short Batch", "gemini-2.5-pro", "gemini", "batch", "2026-11-20T12:00:00Z", "global",
 			"response", 100000, 100000, 1000, 80000, costStatusComplete,
 		},
@@ -787,6 +847,36 @@ func TestConditionalVertexCacheWriteFutureBoundary(t *testing.T) {
 		cost, _, err := buildPricingReceipt(&detail, defaultConditionalSnapshot(), detail.Timestamp)
 		if err != nil || cost.Micro != test.micro || cost.Status != test.status {
 			t.Fatalf("Vertex write %s=%+v/%v", test.at, cost, err)
+		}
+	}
+}
+
+func TestCurrentGoogleModalityRates(t *testing.T) {
+	pricing := defaultConditionalSnapshot()
+	for _, tc := range []struct {
+		model, date, provider, speed, input, output string
+		micro                                       int64
+	}{
+		{"gemini-2.5-flash", "2026-11-30", "gemini", "standard", "audio", "text", 3500},
+		{"gemini-2.5-flash", "2026-12-01", "gemini", "standard", "audio", "text", 2800},
+		{"gemini-2.5-flash", "2026-12-24", "gemini-interactions", "batch", "audio", "text", 1400},
+		{"gemini-nano-banana-3", "2026-12-24", "gemini", "standard", "text", "image", 31500},
+		{"gemini-nano-banana-3", "2026-12-24", "gemini", "batch", "video", "text", 4500},
+		{"gemini-nano-banana-3", "2026-12-24", "vertex", "fast", "image", "image", 56700},
+	} {
+		at, err := time.Parse(time.DateOnly, tc.date)
+		if err != nil {
+			t.Fatal(err)
+		}
+		detail := conditionalPricingDetail(tc.model, tc.provider, 1000, 0, 0, 0, 0, 0, 1000)
+		detail.Timestamp, detail.ResponseSpeed = at, tc.speed
+		detail.BillingMetadata.Modalities = []coreusage.ModalityTokenUsage{
+			{Category: "uncached_input", Modality: tc.input, Tokens: 1000},
+			{Category: "output", Modality: tc.output, Tokens: 1000},
+		}
+		cost, _, err := buildPricingReceipt(&detail, pricing, at)
+		if err != nil || cost.Status != costStatusComplete || cost.Micro != tc.micro {
+			t.Errorf("%s/%s %s: %+v, %v; want %d", tc.model, tc.speed, tc.date, cost, err, tc.micro)
 		}
 	}
 }

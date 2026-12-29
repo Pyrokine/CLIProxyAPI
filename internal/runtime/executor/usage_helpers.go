@@ -234,10 +234,12 @@ func (r *usageReporter) observeResponseURL(raw, source, missingStatus string) {
 					}
 				}
 			}
-			if r.provider == "xai" && host == "us.api.x.ai" {
+			switch {
+			case host == "api-us.minimax.io",
+				r.provider == "xai" && (host == "us.api.x.ai" || host == "us.api.grok.com"):
 				region, origin = "us", "endpoint.host"
-			}
-			if r.provider == "xai" && host == "api.x.ai" {
+			case host == "api.minimax.io",
+				r.provider == "xai" && (host == "api.x.ai" || host == "api.grok.com"):
 				region, origin = "global", "endpoint.host"
 			}
 			if region != "" {
@@ -1521,13 +1523,7 @@ func (b *streamUsageBuffer) observeGeminiStream(line []byte) {
 			b.geminiModalities[index] = nil
 		}
 	}
-	next.BillingMetadata = parseGeminiBillingMetadata(
-		node, &b.geminiModalities, next.CacheReadReported && next.CacheReadTokens == 0,
-	)
-	if next.BillingMetadata.ContextInputTokens == nil && b.detail.BillingMetadata != nil &&
-		b.detail.BillingMetadata.ContextInputTokens != nil {
-		next.BillingMetadata.ContextInputTokens = new(*b.detail.BillingMetadata.ContextInputTokens)
-	}
+	next.BillingMetadata = parseGeminiBillingMetadata(node, &b.geminiModalities, &next)
 	b.geminiPromptTokens, b.geminiToolUseTokens = promptTokens, toolUseTokens
 	b.observe(next, true, false)
 }
@@ -1762,6 +1758,7 @@ func (b *PluginExecutorStreamUsage) observeInteractions(line []byte) {
 	if !node.Exists() {
 		return
 	}
+	node = translatorcommon.NormalizeGeminiUsage(node)
 
 	previous := b.openAI.detail
 	next := previous
@@ -1844,31 +1841,20 @@ func (b *PluginExecutorStreamUsage) observeInteractions(line []byte) {
 		next.TokenBreakdown = usage.NewUnclassifiedTokenBreakdown(0)
 		next.TokenBreakdown.Quality = usage.TokenAccountingQualityInconsistent
 	}
-	if previous.BillingMetadata != nil || firstExistingUsageNode(
-		node, "promptTokenCount", "candidatesTokenCount",
-	).Exists() {
-		for index, field := range []struct {
-			path    string
-			changed bool
-		}{
-			{"promptTokensDetails", promptTokens != b.interactionsPromptTokens},
-			{"cacheTokensDetails", next.CacheReadTokens != previous.CacheReadTokens},
-			{"candidatesTokensDetails", next.OutputTokens != previous.OutputTokens},
-			{"toolUsePromptTokensDetails", toolUseTokens != b.interactionsToolUseTokens},
-		} {
-			if field.changed && !node.Get(field.path).IsArray() {
-				b.openAI.geminiModalities[index] = nil
-			}
-		}
-		next.BillingMetadata = parseGeminiBillingMetadata(
-			node, &b.openAI.geminiModalities, next.CacheReadReported && next.CacheReadTokens == 0,
-		)
-		if prompt.Exists() {
-			next.BillingMetadata.ContextInputTokens = new(promptTokens)
-		} else if previous.BillingMetadata != nil {
-			next.BillingMetadata.ContextInputTokens = previous.BillingMetadata.ContextInputTokens
+	for index, field := range []struct {
+		path    string
+		changed bool
+	}{
+		{"promptTokensDetails", promptTokens != b.interactionsPromptTokens},
+		{"cacheTokensDetails", next.CacheReadTokens != previous.CacheReadTokens},
+		{"candidatesTokensDetails", next.OutputTokens != previous.OutputTokens},
+		{"toolUsePromptTokensDetails", toolUseTokens != b.interactionsToolUseTokens},
+	} {
+		if field.changed && !node.Get(field.path).IsArray() {
+			b.openAI.geminiModalities[index] = nil
 		}
 	}
+	next.BillingMetadata = parseGeminiBillingMetadata(node, &b.openAI.geminiModalities, &next)
 	b.interactionsPromptTokens, b.interactionsToolUseTokens = promptTokens, toolUseTokens
 	b.openAI.cacheWriteUsage = writes
 	b.openAI.observe(next, true, false)
@@ -2241,12 +2227,15 @@ func parseClaudeStreamUsage(line []byte) (usage.Detail, bool) {
 func parseGeminiBillingMetadata(
 	node gjson.Result,
 	groups *[4]map[string]int64,
-	cacheReadKnownZero bool,
+	detail *usage.Detail,
 ) *usage.BillingMetadata {
+	cacheReadKnownZero := detail.CacheReadReported && detail.CacheReadTokens == 0
 	metadata := &usage.BillingMetadata{SchemaVersion: 1}
-	if prompt := firstExistingUsageNode(node, "promptTokenCount"); prompt.Exists() {
-		value := prompt.Int()
-		metadata.ContextInputTokens = &value
+	prompt := firstExistingUsageNode(node, "promptTokenCount", "input_tokens", "prompt_tokens", "total_input_tokens")
+	if prompt.Exists() {
+		metadata.ContextInputTokens = new(prompt.Int())
+	} else if previous := detail.BillingMetadata; previous != nil && previous.ContextInputTokens != nil {
+		metadata.ContextInputTokens = new(*previous.ContextInputTokens)
 	}
 	if groups == nil {
 		groups = &[4]map[string]int64{}
@@ -2302,6 +2291,14 @@ func parseGeminiBillingMetadata(
 			)
 		}
 	}
+	// Gemini 单独报告思考 Token，按文本输出价计费，不计入候选内容的模态数量
+	if detail.ReasoningTokens > 0 {
+		metadata.Modalities = append(
+			metadata.Modalities, usage.ModalityTokenUsage{
+				Category: "reasoning", Modality: "text", Tokens: detail.ReasoningTokens,
+			},
+		)
+	}
 	return metadata
 }
 
@@ -2318,12 +2315,8 @@ func parseGeminiFamilyUsageDetail(node gjson.Result) usage.Detail {
 		CacheReadTokens:    cachedTokens,
 		CacheReadReported:  cached.Exists(),
 		CacheWriteReported: new(false),
-		BillingMetadata:    parseGeminiBillingMetadata(node, nil, cached.Exists() && cachedTokens == 0),
 	}
-	if prompt := firstExistingUsageNode(node, "promptTokenCount"); prompt.Exists() {
-		value := prompt.Int()
-		detail.BillingMetadata.ContextInputTokens = &value
-	}
+	detail.BillingMetadata = parseGeminiBillingMetadata(node, nil, &detail)
 	toolUseTokens := node.Get("toolUsePromptTokenCount")
 	inputTokens, ok := usage.AddNonNegativeInt64(detail.InputTokens, toolUseTokens.Int())
 	if !ok || (toolUseTokens.Exists() && !validUsageTokenNode(toolUseTokens)) {
@@ -2436,6 +2429,7 @@ func parseInteractionsUsageDetail(node gjson.Result) usage.Detail {
 		}
 		detail.TotalTokens = total
 	}
+	detail.BillingMetadata = parseGeminiBillingMetadata(node, nil, &detail)
 	return detail
 }
 

@@ -1403,6 +1403,7 @@ func TestRequestObservationsBillingRawQuantities(t *testing.T) {
 		{Category: "cache_read", Modality: "text", Tokens: 2}, {Category: "output", Modality: "text", Tokens: 2},
 		{Category: "uncached_input", Modality: "image", Tokens: 6},
 		{Category: "cache_read", Modality: "image", Tokens: 1},
+		{Category: "reasoning", Modality: "text", Tokens: 1},
 	}
 	if !reflect.DeepEqual(gemini.BillingMetadata.Modalities, want) {
 		t.Fatalf("Gemini modality groups=%+v", gemini.BillingMetadata.Modalities)
@@ -1768,6 +1769,10 @@ func TestRequestObservationsGeminiModalityStreamMerge(t *testing.T) {
 func TestRequestObservationsBillingRegionsRequireOfficialEndpoint(t *testing.T) {
 	for _, test := range []struct{ provider, endpoint, region string }{
 		{"xai", "https://api.x.ai/v1/responses", "global"}, {"xai", "https://us.api.x.ai/v1/responses", "us"},
+		{"xai", "https://api.grok.com/v1/responses", "global"}, {"xai", "https://us.api.grok.com/v1/responses", "us"},
+		{"openai-compatibility", "https://api-us.minimax.io/v1/chat/completions", "us"},
+		{"claude", "https://api.minimax.io/anthropic/v1/messages", "global"},
+		{"openai-compatibility", "https://api-us.minimax.io.example.test/v1/chat/completions", ""},
 		{"xai", "https://proxy.example.test/us/responses", ""}, {
 			"vertex",
 			"https://us-central1-aiplatform.googleapis.com/v1/projects/example/locations/us-central1/publishers/" +

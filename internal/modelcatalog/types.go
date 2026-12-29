@@ -130,10 +130,8 @@ type Price struct {
 	ConditionalRates     []ConditionalRate `json:"conditional_rates,omitempty"`
 	ModalityRates        []ModalityRate    `json:"modality_rates,omitempty"`
 	ChargeRates          []ChargeRate      `json:"charge_rates,omitempty"`
-	RequestScoped        bool              `json:"request_scoped,omitempty"`
 	CoverageGaps         []CoverageGap     `json:"coverage_gaps,omitempty"`
 	Status               PriceStatus       `json:"status,omitempty"`
-	AutoApply            bool              `json:"auto_apply,omitempty"`
 	Currency             string            `json:"currency,omitempty"`
 	Source               string            `json:"source,omitempty"`
 	CheckedAt            string            `json:"checked_at,omitempty"`
@@ -143,6 +141,8 @@ type Price struct {
 	ServiceTier          string            `json:"service_tier,omitempty"`
 	UnpricedReason       string            `json:"unpriced_reason,omitempty"`
 	Limitations          []string          `json:"limitations,omitempty"`
+	RequestScoped        bool              `json:"request_scoped,omitempty"`
+	AutoApply            bool              `json:"auto_apply,omitempty"`
 	promptPresent        bool
 	completionPresent    bool
 	cachePresent         bool
