@@ -104,14 +104,7 @@ func (m *dashboardModel) update(msg tea.Msg) (dashboardModel, tea.Cmd) {
 func (m *dashboardModel) setSize(w, h int) {
 	m.width = w
 	m.height = h
-	if !m.ready {
-		m.viewport = viewport.New(viewport.WithWidth(w), viewport.WithHeight(h))
-		m.viewport.SetContent(m.content)
-		m.ready = true
-	} else {
-		m.viewport.SetWidth(w)
-		m.viewport.SetHeight(h)
-	}
+	resizeTabViewport(&m.viewport, &m.ready, w, h, func() string { return m.content })
 }
 
 func (m *dashboardModel) view() string {

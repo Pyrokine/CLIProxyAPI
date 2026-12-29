@@ -173,14 +173,7 @@ func (m *logsTabModel) update(msg tea.Msg) (logsTabModel, tea.Cmd) {
 func (m *logsTabModel) setSize(w, h int) {
 	m.width = w
 	m.height = h
-	if !m.ready {
-		m.viewport = viewport.New(viewport.WithWidth(w), viewport.WithHeight(h))
-		m.viewport.SetContent(m.renderLogs())
-		m.ready = true
-	} else {
-		m.viewport.SetWidth(w)
-		m.viewport.SetHeight(h)
-	}
+	resizeTabViewport(&m.viewport, &m.ready, w, h, m.renderLogs)
 }
 
 func (m *logsTabModel) view() string {

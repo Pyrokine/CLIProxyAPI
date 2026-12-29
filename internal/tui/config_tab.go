@@ -222,17 +222,21 @@ func configFieldEditValue(f configField) string {
 	return f.value
 }
 
+func resizeTabViewport(view *viewport.Model, ready *bool, w, h int, render func() string) {
+	if !*ready {
+		*view = viewport.New(viewport.WithWidth(w), viewport.WithHeight(h))
+		view.SetContent(render())
+		*ready = true
+		return
+	}
+	view.SetWidth(w)
+	view.SetHeight(h)
+}
+
 func (m *configTabModel) setSize(w, h int) {
 	m.width = w
 	m.height = h
-	if !m.ready {
-		m.viewport = viewport.New(viewport.WithWidth(w), viewport.WithHeight(h))
-		m.viewport.SetContent(m.renderContent())
-		m.ready = true
-	} else {
-		m.viewport.SetWidth(w)
-		m.viewport.SetHeight(h)
-	}
+	resizeTabViewport(&m.viewport, &m.ready, w, h, m.renderContent)
 }
 
 func (m *configTabModel) ensureCursorVisible() {

@@ -75,14 +75,7 @@ func (m *usageTabModel) update(msg tea.Msg) (usageTabModel, tea.Cmd) {
 func (m *usageTabModel) setSize(w, h int) {
 	m.width = w
 	m.height = h
-	if !m.ready {
-		m.viewport = viewport.New(viewport.WithWidth(w), viewport.WithHeight(h))
-		m.viewport.SetContent(m.renderContent())
-		m.ready = true
-	} else {
-		m.viewport.SetWidth(w)
-		m.viewport.SetHeight(h)
-	}
+	resizeTabViewport(&m.viewport, &m.ready, w, h, m.renderContent)
 }
 
 func (m *usageTabModel) view() string {

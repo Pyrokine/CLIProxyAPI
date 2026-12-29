@@ -600,14 +600,7 @@ func (m *oauthTabModel) setSize(w, h int) {
 	m.width = w
 	m.height = h
 	m.callbackInput.SetWidth(w - 16)
-	if !m.ready {
-		m.viewport = viewport.New(viewport.WithWidth(w), viewport.WithHeight(h))
-		m.viewport.SetContent(m.renderContent())
-		m.ready = true
-	} else {
-		m.viewport.SetWidth(w)
-		m.viewport.SetHeight(h)
-	}
+	resizeTabViewport(&m.viewport, &m.ready, w, h, m.renderContent)
 }
 
 func (m *oauthTabModel) view() string {
@@ -679,9 +672,7 @@ func (m *oauthTabModel) renderContent() string {
 	return sb.String()
 }
 
-func (m *oauthTabModel) renderRemoteMode() string {
-	var sb strings.Builder
-
+func (m *oauthTabModel) writeAuthURL(sb *strings.Builder) {
 	providerStyle := lipgloss.NewStyle().Bold(true).Foreground(colorHighlight)
 	sb.WriteString(providerStyle.Render(fmt.Sprintf("  ✦ %s OAuth", m.providerName)))
 	sb.WriteString("\n\n")
@@ -697,6 +688,11 @@ func (m *oauthTabModel) renderRemoteMode() string {
 	for _, line := range wrappedURL {
 		sb.WriteString("  " + urlStyle.Render(line) + "\n")
 	}
+}
+
+func (m *oauthTabModel) renderRemoteMode() string {
+	var sb strings.Builder
+	m.writeAuthURL(&sb)
 	sb.WriteString("\n")
 
 	sb.WriteString(helpStyle.Render(t("oauth_remote_hint")))
@@ -723,19 +719,7 @@ func (m *oauthTabModel) renderRemoteMode() string {
 func (m *oauthTabModel) renderDeviceMode() string {
 	var sb strings.Builder
 
-	providerStyle := lipgloss.NewStyle().Bold(true).Foreground(colorHighlight)
-	sb.WriteString(providerStyle.Render(fmt.Sprintf("  ✦ %s OAuth", m.providerName)))
-	sb.WriteString("\n\n")
-
-	sb.WriteString(lipgloss.NewStyle().Bold(true).Foreground(colorInfo).Render(t("oauth_auth_url")))
-	sb.WriteString("\n")
-
-	urlStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("252"))
-	maxURLWidth := max(m.width-6, 40)
-	for _, line := range wrapText(m.authURL, maxURLWidth) {
-		sb.WriteString("  " + urlStyle.Render(line) + "\n")
-	}
-	sb.WriteString("\n")
+	m.writeAuthURL(&sb)
 
 	if strings.TrimSpace(m.userCode) != "" {
 		sb.WriteString(lipgloss.NewStyle().Bold(true).Foreground(colorInfo).Render(t("oauth_user_code")))
