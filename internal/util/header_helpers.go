@@ -3,6 +3,7 @@ package util
 import (
 	"context"
 	"net/http"
+	"net/url"
 	"regexp"
 	"strings"
 
@@ -16,6 +17,21 @@ var cpaSessionHeaderVariable = regexp.MustCompile(`(?i)\$CPA-SESSION-ID`)
 var SessionIDResolver func(context.Context, http.Header) string
 
 var credentialHeaderNames = [...]string{"Authorization", "X-Api-Key", "X-Goog-Api-Key"}
+
+// CheckWebSocketOrigin 校验中继和 Responses 升级请求的来源
+func CheckWebSocketOrigin(r *http.Request) bool {
+	origin := r.Header.Get("Origin")
+	if origin == "" {
+		return true // non-browser clients don't send Origin
+	}
+	u, err := url.Parse(origin)
+	if err != nil {
+		return false
+	}
+	host := u.Hostname()
+	return host == "localhost" || host == "127.0.0.1" || host == "::1" || host == r.Host ||
+		host+":"+u.Port() == r.Host
+}
 
 // HeaderValueCaseInsensitive returns the first non-empty trimmed value, preferring the canonical key.
 func HeaderValueCaseInsensitive(headers http.Header, name string) string {

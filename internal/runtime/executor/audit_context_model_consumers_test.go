@@ -123,6 +123,14 @@ func TestAuditContext1MFinalModelReachesEveryJSONConsumer(t *testing.T) {
 									header := make(http.Header)
 									if operation == "count" {
 										wire = `{"input_tokens":3}`
+									} else if tc.provider == "kimi" && tc.wire == "responses" &&
+										operation == "execute" {
+										if gjson.GetBytes(body, "stream").Bool() {
+											t.Fatal("Kimi 非流式请求启用了流式输出")
+										}
+										wire = `{"id":"synthetic","status":"completed","model":"` +
+											final + `","output":[]}`
+										header.Set("Content-Type", "application/json")
 									} else if tc.wire == "responses" {
 										wire = "data: {\"type\":\"response.completed\",\"response\":{\"id\":" +
 											"\"synthetic\",\"status\":\"completed\",\"model\":" +

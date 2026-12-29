@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	sdktranslator "github.com/Pyrokine/CLIProxyAPI/v6/sdk/translator"
 	"github.com/tidwall/gjson"
 )
 
@@ -28,6 +29,81 @@ func parseClaudeResponsesSSEEvent(t *testing.T, chunk []byte) (string, gjson.Res
 	}
 
 	return event, gjson.Parse(data)
+}
+
+func TestClaudeResponsesRefusalRetainsCompletedCustomTool(t *testing.T) {
+	request := []byte(`{"tools":[{"type":"custom","name":"apply_patch"}]}`)
+	body := []byte(`{"type":"message","id":"r","content":[{"type":"tool_use","id":"call","name":"apply_patch",` +
+		`"input":{"input":"already generated"}}],"stop_reason":"refusal","stop_details":{"category":"policy"}}`)
+	var state any
+	out := sdktranslator.TranslateNonStream(
+		t.Context(), sdktranslator.FormatClaude, sdktranslator.FormatOpenAIResponse,
+		"test", request, nil, body, &state,
+	)
+	result := gjson.ParseBytes(out)
+	if err := sdktranslator.ResponseTranslationError(&state); err != nil || result.Get("status").Str != "incomplete" ||
+		result.Get("error.code").Str != "policy" || result.Get("output.0.type").Str != "custom_tool_call" ||
+		result.Get("output.0.input").Str != "already generated" {
+		t.Fatalf("refusal lost the preceding custom call: %s (%v)", out, err)
+	}
+}
+
+func TestClaudeResponsesRefusalDetails(t *testing.T) {
+	for _, tc := range []struct{ details, code, explanation string }{
+		{`{"category":" policy ","explanation":" Request declined ","notes":"private"}`, "policy", "Request declined"},
+		{`{"category":"blocked"}`, "blocked", "Claude refused the request."},
+		{`{"explanation":"Declined"}`, "refusal", "Declined"},
+		{`{"category":123,"explanation":false}`, "", ""},
+		{`null`, "", ""},
+	} {
+		stop := `"stop_reason":"refusal","stop_details":` + tc.details
+		usage := `"usage":{"input_tokens":4,"output_tokens":2}`
+		native := `{"type":"message","id":"r","content":[{"type":"text","text":"partial"}],` + stop + `,` + usage + `}`
+		check := func(body gjson.Result) {
+			t.Helper()
+			if body.Get("status").Str != "incomplete" ||
+				body.Get("incomplete_details.reason").Str != "content_filter" ||
+				body.Get("output.0.content.0.text").Str != "partial" || body.Get("usage.total_tokens").Int() != 6 ||
+				body.Get("error.code").Str != tc.code ||
+				body.Get("error.message").Str != tc.explanation ||
+				(tc.code == "" && body.Get("error").Raw != "null") ||
+				strings.Contains(body.Raw, "private") {
+				t.Fatalf("incorrect refusal for %s: %s", tc.details, body.Raw)
+			}
+		}
+		check(
+			gjson.ParseBytes(
+				convertClaudeResponseToOpenAIResponsesNonStream(t.Context(), "fixture", nil, nil, []byte(native), nil),
+			),
+		)
+		var state any
+		var terminals int
+		for _, chunk := range []string{
+			`{"type":"message_start","message":{"id":"r"}}`,
+			`{"type":"content_block_start","index":0,"content_block":{"type":"text"}}`,
+			`{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"partial"}}`,
+			`{"type":"content_block_stop","index":0}`,
+			`{"type":"message_delta","delta":{` + stop + `},` + usage + `}`,
+			`{"type":"message_stop"}`, `{"type":"message_stop"}`,
+		} {
+			for _, frame := range convertClaudeResponseToOpenAIResponses(
+				t.Context(), "fixture",
+				nil, nil, []byte("data: "+chunk), &state,
+			) {
+				kind, data := parseClaudeResponsesSSEEvent(t, frame)
+				switch kind {
+				case "response.incomplete":
+					terminals++
+					check(data.Get("response"))
+				case "response.completed", "response.failed":
+					t.Fatalf("unexpected terminal: %s", frame)
+				}
+			}
+		}
+		if terminals != 1 {
+			t.Fatalf("received %d refusal terminals for %s", terminals, tc.details)
+		}
+	}
 }
 
 func TestClaudeResponsesFallbackEvidence(t *testing.T) {

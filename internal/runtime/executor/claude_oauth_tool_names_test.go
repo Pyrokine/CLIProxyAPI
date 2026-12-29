@@ -476,7 +476,7 @@ func TestConsumeClaudeStreamReportsUnsafeMangledAlias(t *testing.T) {
 		false,
 		reverseMap,
 		false,
-		http.StatusOK,
+		http.StatusOK, false,
 		func(line []byte) ([][]byte, error) { return [][]byte{line}, nil },
 		nil,
 	)

@@ -11,7 +11,6 @@ import (
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/util"
 	cliproxyauth "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/executor"
-	"github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/usage"
 	"github.com/Pyrokine/CLIProxyAPI/v6/sdk/translator"
 )
 
@@ -22,15 +21,13 @@ func TestKimiUpstreamEventOnlyTerminalAcrossResponseFormats(t *testing.T) {
 		} {
 			t.Run(
 				kind+"/"+format.String(), func(t *testing.T) {
-					plugin := &captureUsagePlugin{records: make(chan usage.Record, 2)}
-					registerTestUsagePlugin(t, plugin)
 					terminal := fmt.Sprintf(
 						`data: {"response": {"id":"resp_fixture",`+"\n"+
 							`data: "status":"completed","output":[],`+
 							`"usage":{"input_tokens":5,"output_tokens":7,"total_tokens":12}}}`+"\nevent: %s",
 						kind,
 					)
-					ctx := usage.WithRequestedModelAlias(t.Context(), t.Name())
+					ctx, usageRecord := kimiUsageContext(t, t.Name())
 					ctx = util.WithRoundTripper(
 						ctx, kimiTokenRoundTripper(
 							func(req *http.Request) (*http.Response, error) {
@@ -60,7 +57,7 @@ func TestKimiUpstreamEventOnlyTerminalAcrossResponseFormats(t *testing.T) {
 					if output.Len() == 0 {
 						t.Fatal("translated terminal not delivered")
 					}
-					record := waitForKimiUsageRecord(t, plugin.records, t.Name())
+					record := usageRecord()
 					if record.Failed || !record.Completed ||
 						record.Detail.InputTokens != 5 || record.Detail.OutputTokens != 7 {
 						t.Fatalf("usage=%+v", record)

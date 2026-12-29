@@ -111,28 +111,7 @@ func TestDecodeResponseBodyStackedRepeatedHeaders(t *testing.T) {
 	header.Add("Content-Encoding", "gzip")
 	header.Add("Content-Encoding", "br")
 
-	decoded, errDecode := decodeResponseBody(
-		io.NopCloser(bytes.NewReader(compressed)),
-		claudeResponseContentEncoding(header),
-	)
-	if errDecode != nil {
-		t.Fatal(errDecode)
-	}
-	t.Cleanup(
-		func() {
-			if errClose := decoded.Close(); errClose != nil {
-				t.Errorf("close decoded response: %v", errClose)
-			}
-		},
-	)
-
-	got, errRead := io.ReadAll(decoded)
-	if errRead != nil {
-		t.Fatal(errRead)
-	}
-	if !bytes.Equal(got, payload) {
-		t.Fatalf("decoded body = %q, want %q", got, payload)
-	}
+	assertClaudeResponseDecode(t, compressed, claudeResponseContentEncoding(header), payload)
 }
 
 func TestDecodeResponseBodyDeflateVariants(t *testing.T) {
@@ -148,28 +127,7 @@ func TestDecodeResponseBodyDeflateVariants(t *testing.T) {
 	for _, test := range tests {
 		t.Run(
 			test.name, func(t *testing.T) {
-				decoded, errDecode := decodeResponseBody(
-					io.NopCloser(bytes.NewReader(test.compressed)),
-					"deflate",
-				)
-				if errDecode != nil {
-					t.Fatal(errDecode)
-				}
-				t.Cleanup(
-					func() {
-						if errClose := decoded.Close(); errClose != nil {
-							t.Errorf("close decoded response: %v", errClose)
-						}
-					},
-				)
-
-				got, errRead := io.ReadAll(decoded)
-				if errRead != nil {
-					t.Fatal(errRead)
-				}
-				if !bytes.Equal(got, payload) {
-					t.Fatalf("decoded body = %q, want %q", got, payload)
-				}
+				assertClaudeResponseDecode(t, test.compressed, "deflate", payload)
 			},
 		)
 	}
@@ -279,4 +237,27 @@ func encodeClaudeTestRawDeflate(t *testing.T, payload []byte) []byte {
 		t.Fatal(errClose)
 	}
 	return output.Bytes()
+}
+
+func assertClaudeResponseDecode(t *testing.T, compressed []byte, encoding string, payload []byte) {
+	t.Helper()
+	decoded, errDecode := decodeResponseBody(io.NopCloser(bytes.NewReader(compressed)), encoding)
+	if errDecode != nil {
+		t.Fatal(errDecode)
+	}
+	t.Cleanup(
+		func() {
+			if errClose := decoded.Close(); errClose != nil {
+				t.Errorf("close decoded response: %v", errClose)
+			}
+		},
+	)
+
+	got, errRead := io.ReadAll(decoded)
+	if errRead != nil {
+		t.Fatal(errRead)
+	}
+	if !bytes.Equal(got, payload) {
+		t.Fatalf("decoded body = %q, want %q", got, payload)
+	}
 }

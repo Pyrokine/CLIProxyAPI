@@ -707,11 +707,7 @@ func (e *KimiExecutor) executeResponses(
 	appendAPIResponseChunk(ctx, e.cfg, data)
 	observeResponseTokenEvent(ctx, data)
 	reporter.observeResponseModel(data)
-	detail := parseOpenAIUsage(data)
-	if nativeDetail, ok := parseCodexUsage(data); ok {
-		detail = nativeDetail
-	}
-
+	detail := ParsePluginExecutorResponseUsage(sdktranslator.FormatOpenAIResponse.String(), data)
 	if compaction != nil && compaction.summary {
 		out, errSummary := buildKimiCompactionResponse(compaction, data, baseModel)
 		if err = ctx.Err(); err != nil {
@@ -738,6 +734,20 @@ func (e *KimiExecutor) executeResponses(
 		return cliproxyexecutor.Response{Payload: out, Headers: headers}, nil
 	}
 
+	root := gjson.ParseBytes(data)
+	if !root.IsObject() || !gjson.ValidBytes(data) {
+		err = openAICompatResponseFailure(
+			statusErr{code: http.StatusBadGateway, msg: "invalid Kimi Responses payload"},
+			cliproxyexecutor.ExecutionOutcomeUnknown,
+		)
+	} else if openAICompatErrorEvent(root.Get("type").Str) || openAICompatHasResponseError(root) {
+		err = kimiResponsesFailure(root, data, httpResp.Header)
+	}
+	if err != nil {
+		recordAPIResponseError(ctx, e.cfg, err)
+		reporter.publishFailureWithDetail(ctx, detail, err)
+		return resp, err
+	}
 	out := data
 	if responseFormat == sdktranslator.FormatOpenAIResponse {
 		out = helps.EnsureResponsesUsageDetails(out)
@@ -767,6 +777,13 @@ func (e *KimiExecutor) executeResponses(
 	reporter.publish(ctx, detail)
 	resp = cliproxyexecutor.Response{Payload: out, Headers: httpResp.Header.Clone()}
 	return resp, nil
+}
+
+func kimiResponsesFailure(root gjson.Result, body []byte, headers http.Header) error {
+	cause := openAICompatStatusError(openAICompatEnvelopeStatus(root), body, headers)
+	// The request was accepted. Even model_not_found in its result must not trigger another dispatch.
+	cause.requestScoped = true
+	return openAICompatResponseFailure(cause, cliproxyexecutor.ExecutionOutcomeFailed)
 }
 
 func (e *KimiExecutor) executeResponsesStream(
@@ -888,7 +905,7 @@ func (e *KimiExecutor) executeResponsesStream(
 						),
 					)
 				} else {
-					reportError(openAICompatStatusError(openAICompatEnvelopeStatus(root), payload, httpResp.Header))
+					reportError(kimiResponsesFailure(root, payload, httpResp.Header))
 				}
 				return
 			}

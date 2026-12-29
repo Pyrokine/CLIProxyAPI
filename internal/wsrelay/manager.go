@@ -6,11 +6,11 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"net/url"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/Pyrokine/CLIProxyAPI/v6/internal/util"
 	"github.com/gorilla/websocket"
 )
 
@@ -64,19 +64,7 @@ func NewManager(opts Options) *Manager {
 		upgrader: websocket.Upgrader{
 			ReadBufferSize:  1024,
 			WriteBufferSize: 1024,
-			CheckOrigin: func(r *http.Request) bool {
-				origin := r.Header.Get("Origin")
-				if origin == "" {
-					return true // non-browser clients don't send Origin
-				}
-				u, err := url.Parse(origin)
-				if err != nil {
-					return false
-				}
-				host := u.Hostname()
-				return host == "localhost" || host == "127.0.0.1" || host == "::1" || host == r.Host ||
-					host+":"+u.Port() == r.Host
-			},
+			CheckOrigin:     util.CheckWebSocketOrigin,
 		},
 		providerFactory: opts.ProviderFactory,
 		ownerIdentity:   opts.OwnerIdentity,

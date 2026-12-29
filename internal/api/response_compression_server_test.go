@@ -316,8 +316,8 @@ func (h compressionFixtureHook) OnResult(_ context.Context, result auth.Result) 
 type compressionFixtureTransport struct {
 	*httptest.ResponseRecorder
 	writeError, flushError error
-	shortWrite             bool
 	failFooter             []byte
+	shortWrite             bool
 	failFlushAt            int32
 	writes, flushes        atomic.Int32
 	deadline               time.Time

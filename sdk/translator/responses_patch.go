@@ -275,17 +275,16 @@ func (s *responsesPatchTranslation) nonStream(body []byte) []byte {
 	if s.err != nil {
 		return s.fail(s.err)
 	}
-	if upstreamError := gjson.GetBytes(
-		body, "error",
-	); (upstreamError.Exists() && upstreamError.Type != gjson.Null) || gjson.GetBytes(
-		body, "status",
-	).String() == "failed" {
+	status := gjson.GetBytes(body, "status").Str
+	refusal := status == "incomplete" && gjson.GetBytes(body, "incomplete_details.reason").Str == "content_filter"
+	if upstreamError := gjson.GetBytes(body, "error"); status == "failed" ||
+		(!refusal && upstreamError.Exists() && upstreamError.Type != gjson.Null) {
 		s.closed = true
 		s.bridge = nil
 		return body
 	}
 	kind := "response.completed"
-	if gjson.GetBytes(body, "status").String() == "incomplete" {
+	if status == "incomplete" {
 		kind = "response.incomplete"
 	}
 	event, _ := sjson.SetBytes([]byte(`{}`), "type", kind)

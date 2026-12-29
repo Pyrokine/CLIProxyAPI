@@ -6,7 +6,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Pyrokine/CLIProxyAPI/v6/internal/registry"
 	"github.com/Pyrokine/CLIProxyAPI/v6/sdk/api/handlers"
+	coreauth "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/auth"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 	"github.com/gorilla/websocket"
@@ -15,18 +17,55 @@ import (
 	"github.com/tidwall/sjson"
 )
 
-func shouldHandleResponsesWebsocketPrewarmLocally(
-	rawJSON []byte,
-	allowIncrementalInputWithPreviousResponseID bool,
+func (h *ResponsesAPIHandler) shouldHandleResponsesWebsocketPrewarmLocally(
+	c *gin.Context, rawJSON, lastRequest []byte, pinnedID string, nativeContinuation bool,
 ) bool {
-	if allowIncrementalInputWithPreviousResponseID {
-		return false
-	}
-	if strings.TrimSpace(gjson.GetBytes(rawJSON, "type").String()) != wsRequestTypeCreate {
-		return false
-	}
 	generate := gjson.GetBytes(rawJSON, "generate")
-	return generate.Exists() && !generate.Bool()
+	if !generate.Exists() || generate.Bool() ||
+		strings.TrimSpace(gjson.GetBytes(rawJSON, "type").Str) != wsRequestTypeCreate {
+		return false
+	}
+	if generate.Type != gjson.False || h == nil || h.BaseAPIHandler == nil || h.AuthManager == nil {
+		return true
+	}
+	if h.AuthManager.HomeEnabled() {
+		return !nativeContinuation
+	}
+	model := strings.TrimSpace(gjson.GetBytes(rawJSON, "model").Str)
+	if model == "" {
+		model = strings.TrimSpace(gjson.GetBytes(lastRequest, "model").Str)
+	}
+	var key string
+	if raw, ok := c.Get("apiKey"); ok {
+		key = strings.TrimSpace(fmt.Sprint(raw))
+	}
+	// A mixed pool may select an HTTP or plugin executor that ignores generate:false.
+	route := h.PreviewAPIKeyRoute(key, h.HandlerType(), model, false)
+	if len(route.Providers) != 1 || (route.Providers[0] != "codex" && route.Providers[0] != "xai") {
+		return true
+	}
+	provider := route.Providers[0]
+	executor, _ := h.AuthManager.Executor(provider)
+	if _, native := coreauth.ExecutorCapability[interface{ UpstreamDisconnectChan(string) <-chan error }](
+		executor,
+	); !native {
+		return true
+	}
+	registryID := route.RegistryID()
+	found := false
+	for _, candidate := range registry.GetGlobalRegistry().ModelRoutes(registryID, time.Now()) {
+		if candidate.Provider != provider || candidate.State != registry.ModelClientAvailable ||
+			pinnedID != "" && candidate.ID != pinnedID {
+			continue
+		}
+		auth, ok := h.AuthManager.GetByID(candidate.ID)
+		if !ok || auth.Disabled || auth.Status == coreauth.StatusDisabled ||
+			!responsesWebsocketAuthUsesUpstreamWebsocket(auth) {
+			return true
+		}
+		found = true
+	}
+	return !found
 }
 
 func writeResponsesWebsocketSyntheticPrewarm(

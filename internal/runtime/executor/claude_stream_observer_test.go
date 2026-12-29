@@ -59,7 +59,7 @@ func consumeClaudeStreamReaderForObserverTest(
 		false,
 		nil,
 		false,
-		http.StatusOK,
+		http.StatusOK, false,
 		func(line []byte) ([][]byte, error) {
 			return [][]byte{append([]byte(nil), line...)}, nil
 		},
@@ -231,7 +231,7 @@ func TestConsumeClaudeStreamTerminalReadErrorRequiresDeliveredFrame(t *testing.T
 				consumeClaudeStream(
 					ctx, &config.Config{}, &terminalErrorReader{data: []byte(test.body), err: io.ErrUnexpectedEOF}, out,
 					newUsageReporter(ctx, NewClaudeExecutor(&config.Config{}), "claude-test", nil), false, false, nil,
-					false, http.StatusOK,
+					false, http.StatusOK, false,
 					func(line []byte) ([][]byte, error) {
 						payload := append([]byte(nil), line...)
 						if test.converted && strings.Contains(string(line), `"type":"message_stop"`) {

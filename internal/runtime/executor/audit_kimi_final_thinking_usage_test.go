@@ -11,7 +11,6 @@ import (
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/util"
 	cliproxyauth "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/executor"
-	"github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/usage"
 	sdktranslator "github.com/Pyrokine/CLIProxyAPI/v6/sdk/translator"
 	"github.com/tidwall/gjson"
 )
@@ -30,9 +29,6 @@ func TestAuditKimiFinalNativeThinkingPublishesUsage(t *testing.T) {
 					t.Run(
 						fmt.Sprintf("%s/responses=%t/stream=%t/%s", provider, responses, stream, tc.name),
 						func(t *testing.T) {
-							plugin := &captureUsagePlugin{records: make(chan usage.Record, 4)}
-							registerTestUsagePlugin(t, plugin)
-							alias := t.Name()
 							cfg := &config.Config{
 								Payload: config.PayloadConfig{
 									OverrideRaw: []config.PayloadRule{
@@ -59,7 +55,7 @@ func TestAuditKimiFinalNativeThinkingPublishesUsage(t *testing.T) {
 							}
 							var wire []byte
 							calls := 0
-							ctx := usage.WithRequestedModelAlias(t.Context(), alias)
+							ctx, usageRecord := kimiUsageContext(t, t.Name())
 							ctx = util.WithRoundTripper(
 								ctx, kimiTokenRoundTripper(
 									func(req *http.Request) (*http.Response, error) {
@@ -132,26 +128,14 @@ func TestAuditKimiFinalNativeThinkingPublishesUsage(t *testing.T) {
 								ID: "synthetic-kimi", Provider: provider,
 								Metadata: map[string]any{"access_token": "synthetic-token"},
 							}
-							if stream {
-								result, err := exec.ExecuteStream(ctx, auth, req, opts)
-								if err != nil {
-									t.Fatal(err)
-								}
-								for chunk := range result.Chunks {
-									if chunk.Err != nil {
-										t.Fatal(chunk.Err)
-									}
-								}
-							} else if _, err := exec.Execute(ctx, auth, req, opts); err != nil {
-								t.Fatal(err)
-							}
+							requireExecutorPayload(t, ctx, exec, auth, req, opts, stream)
 							if calls != 1 || gjson.GetBytes(wire, "reasoning_effort").String() != tc.effort {
 								t.Fatalf("calls=%d final wire=%s", calls, wire)
 							}
 							if tc.native != "" && gjson.GetBytes(wire, "thinking").Raw != tc.native {
 								t.Fatalf("final native thinking changed: %s", wire)
 							}
-							record := waitForKimiUsageRecord(t, plugin.records, alias)
+							record := usageRecord()
 							if record.Provider != provider || record.ReasoningEffort != tc.want ||
 								record.Detail.TotalTokens != 5 ||
 								record.Failed {

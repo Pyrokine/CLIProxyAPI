@@ -6,14 +6,12 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/registry"
 	"github.com/Pyrokine/CLIProxyAPI/v6/sdk/api/handlers"
-	"github.com/Pyrokine/CLIProxyAPI/v6/sdk/api/handlers/openai"
 	coreauth "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/auth"
 	coreexecutor "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/executor"
 	sdkconfig "github.com/Pyrokine/CLIProxyAPI/v6/sdk/config"
@@ -140,21 +138,7 @@ func TestSchedulerRejectionDetailsReachHTTPStreamAndWebsocket(t *testing.T) {
 							)
 						}
 					}
-					responses := openai.NewResponsesAPIHandler(handler)
-					server := httptest.NewServer(
-						http.HandlerFunc(
-							func(w http.ResponseWriter, r *http.Request) {
-								c, _ := gin.CreateTestContext(w)
-								c.Request = r
-								responses.ResponsesWebsocket(c)
-							},
-						),
-					)
-					defer server.Close()
-					conn, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(server.URL, "http"), nil)
-					if err != nil {
-						t.Fatal(err)
-					}
+					conn := dialResponsesWebsocket(t, handler)
 					defer func() {
 						if err := conn.Close(); err != nil {
 							t.Errorf("close WebSocket: %v", err)

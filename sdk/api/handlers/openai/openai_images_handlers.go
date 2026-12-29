@@ -65,6 +65,7 @@ type sseFrameAccumulator struct {
 	pending              []byte
 	fragmentInsertions   []sseFragmentInsertion
 	maxPending           int
+	droppedSeq           int64
 	validateDataJSON     bool
 	isCodexClient        bool
 	sawResponsesTerminal bool
@@ -101,37 +102,12 @@ func (a *sseFrameAccumulator) appendFrame(frames *[][]byte, frame []byte) bool {
 		if a.sawResponsesTerminal {
 			return true
 		}
-		eventName := responsesSSEEventName(frame)
-		if shouldFilterPrivateResponsesSSEEvent(eventName, a.isCodexClient) {
-			return true
+		var payload []byte
+		frame, payload = a.prepareResponsesFrame(frame)
+		if frame == nil {
+			return a.err == nil
 		}
-		payload, hasData, valid := responsesSSEDataPayload(frame)
-		if hasData && eventName != "error" && eventName != "response.failed" &&
-			shouldFilterPrivateResponsesSSEEvent(gjson.GetBytes(payload, "type").String(), a.isCodexClient) {
-			return true
-		}
-		if hasData && !valid {
-			a.pending = nil
-			a.err = fmt.Errorf("responses SSE stream ended with malformed data")
-			return false
-		}
-		switch responsesSSEEventName(frame) {
-		case "response.completed", "response.done", "response.incomplete":
-			if responsesSSEType(frame, payload) == "" {
-				a.err = errors.New("responses SSE terminal event is missing its data object")
-				return false
-			}
-		}
-		if info := inspectImageSSEFrame(frame); info.err != nil {
-			cleaned, err := sanitizeOpenAIUpstreamErrorFrame(frame)
-			if err != nil {
-				a.err = err
-				return false
-			}
-			frame = cleaned
-			a.sawResponsesTerminal = true
-			a.failure = inspectImageSSEFrame(cleaned).err
-		} else if hasData && !bytes.Equal(payload, []byte("[DONE]")) {
+		if len(payload) > 0 && !bytes.Equal(payload, []byte("[DONE]")) {
 			switch responsesSSEType(frame, payload) {
 			case "response.output_item.done":
 				if item := gjson.GetBytes(payload, "item"); item.IsObject() && item.Get("type").String() != "" {

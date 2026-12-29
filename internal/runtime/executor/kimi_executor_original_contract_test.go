@@ -105,28 +105,7 @@ func TestKimiExecutorResponsesStreamPassthrough(t *testing.T) {
 
 func TestKimiExecutorResponsesAppliesSuffixThinking(t *testing.T) {
 	var upstreamBody []byte
-	ctx := util.WithRoundTripper(
-		context.Background(), kimiTokenRoundTripper(
-			func(req *http.Request) (*http.Response, error) {
-				var errRead error
-				upstreamBody, errRead = io.ReadAll(req.Body)
-				if errRead != nil {
-					return nil, errRead
-				}
-				return &http.Response{
-					StatusCode: http.StatusOK,
-					Header:     http.Header{"Content-Type": []string{"application/json"}},
-					Body: io.NopCloser(
-						strings.NewReader(
-							`{"id":"resp_think","object":"response","status":"completed","model":` +
-								`"k3","output":[],"usage":{"total_tokens":` +
-								`2}}`,
-						),
-					),
-				}, nil
-			},
-		),
-	)
+	ctx := kimiResponsesCapture(&upstreamBody, false)
 
 	executor := NewKimiExecutor(&config.Config{})
 	auth := &cliproxyauth.Auth{
@@ -157,28 +136,7 @@ func TestKimiExecutorResponsesAppliesSuffixThinking(t *testing.T) {
 
 func TestKimiExecutorResponsesSuffixOverridesBodyThinking(t *testing.T) {
 	var upstreamBody []byte
-	ctx := util.WithRoundTripper(
-		context.Background(), kimiTokenRoundTripper(
-			func(req *http.Request) (*http.Response, error) {
-				var errRead error
-				upstreamBody, errRead = io.ReadAll(req.Body)
-				if errRead != nil {
-					return nil, errRead
-				}
-				return &http.Response{
-					StatusCode: http.StatusOK,
-					Header:     http.Header{"Content-Type": []string{"application/json"}},
-					Body: io.NopCloser(
-						strings.NewReader(
-							`{"id":"resp_think","object":"response","status":"completed","model":` +
-								`"k3","output":[],"usage":{"total_tokens":` +
-								`2}}`,
-						),
-					),
-				}, nil
-			},
-		),
-	)
+	ctx := kimiResponsesCapture(&upstreamBody, false)
 
 	executor := NewKimiExecutor(&config.Config{})
 	auth := &cliproxyauth.Auth{
@@ -212,28 +170,7 @@ func TestKimiExecutorResponsesSuffixOverridesBodyThinking(t *testing.T) {
 
 func TestKimiExecutorResponsesStreamAppliesSuffixThinking(t *testing.T) {
 	var upstreamBody []byte
-	ctx := util.WithRoundTripper(
-		context.Background(), kimiTokenRoundTripper(
-			func(req *http.Request) (*http.Response, error) {
-				var errRead error
-				upstreamBody, errRead = io.ReadAll(req.Body)
-				if errRead != nil {
-					return nil, errRead
-				}
-				return &http.Response{
-					StatusCode: http.StatusOK,
-					Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
-					Body: io.NopCloser(
-						strings.NewReader(
-							"event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{" +
-								"\"id\":\"resp_1\",\"object\":\"response\",\"status\":\"completed\",\"usage\"" +
-								":{\"total_tokens\":2}}}\n\n",
-						),
-					),
-				}, nil
-			},
-		),
-	)
+	ctx := kimiResponsesCapture(&upstreamBody, true)
 
 	executor := NewKimiExecutor(&config.Config{})
 	auth := &cliproxyauth.Auth{
@@ -256,7 +193,10 @@ func TestKimiExecutorResponsesStreamAppliesSuffixThinking(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ExecuteStream() error = %v", err)
 	}
-	for range result.Chunks {
+	for chunk := range result.Chunks {
+		if chunk.Err != nil {
+			t.Fatal(chunk.Err)
+		}
 	}
 
 	if gotEffort := gjson.GetBytes(upstreamBody, "reasoning.effort").String(); gotEffort != "low" {
@@ -503,28 +443,7 @@ func TestKimiExecutorNormalizesToolSchemasForMoonshot(t *testing.T) {
 
 func TestKimiExecutorStreamNormalizesToolSchemasFromResponses(t *testing.T) {
 	var upstreamBody []byte
-	ctx := util.WithRoundTripper(
-		context.Background(), kimiTokenRoundTripper(
-			func(req *http.Request) (*http.Response, error) {
-				var errRead error
-				upstreamBody, errRead = io.ReadAll(req.Body)
-				if errRead != nil {
-					return nil, errRead
-				}
-				return &http.Response{
-					StatusCode: http.StatusOK,
-					Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
-					Body: io.NopCloser(
-						strings.NewReader(
-							"event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{" +
-								"\"id\":\"resp_1\",\"object\":\"response\",\"status\":\"completed\",\"usage\"" +
-								":{\"total_tokens\":2}}}\n\n",
-						),
-					),
-				}, nil
-			},
-		),
-	)
+	ctx := kimiResponsesCapture(&upstreamBody, true)
 
 	executor := NewKimiExecutor(&config.Config{})
 	auth := &cliproxyauth.Auth{
@@ -571,8 +490,9 @@ func TestKimiExecutorStreamNormalizesToolSchemasFromResponses(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ExecuteStream() error = %v", err)
 	}
-	if streamResult != nil && streamResult.Chunks != nil {
-		for range streamResult.Chunks {
+	for chunk := range streamResult.Chunks {
+		if chunk.Err != nil {
+			t.Fatal(chunk.Err)
 		}
 	}
 
@@ -948,4 +868,30 @@ func TestKimiExecutorExecuteResponsesStream_InterleavedToolOutputsReordered(t *t
 	if got := input[4].Get("type").String(); got != "message" || input[4].Get("role").String() != "developer" {
 		t.Fatalf("input[4] = %s, want deferred developer message", input[4].Raw)
 	}
+}
+
+func kimiResponsesCapture(upstreamBody *[]byte, stream bool) context.Context {
+	contentType := "application/json"
+	response := `{"id":"resp_think","object":"response","status":"completed","model":"k3","output":[],` +
+		`"usage":{"total_tokens":2}}`
+	if stream {
+		contentType = "text/event-stream"
+		response = "event: response.completed\ndata: " +
+			`{"type":"response.completed","response":{"id":"resp_1","object":"response","status":"completed",` +
+			`"usage":{"total_tokens":2}}}` + "\n\n"
+	}
+	return util.WithRoundTripper(context.Background(), kimiTokenRoundTripper(
+		func(req *http.Request) (*http.Response, error) {
+			body, err := io.ReadAll(req.Body)
+			if err != nil {
+				return nil, err
+			}
+			*upstreamBody = body
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": {contentType}},
+				Body:       io.NopCloser(strings.NewReader(response)),
+			}, nil
+		},
+	))
 }

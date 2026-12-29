@@ -86,6 +86,19 @@ func closeTestWebsocket(t *testing.T, conn *websocket.Conn) {
 	}
 }
 
+func dialTestWebsocket(t *testing.T, server *httptest.Server, timeout time.Duration) *websocket.Conn {
+	t.Helper()
+	conn, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(server.URL, "http"), nil)
+	if err != nil {
+		t.Fatalf("dial websocket: %v", err)
+	}
+	if err := conn.SetReadDeadline(time.Now().Add(timeout)); err != nil {
+		closeTestWebsocket(t, conn)
+		t.Fatal(err)
+	}
+	return conn
+}
+
 func TestResponsesWebsocketPinnedReplayUsesActualPoolForEitherErrorOrder(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	for _, disconnectFirst := range []bool{false, true} {
@@ -365,14 +378,8 @@ func TestResponsesWebsocketOverloadInterruptsBlockedPing(t *testing.T) {
 	server.Listener = &responsesBlockedPingListener{Listener: server.Listener, started: started}
 	server.Start()
 	defer server.Close()
-	client, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(server.URL, "http"), nil)
-	if err != nil {
-		t.Fatal(err)
-	}
+	client := dialTestWebsocket(t, server, 2*time.Second)
 	defer closeTestWebsocket(t, client)
-	if err := client.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
-		t.Fatal(err)
-	}
 	_, payload, err := client.ReadMessage()
 	if err != nil || gjson.GetBytes(payload, "error.code").String() != "server_is_overloaded" {
 		t.Fatalf("terminal=%s error=%v", payload, err)
@@ -438,21 +445,15 @@ func TestResponsesWebsocketOverloadTerminalWaitsForDataWriter(t *testing.T) {
 		),
 	)
 	defer server.Close()
-	conn, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(server.URL, "http"), nil)
-	if err != nil {
-		t.Fatal(err)
-	}
+	conn := dialTestWebsocket(t, server, 2*time.Second)
 	defer closeTestWebsocket(t, conn)
-	if err := conn.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
-		t.Fatal(err)
-	}
 	for _, kind := range []string{"response.output_text.delta", "error"} {
 		_, payload, err := conn.ReadMessage()
 		if err != nil || gjson.GetBytes(payload, "type").String() != kind {
 			t.Fatalf("payload=%s error=%v", payload, err)
 		}
 	}
-	_, _, err = conn.ReadMessage()
+	_, _, err := conn.ReadMessage()
 	var closed *websocket.CloseError
 	if !errors.As(err, &closed) || closed.Code != websocket.CloseTryAgainLater {
 		t.Fatalf("close=%v", err)
@@ -495,18 +496,12 @@ func TestResponsesWebsocketDisconnectUsesForwardErrorDecision(t *testing.T) {
 		),
 	)
 	defer server.Close()
-	conn, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(server.URL, "http"), nil)
-	if err != nil {
-		t.Fatal(err)
-	}
+	conn := dialTestWebsocket(t, server, 2*time.Second)
 	defer closeTestWebsocket(t, conn)
-	if err := conn.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
-		t.Fatal(err)
-	}
 	if _, _, err := conn.ReadMessage(); err != nil {
 		t.Fatal(err)
 	}
-	_, _, err = conn.ReadMessage()
+	_, _, err := conn.ReadMessage()
 	var closed *websocket.CloseError
 	if !errors.As(err, &closed) || closed.Code != 1013 {
 		t.Fatalf("close=%v", err)

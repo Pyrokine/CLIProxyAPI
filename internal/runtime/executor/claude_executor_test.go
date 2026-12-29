@@ -188,6 +188,19 @@ func TestClaudeServerSideFallbackWirePolicy(t *testing.T) {
 	)
 }
 
+func TestClaudePolicyRefusalDiagnostic(t *testing.T) {
+	message := gjson.Parse(
+		`{"stop_reason":"refusal","stop_details":{"type":"refusal",` +
+			`"explanation":"policy declined: Bearer synthetic-value"}}`,
+	)
+	for _, responses := range []bool{true, false} {
+		refusal := claudePolicyRefusal(message, responses)
+		if refusal == nil || !refusal.requestScoped || strings.Contains(refusal.msg, "synthetic-value") {
+			t.Fatalf("invalid refusal summary for responses=%t", responses)
+		}
+	}
+}
+
 func TestClaudeFallbackWireEvidence(t *testing.T) {
 	const requested = "public-alias"
 	const primary = "claude-opus-5-5"
@@ -202,9 +215,10 @@ func TestClaudeFallbackWireEvidence(t *testing.T) {
 		primary + `","output_tokens":90},{"type":"fallback_message","model":"` + served + `","output_tokens":4}]`
 	for _, mode := range []struct {
 		name, stopReason, wantModel, wantSpeed string
-		fallback, truncated                    bool
+		fallback, truncated, filtered          bool
 	}{
 		{name: "served", stopReason: "end_turn", wantModel: served, wantSpeed: "standard", fallback: true},
+		{name: "policy refusal", stopReason: "refusal", wantModel: primary, wantSpeed: "fast", filtered: true},
 		{name: "refusal without confirmation", stopReason: "refusal", wantModel: primary, wantSpeed: "fast"},
 		{name: "truncated after fallback", stopReason: "end_turn", wantModel: served, fallback: true, truncated: true},
 	} {
@@ -212,6 +226,9 @@ func TestClaudeFallbackWireEvidence(t *testing.T) {
 			sdktranslator.FormatClaude, sdktranslator.FormatOpenAI, sdktranslator.FormatOpenAIResponse,
 		} {
 			for _, stream := range []bool{false, true} {
+				if mode.filtered && format != sdktranslator.FormatOpenAIResponse {
+					continue
+				}
 				if mode.truncated && format == sdktranslator.FormatClaude && !stream {
 					continue // A native non-stream response is JSON and has no message_stop event.
 				}
@@ -259,6 +276,11 @@ func TestClaudeFallbackWireEvidence(t *testing.T) {
 												mode.stopReason+`","stop_details":{"recommended_model":"`+
 												served+`"}},"usage":{`+wireUsage+`}}`,
 										)
+										if mode.filtered {
+											events[len(events)-1] = `{"type":"message_delta","delta":{` +
+												`"stop_reason":"refusal","stop_details":{"type":"refusal",` +
+												`"explanation":"Request declined"}},"usage":{"output_tokens":4}}`
+										}
 										if !mode.truncated {
 											events = append(events, done)
 										}
@@ -342,10 +364,11 @@ func TestClaudeFallbackWireEvidence(t *testing.T) {
 						}
 						select {
 						case record := <-plugin.records:
+							declined := mode.stopReason == "refusal" && format == sdktranslator.FormatOpenAIResponse
 							if record.ClientModel != requested ||
 								record.UpstreamModel != primary || record.ResponseModel != mode.wantModel ||
 								record.RequestSpeed != "fast" || record.ResponseSpeed != mode.wantSpeed ||
-								record.Failed != mode.truncated || record.Detail.TotalTokens != 11 ||
+								record.Failed != (mode.truncated || declined) || record.Detail.TotalTokens != 11 ||
 								!strings.HasPrefix(
 									record.UpstreamURL, "https://api.anthropic.com/v1/messages",
 								) ||

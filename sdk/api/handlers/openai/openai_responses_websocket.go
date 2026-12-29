@@ -9,7 +9,6 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"net/url"
 	"slices"
 	"sort"
 	"strconv"
@@ -101,19 +100,7 @@ var responsesWebsocketUpgrader = websocket.Upgrader{
 	ReadBufferSize:    4096,
 	WriteBufferSize:   4096,
 	EnableCompression: true,
-	CheckOrigin: func(r *http.Request) bool {
-		origin := r.Header.Get("Origin")
-		if origin == "" {
-			return true // non-browser clients don't send Origin
-		}
-		u, err := url.Parse(origin)
-		if err != nil {
-			return false
-		}
-		host := u.Hostname()
-		return host == "localhost" || host == "127.0.0.1" || host == "::1" || host == r.Host ||
-			host+":"+u.Port() == r.Host
-	},
+	CheckOrigin:       util.CheckWebSocketOrigin,
 }
 
 func websocketClosePayloadForUpstreamError(err error) (bool, []byte) {
@@ -485,10 +472,13 @@ func (h *ResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 		}()
 	}
 
+	var stopDisconnects chan struct{}
 	watchUpstreamDisconnects := func() {
 		if h == nil || h.AuthManager == nil {
 			return
 		}
+		stop := make(chan struct{})
+		stopDisconnects = stop
 		for _, provider := range []string{"codex", "xai"} {
 			executor, ok := h.AuthManager.Executor(provider)
 			if !ok {
@@ -508,6 +498,7 @@ func (h *ResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 				func() {
 					select {
 					case <-socketCtx.Done():
+					case <-stop:
 					case err, ok := <-disconnect:
 						if !ok || err == nil || writer.closing.Load() {
 							return
@@ -520,6 +511,7 @@ func (h *ResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 							select {
 							case upstreamErrors <- responsesWebsocketDisconnect{target: target, err: err}:
 							case <-socketCtx.Done():
+							case <-stop:
 							}
 							return
 						}
@@ -536,7 +528,7 @@ func (h *ResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 							), Error: err,
 						}
 						if isResponsesWebsocketOverloadError(message) || isResponsesTerminalRejection(message) {
-							_, _, _ = writeResponsesWebsocketTerminalError(writer, wsTimelineLog, message, nil)
+							_, _, _ = writeResponsesWebsocketTerminalError(writer, wsTimelineLog, message, nil, 0)
 							cancelSocket(err)
 						}
 					}
@@ -714,7 +706,12 @@ func (h *ResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 				nativeWebsocketContinuation = responsesWebsocketAuthUsesUpstreamWebsocket(pinnedAuth)
 			}
 		}
-		if upstreamMode == responsesWebsocketUpstreamModeWS && !nativeWebsocketContinuation &&
+		allowIncrementalInputWithPreviousResponseID := nativeWebsocketContinuation &&
+			!forcedTranscriptReplay && !retryingTranscriptReplacement && !forceTranscriptReplacement
+		isPrewarm := h.shouldHandleResponsesWebsocketPrewarmLocally(
+			c, payload, previousLastRequest, pinnedAuthID, allowIncrementalInputWithPreviousResponseID,
+		)
+		if !isPrewarm && upstreamMode == responsesWebsocketUpstreamModeWS && !nativeWebsocketContinuation &&
 			requestRequiresCurrentUpstreamWebsocket {
 			replayErr := cliproxyexecutor.NewUpstreamWebsocketReplayRequiredError()
 			wsTerminateErr = replayErr
@@ -722,21 +719,8 @@ func (h *ResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 			return
 		}
 
-		allowIncrementalInputWithPreviousResponseID := nativeWebsocketContinuation
-		if forcedTranscriptReplay || retryingTranscriptReplacement || forceTranscriptReplacement {
-			allowIncrementalInputWithPreviousResponseID = false
-		}
-
 		var requestJSON []byte
 		var errMsg *handlers.ErrorMessage
-		isPrewarm := (rawPreviousResponseID ==
-			"" ||
-			rawPreviousResponseID ==
-				previousLastResponseID ||
-			prewarmContinuation) &&
-			shouldHandleResponsesWebsocketPrewarmLocally(
-				payload, allowIncrementalInputWithPreviousResponseID,
-			)
 		switch {
 		case pendingPrewarmID != "" && rawPreviousResponseID != "":
 			if rawPreviousResponseID != pendingPrewarmID {
@@ -744,7 +728,17 @@ func (h *ResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 			} else {
 				requestJSON, _, errMsg = normalizeResponsesWebsocketPrewarmFollowup(payload, previousLastRequest)
 			}
-		case isPrewarm && rawPreviousResponseID == "" || pendingPrewarmID != "" &&
+		case isPrewarm && rawPreviousResponseID != "":
+			// A native incremental lastRequest contains only the last delta, not the full conversation.
+			if rawPreviousResponseID != previousLastResponseID || len(replayRequest) == 0 {
+				errMsg = responsesWebsocketPreviousResponseNotFoundError()
+			} else {
+				requestJSON, _, errMsg = normalizeResponseSubsequentRequest(
+					payload, replayRequest, previousLastResponseOutput,
+					previousLastResponseID, previousLastResponsePendingToolCallIDs, false,
+				)
+			}
+		case isPrewarm || pendingPrewarmID != "" &&
 			strings.TrimSpace(gjson.GetBytes(payload, "type").String()) == wsRequestTypeCreate:
 			input := gjson.GetBytes(payload, "input")
 			if input.Exists() && !input.IsArray() {
@@ -809,6 +803,10 @@ func (h *ResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 			}
 			resetUpstreamSession := upstreamMode == responsesWebsocketUpstreamModeWS && h != nil && h.AuthManager != nil
 			if resetUpstreamSession {
+				// Retire the old subscriptions before closing the session can signal a disconnect.
+				close(stopDisconnects)
+				disconnectWg.Wait()
+				executionTarget.Store(nil)
 				h.AuthManager.CloseExecutionSession(passthroughSessionID)
 			}
 			upstreamMode = responsesWebsocketUpstreamModeUnknown
@@ -2049,13 +2047,13 @@ type responsesWebsocketForwardOptions struct {
 	executionTarget          *handlers.ExecutionTarget
 	upstreamErrors           <-chan responsesWebsocketDisconnect
 	onSuccessfulTerminal     func()
-	requireTransportTerminal bool
 	preserveCompletionOutput func() bool
 	toolCacheTurn            *responsesWebsocketToolCacheTurn
 	suppressError            func(*handlers.ErrorMessage) bool
-	keepSocketOnEarlyReject  bool
 	keepAliveInterval        *time.Duration
 	localInterrupt           *responsesLocalInterrupt
+	requireTransportTerminal bool
+	keepSocketOnEarlyReject  bool
 }
 
 func (h *ResponsesAPIHandler) forwardResponsesWebsocket(
@@ -2096,6 +2094,8 @@ func (h *ResponsesAPIHandler) forwardResponsesWebsocket(
 		}
 	}
 	wrotePayload := false
+	var droppedSeq int64
+	var pendingEvent string
 	codexClient := isCodexResponsesClientRequest(c, h.BaseAPIHandler)
 	completedOutput := []byte("[]")
 	completedResponseID := ""
@@ -2131,7 +2131,7 @@ func (h *ResponsesAPIHandler) forwardResponsesWebsocket(
 			return false, err == nil, err
 		}
 		errorPayload, wrote, errTerminate := writeResponsesWebsocketTerminalError(
-			writer, wsTimelineLog, errMsg, payload,
+			writer, wsTimelineLog, errMsg, payload, droppedSeq,
 		)
 		if wrote {
 			log.Infof(
@@ -2283,46 +2283,75 @@ func (h *ResponsesAPIHandler) forwardResponsesWebsocket(
 				keepAliveTicker.Reset(keepAliveInterval)
 			}
 
-			payloads := websocketJSONPayloadsFromChunk(chunk.Payload)
-			for i := range payloads {
+			for _, event := range websocketJSONPayloadsFromChunk(chunk.Payload, &pendingEvent) {
 				if completed {
 					break
 				}
-				eventType := gjson.GetBytes(payloads[i], "type").String()
-				if shouldFilterPrivateResponsesSSEEvent(eventType, codexClient) {
+				eventType := strings.TrimSpace(gjson.GetBytes(event.payload, "type").Str)
+				if shouldFilterPrivateResponsesSSEEvent(event.header, codexClient) ||
+					shouldFilterPrivateResponsesSSEEvent(eventType, codexClient) {
+					if _, numbered := responsesSequenceNumber(event.payload); numbered {
+						droppedSeq++
+					}
 					continue
 				}
-				collectResponsesWebsocketOutputItem(payloads[i], outputItemsByIndex, &outputItemsFallback)
+				payload := event.payload
+				var err error
+				if eventType == "" && event.header != "" {
+					eventType = event.header
+					payload, err = sjson.SetBytes(payload, "type", eventType)
+				}
+				if eventType == "response.created" {
+					droppedSeq = 0
+					clear(outputItemsByIndex)
+					outputItemsFallback = nil
+					clear(pendingToolCallIDs)
+				}
+				if err == nil {
+					payload, err = shiftResponsesSequence(payload, droppedSeq)
+				}
+				// Unsuccessful native completions still need a failed transport acknowledgement.
+				if err == nil && (eventType == "response.incomplete" || responsesErrorEvent(event.header)) {
+					payload, eventType, err = prepareResponsesPayload(payload, event.header, eventType)
+				}
+				if err != nil {
+					return forwardFailure(
+						&handlers.ErrorMessage{
+							StatusCode: http.StatusBadGateway, Error: err, Acknowledge: chunk.Acknowledge,
+						}, nil,
+					)
+				}
+				collectResponsesWebsocketOutputItem(payload, outputItemsByIndex, &outputItemsFallback)
 				if eventType == "response.created" && opts.localInterrupt != nil {
-					opts.localInterrupt.setResponseID(gjson.GetBytes(payloads[i], "response.id").String())
+					opts.localInterrupt.setResponseID(gjson.GetBytes(payload, "response.id").String())
 				}
 				if isResponsesWebsocketCompletionEvent(eventType) &&
 					(opts.preserveCompletionOutput == nil || !opts.preserveCompletionOutput()) {
-					payloads[i] = restoreResponsesWebsocketCompletionOutput(
-						payloads[i], outputItemsByIndex, outputItemsFallback,
+					payload = restoreResponsesWebsocketCompletionOutput(
+						payload, outputItemsByIndex, outputItemsFallback,
 					)
 				}
 				if opts.toolCacheTurn != nil {
-					opts.toolCacheTurn.recordResponse(payloads[i])
+					opts.toolCacheTurn.recordResponse(payload)
 				} else {
-					recordResponsesWebsocketToolCallsFromPayload(downstreamSessionKey, payloads[i])
+					recordResponsesWebsocketToolCallsFromPayload(downstreamSessionKey, payload)
 				}
-				recordPendingToolCallIDsFromPayload(pendingToolCallIDs, payloads[i])
-				if eventType == wsEventTypeError || eventType == wsEventTypeFailed {
-					payloadErrMsg := responsesWebsocketErrorMessageFromPayload(payloads[i])
+				recordPendingToolCallIDsFromPayload(pendingToolCallIDs, payload)
+				if responsesErrorEvent(eventType) {
+					payloadErrMsg := responsesWebsocketErrorMessageFromPayload(payload)
 					payloadErrMsg.Acknowledge = chunk.Acknowledge
-					return forwardFailure(payloadErrMsg, payloads[i])
+					return forwardFailure(payloadErrMsg, payload)
 				}
 				isTerminal := isResponsesWebsocketCompletionEvent(eventType) || eventType == "response.incomplete"
 				markAPIResponseTimestamp(c)
-				appendWebsocketEvent(wsTimelineLog, "response", payloads[i])
-				status := gjson.GetBytes(payloads[i], "response.status").String()
+				appendWebsocketEvent(wsTimelineLog, "response", payload)
+				status := gjson.GetBytes(payload, "response.status").String()
 				successfulTerminal := isTerminal && eventType != "response.incomplete" && status != "incomplete" &&
 					status != "failed" && status != "cancelled" && status != "canceled"
 				for _, path := range []string{
 					"error", "response.error", "incomplete_details", "response.incomplete_details",
 				} {
-					if field := gjson.GetBytes(payloads[i], path); field.Exists() && field.Type != gjson.Null {
+					if field := gjson.GetBytes(payload, path); field.Exists() && field.Type != gjson.Null {
 						successfulTerminal = false
 					}
 				}
@@ -2330,14 +2359,14 @@ func (h *ResponsesAPIHandler) forwardResponsesWebsocket(
 				if successfulTerminal {
 					onDelivered = opts.onSuccessfulTerminal
 				}
-				if errWrite := writer.writeText(payloads[i], onDelivered); errWrite != nil {
+				if errWrite := writer.writeText(payload, onDelivered); errWrite != nil {
 					if chunk.Acknowledge != nil {
 						chunk.Acknowledge(errWrite)
 					}
 					log.Warnf(
 						"responses websocket: downstream_out write failed id=%s event=%s error=%v",
 						sessionID,
-						websocketPayloadEventType(payloads[i]),
+						websocketPayloadEventType(payload),
 						errWrite,
 					)
 					cancel(errWrite)
@@ -2349,13 +2378,13 @@ func (h *ResponsesAPIHandler) forwardResponsesWebsocket(
 				if isTerminal {
 					completed = true
 					completedOutput = responseCompletedOutputFromPayload(
-						payloads[i], outputItemsByIndex, outputItemsFallback,
+						payload, outputItemsByIndex, outputItemsFallback,
 					)
-					completedResponseID = responseCompletedIDFromPayload(payloads[i])
+					completedResponseID = responseCompletedIDFromPayload(payload)
 					if !successfulTerminal {
 						incomplete = &handlers.ErrorMessage{
 							StatusCode: http.StatusBadGateway, Error: &responsesWebsocketPayloadError{
-								status: http.StatusBadGateway, payload: bytes.Clone(payloads[i]),
+								status: http.StatusBadGateway, payload: bytes.Clone(payload),
 							},
 						}
 					}
@@ -2743,37 +2772,44 @@ func sortedStringSet(values map[string]struct{}) []string {
 	return out
 }
 
-func websocketJSONPayloadsFromChunk(chunk []byte) [][]byte {
-	payloads := make([][]byte, 0, 2)
-	lines := bytes.Split(chunk, []byte("\n"))
-	for i := range lines {
-		line := bytes.TrimSpace(lines[i])
-		if len(line) == 0 || bytes.HasPrefix(line, []byte("event:")) {
-			continue
-		}
-		if bytes.HasPrefix(line, []byte("data:")) {
-			line = bytes.TrimSpace(line[len("data:"):])
-		}
-		if len(line) == 0 || bytes.Equal(line, []byte(wsDoneMarker)) {
-			continue
-		}
-		if json.Valid(line) {
-			payloads = append(payloads, bytes.Clone(line))
-		}
-	}
+type responsesWebsocketEvent struct {
+	header  string
+	payload []byte
+}
 
-	if len(payloads) > 0 {
-		return payloads
+func websocketJSONPayloadsFromChunk(chunk []byte, pendingEvent *string) []responsesWebsocketEvent {
+	var events []responsesWebsocketEvent
+	add := func(payload []byte) {
+		events = append(events, responsesWebsocketEvent{header: *pendingEvent, payload: bytes.Clone(payload)})
+		*pendingEvent = ""
 	}
-
+	// Native JSON and translated SSE share this path. The event line can arrive in a separate chunk.
 	trimmed := bytes.TrimSpace(chunk)
-	if bytes.HasPrefix(trimmed, []byte("data:")) {
-		trimmed = bytes.TrimSpace(trimmed[len("data:"):])
+	if data, ok := bytes.CutPrefix(trimmed, []byte("data:")); ok {
+		trimmed = bytes.TrimSpace(data)
 	}
-	if len(trimmed) > 0 && !bytes.Equal(trimmed, []byte(wsDoneMarker)) && json.Valid(trimmed) {
-		payloads = append(payloads, bytes.Clone(trimmed))
+	if len(trimmed) > 0 && json.Valid(trimmed) {
+		add(trimmed)
+		return events
 	}
-	return payloads
+	for raw := range bytes.Lines(chunk) {
+		line := bytes.TrimSpace(raw)
+		if len(line) == 0 {
+			*pendingEvent = ""
+			continue
+		}
+		if name, ok := bytes.CutPrefix(line, []byte("event:")); ok {
+			*pendingEvent = string(bytes.TrimSpace(name))
+			continue
+		}
+		if data, ok := bytes.CutPrefix(line, []byte("data:")); ok {
+			line = bytes.TrimSpace(data)
+		}
+		if len(line) != 0 && !bytes.Equal(line, []byte(wsDoneMarker)) && json.Valid(line) {
+			add(line)
+		}
+	}
+	return events
 }
 
 func writeResponsesWebsocketTerminalError(
@@ -2781,7 +2817,13 @@ func writeResponsesWebsocketTerminalError(
 	wsTimelineLog *websocketTimelineRecorder,
 	errMsg *handlers.ErrorMessage,
 	payload []byte,
+	dropped int64,
 ) ([]byte, bool, error) {
+	seq, numbered := responsesSequenceNumber(payload)
+	if len(payload) == 0 {
+		seq, numbered = responsesErrorSequence(errMsg)
+		seq = max(0, seq-dropped)
+	}
 	if !shouldExposeResponsesUpstreamError(errMsg) {
 		if errMsg != nil && errMsg.Error != nil {
 			appendWebsocketEvent(wsTimelineLog, "disconnect", []byte(errMsg.Error.Error()))
@@ -2826,6 +2868,13 @@ func writeResponsesWebsocketTerminalError(
 		}
 	}
 
+	if numbered && !gjson.GetBytes(payload, "sequence_number").Exists() {
+		var err error
+		payload, err = sjson.SetBytes(payload, "sequence_number", seq)
+		if err != nil {
+			return nil, false, err
+		}
+	}
 	var wrote bool
 	var errClose error
 	if overload {

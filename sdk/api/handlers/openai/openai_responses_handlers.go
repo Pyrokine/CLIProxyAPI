@@ -153,6 +153,22 @@ func isResponsesTerminalSSEFrame(frame []byte) bool {
 	}
 }
 
+func responsesErrorSequence(msg *handlers.ErrorMessage) (int64, bool) {
+	if msg == nil {
+		return 0, false
+	}
+	var body []byte
+	if msg.DirectResponse {
+		body = msg.Body
+	} else if msg.Error != nil {
+		body = []byte(msg.Error.Error())
+	}
+	if !gjson.ValidBytes(body) {
+		return 0, false
+	}
+	return responsesSequenceNumber(body)
+}
+
 func writeResponsesStreamError(h *handlers.BaseAPIHandler, c *gin.Context, errMsg *handlers.ErrorMessage) error {
 	errMsg = sanitizeOpenAIUpstreamError(errMsg)
 	if c == nil || c.Writer == nil || errMsg == nil {
@@ -171,20 +187,30 @@ func writeResponsesStreamError(h *handlers.BaseAPIHandler, c *gin.Context, errMs
 }
 
 func writeResponsesStreamTerminalError(
-	h *handlers.BaseAPIHandler, c *gin.Context, errMsg *handlers.ErrorMessage,
+	h *handlers.BaseAPIHandler, c *gin.Context, errMsg *handlers.ErrorMessage, dropped ...int64,
 ) error {
 	if c == nil || errMsg == nil {
 		return nil
 	}
-	if shouldExposeResponsesUpstreamError(errMsg) {
-		return writeResponsesStreamError(h, c, errMsg)
-	}
-	return writeResponsesStreamError(
-		h, c, &handlers.ErrorMessage{
+	seq, numbered := responsesErrorSequence(errMsg)
+	if !shouldExposeResponsesUpstreamError(errMsg) {
+		errMsg = &handlers.ErrorMessage{
 			StatusCode: http.StatusBadGateway,
 			Error:      errors.New(http.StatusText(http.StatusBadGateway)),
-		},
-	)
+		}
+	}
+	if numbered {
+		if len(dropped) > 0 {
+			seq = max(0, seq-dropped[0])
+		}
+		status, body := h.ClientErrorResponse(sanitizeOpenAIUpstreamError(errMsg))
+		body, err := sjson.SetBytes(body, "sequence_number", seq)
+		if err != nil {
+			return err
+		}
+		errMsg = &handlers.ErrorMessage{DirectResponse: true, StatusCode: status, Body: body}
+	}
+	return writeResponsesStreamError(h, c, errMsg)
 }
 
 func (h *ResponsesAPIHandler) writeInitialResponsesStreamError(
@@ -436,6 +462,15 @@ func (h *ResponsesAPIHandler) handleNonStreamingResponse(c *gin.Context, rawJSON
 		h.WriteErrorResponse(c, sanitizeOpenAIUpstreamError(errMsg))
 		cliCancel(errMsg.Error)
 		return
+	}
+	if gjson.GetBytes(resp, "status").Str == "incomplete" {
+		clean, _, err := sanitizeResponsesRefusal(resp, "")
+		if err != nil {
+			h.WriteErrorResponse(c, &handlers.ErrorMessage{StatusCode: http.StatusBadGateway, Error: err})
+			cliCancel(err)
+			return
+		}
+		resp = clean
 	}
 	handlers.WriteUpstreamHeaders(c.Writer.Header(), upstreamHeaders)
 	_, _ = c.Writer.Write(resp)
@@ -765,7 +800,7 @@ func (h *ResponsesAPIHandler) forwardResponsesStreamChunksWithMode(
 				if acc.failure != nil || frameWriter.failedWritten {
 					return nil
 				}
-				return writeResponsesStreamTerminalError(h.BaseAPIHandler, c, errMsg)
+				return writeResponsesStreamTerminalError(h.BaseAPIHandler, c, errMsg, acc.droppedSeq)
 			},
 			WriteDone: func() error {
 				frameWriter.writeFrames(acc.Finalize())

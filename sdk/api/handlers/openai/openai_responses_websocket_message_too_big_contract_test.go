@@ -70,15 +70,9 @@ func TestWriteWebsocketCloseForUpstreamErrorMirrorsMessageTooBig(t *testing.T) {
 					),
 				)
 				defer server.Close()
-				conn, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(server.URL, "http"), nil)
-				if err != nil {
-					t.Fatalf("dial websocket: %v", err)
-				}
-				defer func() { _ = conn.Close() }()
-				if err := conn.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
-					t.Fatal(err)
-				}
-				_, _, err = conn.ReadMessage()
+				conn := dialTestWebsocket(t, server, time.Second)
+				defer closeTestWebsocket(t, conn)
+				_, _, err := conn.ReadMessage()
 				var closeErr *websocket.CloseError
 				if !errors.As(
 					err, &closeErr,
@@ -130,14 +124,8 @@ func TestResponsesWebsocketWriterCloseDoesNotWaitForActiveDataWriter(t *testing.
 		),
 	)
 	defer server.Close()
-	conn, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(server.URL, "http"), nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = conn.Close() }()
-	if err := conn.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
-		t.Fatal(err)
-	}
+	conn := dialTestWebsocket(t, server, time.Second)
+	defer closeTestWebsocket(t, conn)
 	if _, _, err := conn.ReadMessage(); err == nil {
 		t.Fatal("client read succeeded, want connection closure")
 	}
@@ -221,15 +209,9 @@ func TestForwardResponsesWebsocketMirrorsMappedMessageTooBig(t *testing.T) {
 		),
 	)
 	defer server.Close()
-	conn, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(server.URL, "http"), nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = conn.Close() }()
-	if err := conn.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
-		t.Fatal(err)
-	}
-	_, _, err = conn.ReadMessage()
+	conn := dialTestWebsocket(t, server, time.Second)
+	defer closeTestWebsocket(t, conn)
+	_, _, err := conn.ReadMessage()
 	var closeErr *websocket.CloseError
 	if !errors.As(err, &closeErr) || closeErr.Code != websocket.CloseMessageTooBig {
 		t.Fatalf("downstream close = %v, want 1009", err)
@@ -372,29 +354,118 @@ func (c *prewarmWriteCompletionConn) Write(payload []byte) (int, error) {
 	return written, err
 }
 
+const prewarmDisconnectModel = "message-too-big-prewarm-model"
+
+func newPrewarmDisconnectRouter(t *testing.T, provider string) (
+	*gin.Engine, *coreauth.Manager, *websocketUpstreamDisconnectExecutor,
+) {
+	t.Helper()
+	executor := &websocketUpstreamDisconnectExecutor{
+		provider: provider, subscribed: make(chan string, 2),
+	}
+	manager := coreauth.NewManager(nil, nil, nil)
+	manager.RegisterExecutor(executor)
+	auth := &coreauth.Auth{
+		ID: t.Name(), Provider: provider, Status: coreauth.StatusActive,
+		Attributes: map[string]string{"api_key": "synthetic-token", "websockets": "true"},
+	}
+	if _, err := manager.Register(context.Background(), auth); err != nil {
+		t.Fatal(err)
+	}
+	registry.GetGlobalRegistry().RegisterClient(auth.ID, provider, []*registry.ModelInfo{{ID: prewarmDisconnectModel}})
+	t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(auth.ID) })
+	handler := NewResponsesAPIHandler(handlers.NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, manager))
+	router := gin.New()
+	router.GET("/v1/responses/ws", handler.ResponsesWebsocket)
+	return router, manager, executor
+}
+
+func connectPrewarmSession(t *testing.T, server *httptest.Server, executor *websocketUpstreamDisconnectExecutor) (
+	*websocket.Conn, string,
+) {
+	t.Helper()
+	client, _, err := websocket.DefaultDialer.Dial(
+		"ws"+strings.TrimPrefix(server.URL, "http")+"/v1/responses/ws",
+		http.Header{"Session-Id": {t.Name()}},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := client.SetReadDeadline(time.Now().Add(3 * time.Second)); err != nil {
+		closeTestWebsocket(t, client)
+		t.Fatal(err)
+	}
+	select {
+	case sessionID := <-executor.subscribed:
+		return client, sessionID
+	case <-time.After(time.Second):
+		closeTestWebsocket(t, client)
+		t.Fatal("initial upstream disconnect subscription is missing")
+		return nil, ""
+	}
+}
+
+func sendPrewarmReset(t *testing.T, client *websocket.Conn, manager *coreauth.Manager) {
+	t.Helper()
+	read := func(want string) {
+		t.Helper()
+		_, payload, err := client.ReadMessage()
+		if err != nil || gjson.GetBytes(payload, "type").String() != want {
+			t.Fatalf("event = %s, error = %v, want %s", payload, err, want)
+		}
+	}
+	if err := client.WriteMessage(
+		websocket.TextMessage, []byte(
+			`{"type":"response.create","model":"`+prewarmDisconnectModel+
+				`","input":[{"type":"message","role":"user","content":"hello"}]}`,
+		),
+	); err != nil {
+		t.Fatal(err)
+	}
+	read(wsEventTypeCompleted)
+	updated, found := manager.GetByID(t.Name())
+	if !found {
+		t.Fatal("registered credential is missing")
+	}
+	updated.Attributes["websockets"] = "false"
+	if _, err := manager.Update(context.Background(), updated); err != nil {
+		t.Fatal(err)
+	}
+	if err := client.WriteMessage(
+		websocket.TextMessage, []byte(
+			`{"type":"response.create","model":"`+prewarmDisconnectModel+
+				`","generate":false,"input":[{"type":"message","role":"user","content":"prewarm"}]}`,
+		),
+	); err != nil {
+		t.Fatal(err)
+	}
+	read("response.created")
+	read(wsEventTypeDone)
+}
+
+func checkPrewarmDisconnect(
+	t *testing.T, client *websocket.Conn, executor *websocketUpstreamDisconnectExecutor, sessionID string,
+) {
+	t.Helper()
+	executor.TriggerDisconnect(
+		sessionID, &websocket.CloseError{
+			Code: websocket.CloseMessageTooBig, Text: "message too big",
+		},
+	)
+	_, _, err := client.ReadMessage()
+	var closeErr *websocket.CloseError
+	if !errors.As(err, &closeErr) || closeErr.Code != websocket.CloseMessageTooBig ||
+		closeErr.Text != "message too big" {
+		t.Fatalf("replacement downstream close = %v, want 1009/message too big", err)
+	}
+}
+
 func TestResponsesWebsocketMessageTooBigAfterPrewarmWriteCompletion(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	for _, provider := range []string{"codex", "xai"} {
 		t.Run(
 			provider, func(t *testing.T) {
-				executor := &websocketUpstreamDisconnectExecutor{
-					provider: provider, subscribed: make(chan string, 2),
-				}
-				manager := coreauth.NewManager(nil, nil, nil)
-				manager.RegisterExecutor(executor)
-				const model = "message-too-big-prewarm-model"
-				auth := &coreauth.Auth{
-					ID: t.Name(), Provider: provider, Status: coreauth.StatusActive,
-					Attributes: map[string]string{"api_key": "synthetic-token", "websockets": "true"},
-				}
-				if _, err := manager.Register(context.Background(), auth); err != nil {
-					t.Fatal(err)
-				}
-				registry.GetGlobalRegistry().RegisterClient(auth.ID, provider, []*registry.ModelInfo{{ID: model}})
-				t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(auth.ID) })
-				handler := NewResponsesAPIHandler(handlers.NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, manager))
-				router := gin.New()
-				router.GET("/v1/responses/ws", handler.ResponsesWebsocket)
+				router, manager, executor := newPrewarmDisconnectRouter(t, provider)
 				paused := make(chan struct{})
 				release := make(chan struct{})
 				releaseWrite := sync.OnceFunc(func() { close(release) })
@@ -407,57 +478,9 @@ func TestResponsesWebsocketMessageTooBigAfterPrewarmWriteCompletion(t *testing.T
 					releaseWrite()
 					server.Close()
 				}()
-				client, _, err := websocket.DefaultDialer.Dial(
-					"ws"+strings.TrimPrefix(server.URL, "http")+"/v1/responses/ws",
-					http.Header{"Session-Id": {t.Name()}},
-				)
-				if err != nil {
-					t.Fatal(err)
-				}
-				defer func() { _ = client.Close() }()
-				if err := client.SetReadDeadline(time.Now().Add(3 * time.Second)); err != nil {
-					t.Fatal(err)
-				}
-				var sessionID string
-				select {
-				case sessionID = <-executor.subscribed:
-				case <-time.After(time.Second):
-					t.Fatal("initial upstream disconnect subscription is missing")
-				}
-				read := func(want string) {
-					t.Helper()
-					_, payload, err := client.ReadMessage()
-					if err != nil || gjson.GetBytes(payload, "type").String() != want {
-						t.Fatalf("event = %s, error = %v, want %s", payload, err, want)
-					}
-				}
-				if err := client.WriteMessage(
-					websocket.TextMessage, []byte(
-						`{"type":"response.create","model":"`+model+
-							`","input":[{"type":"message","role":"user","content":"hello"}]}`,
-					),
-				); err != nil {
-					t.Fatal(err)
-				}
-				read(wsEventTypeCompleted)
-				updated, found := manager.GetByID(auth.ID)
-				if !found {
-					t.Fatal("registered credential is missing")
-				}
-				updated.Attributes["websockets"] = "false"
-				if _, err := manager.Update(context.Background(), updated); err != nil {
-					t.Fatal(err)
-				}
-				if err := client.WriteMessage(
-					websocket.TextMessage, []byte(
-						`{"type":"response.create","model":"`+model+
-							`","generate":false,"input":[{"type":"message","role":"user","content":"prewarm"}]}`,
-					),
-				); err != nil {
-					t.Fatal(err)
-				}
-				read("response.created")
-				read(wsEventTypeDone)
+				client, sessionID := connectPrewarmSession(t, server, executor)
+				defer closeTestWebsocket(t, client)
+				sendPrewarmReset(t, client, manager)
 				select {
 				case <-paused:
 				case <-time.After(time.Second):
@@ -477,17 +500,7 @@ func TestResponsesWebsocketMessageTooBigAfterPrewarmWriteCompletion(t *testing.T
 				if currentID != sessionID {
 					t.Fatalf("new execution session = %q, want %q", currentID, sessionID)
 				}
-				executor.TriggerDisconnect(
-					sessionID, &websocket.CloseError{
-						Code: websocket.CloseMessageTooBig, Text: "message too big",
-					},
-				)
-				_, _, err = client.ReadMessage()
-				var closeErr *websocket.CloseError
-				if !errors.As(err, &closeErr) || closeErr.Code != websocket.CloseMessageTooBig ||
-					closeErr.Text != "message too big" {
-					t.Fatalf("replacement downstream close = %v, want 1009/message too big", err)
-				}
+				checkPrewarmDisconnect(t, client, executor, sessionID)
 			},
 		)
 	}
@@ -498,78 +511,15 @@ func TestResponsesWebsocketMessageTooBigSubscriptionFollowsPrewarmReset(t *testi
 	for _, provider := range []string{"codex", "xai"} {
 		t.Run(
 			provider, func(t *testing.T) {
-				executor := &websocketUpstreamDisconnectExecutor{
-					provider:   provider,
-					subscribed: make(chan string, 2),
-				}
-				manager := coreauth.NewManager(nil, nil, nil)
-				manager.RegisterExecutor(executor)
-				const model = "message-too-big-prewarm-model"
-				auth := &coreauth.Auth{
-					ID: t.Name(), Provider: provider, Status: coreauth.StatusActive,
-					Attributes: map[string]string{"api_key": "synthetic-token", "websockets": "true"},
-				}
-				if _, err := manager.Register(context.Background(), auth); err != nil {
-					t.Fatal(err)
-				}
-				registry.GetGlobalRegistry().
-					RegisterClient(auth.ID, provider, []*registry.ModelInfo{{ID: model}})
-				t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(auth.ID) })
-				handler := NewResponsesAPIHandler(handlers.NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, manager))
-				router := gin.New()
-				router.GET("/v1/responses/ws", handler.ResponsesWebsocket)
+				router, manager, executor := newPrewarmDisconnectRouter(t, provider)
 				server := httptest.NewServer(router)
 				defer server.Close()
-				client, _, err := websocket.DefaultDialer.Dial(
-					"ws"+strings.TrimPrefix(server.URL, "http")+"/v1/responses/ws",
-					http.Header{"Session-Id": {t.Name()}},
-				)
-				if err != nil {
-					t.Fatal(err)
-				}
-				defer func() { _ = client.Close() }()
-				if err := client.SetReadDeadline(time.Now().Add(3 * time.Second)); err != nil {
-					t.Fatal(err)
-				}
-				var sessionID string
-				select {
-				case sessionID = <-executor.subscribed:
-				case <-time.After(time.Second):
-					t.Fatal("initial upstream disconnect subscription is missing")
-				}
+				client, sessionID := connectPrewarmSession(t, server, executor)
+				defer closeTestWebsocket(t, client)
 				executor.mu.Lock()
 				prior := executor.sessions[sessionID]
 				executor.mu.Unlock()
-				read := func(want string) {
-					t.Helper()
-					_, payload, err := client.ReadMessage()
-					if err != nil || gjson.GetBytes(payload, "type").String() != want {
-						t.Fatalf("event = %s, error = %v, want %s", payload, err, want)
-					}
-				}
-				if err := client.WriteMessage(
-					websocket.TextMessage, []byte(`{"type":"response.create","model":"`+model+
-						`","input":[{"type":"message","role":"user","content":"hello"}]}`),
-				); err != nil {
-					t.Fatal(err)
-				}
-				read(wsEventTypeCompleted)
-				updated, found := manager.GetByID(auth.ID)
-				if !found {
-					t.Fatal("registered credential is missing")
-				}
-				updated.Attributes["websockets"] = "false"
-				if _, err := manager.Update(context.Background(), updated); err != nil {
-					t.Fatal(err)
-				}
-				if err := client.WriteMessage(
-					websocket.TextMessage, []byte(`{"type":"response.create","model":"`+model+
-						`","generate":false,"input":[{"type":"message","role":"user","content":"prewarm"}]}`),
-				); err != nil {
-					t.Fatal(err)
-				}
-				read("response.created")
-				read(wsEventTypeDone)
+				sendPrewarmReset(t, client, manager)
 				select {
 				case currentID := <-executor.subscribed:
 					if currentID != sessionID {
@@ -584,17 +534,7 @@ func TestResponsesWebsocketMessageTooBigSubscriptionFollowsPrewarmReset(t *testi
 				if current == nil || current == prior {
 					t.Fatal("prewarm retained the retired upstream disconnect channel")
 				}
-				executor.TriggerDisconnect(
-					sessionID, &websocket.CloseError{
-						Code: websocket.CloseMessageTooBig, Text: "message too big",
-					},
-				)
-				_, _, err = client.ReadMessage()
-				var closeErr *websocket.CloseError
-				if !errors.As(err, &closeErr) || closeErr.Code != websocket.CloseMessageTooBig ||
-					closeErr.Text != "message too big" {
-					t.Fatalf("replacement downstream close = %v, want 1009/message too big", err)
-				}
+				checkPrewarmDisconnect(t, client, executor, sessionID)
 			},
 		)
 	}

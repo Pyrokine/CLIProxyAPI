@@ -22,6 +22,7 @@ import (
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/cache"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/clienterror"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/config"
+	"github.com/Pyrokine/CLIProxyAPI/v6/internal/logging"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/misc"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/runtime/executor/helps"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/signature"
@@ -266,11 +267,13 @@ type claudeStreamObserver interface {
 }
 
 type claudeStreamingValidator struct {
+	refusal         *statusErr
+	contentBlocks   map[int64]bool
+	responses       bool
 	hasData         bool
 	hasMessageStart bool
 	hasMessageDelta bool
 	hasMessageStop  bool
-	contentBlocks   map[int64]bool
 }
 
 func (v *claudeStreamingValidator) observe(line []byte) error {
@@ -351,8 +354,14 @@ func (v *claudeStreamingValidator) observe(line []byte) error {
 		}
 	case "message_delta", "message_stop":
 		if root.Get("type").Str == "message_delta" {
-			if refusal := claudePolicyRefusal(root.Get("delta")); refusal != nil {
-				return acceptedRequestError{responseStartedError{cause: claudeUpstreamSSEError{statusErr: *refusal}}}
+			delta := root.Get("delta")
+			if refusal := claudePolicyRefusal(delta, v.responses); refusal != nil {
+				if !v.responses || delta.Get("stop_reason").Str != "refusal" {
+					return acceptedRequestError{
+						responseStartedError{cause: claudeUpstreamSSEError{statusErr: *refusal}},
+					}
+				}
+				v.refusal = refusal
 			}
 		}
 		for _, open := range v.contentBlocks {
@@ -371,7 +380,10 @@ func (v *claudeStreamingValidator) observe(line []byte) error {
 	return nil
 }
 
-func claudePolicyRefusal(message gjson.Result) *statusErr {
+func claudePolicyRefusal(message gjson.Result, responses bool) *statusErr {
+	if responses && message.Get("stop_reason").Str == "refusal" {
+		return &statusErr{code: http.StatusBadRequest, msg: "Claude declined the request", requestScoped: true}
+	}
 	details := message.Get("stop_details")
 	if !details.IsObject() {
 		return nil
@@ -389,7 +401,7 @@ func claudePolicyRefusal(message gjson.Result) *statusErr {
 	}
 	text := "Claude declined the request under its content policy"
 	if explanation != "" {
-		text += ": " + explanation
+		text += ": " + logging.SafeDiagnosticForLog(explanation)
 	}
 	err := statusErr{code: http.StatusBadRequest, msg: text, requestScoped: true}
 	return &err
@@ -472,6 +484,7 @@ func consumeClaudeStream(
 	reverseMap map[string]string,
 	fastRequest bool,
 	statusCode int,
+	responses bool,
 	transform func([]byte) ([][]byte, error),
 	observer claudeStreamObserver,
 	threads ...*claudeThreadResponse,
@@ -495,7 +508,7 @@ func consumeClaudeStream(
 		}
 	}()
 
-	validator := &claudeStreamingValidator{}
+	validator := &claudeStreamingValidator{responses: responses}
 	terminalDelivered := false
 	scanner := bufio.NewScanner(body)
 	scanner.Buffer(nil, maxClaudeResponseBytes)
@@ -538,7 +551,7 @@ stream:
 				line = restoredLine
 			}
 			payloads, errTranslate := transform(bytes.Clone(line))
-			if errTranslate == nil {
+			if errTranslate == nil && validator.refusal == nil {
 				payloads, errTranslate = gate.forward(ctx, validator, line, payloads)
 			}
 			if errTranslate != nil {
@@ -604,6 +617,11 @@ stream:
 		outcome = claudeStreamOutcomeIncomplete
 		errValidate = wrapClaudeFastRequestError(fastRequest, statusCode, gate.response.afterResponse(errValidate))
 		sendClaudeStreamError(ctx, cfg, out, reporter, &streamUsage, errValidate)
+		return
+	}
+	if validator.refusal != nil {
+		outcome = claudeStreamOutcomeUpstreamError
+		streamUsage.publishFailure(ctx, reporter, *validator.refusal)
 		return
 	}
 	outcome = claudeStreamOutcomeComplete
@@ -1394,8 +1412,9 @@ func (e *ClaudeExecutor) Execute(
 	}
 	appendAPIResponseChunk(ctx, e.cfg, data)
 	var streamUsage claudeStreamUsageBuffer
+	var refusal *statusErr
 	if cr.translationStream {
-		validator := &claudeStreamingValidator{}
+		validator := &claudeStreamingValidator{responses: cr.responseFormat == sdktranslator.FormatOpenAIResponse}
 		var normalized bytes.Buffer
 		for remaining := data; len(remaining) > 0; {
 			frameLen := sseFrameLen(remaining)
@@ -1446,6 +1465,7 @@ func (e *ClaudeExecutor) Execute(
 			err = wrapClaudeFastRequestError(cr.fastRequest, httpResp.StatusCode, cr.thread.afterResponse(errValidate))
 			return resp, err
 		}
+		refusal = validator.refusal
 		data = normalized.Bytes()
 	} else {
 		observeResponseTokenEvent(ctx, data)
@@ -1459,7 +1479,9 @@ func (e *ClaudeExecutor) Execute(
 					http.StatusBadGateway, data, e.modelLevelCooling(), httpResp.Header,
 				)
 			case "message":
-				if refusal := claudePolicyRefusal(root); refusal != nil {
+				refusal = claudePolicyRefusal(root, cr.responseFormat == sdktranslator.FormatOpenAIResponse)
+				if refusal != nil && (cr.responseFormat != sdktranslator.FormatOpenAIResponse ||
+					root.Get("stop_reason").Str != "refusal") {
 					upstream = *refusal
 				}
 			}
@@ -1519,6 +1541,14 @@ func (e *ClaudeExecutor) Execute(
 			cr.reporter.publishFailureWithDetail(ctx, parseClaudeUsage(data), errTranslate)
 		}
 		return resp, errTranslate
+	}
+	if refusal != nil {
+		if cr.translationStream {
+			streamUsage.publishFailure(ctx, cr.reporter, *refusal)
+		} else {
+			cr.reporter.publishFailureWithDetail(ctx, parseClaudeUsage(data), *refusal)
+		}
+		return cliproxyexecutor.Response{Payload: out, Headers: httpResp.Header.Clone()}, nil
 	}
 	if errThread := cr.thread.finishMessage(ctx, data, out); errThread != nil {
 		err = wrapClaudeFastRequestError(cr.fastRequest, httpResp.StatusCode, cr.thread.afterResponse(errThread))
@@ -1663,6 +1693,7 @@ func (e *ClaudeExecutor) executeStreamWithObserver(
 			cr.oauthToolNamesReverseMap,
 			cr.fastRequest,
 			httpResp.StatusCode,
+			cr.responseFormat == sdktranslator.FormatOpenAIResponse,
 			transform,
 			observer,
 			cr.thread,

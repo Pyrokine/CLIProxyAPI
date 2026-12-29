@@ -9,7 +9,6 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
-	"time"
 
 	kimiauth "github.com/Pyrokine/CLIProxyAPI/v6/internal/auth/kimi"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/buildinfo"
@@ -39,18 +38,16 @@ func (r *kimiContextErrorReader) Read(_ []byte) (int, error) {
 	return 0, r.ctx.Err()
 }
 
-func waitForKimiUsageRecord(t *testing.T, records <-chan usage.Record, alias string) usage.Record {
+func kimiUsageContext(t *testing.T, alias string) (context.Context, func() usage.Record) {
 	t.Helper()
-	deadline := time.After(time.Second)
-	for {
-		select {
-		case record := <-records:
-			if record.Alias == alias {
-				return record
-			}
-		case <-deadline:
-			t.Fatalf("timed out waiting for Kimi usage record %q", alias)
+	ctx, finish := xaiOutcomeContext(t)
+	return usage.WithRequestedModelAlias(ctx, alias), func() usage.Record {
+		t.Helper()
+		records := finish()
+		if len(records) != 1 || records[0].Alias != alias {
+			t.Fatalf("预期 %q 恰有一笔用量，实际收到 %d 笔", alias, len(records))
 		}
+		return records[0]
 	}
 }
 
@@ -58,10 +55,8 @@ func TestKimiAIChatRecordsFinalNativeReasoningEffort(t *testing.T) {
 	for _, effort := range []string{"high", "none", "auto"} {
 		t.Run(
 			effort, func(t *testing.T) {
-				plugin := &captureUsagePlugin{records: make(chan usage.Record, 4)}
-				registerTestUsagePlugin(t, plugin)
 				alias := "kimi-ai-native-" + effort
-				ctx := usage.WithRequestedModelAlias(context.Background(), alias)
+				ctx, usageRecord := kimiUsageContext(t, alias)
 				var body []byte
 				ctx = util.WithRoundTripper(
 					ctx, kimiTokenRoundTripper(
@@ -118,7 +113,7 @@ func TestKimiAIChatRecordsFinalNativeReasoningEffort(t *testing.T) {
 				if wantType == "enabled" && gjson.GetBytes(body, "thinking.effort").String() != wantEffort {
 					t.Fatalf("final native effort changed: %s", body)
 				}
-				record := waitForKimiUsageRecord(t, plugin.records, alias)
+				record := usageRecord()
 				if record.Provider != "kimi-ai" || record.ReasoningEffort != wantEffort {
 					t.Fatalf(
 						"usage provider=%q effort=%q, want kimi-ai/%s; body=%s", record.Provider,
@@ -261,19 +256,7 @@ func TestKimiExecutorResponsesNormalizesCompleteToolBatch(t *testing.T) {
 						SourceFormat:   sdktranslator.FormatOpenAIResponse,
 						ResponseFormat: sdktranslator.FormatOpenAIResponse, Stream: stream,
 					}
-					if stream {
-						result, err := exec.ExecuteStream(ctx, auth, req, opts)
-						if err != nil {
-							t.Fatal(err)
-						}
-						for chunk := range result.Chunks {
-							if chunk.Err != nil {
-								t.Fatal(chunk.Err)
-							}
-						}
-					} else if _, err := exec.Execute(ctx, auth, req, opts); err != nil {
-						t.Fatal(err)
-					}
+					requireExecutorPayload(t, ctx, exec, auth, req, opts, stream)
 					items := gjson.GetBytes(upstreamBody, "input").Array()
 					if len(items) != 8 || items[2].Get("call_id").String() != "a" ||
 						items[3].Get("call_id").String() != "b" ||
@@ -301,13 +284,10 @@ func TestKimiExecutorResponsesNormalizesCompleteToolBatch(t *testing.T) {
 }
 
 func TestKimiExecutorResponsesPassthroughHeadersAndUsage(t *testing.T) {
-	plugin := &captureUsagePlugin{records: make(chan usage.Record, 4)}
-	registerTestUsagePlugin(t, plugin)
-
 	var upstreamURL string
 	var upstreamBody []byte
 	var upstreamHeaders http.Header
-	ctx := usage.WithRequestedModelAlias(context.Background(), "kimi-responses-passthrough")
+	ctx, usageRecord := kimiUsageContext(t, "kimi-responses-passthrough")
 	ctx = util.WithSessionID(ctx, "kimi-session")
 	ctx = util.WithRoundTripper(
 		ctx, kimiTokenRoundTripper(
@@ -383,7 +363,7 @@ func TestKimiExecutorResponsesPassthroughHeadersAndUsage(t *testing.T) {
 		t.Fatalf("response output text = %q, want hello world", got)
 	}
 
-	record := waitForKimiUsageRecord(t, plugin.records, "kimi-responses-passthrough")
+	record := usageRecord()
 	if record.Failed || record.Detail.InputTokens != 6 || record.Detail.OutputTokens != 4 ||
 		record.Detail.TotalTokens != 10 {
 		t.Fatalf("usage record = %#v", record)
@@ -451,9 +431,7 @@ func TestKimiExecutorResponsesFallsBackToGinDynamicHeaderSource(t *testing.T) {
 }
 
 func TestKimiExecutorResponsesWithoutUsageFinalizesZero(t *testing.T) {
-	plugin := &captureUsagePlugin{records: make(chan usage.Record, 2)}
-	registerTestUsagePlugin(t, plugin)
-	ctx := usage.WithRequestedModelAlias(context.Background(), "kimi-responses-no-usage")
+	ctx, usageRecord := kimiUsageContext(t, "kimi-responses-no-usage")
 	ctx = util.WithRoundTripper(
 		ctx, kimiTokenRoundTripper(
 			func(req *http.Request) (*http.Response, error) {
@@ -481,15 +459,10 @@ func TestKimiExecutorResponsesWithoutUsageFinalizesZero(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Execute() error = %v", err)
 	}
-	record := waitForKimiUsageRecord(t, plugin.records, "kimi-responses-no-usage")
+	record := usageRecord()
 	if record.Failed || record.Detail.InputTokens != 0 || record.Detail.OutputTokens != 0 ||
 		record.Detail.TotalTokens != 0 {
 		t.Fatalf("usage record = %#v, want successful zero usage", record)
-	}
-	select {
-	case duplicate := <-plugin.records:
-		t.Fatalf("duplicate usage record = %#v", duplicate)
-	case <-time.After(20 * time.Millisecond):
 	}
 }
 
@@ -497,11 +470,9 @@ func TestKimiExecutorResponsesStreamPreservesSSEAndTerminalUsage(t *testing.T) {
 	for _, eventType := range []string{"response.completed", "response.incomplete", "response.done"} {
 		t.Run(
 			eventType, func(t *testing.T) {
-				plugin := &captureUsagePlugin{records: make(chan usage.Record, 2)}
-				registerTestUsagePlugin(t, plugin)
 				alias := "kimi-stream-" + eventType
 				var upstreamBody []byte
-				ctx := usage.WithRequestedModelAlias(context.Background(), alias)
+				ctx, usageRecord := kimiUsageContext(t, alias)
 				ctx = util.WithRoundTripper(
 					ctx, kimiTokenRoundTripper(
 						func(req *http.Request) (*http.Response, error) {
@@ -559,7 +530,7 @@ func TestKimiExecutorResponsesStreamPreservesSSEAndTerminalUsage(t *testing.T) {
 				if !gjson.GetBytes(upstreamBody, "stream").Bool() {
 					t.Fatalf("upstream stream flag = false; body=%s", upstreamBody)
 				}
-				record := waitForKimiUsageRecord(t, plugin.records, alias)
+				record := usageRecord()
 				if record.Failed || record.Detail.InputTokens != 5 || record.Detail.OutputTokens != 7 ||
 					record.Detail.TotalTokens != 12 {
 					t.Fatalf("usage record = %#v", record)
@@ -570,9 +541,7 @@ func TestKimiExecutorResponsesStreamPreservesSSEAndTerminalUsage(t *testing.T) {
 }
 
 func TestKimiExecutorResponsesStreamReadErrorWinsOverUsage(t *testing.T) {
-	plugin := &captureUsagePlugin{records: make(chan usage.Record, 2)}
-	registerTestUsagePlugin(t, plugin)
-	ctx := usage.WithRequestedModelAlias(context.Background(), "kimi-stream-read-error")
+	ctx, usageRecord := kimiUsageContext(t, "kimi-stream-read-error")
 	ctx = util.WithRoundTripper(
 		ctx, kimiTokenRoundTripper(
 			func(req *http.Request) (*http.Response, error) {
@@ -608,7 +577,7 @@ func TestKimiExecutorResponsesStreamReadErrorWinsOverUsage(t *testing.T) {
 	if !errors.Is(streamErr, io.ErrUnexpectedEOF) {
 		t.Fatalf("stream error = %v, want unexpected EOF", streamErr)
 	}
-	record := waitForKimiUsageRecord(t, plugin.records, "kimi-stream-read-error")
+	record := usageRecord()
 	if !record.Failed || record.Detail.InputTokens != 3 ||
 		record.Detail.OutputTokens != 4 || record.Detail.TotalTokens != 7 {
 		t.Fatalf("usage record = %#v, want failed observed usage", record)
@@ -616,9 +585,8 @@ func TestKimiExecutorResponsesStreamReadErrorWinsOverUsage(t *testing.T) {
 }
 
 func TestKimiExecutorResponsesStreamCancellationFinalizesFailure(t *testing.T) {
-	plugin := &captureUsagePlugin{records: make(chan usage.Record, 2)}
-	registerTestUsagePlugin(t, plugin)
-	ctx, cancel := context.WithCancel(usage.WithRequestedModelAlias(context.Background(), "kimi-stream-cancel"))
+	ctx, usageRecord := kimiUsageContext(t, "kimi-stream-cancel")
+	ctx, cancel := context.WithCancel(ctx)
 	ctx = util.WithRoundTripper(
 		ctx, kimiTokenRoundTripper(
 			func(req *http.Request) (*http.Response, error) {
@@ -653,7 +621,7 @@ func TestKimiExecutorResponsesStreamCancellationFinalizesFailure(t *testing.T) {
 	if !errors.Is(streamErr, context.Canceled) {
 		t.Fatalf("stream error = %v, want context canceled", streamErr)
 	}
-	record := waitForKimiUsageRecord(t, plugin.records, "kimi-stream-cancel")
+	record := usageRecord()
 	if !record.Failed {
 		t.Fatalf("usage record = %#v, want failure", record)
 	}
@@ -2068,23 +2036,7 @@ func TestKimiResponseTranslationFailureMatchesUsage(t *testing.T) {
 						} else if resultErr != nil || !bytes.Equal(output, tc.output) {
 							t.Errorf("success changed: error=%v output=%s", resultErr, output)
 						}
-						if calls != 1 {
-							t.Errorf("calls=%d, want 1", calls)
-						}
-						records := finish()
-						if len(records) != 1 {
-							t.Fatalf("usage records=%d, want 1", len(records))
-						}
-						record := records[0]
-						if record.Failed != tc.failed || record.Completed == tc.failed ||
-							record.Detail.InputTokens != 7 ||
-							record.Detail.OutputTokens != 3 ||
-							record.Detail.TotalTokens != 10 {
-							t.Errorf("usage contradicts final outcome: %+v", record)
-						}
-						if tc.failed && record.Fail.Body == "" {
-							t.Errorf("failure reason missing: %+v", record)
-						}
+						assertTranslationUsage(t, calls, finish(), tc.failed)
 					},
 				)
 			}

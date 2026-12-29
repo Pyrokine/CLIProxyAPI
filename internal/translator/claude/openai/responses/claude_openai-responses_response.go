@@ -49,6 +49,7 @@ type claudeToResponsesState struct {
 	WebSearchByToolID map[string]*claudeResponsesWebSearchItem
 	WebSearchItems    []*claudeResponsesWebSearchItem
 	StopReason        string
+	Refusal           map[string]string
 	Fallbacks         translatorcommon.ClaudeFallbacks
 	// usage aggregation
 	Usage  claudeResponsesUsageTokens
@@ -946,8 +947,23 @@ func convertClaudeResponseToOpenAIResponses(
 	case "message_delta":
 		usage := root.Get("usage")
 		st.Usage.merge(usage)
-		if reason := root.Get("delta.stop_reason"); reason.Exists() {
-			st.StopReason = reason.String()
+		if reason := root.Get("delta.stop_reason"); reason.Type == gjson.String && reason.Str != "" {
+			st.StopReason = reason.Str
+			st.Refusal = nil
+			if strings.EqualFold(strings.TrimSpace(reason.Str), "refusal") {
+				details := root.Get("delta.stop_details")
+				code := strings.TrimSpace(details.Get("category").Str)
+				message := strings.TrimSpace(details.Get("explanation").Str)
+				if code != "" || message != "" {
+					if code == "" {
+						code = "refusal"
+					}
+					if message == "" {
+						message = "Claude refused the request."
+					}
+					st.Refusal = map[string]string{"code": code, "message": message}
+				}
+			}
 		}
 		if st.Fallbacks.Usage(usage, "") {
 			out = append(out, st.inProgress("", nextSeq()))
@@ -1012,6 +1028,9 @@ func convertClaudeResponseToOpenAIResponses(
 		}
 		if len(details) > 0 {
 			completed, _ = sjson.SetRawBytes(completed, "response.incomplete_details", details)
+			if st.Refusal != nil {
+				completed, _ = sjson.SetBytes(completed, "response.error", st.Refusal)
+			}
 		}
 		if request := pickRequestJSON(originalRequestRawJSON, requestRawJSON); len(request) > 0 {
 			completed = translatorcommon.EchoRequestFields(completed, gjson.ParseBytes(request), "response.")
@@ -1144,6 +1163,9 @@ func convertClaudeResponseToOpenAIResponsesNonStream(
 		}
 		delta := []byte(`{"type":"message_delta","delta":{}}`)
 		delta, _ = sjson.SetBytes(delta, "delta.stop_reason", native.Get("stop_reason").String())
+		if details := native.Get("stop_details"); details.IsObject() {
+			delta, _ = sjson.SetRawBytes(delta, "delta.stop_details", []byte(details.Raw))
+		}
 		if usage := native.Get("usage"); usage.Exists() {
 			delta, _ = sjson.SetRawBytes(delta, "usage", []byte(usage.Raw))
 		}
