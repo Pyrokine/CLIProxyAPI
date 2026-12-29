@@ -75,27 +75,29 @@ func (e *compactCaptureExecutor) HttpRequest(context.Context, *coreauth.Auth, *h
 	return nil, errors.New("not implemented")
 }
 
-func TestOpenAIResponsesCompactRejectsStream(t *testing.T) {
-	gin.SetMode(gin.TestMode)
-	executor := &compactCaptureExecutor{}
+func newCompactTestRouter(t *testing.T, id string, executor *compactCaptureExecutor) *gin.Engine {
+	t.Helper()
 	manager := coreauth.NewManager(nil, nil, nil)
 	manager.RegisterExecutor(executor)
 
-	auth := &coreauth.Auth{ID: "auth1", Provider: executor.Identifier(), Status: coreauth.StatusActive}
+	auth := &coreauth.Auth{ID: id, Provider: executor.Identifier(), Status: coreauth.StatusActive}
 	if _, err := manager.Register(context.Background(), auth); err != nil {
 		t.Fatalf("Register auth: %v", err)
 	}
 	registry.GetGlobalRegistry().RegisterClient(auth.ID, auth.Provider, []*registry.ModelInfo{{ID: "test-model"}})
-	t.Cleanup(
-		func() {
-			registry.GetGlobalRegistry().UnregisterClient(auth.ID)
-		},
-	)
+	t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(auth.ID) })
 
 	base := handlers.NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, manager)
 	h := NewResponsesAPIHandler(base)
 	router := gin.New()
 	router.POST("/v1/responses/compact", h.Compact)
+	return router
+}
+
+func TestOpenAIResponsesCompactRejectsStream(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	executor := &compactCaptureExecutor{}
+	router := newCompactTestRouter(t, "auth1", executor)
 
 	req := httptest.NewRequest(
 		http.MethodPost, "/v1/responses/compact", strings.NewReader(`{"model":"test-model","stream":true}`),
@@ -115,24 +117,7 @@ func TestOpenAIResponsesCompactRejectsStream(t *testing.T) {
 func TestOpenAIResponsesCompactExecute(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	executor := &compactCaptureExecutor{}
-	manager := coreauth.NewManager(nil, nil, nil)
-	manager.RegisterExecutor(executor)
-
-	auth := &coreauth.Auth{ID: "auth2", Provider: executor.Identifier(), Status: coreauth.StatusActive}
-	if _, err := manager.Register(context.Background(), auth); err != nil {
-		t.Fatalf("Register auth: %v", err)
-	}
-	registry.GetGlobalRegistry().RegisterClient(auth.ID, auth.Provider, []*registry.ModelInfo{{ID: "test-model"}})
-	t.Cleanup(
-		func() {
-			registry.GetGlobalRegistry().UnregisterClient(auth.ID)
-		},
-	)
-
-	base := handlers.NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, manager)
-	h := NewResponsesAPIHandler(base)
-	router := gin.New()
-	router.POST("/v1/responses/compact", h.Compact)
+	router := newCompactTestRouter(t, "auth2", executor)
 
 	req := httptest.NewRequest(
 		http.MethodPost, "/v1/responses/compact", strings.NewReader(`{"model":"test-model","input":"hello"}`),

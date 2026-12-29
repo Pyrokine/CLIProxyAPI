@@ -398,6 +398,8 @@ type CodexClientConfig struct {
 type ClaudeCodeConfig struct {
 	// DisableCloakingModelList disables model ID cloaking in Anthropic model list responses.
 	DisableCloakingModelList bool `yaml:"disable-cloaking-model-list" json:"disable-cloaking-model-list"`
+	// GPTNativeCompaction 仅将 Claude Code 明确标记的自动压缩交给原生 Codex
+	GPTNativeCompaction bool `yaml:"gpt-native-compaction" json:"gpt-native-compaction"`
 }
 
 // StreamingConfig holds server streaming behavior configuration.

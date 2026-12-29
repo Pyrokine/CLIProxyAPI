@@ -228,6 +228,36 @@ func TestConfigYAMLConditionalWriteAcceptsCurrentETag(t *testing.T) {
 	}
 }
 
+func TestConfigYAMLClaudeGPTCompaction(t *testing.T) {
+	handler, _ := newConditionalConfigYAMLHandler(t)
+	for _, value := range []string{"true", "false"} {
+		get := httptest.NewRecorder()
+		reader, _ := gin.CreateTestContext(get)
+		reader.Request = httptest.NewRequest(http.MethodGet, "/config.yaml", nil)
+		handler.GetConfigYAML(reader)
+		if get.Code != http.StatusOK || get.Header().Get("ETag") == "" {
+			t.Fatalf("configuration snapshot unavailable: %d", get.Code)
+		}
+		body := "port: 8317\nclaude-code:\n  disable-cloaking-model-list: true\n" +
+			"  gpt-native-compaction: " + value + "\n"
+		put := httptest.NewRecorder()
+		writer, _ := gin.CreateTestContext(put)
+		writer.Request = httptest.NewRequest(http.MethodPut, "/config.yaml", strings.NewReader(body))
+		writer.Request.Header.Set("Content-Type", "application/yaml")
+		writer.Request.Header.Set("If-Match", get.Header().Get("ETag"))
+		handler.PutConfigYAML(writer)
+		settings := handler.configSnapshot().ClaudeCode
+		if put.Code != http.StatusOK || settings.GPTNativeCompaction != (value == "true") ||
+			!settings.DisableCloakingModelList {
+			t.Fatalf("save %s: HTTP %d, settings=%+v", value, put.Code, settings)
+		}
+		stored, err := config.LoadConfigOptional(handler.configFilePath, false)
+		if err != nil || stored.ClaudeCode != settings {
+			t.Fatalf("reload %s: settings changed, err=%v", value, err)
+		}
+	}
+}
+
 func TestConfigYAMLTypedSettingsSurviveRedactedRoundTrip(t *testing.T) {
 	const clientKey = "sk-synthetic-client-secret-for-limits"
 	const providerKey = "sk-synthetic-upstream-secret-for-model"

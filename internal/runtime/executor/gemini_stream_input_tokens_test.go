@@ -20,7 +20,6 @@ import (
 	core "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/executor"
 	"github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/usage"
 	"github.com/Pyrokine/CLIProxyAPI/v6/sdk/translator"
-	"github.com/tidwall/gjson"
 )
 
 func TestGeminiStreamEstimatesInitialClaudeInputTokens(t *testing.T) {
@@ -126,29 +125,7 @@ func TestGeminiStreamEstimatesInitialClaudeInputTokens(t *testing.T) {
 					if err != nil {
 						t.Fatal(err)
 					}
-					starts, stops := 0, 0
-					var initial int64
-					var finalUsage gjson.Result
-					for chunk := range stream.Chunks {
-						if chunk.Err != nil {
-							t.Fatal(chunk.Err)
-						}
-						for line := range strings.SplitSeq(string(chunk.Payload), "\n") {
-							if !strings.HasPrefix(line, "data:") {
-								continue
-							}
-							event := gjson.Parse(strings.TrimSpace(strings.TrimPrefix(line, "data:")))
-							switch event.Get("type").String() {
-							case "message_start":
-								starts++
-								initial = event.Get("message.usage.input_tokens").Int()
-							case "message_delta":
-								finalUsage = event.Get("usage")
-							case "message_stop":
-								stops++
-							}
-						}
-					}
+					starts, stops, initial, finalUsage := readClaudeInputUsage(t, stream)
 					if calls != 1 || starts != 1 || initial != expected || stops != 1 {
 						t.Errorf(
 							"calls=%d starts=%d initial=%d want=%d stops=%d",

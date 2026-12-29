@@ -453,6 +453,58 @@ func configureCodexReadHeartbeats(conn *websocket.Conn, active func() bool) {
 	)
 }
 
+type codexWebsocketRequest struct {
+	codexResponsesBodyResult
+	url          string
+	headers      http.Header
+	modelHeaders map[string]string
+	identity     codexIdentityConfuseState
+	replayScope  codexReasoningReplayScope
+}
+
+func (e *codexWebsocketsExecutor) prepareWebsocketRequest(
+	ctx context.Context, auth *cliproxyauth.Auth, req *cliproxyexecutor.Request, opts cliproxyexecutor.Options,
+	baseModel, apiKey, baseURL string, stream, converted bool,
+) (context.Context, codexWebsocketRequest, error) {
+	ctx = e.withCodexCommentary(ctx, auth, *req, opts, baseModel, baseURL)
+	prepared, err := codexResponsesBody(
+		ctx, e.cfg, auth, baseModel, req.Model, e.Identifier(), opts.SourceFormat, opts, *req, stream, true,
+	)
+	if err != nil {
+		return ctx, codexWebsocketRequest{}, err
+	}
+	prepared.converted = converted
+	finalize := codexPayloadFinalizer(ctx, e.cfg, &prepared, req, opts, e.Identifier())
+	body, err := finalize(prepared.Body)
+	if err != nil {
+		return ctx, codexWebsocketRequest{}, err
+	}
+	ctx = codexCommentaryAfterModelSelection(ctx, baseModel, body)
+	body, replayScope, err := applyCodexReasoningReplayCacheRequired(ctx, auth, opts.SourceFormat, *req, opts, body)
+	if err != nil {
+		return ctx, codexWebsocketRequest{}, err
+	}
+	wsURL, err := buildCodexResponsesWebsocketURL(strings.TrimSuffix(baseURL, "/") + "/responses")
+	if err != nil {
+		return ctx, codexWebsocketRequest{}, err
+	}
+	body, headers, identity, modelHeaders := e.websocketRequestData(
+		ctx, auth, apiKey, *req, opts, prepared.OriginalPayload, body, prepared.Native,
+	)
+	if codexNativeResponsesRoute(ctx, auth, baseURL) {
+		if err := validateCodexHostedImages(
+			body, headers, gjson.GetBytes(body, "model").Str, codexImageConfig(e.cfg, auth),
+		); err != nil {
+			return ctx, codexWebsocketRequest{}, err
+		}
+	}
+	prepared.Body = body
+	return ctx, codexWebsocketRequest{
+		codexResponsesBodyResult: prepared, url: wsURL, headers: headers, modelHeaders: modelHeaders,
+		identity: identity, replayScope: replayScope,
+	}, nil
+}
+
 func (e *codexWebsocketsExecutor) Execute(
 	ctx context.Context,
 	auth *cliproxyauth.Auth,
@@ -472,7 +524,7 @@ func (e *codexWebsocketsExecutor) Execute(
 	if err != nil {
 		return resp, err
 	}
-	if state := codexCompactionFromContext(ctx); state != nil && state.summary {
+	if codexCompactionFromContext(ctx).generating() {
 		return e.codexExecutor.executeResponse(ctx, auth, req, opts, baseModel, apiKey, baseURL)
 	}
 
@@ -486,46 +538,15 @@ func (e *codexWebsocketsExecutor) Execute(
 		}
 	}()
 
-	from := opts.SourceFormat
+	ctx, prepared, err := e.prepareWebsocketRequest(
+		ctx, auth, &req, opts, baseModel, apiKey, baseURL, false, converted,
+	)
+	if err != nil {
+		return resp, err
+	}
 	to := sdktranslator.FromString("codex")
-	ctx = e.withCodexCommentary(ctx, auth, req, opts, baseModel, baseURL)
-	prepared, err := codexResponsesBody(
-		ctx, e.cfg, auth, baseModel, req.Model, e.Identifier(), from, opts, req, false, true,
-	)
-	if err != nil {
-		return resp, err
-	}
-	prepared.converted = converted
-	finalize := codexPayloadFinalizer(ctx, e.cfg, &prepared, &req, opts, e.Identifier())
-	body, err := finalize(prepared.Body)
-	if err != nil {
-		return resp, err
-	}
-	ctx = codexCommentaryAfterModelSelection(ctx, baseModel, body)
-	originalPayload := prepared.OriginalPayload
-	body, replayScope, errReplay := applyCodexReasoningReplayCacheRequired(ctx, auth, from, req, opts, body)
-	if errReplay != nil {
-		return resp, errReplay
-	}
-
-	httpURL := strings.TrimSuffix(baseURL, "/") + "/responses"
-	wsURL, err := buildCodexResponsesWebsocketURL(httpURL)
-	if err != nil {
-		return resp, err
-	}
-
-	body, wsHeaders, identityState, modelHeaders := e.websocketRequestData(
-		ctx, auth, apiKey, req, opts, originalPayload, body, prepared.Native,
-	)
-	if codexNativeResponsesRoute(ctx, auth, baseURL) {
-		if err := validateCodexHostedImages(
-			body, wsHeaders, gjson.GetBytes(body, "model").Str, codexImageConfig(e.cfg, auth),
-		); err != nil {
-			return resp, err
-		}
-	}
-	reporter.setTranslatedReasoningEffort(body, to.String())
-	clientBody := body
+	reporter.setTranslatedReasoningEffort(prepared.Body, to.String())
+	wsURL, wsHeaders := prepared.url, prepared.headers
 
 	var authID string
 	if auth != nil {
@@ -540,7 +561,7 @@ func (e *codexWebsocketsExecutor) Execute(
 		defer sess.reqMu.Unlock()
 	}
 
-	wsReqBody := buildCodexWebsocketRequestBody(body)
+	wsReqBody := buildCodexWebsocketRequestBody(prepared.Body)
 	wsReqLog := codexWebsocketRequestLog(wsURL, wsHeaders, wsReqBody, e.Identifier(), auth)
 	recordUpstreamRequest(ctx, e.cfg, wsURL, wsHeaders.Clone(), wsReqBody, e.Identifier(), auth)
 	recordAPIWebsocketRequest(ctx, e.cfg, wsReqLog)
@@ -563,7 +584,8 @@ func (e *codexWebsocketsExecutor) Execute(
 		}
 	} else {
 		conn, connCloser, respHS, errDial = e.ensureUpstreamConn(
-			context.WithValue(ctx, codexModelHeadersContextKey{}, modelHeaders), auth, sess, authID, wsURL, wsHeaders,
+			context.WithValue(ctx, codexModelHeadersContextKey{}, prepared.modelHeaders),
+			auth, sess, authID, wsURL, wsHeaders,
 		)
 	}
 	if errDial != nil {
@@ -616,7 +638,7 @@ func (e *codexWebsocketsExecutor) Execute(
 			(prepared.OptimizedMultiAgentV2 || sess.isMultiAgentV2Optimized(conn))
 	}
 
-	effortUpdate := sess.continuationEffort(conn, body, reporter)
+	effortUpdate := sess.continuationEffort(conn, prepared.Body, reporter)
 	if errSend := writeCodexRequest(ctx, sess, conn, connCloser, wsReqBody); errSend != nil {
 		if ctx.Err() == nil {
 			errSend = mapCodexWebsocketWriteError(sess, conn, errSend)
@@ -694,10 +716,10 @@ func (e *codexWebsocketsExecutor) Execute(
 		payload = normalizeCodexCompletionEvent(payload)
 		observedUsage.observeOpenAIEvent(payload)
 		if wsErr, ok := parseCodexWebsocketError(payload); ok {
-			wsErr = codexStreamErrorAfterOutput(wsErr, sawOutput)
+			wsErr = codexStreamErrorAfterOutput(claudeGPTReplayError(ctx, payload, wsErr), sawOutput)
 			if errClearReplay := clearCodexReasoningReplayOnInvalidSignature(
 				ctx,
-				replayScope,
+				prepared.replayScope,
 				statusErrCode(wsErr),
 				[]byte(wsErr.Error()),
 			); errClearReplay != nil {
@@ -726,8 +748,9 @@ func (e *codexWebsocketsExecutor) Execute(
 			}
 			var param any
 			out := sdktranslator.TranslateNonStream(
-				ctx, to, cliproxyexecutor.ResponseFormatOrSource(opts), req.Model, originalPayload, clientBody,
-				applyCodexIdentityExposeResponsePayload(payload, identityState), &param,
+				ctx, to, cliproxyexecutor.ResponseFormatOrSource(opts), req.Model,
+				prepared.OriginalPayload, prepared.Body,
+				applyCodexIdentityExposeResponsePayload(payload, prepared.identity), &param,
 			)
 			if errTranslate := sdktranslator.ResponseTranslationError(&param); errTranslate != nil ||
 				len(out) == 0 {
@@ -743,7 +766,8 @@ func (e *codexWebsocketsExecutor) Execute(
 				return resp, errTranslate
 			}
 			if eventType == "response.completed" {
-				cacheCodexReasoningReplayFromCompleted(ctx, replayScope, payload)
+				prepared.persistent.RememberToolCall(ctx, payload)
+				cacheCodexReasoningReplayFromCompleted(ctx, prepared.replayScope, payload)
 			}
 			observeResponseTokenEvent(ctx, payload)
 			reporter.observeResponseModel(payload)
@@ -751,7 +775,9 @@ func (e *codexWebsocketsExecutor) Execute(
 				reporter.publish(ctx, detail)
 			}
 			reporter.ensurePublished(ctx)
-			publishCodexImageToolUsage(ctx, reporter, clientBody, payload, outputItemsByIndex, outputItemsFallback)
+			publishCodexImageToolUsage(
+				ctx, reporter, prepared.Body, payload, outputItemsByIndex, outputItemsFallback,
+			)
 			sess.rememberEffort(conn, payload, effortUpdate)
 			resp = cliproxyexecutor.Response{Payload: out}
 			if converted {
@@ -789,7 +815,7 @@ func (e *codexWebsocketsExecutor) ExecuteStream(
 	if err != nil {
 		return resp, err
 	}
-	if state := codexCompactionFromContext(ctx); state != nil && state.summary {
+	if codexCompactionFromContext(ctx).generating() {
 		return e.codexExecutor.streamLocalCompaction(ctx, auth, req, opts, baseModel, apiKey, baseURL)
 	}
 
@@ -803,47 +829,17 @@ func (e *codexWebsocketsExecutor) ExecuteStream(
 		}
 	}()
 
+	ctx, prepared, err := e.prepareWebsocketRequest(
+		ctx, auth, &req, opts, baseModel, apiKey, baseURL, true, converted,
+	)
+	if err != nil {
+		return resp, err
+	}
 	from := opts.SourceFormat
-	to := sdktranslator.FromString("codex")
-	ctx = e.withCodexCommentary(ctx, auth, req, opts, baseModel, baseURL)
-	prepared, err := codexResponsesBody(
-		ctx, e.cfg, auth, baseModel, req.Model, e.Identifier(), from, opts, req, true, true,
-	)
-	if err != nil {
-		return nil, err
-	}
-	prepared.converted = converted
-	finalize := codexPayloadFinalizer(ctx, e.cfg, &prepared, &req, opts, e.Identifier())
-	body, err := finalize(prepared.Body)
-	if err != nil {
-		return nil, err
-	}
-	ctx = codexCommentaryAfterModelSelection(ctx, baseModel, body)
-	originalPayload := prepared.OriginalPayload
-	body, replayScope, errReplay := applyCodexReasoningReplayCacheRequired(ctx, auth, from, req, opts, body)
-	if errReplay != nil {
-		return nil, errReplay
-	}
 	isGrokClient := grokbuild.IsGrokClientContext(ctx, opts.Headers)
-
-	httpURL := strings.TrimSuffix(baseURL, "/") + "/responses"
-	wsURL, err := buildCodexResponsesWebsocketURL(httpURL)
-	if err != nil {
-		return nil, err
-	}
-
-	body, wsHeaders, identityState, modelHeaders := e.websocketRequestData(
-		ctx, auth, apiKey, req, opts, originalPayload, body, prepared.Native,
-	)
-	if codexNativeResponsesRoute(ctx, auth, baseURL) {
-		if err := validateCodexHostedImages(
-			body, wsHeaders, gjson.GetBytes(body, "model").Str, codexImageConfig(e.cfg, auth),
-		); err != nil {
-			return nil, err
-		}
-	}
-	reporter.setTranslatedReasoningEffort(body, to.String())
-	clientBody := body
+	to := sdktranslator.FromString("codex")
+	reporter.setTranslatedReasoningEffort(prepared.Body, to.String())
+	wsURL, wsHeaders := prepared.url, prepared.headers
 
 	// noinspection GoDfaConstantCondition,GoMaybeNil — sess may or may not be nil depending on runtime path.
 	executionSessionID := executionSessionIDFromOptions(opts)
@@ -855,7 +851,7 @@ func (e *codexWebsocketsExecutor) ExecuteStream(
 		}
 	}
 
-	wsReqBody := buildCodexWebsocketRequestBody(body)
+	wsReqBody := buildCodexWebsocketRequestBody(prepared.Body)
 	wsReqLog := codexWebsocketRequestLog(wsURL, wsHeaders, wsReqBody, e.Identifier(), auth)
 	recordUpstreamRequest(ctx, e.cfg, wsURL, wsHeaders.Clone(), wsReqBody, e.Identifier(), auth)
 	recordAPIWebsocketRequest(ctx, e.cfg, wsReqLog)
@@ -882,7 +878,8 @@ func (e *codexWebsocketsExecutor) ExecuteStream(
 		sess.connMu.Unlock()
 	} else {
 		conn, connCloser, respHS, errDial = e.ensureUpstreamConn(
-			context.WithValue(ctx, codexModelHeadersContextKey{}, modelHeaders), auth, sess, authID, wsURL, wsHeaders,
+			context.WithValue(ctx, codexModelHeadersContextKey{}, prepared.modelHeaders),
+			auth, sess, authID, wsURL, wsHeaders,
 		)
 	}
 	if errDial != nil {
@@ -929,7 +926,7 @@ func (e *codexWebsocketsExecutor) ExecuteStream(
 			(prepared.OptimizedMultiAgentV2 || sess.isMultiAgentV2Optimized(conn))
 	}
 
-	effortUpdate := sess.continuationEffort(conn, body, reporter)
+	effortUpdate := sess.continuationEffort(conn, prepared.Body, reporter)
 	if errSend := writeCodexRequest(ctx, sess, conn, connCloser, wsReqBody); errSend != nil {
 		if ctx.Err() == nil {
 			errSend = mapCodexWebsocketWriteError(sess, conn, errSend)
@@ -1073,7 +1070,7 @@ func (e *codexWebsocketsExecutor) ExecuteStream(
 			helps.EmitWebSocketResponseEvent(ctx, opts, auth, e.Identifier(), req.Model, payload)
 			responseStarted = true
 			appendAPIWebsocketResponse(ctx, e.cfg, payload)
-			payload = applyCodexIdentityConfuseResponsePayload(payload, identityState)
+			payload = applyCodexIdentityConfuseResponsePayload(payload, prepared.identity)
 			payload = helps.RestoreCodexMultiAgentV2Response(payload, restoreMultiAgentV2)
 			appendAPIResponseChunk(ctx, e.cfg, payload)
 
@@ -1102,10 +1099,10 @@ func (e *codexWebsocketsExecutor) ExecuteStream(
 					_ = failContext()
 					return
 				}
-				wsErr = codexStreamErrorAfterOutput(wsErr, sawOutput)
+				wsErr = codexStreamErrorAfterOutput(claudeGPTReplayError(ctx, payload, wsErr), sawOutput)
 				if errClearReplay := clearCodexReasoningReplayOnInvalidSignature(
 					ctx,
-					replayScope,
+					prepared.replayScope,
 					statusErrCode(wsErr),
 					[]byte(wsErr.Error()),
 				); errClearReplay != nil {
@@ -1139,7 +1136,7 @@ func (e *codexWebsocketsExecutor) ExecuteStream(
 				chunk := cliproxyexecutor.StreamChunk{
 					Payload: helps.EnsureResponsesUsageDetails(
 						applyCodexIdentityExposeResponsePayload(
-							payload, identityState,
+							payload, prepared.identity,
 						),
 					),
 				}
@@ -1189,6 +1186,9 @@ func (e *codexWebsocketsExecutor) ExecuteStream(
 					}
 					sess.rememberEffort(conn, payload, effortUpdate)
 					usageCtx := context.WithoutCancel(ctx)
+					if eventType == "response.completed" || eventType == "response.done" {
+						prepared.persistent.RememberToolCall(usageCtx, payload)
+					}
 					observeResponseTokenEvent(ctx, payload)
 					reporter.observeResponseModel(payload)
 					if hasUsage {
@@ -1197,7 +1197,7 @@ func (e *codexWebsocketsExecutor) ExecuteStream(
 						reporter.ensurePublished(usageCtx)
 					}
 					publishCodexImageToolUsage(
-						usageCtx, reporter, clientBody, payload, outputItemsByIndex, outputItemsFallback,
+						usageCtx, reporter, prepared.Body, payload, outputItemsByIndex, outputItemsFallback,
 					)
 					return
 				}
@@ -1216,11 +1216,12 @@ func (e *codexWebsocketsExecutor) ExecuteStream(
 				line = transformed
 			}
 			chunks := sdktranslator.TranslateStream(
-				ctx, to, cliproxyexecutor.ResponseFormatOrSource(opts), req.Model, originalPayload, clientBody,
-				applyCodexIdentityExposeResponsePayload(line, identityState), &param,
+				ctx, to, cliproxyexecutor.ResponseFormatOrSource(opts), req.Model,
+				prepared.OriginalPayload, prepared.Body,
+				applyCodexIdentityExposeResponsePayload(line, prepared.identity), &param,
 			)
 			chunks = estimateClaudeStreamInputTokens(
-				ctx, chunks, originalPayload, &inputTokensHandled, finalClaudeFormat,
+				ctx, chunks, prepared.OriginalPayload, &inputTokensHandled, finalClaudeFormat,
 			)
 			if errTranslate := sdktranslator.ResponseTranslationError(&param); errTranslate != nil {
 				errTranslate = markResponseStarted(errTranslate)
@@ -1245,7 +1246,8 @@ func (e *codexWebsocketsExecutor) ExecuteStream(
 			if eventType == "response.completed" || eventType == "response.done" ||
 				eventType == "response.incomplete" {
 				if eventType == "response.completed" {
-					cacheCodexReasoningReplayFromCompleted(ctx, replayScope, completedUsagePayload)
+					prepared.persistent.RememberToolCall(ctx, completedUsagePayload)
+					cacheCodexReasoningReplayFromCompleted(ctx, prepared.replayScope, completedUsagePayload)
 				}
 				sess.rememberEffort(conn, completedUsagePayload, effortUpdate)
 				observeResponseTokenEvent(ctx, completedUsagePayload)
@@ -1256,7 +1258,7 @@ func (e *codexWebsocketsExecutor) ExecuteStream(
 					reporter.ensurePublished(ctx)
 				}
 				publishCodexImageToolUsage(
-					ctx, reporter, clientBody, completedUsagePayload, outputItemsByIndex, outputItemsFallback,
+					ctx, reporter, prepared.Body, completedUsagePayload, outputItemsByIndex, outputItemsFallback,
 				)
 				return
 			}
@@ -1278,7 +1280,7 @@ func (e *codexWebsocketsExecutor) websocketRequestData(
 		body, _ = sjson.DeleteBytes(body, "background")
 		return body, headers, codexIdentityConfuseState{}, nil
 	}
-	body, headers := applyCodexPromptCacheHeadersWithContext(ctx, opts.SourceFormat, req, body, opts.Headers)
+	body, headers := applyCodexPromptCacheHeadersWithContext(ctx, opts.SourceFormat, req, body, opts.Headers, auth)
 	body, identity := applyCodexIdentityConfuseBody(
 		e.cfg, auth, original, body, req.Metadata[codexConfiguredPromptCacheMetadataKey] == true,
 	)
@@ -1510,7 +1512,7 @@ func applyCodexPromptCacheHeaders(
 	req cliproxyexecutor.Request,
 	rawJSON []byte,
 ) ([]byte, http.Header) {
-	return applyCodexPromptCacheHeadersWithContext(context.Background(), from, req, rawJSON, nil)
+	return applyCodexPromptCacheHeadersWithContext(context.Background(), from, req, rawJSON, nil, nil)
 }
 
 func applyCodexPromptCacheHeadersWithContext(
@@ -1519,6 +1521,7 @@ func applyCodexPromptCacheHeadersWithContext(
 	req cliproxyexecutor.Request,
 	rawJSON []byte,
 	requestHeaders http.Header,
+	auth *cliproxyauth.Auth,
 ) ([]byte, http.Header) {
 	headers := http.Header{}
 	if len(rawJSON) == 0 {
@@ -1539,23 +1542,37 @@ func applyCodexPromptCacheHeadersWithContext(
 	}
 	var cache codexCache
 	modelScoped := false
-	if shouldUseImplicitCodexConversationCache(from, modelName) {
+	chat := sourceFormatEqual(from, sdktranslator.FormatOpenAI)
+	claude := sourceFormatEqual(from, sdktranslator.FormatClaude)
+	var headerSession string
+	if chat || claude {
+		headerSession = codexHeaderSession(ctx, req.Metadata, requestHeaders)
+	}
+	// Claude Code has a per-agent scope. A legacy user_id alone can span several sessions.
+	if shouldUseImplicitCodexConversationCache(from, modelName) &&
+		(headerSession == "" || helps.ExtractClaudeCodeSessionID(ctx, req.Payload, requestHeaders) != "") {
 		cache, modelScoped = codexPromptCacheFromClaudeRequest(ctx, modelName, req.Payload, requestHeaders)
-	} else if sourceFormatEqual(from, sdktranslator.FormatOpenAIResponse) ||
-		sourceFormatEqual(from, sdktranslator.FormatOpenAI) || sourceFormatEqual(from, sdktranslator.FormatCodex) {
+	}
+	if cache.ID == "" && (chat || claude || sourceFormatEqual(from, sdktranslator.FormatOpenAIResponse) ||
+		sourceFormatEqual(from, sdktranslator.FormatCodex)) {
 		cache.ID = cliproxysession.NormalizeExplicitID(gjson.GetBytes(req.Payload, "prompt_cache_key").String())
+	}
+	if cache.ID == "" && headerSession != "" {
+		cache.ID = uuid.NewSHA1(uuid.NameSpaceOID, []byte("codex:header-session\x00"+headerSession)).String()
 	}
 	if cache.ID == "" {
 		cache.ID = helps.ProviderSessionUUID("codex", req.Metadata)
 	}
-	if cache.ID == "" && sourceFormatEqual(from, sdktranslator.FormatOpenAI) {
+	if cache.ID == "" && chat {
 		cache, _ = codexPromptCacheFromOpenAIAPIKey(ctx)
 	}
 	if cache.ID == "" {
 		cache.ID = cliproxysession.NormalizeExplicitID(gjson.GetBytes(rawJSON, "prompt_cache_key").String())
 	}
 	if cache.ID != "" {
-		if !modelScoped && codexPromptCacheModelName(modelName) != "" {
+		if owner, _ := codexCacheOwner(ctx, auth, modelName, req.Metadata); owner != "" {
+			cache.ID = uuid.NewSHA1(uuid.NameSpaceOID, []byte("codex:prompt-cache\x00"+owner+"\x00"+cache.ID)).String()
+		} else if !modelScoped && codexPromptCacheModelName(modelName) != "" {
 			cache.ID = uuid.NewSHA1(
 				uuid.NameSpaceOID, []byte(strings.Join(
 					[]string{

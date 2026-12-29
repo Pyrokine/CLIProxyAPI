@@ -4191,7 +4191,7 @@ func (m *Manager) Execute(
 		)
 	}
 	ctx = m.withHomeRefreshClient(ctx)
-	ctx, providers, opts, errThread := m.planClaudeThread(ctx, providers, req, opts)
+	ctx, providers, opts, errThread := m.planClaudeRequest(ctx, providers, req, opts)
 	if errThread != nil {
 		return cliproxyexecutor.Response{}, errThread
 	}
@@ -4258,9 +4258,6 @@ func (m *Manager) ExecuteCount(
 	ctx, flight := m.beginStandaloneInFlight(ctx)
 	defer flight.end()
 	opts.CountTokens = true
-	if _, err := cliproxysession.ParseClaudeThreadRequest(req, opts); err != nil {
-		return cliproxyexecutor.Response{}, err
-	}
 	opts = ensureRouteTraceState(opts)
 	req, opts = cliproxysession.Enrich(req, opts)
 	if !util.HasExplicitSessionID(ctx) {
@@ -4270,6 +4267,10 @@ func (m *Manager) ExecuteCount(
 		)
 	}
 	ctx = m.withHomeRefreshClient(ctx)
+	ctx, providers, opts, err := m.planClaudeRequest(ctx, providers, req, opts)
+	if err != nil {
+		return cliproxyexecutor.Response{}, err
+	}
 	opts = ensureRequestedModelMetadata(opts, req.Model)
 	opts = bindRouteTraceRootMetadata(opts)
 	response, err := retryWithCooldown(
@@ -4353,7 +4354,7 @@ func (m *Manager) ExecuteStream(
 		)
 	}
 	ctx = m.withHomeRefreshClient(ctx)
-	ctx, providers, opts, errThread := m.planClaudeThread(ctx, providers, req, opts)
+	ctx, providers, opts, errThread := m.planClaudeRequest(ctx, providers, req, opts)
 	if errThread != nil {
 		return nil, errThread
 	}

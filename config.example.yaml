@@ -153,6 +153,9 @@ disable-claude-cloak-mode: false
 claude-code:
     # When true, return original model IDs in Anthropic model list responses instead of cloaked IDs.
     disable-cloaking-model-list: false
+    # Claude Code 设置 CLAUDE_CODE_GATEWAY_HINT_HEADERS=1 后，官方 Codex OAuth 的 GPT 可原生自动压缩
+    # 更换模型或账号前，在原 GPT 仍有额度时执行 /compact，等待文字摘要完成
+    gpt-native-compaction: false
 
 # When true, write application logs to rotating files instead of stdout
 logging-to-file: false

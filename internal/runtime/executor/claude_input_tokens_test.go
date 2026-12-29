@@ -120,11 +120,11 @@ func TestCountClaudeInputTokensExcludesMultimediaAndControlFields(t *testing.T) 
 		"metadata\":{\"large_wrapper\":\"ignored\"},\n        \"max_tokens\":8192,\n        \"temperature\":" +
 		"0.8,\n        \"top_p\":0.9,\n        \"thinking\":{\"type\":\"enabled\",\"budget_tokens\":4096},\n " +
 		"       \"stream\":true\n    }"))
-	baseCount, err := countClaudeInputTokensWithCodec(enc, base)
+	baseCount, err := countClaudeInputTokensWithCodec(enc, base, "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	excludedCount, err := countClaudeInputTokensWithCodec(enc, withExcludedFields)
+	excludedCount, err := countClaudeInputTokensWithCodec(enc, withExcludedFields, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -192,7 +192,7 @@ func TestClaudeInputTokenizerConcurrentCount(t *testing.T) {
 						`{"messages":[{"role":"user","content":"worker %d iteration %d 你好"}]}`,
 						worker, iteration,
 					))
-					count, err := countClaudeInputTokensWithCodec(first, payload)
+					count, err := countClaudeInputTokensWithCodec(first, payload, "")
 					if err != nil {
 						errs <- err
 						return

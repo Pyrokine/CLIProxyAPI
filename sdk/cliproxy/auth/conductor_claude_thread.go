@@ -42,15 +42,46 @@ func IsClaudeThreadContinuation(ctx context.Context) bool {
 	return turn != nil && turn.Request.PreviousID != ""
 }
 
-func (m *Manager) planClaudeThread(
+func (m *Manager) planClaudeRequest(
 	ctx context.Context,
 	providers []string,
 	req cliproxyexecutor.Request,
 	opts cliproxyexecutor.Options,
 ) (context.Context, []string, cliproxyexecutor.Options, error) {
 	spec, err := cliproxysession.ParseClaudeThreadRequest(req, opts)
-	if err != nil || spec.Type == "" {
+	if err != nil {
 		return ctx, providers, opts, err
+	}
+	marker, err := cliproxysession.ClaudeGPTCompactionMarker(req, opts)
+	if err != nil {
+		return ctx, providers, opts, err
+	}
+	if marker != "" {
+		// 先验证记录归属，再限定候选，避免轮询或失败重试将历史转给其他账号
+		exec, _ := m.Executor("codex")
+		resolver, ok := exec.(interface {
+			ClaudeGPTCompactionOwner(cliproxyexecutor.Request, cliproxyexecutor.Options, string) (string, error)
+		})
+		if !ok || spec.Type != "" || m.HomeEnabled() || !slices.Contains(m.normalizeProviders(providers), "codex") {
+			return ctx, providers, opts, cliproxysession.ClaudeGPTCompactionError()
+		}
+		owner, err := resolver.ClaudeGPTCompactionOwner(req, opts, marker)
+		if err != nil {
+			return ctx, providers, opts, err
+		}
+		pinned := pinnedAuthIDFromMetadata(opts.Metadata)
+		if owner == "" || (pinned != "" && pinned != owner) {
+			return ctx, providers, opts, cliproxysession.ClaudeGPTCompactionError()
+		}
+		opts.Metadata = maps.Clone(opts.Metadata)
+		if opts.Metadata == nil {
+			opts.Metadata = make(map[string]any)
+		}
+		opts.Metadata[cliproxyexecutor.PinnedAuthMetadataKey] = owner
+		return ctx, []string{"codex"}, opts, nil
+	}
+	if spec.Type == "" {
+		return ctx, providers, opts, nil
 	}
 	if err := ctx.Err(); err != nil {
 		return ctx, providers, opts, err

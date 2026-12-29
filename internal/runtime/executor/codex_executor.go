@@ -981,7 +981,7 @@ func (e *codexExecutor) prepareCodexResponsesRoute(
 	if err != nil {
 		return ctx, "", "", "", err
 	}
-	ctx, err = prepareCodexCompaction(ctx, auth, req, opts, baseModel, baseURL, apiKey)
+	ctx, err = e.prepareCodexCompaction(ctx, auth, req, opts, baseModel, baseURL, apiKey)
 	return ctx, baseModel, apiKey, baseURL, err
 }
 
@@ -1003,6 +1003,9 @@ func (e *codexExecutor) prepareCodexResponsesHTTPRequest(
 	}
 	reporter.setTranslatedReasoningEffort(body, sdktranslator.FormatCodex.String())
 	e.applyResponseHeaders(httpReq, auth, apiKey, true, body, &identityState, opts)
+	if codexCompactionFromContext(ctx).nativeAuto() {
+		enableCodexCompactionV2(httpReq.Header)
+	}
 	if codexNativeResponsesRoute(ctx, auth, baseURL) {
 		if err := validateCodexHostedImages(
 			body, httpReq.Header, gjson.GetBytes(body, "model").Str, codexImageConfig(e.cfg, auth),
@@ -1107,6 +1110,8 @@ func (e *codexExecutor) executeResponse(
 	var streamErr error
 	var terminalPayload []byte
 	terminalType := ""
+	nativeCompact := compaction.nativeAuto()
+	var compactDone gjson.Result
 	observedUsage := streamUsageBuffer{responsesUsage: true}
 	sawOutput := false
 	outputItemsByIndex := make(map[int64][]byte)
@@ -1149,13 +1154,20 @@ events:
 		observedUsage.observeOpenAIEvent(eventData)
 		recovered.addEvent(eventData)
 		if errEvent, ok := parseCodexEventError(eventData, httpResp.Header); ok {
-			streamErr = codexStreamErrorAfterOutput(errEvent, sawOutput)
+			streamErr = codexStreamErrorAfterOutput(claudeGPTReplayError(ctx, eventData, errEvent), sawOutput)
 			break
 		}
 		eventType := gjson.GetBytes(eventData, "type").String()
 		sawOutput = sawOutput || codexOutputEvent(eventType, eventData)
 		switch eventType {
 		case "response.output_item.done":
+			if nativeCompact && gjson.GetBytes(eventData, "item.type").Str == "compaction" {
+				if compactDone.Exists() {
+					streamErr = claudeGPTCompactionFailure()
+					break events
+				}
+				compactDone = gjson.GetBytes(eventData, "item")
+			}
 			collectCodexOutputItemDone(eventData, outputItemsByIndex, &outputItemsFallback)
 		case "response.completed", "response.incomplete":
 			terminalType = eventType
@@ -1168,6 +1180,15 @@ events:
 				)
 			}
 			break events
+		}
+	}
+	if nativeCompact && streamErr == nil {
+		if ctx.Err() != nil {
+			streamErr = ctx.Err()
+		} else if readErr != nil || len(terminalPayload) == 0 {
+			streamErr = claudeGPTCompactionFailure()
+		} else {
+			terminalPayload, streamErr = compaction.claude.complete(terminalPayload, compaction.scope, compactDone)
 		}
 	}
 	if streamErr != nil {
@@ -1183,8 +1204,7 @@ events:
 		}
 		return resp, streamErr
 	}
-	if len(terminalPayload) == 0 && readErr == nil && !codexSIWCSelected(ctx) &&
-		(compaction == nil || !compaction.summary) {
+	if len(terminalPayload) == 0 && readErr == nil && !codexSIWCSelected(ctx) && !compaction.generating() {
 		terminalPayload, _ = recovered.completedPayload()
 		terminalType = "response.completed"
 	}
@@ -1214,7 +1234,8 @@ events:
 				reporter.publishFailureWithDetail(ctx, observedUsage.detail, err)
 				return resp, err
 			}
-		} else if terminalType == "response.completed" {
+		} else if !nativeCompact && terminalType == "response.completed" {
+			prepared.persistent.RememberToolCall(ctx, terminalPayload)
 			cacheCodexReasoningReplayFromCompleted(ctx, replayScope, terminalPayload)
 		}
 		if detail, ok := observedUsage.detailValue(); ok {
@@ -1249,9 +1270,14 @@ func (e *codexExecutor) executeCompact(
 	from := opts.SourceFormat
 	to := sdktranslator.FromString("openai-response")
 	originalPayload := originalRequestPayload(req, opts)
-	originalTranslated, body, err := translateRequestPairWithThinking(
-		ctx, e.cfg, &req, opts, to, baseModel, e.Identifier(), false, helps.APIKeyModelIsCompat(req),
+	originalTranslated, body, err := helps.TranslateRequestPairWithAPIKeyModelCompatibilityChecked(
+		ctx, opts.Headers, e.cfg, from, to, baseModel, originalPayload, req.Payload, false,
+		helps.APIKeyModelIsCompat(req), &req,
 	)
+	if err != nil {
+		return resp, err
+	}
+	body, _, err = applyCodexRequestThinking(ctx, auth, req, opts, body, originalPayload, to, e.Identifier())
 	if err != nil {
 		return resp, err
 	}
@@ -1356,7 +1382,7 @@ func (e *codexExecutor) ExecuteStream(
 	if err != nil {
 		return resp, err
 	}
-	if state := codexCompactionFromContext(ctx); state != nil && state.summary {
+	if codexCompactionFromContext(ctx).generating() {
 		return e.streamLocalCompaction(ctx, auth, req, opts, baseModel, apiKey, baseURL)
 	}
 
@@ -1478,6 +1504,7 @@ func (e *codexExecutor) ExecuteStream(
 								reporter.publishFailureWithDetail(ctx, observedUsage.detail, ctx.Err())
 								return
 							}
+							errEvent = claudeGPTReplayError(ctx, eventData, errEvent)
 							errEvent = codexStreamErrorAfterOutput(errEvent, sawOutput)
 							if errClearReplay := clearCodexReasoningReplayOnInvalidSignature(
 								ctx,
@@ -1541,6 +1568,7 @@ func (e *codexExecutor) ExecuteStream(
 			}
 			if sawTerminal {
 				if gjson.GetBytes(terminalUsagePayload, "type").String() == "response.completed" {
+					prepared.persistent.RememberToolCall(ctx, terminalUsagePayload)
 					cacheCodexReasoningReplayFromCompleted(ctx, replayScope, terminalUsagePayload)
 				}
 				if !observedUsage.publish(ctx, reporter) {
@@ -1606,6 +1634,7 @@ func (e *codexExecutor) ExecuteStream(
 						return
 					}
 				}
+				prepared.persistent.RememberToolCall(ctx, recoveredPayload)
 				cacheCodexReasoningReplayFromCompleted(ctx, replayScope, recoveredPayload)
 				if !observedUsage.publish(ctx, reporter) {
 					reporter.ensurePublished(ctx)
@@ -1628,9 +1657,17 @@ func (e *codexExecutor) CountTokens(
 	req cliproxyexecutor.Request,
 	opts cliproxyexecutor.Options,
 ) (cliproxyexecutor.Response, error) {
+	opts.CountTokens = true
 	baseModel, token, endpoint := codexResolveBase(auth, req.Model)
 	var err error
-	ctx, err = prepareCodexCompaction(ctx, auth, &req, &opts, baseModel, endpoint, token)
+	if opts.SourceFormat == sdktranslator.FormatOpenAIResponse && e.siwcBinding(auth) &&
+		helps.MayHaveCodexPersistent(req.Payload) {
+		ctx, baseModel, token, endpoint, err = e.codexResponsesRoute(ctx, auth, req, opts)
+		if err != nil {
+			return cliproxyexecutor.Response{}, err
+		}
+	}
+	ctx, err = e.prepareCodexCompaction(ctx, auth, &req, &opts, baseModel, endpoint, token)
 	if err != nil {
 		return cliproxyexecutor.Response{}, err
 	}
@@ -2124,7 +2161,7 @@ func (e *codexExecutor) cacheHelper(
 		httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(rawJSON))
 		return httpReq, rawJSON, codexIdentityConfuseState{}, err
 	}
-	rawJSON, cacheHeaders := applyCodexPromptCacheHeadersWithContext(ctx, from, req, rawJSON, requestHeaders)
+	rawJSON, cacheHeaders := applyCodexPromptCacheHeadersWithContext(ctx, from, req, rawJSON, requestHeaders, auth)
 	rawJSON, identityState := applyCodexIdentityConfuseBody(
 		e.cfg, auth, userPayload, rawJSON, req.Metadata[codexConfiguredPromptCacheMetadataKey] == true,
 	)

@@ -40,6 +40,26 @@ func TestParseConfigBytesClaudeCodeModelListCloaking(t *testing.T) {
 	}
 }
 
+func TestClaudeCodeGPTNativeCompaction(t *testing.T) {
+	for _, tt := range []struct {
+		setting string
+		want    bool
+	}{
+		{"", false},
+		{"  gpt-native-compaction: true\n", true},
+		{"  gpt-native-compaction: false\n", false},
+	} {
+		data := []byte("claude-code:\n  disable-cloaking-model-list: true\n" + tt.setting)
+		cfg, err := ParseConfigBytes(data)
+		if err != nil || cfg.ClaudeCode.GPTNativeCompaction != tt.want || !cfg.ClaudeCode.DisableCloakingModelList {
+			t.Fatalf("parse %q: unexpected Claude Code settings, err=%v", tt.setting, err)
+		}
+	}
+	if _, err := ParseConfigBytes([]byte("claude-code:\n  gpt-native-compaction: invalid\n")); err == nil {
+		t.Fatal("invalid gpt-native-compaction accepted")
+	}
+}
+
 func TestClaudeCloakNormalizationOnParseAndLoad(t *testing.T) {
 	for _, test := range []struct {
 		name, cloak, mode string

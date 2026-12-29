@@ -195,6 +195,7 @@ func TestCodexPromptCacheMatchesAcrossHTTPAndWebsocket(t *testing.T) {
 		aliasReq,
 		rawJSON,
 		headers,
+		nil,
 	)
 	websocketKey := gjson.GetBytes(websocketBody, "prompt_cache_key").String()
 	if httpKey == "" || websocketKey == "" || httpKey != websocketKey {

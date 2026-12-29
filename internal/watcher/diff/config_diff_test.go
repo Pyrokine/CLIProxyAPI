@@ -455,6 +455,7 @@ func TestBuildConfigChangeDetails_FlagsAndKeys(t *testing.T) {
 		NonStreamKeepAliveInterval: 5,
 		ClaudeCode: sdkconfig.ClaudeCodeConfig{
 			DisableCloakingModelList: true,
+			GPTNativeCompaction:      true,
 		},
 	}
 
@@ -472,6 +473,7 @@ func TestBuildConfigChangeDetails_FlagsAndKeys(t *testing.T) {
 	expectContains(t, details, "force-model-prefix: false -> true")
 	expectContains(t, details, "nonstream-keepalive-interval: 0 -> 5")
 	expectContains(t, details, "claude-code.disable-cloaking-model-list: false -> true")
+	expectContains(t, details, "claude-code.gpt-native-compaction: false -> true")
 	expectContains(t, details, "quota-exceeded.switch-project: false -> true")
 	expectContains(t, details, "quota-exceeded.switch-preview-model: false -> true")
 	expectContains(t, details, "api-keys count: 1 -> 2")

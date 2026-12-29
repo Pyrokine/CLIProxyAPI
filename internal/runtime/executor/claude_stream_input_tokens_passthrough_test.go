@@ -89,26 +89,7 @@ func TestClaudeInputEstimateSkipsNonClaudeSourceAtConsumer(t *testing.T) {
 		`"delta":{"role":"assistant","content":"answer"},"finish_reason":null}]}` + "\n\n" +
 		"data: " + `{"id":"chat-native","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],` +
 		`"usage":{"prompt_tokens":7,"completion_tokens":5,"total_tokens":12}}` + "\n\ndata: [DONE]\n\n"
-	transport := &auditClaudeContractTransport{
-		respond: func(req *http.Request) (*http.Response, error) {
-			if req.URL.Host != "non-claude.invalid" {
-				return nil, fmt.Errorf("unexpected isolated route %s", req.URL)
-			}
-			return &http.Response{
-				StatusCode: http.StatusOK, Request: req,
-				Header: http.Header{"Content-Type": {"text/event-stream"}},
-				Body:   io.NopCloser(strings.NewReader(wire)),
-			}, nil
-		},
-	}
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancel()
-	ctx = util.WithRoundTripper(ctx, transport)
-	if newProxyAwareHTTPClient(ctx, cfg, credential, 0).Transport != transport {
-		t.Fatal("actual upstream transport is not memory-isolated")
-	}
-	plugin := &captureUsagePlugin{records: make(chan usage.Record, 4)}
-	registerTestUsagePlugin(t, plugin)
+	ctx, plugin := claudeEstimatePassthroughContext(t, cfg, credential, wire)
 	request := core.Request{
 		Model: "synthetic-model", Payload: []byte(`{"model":"synthetic-model",` +
 			`"stream":true,"messages":[{"role":"user","content":"Hello."}]}`),
@@ -131,26 +112,7 @@ func TestClaudeInputEstimateSkipsNonClaudeResponseAtConsumer(t *testing.T) {
 	wire := "data: " + start + "\n\ndata: " +
 		`{"id":"chat-native","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],` +
 		`"usage":{"prompt_tokens":7,"completion_tokens":5,"total_tokens":12}}` + "\n\ndata: [DONE]\n\n"
-	transport := &auditClaudeContractTransport{
-		respond: func(req *http.Request) (*http.Response, error) {
-			if req.URL.Host != "non-claude.invalid" {
-				return nil, fmt.Errorf("unexpected isolated route %s", req.URL)
-			}
-			return &http.Response{
-				StatusCode: http.StatusOK, Request: req,
-				Header: http.Header{"Content-Type": {"text/event-stream"}},
-				Body:   io.NopCloser(strings.NewReader(wire)),
-			}, nil
-		},
-	}
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancel()
-	ctx = util.WithRoundTripper(ctx, transport)
-	if newProxyAwareHTTPClient(ctx, cfg, credential, 0).Transport != transport {
-		t.Fatal("actual upstream transport is not memory-isolated")
-	}
-	plugin := &captureUsagePlugin{records: make(chan usage.Record, 4)}
-	registerTestUsagePlugin(t, plugin)
+	ctx, plugin := claudeEstimatePassthroughContext(t, cfg, credential, wire)
 	request, opts := claudeInputEstimateRequest("synthetic-model", false)
 	opts.ResponseFormat = translator.FormatOpenAI
 	result, err := NewOpenAICompatExecutor("compat", cfg).ExecuteStream(ctx, credential, request, opts)
@@ -180,4 +142,31 @@ func TestClaudeInputEstimateSkipsNonClaudeResponseAtConsumer(t *testing.T) {
 		record.Detail.TotalTokens != 12 {
 		t.Fatalf("recorded billable usage changed: %+v", record)
 	}
+}
+
+func claudeEstimatePassthroughContext(t *testing.T, cfg *config.Config, credential *coreauth.Auth, wire string) (
+	context.Context, *captureUsagePlugin,
+) {
+	t.Helper()
+	transport := &auditClaudeContractTransport{
+		respond: func(req *http.Request) (*http.Response, error) {
+			if req.URL.Host != "non-claude.invalid" {
+				return nil, fmt.Errorf("unexpected isolated route %s", req.URL)
+			}
+			return &http.Response{
+				StatusCode: http.StatusOK, Request: req,
+				Header: http.Header{"Content-Type": {"text/event-stream"}},
+				Body:   io.NopCloser(strings.NewReader(wire)),
+			}, nil
+		},
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	t.Cleanup(cancel)
+	ctx = util.WithRoundTripper(ctx, transport)
+	if newProxyAwareHTTPClient(ctx, cfg, credential, 0).Transport != transport {
+		t.Fatal("actual upstream transport is not memory-isolated")
+	}
+	plugin := &captureUsagePlugin{records: make(chan usage.Record, 4)}
+	registerTestUsagePlugin(t, plugin)
+	return ctx, plugin
 }

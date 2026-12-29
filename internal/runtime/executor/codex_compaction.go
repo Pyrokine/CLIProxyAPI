@@ -22,6 +22,15 @@ type codexCompactionKey struct{}
 type codexCompaction struct {
 	scope   helps.AntigravityCompactionScope
 	summary bool
+	claude  *claudeGPTCompaction
+}
+
+func (c *codexCompaction) generating() bool {
+	return c != nil && c.summary || c.nativeAuto()
+}
+
+func (c *codexCompaction) nativeAuto() bool {
+	return c != nil && c.claude != nil && c.claude.auto
 }
 
 func codexCompactionFromContext(ctx context.Context) *codexCompaction {
@@ -32,10 +41,13 @@ func codexCompactionFromContext(ctx context.Context) *codexCompaction {
 	return state
 }
 
-func prepareCodexCompaction(
+func (e *codexExecutor) prepareCodexCompaction(
 	ctx context.Context, auth *cliproxyauth.Auth, req *cliproxyexecutor.Request, opts *cliproxyexecutor.Options,
 	baseModel, endpoint, token string,
 ) (context.Context, error) {
+	if opts.SourceFormat == sdktranslator.FormatClaude {
+		return e.prepareClaudeGPTCompaction(ctx, auth, req, *opts, baseModel, endpoint)
+	}
 	if !sourceFormatEqual(opts.SourceFormat, sdktranslator.FormatOpenAIResponse) &&
 		!sourceFormatEqual(opts.SourceFormat, sdktranslator.FormatCodex) {
 		return ctx, nil
@@ -129,6 +141,9 @@ func prepareCodexCompaction(
 }
 
 func (c *codexCompaction) finalize(body []byte) ([]byte, error) {
+	if c.claude != nil {
+		return c.claude.finalize(body)
+	}
 	if gjson.GetBytes(body, "model").Str != c.scope.Model {
 		return nil, openAICompatCompactionRequestError("compaction model changed after payload rules")
 	}
@@ -177,6 +192,9 @@ func (e *codexExecutor) streamLocalCompaction(
 	result, err := e.executeResponse(ctx, auth, req, opts, model, token, endpoint)
 	if err != nil {
 		return nil, err
+	}
+	if state := codexCompactionFromContext(ctx); state != nil && state.claude != nil {
+		return streamClaudeGPTCompaction(result)
 	}
 	return streamResponsesCompaction(result)
 }

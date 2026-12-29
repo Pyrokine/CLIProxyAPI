@@ -317,6 +317,14 @@ func sameRequestCredential(before, after *Auth) bool {
 		before.Attributes["aicode_scope_granted"] == after.Attributes["aicode_scope_granted"]
 }
 
+// CodexCompactionBinding 使用账号身份识别续接请求，允许同一账号正常刷新令牌
+func (a *Auth) CodexCompactionBinding() string {
+	if account, _ := codexBindingClaims(credentialBindingMetadata(a)); account != "" {
+		return "account:" + account
+	}
+	return credentialBindingSHA256(a)
+}
+
 func credentialBindingSHA256(auth *Auth) string {
 	if auth == nil {
 		return ""

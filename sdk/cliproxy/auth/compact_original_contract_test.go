@@ -77,6 +77,41 @@ func (e *originalCompactExecutor) HttpRequest(context.Context, *Auth, *http.Requ
 	return nil, errors.New("not supported")
 }
 
+func newOriginalCompactManager(t *testing.T, executor *originalCompactExecutor, model string, ids ...string) *Manager {
+	t.Helper()
+	m := NewManager(nil, nil, nil)
+	m.SetHomeClientProvider(func() HomeClient { return nil })
+	m.RegisterExecutor(executor)
+	for _, id := range ids {
+		auth := &Auth{ID: id, Provider: executor.Identifier(), Status: StatusActive}
+		if _, err := m.Register(context.Background(), auth); err != nil {
+			t.Fatalf("Register %s: %v", id, err)
+		}
+	}
+	for _, id := range ids {
+		registerProjectionTestClient(t, id, executor.Identifier(), &registry.ModelInfo{ID: model})
+	}
+	return m
+}
+
+func compactFailureAuth(t *testing.T, executor *originalCompactExecutor, model string) *Auth {
+	t.Helper()
+	m := newOriginalCompactManager(t, executor, model, "auth1")
+	req := cliproxyexecutor.Request{Model: model, Payload: []byte(`{"input":"hello"}`)}
+	opts := cliproxyexecutor.Options{Alt: "responses/compact"}
+
+	_, errExec := m.Execute(context.Background(), []string{executor.Identifier()}, req, opts)
+	if errExec == nil {
+		t.Fatal("Execute expected error, got nil")
+	}
+
+	a, ok := m.GetByID("auth1")
+	if !ok {
+		t.Fatal("auth1 not found")
+	}
+	return a
+}
+
 // noinspection GoDirectComparisonOfErrors
 func TestCompactOriginalUnknownOutcomeKeepsAvailability(t *testing.T) {
 	executor := &originalCompactExecutor{
@@ -85,27 +120,8 @@ func TestCompactOriginalUnknownOutcomeKeepsAvailability(t *testing.T) {
 			msg:  "upstream compact 500",
 		},
 	}
-	m := NewManager(nil, nil, nil)
-	m.SetHomeClientProvider(func() HomeClient { return nil })
-	m.RegisterExecutor(executor)
-
-	model := "gpt-5.6-sol"
-	auth1 := &Auth{ID: "auth1", Provider: executor.Identifier(), Status: StatusActive}
-	auth2 := &Auth{ID: "auth2", Provider: executor.Identifier(), Status: StatusActive}
-	if _, err := m.Register(context.Background(), auth1); err != nil {
-		t.Fatalf("Register auth1: %v", err)
-	}
-	if _, err := m.Register(context.Background(), auth2); err != nil {
-		t.Fatalf("Register auth2: %v", err)
-	}
-	registry.GetGlobalRegistry().RegisterClient(auth1.ID, auth1.Provider, []*registry.ModelInfo{{ID: model}})
-	registry.GetGlobalRegistry().RegisterClient(auth2.ID, auth2.Provider, []*registry.ModelInfo{{ID: model}})
-	t.Cleanup(
-		func() {
-			registry.GetGlobalRegistry().UnregisterClient(auth1.ID)
-			registry.GetGlobalRegistry().UnregisterClient(auth2.ID)
-		},
-	)
+	const model = "gpt-5.6-sol"
+	m := newOriginalCompactManager(t, executor, model, "auth1", "auth2")
 
 	req := cliproxyexecutor.Request{Model: model, Payload: []byte(`{"input":"hello"}`)}
 	opts := cliproxyexecutor.Options{Alt: "responses/compact"}
@@ -159,27 +175,8 @@ func TestOriginalManager_ResponsesCompact_RequestFault_StopsFallback(t *testing.
 	executor := &originalCompactExecutor{
 		compactErr: originalCompactStatusError{code: http.StatusNotFound, msg: "404 endpoint not found"},
 	}
-	m := NewManager(nil, nil, nil)
-	m.SetHomeClientProvider(func() HomeClient { return nil })
-	m.RegisterExecutor(executor)
-
-	model := "gpt-5.6-sol"
-	auth1 := &Auth{ID: "auth1", Provider: executor.Identifier(), Status: StatusActive}
-	auth2 := &Auth{ID: "auth2", Provider: executor.Identifier(), Status: StatusActive}
-	if _, err := m.Register(context.Background(), auth1); err != nil {
-		t.Fatalf("Register auth1: %v", err)
-	}
-	if _, err := m.Register(context.Background(), auth2); err != nil {
-		t.Fatalf("Register auth2: %v", err)
-	}
-	registry.GetGlobalRegistry().RegisterClient(auth1.ID, auth1.Provider, []*registry.ModelInfo{{ID: model}})
-	registry.GetGlobalRegistry().RegisterClient(auth2.ID, auth2.Provider, []*registry.ModelInfo{{ID: model}})
-	t.Cleanup(
-		func() {
-			registry.GetGlobalRegistry().UnregisterClient(auth1.ID)
-			registry.GetGlobalRegistry().UnregisterClient(auth2.ID)
-		},
-	)
+	const model = "gpt-5.6-sol"
+	m := newOriginalCompactManager(t, executor, model, "auth1", "auth2")
 
 	req := cliproxyexecutor.Request{Model: model, Payload: []byte(`{"input":"hello"}`)}
 	opts := cliproxyexecutor.Options{Alt: "responses/compact"}
@@ -210,34 +207,8 @@ func TestOriginalManager_ResponsesCompact_Unauthorized_CoolsCredential(t *testin
 	executor := &originalCompactExecutor{
 		compactErr: originalCompactStatusError{code: http.StatusUnauthorized, msg: "401 unauthorized"},
 	}
-	m := NewManager(nil, nil, nil)
-	m.SetHomeClientProvider(func() HomeClient { return nil })
-	m.RegisterExecutor(executor)
-
-	model := "gpt-5.6-sol"
-	auth1 := &Auth{ID: "auth1", Provider: executor.Identifier(), Status: StatusActive}
-	if _, err := m.Register(context.Background(), auth1); err != nil {
-		t.Fatalf("Register auth1: %v", err)
-	}
-	registry.GetGlobalRegistry().RegisterClient(auth1.ID, auth1.Provider, []*registry.ModelInfo{{ID: model}})
-	t.Cleanup(
-		func() {
-			registry.GetGlobalRegistry().UnregisterClient(auth1.ID)
-		},
-	)
-
-	req := cliproxyexecutor.Request{Model: model, Payload: []byte(`{"input":"hello"}`)}
-	opts := cliproxyexecutor.Options{Alt: "responses/compact"}
-
-	_, errExec := m.Execute(context.Background(), []string{executor.Identifier()}, req, opts)
-	if errExec == nil {
-		t.Fatal("Execute expected error, got nil")
-	}
-
-	a, ok := m.GetByID("auth1")
-	if !ok {
-		t.Fatal("auth1 not found")
-	}
+	const model = "gpt-5.6-sol"
+	a := compactFailureAuth(t, executor, model)
 	if !a.Unavailable || a.StateEffectScope != cliproxyexecutor.StateEffectScopeCredential ||
 		a.StateGeneration == 0 {
 		t.Fatal("auth1 credential should be unavailable after 401 unauthorized")
@@ -259,34 +230,8 @@ func TestOriginalManager_ResponsesCompact_Forbidden_CoolsCredential(t *testing.T
 	executor := &originalCompactExecutor{
 		compactErr: originalCompactStatusError{code: http.StatusForbidden, msg: "403 forbidden"},
 	}
-	m := NewManager(nil, nil, nil)
-	m.SetHomeClientProvider(func() HomeClient { return nil })
-	m.RegisterExecutor(executor)
-
-	model := "gpt-5.6-sol"
-	auth1 := &Auth{ID: "auth1", Provider: executor.Identifier(), Status: StatusActive}
-	if _, err := m.Register(context.Background(), auth1); err != nil {
-		t.Fatalf("Register auth1: %v", err)
-	}
-	registry.GetGlobalRegistry().RegisterClient(auth1.ID, auth1.Provider, []*registry.ModelInfo{{ID: model}})
-	t.Cleanup(
-		func() {
-			registry.GetGlobalRegistry().UnregisterClient(auth1.ID)
-		},
-	)
-
-	req := cliproxyexecutor.Request{Model: model, Payload: []byte(`{"input":"hello"}`)}
-	opts := cliproxyexecutor.Options{Alt: "responses/compact"}
-
-	_, errExec := m.Execute(context.Background(), []string{executor.Identifier()}, req, opts)
-	if errExec == nil {
-		t.Fatal("Execute expected error, got nil")
-	}
-
-	a, ok := m.GetByID("auth1")
-	if !ok {
-		t.Fatal("auth1 not found")
-	}
+	const model = "gpt-5.6-sol"
+	a := compactFailureAuth(t, executor, model)
 	if !a.Unavailable || a.StateEffectScope != cliproxyexecutor.StateEffectScopeCredential ||
 		a.StateGeneration == 0 {
 		t.Fatal("auth1 credential should be unavailable after 403 forbidden")
@@ -311,34 +256,8 @@ func TestOriginalManager_ResponsesCompact_Quota429_CoolsCredential(t *testing.T)
 				`exceeded"}}`,
 		},
 	}
-	m := NewManager(nil, nil, nil)
-	m.SetHomeClientProvider(func() HomeClient { return nil })
-	m.RegisterExecutor(executor)
-
-	model := "gpt-5.6-sol"
-	auth1 := &Auth{ID: "auth1", Provider: executor.Identifier(), Status: StatusActive}
-	if _, err := m.Register(context.Background(), auth1); err != nil {
-		t.Fatalf("Register auth1: %v", err)
-	}
-	registry.GetGlobalRegistry().RegisterClient(auth1.ID, auth1.Provider, []*registry.ModelInfo{{ID: model}})
-	t.Cleanup(
-		func() {
-			registry.GetGlobalRegistry().UnregisterClient(auth1.ID)
-		},
-	)
-
-	req := cliproxyexecutor.Request{Model: model, Payload: []byte(`{"input":"hello"}`)}
-	opts := cliproxyexecutor.Options{Alt: "responses/compact"}
-
-	_, errExec := m.Execute(context.Background(), []string{executor.Identifier()}, req, opts)
-	if errExec == nil {
-		t.Fatal("Execute expected error, got nil")
-	}
-
-	a, ok := m.GetByID("auth1")
-	if !ok {
-		t.Fatal("auth1 not found")
-	}
+	const model = "gpt-5.6-sol"
+	a := compactFailureAuth(t, executor, model)
 	state, exists := a.ModelStates[model]
 	if !exists || state == nil {
 		t.Fatal("auth1 model state should be recorded for 429 quota")

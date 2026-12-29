@@ -91,25 +91,7 @@ func TestAuditCompactionFinalWireAndCapsuleModel(t *testing.T) {
 								},
 							),
 						)
-						var output []byte
-						if stream {
-							result, err := executor.ExecuteStream(ctx, auth, req, opts)
-							if err != nil {
-								t.Fatal(err)
-							}
-							for chunk := range result.Chunks {
-								if chunk.Err != nil {
-									t.Fatal(chunk.Err)
-								}
-								output = append(output, chunk.Payload...)
-							}
-						} else {
-							response, err := executor.Execute(ctx, auth, req, opts)
-							if err != nil {
-								t.Fatal(err)
-							}
-							output = response.Payload
-						}
+						output := requireExecutorPayload(t, ctx, executor, auth, req, opts, stream)
 						if calls != 1 || gjson.GetBytes(wire, "model").String() != model {
 							t.Fatalf("calls=%d wire=%s", calls, wire)
 						}

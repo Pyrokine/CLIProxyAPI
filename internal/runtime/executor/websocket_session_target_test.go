@@ -158,10 +158,11 @@ func TestWebsocketRetryBindFailureClearsActiveSessionState(t *testing.T) {
 			return func(runOpts cliproxyexecutor.Options) error {
 				if !primed {
 					wsURL := "ws" + strings.TrimPrefix(baseURL, "http") + "/responses"
-					conn, _, _, errEnsure := executor.ensureUpstreamConn(
+					conn, _, handshake, errEnsure := executor.ensureUpstreamConn(
 						context.Background(), auth, executor.getOrCreateSession("retry-bind"),
 						auth.ID, wsURL, http.Header{},
 					)
+					closeHTTPResponseBody(handshake, "close test handshake response")
 					if errEnsure != nil {
 						return errEnsure
 					}
@@ -223,9 +224,10 @@ func TestWebsocketRetryBindFailureClearsActiveSessionState(t *testing.T) {
 						dialCtx := context.WithValue(
 							t.Context(), xaiWebsocketCredentialIdentityKey{}, owner.connectionIdentity(),
 						)
-						conn, _, _, errEnsure := executor.ensureUpstreamConn(
+						conn, _, handshake, errEnsure := executor.ensureUpstreamConn(
 							dialCtx, auth, executor.store.getOrCreate("retry-bind"), auth.ID, wsURL, http.Header{},
 						)
+						closeHTTPResponseBody(handshake, "close test handshake response")
 						if errEnsure != nil {
 							t.Fatalf("prime xAI session: %v", errEnsure)
 						}
@@ -264,18 +266,15 @@ func TestWebsocketRetryBindFailureClearsActiveSessionState(t *testing.T) {
 				server := httptest.NewServer(
 					http.HandlerFunc(
 						func(w http.ResponseWriter, r *http.Request) {
+							// 握手响应发出后客户端即可重连，先记录本次连接的顺序
+							connection := connections.Add(1)
 							conn, errUpgrade := upgrader.Upgrade(w, r, nil)
 							if errUpgrade != nil {
 								t.Errorf("upgrade websocket: %v", errUpgrade)
 								return
 							}
-							connection := connections.Add(1)
 							defer func() { _ = conn.Close() }()
-							if connection == 1 {
-								_, _, _ = conn.ReadMessage()
-								return
-							}
-							if connection == 2 {
+							if connection <= 2 {
 								_, _, _ = conn.ReadMessage()
 								return
 							}
@@ -506,78 +505,62 @@ func TestWebsocketDrainDuringBindClosesOwnedConnectionOnce(t *testing.T) {
 }
 
 func TestWebsocketTargetReplacementPhysicallyClosesOwnedConnectionOnce(t *testing.T) {
-	tests := []struct {
-		name string
-	}{
-		{name: "Codex"},
-		{name: "xAI"},
-	}
+	const sessionID = "counted-target-change"
+	run := func(t *testing.T, sess *codexWebsocketSession, ensure func(
+		context.Context, *cliproxyauth.Auth, *codexWebsocketSession, string, string, http.Header,
+	) (*websocket.Conn, *websocketConnectionCloser, *http.Response, error)) {
+		t.Helper()
+		if sess == nil {
+			t.Fatal("session was not created")
+		}
+		serverA, _ := newWebsocketTargetServer(t)
+		t.Cleanup(serverA.Close)
+		serverB, _ := newWebsocketTargetServer(t)
+		t.Cleanup(serverB.Close)
 
-	for _, test := range tests {
-		t.Run(
-			test.name, func(t *testing.T) {
-				serverA, _ := newWebsocketTargetServer(t)
-				defer serverA.Close()
-				serverB, _ := newWebsocketTargetServer(t)
-				defer serverB.Close()
+		//goland:noinspection SpellCheckingInspection
+		wsURLA := "ws" + strings.TrimPrefix(serverA.URL, "http")
+		//goland:noinspection SpellCheckingInspection
+		wsURLB := "ws" + strings.TrimPrefix(serverB.URL, "http")
+		connA, physical := newCloseCountingWebsocketConn(t, wsURLA)
+		sess.connMu.Lock()
+		sess.conn = connA
+		sess.connCloser = newWebsocketConnectionCloser(connA)
+		sess.wsURL = wsURLA
+		sess.authID = "auth-a"
+		sess.readerConn = connA
+		sess.connMu.Unlock()
+		lifecycle := &trackedWebsocketLifecycle{}
+		if errBind := sess.bindExecutionLifecycle(
+			context.Background(), cliproxyexecutor.Options{ExecutionLifecycle: lifecycle}, connA,
+			sess.connCloser,
+		); errBind != nil {
+			t.Fatalf("bind execution lifecycle: %v", errBind)
+		}
 
-				var ensure func(
-					context.Context,
-					*cliproxyauth.Auth,
-					*codexWebsocketSession,
-					string,
-					string,
-					http.Header,
-				) (*websocket.Conn, *websocketConnectionCloser, *http.Response, error)
-				var closeSession func(string)
-				var sess *codexWebsocketSession
-				switch test.name {
-				case "Codex":
-					exec := newCodexWebsocketsExecutor(&config.Config{})
-					exec.sessions = make(map[string]*codexWebsocketSession)
-					ensure = exec.ensureUpstreamConn
-					closeSession = exec.CloseExecutionSession
-					sess = exec.getOrCreateSession("counted-target-change")
-				case "xAI":
-					exec := newXAIWebsocketsExecutor(&config.Config{})
-					exec.store = &xaiWebsocketSessionStore{sessions: make(map[string]*codexWebsocketSession)}
-					ensure = exec.ensureUpstreamConn
-					closeSession = exec.CloseExecutionSession
-					sess = exec.store.getOrCreate("counted-target-change")
-				}
-				defer closeSession("counted-target-change")
-
-				//goland:noinspection SpellCheckingInspection
-				wsURLA := "ws" + strings.TrimPrefix(serverA.URL, "http")
-				//goland:noinspection SpellCheckingInspection
-				wsURLB := "ws" + strings.TrimPrefix(serverB.URL, "http")
-				connA, physical := newCloseCountingWebsocketConn(t, wsURLA)
-				sess.connMu.Lock()
-				sess.conn = connA
-				sess.connCloser = newWebsocketConnectionCloser(connA)
-				sess.wsURL = wsURLA
-				sess.authID = "auth-a"
-				sess.readerConn = connA
-				sess.connMu.Unlock()
-				lifecycle := &trackedWebsocketLifecycle{}
-				if errBind := sess.bindExecutionLifecycle(
-					context.Background(), cliproxyexecutor.Options{ExecutionLifecycle: lifecycle}, connA,
-					sess.connCloser,
-				); errBind != nil {
-					t.Fatalf("bind execution lifecycle: %v", errBind)
-				}
-
-				if _, _, _, errEnsure := ensure(
-					context.Background(), &cliproxyauth.Auth{ID: "auth-b"}, sess, "auth-b", wsURLB, nil,
-				); errEnsure != nil {
-					t.Fatalf("replace websocket target: %v", errEnsure)
-				}
-				if got := physical.closes.Load(); got != 1 {
-					t.Fatalf("physical websocket closes = %d, want 1", got)
-				}
-			},
+		_, _, handshake, errEnsure := ensure(
+			context.Background(), &cliproxyauth.Auth{ID: "auth-b"}, sess, "auth-b", wsURLB, nil,
 		)
+		closeHTTPResponseBody(handshake, "close test handshake response")
+		if errEnsure != nil {
+			t.Fatalf("replace websocket target: %v", errEnsure)
+		}
+		if got := physical.closes.Load(); got != 1 {
+			t.Fatalf("physical websocket closes = %d, want 1", got)
+		}
 	}
+	t.Run("Codex", func(t *testing.T) {
+		exec := newCodexWebsocketsExecutor(&config.Config{})
+		exec.sessions = make(map[string]*codexWebsocketSession)
+		defer exec.CloseExecutionSession(sessionID)
+		run(t, exec.getOrCreateSession(sessionID), exec.ensureUpstreamConn)
+	})
+	t.Run("xAI", func(t *testing.T) {
+		exec := newXAIWebsocketsExecutor(&config.Config{})
+		exec.store = &xaiWebsocketSessionStore{sessions: make(map[string]*codexWebsocketSession)}
+		defer exec.CloseExecutionSession(sessionID)
+		run(t, exec.store.getOrCreate(sessionID), exec.ensureUpstreamConn)
+	})
 }
 
 func TestWebsocketLifecycleEndThenInvalidateAndCloseAllPhysicallyClosesOnce(t *testing.T) {
@@ -1122,18 +1105,7 @@ func TestHomeSelectionRegistryDrainClosesRealWebsocketSessions(t *testing.T) {
 				sess := getSession("real-home-drain")
 				wsURL := "ws" + strings.TrimPrefix(server.URL, "http")
 				conn := ensureWebsocketTargetConn(t, ensureConn, auth, sess, auth.ID, wsURL)
-				if errBind := sess.bindExecutionLifecycle(
-					context.Background(), cliproxyexecutor.Options{ExecutionLifecycle: selection}, conn,
-					sess.connCloser,
-				); errBind != nil {
-					t.Fatalf("bind execution lifecycle: %v", errBind)
-				}
-
-				drainCtx, cancelDrain := context.WithTimeout(context.Background(), time.Second)
-				defer cancelDrain()
-				if errDrain := registry.Drain(drainCtx); errDrain != nil {
-					t.Fatalf("Drain() error = %v", errDrain)
-				}
+				drainWebsocketSession(t, registry, selection, sess, conn)
 				if selection.Active() {
 					t.Fatal("registry drain did not end the Home dispatch selection")
 				}
@@ -1381,18 +1353,7 @@ func TestWebsocketRegistryDrainClosesAndEndsRetainedSession(t *testing.T) {
 				wsURL := "ws" + strings.TrimPrefix(server.URL, "http")
 				sess := test.getSession("drain-retained-session")
 				conn := ensureWebsocketTargetConn(t, test.ensureConn, auth, sess, auth.ID, wsURL)
-				if errBind := sess.bindExecutionLifecycle(
-					context.Background(), cliproxyexecutor.Options{ExecutionLifecycle: lifecycle}, conn,
-					sess.connCloser,
-				); errBind != nil {
-					t.Fatalf("bind execution lifecycle: %v", errBind)
-				}
-
-				drainCtx, cancelDrain := context.WithTimeout(context.Background(), time.Second)
-				defer cancelDrain()
-				if errDrain := registry.Drain(drainCtx); errDrain != nil {
-					t.Fatalf("Drain() error = %v", errDrain)
-				}
+				drainWebsocketSession(t, registry, lifecycle, sess, conn)
 				ended := time.After(time.Second)
 				for lifecycle.ends.Load() == 0 {
 					select {
@@ -1409,5 +1370,24 @@ func TestWebsocketRegistryDrainClosesAndEndsRetainedSession(t *testing.T) {
 				}
 			},
 		)
+	}
+}
+
+func drainWebsocketSession(
+	t *testing.T, registry *executionregistry.Registry, lifecycle cliproxyexecutor.ExecutionLifecycle,
+	sess *codexWebsocketSession, conn *websocket.Conn,
+) {
+	t.Helper()
+	if errBind := sess.bindExecutionLifecycle(
+		context.Background(), cliproxyexecutor.Options{ExecutionLifecycle: lifecycle}, conn,
+		sess.connCloser,
+	); errBind != nil {
+		t.Fatalf("bind execution lifecycle: %v", errBind)
+	}
+
+	drainCtx, cancelDrain := context.WithTimeout(context.Background(), time.Second)
+	defer cancelDrain()
+	if errDrain := registry.Drain(drainCtx); errDrain != nil {
+		t.Fatalf("Drain() error = %v", errDrain)
 	}
 }

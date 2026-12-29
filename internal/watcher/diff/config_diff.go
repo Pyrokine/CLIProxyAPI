@@ -172,6 +172,9 @@ func BuildConfigChangeDetails(oldCfg, newCfg *config.Config) []string {
 			),
 		)
 	}
+	if before, after := oldCfg.ClaudeCode.GPTNativeCompaction, newCfg.ClaudeCode.GPTNativeCompaction; before != after {
+		changes = append(changes, fmt.Sprintf("claude-code.gpt-native-compaction: %t -> %t", before, after))
+	}
 	if oldCfg.RequestLog != newCfg.RequestLog {
 		changes = append(changes, fmt.Sprintf("request-log: %t -> %t", oldCfg.RequestLog, newCfg.RequestLog))
 	}

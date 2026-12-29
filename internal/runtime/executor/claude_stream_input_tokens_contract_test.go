@@ -57,29 +57,7 @@ func assertClaudeInputEstimateDelivery(
 	records <-chan usage.Record, wantInitial int64,
 ) {
 	t.Helper()
-	starts, stops := 0, 0
-	var initial int64
-	var finalUsage gjson.Result
-	for chunk := range result.Chunks {
-		if chunk.Err != nil {
-			t.Fatal(chunk.Err)
-		}
-		for line := range strings.SplitSeq(string(chunk.Payload), "\n") {
-			if !strings.HasPrefix(line, "data:") {
-				continue
-			}
-			event := gjson.Parse(strings.TrimSpace(strings.TrimPrefix(line, "data:")))
-			switch event.Get("type").String() {
-			case "message_start":
-				starts++
-				initial = event.Get("message.usage.input_tokens").Int()
-			case "message_delta":
-				finalUsage = event.Get("usage")
-			case "message_stop":
-				stops++
-			}
-		}
-	}
+	starts, stops, initial, finalUsage := readClaudeInputUsage(t, result)
 	if starts != 1 || initial != wantInitial || stops != 1 {
 		t.Errorf("starts=%d initial=%d want=%d stops=%d", starts, initial, wantInitial, stops)
 	}
@@ -206,4 +184,31 @@ func TestTranslatedClaudeInputEstimateReachesHTTPConsumers(t *testing.T) {
 			)
 		}
 	}
+}
+
+func readClaudeInputUsage(t *testing.T, result *core.StreamResult) (
+	starts, stops int, initial int64, finalUsage gjson.Result,
+) {
+	t.Helper()
+	for chunk := range result.Chunks {
+		if chunk.Err != nil {
+			t.Fatal(chunk.Err)
+		}
+		for line := range strings.SplitSeq(string(chunk.Payload), "\n") {
+			if !strings.HasPrefix(line, "data:") {
+				continue
+			}
+			event := gjson.Parse(strings.TrimSpace(strings.TrimPrefix(line, "data:")))
+			switch event.Get("type").String() {
+			case "message_start":
+				starts++
+				initial = event.Get("message.usage.input_tokens").Int()
+			case "message_delta":
+				finalUsage = event.Get("usage")
+			case "message_stop":
+				stops++
+			}
+		}
+	}
+	return starts, stops, initial, finalUsage
 }

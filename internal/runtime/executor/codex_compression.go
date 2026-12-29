@@ -41,8 +41,8 @@ func (e *codexExecutor) compressCodexHTTPRequest(req *http.Request, body []byte)
 
 func doCodexResponsesRequest(client *http.Client, req *http.Request) (*http.Response, error) {
 	resp, err := client.Do(req)
-	if err != nil && req.Context().Err() == nil &&
-		(req.Header.Get("Content-Encoding") == "zstd" || codexSIWCSelected(req.Context())) {
+	if err != nil && req.Context().Err() == nil && (req.Header.Get("Content-Encoding") == "zstd" ||
+		codexSIWCSelected(req.Context()) || codexCompactionFromContext(req.Context()).nativeAuto()) {
 		return resp, codexRequestOutcomeUnknown{err}
 	}
 	return resp, err
@@ -101,6 +101,11 @@ func (e *codexExecutor) readCodexHTTPError(
 			resp.StatusCode, fmt.Sprintf("read Codex error response: %v", err), resp.Header,
 		)
 		return nil, markResponseStarted(codexRequestOutcomeUnknown{codexStatusWithEvidence(failure, resp.Header)})
+	}
+	if resp.StatusCode == http.StatusBadRequest {
+		if rejected := claudeGPTReplayError(ctx, body, nil); rejected != nil {
+			return nil, rejected
+		}
 	}
 	logWithRequestID(ctx).Debugf(
 		"request error, error status: %d, error message: %s", resp.StatusCode,

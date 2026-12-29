@@ -9,15 +9,19 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"time"
 
 	codexauth "github.com/Pyrokine/CLIProxyAPI/v6/internal/auth/codex"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/config"
+	"github.com/Pyrokine/CLIProxyAPI/v6/internal/home"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/runtime/executor/helps"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/thinking"
 	translatorcommon "github.com/Pyrokine/CLIProxyAPI/v6/internal/translator/common"
+	"github.com/Pyrokine/CLIProxyAPI/v6/internal/util"
 	cliproxyauth "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/executor"
 	cliproxysession "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/session"
+	"github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/usage"
 	sdktranslator "github.com/Pyrokine/CLIProxyAPI/v6/sdk/translator"
 	"github.com/google/uuid"
 	log "github.com/sirupsen/logrus"
@@ -80,6 +84,81 @@ func codexPromptCacheFromOpenAIAPIKey(ctx context.Context) (codexCache, bool) {
 	}, true
 }
 
+// A shared clock needs both owners; prompt caches can still use the known part of the scope.
+func codexCacheOwner(
+	ctx context.Context, auth *cliproxyauth.Auth, model string, metadata map[string]any,
+) (string, bool) {
+	caller := metadataString(metadata, cliproxyexecutor.CallerScopeMetadataKey)
+	if caller == "" {
+		caller = cliproxysession.CallerScope(usage.APIKeyIdentityFromContext(ctx))
+	}
+	if caller == "" {
+		caller = cliproxysession.CallerScope(apiKeyFromContext(ctx))
+	}
+	var account, id string
+	if auth != nil {
+		id = auth.ID
+		account, _ = auth.Metadata["account_id"].(string)
+	}
+	if id == "" && account == "" && caller == "" {
+		return "", false
+	}
+	service, _ := home.ClientScopeFromContext(ctx)
+	key := fmt.Sprintf("%q:%q:%q:%q:%q", service.ID, caller, id, account, codexPromptCacheModelName(model))
+	return home.HashKeyPart(key), caller != "" && (id != "" || account != "")
+}
+
+func codexHeaderSession(ctx context.Context, metadata map[string]any, headers http.Header) string {
+	id := metadataString(metadata, cliproxyexecutor.CanonicalSessionIDMetadataKey)
+	if util.HasExplicitSessionID(ctx) {
+		id = util.SessionIDFromContext(ctx)
+	} else if id == "" {
+		if session := cliproxysession.ExplicitHeaderValue(headers, "X-Session-Id"); session != "" {
+			return "header:" + session
+		}
+		if affinity := cliproxysession.ExplicitHeaderValue(headers, "X-Session-Affinity"); affinity != "" {
+			return "affinity:" + affinity
+		}
+	}
+	if strings.HasPrefix(id, "header:") || strings.HasPrefix(id, "affinity:") {
+		return id
+	}
+	return ""
+}
+
+func codexPersistentSession(ctx context.Context, req cliproxyexecutor.Request, headers http.Header) string {
+	if util.HasExplicitSessionID(ctx) && util.SessionIDFromContext(ctx) == "" {
+		return ""
+	}
+	var session string
+	for name, values := range headers {
+		if !strings.EqualFold(name, "Session-Id") && !strings.EqualFold(name, "Session_id") &&
+			!strings.EqualFold(name, "X-Session-Id") {
+			continue
+		}
+		for _, value := range values {
+			id := cliproxysession.NormalizeExplicitID(value)
+			if id == "" || (session != "" && session != id) {
+				return ""
+			}
+			session = id
+		}
+	}
+	if id := codexHeaderSession(ctx, req.Metadata, headers); id != "" {
+		if value, generic := strings.CutPrefix(id, "header:"); generic {
+			return "session:" + value
+		}
+		return id
+	}
+	if session != "" {
+		return "session:" + session
+	}
+	if id := metadataString(req.Metadata, cliproxyexecutor.ExecutionSessionMetadataKey); id != "" {
+		return "execution:" + id
+	}
+	return codexReasoningReplaySessionKeyFromPayload(req.Payload)
+}
+
 func codexPromptCacheClaudeScope(payload []byte) string {
 	if sessionID := helps.ExtractClaudeCodeSessionID(context.Background(), payload, nil); sessionID != "" {
 		return "claude-session:" + sessionID
@@ -102,6 +181,7 @@ func codexPromptCacheModelName(model string) string {
 // codexResponsesBodyResult holds the outputs of codexResponsesBody.
 type codexResponsesBodyResult struct {
 	auth                   *cliproxyauth.Auth
+	persistent             *helps.CodexPersistentTurn
 	Body                   []byte
 	OriginalPayload        []byte
 	baseModel              string
@@ -169,8 +249,16 @@ func codexResponsesBody(
 		}
 	}
 
-	body, err = helps.ApplyThinkingWithSourcePayload(
-		body, req.Payload, originalPayloadSource, model, from.String(), to.String(), executorID, req,
+	req.Model, opts.SourceFormat = model, from
+	body, persistent, err := applyCodexRequestThinking(
+		ctx,
+		auth,
+		req,
+		opts,
+		body,
+		originalPayloadSource,
+		to,
+		executorID,
 	)
 	if err != nil {
 		return codexResponsesBodyResult{}, err
@@ -189,6 +277,7 @@ func codexResponsesBody(
 	}
 	prepared := codexResponsesBodyResult{
 		auth:                   auth,
+		persistent:             persistent,
 		Body:                   body,
 		OriginalPayload:        originalPayload,
 		Native:                 nativeRequest,
@@ -205,6 +294,55 @@ func codexResponsesBody(
 		}
 	}
 	return prepared, nil
+}
+
+func codexPersistentRequestError(message string) error {
+	return statusErr{
+		code: http.StatusBadRequest, msg: message, requestScoped: true,
+		dispatchPhase: cliproxyexecutor.DispatchPhaseNotSent,
+	}
+}
+
+func applyCodexRequestThinking(
+	ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options,
+	body, original []byte, to sdktranslator.Format, executorID string,
+) ([]byte, *helps.CodexPersistentTurn, error) {
+	source := req.Payload
+	var turn *helps.CodexPersistentTurn
+	if opts.SourceFormat == sdktranslator.FormatOpenAIResponse && auth.AuthKind() == cliproxyauth.AuthKindOAuth &&
+		strings.EqualFold(auth.Provider, "codex") && !codexSIWCSelected(ctx) &&
+		strings.TrimRight(auth.Attributes["base_url"], "/") != codexauth.SIWCResource {
+		state := codexCompactionFromContext(ctx)
+		compact := opts.Alt == "responses/compact" || (state != nil && state.summary)
+		normalized, persistent, err := helps.PrepareCodexPersistent(body, req, auth, compact)
+		if err != nil {
+			return nil, nil, codexPersistentRequestError(err.Error())
+		}
+		if !bytes.Equal(normalized, body) {
+			// The effective effort must include the translated configuration_update timeline.
+			body, source = normalized, normalized
+		}
+		turn = persistent
+	}
+	body, err := helps.ApplyThinkingWithSourcePayload(
+		body, source, original, req.Model, opts.SourceFormat.String(), to.String(), executorID, req,
+	)
+	if err != nil || turn == nil || gjson.GetBytes(body, "generate").Type == gjson.False {
+		return body, nil, err
+	}
+	if strings.TrimSpace(gjson.GetBytes(req.Payload, "previous_response_id").Str) != "" ||
+		strings.TrimSpace(gjson.GetBytes(body, "previous_response_id").Str) != "" {
+		if !opts.CountTokens && cliproxyexecutor.DownstreamWebsocket(ctx) {
+			return nil, nil, cliproxyexecutor.NewUpstreamWebsocketReplayRequiredError()
+		}
+		return nil, nil, codexPersistentRequestError(
+			"persistent reasoning requires full input without previous_response_id",
+		)
+	}
+	if !util.GetGJSONBytesNoCopy(body, "input").IsArray() {
+		return nil, nil, codexPersistentRequestError("persistent reasoning requires full conversation input")
+	}
+	return body, turn, nil
 }
 
 func applyCodexResponseIncludes(body, source []byte, platform bool) ([]byte, error) {
@@ -308,7 +446,30 @@ func (p *codexResponsesBodyResult) finalize(
 			p.from, sdktranslator.FormatOpenAIResponse,
 		))
 	cfg = codexImageConfig(cfg, p.auth)
+	for _, key := range []string{
+		cliproxyexecutor.CallerScopeMetadataKey, cliproxyexecutor.CanonicalSessionIDMetadataKey,
+		cliproxyexecutor.ExecutionSessionMetadataKey,
+	} {
+		if value := metadataString(opts.Metadata, key); value != "" {
+			if req.Metadata == nil {
+				req.Metadata = make(map[string]any)
+			}
+			req.Metadata[key] = value
+		}
+	}
 	input := helps.SanitizeCodexInputItemIDs(p.Body, native)
+	if p.persistent != nil {
+		owner, scoped := codexCacheOwner(ctx, p.auth, p.baseModel, req.Metadata)
+		if !scoped {
+			owner = ""
+		}
+		session := codexPersistentSession(ctx, req, opts.Headers)
+		var err error
+		input, err = p.persistent.Apply(ctx, input, owner, session, opts.CountTokens, time.Now())
+		if err != nil {
+			return fmt.Errorf("prepare Codex persistent turn: %w", err)
+		}
+	}
 	if cfg != nil && shouldStripImageGeneration(cfg.DisableImageGeneration, requestPath) {
 		input = stripCodexNestedImageTools(input)
 	}
@@ -326,8 +487,11 @@ func (p *codexResponsesBodyResult) finalize(
 		cfg, p.baseModel, to.String(), p.from.String(), "", input,
 		p.originalTranslated,
 		p.requestedModel, requestPath, opts.Headers, executorID, "tools", "prompt_cache_key", "reasoning.effort",
-		"max_output_tokens",
+		"max_output_tokens", "input",
 	)
+	if p.persistent != nil && !strings.EqualFold(gjson.GetBytes(body, "model").Str, p.baseModel) {
+		return codexPersistentRequestError("persistent reasoning requires the selected Codex model after payload rules")
+	}
 	policy := translatorcommon.CodexCommentaryFromContext(ctx)
 	if policy.CanReplay() && gjson.GetBytes(body, "model").Str != p.baseModel &&
 		gjson.GetBytes(p.Body, `input.#(phase=="commentary")`).Exists() {
@@ -365,6 +529,9 @@ func (p *codexResponsesBodyResult) finalize(
 	}
 	compaction := codexCompactionFromContext(ctx)
 	if compaction != nil {
+		if compaction.claude != nil && touched["input"] {
+			return openAICompatCompactionRequestError("GPT native history conflicts with input overrides")
+		}
 		var err error
 		body, err = compaction.finalize(body)
 		if err != nil {
@@ -376,7 +543,7 @@ func (p *codexResponsesBodyResult) finalize(
 			return statusErr{code: http.StatusBadRequest, msg: "SIWC responses cannot use the outer Codex image grant"}
 		}
 		body = prepareCodexSIWCBody(body, req.Model, opts, touched["reasoning.effort"])
-	} else if opts.Alt != "responses/compact" && !touched["tools"] && (compaction == nil || !compaction.summary) {
+	} else if opts.Alt != "responses/compact" && !touched["tools"] && !compaction.generating() {
 		model := gjson.GetBytes(body, "model").Str
 		lite := false
 		if codexNativeResponsesRoute(ctx, p.auth, endpoint) {

@@ -22,6 +22,36 @@ public addresses. An explicitly configured private proxy remains supported.
 OAuth credentials use `cloak_cache_ttl`. These settings control CPA-created cache markers;
 caller-provided cache TTLs retain their values.
 
+Run `cli-proxy-api -check-config -config config.yaml` for a read-only JSON report with errors, warnings and routing
+information. The text check (`-t`) treats warnings as failures.
+
+Set `routing.quota-reserve-percent` to an integer from 1 to 99 to pause local assignment when a matching fresh quota
+window reaches that remaining percentage. For example, `5` reserves the last 5%. The default `0` disables the rule.
+A stale or incomplete reading cannot block assignment. If every eligible account is reserved, the request returns
+`quota_reserved` with a reset time when known. Quota checks do not consume a reset credit.
+
+When you use GPT for long Claude Code sessions, set `CLAUDE_CODE_GATEWAY_HINT_HEADERS=1` in the client and enable
+`claude-code.gpt-native-compaction` in CPA (off by default). With local routing and a supported GPT model on the
+official Codex OAuth endpoint, automatic compactions identified by the gateway headers use Codex V2. CPA removes
+recognized Claude Code summary templates, preserves custom `PreCompact` instructions and forwards unrecognized
+text unchanged. It returns the native record inside the summary tags Claude Code expects to avoid a second request.
+Manual `/compact` still produces a readable text summary. Native compaction can reduce waiting time and the next
+request's input size. Savings vary by model and history. Either method can omit details.
+
+Before changing models, accounts or caller keys, run `/compact` in the original session while the original GPT account
+still has quota. Wait for a successful text summary. Another model cannot read the native record. Turning off the
+setting stops new native compactions and leaves existing records usable under their original scope. Claude Code stores
+the opaque record in the transcript. Each record lasts at most 30 days and requires the same CPA management key;
+without a configured key, restarting CPA invalidates it. If recovery fails, restore the original history.
+
+`openai-compatibility[].api-format` selects `chat` (default) or `responses` for the upstream text endpoint. A model's
+`api-format` overrides its channel. Set `provider` on a payload model rule to restrict it to the selected provider or
+named compatible channel; omit it to keep the rule provider-independent.
+
+To use a registered public OAuth client for new Antigravity sign-ins, set `CPA_ANTIGRAVITY_OAUTH_CLIENT_ID` before
+launching CPA. Each interactive flow uses PKCE. Existing grants stay with their original client. A different client ID
+requires a new authorization.
+
 `routing.session-affinity-rebind-on-models` defaults to an empty list. Matching models use the `never` rebind policy;
 other models use `routing.session-affinity-rebind-on`. Home continues to own its routing decisions.
 `devin.model-level-cooling` defaults to `false`. Enabling it scopes confirmed daily or weekly quota cooling to the

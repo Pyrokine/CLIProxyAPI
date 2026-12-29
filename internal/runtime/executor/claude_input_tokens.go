@@ -51,7 +51,11 @@ func estimateClaudeStreamInputTokens(
 					if len(finalFormat) > 0 {
 						outputFormat = finalFormat[0]
 					}
-					count, err := countClaudeInputTokens(originalRequest, outputFormat)
+					var marker string
+					if state := codexCompactionFromContext(ctx); state != nil && state.claude != nil {
+						marker = state.claude.marker
+					}
+					count, err := countClaudeTextTokens(originalRequest, marker, outputFormat)
 					if err != nil {
 						logWithRequestID(ctx).WithError(err).Warn("failed to estimate Claude input tokens")
 						return chunks
@@ -79,18 +83,24 @@ func estimateClaudeStreamInputTokens(
 }
 
 func countClaudeInputTokens(payload []byte, finalFormat ...gjson.Result) (int64, error) {
+	return countClaudeTextTokens(payload, "", finalFormat...)
+}
+
+func countClaudeTextTokens(payload []byte, marker string, finalFormat ...gjson.Result) (int64, error) {
 	enc, err := claudeInputTokenizer()
 	if err != nil {
 		return 0, fmt.Errorf("initialize O200kBase tokenizer: %w", err)
 	}
-	count, err := countClaudeInputTokensWithCodec(enc, payload, finalFormat...)
+	count, err := countClaudeInputTokensWithCodec(enc, payload, marker, finalFormat...)
 	if err != nil {
 		return 0, fmt.Errorf("count Claude input tokens: %w", err)
 	}
 	return count, nil
 }
 
-func countClaudeInputTokensWithCodec(enc tokenizer.Codec, payload []byte, finalFormat ...gjson.Result) (int64, error) {
+func countClaudeInputTokensWithCodec(
+	enc tokenizer.Codec, payload []byte, marker string, finalFormat ...gjson.Result,
+) (int64, error) {
 	if enc == nil {
 		return 0, fmt.Errorf("encoder is nil")
 	}
@@ -101,7 +111,12 @@ func countClaudeInputTokensWithCodec(enc tokenizer.Codec, payload []byte, finalF
 	if len(segments) == 0 {
 		return 0, nil
 	}
-	count, err := enc.Count(strings.Join(segments, "\n"))
+	text := strings.Join(segments, "\n")
+	if marker != "" {
+		// JSON 解码后再移除已验证的原生记录，避免将转义后的密文计为文字
+		text = strings.Replace(text, marker, "", 1)
+	}
+	count, err := enc.Count(text)
 	if err != nil {
 		return 0, err
 	}

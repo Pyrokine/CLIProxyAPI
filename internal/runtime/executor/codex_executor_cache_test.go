@@ -548,59 +548,24 @@ func TestCodexExecutorCacheHelper_Claude_GeneratesCacheKeyFromUserID(t *testing.
 		Model:   "gpt-4.1",
 		Payload: []byte(`{"model":"gpt-4.1","metadata":{"user_id":"test-user-123"}}`),
 	}
-	url := "https://example.com/messages"
-
-	httpReq, _, _, err := executor.cacheHelper(
-		ctx, sdktranslator.FromString("claude"), url, nil, req, req.Payload, rawJSON, nil,
-	)
-	if err != nil {
-		t.Fatalf("cacheHelper error: %v", err)
-	}
-
-	body, errRead := io.ReadAll(httpReq.Body)
-	if errRead != nil {
-		t.Fatalf("read request body: %v", errRead)
-	}
-
-	gotKey := gjson.GetBytes(body, "prompt_cache_key").String()
+	headers, gotKey := claudeCacheRequestKey(t, ctx, executor, req, rawJSON)
 	if gotKey == "" {
 		t.Fatal("expected prompt_cache_key to be set for claude format with user_id")
 	}
-	if gotConversation := httpReq.Header.Get("Conversation_id"); gotConversation != gotKey {
+	if gotConversation := headers.Get("Conversation_id"); gotConversation != gotKey {
 		t.Fatalf("Conversation_id = %q, want %q", gotConversation, gotKey)
 	}
 
 	// A repeated request for the same resolved model must keep the cache key stable.
-	httpReq2, _, _, err := executor.cacheHelper(
-		ctx, sdktranslator.FromString("claude"), url, nil, req, req.Payload, rawJSON, nil,
-	)
-	if err != nil {
-		t.Fatalf("cacheHelper error (second call): %v", err)
-	}
-	body2, errRead2 := io.ReadAll(httpReq2.Body)
-	if errRead2 != nil {
-		t.Fatalf("read request body (second call): %v", errRead2)
-	}
-	gotKey2 := gjson.GetBytes(body2, "prompt_cache_key").String()
+	_, gotKey2 := claudeCacheRequestKey(t, ctx, executor, req, rawJSON)
 	if gotKey2 != gotKey {
 		t.Fatalf("prompt_cache_key (second call) = %q, want %q (should be stable)", gotKey2, gotKey)
 	}
 
 	// A different provider-facing model must not share the same prompt cache.
 	differentModelJSON := []byte(`{"model":"gpt-5.3-codex","stream":true}`)
-	differentModelReq, _, _, err := executor.cacheHelper(
-		ctx, sdktranslator.FromString("claude"), url, nil, req, req.Payload, differentModelJSON, nil,
-	)
-	if err != nil {
-		t.Fatalf("cacheHelper error (different model): %v", err)
-	}
-	differentModelBody, errReadDifferent := io.ReadAll(differentModelReq.Body)
-	if errReadDifferent != nil {
-		t.Fatalf("read request body (different model): %v", errReadDifferent)
-	}
-	if differentModelKey := gjson.GetBytes(
-		differentModelBody, "prompt_cache_key",
-	).String(); differentModelKey == gotKey {
+	_, differentModelKey := claudeCacheRequestKey(t, ctx, executor, req, differentModelJSON)
+	if differentModelKey == gotKey {
 		t.Fatalf("different resolved models shared prompt_cache_key %q", gotKey)
 	}
 }
@@ -616,41 +581,20 @@ func TestCodexExecutorCacheHelper_Claude_GPT5UsesStablePromptCache(t *testing.T)
 		Model:   "gpt-5.5",
 		Payload: []byte(`{"model":"gpt-5.5","metadata":{"user_id":"{\"session_id\":\"claude-session-1\"}"}}`),
 	}
-	url := "https://example.com/messages"
-
-	httpReq, _, _, err := executor.cacheHelper(
-		ctx, sdktranslator.FromString("claude"), url, nil, req, req.Payload, rawJSON, nil,
-	)
-	if err != nil {
-		t.Fatalf("cacheHelper error: %v", err)
-	}
-	body, errRead := io.ReadAll(httpReq.Body)
-	if errRead != nil {
-		t.Fatalf("read request body: %v", errRead)
-	}
-	gotKey := gjson.GetBytes(body, "prompt_cache_key").String()
+	headers, gotKey := claudeCacheRequestKey(t, ctx, executor, req, rawJSON)
 	if gotKey == "" {
 		t.Fatalf("expected prompt_cache_key for gpt-5.5 Claude path")
 	}
-	if got := httpReq.Header.Get("Conversation_id"); got != gotKey {
+	if got := headers.Get("Conversation_id"); got != gotKey {
 		t.Fatalf("Conversation_id = %q, want %q", got, gotKey)
 	}
-	if got := httpReq.Header.Get("Session-Id"); got != gotKey {
+	if got := headers.Get("Session-Id"); got != gotKey {
 		t.Fatalf("Session-Id = %q, want %q", got, gotKey)
 	}
 
 	rawJSON2 := []byte(`{"model":"gpt-5.5","stream":true}`)
-	httpReq2, _, _, err := executor.cacheHelper(
-		ctx, sdktranslator.FromString("claude"), url, nil, req, req.Payload, rawJSON2, nil,
-	)
-	if err != nil {
-		t.Fatalf("cacheHelper error (second call): %v", err)
-	}
-	body2, errRead2 := io.ReadAll(httpReq2.Body)
-	if errRead2 != nil {
-		t.Fatalf("read request body (second call): %v", errRead2)
-	}
-	if gotKey2 := gjson.GetBytes(body2, "prompt_cache_key").String(); gotKey2 != gotKey {
+	_, gotKey2 := claudeCacheRequestKey(t, ctx, executor, req, rawJSON2)
+	if gotKey2 != gotKey {
 		t.Fatalf("prompt_cache_key (second call) = %q, want %q", gotKey2, gotKey)
 	}
 }
@@ -1066,19 +1010,7 @@ func TestCodexExecutorRoutingHintCarriesRequestedTier(t *testing.T) {
 					Stream:       tc.stream,
 				}
 
-				if tc.stream {
-					result, err := executor.ExecuteStream(context.Background(), auth, req, opts)
-					if err != nil {
-						t.Fatalf("ExecuteStream error: %v", err)
-					}
-					for chunk := range result.Chunks {
-						if chunk.Err != nil {
-							t.Fatalf("stream chunk error: %v", chunk.Err)
-						}
-					}
-				} else if _, err := executor.Execute(context.Background(), auth, req, opts); err != nil {
-					t.Fatalf("Execute error: %v", err)
-				}
+				requireExecutorPayload(t, context.Background(), executor, auth, req, opts, opts.Stream)
 
 				if captured.model.Type != gjson.String || captured.model.String() != "gpt-5.5" {
 					t.Fatalf("body model = %s, want gpt-5.5", captured.model.Raw)
@@ -1273,4 +1205,27 @@ func TestApplyCodexRoutingHint(t *testing.T) {
 			}
 		},
 	)
+}
+
+func claudeCacheRequestKey(
+	t *testing.T, ctx context.Context, executor *codexExecutor, req cliproxyexecutor.Request, rawJSON []byte,
+) (http.Header, string) {
+	t.Helper()
+	url := "https://example.com/messages"
+
+	httpReq, _, _, err := executor.cacheHelper(
+		ctx, sdktranslator.FromString("claude"), url, nil, req, req.Payload, rawJSON, nil,
+	)
+	if err != nil {
+		t.Fatalf("cacheHelper error: %v", err)
+	}
+
+	defer func() { _ = httpReq.Body.Close() }()
+	body, errRead := io.ReadAll(httpReq.Body)
+	if errRead != nil {
+		t.Fatalf("read request body: %v", errRead)
+	}
+
+	gotKey := gjson.GetBytes(body, "prompt_cache_key").String()
+	return httpReq.Header, gotKey
 }
