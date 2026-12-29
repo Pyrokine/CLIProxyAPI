@@ -43,13 +43,21 @@ type modelCatalogRow struct {
 	RuntimeSuspended          int      `json:"runtime_suspended_clients,omitempty"`
 	RuntimeAmbiguousAliases   []string `json:"runtime_ambiguous_aliases,omitempty"`
 	// Runtime readiness; caller policy is evaluated per request.
-	Requestable               bool             `json:"requestable"`
-	NotRequestableReason      string           `json:"not_requestable_reason,omitempty"`
-	Aliases                   []string         `json:"aliases,omitempty"`
-	Price                     *modelPriceEntry `json:"price,omitempty"`
-	APIKeyBlockedCount        int              `json:"api_key_blocked_count,omitempty"`
-	CredentialExcludedCount   int              `json:"credential_excluded_count,omitempty"`
-	CredentialConfiguredCount int              `json:"credential_configured_count,omitempty"`
+	Requestable               bool                `json:"requestable"`
+	NotRequestableReason      string              `json:"not_requestable_reason,omitempty"`
+	Aliases                   []string            `json:"aliases,omitempty"`
+	Price                     *modelPriceEntry    `json:"price,omitempty"`
+	BillingPrices             []modelBillingPrice `json:"billing_prices,omitempty"`
+	RuntimeIDs                []string            `json:"runtime_ids,omitempty"`
+	APIKeyEligibleCount       int                 `json:"api_key_eligible_count"`
+	APIKeyBlockedCount        int                 `json:"api_key_blocked_count,omitempty"`
+	CredentialExcludedCount   int                 `json:"credential_excluded_count,omitempty"`
+	CredentialConfiguredCount int                 `json:"credential_configured_count,omitempty"`
+}
+
+type modelBillingPrice struct {
+	Name  string           `json:"name"`
+	Price *modelPriceEntry `json:"price,omitempty"`
 }
 
 type modelCatalogPatchRequest struct {
@@ -80,7 +88,11 @@ func (h *Handler) GetModelCatalog(c *gin.Context) {
 		log.WithField("current_error", doc.LoadMetadata.CurrentError).
 			Warn("model-catalog: restored models.json from models.previous.json")
 	}
-	c.JSON(http.StatusOK, h.modelCatalogResponse(cfg, doc))
+	catalog := h.modelCatalogResponse(cfg, doc)
+	if revision, ok := catalog.Meta["revision"].(string); ok {
+		c.Header("ETag", revision)
+	}
+	c.JSON(http.StatusOK, catalog)
 }
 
 func (h *Handler) PutModelCatalog(c *gin.Context) {
@@ -159,14 +171,17 @@ func (h *Handler) PatchModelCatalogModel(c *gin.Context) {
 		return
 	}
 	priceChanged := false
+	priceRequested := body.Price != nil || body.ClearPrice != nil && *body.ClearPrice
+	priceOnly := body.RecalculateCosts != nil && !*body.RecalculateCosts && priceRequested &&
+		body.Provider == nil && body.Channel == nil && body.Group == nil && body.DisplayName == nil &&
+		body.DisplayNameKebab == nil && body.Enabled == nil && body.Speed == nil && body.Aliases == nil
 	result, ok := h.mutateModelCatalog(
 		c,
-		modelCatalogMutationOptions{},
+		modelCatalogMutationOptions{catalogOnly: priceOnly},
 		func(doc *modelcatalog.File) error {
-			priceRequested := body.Price != nil || body.ClearPrice != nil && *body.ClearPrice
-			priceOnly := body.RecalculateCosts != nil && !*body.RecalculateCosts && priceRequested &&
-				body.Provider == nil && body.Channel == nil && body.Group == nil && body.DisplayName == nil &&
-				body.DisplayNameKebab == nil && body.Enabled == nil && body.Speed == nil && body.Aliases == nil
+			if err := checkModelCatalogRevision(c, *doc); err != nil {
+				return err
+			}
 			if !priceOnly {
 				model := doc.EnsureModel(body.Name, true)
 				applyModelCatalogPatch(model, body)
@@ -245,28 +260,38 @@ func (h *Handler) GetModelCatalogDefaultUpdate(c *gin.Context) {
 
 func (h *Handler) ApplyModelCatalogDefaultUpdate(c *gin.Context) {
 	var body struct {
-		Decisions []modelcatalog.ApplyDecision `json:"decisions"`
+		Decisions        []modelcatalog.ApplyDecision `json:"decisions"`
+		RecalculateCosts *bool                        `json:"recalculate_costs"`
 	}
 	if err := c.ShouldBindJSON(&body); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid json"})
 		return
 	}
-	ifMatch := strings.TrimSpace(c.GetHeader("If-Match"))
-	checkRevision := func(doc modelcatalog.File) error {
-		if ifMatch == "" {
-			return nil
+	priceOnly, selective := true, false
+	seen := make(map[string]bool, len(body.Decisions))
+	for _, decision := range body.Decisions {
+		name := modelCatalogResponseKey(decision.Name)
+		action := strings.ToLower(strings.TrimSpace(decision.Action))
+		if name == "" || seen[name] {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "missing or duplicate model name"})
+			return
 		}
-		revision, err := modelcatalog.DefaultUpdateRevision(doc)
-		if err != nil {
-			return err
+		seen[name] = true
+		switch action {
+		case "use_price", "use_definition", "remove_definition":
+			selective = true
+		case "skip", "keep_current", "":
+			continue
 		}
-		if ifMatch != revision {
-			rejectMutation(mutationRequestContext(c))
-			return newConfigMutationError(
-				http.StatusPreconditionFailed, "model catalog changed; reload the default update preview",
-			)
-		}
-		return nil
+		priceOnly = priceOnly && action == "use_price"
+	}
+	if (selective || body.RecalculateCosts != nil) && strings.TrimSpace(c.GetHeader("If-Match")) == "" {
+		c.JSON(http.StatusPreconditionRequired, gin.H{"error": "model catalog revision required"})
+		return
+	}
+	if selective && body.RecalculateCosts != nil && *body.RecalculateCosts {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "selective updates require a separate history preview"})
+		return
 	}
 
 	applied := 0
@@ -276,7 +301,7 @@ func (h *Handler) ApplyModelCatalogDefaultUpdate(c *gin.Context) {
 		cfg := h.configSnapshot()
 		doc, err := modelcatalog.LoadOrInit(h.configFilePath, cfg)
 		if err == nil {
-			err = checkRevision(doc)
+			err = checkModelCatalogRevision(c, doc)
 		}
 		if err != nil {
 			respondModelCatalogMutationError(c, err)
@@ -287,9 +312,9 @@ func (h *Handler) ApplyModelCatalogDefaultUpdate(c *gin.Context) {
 		priceChanged := false
 		result, ok := h.mutateModelCatalog(
 			c,
-			modelCatalogMutationOptions{backup: true},
+			modelCatalogMutationOptions{backup: true, catalogOnly: priceOnly},
 			func(doc *modelcatalog.File) error {
-				if err := checkRevision(*doc); err != nil {
+				if err := checkModelCatalogRevision(c, *doc); err != nil {
 					return err
 				}
 				prices := make(map[string]modelcatalog.Price, len(body.Decisions))
@@ -301,7 +326,7 @@ func (h *Handler) ApplyModelCatalogDefaultUpdate(c *gin.Context) {
 				var err error
 				applied, err = modelcatalog.ApplyDefaultDecisions(doc, body.Decisions)
 				if err != nil {
-					return err
+					return newConfigMutationError(http.StatusBadRequest, err.Error())
 				}
 				for _, decision := range body.Decisions {
 					before, hadPrice := prices[decision.Name]
@@ -320,7 +345,9 @@ func (h *Handler) ApplyModelCatalogDefaultUpdate(c *gin.Context) {
 		applyResult.BackupPath = result.backupPath
 		applyResult.Applied = applied
 		catalog = h.modelCatalogResponse(result.config, result.doc)
-		catalog.RecalculationPending = h.refreshModelPricing(priceChanged)
+		catalog.RecalculationPending = h.refreshModelPricing(
+			priceChanged && !selective && (body.RecalculateCosts == nil || *body.RecalculateCosts),
+		)
 	}
 	c.JSON(
 		http.StatusOK,
@@ -329,6 +356,22 @@ func (h *Handler) ApplyModelCatalogDefaultUpdate(c *gin.Context) {
 			"catalog": catalog,
 		},
 	)
+}
+
+func checkModelCatalogRevision(c *gin.Context, doc modelcatalog.File) error {
+	ifMatch := strings.TrimSpace(c.GetHeader("If-Match"))
+	if ifMatch == "" {
+		return nil
+	}
+	revision, err := modelcatalog.DefaultUpdateRevision(doc)
+	if err != nil {
+		return err
+	}
+	if ifMatch != revision {
+		rejectMutation(mutationRequestContext(c))
+		return newConfigMutationError(http.StatusPreconditionFailed, "model catalog changed; reload the preview")
+	}
+	return nil
 }
 
 func defaultUpdateKeepsCatalog(decisions []modelcatalog.ApplyDecision) bool {
@@ -373,6 +416,7 @@ func (h *Handler) modelCatalogResponse(
 	cfg *config.Config,
 	doc modelcatalog.File,
 ) modelCatalogResponse {
+	revision, revisionErr := modelcatalog.DefaultUpdateRevision(doc)
 	doc.Models = append([]modelcatalog.Model(nil), doc.Models...)
 	aliasesByModel := make(map[string]map[string]string, len(doc.Models))
 	aliasScopesByModel := make(map[string]map[string][]string)
@@ -464,6 +508,9 @@ func (h *Handler) modelCatalogResponse(
 		if price, ok := doc.Price(model.Name); ok {
 			row.Price = &price
 		}
+		row.RuntimeIDs = slices.Sorted(maps.Values(runtime.publicIDs))
+		row.BillingPrices = runtime.billingPrices(cfg, doc, nameKey)
+		row.APIKeyEligibleCount = catalogEligibleKeys(cfg, row)
 		rows = append(rows, row)
 	}
 	sort.Slice(
@@ -491,6 +538,12 @@ func (h *Handler) modelCatalogResponse(
 		"removed_default_count":   len(doc.RemovedDefaultModels),
 		"requestability_scope":    "runtime",
 	}
+	if revisionErr == nil {
+		meta["revision"] = revision
+		meta["impact_revision"] = h.modelImpactRevision(revision, cfg, rows)
+	} else {
+		log.WithError(revisionErr).Warn("model catalog revision unavailable")
+	}
 	if doc.LoadMetadata.CurrentError != "" {
 		meta["current_error"] = doc.LoadMetadata.CurrentError
 	}
@@ -507,6 +560,8 @@ func modelCatalogResponseKey(name string) string {
 
 type catalogRuntimeModel struct {
 	clients          map[string]registry.ModelAvailabilityClient
+	publicIDs        map[string]string
+	billingIDs       map[string]string
 	ambiguousAliases map[string]struct{}
 	runtimeOnly      bool
 }
@@ -515,10 +570,18 @@ func projectCatalogRuntime(
 	doc *modelcatalog.File, catalogNames map[string]struct{}, ownersByAlias map[string]map[string]string,
 ) map[string]catalogRuntimeModel {
 	models := make(map[string]catalogRuntimeModel)
-	addClient := func(name string, client registry.ModelAvailabilityClient, runtimeOnly bool) {
+	addClient := func(name, publicID string, client registry.ModelAvailabilityClient, runtimeOnly bool) {
 		model := models[name]
 		if model.clients == nil {
 			model.clients = make(map[string]registry.ModelAvailabilityClient)
+			model.publicIDs = make(map[string]string)
+			model.billingIDs = make(map[string]string)
+		}
+		if key := modelCatalogResponseKey(publicID); key != name {
+			model.publicIDs[key] = publicID
+		}
+		if key := modelCatalogResponseKey(client.CatalogName); key != "" && key != name {
+			model.billingIDs[key] = strings.TrimSpace(client.CatalogName)
 		}
 		// A fork can register both the original and aliases on the same credential.
 		if previous, exists := model.clients[client.ID]; !exists || previous.State < client.State {
@@ -543,7 +606,7 @@ func projectCatalogRuntime(
 		for _, client := range availability.Clients {
 			registeredName := modelCatalogResponseKey(client.CatalogName)
 			if _, known := catalogNames[registeredName]; registeredName != "" && known {
-				addClient(registeredName, client, false)
+				addClient(registeredName, availability.ModelID, client, false)
 				continue
 			}
 			owner := owners[client.Provider]
@@ -552,10 +615,10 @@ func projectCatalogRuntime(
 				markAmbiguous(public, availability.ModelID)
 				continue
 			case registeredName == "" && owner != "" && !direct:
-				addClient(owner, client, false)
+				addClient(owner, availability.ModelID, client, false)
 				continue
 			case registeredName == "" && direct && owner == "" && (client.Provider != "" || len(owners) == 0):
-				addClient(public, client, false)
+				addClient(public, availability.ModelID, client, false)
 				continue
 			case registeredName == "" && len(owners) > 0:
 				if direct {
@@ -578,7 +641,7 @@ func projectCatalogRuntime(
 				discovered = doc.EnsureRuntimeModel(availability.ModelID, availability.PreferredProvider, displayName)
 			}
 			if discovered != nil {
-				addClient(modelCatalogResponseKey(discovered.Name), client, true)
+				addClient(modelCatalogResponseKey(discovered.Name), availability.ModelID, client, true)
 			}
 		}
 	}
@@ -700,42 +763,12 @@ func catalogCredentialProviderMatches(provider string, candidates map[string]str
 
 func catalogModelExcluded(patterns, names []string) bool {
 	for _, pattern := range patterns {
+		key := modelCatalogResponseKey(pattern)
 		for _, name := range names {
-			if catalogWildcardMatch(pattern, name) {
+			if config.MatchModelPattern(key, modelCatalogResponseKey(name)) {
 				return true
 			}
 		}
 	}
 	return false
-}
-
-func catalogWildcardMatch(pattern, value string) bool {
-	pattern = modelCatalogResponseKey(pattern)
-	value = modelCatalogResponseKey(value)
-	if pattern == "" || value == "" {
-		return false
-	}
-	if !strings.Contains(pattern, "*") {
-		return pattern == value
-	}
-	parts := strings.Split(pattern, "*")
-	position := 0
-	if first := parts[0]; first != "" {
-		if !strings.HasPrefix(value, first) {
-			return false
-		}
-		position = len(first)
-	}
-	for _, part := range parts[1 : len(parts)-1] {
-		if part == "" {
-			continue
-		}
-		index := strings.Index(value[position:], part)
-		if index < 0 {
-			return false
-		}
-		position += index + len(part)
-	}
-	last := parts[len(parts)-1]
-	return last == "" || strings.HasSuffix(value[position:], last)
 }

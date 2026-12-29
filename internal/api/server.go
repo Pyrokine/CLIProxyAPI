@@ -1737,6 +1737,7 @@ func (s *Server) registerManagementRoutes() {
 		mgmt.GET("/model-catalog", s.mgmt.GetModelCatalog)
 		mgmt.PUT("/model-catalog", s.mgmt.PutModelCatalog)
 		mgmt.PATCH("/model-catalog", s.mgmt.PatchModelCatalogModel)
+		mgmt.PATCH("/model-catalog/enabled", s.mgmt.PatchModelCatalogEnabled)
 		mgmt.DELETE("/model-catalog", s.mgmt.DeleteModelCatalogModel)
 		mgmt.GET("/model-catalog/default-update", s.mgmt.GetModelCatalogDefaultUpdate)
 		mgmt.POST("/model-catalog/default-update/apply", s.mgmt.ApplyModelCatalogDefaultUpdate)

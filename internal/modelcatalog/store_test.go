@@ -535,16 +535,20 @@ func TestUpdateBackupUsesPreMutationSnapshotAndUniquePath(t *testing.T) {
 	}
 }
 
+func saveCatalogVersions(t *testing.T) string {
+	t.Helper()
+	configPath := filepath.Join(t.TempDir(), "config.yaml")
+	for _, name := range []string{"previous-model", "current-model"} {
+		if err := Save(configPath, File{Models: []Model{{Name: name, Enabled: true}}}); err != nil {
+			t.Fatalf("save %s: %v", name, err)
+		}
+	}
+	return configPath
+}
+
 func TestLoadOrInitRecoversCorruptCurrentFromPrevious(t *testing.T) {
 	t.Parallel()
-	dir := t.TempDir()
-	configPath := filepath.Join(dir, "config.yaml")
-	if err := Save(configPath, File{Models: []Model{{Name: "previous-model", Enabled: true}}}); err != nil {
-		t.Fatalf("Save previous: %v", err)
-	}
-	if err := Save(configPath, File{Models: []Model{{Name: "current-model", Enabled: true}}}); err != nil {
-		t.Fatalf("Save current: %v", err)
-	}
+	configPath := saveCatalogVersions(t)
 	if err := os.WriteFile(Path(configPath), []byte(`{invalid`), 0o600); err != nil {
 		t.Fatalf("corrupt current: %v", err)
 	}
@@ -721,14 +725,7 @@ func TestLoadRejectsSymbolicLinkPreviousCatalog(t *testing.T) {
 
 func TestUpdateCommitFailureKeepsPreviousSnapshot(t *testing.T) {
 	t.Parallel()
-	dir := t.TempDir()
-	configPath := filepath.Join(dir, "config.yaml")
-	if err := Save(configPath, File{Models: []Model{{Name: "previous-model", Enabled: true}}}); err != nil {
-		t.Fatalf("Save previous: %v", err)
-	}
-	if err := Save(configPath, File{Models: []Model{{Name: "current-model", Enabled: true}}}); err != nil {
-		t.Fatalf("Save current: %v", err)
-	}
+	configPath := saveCatalogVersions(t)
 	commitErr := errors.New("commit failed")
 	_, _, err := update(
 		configPath,

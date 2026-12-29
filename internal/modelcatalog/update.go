@@ -17,12 +17,14 @@ type fieldChange struct {
 }
 
 type defaultUpdateChange struct {
-	ID      string                 `json:"id"`
-	Name    string                 `json:"name"`
-	Type    string                 `json:"type"`
-	Current *Model                 `json:"current,omitempty"`
-	Default *Model                 `json:"default,omitempty"`
-	Fields  map[string]fieldChange `json:"fields,omitempty"`
+	ID       string                 `json:"id"`
+	Name     string                 `json:"name"`
+	Type     string                 `json:"type"`
+	Current  *Model                 `json:"current,omitempty"`
+	Default  *Model                 `json:"default,omitempty"`
+	Fields   map[string]fieldChange `json:"fields,omitempty"`
+	Unpriced bool                   `json:"unpriced,omitempty"`
+	Custom   bool                   `json:"custom,omitempty"`
 }
 
 //goland:noinspection GoUnnecessarilyExportedIdentifiers
@@ -31,6 +33,7 @@ type DefaultUpdatePreview struct {
 	LatestDefaultsVersion  string                `json:"latest_defaults_version"`
 	Revision               string                `json:"revision"`
 	Changes                []defaultUpdateChange `json:"changes"`
+	Selective              bool                  `json:"selective"`
 }
 
 type ApplyDecision struct {
@@ -63,10 +66,21 @@ func PreviewDefaultUpdate(configPath string, cfg ...*config.Config) (DefaultUpda
 		LatestDefaultsVersion:  defaults.DefaultsVersion,
 		Revision:               revision,
 		Changes:                diffDefaults(current, defaults),
+		Selective:              true,
 	}, nil
 }
 
+// ReadForPricingPreview skips recovery, initialization and schema rewrites.
+func ReadForPricingPreview(configPath string) (File, error) {
+	storeMu.RLock()
+	defer storeMu.RUnlock()
+	doc, _, err := readCurrentDocumentUnlocked(Path(configPath))
+	return doc, err
+}
+
 func DefaultUpdateRevision(current File) (string, error) {
+	// Match the serialized catalog even when a mutation appended a model out of sort order.
+	current.Sanitize()
 	return defaultUpdateRevision(current, DefaultFile())
 }
 
@@ -116,7 +130,27 @@ func ApplyDefaultDecisions(current *File, decisions []ApplyDecision) (int, error
 		defaultModel, hasDefaultModel := defaults.Find(name)
 		defaultPrice, hasDefaultPrice := defaults.Price(name)
 		switch action {
-		case "use_default", "restore", "adopt":
+		case "use_price":
+			if !hasDefaultPrice {
+				return 0, fmt.Errorf("no default price for %q", name)
+			}
+			current.SetPrice(name, defaultPrice)
+			applied++
+		case "remove_definition":
+			existing, ok := current.Find(name)
+			if hasDefaultModel || !ok || existing.UserCreated {
+				return 0, fmt.Errorf("no retired definition for %q", name)
+			}
+			price, priced := current.Price(name)
+			current.RemoveModel(name, defaults)
+			if priced {
+				current.SetPrice(name, price)
+			}
+			applied++
+		case "use_definition", "use_default", "restore", "adopt":
+			if action == "use_definition" && !hasDefaultModel {
+				return 0, fmt.Errorf("no default definition for %q", name)
+			}
 			if !hasDefaultModel && !hasDefaultPrice {
 				changed := current.RemoveModel(name, defaults)
 				changed = current.DeletePrice(name) || changed
@@ -136,10 +170,12 @@ func ApplyDefaultDecisions(current *File, decisions []ApplyDecision) (int, error
 				}
 				current.RemovedDefaultModels = removeString(current.RemovedDefaultModels, name)
 			}
-			if hasDefaultPrice {
-				current.SetPrice(name, defaultPrice)
-			} else {
-				current.DeletePrice(name)
+			if action != "use_definition" {
+				if hasDefaultPrice {
+					current.SetPrice(name, defaultPrice)
+				} else {
+					current.DeletePrice(name)
+				}
 			}
 			applied++
 		case "remove_default":
@@ -191,10 +227,11 @@ func diffDefaults(current, defaults File) []defaultUpdateChange {
 			)
 			continue
 		}
-		if currentModel.UserCreated {
-			continue
-		}
 		fields := changedDefaultFields(*currentModel, defaultModel)
+		if currentModel.UserCreated {
+			// User-created definitions stay independent even when a new default shares their name.
+			clear(fields)
+		}
 		appendPriceFieldChange(fields, current, defaults, name)
 		if len(fields) > 0 {
 			currentCopy := *currentModel
@@ -265,6 +302,19 @@ func diffDefaults(current, defaults File) []defaultUpdateChange {
 				Fields: fields,
 			},
 		)
+	}
+	for i := range changes {
+		change := &changes[i]
+		price, priced := current.Price(change.Name)
+		change.Unpriced = !priced || price.EffectiveStatus() == PriceStatusUnpriced
+		model, present := current.Find(change.Name)
+		change.Custom = present && model.UserCreated
+		for field, values := range change.Fields {
+			if field != "price" || values.Current != nil {
+				change.Custom = true
+				break
+			}
+		}
 	}
 	return changes
 }

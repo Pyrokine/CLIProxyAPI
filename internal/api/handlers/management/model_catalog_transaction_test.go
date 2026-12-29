@@ -118,7 +118,8 @@ func TestModelCatalogMutationRemovesNewCatalogWhenConfigPersistenceFails(t *test
 	}
 }
 
-func TestModelCatalogRuntimePanicRestoresConfigRuntimeAndCatalog(t *testing.T) {
+func writeTransactionCatalog(t *testing.T, enabled bool) string {
+	t.Helper()
 	dir := t.TempDir()
 	configPath := filepath.Join(dir, "config.yaml")
 	if err := os.WriteFile(configPath, []byte("port: 8317\n"), 0o600); err != nil {
@@ -130,7 +131,7 @@ func TestModelCatalogRuntimePanicRestoresConfigRuntimeAndCatalog(t *testing.T) {
 		modelcatalog.File{
 			Models: []modelcatalog.Model{
 				{
-					Name: "original-model", Enabled: false, Price: &originalPrice,
+					Name: "original-model", Enabled: enabled, Price: &originalPrice,
 				},
 			},
 		},
@@ -140,6 +141,11 @@ func TestModelCatalogRuntimePanicRestoresConfigRuntimeAndCatalog(t *testing.T) {
 	if _, err := modelcatalog.Load(configPath); err != nil {
 		t.Fatalf("initialize previous catalog: %v", err)
 	}
+	return configPath
+}
+
+func TestModelCatalogRuntimePanicRestoresConfigRuntimeAndCatalog(t *testing.T) {
+	configPath := writeTransactionCatalog(t, false)
 	previousBefore, err := os.ReadFile(modelcatalog.PreviousPath(configPath))
 	if err != nil {
 		t.Fatalf("read previous catalog: %v", err)
@@ -216,27 +222,7 @@ func TestModelCatalogRuntimePanicRestoresConfigRuntimeAndCatalog(t *testing.T) {
 }
 
 func TestConfigCallbackFailurePublishesCompensatingGeneration(t *testing.T) {
-	dir := t.TempDir()
-	configPath := filepath.Join(dir, "config.yaml")
-	if err := os.WriteFile(configPath, []byte("port: 8317\n"), 0o600); err != nil {
-		t.Fatalf("write config: %v", err)
-	}
-	originalPrice := modelcatalog.Price{Prompt: 1, Completion: 2, Cache: 0.5}
-	if err := modelcatalog.Save(
-		configPath,
-		modelcatalog.File{
-			Models: []modelcatalog.Model{
-				{
-					Name: "original-model", Enabled: true, Price: &originalPrice,
-				},
-			},
-		},
-	); err != nil {
-		t.Fatalf("Save original catalog: %v", err)
-	}
-	if _, err := modelcatalog.Load(configPath); err != nil {
-		t.Fatalf("initialize previous catalog: %v", err)
-	}
+	configPath := writeTransactionCatalog(t, true)
 	var commits []ConfigCommit
 	var runtimeConfig *config.Config
 	h := &Handler{
