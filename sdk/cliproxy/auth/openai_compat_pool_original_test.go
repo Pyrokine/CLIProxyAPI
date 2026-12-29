@@ -135,12 +135,8 @@ func TestOriginalManagerExecute_OpenAICompatAliasPoolStopsOnBadRequest(t *testin
 	}
 }
 
-func TestOriginalManagerExecute_OpenAICompatAliasPoolFallsBackOnModelSupportBadRequest(t *testing.T) {
-	alias := "claude-opus-4.66"
-	modelSupportErr := &Error{
-		HTTPStatus: http.StatusBadRequest,
-		Message:    "invalid_request_error: The requested model is not supported.",
-	}
+func checkUnsupportedModelFallback(t *testing.T, alias string, modelSupportErr *Error) *Manager {
+	t.Helper()
 	executor := &openAICompatPoolExecutor{
 		id:            "pool",
 		executeErrors: map[string]error{"deepseek-v3.1": modelSupportErr},
@@ -163,14 +159,19 @@ func TestOriginalManagerExecute_OpenAICompatAliasPoolFallsBackOnModelSupportBadR
 	}
 	got := executor.ExecuteModels()
 	want := []string{"deepseek-v3.1", "glm-5"}
-	if len(got) != len(want) {
+	if !slices.Equal(got, want) {
 		t.Fatalf("execute calls = %v, want %v", got, want)
 	}
-	for i := range want {
-		if got[i] != want[i] {
-			t.Fatalf("execute call %d model = %q, want %q", i, got[i], want[i])
-		}
+	return m
+}
+
+func TestOriginalManagerExecute_OpenAICompatAliasPoolFallsBackOnModelSupportBadRequest(t *testing.T) {
+	alias := "claude-opus-4.66"
+	modelSupportErr := &Error{
+		HTTPStatus: http.StatusBadRequest,
+		Message:    "invalid_request_error: The requested model is not supported.",
 	}
+	m := checkUnsupportedModelFallback(t, alias, modelSupportErr)
 
 	updated, ok := m.GetByID("pool-auth-" + t.Name())
 	if !ok || updated == nil {
@@ -191,36 +192,7 @@ func TestOriginalManagerExecute_OpenAICompatAliasPoolFallsBackOnModelSupportUnpr
 		HTTPStatus: http.StatusUnprocessableEntity,
 		Message:    "The requested model is not supported.",
 	}
-	executor := &openAICompatPoolExecutor{
-		id:            "pool",
-		executeErrors: map[string]error{"deepseek-v3.1": modelSupportErr},
-	}
-	m := newOpenAICompatPoolTestManager(
-		t, alias, []internalconfig.OpenAICompatibilityModel{
-			{Name: "deepseek-v3.1", Alias: alias},
-			{Name: "glm-5", Alias: alias},
-		}, executor,
-	)
-
-	resp, err := m.Execute(
-		context.Background(), []string{"pool"}, cliproxyexecutor.Request{Model: alias}, cliproxyexecutor.Options{},
-	)
-	if err != nil {
-		t.Fatalf("execute error = %v, want fallback success", err)
-	}
-	if string(resp.Payload) != "glm-5" {
-		t.Fatalf("payload = %q, want %q", string(resp.Payload), "glm-5")
-	}
-	got := executor.ExecuteModels()
-	want := []string{"deepseek-v3.1", "glm-5"}
-	if len(got) != len(want) {
-		t.Fatalf("execute calls = %v, want %v", got, want)
-	}
-	for i := range want {
-		if got[i] != want[i] {
-			t.Fatalf("execute call %d model = %q, want %q", i, got[i], want[i])
-		}
-	}
+	checkUnsupportedModelFallback(t, alias, modelSupportErr)
 }
 
 func TestOriginalManagerExecute_OpenAICompatAliasPoolFallsBackWithinSameAuth(t *testing.T) {

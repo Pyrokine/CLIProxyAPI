@@ -44,130 +44,20 @@ func TestInjectEnabledCreditTypes(t *testing.T) {
 }
 
 func TestAntigravityExecute_CreditsInjectedWhenConductorRequests(t *testing.T) {
-	resetAntigravityCreditsRetryState()
-	t.Cleanup(resetAntigravityCreditsRetryState)
-
-	var requestBodies []string
-	server := httptest.NewServer(
-		http.HandlerFunc(
-			func(w http.ResponseWriter, r *http.Request) {
-				body, _ := io.ReadAll(r.Body)
-				_ = r.Body.Close()
-				if r.URL.Path == antigravityLoadCodeAssistPath {
-					w.Header().Set("Content-Type", "application/json")
-					_, _ = w.Write(
-						[]byte(`{"paidTier":{"id":"tier-1","availableCredits":[{"creditType":"GOOGLE_O` +
-							`NE_AI","creditAmount":"25000","minimumCreditAmountForUsage":"50"}]}}`),
-					)
-					return
-				}
-				requestBodies = append(requestBodies, string(body))
-				w.Header().Set("Content-Type", "application/json")
-				_, _ = w.Write(
-					[]byte(`{"response":{"candidates":[{"content":{"role":"model","parts":[{"text"` +
-						`:"ok"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":1` +
-						`,"candidatesTokenCount":1,"totalTokenCount":2}}}`),
-				)
-			},
-		),
-	)
-	defer server.Close()
-
-	exec := NewAntigravityExecutor(
-		&config.Config{QuotaExceeded: config.QuotaExceeded{AntigravityCredits: true}},
-	)
-	auth := &cliproxyauth.Auth{
-		ID: "auth-credits-conductor",
-		Attributes: map[string]string{
-			"base_url": server.URL,
-		},
-		Metadata: map[string]any{
-			"access_token": "token",
-			"project_id":   "project-1",
-			"expired":      time.Now().Add(time.Hour).Format(time.RFC3339),
-		},
-	}
-
-	ctx := cliproxyauth.WithAntigravityCredits(context.Background())
-	resp, err := exec.Execute(
-		ctx, auth, cliproxyexecutor.Request{
-			Model:   "claude-sonnet-4-6",
-			Payload: []byte(`{"request":{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}}`),
-		}, cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatAntigravity},
-	)
-	if err != nil {
-		t.Fatalf("Execute error = %v", err)
-	}
-	if len(resp.Payload) == 0 {
+	body, payload := antigravityCreditsRequest(t, cliproxyauth.WithAntigravityCredits(context.Background()),
+		"auth-credits-conductor")
+	if len(payload) == 0 {
 		t.Fatal("Execute returned empty payload")
 	}
-	if len(requestBodies) != 1 {
-		t.Fatalf("request body count = %d, want 1", len(requestBodies))
-	}
-	if !strings.Contains(requestBodies[0], `"enabledCreditTypes":["GOOGLE_ONE_AI"]`) {
-		t.Fatalf("request body missing enabledCreditTypes: %s", requestBodies[0])
+	if !strings.Contains(body, `"enabledCreditTypes":["GOOGLE_ONE_AI"]`) {
+		t.Fatalf("request body missing enabledCreditTypes: %s", body)
 	}
 }
 
 func TestAntigravityExecute_CreditsNotInjectedWithoutConductorFlag(t *testing.T) {
-	resetAntigravityCreditsRetryState()
-	t.Cleanup(resetAntigravityCreditsRetryState)
-
-	var requestBodies []string
-	server := httptest.NewServer(
-		http.HandlerFunc(
-			func(w http.ResponseWriter, r *http.Request) {
-				body, _ := io.ReadAll(r.Body)
-				_ = r.Body.Close()
-				if r.URL.Path == antigravityLoadCodeAssistPath {
-					w.Header().Set("Content-Type", "application/json")
-					_, _ = w.Write(
-						[]byte(`{"paidTier":{"id":"tier-1","availableCredits":[{"creditType":"GOOGLE_O` +
-							`NE_AI","creditAmount":"25000","minimumCreditAmountForUsage":"50"}]}}`),
-					)
-					return
-				}
-				requestBodies = append(requestBodies, string(body))
-				w.Header().Set("Content-Type", "application/json")
-				_, _ = w.Write(
-					[]byte(`{"response":{"candidates":[{"content":{"role":"model","parts":[{"text"` +
-						`:"ok"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":1` +
-						`,"candidatesTokenCount":1,"totalTokenCount":2}}}`),
-				)
-			},
-		),
-	)
-	defer server.Close()
-
-	exec := NewAntigravityExecutor(
-		&config.Config{QuotaExceeded: config.QuotaExceeded{AntigravityCredits: true}},
-	)
-	auth := &cliproxyauth.Auth{
-		ID: "auth-no-credits-flag",
-		Attributes: map[string]string{
-			"base_url": server.URL,
-		},
-		Metadata: map[string]any{
-			"access_token": "token",
-			"project_id":   "project-1",
-			"expired":      time.Now().Add(time.Hour).Format(time.RFC3339),
-		},
-	}
-
-	_, err := exec.Execute(
-		context.Background(), auth, cliproxyexecutor.Request{
-			Model:   "claude-sonnet-4-6",
-			Payload: []byte(`{"request":{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}}`),
-		}, cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatAntigravity},
-	)
-	if err != nil {
-		t.Fatalf("Execute error = %v", err)
-	}
-	if len(requestBodies) != 1 {
-		t.Fatalf("request body count = %d, want 1", len(requestBodies))
-	}
-	if strings.Contains(requestBodies[0], `"enabledCreditTypes"`) {
-		t.Fatalf("request should not contain enabledCreditTypes without conductor flag: %s", requestBodies[0])
+	body, _ := antigravityCreditsRequest(t, context.Background(), "auth-no-credits-flag")
+	if strings.Contains(body, `"enabledCreditTypes"`) {
+		t.Fatalf("request should not contain enabledCreditTypes without conductor flag: %s", body)
 	}
 }
 
@@ -346,4 +236,69 @@ func TestAntigravityCreditsRejectReplacedCredentialResults(t *testing.T) {
 			}
 		},
 	)
+}
+
+func antigravityCreditsRequest(t *testing.T, ctx context.Context, authID string) (string, []byte) {
+	t.Helper()
+	resetAntigravityCreditsRetryState()
+	t.Cleanup(resetAntigravityCreditsRetryState)
+
+	var requestBodies []string
+	server := httptest.NewServer(
+		http.HandlerFunc(
+			func(w http.ResponseWriter, r *http.Request) {
+				body, err := io.ReadAll(r.Body)
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				_ = r.Body.Close()
+				if r.URL.Path == antigravityLoadCodeAssistPath {
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = w.Write(
+						[]byte(`{"paidTier":{"id":"tier-1","availableCredits":[{"creditType":"GOOGLE_O` +
+							`NE_AI","creditAmount":"25000","minimumCreditAmountForUsage":"50"}]}}`),
+					)
+					return
+				}
+				requestBodies = append(requestBodies, string(body))
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write(
+					[]byte(`{"response":{"candidates":[{"content":{"role":"model","parts":[{"text"` +
+						`:"ok"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":1` +
+						`,"candidatesTokenCount":1,"totalTokenCount":2}}}`),
+				)
+			},
+		),
+	)
+
+	exec := NewAntigravityExecutor(
+		&config.Config{QuotaExceeded: config.QuotaExceeded{AntigravityCredits: true}},
+	)
+	auth := &cliproxyauth.Auth{
+		ID: authID,
+		Attributes: map[string]string{
+			"base_url": server.URL,
+		},
+		Metadata: map[string]any{
+			"access_token": "token",
+			"project_id":   "project-1",
+			"expired":      time.Now().Add(time.Hour).Format(time.RFC3339),
+		},
+	}
+
+	resp, err := exec.Execute(
+		ctx, auth, cliproxyexecutor.Request{
+			Model:   "claude-sonnet-4-6",
+			Payload: []byte(`{"request":{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}}`),
+		}, cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatAntigravity},
+	)
+	server.Close()
+	if err != nil {
+		t.Fatalf("Execute error = %v", err)
+	}
+	if len(requestBodies) != 1 {
+		t.Fatalf("request body count = %d, want 1", len(requestBodies))
+	}
+	return requestBodies[0], resp.Payload
 }

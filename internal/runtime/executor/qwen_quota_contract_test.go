@@ -150,31 +150,30 @@ func TestQwenQuotaSignalsReachBothExecutionEntries(t *testing.T) {
 								SourceFormat: translator.FormatOpenAI, ResponseFormat: translator.FormatOpenAI,
 							}
 							var manager *coreauth.Manager
+							var err error
 							if strings.HasPrefix(entry, "manager") {
 								manager = coreauth.NewManager(nil, nil, nil)
 								manager.SetConfig(cfg)
 								manager.SetHomeClientProvider(func() coreauth.HomeClient { return nil })
 								manager.SetRetryConfig(0, 0, 1)
 								manager.RegisterExecutor(executor)
-								registered, err := manager.Register(ctx, credential)
-								if err != nil {
-									t.Fatal(err)
+								registered, errRegister := manager.Register(ctx, credential)
+								if errRegister != nil {
+									t.Fatal(errRegister)
 								}
 								credential = registered
 								reg := registry.GetGlobalRegistry()
 								reg.RegisterClient(credential.ID, "qwen", []*registry.ModelInfo{{ID: req.Model}})
 								t.Cleanup(func() { reg.UnregisterClient(credential.ID) })
 								manager.RefreshSchedulerEntry(credential.ID)
-							}
-							var err error
-							switch {
-							case entry == "manager ordinary":
-								_, err = manager.Execute(ctx, []string{"qwen"}, req, opts)
-							case entry == "manager stream":
-								_, err = manager.ExecuteStream(ctx, []string{"qwen"}, req, opts)
-							case entry == "stream":
+								if entry == "manager stream" {
+									_, err = manager.ExecuteStream(ctx, []string{"qwen"}, req, opts)
+								} else {
+									_, err = manager.Execute(ctx, []string{"qwen"}, req, opts)
+								}
+							} else if entry == "stream" {
 								_, err = executor.ExecuteStream(ctx, credential, req, opts)
-							default:
+							} else {
 								_, err = executor.Execute(ctx, credential, req, opts)
 							}
 							var status statusErr

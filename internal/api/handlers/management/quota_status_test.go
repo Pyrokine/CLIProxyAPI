@@ -952,8 +952,10 @@ func TestAuthFilesAggregateReflectsAutomaticFamilyRecovery(t *testing.T) {
 	if errRegister != nil {
 		t.Fatalf("Register() error = %v", errRegister)
 	}
+	var queries atomic.Int32
 	scheduler := quota.NewScheduler(
 		quota.DefaultConfig(), func(*quota.Entry) ([]byte, error) {
+			queries.Add(1)
 			return []byte(`{"rate_limit":{"allowed":true}}`), nil
 		},
 	)
@@ -961,6 +963,14 @@ func TestAuthFilesAggregateReflectsAutomaticFamilyRecovery(t *testing.T) {
 	h := NewHandler(&config.Config{}, "", manager, withQuotaScheduler(scheduler))
 
 	scheduler.RefreshNow(nil)
+	blocked, _ := manager.GetByID(registered.ID)
+	if queries.Load() != 0 || !blocked.Quota.Exceeded || blocked.Generation != registered.Generation {
+		t.Fatal("bulk refresh queried or changed an exhausted credential")
+	}
+	scheduler.RefreshNow([]string{"codex::codex.json"})
+	if queries.Load() != 1 {
+		t.Fatalf("single-card verification made %d queries", queries.Load())
+	}
 
 	recorder := httptest.NewRecorder()
 	ginCtx, _ := gin.CreateTestContext(recorder)

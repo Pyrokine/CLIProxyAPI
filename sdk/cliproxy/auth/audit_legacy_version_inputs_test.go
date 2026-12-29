@@ -253,9 +253,7 @@ func TestAuditLegacyVersion_LoadInitializesCredentialVersion(t *testing.T) {
 	m := NewManager(store, nil, nil)
 	m.RegisterExecutor(executor)
 
-	reg := registry.GetGlobalRegistry()
-	reg.RegisterClient(authID, "codex", []*registry.ModelInfo{{ID: model, Created: time.Now().Unix()}})
-	t.Cleanup(func() { reg.UnregisterClient(authID) })
+	registerProjectionTestClient(t, authID, "codex", &registry.ModelInfo{ID: model, Created: time.Now().Unix()})
 
 	if errLoad := m.Load(context.Background()); errLoad != nil {
 		t.Fatalf("Load error = %v", errLoad)
@@ -269,32 +267,7 @@ func TestAuditLegacyVersion_LoadInitializesCredentialVersion(t *testing.T) {
 		t.Fatal("loaded credential has no manager generation")
 	}
 
-	execStarted := make(chan struct{})
-	allowExecToFail := make(chan struct{})
-
-	executor.mu.Lock()
-	executor.onExecute = func(auth *Auth) {
-		select {
-		case <-execStarted:
-		default:
-			close(execStarted)
-		}
-		<-allowExecToFail
-	}
-	executor.mu.Unlock()
-
-	reqDone := make(chan struct{})
-	go func() {
-		defer close(reqDone)
-		_, _ = m.Execute(
-			context.Background(),
-			[]string{"codex"},
-			cliproxyexecutor.Request{Model: model},
-			cliproxyexecutor.Options{},
-		)
-	}()
-
-	<-execStarted
+	finish := startPendingLegacyFailure(t, m, executor, model)
 
 	// Update with new token
 	newAuth := loadedAuth.Clone()
@@ -307,8 +280,7 @@ func TestAuditLegacyVersion_LoadInitializesCredentialVersion(t *testing.T) {
 		t.Fatalf("updated generation = %d, want newer than %d", updated.Generation, loadedAuth.Generation)
 	}
 
-	close(allowExecToFail)
-	<-reqDone
+	finish()
 
 	freshAuth, _ := m.GetByID(authID)
 	if freshAuth.Unavailable {
@@ -317,6 +289,60 @@ func TestAuditLegacyVersion_LoadInitializesCredentialVersion(t *testing.T) {
 	if ms := freshAuth.ModelStates[model]; ms != nil && ms.Quota.Exceeded {
 		t.Fatalf("fresh credential model must not be in cooldown after late 429 from old token")
 	}
+}
+
+func registerLegacyVersionAuth(t *testing.T, m *Manager, initialAuth *Auth, model string) *Auth {
+	t.Helper()
+	registerProjectionTestClient(
+		t, initialAuth.ID, initialAuth.Provider, &registry.ModelInfo{ID: model, Created: time.Now().Unix()},
+	)
+	registered, errRegister := m.Register(context.Background(), initialAuth)
+	if errRegister != nil {
+		t.Fatalf("register: %v", errRegister)
+	}
+	if registered.Generation == 0 {
+		t.Fatal("registered credential has no manager generation")
+	}
+	return registered
+}
+
+func startPendingLegacyFailure(t *testing.T, m *Manager, executor *auditLegacyVersionExecutor, model string) func() {
+	t.Helper()
+	execStarted := make(chan struct{})
+	allowExecToFail := make(chan struct{})
+
+	started := sync.OnceFunc(func() { close(execStarted) })
+	executor.mu.Lock()
+	executor.onExecute = func(*Auth) {
+		started()
+		<-allowExecToFail
+	}
+	executor.mu.Unlock()
+
+	result := make(chan error, 1)
+	go func() {
+		_, err := m.Execute(
+			context.Background(),
+			[]string{"codex"},
+			cliproxyexecutor.Request{Model: model},
+			cliproxyexecutor.Options{},
+		)
+		result <- err
+	}()
+
+	select {
+	case <-execStarted:
+	case err := <-result:
+		t.Fatalf("request ended before reaching the executor: %v", err)
+	}
+	finish := sync.OnceFunc(func() {
+		close(allowExecToFail)
+		if err := <-result; statusCodeFromError(err) != http.StatusTooManyRequests {
+			t.Errorf("old execution error = %v, want HTTP 429", err)
+		}
+	})
+	t.Cleanup(finish)
+	return finish
 }
 
 func TestAuditLegacyVersion_APIKeyRotation_LateResultDoesNotCooldownNewAPIKey(t *testing.T) {
@@ -329,10 +355,7 @@ func TestAuditLegacyVersion_APIKeyRotation_LateResultDoesNotCooldownNewAPIKey(t 
 	m := NewManager(nil, nil, nil)
 	m.RegisterExecutor(executor)
 
-	reg := registry.GetGlobalRegistry()
 	authID := "auth-issue-6416-apikey"
-	reg.RegisterClient(authID, "codex", []*registry.ModelInfo{{ID: model, Created: time.Now().Unix()}})
-	t.Cleanup(func() { reg.UnregisterClient(authID) })
 
 	initialAuth := &Auth{
 		ID:       authID,
@@ -341,40 +364,8 @@ func TestAuditLegacyVersion_APIKeyRotation_LateResultDoesNotCooldownNewAPIKey(t 
 			AttributeAPIKey: "old-api-key",
 		},
 	}
-	registered, errRegister := m.Register(context.Background(), initialAuth)
-	if errRegister != nil {
-		t.Fatalf("register: %v", errRegister)
-	}
-	if registered.Generation == 0 {
-		t.Fatal("registered credential has no manager generation")
-	}
-
-	execStarted := make(chan struct{})
-	allowExecToFail := make(chan struct{})
-
-	executor.mu.Lock()
-	executor.onExecute = func(auth *Auth) {
-		select {
-		case <-execStarted:
-		default:
-			close(execStarted)
-		}
-		<-allowExecToFail
-	}
-	executor.mu.Unlock()
-
-	reqDone := make(chan struct{})
-	go func() {
-		defer close(reqDone)
-		_, _ = m.Execute(
-			context.Background(),
-			[]string{"codex"},
-			cliproxyexecutor.Request{Model: model},
-			cliproxyexecutor.Options{},
-		)
-	}()
-
-	<-execStarted
+	registered := registerLegacyVersionAuth(t, m, initialAuth, model)
+	finish := startPendingLegacyFailure(t, m, executor, model)
 
 	currentAuth, _ := m.GetByID(authID)
 	newAuth := currentAuth.Clone()
@@ -389,8 +380,7 @@ func TestAuditLegacyVersion_APIKeyRotation_LateResultDoesNotCooldownNewAPIKey(t 
 		t.Fatalf("updated generation = %d, want newer than %d", updated.Generation, registered.Generation)
 	}
 
-	close(allowExecToFail)
-	<-reqDone
+	finish()
 
 	freshAuth, _ := m.GetByID(authID)
 	if freshAuth.Unavailable {
@@ -410,22 +400,12 @@ func TestAuditLegacyVersion_DirectMarkResult_StaleCredentialVersionIgnored(t *te
 	m := NewManager(nil, nil, nil)
 	authID := "auth-direct-stale-version"
 
-	reg := registry.GetGlobalRegistry()
-	reg.RegisterClient(authID, "codex", []*registry.ModelInfo{{ID: model, Created: time.Now().Unix()}})
-	t.Cleanup(func() { reg.UnregisterClient(authID) })
-
 	initialAuth := &Auth{
 		ID:       authID,
 		Provider: "codex",
 		Metadata: map[string]any{"access_token": "token-v1"},
 	}
-	registered, errRegister := m.Register(context.Background(), initialAuth)
-	if errRegister != nil {
-		t.Fatalf("register: %v", errRegister)
-	}
-	if registered.Generation == 0 {
-		t.Fatal("registered credential has no manager generation")
-	}
+	registered := registerLegacyVersionAuth(t, m, initialAuth, model)
 
 	// Update credentials to version 2.
 	updatedAuth := registered.Clone()
@@ -516,19 +496,12 @@ func TestAuditLegacyVersion_DirectMarkResult_StaleRegistrationEpochIgnored(t *te
 	m := NewManager(nil, nil, nil)
 	authID := "auth-direct-stale-epoch"
 
-	reg := registry.GetGlobalRegistry()
-	reg.RegisterClient(authID, "codex", []*registry.ModelInfo{{ID: model, Created: time.Now().Unix()}})
-	t.Cleanup(func() { reg.UnregisterClient(authID) })
-
 	initialAuth := &Auth{
 		ID:       authID,
 		Provider: "codex",
 		Metadata: map[string]any{"access_token": "token-v1"},
 	}
-	registered, errRegister := m.Register(context.Background(), initialAuth)
-	if errRegister != nil {
-		t.Fatalf("register: %v", errRegister)
-	}
+	registered := registerLegacyVersionAuth(t, m, initialAuth, model)
 	epoch1 := registered.Generation
 
 	// Remove and re-register to advance RegistrationEpoch.
@@ -571,27 +544,18 @@ func TestAuditLegacyVersion_LateResultBeforeCredentialUpdate_PreservesSessionAff
 	t.Cleanup(func() { quotaCooldownDisabled.Store(previous) })
 
 	model := "gpt-5"
-	fallback := &RoundRobinSelector{}
-	selector := NewSessionAffinitySelector(fallback)
+	selector := NewSessionAffinitySelector(&RoundRobinSelector{})
+	t.Cleanup(selector.Stop)
 	m := NewManager(nil, selector, nil)
-	//lint:ignore SA1012 验证 nil context 使用独立的 5 s 停止期限
-	t.Cleanup(func() { _ = m.StopAutoRefresh(nil) })
 
 	authID := "auth-session-affinity"
-	reg := registry.GetGlobalRegistry()
-	reg.RegisterClient(authID, "codex", []*registry.ModelInfo{{ID: model, Created: time.Now().Unix()}})
-	t.Cleanup(func() { reg.UnregisterClient(authID) })
-
 	initialAuth := &Auth{
 		ID:       authID,
 		Provider: "codex",
 		Status:   StatusActive,
 		Metadata: map[string]any{"access_token": "token-v1"},
 	}
-	registered, errRegister := m.Register(context.Background(), initialAuth)
-	if errRegister != nil {
-		t.Fatalf("register: %v", errRegister)
-	}
+	registered := registerLegacyVersionAuth(t, m, initialAuth, model)
 
 	sessionID := "test-session-123"
 	opts := cliproxyexecutor.Options{
@@ -672,10 +636,7 @@ func TestAuditLegacyVersion_NonSecretUpdate_PreservesVersionAndAppliesCooldown(t
 	m := NewManager(nil, nil, nil)
 	m.RegisterExecutor(executor)
 
-	reg := registry.GetGlobalRegistry()
 	authID := "auth-nonsecret-update"
-	reg.RegisterClient(authID, "codex", []*registry.ModelInfo{{ID: model, Created: time.Now().Unix()}})
-	t.Cleanup(func() { reg.UnregisterClient(authID) })
 
 	initialAuth := &Auth{
 		ID:       authID,
@@ -685,40 +646,8 @@ func TestAuditLegacyVersion_NonSecretUpdate_PreservesVersionAndAppliesCooldown(t
 		},
 		Label: "initial-label",
 	}
-	registered, errRegister := m.Register(context.Background(), initialAuth)
-	if errRegister != nil {
-		t.Fatalf("register: %v", errRegister)
-	}
-	if registered.Generation == 0 {
-		t.Fatal("registered credential has no manager generation")
-	}
-
-	execStarted := make(chan struct{})
-	allowExecToFail := make(chan struct{})
-
-	executor.mu.Lock()
-	executor.onExecute = func(auth *Auth) {
-		select {
-		case <-execStarted:
-		default:
-			close(execStarted)
-		}
-		<-allowExecToFail
-	}
-	executor.mu.Unlock()
-
-	reqDone := make(chan struct{})
-	go func() {
-		defer close(reqDone)
-		_, _ = m.Execute(
-			context.Background(),
-			[]string{"codex"},
-			cliproxyexecutor.Request{Model: model},
-			cliproxyexecutor.Options{},
-		)
-	}()
-
-	<-execStarted
+	registered := registerLegacyVersionAuth(t, m, initialAuth, model)
+	finish := startPendingLegacyFailure(t, m, executor, model)
 
 	// Update non-secret metadata (Label only, token unchanged).
 	currentAuth, _ := m.GetByID(authID)
@@ -732,8 +661,7 @@ func TestAuditLegacyVersion_NonSecretUpdate_PreservesVersionAndAppliesCooldown(t
 		t.Fatalf("label update did not publish a new snapshot: %+v", updated)
 	}
 
-	close(allowExecToFail)
-	<-reqDone
+	finish()
 
 	// Because secret was not replaced, 429 should cool down the credential.
 	finalAuth, _ := m.GetByID(authID)

@@ -153,6 +153,7 @@ const (
 	quotaBackoffMax           = 30 * time.Minute
 	minQuotaCooldownFloor     = 10 * time.Second
 	transientErrorCooldown    = time.Minute
+	modelNotFoundCooldown     = 12 * time.Hour
 )
 
 func invalidGrantBackoffDuration(failures int) time.Duration {
@@ -2656,6 +2657,16 @@ func mergePersistentAuthStateWithBinding(current, update *Auth, bindingChanged b
 		next.Quota = persistent.Quota
 		next.LastError = persistent.LastError
 		next.ModelStates = persistent.ModelStates
+		// A caller can replace the account in a snapshot that still contains the old observations.
+		if !next.Quota.ObservedAt.After(current.Quota.ObservedAt) {
+			next.Quota.ClearObservationSignals()
+		}
+		for model, state := range next.ModelStates {
+			if prior := current.ModelStates[model]; prior != nil && state != nil &&
+				!state.Quota.ObservedAt.After(prior.Quota.ObservedAt) {
+				state.Quota.ClearObservationSignals()
+			}
+		}
 		next.StateGeneration = persistent.StateGeneration
 		next.StateEffectScope = persistent.StateEffectScope
 		next.StateEffectKey = persistent.StateEffectKey
@@ -2726,6 +2737,10 @@ func (m *Manager) clearHomeRuntimeAuthBindingLocked(authID string) {
 	}
 }
 
+func authDisabledChanged(before, after *Auth) bool {
+	return before.Disabled != after.Disabled || (before.Status == StatusDisabled) != (after.Status == StatusDisabled)
+}
+
 func (m *Manager) publishAuthUpdate(ctx context.Context, before, after *Auth, bindingChanged, cooldownChanged bool) {
 	if m.scheduler != nil {
 		m.scheduler.upsertAuth(after.Clone())
@@ -2737,9 +2752,7 @@ func (m *Manager) publishAuthUpdate(ctx context.Context, before, after *Auth, bi
 		m.completeAuthBindingChange(ctx, before, after)
 		return
 	}
-	disabledChanged := before != nil && (before.Disabled != after.Disabled ||
-		(before.Status == StatusDisabled) != (after.Status == StatusDisabled))
-	if cooldownChanged || disabledChanged {
+	if cooldownChanged || before != nil && authDisabledChanged(before, after) {
 		m.publishClientModelProjections(after, after.Generation, time.Now())
 	}
 	if cooldownChanged {
@@ -4117,7 +4130,13 @@ func (m *Manager) Load(ctx context.Context) error {
 			!persistentAuthBindingChanged(previous, snapshot) && previous.ProxyURL == snapshot.ProxyURL &&
 			HasAntigravityTOSViolation(previous) == HasAntigravityTOSViolation(snapshot) &&
 			claudeAccountHeld(previous) == claudeAccountHeld(snapshot) {
-			snapshot.credentialGeneration = previous.credentialGeneration
+			if !authDisabledChanged(previous, snapshot) {
+				snapshot.credentialGeneration = previous.credentialGeneration
+			}
+			if previous.Quota.ObservedAt.After(snapshot.Quota.ObservedAt) {
+				snapshot.Quota.ObservedAt = previous.Quota.ObservedAt
+				snapshot.Quota.Signals = maps.Clone(previous.Quota.Signals)
+			}
 			snapshot.registrationGeneration = previous.registrationGeneration
 			if runtimeAuthCredentialsEqual(previous, snapshot) {
 				snapshot.creditsRetryAfter = previous.creditsRetryAfter
@@ -7609,7 +7628,8 @@ func (m *Manager) assignAuthGenerationLocked(auth *Auth) {
 		auth.creditsRetryAfter = current.creditsRetryAfter
 	}
 	invalidateAntigravityCreditsHint(auth, current)
-	if current != nil && current.credentialGeneration != 0 && claudeAccountHeld(current) == claudeAccountHeld(auth) &&
+	if current != nil && current.credentialGeneration != 0 && !authDisabledChanged(current, auth) &&
+		claudeAccountHeld(current) == claudeAccountHeld(auth) &&
 		!persistentAuthBindingChanged(current, auth) && current.ProxyURL == auth.ProxyURL &&
 		HasAntigravityTOSViolation(current) == HasAntigravityTOSViolation(auth) {
 		auth.credentialGeneration = current.credentialGeneration
@@ -9392,6 +9412,16 @@ func applyResultStateLocked(
 	}
 }
 
+// A chained proxy reports a catalog miss before it can choose an upstream provider.
+func isProxyCatalogMiss(err *Error) bool {
+	if err == nil || err.HTTPStatus != http.StatusBadRequest || !gjson.Valid(err.Message) {
+		return false
+	}
+	detail := gjson.Get(err.Message, "error")
+	model, found := strings.CutPrefix(detail.Get("message").Str, "unknown provider for model ")
+	return found && strings.TrimSpace(model) != "" && detail.Get("code").Str == "model_not_found"
+}
+
 func applyExactModelFailure(
 	state *ModelState,
 	model string,
@@ -9410,6 +9440,12 @@ func applyExactModelFailure(
 	previousRetryAfter := state.NextRetryAfter
 	if state.Quota.Exceeded && !independentFailure(state.LastError, previousRetryAfter, now) {
 		previousRetryAfter = time.Time{}
+	}
+	catalogMiss := !disableCooling && (result.RetryAfter == nil || *result.RetryAfter <= 0) &&
+		isProxyCatalogMiss(result.Error) && !isForceCooldownResult(result)
+	repeatedMiss := catalogMiss && isProxyCatalogMiss(previous.LastError) && !previous.UpdatedAt.IsZero()
+	if repeatedMiss && previousRetryAfter.After(now) {
+		return
 	}
 	state.Status = StatusError
 	state.Unavailable = !disableCooling
@@ -9432,10 +9468,20 @@ func applyExactModelFailure(
 	switch cooldownStatus {
 	case http.StatusNotFound:
 		if !disableCooling {
-			if result.RetryAfter != nil && *result.RetryAfter > 0 {
+			switch {
+			case result.RetryAfter != nil && *result.RetryAfter > 0:
 				state.NextRetryAfter = now.Add(*result.RetryAfter)
-			} else {
-				state.NextRetryAfter = now.Add(12 * time.Hour)
+			case catalogMiss:
+				wait := time.Minute
+				if repeatedMiss {
+					previousWait := previousRetryAfter.Sub(previous.UpdatedAt)
+					if previousWait >= time.Minute && previousWait <= modelNotFoundCooldown {
+						wait = min(2*previousWait, modelNotFoundCooldown)
+					}
+				}
+				state.NextRetryAfter = now.Add(wait)
+			default:
+				state.NextRetryAfter = now.Add(modelNotFoundCooldown)
 			}
 		}
 	case http.StatusTooManyRequests:

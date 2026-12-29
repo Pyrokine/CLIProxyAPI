@@ -10,6 +10,32 @@ import (
 	cliproxyexecutor "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/executor"
 )
 
+func markCodexModelFailure(t *testing.T, id string, resultErr *Error) *ModelState {
+	t.Helper()
+	m := NewManager(nil, nil, nil)
+	auth := &Auth{ID: id, Provider: "codex"}
+	if _, errRegister := m.Register(context.Background(), auth); errRegister != nil {
+		t.Fatalf("register auth: %v", errRegister)
+	}
+
+	model := "gpt-5.5"
+	m.MarkResult(
+		context.Background(), Result{
+			AuthID:   auth.ID,
+			Provider: auth.Provider,
+			Model:    model,
+			Success:  false,
+			Error:    resultErr,
+		},
+	)
+
+	updated, ok := m.GetByID(auth.ID)
+	if !ok || updated == nil {
+		t.Fatal("expected auth to be registered")
+	}
+	return updated.ModelStates[model]
+}
+
 func TestOriginalCodexStructuredModelNotFound_ClassificationAndCooldown(t *testing.T) {
 	previous := quotaCooldownDisabled.Load()
 	quotaCooldownDisabled.Store(false)
@@ -68,28 +94,7 @@ func TestOriginalCodexStructuredModelNotFound_ClassificationAndCooldown(t *testi
 					t.Fatalf("shouldSkipCredentialCooldown(%#v) = true, want false", resultErr)
 				}
 
-				m := NewManager(nil, nil, nil)
-				auth := &Auth{ID: "auth-codex-1", Provider: "codex"}
-				if _, errRegister := m.Register(context.Background(), auth); errRegister != nil {
-					t.Fatalf("register auth: %v", errRegister)
-				}
-
-				model := "gpt-5.5"
-				m.MarkResult(
-					context.Background(), Result{
-						AuthID:   auth.ID,
-						Provider: auth.Provider,
-						Model:    model,
-						Success:  false,
-						Error:    resultErr,
-					},
-				)
-
-				updated, ok := m.GetByID(auth.ID)
-				if !ok || updated == nil {
-					t.Fatal("expected auth to be registered")
-				}
-				state := updated.ModelStates[model]
+				state := markCodexModelFailure(t, "auth-codex-1", resultErr)
 				if state == nil || !state.Unavailable {
 					t.Fatalf("expected model state to be unavailable, got %#v", state)
 				}
@@ -204,28 +209,7 @@ func TestOriginalCodexModelNotFound_Generic404NotModelNotFound(t *testing.T) {
 		t.Fatalf("resultErr.Code = %q, want generic non-model_not_found code", resultErr.Code)
 	}
 
-	m := NewManager(nil, nil, nil)
-	auth := &Auth{ID: "auth-codex-generic-404", Provider: "codex"}
-	if _, errRegister := m.Register(context.Background(), auth); errRegister != nil {
-		t.Fatalf("register auth: %v", errRegister)
-	}
-
-	model := "gpt-5.5"
-	m.MarkResult(
-		context.Background(), Result{
-			AuthID:   auth.ID,
-			Provider: auth.Provider,
-			Model:    model,
-			Success:  false,
-			Error:    resultErr,
-		},
-	)
-
-	updated, ok := m.GetByID(auth.ID)
-	if !ok || updated == nil {
-		t.Fatal("expected auth to be registered")
-	}
-	state := updated.ModelStates[model]
+	state := markCodexModelFailure(t, "auth-codex-generic-404", resultErr)
 	if state != nil && state.LastError != nil && state.LastError.Code == "model_not_found" {
 		t.Fatalf("generic 404 should not have model_not_found error code, got %v", state.LastError.Code)
 	}

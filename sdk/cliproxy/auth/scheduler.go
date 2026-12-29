@@ -1329,10 +1329,10 @@ func (s *authScheduler) upsertAuthResultLocked(
 	providerState := s.ensureProviderLocked(providerKey)
 	existingMeta := providerState.auths[authID]
 	registryEpoch := registry.GetGlobalRegistry().ClientRegistrationEpoch(authID)
-	modelSetChanged := existingMeta == nil || existingMeta.registryEpoch != registryEpoch
 	var modelSet map[string]struct{}
-	if modelSetChanged {
+	if existingMeta == nil || existingMeta.registryEpoch != registryEpoch {
 		modelSet, registryEpoch = registeredModelSetForAuth(auth)
+		fullClient = true
 	} else {
 		modelSet = existingMeta.supportedModelSet
 	}
@@ -1341,7 +1341,7 @@ func (s *authScheduler) upsertAuthResultLocked(
 	s.updateMixedWeightedMemberLocked(meta)
 	s.authProviders[authID] = providerKey
 
-	if fullClient || len(targetModels) == 0 || modelSetChanged ||
+	if fullClient || len(targetModels) == 0 ||
 		scheduledAuthMetadataChanged(existingMeta, meta) {
 		providerState.upsertAuthForModelsLocked(meta, nil, true, now)
 		return

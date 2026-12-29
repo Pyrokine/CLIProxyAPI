@@ -11,6 +11,16 @@ import (
 	"github.com/google/uuid"
 )
 
+func registerClaudeCooldownAuth(t *testing.T, manager *Manager, auth *Auth) {
+	t.Helper()
+	registerProjectionTestClient(t, auth.ID, "claude",
+		&registry.ModelInfo{ID: "claude-3-5-sonnet-20241022"}, &registry.ModelInfo{ID: "claude-3-opus-20240229"},
+	)
+	if _, err := manager.Register(context.Background(), auth); err != nil {
+		t.Fatalf("register auth: %v", err)
+	}
+}
+
 func TestOriginalAuthManager_ConcurrentSuccessDoesNotClearActiveCredentialCooldown(t *testing.T) {
 	now := time.Now()
 	sevenDayReset := now.Add(7 * 24 * time.Hour)
@@ -26,22 +36,7 @@ func TestOriginalAuthManager_ConcurrentSuccessDoesNotClearActiveCredentialCooldo
 		},
 	}
 
-	reg := registry.GetGlobalRegistry()
-	reg.RegisterClient(
-		auth.ID, "claude", []*registry.ModelInfo{
-			{ID: "claude-3-5-sonnet-20241022"},
-			{ID: "claude-3-opus-20240229"},
-		},
-	)
-	t.Cleanup(
-		func() {
-			reg.UnregisterClient(auth.ID)
-		},
-	)
-
-	if _, err := manager.Register(context.Background(), auth); err != nil {
-		t.Fatalf("register auth: %v", err)
-	}
+	registerClaudeCooldownAuth(t, manager, auth)
 
 	// 1. Request A fails with 7d credential-scoped cooldown
 	sevenDayDuration := 7 * 24 * time.Hour
@@ -177,22 +172,7 @@ func TestOriginalAuthManager_DisableCoolingDoesNotPermanentlyBlock(t *testing.T)
 		},
 	}
 
-	reg := registry.GetGlobalRegistry()
-	reg.RegisterClient(
-		auth.ID, "claude", []*registry.ModelInfo{
-			{ID: "claude-3-5-sonnet-20241022"},
-			{ID: "claude-3-opus-20240229"},
-		},
-	)
-	t.Cleanup(
-		func() {
-			reg.UnregisterClient(auth.ID)
-		},
-	)
-
-	if _, err := manager.Register(context.Background(), auth); err != nil {
-		t.Fatalf("register auth: %v", err)
-	}
+	registerClaudeCooldownAuth(t, manager, auth)
 
 	// 429 arrives while cooling is disabled
 	sevenDayDuration := 7 * 24 * time.Hour

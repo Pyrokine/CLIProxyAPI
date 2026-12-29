@@ -311,6 +311,32 @@ func TestMarkResultPublishesCooldownBeforePersistenceCompletes(t *testing.T) {
 	}
 }
 
+func registerQuotaBarrierAuth(
+	t *testing.T, manager *Manager, auth *Auth, model string,
+) (*Auth, *registry.ModelRegistry) {
+	t.Helper()
+	registered, errRegister := manager.Register(context.Background(), auth)
+	if errRegister != nil {
+		t.Fatalf("Register() error = %v", errRegister)
+	}
+	reg := registerProjectionTestClient(t, auth.ID, auth.Provider, &registry.ModelInfo{ID: model})
+	manager.scheduler.upsertAuth(registered.Clone())
+	return registered, reg
+}
+
+func markQuotaBarrier(manager *Manager, registered *Auth, model string, retryAfter time.Duration) {
+	manager.MarkResult(
+		context.Background(), Result{
+			AuthID:          registered.ID,
+			AuthGeneration:  registered.Generation,
+			Model:           model,
+			ModelQuotaEpoch: 0,
+			Error:           &Error{HTTPStatus: http.StatusTooManyRequests, Message: "quota exhausted"},
+			RetryAfter:      &retryAfter,
+		},
+	)
+}
+
 func TestMarkResultRejectsSuccessFromBeforeQuotaBarrier(t *testing.T) {
 	manager := NewManager(nil, nil, nil)
 	auth := &Auth{
@@ -318,27 +344,10 @@ func TestMarkResultRejectsSuccessFromBeforeQuotaBarrier(t *testing.T) {
 		Provider: "plugin-provider",
 		Status:   StatusActive,
 	}
-	registered, errRegister := manager.Register(context.Background(), auth)
-	if errRegister != nil {
-		t.Fatalf("Register() error = %v", errRegister)
-	}
 	const model = "plugin-model"
-	reg := registry.GetGlobalRegistry()
-	reg.RegisterClient(auth.ID, auth.Provider, []*registry.ModelInfo{{ID: model}})
-	t.Cleanup(func() { reg.UnregisterClient(auth.ID) })
-	manager.scheduler.upsertAuth(registered.Clone())
+	registered, reg := registerQuotaBarrierAuth(t, manager, auth, model)
 
-	retryAfter := time.Hour
-	manager.MarkResult(
-		context.Background(), Result{
-			AuthID:          auth.ID,
-			AuthGeneration:  registered.Generation,
-			Model:           model,
-			ModelQuotaEpoch: 0,
-			Error:           &Error{HTTPStatus: 429, Message: "quota exhausted"},
-			RetryAfter:      &retryAfter,
-		},
-	)
+	markQuotaBarrier(manager, registered, model, time.Hour)
 	cooling, ok := manager.GetByID(auth.ID)
 	if !ok {
 		t.Fatal("cooling auth missing")
@@ -408,31 +417,14 @@ func TestMarkResultRejectsSuccessFromBeforeQuotaBarrier(t *testing.T) {
 func TestStreamSuccessFromBeforeQuotaBarrierDoesNotResumeModel(t *testing.T) {
 	manager := NewManager(nil, nil, nil)
 	auth := &Auth{ID: "quota-stream-order", Provider: "plugin-provider", Status: StatusActive}
-	registered, errRegister := manager.Register(context.Background(), auth)
-	if errRegister != nil {
-		t.Fatalf("Register() error = %v", errRegister)
-	}
 	const model = "plugin-model"
-	reg := registry.GetGlobalRegistry()
-	reg.RegisterClient(auth.ID, auth.Provider, []*registry.ModelInfo{{ID: model}})
-	t.Cleanup(func() { reg.UnregisterClient(auth.ID) })
-	manager.scheduler.upsertAuth(registered.Clone())
+	registered, reg := registerQuotaBarrierAuth(t, manager, auth, model)
 
 	remaining := make(chan cliproxyexecutor.StreamChunk)
 	stream := manager.wrapStreamResult(
 		context.Background(), registered.Clone(), auth.Provider, model, nil, nil, remaining, OAuthModelAliasResult{},
 	)
-	retryAfter := time.Hour
-	manager.MarkResult(
-		context.Background(), Result{
-			AuthID:          auth.ID,
-			AuthGeneration:  registered.Generation,
-			Model:           model,
-			ModelQuotaEpoch: 0,
-			Error:           &Error{HTTPStatus: 429, Message: "quota exhausted"},
-			RetryAfter:      &retryAfter,
-		},
-	)
+	markQuotaBarrier(manager, registered, model, time.Hour)
 	close(remaining)
 	for range stream.Chunks {
 	}
@@ -455,27 +447,10 @@ func TestCurrentQuotaEpochSuccessRecoversAfterCooldown(t *testing.T) {
 		t, func(t *testing.T) {
 			manager := NewManager(nil, nil, nil)
 			auth := &Auth{ID: "quota-current-epoch", Provider: "plugin-provider", Status: StatusActive}
-			registered, errRegister := manager.Register(context.Background(), auth)
-			if errRegister != nil {
-				t.Fatalf("Register() error = %v", errRegister)
-			}
 			const model = "plugin-model"
-			reg := registry.GetGlobalRegistry()
-			reg.RegisterClient(auth.ID, auth.Provider, []*registry.ModelInfo{{ID: model}})
-			t.Cleanup(func() { reg.UnregisterClient(auth.ID) })
-			manager.scheduler.upsertAuth(registered.Clone())
+			registered, reg := registerQuotaBarrierAuth(t, manager, auth, model)
 
-			retryAfter := time.Millisecond
-			manager.MarkResult(
-				context.Background(), Result{
-					AuthID:          auth.ID,
-					AuthGeneration:  registered.Generation,
-					Model:           model,
-					ModelQuotaEpoch: 0,
-					Error:           &Error{HTTPStatus: 429, Message: "quota exhausted"},
-					RetryAfter:      &retryAfter,
-				},
-			)
+			markQuotaBarrier(manager, registered, model, time.Millisecond)
 			time.Sleep(minQuotaCooldownFloor + time.Millisecond)
 			picked, errPick := manager.scheduler.pickSingle(
 				context.Background(), auth.Provider, model, cliproxyexecutor.Options{}, nil,

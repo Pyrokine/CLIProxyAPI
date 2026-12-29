@@ -197,8 +197,7 @@ func TestUpstreamCreditsPreferAffinityAcrossHintBuckets(t *testing.T) {
 	m.SetHomeClientProvider(func() HomeClient { return nil })
 	m.RegisterExecutor(&roundExecutor{provider: "antigravity"})
 	const model = "claude-affinity-credits"
-	var auths []*Auth
-	for _, id := range []string{"a-known", "b-bound-unknown"} {
+	register := func(id string) *Auth {
 		a, err := m.Register(
 			WithSkipPersist(t.Context()), &Auth{
 				ID: id, Provider: "antigravity", ModelStates: map[string]*ModelState{
@@ -212,13 +211,14 @@ func TestUpstreamCreditsPreferAffinityAcrossHintBuckets(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		auths = append(auths, a)
+		return a
 	}
+	register("a-known")
+	bound := register("b-bound-unknown").Clone()
 	registerReservationContextModels(t, "antigravity", model, "a-known", "b-bound-unknown")
 	SetAntigravityCreditsHint("a-known", AntigravityCreditsHint{Known: true, Available: true, UpdatedAt: time.Now()})
 	defer antigravityCreditsHintByAuth.Delete("a-known")
 	opts := core.Options{Headers: map[string][]string{"X-Session-Id": {"paid-affinity"}}, Metadata: map[string]any{}}
-	bound := auths[1].Clone()
 	bound.ModelStates = nil
 	if _, err := s.Pick(t.Context(), "antigravity", model, opts, []*Auth{bound}); err != nil {
 		t.Fatal(err)

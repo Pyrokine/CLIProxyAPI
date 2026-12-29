@@ -281,16 +281,8 @@ func forceMappingStreamUpstreamChunks(provider, upstreamModel string) [][]byte {
 	}
 }
 
-func setupForceMappingManager(
-	t *testing.T,
-	provider string,
-	upstreamModel string,
-	aliasModel string,
-) (*Manager, *forceMappingExecutor) {
+func registerForceMapping(t *testing.T, manager *Manager, id, provider, upstreamModel, aliasModel string) {
 	t.Helper()
-	manager := NewManager(nil, nil, nil)
-	executor := &forceMappingExecutor{id: provider}
-	manager.RegisterExecutor(executor)
 	manager.SetOAuthModelAlias(
 		map[string][]internalconfig.OAuthModelAlias{
 			provider: {
@@ -305,7 +297,7 @@ func setupForceMappingManager(
 	)
 
 	auth := &Auth{
-		ID:       provider + "-force-mapping-auth",
+		ID:       id,
 		Provider: provider,
 		Status:   StatusActive,
 	}
@@ -313,14 +305,23 @@ func setupForceMappingManager(
 		t.Fatalf("register auth: %v", errRegister)
 	}
 
-	reg := registry.GetGlobalRegistry()
-	reg.RegisterClient(auth.ID, provider, []*registry.ModelInfo{{ID: aliasModel}, {ID: upstreamModel}})
-	t.Cleanup(
-		func() {
-			reg.UnregisterClient(auth.ID)
-		},
+	registerProjectionTestClient(
+		t, auth.ID, provider, &registry.ModelInfo{ID: aliasModel}, &registry.ModelInfo{ID: upstreamModel},
 	)
 	manager.RefreshSchedulerEntry(auth.ID)
+}
+
+func setupForceMappingManager(
+	t *testing.T,
+	provider string,
+	upstreamModel string,
+	aliasModel string,
+) (*Manager, *forceMappingExecutor) {
+	t.Helper()
+	manager := NewManager(nil, nil, nil)
+	executor := &forceMappingExecutor{id: provider}
+	manager.RegisterExecutor(executor)
+	registerForceMapping(t, manager, provider+"-force-mapping-auth", provider, upstreamModel, aliasModel)
 
 	return manager, executor
 }
@@ -341,47 +342,13 @@ func setupForceMappingCreditsFallbackManager(
 	manager.SetRetryConfig(0, 0, 1)
 	executor := &forceMappingCreditsFallbackExecutor{id: provider}
 	manager.RegisterExecutor(executor)
-	manager.SetOAuthModelAlias(
-		map[string][]internalconfig.OAuthModelAlias{
-			provider: {
-				{
-					Name:         upstreamModel,
-					Alias:        aliasModel,
-					Fork:         true,
-					ForceMapping: true,
-				},
-			},
-		},
-	)
-
-	auth := &Auth{
-		ID:       provider + "-force-mapping-credits-auth",
-		Provider: provider,
-		Status:   StatusActive,
-	}
-	if _, errRegister := manager.Register(context.Background(), auth); errRegister != nil {
-		t.Fatalf("register auth: %v", errRegister)
-	}
-
-	reg := registry.GetGlobalRegistry()
-	reg.RegisterClient(auth.ID, provider, []*registry.ModelInfo{{ID: aliasModel}, {ID: upstreamModel}})
-	t.Cleanup(
-		func() {
-			reg.UnregisterClient(auth.ID)
-		},
-	)
-	manager.RefreshSchedulerEntry(auth.ID)
+	registerForceMapping(t, manager, provider+"-force-mapping-credits-auth", provider, upstreamModel, aliasModel)
 
 	return manager, executor
 }
 
-func TestManagerExecuteOAuthAliasForceMappingRewritesNonStreamResponse(t *testing.T) {
-	const (
-		provider      = "antigravity"
-		upstreamModel = "gemini-3-flash-preview"
-		aliasModel    = "claude-haiku-4-5-20251001"
-	)
-
+func checkForceMappedResponse(t *testing.T, provider, upstreamModel, aliasModel string) {
+	t.Helper()
 	manager, executor := setupForceMappingManager(t, provider, upstreamModel, aliasModel)
 	resp, errExecute := manager.Execute(
 		context.Background(), []string{provider}, cliproxyexecutor.Request{Model: aliasModel},
@@ -402,13 +369,8 @@ func TestManagerExecuteOAuthAliasForceMappingRewritesNonStreamResponse(t *testin
 	}
 }
 
-func TestManagerExecuteStreamOAuthAliasForceMappingRewritesStreamResponse(t *testing.T) {
-	const (
-		provider      = "antigravity"
-		upstreamModel = "gemini-3-flash-preview"
-		aliasModel    = "claude-haiku-4-5-20251001"
-	)
-
+func checkForceMappedStream(t *testing.T, provider, upstreamModel, aliasModel string) {
+	t.Helper()
 	manager, executor := setupForceMappingManager(t, provider, upstreamModel, aliasModel)
 	streamResult, errExecute := manager.ExecuteStream(
 		context.Background(), []string{provider}, cliproxyexecutor.Request{Model: aliasModel},
@@ -435,6 +397,26 @@ func TestManagerExecuteStreamOAuthAliasForceMappingRewritesStreamResponse(t *tes
 	) {
 		t.Fatalf("stream payload = %s, want alias %q without upstream %q", got, aliasModel, upstreamModel)
 	}
+}
+
+func TestManagerExecuteOAuthAliasForceMappingRewritesNonStreamResponse(t *testing.T) {
+	const (
+		provider      = "antigravity"
+		upstreamModel = "gemini-3-flash-preview"
+		aliasModel    = "claude-haiku-4-5-20251001"
+	)
+
+	checkForceMappedResponse(t, provider, upstreamModel, aliasModel)
+}
+
+func TestManagerExecuteStreamOAuthAliasForceMappingRewritesStreamResponse(t *testing.T) {
+	const (
+		provider      = "antigravity"
+		upstreamModel = "gemini-3-flash-preview"
+		aliasModel    = "claude-haiku-4-5-20251001"
+	)
+
+	checkForceMappedStream(t, provider, upstreamModel, aliasModel)
 }
 
 func TestManagerExecuteStreamOAuthAliasForceMappingRewritesCodexStyleLineChunks(t *testing.T) {
@@ -474,23 +456,7 @@ func TestManagerExecuteOAuthAliasForceMappingRewritesKimiResponse(t *testing.T) 
 		aliasModel    = "k2.5"
 	)
 
-	manager, executor := setupForceMappingManager(t, provider, upstreamModel, aliasModel)
-	resp, errExecute := manager.Execute(
-		context.Background(), []string{provider}, cliproxyexecutor.Request{Model: aliasModel},
-		cliproxyexecutor.Options{},
-	)
-	if errExecute != nil {
-		t.Fatalf("execute error = %v, want success", errExecute)
-	}
-	gotModels := executor.ExecuteModels()
-	if len(gotModels) != 1 || gotModels[0] != upstreamModel {
-		t.Fatalf("execute models = %v, want [%s]", gotModels, upstreamModel)
-	}
-	if got := string(resp.Payload); !strings.Contains(got, aliasModel) || forceMappingPayloadLeaksUpstream(
-		got, upstreamModel,
-	) {
-		t.Fatalf("response payload = %s, want alias %q without upstream %q", got, aliasModel, upstreamModel)
-	}
+	checkForceMappedResponse(t, provider, upstreamModel, aliasModel)
 }
 
 func TestManagerExecuteStreamOAuthAliasForceMappingRewritesKimiResponse(t *testing.T) {
@@ -500,29 +466,7 @@ func TestManagerExecuteStreamOAuthAliasForceMappingRewritesKimiResponse(t *testi
 		aliasModel    = "k2.5"
 	)
 
-	manager, executor := setupForceMappingManager(t, provider, upstreamModel, aliasModel)
-	streamResult, errExecute := manager.ExecuteStream(
-		context.Background(), []string{provider}, cliproxyexecutor.Request{Model: aliasModel},
-		cliproxyexecutor.Options{},
-	)
-	if errExecute != nil {
-		t.Fatalf("execute stream error = %v, want success", errExecute)
-	}
-	gotModels := executor.StreamModels()
-	if len(gotModels) != 1 || gotModels[0] != upstreamModel {
-		t.Fatalf("stream models = %v, want [%s]", gotModels, upstreamModel)
-	}
-	var payload []byte
-	for chunk := range streamResult.Chunks {
-		if chunk.Err != nil {
-			t.Fatalf("unexpected stream error: %v", chunk.Err)
-		}
-		payload = append(payload, chunk.Payload...)
-	}
-	got := string(payload)
-	if !strings.Contains(got, aliasModel) || forceMappingPayloadLeaksUpstream(got, upstreamModel) {
-		t.Fatalf("stream payload = %s, want alias %q without upstream %q", got, aliasModel, upstreamModel)
-	}
+	checkForceMappedStream(t, provider, upstreamModel, aliasModel)
 }
 
 func TestManagerExecuteAntigravityCreditsFallbackForceMappingRewritesResponse(t *testing.T) {

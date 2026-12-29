@@ -87,20 +87,7 @@ func TestClassifyClaudeUpstreamRateLimitScope(t *testing.T) {
 				if err == nil {
 					t.Fatal("classifyClaudeUpstreamError() = nil")
 				}
-				var requestScoped cliproxyexecutor.RequestScopedError
-				gotRequestScoped := errors.As(
-					err, &requestScoped,
-				) && requestScoped != nil && requestScoped.IsRequestScoped()
-				if gotRequestScoped != test.wantRequestScoped {
-					t.Fatalf("request scoped = %v, want %v", gotRequestScoped, test.wantRequestScoped)
-				}
-				var credentialScoped interface{ IsCredentialScoped() bool }
-				gotCredential := errors.As(
-					err, &credentialScoped,
-				) && credentialScoped != nil && credentialScoped.IsCredentialScoped()
-				if gotCredential != test.wantCredential {
-					t.Fatalf("credential scoped = %v, want %v", gotCredential, test.wantCredential)
-				}
+				assertClaudeRateLimitScope(t, err, test.wantRequestScoped, test.wantCredential)
 				var dispositionErr cliproxyexecutor.ExecutionDispositionError
 				if !errors.As(err, &dispositionErr) || dispositionErr == nil {
 					t.Fatalf("error = %T, want ExecutionDispositionError", err)
@@ -301,20 +288,7 @@ func TestClaudeFastDirectResponsePreservesRateLimitScope(t *testing.T) {
 				if got := direct.ResponseHeaders().Get("X-Upstream"); got != "preserved" {
 					t.Fatalf("X-Upstream = %q, want preserved", got)
 				}
-				var requestScoped cliproxyexecutor.RequestScopedError
-				gotRequestScoped := errors.As(
-					err, &requestScoped,
-				) && requestScoped != nil && requestScoped.IsRequestScoped()
-				if gotRequestScoped != test.wantRequestScoped {
-					t.Fatalf("request scoped = %v, want %v", gotRequestScoped, test.wantRequestScoped)
-				}
-				var credentialScoped interface{ IsCredentialScoped() bool }
-				gotCredential := errors.As(
-					err, &credentialScoped,
-				) && credentialScoped != nil && credentialScoped.IsCredentialScoped()
-				if gotCredential != test.wantCredential {
-					t.Fatalf("credential scoped = %v, want %v", gotCredential, test.wantCredential)
-				}
+				assertClaudeRateLimitScope(t, err, test.wantRequestScoped, test.wantCredential)
 				var dispositionErr cliproxyexecutor.ExecutionDispositionError
 				if !errors.As(err, &dispositionErr) || dispositionErr == nil {
 					t.Fatalf("error = %T, want disposition", err)
@@ -522,5 +496,23 @@ func TestClaudeRateLimitParityAcrossEntrypoints(t *testing.T) {
 				}
 			},
 		)
+	}
+}
+
+func assertClaudeRateLimitScope(t *testing.T, err error, wantRequestScoped, wantCredential bool) {
+	t.Helper()
+	var requestScoped cliproxyexecutor.RequestScopedError
+	gotRequestScoped := errors.As(
+		err, &requestScoped,
+	) && requestScoped != nil && requestScoped.IsRequestScoped()
+	if gotRequestScoped != wantRequestScoped {
+		t.Fatalf("request scoped = %v, want %v", gotRequestScoped, wantRequestScoped)
+	}
+	var credentialScoped interface{ IsCredentialScoped() bool }
+	gotCredential := errors.As(
+		err, &credentialScoped,
+	) && credentialScoped != nil && credentialScoped.IsCredentialScoped()
+	if gotCredential != wantCredential {
+		t.Fatalf("credential scoped = %v, want %v", gotCredential, wantCredential)
 	}
 }

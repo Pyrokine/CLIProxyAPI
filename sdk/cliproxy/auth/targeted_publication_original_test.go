@@ -9,6 +9,24 @@ import (
 	core "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/executor"
 )
 
+func newWarmedPublicationManager(t *testing.T, id, provider string, modelIDs []string) (*Manager, *Auth) {
+	t.Helper()
+	manager := NewManager(nil, &RoundRobinSelector{}, nil)
+	models := make([]*registry.ModelInfo, 0, len(modelIDs))
+	for _, model := range modelIDs {
+		models = append(models, &registry.ModelInfo{ID: model})
+	}
+	registerProjectionTestClient(t, id, provider, models...)
+	registered, err := manager.Register(
+		WithSkipPersist(t.Context()), &Auth{ID: id, Provider: provider, Status: StatusActive},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	warmSchedulerModels(t, manager, provider, id, modelIDs...)
+	return manager, registered
+}
+
 func TestOriginalTargetedPublicationScopeInputs(t *testing.T) {
 	for _, sample := range []struct {
 		id, provider string
@@ -35,22 +53,7 @@ func TestOriginalTargetedPublicationScopeInputs(t *testing.T) {
 	} {
 		t.Run(
 			sample.id, func(t *testing.T) {
-				manager := NewManager(nil, &RoundRobinSelector{}, nil)
-				var models []*registry.ModelInfo
-				for _, model := range sample.models {
-					models = append(models, &registry.ModelInfo{ID: model})
-				}
-				registerProjectionTestClient(t, sample.id, sample.provider, models...)
-				registered, err := manager.Register(
-					WithSkipPersist(
-						t.Context(),
-					),
-					&Auth{ID: sample.id, Provider: sample.provider, Status: StatusActive},
-				)
-				if err != nil {
-					t.Fatal(err)
-				}
-				warmSchedulerModels(t, manager, sample.provider, sample.id, sample.models...)
+				manager, registered := newWarmedPublicationManager(t, sample.id, sample.provider, sample.models)
 				if sample.empty {
 					warmSchedulerModels(t, manager, sample.provider, sample.id, "")
 				}
@@ -196,22 +199,7 @@ func TestOriginalTargetedPublicationSnapshotInputs(t *testing.T) {
 	} {
 		t.Run(
 			sample.id, func(t *testing.T) {
-				manager := NewManager(nil, &RoundRobinSelector{}, nil)
-				var models []*registry.ModelInfo
-				for _, model := range sample.models {
-					models = append(models, &registry.ModelInfo{ID: model})
-				}
-				registerProjectionTestClient(t, sample.id, sample.provider, models...)
-				registered, err := manager.Register(
-					WithSkipPersist(
-						t.Context(),
-					),
-					&Auth{ID: sample.id, Provider: sample.provider, Status: StatusActive},
-				)
-				if err != nil {
-					t.Fatal(err)
-				}
-				warmSchedulerModels(t, manager, sample.provider, sample.id, sample.models...)
+				manager, registered := newWarmedPublicationManager(t, sample.id, sample.provider, sample.models)
 				now := time.Now()
 				latest, stale := registered.Clone(), registered.Clone()
 				latest.UpdatedAt, stale.UpdatedAt = now.Add(time.Millisecond), now

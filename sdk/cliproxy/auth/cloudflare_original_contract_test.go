@@ -42,23 +42,14 @@ func TestOriginalIsCloudflareChallengeErrorMessage_ExcludesOriginErrors(t *testi
 	}
 }
 
-func TestOriginalManager_MarkResult_Cloudflare520OriginError_NotTreatedAsChallenge(t *testing.T) {
+func markCloudflareOriginFailure(t *testing.T, auth *Auth, origin520Msg string, hint *time.Duration) *ModelState {
+	t.Helper()
 	m := NewManager(nil, nil, nil)
-	auth := &Auth{
-		ID:       "auth-test-520",
-		Provider: "codex",
-		Status:   StatusActive,
-	}
 	registered, errRegister := m.Register(context.Background(), auth)
 	if errRegister != nil {
 		t.Fatal(errRegister)
 	}
 	auth = registered
-
-	origin520Msg := `<html><body><div class="cf-error-details cf-error-520"><h1>Web server ` +
-		`is returning an unknown error</h1><p>There is an unknown connection is` +
-		`sue between Cloudflare and the origin web server.</p></div></body></ht` +
-		`ml>`
 
 	m.MarkResult(
 		context.Background(), Result{
@@ -67,6 +58,7 @@ func TestOriginalManager_MarkResult_Cloudflare520OriginError_NotTreatedAsChallen
 			Provider:       "codex",
 			Model:          "gpt-5.6-sol",
 			Success:        false,
+			RetryAfter:     hint,
 			Error: &Error{
 				HTTPStatus: 520,
 				Message:    origin520Msg,
@@ -82,6 +74,24 @@ func TestOriginalManager_MarkResult_Cloudflare520OriginError_NotTreatedAsChallen
 	if state == nil {
 		t.Fatalf("expected model state to be present")
 	}
+	return state
+}
+
+const cloudflareOriginFailure = `<html><body><div class="cf-error-details cf-error-520"><h1>Web server ` +
+	`is returning an unknown error</h1></div></body></html>`
+
+func TestOriginalManager_MarkResult_Cloudflare520OriginError_NotTreatedAsChallenge(t *testing.T) {
+	auth := &Auth{
+		ID:       "auth-test-520",
+		Provider: "codex",
+		Status:   StatusActive,
+	}
+	origin520Msg := `<html><body><div class="cf-error-details cf-error-520"><h1>Web server ` +
+		`is returning an unknown error</h1><p>There is an unknown connection is` +
+		`sue between Cloudflare and the origin web server.</p></div></body></ht` +
+		`ml>`
+
+	state := markCloudflareOriginFailure(t, auth, origin520Msg, nil)
 
 	// Quota must not be marked as exceeded or challenged.
 	if state.Quota.Exceeded {
@@ -117,43 +127,12 @@ func TestOriginalManager_MarkResult_Cloudflare520_CustomTransientCooldown(t *tes
 	transientErrorCooldownSeconds.Store(5)
 	t.Cleanup(func() { transientErrorCooldownSeconds.Store(prevTransient) })
 
-	m := NewManager(nil, nil, nil)
 	auth := &Auth{
 		ID:       "auth-test-520-custom-cooldown",
 		Provider: "codex",
 		Status:   StatusActive,
 	}
-	registered, errRegister := m.Register(context.Background(), auth)
-	if errRegister != nil {
-		t.Fatal(errRegister)
-	}
-	auth = registered
-
-	origin520Msg := `<html><body><div class="cf-error-details cf-error-520"><h1>Web server ` +
-		`is returning an unknown error</h1></div></body></html>`
-
-	m.MarkResult(
-		context.Background(), Result{
-			AuthID:         auth.ID,
-			AuthGeneration: auth.Generation,
-			Provider:       "codex",
-			Model:          "gpt-5.6-sol",
-			Success:        false,
-			Error: &Error{
-				HTTPStatus: 520,
-				Message:    origin520Msg,
-			},
-		},
-	)
-
-	updated, ok := m.GetByID(auth.ID)
-	if !ok || updated == nil {
-		t.Fatalf("expected auth to be found")
-	}
-	state := updated.ModelStates["gpt-5.6-sol"]
-	if state == nil {
-		t.Fatalf("expected model state to be present")
-	}
+	state := markCloudflareOriginFailure(t, auth, cloudflareOriginFailure, nil)
 
 	diff := time.Until(state.NextRetryAfter)
 	if diff < 3*time.Second || diff > 7*time.Second {
@@ -166,43 +145,12 @@ func TestOriginalManager_MarkResult_Cloudflare520_DisabledTransientCooldown(t *t
 	transientErrorCooldownSeconds.Store(-1)
 	t.Cleanup(func() { transientErrorCooldownSeconds.Store(prevTransient) })
 
-	m := NewManager(nil, nil, nil)
 	auth := &Auth{
 		ID:       "auth-test-520-disabled-cooldown",
 		Provider: "codex",
 		Status:   StatusActive,
 	}
-	registered, errRegister := m.Register(context.Background(), auth)
-	if errRegister != nil {
-		t.Fatal(errRegister)
-	}
-	auth = registered
-
-	origin520Msg := `<html><body><div class="cf-error-details cf-error-520"><h1>Web server ` +
-		`is returning an unknown error</h1></div></body></html>`
-
-	m.MarkResult(
-		context.Background(), Result{
-			AuthID:         auth.ID,
-			AuthGeneration: auth.Generation,
-			Provider:       "codex",
-			Model:          "gpt-5.6-sol",
-			Success:        false,
-			Error: &Error{
-				HTTPStatus: 520,
-				Message:    origin520Msg,
-			},
-		},
-	)
-
-	updated, ok := m.GetByID(auth.ID)
-	if !ok || updated == nil {
-		t.Fatalf("expected auth to be found")
-	}
-	state := updated.ModelStates["gpt-5.6-sol"]
-	if state == nil {
-		t.Fatalf("expected model state to be present")
-	}
+	state := markCloudflareOriginFailure(t, auth, cloudflareOriginFailure, nil)
 
 	if !state.NextRetryAfter.IsZero() {
 		t.Fatalf(
@@ -216,7 +164,6 @@ func TestOriginalManager_MarkResult_Cloudflare520_DisabledTransientCooldown(t *t
 }
 
 func TestOriginalManager_MarkResult_Cloudflare520_DisableCoolingAuth(t *testing.T) {
-	m := NewManager(nil, nil, nil)
 	auth := &Auth{
 		ID:       "auth-test-520-disable-cooling-auth",
 		Provider: "codex",
@@ -225,37 +172,7 @@ func TestOriginalManager_MarkResult_Cloudflare520_DisableCoolingAuth(t *testing.
 			"disable_cooling": true,
 		},
 	}
-	registered, errRegister := m.Register(context.Background(), auth)
-	if errRegister != nil {
-		t.Fatal(errRegister)
-	}
-	auth = registered
-
-	origin520Msg := `<html><body><div class="cf-error-details cf-error-520"><h1>Web server ` +
-		`is returning an unknown error</h1></div></body></html>`
-
-	m.MarkResult(
-		context.Background(), Result{
-			AuthID:         auth.ID,
-			AuthGeneration: auth.Generation,
-			Provider:       "codex",
-			Model:          "gpt-5.6-sol",
-			Success:        false,
-			Error: &Error{
-				HTTPStatus: 520,
-				Message:    origin520Msg,
-			},
-		},
-	)
-
-	updated, ok := m.GetByID(auth.ID)
-	if !ok || updated == nil {
-		t.Fatalf("expected auth to be found")
-	}
-	state := updated.ModelStates["gpt-5.6-sol"]
-	if state == nil {
-		t.Fatalf("expected model state to be present")
-	}
+	state := markCloudflareOriginFailure(t, auth, cloudflareOriginFailure, nil)
 
 	if !state.NextRetryAfter.IsZero() {
 		t.Fatalf(
@@ -269,45 +186,12 @@ func TestOriginalManager_MarkResult_Cloudflare520_DisableCoolingAuth(t *testing.
 }
 
 func TestOriginalManager_MarkResult_Cloudflare520_WithRetryAfterHint(t *testing.T) {
-	m := NewManager(nil, nil, nil)
 	auth := &Auth{
 		ID:       "auth-test-520-hint",
 		Provider: "codex",
 		Status:   StatusActive,
 	}
-	registered, errRegister := m.Register(context.Background(), auth)
-	if errRegister != nil {
-		t.Fatal(errRegister)
-	}
-	auth = registered
-
-	origin520Msg := `<html><body><div class="cf-error-details cf-error-520"><h1>Web server ` +
-		`is returning an unknown error</h1></div></body></html>`
-	hint := 15 * time.Second
-
-	m.MarkResult(
-		context.Background(), Result{
-			AuthID:         auth.ID,
-			AuthGeneration: auth.Generation,
-			Provider:       "codex",
-			Model:          "gpt-5.6-sol",
-			Success:        false,
-			RetryAfter:     &hint,
-			Error: &Error{
-				HTTPStatus: 520,
-				Message:    origin520Msg,
-			},
-		},
-	)
-
-	updated, ok := m.GetByID(auth.ID)
-	if !ok || updated == nil {
-		t.Fatalf("expected auth to be found")
-	}
-	state := updated.ModelStates["gpt-5.6-sol"]
-	if state == nil {
-		t.Fatalf("expected model state to be present")
-	}
+	state := markCloudflareOriginFailure(t, auth, cloudflareOriginFailure, new(15*time.Second))
 
 	diff := time.Until(state.NextRetryAfter)
 	if diff < 10*time.Second || diff > 20*time.Second {
@@ -320,45 +204,12 @@ func TestOriginalManager_MarkResult_Cloudflare520_DisabledTransientCooldown_Igno
 	transientErrorCooldownSeconds.Store(-1)
 	t.Cleanup(func() { transientErrorCooldownSeconds.Store(prevTransient) })
 
-	m := NewManager(nil, nil, nil)
 	auth := &Auth{
 		ID:       "auth-test-520-disabled-with-hint",
 		Provider: "codex",
 		Status:   StatusActive,
 	}
-	registered, errRegister := m.Register(context.Background(), auth)
-	if errRegister != nil {
-		t.Fatal(errRegister)
-	}
-	auth = registered
-
-	origin520Msg := `<html><body><div class="cf-error-details cf-error-520"><h1>Web server ` +
-		`is returning an unknown error</h1></div></body></html>`
-	hint := 15 * time.Second
-
-	m.MarkResult(
-		context.Background(), Result{
-			AuthID:         auth.ID,
-			AuthGeneration: auth.Generation,
-			Provider:       "codex",
-			Model:          "gpt-5.6-sol",
-			Success:        false,
-			RetryAfter:     &hint,
-			Error: &Error{
-				HTTPStatus: 520,
-				Message:    origin520Msg,
-			},
-		},
-	)
-
-	updated, ok := m.GetByID(auth.ID)
-	if !ok || updated == nil {
-		t.Fatalf("expected auth to be found")
-	}
-	state := updated.ModelStates["gpt-5.6-sol"]
-	if state == nil {
-		t.Fatalf("expected model state to be present")
-	}
+	state := markCloudflareOriginFailure(t, auth, cloudflareOriginFailure, new(15*time.Second))
 
 	if !state.NextRetryAfter.IsZero() {
 		t.Fatalf(
