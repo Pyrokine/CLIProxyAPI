@@ -49,18 +49,6 @@ type summaryTotals struct {
 	LatencySampleCount int64               `json:"latency_sample_count,omitempty"`
 }
 
-// summaryModelStats holds per-model aggregation.
-type summaryModelStats struct {
-	Requests           int64         `json:"requests"`
-	Success            int64         `json:"success"`
-	Failure            int64         `json:"failure"`
-	Tokens             summaryTokens `json:"tokens"`
-	Cost               float64       `json:"cost"`
-	AverageLatencyMs   *float64      `json:"average_latency_ms,omitempty"`
-	TotalLatencyMs     *int64        `json:"total_latency_ms,omitempty"`
-	LatencySampleCount int64         `json:"latency_sample_count,omitempty"`
-}
-
 // summaryCredentialStats holds per-credential aggregation.
 // Provider/Source are surfaced so the frontend can render dropdowns and
 // stat cards without parsing the map key. FilterKey is a stable, type-aware
@@ -93,8 +81,8 @@ type summaryTimePoint struct {
 	HasCost  bool          `json:"has_cost"`
 }
 
-// summaryAPIKeyStats holds per-API-key aggregation.
-type summaryAPIKeyStats struct {
+// summaryStats holds grouped usage totals and optional API key labels.
+type summaryStats struct {
 	Alias              string        `json:"alias,omitempty"`
 	DisplayName        string        `json:"display_name,omitempty"`
 	Requests           int64         `json:"requests"`
@@ -139,11 +127,11 @@ type summaryTimePointAccumulator struct {
 type summaryResponse struct {
 	Period                 summaryPeriod                      `json:"period"`
 	Totals                 summaryTotals                      `json:"totals"`
-	ByModel                map[string]*summaryModelStats      `json:"by_model"`
+	ByModel                map[string]*summaryStats           `json:"by_model"`
 	ByCredential           map[string]*summaryCredentialStats `json:"by_credential"`
 	ByProvider             map[string]*summaryProviderStats   `json:"by_provider"`
-	ByAPIKey               map[string]*summaryAPIKeyStats     `json:"by_api_key"`
-	ByAuthIndex            map[string]*summaryAPIKeyStats     `json:"by_auth_index,omitempty"`
+	ByAPIKey               map[string]*summaryStats           `json:"by_api_key"`
+	ByAuthIndex            map[string]*summaryStats           `json:"by_auth_index,omitempty"`
 	TimeSeries             []summaryTimePoint                 `json:"time_series"`
 	TimeSeriesByModel      map[string][]summaryTimePoint      `json:"time_series_by_model"`
 	TimeSeriesByCredential map[string][]summaryTimePoint      `json:"time_series_by_credential"`
@@ -328,40 +316,17 @@ func buildSummaryResponse(
 			TotalLatencyMs:     totalLatency,
 			LatencySampleCount: totalLatencySamples,
 		},
-		ByModel:                make(map[string]*summaryModelStats, len(qr.ByModel)),
-		ByCredential:           make(map[string]*summaryCredentialStats, len(qr.ByCredential)),
-		ByProvider:             make(map[string]*summaryProviderStats),
-		ByAPIKey:               make(map[string]*summaryAPIKeyStats, len(qr.ByAPIKey)),
-		ByAuthIndex:            make(map[string]*summaryAPIKeyStats, len(qr.ByAuthIndex)),
-		TimeSeriesByModel:      make(map[string][]summaryTimePoint, len(qr.TimeSeriesByModel)),
-		TimeSeriesByCredential: make(map[string][]summaryTimePoint, len(qr.TimeSeriesByCredential)),
-		TimeSeriesByAPIKey:     make(map[string][]summaryTimePoint, len(qr.TimeSeriesByAPIKey)),
-		TimeSeriesByAuthIndex:  make(map[string][]summaryTimePoint, len(qr.TimeSeriesByAuthIndex)),
+		ByModel:               make(map[string]*summaryStats, len(qr.ByModel)),
+		ByCredential:          make(map[string]*summaryCredentialStats, len(qr.ByCredential)),
+		ByProvider:            make(map[string]*summaryProviderStats),
+		ByAPIKey:              make(map[string]*summaryStats, len(qr.ByAPIKey)),
+		ByAuthIndex:           make(map[string]*summaryStats, len(qr.ByAuthIndex)),
+		TimeSeriesByModel:     make(map[string][]summaryTimePoint, len(qr.TimeSeriesByModel)),
+		TimeSeriesByAuthIndex: make(map[string][]summaryTimePoint, len(qr.TimeSeriesByAuthIndex)),
 	}
 
-	for model, ms := range qr.ByModel {
-		averageLatency, totalLatency, latencySamples := latencyResponseFields(
-			ms.Latency.TotalMs,
-			ms.Latency.SampleCount,
-		)
-		resp.ByModel[model] = &summaryModelStats{
-			Requests: ms.Requests,
-			Success:  ms.Success,
-			Failure:  ms.Failure,
-			Tokens: summaryTokens{
-				Input:      ms.Tokens.InputTokens,
-				Output:     ms.Tokens.OutputTokens,
-				Cached:     ms.Tokens.CachedTokens,
-				CacheRead:  ms.Tokens.CacheReadTokens,
-				CacheWrite: ms.Tokens.CacheWriteTokens,
-				Reasoning:  ms.Tokens.ReasoningTokens,
-				Total:      ms.Tokens.TotalTokens,
-			},
-			Cost:               ms.Cost,
-			AverageLatencyMs:   averageLatency,
-			TotalLatencyMs:     totalLatency,
-			LatencySampleCount: latencySamples,
-		}
+	for model, stats := range qr.ByModel {
+		resp.ByModel[model] = summaryGroupStats(stats)
 	}
 
 	credentialDisplayKeys := make(map[string]string, len(qr.ByCredential))
@@ -447,7 +412,7 @@ func buildSummaryResponse(
 			accumulator.TotalLatencyMs,
 			accumulator.LatencySamples,
 		)
-		resp.ByAPIKey[key] = &summaryAPIKeyStats{
+		resp.ByAPIKey[key] = &summaryStats{
 			Requests:           accumulator.Requests,
 			Success:            accumulator.Success,
 			Failure:            accumulator.Failure,
@@ -465,33 +430,56 @@ func buildSummaryResponse(
 	}
 
 	for authIndex, stats := range qr.ByAuthIndex {
-		averageLatency, totalLatency, latencySamples := latencyResponseFields(
-			stats.Latency.TotalMs,
-			stats.Latency.SampleCount,
-		)
-		resp.ByAuthIndex[authIndex] = &summaryAPIKeyStats{
-			Requests: stats.Requests,
-			Success:  stats.Success,
-			Failure:  stats.Failure,
-			Tokens: summaryTokens{
-				Input:      stats.Tokens.InputTokens,
-				Output:     stats.Tokens.OutputTokens,
-				Cached:     stats.Tokens.CachedTokens,
-				CacheRead:  stats.Tokens.CacheReadTokens,
-				CacheWrite: stats.Tokens.CacheWriteTokens,
-				Reasoning:  stats.Tokens.ReasoningTokens,
-				Total:      stats.Tokens.TotalTokens,
-			},
-			Cost:               stats.Cost,
-			AverageLatencyMs:   averageLatency,
-			TotalLatencyMs:     totalLatency,
-			LatencySampleCount: latencySamples,
-		}
+		resp.ByAuthIndex[authIndex] = summaryGroupStats(stats)
 	}
 
-	resp.TimeSeries = make([]summaryTimePoint, len(qr.TimeSeries))
-	for i, tp := range qr.TimeSeries {
-		resp.TimeSeries[i] = summaryTimePoint{
+	resp.TimeSeries = summaryTimeSeries(qr.TimeSeries)
+	for model, points := range qr.TimeSeriesByModel {
+		resp.TimeSeriesByModel[model] = summaryTimeSeries(points)
+	}
+	for authIndex, points := range qr.TimeSeriesByAuthIndex {
+		resp.TimeSeriesByAuthIndex[authIndex] = summaryTimeSeries(points)
+	}
+	resp.TimeSeriesByCredential = groupedSummaryTimeSeries(qr.TimeSeriesByCredential, func(cred string) string {
+		if displayKey := credentialDisplayKeys[cred]; displayKey != "" {
+			return displayKey
+		}
+		return maskSummaryCredentialMapKey(cred, credentialMasker)
+	})
+	resp.TimeSeriesByAPIKey = groupedSummaryTimeSeries(qr.TimeSeriesByAPIKey, apiKeyMapKey)
+
+	return resp
+}
+
+func summaryGroupStats(stats *usage.SummaryStats) *summaryStats {
+	averageLatency, totalLatency, latencySamples := latencyResponseFields(
+		stats.Latency.TotalMs,
+		stats.Latency.SampleCount,
+	)
+	return &summaryStats{
+		Requests: stats.Requests,
+		Success:  stats.Success,
+		Failure:  stats.Failure,
+		Tokens: summaryTokens{
+			Input:      stats.Tokens.InputTokens,
+			Output:     stats.Tokens.OutputTokens,
+			Cached:     stats.Tokens.CachedTokens,
+			CacheRead:  stats.Tokens.CacheReadTokens,
+			CacheWrite: stats.Tokens.CacheWriteTokens,
+			Reasoning:  stats.Tokens.ReasoningTokens,
+			Total:      stats.Tokens.TotalTokens,
+		},
+		Cost:               stats.Cost,
+		AverageLatencyMs:   averageLatency,
+		TotalLatencyMs:     totalLatency,
+		LatencySampleCount: latencySamples,
+	}
+}
+
+func summaryTimeSeries(points []usage.TimePoint) []summaryTimePoint {
+	converted := make([]summaryTimePoint, len(points))
+	for i, tp := range points {
+		converted[i] = summaryTimePoint{
 			Time:     tp.Time,
 			Requests: tp.Requests,
 			Success:  tp.Success,
@@ -510,45 +498,19 @@ func buildSummaryResponse(
 			HasCost: tp.Cost > 0,
 		}
 	}
+	return converted
+}
 
-	for model, points := range qr.TimeSeriesByModel {
-		converted := make([]summaryTimePoint, len(points))
-		for i, tp := range points {
-			converted[i] = summaryTimePoint{
-				Time:     tp.Time,
-				Requests: tp.Requests,
-				Success:  tp.Success,
-				Failure:  tp.Failure,
-				Tokens: summaryTokens{
-					Input:      tp.Tokens.InputTokens,
-					Output:     tp.Tokens.OutputTokens,
-					Cached:     tp.Tokens.CachedTokens,
-					CacheRead:  tp.Tokens.CacheReadTokens,
-					CacheWrite: tp.Tokens.CacheWriteTokens,
-					CacheHit:   cacheHitResponse(tp.CacheHit),
-					Reasoning:  tp.Tokens.ReasoningTokens,
-					Total:      tp.Tokens.TotalTokens,
-				},
-				Cost:    tp.Cost,
-				HasCost: tp.Cost > 0,
-			}
-		}
-		resp.TimeSeriesByModel[model] = converted
-	}
-
-	credentialTimeSeriesAccumulators := make(
-		map[string]map[string]*summaryTimePointAccumulator,
-		len(qr.TimeSeriesByCredential),
-	)
-	for cred, points := range qr.TimeSeriesByCredential {
-		displayKey := credentialDisplayKeys[cred]
-		if displayKey == "" {
-			displayKey = maskSummaryCredentialMapKey(cred, credentialMasker)
-		}
-		byTime := credentialTimeSeriesAccumulators[displayKey]
+func groupedSummaryTimeSeries(
+	series map[string][]usage.TimePoint, keyFor func(string) string,
+) map[string][]summaryTimePoint {
+	groups := make(map[string]map[string]*summaryTimePointAccumulator, len(series))
+	for raw, points := range series {
+		key := keyFor(raw)
+		byTime := groups[key]
 		if byTime == nil {
 			byTime = make(map[string]*summaryTimePointAccumulator, len(points))
-			credentialTimeSeriesAccumulators[displayKey] = byTime
+			groups[key] = byTime
 		}
 		for _, tp := range points {
 			accumulator := byTime[tp.Time]
@@ -571,72 +533,11 @@ func buildSummaryResponse(
 			accumulator.Cost += tp.Cost
 		}
 	}
-	for key, byTime := range credentialTimeSeriesAccumulators {
-		resp.TimeSeriesByCredential[key] = summaryTimeSeriesFromAccumulator(byTime)
+	result := make(map[string][]summaryTimePoint, len(groups))
+	for key, byTime := range groups {
+		result[key] = summaryTimeSeriesFromAccumulator(byTime)
 	}
-
-	timeSeriesAccumulators := make(
-		map[string]map[string]*summaryTimePointAccumulator,
-		len(qr.TimeSeriesByAPIKey),
-	)
-	for key, points := range qr.TimeSeriesByAPIKey {
-		groupKey := apiKeyMapKey(key)
-		byTime := timeSeriesAccumulators[groupKey]
-		if byTime == nil {
-			byTime = make(map[string]*summaryTimePointAccumulator, len(points))
-			timeSeriesAccumulators[groupKey] = byTime
-		}
-		for _, tp := range points {
-			accumulator := byTime[tp.Time]
-			if accumulator == nil {
-				accumulator = &summaryTimePointAccumulator{}
-				byTime[tp.Time] = accumulator
-			}
-			accumulator.Requests += tp.Requests
-			accumulator.Success += tp.Success
-			accumulator.Failure += tp.Failure
-			accumulator.Tokens.Input += tp.Tokens.InputTokens
-			accumulator.Tokens.Output += tp.Tokens.OutputTokens
-			accumulator.Tokens.Cached += tp.Tokens.CachedTokens
-			accumulator.Tokens.CacheRead += tp.Tokens.CacheReadTokens
-			accumulator.Tokens.CacheWrite += tp.Tokens.CacheWriteTokens
-			accumulator.Tokens.Reasoning += tp.Tokens.ReasoningTokens
-			accumulator.Tokens.Total += tp.Tokens.TotalTokens
-			accumulator.CacheHit.InputTokens += tp.CacheHit.InputTokens
-			accumulator.CacheHit.CacheReadTokens += tp.CacheHit.CacheReadTokens
-			accumulator.Cost += tp.Cost
-		}
-	}
-	for key, byTime := range timeSeriesAccumulators {
-		resp.TimeSeriesByAPIKey[key] = summaryTimeSeriesFromAccumulator(byTime)
-	}
-
-	for authIndex, points := range qr.TimeSeriesByAuthIndex {
-		converted := make([]summaryTimePoint, len(points))
-		for i, point := range points {
-			converted[i] = summaryTimePoint{
-				Time:     point.Time,
-				Requests: point.Requests,
-				Success:  point.Success,
-				Failure:  point.Failure,
-				Tokens: summaryTokens{
-					Input:      point.Tokens.InputTokens,
-					Output:     point.Tokens.OutputTokens,
-					Cached:     point.Tokens.CachedTokens,
-					CacheRead:  point.Tokens.CacheReadTokens,
-					CacheWrite: point.Tokens.CacheWriteTokens,
-					CacheHit:   cacheHitResponse(point.CacheHit),
-					Reasoning:  point.Tokens.ReasoningTokens,
-					Total:      point.Tokens.TotalTokens,
-				},
-				Cost:    point.Cost,
-				HasCost: point.Cost > 0,
-			}
-		}
-		resp.TimeSeriesByAuthIndex[authIndex] = converted
-	}
-
-	return resp
+	return result
 }
 
 func summaryTimeSeriesFromAccumulator(byTime map[string]*summaryTimePointAccumulator) []summaryTimePoint {

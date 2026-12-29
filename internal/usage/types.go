@@ -203,15 +203,15 @@ type EventFilters struct {
 type QueryResult struct {
 	Granularity            string
 	Totals                 summaryTotals
-	ByModel                map[string]*summaryModelStats
+	ByModel                map[string]*SummaryStats
 	ByCredential           map[string]*summaryCredentialStats
-	ByAPIKey               map[string]*summaryAPIKeyStats
-	ByAuthIndex            map[string]*summaryAPIKeyStats
-	TimeSeries             []timePoint
-	TimeSeriesByModel      map[string][]timePoint
-	TimeSeriesByCredential map[string][]timePoint
-	TimeSeriesByAPIKey     map[string][]timePoint
-	TimeSeriesByAuthIndex  map[string][]timePoint
+	ByAPIKey               map[string]*SummaryStats
+	ByAuthIndex            map[string]*SummaryStats
+	TimeSeries             []TimePoint
+	TimeSeriesByModel      map[string][]TimePoint
+	TimeSeriesByCredential map[string][]TimePoint
+	TimeSeriesByAPIKey     map[string][]TimePoint
+	TimeSeriesByAuthIndex  map[string][]TimePoint
 }
 
 // CacheHitStats contains paired token totals for requests with a reported cache read count.
@@ -220,8 +220,8 @@ type CacheHitStats struct {
 	CacheReadTokens int64 `json:"cache_read_tokens"`
 }
 
-// timePoint is one bucket on a time series.
-type timePoint struct {
+// TimePoint is one bucket on a time series.
+type TimePoint struct {
 	Time     string        `json:"time"`
 	Requests int64         `json:"requests"`
 	Success  int64         `json:"success"`
@@ -248,8 +248,8 @@ type summaryTotals struct {
 	Latency      latencyStats  `json:"latency"`
 }
 
-// summaryModelStats is the per-model aggregation block.
-type summaryModelStats struct {
+// SummaryStats holds totals by model, API key or authentication index.
+type SummaryStats struct {
 	Requests int64        `json:"requests"`
 	Success  int64        `json:"success"`
 	Failure  int64        `json:"failure"`
@@ -269,16 +269,6 @@ type summaryCredentialStats struct {
 	Failure  int64  `json:"failure"`
 	Provider string `json:"provider,omitempty"`
 	Source   string `json:"source,omitempty"`
-}
-
-// summaryAPIKeyStats is the per-API-key aggregation block.
-type summaryAPIKeyStats struct {
-	Requests int64        `json:"requests"`
-	Success  int64        `json:"success"`
-	Failure  int64        `json:"failure"`
-	Tokens   tokenStats   `json:"tokens"`
-	Cost     float64      `json:"cost"`
-	Latency  latencyStats `json:"latency"`
 }
 
 func recordedLatencyValue(latencyMs int64, recorded bool) *int64 {

@@ -8,6 +8,7 @@ import (
 	"math"
 	"net/http"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -28,6 +29,49 @@ func openTestStore(t *testing.T) *sqliteStore {
 	}
 	t.Cleanup(func() { _ = store.Close() })
 	return store
+}
+
+func persistTestUsageEvent(
+	t *testing.T, ctx context.Context, store *sqliteStore, detail *FlatDetail, priceFn PriceFunc,
+) {
+	t.Helper()
+	tx, err := store.db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatalf("begin: %v", err)
+	}
+	defer rollbackTestTx(t, tx)
+	if _, err := persistEvent(ctx, tx, store, detail, priceFn); err != nil {
+		t.Fatalf("persist: %v", err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("commit: %v", err)
+	}
+}
+
+func explainTestQuery(t *testing.T, store *sqliteStore, query string, args ...any) string {
+	t.Helper()
+	rows, err := store.db.Query("EXPLAIN QUERY PLAN "+query, args...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := rows.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+	var plan strings.Builder
+	for rows.Next() {
+		var id, parent, unused int
+		var detail string
+		if err := rows.Scan(&id, &parent, &unused, &detail); err != nil {
+			t.Fatal(err)
+		}
+		plan.WriteString(detail + "\n")
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	return plan.String()
 }
 
 // TestOpenStore_Idempotent verifies that opening an already-existing database
@@ -246,28 +290,26 @@ func TestResolveDimIDsRollbackDoesNotPopulateCache(t *testing.T) {
 	}
 }
 
-// TestPersistEvent_Idempotent verifies INSERT OR IGNORE on events.fingerprint
-// dedupes a second insert of the same logical event, and the hour_bucket is
-// only incremented on the first insert.
-func TestStoreMaxSizeBytesAppliesToEveryConnection(t *testing.T) {
-	store, err := openStore(filepath.Join(t.TempDir(), dbFileName))
-	if err != nil {
-		t.Fatalf("OpenStore: %v", err)
-	}
-	defer func() { _ = store.Close() }()
-
-	ctx := context.Background()
+func openCappedTestStore(t *testing.T, ctx context.Context) (*sqliteStore, int64, int64) {
+	t.Helper()
+	store := openTestStore(t)
 	var pageSize, pageCount int64
-	if err = store.db.QueryRowContext(ctx, "PRAGMA page_size").Scan(&pageSize); err != nil {
+	if err := store.db.QueryRowContext(ctx, "PRAGMA page_size").Scan(&pageSize); err != nil {
 		t.Fatalf("query page size: %v", err)
 	}
-	if err = store.db.QueryRowContext(ctx, "PRAGMA page_count").Scan(&pageCount); err != nil {
+	if err := store.db.QueryRowContext(ctx, "PRAGMA page_count").Scan(&pageCount); err != nil {
 		t.Fatalf("query page count: %v", err)
 	}
 	maxPages := pageCount + 10
-	if err = store.setMaxSizeBytes(ctx, maxPages*pageSize); err != nil {
+	if err := store.setMaxSizeBytes(ctx, maxPages*pageSize); err != nil {
 		t.Fatalf("SetMaxSizeBytes: %v", err)
 	}
+	return store, pageSize, maxPages
+}
+
+func TestStoreMaxSizeBytesAppliesToEveryConnection(t *testing.T) {
+	ctx := context.Background()
+	store, _, maxPages := openCappedTestStore(t, ctx)
 
 	connections := make([]*sql.Conn, 0, 2)
 	defer func() {
@@ -292,32 +334,16 @@ func TestStoreMaxSizeBytesAppliesToEveryConnection(t *testing.T) {
 }
 
 func TestStoreMaxSizeBytesBlocksTransactionGrowth(t *testing.T) {
-	store, err := openStore(filepath.Join(t.TempDir(), dbFileName))
-	if err != nil {
-		t.Fatalf("OpenStore: %v", err)
-	}
-	defer func() { _ = store.Close() }()
-
 	ctx := context.Background()
-	var pageSize, pageCount int64
-	if err = store.db.QueryRowContext(ctx, "PRAGMA page_size").Scan(&pageSize); err != nil {
-		t.Fatalf("query page size: %v", err)
-	}
-	if err = store.db.QueryRowContext(ctx, "PRAGMA page_count").Scan(&pageCount); err != nil {
-		t.Fatalf("query page count: %v", err)
-	}
-	maxPages := pageCount + 10
-	if err = store.setMaxSizeBytes(ctx, maxPages*pageSize); err != nil {
-		t.Fatalf("SetMaxSizeBytes: %v", err)
-	}
-	if _, err = store.db.ExecContext(ctx, "CREATE TABLE cap_test(data BLOB)"); err != nil {
+	store, pageSize, maxPages := openCappedTestStore(t, ctx)
+	if _, err := store.db.ExecContext(ctx, "CREATE TABLE cap_test(data BLOB)"); err != nil {
 		t.Fatalf("create cap test table: %v", err)
 	}
-	if _, err = store.db.ExecContext(ctx, "INSERT INTO cap_test(data) VALUES (zeroblob(?))", pageSize*32); err == nil {
+	if _, err := store.db.ExecContext(ctx, "INSERT INTO cap_test(data) VALUES (zeroblob(?))", pageSize*32); err == nil {
 		t.Fatal("oversized transaction succeeded despite max_page_count")
 	}
 	var finalPageCount int64
-	if err = store.db.QueryRowContext(ctx, "PRAGMA page_count").Scan(&finalPageCount); err != nil {
+	if err := store.db.QueryRowContext(ctx, "PRAGMA page_count").Scan(&finalPageCount); err != nil {
 		t.Fatalf("query final page count: %v", err)
 	}
 	if finalPageCount > maxPages {
@@ -325,6 +351,9 @@ func TestStoreMaxSizeBytesBlocksTransactionGrowth(t *testing.T) {
 	}
 }
 
+// TestPersistEvent_Idempotent verifies INSERT OR IGNORE on events.fingerprint
+// dedupes a second insert of the same logical event, and the hour_bucket is
+// only incremented on the first insert.
 func TestPersistEvent_Idempotent(t *testing.T) {
 	store := openTestStore(t)
 	ctx := context.Background()
@@ -527,13 +556,8 @@ func TestWriterFlushUsesOnePriceSnapshotPerBatch(t *testing.T) {
 		t.Fatalf("iterate event costs: %v", err)
 	}
 	want := []int64{1, 1, 2}
-	if len(costs) != len(want) {
+	if !slices.Equal(costs, want) {
 		t.Fatalf("event costs = %v, want %v", costs, want)
-	}
-	for index := range want {
-		if costs[index] != want[index] {
-			t.Fatalf("event costs = %v, want %v", costs, want)
-		}
 	}
 }
 
@@ -659,7 +683,8 @@ func TestWriterBatchDeadlineRecoversRecordsIndividually(t *testing.T) {
 	}
 }
 
-func TestWriterRetriesBatchAfterTransientFlushFailure(t *testing.T) {
+func openLockedWriterStore(t *testing.T, ctx context.Context) (*sqliteStore, *sql.Conn) {
+	t.Helper()
 	dbPath := filepath.Join(t.TempDir(), "events.db")
 	initial, err := openStore(dbPath)
 	if err != nil {
@@ -676,7 +701,11 @@ func TestWriterRetriesBatchAfterTransientFlushFailure(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open writer database: %v", err)
 	}
-	defer func() { _ = writerDB.Close() }()
+	t.Cleanup(func() {
+		if err := writerDB.Close(); err != nil {
+			t.Error(err)
+		}
+	})
 	writerDB.SetMaxOpenConns(1)
 	store := &sqliteStore{db: writerDB}
 	if err := store.prepareEventStatements(t.Context()); err != nil {
@@ -687,17 +716,30 @@ func TestWriterRetriesBatchAfterTransientFlushFailure(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open locker database: %v", err)
 	}
-	defer func() { _ = lockerDB.Close() }()
+	t.Cleanup(func() {
+		if err := lockerDB.Close(); err != nil {
+			t.Error(err)
+		}
+	})
 	lockerDB.SetMaxOpenConns(1)
-	ctx := context.Background()
 	locker, err := lockerDB.Conn(ctx)
 	if err != nil {
 		t.Fatalf("open locker connection: %v", err)
 	}
-	defer func() { _ = locker.Close() }()
+	t.Cleanup(func() {
+		if err := locker.Close(); err != nil {
+			t.Error(err)
+		}
+	})
 	if _, err := locker.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
 		t.Fatalf("begin immediate: %v", err)
 	}
+	return store, locker
+}
+
+func TestWriterRetriesBatchAfterTransientFlushFailure(t *testing.T) {
+	ctx := context.Background()
+	store, locker := openLockedWriterStore(t, ctx)
 	locked := true
 	defer func() {
 		if locked {
@@ -732,7 +774,7 @@ func TestWriterRetriesBatchAfterTransientFlushFailure(t *testing.T) {
 		t.Fatalf("Snapshot calls during transient retries = %d, want at least 2", got)
 	}
 	var count int64
-	if err := writerDB.QueryRowContext(ctx, "SELECT COUNT(*) FROM events").Scan(&count); err != nil {
+	if err := store.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM events").Scan(&count); err != nil {
 		t.Fatalf("count while locked: %v", err)
 	}
 	if count != 0 {
@@ -745,7 +787,7 @@ func TestWriterRetriesBatchAfterTransientFlushFailure(t *testing.T) {
 
 	deadline := time.Now().Add(3 * time.Second)
 	for {
-		if err := writerDB.QueryRowContext(ctx, "SELECT COUNT(*) FROM events").Scan(&count); err != nil {
+		if err := store.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM events").Scan(&count); err != nil {
 			t.Fatalf("count after unlock: %v", err)
 		}
 		if count == 1 {
@@ -762,7 +804,7 @@ func TestWriterRetriesBatchAfterTransientFlushFailure(t *testing.T) {
 	}
 
 	var requests int64
-	if err := writerDB.QueryRowContext(
+	if err := store.db.QueryRowContext(
 		ctx,
 		"SELECT COALESCE(SUM(requests), 0) FROM hour_bucket",
 	).Scan(&requests); err != nil {
@@ -773,9 +815,6 @@ func TestWriterRetriesBatchAfterTransientFlushFailure(t *testing.T) {
 	}
 }
 
-// TestQueryFiltered_ZeroMatchNoFallback verifies the critical post-incident
-// invariant: an active filter that matches zero dim ids returns an empty
-// result, NEVER falls back to all rows.
 func TestQueryLatencyStatsFromBuckets(t *testing.T) {
 	store := openTestStore(t)
 	ctx := context.Background()
@@ -841,6 +880,9 @@ func TestQueryLatencyStatsFromBuckets(t *testing.T) {
 	}
 }
 
+// TestQueryFiltered_ZeroMatchNoFallback verifies the critical post-incident
+// invariant: an active filter that matches zero dim ids returns an empty
+// result, NEVER falls back to all rows.
 func TestQueryFiltered_ZeroMatchNoFallback(t *testing.T) {
 	store := openTestStore(t)
 	ctx := context.Background()
@@ -852,16 +894,7 @@ func TestQueryFiltered_ZeroMatchNoFallback(t *testing.T) {
 		APIKey:    "real-key",
 		Tokens:    tokenStats{TotalTokens: 100},
 	}
-	tx, err := store.db.BeginTx(ctx, nil)
-	if err != nil {
-		t.Fatalf("begin: %v", err)
-	}
-	if _, err := persistEvent(ctx, tx, store, &d, nil); err != nil {
-		t.Fatalf("persist: %v", err)
-	}
-	if err := tx.Commit(); err != nil {
-		t.Fatalf("commit: %v", err)
-	}
+	persistTestUsageEvent(t, ctx, store, &d, nil)
 
 	from := time.Date(2026, 4, 1, 0, 0, 0, 0, time.UTC)
 	to := time.Date(2026, 4, 30, 0, 0, 0, 0, time.UTC)
@@ -995,21 +1028,7 @@ func TestPersistEvent_ResponseHeadersRoundTrip(t *testing.T) {
 	if got := events[0].LatencyMs; got != 1234 {
 		t.Fatalf("LatencyMs = %d, want 1234", got)
 	}
-	if got := events[0].ReasoningEffort; got != "medium" {
-		t.Fatalf("ReasoningEffort = %q, want medium", got)
-	}
-	if got := events[0].ServiceTier; got != "flex" {
-		t.Fatalf("ServiceTier = %q, want flex", got)
-	}
-	if got := events[0].RequestServiceTier; got != "flex" {
-		t.Fatalf("RequestServiceTier = %q, want flex", got)
-	}
-	if got := events[0].ResponseServiceTier; got != "default" {
-		t.Fatalf("ResponseServiceTier = %q, want default", got)
-	}
-	if got := events[0].ExecutorType; got != "OpenAICompatExecutor" {
-		t.Fatalf("ExecutorType = %q, want OpenAICompatExecutor", got)
-	}
+	assertTestRuntimeMetadata(t, &events[0])
 	if events[0].Thinking == nil || events[0].Thinking.Budget == nil || *events[0].Thinking.Budget != 8192 {
 		t.Fatalf("Thinking = %#v, want budget 8192", events[0].Thinking)
 	}
@@ -1200,44 +1219,8 @@ func TestWriterSubmitDuringStopDoesNotPanic(t *testing.T) {
 }
 
 func TestWriterShutdownWaitsForTransientSQLiteLock(t *testing.T) {
-	dbPath := filepath.Join(t.TempDir(), "events.db")
-	initial, err := openStore(dbPath)
-	if err != nil {
-		t.Fatalf("OpenStore: %v", err)
-	}
-	if err = initial.Close(); err != nil {
-		t.Fatalf("close initial store: %v", err)
-	}
-
-	writerDB, err := sql.Open(
-		"sqlite",
-		dbPath+"?_pragma=foreign_keys(1)&_pragma=busy_timeout(20)",
-	)
-	if err != nil {
-		t.Fatalf("open writer database: %v", err)
-	}
-	defer func() { _ = writerDB.Close() }()
-	writerDB.SetMaxOpenConns(1)
-	store := &sqliteStore{db: writerDB}
-	if err := store.prepareEventStatements(t.Context()); err != nil {
-		t.Fatalf("prepare event statements: %v", err)
-	}
-
-	lockerDB, err := sql.Open("sqlite", dbPath+"?_pragma=busy_timeout(20)")
-	if err != nil {
-		t.Fatalf("open locker database: %v", err)
-	}
-	defer func() { _ = lockerDB.Close() }()
-	lockerDB.SetMaxOpenConns(1)
 	ctx := context.Background()
-	locker, err := lockerDB.Conn(ctx)
-	if err != nil {
-		t.Fatalf("open locker connection: %v", err)
-	}
-	defer func() { _ = locker.Close() }()
-	if _, err = locker.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
-		t.Fatalf("begin immediate: %v", err)
-	}
+	store, locker := openLockedWriterStore(t, ctx)
 	locked := true
 	defer func() {
 		if locked {
@@ -1269,7 +1252,7 @@ func TestWriterShutdownWaitsForTransientSQLiteLock(t *testing.T) {
 	case <-time.After(3 * writerFlushInterval):
 	}
 
-	if _, err = locker.ExecContext(ctx, "COMMIT"); err != nil {
+	if _, err := locker.ExecContext(ctx, "COMMIT"); err != nil {
 		t.Fatalf("release writer lock: %v", err)
 	}
 	locked = false
@@ -1280,7 +1263,7 @@ func TestWriterShutdownWaitsForTransientSQLiteLock(t *testing.T) {
 	}
 
 	var events int
-	if err = writerDB.QueryRow("SELECT COUNT(*) FROM events").Scan(&events); err != nil {
+	if err := store.db.QueryRow("SELECT COUNT(*) FROM events").Scan(&events); err != nil {
 		t.Fatalf("count events: %v", err)
 	}
 	if events != 1 {

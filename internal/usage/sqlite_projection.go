@@ -179,16 +179,18 @@ func projectionWideBackfillSQL(table, scope string, grain int64) string {
 		) + ")," + strings.Join(metrics, ",") + " FROM (" + query + ")"
 }
 
-func ensureSummaryProjections(ctx context.Context, db *sql.DB) error {
-	if _, err := db.ExecContext(
-		ctx, "INSERT OR IGNORE INTO meta(key,value) VALUES(?, 'pending')", summaryProjectionMigrationKey,
-	); err != nil {
-		return err
+func summaryMigrationStatus(ctx context.Context, db *sql.DB, key string) (string, error) {
+	if _, err := db.ExecContext(ctx, "INSERT OR IGNORE INTO meta(key,value) VALUES(?, 'pending')", key); err != nil {
+		return "", err
 	}
 	var status string
-	if err := db.QueryRowContext(
-		ctx, "SELECT value FROM meta WHERE key=?", summaryProjectionMigrationKey,
-	).Scan(&status); err != nil {
+	err := db.QueryRowContext(ctx, "SELECT value FROM meta WHERE key=?", key).Scan(&status)
+	return status, err
+}
+
+func ensureSummaryProjections(ctx context.Context, db *sql.DB) error {
+	status, err := summaryMigrationStatus(ctx, db, summaryProjectionMigrationKey)
+	if err != nil {
 		return err
 	}
 	tx, err := db.BeginTx(ctx, nil)

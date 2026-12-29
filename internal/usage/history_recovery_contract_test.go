@@ -77,7 +77,7 @@ func TestLegacyMigrationRecoversHistoricalBucketsAfterReadFailure(t *testing.T) 
 		summary.Totals.Tokens.TotalTokens != 12 || math.Abs(summary.Totals.Cost-0.000018) > 1e-12 {
 		t.Fatalf("historical summary = %+v, error = %v", summary.Totals, err)
 	}
-	for dimension, series := range map[string][]timePoint{
+	for dimension, series := range map[string][]TimePoint{
 		"total":      summary.TimeSeries,
 		"model":      summary.TimeSeriesByModel["historical"],
 		"auth_index": summary.TimeSeriesByAuthIndex["auth-historical"],

@@ -415,8 +415,8 @@ func TestSummaryGrainsBackfillPreservesMetricsDimensionsAndBoundaries(t *testing
 		}
 		return result
 	}
-	var expected []QueryResult
-	for _, bounds := range ranges {
+	expected := make([]QueryResult, len(ranges))
+	for i, bounds := range ranges {
 		result := readSummary(bounds)
 		var requests, tokens, cost int64
 		if err := store.db.QueryRow(
@@ -429,7 +429,7 @@ func TestSummaryGrainsBackfillPreservesMetricsDimensionsAndBoundaries(t *testing
 			result.Totals.Cost != float64(cost)/costMicroPerUSD {
 			t.Fatalf("range=%v summary=%+v raw=%d/%d/%d", bounds, result.Totals, requests, tokens, cost)
 		}
-		expected = append(expected, result)
+		expected[i] = result
 	}
 	for _, event := range []string{"insert", "delete", "update"} {
 		if _, err := store.db.Exec("DROP TRIGGER summary_bucket_event_" + event); err != nil {
@@ -708,19 +708,7 @@ func TestSummaryGrainsFollowRepricingAndExactTrim(t *testing.T) {
 	); err != nil {
 		t.Fatal(err)
 	}
-	tx, err := store.db.BeginTx(ctx, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := tx.ExecContext(ctx, "UPDATE events SET cost_micro=7,cost_status='complete'"); err != nil {
-		t.Fatal(err)
-	}
-	if err := rebuildUsageBucketsTx(ctx, tx); err != nil {
-		t.Fatal(err)
-	}
-	if err := tx.Commit(); err != nil {
-		t.Fatal(err)
-	}
+	rebuildTestBucketsWithUpdatedCosts(t, ctx, store)
 	result, err := store.queryWithAuthIndexGranularity(
 		ctx, base.Add(14*time.Minute), base.Add(26*time.Minute), EventFilters{}, "hourly", "10m", true,
 	)
@@ -870,19 +858,21 @@ func BenchmarkSummaryUnfilteredLarge(b *testing.B) {
 					ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 					result, err := store.querySummary(ctx, from, to, EventFilters{}, "daily", false)
 					cancel()
-					if err != nil || result.Totals.Requests != rows*200 || len(result.ByModel) != 16 ||
+					if err != nil {
+						b.Fatalf("unfiltered %dd: %v", days, err)
+					}
+					if result.Totals.Requests != rows*200 || len(result.ByModel) != 16 ||
 						len(result.ByCredential) != 2048 ||
 						len(result.ByAPIKey) != 4 ||
 						len(result.TimeSeries) != days {
 						b.Fatalf(
-							"unfiltered %dd requests=%d models=%d credentials=%d keys=%d points=%d error=%v",
+							"unfiltered %dd requests=%d models=%d credentials=%d keys=%d points=%d",
 							days,
 							result.Totals.Requests,
 							len(result.ByModel),
 							len(result.ByCredential),
 							len(result.ByAPIKey),
 							len(result.TimeSeries),
-							err,
 						)
 					}
 				}

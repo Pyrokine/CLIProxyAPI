@@ -1195,25 +1195,9 @@ json_object('reasoning_effort','high','response_service_tier','default','payload
 		t.Fatalf("partial page copied raw metadata: %s", pageProjection)
 	}
 	args := append(append([]any{}, prepared.whereArgs...), 50, 0)
-	rows, err := store.db.Query("EXPLAIN QUERY PLAN "+prepared.pageSQL()+"SELECT ts_ns FROM event_page", args...)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var plan strings.Builder
-	for rows.Next() {
-		var id, parent, unused int
-		var detail string
-		if err := rows.Scan(&id, &parent, &unused, &detail); err != nil {
-			t.Fatal(err)
-		}
-		plan.WriteString(detail + "\n")
-	}
-	if err := rows.Err(); err != nil {
-		t.Fatal(err)
-	}
-	_ = rows.Close()
-	if !strings.Contains(plan.String(), "USING INDEX idx_events_ts_ns") {
-		t.Fatalf("partial page lost canonical time index:\n%s", plan.String())
+	plan := explainTestQuery(t, store, prepared.pageSQL()+"SELECT ts_ns FROM event_page", args...)
+	if !strings.Contains(plan, "USING INDEX idx_events_ts_ns") {
+		t.Fatalf("partial page lost canonical time index:\n%s", plan)
 	}
 	for _, compact := range []bool{false, true} {
 		query := store.queryEventDetails

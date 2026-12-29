@@ -890,7 +890,7 @@ func (s *sqliteStore) query(
 			return QueryResult{}, err
 		}
 		authIndexSeries := result.TimeSeriesByAuthIndex
-		result.TimeSeriesByAuthIndex = make(map[string][]timePoint)
+		result.TimeSeriesByAuthIndex = make(map[string][]TimePoint)
 		if err := padTimeSeries(&result, fromNs, toNs, stepNs); err != nil {
 			return QueryResult{}, err
 		}
@@ -1027,7 +1027,7 @@ func timeSeriesBucketCount(fromNs, toNs, stepNs int64) (int64, error) {
 }
 
 // padTimeSeries 把 from/to 内的所有桶补齐为零值;TimeSeries 与所有
-// TimeSeriesBy* map 都会被处理。零值桶用 timePoint{Time: bucket-start}
+// TimeSeriesBy* map 都会被处理。零值桶用 TimePoint{Time: bucket-start}
 // 填充,前端依据 Time 字段对齐 X 轴。
 func padTimeSeries(result *QueryResult, fromNs, toNs, stepNs int64) error {
 	if result == nil || fromNs > toNs {
@@ -1039,7 +1039,7 @@ func padTimeSeries(result *QueryResult, fromNs, toNs, stepNs int64) error {
 	}
 
 	result.TimeSeries = pad(result.TimeSeries)
-	for _, series := range []map[string][]timePoint{
+	for _, series := range []map[string][]TimePoint{
 		result.TimeSeriesByModel,
 		result.TimeSeriesByCredential,
 		result.TimeSeriesByAPIKey,
@@ -1052,7 +1052,7 @@ func padTimeSeries(result *QueryResult, fromNs, toNs, stepNs int64) error {
 	return nil
 }
 
-func padNamedTimeSeries(series map[string][]timePoint, fromNs, toNs, stepNs int64) error {
+func padNamedTimeSeries(series map[string][]TimePoint, fromNs, toNs, stepNs int64) error {
 	if fromNs > toNs {
 		return nil
 	}
@@ -1066,7 +1066,7 @@ func padNamedTimeSeries(series map[string][]timePoint, fromNs, toNs, stepNs int6
 	return nil
 }
 
-func timeSeriesPadder(fromNs, toNs, stepNs int64) (func([]timePoint) []timePoint, error) {
+func timeSeriesPadder(fromNs, toNs, stepNs int64) (func([]TimePoint) []TimePoint, error) {
 	if stepNs <= 0 {
 		return nil, errors.New("usage: time-series step must be positive")
 	}
@@ -1084,20 +1084,20 @@ func timeSeriesPadder(fromNs, toNs, stepNs int64) (func([]timePoint) []timePoint
 		return nil, err
 	}
 
-	return func(series []timePoint) []timePoint {
-		existing := make(map[int64]timePoint, len(series))
+	return func(series []TimePoint) []TimePoint {
+		existing := make(map[int64]TimePoint, len(series))
 		for _, point := range series {
 			timestamp, parseErr := time.Parse(time.RFC3339, point.Time)
 			if parseErr == nil {
 				existing[timestamp.UTC().UnixNano()] = point
 			}
 		}
-		out := make([]timePoint, 0, bucketCount)
+		out := make([]TimePoint, 0, bucketCount)
 		for timestamp := fromNs; ; timestamp += stepNs {
 			if point, ok := existing[timestamp]; ok {
 				out = append(out, point)
 			} else {
-				out = append(out, timePoint{Time: time.Unix(0, timestamp).UTC().Format(time.RFC3339)})
+				out = append(out, TimePoint{Time: time.Unix(0, timestamp).UTC().Format(time.RFC3339)})
 			}
 			if timestamp >= toNs || timestamp > math.MaxInt64-stepNs {
 				break
@@ -1112,14 +1112,14 @@ func timeSeriesPadder(fromNs, toNs, stepNs int64) (func([]timePoint) []timePoint
 // confuse the frontend's `Object.keys(...)` checks.
 func emptyQueryResult() QueryResult {
 	return QueryResult{
-		ByModel:                make(map[string]*summaryModelStats),
+		ByModel:                make(map[string]*SummaryStats),
 		ByCredential:           make(map[string]*summaryCredentialStats),
-		ByAPIKey:               make(map[string]*summaryAPIKeyStats),
-		ByAuthIndex:            make(map[string]*summaryAPIKeyStats),
-		TimeSeriesByModel:      make(map[string][]timePoint),
-		TimeSeriesByCredential: make(map[string][]timePoint),
-		TimeSeriesByAPIKey:     make(map[string][]timePoint),
-		TimeSeriesByAuthIndex:  make(map[string][]timePoint),
+		ByAPIKey:               make(map[string]*SummaryStats),
+		ByAuthIndex:            make(map[string]*SummaryStats),
+		TimeSeriesByModel:      make(map[string][]TimePoint),
+		TimeSeriesByCredential: make(map[string][]TimePoint),
+		TimeSeriesByAPIKey:     make(map[string][]TimePoint),
+		TimeSeriesByAuthIndex:  make(map[string][]TimePoint),
 	}
 }
 
@@ -1227,7 +1227,7 @@ func (s *sqliteStore) queryByModel(
 
 	for rows.Next() {
 		var name string
-		var ms summaryModelStats
+		var ms SummaryStats
 		var costMicro int64
 		if err := rows.Scan(
 			&name,
@@ -1342,7 +1342,7 @@ func (s *sqliteStore) queryByAPIKey(
 
 	for rows.Next() {
 		var name string
-		var aks summaryAPIKeyStats
+		var aks SummaryStats
 		var costMicro int64
 		if err := rows.Scan(
 			&name,
@@ -1391,7 +1391,7 @@ func (s *sqliteStore) queryByAuthIndex(
 
 	for rows.Next() {
 		var name string
-		var stats summaryAPIKeyStats
+		var stats SummaryStats
 		var costMicro int64
 		if err = rows.Scan(
 			&name,
@@ -1447,7 +1447,7 @@ func (s *sqliteStore) queryTimeSeries(
 
 	for rows.Next() {
 		var ts int64
-		var tp timePoint
+		var tp TimePoint
 		var costMicro int64
 		if err := rows.Scan(
 			&ts,
@@ -1498,7 +1498,7 @@ func (s *sqliteStore) queryTimeSeriesByModel(
 	for rows.Next() {
 		var name string
 		var ts int64
-		var tp timePoint
+		var tp TimePoint
 		var costMicro int64
 		if err := rows.Scan(
 			&name, &ts,
@@ -1561,7 +1561,7 @@ func (s *sqliteStore) queryTimeSeriesByCredential(
 	for rows.Next() {
 		var credName, providerName string
 		var ts int64
-		var tp timePoint
+		var tp TimePoint
 		var costMicro int64
 		if err := rows.Scan(
 			&credName, &providerName, &ts,
@@ -1619,7 +1619,7 @@ func (s *sqliteStore) queryTimeSeriesByAPIKey(
 	for rows.Next() {
 		var name string
 		var ts int64
-		var tp timePoint
+		var tp TimePoint
 		var costMicro int64
 		if err := rows.Scan(
 			&name, &ts,
@@ -1672,7 +1672,7 @@ func (s *sqliteStore) queryTimeSeriesByAuthIndex(
 	for rows.Next() {
 		var name string
 		var ts int64
-		var point timePoint
+		var point TimePoint
 		var costMicro int64
 		if err = rows.Scan(
 			&name, &ts,

@@ -816,36 +816,36 @@ func (s *RequestStatistics) snapshotLockedContext(
 		}
 	}
 
-	result.RequestsByDay = make(map[string]int64, len(s.requestsByDay))
-	for day, requests := range s.requestsByDay {
-		if err := ctx.Err(); err != nil {
-			return StatisticsSnapshot{}, err
-		}
-		result.RequestsByDay[day] = requests
+	var err error
+	result.RequestsByDay, result.RequestsByHour, err = snapshotCounts(ctx, s.requestsByDay, s.requestsByHour)
+	if err != nil {
+		return StatisticsSnapshot{}, err
 	}
-	result.RequestsByHour = make(map[string]int64, len(s.requestsByHour))
-	for hour, requests := range s.requestsByHour {
-		if err := ctx.Err(); err != nil {
-			return StatisticsSnapshot{}, err
-		}
-		result.RequestsByHour[formatHour(hour)] = requests
+	result.TokensByDay, result.TokensByHour, err = snapshotCounts(ctx, s.tokensByDay, s.tokensByHour)
+	if err != nil {
+		return StatisticsSnapshot{}, err
 	}
-	result.TokensByDay = make(map[string]int64, len(s.tokensByDay))
-	for day, tokens := range s.tokensByDay {
-		if err := ctx.Err(); err != nil {
-			return StatisticsSnapshot{}, err
-		}
-		result.TokensByDay[day] = tokens
-	}
-	result.TokensByHour = make(map[string]int64, len(s.tokensByHour))
-	for hour, tokens := range s.tokensByHour {
-		if err := ctx.Err(); err != nil {
-			return StatisticsSnapshot{}, err
-		}
-		result.TokensByHour[formatHour(hour)] = tokens
-	}
-
 	return result, nil
+}
+
+func snapshotCounts(
+	ctx context.Context, days map[string]int64, hours map[int]int64,
+) (map[string]int64, map[string]int64, error) {
+	byDay := make(map[string]int64, len(days))
+	for day, count := range days {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, err
+		}
+		byDay[day] = count
+	}
+	byHour := make(map[string]int64, len(hours))
+	for hour, count := range hours {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, err
+		}
+		byHour[formatHour(hour)] = count
+	}
+	return byDay, byHour, nil
 }
 
 type mergeResult struct {

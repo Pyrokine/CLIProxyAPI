@@ -251,15 +251,8 @@ func summaryDeleteSQL() string {
 	return body.String()
 }
 func ensureSummaryGrains(ctx context.Context, db *sql.DB) error {
-	if _, err := db.ExecContext(
-		ctx, "INSERT OR IGNORE INTO meta(key,value) VALUES(?, 'pending')", summaryGrainsMigrationKey,
-	); err != nil {
-		return err
-	}
-	var status string
-	if err := db.QueryRowContext(
-		ctx, "SELECT value FROM meta WHERE key=?", summaryGrainsMigrationKey,
-	).Scan(&status); err != nil {
+	status, err := summaryMigrationStatus(ctx, db, summaryGrainsMigrationKey)
+	if err != nil {
 		return err
 	}
 	tx, err := db.BeginTx(ctx, nil)

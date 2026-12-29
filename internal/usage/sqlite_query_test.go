@@ -811,15 +811,15 @@ func TestPadTimeSeriesFloorsNegativeUnixTimestamps(t *testing.T) {
 	from := time.Date(1969, 12, 31, 23, 30, 0, 0, time.UTC)
 	to := time.Date(1970, 1, 1, 1, 30, 0, 0, time.UTC)
 	result := QueryResult{
-		TimeSeries: []timePoint{
+		TimeSeries: []TimePoint{
 			{
 				Time:     "1969-12-31T23:00:00Z",
 				Requests: 1,
 			},
 		},
-		TimeSeriesByModel:      map[string][]timePoint{},
-		TimeSeriesByCredential: map[string][]timePoint{},
-		TimeSeriesByAPIKey:     map[string][]timePoint{},
+		TimeSeriesByModel:      map[string][]TimePoint{},
+		TimeSeriesByCredential: map[string][]TimePoint{},
+		TimeSeriesByAPIKey:     map[string][]TimePoint{},
 	}
 	if err := padTimeSeries(&result, from.UnixNano(), to.UnixNano(), nsPerHour); err != nil {
 		t.Fatalf("padTimeSeries: %v", err)
@@ -1588,30 +1588,21 @@ func TestRollupDayRangeStopsBeforeTimestampWraparound(t *testing.T) {
 	}
 }
 
+func persistRollupTestEvent(t *testing.T, ctx context.Context, store *sqliteStore, timestamp time.Time) {
+	t.Helper()
+	detail := FlatDetail{
+		Timestamp: timestamp,
+		Model:     "m",
+		APIKey:    "k",
+		Tokens:    tokenStats{TotalTokens: 1},
+	}
+	persistTestUsageEvent(t, ctx, store, &detail, nil)
+}
+
 func TestRollupDirtyDaysRebuildsLateEventDay(t *testing.T) {
 	store := openTestStore(t)
 	ctx := context.Background()
 	dayStart := time.Date(2026, 1, 15, 0, 0, 0, 0, time.UTC)
-	persist := func(timestamp time.Time) {
-		t.Helper()
-		detail := FlatDetail{
-			Timestamp: timestamp,
-			Model:     "m",
-			APIKey:    "k",
-			Tokens:    tokenStats{TotalTokens: 1},
-		}
-		tx, err := store.db.BeginTx(ctx, nil)
-		if err != nil {
-			t.Fatalf("begin: %v", err)
-		}
-		if _, err := persistEvent(ctx, tx, store, &detail, nil); err != nil {
-			_ = tx.Rollback()
-			t.Fatalf("persist: %v", err)
-		}
-		if err := tx.Commit(); err != nil {
-			t.Fatalf("commit: %v", err)
-		}
-	}
 	readRequests := func() int64 {
 		t.Helper()
 		var requests int64
@@ -1637,7 +1628,7 @@ func TestRollupDirtyDaysRebuildsLateEventDay(t *testing.T) {
 		return count
 	}
 
-	persist(dayStart.Add(10 * time.Hour))
+	persistRollupTestEvent(t, ctx, store, dayStart.Add(10*time.Hour))
 	if err := store.rollupDay(ctx, dayStart.UnixNano()); err != nil {
 		t.Fatalf("initial RollupDay: %v", err)
 	}
@@ -1648,7 +1639,7 @@ func TestRollupDirtyDaysRebuildsLateEventDay(t *testing.T) {
 		t.Fatalf("dirty markers after rollup = %d, want 0", dirty)
 	}
 
-	persist(dayStart.Add(11 * time.Hour))
+	persistRollupTestEvent(t, ctx, store, dayStart.Add(11*time.Hour))
 	if requests := readRequests(); requests != 1 {
 		t.Fatalf("requests before dirty rollup = %d, want stale value 1", requests)
 	}
@@ -1674,32 +1665,12 @@ func TestDirtyDaySurvivesStoreRestart(t *testing.T) {
 	}
 	ctx := context.Background()
 	dayStart := time.Date(2026, 1, 15, 0, 0, 0, 0, time.UTC)
-	persist := func(timestamp time.Time) {
-		t.Helper()
-		detail := FlatDetail{
-			Timestamp: timestamp,
-			Model:     "m",
-			APIKey:    "k",
-			Tokens:    tokenStats{TotalTokens: 1},
-		}
-		tx, err := store.db.BeginTx(ctx, nil)
-		if err != nil {
-			t.Fatalf("begin: %v", err)
-		}
-		if _, err := persistEvent(ctx, tx, store, &detail, nil); err != nil {
-			_ = tx.Rollback()
-			t.Fatalf("persist: %v", err)
-		}
-		if err := tx.Commit(); err != nil {
-			t.Fatalf("commit: %v", err)
-		}
-	}
 
-	persist(dayStart.Add(10 * time.Hour))
+	persistRollupTestEvent(t, ctx, store, dayStart.Add(10*time.Hour))
 	if err := store.rollupDay(ctx, dayStart.UnixNano()); err != nil {
 		t.Fatalf("initial RollupDay: %v", err)
 	}
-	persist(dayStart.Add(11 * time.Hour))
+	persistRollupTestEvent(t, ctx, store, dayStart.Add(11*time.Hour))
 	if err := store.Close(); err != nil {
 		t.Fatalf("close before restart: %v", err)
 	}
@@ -1827,16 +1798,7 @@ func TestQueryTimeSeriesByCredential_PopulatesCost(t *testing.T) {
 		Source:    "cred-a",
 		Tokens:    tokenStats{InputTokens: 1000, OutputTokens: 2000, TotalTokens: 3000},
 	}
-	tx, err := store.db.BeginTx(ctx, nil)
-	if err != nil {
-		t.Fatalf("begin: %v", err)
-	}
-	if _, err := persistEvent(ctx, tx, store, &d, priceFn); err != nil {
-		t.Fatalf("persist: %v", err)
-	}
-	if err := tx.Commit(); err != nil {
-		t.Fatalf("commit: %v", err)
-	}
+	persistTestUsageEvent(t, ctx, store, &d, priceFn)
 
 	from := time.Date(2026, 4, 1, 0, 0, 0, 0, time.UTC)
 	to := time.Date(2026, 4, 30, 0, 0, 0, 0, time.UTC)

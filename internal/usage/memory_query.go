@@ -203,7 +203,7 @@ func (s *RequestStatistics) QueryEventsContext(
 	return details[start:min(start+pageSize, total)], total, nil
 }
 
-func addSummaryDetail(stats *summaryAPIKeyStats, detail FlatDetail) error {
+func addSummaryDetail(stats *SummaryStats, detail FlatDetail) error {
 	stats.Requests++
 	if detail.Failed {
 		stats.Failure++
@@ -280,13 +280,12 @@ func (s *RequestStatistics) QuerySummary(
 	if err != nil {
 		return result, err
 	}
-	models := make(map[string]*summaryAPIKeyStats)
-	var totals summaryAPIKeyStats
+	var totals SummaryStats
 	type seriesKey struct {
 		dimension, name string
 		bucket          int64
 	}
-	series := make(map[seriesKey]*summaryAPIKeyStats)
+	series := make(map[seriesKey]*SummaryStats)
 	for _, detail := range details {
 		credential := detail.Source
 		if credential == "" {
@@ -297,13 +296,13 @@ func (s *RequestStatistics) QuerySummary(
 		if apiKey == "" {
 			apiKey = noneSentinel
 		}
-		if models[detail.Model] == nil {
-			models[detail.Model] = &summaryAPIKeyStats{}
+		if result.ByModel[detail.Model] == nil {
+			result.ByModel[detail.Model] = &SummaryStats{}
 		}
 		if result.ByAPIKey[apiKey] == nil {
-			result.ByAPIKey[apiKey] = &summaryAPIKeyStats{}
+			result.ByAPIKey[apiKey] = &SummaryStats{}
 		}
-		for _, stats := range []*summaryAPIKeyStats{&totals, models[detail.Model], result.ByAPIKey[apiKey]} {
+		for _, stats := range []*SummaryStats{&totals, result.ByModel[detail.Model], result.ByAPIKey[apiKey]} {
 			if err := addSummaryDetail(stats, detail); err != nil {
 				return result, err
 			}
@@ -333,7 +332,7 @@ func (s *RequestStatistics) QuerySummary(
 		}
 		if includeAuthIndex && detail.AuthIndex != "" {
 			if result.ByAuthIndex[detail.AuthIndex] == nil {
-				result.ByAuthIndex[detail.AuthIndex] = &summaryAPIKeyStats{}
+				result.ByAuthIndex[detail.AuthIndex] = &SummaryStats{}
 			}
 			if err := addSummaryDetail(result.ByAuthIndex[detail.AuthIndex], detail); err != nil {
 				return result, err
@@ -346,7 +345,7 @@ func (s *RequestStatistics) QuerySummary(
 		}
 		for _, key := range keys {
 			if series[key] == nil {
-				series[key] = &summaryAPIKeyStats{}
+				series[key] = &SummaryStats{}
 			}
 			if err := addSummaryDetail(series[key], detail); err != nil {
 				return result, err
@@ -361,15 +360,11 @@ func (s *RequestStatistics) QuerySummary(
 			},
 		},
 	}
-	for model, stats := range models {
-		value := summaryModelStats(*stats)
-		result.ByModel[model] = &value
-	}
 	if summaryDimensionCount(&result) > maxSummaryDimensionCount {
 		return result, ErrSummaryQueryTooLarge
 	}
 	for key, stats := range series {
-		point := timePoint{
+		point := TimePoint{
 			Time: time.Unix(0, key.bucket).UTC().Format(time.RFC3339), Requests: stats.Requests, Success: stats.Success,
 			Failure: stats.Failure, Tokens: stats.Tokens,
 		}
@@ -393,7 +388,7 @@ func (s *RequestStatistics) QuerySummary(
 			return result, err
 		}
 		authSeries := result.TimeSeriesByAuthIndex
-		result.TimeSeriesByAuthIndex = make(map[string][]timePoint)
+		result.TimeSeriesByAuthIndex = make(map[string][]TimePoint)
 		if err := padTimeSeries(&result, from.UnixNano(), to.UnixNano(), step); err != nil {
 			return result, err
 		}

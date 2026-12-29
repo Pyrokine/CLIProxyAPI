@@ -440,6 +440,25 @@ func TestCSVParserPreservesRuntimeMetadata(t *testing.T) {
 	}
 }
 
+func assertTestRuntimeMetadata(t *testing.T, detail *FlatDetail) {
+	t.Helper()
+	if got := detail.ReasoningEffort; got != "medium" {
+		t.Fatalf("ReasoningEffort = %q, want medium", got)
+	}
+	if got := detail.ServiceTier; got != "flex" {
+		t.Fatalf("ServiceTier = %q, want flex", got)
+	}
+	if got := detail.RequestServiceTier; got != "flex" {
+		t.Fatalf("RequestServiceTier = %q, want flex", got)
+	}
+	if got := detail.ResponseServiceTier; got != "default" {
+		t.Fatalf("ResponseServiceTier = %q, want default", got)
+	}
+	if got := detail.ExecutorType; got != "OpenAICompatExecutor" {
+		t.Fatalf("ExecutorType = %q, want OpenAICompatExecutor", got)
+	}
+}
+
 func TestFlattenSnapshotPreservesRuntimeMetadata(t *testing.T) {
 	ts, _ := time.Parse(time.RFC3339, "2026-04-27T10:00:00Z")
 	snap := StatisticsSnapshot{
@@ -468,21 +487,7 @@ func TestFlattenSnapshotPreservesRuntimeMetadata(t *testing.T) {
 	if len(flat) != 1 {
 		t.Fatalf("flattenSnapshot len=%d, want 1", len(flat))
 	}
-	if got := flat[0].ReasoningEffort; got != "medium" {
-		t.Fatalf("ReasoningEffort = %q, want medium", got)
-	}
-	if got := flat[0].ServiceTier; got != "flex" {
-		t.Fatalf("ServiceTier = %q, want flex", got)
-	}
-	if got := flat[0].RequestServiceTier; got != "flex" {
-		t.Fatalf("RequestServiceTier = %q, want flex", got)
-	}
-	if got := flat[0].ResponseServiceTier; got != "default" {
-		t.Fatalf("ResponseServiceTier = %q, want default", got)
-	}
-	if got := flat[0].ExecutorType; got != "OpenAICompatExecutor" {
-		t.Fatalf("ExecutorType = %q, want OpenAICompatExecutor", got)
-	}
+	assertTestRuntimeMetadata(t, &flat[0])
 }
 
 func TestMergeSnapshotHookPreservesServiceTiers(t *testing.T) {

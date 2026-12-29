@@ -49,17 +49,7 @@ func TestRequestObservationsCacheWritePersistence(t *testing.T) {
 				InputTokens: 10, CacheWriteTokens: quantity, CachedTokens: quantity, TotalTokens: 10,
 			},
 		}
-		tx, err := store.db.BeginTx(ctx, nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if _, err := persistEvent(ctx, tx, store, &detail, nil); err != nil {
-			_ = tx.Rollback()
-			t.Fatal(err)
-		}
-		if err := tx.Commit(); err != nil {
-			t.Fatal(err)
-		}
+		persistTestUsageEvent(t, ctx, store, &detail, nil)
 		if index == 3 {
 			if _, err := store.db.ExecContext(
 				ctx, `UPDATE events SET metadata=json_remove(metadata,'$.cache_write_reported') WHERE ts_ns=?`,
@@ -206,17 +196,7 @@ func TestRequestObservationsPersistCompactAndExport(t *testing.T) {
 		RequestSpeed: "fast", ResponseSpeed: "standard", RequestID: "synthetic-request", Completed: true,
 		Tokens: tokenStats{InputTokens: 1, OutputTokens: 2, TotalTokens: 3},
 	}
-	tx, err := store.db.BeginTx(ctx, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := persistEvent(ctx, tx, store, &detail, nil); err != nil {
-		_ = tx.Rollback()
-		t.Fatal(err)
-	}
-	if err := tx.Commit(); err != nil {
-		t.Fatal(err)
-	}
+	persistTestUsageEvent(t, ctx, store, &detail, nil)
 	full, _, err := store.queryEventDetails(
 		ctx, base.Add(-time.Minute), base.Add(time.Minute), EventFilters{}, 1, 50, "timestamp", false,
 	)

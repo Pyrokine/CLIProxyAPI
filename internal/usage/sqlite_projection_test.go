@@ -9,29 +9,35 @@ import (
 	"time"
 )
 
+func rebuildTestBucketsWithUpdatedCosts(t *testing.T, ctx context.Context, store *sqliteStore) {
+	t.Helper()
+	tx, err := store.db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rollbackTestTx(t, tx)
+	if _, err := tx.ExecContext(ctx, "UPDATE events SET cost_micro=7,cost_status='complete'"); err != nil {
+		t.Fatal(err)
+	}
+	if err := rebuildUsageBucketsTx(ctx, tx); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestSummaryProjectionsPreserveDirtyWindowsRepricingAndTrimming(t *testing.T) {
 	store := openTestStore(t)
 	ctx := context.Background()
 	base := time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC)
 	persist := func(day int, model, provider string, tokens int64) {
 		t.Helper()
-		tx, err := store.db.BeginTx(ctx, nil)
-		if err != nil {
-			t.Fatal(err)
-		}
 		detail := FlatDetail{
 			Timestamp: base.Add(time.Duration(day)*24*time.Hour + 10*time.Hour), Model: model, Source: "shared",
 			Provider: provider, APIKey: "key", Tokens: tokenStats{TotalTokens: tokens},
 		}
-		if _, err := persistEvent(ctx, tx, store, &detail, nil); err != nil {
-			if errRollback := tx.Rollback(); errRollback != nil {
-				t.Errorf("rollback failed event: %v", errRollback)
-			}
-			t.Fatal(err)
-		}
-		if err := tx.Commit(); err != nil {
-			t.Fatal(err)
-		}
+		persistTestUsageEvent(t, ctx, store, &detail, nil)
 	}
 	persist(0, "a", "claude", 5)
 	persist(35, "a", "claude", 9)
@@ -70,19 +76,7 @@ func TestSummaryProjectionsPreserveDirtyWindowsRepricingAndTrimming(t *testing.T
 		t.Fatal(err)
 	}
 	compare(4, 19)
-	tx, err := store.db.BeginTx(ctx, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := tx.ExecContext(ctx, "UPDATE events SET cost_micro=7,cost_status='complete'"); err != nil {
-		t.Fatal(err)
-	}
-	if err := rebuildUsageBucketsTx(ctx, tx); err != nil {
-		t.Fatal(err)
-	}
-	if err := tx.Commit(); err != nil {
-		t.Fatal(err)
-	}
+	rebuildTestBucketsWithUpdatedCosts(t, ctx, store)
 	compare(4, 19)
 	result, err := store.querySummary(
 		ctx, base, base.Add(60*24*time.Hour-time.Nanosecond), EventFilters{}, "daily", false,

@@ -14,6 +14,22 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
+func requestUsageSummary(t *testing.T, handler *Handler, path string) summaryResponse {
+	t.Helper()
+	recorder := httptest.NewRecorder()
+	ctx, _ := gin.CreateTestContext(recorder)
+	ctx.Request = httptest.NewRequest(http.MethodGet, path, nil)
+	handler.GetUsageSummary(ctx)
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("GetUsageSummary status = %d, want %d: %s", recorder.Code, http.StatusOK, recorder.Body.String())
+	}
+	var response summaryResponse
+	if err := json.Unmarshal(recorder.Body.Bytes(), &response); err != nil {
+		t.Fatalf("decode GetUsageSummary response: %v", err)
+	}
+	return response
+}
+
 func TestGetUsageSummaryIncludesAuthIndexGroupsOnDemand(t *testing.T) {
 	persister := usage.NewPersister(t.TempDir(), config.UsageRetention{Days: -1})
 	persister.Start(context.Background())
@@ -69,26 +85,11 @@ func TestGetUsageSummaryIncludesAuthIndexGroupsOnDemand(t *testing.T) {
 		from.Format(time.RFC3339),
 		from.Add(2*time.Hour+59*time.Minute).Format(time.RFC3339),
 	)
-	requestSummary := func(path string) summaryResponse {
-		t.Helper()
-		recorder := httptest.NewRecorder()
-		ctx, _ := gin.CreateTestContext(recorder)
-		ctx.Request = httptest.NewRequest(http.MethodGet, path, nil)
-		handler.GetUsageSummary(ctx)
-		if recorder.Code != http.StatusOK {
-			t.Fatalf("GetUsageSummary status = %d, want %d: %s", recorder.Code, http.StatusOK, recorder.Body.String())
-		}
-		var response summaryResponse
-		if err := json.Unmarshal(recorder.Body.Bytes(), &response); err != nil {
-			t.Fatalf("decode GetUsageSummary response: %v", err)
-		}
-		return response
-	}
 
 	var regular summaryResponse
 	deadline := time.Now().Add(5 * time.Second)
 	for {
-		regular = requestSummary(basePath)
+		regular = requestUsageSummary(t, handler, basePath)
 		if regular.Totals.Requests == int64(len(events)) {
 			break
 		}
@@ -101,7 +102,7 @@ func TestGetUsageSummaryIncludesAuthIndexGroupsOnDemand(t *testing.T) {
 		t.Fatalf("regular summary returned auth-index groups: %+v", regular.ByAuthIndex)
 	}
 
-	grouped := requestSummary(basePath + "&auth_index_groups=true")
+	grouped := requestUsageSummary(t, handler, basePath+"&auth_index_groups=true")
 	statsA := grouped.ByAuthIndex["auth-a"]
 	if statsA == nil || statsA.Requests != 2 || statsA.Success != 1 || statsA.Failure != 1 {
 		t.Fatalf("auth-a aggregate = %+v", statsA)
@@ -118,7 +119,7 @@ func TestGetUsageSummaryIncludesAuthIndexGroupsOnDemand(t *testing.T) {
 		t.Fatalf("auth-a time series = %+v", seriesA)
 	}
 
-	withoutStandardGroups := requestSummary(basePath + "&groups=none&auth_index_groups=true")
+	withoutStandardGroups := requestUsageSummary(t, handler, basePath+"&groups=none&auth_index_groups=true")
 	if withoutStandardGroups.ByAuthIndex["auth-a"] == nil || withoutStandardGroups.ByAuthIndex["auth-b"] == nil {
 		t.Fatalf("groups=none removed requested auth-index aggregates: %+v", withoutStandardGroups.ByAuthIndex)
 	}
@@ -140,7 +141,7 @@ func TestGetUsageSummaryIncludesAuthIndexGroupsOnDemand(t *testing.T) {
 		from.Format(time.RFC3339),
 		from.Add(3*time.Hour+59*time.Minute).Format(time.RFC3339),
 	)
-	tenMinute := requestSummary(tenMinutePath)
+	tenMinute := requestUsageSummary(t, handler, tenMinutePath)
 	seriesA = tenMinute.TimeSeriesByAuthIndex["auth-a"]
 	if len(seriesA) != 24 {
 		t.Fatalf("10-minute auth-a point count = %d, want 24: %+v", len(seriesA), seriesA)

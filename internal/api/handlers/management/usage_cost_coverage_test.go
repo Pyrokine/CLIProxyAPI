@@ -2,10 +2,7 @@ package management
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
-	"net/http"
-	"net/http/httptest"
 	"path/filepath"
 	"testing"
 	"time"
@@ -14,7 +11,6 @@ import (
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/modelcatalog"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/usage"
 	coreusage "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/usage"
-	"github.com/gin-gonic/gin"
 )
 
 func TestGetUsageSummaryReturnsCostCoverage(t *testing.T) {
@@ -89,26 +85,11 @@ func TestGetUsageSummaryReturnsCostCoverage(t *testing.T) {
 		from.Format(time.RFC3339),
 		from.Add(time.Hour).Format(time.RFC3339),
 	)
-	requestSummary := func(summaryPath string) summaryResponse {
-		t.Helper()
-		recorder := httptest.NewRecorder()
-		ctx, _ := gin.CreateTestContext(recorder)
-		ctx.Request = httptest.NewRequest(http.MethodGet, summaryPath, nil)
-		handler.GetUsageSummary(ctx)
-		if recorder.Code != http.StatusOK {
-			t.Fatalf("GetUsageSummary status = %d, want %d: %s", recorder.Code, http.StatusOK, recorder.Body.String())
-		}
-		var response summaryResponse
-		if err := json.Unmarshal(recorder.Body.Bytes(), &response); err != nil {
-			t.Fatalf("decode GetUsageSummary response: %v", err)
-		}
-		return response
-	}
 
 	var response summaryResponse
 	deadline := time.Now().Add(5 * time.Second)
 	for {
-		response = requestSummary(path)
+		response = requestUsageSummary(t, handler, path)
 		if response.Totals.Requests == int64(len(events)) {
 			break
 		}
@@ -128,7 +109,7 @@ func TestGetUsageSummaryReturnsCostCoverage(t *testing.T) {
 		t.Fatalf("GetUsageSummary cost = %v, want 0.05", response.Totals.Cost)
 	}
 
-	unpricedResponse := requestSummary(path + "&model=unpriced-model")
+	unpricedResponse := requestUsageSummary(t, handler, path+"&model=unpriced-model")
 	if len(unpricedResponse.TimeSeries) == 0 {
 		t.Fatal("GetUsageSummary unpriced time series is empty")
 	}

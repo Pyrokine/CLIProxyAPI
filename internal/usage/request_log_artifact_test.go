@@ -375,29 +375,13 @@ func TestHasEventRequestIDUsesLayoutRequestIDIndexes(t *testing.T) {
 			t.Fatal(err)
 		}
 		query := "SELECT EXISTS(SELECT 1 FROM " + source + " AS events WHERE events.request_id = ? LIMIT 1)"
-		rows, err := store.db.Query("EXPLAIN QUERY PLAN "+query, "unknown-id")
-		if err != nil {
-			t.Fatal(err)
-		}
-		var plan strings.Builder
-		for rows.Next() {
-			var id, parent, unused int
-			var detail string
-			if err := rows.Scan(&id, &parent, &unused, &detail); err != nil {
-				t.Fatal(err)
-			}
-			plan.WriteString(detail + "\n")
-		}
-		if err := rows.Err(); err != nil {
-			t.Fatal(err)
-		}
-		_ = rows.Close()
-		if !strings.Contains(plan.String(), "COVERING INDEX "+want) || strings.Contains(plan.String(), "SCAN events") {
-			t.Fatalf("pending=%t expected request ID index %s:\n%s", pending, want, plan.String())
+		plan := explainTestQuery(t, store, query, "unknown-id")
+		if !strings.Contains(plan, "COVERING INDEX "+want) || strings.Contains(plan, "SCAN events") {
+			t.Fatalf("pending=%t expected request ID index %s:\n%s", pending, want, plan)
 		}
 		if exists, err := store.hasEventRequestID(t.Context(), "unknown-id"); err != nil || exists {
 			t.Fatalf("pending=%t unknown request ID exists=%t error=%v", pending, exists, err)
 		}
-		t.Logf("pending=%t %s", pending, strings.TrimSpace(plan.String()))
+		t.Logf("pending=%t %s", pending, strings.TrimSpace(plan))
 	}
 }
