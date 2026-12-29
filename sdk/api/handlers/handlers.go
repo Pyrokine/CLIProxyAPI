@@ -1157,26 +1157,113 @@ func (h *BaseAPIHandler) FilterModelsForCurrentAPIKey(
 	c *gin.Context,
 	models []map[string]any,
 ) []map[string]any {
-	if h == nil || h.ConfigSnapshot() == nil || len(models) == 0 {
+	if h == nil || len(models) == 0 {
 		return models
 	}
-	apiKey := apiKeyFromGinContext(c)
+	policy := h.apiKeyPolicy(apiKeyFromGinContext(c))
+	if policy.cfg == nil {
+		return models
+	}
 	filtered := make([]map[string]any, 0, len(models))
+	if policy.invalid {
+		return filtered
+	}
+	// 仅排除型号或限制预算时保留调用方提供的目录，包括未注册到本地的 Home 型号
+	rule := policy.rule
+	if len(rule.Providers)+len(rule.CanonicalModels)+len(rule.ModelMappings) == 0 || h.AuthManager.HomeEnabled() {
+		for _, model := range models {
+			name := modelNameFromMap(model)
+			if name == "" || !policy.modelCatalogModelDisabled(name) && !policy.apiKeyBlocksModel(name) {
+				filtered = append(filtered, model)
+			}
+		}
+		return filtered
+	}
+	names := make(map[string]bool, len(models))
+	public := make([]string, 0, len(models)+len(policy.rule.ModelMappings))
+	format, field := "openai", "id"
 	for _, model := range models {
-		modelName := modelNameFromMap(model)
-		if modelName == "" {
-			filtered = append(filtered, model)
+		name := modelNameFromMap(model)
+		names[name] = true
+		public = append(public, name)
+		if _, ok := model["name"]; ok {
+			format, field = "gemini", "name"
+		} else if _, ok := model["max_input_tokens"]; ok || model["created_at"] != nil {
+			format = "claude"
+		}
+	}
+	for _, source := range slices.Sorted(maps.Keys(policy.rule.ModelMappings)) {
+		name := strings.TrimPrefix(strings.TrimSpace(source), "models/")
+		if !names[name] {
+			public = append(public, name)
+		}
+	}
+	resolve := func(mapped string) ([]string, string, *ErrorMessage) {
+		return h.getRequestDetailsWithOptions(mapped, true, "")
+	}
+	for _, name := range public {
+		if name == "" {
 			continue
 		}
-		if h.modelCatalogModelDisabled(modelName) {
+		route, err := policy.resolve(format, name, resolve)
+		if err != nil || name != route.MappedModel && policy.modelCatalogModelDisabled(name) {
 			continue
 		}
-		if apiKey != "" && h.apiKeyBlocksModel(apiKey, modelName) {
+		target := route.RegistryID()
+		if !names[target] {
 			continue
 		}
-		filtered = append(filtered, model)
+		minimumContext := 0
+		if thinking.HasContext1MTag(route.Model) {
+			minimumContext = 1_000_000
+		}
+		entry := registry.GetGlobalRegistry().ModelForProviders(target, format, route.Providers, minimumContext)
+		if entry != nil {
+			entry[field] = name
+			filtered = append(filtered, entry)
+		}
 	}
 	return filtered
+}
+
+func (r APIKeyRoute) RegistryID() string {
+	base := strings.TrimSpace(thinking.ParseSuffix(r.Model).ModelName)
+	if base != r.Model {
+		reg := registry.GetGlobalRegistry()
+		if slices.Contains(reg.GetModelProviders(r.Model), "copilot") || len(reg.GetModelProviders(base)) == 0 {
+			return r.Model
+		}
+	}
+	return base
+}
+
+// PreviewAPIKeyRoute stops at the policy decision; it never invokes admission or the reservation store.
+func (h *BaseAPIHandler) PreviewAPIKeyRoute(key, protocol, model string, external bool) APIKeyRoute {
+	policy := h.apiKeyPolicy(key)
+	route, errMsg := policy.resolve(
+		protocol, model, func(mapped string) ([]string, string, *ErrorMessage) {
+			if external {
+				return nil, "", &ErrorMessage{StatusCode: http.StatusServiceUnavailable}
+			}
+			return h.getRequestDetails(mapped)
+		},
+	)
+	if external && route.Reason == "not_registered" {
+		route.Reason = "external"
+		return route
+	}
+	if errMsg != nil && route.Reason == "not_registered" {
+		switch {
+		case policy.modelCatalogModelDisabled(route.MappedModel):
+			route.Reason = "catalog_disabled"
+		case h.validateImageOnlyModel(route.MappedModel, isModelExecutionImageProtocol(protocol)) != nil:
+			route.Reason = "protocol_unsupported"
+		case thinking.HasContext1MTag(route.MappedModel) &&
+			len(util.GetProviderName(thinking.ParseSuffix(route.MappedModel).ModelName)) > 0:
+			route.Reason = "context_1m_unsupported"
+		}
+	}
+	return route
 }
 
 // ModelDetailIDContextKey selects a model from the final, plugin-filtered catalog.
@@ -1215,7 +1302,8 @@ func (h *BaseAPIHandler) WriteModelListResponseBody(c *gin.Context, sourceFormat
 	}
 	requestID := logging.GetRequestID(ctx)
 	var lifecycle *requestLifecycleTracker
-	if _, detail := c.Get(ModelDetailIDContextKey); detail {
+	modelID, detail := c.Get(ModelDetailIDContextKey)
+	if detail {
 		lifecycle = h.newRequestLifecycleTracker(ctx, requestID, sourceFormat, "", "", false, nil, "")
 		requestID = lifecycle.requestID()
 	}
@@ -1237,7 +1325,7 @@ func (h *BaseAPIHandler) WriteModelListResponseBody(c *gin.Context, sourceFormat
 		false,
 	)
 	WriteUpstreamHeaders(c.Writer.Header(), responseHeaders)
-	if modelID, detail := c.Get(ModelDetailIDContextKey); detail {
+	if detail {
 		c.Writer.Header().Del("Content-Length")
 		var catalog struct {
 			Data   []json.RawMessage `json:"data"`
@@ -1280,40 +1368,36 @@ func (h *BaseAPIHandler) WriteModelListResponseBody(c *gin.Context, sourceFormat
 			return
 		}
 		body = selected
+		lifecycle.complete(pluginapi.RequestCompletionSucceeded, http.StatusOK, nil)
 	}
-	// complete accepts a nil tracker when observation is disabled.
-	//goland:noinspection GoNilness
-	lifecycle.complete(pluginapi.RequestCompletionSucceeded, http.StatusOK, nil)
 	c.Data(http.StatusOK, "application/json; charset=utf-8", body)
 }
 
-func (h *BaseAPIHandler) modelCatalogModelDisabled(model string) bool {
-	cfg := h.ConfigSnapshot()
-	if cfg == nil {
+func (p apiKeyPolicy) modelCatalogModelDisabled(model string) bool {
+	if p.cfg == nil {
 		return false
 	}
-	for _, candidate := range h.modelAccessCandidates(model) {
-		if !cfg.ModelCatalogModelEnabled(candidate) {
+	for _, candidate := range modelAccessCandidates(model) {
+		if !p.cfg.ModelCatalogModelEnabled(candidate) {
 			return true
 		}
 	}
 	return false
 }
 
-func (h *BaseAPIHandler) apiKeyBlocksModel(apiKey, model string) bool {
-	cfg := h.ConfigSnapshot()
-	if cfg == nil {
+func (p apiKeyPolicy) apiKeyBlocksModel(model string) bool {
+	if len(p.rule.BlockedModels) == 0 {
 		return false
 	}
-	for _, candidate := range h.modelAccessCandidates(model) {
-		if cfg.APIKeyBlocksModel(apiKey, candidate) {
+	for _, candidate := range modelAccessCandidates(model) {
+		if p.cfg.APIKeyBlocksModel(p.key, candidate) {
 			return true
 		}
 	}
 	return false
 }
 
-func (h *BaseAPIHandler) modelAccessCandidates(model string) []string {
+func modelAccessCandidates(model string) []string {
 	candidates := make([]string, 0, 6)
 	add := func(value string) {
 		value = strings.TrimSpace(value)

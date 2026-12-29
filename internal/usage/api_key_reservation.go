@@ -305,6 +305,21 @@ func apiKeyReservationExpiry(createdNs int64, ttl time.Duration) (int64, error) 
 	return expiresNs, nil
 }
 
+func apiKeyWindowBounds(nowNs, windowNs int64) (int64, int64, error) {
+	if windowNs <= 0 {
+		return 0, 0, errors.New("usage: API key policy window exceeds int64")
+	}
+	remainder := floorModInt64(nowNs, windowNs)
+	if nowNs < math.MinInt64+remainder {
+		return 0, 0, errors.New("usage: API key policy window start overflows int64")
+	}
+	startNs := nowNs - remainder
+	if startNs > math.MaxInt64-windowNs {
+		return 0, 0, errors.New("usage: API key policy window end overflows int64")
+	}
+	return startNs, startNs + windowNs, nil
+}
+
 func buildAPIKeyReservationWindow(
 	ctx context.Context,
 	exec reservationSQLExecutor,
@@ -313,19 +328,47 @@ func buildAPIKeyReservationWindow(
 	nowNs int64,
 ) (apiKeyReservationWindow, error) {
 	windowNs := int64(limit.Window)
-	if windowNs <= 0 {
-		return apiKeyReservationWindow{}, errors.New("usage: API key policy window exceeds int64")
+	startNs, endNs, err := apiKeyWindowBounds(nowNs, windowNs)
+	if err != nil {
+		return apiKeyReservationWindow{}, err
 	}
-	remainder := floorModInt64(nowNs, windowNs)
-	if nowNs < math.MinInt64+remainder {
-		return apiKeyReservationWindow{}, errors.New("usage: API key policy window start overflows int64")
+	used, err := apiKeyWindowUsage(ctx, exec, request.KeyIdentity, request.PolicyProfile, windowNs, startNs)
+	if err != nil {
+		return apiKeyReservationWindow{}, err
 	}
-	startNs := nowNs - remainder
-	if startNs > math.MaxInt64-windowNs {
-		return apiKeyReservationWindow{}, errors.New("usage: API key policy window end overflows int64")
+	window := apiKeyReservationWindow{
+		windowNs:     windowNs,
+		startNs:      startNs,
+		endNs:        endNs,
+		maxRequests:  limit.Requests,
+		maxTokens:    limit.Tokens,
+		maxCostMicro: limit.CostMicro,
 	}
-	endNs := startNs + windowNs
-	var usedRequests, usedTokens, usedCost int64
+	if limit.Requests > 0 {
+		if used.Requests >= limit.Requests {
+			return apiKeyReservationWindow{}, &coreusage.APIKeyLimitExceededError{RetryAt: time.Unix(0, endNs).UTC()}
+		}
+		window.reservedRequests = 1
+	}
+	if limit.Tokens > 0 {
+		if used.Tokens >= limit.Tokens {
+			return apiKeyReservationWindow{}, &coreusage.APIKeyLimitExceededError{RetryAt: time.Unix(0, endNs).UTC()}
+		}
+		window.reservedTokens = limit.Tokens - used.Tokens
+	}
+	if limit.CostMicro > 0 {
+		if used.CostMicro >= limit.CostMicro {
+			return apiKeyReservationWindow{}, &coreusage.APIKeyLimitExceededError{RetryAt: time.Unix(0, endNs).UTC()}
+		}
+		window.reservedCostMicro = limit.CostMicro - used.CostMicro
+	}
+	return window, nil
+}
+
+func apiKeyWindowUsage(
+	ctx context.Context, exec reservationSQLExecutor, identity, profile string, windowNs, startNs int64,
+) (coreusage.APIKeyPolicyLimit, error) {
+	var used coreusage.APIKeyPolicyLimit
 	if err := exec.QueryRowContext(
 		ctx,
 		`SELECT
@@ -350,40 +393,11 @@ func buildAPIKeyReservationWindow(
 		    AND reservation.policy_profile = ?
 		    AND window.window_ns = ?
 		    AND window.window_start_ns = ?`,
-		request.KeyIdentity,
-		request.PolicyProfile,
-		windowNs,
-		startNs,
-	).Scan(&usedRequests, &usedTokens, &usedCost); err != nil {
-		return apiKeyReservationWindow{}, fmt.Errorf("usage: query API key policy window: %w", err)
+		identity, profile, windowNs, startNs,
+	).Scan(&used.Requests, &used.Tokens, &used.CostMicro); err != nil {
+		return used, fmt.Errorf("usage: query API key policy window: %w", err)
 	}
-	window := apiKeyReservationWindow{
-		windowNs:     windowNs,
-		startNs:      startNs,
-		endNs:        endNs,
-		maxRequests:  limit.Requests,
-		maxTokens:    limit.Tokens,
-		maxCostMicro: limit.CostMicro,
-	}
-	if limit.Requests > 0 {
-		if usedRequests >= limit.Requests {
-			return apiKeyReservationWindow{}, &coreusage.APIKeyLimitExceededError{RetryAt: time.Unix(0, endNs).UTC()}
-		}
-		window.reservedRequests = 1
-	}
-	if limit.Tokens > 0 {
-		if usedTokens >= limit.Tokens {
-			return apiKeyReservationWindow{}, &coreusage.APIKeyLimitExceededError{RetryAt: time.Unix(0, endNs).UTC()}
-		}
-		window.reservedTokens = limit.Tokens - usedTokens
-	}
-	if limit.CostMicro > 0 {
-		if usedCost >= limit.CostMicro {
-			return apiKeyReservationWindow{}, &coreusage.APIKeyLimitExceededError{RetryAt: time.Unix(0, endNs).UTC()}
-		}
-		window.reservedCostMicro = limit.CostMicro - usedCost
-	}
-	return window, nil
+	return used, nil
 }
 
 func expireAPIKeyReservations(ctx context.Context, exec reservationSQLExecutor, nowNs int64) error {

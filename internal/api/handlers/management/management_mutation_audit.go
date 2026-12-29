@@ -322,6 +322,12 @@ func isManagementMutationActor(actorKind string) bool {
 }
 
 func isManagementMutationMethod(method string, route ...string) bool {
+	if method == http.MethodPost && len(route) != 0 {
+		switch route[0] {
+		case "/v0/management/routing/preview", "/v0/management/usage/recalculate-costs/preview":
+			return false
+		}
+	}
 	switch method {
 	case http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete:
 		return true

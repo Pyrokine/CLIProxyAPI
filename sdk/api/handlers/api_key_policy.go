@@ -31,6 +31,91 @@ type apiKeyReservationLifecycle struct {
 	unknownUsage bool
 }
 
+type apiKeyPolicy struct {
+	cfg      *internalconfig.SDKConfig
+	key      string
+	rule     internalconfig.APIKeyRule
+	hasRule  bool
+	compiled compiledAPIKeyPolicy
+	invalid  bool
+}
+
+func (h *BaseAPIHandler) apiKeyPolicy(key string) apiKeyPolicy {
+	p := apiKeyPolicy{cfg: h.ConfigSnapshot(), key: key}
+	if key != "" {
+		p.rule, p.hasRule = p.cfg.APIKeyRule(key)
+	}
+	if p.hasRule {
+		var err error
+		p.compiled, err = compileAPIKeyPolicy(p.rule)
+		p.invalid = err != nil
+	}
+	return p
+}
+
+// APIKeyRoute describes model access before admission, scheduling or reservation.
+type APIKeyRoute struct {
+	MappedModel string
+	Model       string
+	Providers   []string
+	Reason      string
+	Profile     string
+	Limits      []coreusage.APIKeyPolicyLimit
+}
+
+func (p apiKeyPolicy) resolve(
+	protocol, requested string, resolve func(string) ([]string, string, *ErrorMessage),
+) (APIKeyRoute, *ErrorMessage) {
+	route := APIKeyRoute{Profile: p.compiled.profile, Limits: p.compiled.limits}
+	if p.invalid {
+		route.Reason = "policy_invalid"
+		return route, apiKeyPolicyError(protocol, http.StatusServiceUnavailable, time.Time{})
+	}
+	mapped, changed := requested, false
+	if p.hasRule {
+		var err error
+		mapped, changed, err = p.cfg.ResolveAPIKeyModel(p.key, requested)
+		if err != nil {
+			route.Reason = "mapping_invalid"
+			return route, apiKeyPolicyError(protocol, http.StatusServiceUnavailable, time.Time{})
+		}
+	}
+	route.MappedModel = mapped
+	providers, canonical, errMsg := resolve(mapped)
+	if errMsg != nil {
+		route.Reason = "not_registered"
+		if changed {
+			errMsg = apiKeyPolicyError(protocol, http.StatusServiceUnavailable, time.Time{})
+		}
+		return route, errMsg
+	}
+	route.Model = canonical
+	if p.modelCatalogModelDisabled(mapped) || p.modelCatalogModelDisabled(canonical) {
+		route.Reason = "catalog_disabled"
+		return route, &ErrorMessage{StatusCode: http.StatusForbidden, Error: errors.New("requested model is disabled")}
+	}
+	if p.hasRule {
+		switch {
+		case canonical == "" && (len(p.rule.BlockedModels)+len(p.rule.CanonicalModels)+len(p.rule.ModelMappings) > 0):
+			route.Reason = "model_required"
+		case p.apiKeyBlocksModel(requested), p.apiKeyBlocksModel(mapped), p.apiKeyBlocksModel(canonical):
+			route.Reason = "model_blocked"
+		case !p.cfg.APIKeyAllowsCanonicalModel(p.key, canonical):
+			route.Reason = "model_not_allowed"
+		default:
+			providers = p.cfg.FilterAPIKeyProviders(p.key, providers)
+			if len(providers) == 0 {
+				route.Reason = "provider_not_allowed"
+			}
+		}
+		if route.Reason != "" {
+			return route, apiKeyPolicyError(protocol, http.StatusForbidden, time.Time{})
+		}
+	}
+	route.Providers = providers
+	return route, nil
+}
+
 func (h *BaseAPIHandler) prepareAPIKeyExecution(
 	ctx context.Context,
 	handlerType string,
@@ -74,57 +159,13 @@ func (h *BaseAPIHandler) prepareAPIKeyTarget(
 	}
 	ctx = coreusage.WithAPIKeyIdentity(ctx, identity)
 
-	cfg := h.ConfigSnapshot()
-	mappedModel := requestedModel
-	mapped := false
-	var rule internalconfig.APIKeyRule
-	hasRule := false
-	if cfg != nil && rawAPIKey != "" {
-		rule, hasRule = cfg.APIKeyRule(rawAPIKey)
-	}
-	var compiled compiledAPIKeyPolicy
-	if hasRule {
-		var err error
-		compiled, err = compileAPIKeyPolicy(rule)
-		if err != nil {
-			return ctx, nil, "", nil, apiKeyPolicyError(handlerType, http.StatusServiceUnavailable, time.Time{})
-		}
-		mappedModel, mapped, err = cfg.ResolveAPIKeyModel(rawAPIKey, requestedModel)
-		if err != nil {
-			return ctx, nil, "", nil, apiKeyPolicyError(handlerType, http.StatusServiceUnavailable, time.Time{})
-		}
-	}
-
-	providers, canonicalModel, errMsg := resolve(mappedModel)
+	policy := h.apiKeyPolicy(rawAPIKey)
+	route, errMsg := policy.resolve(handlerType, requestedModel, resolve)
 	if errMsg != nil {
-		if mapped {
-			return ctx, nil, "", nil, apiKeyPolicyError(handlerType, http.StatusServiceUnavailable, time.Time{})
-		}
 		return ctx, nil, "", nil, errMsg
 	}
-	if h.modelCatalogModelDisabled(mappedModel) || h.modelCatalogModelDisabled(canonicalModel) {
-		return ctx, nil, "", nil, &ErrorMessage{
-			StatusCode: http.StatusForbidden,
-			Error:      errors.New("requested model is disabled"),
-		}
-	}
-	if hasRule {
-		if canonicalModel == "" &&
-			(len(rule.BlockedModels) > 0 || len(rule.CanonicalModels) > 0 || len(rule.ModelMappings) > 0) {
-			return ctx, nil, "", nil, apiKeyPolicyError(handlerType, http.StatusForbidden, time.Time{})
-		}
-		if h.apiKeyBlocksModel(rawAPIKey, requestedModel) || h.apiKeyBlocksModel(rawAPIKey, mappedModel) ||
-			h.apiKeyBlocksModel(rawAPIKey, canonicalModel) {
-			return ctx, nil, "", nil, apiKeyPolicyError(handlerType, http.StatusForbidden, time.Time{})
-		}
-		if !cfg.APIKeyAllowsCanonicalModel(rawAPIKey, canonicalModel) {
-			return ctx, nil, "", nil, apiKeyPolicyError(handlerType, http.StatusForbidden, time.Time{})
-		}
-		providers = cfg.FilterAPIKeyProviders(rawAPIKey, providers)
-		if len(providers) == 0 {
-			return ctx, nil, "", nil, apiKeyPolicyError(handlerType, http.StatusForbidden, time.Time{})
-		}
-	}
+	providers, canonicalModel := route.Providers, route.Model
+	compiled, hasRule := policy.compiled, policy.hasRule
 	if forcedProvider, _ := ctx.Value(forcedModelProviderContextKey{}).(string); forcedProvider != "" {
 		allowed := false
 		for _, provider := range providers {

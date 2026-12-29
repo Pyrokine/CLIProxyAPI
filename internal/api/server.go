@@ -1582,6 +1582,7 @@ func (s *Server) registerManagementRoutes() {
 		mgmt.PATCH("/quota-exceeded/switch-preview-model", s.mgmt.PutSwitchPreviewModel)
 
 		mgmt.POST("/reset-quota", s.mgmt.ResetQuota)
+		mgmt.POST("/routing/preview", s.mgmt.PreviewRouting)
 		mgmt.POST("/routing/cooldown/reset", s.mgmt.ResetCooldown)
 		mgmt.GET("/quota/status", s.mgmt.GetQuotaStatus)
 		mgmt.POST("/quota/refresh", s.mgmt.PostQuotaRefresh)
