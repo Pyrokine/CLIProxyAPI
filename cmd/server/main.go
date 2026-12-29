@@ -88,9 +88,7 @@ func writeExampleAPIKeyLocalManagementPassword(output *os.File, password string)
 	return err == nil
 }
 
-// init initializes the shared logger setup.
 func init() {
-	logging.SetupBaseLogger()
 	buildinfo.Version = version
 	buildinfo.Commit = commit
 	buildinfo.BuildDate = buildDate
@@ -106,10 +104,6 @@ func main() {
 		}
 		return
 	}
-
-	fmt.Printf(
-		"CLIProxyAPI Version: %s, Commit: %s, BuiltAt: %s\n", buildinfo.Version, buildinfo.Commit, buildinfo.BuildDate,
-	)
 
 	// Command-line flags
 	var (
@@ -156,7 +150,8 @@ func main() {
 	flag.BoolVar(&tuiMode, "tui", false, "Start with terminal management UI")
 	flag.BoolVar(&standalone, "standalone", false, "In TUI mode, start an embedded local server")
 	flag.BoolVar(&localModel, "local-model", false, "Use embedded model catalog only, skip remote model fetching")
-	flag.BoolVar(&testConfig, "t", false, "Test configuration and exit")
+	flag.BoolVar(&testConfig, "t", false, "Test configuration and exit; warnings count as failures")
+	checkConfig := flag.Bool("check-config", false, "Check the local configuration read-only and print a JSON report")
 	flag.StringVar(&homeJWT, "home-jwt", "", "Home control plane JWT for mTLS certificate bootstrap and connection")
 	flag.BoolVar(
 		&homeDisableClusterDiscovery, "home-disable-cluster-discovery", false,
@@ -192,46 +187,37 @@ func main() {
 		)
 	}
 
-	pluginHost := cliproxy.NewPluginHost()
-	if bootstrapCfg := loadPluginBootstrapConfig(
-		pluginBootstrapConfigPath(
-			os.Args[1:], defaultConfigPath,
-		),
-	); bootstrapCfg != nil {
-		if errApply := pluginHost.ApplyConfig(context.Background(), bootstrapCfg); errApply != nil {
-			log.Errorf("failed to apply bootstrap plugin config: %v", errApply)
-			os.Exit(1)
+	// Plugin bootstrap can recover transactions and load libraries, even before flag.Parse.
+	var pluginHost *cliproxy.PluginHost
+	if !configCheckRequested(flag.CommandLine, os.Args[1:]) {
+		logging.SetupBaseLogger()
+		pluginHost = cliproxy.NewPluginHost()
+		path := pluginBootstrapConfigPath(os.Args[1:], defaultConfigPath)
+		if bootstrapCfg := loadPluginBootstrapConfig(path); bootstrapCfg != nil {
+			if errApply := pluginHost.ApplyConfig(context.Background(), bootstrapCfg); errApply != nil {
+				log.Errorf("failed to apply bootstrap plugin config: %v", errApply)
+				os.Exit(1)
+			}
+			pluginHost.RegisterCommandLineFlags(context.Background(), flag.CommandLine)
 		}
-		pluginHost.RegisterCommandLineFlags(context.Background(), flag.CommandLine)
 	}
 
 	flag.Parse()
-	if err := lf.validateProxy(testConfig || pluginHost.HasTriggeredCommandLineFlags()); err != nil {
-		log.Error(err)
-		os.Exit(2)
+	if !*checkConfig {
+		fmt.Printf(
+			"CLIProxyAPI Version: %s, Commit: %s, BuiltAt: %s\n",
+			buildinfo.Version,
+			buildinfo.Commit,
+			buildinfo.BuildDate,
+		)
+		if err := lf.validateProxy(testConfig || pluginHost.HasTriggeredCommandLineFlags()); err != nil {
+			log.Error(err)
+			os.Exit(2)
+		}
 	}
-
-	// -t validates the requested file without startup fallback or configuration writes.
-	if testConfig {
-		configFilePath := defaultPluginBootstrapConfigPath(configPath)
-		data, errReadConfig := os.ReadFile(configFilePath)
-		if errReadConfig != nil {
-			log.Errorf("failed to load config: %v", errReadConfig)
-			os.Exit(1)
-		}
-		cfg, errParseConfig := config.ParseConfigBytes(data)
-		if errParseConfig != nil {
-			log.Errorf("failed to load config: %v", errParseConfig)
-			os.Exit(1)
-		}
-		warnings := config.ValidateConfig(cfg)
-		if len(warnings) == 0 {
-			fmt.Printf("%s: configuration is valid\n", configFilePath)
-		} else {
-			fmt.Printf("%s: configuration has %d warning(s):\n", configFilePath, len(warnings))
-			for _, w := range warnings {
-				fmt.Printf("  - %s\n", w)
-			}
+	if testConfig || *checkConfig {
+		log.SetLevel(log.ErrorLevel)
+		if !runConfigCheck(defaultPluginBootstrapConfigPath(configPath), *checkConfig, os.Stdout) {
 			os.Exit(1)
 		}
 		return

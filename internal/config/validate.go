@@ -3,7 +3,6 @@ package config
 import (
 	"fmt"
 	"net/url"
-	"os"
 	"regexp"
 	"strings"
 	"time"
@@ -30,6 +29,20 @@ func ValidateConfig(cfg *Config) []string {
 		return []string{"configuration is nil"}
 	}
 
+	warnings := configAdvisories(cfg)
+	var checks Diagnostics
+	checks.checkListener(cfg, false)
+	checks.checkRoutes(cfg)
+	for _, issue := range checks.Errors {
+		warnings = append(warnings, issue.Message)
+	}
+	for _, issue := range checks.Warnings {
+		warnings = append(warnings, issue.Message)
+	}
+	return warnings
+}
+
+func configAdvisories(cfg *Config) []string {
 	var warnings []string
 	for i, rule := range cfg.Payload.Replace {
 		for j, replacement := range rule.Replacements {
@@ -41,18 +54,6 @@ func ValidateConfig(cfg *Config) []string {
 				)
 			}
 		}
-	}
-
-	if code := cfg.CooldownStatusCode; code != 0 && code != cfg.EffectiveCooldownStatusCode() {
-		warnings = append(warnings, "cooldown-status-code must be 0 or 400..599; using 429")
-	}
-
-	// Port
-	if cfg.Port < 0 || cfg.Port > 65535 {
-		warnings = append(warnings, fmt.Sprintf("port %d is out of range [0, 65535]", cfg.Port))
-	}
-	if cfg.Port == 0 {
-		warnings = append(warnings, "port is 0, server will not listen on any port")
 	}
 
 	// API Keys: presence + format + duplicates
@@ -103,20 +104,10 @@ func ValidateConfig(cfg *Config) []string {
 		}
 	}
 
-	// Codex Keys
-	for i, key := range cfg.CodexKey {
-		if strings.TrimSpace(key.BaseURL) == "" {
-			warnings = append(warnings, fmt.Sprintf("codex-api-key[%d] has empty base-url", i))
-		}
-	}
-
 	// xAI Keys
 	for i, key := range cfg.XAIKey {
 		if strings.TrimSpace(key.APIKey) == "" {
 			warnings = append(warnings, fmt.Sprintf("xai-api-key[%d] has empty api-key", i))
-		}
-		if strings.TrimSpace(key.BaseURL) == "" {
-			warnings = append(warnings, fmt.Sprintf("xai-api-key[%d] has empty base-url", i))
 		}
 	}
 
@@ -125,18 +116,12 @@ func ValidateConfig(cfg *Config) []string {
 		if strings.TrimSpace(entry.Name) == "" {
 			warnings = append(warnings, fmt.Sprintf("openai-compatibility[%d] has empty name", i))
 		}
-		if strings.TrimSpace(entry.BaseURL) == "" {
-			warnings = append(warnings, fmt.Sprintf("openai-compatibility[%d] has empty base-url", i))
-		}
 	}
 
 	// Vertex Compat Keys
 	for i, key := range cfg.VertexCompatAPIKey {
 		if strings.TrimSpace(key.APIKey) == "" {
 			warnings = append(warnings, fmt.Sprintf("vertex-api-key[%d] has empty api-key", i))
-		}
-		if strings.TrimSpace(key.BaseURL) == "" {
-			warnings = append(warnings, fmt.Sprintf("vertex-api-key[%d] has empty base-url", i))
 		}
 	}
 
@@ -201,28 +186,6 @@ func ValidateConfig(cfg *Config) []string {
 		}
 	}
 
-	switch strings.TrimSpace(cfg.Routing.Strategy) {
-	case "", "round-robin", "weighted-round-robin", "quota-aware", "fill-first":
-	default:
-		warnings = append(
-			warnings,
-			fmt.Sprintf(
-				"routing.strategy %q is invalid (use round-robin, weighted-round-robin, quota-aware, or fill-first)",
-				cfg.Routing.Strategy,
-			),
-		)
-	}
-	if ttl := strings.TrimSpace(cfg.Routing.SessionAffinityTTL); ttl != "" {
-		parsedTTL, errParseTTL := time.ParseDuration(ttl)
-		if errParseTTL != nil || parsedTTL <= 0 {
-			warnings = append(
-				warnings, fmt.Sprintf(
-					"routing.session-affinity-ttl %q is not a positive duration", cfg.Routing.SessionAffinityTTL,
-				),
-			)
-		}
-	}
-
 	pluginConfigIDs := make(map[string]string, len(cfg.Plugins.Configs))
 	for id := range cfg.Plugins.Configs {
 		if !validPluginConfigID(id) {
@@ -237,20 +200,6 @@ func ValidateConfig(cfg *Config) []string {
 			continue
 		}
 		pluginConfigIDs[canonicalID] = id
-	}
-
-	// TLS
-	if cfg.TLS.Enable {
-		if strings.TrimSpace(cfg.TLS.Cert) == "" {
-			warnings = append(warnings, "tls is enabled but cert is empty")
-		} else if _, err := os.Stat(cfg.TLS.Cert); err != nil {
-			warnings = append(warnings, fmt.Sprintf("tls cert file does not exist: %s", cfg.TLS.Cert))
-		}
-		if strings.TrimSpace(cfg.TLS.Key) == "" {
-			warnings = append(warnings, "tls is enabled but key is empty")
-		} else if _, err := os.Stat(cfg.TLS.Key); err != nil {
-			warnings = append(warnings, fmt.Sprintf("tls key file does not exist: %s", cfg.TLS.Key))
-		}
 	}
 
 	// Usage retention
