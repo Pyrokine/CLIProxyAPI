@@ -15,20 +15,26 @@ import (
 	"golang.org/x/crypto/bcrypt"
 )
 
+func newRecoveryRetryHandler(t *testing.T) (*Handler, string) {
+	t.Helper()
+	const key = "synthetic-management-recovery-key"
+	hash, err := bcrypt.GenerateFromPassword([]byte(key), bcrypt.MinCost)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := &config.Config{AuthDir: t.TempDir()}
+	cfg.RemoteManagement.AllowRemote = true
+	cfg.RemoteManagement.SecretKey = string(hash)
+	h := NewHandler(cfg, "", nil, withEnvSecret(""))
+	return h, key
+}
+
 func TestManagementBcryptRecoveryRetryFollowsVerificationWindow(t *testing.T) {
 	synctest.Test(
 		t, func(t *testing.T) {
 			t.Setenv("MANAGEMENT_PASSWORD", "")
 			const ip = "203.0.113.1"
-			const key = "synthetic-management-recovery-key"
-			hash, err := bcrypt.GenerateFromPassword([]byte(key), bcrypt.MinCost)
-			if err != nil {
-				t.Fatal(err)
-			}
-			cfg := &config.Config{AuthDir: t.TempDir()}
-			cfg.RemoteManagement.AllowRemote = true
-			cfg.RemoteManagement.SecretKey = string(hash)
-			h := NewHandler(cfg, "", nil, withEnvSecret(""))
+			h, key := newRecoveryRetryHandler(t)
 			defer func() { _ = h.Close() }()
 			engine := gin.New()
 			engine.Use(h.middleware())
@@ -149,15 +155,7 @@ func TestManagementBcryptRecoveryRetryRespectsBanAndBusyVerifier(t *testing.T) {
 				synctest.Test(
 					t, func(t *testing.T) {
 						t.Setenv("MANAGEMENT_PASSWORD", "")
-						const key = "synthetic-management-recovery-key"
-						hash, err := bcrypt.GenerateFromPassword([]byte(key), bcrypt.MinCost)
-						if err != nil {
-							t.Fatal(err)
-						}
-						cfg := &config.Config{AuthDir: t.TempDir()}
-						cfg.RemoteManagement.AllowRemote = true
-						cfg.RemoteManagement.SecretKey = string(hash)
-						h := NewHandler(cfg, "", nil, withEnvSecret(""))
+						h, key := newRecoveryRetryHandler(t)
 						defer func() { _ = h.Close() }()
 						bannedUntil := time.Now().Add(test.ban)
 						recoveryAt := time.Now().Add(test.recovery)

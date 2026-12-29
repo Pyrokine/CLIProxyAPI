@@ -40,6 +40,7 @@ type oauthSaveReceipt struct {
 	AuthIndex  string `json:"auth_index"`
 	Name       string `json:"name"`
 	Generation uint64 `json:"generation"`
+	digest     string
 }
 
 type oauthSession struct {
@@ -56,6 +57,8 @@ type oauthSession struct {
 	Phase            string
 	Polling          bool
 	Saving           bool
+	Authorized       bool
+	Saved            bool
 	Completed        bool
 	Receipt          oauthSaveReceipt
 	CreatedAt        time.Time
@@ -488,6 +491,10 @@ func (s *oauthSessionStore) claimForSave(state, provider string, createdAt ...ti
 	cancel := session.cancel
 	session.cancel = nil
 	session.Saving = true
+	if session.Source == oauthSessionSourceBuiltin && tracksOAuthLogin(session.Provider) {
+		session.Authorized = true
+		session.Phase = ""
+	}
 	session.ExpiresAt = now.Add(s.ttl)
 	s.sessions[state] = session
 	s.mu.Unlock()
@@ -888,14 +895,28 @@ func writePendingOAuthCallback(
 	return filePath, nil
 }
 
+func tracksOAuthLogin(provider string) bool {
+	switch normalizeAuthProvider(provider) {
+	case "claude", "antigravity", "devin":
+		return true
+	}
+	return false
+}
+
 func (s *oauthSessionStore) setPhase(state, provider, phase string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.purgeExpiredLocked(time.Now())
 	session, ok := s.sessions[state]
 	if !ok || session.Completed || session.Status != "" || !strings.EqualFold(session.Provider, provider) ||
-		phase == "exchanging" && session.Saving {
+		(phase == "exchanging" || phase == "authorized") && session.Saving {
 		return false
+	}
+	if phase == "authorized" {
+		session.Authorized = true
+	}
+	if session.Authorized && phase == "publishing_auth" {
+		session.Saved = true
 	}
 	session.Phase = phase
 	s.sessions[state] = session

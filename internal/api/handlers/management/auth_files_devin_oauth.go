@@ -142,7 +142,7 @@ func (h *Handler) completeDevinOAuth(
 		}
 		return
 	}
-	if !isOAuthSessionPending(state, "devin") {
+	if !oauthSessions.setPhase(state, "devin", "authorized") {
 		return
 	}
 	record, err := service.CreateAuthRecord(pollContext, token)

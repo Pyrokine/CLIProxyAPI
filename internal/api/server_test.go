@@ -1296,10 +1296,8 @@ func TestOAuthCallbackRateLimit(t *testing.T) {
 	}
 }
 
-func TestOAuthCallbackRateLimitIgnoresXRealIP(t *testing.T) {
-	server := newTestServer(t)
-	server.cfg.TLS.TrustForwardedProto = true
-
+func oauthCallbackAfterLimit(t *testing.T, server *Server) int {
+	t.Helper()
 	for i := range oauthCallbackRateLimitMax {
 		req := httptest.NewRequest(http.MethodGet, "/anthropic/callback?state=missing&code=x", nil)
 		req.RemoteAddr = "127.0.0.1:12345"
@@ -1316,8 +1314,16 @@ func TestOAuthCallbackRateLimitIgnoresXRealIP(t *testing.T) {
 	req.Header.Set("X-Real-IP", "20.0.0.99")
 	rec := httptest.NewRecorder()
 	server.engine.ServeHTTP(rec, req)
-	if rec.Code != http.StatusTooManyRequests {
-		t.Fatalf("callback over limit with spoofed X-Real-IP status = %d, want 429", rec.Code)
+	return rec.Code
+}
+
+func TestOAuthCallbackRateLimitIgnoresXRealIP(t *testing.T) {
+	server := newTestServer(t)
+	server.cfg.TLS.TrustForwardedProto = true
+
+	status := oauthCallbackAfterLimit(t, server)
+	if status != http.StatusTooManyRequests {
+		t.Fatalf("callback over limit with spoofed X-Real-IP status = %d, want 429", status)
 	}
 }
 
@@ -1325,24 +1331,9 @@ func TestOAuthCallbackRateLimitUsesTrustedXRealIP(t *testing.T) {
 	server := newTestServer(t)
 	server.cfg.RemoteManagement.TrustedProxies = []string{"127.0.0.1/32"}
 
-	for i := range oauthCallbackRateLimitMax {
-		req := httptest.NewRequest(http.MethodGet, "/anthropic/callback?state=missing&code=x", nil)
-		req.RemoteAddr = "127.0.0.1:12345"
-		req.Header.Set("X-Real-IP", fmt.Sprintf("20.0.0.%d", i+1))
-		rec := httptest.NewRecorder()
-		server.engine.ServeHTTP(rec, req)
-		if rec.Code != http.StatusConflict {
-			t.Fatalf("callback request %d status = %d, want 409", i+1, rec.Code)
-		}
-	}
-
-	req := httptest.NewRequest(http.MethodGet, "/anthropic/callback?state=missing&code=x", nil)
-	req.RemoteAddr = "127.0.0.1:12345"
-	req.Header.Set("X-Real-IP", "20.0.0.99")
-	rec := httptest.NewRecorder()
-	server.engine.ServeHTTP(rec, req)
-	if rec.Code != http.StatusConflict {
-		t.Fatalf("callback with new trusted X-Real-IP status = %d, want 409", rec.Code)
+	status := oauthCallbackAfterLimit(t, server)
+	if status != http.StatusConflict {
+		t.Fatalf("callback with new trusted X-Real-IP status = %d, want 409", status)
 	}
 }
 

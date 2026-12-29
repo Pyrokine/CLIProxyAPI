@@ -129,15 +129,7 @@ func TestAPICallClaudeConnectivityUsesConfiguredAndDraftAPIKeys(t *testing.T) {
 				installAPICallTLSTestTransport(t, server)
 				h, auth := newAPICallClaudeModelsHandler(t, tc.baseURL, tc.mutate)
 				recorder := runAPICallClaudeConnectivity(t, h, auth.Index, tc.targetURL, tc.draftToken, nil)
-				if recorder.Code != http.StatusOK || requests.Load() != 1 {
-					t.Fatalf(
-						"status=%d requests=%d response=%s", recorder.Code, requests.Load(), recorder.Body.String(),
-					)
-				}
-				var response apiCallResponse
-				if err := json.Unmarshal(recorder.Body.Bytes(), &response); err != nil {
-					t.Fatal(err)
-				}
+				response := decodeClaudeProbeResponse(t, recorder, requests.Load())
 				if response.StatusCode != http.StatusOK || !strings.Contains(response.Body, `"type":"message"`) {
 					t.Fatalf("connectivity response=%+v", response)
 				}

@@ -73,6 +73,20 @@ func runAPICallClaudeModels(
 	return runConfigListRequest(h.APICall, http.MethodPost, "/api-call", string(body))
 }
 
+func decodeClaudeProbeResponse(t *testing.T, recorder *httptest.ResponseRecorder, calls int32) apiCallResponse {
+	t.Helper()
+	if recorder.Code != http.StatusOK || calls != 1 {
+		t.Fatalf(
+			"status=%d requests=%d response=%s", recorder.Code, calls, recorder.Body.String(),
+		)
+	}
+	var response apiCallResponse
+	if err := json.Unmarshal(recorder.Body.Bytes(), &response); err != nil {
+		t.Fatal(err)
+	}
+	return response
+}
+
 func TestAPICallClaudeModelsReturnsConfiguredAndDraftModels(t *testing.T) {
 	for _, tc := range []struct {
 		name, baseURL, targetURL, draftToken string
@@ -153,8 +167,10 @@ func TestAPICallClaudeModelsReturnsConfiguredAndDraftModels(t *testing.T) {
 								t.Error("model discovery did not preserve method, API key or Anthropic version")
 							}
 							w.Header().Set("Content-Type", "application/json")
-							_, _ = w.Write([]byte(`{"data":[{"id":"synthetic-claude-sonnet",` +
-								`"display_name":"Synthetic Sonnet","type":"model"}]}`))
+							_, _ = w.Write(
+								[]byte(`{"data":[{"id":"synthetic-claude-sonnet",` +
+									`"display_name":"Synthetic Sonnet","type":"model"}]}`),
+							)
 						},
 					),
 				)
@@ -162,15 +178,7 @@ func TestAPICallClaudeModelsReturnsConfiguredAndDraftModels(t *testing.T) {
 				installAPICallTLSTestTransport(t, server)
 				h, auth := newAPICallClaudeModelsHandler(t, tc.baseURL, tc.mutate)
 				recorder := runAPICallClaudeModels(t, h, auth.Index, tc.targetURL, tc.draftToken, nil)
-				if recorder.Code != http.StatusOK || requests.Load() != 1 {
-					t.Fatalf(
-						"status=%d requests=%d response=%s", recorder.Code, requests.Load(), recorder.Body.String(),
-					)
-				}
-				var response apiCallResponse
-				if err := json.Unmarshal(recorder.Body.Bytes(), &response); err != nil {
-					t.Fatal(err)
-				}
+				response := decodeClaudeProbeResponse(t, recorder, requests.Load())
 				if response.StatusCode != http.StatusOK || !strings.Contains(
 					response.Body, `"id":"synthetic-claude-sonnet"`,
 				) {

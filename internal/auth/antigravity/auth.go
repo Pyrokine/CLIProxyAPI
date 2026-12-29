@@ -23,11 +23,13 @@ import (
 
 // TokenResponse represents OAuth token response from Google
 type TokenResponse struct {
-	AccessToken  string `json:"access_token"`
-	RefreshToken string `json:"refresh_token"`
-	ExpiresIn    int64  `json:"expires_in"`
-	TokenType    string `json:"token_type"`
-	Scope        string `json:"scope"`
+	AccessToken    string `json:"access_token"`
+	RefreshToken   string `json:"refresh_token"`
+	ExpiresIn      int64  `json:"expires_in"`
+	TokenType      string `json:"token_type"`
+	Scope          string `json:"scope"`
+	publicClientID string
+	track          string
 }
 
 // BuildMetadata constructs the standard metadata map for an antigravity token response.
@@ -40,6 +42,13 @@ func BuildMetadata(tokenResp *TokenResponse, email, projectID string) map[string
 		"expires_in":    tokenResp.ExpiresIn,
 		"timestamp":     now.UnixMilli(),
 		"expired":       now.Add(time.Duration(tokenResp.ExpiresIn) * time.Second).Format(time.RFC3339),
+	}
+	if tokenResp.publicClientID != "" {
+		metadata["oauth_client"] = "unified"
+		metadata["client_id"] = tokenResp.publicClientID
+		metadata["account_track"] = tokenResp.track
+	} else {
+		metadata["oauth_client"] = "consumer"
 	}
 	if scope := strings.TrimSpace(tokenResp.Scope); scope != "" {
 		metadata["scope"] = scope
@@ -55,7 +64,8 @@ func BuildMetadata(tokenResp *TokenResponse, email, projectID string) map[string
 
 // userInfo represents Google user profile
 type userInfo struct {
-	Email string `json:"email"`
+	Email    string `json:"email"`
+	Verified *bool  `json:"verified_email"`
 }
 
 const (
@@ -265,7 +275,10 @@ func antigravityProjectOperationError(value any, headers http.Header) error {
 
 // Auth handles Antigravity OAuth authentication
 type Auth struct {
-	httpClient *http.Client
+	httpClient     *http.Client
+	pkce           *misc.PKCECodes
+	publicClientID string
+	track          string
 }
 
 // NewAuth creates a new Antigravity auth service.
@@ -345,6 +358,13 @@ func (o *Auth) BuildAuthURL(state, redirectURI string) string {
 	params := url.Values{}
 	params.Set("access_type", "offline")
 	params.Set("client_id", ClientID)
+	if o.publicClientID != "" {
+		params.Set("client_id", o.publicClientID)
+	}
+	if o.pkce != nil {
+		params.Set("code_challenge", o.pkce.CodeChallenge)
+		params.Set("code_challenge_method", "S256")
+	}
 	params.Set("prompt", "consent")
 	params.Set("redirect_uri", redirectURI)
 	params.Set("response_type", "code")
@@ -357,8 +377,15 @@ func (o *Auth) BuildAuthURL(state, redirectURI string) string {
 func (o *Auth) ExchangeCodeForTokens(ctx context.Context, code, redirectURI string) (*TokenResponse, error) {
 	data := url.Values{}
 	data.Set("code", code)
-	data.Set("client_id", ClientID)
-	data.Set("client_secret", ClientSecret)
+	if o.publicClientID != "" {
+		data.Set("client_id", o.publicClientID)
+	} else {
+		data.Set("client_id", ClientID)
+		data.Set("client_secret", ClientSecret)
+	}
+	if o.pkce != nil {
+		data.Set("code_verifier", o.pkce.CodeVerifier)
+	}
 	data.Set("redirect_uri", redirectURI)
 	data.Set("grant_type", "authorization_code")
 
@@ -389,6 +416,18 @@ func (o *Auth) ExchangeCodeForTokens(ctx context.Context, code, redirectURI stri
 	var token TokenResponse
 	if errDecode := json.Unmarshal(dataBytes, &token); errDecode != nil {
 		return nil, fmt.Errorf("antigravity token exchange: decode response: %w", errDecode)
+	}
+	if o.publicClientID != "" {
+		if strings.TrimSpace(token.RefreshToken) == "" || token.ExpiresIn <= 0 || token.ExpiresIn > 86400 {
+			return nil, errors.New("antigravity: incomplete OAuth grant")
+		}
+		if !gjson.GetBytes(dataBytes, "scope").Exists() {
+			token.Scope = strings.Join(scopes, " ")
+		}
+		if err := checkLoginScope(token.Scope); err != nil {
+			return nil, err
+		}
+		token.publicClientID, token.track = o.publicClientID, o.track
 	}
 	return &token, nil
 }
@@ -431,6 +470,12 @@ func (o *Auth) FetchUserInfo(ctx context.Context, accessToken string) (string, e
 	if email == "" {
 		return "", fmt.Errorf("antigravity userinfo: response missing email")
 	}
+	if info.Verified != nil && !*info.Verified || o.publicClientID != "" && info.Verified == nil {
+		return "", errors.New("antigravity userinfo: email is not verified")
+	}
+	if strings.ContainsAny(email, "/\\\r\n\x00") {
+		return "", errors.New("antigravity userinfo: invalid email")
+	}
 	return email, nil
 }
 
@@ -459,6 +504,7 @@ func (o *Auth) FetchProjectID(ctx context.Context, accessToken string) (string, 
 		return "", fmt.Errorf("create request: %w", err)
 	}
 	req.Header.Set("Authorization", "Bearer "+accessToken)
+	applyTrack(req, o.track)
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("User-Agent", userAgent)
 	req.Header.Set("Accept", "*/*")
@@ -480,14 +526,9 @@ func (o *Auth) FetchProjectID(ctx context.Context, accessToken string) (string, 
 	if errRead != nil {
 		return "", fmt.Errorf("read response: %w", errRead)
 	}
-	if rpc := RPCError(bodyBytes); rpc.Exists() {
-		if errOperation := antigravityProjectOperationError(rpc.Value(), resp.Header); errOperation != nil {
-			return "", errOperation
-		}
-	}
-	var loadResp map[string]any
-	if errDecode := json.Unmarshal(bodyBytes, &loadResp); errDecode != nil {
-		return "", fmt.Errorf("decode response: %w", errDecode)
+	loadResp, errDecode := decodeProjectResponse(bodyBytes, resp.Header)
+	if errDecode != nil {
+		return "", errDecode
 	}
 
 	projectID := extractCloudaicompanionProject(loadResp)
@@ -503,6 +544,19 @@ func (o *Auth) FetchProjectID(ctx context.Context, accessToken string) (string, 
 	}
 
 	return projectID, nil
+}
+
+func decodeProjectResponse(body []byte, header http.Header) (map[string]any, error) {
+	if rpc := RPCError(body); rpc.Exists() {
+		if err := antigravityProjectOperationError(rpc.Value(), header); err != nil {
+			return nil, err
+		}
+	}
+	var data map[string]any
+	if err := json.Unmarshal(body, &data); err != nil {
+		return nil, fmt.Errorf("decode response: %w", err)
+	}
+	return data, nil
 }
 
 // onboardUser attempts to fetch the project ID via onboardUser by polling for completion
@@ -541,6 +595,7 @@ func (o *Auth) onboardUser(ctx context.Context, accessToken, tierID string) (str
 			return "", fmt.Errorf("create request: %w", errRequest)
 		}
 		req.Header.Set("Authorization", "Bearer "+accessToken)
+		applyTrack(req, o.track)
 		req.Header.Set("Accept", "*/*")
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("User-Agent", userAgent)
@@ -572,14 +627,9 @@ func (o *Auth) onboardUser(ctx context.Context, accessToken, tierID string) (str
 			return "", fmt.Errorf("read response: %w", errRead)
 		}
 
-		if rpc := RPCError(bodyBytes); rpc.Exists() {
-			if errOperation := antigravityProjectOperationError(rpc.Value(), resp.Header); errOperation != nil {
-				return "", errOperation
-			}
-		}
-		var data map[string]any
-		if errDecode := json.Unmarshal(bodyBytes, &data); errDecode != nil {
-			return "", fmt.Errorf("decode response: %w", errDecode)
+		data, errDecode := decodeProjectResponse(bodyBytes, resp.Header)
+		if errDecode != nil {
+			return "", errDecode
 		}
 		if done, _ := data["done"].(bool); done {
 			responseData, _ := data["response"].(map[string]any)

@@ -870,6 +870,7 @@ func (h *Handler) buildAuthFileEntry(auth *coreauth.Auth) gin.H {
 	entry := gin.H{
 		"id":              auth.ID,
 		"auth_index":      auth.Index,
+		"auth_generation": auth.Generation,
 		"name":            name,
 		"type":            strings.TrimSpace(auth.Provider),
 		"provider":        strings.TrimSpace(auth.Provider),
@@ -3629,7 +3630,8 @@ func (h *Handler) saveTokenRecord(
 			}
 			defer unlock()
 		}
-		lockSnapshot := local && (relogin || xaiLogin || strings.EqualFold(record.Provider, "codex"))
+		lockSnapshot := local && (relogin || xaiLogin || strings.EqualFold(record.Provider, "codex") ||
+			coreauth.HasAuthCreationIntent(saveCtx) && tracksOAuthLogin(record.Provider))
 		if lockSnapshot {
 			locked, unlock, err := authfile.LockTokenFile(saveCtx, targetPath)
 			if err != nil {
@@ -3744,6 +3746,7 @@ func (h *Handler) saveTokenRecord(
 			}
 			if strings.TrimSpace(path) != "" {
 				RecordMutationEffect(saveCtx, "credential.persisted", "credential")
+				setOAuthSessionPhaseFromContext(saveCtx, "publishing_auth")
 				if lockSnapshot {
 					if !authFilePathsEqual(path, targetPath) {
 						return path, errors.New("saved credential no longer matches the selected file")
@@ -3754,7 +3757,6 @@ func (h *Handler) saveTokenRecord(
 					}
 				}
 			}
-			setOAuthSessionPhaseFromContext(saveCtx, "publishing_auth")
 		}
 		return path, err
 	}
@@ -3891,16 +3893,20 @@ func (h *Handler) saveOAuthTokenRecord(
 			coreauth.WithAuthCreationIntent(saveCtx), state, provider,
 		), authDir, record, &committed,
 	)
+	targeted := options != nil && options.target != nil
+	if committed != nil && savedPath != "" && filepath.IsLocal(committed.ID) &&
+		(targeted && errSave == nil && committed.Generation != 0 || !targeted && tracksOAuthLogin(provider)) {
+		receipt := oauthSaveReceipt{
+			AuthID: committed.ID, AuthIndex: committed.EnsureIndex(), Name: committed.FileName,
+			digest: committed.Attributes[coreauth.PersistedSHA256Attribute],
+		}
+		if errSave == nil {
+			receipt.Generation = committed.Generation
+		}
+		oauthSessions.recordSaveReceipt(state, provider, receipt)
+	}
 	if errSave != nil {
 		return savedPath, errSave
-	}
-	if options != nil && options.target != nil && committed != nil && committed.Generation != 0 && savedPath != "" {
-		oauthSessions.recordSaveReceipt(
-			state, provider, oauthSaveReceipt{
-				AuthID: committed.ID, AuthIndex: committed.EnsureIndex(), Name: filepath.Base(savedPath),
-				Generation: committed.Generation,
-			},
-		)
 	}
 	fields := log.Fields{
 		"provider": provider,
@@ -4530,8 +4536,22 @@ func (h *Handler) RequestAntigravityToken(c *gin.Context) {
 
 	log.Info("Initializing Antigravity authentication...")
 
-	authSvc := antigravity.NewAuth(flowCfg, nil)
-
+	var existing map[string]any
+	if options := oauthStartFromContext(ctx); options != nil && options.target != nil {
+		current, found := h.authManager.GetByID(options.target.id)
+		if !found || current.Generation != options.target.generation {
+			rejectMutation(c.Request.Context())
+			c.JSON(http.StatusConflict, gin.H{"error": "selected credential changed; start login again"})
+			return
+		}
+		existing = current.Metadata
+	}
+	authSvc, errLogin := antigravity.NewLogin(flowCfg, existing)
+	if errLogin != nil {
+		rejectMutation(c.Request.Context())
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": errLogin.Error()})
+		return
+	}
 	state, errState := misc.GenerateRandomState()
 	if errState != nil {
 		log.Errorf("Failed to generate state parameter: %v", errState)
@@ -4575,7 +4595,7 @@ func (h *Handler) RequestAntigravityToken(c *gin.Context) {
 			setOAuthSessionError(state, "Authentication failed")
 			return
 		}
-		if payloadState := strings.TrimSpace(resultMap["state"]); payloadState != "" && payloadState != state {
+		if resultMap["state"] != state {
 			log.Errorf("Authentication failed: state mismatch")
 			setOAuthSessionError(state, "Authentication failed: state mismatch")
 			return
@@ -4590,10 +4610,15 @@ func (h *Handler) RequestAntigravityToken(c *gin.Context) {
 		if !oauthSessions.setPhase(state, "antigravity", "exchanging") {
 			return
 		}
-		tokenResp, errToken := authSvc.ExchangeCodeForTokens(ctx, authCode, redirectURI)
+		loginCtx, cancel := context.WithTimeout(ctx, time.Minute)
+		defer cancel()
+		if !setOAuthSessionCancel(state, "antigravity", cancel) {
+			return
+		}
+		tokenResp, errToken := authSvc.ExchangeCodeForTokens(loginCtx, authCode, redirectURI)
 		if errToken != nil {
 			log.Errorf("Failed to exchange token: %v", oauthErrorForDiagnostics(ctx, errToken))
-			setOAuthSessionError(state, "Failed to exchange token")
+			setOAuthSessionError(state, antigravity.LoginErrorMessage(errToken))
 			return
 		}
 
@@ -4604,7 +4629,10 @@ func (h *Handler) RequestAntigravityToken(c *gin.Context) {
 			return
 		}
 
-		email, errInfo := authSvc.FetchUserInfo(ctx, accessToken)
+		if !oauthSessions.setPhase(state, "antigravity", "authorized") {
+			return
+		}
+		email, errInfo := authSvc.FetchUserInfo(loginCtx, accessToken)
 		if errInfo != nil {
 			log.Errorf("Failed to fetch user info: %v", oauthErrorForDiagnostics(ctx, errInfo))
 			setOAuthSessionError(state, "Failed to fetch user info")
@@ -4626,7 +4654,7 @@ func (h *Handler) RequestAntigravityToken(c *gin.Context) {
 			projectID = strings.TrimSpace(options.target.projectID)
 		}
 		if projectID == "" {
-			fetchedProjectID, errProject := authSvc.FetchProjectID(ctx, accessToken)
+			fetchedProjectID, errProject := authSvc.FetchProjectID(loginCtx, accessToken)
 			if errProject != nil {
 				log.Errorf("antigravity: failed to fetch project ID: %v", oauthErrorForDiagnostics(ctx, errProject))
 				setOAuthSessionError(state, "Failed to fetch project ID")
@@ -4659,7 +4687,11 @@ func (h *Handler) RequestAntigravityToken(c *gin.Context) {
 		savedPath, errSave := h.saveOAuthTokenRecord(ctx, flowCfg.AuthDir, state, "antigravity", record)
 		if errSave != nil {
 			log.Errorf("Failed to save token to file: %v", oauthErrorForDiagnostics(ctx, errSave))
-			setOAuthSaveError(state, errSave, "Failed to save token to file")
+			message := "Authorization granted; check credential storage and sign in again"
+			if savedPath != "" {
+				message = "Credential saved; authentication synchronization did not complete"
+			}
+			setOAuthSaveError(state, errSave, message)
 			return
 		}
 
@@ -5212,6 +5244,7 @@ func ensureGeminiProjectsEnabled(ctx context.Context, httpClient *http.Client, p
 }
 
 func (h *Handler) GetAuthStatus(c *gin.Context) {
+	c.Header("Cache-Control", "no-store")
 	state := strings.TrimSpace(c.Query("state"))
 	if state == "" {
 		c.JSON(http.StatusBadRequest, gin.H{"status": "error", "error": "state is required"})
@@ -5231,23 +5264,33 @@ func (h *Handler) GetAuthStatus(c *gin.Context) {
 		c.JSON(status, gin.H{"status": "error", "phase": "error", "error": "oauth initiator does not match"})
 		return
 	}
-	if session.Completed {
-		payload := gin.H{"status": "ok", "phase": "success"}
-		if session.Receipt.AuthID != "" {
-			payload["saved"] = true
-			payload["adopted"] = true
-			payload["credential"] = session.Receipt
-		}
-		c.JSON(http.StatusOK, payload)
-		return
-	}
-	if session.Status != "" {
-		c.JSON(http.StatusOK, gin.H{"status": "error", "phase": "error", "error": session.Status})
-		return
-	}
 	payload := gin.H{"status": "wait", "phase": oauthSessionPhase(session)}
-	if session.Source == oauthSessionSourcePlugin && session.Message != "" {
+	switch {
+	case session.Completed:
+		payload["status"] = "ok"
+	case session.Status != "":
+		payload = gin.H{"status": "error", "phase": "error", "error": session.Status}
+	case session.Source == oauthSessionSourcePlugin && session.Message != "":
 		payload["message"] = session.Message
+	}
+	if session.Authorized {
+		payload["authorized"] = true
+	}
+	if session.Saved {
+		payload["saved"], payload["adopted"] = true, false
+	}
+	if receipt := session.Receipt; receipt.AuthID != "" && (session.Completed || session.Status != "") {
+		if session.Completed && receipt.digest != "" && h.authManager != nil {
+			if current, found := h.authManager.GetByID(receipt.AuthID); found && !isRuntimeOnlyAuth(current) &&
+				current.Attributes[coreauth.PersistedSHA256Attribute] == receipt.digest &&
+				current.FileName == receipt.Name && current.EnsureIndex() == receipt.AuthIndex &&
+				normalizeAuthProvider(current.Provider) == normalizeAuthProvider(session.Provider) {
+				receipt.Generation = current.Generation
+			}
+		}
+		payload["credential"] = receipt
+		payload["saved"] = true
+		payload["adopted"] = session.Completed && receipt.Generation != 0
 	}
 	c.JSON(http.StatusOK, payload)
 }

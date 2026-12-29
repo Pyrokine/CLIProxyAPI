@@ -211,8 +211,10 @@ func (h *Handler) APICall(c *gin.Context) {
 			if !customClaudeProbe {
 				c.JSON(
 					http.StatusForbidden,
-					gin.H{"error": "$TOKEN$ can only be used with known provider domains or " +
-						"a bound Claude discovery/connectivity probe"},
+					gin.H{
+						"error": "$TOKEN$ can only be used with known provider domains or " +
+							"a bound Claude discovery/connectivity probe",
+					},
 				)
 				return
 			}
@@ -278,6 +280,7 @@ func (h *Handler) APICall(c *gin.Context) {
 			}
 		}
 		var proceed bool
+		antigravity.ApplyAccountTrack(req, observedAuth.Metadata)
 		pauseGeneration, proceed = h.checkAntigravityAPICall(c, observedAuth, req)
 		if !proceed {
 			return
@@ -974,11 +977,10 @@ func (h *Handler) refreshAntigravityOAuthAccessToken(
 	if tokenURL == "" {
 		tokenURL = "https://oauth2.googleapis.com/token"
 	}
-	form := url.Values{}
-	form.Set("client_id", antigravity.ClientID)
-	form.Set("client_secret", antigravity.ClientSecret)
-	form.Set("grant_type", "refresh_token")
-	form.Set("refresh_token", refreshToken)
+	form, errForm := antigravity.RefreshForm(auth.Metadata, refreshToken)
+	if errForm != nil {
+		return "", errForm
+	}
 
 	req, errReq := http.NewRequestWithContext(ctx, http.MethodPost, tokenURL, strings.NewReader(form.Encode()))
 	if errReq != nil {
@@ -987,8 +989,9 @@ func (h *Handler) refreshAntigravityOAuthAccessToken(
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 
 	httpClient := &http.Client{
-		Timeout:   defaultAPICallTimeout,
-		Transport: h.apiCallTransport(cfg, auth, requestProxyURL),
+		Timeout:       defaultAPICallTimeout,
+		Transport:     h.apiCallTransport(cfg, auth, requestProxyURL),
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
 	resp, errDo := httpClient.Do(req)
 	if errDo != nil {
@@ -1005,18 +1008,10 @@ func (h *Handler) refreshAntigravityOAuthAccessToken(
 		return "", errRead
 	}
 	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
-		return "", fmt.Errorf(
-			"antigravity oauth token refresh failed: status %d: %s", resp.StatusCode,
-			strings.TrimSpace(string(bodyBytes)),
-		)
+		return "", fmt.Errorf("antigravity oauth token refresh failed: status %d", resp.StatusCode)
 	}
 
-	var tokenResp struct {
-		AccessToken  string `json:"access_token"`
-		RefreshToken string `json:"refresh_token"`
-		ExpiresIn    int64  `json:"expires_in"`
-		TokenType    string `json:"token_type"`
-	}
+	var tokenResp antigravity.TokenResponse
 	if errUnmarshal := json.Unmarshal(bodyBytes, &tokenResp); errUnmarshal != nil {
 		return "", errUnmarshal
 	}
@@ -1024,9 +1019,11 @@ func (h *Handler) refreshAntigravityOAuthAccessToken(
 	if strings.TrimSpace(tokenResp.AccessToken) == "" {
 		return "", fmt.Errorf("antigravity oauth token refresh returned empty access_token")
 	}
-
-	if auth.Metadata == nil {
-		auth.Metadata = make(map[string]any)
+	if errScope := antigravity.ValidateRefreshScope(metadata, tokenResp.Scope); errScope != nil {
+		return "", errScope
+	}
+	if scope := strings.TrimSpace(tokenResp.Scope); scope != "" {
+		metadata["scope"] = scope
 	}
 	now := time.Now()
 	auth.Metadata["access_token"] = strings.TrimSpace(tokenResp.AccessToken)

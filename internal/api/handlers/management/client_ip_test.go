@@ -69,17 +69,24 @@ func TestResolveManagementClientAddressForwardedLoopbackIsNotLocal(t *testing.T)
 	}
 }
 
-func TestMiddlewareTrustedProxyRateLimitIsolatesClients(t *testing.T) {
+func trustedProxyEngine(t *testing.T, remote bool, secret, password string) (*gin.Engine, *Handler) {
+	t.Helper()
 	t.Setenv("MANAGEMENT_PASSWORD", "")
 	cfg := &config.Config{}
-	cfg.RemoteManagement.AllowRemote = true
+	cfg.RemoteManagement.AllowRemote = remote
 	cfg.RemoteManagement.TrustedProxies = []string{"127.0.0.1/32"}
-	h := NewHandler(cfg, "", nil, withEnvSecret("correct"))
+	h := NewHandler(cfg, "", nil, withEnvSecret(secret))
+	h.localPassword = password
 	t.Cleanup(func() { _ = h.Close() })
 
 	engine := gin.New()
 	engine.Use(h.middleware())
 	engine.GET("/test", func(c *gin.Context) { c.Status(http.StatusOK) })
+	return engine, h
+}
+
+func TestMiddlewareTrustedProxyRateLimitIsolatesClients(t *testing.T) {
+	engine, _ := trustedProxyEngine(t, true, "correct", "")
 
 	for i := range managementMaxFailures {
 		rec := httptest.NewRecorder()
@@ -107,16 +114,7 @@ func TestMiddlewareTrustedProxyRateLimitIsolatesClients(t *testing.T) {
 }
 
 func TestMiddlewareMalformedTrustedHeaderCannotUseLocalPassword(t *testing.T) {
-	t.Setenv("MANAGEMENT_PASSWORD", "")
-	cfg := &config.Config{}
-	cfg.RemoteManagement.TrustedProxies = []string{"127.0.0.1/32"}
-	h := NewHandler(cfg, "", nil, withEnvSecret(""))
-	h.localPassword = "local-pass"
-	t.Cleanup(func() { _ = h.Close() })
-
-	engine := gin.New()
-	engine.Use(h.middleware())
-	engine.GET("/test", func(c *gin.Context) { c.Status(http.StatusOK) })
+	engine, _ := trustedProxyEngine(t, false, "", "local-pass")
 
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodGet, "/test", nil)
@@ -130,16 +128,7 @@ func TestMiddlewareMalformedTrustedHeaderCannotUseLocalPassword(t *testing.T) {
 }
 
 func TestMiddlewareMalformedTrustedHeaderDoesNotBanDirectLocalClient(t *testing.T) {
-	t.Setenv("MANAGEMENT_PASSWORD", "")
-	cfg := &config.Config{}
-	cfg.RemoteManagement.TrustedProxies = []string{"127.0.0.1/32"}
-	h := NewHandler(cfg, "", nil, withEnvSecret(""))
-	h.localPassword = "local-pass"
-	t.Cleanup(func() { _ = h.Close() })
-
-	engine := gin.New()
-	engine.Use(h.middleware())
-	engine.GET("/test", func(c *gin.Context) { c.Status(http.StatusOK) })
+	engine, h := trustedProxyEngine(t, false, "", "local-pass")
 
 	for i := range managementMaxFailures {
 		rec := httptest.NewRecorder()
@@ -186,16 +175,7 @@ func TestMiddlewareMalformedTrustedHeaderDoesNotBanDirectLocalClient(t *testing.
 }
 
 func TestMiddlewareInternalTokenBypassesTrustedPeerBan(t *testing.T) {
-	t.Setenv("MANAGEMENT_PASSWORD", "")
-	cfg := &config.Config{}
-	cfg.RemoteManagement.AllowRemote = true
-	cfg.RemoteManagement.TrustedProxies = []string{"127.0.0.1/32"}
-	h := NewHandler(cfg, "", nil, withEnvSecret("correct"))
-	t.Cleanup(func() { _ = h.Close() })
-
-	engine := gin.New()
-	engine.Use(h.middleware())
-	engine.GET("/test", func(c *gin.Context) { c.Status(http.StatusOK) })
+	engine, h := trustedProxyEngine(t, true, "correct", "")
 
 	for i := range managementMaxFailures {
 		rec := httptest.NewRecorder()
@@ -225,16 +205,7 @@ func TestMiddlewareInternalTokenBypassesTrustedPeerBan(t *testing.T) {
 }
 
 func TestMiddlewareInternalTokenDoesNotResetTrustedPeerFailures(t *testing.T) {
-	t.Setenv("MANAGEMENT_PASSWORD", "")
-	cfg := &config.Config{}
-	cfg.RemoteManagement.AllowRemote = true
-	cfg.RemoteManagement.TrustedProxies = []string{"127.0.0.1/32"}
-	h := NewHandler(cfg, "", nil, withEnvSecret("correct"))
-	t.Cleanup(func() { _ = h.Close() })
-
-	engine := gin.New()
-	engine.Use(h.middleware())
-	engine.GET("/test", func(c *gin.Context) { c.Status(http.StatusOK) })
+	engine, h := trustedProxyEngine(t, true, "correct", "")
 
 	for i := range managementMaxFailures - 1 {
 		rec := httptest.NewRecorder()

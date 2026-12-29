@@ -84,8 +84,7 @@ func TestManagementPublicTargetsRejectZonedPrivateAddressesBeforeNetwork(t *test
 								dials.Store(0)
 								var recorder *httptest.ResponseRecorder
 								wantStatus := http.StatusOK
-								switch operation {
-								case "api-call":
+								if operation == "api-call" {
 									handler := newConfigListTestHandler(t, &config.Config{})
 									payload, err := json.Marshal(
 										map[string]any{
@@ -104,7 +103,7 @@ func TestManagementPublicTargetsRejectZonedPrivateAddressesBeforeNetwork(t *test
 											wantStatus = http.StatusBadGateway
 										}
 									}
-								case "quota/fetch":
+								} else {
 									handler, manager, auth := newManagementQuotaHandler(
 										t, &managementQuotaHost{provider: "synthetic-provider"},
 									)

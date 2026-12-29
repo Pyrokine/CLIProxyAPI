@@ -823,6 +823,9 @@ func (e *AntigravityExecutor) prepareHTTPAuthorization(
 	if updated != nil {
 		auth = updated
 	}
+	if auth != nil {
+		antigravity.ApplyAccountTrack(req, auth.Metadata)
+	}
 	return auth, nil
 }
 
@@ -2958,6 +2961,7 @@ func (e *AntigravityExecutor) CountTokens(
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
 	util.ApplyCredentialHeader(httpReq, "Authorization", "Bearer "+token)
+	antigravity.ApplyAccountTrack(httpReq, auth.Metadata)
 	httpReq.Header.Set("User-Agent", resolveUserAgent(auth))
 	if host := resolveHost(base); host != "" {
 		httpReq.Host = host
@@ -3134,6 +3138,7 @@ func FetchAntigravityModels(
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
 	util.ApplyCredentialHeader(httpReq, "Authorization", "Bearer "+token)
+	antigravity.ApplyAccountTrack(httpReq, auth.Metadata)
 	httpReq.Header.Set("User-Agent", resolveUserAgent(auth))
 	if host := resolveHost(baseURL); host != "" {
 		httpReq.Host = host
@@ -3375,8 +3380,14 @@ func (e *AntigravityExecutor) refreshToken(
 		return nil, err
 	}
 
+	key := strings.Join(
+		[]string{
+			auth.ID, metaStringValue(auth.Metadata, "oauth_client"), metaStringValue(auth.Metadata, "client_id"),
+			fmt.Sprint(auth.Metadata["unified"]), metaStringValue(auth.Metadata, "scope"), refreshToken,
+		}, "\x00",
+	)
 	result, errRefresh, _ := antigravityRefreshGroup.Do(
-		refreshToken, func() (any, error) {
+		key, func() (any, error) {
 			refreshCtx, cancel := context.WithTimeout(
 				context.WithoutCancel(ctx), antigravityCredentialAcquisitionTimeout,
 			)
@@ -3437,11 +3448,10 @@ func (e *AntigravityExecutor) refreshTokenSingleFlight(
 	auth *cliproxyauth.Auth,
 	refreshToken string,
 ) (*antigravityTokenRefreshData, error) {
-	form := url.Values{}
-	form.Set("client_id", antigravity.ClientID)
-	form.Set("client_secret", antigravity.ClientSecret)
-	form.Set("grant_type", "refresh_token")
-	form.Set("refresh_token", refreshToken)
+	form, errForm := antigravity.RefreshForm(auth.Metadata, refreshToken)
+	if errForm != nil {
+		return nil, errForm
+	}
 
 	httpReq, errReq := http.NewRequestWithContext(
 		ctx, http.MethodPost, "https://oauth2.googleapis.com/token", strings.NewReader(form.Encode()),
@@ -3455,6 +3465,7 @@ func (e *AntigravityExecutor) refreshTokenSingleFlight(
 	httpReq.Header.Set("User-Agent", "Go-http-client/2.0")
 
 	httpClient := newAntigravityHTTPClient(ctx, e.cfg, auth, 0)
+	httpClient.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	httpResp, errDo := httpClient.Do(httpReq)
 	if errDo != nil {
 		return nil, antigravityRequestError(ctx, errDo)
@@ -3493,6 +3504,12 @@ func (e *AntigravityExecutor) refreshTokenSingleFlight(
 	var tokenResp antigravityTokenRefreshData
 	if errUnmarshal := json.Unmarshal(bodyBytes, &tokenResp); errUnmarshal != nil {
 		return nil, markResponseStarted(errUnmarshal)
+	}
+	if strings.TrimSpace(tokenResp.AccessToken) == "" {
+		return nil, markResponseStarted(errors.New("antigravity: empty refreshed access token"))
+	}
+	if errScope := antigravity.ValidateRefreshScope(auth.Metadata, tokenResp.Scope); errScope != nil {
+		return nil, markResponseStarted(errScope)
 	}
 	return &tokenResp, nil
 }
@@ -3667,6 +3684,7 @@ func (e *AntigravityExecutor) updateAntigravityCreditsBalance(
 		return
 	}
 	util.ApplyCredentialHeader(httpReq, "Authorization", "Bearer "+token)
+	antigravity.ApplyAccountTrack(httpReq, auth.Metadata)
 	httpReq.Header.Set("Content-Type", "application/json")
 	httpReq.Header.Set("User-Agent", userAgent)
 	httpReq.Header.Set("Accept", "*/*")
@@ -3841,6 +3859,10 @@ type antigravityDiscoveryTraceTransport struct {
 
 func (t antigravityDiscoveryTraceTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	ctx := req.Context()
+	if t.auth != nil {
+		req = req.Clone(ctx)
+		antigravity.ApplyAccountTrack(req, t.auth.Metadata)
+	}
 	generation, err := CheckAntigravityTOSForRequest(ctx, t.auth, req)
 	if err != nil {
 		return nil, err
@@ -4342,6 +4364,9 @@ func (e *AntigravityExecutor) buildRequest(
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
 	util.ApplyCredentialHeader(httpReq, "Authorization", "Bearer "+token)
+	if auth != nil {
+		antigravity.ApplyAccountTrack(httpReq, auth.Metadata)
+	}
 	httpReq.Header.Set("User-Agent", resolveUserAgent(auth))
 	if host := resolveHost(base); host != "" {
 		httpReq.Host = host

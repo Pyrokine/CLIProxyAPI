@@ -57,8 +57,10 @@ func (AntigravityAuthenticator) Login(ctx context.Context, cfg *config.Config, o
 		callbackPort = opts.CallbackPort
 	}
 
-	authSvc := antigravity.NewAuth(cfg, nil)
-
+	authSvc, err := antigravity.NewLogin(cfg, nil)
+	if err != nil {
+		return nil, err
+	}
 	state, err := misc.GenerateRandomState()
 	if err != nil {
 		return nil, fmt.Errorf("antigravity: failed to generate state: %w", err)
@@ -103,6 +105,8 @@ func (AntigravityAuthenticator) Login(ctx context.Context, cfg *config.Config, o
 		return nil, fmt.Errorf("antigravity: missing authorization code")
 	}
 
+	ctx, cancelLogin := context.WithTimeout(ctx, time.Minute)
+	defer cancelLogin()
 	tokenResp, errToken := authSvc.ExchangeCodeForTokens(ctx, cbRes.Code, redirectURI)
 	if errToken != nil {
 		return nil, fmt.Errorf("antigravity: token exchange failed: %w", errToken)
@@ -134,15 +138,7 @@ func (AntigravityAuthenticator) Login(ctx context.Context, cfg *config.Config, o
 
 	fmt.Println("Antigravity authentication successful")
 	fmt.Printf("Using GCP project: %s\n", util.HideAPIKey(projectID))
-	return BuildAntigravityAuth(
-		&AntigravityTokenResponse{
-			AccessToken:  tokenResp.AccessToken,
-			RefreshToken: tokenResp.RefreshToken,
-			ExpiresIn:    tokenResp.ExpiresIn,
-			TokenType:    tokenResp.TokenType,
-			Scope:        tokenResp.Scope,
-		}, email, projectID,
-	), nil
+	return antigravityRecord(tokenResp, email, projectID), nil
 }
 
 type antigravityCallback struct {
@@ -296,13 +292,18 @@ func BuildAntigravityAuth(
 	if tokenResp == nil {
 		return nil
 	}
-	internalTokenResp := &antigravity.TokenResponse{
-		AccessToken:  tokenResp.AccessToken,
-		RefreshToken: tokenResp.RefreshToken,
-		ExpiresIn:    tokenResp.ExpiresIn,
-		TokenType:    tokenResp.TokenType,
-		Scope:        tokenResp.Scope,
-	}
+	return antigravityRecord(
+		&antigravity.TokenResponse{
+			AccessToken:  tokenResp.AccessToken,
+			RefreshToken: tokenResp.RefreshToken,
+			ExpiresIn:    tokenResp.ExpiresIn,
+			TokenType:    tokenResp.TokenType,
+			Scope:        tokenResp.Scope,
+		}, email, projectID,
+	)
+}
+
+func antigravityRecord(internalTokenResp *antigravity.TokenResponse, email, projectID string) *coreauth.Auth {
 	email = strings.TrimSpace(email)
 	projectID = strings.TrimSpace(projectID)
 	fileName := antigravity.CredentialFileName(email)
