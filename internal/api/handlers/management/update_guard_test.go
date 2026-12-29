@@ -410,6 +410,20 @@ func TestRunUpdateGuardRestoresBinaryWhenStateFailsAfterInstall(t *testing.T) {
 	}
 }
 
+func checkGuardLaunch(t *testing.T, name string, args []string, token string, session updateGuardSession) {
+	t.Helper()
+	if name != "systemd-run" {
+		t.Fatalf("launch command = %q", name)
+	}
+	command := strings.Join(args, " ")
+	if strings.Contains(command, token) {
+		t.Fatal("systemd-run arguments contain update health token")
+	}
+	if !strings.Contains(command, session.GuardUnit) || !strings.Contains(command, session.AttemptID) {
+		t.Fatalf("systemd-run arguments = %q", command)
+	}
+}
+
 func TestLaunchUpdateGuardFailureDoesNotReplaceExecutable(t *testing.T) {
 	store := openUpdateGuardTestStore(t)
 	now := time.Date(2026, 9, 5, 15, 0, 0, 0, time.UTC)
@@ -419,16 +433,7 @@ func TestLaunchUpdateGuardFailureDoesNotReplaceExecutable(t *testing.T) {
 	clock := &updateGuardTestClock{current: now}
 	runtime := updateGuardTestRuntime(clock, session.ExecutablePath)
 	runtime.runCommand = func(_ context.Context, name string, args ...string) error {
-		if name != "systemd-run" {
-			t.Fatalf("launch command = %q", name)
-		}
-		command := strings.Join(args, " ")
-		if strings.Contains(command, token) {
-			t.Fatal("systemd-run arguments contain update health token")
-		}
-		if !strings.Contains(command, session.GuardUnit) || !strings.Contains(command, session.AttemptID) {
-			t.Fatalf("systemd-run arguments = %q", command)
-		}
+		checkGuardLaunch(t, name, args, token, session)
 		return errors.New("systemd-run failed")
 	}
 	err := launchUpdateGuard(context.Background(), store, session, runtime)
@@ -476,16 +481,7 @@ func TestLaunchUpdateGuardReturnsAfterGuardClaimsSession(t *testing.T) {
 	runtime := updateGuardTestRuntime(clock, session.ExecutablePath)
 	var launched bool
 	runtime.runCommand = func(_ context.Context, name string, args ...string) error {
-		if name != "systemd-run" {
-			t.Fatalf("launch command = %q", name)
-		}
-		command := strings.Join(args, " ")
-		if strings.Contains(command, token) {
-			t.Fatal("systemd-run arguments contain update health token")
-		}
-		if !strings.Contains(command, session.GuardUnit) || !strings.Contains(command, session.AttemptID) {
-			t.Fatalf("systemd-run arguments = %q", command)
-		}
+		checkGuardLaunch(t, name, args, token, session)
 		launched = true
 		return nil
 	}

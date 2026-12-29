@@ -250,7 +250,6 @@ type serverOptionConfig struct {
 	routerConfigurator        func(*gin.Engine, *handlers.BaseAPIHandler, *config.Config)
 	requestLoggerFactory      func(*config.Config, string) logging.RequestLogger
 	localPassword             string
-	keepAliveEnabled          bool
 	keepAliveTimeout          time.Duration
 	keepAliveOnTimeout        func()
 	postAuthHook              auth.PostAuthHook
@@ -263,6 +262,7 @@ type serverOptionConfig struct {
 	usageQueue                *redisqueue.Queue
 	usageStatisticsToggle     func(bool)
 	homeClientProvider        func() *home.Client
+	keepAliveEnabled          bool
 	exampleAPIKeySafeMode     bool
 }
 

@@ -10,6 +10,7 @@ import (
 // InFlightSnapshot reports standalone requests by provider. The empty provider
 // key counts requests still awaiting their first selection.
 type InFlightSnapshot struct {
+	Observable      bool             `json:"observable"`
 	InFlight        int64            `json:"in_flight"`
 	OldestStartedAt time.Time        `json:"oldest_started_at,omitzero"`
 	ByProvider      map[string]int64 `json:"by_provider"`
@@ -102,6 +103,7 @@ func (m *Manager) InFlightSnapshot() InFlightSnapshot {
 	if m == nil || m.HomeEnabled() {
 		return snapshot
 	}
+	snapshot.Observable = true
 	t := &m.standaloneInFlight
 	t.mu.Lock()
 	snapshot.InFlight = int64(len(t.pending))

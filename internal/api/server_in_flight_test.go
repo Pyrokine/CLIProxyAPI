@@ -65,19 +65,23 @@ func TestStandaloneInFlightManagementRoute(t *testing.T) {
 	if login.Code != http.StatusCreated || json.Unmarshal(login.Body.Bytes(), &session) != nil || session.Token == "" {
 		t.Fatalf("management login did not issue a session: status %d", login.Code)
 	}
-	assertEmpty := func(key, token string) {
+	assertEmpty := func(key, token string, observable bool) {
 		t.Helper()
 		got := requestInFlightManagement(s, http.MethodGet, inFlightManagementPath, key, token)
+		var snapshot auth.InFlightSnapshot
+		var fields map[string]json.RawMessage
 		if got.Code != http.StatusOK || got.Header().Get("Cache-Control") != "no-store" ||
-			got.Body.String() != `{"in_flight":0,"by_provider":{}}` {
+			json.Unmarshal(got.Body.Bytes(), &snapshot) != nil || snapshot.Observable != observable ||
+			snapshot.InFlight != 0 || snapshot.ByProvider == nil || len(snapshot.ByProvider) != 0 ||
+			json.Unmarshal(got.Body.Bytes(), &fields) != nil || len(fields) != 3 || fields["observable"] == nil {
 			t.Fatalf("empty management snapshot returned %d, %v, %s", got.Code, got.Header(), got.Body.String())
 		}
 	}
-	assertEmpty("", session.Token)
+	assertEmpty("", session.Token, true)
 	s.handlers.AuthManager.SetConfig(&config.Config{Home: config.HomeConfig{Enabled: true}})
-	assertEmpty(inFlightManagementKey, "")
+	assertEmpty(inFlightManagementKey, "", false)
 	s.handlers.AuthManager = nil
-	assertEmpty(inFlightManagementKey, "")
+	assertEmpty(inFlightManagementKey, "", false)
 
 	for _, route := range []struct{ method, path string }{
 		{http.MethodGet, "/v8/management/observability/requests/in-flight"},
@@ -176,12 +180,13 @@ func TestStandaloneInFlightReadBackBeforeTerminalFlush(t *testing.T) {
 						)
 						var snapshot auth.InFlightSnapshot
 						if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &snapshot) != nil ||
-							snapshot.InFlight != 1 || !maps.Equal(snapshot.ByProvider, map[string]int64{"other": 1}) ||
+							!snapshot.Observable || snapshot.InFlight != 1 ||
+							!maps.Equal(snapshot.ByProvider, map[string]int64{"other": 1}) ||
 							snapshot.OldestStartedAt.IsZero() || snapshot.OldestStartedAt.Location() != time.UTC {
 							t.Fatalf("snapshot before terminal flush returned %d, %s", rec.Code, rec.Body.String())
 						}
 						var fields map[string]json.RawMessage
-						if err := json.Unmarshal(rec.Body.Bytes(), &fields); err != nil || len(fields) != 3 {
+						if err := json.Unmarshal(rec.Body.Bytes(), &fields); err != nil || len(fields) != 4 {
 							t.Fatalf("unexpected management fields: %v", fields)
 						}
 						for _, private := range []string{
@@ -224,7 +229,8 @@ func TestStandaloneInFlightReadBackBeforeTerminalFlush(t *testing.T) {
 					rec := requestInFlightManagement(
 						s, http.MethodGet, inFlightManagementPath, inFlightManagementKey, "",
 					)
-					if rec.Code == http.StatusOK && rec.Body.String() == `{"in_flight":0,"by_provider":{}}` {
+					if rec.Code == http.StatusOK &&
+						rec.Body.String() == `{"observable":true,"in_flight":0,"by_provider":{}}` {
 						break
 					}
 					select {
