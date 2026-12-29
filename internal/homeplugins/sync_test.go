@@ -116,6 +116,23 @@ func TestHomePluginFileIdentityIgnoresCase(t *testing.T) {
 	}
 }
 
+func TestHomePluginFileUsesPlatformExtensionAndLegacyNames(t *testing.T) {
+	const path = "_Legacy-v1.2.DLL"
+	file, ok := pluginFileFromPath(path, ".dll")
+	if !ok || file.ID != "_legacy" || file.Version != "1.2" || file.Path != path {
+		t.Fatalf("legacy plugin = %+v, ok = %t", file, ok)
+	}
+	if _, ok := internalpluginstore.ParsePluginFile(path, ".dll"); ok {
+		t.Fatal("installer accepted a legacy ID")
+	}
+	if _, ok := pluginFileFromPath(path, ".so"); ok {
+		t.Fatal("unexpected platform extension")
+	}
+	if _, ok := pluginFileFromPath("alpha-v1.DLL.bak", ""); ok {
+		t.Fatal("backup file treated as a library")
+	}
+}
+
 func TestDeleteWithReportRejectsPendingInstall(t *testing.T) {
 	root := t.TempDir()
 	rootLock, errLock := sdkpluginstore.LockRoot(root)

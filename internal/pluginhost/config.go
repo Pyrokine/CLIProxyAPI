@@ -97,20 +97,20 @@ func desiredPluginVersions(items map[string]runtimeItemConfig) map[string]string
 }
 
 func pluginConfigDesiredVersion(item config.PluginInstanceConfig) string {
-	storeNode := yamlMappingValue(&item.Raw, "store")
+	storeNode := config.YAMLMappingValue(&item.Raw, "store")
 	if storeNode == nil {
 		return ""
 	}
 	if version := normalizePluginDesiredVersion(
 		yamlScalarString(
-			yamlMappingValue(
+			config.YAMLMappingValue(
 				storeNode, "version",
 			),
 		),
 	); version != "" {
 		return version
 	}
-	return normalizePluginDesiredVersion(yamlScalarString(yamlMappingValue(storeNode, "release-tag")))
+	return normalizePluginDesiredVersion(yamlScalarString(config.YAMLMappingValue(storeNode, "release-tag")))
 }
 
 func normalizePluginDesiredVersion(version string) string {
@@ -136,18 +136,6 @@ func yamlScalarString(node *yaml.Node) string {
 		return ""
 	}
 	return strings.TrimSpace(value)
-}
-
-func yamlMappingValue(node *yaml.Node, key string) *yaml.Node {
-	if node == nil || node.Kind != yaml.MappingNode {
-		return nil
-	}
-	for index := 0; index+1 < len(node.Content); index += 2 {
-		if node.Content[index] != nil && node.Content[index].Value == key {
-			return node.Content[index+1]
-		}
-	}
-	return nil
 }
 
 func runtimeConfigYAML(item config.PluginInstanceConfig, enabled bool) []byte {

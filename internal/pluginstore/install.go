@@ -811,26 +811,27 @@ type pluginFileInfo struct {
 	Version string
 }
 
-func pluginFileInfoFromPath(filePath string, requiredExtension string) (pluginFileInfo, bool) {
+// LibraryStem strips the platform extension before the caller applies its ID and version rules.
+func LibraryStem(filePath, requiredExtension string) (string, bool) {
 	base := filepath.Base(filePath)
-	lowerBase := strings.ToLower(base)
 	extension := strings.TrimSpace(requiredExtension)
-	if extension != "" {
-		if !strings.HasSuffix(lowerBase, strings.ToLower(extension)) {
-			return pluginFileInfo{}, false
+	if extension == "" {
+		if !hasDynamicLibraryExtension(base) {
+			return "", false
 		}
-	} else {
-		for _, candidateExtension := range []string{".so", ".dylib", ".dll"} {
-			if strings.HasSuffix(lowerBase, candidateExtension) {
-				extension = candidateExtension
-				break
-			}
-		}
-		if extension == "" {
-			return pluginFileInfo{}, false
-		}
+		extension = filepath.Ext(base)
+	} else if len(base) < len(extension) || !strings.HasSuffix(strings.ToLower(base), strings.ToLower(extension)) {
+		return "", false
 	}
-	name := base[:len(base)-len(extension)]
+	return base[:len(base)-len(extension)], true
+}
+
+// ParsePluginFile identifies a native plugin binary using the installer's ID and version rules.
+func ParsePluginFile(filePath string, requiredExtension string) (pluginFileInfo, bool) {
+	name, ok := LibraryStem(filePath, requiredExtension)
+	if !ok {
+		return pluginFileInfo{}, false
+	}
 	id := name
 	version := ""
 	if versionIndex := strings.LastIndex(name, "-v"); versionIndex > 0 {

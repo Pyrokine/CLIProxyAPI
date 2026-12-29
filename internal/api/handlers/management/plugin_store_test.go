@@ -542,19 +542,17 @@ func performSamplePluginDelete(h *Handler) *httptest.ResponseRecorder {
 	return rec
 }
 
-func TestDeletePluginRemovesFileAndConfig(t *testing.T) {
+func newPluginDeleteHandler(t *testing.T, root string) (*Handler, string) {
+	t.Helper()
 	gin.SetMode(gin.TestMode)
-
-	root := t.TempDir()
 	pluginsDir := filepath.Join(root, "plugins")
 	pluginPath := writeSamplePluginArtifact(t, pluginsDir)
 	configPath := filepath.Join(root, "config.yaml")
-	if err := os.WriteFile(
+	if errWrite := os.WriteFile(
 		configPath, []byte("plugins:\n  enabled: true\n  dir: "+pluginsDir+"\n"), 0o600,
-	); err != nil {
-		t.Fatalf("WriteFile(config) error = %v", err)
+	); errWrite != nil {
+		t.Fatalf("WriteFile(config) error = %v", errWrite)
 	}
-
 	cfg := &config.Config{
 		Plugins: config.PluginsConfig{
 			Enabled: true,
@@ -566,7 +564,11 @@ func TestDeletePluginRemovesFileAndConfig(t *testing.T) {
 			},
 		},
 	}
-	h := &Handler{cfg: cfg, configFilePath: configPath}
+	return &Handler{cfg: cfg, configFilePath: configPath}, pluginPath
+}
+
+func TestDeletePluginRemovesFileAndConfig(t *testing.T) {
+	h, pluginPath := newPluginDeleteHandler(t, t.TempDir())
 
 	rec := performSamplePluginDelete(h)
 
@@ -777,26 +779,7 @@ func TestDeletePluginReportsArtifactCommitFailure(t *testing.T) {
 
 func newPluginDeleteRuntimeFixture(t *testing.T, root string) (*Handler, *fakePluginRuntimeHost, string) {
 	t.Helper()
-	gin.SetMode(gin.TestMode)
-	pluginsDir := filepath.Join(root, "plugins")
-	pluginPath := writeSamplePluginArtifact(t, pluginsDir)
-	configPath := filepath.Join(root, "config.yaml")
-	if errWrite := os.WriteFile(
-		configPath, []byte("plugins:\n  enabled: true\n  dir: "+pluginsDir+"\n"), 0o600,
-	); errWrite != nil {
-		t.Fatalf("WriteFile(config) error = %v", errWrite)
-	}
-	cfg := &config.Config{
-		Plugins: config.PluginsConfig{
-			Enabled: true,
-			Dir:     pluginsDir,
-			Configs: map[string]config.PluginInstanceConfig{
-				"sample-provider": pluginConfigFromYAML(
-					t, "enabled: true\nstore:\n  id: sample-provider\n  version: v0.2.0\n",
-				),
-			},
-		},
-	}
+	h, pluginPath := newPluginDeleteHandler(t, root)
 	host := &fakePluginRuntimeHost{
 		busy:         true,
 		unloadResult: true,
@@ -804,35 +787,14 @@ func newPluginDeleteRuntimeFixture(t *testing.T, root string) (*Handler, *fakePl
 			ID: "sample-provider", Path: pluginPath, Version: "0.2.0", OperationEpoch: 1,
 		},
 	}
-	return &Handler{cfg: cfg, configFilePath: configPath, pluginHost: host}, host, pluginPath
+	h.pluginHost = host
+	return h, host, pluginPath
 }
 
 func TestDeletePluginUnloadsRuntimeAfterDeletingFileAndConfig(t *testing.T) {
-	gin.SetMode(gin.TestMode)
-
-	root := t.TempDir()
-	pluginsDir := filepath.Join(root, "plugins")
-	pluginPath := writeSamplePluginArtifact(t, pluginsDir)
-	configPath := filepath.Join(root, "config.yaml")
-	if err := os.WriteFile(
-		configPath, []byte("plugins:\n  enabled: true\n  dir: "+pluginsDir+"\n"), 0o600,
-	); err != nil {
-		t.Fatalf("WriteFile(config) error = %v", err)
-	}
-
-	cfg := &config.Config{
-		Plugins: config.PluginsConfig{
-			Enabled: true,
-			Dir:     pluginsDir,
-			Configs: map[string]config.PluginInstanceConfig{
-				"sample-provider": pluginConfigFromYAML(
-					t, "enabled: true\nstore:\n  id: sample-provider\n  version: v0.2.0\n",
-				),
-			},
-		},
-	}
+	h, pluginPath := newPluginDeleteHandler(t, t.TempDir())
 	host := &fakePluginRuntimeHost{busy: true, unloadResult: true}
-	h := &Handler{cfg: cfg, configFilePath: configPath, pluginHost: host}
+	h.pluginHost = host
 	host.onUnload = func() {
 		if _, errStat := os.Stat(pluginPath); !os.IsNotExist(errStat) {
 			t.Fatalf("plugin artifact was visible during runtime unload: %v", errStat)
@@ -1009,38 +971,14 @@ func TestDeletePluginDoesNotUnloadSupersedingRuntimeIdentity(t *testing.T) {
 }
 
 func TestDeletePluginDetachesRuntimeAfterCommittedSyncFailure(t *testing.T) {
-	gin.SetMode(gin.TestMode)
-	root := t.TempDir()
-	pluginsDir := filepath.Join(root, "plugins")
-	pluginPath := writeSamplePluginArtifact(t, pluginsDir)
-	configPath := filepath.Join(root, "config.yaml")
-	if errWrite := os.WriteFile(
-		configPath, []byte("plugins:\n  enabled: true\n  dir: "+pluginsDir+"\n"), 0o600,
-	); errWrite != nil {
-		t.Fatalf("WriteFile(config) error = %v", errWrite)
-	}
-	cfg := &config.Config{
-		Plugins: config.PluginsConfig{
-			Enabled: true,
-			Dir:     pluginsDir,
-			Configs: map[string]config.PluginInstanceConfig{
-				"sample-provider": pluginConfigFromYAML(
-					t, "enabled: true\nstore:\n  id: sample-provider\n  version: v0.2.0\n",
-				),
-			},
-		},
-	}
+	h, pluginPath := newPluginDeleteHandler(t, t.TempDir())
 	host := &fakePluginRuntimeHost{busy: true, unloadResult: true}
-	h := &Handler{
-		cfg:            cfg,
-		configFilePath: configPath,
-		pluginHost:     host,
-		configCommitted: func(_ context.Context, commit ConfigCommit) error {
-			if !commit.DeferPluginRuntimeSync {
-				t.Fatal("plugin deletion did not defer full runtime sync")
-			}
-			return errors.New("runtime sync failed")
-		},
+	h.pluginHost = host
+	h.configCommitted = func(_ context.Context, commit ConfigCommit) error {
+		if !commit.DeferPluginRuntimeSync {
+			t.Fatal("plugin deletion did not defer full runtime sync")
+		}
+		return errors.New("runtime sync failed")
 	}
 	rec := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(rec)
@@ -1140,35 +1078,13 @@ func TestDeletePluginFinalizesBeforeRuntimeUnloadMutatesRoot(t *testing.T) {
 }
 
 func TestDeletePluginRequiresRestartWhenCommittedRuntimeUnloadFails(t *testing.T) {
-	gin.SetMode(gin.TestMode)
-
-	root := t.TempDir()
-	pluginsDir := filepath.Join(root, "plugins")
-	pluginPath := writeSamplePluginArtifact(t, pluginsDir)
-	configPath := filepath.Join(root, "config.yaml")
-	if err := os.WriteFile(
-		configPath, []byte("plugins:\n  enabled: true\n  dir: "+pluginsDir+"\n"), 0o600,
-	); err != nil {
-		t.Fatalf("WriteFile(config) error = %v", err)
-	}
-
-	cfg := &config.Config{
-		Plugins: config.PluginsConfig{
-			Enabled: true,
-			Dir:     pluginsDir,
-			Configs: map[string]config.PluginInstanceConfig{
-				"sample-provider": pluginConfigFromYAML(
-					t, "enabled: true\nstore:\n  id: sample-provider\n  version: v0.2.0\n",
-				),
-			},
-		},
-	}
+	h, pluginPath := newPluginDeleteHandler(t, t.TempDir())
 	host := &fakePluginRuntimeHost{
 		busy:         true,
 		unloadResult: true,
 		unloadErr:    context.DeadlineExceeded,
 	}
-	h := &Handler{cfg: cfg, configFilePath: configPath, pluginHost: host}
+	h.pluginHost = host
 
 	rec := performSamplePluginDelete(h)
 

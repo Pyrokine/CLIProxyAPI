@@ -386,18 +386,7 @@ func readPluginStoreResponse(
 	if maxSize > 0 && resp.ContentLength > maxSize {
 		return nil, fmt.Errorf("response exceeds maximum allowed size of %d bytes", maxSize)
 	}
-	reader := io.Reader(resp.Body)
-	if maxSize > 0 {
-		reader = io.LimitReader(resp.Body, maxSize+1)
-	}
-	data, errRead := io.ReadAll(reader)
-	if errRead != nil {
-		return nil, fmt.Errorf("read response: %w", errRead)
-	}
-	if maxSize > 0 && int64(len(data)) > maxSize {
-		return nil, fmt.Errorf("response exceeds maximum allowed size of %d bytes", maxSize)
-	}
-	return data, nil
+	return httpfetch.ReadResponseBody(resp.Body, maxSize)
 }
 
 func selectReleaseAssets(release Release, id, version, goos, goarch string) (ReleaseAsset, ReleaseAsset, error) {

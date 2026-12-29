@@ -475,7 +475,7 @@ func pluginConfigObject(item config.PluginInstanceConfig, fields []pluginapi.Con
 		if name == "" {
 			continue
 		}
-		valueNode := yamlMappingValue(node, name)
+		valueNode := config.YAMLMappingValue(node, name)
 		if valueNode == nil {
 			continue
 		}
@@ -715,16 +715,4 @@ func deleteYAMLMappingKey(mapping *yaml.Node, key string) {
 			return
 		}
 	}
-}
-
-func yamlMappingValue(mapping *yaml.Node, key string) *yaml.Node {
-	if mapping == nil || mapping.Kind != yaml.MappingNode {
-		return nil
-	}
-	for index := 0; index+1 < len(mapping.Content); index += 2 {
-		if mapping.Content[index] != nil && mapping.Content[index].Value == key {
-			return mapping.Content[index+1]
-		}
-	}
-	return nil
 }

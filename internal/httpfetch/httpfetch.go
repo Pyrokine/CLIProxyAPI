@@ -50,9 +50,14 @@ func getBytes(ctx context.Context, client Doer, requestURL string, headers map[s
 		return nil, fmt.Errorf("unexpected status %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
 	}
 
-	reader := io.Reader(resp.Body)
+	return ReadResponseBody(resp.Body, maxSize)
+}
+
+// ReadResponseBody limits the actual bytes read, even when Content-Length is absent.
+func ReadResponseBody(body io.Reader, maxSize int64) ([]byte, error) {
+	reader := body
 	if maxSize > 0 {
-		reader = io.LimitReader(resp.Body, maxSize+1)
+		reader = io.LimitReader(body, maxSize+1)
 	}
 	data, errRead := io.ReadAll(reader)
 	if errRead != nil {

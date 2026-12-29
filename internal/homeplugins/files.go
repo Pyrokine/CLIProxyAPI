@@ -6,9 +6,9 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
 
+	internalpluginstore "github.com/Pyrokine/CLIProxyAPI/v6/internal/pluginstore"
 	sdkpluginstore "github.com/Pyrokine/CLIProxyAPI/v6/sdk/pluginstore"
 )
 
@@ -134,17 +134,11 @@ func pluginFileInfos(root string, id string) ([]pluginFileInfo, error) {
 		if !exists {
 			continue
 		}
-		files := make([]string, 0, len(entries))
 		for _, entry := range entries {
 			if entry == nil || !entry.Type().IsRegular() {
 				continue
 			}
-			if strings.HasSuffix(strings.ToLower(entry.Name()), extension) {
-				files = append(files, filepath.Join(dir, entry.Name()))
-			}
-		}
-		sort.Strings(files)
-		for _, filePath := range files {
+			filePath := filepath.Join(dir, entry.Name())
 			file, okFile := pluginFileFromPath(filePath, extension)
 			if !okFile || file.ID != id {
 				continue
@@ -240,39 +234,18 @@ func pluginCandidateDirs(root string, goos string, goarch string) []string {
 }
 
 func pluginFileFromPath(filePath string, requiredExtension string) (pluginFileInfo, bool) {
-	base := filepath.Base(filePath)
-	lowerBase := strings.ToLower(base)
-	extension := strings.TrimSpace(requiredExtension)
-	if extension != "" {
-		if !strings.HasSuffix(lowerBase, strings.ToLower(extension)) {
-			return pluginFileInfo{}, false
-		}
-	} else {
-		for _, candidateExtension := range []string{".so", ".dylib", ".dll"} {
-			if strings.HasSuffix(lowerBase, candidateExtension) {
-				extension = candidateExtension
-				break
-			}
-		}
-		if extension == "" {
-			return pluginFileInfo{}, false
-		}
-	}
-	name := base[:len(base)-len(extension)]
-	id := name
-	version := ""
-	if versionIndex := strings.LastIndex(name, "-v"); versionIndex > 0 {
-		candidateID := name[:versionIndex]
-		candidateVersion := name[versionIndex+2:]
-		if validPluginFileID(candidateID) && validPluginFileVersion(candidateVersion) {
-			id = candidateID
-			version = candidateVersion
-		}
-	}
-	if !validPluginFileID(id) {
+	name, ok := internalpluginstore.LibraryStem(filePath, requiredExtension)
+	if !ok {
 		return pluginFileInfo{}, false
 	}
-	return pluginFileInfo{ID: sdkpluginstore.CanonicalPluginID(id), Path: filePath, Version: version}, true
+	// Home also discovers legacy names that the installer no longer accepts.
+	if i := strings.LastIndex(name, "-v"); i > 0 && validPluginFileID(name[:i]) && validPluginFileVersion(name[i+2:]) {
+		return pluginFileInfo{ID: sdkpluginstore.CanonicalPluginID(name[:i]), Path: filePath, Version: name[i+2:]}, true
+	}
+	if !validPluginFileID(name) {
+		return pluginFileInfo{}, false
+	}
+	return pluginFileInfo{ID: sdkpluginstore.CanonicalPluginID(name), Path: filePath}, true
 }
 
 func pluginFilePreferred(candidate pluginFileInfo, current pluginFileInfo) bool {

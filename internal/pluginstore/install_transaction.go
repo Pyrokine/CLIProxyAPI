@@ -107,7 +107,7 @@ func PrepareInstallTransactionLocked(
 	if errClose := targetRoot.Close(); errClose != nil {
 		return nil, fmt.Errorf("close plugin install target directory: %w", errClose)
 	}
-	file, okFile := pluginFileInfoFromPath(absoluteTarget, "")
+	file, okFile := ParsePluginFile(absoluteTarget, "")
 	if !okFile || file.ID != pluginID || normalizeVersion(file.Version) != nextVersion {
 		return nil, fmt.Errorf("plugin install target does not match %s v%s", pluginID, nextVersion)
 	}
@@ -428,7 +428,7 @@ func installJournalTarget(root string, journal installJournal) (string, error) {
 		strings.HasPrefix(relative, ".."+string(filepath.Separator)) {
 		return "", fmt.Errorf("plugin install target escapes root")
 	}
-	file, okFile := pluginFileInfoFromPath(target, "")
+	file, okFile := ParsePluginFile(target, "")
 	if !okFile || file.ID != journal.PluginID || normalizeVersion(file.Version) != journal.NextVersion {
 		return "", fmt.Errorf("plugin install target identity mismatch")
 	}

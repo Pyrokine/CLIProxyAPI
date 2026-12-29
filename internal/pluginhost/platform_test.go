@@ -117,6 +117,33 @@ func TestSelectPluginFilesSkipsPluginWithPendingDeletionJournal(t *testing.T) {
 	}
 }
 
+func stageSampleInstall(
+	t *testing.T, root, target string, data []byte, fingerprint string,
+) *pluginstore.InstallTransaction {
+	t.Helper()
+	digest := sha256.Sum256(data)
+	rootLock, errLock := pluginstore.LockRoot(root)
+	if errLock != nil {
+		t.Fatalf("LockRoot() error = %v", errLock)
+	}
+	defer rootLock.Unlock()
+	transaction, errPrepare := pluginstore.PrepareInstallTransactionLocked(
+		root, "sample", target, "1.0.0", hex.EncodeToString(digest[:]), false, rootLock,
+	)
+	if errPrepare != nil {
+		t.Fatalf("PrepareInstallTransactionLocked() error = %v", errPrepare)
+	}
+	if errWrite := os.WriteFile(target, data, 0o600); errWrite != nil {
+		t.Fatalf("WriteFile() error = %v", errWrite)
+	}
+	if fingerprint != "" {
+		if errExpected := transaction.SetExpectedConfigFingerprint(fingerprint); errExpected != nil {
+			t.Fatalf("SetExpectedConfigFingerprint() error = %v", errExpected)
+		}
+	}
+	return transaction
+}
+
 func TestSelectPluginFilesSkipsPluginWithPendingInstallJournal(t *testing.T) {
 	root := t.TempDir()
 	dir := filepath.Join(root, runtime.GOOS, runtime.GOARCH)
@@ -125,23 +152,7 @@ func TestSelectPluginFilesSkipsPluginWithPendingInstallJournal(t *testing.T) {
 	}
 	target := filepath.Join(dir, "sample-v1.0.0"+pluginExtension(runtime.GOOS))
 	data := []byte("new")
-	digest := sha256.Sum256(data)
-	rootLock, errLock := pluginstore.LockRoot(root)
-	if errLock != nil {
-		t.Fatalf("LockRoot() error = %v", errLock)
-	}
-	transaction, errPrepare := pluginstore.PrepareInstallTransactionLocked(
-		root, "sample", target, "1.0.0", hex.EncodeToString(digest[:]), false, rootLock,
-	)
-	if errPrepare != nil {
-		rootLock.Unlock()
-		t.Fatalf("PrepareInstallTransactionLocked() error = %v", errPrepare)
-	}
-	if errWrite := os.WriteFile(target, data, 0o600); errWrite != nil {
-		rootLock.Unlock()
-		t.Fatalf("WriteFile() error = %v", errWrite)
-	}
-	rootLock.Unlock()
+	transaction := stageSampleInstall(t, root, target, data, "")
 	defer func() {
 		if errRollback := transaction.Rollback(pluginstore.InstallResult{Path: target}); errRollback != nil {
 			t.Fatalf("Rollback() error = %v", errRollback)
@@ -165,7 +176,6 @@ func TestApplyConfigFinalizesInstallTransactionWithPersistedConfigFingerprint(t 
 	}
 	target := filepath.Join(dir, "sample-v1.0.0"+pluginExtension(runtime.GOOS))
 	data := []byte("new")
-	digest := sha256.Sum256(data)
 	var item config.PluginInstanceConfig
 	if errYAML := yaml.Unmarshal([]byte("enabled: false\nsetting: value\n"), &item); errYAML != nil {
 		t.Fatalf("decode plugin config: %v", errYAML)
@@ -174,26 +184,7 @@ func TestApplyConfigFinalizesInstallTransactionWithPersistedConfigFingerprint(t 
 	if errFingerprint != nil {
 		t.Fatalf("PluginInstanceConfigFingerprint() error = %v", errFingerprint)
 	}
-	rootLock, errLock := pluginstore.LockRoot(root)
-	if errLock != nil {
-		t.Fatalf("LockRoot() error = %v", errLock)
-	}
-	transaction, errPrepare := pluginstore.PrepareInstallTransactionLocked(
-		root, "sample", target, "1.0.0", hex.EncodeToString(digest[:]), false, rootLock,
-	)
-	if errPrepare != nil {
-		rootLock.Unlock()
-		t.Fatalf("PrepareInstallTransactionLocked() error = %v", errPrepare)
-	}
-	if errWrite := os.WriteFile(target, data, 0o600); errWrite != nil {
-		rootLock.Unlock()
-		t.Fatalf("WriteFile() error = %v", errWrite)
-	}
-	if errExpected := transaction.SetExpectedConfigFingerprint(fingerprint); errExpected != nil {
-		rootLock.Unlock()
-		t.Fatalf("SetExpectedConfigFingerprint() error = %v", errExpected)
-	}
-	rootLock.Unlock()
+	stageSampleInstall(t, root, target, data, fingerprint)
 
 	cfg := &config.Config{
 		Plugins: config.PluginsConfig{
@@ -366,8 +357,12 @@ func TestApplyConfigQuiescesBeforePublishingReplacement(t *testing.T) {
 	}
 }
 
-func TestApplyConfigClosesFailedCandidateBeforeRestoringQuiescedPlugin(t *testing.T) {
-	root := makePluginDir(t, "alpha")
+func startReloadHost(
+	t *testing.T, root string,
+) (
+	*Host, *testSymbolLoader, *testSymbolLookup, pluginapi.Plugin, *config.Config,
+) {
+	t.Helper()
 	loader := newTestSymbolLoader()
 	oldPlugin := reloadTestPlugin("old")
 	oldLookup := newTestSymbolLookup(&testPlugin{registerResult: oldPlugin, reconfigureResult: oldPlugin})
@@ -382,6 +377,12 @@ func TestApplyConfigClosesFailedCandidateBeforeRestoringQuiescedPlugin(t *testin
 	if errApply := host.ApplyConfig(context.Background(), initialConfig); errApply != nil {
 		t.Fatalf("initial ApplyConfig() error = %v", errApply)
 	}
+	return host, loader, oldLookup, oldPlugin, initialConfig
+}
+
+func TestApplyConfigClosesFailedCandidateBeforeRestoringQuiescedPlugin(t *testing.T) {
+	root := makePluginDir(t, "alpha")
+	host, loader, oldLookup, oldPlugin, initialConfig := startReloadHost(t, root)
 	originalConfigYAML := string(oldLookup.lastLifecycle.ConfigYAML)
 
 	events := make([]string, 0, 4)
@@ -446,22 +447,33 @@ func TestApplyConfigClosesFailedCandidateBeforeRestoringQuiescedPlugin(t *testin
 	}
 }
 
+func checkCanceledReplacement(
+	t *testing.T, ctx context.Context, host *Host, loader *testSymbolLoader,
+	initialConfig *config.Config, root string, events *[]string,
+) {
+	t.Helper()
+	candidateLookup := newTestSymbolLookup(&testPlugin{registerResult: reloadTestPlugin("candidate")})
+	loader.lookups["alpha"] = candidateLookup
+	openCallsBefore := loader.openCalls
+
+	errApply := host.ApplyConfig(ctx, pluginRuntimeConfigForTest(root, 2))
+	if !errors.Is(errApply, context.Canceled) {
+		t.Fatalf("replacement ApplyConfig() error = %v, want canceled", errApply)
+	}
+	if strings.Join(*events, ",") != "old-quiesce,old-reconfigure" {
+		t.Fatalf("cancellation events = %q", strings.Join(*events, ","))
+	}
+	if loader.openCalls != openCallsBefore {
+		t.Fatalf("candidate load calls = %d, want unchanged %d", loader.openCalls, openCallsBefore)
+	}
+	if host.currentRuntimeConfig() != initialConfig || host.isPluginFused("alpha") {
+		t.Fatal("old plugin state was not restored after cancellation")
+	}
+}
+
 func TestApplyConfigCancellationAfterQuiesceRestoresOldPluginWithoutLoadingCandidate(t *testing.T) {
 	root := makePluginDir(t, "alpha")
-	loader := newTestSymbolLoader()
-	oldPlugin := reloadTestPlugin("old")
-	oldLookup := newTestSymbolLookup(&testPlugin{registerResult: oldPlugin, reconfigureResult: oldPlugin})
-	loader.lookups["alpha"] = oldLookup
-	host := newForTest(loader)
-	t.Cleanup(
-		func() {
-			_ = host.ShutdownAllContext(context.Background())
-		},
-	)
-	initialConfig := pluginRuntimeConfigForTest(root, 1)
-	if errApply := host.ApplyConfig(context.Background(), initialConfig); errApply != nil {
-		t.Fatalf("initial ApplyConfig() error = %v", errApply)
-	}
+	host, loader, oldLookup, oldPlugin, initialConfig := startReloadHost(t, root)
 	ctx, cancel := context.WithCancel(context.Background())
 	events := make([]string, 0, 2)
 	oldLookup.methodHandlers = map[string]func(context.Context, []byte) ([]byte, error){
@@ -475,41 +487,12 @@ func TestApplyConfigCancellationAfterQuiesceRestoresOldPluginWithoutLoadingCandi
 		events = append(events, "old-reconfigure")
 		return oldPlugin
 	}
-	candidateLookup := newTestSymbolLookup(&testPlugin{registerResult: reloadTestPlugin("candidate")})
-	loader.lookups["alpha"] = candidateLookup
-	openCallsBefore := loader.openCalls
-
-	errApply := host.ApplyConfig(ctx, pluginRuntimeConfigForTest(root, 2))
-	if !errors.Is(errApply, context.Canceled) {
-		t.Fatalf("replacement ApplyConfig() error = %v, want canceled", errApply)
-	}
-	if strings.Join(events, ",") != "old-quiesce,old-reconfigure" {
-		t.Fatalf("cancellation events = %q", strings.Join(events, ","))
-	}
-	if loader.openCalls != openCallsBefore {
-		t.Fatalf("candidate load calls = %d, want unchanged %d", loader.openCalls, openCallsBefore)
-	}
-	if host.currentRuntimeConfig() != initialConfig || host.isPluginFused("alpha") {
-		t.Fatal("old plugin state was not restored after cancellation")
-	}
+	checkCanceledReplacement(t, ctx, host, loader, initialConfig, root, &events)
 }
 
 func TestApplyConfigCancellationDuringQuiesceRestoresOldPlugin(t *testing.T) {
 	root := makePluginDir(t, "alpha")
-	loader := newTestSymbolLoader()
-	oldPlugin := reloadTestPlugin("old")
-	oldLookup := newTestSymbolLookup(&testPlugin{registerResult: oldPlugin, reconfigureResult: oldPlugin})
-	loader.lookups["alpha"] = oldLookup
-	host := newForTest(loader)
-	t.Cleanup(
-		func() {
-			_ = host.ShutdownAllContext(context.Background())
-		},
-	)
-	initialConfig := pluginRuntimeConfigForTest(root, 1)
-	if errApply := host.ApplyConfig(context.Background(), initialConfig); errApply != nil {
-		t.Fatalf("initial ApplyConfig() error = %v", errApply)
-	}
+	host, loader, oldLookup, oldPlugin, initialConfig := startReloadHost(t, root)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	events := make([]string, 0, 2)
@@ -525,41 +508,12 @@ func TestApplyConfigCancellationDuringQuiesceRestoresOldPlugin(t *testing.T) {
 		events = append(events, "old-reconfigure")
 		return oldPlugin
 	}
-	candidateLookup := newTestSymbolLookup(&testPlugin{registerResult: reloadTestPlugin("candidate")})
-	loader.lookups["alpha"] = candidateLookup
-	openCallsBefore := loader.openCalls
-
-	errApply := host.ApplyConfig(ctx, pluginRuntimeConfigForTest(root, 2))
-	if !errors.Is(errApply, context.Canceled) {
-		t.Fatalf("replacement ApplyConfig() error = %v, want canceled", errApply)
-	}
-	if strings.Join(events, ",") != "old-quiesce,old-reconfigure" {
-		t.Fatalf("quiesce cancellation events = %q", strings.Join(events, ","))
-	}
-	if loader.openCalls != openCallsBefore {
-		t.Fatalf("candidate load calls = %d, want unchanged %d", loader.openCalls, openCallsBefore)
-	}
-	if host.currentRuntimeConfig() != initialConfig || host.isPluginFused("alpha") {
-		t.Fatal("old plugin state was not restored after quiesce cancellation")
-	}
+	checkCanceledReplacement(t, ctx, host, loader, initialConfig, root, &events)
 }
 
 func TestApplyConfigCancellationDuringCandidateRegistrationClosesCandidateBeforeRestore(t *testing.T) {
 	root := makePluginDir(t, "alpha")
-	loader := newTestSymbolLoader()
-	oldPlugin := reloadTestPlugin("old")
-	oldLookup := newTestSymbolLookup(&testPlugin{registerResult: oldPlugin, reconfigureResult: oldPlugin})
-	loader.lookups["alpha"] = oldLookup
-	host := newForTest(loader)
-	t.Cleanup(
-		func() {
-			_ = host.ShutdownAllContext(context.Background())
-		},
-	)
-	initialConfig := pluginRuntimeConfigForTest(root, 1)
-	if errApply := host.ApplyConfig(context.Background(), initialConfig); errApply != nil {
-		t.Fatalf("initial ApplyConfig() error = %v", errApply)
-	}
+	host, loader, oldLookup, oldPlugin, initialConfig := startReloadHost(t, root)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	events := make([]string, 0, 4)

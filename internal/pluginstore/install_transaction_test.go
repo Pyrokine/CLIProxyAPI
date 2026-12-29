@@ -10,17 +10,24 @@ import (
 	"testing"
 )
 
-func TestRecoverInstallTransactionRollsBackUncommittedFirstInstall(t *testing.T) {
-	root := t.TempDir()
+func lockedSampleTarget(t *testing.T, root string) (*RootLock, string) {
+	t.Helper()
 	rootLock, errLock := LockRoot(root)
 	if errLock != nil {
 		t.Fatalf("LockRoot() error = %v", errLock)
 	}
-	defer rootLock.Unlock()
 	target := filepath.Join(root, runtime.GOOS, runtime.GOARCH, "sample-v1.0.0"+pluginExtension(runtime.GOOS))
 	if errMkdir := os.MkdirAll(filepath.Dir(target), 0o755); errMkdir != nil {
+		rootLock.Unlock()
 		t.Fatalf("MkdirAll() error = %v", errMkdir)
 	}
+	return rootLock, target
+}
+
+func TestRecoverInstallTransactionRollsBackUncommittedFirstInstall(t *testing.T) {
+	root := t.TempDir()
+	rootLock, target := lockedSampleTarget(t, root)
+	defer rootLock.Unlock()
 	data := []byte("new")
 	transaction, errPrepare := PrepareInstallTransactionLocked(
 		root, "sample", target, "1.0.0", installTestDigest(data), false, rootLock,
@@ -52,15 +59,8 @@ func TestRecoverInstallTransactionRollsBackUncommittedFirstInstall(t *testing.T)
 
 func TestRecoverInstallTransactionRestoresOverwrittenArtifact(t *testing.T) {
 	root := t.TempDir()
-	rootLock, errLock := LockRoot(root)
-	if errLock != nil {
-		t.Fatalf("LockRoot() error = %v", errLock)
-	}
+	rootLock, target := lockedSampleTarget(t, root)
 	defer rootLock.Unlock()
-	target := filepath.Join(root, runtime.GOOS, runtime.GOARCH, "sample-v1.0.0"+pluginExtension(runtime.GOOS))
-	if errMkdir := os.MkdirAll(filepath.Dir(target), 0o755); errMkdir != nil {
-		t.Fatalf("MkdirAll() error = %v", errMkdir)
-	}
 	if errWrite := os.WriteFile(target, []byte("old"), 0o600); errWrite != nil {
 		t.Fatalf("WriteFile(old) error = %v", errWrite)
 	}
@@ -90,15 +90,8 @@ func TestRecoverInstallTransactionRestoresOverwrittenArtifact(t *testing.T) {
 
 func TestRecoverInstallTransactionFinalizesPersistedConfig(t *testing.T) {
 	root := t.TempDir()
-	rootLock, errLock := LockRoot(root)
-	if errLock != nil {
-		t.Fatalf("LockRoot() error = %v", errLock)
-	}
+	rootLock, target := lockedSampleTarget(t, root)
 	defer rootLock.Unlock()
-	target := filepath.Join(root, runtime.GOOS, runtime.GOARCH, "sample-v1.0.0"+pluginExtension(runtime.GOOS))
-	if errMkdir := os.MkdirAll(filepath.Dir(target), 0o755); errMkdir != nil {
-		t.Fatalf("MkdirAll() error = %v", errMkdir)
-	}
 	data := []byte("new")
 	transaction, errPrepare := PrepareInstallTransactionLocked(
 		root, "sample", target, "1.0.0", installTestDigest(data), false, rootLock,
@@ -222,15 +215,8 @@ func TestInstallArchiveCreatesDurableTransactionBeforeWrite(t *testing.T) {
 
 func TestRollbackInstallJournalKeepsStagedArtifactForRetry(t *testing.T) {
 	root := t.TempDir()
-	rootLock, errLock := LockRoot(root)
-	if errLock != nil {
-		t.Fatalf("LockRoot() error = %v", errLock)
-	}
+	rootLock, target := lockedSampleTarget(t, root)
 	defer rootLock.Unlock()
-	target := filepath.Join(root, runtime.GOOS, runtime.GOARCH, "sample-v1.0.0"+pluginExtension(runtime.GOOS))
-	if errMkdir := os.MkdirAll(filepath.Dir(target), 0o755); errMkdir != nil {
-		t.Fatalf("MkdirAll() error = %v", errMkdir)
-	}
 	if errWrite := os.WriteFile(target, []byte("old"), 0o600); errWrite != nil {
 		t.Fatalf("WriteFile(old) error = %v", errWrite)
 	}

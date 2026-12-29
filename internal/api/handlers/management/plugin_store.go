@@ -156,23 +156,26 @@ type sourcedPlugin struct {
 	plugin pluginstore.Plugin
 }
 
+func (h *Handler) resolvePluginStore(
+	c *gin.Context, dir string, sourceConfigs []string,
+) (string, []pluginstore.Source, bool) {
+	resolved, err := config.ResolvePluginsDir(dir)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "plugin_directory_invalid", "message": err.Error()})
+		return "", nil, false
+	}
+	sources, err := h.pluginStoreSources(sourceConfigs)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "plugin_store_source_invalid", "message": err.Error()})
+		return "", nil, false
+	}
+	return resolved, sources, true
+}
+
 func (h *Handler) ListPluginStore(c *gin.Context) {
 	pluginsEnabled, pluginsDir, proxyURL, sourceConfigs, storeAuth, configs, host, _ := h.pluginStoreSnapshot()
-	resolvedPluginsDir, errResolvePluginsDir := config.ResolvePluginsDir(pluginsDir)
-	if errResolvePluginsDir != nil {
-		c.JSON(
-			http.StatusInternalServerError,
-			gin.H{"error": "plugin_directory_invalid", "message": errResolvePluginsDir.Error()},
-		)
-		return
-	}
-	pluginsDir = resolvedPluginsDir
-	sources, errSources := h.pluginStoreSources(sourceConfigs)
-	if errSources != nil {
-		c.JSON(
-			http.StatusInternalServerError,
-			gin.H{"error": "plugin_store_source_invalid", "message": errSources.Error()},
-		)
+	pluginsDir, sources, resolved := h.resolvePluginStore(c, pluginsDir, sourceConfigs)
+	if !resolved {
 		return
 	}
 	plugins, sourceErrors := h.fetchSourcedPlugins(c.Request.Context(), proxyURL, storeAuth, sources)
@@ -376,21 +379,8 @@ func (h *Handler) installPluginFromStore(c *gin.Context, goos, goarch string) {
 	var pluginsEnabled bool
 	_, pluginsDir, proxyURL, sourceConfigs, storeAuth, configs, _, configGeneration :=
 		h.pluginStoreSnapshot()
-	resolvedPluginsDir, errResolvePluginsDir := config.ResolvePluginsDir(pluginsDir)
-	if errResolvePluginsDir != nil {
-		c.JSON(
-			http.StatusInternalServerError,
-			gin.H{"error": "plugin_directory_invalid", "message": errResolvePluginsDir.Error()},
-		)
-		return
-	}
-	pluginsDir = resolvedPluginsDir
-	sources, errSources := h.pluginStoreSources(sourceConfigs)
-	if errSources != nil {
-		c.JSON(
-			http.StatusInternalServerError,
-			gin.H{"error": "plugin_store_source_invalid", "message": errSources.Error()},
-		)
+	pluginsDir, sources, resolved := h.resolvePluginStore(c, pluginsDir, sourceConfigs)
+	if !resolved {
 		return
 	}
 	source, plugin, client, okPlugin := h.findPluginStoreInstallTarget(
@@ -1740,21 +1730,21 @@ func pluginStoreDesiredVersion(item config.PluginInstanceConfig) string {
 	}
 	if version := pluginStoreNormalizeDesiredVersion(
 		pluginStoreYAMLScalar(
-			yamlMappingValue(
+			config.YAMLMappingValue(
 				storeNode, "version",
 			),
 		),
 	); version != "" {
 		return version
 	}
-	return pluginStoreNormalizeDesiredVersion(pluginStoreYAMLScalar(yamlMappingValue(storeNode, "release-tag")))
+	return pluginStoreNormalizeDesiredVersion(pluginStoreYAMLScalar(config.YAMLMappingValue(storeNode, "release-tag")))
 }
 
 func pluginStoreConfigNode(item config.PluginInstanceConfig) *yaml.Node {
 	if item.Raw.Kind != yaml.MappingNode {
 		return nil
 	}
-	return yamlMappingValue(&item.Raw, "store")
+	return config.YAMLMappingValue(&item.Raw, "store")
 }
 
 func pluginStoreYAMLScalar(node *yaml.Node) string {

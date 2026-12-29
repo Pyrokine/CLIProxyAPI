@@ -16,7 +16,6 @@ import (
 	sdkconfig "github.com/Pyrokine/CLIProxyAPI/v6/sdk/config"
 	sdkpluginstore "github.com/Pyrokine/CLIProxyAPI/v6/sdk/pluginstore"
 	"github.com/Pyrokine/CLIProxyAPI/v6/sdk/proxyutil"
-	"gopkg.in/yaml.v3"
 )
 
 var homePluginStoreHTTPTimeout = 30 * time.Second
@@ -638,7 +637,7 @@ func storeManifestFromPluginConfig(id string, item config.PluginInstanceConfig) 
 	if item.Raw.Kind == 0 {
 		return sdkpluginstore.Manifest{}, false, nil
 	}
-	storeNode := yamlMappingValue(&item.Raw, "store")
+	storeNode := config.YAMLMappingValue(&item.Raw, "store")
 	if storeNode == nil || storeNode.Kind == 0 {
 		return sdkpluginstore.Manifest{}, false, nil
 	}
@@ -661,20 +660,6 @@ func storeManifestFromPluginConfig(id string, item config.PluginInstanceConfig) 
 		)
 	}
 	return manifest, true, nil
-}
-
-func yamlMappingValue(node *yaml.Node, key string) *yaml.Node {
-	if node == nil || node.Kind != yaml.MappingNode {
-		return nil
-	}
-	for i := 0; i+1 < len(node.Content); i += 2 {
-		keyNode := node.Content[i]
-		if keyNode == nil || keyNode.Value != key {
-			continue
-		}
-		return node.Content[i+1]
-	}
-	return nil
 }
 
 var newPluginStoreClient = func(cfg *config.Config) sdkpluginstore.Client {

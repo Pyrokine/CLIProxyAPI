@@ -165,7 +165,7 @@ func TestPluginRepairStoreReceiptsAndSavedEnabledState(t *testing.T) {
 					t.Fatalf("saved config=%+v", item)
 				}
 				if test.update {
-					mode := yamlMappingValue(pluginConfigNode(item), "mode")
+					mode := config.YAMLMappingValue(pluginConfigNode(item), "mode")
 					if mode == nil || mode.Value != "retained" || item.Priority != 7 {
 						t.Fatalf("update changed existing settings: %+v", item)
 					}

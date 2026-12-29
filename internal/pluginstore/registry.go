@@ -209,16 +209,9 @@ func normalizeRegistry(registry *Registry) {
 	}
 	for index := range registry.Plugins {
 		plugin := &registry.Plugins[index]
-		plugin.ID = CanonicalPluginID(plugin.ID)
-		plugin.Name = strings.TrimSpace(plugin.Name)
-		plugin.Description = strings.TrimSpace(plugin.Description)
-		plugin.Author = strings.TrimSpace(plugin.Author)
+		normalizePluginMetadata(plugin)
 		plugin.Version = strings.TrimSpace(plugin.Version)
 		plugin.Repository = strings.TrimSpace(plugin.Repository)
-		plugin.Logo = strings.TrimSpace(plugin.Logo)
-		plugin.Homepage = strings.TrimSpace(plugin.Homepage)
-		plugin.License = strings.TrimSpace(plugin.License)
-		plugin.Locales = NormalizePluginLocales(plugin.Locales)
 		plugin.Install = NormalizeInstallPlan(plugin.Install)
 		for versionIndex := range plugin.Versions {
 			version := &plugin.Versions[versionIndex]
@@ -229,6 +222,16 @@ func normalizeRegistry(registry *Registry) {
 			plugin.Tags[tagIndex] = strings.TrimSpace(plugin.Tags[tagIndex])
 		}
 	}
+}
+func normalizePluginMetadata(plugin *Plugin) {
+	plugin.ID = CanonicalPluginID(plugin.ID)
+	plugin.Name = strings.TrimSpace(plugin.Name)
+	plugin.Description = strings.TrimSpace(plugin.Description)
+	plugin.Author = strings.TrimSpace(plugin.Author)
+	plugin.Logo = strings.TrimSpace(plugin.Logo)
+	plugin.Homepage = strings.TrimSpace(plugin.Homepage)
+	plugin.License = strings.TrimSpace(plugin.License)
+	plugin.Locales = NormalizePluginLocales(plugin.Locales)
 }
 
 func validateRegistry(registry Registry) error {

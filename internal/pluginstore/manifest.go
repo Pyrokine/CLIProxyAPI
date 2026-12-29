@@ -65,15 +65,16 @@ func ManifestFromPlugin(source Source, plugin Plugin) (Manifest, error) {
 }
 
 func manifestFromPlugin(source Source, plugin Plugin, base Manifest) Manifest {
-	base.ID = CanonicalPluginID(plugin.ID)
-	base.Name = strings.TrimSpace(plugin.Name)
-	base.Description = strings.TrimSpace(plugin.Description)
-	base.Author = strings.TrimSpace(plugin.Author)
-	base.Logo = strings.TrimSpace(plugin.Logo)
-	base.Homepage = strings.TrimSpace(plugin.Homepage)
-	base.License = strings.TrimSpace(plugin.License)
+	normalizePluginMetadata(&plugin)
+	base.ID = plugin.ID
+	base.Name = plugin.Name
+	base.Description = plugin.Description
+	base.Author = plugin.Author
+	base.Logo = plugin.Logo
+	base.Homepage = plugin.Homepage
+	base.License = plugin.License
 	base.Tags = append([]string(nil), plugin.Tags...)
-	base.Locales = NormalizePluginLocales(plugin.Locales)
+	base.Locales = plugin.Locales
 	base.SourceID = strings.TrimSpace(source.ID)
 	base.SourceName = strings.TrimSpace(source.Name)
 	base.SourceURL = strings.TrimSpace(source.URL)

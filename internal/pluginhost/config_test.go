@@ -81,8 +81,8 @@ func TestNormalizedPluginConfigKeepsIndependentAliasGraph(t *testing.T) {
 	}
 	item := config.PluginInstanceConfig{Raw: *document.Content[0]}
 	node := normalizedConfigNode(item, false)
-	mode := yamlMappingValue(node, "mode")
-	alias := yamlMappingValue(node, "mode-alias")
+	mode := config.YAMLMappingValue(node, "mode")
+	alias := config.YAMLMappingValue(node, "mode-alias")
 	if mode == nil || alias == nil || alias.Alias != mode {
 		t.Fatal("normalized plugin config lost its internal alias relation")
 	}
@@ -94,7 +94,7 @@ func TestNormalizedPluginConfigKeepsIndependentAliasGraph(t *testing.T) {
 	if values["mode"] != "changed" || values["mode-alias"] != "changed" || values["enabled"] != false {
 		t.Fatalf("normalized plugin values=%#v", values)
 	}
-	if source := yamlMappingValue(&item.Raw, "mode"); source == nil || source.Value != "first" {
+	if source := config.YAMLMappingValue(&item.Raw, "mode"); source == nil || source.Value != "first" {
 		t.Fatal("normalizing plugin config changed its source")
 	}
 	var published map[string]any

@@ -54,7 +54,7 @@ func TestPluginSparsePatchPreservesAnotherClientsUpdatedFields(t *testing.T) {
 		t.Fatal(err)
 	}
 	item := loaded.Plugins.Configs["alpha"]
-	if first, second := yamlMappingValue(&item.Raw, "first"), yamlMappingValue(
+	if first, second := config.YAMLMappingValue(&item.Raw, "first"), config.YAMLMappingValue(
 		&item.Raw, "second",
 	); first == nil || first.Value != "edited" || second == nil || second.Value != "other-client" {
 		t.Fatalf("persisted sparse PATCH first=%v second=%v", first, second)

@@ -155,8 +155,8 @@ store:
 			t.Fatal(err)
 		}
 		node := pluginConfigNode(loaded.Plugins.Configs["alpha"])
-		apiKey := yamlMappingValue(node, "api-key")
-		if apiKey == nil || apiKey.Value != secret || yamlMappingValue(node, "store") == nil {
+		apiKey := config.YAMLMappingValue(node, "api-key")
+		if apiKey == nil || apiKey.Value != secret || config.YAMLMappingValue(node, "store") == nil {
 			t.Fatal("save replaced a credential or lost internal provenance")
 		}
 		content, err := os.ReadFile(h.configFilePath)

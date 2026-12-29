@@ -135,6 +135,22 @@ func TestPluginStoreDirectManifestPinsRequestedVersionArtifacts(t *testing.T) {
 	}
 }
 
+func listedPlugin(t *testing.T, h *Handler) pluginStoreListEntry {
+	t.Helper()
+	response := runConfigListRequest(h.ListPluginStore, http.MethodGet, "/v0/management/plugin-store", "")
+	if response.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
+	}
+	var body pluginStoreListResponse
+	if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	if len(body.Plugins) != 1 {
+		t.Fatalf("plugins len=%d, want 1", len(body.Plugins))
+	}
+	return body.Plugins[0]
+}
+
 func TestListPluginStoreUsesVersionFromInstalledFilename(t *testing.T) {
 	t.Parallel()
 	pluginsDir := t.TempDir()
@@ -153,18 +169,7 @@ func TestListPluginStoreUsesVersionFromInstalledFilename(t *testing.T) {
 			map[string][]byte{"https://registry.example/registry.json": registryJSON(t)},
 		),
 	}
-	response := runConfigListRequest(h.ListPluginStore, http.MethodGet, "/v0/management/plugin-store", "")
-	if response.Code != http.StatusOK {
-		t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
-	}
-	var body pluginStoreListResponse
-	if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil {
-		t.Fatal(err)
-	}
-	if len(body.Plugins) != 1 {
-		t.Fatalf("plugins len=%d, want 1", len(body.Plugins))
-	}
-	entry := body.Plugins[0]
+	entry := listedPlugin(t, h)
 	if !entry.Installed || entry.InstalledVersion != "0.0.1" {
 		t.Fatalf("entry=%#v, want installed 0.0.1", entry)
 	}
@@ -204,18 +209,7 @@ func TestListPluginStoreUsesConfiguredStoreVersionWhenFilesCoexist(t *testing.T)
 			map[string][]byte{"https://registry.example/registry.json": registryJSON(t)},
 		),
 	}
-	response := runConfigListRequest(h.ListPluginStore, http.MethodGet, "/v0/management/plugin-store", "")
-	if response.Code != http.StatusOK {
-		t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
-	}
-	var body pluginStoreListResponse
-	if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil {
-		t.Fatal(err)
-	}
-	if len(body.Plugins) != 1 {
-		t.Fatalf("plugins len=%d, want 1", len(body.Plugins))
-	}
-	entry := body.Plugins[0]
+	entry := listedPlugin(t, h)
 	if !entry.Installed || entry.InstalledVersion != "0.1.0" || entry.Path != pinnedPath {
 		t.Fatalf("entry=%#v, want pinned version/path %s", entry, pinnedPath)
 	}
@@ -322,7 +316,7 @@ func TestInstallPluginFromStoreHonorsDirectQueryVersion(t *testing.T) {
 	}
 	item := loaded.Plugins.Configs["sample-provider"]
 	var manifest pluginstore.Manifest
-	if node := yamlMappingValue(&item.Raw, "store"); node == nil {
+	if node := config.YAMLMappingValue(&item.Raw, "store"); node == nil {
 		t.Fatal("persisted store manifest is missing")
 	} else if err = node.Decode(&manifest); err != nil {
 		t.Fatal(err)

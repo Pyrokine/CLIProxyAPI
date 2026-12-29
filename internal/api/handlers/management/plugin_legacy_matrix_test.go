@@ -127,20 +127,20 @@ func TestPluginRuntimeSnapshotIsolatesEnabledRawAndAliasNodes(t *testing.T) {
 	snapshot := pluginRuntimeConfigSnapshot(cfg)
 	copied := snapshot.Plugins.Configs["alpha"]
 	*copied.Enabled = false
-	shared := yamlMappingValue(&copied.Raw, "shared")
-	sharedLabel := yamlMappingValue(shared, "label")
+	shared := config.YAMLMappingValue(&copied.Raw, "shared")
+	sharedLabel := config.YAMLMappingValue(shared, "label")
 	if sharedLabel == nil {
 		t.Fatal("snapshot shared label is missing")
 	}
 	sharedLabel.Value = "changed snapshot"
-	alias := yamlMappingValue(&copied.Raw, "nested")
-	originalAlias := yamlMappingValue(&item.Raw, "nested")
+	alias := config.YAMLMappingValue(&copied.Raw, "nested")
+	originalAlias := config.YAMLMappingValue(&item.Raw, "nested")
 	if alias == nil || originalAlias == nil || alias.Alias == nil || originalAlias.Alias == nil ||
 		alias.Alias == originalAlias.Alias {
 		t.Fatal("snapshot alias target still belongs to the source configuration")
 	}
-	aliasLabel := yamlMappingValue(alias.Alias, "label")
-	originalLabel := yamlMappingValue(originalAlias.Alias, "label")
+	aliasLabel := config.YAMLMappingValue(alias.Alias, "label")
+	originalLabel := config.YAMLMappingValue(originalAlias.Alias, "label")
 	if aliasLabel == nil || originalLabel == nil {
 		t.Fatal("alias target label is missing")
 	}

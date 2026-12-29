@@ -66,7 +66,7 @@ func FindPluginArtifacts(root, id string) ([]string, error) {
 			}
 			path := filepath.Join(dir, entry.Name())
 			if entry.Type().IsRegular() {
-				file, ok := pluginFileInfoFromPath(path, "")
+				file, ok := ParsePluginFile(path, "")
 				if ok && file.ID == id {
 					paths = append(paths, path)
 				}
@@ -794,7 +794,7 @@ func safeRelativePluginPath(root, target, pluginID string) (string, bool) {
 	if cleaned == ".." || strings.HasPrefix(cleaned, ".."+string(filepath.Separator)) {
 		return "", false
 	}
-	file, ok := pluginFileInfoFromPath(target, "")
+	file, ok := ParsePluginFile(target, "")
 	return cleaned, ok && file.ID == pluginID
 }
 

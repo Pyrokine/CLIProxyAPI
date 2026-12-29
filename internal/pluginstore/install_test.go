@@ -103,10 +103,8 @@ func TestInstallArchiveBlocksLoadedWindowsPluginBeforeWrite(t *testing.T) {
 	}
 }
 
-func TestInstallArchivePreparesLoadedWindowsPluginBeforeWrite(t *testing.T) {
-	t.Parallel()
-
-	root := t.TempDir()
+func writeWindowsPluginTarget(t *testing.T, root string) string {
+	t.Helper()
 	targetDir := filepath.Join(root, "windows", "amd64")
 	if errMkdir := os.MkdirAll(targetDir, 0o755); errMkdir != nil {
 		t.Fatalf("MkdirAll() error = %v", errMkdir)
@@ -115,6 +113,14 @@ func TestInstallArchivePreparesLoadedWindowsPluginBeforeWrite(t *testing.T) {
 	if errWrite := os.WriteFile(targetPath, []byte("old"), 0o644); errWrite != nil {
 		t.Fatalf("WriteFile() error = %v", errWrite)
 	}
+	return targetPath
+}
+
+func TestInstallArchivePreparesLoadedWindowsPluginBeforeWrite(t *testing.T) {
+	t.Parallel()
+
+	root := t.TempDir()
+	targetPath := writeWindowsPluginTarget(t, root)
 	loaded := true
 	prepared := false
 
@@ -157,14 +163,7 @@ func TestInstallArchiveStagesAfterLoadedWindowsPluginIsReleased(t *testing.T) {
 	t.Parallel()
 
 	root := t.TempDir()
-	targetDir := filepath.Join(root, "windows", "amd64")
-	if errMkdir := os.MkdirAll(targetDir, 0o755); errMkdir != nil {
-		t.Fatalf("MkdirAll() error = %v", errMkdir)
-	}
-	targetPath := filepath.Join(targetDir, "sample-provider-v0.1.0.dll")
-	if errWrite := os.WriteFile(targetPath, []byte("old"), 0o644); errWrite != nil {
-		t.Fatalf("WriteFile() error = %v", errWrite)
-	}
+	targetPath := writeWindowsPluginTarget(t, root)
 	loaded := true
 	order := make([]string, 0, 3)
 
@@ -793,6 +792,20 @@ func TestInstallVersionUsesPinnedReleaseTag(t *testing.T) {
 	}
 }
 
+func checkDirectInstall(t *testing.T, root string, result InstallResult) {
+	t.Helper()
+	if result.InstallType != InstallTypeDirect || result.Version != "0.4.0" {
+		t.Fatalf("result = %#v, want direct 0.4.0", result)
+	}
+	data, errRead := os.ReadFile(filepath.Join(root, "linux", "amd64", "sample-provider-v0.4.0.so"))
+	if errRead != nil {
+		t.Fatalf("ReadFile() error = %v", errRead)
+	}
+	if string(data) != "library-data" {
+		t.Fatalf("installed data = %q", data)
+	}
+}
+
 func TestInstallManifestResolvesDirectArtifactsFromSource(t *testing.T) {
 	t.Parallel()
 
@@ -855,16 +868,7 @@ func TestInstallManifestResolvesDirectArtifactsFromSource(t *testing.T) {
 	if errInstall != nil {
 		t.Fatalf("InstallManifest() error = %v", errInstall)
 	}
-	if result.InstallType != InstallTypeDirect || result.Version != "0.4.0" {
-		t.Fatalf("result = %#v, want direct 0.4.0", result)
-	}
-	data, errRead := os.ReadFile(filepath.Join(root, "linux", "amd64", "sample-provider-v0.4.0.so"))
-	if errRead != nil {
-		t.Fatalf("ReadFile() error = %v", errRead)
-	}
-	if string(data) != "library-data" {
-		t.Fatalf("installed data = %q", data)
-	}
+	checkDirectInstall(t, root, result)
 }
 
 func TestInstallDirectDownloadsMatchingArtifactWithBearerAuth(t *testing.T) {
@@ -912,16 +916,7 @@ func TestInstallDirectDownloadsMatchingArtifactWithBearerAuth(t *testing.T) {
 	if errInstall != nil {
 		t.Fatalf("Install() error = %v", errInstall)
 	}
-	if result.InstallType != InstallTypeDirect || result.Version != "0.4.0" {
-		t.Fatalf("result = %#v, want direct 0.4.0", result)
-	}
-	data, errRead := os.ReadFile(filepath.Join(root, "linux", "amd64", "sample-provider-v0.4.0.so"))
-	if errRead != nil {
-		t.Fatalf("ReadFile() error = %v", errRead)
-	}
-	if string(data) != "library-data" {
-		t.Fatalf("installed data = %q", data)
-	}
+	checkDirectInstall(t, root, result)
 }
 
 func TestPrepareDirectDoesNotChangePluginDirectory(t *testing.T) {

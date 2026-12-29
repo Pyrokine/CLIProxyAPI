@@ -161,7 +161,7 @@ func TestPluginConfigMutationsSyncRuntimeBeforeResponse(t *testing.T) {
 							if item.Enabled == nil || *item.Enabled != tc.wantEnabled {
 								t.Fatalf("synced enabled = %#v, want %v", item.Enabled, tc.wantEnabled)
 							}
-							modeNode := yamlMappingValue(&item.Raw, "mode")
+							modeNode := config.YAMLMappingValue(&item.Raw, "mode")
 							if modeNode == nil || modeNode.Value != tc.wantMode {
 								t.Fatalf("synced raw mode = %#v, want %s", modeNode, tc.wantMode)
 							}
@@ -384,7 +384,7 @@ func TestPluginConfigMutationFailureKeepsPublishedConfigAndRuntime(t *testing.T)
 				if item.Enabled == nil || !*item.Enabled {
 					t.Fatalf("published enabled = %#v, want true", item.Enabled)
 				}
-				mode := yamlMappingValue(&item.Raw, "mode")
+				mode := config.YAMLMappingValue(&item.Raw, "mode")
 				if mode == nil || mode.Value != "safe" {
 					t.Fatalf("published mode = %#v, want safe", mode)
 				}
@@ -477,7 +477,7 @@ func TestPluginConfigMutationsPreserveStoreIdentity(t *testing.T) {
 	if !managed || sourceID != "official" || sourceURL != "https://official.example/registry.json" {
 		t.Fatalf("store identity = (%q, %q, %v)", sourceID, sourceURL, managed)
 	}
-	if got := yamlMappingValue(&item.Raw, "mode"); got == nil || got.Value != "strict" {
+	if got := config.YAMLMappingValue(&item.Raw, "mode"); got == nil || got.Value != "strict" {
 		t.Fatalf("mode = %#v, want strict", got)
 	}
 

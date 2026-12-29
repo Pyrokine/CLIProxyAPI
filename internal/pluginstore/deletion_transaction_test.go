@@ -33,22 +33,28 @@ func TestDeletionTransactionRollbackRestoresAllVersions(t *testing.T) {
 	}
 }
 
+func committedSampleDeletion(t *testing.T, root string) ([]string, *DeletionTransaction) {
+	t.Helper()
+	paths := writeDeletionTestArtifacts(t, root, "sample", "0.1.0")
+	transaction, errPrepare := PrepareDeletionTransaction(root, "sample", paths)
+	if errPrepare != nil {
+		t.Fatalf("PrepareDeletionTransaction() error = %v", errPrepare)
+	}
+	if errHide := transaction.Hide(); errHide != nil {
+		t.Fatalf("Hide() error = %v", errHide)
+	}
+	if errMark := transaction.MarkCommitted(); errMark != nil {
+		t.Fatalf("MarkCommitted() error = %v", errMark)
+	}
+	return paths, transaction
+}
+
 func TestRecoverDeletionTransactionUsesConfigState(t *testing.T) {
 	t.Run(
 		"configured restores",
 		func(t *testing.T) {
 			root := t.TempDir()
-			paths := writeDeletionTestArtifacts(t, root, "sample", "0.1.0")
-			transaction, errPrepare := PrepareDeletionTransaction(root, "sample", paths)
-			if errPrepare != nil {
-				t.Fatalf("PrepareDeletionTransaction() error = %v", errPrepare)
-			}
-			if errHide := transaction.Hide(); errHide != nil {
-				t.Fatalf("Hide() error = %v", errHide)
-			}
-			if errMark := transaction.MarkCommitted(); errMark != nil {
-				t.Fatalf("MarkCommitted() error = %v", errMark)
-			}
+			paths, transaction := committedSampleDeletion(t, root)
 			activeDeletionTransactions.Delete(transaction.stageDir)
 			if errRecover := RecoverDeletionTransactions(
 				root,
@@ -65,17 +71,7 @@ func TestRecoverDeletionTransactionUsesConfigState(t *testing.T) {
 		"removed finalizes",
 		func(t *testing.T) {
 			root := t.TempDir()
-			paths := writeDeletionTestArtifacts(t, root, "sample", "0.1.0")
-			transaction, errPrepare := PrepareDeletionTransaction(root, "sample", paths)
-			if errPrepare != nil {
-				t.Fatalf("PrepareDeletionTransaction() error = %v", errPrepare)
-			}
-			if errHide := transaction.Hide(); errHide != nil {
-				t.Fatalf("Hide() error = %v", errHide)
-			}
-			if errMark := transaction.MarkCommitted(); errMark != nil {
-				t.Fatalf("MarkCommitted() error = %v", errMark)
-			}
+			paths, transaction := committedSampleDeletion(t, root)
 			activeDeletionTransactions.Delete(transaction.stageDir)
 			if errRecover := RecoverDeletionTransactions(root, nil); errRecover != nil {
 				t.Fatalf("RecoverDeletionTransactions() error = %v", errRecover)
@@ -150,17 +146,7 @@ func TestPrepareDeletionTransactionRejectsSymlinkOutsideRoot(t *testing.T) {
 
 func TestDeletionTransactionRefusesChangedTarget(t *testing.T) {
 	root := t.TempDir()
-	paths := writeDeletionTestArtifacts(t, root, "sample", "0.1.0")
-	transaction, errPrepare := PrepareDeletionTransaction(root, "sample", paths)
-	if errPrepare != nil {
-		t.Fatalf("PrepareDeletionTransaction() error = %v", errPrepare)
-	}
-	if errHide := transaction.Hide(); errHide != nil {
-		t.Fatalf("Hide() error = %v", errHide)
-	}
-	if errMark := transaction.MarkCommitted(); errMark != nil {
-		t.Fatalf("MarkCommitted() error = %v", errMark)
-	}
+	paths, transaction := committedSampleDeletion(t, root)
 	if errWrite := os.WriteFile(paths[0], []byte("replacement"), 0o600); errWrite != nil {
 		t.Fatalf("WriteFile(replacement) error = %v", errWrite)
 	}

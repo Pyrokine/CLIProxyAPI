@@ -7,7 +7,6 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
-	"sort"
 	"strings"
 
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/pluginstore"
@@ -55,50 +54,15 @@ func pluginIDFromPath(path string) string {
 	if ok {
 		return file.ID
 	}
-	base := filepath.Base(path)
-	lowerBase := strings.ToLower(base)
-	for _, extension := range []string{".so", ".dylib", ".dll"} {
-		if strings.HasSuffix(lowerBase, extension) {
-			return pluginstore.CanonicalPluginID(base[:len(base)-len(extension)])
-		}
+	if stem, found := pluginstore.LibraryStem(path, ""); found {
+		return pluginstore.CanonicalPluginID(stem)
 	}
-	return pluginstore.CanonicalPluginID(base)
+	return pluginstore.CanonicalPluginID(filepath.Base(path))
 }
 
 func pluginFileFromPath(filePath string, requiredExtension string) (pluginFile, bool) {
-	base := filepath.Base(filePath)
-	lowerBase := strings.ToLower(base)
-	extension := strings.TrimSpace(requiredExtension)
-	if extension != "" {
-		if !strings.HasSuffix(lowerBase, strings.ToLower(extension)) {
-			return pluginFile{}, false
-		}
-	} else {
-		for _, candidateExtension := range []string{".so", ".dylib", ".dll"} {
-			if strings.HasSuffix(lowerBase, candidateExtension) {
-				extension = candidateExtension
-				break
-			}
-		}
-		if extension == "" {
-			return pluginFile{}, false
-		}
-	}
-	name := base[:len(base)-len(extension)]
-	id := name
-	version := ""
-	if versionIndex := strings.LastIndex(name, "-v"); versionIndex > 0 {
-		candidateID := name[:versionIndex]
-		candidateVersion := name[versionIndex+2:]
-		if validPluginID(candidateID) && validPluginVersion(candidateVersion) {
-			id = candidateID
-			version = candidateVersion
-		}
-	}
-	if !validPluginID(id) {
-		return pluginFile{}, false
-	}
-	return pluginFile{ID: pluginstore.CanonicalPluginID(id), Path: filePath, Version: version}, true
+	file, ok := pluginstore.ParsePluginFile(filePath, requiredExtension)
+	return pluginFile{ID: file.ID, Path: file.Path, Version: file.Version}, ok
 }
 
 func pluginExtension(goos string) string {
@@ -157,17 +121,11 @@ func selectPluginFilesWithCandidates(root string, desiredVersions ...map[string]
 		if !exists {
 			continue
 		}
-		files := make([]string, 0, len(entries))
 		for _, entry := range entries {
 			if entry == nil || !entry.Type().IsRegular() {
 				continue
 			}
-			if strings.HasSuffix(strings.ToLower(entry.Name()), extension) {
-				files = append(files, filepath.Join(dir, entry.Name()))
-			}
-		}
-		sort.Strings(files)
-		for _, path := range files {
+			path := filepath.Join(dir, entry.Name())
 			file, okFile := pluginFileFromPath(path, extension)
 			if !okFile {
 				continue
