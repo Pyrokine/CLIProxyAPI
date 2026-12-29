@@ -70,20 +70,21 @@ func TestInstallRecoveredGitDirectoryRestoresOriginalOnInstallFailure(t *testing
 	}
 }
 
-func TestGitTokenStoreCorruptionRecoveryUsesLatestRemoteAndPreservesLocalChanges(t *testing.T) {
-	root := t.TempDir()
-	remoteDir := filepath.Join(root, "remote.git")
-	if _, errInit := initBareTestRemote(remoteDir); errInit != nil {
-		t.Fatalf("initialize remote repository: %v", errInit)
-	}
-	owner := newRecoveryTestStore(t, remoteDir, filepath.Join(root, "owner"))
-	saveRecoveryTestAuth(t, owner, "victim.json", "remote-old")
-
-	workspaceDir := filepath.Join(root, "workspace")
+func seedRecoveryStores(t *testing.T, remoteDir, name, token string) (*GitTokenStore, *GitTokenStore, string) {
+	t.Helper()
+	owner := newRecoveryTestStore(t, remoteDir, t.TempDir())
+	saveRecoveryTestAuth(t, owner, name, token)
+	workspaceDir := filepath.Join(t.TempDir(), "workspace")
 	store := newRecoveryTestStore(t, remoteDir, workspaceDir)
 	if errEnsure := store.ensureRepositoryContext(context.Background()); errEnsure != nil {
 		t.Fatalf("initialize workspace: %v", errEnsure)
 	}
+	return owner, store, workspaceDir
+}
+
+func TestGitTokenStoreCorruptionRecoveryUsesLatestRemoteAndPreservesLocalChanges(t *testing.T) {
+	remoteDir := newTestGitRemote(t)
+	owner, store, workspaceDir := seedRecoveryStores(t, remoteDir, "victim.json", "remote-old")
 	configPath := store.ConfigPath()
 	if errWrite := os.WriteFile(configPath, []byte("source: local\n"), 0o600); errWrite != nil {
 		t.Fatalf("write local config: %v", errWrite)
@@ -105,7 +106,7 @@ func TestGitTokenStoreCorruptionRecoveryUsesLatestRemoteAndPreservesLocalChanges
 	assertRecoveryTestAuthToken(t, filepath.Join(store.AuthDir(), "remote-only.json"), "remote-only")
 
 	saveRecoveryTestAuth(t, store, "after-recovery.json", "local")
-	cloneDir := filepath.Join(root, "verification")
+	cloneDir := filepath.Join(t.TempDir(), "verification")
 	clone, errClone := git.PlainClone(cloneDir, false, &git.CloneOptions{URL: remoteDir})
 	if errClone != nil {
 		t.Fatalf("clone remote after recovery: %v", errClone)
@@ -119,18 +120,7 @@ func TestGitTokenStoreCorruptionRecoveryUsesLatestRemoteAndPreservesLocalChanges
 }
 
 func TestGitTokenStoreCorruptionRecoveryUsesLatestRemoteDeletion(t *testing.T) {
-	root := t.TempDir()
-	remoteDir := filepath.Join(root, "remote.git")
-	if _, errInit := initBareTestRemote(remoteDir); errInit != nil {
-		t.Fatalf("initialize remote repository: %v", errInit)
-	}
-	owner := newRecoveryTestStore(t, remoteDir, filepath.Join(root, "owner"))
-	saveRecoveryTestAuth(t, owner, "victim.json", "remote")
-	workspaceDir := filepath.Join(root, "workspace")
-	store := newRecoveryTestStore(t, remoteDir, workspaceDir)
-	if errEnsure := store.ensureRepositoryContext(context.Background()); errEnsure != nil {
-		t.Fatalf("initialize workspace: %v", errEnsure)
-	}
+	owner, store, workspaceDir := seedRecoveryStores(t, newTestGitRemote(t), "victim.json", "remote")
 	victimPath := filepath.Join(store.AuthDir(), "victim.json")
 	if errDelete := owner.Delete(
 		context.Background(), filepath.Join(owner.AuthDir(), "victim.json"),
@@ -148,18 +138,7 @@ func TestGitTokenStoreCorruptionRecoveryUsesLatestRemoteDeletion(t *testing.T) {
 }
 
 func TestGitTokenStoreCorruptionRecoveryPreservesLocalDeletion(t *testing.T) {
-	root := t.TempDir()
-	remoteDir := filepath.Join(root, "remote.git")
-	if _, errInit := initBareTestRemote(remoteDir); errInit != nil {
-		t.Fatalf("initialize remote repository: %v", errInit)
-	}
-	owner := newRecoveryTestStore(t, remoteDir, filepath.Join(root, "owner"))
-	saveRecoveryTestAuth(t, owner, "deleted.json", "remote")
-	workspaceDir := filepath.Join(root, "workspace")
-	store := newRecoveryTestStore(t, remoteDir, workspaceDir)
-	if errEnsure := store.ensureRepositoryContext(context.Background()); errEnsure != nil {
-		t.Fatalf("initialize workspace: %v", errEnsure)
-	}
+	_, store, workspaceDir := seedRecoveryStores(t, newTestGitRemote(t), "deleted.json", "remote")
 	deletedPath := filepath.Join(store.AuthDir(), "deleted.json")
 	removeRecoveryTestHeadFileObject(t, workspaceDir, "corrupt-object.txt")
 	if errRemove := os.Remove(deletedPath); errRemove != nil {
@@ -175,18 +154,7 @@ func TestGitTokenStoreCorruptionRecoveryPreservesLocalDeletion(t *testing.T) {
 }
 
 func TestGitTokenStoreCorruptionRecoveryRejectsSamePathConflict(t *testing.T) {
-	root := t.TempDir()
-	remoteDir := filepath.Join(root, "remote.git")
-	if _, errInit := initBareTestRemote(remoteDir); errInit != nil {
-		t.Fatalf("initialize remote repository: %v", errInit)
-	}
-	owner := newRecoveryTestStore(t, remoteDir, filepath.Join(root, "owner"))
-	saveRecoveryTestAuth(t, owner, "victim.json", "remote-old")
-	workspaceDir := filepath.Join(root, "workspace")
-	store := newRecoveryTestStore(t, remoteDir, workspaceDir)
-	if errEnsure := store.ensureRepositoryContext(context.Background()); errEnsure != nil {
-		t.Fatalf("initialize workspace: %v", errEnsure)
-	}
+	owner, store, workspaceDir := seedRecoveryStores(t, newTestGitRemote(t), "victim.json", "remote-old")
 	victimPath := filepath.Join(store.AuthDir(), "victim.json")
 	localContents := `{"type":"codex","access_token":"local"}`
 	if errWrite := os.WriteFile(victimPath, []byte(localContents), 0o600); errWrite != nil {
@@ -253,14 +221,9 @@ func TestGitTokenStoreRecoveryHonorsCancelledContext(t *testing.T) {
 	}
 }
 
-func TestGitTokenStoreRecoveryAbortsBeforeMutationWhenCallerCloseFails(t *testing.T) {
-	root := t.TempDir()
-	remoteDir := filepath.Join(root, "remote.git")
-	if _, errInit := initBareTestRemote(remoteDir); errInit != nil {
-		t.Fatalf("initialize remote repository: %v", errInit)
-	}
-	workspaceDir := filepath.Join(root, "workspace")
-	store := newRecoveryTestStore(t, remoteDir, workspaceDir)
+func openRecoveryWorkspace(t *testing.T, workspaceDir string) (*GitTokenStore, string, os.FileInfo, *git.Repository) {
+	t.Helper()
+	store := newRecoveryTestStore(t, newTestGitRemote(t), workspaceDir)
 	authPath := saveRecoveryTestAuth(t, store, "saved.json", "original")
 	beforeGitInfo, errStat := os.Stat(filepath.Join(workspaceDir, ".git"))
 	if errStat != nil {
@@ -270,6 +233,12 @@ func TestGitTokenStoreRecoveryAbortsBeforeMutationWhenCallerCloseFails(t *testin
 	if errOpen != nil {
 		t.Fatalf("open caller repository: %v", errOpen)
 	}
+	return store, authPath, beforeGitInfo, callerRepo
+}
+
+func TestGitTokenStoreRecoveryAbortsBeforeMutationWhenCallerCloseFails(t *testing.T) {
+	workspaceDir := filepath.Join(t.TempDir(), "workspace")
+	store, authPath, beforeGitInfo, callerRepo := openRecoveryWorkspace(t, workspaceDir)
 	closeErr := errors.New("caller close failed")
 	closeRepository := func(repo *git.Repository) error {
 		if errClose := closeGitRepository(repo, "close Git recovery test repository"); errClose != nil {
@@ -294,23 +263,8 @@ func TestGitTokenStoreRecoveryAbortsBeforeMutationWhenCallerCloseFails(t *testin
 	assertRecoveryTestAuthToken(t, authPath, "original")
 }
 
-func TestGitTokenStoreRecoveryAbortsBeforeMutationWhenRecoveryHandlesCloseFail(t *testing.T) {
-	root := t.TempDir()
-	remoteDir := filepath.Join(root, "remote.git")
-	if _, errInit := initBareTestRemote(remoteDir); errInit != nil {
-		t.Fatalf("initialize remote repository: %v", errInit)
-	}
-	workspaceDir := filepath.Join(root, "workspace")
-	store := newRecoveryTestStore(t, remoteDir, workspaceDir)
-	authPath := saveRecoveryTestAuth(t, store, "saved.json", "original")
-	beforeGitInfo, errStat := os.Stat(filepath.Join(workspaceDir, ".git"))
-	if errStat != nil {
-		t.Fatalf("stat repository before recovery: %v", errStat)
-	}
-	callerRepo, errOpen := git.PlainOpen(workspaceDir)
-	if errOpen != nil {
-		t.Fatalf("open caller repository: %v", errOpen)
-	}
+func recoveryBaselineEntries(t *testing.T, callerRepo *git.Repository) map[string]recoveryTreeEntry {
+	t.Helper()
 	baselineTree, errTree := repositoryHeadTree(callerRepo)
 	if errTree != nil {
 		t.Fatalf("inspect caller repository tree: %v", errTree)
@@ -319,6 +273,13 @@ func TestGitTokenStoreRecoveryAbortsBeforeMutationWhenRecoveryHandlesCloseFail(t
 	if errEntries != nil {
 		t.Fatalf("inspect caller repository entries: %v", errEntries)
 	}
+	return baselineEntries
+}
+
+func TestGitTokenStoreRecoveryAbortsBeforeMutationWhenRecoveryHandlesCloseFail(t *testing.T) {
+	workspaceDir := filepath.Join(t.TempDir(), "workspace")
+	store, authPath, beforeGitInfo, callerRepo := openRecoveryWorkspace(t, workspaceDir)
+	baselineEntries := recoveryBaselineEntries(t, callerRepo)
 	baselineCloseErr := errors.New("baseline close failed")
 	cloneCloseErr := errors.New("clone close failed")
 	closeCalls := 0
@@ -358,30 +319,9 @@ func TestGitTokenStoreRecoveryAbortsBeforeMutationWhenRecoveryHandlesCloseFail(t
 }
 
 func TestGitTokenStoreRecoveryRollsBackWhenRecoveredRepoCloseFails(t *testing.T) {
-	root := t.TempDir()
-	remoteDir := filepath.Join(root, "remote.git")
-	if _, errInit := initBareTestRemote(remoteDir); errInit != nil {
-		t.Fatalf("initialize remote repository: %v", errInit)
-	}
-	workspaceDir := filepath.Join(root, "workspace")
-	store := newRecoveryTestStore(t, remoteDir, workspaceDir)
-	authPath := saveRecoveryTestAuth(t, store, "saved.json", "original")
-	beforeGitInfo, errStat := os.Stat(filepath.Join(workspaceDir, ".git"))
-	if errStat != nil {
-		t.Fatalf("stat repository before recovery: %v", errStat)
-	}
-	callerRepo, errOpen := git.PlainOpen(workspaceDir)
-	if errOpen != nil {
-		t.Fatalf("open caller repository: %v", errOpen)
-	}
-	baselineTree, errTree := repositoryHeadTree(callerRepo)
-	if errTree != nil {
-		t.Fatalf("inspect caller repository tree: %v", errTree)
-	}
-	baselineEntries, errEntries := recoveryTreeEntries(baselineTree)
-	if errEntries != nil {
-		t.Fatalf("inspect caller repository entries: %v", errEntries)
-	}
+	workspaceDir := filepath.Join(t.TempDir(), "workspace")
+	store, authPath, beforeGitInfo, callerRepo := openRecoveryWorkspace(t, workspaceDir)
+	baselineEntries := recoveryBaselineEntries(t, callerRepo)
 	recoveredCloseErr := errors.New("recovered close failed")
 	closeCalls := 0
 	closeRepository := func(repo *git.Repository) error {

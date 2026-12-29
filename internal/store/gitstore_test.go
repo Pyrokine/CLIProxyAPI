@@ -53,6 +53,19 @@ func initBareTestRemote(path string) (*git.Repository, error) {
 	return repo, nil
 }
 
+func newTestGitRemote(t *testing.T) string {
+	t.Helper()
+	remoteDir := filepath.Join(t.TempDir(), "remote.git")
+	remote, err := initBareTestRemote(remoteDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := closeGitRepository(remote, "close empty Git test remote"); err != nil {
+		t.Fatal(err)
+	}
+	return remoteDir
+}
+
 func cleanupTestGitRepository(t *testing.T, repo *git.Repository) {
 	t.Helper()
 	t.Cleanup(
@@ -470,19 +483,10 @@ func TestGitTokenStoreSaveStopsWhenMetadataMarshalCancelsContext(t *testing.T) {
 	}
 }
 
-func TestGitTokenStoreSaveRollsBackFileWhenContextCancelsAfterWrite(t *testing.T) {
-	remoteDir := filepath.Join(t.TempDir(), "remote.git")
-	if _, err := initBareTestRemote(remoteDir); err != nil {
-		t.Fatalf("initialize remote repository: %v", err)
-	}
-	repoDir := filepath.Join(t.TempDir(), "repo")
-	store := NewGitTokenStore(remoteDir, "", "", "")
-	store.SetBaseDir(filepath.Join(repoDir, "auths"))
-	initial := &cliproxyauth.Auth{
-		ID:       "rollback.json",
-		FileName: "rollback.json",
-		Metadata: map[string]any{"type": "xai", "access_token": "old"},
-	}
+func saveGitRollbackBaseline(
+	t *testing.T, store *GitTokenStore, repoDir string, initial *cliproxyauth.Auth,
+) (string, []byte, *plumbing.Reference) {
+	t.Helper()
 	path, errSave := store.Save(context.Background(), initial)
 	if errSave != nil {
 		t.Fatalf("initial Save() error = %v", errSave)
@@ -495,11 +499,33 @@ func TestGitTokenStoreSaveRollsBackFileWhenContextCancelsAfterWrite(t *testing.T
 	if errOpen != nil {
 		t.Fatalf("open repository: %v", errOpen)
 	}
+	defer func() {
+		if err := closeGitRepository(repo, "close Git test repository"); err != nil {
+			t.Error(err)
+		}
+	}()
 	beforeHead, errHead := repo.Head()
 	if errHead != nil {
 		t.Fatalf("read initial head: %v", errHead)
 	}
-	_ = closeGitRepository(repo, "close Git test repository")
+	return path, before, beforeHead
+}
+
+func newTestGitWorkspace(t *testing.T) (*GitTokenStore, string, string) {
+	t.Helper()
+	remoteDir := newTestGitRemote(t)
+	repoDir := filepath.Join(t.TempDir(), "repo")
+	return newRecoveryTestStore(t, remoteDir, repoDir), repoDir, remoteDir
+}
+
+func TestGitTokenStoreSaveRollsBackFileWhenContextCancelsAfterWrite(t *testing.T) {
+	store, repoDir, _ := newTestGitWorkspace(t)
+	initial := &cliproxyauth.Auth{
+		ID:       "rollback.json",
+		FileName: "rollback.json",
+		Metadata: map[string]any{"type": "xai", "access_token": "old"},
+	}
+	path, before, beforeHead := saveGitRollbackBaseline(t, store, repoDir, initial)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	updated := initial.Clone()
@@ -518,7 +544,7 @@ func TestGitTokenStoreSaveRollsBackFileWhenContextCancelsAfterWrite(t *testing.T
 	if string(after) != string(before) {
 		t.Fatalf("auth file after cancellation = %s, want %s", after, before)
 	}
-	repo, errOpen = git.PlainOpen(repoDir)
+	repo, errOpen := git.PlainOpen(repoDir)
 	if errOpen != nil {
 		t.Fatalf("reopen repository: %v", errOpen)
 	}
@@ -575,35 +601,13 @@ func TestGitTokenStoreSaveReportsUncertaintyWhenRollbackFails(t *testing.T) {
 }
 
 func TestGitTokenStoreSaveRollsBackLocalStateWhenPushIsUncertain(t *testing.T) {
-	remoteDir := filepath.Join(t.TempDir(), "remote.git")
-	if _, err := initBareTestRemote(remoteDir); err != nil {
-		t.Fatalf("initialize remote repository: %v", err)
-	}
-	repoDir := filepath.Join(t.TempDir(), "repo")
-	store := NewGitTokenStore(remoteDir, "", "", "")
-	store.SetBaseDir(filepath.Join(repoDir, "auths"))
+	store, repoDir, _ := newTestGitWorkspace(t)
 	initial := &cliproxyauth.Auth{
 		ID:       "uncertain.json",
 		FileName: "uncertain.json",
 		Metadata: map[string]any{"type": "xai", "access_token": "old"},
 	}
-	path, errSave := store.Save(context.Background(), initial)
-	if errSave != nil {
-		t.Fatalf("initial Save() error = %v", errSave)
-	}
-	before, errRead := os.ReadFile(path)
-	if errRead != nil {
-		t.Fatalf("read initial auth: %v", errRead)
-	}
-	repo, errOpen := git.PlainOpen(repoDir)
-	if errOpen != nil {
-		t.Fatalf("open repository: %v", errOpen)
-	}
-	beforeHead, errHead := repo.Head()
-	if errHead != nil {
-		t.Fatalf("read initial head: %v", errHead)
-	}
-	_ = closeGitRepository(repo, "close Git test repository")
+	path, before, beforeHead := saveGitRollbackBaseline(t, store, repoDir, initial)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	store.beforePush = cancel
@@ -623,7 +627,7 @@ func TestGitTokenStoreSaveRollsBackLocalStateWhenPushIsUncertain(t *testing.T) {
 	if string(after) != string(before) {
 		t.Fatalf("auth file after push cancellation = %s, want %s", after, before)
 	}
-	repo, errOpen = git.PlainOpen(repoDir)
+	repo, errOpen := git.PlainOpen(repoDir)
 	if errOpen != nil {
 		t.Fatalf("reopen repository: %v", errOpen)
 	}

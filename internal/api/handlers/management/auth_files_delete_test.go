@@ -21,6 +21,24 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
+func deleteManagedAuthFile(
+	t *testing.T, authDir, fileName string, manager *coreauth.Manager,
+) *httptest.ResponseRecorder {
+	t.Helper()
+	h := NewHandlerWithoutConfigFilePath(&config.Config{AuthDir: authDir}, manager)
+	t.Cleanup(func() { _ = h.Close() })
+	h.tokenStore = &memoryAuthStore{}
+
+	deleteRec := httptest.NewRecorder()
+	deleteCtx, _ := gin.CreateTestContext(deleteRec)
+	deleteCtx.Request = httptest.NewRequest(
+		http.MethodDelete,
+		"/v0/management/auth-files?name="+url.QueryEscape(fileName), nil,
+	)
+	h.DeleteAuthFile(deleteCtx)
+	return deleteRec
+}
+
 func TestDeleteAuthFile_UsesAuthPathFromManager(t *testing.T) {
 	t.Setenv("MANAGEMENT_PASSWORD", "")
 	gin.SetMode(gin.TestMode)
@@ -54,17 +72,7 @@ func TestDeleteAuthFile_UsesAuthPathFromManager(t *testing.T) {
 		t.Fatal(err)
 	}
 	before, _ := manager.GetByID(record.ID)
-	h := NewHandlerWithoutConfigFilePath(&config.Config{AuthDir: authDir}, manager)
-	t.Cleanup(func() { _ = h.Close() })
-	h.tokenStore = &memoryAuthStore{}
-
-	deleteRec := httptest.NewRecorder()
-	deleteCtx, _ := gin.CreateTestContext(deleteRec)
-	deleteCtx.Request = httptest.NewRequest(
-		http.MethodDelete,
-		"/v0/management/auth-files?name="+url.QueryEscape(fileName), nil,
-	)
-	h.DeleteAuthFile(deleteCtx)
+	deleteRec := deleteManagedAuthFile(t, authDir, fileName, manager)
 	if deleteRec.Code != http.StatusForbidden {
 		t.Fatalf("expected 403, got %d: %s", deleteRec.Code, deleteRec.Body.String())
 	}
@@ -95,16 +103,7 @@ func TestDeleteAuthFile_RemovesRuntimeAuth(t *testing.T) {
 	if _, err := manager.Register(t.Context(), record); err != nil {
 		t.Fatal(err)
 	}
-	h := NewHandlerWithoutConfigFilePath(&config.Config{AuthDir: authDir}, manager)
-	t.Cleanup(func() { _ = h.Close() })
-	h.tokenStore = &memoryAuthStore{}
-	deleteRec := httptest.NewRecorder()
-	deleteCtx, _ := gin.CreateTestContext(deleteRec)
-	deleteCtx.Request = httptest.NewRequest(
-		http.MethodDelete,
-		"/v0/management/auth-files?name="+url.QueryEscape(fileName), nil,
-	)
-	h.DeleteAuthFile(deleteCtx)
+	deleteRec := deleteManagedAuthFile(t, authDir, fileName, manager)
 	if deleteRec.Code != http.StatusOK {
 		t.Fatalf("expected 200, got %d: %s", deleteRec.Code, deleteRec.Body.String())
 	}

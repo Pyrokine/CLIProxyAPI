@@ -17,7 +17,6 @@ import (
 
 	internalauth "github.com/Pyrokine/CLIProxyAPI/v6/internal/auth"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/config"
-	"github.com/Pyrokine/CLIProxyAPI/v6/internal/util"
 	sdkauth "github.com/Pyrokine/CLIProxyAPI/v6/sdk/auth"
 	cliproxyauth "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/auth"
 	"github.com/minio/minio-go/v7"
@@ -224,9 +223,6 @@ func (s *ObjectTokenStore) Save(ctx context.Context, auth *cliproxyauth.Auth) (s
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if ctx == nil {
-		ctx = context.Background()
-	}
 	if err = ctx.Err(); err != nil {
 		return "", err
 	}
@@ -235,96 +231,9 @@ func (s *ObjectTokenStore) Save(ctx context.Context, auth *cliproxyauth.Auth) (s
 	if err != nil {
 		return "", err
 	}
-	if auth.Disabled && !cliproxyauth.HasAuthCreationIntent(ctx) && migration == nil {
-		if _, errStat := os.Stat(path); errors.Is(errStat, fs.ErrNotExist) {
-			return "", nil
-		} else if errStat != nil {
-			return "", fmt.Errorf("object store: stat disabled credential: %w", errStat)
-		}
-	}
-	if err = secureAuthDirectory(filepath.Dir(path)); err != nil {
-		return "", fmt.Errorf("object store: secure auth directory: %w", err)
-	}
-	fileSnapshot, errSnapshot := captureFileMutationSnapshot(path)
-	if errSnapshot != nil {
-		return "", errSnapshot
-	}
-	fileMutated := false
-	remoteAttempted := false
-	mutationComplete := false
-	defer func() {
-		if mutationComplete {
-			return
-		}
-		if fileMutated {
-			err = errors.Join(err, restoreFileMutationSnapshot(path, fileSnapshot))
-		}
-		if remoteAttempted || err != nil && fileMutated {
-			err = errors.Join(cliproxyauth.ErrAuthDurableStateUncertain, err)
-		}
-		if err != nil {
-			savedPath = ""
-		}
-	}()
-
-	if errPrepare := cliproxyauth.PrepareAuthForPersistence(auth); errPrepare != nil {
-		return "", errPrepare
-	}
-	switch {
-	case auth.Storage != nil:
-		fileMutated = true
-		if err = auth.Storage.SaveTokenToFile(path); err != nil {
-			return "", err
-		}
-		if err = secureAuthFilePath(path); err != nil {
-			return "", fmt.Errorf("object store: secure stored token: %w", err)
-		}
-	case auth.Metadata != nil:
-		raw, errMarshal := json.Marshal(auth.Metadata)
-		if errMarshal != nil {
-			return "", fmt.Errorf("object store: marshal metadata: %w", errMarshal)
-		}
-		existing, errRead := os.ReadFile(path)
-		if err = ctx.Err(); err != nil {
-			return "", err
-		}
-		if errRead == nil && util.JSONEqual(existing, raw) {
-			if err = secureAuthFilePath(path); err != nil {
-				return "", fmt.Errorf("object store: secure existing metadata: %w", err)
-			}
-			break
-		}
-		if errRead != nil && !errors.Is(errRead, fs.ErrNotExist) {
-			return "", fmt.Errorf("object store: read existing metadata: %w", errRead)
-		}
-		fileMutated = true
-		if errWrite := writeAuthFile(path, raw); errWrite != nil {
-			return "", fmt.Errorf("object store: write auth file: %w", errWrite)
-		}
-	default:
-		return "", fmt.Errorf("object store: nothing to persist for %s", auth.ID)
-	}
-
-	data, err := readAuthSavePayload(path)
-	if err != nil {
-		return "", err
-	}
-	if err = ctx.Err(); err != nil {
-		return "", err
-	}
-
-	remoteAttempted = true
-	if err = s.uploadAuth(ctx, path, data); err != nil {
-		return "", err
-	}
-	mutationComplete = true
-	if auth.Attributes == nil {
-		auth.Attributes = make(map[string]string)
-	}
-	auth.Attributes["path"] = path
-	auth.FileName = cliproxyauth.ResolvePersistedAuthFileName(path, s.authDir)
-	cliproxyauth.RecordPersistedAuthVersion(ctx, path)
-	return path, nil
+	return saveMirroredAuth(
+		ctx, auth, path, s.authDir, "object store", migration != nil, nil, s.uploadAuth,
+	)
 }
 
 // List enumerates auth JSON files from the mirrored workspace.
@@ -377,21 +286,7 @@ func (s *ObjectTokenStore) DeleteIfVersion(
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	deletion, matched, errPrepare := cliproxyauth.PrepareDurablePersistedFileDeletion(path, version)
-	if errPrepare != nil || !matched {
-		return false, errPrepare
-	}
-	deleted, errDelete := s.deleteAuthObjectIfVersion(ctx, path, version)
-	if errDelete != nil {
-		return false, errors.Join(errDelete, deletion.Rollback())
-	}
-	if !deleted {
-		return false, deletion.Rollback()
-	}
-	if errCommit := deletion.Commit(); errCommit != nil {
-		return false, errors.Join(cliproxyauth.ErrAuthDurableStateUncertain, errCommit)
-	}
-	return true, nil
+	return deleteMirroredAuthIfVersion(ctx, path, version, s.deleteAuthObjectIfVersion)
 }
 
 func (s *ObjectTokenStore) deleteAuthObjectIfVersion(

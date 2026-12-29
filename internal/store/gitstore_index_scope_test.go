@@ -20,17 +20,7 @@ func TestGitTokenStoreScopedCommitSupportsDirectoryAndRoot(t *testing.T) {
 		t.Run(
 			scope, func(t *testing.T) {
 				ctx := context.Background()
-				remoteDir := filepath.Join(t.TempDir(), "remote.git")
-				remote, err := initBareTestRemote(remoteDir)
-				if err != nil {
-					t.Fatal(err)
-				}
-				if err := closeGitRepository(remote, "close Git index scope remote"); err != nil {
-					t.Fatal(err)
-				}
-				repoDir := filepath.Join(t.TempDir(), "repo")
-				store := NewGitTokenStore(remoteDir, "", "", "")
-				store.SetBaseDir(filepath.Join(repoDir, "auths"))
+				store, repoDir, remoteDir := newTestGitWorkspace(t)
 				target, err := store.Save(
 					ctx,
 					&coreauth.Auth{
@@ -115,17 +105,7 @@ func TestGitTokenStoreCommitsOnlyRequestedPaths(t *testing.T) {
 			t.Run(
 				operation+"/unrelated-"+staged, func(t *testing.T) {
 					ctx := context.Background()
-					remoteDir := filepath.Join(t.TempDir(), "remote.git")
-					remote, err := initBareTestRemote(remoteDir)
-					if err != nil {
-						t.Fatal(err)
-					}
-					if err := closeGitRepository(remote, "close Git index scope remote"); err != nil {
-						t.Fatal(err)
-					}
-					repoDir := filepath.Join(t.TempDir(), "repo")
-					store := NewGitTokenStore(remoteDir, "", "", "")
-					store.SetBaseDir(filepath.Join(repoDir, "auths"))
+					store, repoDir, remoteDir := newTestGitWorkspace(t)
 					target := &coreauth.Auth{
 						ID: "target.json", FileName: "target.json", Provider: "xai",
 						Metadata: map[string]any{"type": "xai", "access_token": "old-target"},
@@ -253,7 +233,7 @@ func TestGitTokenStoreCommitsOnlyRequestedPaths(t *testing.T) {
 								"content") {
 						t.Fatalf("unrelated worktree changed: data=%q error=%v", data, err)
 					}
-					remote, err = git.PlainOpen(remoteDir)
+					remote, err := git.PlainOpen(remoteDir)
 					if err != nil {
 						t.Fatal(err)
 					}

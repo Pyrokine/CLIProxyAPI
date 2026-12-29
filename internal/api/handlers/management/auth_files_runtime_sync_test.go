@@ -16,6 +16,17 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
+func checkDisabledAuth(t *testing.T, manager *coreauth.Manager, id string, hooked *coreauth.Auth) {
+	t.Helper()
+	if hooked == nil || !hooked.Disabled || hooked.Status != coreauth.StatusDisabled {
+		t.Fatalf("persist hook auth = %#v, want disabled", hooked)
+	}
+	current, ok := manager.GetByID(id)
+	if !ok || current == nil || !current.Disabled {
+		t.Fatalf("persisted runtime auth = %#v, want disabled", current)
+	}
+}
+
 func TestPatchAuthFileStatusInvokesPersistHook(t *testing.T) {
 	for _, testCase := range []struct {
 		name       string
@@ -62,13 +73,7 @@ func TestPatchAuthFileStatusInvokesPersistHook(t *testing.T) {
 				if recorder.Code != testCase.wantStatus {
 					t.Fatalf("status = %d, want %d body=%s", recorder.Code, testCase.wantStatus, recorder.Body.String())
 				}
-				if hooked == nil || !hooked.Disabled || hooked.Status != coreauth.StatusDisabled {
-					t.Fatalf("persist hook auth = %#v, want disabled", hooked)
-				}
-				current, ok := manager.GetByID(auth.ID)
-				if !ok || current == nil || !current.Disabled {
-					t.Fatalf("persisted runtime auth = %#v, want disabled", current)
-				}
+				checkDisabledAuth(t, manager, auth.ID, hooked)
 				if testCase.hookErr != nil && !strings.Contains(recorder.Body.String(), testCase.hookErr.Error()) {
 					t.Fatalf("response body = %s, want hook error", recorder.Body.String())
 				}
@@ -154,12 +159,13 @@ func (s *cancelingManagementAuthStore) Save(ctx context.Context, auth *coreauth.
 	return savedPath, errSave
 }
 
-func TestPatchAuthFileStatusPublishesAfterPersistenceCancelsRequest(t *testing.T) {
+func checkPublishedAfterCancellation(t *testing.T, file, path, body string, patch func(*Handler, *gin.Context)) {
+	t.Helper()
 	store := &cancelingManagementAuthStore{}
 	manager := coreauth.NewManager(store, nil, nil)
 	auth := &coreauth.Auth{
-		ID:       "canceled-status.json",
-		FileName: "canceled-status.json",
+		ID:       file,
+		FileName: file,
 		Provider: "qwen",
 		Status:   coreauth.StatusActive,
 		Metadata: map[string]any{"type": "qwen"},
@@ -168,6 +174,7 @@ func TestPatchAuthFileStatusPublishesAfterPersistenceCancelsRequest(t *testing.T
 		t.Fatal(errRegister)
 	}
 	handler := NewHandler(&config.Config{}, "", manager, withTokenStore(store))
+	t.Cleanup(func() { _ = handler.Close() })
 	hookCalled := false
 	handler.SetPostAuthPersistHook(
 		func(_ context.Context, updated *coreauth.Auth) error {
@@ -177,17 +184,15 @@ func TestPatchAuthFileStatusPublishesAfterPersistenceCancelsRequest(t *testing.T
 	)
 
 	requestCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 	store.cancel = cancel
 	recorder := httptest.NewRecorder()
 	ctx, _ := gin.CreateTestContext(recorder)
 	ctx.Request = httptest.NewRequest(
-		http.MethodPatch,
-		"/auth-files/status",
-		strings.NewReader(`{"name":"canceled-status.json","disabled":true}`),
+		http.MethodPatch, path, strings.NewReader(body),
 	).WithContext(requestCtx)
 	ctx.Request.Header.Set("Content-Type", "application/json")
-	handler.PatchAuthFileStatus(ctx)
-
+	patch(handler, ctx)
 	if requestCtx.Err() == nil {
 		t.Fatal("test store did not cancel the request context")
 	}
@@ -201,6 +206,13 @@ func TestPatchAuthFileStatusPublishesAfterPersistenceCancelsRequest(t *testing.T
 	if !ok || current == nil || !current.Disabled {
 		t.Fatalf("published auth = %#v, want disabled", current)
 	}
+}
+
+func TestPatchAuthFileStatusPublishesAfterPersistenceCancelsRequest(t *testing.T) {
+	checkPublishedAfterCancellation(
+		t, "canceled-status.json", "/auth-files/status",
+		`{"name":"canceled-status.json","disabled":true}`, (*Handler).PatchAuthFileStatus,
+	)
 }
 
 func TestBulkAuthFileStatusInvokesPersistHook(t *testing.T) {
@@ -252,13 +264,7 @@ func TestBulkAuthFileStatusInvokesPersistHook(t *testing.T) {
 				if recorder.Code != testCase.wantStatus {
 					t.Fatalf("status = %d, want %d body=%s", recorder.Code, testCase.wantStatus, recorder.Body.String())
 				}
-				if hooked == nil || !hooked.Disabled || hooked.Status != coreauth.StatusDisabled {
-					t.Fatalf("persist hook auth = %#v, want disabled", hooked)
-				}
-				current, ok := manager.GetByID(auth.ID)
-				if !ok || current == nil || !current.Disabled {
-					t.Fatalf("persisted runtime auth = %#v, want disabled", current)
-				}
+				checkDisabledAuth(t, manager, auth.ID, hooked)
 				if testCase.hookErr != nil && !strings.Contains(recorder.Body.String(), testCase.hookErr.Error()) {
 					t.Fatalf("response body = %s, want hook error", recorder.Body.String())
 				}
@@ -328,52 +334,10 @@ func TestBulkAuthFileStatusUpdatesEveryIdentityBackedByTheFile(t *testing.T) {
 }
 
 func TestBulkAuthFileStatusPublishesAfterPersistenceCancelsRequest(t *testing.T) {
-	store := &cancelingManagementAuthStore{}
-	manager := coreauth.NewManager(store, nil, nil)
-	auth := &coreauth.Auth{
-		ID:       "canceled-bulk-status.json",
-		FileName: "canceled-bulk-status.json",
-		Provider: "qwen",
-		Status:   coreauth.StatusActive,
-		Metadata: map[string]any{"type": "qwen"},
-	}
-	if _, errRegister := manager.Register(context.Background(), auth); errRegister != nil {
-		t.Fatal(errRegister)
-	}
-	handler := NewHandler(&config.Config{}, "", manager, withTokenStore(store))
-	hookCalled := false
-	handler.SetPostAuthPersistHook(
-		func(_ context.Context, updated *coreauth.Auth) error {
-			hookCalled = updated != nil && updated.Disabled
-			return nil
-		},
+	checkPublishedAfterCancellation(
+		t, "canceled-bulk-status.json", "/auth-files/bulk/disable",
+		`{"names":["canceled-bulk-status.json"]}`, (*Handler).PatchAuthFilesBulkDisable,
 	)
-
-	requestCtx, cancel := context.WithCancel(context.Background())
-	store.cancel = cancel
-	recorder := httptest.NewRecorder()
-	ctx, _ := gin.CreateTestContext(recorder)
-	ctx.Request = httptest.NewRequest(
-		http.MethodPatch,
-		"/auth-files/bulk/disable",
-		strings.NewReader(`{"names":["canceled-bulk-status.json"]}`),
-	).WithContext(requestCtx)
-	ctx.Request.Header.Set("Content-Type", "application/json")
-	handler.PatchAuthFilesBulkDisable(ctx)
-
-	if requestCtx.Err() == nil {
-		t.Fatal("test store did not cancel the request context")
-	}
-	if recorder.Code != http.StatusOK {
-		t.Fatalf("status = %d body=%s", recorder.Code, recorder.Body.String())
-	}
-	if !hookCalled {
-		t.Fatal("persisted bulk status did not reach the runtime synchronization hook")
-	}
-	current, ok := manager.GetByID(auth.ID)
-	if !ok || current == nil || !current.Disabled {
-		t.Fatalf("published auth = %#v, want disabled", current)
-	}
 }
 
 func TestPatchAuthFileFieldsInvokesPersistHook(t *testing.T) {

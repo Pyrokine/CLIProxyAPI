@@ -26,13 +26,13 @@ type postgresTestState struct {
 	queryCalls          int
 	beginCalls          int
 	commitCalls         int
+	localMissingAtQuery bool
 	failExec            bool
 	failConfigQuery     bool
 	beforeConfigWrite   func()
 	id                  string
 	payload             string
 	localPath           string
-	localMissingAtQuery bool
 	readinessQuery      func(context.Context, string) (driver.Rows, error)
 }
 
@@ -279,19 +279,7 @@ func TestPostgresStoreDeleteFailureRestoresLocalFile(t *testing.T) {
 	state.mu.Lock()
 	state.failExec = true
 	state.mu.Unlock()
-	if errDelete := store.Delete(context.Background(), path); !errors.Is(
-		errDelete,
-		cliproxyauth.ErrAuthDurableStateUncertain,
-	) {
-		t.Fatalf("Delete() error = %v, want durable state uncertainty", errDelete)
-	}
-	after, errRead := os.ReadFile(path)
-	if errRead != nil {
-		t.Fatalf("read restored credential: %v", errRead)
-	}
-	if string(after) != string(before) {
-		t.Fatalf("restored credential = %s, want %s", after, before)
-	}
+	assertDeleteRollback(t, path, before, store.Delete(context.Background(), path))
 }
 
 func TestPostgresStoreDeleteIfVersionCapturesLocalBeforeDatabaseMutation(t *testing.T) {

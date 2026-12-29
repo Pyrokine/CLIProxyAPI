@@ -380,18 +380,23 @@ func TestObjectBootstrapDistinguishesExistingObjectsAndFailures(t *testing.T) {
 	}
 }
 
-func TestGitConfigKeepsBothEditsWhenTheRemoteChanges(t *testing.T) {
+func bootstrapTestGitConfig(t *testing.T, repoDir string) (*GitTokenStore, *git.Repository, string) {
+	t.Helper()
 	remoteDir := filepath.Join(t.TempDir(), "origin.git")
 	remote, err := initBareTestRemote(remoteDir)
 	if err != nil {
 		t.Fatal(err)
 	}
 	cleanupTestGitRepository(t, remote)
-	primary := NewGitTokenStore(remoteDir, "", "", "")
-	primary.SetBaseDir(filepath.Join(t.TempDir(), "auths"))
-	if _, err := primary.Bootstrap(t.Context(), configSeedTemplate(t), false); err != nil {
+	store := newRecoveryTestStore(t, remoteDir, repoDir)
+	if _, err := store.Bootstrap(t.Context(), configSeedTemplate(t), false); err != nil {
 		t.Fatal(err)
 	}
+	return store, remote, remoteDir
+}
+
+func TestGitConfigKeepsBothEditsWhenTheRemoteChanges(t *testing.T) {
+	primary, remote, remoteDir := bootstrapTestGitConfig(t, t.TempDir())
 	stale := NewGitTokenStore(remoteDir, "", "", "")
 	stale.SetBaseDir(filepath.Join(t.TempDir(), "auths"))
 	if _, err := stale.Bootstrap(t.Context(), "", false); err != nil {
@@ -432,17 +437,7 @@ func TestGitConfigKeepsBothEditsWhenTheRemoteChanges(t *testing.T) {
 }
 
 func TestGitConfigKeepsManagementEditAfterRemoteWrite(t *testing.T) {
-	remoteDir := filepath.Join(t.TempDir(), "origin.git")
-	remote, err := initBareTestRemote(remoteDir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	cleanupTestGitRepository(t, remote)
-	store := NewGitTokenStore(remoteDir, "", "", "")
-	store.SetBaseDir(filepath.Join(t.TempDir(), "auths"))
-	if _, err := store.Bootstrap(t.Context(), configSeedTemplate(t), false); err != nil {
-		t.Fatal(err)
-	}
+	store, remote, _ := bootstrapTestGitConfig(t, t.TempDir())
 	path := store.ConfigPath()
 	const prepared, newer = "port: 7272\n", "port: 9595\n"
 	if err := writeManagementFixture(path, prepared); err != nil {
@@ -473,18 +468,8 @@ func TestGitConfigKeepsManagementEditAfterRemoteWrite(t *testing.T) {
 }
 
 func TestGitConfigWorktreeExcludesOnlyOwnedLockFiles(t *testing.T) {
-	remoteDir := filepath.Join(t.TempDir(), "origin.git")
-	remote, err := initBareTestRemote(remoteDir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	cleanupTestGitRepository(t, remote)
 	repoDir := t.TempDir()
-	store := NewGitTokenStore(remoteDir, "", "", "")
-	store.SetBaseDir(filepath.Join(repoDir, "auths"))
-	if _, err := store.Bootstrap(t.Context(), configSeedTemplate(t), false); err != nil {
-		t.Fatal(err)
-	}
+	store, remote, _ := bootstrapTestGitConfig(t, repoDir)
 	backup := config.LastGoodPath(store.ConfigPath())
 	base, err := config.ReadConfigFile(backup)
 	if err != nil {
@@ -542,17 +527,7 @@ func TestGitConfigWorktreeExcludesOnlyOwnedLockFiles(t *testing.T) {
 }
 
 func TestGitBootstrapPreservesOverlappingLocalFiles(t *testing.T) {
-	remoteDir := filepath.Join(t.TempDir(), "origin.git")
-	remote, err := initBareTestRemote(remoteDir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	cleanupTestGitRepository(t, remote)
-	primary := NewGitTokenStore(remoteDir, "", "", "")
-	primary.SetBaseDir(filepath.Join(t.TempDir(), "auths"))
-	if _, err := primary.Bootstrap(t.Context(), configSeedTemplate(t), false); err != nil {
-		t.Fatal(err)
-	}
+	_, _, remoteDir := bootstrapTestGitConfig(t, t.TempDir())
 	incoming := NewGitTokenStore(remoteDir, "", "", "")
 	incoming.SetBaseDir(filepath.Join(t.TempDir(), "auths"))
 	if err := os.MkdirAll(incoming.AuthDir(), 0o700); err != nil {

@@ -146,6 +146,20 @@ func TestObjectTokenStoreRemoteFailureRestoresNewLocalFile(t *testing.T) {
 	}
 }
 
+func assertDeleteRollback(t *testing.T, path string, before []byte, errDelete error) {
+	t.Helper()
+	if !errors.Is(errDelete, cliproxyauth.ErrAuthDurableStateUncertain) {
+		t.Fatalf("Delete() error = %v, want durable state uncertainty", errDelete)
+	}
+	after, errRead := os.ReadFile(path)
+	if errRead != nil {
+		t.Fatalf("read restored credential: %v", errRead)
+	}
+	if !bytes.Equal(after, before) {
+		t.Fatalf("restored credential = %s, want %s", after, before)
+	}
+}
+
 func TestObjectTokenStoreDeleteRemoteFailureRestoresLocalFile(t *testing.T) {
 	var failDelete atomic.Bool
 	store := newObjectStoreForTest(
@@ -173,19 +187,7 @@ func TestObjectTokenStoreDeleteRemoteFailureRestoresLocalFile(t *testing.T) {
 		t.Fatalf("read local credential: %v", errRead)
 	}
 	failDelete.Store(true)
-	if errDelete := store.Delete(context.Background(), path); !errors.Is(
-		errDelete,
-		cliproxyauth.ErrAuthDurableStateUncertain,
-	) {
-		t.Fatalf("Delete() error = %v, want durable state uncertainty", errDelete)
-	}
-	after, errRead := os.ReadFile(path)
-	if errRead != nil {
-		t.Fatalf("read restored credential: %v", errRead)
-	}
-	if string(after) != string(before) {
-		t.Fatalf("restored credential = %s, want %s", after, before)
-	}
+	assertDeleteRollback(t, path, before, store.Delete(context.Background(), path))
 }
 
 func TestObjectTokenStoreSameLocalContentStillChecksRemote(t *testing.T) {
@@ -235,6 +237,36 @@ func TestObjectTokenStoreSameLocalContentStillChecksRemote(t *testing.T) {
 	}
 }
 
+func writeVersionedObjectRead(w http.ResponseWriter, r *http.Request, authRaw []byte) bool {
+	if writeObjectStoreLocation(w, r) {
+		return true
+	}
+	if r.Method == http.MethodGet && r.URL.Query().Has("versioning") {
+		w.Header().Set("Content-Type", "application/xml")
+		//goland:noinspection HttpUrlsUsage
+		_, _ = io.WriteString(
+			w,
+			`<VersioningConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01`+
+				`/"><Status>Enabled</Status></VersioningConfiguration>`,
+		)
+		return true
+	}
+	if r.Method != http.MethodHead && (r.Method != http.MethodGet || r.URL.Query().Get("versionId") != "version-1") {
+		return false
+	}
+	w.Header().Set("ETag", `"credential-etag"`)
+	w.Header().Set("Last-Modified", time.Now().UTC().Format(http.TimeFormat))
+	w.Header().Set("X-Amz-Version-Id", "version-1")
+	w.Header().Set("Content-Length", fmt.Sprint(len(authRaw)))
+	if r.Method == http.MethodHead {
+		w.WriteHeader(http.StatusOK)
+	} else {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(authRaw)
+	}
+	return true
+}
+
 func TestObjectTokenStoreDeleteIfVersionPublishesConditionalTombstone(t *testing.T) {
 	for _, capturedMirror := range []bool{false, true} {
 		t.Run(
@@ -251,31 +283,10 @@ func TestObjectTokenStoreDeleteIfVersionPublishesConditionalTombstone(t *testing
 								_, errStat := os.Stat(path)
 								localMissingAtRemote.Store(errors.Is(errStat, os.ErrNotExist))
 							}
-							if writeObjectStoreLocation(w, r) {
+							if writeVersionedObjectRead(w, r, authRaw) {
 								return
 							}
 							switch {
-							case r.Method == http.MethodGet && r.URL.Query().Has("versioning"):
-								w.Header().Set("Content-Type", "application/xml")
-								//goland:noinspection HttpUrlsUsage
-								_, _ = io.WriteString(
-									w,
-									`<VersioningConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01`+
-										`/"><Status>Enabled</Status></VersioningConfiguration>`,
-								)
-							case r.Method == http.MethodHead:
-								w.Header().Set("ETag", `"credential-etag"`)
-								w.Header().Set("Last-Modified", time.Now().UTC().Format(http.TimeFormat))
-								w.Header().Set("X-Amz-Version-Id", "version-1")
-								w.Header().Set("Content-Length", fmt.Sprint(len(authRaw)))
-								w.WriteHeader(http.StatusOK)
-							case r.Method == http.MethodGet && r.URL.Query().Get("versionId") == "version-1":
-								w.Header().Set("Content-Type", "application/json")
-								w.Header().Set("ETag", `"credential-etag"`)
-								w.Header().Set("Last-Modified", time.Now().UTC().Format(http.TimeFormat))
-								w.Header().Set("X-Amz-Version-Id", "version-1")
-								w.Header().Set("Content-Length", fmt.Sprint(len(authRaw)))
-								_, _ = w.Write(authRaw)
 							case r.Method == http.MethodPut:
 								if got := r.Header.Get("If-Match"); got != `"credential-etag"` {
 									http.Error(w, "missing conditional ETag", http.StatusPreconditionFailed)
@@ -347,31 +358,10 @@ func TestObjectTokenStoreRecoversInterruptedVersionedDeletionBeforeRemoteSync(t 
 	store := newObjectStoreForTest(
 		t, http.HandlerFunc(
 			func(w http.ResponseWriter, r *http.Request) {
-				if writeObjectStoreLocation(w, r) {
+				if writeVersionedObjectRead(w, r, authRaw) {
 					return
 				}
 				switch {
-				case r.Method == http.MethodGet && r.URL.Query().Has("versioning"):
-					w.Header().Set("Content-Type", "application/xml")
-					//goland:noinspection HttpUrlsUsage
-					_, _ = io.WriteString(
-						w,
-						`<VersioningConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01`+
-							`/"><Status>Enabled</Status></VersioningConfiguration>`,
-					)
-				case r.Method == http.MethodHead:
-					w.Header().Set("ETag", `"credential-etag"`)
-					w.Header().Set("Last-Modified", time.Now().UTC().Format(http.TimeFormat))
-					w.Header().Set("X-Amz-Version-Id", "version-1")
-					w.Header().Set("Content-Length", fmt.Sprint(len(authRaw)))
-					w.WriteHeader(http.StatusOK)
-				case r.Method == http.MethodGet && r.URL.Query().Get("versionId") == "version-1":
-					w.Header().Set("Content-Type", "application/json")
-					w.Header().Set("ETag", `"credential-etag"`)
-					w.Header().Set("Last-Modified", time.Now().UTC().Format(http.TimeFormat))
-					w.Header().Set("X-Amz-Version-Id", "version-1")
-					w.Header().Set("Content-Length", fmt.Sprint(len(authRaw)))
-					_, _ = w.Write(authRaw)
 				case r.Method == http.MethodPut:
 					w.Header().Set("ETag", `"tombstone-etag"`)
 					w.Header().Set("X-Amz-Version-Id", "version-2")
