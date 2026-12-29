@@ -709,6 +709,20 @@ func TestHomeExcludedCredentialEndsRetainedWebsocketSelection(t *testing.T) {
 	}
 }
 
+func checkHomeFreshCredential(
+	t *testing.T, executor *retryContractHomeExecutor, dispatcher *retryContractHomeDispatcher,
+) {
+	t.Helper()
+	if got := executor.Calls(); len(got) != 2 || got[0] != "home-retry-a" || got[1] != "home-retry-b" {
+		t.Fatalf("executor calls = %v, want [home-retry-a home-retry-b]", got)
+	}
+	excluded := dispatcher.Excluded()
+	if len(excluded) != 2 || len(excluded[0]) != 0 || len(excluded[1]) != 1 ||
+		excluded[1][0] != "home-retry-a" {
+		t.Fatalf("Home excluded auth IDs = %v, want [[], [home-retry-a]]", excluded)
+	}
+}
+
 func TestHomeRetryRoundTriesFreshCredentialWhenRequestRetryIsZero(t *testing.T) {
 	for _, stream := range []bool{false, true} {
 		t.Run(
@@ -746,15 +760,7 @@ func TestHomeRetryRoundTriesFreshCredentialWhenRequestRetryIsZero(t *testing.T) 
 					}
 				}
 
-				if got := executor.Calls(); len(got) != 2 || got[0] != "home-retry-a" ||
-					got[1] != "home-retry-b" {
-					t.Fatalf("executor calls = %v, want [home-retry-a home-retry-b]", got)
-				}
-				excluded := dispatcher.Excluded()
-				if len(excluded) != 2 || len(excluded[0]) != 0 || len(excluded[1]) != 1 ||
-					excluded[1][0] != "home-retry-a" {
-					t.Fatalf("Home excluded auth IDs = %v, want [[], [home-retry-a]]", excluded)
-				}
+				checkHomeFreshCredential(t, executor, dispatcher)
 			},
 		)
 	}
@@ -779,14 +785,7 @@ func TestHomeCountTokensTriesFreshCredentialWhenRequestRetryIsZero(t *testing.T)
 	if string(response.Payload) != "home-retry-b" {
 		t.Fatalf("response payload = %q, want home-retry-b", string(response.Payload))
 	}
-	if got := executor.Calls(); len(got) != 2 || got[0] != "home-retry-a" || got[1] != "home-retry-b" {
-		t.Fatalf("executor calls = %v, want [home-retry-a home-retry-b]", got)
-	}
-	excluded := dispatcher.Excluded()
-	if len(excluded) != 2 || len(excluded[0]) != 0 || len(excluded[1]) != 1 ||
-		excluded[1][0] != "home-retry-a" {
-		t.Fatalf("Home excluded auth IDs = %v, want [[], [home-retry-a]]", excluded)
-	}
+	checkHomeFreshCredential(t, executor, dispatcher)
 }
 
 func TestHomeRetryPolicyAllowsRemoteCooldownWithoutLocalCredentials(t *testing.T) {

@@ -1,7 +1,6 @@
 package executor
 
 import (
-	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -15,7 +14,6 @@ import (
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/home"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/util"
 	cliproxyauth "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/auth"
-	"github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/executionregistry"
 	core "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/executor"
 	"github.com/Pyrokine/CLIProxyAPI/v6/sdk/translator"
 )
@@ -99,20 +97,7 @@ func TestAntigravityHomeShortCooldownOriginalInputsAtManagerEntries(t *testing.T
 					case sample.malformed:
 						client.values[key] = []byte("9999999999999999999")
 					}
-					var err error
-					client.payload, err = json.Marshal(
-						map[string]any{
-							"auth": credential, "model": model, "request_retry": 0,
-						},
-					)
-					if err != nil {
-						t.Fatal(err)
-					}
-					manager := cliproxyauth.NewManager(nil, nil, nil)
-					manager.SetConfig(cfg)
-					manager.RegisterExecutor(NewAntigravityExecutor(cfg))
-					manager.SetHomeClientProvider(func() cliproxyauth.HomeClient { return client })
-					manager.PublishHomeDispatch(client, executionregistry.New(), 1)
+					manager := newAntigravityHomeTestManager(t, cfg, client, credential, model)
 					var calls atomic.Int32
 					ctx := t.Context()
 					if sample.credits {
@@ -154,6 +139,7 @@ func TestAntigravityHomeShortCooldownOriginalInputsAtManagerEntries(t *testing.T
 					}
 					options := core.Options{SourceFormat: translator.FormatAntigravity}
 					started := time.Now()
+					var err error
 					switch entry {
 					case "execute":
 						_, err = manager.Execute(ctx, []string{"antigravity"}, request, options)

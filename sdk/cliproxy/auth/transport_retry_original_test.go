@@ -21,7 +21,7 @@ import (
 )
 
 // noinspection GoErrorStringFormat
-func originalWindowsCodexTransportError() error {
+func originalWindowsCodexTransportError() *url.Error {
 	return &url.Error{
 		Op: "Post", URL: "https://chatgpt.com/backend-api/codex/responses",
 		Err: fmt.Errorf(
@@ -194,7 +194,7 @@ func TestOriginalTransportRequestLifetimeInputs(t *testing.T) {
 					if err != nil || string(response.Payload) != "ok" || calls != 2 {
 						t.Fatalf("independent request payload=%q error=%v calls=%d", response.Payload, err, calls)
 					}
-					if sample.home {
+					if dispatcher != nil {
 						if len(dispatcher.constraints) != 2 || dispatcher.constraints[0].RetryRound != 0 ||
 							dispatcher.constraints[1].RetryRound != 0 ||
 							len(registry.FreezeInFlight(time.Now()).Executions) != 0 {
@@ -235,7 +235,7 @@ func TestOriginalTransportPreparationUsesRetryAuthority(t *testing.T) {
 							}
 						}
 						failure := originalWindowsCodexTransportError()
-						var prepareFailure = failure
+						var prepareFailure error = failure
 						if noRetry {
 							prepareFailure = errorWithState(
 								&Error{Message: failure.Error()}, errorState{

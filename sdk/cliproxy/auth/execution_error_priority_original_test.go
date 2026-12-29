@@ -259,7 +259,7 @@ func TestOriginalHomePreferredUpstreamErrorPreservesCurrentRetryAfter(t *testing
 					err := invokeOriginalErrorPriority(
 						context.Background(), manager, "home-retry-contract", "gpt", entry,
 					)
-					if mode == "safe_then_prepare_failure" {
+					if preparer != nil {
 						var remote *homeDispatchRetryAfterError
 						if !errors.Is(err, upstream) || errors.Is(err, local) || !errors.As(err, &remote) ||
 							len(providerExecutor.calls) != 1 || preparer.calls != 1 {

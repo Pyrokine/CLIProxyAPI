@@ -255,14 +255,7 @@ func TestHomeDeleteReportRetryKeepsOriginalActionResult(t *testing.T) {
 			if strings.EqualFold(args[0], "RPUSH") && args[1] == "plugin-status" {
 				mu.Lock()
 				defer mu.Unlock()
-				reports = append(reports, args[2])
-				if len(reports) == 1 {
-					if err := os.WriteFile(path, []byte("replacement-must-survive"), 0o600); err != nil {
-						t.Error(err)
-					}
-					return "-ERR synthetic status rejection\r\n"
-				}
-				return ":1\r\n"
+				return recordDeleteReport(t, path, args[2], &reports)
 			}
 			return ""
 		},

@@ -85,6 +85,18 @@ func TestHomePendingSettleFailureReachesServiceRun(t *testing.T) {
 	}
 }
 
+func recordDeleteReport(t *testing.T, path, report string, reports *[]string) string {
+	t.Helper()
+	*reports = append(*reports, report)
+	if len(*reports) == 1 {
+		if err := os.WriteFile(path, []byte("replacement-must-survive"), 0o600); err != nil {
+			t.Error(err)
+		}
+		return "-ERR synthetic status rejection\r\n"
+	}
+	return ":1\r\n"
+}
+
 func TestHomePendingDeleteReportSurvivesLifetimeCancellationAndResumesOrder(t *testing.T) {
 	root := t.TempDir()
 	firstPath := filepath.Join(root, "plugin-b-v1.0.0.so")
@@ -108,14 +120,7 @@ func TestHomePendingDeleteReportSurvivesLifetimeCancellationAndResumesOrder(t *t
 			if strings.EqualFold(args[0], "RPUSH") && args[1] == "plugin-status" {
 				mu.Lock()
 				defer mu.Unlock()
-				reports = append(reports, args[2])
-				if len(reports) == 1 {
-					if err := os.WriteFile(firstPath, []byte("replacement-must-survive"), 0o600); err != nil {
-						t.Error(err)
-					}
-					return "-ERR synthetic status rejection\r\n"
-				}
-				return ":1\r\n"
+				return recordDeleteReport(t, firstPath, args[2], &reports)
 			}
 			return ""
 		},
@@ -221,14 +226,7 @@ func TestHomeSubscriberRetriesDeletionReportWithoutConfigUpdate(t *testing.T) {
 			) {
 				mu.Lock()
 				defer mu.Unlock()
-				reports = append(reports, args[2])
-				if len(reports) == 1 {
-					if err := os.WriteFile(path, []byte("replacement-must-survive"), 0o600); err != nil {
-						t.Error(err)
-					}
-					return "-ERR synthetic status rejection\r\n"
-				}
-				return ":1\r\n"
+				return recordDeleteReport(t, path, args[2], &reports)
 			}
 			return ""
 		},

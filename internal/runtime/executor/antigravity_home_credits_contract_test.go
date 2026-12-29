@@ -181,20 +181,7 @@ func TestAntigravityHomeCreditsExplicitFlagKeepsManagerEntries(t *testing.T) {
 				credential := antigravityCountTokensAuth("https://credits.synthetic.invalid", t.Name())
 				credential.Metadata["disable_cooling"] = true
 				client := &antigravityCreditsHomeClient{getErr: errors.New("synthetic Home KV unavailable")}
-				var err error
-				client.payload, err = json.Marshal(
-					map[string]any{
-						"auth": credential, "model": model, "request_retry": 0,
-					},
-				)
-				if err != nil {
-					t.Fatal(err)
-				}
-				manager := cliproxyauth.NewManager(nil, nil, nil)
-				manager.SetConfig(cfg)
-				manager.RegisterExecutor(NewAntigravityExecutor(cfg))
-				manager.SetHomeClientProvider(func() cliproxyauth.HomeClient { return client })
-				manager.PublishHomeDispatch(client, executionregistry.New(), 1)
+				manager := newAntigravityHomeTestManager(t, cfg, client, credential, model)
 				var calls atomic.Int32
 				ctx := util.WithRoundTripper(
 					cliproxyauth.WithAntigravityCredits(t.Context()),
@@ -222,6 +209,7 @@ func TestAntigravityHomeCreditsExplicitFlagKeepsManagerEntries(t *testing.T) {
 					Model: model, Payload: []byte(`{"contents":[{"role":"user","parts":[{"text":"hello"}]}]}`),
 				}
 				options := core.Options{SourceFormat: translator.FormatAntigravity}
+				var err error
 				switch entry {
 				case "execute":
 					_, err = manager.Execute(ctx, []string{"antigravity"}, request, options)
@@ -415,4 +403,25 @@ func TestAntigravityHomeCreditsRefreshKeepsSharedThrottleAndScope(t *testing.T) 
 			},
 		)
 	}
+}
+
+func newAntigravityHomeTestManager(
+	t *testing.T, cfg *config.Config, client *antigravityCreditsHomeClient, credential *cliproxyauth.Auth, model string,
+) *cliproxyauth.Manager {
+	t.Helper()
+	var err error
+	client.payload, err = json.Marshal(
+		map[string]any{
+			"auth": credential, "model": model, "request_retry": 0,
+		},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	manager := cliproxyauth.NewManager(nil, nil, nil)
+	manager.SetConfig(cfg)
+	manager.RegisterExecutor(NewAntigravityExecutor(cfg))
+	manager.SetHomeClientProvider(func() cliproxyauth.HomeClient { return client })
+	manager.PublishHomeDispatch(client, executionregistry.New(), 1)
+	return manager
 }

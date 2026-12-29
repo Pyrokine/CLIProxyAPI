@@ -297,41 +297,55 @@ func (m *Manager) recordHomePrepareFailure(
 	return result
 }
 
-func (m *Manager) executeHome(
-	ctx context.Context,
-	providers []string,
-	req cliproxyexecutor.Request,
-	opts cliproxyexecutor.Options,
-	countTokens bool,
-) (cliproxyexecutor.Response, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if unlockSession := m.lockHomeWebsocketSession(ctx, opts); unlockSession != nil {
-		defer unlockSession()
-	}
-	routeModel := authSelectionModelFromOptions(opts, req.Model)
-	opts = ensureRequestedModelMetadata(opts, req.Model)
+type homeAttemptSequence struct {
+	opts        cliproxyexecutor.Options
+	routeModel  string
+	tried       map[string]struct{}
+	count       int
+	countTokens bool
+}
+
+func newHomeAttemptSequence(
+	ctx context.Context, opts cliproxyexecutor.Options, model string, countTokens bool,
+) homeAttemptSequence {
+	routeModel := authSelectionModelFromOptions(opts, model)
+	opts = ensureRequestedModelMetadata(opts, model)
 	opts = ensureRouteTraceState(opts)
-	tried := make(map[string]struct{})
+	var tried map[string]struct{}
 	if state := retryRoundFromContext(ctx); state != nil {
 		tried = state.attempted
+	} else {
+		tried = make(map[string]struct{})
 	}
-	var lastErr error
-	for count := 1; ; count++ {
+	return homeAttemptSequence{opts: opts, routeModel: routeModel, tried: tried, countTokens: countTokens}
+}
+
+type homeDispatchAttempt struct {
+	prepared  homePreparedAttempt
+	opts      cliproxyexecutor.Options
+	selection *HomeDispatchSelection
+	release   func()
+}
+
+func (m *Manager) nextHomeAttempt(
+	ctx context.Context, providers []string, req cliproxyexecutor.Request, sequence *homeAttemptSequence, lastErr error,
+) (homeDispatchAttempt, error) {
+	opts, routeModel, tried := sequence.opts, sequence.routeModel, sequence.tried
+	for {
+		sequence.count++
 		if err := ctx.Err(); err != nil {
-			return cliproxyexecutor.Response{}, err
+			return homeDispatchAttempt{}, err
 		}
 		attemptOrdinal, previousAttempt := nextRouteTraceAttempt(opts)
-		attemptOpts := withHomeAuthCount(withRouteTraceAttempt(opts, attemptOrdinal, previousAttempt), count)
+		attemptOpts := withHomeAuthCount(withRouteTraceAttempt(opts, attemptOrdinal, previousAttempt), sequence.count)
 		selection, errSelection := m.selectHomeAuthForExecution(ctx, routeModel, attemptOpts)
 		if errSelection != nil {
-			return cliproxyexecutor.Response{}, homeDispatchSelectionError(
+			return homeDispatchAttempt{}, homeDispatchSelectionError(
 				ctx, opts.Metadata, routeModel, attemptOrdinal, previousAttempt, lastErr, errSelection,
 			)
 		}
 		if errProvider := validateHomeExecutionProvider(selection, providers); errProvider != nil {
-			return cliproxyexecutor.Response{}, errProvider
+			return homeDispatchAttempt{}, errProvider
 		}
 		auth := selection.CloneAuthForRoute(routeModel)
 		if auth == nil || selection.Executor == nil {
@@ -347,15 +361,15 @@ func (m *Manager) executeHome(
 					ResultCode:      "executor_not_found",
 				},
 			)
-			return cliproxyexecutor.Response{}, &Error{Code: "executor_not_found", Message: "executor not registered"}
+			return homeDispatchAttempt{}, &Error{Code: "executor_not_found", Message: "executor not registered"}
 		}
 		if _, exists := tried[auth.ID]; exists {
 			selection.End("repeated_auth")
 			traceCandidateExcluded(attemptOpts, auth, routeModel, "already_tried")
 			if lastErr != nil {
-				return cliproxyexecutor.Response{}, lastErr
+				return homeDispatchAttempt{}, lastErr
 			}
-			return cliproxyexecutor.Response{}, repeatedHomeAuthError()
+			return homeDispatchAttempt{}, repeatedHomeAuthError()
 		}
 		m.recordRouteDecisionCandidate(attemptOpts, auth, routeModel)
 		publishSelectedOnlyRouteDecision(
@@ -378,13 +392,13 @@ func (m *Manager) executeHome(
 		tried[auth.ID] = struct{}{}
 		if errBind := m.bindHomeSelectionRuntimeAuth(ctx, opts, selection); errBind != nil {
 			selection.End("runtime_auth_bind_failed")
-			return cliproxyexecutor.Response{}, errBind
+			return homeDispatchAttempt{}, errBind
 		}
 
 		attemptCtx, releaseAttempt, errAttempt := selection.AttemptContext(ctx)
 		if errAttempt != nil {
 			selection.End("attempt_bind_failed")
-			return cliproxyexecutor.Response{}, errAttempt
+			return homeDispatchAttempt{}, errAttempt
 		}
 		m.bindHomeLCPSelection(attemptOpts, auth.ID)
 		attempt, errPrepare := m.prepareHomeAttempt(attemptCtx, selection, auth, req, attemptOpts, routeModel)
@@ -396,22 +410,23 @@ func (m *Manager) executeHome(
 			if !selection.retained.Load() && canReselectAfterCredentialRefusal(attemptOpts, errPrepare) {
 				lastErr = retryRoundFromContext(ctx).rememberCredentialRefusal(auth.ID, errPrepare)
 				if errEnd := m.endHomeSelectionBeforeRedispatch(ctx, selection, "credential_refused"); errEnd != nil {
-					return cliproxyexecutor.Response{}, errEnd
+					return homeDispatchAttempt{}, errEnd
 				}
 				continue
 			}
 			if isRequestScopedError(errPrepare) {
 				selection.End("request_intercepted")
-				return cliproxyexecutor.Response{}, errPrepare
+				return homeDispatchAttempt{}, errPrepare
 			}
 			result := m.recordHomePrepareFailure(
-				attemptCtx, auth, selection.Provider, routeModel, errPrepare, opts.Metadata, attemptOpts, countTokens,
+				attemptCtx, auth, selection.Provider, routeModel, errPrepare,
+				opts.Metadata, attemptOpts, sequence.countTokens,
 			)
 			lastErr = errPrepare
 			retryRoundFromContext(ctx).observeHomeAttempt(errPrepare)
 			if !retryDirectiveAllowsRedispatch(result.Disposition) {
 				selection.End("retry_forbidden")
-				return cliproxyexecutor.Response{}, errPrepare
+				return homeDispatchAttempt{}, errPrepare
 			}
 			publishAuthRouteTraceEvent(
 				attemptOpts, auth, cliproxyexecutor.RouteTraceEvent{
@@ -422,10 +437,39 @@ func (m *Manager) executeHome(
 				},
 			)
 			if errEnd := m.endHomeSelectionBeforeRedispatch(ctx, selection, "prepare_failed"); errEnd != nil {
-				return cliproxyexecutor.Response{}, errEnd
+				return homeDispatchAttempt{}, errEnd
 			}
 			continue
 		}
+		return homeDispatchAttempt{
+			prepared: attempt, opts: attemptOpts, selection: selection, release: releaseAttempt,
+		}, nil
+	}
+}
+
+func (m *Manager) executeHome(
+	ctx context.Context,
+	providers []string,
+	req cliproxyexecutor.Request,
+	opts cliproxyexecutor.Options,
+	countTokens bool,
+) (cliproxyexecutor.Response, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if unlockSession := m.lockHomeWebsocketSession(ctx, opts); unlockSession != nil {
+		defer unlockSession()
+	}
+	sequence := newHomeAttemptSequence(ctx, opts, req.Model, countTokens)
+	opts, routeModel := sequence.opts, sequence.routeModel
+	var lastErr error
+	for {
+		next, err := m.nextHomeAttempt(ctx, providers, req, &sequence, lastErr)
+		if err != nil {
+			return cliproxyexecutor.Response{}, err
+		}
+		attempt, attemptOpts := next.prepared, next.opts
+		selection, releaseAttempt := next.selection, next.release
 
 		effectiveAuth := attempt.auth.Clone()
 		var effectiveAuthMu sync.RWMutex
@@ -689,122 +733,16 @@ func (m *Manager) executeHomeStream(
 	if unlockSession := m.lockHomeWebsocketSession(ctx, opts); unlockSession != nil {
 		defer unlockSession()
 	}
-	routeModel := authSelectionModelFromOptions(opts, req.Model)
-	opts = ensureRequestedModelMetadata(opts, req.Model)
-	opts = ensureRouteTraceState(opts)
-	tried := make(map[string]struct{})
-	if state := retryRoundFromContext(ctx); state != nil {
-		tried = state.attempted
-	}
+	sequence := newHomeAttemptSequence(ctx, opts, req.Model, false)
+	opts, routeModel := sequence.opts, sequence.routeModel
 	var lastErr error
-	for count := 1; ; count++ {
-		if err := ctx.Err(); err != nil {
+	for {
+		next, err := m.nextHomeAttempt(ctx, providers, req, &sequence, lastErr)
+		if err != nil {
 			return nil, err
 		}
-		attemptOrdinal, previousAttempt := nextRouteTraceAttempt(opts)
-		attemptOpts := withHomeAuthCount(withRouteTraceAttempt(opts, attemptOrdinal, previousAttempt), count)
-		selection, errSelection := m.selectHomeAuthForExecution(ctx, routeModel, attemptOpts)
-		if errSelection != nil {
-			return nil, homeDispatchSelectionError(
-				ctx, opts.Metadata, routeModel, attemptOrdinal, previousAttempt, lastErr, errSelection,
-			)
-		}
-		if errProvider := validateHomeExecutionProvider(selection, providers); errProvider != nil {
-			return nil, errProvider
-		}
-		auth := selection.CloneAuthForRoute(routeModel)
-		if auth == nil || selection.Executor == nil {
-			selection.End("missing_execution_target")
-			publishRouteTraceEvent(
-				opts.Metadata, cliproxyexecutor.RouteTraceEvent{
-					Attempt:         attemptOrdinal,
-					PreviousAttempt: previousAttempt,
-					Provider:        selection.Provider,
-					Model:           routeModel,
-					Action:          "route.selection_failed",
-					Reason:          "missing_execution_target",
-					ResultCode:      "executor_not_found",
-				},
-			)
-			return nil, &Error{Code: "executor_not_found", Message: "executor not registered"}
-		}
-		if _, exists := tried[auth.ID]; exists {
-			selection.End("repeated_auth")
-			traceCandidateExcluded(attemptOpts, auth, routeModel, "already_tried")
-			if lastErr != nil {
-				return nil, lastErr
-			}
-			return nil, repeatedHomeAuthError()
-		}
-		m.recordRouteDecisionCandidate(attemptOpts, auth, routeModel)
-		publishSelectedOnlyRouteDecision(
-			attemptOpts,
-			[]string{selection.Provider},
-			routeModel,
-			schedulerStrategyCustom,
-			auth,
-			"home_dispatch",
-			"",
-		)
-		publishAuthRouteTraceEvent(
-			attemptOpts, auth, cliproxyexecutor.RouteTraceEvent{
-				Provider: selection.Provider,
-				Model:    routeModel,
-				Action:   "route.selected",
-				Reason:   "home_dispatch",
-			},
-		)
-		tried[auth.ID] = struct{}{}
-		if errBind := m.bindHomeSelectionRuntimeAuth(ctx, opts, selection); errBind != nil {
-			selection.End("runtime_auth_bind_failed")
-			return nil, errBind
-		}
-
-		attemptCtx, releaseAttempt, errAttempt := selection.AttemptContext(ctx)
-		if errAttempt != nil {
-			selection.End("attempt_bind_failed")
-			return nil, errAttempt
-		}
-		m.bindHomeLCPSelection(attemptOpts, auth.ID)
-		attempt, errPrepare := m.prepareHomeAttempt(attemptCtx, selection, auth, req, attemptOpts, routeModel)
-		if errPrepare != nil {
-			if attempt.ctx != nil {
-				attemptCtx = attempt.ctx
-			}
-			releaseAttempt()
-			if !selection.retained.Load() && canReselectAfterCredentialRefusal(attemptOpts, errPrepare) {
-				lastErr = retryRoundFromContext(ctx).rememberCredentialRefusal(auth.ID, errPrepare)
-				if errEnd := m.endHomeSelectionBeforeRedispatch(ctx, selection, "credential_refused"); errEnd != nil {
-					return nil, errEnd
-				}
-				continue
-			}
-			if isRequestScopedError(errPrepare) {
-				selection.End("request_intercepted")
-				return nil, errPrepare
-			}
-			result := m.recordHomePrepareFailure(
-				attemptCtx, auth, selection.Provider, routeModel, errPrepare, opts.Metadata, attemptOpts, false,
-			)
-			lastErr = errPrepare
-			retryRoundFromContext(ctx).observeHomeAttempt(errPrepare)
-			if !retryDirectiveAllowsRedispatch(result.Disposition) {
-				selection.End("retry_forbidden")
-				return nil, errPrepare
-			}
-			publishAuthRouteTraceEvent(
-				attemptOpts, auth, cliproxyexecutor.RouteTraceEvent{
-					Provider: selection.Provider,
-					Model:    routeModel,
-					Action:   "attempt.retry",
-					Reason:   string(result.Disposition.RetryDirective),
-				},
-			)
-			if errEnd := m.endHomeSelectionBeforeRedispatch(ctx, selection, "prepare_failed"); errEnd != nil {
-				return nil, errEnd
-			}
-			continue
-		}
+		attempt, attemptOpts := next.prepared, next.opts
+		selection, releaseAttempt := next.selection, next.release
 
 		publishAuthRouteTraceEvent(
 			attemptOpts, attempt.auth, cliproxyexecutor.RouteTraceEvent{

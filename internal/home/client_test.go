@@ -158,19 +158,8 @@ func TestRedisOptionsHomeTLSDisabled(t *testing.T) {
 	}
 }
 
-func TestRedisOptionsHomeTLSEnabledUsesSeedHostAsServerName(t *testing.T) {
-	client := New(
-		config.HomeConfig{
-			Enabled: true,
-			Host:    "home.example.com",
-			Port:    444,
-			TLS: config.HomeTLSConfig{
-				Enable: true,
-			},
-		},
-	)
-	client.homeCfg.Host = "127.0.0.1"
-
+func redisTLSConfig(t *testing.T, client *Client) *tls.Config {
+	t.Helper()
 	client.mu.Lock()
 	options, err := client.redisOptionsLocked("127.0.0.1:444")
 	client.mu.Unlock()
@@ -184,8 +173,25 @@ func TestRedisOptionsHomeTLSEnabledUsesSeedHostAsServerName(t *testing.T) {
 	if options.TLSConfig.ServerName != "home.example.com" {
 		t.Fatalf("ServerName = %q, want home.example.com", options.TLSConfig.ServerName)
 	}
-	if options.TLSConfig.MinVersion != tls.VersionTLS12 {
-		t.Fatalf("MinVersion = %d, want TLS 1.2", options.TLSConfig.MinVersion)
+	return options.TLSConfig
+}
+
+func TestRedisOptionsHomeTLSEnabledUsesSeedHostAsServerName(t *testing.T) {
+	client := New(
+		config.HomeConfig{
+			Enabled: true,
+			Host:    "home.example.com",
+			Port:    444,
+			TLS: config.HomeTLSConfig{
+				Enable: true,
+			},
+		},
+	)
+	client.homeCfg.Host = "127.0.0.1"
+
+	tlsConfig := redisTLSConfig(t, client)
+	if tlsConfig.MinVersion != tls.VersionTLS12 {
+		t.Fatalf("MinVersion = %d, want TLS 1.2", tlsConfig.MinVersion)
 	}
 }
 
@@ -203,20 +209,8 @@ func TestRedisOptionsHomeTLSEnabledUsesExplicitServerName(t *testing.T) {
 		},
 	)
 
-	client.mu.Lock()
-	options, err := client.redisOptionsLocked("127.0.0.1:444")
-	client.mu.Unlock()
-	if err != nil {
-		t.Fatalf("redisOptionsLocked() error = %v", err)
-	}
-
-	if options.TLSConfig == nil {
-		t.Fatal("TLSConfig is nil")
-	}
-	if options.TLSConfig.ServerName != "home.example.com" {
-		t.Fatalf("ServerName = %q, want home.example.com", options.TLSConfig.ServerName)
-	}
-	if !options.TLSConfig.InsecureSkipVerify {
+	tlsConfig := redisTLSConfig(t, client)
+	if !tlsConfig.InsecureSkipVerify {
 		t.Fatal("InsecureSkipVerify = false, want true")
 	}
 }

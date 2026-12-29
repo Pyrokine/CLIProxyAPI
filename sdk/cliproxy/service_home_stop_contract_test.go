@@ -35,6 +35,24 @@ func (e *homeStopExecutor) Execute(
 	return executor.Response{}, ctx.Err()
 }
 
+func startTestHomeSubscriber(t *testing.T, service *Service, ctx context.Context, stopRequests func()) {
+	t.Helper()
+	previous := home.Current()
+	t.Cleanup(func() { home.SetCurrent(previous) })
+	t.Cleanup(func() {
+		stopRequests()
+		stopCtx, stop := context.WithTimeout(context.Background(), time.Second)
+		defer stop()
+		if err := service.stopHomeSubscriber(stopCtx); err != nil {
+			t.Error(err)
+		}
+		if service.homeLogForwarder != nil {
+			service.homeLogForwarder.Stop()
+		}
+	})
+	service.startHomeSubscriber(ctx)
+}
+
 func TestServiceOriginalHomeSubscriberRecoveryInputs(t *testing.T) {
 	for _, mode := range []string{
 		"heartbeat", "pre-ack-retry", "blocking-scope", "ambiguous", "shutdown-during-retry",
@@ -82,24 +100,11 @@ func TestServiceOriginalHomeSubscriberRecoveryInputs(t *testing.T) {
 					},
 				)
 				service := &Service{cfg: &config.Config{Home: homeConfig}}
-				previous := home.Current()
-				t.Cleanup(func() { home.SetCurrent(previous) })
 				ctx, cancel := context.WithCancel(t.Context())
-				t.Cleanup(
-					func() {
-						cancel()
-						releaseReplacement()
-						stopCtx, stop := context.WithTimeout(context.Background(), time.Second)
-						defer stop()
-						if err := service.stopHomeSubscriber(stopCtx); err != nil {
-							t.Error(err)
-						}
-						if service.homeLogForwarder != nil {
-							service.homeLogForwarder.Stop()
-						}
-					},
-				)
-				service.startHomeSubscriber(ctx)
+				startTestHomeSubscriber(t, service, ctx, func() {
+					cancel()
+					releaseReplacement()
+				})
 				waitPublished := func(previous *home.Client) (*home.Client, *executionregistry.Registry) {
 					deadline := time.NewTimer(2 * time.Second)
 					defer deadline.Stop()
@@ -282,24 +287,11 @@ func TestServiceHeartbeatLossCancelsBlockedConfigFinalizationWithoutDrainingRegi
 	)
 	homeConfig.NodeID = "node-1"
 	service := &Service{cfg: &config.Config{Home: homeConfig}}
-	previous := home.Current()
-	t.Cleanup(func() { home.SetCurrent(previous) })
 	ctx, cancel := context.WithCancel(t.Context())
-	t.Cleanup(
-		func() {
-			releaseStatus()
-			cancel()
-			stopCtx, stop := context.WithTimeout(context.Background(), time.Second)
-			defer stop()
-			if err := service.stopHomeSubscriber(stopCtx); err != nil {
-				t.Error(err)
-			}
-			if service.homeLogForwarder != nil {
-				service.homeLogForwarder.Stop()
-			}
-		},
-	)
-	service.startHomeSubscriber(ctx)
+	startTestHomeSubscriber(t, service, ctx, func() {
+		releaseStatus()
+		cancel()
+	})
 	deadline := time.NewTimer(time.Second)
 	defer deadline.Stop()
 	ticker := time.NewTicker(time.Millisecond)
@@ -422,23 +414,8 @@ func TestHomeSubscriberStopDrainsActualManagerAndAcknowledgesRelease(t *testing.
 	}
 	manager.RegisterExecutor(provider)
 	service := &Service{cfg: &config.Config{Home: homeConfig}, coreManager: manager}
-	previous := home.Current()
-	t.Cleanup(func() { home.SetCurrent(previous) })
 	ctx, cancel := context.WithCancel(t.Context())
-	t.Cleanup(
-		func() {
-			cancel()
-			stopCtx, stop := context.WithTimeout(context.Background(), time.Second)
-			defer stop()
-			if err := service.stopHomeSubscriber(stopCtx); err != nil {
-				t.Error(err)
-			}
-			if service.homeLogForwarder != nil {
-				service.homeLogForwarder.Stop()
-			}
-		},
-	)
-	service.startHomeSubscriber(ctx)
+	startTestHomeSubscriber(t, service, ctx, cancel)
 	startup, stopStartup := context.WithTimeout(t.Context(), time.Second)
 	defer stopStartup()
 	ticker := time.NewTicker(time.Millisecond)

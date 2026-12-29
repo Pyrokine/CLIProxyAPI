@@ -10,7 +10,8 @@ import (
 	"github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/executionregistry"
 )
 
-func TestHomeDispatchSelectionReleasesAttemptCancelTokensWithoutGrowingResources(t *testing.T) {
+func newAttemptTestSelection(t *testing.T) (*executionregistry.Registry, *HomeDispatchSelection) {
+	t.Helper()
 	registry := executionregistry.New()
 	pending, errBegin := registry.BeginDispatch()
 	if errBegin != nil {
@@ -24,6 +25,11 @@ func TestHomeDispatchSelectionReleasesAttemptCancelTokensWithoutGrowingResources
 	if errSelection != nil {
 		t.Fatal(errSelection)
 	}
+	return registry, selection
+}
+
+func TestHomeDispatchSelectionReleasesAttemptCancelTokensWithoutGrowingResources(t *testing.T) {
+	registry, selection := newAttemptTestSelection(t)
 
 	for range 100 {
 		_, release, errAttempt := selection.AttemptContext(context.Background())
@@ -68,19 +74,7 @@ func TestAttemptCancelReleaseAfterCloseCancelsOnce(t *testing.T) {
 }
 
 func TestHomeDispatchSelectionAttemptReleaseRacesDrainExactlyOnce(t *testing.T) {
-	registry := executionregistry.New()
-	pending, errBegin := registry.BeginDispatch()
-	if errBegin != nil {
-		t.Fatal(errBegin)
-	}
-	scope, errInstall := registry.Install(pending, executionregistry.ScopeSpec{})
-	if errInstall != nil {
-		t.Fatal(errInstall)
-	}
-	selection, errSelection := newHomeDispatchSelection(&Auth{ID: "home-auth"}, nil, "home", scope)
-	if errSelection != nil {
-		t.Fatal(errSelection)
-	}
+	registry, selection := newAttemptTestSelection(t)
 
 	_, release, errAttempt := selection.AttemptContext(context.Background())
 	if errAttempt != nil {

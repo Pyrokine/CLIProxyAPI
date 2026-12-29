@@ -526,16 +526,16 @@ func TestHomeOwnedStreamAcknowledgesChunkCanceledBeforeForwarding(t *testing.T) 
 	)
 }
 
-func TestHomeStreamScopeEndsAfterSourceWaitCancellationOnce(t *testing.T) {
+func newAccountedStreamSelection(t *testing.T, released *int) *HomeDispatchSelection {
+	t.Helper()
 	registry := executionregistry.New()
 	pending, errBegin := registry.BeginDispatch()
 	if errBegin != nil {
 		t.Fatalf("begin dispatch: %v", errBegin)
 	}
-	released := 0
 	registry.SetReleaseSink(
 		func(executionregistry.ReleaseGroup, int64) {
-			released++
+			(*released)++
 		},
 	)
 	scope, errInstall := registry.Install(
@@ -555,6 +555,12 @@ func TestHomeStreamScopeEndsAfterSourceWaitCancellationOnce(t *testing.T) {
 	if errSelection != nil {
 		t.Fatalf("new selection: %v", errSelection)
 	}
+	return selection
+}
+
+func TestHomeStreamScopeEndsAfterSourceWaitCancellationOnce(t *testing.T) {
+	released := 0
+	selection := newAccountedStreamSelection(t, &released)
 	manager := NewManager(nil, nil, nil)
 	ctx, cancel := context.WithCancel(
 		coreexecutor.WithStreamDeliveryAcknowledgement(context.Background()),
@@ -591,34 +597,8 @@ func TestHomeStreamScopeEndsAfterSourceWaitCancellationOnce(t *testing.T) {
 }
 
 func TestHomeStreamScopeEndsAfterDeliveryFailureOnce(t *testing.T) {
-	registry := executionregistry.New()
-	pending, errBegin := registry.BeginDispatch()
-	if errBegin != nil {
-		t.Fatalf("begin dispatch: %v", errBegin)
-	}
 	released := 0
-	registry.SetReleaseSink(
-		func(executionregistry.ReleaseGroup, int64) {
-			released++
-		},
-	)
-	scope, errInstall := registry.Install(
-		pending, executionregistry.ScopeSpec{
-			RequestID:    "request",
-			CredentialID: "credential",
-			Model:        "gpt-5",
-			Accounted:    true,
-		},
-	)
-	if errInstall != nil {
-		t.Fatalf("install scope: %v", errInstall)
-	}
-	selection, errSelection := newHomeDispatchSelection(
-		&Auth{ID: "home-auth", Provider: "codex"}, nil, "codex", scope,
-	)
-	if errSelection != nil {
-		t.Fatalf("new selection: %v", errSelection)
-	}
+	selection := newAccountedStreamSelection(t, &released)
 	manager := NewManager(nil, nil, nil)
 	ctx := coreexecutor.WithStreamDeliveryAcknowledgement(t.Context())
 	attemptCtx, releaseAttempt, errAttempt := selection.AttemptContext(ctx)
@@ -664,34 +644,8 @@ func TestHomeStreamScopeEndsAfterDeliveryFailureOnce(t *testing.T) {
 }
 
 func TestHomeStreamScopeEndsAfterTerminalAcknowledgementOnce(t *testing.T) {
-	registry := executionregistry.New()
-	pending, errBegin := registry.BeginDispatch()
-	if errBegin != nil {
-		t.Fatalf("begin dispatch: %v", errBegin)
-	}
 	released := 0
-	registry.SetReleaseSink(
-		func(executionregistry.ReleaseGroup, int64) {
-			released++
-		},
-	)
-	scope, errInstall := registry.Install(
-		pending, executionregistry.ScopeSpec{
-			RequestID:    "request",
-			CredentialID: "credential",
-			Model:        "gpt-5",
-			Accounted:    true,
-		},
-	)
-	if errInstall != nil {
-		t.Fatalf("install scope: %v", errInstall)
-	}
-	selection, errSelection := newHomeDispatchSelection(
-		&Auth{ID: "home-auth", Provider: "codex"}, nil, "codex", scope,
-	)
-	if errSelection != nil {
-		t.Fatalf("new selection: %v", errSelection)
-	}
+	selection := newAccountedStreamSelection(t, &released)
 	manager := NewManager(nil, nil, nil)
 	ctx := coreexecutor.WithStreamDeliveryAcknowledgement(context.Background())
 	source := make(chan coreexecutor.StreamChunk, 1)

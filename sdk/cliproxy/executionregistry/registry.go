@@ -35,8 +35,6 @@ const (
 
 // Registry owns all dispatches accepted during one Home subscriber lifetime.
 type Registry struct {
-	state atomic.Uint32
-
 	mu                     sync.Mutex
 	next                   uint64
 	snapshotRevision       int64
@@ -49,6 +47,7 @@ type Registry struct {
 	releaseSink            ReleaseSink
 	changed                chan struct{}
 
+	state        atomic.Uint32
 	closeMu      sync.Mutex
 	closeStarted bool
 	closeDone    chan struct{}

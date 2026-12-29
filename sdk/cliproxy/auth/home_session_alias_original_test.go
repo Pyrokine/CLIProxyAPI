@@ -715,19 +715,16 @@ func TestHomeDispatchSessionIDsMatchesLCPCompaction(t *testing.T) {
 	if parentSessionID != initialRes.SessionID {
 		t.Fatalf("parentSessionID = %q, want %q", parentSessionID, initialRes.SessionID)
 	}
-	if nodeKind, ok := compactedOpts.Metadata[cliproxyexecutor.NodeKindMetadataKey].(string); !ok ||
-		nodeKind != "compaction" {
-		t.Fatalf(
-			"expected node_kind=compaction in metadata, got %v",
-			compactedOpts.Metadata[cliproxyexecutor.NodeKindMetadataKey],
-		)
+	checkHomeCompactionMetadata(t, compactedOpts)
+}
+
+func checkHomeCompactionMetadata(t *testing.T, opts cliproxyexecutor.Options) {
+	t.Helper()
+	if got := opts.Metadata[cliproxyexecutor.NodeKindMetadataKey]; got != "compaction" {
+		t.Fatalf("expected node_kind=compaction in metadata, got %v", got)
 	}
-	if isCompaction, ok := compactedOpts.Metadata[cliproxyexecutor.IsCompactionMetadataKey].(bool); !ok ||
-		!isCompaction {
-		t.Fatalf(
-			"expected is_compaction=true in metadata, got %v",
-			compactedOpts.Metadata[cliproxyexecutor.IsCompactionMetadataKey],
-		)
+	if got := opts.Metadata[cliproxyexecutor.IsCompactionMetadataKey]; got != true {
+		t.Fatalf("expected is_compaction=true in metadata, got %v", got)
 	}
 }
 
@@ -799,20 +796,7 @@ func TestHomeDispatchSessionIDsMatchesLCPCompactionViaReportHomeResult(t *testin
 	if parentSessionID != initialSessionID {
 		t.Fatalf("parentSessionID = %q, want %q", parentSessionID, initialSessionID)
 	}
-	if nodeKind, ok := compactedOpts.Metadata[cliproxyexecutor.NodeKindMetadataKey].(string); !ok ||
-		nodeKind != "compaction" {
-		t.Fatalf(
-			"expected node_kind=compaction in metadata, got %v",
-			compactedOpts.Metadata[cliproxyexecutor.NodeKindMetadataKey],
-		)
-	}
-	if isCompaction, ok := compactedOpts.Metadata[cliproxyexecutor.IsCompactionMetadataKey].(bool); !ok ||
-		!isCompaction {
-		t.Fatalf(
-			"expected is_compaction=true in metadata, got %v",
-			compactedOpts.Metadata[cliproxyexecutor.IsCompactionMetadataKey],
-		)
-	}
+	checkHomeCompactionMetadata(t, compactedOpts)
 
 	// 成功执行后，后续请求沿用实际分派凭据
 	boundAuths, _, okLookup := selector.matcher.LookupSession(initialSessionID)
