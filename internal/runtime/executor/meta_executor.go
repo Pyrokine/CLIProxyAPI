@@ -383,6 +383,12 @@ func (e *MetaExecutor) prepareResponsesRequest(
 			return nil, fmt.Errorf("meta executor: remove unsupported field %s: %w", field, err)
 		}
 	}
+	if baseModel == "muse-image-2.0" {
+		return nil, statusErr{
+			code: http.StatusBadRequest,
+			msg:  "muse-image-2.0 is only supported on /v1/images/generations and /v1/images/edits",
+		}
+	}
 	if baseModel != "muse-image-1.0" {
 		body, _ = sjson.DeleteBytes(body, "safety_identifier")
 	}

@@ -61,28 +61,60 @@ func TestMetaImageResponsesKeepsNativeToolContract(t *testing.T) {
 		}
 		req := core.Request{Model: "muse-image-1.0", Payload: request}
 		opts := core.Options{SourceFormat: translator.FormatOpenAIResponse, Stream: stream}
-		var payload []byte
-		if stream {
-			result, err := executor.ExecuteStream(ctx, auth, req, opts)
-			if err != nil {
-				t.Fatal(err)
-			}
-			for chunk := range result.Chunks {
-				if chunk.Err != nil {
-					t.Fatal(chunk.Err)
-				}
-				payload = append(payload, chunk.Payload...)
-			}
-		} else {
-			result, err := executor.Execute(ctx, auth, req, opts)
-			if err != nil {
-				t.Fatal(err)
-			}
-			payload = result.Payload
-		}
+		payload := requireExecutorPayload(t, ctx, executor, auth, req, opts, stream)
 		if !bytes.Contains(payload, []byte("image_generation_call")) || !bytes.Contains(payload, []byte("QUFB")) {
 			t.Fatalf("Meta image Responses output lost: %s", payload)
 		}
+	}
+}
+
+func TestMuseImage2DedicatedEndpointsBillReturnedImages(t *testing.T) {
+	const model = "muse-image-2.0"
+	executor := NewMetaExecutor(&config.Config{})
+	auth := &coreauth.Auth{
+		Provider: "meta", Attributes: map[string]string{
+			"auth_kind": "apikey", "api_key": "synthetic-meta", "base_url": "https://synthetic.example.test/v1",
+		},
+	}
+	for _, path := range []string{codexImagesGenerationsPath, codexImagesEditsPath} {
+		body := `{"model":"muse-image-2.0","prompt":"synthetic","n":3,"size":"1024x1536"}`
+		if path == codexImagesEditsPath {
+			body = `{"model":"muse-image-2.0","prompt":"edit","n":3,"images":[{"file_id":"source"}]}`
+		}
+		ctx, records := requestObservationCapture(t)
+		ctx = util.WithRoundTripper(
+			ctx, devinTestRoundTripper(
+				func(r *http.Request) (*http.Response, error) {
+					got, err := io.ReadAll(r.Body)
+					if err != nil || r.URL.Path != path || string(got) != body {
+						t.Fatalf("unexpected image request %s: %s (%v)", r.URL.Path, got, err)
+					}
+					return &http.Response{
+						StatusCode: 200, Request: r, Header: http.Header{"Content-Type": {"application/json"}},
+						Body: io.NopCloser(strings.NewReader(`{"data":[{"b64_json":"AA=="},{"b64_json":"AQ=="}]}`)),
+					}, nil
+				},
+			),
+		)
+		req := core.Request{Model: model, Payload: []byte(body)}
+		if _, err := executor.Execute(ctx, auth, req, codexOpenAIImageTestOptions(path, false)); err != nil {
+			t.Fatal(err)
+		}
+		billing := requestObservationRecord(t, records).BillingMetadata
+		if billing == nil || !billing.ChargesReported || len(billing.Charges) != 1 ||
+			billing.Charges[0].Kind != "generated_image" || billing.Charges[0].Unit != "image" ||
+			billing.Charges[0].Quantity != 2 {
+			t.Fatalf("%s billing = %+v", path, billing)
+		}
+	}
+}
+
+func TestMuseImage2RejectsResponses(t *testing.T) {
+	req := core.Request{Model: "muse-image-2.0", Payload: []byte(`{"model":"muse-image-2.0","input":"test"}`)}
+	opts := core.Options{SourceFormat: translator.FormatOpenAIResponse}
+	_, err := NewMetaExecutor(&config.Config{}).prepareResponsesRequest(t.Context(), req, opts, true)
+	if err == nil || statusErrCode(err) != http.StatusBadRequest || !strings.Contains(err.Error(), "images/edits") {
+		t.Fatalf("unsupported Responses request: %v", err)
 	}
 }
 

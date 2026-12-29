@@ -10,6 +10,7 @@ import (
 	"io"
 	"mime/multipart"
 	"net/http"
+	"net/url"
 	"sort"
 	"strconv"
 	"strings"
@@ -37,7 +38,6 @@ const (
 	defaultXAIImagesModel             = "grok-imagine-image"
 	xaiImages20Model                  = "grok-imagine-image-2.0"
 	xaiImagesQualityModel             = "grok-imagine-image-quality"
-	xaiImagesHandlerType              = "openai-image"
 	xaiImagesDefaultAspectRatio       = "1:1"
 	xaiImagesDefaultResolution        = "1k"
 	imagesGenerationsPath             = "/v1/images/generations"
@@ -497,16 +497,12 @@ func isXAIImagesModel(model string) bool {
 		return false
 	}
 
-	prefix = strings.ToLower(strings.TrimSpace(prefix))
-	if prefix == "" || prefix == "xai" || prefix == "x-ai" || prefix == "grok" {
-		return true
-	}
-
 	registeredModel := registry.GetGlobalRegistry().ResolveModelIDCaseInsensitive(
 		strings.TrimSpace(thinking.ParseSuffix(model).ModelName),
 	)
 	if registeredModel == "" {
-		return false
+		prefix = strings.ToLower(strings.TrimSpace(prefix))
+		return prefix == "" || prefix == "xai" || prefix == "x-ai" || prefix == "grok"
 	}
 	for _, provider := range registry.GetGlobalRegistry().GetModelProviders(registeredModel) {
 		if strings.EqualFold(strings.TrimSpace(provider), "xai") {
@@ -520,31 +516,24 @@ func isCodexImagesToolModel(model string) bool {
 	return registry.IsOpenAIImageModel(imagesModelBase(model))
 }
 
-func isOpenAICompatImagesModel(model string) bool {
-	model = strings.TrimSpace(thinking.ParseSuffix(model).ModelName)
-	if model == "" {
-		return false
-	}
-	info := registry.LookupModelInfo(model)
-	return info != nil && (info.Type == registry.OpenAIImageModelType ||
-		info.Type == "meta" && imagesModelBase(model) == "muse-image-1.0")
+func isMetaImagesModel(model string) bool {
+	base := imagesModelBase(model)
+	return base == "muse-image-1.0" || base == "muse-image-2.0"
 }
 
-func isGeminiImagesModel(model string) bool {
-	id := strings.TrimSpace(thinking.ParseSuffix(model).ModelName)
-	info := registry.LookupModelInfo(id)
-	if info == nil {
-		if registered := registry.GetGlobalRegistry().ResolveModelIDCaseInsensitive(id); registered != "" {
-			info = registry.LookupModelInfo(registered)
+func isGeminiImagesModel(info *registry.ModelInfo) bool {
+	if strings.HasPrefix(imagesModelBase(info.ID), "imagen-") ||
+		strings.HasPrefix(imagesModelBase(info.CatalogName), "imagen-") {
+		return false
+	}
+	outputs, methods := info.SupportedOutputModalities, info.SupportedGenerationMethods
+	if len(outputs) == 0 && info.CatalogName != "" {
+		if upstream := registry.LookupStaticModelInfoByChannel(info.CatalogName, info.Type); upstream != nil {
+			outputs = upstream.SupportedOutputModalities
+			if len(methods) == 0 {
+				methods = upstream.SupportedGenerationMethods
+			}
 		}
-	}
-	if info == nil || strings.HasPrefix(imagesModelBase(info.ID), "imagen-") {
-		return false
-	}
-	switch strings.ToLower(strings.TrimSpace(info.Type)) {
-	case "gemini", "vertex", "gemini-cli", "aistudio", "antigravity":
-	default:
-		return false
 	}
 	supports := func(values []string, target string) bool {
 		for _, value := range values {
@@ -554,13 +543,7 @@ func isGeminiImagesModel(model string) bool {
 		}
 		return false
 	}
-	return supports(info.SupportedOutputModalities, "image") &&
-		(len(info.SupportedGenerationMethods) == 0 || supports(info.SupportedGenerationMethods, "generateContent"))
-}
-
-func isSupportedImagesModel(model string) bool {
-	return isCodexImagesToolModel(model) || isXAIImagesModel(model) ||
-		isOpenAICompatImagesModel(model) || isGeminiImagesModel(model)
+	return supports(outputs, "image") && (len(methods) == 0 || supports(methods, "generateContent"))
 }
 
 func rejectUnsupportedImagesModel(c *gin.Context, model string) bool {
@@ -862,7 +845,13 @@ func (h *APIHandler) imageArtifactDependencies() (handlers.ImageArtifactStore, h
 	return h.BaseAPIHandler.ImageArtifactStore, h.BaseAPIHandler.ImageArtifactURLBuilder
 }
 
-func setImageArtifactFields(item []byte, artifact materializedImageArtifact) []byte {
+func setImageArtifactFields(item []byte, artifact materializedImageArtifact, responseFormat, b64 string) []byte {
+	if responseFormat == "url" {
+		item, _ = sjson.SetBytes(item, "url", artifact.contentURL)
+	} else {
+		item, _ = sjson.SetBytes(item, "b64_json", b64)
+		item, _ = sjson.SetBytes(item, "content_url", artifact.contentURL)
+	}
 	if artifact.record.ID != "" {
 		item, _ = sjson.SetBytes(item, "artifact_id", artifact.record.ID)
 	}
@@ -878,13 +867,7 @@ func imageStreamCompletionPayload(
 	usageRaw []byte,
 ) []byte {
 	data, _ := sjson.SetBytes([]byte(`{"type":""}`), "type", eventName)
-	if responseFormat == "url" {
-		data, _ = sjson.SetBytes(data, "url", artifact.contentURL)
-	} else {
-		data, _ = sjson.SetBytes(data, "b64_json", b64)
-		data, _ = sjson.SetBytes(data, "content_url", artifact.contentURL)
-	}
-	data = setImageArtifactFields(data, artifact)
+	data = setImageArtifactFields(data, artifact, responseFormat, b64)
 	if len(usageRaw) > 0 && json.Valid(usageRaw) {
 		data, _ = sjson.SetRawBytes(data, "usage", usageRaw)
 	}
@@ -1336,14 +1319,7 @@ func (h *APIHandler) buildImagesAPIResponseFromXAI(
 		if errMaterialize != nil {
 			return nil, errMaterialize
 		}
-		item := []byte(`{}`)
-		if responseFormat == "url" {
-			item, _ = sjson.SetBytes(item, "url", artifact.contentURL)
-		} else {
-			item, _ = sjson.SetBytes(item, "b64_json", artifact.b64JSON)
-			item, _ = sjson.SetBytes(item, "content_url", artifact.contentURL)
-		}
-		item = setImageArtifactFields(item, artifact)
+		item := setImageArtifactFields([]byte(`{}`), artifact, responseFormat, artifact.b64JSON)
 		if img.RevisedPrompt != "" {
 			item, _ = sjson.SetBytes(item, "revised_prompt", img.RevisedPrompt)
 		}
@@ -1387,16 +1363,14 @@ func (h *APIHandler) handleXAIImages(
 }
 
 func (h *APIHandler) handleOpenAICompatImages(
-	c *gin.Context,
-	compatReq []byte,
-	imageModel string,
-	stream bool,
+	c *gin.Context, compatReq []byte, imageModel, responseFormat, streamPrefix string, stream bool,
 ) {
+	route := &imageRoute{APIHandler: h, responseFormat: responseFormat, streamPrefix: streamPrefix}
 	if stream {
-		h.streamOpenAICompatImages(c, compatReq, imageModel)
+		route.streamImages(c, compatReq, imageModel, registry.OpenAIImageModelType)
 		return
 	}
-	h.collectOpenAICompatImages(c, compatReq, imageModel)
+	route.collectOpenAICompatImages(c, compatReq, imageModel)
 }
 
 func withOpenAIImageServiceTier(ctx context.Context, c *gin.Context) context.Context {
@@ -1410,7 +1384,7 @@ func withOpenAIImageServiceTier(ctx context.Context, c *gin.Context) context.Con
 	return cliproxyusage.WithServiceTier(ctx, serviceTier)
 }
 
-func (h *APIHandler) collectOpenAICompatImages(c *gin.Context, compatReq []byte, imageModel string) {
+func (h *imageRoute) collectOpenAICompatImages(c *gin.Context, compatReq []byte, imageModel string) {
 	c.Header("Content-Type", "application/json")
 
 	cliCtx, cliCancel := h.GetContextWithCancel(h, c, c.Request.Context())
@@ -1423,7 +1397,7 @@ func (h *APIHandler) collectOpenAICompatImages(c *gin.Context, compatReq []byte,
 	model := strings.TrimSpace(imageModel)
 	resp, upstreamHeaders, errMsg := h.ExecuteImageWithAuthManager(
 		cliCtx,
-		xaiImagesHandlerType,
+		registry.OpenAIImageModelType,
 		model,
 		compatReq,
 		"",
@@ -1443,7 +1417,13 @@ func (h *APIHandler) collectOpenAICompatImages(c *gin.Context, compatReq []byte,
 		return
 	}
 
-	out, err := h.rewriteOpenAICompatImagesPayload(cliCtx, c, resp, true)
+	var out []byte
+	var err error
+	if h.responses.Load() {
+		out, err = h.imagesFromResponsesPayload(cliCtx, c, resp, h.responseFormat)
+	} else {
+		out, err = h.rewriteOpenAICompatImagesPayload(cliCtx, c, resp, true)
+	}
 	finalErr = h.deliverImageResponse(c, upstreamHeaders, out, err)
 	cliCancel(finalErr)
 }
@@ -1527,7 +1507,7 @@ func (h *APIHandler) writeInitialStreamError(
 	return errWrite
 }
 
-func (h *APIHandler) streamOpenAICompatImages(c *gin.Context, compatReq []byte, imageModel string) {
+func (h *imageRoute) streamImages(c *gin.Context, req []byte, imageModel, protocol string) {
 	flusher, ok := c.Writer.(http.Flusher)
 	if !ok {
 		c.JSON(
@@ -1544,15 +1524,17 @@ func (h *APIHandler) streamOpenAICompatImages(c *gin.Context, compatReq []byte, 
 	cliCtx, cliCancel := h.GetContextWithCancel(h, c, c.Request.Context())
 	cliCtx, cancelWait := context.WithCancelCause(cliCtx)
 	defer cancelWait(nil)
+	if protocol == "openai-response" {
+		cliCtx = handlers.WithDisallowFreeAuth(cliCtx)
+	}
 	cliCtx = withOpenAIImageServiceTier(cliCtx, c)
 	cliCtx, deferredUsage := withDeferredImageUsage(cliCtx)
 	var finalErr error
 	defer func() { deferredUsage.Complete(cliCtx, finalErr) }()
 	stopKeepAlive := h.startStreamWaitKeepAlive(c, cliCtx, flusher, cancelWait)
 	defer func() { _ = stopKeepAlive() }()
-	model := strings.TrimSpace(imageModel)
 	dataChan, upstreamHeaders, errChan := h.ExecuteImageStreamChunksWithAuthManager(
-		cliCtx, xaiImagesHandlerType, model, compatReq, "",
+		cliCtx, protocol, strings.TrimSpace(imageModel), req, "",
 	)
 	chunk, errInitial := h.waitForImagesStream(cliCtx, c, flusher, dataChan, errChan, stopKeepAlive)
 	if errInitial != nil {
@@ -1564,7 +1546,24 @@ func (h *APIHandler) streamOpenAICompatImages(c *gin.Context, compatReq []byte, 
 	handlers.SetSSEHeaders(c)
 	c.Header("Access-Control-Allow-Origin", "*")
 	handlers.WriteUpstreamHeaders(c.Writer.Header(), upstreamHeaders)
-	finalErr = h.forwardRawImageStreamChunks(cliCtx, c, dataChan, errChan, chunk)
+	if protocol == "openai-response" || h.responses.Load() {
+		writeEvent := func(eventName string, dataJSON []byte) error {
+			if strings.TrimSpace(eventName) != "" {
+				if errWrite := handlers.WriteStreamBytes(
+					c.Writer, []byte("event: "), []byte(eventName), []byte("\n"),
+				); errWrite != nil {
+					return errWrite
+				}
+			}
+			return handlers.WriteStreamBytes(c.Writer, []byte("data: "), dataJSON, []byte("\n\n"))
+		}
+
+		finalErr = h.forwardImagesStreamChunks(
+			cliCtx, c, dataChan, errChan, h.responseFormat, h.streamPrefix, writeEvent, chunk,
+		)
+	} else {
+		finalErr = h.forwardRawImageStreamChunks(cliCtx, c, dataChan, errChan, chunk)
+	}
 	cliCancel(finalErr)
 }
 
@@ -1662,49 +1661,22 @@ func imageStreamCompletionError(sawPayload, completed bool) error {
 	return nil
 }
 
-func imageStreamFrameWriters(
-	acc *sseFrameAccumulator,
-	processFrames func([][]byte) error,
-	writeProcessingError func(error, bool) error,
-) (func([]byte) error, func() error) {
-	writeFrames := func(frames [][]byte, flushOnError bool) error {
-		if err := processFrames(frames); err != nil {
-			return writeProcessingError(err, flushOnError)
-		}
-		if err := acc.Err(); err != nil {
-			return writeProcessingError(err, flushOnError)
-		}
-		return nil
-	}
-	return func(chunk []byte) error { return writeFrames(acc.AddChunk(chunk), true) },
-		func() error { return writeFrames(acc.Flush(), false) }
-}
-
-func (h *APIHandler) forwardRawImageStreamChunksWithMode(
-	ctx context.Context,
+func (h *APIHandler) forwardImageFrames(
 	c *gin.Context,
 	data <-chan coreexecutor.StreamChunk,
 	errs <-chan *handlers.ErrorMessage,
 	deferTerminal bool,
+	processFrame func(frame []byte, terminal bool) (bool, error),
+	writePending func() error,
+	emitError func(*handlers.ErrorMessage) error,
 	initial ...coreexecutor.StreamChunk,
 ) error {
 	flusher, _ := c.Writer.(http.Flusher)
 	acc := newBoundedSSEFrameAccumulator(maxImagesEditMultipartBodyBytes)
-	var terminalFrames [][]byte
-	terminalBytes := 0
 	sawPayload := false
 	sawTerminal := false
 	var resultErr error
 
-	emitError := func(errMsg *handlers.ErrorMessage) error {
-		if errMsg == nil {
-			return nil
-		}
-		body := imageStreamErrorPayload(errMsg)
-		return handlers.WriteStreamBytes(
-			c.Writer, []byte("event: error\ndata: "), body, []byte("\n\n"),
-		)
-	}
 	writeProcessingError := func(err error, flush bool) error {
 		errMsg := imageErrorMessage(err, http.StatusBadGateway)
 		if !sawTerminal || deferTerminal {
@@ -1732,45 +1704,31 @@ func (h *APIHandler) forwardRawImageStreamChunksWithMode(
 				return info.err
 			}
 			sawPayload = sawPayload || info.sawPayload
-			out, errRewrite := h.rewriteOpenAICompatSSEFrame(ctx, c, frame)
-			if errRewrite != nil {
-				return errRewrite
+			var err error
+			sawTerminal, err = processFrame(frame, info.terminal)
+			if err != nil {
+				return err
 			}
-			if !info.terminal || !deferTerminal {
-				if errWrite := handlers.WriteStreamBytes(c.Writer, out); errWrite != nil {
-					return errWrite
-				}
-				if info.terminal {
-					sawTerminal = true
-				}
-				continue
-			}
-			sawTerminal = true
-			if terminalBytes > maxImagesEditMultipartBodyBytes-len(out) {
-				return fmt.Errorf(
-					"image stream terminal events exceed %d bytes",
-					maxImagesEditMultipartBodyBytes,
-				)
-			}
-			terminalFrames = append(terminalFrames, out)
-			terminalBytes += len(out)
 		}
 		return nil
 	}
-	writeChunk, flushFrames := imageStreamFrameWriters(acc, processFrames, writeProcessingError)
+	writeFrames := func(frames [][]byte, flushOnError bool) error {
+		if err := processFrames(frames); err != nil {
+			return writeProcessingError(err, flushOnError)
+		}
+		if err := acc.Err(); err != nil {
+			return writeProcessingError(err, flushOnError)
+		}
+		return nil
+	}
 	writeDone := func() error {
-		if err := flushFrames(); err != nil {
+		if err := writeFrames(acc.Flush(), false); err != nil {
 			return err
 		}
 		if err := imageStreamCompletionError(sawPayload, sawTerminal); err != nil {
 			return writeProcessingError(err, false)
 		}
-		for _, frame := range terminalFrames {
-			if errWrite := handlers.WriteStreamBytes(c.Writer, frame); errWrite != nil {
-				return errWrite
-			}
-		}
-		return nil
+		return writePending()
 	}
 
 	h.BaseAPIHandler.ForwardStreamChunks(
@@ -1780,18 +1738,67 @@ func (h *APIHandler) forwardRawImageStreamChunksWithMode(
 		data,
 		errs,
 		handlers.StreamChunkForwardOptions{
-			RequireTerminal:  !deferTerminal,
-			ProtocolTerminal: func() bool { return !deferTerminal && sawTerminal },
-			WriteChunk:       writeChunk,
-			WriteTerminalError: func(errMsg *handlers.ErrorMessage) error {
-				terminalFrames = nil
-				return emitError(errMsg)
-			},
-			WriteDone: writeDone,
+			RequireTerminal:    !deferTerminal,
+			ProtocolTerminal:   func() bool { return !deferTerminal && sawTerminal },
+			WriteChunk:         func(chunk []byte) error { return writeFrames(acc.AddChunk(chunk), true) },
+			WriteTerminalError: emitError,
+			WriteDone:          writeDone,
 		},
 		initial...,
 	)
 	return resultErr
+}
+
+func (h *APIHandler) forwardRawImageStreamChunksWithMode(
+	ctx context.Context,
+	c *gin.Context,
+	data <-chan coreexecutor.StreamChunk,
+	errs <-chan *handlers.ErrorMessage,
+	deferTerminal bool,
+	initial ...coreexecutor.StreamChunk,
+) error {
+	var terminalFrames [][]byte
+	terminalBytes := 0
+	emitError := func(errMsg *handlers.ErrorMessage) error {
+		terminalFrames = nil
+		if errMsg == nil {
+			return nil
+		}
+		body := imageStreamErrorPayload(errMsg)
+		return handlers.WriteStreamBytes(
+			c.Writer, []byte("event: error\ndata: "), body, []byte("\n\n"),
+		)
+	}
+	processFrame := func(frame []byte, terminal bool) (bool, error) {
+		out, err := h.rewriteOpenAICompatSSEFrame(ctx, c, frame)
+		if err != nil {
+			return false, err
+		}
+		if !terminal || !deferTerminal {
+			if errWrite := handlers.WriteStreamBytes(c.Writer, out); errWrite != nil {
+				return false, errWrite
+			}
+			return terminal, nil
+		}
+		if terminalBytes > maxImagesEditMultipartBodyBytes-len(out) {
+			return false, fmt.Errorf(
+				"image stream terminal events exceed %d bytes",
+				maxImagesEditMultipartBodyBytes,
+			)
+		}
+		terminalFrames = append(terminalFrames, out)
+		terminalBytes += len(out)
+		return true, nil
+	}
+	writePending := func() error {
+		for _, frame := range terminalFrames {
+			if errWrite := handlers.WriteStreamBytes(c.Writer, frame); errWrite != nil {
+				return errWrite
+			}
+		}
+		return nil
+	}
+	return h.forwardImageFrames(c, data, errs, deferTerminal, processFrame, writePending, emitError, initial...)
 }
 
 func (h *APIHandler) collectXAIImages(c *gin.Context, xaiReq []byte, routeModel string, request *util.XAIImageRequest) {
@@ -1807,7 +1814,7 @@ func (h *APIHandler) collectXAIImages(c *gin.Context, xaiReq []byte, routeModel 
 	model := strings.TrimSpace(routeModel)
 	resp, upstreamHeaders, errMsg := h.ExecuteImageWithAuthManager(
 		cliCtx,
-		xaiImagesHandlerType,
+		registry.OpenAIImageModelType,
 		model,
 		xaiReq,
 		"",
@@ -1857,7 +1864,7 @@ func (h *APIHandler) streamXAIImages(
 	model := strings.TrimSpace(routeModel)
 	resp, upstreamHeaders, errMsg := h.ExecuteImageWithAuthManager(
 		cliCtx,
-		xaiImagesHandlerType,
+		registry.OpenAIImageModelType,
 		model,
 		xaiReq,
 		"",
@@ -2010,17 +2017,11 @@ func (h *APIHandler) ImagesGenerations(c *gin.Context) {
 		return
 	}
 
-	rawJSON, imageModel, prompt, responseFormat, stream := h.readImagesJSON(c)
+	rawJSON, imageModel, _, responseFormat, stream := h.readImagesJSON(c)
 	if rawJSON == nil {
 		return
 	}
 
-	if isCodexImagesToolModel(imageModel) {
-		compatReq := buildOpenAICompatImagesJSONRequest(rawJSON, imageModel, stream)
-		//noinspection GoMaybeNil
-		h.handleOpenAICompatImages(c, compatReq, imageModel, stream)
-		return
-	}
 	if isXAIImagesModel(imageModel) {
 		xaiReq := buildXAIImagesGenerationsRequest(rawJSON, imageModel, responseFormat)
 		aspect, resolution, _, _ := xaiImagesEditOptionsFromJSON(rawJSON)
@@ -2036,14 +2037,8 @@ func (h *APIHandler) ImagesGenerations(c *gin.Context) {
 		h.handleXAIImages(c, xaiReq, imageModel, requestedFormat, "image_generation", stream, implicitFields...)
 		return
 	}
-	if isOpenAICompatImagesModel(imageModel) {
-		compatReq := buildOpenAICompatImagesJSONRequest(rawJSON, imageModel, stream)
-		//noinspection GoMaybeNil
-		h.handleOpenAICompatImages(c, compatReq, imageModel, stream)
-		return
-	}
-
-	h.handleGeminiImages(c, rawJSON, imageModel, prompt, nil, "", responseFormat, stream)
+	compatReq := buildOpenAICompatImagesJSONRequest(rawJSON, imageModel, stream)
+	h.handleOpenAICompatImages(c, compatReq, imageModel, responseFormat, "image_generation", stream)
 }
 
 func (h *APIHandler) ImagesEdits(c *gin.Context) {
@@ -2121,13 +2116,8 @@ func (h *APIHandler) imagesEditsFromMultipart(c *gin.Context) {
 		return
 	}
 
-	var imageFiles []*multipart.FileHeader
-	if files := form.File["image[]"]; len(files) > 0 {
-		imageFiles = files
-	} else if files := form.File["image"]; len(files) > 0 {
-		imageFiles = files
-	}
-	if len(imageFiles) == 0 && imagesModelBase(imageModel) == "muse-image-1.0" {
+	imageFiles := multipartImageFiles(form)
+	if len(imageFiles) == 0 && isMetaImagesModel(imageModel) {
 		for index := 0; ; index++ {
 			files := form.File[fmt.Sprintf("image[%d]", index)]
 			if len(files) == 0 {
@@ -2154,7 +2144,7 @@ func (h *APIHandler) imagesEditsFromMultipart(c *gin.Context) {
 	}
 	stream := parseBoolField(c.PostForm("stream"), false)
 
-	if isCodexImagesToolModel(imageModel) || isOpenAICompatImagesModel(imageModel) {
+	if !isXAIImagesModel(imageModel) {
 		compatReq, contentType, errBuild := buildOpenAICompatImagesMultipartRequest(form, imageModel, stream)
 		if errBuild != nil {
 			c.JSON(
@@ -2168,58 +2158,57 @@ func (h *APIHandler) imagesEditsFromMultipart(c *gin.Context) {
 			return
 		}
 		c.Request.Header.Set("Content-Type", contentType)
-		h.handleOpenAICompatImages(c, compatReq, imageModel, stream)
+		h.handleOpenAICompatImages(c, compatReq, imageModel, responseFormat, "image_edit", stream)
 		return
 	}
 
-	images := make([]string, 0, len(imageFiles))
-	for _, fh := range imageFiles {
-		dataURL, err := multipartFileToDataURL(fh)
-		if err != nil {
-			c.JSON(
-				http.StatusBadRequest, handlers.ErrorResponse{
-					Error: handlers.ErrorDetail{
-						Message: fmt.Sprintf("Invalid request: %v", err),
-						Type:    "invalid_request_error",
-					},
+	images, _, err := multipartImageReferences(form)
+	if err != nil {
+		c.JSON(
+			http.StatusBadRequest, handlers.ErrorResponse{
+				Error: handlers.ErrorDetail{
+					Message: fmt.Sprintf("Invalid request: %v", err), Type: "invalid_request_error",
 				},
-			)
-			return
+			},
+		)
+		return
+	}
+	aspectRatio := xaiImagesAspectRatio(c.PostForm("aspect_ratio"), "")
+	aspectRatio = xaiImagesAspectRatioFromSize(c.PostForm("size"), aspectRatio)
+	resolution := xaiImagesResolution(c.PostForm("resolution"), c.PostForm("size"), "")
+	n := parseIntField(c.PostForm("n"), 0)
+	xaiReq := buildXAIImagesEditRequest(
+		imageModel, prompt, images, responseFormat, aspectRatio, resolution, c.PostForm("quality"), n,
+	)
+	requestedFormat := strings.TrimSpace(c.PostForm("response_format"))
+	h.handleXAIImages(c, xaiReq, imageModel, requestedFormat, "image_edit", stream)
+}
+
+func multipartImageFiles(form *multipart.Form) []*multipart.FileHeader {
+	if files := form.File["image[]"]; len(files) > 0 {
+		return files
+	}
+	return form.File["image"]
+}
+
+func multipartImageReferences(form *multipart.Form) ([]string, string, error) {
+	files := multipartImageFiles(form)
+	if len(files) == 0 {
+		return nil, "", errors.New("image is required")
+	}
+	images := make([]string, 0, len(files))
+	for _, file := range files {
+		dataURL, err := multipartFileToDataURL(file)
+		if err != nil {
+			return nil, "", err
 		}
 		images = append(images, dataURL)
 	}
-
-	var maskDataURL string
-	if maskFiles := form.File["mask"]; len(maskFiles) > 0 && maskFiles[0] != nil {
-		dataURL, err := multipartFileToDataURL(maskFiles[0])
-		if err != nil {
-			c.JSON(
-				http.StatusBadRequest, handlers.ErrorResponse{
-					Error: handlers.ErrorDetail{
-						Message: fmt.Sprintf("Invalid request: %v", err),
-						Type:    "invalid_request_error",
-					},
-				},
-			)
-			return
-		}
-		maskDataURL = dataURL
+	if masks := form.File["mask"]; len(masks) > 0 && masks[0] != nil {
+		mask, err := multipartFileToDataURL(masks[0])
+		return images, mask, err
 	}
-
-	if isXAIImagesModel(imageModel) {
-		aspectRatio := xaiImagesAspectRatio(c.PostForm("aspect_ratio"), "")
-		aspectRatio = xaiImagesAspectRatioFromSize(c.PostForm("size"), aspectRatio)
-		resolution := xaiImagesResolution(c.PostForm("resolution"), c.PostForm("size"), "")
-		n := parseIntField(c.PostForm("n"), 0)
-		xaiReq := buildXAIImagesEditRequest(
-			imageModel, prompt, images, responseFormat, aspectRatio, resolution, c.PostForm("quality"), n,
-		)
-		requestedFormat := strings.TrimSpace(c.PostForm("response_format"))
-		h.handleXAIImages(c, xaiReq, imageModel, requestedFormat, "image_edit", stream)
-		return
-	}
-
-	h.handleGeminiImages(c, nil, imageModel, prompt, images, maskDataURL, responseFormat, stream)
+	return images, "", nil
 }
 
 func (h *APIHandler) imagesEditsFromJSON(c *gin.Context) {
@@ -2228,11 +2217,6 @@ func (h *APIHandler) imagesEditsFromJSON(c *gin.Context) {
 		return
 	}
 
-	if isCodexImagesToolModel(imageModel) || isOpenAICompatImagesModel(imageModel) {
-		compatReq := buildOpenAICompatImagesJSONRequest(rawJSON, imageModel, stream)
-		h.handleOpenAICompatImages(c, compatReq, imageModel, stream)
-		return
-	}
 	if isXAIImagesModel(imageModel) {
 		xaiImages := collectXAIImagesFromJSON(rawJSON)
 		if len(xaiImages) == 0 {
@@ -2255,6 +2239,11 @@ func (h *APIHandler) imagesEditsFromJSON(c *gin.Context) {
 		return
 	}
 
+	compatReq := buildOpenAICompatImagesJSONRequest(rawJSON, imageModel, stream)
+	h.handleOpenAICompatImages(c, compatReq, imageModel, responseFormat, "image_edit", stream)
+}
+
+func geminiEditReferences(rawJSON []byte) ([]string, string, error) {
 	var refs []gjson.Result
 	if image := gjson.GetBytes(rawJSON, "image"); image.Exists() && image.Type != gjson.Null {
 		refs = append(refs, image)
@@ -2264,40 +2253,23 @@ func (h *APIHandler) imagesEditsFromJSON(c *gin.Context) {
 	}
 	images := make([]string, 0, len(refs))
 	for _, ref := range refs {
-		url := geminiImageReference(ref)
-		if url == "" {
+		imageURL := geminiImageReference(ref)
+		if imageURL == "" {
 			break
 		}
-		images = append(images, url)
+		images = append(images, imageURL)
 	}
 	if len(images) == 0 || len(images) != len(refs) {
-		c.JSON(
-			http.StatusBadRequest, handlers.ErrorResponse{
-				Error: handlers.ErrorDetail{
-					Message: "Invalid request: each image requires an image URL or data URL (file_id is not supported)",
-					Type:    "invalid_request_error",
-				},
-			},
-		)
-		return
+		return nil, "", errors.New("each image requires an image URL or data URL (file_id is not supported)")
 	}
 	var maskURL string
 	if mask := gjson.GetBytes(rawJSON, "mask"); mask.Exists() && mask.Type != gjson.Null {
 		maskURL = geminiImageReference(mask)
 		if maskURL == "" {
-			c.JSON(
-				http.StatusBadRequest, handlers.ErrorResponse{
-					Error: handlers.ErrorDetail{
-						Message: "Invalid request: mask.image_url must be an image URL or data URL " +
-							"(file_id is not supported)",
-						Type: "invalid_request_error",
-					},
-				},
-			)
-			return
+			return nil, "", errors.New("mask.image_url must be an image URL or data URL (file_id is not supported)")
 		}
 	}
-	h.handleGeminiImages(c, rawJSON, imageModel, prompt, images, maskURL, responseFormat, stream)
+	return images, maskURL, nil
 }
 
 func geminiImageReference(ref gjson.Result) string {
@@ -2318,51 +2290,7 @@ func geminiImageReference(ref gjson.Result) string {
 	return strings.TrimSpace(ref.Str)
 }
 
-func (h *APIHandler) handleGeminiImages(
-	c *gin.Context, rawJSON []byte, model, prompt string, images []string, maskURL, responseFormat string, stream bool,
-) {
-	tool, err := geminiImageToolOptions(c, rawJSON)
-	if err != nil {
-		c.JSON(
-			http.StatusBadRequest, handlers.ErrorResponse{
-				Error: handlers.ErrorDetail{
-					Message: "Invalid request: " + err.Error(), Type: "invalid_request_error",
-				},
-			},
-		)
-		return
-	}
-	tool["type"], tool["model"], tool["action"] = "image_generation", model, "generate"
-	prefix := "image_generation"
-	if len(images) > 0 {
-		tool["action"], prefix = "edit", "image_edit"
-	}
-	if maskURL != "" {
-		tool["input_image_mask"] = map[string]string{"image_url": maskURL}
-	}
-	content := []map[string]string{{"type": "input_text", "text": prompt}}
-	for _, image := range images {
-		content = append(content, map[string]string{"type": "input_image", "image_url": image})
-	}
-	request, err := json.Marshal(
-		map[string]any{
-			"model": model, "stream": stream, "store": false,
-			"input": []map[string]any{{"type": "message", "role": "user", "content": content}},
-			"tools": []map[string]any{tool}, "tool_choice": map[string]string{"type": "image_generation"},
-		},
-	)
-	if err != nil {
-		h.WriteErrorResponse(c, imageErrorMessage(err, http.StatusInternalServerError))
-		return
-	}
-	if stream {
-		h.streamImagesFromResponses(c, request, responseFormat, prefix)
-		return
-	}
-	h.collectImagesFromResponses(c, request, responseFormat)
-}
-
-func geminiImageToolOptions(c *gin.Context, rawJSON []byte) (map[string]any, error) {
+func geminiImageToolOptions(form url.Values, rawJSON []byte) (map[string]any, error) {
 	fields := gjson.ParseBytes(rawJSON).Map()
 	tool := make(map[string]any)
 	for _, name := range []string{
@@ -2371,7 +2299,7 @@ func geminiImageToolOptions(c *gin.Context, rawJSON []byte) (map[string]any, err
 	} {
 		value := fields[name].Str
 		if rawJSON == nil {
-			value = c.PostForm(name)
+			value = form.Get(name)
 		}
 		if value = strings.TrimSpace(value); value != "" {
 			tool[name] = value
@@ -2379,7 +2307,7 @@ func geminiImageToolOptions(c *gin.Context, rawJSON []byte) (map[string]any, err
 	}
 	for _, name := range []string{"output_compression", "partial_images", "width", "height", "n"} {
 		if rawJSON == nil {
-			if value := parseIntField(c.PostForm(name), 0); value > 0 {
+			if value := parseIntField(form.Get(name), 0); value > 0 {
 				tool[name] = value
 			}
 		} else if value := fields[name]; value.Type == gjson.Number {
@@ -2389,10 +2317,10 @@ func geminiImageToolOptions(c *gin.Context, rawJSON []byte) (map[string]any, err
 	for _, name := range []string{"image_config", "imageConfig", "image_output_options", "imageOutputOptions"} {
 		value := fields[name]
 		if rawJSON == nil {
-			text, present := c.GetPostForm(name)
-			if !present {
+			if !form.Has(name) {
 				continue
 			}
+			text := form.Get(name)
 			if !json.Valid([]byte(text)) {
 				return nil, fmt.Errorf("%s must be a valid JSON object", name)
 			}
@@ -2406,6 +2334,16 @@ func geminiImageToolOptions(c *gin.Context, rawJSON []byte) (map[string]any, err
 		tool[name] = json.RawMessage(value.Raw)
 	}
 	return tool, nil
+}
+
+func (h *APIHandler) imagesFromResponsesPayload(
+	ctx context.Context, c *gin.Context, payload []byte, responseFormat string,
+) ([]byte, error) {
+	results, created, usage, meta, err := extractImagesFromResponsesCompleted(payload)
+	if err != nil {
+		return nil, err
+	}
+	return h.buildImagesAPIResponse(ctx, c, results, created, usage, meta, responseFormat)
 }
 
 func (h *APIHandler) collectImagesFromResponses(c *gin.Context, responsesReq []byte, responseFormat string) {
@@ -2432,10 +2370,8 @@ func (h *APIHandler) collectImagesFromResponses(c *gin.Context, responsesReq []b
 			cliCtx, "openai-response", mainModel, responsesReq, "",
 		)
 		if errMsg == nil {
-			results, created, usage, meta, err := extractImagesFromResponsesCompleted(payload)
-			if err == nil {
-				out, err = h.buildImagesAPIResponse(cliCtx, c, results, created, usage, meta, responseFormat)
-			}
+			var err error
+			out, err = h.imagesFromResponsesPayload(cliCtx, c, payload, responseFormat)
 			if err != nil {
 				errMsg = imageErrorMessage(err, http.StatusBadGateway)
 			}
@@ -2818,13 +2754,7 @@ func (h *APIHandler) buildImagesAPIResponse(
 		if mixedFormats {
 			item = setImageOutputFormat(item, img.OutputFormat)
 		}
-		if responseFormat == "url" {
-			item, _ = sjson.SetBytes(item, "url", artifact.contentURL)
-		} else {
-			item, _ = sjson.SetBytes(item, "b64_json", img.Result)
-			item, _ = sjson.SetBytes(item, "content_url", artifact.contentURL)
-		}
-		item = setImageArtifactFields(item, artifact)
+		item = setImageArtifactFields(item, artifact, responseFormat, img.Result)
 		if img.RevisedPrompt != "" {
 			item, _ = sjson.SetBytes(item, "revised_prompt", img.RevisedPrompt)
 		}
@@ -2835,65 +2765,14 @@ func (h *APIHandler) buildImagesAPIResponse(
 }
 
 func (h *APIHandler) streamImagesFromResponses(
-	c *gin.Context,
-	responsesReq []byte,
-	responseFormat string,
-	streamPrefix string,
+	c *gin.Context, responsesReq []byte, responseFormat string, streamPrefix string,
 ) {
-	flusher, ok := c.Writer.(http.Flusher)
-	if !ok {
-		c.JSON(
-			http.StatusInternalServerError, handlers.ErrorResponse{
-				Error: handlers.ErrorDetail{
-					Message: "Streaming not supported",
-					Type:    "server_error",
-				},
-			},
-		)
-		return
-	}
-
-	cliCtx, cliCancel := h.GetContextWithCancel(h, c, c.Request.Context())
-	cliCtx, cancelWait := context.WithCancelCause(cliCtx)
-	defer cancelWait(nil)
-	cliCtx = handlers.WithDisallowFreeAuth(cliCtx)
-	cliCtx, deferredUsage := withDeferredImageUsage(cliCtx)
-	var finalErr error
-	defer func() { deferredUsage.Complete(cliCtx, finalErr) }()
-	stopKeepAlive := h.startStreamWaitKeepAlive(c, cliCtx, flusher, cancelWait)
-	defer func() { _ = stopKeepAlive() }()
 	mainModel := strings.TrimSpace(gjson.GetBytes(responsesReq, "model").String())
 	if mainModel == "" {
 		mainModel = defaultImagesMainModel
 	}
-	dataChan, upstreamHeaders, errChan := h.ExecuteImageStreamChunksWithAuthManager(
-		cliCtx, "openai-response", mainModel, responsesReq, "",
-	)
-	chunk, errInitial := h.waitForImagesStream(cliCtx, c, flusher, dataChan, errChan, stopKeepAlive)
-	if errInitial != nil {
-		finalErr = errInitial
-		cliCancel(finalErr)
-		return
-	}
-
-	handlers.SetSSEHeaders(c)
-	c.Header("Access-Control-Allow-Origin", "*")
-	handlers.WriteUpstreamHeaders(c.Writer.Header(), upstreamHeaders)
-	writeEvent := func(eventName string, dataJSON []byte) error {
-		if strings.TrimSpace(eventName) != "" {
-			if errWrite := handlers.WriteStreamBytes(
-				c.Writer, []byte("event: "), []byte(eventName), []byte("\n"),
-			); errWrite != nil {
-				return errWrite
-			}
-		}
-		return handlers.WriteStreamBytes(c.Writer, []byte("data: "), dataJSON, []byte("\n\n"))
-	}
-
-	finalErr = h.forwardImagesStreamChunks(
-		cliCtx, c, dataChan, errChan, responseFormat, streamPrefix, writeEvent, chunk,
-	)
-	cliCancel(finalErr)
+	route := &imageRoute{APIHandler: h, responseFormat: responseFormat, streamPrefix: streamPrefix}
+	route.streamImages(c, responsesReq, mainModel, "openai-response")
 }
 
 type imageStreamEvent struct {
@@ -2966,40 +2845,21 @@ func (h *APIHandler) forwardImagesStreamChunksWithMode(
 	writeEvent func(string, []byte) error,
 	initial ...coreexecutor.StreamChunk,
 ) error {
-	flusher, _ := c.Writer.(http.Flusher)
-	acc := newBoundedSSEFrameAccumulator(maxImagesEditMultipartBodyBytes)
-
 	responseFormat = strings.ToLower(strings.TrimSpace(responseFormat))
 	if responseFormat == "" {
 		responseFormat = "b64_json"
 	}
 	emittedPartial := false
-	sawPayload := false
-	completed := false
 	pendingBytes := 0
 	var pendingEvents []imageStreamEvent
-	var resultErr error
 
 	emitError := func(errMsg *handlers.ErrorMessage) error {
+		pendingEvents = nil
 		if errMsg == nil {
 			return nil
 		}
 		body := imageStreamErrorPayload(errMsg)
 		return writeEvent("error", body)
-	}
-	writeProcessingError := func(err error, flush bool) error {
-		errMsg := imageErrorMessage(err, http.StatusBadGateway)
-		if !completed || deferCompleted {
-			if errWrite := emitError(errMsg); errWrite != nil {
-				return errWrite
-			}
-		}
-		if flush {
-			if errFlush := handlers.FlushStreamResponse(c.Writer, flusher); errFlush != nil {
-				return errFlush
-			}
-		}
-		return imageHandlerError(errMsg)
 	}
 	appendPendingEvent := func(name string, eventData []byte) error {
 		additional := len(name) + len(eventData)
@@ -3011,28 +2871,17 @@ func (h *APIHandler) forwardImagesStreamChunksWithMode(
 		return nil
 	}
 
-	processFrame := func(frame []byte) error {
-		info := inspectImageSSEFrame(frame)
-		if completed {
-			if info.sawPayload || info.terminal || info.err != nil {
-				return fmt.Errorf("image stream event received after completion")
-			}
-			return nil
-		}
-		if info.err != nil {
-			return info.err
-		}
-		sawPayload = sawPayload || info.sawPayload
+	processFrame := func(frame []byte, _ bool) (bool, error) {
 		payload, hasData, _ := responsesSSEDataPayload(frame)
 		if !hasData || bytes.Equal(payload, []byte("[DONE]")) {
-			return nil
+			return false, nil
 		}
 
 		switch gjson.GetBytes(payload, "type").String() {
 		case "response.image_generation_call.partial_image":
 			b64 := strings.TrimSpace(gjson.GetBytes(payload, "partial_image_b64").String())
 			if b64 == "" {
-				return nil
+				return false, nil
 			}
 			index := gjson.GetBytes(payload, "partial_image_index").Int()
 			eventName := streamPrefix + ".partial_image"
@@ -3041,26 +2890,25 @@ func (h *APIHandler) forwardImagesStreamChunksWithMode(
 			evtData, _ = sjson.SetBytes(evtData, "partial_image_index", index)
 			evtData, _ = sjson.SetBytes(evtData, "b64_json", b64)
 			if errWrite := writeEvent(eventName, evtData); errWrite != nil {
-				return errWrite
+				return false, errWrite
 			}
 			emittedPartial = true
 		case "response.completed", "response.done", "response.incomplete":
 			results, _, usageRaw, _, err := extractImagesFromResponsesCompleted(payload)
 			if err != nil {
-				return err
+				return false, err
 			}
 			if len(results) == 0 {
 				if emittedPartial {
-					completed = true
-					return nil
+					return true, nil
 				}
-				return fmt.Errorf("upstream did not return image output")
+				return false, fmt.Errorf("upstream did not return image output")
 			}
 			eventName := streamPrefix + ".completed"
 			for _, img := range results {
 				artifact, errMaterialize := h.materializeImageData(ctx, c, img.Result, img.OutputFormat)
 				if errMaterialize != nil {
-					return errMaterialize
+					return false, errMaterialize
 				}
 				evtData := imageStreamCompletionPayload(eventName, responseFormat, img.Result, artifact, usageRaw)
 				if img.OutputFormat != "" {
@@ -3068,34 +2916,19 @@ func (h *APIHandler) forwardImagesStreamChunksWithMode(
 				}
 				if deferCompleted {
 					if errAppend := appendPendingEvent(eventName, evtData); errAppend != nil {
-						return errAppend
+						return false, errAppend
 					}
 					continue
 				}
 				if errWrite := writeEvent(eventName, evtData); errWrite != nil {
-					return errWrite
+					return false, errWrite
 				}
 			}
-			completed = true
+			return true, nil
 		}
-		return nil
+		return false, nil
 	}
-	processFrames := func(frames [][]byte) error {
-		for _, frame := range frames {
-			if errProcess := processFrame(frame); errProcess != nil {
-				return errProcess
-			}
-		}
-		return nil
-	}
-	writeChunk, flushFrames := imageStreamFrameWriters(acc, processFrames, writeProcessingError)
-	writeDone := func() error {
-		if err := flushFrames(); err != nil {
-			return err
-		}
-		if err := imageStreamCompletionError(sawPayload, completed); err != nil {
-			return writeProcessingError(err, false)
-		}
+	writePending := func() error {
 		for _, event := range pendingEvents {
 			if errWrite := writeEvent(event.name, event.data); errWrite != nil {
 				return errWrite
@@ -3103,24 +2936,5 @@ func (h *APIHandler) forwardImagesStreamChunksWithMode(
 		}
 		return nil
 	}
-
-	h.BaseAPIHandler.ForwardStreamChunks(
-		c,
-		flusher,
-		func(err error) { resultErr = err },
-		data,
-		errs,
-		handlers.StreamChunkForwardOptions{
-			RequireTerminal:  !deferCompleted,
-			ProtocolTerminal: func() bool { return !deferCompleted && completed },
-			WriteChunk:       writeChunk,
-			WriteTerminalError: func(errMsg *handlers.ErrorMessage) error {
-				pendingEvents = nil
-				return emitError(errMsg)
-			},
-			WriteDone: writeDone,
-		},
-		initial...,
-	)
-	return resultErr
+	return h.forwardImageFrames(c, data, errs, deferCompleted, processFrame, writePending, emitError, initial...)
 }

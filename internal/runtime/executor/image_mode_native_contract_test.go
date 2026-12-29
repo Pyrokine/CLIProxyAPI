@@ -412,21 +412,9 @@ func TestImageGenerationModesReachDevinConnectTools(t *testing.T) {
 								executor := NewDevinExecutor(cfg)
 								request := cliproxyexecutor.Request{Model: "devin/swe-2", Payload: payload}
 								credential := googlePayloadAuth("devin")
-								var err error
-								if stream {
-									var result *cliproxyexecutor.StreamResult
-									result, err = executor.ExecuteStream(ctx, credential, request, opts)
-									if err == nil {
-										for chunk := range result.Chunks {
-											if chunk.Err != nil {
-												err = chunk.Err
-											}
-										}
-									}
-								} else {
-									_, err = executor.Execute(ctx, credential, request, opts)
-								}
-								if err != nil {
+								if err := drainExecutorRequest(
+									ctx, executor, credential, request, opts, stream,
+								); err != nil {
 									t.Fatal(err)
 								}
 								wantImage := override || mode == config.DisableImageGenerationOff ||

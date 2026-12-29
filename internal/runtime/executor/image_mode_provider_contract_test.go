@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -19,7 +18,6 @@ import (
 	cliproxyauth "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/executor"
 	sdktranslator "github.com/Pyrokine/CLIProxyAPI/v6/sdk/translator"
-	"github.com/gorilla/websocket"
 	"github.com/tidwall/gjson"
 )
 
@@ -209,31 +207,7 @@ func imageModeProviderCall(
 	calls := 0
 	var executor cliproxyauth.ProviderExecutor
 	if provider == "aistudio" {
-		connected := make(chan struct{})
-		manager := wsrelay.NewManager(
-			wsrelay.Options{
-				ProviderFactory: func(*http.Request) (
-					string,
-					error,
-				) {
-					return credential.ID, nil
-				},
-				OnConnected: func(string) { close(connected) },
-			},
-		)
-		server := httptest.NewServer(manager.Handler())
-		t.Cleanup(server.Close)
-		t.Cleanup(func() { _ = manager.Stop(context.Background()) })
-		peer, response, err := websocket.DefaultDialer.Dial(
-			"ws"+strings.TrimPrefix(server.URL, "http")+manager.Path(), nil,
-		)
-		if response != nil && response.Body != nil {
-			_ = response.Body.Close()
-		}
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { _ = peer.Close() })
+		manager, peer, connected := newAIStudioTestRelay(t, credential.ID)
 		select {
 		case <-connected:
 		case <-ctx.Done():

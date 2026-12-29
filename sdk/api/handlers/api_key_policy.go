@@ -51,7 +51,12 @@ func (h *BaseAPIHandler) prepareAPIKeyExecution(
 	return h.prepareAPIKeyTarget(
 		ctx, handlerType, requestedModel, executionID,
 		func(model string) ([]string, string, *ErrorMessage) {
-			return h.getRequestDetailsWithOptions(model, allowImageModel, selectionModel)
+			providers, normalized, err := h.getRequestDetailsWithOptions(model, allowImageModel, selectionModel)
+			if route, ok := ctx.Value(handlerContextKey{}).(imageRequestRouter); ok && err == nil &&
+				isModelExecutionImageProtocol(handlerType) {
+				providers, err = route.FilterImageProviders(normalized, providers)
+			}
+			return providers, normalized, err
 		},
 	)
 }

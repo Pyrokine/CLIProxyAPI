@@ -39,6 +39,8 @@ func TestNanoBanana21ExistingGoogleExecutorChannels(t *testing.T) {
 						executor = NewGeminiCLIExecutor(cfg)
 					case "antigravity":
 						executor = NewAntigravityExecutor(cfg)
+					default:
+						t.Fatalf("unknown Google channel %q", channel)
 					}
 					auth := &coreauth.Auth{
 						ID: t.Name(), Provider: channel, Attributes: map[string]string{
@@ -102,25 +104,7 @@ func TestNanoBanana21ExistingGoogleExecutorChannels(t *testing.T) {
 					opts := core.Options{
 						SourceFormat: translator.FormatOpenAIResponse, OriginalRequest: request, Stream: stream,
 					}
-					var output []byte
-					if stream {
-						result, err := executor.ExecuteStream(ctx, auth, req, opts)
-						if err != nil {
-							t.Fatal(err)
-						}
-						for chunk := range result.Chunks {
-							if chunk.Err != nil {
-								t.Fatal(chunk.Err)
-							}
-							output = append(output, chunk.Payload...)
-						}
-					} else {
-						result, err := executor.Execute(ctx, auth, req, opts)
-						if err != nil {
-							t.Fatal(err)
-						}
-						output = result.Payload
-					}
+					output := requireExecutorPayload(t, ctx, executor, auth, req, opts, stream)
 					if calls != 1 || !bytes.Contains(
 						output, []byte(`"image_generation_call"`),
 					) || !bytes.Contains(output, []byte("QUFB")) || !bytes.Contains(

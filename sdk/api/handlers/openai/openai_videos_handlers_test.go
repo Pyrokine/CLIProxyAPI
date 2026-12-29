@@ -201,6 +201,10 @@ func newVideoAuthBindingTestHandler(t *testing.T, executor *videoAuthCaptureExec
 		},
 	)
 
+	return newVideoTaskTestHandler(manager)
+}
+
+func newVideoTaskTestHandler(manager *coreauth.Manager) *APIHandler {
 	base := apihandlers.NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, manager)
 	base.SetVideoTaskStore(&memoryVideoTaskStore{})
 	return NewAPIHandler(base)
@@ -689,9 +693,7 @@ func TestVideosCreatePreviewModelUsesPreviewAuthWithGAPayload(t *testing.T) {
 	t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(authID) })
 	manager.RefreshSchedulerEntry(authID)
 
-	base := apihandlers.NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, manager)
-	base.SetVideoTaskStore(&memoryVideoTaskStore{})
-	handler := NewAPIHandler(base)
+	handler := newVideoTaskTestHandler(manager)
 	createResp := performVideosEndpointRequest(
 		t, http.MethodPost, openAIVideosPath, "application/json",
 		strings.NewReader(`{"model":"grok-imagine-video-1.5-preview","prompt":"make a video"}`),
@@ -770,9 +772,7 @@ func TestXAIVideosNativeRetrieveUsesBoundModel(t *testing.T) {
 		},
 	)
 
-	base := apihandlers.NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, manager)
-	base.SetVideoTaskStore(&memoryVideoTaskStore{})
-	handler := NewAPIHandler(base)
+	handler := newVideoTaskTestHandler(manager)
 
 	createResp := performVideosEndpointRequest(
 		t, http.MethodPost, xaiVideosGenerationsAPI, "application/json",

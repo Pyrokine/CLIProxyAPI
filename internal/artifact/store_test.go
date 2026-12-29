@@ -286,6 +286,16 @@ func TestStoreTouchesArtifactOnDuplicatePutAndOpen(t *testing.T) {
 	}
 }
 
+func checkEvictedArtifact(t *testing.T, root, removed, retained string) {
+	t.Helper()
+	if _, err := os.Stat(filepath.Join(root, removed)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("record1 stat err = %v, want os.ErrNotExist", err)
+	}
+	if _, err := os.Stat(filepath.Join(root, retained)); err != nil {
+		t.Fatalf("record2 should remain: %v", err)
+	}
+}
+
 func TestStorePutBytesEnforcesMaxTotalBytes(t *testing.T) {
 	store, err := NewStore(t.TempDir())
 	if err != nil {
@@ -306,12 +316,7 @@ func TestStorePutBytesEnforcesMaxTotalBytes(t *testing.T) {
 	if err != nil {
 		t.Fatalf("PutBytes record2: %v", err)
 	}
-	if _, err = os.Stat(filepath.Join(store.Root(), record1.ID)); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("record1 stat err = %v, want os.ErrNotExist", err)
-	}
-	if _, err = os.Stat(filepath.Join(store.Root(), record2.ID)); err != nil {
-		t.Fatalf("record2 should remain: %v", err)
-	}
+	checkEvictedArtifact(t, store.Root(), record1.ID, record2.ID)
 	stats, err := store.Stats()
 	if err != nil {
 		t.Fatalf("Stats: %v", err)
@@ -578,12 +583,7 @@ func TestStoreStatsAndCleanup(t *testing.T) {
 	if result.DeletedFiles != 1 || result.DeletedTempFiles != 1 {
 		t.Fatalf("Cleanup result = %#v, want one artifact and one temp file deleted", result)
 	}
-	if _, err = os.Stat(filepath.Join(store.Root(), record1.ID)); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("record1 stat err = %v, want os.ErrNotExist", err)
-	}
-	if _, err = os.Stat(filepath.Join(store.Root(), record2.ID)); err != nil {
-		t.Fatalf("record2 should remain: %v", err)
-	}
+	checkEvictedArtifact(t, store.Root(), record1.ID, record2.ID)
 	if _, err = os.Stat(oldTemp); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("old temp stat err = %v, want os.ErrNotExist", err)
 	}

@@ -71,7 +71,7 @@ func TestDecodeRequestBodyRejectsUnsupportedEncoding(t *testing.T) {
 }
 
 func TestDecodeRequestBodyRejectsOversizedDecodedBody(t *testing.T) {
-	oversized := strings.Repeat("x", maxDecodedRequestBodyBytes+1)
+	oversized := strings.Repeat("x", DefaultMaxDecodedRequestBodyBytes+1)
 	_, errDecode := DecodeRequestBody(gzipBytes(t, []byte(oversized)), "gzip")
 	if errDecode == nil {
 		t.Fatal("expected oversized decoded body error")

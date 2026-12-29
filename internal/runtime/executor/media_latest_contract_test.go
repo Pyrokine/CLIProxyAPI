@@ -120,25 +120,7 @@ func TestImage26PublicAPIContracts(t *testing.T) {
 						}
 						executor := NewCodexAutoExecutor(&config.Config{})
 						req := core.Request{Model: requestModel, Payload: []byte(payload)}
-						var output []byte
-						if stream {
-							result, err := executor.ExecuteStream(ctx, auth, req, opts)
-							if err != nil {
-								t.Fatal(err)
-							}
-							for chunk := range result.Chunks {
-								if chunk.Err != nil {
-									t.Fatal(chunk.Err)
-								}
-								output = append(output, chunk.Payload...)
-							}
-						} else {
-							result, err := executor.Execute(ctx, auth, req, opts)
-							if err != nil {
-								t.Fatal(err)
-							}
-							output = result.Payload
-						}
+						output := requireExecutorPayload(t, ctx, executor, auth, req, opts, stream)
 						if calls != 1 || !bytes.Contains(output, []byte("AA==")) {
 							t.Fatalf("calls=%d output=%s", calls, output)
 						}

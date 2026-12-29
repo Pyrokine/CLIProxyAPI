@@ -65,82 +65,50 @@ func TestCodexExecutorWrappedOpenAIImageAcceptsResponseDone(t *testing.T) {
 		Payload: []byte(`{"model":"gpt-image-1","prompt":"A cute baby sea otter"}`),
 	}
 
-	t.Run(
-		"non-stream", func(t *testing.T) {
-			var gotPath string
-			server := httptest.NewServer(
-				http.HandlerFunc(
-					func(w http.ResponseWriter, r *http.Request) {
-						gotPath = r.URL.Path
-						w.Header().Set("Content-Type", "text/event-stream")
-						_, _ = w.Write(responseDoneFrame)
-					},
-				),
-			)
-			defer server.Close()
+	execute := func(t *testing.T, stream bool) []byte {
+		t.Helper()
+		var gotPath string
+		server := httptest.NewServer(
+			http.HandlerFunc(
+				func(w http.ResponseWriter, r *http.Request) {
+					gotPath = r.URL.Path
+					w.Header().Set("Content-Type", "text/event-stream")
+					_, _ = w.Write(responseDoneFrame)
+				},
+			),
+		)
+		defer server.Close()
 
-			executor := &codexExecutor{cfg: &config.Config{}}
-			resp, errExecute := executor.Execute(
-				context.Background(),
-				newCodexOpenAIImageTestAuth(server.URL),
-				request,
-				codexOpenAIImageTestOptions(codexImagesGenerationsPath, false),
-			)
-			if errExecute != nil {
-				t.Fatalf("Execute() error = %v", errExecute)
-			}
-			if gotPath != "/responses" {
-				t.Fatalf("path = %q, want /responses", gotPath)
-			}
-			if got := gjson.GetBytes(resp.Payload, "data.0.b64_json").String(); got != "AA==" {
-				t.Fatalf("data.0.b64_json = %q, want AA==; payload=%s", got, string(resp.Payload))
-			}
-		},
+		executor := &codexExecutor{cfg: &config.Config{}}
+		payload := requireExecutorPayload(
+			t, context.Background(), executor, newCodexOpenAIImageTestAuth(server.URL), request,
+			codexOpenAIImageTestOptions(codexImagesGenerationsPath, stream), stream,
+		)
+		if gotPath != "/responses" {
+			t.Fatalf("path = %q, want /responses", gotPath)
+		}
+		return payload
+	}
+	t.Run("non-stream", func(t *testing.T) {
+		payload := execute(t, false)
+		if got := gjson.GetBytes(payload, "data.0.b64_json").String(); got != "AA==" {
+			t.Fatalf("data.0.b64_json = %q, want AA==; payload=%s", got, string(payload))
+		}
+	},
 	)
 
 	t.Run(
 		"stream", func(t *testing.T) {
-			var gotPath string
-			server := httptest.NewServer(
-				http.HandlerFunc(
-					func(w http.ResponseWriter, r *http.Request) {
-						gotPath = r.URL.Path
-						w.Header().Set("Content-Type", "text/event-stream")
-						_, _ = w.Write(responseDoneFrame)
-					},
-				),
-			)
-			defer server.Close()
-
-			executor := &codexExecutor{cfg: &config.Config{}}
-			stream, errStream := executor.ExecuteStream(
-				context.Background(),
-				newCodexOpenAIImageTestAuth(server.URL),
-				request,
-				codexOpenAIImageTestOptions(codexImagesGenerationsPath, true),
-			)
-			if errStream != nil {
-				t.Fatalf("ExecuteStream() error = %v", errStream)
-			}
-			var combined bytes.Buffer
-			for chunk := range stream.Chunks {
-				if chunk.Err != nil {
-					t.Fatalf("stream chunk error = %v", chunk.Err)
-				}
-				combined.Write(chunk.Payload)
-			}
-			if gotPath != "/responses" {
-				t.Fatalf("path = %q, want /responses", gotPath)
-			}
-			eventData, hasData, valid := sseDataPayload(combined.Bytes())
+			combined := execute(t, true)
+			eventData, hasData, valid := sseDataPayload(combined)
 			if !hasData || !valid {
-				t.Fatalf("invalid completed image SSE frame: %q", combined.String())
+				t.Fatalf("invalid completed image SSE frame: %q", combined)
 			}
 			if got := gjson.GetBytes(eventData, "type").String(); got != "image_generation.completed" {
-				t.Fatalf("event type = %q, want image_generation.completed; frame=%q", got, combined.String())
+				t.Fatalf("event type = %q, want image_generation.completed; frame=%q", got, combined)
 			}
 			if got := gjson.GetBytes(eventData, "b64_json").String(); got != "AA==" {
-				t.Fatalf("b64_json = %q, want AA==; frame=%q", got, combined.String())
+				t.Fatalf("b64_json = %q, want AA==; frame=%q", got, combined)
 			}
 		},
 	)
@@ -426,6 +394,50 @@ func TestCodexDirectImageUsesResolvedUpstreamModel(t *testing.T) {
 	}
 }
 
+func codexImageQualityRules() []config.PayloadRule {
+	return []config.PayloadRule{{
+		Models: []config.PayloadModelRule{{Name: "gpt-image-2.5-flare", Protocol: "openai"}},
+		Params: map[string]any{"quality": "high"},
+	}}
+}
+
+func captureCodexImagePayload(
+	t *testing.T, payload []byte, opts cliproxyexecutor.Options, rules config.PayloadConfig,
+) []byte {
+	t.Helper()
+	outgoing := make(chan []byte, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Errorf("read body: %v", err)
+		}
+		select {
+		case outgoing <- body:
+		default:
+			t.Error("unexpected additional image request")
+		}
+		if opts.Stream {
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = io.WriteString(w, "data: {\"type\":\"image_generation.completed\",\"b64_json\":\"AA==\"}\n\n")
+		} else {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"data":[{"b64_json":"AA=="}]}`)
+		}
+	}))
+	defer server.Close()
+	executor := &codexExecutor{cfg: &config.Config{Payload: rules}}
+	request := cliproxyexecutor.Request{Model: "gpt-image-2.5-flare", Payload: payload}
+	auth := newCodexOpenAIImageTestAuth(server.URL)
+	requireExecutorPayload(t, t.Context(), executor, auth, request, opts, opts.Stream)
+	select {
+	case body := <-outgoing:
+		return body
+	default:
+		t.Fatal("missing image request")
+		return nil
+	}
+}
+
 func TestCodexDirectImageAppliesPayloadOverrides(t *testing.T) {
 	for _, path := range []string{codexImagesGenerationsPath, codexImagesEditsPath} {
 		for _, stream := range []bool{false, true} {
@@ -435,31 +447,6 @@ func TestCodexDirectImageAppliesPayloadOverrides(t *testing.T) {
 			}
 			t.Run(
 				path+"/"+mode, func(t *testing.T) {
-					var gotBody []byte
-					server := httptest.NewServer(
-						http.HandlerFunc(
-							func(w http.ResponseWriter, r *http.Request) {
-								var errRead error
-								gotBody, errRead = io.ReadAll(r.Body)
-								if errRead != nil {
-									t.Errorf("read body: %v", errRead)
-									return
-								}
-								if stream {
-									w.Header().Set("Content-Type", "text/event-stream")
-									_, _ = io.WriteString(
-										w,
-										"data: {\"type\":\"image_generation.completed\",\"b64_json\":\"AA==\"}\n\n",
-									)
-								} else {
-									w.Header().Set("Content-Type", "application/json")
-									_, _ = io.WriteString(w, `{"data":[{"b64_json":"AA=="}]}`)
-								}
-							},
-						),
-					)
-					defer server.Close()
-
 					payload := []byte(`{"model":"gpt-image-2.5-flare","prompt":"draw","quality":"low"}`)
 					opts := codexOpenAIImageTestOptions(path, stream)
 					if path == codexImagesEditsPath {
@@ -478,39 +465,8 @@ func TestCodexDirectImageAppliesPayloadOverrides(t *testing.T) {
 						payload = form.Bytes()
 						opts.Headers = http.Header{"Content-Type": []string{writer.FormDataContentType()}}
 					}
-					cfg := &config.Config{
-						Payload: config.PayloadConfig{
-							Override: []config.PayloadRule{
-								{
-									Models: []config.PayloadModelRule{
-										{
-											Name: "gpt-image-2.5-flare", Protocol: "openai",
-										},
-									},
-									Params: map[string]any{"quality": "high"},
-								},
-							},
-						},
-					}
-					executor := &codexExecutor{cfg: cfg}
-					request := cliproxyexecutor.Request{Model: "gpt-image-2.5-flare", Payload: payload}
-					if stream {
-						result, errStream := executor.ExecuteStream(
-							context.Background(), newCodexOpenAIImageTestAuth(server.URL), request, opts,
-						)
-						if errStream != nil {
-							t.Fatal(errStream)
-						}
-						for chunk := range result.Chunks {
-							if chunk.Err != nil {
-								t.Fatal(chunk.Err)
-							}
-						}
-					} else if _, errExecute := executor.Execute(
-						context.Background(), newCodexOpenAIImageTestAuth(server.URL), request, opts,
-					); errExecute != nil {
-						t.Fatal(errExecute)
-					}
+					rules := config.PayloadConfig{Override: codexImageQualityRules()}
+					gotBody := captureCodexImagePayload(t, payload, opts, rules)
 					if got := gjson.GetBytes(gotBody, "quality").String(); got != "high" {
 						t.Fatalf("upstream quality = %q, want high; body=%s", got, gotBody)
 					}
@@ -890,29 +846,6 @@ func TestCodexImageDefaultsUseOriginalClientFields(t *testing.T) {
 		for _, stream := range []bool{false, true} {
 			t.Run(
 				fmt.Sprintf("%s/stream=%t", tc.name, stream), func(t *testing.T) {
-					outgoing := make(chan []byte, 1)
-					server := httptest.NewServer(
-						http.HandlerFunc(
-							func(w http.ResponseWriter, r *http.Request) {
-								body, err := io.ReadAll(r.Body)
-								if err != nil {
-									t.Error(err)
-								}
-								outgoing <- body
-								if stream {
-									w.Header().Set("Content-Type", "text/event-stream")
-									_, _ = io.WriteString(
-										w,
-										"data: {\"type\":\"image_generation.completed\",\"b64_json\":\"AA==\"}\n\n",
-									)
-								} else {
-									w.Header().Set("Content-Type", "application/json")
-									_, _ = io.WriteString(w, `{"data":[{"b64_json":"AA=="}]}`)
-								}
-							},
-						),
-					)
-					defer server.Close()
 					payload := []byte(`{"model":"gpt-image-2.5-flare","prompt":"edit","quality":"low"}`)
 					opts := codexOpenAIImageTestOptions(codexImagesEditsPath, stream)
 					if tc.multipart {
@@ -942,40 +875,8 @@ func TestCodexImageDefaultsUseOriginalClientFields(t *testing.T) {
 						opts.OriginalRequest = []byte(tc.original)
 					}
 					before := bytes.Clone(payload)
-					cfg := &config.Config{
-						Payload: config.PayloadConfig{
-							Default: []config.PayloadRule{
-								{
-									Models: []config.PayloadModelRule{
-										{
-											Name: "gpt-image-2.5-flare", Protocol: "openai",
-										},
-									},
-									Params: map[string]any{"quality": "high"},
-								},
-							},
-						},
-					}
-					executor := &codexExecutor{cfg: cfg}
-					request := cliproxyexecutor.Request{Model: "gpt-image-2.5-flare", Payload: payload}
-					if stream {
-						result, err := executor.ExecuteStream(
-							context.Background(), newCodexOpenAIImageTestAuth(server.URL), request, opts,
-						)
-						if err != nil {
-							t.Fatal(err)
-						}
-						for chunk := range result.Chunks {
-							if chunk.Err != nil {
-								t.Fatal(chunk.Err)
-							}
-						}
-					} else if _, err := executor.Execute(
-						context.Background(), newCodexOpenAIImageTestAuth(server.URL), request, opts,
-					); err != nil {
-						t.Fatal(err)
-					}
-					body := <-outgoing
+					rules := config.PayloadConfig{Default: codexImageQualityRules()}
+					body := captureCodexImagePayload(t, payload, opts, rules)
 					if got := gjson.GetBytes(body, "quality").String(); got != tc.wantQuality {
 						t.Errorf(
 							"outgoing quality=%q, want %q from original client fields",

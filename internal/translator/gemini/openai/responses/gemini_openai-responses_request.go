@@ -687,23 +687,45 @@ func responsesImageTool(root gjson.Result, model string) gjson.Result {
 		return gjson.Result{}
 	}
 	base := thinking.ParseSuffix(strings.TrimSpace(model)).ModelName
-	info := modelregistry.LookupModelInfo(base)
-	if info == nil && strings.Contains(base, "/") {
-		info = modelregistry.LookupModelInfo(base[strings.LastIndexByte(base, '/')+1:])
+	for _, id := range slices.Compact([]string{base, base[strings.LastIndexByte(base, '/')+1:]}) {
+		for _, provider := range modelregistry.GetGlobalRegistry().GetModelProviders(id) {
+			switch provider {
+			case "gemini", "vertex", "gemini-cli", "aistudio", "antigravity":
+				if supportsGeminiImageTool(modelregistry.LookupModelInfo(id, provider)) {
+					return tool
+				}
+			}
+		}
+		if supportsGeminiImageTool(modelregistry.LookupStaticModelInfo(id)) {
+			return tool
+		}
 	}
-	if info == nil || strings.HasPrefix(strings.ToLower(info.ID), "imagen-") ||
-		!slices.ContainsFunc(
-			info.SupportedOutputModalities,
-			func(mode string) bool { return strings.EqualFold(strings.TrimSpace(mode), "image") },
-		) ||
-		len(info.SupportedGenerationMethods) > 0 &&
-			!slices.ContainsFunc(
-				info.SupportedGenerationMethods,
-				func(method string) bool { return strings.EqualFold(strings.TrimSpace(method), "generateContent") },
-			) {
-		return gjson.Result{}
+	return gjson.Result{}
+}
+
+func supportsGeminiImageTool(info *modelregistry.ModelInfo) bool {
+	if info == nil {
+		return false
 	}
-	return tool
+	switch strings.ToLower(strings.TrimSpace(info.Type)) {
+	case "gemini", "vertex", "aistudio", "gemini-cli", "antigravity":
+	default:
+		return false
+	}
+	for _, id := range []string{info.ID, info.CatalogName} {
+		if strings.HasPrefix(strings.ToLower(id[strings.LastIndexByte(id, '/')+1:]), "imagen-") {
+			return false
+		}
+	}
+	return slices.ContainsFunc(
+		info.SupportedOutputModalities, func(mode string) bool {
+			return strings.EqualFold(strings.TrimSpace(mode), "image")
+		},
+	) && (len(info.SupportedGenerationMethods) == 0 || slices.ContainsFunc(
+		info.SupportedGenerationMethods, func(method string) bool {
+			return strings.EqualFold(strings.TrimSpace(method), "generateContent")
+		},
+	))
 }
 
 func geminiImagePart(part gjson.Result) bool {

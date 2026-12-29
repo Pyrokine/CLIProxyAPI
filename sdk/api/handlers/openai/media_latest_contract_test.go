@@ -166,16 +166,42 @@ func TestImage26SVGHandlerInheritsTopLevelOutputFormat(t *testing.T) {
 	}
 }
 
-func TestMetaImageEditNumberedMultipartReachesExecutor(t *testing.T) {
+func TestMuseImage2GenerationReachesExecutor(t *testing.T) {
 	h, executor := latestMediaHandler(
-		t, "meta", "muse-image-1.0",
+		t, "meta", "muse-image-2.0",
+		[]byte(`{"data":[{"b64_json":"`+testPNGBase64+`"}],"output_format":"png"}`),
+	)
+	body := `{"model":"muse-image-2.0","prompt":"synthetic","size":"1024x1536","output_format":"png"}`
+	response := audit68OriginalPerformImagesEndpointRequest(
+		t, imagesGenerationsPath, "application/json", strings.NewReader(body), h.ImagesGenerations,
+	)
+	if response.Code != 200 || executor.sourceFormat != "openai-image" ||
+		executor.requestPath != imagesGenerationsPath ||
+		gjson.GetBytes(executor.payload, "size").String() != "1024x1536" ||
+		!gjson.GetBytes(response.Body.Bytes(), "data.0.artifact_id").Exists() {
+		t.Fatalf("generation status=%d response=%s request=%s", response.Code, response.Body.String(), executor.payload)
+	}
+}
+
+func TestMetaImageEditNumberedMultipartReachesExecutor(t *testing.T) {
+	for _, model := range []string{"muse-image-1.0", "muse-image-2.0"} {
+		t.Run(model, func(t *testing.T) { testMetaNumberedEdit(t, model) })
+	}
+}
+
+func testMetaNumberedEdit(t *testing.T, model string) {
+	t.Helper()
+	h, executor := latestMediaHandler(
+		t, "meta", model,
 		[]byte(`{"created":1,"data":[{"b64_json":"`+testPNGBase64+`"}],"output_format":"png"}`),
 	)
 	var body bytes.Buffer
 	writer := multipart.NewWriter(&body)
-	for key, value := range map[string]string{
-		"model": "muse-image-1.0", "prompt": "synthetic", "reasoning_strength": "low",
-	} {
+	fields := map[string]string{"model": model, "prompt": "synthetic"}
+	if model == "muse-image-1.0" {
+		fields["reasoning_strength"] = "low"
+	}
+	for key, value := range fields {
 		if err := writer.WriteField(key, value); err != nil {
 			t.Fatal(err)
 		}

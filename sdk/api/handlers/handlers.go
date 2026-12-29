@@ -45,12 +45,17 @@ import (
 
 type handlerContextKey struct{}
 
+type imageRequestRouter interface {
+	FilterImageProviders(string, []string) ([]string, *ErrorMessage)
+	ImageRequestInterceptor(coreexecutor.RequestAfterAuthInterceptor) coreexecutor.RequestAfterAuthInterceptor
+}
+
 // MaxRequestBodyBytesContextKey lets trusted middleware lower the handler's request body limit.
 const MaxRequestBodyBytesContextKey = "maxRequestBodyBytes"
 
 // ReadRequestBody returns the request body after applying supported Content-Encoding decoders.
 func ReadRequestBody(c *gin.Context) ([]byte, error) {
-	return ReadRequestBodyWithLimit(c, maxDecodedRequestBodyBytes)
+	return ReadRequestBodyWithLimit(c, DefaultMaxDecodedRequestBodyBytes)
 }
 
 func ReadRequestBodyWithLimit(c *gin.Context, maxDecodedBytes int64) ([]byte, error) {
@@ -107,7 +112,7 @@ func RequestBodyErrorStatus(err error) int {
 
 //goland:noinspection GoUnnecessarilyExportedIdentifiers
 func DecodeRequestBody(raw []byte, contentEncoding string) ([]byte, error) {
-	return DecodeRequestBodyWithLimit(raw, contentEncoding, maxDecodedRequestBodyBytes)
+	return DecodeRequestBodyWithLimit(raw, contentEncoding, DefaultMaxDecodedRequestBodyBytes)
 }
 
 func DecodeRequestBodyWithLimit(raw []byte, contentEncoding string, maxDecodedBytes int64) ([]byte, error) {
@@ -136,7 +141,7 @@ func DecodeRequestBodyWithLimit(raw []byte, contentEncoding string, maxDecodedBy
 
 	limit := maxDecodedBytes
 	if limit <= 0 {
-		limit = maxDecodedRequestBodyBytes
+		limit = DefaultMaxDecodedRequestBodyBytes
 	}
 	var reader io.ReadCloser
 	switch encoding {
@@ -209,7 +214,7 @@ const (
 	defaultStreamingKeepAliveSeconds  = 0
 	defaultStreamingBootstrapRetries  = 0
 	defaultStreamDeliveryTimeout      = 30 * time.Second
-	maxDecodedRequestBodyBytes        = 50 << 20
+	DefaultMaxDecodedRequestBodyBytes = 50 << 20
 	maxStreamInterceptorHistoryChunks = 64
 	maxStreamInterceptorHistoryBytes  = 1 << 20
 )
@@ -1847,6 +1852,10 @@ func (h *BaseAPIHandler) prepareExecutionDispatch(
 	skipPluginID string,
 ) (context.Context, coreexecutor.Request, coreexecutor.Options, *ErrorMessage) {
 	opts.RequestAfterAuthInterceptor = h.requestAfterAuthInterceptor(afterAuthCapture, lifecycle, skipPluginID)
+	if route, ok := ctx.Value(handlerContextKey{}).(imageRequestRouter); ok &&
+		isModelExecutionImageProtocol(handlerType) {
+		opts.RequestAfterAuthInterceptor = route.ImageRequestInterceptor(opts.RequestAfterAuthInterceptor)
+	}
 	opts.WebSocketResponseObserver = h.webSocketResponseObserver(lifecycle, skipPluginID)
 	opts.ProxyURL = coreexecutor.RequestProxyURL(ctx)
 	ctx = enrichContextWithSessionHierarchy(ctx, opts.Headers, req.Payload, opts.Metadata)
