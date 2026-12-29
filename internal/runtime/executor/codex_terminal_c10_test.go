@@ -113,16 +113,7 @@ func TestCodexHTTPNonStreamTerminalOutputRespectsNativeMode(t *testing.T) {
 				if err != nil {
 					t.Fatalf("Execute() error = %v", err)
 				}
-				output := gjson.GetBytes(resp.Payload, "output")
-				if tt.native {
-					if output.Exists() {
-						t.Fatalf("native terminal output was hydrated: %s", resp.Payload)
-					}
-					return
-				}
-				if !output.IsArray() || len(output.Array()) != 1 || output.Get("0.id").String() != "msg-1" {
-					t.Fatalf("compatibility terminal output was not hydrated: %s", resp.Payload)
-				}
+				assertCodexTerminalOutput(t, resp.Payload, tt.native)
 			},
 		)
 	}
@@ -224,5 +215,19 @@ func TestCodexResponsesBodyPreservesSequentialReasoningSummaryDelivery(t *testin
 		prepared.Body, "stream_options.reasoning_summary_delivery",
 	).String(); got != "sequential_cutoff" {
 		t.Fatalf("reasoning_summary_delivery = %q, want sequential_cutoff; body=%s", got, prepared.Body)
+	}
+}
+
+func assertCodexTerminalOutput(t *testing.T, payload []byte, native bool) {
+	t.Helper()
+	output := gjson.GetBytes(payload, "output")
+	if native {
+		if output.Exists() {
+			t.Fatalf("native terminal output was hydrated: %s", payload)
+		}
+		return
+	}
+	if !output.IsArray() || len(output.Array()) != 1 || output.Get("0.id").String() != "msg-1" {
+		t.Fatalf("compatibility terminal output was not hydrated: %s", payload)
 	}
 }

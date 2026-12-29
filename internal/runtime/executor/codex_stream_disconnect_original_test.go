@@ -88,84 +88,10 @@ func TestCodexStreamDisconnectAfterHeadersFailsOver(t *testing.T) {
 				)
 				defer server.Close()
 
-				manager := cliproxyauth.NewManager(nil, &cliproxyauth.RoundRobinSelector{}, nil)
-				manager.SetRetryConfig(0, 0, 2)
-				cfg, errParse := config.ParseConfigBytes(
-					[]byte(fmt.Sprintf(
-						"codex:\n  stream-bootstrap-buffering: %t\n", buffering,
-					)),
+				streamResult, errStream := startCodexDisconnectStream(
+					t, server, codexDisconnectConfig(t, buffering), model, "codex-failover-a", "codex-failover-b",
 				)
-				if errParse != nil {
-					t.Fatal(errParse)
-				}
-				manager.SetHomeClientProvider(func() cliproxyauth.HomeClient { return nil })
-				manager.RegisterExecutor(runtimeexecutor.NewCodexAutoExecutor(cfg))
-
-				const authA = "codex-failover-a"
-				const authB = "codex-failover-b"
-				registry.GetGlobalRegistry().RegisterClient(authA, "codex", []*registry.ModelInfo{{ID: model}})
-				registry.GetGlobalRegistry().RegisterClient(authB, "codex", []*registry.ModelInfo{{ID: model}})
-				t.Cleanup(
-					func() {
-						registry.GetGlobalRegistry().UnregisterClient(authA)
-						registry.GetGlobalRegistry().UnregisterClient(authB)
-					},
-				)
-
-				if _, errRegister := manager.Register(
-					context.Background(), &cliproxyauth.Auth{
-						ID: authA, Provider: "codex", Status: cliproxyauth.StatusActive,
-						Attributes: map[string]string{
-							"priority": "100", "base_url": server.URL, "api_key": "account-a",
-						},
-						Metadata: map[string]any{"disable_cooling": true},
-					},
-				); errRegister != nil {
-					t.Fatal(errRegister)
-				}
-				if _, errRegister := manager.Register(
-					context.Background(), &cliproxyauth.Auth{
-						ID: authB, Provider: "codex", Status: cliproxyauth.StatusActive,
-						Attributes: map[string]string{"priority": "0", "base_url": server.URL, "api_key": "account-b"},
-						Metadata:   map[string]any{"disable_cooling": true},
-					},
-				); errRegister != nil {
-					t.Fatal(errRegister)
-				}
-
-				// Test ExecuteStream directly via Conductor
-				req := cliproxyexecutor.Request{
-					Model:   model,
-					Payload: []byte(fmt.Sprintf(`{"model":%q,"input":"hello","stream":true}`, model)),
-				}
-				opts := cliproxyexecutor.Options{
-					Stream:          true,
-					SourceFormat:    sdktranslator.FromString("openai-response"),
-					ResponseFormat:  sdktranslator.FormatOpenAIResponse,
-					OriginalRequest: req.Payload,
-				}
-
-				streamResult, errStream := manager.ExecuteStream(
-					context.Background(),
-					[]string{"codex"},
-					req,
-					opts,
-				)
-				var streamBody string
-				terminalErr := errStream
-				if streamResult != nil {
-					for chunk := range streamResult.Chunks {
-						if chunk.Err != nil {
-							terminalErr = chunk.Err
-						}
-						streamBody += string(chunk.Payload)
-					}
-				}
-				assertOriginalCodexNoRetryDisconnect(t, terminalErr)
-				if strings.Contains(streamBody, "MOCK_B") ||
-					strings.Contains(streamBody, "response.completed") {
-					t.Fatalf("unknown upstream outcome produced a replayed completion: %s", streamBody)
-				}
+				assertCodexDisconnectBeforeOutput(t, streamResult, errStream)
 
 				mu.Lock()
 				gotAttempts := append([]string(nil), attempts...)
@@ -307,67 +233,8 @@ func TestCodexStreamDisconnectAfterOutputDoesNotFailOver(t *testing.T) {
 				)
 				defer server.Close()
 
-				manager := cliproxyauth.NewManager(nil, &cliproxyauth.RoundRobinSelector{}, nil)
-				manager.SetRetryConfig(0, 0, 2)
-				cfg, errParse := config.ParseConfigBytes(
-					[]byte(fmt.Sprintf(
-						"codex:\n  stream-bootstrap-buffering: %t\n", buffering,
-					)),
-				)
-				if errParse != nil {
-					t.Fatal(errParse)
-				}
-				manager.SetHomeClientProvider(func() cliproxyauth.HomeClient { return nil })
-				manager.RegisterExecutor(runtimeexecutor.NewCodexAutoExecutor(cfg))
-
-				const authA = "codex-partial-a"
-				const authB = "codex-partial-b"
-				registry.GetGlobalRegistry().RegisterClient(authA, "codex", []*registry.ModelInfo{{ID: model}})
-				registry.GetGlobalRegistry().RegisterClient(authB, "codex", []*registry.ModelInfo{{ID: model}})
-				t.Cleanup(
-					func() {
-						registry.GetGlobalRegistry().UnregisterClient(authA)
-						registry.GetGlobalRegistry().UnregisterClient(authB)
-					},
-				)
-
-				if _, errRegister := manager.Register(
-					context.Background(), &cliproxyauth.Auth{
-						ID: authA, Provider: "codex", Status: cliproxyauth.StatusActive,
-						Attributes: map[string]string{
-							"priority": "100", "base_url": server.URL, "api_key": "account-a",
-						},
-						Metadata: map[string]any{"disable_cooling": true},
-					},
-				); errRegister != nil {
-					t.Fatal(errRegister)
-				}
-				if _, errRegister := manager.Register(
-					context.Background(), &cliproxyauth.Auth{
-						ID: authB, Provider: "codex", Status: cliproxyauth.StatusActive,
-						Attributes: map[string]string{"priority": "0", "base_url": server.URL, "api_key": "account-b"},
-						Metadata:   map[string]any{"disable_cooling": true},
-					},
-				); errRegister != nil {
-					t.Fatal(errRegister)
-				}
-
-				req := cliproxyexecutor.Request{
-					Model:   model,
-					Payload: []byte(fmt.Sprintf(`{"model":%q,"input":"hello","stream":true}`, model)),
-				}
-				opts := cliproxyexecutor.Options{
-					Stream:          true,
-					SourceFormat:    sdktranslator.FromString("openai-response"),
-					ResponseFormat:  sdktranslator.FormatOpenAIResponse,
-					OriginalRequest: req.Payload,
-				}
-
-				streamResult, errStream := manager.ExecuteStream(
-					context.Background(),
-					[]string{"codex"},
-					req,
-					opts,
+				streamResult, errStream := startCodexDisconnectStream(
+					t, server, codexDisconnectConfig(t, buffering), model, "codex-partial-a", "codex-partial-b",
 				)
 				if errStream != nil {
 					t.Fatalf("unexpected ExecuteStream start error: %v", errStream)
@@ -457,68 +324,10 @@ func TestCodexStreamAbnormalDisconnectBeforeOutputFailsOver(t *testing.T) {
 	)
 	defer server.Close()
 
-	manager := cliproxyauth.NewManager(nil, &cliproxyauth.RoundRobinSelector{}, nil)
-	manager.SetRetryConfig(0, 0, 2)
-	cfg := &config.Config{}
-	manager.SetHomeClientProvider(func() cliproxyauth.HomeClient { return nil })
-	manager.RegisterExecutor(runtimeexecutor.NewCodexAutoExecutor(cfg))
-
-	const authA = "codex-abnormal-a"
-	const authB = "codex-abnormal-b"
-	registry.GetGlobalRegistry().RegisterClient(authA, "codex", []*registry.ModelInfo{{ID: model}})
-	registry.GetGlobalRegistry().RegisterClient(authB, "codex", []*registry.ModelInfo{{ID: model}})
-	t.Cleanup(
-		func() {
-			registry.GetGlobalRegistry().UnregisterClient(authA)
-			registry.GetGlobalRegistry().UnregisterClient(authB)
-		},
+	streamResult, errStream := startCodexDisconnectStream(
+		t, server, &config.Config{}, model, "codex-abnormal-a", "codex-abnormal-b",
 	)
-
-	if _, errRegister := manager.Register(
-		context.Background(), &cliproxyauth.Auth{
-			ID: authA, Provider: "codex", Status: cliproxyauth.StatusActive,
-			Attributes: map[string]string{"priority": "100", "base_url": server.URL, "api_key": "account-a"},
-			Metadata:   map[string]any{"disable_cooling": true},
-		},
-	); errRegister != nil {
-		t.Fatal(errRegister)
-	}
-	if _, errRegister := manager.Register(
-		context.Background(), &cliproxyauth.Auth{
-			ID: authB, Provider: "codex", Status: cliproxyauth.StatusActive,
-			Attributes: map[string]string{"priority": "0", "base_url": server.URL, "api_key": "account-b"},
-			Metadata:   map[string]any{"disable_cooling": true},
-		},
-	); errRegister != nil {
-		t.Fatal(errRegister)
-	}
-
-	req := cliproxyexecutor.Request{
-		Model:   model,
-		Payload: []byte(fmt.Sprintf(`{"model":%q,"input":"hello","stream":true}`, model)),
-	}
-	opts := cliproxyexecutor.Options{
-		Stream:          true,
-		SourceFormat:    sdktranslator.FromString("openai-response"),
-		ResponseFormat:  sdktranslator.FormatOpenAIResponse,
-		OriginalRequest: req.Payload,
-	}
-
-	streamResult, errStream := manager.ExecuteStream(context.Background(), []string{"codex"}, req, opts)
-	var streamBody string
-	terminalErr := errStream
-	if streamResult != nil {
-		for chunk := range streamResult.Chunks {
-			if chunk.Err != nil {
-				terminalErr = chunk.Err
-			}
-			streamBody += string(chunk.Payload)
-		}
-	}
-	assertOriginalCodexNoRetryDisconnect(t, terminalErr)
-	if strings.Contains(streamBody, "MOCK_B") || strings.Contains(streamBody, "response.completed") {
-		t.Fatalf("unknown upstream outcome produced a replayed completion: %s", streamBody)
-	}
+	assertCodexDisconnectBeforeOutput(t, streamResult, errStream)
 
 	mu.Lock()
 	gotAttempts := append([]string(nil), attempts...)
@@ -544,5 +353,95 @@ func assertOriginalCodexNoRetryDisconnect(t *testing.T, err error) {
 		disposition.RetryDirective != cliproxyexecutor.RetryDirectiveNoRetry ||
 		disposition.EffectScope != cliproxyexecutor.StateEffectScopeRequest {
 		t.Fatalf("disconnect disposition = %+v", disposition)
+	}
+}
+
+func codexDisconnectConfig(t *testing.T, buffering bool) *config.Config {
+	t.Helper()
+	cfg, errParse := config.ParseConfigBytes(
+		[]byte(fmt.Sprintf(
+			"codex:\n  stream-bootstrap-buffering: %t\n", buffering,
+		)),
+	)
+	if errParse != nil {
+		t.Fatal(errParse)
+	}
+	return cfg
+}
+
+func startCodexDisconnectStream(
+	t *testing.T, server *httptest.Server, cfg *config.Config, model, authA, authB string,
+) (*cliproxyexecutor.StreamResult, error) {
+	t.Helper()
+	manager := cliproxyauth.NewManager(nil, &cliproxyauth.RoundRobinSelector{}, nil)
+	manager.SetRetryConfig(0, 0, 2)
+	manager.SetHomeClientProvider(func() cliproxyauth.HomeClient { return nil })
+	manager.RegisterExecutor(runtimeexecutor.NewCodexAutoExecutor(cfg))
+	registry.GetGlobalRegistry().RegisterClient(authA, "codex", []*registry.ModelInfo{{ID: model}})
+	registry.GetGlobalRegistry().RegisterClient(authB, "codex", []*registry.ModelInfo{{ID: model}})
+	t.Cleanup(
+		func() {
+			registry.GetGlobalRegistry().UnregisterClient(authA)
+			registry.GetGlobalRegistry().UnregisterClient(authB)
+		},
+	)
+
+	if _, errRegister := manager.Register(
+		context.Background(), &cliproxyauth.Auth{
+			ID: authA, Provider: "codex", Status: cliproxyauth.StatusActive,
+			Attributes: map[string]string{
+				"priority": "100", "base_url": server.URL, "api_key": "account-a",
+			},
+			Metadata: map[string]any{"disable_cooling": true},
+		},
+	); errRegister != nil {
+		t.Fatal(errRegister)
+	}
+	if _, errRegister := manager.Register(
+		context.Background(), &cliproxyauth.Auth{
+			ID: authB, Provider: "codex", Status: cliproxyauth.StatusActive,
+			Attributes: map[string]string{"priority": "0", "base_url": server.URL, "api_key": "account-b"},
+			Metadata:   map[string]any{"disable_cooling": true},
+		},
+	); errRegister != nil {
+		t.Fatal(errRegister)
+	}
+
+	// Test ExecuteStream directly via Conductor
+	req := cliproxyexecutor.Request{
+		Model:   model,
+		Payload: []byte(fmt.Sprintf(`{"model":%q,"input":"hello","stream":true}`, model)),
+	}
+	opts := cliproxyexecutor.Options{
+		Stream:          true,
+		SourceFormat:    sdktranslator.FromString("openai-response"),
+		ResponseFormat:  sdktranslator.FormatOpenAIResponse,
+		OriginalRequest: req.Payload,
+	}
+
+	return manager.ExecuteStream(
+		context.Background(),
+		[]string{"codex"},
+		req,
+		opts,
+	)
+}
+
+func assertCodexDisconnectBeforeOutput(t *testing.T, streamResult *cliproxyexecutor.StreamResult, errStream error) {
+	t.Helper()
+	var streamBody string
+	terminalErr := errStream
+	if streamResult != nil {
+		for chunk := range streamResult.Chunks {
+			if chunk.Err != nil {
+				terminalErr = chunk.Err
+			}
+			streamBody += string(chunk.Payload)
+		}
+	}
+	assertOriginalCodexNoRetryDisconnect(t, terminalErr)
+	if strings.Contains(streamBody, "MOCK_B") ||
+		strings.Contains(streamBody, "response.completed") {
+		t.Fatalf("unknown upstream outcome produced a replayed completion: %s", streamBody)
 	}
 }

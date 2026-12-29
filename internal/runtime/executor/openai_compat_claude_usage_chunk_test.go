@@ -18,8 +18,7 @@ func TestOpenAICompatClaudeUpstreamMidstreamUsageDoesNotStopContent(t *testing.T
 	for _, finished := range []bool{false, true} {
 		t.Run(
 			map[bool]string{false: "truncated", true: "complete"}[finished], func(t *testing.T) {
-				plugin := &captureUsagePlugin{records: make(chan usage.Record, 2)}
-				registerTestUsagePlugin(t, plugin)
+				ctx, drainUsage := xaiOutcomeContext(t)
 				wire := `data: {"id":"synthetic","choices":[{"index":0,` +
 					`"delta":{"role":"assistant","content":"first"},"finish_reason":null}]}` + "\n\n" +
 					`data: {"choices":[],"usage":{"prompt_tokens":5,"completion_tokens":2,"total_tokens":7}}` + "\n\n" +
@@ -28,7 +27,7 @@ func TestOpenAICompatClaudeUpstreamMidstreamUsageDoesNotStopContent(t *testing.T
 					wire += `data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}],` +
 						`"usage":{"prompt_tokens":5,"completion_tokens":3,"total_tokens":8}}` + "\n\ndata: [DONE]\n\n"
 				}
-				ctx := usage.WithRequestedModelAlias(t.Context(), t.Name())
+				ctx = usage.WithRequestedModelAlias(ctx, t.Name())
 				ctx = util.WithRoundTripper(
 					ctx, devinTestRoundTripper(
 						func(req *http.Request) (*http.Response, error) {
@@ -68,7 +67,11 @@ func TestOpenAICompatClaudeUpstreamMidstreamUsageDoesNotStopContent(t *testing.T
 				) || !strings.Contains(output.String(), "after usage") {
 					t.Fatalf("finished=%v err=%v output=%s", finished, failure, output.String())
 				}
-				record := testWaitForDevinUsageRecord(t, plugin.records)
+				records := drainUsage()
+				if len(records) != 1 {
+					t.Fatalf("expected one usage record, got %d", len(records))
+				}
+				record := records[0]
 				want := int64(2)
 				if finished {
 					want = 3

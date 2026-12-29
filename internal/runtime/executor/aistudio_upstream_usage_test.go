@@ -2,9 +2,6 @@ package executor
 
 import (
 	"context"
-	"net/http"
-	"net/http/httptest"
-	"strings"
 	"testing"
 	"time"
 
@@ -13,7 +10,6 @@ import (
 	cliproxyexecutor "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/executor"
 	"github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/usage"
 	"github.com/Pyrokine/CLIProxyAPI/v6/sdk/translator"
-	"github.com/gorilla/websocket"
 )
 
 func TestAIStudioUpstreamPartialFailureRetainsReceivedUsage(t *testing.T) {
@@ -22,32 +18,7 @@ func TestAIStudioUpstreamPartialFailureRetainsReceivedUsage(t *testing.T) {
 			t.Run(
 				map[bool]string{false: "execute/", true: "stream/"}[streaming]+scenario, func(t *testing.T) {
 					id := "synthetic-" + t.Name()
-					connected := make(chan struct{})
-					relay := wsrelay.NewManager(
-						wsrelay.Options{
-							ProviderFactory: func(*http.Request) (
-								string,
-								error,
-							) {
-								return id, nil
-							}, OnConnected: func(string) { close(connected) },
-						},
-					)
-					server := httptest.NewServer(relay.Handler())
-					t.Cleanup(server.Close)
-					t.Cleanup(func() { _ = relay.Stop(context.Background()) })
-					conn, response, err := websocket.DefaultDialer.Dial(
-						"ws"+strings.TrimPrefix(
-							server.URL, "http",
-						)+relay.Path(), nil,
-					)
-					if response != nil && response.Body != nil {
-						t.Cleanup(func() { _ = response.Body.Close() })
-					}
-					if err != nil {
-						t.Fatal(err)
-					}
-					t.Cleanup(func() { _ = conn.Close() })
+					relay, conn, connected := newAIStudioTestRelay(t, id)
 					select {
 					case <-connected:
 					case <-time.After(time.Second):
@@ -149,24 +120,7 @@ func TestAIStudioUpstreamPartialFailureRetainsReceivedUsage(t *testing.T) {
 
 func TestAIStudioUpstreamCancellationObservesBufferedFinalFrame(t *testing.T) {
 	id := "synthetic-cancel-pending"
-	connected := make(chan struct{})
-	relay := wsrelay.NewManager(
-		wsrelay.Options{
-			ProviderFactory: func(*http.Request) (string, error) { return id, nil },
-			OnConnected:     func(string) { close(connected) },
-		},
-	)
-	server := httptest.NewServer(relay.Handler())
-	t.Cleanup(server.Close)
-	t.Cleanup(func() { _ = relay.Stop(context.Background()) })
-	conn, response, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(server.URL, "http")+relay.Path(), nil)
-	if response != nil && response.Body != nil {
-		t.Cleanup(func() { _ = response.Body.Close() })
-	}
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = conn.Close() })
+	relay, conn, connected := newAIStudioTestRelay(t, id)
 	select {
 	case <-connected:
 	case <-time.After(time.Second):

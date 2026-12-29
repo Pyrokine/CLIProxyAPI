@@ -148,23 +148,7 @@ func TestAuditCodexFinalModelCacheIsolationAcrossTransports(t *testing.T) {
 								ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 								executor := NewCodexAutoExecutor(cfg)
 								credential := runtimeCodexAuth(server.URL)
-								var err error
-								if stream {
-									var result *core.StreamResult
-									result, err = executor.ExecuteStream(ctx, credential, request, opts)
-									if err == nil {
-										for chunk := range result.Chunks {
-											if chunk.Acknowledge != nil {
-												chunk.Acknowledge(nil)
-											}
-											if chunk.Err != nil {
-												err = chunk.Err
-											}
-										}
-									}
-								} else {
-									_, err = executor.Execute(ctx, credential, request, opts)
-								}
+								err := deliverExecutorRequest(ctx, executor, credential, request, opts, stream)
 								cancel()
 								server.Close()
 								if err != nil {
@@ -404,20 +388,7 @@ func TestAuditOpenAICompatDerivedCacheUsesFinalModel(t *testing.T) {
 				Metadata:     map[string]any{core.ExecutionSessionMetadataKey: "same-session"},
 			}
 			execute := NewOpenAICompatExecutor("audit-compatible", cfg)
-			var err error
-			if stream {
-				var result *core.StreamResult
-				result, err = execute.ExecuteStream(t.Context(), credential, req, opts)
-				if err == nil {
-					for chunk := range result.Chunks {
-						if chunk.Err != nil {
-							err = chunk.Err
-						}
-					}
-				}
-			} else {
-				_, err = execute.Execute(t.Context(), credential, req, opts)
-			}
+			err := drainExecutorRequest(t.Context(), execute, credential, req, opts, stream)
 			server.Close()
 			if err != nil {
 				t.Fatal(err)

@@ -215,21 +215,7 @@ func TestAuditCodexWebsocketObserverCoversExecuteAndStream(t *testing.T) {
 				defer cancel()
 				credential := runtimeCodexAuth(server.URL)
 				req := core.Request{Model: "gpt-5.4", Payload: []byte(`{"model":"gpt-5.4","input":"synthetic"}`)}
-				var err error
-				if stream {
-					var result *core.StreamResult
-					result, err = execute.ExecuteStream(ctx, credential, req, opts)
-					if err == nil {
-						for chunk := range result.Chunks {
-							if chunk.Err != nil {
-								err = chunk.Err
-							}
-						}
-					}
-				} else {
-					_, err = execute.Execute(ctx, credential, req, opts)
-				}
-				if err != nil {
+				if err := drainExecutorRequest(ctx, execute, credential, req, opts, stream); err != nil {
 					t.Fatal(err)
 				}
 				if len(events) != len(frames) {

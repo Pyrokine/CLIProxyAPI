@@ -16,6 +16,7 @@ import (
 	"github.com/Pyrokine/CLIProxyAPI/v6/sdk/api/handlers"
 	coreauth "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/auth"
 	coreexecutor "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/executor"
+	"github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/usage"
 	sdkconfig "github.com/Pyrokine/CLIProxyAPI/v6/sdk/config"
 	"github.com/gin-gonic/gin"
 )
@@ -95,6 +96,34 @@ func (writer *chatNonStreamingWaitWriter) Write(payload []byte) (int, error) {
 	return writer.ResponseWriter.Write(payload)
 }
 
+func registerWaitingExecutor(
+	t *testing.T, executor *chatWaitingExecutor, model, scenario string,
+) (*coreauth.Manager, int) {
+	t.Helper()
+	if scenario == "upstream error" {
+		executor.err = &imageHandlerStatusError{
+			statusCode: http.StatusBadRequest, err: errors.New(mediaPrivateError),
+		}
+	}
+	manager := coreauth.NewManager(nil, nil, nil)
+	manager.RegisterExecutor(executor)
+	auth := &coreauth.Auth{
+		ID: t.Name(), Provider: executor.Identifier(), Status: coreauth.StatusActive,
+	}
+	if _, err := manager.Register(t.Context(), auth); err != nil {
+		t.Fatal(err)
+	}
+	registry.GetGlobalRegistry().RegisterClient(
+		auth.ID, auth.Provider, []*registry.ModelInfo{{ID: model}},
+	)
+	t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(auth.ID) })
+	seconds := 1
+	if scenario == "disabled" {
+		seconds = 0
+	}
+	return manager, seconds
+}
+
 func TestChatAndCompletionsNonStreamingKeepAliveStopsBeforeFinalWrite(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	for _, endpoint := range []string{"chat", "completions"} {
@@ -113,32 +142,15 @@ func TestChatAndCompletionsNonStreamingKeepAliveStopsBeforeFinalWrite(t *testing
 								),
 								gate: gate,
 							}
-							if scenario == "upstream error" {
-								executor.err = &imageHandlerStatusError{
-									statusCode: http.StatusBadRequest, err: errors.New(mediaPrivateError),
-								}
-							}
-							manager := coreauth.NewManager(nil, nil, nil)
-							manager.RegisterExecutor(executor)
-							auth := &coreauth.Auth{
-								ID: t.Name(), Provider: executor.Identifier(), Status: coreauth.StatusActive,
-							}
-							if _, err := manager.Register(t.Context(), auth); err != nil {
-								t.Fatal(err)
-							}
-							registry.GetGlobalRegistry().RegisterClient(
-								auth.ID, auth.Provider, []*registry.ModelInfo{{ID: model}},
-							)
-							t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(auth.ID) })
-							seconds := 1
-							if scenario == "disabled" {
-								seconds = 0
-							}
+							manager, seconds := registerWaitingExecutor(t, executor, model, scenario)
 							handler := NewAPIHandler(
 								handlers.NewBaseAPIHandlers(
 									&sdkconfig.SDKConfig{NonStreamKeepAliveInterval: seconds}, manager,
 								),
 							)
+							usageManager := usage.NewManager(8)
+							handler.SetUsageManager(usageManager)
+							t.Cleanup(usageManager.Stop)
 							recorder := httptest.NewRecorder()
 							c, _ := gin.CreateTestContext(recorder)
 							requestCtx, cancel := context.WithCancel(t.Context())
@@ -244,29 +256,7 @@ func TestChatAndCompletionsWaitsUseConfiguredHeartbeat(t *testing.T) {
 					if scenario != "first payload" {
 						executor.phase = "setup"
 					}
-					if scenario == "upstream error" {
-						executor.err = &imageHandlerStatusError{
-							statusCode: http.StatusBadRequest, err: errors.New(mediaPrivateError),
-						}
-					}
-					manager := coreauth.NewManager(nil, nil, nil)
-					manager.RegisterExecutor(executor)
-					auth := &coreauth.Auth{
-						ID:       t.Name(),
-						Provider: executor.Identifier(),
-						Status:   coreauth.StatusActive,
-					}
-					if _, err := manager.Register(t.Context(), auth); err != nil {
-						t.Fatal(err)
-					}
-					registry.GetGlobalRegistry().RegisterClient(
-						auth.ID, auth.Provider, []*registry.ModelInfo{{ID: model}},
-					)
-					t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(auth.ID) })
-					seconds := 1
-					if scenario == "disabled" {
-						seconds = 0
-					}
+					manager, seconds := registerWaitingExecutor(t, executor, model, scenario)
 					handler := NewAPIHandler(
 						handlers.NewBaseAPIHandlers(
 							&sdkconfig.SDKConfig{

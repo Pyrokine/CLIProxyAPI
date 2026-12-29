@@ -107,7 +107,11 @@ func TestModelExecutionStreamCancellationBeforeFirstChunk(t *testing.T) {
 				entry+"/"+timing, func(t *testing.T) {
 					synctest.Test(
 						t, func(t *testing.T) {
-							outer, finishOuter := coreusage.WithStreamDelivery(t.Context())
+							usage := coreusage.NewManager(4)
+							t.Cleanup(usage.Stop)
+							outer, finishOuter := coreusage.WithStreamDelivery(
+								coreusage.WithManager(t.Context(), usage),
+							)
 							defer finishOuter(context.Canceled)
 							stopOuter := coreusage.SupportStreamDelivery(outer)
 							defer stopOuter()

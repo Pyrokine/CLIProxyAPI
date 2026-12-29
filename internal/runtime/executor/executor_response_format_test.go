@@ -227,21 +227,11 @@ func TestExecutorResponseFormatIndependentFromRequest(t *testing.T) {
 									if err != nil {
 										t.Fatal(err)
 									}
-									var output strings.Builder
-									var streamErr error
-									for chunk := range stream.Chunks {
-										output.Write(chunk.Payload)
-										if chunk.Err != nil {
-											streamErr = chunk.Err
-										}
-										if chunk.Acknowledge != nil {
-											chunk.Acknowledge(nil)
-										}
-									}
+									output, streamErr := readAcknowledgedStream(stream)
 									if streamErr != nil {
 										t.Fatal(streamErr)
 									}
-									text := strings.ReplaceAll(output.String(), ": ", ":")
+									text := strings.ReplaceAll(output, ": ", ":")
 									if !strings.Contains(
 										text, answer,
 									) || (target.format == sdktranslator.FormatClaude &&
@@ -460,18 +450,13 @@ func TestExecutorEmptyNonstreamTranslationFailsWithObservedUsage(t *testing.T) {
 						server := httptest.NewServer(
 							http.HandlerFunc(
 								func(w http.ResponseWriter, r *http.Request) {
-									peer, err := (&websocket.Upgrader{}).Upgrade(w, r, nil)
-									if err != nil {
-										t.Error(err)
+									peer := readWebsocketCreate(t, w, r, websocket.Upgrader{})
+									if peer == nil {
 										return
 									}
-									defer func(closeResource func() error) { _ = closeResource() }(peer.Close)
-									if _, _, err = peer.ReadMessage(); err != nil {
-										t.Error(err)
-										return
-									}
+									defer func() { _ = peer.Close() }()
 									calls.Add(1)
-									if err = peer.WriteMessage(websocket.TextMessage, tc.body); err != nil {
+									if err := peer.WriteMessage(websocket.TextMessage, tc.body); err != nil {
 										t.Error(err)
 									}
 								},
@@ -570,5 +555,105 @@ func TestExecutorEmptyNonstreamTranslationFailsWithObservedUsage(t *testing.T) {
 				},
 			)
 		}
+	}
+}
+
+func requireExecutorPayload(
+	t *testing.T, ctx context.Context, executor cliproxyauth.ProviderExecutor, auth *cliproxyauth.Auth,
+	req cliproxyexecutor.Request, opts cliproxyexecutor.Options, stream bool,
+) []byte {
+	t.Helper()
+	if !stream {
+		response, err := executor.Execute(ctx, auth, req, opts)
+		if err != nil {
+			t.Fatalf("Execute: %v", err)
+		}
+		return response.Payload
+	}
+	result, err := executor.ExecuteStream(ctx, auth, req, opts)
+	if err != nil {
+		t.Fatalf("ExecuteStream: %v", err)
+	}
+	var output []byte
+	for chunk := range result.Chunks {
+		if chunk.Err != nil {
+			t.Fatalf("stream chunk: %v", chunk.Err)
+		}
+		output = append(output, chunk.Payload...)
+	}
+	return output
+}
+
+func drainExecutorRequest(
+	ctx context.Context, executor cliproxyauth.ProviderExecutor, auth *cliproxyauth.Auth,
+	req cliproxyexecutor.Request, opts cliproxyexecutor.Options, stream bool,
+) error {
+	if !stream {
+		_, err := executor.Execute(ctx, auth, req, opts)
+		return err
+	}
+	result, err := executor.ExecuteStream(ctx, auth, req, opts)
+	if err != nil {
+		return err
+	}
+	for chunk := range result.Chunks {
+		if chunk.Err != nil {
+			err = chunk.Err
+		}
+	}
+	return err
+}
+
+func readAcknowledgedStream(stream *cliproxyexecutor.StreamResult) (string, error) {
+	var output strings.Builder
+	var streamErr error
+	for chunk := range stream.Chunks {
+		output.Write(chunk.Payload)
+		if chunk.Err != nil {
+			streamErr = chunk.Err
+		}
+		if chunk.Acknowledge != nil {
+			chunk.Acknowledge(nil)
+		}
+	}
+	return output.String(), streamErr
+}
+
+func deliverExecutorRequest(
+	ctx context.Context, executor cliproxyauth.ProviderExecutor, auth *cliproxyauth.Auth,
+	req cliproxyexecutor.Request, opts cliproxyexecutor.Options, stream bool,
+) error {
+	if !stream {
+		_, err := executor.Execute(ctx, auth, req, opts)
+		return err
+	}
+	result, err := executor.ExecuteStream(ctx, auth, req, opts)
+	if err != nil {
+		return err
+	}
+	_, err = readAcknowledgedStream(result)
+	return err
+}
+
+func requireCodexReplayDelivery(
+	t *testing.T, ctx context.Context, executor *codexExecutor, auth *cliproxyauth.Auth,
+	request cliproxyexecutor.Request, options cliproxyexecutor.Options, stream bool,
+) {
+	t.Helper()
+	if stream {
+		result, err := executor.ExecuteStream(ctx, auth, request, options)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for chunk := range result.Chunks {
+			if chunk.Err != nil {
+				t.Fatal(chunk.Err)
+			}
+			if chunk.Acknowledge != nil {
+				chunk.Acknowledge(nil)
+			}
+		}
+	} else if _, err := executor.Execute(ctx, auth, request, options); err != nil {
+		t.Fatal(err)
 	}
 }

@@ -97,9 +97,8 @@ func TestHandlerStreamInterceptorInitializesHeadersBeforeReturn(t *testing.T) {
 	}
 }
 
-func TestHandlerStreamInterceptorKeepsReturnedHeadersStableAfterFirstPayload(t *testing.T) {
-	model := "handler-interceptor-stream-stable-headers-model"
-	releaseSecond := make(chan struct{})
+func newTwoChunkHeaderHandler(t *testing.T, model string, releaseSecond <-chan struct{}) *BaseAPIHandler {
+	t.Helper()
 	executor := &lifecycleCaptureExecutor{
 		stream: func(
 			ctx context.Context,
@@ -122,6 +121,13 @@ func TestHandlerStreamInterceptorKeepsReturnedHeadersStableAfterFirstPayload(t *
 	}
 	handler := newLifecycleHandler(t, model, executor)
 	handler.UpdateClients(&sdkconfig.SDKConfig{PassthroughHeaders: true})
+	return handler
+}
+
+func TestHandlerStreamInterceptorKeepsReturnedHeadersStableAfterFirstPayload(t *testing.T) {
+	model := "handler-interceptor-stream-stable-headers-model"
+	releaseSecond := make(chan struct{})
+	handler := newTwoChunkHeaderHandler(t, model, releaseSecond)
 	handler.SetPluginHost(
 		&lifecycleTestHost{
 			interceptStreamChunk: func(
@@ -184,28 +190,7 @@ func TestHandlerStreamInterceptorReturnedHeadersImmutableAfterReturn(t *testing.
 	releaseSecond := make(chan struct{})
 	bodyStarted := make(chan struct{})
 	releaseBody := make(chan struct{})
-	executor := &lifecycleCaptureExecutor{
-		stream: func(
-			ctx context.Context,
-			auth *coreauth.Auth,
-			req coreexecutor.Request,
-			opts coreexecutor.Options,
-		) (*coreexecutor.StreamResult, error) {
-			chunks := make(chan coreexecutor.StreamChunk)
-			go func() {
-				defer close(chunks)
-				chunks <- coreexecutor.StreamChunk{Payload: []byte("first")}
-				<-releaseSecond
-				chunks <- coreexecutor.StreamChunk{Payload: []byte("second")}
-			}()
-			return &coreexecutor.StreamResult{
-				Headers: http.Header{"X-Upstream": []string{"stream"}},
-				Chunks:  chunks,
-			}, nil
-		},
-	}
-	handler := newLifecycleHandler(t, model, executor)
-	handler.UpdateClients(&sdkconfig.SDKConfig{PassthroughHeaders: true})
+	handler := newTwoChunkHeaderHandler(t, model, releaseSecond)
 	handler.SetPluginHost(
 		&lifecycleTestHost{
 			interceptStreamChunk: func(

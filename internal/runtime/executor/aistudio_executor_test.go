@@ -285,33 +285,7 @@ func TestGeminiFamilyPayloadRulesReachTransport(t *testing.T) {
 							var exec cliproxyauth.ProviderExecutor
 							auth := &cliproxyauth.Auth{ID: t.Name()}
 							if provider == "aistudio" {
-								connected := make(chan struct{})
-								manager := wsrelay.NewManager(
-									wsrelay.Options{
-										ProviderFactory: func(*http.Request) (
-											string,
-											error,
-										) {
-											return auth.ID, nil
-										},
-										OnConnected: func(string) { close(connected) },
-									},
-								)
-								server := httptest.NewServer(manager.Handler())
-								t.Cleanup(server.Close)
-								t.Cleanup(func() { _ = manager.Stop(context.Background()) })
-								client, response, errDial := websocket.DefaultDialer.Dial(
-									"ws"+strings.TrimPrefix(
-										server.URL, "http",
-									)+manager.Path(), nil,
-								)
-								if response != nil && response.Body != nil {
-									_ = response.Body.Close()
-								}
-								if errDial != nil {
-									t.Fatal(errDial)
-								}
-								t.Cleanup(func() { _ = client.Close() })
+								manager, client, connected := newAIStudioTestRelay(t, auth.ID)
 								select {
 								case <-connected:
 								case <-ctx.Done():
@@ -527,4 +501,27 @@ func assertGeminiBoundaryRoles(t *testing.T, payload []byte, want []string) {
 			t.Fatalf("contents[%d].role = %q, want %q; payload=%s", index, got, role, payload)
 		}
 	}
+}
+
+func newAIStudioTestRelay(t *testing.T, authID string) (*wsrelay.Manager, *websocket.Conn, <-chan struct{}) {
+	t.Helper()
+	connected := make(chan struct{})
+	manager := wsrelay.NewManager(wsrelay.Options{
+		ProviderFactory: func(*http.Request) (string, error) { return authID, nil },
+		OnConnected:     func(string) { close(connected) },
+	})
+	server := httptest.NewServer(manager.Handler())
+	t.Cleanup(server.Close)
+	t.Cleanup(func() { _ = manager.Stop(context.Background()) })
+	client, response, err := websocket.DefaultDialer.Dial(
+		"ws"+strings.TrimPrefix(server.URL, "http")+manager.Path(), nil,
+	)
+	if response != nil && response.Body != nil {
+		_ = response.Body.Close()
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = client.Close() })
+	return manager, client, connected
 }

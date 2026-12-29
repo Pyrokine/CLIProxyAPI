@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"net/http"
-	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -14,7 +13,6 @@ import (
 	cliproxyauth "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/executor"
 	sdktranslator "github.com/Pyrokine/CLIProxyAPI/v6/sdk/translator"
-	"github.com/gorilla/websocket"
 	"github.com/tidwall/gjson"
 )
 
@@ -29,34 +27,8 @@ func TestAIStudioResponseFormatIndependentFromRequest(t *testing.T) {
 		for _, target := range []sdktranslator.Format{sdktranslator.FormatClaude, ""} {
 			t.Run(
 				method+"/"+target.String(), func(t *testing.T) {
-					connected := make(chan struct{})
-					manager := wsrelay.NewManager(
-						wsrelay.Options{
-							ProviderFactory: func(*http.Request) (
-								string,
-								error,
-							) {
-								return authID, nil
-							},
-							OnConnected: func(string) { close(connected) },
-						},
-					)
-					server := httptest.NewServer(manager.Handler())
-					t.Cleanup(server.Close)
-					t.Cleanup(func() { _ = manager.Stop(context.Background()) })
-					conn, resp, err := websocket.DefaultDialer.Dial(
-						"ws"+strings.TrimPrefix(
-							server.URL, "http",
-						)+manager.Path(), nil,
-					)
-					if resp != nil && resp.Body != nil {
-						t.Cleanup(func() { _ = resp.Body.Close() })
-					}
-					if err != nil {
-						t.Fatal(err)
-					}
-					t.Cleanup(func() { _ = conn.Close() })
-					if err = conn.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+					manager, conn, connected := newAIStudioTestRelay(t, authID)
+					if err := conn.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
 						t.Fatal(err)
 					}
 					clientDone := make(chan error, 1)
@@ -153,6 +125,7 @@ func TestAIStudioResponseFormatIndependentFromRequest(t *testing.T) {
 						}
 					} else {
 						var result cliproxyexecutor.Response
+						var err error
 						if method == "count" {
 							opts.CountTokens = true
 							result, err = exec.CountTokens(ctx, &cliproxyauth.Auth{ID: authID}, req, opts)
@@ -224,18 +197,10 @@ func TestCodexWebsocketsResponseFormatIndependentFromRequest(t *testing.T) {
 						if err != nil {
 							t.Fatal(err)
 						}
-						var output strings.Builder
-						var streamErr error
-						for chunk := range stream.Chunks {
-							output.Write(chunk.Payload)
-							if chunk.Err != nil {
-								streamErr = chunk.Err
-							}
-							if chunk.Acknowledge != nil {
-								chunk.Acknowledge(nil)
-							}
+						if err != nil {
+							t.Fatal(err)
 						}
-						text := output.String()
+						text, streamErr := readAcknowledgedStream(stream)
 						if streamErr != nil || !strings.Contains(text, "hello") ||
 							(target == sdktranslator.FormatClaude && strings.Count(
 								text, `"type":"message_stop"`,

@@ -465,26 +465,21 @@ func TestCodexErrorEnvelopeConsumers(t *testing.T) {
 							server := httptest.NewServer(
 								http.HandlerFunc(
 									func(w http.ResponseWriter, r *http.Request) {
-										peer, err := (&websocket.Upgrader{}).Upgrade(w, r, nil)
-										if err != nil {
-											t.Error(err)
+										peer := readWebsocketCreate(t, w, r, websocket.Upgrader{})
+										if peer == nil {
 											return
 										}
-										defer func(closeResource func() error) { _ = closeResource() }(peer.Close)
-										if _, _, err = peer.ReadMessage(); err != nil {
-											t.Error(err)
-											return
-										}
+										defer func() { _ = peer.Close() }()
 										attempts.Add(1)
 										if outputSeen {
-											if err = peer.WriteMessage(
+											if err := peer.WriteMessage(
 												websocket.TextMessage, []byte(outputDelta),
 											); err != nil {
 												t.Error(err)
 												return
 											}
 										}
-										if err = peer.WriteMessage(
+										if err := peer.WriteMessage(
 											websocket.TextMessage, []byte(fixture.payload),
 										); err != nil {
 											t.Error(err)

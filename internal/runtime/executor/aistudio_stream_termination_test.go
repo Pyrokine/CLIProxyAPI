@@ -1,10 +1,8 @@
 package executor
 
 import (
-	"context"
 	"errors"
 	"net/http"
-	"net/http/httptest"
 	"strings"
 	"testing"
 
@@ -12,7 +10,6 @@ import (
 	cliproxyauth "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/executor"
 	sdktranslator "github.com/Pyrokine/CLIProxyAPI/v6/sdk/translator"
-	"github.com/gorilla/websocket"
 )
 
 func TestAIStudioStreamTerminatesOrReportsLateHTTPError(t *testing.T) {
@@ -63,30 +60,7 @@ func TestAIStudioStreamTerminatesOrReportsLateHTTPError(t *testing.T) {
 		t.Run(
 			tc.name, func(t *testing.T) {
 				const authID = "aistudio-stream-termination"
-				connected := make(chan struct{})
-				manager := wsrelay.NewManager(
-					wsrelay.Options{
-						ProviderFactory: func(*http.Request) (string, error) {
-							return authID, nil
-						},
-						OnConnected: func(string) { close(connected) },
-					},
-				)
-				server := httptest.NewServer(manager.Handler())
-				t.Cleanup(server.Close)
-				t.Cleanup(func() { _ = manager.Stop(context.Background()) })
-				conn, resp, err := websocket.DefaultDialer.Dial(
-					"ws"+strings.TrimPrefix(
-						server.URL, "http",
-					)+manager.Path(), nil,
-				)
-				if resp != nil && resp.Body != nil {
-					t.Cleanup(func() { _ = resp.Body.Close() })
-				}
-				if err != nil {
-					t.Fatal(err)
-				}
-				t.Cleanup(func() { _ = conn.Close() })
+				manager, conn, connected := newAIStudioTestRelay(t, authID)
 				select {
 				case <-connected:
 				case <-t.Context().Done():

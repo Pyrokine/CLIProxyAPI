@@ -53,68 +53,7 @@ func TestCodexWebsocketTransportLossKeepsWriteCertainty(t *testing.T) {
 }
 
 func TestCodexRuntimeCancellationOwnsEphemeralSocket(t *testing.T) {
-	peerCh := make(chan *websocket.Conn, 1)
-	release := make(chan struct{})
-	server := httptest.NewServer(
-		http.HandlerFunc(
-			func(w http.ResponseWriter, r *http.Request) {
-				peer, err := (&websocket.Upgrader{}).Upgrade(w, r, nil)
-				if err != nil {
-					t.Error(err)
-					return
-				}
-				defer func(closeResource func() error) { _ = closeResource() }(peer.Close)
-				if _, _, err = peer.ReadMessage(); err != nil {
-					t.Error(err)
-					return
-				}
-				peerCh <- peer
-				<-release
-			},
-		),
-	)
-	defer server.Close()
-	defer close(release)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	executor := NewCodexAutoExecutor(&config.Config{DisableImageGeneration: config.DisableImageGenerationAll})
-	result, err := executor.ExecuteStream(
-		core.WithDownstreamWebsocket(ctx), runtimeCodexAuth(server.URL),
-		core.Request{Model: "gpt-5.4", Payload: []byte(`{"model":"gpt-5.4","input":"fixture"}`)},
-		core.Options{SourceFormat: sdktranslator.FormatCodex},
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var peer *websocket.Conn
-	select {
-	case peer = <-peerCh:
-	case <-time.After(2 * time.Second):
-		t.Fatal("local peer did not receive create")
-	}
-	defer func(closeResource func() error) { _ = closeResource() }(peer.Close)
-	finished := make(chan struct{})
-	go func() {
-		for range result.Chunks {
-		}
-		close(finished)
-	}()
-	cancel()
-	select {
-	case <-finished:
-		t.Log("ephemeral websocket read released on caller cancellation")
-	case <-time.After(250 * time.Millisecond):
-		t.Error(
-			"caller cancellation left the ephemeral websocket read blocked; releasing synthetic peer to " +
-				"avoid a leaked test goroutine",
-		)
-		_ = peer.Close() // Closing the synthetic peer triggers the disconnect assertions below.
-		select {
-		case <-finished:
-		case <-time.After(2 * time.Second):
-			t.Fatal("read remained blocked after synthetic peer closed")
-		}
-	}
+	assertCodexSocketCancellation(t, "")
 }
 
 type runtimeCodexTranslationState struct{}
@@ -143,34 +82,7 @@ func TestCodexRuntimeNonstreamTranslationErrorsPropagate(t *testing.T) {
 	for _, transport := range []string{"http", "websocket"} {
 		t.Run(
 			transport, func(t *testing.T) {
-				server := httptest.NewServer(
-					http.HandlerFunc(
-						func(w http.ResponseWriter, r *http.Request) {
-							if transport == "websocket" {
-								peer, err := (&websocket.Upgrader{}).Upgrade(w, r, nil)
-								if err != nil {
-									t.Error(err)
-									return
-								}
-								defer func(closeResource func() error) { _ = closeResource() }(peer.Close)
-								if _, _, err = peer.ReadMessage(); err != nil {
-									t.Error(err)
-									return
-								}
-								if err = peer.WriteMessage(
-									websocket.TextMessage, []byte(runtimeCodexCompleted),
-								); err != nil {
-									t.Error(err)
-								}
-								return
-							}
-							w.Header().Set("Content-Type", "text/event-stream")
-							if _, err := io.WriteString(w, "data: "+runtimeCodexCompleted+"\n\n"); err != nil {
-								t.Errorf("write synthetic SSE completion: %v", err)
-							}
-						},
-					),
-				)
+				server := codexCompletionServer(t, transport, runtimeCodexCompleted)
 				defer server.Close()
 				cfg := &config.Config{DisableImageGeneration: config.DisableImageGenerationAll}
 				req := core.Request{Model: "gpt-5.4", Payload: []byte(`{"model":"gpt-5.4","input":"fixture"}`)}
@@ -245,21 +157,59 @@ func TestCodexRuntimeFinalPayloadOverrideReachesWire(t *testing.T) {
 }
 
 func TestCodexRuntimeNamedSessionCancellationControl(t *testing.T) {
+	assertCodexSocketCancellation(t, "runtime-codex-control")
+}
+
+func readWebsocketCreate(
+	t *testing.T, w http.ResponseWriter, r *http.Request, upgrader websocket.Upgrader,
+) *websocket.Conn {
+	t.Helper()
+	peer, err := upgrader.Upgrade(w, r, nil)
+	if err != nil {
+		t.Errorf("upgrade: %v", err)
+		return nil
+	}
+	if _, _, err = peer.ReadMessage(); err != nil {
+		_ = peer.Close()
+		t.Errorf("read: %v", err)
+		return nil
+	}
+	return peer
+}
+
+func codexCompletionServer(t *testing.T, transport, completed string) *httptest.Server {
+	t.Helper()
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if transport == "websocket" {
+			peer := readWebsocketCreate(t, w, r, websocket.Upgrader{})
+			if peer == nil {
+				return
+			}
+			defer func() { _ = peer.Close() }()
+			if err := peer.WriteMessage(websocket.TextMessage, []byte(completed)); err != nil {
+				t.Error(err)
+			}
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		if _, err := io.WriteString(w, "data: "+completed+"\n\n"); err != nil {
+			t.Errorf("write synthetic SSE completion: %v", err)
+		}
+	}))
+}
+
+func assertCodexSocketCancellation(t *testing.T, sessionID string) {
+	t.Helper()
 	peerCh := make(chan *websocket.Conn, 1)
 	release := make(chan struct{})
 	server := httptest.NewServer(
 		http.HandlerFunc(
 			func(w http.ResponseWriter, r *http.Request) {
-				peer, err := (&websocket.Upgrader{}).Upgrade(w, r, nil)
-				if err != nil {
-					t.Error(err)
+				peer := readWebsocketCreate(t, w, r, websocket.Upgrader{})
+				if peer == nil {
 					return
 				}
-				defer func(closeResource func() error) { _ = closeResource() }(peer.Close)
-				if _, _, err = peer.ReadMessage(); err != nil {
-					t.Error(err)
-					return
-				}
+				defer func() { _ = peer.Close() }()
 				peerCh <- peer
 				<-release
 			},
@@ -270,13 +220,15 @@ func TestCodexRuntimeNamedSessionCancellationControl(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	executor := NewCodexAutoExecutor(&config.Config{DisableImageGeneration: config.DisableImageGenerationAll})
-	defer executor.CloseExecutionSession("runtime-codex-control")
+	opts := core.Options{SourceFormat: sdktranslator.FormatCodex}
+	if sessionID != "" {
+		opts.Metadata = map[string]any{core.ExecutionSessionMetadataKey: sessionID}
+		defer executor.CloseExecutionSession(sessionID)
+	}
 	result, err := executor.ExecuteStream(
 		core.WithDownstreamWebsocket(ctx), runtimeCodexAuth(server.URL),
-		core.Request{Model: "gpt-5.4", Payload: []byte(`{"model":"gpt-5.4","input":"fixture"}`)}, core.Options{
-			SourceFormat: sdktranslator.FormatCodex,
-			Metadata:     map[string]any{core.ExecutionSessionMetadataKey: "runtime-codex-control"},
-		},
+		core.Request{Model: "gpt-5.4", Payload: []byte(`{"model":"gpt-5.4","input":"fixture"}`)},
+		opts,
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -297,10 +249,10 @@ func TestCodexRuntimeNamedSessionCancellationControl(t *testing.T) {
 	cancel()
 	select {
 	case <-finished:
-		t.Log("ephemeral websocket read released on caller cancellation")
+		t.Log("websocket read released on caller cancellation")
 	case <-time.After(250 * time.Millisecond):
 		t.Error(
-			"caller cancellation left the ephemeral websocket read blocked; releasing synthetic peer to " +
+			"caller cancellation left the websocket read blocked; releasing synthetic peer to " +
 				"avoid a leaked test goroutine",
 		)
 		_ = peer.Close() // Closing the synthetic peer triggers the disconnect assertions below.

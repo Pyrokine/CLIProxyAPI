@@ -35,29 +35,27 @@ func newGeminiDeliveryContext(events *[]string) *gin.Context {
 	return context
 }
 
+func geminiDeliveryChunks(t *testing.T, events *[]string, payload, event string) <-chan coreexecutor.StreamChunk {
+	t.Helper()
+	ack := func(name string) func(error) {
+		return func(err error) {
+			if err != nil {
+				t.Errorf("%s acknowledgement error = %v", name, err)
+			}
+			*events = append(*events, name+"_ack")
+		}
+	}
+	data := make(chan coreexecutor.StreamChunk, 2)
+	data <- coreexecutor.StreamChunk{Payload: []byte(payload), Acknowledge: ack(event)}
+	data <- coreexecutor.StreamChunk{Terminal: true, Acknowledge: ack("terminal")}
+	close(data)
+	return data
+}
+
 func TestForwardGeminiStreamAcknowledgesFinalWrites(t *testing.T) {
 	events := make([]string, 0, 7)
 	context := newGeminiDeliveryContext(&events)
-	data := make(chan coreexecutor.StreamChunk, 2)
-	data <- coreexecutor.StreamChunk{
-		Payload: []byte(`{"candidates":[]}`),
-		Acknowledge: func(err error) {
-			if err != nil {
-				t.Errorf("payload acknowledgement error = %v", err)
-			}
-			events = append(events, "payload_ack")
-		},
-	}
-	data <- coreexecutor.StreamChunk{
-		Terminal: true,
-		Acknowledge: func(err error) {
-			if err != nil {
-				t.Errorf("terminal acknowledgement error = %v", err)
-			}
-			events = append(events, "terminal_ack")
-		},
-	}
-	close(data)
+	data := geminiDeliveryChunks(t, &events, `{"candidates":[]}`, "payload")
 	var canceledWith error
 	handler := NewAPIHandler(handlers.NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, nil))
 
@@ -77,26 +75,7 @@ func TestForwardGeminiStreamAcknowledgesFinalWrites(t *testing.T) {
 func TestForwardGeminiCLIStreamAcknowledgesSuppressedDoneChunk(t *testing.T) {
 	events := make([]string, 0, 4)
 	context := newGeminiDeliveryContext(&events)
-	data := make(chan coreexecutor.StreamChunk, 2)
-	data <- coreexecutor.StreamChunk{
-		Payload: []byte("[DONE]"),
-		Acknowledge: func(err error) {
-			if err != nil {
-				t.Errorf("done acknowledgement error = %v", err)
-			}
-			events = append(events, "done_ack")
-		},
-	}
-	data <- coreexecutor.StreamChunk{
-		Terminal: true,
-		Acknowledge: func(err error) {
-			if err != nil {
-				t.Errorf("terminal acknowledgement error = %v", err)
-			}
-			events = append(events, "terminal_ack")
-		},
-	}
-	close(data)
+	data := geminiDeliveryChunks(t, &events, "[DONE]", "done")
 	var canceledWith error
 	handler := NewCLIAPIHandler(handlers.NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, nil))
 

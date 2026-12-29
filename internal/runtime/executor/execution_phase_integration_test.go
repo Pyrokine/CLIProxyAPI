@@ -94,26 +94,24 @@ func newWebsocketReadPhaseServer(t *testing.T, messageType int, payload []byte) 
 
 func streamTerminalError(t *testing.T, stream *cliproxyexecutor.StreamResult) error {
 	t.Helper()
+	result := make(chan error, 1)
+	go func() {
+		var lastErr error
+		for chunk := range stream.Chunks {
+			if chunk.Acknowledge != nil {
+				chunk.Acknowledge(nil)
+			}
+			if chunk.Err != nil {
+				lastErr = chunk.Err
+			}
+		}
+		result <- lastErr
+	}()
 	var terminalErr error
 	select {
 	case <-time.After(5 * time.Second):
 		t.Fatal("timed out waiting for stream termination")
-	case terminalErr = <-func() <-chan error {
-		result := make(chan error, 1)
-		go func() {
-			defer close(result)
-			for chunk := range stream.Chunks {
-				if chunk.Acknowledge != nil {
-					chunk.Acknowledge(nil)
-				}
-				if chunk.Err != nil {
-					terminalErr = chunk.Err
-				}
-			}
-			result <- terminalErr
-		}()
-		return result
-	}():
+	case terminalErr = <-result:
 	}
 	if terminalErr == nil {
 		t.Fatal("stream terminated without an error")

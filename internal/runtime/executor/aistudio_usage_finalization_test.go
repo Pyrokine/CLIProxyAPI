@@ -78,28 +78,7 @@ func TestAIStudioPrepareRequestUsesExplicitDynamicHeaderSource(t *testing.T) {
 
 func TestAIStudioStreamCancellationWinsOverBufferedUsage(t *testing.T) {
 	const authID = "aistudio-cancel-auth"
-	connected := make(chan struct{})
-	manager := wsrelay.NewManager(
-		wsrelay.Options{
-			ProviderFactory: func(*http.Request) (string, error) {
-				return authID, nil
-			},
-			OnConnected: func(string) { close(connected) },
-		},
-	)
-	server := httptest.NewServer(manager.Handler())
-	t.Cleanup(server.Close)
-	t.Cleanup(func() { _ = manager.Stop(context.Background()) })
-
-	websocketURL := "ws" + strings.TrimPrefix(server.URL, "http") + manager.Path()
-	client, response, errDial := websocket.DefaultDialer.Dial(websocketURL, nil)
-	if response != nil && response.Body != nil {
-		t.Cleanup(func() { _ = response.Body.Close() })
-	}
-	if errDial != nil {
-		t.Fatal(errDial)
-	}
-	t.Cleanup(func() { _ = client.Close() })
+	manager, client, connected := newAIStudioTestRelay(t, authID)
 	select {
 	case <-connected:
 	case <-time.After(time.Second):
@@ -200,28 +179,7 @@ func TestAIStudioStreamCancellationWinsOverBufferedUsage(t *testing.T) {
 
 func TestAIStudioHTTPResponseCancellationWinsOverBufferedUsage(t *testing.T) {
 	const authID = "aistudio-http-cancel-auth"
-	connected := make(chan struct{})
-	manager := wsrelay.NewManager(
-		wsrelay.Options{
-			ProviderFactory: func(*http.Request) (string, error) {
-				return authID, nil
-			},
-			OnConnected: func(string) { close(connected) },
-		},
-	)
-	server := httptest.NewServer(manager.Handler())
-	t.Cleanup(server.Close)
-	t.Cleanup(func() { _ = manager.Stop(context.Background()) })
-
-	websocketURL := "ws" + strings.TrimPrefix(server.URL, "http") + manager.Path()
-	client, response, errDial := websocket.DefaultDialer.Dial(websocketURL, nil)
-	if response != nil && response.Body != nil {
-		t.Cleanup(func() { _ = response.Body.Close() })
-	}
-	if errDial != nil {
-		t.Fatal(errDial)
-	}
-	t.Cleanup(func() { _ = client.Close() })
+	manager, client, connected := newAIStudioTestRelay(t, authID)
 	select {
 	case <-connected:
 	case <-time.After(time.Second):
@@ -300,28 +258,7 @@ func TestAIStudioHTTPResponseCancellationWinsOverBufferedUsage(t *testing.T) {
 
 func TestAIStudioStreamPublishesSuccessfulZeroUsageOnce(t *testing.T) {
 	const authID = "aistudio-zero-usage-auth"
-	connected := make(chan struct{})
-	manager := wsrelay.NewManager(
-		wsrelay.Options{
-			ProviderFactory: func(*http.Request) (string, error) {
-				return authID, nil
-			},
-			OnConnected: func(string) { close(connected) },
-		},
-	)
-	server := httptest.NewServer(manager.Handler())
-	t.Cleanup(server.Close)
-	t.Cleanup(func() { _ = manager.Stop(context.Background()) })
-
-	websocketURL := "ws" + strings.TrimPrefix(server.URL, "http") + manager.Path()
-	client, response, errDial := websocket.DefaultDialer.Dial(websocketURL, nil)
-	if response != nil && response.Body != nil {
-		t.Cleanup(func() { _ = response.Body.Close() })
-	}
-	if errDial != nil {
-		t.Fatal(errDial)
-	}
-	t.Cleanup(func() { _ = client.Close() })
+	manager, client, connected := newAIStudioTestRelay(t, authID)
 	select {
 	case <-connected:
 	case <-time.After(time.Second):
@@ -585,28 +522,7 @@ func TestAIStudioFailedResponsesPublishFailure(t *testing.T) {
 			t.Run(
 				name, func(t *testing.T) {
 					authID := "synthetic-" + t.Name()
-					connected := make(chan struct{})
-					relay := wsrelay.NewManager(
-						wsrelay.Options{
-							ProviderFactory: func(*http.Request) (string, error) { return authID, nil },
-							OnConnected:     func(string) { close(connected) },
-						},
-					)
-					server := httptest.NewServer(relay.Handler())
-					t.Cleanup(server.Close)
-					t.Cleanup(func() { _ = relay.Stop(context.Background()) })
-					conn, response, errDial := websocket.DefaultDialer.Dial(
-						"ws"+strings.TrimPrefix(
-							server.URL, "http",
-						)+relay.Path(), nil,
-					)
-					if response != nil && response.Body != nil {
-						t.Cleanup(func() { _ = response.Body.Close() })
-					}
-					if errDial != nil {
-						t.Fatal(errDial)
-					}
-					t.Cleanup(func() { _ = conn.Close() })
+					relay, conn, connected := newAIStudioTestRelay(t, authID)
 					select {
 					case <-connected:
 					case <-time.After(time.Second):

@@ -1092,41 +1092,7 @@ func TestXAIWebsocketsExecuteStreamAcceptsIncompleteWithoutReplacingReplay(t *te
 }
 
 func TestConfigureXAIWebsocketConnPongDoesNotWaitForPayloadWrite(t *testing.T) {
-	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
-	serverConn := make(chan *websocket.Conn, 1)
-	pongReceived := make(chan string, 1)
-	server := httptest.NewServer(
-		http.HandlerFunc(
-			func(w http.ResponseWriter, r *http.Request) {
-				conn, err := upgrader.Upgrade(w, r, nil)
-				if err != nil {
-					t.Errorf("upgrade websocket: %v", err)
-					return
-				}
-				conn.SetPongHandler(
-					func(appData string) error {
-						pongReceived <- appData
-						return nil
-					},
-				)
-				serverConn <- conn
-				for {
-					if _, _, errRead := conn.ReadMessage(); errRead != nil {
-						return
-					}
-				}
-			},
-		),
-	)
-	defer server.Close()
-
-	clientConn, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(server.URL, "http"), nil)
-	if err != nil {
-		t.Fatalf("dial websocket: %v", err)
-	}
-	defer func() { _ = clientConn.Close() }()
-	upstreamConn := <-serverConn
-	defer func() { _ = upstreamConn.Close() }()
+	clientConn, upstreamConn, pongReceived := newWebsocketPongPeer(t)
 
 	sess := &codexWebsocketSession{sessionID: "xai-pong-test"}
 	configureXAIWebsocketConn(sess, clientConn)
@@ -1277,7 +1243,8 @@ func TestXAIWebsocketDeliveryCancellation(t *testing.T) {
 				exec.store = &xaiWebsocketSessionStore{sessions: make(map[string]*codexWebsocketSession)}
 				exec.idStore = &xaiWebsocketIDStateStore{sessions: make(map[string]*xaiWebsocketIDState)}
 				sessionID := t.Name()
-				ctx, cancel := context.WithCancel(usage.WithRequestedModelAlias(t.Context(), t.Name()))
+				ctx, finish := xaiOutcomeContext(t)
+				ctx, cancel := context.WithCancel(usage.WithRequestedModelAlias(ctx, t.Name()))
 				observed, releaseObserver := make(chan struct{}), make(chan struct{})
 				release := sync.OnceFunc(func() { close(releaseObserver) })
 				t.Cleanup(
@@ -1287,8 +1254,6 @@ func TestXAIWebsocketDeliveryCancellation(t *testing.T) {
 						exec.CloseExecutionSession(sessionID)
 					},
 				)
-				plugin := &captureUsagePlugin{records: make(chan usage.Record, 2)}
-				registerTestUsagePlugin(t, plugin)
 				auth := &cliproxyauth.Auth{
 					ID: t.Name(), Provider: "xai",
 					Attributes: map[string]string{"api_key": "synthetic-key", "base_url": server.URL},
@@ -1344,23 +1309,17 @@ func TestXAIWebsocketDeliveryCancellation(t *testing.T) {
 				if retained == canceled {
 					t.Errorf("session retained=%t, want %t", retained, !canceled)
 				}
-				select {
-				case record := <-plugin.records:
-					if record.Alias != t.Name() || record.Failed != canceled ||
-						record.Detail.InputTokens != 5 ||
-						record.Detail.OutputTokens != 3 {
-						t.Errorf(
-							"usage failed=%t tokens=%d/%d alias=%q, want failed=%t and 5/3", record.Failed,
-							record.Detail.InputTokens, record.Detail.OutputTokens, record.Alias, canceled,
-						)
-					}
-				case <-time.After(time.Second):
-					t.Error("usage record missing")
+				records := finish()
+				if len(records) != 1 {
+					t.Fatalf("got %d usage records, want exactly one", len(records))
 				}
-				select {
-				case record := <-plugin.records:
-					t.Errorf("duplicate usage record: failed=%t", record.Failed)
-				case <-time.After(20 * time.Millisecond):
+				record := records[0]
+				if record.Alias != t.Name() || record.Failed != canceled ||
+					record.Detail.InputTokens != 5 || record.Detail.OutputTokens != 3 {
+					t.Errorf(
+						"usage failed=%t tokens=%d/%d alias=%q, want failed=%t and 5/3", record.Failed,
+						record.Detail.InputTokens, record.Detail.OutputTokens, record.Alias, canceled,
+					)
 				}
 			},
 		)
@@ -1479,25 +1438,7 @@ func TestXAIWebsocketDeliveryFinalOutcomes(t *testing.T) {
 						if retained == wantFailed {
 							t.Errorf("session retained=%t, want %t", retained, !wantFailed)
 						}
-						records := finish()
-						if len(records) != 1 {
-							t.Fatalf("usage records=%d, want one", len(records))
-						}
-						record := records[0]
-						if record.Failed != wantFailed || record.Completed == wantFailed ||
-							record.Detail.InputTokens != 5 ||
-							record.Detail.OutputTokens != 3 ||
-							record.Detail.TotalTokens != 8 {
-							t.Errorf(
-								"usage failed=%t completed=%t tokens=%d/%d/%d, want failed=%t and 5/3/8",
-								record.Failed,
-								record.Completed,
-								record.Detail.InputTokens,
-								record.Detail.OutputTokens,
-								record.Detail.TotalTokens,
-								wantFailed,
-							)
-						}
+						assertFinalUsage(t, finish(), wantFailed, 5, 3, 8)
 					},
 				)
 			}

@@ -71,32 +71,7 @@ func TestCodexResponsesMainUsagePrecedesImageToolUsage(t *testing.T) {
 								`10,"output_tokens` +
 								`":20,"total_token` +
 								`s":30}}}}`)
-						server := httptest.NewServer(
-							http.HandlerFunc(
-								func(w http.ResponseWriter, r *http.Request) {
-									if transport == "websocket" {
-										peer, err := (&websocket.Upgrader{}).Upgrade(w, r, nil)
-										if err != nil {
-											t.Error(err)
-											return
-										}
-										defer func(closeResource func() error) { _ = closeResource() }(peer.Close)
-										if _, _, err = peer.ReadMessage(); err != nil {
-											t.Error(err)
-											return
-										}
-										if err = peer.WriteMessage(
-											websocket.TextMessage, []byte(completed),
-										); err != nil {
-											t.Error(err)
-										}
-										return
-									}
-									w.Header().Set("Content-Type", "text/event-stream")
-									_, _ = io.WriteString(w, "data: "+completed+"\n\n")
-								},
-							),
-						)
+						server := codexCompletionServer(t, transport, completed)
 						defer server.Close()
 						ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 						defer cancel()

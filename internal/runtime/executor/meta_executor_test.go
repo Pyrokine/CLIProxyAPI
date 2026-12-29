@@ -19,7 +19,6 @@ import (
 	_ "github.com/Pyrokine/CLIProxyAPI/v6/internal/translator"
 	cliproxyauth "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/executor"
-	"github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/usage"
 	sdktranslator "github.com/Pyrokine/CLIProxyAPI/v6/sdk/translator"
 	"github.com/tidwall/gjson"
 )
@@ -255,9 +254,8 @@ func TestMetaExecutorFailedTranslationIsNotRecordedAsSuccess(t *testing.T) {
 		),
 	)
 	defer server.Close()
-	plugin := &captureUsagePlugin{records: make(chan usage.Record, 1)}
-	registerTestUsagePlugin(t, plugin)
-	ctx := sdktranslator.WithPluginHooks(context.Background(), metaEmptyResponseHooks{})
+	ctx, finish := xaiOutcomeContext(t)
+	ctx = sdktranslator.WithPluginHooks(ctx, metaEmptyResponseHooks{})
 	_, err := NewMetaExecutor(&config.Config{}).Execute(
 		ctx,
 		&cliproxyauth.Auth{
@@ -269,16 +267,12 @@ func TestMetaExecutorFailedTranslationIsNotRecordedAsSuccess(t *testing.T) {
 		},
 		cliproxyexecutor.Options{SourceFormat: sdktranslator.FromString("codex")},
 	)
-	if err == nil {
-		t.Fatal("empty response translation reported success")
+	if err == nil || !strings.Contains(err.Error(), "response translation produced no content") {
+		t.Fatalf("expected empty response translation error, got %v", err)
 	}
-	select {
-	case record := <-plugin.records:
-		if !record.Failed || record.Completed {
-			t.Fatalf("failed translation usage = %+v, want failure", record)
-		}
-	case <-time.After(time.Second):
-		t.Fatal("timed out waiting for failed usage record")
+	records := finish()
+	if len(records) != 1 || !records[0].Failed || records[0].Completed || records[0].Detail.TotalTokens != 5 {
+		t.Fatalf("expected one failed translation with 5 tokens, got %+v", records)
 	}
 }
 
@@ -628,21 +622,7 @@ func TestMetaExecutorFinalOutcomesPreserveUsage(t *testing.T) {
 				if (resultErr != nil) != wantFailed && !(tc.mode == "canceled" && ctx.Err() != nil) {
 					t.Errorf("result error=%v, want failure=%t", resultErr, wantFailed)
 				}
-				records := finish()
-				if len(records) != 1 {
-					t.Fatalf("usage records=%d, want one", len(records))
-				}
-				record := records[0]
-				if record.Failed != wantFailed || record.Completed == wantFailed ||
-					record.Detail.InputTokens != 5 ||
-					record.Detail.OutputTokens != 3 ||
-					record.Detail.TotalTokens != 8 {
-					t.Errorf(
-						"usage failed=%t completed=%t tokens=%d/%d/%d, want failed=%t and 5/3/8", record.Failed,
-						record.Completed, record.Detail.InputTokens, record.Detail.OutputTokens,
-						record.Detail.TotalTokens, wantFailed,
-					)
-				}
+				assertFinalUsage(t, finish(), wantFailed, 5, 3, 8)
 			},
 		)
 	}

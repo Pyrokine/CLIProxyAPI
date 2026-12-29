@@ -1014,30 +1014,7 @@ func TestCodexExecuteStreamRejectsDelimiterlessCompletedEvent(t *testing.T) {
 		),
 	)
 	defer server.Close()
-
-	exec := newCodexExecutor(&config.Config{})
-	stream, err := exec.ExecuteStream(
-		context.Background(),
-		&cliproxyauth.Auth{Attributes: map[string]string{"api_key": "test", "base_url": server.URL}},
-		cliproxyexecutor.Request{
-			Model:   "gpt-5.5",
-			Payload: []byte(`{"model":"gpt-5.5","stream":true,"input":"hi"}`),
-		},
-		cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatOpenAIResponse},
-	)
-	if err != nil {
-		t.Fatalf("ExecuteStream error: %v", err)
-	}
-
-	var streamErr error
-	var payload []byte
-	for chunk := range stream.Chunks {
-		if chunk.Err != nil {
-			streamErr = chunk.Err
-			continue
-		}
-		payload = append(payload, chunk.Payload...)
-	}
+	payload, streamErr := readCodexTestStream(t, server)
 	if streamErr == nil {
 		t.Fatal("stream error = nil, want delimiterless SSE error")
 	}
@@ -1138,30 +1115,7 @@ func TestCodexExecuteStreamIgnoresTransportErrorAfterCompleted(t *testing.T) {
 		),
 	)
 	defer server.Close()
-
-	exec := newCodexExecutor(&config.Config{})
-	stream, err := exec.ExecuteStream(
-		context.Background(),
-		&cliproxyauth.Auth{Attributes: map[string]string{"api_key": "test", "base_url": server.URL}},
-		cliproxyexecutor.Request{
-			Model:   "gpt-5.5",
-			Payload: []byte(`{"model":"gpt-5.5","stream":true,"input":"hi"}`),
-		},
-		cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatOpenAIResponse},
-	)
-	if err != nil {
-		t.Fatalf("ExecuteStream error: %v", err)
-	}
-
-	var streamErr error
-	var payload []byte
-	for chunk := range stream.Chunks {
-		if chunk.Err != nil {
-			streamErr = chunk.Err
-			continue
-		}
-		payload = append(payload, chunk.Payload...)
-	}
+	payload, streamErr := readCodexTestStream(t, server)
 	if streamErr != nil {
 		t.Fatalf("stream error = %v, want terminal completion to win", streamErr)
 	}
@@ -1342,4 +1296,32 @@ func TestCodexExecuteStreamRecoversWhenCompletedEventIsMissing(t *testing.T) {
 	if !bytes.Contains(joined, []byte("event: message_stop")) {
 		t.Fatalf("stream payload missing message_stop: %s", string(joined))
 	}
+}
+
+func readCodexTestStream(t *testing.T, server *httptest.Server) ([]byte, error) {
+	t.Helper()
+	exec := newCodexExecutor(&config.Config{})
+	stream, err := exec.ExecuteStream(
+		context.Background(),
+		&cliproxyauth.Auth{Attributes: map[string]string{"api_key": "test", "base_url": server.URL}},
+		cliproxyexecutor.Request{
+			Model:   "gpt-5.5",
+			Payload: []byte(`{"model":"gpt-5.5","stream":true,"input":"hi"}`),
+		},
+		cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatOpenAIResponse},
+	)
+	if err != nil {
+		t.Fatalf("ExecuteStream error: %v", err)
+	}
+
+	var streamErr error
+	var payload []byte
+	for chunk := range stream.Chunks {
+		if chunk.Err != nil {
+			streamErr = chunk.Err
+			continue
+		}
+		payload = append(payload, chunk.Payload...)
+	}
+	return payload, streamErr
 }

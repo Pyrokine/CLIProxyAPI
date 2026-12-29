@@ -253,6 +253,21 @@ func newModelExecutionHandler(
 	return NewBaseAPIHandlers(cfg, manager)
 }
 
+func checkModelExecutionFormats(
+	t *testing.T, opts coreexecutor.Options, model string, source, response sdktranslator.Format,
+) {
+	t.Helper()
+	if opts.SourceFormat != source {
+		t.Fatalf("SourceFormat = %q, want %q", opts.SourceFormat, source)
+	}
+	if opts.ResponseFormat != response {
+		t.Fatalf("ResponseFormat = %q, want %q", opts.ResponseFormat, response)
+	}
+	if got := opts.Metadata[coreexecutor.RequestedModelMetadataKey]; got != model {
+		t.Fatalf("requested model metadata = %#v, want %q", got, model)
+	}
+}
+
 func TestOriginalExecuteModelCarriesEntryAndExitProtocols(t *testing.T) {
 	model := "model-execution-nonstream-model"
 	requestBody := []byte(fmt.Sprintf(`{"model":%q}`, model))
@@ -306,19 +321,7 @@ func TestOriginalExecuteModelCarriesEntryAndExitProtocols(t *testing.T) {
 	if gotOpts.Stream {
 		t.Fatal("executor stream option = true, want false")
 	}
-	if gotOpts.SourceFormat != sdktranslator.FormatOpenAI {
-		t.Fatalf("SourceFormat = %q, want %q", gotOpts.SourceFormat, sdktranslator.FormatOpenAI)
-	}
-	if gotOpts.ResponseFormat != sdktranslator.FormatClaude {
-		t.Fatalf("ResponseFormat = %q, want %q", gotOpts.ResponseFormat, sdktranslator.FormatClaude)
-	}
-	if gotOpts.Metadata[coreexecutor.RequestedModelMetadataKey] != model {
-		t.Fatalf(
-			"requested model metadata = %#v, want %q",
-			gotOpts.Metadata[coreexecutor.RequestedModelMetadataKey],
-			model,
-		)
-	}
+	checkModelExecutionFormats(t, gotOpts, model, sdktranslator.FormatOpenAI, sdktranslator.FormatClaude)
 	if gotOpts.Metadata[modelExecutionMetadataSourceKey] != modelExecutionInternalSource {
 		t.Fatalf(
 			"source metadata = %#v, want %q", gotOpts.Metadata[modelExecutionMetadataSourceKey],
@@ -431,19 +434,7 @@ func TestOriginalExecuteModelStream(t *testing.T) {
 	if !gotOpts.Stream {
 		t.Fatal("executor stream option = false, want true")
 	}
-	if gotOpts.SourceFormat != sdktranslator.FormatOpenAI {
-		t.Fatalf("SourceFormat = %q, want %q", gotOpts.SourceFormat, sdktranslator.FormatOpenAI)
-	}
-	if gotOpts.ResponseFormat != sdktranslator.FormatClaude {
-		t.Fatalf("ResponseFormat = %q, want %q", gotOpts.ResponseFormat, sdktranslator.FormatClaude)
-	}
-	if gotOpts.Metadata[coreexecutor.RequestedModelMetadataKey] != model {
-		t.Fatalf(
-			"requested model metadata = %#v, want %q",
-			gotOpts.Metadata[coreexecutor.RequestedModelMetadataKey],
-			model,
-		)
-	}
+	checkModelExecutionFormats(t, gotOpts, model, sdktranslator.FormatOpenAI, sdktranslator.FormatClaude)
 	if gotOpts.Metadata[modelExecutionMetadataSourceKey] != modelExecutionInternalSource {
 		t.Fatalf(
 			"source metadata = %#v, want %q", gotOpts.Metadata[modelExecutionMetadataSourceKey],
@@ -686,19 +677,7 @@ func TestOriginalExecuteProtocolWithAuthManagerUsesForcedProvider(t *testing.T) 
 	if gotReq.Model != model {
 		t.Fatalf("executor model = %q, want %q", gotReq.Model, model)
 	}
-	if gotOpts.SourceFormat != sdktranslator.FormatInteractions {
-		t.Fatalf("SourceFormat = %q, want %q", gotOpts.SourceFormat, sdktranslator.FormatInteractions)
-	}
-	if gotOpts.ResponseFormat != sdktranslator.FormatInteractions {
-		t.Fatalf("ResponseFormat = %q, want %q", gotOpts.ResponseFormat, sdktranslator.FormatInteractions)
-	}
-	if gotOpts.Metadata[coreexecutor.RequestedModelMetadataKey] != model {
-		t.Fatalf(
-			"requested model metadata = %#v, want %q",
-			gotOpts.Metadata[coreexecutor.RequestedModelMetadataKey],
-			model,
-		)
-	}
+	checkModelExecutionFormats(t, gotOpts, model, sdktranslator.FormatInteractions, sdktranslator.FormatInteractions)
 }
 
 func TestOriginalExecuteModelStreamKeepsInteractionsProviderForOpenAIEntry(t *testing.T) {
@@ -749,6 +728,48 @@ func TestOriginalExecuteModelStreamKeepsInteractionsProviderForOpenAIEntry(t *te
 	}
 }
 
+func newAgentExecutionHandler(
+	t *testing.T, executor *modelExecutionCaptureExecutor, name, selectionModel, agentModel string,
+) *BaseAPIHandler {
+	t.Helper()
+	manager := coreauth.NewManager(nil, nil, nil)
+	manager.RegisterExecutor(executor)
+	auth := &coreauth.Auth{
+		ID:       "model-execution-" + name,
+		Provider: "gemini-interactions",
+		Status:   coreauth.StatusActive,
+		Metadata: map[string]any{"email": name + "@example.com"},
+	}
+	models := registry.GetGlobalRegistry()
+	models.RegisterClient(auth.ID, auth.Provider, []*registry.ModelInfo{{ID: selectionModel}, {ID: agentModel}})
+	t.Cleanup(func() { models.UnregisterClient(auth.ID) })
+	if _, errRegister := manager.Register(context.Background(), auth); errRegister != nil {
+		t.Fatalf("manager.Register(): %v", errRegister)
+	}
+	manager.RefreshSchedulerEntry(auth.ID)
+	return NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, manager)
+}
+
+func checkAgentExecutionRequest(
+	t *testing.T, executor *modelExecutionCaptureExecutor, selectionModel, agentModel string, requestBody []byte,
+) {
+	t.Helper()
+	gotReq, gotOpts := executor.captured()
+	if gotReq.Model != agentModel {
+		t.Fatalf("executor model = %q, want %q", gotReq.Model, agentModel)
+	}
+	if string(gotReq.Payload) != string(requestBody) {
+		t.Fatalf("executor payload = %q, want %q", gotReq.Payload, requestBody)
+	}
+	if gotOpts.Metadata[coreexecutor.AuthSelectionModelMetadataKey] != selectionModel {
+		t.Fatalf(
+			"auth selection metadata = %#v, want %q",
+			gotOpts.Metadata[coreexecutor.AuthSelectionModelMetadataKey],
+			selectionModel,
+		)
+	}
+}
+
 func TestOriginalExecuteProtocolWithAuthManagerAgentUsesSelectionModelForAuth(t *testing.T) {
 	selectionModel := "gemini-2.5-flash"
 	agentModel := "agents/test-agent"
@@ -764,27 +785,7 @@ func TestOriginalExecuteProtocolWithAuthManagerAgentUsesSelectionModelForAuth(t 
 			return coreexecutor.Response{Payload: []byte(`{"id":"interaction_1"}`)}, nil
 		},
 	}
-	manager := coreauth.NewManager(nil, nil, nil)
-	manager.RegisterExecutor(executor)
-	auth := &coreauth.Auth{
-		ID:       "model-execution-agent-selection",
-		Provider: "gemini-interactions",
-		Status:   coreauth.StatusActive,
-		Metadata: map[string]any{"email": "agent-selection@example.com"},
-	}
-	registry.GetGlobalRegistry().RegisterClient(
-		auth.ID, auth.Provider, []*registry.ModelInfo{{ID: selectionModel}, {ID: agentModel}},
-	)
-	t.Cleanup(
-		func() {
-			registry.GetGlobalRegistry().UnregisterClient(auth.ID)
-		},
-	)
-	if _, errRegister := manager.Register(context.Background(), auth); errRegister != nil {
-		t.Fatalf("manager.Register(): %v", errRegister)
-	}
-	manager.RefreshSchedulerEntry(auth.ID)
-	handler := NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, manager)
+	handler := newAgentExecutionHandler(t, executor, "agent-selection", selectionModel, agentModel)
 
 	resp, errMsg := handler.ExecuteProtocolWithAuthManager(
 		context.Background(), ProtocolExecutionRequest{
@@ -802,20 +803,7 @@ func TestOriginalExecuteProtocolWithAuthManagerAgentUsesSelectionModelForAuth(t 
 	if string(resp.Body) != `{"id":"interaction_1"}` {
 		t.Fatalf("body = %q, want native interactions response", resp.Body)
 	}
-	gotReq, gotOpts := executor.captured()
-	if gotReq.Model != agentModel {
-		t.Fatalf("executor model = %q, want %q", gotReq.Model, agentModel)
-	}
-	if string(gotReq.Payload) != string(requestBody) {
-		t.Fatalf("executor payload = %q, want %q", gotReq.Payload, requestBody)
-	}
-	if gotOpts.Metadata[coreexecutor.AuthSelectionModelMetadataKey] != selectionModel {
-		t.Fatalf(
-			"auth selection metadata = %#v, want %q",
-			gotOpts.Metadata[coreexecutor.AuthSelectionModelMetadataKey],
-			selectionModel,
-		)
-	}
+	checkAgentExecutionRequest(t, executor, selectionModel, agentModel, requestBody)
 }
 
 func TestOriginalExecuteProtocolStreamWithAuthManagerAgentUsesSelectionModelForAuth(t *testing.T) {
@@ -836,27 +824,7 @@ func TestOriginalExecuteProtocolStreamWithAuthManagerAgentUsesSelectionModelForA
 			return &coreexecutor.StreamResult{Chunks: chunks}, nil
 		},
 	}
-	manager := coreauth.NewManager(nil, nil, nil)
-	manager.RegisterExecutor(executor)
-	auth := &coreauth.Auth{
-		ID:       "model-execution-agent-stream-selection",
-		Provider: "gemini-interactions",
-		Status:   coreauth.StatusActive,
-		Metadata: map[string]any{"email": "agent-stream-selection@example.com"},
-	}
-	registry.GetGlobalRegistry().RegisterClient(
-		auth.ID, auth.Provider, []*registry.ModelInfo{{ID: selectionModel}, {ID: agentModel}},
-	)
-	t.Cleanup(
-		func() {
-			registry.GetGlobalRegistry().UnregisterClient(auth.ID)
-		},
-	)
-	if _, errRegister := manager.Register(context.Background(), auth); errRegister != nil {
-		t.Fatalf("manager.Register(): %v", errRegister)
-	}
-	manager.RefreshSchedulerEntry(auth.ID)
-	handler := NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, manager)
+	handler := newAgentExecutionHandler(t, executor, "agent-stream-selection", selectionModel, agentModel)
 
 	stream, errMsg := handler.ExecuteProtocolStreamWithAuthManager(
 		context.Background(), ProtocolExecutionRequest{
@@ -882,20 +850,7 @@ func TestOriginalExecuteProtocolStreamWithAuthManagerAgentUsesSelectionModelForA
 	if string(chunk.Payload) != `{"id":"interaction_1"}` {
 		t.Fatalf("stream chunk payload = %q, want native interactions response", chunk.Payload)
 	}
-	gotReq, gotOpts := executor.captured()
-	if gotReq.Model != agentModel {
-		t.Fatalf("executor model = %q, want %q", gotReq.Model, agentModel)
-	}
-	if string(gotReq.Payload) != string(requestBody) {
-		t.Fatalf("executor payload = %q, want %q", gotReq.Payload, requestBody)
-	}
-	if gotOpts.Metadata[coreexecutor.AuthSelectionModelMetadataKey] != selectionModel {
-		t.Fatalf(
-			"auth selection metadata = %#v, want %q",
-			gotOpts.Metadata[coreexecutor.AuthSelectionModelMetadataKey],
-			selectionModel,
-		)
-	}
+	checkAgentExecutionRequest(t, executor, selectionModel, agentModel, requestBody)
 }
 
 func TestOriginalExecuteModelPropagatesForcedProviderAndAuthID(t *testing.T) {

@@ -1104,23 +1104,7 @@ func TestXAIHTTPTranslationFailureRecordsOutcome(t *testing.T) {
 				} else if err != nil || !bytes.Equal(response.Payload, tc.output) {
 					t.Errorf("successful translation changed: error=%v payload=%s", err, response.Payload)
 				}
-				if calls != 1 {
-					t.Errorf("calls=%d, want 1", calls)
-				}
-				records := finish()
-				if len(records) != 1 {
-					t.Fatalf("usage records=%d, want 1", len(records))
-				}
-				record := records[0]
-				if record.Failed != tc.failed || record.Completed == tc.failed ||
-					record.Detail.InputTokens != 7 ||
-					record.Detail.OutputTokens != 3 ||
-					record.Detail.TotalTokens != 10 {
-					t.Errorf("usage contradicts final outcome: %+v", record)
-				}
-				if tc.failed && record.Fail.Body == "" {
-					t.Errorf("failure reason missing: %+v", record)
-				}
+				assertTranslationUsage(t, calls, finish(), tc.failed)
 			},
 		)
 	}
@@ -1214,23 +1198,7 @@ func TestXAIHTTPStreamTranslationFailureRecordsOutcome(t *testing.T) {
 				} else if streamErr != nil || !bytes.Equal(payload, tc.output) {
 					t.Errorf("successful translation changed: error=%v payload=%s", streamErr, payload)
 				}
-				if calls != 1 {
-					t.Errorf("calls=%d, want 1", calls)
-				}
-				records := finish()
-				if len(records) != 1 {
-					t.Fatalf("usage records=%d, want 1", len(records))
-				}
-				record := records[0]
-				if record.Failed != tc.failed || record.Completed == tc.failed ||
-					record.Detail.InputTokens != 7 ||
-					record.Detail.OutputTokens != 3 ||
-					record.Detail.TotalTokens != 10 {
-					t.Errorf("usage contradicts final outcome: %+v", record)
-				}
-				if tc.failed && record.Fail.Body == "" {
-					t.Errorf("failure reason missing: %+v", record)
-				}
+				assertTranslationUsage(t, calls, finish(), tc.failed)
 			},
 		)
 	}
@@ -1360,5 +1328,29 @@ func TestXAICompactPayloadOverridesFollowCleanupAcrossEntrypoints(t *testing.T) 
 				},
 			)
 		}
+	}
+}
+
+func assertFinalUsage(t *testing.T, records []usage.Record, failed bool, input, output, total int64) usage.Record {
+	t.Helper()
+	if len(records) != 1 {
+		t.Fatalf("usage records=%d, want 1", len(records))
+	}
+	record := records[0]
+	if record.Failed != failed || record.Completed == failed || record.Detail.InputTokens != input ||
+		record.Detail.OutputTokens != output || record.Detail.TotalTokens != total {
+		t.Errorf("usage = %+v, want failed=%t, tokens=%d/%d/%d", record, failed, input, output, total)
+	}
+	return record
+}
+
+func assertTranslationUsage(t *testing.T, calls int, records []usage.Record, failed bool) {
+	t.Helper()
+	if calls != 1 {
+		t.Errorf("calls=%d, want 1", calls)
+	}
+	record := assertFinalUsage(t, records, failed, 7, 3, 10)
+	if failed && record.Fail.Body == "" {
+		t.Errorf("failure reason missing: %+v", record)
 	}
 }

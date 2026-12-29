@@ -169,20 +169,9 @@ func TestAuditCodexFinalModelHeadersReachEveryTransport(t *testing.T) {
 										`{"model":"gpt-5.4","input":"synthetic","service_tier":"default"}`,
 									),
 								}
-								var err error
-								if strings.HasSuffix(transport, "stream") {
-									var stream *core.StreamResult
-									stream, err = execute.ExecuteStream(ctx, credential, request, opts)
-									if err == nil {
-										for chunk := range stream.Chunks {
-											if chunk.Err != nil {
-												err = chunk.Err
-											}
-										}
-									}
-								} else {
-									_, err = execute.Execute(ctx, credential, request, opts)
-								}
+								err := drainExecutorRequest(
+									ctx, execute, credential, request, opts, strings.HasSuffix(transport, "stream"),
+								)
 								if err != nil {
 									t.Fatal(err)
 								}
@@ -310,23 +299,7 @@ func TestAuditCodexPersistentHandshakeTracksFinalModelHeaders(t *testing.T) {
 					request := core.Request{
 						Model: "gpt-5.4", Payload: []byte(`{"model":"gpt-5.4","input":"synthetic"}`),
 					}
-					var err error
-					if streaming {
-						var stream *core.StreamResult
-						stream, err = execute.ExecuteStream(ctx, credential, request, opts)
-						if err == nil {
-							for chunk := range stream.Chunks {
-								if chunk.Acknowledge != nil {
-									chunk.Acknowledge(nil)
-								}
-								if chunk.Err != nil {
-									err = chunk.Err
-								}
-							}
-						}
-					} else {
-						_, err = execute.Execute(ctx, credential, request, opts)
-					}
+					err := deliverExecutorRequest(ctx, execute, credential, request, opts, streaming)
 					if err != nil {
 						t.Fatal(err)
 					}

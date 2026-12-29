@@ -1697,16 +1697,7 @@ func TestCodexWebsocketsExecuteTerminalOutputRespectsNativeMode(t *testing.T) {
 				if err != nil {
 					t.Fatalf("Execute() error = %v", err)
 				}
-				output := gjson.GetBytes(resp.Payload, "output")
-				if tt.native {
-					if output.Exists() {
-						t.Fatalf("native terminal output was hydrated: %s", resp.Payload)
-					}
-					return
-				}
-				if !output.IsArray() || len(output.Array()) != 1 || output.Get("0.id").String() != "msg-1" {
-					t.Fatalf("compatibility terminal output was not hydrated: %s", resp.Payload)
-				}
+				assertCodexTerminalOutput(t, resp.Payload, tt.native)
 			},
 		)
 	}
@@ -1792,18 +1783,14 @@ func TestCodexWebsocketsExecuteStreamTerminalDeliveryFailureReportsFailedUsage(t
 	server := httptest.NewServer(
 		http.HandlerFunc(
 			func(w http.ResponseWriter, r *http.Request) {
-				upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
-				conn, err := upgrader.Upgrade(w, r, nil)
-				if err != nil {
-					t.Errorf("Upgrade error: %v", err)
+				conn := readWebsocketCreate(t, w, r, websocket.Upgrader{
+					CheckOrigin: func(*http.Request) bool { return true },
+				})
+				if conn == nil {
 					return
 				}
 				defer func() { _ = conn.Close() }()
-				if _, _, err = conn.ReadMessage(); err != nil {
-					t.Errorf("ReadMessage error: %v", err)
-					return
-				}
-				err = conn.WriteMessage(
+				err := conn.WriteMessage(
 					websocket.TextMessage,
 					[]byte((`{"type":"response.done","response":{"id":"resp-cancel","status":"completed","` +
 						`usage":{"input_tokens":1,"output_tokens":2,"total_tokens":3}}}`)),
@@ -1864,18 +1851,14 @@ func TestCodexWebsocketsExecuteStreamRejectsMalformedEvent(t *testing.T) {
 	server := httptest.NewServer(
 		http.HandlerFunc(
 			func(w http.ResponseWriter, r *http.Request) {
-				upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
-				conn, err := upgrader.Upgrade(w, r, nil)
-				if err != nil {
-					t.Errorf("Upgrade error: %v", err)
+				conn := readWebsocketCreate(t, w, r, websocket.Upgrader{
+					CheckOrigin: func(*http.Request) bool { return true },
+				})
+				if conn == nil {
 					return
 				}
 				defer func() { _ = conn.Close() }()
-				if _, _, err = conn.ReadMessage(); err != nil {
-					t.Errorf("ReadMessage error: %v", err)
-					return
-				}
-				if err = conn.WriteMessage(websocket.TextMessage, []byte(`{"type":`)); err != nil {
+				if err := conn.WriteMessage(websocket.TextMessage, []byte(`{"type":`)); err != nil {
 					t.Errorf("WriteMessage error: %v", err)
 				}
 			},

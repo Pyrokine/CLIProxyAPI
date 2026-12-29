@@ -360,20 +360,18 @@ func receiveInitialModelExecutionChunk(
 	dataChan <-chan []byte,
 	errChan <-chan *ErrorMessage,
 ) ([]ModelExecutionChunk, <-chan []byte, <-chan *ErrorMessage, *ErrorMessage) {
-	var done <-chan struct{}
-	if ctx != nil {
-		if err := ctx.Err(); err != nil {
-			return nil, dataChan, errChan, executionErrorMessage(err)
-		}
-		done = ctx.Done()
+	if ctx == nil {
+		ctx = context.Background()
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, dataChan, errChan, executionErrorMessage(err)
+	}
+	done := ctx.Done()
 	for dataChan != nil || errChan != nil {
 		select {
 		case payload, ok := <-dataChan:
-			if ctx != nil {
-				if err := ctx.Err(); err != nil {
-					return nil, dataChan, errChan, executionErrorMessage(err)
-				}
+			if err := ctx.Err(); err != nil {
+				return nil, dataChan, errChan, executionErrorMessage(err)
 			}
 			if !ok {
 				dataChan = nil
@@ -381,10 +379,8 @@ func receiveInitialModelExecutionChunk(
 			}
 			return []ModelExecutionChunk{{Payload: cloneBytes(payload)}}, dataChan, errChan, nil
 		case errMsg, ok := <-errChan:
-			if ctx != nil {
-				if err := ctx.Err(); err != nil {
-					return nil, dataChan, errChan, executionErrorMessage(err)
-				}
+			if err := ctx.Err(); err != nil {
+				return nil, dataChan, errChan, executionErrorMessage(err)
 			}
 			if !ok {
 				errChan = nil
@@ -397,10 +393,8 @@ func receiveInitialModelExecutionChunk(
 			return nil, dataChan, errChan, executionErrorMessage(ctx.Err())
 		}
 	}
-	if ctx != nil {
-		if err := ctx.Err(); err != nil {
-			return nil, dataChan, errChan, executionErrorMessage(err)
-		}
+	if err := ctx.Err(); err != nil {
+		return nil, dataChan, errChan, executionErrorMessage(err)
 	}
 	return nil, dataChan, errChan, nil
 }
@@ -411,13 +405,13 @@ func wrapModelExecutionChunks(
 	errChan <-chan *ErrorMessage,
 	pending []ModelExecutionChunk,
 ) <-chan ModelExecutionChunk {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	chunks := make(chan ModelExecutionChunk)
 	go func() {
 		defer close(chunks)
-		var done <-chan struct{}
-		if ctx != nil {
-			done = ctx.Done()
-		}
+		done := ctx.Done()
 		for _, chunk := range pending {
 			if !sendModelExecutionChunk(ctx, chunks, chunk) {
 				return
@@ -468,10 +462,6 @@ func modelExecutionStreamErrorFromMessage(errMsg *ErrorMessage) *ModelExecutionS
 }
 
 func sendModelExecutionChunk(ctx context.Context, chunks chan<- ModelExecutionChunk, chunk ModelExecutionChunk) bool {
-	if ctx == nil {
-		chunks <- chunk
-		return true
-	}
 	select {
 	case <-ctx.Done():
 		return false
