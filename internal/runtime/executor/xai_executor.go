@@ -3063,14 +3063,13 @@ func resolveXAILocalRefs(root, value any, active map[string]bool) (any, bool, er
 				siblings[key] = resolvedChild
 			}
 			delete(active, ref)
-			resolvedMap, isObject := resolvedTarget.(map[string]any)
 			var merged map[string]any
-			if isObject {
+			if resolvedMap, isObject := resolvedTarget.(map[string]any); isObject {
 				merged = make(map[string]any, len(resolvedMap)+len(typed))
 				maps.Copy(merged, resolvedMap)
 			}
 			if len(siblings) > 0 {
-				if !isObject {
+				if merged == nil {
 					merged = map[string]any{"allOf": []any{resolvedTarget, siblings}}
 				} else {
 					allOf, exists := merged["allOf"]

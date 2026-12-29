@@ -872,28 +872,7 @@ func TestClaudeExecutorRestoresOAuthToolNamesAcrossThreadContinuation(t *testing
 			)
 		},
 	)
-	ctx := util.WithRoundTripper(
-		t.Context(), claudeContractTransport(
-			func(req *http.Request) (*http.Response, error) {
-				recorder := httptest.NewRecorder()
-				handler.ServeHTTP(recorder, req)
-				response := recorder.Result()
-				response.Request = req
-				return response, nil
-			},
-		),
-	)
-
-	//goland:noinspection SpellCheckingInspection
-	auth := &cliproxyauth.Auth{
-		ID: t.Name(), Provider: "claude",
-		Attributes: map[string]string{"api_key": "sk-ant-oat01-test"},
-		Metadata: map[string]any{
-			"account_uuid":      "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
-			"claude_device_ids": []string{strings.Repeat("a", 64)},
-		},
-	}
-	manager := newThreadFixtureManager(t, &config.Config{}, auth)
+	ctx, manager := claudeOAuthThreadManager(t, handler)
 	for _, tc := range []struct {
 		name, body string
 	}{
@@ -991,28 +970,7 @@ func TestClaudeExecutorStreamedOAuthToolNamesAcrossThreadContinuation(t *testing
 			}
 		},
 	)
-	ctx := util.WithRoundTripper(
-		t.Context(), claudeContractTransport(
-			func(req *http.Request) (*http.Response, error) {
-				recorder := httptest.NewRecorder()
-				handler.ServeHTTP(recorder, req)
-				response := recorder.Result()
-				response.Request = req
-				return response, nil
-			},
-		),
-	)
-
-	//goland:noinspection SpellCheckingInspection
-	auth := &cliproxyauth.Auth{
-		ID: t.Name(), Provider: "claude",
-		Attributes: map[string]string{"api_key": "sk-ant-oat01-test"},
-		Metadata: map[string]any{
-			"account_uuid":      "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
-			"claude_device_ids": []string{strings.Repeat("a", 64)},
-		},
-	}
-	manager := newThreadFixtureManager(t, &config.Config{}, auth)
+	ctx, manager := claudeOAuthThreadManager(t, handler)
 	run := func(body string) (string, error) {
 		opts := threadFixtureOptions()
 		opts.Stream = true
@@ -1158,4 +1116,30 @@ func TestClaudeExecutorExecuteOpenAINonStreamRestoresOAuthToolNames(t *testing.T
 	if got := gjson.GetBytes(response.Payload, "choices.0.message.tool_calls.0.function.name").String(); got != "bash" {
 		t.Fatalf("response tool name = %q, want bash; payload=%s", got, response.Payload)
 	}
+}
+
+func claudeOAuthThreadManager(t *testing.T, handler http.Handler) (context.Context, *cliproxyauth.Manager) {
+	t.Helper()
+	ctx := util.WithRoundTripper(
+		t.Context(), claudeContractTransport(
+			func(req *http.Request) (*http.Response, error) {
+				recorder := httptest.NewRecorder()
+				handler.ServeHTTP(recorder, req)
+				response := recorder.Result()
+				response.Request = req
+				return response, nil
+			},
+		),
+	)
+
+	//goland:noinspection SpellCheckingInspection
+	auth := &cliproxyauth.Auth{
+		ID: t.Name(), Provider: "claude",
+		Attributes: map[string]string{"api_key": "sk-ant-oat01-test"},
+		Metadata: map[string]any{
+			"account_uuid":      "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+			"claude_device_ids": []string{strings.Repeat("a", 64)},
+		},
+	}
+	return ctx, newThreadFixtureManager(t, &config.Config{}, auth)
 }

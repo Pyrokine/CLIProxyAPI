@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"reflect"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 
@@ -761,24 +762,14 @@ func TestFixCLIToolResponse_MultipleGroupsFIFO(t *testing.T) {
 		t.Fatalf("fixCLIToolResponse failed: %v", err)
 	}
 
-	contents := gjson.GetBytes(result, "request.contents").Array()
-	var funcContents []gjson.Result
-	for _, c := range contents {
-		if c.Get("role").String() == "function" {
-			funcContents = append(funcContents, c)
+	var names []string
+	for _, turn := range gjson.GetBytes(result, "request.contents").Array() {
+		if turn.Get("role").String() == "function" {
+			names = append(names, turn.Get("parts.0.functionResponse.name").String())
 		}
 	}
-	if len(funcContents) != 2 {
-		t.Fatalf("Expected 2 function contents, got %d", len(funcContents))
-	}
-
-	name0 := funcContents[0].Get("parts.0.functionResponse.name").String()
-	name1 := funcContents[1].Get("parts.0.functionResponse.name").String()
-	if name0 != "Read" {
-		t.Errorf("Expected first group name 'Read', got '%s'", name0)
-	}
-	if name1 != "Grep" {
-		t.Errorf("Expected second group name 'Grep', got '%s'", name1)
+	if !slices.Equal(names, []string{"Read", "Grep"}) {
+		t.Fatalf("function response names = %q, want [Read Grep]", names)
 	}
 }
 

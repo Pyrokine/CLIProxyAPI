@@ -57,24 +57,28 @@ func TestGeminiClaudeToolNamesRemainDistinct(t *testing.T) {
 	}
 }
 
+func geminiClaudeToolRequest(t *testing.T, format sdktranslator.Format, stream bool) ([]byte, []byte, string) {
+	t.Helper()
+	request := []byte(`{"tools":[{"functionDeclarations":[{"name":"tool/name"},{"name":"tool:name"}]}]}`)
+	prefix := ""
+	if format == sdktranslator.FormatGeminiCLI {
+		request = []byte(`{"model":"fixture-model","request":` + string(request) + `}`)
+		prefix = "response."
+	}
+	translated, err := sdktranslator.TranslateRequestChecked(
+		t.Context(), format, sdktranslator.FormatClaude, "fixture-model", request, stream,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return request, translated, prefix
+}
+
 func TestGeminiClaudeToolNamesRoundTrip(t *testing.T) {
 	for _, format := range []sdktranslator.Format{sdktranslator.FormatGemini, sdktranslator.FormatGeminiCLI} {
 		t.Run(
 			string(format), func(t *testing.T) {
-				request := []byte(
-					`{"tools":[{"functionDeclarations":[{"name":"tool/name"},{"name":"tool:name"}]}]}`,
-				)
-				prefix := ""
-				if format == sdktranslator.FormatGeminiCLI {
-					request = []byte(`{"model":"fixture-model","request":` + string(request) + `}`)
-					prefix = "response."
-				}
-				translated, err := sdktranslator.TranslateRequestChecked(
-					context.Background(), format, sdktranslator.FormatClaude, "fixture-model", request, true,
-				)
-				if err != nil {
-					t.Fatal(err)
-				}
+				request, translated, prefix := geminiClaudeToolRequest(t, format, true)
 				alias := gjson.GetBytes(translated, "tools.1.name").String()
 				events := []string{
 					`data: {"type":"message_start","message":{"id":"msg_b","model":"fixture-model"}}`,
@@ -172,20 +176,7 @@ func TestGeminiClaudeNativeAndSSEResponses(t *testing.T) {
 	for _, format := range []sdktranslator.Format{sdktranslator.FormatGemini, sdktranslator.FormatGeminiCLI} {
 		t.Run(
 			string(format), func(t *testing.T) {
-				request := []byte(
-					`{"tools":[{"functionDeclarations":[{"name":"tool/name"},{"name":"tool:name"}]}]}`,
-				)
-				prefix := ""
-				if format == sdktranslator.FormatGeminiCLI {
-					request = []byte(`{"model":"fixture-model","request":` + string(request) + `}`)
-					prefix = "response."
-				}
-				translated, err := sdktranslator.TranslateRequestChecked(
-					context.Background(), format, sdktranslator.FormatClaude, "fixture-model", request, false,
-				)
-				if err != nil {
-					t.Fatal(err)
-				}
+				request, translated, prefix := geminiClaudeToolRequest(t, format, false)
 				alias := gjson.GetBytes(translated, "tools.1.name").String()
 				text := strings.Repeat("buffer boundary ", 10000)
 				native := fmt.Sprintf(

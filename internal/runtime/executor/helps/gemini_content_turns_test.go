@@ -91,13 +91,7 @@ func TestEnsureGeminiLeadingUserContent(t *testing.T) {
 				input := []byte(test.inputJSON)
 				output := EnsureGeminiLeadingUserContent(input, test.path)
 				contents := gjson.GetBytes(output, test.path).Array()
-				roles := make([]string, 0, len(contents))
-				for _, content := range contents {
-					roles = append(roles, content.Get("role").String())
-				}
-				if got := strings.Join(roles, ","); got != test.wantRoles {
-					t.Fatalf("roles = %q, want %q; output=%s", got, test.wantRoles, output)
-				}
+				assertGeminiTurnRoles(t, contents, test.wantRoles, output)
 				if strings.HasPrefix(test.wantRoles, "user,model") {
 					text := gjson.GetBytes(output, test.path+".0.parts.0.text")
 					if !text.Exists() || text.String() != "" {
@@ -169,13 +163,7 @@ func TestEnsureGeminiTrailingUserContent(t *testing.T) {
 			test.name, func(t *testing.T) {
 				output := EnsureGeminiTrailingUserContent([]byte(test.inputJSON), test.path)
 				contents := gjson.GetBytes(output, test.path).Array()
-				roles := make([]string, 0, len(contents))
-				for _, content := range contents {
-					roles = append(roles, content.Get("role").String())
-				}
-				if got := strings.Join(roles, ","); got != test.wantRoles {
-					t.Fatalf("roles = %q, want %q; output=%s", got, test.wantRoles, output)
-				}
+				assertGeminiTurnRoles(t, contents, test.wantRoles, output)
 				if strings.HasSuffix(test.wantRoles, ",user") {
 					last := contents[len(contents)-1]
 					text := last.Get("parts.0.text")
@@ -238,5 +226,16 @@ func TestEnsureGeminiBoundaryUserContentReusesValidPayload(t *testing.T) {
 	output := ensureGeminiBoundaryUserContent(input, "contents")
 	if &output[0] != &input[0] {
 		t.Fatal("valid request should reuse the input payload")
+	}
+}
+
+func assertGeminiTurnRoles(t *testing.T, contents []gjson.Result, want string, output []byte) {
+	t.Helper()
+	roles := make([]string, 0, len(contents))
+	for _, content := range contents {
+		roles = append(roles, content.Get("role").String())
+	}
+	if got := strings.Join(roles, ","); got != want {
+		t.Fatalf("roles = %q, want %q; output=%s", got, want, output)
 	}
 }

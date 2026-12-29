@@ -43,6 +43,31 @@ func TestAntigravitySDKToolEnumTypes(t *testing.T) {
 	}
 }
 
+func TestAntigravityGeminiToolSchemaCasing(t *testing.T) {
+	request := []byte(`{"contents":[{"role":"user","parts":[{"text":"read"}]}],"tools":[{"function_declarations":[
+		{"name":"read/file","parameters":{"type":"OBJECT","properties":{"Path":{"type":"STRING"}}},
+			"parametersJsonSchema":{"type":"ARRAY"}},
+		{"name":"search","parameters":null,"parameters_json_schema":{"type":"STRING","maxLength":"22"}}
+	]}]}`)
+	out, err := sdktranslator.TranslateRequestChecked(
+		t.Context(),
+		sdktranslator.FormatGemini,
+		sdktranslator.FormatAntigravity,
+		"fixture",
+		request,
+		false,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tools := gjson.GetBytes(out, "request.tools.0.function_declarations")
+	if tools.Get("0.name").Str != "external_read_file" || tools.Get("0.parametersJsonSchema").Exists() ||
+		tools.Get("0.parameters_json_schema.properties.Path.type").Str != "string" ||
+		tools.Get("1.parameters").Exists() || tools.Get("1.parameters_json_schema.maxLength").Raw != "22" {
+		t.Fatalf("incorrect parameter spelling or tool mapping: %s", out)
+	}
+}
+
 func TestAntigravitySDKResponseSchemaSemantics(t *testing.T) {
 	schema := `{"type":"object","$defs":{"Payload":{"type":"object","properties":{"id":{"type":"integer"}},"` +
 		`required":["id"]}},"properties":{"payload":{"$ref":"#/$defs/Payload"},"value":{"type":["number","` +

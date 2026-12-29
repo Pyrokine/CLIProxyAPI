@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -703,9 +704,8 @@ func TestGeminiResponsesSDKReusedToolIDsStayInCallGroup(t *testing.T) {
 				}
 			}
 		}
-		if len(results) != 2 || results[0] != "first_result" || results[1] != "second_result" ||
-			names[0] != "lookup" ||
-			names[1] != secondName {
+		if !slices.Equal(results, []string{"first_result", "second_result"}) ||
+			!slices.Equal(names, []string{"lookup", secondName}) {
 			t.Fatalf("call groups crossed: names=%v results=%v body=%s", names, results, out)
 		}
 	}

@@ -686,6 +686,31 @@ func TestConvertClaudeRequestToOpenAI_ToolResultURLImageOnly(t *testing.T) {
 	}
 }
 
+func requireAssistantToolMessage(t *testing.T, inputJSON string) gjson.Result {
+	t.Helper()
+	result := convertClaudeRequestToOpenAIDefault("test-model", []byte(inputJSON), false)
+	resultJSON := gjson.ParseBytes(result)
+	messages := resultJSON.Get("messages").Array()
+	if len(messages) != 1 {
+		t.Fatalf("Expected 1 message, got %d. Messages: %s", len(messages), resultJSON.Get("messages").Raw)
+	}
+
+	assistantMsg := messages[0]
+	if assistantMsg.Get("role").String() != "assistant" {
+		t.Fatalf("Expected messages[0] to be assistant, got %s", assistantMsg.Get("role").String())
+	}
+	if !assistantMsg.Get("tool_calls").Exists() {
+		t.Fatalf("Expected assistant message to have tool_calls")
+	}
+	if got := assistantMsg.Get("content.0.text").String(); got != "pre" {
+		t.Fatalf("Expected content[0] text %q, got %q", "pre", got)
+	}
+	if got := assistantMsg.Get("content.1.text").String(); got != "post" {
+		t.Fatalf("Expected content[1] text %q, got %q", "post", got)
+	}
+	return assistantMsg
+}
+
 func TestConvertClaudeRequestToOpenAI_AssistantTextToolUseTextOrder(t *testing.T) {
 	inputJSON := `{
 		"model": "claude-3-opus",
@@ -701,38 +726,12 @@ func TestConvertClaudeRequestToOpenAI_AssistantTextToolUseTextOrder(t *testing.T
 		]
 	}`
 
-	result := convertClaudeRequestToOpenAIDefault("test-model", []byte(inputJSON), false)
-	resultJSON := gjson.ParseBytes(result)
-	messages := resultJSON.Get("messages").Array()
-
-	// New behavior: content + tool_calls unified in single assistant message
-	// Expect: assistant(content[pre,post] + tool_calls)
-	if len(messages) != 1 {
-		t.Fatalf("Expected 1 message, got %d. Messages: %s", len(messages), resultJSON.Get("messages").Raw)
-	}
-
-	assistantMsg := messages[0]
-	if assistantMsg.Get("role").String() != "assistant" {
-		t.Fatalf("Expected messages[0] to be assistant, got %s", assistantMsg.Get("role").String())
-	}
-
-	// Should have both content and tool_calls in same message
-	if !assistantMsg.Get("tool_calls").Exists() {
-		t.Fatalf("Expected assistant message to have tool_calls")
-	}
+	assistantMsg := requireAssistantToolMessage(t, inputJSON)
 	if got := assistantMsg.Get("tool_calls.0.id").String(); got != "call_1" {
 		t.Fatalf("Expected tool_call id %q, got %q", "call_1", got)
 	}
 	if got := assistantMsg.Get("tool_calls.0.function.name").String(); got != "do_work" {
 		t.Fatalf("Expected tool_call name %q, got %q", "do_work", got)
-	}
-
-	// Content should have both pre- and post-text
-	if got := assistantMsg.Get("content.0.text").String(); got != "pre" {
-		t.Fatalf("Expected content[0] text %q, got %q", "pre", got)
-	}
-	if got := assistantMsg.Get("content.1.text").String(); got != "post" {
-		t.Fatalf("Expected content[1] text %q, got %q", "post", got)
 	}
 }
 
@@ -753,33 +752,7 @@ func TestConvertClaudeRequestToOpenAI_AssistantThinkingToolUseThinkingSplit(t *t
 		]
 	}`
 
-	result := convertClaudeRequestToOpenAIDefault("test-model", []byte(inputJSON), false)
-	resultJSON := gjson.ParseBytes(result)
-	messages := resultJSON.Get("messages").Array()
-
-	// New behavior: all content, thinking, and tool_calls unified in single assistant message
-	// Expect: assistant(content[pre,post] + tool_calls + reasoning_content[t1+t2])
-	if len(messages) != 1 {
-		t.Fatalf("Expected 1 message, got %d. Messages: %s", len(messages), resultJSON.Get("messages").Raw)
-	}
-
-	assistantMsg := messages[0]
-	if assistantMsg.Get("role").String() != "assistant" {
-		t.Fatalf("Expected messages[0] to be assistant, got %s", assistantMsg.Get("role").String())
-	}
-
-	// Should have content with both pre and post
-	if got := assistantMsg.Get("content.0.text").String(); got != "pre" {
-		t.Fatalf("Expected content[0] text %q, got %q", "pre", got)
-	}
-	if got := assistantMsg.Get("content.1.text").String(); got != "post" {
-		t.Fatalf("Expected content[1] text %q, got %q", "post", got)
-	}
-
-	// Should have tool_calls
-	if !assistantMsg.Get("tool_calls").Exists() {
-		t.Fatalf("Expected assistant message to have tool_calls")
-	}
+	assistantMsg := requireAssistantToolMessage(t, inputJSON)
 
 	// Should have combined reasoning_content from both thinking blocks
 	if got := assistantMsg.Get("reasoning_content").String(); got != "t1\n\nt2" {

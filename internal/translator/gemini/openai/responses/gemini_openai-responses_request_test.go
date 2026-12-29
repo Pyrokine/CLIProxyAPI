@@ -3,6 +3,7 @@ package responses
 import (
 	"encoding/base64"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 
@@ -55,7 +56,7 @@ func TestConvertOpenAIResponsesRequestToGeminiMatchesMissingOutputBeforeFutureEx
 		}
 	}
 	const generated = "call_responses_0000000000000001"
-	if len(callIDs) != 2 || callIDs[0] != "call-a" || callIDs[1] != generated {
+	if !slices.Equal(callIDs, []string{"call-a", generated}) {
 		t.Fatalf("function call IDs = %#v; result: %s", callIDs, result)
 	}
 	if got := resultIDsByValue["generated-result"]; got != generated {
@@ -182,8 +183,7 @@ func TestConvertOpenAIResponsesRequestToGemini_PreservesMultipleLeadingToolSigna
 			}
 		}
 	}
-	if len(signatures) != 2 || signatures[0] != testResponsesGeminiThoughtSignature ||
-		signatures[1] != secondSignature {
+	if !slices.Equal(signatures, []string{testResponsesGeminiThoughtSignature, secondSignature}) {
 		t.Fatalf("tool signatures = %v; result=%s", signatures, result)
 	}
 	if got := strings.Join(sequence, ","); got != "call:call-1,call:call-2,output:call-1,output:call-2" {
@@ -291,8 +291,7 @@ func TestConvertOpenAIResponsesRequestToGemini_PreservesReasoningBeforePairedFun
 			}
 		}
 	}
-	if len(signatures) != 2 || signatures[0] != testResponsesGeminiThoughtSignature ||
-		signatures[1] != secondSignature {
+	if !slices.Equal(signatures, []string{testResponsesGeminiThoughtSignature, secondSignature}) {
 		t.Fatalf("reasoning/function signatures = %v; result=%s", signatures, result)
 	}
 }

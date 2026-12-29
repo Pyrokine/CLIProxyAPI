@@ -139,13 +139,13 @@ func TestConvertGeminiRequestToGeminiCleansToolSchema(t *testing.T) {
 
 	out := convertGeminiRequestToGemini("", input, false)
 
-	if gjson.GetBytes(out, "tools.0.function_declarations.0.eager_input_streaming").Exists() {
+	if gjson.GetBytes(out, "tools.0.functionDeclarations.0.eager_input_streaming").Exists() {
 		t.Fatalf("eager_input_streaming should be removed: %s", out)
 	}
-	if gjson.GetBytes(out, "tools.0.function_declarations.0.parametersJsonSchema.title").Exists() {
+	if gjson.GetBytes(out, "tools.0.functionDeclarations.0.parametersJsonSchema.title").Exists() {
 		t.Fatalf("schema title should be removed: %s", out)
 	}
-	query := gjson.GetBytes(out, "tools.0.function_declarations.0.parametersJsonSchema.properties.query")
+	query := gjson.GetBytes(out, "tools.0.functionDeclarations.0.parametersJsonSchema.properties.query")
 	if query.Get("nullable").Exists() || query.Get("type").Raw != `["string","null"]` {
 		t.Fatalf("native schema lost its nullable string type: %s", out)
 	}
@@ -161,7 +161,7 @@ func TestConvertGeminiRequestToGeminiPreservesNativeSchemaConstraints(t *testing
 			},"required":["query"],"additionalProperties":false
 		}}]}]}`)
 	out := convertGeminiRequestToGemini("", input, false)
-	schema := gjson.GetBytes(out, "tools.0.function_declarations.0.parametersJsonSchema")
+	schema := gjson.GetBytes(out, "tools.0.functionDeclarations.0.parametersJsonSchema")
 	for path, want := range map[string]string{
 		"properties.priority.type": "integer", "properties.priority.enum": "[0,1,2]",
 		"properties.enabled.type": "boolean", "properties.enabled.enum": "[true,false]",
@@ -418,6 +418,45 @@ func TestGeminiToolResultsGroupAndAlignByIdentity(t *testing.T) {
 		out.Get("contents.2.parts.2.function_response.name").Str != "third" ||
 		out.Get("contents.3.parts.0.text").Str != "reminder" {
 		t.Fatalf("misaligned tool history: %s", out.Raw)
+	}
+}
+
+func TestGeminiToolSchemaCarriers(t *testing.T) {
+	input := []byte(`{"contents":[],"tools":[{
+		"functionDeclarations":[{"name":"a","parameters":{"type":"OBJECT","properties":{
+			"Count":{"any_of":[{"type":3,"minimum":9007199254740993},{"type":"NULL"}]},
+			"literal":{"type":"STRING","enum":["NUMBER"],"default":{"type":"OBJECT"}}
+		}},"parameters_json_schema":{"type":"STRING"}},null],
+		"function_declarations":[{"name":"b","parameters":{"type":"STRING","minLength":"2","title":"old"}},
+			{"name":"c","parameters":null,"parameters_json_schema":null,"parametersJsonSchema":{"type":"ARRAY"}},
+			{"name":"d","parameters_json_schema":{"type":"OBJECT","maxProperties":"6"},"parametersJsonSchema":false},
+			{"name":"e","parameters":null}]
+	}],"generationConfig":{"responseJsonSchema":{"any_of":[{"type":"NUMBER"}],"const":{"type":"NULL"}}}}`)
+	out := gjson.ParseBytes(convertGeminiRequestToGemini("fixture", input, false))
+	camel := out.Get("tools.0.functionDeclarations")
+	snake := out.Get("tools.0.function_declarations")
+	if camel.Get("#.name").Raw != `["a"]` || camel.Get("1").Raw != "null" || snake.Get("#").Int() != 4 ||
+		camel.Get("0.parameters").Exists() || camel.Get("0.parameters_json_schema").Exists() ||
+		snake.Get("0.parametersJsonSchema").Exists() || snake.Get("0.parameters_json_schema.title").Exists() ||
+		snake.Get("1.parameters_json_schema").Exists() || snake.Get("2.parametersJsonSchema").Exists() ||
+		snake.Get("#.parameters").Raw != `[]` {
+		t.Fatalf("unexpected declaration aliases: %s", out.Raw)
+	}
+	for path, want := range map[string]string{
+		"type": `"object"`, "properties.Count.any_of.0.type": `"integer"`,
+		"properties.Count.any_of.0.minimum": `9007199254740993`, "properties.Count.any_of.1.type": `"null"`,
+		"properties.literal.enum.0": `"NUMBER"`, "properties.literal.default.type": `"OBJECT"`,
+	} {
+		if got := camel.Get("0.parametersJsonSchema." + path).Raw; got != want {
+			t.Errorf("%s = %s, want %s", path, got, want)
+		}
+	}
+	if snake.Get("0.parameters_json_schema.minLength").Raw != "2" ||
+		snake.Get("1.parametersJsonSchema.type").Str != "array" ||
+		snake.Get("2.parameters_json_schema.maxProperties").Raw != "6" ||
+		out.Get("generationConfig.responseJsonSchema.any_of.0.type").Str != "number" ||
+		out.Get("generationConfig.responseJsonSchema.const.type").Str != "NULL" {
+		t.Fatalf("schema values changed: %s", out.Raw)
 	}
 }
 

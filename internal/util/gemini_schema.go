@@ -471,10 +471,18 @@ var protoSchemaCountKeywords = [...]string{
 	"minLength", "maxLength", "minItems", "maxItems", "minProperties", "maxProperties",
 }
 
-func normalizeProtoSchemaNode(node map[string]any) (changed bool) {
-	if kind, ok := node["type"].(json.Number); ok {
-		types := [...]string{"", "string", "number", "integer", "boolean", "array", "object", "null"}
-		if index, err := strconv.Atoi(string(kind)); err == nil && index > 0 && index < len(types) {
+// NormalizeGeminiSchemaFields converts scalar fields on a single schema node.
+// Only protobuf schema fields define numeric type codes.
+func NormalizeGeminiSchemaFields(node map[string]any, proto bool) (changed bool) {
+	types := [...]string{"", "string", "number", "integer", "boolean", "array", "object", "null"}
+	switch kind := node["type"].(type) {
+	case string:
+		if lower := strings.ToLower(kind); lower != kind && slices.Contains(types[1:], lower) {
+			node["type"] = lower
+			changed = true
+		}
+	case json.Number:
+		if index, err := strconv.Atoi(string(kind)); proto && err == nil && index > 0 && index < len(types) {
 			node["type"] = types[index]
 			changed = true
 		}
@@ -532,7 +540,7 @@ func repairSchemaNode(node map[string]any, options jsonSchemaCleanOptions, neste
 			}
 		}
 	} else {
-		modified = normalizeProtoSchemaNode(clone)
+		modified = NormalizeGeminiSchemaFields(clone, true)
 	}
 
 	if required, ok := clone["required"].([]any); ok {
@@ -656,7 +664,7 @@ func repairSchemaNode(node map[string]any, options jsonSchemaCleanOptions, neste
 			modified = true
 		}
 	}
-	for _, key := range []string{"anyOf", "oneOf", "allOf", "prefixItems"} {
+	for _, key := range []string{"anyOf", "any_of", "oneOf", "allOf", "prefixItems"} {
 		if list, ok := clone[key].([]any); ok {
 			repaired, listModified := repairSchemaList(list, options)
 			if listModified {

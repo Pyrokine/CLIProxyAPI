@@ -394,6 +394,15 @@ func TestConvertOpenAIResponsesRequestToClaudeNormalizesToolSchemas(t *testing.T
 	}
 }
 
+func requireClaudeMessages(t *testing.T, out []byte, count int) []gjson.Result {
+	t.Helper()
+	messages := gjson.GetBytes(out, "messages").Array()
+	if len(messages) != count {
+		t.Fatalf("message count = %d, want %d. Output: %s", len(messages), count, out)
+	}
+	return messages
+}
+
 func TestConvertOpenAIResponsesRequestToClaudeGroupsAssistantAndToolResultTurns(t *testing.T) {
 	signature := validClaudeThinkingSignature()
 	raw := []byte(`{
@@ -418,10 +427,7 @@ func TestConvertOpenAIResponsesRequestToClaudeGroupsAssistantAndToolResultTurns(
 			`}`))
 
 	out := convertOpenAIResponsesRequestToClaudeDefault("claude-test", raw, false)
-	messages := gjson.GetBytes(out, "messages").Array()
-	if len(messages) != 2 {
-		t.Fatalf("message count = %d, want 2. Output: %s", len(messages), string(out))
-	}
+	messages := requireClaudeMessages(t, out, 2)
 	assistantContent := messages[0].Get("content").Array()
 	wantAssistantTypes := []string{"thinking", "text", "tool_use", "tool_use"}
 	if len(assistantContent) != len(wantAssistantTypes) {
@@ -462,11 +468,12 @@ func TestConvertOpenAIResponsesRequestToClaudeMatchesMissingOutputBeforeFutureEx
 	}`)
 
 	out := convertOpenAIResponsesRequestToClaudeDefault("claude-test", raw, false)
-	messages := gjson.GetBytes(out, "messages").Array()
-	if len(messages) != 2 {
-		t.Fatalf("message count = %d, want 2; output: %s", len(messages), out)
-	}
+	messages := requireClaudeMessages(t, out, 2)
 	toolUses := messages[0].Get("content").Array()
+	results := messages[1].Get("content").Array()
+	if len(toolUses) < 2 || len(results) < 2 {
+		t.Fatalf("missing parallel tool calls or results: %s", out)
+	}
 	if got := toolUses[0].Get("id").String(); got != "call-a" {
 		t.Fatalf("explicit tool use ID = %q, want call-a; output: %s", got, out)
 	}
@@ -474,7 +481,6 @@ func TestConvertOpenAIResponsesRequestToClaudeMatchesMissingOutputBeforeFutureEx
 	if got := toolUses[1].Get("id").String(); got != generated {
 		t.Fatalf("generated tool use ID = %q, want %q; output: %s", got, generated, out)
 	}
-	results := messages[1].Get("content").Array()
 	if got := results[0].Get("tool_use_id").String(); got != generated {
 		t.Fatalf("named result ID = %q, want %q; output: %s", got, generated, out)
 	}
@@ -483,29 +489,31 @@ func TestConvertOpenAIResponsesRequestToClaudeMatchesMissingOutputBeforeFutureEx
 	}
 }
 
+func requireMergedClaudeText(t *testing.T, raw []byte) []gjson.Result {
+	t.Helper()
+	out := convertOpenAIResponsesRequestToClaudeDefault("claude-test", raw, false)
+	messages := requireClaudeMessages(t, out, 1)
+	content := messages[0].Get("content").Array()
+	if len(content) != 2 {
+		t.Fatalf("content count = %d, want 2. Output: %s", len(content), string(out))
+	}
+	for index, wantText := range []string{"first", "second"} {
+		if got := content[index].Get("text").String(); got != wantText {
+			t.Fatalf("content[%d].text = %q, want %q", index, got, wantText)
+		}
+	}
+	return content
+}
+
 func TestConvertOpenAIResponsesRequestToClaudeMergesUserMessagesAndPreservesCacheControl(t *testing.T) {
 	raw := []byte(("{\n\t\t\"input\":[\n\t\t\t{\"type\":\"message\",\"role\":\"user\",\"ca" +
 		`che_control":{"type":"ephemeral"},"content":[{"type":"input_text","tex` +
 		"t\":\"first\"}]},\n\t\t\t{\"type\":\"message\",\"role\":\"user\",\"con" +
 		"tent\":[{\"type\":\"input_text\",\"text\":\"second\"}]}\n\t\t]\n\t}"))
 
-	out := convertOpenAIResponsesRequestToClaudeDefault("claude-test", raw, false)
-	messages := gjson.GetBytes(out, "messages").Array()
-	if len(messages) != 1 {
-		t.Fatalf("message count = %d, want 1. Output: %s", len(messages), string(out))
-	}
-	content := messages[0].Get("content").Array()
-	if len(content) != 2 {
-		t.Fatalf("content count = %d, want 2. Output: %s", len(content), string(out))
-	}
+	content := requireMergedClaudeText(t, raw)
 	if got := content[0].Get("cache_control.type").String(); got != "ephemeral" {
 		t.Fatalf("content[0].cache_control.type = %q, want ephemeral", got)
-	}
-	if got := content[0].Get("text").String(); got != "first" {
-		t.Fatalf("content[0].text = %q, want first", got)
-	}
-	if got := content[1].Get("text").String(); got != "second" {
-		t.Fatalf("content[1].text = %q, want second", got)
 	}
 }
 
@@ -519,10 +527,7 @@ func TestConvertOpenAIResponsesRequestToClaudeDoesNotMergeAcrossRoleChanges(t *t
 	}`)
 
 	out := convertOpenAIResponsesRequestToClaudeDefault("claude-test", raw, false)
-	messages := gjson.GetBytes(out, "messages").Array()
-	if len(messages) != 3 {
-		t.Fatalf("message count = %d, want 3. Output: %s", len(messages), string(out))
-	}
+	messages := requireClaudeMessages(t, out, 3)
 	for index, wantRole := range []string{"assistant", "user", "assistant"} {
 		if got := messages[index].Get("role").String(); got != wantRole {
 			t.Fatalf("messages[%d].role = %q, want %q", index, got, wantRole)
@@ -539,20 +544,7 @@ func TestConvertOpenAIResponsesRequestToClaudeEmptyMessageDoesNotBreakTurn(t *te
 		]
 	}`)
 
-	out := convertOpenAIResponsesRequestToClaudeDefault("claude-test", raw, false)
-	messages := gjson.GetBytes(out, "messages").Array()
-	if len(messages) != 1 {
-		t.Fatalf("message count = %d, want 1. Output: %s", len(messages), string(out))
-	}
-	content := messages[0].Get("content").Array()
-	if len(content) != 2 {
-		t.Fatalf("content count = %d, want 2. Output: %s", len(content), string(out))
-	}
-	for index, wantText := range []string{"first", "second"} {
-		if got := content[index].Get("text").String(); got != wantText {
-			t.Fatalf("content[%d].text = %q, want %q", index, got, wantText)
-		}
-	}
+	requireMergedClaudeText(t, raw)
 }
 
 func TestConvertOpenAIResponsesRequestToClaudeMapsSystemLevelInputsToSeparateBlocks(t *testing.T) {

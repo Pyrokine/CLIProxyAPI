@@ -66,25 +66,7 @@ func TestVertexImagenPredictShapeAndOutputAcrossModes(t *testing.T) {
 					),
 				}
 				e := NewGeminiVertexExecutor(&config.Config{})
-				var output []byte
-				if stream {
-					result, err := e.ExecuteStream(ctx, auth, req, opts)
-					if err != nil {
-						t.Fatal(err)
-					}
-					for chunk := range result.Chunks {
-						if chunk.Err != nil {
-							t.Fatal(chunk.Err)
-						}
-						output = append(output, chunk.Payload...)
-					}
-				} else {
-					result, err := e.Execute(ctx, auth, req, opts)
-					if err != nil {
-						t.Fatal(err)
-					}
-					output = result.Payload
-				}
+				output := requireExecutorPayload(t, ctx, e, auth, req, opts, stream)
 				if !bytes.Contains(output, []byte(`"data":"aW1hZ2U="`)) {
 					t.Fatalf("prediction was lost: %s", output)
 				}

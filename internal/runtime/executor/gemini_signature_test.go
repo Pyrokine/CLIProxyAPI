@@ -30,22 +30,7 @@ func TestPrepareGeminiRequestSanitizesThoughtSignatures(t *testing.T) {
 			"parts":[{"functionCall":{"name":"Bash","args":{}},"thoughtSignature":"not-gemini"}]
 		}]
 	}`)
-	executor := NewGeminiExecutor(&config.Config{})
-
-	prepared, err := executor.prepareGeminiRequest(
-		context.Background(),
-		&cliproxyauth.Auth{Attributes: map[string]string{"api_key": "test-key"}},
-		cliproxyexecutor.Request{Model: "gemini-3-pro", Payload: payload},
-		cliproxyexecutor.Options{SourceFormat: sdktranslator.FromString("gemini")},
-		false,
-	)
-	if err != nil {
-		t.Fatalf("prepareGeminiRequest error: %v", err)
-	}
-	body, err := io.ReadAll(prepared.httpReq.Body)
-	if err != nil {
-		t.Fatalf("read request body: %v", err)
-	}
+	body := geminiSignatureRequestBody(t, payload)
 
 	if got := gjson.GetBytes(
 		body, `contents.#(role=="model").parts.0.thoughtSignature`,
@@ -63,22 +48,7 @@ func TestPrepareGeminiRequestPreservesValidThoughtSignatures(t *testing.T) {
 			"parts":[{"functionCall":{"name":"Bash","args":{}},"thoughtSignature":"` + signature + `"}]
 		}]
 	}`)
-	executor := NewGeminiExecutor(&config.Config{})
-
-	prepared, err := executor.prepareGeminiRequest(
-		context.Background(),
-		&cliproxyauth.Auth{Attributes: map[string]string{"api_key": "test-key"}},
-		cliproxyexecutor.Request{Model: "gemini-3-pro", Payload: payload},
-		cliproxyexecutor.Options{SourceFormat: sdktranslator.FromString("gemini")},
-		false,
-	)
-	if err != nil {
-		t.Fatalf("prepareGeminiRequest error: %v", err)
-	}
-	body, err := io.ReadAll(prepared.httpReq.Body)
-	if err != nil {
-		t.Fatalf("read request body: %v", err)
-	}
+	body := geminiSignatureRequestBody(t, payload)
 
 	if got := gjson.GetBytes(body, `contents.#(role=="model").parts.0.thoughtSignature`).String(); got != signature {
 		t.Fatalf("thoughtSignature = %q, want %q. Body: %s", got, signature, string(body))
@@ -138,4 +108,26 @@ func TestPrepareVertexGeminiBodySanitizesThoughtSignatures(t *testing.T) {
 	).String(); got != "skip_thought_signature_validator" {
 		t.Fatalf("thoughtSignature = %q, want skip sentinel. Body: %s", got, string(prepared.body))
 	}
+}
+
+func geminiSignatureRequestBody(t *testing.T, payload []byte) []byte {
+	t.Helper()
+	executor := NewGeminiExecutor(&config.Config{})
+
+	prepared, err := executor.prepareGeminiRequest(
+		context.Background(),
+		&cliproxyauth.Auth{Attributes: map[string]string{"api_key": "test-key"}},
+		cliproxyexecutor.Request{Model: "gemini-3-pro", Payload: payload},
+		cliproxyexecutor.Options{SourceFormat: sdktranslator.FromString("gemini")},
+		false,
+	)
+	if err != nil {
+		t.Fatalf("prepareGeminiRequest error: %v", err)
+	}
+	defer func() { _ = prepared.httpReq.Body.Close() }()
+	body, err := io.ReadAll(prepared.httpReq.Body)
+	if err != nil {
+		t.Fatalf("read request body: %v", err)
+	}
+	return body
 }

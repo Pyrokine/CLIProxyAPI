@@ -104,12 +104,10 @@ func convertClaudeRequestToGeminiChecked(
 		}
 		messagesResult.ForEach(
 			func(_, messageResult gjson.Result) bool {
-				roleResult := messageResult.Get("role")
-				if roleResult.Type != gjson.String {
+				originalRole, role, ok := translatorcommon.ClaudeGeminiMessageRole(messageResult)
+				if !ok {
 					return true
 				}
-				originalRole := roleResult.String()
-				role := translatorcommon.ClaudeGeminiMessageRole(originalRole)
 				if role != "user" {
 					flushUserRun()
 					clear(toolNameByID)
@@ -254,7 +252,7 @@ func convertClaudeRequestToGeminiChecked(
 									part, _ = sjson.SetBytes(part, "inline_data.mime_type", mimeType)
 									part, _ = sjson.SetBytes(part, "inline_data.data", data)
 									contentJSON, _ = sjson.SetRawBytes(contentJSON, "parts.-1", part)
-								} else if roleResult.String() == "user" {
+								} else if originalRole == "user" {
 									drops.Drop(contentResult.Get("type").String())
 								}
 							}
@@ -272,7 +270,7 @@ func convertClaudeRequestToGeminiChecked(
 							translatorcommon.JoinRawArray(translatorcommon.ReorderGeminiUserParts(rawParts)),
 						)
 					}
-					if roleResult.String() == "user" {
+					if originalRole == "user" {
 						sendable := 0
 						for _, part := range parts {
 							if translatorcommon.GeminiPartIsSendable([]byte(part.Raw)) {

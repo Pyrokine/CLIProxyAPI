@@ -1,10 +1,3 @@
-// Package gemini provides request translation functionality for Gemini to Antigravity API compatibility.
-// It handles parsing and transforming Gemini API requests into Antigravity API format,
-// extracting model information, system instructions, message contents, and tool declarations.
-// The package performs JSON data transformation to ensure compatibility
-// between Gemini API format and Antigravity API's expected format.
-//
-//goland:noinspection GrazieInspection
 package gemini
 
 import (
@@ -18,27 +11,25 @@ import (
 	"github.com/tidwall/sjson"
 )
 
-// convertAntigravityResponseToGemini parses and transforms an Antigravity API request into Gemini API format.
-// It extracts the model name, system instruction, message contents, and tool declarations
-// from the raw JSON request and returns them in the format expected by the Gemini API.
-// The function performs the following transformations:
-// 1. Extracts the response data from the request
-// 2. Handles alternative response formats
-// 3. Processes array responses by extracting individual response objects
-//
-// Parameters:
-//   - ctx: The context for the request, used for cancellation and timeout handling
-//   - modelName: The name of the model to use for the request (unused in current implementation)
-//   - rawJSON: The raw JSON request data from the Antigravity API
-//   - param: A pointer to a parameter object for the conversion (unused in current implementation)
-//
-// Returns:
-//   - [][]byte: The transformed response data in Gemini API format.
+// A typed nil map in the stream state means no names needed translation.
+func streamToolNames(param *any, request []byte) map[string]string {
+	if param == nil {
+		return util.DisambiguatedToolNameMap(request)
+	}
+	if names, ok := (*param).(map[string]string); ok {
+		return names
+	}
+	names := util.DisambiguatedToolNameMap(request)
+	*param = names
+	return names
+}
+
+// convertAntigravityResponseToGemini unwraps a response or an array of responses.
 func convertAntigravityResponseToGemini(
 	ctx context.Context,
 	_ string,
 	originalRequestRawJSON, _, rawJSON []byte,
-	_ *any,
+	param *any,
 ) [][]byte {
 	rawJSON = bytes.TrimSpace(rawJSON)
 	if bytes.HasPrefix(rawJSON, []byte("data:")) {
@@ -49,6 +40,7 @@ func convertAntigravityResponseToGemini(
 	if bytes.Equal(rawJSON, []byte("[DONE]")) {
 		return nil
 	}
+	names := streamToolNames(param, originalRequestRawJSON)
 	transform := func(root gjson.Result) []byte {
 		response := root.Get("response")
 		if root.Get("error").IsObject() {
@@ -56,8 +48,7 @@ func convertAntigravityResponseToGemini(
 		} else if !response.IsObject() {
 			return nil
 		}
-		chunk := restoreGeminiFunctionNames(restoreUsageMetadata([]byte(response.Raw)), originalRequestRawJSON)
-		return chunk
+		return restoreGeminiFunctionNames(restoreUsageMetadata([]byte(response.Raw)), names)
 	}
 	root := gjson.ParseBytes(rawJSON)
 	if alt == "" {
@@ -75,19 +66,7 @@ func convertAntigravityResponseToGemini(
 	return [][]byte{translatorcommon.JoinRawArray(chunks)}
 }
 
-// convertAntigravityResponseToGeminiNonStream converts a non-streaming Antigravity request to a non-streaming
-// Gemini response.
-// This function processes the complete Antigravity request and transforms it into a single Gemini-compatible
-// JSON response. It extracts the response data from the request and returns it in the expected format.
-//
-// Parameters:
-//   - ctx: The context for the request, used for cancellation and timeout handling
-//   - modelName: The name of the model being used for the response (unused in current implementation)
-//   - rawJSON: The raw JSON request data from the Antigravity API
-//   - param: A pointer to a parameter object for the conversion (unused in current implementation)
-//
-// Returns:
-//   - []byte: A Gemini-compatible JSON response containing the response data.
+// convertAntigravityResponseToGeminiNonStream unwraps the response and restores usage and original tool names.
 func convertAntigravityResponseToGeminiNonStream(
 	_ context.Context,
 	_ string,
@@ -100,13 +79,10 @@ func convertAntigravityResponseToGeminiNonStream(
 	if response := gjson.GetBytes(rawJSON, "response"); response.IsObject() {
 		rawJSON = restoreUsageMetadata([]byte(response.Raw))
 	}
-	out := restoreGeminiFunctionNames(rawJSON, originalRequestRawJSON)
-
-	return out
+	return restoreGeminiFunctionNames(rawJSON, util.DisambiguatedToolNameMap(originalRequestRawJSON))
 }
 
-func restoreGeminiFunctionNames(chunk, originalRequestRawJSON []byte) []byte {
-	nameMap := util.DisambiguatedToolNameMap(originalRequestRawJSON)
+func restoreGeminiFunctionNames(chunk []byte, nameMap map[string]string) []byte {
 	candidates := gjson.GetBytes(chunk, "candidates")
 	for candidateIndex, candidate := range candidates.Array() {
 		for partIndex, part := range translatorcommon.GeminiField(

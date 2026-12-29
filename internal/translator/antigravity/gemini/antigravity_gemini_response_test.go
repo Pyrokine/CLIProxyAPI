@@ -163,6 +163,49 @@ func TestConvertAntigravityResponseToGeminiStreamRestoresDisambiguatedNames(t *t
 	}
 }
 
+func TestAntigravityGeminiStreamKeepsOriginalToolNames(t *testing.T) {
+	for _, name := range []string{"read/file", "read_file"} {
+		t.Run(
+			name, func(t *testing.T) {
+				t.Parallel()
+				for _, alt := range []string{"", "json"} {
+					var state any
+					translate := func(tool, response string) []byte {
+						t.Helper()
+						request := []byte(`{"tools":[{"functionDeclarations":[{"name":"` + tool + `"}]}]}`)
+						if alt != "" {
+							response = "[" + response + "]"
+						}
+						frames := sdktranslator.Default().TranslateStream(
+							util.WithAlt(t.Context(), alt), sdktranslator.FormatAntigravity, sdktranslator.FormatGemini,
+							"fixture", request, nil, []byte(response), &state,
+						)
+						if len(frames) != 1 {
+							t.Fatalf("unexpected frames: %q", frames)
+						}
+						return frames[0]
+					}
+					translate(name, `{"response":{"responseId":"start"}}`)
+					out := translate(
+						"read+file", `{"response":{"candidates":[{"content":{"parts":[
+					{"functionCall":{"name":"read_file"}},{"function_response":{"name":"read_file"}}
+				]}}]}}`,
+					)
+					responses := gjson.ParseBytes(out).Array()
+					if len(responses) == 0 {
+						t.Fatalf("alt %q: missing response: %s", alt, out)
+					}
+					parts := responses[0].Get("candidates.0.content.parts")
+					if parts.Get("0.functionCall.name").Str != name ||
+						parts.Get("1.function_response.name").Str != name {
+						t.Fatalf("alt %q: expected initial mapping for %q, got %s", alt, name, out)
+					}
+				}
+			},
+		)
+	}
+}
+
 func TestConvertAntigravityResponseToGeminiNonStreamRestoresDisambiguatedNames(t *testing.T) {
 	first := "mcp__plugin_cloudflare_cloudflare-builds__workers_builds_get_build"
 	second := "mcp__plugin_cloudflare_cloudflare-builds__workers_builds_get_build_logs"

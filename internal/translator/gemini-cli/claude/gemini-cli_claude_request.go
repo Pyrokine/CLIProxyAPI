@@ -50,12 +50,10 @@ func convertClaudeRequestToCLIChecked(modelName string, inputRawJSON []byte, _ b
 		}
 		messagesResult.ForEach(
 			func(_, messageResult gjson.Result) bool {
-				roleResult := messageResult.Get("role")
-				if roleResult.Type != gjson.String {
+				originalRole, role, ok := translatorcommon.ClaudeGeminiMessageRole(messageResult)
+				if !ok {
 					return true
 				}
-				originalRole := roleResult.String()
-				role := translatorcommon.ClaudeGeminiMessageRole(originalRole)
 				if role != "user" {
 					flushUserRun()
 					clear(toolNameByID)

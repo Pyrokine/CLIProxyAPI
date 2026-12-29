@@ -117,13 +117,11 @@ func normalizeCodexIntegerTool(tool gjson.Result, namespace string) ([]byte, boo
 			name = tool.Get("function.name").String()
 		}
 	}
-	if !parameters.IsObject() {
-		parametersPath = "input_schema"
-		parameters = tool.Get(parametersPath)
-	}
-	if !parameters.IsObject() {
-		parametersPath = "parametersJsonSchema"
-		parameters = tool.Get(parametersPath)
+	for _, key := range []string{"input_schema", "parametersJsonSchema", "parameters_json_schema"} {
+		if parameters.IsObject() {
+			break
+		}
+		parametersPath, parameters = key, tool.Get(key)
 	}
 	if !parameters.IsObject() || name == "" {
 		return nil, false

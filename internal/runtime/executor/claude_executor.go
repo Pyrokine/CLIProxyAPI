@@ -1177,6 +1177,9 @@ func (e *ClaudeExecutor) prepareClaudeRequest(
 	reporter.setTranslatedReasoningEffort(bodyForUpstream, to.String())
 
 	url := fmt.Sprintf("%s/v1/messages?beta=true", baseURL)
+	translationCtx = translatorcommon.WithClaudeGeminiCompat(
+		translationCtx, isCompat && responseFormat == sdktranslator.FormatGemini,
+	)
 	httpReq, err := http.NewRequestWithContext(translationCtx, http.MethodPost, url, bytes.NewReader(bodyForUpstream))
 	if err != nil {
 		return nil, err

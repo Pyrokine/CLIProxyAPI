@@ -3,6 +3,7 @@ package claude
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
@@ -712,13 +713,16 @@ func TestConvertClaudeRequestToGemini_PreservesToolPairingWithInterveningSystemM
 		]
 	}`)
 
-	output, _ := convertClaudeRequestToGeminiChecked(
+	output, err := convertClaudeRequestToGeminiChecked(
 		t.Context(),
 		"gemini-3-flash-preview",
 		inputJSON,
 		false,
 		false,
 	)
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	if errPairing := internalsignature.ValidateGeminiFunctionCallPairing(output); errPairing != nil {
 		t.Fatalf("ValidateGeminiFunctionCallPairing failed: %v\noutput: %s", errPairing, output)
@@ -750,7 +754,7 @@ func TestConvertClaudeRequestToGemini_PreservesToolPairingWithInterveningSystemM
 			respIDs = append(respIDs, id)
 		}
 	}
-	if len(respIDs) != 2 || respIDs[0] != "toolu_1" || respIDs[1] != "toolu_2" {
+	if !slices.Equal(respIDs, []string{"toolu_1", "toolu_2"}) {
 		t.Fatalf("expected responses ordered [toolu_1, toolu_2], got %v", respIDs)
 	}
 }
@@ -980,24 +984,21 @@ func TestConvertClaudeRequestToGemini_ToolStrictMapsToValidatedMode(t *testing.T
 			}`, tt.toolChoice,
 				)
 
-				result, _ := convertClaudeRequestToGeminiChecked(
+				result, err := convertClaudeRequestToGeminiChecked(
 					t.Context(), "gemini-3.8-flash", []byte(inputJSON), false, false,
 				)
+				if err != nil {
+					t.Fatal(err)
+				}
 				if gjson.GetBytes(result, "tools.0.functionDeclarations.0.strict").Exists() {
 					t.Fatalf("strict must be removed from functionDeclarations: %s", result)
 				}
-				mode := gjson.GetBytes(result, "toolConfig.functionCallingConfig.mode").String()
-				if mode != tt.expectedMode {
-					t.Fatalf(
-						"expected toolConfig.functionCallingConfig.mode = %q, got %q. Output: %s",
-						tt.expectedMode,
-						mode,
-						result,
-					)
+				config := gjson.GetBytes(result, "toolConfig.functionCallingConfig")
+				if mode := config.Get("mode").String(); mode != tt.expectedMode {
+					t.Fatalf("tool mode = %q, want %q. Output: %s", mode, tt.expectedMode, result)
 				}
 				if len(tt.allowedNames) > 0 {
-					allowed := gjson.GetBytes(result, "toolConfig.functionCallingConfig.allowedFunctionNames").
-						Array()
+					allowed := config.Get("allowedFunctionNames").Array()
 					if len(allowed) != len(tt.allowedNames) {
 						t.Fatalf("expected %d allowedFunctionNames, got %d", len(tt.allowedNames), len(allowed))
 					}

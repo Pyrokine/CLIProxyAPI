@@ -1959,7 +1959,7 @@ func TestGeminiProviderSchemaRetainsExactNumbers(t *testing.T) {
 		target sdktranslator.Format
 		schema string
 	}{
-		{sdktranslator.FormatGemini, "tools.0.function_declarations.0.parametersJsonSchema"},
+		{sdktranslator.FormatGemini, "tools.0.functionDeclarations.0.parametersJsonSchema"},
 		{sdktranslator.FormatOpenAI, "tools.0.function.parameters"},
 		{sdktranslator.FormatClaude, "tools.0.input_schema"},
 		{sdktranslator.FormatCodex, "tools.0.parameters"},

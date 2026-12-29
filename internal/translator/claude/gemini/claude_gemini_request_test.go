@@ -179,6 +179,20 @@ func TestConvertGeminiRequestToClaudeNormalizesToolSchemas(t *testing.T) {
 	}
 }
 
+func TestGeminiClaudePrefersMatchingSchemaAlias(t *testing.T) {
+	input := []byte(`{"contents":[],"tools":[{"function_declarations":[{"name":"read","parameters":null,
+		"parameters_json_schema":{"type":"OBJECT","properties":{"path":{"type":"STRING"}}},
+		"parametersJsonSchema":{"type":"object","properties":{"obsolete":{"type":"string"}}}}]}]}`)
+	out, err := ConvertGeminiRequestToClaudeChecked("fixture", input, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	properties := gjson.GetBytes(out, "tools.0.input_schema.properties")
+	if properties.Get("path.type").Str != "string" || properties.Get("obsolete").Exists() {
+		t.Fatalf("conflicting schema selected: %s", out)
+	}
+}
+
 func TestConvertGeminiRequestToClaudeGroupsConsecutiveRoleTurns(t *testing.T) {
 	raw := []byte(`{
 		"contents":[

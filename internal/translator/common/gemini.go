@@ -1,6 +1,7 @@
 package common
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -15,6 +16,72 @@ import (
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
 )
+
+type claudeGeminiCompatKey struct{}
+
+// WithClaudeGeminiCompat carries the selected model's compatibility setting through response translation.
+func WithClaudeGeminiCompat(ctx context.Context, enabled bool) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if !enabled && !ClaudeGeminiCompat(ctx) {
+		return ctx
+	}
+	return context.WithValue(ctx, claudeGeminiCompatKey{}, enabled)
+}
+
+func ClaudeGeminiCompat(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	enabled, _ := ctx.Value(claudeGeminiCompatKey{}).(bool)
+	return enabled
+}
+
+// GeminiToolParameters selects a protobuf schema first, then the JSON Schema matching the declaration's spelling.
+func GeminiToolParameters(declaration gjson.Result, field string) (gjson.Result, string, bool) {
+	key, other := "parametersJsonSchema", "parameters_json_schema"
+	if field == "function_declarations" {
+		key, other = other, key
+	}
+	if params := declaration.Get("parameters"); params.IsObject() {
+		return params, key, true
+	}
+	for _, alias := range []string{key, other} {
+		if schema := declaration.Get(alias); schema.IsObject() || schema.IsBool() {
+			return schema, alias, false
+		}
+	}
+	return gjson.Result{}, "", false
+}
+
+// NormalizeGeminiDeclaration leaves provider-specific cleaning to the selected upstream.
+func NormalizeGeminiDeclaration(declaration gjson.Result, field string, clean func(string) string) []byte {
+	raw := []byte(declaration.Raw)
+	if !declaration.IsObject() {
+		return raw
+	}
+	schema, target, proto := GeminiToolParameters(declaration, field)
+	if declaration.Get("parameters").Exists() {
+		raw, _ = sjson.DeleteBytes(raw, "parameters")
+	}
+	if !schema.Exists() {
+		return raw
+	}
+	for _, key := range []string{"parametersJsonSchema", "parameters_json_schema"} {
+		if key != target && declaration.Get(key).Exists() {
+			raw, _ = sjson.DeleteBytes(raw, key)
+		}
+	}
+	normalized := string(NormalizeGeminiSchema(schema, proto))
+	if clean != nil {
+		normalized = clean(normalized)
+	}
+	if normalized != declaration.Get(target).Raw {
+		raw, _ = sjson.SetRawBytes(raw, target, []byte(normalized))
+	}
+	return raw
+}
 
 // NormalizeGeminiSchema converts types at schema positions, retaining exact numeric constraints.
 // Only a protobuf Schema field assigns an enum meaning to numeric type values.
@@ -37,7 +104,6 @@ func NormalizeGeminiSchema(schema gjson.Result, proto bool) []byte {
 }
 
 func normalizeGeminiSchemaNode(node any, proto bool) (changed bool) {
-	types := [...]string{"", "string", "number", "integer", "boolean", "array", "object", "null"}
 	switch value := node.(type) {
 	case []any:
 		for _, child := range value {
@@ -46,34 +112,7 @@ func normalizeGeminiSchemaNode(node any, proto bool) (changed bool) {
 			}
 		}
 	case map[string]any:
-		switch kind := value["type"].(type) {
-		case string:
-			normalized := strings.ToLower(kind)
-			if normalized != kind && slices.Contains(types[1:], normalized) {
-				value["type"] = normalized
-				changed = true
-			}
-		case json.Number:
-			if proto {
-				if n, err := strconv.Atoi(string(kind)); err == nil && n > 0 && n < len(types) {
-					value["type"] = types[n]
-					changed = true
-				}
-			}
-		}
-		if proto {
-			for _, key := range []string{
-				"minItems", "maxItems", "minLength", "maxLength", "minProperties", "maxProperties",
-			} {
-				if raw, ok := value[key].(string); ok &&
-					gjson.Valid(raw) && gjson.Parse(raw).Type == gjson.Number && !strings.ContainsAny(
-					raw, ".eE- \t\r\n",
-				) {
-					value[key] = json.Number(raw)
-					changed = true
-				}
-			}
-		}
+		changed = util.NormalizeGeminiSchemaFields(value, proto)
 		for _, key := range util.SchemaMapKeywords {
 			if children, ok := value[key].(map[string]any); ok {
 				for _, child := range children {
@@ -87,6 +126,9 @@ func normalizeGeminiSchemaNode(node any, proto bool) (changed bool) {
 			if normalizeGeminiSchemaNode(value[key], proto) {
 				changed = true
 			}
+		}
+		if alternatives, ok := value["any_of"].([]any); ok && normalizeGeminiSchemaNode(alternatives, proto) {
+			changed = true
 		}
 	}
 	return changed
@@ -1000,7 +1042,8 @@ func EnsureClaudeToolIDs(model string, body []byte) []byte {
 	}
 	var groups []claudeToolExchange
 	used := make(map[string]bool)
-	missing, boundary := false, true
+	var group *claudeToolExchange
+	missing := false
 	turns := util.GetGJSONBytesNoCopy(body, "request.contents").Array()
 	for i, turn := range turns {
 		role := GeminiContentRole(turn)
@@ -1008,7 +1051,7 @@ func EnsureClaudeToolIDs(model string, body []byte) []byte {
 		if role == "user" || role == "function" {
 			field, alias = "functionResponse", "function_response"
 		} else if role != "model" {
-			boundary = true
+			group = nil
 			continue
 		}
 		found := false
@@ -1021,9 +1064,9 @@ func EnsureClaudeToolIDs(model string, body []byte) []byte {
 			if !object.IsObject() {
 				continue
 			}
-			if boundary || role == "model" && len(groups[len(groups)-1].results) > 0 {
+			if group == nil || role == "model" && len(group.results) > 0 {
 				groups = append(groups, claudeToolExchange{})
-				boundary = false
+				group = &groups[len(groups)-1]
 			}
 			found = true
 			id := GeminiField(object, func(v gjson.Result) bool { return v.Str != "" }, "id", "call_id", "callId").Str
@@ -1033,14 +1076,15 @@ func EnsureClaudeToolIDs(model string, body []byte) []byte {
 				used[id] = true
 			}
 			ref := claudeToolRef{i, j, key, id, strings.TrimSpace(object.Get("name").Str)}
-			group := &groups[len(groups)-1]
 			if role == "model" {
 				group.calls = append(group.calls, ref)
 			} else {
 				group.results = append(group.results, ref)
 			}
 		}
-		boundary = !found
+		if !found {
+			group = nil
+		}
 	}
 	if !missing {
 		return body
@@ -1061,8 +1105,10 @@ func EnsureClaudeToolIDs(model string, body []byte) []byte {
 	setID := func(ref claudeToolRef, id string) {
 		parts := updates[ref.turn]
 		if parts == nil {
-			for _, part := range turns[ref.turn].Get("parts").Array() {
-				parts = append(parts, []byte(part.Raw))
+			original := turns[ref.turn].Get("parts").Array()
+			parts = make([][]byte, len(original))
+			for i, part := range original {
+				parts[i] = []byte(part.Raw)
 			}
 			updates[ref.turn] = parts
 		}

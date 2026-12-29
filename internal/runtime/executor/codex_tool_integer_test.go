@@ -212,12 +212,12 @@ func TestCodexDesktopIntegerToolsAtGoogleExecutors(t *testing.T) {
 							return
 						}
 						if got := gjson.GetBytes(
-							body, "tools.0.function_declarations.0.parametersJsonSchema.properties.duration_ms.type",
+							body, "tools.0.function_declarations.0.parameters_json_schema.properties.duration_ms.type",
 						).String(); got != sample.want {
 							t.Fatalf("duration_ms type=%q, want %q, body=%s", got, sample.want, body)
 						}
 						if got := gjson.GetBytes(
-							body, "tools.0.function_declarations.0.parametersJsonSchema.properties.ratio.type",
+							body, "tools.0.function_declarations.0.parameters_json_schema.properties.ratio.type",
 						).String(); got != "number" {
 							t.Fatalf("unrelated type=%q, body=%s", got, body)
 						}

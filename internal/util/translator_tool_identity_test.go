@@ -39,6 +39,29 @@ func TestToolNameMapKeepsDistinctLeadingUnderscoreDeclarations(t *testing.T) {
 	}
 }
 
+func translatedToolCall(t *testing.T, frames [][]byte, state *any) (string, string) {
+	t.Helper()
+	if err := sdktranslator.ResponseTranslationError(state); err != nil {
+		t.Fatal(err)
+	}
+	gotName, stopReason := "", ""
+	for _, frame := range frames {
+		for line := range strings.SplitSeq(string(frame), "\n") {
+			if !strings.HasPrefix(line, "data:") {
+				continue
+			}
+			payload := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+			if name := gjson.Get(payload, "content_block.name").String(); name != "" {
+				gotName = name
+			}
+			if stop := gjson.Get(payload, "delta.stop_reason").String(); stop != "" {
+				stopReason = stop
+			}
+		}
+	}
+	return gotName, stopReason
+}
+
 func TestGeminiSDKToolCallsKeepDeclaredLeadingUnderscores(t *testing.T) {
 	ctx := sdktranslator.WithPluginHooks(t.Context(), nil)
 	for _, testCase := range []struct {
@@ -139,24 +162,7 @@ func TestGeminiSDKToolCallsKeepDeclaredLeadingUnderscores(t *testing.T) {
 							request, []byte("[DONE]"), &state,
 						)...,
 					)
-					if err := sdktranslator.ResponseTranslationError(&state); err != nil {
-						t.Fatal(err)
-					}
-					gotName, stopReason := "", ""
-					for _, frame := range frames {
-						for line := range strings.SplitSeq(string(frame), "\n") {
-							if !strings.HasPrefix(line, "data:") {
-								continue
-							}
-							payload := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
-							if name := gjson.Get(payload, "content_block.name").String(); name != "" {
-								gotName = name
-							}
-							if stop := gjson.Get(payload, "delta.stop_reason").String(); stop != "" {
-								stopReason = stop
-							}
-						}
-					}
+					gotName, stopReason := translatedToolCall(t, frames, &state)
 					if gotName != testCase.chosen || stopReason != "tool_use" {
 						t.Fatalf(
 							"Gemini selected %q, stream name=%q stop=%q: %s", testCase.chosen, gotName, stopReason,
@@ -239,24 +245,7 @@ func TestOpenAISDKLeadingUnderscoreToolIdentity(t *testing.T) {
 						[]byte("data: [DONE]"), &state,
 					)...,
 				)
-				if err := sdktranslator.ResponseTranslationError(&state); err != nil {
-					t.Fatal(err)
-				}
-				gotName, stopReason := "", ""
-				for _, frame := range frames {
-					for line := range strings.SplitSeq(string(frame), "\n") {
-						if !strings.HasPrefix(line, "data:") {
-							continue
-						}
-						payload := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
-						if name := gjson.Get(payload, "content_block.name").String(); name != "" {
-							gotName = name
-						}
-						if stop := gjson.Get(payload, "delta.stop_reason").String(); stop != "" {
-							stopReason = stop
-						}
-					}
-				}
+				gotName, stopReason := translatedToolCall(t, frames, &state)
 				if gotName != "_lookup" || stopReason != "tool_use" {
 					t.Fatalf(
 						"OpenAI stream lost tool identity or terminal state: name=%q stop=%q frames=%s", gotName,

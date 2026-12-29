@@ -1205,6 +1205,20 @@ func TestConvertClaudeRequestToAntigravity_ToolResultNullContent(t *testing.T) {
 	}
 }
 
+func antigravityImageToolResult(t *testing.T, input []byte) (gjson.Result, gjson.Result) {
+	t.Helper()
+	output := convertClaudeRequestToAntigravity("claude-sonnet-4-5", input, false)
+	if !gjson.ValidBytes(output) {
+		t.Fatalf("invalid JSON: %s", output)
+	}
+	parts := gjson.GetBytes(output, "request.contents.0.parts")
+	response := parts.Get("0.functionResponse")
+	if !response.Exists() {
+		t.Fatalf("missing functionResponse: %s", output)
+	}
+	return response, parts
+}
+
 func TestConvertClaudeRequestToAntigravity_ToolResultWithImage(t *testing.T) {
 	// tool_result with array content containing text + image should place
 	// image data inside functionResponse.parts as inlineData, not as a
@@ -1238,18 +1252,7 @@ func TestConvertClaudeRequestToAntigravity_ToolResultWithImage(t *testing.T) {
 		]
 	}`)
 
-	output := convertClaudeRequestToAntigravity("claude-sonnet-4-5", inputJSON, false)
-	outputStr := string(output)
-
-	if !gjson.Valid(outputStr) {
-		t.Fatalf("Result is not valid JSON:\n%s", outputStr)
-	}
-
-	// Image should be inside functionResponse.parts, not as outer sibling part
-	funcResp := gjson.Get(outputStr, "request.contents.0.parts.0.functionResponse")
-	if !funcResp.Exists() {
-		t.Fatal("functionResponse should exist")
-	}
+	funcResp, outerParts := antigravityImageToolResult(t, inputJSON)
 
 	// Text content should be in response.result
 	resultText := funcResp.Get("response.result.text").String()
@@ -1271,7 +1274,6 @@ func TestConvertClaudeRequestToAntigravity_ToolResultWithImage(t *testing.T) {
 	}
 
 	// Image should NOT be in outer parts (only functionResponse part should exist)
-	outerParts := gjson.Get(outputStr, "request.contents.0.parts")
 	if outerParts.IsArray() && len(outerParts.Array()) > 1 {
 		t.Errorf("Expected only 1 outer part (functionResponse), got %d", len(outerParts.Array()))
 	}
@@ -1303,17 +1305,7 @@ func TestConvertClaudeRequestToAntigravity_ToolResultWithSingleImage(t *testing.
 		]
 	}`)
 
-	output := convertClaudeRequestToAntigravity("claude-sonnet-4-5", inputJSON, false)
-	outputStr := string(output)
-
-	if !gjson.Valid(outputStr) {
-		t.Fatalf("Result is not valid JSON:\n%s", outputStr)
-	}
-
-	funcResp := gjson.Get(outputStr, "request.contents.0.parts.0.functionResponse")
-	if !funcResp.Exists() {
-		t.Fatal("functionResponse should exist")
-	}
+	funcResp, outerParts := antigravityImageToolResult(t, inputJSON)
 
 	// response.result should be empty (image only)
 	if funcResp.Get("response.result").String() != "" {
@@ -1332,7 +1324,6 @@ func TestConvertClaudeRequestToAntigravity_ToolResultWithSingleImage(t *testing.
 	}
 
 	// Image should NOT be in outer parts
-	outerParts := gjson.Get(outputStr, "request.contents.0.parts")
 	if outerParts.IsArray() && len(outerParts.Array()) > 1 {
 		t.Errorf("Expected only 1 outer part, got %d", len(outerParts.Array()))
 	}
@@ -1368,17 +1359,7 @@ func TestConvertClaudeRequestToAntigravity_ToolResultWithMultipleImagesAndTexts(
 		]
 	}`)
 
-	output := convertClaudeRequestToAntigravity("claude-sonnet-4-5", inputJSON, false)
-	outputStr := string(output)
-
-	if !gjson.Valid(outputStr) {
-		t.Fatalf("Result is not valid JSON:\n%s", outputStr)
-	}
-
-	funcResp := gjson.Get(outputStr, "request.contents.0.parts.0.functionResponse")
-	if !funcResp.Exists() {
-		t.Fatal("functionResponse should exist")
-	}
+	funcResp, outer := antigravityImageToolResult(t, inputJSON)
 
 	// Multiple text items => response.result is an array
 	resultArr := funcResp.Get("response.result")
@@ -1411,7 +1392,7 @@ func TestConvertClaudeRequestToAntigravity_ToolResultWithMultipleImagesAndTexts(
 	}
 
 	// Only 1 outer part (the functionResponse itself)
-	outerParts := gjson.Get(outputStr, "request.contents.0.parts").Array()
+	outerParts := outer.Array()
 	if len(outerParts) != 1 {
 		t.Errorf("Expected 1 outer part, got %d", len(outerParts))
 	}
@@ -1444,17 +1425,7 @@ func TestConvertClaudeRequestToAntigravity_ToolResultWithOnlyMultipleImages(t *t
 		]
 	}`)
 
-	output := convertClaudeRequestToAntigravity("claude-sonnet-4-5", inputJSON, false)
-	outputStr := string(output)
-
-	if !gjson.Valid(outputStr) {
-		t.Fatalf("Result is not valid JSON:\n%s", outputStr)
-	}
-
-	funcResp := gjson.Get(outputStr, "request.contents.0.parts.0.functionResponse")
-	if !funcResp.Exists() {
-		t.Fatal("functionResponse should exist")
-	}
+	funcResp, outer := antigravityImageToolResult(t, inputJSON)
 
 	// No text => response.result should be empty string
 	if funcResp.Get("response.result").String() != "" {
@@ -1474,7 +1445,7 @@ func TestConvertClaudeRequestToAntigravity_ToolResultWithOnlyMultipleImages(t *t
 	}
 
 	// Only 1 outer part
-	outerParts := gjson.Get(outputStr, "request.contents.0.parts").Array()
+	outerParts := outer.Array()
 	if len(outerParts) != 1 {
 		t.Errorf("Expected 1 outer part, got %d", len(outerParts))
 	}
@@ -1504,17 +1475,7 @@ func TestConvertClaudeRequestToAntigravity_ToolResultImageNotBase64(t *testing.T
 		]
 	}`)
 
-	output := convertClaudeRequestToAntigravity("claude-sonnet-4-5", inputJSON, false)
-	outputStr := string(output)
-
-	if !gjson.Valid(outputStr) {
-		t.Fatalf("Result is not valid JSON:\n%s", outputStr)
-	}
-
-	funcResp := gjson.Get(outputStr, "request.contents.0.parts.0.functionResponse")
-	if !funcResp.Exists() {
-		t.Fatal("functionResponse should exist")
-	}
+	funcResp, _ := antigravityImageToolResult(t, inputJSON)
 
 	// Non-base64 image is treated as non-image, so it goes into the filtered results
 	// along with the text item. Since there are 2 non-image items, result is array.
@@ -1557,17 +1518,7 @@ func TestConvertClaudeRequestToAntigravity_ToolResultImageMissingData(t *testing
 		]
 	}`)
 
-	output := convertClaudeRequestToAntigravity("claude-sonnet-4-5", inputJSON, false)
-	outputStr := string(output)
-
-	if !gjson.Valid(outputStr) {
-		t.Fatalf("Result is not valid JSON:\n%s", outputStr)
-	}
-
-	funcResp := gjson.Get(outputStr, "request.contents.0.parts.0.functionResponse")
-	if !funcResp.Exists() {
-		t.Fatal("functionResponse should exist")
-	}
+	funcResp, _ := antigravityImageToolResult(t, inputJSON)
 
 	// The image is still classified as base64 image (type check passes),
 	// but data field is missing => inlineData has mimeType but no data
@@ -1607,17 +1558,7 @@ func TestConvertClaudeRequestToAntigravity_ToolResultImageMissingMediaType(t *te
 		]
 	}`)
 
-	output := convertClaudeRequestToAntigravity("claude-sonnet-4-5", inputJSON, false)
-	outputStr := string(output)
-
-	if !gjson.Valid(outputStr) {
-		t.Fatalf("Result is not valid JSON:\n%s", outputStr)
-	}
-
-	funcResp := gjson.Get(outputStr, "request.contents.0.parts.0.functionResponse")
-	if !funcResp.Exists() {
-		t.Fatal("functionResponse should exist")
-	}
+	funcResp, _ := antigravityImageToolResult(t, inputJSON)
 
 	// The image is still classified as base64 image,
 	// but media_type is missing => inlineData has data but no mimeType
@@ -1986,6 +1927,21 @@ func TestConvertClaudeRequestToAntigravityKeepsMidSessionSystemMessagesInUserTur
 	}
 }
 
+func antigravityMixedResultParts(t *testing.T, input []byte) []gjson.Result {
+	t.Helper()
+	out := convertClaudeRequestToAntigravity("claude-sonnet-4-5", input, false)
+	contents := gjson.GetBytes(out, "request.contents").Array()
+	if len(contents) != 3 {
+		t.Fatalf("contents count = %d, want model, results, user text; output=%s", len(contents), out)
+	}
+	userParts := contents[2].Get("parts").Array()
+	if len(userParts) != 2 || userParts[0].Get("text").String() != "keep-first" ||
+		userParts[1].Get("inlineData.data").String() != "SU1BR0U=" {
+		t.Fatalf("user text and image changed: %s", contents[2].Raw)
+	}
+	return contents[1].Get("parts").Array()
+}
+
 func TestConvertClaudeRequestToAntigravityAlignsOnlyMatchedParallelResultSlots(t *testing.T) {
 	input := []byte(`{
 		"messages":[
@@ -2003,24 +1959,14 @@ func TestConvertClaudeRequestToAntigravityAlignsOnlyMatchedParallelResultSlots(t
 		]
 	}`)
 
-	out := convertClaudeRequestToAntigravity("claude-sonnet-4-5", input, false)
-	contents := gjson.GetBytes(out, "request.contents").Array()
-	if len(contents) != 3 {
-		t.Fatalf("contents count = %d, want model, results, user text; output=%s", len(contents), out)
-	}
-	parts := contents[1].Get("parts").Array()
+	parts := antigravityMixedResultParts(t, input)
 	if len(parts) != 3 {
-		t.Fatalf("result parts count = %d, want 3; output=%s", len(parts), out)
+		t.Fatalf("result parts count = %d, want 3; parts=%v", len(parts), parts)
 	}
 	for index, id := range []string{"call_a", "unmatched", "call_b"} {
 		if got := parts[index].Get("functionResponse.id").String(); got != id {
-			t.Fatalf("result %d = %q, want %q; output=%s", index, got, id, out)
+			t.Fatalf("result %d = %q, want %q; parts=%v", index, got, id, parts)
 		}
-	}
-	userParts := contents[2].Get("parts").Array()
-	if len(userParts) != 2 || userParts[0].Get("text").String() != "keep-first" ||
-		userParts[1].Get("inlineData.data").String() != "SU1BR0U=" {
-		t.Fatalf("user text and image changed: %s", contents[2].Raw)
 	}
 }
 
@@ -2041,28 +1987,18 @@ func TestConvertClaudeRequestToAntigravityDeduplicatesRawToolResultIDs(t *testin
 		]
 	}`)
 
-	out := convertClaudeRequestToAntigravity("claude-sonnet-4-5", input, false)
-	contents := gjson.GetBytes(out, "request.contents").Array()
-	if len(contents) != 3 {
-		t.Fatalf("contents count = %d, want model, results, user text; output=%s", len(contents), out)
-	}
-	parts := contents[1].Get("parts").Array()
+	parts := antigravityMixedResultParts(t, input)
 	if len(parts) != 2 {
-		t.Fatalf("deduplicated result count = %d, want 2; output=%s", len(parts), out)
+		t.Fatalf("deduplicated result count = %d, want 2; parts=%v", len(parts), parts)
 	}
 	if got := parts[0].Get("functionResponse.id").String(); got != "call.a" {
-		t.Fatalf("first raw result ID = %q, want call.a; output=%s", got, out)
+		t.Fatalf("first raw result ID = %q, want call.a; parts=%v", got, parts)
 	}
 	if got := parts[0].Get("functionResponse.response.result").String(); got != "new" {
-		t.Fatalf("deduplicated result = %q, want new; output=%s", got, out)
+		t.Fatalf("deduplicated result = %q, want new; parts=%v", got, parts)
 	}
 	if got := parts[1].Get("functionResponse.id").String(); got != "call_a" {
-		t.Fatalf("distinct raw result ID = %q, want call_a; output=%s", got, out)
-	}
-	userParts := contents[2].Get("parts").Array()
-	if len(userParts) != 2 || userParts[0].Get("text").String() != "keep-first" ||
-		userParts[1].Get("inlineData.data").String() != "SU1BR0U=" {
-		t.Fatalf("user text and image changed: %s", contents[2].Raw)
+		t.Fatalf("distinct raw result ID = %q, want call_a; parts=%v", got, parts)
 	}
 }
 

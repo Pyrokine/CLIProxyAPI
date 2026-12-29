@@ -99,19 +99,7 @@ func TestGeminiClaudeToolEnvelopeAtExecutors(t *testing.T) {
 						`,{"role":"assistant","content":[` + tool.Raw + `]},` +
 						`{"role":"user","content":[{"type":"tool_result","tool_use_id":"` +
 						callID + `","content":"available"}]}]}`)
-					if streaming {
-						stream, err := executor.ExecuteStream(ctx, credential, request, opts)
-						if err != nil {
-							t.Fatal(err)
-						}
-						for chunk := range stream.Chunks {
-							if chunk.Err != nil {
-								t.Fatal(chunk.Err)
-							}
-						}
-					} else if _, err := executor.Execute(ctx, credential, request, opts); err != nil {
-						t.Fatal(err)
-					}
+					requireExecutorPayload(t, ctx, executor, credential, request, opts, streaming)
 					if calls != 2 {
 						t.Fatalf("requests = %d, want 2", calls)
 					}

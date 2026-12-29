@@ -1,10 +1,5 @@
-// Package gemini provides request translation functionality for Gemini to Claude Code API compatibility.
-// It handles parsing and transforming Gemini API requests into Claude Code API format,
-// extracting model information, system instructions, message contents, and tool declarations.
-// The package performs JSON data transformation to ensure compatibility
-// between Gemini API format and Claude Code API's expected format.
-//
-//goland:noinspection GrazieInspection
+// Package gemini converts Gemini requests to Claude messages and translates Claude responses back to Gemini.
+// It maps system instructions, tools, text and token counts for streaming and non-streaming clients.
 package gemini
 
 import (
@@ -50,7 +45,15 @@ func ConvertGeminiRequestToClaude(modelName string, inputRawJSON []byte, stream 
 }
 
 func ConvertGeminiRequestToClaudeChecked(modelName string, inputRawJSON []byte, stream bool) ([]byte, error) {
-	rawJSON := inputRawJSON
+	return convertGeminiRequestToClaude(modelName, inputRawJSON, stream, false)
+}
+
+// ConvertGeminiRequestToClaudeWithCompat preserves assistant thoughts for an explicitly compatible model.
+func ConvertGeminiRequestToClaudeWithCompat(modelName string, inputRawJSON []byte, stream bool) ([]byte, error) {
+	return convertGeminiRequestToClaude(modelName, inputRawJSON, stream, true)
+}
+
+func convertGeminiRequestToClaude(modelName string, rawJSON []byte, stream, compat bool) ([]byte, error) {
 	var drops translatorcommon.UserTurnDrops
 
 	// Base Claude message payload
@@ -102,9 +105,11 @@ func ConvertGeminiRequestToClaudeChecked(modelName string, inputRawJSON []byte, 
 			genConfig, gjson.Result.IsObject,
 			"thinkingConfig", "thinking_config",
 		); thinkingConfig.IsObject() {
-			mi := registry.LookupModelInfo(modelName, "claude")
-			supportsAdaptive := mi != nil && mi.Thinking != nil && len(mi.Thinking.Levels) > 0
-			supportsMax := supportsAdaptive && thinking.HasLevel(mi.Thinking.Levels, string(thinking.LevelMax))
+			var levels []string
+			if mi := registry.LookupModelInfo(modelName, "claude"); mi != nil && mi.Thinking != nil {
+				levels = mi.Thinking.Levels
+			}
+			supportsMax := thinking.HasLevel(levels, string(thinking.LevelMax))
 
 			// MapToClaudeEffort normalizes levels (e.g. minimal→low, xhigh→high) to avoid
 			// validation errors since validate treats same-provider unsupported levels as errors.
@@ -116,7 +121,7 @@ func ConvertGeminiRequestToClaudeChecked(modelName string, inputRawJSON []byte, 
 			)
 			if thinkingLevel.Exists() {
 				level := strings.ToLower(strings.TrimSpace(thinkingLevel.String()))
-				if supportsAdaptive {
+				if len(levels) > 0 {
 					switch level {
 					case "":
 					case "none":
@@ -155,7 +160,7 @@ func ConvertGeminiRequestToClaudeChecked(modelName string, inputRawJSON []byte, 
 				)
 				if thinkingBudget.Exists() {
 					budget := int(thinkingBudget.Int())
-					if supportsAdaptive {
+					if len(levels) > 0 {
 						switch budget {
 						case 0:
 							out, _ = sjson.SetBytes(out, "thinking.type", "disabled")
@@ -221,6 +226,7 @@ func ConvertGeminiRequestToClaudeChecked(modelName string, inputRawJSON []byte, 
 
 	// Contents conversion to messages with proper role mapping
 	if contents := root.Get("contents"); contents.Exists() && contents.IsArray() {
+		var thoughts assistantThoughts
 		contents.ForEach(
 			func(_, content gjson.Result) bool {
 				role := translatorcommon.GeminiContentRole(content)
@@ -256,7 +262,10 @@ func ConvertGeminiRequestToClaudeChecked(modelName string, inputRawJSON []byte, 
 				msg, _ := sjson.SetBytes([]byte(`{"role":"","content":[]}`), "role", role)
 				flush := func() {
 					if role != "assistant" {
+						clear(thoughts.seen)
 						drops.EndTurn(sendable)
+					} else if compat {
+						msg = thoughts.flush(msg)
 					}
 					messageAccumulator.Append(msg)
 				}
@@ -271,7 +280,16 @@ func ConvertGeminiRequestToClaudeChecked(modelName string, inputRawJSON []byte, 
 				if parts.IsArray() {
 					parts.ForEach(
 						func(_, part gjson.Result) bool {
-							if translatorcommon.IsGeminiThoughtPart(part) {
+							thought := translatorcommon.IsGeminiThoughtPart(part)
+							if compat && modelTurn && !translatorcommon.GeminiFunctionResponse(part).IsObject() {
+								if translatorcommon.GeminiFunctionCall(part).IsObject() {
+									switchRole("assistant")
+								}
+								if role == "assistant" && (!thought || part.Get("thought").Type == gjson.True) {
+									msg = thoughts.appendPart(msg, part, thought)
+								}
+							}
+							if thought {
 								return true
 							}
 
@@ -423,10 +441,11 @@ func ConvertGeminiRequestToClaudeChecked(modelName string, inputRawJSON []byte, 
 
 		tools.ForEach(
 			func(_, tool gjson.Result) bool {
-				if funcDecls := translatorcommon.GeminiField(
-					tool, gjson.Result.IsArray,
-					"functionDeclarations", "function_declarations",
-				); funcDecls.IsArray() {
+				field := "functionDeclarations"
+				if !tool.Get(field).IsArray() {
+					field = "function_declarations"
+				}
+				if funcDecls := tool.Get(field); funcDecls.IsArray() {
 					funcDecls.ForEach(
 						func(_, funcDecl gjson.Result) bool {
 							anthropicTool := []byte(
@@ -439,17 +458,10 @@ func ConvertGeminiRequestToClaudeChecked(modelName string, inputRawJSON []byte, 
 							if desc := funcDecl.Get("description"); desc.Exists() {
 								anthropicTool, _ = sjson.SetBytes(anthropicTool, "description", desc.String())
 							}
-							if params := funcDecl.Get("parameters"); params.Exists() && params.Type != gjson.Null {
-								cleaned := normalizeClaudeToolSchema(params, true)
-								anthropicTool, _ = sjson.SetRawBytes(anthropicTool, "input_schema", cleaned)
-							} else if params = translatorcommon.GeminiField(
-								funcDecl,
-								func(v gjson.Result) bool {
-									return v.Exists() &&
-										v.Type != gjson.Null
-								}, "parametersJsonSchema", "parameters_json_schema",
+							if params, _, proto := translatorcommon.GeminiToolParameters(
+								funcDecl, field,
 							); params.Exists() {
-								cleaned := normalizeClaudeToolSchema(params, false)
+								cleaned := normalizeClaudeToolSchema(params, proto)
 								anthropicTool, _ = sjson.SetRawBytes(anthropicTool, "input_schema", cleaned)
 							}
 

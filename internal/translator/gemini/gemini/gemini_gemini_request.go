@@ -1,9 +1,4 @@
-// Package gemini provides in-provider request normalization for Gemini API.
-// It ensures incoming requests for API version 1 beta meet minimal schema requirements
-// expected by Google's Generative Language API.
-//
-//goland:noinspection GrazieInspection
-//goland:noinspection GrazieInspection
+// Package gemini normalizes Gemini requests for version 1 beta of the Generative Language API.
 package gemini
 
 import (
@@ -34,59 +29,6 @@ func convertGeminiRequestToGemini(_ string, inputRawJSON []byte, _ bool) []byte 
 	contents := util.GetGJSONBytesNoCopy(rawJSON, "contents")
 	if !contents.Exists() {
 		return common.AttachDefaultSafetySettings(rawJSON, "safetySettings")
-	}
-
-	toolsResult := util.GetGJSONBytesNoCopy(rawJSON, "tools")
-	if toolsResult.IsArray() {
-		var toolItems [][]byte
-		toolsChanged := false
-		toolsResult.ForEach(
-			func(_, toolResult gjson.Result) bool {
-				tool := []byte(toolResult.Raw)
-				toolChanged := false
-				if declarations := toolResult.Get("functionDeclarations"); declarations.Exists() {
-					tool, _ = sjson.SetRawBytes(tool, "function_declarations", []byte(declarations.Raw))
-					tool, _ = sjson.DeleteBytes(tool, "functionDeclarations")
-					toolChanged = true
-				}
-
-				declarations := util.GetGJSONBytesNoCopy(tool, "function_declarations")
-				if declarations.IsArray() {
-					var declarationItems [][]byte
-					declarationsChanged := false
-					declarations.ForEach(
-						func(_, declarationResult gjson.Result) bool {
-							declaration := []byte(declarationResult.Raw)
-							if parameters := declarationResult.Get("parameters"); parameters.Exists() {
-								declaration, _ = sjson.SetRawBytes(
-									declaration,
-									"parametersJsonSchema",
-									translatorcommon.NormalizeGeminiSchema(parameters, true),
-								)
-								declaration, _ = sjson.DeleteBytes(declaration, "parameters")
-								declarationsChanged = true
-							}
-							declarationItems = append(declarationItems, declaration)
-							return true
-						},
-					)
-					if declarationsChanged {
-						tool, _ = sjson.SetRawBytes(
-							tool,
-							"function_declarations",
-							translatorcommon.JoinRawArray(declarationItems),
-						)
-						toolChanged = true
-					}
-				}
-				toolsChanged = toolsChanged || toolChanged
-				toolItems = append(toolItems, tool)
-				return true
-			},
-		)
-		if toolsChanged {
-			rawJSON, _ = sjson.SetRawBytes(rawJSON, "tools", translatorcommon.JoinRawArray(toolItems))
-		}
 	}
 
 	// Walk contents and fix roles
@@ -174,7 +116,7 @@ func convertGeminiRequestToGemini(_ string, inputRawJSON []byte, _ bool) []byte 
 			}
 		}
 		if jsonSchema.Exists() {
-			fields["responseJsonSchema"] = json.RawMessage(jsonSchema.Raw)
+			fields["responseJsonSchema"] = translatorcommon.NormalizeGeminiSchema(jsonSchema, false)
 		} else if protoSchema.IsObject() {
 			fields["responseJsonSchema"] = translatorcommon.NormalizeGeminiSchema(protoSchema, true)
 		}
@@ -202,10 +144,49 @@ func convertGeminiRequestToGemini(_ string, inputRawJSON []byte, _ bool) []byte 
 			}
 		}
 	}
-	out = common.CleanToolSchemas(out)
+	out = normalizeGeminiTools(out)
+	return common.AttachDefaultSafetySettings(out, "safetySettings")
+}
 
-	out = common.AttachDefaultSafetySettings(out, "safetySettings")
-	return out
+func normalizeGeminiTools(body []byte) []byte {
+	tools := util.GetGJSONBytesNoCopy(body, "tools")
+	if !tools.IsArray() {
+		return body
+	}
+	items := translatorcommon.NewRawArrayItems(tools.Get("#").Int())
+	changed := false
+	for _, tool := range tools.Array() {
+		raw := []byte(tool.Raw)
+		for _, field := range []string{"functionDeclarations", "function_declarations"} {
+			declarations := tool.Get(field)
+			if !declarations.IsArray() {
+				continue
+			}
+			functions := translatorcommon.NewRawArrayItems(declarations.Get("#").Int())
+			edited := false
+			for _, declaration := range declarations.Array() {
+				fn := translatorcommon.NormalizeGeminiDeclaration(
+					declaration,
+					field,
+					util.CleanJSONSchemaForGeminiJSONSchema,
+				)
+				if declaration.Get("eager_input_streaming").Exists() {
+					fn, _ = sjson.DeleteBytes(fn, "eager_input_streaming")
+				}
+				functions = append(functions, fn)
+				edited = edited || string(fn) != declaration.Raw
+			}
+			if edited {
+				raw = translatorcommon.SetRawArrayItems(raw, field, functions)
+				changed = true
+			}
+		}
+		items = append(items, raw)
+	}
+	if !changed {
+		return body
+	}
+	return translatorcommon.SetRawArrayItems(body, "tools", items)
 }
 
 // groupGeminiFunctionResponses keeps parallel results together without crossing an invalid content boundary.

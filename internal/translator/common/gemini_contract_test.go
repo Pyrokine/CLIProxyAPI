@@ -31,8 +31,10 @@ func TestGeminiTypedAliasesAndTerminals(t *testing.T) {
 		if got := GeminiTerminalFinish(root); got != "" {
 			t.Fatalf("placeholder %s -> %q", reason, got)
 		}
-		root = gjson.Parse(`{"response":{"candidates":[{"finishReason":` + reason +
-			`,"finish_reason":" max_tokens "}]}}`)
+		root = gjson.Parse(
+			`{"response":{"candidates":[{"finishReason":` + reason +
+				`,"finish_reason":" max_tokens "}]}}`,
+		)
 		if got := GeminiTerminalFinish(root); got != "MAX_TOKENS" {
 			t.Fatalf("alias %s -> %q", root.Raw, got)
 		}
@@ -147,8 +149,12 @@ func TestGeminiRoleAndOutputAccounting(t *testing.T) {
 			t.Fatalf("output %s -> %v", tc.raw, got)
 		}
 	}
-	usage := NormalizeGeminiUsage(gjson.Parse(`{"candidatesTokenCount":null,` +
-		`"candidates_token_count":9007199254740993,"other":true}`))
+	usage := NormalizeGeminiUsage(
+		gjson.Parse(
+			`{"candidatesTokenCount":null,` +
+				`"candidates_token_count":9007199254740993,"other":true}`,
+		),
+	)
 	if usage.Get("candidatesTokenCount").Raw != "9007199254740993" || !usage.Get("other").Bool() {
 		t.Fatalf("usage changed: %s", usage.Raw)
 	}

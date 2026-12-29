@@ -1,10 +1,3 @@
-// Package gemini provides response translation functionality for Claude Code to Gemini API compatibility.
-// This package handles the conversion of Claude Code API responses into Gemini-compatible
-// JSON format, transforming streaming events and non-streaming responses into the format
-// expected by Gemini API clients. It supports both streaming and non-streaming modes,
-// handling text content, tool calls, and usage metadata appropriately.
-//
-//goland:noinspection GrazieInspection
 package gemini
 
 import (
@@ -58,15 +51,31 @@ func rawClaudeContentBlockSignature(block gjson.Result) string {
 		"thought_signature",
 		"extra_content.google.thought_signature",
 	} {
-		if value := strings.TrimSpace(block.Get(path).String()); value != "" {
+		if value := block.Get(path).Str; strings.TrimSpace(value) != "" {
 			return value
 		}
 	}
 	return ""
 }
 
-func claudeContentBlockSignature(block gjson.Result, blockKind signature.BlockKind) string {
-	return geminiResponseSignature(rawClaudeContentBlockSignature(block), blockKind)
+func (s *convertAnthropicResponseToGeminiParams) toolSignature(block gjson.Result) string {
+	raw := rawClaudeContentBlockSignature(block)
+	if !s.Compat {
+		return geminiResponseSignature(raw, signature.BlockKindGeminiFunctionCall)
+	}
+	pending := s.PendingToolSignature
+	s.PendingToolSignature = ""
+	if raw == "" {
+		return pending
+	}
+	if value, ok := signature.CompatibleSignatureForProvider(
+		signature.ProviderGemini,
+		raw, signature.BlockKindGeminiFunctionCall,
+	); ok &&
+		!signature.IsGeminiBypass(value) {
+		return value
+	}
+	return encodeCompatSignature(raw)
 }
 
 func appendClaudeThinkingSignature(
@@ -74,8 +83,10 @@ func appendClaudeThinkingSignature(
 	index int,
 	fragment string,
 ) {
-	fragment = strings.TrimSpace(fragment)
-	if state == nil || fragment == "" {
+	if !state.Compat {
+		fragment = strings.TrimSpace(fragment)
+	}
+	if !state.Compat && fragment == "" {
 		return
 	}
 	if state.ThinkingSignatures == nil {
@@ -98,6 +109,10 @@ func takeGeminiThinkingSignature(state *convertAnthropicResponseToGeminiParams, 
 	if builder == nil {
 		return ""
 	}
+	if state.Compat {
+		state.PendingToolSignature = encodeCompatSignature(builder.String())
+		return state.PendingToolSignature
+	}
 	return geminiResponseSignature(builder.String(), signature.BlockKindGeminiModelPart)
 }
 
@@ -107,11 +122,13 @@ func takeGeminiThinkingSignature(state *convertAnthropicResponseToGeminiParams, 
 // from Claude Code format to Gemini format, particularly for handling tool calls that span
 // multiple streaming events.
 type convertAnthropicResponseToGeminiParams struct {
-	Model             string
-	CreatedAt         int64
-	ResponseID        string
-	LastStorageOutput []byte
-	IsStreaming       bool
+	Model                string
+	CreatedAt            int64
+	ResponseID           string
+	LastStorageOutput    []byte
+	IsStreaming          bool
+	Compat               bool
+	PendingToolSignature string
 
 	// Streaming state for tool_use assembly
 	// Keyed by content_block index from Claude SSE events
@@ -160,20 +177,21 @@ func geminiClaudeFinishReason(reason string) string {
 //
 // noinspection GoErrorStringFormat
 func ConvertClaudeResponseToGemini(
-	_ context.Context,
+	ctx context.Context,
 	modelName string,
 	originalRequestRawJSON, _, rawJSON []byte,
 	param *any,
 ) [][]byte {
+	param = translatorcommon.StreamState(param)
 	if *param == nil {
 		*param = &convertAnthropicResponseToGeminiParams{
-			Model:      modelName,
-			CreatedAt:  0,
-			ResponseID: "",
-			ToolNames:  geminiClaudeToolNameMap(originalRequestRawJSON),
+			Model:     modelName,
+			Compat:    translatorcommon.ClaudeGeminiCompat(ctx),
+			ToolNames: geminiClaudeToolNameMap(originalRequestRawJSON),
 		}
 	}
 
+	params := (*param).(*convertAnthropicResponseToGeminiParams)
 	if !bytes.HasPrefix(rawJSON, dataTag) {
 		return [][]byte{}
 	}
@@ -188,45 +206,50 @@ func ConvertClaudeResponseToGemini(
 		`me":"","responseId":""}`))
 
 	// Set model version
-	if (*param).(*convertAnthropicResponseToGeminiParams).Model != "" {
+	if params.Model != "" {
 		// Map Claude model names back to Gemini model names
 		template, _ = sjson.SetBytes(
 			template,
 			"modelVersion",
-			(*param).(*convertAnthropicResponseToGeminiParams).Model,
+			params.Model,
 		)
 	}
 
 	// Set response ID and creation time
-	if (*param).(*convertAnthropicResponseToGeminiParams).ResponseID != "" {
+	if params.ResponseID != "" {
 		template, _ = sjson.SetBytes(
-			template, "responseId", (*param).(*convertAnthropicResponseToGeminiParams).ResponseID,
+			template, "responseId", params.ResponseID,
 		)
 	}
 
 	// Set creation time to current time if not provided
-	if (*param).(*convertAnthropicResponseToGeminiParams).CreatedAt == 0 {
-		(*param).(*convertAnthropicResponseToGeminiParams).CreatedAt = time.Now().Unix()
+	if params.CreatedAt == 0 {
+		params.CreatedAt = time.Now().Unix()
 	}
 	template, _ = sjson.SetBytes(
 		template, "createTime",
-		time.Unix((*param).(*convertAnthropicResponseToGeminiParams).CreatedAt, 0).Format(time.RFC3339Nano),
+		time.Unix(params.CreatedAt, 0).Format(time.RFC3339Nano),
 	)
 
 	switch eventType {
 	case "message_start":
+		params.PendingToolSignature = ""
+		clear(params.ThinkingSignatures)
+		clear(params.ToolUseNames)
+		clear(params.ToolUseIDs)
+		clear(params.ToolUseArgs)
+		clear(params.ToolUseSignatures)
 		// Initialize response with message metadata when a new message begins
 		if message := root.Get("message"); message.Exists() {
-			(*param).(*convertAnthropicResponseToGeminiParams).ResponseID = message.Get("id").String()
-			(*param).(*convertAnthropicResponseToGeminiParams).Model = message.Get("model").String()
-			(*param).(*convertAnthropicResponseToGeminiParams).Usage = []byte(message.Get("usage").Raw)
+			params.ResponseID = message.Get("id").String()
+			params.Model = message.Get("model").String()
+			params.Usage = []byte(message.Get("usage").Raw)
 		}
 		return [][]byte{}
 
 	case "content_block_start":
 		// Start of a content block - record tool_use or thinking state.
 		if cb := root.Get("content_block"); cb.Exists() {
-			params := (*param).(*convertAnthropicResponseToGeminiParams)
 			idx := int(root.Get("index").Int())
 			switch cb.Get("type").String() {
 			case "tool_use":
@@ -242,17 +265,21 @@ func ConvertClaudeResponseToGemini(
 					}
 					params.ToolUseIDs[idx] = toolID
 				}
-				if thoughtSignature := claudeContentBlockSignature(
-					cb,
-					signature.BlockKindGeminiFunctionCall,
-				); thoughtSignature != "" {
+				if thoughtSignature := params.toolSignature(cb); thoughtSignature != "" {
 					if params.ToolUseSignatures == nil {
 						params.ToolUseSignatures = map[int]string{}
 					}
 					params.ToolUseSignatures[idx] = thoughtSignature
 				}
 			case "thinking":
+				params.PendingToolSignature = ""
+				delete(params.ThinkingSignatures, idx)
 				appendClaudeThinkingSignature(params, idx, rawClaudeContentBlockSignature(cb))
+				if initial := cb.Get("thinking").Str; params.Compat && initial != "" {
+					part, _ := sjson.SetBytes([]byte(`{"thought":true}`), "text", initial)
+					template, _ = sjson.SetRawBytes(template, "candidates.0.content.parts.-1", part)
+					return [][]byte{template}
+				}
 			}
 		}
 		return [][]byte{}
@@ -272,29 +299,27 @@ func ConvertClaudeResponseToGemini(
 				}
 			case "thinking_delta":
 				// Thinking/reasoning content delta for models with reasoning capabilities
-				if text := delta.Get("thinking"); text.Exists() && text.String() != "" {
+				if text := delta.Get("thinking"); text.Str != "" {
 					thinkingPart := []byte(`{"thought":true,"text":""}`)
 					thinkingPart, _ = sjson.SetBytes(thinkingPart, "text", text.String())
 					template, _ = sjson.SetRawBytes(template, "candidates.0.content.parts.-1", thinkingPart)
 				}
 			case "signature_delta":
 				idx := int(root.Get("index").Int())
-				appendClaudeThinkingSignature(
-					(*param).(*convertAnthropicResponseToGeminiParams),
-					idx,
-					delta.Get("signature").String(),
-				)
+				if !params.Compat || params.ThinkingSignatures[idx] != nil {
+					appendClaudeThinkingSignature(params, idx, delta.Get("signature").Str)
+				}
 				return [][]byte{}
 			case "input_json_delta":
 				// Tool use input delta - accumulate partial_JSON by index for later assembly at content_block_stop
 				idx := int(root.Get("index").Int())
-				if (*param).(*convertAnthropicResponseToGeminiParams).ToolUseArgs == nil {
-					(*param).(*convertAnthropicResponseToGeminiParams).ToolUseArgs = map[int]*strings.Builder{}
+				if params.ToolUseArgs == nil {
+					params.ToolUseArgs = map[int]*strings.Builder{}
 				}
-				b, ok := (*param).(*convertAnthropicResponseToGeminiParams).ToolUseArgs[idx]
+				b, ok := params.ToolUseArgs[idx]
 				if !ok || b == nil {
 					bb := &strings.Builder{}
-					(*param).(*convertAnthropicResponseToGeminiParams).ToolUseArgs[idx] = bb
+					params.ToolUseArgs[idx] = bb
 					b = bb
 				}
 				if pj := delta.Get("partial_json"); pj.Exists() {
@@ -310,7 +335,6 @@ func ConvertClaudeResponseToGemini(
 		idx := int(root.Get("index").Int())
 		// Claude's content_block_stop often doesn't include content_block payload (see docs/response-claude.txt)
 		// So we finalize using accumulated state captured during content_block_start and input_json_delta.
-		params := (*param).(*convertAnthropicResponseToGeminiParams)
 		name := ""
 		if params.ToolUseNames != nil {
 			name = params.ToolUseNames[idx]
@@ -364,7 +388,6 @@ func ConvertClaudeResponseToGemini(
 			}
 		}
 
-		params := (*param).(*convertAnthropicResponseToGeminiParams)
 		if usage := root.Get("usage"); usage.Exists() {
 			if len(params.Usage) == 0 {
 				params.Usage = []byte(`{}`)
@@ -422,7 +445,7 @@ func ConvertClaudeResponseToGemini(
 			errorMsg = "Unknown error occurred"
 		}
 		//lint:ignore ST1005 Claude 是供应商专名，保留已有错误前缀
-		(*param).(*convertAnthropicResponseToGeminiParams).err = fmt.Errorf("Claude response: %s", errorMsg)
+		params.err = fmt.Errorf("Claude response: %s", errorMsg)
 
 		// Create error response in Gemini format
 		errorResponse := []byte(`{"error":{"code":400,"message":"","status":"INVALID_ARGUMENT"}}`)
@@ -461,15 +484,21 @@ func ConvertClaudeResponseToGeminiNonStream(
 	}
 	*param = &convertAnthropicResponseToGeminiParams{
 		Model: modelName, ToolNames: geminiClaudeToolNameMap(originalRequestRawJSON),
+		Compat: translatorcommon.ClaudeGeminiCompat(ctx),
 	}
 	params := (*param).(*convertAnthropicResponseToGeminiParams)
 	template := []byte((`{"candidates":[{"content":{"role":"model","parts":[]}}],"usageMetadata` +
 		`":{"trafficType":"PROVISIONED_THROUGHPUT"},"modelVersion":"","createTi` +
 		`me":"","responseId":""}`))
 	template, _ = sjson.SetBytes(template, "modelVersion", modelName)
-	var allParts [][]byte
+	var allParts, pendingParts [][]byte
+	flushParts := func() {
+		allParts = append(allParts, consolidateParts(pendingParts)...)
+		pendingParts = nil
+	}
 	feed := func(event []byte) {
-		if !gjson.ValidBytes(bytes.TrimSpace(bytes.TrimPrefix(event, dataTag))) {
+		body := bytes.TrimSpace(bytes.TrimPrefix(event, dataTag))
+		if !gjson.ValidBytes(body) {
 			params.err = fmt.Errorf("invalid Claude response event JSON")
 			return
 		}
@@ -478,13 +507,17 @@ func ConvertClaudeResponseToGeminiNonStream(
 		) {
 			root := gjson.ParseBytes(chunk)
 			for _, part := range root.Get("candidates.0.content.parts").Array() {
-				allParts = append(allParts, []byte(part.Raw))
+				pendingParts = append(pendingParts, []byte(part.Raw))
 			}
 			for _, path := range []string{"usageMetadata", "candidates.0.finishReason", "createTime", "responseId"} {
 				if value := root.Get(path); value.Exists() {
 					template, _ = sjson.SetRawBytes(template, path, []byte(value.Raw))
 				}
 			}
+		}
+		// Neighboring Claude thinking blocks may carry different signatures.
+		if params.Compat && gjson.GetBytes(body, "type").Str == "content_block_stop" {
+			flushParts()
 		}
 	}
 	if native := gjson.ParseBytes(rawJSON); gjson.ValidBytes(rawJSON) &&
@@ -501,9 +534,11 @@ func ConvertClaudeResponseToGeminiNonStream(
 			case "text":
 				delta, _ = sjson.SetBytes([]byte(`{"type":"text_delta"}`), "text", block.Get("text").String())
 			case "thinking":
-				delta, _ = sjson.SetBytes(
-					[]byte(`{"type":"thinking_delta"}`), "thinking", block.Get("thinking").String(),
-				)
+				if !params.Compat {
+					delta, _ = sjson.SetBytes(
+						[]byte(`{"type":"thinking_delta"}`), "thinking", block.Get("thinking").String(),
+					)
+				}
 			case "tool_use":
 				delta, _ = sjson.SetBytes(
 					[]byte(`{"type":"input_json_delta"}`),
@@ -572,7 +607,8 @@ func ConvertClaudeResponseToGeminiNonStream(
 			template, _ = sjson.SetBytes(template, "usageMetadata.thoughtsTokenCount", thinking.Int())
 		}
 	}
-	for _, part := range consolidateParts(allParts) {
+	flushParts()
+	for _, part := range allParts {
 		template, _ = sjson.SetRawBytes(template, "candidates.0.content.parts.-1", part)
 	}
 	return template

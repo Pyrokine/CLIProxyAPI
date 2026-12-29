@@ -8,6 +8,7 @@ import (
 
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/config"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/registry"
+	claudegemini "github.com/Pyrokine/CLIProxyAPI/v6/internal/translator/claude/gemini"
 	chatcompletionsclaude "github.com/Pyrokine/CLIProxyAPI/v6/internal/translator/claude/openai/chat-completions"
 	responsesclaude "github.com/Pyrokine/CLIProxyAPI/v6/internal/translator/claude/openai/responses"
 	codexclaude "github.com/Pyrokine/CLIProxyAPI/v6/internal/translator/codex/claude"
@@ -36,6 +37,11 @@ var apiKeyCompatRequestRegistry = func() *sdktranslator.Registry {
 		func(ctx context.Context, req sdktranslator.RequestEnvelope) sdktranslator.RequestEnvelope {
 			return geminiclaude.ConvertClaudeRequestToGeminiEnvelope(ctx, req, true)
 		},
+	)
+	registry.RegisterCheckedRequest(
+		sdktranslator.FormatGemini,
+		sdktranslator.FormatClaude,
+		claudegemini.ConvertGeminiRequestToClaudeWithCompat,
 	)
 	registry.RegisterCheckedRequest(
 		sdktranslator.FormatClaude,

@@ -289,15 +289,19 @@ func AlignClaudeGeminiUserRun(contents [][]byte, start int, pendingToolUseIDs []
 	return append(contents[:start], merged...)
 }
 
-// ClaudeGeminiMessageRole maps Claude message roles to the Gemini conversation roles.
-func ClaudeGeminiMessageRole(role string) string {
-	switch role {
+// ClaudeGeminiMessageRole returns both the source role and its Gemini equivalent.
+func ClaudeGeminiMessageRole(message gjson.Result) (original, role string, ok bool) {
+	value := message.Get("role")
+	if value.Type != gjson.String {
+		return "", "", false
+	}
+	switch value.Str {
 	case "assistant":
-		return "model"
+		return value.Str, "model", true
 	case "system", "developer":
-		return "user"
+		return value.Str, "user", true
 	default:
-		return role
+		return value.Str, value.Str, true
 	}
 }
 

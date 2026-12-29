@@ -806,31 +806,17 @@ func (resolver claudeMCPAliasResolver) resolve(name string) (string, bool, error
 		}
 	}
 	if matchCount == 0 {
-		var suffixMatches []claudeMCPAliasEntry
+		longest := -1
 		for _, entry := range resolver.aliases {
-			if entry.parts.server == server && strings.HasSuffix(normalizedName, "_"+entry.parts.semantic) {
-				suffixMatches = append(suffixMatches, entry)
+			if entry.parts.server != server || !strings.HasSuffix(normalizedName, "_"+entry.parts.semantic) {
+				continue
 			}
-		}
-		if len(suffixMatches) == 1 {
-			matchedOriginal = suffixMatches[0].original
-			matchCount = 1
-		} else if len(suffixMatches) > 1 {
-			longest := suffixMatches[0]
-			tie := false
-			for _, candidate := range suffixMatches[1:] {
-				if len(candidate.parts.semantic) > len(longest.parts.semantic) {
-					longest = candidate
-					tie = false
-				} else if len(candidate.parts.semantic) == len(longest.parts.semantic) {
-					tie = true
-				}
-			}
-			if !tie {
-				matchedOriginal = longest.original
+			if length := len(entry.parts.semantic); length > longest {
+				longest = length
+				matchedOriginal = entry.original
 				matchCount = 1
-			} else {
-				matchCount = len(suffixMatches)
+			} else if length == longest {
+				matchCount++
 			}
 		}
 		if matchCount == 1 {
