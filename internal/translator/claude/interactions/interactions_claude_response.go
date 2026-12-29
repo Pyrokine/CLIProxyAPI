@@ -44,11 +44,7 @@ func convertClaudeResponseToInteractions(
 	originalRequestRawJSON, _, rawJSON []byte,
 	param *any,
 ) [][]byte {
-
-	if param == nil {
-		var local any
-		param = &local
-	}
+	param = translatorcommon.StreamState(param)
 	if *param == nil {
 		*param = &claudeToInteractionsStreamState{
 			Model: modelName,

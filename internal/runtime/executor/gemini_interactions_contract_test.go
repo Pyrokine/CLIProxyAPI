@@ -272,8 +272,10 @@ func TestGeminiInteractionsPreservesOrdinaryAutomationTools(t *testing.T) {
 							sent, "tools.0.name",
 						).String() != "mcp__codex_app__automation_update" ||
 							gjson.GetBytes(
-								sent, "generation_config.tool_choice.name",
-							).String() != "mcp__codex_app__automation_update" {
+								sent, "generation_config.tool_choice.allowed_tools.tools.0",
+							).String() != "mcp__codex_app__automation_update" ||
+							gjson.GetBytes(sent, "generation_config.tool_choice.allowed_tools.mode").Str != "any" ||
+							gjson.GetBytes(sent, "generation_config.tool_choice.allowed_tools.tools.#").Int() != 1 {
 							t.Fatalf("ordinary Gemini declaration or forced choice was removed: %s", sent)
 						}
 						if gjson.GetBytes(

@@ -43,11 +43,7 @@ func convertAntigravityResponseToInteractions(
 	originalRequestRawJSON, _, rawJSON []byte,
 	param *any,
 ) [][]byte {
-
-	if param == nil {
-		var local any
-		param = &local
-	}
+	param = translatorcommon.StreamState(param)
 	if *param == nil {
 		*param = &antigravityToInteractionsStreamState{
 			ID:          translatorcommon.ResponseID("", "interaction_"),
@@ -88,14 +84,7 @@ func convertAntigravityResponseToInteractions(
 			continue
 		}
 		if !st.Started {
-			if id := translatorcommon.GeminiField(
-				root, func(v gjson.Result) bool { return v.Type == gjson.String && strings.TrimSpace(v.Str) != "" },
-				"responseId", "response_id",
-			); id.Exists() {
-				st.ID = strings.Clone(id.Str)
-			}
-			out = appendAntigravityInteractionsCreated(out, st, modelName)
-			out = appendAntigravityInteractionsStatusUpdate(out, st)
+			out, st.ID = translatorcommon.AppendGeminiInteractionsStart(out, root, st.ID, modelName)
 			st.Started = true
 		}
 		if errNode := root.Get("error"); errNode.IsObject() {
@@ -234,32 +223,6 @@ func restoreInteractionsFunctionNames(root gjson.Result, nameMap map[string]stri
 
 func antigravityInteractionsFinishReason(root gjson.Result) string {
 	return translatorcommon.GeminiTerminalFinish(root)
-}
-
-func appendAntigravityInteractionsCreated(
-	out [][]byte,
-	st *antigravityToInteractionsStreamState,
-	modelName string,
-) [][]byte {
-	created := []byte(
-		(`{"interaction":{"id":"","status":"in_progress","object":"interaction",` +
-			`"model":""},"event_type":` +
-			`"interaction.created"}`),
-	)
-	created, _ = sjson.SetBytes(created, "interaction.id", st.ID)
-	created, _ = sjson.SetBytes(created, "interaction.model", modelName)
-	return append(out, translatorcommon.SSEEventData("interaction.created", created))
-}
-
-func appendAntigravityInteractionsStatusUpdate(
-	out [][]byte,
-	st *antigravityToInteractionsStreamState,
-) [][]byte {
-	statusUpdate := []byte(
-		`{"interaction_id":"","status":"in_progress","event_type":"interaction.status_update"}`,
-	)
-	statusUpdate, _ = sjson.SetBytes(statusUpdate, "interaction_id", st.ID)
-	return append(out, translatorcommon.SSEEventData("interaction.status_update", statusUpdate))
 }
 
 func appendAntigravityInteractionsCompleted(

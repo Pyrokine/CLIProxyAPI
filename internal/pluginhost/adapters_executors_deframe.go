@@ -59,6 +59,17 @@ func executorStreamTerminal(data []byte) bool {
 		return true
 	}
 	record := gjson.ParseBytes(data)
+	switch record.Get("event_type").Str {
+	case "interaction.completed",
+		"interaction.done",
+		"interaction.failed",
+		"interaction.cancelled",
+		"interaction.canceled",
+		"response.failed",
+		"error",
+		"finish":
+		return true
+	}
 	switch record.Get("type").String() {
 	case "response.completed",
 		"response.done",
@@ -97,6 +108,9 @@ func executorStreamHasOutput(data []byte) bool {
 		return false
 	}
 	record := gjson.ParseBytes(data)
+	if record.Get("event_type").Str != "" || record.Get("interaction").IsObject() || record.Get("error").IsObject() {
+		return translatorcommon.InteractionsTokenEvent(record)
+	}
 	event := record.Get("type").String()
 	if event == "response.output_item.done" {
 		return helps.ResponsesOutputItemHasToken(record.Get("item"))

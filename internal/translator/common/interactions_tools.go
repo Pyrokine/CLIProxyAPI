@@ -19,13 +19,17 @@ func GeminiToolFromInteractions(tool gjson.Result) map[string]any {
 	for key, value := range tool.Map() {
 		values[key] = json.RawMessage(value.Raw)
 	}
+	hasDeclarations := tool.Get("functionDeclarations").IsArray() || tool.Get("function_declarations").IsArray()
+	if hasDeclarations {
+		delete(values, "type")
+	}
 	for _, mapping := range []struct{ typ, native string }{
 		{"url_context", "urlContext"},
 		{"code_execution", "codeExecution"},
 		{"google_search", "googleSearch"},
 		{"web_search", "googleSearch"},
 	} {
-		if tool.Get("type").String() == mapping.typ {
+		if !hasDeclarations && tool.Get("type").String() == mapping.typ {
 			config := tool.Get(mapping.typ)
 			if !config.IsObject() && mapping.typ == "web_search" {
 				config = tool.Get("google_search")
@@ -39,7 +43,7 @@ func GeminiToolFromInteractions(tool gjson.Result) map[string]any {
 			}
 			return map[string]any{mapping.native: value}
 		}
-		if tool.Get("type").String() == "" {
+		if hasDeclarations || tool.Get("type").String() == "" {
 			if value, exists := values[mapping.typ]; exists {
 				if _, nativeExists := values[mapping.native]; !nativeExists {
 					values[mapping.native] = value

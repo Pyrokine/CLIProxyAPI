@@ -41,13 +41,7 @@ func convertInteractionsRequestToGemini(modelName string, inputRawJSON []byte, s
 
 func convertInteractionsRequestToGeminiChecked(modelName string, inputRawJSON []byte, _ bool) ([]byte, error) {
 	root := gjson.ParseBytes(inputRawJSON)
-	convertPart := func(part gjson.Result, native bool) []byte {
-		if native {
-			return translatorcommon.GeminiInteractionsNativePart(part)
-		}
-		return interactionsContentPartToGeminiPart(part, false)
-	}
-	input, err := translatorcommon.PrepareGeminiInteractionsInput(root.Get("input"), convertPart)
+	input, err := translatorcommon.PrepareGeminiInteractionsInput(root.Get("input"), geminiInputPart)
 	if err != nil {
 		return nil, err
 	}
@@ -62,7 +56,7 @@ func convertInteractionsRequestToGeminiChecked(modelName string, inputRawJSON []
 	if err != nil {
 		return nil, err
 	}
-	out = copyInteractionsToolChoice(out, root)
+	out = translatorcommon.ReadInteractionsToolChoice(root, nil).SetGemini(out, "", nil)
 	out = copyInteractionsServiceTier(out, root)
 	if input.Exists() {
 		out = appendInteractionsInputItem(out, input, "user")
@@ -95,6 +89,7 @@ func convertGeminiRequestToInteractionsChecked(
 		out = normalizeGeminiThinkingConfigForInteractions(out)
 	}
 	var err error
+	out = copyGeminiToolConfigToInteractions(out, root)
 	out, err = copyGeminiToolsToInteractions(out, root)
 	if err != nil {
 		return nil, err
@@ -328,7 +323,7 @@ func copyGeminiToolsToInteractions(out []byte, root gjson.Result) ([]byte, error
 					normalized = append(normalized, entry)
 				}
 			}
-			if name := tool.Get("name"); name.Exists() {
+			if name := tool.Get("name"); name.Exists() && translatorcommon.IsInteractionsFunction(tool) {
 				normalized = append(normalized, interactionsFunctionTool(tool, name.String(), false))
 				return true
 			}
@@ -395,6 +390,7 @@ func convertGeminiResponseToInteractionsStream(
 	_, _, rawJSON []byte,
 	param *any,
 ) [][]byte {
+	param = translatorcommon.StreamState(param)
 	if *param == nil {
 		*param = &streamState{ID: fmt.Sprintf("interaction_%d", time.Now().UnixNano())}
 	}
@@ -427,14 +423,7 @@ func convertGeminiResponseToInteractionsStream(
 	}
 	var out [][]byte
 	if !st.Started {
-		if id := translatorcommon.GeminiField(
-			root, func(v gjson.Result) bool { return v.Type == gjson.String && strings.TrimSpace(v.Str) != "" },
-			"responseId", "response_id",
-		); id.Exists() {
-			st.ID = strings.Clone(id.Str)
-		}
-		out = appendInteractionsCreated(out, st, modelName)
-		out = appendInteractionsStatusUpdate(out, st)
+		out, st.ID = translatorcommon.AppendGeminiInteractionsStart(out, root, st.ID, modelName)
 		st.Started = true
 	}
 	if errNode := root.Get("error"); errNode.IsObject() {
@@ -489,25 +478,6 @@ func hasInteractionsGeminiStreamUsage(root gjson.Result) bool {
 		}
 	}
 	return false
-}
-
-func appendInteractionsCreated(out [][]byte, st *streamState, modelName string) [][]byte {
-	created := []byte(
-		(`{"interaction":{"id":"","status":"in_progress","object":"interaction",` +
-			`"model":""},"event_type":` +
-			`"interaction.created"}`),
-	)
-	created, _ = sjson.SetBytes(created, "interaction.id", st.ID)
-	created, _ = sjson.SetBytes(created, "interaction.model", modelName)
-	return append(out, translatorcommon.SSEEventData("interaction.created", created))
-}
-
-func appendInteractionsStatusUpdate(out [][]byte, st *streamState) [][]byte {
-	statusUpdate := []byte(
-		`{"interaction_id":"","status":"in_progress","event_type":"interaction.status_update"}`,
-	)
-	statusUpdate, _ = sjson.SetBytes(statusUpdate, "interaction_id", st.ID)
-	return append(out, translatorcommon.SSEEventData("interaction.status_update", statusUpdate))
 }
 
 func appendInteractionsCompleted(out [][]byte, st *streamState, modelName string, root gjson.Result) [][]byte {
@@ -584,6 +554,7 @@ func copyInteractionsGenerationConfig(out []byte, root gjson.Result) []byte {
 }
 
 func normalizeInteractionsGenerationConfig(out []byte) []byte {
+	out, _ = sjson.DeleteBytes(out, "generationConfig.tool_choice")
 	if toolChoice := gjson.GetBytes(out, "generationConfig.toolChoice"); toolChoice.Exists() {
 		out, _ = sjson.DeleteBytes(out, "generationConfig.toolChoice")
 	}
@@ -659,57 +630,48 @@ func interactionsThinkingSummariesIncludeThoughts(summary gjson.Result) (bool, b
 	}
 }
 
-func copyInteractionsToolChoice(out []byte, root gjson.Result) []byte {
-	toolChoice := root.Get("tool_choice")
-	if !toolChoice.Exists() {
-		toolChoice = root.Get("generation_config.tool_choice")
-	}
-	if !toolChoice.Exists() {
-		toolChoice = root.Get("generationConfig.toolChoice")
-	}
-	if !toolChoice.Exists() {
+func copyGeminiToolConfigToInteractions(out []byte, root gjson.Result) []byte {
+	cfg := translatorcommon.GeminiField(
+		root,
+		gjson.Result.IsObject,
+		"toolConfig.functionCallingConfig",
+		"toolConfig.function_calling_config",
+		"tool_config.functionCallingConfig",
+		"tool_config.function_calling_config",
+	)
+	if !cfg.Exists() {
 		return out
 	}
-	mode := ""
-	var allowedNames []string
-	if toolChoice.Type == gjson.String {
-		switch strings.ToLower(strings.TrimSpace(toolChoice.String())) {
-		case "none":
-			mode = "NONE"
-		case "auto":
-			mode = "AUTO"
-		case "required", "any":
-			mode = "ANY"
-		}
-	} else if toolChoice.IsObject() {
-		toolType := strings.ToLower(strings.TrimSpace(toolChoice.Get("type").String()))
-		switch toolType {
-		case "none":
-			mode = "NONE"
-		case "auto":
-			mode = "AUTO"
-		case "required", "any":
-			mode = "ANY"
-		case "function":
-			mode = "ANY"
-			if name := strings.TrimSpace(toolChoice.Get("function.name").String()); name != "" {
-				allowedNames = append(allowedNames, name)
-			}
-		case "tool":
-			mode = "ANY"
-			if name := strings.TrimSpace(toolChoice.Get("name").String()); name != "" {
-				allowedNames = append(allowedNames, name)
-			}
-		}
+	var choice translatorcommon.InteractionsToolChoice
+	value := cfg.Get("mode")
+	mode := strings.ToLower(strings.TrimSpace(value.String()))
+	if value.Type == gjson.Number {
+		mode = value.Raw
 	}
-	if mode == "" {
+	switch mode {
+	case "", "0", "mode_unspecified":
+	case "1", "auto":
+		choice.Mode = "auto"
+	case "2", "any":
+		choice.Mode = "any"
+	case "3", "none":
+		choice.Mode = "none"
+		return choice.SetInteractions(out)
+	case "4", "validated":
+		choice.Mode = "validated"
+	default:
 		return out
 	}
-	out, _ = sjson.SetBytes(out, "toolConfig.functionCallingConfig.mode", mode)
-	if len(allowedNames) > 0 {
-		out, _ = sjson.SetBytes(out, "toolConfig.functionCallingConfig.allowedFunctionNames", allowedNames)
+	names := translatorcommon.GeminiField(cfg, gjson.Result.IsArray, "allowedFunctionNames", "allowed_function_names")
+	for _, name := range names.Array() {
+		if text := strings.TrimSpace(name.Str); text != "" {
+			choice.Names = append(choice.Names, text)
+		}
 	}
-	return out
+	if choice.Mode == "" && len(choice.Names) > 0 {
+		choice.Mode = "auto"
+	}
+	return choice.SetInteractions(out)
 }
 
 func copyInteractionsServiceTier(out []byte, root gjson.Result) []byte {
@@ -756,25 +718,32 @@ func copyInteractionsTools(out []byte, root gjson.Result) ([]byte, error) {
 				normalized = append(normalized, json.RawMessage(tool.Raw))
 				return true
 			}
-			if tool.Get("functionDeclarations").Exists() {
+			decls := translatorcommon.GeminiField(
+				tool,
+				gjson.Result.IsArray,
+				"functionDeclarations",
+				"function_declarations",
+			)
+			if decls.IsArray() {
+				declarations := make([]json.RawMessage, 0, decls.Get("#").Int())
+				for _, decl := range decls.Array() {
+					declarations = append(declarations, geminiInteractionDeclaration(decl))
+				}
+				entry["functionDeclarations"] = declarations
 				delete(entry, "function_declarations")
-			} else if decls := tool.Get("function_declarations"); decls.IsArray() {
-				entry["functionDeclarations"] = json.RawMessage(decls.Raw)
-				delete(entry, "function_declarations")
-			} else if name := tool.Get("name"); name.Exists() &&
-				(tool.Get("type").String() ==
-					"function" ||
-					tool.Get("type").String() ==
-						"") {
+			} else if name := tool.Get("name"); name.Exists() && translatorcommon.IsInteractionsFunction(tool) {
 				decl := map[string]any{"name": name.String()}
 				if desc := tool.Get("description"); desc.Exists() {
 					decl["description"] = desc.String()
 				}
-				if params := tool.Get("parameters"); params.Exists() {
-					decl["parameters"] = json.RawMessage(params.Raw)
+				if params, _, proto := translatorcommon.GeminiToolParameters(tool, ""); params.Exists() {
+					schema := translatorcommon.NormalizeInteractionsSchema(params, proto)
+					decl["parametersJsonSchema"] = json.RawMessage(schema)
 				}
 				entry["functionDeclarations"] = []map[string]any{decl}
-				for _, key := range []string{"type", "name", "description", "parameters"} {
+				for _, key := range []string{
+					"type", "name", "description", "parameters", "parametersJsonSchema", "parameters_json_schema",
+				} {
 					delete(entry, key)
 				}
 			}
@@ -789,10 +758,39 @@ func copyInteractionsTools(out []byte, root gjson.Result) ([]byte, error) {
 	return sjson.SetRawBytes(out, "tools", raw)
 }
 
-func appendInteractionsInputItem(out []byte, item gjson.Result, defaultRole string) []byte {
-	if item.Type == gjson.String {
-		return appendGeminiTextContent(out, defaultRole, item.String())
+func geminiInteractionDeclaration(decl gjson.Result) []byte {
+	out := []byte(decl.Raw)
+	params, proto := interactionDeclarationParameters(decl)
+	if proto && translatorcommon.GeminiProtoParameters(params) {
+		out, _ = sjson.DeleteBytes(out, "parametersJsonSchema")
+		out, _ = sjson.DeleteBytes(out, "parameters_json_schema")
+		return out
 	}
+	out, _ = sjson.DeleteBytes(out, "parameters")
+	out, _ = sjson.DeleteBytes(out, "parameters_json_schema")
+	if params.Exists() {
+		schema := translatorcommon.NormalizeInteractionsSchema(params, proto)
+		out, _ = sjson.SetRawBytes(out, "parametersJsonSchema", schema)
+	} else {
+		out, _ = sjson.DeleteBytes(out, "parametersJsonSchema")
+	}
+	return out
+}
+
+// In a native function declaration, an explicit JSON schema takes precedence over parameters.
+func interactionDeclarationParameters(decl gjson.Result) (gjson.Result, bool) {
+	for _, key := range []string{"parametersJsonSchema", "parameters_json_schema"} {
+		if params := decl.Get(key); params.IsObject() || params.IsBool() {
+			return params, false
+		}
+	}
+	if params := decl.Get("parameters"); params.IsObject() {
+		return params, true
+	}
+	return gjson.Result{}, false
+}
+
+func appendInteractionsInputItem(out []byte, item gjson.Result, defaultRole string) []byte {
 	defaultRole = interactionsGeminiContentRole(item.Get("role").String(), defaultRole)
 	if steps := item.Get("steps"); steps.Exists() && steps.IsArray() {
 		var contentItems [][]byte
@@ -839,50 +837,18 @@ func appendInteractionsInputItem(out []byte, item gjson.Result, defaultRole stri
 	case "function_result":
 		out, _ = sjson.SetRawBytes(out, "contents.-1", translatorcommon.GeminiContentFromInteractionsResult(item))
 		return out
-	case "user_input", "":
-		if item.Get("parts").Exists() {
-			return appendInteractionsNativeContent(out, item, defaultRole)
-		}
-		return appendInteractionsContentList(out, defaultRole, item.Get("content"))
-	default:
-		if item.Get("parts").Exists() {
-			return appendInteractionsNativeContent(out, item, defaultRole)
-		}
-		if item.Get("content").Exists() {
-			return appendInteractionsContentList(out, defaultRole, item.Get("content"))
-		}
-		if text := item.Get("text"); text.Exists() {
-			return appendGeminiTextContent(out, defaultRole, text.String())
-		}
 	}
-	return out
+	return translatorcommon.AppendGeminiInteractionInput(out, "contents.-1", defaultRole, item, geminiInputPart)
 }
 
-func appendInteractionsNativeContent(out []byte, item gjson.Result, defaultRole string) []byte {
-	parts := item.Get("parts")
-	if !parts.Exists() || !parts.IsArray() {
-		return out
+func geminiInputPart(part gjson.Result, native bool) []byte {
+	if !native {
+		return interactionsContentPartToGeminiPart(part, false)
 	}
-	role := interactionsGeminiContentRole(item.Get("role").String(), defaultRole)
-	contentObj := []byte(`{"role":"","parts":[]}`)
-	contentObj, _ = sjson.SetBytes(contentObj, "role", role)
-	parts.ForEach(
-		func(_, part gjson.Result) bool {
-			partJSON := normalizeInteractionsGeminiToolPart(part)
-			if partJSON == nil {
-				partJSON = translatorcommon.GeminiInteractionsNativePart(part)
-			}
-			if len(partJSON) > 0 {
-				contentObj, _ = sjson.SetRawBytes(contentObj, "parts.-1", partJSON)
-			}
-			return true
-		},
-	)
-	if gjson.GetBytes(contentObj, "parts.#").Int() == 0 {
-		return out
+	if normalized := normalizeInteractionsGeminiToolPart(part); normalized != nil {
+		return normalized
 	}
-	out, _ = sjson.SetRawBytes(out, "contents.-1", contentObj)
-	return out
+	return translatorcommon.GeminiInteractionsNativePart(part)
 }
 
 func interactionsGeminiContentRole(role, defaultRole string) string {
@@ -1080,17 +1046,6 @@ func geminiInteractionsMediaType(mimeType string) string {
 	}
 }
 
-func appendInteractionsContentList(out []byte, role string, content gjson.Result) []byte {
-	parts := interactionsContentToGeminiParts(content, false)
-	if len(parts) == 0 {
-		return out
-	}
-	contentObj, _ := sjson.SetBytes([]byte(`{"role":"","parts":[]}`), "role", role)
-	contentObj, _ = sjson.SetRawBytes(contentObj, "parts", translatorcommon.JoinRawArray(parts))
-	out, _ = sjson.SetRawBytes(out, "contents.-1", contentObj)
-	return out
-}
-
 func appendInteractionsStepContent(out []byte, role string, item gjson.Result, thought bool) []byte {
 	content := item.Get("content")
 	if !content.Exists() && thought {
@@ -1133,14 +1088,6 @@ func appendInteractionsStepContent(out []byte, role string, item gjson.Result, t
 	if gjson.GetBytes(contentObj, "parts.#").Int() == 0 {
 		return out
 	}
-	out, _ = sjson.SetRawBytes(out, "contents.-1", contentObj)
-	return out
-}
-
-func appendGeminiTextContent(out []byte, role, text string) []byte {
-	contentObj := []byte(`{"role":"","parts":[{"text":""}]}`)
-	contentObj, _ = sjson.SetBytes(contentObj, "role", role)
-	contentObj, _ = sjson.SetBytes(contentObj, "parts.0.text", text)
 	out, _ = sjson.SetRawBytes(out, "contents.-1", contentObj)
 	return out
 }
@@ -1332,10 +1279,9 @@ func interactionsFunctionTool(tool gjson.Result, name string, protoParameters bo
 	if desc := tool.Get("description"); desc.Exists() {
 		entry["description"] = desc.String()
 	}
-	if params := tool.Get("parameters"); params.Exists() {
-		entry["parameters"] = json.RawMessage(translatorcommon.NormalizeGeminiSchema(params, protoParameters))
-	} else if schema := tool.Get("parametersJsonSchema"); schema.Exists() {
-		entry["parameters"] = json.RawMessage(translatorcommon.NormalizeGeminiSchema(schema, false))
+	if params, proto := interactionDeclarationParameters(tool); params.Exists() {
+		schema := translatorcommon.NormalizeInteractionsSchema(params, proto && protoParameters)
+		entry["parameters"] = json.RawMessage(schema)
 	}
 	return entry
 }

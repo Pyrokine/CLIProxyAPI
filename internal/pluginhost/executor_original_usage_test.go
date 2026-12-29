@@ -417,8 +417,10 @@ func TestPluginExecutorOriginalProviderUsage(t *testing.T) {
 					}
 				} else if result, err := adapter.Execute(
 					ctx, auth, request, opts,
-				); err != nil || len(result.Payload) == 0 {
-					t.Fatalf("original response=%s error=%v", result.Payload, err)
+				); err != nil {
+					t.Fatal(err)
+				} else if len(result.Payload) == 0 {
+					t.Fatal("empty original response")
 				}
 				record := readExecutorUsageRecord(t, records)
 				got := record.Detail

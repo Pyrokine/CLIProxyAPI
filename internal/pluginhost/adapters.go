@@ -3229,7 +3229,8 @@ func deliveredPluginTerminal(payload []byte) bool {
 		switch record.Get(path).String() {
 		case "interaction.completed", "interaction.complete", "interaction.done":
 			return true
-		case "response.failed", "response.incomplete", "response.cancelled", "response.canceled", "error":
+		case "response.failed", "response.incomplete", "response.cancelled", "response.canceled", "error",
+			"interaction.failed", "interaction.cancelled", "interaction.canceled":
 			return false
 		}
 	}
@@ -3322,7 +3323,9 @@ func pluginExecutorTokenCount(format sdktranslator.Format, payload []byte) (coun
 	if !gjson.ValidBytes(payload) {
 		return 0, len(bytes.TrimSpace(payload)) != 0, false
 	}
-	for _, output := range []string{"choices", "content", "candidates", "output", "response.output"} {
+	for _, output := range []string{
+		"choices", "content", "candidates", "output", "response.output", "steps", "interaction",
+	} {
 		if gjson.GetBytes(payload, output).Exists() {
 			return 0, false, false
 		}
@@ -3330,8 +3333,15 @@ func pluginExecutorTokenCount(format sdktranslator.Format, payload []byte) (coun
 	paths := []string{
 		"input_tokens", "usage.prompt_tokens", "response.usage.input_tokens", "total_tokens", "totalTokens",
 	}
-	if format == sdktranslator.FormatGemini || format == sdktranslator.FormatGeminiCLI {
+	switch format {
+	case sdktranslator.FormatGemini, sdktranslator.FormatGeminiCLI:
 		paths = []string{"totalTokens", "usageMetadata.promptTokenCount", "input_tokens", "total_tokens"}
+	case sdktranslator.FormatInteractions:
+		paths = []string{
+			"totalTokens", "usageMetadata.promptTokenCount", "total_input_tokens", "usage.total_input_tokens",
+			"input_tokens", "usage.input_tokens", "usage.prompt_tokens", "response.usage.input_tokens",
+			"total_tokens", "usage.total_tokens",
+		}
 	}
 	for _, path := range paths {
 		value := gjson.GetBytes(payload, path)

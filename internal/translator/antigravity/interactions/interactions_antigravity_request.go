@@ -26,13 +26,7 @@ func convertInteractionsRequestToAntigravityChecked(modelName string, inputRawJS
 	error,
 ) {
 	root := gjson.ParseBytes(inputRawJSON)
-	convertPart := func(part gjson.Result, native bool) []byte {
-		if native {
-			return translatorcommon.GeminiInteractionsNativePart(part)
-		}
-		return appendInteractionsContentToAntigravityPart(nil, part, false)
-	}
-	input, err := translatorcommon.PrepareGeminiInteractionsInput(root.Get("input"), convertPart)
+	input, err := translatorcommon.PrepareGeminiInteractionsInput(root.Get("input"), antigravityInputPart)
 	if err != nil {
 		return nil, err
 	}
@@ -51,6 +45,7 @@ func convertInteractionsRequestToAntigravityChecked(modelName string, inputRawJS
 	if err != nil {
 		return nil, err
 	}
+	out = translatorcommon.ReadInteractionsToolChoice(root, nil).SetGemini(out, "request.", functionNameMap)
 	out = rewriteInteractionsFunctionNames(out, functionNameMap)
 	out = translatorcommon.EnsureClaudeToolIDs(modelName, out)
 	out = translatorcommon.NormalizeAntigravityMedia(out)
@@ -163,7 +158,6 @@ func copyInteractionsGenerationConfigToAntigravity(out []byte, root gjson.Result
 	out = normalizeInteractionsGenerationConfigForAntigravity(out)
 	out = copyInteractionsReasoningToAntigravity(out, root)
 	out = translatorcommon.CopyInteractionsResponseModalities(out, root, "request.generationConfig.responseModalities")
-	out = copyInteractionsToolChoiceToAntigravity(out, root)
 	return out
 }
 
@@ -223,6 +217,7 @@ func normalizeInteractionsGenerationConfigForAntigravity(out []byte) []byte {
 		}
 		out, _ = sjson.DeleteBytes(out, "request.generationConfig.thinkingSummaries")
 	}
+	out, _ = sjson.DeleteBytes(out, "request.generationConfig.tool_choice")
 	if toolChoice := gjson.GetBytes(out, "request.generationConfig.toolChoice"); toolChoice.Exists() {
 		out, _ = sjson.DeleteBytes(out, "request.generationConfig.toolChoice")
 	}
@@ -257,66 +252,7 @@ func copyInteractionsReasoningToAntigravity(out []byte, root gjson.Result) []byt
 	return out
 }
 
-func copyInteractionsToolChoiceToAntigravity(out []byte, root gjson.Result) []byte {
-	toolChoice := root.Get("tool_choice")
-	if !toolChoice.Exists() {
-		toolChoice = root.Get("generation_config.tool_choice")
-	}
-	if !toolChoice.Exists() {
-		toolChoice = root.Get("generationConfig.toolChoice")
-	}
-	if !toolChoice.Exists() {
-		return out
-	}
-	mode := ""
-	var allowedNames []string
-	if toolChoice.Type == gjson.String {
-		switch strings.ToLower(strings.TrimSpace(toolChoice.String())) {
-		case "none":
-			mode = "NONE"
-		case "auto":
-			mode = "AUTO"
-		case "required", "any":
-			mode = "ANY"
-		}
-	} else if toolChoice.IsObject() {
-		switch strings.ToLower(strings.TrimSpace(toolChoice.Get("type").String())) {
-		case "none":
-			mode = "NONE"
-		case "auto":
-			mode = "AUTO"
-		case "required", "any":
-			mode = "ANY"
-		case "function":
-			mode = "ANY"
-			if name := toolChoice.Get("function.name").String(); strings.TrimSpace(name) != "" {
-				allowedNames = append(allowedNames, name)
-			}
-		case "tool":
-			mode = "ANY"
-			if name := toolChoice.Get("name").String(); strings.TrimSpace(name) != "" {
-				allowedNames = append(allowedNames, name)
-			}
-		}
-	}
-	if mode == "" {
-		return out
-	}
-	out, _ = sjson.SetBytes(out, "request.toolConfig.functionCallingConfig.mode", mode)
-	if len(allowedNames) > 0 {
-		out, _ = sjson.SetBytes(
-			out,
-			"request.toolConfig.functionCallingConfig.allowedFunctionNames",
-			allowedNames,
-		)
-	}
-	return out
-}
-
 func appendInteractionsStepToAntigravity(out []byte, step gjson.Result, defaultRole string) []byte {
-	if step.Type == gjson.String {
-		return appendAntigravityTextContent(out, defaultRole, step.String())
-	}
 	defaultRole = antigravityContentRole(step.Get("role").String(), defaultRole)
 	if steps := step.Get("steps"); steps.Exists() && steps.IsArray() {
 		var contentItems [][]byte
@@ -326,11 +262,10 @@ func appendInteractionsStepToAntigravity(out []byte, step gjson.Result, defaultR
 			if translatorcommon.AttachInteractionsThoughtToGeminiCall(children, index) {
 				continue
 			}
-			toolResult := child.Get("type").String() == "function_result"
+			stepType := child.Get("type").String()
+			toolResult := stepType == "function_result"
 			standaloneTurn := child.Get("steps").IsArray() || child.Get("parts").Exists() ||
-				child.Get("type").
-					String() ==
-					"user_input" || child.Get("type").String() == "" || child.Type == gjson.String
+				stepType == "user_input" || stepType == "" || child.Type == gjson.String
 			if standaloneTurn {
 				mergePrevious = false
 			}
@@ -352,11 +287,9 @@ func appendInteractionsStepToAntigravity(out []byte, step gjson.Result, defaultR
 		}
 		return out
 	}
-	switch step.Get("type").String() {
-	case "model_output":
-		return appendInteractionsStepContentToAntigravity(out, "model", step, false)
-	case "thought":
-		return appendInteractionsStepContentToAntigravity(out, "model", step, true)
+	switch kind := step.Get("type").String(); kind {
+	case "model_output", "thought":
+		return appendInteractionsStepContentToAntigravity(out, "model", step, kind == "thought")
 	case "function_call":
 		out, _ = sjson.SetRawBytes(out, "request.contents.-1", translatorcommon.GeminiContentFromInteractionsCall(step))
 		return out
@@ -364,49 +297,17 @@ func appendInteractionsStepToAntigravity(out []byte, step gjson.Result, defaultR
 		content := translatorcommon.GeminiContentFromInteractionsResult(step)
 		out, _ = sjson.SetRawBytes(out, "request.contents.-1", content)
 		return out
-	case "user_input", "":
-		if step.Get("parts").Exists() {
-			return appendInteractionsNativeContentToAntigravity(out, step, defaultRole)
-		}
-		return appendInteractionsContentListToAntigravity(out, defaultRole, step.Get("content"))
-	default:
-		if step.Get("parts").Exists() {
-			return appendInteractionsNativeContentToAntigravity(out, step, defaultRole)
-		}
-		if step.Get("content").Exists() {
-			return appendInteractionsContentListToAntigravity(out, defaultRole, step.Get("content"))
-		}
-		if text := step.Get("text"); text.Exists() {
-			return appendAntigravityTextContent(out, defaultRole, text.String())
-		}
 	}
-	return out
+	return translatorcommon.AppendGeminiInteractionInput(
+		out, "request.contents.-1", defaultRole, step, antigravityInputPart,
+	)
 }
 
-func appendInteractionsNativeContentToAntigravity(out []byte, step gjson.Result, defaultRole string) []byte {
-	parts := step.Get("parts")
-	if !parts.Exists() || !parts.IsArray() {
-		return out
+func antigravityInputPart(part gjson.Result, native bool) []byte {
+	if native {
+		return translatorcommon.GeminiInteractionsNativePart(part)
 	}
-	contentObj := []byte(`{"role":"","parts":[]}`)
-	contentObj, _ = sjson.SetBytes(
-		contentObj,
-		"role",
-		antigravityContentRole(step.Get("role").String(), defaultRole),
-	)
-	parts.ForEach(
-		func(_, part gjson.Result) bool {
-			if partJSON := translatorcommon.GeminiInteractionsNativePart(part); len(partJSON) > 0 {
-				contentObj, _ = sjson.SetRawBytes(contentObj, "parts.-1", partJSON)
-			}
-			return true
-		},
-	)
-	if gjson.GetBytes(contentObj, "parts.#").Int() == 0 {
-		return out
-	}
-	out, _ = sjson.SetRawBytes(out, "request.contents.-1", contentObj)
-	return out
+	return appendInteractionsContentToAntigravityPart(part, false)
 }
 
 func appendInteractionsStepContentToAntigravity(
@@ -430,16 +331,14 @@ func appendInteractionsStepContentToAntigravity(
 	if content.IsArray() {
 		content.ForEach(
 			func(_, part gjson.Result) bool {
-				if partJSON := appendInteractionsContentToAntigravityPart(nil, part, thought); len(
-					partJSON,
-				) > 0 {
+				if partJSON := appendInteractionsContentToAntigravityPart(part, thought); len(partJSON) > 0 {
 					contentObj, _ = sjson.SetRawBytes(contentObj, "parts.-1", partJSON)
 				}
 				return true
 			},
 		)
 	} else if content.IsObject() {
-		if partJSON := appendInteractionsContentToAntigravityPart(nil, content, thought); len(partJSON) > 0 {
+		if partJSON := appendInteractionsContentToAntigravityPart(content, thought); len(partJSON) > 0 {
 			contentObj, _ = sjson.SetRawBytes(contentObj, "parts.-1", partJSON)
 		}
 	} else if content.Type == gjson.String {
@@ -468,15 +367,7 @@ func appendInteractionsStepContentToAntigravity(
 	return out
 }
 
-func appendInteractionsContentListToAntigravity(out []byte, role string, content gjson.Result) []byte {
-	if !content.Exists() {
-		return out
-	}
-	step, _ := sjson.SetRawBytes([]byte(`{}`), "content", []byte(content.Raw))
-	return appendInteractionsStepContentToAntigravity(out, role, gjson.ParseBytes(step), false)
-}
-
-func appendInteractionsContentToAntigravityPart(_ []byte, content gjson.Result, thought bool) []byte {
+func appendInteractionsContentToAntigravityPart(content gjson.Result, thought bool) []byte {
 	if text := content.Get("text"); text.Exists() {
 		partType := strings.ToLower(strings.TrimSpace(content.Get("type").String()))
 		part := antigravityTextPartJSON(
@@ -567,9 +458,6 @@ func copyInteractionsToolsToAntigravity(
 	root gjson.Result,
 	functionNameMap map[string]string,
 ) ([]byte, error) {
-	if gjson.GetBytes(out, "request.toolConfig.functionCallingConfig.mode").String() == "NONE" {
-		return sjson.DeleteBytes(out, "request.tools")
-	}
 	tools := root.Get("tools")
 	if !tools.Exists() {
 		return out, nil
@@ -582,8 +470,8 @@ func copyInteractionsToolsToAntigravity(
 	var errMarshal error
 	tools.ForEach(
 		func(_, tool gjson.Result) bool {
-			if tool.Get("type").String() == "function" ||
-				(tool.Get("type").String() == "" && tool.Get("name").Exists()) {
+			if translatorcommon.IsInteractionsFunction(tool) &&
+				(tool.Get("name").Exists() || tool.Get("function.name").Exists()) {
 				if converted := antigravityFunctionDeclarationJSON(tool, functionNameMap); len(converted) > 0 {
 					functionDeclarations = append(functionDeclarations, converted)
 				}
@@ -611,6 +499,7 @@ func copyInteractionsToolsToAntigravity(
 				)
 				delete(normalized, "functionDeclarations")
 				delete(normalized, "function_declarations")
+				delete(normalized, "type")
 			}
 			if len(normalized) > 0 {
 				var raw []byte
@@ -704,14 +593,6 @@ func antigravityInlineDataPartFromDataURL(dataURL string) []byte {
 			),
 		),
 	)
-}
-
-func appendAntigravityTextContent(out []byte, role, text string) []byte {
-	contentObj := []byte(`{"role":"","parts":[{"text":""}]}`)
-	contentObj, _ = sjson.SetBytes(contentObj, "role", antigravityContentRole(role, "user"))
-	contentObj, _ = sjson.SetBytes(contentObj, "parts.0.text", text)
-	out, _ = sjson.SetRawBytes(out, "request.contents.-1", contentObj)
-	return out
 }
 
 func antigravityContentRole(role, defaultRole string) string {

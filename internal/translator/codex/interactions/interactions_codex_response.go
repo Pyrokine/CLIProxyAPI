@@ -38,11 +38,7 @@ func convertCodexResponseToInteractions(
 	_, _, rawJSON []byte,
 	param *any,
 ) [][]byte {
-
-	if param == nil {
-		var local any
-		param = &local
-	}
+	param = translatorcommon.StreamState(param)
 	if *param == nil {
 		*param = &codexToInteractionsStreamState{
 			ID:    fmt.Sprintf("interaction_%d", time.Now().UnixNano()),

@@ -195,8 +195,13 @@ func openAIChatContentPartToInteractions(part gjson.Result) ([]byte, bool) {
 		out, _ = sjson.SetBytes(out, "text", part.Get("text").String())
 		return out, true
 	case "image_url", "input_image", "image":
-		image := openAIChatImagePartToInteractions(part)
-		return image, len(image) > 0
+		imageURL := firstNonEmpty(
+			part.Get("image_url.url").String(), part.Get("image_url").String(), part.Get("url").String(),
+		)
+		if imageURL == "" && part.Get("data").String() == "" {
+			return nil, false
+		}
+		return translatorcommon.OpenAIImageToInteractions(part, imageURL, openAIChatParseDataURL), true
 	case "input_audio", "audio":
 		out := []byte(`{"type":"audio","data":""}`)
 		audio := part.Get("input_audio")
@@ -247,30 +252,6 @@ func openAIChatContentPartToInteractions(part gjson.Result) ([]byte, bool) {
 	return nil, false
 }
 
-func openAIChatImagePartToInteractions(part gjson.Result) []byte {
-	out := []byte(`{"type":"image"}`)
-	imageURL := firstNonEmpty(
-		part.Get("image_url.url").String(), part.Get("image_url").String(), part.Get("url").String(),
-	)
-	if mimeType, data, ok := openAIChatParseDataURL(imageURL); ok {
-		out, _ = sjson.SetBytes(out, "mime_type", mimeType)
-		out, _ = sjson.SetBytes(out, "data", data)
-		return out
-	}
-	if data := part.Get("data").String(); data != "" {
-		out, _ = sjson.SetBytes(out, "data", data)
-		if mimeType := part.Get("mime_type").String(); mimeType != "" {
-			out, _ = sjson.SetBytes(out, "mime_type", mimeType)
-		}
-		return out
-	}
-	if imageURL != "" {
-		out, _ = sjson.SetBytes(out, "image_url", imageURL)
-		return out
-	}
-	return nil
-}
-
 func openAIToolResultToInteractions(message gjson.Result, forAntigravity bool, toolNamesByID map[string]string) []byte {
 	out := []byte(`{"type":"function_result","result":""}`)
 	callID := firstNonEmpty(message.Get("tool_call_id").String(), message.Get("id").String())
@@ -318,17 +299,26 @@ func copyOpenAIChatGenerationConfigToInteractions(out []byte, root gjson.Result,
 		copyNumber(&out, "generation_config.presence_penalty", root.Get("presence_penalty"))
 		copyNumber(&out, "generation_config.frequency_penalty", root.Get("frequency_penalty"))
 		copyNumber(&out, "generation_config.candidate_count", root.Get("n"))
-		if stop := root.Get("stop"); stop.Exists() {
-			out, _ = sjson.SetRawBytes(out, "generation_config.stop_sequences", []byte(stop.Raw))
+		sequences := translatorcommon.OpenAIStopSequences(root.Get("stop"))
+		if len(sequences) == 0 {
+			sequences = translatorcommon.OpenAIStopSequences(root.Get("stop_sequences"))
+		}
+		if len(sequences) > 0 {
+			out, _ = sjson.SetBytes(out, "generation_config.stop_sequences", sequences)
 		}
 	}
-	if toolChoice := root.Get("tool_choice"); toolChoice.Exists() {
-		toolChoiceRaw := []byte(toolChoice.Raw)
-		if forAntigravity {
-			toolChoiceRaw = mapAntigravityToolChoice(toolChoice, translatorcommon.AntigravityToolNameToUpstream)
-		}
-		out, _ = sjson.SetRawBytes(out, "generation_config.tool_choice", toolChoiceRaw)
-	}
+	choice := translatorcommon.ReadInteractionsToolChoice(
+		root, func(kind, _, name string) (string, bool) {
+			if kind != "" && kind != "function" && kind != "tool" && kind != "custom" {
+				return "", false
+			}
+			if forAntigravity {
+				name = translatorcommon.AntigravityToolNameToUpstream(name)
+			}
+			return name, false
+		},
+	)
+	out = choice.SetInteractions(out)
 	if effort := root.Get("reasoning_effort"); effort.Exists() && effort.Type == gjson.String {
 		out, _ = sjson.SetBytes(
 			out, "generation_config.thinking_level", strings.ToLower(strings.TrimSpace(effort.String())),
@@ -378,8 +368,9 @@ func openAIChatToolToInteractions(tool gjson.Result, forAntigravity bool) ([]byt
 	if desc := firstExisting(tool.Get("function.description"), tool.Get("description")); desc.Exists() {
 		out, _ = sjson.SetBytes(out, "description", desc.String())
 	}
-	if parameters := firstExisting(tool.Get("function.parameters"), tool.Get("parameters")); parameters.Exists() {
-		out, _ = sjson.SetRawBytes(out, "parameters", []byte(parameters.Raw))
+	parameters := translatorcommon.GeminiField(tool, gjson.Result.IsObject, "function.parameters", "parameters")
+	if parameters.Exists() {
+		out, _ = sjson.SetRawBytes(out, "parameters", translatorcommon.NormalizeInteractionsSchema(parameters, false))
 	}
 	return out, true
 }
@@ -434,17 +425,4 @@ func openAIChatParseDataURL(value string) (string, string, bool) {
 		return "", "", false
 	}
 	return mimeType, data, true
-}
-
-func mapAntigravityToolChoice(choice gjson.Result, mapName func(string) string) []byte {
-	out := []byte(choice.Raw)
-	if choice.IsObject() {
-		for _, path := range []string{"function.name", "name"} {
-			if name := choice.Get(path).String(); name != "" {
-				out, _ = sjson.SetBytes(out, path, mapName(name))
-				break
-			}
-		}
-	}
-	return out
 }

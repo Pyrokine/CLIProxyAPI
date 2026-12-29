@@ -2,12 +2,94 @@ package common
 
 import (
 	"fmt"
+	"math"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
 )
+
+// InteractionsOutputTokens includes reasoning once for clients that report it as part of output.
+func InteractionsOutputTokens(usage gjson.Result) (int64, bool) {
+	output := GeminiField(usage, numericGeminiField, "output_tokens", "total_output_tokens")
+	thought := GeminiField(usage, numericGeminiField, "reasoning_tokens", "total_thought_tokens").Int()
+	if thought == 0 {
+		return output.Int(), output.Exists()
+	}
+	if !output.Exists() {
+		return thought, true
+	}
+	visible := output.Int()
+	total := GeminiField(usage, numericGeminiField, "total_tokens").Int()
+	if total > 0 {
+		tool := GeminiField(usage, numericGeminiField, "total_tool_use_tokens", "tool_use_tokens").Int()
+		for _, key := range []string{"total_input_tokens", "input_tokens", "prompt_tokens"} {
+			if input := usage.Get(key); numericGeminiField(input) {
+				remainder := total - visible
+				if remainder == input.Int() || remainder >= tool && remainder-tool == input.Int() {
+					return visible, true
+				}
+			}
+		}
+	} else if numericGeminiField(usage.Get("output_tokens")) {
+		// Bridged output_tokens already includes reasoning; native total_output_tokens excludes it.
+		return visible, true
+	}
+	if visible > math.MaxInt64-thought {
+		return visible, true
+	}
+	return visible + thought, true
+}
+
+// InteractionsTokenEvent uses a terminal event only if no earlier output was observed.
+func InteractionsTokenEvent(root gjson.Result) bool {
+	if root.Get("error").Type != gjson.Null || root.Get("interaction.error").Type != gjson.Null {
+		return true
+	}
+	var part gjson.Result
+	switch root.Get("event_type").Str {
+	case "step.start", "step.stop":
+		part = root.Get("step")
+	case "step.delta":
+		part = root.Get("delta")
+	case "interaction.created", "interaction.status_update", "done":
+		return false
+	case "interaction.completed",
+		"interaction.done",
+		"interaction.failed",
+		"interaction.cancelled",
+		"interaction.canceled",
+		"response.failed",
+		"error",
+		"finish":
+		return true
+	default:
+		switch root.Get("interaction.status").Str {
+		case "completed", "incomplete", "cancelled", "canceled", "failed":
+			return true
+		}
+		return false
+	}
+	switch part.Get("type").Str {
+	case "thought_signature":
+		return false
+	case "arguments_delta":
+		return part.Get("arguments").String() != ""
+	case "function_call":
+		return part.Get("name").Str != ""
+	}
+	return interactionsContentHasOutput(part) || interactionsContentHasOutput(part.Get("content")) ||
+		interactionsContentHasOutput(part.Get("summary"))
+}
+
+func interactionsContentHasOutput(part gjson.Result) bool {
+	if part.IsArray() {
+		return slices.ContainsFunc(part.Array(), interactionsContentHasOutput)
+	}
+	return part.Str != "" || part.Get("text").Str != "" || part.Get("data").Str != "" || part.Get("uri").Str != ""
+}
 
 func InteractionsUsage(root gjson.Result) gjson.Result {
 	for _, path := range []string{
@@ -25,6 +107,28 @@ func InteractionsUsage(root gjson.Result) gjson.Result {
 	return gjson.Result{}
 }
 
+func geminiInteractionID(root gjson.Result) string {
+	return GeminiField(
+		root, func(v gjson.Result) bool { return v.Type == gjson.String && strings.TrimSpace(v.Str) != "" },
+		"responseId", "response_id",
+	).Str
+}
+
+// AppendGeminiInteractionsStart uses the same ID for both opening events and subsequent stream state.
+func AppendGeminiInteractionsStart(out [][]byte, root gjson.Result, id, model string) ([][]byte, string) {
+	if upstream := geminiInteractionID(root); upstream != "" {
+		id = strings.Clone(upstream)
+	}
+	created := []byte(`{"interaction":{"id":"","status":"in_progress","object":"interaction",` +
+		`"model":""},"event_type":"interaction.created"}`)
+	created, _ = sjson.SetBytes(created, "interaction.id", id)
+	created, _ = sjson.SetBytes(created, "interaction.model", model)
+	status := []byte(`{"interaction_id":"","status":"in_progress","event_type":"interaction.status_update"}`)
+	status, _ = sjson.SetBytes(status, "interaction_id", id)
+	out = append(out, SSEEventData("interaction.created", created), SSEEventData("interaction.status_update", status))
+	return out, id
+}
+
 // GeminiInteractionsResponse creates the completed non-streaming interaction from a Gemini response.
 func GeminiInteractionsResponse(root gjson.Result, model string, convertPart func(gjson.Result) []byte) []byte {
 	out := []byte(`{"id":"","object":"interaction","status":"completed","model":"","steps":[]}`)
@@ -32,10 +136,7 @@ func GeminiInteractionsResponse(root gjson.Result, model string, convertPart fun
 		(response.Get("candidates").IsArray() || !root.Get("candidates").IsArray()) {
 		root = response
 	}
-	id := GeminiField(
-		root, func(v gjson.Result) bool { return v.Type == gjson.String && strings.TrimSpace(v.Str) != "" },
-		"responseId", "response_id",
-	).Str
+	id := geminiInteractionID(root)
 	if id == "" {
 		id = fmt.Sprintf("interaction_%d", time.Now().UnixNano())
 	}

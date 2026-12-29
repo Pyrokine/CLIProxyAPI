@@ -40,10 +40,7 @@ func convertInteractionsResponseToOpenAI(
 	_, _, rawJSON []byte,
 	param *any,
 ) [][]byte {
-	if param == nil {
-		var local any
-		param = &local
-	}
+	param = translatorcommon.StreamState(param)
 	if *param == nil {
 		*param = &interactionsToOpenAIChatStreamState{Model: modelName}
 	}
@@ -490,7 +487,7 @@ func setOpenAIChatUsageFromInteractions(out []byte, path string, usage gjson.Res
 	if value, ok := interactionsUsageInt(usage, "input_tokens", "total_input_tokens"); ok {
 		out, _ = sjson.SetBytes(out, path+".prompt_tokens", value)
 	}
-	if value, ok := interactionsUsageInt(usage, "output_tokens", "total_output_tokens"); ok {
+	if value, ok := translatorcommon.InteractionsOutputTokens(usage); ok {
 		out, _ = sjson.SetBytes(out, path+".completion_tokens", value)
 	}
 	if value, ok := interactionsUsageInt(usage, "total_tokens"); ok {

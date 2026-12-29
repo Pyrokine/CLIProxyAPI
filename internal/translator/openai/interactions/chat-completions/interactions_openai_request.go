@@ -214,13 +214,12 @@ func copyInteractionsGenerationConfigToOpenAI(out []byte, root gjson.Result, for
 	if stop := firstExisting(gen.Get("stop_sequences"), gen.Get("stopSequences"), root.Get("stop")); stop.Exists() {
 		out, _ = sjson.SetRawBytes(out, "stop", []byte(stop.Raw))
 	}
-	if toolChoice := firstExisting(gen.Get("tool_choice"), root.Get("tool_choice")); toolChoice.Exists() {
-		toolChoiceRaw := []byte(toolChoice.Raw)
-		if forAntigravity {
-			toolChoiceRaw = mapAntigravityToolChoice(toolChoice, translatorcommon.AntigravityUpstreamToolNameToClient)
-		}
-		out, _ = sjson.SetRawBytes(out, "tool_choice", toolChoiceRaw)
+	choice := translatorcommon.ReadInteractionsToolChoice(root, nil)
+	var mapName func(string) string
+	if forAntigravity {
+		mapName = translatorcommon.AntigravityUpstreamToolNameToClient
 	}
+	out = choice.SetOpenAI(out, root.Get("tools.#").Int() > 0, true, mapName)
 	if effort := interactionsReasoningEffort(root, gen); effort != "" {
 		out, _ = sjson.SetBytes(out, "reasoning_effort", effort)
 	}
@@ -290,6 +289,9 @@ func interactionsContentPartToOpenAI(part gjson.Result, _ string) ([]byte, bool)
 }
 
 func openAIToolFromInteractionsTool(tool gjson.Result, forAntigravity bool) ([]byte, bool) {
+	if !translatorcommon.IsInteractionsFunction(tool) {
+		return nil, false
+	}
 	name := firstNonEmpty(tool.Get("name").String(), tool.Get("function.name").String())
 	if name == "" {
 		return nil, false

@@ -98,15 +98,15 @@ func TestOpenAIChatRequestPreservesContextAndAntigravityToolIdentity(t *testing.
 		"\"tool\",\"tool_call_id\":\"call-1\",\"name\":\"external_read_file\",\"content\":\"ok\"}\n\t\t]\n\t}"))
 	out := convertOpenAIRequestToInteractions("", body, false)
 	checks := map[string]string{
-		"previous_interaction_id":                     "response-prev",
-		"environment_id":                              "environment-1",
-		"agent_config.mode":                           "careful",
-		"generation_config.tool_choice.function.name": "external_read_file",
-		"tools.0.name":                                "external_read_file",
-		"tools.1.name":                                "external_external_read_file",
-		"tools.2.name":                                "external_lookup",
-		"input.0.name":                                "external_read_file",
-		"input.1.name":                                "external_external_read_file",
+		"previous_interaction_id": "response-prev",
+		"environment_id":          "environment-1",
+		"agent_config.mode":       "careful",
+		"generation_config.tool_choice.allowed_tools.tools.0": "external_read_file",
+		"tools.0.name": "external_read_file",
+		"tools.1.name": "external_external_read_file",
+		"tools.2.name": "external_lookup",
+		"input.0.name": "external_read_file",
+		"input.1.name": "external_external_read_file",
 	}
 	for path, want := range checks {
 		if got := gjson.GetBytes(out, path).String(); got != want {
@@ -159,7 +159,7 @@ func TestInteractionsRequestRestoresChatContextAndAntigravityToolIdentity(t *tes
 		"previous_response_id":                  "interaction-prev",
 		"environment_id":                        "environment-2",
 		"agent_config.mode":                     "careful",
-		"tool_choice.name":                      "external_read_file",
+		"tool_choice.function.name":             "external_read_file",
 		"tools.0.function.name":                 "read_file",
 		"tools.1.function.name":                 "external_read_file",
 		"tools.2.function.name":                 "external_lookup",

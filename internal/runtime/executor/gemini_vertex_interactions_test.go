@@ -1,7 +1,6 @@
 package executor
 
 import (
-	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/rsa"
@@ -150,27 +149,9 @@ func TestVertexNativeInteractionsRouting(t *testing.T) {
 						},
 					}
 					exec := NewGeminiVertexExecutor(&config.Config{})
-					var output bytes.Buffer
-					if stream {
-						result, err := exec.ExecuteStream(ctx, auth, req, opts)
-						if err != nil {
-							t.Fatal(err)
-						}
-						for chunk := range result.Chunks {
-							if chunk.Err != nil {
-								t.Fatal(chunk.Err)
-							}
-							output.Write(chunk.Payload)
-						}
-					} else {
-						result, err := exec.Execute(ctx, auth, req, opts)
-						if err != nil {
-							t.Fatal(err)
-						}
-						output.Write(result.Payload)
-					}
-					if calls != 1 || tc.wantNative && !strings.Contains(output.String(), "native-answer") {
-						t.Fatalf("calls=%d output=%s", calls, output.String())
+					output := string(requireExecutorPayload(t, ctx, exec, auth, req, opts, stream))
+					if calls != 1 || tc.wantNative && !strings.Contains(output, "native-answer") {
+						t.Fatalf("calls=%d output=%s", calls, output)
 					}
 				},
 			)
@@ -248,34 +229,16 @@ func TestVertexNativeInteractionsServiceAccountAndResponseFormat(t *testing.T) {
 					}
 					req := cliproxyexecutor.Request{Model: "gemini-2.5-pro", Payload: payload}
 					exec := NewGeminiVertexExecutor(&config.Config{})
-					var output bytes.Buffer
-					if stream {
-						result, err := exec.ExecuteStream(ctx, auth, req, opts)
-						if err != nil {
-							t.Fatal(err)
-						}
-						for chunk := range result.Chunks {
-							if chunk.Err != nil {
-								t.Fatal(chunk.Err)
-							}
-							output.Write(chunk.Payload)
-						}
-					} else {
-						result, err := exec.Execute(ctx, auth, req, opts)
-						if err != nil {
-							t.Fatal(err)
-						}
-						output.Write(result.Payload)
-					}
+					output := string(requireExecutorPayload(t, ctx, exec, auth, req, opts, stream))
 					if tokenCalls != 1 || nativeCalls != 1 ||
-						!strings.Contains(output.String(), "native-answer") {
-						t.Fatalf("token/native calls=%d/%d output=%s", tokenCalls, nativeCalls, output.String())
+						!strings.Contains(output, "native-answer") {
+						t.Fatalf("token/native calls=%d/%d output=%s", tokenCalls, nativeCalls, output)
 					}
 					if format == sdktranslator.FormatClaude {
 						if stream && strings.Count(
-							output.String(), "event: message_stop",
-						) != 1 || !stream && gjson.Get(output.String(), "type").String() != "message" {
-							t.Fatalf("Claude response = %s", output.String())
+							output, "event: message_stop",
+						) != 1 || !stream && gjson.Get(output, "type").String() != "message" {
+							t.Fatalf("Claude response = %s", output)
 						}
 					}
 				},

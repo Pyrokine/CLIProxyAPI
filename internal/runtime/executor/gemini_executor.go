@@ -866,6 +866,10 @@ func (e *GeminiExecutor) sendGeminiInteractionsRequest(
 	if err := bindFinalModelContext(req, auth, opts, gjson.GetBytes(body, "model").String()); err != nil {
 		return nil, nil, nil, err
 	}
+	body, err = common.SanitizeInteractionsToolSchemas(body)
+	if err != nil {
+		return nil, nil, nil, err
+	}
 	body = sanitizeGeminiInteractionsUnsupportedInputIDs(body)
 	continuation, body, err := e.prepareAntigravityInteractionsContinuation(ctx, auth, *req, opts, body, rules)
 	if err != nil {
@@ -980,13 +984,19 @@ func (e *GeminiExecutor) executeInteractionsStream(
 	responseFormat := cliproxyexecutor.ResponseFormatOrSource(opts)
 	go func() {
 		defer close(out)
-		var streamUsage streamUsageBuffer
+		meter := NewPluginExecutorStreamUsage(sdktranslator.FormatInteractions.String())
+		reporter.markStream()
+		publishFailure := func(err error) {
+			recordAPIResponseError(ctx, e.cfg, err)
+			detail, _ := meter.Detail()
+			reporter.publishFailureWithDetail(ctx, detail, err)
+		}
 		defer func() {
 			if errStream := scannerOrContextError(ctx, nil); errStream != nil {
-				recordAPIResponseError(ctx, e.cfg, errStream)
-				reporter.publishFailureWithDetail(ctx, streamUsage.detail, errStream)
+				publishFailure(errStream)
+			} else if detail, ok := meter.Detail(); ok {
+				reporter.publish(ctx, detail)
 			} else {
-				streamUsage.publish(ctx, reporter)
 				reporter.ensurePublished(ctx)
 			}
 			if errClose := httpResp.Body.Close(); errClose != nil {
@@ -1006,8 +1016,7 @@ func (e *GeminiExecutor) executeInteractionsStream(
 				return true
 			}
 			if errStream := scannerOrContextError(ctx, scanner); errStream != nil {
-				recordAPIResponseError(ctx, e.cfg, errStream)
-				reporter.publishFailureWithDetail(ctx, streamUsage.detail, errStream)
+				publishFailure(errStream)
 			}
 			return false
 		}
@@ -1033,15 +1042,7 @@ func (e *GeminiExecutor) executeInteractionsStream(
 				continuation.observe(payload)
 				observeResponseTokenEvent(ctx, payload)
 				reporter.observeResponseModel(payload)
-				detail, hasUsage, hasTier := parseInteractionsStreamUsageState(payload)
-				writes := streamUsage.cacheWriteUsage
-				writes.observe(
-					cacheWriteUsageNode(
-						interactionsUsageNode(gjson.ParseBytes(payload)), "cache_creation_tokens",
-						"cacheCreationTokens", "cache_write_tokens", "cacheWriteTokens",
-					), [4]gjson.Result{},
-				)
-				streamUsage.observe(detail, hasUsage, hasTier, writes)
+				meter.ObserveLine(payload)
 			}
 			if responseFormat == sdktranslator.FormatInteractions {
 				visibleFrame := append(bytes.TrimRight(rawFrame, "\r\n"), '\n', '\n')
@@ -1056,8 +1057,7 @@ func (e *GeminiExecutor) executeInteractionsStream(
 						"failed" || root.Get("event_type").String() == "interaction.failed" ||
 					root.Get("type").String() == "interaction.failed" {
 					errUpstream := newUpstreamStatusErr(http.StatusBadGateway, payload, httpResp.Header)
-					recordAPIResponseError(ctx, e.cfg, errUpstream)
-					reporter.publishFailureWithDetail(ctx, streamUsage.detail, errUpstream)
+					publishFailure(errUpstream)
 					_ = sendStreamChunk(ctx, out, cliproxyexecutor.StreamChunk{Err: errUpstream})
 					return false
 				}
@@ -1087,8 +1087,7 @@ func (e *GeminiExecutor) executeInteractionsStream(
 				}
 			}
 			if errTranslate := sdktranslator.ResponseTranslationError(&param); errTranslate != nil {
-				recordAPIResponseError(ctx, e.cfg, errTranslate)
-				reporter.publishFailureWithDetail(ctx, streamUsage.detail, errTranslate)
+				publishFailure(errTranslate)
 				_ = sendChunk(cliproxyexecutor.StreamChunk{Err: errTranslate})
 				return false
 			}
@@ -1119,8 +1118,7 @@ func (e *GeminiExecutor) executeInteractionsStream(
 						"gemini interactions SSE frame exceeds maximum allowed size of %d bytes", streamScannerBuffer,
 					),
 				}
-				recordAPIResponseError(ctx, e.cfg, errFrame)
-				reporter.publishFailureWithDetail(ctx, streamUsage.detail, errFrame)
+				publishFailure(errFrame)
 				_ = sendStreamChunk(ctx, out, cliproxyexecutor.StreamChunk{Err: errFrame})
 				return
 			}
@@ -1130,8 +1128,7 @@ func (e *GeminiExecutor) executeInteractionsStream(
 			frame = append(frame, line...)
 		}
 		if errScan := markResponseStarted(scanner.Err()); errScan != nil {
-			recordAPIResponseError(ctx, e.cfg, errScan)
-			reporter.publishFailureWithDetail(ctx, streamUsage.detail, errScan)
+			publishFailure(errScan)
 			_ = sendStreamChunk(ctx, out, cliproxyexecutor.StreamChunk{Err: errScan})
 			return
 		}
@@ -1142,8 +1139,7 @@ func (e *GeminiExecutor) executeInteractionsStream(
 			errTerminal := codexIncompleteStreamError{
 				code: http.StatusBadGateway, msg: "gemini interactions stream ended before terminal event",
 			}
-			recordAPIResponseError(ctx, e.cfg, errTerminal)
-			reporter.publishFailureWithDetail(ctx, streamUsage.detail, errTerminal)
+			publishFailure(errTerminal)
 			_ = sendStreamChunk(ctx, out, cliproxyexecutor.StreamChunk{Err: errTerminal})
 			return
 		}

@@ -15,6 +15,7 @@ import (
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/config"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/logging"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/runtime/executor/helps"
+	translatorcommon "github.com/Pyrokine/CLIProxyAPI/v6/internal/translator/common"
 	"github.com/Pyrokine/CLIProxyAPI/v6/internal/util"
 	cliproxyauth "github.com/Pyrokine/CLIProxyAPI/v6/sdk/cliproxy/auth"
 	"github.com/gin-gonic/gin"
@@ -1068,7 +1069,8 @@ func isResponseTokenEvent(payload []byte) bool {
 		return true
 	}
 	root := gjson.ParseBytes(payload)
-	return isResponsesTokenEvent(root) || isClaudeTokenEvent(root) || isGeminiTokenEvent(root)
+	return isResponsesTokenEvent(root) || isClaudeTokenEvent(root) || isGeminiTokenEvent(root) ||
+		root.Get("event_type").Exists() && translatorcommon.InteractionsTokenEvent(root)
 }
 
 func isResponsesTokenEvent(root gjson.Result) bool {

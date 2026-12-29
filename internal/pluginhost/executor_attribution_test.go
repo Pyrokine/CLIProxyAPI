@@ -297,8 +297,14 @@ func TestPluginExecutorAttributionReachesUsageQueueOnce(t *testing.T) {
 				}
 				executorType, source := item.Get("executor_type").String(), item.Get("source").String()
 				if mode == "legacy" || mode == "execute-error" {
-					if executorType != "executorAdapter" || source != "selected-account" || record.SourceRedacted {
-						t.Fatalf("legacy usage executor and source = %q and %q", executorType, source)
+					if executorType != "executorAdapter" || record.Source != "selected-account" ||
+						record.SourceRedacted ||
+						record.SourceKind != coreusage.CredentialSourceKindIdentity ||
+						source != auth.Index ||
+						bytes.Contains(items[0], []byte(record.Source)) {
+						t.Fatal(
+							"host attribution must keep the selected identity locally and queue only its auth index",
+						)
 					}
 				} else if executorType != "plugin:"+pluginID || source != record.Source || !bytes.HasPrefix(
 					[]byte(source), []byte("plugin-source:"),

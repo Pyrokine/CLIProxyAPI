@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"fmt"
-	"math"
 	"slices"
 	"strings"
 	"time"
@@ -27,8 +26,6 @@ type interactionsToClaudeStreamState struct {
 	ToolBlocks       map[int]interactionsClaudeToolBlock
 	Started          bool
 	SawToolCall      bool
-	Completed        bool
-	Stopped          bool
 	Done             bool
 }
 
@@ -45,10 +42,7 @@ func convertInteractionsResponseToClaude(
 	_, _, rawJSON []byte,
 	param *any,
 ) [][]byte {
-	if param == nil {
-		var local any
-		param = &local
-	}
+	param = translatorcommon.StreamState(param)
 	if *param == nil {
 		*param = &interactionsToClaudeStreamState{Model: modelName, TextSent: make(map[int]bool)}
 	}
@@ -68,13 +62,8 @@ func convertInteractionsResponseToClaudeNonStream(
 	if nested := root.Get("interaction"); nested.Exists() {
 		interaction = nested
 	}
-	if interaction.Get("status").String() == "failed" {
-		frames := appendClaudeError(nil, root, &interactionsToClaudeStreamState{})
-		for line := range bytes.SplitSeq(frames[len(frames)-1], []byte("\n")) {
-			if bytes.HasPrefix(line, []byte("data:")) {
-				return bytes.TrimSpace(line[5:])
-			}
-		}
+	if failure := interactionsClaudeError(root); failure != nil {
+		return failure
 	}
 	out := []byte((`{"id":"","type":"message","role":"assistant","model":"","content":[],"` +
 		`stop_reason":"end_turn","stop_sequence":null,"usage":{"input_tokens":0` +
@@ -145,15 +134,17 @@ func convertInteractionsEventToClaude(modelName string, rawJSON []byte, st *inte
 		return nil
 	}
 	if bytes.Equal(bytes.TrimSpace(payload), []byte("[DONE]")) {
-		return appendClaudeMessageStop(nil, st)
+		return appendClaudeMessageStop(nil, gjson.Result{}, st)
 	}
 	root := gjson.ParseBytes(payload)
 	if !root.Exists() || st.Done {
 		return nil
 	}
 	eventType := root.Get("event_type").String()
-	if st.Completed && eventType != "done" {
-		return nil
+	if failure := interactionsClaudeError(root); failure != nil {
+		st.Done = true
+		out := appendClaudePendingBlockStops(nil, st)
+		return append(out, translatorcommon.AppendSSEEventBytes(nil, "error", failure, 3))
 	}
 	switch eventType {
 	case "interaction.created":
@@ -192,15 +183,14 @@ func convertInteractionsEventToClaude(modelName string, rawJSON []byte, st *inte
 			return out
 		}
 	case "interaction.completed", "finish":
+		st.ID = firstNonEmpty(st.ID, root.Get("interaction.id").Str, root.Get("id").Str)
 		var out [][]byte
 		if translatorcommon.IsGoogleInteraction(st.Model) {
 			out = appendGoogleClaudeSnapshot(root, st)
 		}
-		return appendClaudeMessageDelta(out, root, st)
-	case "response.failed", "interaction.failed":
-		return appendClaudeError(nil, root, st)
+		return appendClaudeMessageStop(out, root, st)
 	case "done":
-		return appendClaudeMessageStop(nil, st)
+		return appendClaudeMessageStop(nil, gjson.Result{}, st)
 	}
 	return nil
 }
@@ -486,54 +476,113 @@ func appendClaudePendingBlockStops(out [][]byte, st *interactionsToClaudeStreamS
 }
 
 func appendClaudeMessageDelta(out [][]byte, root gjson.Result, st *interactionsToClaudeStreamState) [][]byte {
-	if st.Completed {
-		return out
-	}
 	out = appendClaudeMessageStart(out, st)
 	out = appendClaudePendingBlockStops(out, st)
 	payload := []byte((`{"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"` +
 		`usage":{"input_tokens":0,"output_tokens":0}}`))
 	payload, _ = sjson.SetBytes(payload, "delta.stop_reason", interactionsClaudeStopReason(root, st.SawToolCall))
 	payload = setClaudeUsageFromInteractions(payload, "usage", translatorcommon.InteractionsUsage(root))
-	out = append(out, translatorcommon.AppendSSEEventBytes(nil, "message_delta", payload, 3))
-	st.Completed = true
-	return out
+	return append(out, translatorcommon.AppendSSEEventBytes(nil, "message_delta", payload, 3))
 }
 
-func appendClaudeMessageStop(out [][]byte, st *interactionsToClaudeStreamState) [][]byte {
+func appendClaudeMessageStop(out [][]byte, root gjson.Result, st *interactionsToClaudeStreamState) [][]byte {
 	if st.Done {
 		return out
 	}
-	if !st.Completed {
-		out = appendClaudeMessageDelta(out, gjson.Result{}, st)
-	}
-	if !st.Stopped {
-		out = append(out, translatorcommon.AppendSSEEventString(nil, "message_stop", `{"type":"message_stop"}`, 3))
-		st.Stopped = true
-	}
+	out = appendClaudeMessageDelta(out, root, st)
 	st.Done = true
-	return out
+	return append(out, translatorcommon.AppendSSEEventString(nil, "message_stop", `{"type":"message_stop"}`, 3))
 }
 
-func appendClaudeError(out [][]byte, root gjson.Result, st *interactionsToClaudeStreamState) [][]byte {
-	out = appendClaudePendingBlockStops(out, st)
-	st.Completed = true
-	st.Done = true
-	errNode, message := translatorcommon.InteractionsErrorDetails(root)
-	errType := errNode.Get("type").String()
-	if errType == "" {
-		errType = "api_error"
+func tokenCount(_ context.Context, count int64) []byte {
+	return translatorcommon.ClaudeInputTokensJSON(count)
+}
+
+func interactionsClaudeError(root gjson.Result) []byte {
+	status := strings.ToLower(
+		strings.TrimSpace(firstNonEmpty(root.Get("interaction.status").Str, root.Get("status").Str)),
+	)
+	switch root.Get("event_type").Str {
+	case "interaction.failed", "response.failed", "error":
+	case "interaction.cancelled", "interaction.canceled":
+		status = "cancelled"
+	default:
+		if status != "failed" && status != "cancelled" && status != "canceled" && !root.Get("error").IsObject() &&
+			!root.Get("interaction.error").IsObject() {
+			return nil
+		}
 	}
-	payload := []byte(`{"type":"error","error":{"type":"","message":""}}`)
-	payload, _ = sjson.SetBytes(payload, "error.type", errType)
+	node := translatorcommon.GeminiField(
+		root,
+		gjson.Result.IsObject,
+		"error",
+		"interaction.error",
+		"response.error",
+		"interaction.errors.0",
+		"errors.0",
+	)
+	message := strings.TrimSpace(node.Get("message").Str)
+	if message == "" {
+		switch status {
+		case "cancelled", "canceled":
+			message = "interaction cancelled"
+		case "failed":
+			message = "interaction failed"
+		default:
+			message = "upstream execution failed"
+		}
+	}
+	payload, _ := sjson.SetBytes([]byte(`{"type":"error"}`), "error.type", interactionsClaudeErrorType(node))
 	payload, _ = sjson.SetBytes(payload, "error.message", message)
-	return append(out, translatorcommon.AppendSSEEventBytes(nil, "error", payload, 3))
+	return payload
+}
+
+func interactionsClaudeErrorType(node gjson.Result) string {
+	if kind := strings.TrimSpace(node.Get("type").Str); kind != "" {
+		return kind
+	}
+	switch strings.ToLower(strings.TrimSpace(node.Get("code").String())) {
+	case "3",
+		"9",
+		"11",
+		"400",
+		"invalid_argument",
+		"invalid_request",
+		"invalid_request_error",
+		"out_of_range",
+		"failed_precondition":
+		return "invalid_request_error"
+	case "4", "408", "504", "deadline_exceeded", "timeout", "timeout_error":
+		return "timeout_error"
+	case "5", "404", "not_found", "not_found_error":
+		return "not_found_error"
+	case "6", "10", "409", "already_exists", "aborted", "conflict", "conflict_error":
+		return "conflict_error"
+	case "7", "403", "permission_denied", "permission_error":
+		return "permission_error"
+	case "8", "429", "resource_exhausted", "too_many_requests", "rate_limit_error", "rate_limit_exceeded":
+		return "rate_limit_error"
+	case "14", "503", "529", "unavailable", "overloaded", "overloaded_error":
+		return "overloaded_error"
+	case "16", "401", "unauthenticated", "authentication_error":
+		return "authentication_error"
+	case "402", "billing_error":
+		return "billing_error"
+	}
+	return "api_error"
 }
 
 func interactionsClaudeStopReason(root gjson.Result, sawToolCall bool) string {
-	status := firstNonEmpty(root.Get("interaction.status").String(), root.Get("status").String())
-	finish := firstNonEmpty(root.Get("interaction.finish_reason").String(), root.Get("finish_reason").String())
-	if status == "incomplete" || finish == "length" || finish == "max_tokens" {
+	finish := firstNonEmpty(root.Get("interaction.finish_reason").Str, root.Get("finish_reason").Str)
+	switch strings.ToLower(strings.TrimSpace(finish)) {
+	case "content_filter", "safety", "recitation", "blocklist", "spii", "prohibited_content", "image_safety",
+		"image_prohibited_content", "malformed_response", "refusal":
+		return "refusal"
+	case "length", "max_tokens", "max_output_tokens":
+		return "max_tokens"
+	}
+	status := firstNonEmpty(root.Get("interaction.status").Str, root.Get("status").Str)
+	if strings.EqualFold(strings.TrimSpace(status), "incomplete") {
 		return "max_tokens"
 	}
 	if sawToolCall {
@@ -561,20 +610,7 @@ func setClaudeUsageFromInteractions(out []byte, path string, usage gjson.Result)
 	if hasInput {
 		out, _ = sjson.SetBytes(out, path+".input_tokens", input)
 	}
-	output, hasOutput := firstUsageInt(usage, "output_tokens", "total_output_tokens")
-	if thought, ok := firstUsageInt(usage, "reasoning_tokens", "total_thought_tokens"); ok && thought > 0 {
-		separate := !hasOutput || usage.Get("output_tokens").Type != gjson.Number
-		if total, hasTotal := firstUsageInt(usage, "total_tokens"); hasOutput && hasTotal && total >= output {
-			if rawInput, ok := firstUsageInt(usage, "total_input_tokens", "input_tokens", "prompt_tokens"); ok {
-				separate = total-output != rawInput
-			}
-		}
-		if separate && output <= math.MaxInt64-thought {
-			output += thought
-			hasOutput = true
-		}
-	}
-	if hasOutput {
+	if output, ok := translatorcommon.InteractionsOutputTokens(usage); ok {
 		out, _ = sjson.SetBytes(out, path+".output_tokens", output)
 	}
 	if hasCached {

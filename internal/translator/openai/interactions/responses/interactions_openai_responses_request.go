@@ -28,7 +28,8 @@ func convertOpenAIResponsesRequestToInteractionsChecked(
 	}
 	out = translatorcommon.CopyInteractionsContext(out, root, "previous_interaction_id", "previous_response_id")
 	forAntigravity := isAntigravityModel(model)
-	forDevin := strings.Contains(strings.ToLower(model), "devin")
+	provider, _, _ := strings.Cut(strings.TrimSpace(model), "/")
+	forDevin := replayType != nil || strings.EqualFold(provider, "devin")
 	identity := translatorcommon.NewResponsesToolIdentity(inputRawJSON)
 	if input := root.Get("input"); input.Exists() {
 		var err error
@@ -38,40 +39,36 @@ func convertOpenAIResponsesRequestToInteractionsChecked(
 		}
 	}
 	out = appendResponsesToolsToInteractions(out, identity, forAntigravity, forDevin)
-	if toolChoice := root.Get("tool_choice"); toolChoice.Exists() {
-		toolChoiceRaw := []byte(toolChoice.Raw)
-		if toolChoice.IsObject() {
-			namePath := "name"
-			name := toolChoice.Get(namePath).String()
-			if toolChoice.Get("function.name").Exists() {
-				namePath = "function.name"
-				name = toolChoice.Get(namePath).String()
-			} else if toolChoice.Get("custom.name").Exists() {
-				namePath = "custom.name"
-				name = toolChoice.Get(namePath).String()
+	hasTools := root.Get("tools.#").Int() > 0 || gjson.GetBytes(out, "tools.#").Int() > 0
+	choice := translatorcommon.ReadInteractionsToolChoice(
+		root, func(kind, namespace, name string) (string, bool) {
+			if kind != "" && kind != "tool" && kind != "function" && kind != "custom" {
+				return "", false
 			}
-			namespace := firstNonEmpty(
-				toolChoice.Get("namespace").String(), toolChoice.Get("function.namespace").String(),
-				toolChoice.Get("custom.namespace").String(),
-			)
-			qualifiedName := name
-			if namespace != "" {
-				qualifiedName = identity.ResolveName(name, namespace)
+			qualified := translatorcommon.QualifyResponsesNamespaceToolName(namespace, name)
+			if forDevin && translatorcommon.IsDevinCodexAppAutomationUpdate("", qualified) {
+				return "", true
 			}
-			if forDevin && (translatorcommon.IsDevinCodexAppAutomationUpdate(namespace, name) ||
-				translatorcommon.IsDevinCodexAppAutomationUpdate("", qualifiedName)) {
-				toolChoiceRaw = nil
-			} else if name != "" {
-				if forAntigravity {
-					qualifiedName = translatorcommon.AntigravityToolNameToUpstream(qualifiedName)
+			if hasTools {
+				decl, err := identity.ResolveDeclaration(name, namespace)
+				if err != nil || decl.QualifiedName != qualified {
+					return "", false
 				}
-				toolChoiceRaw, _ = sjson.SetBytes(toolChoiceRaw, namePath, qualifiedName)
+				typed := kind == "function" || kind == "custom"
+				if (typed || namespace != "") && (decl.Name != name || decl.Namespace != namespace) {
+					return "", false
+				}
+				if typed && string(decl.Kind) != kind {
+					return "", false
+				}
 			}
-		}
-		if toolChoiceRaw != nil {
-			out, _ = sjson.SetRawBytes(out, "generation_config.tool_choice", toolChoiceRaw)
-		}
-	}
+			if forAntigravity {
+				qualified = translatorcommon.AntigravityToolNameToUpstream(qualified)
+			}
+			return qualified, false
+		},
+	)
+	out = choice.SetInteractions(out)
 	if effort := root.Get("reasoning.effort"); effort.Exists() && effort.Type == gjson.String {
 		out, _ = sjson.SetBytes(
 			out, "generation_config.thinking_level", strings.ToLower(strings.TrimSpace(effort.String())),
@@ -106,8 +103,12 @@ func convertOpenAIResponsesRequestToInteractionsChecked(
 				out, _ = sjson.SetRawBytes(out, "generation_config."+field, []byte(value.Raw))
 			}
 		}
-		if stop := firstExisting(root.Get("stop"), root.Get("stop_sequences")); stop.Exists() {
-			out, _ = sjson.SetRawBytes(out, "generation_config.stop_sequences", []byte(stop.Raw))
+		sequences := translatorcommon.OpenAIStopSequences(root.Get("stop"))
+		if len(sequences) == 0 {
+			sequences = translatorcommon.OpenAIStopSequences(root.Get("stop_sequences"))
+		}
+		if len(sequences) > 0 {
+			out, _ = sjson.SetBytes(out, "generation_config.stop_sequences", sequences)
 		}
 	}
 	return out, nil
@@ -130,22 +131,12 @@ func convertInteractionsRequestToOpenAIResponses(modelName string, inputRawJSON 
 		out = setInteractionsInputOnResponses(out, input, forAntigravity)
 	}
 	out = appendInteractionsToolsToResponses(out, root.Get("tools"), forAntigravity)
-	toolChoice := root.Get("generation_config.tool_choice")
-	if !toolChoice.Exists() {
-		toolChoice = root.Get("generationConfig.toolChoice")
+	choice := translatorcommon.ReadInteractionsToolChoice(root, nil)
+	var mapName func(string) string
+	if forAntigravity {
+		mapName = translatorcommon.AntigravityUpstreamToolNameToClient
 	}
-	if !toolChoice.Exists() {
-		toolChoice = root.Get("tool_choice")
-	}
-	if toolChoice.Exists() {
-		toolChoiceRaw := []byte(toolChoice.Raw)
-		if forAntigravity && toolChoice.IsObject() {
-			toolChoiceRaw = mapAntigravityToolChoiceName(
-				toolChoiceRaw, toolChoice, translatorcommon.AntigravityUpstreamToolNameToClient,
-			)
-		}
-		out, _ = sjson.SetRawBytes(out, "tool_choice", toolChoiceRaw)
-	}
+	out = choice.SetOpenAI(out, root.Get("tools.#").Int() > 0, false, mapName)
 	if effort := interactionsThinkingEffort(root); effort != "" {
 		out, _ = sjson.SetBytes(out, "reasoning.effort", effort)
 	}
@@ -540,9 +531,6 @@ func appendResponsesContentToInteractions(step []byte, content gjson.Result, ste
 		}
 		return step
 	}
-	if stepType == "model_output" {
-		return step
-	}
 	return step
 }
 
@@ -554,7 +542,8 @@ func responsesContentPartToInteractions(part gjson.Result) ([]byte, bool) {
 		return out, true
 	case "input_image", "output_image":
 		if unsupportedResponsesContentPart(part) == "" {
-			return responsesImagePartToInteractions(part), true
+			imageURL := firstNonEmpty(part.Get("image_url").String(), part.Get("url").String())
+			return translatorcommon.OpenAIImageToInteractions(part, imageURL, parseDataURL), true
 		}
 		return nil, false
 	case "input_file", "file":
@@ -570,27 +559,6 @@ func responsesContentPartToInteractions(part gjson.Result) ([]byte, bool) {
 		return out, true
 	}
 	return nil, false
-}
-
-func responsesImagePartToInteractions(part gjson.Result) []byte {
-	out := []byte(`{"type":"image"}`)
-	imageURL := firstNonEmpty(part.Get("image_url").String(), part.Get("url").String())
-	if mimeType, data, ok := parseDataURL(imageURL); ok {
-		out, _ = sjson.SetBytes(out, "mime_type", mimeType)
-		out, _ = sjson.SetBytes(out, "data", data)
-		return out
-	}
-	if data := part.Get("data").String(); data != "" {
-		out, _ = sjson.SetBytes(out, "data", data)
-		if mimeType := part.Get("mime_type").String(); mimeType != "" {
-			out, _ = sjson.SetBytes(out, "mime_type", mimeType)
-		}
-		return out
-	}
-	if imageURL != "" {
-		out, _ = sjson.SetBytes(out, "image_url", imageURL)
-	}
-	return out
 }
 
 func responsesFilePartToInteractions(part gjson.Result) []byte {
@@ -621,40 +589,46 @@ func responsesFilePartToInteractions(part gjson.Result) []byte {
 }
 
 func responsesAudioPartToInteractions(part gjson.Result) []byte {
-	data := firstNonEmpty(
-		part.Get("input_audio.data").String(), part.Get("audio.data").String(), part.Get("data").String(),
+	data := firstNonEmpty(part.Get("input_audio.data").Str, part.Get("audio.data").Str, part.Get("data").Str)
+	format := firstNonEmpty(
+		part.Get("input_audio.format").Str, part.Get("audio.format").Str,
+		part.Get("format.type").Str, part.Get("format").Str, part.Get("mime_type").Str,
 	)
+	if audioURL := strings.TrimSpace(part.Get("audio_url").Str); audioURL != "" {
+		mime, payload, ok := translatorcommon.NormalizeOpenAIFileData("", "", audioURL)
+		if !ok || !strings.HasPrefix(strings.ToLower(mime), "audio/") {
+			return nil
+		}
+		data, format = payload, firstNonEmpty(format, mime)
+	}
 	if data == "" {
 		return nil
 	}
-	format := strings.ToLower(
-		firstNonEmpty(
-			part.Get("input_audio.format").String(), part.Get("audio.format").String(), part.Get("format").String(),
-		),
-	)
-	mimeType := ""
-	switch format {
-	case "wav":
-		mimeType = "audio/wav"
-	case "mp3":
-		mimeType = "audio/mpeg"
-	case "flac", "opus", "ogg", "webm", "aac":
-		mimeType = "audio/" + format
-	case "pcm16":
-		mimeType = "audio/pcm"
+	mime := strings.ToLower(strings.TrimSpace(format))
+	switch kind := strings.TrimPrefix(mime, "audio/"); kind {
+	case "pcm", "pcm16", "l16":
+		mime = "audio/l16"
+	case "mp3", "mpeg":
+		mime = "audio/mpeg"
+	case "m4a", "mp4":
+		mime = "audio/m4a"
 	case "g711_ulaw", "g711_alaw":
-		mimeType = "audio/basic"
+		mime = "audio/basic"
+	case "wav", "flac", "opus", "ogg", "webm", "aac", "aiff":
+		mime = "audio/" + kind
 	default:
-		if strings.HasPrefix(format, "audio/") {
-			mimeType = format
+		if !strings.HasPrefix(mime, "audio/") {
+			return nil
 		}
 	}
-	if mimeType == "" {
-		return nil
+	out, _ := sjson.SetBytes([]byte(`{"type":"audio"}`), "data", data)
+	out, _ = sjson.SetBytes(out, "mime_type", mime)
+	if mime == "audio/l16" {
+		out, _ = sjson.SetBytes(out, "channels", 1)
 	}
-	out := []byte(`{"type":"audio","data":"","mime_type":""}`)
-	out, _ = sjson.SetBytes(out, "data", data)
-	out, _ = sjson.SetBytes(out, "mime_type", mimeType)
+	if rate := part.Get("format.sample_rate"); rate.Type == gjson.Number && rate.Int() > 0 {
+		out, _ = sjson.SetBytes(out, "sample_rate", rate.Int())
+	}
 	return out
 }
 
@@ -704,7 +678,86 @@ func responsesFunctionOutputToInteractions(
 	if !result.Exists() {
 		result = item.Get("result")
 	}
+	if result.IsArray() {
+		parts := result.Array()
+		for _, part := range parts {
+			switch part.Get("type").Str {
+			case "input_text", "output_text", "input_image", "input_file", "input_audio":
+				converted := make([][]byte, 0, len(parts))
+				for _, value := range parts {
+					converted = append(converted, interactionsToolOutputPart(value))
+				}
+				return translatorcommon.SetRawArrayItems(out, "result", converted)
+			}
+		}
+	}
 	setJSONValue(&out, "result", result, []byte(`{}`))
+	return out
+}
+
+func interactionsToolOutputPart(part gjson.Result) []byte {
+	kind := part.Get("type").Str
+	text := jsonStringValue(part, "null")
+	switch kind {
+	case "text", "input_text", "output_text":
+		if value := part.Get("text"); value.Type == gjson.String {
+			text = value.Str
+		}
+	case "image", "audio", "document", "video":
+		if strings.TrimSpace(part.Get("data").Str) != "" || strings.TrimSpace(part.Get("uri").Str) != "" {
+			return []byte(part.Raw)
+		}
+	case "input_image", "input_file", "input_audio":
+		if media := interactionsToolMedia(part, kind); len(media) != 0 {
+			return media
+		}
+		text = "[unconvertible " + kind + "]"
+		if id := strings.TrimSpace(part.Get("file_id").Str); id != "" {
+			text = "[" + kind + ": file_id=" + id + "]"
+		}
+	}
+	out, _ := sjson.SetBytes([]byte(`{"type":"text"}`), "text", text)
+	return out
+}
+
+func interactionsToolMedia(part gjson.Result, kind string) []byte {
+	if kind == "input_audio" {
+		audio := responsesAudioPartToInteractions(part)
+		if translatorcommon.ValidGeminiAttachment(
+			gjson.GetBytes(audio, "mime_type").Str,
+			gjson.GetBytes(audio, "data").Str,
+		) {
+			return audio
+		}
+		return nil
+	}
+	media, uri := "document", strings.TrimSpace(part.Get("file_url").Str)
+	data := strings.TrimSpace(part.Get("file_data").Str)
+	if kind == "input_image" {
+		media, uri = "image", strings.TrimSpace(part.Get("image_url").Str)
+		data = ""
+	}
+	if len(uri) >= 5 && strings.EqualFold(uri[:5], "data:") {
+		data, uri = uri, ""
+	}
+	out, _ := sjson.SetBytes([]byte(`{}`), "type", media)
+	if data != "" {
+		mime, payload, ok := translatorcommon.NormalizeOpenAIFileData(
+			part.Get("filename").Str,
+			part.Get("mime_type").Str,
+			data,
+		)
+		if !ok || media == "image" && !strings.HasPrefix(strings.ToLower(mime), "image/") ||
+			!translatorcommon.ValidGeminiAttachment(mime, payload) {
+			return nil
+		}
+		out, _ = sjson.SetBytes(out, "mime_type", mime)
+		out, _ = sjson.SetBytes(out, "data", payload)
+	} else if uri != "" {
+		out, _ = sjson.SetBytes(out, "uri", uri)
+	} else {
+		return nil
+	}
 	return out
 }
 
@@ -725,7 +778,7 @@ func appendResponsesToolsToInteractions(
 	}
 	var tools [][]byte
 	for _, declaration := range identity.Declarations() {
-		if forDevin && translatorcommon.IsDevinCodexAppAutomationUpdate(declaration.Namespace, declaration.Name) {
+		if forDevin && translatorcommon.IsDevinCodexAppAutomationUpdate("", declaration.QualifiedName) {
 			continue
 		}
 		name := declaration.QualifiedName
@@ -757,11 +810,13 @@ func appendResponsesToolsToInteractions(
 				item, "parameters",
 				[]byte(`{"type":"object","properties":{"input":{"type":"string"}},"required":["input"]}`),
 			)
-		} else if parameters := firstExisting(
-			tool.Get("parameters"), tool.Get("parametersJsonSchema"), tool.Get("input_schema"),
-			tool.Get("function.parameters"), tool.Get("function.parametersJsonSchema"),
+		} else if parameters := translatorcommon.GeminiField(
+			tool, gjson.Result.IsObject,
+			"parameters", "parametersJsonSchema", "parameters_json_schema", "input_schema",
+			"function.parameters", "function.parametersJsonSchema", "function.parameters_json_schema",
 		); parameters.Exists() {
-			item, _ = sjson.SetRawBytes(item, "parameters", []byte(parameters.Raw))
+			schema := translatorcommon.NormalizeInteractionsSchema(parameters, false)
+			item, _ = sjson.SetRawBytes(item, "parameters", schema)
 		}
 		tools = append(tools, item)
 	}
@@ -942,28 +997,29 @@ func appendInteractionsToolsToResponses(out []byte, tools gjson.Result, forAntig
 	if !tools.Exists() || !tools.IsArray() {
 		return out
 	}
-	tools.ForEach(
-		func(_, tool gjson.Result) bool {
-			if converted, ok := responsesToolFromInteractionsTool(tool, forAntigravity); ok {
+	for _, tool := range tools.Array() {
+		decls := translatorcommon.GeminiField(
+			tool, gjson.Result.IsArray, "function_declarations", "functionDeclarations",
+		)
+		if !decls.Exists() {
+			decls = tool
+		}
+		for _, decl := range decls.Array() {
+			if converted, ok := responsesToolFromInteractionsTool(decl, forAntigravity); ok {
 				out, _ = sjson.SetRawBytes(out, "tools.-1", converted)
 			}
-			if decls := tool.Get("function_declarations"); decls.Exists() && decls.IsArray() {
-				decls.ForEach(
-					func(_, decl gjson.Result) bool {
-						if converted, ok := responsesToolFromInteractionsTool(decl, forAntigravity); ok {
-							out, _ = sjson.SetRawBytes(out, "tools.-1", converted)
-						}
-						return true
-					},
-				)
-			}
-			return true
-		},
-	)
+		}
+	}
 	return out
 }
 
 func responsesToolFromInteractionsTool(tool gjson.Result, forAntigravity bool) ([]byte, bool) {
+	if !translatorcommon.IsInteractionsFunction(tool) {
+		if translatorcommon.IsInteractionsHostedTool(tool) {
+			return []byte(tool.Raw), true
+		}
+		return nil, false
+	}
 	name := firstNonEmpty(tool.Get("name").String(), tool.Get("function.name").String())
 	if name == "" {
 		return nil, false
@@ -1081,19 +1137,6 @@ func copyOptionalRaw(out *[]byte, path string, value gjson.Result) {
 
 func isAntigravityModel(model string) bool {
 	return strings.Contains(strings.ToLower(model), "antigravity")
-}
-
-func mapAntigravityToolChoiceName(
-	toolChoiceRaw []byte,
-	toolChoice gjson.Result,
-	mapName func(string) string,
-) []byte {
-	if name := toolChoice.Get("function.name").String(); name != "" {
-		toolChoiceRaw, _ = sjson.SetBytes(toolChoiceRaw, "function.name", mapName(name))
-	} else if name := toolChoice.Get("name").String(); name != "" {
-		toolChoiceRaw, _ = sjson.SetBytes(toolChoiceRaw, "name", mapName(name))
-	}
-	return toolChoiceRaw
 }
 
 func firstExisting(values ...gjson.Result) gjson.Result {

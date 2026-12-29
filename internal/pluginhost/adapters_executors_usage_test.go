@@ -26,6 +26,26 @@ import (
 	sdktranslator "github.com/Pyrokine/CLIProxyAPI/v6/sdk/translator"
 )
 
+func dialResponsesWebsocket(t *testing.T, base *handlers.BaseAPIHandler) *websocket.Conn {
+	t.Helper()
+	responses := openai.NewResponsesAPIHandler(base)
+	server := httptest.NewServer(
+		http.HandlerFunc(
+			func(w http.ResponseWriter, r *http.Request) {
+				c, _ := gin.CreateTestContext(w)
+				c.Request = r
+				responses.ResponsesWebsocket(c)
+			},
+		),
+	)
+	t.Cleanup(server.Close)
+	conn, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(server.URL, "http"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return conn
+}
+
 func TestPluginResponsesWebsocketDeliveryAndClientClose(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	for _, scenario := range []string{
@@ -103,26 +123,14 @@ func TestPluginResponsesWebsocketDeliveryAndClientClose(t *testing.T) {
 					Host: New(), completed: make(chan pluginapi.RequestCompletion, 2),
 				}
 				base.SetPluginHost(lifecycle)
-				responses := openai.NewResponsesAPIHandler(base)
-				server := httptest.NewServer(
-					http.HandlerFunc(
-						func(w http.ResponseWriter, r *http.Request) {
-							c, _ := gin.CreateTestContext(w)
-							c.Request = r
-							responses.ResponsesWebsocket(c)
-						},
-					),
+				conn := dialResponsesWebsocket(t, base)
+				closeClient := sync.OnceFunc(
+					func() {
+						if err := conn.Close(); err != nil {
+							t.Errorf("close WebSocket: %v", err)
+						}
+					},
 				)
-				defer server.Close()
-				conn, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(server.URL, "http"), nil)
-				if err != nil {
-					t.Fatal(err)
-				}
-				closeClient := sync.OnceFunc(func() {
-					if err := conn.Close(); err != nil {
-						t.Errorf("close WebSocket: %v", err)
-					}
-				})
 				defer closeClient()
 				if err := conn.SetReadDeadline(time.Now().Add(3 * time.Second)); err != nil {
 					t.Fatal(err)

@@ -422,19 +422,7 @@ func TestGeminiInteractionsUsesRequestShapeForSelectedRevision(t *testing.T) {
 				if tc.revision != "" {
 					opts.Headers = http.Header{"Api-Revision": {tc.revision}}
 				}
-				if tc.stream {
-					res, err := executor.ExecuteStream(ctx, auth, req, opts)
-					if err != nil {
-						t.Fatal(err)
-					}
-					for chunk := range res.Chunks {
-						if chunk.Err != nil {
-							t.Fatal(chunk.Err)
-						}
-					}
-				} else if _, err := executor.Execute(ctx, auth, req, opts); err != nil {
-					t.Fatal(err)
-				}
+				requireExecutorPayload(t, ctx, executor, auth, req, opts, opts.Stream)
 				if calls != 1 {
 					t.Fatalf("requests = %d, want 1", calls)
 				}
@@ -1050,10 +1038,15 @@ func TestGeminiInteractionsExecuteStreamRejectsEOFBeforeTerminalEvent(t *testing
 }
 
 func TestGeminiInteractionsExecuteStreamForcesStreamAndPassesThroughInteractionsFrames(t *testing.T) {
+	plugin := &captureUsagePlugin{records: make(chan usage.Record, 4)}
+	manager := usage.NewManager(4)
+	manager.Register(plugin)
+	manager.Start(t.Context())
+	t.Cleanup(manager.Stop)
 	var gotPath string
 	var gotBody []byte
 	ctx := util.WithRoundTripper(
-		context.Background(),
+		usage.WithManager(t.Context(), manager),
 		geminiInteractionsRoundTripper(
 			func(req *http.Request) (*http.Response, error) {
 				gotPath = req.URL.Path
@@ -1062,8 +1055,8 @@ func TestGeminiInteractionsExecuteStreamForcesStreamAndPassesThroughInteractions
 				if errRead != nil {
 					t.Fatalf("read body: %v", errRead)
 				}
-				body := "data: {\"delta\":\"ok\",\"usage\":{\"input_tokens\":1,\"output_tokens\":2}}\n\n" +
-					"event: done\n\n"
+				body := `data: {"delta":"ok","usage":{"total_input_tokens":1,"total_thought_tokens":3}}` + "\n\n" +
+					`data: {"usage":{"total_output_tokens":2,"total_tokens":6}}` + "\n\nevent: done\n\n"
 				return &http.Response{
 					StatusCode: http.StatusOK,
 					Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
@@ -1108,6 +1101,18 @@ func TestGeminiInteractionsExecuteStreamForcesStreamAndPassesThroughInteractions
 				}
 				if !strings.Contains(output, "event: done\n\n") {
 					t.Fatalf("stream output missing done frame: %s", output)
+				}
+				select {
+				case record := <-plugin.records:
+					d := record.Detail
+					want := usage.ModalityTokenUsage{Category: "reasoning", Modality: "text", Tokens: 3}
+					if d.InputTokens != 1 || d.OutputTokens != 2 || d.ReasoningTokens != 3 || d.TotalTokens != 6 ||
+						d.BillingMetadata == nil || len(d.BillingMetadata.Modalities) != 1 ||
+						d.BillingMetadata.Modalities[0] != want {
+						t.Fatalf("lost partial usage: %+v, billing: %+v", d, d.BillingMetadata)
+					}
+				case <-timer:
+					t.Fatal("missing stream usage")
 				}
 				return
 			}

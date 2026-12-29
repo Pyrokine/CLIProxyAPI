@@ -103,7 +103,7 @@ func copyClaudeGenerationConfigToInteractions(out []byte, root gjson.Result) []b
 		out, _ = sjson.SetRawBytes(out, "response_format", format)
 	}
 	out = copyClaudeThinkingToInteractions(out, root)
-	return copyClaudeToolChoiceToInteractions(out, root.Get("tool_choice"))
+	return translatorcommon.ReadInteractionsToolChoice(root, nil).SetInteractions(out)
 }
 
 func copyClaudeNumberField(out []byte, root gjson.Result, from, to string) []byte {
@@ -138,39 +138,6 @@ func copyClaudeThinkingToInteractions(out []byte, root gjson.Result) []byte {
 			out, _ = sjson.DeleteBytes(out, configPath)
 		}
 		out, _ = sjson.SetBytes(out, "generation_config.thinking_level", effort)
-	}
-	return out
-}
-
-func copyClaudeToolChoiceToInteractions(out []byte, toolChoice gjson.Result) []byte {
-	if !toolChoice.Exists() {
-		return out
-	}
-	// Tool choice accepts only the documented string and object forms.
-	// noinspection GoSwitchMissingCasesForIotaConsts
-	switch toolChoice.Type {
-	case gjson.String:
-		switch mode := strings.ToLower(strings.TrimSpace(toolChoice.Str)); mode {
-		case "none", "auto":
-			out, _ = sjson.SetBytes(out, "generation_config.tool_choice", mode)
-		case "any", "required":
-			out, _ = sjson.SetBytes(out, "generation_config.tool_choice", "required")
-		}
-	case gjson.JSON:
-		toolType := strings.ToLower(strings.TrimSpace(toolChoice.Get("type").String()))
-		switch toolType {
-		case "none", "auto":
-			out, _ = sjson.SetBytes(out, "generation_config.tool_choice", toolType)
-		case "any", "required":
-			out, _ = sjson.SetBytes(out, "generation_config.tool_choice", "required")
-		case "tool":
-			name := strings.TrimSpace(toolChoice.Get("name").String())
-			if name != "" {
-				choice := []byte(`{"type":"function","name":""}`)
-				choice, _ = sjson.SetBytes(choice, "name", name)
-				out, _ = sjson.SetRawBytes(out, "generation_config.tool_choice", choice)
-			}
-		}
 	}
 	return out
 }
@@ -488,7 +455,11 @@ func copyClaudeToolsToInteractions(out []byte, root gjson.Result) []byte {
 				item, _ = sjson.SetBytes(item, "description", desc.String())
 			}
 			if schema := tool.Get("input_schema"); schema.Exists() && schema.IsObject() {
-				item, _ = sjson.SetRawBytes(item, "parameters", []byte(schema.Raw))
+				item, _ = sjson.SetRawBytes(
+					item,
+					"parameters",
+					translatorcommon.NormalizeInteractionsSchema(schema, false),
+				)
 			}
 			converted, _ = sjson.SetRawBytes(converted, "-1", item)
 			return true

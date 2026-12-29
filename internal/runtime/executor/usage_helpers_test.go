@@ -1887,9 +1887,11 @@ func TestParseInteractionsUsageCacheWriteAliasesAndTotal(t *testing.T) {
 
 func TestParseInteractionsStreamUsageDataFrame(t *testing.T) {
 	line := []byte(`data: {"metadata":{"total_usage":{"input_tokens":5,"output_tokens":6}}}`)
-	detail, ok := parseInteractionsStreamUsage(line)
+	meter := NewPluginExecutorStreamUsage("interactions")
+	meter.ObserveLine(line)
+	detail, ok := meter.Detail()
 	if !ok {
-		t.Fatal("parseInteractionsStreamUsage ok = false, want true")
+		t.Fatal("missing Interactions usage")
 	}
 	if detail.InputTokens != 5 || detail.OutputTokens != 6 || detail.TotalTokens != 11 {
 		t.Fatalf("detail = %#v, want input/output/total 5/6/11", detail)
@@ -1897,15 +1899,14 @@ func TestParseInteractionsStreamUsageDataFrame(t *testing.T) {
 }
 
 func TestParseInteractionsStreamUsagePreservesZeroUsageAndTier(t *testing.T) {
-	detail, hasUsage, hasTier := parseInteractionsStreamUsageState(
-		[]byte(
-			`data: {"interaction":{"service_tier":"default","usage":` +
-				`{"input_tokens":0,"output_tokens":0,"total_tokens":` +
-				`0}}}`,
-		),
+	meter := NewPluginExecutorStreamUsage("interactions")
+	meter.ObserveLine(
+		[]byte(`data: {"interaction":{"service_tier":"default",` +
+			`"usage":{"input_tokens":0,"output_tokens":0,"total_tokens":0}}}`),
 	)
-	if !hasUsage || !hasTier {
-		t.Fatalf("state = (%+v, %v, %v), want usage and tier", detail, hasUsage, hasTier)
+	detail, ok := meter.Detail()
+	if !ok || !meter.openAI.hasUsage || !meter.openAI.hasTier || detail.TotalTokens != 0 {
+		t.Fatalf("expected zero usage and tier, got %+v", detail)
 	}
 	if detail.ResponseServiceTier != "default" {
 		t.Fatalf("response tier = %q, want default", detail.ResponseServiceTier)
@@ -1913,8 +1914,10 @@ func TestParseInteractionsStreamUsagePreservesZeroUsageAndTier(t *testing.T) {
 }
 
 func TestParseInteractionsStreamUsageIgnoresNonUsage(t *testing.T) {
-	if detail, ok := parseInteractionsStreamUsage([]byte(`data: {"delta":"ok"}`)); ok {
-		t.Fatalf("parseInteractionsStreamUsage = (%#v, true), want false", detail)
+	meter := NewPluginExecutorStreamUsage("interactions")
+	meter.ObserveLine([]byte(`data: {"delta":"ok"}`))
+	if detail, ok := meter.Detail(); ok {
+		t.Fatalf("unexpected usage for delta: %+v", detail)
 	}
 }
 

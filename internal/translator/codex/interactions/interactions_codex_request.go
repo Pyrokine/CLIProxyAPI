@@ -41,7 +41,12 @@ func convertInteractionsRequestToCodexChecked(modelName string, inputRawJSON []b
 	out = copyInteractionsSystemToCodex(out, root)
 	out = copyInteractionsGenerationConfigToCodex(out, root)
 	out = appendInteractionsInputToCodex(out, root.Get("input"))
-	out = copyInteractionsToolsToCodex(out, root)
+	out, err := copyInteractionsToolsToCodex(out, root)
+	if err != nil {
+		return nil, err
+	}
+	choice := translatorcommon.ReadInteractionsToolChoice(root, nil)
+	out = choice.SetOpenAI(out, root.Get("tools.#").Int() > 0, false, translatorcommon.ShortenCodexToolName)
 	out = copyInteractionsCodexTopLevel(out, root)
 	return out, nil
 }
@@ -117,8 +122,6 @@ func copyInteractionsGenerationConfigToCodex(out []byte, root gjson.Result) []by
 		{"text", "text"},
 		{"verbosity", "text.verbosity"},
 		{"truncation", "truncation"},
-		{"tool_choice", "tool_choice"},
-		{"toolChoice", "tool_choice"},
 	} {
 		source, target := mapping[0], mapping[1]
 		if value := cfg.Get(source); value.Exists() && !gjson.GetBytes(out, target).Exists() {
@@ -327,46 +330,44 @@ func appendInteractionsFunctionResultToCodex(out []byte, step gjson.Result) []by
 	return out
 }
 
-func copyInteractionsToolsToCodex(out []byte, root gjson.Result) []byte {
+func copyInteractionsToolsToCodex(out []byte, root gjson.Result) ([]byte, error) {
 	tools := root.Get("tools")
 	if !tools.Exists() {
-		return out
+		return out, nil
 	}
 	if !tools.IsArray() {
-		out, _ = sjson.SetRawBytes(out, "tools", []byte(tools.Raw))
-		return out
+		return sjson.SetRawBytes(out, "tools", []byte(tools.Raw))
 	}
-	normalized := make([]map[string]any, 0)
-	tools.ForEach(
-		func(_, tool gjson.Result) bool {
-			if decls := tool.Get("function_declarations"); decls.Exists() {
-				appendCodexToolDeclarations(&normalized, decls)
-				return true
+	var normalized []any
+	hasFunction := false
+	for _, tool := range tools.Array() {
+		if translatorcommon.IsInteractionsHostedTool(tool) {
+			normalized = append(normalized, json.RawMessage(tool.Raw))
+			continue
+		}
+		decls := translatorcommon.GeminiField(
+			tool,
+			gjson.Result.IsArray,
+			"function_declarations",
+			"functionDeclarations",
+		)
+		if !decls.Exists() {
+			decls = tool
+		}
+		for _, decl := range decls.Array() {
+			if translatorcommon.IsInteractionsFunction(decl) && strings.TrimSpace(decl.Get("name").Str) != "" {
+				normalized = append(normalized, codexToolFromDeclaration(decl))
+				hasFunction = true
 			}
-			if decls := tool.Get("functionDeclarations"); decls.Exists() {
-				appendCodexToolDeclarations(&normalized, decls)
-				return true
-			}
-			if name := tool.Get("name"); name.Exists() {
-				normalized = append(normalized, codexToolFromDeclaration(tool))
-			}
-			return true
-		},
-	)
+		}
+	}
 	if len(normalized) == 0 {
-		out, _ = sjson.SetRawBytes(out, "tools", []byte(tools.Raw))
-		return out
+		return out, nil
 	}
-	raw, errMarshal := json.Marshal(normalized)
-	if errMarshal != nil {
-		out, _ = sjson.SetRawBytes(out, "tools", []byte(tools.Raw))
-		return out
-	}
-	out, _ = sjson.SetRawBytes(out, "tools", raw)
-	if !gjson.GetBytes(out, "tool_choice").Exists() {
+	if hasFunction {
 		out, _ = sjson.SetBytes(out, "tool_choice", "auto")
 	}
-	return out
+	return sjson.SetBytes(out, "tools", normalized)
 }
 
 func copyInteractionsCodexTopLevel(out []byte, root gjson.Result) []byte {
@@ -387,9 +388,6 @@ func copyInteractionsCodexTopLevel(out []byte, root gjson.Result) []byte {
 		root.Get("generationConfig.service_tier"), root.Get("generationConfig.serviceTier"),
 	); serviceTier != "" {
 		out, _ = sjson.SetBytes(out, "service_tier", serviceTier)
-	}
-	if toolChoice := root.Get("tool_choice"); toolChoice.Exists() {
-		out = setInteractionsCodexRawIfDifferent(out, "tool_choice", toolChoice)
 	}
 	for _, path := range []string{"parallel_tool_calls", "store", "metadata", "include", "truncation"} {
 		if value := root.Get(path); value.Exists() {
@@ -585,20 +583,6 @@ func interactionsCodexFileDataPart(fileData gjson.Result) []byte {
 	return item
 }
 
-func appendCodexToolDeclarations(normalized *[]map[string]any, declarations gjson.Result) {
-	if !declarations.IsArray() {
-		return
-	}
-	declarations.ForEach(
-		func(_, declaration gjson.Result) bool {
-			if declaration.Get("name").Exists() {
-				*normalized = append(*normalized, codexToolFromDeclaration(declaration))
-			}
-			return true
-		},
-	)
-}
-
 func codexToolFromDeclaration(declaration gjson.Result) map[string]any {
 	tool := map[string]any{
 		"type":   "function",
@@ -608,11 +592,7 @@ func codexToolFromDeclaration(declaration gjson.Result) map[string]any {
 	if desc := declaration.Get("description"); desc.Exists() {
 		tool["description"] = desc.String()
 	}
-	if params := declaration.Get("parameters"); params.Exists() {
-		tool["parameters"] = cleanedCodexToolParameters(params)
-	} else if params := declaration.Get("parametersJsonSchema"); params.Exists() {
-		tool["parameters"] = cleanedCodexToolParameters(params)
-	} else if params := declaration.Get("parameters_json_schema"); params.Exists() {
+	if params, _, _ := translatorcommon.GeminiToolParameters(declaration, ""); params.Exists() {
 		tool["parameters"] = cleanedCodexToolParameters(params)
 	}
 	return tool

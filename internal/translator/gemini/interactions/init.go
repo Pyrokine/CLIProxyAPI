@@ -34,8 +34,9 @@ func init() {
 		constant.Interactions,
 		convertGeminiRequestToInteractions,
 		interfaces.TranslateResponse{
-			Stream:    convertInteractionsResponseToGemini,
-			NonStream: convertInteractionsResponseToGeminiNonStream,
+			Stream:     convertInteractionsResponseToGemini,
+			NonStream:  convertInteractionsResponseToGeminiNonStream,
+			TokenCount: tokenCount,
 		},
 	)
 	sdktranslator.RegisterCheckedRequest(

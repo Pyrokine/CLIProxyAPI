@@ -86,10 +86,7 @@ func convertInteractionsResponseToOpenAIResponses(
 	originalRequestRawJSON, requestRawJSON, rawJSON []byte,
 	param *any,
 ) [][]byte {
-	if param == nil {
-		var local any
-		param = &local
-	}
+	param = translatorcommon.StreamState(param)
 	if *param == nil {
 		*param = &interactionsToResponsesStreamState{
 			DevinReasoning: translatorcommon.DevinResponsesReasoningFromContext(ctx),
@@ -1510,7 +1507,7 @@ func responsesReasoningItem(index int, st *interactionsToResponsesStreamState) [
 
 func setResponsesUsageFromInteractions(out []byte, path string, usage gjson.Result) []byte {
 	input, _ := firstUsageInt(usage, "input_tokens", "total_input_tokens")
-	output, _ := firstUsageInt(usage, "output_tokens", "total_output_tokens")
+	output, _ := translatorcommon.InteractionsOutputTokens(usage)
 	input, output = max(0, input), max(0, output)
 	total, hasTotal := firstUsageInt(usage, "total_tokens")
 	if !hasTotal {
@@ -1594,10 +1591,7 @@ func convertOpenAIResponsesResponseToInteractions(
 	_, _, rawJSON []byte,
 	param *any,
 ) [][]byte {
-	if param == nil {
-		var local any
-		param = &local
-	}
+	param = translatorcommon.StreamState(param)
 	if *param == nil {
 		*param = &responsesToInteractionsStreamState{}
 	}

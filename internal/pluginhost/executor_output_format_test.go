@@ -121,10 +121,11 @@ func TestExecutorOutputFormatRequiresMatchingResponseTransformer(t *testing.T) {
 						if !supported {
 							want = fallback
 						}
-						if err != nil || prepared.outputFormat != want {
-							t.Fatalf(
-								"selected response format = %q, error = %v, want %q", prepared.outputFormat, err, want,
-							)
+						if err != nil {
+							t.Fatal(err)
+						}
+						if prepared.outputFormat != want {
+							t.Fatalf("selected response format = %q, want %q", prepared.outputFormat, want)
 						}
 					},
 				)

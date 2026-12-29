@@ -147,16 +147,16 @@ func TestResponsesRequestPreservesContextAndAntigravityToolIdentity(t *testing.T
 	}`)
 	out := convertOpenAIResponsesRequestToInteractions("", body, false)
 	checks := map[string]string{
-		"previous_interaction_id":            "response-prev",
-		"environment_id":                     "environment-1",
-		"agent_config.mode":                  "careful",
-		"generation_config.tool_choice.name": "external_read_file",
-		"tools.0.name":                       "external_read_file",
-		"tools.1.name":                       "external_external_read_file",
-		"tools.2.name":                       "external_lookup",
-		"tools.3.name":                       "external_external_external_read_file",
-		"input.0.name":                       "external_read_file",
-		"input.1.name":                       "external_read_file",
+		"previous_interaction_id": "response-prev",
+		"environment_id":          "environment-1",
+		"agent_config.mode":       "careful",
+		"generation_config.tool_choice.allowed_tools.tools.0": "external_read_file",
+		"tools.0.name": "external_read_file",
+		"tools.1.name": "external_external_read_file",
+		"tools.2.name": "external_lookup",
+		"tools.3.name": "external_external_external_read_file",
+		"input.0.name": "external_read_file",
+		"input.1.name": "external_read_file",
 	}
 	for path, want := range checks {
 		if got := gjson.GetBytes(out, path).String(); got != want {
@@ -287,16 +287,16 @@ func TestInteractionsRequestRestoresResponsesContextAndAntigravityToolIdentity(t
 		"call-1\",\"name\":\"external_external_read_file\",\"result\":\"ok\"}\n\t\t]\n\t}"))
 	out := convertInteractionsRequestToOpenAIResponses("", body, false)
 	checks := map[string]string{
-		"previous_response_id":      "interaction-prev",
-		"environment_id":            "environment-2",
-		"agent_config.mode":         "careful",
-		"tool_choice.function.name": "external_read_file",
-		"tools.0.name":              "read_file",
-		"tools.1.name":              "external_read_file",
-		"tools.2.name":              "external_lookup",
-		"tools.3.name":              "external_external_read_file",
-		"input.0.name":              "external_read_file",
-		"input.1.name":              "external_read_file",
+		"previous_response_id": "interaction-prev",
+		"environment_id":       "environment-2",
+		"agent_config.mode":    "careful",
+		"tool_choice.name":     "external_read_file",
+		"tools.0.name":         "read_file",
+		"tools.1.name":         "external_read_file",
+		"tools.2.name":         "external_lookup",
+		"tools.3.name":         "external_external_read_file",
+		"input.0.name":         "external_read_file",
+		"input.1.name":         "external_read_file",
 	}
 	for path, want := range checks {
 		if got := gjson.GetBytes(out, path).String(); got != want {

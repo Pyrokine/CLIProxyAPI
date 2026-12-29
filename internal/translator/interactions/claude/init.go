@@ -13,8 +13,9 @@ func init() {
 		constant.Interactions,
 		convertClaudeRequestToInteractionsDefault,
 		interfaces.TranslateResponse{
-			Stream:    convertInteractionsResponseToClaude,
-			NonStream: convertInteractionsResponseToClaudeNonStream,
+			Stream:     convertInteractionsResponseToClaude,
+			NonStream:  convertInteractionsResponseToClaudeNonStream,
+			TokenCount: tokenCount,
 		},
 	)
 	sdktranslator.RegisterCheckedRequest(

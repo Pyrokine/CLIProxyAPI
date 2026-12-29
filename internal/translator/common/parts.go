@@ -182,6 +182,25 @@ func RejectDroppedInteractionsUserAttachments(
 	return drops.Err()
 }
 
+// OpenAIImageToInteractions prefers a data URL, then inline data, then a remote image URL.
+func OpenAIImageToInteractions(
+	part gjson.Result, imageURL string, parseDataURL func(string) (string, string, bool),
+) []byte {
+	out := []byte(`{"type":"image"}`)
+	if mimeType, data, ok := parseDataURL(imageURL); ok {
+		out, _ = sjson.SetBytes(out, "mime_type", mimeType)
+		out, _ = sjson.SetBytes(out, "data", data)
+	} else if data := part.Get("data").String(); data != "" {
+		out, _ = sjson.SetBytes(out, "data", data)
+		if mimeType := part.Get("mime_type").String(); mimeType != "" {
+			out, _ = sjson.SetBytes(out, "mime_type", mimeType)
+		}
+	} else if imageURL != "" {
+		out, _ = sjson.SetBytes(out, "image_url", imageURL)
+	}
+	return out
+}
+
 // GeminiPartIsSendable reports whether a Gemini part contains nonblank text or another sendable item.
 func GeminiPartIsSendable(part []byte) bool {
 	parsed := gjson.ParseBytes(part)
@@ -224,6 +243,49 @@ func interactionsAttachmentType(part gjson.Result) string {
 		return "file_data"
 	}
 	return ""
+}
+
+// AppendGeminiInteractionInput gives native parts precedence over content, even when the array is empty.
+func AppendGeminiInteractionInput(
+	out []byte, path, role string, step gjson.Result, convertPart func(gjson.Result, bool) []byte,
+) []byte {
+	content := step.Get("parts")
+	native := content.Exists()
+	if !native {
+		content = step.Get("content")
+	}
+	var text gjson.Result
+	switch {
+	case step.Type == gjson.String:
+		text = step
+	case native && !content.IsArray():
+		return out
+	case content.Type == gjson.String:
+		text = content
+	case !content.Exists():
+		if kind := step.Get("type").String(); kind == "user_input" || kind == "" {
+			return out
+		}
+		text = step.Get("text")
+	}
+	var parts [][]byte
+	if text.Exists() {
+		part, _ := sjson.SetBytes([]byte(`{}`), "text", text.String())
+		parts = append(parts, part)
+	} else if content.IsArray() || content.IsObject() {
+		for _, item := range content.Array() {
+			if part := convertPart(item, native); len(part) > 0 {
+				parts = append(parts, part)
+			}
+		}
+	}
+	if len(parts) == 0 {
+		return out
+	}
+	turn, _ := sjson.SetBytes([]byte(`{"role":"","parts":[]}`), "role", role)
+	turn = SetRawArrayItems(turn, "parts", parts)
+	out, _ = sjson.SetRawBytes(out, path, turn)
+	return out
 }
 
 // PrepareGeminiInteractionsInput groups adjacent bare parts and validates each resulting user turn.

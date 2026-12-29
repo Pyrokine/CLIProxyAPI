@@ -10,6 +10,17 @@ import (
 	"github.com/tidwall/gjson"
 )
 
+func TestGeminiInteractionsStartWithoutState(t *testing.T) {
+	frames := sdktranslator.TranslateStream(
+		t.Context(), sdktranslator.FormatGemini, sdktranslator.FormatInteractions, "fixture",
+		nil, nil, []byte(`{"responseId":" ","response_id":"source"}`), nil,
+	)
+	if len(frames) != 2 || !bytes.Contains(frames[0], []byte(`"id":"source"`)) ||
+		!bytes.Contains(frames[1], []byte(`"interaction_id":"source"`)) {
+		t.Fatalf("unexpected initial events: %q", frames)
+	}
+}
+
 func TestGeminiInteractionsResponseIdentityAndStatus(t *testing.T) {
 	for _, tc := range []struct{ reason, parts, status string }{
 		{"STOP", `[{"text":"answer"}]`, "completed"},

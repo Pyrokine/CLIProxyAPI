@@ -2578,29 +2578,6 @@ func extractResponseServiceTierFromValidJSON(payload []byte) string {
 	return ""
 }
 
-func parseInteractionsStreamUsageState(line []byte) (usage.Detail, bool, bool) {
-	payload := jsonPayload(line)
-	if len(payload) == 0 {
-		payload = line
-	}
-	if len(payload) == 0 || !gjson.ValidBytes(payload) {
-		return usage.Detail{}, false, false
-	}
-	root := gjson.ParseBytes(payload)
-	hasUsage := interactionsUsageTokenFieldsExist(interactionsUsageNode(root))
-	detail := parseInteractionsUsage(payload)
-	hasTier := strings.TrimSpace(detail.ResponseServiceTier) != ""
-	if !hasUsage && !hasTier {
-		return usage.Detail{}, false, false
-	}
-	return detail, hasUsage, hasTier
-}
-
-func parseInteractionsStreamUsage(line []byte) (usage.Detail, bool) {
-	detail, hasUsage, hasTier := parseInteractionsStreamUsageState(line)
-	return detail, hasUsage || hasTier
-}
-
 func parseGeminiCLIStreamUsage(line []byte) (usage.Detail, bool) {
 	payload := jsonPayload(line)
 	if len(payload) == 0 || !gjson.ValidBytes(payload) {

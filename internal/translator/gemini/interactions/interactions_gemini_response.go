@@ -62,10 +62,7 @@ func convertInteractionsResponseToGemini(
 	_, _, rawJSON []byte,
 	param *any,
 ) [][]byte {
-	if param == nil {
-		var local any
-		param = &local
-	}
+	param = translatorcommon.StreamState(param)
 	if *param == nil {
 		*param = &interactionsToGeminiStreamState{Model: modelName}
 	}
@@ -119,6 +116,10 @@ func convertInteractionsResponseToGeminiNonStream(
 		true,
 	)
 	return out
+}
+
+func tokenCount(_ context.Context, count int64) []byte {
+	return translatorcommon.GeminiTokenCountJSON(count)
 }
 
 func convertInteractionsRequestToInteractions(_ string, inputRawJSON []byte, _ bool) []byte {
