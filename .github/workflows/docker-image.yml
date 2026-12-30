@@ -47,7 +47,7 @@ jobs:
             - name: Prepare management panel asset
               env:
                   PANEL_REPO: Pyrokine/Cli-Proxy-API-Management-Center
-                  PANEL_TAG: v1.29.9-aug.1
+                  PANEL_TAG: v1.29.9-aug.2
                   PANEL_SERVER_TAG: ${{ github.ref_name }}
                   GH_TOKEN: ${{ github.token }}
               run: ./scripts/prepare-management-panel.sh
@@ -95,7 +95,7 @@ jobs:
             - name: Prepare management panel asset
               env:
                   PANEL_REPO: Pyrokine/Cli-Proxy-API-Management-Center
-                  PANEL_TAG: v1.29.9-aug.1
+                  PANEL_TAG: v1.29.9-aug.2
                   PANEL_SERVER_TAG: ${{ github.ref_name }}
                   GH_TOKEN: ${{ github.token }}
               run: ./scripts/prepare-management-panel.sh

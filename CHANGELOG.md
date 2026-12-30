@@ -1,5 +1,58 @@
 # Changelog
 
+## v8.1.38-aug.3
+
+### Release basis
+
+- Previous fork release: v8.1.38-aug.2 (`7a0aa83cdd63e982c108e6db1140fb0c01d3b250`)
+- Upstream base: v8.1.38 (`41c5a700726273757b3b754fea054f6ebc31e68d`)
+- Fork point: `09fec34e1cdfd99ac79be458fff29f94b834dbcc`
+- Commit attribution: this fork adds the usage filters and pricing breakdown and updates the bundled panel.
+- Paired panel / 配套面板: CPAM v1.29.9-aug.2
+
+### English
+
+#### Features
+
+1. Filter usage summaries and performance by requested tier (`requested_speed`), actual mode (`speed`) and outcome
+   (`status`). Select multiple values for either speed filter. Responses identify the filters applied.
+2. Check `cost_coverage` for each model and API key. Request and token counts distinguish fully priced, partially
+   priced and unpriced usage, including requests with a known zero rate.
+
+#### Bug Fixes
+
+1. When the requested speed is missing, the tier sent upstream now takes precedence over the legacy tier. This keeps
+   request details and filtered totals consistent when the client and upstream tiers differ.
+2. Filtering for failures no longer returns performance samples from successful requests. Cancelling a summary request
+   also stops its database query.
+3. If older totals lack the details needed for a filter, the summary returns HTTP 409 with
+   `summary_precision_unavailable`. Shorten the time range or clear the speed and outcome filters.
+
+#### Compatibility and installation
+
+1. Upgrade CPA to v8.1.38-aug.3 first, reconnect and install CPAM v1.29.9-aug.2 for the new filters. The minimum
+   supported panel remains CPAM v1.29.9-aug.1.
+2. Docker images and local image builds default to CPAM v1.29.9-aug.2. Database formats and the update protocol are
+   unchanged.
+
+### 简体中文
+
+#### 功能
+
+1. 用量汇总和性能统计支持按申请档位（`requested_speed`）、实际处理模式（`speed`）和请求结果（`status`）筛选，两项速度条件均可多选，响应列出实际生效的条件
+2. 每个模型和 API Key 都提供 `cost_coverage`，分别列出完整计价、部分计价和未计价的请求数与 Token 数，可识别已知价格为零的请求
+
+#### 修复
+
+1. 缺少申请速度时，优先使用发往上游的档位，再读取旧版档位，客户端申请与实际发出档位不同时，明细和筛选汇总采用同一档位
+2. 只看失败请求时，性能统计不再返回成功请求的样本；取消汇总请求时，服务端也会停止对应的数据库查询
+3. 历史汇总缺少筛选所需的明细时，汇总接口返回 HTTP 409 和 `summary_precision_unavailable`，可缩短时段或清空速度和结果筛选
+
+#### 兼容性与安装
+
+1. 先升级 CPA 至 v8.1.38-aug.3，重新连接后安装 CPAM v1.29.9-aug.2 即可使用新筛选；最低支持的面板仍为 CPAM v1.29.9-aug.1
+2. Docker 镜像和本地镜像构建默认使用 CPAM v1.29.9-aug.2，数据库格式和更新协议保持不变
+
 ## v8.1.38-aug.2
 
 ### Release basis

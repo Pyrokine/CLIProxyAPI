@@ -17,7 +17,7 @@ if ([string]::IsNullOrWhiteSpace($PanelRepo)) {
 }
 if ([string]::IsNullOrWhiteSpace($PanelTag)) {
     $PanelTag = if ([string]::IsNullOrWhiteSpace($env:PANEL_TAG)) {
-        "v1.29.9-aug.1"
+        "v1.29.9-aug.2"
     }
     else {
         $env:PANEL_TAG
