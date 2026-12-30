@@ -36,9 +36,28 @@ count. Divide `cache_read_tokens` by `input_tokens` to get the token-weighted hi
 contributes input. Cache writes are excluded from the read count. If no samples qualify, the object
 is omitted; older servers also omit it. `tokens.cache_read` remains the cache read volume for the whole bucket.
 
-The handler reads the existing summary buckets, including for filtered and grouped charts. CPA builds this pair from
-retained request records when it initializes the derived layout. It leaves stored costs, original usage counts, and the
-canonical database format unchanged.
+`totals`, `by_model` and `by_api_key` include `cost_coverage`. Its `complete`, `partial` and `unpriced` entries each
+report `requests` and `tokens`. A fully priced request can cost zero. When coverage is partial, `cost` includes only the
+known charges.
+
+`GET /usage/summary` and `GET /usage/performance` accept the following filters:
+
+- `status`: `success` or `failure`. Send it at most once.
+- `requested_speed`: the requested tier. `speed`: the observed processing mode. Both accept `standard`, `fast`,
+  `ultrafast`, `flex`, `batch` and `unknown`. Repeat a parameter for multiple values, e.g. `speed=fast&speed=flex`.
+
+For the requested tier, CPA uses the first nonempty value in this order: requested speed, tier sent upstream, legacy
+service tier, client tier. Missing or unrecognized values count as `unknown`.
+
+Values of the same speed parameter are combined with OR. Different filters are combined with AND. Omit a filter or use
+one empty value to leave it inactive. Invalid values, blank entries in repeated speed filters and repeated `status`
+return HTTP 400. Even an empty result reports the applied filters: `status_filter`, `speed_filter` and
+`requested_speed_filter`. For multiple distinct speeds the corresponding field is `speed_filters` or
+`requested_speed_filters` instead. Check these fields before displaying a filtered result from an older server.
+
+SQLite uses summary buckets unless a status or speed filter requires individual requests. If retained summaries cover
+more requests than the available details for the selected time and dimensions, the summary returns HTTP 409 with
+`summary_precision_unavailable`. Narrow the range to retained details or clear the status and speed filters.
 
 ## Usage performance
 
@@ -46,6 +65,8 @@ canonical database format unchanged.
 for successful requests. `buckets` covers whole UTC hours or days. `summary` uses the exact `from` and `to` timestamps.
 Each metric reports its own `count`, `mean`, `p50`, `p95`, and `p99` from the samples that have a positive measurement.
 Throughput requires positive output tokens and duration. A metric with no samples has a count of zero and null values.
+The same result and speed filters apply as for `/usage/summary`. Selecting `status=failure` returns no performance
+samples. Without persistent usage storage, the response has `available: false`.
 
 Set `group_by` to `model`, `credential`, or `api_key` to include groups in the same response. Use the corresponding
 `model`, `credential`, or `api_key` filter to select the groups. Keep any other filters on the request to constrain
@@ -71,7 +92,8 @@ account identities; a redacted plugin source keeps its existing form.
 
 For a paged export, request page 1 with `export=true` in the full view. Include the returned `export_snapshot` on
 subsequent pages and keep the same filters, ordering and page size. New arrivals are outside the snapshot. On HTTP 409,
-discard partial output and begin again. The complete backup endpoint remains separate.
+discard partial output and begin again. `GET /usage/export` creates a separate backup and supports both speed filters.
+The panel applies result and text filters to CSV and JSON table exports only.
 
 To remove old events, get `/usage-retention/trim-preview` and display `days`, `cutoff` and `event_count`. After the
 operator confirms, send `POST /usage-retention/trim` with `{"preview_id":"<id from preview>"}`. Only reviewed events

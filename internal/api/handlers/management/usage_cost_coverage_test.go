@@ -109,6 +109,22 @@ func TestGetUsageSummaryReturnsCostCoverage(t *testing.T) {
 		t.Fatalf("GetUsageSummary cost = %v, want 0.05", response.Totals.Cost)
 	}
 
+	if response.ByModel["complete-model"].CostCoverage.Complete != coverage.Complete ||
+		response.ByModel["partial-model"].CostCoverage.Partial != coverage.Partial ||
+		response.ByModel["unpriced-model"].CostCoverage.Unpriced != coverage.Unpriced ||
+		*response.ByAPIKey["(none)"].CostCoverage != coverage {
+		t.Fatalf("group coverage: models=%+v keys=%+v", response.ByModel, response.ByAPIKey)
+	}
+	filtered := requestUsageSummary(
+		t, handler, path+"&speed=standard&status=success&model=partial-model,unpriced-model",
+	)
+	if filtered.Totals.Requests != 2 || filtered.Totals.Cost != 0.04 ||
+		filtered.ByModel["partial-model"].CostCoverage.Partial != coverage.Partial ||
+		filtered.ByModel["unpriced-model"].CostCoverage.Unpriced != coverage.Unpriced ||
+		*filtered.ByAPIKey["(none)"].CostCoverage != filtered.Totals.CostCoverage {
+		t.Fatalf("filtered cost coverage = %+v", filtered)
+	}
+
 	unpricedResponse := requestUsageSummary(t, handler, path+"&model=unpriced-model")
 	if len(unpricedResponse.TimeSeries) == 0 {
 		t.Fatal("GetUsageSummary unpriced time series is empty")

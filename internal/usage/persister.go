@@ -736,12 +736,13 @@ func (p *Persister) HasEventRequestIDContext(parent context.Context, requestID s
 	return s.hasEventRequestID(ctx, requestID)
 }
 
-// Query is the read-side entry point used by /usage/summary.
-func (p *Persister) Query(
+// QuerySummary reads the aggregates and any event details needed for the requested filters.
+func (p *Persister) QuerySummary(
+	parent context.Context,
 	from, to time.Time,
 	filters EventFilters,
-	granularity string,
-	includeGroups bool,
+	granularity, authIndexGranularity string,
+	includeGroups, includeAuthIndex bool,
 ) (QueryResult, error) {
 	if p == nil {
 		return QueryResult{}, errors.New("usage: nil persister")
@@ -752,38 +753,9 @@ func (p *Persister) Query(
 	if s == nil {
 		return QueryResult{}, errors.New("usage: store not initialized")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(parent, 30*time.Second)
 	defer cancel()
-	return s.querySummary(ctx, from, to, filters, granularity, includeGroups)
-}
-
-func (p *Persister) QueryWithAuthIndexGranularity(
-	from, to time.Time,
-	filters EventFilters,
-	granularity string,
-	authIndexGranularity string,
-	includeGroups bool,
-) (QueryResult, error) {
-	if p == nil {
-		return QueryResult{}, errors.New("usage: nil persister")
-	}
-	p.mu.RLock()
-	s := p.store
-	p.mu.RUnlock()
-	if s == nil {
-		return QueryResult{}, errors.New("usage: store not initialized")
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	return s.queryWithAuthIndexGranularity(
-		ctx,
-		from,
-		to,
-		filters,
-		granularity,
-		authIndexGranularity,
-		includeGroups,
-	)
+	return s.query(ctx, from, to, filters, granularity, includeGroups, includeAuthIndex, authIndexGranularity)
 }
 
 // QueryRequestCountsContext returns the current request and failure totals

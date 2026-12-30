@@ -157,7 +157,8 @@ python3 -I scripts/cross_check.py --db /path/to/events.db --prices /path/to/mode
 | `2`    | `CHECKS INCOMPLETE` | 历史明细、精确汇总或参考价格不足，检查未完成 |
 
 历史小时／天聚合可在请求明细清理后保留，精确汇总从保留的事件回填，需要的历史精度缺失时，查询返回 HTTP `409` 和
-`summary_precision_unavailable`，此时应选择可用的完整聚合桶范围，或保留对应明细，离线校验会将精度缺失报告为检查未完成
+`summary_precision_unavailable`，按请求结果、申请档位或实际处理模式筛选时，整小时或整天的汇总也需要对应明细
+请选择仍有明细的时段，或清空这些条件后查询有完整汇总的时段，离线校验会将精度缺失报告为检查未完成
 
 ## 运维检查清单
 

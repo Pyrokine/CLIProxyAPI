@@ -103,9 +103,9 @@ type performanceCacheEntry struct {
 
 func performanceCacheKey(from, to time.Time, granularity, groupBy string, filters EventFilters) string {
 	return fmt.Sprintf(
-		"%d|%d|%q|%q|%q|%q|%q|%t|%q|%q|%q|%q|%q",
+		"%d|%d|%q|%q|%q|%q|%q|%t|%q|%q|%q|%q|%q|%q",
 		from.UnixNano(), to.UnixNano(), granularity, groupBy,
-		filters.Model, filters.Source, filters.APIKey, filters.CanonicalAPIKeys,
+		filters.Model, filters.Source, filters.APIKey, filters.CanonicalAPIKeys, filters.Status,
 		filters.APIKeys, filters.Speeds, filters.RequestedSpeeds, filters.Search, filters.RequestID,
 	)
 }
@@ -236,6 +236,14 @@ func (s *sqliteStore) queryPerformance(
 	if bucketCount <= 0 || bucketCount > maxSummaryBucketCount {
 		return PerformanceResult{}, ErrPerformanceRangeTooLarge
 	}
+	result.Period = PerformancePeriod{
+		From:        performanceBucketTime(fromNs),
+		To:          performanceBucketTime(fromNs + bucketCount*grainNs),
+		Granularity: granularity,
+	}
+	if filters.Status == "failure" {
+		return result, nil
+	}
 
 	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
@@ -249,7 +257,7 @@ func (s *sqliteStore) queryPerformance(
 	}()
 
 	filters.Status = "success"
-	pageQuery, err := prepareEventsPageQuery(ctx, tx, fromNs, toNs+grainNs-1, filters, "", false)
+	pageQuery, err := prepareEventsQuery(ctx, tx, fromNs, toNs+grainNs-1, filters, "", false)
 	if err != nil {
 		return PerformanceResult{}, err
 	}
@@ -347,11 +355,6 @@ func (s *sqliteStore) queryPerformance(
 	}
 	committed = true
 
-	result.Period = PerformancePeriod{
-		From:        performanceBucketTime(fromNs),
-		To:          performanceBucketTime(fromNs + bucketCount*grainNs),
-		Granularity: granularity,
-	}
 	result.Summary = summary.stats()
 	result.Buckets = make([]PerformanceBucket, bucketCount)
 	for index := range accumulators {

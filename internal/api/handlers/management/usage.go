@@ -155,7 +155,7 @@ func (h *Handler) getUsageStatistics(c *gin.Context, maxEvents int64) {
 	)
 }
 
-func (h *Handler) usageEventFilters(c *gin.Context) (usage.EventFilters, bool) {
+func usageEventFilters(c *gin.Context, presenter usageAPIKeyPresenter) (usage.EventFilters, bool) {
 	apiKeyIdentity := strings.TrimSpace(c.Query("api_key_identity"))
 	if apiKeyIdentity != "" && apiKeyIdentity != "canonical" {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid api_key_identity parameter"})
@@ -168,7 +168,12 @@ func (h *Handler) usageEventFilters(c *gin.Context) (usage.EventFilters, bool) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid speed parameter"})
 		return usage.EventFilters{}, false
 	}
-	apiKeyFilter, apiKeyFilters := newUsageAPIKeyPresenter(h.configSnapshot()).expandFilters(
+	requestedSpeeds, errRequestedSpeed := usage.ParseRequestSpeedFilters(c.QueryArray("requested_speed"))
+	if errRequestedSpeed != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid requested_speed parameter"})
+		return usage.EventFilters{}, false
+	}
+	apiKeyFilter, apiKeyFilters := presenter.expandFilters(
 		c.Query("api_key"),
 		c.QueryArray("api_key"),
 		canonicalAPIKeys,
@@ -180,6 +185,7 @@ func (h *Handler) usageEventFilters(c *gin.Context) (usage.EventFilters, bool) {
 		APIKeys:          apiKeyFilters,
 		CanonicalAPIKeys: canonicalAPIKeys,
 		Speeds:           speeds,
+		RequestedSpeeds:  requestedSpeeds,
 	}, true
 }
 
@@ -192,13 +198,8 @@ func (h *Handler) ExportUsageStatistics(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "usage persister unavailable"})
 		return
 	}
-	filters, ok := h.usageEventFilters(c)
+	filters, ok := usageEventFilters(c, newUsageAPIKeyPresenter(h.configSnapshot()))
 	if !ok {
-		return
-	}
-	requestedSpeeds, errRequestedSpeed := usage.ParseRequestSpeedFilters(c.QueryArray("requested_speed"))
-	if errRequestedSpeed != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid requested_speed parameter"})
 		return
 	}
 	from, errFrom := parseTimeParam(c.Query("from"), time.Time{})
@@ -210,7 +211,6 @@ func (h *Handler) ExportUsageStatistics(c *gin.Context) {
 	if !from.IsZero() && !to.IsZero() && from.After(to) {
 		from, to = to, from
 	}
-	filters.RequestedSpeeds = requestedSpeeds
 	events, err := h.usagePersister.QueryBackupEventsContext(c.Request.Context(), from, to, filters)
 	if err != nil {
 		if errors.Is(err, usage.ErrPortableBackupTooLarge) {
@@ -234,13 +234,13 @@ func (h *Handler) ExportUsageStatistics(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to encrypt usage export"})
 		return
 	}
-	if len(filters.Speeds) > 0 || len(requestedSpeeds) > 0 {
+	if len(filters.Speeds) > 0 || len(filters.RequestedSpeeds) > 0 {
 		echo := struct {
 			usageSpeedFilterResponse
 			usageRequestedSpeedFilterResponse
 		}{
 			usageSpeedFilterResponse:          appliedUsageSpeeds(filters.Speeds),
-			usageRequestedSpeedFilterResponse: appliedUsageRequestedSpeeds(requestedSpeeds),
+			usageRequestedSpeedFilterResponse: appliedUsageRequestedSpeeds(filters.RequestedSpeeds),
 		}
 		filter, err := json.Marshal(echo)
 		if err != nil {

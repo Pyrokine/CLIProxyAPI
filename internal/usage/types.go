@@ -23,7 +23,7 @@ type costCoverageCount struct {
 	Tokens   int64 `json:"tokens"`
 }
 
-type costCoverage struct {
+type CostCoverage struct {
 	Complete costCoverageCount `json:"complete"`
 	Partial  costCoverageCount `json:"partial"`
 	Unpriced costCoverageCount `json:"unpriced"`
@@ -247,18 +247,19 @@ type summaryTotals struct {
 	Tokens       tokenStats    `json:"tokens"`
 	CacheHit     CacheHitStats `json:"-"`
 	Cost         float64       `json:"cost"`
-	CostCoverage costCoverage  `json:"cost_coverage"`
+	CostCoverage CostCoverage  `json:"cost_coverage"`
 	Latency      latencyStats  `json:"latency"`
 }
 
 // SummaryStats holds totals by model, API key or authentication index.
 type SummaryStats struct {
-	Requests int64        `json:"requests"`
-	Success  int64        `json:"success"`
-	Failure  int64        `json:"failure"`
-	Tokens   tokenStats   `json:"tokens"`
-	Cost     float64      `json:"cost"`
-	Latency  latencyStats `json:"latency"`
+	Requests     int64        `json:"requests"`
+	Success      int64        `json:"success"`
+	Failure      int64        `json:"failure"`
+	Tokens       tokenStats   `json:"tokens"`
+	Cost         float64      `json:"cost"`
+	CostCoverage CostCoverage `json:"cost_coverage"`
+	Latency      latencyStats `json:"latency"`
 }
 
 // summaryCredentialStats keeps only success/failure: credentials are scoped

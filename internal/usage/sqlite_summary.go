@@ -8,6 +8,7 @@ import (
 	"math"
 	"strconv"
 	"strings"
+	"time"
 )
 
 var ErrSummaryPrecisionUnavailable = errors.New("usage: detailed historical summary precision is unavailable")
@@ -490,6 +491,73 @@ func summaryRangeSource(
 		parts = append(parts, "SELECT * FROM "+right)
 	}
 	return "(" + strings.Join(parts, " UNION ALL ") + ")", nil
+}
+
+func filteredSummaryRows(
+	ctx context.Context, tx *sql.Tx, buckets string, from, to int64,
+	scopeSQL string, scopeArgs []any, outcomeSQL string, outcomeArgs []any,
+) (*sql.Rows, error) {
+	source, err := eventFieldsSource(ctx, tx)
+	if err != nil {
+		return nil, err
+	}
+	// Historical buckets can outlive details. Check the selected dimensions before filtering individual requests.
+	where := " WHERE events.ts_ns >= ? AND events.ts_ns <= ?" + scopeSQL
+	args := append([]any{from, to}, scopeArgs...)
+	var retained, detailed int64
+	if err := tx.QueryRowContext(ctx, "SELECT COALESCE(SUM(requests),0) FROM "+buckets+" AS events WHERE 1"+scopeSQL,
+		scopeArgs...).Scan(&retained); err != nil {
+		return nil, fmt.Errorf("usage: count summary requests: %w", err)
+	}
+	if err := tx.QueryRowContext(
+		ctx, "SELECT COUNT(*) FROM "+source+" AS events"+where, args...,
+	).Scan(&detailed); err != nil {
+		return nil, fmt.Errorf("usage: count summary details: %w", err)
+	}
+	if retained != detailed {
+		return nil, ErrSummaryPrecisionUnavailable
+	}
+
+	query := `SELECT events.ts_ns, m.name, COALESCE(c.name,''), COALESCE(p.name,''), COALESCE(k.name,''),
+		COALESCE(a.name,''), events.failed, events.input_tokens, events.output_tokens, events.reasoning_tokens,
+		events.cached_tokens, events.cache_read_tokens, events.cache_write_tokens, events.total_tokens,
+		events.cost_micro, events.cost_status,
+CASE WHEN json_valid(raw.metadata) AND json_type(raw.metadata,'$.latency_ms')='integer'
+THEN events.latency_ms END,
+		CASE WHEN ` + cacheHitSampleSQL("raw.") + ` THEN 1 ELSE 0 END
+		FROM ` + source + ` AS events JOIN events raw ON raw.id=events.id
+		JOIN dim_model m ON m.id=events.model_id
+		LEFT JOIN dim_credential c ON c.id=events.credential_id
+		LEFT JOIN dim_provider p ON p.id=events.provider_id
+		LEFT JOIN dim_api_key k ON k.id=events.api_key_id
+		LEFT JOIN dim_auth_index a ON a.id=events.auth_index_id` + where + outcomeSQL
+	rows, err := tx.QueryContext(ctx, query, append(args, outcomeArgs...)...)
+	if err != nil {
+		return nil, fmt.Errorf("usage: query filtered summary: %w", err)
+	}
+	return rows, nil
+}
+
+func summaryRowReader(rows *sql.Rows) func() (*FlatDetail, error) {
+	var detail FlatDetail
+	var ns int64
+	var latency sql.NullInt64
+	return func() (*FlatDetail, error) {
+		if !rows.Next() {
+			return nil, rows.Err()
+		}
+		if err := rows.Scan(
+			&ns, &detail.Model, &detail.Source, &detail.Provider, &detail.APIKey, &detail.AuthIndex,
+			&detail.Failed, &detail.Tokens.InputTokens, &detail.Tokens.OutputTokens, &detail.Tokens.ReasoningTokens,
+			&detail.Tokens.CachedTokens, &detail.Tokens.CacheReadTokens, &detail.Tokens.CacheWriteTokens,
+			&detail.Tokens.TotalTokens, &detail.costMicro, &detail.CostStatus, &latency, &detail.CacheReadReported,
+		); err != nil {
+			return nil, fmt.Errorf("usage: scan filtered summary: %w", err)
+		}
+		detail.Timestamp = time.Unix(0, ns)
+		detail.LatencyMs, detail.latencyRecorded = latency.Int64, latency.Valid
+		return &detail, nil
+	}
 }
 
 func ensureBoundarySummaryPrecision(

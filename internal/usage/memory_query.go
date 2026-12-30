@@ -21,6 +21,10 @@ func (s *RequestStatistics) queryDetails(ctx context.Context, from, to time.Time
 	if err != nil {
 		return nil, err
 	}
+	requestedSpeeds, err := ParseRequestSpeedFilters(filters.RequestedSpeeds)
+	if err != nil {
+		return nil, err
+	}
 	if _, err := unixNanoUTC(from); err != nil {
 		return nil, err
 	}
@@ -104,9 +108,18 @@ func (s *RequestStatistics) queryDetails(ctx context.Context, from, to time.Time
 		if len(speeds) > 0 && !slices.Contains(speeds, speed) {
 			continue
 		}
-		if len(filters.RequestedSpeeds) > 0 {
-			requested, _ := requestedRequestSpeed(&detail)
-			if !slices.Contains(filters.RequestedSpeeds, requested) {
+		if len(requestedSpeeds) > 0 {
+			raw := strings.TrimSpace(detail.RequestSpeed)
+			if raw == "" {
+				raw = normalizeServiceTierSpeed(cmp.Or(
+					detail.SentServiceTier, detail.ServiceTier, detail.RequestServiceTier,
+				))
+			}
+			requested, err := parseRequestSpeedFilter(raw)
+			if err != nil || requested == "" {
+				requested = "unknown"
+			}
+			if !slices.Contains(requestedSpeeds, requested) {
 				continue
 			}
 		}
@@ -205,7 +218,13 @@ func (s *RequestStatistics) QueryEventsContext(
 	return details[start:min(start+pageSize, total)], total, nil
 }
 
-func addSummaryDetail(stats *SummaryStats, detail FlatDetail) error {
+type detailSummaryStats struct {
+	SummaryStats
+	costMicro int64
+	cacheHit  CacheHitStats
+}
+
+func (stats *detailSummaryStats) add(detail *FlatDetail) error {
 	stats.Requests++
 	if detail.Failed {
 		stats.Failure++
@@ -229,8 +248,26 @@ func addSummaryDetail(stats *SummaryStats, detail FlatDetail) error {
 			return fmt.Errorf("usage: token aggregate overflows int64")
 		}
 	}
+	var ok bool
+	if stats.costMicro, ok = coreusage.AddNonNegativeInt64(stats.costMicro, detail.costMicro); !ok {
+		return fmt.Errorf("usage: cost aggregate overflows int64")
+	}
+	stats.Cost = float64(stats.costMicro) / costMicroPerUSD
+	coverage := &stats.CostCoverage.Unpriced
+	switch detail.CostStatus {
+	case costStatusComplete:
+		coverage = &stats.CostCoverage.Complete
+	case costStatusPartial:
+		coverage = &stats.CostCoverage.Partial
+	}
+	coverage.Requests++
+	coverage.Tokens += detail.Tokens.TotalTokens
+	if detail.CacheReadReported && detail.Tokens.InputTokens > 0 &&
+		detail.Tokens.CacheReadTokens <= detail.Tokens.InputTokens {
+		stats.cacheHit.InputTokens += detail.Tokens.InputTokens
+		stats.cacheHit.CacheReadTokens += detail.Tokens.CacheReadTokens
+	}
 	if _, samples := latencyBucketValues(detail.LatencyMs, detail.latencyRecorded); samples > 0 {
-		var ok bool
 		if stats.Latency.TotalMs, ok = coreusage.AddNonNegativeInt64(stats.Latency.TotalMs, detail.LatencyMs); !ok {
 			return fmt.Errorf("usage: latency aggregate overflows int64")
 		}
@@ -282,13 +319,46 @@ func (s *RequestStatistics) QuerySummary(
 	if err != nil {
 		return result, err
 	}
-	var totals SummaryStats
+	return summarizeDetails(
+		result, from, to, step, authStep, includeGroups, includeAuthIndex,
+		func() (*FlatDetail, error) {
+			if len(details) == 0 {
+				return nil, nil
+			}
+			detail := &details[0]
+			details = details[1:]
+			return detail, ctx.Err()
+		},
+	)
+}
+
+func summarizeDetails(
+	result QueryResult, from, to time.Time, step, authStep int64, includeGroups, includeAuthIndex bool,
+	next func() (*FlatDetail, error),
+) (QueryResult, error) {
+	var totals detailSummaryStats
 	type seriesKey struct {
 		dimension, name string
 		bucket          int64
 	}
-	series := make(map[seriesKey]*SummaryStats)
-	for _, detail := range details {
+	series := make(map[seriesKey]*detailSummaryStats)
+	byModel := make(map[string]*detailSummaryStats)
+	byAPIKey := make(map[string]*detailSummaryStats)
+	byAuthIndex := make(map[string]*detailSummaryStats)
+	group := func(groups map[string]*detailSummaryStats, name string) *detailSummaryStats {
+		if groups[name] == nil {
+			groups[name] = &detailSummaryStats{}
+		}
+		return groups[name]
+	}
+	for {
+		detail, err := next()
+		if err != nil {
+			return result, err
+		}
+		if detail == nil {
+			break
+		}
 		credential := detail.Source
 		if credential == "" {
 			credential = detail.AuthIndex
@@ -298,14 +368,8 @@ func (s *RequestStatistics) QuerySummary(
 		if apiKey == "" {
 			apiKey = noneSentinel
 		}
-		if result.ByModel[detail.Model] == nil {
-			result.ByModel[detail.Model] = &SummaryStats{}
-		}
-		if result.ByAPIKey[apiKey] == nil {
-			result.ByAPIKey[apiKey] = &SummaryStats{}
-		}
-		for _, stats := range []*SummaryStats{&totals, result.ByModel[detail.Model], result.ByAPIKey[apiKey]} {
-			if err := addSummaryDetail(stats, detail); err != nil {
+		for _, stats := range []*detailSummaryStats{&totals, group(byModel, detail.Model), group(byAPIKey, apiKey)} {
+			if err := stats.add(detail); err != nil {
 				return result, err
 			}
 		}
@@ -325,7 +389,8 @@ func (s *RequestStatistics) QuerySummary(
 		if err != nil {
 			return result, err
 		}
-		keys := []seriesKey{{dimension: "total", bucket: bucket}}
+		keys := make([]seriesKey, 1, 5)
+		keys[0] = seriesKey{dimension: "total", bucket: bucket}
 		if includeGroups {
 			keys = append(keys, seriesKey{"model", detail.Model, bucket}, seriesKey{"api_key", apiKey, bucket})
 			if credential != "" {
@@ -333,10 +398,7 @@ func (s *RequestStatistics) QuerySummary(
 			}
 		}
 		if includeAuthIndex && detail.AuthIndex != "" {
-			if result.ByAuthIndex[detail.AuthIndex] == nil {
-				result.ByAuthIndex[detail.AuthIndex] = &SummaryStats{}
-			}
-			if err := addSummaryDetail(result.ByAuthIndex[detail.AuthIndex], detail); err != nil {
+			if err := group(byAuthIndex, detail.AuthIndex).add(detail); err != nil {
 				return result, err
 			}
 			authBucket, err := floorUnixNano(detail.Timestamp.UnixNano(), authStep)
@@ -345,30 +407,38 @@ func (s *RequestStatistics) QuerySummary(
 			}
 			keys = append(keys, seriesKey{"auth_index", detail.AuthIndex, authBucket})
 		}
+		if len(byModel)+len(byAPIKey)+len(byAuthIndex)+len(result.ByCredential) > maxSummaryDimensionCount {
+			return result, ErrSummaryQueryTooLarge
+		}
 		for _, key := range keys {
 			if series[key] == nil {
-				series[key] = &SummaryStats{}
+				if len(series) >= maxSummaryTotalPoints {
+					return result, ErrSummaryQueryTooLarge
+				}
+				series[key] = &detailSummaryStats{}
 			}
-			if err := addSummaryDetail(series[key], detail); err != nil {
+			if err := series[key].add(detail); err != nil {
 				return result, err
 			}
 		}
 	}
 	result.Totals = summaryTotals{
 		Requests: totals.Requests, Success: totals.Success, Failure: totals.Failure, Tokens: totals.Tokens,
-		Latency: totals.Latency, CostCoverage: costCoverage{
-			Unpriced: costCoverageCount{
-				Requests: totals.Requests, Tokens: totals.Tokens.TotalTokens,
-			},
-		},
+		Latency: totals.Latency, Cost: totals.Cost, CostCoverage: totals.CostCoverage, CacheHit: totals.cacheHit,
 	}
-	if summaryDimensionCount(&result) > maxSummaryDimensionCount {
-		return result, ErrSummaryQueryTooLarge
+	for name, stats := range byModel {
+		result.ByModel[name] = &stats.SummaryStats
+	}
+	for name, stats := range byAPIKey {
+		result.ByAPIKey[name] = &stats.SummaryStats
+	}
+	for name, stats := range byAuthIndex {
+		result.ByAuthIndex[name] = &stats.SummaryStats
 	}
 	for key, stats := range series {
 		point := TimePoint{
 			Time: time.Unix(0, key.bucket).UTC().Format(time.RFC3339), Requests: stats.Requests, Success: stats.Success,
-			Failure: stats.Failure, Tokens: stats.Tokens,
+			Failure: stats.Failure, Tokens: stats.Tokens, Cost: stats.Cost, CacheHit: stats.cacheHit,
 		}
 		switch key.dimension {
 		case "total":

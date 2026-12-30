@@ -92,6 +92,42 @@ func TestUsagePerformanceAndRequestedFilter(t *testing.T) {
 		t.Fatalf("filtered performance: HTTP %d %s", response.Code, response.Body.String())
 	}
 
+	selection := "&group_by=model&model=perf-model&speed=standard&speed=UNKNOWN&speed=unknown" +
+		"&requested_speed=fast&requested_speed=ULTRAFAST&requested_speed=fast"
+	summaryPath := strings.Replace(query, "/usage/performance?", "/usage/summary?", 1)
+	response = roundtripRequest(
+		router, http.MethodGet, summaryPath+selection+"&status=success", nil, roundtripManagementKey,
+	)
+	var summary summaryResponse
+	if response.Code != http.StatusOK || json.Unmarshal(response.Body.Bytes(), &summary) != nil ||
+		summary.Totals.Requests != 1 || summary.Totals.Tokens.Output != 100 || summary.StatusFilter != "success" ||
+		!slices.Equal(summary.RequestedSpeedFilters, []string{"fast", "ultrafast"}) {
+		t.Fatalf("summary did not distinguish the requested tier from the response: %s", response.Body.String())
+	}
+	assertUsageSpeedFilter(t, response.Body.Bytes(), "standard", "unknown")
+	for _, status := range []string{"", "failure", "success", "failure"} {
+		response = roundtripRequest(
+			router, http.MethodGet, query+selection+"&status="+status, nil, roundtripManagementKey,
+		)
+		var result performanceResponse
+		if response.Code != http.StatusOK || json.Unmarshal(response.Body.Bytes(), &result) != nil ||
+			!result.Available || result.StatusFilter != status || result.RequestedSpeedFilter != "" ||
+			!slices.Equal(result.RequestedSpeedFilters, []string{"fast", "ultrafast"}) {
+			t.Fatalf("performance filter %q: HTTP %d %s", status, response.Code, response.Body.String())
+		}
+		assertUsageSpeedFilter(t, response.Body.Bytes(), "standard", "unknown")
+		if status == "failure" {
+			if result.Buckets == nil || len(result.Buckets) != 0 || result.Groups == nil || len(result.Groups) != 0 ||
+				result.Summary.Throughput.Count != 0 || result.Summary.TTFT.Mean != nil ||
+				result.Summary.Duration.Count != 0 {
+				t.Fatalf("failure filter returned performance samples: %s", response.Body.String())
+			}
+		} else if result.Summary.Throughput.Count != 1 || *result.Summary.Throughput.Mean != 50 ||
+			len(result.Groups["perf-model"]) != 1 || result.Groups["perf-model"][0].Duration.Count != 1 {
+			t.Fatalf("requested speed did not filter performance: %s", response.Body.String())
+		}
+	}
+
 	var events struct {
 		Total                 int      `json:"total"`
 		RequestedSpeedFilter  string   `json:"requested_speed_filter"`
@@ -114,6 +150,40 @@ func TestUsagePerformanceAndRequestedFilter(t *testing.T) {
 	if response.Code != http.StatusOK || json.Unmarshal(response.Body.Bytes(), &events) != nil ||
 		events.Total != 1 || events.RequestedSpeedFilter != "ultrafast" {
 		t.Fatalf("single requested filter: HTTP %d %s", response.Code, response.Body.String())
+	}
+}
+
+func TestUsageOverviewFilterValidationWithoutPersistence(t *testing.T) {
+	h := &Handler{cfg: &config.Config{}, usageStats: usage.NewRequestStatistics()}
+	for _, endpoint := range []string{"summary", "performance"} {
+		handle := h.GetUsageSummary
+		if endpoint == "performance" {
+			handle = h.GetUsagePerformance
+		}
+		path := "/usage/" + endpoint + "?model=missing&"
+		for _, invalid := range []string{
+			"status=pending", "status=success&status=failure", "speed=fast,flex", "speed=fast&speed=",
+			"requested_speed=priority", "requested_speed=unknown&requested_speed=",
+		} {
+			rec := runConfigListRequest(handle, http.MethodGet, path+invalid, "")
+			if rec.Code != http.StatusBadRequest {
+				t.Fatalf("%s accepted %q: HTTP %d", endpoint, invalid, rec.Code)
+			}
+		}
+		rec := runConfigListRequest(
+			handle, http.MethodGet, path+"speed=FAST&requested_speed=flex&requested_speed=FLEX&status=failure", "",
+		)
+		var filters usageOverviewFilterResponse
+		if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &filters) != nil ||
+			filters.SpeedFilter != "fast" || filters.RequestedSpeedFilter != "flex" ||
+			filters.RequestedSpeedFilters != nil ||
+			filters.StatusFilter != "failure" {
+			t.Fatalf("%s did not acknowledge empty result filters: %s", endpoint, rec.Body.String())
+		}
+		rec = runConfigListRequest(handle, http.MethodGet, path+"speed=&requested_speed=&status=", "")
+		if rec.Code != http.StatusOK || strings.Contains(rec.Body.String(), "_filter") {
+			t.Fatalf("%s returned inactive filters: %s", endpoint, rec.Body.String())
+		}
 	}
 }
 

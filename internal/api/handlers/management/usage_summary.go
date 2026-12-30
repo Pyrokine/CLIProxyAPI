@@ -25,28 +25,45 @@ type summaryTokens struct {
 	Total      int64                `json:"total"`
 }
 
-type summaryCostCoverageCount struct {
-	Requests int64 `json:"requests"`
-	Tokens   int64 `json:"tokens"`
+type usageOverviewFilterResponse struct {
+	usageSpeedFilterResponse
+	usageRequestedSpeedFilterResponse
+	StatusFilter string `json:"status_filter,omitempty"`
 }
 
-type summaryCostCoverage struct {
-	Complete summaryCostCoverageCount `json:"complete"`
-	Partial  summaryCostCoverageCount `json:"partial"`
-	Unpriced summaryCostCoverageCount `json:"unpriced"`
+func usageOverviewFilters(c *gin.Context, presenter usageAPIKeyPresenter) (usage.EventFilters, bool) {
+	filters, ok := usageEventFilters(c, presenter)
+	if !ok {
+		return usage.EventFilters{}, false
+	}
+	status := strings.ToLower(strings.TrimSpace(c.Query("status")))
+	if len(c.QueryArray("status")) > 1 || (status != "" && status != "success" && status != "failure") {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid status parameter"})
+		return usage.EventFilters{}, false
+	}
+	filters.Status = status
+	return filters, true
+}
+
+func appliedUsageOverviewFilters(filters usage.EventFilters) usageOverviewFilterResponse {
+	return usageOverviewFilterResponse{
+		usageSpeedFilterResponse:          appliedUsageSpeeds(filters.Speeds),
+		usageRequestedSpeedFilterResponse: appliedUsageRequestedSpeeds(filters.RequestedSpeeds),
+		StatusFilter:                      filters.Status,
+	}
 }
 
 // summaryTotals holds the global aggregation.
 type summaryTotals struct {
-	Requests           int64               `json:"requests"`
-	Success            int64               `json:"success"`
-	Failure            int64               `json:"failure"`
-	Tokens             summaryTokens       `json:"tokens"`
-	Cost               float64             `json:"cost"`
-	CostCoverage       summaryCostCoverage `json:"cost_coverage"`
-	AverageLatencyMs   *float64            `json:"average_latency_ms,omitempty"`
-	TotalLatencyMs     *int64              `json:"total_latency_ms,omitempty"`
-	LatencySampleCount int64               `json:"latency_sample_count,omitempty"`
+	Requests           int64              `json:"requests"`
+	Success            int64              `json:"success"`
+	Failure            int64              `json:"failure"`
+	Tokens             summaryTokens      `json:"tokens"`
+	Cost               float64            `json:"cost"`
+	CostCoverage       usage.CostCoverage `json:"cost_coverage"`
+	AverageLatencyMs   *float64           `json:"average_latency_ms,omitempty"`
+	TotalLatencyMs     *int64             `json:"total_latency_ms,omitempty"`
+	LatencySampleCount int64              `json:"latency_sample_count,omitempty"`
 }
 
 // summaryCredentialStats holds per-credential aggregation.
@@ -83,16 +100,17 @@ type summaryTimePoint struct {
 
 // summaryStats holds grouped usage totals and optional API key labels.
 type summaryStats struct {
-	Alias              string        `json:"alias,omitempty"`
-	DisplayName        string        `json:"display_name,omitempty"`
-	Requests           int64         `json:"requests"`
-	Success            int64         `json:"success"`
-	Failure            int64         `json:"failure"`
-	Tokens             summaryTokens `json:"tokens"`
-	Cost               float64       `json:"cost"`
-	AverageLatencyMs   *float64      `json:"average_latency_ms,omitempty"`
-	TotalLatencyMs     *int64        `json:"total_latency_ms,omitempty"`
-	LatencySampleCount int64         `json:"latency_sample_count,omitempty"`
+	Alias              string              `json:"alias,omitempty"`
+	DisplayName        string              `json:"display_name,omitempty"`
+	Requests           int64               `json:"requests"`
+	Success            int64               `json:"success"`
+	Failure            int64               `json:"failure"`
+	Tokens             summaryTokens       `json:"tokens"`
+	Cost               float64             `json:"cost"`
+	CostCoverage       *usage.CostCoverage `json:"cost_coverage,omitempty"`
+	AverageLatencyMs   *float64            `json:"average_latency_ms,omitempty"`
+	TotalLatencyMs     *int64              `json:"total_latency_ms,omitempty"`
+	LatencySampleCount int64               `json:"latency_sample_count,omitempty"`
 }
 
 type summaryCredentialAccumulator struct {
@@ -110,6 +128,7 @@ type summaryAPIKeyAccumulator struct {
 	Failure        int64
 	Tokens         summaryTokens
 	Cost           float64
+	CostCoverage   usage.CostCoverage
 	TotalLatencyMs int64
 	LatencySamples int64
 }
@@ -125,6 +144,7 @@ type summaryTimePointAccumulator struct {
 
 // summaryResponse is the full response for GET /usage/summary.
 type summaryResponse struct {
+	usageOverviewFilterResponse
 	Period                 summaryPeriod                      `json:"period"`
 	Totals                 summaryTotals                      `json:"totals"`
 	ByModel                map[string]*summaryStats           `json:"by_model"`
@@ -167,12 +187,11 @@ func (h *Handler) GetUsageSummary(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid granularity parameter"})
 		return
 	}
-	apiKeyIdentity := strings.TrimSpace(c.Query("api_key_identity"))
-	if apiKeyIdentity != "" && apiKeyIdentity != "canonical" {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid api_key_identity parameter"})
+	apiKeyPresenter := newUsageAPIKeyPresenter(h.configSnapshot())
+	filters, ok := usageOverviewFilters(c, apiKeyPresenter)
+	if !ok {
 		return
 	}
-	canonicalAPIKeys := apiKeyIdentity == "canonical"
 
 	authIndexGranularity := strings.ToLower(strings.TrimSpace(c.Query("auth_index_granularity")))
 	if authIndexGranularity != "" && authIndexGranularity != "10m" &&
@@ -181,39 +200,18 @@ func (h *Handler) GetUsageSummary(c *gin.Context) {
 		return
 	}
 
-	modelFilter := c.Query("model")
-	apiKeyFilter := c.Query("api_key")
-	apiKeyFilters := c.QueryArray("api_key")
-	credentialFilter := c.Query("credential")
 	includeGroups := c.DefaultQuery("groups", "all") != "none"
 	includeAuthIndex := strings.EqualFold(strings.TrimSpace(c.Query("auth_index_groups")), "true")
 
-	apiKeyPresenter := newUsageAPIKeyPresenter(h.configSnapshot())
-	apiKeyFilter, apiKeyFilters = apiKeyPresenter.expandFilters(apiKeyFilter, apiKeyFilters, canonicalAPIKeys)
-	filters := usage.EventFilters{
-		Model:            modelFilter,
-		Source:           credentialFilter,
-		APIKey:           apiKeyFilter,
-		APIKeys:          apiKeyFilters,
-		CanonicalAPIKeys: canonicalAPIKeys,
+	query := h.usageStats.QuerySummary
+	if h.usagePersister != nil {
+		query = h.usagePersister.QuerySummary
 	}
-	var qr usage.QueryResult
-	var err error
-	if h.usagePersister == nil {
-		qr, err = h.usageStats.QuerySummary(
-			c.Request.Context(), from, to, filters, granularity, authIndexGranularity, includeGroups, includeAuthIndex,
-		)
-	} else if includeAuthIndex {
-		qr, err = h.usagePersister.QueryWithAuthIndexGranularity(
-			from,
-			to,
-			filters,
-			granularity,
-			authIndexGranularity,
-			includeGroups,
-		)
-	} else {
-		qr, err = h.usagePersister.Query(from, to, filters, granularity, includeGroups)
+	qr, err := query(
+		c.Request.Context(), from, to, filters, granularity, authIndexGranularity, includeGroups, includeAuthIndex,
+	)
+	if c.Request.Context().Err() != nil {
+		return
 	}
 	if err != nil {
 		switch {
@@ -246,8 +244,9 @@ func (h *Handler) GetUsageSummary(c *gin.Context) {
 		qr,
 		newUsageCredentialMasker(h.configSnapshot()),
 		apiKeyPresenter,
-		canonicalAPIKeys,
+		filters.CanonicalAPIKeys,
 	)
+	resp.usageOverviewFilterResponse = appliedUsageOverviewFilters(filters)
 
 	log.Debugf(
 		"usage: GetUsageSummary took %v (from=%s, to=%s)",
@@ -297,21 +296,8 @@ func buildSummaryResponse(
 				Reasoning:  qr.Totals.Tokens.ReasoningTokens,
 				Total:      qr.Totals.Tokens.TotalTokens,
 			},
-			Cost: qr.Totals.Cost,
-			CostCoverage: summaryCostCoverage{
-				Complete: summaryCostCoverageCount{
-					Requests: qr.Totals.CostCoverage.Complete.Requests,
-					Tokens:   qr.Totals.CostCoverage.Complete.Tokens,
-				},
-				Partial: summaryCostCoverageCount{
-					Requests: qr.Totals.CostCoverage.Partial.Requests,
-					Tokens:   qr.Totals.CostCoverage.Partial.Tokens,
-				},
-				Unpriced: summaryCostCoverageCount{
-					Requests: qr.Totals.CostCoverage.Unpriced.Requests,
-					Tokens:   qr.Totals.CostCoverage.Unpriced.Tokens,
-				},
-			},
+			Cost:               qr.Totals.Cost,
+			CostCoverage:       qr.Totals.CostCoverage,
 			AverageLatencyMs:   totalAverageLatency,
 			TotalLatencyMs:     totalLatency,
 			LatencySampleCount: totalLatencySamples,
@@ -327,6 +313,7 @@ func buildSummaryResponse(
 
 	for model, stats := range qr.ByModel {
 		resp.ByModel[model] = summaryGroupStats(stats)
+		resp.ByModel[model].CostCoverage = &stats.CostCoverage
 	}
 
 	credentialDisplayKeys := make(map[string]string, len(qr.ByCredential))
@@ -404,6 +391,12 @@ func buildSummaryResponse(
 		accumulator.Tokens.Reasoning += aks.Tokens.ReasoningTokens
 		accumulator.Tokens.Total += aks.Tokens.TotalTokens
 		accumulator.Cost += aks.Cost
+		accumulator.CostCoverage.Complete.Requests += aks.CostCoverage.Complete.Requests
+		accumulator.CostCoverage.Complete.Tokens += aks.CostCoverage.Complete.Tokens
+		accumulator.CostCoverage.Partial.Requests += aks.CostCoverage.Partial.Requests
+		accumulator.CostCoverage.Partial.Tokens += aks.CostCoverage.Partial.Tokens
+		accumulator.CostCoverage.Unpriced.Requests += aks.CostCoverage.Unpriced.Requests
+		accumulator.CostCoverage.Unpriced.Tokens += aks.CostCoverage.Unpriced.Tokens
 		accumulator.TotalLatencyMs += aks.Latency.TotalMs
 		accumulator.LatencySamples += aks.Latency.SampleCount
 	}
@@ -418,6 +411,7 @@ func buildSummaryResponse(
 			Failure:            accumulator.Failure,
 			Tokens:             accumulator.Tokens,
 			Cost:               accumulator.Cost,
+			CostCoverage:       &accumulator.CostCoverage,
 			AverageLatencyMs:   averageLatency,
 			TotalLatencyMs:     totalLatency,
 			LatencySampleCount: latencySamples,

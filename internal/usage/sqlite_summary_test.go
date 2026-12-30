@@ -61,6 +61,105 @@ func TestSummaryUsesExactPersistentBoundariesAndAuthIndexWithoutEvents(t *testin
 	}
 }
 
+func TestFilteredSummaryHonorsCancellation(t *testing.T) {
+	p := &Persister{store: openTestStore(t)}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	to := time.Now()
+	for _, authIndex := range []bool{false, true} {
+		_, err := p.QuerySummary(
+			ctx, to.Add(-time.Hour), to, EventFilters{Status: "success"}, "hourly", "10m", true, authIndex,
+		)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("authIndex=%t: expected cancellation, got %v", authIndex, err)
+		}
+	}
+}
+
+func TestSummarySpeedAndOutcomeExactGroups(t *testing.T) {
+	store := openTestStore(t)
+	ctx := t.Context()
+	base := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	from, to := base.Add(10*time.Minute), base.Add(70*time.Minute)
+	seed := FlatDetail{
+		Model: "m", Provider: "codex", Source: "account", AuthIndex: "a", APIKey: "key",
+		ServiceTier: "priority", SentServiceTier: "priority",
+		RequestedServiceTier: "default", ResponseServiceTier: "default",
+		Tokens: tokenStats{InputTokens: 10, CacheReadTokens: 4, TotalTokens: 10}, CacheReadReported: true,
+		CostStatus: costStatusComplete, costTrusted: true, latencyRecorded: true,
+	}
+	events := make([]FlatDetail, 10)
+	for i := range events {
+		events[i] = seed
+		events[i].Timestamp = from
+		events[i].RequestID = fmt.Sprintf("group-%d", i)
+	}
+	events[0].ServiceTier = ""
+	events[1].Timestamp, events[1].CostStatus, events[1].costMicro, events[1].LatencyMs = to, costStatusPartial, 250, 60
+	events[2].Failed, events[2].CostStatus = true, CostStatusUnpriced
+	events[3].ResponseServiceTier = "flex"
+	events[4].SentServiceTier, events[4].ServiceTier, events[4].ResponseServiceTier = "default", "default", ""
+	events[5].Timestamp, events[6].Timestamp = from.Add(-time.Nanosecond), to.Add(time.Nanosecond)
+	events[7].Model, events[8].APIKey, events[9].Source = "other", "other-key", "other-account"
+	if err := newWriter(store, nil).flush(events); err != nil {
+		t.Fatal(err)
+	}
+	filters := EventFilters{
+		Model: "m", Source: "codex:account", APIKeys: []string{"key", "absent"}, Status: "success",
+		Speeds: []string{"unknown", "batch"}, RequestedSpeeds: []string{"FAST", "ultrafast"},
+	}
+	for _, state := range []string{"dirty", "rolled", "backfilling"} {
+		switch state {
+		case "rolled":
+			if err := store.rollupDirtyDays(ctx); err != nil {
+				t.Fatal(err)
+			}
+		case "backfilling":
+			if _, err := store.db.Exec("UPDATE meta SET value='' WHERE key=?", eventFieldsCursorKey); err != nil {
+				t.Fatal(err)
+			}
+		}
+		result, err := store.queryWithAuthIndexGranularity(ctx, from, to, filters, "hourly", "10m", true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		totals := result.Totals
+		if totals.Requests != 2 || totals.Success != 2 || totals.Cost != 0.00025 || totals.Tokens.TotalTokens != 20 ||
+			totals.CostCoverage.Complete != (costCoverageCount{1, 10}) ||
+			totals.CostCoverage.Partial != (costCoverageCount{1, 10}) ||
+			totals.Latency != (latencyStats{60, 2}) || totals.CacheHit != (CacheHitStats{20, 8}) ||
+			len(result.ByAPIKey) != 1 || len(result.ByModel) != 1 ||
+			result.ByModel["m"].CostCoverage != totals.CostCoverage ||
+			result.ByCredential["codex:account"].Success != 2 || result.ByAuthIndex["a"].Requests != 2 {
+			t.Fatalf("%s filtered groups = %+v", state, result)
+		}
+		for key, stats := range result.ByAPIKey {
+			if stats.CostCoverage != totals.CostCoverage || result.TimeSeriesByAPIKey[key][1].Cost != 0.00025 {
+				t.Fatalf("%s API key coverage = %+v", state, stats)
+			}
+		}
+		auth := result.TimeSeriesByAuthIndex["a"]
+		if len(auth) != 7 || auth[0].Requests != 1 || auth[1].Requests != 0 || auth[6].Cost != 0.00025 ||
+			result.TimeSeriesByModel["m"][0].CacheHit.CacheReadTokens != 4 ||
+			result.TimeSeriesByCredential["codex:account"][1].Requests != 1 {
+			t.Fatalf("%s filtered series = %+v", state, result)
+		}
+		day := base.Truncate(24 * time.Hour)
+		end := day.Add(24*time.Hour - time.Nanosecond)
+		all, err := store.querySummary(ctx, day, end, EventFilters{}, "daily", false)
+		if err != nil || all.Totals.Requests != int64(len(events)) || all.ByModel["other"].Cost != 0 ||
+			all.ByModel["other"].CostCoverage.Complete != (costCoverageCount{1, 10}) {
+			t.Fatalf("%s daily zero-price model = %+v, err=%v", state, all.ByModel["other"], err)
+		}
+		daily, err := store.querySummary(ctx, day, end, EventFilters{Status: "failure"}, "daily", false)
+		if err != nil || daily.Totals.Requests != 1 || daily.Totals.Failure != 1 ||
+			daily.ByModel["m"].CostCoverage.Unpriced.Requests != 1 ||
+			len(daily.TimeSeriesByModel) != 0 || len(daily.TimeSeries) != 1 || daily.TimeSeries[0].Failure != 1 {
+			t.Fatalf("%s daily failure = %+v, err=%v", state, daily, err)
+		}
+	}
+}
+
 func TestSummaryGrainsBackfillPreservesLegacyAggregatesAndUnknownPrecision(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "events.db")
 	store, err := openStore(path)
@@ -136,6 +235,16 @@ func TestSummaryGrainsBackfillPreservesLegacyAggregatesAndUnknownPrecision(t *te
 	}
 	if historical.Totals.Requests != 100 {
 		t.Fatalf("historical=%+v error=%v", historical.Totals, err)
+	}
+	for _, filters := range []EventFilters{
+		{Status: "success"}, {Speeds: []string{"unknown"}}, {RequestedSpeeds: []string{"fast"}},
+	} {
+		if _, err := migrated.querySummary(
+			ctx, time.Unix(0, oldHour), time.Unix(0, oldHour).Add(time.Hour-time.Nanosecond),
+			filters, "hourly", false,
+		); !errors.Is(err, ErrSummaryPrecisionUnavailable) {
+			t.Fatalf("accepted filter %+v with no historical details: %v", filters, err)
+		}
 	}
 	if _, err := migrated.querySummary(
 		ctx, time.Unix(0, oldHour).Add(time.Minute), time.Unix(0, oldHour).Add(2*time.Minute), EventFilters{}, "hourly",

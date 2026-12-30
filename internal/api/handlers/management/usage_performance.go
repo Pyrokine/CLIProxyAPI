@@ -13,7 +13,7 @@ import (
 
 type performanceResponse struct {
 	usage.PerformanceResult
-	usageSpeedFilterResponse
+	usageOverviewFilterResponse
 }
 
 // GetUsagePerformance returns bucketed throughput, first-response and duration statistics.
@@ -52,31 +52,27 @@ func (h *Handler) GetUsagePerformance(c *gin.Context) {
 		return
 	}
 
-	filters, ok := h.usageEventFilters(c)
+	filters, ok := usageOverviewFilters(c, newUsageAPIKeyPresenter(h.configSnapshot()))
 	if !ok {
 		return
 	}
 
-	period := usage.PerformancePeriod{
-		From:        from.UTC().Format(time.RFC3339),
-		To:          to.UTC().Format(time.RFC3339),
-		Granularity: granularity,
-	}
+	var result usage.PerformanceResult
+	var err error
 	if h.usagePersister == nil {
-		result := usage.PerformanceResult{Period: period, Buckets: []usage.PerformanceBucket{}, GroupBy: groupBy}
+		result.Period = usage.PerformancePeriod{
+			From: from.UTC().Format(time.RFC3339), To: to.UTC().Format(time.RFC3339), Granularity: granularity,
+		}
+		result.Buckets = []usage.PerformanceBucket{}
+		result.GroupBy = groupBy
 		if groupBy != "" {
 			result.Groups = make(map[string][]usage.PerformanceBucket)
 		}
-		c.JSON(
-			http.StatusOK, performanceResponse{
-				PerformanceResult: result, usageSpeedFilterResponse: appliedUsageSpeeds(filters.Speeds),
-			},
+	} else {
+		result, err = h.usagePersister.QueryPerformanceContext(
+			c.Request.Context(), from, to, filters, granularity, groupBy,
 		)
-		return
 	}
-	result, err := h.usagePersister.QueryPerformanceContext(
-		c.Request.Context(), from, to, filters, granularity, groupBy,
-	)
 	if err != nil {
 		if errors.Is(err, usage.ErrPerformanceRangeTooLarge) {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "performance range is too large"})
@@ -88,8 +84,8 @@ func (h *Handler) GetUsagePerformance(c *gin.Context) {
 	}
 	c.JSON(
 		http.StatusOK, performanceResponse{
-			PerformanceResult:        result,
-			usageSpeedFilterResponse: appliedUsageSpeeds(filters.Speeds),
+			PerformanceResult:           result,
+			usageOverviewFilterResponse: appliedUsageOverviewFilters(filters),
 		},
 	)
 }

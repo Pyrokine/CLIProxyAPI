@@ -175,15 +175,12 @@ func sqliteRequestedSpeedMetadataSQL() string {
 		" ELSE 'unknown' END"
 }
 
-// requestedSpeedColumnsSQL works on both event_fields and the legacy projection.
+// The event_fields projection omits sent_service_tier, which takes precedence over the legacy tier.
 func requestedSpeedColumnsSQL(prefix string) string {
 	requestSpeed := sqliteNormalizedValue(prefix + "request_speed")
-	serviceTier := sqliteNormalizedValue(prefix + "service_tier")
-	clientTier := sqliteNormalizedValue(prefix + "request_service_tier")
 	return "CASE WHEN " + requestSpeed + " <> '' THEN " + sqliteCanonicalSpeed(requestSpeed) +
-		" WHEN " + serviceTier + " <> '' THEN " + sqliteServiceTierSpeed(serviceTier) +
-		" WHEN " + clientTier + " <> '' THEN " + sqliteServiceTierSpeed(clientTier) +
-		" ELSE 'unknown' END"
+		" ELSE (SELECT " + strings.ReplaceAll(sqliteRequestedSpeedMetadataSQL(), "events.", "original.") +
+		" FROM events AS original WHERE original.id=" + prefix + "id) END"
 }
 
 // effectiveObservedSpeedSQL applies the Codex request/response conflict to stored observations.

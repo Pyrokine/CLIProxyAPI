@@ -60,7 +60,7 @@ func TestGetUsageEventsSpeedFilterAndExport(t *testing.T) {
 		{usage.FlatDetail{ExecutorType: "ClaudeExecutor", ResponseServiceTier: "priority"}, "unknown"},
 		{usage.FlatDetail{RequestSpeed: "fast", ResponseServiceTier: "priority"}, "unknown"},
 		{usage.FlatDetail{RequestServiceTier: "priority", ResponseServiceTier: "default"}, "standard"},
-		{usage.FlatDetail{Provider: "claude", ResponseSpeed: " \tFAST\n", Failed: true}, "fast"},
+		{usage.FlatDetail{Provider: "claude", RequestSpeed: "flex", ResponseSpeed: " \tFAST\n", Failed: true}, "fast"},
 		{usage.FlatDetail{ResponseServiceTier: "priority", Failed: true}, "fast"},
 		{usage.FlatDetail{Provider: "claude", ResponseSpeed: "standard", ResponseServiceTier: "priority"}, "standard"},
 		{usage.FlatDetail{RequestServiceTier: "priority", Failed: true}, "unknown"},
@@ -161,6 +161,12 @@ func TestGetUsageEventsSpeedFilterAndExport(t *testing.T) {
 						wantSpeeds: []string{"fast"},
 					},
 					{"fast_success", url.Values{"speed": {"fast"}, "status": {"success"}}, []int{1}, []string{"fast"}},
+					{"requested_fast", url.Values{"requested_speed": {"fast"}}, []int{5, 8, 9, 13}, nil},
+					{
+						"requested_union",
+						url.Values{"requested_speed": {"flex", "fast"}, "speed": {"fast", "unknown"}},
+						[]int{5, 8, 10, 13}, []string{"fast", "unknown"},
+					},
 					{
 						"fast_intersection", url.Values{
 							"speed": {"fast"}, "model": {"speed-model"}, "source": {"synthetic-speed-credential"},
@@ -199,6 +205,38 @@ func TestGetUsageEventsSpeedFilterAndExport(t *testing.T) {
 						want:       nil,
 						wantSpeeds: []string{"fast", "unknown"},
 					},
+				}
+				if backend == "sqlite" {
+					missing := requestUsageSummary(
+						t, h, "/usage/summary?"+baseQuery.Encode()+"&requested_speed=unknown",
+					)
+					if missing.Totals.Requests != 9 || missing.RequestedSpeedFilter != "unknown" {
+						t.Fatalf("missing imported request tier: %+v", missing.Totals)
+					}
+				}
+				for _, tc := range queries {
+					if tc.filters.Has("search") {
+						continue
+					}
+					values := maps.Clone(baseQuery)
+					maps.Copy(values, tc.filters)
+					values.Set("credential", values.Get("source"))
+					values.Del("source")
+					values.Set("groups", "none")
+					got := requestUsageSummary(t, h, "/usage/summary?"+values.Encode())
+					if got.Totals.Requests != int64(len(tc.want)) || got.StatusFilter != values.Get("status") ||
+						!slices.Equal(got.SpeedFilters, appliedUsageSpeeds(tc.wantSpeeds).SpeedFilters) ||
+						got.SpeedFilter != appliedUsageSpeeds(tc.wantSpeeds).SpeedFilter {
+						t.Fatalf("%s summary did not match events: %+v", tc.name, got)
+					}
+				}
+				queryPath := "/usage/summary?" + baseQuery.Encode() +
+					"&speed=fast&speed=flex&requested_speed=flex&status=failure"
+				failed := requestUsageSummary(t, h, queryPath)
+				if failed.RequestedSpeedFilter != "flex" || failed.Totals.Requests != 1 || failed.Totals.Failure != 1 ||
+					failed.ByProvider["claude"].Failure != 1 ||
+					failed.ByModel["speed-model"].CostCoverage.Unpriced.Requests != 1 {
+					t.Fatalf("failure request with different upstream speed: %+v", failed)
 				}
 				invalidSpeeds := [][]string{
 					{"priority"}, {"default"}, {"turbo"}, {"fast,flex"}, {"' OR 1=1 --"},

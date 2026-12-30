@@ -80,6 +80,9 @@ const summaryBucketValueColumns = "model_id, credential_id, api_key_id, provider
 	"complete_tokens, partial_tokens, unpriced_tokens, latency_ms_total, latency_samples, " +
 	"cache_hit_input_tokens, cache_hit_read_tokens"
 
+const costCoverageSumsSQL = "SUM(b.complete_requests), SUM(b.partial_requests), SUM(b.unpriced_requests), " +
+	"SUM(b.complete_tokens), SUM(b.partial_tokens), SUM(b.unpriced_tokens)"
+
 const cacheHitSumsSQL = "SUM(cache_hit_input_tokens), SUM(cache_hit_read_tokens)"
 
 func daySummaryBucketSource(tables ...string) string {
@@ -588,7 +591,7 @@ func buildFilterClause(
 
 // querySummary implements /usage/summary against the bucket tables. It switches from
 // hour_bucket to day_bucket before the hourly grid reaches its resource limit.
-// granularity controls time-series granularity but never scans events.
+// Speed and outcome filters require individual events; the rollups have no matching dimensions.
 func (s *sqliteStore) querySummary(
 	ctx context.Context,
 	from, to time.Time,
@@ -655,7 +658,10 @@ func (s *sqliteStore) query(
 	}
 
 	useDayBucket := result.Granularity == "daily"
-	var table string
+	outcomeSQL, outcomeArgs, err := eventOutcomeClause(filters)
+	if err != nil {
+		return QueryResult{}, err
+	}
 
 	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
@@ -755,9 +761,30 @@ func (s *sqliteStore) query(
 	); err != nil {
 		return QueryResult{}, err
 	}
-	table, err = summaryRangeSource(grainNs, grainNs, fromRawNs, toRawNs, false)
+	table, err := summaryRangeSource(grainNs, grainNs, fromRawNs, toRawNs, false)
 	if err != nil {
 		return QueryResult{}, err
+	}
+	if outcomeSQL != "" {
+		scopeSQL, scopeArgs := composeFilterSQL(modelF, credF, apiKeyF, "events.")
+		rows, err := filteredSummaryRows(
+			ctx, tx, table, fromRawNs, toRawNs, scopeSQL, scopeArgs, outcomeSQL, outcomeArgs,
+		)
+		if err != nil {
+			return QueryResult{}, err
+		}
+		defer func() { _ = rows.Close() }()
+		result, err = summarizeDetails(
+			result, from, to, stepNs, authIndexStepNs, includeGroups, includeAuthIndex, summaryRowReader(rows),
+		)
+		if err != nil {
+			return QueryResult{}, err
+		}
+		if err := tx.Commit(); err != nil {
+			return QueryResult{}, fmt.Errorf("usage: commit filtered summary transaction: %w", err)
+		}
+		committed = true
+		return result, nil
 	}
 	sources := make(map[string]string, len(summaryProjectionScopes))
 	for _, scope := range summaryProjectionScopes {
@@ -1213,7 +1240,7 @@ func (s *sqliteStore) queryByModel(
 		"SUM(b.requests), SUM(b.success), SUM(b.failure), " +
 		"SUM(b.input_tokens), SUM(b.output_tokens), SUM(b.reasoning_tokens), SUM(b.cached_tokens), " +
 		"SUM(b.cache_read_tokens), SUM(b.cache_write_tokens), SUM(b.total_tokens), " +
-		"SUM(b.cost_micro), SUM(b.latency_ms_total), SUM(b.latency_samples) " +
+		"SUM(b.cost_micro), SUM(b.latency_ms_total), SUM(b.latency_samples), " + costCoverageSumsSQL + " " +
 		"FROM " + table + " b JOIN dim_model m ON m.id = b.model_id " +
 		"WHERE b.bucket_ts_ns >= ? AND b.bucket_ts_ns <= ?" + filterSQL +
 		" GROUP BY m.id, m.name"
@@ -1237,6 +1264,8 @@ func (s *sqliteStore) queryByModel(
 			&ms.Tokens.TotalTokens,
 			&costMicro,
 			&ms.Latency.TotalMs, &ms.Latency.SampleCount,
+			&ms.CostCoverage.Complete.Requests, &ms.CostCoverage.Partial.Requests, &ms.CostCoverage.Unpriced.Requests,
+			&ms.CostCoverage.Complete.Tokens, &ms.CostCoverage.Partial.Tokens, &ms.CostCoverage.Unpriced.Tokens,
 		); err != nil {
 			return fmt.Errorf("queryByModel scan: %w", err)
 		}
@@ -1328,7 +1357,7 @@ func (s *sqliteStore) queryByAPIKey(
 		"SUM(b.requests), SUM(b.success), SUM(b.failure), " +
 		"SUM(b.input_tokens), SUM(b.output_tokens), SUM(b.reasoning_tokens), SUM(b.cached_tokens), " +
 		"SUM(b.cache_read_tokens), SUM(b.cache_write_tokens), SUM(b.total_tokens), " +
-		"SUM(b.cost_micro), SUM(b.latency_ms_total), SUM(b.latency_samples) " +
+		"SUM(b.cost_micro), SUM(b.latency_ms_total), SUM(b.latency_samples), " + costCoverageSumsSQL + " " +
 		"FROM " + table + " b LEFT JOIN dim_api_key k ON k.id = b.api_key_id " +
 		"WHERE b.bucket_ts_ns >= ? AND b.bucket_ts_ns <= ?" + filterSQL +
 		" GROUP BY api_key_name"
@@ -1352,6 +1381,9 @@ func (s *sqliteStore) queryByAPIKey(
 			&aks.Tokens.TotalTokens,
 			&costMicro,
 			&aks.Latency.TotalMs, &aks.Latency.SampleCount,
+			&aks.CostCoverage.Complete.Requests, &aks.CostCoverage.Partial.Requests,
+			&aks.CostCoverage.Unpriced.Requests,
+			&aks.CostCoverage.Complete.Tokens, &aks.CostCoverage.Partial.Tokens, &aks.CostCoverage.Unpriced.Tokens,
 		); err != nil {
 			return fmt.Errorf("queryByAPIKey scan: %w", err)
 		}
@@ -1854,7 +1886,28 @@ func requestedSpeedClause(speeds []string) (string, []any) {
 	return " AND " + requestedSpeedColumnsSQL("events.") + " IN (" + placeholders + ")", args
 }
 
-func prepareEventsPageQuery(
+func eventOutcomeClause(filters EventFilters) (string, []any, error) {
+	speeds, err := ParseRequestSpeedFilters(filters.Speeds)
+	if err != nil {
+		return "", nil, err
+	}
+	requestedSpeeds, err := ParseRequestSpeedFilters(filters.RequestedSpeeds)
+	if err != nil {
+		return "", nil, err
+	}
+	var statusSQL string
+	switch filters.Status {
+	case "success":
+		statusSQL = " AND events.failed = 0"
+	case "failure":
+		statusSQL = " AND events.failed = 1"
+	}
+	speedSQL, speedArgs := observedSpeedClause(speeds)
+	requestedSQL, requestedArgs := requestedSpeedClause(requestedSpeeds)
+	return statusSQL + speedSQL + requestedSQL, append(speedArgs, requestedArgs...), nil
+}
+
+func prepareEventsQuery(
 	ctx context.Context,
 	queryer dbQueryer,
 	fromNs, toNs int64,
@@ -1862,11 +1915,7 @@ func prepareEventsPageQuery(
 	sortField string,
 	desc bool,
 ) (eventsPageQuery, error) {
-	speeds, err := ParseRequestSpeedFilters(filters.Speeds)
-	if err != nil {
-		return eventsPageQuery{}, err
-	}
-	requestedSpeeds, err := ParseRequestSpeedFilters(filters.RequestedSpeeds)
+	outcomeSQL, outcomeArgs, err := eventOutcomeClause(filters)
 	if err != nil {
 		return eventsPageQuery{}, err
 	}
@@ -1895,19 +1944,8 @@ func prepareEventsPageQuery(
 		return eventsPageQuery{}, err
 	}
 	filterSQL, filterArgs := composeFilterSQL(modelF, credF, apiKeyF, "")
-	switch filters.Status {
-	case "success":
-		filterSQL += " AND failed = 0"
-	case "failure":
-		filterSQL += " AND failed = 1"
-	}
-
-	speedSQL, speedArgs := observedSpeedClause(speeds)
-	filterSQL += speedSQL
-	filterArgs = append(filterArgs, speedArgs...)
-	requestedSQL, requestedArgs := requestedSpeedClause(requestedSpeeds)
-	filterSQL += requestedSQL
-	filterArgs = append(filterArgs, requestedArgs...)
+	filterSQL += outcomeSQL
+	filterArgs = append(filterArgs, outcomeArgs...)
 	if filters.RequestID != "" {
 		filterSQL += " AND events.request_id = ?"
 		filterArgs = append(filterArgs, filters.RequestID)
@@ -2002,7 +2040,7 @@ func prepareEventsPageQuery(
 		result.scanFromSQL += " INDEXED BY idx_event_fields_search_ts"
 	}
 	if source == "event_fields" && len(credF.pairs) > 1 && !modelF.active && !apiKeyF.active && !result.hasSearch &&
-		filters.Status == "" && filters.RequestID == "" && len(speeds) == 0 && len(requestedSpeeds) == 0 {
+		outcomeSQL == "" && filters.RequestID == "" {
 		for _, pair := range credF.pairs {
 			if pair.providerID.Valid {
 				var hasIndexStats bool
@@ -2021,6 +2059,16 @@ func prepareEventsPageQuery(
 		}
 	}
 
+	return result, nil
+}
+
+func prepareEventsPageQuery(
+	ctx context.Context, queryer dbQueryer, fromNs, toNs int64, filters EventFilters, sortField string, desc bool,
+) (eventsPageQuery, error) {
+	result, err := prepareEventsQuery(ctx, queryer, fromNs, toNs, filters, sortField, desc)
+	if err != nil || result.whereSQL == "" {
+		return result, err
+	}
 	startedAt := time.Now()
 	if err = queryer.QueryRowContext(
 		ctx,

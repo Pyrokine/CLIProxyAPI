@@ -99,7 +99,9 @@ func TestGetUsageSummaryCanonicalAPIKeyAliases(t *testing.T) {
 				}
 				legacy, legacyFields, legacyBody := request(h, basePath)
 				if len(legacy.ByAPIKey) != 2 || legacy.ByAPIKey[shortMask] == nil ||
-					legacy.ByAPIKey[shortMask].Requests != 3 {
+					legacy.ByAPIKey[shortMask].Requests != 3 || legacy.ByAPIKey[shortMask].CostCoverage == nil ||
+					legacy.ByAPIKey[shortMask].CostCoverage.Unpriced.Requests != 3 ||
+					legacy.ByAPIKey[shortMask].CostCoverage.Unpriced.Tokens != 6 {
 					t.Fatalf("default masked contract changed: %+v", legacy.ByAPIKey)
 				}
 				for _, fields := range legacyFields {

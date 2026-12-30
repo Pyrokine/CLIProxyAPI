@@ -191,8 +191,9 @@ and its price snapshot is unavailable, that cost remains unverified
 | `2`       | `CHECKS INCOMPLETE` | Historical details, exact summaries, or reference prices were insufficient to finish a check |
 
 Historical hour/day aggregates can outlive request details. Exact summaries are backfilled from retained events. A query
-that needs unavailable historical precision returns HTTP `409` with `summary_precision_unavailable`; select a supported
-whole-bucket range or retain the corresponding details. The offline checker reports missing precision as incomplete
+that needs unavailable historical precision returns HTTP `409` with `summary_precision_unavailable`. Status and speed
+filters need individual requests even for whole hours or days. Choose a period with retained details or clear those
+filters and use a supported whole-bucket range. The offline checker reports missing precision as incomplete
 
 ## Operating checklist
 
